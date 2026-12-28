@@ -183,7 +183,11 @@ priv fn layer_text(b: Board, layers: u64) -> str {
 /// What a name stands for in a text of the board or of footprint `fp`. A value may hold names itself.
 priv fn variable(b: Board, w: Place, key: str, level: u64) -> Option<str> {
     if w.fp == RULES { return if class_selector(key) { .None } else { of_board(b, key, 0) } }
-    if w.fp == PROJECT { return if title_field(key) { .None } else { b.sheet_vars.lookup(key) } }
+    if w.fp == PROJECT {
+        // A project may have a variable by the name of a title block field.
+        let own = b.sheet_vars.lookup(key)
+        return if title_field(key) && own == b.vars.lookup(key) { .None } else { own }
+    }
     if w.row > 0 {
         if key == "ROW" { return .Some("${w.row}") }
         if key == "COL" { return .Some("${w.column}") }
@@ -199,6 +203,7 @@ priv fn variable(b: Board, w: Place, key: str, level: u64) -> Option<str> {
 }
 
 priv fn of_board(b: Board, key: str, level: u64) -> Option<str> {
+    if b.boardless { return .None }
     if refers(b, key) is .Some(x) {
         // Another footprint's field, by uuid or reference.
         let name = key[x.1..key.len()].clone()
@@ -226,6 +231,7 @@ priv fn of_board(b: Board, key: str, level: u64) -> Option<str> {
     if b.world.clock_named(key) is .Some(v) { return .Some(v) }
     if b.vars.get_view(key) is .Some(v) {
         if !title_field(key) { return .Some(v.to_owned()) }
+        if b.projectless { return if v == "$${${key}}" { .None } else { .Some(v.to_owned()) } }
         let said = round(b, Place { fp: PROJECT, layers: 0 }, v.to_owned(), level)
         // One that only names itself stays open, and KiCad puts the value where the name was.
         let name = "$${${key}}"
@@ -233,6 +239,61 @@ priv fn of_board(b: Board, key: str, level: u64) -> Option<str> {
     }
     // Title block fields that are not in the file are empty.
     if title_field(key) { .Some("") } else { .None }
+}
+
+/// Where a text stands that the board does not hold like this. `row` and `column` are those of a table cell, from 1.
+pub struct Spot { pub fp: Option<u64> = .None, pub layer: str = "", pub row: u64 = 0, pub column: u64 = 0 }
+
+/// What `text` says at a place, with a backslash still before what was written with one.
+pub fn said_at(b: Board, at: Spot, text: str) -> str {
+    let layers: u64 = 0
+    for l in 0..64 { if layer_name(l) == at.layer { layers = bit(l) } }
+    inner(b, Place { fp: at.fp ?? NONE, layers, row: at.row, column: at.column }, text, 0)
+}
+
+/// Gives the board the variables its file (`own`) and project hold, and the names that come from its path. Without a
+/// project that has no name either. With `alone` its texts only know their own footprint, as in a library.
+pub fn stand_in(mut b: Board, path: str, own: [(str, str)], project: Option<[(str, str)]>, alone: bool) {
+    for x in own { b.vars.insert(x.0.clone(), x.1.clone()) }
+    let from: u64 = 0
+    for i in 0..path.len() { if path.byte(i) is '/' | '\\' { from = i + 1 } }
+    let leaf = path[from..path.len()].clone()
+    if project is .Some(all) {
+        let named = [("PROJECTNAME", if leaf.ends_with(".kicad_pcb") { leaf[0..leaf.len() - 10].clone() } else { leaf.clone() })]
+        for x in all { if !title_field(x.0) { b.vars.insert(x.0.clone(), x.1.clone()) }; b.sheet_vars.insert(x.0.clone(), x.1.clone()) }
+        for x in named { b.vars.insert(x.0.clone(), x.1.clone()); b.sheet_vars.insert(x.0.clone(), x.1.clone()) }
+    }
+    b.vars.insert("FILENAME", move leaf)
+    b.vars.insert("FILEPATH", path.clone())
+    b.projectless = project.is_none()
+    b.boardless = alone
+    if b.drillings.is_none() && b.vars.values().any({ v => v.contains("DRILL_") }) { recount_drillings(mut b) }
+    letter(mut b, true)
+}
+
+/// What a field of the title block says, by its name in a text.
+pub fn title_said(b: Board, key: str) -> Option<str> {
+    if !title_field(key) { return .None }
+    if of_board(b, key, 0) is .Some(v) { .Some(kicad_doc.text_vars.opened(v, r"\${", "\\@{")) } else { .None }
+}
+
+/// What `text` says in the title block, which knows no board but its file and variant. Nothing where an expression is
+/// worked out beside a name that nobody knows.
+pub fn said_in_title(b: Board, text: str) -> Option<str> {
+    let s = text.clone()
+    let asked: Vec<kicad_doc.text_math.Asked> = []
+    for _ in 0..32 {
+        let now = kicad_doc.text_vars.once_in(s, 0, 0, b.world) { key, _ =>
+            if title_field(key) || key is "FILENAME" | "FILEPATH" | "VARIANT" | "VARIANT_DESC" { of_board(b, key, 0) }
+            else if b.world.clock_named(key) is .Some(v) { .Some(v) }
+            else { b.sheet_vars.lookup(key) }
+        }
+        if now.contains("@{") && now.contains(r"${") { return .None }
+        if now.contains("@{") { now = kicad_doc.text_math.worked_out(now, b.world, mut asked) }
+        if now == s { break }
+        s = now
+    }
+    .Some(kicad_doc.text_vars.opened(s, r"\${", "\\@{"))
 }
 
 /// The layer a field is drawn on, for its `${LAYER}`.

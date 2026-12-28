@@ -69,7 +69,6 @@ priv fn plan_path(board_path: str) -> str {
     "${board_path}.kicad_plan"
 }
 
-@derive(std.Json)
 priv struct CompanionDoc {
     board_structure: str = ""
     viewer_construction_view: bool = false
@@ -77,17 +76,165 @@ priv struct CompanionDoc {
     construction_active_layer: u64 = 0
     construction_vis: Vec<bool> = []
     rigid_flex: RfState = RfState {}
+    version: i64 = 2
+    extensions: std.json.Value = std.json.Value.Null
+    extra_top: Vec<(str, std.json.Value)> = []
+    has_viewer_state: bool = false
+    has_construction_state: bool = false
+    rigid_flex_changed: bool = false
+}
+
+priv fn read_companion_fields(mut doc: CompanionDoc, obj: std.json.Value) {
+    if obj.get_view("board_structure") is .Some(bs) {
+        if bs.is_object() { doc.board_structure = std.json.encode(bs.to_owned()) }
+        else if bs.as_str() is .Some(s) { doc.board_structure = s.clone() }
+    }
+    if obj.get_view("viewer_construction_view") is .Some(v) && v.as_bool() is .Some(b) {
+        doc.viewer_construction_view = b
+        doc.has_viewer_state = true
+    }
+    if obj.get_view("viewer_folded_view") is .Some(v) && v.as_bool() is .Some(b) {
+        doc.viewer_folded_view = b
+        doc.has_viewer_state = true
+    }
+    if obj.get_view("construction_active_layer") is .Some(v) && v.as_u64() is .Some(n) {
+        doc.construction_active_layer = n
+        doc.has_construction_state = true
+    }
+    if obj.get_view("construction_vis") is .Some(v) && v.is_array() {
+        let vis: Vec<bool> = []
+        for i in 0..v.len() {
+            if v.at_view(i) is .Some(x) { vis.push(x.as_bool() ?? false) }
+        }
+        doc.construction_vis = move vis
+        doc.has_construction_state = true
+    }
+    if obj.get_view("rigid_flex") is .Some(v) && v.is_object() {
+        if (try std.json.decode<RfState>(std.json.encode(v.to_owned()))) is .Ok(rf) {
+            doc.rigid_flex = move rf
+        }
+    }
+}
+
+priv fn load_companion(board_path: str) -> Result<CompanionDoc, str> needs { std.sys.Fs } {
+    let path = companion_path(board_path)
+    let .Ok(there) = (try std.sys.Fs.exists(path)) else {
+        return .Err("Cannot check Backplane companion metadata: $path")
+    }
+    if !there { return .Ok(CompanionDoc {}) }
+    let raw = std.sys.Fs.read_text(path) catch { _ => return .Err("Cannot read Backplane companion metadata: $path") }
+    let parsed = std.json.Value.parse(raw) catch {
+        std.json.Bad { at, .. } => return .Err("Invalid Backplane companion metadata $path: syntax error at byte $at")
+    }
+    if !parsed.is_object() { return .Err("Invalid Backplane companion metadata $path: root must be a JSON object") }
+    let doc = CompanionDoc {}
+    let is_meta = false
+    if parsed.get_view("format") is .Some(f) {
+        if (f.as_str() ?? "") != "backplane-kicad-metadata" {
+            return .Err("Unsupported Backplane companion metadata format: $path")
+        }
+        is_meta = true
+    }
+    let has_items = parsed.get_view("items").is_some()
+    let has_ext = parsed.get_view("extensions").is_some()
+    if has_items && has_ext {
+        return .Err("Ambiguous Backplane companion metadata $path: both 'items' and 'extensions' present")
+    }
+    if is_meta || has_items || has_ext {
+        let ver = if is_meta {
+            let v = if parsed.get_view("version") is .Some(vn) { vn.as_i64() ?? 0 } else { 0 }
+            if v != 1 && v != 2 { return .Err("Unsupported Backplane companion metadata version $v: $path") }
+            v
+        } else if has_ext { 2 } else { 1 }
+        let container_key = if ver == 2 { "extensions" } else { "items" }
+        let .Some(cont) = parsed.get_view(container_key) else {
+            return .Err("Invalid Backplane companion metadata $path: missing '$container_key'")
+        }
+        if !cont.is_object() { return .Err("Invalid Backplane companion metadata $path: '$container_key' must be an object") }
+        let cont_owned = cont.to_owned()
+        if cont_owned is .Object { keys: ckeys, values: cvals } {
+            for i in 0..ckeys.len() {
+                if !cvals[i].is_object() {
+                    return .Err("Invalid Backplane companion metadata $path: '${ckeys[i]}' must be an object")
+                }
+            }
+        }
+        doc.version = ver
+        doc.extensions = move cont_owned
+        if doc.extensions.get_view("root") is .Some(root) && root.is_object() {
+            read_companion_fields(mut doc, root.to_owned())
+        }
+        if parsed is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let k = keys[i]
+                if k != "format" && k != "version" && k != "items" && k != "extensions" {
+                    doc.extra_top.push((k.clone(), values[i].clone()))
+                }
+            }
+        }
+        return .Ok(move doc)
+    }
+    // Backwards compatibility: flat Blood companion JSON. Preserve every unknown top-level key.
+    read_companion_fields(mut doc, parsed.clone())
+    // Carry the original value into the nested format even if this reader
+    // cannot decode a newer rigid-flex schema.
+    if parsed.get_view("rigid_flex") is .Some(rf) {
+        let root = asm_with(std.json.object().finish(), "rigid_flex", rf.to_owned())
+        doc.extensions = asm_with(std.json.object().finish(), "root", root)
+    }
+    if parsed is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let k = keys[i]
+            if k != "board_structure" && k != "viewer_construction_view" && k != "viewer_folded_view"
+                && k != "construction_active_layer" && k != "construction_vis" && k != "rigid_flex"
+                && k != "format" && k != "version" && k != "items" && k != "extensions" {
+                doc.extra_top.push((k.clone(), values[i].clone()))
+            }
+        }
+    }
+    .Ok(move doc)
 }
 
 priv fn read_companion(board_path: str) -> CompanionDoc needs { std.sys.Fs } {
-    let raw = std.sys.Fs.read_text(companion_path(board_path)) catch { std.sys.IoError { .. } | std.Malformed { .. } => return CompanionDoc {} }
-    std.json.decode<CompanionDoc>(raw) catch { std.json.Bad { .. } => CompanionDoc {} }
+    match load_companion(board_path) { .Ok(d) => d, .Err(_) => CompanionDoc {} }
 }
 
-priv fn write_companion(board_path: str, doc: CompanionDoc) -> bool needs { std.sys.Fs } {
-    let out = std.json.encode(doc)
-    kicad_cli.paths.save_bytes(companion_path(board_path), std.bytes.of_str(out)) catch { std.sys.IoError { .. } => return false }
-    true
+priv fn write_companion(board_path: str, doc: CompanionDoc) -> Result<(), str> needs { std.sys.Fs } {
+    let ext = if doc.extensions.is_object() { doc.extensions.clone() } else { std.json.object().finish() }
+    let root = if ext.get_view("root") is .Some(r) && r.is_object() { r.to_owned() } else { std.json.object().finish() }
+    if !doc.board_structure.is_empty() {
+        let bs_val = std.json.Value.parse(doc.board_structure) catch { _ => string_value(doc.board_structure) }
+        root = asm_with(root, "board_structure", bs_val)
+    }
+    if doc.has_viewer_state {
+        root = asm_with(root, "viewer_construction_view", std.json.Value.Bool(doc.viewer_construction_view))
+        root = asm_with(root, "viewer_folded_view", std.json.Value.Bool(doc.viewer_folded_view))
+    }
+    if doc.has_construction_state {
+        root = asm_with(root, "construction_active_layer", std.json.Value.from_u64(doc.construction_active_layer))
+        let arr: Vec<std.json.Value> = []
+        for b in doc.construction_vis { arr.push(std.json.Value.Bool(b)) }
+        root = asm_with(root, "construction_vis", json_list(arr))
+    }
+    // Only a rigid-flex edit should serialize the typed subset. Viewer and
+    // structure changes must retain unknown zone/bend fields and absent keys.
+    if doc.rigid_flex_changed {
+        let rf_val = std.json.Value.parse(std.json.encode(doc.rigid_flex)) catch { _ => std.json.object().finish() }
+        root = asm_with(root, "rigid_flex", rf_val)
+    }
+    ext = asm_with(ext, "root", root)
+    let ver = if doc.version == 1 { 1i64 } else { 2i64 }
+    let container_key = if ver == 1 { "items" } else { "extensions" }
+    let top = std.json.object()
+    top.push("format", string_value("backplane-kicad-metadata"))
+    top.push("version", std.json.Value.from_i64(ver))
+    top.push(container_key, ext)
+    for (k, v) in doc.extra_top { top.push(k.clone(), v.clone()) }
+    let out = "${std.json.encode(top.finish())}\n"
+    kicad_cli.paths.save_bytes(companion_path(board_path), std.bytes.of_str(out)) catch {
+        std.sys.IoError { .. } => return .Err("Cannot write Backplane companion metadata: ${companion_path(board_path)}")
+    }
+    .Ok(())
 }
 
 priv fn resolve_board_path(s: Server, body: [u8], field_num: u64) -> Option<str> {
@@ -142,29 +289,64 @@ priv fn encode_structure_reply(json: str, valid: bool, errs: [str], warns: [str]
     good("kiapi.backplane.BoardStructureResponse", move o)
 }
 
+priv fn derive_board_structure(s: Server, bpath: str, mut comp: CompanionDoc, input: str, validate_only: bool) -> Reply needs { std.sys.Fs } {
+    let doc_idx: Option<u64> = .None
+    for i in 0..s.docs.len() { if s.docs[i].path == bpath { doc_idx = .Some(i); break } }
+    let .Some(idx) = doc_idx else { return refuse(BAD, "the requested document is not open") }
+    if !validate_only && !s.docs[idx].txs.is_empty() {
+        return refuse(BAD, "Construction changes cannot participate in an item edit transaction")
+    }
+    let src = if !input.trim().is_empty() { input.trim().clone() } else if !comp.board_structure.is_empty() { comp.board_structure.clone() } else { default_structure_json() }
+    let parsed = std.json.Value.parse(src) catch {
+        std.json.Bad { at, .. } => return refuse(BAD, "invalid JSON at byte $at")
+    }
+    let st = pcbnew.structure.parse(parsed) catch { pcbnew.structure.Bad { why } => return refuse(BAD, why) }
+    let raw_board = kicad_doc.render(s.docs[idx].src) catch { _ => return refuse(INTERNAL, "cannot render board") }
+    let board = pcbnew.board.parse(raw_board) catch { pcbnew.board.Bad { why } => return refuse(BAD, why) }
+    let outline = pcbnew.structure.board_outline(board)
+    if outline.is_empty() { return refuse(BAD, "A closed valid Edge.Cuts outline is required") }
+    let derived = pcbnew.structure.derive(st, outline) catch { pcbnew.structure.Bad { why } => return refuse(BAD, why) }
+    let errs = pcbnew.structure.validate(derived)
+    if !errs.is_empty() { return refuse(BAD, errs[0]) }
+    let out_json = std.json.encode(pcbnew.structure.write(derived))
+    if !validate_only {
+        comp.board_structure = out_json.clone()
+        if write_companion(bpath, comp) is .Err(why) { return refuse(INTERNAL, why) }
+    }
+    encode_structure_reply(out_json, true, [], [])
+}
+
 priv fn handle_structure(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs } {
-    let .Some(bpath) = resolve_board_path(s, body, 1) else { return unhandled(c.kind) }
-    let comp = read_companion(bpath)
+    let .Some(bpath) = resolve_board_path(s, body, 1) else { return missing_pcb_doc(s, part(body, 1), c.kind) }
+    if c.kind == "kiapi.backplane.ValidateBoardStructure" {
+        let input = text(body, 2)
+        if input.trim().is_empty() { return refuse(BAD, "board_structure JSON is empty") }
+        let _ = std.json.Value.parse(input.trim()) catch { std.json.Bad { at, .. } => return refuse(BAD, "invalid JSON at byte $at") }
+        let (norm, ok, errs, warns) = validate_structure_json(input)
+        return encode_structure_reply(norm, ok, errs, warns)
+    }
+    let comp = match load_companion(bpath) {
+        .Ok(d) => d,
+        .Err(why) => return refuse(INTERNAL, why),
+    }
     match c.kind {
         "kiapi.backplane.GetBoardStructure" => {
             let cur = if comp.board_structure.is_empty() { default_structure_json() } else { comp.board_structure.clone() }
             let (norm, ok, errs, warns) = validate_structure_json(cur)
             encode_structure_reply(norm, ok, errs, warns)
         }
-        "kiapi.backplane.ValidateBoardStructure" => {
-            let (norm, ok, errs, warns) = validate_structure_json(text(body, 2))
-            encode_structure_reply(norm, ok, errs, warns)
+        "kiapi.backplane.DeriveBoardStructurePartition" => {
+            derive_board_structure(s, bpath, mut comp, text(body, 2), uint(body, 3) != 0)
         }
-        "kiapi.backplane.SetBoardStructure" | "kiapi.backplane.DeriveBoardStructurePartition" => {
+        "kiapi.backplane.SetBoardStructure" => {
             let input = text(body, 2)
+            if input.trim().is_empty() { return refuse(BAD, "board_structure JSON is empty") }
+            let _ = std.json.Value.parse(input.trim()) catch { std.json.Bad { at, .. } => return refuse(BAD, "invalid JSON at byte $at") }
             let validate_only = uint(body, 3) != 0
-            let src = if input.is_empty() && c.kind == "kiapi.backplane.DeriveBoardStructurePartition" {
-                if comp.board_structure.is_empty() { default_structure_json() } else { comp.board_structure.clone() }
-            } else { input }
-            let (norm, ok, errs, warns) = validate_structure_json(src)
+            let (norm, ok, errs, warns) = validate_structure_json(input)
             if ok && !validate_only {
                 comp.board_structure = norm.clone()
-                if !write_companion(bpath, comp) { return refuse(INTERNAL, "failed to write companion file") }
+                if write_companion(bpath, comp) is .Err(why) { return refuse(INTERNAL, why) }
             }
             encode_structure_reply(norm, ok, errs, warns)
         }
@@ -178,7 +360,8 @@ priv fn handle_structure(s: Server, c: Call, body: [u8]) -> Reply needs { std.sy
         "kiapi.backplane.SetViewerConstructionState" => {
             comp.viewer_construction_view = uint(body, 2) != 0
             comp.viewer_folded_view = uint(body, 3) != 0
-            let _ = write_companion(bpath, comp)
+            comp.has_viewer_state = true
+            if write_companion(bpath, comp) is .Err(why) { return refuse(INTERNAL, why) }
             let o = std.bytes.Bytes.new()
             put_bool(mut o, 1, false)
             put_bool(mut o, 2, comp.viewer_construction_view)
@@ -200,7 +383,8 @@ priv fn handle_structure(s: Server, c: Call, body: [u8]) -> Reply needs { std.sy
                 }
                 comp.construction_active_layer = active
                 comp.construction_vis = [vis[0], vis[1], vis[2], vis[3], vis[4]]
-                let _ = write_companion(bpath, comp)
+                comp.has_construction_state = true
+                if write_companion(bpath, comp) is .Err(why) { return refuse(INTERNAL, why) }
             }
             let o = std.bytes.Bytes.new()
             put_uint(mut o, 1, active)
@@ -314,14 +498,26 @@ priv fn encode_rf_zone(z: RfZone) -> std.bytes.Bytes {
     put_text(mut o, 2, z.name)
     put_text(mut o, 3, z.kind)
     for pt in z.outline { put_message(mut o, 4, encode_rf_point(pt)) }
-    for cl in z.copper_layers { put_int(mut o, 5, cl) }
+    if !z.copper_layers.is_empty() {
+        let cu_buf = std.bytes.Bytes.new()
+        for cl in z.copper_layers { push_varint(mut cu_buf, unsigned(cl)) }
+        put_message(mut o, 5, cu_buf)
+    }
     put_double(mut o, 6, z.thickness_mm)
     put_text(mut o, 7, z.material)
-    put_bool(mut o, 8, z.top)
+    if z.kind == "stiffener" || z.kind == "coverlay" {
+        push_varint(mut o, 8u64 << 3)
+        push_varint(mut o, if z.top { 1 } else { 0 })
+    } else {
+        put_bool(mut o, 8, z.top)
+    }
     put_text(mut o, 9, z.region_id)
     for ly in z.layers {
         let lm = std.bytes.Bytes.new()
-        if ly.has_copper { put_int(mut lm, 1, ly.copper_layer) }
+        if ly.has_copper {
+            push_varint(mut lm, 1u64 << 3)
+            push_varint(mut lm, unsigned(ly.copper_layer))
+        }
         put_text(mut lm, 2, ly.material)
         put_double(mut lm, 3, ly.thickness_mm)
         put_double(mut lm, 4, ly.epsilon_r)
@@ -332,15 +528,61 @@ priv fn encode_rf_zone(z: RfZone) -> std.bytes.Bytes {
     o
 }
 
+priv fn merge_rf_zone(move z: RfZone, b: [u8]) -> RfZone {
+    if has(b, 2) { z.name = text(b, 2) }
+    if has(b, 3) { z.kind = text(b, 3) }
+    let pts = every(b, 4)
+    if !pts.is_empty() {
+        z.outline = []
+        for f in pts { z.outline.push(decode_rf_point(b[f.from..f.to])) }
+    }
+    let cus = uints(b, 5)
+    if !cus.is_empty() {
+        z.copper_layers = []
+        for v in cus { z.copper_layers.push(signed(v)) }
+    }
+    if has(b, 6) { z.thickness_mm = double(b, 6) }
+    if has(b, 7) { z.material = text(b, 7) }
+    if has(b, 8) { z.top = uint(b, 8) != 0 }
+    if has(b, 9) { z.region_id = text(b, 9) }
+    let lys = every(b, 10)
+    if !lys.is_empty() {
+        z.layers = []
+        for f in lys {
+            let lb = b[f.from..f.to]
+            z.layers.push(RfLayer {
+                has_copper: has(lb, 1), copper_layer: int(lb, 1),
+                material: text(lb, 2), thickness_mm: double(lb, 3),
+                epsilon_r: double(lb, 4), loss_tangent: double(lb, 5)
+            })
+        }
+    }
+    if has(b, 11) { z.stack_id = text(b, 11) }
+    z
+}
+
+priv fn merge_rf_bend(move cur: RfBend, b: [u8]) -> RfBend {
+    if has(b, 2) { cur.region_id = text(b, 2) }
+    if has(b, 3) { cur.start = decode_rf_point(part(b, 3)) }
+    if has(b, 4) { cur.end = decode_rf_point(part(b, 4)) }
+    if has(b, 5) { cur.angle_deg = double(b, 5) }
+    if has(b, 6) { cur.radius_mm = double(b, 6) }
+    if has(b, 7) { cur.moving_side_left = uint(b, 7) != 0 }
+    if has(b, 8) { cur.sequence = int(b, 8) }
+    if has(b, 9) { cur.neutral_axis_mm = double(b, 9) }
+    if has(b, 10) { cur.preview_angle_deg = double(b, 10) }
+    cur
+}
+
 priv fn decode_rf_bend(b: [u8]) -> RfBend {
     RfBend {
         id: text(b, 1), region_id: text(b, 2),
         start: decode_rf_point(part(b, 3)), end: decode_rf_point(part(b, 4)),
         angle_deg: double(b, 5),
-        radius_mm: if has(b, 6) { double(b, 6) } else { 1.0 },
-        moving_side_left: uint(b, 7) != 0,
+        radius_mm: if has(b, 6) { double(b, 6) } else { 0.0 },
+        moving_side_left: if has(b, 7) { uint(b, 7) != 0 } else { true },
         sequence: int(b, 8),
-        neutral_axis_mm: double(b, 9),
+        neutral_axis_mm: if has(b, 9) { double(b, 9) } else { -1.0 },
         preview_angle_deg: double(b, 10)
     }
 }
@@ -354,15 +596,540 @@ priv fn encode_rf_bend(b: RfBend) -> std.bytes.Bytes {
     put_double(mut o, 5, b.angle_deg)
     put_double(mut o, 6, b.radius_mm)
     put_bool(mut o, 7, b.moving_side_left)
-    put_int(mut o, 8, b.sequence)
+    push_varint(mut o, 8u64 << 3)
+    push_varint(mut o, unsigned(b.sequence))
     put_double(mut o, 9, b.neutral_axis_mm)
-    put_double(mut o, 10, b.preview_angle_deg)
+    push_varint(mut o, (10u64 << 3) | 1)
+    o.push_u64_le(std.f64.to_bits(b.preview_angle_deg))
     o
 }
 
-priv fn save_rf(bpath: str, mut comp: CompanionDoc, st: RfState) needs { std.sys.Fs } {
+priv fn mm_to_nm(mm: f64) -> i64 {
+    let scaled = mm * 1000000.0
+    (if scaled >= 0.0 { scaled + 0.5 } else { scaled - 0.5 }).to_i64()
+}
+
+priv fn rf_num_f64(v: std.json.Value, fallback: f64) -> f64 {
+    if v.as_f64() is .Some(f) { return f }
+    if v.as_i64() is .Some(n) { return n.to_f64() }
+    fallback
+}
+
+priv fn rf_pt_from_json(v: std.json.Value) -> Option<RfPoint> {
+    if !v.is_array() || v.len() < 2 { return .None }
+    let .Some(xv) = v.at_view(0) else { return .None }
+    let .Some(yv) = v.at_view(1) else { return .None }
+    .Some(RfPoint { x_mm: rf_num_f64(xv, 0.0) * 1e-6, y_mm: rf_num_f64(yv, 0.0) * 1e-6 })
+}
+
+priv fn rf_outline_from_shape(parent: std.json.Value, key: str) -> Vec<RfPoint> {
+    let out: Vec<RfPoint> = []
+    let .Some(shape) = parent.get_view(key) else { return out }
+    let .Some(arr) = shape.get_view("outline") else { return out }
+    if !arr.is_array() { return out }
+    for i in 0..arr.len() {
+        let .Some(pv) = arr.at_view(i) else { continue }
+        if rf_pt_from_json(pv) is .Some(pt) { out.push(pt) }
+    }
+    out
+}
+
+priv fn jempty() -> std.json.Value {
+    let v: Vec<std.json.Value> = []
+    std.json.Value.List { items: move v.items }
+}
+
+priv fn rf_outline_to_json(pts: [RfPoint]) -> std.json.Value {
+    let arr: Vec<std.json.Value> = []
+    for p in pts {
+        let pair: Vec<std.json.Value> = [std.json.Value.from_i64(mm_to_nm(p.x_mm)), std.json.Value.from_i64(mm_to_nm(p.y_mm))]
+        arr.push(std.json.Value.List { items: move pair.items })
+    }
+    std.json.Value.List { items: move arr.items }
+}
+
+priv fn rf_state_from_companion(comp: CompanionDoc) -> RfState {
+    let st = comp.rigid_flex.clone()
+    if !st.folded && st.fraction == 0.0 { st.fraction = 1.0 }
+    if comp.board_structure.is_empty() { return st }
+    let parsed = std.json.Value.parse(comp.board_structure) catch { _ => return st }
+    if !parsed.is_object() { return st }
+    if parsed.get_view("disabled_structure").is_some() {
+        st.enabled = false
+        st.folded = false
+        st.zones = []
+        st.bends = []
+        return st
+    }
+    // Index stacks by id
+    let stack_kind: Map<str, str> = Map.new()
+    let stack_copper: Map<str, Vec<i64>> = Map.new()
+    let stack_thick: Map<str, f64> = Map.new()
+    let stack_layers: Map<str, Vec<RfLayer>> = Map.new()
+    if parsed.get_view("stacks") is .Some(sarr) && sarr.is_array() {
+        for i in 0..sarr.len() {
+            let .Some(so) = sarr.at_view(i) else { continue }
+            if !so.is_object() { continue }
+            let sid = js(so, "id")
+            if sid.is_empty() { continue }
+            let sk = js(so, "kind")
+            stack_kind.insert(sid.clone(), if sk == "flex" { "flex" } else { "rigid" })
+            let cu: Vec<i64> = []
+            if so.get_view("copper_layers") is .Some(carr) && carr.is_array() {
+                for j in 0..carr.len() {
+                    if carr.at_view(j) is .Some(cv) {
+                        if cv.as_i64() is .Some(n) { cu.push(n) }
+                    }
+                }
+            }
+            stack_copper.insert(sid.clone(), move cu)
+            let mat_name: Map<str, str> = Map.new()
+            let mat_thick: Map<str, i64> = Map.new()
+            let mat_er: Map<str, f64> = Map.new()
+            let mat_loss: Map<str, f64> = Map.new()
+            if so.get_view("materials") is .Some(marr) && marr.is_array() {
+                for j in 0..marr.len() {
+                    let .Some(mo) = marr.at_view(j) else { continue }
+                    let mid = js(mo, "id")
+                    if mid.is_empty() { continue }
+                    mat_name.insert(mid.clone(), js(mo, "material"))
+                    mat_thick.insert(mid.clone(), rf_num_f64(mo.get_view("thickness_nm") ?? std.json.Value.Null, 0.0).to_i64())
+                    mat_er.insert(mid.clone(), jf(mo, "dielectric_constant", 0.0))
+                    mat_loss.insert(mid.clone(), jf(mo, "loss_tangent", 0.0))
+                }
+            }
+            let rlayers: Vec<RfLayer> = []
+            let total_mm: f64 = 0.0
+            if so.get_view("layers") is .Some(larr) && larr.is_array() {
+                for j in 0..larr.len() {
+                    let .Some(lo) = larr.at_view(j) else { continue }
+                    let mid = js(lo, "material_id")
+                    let .Some(tnm) = mat_thick.lookup(mid) else { continue }
+                    let tmm = tnm.to_f64() * 1e-6
+                    total_mm += tmm
+                    let gcl = rf_num_f64(lo.get_view("global_copper_layer") ?? std.json.Value.Null, -1.0).to_i64()
+                    rlayers.push(RfLayer {
+                        has_copper: gcl != -1,
+                        copper_layer: gcl,
+                        material: mat_name.lookup(mid) ?? "",
+                        thickness_mm: tmm,
+                        epsilon_r: mat_er.lookup(mid) ?? 0.0,
+                        loss_tangent: mat_loss.lookup(mid) ?? 0.0,
+                    })
+                }
+            }
+            stack_thick.insert(sid.clone(), total_mm)
+            stack_layers.insert(sid.clone(), move rlayers)
+        }
+    }
+    let zones: Vec<RfZone> = []
+    if parsed.get_view("regions") is .Some(rarr) && rarr.is_array() {
+        for i in 0..rarr.len() {
+            let .Some(ro) = rarr.at_view(i) else { continue }
+            if !ro.is_object() { continue }
+            let sid = js(ro, "stack_id")
+            let rk = js(ro, "kind")
+            let kind = stack_kind.lookup(sid) ?? (if rk == "flex" { "flex" } else { "rigid" })
+            let cu = stack_copper.lookup(sid) ?? []
+            let thick = stack_thick.lookup(sid) ?? jf(ro, "thickness_mm", 0.0)
+            let ly = stack_layers.lookup(sid) ?? []
+            zones.push(RfZone {
+                id: js(ro, "id"), name: js(ro, "name"), kind,
+                outline: rf_outline_from_shape(ro, "shape"),
+                copper_layers: cu, thickness_mm: thick,
+                material: "", top: false, region_id: "",
+                layers: ly, stack_id: sid,
+            })
+        }
+    }
+    if parsed.get_view("stiffeners") is .Some(sarr) && sarr.is_array() {
+        for i in 0..sarr.len() {
+            let .Some(so) = sarr.at_view(i) else { continue }
+            if !so.is_object() { continue }
+            let top = if so.get_view("top") is .Some(tv) && tv.as_bool() is .Some(b) { b } else { true }
+            zones.push(RfZone {
+                id: js(so, "id"), name: js(so, "name"), kind: "stiffener",
+                outline: rf_outline_from_shape(so, "shape"),
+                copper_layers: [], thickness_mm: rf_num_f64(so.get_view("thickness_nm") ?? std.json.Value.Null, 0.0) * 1e-6,
+                material: js(so, "material"), top, region_id: js(so, "region_id"),
+                layers: [], stack_id: "",
+            })
+        }
+    }
+    if parsed.get_view("coverlays") is .Some(carr) && carr.is_array() {
+        for i in 0..carr.len() {
+            let .Some(co) = carr.at_view(i) else { continue }
+            if !co.is_object() { continue }
+            let top = if co.get_view("top") is .Some(tv) && tv.as_bool() is .Some(b) { b } else { true }
+            zones.push(RfZone {
+                id: js(co, "id"), name: js(co, "name"), kind: "coverlay",
+                outline: rf_outline_from_shape(co, "coverage"),
+                copper_layers: [], thickness_mm: rf_num_f64(co.get_view("thickness_nm") ?? std.json.Value.Null, 0.0) * 1e-6,
+                material: js(co, "material"), top, region_id: js(co, "region_id"),
+                layers: [], stack_id: "",
+            })
+        }
+    }
+    let bends: Vec<RfBend> = []
+    if parsed.get_view("bends") is .Some(barr) && barr.is_array() {
+        for i in 0..barr.len() {
+            let .Some(bo) = barr.at_view(i) else { continue }
+            if !bo.is_object() { continue }
+            let start = rf_pt_from_json(bo.get_view("start") ?? std.json.Value.Null) ?? RfPoint { x_mm: 0.0, y_mm: 0.0 }
+            let end = rf_pt_from_json(bo.get_view("end") ?? std.json.Value.Null) ?? RfPoint { x_mm: 0.0, y_mm: 0.0 }
+            let ang = jf(bo, "angle_degrees", 0.0)
+            let seq = rf_num_f64(bo.get_view("sequence") ?? std.json.Value.Null, 0.0).to_i64()
+            let msl = if bo.get_view("moving_side_left") is .Some(mv) && mv.as_bool() is .Some(v) { v } else { true }
+            bends.push(RfBend {
+                id: js(bo, "id"), region_id: js(bo, "region_id"),
+                start, end, angle_deg: ang,
+                radius_mm: jf(bo, "inner_radius_mm", 0.0),
+                moving_side_left: msl,
+                sequence: seq,
+                neutral_axis_mm: jf(bo, "neutral_axis_offset_mm", -1.0),
+                preview_angle_deg: if st.folded { ang * st.fraction } else { 0.0 },
+            })
+        }
+    }
+    let explicitly_enabled = parsed.get_view("rigid_flex_enabled") is .Some(ev) && ev.as_bool() == .Some(true)
+    st.zones = zones
+    st.bends = bends
+    st.enabled = !st.zones.is_empty() || !st.bends.is_empty() || explicitly_enabled
+    st.folded = st.folded && !st.bends.is_empty()
+    st
+}
+
+priv fn rf_bend_to_json(b: RfBend) -> std.json.Value {
+    let o = std.json.object()
+    o.push("id", std.json.Value.Str(b.id.clone()))
+    o.push("region_id", std.json.Value.Str(b.region_id.clone()))
+    let spt: Vec<std.json.Value> = [std.json.Value.from_i64(mm_to_nm(b.start.x_mm)), std.json.Value.from_i64(mm_to_nm(b.start.y_mm))]
+    o.push("start", std.json.Value.List { items: move spt.items })
+    let ept: Vec<std.json.Value> = [std.json.Value.from_i64(mm_to_nm(b.end.x_mm)), std.json.Value.from_i64(mm_to_nm(b.end.y_mm))]
+    o.push("end", std.json.Value.List { items: move ept.items })
+    o.push("angle_degrees", std.json.Value.from_f64(b.angle_deg))
+    o.push("inner_radius_mm", std.json.Value.from_f64(b.radius_mm))
+    o.push("moving_side_left", std.json.Value.Bool(b.moving_side_left))
+    o.push("neutral_axis_offset_mm", std.json.Value.from_f64(b.neutral_axis_mm))
+    o.push("sequence", std.json.Value.from_i64(b.sequence))
+    o.finish()
+}
+
+priv fn rf_stack_to_json(sid: str, z: RfZone) -> std.json.Value {
+    let so = std.json.object()
+    so.push("id", std.json.Value.Str(sid.clone()))
+    so.push("name", std.json.Value.Str(if z.name.is_empty() { sid.clone() } else { z.name.clone() }))
+    so.push("kind", std.json.Value.Str(if z.kind == "flex" { "flex" } else { "rigid" }))
+    let cu: Vec<std.json.Value> = []
+    for c in z.copper_layers { cu.push(std.json.Value.from_i64(c)) }
+    so.push("copper_layers", std.json.Value.List { items: move cu.items })
+    let mats: Vec<std.json.Value> = []
+    let lays: Vec<std.json.Value> = []
+    if !z.layers.is_empty() {
+        let off: i64 = 0
+        for i in 0..z.layers.len() {
+            let ly = z.layers[i]
+            let mid = "layer-$i"
+            let tnm = mm_to_nm(ly.thickness_mm)
+            let mo = std.json.object()
+            mo.push("id", std.json.Value.Str(mid.clone()))
+            mo.push("category", std.json.Value.Str(if ly.has_copper { "copper" } else { "dielectric" }))
+            mo.push("material", std.json.Value.Str(ly.material.clone()))
+            mo.push("thickness_nm", std.json.Value.from_i64(tnm))
+            mo.push("dielectric_constant", std.json.Value.from_f64(ly.epsilon_r))
+            mo.push("loss_tangent", std.json.Value.from_f64(ly.loss_tangent))
+            mats.push(mo.finish())
+            let lo = std.json.object()
+            lo.push("material_id", std.json.Value.Str(mid))
+            lo.push("global_copper_layer", std.json.Value.from_i64(if ly.has_copper { ly.copper_layer } else { -1 }))
+            lo.push("offset_nm", std.json.Value.from_i64(off))
+            lays.push(lo.finish())
+            off += tnm
+        }
+    } else if z.thickness_mm > 0.0 && !z.copper_layers.is_empty() {
+        let cu_count = z.copper_layers.len().to_i64()
+        let remaining = mm_to_nm(z.thickness_mm) - 18000 * cu_count
+        let gaps: i64 = if cu_count > 1 { cu_count - 1 } else { 1 }
+        if remaining >= gaps {
+            let off: i64 = 0
+            let idx: u64 = 0
+            let rem = remaining
+            let g = gaps
+            let diel_mat = if !z.material.is_empty() { z.material.clone() } else if z.kind == "flex" { "Polyimide" } else { "FR4" }
+            for cl in z.copper_layers {
+                let mid = "layer-$idx"
+                idx += 1
+                let mo = std.json.object()
+                mo.push("id", std.json.Value.Str(mid.clone()))
+                mo.push("category", std.json.Value.Str("copper"))
+                mo.push("material", std.json.Value.Str("Cu"))
+                mo.push("thickness_nm", std.json.Value.from_i64(18000))
+                mats.push(mo.finish())
+                let lo = std.json.object()
+                lo.push("material_id", std.json.Value.Str(mid))
+                lo.push("global_copper_layer", std.json.Value.from_i64(cl))
+                lo.push("offset_nm", std.json.Value.from_i64(off))
+                lays.push(lo.finish())
+                off += 18000
+                if g > 0 {
+                    let t = rem / g
+                    let dmid = "layer-$idx"
+                    idx += 1
+                    let dmo = std.json.object()
+                    dmo.push("id", std.json.Value.Str(dmid.clone()))
+                    dmo.push("category", std.json.Value.Str("dielectric"))
+                    dmo.push("material", std.json.Value.Str(diel_mat.clone()))
+                    dmo.push("thickness_nm", std.json.Value.from_i64(t))
+                    mats.push(dmo.finish())
+                    let dlo = std.json.object()
+                    dlo.push("material_id", std.json.Value.Str(dmid))
+                    dlo.push("global_copper_layer", std.json.Value.from_i64(-1))
+                    dlo.push("offset_nm", std.json.Value.from_i64(off))
+                    lays.push(dlo.finish())
+                    off += t
+                    rem -= t
+                    g -= 1
+                }
+            }
+        } else {
+            let mid = "layer-0"
+            let tnm = mm_to_nm(z.thickness_mm)
+            let mo = std.json.object()
+            mo.push("id", std.json.Value.Str(mid.clone()))
+            mo.push("category", std.json.Value.Str("dielectric"))
+            mo.push("material", std.json.Value.Str(if !z.material.is_empty() { z.material.clone() } else if z.kind == "flex" { "Polyimide" } else { "FR4" }))
+            mo.push("thickness_nm", std.json.Value.from_i64(tnm))
+            mats.push(mo.finish())
+            let lo = std.json.object()
+            lo.push("material_id", std.json.Value.Str(mid))
+            lo.push("global_copper_layer", std.json.Value.from_i64(-1))
+            lo.push("offset_nm", std.json.Value.from_i64(0))
+            lays.push(lo.finish())
+        }
+    } else if z.thickness_mm > 0.0 {
+        let mid = "layer-0"
+        let tnm = mm_to_nm(z.thickness_mm)
+        let mo = std.json.object()
+        mo.push("id", std.json.Value.Str(mid.clone()))
+        mo.push("category", std.json.Value.Str("dielectric"))
+        mo.push("material", std.json.Value.Str(if !z.material.is_empty() { z.material.clone() } else if z.kind == "flex" { "Polyimide" } else { "FR4" }))
+        mo.push("thickness_nm", std.json.Value.from_i64(tnm))
+        mats.push(mo.finish())
+        let lo = std.json.object()
+        lo.push("material_id", std.json.Value.Str(mid))
+        lo.push("global_copper_layer", std.json.Value.from_i64(-1))
+        lo.push("offset_nm", std.json.Value.from_i64(0))
+        lays.push(lo.finish())
+    }
+    so.push("materials", std.json.Value.List { items: move mats.items })
+    so.push("layers", std.json.Value.List { items: move lays.items })
+    so.finish()
+}
+
+priv fn save_rf_bends_only(bpath: str, mut comp: CompanionDoc, bends: [RfBend], touched_bend_id: str) -> Result<(), str> needs { std.sys.Fs } {
+    let base = if comp.board_structure.is_empty() {
+        std.json.Value.parse(default_structure_json()) catch { _ => std.json.object().finish() }
+    } else {
+        std.json.Value.parse(comp.board_structure) catch { _ => std.json.object().finish() }
+    }
+    let existing_bends = rf_existing_by_id(base, "bends")
+    let bend_arr: Vec<std.json.Value> = []
+    for b in bends {
+        if !touched_bend_id.is_empty() && b.id != touched_bend_id && existing_bends.lookup(b.id) is .Some(orig) {
+            bend_arr.push(orig)
+        } else {
+            bend_arr.push(rf_bend_to_json(b))
+        }
+    }
+    let out = std.json.object()
+    let has_sv = false
+    if base is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let k = keys[i]
+            if k == "bends" || k == "disabled_structure" { continue }
+            if k == "schema_version" { has_sv = true }
+            out.push(k, values[i].clone())
+        }
+    }
+    if !has_sv { out.push("schema_version", std.json.Value.from_i64(1)) }
+    out.push("bends", std.json.Value.List { items: move bend_arr.items })
+    comp.board_structure = std.json.encode(out.finish())
+    write_companion(bpath, comp)
+}
+
+priv fn rf_existing_by_id(base: std.json.Value, key: str) -> Map<str, std.json.Value> {
+    let m: Map<str, std.json.Value> = Map.new()
+    if base.is_object() {
+        if base.get_view(key) is .Some(arr) && arr.is_array() {
+            for i in 0..arr.len() {
+                if arr.at_view(i) is .Some(el) && el.is_object() {
+                    let id = js(el, "id")
+                    if !id.is_empty() { m.insert(id, el.to_owned()) }
+                }
+            }
+        }
+    }
+    m
+}
+
+priv fn rf_existing_holes(existing: Option<std.json.Value>, shape_key: str) -> std.json.Value {
+    if existing is .Some(eo) {
+        if eo.get_view(shape_key) is .Some(sh) {
+            if sh.get_view("holes") is .Some(h) && h.is_array() { return h.to_owned() }
+        }
+    }
+    jempty()
+}
+
+priv fn rf_merge_extra(mut dst: std.json.ObjectBuilder, existing: Option<std.json.Value>, skip: [str]) {
+    if existing is .Some(eo) {
+        if eo is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let k = keys[i]
+                let dropped = false
+                for s in skip { if s == k { dropped = true; break } }
+                if !dropped { dst.push(k, values[i].clone()) }
+            }
+        }
+    }
+}
+
+priv fn save_rf_structure(bpath: str, mut comp: CompanionDoc, st: RfState, touched_zone_id: str, write_stack: bool, drop_stack: str = "", drop_region_seeds: str = "") -> Result<(), str> needs { std.sys.Fs } {
+    let base = if comp.board_structure.is_empty() {
+        std.json.Value.parse(default_structure_json()) catch { _ => std.json.object().finish() }
+    } else {
+        std.json.Value.parse(comp.board_structure) catch { _ => std.json.object().finish() }
+    }
+    let existing_stacks = rf_existing_by_id(base, "stacks")
+    let existing_regions = rf_existing_by_id(base, "regions")
+    let existing_stiffs = rf_existing_by_id(base, "stiffeners")
+    let existing_covs = rf_existing_by_id(base, "coverlays")
+
+    let regs: Vec<std.json.Value> = []
+    let stiffs: Vec<std.json.Value> = []
+    let covs: Vec<std.json.Value> = []
+    let stacks: Vec<std.json.Value> = []
+    let emitted_stacks: Set<str> = Set.new()
+    for z in st.zones {
+        let touched = touched_zone_id.is_empty() || z.id == touched_zone_id
+        if z.kind == "stiffener" {
+            if !touched && existing_stiffs.lookup(z.id) is .Some(orig) {
+                stiffs.push(orig)
+            } else {
+                let orig = existing_stiffs.lookup(z.id)
+                let so = std.json.object()
+                so.push("id", std.json.Value.Str(z.id.clone()))
+                if !z.name.is_empty() { so.push("name", std.json.Value.Str(z.name.clone())) }
+                so.push("region_id", std.json.Value.Str(z.region_id.clone()))
+                so.push("top", std.json.Value.Bool(z.top))
+                so.push("material", std.json.Value.Str(z.material.clone()))
+                so.push("thickness_nm", std.json.Value.from_i64(mm_to_nm(z.thickness_mm)))
+                let sh = std.json.object()
+                sh.push("outline", rf_outline_to_json(z.outline.view_of()))
+                sh.push("holes", rf_existing_holes(orig, "shape"))
+                so.push("shape", sh.finish())
+                rf_merge_extra(mut so, orig, ["id", "name", "region_id", "top", "material", "thickness_nm", "shape"])
+                stiffs.push(so.finish())
+            }
+        } else if z.kind == "coverlay" {
+            if !touched && existing_covs.lookup(z.id) is .Some(orig) {
+                covs.push(orig)
+            } else {
+                let orig = existing_covs.lookup(z.id)
+                let co = std.json.object()
+                co.push("id", std.json.Value.Str(z.id.clone()))
+                if !z.name.is_empty() { co.push("name", std.json.Value.Str(z.name.clone())) }
+                co.push("region_id", std.json.Value.Str(z.region_id.clone()))
+                co.push("top", std.json.Value.Bool(z.top))
+                co.push("material", std.json.Value.Str(z.material.clone()))
+                co.push("thickness_nm", std.json.Value.from_i64(mm_to_nm(z.thickness_mm)))
+                let sh = std.json.object()
+                sh.push("outline", rf_outline_to_json(z.outline.view_of()))
+                sh.push("holes", rf_existing_holes(orig, "coverage"))
+                co.push("coverage", sh.finish())
+                rf_merge_extra(mut co, orig, ["id", "name", "region_id", "top", "material", "thickness_nm", "coverage"])
+                covs.push(co.finish())
+            }
+        } else {
+            let sid = if !z.stack_id.is_empty() { z.stack_id.clone() } else { "zone:${z.id}" }
+            if !touched && existing_regions.lookup(z.id) is .Some(orig) {
+                regs.push(orig)
+                if emitted_stacks.insert(sid.clone()) {
+                    if existing_stacks.lookup(sid) is .Some(es) { stacks.push(es) }
+                    else { stacks.push(rf_stack_to_json(sid, z)) }
+                }
+            } else {
+                let orig = existing_regions.lookup(z.id)
+                let ro = std.json.object()
+                ro.push("id", std.json.Value.Str(z.id.clone()))
+                ro.push("name", std.json.Value.Str(z.name.clone()))
+                ro.push("stack_id", std.json.Value.Str(sid.clone()))
+                let sh = std.json.object()
+                sh.push("outline", rf_outline_to_json(z.outline.view_of()))
+                sh.push("holes", rf_existing_holes(orig, "shape"))
+                ro.push("shape", sh.finish())
+                rf_merge_extra(mut ro, orig, ["id", "name", "stack_id", "shape"])
+                regs.push(ro.finish())
+                if emitted_stacks.insert(sid.clone()) {
+                    if !(write_stack && touched) && existing_stacks.lookup(sid) is .Some(es) {
+                        stacks.push(es)
+                    } else {
+                        stacks.push(rf_stack_to_json(sid, z))
+                    }
+                }
+            }
+        }
+    }
+    for sid in existing_stacks.keys_view() {
+        if !emitted_stacks.contains(sid) && (drop_stack.is_empty() || sid != drop_stack) {
+            if existing_stacks.lookup(sid) is .Some(es) { stacks.push(es) }
+        }
+    }
+    let bends_val = if base.is_object() && base.get_view("bends") is .Some(ba) && ba.is_array() {
+        ba.to_owned()
+    } else {
+        let bends: Vec<std.json.Value> = []
+        for b in st.bends { bends.push(rf_bend_to_json(b)) }
+        std.json.Value.List { items: move bends.items }
+    }
+
+    let out = std.json.object()
+    let has_sv = false
+    if base is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let k = keys[i]
+            if k == "regions" || k == "bends" || k == "stiffeners" || k == "coverlays" || k == "stacks" || k == "disabled_structure" { continue }
+            if k == "schema_version" { has_sv = true }
+            if k == "region_seeds" && !drop_region_seeds.is_empty() && values[i].is_array() {
+                let kept: Vec<std.json.Value> = []
+                for si in 0..values[i].len() {
+                    if values[i].at_view(si) is .Some(sv) {
+                        if js(sv, "region_id") != drop_region_seeds { kept.push(sv.to_owned()) }
+                    }
+                }
+                out.push(k, std.json.Value.List { items: move kept.items })
+                continue
+            }
+            out.push(k, values[i].clone())
+        }
+    }
+    if !has_sv { out.push("schema_version", std.json.Value.from_i64(1)) }
+    out.push("stacks", std.json.Value.List { items: move stacks.items })
+    out.push("regions", std.json.Value.List { items: move regs.items })
+    out.push("bends", bends_val)
+    out.push("stiffeners", std.json.Value.List { items: move stiffs.items })
+    out.push("coverlays", std.json.Value.List { items: move covs.items })
+    if st.enabled && st.zones.is_empty() && st.bends.is_empty() {
+        out.push("rigid_flex_enabled", std.json.Value.Bool(true))
+    }
+    comp.board_structure = std.json.encode(out.finish())
+    write_companion(bpath, comp)
+}
+
+priv fn save_rf(bpath: str, mut comp: CompanionDoc, st: RfState) -> Result<(), str> needs { std.sys.Fs } {
     comp.rigid_flex = st.clone()
-    let _ = write_companion(bpath, comp)
+    comp.rigid_flex_changed = true
+    write_companion(bpath, comp)
 }
 
 priv fn encode_rf_reply(st: RfState, violations: [RfViolation]) -> Reply {
@@ -419,70 +1186,340 @@ priv fn run_rf_drc(st: RfState, min_r_override: f64) -> Vec<RfViolation> {
     out
 }
 
+priv fn structure_is_disabled(comp: CompanionDoc) -> bool {
+    if comp.board_structure.is_empty() { return false }
+    let parsed = std.json.Value.parse(comp.board_structure) catch { _ => return false }
+    parsed.is_object() && parsed.get_view("disabled_structure").is_some()
+}
+
+priv fn apply_physical_stack(
+    move z: RfZone,
+    raw_z: [u8],
+    prev_sid: str,
+    st: RfState,
+    board_structure: str,
+    is_create: bool
+) -> Result<(RfZone, bool), str> {
+    if z.kind == "stiffener" || z.kind == "coverlay" { return .Ok((z, false)) }
+    let has_layers = !every(raw_z, 10).is_empty()
+    let has_thick = has(raw_z, 6)
+    let has_mask = !uints(raw_z, 5).is_empty()
+    let defines_stack = has_layers || has_thick || has_mask
+    let base_v = if board_structure.is_empty() { std.json.Value.Null } else { std.json.Value.parse(board_structure) catch { _ => std.json.Value.Null } }
+    let existing_stacks = rf_existing_by_id(base_v, "stacks")
+    if !defines_stack && (!is_create || !z.stack_id.is_empty()) {
+        if !z.stack_id.is_empty() && (is_create || has(raw_z, 11) || has(raw_z, 3)) {
+            let .Some(es) = existing_stacks.lookup(z.stack_id) else {
+                return .Err("Missing or incompatible stack preset")
+            }
+            let es_flex = js(es, "kind") == "flex"
+            if has(raw_z, 3) && es_flex != (z.kind == "flex") {
+                return .Err("Missing or incompatible stack preset")
+            }
+        }
+        return .Ok((z, false))
+    }
+    let owned = "zone:${z.id}"
+    if existing_stacks.lookup(owned).is_some() {
+        let users: u64 = 0
+        for x in st.zones {
+            if x.kind != "stiffener" && x.kind != "coverlay" && x.stack_id == owned { users += 1 }
+        }
+        if is_create || prev_sid != owned || users != 1 {
+            return .Err("Stack preset already in use")
+        }
+    }
+    if has_layers {
+        let derived_cu: Vec<i64> = []
+        let offset_nm: i64 = 0
+        for ly in z.layers {
+            offset_nm += mm_to_nm(ly.thickness_mm)
+            if ly.has_copper { derived_cu.push(ly.copper_layer) }
+        }
+        if has_mask {
+            let mask_vals = uints(raw_z, 5)
+            let same = mask_vals.len() == derived_cu.len()
+            if same {
+                for j in 0..mask_vals.len() {
+                    if signed(mask_vals[j]) != derived_cu[j] { same = false }
+                }
+            }
+            if !same { return .Err("Layer mask mismatch") }
+        }
+        if has_thick && mm_to_nm(z.thickness_mm) != offset_nm {
+            return .Err("Layer thickness mismatch")
+        }
+        z.copper_layers = move derived_cu
+    } else if has_thick {
+        z.layers = []
+        if z.copper_layers.is_empty() || z.copper_layers.len() > 32 { return .Err("Specify 1..32 copper layers") }
+        if z.thickness_mm <= 0.0 { return .Err("Specify a positive stack thickness") }
+        let cu_count = z.copper_layers.len().to_i64()
+        let remaining = mm_to_nm(z.thickness_mm) - 18000 * cu_count
+        let gaps: i64 = if cu_count > 1 { cu_count - 1 } else { 1 }
+        if remaining < gaps {
+            return .Err("Thickness too small for 18 um copper. Supply explicit layers.")
+        }
+    } else if has_mask {
+        z.layers = []
+        z.thickness_mm = 0.0
+    }
+    z.stack_id = owned
+    .Ok((z, true))
+}
+
+priv fn rf_pt_in_range(p: RfPoint) -> bool {
+    std.f64.abs(p.x_mm) <= 2147.0 && std.f64.abs(p.y_mm) <= 2147.0
+}
+
+priv fn validate_rf_bend(b: RfBend, zones: [RfZone]) -> Option<str> {
+    let found_owner = false
+    let owner_flex = false
+    for z in zones {
+        if z.kind != "stiffener" && z.kind != "coverlay" && z.id == b.region_id {
+            found_owner = true
+            owner_flex = z.kind == "flex"
+            break
+        }
+    }
+    if !found_owner { return .Some("bend references missing region: ${b.id}") }
+    if !owner_flex { return .Some("bend must belong to a flex region: ${b.id}") }
+    if !std.f64.is_finite(b.radius_mm) || !(b.radius_mm > 0.0) { return .Some("bend radius must be positive: ${b.id}") }
+    if !rf_pt_in_range(b.start) || !rf_pt_in_range(b.end) {
+        return .Some("Out of range dimension")
+    }
+    if mm_to_nm(b.start.x_mm) == mm_to_nm(b.end.x_mm) && mm_to_nm(b.start.y_mm) == mm_to_nm(b.end.y_mm) {
+        return .Some("bend axis is degenerate: ${b.id}")
+    }
+    if !std.f64.is_finite(b.angle_deg) || !(std.f64.abs(b.angle_deg) <= 360.0) { return .Some("invalid bend angle: ${b.id}") }
+    if !std.f64.is_finite(b.neutral_axis_mm) || !(b.neutral_axis_mm >= -1.0) { return .Some("invalid neutral axis: ${b.id}") }
+    .None
+}
+
 priv fn handle_rigid_flex(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs } {
-    let .Some(bpath) = resolve_board_path(s, body, 1) else { return unhandled(c.kind) }
-    let root = read_companion(bpath)
-    let st = root.rigid_flex.clone()
+    let .Some(bpath) = resolve_board_path(s, body, 1) else { return missing_pcb_doc(s, part(body, 1), c.kind) }
+    let root = match load_companion(bpath) {
+        .Ok(d) => d,
+        .Err(why) => return refuse(INTERNAL, why),
+    }
+    let st = rf_state_from_companion(root)
     match c.kind {
         "kiapi.backplane.rigid_flex.GetRigidFlexState"
         | "kiapi.backplane.rigid_flex.ListStackupZones"
         | "kiapi.backplane.rigid_flex.ListBendLines" => encode_rf_reply(st, []),
         "kiapi.backplane.rigid_flex.SetRigidFlexEnabled" => {
-            if has(body, 2) { st.enabled = uint(body, 2) != 0 } else { st.enabled = true }
-            save_rf(bpath, mut root, st)
-            encode_rf_reply(st, [])
+            if !has(body, 2) { return refuse(BAD, "Specify enabled") }
+            let want = uint(body, 2) != 0
+            if want {
+                if !root.board_structure.is_empty() {
+                    let parsed = std.json.Value.parse(root.board_structure) catch { _ => std.json.Value.Null }
+                    if parsed.is_object() {
+                        let saved_opt: Option<std.json.Value> = if parsed.get_view("disabled_structure") is .Some(sv) { .Some(sv.to_owned()) } else { .None }
+                        if saved_opt is .Some(saved) {
+                            let without_dis = std.json.object()
+                            if parsed is .Object { keys, values } {
+                                for i in 0..keys.len() {
+                                    if keys[i] != "disabled_structure" { without_dis.push(keys[i], values[i].clone()) }
+                                }
+                            }
+                            let tmp_st = pcbnew.structure.parse(without_dis.finish()) catch {
+                                _ => return refuse(BAD, "New construction conflicts with disabled data")
+                            }
+                            let def_limits = pcbnew.structure.Limits {}
+                            if !pcbnew.structure.is_empty(tmp_st) || tmp_st.limits != def_limits {
+                                return refuse(BAD, "New construction conflicts with disabled data")
+                            }
+                            root.board_structure = std.json.encode(saved)
+                            if write_companion(bpath, root) is .Err(why) { return refuse(INTERNAL, why) }
+                            return encode_rf_reply(rf_state_from_companion(root), [])
+                        }
+                    }
+                }
+                if st.enabled { return encode_rf_reply(st, []) }
+                st.enabled = true
+                if save_rf_structure(bpath, mut root, st, "", false) is .Err(why) { return refuse(INTERNAL, why) }
+                encode_rf_reply(rf_state_from_companion(root), [])
+            } else {
+                if !root.board_structure.is_empty() && !structure_is_disabled(root) {
+                    let parsed = std.json.Value.parse(root.board_structure) catch { _ => std.json.Value.Null }
+                    if parsed.is_object() {
+                        let wrap = std.json.object()
+                        wrap.push("schema_version", std.json.Value.from_i64(1))
+                        wrap.push("stacks", jempty())
+                        wrap.push("regions", jempty())
+                        wrap.push("bends", jempty())
+                        wrap.push("stiffeners", jempty())
+                        wrap.push("coverlays", jempty())
+                        wrap.push("disabled_structure", parsed)
+                        root.board_structure = std.json.encode(wrap.finish())
+                        if write_companion(bpath, root) is .Err(why) { return refuse(INTERNAL, why) }
+                    }
+                }
+                encode_rf_reply(rf_state_from_companion(root), [])
+            }
         }
         "kiapi.backplane.rigid_flex.CreateStackupZone" => {
-            let z = decode_rf_zone(part(body, 2))
-            if z.id.is_empty() { z.id = "zone-${st.zones.len() + 1}" }
-            st.zones.retain { x => x.id != z.id }
-            st.zones.push(z)
+            if structure_is_disabled(root) { return refuse(BAD, "Enable rigid-flex before editing") }
+            let raw_z = part(body, 2)
+            let z = decode_rf_zone(raw_z)
+            if z.id.is_empty() { return refuse(BAD, "An id is required") }
+            for pt in z.outline { if !rf_pt_in_range(pt) { return refuse(BAD, "Out of range dimension") } }
+            for x in st.zones { if x.id == z.id { return refuse(BAD, "Duplicate zone") } }
+            let (z2, write_stack) = match apply_physical_stack(move z, raw_z, "", st, root.board_structure, true) {
+                .Ok(v) => v,
+                .Err(why) => return refuse(BAD, why),
+            }
+            let zid = z2.id.clone()
+            st.zones.push(z2)
             st.enabled = true
-            save_rf(bpath, mut root, st)
-            encode_rf_reply(st, [])
+            if save_rf_structure(bpath, mut root, st, zid, write_stack) is .Err(why) { return refuse(INTERNAL, why) }
+            encode_rf_reply(rf_state_from_companion(root), [])
         }
         "kiapi.backplane.rigid_flex.UpdateStackupZone" => {
-            let z = decode_rf_zone(part(body, 2))
-            if z.id.is_empty() { return refuse(BAD, "zone.id is required") }
+            if structure_is_disabled(root) { return refuse(BAD, "Enable rigid-flex before editing") }
+            let raw_z = part(body, 2)
+            let zid = text(raw_z, 1)
+            if zid.is_empty() { return refuse(BAD, "zone.id is required") }
             let found = false
+            let write_stack = false
             for i in 0..st.zones.len() {
-                if st.zones[i].id == z.id { st.zones[i] = z.clone(); found = true }
+                if st.zones[i].id == zid {
+                    let prev_sid = st.zones[i].stack_id.clone()
+                    let merged = merge_rf_zone(st.zones[i].clone(), raw_z)
+                    for pt in merged.outline { if !rf_pt_in_range(pt) { return refuse(BAD, "Out of range dimension") } }
+                    let (next_z, ws) = match apply_physical_stack(move merged, raw_z, prev_sid, st, root.board_structure, false) {
+                        .Ok(v) => v,
+                        .Err(why) => return refuse(BAD, why),
+                    }
+                    st.zones[i] = next_z
+                    write_stack = ws
+                    found = true
+                }
             }
-            if !found { return refuse(BAD, "stackup zone '${z.id}' not found") }
-            save_rf(bpath, mut root, st)
-            encode_rf_reply(st, [])
+            if !found { return refuse(BAD, "stackup zone '$zid' not found") }
+            if save_rf_structure(bpath, mut root, st, zid, write_stack) is .Err(why) { return refuse(INTERNAL, why) }
+            encode_rf_reply(rf_state_from_companion(root), [])
         }
         "kiapi.backplane.rigid_flex.DeleteStackupZone" => {
+            if structure_is_disabled(root) { return refuse(BAD, "Enable rigid-flex before editing") }
             let id = text(body, 2)
+            let found = false
+            let del_is_region = false
+            let del_stack_id = ""
+            for x in st.zones {
+                if x.id == id {
+                    found = true
+                    del_is_region = x.kind != "stiffener" && x.kind != "coverlay"
+                    del_stack_id = x.stack_id.clone()
+                    break
+                }
+            }
+            if !found { return refuse(BAD, "Unknown zone") }
+            if del_is_region {
+                for x in st.zones {
+                    if x.kind == "stiffener" && x.region_id == id {
+                        return refuse(BAD, "stiffener references missing region: ${x.id}")
+                    }
+                    if x.kind == "coverlay" && x.region_id == id {
+                        return refuse(BAD, "coverlay references missing region: ${x.id}")
+                    }
+                }
+                if !root.board_structure.is_empty() {
+                    let parsed = std.json.Value.parse(root.board_structure) catch { _ => std.json.Value.Null }
+                    if parsed.is_object() && parsed.get_view("films") is .Some(fa) && fa.is_array() {
+                        for fi in 0..fa.len() {
+                            if fa.at_view(fi) is .Some(fv) && js(fv, "region_id") == id {
+                                let fid = js(fv, "id")
+                                return refuse(BAD, "film references missing region: ${fid}")
+                            }
+                        }
+                    }
+                }
+                for b in st.bends {
+                    if b.region_id == id {
+                        return refuse(BAD, "bend references missing region: ${b.id}")
+                    }
+                }
+            }
             st.zones.retain { x => x.id != id }
-            save_rf(bpath, mut root, st)
-            encode_rf_reply(st, [])
+            let drop_stack = ""
+            let drop_region_seeds = ""
+            if del_is_region {
+                drop_region_seeds = id.clone()
+                let owned = "zone:$id"
+                if del_stack_id == owned {
+                    let still_used = false
+                    for x in st.zones {
+                        if x.kind != "stiffener" && x.kind != "coverlay" && x.stack_id == owned {
+                            still_used = true
+                            break
+                        }
+                    }
+                    if !still_used { drop_stack = owned }
+                }
+            }
+            if save_rf_structure(bpath, mut root, st, id, false, drop_stack, drop_region_seeds) is .Err(why) { return refuse(INTERNAL, why) }
+            encode_rf_reply(rf_state_from_companion(root), [])
         }
         "kiapi.backplane.rigid_flex.CreateBendLine" => {
-            let b = decode_rf_bend(part(body, 2))
-            if b.id.is_empty() { b.id = "bend-${st.bends.len() + 1}" }
-            st.bends.retain { x => x.id != b.id }
+            if structure_is_disabled(root) { return refuse(BAD, "Enable rigid-flex before editing") }
+            let bend_raw = part(body, 2)
+            if !has(bend_raw, 3) || !has(bend_raw, 4) || !has(bend_raw, 5) {
+                return refuse(BAD, "Missing bend endpoints or angle")
+            }
+            let b = decode_rf_bend(bend_raw)
+            if b.id.is_empty() { return refuse(BAD, "An id is required") }
+            for x in st.bends { if x.id == b.id { return refuse(BAD, "Duplicate id: ${b.id}") } }
+            if !has(bend_raw, 8) {
+                let next_seq: i64 = 0
+                for x in st.bends {
+                    if x.sequence >= next_seq {
+                        if x.sequence >= 2147483647 { return refuse(BAD, "Bend sequence exhausted") }
+                        next_seq = x.sequence + 1
+                    }
+                }
+                b.sequence = next_seq
+            } else {
+                for x in st.bends { if x.sequence == b.sequence { return refuse(BAD, "duplicate bend sequence: ${b.sequence}") } }
+            }
+            if validate_rf_bend(b, st.zones.view_of()) is .Some(why) { return refuse(BAD, why) }
+            let bid = b.id.clone()
             st.bends.push(b)
             st.enabled = true
-            save_rf(bpath, mut root, st)
-            encode_rf_reply(st, [])
+            if save_rf_bends_only(bpath, mut root, st.bends.view_of(), bid) is .Err(why) { return refuse(INTERNAL, why) }
+            encode_rf_reply(rf_state_from_companion(root), [])
         }
         "kiapi.backplane.rigid_flex.UpdateBendLine" => {
-            let b = decode_rf_bend(part(body, 2))
-            if b.id.is_empty() { return refuse(BAD, "bend.id is required") }
+            if structure_is_disabled(root) { return refuse(BAD, "Enable rigid-flex before editing") }
+            let raw_b = part(body, 2)
+            let bid = text(raw_b, 1)
+            if bid.is_empty() { return refuse(BAD, "bend.id is required") }
             let found = false
             for i in 0..st.bends.len() {
-                if st.bends[i].id == b.id { st.bends[i] = b.clone(); found = true }
+                if st.bends[i].id == bid {
+                    let merged = merge_rf_bend(st.bends[i].clone(), raw_b)
+                    if validate_rf_bend(merged, st.zones.view_of()) is .Some(why) { return refuse(BAD, why) }
+                    for x in st.bends {
+                        if x.id != bid && x.sequence == merged.sequence {
+                            return refuse(BAD, "duplicate bend sequence: ${merged.sequence}")
+                        }
+                    }
+                    st.bends[i] = merged
+                    found = true
+                }
             }
-            if !found { return refuse(BAD, "bend line '${b.id}' not found") }
-            save_rf(bpath, mut root, st)
-            encode_rf_reply(st, [])
+            if !found { return refuse(BAD, "bend line '$bid' not found") }
+            if save_rf_bends_only(bpath, mut root, st.bends.view_of(), bid) is .Err(why) { return refuse(INTERNAL, why) }
+            encode_rf_reply(rf_state_from_companion(root), [])
         }
         "kiapi.backplane.rigid_flex.DeleteBendLine" => {
+            if structure_is_disabled(root) { return refuse(BAD, "Enable rigid-flex before editing") }
             let id = text(body, 2)
+            let before_len = st.bends.len()
             st.bends.retain { x => x.id != id }
-            save_rf(bpath, mut root, st)
-            encode_rf_reply(st, [])
+            if st.bends.len() == before_len { return refuse(BAD, "Unknown bend") }
+            if save_rf_bends_only(bpath, mut root, st.bends.view_of(), id) is .Err(why) { return refuse(INTERNAL, why) }
+            encode_rf_reply(rf_state_from_companion(root), [])
         }
         "kiapi.backplane.rigid_flex.SetFoldPreview" => {
             if has(body, 2) { st.folded = uint(body, 2) != 0 }
@@ -501,7 +1538,7 @@ priv fn handle_rigid_flex(s: Server, c: Call, body: [u8]) -> Reply needs { std.s
                     if st.bends[i].id == bid { st.bends[i].preview_angle_deg = ang }
                 }
             }
-            save_rf(bpath, mut root, st)
+            if save_rf(bpath, mut root, st) is .Err(why) { return refuse(INTERNAL, why) }
             encode_rf_reply(st, [])
         }
         "kiapi.backplane.rigid_flex.RunRigidFlexDrc" => {
@@ -712,12 +1749,16 @@ priv fn parse_fp_pose(btext: str, nodes: [kicad_sexpr.Node], fp_node: u64) -> (s
     let j = fp_node + 2
     while j < nodes[fp_node].after {
         let h = head(btext, nodes, j)
-        if h == "at" && j + 3 < nodes[j].after {
-            x = kicad_scene.nano(btext[nodes[j + 2].start..nodes[j + 2].end].clone())
-            y = kicad_scene.nano(btext[nodes[j + 3].start..nodes[j + 3].end].clone())
-            if j + 4 < nodes[j].after {
-                a = kicad_scene.nano(btext[nodes[j + 4].start..nodes[j + 4].end].clone())
+        if h == "at" {
+            x = fp_mm(btext, nodes, j, 0)
+            y = fp_mm(btext, nodes, j, 1)
+            a = fp_mm(btext, nodes, j, 2)
+        } else if h == "transform" {
+            if kicad_sexpr.child(btext, nodes, j, "translate") is .Some(t) {
+                x = fp_mm(btext, nodes, t, 0)
+                y = fp_mm(btext, nodes, t, 1)
             }
+            if kicad_sexpr.child(btext, nodes, j, "rotate") is .Some(r) { a = fp_mm(btext, nodes, r, 0) }
         } else if (h == "property" || h == "fp_text") && j + 3 < nodes[j].after {
             let k = kicad_scene.unquote(btext[nodes[j + 2].start..nodes[j + 2].end].clone())
             let v = kicad_scene.unquote(btext[nodes[j + 3].start..nodes[j + 3].end].clone())
@@ -730,6 +1771,10 @@ priv fn parse_fp_pose(btext: str, nodes: [kicad_sexpr.Node], fp_node: u64) -> (s
 
 priv fn move_footprint_in_pcb(btext: str, ref_des: str, has_x: bool, nx: f64, has_y: bool, ny: f64, has_rot: bool, nrot: f64) -> Option<str> {
     let nodes = kicad_sexpr.parse(btext) catch { _ => return .None }
+    if nodes.is_empty() { return .None }
+    let legacy = if kicad_sexpr.child(btext, nodes, 0, "version") is .Some(v) && v + 2 < nodes[v].after {
+        (std.num.parse_i64(atom(btext, nodes, v + 2)) ?? 0) < LIBRARY_PLACES
+    } else { true }
     for i in 0..nodes.len() {
         if head(btext, nodes, i) != "footprint" { continue }
         let (name, cur_x, cur_y, cur_a) = parse_fp_pose(btext, nodes, i)
@@ -739,12 +1784,12 @@ priv fn move_footprint_in_pcb(btext: str, ref_des: str, has_x: bool, nx: f64, ha
         let dy: i64 = if has_y { (ny * 1_000_000.0).to_i64() - cur_y } else { 0 }
         let updated = fp_slice
         if dx != 0 || dy != 0 {
-            updated = kicad_scene.moved(updated, dx, dy, false) catch { _ => return .None }
+            updated = kicad_scene.moved(updated, dx, dy, legacy) catch { _ => return .None }
         }
         if has_rot {
             let da = (nrot * 1_000_000.0).to_i64() - cur_a
             if da != 0 {
-                updated = kicad_scene.rotated(updated, da, cur_x + dx, cur_y + dy, false, false) catch { _ => return .None }
+                updated = kicad_scene.rotated(updated, da, cur_x + dx, cur_y + dy, legacy, false) catch { _ => return .None }
             }
         }
         let out = btext[0..nodes[i].start].clone()
@@ -753,6 +1798,23 @@ priv fn move_footprint_in_pcb(btext: str, ref_des: str, has_x: bool, nx: f64, ha
         return .Some(out)
     }
     .None
+}
+
+test "assembly moves keep legacy points and zones in board coordinates" {
+    let src = r#"(kicad_pcb (version 20260615) (footprint "X" (at 10 20 90) (property "Reference" "J1")
+        (point (at 10 17) (size 1)) (zone (polygon (pts (xy 10 17) (xy 11 17) (xy 11 18))))))"#
+    let changed = move_footprint_in_pcb(src, "J1", true, 30.0, false, 0.0, true, 180.0) ?? ""
+    assert changed.contains("(at 30 20 180)")
+    assert changed.contains("(point (at 27 20)")
+    assert changed.contains("(xy 27 20)")
+}
+
+test "assembly moves use the existing transform and keep local points" {
+    let src = r#"(kicad_pcb (version 20260616) (footprint "X" (transform (translate 10 20) (rotate 90) (scale 1 1))
+        (property "Reference" "J1") (point (at 3 0) (size 1))))"#
+    let changed = move_footprint_in_pcb(src, "J1", true, 30.0, false, 0.0, true, 180.0) ?? ""
+    assert changed.contains("(translate 30 20) (rotate 180)")
+    assert changed.contains("(point (at 3 0)")
 }
 
 priv fn native_destination(path: str) -> bool {
@@ -764,7 +1826,7 @@ priv fn assembly_failure(reason: str) -> Reply {
     encode_assembly_reply(2, "", "", reason, "")
 }
 
-priv fn handle_assembly(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Env } {
+priv fn handle_assembly(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     match c.kind {
         "kiapi.backplane.OpenAssemblyTab"
         | "kiapi.backplane.ListAssemblyTabs"
@@ -774,6 +1836,7 @@ priv fn handle_assembly(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys
         "kiapi.backplane.GetAssembly" => {
             let p = text(body, 1)
             let m = load_assembly_manifest(s, p, text(body, 2)) catch { Failed { why } => return assembly_failure(why) }
+            let _ = std.json.Value.parse(m) catch { std.json.Bad { at, .. } => return assembly_failure("manifest_json invalid at byte $at") }
             encode_assembly_reply(1, p, m, "", "")
         }
         "kiapi.backplane.SaveAssembly" => {
@@ -910,7 +1973,7 @@ priv fn handle_assembly(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys
             let p = text(body, 1)
             let m = load_assembly_manifest(s, p, text(body, 2)) catch { Failed { why } => return assembly_failure(why) }
             let boxes: Vec<AsmBox> = []
-            let parsed = std.json.Value.parse(m) catch { std.json.Bad { .. } => std.json.Value.Null }
+            let parsed = std.json.Value.parse(m) catch { std.json.Bad { at, .. } => return assembly_failure("manifest_json invalid at byte $at") }
             let resolved = asm_resolve_for_collisions(parsed) catch { Failed { why } => return assembly_failure(why) }
             if resolved.is_object() {
                 if resolved.get_view("instances") is .Some(arr) {
@@ -930,6 +1993,13 @@ priv fn handle_assembly(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys
                                         let ox = jf(el, "x_mm", 0.0)
                                         let oy = jf(el, "y_mm", 0.0)
                                         boxes.push(AsmBox { id, min_x: ox + eb.0, min_y: oy + eb.1, max_x: ox + eb.2, max_y: oy + eb.3 })
+                                    }
+                                } else {
+                                    let src = js(el, "source")
+                                    if !src.is_empty() {
+                                        let full = if p.is_empty() { normalize_path(src) } else { file_from(cut(p).0, src) }
+                                        let ok = std.sys.Fs.exists(full) catch { _ => false }
+                                        if !ok { return assembly_failure("missing source: $src") }
                                     }
                                 }
                             }
@@ -1421,4 +2491,633 @@ test "CheckAssemblyCollisions native manifest bounds and rotated transform via m
     assert std.f64.abs(b1.min_y - 5.0) < 1e-6 && std.f64.abs(b1.max_y - 25.0) < 1e-6
     let clr = asm_box_clearance(b0, b1)
     assert clr < 0.0
+}
+
+test "companion metadata retains rigid-flex extensions on viewer changes" {
+    provide { std.sys.MemFs() } {
+        let board = "/viewer.kicad_pcb"
+        let file = companion_path(board)
+        let raw = r#"{"enabled":true,"zones":[{"id":"a","future_zone":7}],"future_state":42}"#
+        let flat = r#"{"rigid_flex":STATE}"#.replace("STATE", raw)
+        let nested = r#"{"extensions":{"root":ROOT}}"#.replace("ROOT", flat)
+        for input in [flat, nested] {
+            std.sys.write_text(file, input)?
+            let .Ok(doc) = load_companion(board) else { assert false; return }
+            doc.viewer_construction_view = true
+            doc.has_viewer_state = true
+            assert write_companion(board, doc).is_ok()
+            let saved = std.json.Value.parse(std.sys.Fs.read_text(file)?)?
+            let ext = saved.get_view("extensions") ?? std.json.Value.Null
+            let root = ext.get_view("root") ?? std.json.Value.Null
+            assert (root.get_view("viewer_construction_view") ?? std.json.Value.Null).as_bool() == .Some(true)
+            assert (root.get_view("rigid_flex") ?? std.json.Value.Null).to_owned().encode() == raw
+        }
+    }
+}
+
+test "companion metadata preserves v1/v2 extensions, unknown keys, flat format, and refuses corrupt files" {
+    provide { std.sys.MemFs() } {
+        // 1. KiCad v1 items.root format stays v1 (preserving legacy custom_properties & integer outline coords)
+        let b1 = "/v1.kicad_pcb"
+        let v1_json = r#"{"format":"backplane-kicad-metadata","version":1,"extra_top":42,"items":{"root":{"board_structure":{"schema_version":1,"stacks":[{"id":"rigid","name":"rigid","kind":"rigid","copper_layers":[0,2],"materials":[],"layers":[]}],"regions":[{"id":"r1","name":"r1","stack_id":"rigid","shape":{"outline":[[0,0],[20000000,0],[20000000,10000000],[0,10000000]],"holes":[]}}],"boundaries":[],"region_seeds":[],"bends":[],"stiffeners":[],"coverlays":[]},"keep_root":"ok"},"item-1":{"custom_properties":{"k":"v"},"note":"keep"}}}"#
+        std.sys.write_text("${b1}.backplane.json", v1_json)?
+        let .Ok(c1) = load_companion(b1) else { assert false; return }
+        assert c1.version == 1 && c1.board_structure.contains("\"rigid\"")
+        c1.viewer_construction_view = true
+        c1.has_viewer_state = true
+        assert write_companion(b1, c1).is_ok()
+        let saved1_text = std.sys.Fs.read_text("${b1}.backplane.json")?
+        assert !saved1_text.contains("20000000.0")
+        let saved1 = std.json.Value.parse(saved1_text)?
+        assert (saved1.get_view("format") ?? std.json.Value.Null).as_str() == .Some("backplane-kicad-metadata")
+        assert (saved1.get_view("version") ?? std.json.Value.Null).as_i64() == .Some(1)
+        assert (saved1.get_view("extra_top") ?? std.json.Value.Null).as_i64() == .Some(42)
+        let items1 = saved1.get_view("items") ?? std.json.Value.Null
+        let root1 = items1.get_view("root") ?? std.json.Value.Null
+        assert (root1.get_view("keep_root") ?? std.json.Value.Null).as_str() == .Some("ok")
+        let bs1 = (root1.get_view("board_structure") ?? std.json.Value.Null).to_owned()
+        assert bs1.is_object()
+        assert (try pcbnew.structure.parse(bs1)).is_ok()
+        assert (root1.get_view("viewer_construction_view") ?? std.json.Value.Null).as_bool() == .Some(true)
+        assert ((items1.get_view("item-1") ?? std.json.Value.Null).get_view("custom_properties") ?? std.json.Value.Null).is_object()
+        let .Ok(c1b) = load_companion(b1) else { assert false; return }
+        assert c1b.version == 1 && c1b.board_structure.contains("\"rigid\"") && c1b.viewer_construction_view
+
+        // 2. Legacy flat Blood format still loads and writes v2 without duplicate keys
+        let b2 = "/flat.kicad_pcb"
+        let flat_json = r#"{"board_structure":"{\"schema_version\":1,\"regions\":[]}","viewer_folded_view":true,"legacy_extra":"yes"}"#
+        std.sys.write_text("${b2}.backplane.json", flat_json)?
+        let .Ok(c2) = load_companion(b2) else { assert false; return }
+        assert c2.board_structure.contains("schema_version") && c2.viewer_folded_view
+        assert write_companion(b2, c2).is_ok()
+        let saved2 = std.json.Value.parse(std.sys.Fs.read_text("${b2}.backplane.json")?)?
+        assert (saved2.get_view("version") ?? std.json.Value.Null).as_i64() == .Some(2)
+        assert (saved2.get_view("legacy_extra") ?? std.json.Value.Null).as_str() == .Some("yes")
+        assert ((saved2.get_view("extensions") ?? std.json.Value.Null).get_view("root") ?? std.json.Value.Null).get_view("board_structure").is_some()
+
+        // 3. Corrupt file and non-object root/item records are refused (not wiped)
+        let b3 = "/corrupt.kicad_pcb"
+        std.sys.write_text("${b3}.backplane.json", "{not valid json")?
+        assert load_companion(b3).is_err()
+        assert std.sys.Fs.read_text("${b3}.backplane.json")? == "{not valid json"
+        let b4 = "/badroot.kicad_pcb"
+        std.sys.write_text("${b4}.backplane.json", r#"{"format":"backplane-kicad-metadata","version":2,"extensions":{"root":[1]}}"#)?
+        assert load_companion(b4).is_err()
+
+        // 4. Untagged extensions.root (as in routes_tests.blood) preserves board_structure across viewer toggle
+        let b5 = "/untagged.kicad_pcb"
+        let untagged = r#"{"extensions":{"root":{"board_structure":{"schema_version":1,"stacks":[{"id":"rigid","name":"rigid","kind":"rigid","copper_layers":[0,2],"materials":[],"layers":[]}],"regions":[{"id":"r1","name":"r1","stack_id":"rigid","shape":{"outline":[[0,0],[20000000,0],[20000000,10000000],[0,10000000]],"holes":[]}}],"boundaries":[],"region_seeds":[],"bends":[],"stiffeners":[],"coverlays":[]}}}}"#
+        std.sys.write_text("${b5}.backplane.json", untagged)?
+        let .Ok(c5) = load_companion(b5) else { assert false; return }
+        assert c5.version == 2 && c5.board_structure.contains("\"rigid\"")
+        c5.viewer_construction_view = true
+        c5.has_viewer_state = true
+        assert write_companion(b5, c5).is_ok()
+        let saved5 = std.json.Value.parse(std.sys.Fs.read_text("${b5}.backplane.json")?)?
+        let bs5 = (((saved5.get_view("extensions") ?? std.json.Value.Null).get_view("root") ?? std.json.Value.Null).get_view("board_structure") ?? std.json.Value.Null).to_owned()
+        assert bs5.is_object() && (try pcbnew.structure.parse(bs5)).is_ok()
+
+        // 5. Foreign format and ambiguous dual items+extensions are refused unchanged
+        let b6 = "/foreign.kicad_pcb"
+        std.sys.write_text("${b6}.backplane.json", r#"{"format":"other-tool","data":1}"#)?
+        assert load_companion(b6).is_err()
+        let b7 = "/mixed.kicad_pcb"
+        std.sys.write_text("${b7}.backplane.json", r#"{"format":"backplane-kicad-metadata","version":2,"items":{"root":{}},"extensions":{"root":{}}}"#)?
+        assert load_companion(b7).is_err()
+    }
+}
+
+test "DeriveBoardStructurePartition derives from live Edge.Cuts and guards active transactions" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty, std.tasks.Tasks.Deterministic, pcbnew.ems.Card.None } {
+        let pcb = r#"(kicad_pcb (version 20261031) (general (thickness 1.6)) (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (44 "Edge.Cuts" user)) (gr_rect (start 0 0) (end 20 10) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts") (uuid "00000000-0000-4000-8000-000000000001")))"#
+        let bpath = "/derive.kicad_pcb"
+        std.sys.write_text(bpath, pcb)?
+        let s = server("")
+        assert preload(mut s, bpath).is_none()
+        let spec = std.bytes.Bytes.new()
+        put_uint(mut spec, 1, DOC_PCB)
+        put_text(mut spec, 4, "derive.kicad_pcb")
+        let input = r#"{"schema_version":1,"stacks":[{"id":"rigid","name":"rigid","kind":"rigid","copper_layers":[0,2],"materials":[{"id":"m1","category":"copper","material":"Copper","thickness_nm":35000,"min_thickness_nm":35000,"max_thickness_nm":35000},{"id":"m2","category":"dielectric","material":"FR4","thickness_nm":1530000,"min_thickness_nm":1530000,"max_thickness_nm":1530000},{"id":"m3","category":"copper","material":"Copper","thickness_nm":35000,"min_thickness_nm":35000,"max_thickness_nm":35000}],"layers":[{"material_id":"m1","global_copper_layer":0,"z_offset_nm":0},{"material_id":"m2","global_copper_layer":-1,"z_offset_nm":35000},{"material_id":"m3","global_copper_layer":2,"z_offset_nm":1565000}]}],"regions":[{"id":"r1","name":"r1","stack_id":"rigid","shape":{"outline":[[0,0],[20000000,0],[20000000,10000000],[0,10000000]],"holes":[]}}],"boundaries":[],"region_seeds":[],"bends":[],"stiffeners":[],"coverlays":[]}"#
+        // 1. validate_only=true derives without writing companion
+        let req_val = std.bytes.Bytes.new()
+        put_message(mut req_val, 1, spec.clone())
+        put_text(mut req_val, 2, input)
+        put_bool(mut req_val, 3, true)
+        let r_val = run_v1(mut s, Call { kind: "kiapi.backplane.DeriveBoardStructurePartition", client: "c", actor: "a", arrived: 0, now: 0 }, req_val.view_of())
+        if r_val.code != OK { assert r_val.words == "" }
+        assert r_val.code == OK && uint(r_val.body.view_of(), 2) == 1
+        assert text(r_val.body.view_of(), 1).contains("\"regions\"")
+        assert !(std.sys.Fs.exists("${bpath}.backplane.json") ?? true)
+        // 2. Active transaction blocks non-validate derive
+        let tx = Tx { actor: "a", id: "tx1", base: 0, edits: [] }
+        s.docs[0].txs.push(move tx)
+        let req_write = std.bytes.Bytes.new()
+        put_message(mut req_write, 1, spec.clone())
+        put_text(mut req_write, 2, input)
+        let r_tx = run_v1(mut s, Call { kind: "kiapi.backplane.DeriveBoardStructurePartition", client: "c", actor: "a", arrived: 0, now: 0 }, req_write.view_of())
+        assert r_tx.code == BAD && r_tx.words.contains("transaction")
+        s.docs[0].txs = []
+        // 3. Clean derive persists v2 companion
+        let r_ok = run_v1(mut s, Call { kind: "kiapi.backplane.DeriveBoardStructurePartition", client: "c", actor: "a", arrived: 0, now: 0 }, req_write.view_of())
+        assert r_ok.code == OK && (std.sys.Fs.exists("${bpath}.backplane.json") ?? false)
+        // 4. MoveAssemblyComponent stays unreachable (UNIMPLEMENTED)
+        let r_move = run_v1(mut s, Call { kind: "kiapi.backplane.MoveAssemblyComponent", client: "c", actor: "a", arrived: 0, now: 0 }, req_write.view_of())
+        assert r_move.code == UNIMPLEMENTED
+    }
+}
+
+test "structure, rigid-flex, and assembly validation errors match KiCad 17.4" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty, std.tasks.Tasks.Deterministic, pcbnew.ems.Card.None } {
+        let bpath = "/val_board.kicad_pcb"
+        let pcb = "(kicad_pcb (version 20240108) (generator \"pcbnew\")\n  (layers (0 \"F.Cu\" signal) (44 \"Edge.Cuts\" user))\n  (gr_rect (start 0 0) (end 20 10) (layer \"Edge.Cuts\") (width 0.1))\n)\n"
+        std.sys.write_text(bpath, pcb)?
+        let s = server("test")
+        assert preload(mut s, bpath).is_none()
+        let spec = std.bytes.Bytes.new()
+        put_uint(mut spec, 1, DOC_PCB)
+        put_text(mut spec, 4, "val_board.kicad_pcb")
+
+        // 1. ValidateBoardStructure & SetBoardStructure reject empty and malformed JSON with BAD
+        let req_empty = std.bytes.Bytes.new()
+        put_message(mut req_empty, 1, spec.clone())
+        let rv_empty = run_v1(mut s, Call { kind: "kiapi.backplane.ValidateBoardStructure", client: "c", actor: "a", arrived: 0, now: 0 }, req_empty.view_of())
+        assert rv_empty.code == BAD
+        let rs_empty = run_v1(mut s, Call { kind: "kiapi.backplane.SetBoardStructure", client: "c", actor: "a", arrived: 0, now: 0 }, req_empty.view_of())
+        assert rs_empty.code == BAD
+        let req_bad = std.bytes.Bytes.new()
+        put_message(mut req_bad, 1, spec.clone())
+        put_text(mut req_bad, 2, "{")
+        let rv_bad = run_v1(mut s, Call { kind: "kiapi.backplane.ValidateBoardStructure", client: "c", actor: "a", arrived: 0, now: 0 }, req_bad.view_of())
+        assert rv_bad.code == BAD
+        let rs_bad = run_v1(mut s, Call { kind: "kiapi.backplane.SetBoardStructure", client: "c", actor: "a", arrived: 0, now: 0 }, req_bad.view_of())
+        assert rs_bad.code == BAD
+
+        // 2. DeleteBendLine unknown id & CreateBendLine missing endpoints/angle return BAD
+        let req_del = std.bytes.Bytes.new()
+        put_message(mut req_del, 1, spec.clone())
+        put_text(mut req_del, 2, "no-such-bend")
+        let r_del = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.DeleteBendLine", client: "c", actor: "a", arrived: 0, now: 0 }, req_del.view_of())
+        assert r_del.code == BAD
+        let req_cb = std.bytes.Bytes.new()
+        put_message(mut req_cb, 1, spec.clone())
+        let bend_empty = std.bytes.Bytes.new()
+        put_text(mut bend_empty, 1, "b1")
+        put_message(mut req_cb, 2, bend_empty)
+        let r_cb = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.CreateBendLine", client: "c", actor: "a", arrived: 0, now: 0 }, req_cb.view_of())
+        assert r_cb.code == BAD
+
+        // 3. GetAssembly bad JSON returns CS_FAILED (status=2)
+        let req_ga = std.bytes.Bytes.new()
+        put_text(mut req_ga, 2, "{")
+        let r_ga = run_v1(mut s, Call { kind: "kiapi.backplane.GetAssembly", client: "c", actor: "a", arrived: 0, now: 0 }, req_ga.view_of())
+        assert r_ga.code == OK && uint(r_ga.body.view_of(), 1) == 2
+
+        // 4. CheckAssemblyCollisions missing source returns CS_FAILED (status=2)
+        let req_cc = std.bytes.Bytes.new()
+        put_text(mut req_cc, 2, r#"{"schema":1,"instances":[{"id":"b","source":"/no/such/board.kicad_pcb"}]}"#)
+        let r_cc = run_v1(mut s, Call { kind: "kiapi.backplane.CheckAssemblyCollisions", client: "c", actor: "a", arrived: 0, now: 0 }, req_cc.view_of())
+        assert r_cc.code == OK && uint(r_cc.body.view_of(), 1) == 2 && text(r_cc.body.view_of(), 5).contains("missing source")
+    }
+}
+
+test "rigid_flex derives from board_structure and writes mutations back to board_structure" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty, std.tasks.Tasks.Deterministic, pcbnew.ems.Card.None } {
+        let bpath = "/rf_sync.kicad_pcb"
+        let pcb = "(kicad_pcb (version 20240108) (generator \"pcbnew\")\n  (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal) (44 \"Edge.Cuts\" user))\n  (gr_rect (start 0 0) (end 100 40) (layer \"Edge.Cuts\") (width 0.1))\n)\n"
+        std.sys.write_text(bpath, pcb)?
+        let v1_comp = r#"{"format":"backplane-kicad-metadata","version":1,"items":{"root":{"board_structure":{"schema_version":1,"stacks":[{"id":"flex","name":"flex","kind":"flex","copper_layers":[0,2],"materials":[{"id":"m0","category":"dielectric","material":"Polyimide","thickness_nm":200000}],"layers":[{"material_id":"m0","global_copper_layer":-1,"offset_nm":0}]}],"regions":[{"id":"flex","name":"Flex strip","stack_id":"flex","shape":{"outline":[[50000000,20000000],[75000000,20000000],[75000000,40000000],[50000000,40000000]],"holes":[]}}],"boundaries":[],"region_seeds":[],"bends":[{"id":"fold-1","region_id":"flex","start":[55000000,40000000],"end":[55000000,20000000],"angle_degrees":90.0,"inner_radius_mm":2.0,"moving_side_left":true,"neutral_axis_offset_mm":-1.0,"sequence":0}],"stiffeners":[],"coverlays":[]}}}}"#
+        std.sys.write_text("${bpath}.backplane.json", v1_comp)?
+        let s = server("test")
+        assert preload(mut s, bpath).is_none()
+        let spec = std.bytes.Bytes.new()
+        put_uint(mut spec, 1, DOC_PCB)
+        put_text(mut spec, 4, "rf_sync.kicad_pcb")
+
+        // 1. GetRigidFlexState derives enabled, fraction=1.0, zone flex, bend fold-1 from board_structure
+        let req_get = std.bytes.Bytes.new()
+        put_message(mut req_get, 1, spec.clone())
+        let rg = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.GetRigidFlexState", client: "c", actor: "a", arrived: 0, now: 0 }, req_get.view_of())
+        assert rg.code == OK && uint(rg.body.view_of(), 1) == 1
+        assert std.f64.abs(double(rg.body.view_of(), 5) - 1.0) < 1e-6
+        assert every(rg.body.view_of(), 2).len() == 1
+        assert every(rg.body.view_of(), 3).len() == 1
+        let b0 = every(rg.body.view_of(), 3)[0]
+        assert text(rg.body.view_of()[b0.from..b0.to], 1) == "fold-1"
+
+        // 2. CreateBendLine writes back to board_structure and stays parseable by pcbnew.structure.parse
+        let bm = std.bytes.Bytes.new()
+        put_text(mut bm, 1, "fold-2")
+        put_text(mut bm, 2, "flex")
+        let p0 = std.bytes.Bytes.new(); put_double(mut p0, 1, 70.0); put_double(mut p0, 2, 40.0)
+        let p1 = std.bytes.Bytes.new(); put_double(mut p1, 1, 70.0); put_double(mut p1, 2, 20.0)
+        put_message(mut bm, 3, p0); put_message(mut bm, 4, p1); put_double(mut bm, 5, 90.0); put_double(mut bm, 6, 2.0)
+        let req_cb = std.bytes.Bytes.new()
+        put_message(mut req_cb, 1, spec.clone())
+        put_message(mut req_cb, 2, bm)
+        let rcb = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.CreateBendLine", client: "c", actor: "a", arrived: 0, now: 0 }, req_cb.view_of())
+        assert rcb.code == OK && every(rcb.body.view_of(), 3).len() == 2
+        let rbs = run_v1(mut s, Call { kind: "kiapi.backplane.GetBoardStructure", client: "c", actor: "a", arrived: 0, now: 0 }, req_get.view_of())
+        assert rbs.code == OK && text(rbs.body.view_of(), 1).contains("fold-2")
+        let parsed_val = std.json.Value.parse(text(rbs.body.view_of(), 1))?
+        let parsed_st = pcbnew.structure.parse(parsed_val) catch { _ => { assert false; pcbnew.structure.Structure {} } }
+        assert parsed_st.bends.len() == 2
+
+        // 3. SetRigidFlexEnabled requires field 2 (Specify enabled) and toggles disabled_structure
+        let r_no_en = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.SetRigidFlexEnabled", client: "c", actor: "a", arrived: 0, now: 0 }, req_get.view_of())
+        assert r_no_en.code == BAD
+        let req_dis = std.bytes.Bytes.new()
+        put_message(mut req_dis, 1, spec.clone())
+        push_varint(mut req_dis, 2u64 << 3)
+        push_varint(mut req_dis, 0)
+        let r_dis = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.SetRigidFlexEnabled", client: "c", actor: "a", arrived: 0, now: 0 }, req_dis.view_of())
+        assert r_dis.code == OK && uint(r_dis.body.view_of(), 1) == 0 && every(r_dis.body.view_of(), 3).is_empty()
+        let req_en = std.bytes.Bytes.new()
+        put_message(mut req_en, 1, spec.clone())
+        put_bool(mut req_en, 2, true)
+        let r_en = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.SetRigidFlexEnabled", client: "c", actor: "a", arrived: 0, now: 0 }, req_en.view_of())
+        assert r_en.code == OK && uint(r_en.body.view_of(), 1) == 1 && every(r_en.body.view_of(), 3).len() == 2
+
+        // 4. Preserve region holes, stiffener metadata, and omitted moving_side_left (= true) across bend edits
+        let rich = r#"{"format":"backplane-kicad-metadata","version":1,"items":{"root":{"board_structure":{"schema_version":1,"stacks":[{"id":"flex","name":"flex","kind":"flex","copper_layers":[0,2],"materials":[{"id":"m0","category":"dielectric","material":"Polyimide","thickness_nm":200000}],"layers":[{"material_id":"m0","global_copper_layer":-1,"offset_nm":0}]}],"regions":[{"id":"flex","name":"Flex","stack_id":"flex","shape":{"outline":[[0,0],[40000000,0],[40000000,20000000],[0,20000000]],"holes":[[[5000000,5000000],[10000000,5000000],[10000000,10000000],[5000000,10000000]]]}}],"bends":[{"id":"b1","region_id":"flex","start":[20000000,0],"end":[20000000,20000000],"angle_degrees":90.0,"inner_radius_mm":2.0,"neutral_axis_offset_mm":-1.0,"sequence":1}],"stiffeners":[{"id":"st1","region_id":"flex","top":false,"material":"FR4","thickness_nm":800000,"adhesive":"3M467","adhesive_thickness_nm":50000,"role":"connector_support","support_targets":["J1"],"shape":{"outline":[[0,0],[10000000,0],[10000000,10000000],[0,10000000]],"holes":[]}}],"coverlays":[]}}}}"#
+        std.sys.write_text("${bpath}.backplane.json", rich)?
+        let r_en2 = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.SetRigidFlexEnabled", client: "c", actor: "a", arrived: 0, now: 0 }, req_en.view_of())
+        assert r_en2.code == OK
+        let b1_pre = every(r_en2.body.view_of(), 3)[0]
+        assert uint(r_en2.body.view_of()[b1_pre.from..b1_pre.to], 7) == 1
+        let r_cb2 = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.CreateBendLine", client: "c", actor: "a", arrived: 0, now: 0 }, req_cb.view_of())
+        assert r_cb2.code == OK
+        let b1_post = every(r_cb2.body.view_of(), 3)[0]
+        assert uint(r_cb2.body.view_of()[b1_post.from..b1_post.to], 7) == 1
+        let after_rich = std.sys.Fs.read_text("${bpath}.backplane.json")?
+        assert after_rich.contains("5000000") && after_rich.contains("3M467") && after_rich.contains("connector_support") && after_rich.contains("support_targets")
+
+        // 4b. Partial UpdateBendLine (angle + explicit sequence 0) preserves endpoints/region/radius/side/neutral; name-only UpdateStackupZone preserves outline/stack/holes
+        let ub = std.bytes.Bytes.new()
+        put_text(mut ub, 1, "fold-2")
+        put_double(mut ub, 5, 45.0)
+        push_varint(mut ub, 8u64 << 3)
+        push_varint(mut ub, 0)
+        let req_ub = std.bytes.Bytes.new()
+        put_message(mut req_ub, 1, spec.clone())
+        put_message(mut req_ub, 2, ub)
+        let r_ub = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.UpdateBendLine", client: "c", actor: "a", arrived: 0, now: 0 }, req_ub.view_of())
+        assert r_ub.code == OK
+        let b2_item = every(r_ub.body.view_of(), 3)[1]
+        let b2_raw = r_ub.body.view_of()[b2_item.from..b2_item.to]
+        assert text(b2_raw, 2) == "flex" && std.f64.abs(double(part(b2_raw, 3), 1) - 70.0) < 1e-6 && std.f64.abs(double(b2_raw, 5) - 45.0) < 1e-6 && int(b2_raw, 8) == 0
+
+        let uz = std.bytes.Bytes.new()
+        put_text(mut uz, 1, "flex")
+        put_text(mut uz, 2, "Flex renamed")
+        let req_uz = std.bytes.Bytes.new()
+        put_message(mut req_uz, 1, spec.clone())
+        put_message(mut req_uz, 2, uz)
+        let r_uz = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.UpdateStackupZone", client: "c", actor: "a", arrived: 0, now: 0 }, req_uz.view_of())
+        assert r_uz.code == OK
+        let z0_item = every(r_uz.body.view_of(), 2)[0]
+        let z0_raw = r_uz.body.view_of()[z0_item.from..z0_item.to]
+        assert text(z0_raw, 2) == "Flex renamed" && every(z0_raw, 4).len() == 4 && text(z0_raw, 11) == "flex"
+        assert (std.sys.Fs.read_text("${bpath}.backplane.json")?).contains("5000000")
+
+        // 4c. Duplicate CreateBendLine / CreateStackupZone refused leaving file untouched
+        let before_dup = std.sys.Fs.read_text("${bpath}.backplane.json")?
+        let r_dup_b = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.CreateBendLine", client: "c", actor: "a", arrived: 0, now: 0 }, req_cb.view_of())
+        assert r_dup_b.code == BAD && r_dup_b.words.contains("Duplicate")
+        let dup_z = std.bytes.Bytes.new()
+        put_text(mut dup_z, 1, "flex")
+        put_text(mut dup_z, 3, "flex")
+        let req_dup_z = std.bytes.Bytes.new()
+        put_message(mut req_dup_z, 1, spec.clone())
+        put_message(mut req_dup_z, 2, dup_z)
+        let r_dup_z = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.CreateStackupZone", client: "c", actor: "a", arrived: 0, now: 0 }, req_dup_z.view_of())
+        assert r_dup_z.code == BAD && r_dup_z.words.contains("Duplicate")
+        assert std.sys.Fs.read_text("${bpath}.backplane.json")? == before_dup
+
+        // 4d. UpdateStackupZone with explicit physical layers creates owned zone:<id> stack and persists across reload
+        let uz_ly = std.bytes.Bytes.new()
+        put_text(mut uz_ly, 1, "flex")
+        let ly_msg = std.bytes.Bytes.new()
+        put_text(mut ly_msg, 2, "Kapton")
+        put_double(mut ly_msg, 3, 0.3)
+        put_message(mut uz_ly, 10, ly_msg)
+        let req_uz_ly = std.bytes.Bytes.new()
+        put_message(mut req_uz_ly, 1, spec.clone())
+        put_message(mut req_uz_ly, 2, uz_ly)
+        let r_uz_ly = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.UpdateStackupZone", client: "c", actor: "a", arrived: 0, now: 0 }, req_uz_ly.view_of())
+        assert r_uz_ly.code == OK
+        let r_re = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.GetRigidFlexState", client: "c", actor: "a", arrived: 0, now: 0 }, req_get.view_of())
+        assert r_re.code == OK
+        let z0_re = every(r_re.body.view_of(), 2)[0]
+        let z0_re_raw = r_re.body.view_of()[z0_re.from..z0_re.to]
+        assert text(z0_re_raw, 11) == "zone:flex" && std.f64.abs(double(z0_re_raw, 6) - 0.3) < 1e-6
+
+        // 4e. Thickness-only UpdateStackupZone clears old layers and expands 18um copper foils + split dielectric (0.4mm -> 18/364/18 um)
+        let uz_th = std.bytes.Bytes.new()
+        put_text(mut uz_th, 1, "flex")
+        push_varint(mut uz_th, 5u64 << 3); push_varint(mut uz_th, 0)
+        push_varint(mut uz_th, 5u64 << 3); push_varint(mut uz_th, 2)
+        put_double(mut uz_th, 6, 0.4)
+        let req_uz_th = std.bytes.Bytes.new()
+        put_message(mut req_uz_th, 1, spec.clone())
+        put_message(mut req_uz_th, 2, uz_th)
+        let r_uz_th = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.UpdateStackupZone", client: "c", actor: "a", arrived: 0, now: 0 }, req_uz_th.view_of())
+        assert r_uz_th.code == OK
+        let z0_th = every(r_uz_th.body.view_of(), 2)[0]
+        let z0_th_raw = r_uz_th.body.view_of()[z0_th.from..z0_th.to]
+        let th_layers = every(z0_th_raw, 10)
+        assert th_layers.len() == 3
+        assert std.f64.abs(double(z0_th_raw[th_layers[0].from..th_layers[0].to], 3) - 0.018) < 1e-6
+        assert std.f64.abs(double(z0_th_raw[th_layers[1].from..th_layers[1].to], 3) - 0.364) < 1e-6
+        assert std.f64.abs(double(z0_th_raw[th_layers[2].from..th_layers[2].to], 3) - 0.018) < 1e-6
+
+        // 4f. Shared zone:A stack preset rejected in both region orders (and when preexisting zone:A is not owned by A)
+        let shared_ab = r#"{"format":"backplane-kicad-metadata","version":2,"extensions":{"root":{"board_structure":{"schema_version":1,"stacks":[{"id":"zone:A","name":"A","kind":"flex","copper_layers":[0,2],"materials":[],"layers":[]}],"regions":[{"id":"A","name":"A","stack_id":"zone:A","shape":{"outline":[[0,0],[10000000,0],[10000000,10000000],[0,10000000]],"holes":[]}},{"id":"B","name":"B","stack_id":"zone:A","shape":{"outline":[[10000000,0],[20000000,0],[20000000,10000000],[10000000,10000000]],"holes":[]}}],"bends":[],"stiffeners":[],"coverlays":[]}}}}"#
+        std.sys.write_text("${bpath}.backplane.json", shared_ab)?
+        let uz_a = std.bytes.Bytes.new()
+        put_text(mut uz_a, 1, "A")
+        put_double(mut uz_a, 6, 0.5)
+        let req_uz_a = std.bytes.Bytes.new()
+        put_message(mut req_uz_a, 1, spec.clone())
+        put_message(mut req_uz_a, 2, uz_a)
+        let r_sh1 = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.UpdateStackupZone", client: "c", actor: "a", arrived: 0, now: 0 }, req_uz_a.view_of())
+        assert r_sh1.code == BAD && r_sh1.words.contains("already in use")
+        assert std.sys.Fs.read_text("${bpath}.backplane.json")? == shared_ab
+        let pre_owned = r#"{"format":"backplane-kicad-metadata","version":2,"extensions":{"root":{"board_structure":{"schema_version":1,"stacks":[{"id":"s1","name":"s1","kind":"flex","copper_layers":[0,2],"materials":[],"layers":[]},{"id":"zone:A","name":"other","kind":"flex","copper_layers":[0,2],"materials":[],"layers":[]}],"regions":[{"id":"A","name":"A","stack_id":"s1","shape":{"outline":[[0,0],[10000000,0],[10000000,10000000],[0,10000000]],"holes":[]}}],"bends":[],"stiffeners":[],"coverlays":[]}}}}"#
+        std.sys.write_text("${bpath}.backplane.json", pre_owned)?
+        let r_sh2 = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.UpdateStackupZone", client: "c", actor: "a", arrived: 0, now: 0 }, req_uz_a.view_of())
+        assert r_sh2.code == BAD && r_sh2.words.contains("already in use")
+        assert std.sys.Fs.read_text("${bpath}.backplane.json")? == pre_owned
+
+        // 4g. CreateStackupZone guards preexisting unused zone:C, rejects too-thin 2-foil 0.03mm, rejects mask/thickness mismatch, and mask-only clears old layers
+        let unused_c = r#"{"format":"backplane-kicad-metadata","version":2,"extensions":{"root":{"board_structure":{"schema_version":1,"stacks":[{"id":"zone:C","name":"C","kind":"flex","copper_layers":[0,2],"materials":[],"layers":[]}],"regions":[],"bends":[],"stiffeners":[],"coverlays":[]}}}}"#
+        std.sys.write_text("${bpath}.backplane.json", unused_c)?
+        let cz_c = std.bytes.Bytes.new()
+        put_text(mut cz_c, 1, "C"); put_text(mut cz_c, 3, "flex"); put_double(mut cz_c, 6, 0.2)
+        let req_cz_c = std.bytes.Bytes.new()
+        put_message(mut req_cz_c, 1, spec.clone()); put_message(mut req_cz_c, 2, cz_c)
+        let r_cz_c = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.CreateStackupZone", client: "c", actor: "a", arrived: 0, now: 0 }, req_cz_c.view_of())
+        assert r_cz_c.code == BAD && r_cz_c.words.contains("already in use")
+
+        // Too-thin 2-foil 0.03mm fails before writing
+        let cz_thin = std.bytes.Bytes.new()
+        put_text(mut cz_thin, 1, "D"); put_text(mut cz_thin, 3, "flex")
+        push_varint(mut cz_thin, 5u64 << 3); push_varint(mut cz_thin, 0)
+        push_varint(mut cz_thin, 5u64 << 3); push_varint(mut cz_thin, 2)
+        put_double(mut cz_thin, 6, 0.03)
+        let req_cz_thin = std.bytes.Bytes.new()
+        put_message(mut req_cz_thin, 1, spec.clone()); put_message(mut req_cz_thin, 2, cz_thin)
+        let r_cz_thin = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.CreateStackupZone", client: "c", actor: "a", arrived: 0, now: 0 }, req_cz_thin.view_of())
+        assert r_cz_thin.code == BAD && r_cz_thin.words.contains("too small")
+        assert std.sys.Fs.read_text("${bpath}.backplane.json")? == unused_c
+
+        // Explicit copper layer derives copper_layers on create; inconsistent mask/thickness fails; mask-only clears old layers & thickness
+        let cz_e = std.bytes.Bytes.new()
+        put_text(mut cz_e, 1, "E"); put_text(mut cz_e, 3, "flex")
+        let ly_cu = std.bytes.Bytes.new()
+        push_varint(mut ly_cu, 1u64 << 3); push_varint(mut ly_cu, 0)
+        put_text(mut ly_cu, 2, "Cu"); put_double(mut ly_cu, 3, 0.035)
+        put_message(mut cz_e, 10, ly_cu.clone())
+        let req_cz_e = std.bytes.Bytes.new()
+        put_message(mut req_cz_e, 1, spec.clone()); put_message(mut req_cz_e, 2, cz_e)
+        let r_cz_e = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.CreateStackupZone", client: "c", actor: "a", arrived: 0, now: 0 }, req_cz_e.view_of())
+        assert r_cz_e.code == OK
+        let ze_raw = r_cz_e.body.view_of()[every(r_cz_e.body.view_of(), 2)[0].from..every(r_cz_e.body.view_of(), 2)[0].to]
+        assert uints(ze_raw, 5).len() == 1 && uints(ze_raw, 5)[0] == 0
+
+        let uz_bad_t = std.bytes.Bytes.new()
+        put_text(mut uz_bad_t, 1, "E"); put_double(mut uz_bad_t, 6, 0.9); put_message(mut uz_bad_t, 10, ly_cu)
+        let req_uz_bt = std.bytes.Bytes.new()
+        put_message(mut req_uz_bt, 1, spec.clone()); put_message(mut req_uz_bt, 2, uz_bad_t)
+        let r_uz_bt = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.UpdateStackupZone", client: "c", actor: "a", arrived: 0, now: 0 }, req_uz_bt.view_of())
+        assert r_uz_bt.code == BAD && r_uz_bt.words.contains("thickness mismatch")
+
+        let uz_mask = std.bytes.Bytes.new()
+        put_text(mut uz_mask, 1, "E"); push_varint(mut uz_mask, 5u64 << 3); push_varint(mut uz_mask, 2)
+        let req_uz_m = std.bytes.Bytes.new()
+        put_message(mut req_uz_m, 1, spec.clone()); put_message(mut req_uz_m, 2, uz_mask)
+        let r_uz_m = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.UpdateStackupZone", client: "c", actor: "a", arrived: 0, now: 0 }, req_uz_m.view_of())
+        assert r_uz_m.code == OK
+        let zm_raw = r_uz_m.body.view_of()[every(r_uz_m.body.view_of(), 2)[0].from..every(r_uz_m.body.view_of(), 2)[0].to]
+        assert every(zm_raw, 10).is_empty() && double(zm_raw, 6) == 0.0 && uints(zm_raw, 5).len() == 1 && uints(zm_raw, 5)[0] == 2
+
+        // 4h. Rename-only on A sharing zone:A preserves zone:A stack verbatim; missing/incompatible preset refused
+        let shared_keep = r#"{"format":"backplane-kicad-metadata","version":2,"extensions":{"root":{"board_structure":{"schema_version":1,"stacks":[{"id":"zone:A","name":"A","kind":"flex","copper_layers":[0,2],"materials":[{"id":"m0","category":"dielectric","material":"KeepMe","thickness_nm":250000}],"layers":[{"material_id":"m0","global_copper_layer":-1,"offset_nm":0}]}],"regions":[{"id":"A","name":"A","stack_id":"zone:A","shape":{"outline":[[0,0],[10000000,0],[10000000,10000000],[0,10000000]],"holes":[]}},{"id":"B","name":"B","stack_id":"zone:A","shape":{"outline":[[10000000,0],[20000000,0],[20000000,10000000],[10000000,10000000]],"holes":[]}}],"bends":[],"stiffeners":[],"coverlays":[]}}}}"#
+        std.sys.write_text("${bpath}.backplane.json", shared_keep)?
+        let uz_ren = std.bytes.Bytes.new()
+        put_text(mut uz_ren, 1, "A"); put_text(mut uz_ren, 2, "A renamed")
+        let req_uz_ren = std.bytes.Bytes.new()
+        put_message(mut req_uz_ren, 1, spec.clone()); put_message(mut req_uz_ren, 2, uz_ren)
+        let r_ren = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.UpdateStackupZone", client: "c", actor: "a", arrived: 0, now: 0 }, req_uz_ren.view_of())
+        assert r_ren.code == OK && (std.sys.Fs.read_text("${bpath}.backplane.json")?).contains("KeepMe")
+
+        let cz_bad_preset = std.bytes.Bytes.new()
+        put_text(mut cz_bad_preset, 1, "F"); put_text(mut cz_bad_preset, 3, "rigid"); put_text(mut cz_bad_preset, 11, "zone:A")
+        let req_cz_bp = std.bytes.Bytes.new()
+        put_message(mut req_cz_bp, 1, spec.clone()); put_message(mut req_cz_bp, 2, cz_bad_preset)
+        let r_cz_bp = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.CreateStackupZone", client: "c", actor: "a", arrived: 0, now: 0 }, req_cz_bp.view_of())
+        assert r_cz_bp.code == BAD && r_cz_bp.words.contains("Missing or incompatible stack preset")
+
+        // 4i. Maskless thickness-only create returns BAD and leaves file untouched (physicalStack:134)
+        let before_nomask = std.sys.Fs.read_text("${bpath}.backplane.json")?
+        let cz_nomask = std.bytes.Bytes.new()
+        put_text(mut cz_nomask, 1, "G"); put_text(mut cz_nomask, 3, "flex"); put_double(mut cz_nomask, 6, 0.25)
+        let req_cz_nm = std.bytes.Bytes.new()
+        put_message(mut req_cz_nm, 1, spec.clone()); put_message(mut req_cz_nm, 2, cz_nomask)
+        let r_cz_nm = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.CreateStackupZone", client: "c", actor: "a", arrived: 0, now: 0 }, req_cz_nm.view_of())
+        assert r_cz_nm.code == BAD && r_cz_nm.words.contains("1..32 copper layers")
+        assert std.sys.Fs.read_text("${bpath}.backplane.json")? == before_nomask
+
+        // 5. SetRigidFlexEnabled(true) refuses when new construction or non-default rules coexist with disabled_structure
+        let conflict = r#"{"format":"backplane-kicad-metadata","version":2,"extensions":{"root":{"board_structure":{"schema_version":1,"stacks":[{"id":"new_s","name":"new_s","kind":"rigid","copper_layers":[0,2],"materials":[],"layers":[]}],"regions":[],"bends":[],"stiffeners":[],"coverlays":[],"disabled_structure":{"schema_version":1,"stacks":[],"regions":[],"bends":[],"stiffeners":[],"coverlays":[]}}}}}"#
+        std.sys.write_text("${bpath}.backplane.json", conflict)?
+        let r_conf = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.SetRigidFlexEnabled", client: "c", actor: "a", arrived: 0, now: 0 }, req_en.view_of())
+        assert r_conf.code == BAD && r_conf.words.contains("conflicts with disabled data")
+        assert std.sys.Fs.read_text("${bpath}.backplane.json")? == conflict
+    }
+}
+
+test "rigid_flex bend defaults, sequence limits, and zone delete cleanup" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty, std.tasks.Tasks.Deterministic, pcbnew.ems.Card.None } {
+        let bpath = "/rf_edge.kicad_pcb"
+        let pcb = "(kicad_pcb (version 20240108) (generator \"pcbnew\")\n  (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal) (44 \"Edge.Cuts\" user))\n  (gr_rect (start 0 0) (end 100 40) (layer \"Edge.Cuts\") (width 0.1))\n)\n"
+        std.sys.write_text(bpath, pcb)?
+        let rich = r#"{"format":"backplane-kicad-metadata","version":1,"items":{"root":{"board_structure":{"schema_version":1,"stacks":[{"id":"flex","name":"flex","kind":"flex","copper_layers":[0,2],"materials":[{"id":"m0","category":"dielectric","material":"Polyimide","thickness_nm":200000}],"layers":[{"material_id":"m0","global_copper_layer":-1,"offset_nm":0}]}],"regions":[{"id":"flex","name":"Flex","stack_id":"flex","shape":{"outline":[[0,0],[40000000,0],[40000000,20000000],[0,20000000]],"holes":[]}}],"bends":[{"id":"b1","region_id":"flex","start":[20000000,0],"end":[20000000,20000000],"angle_degrees":90.0,"inner_radius_mm":2.0,"neutral_axis_offset_mm":-1.0,"sequence":1}],"stiffeners":[{"id":"st1","region_id":"flex","top":false,"material":"FR4","thickness_nm":800000,"shape":{"outline":[[0,0],[10000000,0],[10000000,10000000],[0,10000000]],"holes":[]}}],"coverlays":[]}}}}"#
+        std.sys.write_text("${bpath}.backplane.json", rich)?
+        let s = server("test")
+        assert preload(mut s, bpath).is_none()
+        let spec = std.bytes.Bytes.new()
+        put_uint(mut spec, 1, DOC_PCB)
+        put_text(mut spec, 4, "rf_edge.kicad_pcb")
+        let req_get = std.bytes.Bytes.new()
+        put_message(mut req_get, 1, spec.clone())
+
+        // 1. Stiffener top=false is emitted explicitly on wire
+        let r_stiff = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.GetRigidFlexState", client: "c", actor: "a", arrived: 0, now: 0 }, req_get.view_of())
+        assert r_stiff.code == OK
+        let st1_raw = r_stiff.body.view_of()[every(r_stiff.body.view_of(), 2)[1].from..every(r_stiff.body.view_of(), 2)[1].to]
+        assert text(st1_raw, 1) == "st1" && has(st1_raw, 8) && uint(st1_raw, 8) == 0
+
+        // 2. CreateBendLine omitted radius_mm (field 6) defaults to 0.0 and is rejected; with radius_mm=1.5 and omitted 7-9 gets moving_side_left=true, auto-seq=2, neutral_axis=-1
+        let bm_norad = std.bytes.Bytes.new()
+        put_text(mut bm_norad, 1, "b_norad"); put_text(mut bm_norad, 2, "flex")
+        let mp0 = std.bytes.Bytes.new(); put_double(mut mp0, 1, 25.0); put_double(mut mp0, 2, 0.0)
+        let mp1 = std.bytes.Bytes.new(); put_double(mut mp1, 1, 25.0); put_double(mut mp1, 2, 20.0)
+        put_message(mut bm_norad, 3, mp0.clone()); put_message(mut bm_norad, 4, mp1.clone()); put_double(mut bm_norad, 5, 45.0)
+        let req_bnorad = std.bytes.Bytes.new()
+        put_message(mut req_bnorad, 1, spec.clone()); put_message(mut req_bnorad, 2, bm_norad)
+        let r_bnorad = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.CreateBendLine", client: "c", actor: "a", arrived: 0, now: 0 }, req_bnorad.view_of())
+        assert r_bnorad.code == BAD && r_bnorad.words.contains("bend radius must be positive")
+        assert std.sys.Fs.read_text("${bpath}.backplane.json")? == rich
+
+        let bm_min = std.bytes.Bytes.new()
+        put_text(mut bm_min, 1, "b_min"); put_text(mut bm_min, 2, "flex")
+        put_message(mut bm_min, 3, mp0); put_message(mut bm_min, 4, mp1); put_double(mut bm_min, 5, 45.0); put_double(mut bm_min, 6, 1.5)
+        let req_bmin = std.bytes.Bytes.new()
+        put_message(mut req_bmin, 1, spec.clone()); put_message(mut req_bmin, 2, bm_min)
+        let r_bmin = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.CreateBendLine", client: "c", actor: "a", arrived: 0, now: 0 }, req_bmin.view_of())
+        assert r_bmin.code == OK
+        let bmin_raw = r_bmin.body.view_of()[every(r_bmin.body.view_of(), 3)[1].from..every(r_bmin.body.view_of(), 3)[1].to]
+        assert text(bmin_raw, 1) == "b_min" && std.f64.abs(double(bmin_raw, 6) - 1.5) < 1e-9 && uint(bmin_raw, 7) == 1 && int(bmin_raw, 8) == 2 && std.f64.abs(double(bmin_raw, 9) + 1.0) < 1e-9
+
+        // 3. Duplicate sequence on UpdateBendLine rejected
+        let ub_dup = std.bytes.Bytes.new()
+        put_text(mut ub_dup, 1, "b_min"); put_int(mut ub_dup, 8, 1)
+        let req_ub_dup = std.bytes.Bytes.new()
+        put_message(mut req_ub_dup, 1, spec.clone()); put_message(mut req_ub_dup, 2, ub_dup)
+        let r_ub_dup = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.UpdateBendLine", client: "c", actor: "a", arrived: 0, now: 0 }, req_ub_dup.view_of())
+        assert r_ub_dup.code == BAD && r_ub_dup.words.contains("duplicate bend sequence")
+
+        // 4. INT_MAX existing bend sequence exhausts omitted auto-sequence
+        let max_seq = r#"{"format":"backplane-kicad-metadata","version":2,"extensions":{"root":{"board_structure":{"schema_version":1,"stacks":[],"regions":[],"bends":[{"id":"bmax","region_id":"","start":[0,0],"end":[0,10000000],"angle_degrees":90.0,"inner_radius_mm":1.0,"moving_side_left":true,"neutral_axis_offset_mm":-1.0,"sequence":2147483647}],"stiffeners":[],"coverlays":[]}}}}"#
+        std.sys.write_text("${bpath}.backplane.json", max_seq)?
+        let r_exh = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.CreateBendLine", client: "c", actor: "a", arrived: 0, now: 0 }, req_bmin.view_of())
+        assert r_exh.code == BAD && r_exh.words.contains("Bend sequence exhausted")
+        assert std.sys.Fs.read_text("${bpath}.backplane.json")? == max_seq
+
+        // 5. DeleteStackupZone: unknown ID -> BAD (unchanged); delete region cleans zone:<id> & region_seeds so recreate succeeds; shared preset kept
+        let del_fixture = r#"{"format":"backplane-kicad-metadata","version":2,"extensions":{"root":{"board_structure":{"schema_version":1,"stacks":[{"id":"zone:Z1","name":"Z1","kind":"flex","copper_layers":[0,2],"materials":[],"layers":[]},{"id":"zone:S1","name":"S1","kind":"flex","copper_layers":[0,2],"materials":[],"layers":[]}],"regions":[{"id":"Z1","name":"Z1","stack_id":"zone:Z1","shape":{"outline":[[0,0],[10000000,0],[10000000,10000000],[0,10000000]],"holes":[]}},{"id":"S1","name":"S1","stack_id":"zone:S1","shape":{"outline":[[10000000,0],[20000000,0],[20000000,10000000],[10000000,10000000]],"holes":[]}},{"id":"S2","name":"S2","stack_id":"zone:S1","shape":{"outline":[[20000000,0],[30000000,0],[30000000,10000000],[20000000,10000000]],"holes":[]}}],"region_seeds":[{"region_id":"Z1","point":[7777777,7777777]},{"region_id":"S2","point":[25000000,5000000]}],"bends":[],"stiffeners":[],"coverlays":[]}}}}"#
+        std.sys.write_text("${bpath}.backplane.json", del_fixture)?
+        let req_del_unk = std.bytes.Bytes.new()
+        put_message(mut req_del_unk, 1, spec.clone()); put_text(mut req_del_unk, 2, "no-such-zone")
+        let r_del_unk = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.DeleteStackupZone", client: "c", actor: "a", arrived: 0, now: 0 }, req_del_unk.view_of())
+        assert r_del_unk.code == BAD && r_del_unk.words.contains("Unknown zone")
+        assert std.sys.Fs.read_text("${bpath}.backplane.json")? == del_fixture
+
+        let req_del_z1 = std.bytes.Bytes.new()
+        put_message(mut req_del_z1, 1, spec.clone()); put_text(mut req_del_z1, 2, "Z1")
+        let r_del_z1 = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.DeleteStackupZone", client: "c", actor: "a", arrived: 0, now: 0 }, req_del_z1.view_of())
+        assert r_del_z1.code == OK
+        let after_del_z1 = std.sys.Fs.read_text("${bpath}.backplane.json")?
+        assert !after_del_z1.contains("zone:Z1") && !after_del_z1.contains("7777777") && after_del_z1.contains("25000000")
+
+        let cz_z1 = std.bytes.Bytes.new()
+        put_text(mut cz_z1, 1, "Z1"); put_text(mut cz_z1, 3, "flex")
+        push_varint(mut cz_z1, 5u64 << 3); push_varint(mut cz_z1, 0)
+        put_double(mut cz_z1, 6, 0.2)
+        let req_cz_z1 = std.bytes.Bytes.new()
+        put_message(mut req_cz_z1, 1, spec.clone()); put_message(mut req_cz_z1, 2, cz_z1)
+        let r_cz_z1 = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.CreateStackupZone", client: "c", actor: "a", arrived: 0, now: 0 }, req_cz_z1.view_of())
+        assert r_cz_z1.code == OK
+
+        let req_del_s1 = std.bytes.Bytes.new()
+        put_message(mut req_del_s1, 1, spec.clone()); put_text(mut req_del_s1, 2, "S1")
+        let r_del_s1 = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.DeleteStackupZone", client: "c", actor: "a", arrived: 0, now: 0 }, req_del_s1.view_of())
+        assert r_del_s1.code == OK && (std.sys.Fs.read_text("${bpath}.backplane.json")?).contains("zone:S1")
+
+        // 6. DeleteStackupZone refuses deleting a region still referenced by a stiffener, bend, or film (file untouched)
+        std.sys.write_text("${bpath}.backplane.json", rich)?
+        let req_del_flex = std.bytes.Bytes.new()
+        put_message(mut req_del_flex, 1, spec.clone()); put_text(mut req_del_flex, 2, "flex")
+        let r_del_flex = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.DeleteStackupZone", client: "c", actor: "a", arrived: 0, now: 0 }, req_del_flex.view_of())
+        assert r_del_flex.code == BAD && r_del_flex.words.contains("references missing region")
+        assert std.sys.Fs.read_text("${bpath}.backplane.json")? == rich
+
+        let film_fixture = r#"{"format":"backplane-kicad-metadata","version":2,"extensions":{"root":{"board_structure":{"schema_version":1,"stacks":[{"id":"zone:Z1","name":"Z1","kind":"flex","copper_layers":[0,2],"materials":[],"layers":[]}],"regions":[{"id":"Z1","name":"Z1","stack_id":"zone:Z1","shape":{"outline":[[0,0],[10000000,0],[10000000,10000000],[0,10000000]],"holes":[]}}],"films":[{"id":"f1","region_id":"Z1","top":true,"material":"EMI","thickness_nm":20000,"shape":{"outline":[[0,0],[5000000,0],[5000000,5000000],[0,5000000]],"holes":[]}}],"bends":[],"stiffeners":[],"coverlays":[]}}}}"#
+        std.sys.write_text("${bpath}.backplane.json", film_fixture)?
+        let r_del_film = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.DeleteStackupZone", client: "c", actor: "a", arrived: 0, now: 0 }, req_del_z1.view_of())
+        assert r_del_film.code == BAD && r_del_film.words.contains("film references missing region")
+        assert std.sys.Fs.read_text("${bpath}.backplane.json")? == film_fixture
+    }
+}
+
+test "rigid_flex bend create and update validate owner, axis, angle, and neutral axis" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty, std.tasks.Tasks.Deterministic, pcbnew.ems.Card.None } {
+        let bpath = "/rf_bval.kicad_pcb"
+        let pcb = "(kicad_pcb (version 20240108) (generator \"pcbnew\")\n  (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal) (44 \"Edge.Cuts\" user))\n  (gr_rect (start 0 0) (end 100 40) (layer \"Edge.Cuts\") (width 0.1))\n)\n"
+        std.sys.write_text(bpath, pcb)?
+        let fix = r#"{"format":"backplane-kicad-metadata","version":2,"extensions":{"root":{"board_structure":{"schema_version":1,"stacks":[{"id":"rigid","name":"rigid","kind":"rigid","copper_layers":[0,2],"materials":[],"layers":[]},{"id":"flex","name":"flex","kind":"flex","copper_layers":[0,2],"materials":[],"layers":[]}],"regions":[{"id":"r1","name":"Rigid","stack_id":"rigid","shape":{"outline":[[0,0],[20000000,0],[20000000,20000000],[0,20000000]],"holes":[]}},{"id":"f1","name":"Flex","stack_id":"flex","shape":{"outline":[[20000000,0],[40000000,0],[40000000,20000000],[20000000,20000000]],"holes":[]}}],"bends":[{"id":"b1","region_id":"f1","start":[30000000,0],"end":[30000000,20000000],"angle_degrees":90.0,"inner_radius_mm":2.0,"moving_side_left":true,"neutral_axis_offset_mm":-1.0,"sequence":0}],"stiffeners":[],"coverlays":[]}}}}"#
+        std.sys.write_text("${bpath}.backplane.json", fix)?
+        let s = server("test")
+        assert preload(mut s, bpath).is_none()
+        let spec = std.bytes.Bytes.new()
+        put_uint(mut spec, 1, DOC_PCB)
+        put_text(mut spec, 4, "rf_bval.kicad_pcb")
+
+        // 1. UpdateBendLine with missing region_id -> BAD, unchanged
+        let u_miss = std.bytes.Bytes.new(); put_text(mut u_miss, 1, "b1"); put_text(mut u_miss, 2, "missing")
+        let req1 = std.bytes.Bytes.new(); put_message(mut req1, 1, spec.clone()); put_message(mut req1, 2, u_miss)
+        let r1 = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.UpdateBendLine", client: "c", actor: "a", arrived: 0, now: 0 }, req1.view_of())
+        assert r1.code == BAD && r1.words.contains("missing region")
+        assert std.sys.Fs.read_text("${bpath}.backplane.json")? == fix
+
+        // 2. UpdateBendLine with rigid region_id -> BAD, unchanged
+        let u_rig = std.bytes.Bytes.new(); put_text(mut u_rig, 1, "b1"); put_text(mut u_rig, 2, "r1")
+        let req2 = std.bytes.Bytes.new(); put_message(mut req2, 1, spec.clone()); put_message(mut req2, 2, u_rig)
+        let r2 = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.UpdateBendLine", client: "c", actor: "a", arrived: 0, now: 0 }, req2.view_of())
+        assert r2.code == BAD && r2.words.contains("flex region")
+        assert std.sys.Fs.read_text("${bpath}.backplane.json")? == fix
+
+        // 3. UpdateBendLine with angle > 360 -> BAD, unchanged
+        let u_ang = std.bytes.Bytes.new(); put_text(mut u_ang, 1, "b1"); put_double(mut u_ang, 5, 361.0)
+        let req3 = std.bytes.Bytes.new(); put_message(mut req3, 1, spec.clone()); put_message(mut req3, 2, u_ang)
+        let r3 = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.UpdateBendLine", client: "c", actor: "a", arrived: 0, now: 0 }, req3.view_of())
+        assert r3.code == BAD && r3.words.contains("invalid bend angle")
+        assert std.sys.Fs.read_text("${bpath}.backplane.json")? == fix
+
+        // 4. UpdateBendLine with neutral_axis_mm < -1 -> BAD, unchanged
+        let u_na = std.bytes.Bytes.new(); put_text(mut u_na, 1, "b1"); put_double(mut u_na, 9, -2.0)
+        let req4 = std.bytes.Bytes.new(); put_message(mut req4, 1, spec.clone()); put_message(mut req4, 2, u_na)
+        let r4 = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.UpdateBendLine", client: "c", actor: "a", arrived: 0, now: 0 }, req4.view_of())
+        assert r4.code == BAD && r4.words.contains("invalid neutral axis")
+        assert std.sys.Fs.read_text("${bpath}.backplane.json")? == fix
+
+        // 5. CreateBendLine with coincident endpoints -> BAD, unchanged
+        let c_deg = std.bytes.Bytes.new(); put_text(mut c_deg, 1, "b2"); put_text(mut c_deg, 2, "f1")
+        let pt = std.bytes.Bytes.new(); put_double(mut pt, 1, 25.0); put_double(mut pt, 2, 10.0)
+        put_message(mut c_deg, 3, pt.clone()); put_message(mut c_deg, 4, pt); put_double(mut c_deg, 5, 45.0); put_double(mut c_deg, 6, 1.5)
+        let req5 = std.bytes.Bytes.new(); put_message(mut req5, 1, spec.clone()); put_message(mut req5, 2, c_deg)
+        let r5 = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.CreateBendLine", client: "c", actor: "a", arrived: 0, now: 0 }, req5.view_of())
+        assert r5.code == BAD && r5.words.contains("degenerate")
+        assert std.sys.Fs.read_text("${bpath}.backplane.json")? == fix
+
+        // 6. +Inf (0x7ff0000000000000) in radius_mm (field 6) and neutral_axis_mm (field 9) -> BAD, unchanged
+        let u_infr = std.bytes.Bytes.new(); put_text(mut u_infr, 1, "b1")
+        push_varint(mut u_infr, (6u64 << 3) | 1); u_infr.push_u64_le(0x7ff0000000000000u64)
+        let req6 = std.bytes.Bytes.new(); put_message(mut req6, 1, spec.clone()); put_message(mut req6, 2, u_infr)
+        let r6 = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.UpdateBendLine", client: "c", actor: "a", arrived: 0, now: 0 }, req6.view_of())
+        assert r6.code == BAD && r6.words.contains("bend radius must be positive")
+        assert std.sys.Fs.read_text("${bpath}.backplane.json")? == fix
+
+        let u_infn = std.bytes.Bytes.new(); put_text(mut u_infn, 1, "b1")
+        push_varint(mut u_infn, (9u64 << 3) | 1); u_infn.push_u64_le(0x7ff0000000000000u64)
+        let req7 = std.bytes.Bytes.new(); put_message(mut req7, 1, spec.clone()); put_message(mut req7, 2, u_infn)
+        let r7 = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.UpdateBendLine", client: "c", actor: "a", arrived: 0, now: 0 }, req7.view_of())
+        assert r7.code == BAD && r7.words.contains("invalid neutral axis")
+        assert std.sys.Fs.read_text("${bpath}.backplane.json")? == fix
+
+        // 7. Out of range endpoint coordinate (2147.1 mm > 2147 mm) on bend & zone -> BAD, unchanged
+        let u_oor = std.bytes.Bytes.new(); put_text(mut u_oor, 1, "b1")
+        let p_oor = std.bytes.Bytes.new(); put_double(mut p_oor, 1, 2147.1); put_double(mut p_oor, 2, 0.0)
+        put_message(mut u_oor, 3, p_oor.clone())
+        let req8 = std.bytes.Bytes.new(); put_message(mut req8, 1, spec.clone()); put_message(mut req8, 2, u_oor)
+        let r8 = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.UpdateBendLine", client: "c", actor: "a", arrived: 0, now: 0 }, req8.view_of())
+        assert r8.code == BAD && r8.words.contains("Out of range dimension")
+        assert std.sys.Fs.read_text("${bpath}.backplane.json")? == fix
+
+        let uz_oor = std.bytes.Bytes.new(); put_text(mut uz_oor, 1, "f1"); put_message(mut uz_oor, 4, p_oor)
+        let req9 = std.bytes.Bytes.new(); put_message(mut req9, 1, spec.clone()); put_message(mut req9, 2, uz_oor)
+        let r9 = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.UpdateStackupZone", client: "c", actor: "a", arrived: 0, now: 0 }, req9.view_of())
+        assert r9.code == BAD && r9.words.contains("Out of range dimension")
+        assert std.sys.Fs.read_text("${bpath}.backplane.json")? == fix
+    }
 }

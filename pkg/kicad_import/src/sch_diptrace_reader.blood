@@ -35,14 +35,25 @@ fn DchReader.int4(mut r: DchReader) -> i64 fails { Broken } { r.need(4)?; let v 
 fn DchReader.peek_int3(r: DchReader) -> i64 fails { Broken } { r.need(3)?; r.at3(r.at) }
 
 fn DchReader.decode_utf16(r: DchReader, off: u64, count: u64) -> str {
+    // Mirror wxMBConvUTF16BE: any unpaired surrogate anywhere in the slice fails the whole conversion.
+    let v: u64 = 0
+    while v < count {
+        let c = r.at2(off + 2 * v)
+        v += 1
+        if c >= 0xd800 && c <= 0xdfff {
+            if c >= 0xdc00 || v >= count { return "" }
+            let next = r.at2(off + 2 * v)
+            if next < 0xdc00 || next > 0xdfff { return "" }
+            v += 1
+        }
+    }
     let out = std.bytes.Bytes.new()
     let i: u64 = 0
     while i < count {
         let c = r.at2(off + 2 * i)
         i += 1
         if c >= 0xd800 && c <= 0xdfff {
-            let next = if i < count { r.at2(off + 2 * i) } else { 0 }
-            if c >= 0xdc00 || next < 0xdc00 || next > 0xdfff { continue }
+            let next = r.at2(off + 2 * i)
             i += 1
             c = 0x10000 + ((c - 0xd800) << 10) + (next - 0xdc00)
         }
@@ -507,15 +518,14 @@ fn dch_parse_one_comp(mut r: DchReader, comp_end: u64) -> DchComp fails { Broken
         else if r.version == 23 { num_pins = r.int3()?; let _ = r.byte()?; let _ = r.int3()?; let _ = r.int3()? }
         else { let _ = r.int3()?; let _ = r.byte()?; let _ = r.int3()?; num_pins = r.int3()? }
     } else {
-        let try_modern = fn_try_modern_pins(mut r, ceil)
-        let (ok1, extra1, np1) = try_modern
+        let (ok1, extra1, np1) = fn_try_modern_pins(mut r, ceil)?
         if ok1 && np1 >= 0 && np1 <= 500 {
             comp.datasheet = extra1
             num_pins = np1
         } else {
             let save = r.at
             r.at = tail_after_b
-            let (ok2, extra2, np2) = fn_try_modern_pins(mut r, ceil)
+            let (ok2, extra2, np2) = fn_try_modern_pins(mut r, ceil)?
             if ok2 && np2 >= 0 && np2 <= 500 {
                 comp.datasheet = extra2
                 num_pins = np2
@@ -629,10 +639,16 @@ fn dch_parse_one_comp(mut r: DchReader, comp_end: u64) -> DchComp fails { Broken
     comp
 }
 
-fn fn_try_modern_pins(mut r: DchReader, ceil: u64) -> (bool, str, i64) {
+fn fn_try_modern_pins(mut r: DchReader, ceil: u64) -> (bool, str, i64) fails { Broken } {
     let extra = ""
+    let es = r.at
+    if es + 4 <= r.d.len() {
+        let ec = (r.b(es) << 24 | r.b(es + 1) << 16 | r.b(es + 2) << 8 | r.b(es + 3)).to_u64()
+        if ec >= 10000 && r.b(es) == 0 && r.b(es + 1) == 0 {
+            fail broken("DipTrace import: invalid component extra-tail length $ec at offset ${dip_hex(es)}.")
+        }
+    }
     let ok = try {
-        let es = r.at
         r.need(4)?
         let ec = (r.b(es) << 24 | r.b(es + 1) << 16 | r.b(es + 2) << 8 | r.b(es + 3)).to_u64()
         r.at += 4
@@ -699,7 +715,7 @@ fn dch_find_next_wire_net(r: DchReader, start: u64, end_lim: u64, expected_idx: 
     0
 }
 
-fn dch_parse_wires(r: DchReader, mut f: DchFile) {
+fn dch_parse_wires(r: DchReader, mut f: DchFile) fails { Broken } {
     if f.version < DCH_V31_CUTOVER { return }
     let end_lim = if f.tail_offset > 0 { f.tail_offset } else { r.d.len() }
     let start = f.bus_section_offset
@@ -716,8 +732,12 @@ fn dch_parse_wires(r: DchReader, mut f: DchFile) {
         let pin_cnt = r.at3(o); o += 3
         if pin_cnt < 0 || pin_cnt > 4000 || o + pin_cnt.to_u64() * 6 + 3 > end_lim { break }
         o += pin_cnt.to_u64() * 6
+        let wire_cnt_off = o
         let wire_cnt = r.at3(o); o += 3
-        if wire_cnt < 0 || wire_cnt > 100000 { break }
+        if wire_cnt < 0 || wire_cnt > 100000 {
+            let net_name = r.decode_utf16(pos + 2, cnt)
+            fail broken("DipTrace import: invalid wire count $wire_cnt for net '$net_name' at offset ${dip_hex(wire_cnt_off)}.")
+        }
         let broke = false
         for _ in 0..wire_cnt.to_u64() {
             if o + 40 > end_lim { broke = true; break }
@@ -907,6 +927,9 @@ fn parse_dch_file(data: [u8]) -> DchFile fails { Broken } {
         r.at = starts[ci]
         f.components.push(dch_parse_one_comp(mut r, cend)?)
     }
+    if f.comp_count >= 0 && f.components.len().to_i64() != f.comp_count {
+        fail broken("DipTrace import: found ${f.components.len()} components, but the file header declares ${f.comp_count}.")
+    }
 
     if has_bus {
         r.at = f.bus_section_offset
@@ -915,7 +938,7 @@ fn parse_dch_file(data: [u8]) -> DchFile fails { Broken } {
         if bc >= 0 && bc <= 1000 { f.bus_count = bc.to_u64() }
     }
 
-    dch_parse_wires(r, mut f)
+    dch_parse_wires(r, mut f)?
     dch_parse_sheet_shapes(mut r, mut f)
     f.page = dch_find_page(r)
     f

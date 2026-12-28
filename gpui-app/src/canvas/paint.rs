@@ -7,23 +7,37 @@ use gpui::{Path, Pixels, Point, Window, point, px, rgba};
 const CHOSEN_HOLE: u32 = 0xb08f2cff;
 const LIT_HOLE: u32 = 0x239f97ff;
 
-fn paper_ink(color: u32) -> u32 {
-    let [r, g, b, a] = color.to_be_bytes();
+fn paper_theme_color(color: u32) -> Option<u32> {
+    let a = color & 0xff;
     match color >> 8 {
         // Schematic knockouts and board / footprint drill holes.
-        0x10161e | 0x0a0e14 => return 0xfafbfb00 | a as u32,
-        c if c == super::PAD_HOLE >> 8 => return 0x33290c00 | a as u32, // holes under pad numbers
-        0x3a3520 => return 0xfff2c600 | a as u32, // symbol body
-        0xff9494 | 0xe05252 => return 0xa1293000 | a as u32, // symbol outlines and pins
-        0x70dbda | 0x4ec9b0 => return 0x00686600 | a as u32, // pin names
-        0xa3bffa | 0x7fb2e5 => return 0x23589600 | a as u32,
-        0xf1f5fa | 0xe5edf4 => return 0x20354800 | a as u32, // labels and references
-        0xffcc80 => return 0x8d450000 | a as u32,
-        0xffffff => return color, // footprint pad numbers
-        0xf2eda1 => return 0x45330000 | a as u32, // front silk
-        0xe8b2a7 => return 0x66221b00 | a as u32, // back silk
-        _ => {}
+        0x10161e | 0x0a0e14 => Some(0xfafbfb00 | a),
+        c if c == super::PAD_HOLE >> 8 => Some(0x33290c00 | a), // holes under pad numbers
+        0x3a3520 => Some(0xfff2c600 | a), // symbol body
+        0xff9494 | 0xe05252 => Some(0xa1293000 | a), // symbol outlines and pins
+        0x70dbda | 0x4ec9b0 => Some(0x00686600 | a), // pin names
+        0xa3bffa | 0x7fb2e5 => Some(0x23589600 | a),
+        0xf1f5fa | 0xe5edf4 => Some(0x20354800 | a), // labels and references
+        0xffcc80 => Some(0x8d450000 | a),
+        0x737378 => Some(0xa8a8a800 | a), // hidden pins and fields
+        0xffffff => Some(color), // footprint pad numbers
+        0xf2eda1 => Some(0x45330000 | a), // front silk
+        0xe8b2a7 => Some(0x66221b00 | a), // back silk
+        _ => None,
     }
+}
+
+/// Map only recognized dark-theme colours for filled shapes, leaving user-chosen fill colours
+/// (such as yellow schematic note boxes) intact with all 256 alpha levels preserved.
+fn paper_fill(color: u32) -> u32 {
+    paper_theme_color(color).unwrap_or(color)
+}
+
+fn paper_ink(color: u32) -> u32 {
+    if let Some(mapped) = paper_theme_color(color) {
+        return mapped;
+    }
+    let [r, g, b, a] = color.to_be_bytes();
     // Preserve hue and transparency. Leave already-dark copper intact.
     let luma = (54 * r as u32 + 183 * g as u32 + 19 * b as u32) / 256;
     if luma <= 102 {
@@ -45,17 +59,62 @@ fn paper_layer(color: u32) -> u32 {
     }
 }
 
+fn paper_fill_layer(color: u32) -> u32 {
+    let fill = paper_fill(color);
+    let alpha = fill & 0xff;
+    if alpha < 0x80 {
+        (fill & 0xffffff00) | (alpha / 3)
+    } else {
+        fill
+    }
+}
+
+fn light_paint_color(color: u32, preserve_fill: bool, light: bool) -> u32 {
+    if !light {
+        color
+    } else if preserve_fill {
+        paper_fill_layer(color)
+    } else {
+        paper_layer(color)
+    }
+}
+
 fn screen([x, y]: XY) -> Point<Pixels> {
     point(px(x as f32), px(y as f32))
+}
+
+#[derive(Debug)]
+enum CaptureSurface {
+    Rgb(image::RgbImage),
+    Rgba(image::RgbaImage),
+}
+
+impl CaptureSurface {
+    fn width(&self) -> u32 {
+        match self {
+            Self::Rgb(img) => img.width(),
+            Self::Rgba(img) => img.width(),
+        }
+    }
+
+    fn height(&self) -> u32 {
+        match self {
+            Self::Rgb(img) => img.height(),
+            Self::Rgba(img) => img.height(),
+        }
+    }
 }
 
 /// Batches consecutive same-colour convex shapes without a Lyon tessellation
 /// per wire, glyph or grid dot. Preserve painter order across colour changes.
 #[derive(Default, Debug)]
 pub(super) struct Batch {
-    capture: Option<image::RgbImage>,
+    capture: Option<CaptureSurface>,
     paths: Vec<(Path<Pixels>, u32)>,
+    fills: Vec<bool>,
     color: u32,
+    fill: bool,
+    preserve_fill: bool,
     path: Option<Path<Pixels>>,
 }
 
@@ -63,18 +122,27 @@ pub(super) struct Batch {
 const FULL: usize = 1 << 18;
 
 impl Batch {
+    fn clear_paths(&mut self) {
+        self.paths.clear();
+        self.fills.clear();
+    }
     fn flush(&mut self) {
         if let Some(mut path) = self.path.take() {
             // The box must not cut the soft edge of the outermost shapes.
             path.outset(px(1.));
             self.paths.push((path, self.color));
+            self.fills.push(self.fill);
         }
     }
     /// Adds triangles made elsewhere. Every path costs time in every frame, so those of one colour share theirs.
     fn join(&mut self, path: Path<Pixels>, color: u32) {
-        if color != self.color || self.path.as_ref().is_some_and(|path| path.vertex_count() >= FULL) {
+        if color != self.color
+            || self.preserve_fill != self.fill
+            || self.path.as_ref().is_some_and(|path| path.vertex_count() >= FULL)
+        {
             self.flush();
             self.color = color;
+            self.fill = self.preserve_fill;
         }
         match &mut self.path {
             Some(last) => last.append(&path),
@@ -86,9 +154,13 @@ impl Batch {
             raster_polygon(surface, vertices, color);
             return;
         }
-        if color != self.color || self.path.as_ref().is_some_and(|path| path.vertex_count() >= FULL) {
+        if color != self.color
+            || self.preserve_fill != self.fill
+            || self.path.as_ref().is_some_and(|path| path.vertex_count() >= FULL)
+        {
             self.flush();
             self.color = color;
+            self.fill = self.preserve_fill;
         }
         let a = screen(vertices[0]);
         let path = self.path.get_or_insert_with(|| Path::new(a));
@@ -103,7 +175,12 @@ impl Batch {
     pub(super) fn rect(&mut self, color: u32, [x, y, r, b]: Rect) {
         self.convex(color, &[[x, y], [r, y], [r, b], [x, b]]);
     }
+    /// A picture has no soft edges, so a thinner stroke would fall between its pixels.
+    fn pen(&self, width: f64) -> f64 {
+        if self.capture.is_some() { width.max(1.) } else { width }
+    }
     pub(super) fn line(&mut self, color: u32, [x, y]: XY, [r, b]: XY, width: f64) {
+        let width = self.pen(width);
         let (dx, dy) = (r - x, b - y);
         let len = dx.hypot(dy);
         if len < 1e-8 {
@@ -174,12 +251,16 @@ impl Mesh {
     }
     /// Whether this shows all there is of `scene` in the frame: the frame is within what was drawn, or the scene is.
     fn covers(&self, t: Transform, [x, y, w, h]: Rect, scene: &Scene) -> bool {
+        if self.transform.flipped != t.flipped {
+            return false;
+        }
         let (z, [a, b]) = self.placement(t);
         let [right, bottom] = self.size.map(|v| v + MARGIN);
         z == 1.
             && (a - MARGIN <= x && b - MARGIN <= y && a + right >= x + w && b + bottom >= y + h
                 || scene.bounds.is_none_or(|[l, u, r, d]| {
                     let ([l, u], [r, d]) = (self.transform.project([l, u]), self.transform.project([r, d]));
+                    let (l, r) = (l.min(r), l.max(r));
                     l >= -MARGIN && u >= -MARGIN && r <= right && d <= bottom
                 }))
     }
@@ -188,8 +269,15 @@ impl Mesh {
     }
     fn paint(&self, w: &mut Window, t: Transform, light: bool) {
         let (zoom, delta) = self.placement(t);
-        for (path, color) in self.chunks.iter().flat_map(|c| &c.paths) {
-            w.paint_path_zoomed(path, screen(delta), zoom as f32, rgba(if light { paper_layer(*color) } else { *color }));
+        for batch in &self.chunks {
+            for ((path, color), &is_fill) in batch.paths.iter().zip(batch.fills.iter()) {
+                w.paint_path_zoomed(
+                    path,
+                    screen(delta),
+                    zoom as f32,
+                    rgba(light_paint_color(*color, is_fill, light)),
+                );
+            }
         }
     }
 }
@@ -234,6 +322,16 @@ impl Cache {
             // What is drawn over the document is not in the mesh.
             && (scene.veiled ^ self.scene.veiled) & !super::class::OVER == 0
             && scene.colors == self.scene.colors
+            && scene.layer_alpha == self.scene.layer_alpha
+            && scene.high_contrast == self.scene.high_contrast
+            && (scene.high_contrast == super::HighContrastMode::Normal || scene.active_layer == self.scene.active_layer)
+            && scene.sketch == self.scene.sketch
+            && scene.net_color_mode == self.scene.net_color_mode
+            && (scene.net_color_mode != super::NetColorMode::All
+                || (scene.net_colors == self.scene.net_colors
+                    && scene.copper_layers == self.scene.copper_layers))
+            && scene.zone_display == self.scene.zone_display
+            && scene.keep_fills == self.scene.keep_fills
     }
     /// Only reuse geometry when its projection, clipping and style are
     /// unchanged. The active cache retains its revision keys until lookup
@@ -396,9 +494,13 @@ impl Parts {
         }
         self.batches.sort_unstable_by_key(|p| p.0);
         let mut whole = Batch::default();
-        for (path, color) in self.batches.drain(..).flat_map(|(_, b)| b.paths) {
-            whole.join(path, color);
+        for (_, b) in self.batches.drain(..) {
+            for ((path, color), is_fill) in b.paths.into_iter().zip(b.fills) {
+                whole.preserve_fill = is_fill;
+                whole.join(path, color);
+            }
         }
+        whole.preserve_fill = false;
         whole.flush();
         Some(whole)
     }
@@ -525,6 +627,7 @@ fn tessellate(
 pub struct Prepared {
     frame: Rect,
     bounds: Rect,
+    camera: Option<(XY, f64)>,
     cache: Cache,
 }
 
@@ -532,17 +635,28 @@ pub struct Prepared {
 /// window coordinates [left, top, width, height]. The first paint validates
 /// the actual layout, document, revisions and layer state before reuse.
 pub fn prepare(scene: &Scene, frame: Rect) -> Prepared {
-    let mut view = Viewport::default();
-    let bounds = scene.bounds();
-    view.measure(frame);
-    view.fit(bounds);
-    ensure_mesh(None, &view, &view.cache, scene, frame);
-    let cache = view.cache.take().expect("mesh initialized");
-    debug_assert!(cache.stream.is_none() && !cache.failed);
-    Prepared {
-        frame,
-        bounds,
-        cache,
+    Prepared::at(scene, frame, None)
+}
+
+impl Prepared {
+    /// The same from where a view already looks, for a file that is read again.
+    pub fn at(scene: &Scene, frame: Rect, camera: Option<(XY, f64)>) -> Prepared {
+        let mut view = Viewport::default();
+        let bounds = scene.bounds();
+        view.measure(frame);
+        view.fit(bounds);
+        if let Some((center, scale)) = camera {
+            view.set_camera(center, scale);
+        }
+        ensure_mesh(None, &view, &view.cache, scene, frame);
+        let cache = view.cache.take().expect("mesh initialized");
+        debug_assert!(cache.stream.is_none() && !cache.failed);
+        Prepared {
+            frame,
+            bounds,
+            camera,
+            cache,
+        }
     }
 }
 
@@ -551,6 +665,9 @@ impl Viewport {
     pub fn adopt(&mut self, prepared: Prepared) {
         self.measure(prepared.frame);
         self.fit(prepared.bounds);
+        if let Some((center, scale)) = prepared.camera {
+            self.set_camera(center, scale);
+        }
         self.stats.set(Default::default());
         self.cache.replace(Some(prepared.cache));
     }
@@ -576,6 +693,7 @@ fn ensure_mesh(
         let mut transform = Transform {
             scale: t.scale,
             offset: [t.offset[0] - x, t.offset[1] - y],
+            flipped: t.flipped,
         };
         let mut size = [width, height];
         let mut reuse = Vec::new();
@@ -586,7 +704,11 @@ fn ensure_mesh(
                 size = c.mesh.size;
                 reuse = c.reuse(scene);
             }
-            c.retire(scene)
+            if c.mesh.transform.flipped == t.flipped {
+                c.retire(scene)
+            } else {
+                None
+            }
         });
         let dirty = if reuse.is_empty() {
             scene.items.len()
@@ -615,6 +737,15 @@ fn ensure_mesh(
             nets: scene.nets.clone(),
             veiled: scene.veiled,
             colors: scene.colors.clone(),
+            layer_alpha: scene.layer_alpha.clone(),
+            high_contrast: scene.high_contrast,
+            active_layer: scene.active_layer,
+            sketch: scene.sketch,
+            net_color_mode: scene.net_color_mode,
+            net_colors: scene.net_colors.clone(),
+            copper_layers: scene.copper_layers.clone(),
+            zone_display: scene.zone_display,
+            keep_fills: scene.keep_fills,
             ..Scene::default()
         };
         let stream = if dirty > CHUNK {
@@ -635,6 +766,15 @@ fn ensure_mesh(
                 hidden: base.hidden,
                 veiled: base.veiled,
                 colors: base.colors,
+                layer_alpha: base.layer_alpha,
+                high_contrast: base.high_contrast,
+                active_layer: base.active_layer,
+                sketch: base.sketch,
+                net_color_mode: base.net_color_mode,
+                net_colors: base.net_colors,
+                copper_layers: base.copper_layers,
+                zone_display: base.zone_display,
+                keep_fills: base.keep_fills,
                 ..Scene::default()
             },
             mesh,
@@ -661,7 +801,7 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
         scene.worksheet.iter().map(|i| (i, i.bounds())));
     batch.flush();
     batch.paint(w, [0.; 2]);
-    batch.paths.clear();
+    batch.clear_paths();
     for picture in scene.prints() { picture.paint(w, t, frame); }
     super::pictures::forget(w, &view.prints, &[&scene.logos, &scene.pictures]);
     ensure_mesh(Some(cx.background_executor()), view, &view.cache, scene, frame);
@@ -688,7 +828,7 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
             batch.rect(review.veil(background), [x, y, x + width, y + height]);
             batch.flush();
             batch.paint(w, [0.; 2]);
-            batch.paths.clear();
+            batch.clear_paths();
             ensure_mesh(Some(cx.background_executor()), view, &view.review, &review.visible(scene), frame);
             let mut slot = view.review.borrow_mut();
             let cache = slot.as_mut().unwrap();
@@ -714,10 +854,25 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
         batch.line(color, [a - u, b - v], [a + u, b + v], 1.25);
         batch.line(color, [a - v, b + u], [a + v, b - u], 1.25);
     }
-    if let Some(cursor) = view.cursor {
-        let [a, b] = t.project(view.magnet.unwrap_or(view.snap(cursor))).map(f64::floor);
-        batch.rect(if light { 0x164f63c0 } else { 0xcbf1ffa0 }, [x, b, x + width, b + 1.]);
-        batch.rect(if light { 0x164f63c0 } else { 0xcbf1ffa0 }, [a, y, a + 1., y + height]);
+    if let Some(shown) = view.display_cursor().filter(|_| view.force_cursor || view.tool_active) {
+        let [a, b] = t.project(shown).map(f64::floor);
+        let color = if light { 0x164f63c0 } else { 0xcbf1ffa0 };
+        match view.crosshair {
+            super::CrosshairMode::Small => {
+                // KiCad 17.4 opengl_gal.cpp / cairo_gal.cpp: 80 px across (±40 px).
+                batch.rect(color, [a - 40., b, a + 41., b + 1.]);
+                batch.rect(color, [a, b - 40., a + 1., b + 41.]);
+            }
+            super::CrosshairMode::Full => {
+                batch.rect(color, [x, b, x + width, b + 1.]);
+                batch.rect(color, [a, y, a + 1., y + height]);
+            }
+            super::CrosshairMode::Diag45 => {
+                let span = width.max(height).max(1.);
+                batch.line(color, [a - span, b - span], [a + span, b + span], 1.);
+                batch.line(color, [a - span, b + span], [a + span, b - span], 1.);
+            }
+        }
     }
     batch.flush();
     batch.paint(w, [0.; 2]);
@@ -787,6 +942,7 @@ fn overlays(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width, height
             }
         }
     }
+    geometry(batch, scene, t, [x, y, x + width, y + height], false, scene.unseen.iter().map(|i| (i, i.bounds())));
     let held = scene.held(&scene.selected);
     // Draw transient probes below local selection. Skip overlaps so translucent pours
     // are only highlighted once, and leave the cached board geometry alone.
@@ -804,21 +960,131 @@ fn overlays(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width, height
     if !scene.selected.is_empty() || !scene.highlighted.is_empty() || !scene.lit_nets.is_empty() {
         for (i, (item, area)) in scene.items.iter().zip(scene.boxes.iter().copied()).enumerate() {
             let (lit, chosen) = (scene.stands_out(i), held.has(i, item));
-            if (lit || chosen) && !scene.veils(i) {
+            if chosen && !scene.veils_chosen(i) || lit && !scene.veils(i) {
                 shapes(batch, scene, t, [x, y, x + width, y + height], (lit, chosen), std::iter::once((item, area)));
             }
         }
     }
-    if scene.veiled & super::class::RATSNEST == 0 && scene.review.is_none() {
-        let across = width;
-        let mut wire = |[a, b]: [XY; 2], color, width| {
-            let ([a, b], [c, d]) = (t.project(a), t.project(b));
-            if a.max(c) >= x && a.min(c) <= x + across && b.max(d) >= y && b.min(d) <= y + height {
-                batch.line(color, [a, b], [c, d], width);
+    if scene.review.is_none() {
+        let show_global = scene.veiled & super::class::RATSNEST == 0;
+        let has_local = !scene.local_ratsnest_ids.is_empty();
+        let show_guides = show_global && !scene.guides.is_empty();
+        if show_global || has_local || show_guides {
+            let across = width;
+            let mut wire = |[a, b]: [XY; 2], color, width, curved| {
+                if curved {
+                    let (p0, pc, p3) = curved_airwire_control(a, b, t);
+                    let min_x = p0[0].min(pc[0]).min(p3[0]);
+                    let max_x = p0[0].max(pc[0]).max(p3[0]);
+                    let min_y = p0[1].min(pc[1]).min(p3[1]);
+                    let max_y = p0[1].max(pc[1]).max(p3[1]);
+                    if max_x >= x && min_x <= x + across && max_y >= y && min_y <= y + height {
+                        let pts = (0..=8).map(|i| cubic_point(p0, pc, pc, p3, i as f64 / 8.));
+                        batch.strokes(color, pts, width);
+                    }
+                } else {
+                    let ([a, b], [c, d]) = (t.project(a), t.project(b));
+                    if a.max(c) >= x && a.min(c) <= x + across && b.max(d) >= y && b.min(d) <= y + height {
+                        batch.line(color, [a, b], [c, d], width);
+                    }
+                }
+            };
+            if show_global || has_local {
+                let vis_mask = visible_copper_mask(scene);
+                let visible_only = scene.ratsnest_mode == super::RatsnestMode::Visible;
+                for (i, &w) in scene.airwires.iter().enumerate() {
+                    let meta = scene.airwire_meta.get(i).copied().unwrap_or(super::AirwireMeta {
+                        layers: [u64::MAX; 2],
+                        owners: [0; 2],
+                        pads: [0; 2],
+                        net: 0,
+                    });
+                    let visible_ok = !visible_only
+                        || (meta.layers[0] & vis_mask != 0 && meta.layers[1] & vis_mask != 0);
+                    let toggled = has_local
+                        && meta.pads.iter().any(|id| *id != 0 && scene.local_ratsnest_ids.contains(id));
+                    if visible_ok && (show_global ^ toggled) {
+                        let color = if scene.net_color_mode != super::NetColorMode::Off && meta.net != 0 {
+                            scene.net_colors.get(&meta.net).map(|&c| (c & 0xffffff00) | 0xd8).unwrap_or(0xe6fbffd8)
+                        } else {
+                            0xe6fbffd8
+                        };
+                        wire(w, color, 1.2, scene.curved_ratsnest);
+                    }
+                }
             }
+            if show_guides {
+                scene.guides.iter().for_each(|w| wire(*w, 0xffffffff, 2., false));
+            }
+        }
+    }
+    if scene.draw_bounding_boxes {
+        // Match KiCad `pcb_painter.cpp:941-955`: one enclosing box per logical item ID
+        // (red when selected, magenta for footprints, grey otherwise) plus one box per visible
+        // pad piece ID (red when selected, grey otherwise).
+        let mut by_id: std::collections::HashMap<u64, ([f64; 4], bool)> = std::collections::HashMap::new();
+        for (i, (&[l, u, h, v], item)) in scene.boxes.iter().zip(scene.items.iter()).enumerate() {
+            if !scene.shows(i) || item.id == 0 {
+                continue;
+            }
+            let cls = scene.classes.get(i).copied().unwrap_or(0);
+            let is_fp = cls & (super::class::FRONT | super::class::BACK) != 0;
+            by_id
+                .entry(item.id)
+                .and_modify(|(b, fp)| {
+                    b[0] = b[0].min(l);
+                    b[1] = b[1].min(u);
+                    b[2] = b[2].max(h);
+                    b[3] = b[3].max(v);
+                    *fp |= is_fp;
+                })
+                .or_insert(([l, u, h, v], is_fp));
+        }
+        let mut by_pad: std::collections::HashMap<u64, [f64; 4]> = std::collections::HashMap::new();
+        for &(shape_idx, piece_id) in scene.pieces.iter() {
+            let idx = shape_idx as usize;
+            if !crate::engine::is_pad(piece_id) || !scene.shows(idx) {
+                continue;
+            }
+            let Some(&[l, u, h, v]) = scene.boxes.get(idx) else { continue };
+            by_pad
+                .entry(piece_id)
+                .and_modify(|b| {
+                    b[0] = b[0].min(l);
+                    b[1] = b[1].min(u);
+                    b[2] = b[2].max(h);
+                    b[3] = b[3].max(v);
+                })
+                .or_insert([l, u, h, v]);
+        }
+        let mut draw_box = |[l, u, h, v]: [f64; 4], color: u32| {
+            let p00 = t.project([l, u]);
+            let p10 = t.project([h, u]);
+            let p11 = t.project([h, v]);
+            let p01 = t.project([l, v]);
+            let bx0 = p00[0].min(p10[0]);
+            let bx1 = p00[0].max(p10[0]);
+            let by0 = p00[1].min(p01[1]);
+            let by1 = p00[1].max(p01[1]);
+            if bx0 > x + width + 1. || bx1 < x - 1. || by0 > y + height + 1. || by1 < y - 1. {
+                return;
+            }
+            batch.strokes(color, [p00, p10, p11, p01, p00].into_iter(), 1.0);
         };
-        scene.airwires.iter().for_each(|w| wire(*w, 0xe6fbffd8, 1.2));
-        scene.guides.iter().for_each(|w| wire(*w, 0xffffffff, 2.));
+        for (id, (b, is_fp)) in by_id {
+            let color = if scene.selected.contains(&id) {
+                0xff3030ff
+            } else if is_fp {
+                0xff40ffff
+            } else {
+                0xb0b0b0cc
+            };
+            draw_box(b, color);
+        }
+        for (pad_id, b) in by_pad {
+            let color = if scene.selected.contains(&pad_id) { 0xff3030ff } else { 0xb0b0b0cc };
+            draw_box(b, color);
+        }
     }
     geometry(
         batch,
@@ -832,13 +1098,14 @@ fn overlays(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width, height
     // own opaque dark plates and keep the actor / net colour.
     if light {
         batch.flush();
-        for (_, color) in &mut batch.paths[planned..] {
+        for ((_, color), &is_fill) in batch.paths[planned..].iter_mut().zip(&batch.fills[planned..]) {
             *color = match *color {
                 0x10161eff => 0xffffffff, // selected pad number
                 0xffffffff => 0x163e62ff, // routing guides
                 0xffe26aff => 0xad4c00ff,
                 CHOSEN_HOLE => 0x6b2c00ff,
                 LIT_HOLE => 0x0d3b38ff,
+                _ if is_fill => paper_fill(*color),
                 _ => paper_ink(*color),
             };
         }
@@ -869,6 +1136,17 @@ fn overlays(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width, height
         batch.arc(0x10161eff, [a, b], 7., 0., 360., 4.);
         batch.arc(marker.color, [a, b], 7., 0., 360., 2.);
         batch.disk(marker.color, [a, b], 2.);
+    }
+    // Host review markers (SetHostMarkers): fixed screen-size halo + ring + dot in host colours,
+    // independent of DRC/ERC markers and `class::MARKERS` (KiCad `host_markers_item.cpp`).
+    for marker in &scene.host_markers {
+        let [a, b] = t.project(marker.at);
+        if a < x - 14. || a > x + width + 14. || b < y - 14. || b > y + height + 14. {
+            continue;
+        }
+        batch.disk((marker.color & 0xffffff00) | 0x38, [a, b], 9.);
+        batch.arc(marker.color, [a, b], 9., 0., 360., 2.5);
+        batch.disk(marker.color, [a, b], 3.);
     }
     if let Some(review) = &scene.review {
         super::review::notes(batch, review, t, [x, y, x + width, y + height], picture);
@@ -968,6 +1246,7 @@ impl Batch {
         self.stroke(color, last, end, width);
     }
     pub(super) fn arc(&mut self, color: u32, [x, y]: XY, r: f64, start: f64, sweep: f64, width: f64) {
+        let width = self.pen(width);
         let n = ((segments(r) as f64 * sweep.abs() / 360.).ceil() as usize).clamp(1, 2048);
         let inner = (r - width * 0.5).max(0.);
         let outer = r + width * 0.5;
@@ -987,7 +1266,7 @@ impl Batch {
             last = Some((a, b));
         }
     }
-    fn pad(&mut self, color: u32, p: XY, [w, h]: XY, angle: f64, r: f64) {
+    fn pad_points(p: XY, [w, h]: XY, angle: f64, r: f64) -> Vec<XY> {
         let rot = (-angle).to_radians().sin_cos();
         let r = r.min(w * 0.5).min(h * 0.5).max(0.);
         let n = if r > 0. { segments(r).div_ceil(4) } else { 1 };
@@ -1008,7 +1287,33 @@ impl Batch {
                 }
             }
         }
+        points
+    }
+    fn pad(&mut self, color: u32, p: XY, size: XY, angle: f64, r: f64) {
+        let points = Self::pad_points(p, size, angle, r);
         self.convex(color, &points);
+    }
+    fn pad_outline(&mut self, color: u32, p: XY, size: XY, angle: f64, r: f64) {
+        let points = Self::pad_points(p, size, angle, r);
+        self.strokes(color, points.last().into_iter().chain(points.iter()).copied(), 1.2);
+    }
+    fn stroke_outline(&mut self, color: u32, a: XY, b: XY, width: f64) {
+        if width <= 2.5 {
+            return self.stroke(color, a, b, width);
+        }
+        let outline = capsule(a, b, width * 0.5);
+        self.strokes(color, outline.last().into_iter().chain(outline.iter()).copied(), 1.2);
+    }
+    fn arc_outline(&mut self, color: u32, p: XY, r: f64, start: f64, sweep: f64, width: f64) {
+        if width <= 2.5 {
+            return self.arc(color, p, r, start, sweep, width);
+        }
+        let inner = (r - width * 0.5).max(0.);
+        let outer = r + width * 0.5;
+        if inner > 0.5 {
+            self.arc(color, p, inner, start, sweep, 1.2);
+        }
+        self.arc(color, p, outer, start, sweep, 1.2);
     }
     pub(super) fn text(&mut self, color: u32, p: XY, text: &str, h: f64, angle: f64) {
         if h < 1.5 {
@@ -1045,6 +1350,147 @@ impl Batch {
     }
 }
 
+/// Bitmask of copper layers currently visible (honouring both `scene.hidden` and `HighContrastMode::Hidden`).
+fn visible_copper_mask(scene: &Scene) -> u64 {
+    let mut mask = if scene.high_contrast == super::HighContrastMode::Hidden {
+        match scene.active_layer {
+            Some(a) if (0..64).contains(&a) => 1u64 << a,
+            _ => u64::MAX,
+        }
+    } else {
+        u64::MAX
+    };
+    for &h in &scene.hidden {
+        if (0..64).contains(&h) {
+            mask &= !(1u64 << h);
+        }
+    }
+    mask
+}
+
+/// KiCad `ratsnest_view_item.cpp`: compute control = midpoint + 0.1 * perpendicular in board space
+/// before projection so Flip Board mirrors the bow consistently and culling includes the control point.
+fn curved_airwire_control(a: XY, b: XY, t: Transform) -> (XY, XY, XY) {
+    let mid = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
+    let ctrl_world = [mid[0] - (b[1] - a[1]) * 0.1, mid[1] + (b[0] - a[0]) * 0.1];
+    (t.project(a), t.project(ctrl_world), t.project(b))
+}
+
+fn cubic_point(p0: XY, p1: XY, p2: XY, p3: XY, u: f64) -> XY {
+    let v = 1. - u;
+    let b0 = v * v * v;
+    let b1 = 3. * v * v * u;
+    let b2 = 3. * v * u * u;
+    let b3 = u * u * u;
+    [
+        b0 * p0[0] + b1 * p1[0] + b2 * p2[0] + b3 * p3[0],
+        b0 * p0[1] + b1 * p1[1] + b2 * p2[1] + b3 * p3[1],
+    ]
+}
+
+fn item_index(scene: &Scene, item: &super::Item) -> Option<usize> {
+    let base = scene.items.as_ptr() as usize;
+    let ptr = item as *const super::Item as usize;
+    let stride = std::mem::size_of::<super::Item>();
+    if ptr >= base && ptr < base + scene.items.len() * stride && (ptr - base) % stride == 0 {
+        Some((ptr - base) / stride)
+    } else {
+        None
+    }
+}
+
+fn item_class(scene: &Scene, item: &super::Item) -> Option<u16> {
+    item_index(scene, item).map(|idx| scene.classes.get(idx).copied().unwrap_or(0))
+}
+
+fn item_net(scene: &Scene, item: &super::Item) -> u64 {
+    item_index(scene, item).and_then(|idx| scene.nets.get(idx).copied()).unwrap_or(0)
+}
+
+/// Simple ear-clipping triangulation of a 2D polygon into triangle index triples.
+fn triangulate_polygon(pts: &[XY]) -> Vec<[usize; 3]> {
+    let n = pts.len();
+    if n < 3 {
+        return vec![];
+    }
+    let mut area2 = 0.0;
+    for i in 0..n {
+        let a = pts[i];
+        let b = pts[(i + 1) % n];
+        area2 += a[0] * b[1] - b[0] * a[1];
+    }
+    let sign = if area2 >= 0.0 { 1.0 } else { -1.0 };
+    let cross = |a: XY, b: XY, c: XY| (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+    let in_tri = |p: XY, a: XY, b: XY, c: XY| {
+        cross(a, b, p) * sign >= -1e-9 && cross(b, c, p) * sign >= -1e-9 && cross(c, a, p) * sign >= -1e-9
+    };
+    let mut rem: Vec<usize> = (0..n).collect();
+    let mut tris = Vec::with_capacity(n - 2);
+    let mut guard = 0usize;
+    while rem.len() > 3 && guard < n * n {
+        guard += 1;
+        let m = rem.len();
+        let mut clipped = false;
+        for i in 0..m {
+            let prev = rem[(i + m - 1) % m];
+            let curr = rem[i];
+            let next = rem[(i + 1) % m];
+            let (a, b, c) = (pts[prev], pts[curr], pts[next]);
+            if cross(a, b, c) * sign <= 1e-12 {
+                continue;
+            }
+            if rem.iter().all(|&k| k == prev || k == curr || k == next || !in_tri(pts[k], a, b, c)) {
+                tris.push([prev, curr, next]);
+                rem.remove(i);
+                clipped = true;
+                break;
+            }
+        }
+        if !clipped {
+            break;
+        }
+    }
+    if rem.len() == 3 {
+        tris.push([rem[0], rem[1], rem[2]]);
+    } else if rem.len() > 3 {
+        for i in 1..rem.len() - 1 {
+            tris.push([rem[0], rem[i], rem[i + 1]]);
+        }
+    }
+    tris
+}
+
+fn draw_triangulated(batch: &mut Batch, color: u32, pts: &[XY]) {
+    for [i, j, k] in triangulate_polygon(pts) {
+        batch.stroke(color, pts[i], pts[j], 1.0);
+        batch.stroke(color, pts[j], pts[k], 1.0);
+        batch.stroke(color, pts[k], pts[i], 1.0);
+    }
+}
+
+fn item_sketched(scene: &Scene, item: &super::Item) -> bool {
+    if scene.sketch == 0 || item.layer < 0 {
+        return false;
+    }
+    let Some(cls) = item_class(scene, item) else { return false };
+    use super::{class, sketch};
+    if cls & class::TRACKS != 0 {
+        scene.sketch & sketch::TRACKS != 0
+    } else if cls & class::VIAS != 0 {
+        scene.sketch & sketch::VIAS != 0
+    } else if cls & class::PADS != 0 {
+        scene.sketch & sketch::PADS != 0
+    } else if cls & (class::TEXT | class::REFERENCES | class::VALUES) != 0 {
+        scene.sketch & sketch::TEXT != 0
+    } else if cls & class::ZONES != 0 {
+        false
+    } else if matches!(item.shape, Shape::Strokes(..)) {
+        scene.sketch & sketch::TEXT != 0
+    } else {
+        scene.sketch & sketch::GRAPHICS != 0
+    }
+}
+
 fn geometry<'a>(batch: &mut Batch, scene: &Scene, t: Transform, frame: Rect, lit: bool, items: impl Iterator<Item = (&'a super::Item, Rect)>) {
     shapes(batch, scene, t, frame, (lit, false), items);
 }
@@ -1065,12 +1511,18 @@ fn shapes<'a>(
         }
         let [x0, y0] = t.project([l, u]);
         let [x1, y1] = t.project([h, v]);
+        let (x0, x1) = (x0.min(x1), x0.max(x1));
         if x0 > r + 1. || x1 < x - 1. || y0 > b + 1. || y1 < y - 1. {
             continue;
         }
-        let color = if item.layer == super::PAD_NUMBER_LAYER
-            && (lit || chosen || scene.selected.contains(&item.id) || scene.highlighted.contains(&item.id))
-        {
+        let standing_out = lit || chosen || scene.selected.contains(&item.id) || scene.highlighted.contains(&item.id);
+        let inactive = !standing_out
+            && item.layer >= 0
+            && scene.active_layer.is_some_and(|active| item.layer != active);
+        if inactive && scene.high_contrast == super::HighContrastMode::Hidden {
+            continue;
+        }
+        let color = if item.layer == super::PAD_NUMBER_LAYER && standing_out {
             0x10161eff
         } else if item.layer == super::PAD_HOLE_LAYER && (chosen || scene.selected.contains(&item.id)) {
             CHOSEN_HOLE
@@ -1085,35 +1537,130 @@ fn shapes<'a>(
         } else if item.color == super::pictures::FRAME {
             continue;
         } else {
-            scene.colors.get(&item.layer).copied().unwrap_or(item.color)
+            let mut base = scene.colors.get(&item.layer).copied().unwrap_or(item.color);
+            if scene.net_color_mode == super::NetColorMode::All && scene.copper_layers.contains(&item.layer) {
+                let net = item_net(scene, item);
+                if net != 0
+                    && let Some(&nc) = scene.net_colors.get(&net)
+                {
+                    base = (nc & 0xffffff00) | (base & 0xff);
+                }
+            }
+            if inactive && scene.high_contrast == super::HighContrastMode::Dimmed {
+                // KiCad default m_hiContrastFactor = 0.2 (80% dimmed); never brighten above input alpha.
+                let a = base & 0xff;
+                let dimmed = (a / 5).max(0x18.min(a));
+                base = (base & 0xffffff00) | dimmed;
+            }
+            if let Some(&mult) = scene.layer_alpha.get(&item.layer) {
+                let scaled = ((base & 0xff) * u32::from(mult) + 127) / 255;
+                base = (base & 0xffffff00) | scaled;
+            }
+            base
+        };
+        let sketched = item_sketched(scene, item);
+        let is_filled = match &item.shape {
+            Shape::Rect(..) => !sketched,
+            Shape::Circle(_, _, w) => *w <= 0. && !sketched,
+            Shape::Polygon(_, w) => {
+                *w == 0.
+                    && !super::is_ink_fill(*w)
+                    && !sketched
+                    && (!item_class(scene, item).is_some_and(|c| c & super::class::ZONES != 0)
+                        || matches!(
+                            scene.zone_display,
+                            super::ZoneDisplayMode::Filled | super::ZoneDisplayMode::Triangulated
+                        ))
+            }
+            _ => false,
+        };
+        // Only preserve user-chosen fill colours when opted in (schematics & symbols);
+        // boards, footprints, footprint previews, Gerber layers, highlights/selection,
+        // and synthetic editor handles/previews (`i32::MAX`) darken via paper_ink/paper_layer.
+        let preserve_fill = is_filled
+            && !standing_out
+            && item.layer != i32::MAX
+            && item.layer != kicad_blood_sys::KB_LAYER_JUNCTION as i32
+            && scene.keep_fills;
+        batch.preserve_fill = preserve_fill;
+        let color = if matches!(batch.capture, Some(CaptureSurface::Rgba(_))) {
+            if preserve_fill {
+                paper_fill(color)
+            } else {
+                paper_ink(color)
+            }
+        } else {
+            color
         };
         match &item.shape {
-            Shape::Line(a, b, w) => batch.stroke(color, t.project(*a), t.project(*b), width(*w)),
+            Shape::Line(a, b, w) => {
+                if sketched {
+                    batch.stroke_outline(color, t.project(*a), t.project(*b), width(*w));
+                } else {
+                    batch.stroke(color, t.project(*a), t.project(*b), width(*w));
+                }
+            }
             Shape::Circle(p, r, w) => {
-                if *w <= 0. {
+                if *w <= 0. && !sketched {
                     batch.disk(color, t.project(*p), r * s)
+                } else if *w <= 0. {
+                    batch.arc(color, t.project(*p), r * s, 0., 360., 1.2)
+                } else if sketched {
+                    batch.arc_outline(color, t.project(*p), r * s, 0., 360., width(*w))
                 } else {
                     batch.arc(color, t.project(*p), r * s, 0., 360., width(*w))
                 }
             }
-            Shape::Arc(p, r, a, d, w) => batch.arc(color, t.project(*p), r * s, *a, *d, width(*w)),
-            Shape::Rect(p, size, angle, r) => {
-                batch.pad(color, t.project(*p), size.map(|a| a * s), *angle, r * s)
+            Shape::Arc(p, r, a, d, w) => {
+                let (a, d) = if t.flipped { (180. - *a, -*d) } else { (*a, *d) };
+                if sketched {
+                    batch.arc_outline(color, t.project(*p), r * s, a, d, width(*w));
+                } else {
+                    batch.arc(color, t.project(*p), r * s, a, d, width(*w));
+                }
             }
-            Shape::Text(p, text, h, a) => batch.text(color, t.project(*p), text, h * s, *a),
+            Shape::Rect(p, size, angle, r) => {
+                let angle = if t.flipped { -*angle } else { *angle };
+                if sketched {
+                    batch.pad_outline(color, t.project(*p), size.map(|a| a * s), angle, r * s)
+                } else {
+                    batch.pad(color, t.project(*p), size.map(|a| a * s), angle, r * s)
+                }
+            }
+            Shape::Text(p, text, h, a) => {
+                let a = if t.flipped { -*a } else { *a };
+                batch.text(color, t.project(*p), text, h * s, a)
+            }
             // Letters too small to read are left out.
             Shape::Strokes(_, _, h, _) if h * s < 1.5 => {}
             Shape::Strokes(lines, w, ..) => {
+                let pen = if sketched { 1.0 } else { width(*w) };
                 for line in lines.iter() {
-                    batch.strokes(color, line.iter().map(|&p| t.project(p)), width(*w));
+                    batch.strokes(color, line.iter().map(|&p| t.project(p)), pen);
                 }
             }
             Shape::Polygon(v, w) => {
                 if v.len() < 2 {
                     continue;
                 }
-                if *w > 0. {
-                    batch.strokes(color, v.last().into_iter().chain(v.iter()).map(|&p| t.project(p)), width(*w));
+                if *w > 0. || sketched {
+                    let pen = if *w > 0. { width(*w) } else { 1.2 };
+                    batch.strokes(color, v.last().into_iter().chain(v.iter()).map(|&p| t.project(p)), pen);
+                } else if item_class(scene, item).is_some_and(|c| c & super::class::ZONES != 0) {
+                    match scene.zone_display {
+                        super::ZoneDisplayMode::Filled => {
+                            let pts: Vec<_> = v.iter().map(|&p| t.project(p)).collect();
+                            batch.area(color, &pts);
+                        }
+                        super::ZoneDisplayMode::Outlines => {}
+                        super::ZoneDisplayMode::Fractured => {
+                            batch.strokes(color, v.last().into_iter().chain(v.iter()).map(|&p| t.project(p)), 1.2);
+                        }
+                        super::ZoneDisplayMode::Triangulated => {
+                            let pts: Vec<_> = v.iter().map(|&p| t.project(p)).collect();
+                            draw_triangulated(batch, color, &pts);
+                        }
+                    }
                 } else {
                     let pts: Vec<_> = v.iter().map(|&p| t.project(p)).collect();
                     batch.area(color, &pts);
@@ -1121,6 +1668,7 @@ fn shapes<'a>(
             }
         }
     }
+    batch.preserve_fill = false;
 }
 
 #[test]
@@ -1135,6 +1683,180 @@ fn light_layers_retain_alpha_and_contrast() {
     assert_eq!(paper_ink(0x10161eff), 0xfafbfbff);
     assert_eq!(paper_layer(0xc83434ff), 0xc83434ff);
     assert_eq!(paper_layer(0xc8343452), 0xc834341b);
+    // On-screen Light canvas preserves user-chosen fills while darkening text/strokes,
+    // even when raw colour is identical and batches finish out of order through Parts::finish.
+    let fill_item = super::Item {
+        id: 1,
+        layer: 0,
+        color: 0xffff96ff,
+        shape: Shape::Rect([10., 5.], [10., 6.], 0., 0.),
+    };
+    let line_item = super::Item {
+        id: 2,
+        layer: 0,
+        color: 0xffff96ff,
+        shape: Shape::Line([2., 5.], [18., 5.], 0.5),
+    };
+    let junc_item = super::Item {
+        id: 3,
+        layer: kicad_blood_sys::KB_LAYER_JUNCTION as i32,
+        color: 0x22c55eff,
+        shape: Shape::Circle([10., 5.], 1.0, 0.),
+    };
+    let mut scene = Scene::new(vec![fill_item, line_item, junc_item]);
+    scene.keep_fills = true;
+    let t = Transform { offset: [0., 0.], scale: 10., flipped: false };
+    let frame = [0., 0., 200., 100.];
+    let mut batch = Batch::default();
+    geometry(&mut batch, &scene, t, frame, false, scene.items.iter().zip(scene.boxes.iter().copied()));
+    batch.flush();
+    assert_eq!(batch.paths.len(), 3);
+    assert_eq!(batch.fills, vec![true, false, false]);
+    assert_eq!(light_paint_color(batch.paths[0].1, batch.fills[0], true), 0xffff96ff);
+    assert_eq!(light_paint_color(batch.paths[1].1, batch.fills[1], true), 0x69693dff);
+    assert_eq!(light_paint_color(batch.paths[2].1, batch.fills[2], true), paper_layer(0x22c55eff));
+
+    // Out-of-order merge via Parts::finish keeps identical-raw-color fill and stroke separate.
+    let mut b0 = Batch::default();
+    geometry(&mut b0, &scene, t, frame, false, scene.items[..1].iter().zip(scene.boxes[..1].iter().copied()));
+    b0.flush();
+    let mut b1 = Batch::default();
+    geometry(&mut b1, &scene, t, frame, false, scene.items[1..2].iter().zip(scene.boxes[1..2].iter().copied()));
+    b1.flush();
+    let mut parts = Parts { remaining: 2, batches: Vec::new() };
+    assert!(parts.finish(1, b1).is_none());
+    let merged = parts.finish(0, b0).expect("merged batch");
+    assert_eq!(merged.paths.len(), 2);
+    assert_eq!(merged.fills, vec![true, false]);
+    assert_eq!(light_paint_color(merged.paths[0].1, merged.fills[0], true), 0xffff96ff);
+    assert_eq!(light_paint_color(merged.paths[1].1, merged.fills[1], true), 0x69693dff);
+
+    // Outline-font glyph (INK_FILL) and yellow textbox fill (0.0) on the SAME item ID stay separate.
+    let mut textbox_scene = Scene::new(vec![
+        super::Item {
+            id: 7,
+            layer: 0,
+            color: 0xffff96ff,
+            shape: Shape::Polygon(
+                std::sync::Arc::from([[0., 0.], [20., 0.], [20., 10.], [0., 10.]]),
+                0.,
+            ),
+        },
+        super::Item {
+            id: 7,
+            layer: 0,
+            color: 0x94a3b8ff,
+            shape: Shape::Polygon(
+                std::sync::Arc::from([[2., 2.], [8., 2.], [8., 8.], [2., 8.]]),
+                super::INK_FILL,
+            ),
+        },
+    ]);
+    textbox_scene.keep_fills = true;
+    let mut tb = Batch::default();
+    geometry(&mut tb, &textbox_scene, t, frame, false, textbox_scene.items.iter().zip(textbox_scene.boxes.iter().copied()));
+    tb.flush();
+    assert_eq!(tb.paths.len(), 2);
+    assert_eq!(tb.fills, vec![true, false]);
+    assert_eq!(light_paint_color(tb.paths[0].1, tb.fills[0], true), 0xffff96ff);
+    assert_eq!(light_paint_color(tb.paths[1].1, tb.fills[1], true), paper_layer(0x94a3b8ff));
+
+    // Default Scene::new (`keep_fills == false`, used by boards, footprints, footprint previews,
+    // and Gerber viewer) darkens mask/fab/silk fills via paper_layer even with empty copper_layers.
+    let fp_scene = Scene::new(vec![
+        super::Item {
+            id: 8,
+            layer: 36, // B.Mask
+            color: 0x02ffeeff,
+            shape: Shape::Rect([10., 5.], [6., 6.], 0., 0.),
+        },
+        super::Item {
+            id: 9,
+            layer: 49, // F.Fab
+            color: 0xafafafff,
+            shape: Shape::Rect([20., 5.], [6., 6.], 0., 0.),
+        },
+    ]);
+    assert!(!fp_scene.keep_fills);
+    let mut bb = Batch::default();
+    geometry(&mut bb, &fp_scene, t, frame, false, fp_scene.items.iter().zip(fp_scene.boxes.iter().copied()));
+    bb.flush();
+    assert_eq!(bb.fills, vec![false, false]);
+    assert_eq!(light_paint_color(bb.paths[0].1, bb.fills[0], true), paper_layer(0x02ffeeff));
+    assert_eq!(light_paint_color(bb.paths[1].1, bb.fills[1], true), paper_layer(0xafafafff));
+
+    // Signed-zero INK_FILL (-0.0) compares distinct from +0.0 on Item so refresh_from invalidates
+    // the cached revision key, while remaining == 0.0 for geometric consumers.
+    let pts: std::sync::Arc<[XY]> = std::sync::Arc::from([[0., 0.], [20., 0.], [20., 10.], [0., 10.]]);
+    let fill_item = super::Item { id: 9, layer: 0, color: 0xffff96ff, shape: Shape::Polygon(pts.clone(), 0.0) };
+    let ink_item = super::Item { id: 9, layer: 0, color: 0xffff96ff, shape: Shape::Polygon(pts, super::INK_FILL) };
+    assert_ne!(fill_item, ink_item);
+    let mut s1 = Scene::new(vec![fill_item]);
+    let rev_before = std::sync::Arc::as_ptr(&s1.revisions[0].key);
+    s1.refresh_from(Scene::new(vec![ink_item]));
+    let rev_after = std::sync::Arc::as_ptr(&s1.revisions[0].key);
+    assert_ne!(rev_before, rev_after);
+    assert!(matches!(s1.items[0].shape, Shape::Polygon(_, w) if super::is_ink_fill(w) && w == 0.0));
+
+    // Review::visible() and Scene::apply_delta() both preserve keep_fills.
+    let mut rev_scene = Scene::new(vec![]);
+    rev_scene.keep_fills = true;
+    let review = super::Review::default();
+    assert!(review.visible(&rev_scene).keep_fills);
+    rev_scene.apply_delta(
+        &[],
+        vec![super::Item { id: 10, layer: 0, color: 0xffff96ff, shape: Shape::Rect([5., 5.], [4., 4.], 0., 0.) }],
+    );
+    assert!(rev_scene.keep_fills);
+
+    // Held/pasted overlay on Light canvas keeps yellow note box (0xffff96b0) while darkening
+    // adjacent outline-font glyphs (INK_FILL), drag handles (i32::MAX, 0xffe14dff), and
+    // highlighted filled shapes (0x48fff3ff).
+    let mut ov_scene = Scene::new(vec![super::Item {
+        id: 12,
+        layer: 0,
+        color: 0xffff96ff,
+        shape: Shape::Rect([15., 5.], [4., 4.], 0., 0.),
+    }]);
+    ov_scene.keep_fills = true;
+    ov_scene.highlighted.insert(12);
+    ov_scene.overlay = vec![
+        super::Item {
+            id: 11,
+            layer: 0,
+            color: 0xffff96b0,
+            shape: Shape::Polygon(
+                std::sync::Arc::from([[0., 0.], [20., 0.], [20., 10.], [0., 10.]]),
+                0.0,
+            ),
+        },
+        super::Item {
+            id: 11,
+            layer: 0,
+            color: 0x94a3b8b0,
+            shape: Shape::Polygon(
+                std::sync::Arc::from([[2., 2.], [8., 2.], [8., 8.], [2., 8.]]),
+                super::INK_FILL,
+            ),
+        },
+        super::Item {
+            id: 0,
+            layer: i32::MAX,
+            color: 0xffe14dff,
+            shape: Shape::Circle([10., 5.], 1.0, 0.0),
+        },
+    ];
+    let mut ov_batch = Batch::default();
+    overlays(&mut ov_batch, &ov_scene, t, frame, false, true);
+    // Path 0: highlighted item 12 (0x48fff3ff -> darkened via paper_ink).
+    // Path 1: held yellow note box (0xffff96b0 -> preserved).
+    // Path 2: outline-font glyph (0x94a3b8b0 -> darkened via paper_ink).
+    // Path 3: dragged handle on i32::MAX (0xffe14dff -> darkened via paper_ink).
+    assert_eq!(ov_batch.paths.len(), 4);
+    assert_eq!(ov_batch.paths[0].1, paper_ink(0x48fff3ff));
+    assert_eq!(ov_batch.paths[1].1, 0xffff96b0);
+    assert_eq!(ov_batch.paths[2].1, paper_ink(0x94a3b8b0));
+    assert_eq!(ov_batch.paths[3].1, paper_ink(0xffe14dff));
 }
 
 #[test]
@@ -1184,6 +1906,7 @@ fn highlighted_pad_keeps_a_contrasting_number() {
             Transform {
                 offset: [20., 20.],
                 scale: 10.,
+                flipped: false,
             },
             [0., 0., 40., 40.],
             false,
@@ -1211,7 +1934,7 @@ fn probe_paints_only_the_named_pad_and_yields_to_selection() {
     scene.pieces = [(0, pad), (1, pad + 1)].into();
     let colors = |scene: &Scene| {
         let mut batch = Batch::default();
-        let t = Transform { offset: [2., 2.], scale: 10. };
+        let t = Transform { offset: [2., 2.], scale: 10., flipped: false };
         overlays(&mut batch, scene, t, [0., 0., 40., 40.], false, false);
         batch.flush();
         batch.paths.iter().map(|(_, c)| *c).collect::<Vec<_>>()
@@ -1258,6 +1981,7 @@ fn geometry_culls_and_batches_while_preserving_layer_order() {
         Transform {
             offset: [0., 0.],
             scale: 10.,
+            flipped: false,
         },
         [-10., -10., 50., 50.],
         false,
@@ -1280,6 +2004,27 @@ pub fn capture_png(
     width: u32,
     height: u32,
 ) -> Result<Vec<u8>, String> {
+    capture_png_with_surface(scene, camera, width, height, false)
+}
+
+/// Encode an offscreen software snapshot onto a transparent RGBA surface (`[0, 0, 0, 0]` background),
+/// matching KiCad's clipboard schematic export (`SetBackgroundColor(COLOR4D::CLEAR)`).
+pub fn capture_png_transparent(
+    scene: &Scene,
+    camera: (XY, f64),
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, String> {
+    capture_png_with_surface(scene, camera, width, height, true)
+}
+
+fn capture_png_with_surface(
+    scene: &Scene,
+    camera: (XY, f64),
+    width: u32,
+    height: u32,
+    transparent: bool,
+) -> Result<Vec<u8>, String> {
     use image::ImageEncoder;
     let ([cx, cy], scale) = camera;
     if width == 0
@@ -1293,17 +2038,27 @@ pub fn capture_png(
     if !super::view::valid_camera([cx, cy], scale) {
         return Err("Invalid capture camera".into());
     }
+    let surface = if transparent {
+        CaptureSurface::Rgba(image::RgbaImage::from_pixel(
+            width,
+            height,
+            image::Rgba([0, 0, 0, 0]),
+        ))
+    } else {
+        CaptureSurface::Rgb(image::RgbImage::from_pixel(
+            width,
+            height,
+            image::Rgb([16, 22, 30]),
+        ))
+    };
     let frame = [0., 0., width as f64, height as f64];
     let t = Transform {
         offset: [frame[2] * 0.5 - cx * scale, frame[3] * 0.5 - cy * scale],
         scale,
+        flipped: false,
     };
     let mut batch = Batch {
-        capture: Some(image::RgbImage::from_pixel(
-            width,
-            height,
-            image::Rgb([16, 22, 30]),
-        )),
+        capture: Some(surface),
         ..Batch::default()
     };
     let mut base = scene.clone();
@@ -1313,7 +2068,14 @@ pub fn capture_png(
     base.probe = None;
     geometry(&mut batch, &base, t, frame, false, scene.worksheet.iter().map(|i| (i, i.bounds())));
     if let Some(surface) = &mut batch.capture {
-        for picture in scene.prints() { picture.raster(surface, t); }
+        match surface {
+            CaptureSurface::Rgb(img) => {
+                for picture in scene.prints() { picture.raster(img, t); }
+            }
+            CaptureSurface::Rgba(img) => {
+                for picture in scene.prints() { picture.raster_rgba(img, t); }
+            }
+        }
     }
     geometry(
         &mut batch,
@@ -1330,25 +2092,25 @@ pub fn capture_png(
     }
     overlays(&mut batch, scene, t, frame, true, false);
     let mut data = Vec::new();
-    image::codecs::png::PngEncoder::new(&mut data)
-        .write_image(
-            batch.capture.as_ref().unwrap().as_raw(),
-            width,
-            height,
-            image::ExtendedColorType::Rgb8,
-        )
-        .map_err(|e| e.to_string())?;
+    match batch.capture.as_ref().unwrap() {
+        CaptureSurface::Rgb(img) => image::codecs::png::PngEncoder::new(&mut data)
+            .write_image(img.as_raw(), width, height, image::ExtendedColorType::Rgb8)
+            .map_err(|e| e.to_string())?,
+        CaptureSurface::Rgba(img) => image::codecs::png::PngEncoder::new(&mut data)
+            .write_image(img.as_raw(), width, height, image::ExtendedColorType::Rgba8)
+            .map_err(|e| e.to_string())?,
+    }
     Ok(data)
 }
 
 /// Pixel-centre even/odd scan conversion. Clip the loop limits before
 /// iterating so zooming into a large copper pour stays bounded by the image.
-fn raster_polygon(surface: &mut image::RgbImage, pts: &[XY], color: u32) {
+fn raster_polygon(surface: &mut CaptureSurface, pts: &[XY], color: u32) {
     let [red, green, blue, alpha] = color.to_be_bytes();
     if alpha == 0 || pts.len() < 3 {
         return;
     }
-    let alpha = alpha as u32;
+    let alpha_u = alpha as u32;
     let (mut low, mut high) = (surface.height(), 0);
     let index = |x: f64| (x - 0.5).ceil() as u32;
     for &[_x, y] in pts {
@@ -1369,11 +2131,35 @@ fn raster_polygon(surface: &mut image::RgbImage, pts: &[XY], color: u32) {
             prev = q;
         }
         hits.sort_unstable();
-        for pair in hits.chunks_exact(2) {
-            for col in pair[0]..pair[1].min(surface.width()) {
-                let pixel = surface.get_pixel_mut(col, row);
-                for (d, s) in pixel.0.iter_mut().zip([red, green, blue]) {
-                    *d = ((alpha * s as u32 + (255 - alpha) * (*d as u32) + 127) / 255) as u8;
+        let w = surface.width();
+        match surface {
+            CaptureSurface::Rgb(img) => {
+                for pair in hits.chunks_exact(2) {
+                    for col in pair[0]..pair[1].min(w) {
+                        let pixel = img.get_pixel_mut(col, row);
+                        for (d, s) in pixel.0.iter_mut().zip([red, green, blue]) {
+                            *d = ((alpha_u * s as u32 + (255 - alpha_u) * (*d as u32) + 127) / 255) as u8;
+                        }
+                    }
+                }
+            }
+            CaptureSurface::Rgba(img) => {
+                for pair in hits.chunks_exact(2) {
+                    for col in pair[0]..pair[1].min(w) {
+                        let pixel = img.get_pixel_mut(col, row);
+                        if alpha == 255 || pixel.0[3] == 0 {
+                            pixel.0 = [red, green, blue, alpha];
+                        } else {
+                            let da_u = u32::from(pixel.0[3]);
+                            let inv_sa = 255 - alpha_u;
+                            let out_a_num = alpha_u * 255 + da_u * inv_sa;
+                            for (d, s) in pixel.0[..3].iter_mut().zip([red, green, blue]) {
+                                let num = u32::from(s) * alpha_u * 255 + u32::from(*d) * da_u * inv_sa;
+                                *d = ((num + out_a_num / 2) / out_a_num).min(255) as u8;
+                            }
+                            pixel.0[3] = ((out_a_num + 127) / 255).min(255) as u8;
+                        }
+                    }
                 }
             }
         }
@@ -1403,7 +2189,31 @@ fn snapshot_tracks_camera_visibility_highlights_and_markers() {
         color: 0xff0000ff,
     });
     assert_eq!(capture(&scene).get_pixel(40, 30).0, [255, 0, 0]);
+    // Host review markers render independently of DRC/ERC markers and `class::MARKERS`.
+    scene.veiled |= super::class::MARKERS;
+    assert_eq!(capture(&scene).get_pixel(40, 30).0, [16, 22, 30]);
+    scene.host_markers.push(super::Marker {
+        at: [15., 4.],
+        color: 0xed459eff,
+    });
+    assert_eq!(capture(&scene).get_pixel(40, 30).0, [0xed, 0x45, 0x9e]);
     assert!(capture_png(&scene, ([0., 0.], 1.), u32::MAX, u32::MAX).is_err());
+}
+
+#[test]
+fn a_picture_shows_strokes_thinner_than_its_pixels() {
+    // Wherever each lies between two pixels.
+    for i in 0..10 {
+        let x = 3. + i as f64 * 0.01;
+        let shapes = [Shape::Line([x, 1.], [x, 5.], 0.01), Shape::Line([1., x], [5., x], 0.01), Shape::Arc([3., 3.], x - 2., 0., 360., 0.01)];
+        for (n, shape) in shapes.into_iter().enumerate() {
+            let scene = Scene::new(vec![super::Item { id: 1, layer: 0, color: 0xff00ffff, shape }]);
+            let shot = image::load_from_memory(&capture_png(&scene, ([3., 3.], 10.), 60, 60).unwrap()).unwrap().to_rgb8();
+            let lit = |x, y| shot.get_pixel(x, y).0 == [255, 0, 255];
+            let hits = if n == 1 { (0..60).filter(|&y| lit(20, y)).count() } else { (0..60).filter(|&x| lit(x, 30)).count() };
+            assert_eq!(hits, if n == 2 { 2 } else { 1 }, "{n} at {x}");
+        }
+    }
 }
 
 #[test]
@@ -1421,6 +2231,7 @@ fn chunking_retains_order_and_observes_cancellation() {
     let t = Transform {
         scale: 1.,
         offset: [0., 0.],
+        flipped: false,
     };
     let mut seen = Vec::new();
     tessellate(&scene, t, [100.; 2], vec![], |batch, last| {
@@ -1600,11 +2411,33 @@ fn the_last_picture_stays_while_visibility_changes() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn a_file_read_again_is_drawn_where_the_view_looks() {
+    let mut last = Viewport::default();
+    last.measure([44., 32., 1208., 894.]);
+    last.fit(dots().bounds());
+    last.zoom(gpui::point(gpui::px(300.), gpui::px(300.)), 1.5);
+    let (frame, camera) = (last.frame().unwrap(), last.camera());
+    // With a layer off, as it was.
+    let mut again = dots();
+    again.hidden.insert(7);
+    let mut view = Viewport::default();
+    view.adopt(Prepared::at(&again, frame, Some(camera)));
+    assert_eq!((view.frame(), view.camera(), view.fitted()), (last.frame(), last.camera(), None));
+    let first = view.cache.borrow().as_ref().unwrap().mesh.chunks[0].clone();
+    ensure_mesh(None, &view, &view.cache, &again, frame);
+    let cache = view.cache.take().unwrap();
+    assert!(cache.stream.is_none() && cache.previous.is_none() && Arc::ptr_eq(&first, &cache.mesh.chunks[0]));
+    assert!(Viewport::default().frame().is_none());
+}
+
+#[test]
 fn cached_zoom_matches_new_projection() {
     let mesh = Mesh {
         transform: Transform {
             scale: 5.,
             offset: [6., 3.],
+            flipped: false,
         },
         size: [800., 600.],
         chunks: Vec::new(),
@@ -1612,6 +2445,7 @@ fn cached_zoom_matches_new_projection() {
     let t = Transform {
         scale: 12.,
         offset: [-8., 66.],
+        flipped: false,
     };
     let (zoom, delta) = mesh.placement(t);
     let p = [-10., 3.];
@@ -1639,6 +2473,7 @@ fn inserted_and_removed_tracks_reuse_shifted_meshes() {
     let transform = Transform {
         scale: 4.,
         offset: [5., 5.],
+        flipped: false,
     };
     let size = [100., 100.];
     let mut chunks = Vec::new();
@@ -1719,8 +2554,8 @@ fn a_picture_with_the_whole_scene_serves_any_pan() {
     let line = |id, a, b| super::Item { id, layer: 1, color: 0xffffffff, shape: Shape::Line(a, b, 0.01) };
     let mut scene = Scene::new(vec![line(1, [0., 0.], [10., 5.])]);
     let frame = [44., 32., 800., 600.];
-    let mesh = Mesh { transform: Transform { scale: 20., offset: [10., 10.] }, size: [800., 600.], chunks: Vec::new() };
-    let at = |scale, x| Transform { scale, offset: [x, 42.] };
+    let mesh = Mesh { transform: Transform { scale: 20., offset: [10., 10.], flipped: false }, size: [800., 600.], chunks: Vec::new() };
+    let at = |scale, x| Transform { scale, offset: [x, 42.], flipped: false };
     assert!(mesh.covers(at(20., 54.), frame, &scene));
     assert!(mesh.covers(at(20., -5000.), frame, &scene), "nothing was left out that the pan could bring in");
     assert!(!mesh.covers(at(21., 54.), frame, &scene), "another scale needs its own curves");
@@ -1728,6 +2563,192 @@ fn a_picture_with_the_whole_scene_serves_any_pan() {
     scene.apply_delta(&[], vec![line(2, [100., 0.], [101., 0.])]);
     assert!(mesh.covers(at(20., 0.), frame, &scene));
     assert!(!mesh.covers(at(20., -900.), frame, &scene));
+    assert!(!mesh.covers(Transform { scale: 20., offset: [54., 42.], flipped: true }, frame, &scene));
+}
+
+#[test]
+fn high_contrast_dims_hides_and_flipped_shapes_survive_culling() {
+    use super::{HighContrastMode, Item};
+    assert_eq!(HighContrastMode::Normal.toggle(), HighContrastMode::Dimmed);
+    assert_eq!(HighContrastMode::Dimmed.toggle(), HighContrastMode::Normal);
+    assert_eq!(HighContrastMode::Hidden.toggle(), HighContrastMode::Normal);
+    assert_eq!(HighContrastMode::Normal.cycle(), HighContrastMode::Dimmed);
+    assert_eq!(HighContrastMode::Dimmed.cycle(), HighContrastMode::Hidden);
+    assert_eq!(HighContrastMode::Hidden.cycle(), HighContrastMode::Normal);
+
+    let mut scene = Scene::new(vec![
+        Item { id: 1, layer: 0, color: 0xc83434ff, shape: Shape::Line([0., 0.], [4., 0.], 0.25) },
+        Item { id: 2, layer: 2, color: 0x3464c8ff, shape: Shape::Line([0., 2.], [4., 2.], 0.25) },
+    ]);
+    scene.active_layer = Some(0);
+    let collect_colors = |scene: &Scene, flipped: bool| {
+        let mut batch = Batch::default();
+        let t = Transform { scale: 10., offset: [50., 50.], flipped };
+        let frame = [0., 0., 100., 100.];
+        geometry(&mut batch, scene, t, frame, false, scene.items.iter().enumerate().map(|(i, item)| (item, scene.boxes[i])));
+        batch.flush();
+        batch.paths.into_iter().map(|(_, c)| c).collect::<Vec<_>>()
+    };
+    assert_eq!(collect_colors(&scene, false), vec![0xc83434ff, 0x3464c8ff]);
+    assert_eq!(collect_colors(&scene, true), vec![0xc83434ff, 0x3464c8ff]);
+    scene.high_contrast = HighContrastMode::Dimmed;
+    assert_eq!(collect_colors(&scene, false), vec![0xc83434ff, 0x3464c833]);
+    assert!(scene.shows(0) && scene.shows(1));
+    scene.high_contrast = HighContrastMode::Hidden;
+    assert_eq!(collect_colors(&scene, false), vec![0xc83434ff]);
+    assert!(scene.shows(0) && !scene.shows(1));
+}
+
+#[test]
+fn sketch_modes_and_layer_alpha_stepping() {
+    use super::{Item, class, sketch};
+    let mut scene = Scene::new(vec![
+        Item { id: 1, layer: 0, color: 0xc83434ff, shape: Shape::Line([0., 0.], [4., 0.], 1.0) },
+        Item { id: 2, layer: 0, color: 0xc83434ff, shape: Shape::Circle([2., 2.], 0.8, 0.) },
+        Item { id: 3, layer: 0, color: 0xc83434ff, shape: Shape::Rect([5., 2.], [2., 1.], 0., 0.) },
+    ]);
+    scene.classes = std::sync::Arc::from([class::TRACKS, class::VIAS, class::PADS]);
+    assert!(!item_sketched(&scene, &scene.items[0]));
+    scene.sketch = sketch::TRACKS;
+    assert!(item_sketched(&scene, &scene.items[0]) && !item_sketched(&scene, &scene.items[1]));
+    scene.sketch = sketch::VIAS | sketch::PADS;
+    assert!(!item_sketched(&scene, &scene.items[0]) && item_sketched(&scene, &scene.items[1]) && item_sketched(&scene, &scene.items[2]));
+    // Layer alpha multiplier clamps to [51, 255] (~20%..100%) in 13-unit (~5%) steps
+    // and scales per-item alpha (e.g. a 0x52 filled zone) without clobbering scene.colors.
+    let zone = Scene::new(vec![Item {
+        id: 1,
+        layer: 0,
+        color: 0xc8343452,
+        shape: Shape::Line([0., 0.], [4., 0.], 0.25),
+    }]);
+    let mut zone = zone;
+    let painted_alpha = |s: &Scene| {
+        let mut batch = Batch::default();
+        let t = Transform { scale: 10., offset: [50., 50.], flipped: false };
+        geometry(&mut batch, s, t, [0., 0., 100., 100.], false, s.items.iter().enumerate().map(|(i, it)| (it, s.boxes[i])));
+        batch.flush();
+        batch.paths[0].1 & 0xff
+    };
+    assert_eq!(painted_alpha(&zone), 0x52);
+    // Pressing '}' at max leaves the layer untouched.
+    assert_eq!(zone.step_layer_alpha(0, 0xc83434ff, true), 255);
+    assert!(zone.layer_alpha.is_empty() && zone.colors.is_empty());
+    assert_eq!(painted_alpha(&zone), 0x52);
+    // Pressing '{' scales 0x52 (82) down to 78, never up to 242; '}' restores exact 0x52.
+    assert_eq!(zone.step_layer_alpha(0, 0xc83434ff, false), 242);
+    assert_eq!(painted_alpha(&zone), 78);
+    assert_eq!(zone.step_layer_alpha(0, 0xc83434ff, true), 255);
+    assert!(zone.layer_alpha.is_empty());
+    assert_eq!(painted_alpha(&zone), 0x52);
+    for _ in 0..30 {
+        zone.step_layer_alpha(0, 0xc83434ff, false);
+    }
+    assert_eq!(zone.layer_alpha.get(&0).copied(), Some(51));
+    assert_eq!(zone.step_layer_alpha(0, 0xc83434ff, true), 64);
+    // Regression control (p1798296718): in Dimmed mode, inactive alpha must never exceed active alpha
+    // for any multiplier in [51, 255], including 0x52 fills at 51..=73.
+    zone.high_contrast = super::HighContrastMode::Dimmed;
+    for mult in 51u8..=255 {
+        zone.layer_alpha.insert(0, mult);
+        zone.active_layer = Some(0);
+        let active_a = painted_alpha(&zone);
+        zone.active_layer = Some(2);
+        let inactive_a = painted_alpha(&zone);
+        assert!(inactive_a <= active_a, "mult={mult}: inactive {inactive_a} > active {active_a}");
+    }
+}
+
+#[test]
+fn ratsnest_mode_cycle_and_local_ratsnest_filter() {
+    use super::{AirwireMeta, HighContrastMode, Item, RatsnestMode, class};
+    let mut scene = Scene::new(vec![
+        // Surrounding visible Edge.Cuts outline (layer 44) must never keep hidden-copper airwires visible.
+        Item { id: 99, layer: 44, color: 0xffffffff, shape: Shape::Rect([25., 10.], [60., 30.], 0., 0.) },
+    ]);
+    scene.airwires = std::sync::Arc::from([[[10., 10.], [30., 10.]], [[40., 10.], [50., 10.]]]);
+    scene.airwire_meta = std::sync::Arc::from([
+        AirwireMeta { layers: [1 << 0, 1 << 2], owners: [1, 2], pads: [1001, 2001], net: 0 }, // R1.1 (F.Cu) <-> U2.1 (B.Cu)
+        AirwireMeta { layers: [1 << 0, 1 << 0], owners: [1, 4], pads: [1002, 4001], net: 0 }, // R1.2 (F.Cu) <-> U4.1 (F.Cu)
+    ]);
+    let t = Transform { scale: 1., offset: [0., 0.], flipped: false };
+    let count_wires = |s: &Scene| {
+        let mut batch = Batch::default();
+        overlays(&mut batch, s, t, [0., 0., 100., 50.], false, false);
+        batch.flush();
+        batch.paths.iter().filter(|(_, c)| *c == 0xe6fbffd8).count()
+    };
+    assert_eq!(count_wires(&scene), 1); // Both airwires batched into 1 same-color path.
+    // Hide only layer 2 in Visible mode: (10,10)->(30,10) drops out while (40,10)->(50,10) stays.
+    scene.ratsnest_mode = RatsnestMode::Visible;
+    scene.hidden.insert(2);
+    assert_eq!(count_wires(&scene), 1);
+    // Hide layer 0 too: both drop out even with visible Edge.Cuts rectangle surrounding them.
+    scene.hidden.insert(0);
+    assert_eq!(count_wires(&scene), 0);
+    // HighContrast::Hidden with active_layer=0 and no manually hidden layers filters out layer-2 wire.
+    scene.hidden.clear();
+    scene.high_contrast = HighContrastMode::Hidden;
+    scene.active_layer = Some(0);
+    // Remove the F.Cu<->F.Cu wire to check F.Cu<->B.Cu alone drops out under HighContrast::Hidden.
+    scene.airwires = std::sync::Arc::from([[[10., 10.], [30., 10.]]]);
+    scene.airwire_meta = std::sync::Arc::from([AirwireMeta { layers: [1 << 0, 1 << 2], owners: [1, 2], pads: [1001, 2001], net: 0 }]);
+    assert_eq!(count_wires(&scene), 0);
+    // Local ratsnest: on global All, toggling pad R1.1 (1001) hides ONLY R1.1's edge while keeping R1.2 (1002).
+    scene.high_contrast = HighContrastMode::Normal;
+    scene.ratsnest_mode = RatsnestMode::All;
+    scene.airwires = std::sync::Arc::from([[[10., 10.], [30., 10.]], [[40., 10.], [50., 10.]]]);
+    scene.airwire_meta = std::sync::Arc::from([
+        AirwireMeta { layers: [1 << 0, 1 << 2], owners: [1, 2], pads: [1001, 2001], net: 0 },
+        AirwireMeta { layers: [1 << 0, 1 << 0], owners: [1, 4], pads: [1002, 4001], net: 0 },
+    ]);
+    scene.local_ratsnest_ids.insert(1001);
+    assert_eq!(count_wires(&scene), 1); // R1.2 still shown!
+    scene.local_ratsnest_ids.insert(1002);
+    assert_eq!(count_wires(&scene), 0); // Both hidden!
+    // Toggling footprint body R1 expands to its pads [1001, 1002], then toggling R1.1 (1001) leaves R1.2 visible alone.
+    scene.veiled |= class::RATSNEST;
+    scene.local_ratsnest_ids.clear();
+    assert_eq!(count_wires(&scene), 0);
+    scene.local_ratsnest_ids.insert(1001);
+    scene.local_ratsnest_ids.insert(1002);
+    assert_eq!(count_wires(&scene), 1); // Both R1.1 and R1.2 shown.
+    scene.local_ratsnest_ids.remove(&1001);
+    assert_eq!(count_wires(&scene), 1); // R1.2 stays visible alone!
+    scene.local_ratsnest_ids.remove(&1002);
+    assert_eq!(count_wires(&scene), 0); // Both off again.
+    // Visibility gate applies after XOR (p1798298310): toggling pad 1001 with B.Cu hidden in Visible
+    // must NOT draw the hidden F.Cu->B.Cu edge whether global ratsnest is on or off.
+    scene.ratsnest_mode = RatsnestMode::Visible;
+    scene.hidden.insert(2);
+    scene.veiled &= !class::RATSNEST;
+    scene.local_ratsnest_ids.clear();
+    scene.local_ratsnest_ids.insert(1001);
+    assert_eq!(count_wires(&scene), 1); // Only R1.2 (F.Cu<->F.Cu) draws, not hidden R1.1.
+    scene.veiled |= class::RATSNEST;
+    assert_eq!(count_wires(&scene), 0); // Global off + pad 1001 toggled still hidden by Visible gate.
+}
+
+#[test]
+fn curved_ratsnest_matches_kicad_cubic_culling_and_flip() {
+    let t = Transform { scale: 1., offset: [0., 0.], flipped: false };
+    let (p0, pc, p3) = curved_airwire_control([0., -5.], [100., -5.], t);
+    assert_eq!(pc, [50., 5.]);
+    let q25 = cubic_point(p0, pc, pc, p3, 0.25);
+    let q50 = cubic_point(p0, pc, pc, p3, 0.5);
+    assert!((q25[0] - 29.6875).abs() < 1e-9);
+    assert!((q50[0] - 50.).abs() < 1e-9 && (q50[1] - 2.5).abs() < 1e-9);
+    // Viewport y >= 0 must NOT cull the curved airwire even though both endpoints are at y = -5.
+    let mut scene = Scene::default();
+    scene.airwires = std::sync::Arc::from([[[0., -5.], [100., -5.]]]);
+    scene.curved_ratsnest = true;
+    let mut batch = Batch::default();
+    overlays(&mut batch, &scene, t, [0., 0., 100., 50.], false, false);
+    batch.flush();
+    assert!(!batch.paths.is_empty(), "curved airwire bowing into y >= 0 must not be culled");
+    // Flipped transform mirrors the board-space control point consistently with the board.
+    let tf = Transform { scale: 1., offset: [100., 0.], flipped: true };
+    let (_, pc_flip, _) = curved_airwire_control([0., -5.], [100., -5.], tf);
+    assert_eq!(pc_flip, [50., 5.]);
 }
 
 #[test]
@@ -1817,7 +2838,7 @@ fn where_the_vertices_go() {
             let scene = &scene;
             threads.spawn(move || {
                 let scale = fit * zoom;
-                let t = Transform { scale, offset: [size[0] * 0.5 - (l + r) * 0.5 * scale, size[1] * 0.5 - (u + d) * 0.5 * scale] };
+                let t = Transform { scale, offset: [size[0] * 0.5 - (l + r) * 0.5 * scale, size[1] * 0.5 - (u + d) * 0.5 * scale], flipped: false };
                 let mut all = std::collections::BTreeMap::<String, (usize, usize)>::new();
                 for (i, item) in scene.items.iter().enumerate() {
                     let mut batch = Batch::default();
@@ -1847,4 +2868,163 @@ fn where_the_vertices_go() {
             });
         }
     });
+}
+
+#[test]
+fn a_directive_label_stays_in_sight_while_it_is_selected() {
+    use super::{Item, class};
+    let mut scene = Scene::new(vec![Item { id: 1, layer: 0, color: 0xc83434ff, shape: Shape::Circle([10., 10.], 1., 0.) }]);
+    scene.classes = [class::DIRECTIVES].into();
+    scene.veiled = class::DIRECTIVES;
+    let drawn = |s: &Scene| {
+        let mut batch = Batch::default();
+        overlays(&mut batch, s, Transform { scale: 1., offset: [0., 0.], flipped: false }, [0., 0., 50., 50.], false, false);
+        batch.flush();
+        batch.paths.len()
+    };
+    scene.highlighted.insert(1);
+    assert_eq!(drawn(&scene), 0);
+    scene.selected.insert(1);
+    assert!(drawn(&scene) > 0 && !scene.shows(0));
+    // Another kind that is off is not drawn, selected or not.
+    scene.classes = [class::TEXT].into();
+    scene.veiled = class::TEXT;
+    assert_eq!(drawn(&scene), 0);
+    scene.selected.clear();
+    scene.unseen = [Item { id: 0, layer: 0, color: 0x737378ff, shape: Shape::Circle([10., 10.], 1., 0.) }].into();
+    assert!(drawn(&scene) > 0);
+}
+
+#[test]
+fn net_color_mode_cycles_and_overrides_copper_and_ratsnest() {
+    use super::{AirwireMeta, Item, NetColorMode, net_key};
+    assert_eq!(NetColorMode::default(), NetColorMode::Ratsnest);
+    assert_eq!(NetColorMode::All.cycle(), NetColorMode::Ratsnest);
+    assert_eq!(NetColorMode::Ratsnest.cycle(), NetColorMode::Off);
+    assert_eq!(NetColorMode::Off.cycle(), NetColorMode::All);
+
+    let gnd = net_key("GND");
+    let mut scene = Scene::new(vec![
+        Item { id: 1, layer: 0, color: 0xc83434ff, shape: Shape::Line([0., 0.], [10., 0.], 0.5) },  // F.Cu (0)
+        Item { id: 2, layer: 32, color: 0x3488c8ff, shape: Shape::Line([0., 2.], [10., 2.], 0.5) }, // In15.Cu (32)
+        Item { id: 3, layer: 62, color: 0x8834c8ff, shape: Shape::Line([0., 4.], [10., 4.], 0.5) }, // In30.Cu (62)
+        Item { id: 4, layer: 1, color: 0x888888ff, shape: Shape::Rect([5., 0.], [1., 1.], 0., 0.) }, // F.Mask (1, non-copper)
+    ]);
+    scene.nets = [gnd, gnd, gnd, gnd].into();
+    scene.copper_layers = [0, 32, 62].into_iter().collect();
+    scene.net_colors.insert(gnd, 0x22cc44ff);
+    scene.airwires = std::sync::Arc::from([[[0., 0.], [10., 0.]]]);
+    scene.airwire_meta = std::sync::Arc::from([AirwireMeta { layers: [1, 1], owners: [1, 2], pads: [101, 201], net: gnd }]);
+    let t = Transform { scale: 1., offset: [0., 0.], flipped: false };
+
+    let item_color = |s: &Scene, idx: usize| {
+        let mut b = Batch::default();
+        let it = &s.items[idx];
+        geometry(&mut b, s, t, [-5., -5., 20., 20.], false, std::iter::once((it, it.bounds())));
+        b.flush();
+        b.paths[0].1
+    };
+    let wire_color = |s: &Scene| {
+        let mut b = Batch::default();
+        overlays(&mut b, s, t, [-5., -5., 20., 20.], false, false);
+        b.flush();
+        b.paths[0].1
+    };
+
+    // Default Ratsnest: copper keeps layer color, airwire uses net color (with 0xd8 alpha).
+    assert_eq!(item_color(&scene, 0), 0xc83434ff);
+    assert_eq!(item_color(&scene, 1), 0x3488c8ff);
+    assert_eq!(item_color(&scene, 2), 0x8834c8ff);
+    assert_eq!(item_color(&scene, 3), 0x888888ff);
+    assert_eq!(wire_color(&scene), 0x22cc44d8);
+    // All: F.Cu (0), In15.Cu (32), and In30.Cu (62) take net color, while F.Mask (1) stays at its layer color.
+    scene.net_color_mode = NetColorMode::All;
+    assert_eq!(item_color(&scene, 0), 0x22cc44ff);
+    assert_eq!(item_color(&scene, 1), 0x22cc44ff);
+    assert_eq!(item_color(&scene, 2), 0x22cc44ff);
+    assert_eq!(item_color(&scene, 3), 0x888888ff);
+    assert_eq!(wire_color(&scene), 0x22cc44d8);
+    // Off: both copper and airwire use default colors.
+    scene.net_color_mode = NetColorMode::Off;
+    assert_eq!(item_color(&scene, 0), 0xc83434ff);
+    assert_eq!(item_color(&scene, 1), 0x3488c8ff);
+    assert_eq!(item_color(&scene, 2), 0x8834c8ff);
+    assert_eq!(item_color(&scene, 3), 0x888888ff);
+    assert_eq!(wire_color(&scene), 0xe6fbffd8);
+}
+
+#[test]
+fn zone_display_modes_draw_filled_outline_fractured_and_triangulated() {
+    use super::{Item, ZoneDisplayMode, class};
+    // Concave L-shaped polygon (6 vertices -> 4 triangles).
+    let l_shape: std::sync::Arc<[XY]> = [[0., 0.], [20., 0.], [20., 5.], [5., 5.], [5., 20.], [0., 20.]].into();
+    assert_eq!(triangulate_polygon(&l_shape).len(), 4);
+    let mut scene = Scene::new(vec![
+        Item { id: 1, layer: 0, color: 0xc8343452, shape: Shape::Polygon(l_shape, 0.) },
+    ]);
+    scene.classes = [class::ZONES].into();
+    let t = Transform { scale: 1., offset: [0., 0.], flipped: false };
+    let draw_count = |s: &Scene| {
+        let mut b = Batch::default();
+        geometry(&mut b, s, t, [-5., -5., 30., 30.], false, s.items.iter().map(|i| (i, i.bounds())));
+        b.flush();
+        b.vertices()
+    };
+    scene.zone_display = ZoneDisplayMode::Filled;
+    assert!(draw_count(&scene) > 0);
+    scene.zone_display = ZoneDisplayMode::Outlines;
+    assert_eq!(draw_count(&scene), 0);
+    scene.zone_display = ZoneDisplayMode::Fractured;
+    let frac = draw_count(&scene);
+    assert!(frac > 0);
+    scene.zone_display = ZoneDisplayMode::Triangulated;
+    let tri = draw_count(&scene);
+    assert!(tri > frac, "triangulation wireframe ({tri} verts) should include internal diagonals beyond fracture outline ({frac} verts)");
+}
+
+#[test]
+fn toggle_bounding_boxes_draws_visible_item_boxes_only() {
+    use super::{Item, class};
+    // Footprint id=1 has 3 primitives (2 pads + silk), track id=2 is standalone non-footprint.
+    let mut scene = Scene::new(vec![
+        Item { id: 1, layer: 0, color: 0xc83434ff, shape: Shape::Rect([10., 10.], [2., 2.], 0., 0.) },
+        Item { id: 1, layer: 0, color: 0xc83434ff, shape: Shape::Rect([14., 10.], [2., 2.], 0., 0.) },
+        Item { id: 1, layer: 5, color: 0xffffffff, shape: Shape::Line([9., 8.], [15., 8.], 0.15) },
+        Item { id: 2, layer: 2, color: 0x3488c8ff, shape: Shape::Line([20., 10.], [26., 10.], 0.25) },
+    ]);
+    scene.classes = [class::FRONT | class::PADS, class::FRONT | class::PADS, class::FRONT, class::TRACKS].into();
+    let t = Transform { scale: 1., offset: [0., 0.], flipped: false };
+    let colors_drawn = |s: &Scene| {
+        let mut b = Batch::default();
+        overlays(&mut b, s, t, [0., 0., 50., 50.], false, false);
+        b.flush();
+        b.paths.iter().map(|(_, c)| *c).collect::<Vec<_>>()
+    };
+    assert!(colors_drawn(&scene).is_empty());
+    scene.draw_bounding_boxes = true;
+    let both = colors_drawn(&scene);
+    // Exactly 1 magenta enclosing box for the 3-primitive footprint + 1 grey box for the track.
+    assert!(both.contains(&0xff40ffff), "footprint must draw magenta bbox: {both:x?}");
+    assert!(both.contains(&0xb0b0b0cc), "track must draw grey bbox: {both:x?}");
+    assert_eq!(both.iter().filter(|&&c| c == 0xff40ffff).count(), 1);
+    // Hiding layer 2 removes the track box while keeping the footprint box.
+    scene.hidden.insert(2);
+    let one = colors_drawn(&scene);
+    assert!(one.contains(&0xff40ffff) && !one.contains(&0xb0b0b0cc));
+    // Selecting footprint id=1 turns its enclosing box red.
+    scene.selected.insert(1);
+    let sel = colors_drawn(&scene);
+    assert!(sel.contains(&0xff3030ff) && !sel.contains(&0xff40ffff));
+    // Per-pad piece bounding boxes (p1798305752): selecting only pad1 draws red for pad1,
+    // grey for pad2, while keeping the magenta parent footprint union.
+    let pad1 = (1u64 << 51) | (1u64 << 49) | 101;
+    let pad2 = (1u64 << 51) | (1u64 << 49) | 102;
+    assert!(crate::engine::is_pad(pad1) && crate::engine::is_pad(pad2));
+    scene.pieces = [(0, pad1), (1, pad2)].into();
+    scene.selected.clear();
+    scene.selected.insert(pad1);
+    let pad_sel = colors_drawn(&scene);
+    assert!(pad_sel.contains(&0xff40ffff), "parent footprint union stays magenta: {pad_sel:x?}");
+    assert!(pad_sel.contains(&0xff3030ff), "selected pad1 draws red box: {pad_sel:x?}");
+    assert!(pad_sel.contains(&0xb0b0b0cc), "unselected pad2 draws grey box: {pad_sel:x?}");
 }

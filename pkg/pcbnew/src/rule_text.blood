@@ -307,6 +307,7 @@ priv fn read_rule(mut r: Rules, b: pcbnew.board.Board, mut q: Scan) -> (Rule, bo
                 if rule.layers != 0xffffffffffffffff && rule.layers != layer_match(b, "*") { fail q.wrong("'layer' keyword already present.", 0) }
                 q.step()?
                 if q.mark == .Right { fail q.wrong("Missing layer name or type.", 0) }
+                rule.layer_source = q.text.clone()
                 rule.layers = match q.word() {
                     "outer" => 5
                     "inner" => pcbnew.board.ALL_CU & ~5u64
@@ -432,6 +433,7 @@ priv fn read_constraint(mut r: Rules, mut rule: Rule, mut q: Scan) fails { Fault
             q.step()?
             if q.mark == .Right { fail q.wrong("Missing assertion expression.", 0) }
             if !q.named() { fail q.expected("quoted expression") }
+            rule.assertion = q.text.clone()
             let m = whole(mut r, q.text)
             if m.pair { fail q.wrong("Item 'B' is not available in assertion expressions.", 0) }
             // KiCad keeps an assertion it finds fault with. Every item fails one that it cannot read.

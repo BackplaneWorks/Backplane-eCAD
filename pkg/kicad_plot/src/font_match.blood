@@ -8,8 +8,8 @@ struct FontFacts { traits: Map<str, Vec<FontValue>>, path: str, index: u64, styl
 struct FontBook { rules: FontRules, fonts: Vec<FontFacts>, tongue: str, kinds: Map<str, u64>, letters: Map<str, Vec<(str, Vec<(u64, u64)>)>>, names: Map<str, u64> }
 
 /// The file picked for a font, whether it has to be made bolder or slanted, and what it is called
-/// and whether that is the font asked for.
-struct FontPick { path: str, index: u64, thick: bool, slanted: bool, name: str, same: bool, held: Vec<u8> }
+/// and whether that is the font asked for, or that only in a style nobody asked for.
+struct FontPick { path: str, index: u64, thick: bool, slanted: bool, name: str, same: bool, styled: bool, held: Vec<u8> }
 
 /// Where a person's own fonts and rules are, and the language they work in. `rules` is the file of
 /// rules to go by in place of the system's, `folder` the one to look for others in; `dirs` are the font folders of a computer that has none.
@@ -510,6 +510,26 @@ fn FontBook.pick(mut b: FontBook, family: str, bold: bool, italic: bool) -> Opti
     ask.insert("family", [a_word(family, true)])
     ask.insert("lang", [a_word(b.tongue, false)])
     ask.insert("prgname", [a_word("kicad-cli", true)])
+    let .Some(n) = b.nearest(mut ask) else { return .None }
+    let f = b.fonts[n].clone()
+    let style = local_style(f.styles, b.tongue)
+    let s = style.lower()
+    let has_bold = if has_any(s, ["thin", "light", "regular", "roman", "book"]) { false } else if has_any(s, ["medium", "semibold", "demibold"]) { strong } else { has_any(s, heavy) }
+    let names = f.traits.lookup("family") ?? []
+    let same = false
+    for n in names { if n.word.lower().starts_with(family.lower()) { same = true } }
+    // Which stand-in suits a language that is not known is not worked out here.
+    if !same && letters_for(b.tongue).is_empty() { return .None }
+    let leans = has_any(s, ["italic", "oblique", "slant"])
+    let (thick, slanted) = (strong && !has_bold, italic && !leans)
+    .Some(FontPick {
+        path: f.path.clone(), index: f.index, thick, slanted, styled: !thick && !slanted && (has_bold != strong || leans != italic)
+        name: if names.is_empty() { "" } else { "${names[0].word} $style" }, same, held: f.held.clone()
+    })
+}
+
+/// The font fontconfig takes for `ask`, or nothing when the rules are not understood.
+fn FontBook.nearest(mut b: FontBook, mut ask: Map<str, Vec<FontValue>>) -> Option<u64> needs { std.sys.Fs } {
     for r in b.rules.asks { if !r.apply(mut ask) { return .None } }
     for (name, v) in [("weight", 80.0f64), ("slant", 0.0), ("width", 100.0), ("decorative", 0.0), ("symbol", 0.0), ("variable", 0.0), ("fontversion", 2147483647.0), ("order", 0.0), ("size", 12.0)] {
         if ask.lookup(name) is .None { ask.insert(name.clone(), [a_number(v, true)]) }
@@ -566,23 +586,44 @@ fn FontBook.pick(mut b: FontBook, family: str, bold: bool, italic: bool) -> Opti
             found = .Some(n)
         }
     }
-    let .Some(n) = found else { return .None }
-    let f = b.fonts[n].clone()
-    let style = local_style(f.styles, b.tongue)
-    let s = style.lower()
-    let has_bold = if has_any(s, ["thin", "light", "regular", "roman", "book"]) { false } else if has_any(s, ["medium", "semibold", "demibold"]) { strong } else { has_any(s, heavy) }
-    let names = f.traits.lookup("family") ?? []
-    let same = false
-    for n in names { if n.word.lower().starts_with(family.lower()) { same = true } }
-    // Which stand-in suits a language that is not known is not worked out here.
-    if !same && letters_for(b.tongue).is_empty() { return .None }
-    .Some(FontPick {
-        path: f.path.clone(), index: f.index, thick: strong && !has_bold, slanted: italic && !has_any(s, ["italic", "oblique", "slant"])
-        name: if names.is_empty() { "" } else { "${names[0].word} $style" }, same, held: f.held.clone()
-    })
+    found
 }
 
-/// What the fonts of this computer give for each `family|bold|italic` line, for checks from outside.
+/// The file and number of the font for a list of families, by fontconfig's weight and slant.
+fn FontBook.pick_of(mut b: FontBook, families: [str], weight: i64, slant: bool) -> Option<(str, u64)> needs { std.sys.Fs } {
+    // Which stand-in suits a language that is not known is not worked out here.
+    if letters_for(b.tongue).is_empty() { return .None }
+    let ask: Map<str, Vec<FontValue>> = Map.new()
+    let names: Vec<FontValue> = []
+    for s in families { names.push(a_word(s, true)) }
+    if !names.is_empty() { ask.insert("family", move names) }
+    ask.insert("weight", [a_number(weight.to_f64(), true)])
+    ask.insert("slant", [a_number(if slant { 100.0 } else { 0.0 }, true)])
+    ask.insert("lang", [a_word(b.tongue, false)])
+    ask.insert("prgname", [a_word("kicad-cli", true)])
+    let n = b.nearest(mut ask) ?? return .None
+    .Some((b.fonts[n].path.clone(), b.fonts[n].index))
+}
+
+/// What KiCad says when it has to draw `family` in another font, or in a style it was not asked for.
+fn FontPick.said(p: FontPick, family: str) -> Option<str> {
+    if p.same && !p.styled || p.name.lower() == family.lower() { return .None }
+    .Some("Font '$family' not found; substituting '${p.name}'.")
+}
+
+/// What KiCad says about each font of `asked`, given as family, bold and italic, that neither this computer has nor `held`, the files a design carries.
+pub fn fonts_missed(asked: [(str, bool, bool)], at: FontPlaces, held: [(str, Vec<u8>)]) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if asked.is_empty() { return out }
+    let .Some(b) = open_font_book(at) else { return out }
+    for one in held { b.add(one.0, one.1) }
+    for (family, bold, italic) in asked {
+        if family.starts_with(STROKE_NAME) { continue }
+        if b.pick(family, bold, italic) is .Some(p) { if p.said(family) is .Some(words) { out.push(words) } }
+    }
+    out
+}
+
 pub fn font_picks(lines: [str], at: FontPlaces) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = []
     let .Some(b) = open_font_book(at) else { return out }
@@ -592,6 +633,15 @@ pub fn font_picks(lines: [str], at: FontPlaces) -> Vec<str> needs { std.sys.Fs }
         if b.pick(p[0], p[1] == "1", p[2] == "1") is .Some(k) { out.push("$l|${k.path}|${k.index}|${k.thick}|${k.slanted}") } else { out.push("$l|none") }
     }
     out
+}
+
+test "a font is missed when another stands in for it, or a style nobody asked for" {
+    let p = FontPick { path: "", index: 0, thick: false, slanted: false, name: "Noto Sans Bold", same: false, styled: false, held: [] }
+    assert p.said("Calibri") == .Some("Font 'Calibri' not found; substituting 'Noto Sans Bold'.") && p.said("noto sans bold") is .None
+    p.same = true
+    assert p.said("Noto Sans") is .None
+    p.styled = true
+    assert p.said("Noto Sans") == .Some("Font 'Noto Sans' not found; substituting 'Noto Sans Bold'.")
 }
 
 test "the language comes from the locale" {

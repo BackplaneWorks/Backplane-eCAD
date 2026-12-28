@@ -20,6 +20,7 @@ fn main() {
             });
             cx.subscribe(&view, |view, event, cx| match event {
                 MultiBoardEvent::Open { path, beside } => println!("open {} beside={beside}", path.display()),
+                MultiBoardEvent::Probe { events } => println!("chosen {events:?}"),
                 MultiBoardEvent::Changed => println!("title {}", view.read(cx).title()),
             }).detach();
             view

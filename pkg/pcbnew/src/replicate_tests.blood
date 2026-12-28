@@ -43,3 +43,383 @@ test "a dry run and a wrong name change nothing" {
 test "names sort by their numbers" {
     assert natural("Ch2", "Ch10") == .Less && natural("Ch10", "Ch10") == .Equal
 }
+
+priv fn db_board(parts: Vec<str>) -> str {
+    let out = "(kicad_pcb (version 20260206) (generator \"pcbnew\") (general (thickness 1.6)) (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal) (5 \"F.SilkS\" user) (9 \"F.Fab\" user) (25 \"Edge.Cuts\" user))"
+    for p in parts { out = "$out $p" }
+    "$out)"
+}
+
+priv fn db_fp(ref_name: str, id: str, path: str, x: str, y: str, a: str, b: str) -> str {
+    "(footprint \"R:R\" (layer \"F.Cu\") (uuid \"$id\") (at $x $y) (path \"$path\") (property \"Reference\" \"$ref_name\" (at 0 0) (layer \"F.SilkS\")) (property \"Value\" \"1k\" (at 0 0) (layer \"F.Fab\")) (pad \"1\" smd rect (at -1 0) (size 0.5 0.5) (layers \"F.Cu\") (net \"$a\")) (pad \"2\" smd rect (at 1 0) (size 0.5 0.5) (layers \"F.Cu\") (net \"$b\")))"
+}
+
+// Point 1: Source items come from exact source_item_ids; stitching vias on un-padded nets
+// are kept unless connected_routing_only is set, and foreign tracks inside the bbox are ignored.
+test "design block point 1: exact source items keep stitching via and ignore foreign track" {
+    let s_fp1 = "a1000000-0000-4000-8000-000000000001"
+    let s_fp2 = "a1000000-0000-4000-8000-000000000002"
+    let s_seg = "a1000000-0000-4000-8000-000000000003"
+    let s_via = "a1000000-0000-4000-8000-000000000004"
+    let foreign = "a1000000-0000-4000-8000-000000000099"
+    let t_fp1 = "b1000000-0000-4000-8000-000000000001"
+    let t_fp2 = "b1000000-0000-4000-8000-000000000002"
+    let t_grp = "b1000000-0000-4000-8000-000000000010"
+    let board = db_board([
+        db_fp("R1", s_fp1, "/s1/00000000-0000-4000-8000-0000000000aa", "10", "10", "A1", "A2"),
+        db_fp("R2", s_fp2, "/s1/00000000-0000-4000-8000-0000000000bb", "10", "14", "A2", "GND"),
+        "(segment (start 11 10) (end 9 14) (width 0.2) (layer \"F.Cu\") (net \"A2\") (uuid \"$s_seg\"))",
+        "(via (at 10 12) (size 0.6) (drill 0.3) (layers \"F.Cu\" \"B.Cu\") (net \"SHIELD\") (uuid \"$s_via\"))",
+        "(segment (start 9.5 11) (end 10.5 11) (width 0.2) (layer \"F.Cu\") (net \"A2\") (uuid \"$foreign\"))",
+        db_fp("R3", t_fp1, "/s2/00000000-0000-4000-8000-0000000000aa", "40", "10", "B1", "B2"),
+        db_fp("R4", t_fp2, "/s2/00000000-0000-4000-8000-0000000000bb", "40", "16", "B2", "GND"),
+        "(group \"T1\" (uuid \"$t_grp\") (members \"$t_fp1\" \"$t_fp2\"))"
+    ])
+    let r = replicate(Request {
+        board: board.clone(), source: "Lib:Blk", design_block_mode: true,
+        source_item_ids: [s_fp1.clone(), s_fp2.clone(), s_seg.clone(), s_via.clone()],
+        target_group_id: t_grp.clone(), seed: "p1"
+    })?
+    assert r.all_succeeded && r.results.len() == 1 && r.results[0].tracks_created == 2
+    let b = pcbnew.board.parse(r.board)?
+    let shield_vias: u64 = 0
+    let b2_tracks: u64 = 0
+    for i in b.items {
+        if i.kind == .Via && b.nets[i.net].name == "SHIELD" { shield_vias += 1 }
+        if i.kind == .Track && b.nets[i.net].name == "B2" { b2_tracks += 1 }
+    }
+    assert shield_vias == 2 && b2_tracks == 1
+
+    let r2 = replicate(Request {
+        board, source: "Lib:Blk", design_block_mode: true, connected_routing_only: true,
+        source_item_ids: [s_fp1, s_fp2, s_seg, s_via],
+        target_group_id: t_grp, seed: "p1c"
+    })?
+    assert r2.all_succeeded && r2.results[0].tracks_created == 1
+}
+
+// Point 2: Target removal must NOT extend to tracks outside the target area that touch inside ones.
+test "design block point 2: target removal does not delete touching outside tracks" {
+    let s_fp1 = "a2000000-0000-4000-8000-000000000001"
+    let s_fp2 = "a2000000-0000-4000-8000-000000000002"
+    let s_seg = "a2000000-0000-4000-8000-000000000003"
+    let t_fp1 = "b2000000-0000-4000-8000-000000000001"
+    let t_fp2 = "b2000000-0000-4000-8000-000000000002"
+    let t_in  = "b2000000-0000-4000-8000-000000000003"
+    let t_out = "b2000000-0000-4000-8000-000000000004"
+    let t_grp = "b2000000-0000-4000-8000-000000000010"
+    let board = db_board([
+        db_fp("R1", s_fp1, "/s1/00000000-0000-4000-8000-0000000000aa", "10", "10", "A1", "A2"),
+        db_fp("R2", s_fp2, "/s1/00000000-0000-4000-8000-0000000000bb", "10", "14", "A2", "GND"),
+        "(segment (start 11 10) (end 9 14) (width 0.2) (layer \"F.Cu\") (net \"A2\") (uuid \"$s_seg\"))",
+        db_fp("R3", t_fp1, "/s2/00000000-0000-4000-8000-0000000000aa", "40", "10", "B1", "B2"),
+        db_fp("R4", t_fp2, "/s2/00000000-0000-4000-8000-0000000000bb", "40", "14", "B2", "GND"),
+        "(segment (start 41 10) (end 41 12) (width 0.2) (layer \"F.Cu\") (net \"B2\") (uuid \"$t_in\"))",
+        "(segment (start 41 12) (end 70 12) (width 0.2) (layer \"F.Cu\") (net \"B2\") (uuid \"$t_out\"))",
+        "(group \"T2\" (uuid \"$t_grp\") (members \"$t_fp1\" \"$t_fp2\" \"$t_in\"))"
+    ])
+    let r = replicate(Request {
+        board, source: "Lib:Blk", design_block_mode: true,
+        source_item_ids: [s_fp1, s_fp2, s_seg],
+        target_group_id: t_grp, seed: "p2"
+    })?
+    assert r.all_succeeded
+    assert r.results[0].removed_ids.contains(t_in)
+    assert !r.results[0].removed_ids.contains(t_out)
+    assert r.board.contains(t_out)
+}
+
+// Point 3: Appended source design-block items are never removed as target items even when overlapping.
+test "design block point 3: overlapping source items are never removed as target routing" {
+    let s_fp1 = "a3000000-0000-4000-8000-000000000001"
+    let s_fp2 = "a3000000-0000-4000-8000-000000000002"
+    let s_seg = "a3000000-0000-4000-8000-000000000003"
+    let t_fp1 = "b3000000-0000-4000-8000-000000000001"
+    let t_fp2 = "b3000000-0000-4000-8000-000000000002"
+    let t_seg = "b3000000-0000-4000-8000-000000000003"
+    let t_grp = "b3000000-0000-4000-8000-000000000010"
+    // Source sits right on top of target at (40, 10) and shares net GND!
+    let board = db_board([
+        db_fp("R1", s_fp1, "/s1/00000000-0000-4000-8000-0000000000aa", "40", "10", "A1", "GND"),
+        db_fp("R2", s_fp2, "/s1/00000000-0000-4000-8000-0000000000bb", "40", "14", "GND", "A3"),
+        "(segment (start 41 10) (end 39 14) (width 0.2) (layer \"F.Cu\") (net \"GND\") (uuid \"$s_seg\"))",
+        db_fp("R3", t_fp1, "/s2/00000000-0000-4000-8000-0000000000aa", "40", "10", "B1", "GND"),
+        db_fp("R4", t_fp2, "/s2/00000000-0000-4000-8000-0000000000bb", "40", "14", "GND", "B3"),
+        "(segment (start 40 10) (end 40 14) (width 0.2) (layer \"F.Cu\") (net \"GND\") (uuid \"$t_seg\"))",
+        "(group \"T3\" (uuid \"$t_grp\") (members \"$t_fp1\" \"$t_fp2\" \"$t_seg\"))"
+    ])
+    let r = replicate(Request {
+        board, source: "Lib:Blk", design_block_mode: true,
+        source_item_ids: [s_fp1, s_fp2, s_seg.clone()],
+        target_group_id: t_grp, seed: "p3"
+    })?
+    assert r.all_succeeded
+    assert !r.results[0].removed_ids.contains(s_seg)
+    assert r.results[0].removed_ids.contains(t_seg)
+    assert r.board.contains(s_seg)
+}
+
+// Point 4: Tuning patterns come from source_item_ids and target group (not position, not linked-area).
+test "design block point 4: tuning patterns follow source list and target group without linked-area filter" {
+    let s_fp1 = "a4000000-0000-4000-8000-000000000001"
+    let s_fp2 = "a4000000-0000-4000-8000-000000000002"
+    let s_gen = "a4000000-0000-4000-8000-000000000003"
+    let s_gs1 = "a4000000-0000-4000-8000-000000000004"
+    let t_fp1 = "b4000000-0000-4000-8000-000000000001"
+    let t_fp2 = "b4000000-0000-4000-8000-000000000002"
+    let t_gen = "b4000000-0000-4000-8000-000000000003"
+    let t_gs1 = "b4000000-0000-4000-8000-000000000004"
+    let o_gen = "c4000000-0000-4000-8000-000000000003"
+    let o_gs1 = "c4000000-0000-4000-8000-000000000004"
+    let t_rail = "b4000000-0000-4000-8000-000000000005"
+    let x_fp1 = "d4000000-0000-4000-8000-000000000001"
+    let x_fp2 = "d4000000-0000-4000-8000-000000000002"
+    let t_grp = "b4000000-0000-4000-8000-000000000010"
+    let board = db_board([
+        db_fp("R1", s_fp1, "/s1/00000000-0000-4000-8000-0000000000aa", "10", "10", "A1", "A2"),
+        db_fp("R2", s_fp2, "/s1/00000000-0000-4000-8000-0000000000bb", "10", "14", "A2", "GND"),
+        "(segment (start 11 10) (end 11 14) (width 0.2) (layer \"F.Cu\") (net \"A2\") (uuid \"$s_gs1\"))",
+        "(generated (uuid \"$s_gen\") (type tuning_pattern) (name \"tp_src\") (layer \"F.Cu\") (members \"$s_gs1\"))",
+        db_fp("R3", t_fp1, "/s2/00000000-0000-4000-8000-0000000000aa", "40", "10", "B1", "B2"),
+        db_fp("R4", t_fp2, "/s2/00000000-0000-4000-8000-0000000000bb", "40", "14", "B2", "GND"),
+        db_fp("R5", x_fp1, "/s3/00000000-0000-4000-8000-0000000000cc", "80", "10", "GND", "X1"),
+        db_fp("R6", x_fp2, "/s3/00000000-0000-4000-8000-0000000000dd", "80", "14", "GND", "X2"),
+        "(segment (start 40 12) (end 41 12) (width 0.2) (layer \"F.Cu\") (net \"GND\") (uuid \"$t_rail\"))",
+        "(segment (start 41 10) (end 41 14) (width 0.2) (layer \"F.Cu\") (net \"B2\") (uuid \"$t_gs1\"))",
+        "(generated (uuid \"$t_gen\") (type tuning_pattern) (name \"tp_old\") (layer \"F.Cu\") (members \"$t_gs1\"))",
+        "(segment (start 40 11) (end 40 13) (width 0.2) (layer \"F.Cu\") (net \"B2\") (uuid \"$o_gs1\"))",
+        "(generated (uuid \"$o_gen\") (type tuning_pattern) (name \"tp_other\") (layer \"F.Cu\") (members \"$o_gs1\"))",
+        "(group \"T4\" (uuid \"$t_grp\") (members \"$t_fp1\" \"$t_fp2\" \"$t_gen\"))"
+    ])
+    let r = replicate(Request {
+        board, source: "Lib:Blk", design_block_mode: true,
+        source_item_ids: [s_fp1, s_fp2, s_gen, s_gs1],
+        target_group_id: t_grp, seed: "p4"
+    })?
+    assert r.all_succeeded
+    assert r.results[0].removed_ids.contains(t_gen) && r.results[0].removed_ids.contains(t_gs1)
+    assert r.results[0].removed_ids.contains(t_rail)
+    assert !r.results[0].removed_ids.contains(o_gen) && r.board.contains(o_gen)
+    assert r.board.contains("tp_src")
+}
+
+// Point 5: Block without footprints copies centered on target outline and clears copper nets to 0.
+test "design block point 5: footprint-free block centers on target and clears copper nets" {
+    let s_seg = "a5000000-0000-4000-8000-000000000001"
+    let s_gr  = "a5000000-0000-4000-8000-000000000002"
+    let t_gr  = "b5000000-0000-4000-8000-000000000001"
+    let t_grp = "b5000000-0000-4000-8000-000000000010"
+    let board = db_board([
+        "(segment (start 10 10) (end 14 10) (width 0.2) (layer \"F.Cu\") (net \"VCC\") (uuid \"$s_seg\"))",
+        "(gr_line (start 10 12) (end 14 12) (stroke (width 0.2) (type solid)) (layer \"F.SilkS\") (uuid \"$s_gr\"))",
+        "(gr_line (start 50 30) (end 54 32) (stroke (width 0.2) (type solid)) (layer \"F.SilkS\") (uuid \"$t_gr\"))",
+        "(group \"T5\" (uuid \"$t_grp\") (members \"$t_gr\"))"
+    ])
+    let r = replicate(Request {
+        board, source: "Lib:NoFp", design_block_mode: true,
+        source_item_ids: [s_seg.clone(), s_gr],
+        target_group_id: t_grp, seed: "p5"
+    })?
+    assert r.all_succeeded && r.results[0].matched_components.is_empty()
+    assert r.results[0].tracks_created == 1 && r.results[0].drawings_created == 1
+    let b = pcbnew.board.parse(r.board)?
+    let netless_tracks: u64 = 0
+    for i in b.items {
+        if i.kind == .Track && i.uuid != s_seg {
+            assert i.net == 0
+            // Source box center is (12, 11), target box center is (52, 31) => dx=+40mm, dy=+20mm.
+            assert i.at == pcbnew.geom.pt(50000000, 30000000) && i.end == pcbnew.geom.pt(54000000, 30000000)
+            netless_tracks += 1
+        }
+    }
+    assert netless_tracks == 1
+}
+
+// Point 6: Mapped net -> target net; unmapped temporary auto-net -> 0; unmapped named net -> kept.
+test "design block point 6: net mapping clears temporary auto-nets and keeps named unmapped nets" {
+    let s_fp1 = "a6000000-0000-4000-8000-000000000001"
+    let s_fp2 = "a6000000-0000-4000-8000-000000000002"
+    let s_map = "a6000000-0000-4000-8000-000000000003"
+    let s_tmp = "a6000000-0000-4000-8000-000000000004"
+    let s_gnd = "a6000000-0000-4000-8000-000000000005"
+    let t_fp1 = "b6000000-0000-4000-8000-000000000001"
+    let t_fp2 = "b6000000-0000-4000-8000-000000000002"
+    let t_grp = "b6000000-0000-4000-8000-000000000010"
+    let board = db_board([
+        db_fp("R1", s_fp1, "/s1/00000000-0000-4000-8000-0000000000aa", "10", "10", "A1", "A2"),
+        db_fp("R2", s_fp2, "/s1/00000000-0000-4000-8000-0000000000bb", "10", "14", "A2", "A3"),
+        "(segment (start 11 10) (end 9 14) (width 0.2) (layer \"F.Cu\") (net \"A2\") (uuid \"$s_map\"))",
+        "(segment (start 10 11) (end 12 11) (width 0.2) (layer \"F.Cu\") (net \"__dbapply_9_0\") (uuid \"$s_tmp\"))",
+        "(segment (start 10 12) (end 12 12) (width 0.2) (layer \"F.Cu\") (net \"GND\") (uuid \"$s_gnd\"))",
+        db_fp("R3", t_fp1, "/s2/00000000-0000-4000-8000-0000000000aa", "40", "10", "B1", "B2"),
+        db_fp("R4", t_fp2, "/s2/00000000-0000-4000-8000-0000000000bb", "40", "14", "B2", "B3"),
+        "(group \"T6\" (uuid \"$t_grp\") (members \"$t_fp1\" \"$t_fp2\"))"
+    ])
+    let r = replicate(Request {
+        board, source: "Lib:Blk", design_block_mode: true,
+        source_item_ids: [s_fp1, s_fp2, s_map.clone(), s_tmp.clone(), s_gnd.clone()],
+        target_group_id: t_grp, temporary_nets: ["__dbapply_9_0"], seed: "p6"
+    })?
+    assert r.all_succeeded && r.results[0].tracks_created == 3
+    let b = pcbnew.board.parse(r.board)?
+    let got_b2 = false
+    let got_zero = false
+    let got_gnd = false
+    for i in b.items {
+        if i.kind != .Track || i.uuid == s_map || i.uuid == s_tmp || i.uuid == s_gnd { continue }
+        if b.nets[i.net].name == "B2" { got_b2 = true }
+        if i.net == 0 { got_zero = true }
+        if b.nets[i.net].name == "GND" { got_gnd = true }
+    }
+    assert got_b2 && got_zero && got_gnd
+}
+
+// Point 7: Skip layer filter for zones and drawings in design-block mode (silkscreen/fab copy over).
+test "design block point 7: silkscreen and fab drawings copy despite copper-only synthetic area" {
+    let s_fp1 = "a7000000-0000-4000-8000-000000000001"
+    let s_silk = "a7000000-0000-4000-8000-000000000002"
+    let s_fab  = "a7000000-0000-4000-8000-000000000003"
+    let t_fp1 = "b7000000-0000-4000-8000-000000000001"
+    let t_silk = "b7000000-0000-4000-8000-000000000002"
+    let t_grp = "b7000000-0000-4000-8000-000000000010"
+    let board = db_board([
+        db_fp("R1", s_fp1, "/s1/00000000-0000-4000-8000-0000000000aa", "10", "10", "A1", "A2"),
+        "(gr_line (start 8 8) (end 12 8) (stroke (width 0.15) (type solid)) (layer \"F.SilkS\") (uuid \"$s_silk\"))",
+        "(gr_line (start 8 12) (end 12 12) (stroke (width 0.15) (type solid)) (layer \"F.Fab\") (uuid \"$s_fab\"))",
+        db_fp("R2", t_fp1, "/s2/00000000-0000-4000-8000-0000000000aa", "40", "10", "B1", "B2"),
+        "(gr_line (start 38 8) (end 42 8) (stroke (width 0.15) (type solid)) (layer \"F.SilkS\") (uuid \"$t_silk\"))",
+        "(group \"T7\" (uuid \"$t_grp\") (members \"$t_fp1\" \"$t_silk\"))"
+    ])
+    let r = replicate(Request {
+        board, source: "Lib:Blk", design_block_mode: true,
+        source_item_ids: [s_fp1, s_silk, s_fab],
+        target_group_id: t_grp, seed: "p7"
+    })?
+    assert r.all_succeeded && r.results[0].drawings_created == 2 && r.results[0].removed_ids.contains(t_silk)
+}
+
+// Point 8: Zone names track zones created earlier in the same run across multiple targets.
+test "design block point 8: unique zone names across multiple targets in one run" {
+    let s_fp1 = "a8000000-0000-4000-8000-000000000001"
+    let s_zn  = "a8000000-0000-4000-8000-000000000002"
+    let t1_fp = "b8000000-0000-4000-8000-000000000001"
+    let t1_g  = "b8000000-0000-4000-8000-000000000010"
+    let t2_fp = "c8000000-0000-4000-8000-000000000001"
+    let t2_g  = "c8000000-0000-4000-8000-000000000010"
+    let board = db_board([
+        db_fp("R1", s_fp1, "/s1/00000000-0000-4000-8000-0000000000aa", "10", "10", "GND", "A1"),
+        "(zone (net \"GND\") (layer \"F.Cu\") (uuid \"$s_zn\") (name \"GND_POUR\") (hatch edge 0.5) (connect_pads (clearance 0.2)) (min_thickness 0.25) (fill (thermal_gap 0.5) (thermal_bridge_width 0.5)) (polygon (pts (xy 8 8) (xy 12 8) (xy 12 12) (xy 8 12))))",
+        db_fp("R2", t1_fp, "/s2/00000000-0000-4000-8000-0000000000aa", "40", "10", "GND", "B1"),
+        "(group \"T8A\" (uuid \"$t1_g\") (members \"$t1_fp\"))",
+        db_fp("R3", t2_fp, "/s3/00000000-0000-4000-8000-0000000000aa", "70", "10", "GND", "C1"),
+        "(group \"T8B\" (uuid \"$t2_g\") (members \"$t2_fp\"))"
+    ])
+    let r = replicate(Request {
+        board, source: "Lib:Blk", design_block_mode: true,
+        source_item_ids: [s_fp1, s_zn],
+        targets: [Target { name: t1_g, kind: GROUP }, Target { name: t2_g, kind: GROUP }],
+        seed: "p8"
+    })?
+    assert r.all_succeeded && r.results.len() == 2
+    assert r.board.contains("(name \"GND_POUR_1\")")
+    assert r.board.contains("(name \"GND_POUR_2\")")
+}
+
+// Point 9: Symbol instance path fallback pairs footprints when user edits broke net topology.
+test "design block point 9: symbol instance path fallback matches when net topology differs" {
+    let s_fp1 = "a9000000-0000-4000-8000-000000000001"
+    let s_fp2 = "a9000000-0000-4000-8000-000000000002"
+    let s_seg = "a9000000-0000-4000-8000-000000000003"
+    let t_fp1 = "b9000000-0000-4000-8000-000000000001"
+    let t_fp2 = "b9000000-0000-4000-8000-000000000002"
+    let t_grp = "b9000000-0000-4000-8000-000000000010"
+    // Source R1-R2 share net A2, while target R3-R4 had ALL pads tied to SHORT (topology differs).
+    let board = db_board([
+        db_fp("R1", s_fp1, "/s1/00000000-0000-4000-8000-0000000000aa", "10", "10", "A1", "A2"),
+        db_fp("R2", s_fp2, "/s1/00000000-0000-4000-8000-0000000000bb", "10", "14", "A2", "A3"),
+        "(segment (start 11 10) (end 9 14) (width 0.2) (layer \"F.Cu\") (net \"A2\") (uuid \"$s_seg\"))",
+        db_fp("R3", t_fp1, "/s2/00000000-0000-4000-8000-0000000000aa", "40", "10", "SHORT", "SHORT"),
+        db_fp("R4", t_fp2, "/s2/00000000-0000-4000-8000-0000000000bb", "40", "18", "SHORT", "SHORT"),
+        "(group \"T9\" (uuid \"$t_grp\") (members \"$t_fp1\" \"$t_fp2\"))"
+    ])
+    let r = replicate(Request {
+        board, source: "Lib:Blk", design_block_mode: true,
+        source_item_ids: [s_fp1.clone(), s_fp2.clone(), s_seg.clone()],
+        target_group_id: t_grp.clone(), seed: "p9"
+    })?
+    assert r.all_succeeded && r.results[0].matched_components.len() == 2 && r.results[0].tracks_created == 1
+
+    // Without symbol paths (nil UUID), topology mismatch must still fail cleanly.
+    let no_path_board = db_board([
+        db_fp("R1", s_fp1, "/00000000-0000-0000-0000-000000000000", "10", "10", "A1", "A2"),
+        db_fp("R2", s_fp2, "/00000000-0000-0000-0000-000000000000", "10", "14", "A2", "A3"),
+        "(segment (start 11 10) (end 9 14) (width 0.2) (layer \"F.Cu\") (net \"A2\") (uuid \"$s_seg\"))",
+        db_fp("R3", t_fp1, "/00000000-0000-0000-0000-000000000000", "40", "10", "SHORT", "SHORT"),
+        db_fp("R4", t_fp2, "/00000000-0000-0000-0000-000000000000", "40", "18", "SHORT", "SHORT"),
+        "(group \"T9\" (uuid \"$t_grp\") (members \"$t_fp1\" \"$t_fp2\"))"
+    ])
+    let r2 = replicate(Request {
+        board: no_path_board, source: "Lib:Blk", design_block_mode: true,
+        source_item_ids: [s_fp1, s_fp2, s_seg],
+        target_group_id: t_grp, seed: "p9b"
+    })?
+    assert !r2.all_succeeded && r2.failed_count == 1 && r2.results[0].error_message != ""
+}
+
+// Empty target group fails with "the group has no items" while other targets succeed.
+test "design block empty target group fails per-target while sibling succeeds" {
+    let s_fp1 = "aa000000-0000-4000-8000-000000000001"
+    let s_seg = "aa000000-0000-4000-8000-000000000002"
+    let t_fp1 = "ba000000-0000-4000-8000-000000000001"
+    let t_ok  = "ba000000-0000-4000-8000-000000000010"
+    let t_emp = "ba000000-0000-4000-8000-000000000011"
+    let board = db_board([
+        db_fp("R1", s_fp1, "/s1/00000000-0000-4000-8000-0000000000aa", "10", "10", "A1", "A2"),
+        "(segment (start 9 10) (end 11 10) (width 0.2) (layer \"F.Cu\") (net \"A1\") (uuid \"$s_seg\"))",
+        db_fp("R2", t_fp1, "/s2/00000000-0000-4000-8000-0000000000aa", "40", "10", "B1", "B2"),
+        "(group \"Empty\" (uuid \"$t_emp\") (members))",
+        "(group \"Ok\" (uuid \"$t_ok\") (members \"$t_fp1\"))"
+    ])
+    let r = replicate(Request {
+        board, source: "Lib:Blk", design_block_mode: true,
+        source_item_ids: [s_fp1, s_seg],
+        targets: [Target { name: t_emp, kind: GROUP }, Target { name: t_ok, kind: GROUP }],
+        seed: "p10"
+    })?
+    assert !r.all_succeeded && r.failed_count == 1 && r.succeeded_count == 1
+    assert r.results[0].error_message == "the group has no items"
+    assert r.results[1].ok && r.results[1].tracks_created == 1
+}
+
+// Missing source_item_ids must be refused loudly rather than silently dropped; empty list keeps its message.
+test "design block source refuses missing item id and preserves empty-layout message" {
+    let s_fp1 = "ab000000-0000-4000-8000-000000000001"
+    let bad_1 = "ab000000-0000-4000-8000-000000000099"
+    let bad_2 = "ab000000-0000-4000-8000-000000000098"
+    let t_fp1 = "bb000000-0000-4000-8000-000000000001"
+    let t_grp = "bb000000-0000-4000-8000-000000000010"
+    let board = db_board([
+        db_fp("R1", s_fp1, "/s1/00000000-0000-4000-8000-0000000000aa", "10", "10", "A1", "A2"),
+        db_fp("R2", t_fp1, "/s2/00000000-0000-4000-8000-0000000000aa", "40", "10", "B1", "B2"),
+        "(group \"T11\" (uuid \"$t_grp\") (members \"$t_fp1\"))"
+    ])
+    let err_missing = try {
+        let _ = replicate(Request {
+            board: board.clone(), source: "Lib:Blk", design_block_mode: true,
+            source_item_ids: [s_fp1, bad_1.clone(), bad_2],
+            target_group_id: t_grp.clone(), seed: "p11a"
+        })?
+        ""
+    } catch { Refused { why } => why.clone() }
+    assert err_missing.contains(bad_1) && err_missing.contains("2 missing")
+
+    let err_empty = try {
+        let _ = replicate(Request {
+            board, source: "Lib:Blk", design_block_mode: true,
+            source_item_ids: [],
+            target_group_id: t_grp, seed: "p11b"
+        })?
+        ""
+    } catch { Refused { why } => why.clone() }
+    assert err_empty == "the design block's board layout is empty"
+}

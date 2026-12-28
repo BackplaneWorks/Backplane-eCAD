@@ -1,4 +1,4 @@
-/// Drill charts as KiCad fills them in each time it loads a board: a row for each group of holes,
+/// Drill charts and stackup tables as KiCad fills them in each time it draws a board, for a chart a row for each group of holes,
 /// with the cells made to fit. PCB_DRILL_CHART::generate and PCB_GENERATED_TABLE::RebuildCells.
 namespace kicad_plot
 
@@ -37,18 +37,22 @@ pub fn refreshed_charts(text: str, path: str, project: str) -> Option<str> needs
     b.with_charts()?
 }
 
-/// The board's text with its drill charts brought up to date. None when it has no chart.
+/// The board's text with its drill charts and stackup tables brought up to date. None when that changes nothing.
 fn BoardPlot.with_charts(mut b: BoardPlot) -> Option<str> fails { Unsupported } {
     let charts: Vec<u64> = []
+    let stacks: Vec<u64> = []
     let i: u64 = 2
     while i < b.d.n[0].after {
         if b.d.n[i].list && b.d.name(i) == "drill_chart" { charts.push(i) }
+        if b.d.n[i].list && b.d.name(i) == "stackup_table" { stacks.push(i) }
         i = b.d.n[i].after
     }
-    if charts.is_empty() { return .None }
+    if charts.is_empty() && stacks.is_empty() { return .None }
+    let parts: Vec<(u64, u64, str)> = []
+    for i in stacks { if b.stack_table_text(i)? is .Some(t) { parts.push((b.d.n[i].start, b.d.n[i].end, t)) } }
+    if charts.is_empty() { return if parts.is_empty() { .None } else { .Some(spliced(b.d.text, parts)) } }
     let rules = b.mark_rules()?
     let holes = b.holes()?
-    let parts: Vec<(u64, u64, str)> = []
     for c in charts { parts.push((b.d.n[c].start, b.d.n[c].end, b.chart_text(c, mut rules, holes)?)) }
     // Marks given now hold for the drill maps too.
     let fresh = ""
@@ -68,19 +72,27 @@ fn BoardPlot.with_charts(mut b: BoardPlot) -> Option<str> fails { Unsupported } 
             parts.push((end, end, " (drill_symbol_profile (group_by size slot plating span operation post_machining) (default_marks shapes_then_letters) (size 1.5) (width 0.15) (freeze_assignments yes)$fresh)"))
         }
     }
+    .Some(spliced(b.d.text, parts))
+}
+
+// `text` with other words from one place to another, for each of `parts`.
+priv fn spliced(text: str, move parts: Vec<(u64, u64, str)>) -> str {
     parts.sort_by { p, q => p.0.cmp(q.0) }
     let out = std.bytes.Bytes.new()
     let from: u64 = 0
     for p in parts {
-        out.push_str(b.d.text[from..p.0])
+        out.push_str(text[from..p.0])
         out.push_str(p.2)
         from = p.1
     }
-    out.push_str(b.d.text[from..b.d.text.len()])
-    .Some(out.into_str_lossy())
+    out.push_str(text[from..text.len()])
+    out.into_str_lossy()
 }
 
-fn BoardPlot.chart_columns(b: BoardPlot, i: u64) -> Vec<ChartColumn> {
+// What a generated table says: a key and the cells of each row, and the last row, where it has one.
+struct Reported { rows: Vec<(str, Vec<str>)>, sum: Option<Vec<str>>, shapes: str = "" }
+
+fn BoardPlot.chart_columns(b: BoardPlot, i: u64, known_column: (str) -> Option<(str, str, bool)>, usual: [str]) -> Vec<ChartColumn> {
     let out: Vec<ChartColumn> = []
     let any = false
     let seen: Set<str> = Set.new()
@@ -98,7 +110,7 @@ fn BoardPlot.chart_columns(b: BoardPlot, i: u64) -> Vec<ChartColumn> {
         out.push(ChartColumn { heading: if name == MISSING { k.0 } else { b.d.word(name, 0) }, side: if side.is_empty() { k.1 } else { side }, least: high(0, b.d.length(now, "width")), id })
     }
     if any { return out }
-    for id in ["symbol", "drill_diameter", "slot_size", "plating", "operation_count", "layer_span"] {
+    for id in usual {
         if known_column(id) is .Some(k) { out.push(ChartColumn { id: id.clone(), heading: k.0, side: k.1, least: 0 }) }
     }
     out
@@ -118,15 +130,61 @@ fn BoardPlot.chart_cell(b: BoardPlot, id: str, g: HoleGroup, units: str, places:
     if id == "site_count" { return "${g.sites.len()}" }
     if id == "layer_span" { return "${b.title_of(g.first.top)} / ${b.title_of(g.first.bottom)}" }
     if id == "operation" { return if g.first.slot { "Slot" } else { "Drill" } }
+    if id == "protection" {
+        let out = ""
+        for p in [
+            (g.first.filled, "filled"),
+            (g.first.capped, "capped"),
+            (g.first.top_plugged || g.first.bottom_plugged, "plugged"),
+            (g.first.top_covered || g.first.bottom_covered, "covered"),
+            (g.first.top_tented || g.first.bottom_tented, "tented"),
+        ] {
+            if !p.0 { continue }
+            if !out.is_empty() { out = "$out," }
+            out = "$out${p.1}"
+        }
+        return if out.is_empty() { DASH } else { out }
+    }
     if id == "backdrill_stub" { return DASH }
+    if id == "aspect_ratio" {
+        let depth = stackup_distance(b.stackup()?, g.first.top, g.first.bottom)
+        return if depth > 0 && g.wide > 0 { "${fixed_text(depth.to_f64() / g.wide.to_f64(), 1)}:1" } else { DASH }
+    }
     if id == "description" { return g.mark.about.clone() }
     fail Unsupported { what: "drill chart with ${id.replace("_", " ")}" }
+}
+
+/// BOARD_STACKUP::GetLayerDistance: thickness between two copper layers (half of inner end layers, full of outer end layers and intermediate copper/dielectrics).
+priv fn stackup_distance(s: Stackup, first: u64, second: u64) -> i64 {
+    if first == second { return 0 }
+    let (a, b) = if second != B_CU && (second < first || first == B_CU) { (second, first) } else { (first, second) }
+    let total: i64 = 0
+    let start = false
+    let half = false
+    for line in s.lines {
+        let is_cu = line.kind == .Copper
+        if !is_cu && line.kind != .Dielectric { continue }
+        let lid = line.layer ?? 999999
+        if !start && is_cu && lid == a {
+            start = true
+            if a != F_CU && a != B_CU { half = true }
+        } else if !start {
+            continue
+        }
+        if start && is_cu && lid == b {
+            if b != F_CU && b != B_CU { half = true }
+        }
+        for p in line.plies { total += if half { p.thickness / 2 } else { p.thickness } }
+        half = false
+        if is_cu && lid == b { break }
+    }
+    total
 }
 
 // What the strokes of a cell's words cover, seen from where they hang.
 fn BoardPlot.cell_ink(mut b: BoardPlot, like: u64, words: str) -> Option<Box> fails { Unsupported } {
     let f = b.d.kid(b.d.kid(like, "effects"), "font")
-    if b.d.kid(f, "face") != MISSING { fail Unsupported { what: "drill chart in an outline font" } }
+    if b.d.kid(f, "face") != MISSING { fail Unsupported { what: "generated table in an outline font" } }
     // Halves round away from zero, so the words are measured on their side of it.
     let hang = b.d.spot(like, "start")
     let shown = b.fill(words, MISSING, 0, 0)?
@@ -167,25 +225,50 @@ fn numbers_of(b: BoardPlot, i: u64) -> Vec<i64> {
 }
 
 fn BoardPlot.chart_text(mut b: BoardPlot, i: u64, mut rules: MarkRules, holes: [Hole]) -> str fails { Unsupported } {
-    let columns = b.chart_columns(i)
-    let cells = b.table_cells(i)
-    let old_across = near(b.d.real(b.d.kid(i, "column_count"), 0)).to_u64()
-    if columns.is_empty() || old_across != columns.len() || cells.is_empty() || cells.len() % old_across != 0 { fail Unsupported { what: "drill chart with other columns than cells" } }
-    let across = columns.len()
-    let had = cells.len() / across
-    for c in cells {
-        if b.d.kid(c, "margins") == MISSING || turn(b.d.real(b.d.kid(c, "angle"), 0)) != 0.0 { fail Unsupported { what: "turned drill chart" } }
-        if b.span(c, 0) != 1 || b.span(c, 1) != 1 { fail Unsupported { what: "drill chart with joined cells" } }
-    }
+    let columns = b.chart_columns(i, known_column, ["symbol", "drill_diameter", "slot_size", "plating", "operation_count", "layer_span"])
     let f = b.d.kid(i, "filter")
     let on = fn_flag(b, f, "plated")
     let filter = HoleFilter { plated: on, bare: fn_flag(b, f, "npth"), vias: fn_flag(b, f, "vias"), slots: fn_flag(b, f, "slots"), edges: fn_flag(b, f, "castellated") }
     let groups = rules.groups(holes, filter)
     rules.assign(mut groups)
-    let units = b.d.string(i, "units")
-    let p = b.d.kid(i, "precision")
-    let places = if p == MISSING { 3 } else { near(b.d.real(p, 0)).to_u64() }
+    let (units, places) = b.table_measure(i)
     let totals = b.d.kid(i, "totals") == MISSING || b.d.flag(i, "totals")
+    let sum: i64 = 0
+    let sites: Set<(i64, i64)> = Set.new()
+    let words = Reported { rows: [], sum: .None }
+    for k in 0..groups.len() {
+        sum += groups[k].count
+        for s in groups[k].spots { let _ = sites.insert((s.x, s.y)) }
+        let cells: Vec<str> = []
+        for c in columns { cells.push(b.chart_cell(c.id, groups[k], units, places)?) }
+        words.rows.push((groups[k].key.clone(), move cells))
+        if groups[k].mark.mode == "shape" { words.shapes = "${words.shapes} (shape ${k + 1} ${groups[k].mark.shape})" }
+    }
+    if totals {
+        let last: Vec<str> = []
+        for col in 0..columns.len() { last.push(if col == 0 { "$sum OPS / ${sites.len()} SITES" } else { "" }) }
+        words.sum = .Some(move last)
+    }
+    b.table_text(i, columns, words)?
+}
+
+fn BoardPlot.table_measure(b: BoardPlot, i: u64) -> (str, u64) {
+    let p = b.d.kid(i, "precision")
+    (b.d.string(i, "units"), if p == MISSING { 3 } else { near(b.d.real(p, 0)).to_u64() })
+}
+
+// The table `i` with other words, and its cells made to fit them.
+fn BoardPlot.table_text(mut b: BoardPlot, i: u64, columns: [ChartColumn], words: Reported) -> str fails { Unsupported } {
+    let kind = b.d.name(i).to_owned().replace("_", " ")
+    let cells = b.table_cells(i)
+    let old_across = near(b.d.real(b.d.kid(i, "column_count"), 0)).to_u64()
+    if columns.is_empty() || old_across != columns.len() || cells.is_empty() || cells.len() % old_across != 0 { fail Unsupported { what: "$kind with other columns than cells" } }
+    let across = columns.len()
+    let had = cells.len() / across
+    for c in cells {
+        if b.d.kid(c, "margins") == MISSING || turn(b.d.real(b.d.kid(c, "angle"), 0)) != 0.0 { fail Unsupported { what: "turned $kind" } }
+        if b.span(c, 0) != 1 || b.span(c, 1) != 1 { fail Unsupported { what: "$kind with joined cells" } }
+    }
     // Which old row each new one takes its look from.
     let keys: Map<str, u64> = Map.new()
     let first = had
@@ -205,28 +288,22 @@ fn BoardPlot.chart_text(mut b: BoardPlot, i: u64, mut rules: MarkRules, holes: [
     }
     if keys.is_empty() {
         first = 1
-        last = if totals && had > 1 { had - 2 } else { had - 1 }
+        last = if words.sum.is_some() && had > 1 { had - 2 } else { had - 1 }
     }
     let whole = named == MISSING
     let rows: Vec<Vec<ChartCell>> = []
     let sources: Vec<Option<u64>> = []
     let source_of_head: Option<u64> = if first > 0 { .Some(first - 1) } else { .None }
     sources.push(source_of_head)
-    for k in 0..groups.len() {
-        sources.push(if whole { if first + k <= last { .Some(first + k) } else { .None } } else if keys.lookup(groups[k].key) is .Some(r) { .Some(r) } else { .None })
+    for k in 0..words.rows.len() {
+        sources.push(if whole { if first + k <= last { .Some(first + k) } else { .None } } else if keys.lookup(words.rows[k].0) is .Some(r) { .Some(r) } else { .None })
     }
-    if totals { sources.push(if last + 1 < had { .Some(last + 1) } else { .None }) }
-    let datas = groups.len()
-    let sum: i64 = 0
-    let sites: Set<(i64, i64)> = Set.new()
-    for g in groups {
-        sum += g.count
-        for s in g.spots { let _ = sites.insert((s.x, s.y)) }
-    }
+    if words.sum.is_some() { sources.push(if last + 1 < had { .Some(last + 1) } else { .None }) }
+    let datas = words.rows.len()
     for r in 0..sources.len() {
         let row: Vec<ChartCell> = []
         for col in 0..across {
-            let words = if r == 0 { columns[col].heading.clone() } else if r <= datas { b.chart_cell(columns[col].id, groups[r - 1], units, places)? } else if col == 0 { "$sum OPS / ${sites.len()} SITES" } else { "" }
+            let said = if r == 0 { columns[col].heading.clone() } else if r <= datas { words.rows[r - 1].1[col].clone() } else if words.sum is .Some(s) { s[col].clone() } else { "" }
             let like = MISSING
             if sources[r] is .Some(s) { like = cells[s * across + col] } else {
                 // A new cell looks like the nearest one of its column that reports holes.
@@ -237,8 +314,8 @@ fn BoardPlot.chart_text(mut b: BoardPlot, i: u64, mut rules: MarkRules, holes: [
                     }
                 }
             }
-            if like == MISSING { fail Unsupported { what: "drill chart whose rows are all new" } }
-            row.push(ChartCell { like, own: sources[r] is .Some(_), words, side: columns[col].side.clone() })
+            if like == MISSING { fail Unsupported { what: "$kind whose rows are all new" } }
+            row.push(ChartCell { like, own: sources[r] is .Some(_), words: said, side: columns[col].side.clone() })
         }
         rows.push(row)
     }
@@ -268,10 +345,9 @@ fn BoardPlot.chart_text(mut b: BoardPlot, i: u64, mut rules: MarkRules, holes: [
         }
         y += heights[r]
     }
-    let (named_rows, shapes, wide, tall) = ("", "", "", "")
+    let (named_rows, shapes, wide, tall) = ("", words.shapes.clone(), "", "")
     for k in 0..datas {
-        named_rows = "$named_rows (key ${k + 1} ${kicad_sexpr.quote(groups[k].key)})"
-        if groups[k].mark.mode == "shape" { shapes = "$shapes (shape ${k + 1} ${groups[k].mark.shape})" }
+        named_rows = "$named_rows (key ${k + 1} ${kicad_sexpr.quote(words.rows[k].0)})"
     }
     for w in widths { wide = "$wide ${kicad_sexpr.unfixed(w, 6)}" }
     for h in heights { tall = "$tall ${kicad_sexpr.unfixed(h, 6)}" }
@@ -279,10 +355,15 @@ fn BoardPlot.chart_text(mut b: BoardPlot, i: u64, mut rules: MarkRules, holes: [
     for col in 0..across { if columns[col].id == "symbol" { symbol = col.to_i64() } }
     // Everything else stays as it is.
     let out = std.bytes.Bytes.new()
-    out.push_str("(drill_chart")
+    out.push_str("(${b.d.name(i).to_owned()}")
     let j = i + 2
+    let bare = b.d.kid(i, "column") == MISSING
     while j < b.d.n[i].after {
         let kind = b.d.name(j)
+        if bare && (kind == "filter" || kind == "totals" || kind == "column_count") {
+            for c in columns { out.push_str(" (column (id ${c.id}))") }
+            bare = false
+        }
         if !named_rows.is_empty() && (kind == "filter" || kind == "totals" || kind == "column_count") {
             out.push_str(" (row_keys$named_rows)")
             named_rows = ""
@@ -371,4 +452,30 @@ fn BoardPlot.cell_text(b: BoardPlot, c: ChartCell, l: i64, t: i64, r: i64, u: i6
         out.push(.List(fx))
     }
     kicad_sexpr.Tree.List(out).pretty()
+}
+
+test "stackup_distance matches KiCad GetLayerDistance" {
+    let s = Stackup {
+        thickness: 1505000
+        lines: [
+            StackLine { plies: [Ply { thickness: 10000 }], ..fresh_line(.Mask, .Some(F_MASK), 1) },
+            StackLine { plies: [Ply { thickness: 35000 }], ..fresh_line(.Copper, .Some(F_CU), 1) },
+            StackLine { plies: [Ply { thickness: 100000 }, Ply { thickness: 100000 }], ..fresh_line(.Dielectric, .None, 1) },
+            StackLine { plies: [Ply { thickness: 17500 }], ..fresh_line(.Copper, .Some(4), 1) },
+            StackLine { plies: [Ply { thickness: 1000000 }], ..fresh_line(.Dielectric, .None, 2) },
+            StackLine { plies: [Ply { thickness: 17500 }], ..fresh_line(.Copper, .Some(6), 1) },
+            StackLine { plies: [Ply { thickness: 200000 }], ..fresh_line(.Dielectric, .None, 3) },
+            StackLine { plies: [Ply { thickness: 35000 }], ..fresh_line(.Copper, .Some(B_CU), 1) },
+            StackLine { plies: [Ply { thickness: 10000 }], ..fresh_line(.Mask, .Some(B_MASK), 1) },
+        ]
+    }
+    // F.Cu to B.Cu: full outer copper + all inner copper + all dielectrics
+    assert stackup_distance(s, F_CU, B_CU) == 35000 + 200000 + 17500 + 1000000 + 17500 + 200000 + 35000
+    // F.Cu to In1.Cu: full F.Cu + dielectric + half In1.Cu (integer division 17500 / 2 = 8750)
+    assert stackup_distance(s, F_CU, 4) == 35000 + 200000 + 8750
+    // In1.Cu to In2.Cu: half In1.Cu + core + half In2.Cu
+    assert stackup_distance(s, 4, 6) == 8750 + 1000000 + 8750
+    // Reversed order gives the same distance
+    assert stackup_distance(s, B_CU, 4) == 8750 + 1000000 + 17500 + 200000 + 35000
+    assert stackup_distance(s, 4, 4) == 0
 }

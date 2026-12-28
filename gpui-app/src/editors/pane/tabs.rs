@@ -37,21 +37,103 @@ pub(super) struct Tabs {
     at: usize,
     /// The use of each sheet that its view position belongs to.
     shown: HashMap<PathBuf, Option<String>>,
+    /// Most-recently-used tab order (most recent first) for Ctrl+Tab / NextTab / PrevTab
+    /// (`common/widgets/editor_tabs_panel.cpp:521-553,599`).
+    mru: Vec<(EditorMode, PathBuf)>,
 }
 impl Tabs {
+    pub(super) fn touch_mru(&mut self, mode: EditorMode, path: &Path) {
+        self.mru.retain(|(m, p)| !(*m == mode && is_file(p, path)));
+        self.mru.insert(0, (mode, path.to_owned()));
+    }
+    pub(super) fn rename_mru(&mut self, mode: EditorMode, from: &Path, to: &Path) {
+        let mut seen_to = false;
+        self.mru.retain_mut(|(m, p)| {
+            if *m != mode {
+                return true;
+            }
+            if is_file(p, from) {
+                if seen_to {
+                    return false;
+                }
+                *p = to.to_owned();
+                seen_to = true;
+                true
+            } else if is_file(p, to) {
+                if seen_to {
+                    false
+                } else {
+                    seen_to = true;
+                    true
+                }
+            } else {
+                true
+            }
+        });
+    }
+    pub(super) fn forget_mru(&mut self, mode: EditorMode, path: &Path) {
+        self.mru.retain(|(m, p)| !(*m == mode && is_file(p, path)));
+    }
+    /// Open schematic tabs as `(file, instance_path)` for instance-aware hierarchy ownership checks.
+    pub(super) fn schematic_tabs(&self) -> Vec<(&Path, Option<&str>)> {
+        self.all
+            .iter()
+            .filter(|t| t.mode == EditorMode::Schematic)
+            .map(|t| (t.path.as_path(), t.instance.as_deref()))
+            .collect()
+    }
     /// `open` are all libraries that are open.
     fn show_library(&mut self, mode: EditorMode, path: &Path, open: &[PathBuf]) {
         if self.all.get(self.at).is_some_and(|t| t.is(mode, path, None)) {
+            self.touch_mru(mode, path);
             return;
         }
         if let Some(at) = self.all.iter().position(|t| t.is(mode, path, None)) {
             self.at = at;
         } else if let Some(t) = self.all.get_mut(self.at).filter(|t| t.mode == mode && !open.contains(&t.path)) {
             // Saved under another name.
-            t.path = path.to_owned();
+            let old = std::mem::replace(&mut t.path, path.to_owned());
+            self.rename_mru(mode, &old, path);
         } else {
             self.at = if self.all.is_empty() { 0 } else { self.at.saturating_add(1).min(self.all.len()) };
             self.all.insert(self.at, Tab { mode, path: path.to_owned(), instance: None, left: None });
+        }
+        self.touch_mru(mode, path);
+    }
+    /// Next or previous tab matching `mode` in most-recently-used order, wrapping around
+    /// (`common/widgets/editor_tabs_panel.cpp:521-553`).
+    /// Returns `None` when no other tab of `mode` is available.
+    pub(super) fn step_mode_tab(&self, mode: EditorMode, back: bool) -> Option<usize> {
+        let mut ordered = Vec::new();
+        for (m, p) in &self.mru {
+            if *m != mode {
+                continue;
+            }
+            if let Some(i) = self
+                .all
+                .iter()
+                .position(|t| t.mode == mode && is_file(&t.path, p))
+                && !ordered.contains(&i)
+            {
+                ordered.push(i);
+            }
+        }
+        for (i, t) in self.all.iter().enumerate() {
+            if t.mode == mode && !ordered.contains(&i) {
+                ordered.push(i);
+            }
+        }
+        if ordered.is_empty() {
+            return None;
+        }
+        if let Some(pos) = ordered.iter().position(|&i| i == self.at) {
+            if ordered.len() <= 1 {
+                return None;
+            }
+            let next_pos = (pos + if back { ordered.len() - 1 } else { 1 }) % ordered.len();
+            Some(ordered[next_pos])
+        } else {
+            Some(if back { *ordered.last().unwrap() } else { ordered[0] })
         }
     }
 }
@@ -82,6 +164,52 @@ pub enum Beside {
     File(PathBuf, Option<String>),
 }
 
+/// Stands in a list of unsaved files for those the engine could not name.
+const CANNOT_SAY: &str = "other sheets (the engine is busy and cannot say)";
+pub(super) fn in_tree(tree: &HierarchyTree, file: &Path) -> bool {
+    is_file(&tree.root_file, file) || tree.nodes.iter().any(|n| is_file(&n.file, file))
+}
+/// Discards those of `apart`, the sheets that only agents have changed, that were given up and are in one of
+/// these trees. Else the sheets that keep their changes, and why.
+pub(super) fn discard_apart<'a>(apart: &[PathBuf], given_up: &[PathBuf], trees: impl Iterator<Item = &'a HierarchyTree>) -> Result<(), String> {
+    let mut refused = None;
+    for tree in trees {
+        for sheet in apart.iter().filter(|f| given_up.contains(f) && names(tree, f)) {
+            refused = refused.or(crate::engine::agents::discard_lazy_sheet(&tree.root_file, sheet).err());
+        }
+    }
+    // The engine also says yes to a sheet it did not find.
+    let left: Vec<_> = crate::engine::unsaved_apart().unwrap_or_else(|_| apart.to_vec()).iter().filter(|f| given_up.contains(f)).map(|f| file_name(f)).collect();
+    if left.is_empty() { Ok(()) } else { Err(format!("{}{}", left.join(", "), refused.map(|why| format!(": {why}")).unwrap_or_default())) }
+}
+/// Whether the hierarchy names this sheet as the engine does: from the root's real folder, with links below it
+/// left as they are. A sheet reached through a link is another document there than the file it leads to, and
+/// may be another project's.
+pub(super) fn names(tree: &HierarchyTree, sheet: &Path) -> bool {
+    use crate::engine::agents::{canonical_path, exact_doc_key};
+    let root = canonical_path(&tree.root_file).unwrap_or_else(|_| tree.root_file.clone());
+    let (Some(shown), Some(real)) = (tree.root_file.parent(), root.parent()) else { return false };
+    let sheet = exact_doc_key(sheet);
+    exact_doc_key(&root) == sheet || tree.nodes.iter().any(|n| exact_doc_key(&n.file.strip_prefix(shown).map_or_else(|_| n.file.clone(), |f| real.join(f))) == sheet)
+}
+/// Whether an open sheet is of the schematic on screen.
+pub(super) fn on_screen(shown: &HierarchyNavState, sheet: &Path) -> bool {
+    shown.tree.as_ref().is_some_and(|t| in_tree(t, sheet))
+}
+/// Whether the schematic on screen has one of these sheets, which nobody has open.
+pub(super) fn has_apart(shown: &HierarchyNavState, apart: &[PathBuf]) -> bool {
+    shown.tree.as_ref().is_some_and(|t| apart.iter().any(|f| names(t, f)))
+}
+fn all_saved(left: &[PathBuf]) -> Result<(), String> {
+    if left.is_empty() { Ok(()) } else { Err(format!("Not closed, there are still unsaved changes: {}", left.iter().map(|p| file_name(p)).collect::<Vec<_>>().join(", "))) }
+}
+
+/// Schematics whose sheets that nobody has open are saved: the open files of them, and their hierarchies.
+pub(super) struct Apart {
+    open: Vec<PathBuf>,
+    trees: Vec<HierarchyTree>,
+}
+
 impl KicadBloodPane {
     /// For the embedder after the last container has left. On true, remove
     /// the cached editor in the same GPUI update. On false retain it for
@@ -93,7 +221,9 @@ impl KicadBloodPane {
         let Some(turn) = crate::engine::try_idle_turn() else { return false };
         if !self.idle_here(cx)
             || self.other_panes().iter().any(|p| !p.update(cx, |p, cx| p.idle_here(cx)))
-            || self.group.guests().iter().any(|g| g.unsaved(cx))
+            || self.group.all_guests().iter().any(|g| g.unsaved(cx))
+            || !self.unsaved_apart().is_empty()
+            || self.other_panes().iter().any(|p| !p.read(cx).unsaved_apart().is_empty())
         {
             return false;
         }
@@ -104,7 +234,7 @@ impl KicadBloodPane {
     }
 
     fn idle_here(&mut self, cx: &App) -> bool {
-        if self.ipc.has_clients() || !self.transactions.is_empty() || self.loading.is_some() || self.reading
+        if self.ipc.has_clients() || !self.transactions.is_empty() || self.loading.is_some() || self.reading || self.is_saving()
             || self.filling || self.ui.plan.run.is_some() || self.plan_hand.is_some()
             // These editors keep drafts outside the document until Enter or Apply.
             || self.prompt.as_ref().is_some_and(|p| p.typed || p.at.is_some())
@@ -154,14 +284,33 @@ impl KicadBloodPane {
     }
     /// Shows a library that is open here. False when it is not, and when somebody else wrote its file and
     /// nothing is lost by reading it again.
-    pub(super) fn show_library(&mut self, path: &Path, cx: &App) -> bool {
+    pub(super) fn show_library(&mut self, path: &Path, cx: &mut Context<Self>) -> bool {
         let Ok(mode @ (EditorMode::Symbol | EditorMode::Footprint)) = editor_for(path) else { return false };
-        let Some(found) = self.open_libraries().find(|l| is_file(&l.read(cx).doc.path, path)).cloned() else { return false };
+        let Some(found) = self
+            .open_libraries()
+            .find(|l| {
+                let doc = &l.read(cx).doc;
+                is_file(&doc.path, path) || is_file(doc.origin_path(), path)
+            })
+            .cloned()
+        else {
+            return false;
+        };
         let l = found.read(cx);
-        if !l.dirty() && l.doc.written_elsewhere() {
+        if !l.dirty() && !l.busy() && l.doc.written_elsewhere() {
             return false;
         }
-        self.put_library(mode, found);
+        let changed = self.libraries.get(&mode) != Some(&found);
+        self.put_library(mode, found.clone());
+        if mode == EditorMode::Footprint {
+            let auto_zoom = self.fp_auto_zoom;
+            found.update(cx, |ed, cx| {
+                ed.set_fp_auto_zoom(auto_zoom);
+                if changed {
+                    ed.fit_if_auto_zoom(cx);
+                }
+            });
+        }
         true
     }
     /// Whoever goes elsewhere while an open library is read again is not taken back to it. It is read when its
@@ -172,7 +321,7 @@ impl KicadBloodPane {
         }
     }
     /// The one that was shown stays open, with its changes and all that can be undone.
-    fn put_library(&mut self, mode: EditorMode, library: Entity<LibraryEditor>) {
+    pub(super) fn put_library(&mut self, mode: EditorMode, library: Entity<LibraryEditor>) {
         self.parked_libraries.retain(|l| *l != library);
         if let Some(old) = self.libraries.insert(mode, library.clone())
             && old != library
@@ -289,6 +438,16 @@ impl KicadBloodPane {
             self.go_to_tab((self.tabs.at + if back { n - 1 } else { 1 }) % n, cx);
         }
     }
+    pub(super) fn step_mode_tab(&mut self, mode: EditorMode, back: bool, cx: &mut Context<Self>) {
+        if let Some(next) = self.tabs.step_mode_tab(mode, back) {
+            self.go_to_tab(next, cx);
+        }
+    }
+    pub(super) fn close_mode_tab(&mut self, mode: EditorMode, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs.all.get(self.tabs.at).is_some_and(|t| t.mode == mode) {
+            self.close_tab(self.tabs.at, window, cx);
+        }
+    }
     /// The files that go when this tab does: those that no other tab of the pane shows.
     fn goes_with(&self, at: usize) -> Option<&PathBuf> {
         let tab = self.tabs.all.get(at)?;
@@ -296,26 +455,49 @@ impl KicadBloodPane {
         (!kept).then_some(&tab.path)
     }
     pub(super) fn close_tab(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(path) = self.goes_with(at).cloned() else {
-            return self.drop_tab(at, window, cx);
-        };
-        let lost = self.sheets.values_mut().chain(self.parked_schematics.values_mut())
-            .any(|s| s.doc.path() == path && s.doc.alone() && s.doc.dirty())
-            || self.open_libraries().map(|l| l.read(cx)).any(|l| l.doc.path == path && l.dirty());
-        let id = self.tabs.all[at].clone();
-        self.before_closing(if lost { vec![path] } else { vec![] }, window, cx, move |this, window, cx| {
-            if let Some(at) = this.tabs.all.iter().position(|t| t.is(id.mode, &id.path, id.instance.as_deref())) {
+        let Some(id) = self.tabs.all.get(at).cloned() else { return };
+        let of = id.clone();
+        let at_now = |this: &Self, id: &Tab| this.tabs.all.iter().position(|t| t.is(id.mode, &id.path, id.instance.as_deref()));
+        self.before_closing(move |this, cx| {
+            let Some(path) = at_now(this, &of).and_then(|at| this.goes_with(at)).cloned() else { return vec![] };
+            let lost = this.sheets.values_mut().chain(this.parked_schematics.values_mut())
+                .any(|s| s.doc.path() == path && s.doc.alone() && s.doc.unsaved_now())
+                || this.open_libraries().map(|l| l.read(cx)).any(|l| l.doc.path == path && l.dirty());
+            let mut unsaved = this.apart_with(std::slice::from_ref(&path), cx);
+            if lost {
+                unsaved.insert(0, path);
+            }
+            unsaved
+        }, window, cx, move |this, window, cx| {
+            if let Some(at) = at_now(this, &id) {
                 this.drop_tab(at, window, cx);
             }
         });
+    }
+    pub(super) fn drop_tabs_of_mode(&mut self, mode: EditorMode, window: &mut Window, cx: &mut Context<Self>) {
+        let indices: Vec<usize> = self
+            .tabs
+            .all
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| (t.mode == mode).then_some(i))
+            .collect();
+        for at in indices.into_iter().rev() {
+            self.drop_tab(at, window, cx);
+        }
     }
     fn drop_tab(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) {
         if at == self.tabs.at {
             self.clear_live_probe(cx);
         }
         let gone = self.goes_with(at).cloned();
-        self.tabs.all.remove(at);
+        let removed = self.tabs.all.remove(at);
+        if removed.mode == EditorMode::Viewer3D {
+            self.viewer = None;
+            self.viewer_3d_opened = None;
+        }
         if let Some(path) = gone {
+            self.tabs.forget_mru(removed.mode, &path);
             self.tabs.shown.remove(&path);
             // What is being read again for this tab does not bring it back.
             if self.loading.as_ref().is_some_and(|p| is_file(p, &path)) {
@@ -337,7 +519,30 @@ impl KicadBloodPane {
                 }
                 if mode == EditorMode::Pcb {
                     self.viewer = None;
+                    self.viewer_3d_opened = None;
                 }
+            }
+        }
+        if removed.mode == EditorMode::Schematic
+            && let Some(hidden_root) = self.spice_sim_hidden.clone()
+        {
+            let still_open = self.tabs.all.iter().any(|t| {
+                t.mode == EditorMode::Schematic
+                    && ((is_file(&t.path, &hidden_root)
+                        && matches!(t.instance.as_deref(), None | Some("/")))
+                        || self.hierarchy.trees().any(|tree| {
+                            is_file(&tree.root_file, &hidden_root)
+                                && tree.nodes.iter().any(|n| {
+                                    is_file(&n.file, &t.path)
+                                        && t.instance
+                                            .as_deref()
+                                            .is_none_or(|inst| inst == n.instance_path)
+                                })
+                        }))
+            });
+            if !still_open {
+                self.cancel_spice_simulation();
+                self.spice_sim_hidden = None;
             }
         }
         let was = self.tabs.at;
@@ -356,38 +561,219 @@ impl KicadBloodPane {
         }
         cx.notify();
     }
-    /// Asks about unsaved files, and goes on unless the person stays.
-    fn before_closing(&mut self, unsaved: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>, then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static) {
+    /// Asks about the files `look` finds unsaved, and goes on unless the person stays. `look` is asked again once
+    /// they have answered: agents work on meanwhile, and the engine may have been too busy to say the first time.
+    fn before_closing(&mut self, look: impl Fn(&mut Self, &App) -> Vec<PathBuf> + 'static, window: &mut Window, cx: &mut Context<Self>, then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static) {
+        let saved = self.settle_saves();
+        self.say(saved);
+        // Agents are kept out from this look until it is closed. The prompt does not hold them up.
+        let turn = crate::engine::person_turn();
+        let unsaved = look(self, cx);
         if unsaved.is_empty() {
             return then(self, window, cx);
         }
-        let names: Vec<_> = unsaved.iter().map(|p| file_name(p)).collect();
+        drop(turn);
+        let names = self.told_apart(&unsaved);
         let answer = window.prompt(gpui::PromptLevel::Warning, "Save changes before closing?", Some(&names.join("\n")), &["Save", "Discard", "Cancel"], cx);
         cx.spawn_in(window, async move |this, cx| {
             let choice = answer.await.unwrap_or(2);
             let _ = this.update_in(cx, |this, window, cx| {
-                if choice == 0 {
-                    let saved = this.save_these(&unsaved, cx);
-                    if saved.is_err() {
-                        this.say(saved);
-                        return cx.notify();
+                let saved = this.settle_saves();
+                this.say(saved);
+                // Nothing may come in between the last look and the closing.
+                let _turn = crate::engine::person_turn();
+                let now = look(this, cx);
+                match choice {
+                    0 => {
+                        // Not another project's sheet that has changed only since: they are asked about that one.
+                        let (ours, others): (Vec<_>, Vec<_>) = now.into_iter().partition(|f| unsaved.contains(f) || !this.foreign(f));
+                        let saved = this.save_these(&ours, cx).and_then(|()| if others.is_empty() { all_saved(&look(this, cx)) } else { Ok(()) });
+                        if saved.is_err() {
+                            this.say(saved);
+                            return cx.notify();
+                        }
+                        if !others.is_empty() {
+                            return this.before_closing(look, window, cx, then);
+                        }
                     }
+                    1 if now.iter().any(|f| !unsaved.contains(f)) => return this.before_closing(look, window, cx, then),
+                    1 => this.drop_apart(&now),
+                    _ => return,
                 }
-                if choice < 2 {
-                    then(this, window, cx);
-                }
+                then(this, window, cx);
             });
         })
         .detach();
     }
+    /// The person's answer when the whole window closes and they were asked about these files. Whether it may
+    /// close now: not when something could not be saved, nor when Discard would lose what they were not told of.
+    pub fn may_close(&mut self, asked: &[PathBuf], save: bool, cx: &mut Context<Self>) -> bool {
+        let turn = crate::engine::person_turn();
+        if save {
+            // Also a sheet that no hierarchy here names: the person was asked about it and said Save.
+            let chosen: Vec<_> = asked.iter().cloned().chain(self.unsaved(cx)).collect();
+            let saved = crate::engine::saves_only(&chosen, &chosen).and_then(|()| self.save_all(cx)).and_then(|()| crate::engine::save_apart(asked)).and_then(|()| all_saved(&self.unsaved(cx)));
+            if saved.is_err() {
+                self.say(saved);
+                cx.notify();
+                return false;
+            }
+        } else if self.unsaved(cx).iter().any(|f| !asked.contains(f)) {
+            return false;
+        }
+        self.leaves(turn);
+        true
+    }
+    /// What the person has to be asked about before the whole window closes. With nothing it is closing now.
+    pub fn unsaved_at_close(&mut self, cx: &mut Context<Self>) -> Vec<PathBuf> {
+        let turn = crate::engine::person_turn();
+        let unsaved = self.unsaved(cx);
+        if unsaved.is_empty() {
+            self.leaves(turn);
+        }
+        unsaved
+    }
+    fn leaves(&self, turn: crate::engine::agents::Turn) {
+        if self.standalone_exit {
+            // The process ends now. An agent's edit would still be answered OK, and be lost.
+            std::mem::forget(turn);
+        }
+    }
+    /// The person gave up these files' changes. The engine would otherwise keep those of sheets that nobody has
+    /// open, and bring them back with the next one who opens or saves them.
+    pub(super) fn drop_apart(&mut self, given_up: &[PathBuf]) {
+        let Ok(apart) = crate::engine::unsaved_apart() else {
+            if !self.schematic_files().is_empty() {
+                self.message = Some("The discarded changes may come back: the engine is busy".into());
+            }
+            return;
+        };
+        // Only sheets that the hierarchy of an open tab names. One that is merely in the folder, or in a tree
+        // that was closed here before, may be another project's.
+        if let Err(left) = discard_apart(&apart, given_up, self.open_trees()) {
+            self.message = Some(format!("The discarded changes may come back in {left}"));
+        }
+    }
     fn save_these(&mut self, files: &[PathBuf], cx: &mut Context<Self>) -> Result<(), String> {
-        self.make_sheets()?;
+        self.settle_saves()?;
+        crate::engine::saves_only(files, files)?;
+        self.make_sheets_on(Some(files))?;
         for sheet in self.sheets.values_mut().chain(self.parked_schematics.values_mut()).filter(|s| files.iter().any(|f| f == s.doc.path())) {
-            if sheet.doc.dirty() {
+            if sheet.doc.unsaved_now() {
                 sheet.doc.save()?;
             }
         }
+        let sheets: Vec<_> = files.iter().filter(|f| f.extension().is_some_and(|e| e == "kicad_sch")).cloned().collect();
+        crate::engine::save_apart(&sheets)?;
         self.save_libraries(Some(files), cx)
+    }
+    /// Before the schematic is saved with these sheets that only the engine has.
+    pub(super) fn saves_only_these(&self, apart: &[(PathBuf, String)]) -> Result<(), String> {
+        let apart: Vec<_> = apart.iter().map(|(p, _)| p.clone()).collect();
+        let chosen: Vec<_> = apart.iter().cloned().chain(self.schematic_files()).collect();
+        crate::engine::saves_only(&apart, &chosen)
+    }
+    /// The same for the sheets of these hierarchies that agents changed, by the last `see_apart`.
+    pub(super) fn saves_only_named(&self, Apart { open, trees }: &Apart) -> Result<(), String> {
+        let apart: Vec<_> = self.apart.1.iter().filter(|f| trees.iter().any(|t| names(t, f))).cloned().collect();
+        let chosen: Vec<_> = apart.iter().chain(open).cloned().collect();
+        crate::engine::saves_only(&apart, &chosen)
+    }
+    /// The open sheets of the schematic on screen. The one shown counts even when no hierarchy names it any more.
+    pub(super) fn shown_files(&self) -> Vec<PathBuf> {
+        let shown = self.sheets.get(&EditorMode::Schematic).map(|s| s.doc.path());
+        self.schematic_files().into_iter().filter(|f| shown == Some(f.as_path()) || on_screen(&self.hierarchy, f)).collect()
+    }
+    /// Asks which sheets agents changed that nobody has open, when something has changed since the last time.
+    /// An error when they may be others now.
+    pub(super) fn see_apart(&mut self) -> Result<(), String> {
+        let bell = crate::engine::agents::bell();
+        if self.apart.0 != Some(bell) {
+            let _turn = crate::engine::try_idle_turn().ok_or("engine is busy")?;
+            self.apart = (Some(bell), crate::engine::unsaved_apart()?);
+        }
+        Ok(())
+    }
+    pub(super) fn schematic_files(&self) -> Vec<PathBuf> {
+        self.sheets.get(&EditorMode::Schematic).into_iter().chain(self.parked_schematics.values()).map(|s| s.doc.path().to_owned()).collect()
+    }
+    /// Whether a sheet that is not open belongs to this open one: by the hierarchy as it was read, or else by
+    /// its folder. In doubt it does, for the person is asked then and nothing is lost unseen.
+    fn belongs(&self, sheet: &Path, to: &Path) -> bool {
+        self.hierarchy.trees().any(|t| in_tree(t, to) && in_tree(t, sheet)) || {
+            let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_owned());
+            real(to).parent().is_some_and(|dir| real(sheet).starts_with(dir))
+        }
+    }
+    /// A sheet that is not open here, and that no hierarchy open here names.
+    fn foreign(&self, file: &Path) -> bool {
+        file.extension().is_some_and(|e| e == "kicad_sch") && !self.schematic_files().iter().any(|f| f == file) && !self.open_trees().any(|t| names(t, file))
+    }
+    /// Whether the root of a hierarchy that has this sheet stays open here. Being in the same folder is no
+    /// proof of that.
+    fn keeps(&self, sheet: &Path, closing: &[PathBuf]) -> bool {
+        self.hierarchy.trees().any(|t| names(t, sheet) && self.schematic_files().iter().any(|f| !closing.contains(f) && is_file(f, &t.root_file)))
+    }
+    /// Sheets that agents changed and nobody has open, of the schematics open here. When the engine cannot say
+    /// now, an entry of its own says so: nothing that asks this takes it for saved, and a Discard is only
+    /// taken from someone who has read it.
+    pub(super) fn unsaved_apart(&self) -> Vec<PathBuf> {
+        self.apart_of(&self.schematic_files())
+    }
+    fn apart_of(&self, open: &[PathBuf]) -> Vec<PathBuf> {
+        if open.is_empty() {
+            return vec![];
+        }
+        match crate::engine::unsaved_apart() {
+            Ok(all) => all.into_iter().filter(|f| open.iter().any(|to| self.belongs(f, to))).collect(),
+            Err(_) => vec![open[0].with_file_name(CANNOT_SAY)],
+        }
+    }
+    /// Those that no other open schematic of the group still answers for once these files are closed here.
+    fn apart_with(&self, closing: &[PathBuf], cx: &App) -> Vec<PathBuf> {
+        let mine: Vec<_> = self.schematic_files().into_iter().filter(|f| closing.contains(f)).collect();
+        let mut apart = self.apart_of(&mine);
+        apart.retain(|f| !self.keeps(f, closing) && !self.other_panes().iter().any(|p| p.read(cx).keeps(f, &[])));
+        apart
+    }
+    /// The hierarchies that a tab shows a sheet of. Others were closed here before.
+    pub(super) fn open_trees(&self) -> impl Iterator<Item = &HierarchyTree> {
+        let tabs = self.tabs.schematic_tabs();
+        self.hierarchy.trees().filter(move |t| tabs.iter().any(|(file, instance)| schematic_tab_in_tree(t, file, *instance)))
+    }
+    pub(super) fn apart_everywhere(&self) -> Apart {
+        Apart { open: self.schematic_files(), trees: self.open_trees().cloned().collect() }
+    }
+    pub(super) fn apart_on_screen(&self) -> Apart {
+        let shown = self.hierarchy.tree.as_ref().map(|t| t.root_file.as_path());
+        Apart { open: self.shown_files(), trees: self.open_trees().filter(|t| shown == Some(t.root_file.as_path())).cloned().collect() }
+    }
+    /// Saves what agents changed on sheets of these hierarchies. Another project's in a folder below is left
+    /// alone: nobody asked for that one, and closing still tells of it.
+    pub(super) fn save_apart(&self, Apart { open, trees: saved }: &Apart) -> Result<(), String> {
+        if open.is_empty() {
+            return Ok(());
+        }
+        let _turn = crate::engine::person_turn();
+        let apart = crate::engine::unsaved_apart()?;
+        crate::engine::save_apart(&apart.iter().filter(|f| saved.iter().any(|t| names(t, f))).cloned().collect::<Vec<_>>())?;
+        // An agent may have put a new sheet below one that nobody has open. The files tell of it only now.
+        let mut roots: Vec<_> = saved.iter().map(|t| t.root_file.clone()).collect();
+        roots.extend(open.iter().filter(|f| !self.open_trees().any(|t| in_tree(t, f))).cloned());
+        // Each round reaches one level deeper at least.
+        for _ in 0..32 {
+            let left: Vec<_> = crate::engine::unsaved_apart()?.into_iter().filter(|f| open.iter().any(|to| self.belongs(f, to))).collect();
+            if left.is_empty() {
+                return Ok(());
+            }
+            let trees: Vec<_> = roots.iter().filter_map(|r| HierarchyTree::from_root(r).ok()).collect();
+            let files: Vec<_> = left.into_iter().filter(|f| trees.iter().any(|t| names(t, f))).collect();
+            if files.is_empty() {
+                return Ok(());
+            }
+            crate::engine::save_apart(&files)?;
+        }
+        Ok(())
     }
     /// Those among these files, or all. A file that somebody else changed is never written over: only its own
     /// Save asks for that.
@@ -400,10 +786,25 @@ impl KicadBloodPane {
         let failed: Vec<String> = asked.iter().filter_map(|l| l.update(cx, |l, cx| l.save_unasked(cx)).err()).collect();
         if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
     }
+    /// Names for the closing question. A sheet that no schematic open here has, and one of several of the same
+    /// name, is shown with its folder.
+    pub(super) fn told_apart(&self, files: &[PathBuf]) -> Vec<String> {
+        let folders: Vec<&Path> = self.open_trees().filter_map(|t| t.root_file.parent()).collect();
+        files.iter().map(|f| {
+            let name = file_name(f);
+            if name == CANNOT_SAY || !self.foreign(f) && files.iter().filter(|o| file_name(o) == name).count() < 2 {
+                return name;
+            }
+            // From the outermost schematic's folder that has it.
+            let short = folders.iter().filter_map(|dir| f.strip_prefix(dir).ok()).max_by_key(|p| p.components().count());
+            short.unwrap_or(f).display().to_string()
+        }).collect()
+    }
     /// What only this pane has open, with changes.
     fn only_here(&mut self, cx: &App) -> Vec<PathBuf> {
         let mut all: Vec<PathBuf> = self.sheets.values_mut().chain(self.parked_schematics.values_mut())
-            .filter_map(|s| (s.doc.alone() && s.doc.dirty()).then(|| s.doc.path().to_owned())).collect();
+            .filter_map(|s| (s.doc.alone() && s.doc.unsaved_now()).then(|| s.doc.path().to_owned())).collect();
+        all.extend(self.apart_with(&self.schematic_files(), cx));
         all.extend(self.open_libraries().map(|l| l.read(cx)).filter(|l| l.dirty()).map(|l| l.doc.path.clone()));
         all
     }
@@ -419,8 +820,7 @@ impl KicadBloodPane {
         if id == self.id() {
             // The main pane only leaves the screen: it holds the others, and answers for the host.
             let main = self.group.main.entity_id() == id;
-            let lost = if main { vec![] } else { self.only_here(cx) };
-            return self.before_closing(lost, window, cx, move |this, window, cx| {
+            return self.before_closing(move |this, cx| if main { vec![] } else { this.only_here(cx) }, window, cx, move |this, window, cx| {
                 if let Some(viewer) = &this.viewer {
                     viewer.update(cx, |v, _| v.hide());
                 }
@@ -522,18 +922,17 @@ impl KicadBloodPane {
         let pane = cx.new(|cx| {
             let mut pane = Self::preloaded(options, None, window, cx);
             pane.group = group;
+            pane.events = self.events.beside();
             pane
         });
-        let (theme, project) = (self.theme, self.project.read(cx).project().map(|p| p.file.clone()));
+        let (theme, chrome, project) = (self.theme, self.chrome, self.project.read(cx).project().map(|p| p.file.clone()));
         let (mils, grid) = (self.ui.status_bar.use_mils, self.ui.status_bar.grid_style);
-        let small = self.pane_width.get() < 2. * INSPECTOR_WIDTH;
         self.group.put(self.id(), down, Leaf::Editor(pane.clone()), cx);
         pane.update(cx, |pane, cx| {
             pane.set_theme(theme, cx);
+            pane.set_chrome(chrome, cx);
             pane.ui.status_bar.use_mils = mils;
             pane.ui.status_bar.grid_style = grid;
-            // Half a pane has little room for a tree beside the drawing.
-            pane.hierarchy.sidebar_open = !small;
             if let Some(file) = project {
                 pane.project.update(cx, |p, cx| p.load(file, cx));
             }
@@ -639,9 +1038,9 @@ impl KicadBloodPane {
         cx.defer(move |cx| peers.iter().for_each(|p| p.update(cx, |p, cx| p.look_again(cx))));
         cx.notify();
     }
-    /// A drawing sheet (`.kicad_wks`) was saved: invalidate cached worksheet layouts across all
-    /// open and parked sheets in this pane and its peers without disturbing unsaved edits.
-    pub(crate) fn worksheet_saved(&mut self, cx: &mut Context<Self>) {
+    /// The project file or its drawing sheet (`.kicad_wks`) was written: every open and parked
+    /// sheet in this pane and its peers draws again with it, and unsaved edits stay.
+    pub(crate) fn project_written(&mut self, cx: &mut Context<Self>) {
         let done = self.reread_project();
         self.say(done);
         let peers = self.other_panes();
@@ -679,26 +1078,161 @@ impl KicadBloodPane {
             }
         });
     }
-    /// Something was changed or saved in another pane, or by an agent.
-    pub(super) fn look_again(&mut self, cx: &mut Context<Self>) {
-        let (mut errors, mut anew) = (vec![], false);
-        for sheet in self.sheets.values_mut().chain(self.parked_schematics.values_mut()) {
-            sheet.look = true;
-            // Someone else wrote the file: another program, or a view that only writes files.
-            if (sheet.doc.superseded() || sheet.doc.written_elsewhere()) && !sheet.doc.dirty() {
-                let path = sheet.doc.path().to_owned();
-                match Sheet::load(&path, None) {
-                    Ok(read) => {
-                        let camera = sheet.view.camera();
-                        let mut old = std::mem::replace(sheet, Sheet::new(read));
-                        old.doc.withdraw();
-                        sheet.come_back(Some(Left { camera, chosen: Default::default() }));
-                        anew = true;
-                    }
-                    Err(e) => errors.push(e),
-                }
+    /// Remove a specific library entity and its displayed/origin tab(s) (when no other open
+    /// library in this pane uses them).
+    fn close_library_entity(
+        &mut self,
+        target: &Entity<LibraryEditor>,
+        origin_path: &Path,
+        cx: &App,
+    ) {
+        let displayed = target.read(cx).doc.path.clone();
+        self.parked_libraries.retain(|l| l != target);
+        for mode in [EditorMode::Symbol, EditorMode::Footprint] {
+            if self.libraries.get(&mode) != Some(target) {
+                continue;
+            }
+            self.libraries.remove(&mode);
+            if let Some(i) = self
+                .parked_libraries
+                .iter()
+                .rposition(|l| editor_for(&l.read(cx).doc.path) == Ok(mode))
+            {
+                let next = self.parked_libraries.remove(i);
+                self.libraries.insert(mode, next);
             }
         }
+        let drop_displayed = !self.open_libraries().any(|l| {
+            let doc = &l.read(cx).doc;
+            is_file(&doc.path, &displayed) || is_file(doc.origin_path(), &displayed)
+        });
+        let drop_origin = !self.open_libraries().any(|l| {
+            let doc = &l.read(cx).doc;
+            is_file(&doc.path, origin_path) || is_file(doc.origin_path(), origin_path)
+        });
+        self.tabs.all.retain(|t| {
+            if !matches!(t.mode, EditorMode::Symbol | EditorMode::Footprint) {
+                return true;
+            }
+            if drop_displayed && is_file(&t.path, &displayed) {
+                return false;
+            }
+            if drop_origin && is_file(&t.path, origin_path) {
+                return false;
+            }
+            true
+        });
+        for mode in [EditorMode::Symbol, EditorMode::Footprint] {
+            if drop_displayed {
+                self.tabs.forget_mru(mode, &displayed);
+            }
+            if drop_origin {
+                self.tabs.forget_mru(mode, origin_path);
+            }
+        }
+        if self.tabs.all.is_empty() {
+            self.tabs.at = 0;
+        } else {
+            self.tabs.at = self.tabs.at.min(self.tabs.all.len() - 1);
+        }
+        self.follow_tab();
+    }
+
+    /// A deferred footprint rename was committed on disk (`from` -> `to`): update local tab paths
+    /// and notify peer panes (reloading clean peers to `to`, keeping dirty peers with a notice).
+    pub(super) fn library_renamed(
+        &mut self,
+        from: PathBuf,
+        to: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        for t in &mut self.tabs.all {
+            if matches!(t.mode, EditorMode::Symbol | EditorMode::Footprint)
+                && is_file(&t.path, &from)
+            {
+                t.path = to.clone();
+            }
+        }
+        self.tabs.rename_mru(EditorMode::Symbol, &from, &to);
+        self.tabs.rename_mru(EditorMode::Footprint, &from, &to);
+        let peers = self.other_panes();
+        cx.defer(move |cx| {
+            for peer in peers {
+                let (from, to) = (from.clone(), to.clone());
+                peer.update(cx, |p, cx| {
+                    let matching: Vec<Entity<LibraryEditor>> = p
+                        .open_libraries()
+                        .filter(|l| {
+                            let doc = &l.read(cx).doc;
+                            is_file(&doc.path, &from)
+                                || is_file(doc.origin_path(), &from)
+                                || is_file(&doc.path, &to)
+                        })
+                        .cloned()
+                        .collect();
+                    for lib in matching {
+                        let was_clean = !lib.read(cx).dirty() && !lib.read(cx).busy();
+                        lib.update(cx, |l, cx| l.reload_from_peer_rename(&to, cx));
+                        if was_clean {
+                            for t in &mut p.tabs.all {
+                                if matches!(t.mode, EditorMode::Symbol | EditorMode::Footprint)
+                                    && is_file(&t.path, &from)
+                                {
+                                    t.path = to.clone();
+                                }
+                            }
+                            p.tabs.rename_mru(EditorMode::Symbol, &from, &to);
+                            p.tabs.rename_mru(EditorMode::Footprint, &from, &to);
+                        }
+                    }
+                    p.title(cx);
+                    cx.notify();
+                });
+            }
+        });
+    }
+
+    /// A footprint file was deleted from disk (`pcbnew.ModuleEditor.deleteFootprint`): close ONLY
+    /// the emitting library editor and its tab in this pane, and sync peer panes (closing clean
+    /// peers, keeping dirty/busy peers open with a non-destructive notice).
+    pub(super) fn library_deleted(
+        &mut self,
+        emitter: Entity<LibraryEditor>,
+        origin_path: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_library_entity(&emitter, &origin_path, cx);
+        let peers = self.other_panes();
+        cx.defer(move |cx| {
+            for peer in peers {
+                let origin_path = origin_path.clone();
+                peer.update(cx, |p, cx| {
+                    let matching: Vec<Entity<LibraryEditor>> = p
+                        .open_libraries()
+                        .filter(|l| {
+                            let doc = &l.read(cx).doc;
+                            is_file(&doc.path, &origin_path)
+                                || is_file(doc.origin_path(), &origin_path)
+                        })
+                        .cloned()
+                        .collect();
+                    for lib in matching {
+                        if !lib.read(cx).dirty() && !lib.read(cx).busy() {
+                            p.close_library_entity(&lib, &origin_path, cx);
+                        } else {
+                            lib.update(cx, |l, cx| l.note_deleted_in_peer(cx));
+                        }
+                    }
+                    p.title(cx);
+                    cx.notify();
+                });
+            }
+        });
+    }
+    /// Something was changed or saved in another pane, or by an agent.
+    pub(super) fn look_again(&mut self, cx: &mut Context<Self>) {
+        // `watch_files` reads a file that someone else wrote, once no tool holds on to it.
+        self.sheets.values_mut().chain(self.parked_schematics.values_mut()).for_each(|s| s.look = true);
         // Saved under another name in another pane.
         let parked = std::mem::take(&mut self.parked_schematics);
         self.parked_schematics = parked.into_values().map(|s| (s.doc.path().to_owned(), s)).collect();
@@ -707,10 +1241,7 @@ impl KicadBloodPane {
             let read = self.reread_tree();
             self.say(read);
         }
-        if !errors.is_empty() {
-            self.message = Some(errors.join("; "));
-        }
-        self.stale_3d |= anew || self.mode() == EditorMode::Viewer3D && self.sheets.get_mut(&EditorMode::Pcb).is_some_and(|s| s.doc.behind().unwrap_or(false));
+        self.stale_3d |= self.mode() == EditorMode::Viewer3D && self.sheets.get_mut(&EditorMode::Pcb).is_some_and(|s| s.doc.behind().unwrap_or(false));
         self.title(cx);
         self.sync();
         self.update_3d(cx);
@@ -796,6 +1327,7 @@ impl KicadBloodPane {
         self.follow_library_tab(cx);
         self.tell_others(cx);
         self.show_probe(cx);
+        self.tell_events(cx);
     }
 
     pub(super) fn tab_row(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -804,9 +1336,10 @@ impl KicadBloodPane {
         let split = self.group.is_split();
         let ready = self.now().is_some();
         let shown = ready || self.library_here(cx).is_some();
-        let tree = self.hierarchy.tree.as_ref();
         let tabs: Vec<_> = self.tabs.all.iter().enumerate().map(|(i, tab)| {
-            let node = tab.instance.as_ref().and_then(|p| tree?.find_by_path(p));
+            // Tabs can be of several schematics.
+            let place = tab.instance.as_ref().and_then(|p| self.hierarchy.trees().find_map(|t| Some((t, t.find_by_path(p).filter(|n| n.file == tab.path)?))));
+            let (tree, node) = place.unzip();
             let file = tab.path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
             // A sheet goes by its name, and one that is used in several places also by the sheet above.
             let name = match (node, tree) {
@@ -853,7 +1386,7 @@ impl KicadBloodPane {
                         .border_r_1()
                         .border_color(theme.line())
                         .text_color(tint)
-                        .when(on, |d| d.bg(theme.canvas_bg()))
+                        .when(on, |d| d.bg(theme.bg()))
                         .hover(|d| d.bg(theme.hover()))
                         .tooltip(ui::icons::tooltip(path.display().to_string(), "", &theme))
                         .child(icon(image).size(px(13.)).text_color(tint))
@@ -988,6 +1521,546 @@ mod tests {
         });
     }
 
+    /// The last tab is closed, and the project's files are listed. Its schematic and its board still open from there.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires isolated X display and Blood runtime"]
+    fn an_editor_opens_the_listed_project_when_every_tab_is_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let small = "(effects (font (size 1.27 1.27)))";
+        let sheet = format!(r#"(sheet (at 50 50) (size 20 20) (exclude_from_sim no) (in_bom yes) (on_board yes) (dnp no) (stroke (width 0) (type solid)) (fill (color 0 0 0 0)) (uuid "50000000-0000-4000-8000-000000000002")
+            (property "Sheetname" "child" (at 50 49 0) {small}) (property "Sheetfile" "child.kicad_sch" (at 50 71 0) {small}) (instances (project "root" (path "/50000000-0000-4000-8000-000000000001" (page "2")))))"#);
+        for (id, name, body) in [(1, "root", sheet.as_str()), (3, "child", "")] {
+            let text = format!(r#"(kicad_sch (version 20260306) (generator "eeschema") (generator_version "10.0") (uuid "50000000-0000-4000-8000-{id:012}") (paper "A4") (lib_symbols) {body} (embedded_fonts no))"#);
+            std::fs::write(dir.join(name).with_extension("kicad_sch"), text).unwrap();
+        }
+        let board = Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/multiboard_sample/carrier/carrier.kicad_pcb");
+        std::fs::copy(board, dir.join("root.kicad_pcb")).unwrap();
+        std::fs::write(dir.join("root.kicad_pro"), "{}").unwrap();
+        let done = std::rc::Rc::new(std::cell::Cell::new(false));
+        let ended = done.clone();
+        Application::new().with_assets(crate::ui::icons::Assets).run(move |cx| {
+            let options = Options { started: Instant::now(), path: Some(dir.join("root.kicad_sch")), socket: None, timings: false };
+            let window = cx.open_window(WindowOptions::default(), |window, cx| cx.new(|cx| KicadBloodPane::new(options, window, cx))).unwrap();
+            cx.spawn(async move |cx| {
+                macro_rules! until {
+                    ($what:expr, $is:expr) => {{
+                        let mut seen = false;
+                        for _ in 0..200 {
+                            cx.background_executor().timer(Duration::from_millis(50)).await;
+                            seen = window.update(cx, |p, _, cx| { let is: fn(&KicadBloodPane, &App) -> bool = $is; is(p, cx) }).unwrap();
+                            if seen {
+                                break;
+                            }
+                        }
+                        assert!(seen, "{}", $what);
+                    }};
+                }
+                macro_rules! close_all {
+                    () => {{
+                        until!("the project is listed", |p, cx| p.loading.is_none() && !p.tabs.all.is_empty() && p.project.read(cx).project().is_some());
+                        window.update(cx, |p, window, cx| {
+                            while !p.tabs.all.is_empty() {
+                                p.drop_tab(p.tabs.all.len() - 1, window, cx);
+                            }
+                            assert!(p.mode() == EditorMode::Project && p.sheets.is_empty());
+                        }).unwrap();
+                    }};
+                }
+                for (mode, name) in [(EditorMode::Schematic, "root.kicad_sch"), (EditorMode::Pcb, "root.kicad_pcb")] {
+                    close_all!();
+                    window.update(cx, |p, _, cx| p.enter(mode, cx)).unwrap();
+                    until!("the page's own button opens it", |p, _| p.sheets.contains_key(&p.mode()));
+                    window.update(cx, |p, _, _| assert_eq!(p.sheets[&mode].doc.path(), dir.join(name))).unwrap();
+                }
+                for (kind, name) in [(2, "root.kicad_sch"), (2, "child.kicad_sch"), (1, "root.kicad_pcb")] {
+                    close_all!();
+                    let client = window.update(cx, |p, _, _| p.client()).unwrap();
+                    let params = json!({"kind": kind, "document": dir.join(name), "item": "", "focus": false});
+                    let answer = cx.background_executor().spawn(async move {
+                        client.call_with(IpcCommand::Raw { cmd: "frame.show".into(), params }, Default::default(), Duration::from_secs(20))
+                    }).await.unwrap();
+                    assert_eq!(answer["status"], 0, "{name}: {answer}");
+                    window.update(cx, |p, _, _| {
+                        let mode = if kind == 1 { EditorMode::Pcb } else { EditorMode::Schematic };
+                        assert_eq!((p.mode(), p.sheets[&mode].doc.path()), (mode, dir.join(name).as_path()), "{answer}");
+                    }).unwrap();
+                }
+                ended.set(true);
+                cx.update(|cx| cx.quit()).unwrap();
+            }).detach();
+        });
+        assert!(done.get(), "the check did not finish");
+    }
+
+    /// Root and Mid are saved. Leaf, two sheets below Mid, is open elsewhere, A is parked here; all four are changed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires isolated X display and Blood runtime"]
+    fn a_save_writes_only_the_sheets_it_was_asked_for() {
+        use crate::engine::agents::{self, field};
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let at = |name: &str| dir.join(name).with_extension("kicad_sch");
+        let u = |n: u32| format!("50000000-0000-4000-8000-{n:012}");
+        let small = "(effects (font (size 1.27 1.27)))";
+        let label = move |id: u32, text: &str| format!(r#"(label "{text}" (at 50 50 0) (effects (font (size 1.27 1.27)) (justify left bottom)) (uuid "{}"))"#, u(id));
+        let sheet = move |id: u32, name: &str, path: &str| format!(r#"(sheet (at {id} 50) (size 1 1) (exclude_from_sim no) (in_bom yes) (on_board yes) (dnp no) (stroke (width 0) (type solid)) (fill (color 0 0 0 0)) (uuid "{}")
+            (property "Sheetname" "{name}" (at 50 49 0) {small}) (property "Sheetfile" "{name}.kicad_sch" (at 50 71 0) {small}) (instances (project "root" (path "{path}" (page "{id}")))))"#, u(id));
+        let top = format!("/{}", u(1));
+        for (id, name, body) in [
+            (1, "root", format!("{} {}", sheet(2, "mid", &top), sheet(3, "a", &top))),
+            (12, "mid", format!("{} {} {}", label(20, "GONE"), sheet(4, "gone/../via", &format!("{top}/{}", u(2))), format!("{} {}", sheet(5, "under_mid", &format!("{top}/{}", u(2))), sheet(7, "bridge", &format!("{top}/{}", u(2)))))),
+            (13, "a", sheet(6, "under_a", &format!("{top}/{}", u(3)))),
+            // Only on disk, and named through a folder that is not there.
+            // The sheet on it has two file names, of which older engines take the last.
+            (17, "via", sheet(9, "leaf", &format!("{top}/{}/{}", u(2), u(4))).replacen("(property \"Sheetfile\"", &format!(r#"(property "Sheetfile" "other.kicad_sch" (at 50 71 0) {small}) (property "Sheet file""#), 1)),
+            (14, "leaf", String::new()),
+        ] {
+            std::fs::write(at(name), format!(r#"(kicad_sch (version 20260306) (generator "eeschema") (generator_version "10.0") (uuid "{}") (paper "A4") (lib_symbols) {body} (embedded_fonts no))"#, u(id))).unwrap();
+        }
+        // Between Mid and a sheet that has no file yet.
+        let bridge = |inside: &str| format!(r#"(kicad_sch (version 20260306) (generator "eeschema") (generator_version "10.0") (uuid "{}") (paper "A4") (lib_symbols) {inside} (embedded_fonts no))"#, u(15));
+        let below = format!("{top}/{}/{}", u(2), u(7));
+        std::fs::write(at("bridge"), bridge(&format!("{} {}", label(21, "GONE"), sheet(8, "unborn", &below)))).unwrap();
+        let emptied = bridge("");
+        std::fs::write(dir.join("root.kicad_pro"), "{}").unwrap();
+        let done = std::rc::Rc::new(std::cell::Cell::new(false));
+        let ended = done.clone();
+        Application::new().with_assets(crate::ui::icons::Assets).run(move |cx| {
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let options = Options { started: Instant::now(), path: Some(dir.join("root.kicad_sch")), socket: None, timings: false };
+                let host = cx.new(|cx| KicadBloodPane::new(options, window, cx));
+                let pane = host.clone();
+                cx.spawn(async move |cx| {
+                    for _ in 0..200 {
+                        cx.background_executor().timer(Duration::from_millis(50)).await;
+                        if pane.update(cx, |p, _| p.sheets.contains_key(&EditorMode::Schematic) && p.hierarchy.tree.is_some()).unwrap() {
+                            break;
+                        }
+                    }
+                    pane.update(cx, |p, cx| {
+                        let at = |name: &str| dir.join(name).with_extension("kicad_sch");
+                        let add = |doc: &mut Document, id: u32| doc.rewrite("Label", &[crate::editors::sexpr::parse(&label(id, "NEW")).unwrap()]).unwrap();
+                        add(&mut p.sheet().unwrap().doc, 30);
+                        let mut a = Document::open_shared(&at("a")).unwrap();
+                        add(&mut a, 31);
+                        p.parked_schematics.insert(at("a"), Sheet::new(Sheet::read(a, None).unwrap()));
+                        let mut leaf = Document::open_shared(&at("leaf")).unwrap();
+                        add(&mut leaf, 32);
+                        p.hierarchy.new_files = vec![at("under_mid"), at("under_a")];
+
+                        let delete = |file: &str, id: u32| {
+                            let document = [vec![8, 1], field(3, &field(2, file.as_bytes()))].concat();
+                            let body = [field(1, &field(1, &document)), field(2, &field(1, u(id).as_bytes()))].concat();
+                            let command = [field(1, b"type.googleapis.com/kiapi.common.commands.DeleteItems"), field(2, &body)].concat();
+                            let request = [field(1, &field(2, b"agent:test")), field(2, &command)].concat();
+                            agents::answer(&request, Duration::from_secs(5)).unwrap();
+                        };
+                        delete("mid.kicad_sch", 20);
+                        assert_eq!(crate::engine::unsaved_apart().unwrap(), [at("mid")]);
+
+                        let disk = || ["root", "mid", "a", "leaf", "under_mid", "under_a"].map(|f| std::fs::read(at(f)).ok());
+                        let was = disk();
+                        let same = |now: &[Option<Vec<u8>>; 6]| std::array::from_fn::<_, 6, _>(|i| now[i] == was[i]);
+                        let asked = [at("root"), at("mid")];
+                        if agents::saves_one_sheet().unwrap() {
+                            p.save_these(&asked, cx).unwrap();
+                            assert_eq!(same(&disk()), [false, false, true, true, false, true]);
+                            assert!(leaf.unsaved_now());
+                        } else {
+                            let why = p.save_these(&asked, cx).unwrap_err();
+                            assert!(why.contains("would also save leaf.kicad_sch.") && !why.contains("mid"), "{why}");
+                            assert_eq!(same(&disk()), [true; 6], "nothing was written");
+                            // Asked about that one too.
+                            p.save_these(&[at("root"), at("mid"), at("leaf")], cx).unwrap();
+                            assert_eq!(same(&disk()), [false, false, true, false, false, true]);
+                        }
+                        assert_eq!(p.unsaved_sheets(), [at("a")]);
+
+                        // A sheet below Bridge that has no file, only the engine's changed copy. Bridge itself is saved.
+                        delete("bridge.kicad_sch", 21);
+                        crate::engine::save_apart(&[at("bridge")]).unwrap();
+                        std::fs::write(at("unborn"), format!(r#"(kicad_sch (version 20260306) (generator "eeschema") (generator_version "10.0") (uuid "{}") (paper "A4") (lib_symbols) {} (embedded_fonts no))"#, u(16), label(22, "GONE"))).unwrap();
+                        delete("unborn.kicad_sch", 22);
+                        std::fs::remove_file(at("unborn")).unwrap();
+                        let mut save_mid = |p: &mut KicadBloodPane, part| {
+                            delete("mid.kicad_sch", part);
+                            let mut apart = crate::engine::unsaved_apart().unwrap();
+                            apart.sort();
+                            assert_eq!(apart, [at("mid"), at("unborn")]);
+                            if part == 4 {
+                                // Another program takes the sheet out of Bridge's file, not out of the open copy.
+                                std::fs::write(at("bridge"), &emptied).unwrap();
+                            }
+                            let was = std::fs::read(at("mid")).unwrap();
+                            let saved = p.save_these(&[at("mid")], cx);
+                            if agents::saves_one_sheet().unwrap() {
+                                saved.unwrap();
+                                assert_ne!(std::fs::read(at("mid")).unwrap(), was);
+                            } else {
+                                let why = saved.unwrap_err();
+                                assert!(why.contains("would also save unborn.kicad_sch."), "{why}");
+                                assert_eq!(std::fs::read(at("mid")).unwrap(), was);
+                            }
+                            assert!(!at("unborn").exists());
+                        };
+                        save_mid(p, 5);
+                        let _bridge = Document::open_shared(&at("bridge")).unwrap();
+                        save_mid(p, 4);
+                        assert_eq!(std::fs::read_to_string(at("bridge")).unwrap(), emptied);
+                    }).unwrap();
+                    ended.set(true);
+                    cx.update(|cx| cx.quit()).unwrap();
+                }).detach();
+                host
+            }).unwrap();
+        });
+        assert!(done.get(), "the check did not finish");
+    }
+
+    /// Project Q in a folder of project P, each in a pane of its own, with a sheet of the same name in both and one
+    /// that they share. Agents change sheets that nobody has open.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires isolated X display and Blood runtime"]
+    fn two_projects_keep_to_their_own_sheets() {
+        use crate::engine::agents::{self, field};
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let u = |n: u32| format!("50000000-0000-4000-8000-{n:012}");
+        let small = "(effects (font (size 1.27 1.27)))";
+        let sheet = |id: u32, file: &str, root: u32| format!(r#"(sheet (at {id} 50) (size 1 1) (exclude_from_sim no) (in_bom yes) (on_board yes) (dnp no) (stroke (width 0) (type solid)) (fill (color 0 0 0 0)) (uuid "{}")
+            (property "Sheetname" "s{id}" (at 50 49 0) {small}) (property "Sheetfile" "{file}" (at 50 71 0) {small}) (instances (project "x" (path "/{}" (page "{id}")))))"#, u(id), u(root));
+        // Ten labels in each, for an agent to delete one at a time.
+        let labels = |first: u32| (first..first + 10).map(|id| format!(r#"(label "L{id}" (at 50 {id} 0) (effects (font (size 1.27 1.27)) (justify left bottom)) (uuid "{}"))"#, u(id))).collect::<Vec<_>>().join(" ");
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        for (id, name, body) in [
+            (1, "p.kicad_sch", format!("{} {}", sheet(11, "mid.kicad_sch", 1), sheet(12, "shared.kicad_sch", 1))),
+            (2, "mid.kicad_sch", labels(20)),
+            (3, "shared.kicad_sch", labels(40)),
+            (4, "sub/q.kicad_sch", format!("{} {}", sheet(13, "mid.kicad_sch", 4), sheet(14, "../shared.kicad_sch", 4))),
+            (5, "sub/mid.kicad_sch", labels(60)),
+        ] {
+            std::fs::write(dir.join(name), format!(r#"(kicad_sch (version 20260306) (generator "eeschema") (generator_version "10.0") (uuid "{}") (paper "A4") (lib_symbols) {body} (embedded_fonts no))"#, u(id))).unwrap();
+        }
+        for name in ["p.kicad_pro", "sub/q.kicad_pro"] {
+            std::fs::write(dir.join(name), "{}").unwrap();
+        }
+        let done = std::rc::Rc::new(std::cell::Cell::new(false));
+        let ended = done.clone();
+        Application::new().with_assets(crate::ui::icons::Assets).run(move |cx| {
+            let mut open = |name: &str| {
+                let path = Some(dir.join(name));
+                let mut pane = None;
+                let window = cx.open_window(WindowOptions::default(), |window, cx| {
+                    let options = Options { started: Instant::now(), path, socket: None, timings: false };
+                    pane = Some(cx.new(|cx| KicadBloodPane::new(options, window, cx)));
+                    cx.new(|_| EmptyView)
+                }).unwrap();
+                (window, pane.unwrap())
+            };
+            let ((_, p), (q_window, q)) = (open("p.kicad_sch"), open("sub/q.kicad_sch"));
+            cx.spawn(async move |cx| {
+                for pane in [&p, &q] {
+                    for _ in 0..200 {
+                        cx.background_executor().timer(Duration::from_millis(50)).await;
+                        if pane.update(cx, |p, _| p.sheets.contains_key(&EditorMode::Schematic) && p.hierarchy.tree.is_some()).unwrap() {
+                            break;
+                        }
+                    }
+                }
+                let files = ["mid.kicad_sch", "shared.kicad_sch", "sub/mid.kicad_sch"].map(|f| dir.join(f));
+                let [p_mid, shared, q_mid] = files.clone();
+                let disk = || files.clone().map(|f| std::fs::read_to_string(f).unwrap());
+                let delete = |root: &str, file: &str, id: u32| {
+                    let (folder, project) = root.rsplit_once('/').unwrap_or(("", root));
+                    let project = [field(1, project.trim_end_matches(".kicad_sch").as_bytes()), field(2, dir.join(folder).to_str().unwrap().as_bytes())].concat();
+                    let document = [vec![8, 1], field(3, &field(2, file.as_bytes())), field(5, &project)].concat();
+                    let body = [field(1, &field(1, &document)), field(2, &field(1, u(id).as_bytes()))].concat();
+                    let command = [field(1, b"type.googleapis.com/kiapi.common.commands.DeleteItems"), field(2, &body)].concat();
+                    let request = [field(1, &field(2, b"agent:test")), field(2, &command)].concat();
+                    let agents::Answer::Reply(r) = agents::answer(&request, Duration::from_secs(5)).unwrap() else { panic!("{file} waits") };
+                    assert!(agents::part(&r, 2).unwrap().starts_with(&[8, 1]), "{file}: {}", String::from_utf8_lossy(&r));
+                };
+                let apart = || {
+                    let mut all = crate::engine::unsaved_apart().unwrap();
+                    all.sort();
+                    all
+                };
+                let of = |pane: &Entity<KicadBloodPane>, cx: &mut gpui::AsyncApp| {
+                    let mut all = pane.update(cx, |p, cx| p.unsaved(cx)).unwrap();
+                    all.sort();
+                    all
+                };
+                let idle = |pane: &Entity<KicadBloodPane>, cx: &mut gpui::AsyncApp| pane.update(cx, |p, cx| p.prepare_idle_release(cx)).unwrap();
+                assert!(idle(&p, cx) && idle(&q, cx), "nothing is changed");
+
+                delete("p.kicad_sch", "mid.kicad_sch", 20);
+                delete("sub/q.kicad_sch", "mid.kicad_sch", 60);
+                delete("sub/q.kicad_sch", "../shared.kicad_sch", 40);
+                assert_eq!(apart(), files, "three sheets, each by its own path");
+                // Q's sheets are in P's folder, so P tells of them too. It is not asked the other way round.
+                assert_eq!((of(&p, cx), of(&q, cx)), (files.to_vec(), vec![shared.clone(), q_mid.clone()]));
+                assert!(!idle(&p, cx) && !idle(&q, cx), "released with unsaved changes");
+                // The question names them so that they can be told apart.
+                let named = |pane: &Entity<KicadBloodPane>, cx: &mut gpui::AsyncApp| pane.update(cx, |p, _| p.told_apart(&files)).unwrap();
+                assert_eq!(named(&p, cx), ["mid.kicad_sch", "shared.kicad_sch", "sub/mid.kicad_sch"]);
+                assert_eq!(q.update(cx, |q, _| q.told_apart(&files[1..])).unwrap(), ["shared.kicad_sch", "mid.kicad_sch"]);
+                assert_eq!(p.update(cx, |p, _| p.told_apart(&files[2..])).unwrap(), ["sub/mid.kicad_sch"], "not P's own");
+
+                // Ctrl+S in P leaves Q's own sheet alone.
+                let was = disk();
+                p.update(cx, |p, _| p.save()).unwrap().unwrap();
+                let now = disk();
+                assert_eq!([0, 1, 2].map(|i| now[i] != was[i]), [true, true, false]);
+                assert_eq!(apart(), [q_mid.clone()]);
+
+                // Discard in Q takes back only what it was asked for.
+                delete("p.kicad_sch", "mid.kicad_sch", 21);
+                delete("p.kicad_sch", "shared.kicad_sch", 41);
+                q.update(cx, |q, _| q.drop_apart(&[q_mid.clone(), p_mid.clone()])).unwrap();
+                assert_eq!(apart(), [p_mid.clone(), shared.clone()]);
+                assert_eq!(disk(), now, "nothing was written");
+
+                // Ctrl+S in Q writes the shared sheet with the change made through P, not P's own.
+                q.update(cx, |q, _| q.save()).unwrap().unwrap();
+                let now = disk();
+                assert!(!now[1].contains(&u(41)) && now[0].contains(&u(21)) && now[2].contains(&u(60)));
+                assert_eq!(apart(), [p_mid.clone()]);
+
+                // Q has nothing unsaved and goes. P's change stays, and so does what is changed in the shared sheet later.
+                assert!(idle(&q, cx) && !idle(&p, cx));
+                q_window.update(cx, |_, window, _| window.remove_window()).unwrap();
+                let gone = q.downgrade();
+                drop(q);
+                cx.background_executor().timer(Duration::from_millis(500)).await;
+                assert!(gone.upgrade().is_none(), "Q is still held");
+                assert_eq!(apart(), [p_mid.clone()], "P's change went with Q");
+                delete("p.kicad_sch", "shared.kicad_sch", 42);
+                p.update(cx, |p, _| p.save()).unwrap().unwrap();
+                let now = disk();
+                assert!(!now[0].contains(&u(21)) && !now[1].contains(&u(42)) && now[2].contains(&u(60)));
+                assert!(apart().is_empty() && idle(&p, cx));
+                ended.set(true);
+                cx.update(|cx| cx.quit()).unwrap();
+            }).detach();
+        });
+        assert!(done.get(), "the check did not finish");
+    }
+
+    /// Two unrelated schematics as tabs of one pane. Each has a change of the person, one of an agent in a sheet
+    /// nobody has open, and a new sheet without a file.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires isolated X display and Blood runtime"]
+    fn save_writes_the_schematic_on_screen() {
+        use crate::engine::agents::{self, field};
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let u = |n: u32| format!("50000000-0000-4000-8000-{n:012}");
+        let small = "(effects (font (size 1.27 1.27)))";
+        let sheet = move |id: u32, file: &str, root: u32| format!(r#"(sheet (at {id} 50) (size 1 1) (exclude_from_sim no) (in_bom yes) (on_board yes) (dnp no) (stroke (width 0) (type solid)) (fill (color 0 0 0 0)) (uuid "{}")
+            (property "Sheetname" "s{id}" (at 50 49 0) {small}) (property "Sheetfile" "{file}" (at 50 71 0) {small}) (instances (project "x" (path "/{}" (page "{id}")))))"#, u(id), u(root));
+        let label = move |id: u32| format!(r#"(label "L{id}" (at 50 {id} 0) (effects (font (size 1.27 1.27)) (justify left bottom)) (uuid "{}"))"#, u(id));
+        for (n, project) in [(1, "one"), (2, "two")] {
+            std::fs::create_dir(dir.join(project)).unwrap();
+            for (id, name, body) in [
+                (n, "top.kicad_sch", format!("{} {}", sheet(10 + n, "sub.kicad_sch", n), sheet(20 + n, "new.kicad_sch", n))),
+                (30 + n, "sub.kicad_sch", format!("{} {}", label(40 + n), label(50 + n))),
+            ] {
+                std::fs::write(dir.join(project).join(name), format!(r#"(kicad_sch (version 20260306) (generator "eeschema") (generator_version "10.0") (uuid "{}") (paper "A4") (lib_symbols) {body} (embedded_fonts no))"#, u(id))).unwrap();
+            }
+            std::fs::write(dir.join(project).join("top.kicad_pro"), "{}").unwrap();
+        }
+        let done = std::rc::Rc::new(std::cell::Cell::new(false));
+        let ended = done.clone();
+        Application::new().with_assets(crate::ui::icons::Assets).run(move |cx| {
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let options = Options { started: Instant::now(), path: Some(dir.join("one/top.kicad_sch")), socket: None, timings: false };
+                let host = cx.new(|cx| KicadBloodPane::new(options, window, cx));
+                let pane = host.clone();
+                cx.spawn(async move |cx| {
+                    for _ in 0..200 {
+                        cx.background_executor().timer(Duration::from_millis(50)).await;
+                        if pane.update(cx, |p, _| p.sheets.contains_key(&EditorMode::Schematic) && p.hierarchy.tree.is_some()).unwrap() {
+                            break;
+                        }
+                    }
+                    pane.update(cx, |p, cx| {
+                        let add = |p: &mut KicadBloodPane, id: u32| p.sheet().unwrap().doc.rewrite("Label", &[crate::editors::sexpr::parse(&label(id)).unwrap()]).unwrap();
+                        let delete = |project: &str, id: u32| {
+                            let document = [vec![8, 1], if id < 40 { vec![] } else { field(3, &field(2, b"sub.kicad_sch")) }, field(5, &[field(1, b"top"), field(2, dir.join(project).to_str().unwrap().as_bytes())].concat())].concat();
+                            let body = [field(1, &field(1, &document)), field(2, &field(1, u(id).as_bytes()))].concat();
+                            let command = [field(1, b"type.googleapis.com/kiapi.common.commands.DeleteItems"), field(2, &body)].concat();
+                            let request = [field(1, &field(2, b"agent:test")), field(2, &command)].concat();
+                            agents::answer(&request, Duration::from_secs(5)).unwrap();
+                        };
+                        let show = |p: &mut KicadBloodPane, cx: &App, file: &str| {
+                            p.activate_schematic_sync(&dir.join(file).with_extension("kicad_sch"), None).unwrap();
+                            p.sync();
+                            let mark = p.ui.toolbar.dirty;
+                            p.title(cx);
+                            assert_eq!(p.ui.toolbar.dirty, mark);
+                            mark
+                        };
+                        // Only an agent's change in a sheet nobody has open is marked, and only with its schematic.
+                        assert!(!show(p, cx, "one/top"));
+                        delete("one", 41);
+                        assert_eq!([show(p, cx, "one/top"), show(p, cx, "two/top"), show(p, cx, "one/top")], [true, false, true]);
+                        // Opened and given up, it is not marked any more.
+                        assert_eq!([show(p, cx, "one/sub"), show(p, cx, "one/top")], [true; 2]);
+                        drop(p.parked_schematics.remove(&dir.join("one/sub.kicad_sch")).unwrap());
+                        assert!(!show(p, cx, "one/top"));
+                        delete("one", 51);
+                        assert!(show(p, cx, "one/top"));
+                        add(p, 60);
+                        assert!(!show(p, cx, "two/top"));
+                        add(p, 61);
+                        delete("two", 42);
+                        p.hierarchy.new_files = vec![dir.join("one/new.kicad_sch"), dir.join("two/new.kicad_sch")];
+                        assert_eq!((p.open_trees().count(), p.parked_schematics.len()), (2, 1));
+                        p.title(cx);
+                        assert!(p.ui.toolbar.dirty);
+
+                        let disk = || ["one/top", "one/sub", "one/new", "two/top", "two/sub", "two/new"].map(|f| std::fs::read(dir.join(f).with_extension("kicad_sch")).ok());
+                        let was = disk();
+                        let written = |now: &[Option<Vec<u8>>; 6]| std::array::from_fn::<_, 6, _>(|i| now[i] != was[i]);
+                        p.save().unwrap();
+                        assert_eq!(written(&disk()), [false, false, false, true, true, true]);
+                        assert_eq!(p.unsaved_sheets(), [dir.join("one/top.kicad_sch")]);
+                        assert_eq!(crate::engine::unsaved_apart().unwrap(), [dir.join("one/sub.kicad_sch")]);
+                        // The mark is about what Save writes; the frame, which can be closed, has all.
+                        assert!(!show(p, cx, "two/top") && p.dirty(EditorMode::Schematic));
+                        assert!(show(p, cx, "one/top"));
+                        // Everything, as Save All and closing do.
+                        p.activate_schematic_sync(&dir.join("two/top.kicad_sch"), None).unwrap();
+                        p.save_here(cx).unwrap();
+                        assert_eq!(written(&disk()), [true; 6]);
+                        assert!(p.unsaved(cx).is_empty());
+                        assert_eq!([show(p, cx, "one/top"), show(p, cx, "two/top")], [false; 2]);
+
+                        // A sheet that its schematic does not name any more is saved only while it is shown.
+                        show(p, cx, "one/sub");
+                        add(p, 62);
+                        show(p, cx, "one/top");
+                        delete("one", 11);
+                        p.save().unwrap();
+                        assert!(!on_screen(&p.hierarchy, &dir.join("one/sub.kicad_sch")));
+                        assert_eq!(p.unsaved_sheets(), [dir.join("one/sub.kicad_sch")]);
+                        assert!(!show(p, cx, "two/top"));
+                        p.save().unwrap();
+                        assert_eq!(p.unsaved_sheets(), [dir.join("one/sub.kicad_sch")]);
+                        assert!(show(p, cx, "one/sub"));
+                        p.save().unwrap();
+                        assert!(p.unsaved_sheets().is_empty());
+
+                        // Nor when an agent takes it out of a schematic that is not the sheet shown.
+                        let two = |file: &str| dir.join("two").join(file);
+                        assert!(!show(p, cx, "two/sub"));
+                        add(p, 63);
+                        assert!(show(p, cx, "two/new"));
+                        delete("two", 12);
+                        p.save().unwrap();
+                        assert_eq!(p.unsaved_sheets(), [two("sub.kicad_sch")]);
+                        assert!(!std::fs::read_to_string(two("top.kicad_sch")).unwrap().contains(&u(12)));
+
+                        // Ctrl+S is back before the disk is. What is done until then stays unsaved.
+                        show(p, cx, "two/top");
+                        add(p, 64);
+                        p.save_behind(cx).unwrap();
+                        add(p, 65);
+                        assert!(p.is_saving() && p.sheet().unwrap().doc.dirty());
+                    }).unwrap();
+                    let ended_by_itself = async |cx: &mut gpui::AsyncApp| for _ in 0..200 {
+                        cx.background_executor().timer(Duration::from_millis(20)).await;
+                        if pane.update(cx, |p, _| !p.is_saving()).unwrap() {
+                            return;
+                        }
+                    };
+                    ended_by_itself(cx).await;
+                    let top = || std::fs::read_to_string(dir.join("two/top.kicad_sch")).unwrap();
+                    assert!(top().contains(&u(64)) && !top().contains(&u(65)));
+                    pane.update(cx, |p, cx| {
+                        assert!(!p.is_saving() && p.sheet().unwrap().doc.dirty());
+                        // Pressed again meanwhile, that one follows.
+                        p.save_behind(cx).unwrap();
+                        p.sheet().unwrap().doc.rewrite("Label", &[crate::editors::sexpr::parse(&label(66)).unwrap()]).unwrap();
+                        p.save_behind(cx).unwrap();
+                    }).unwrap();
+                    ended_by_itself(cx).await;
+                    pane.update(cx, |p, cx| {
+                        assert!(top().contains(&u(65)) && top().contains(&u(66)) && !p.sheet().unwrap().doc.dirty());
+                        // Who asks what is unsaved, to close it, waits for it.
+                        p.sheet().unwrap().doc.rewrite("Label", &[crate::editors::sexpr::parse(&label(67)).unwrap()]).unwrap();
+                        p.save_behind(cx).unwrap();
+                        assert_eq!(p.unsaved(cx), [dir.join("two/sub.kicad_sch")]);
+                        assert!(top().contains(&u(67)) && p.message.is_none(), "{:?}", p.message);
+                    }).unwrap();
+
+                    // Asked for once more in one schematic, and gone to another with changes before the first is
+                    // written: that one is not saved, also when what was asked for is to take a change back.
+                    let one = || std::fs::read_to_string(dir.join("one/top.kicad_sch")).unwrap();
+                    for (id, by_itself) in [(70, true), (72, false)] {
+                        let add = |p: &mut KicadBloodPane, id: u32| p.sheet().unwrap().doc.rewrite("Label", &[crate::editors::sexpr::parse(&label(id)).unwrap()]).unwrap();
+                        pane.update(cx, |p, cx| {
+                            p.activate_schematic_sync(&dir.join("one/top.kicad_sch"), None).unwrap();
+                            add(p, 80 + id);
+                            p.activate_schematic_sync(&dir.join("two/top.kicad_sch"), None).unwrap();
+                            add(p, id);
+                            p.save_behind(cx).unwrap();
+                            p.sheet().unwrap().doc.undo().unwrap();
+                            add(p, id + 1);
+                            p.sheet().unwrap().doc.undo().unwrap();
+                            p.save_behind(cx).unwrap();
+                            p.activate_schematic_sync(&dir.join("one/top.kicad_sch"), None).unwrap();
+                            if !by_itself {
+                                p.settle_saves().unwrap();
+                            }
+                        }).unwrap();
+                        ended_by_itself(cx).await;
+                        pane.update(cx, |p, cx| {
+                            assert!(!top().contains(&u(id)) && !top().contains(&u(id + 1)), "the change taken back is still in the file");
+                            assert!(!one().contains(&u(80 + id)), "saved unasked");
+                            assert_eq!(p.unsaved(cx), [dir.join("one/top.kicad_sch"), dir.join("two/sub.kicad_sch")]);
+                        }).unwrap();
+                    }
+                    ended.set(true);
+                    cx.update(|cx| cx.quit()).unwrap();
+                }).detach();
+                host
+            }).unwrap();
+        });
+        assert!(done.get(), "the check did not finish");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hierarchy_names_a_sheet_only_by_its_own_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let real = base.join("real");
+        std::fs::create_dir_all(real.join("sub")).unwrap();
+        let sheet = |file: &str| format!("(sheet (at 0 0) (size 10 10) (uuid \"{file}\") (property \"Sheetname\" \"S\") (property \"Sheetfile\" \"{file}\"))");
+        let write = |name: &str, body: &str| std::fs::write(real.join(name), format!("(kicad_sch (version 20250114) (generator \"eeschema\") (uuid \"{name}\") (paper \"A4\") (lib_symbols) {body})")).unwrap();
+        write("child.kicad_sch", "");
+        write("sub/deep.kicad_sch", &sheet("../child.kicad_sch"));
+        std::os::unix::fs::symlink("child.kicad_sch", real.join("alias.kicad_sch")).unwrap();
+        write("a.kicad_sch", &sheet("alias.kicad_sch"));
+        write("b.kicad_sch", &sheet("sub/deep.kicad_sch"));
+        std::os::unix::fs::symlink(&real, base.join("link")).unwrap();
+        let (child, alias) = (real.join("child.kicad_sch"), real.join("alias.kicad_sch"));
+        // The folder of the root may itself be reached through a link: the engine has its real one.
+        for folder in [&real, &base.join("link")] {
+            let [a, b] = ["a.kicad_sch", "b.kicad_sch"].map(|f| HierarchyTree::from_root(&folder.join(f)).unwrap());
+            assert!(in_tree(&b, &alias) && in_tree(&a, &child), "the same file on disk");
+            assert!(names(&a, &alias) && !names(&a, &child));
+            assert!(names(&b, &child) && !names(&b, &alias));
+            assert!(names(&b, &real.join("sub/deep.kicad_sch")) && names(&b, &real.join("b.kicad_sch")));
+        }
+    }
+
     #[test]
     fn each_library_has_a_tab_of_its_own() {
         let [a, b, c, f] = ["a.kicad_sym", "b.kicad_sym", "c.kicad_sym", "f.kicad_mod"].map(PathBuf::from);
@@ -1010,5 +2083,59 @@ mod tests {
         tabs.at = usize::MAX;
         tabs.show_library(EditorMode::Symbol, &b, &open);
         assert_eq!(names(&tabs), ("acfb".into(), 3));
+    }
+
+    #[test]
+    fn step_mode_tab_cycles_only_matching_mode_tabs() {
+        let [a, b, c, c2, f1, f2] = [
+            "a.kicad_sym",
+            "b.kicad_sym",
+            "c.kicad_sym",
+            "c_renamed.kicad_sym",
+            "f1.kicad_mod",
+            "f2.kicad_mod",
+        ]
+        .map(PathBuf::from);
+        let mut tabs = Tabs {
+            all: vec![
+                Tab { mode: EditorMode::Schematic, path: PathBuf::from("s.kicad_sch"), instance: None, left: None },
+                Tab { mode: EditorMode::Symbol, path: a.clone(), instance: None, left: None },
+                Tab { mode: EditorMode::Pcb, path: PathBuf::from("b.kicad_pcb"), instance: None, left: None },
+                Tab { mode: EditorMode::Symbol, path: b.clone(), instance: None, left: None },
+                Tab { mode: EditorMode::Footprint, path: f1.clone(), instance: None, left: None },
+                Tab { mode: EditorMode::Symbol, path: c.clone(), instance: None, left: None },
+            ],
+            at: 1,
+            shown: HashMap::new(),
+            mru: Vec::new(),
+        };
+        // Visit B -> C -> A (strip order A, B, C; MRU order [A, C, B]).
+        let open = [a.clone(), b.clone(), c.clone(), f1.clone()];
+        tabs.show_library(EditorMode::Symbol, &b, &open);
+        tabs.show_library(EditorMode::Symbol, &c, &open);
+        tabs.show_library(EditorMode::Symbol, &a, &open);
+        assert_eq!(tabs.at, 1);
+        // From A: Next selects C (index 5), Prev selects B (index 3), matching KiCad MRU.
+        assert_eq!(tabs.step_mode_tab(EditorMode::Symbol, false), Some(5));
+        assert_eq!(tabs.step_mode_tab(EditorMode::Symbol, true), Some(3));
+
+        // Rename C -> C2 preserves C's MRU position (still Next from A).
+        tabs.all[5].path = c2.clone();
+        tabs.rename_mru(EditorMode::Symbol, &c, &c2);
+        assert_eq!(tabs.step_mode_tab(EditorMode::Symbol, false), Some(5));
+
+        // Closing C2 removes it from MRU; from A, Next and Prev both wrap to B (index 3).
+        tabs.all.remove(5);
+        tabs.forget_mru(EditorMode::Symbol, &c2);
+        assert_eq!(tabs.step_mode_tab(EditorMode::Symbol, false), Some(3));
+        assert_eq!(tabs.step_mode_tab(EditorMode::Symbol, true), Some(3));
+
+        // Footprint mode is independent of Symbol MRU.
+        tabs.at = 4;
+        assert_eq!(tabs.step_mode_tab(EditorMode::Footprint, false), None);
+        tabs.show_library(EditorMode::Footprint, &f2, &[a, b, f1.clone(), f2.clone()]);
+        assert_eq!(tabs.step_mode_tab(EditorMode::Footprint, false), Some(4));
+        // Absent mode returns None.
+        assert_eq!(tabs.step_mode_tab(EditorMode::Viewer3D, false), None);
     }
 }

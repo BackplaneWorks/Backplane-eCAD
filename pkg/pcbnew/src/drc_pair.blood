@@ -230,7 +230,7 @@ priv fn abreast(q: Bundle, s: pcbnew.drc.State, b: pcbnew.board.Board, p: u64, n
     .Some(Run2 { p, n, gap, coupled: whole_length(na, nb) })
 }
 
-priv fn positive(name: str) -> bool {
+pub fn positive(name: str) -> bool {
     let i = name.len()
     while i > 0 {
         i -= 1

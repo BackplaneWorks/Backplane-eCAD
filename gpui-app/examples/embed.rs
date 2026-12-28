@@ -2,13 +2,13 @@
 //! cargo run --example embed -- FILE.kicad_pcb GND
 //! Use a disposable board or schematic. The smoke test changes only the
 //! camera and review state, then exits. Set KB_EMBED_HOLD_MS for screenshots.
-//! The comment key (;) prints what the host is handed.
+//! The comment key (;) prints what the host is handed, and so does a start without a graphics card.
 use gpui::{
     App, Application, Bounds, Context, Entity, Window, WindowBounds, WindowOptions, div,
     prelude::*, px, size,
 };
 use kicad_blood_gpui::{
-    editors::pane::{KicadBloodPane, Options, comment::CommentKey},
+    editors::pane::{KicadBloodPane, Options, comment::CommentKey, graphics::GraphicsNotice},
     ipc::{IpcClient, IpcCommand, IpcContext},
     ui::icons::Assets,
 };
@@ -131,7 +131,14 @@ fn main() -> Result<(), String> {
                     timings: false,
                 };
                 let pane = cx.new(|cx| KicadBloodPane::new(options, window, cx));
-                cx.subscribe(&pane, |_, key: &CommentKey, _| eprintln!("Comment key: {}", json!(key))).detach();
+                cx.subscribe(&pane, |_, key: &CommentKey, _| {
+                    eprintln!("Comment key: {}", json!(key));
+                    // KB_COMMENT_PNG=file.png keeps the picture that came with it.
+                    if let (Some(picture), Some(file)) = (&key.picture, std::env::var_os("KB_COMMENT_PNG")) {
+                        let _ = std::fs::write(file, &picture.png);
+                    }
+                }).detach();
+                cx.subscribe(&pane, |_, told: &GraphicsNotice, _| eprintln!("Notice: {}", json!(told))).detach();
                 let client = pane.read(cx).client();
                 // Calls wait for the pane's UI thread. Run them on a separate
                 // thread, leaving GPUI and its background workers free to draw.

@@ -1,0 +1,110 @@
+namespace pcbnew.router;
+
+/// Asks what a route that starts on this net and layer is made of.
+@derive(std.Json)
+priv struct SizeQuery {
+    net: str,
+    /// The other net, for a pair.
+    mate: str = "",
+    /// The copper layer, as a mask.
+    layers: u64,
+    at: Point,
+    rules: str = "",
+    project: str = "",
+    /// The route comes from another layer.
+    later: bool = false,
+}
+
+@derive(std.Json)
+priv struct RouteSizes { width: i64, via: i64, drill: i64, pair_width: Option<i64> = .None, pair_gap: Option<i64> = .None,
+    /// On a new layer: the least and the greatest width allowed there, and for a pair also the gap.
+    /// Sizes of one's own only change when they are outside.
+    within: Option<Vec<i64>> = .None }
+
+/// PNS_KICAD_IFACE_BASE::ImportSizes with the sizes of the net class chosen,
+/// and ROUTER_TOOL::updateSizesAfterRouterEvent for a new layer: what the
+/// custom rules want there, then the net's class.
+pub fn snapshot_sizes(mut snap: Snapshot,input: str) -> Option<str> fails { std.json.Bad } {
+    let s = std.json.decode<SizeQuery>(input)?
+    if s.layers == 0 || (s.layers & pcbnew.board.ALL_CU) != s.layers || (s.layers & (s.layers-1)) != 0 { return .None }
+    // As the previews ask, so that they share what is read here.
+    let q = BoardQuery { net:s.net.clone(),rules:s.rules.clone(),project:s.project.clone(),drill:1,path:[],copper:0,edge:0,hole:0,cached_pours:.Some(false) }
+    let sizes: Option<RouteSizes> = .None
+    if (snap.configured.is_empty() || !matches_query(snap.configured[0],q)) && local_index(mut snap,q) {
+        let original = snap.board.setup.clone()
+        snap.board.setup = snap.local_setup[0].clone()
+        sizes = route_sizes(mut snap.board,snap.local_index[0].compiled[0],s)
+        snap.board.setup = move original
+    } else {
+        if !prepare_snapshot(mut snap,q) { return .None }
+        sizes = route_sizes(mut snap.configured[0].board,snap.configured[0].index.compiled[0],s)
+    }
+    let .Some(found) = sizes else { return .None }
+    .Some(std.json.encode(found))
+}
+
+priv fn pinned(f: pcbnew.rules.Found) -> i64 {
+    std.num.max(f.min ?? 0,std.num.min(f.max ?? std.i64.MAX,f.opt ?? f.min ?? 0))
+}
+
+priv fn limits(f: pcbnew.rules.Found,least: i64) -> Vec<i64> {
+    let out: Vec<i64> = [std.num.max(least,f.min ?? 0),f.max ?? std.i64.MAX]
+    move out
+}
+
+priv fn route_sizes(mut b: pcbnew.board.Board,r: pcbnew.rules.Rules,s: SizeQuery) -> Option<RouteSizes> {
+    let .Some(net) = b.net_ids.lookup(s.net) else { return .None }
+    let mate = net
+    if !s.mate.is_empty() {
+        let .Some(m) = b.net_ids.lookup(s.mate) else { return .None }
+        mate = m
+    }
+    let layer = 0u64
+    while (s.layers >> layer) != 1 { layer += 1 }
+    let before = sizes_of(b)
+    let i = b.items.len()
+    let none = pcbnew.rules.NONE
+    let (track,via,hole,clearance) = (b.setup.track,b.setup.via,b.setup.hole,b.setup.clearance)
+    push_spot(mut b,.Track,net,s)
+    let single = pcbnew.rules.find(r,b,.TrackWidth,i,none,layer)
+    let out = RouteSizes { width:std.num.max(track,pinned(single)),via,drill:hole }
+    if s.later && s.mate.is_empty() { out.within = .Some(limits(single,track)) }
+    if !s.mate.is_empty() {
+        push_spot(mut b,.Track,mate,s)
+        let width = pcbnew.rules.find(r,b,.TrackWidth,i,i+1,layer)
+        // KiCad keeps the best width within its limits on a new layer only.
+        out.pair_width = .Some(std.num.max(track,if s.later { pinned(width) } else { width.opt ?? width.min ?? 0 }))
+        let gap = pcbnew.rules.find(r,b,.PairGap,i,i+1,layer)
+        out.pair_gap = .Some(std.num.max(clearance,pinned(gap)))
+        if s.later {
+            let both = limits(width,track)
+            for v in limits(gap,clearance) { both.push(v) }
+            out.within = .Some(move both)
+        }
+    }
+    forget_after(mut b,before)
+    push_spot(mut b,.Via,net,s)
+    out.via = std.num.max(via,pinned(pcbnew.rules.find(r,b,.ViaDiameter,i,none,layer)))
+    out.drill = std.num.max(hole,pinned(pcbnew.rules.find(r,b,.HoleSize,i,none,layer)))
+    forget_after(mut b,before)
+    .Some(move out)
+}
+
+// KiCad asks with a track that has no length yet, or a via, where the route starts.
+priv fn push_spot(mut b: pcbnew.board.Board,kind: pcbnew.board.Kind,net: u64,s: SizeQuery) {
+    let at = plane(s.at)
+    let via = kind == .Via
+    let layers = if via { b.enabled & pcbnew.board.ALL_CU } else { s.layers }
+    let id = b.geo.seg(at,at,0)
+    let sub = if via { b.vias.push(pcbnew.board.Via { kind:.Through,drill:0 }); b.vias.len()-1 } else { pcbnew.board.NONE }
+    b.items.push(pcbnew.board.Item { kind,uuid:"",net,layers,at,end:at,mid:at,bb:b.geo.prims[id].bb,sub,
+        shapes:[pcbnew.board.LayerShape { mask:layers,span:pcbnew.geom.Span { first:id,len:1 } }],ha:at,hb:at,hole:pcbnew.geom.Span {} })
+}
+
+priv fn forget_after(mut b: pcbnew.board.Board,sizes: [u64; 5]) {
+    b.geo.prims.truncate(sizes[0])
+    b.geo.pts.truncate(sizes[1])
+    b.geo.grids.truncate(sizes[2])
+    b.items.truncate(sizes[3])
+    b.vias.truncate(sizes[4])
+}

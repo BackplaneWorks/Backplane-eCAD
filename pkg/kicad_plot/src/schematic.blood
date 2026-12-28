@@ -45,7 +45,11 @@ pub struct SchematicOptions {
     /// A single untransformed library unit, with fields at their library anchors.
     pub library_unit: bool = false
     pub library_hidden_fields: bool = false
+    /// Hidden pins are drawn too. They count towards the size either way, without their labels.
+    pub library_hidden_pins: bool = false
     pub default_hop: u64 = 2
+    /// Whether wire/bus hop-overs are drawn; false disables them even when the project enables them (jobsets/API `show_hop_over: false`).
+    pub show_hop_over: bool = true
     pub background: bool = true
     pub frame: bool = true
     pub version: str = ""
@@ -220,6 +224,7 @@ struct Placed {
 struct Plotter {
     library_unit: bool = false
     library_hidden_fields: bool = false
+    library_hidden_pins: bool = false
     library_box: Option<Box> = .None
     links: bool
     popups: bool
@@ -328,15 +333,18 @@ fn Plotter.net(mut p: Plotter, id: str, model: eeschema.erc.Model) -> (NetLook, 
     (p.d.found[i].clone(), bundle)
 }
 
+// Whether nothing is drawn of a field: one that shows its name does so with nothing after it too.
+fn says_nothing(f: kicad_sexpr.Tree, says: str) -> bool { says.is_empty() && !has_word(f, "show_name") }
+
 // The field for a net class of a label has another name than its file gives it.
 fn Plotter.read_field(p: Plotter, x: kicad_sexpr.Tree, shown: str, color: Color, of_label: bool = false) -> Option<DrawnField> fails { Unsupported } {
     let shift: u64 = if x.arg(0) == "private" { 1 } else { 0 }
     let name = x.arg(shift)
     let fx = effects_of(x, p.version, p.font)?
     // GetSymbolPlotBBox includes hidden fields when requested, but
-    // SCH_FIELD::Plot skips them. Library search metadata is not a field.
+    // SCH_FIELD::Plot skips them.
     let hidden = fx.hide || has_word(x, "hide")
-    if hidden && (!p.library_hidden_fields || name == "ki_keywords" || name == "ki_fp_filters") { return .None }
+    if hidden && !p.library_hidden_fields { return .None }
     let text = p.world.work(shown)?
     if has_word(x, "show_name") { text = "${if of_label && name == "Netclass" { "Net Class" } else { name }}: $text" }
     .Some(DrawnField { bounds_only: hidden, text, at: point(x, "at"), angle: number(x.value("at", 2)), fx, color: fx.color ?? color })
@@ -357,6 +365,8 @@ fn Plotter.field_box(mut p: Plotter, f: DrawnField, s: Placed) -> Box {
 fn field_pen(f: DrawnField, look: Look) -> i64 { low(high(f.fx.pen(look.line), look.thin), low(f.fx.w, f.fx.h) / 4) }
 
 fn Plotter.symbol_fields(mut p: Plotter, s: Placed) {
+    // LIB_SYMBOL::PlotFields picks the colour of fields before each field picks its own.
+    if p.library_unit && !p.look.mono { p.c.turns.push(p.c.ops.len()) }
     for f in s.fields {
         // An empty field shows nothing, though it counts towards the symbol's box.
         if f.bounds_only || f.text.is_empty() { continue }
@@ -415,6 +425,7 @@ fn Plotter.symbol_pins(mut p: Plotter, s: Placed) fails { Unsupported } {
     for i in 0..p.bodies[k].pins.len() {
         let pin = p.bodies[k].pins[i].clone()
         if !applies(pin.unit, pin.style, s.unit, s.style) { continue }
+        if p.library_hidden_pins { pin.hidden = false }
         let name = pin.name.clone()
         let kind = pin.kind.clone()
         let shape = pin.shape.clone()
@@ -457,6 +468,8 @@ fn Plotter.mark_dnp(mut p: Plotter, s: Placed) {
 /// A text of a symbol's drawing, with the symbol's fields in it.
 fn Plotter.body_words(p: Plotter, raw: str, s: Placed) -> str fails { Unsupported } {
     let text = eeschema.erc.unescape(raw)
+    // Who draws a symbol of a library has filled in what a library knows; the rest stays as it is.
+    if p.library_unit { return p.world.drawn(text)? }
     if !text.contains("$${") { return p.world.drawn(text)? }
     let .Some(said) = p.texts.lookup("${p.sheet}|${s.id}|$raw") else { fail Unsupported { what: "variable in a symbol text" } }
     p.world.drawn(said)?
@@ -540,7 +553,8 @@ fn Plotter.placed(mut p: Plotter, x: kicad_sexpr.Tree, k: u64, model: eeschema.e
     let state: u64 = if p.early { if says_the_same(x, info) { 0 } else { 1 } } else if p.no_letter && info.with_unit != info.reference { 2 } else { 0 }
     // The boxes of the fields stay as they were first measured until the first page is drawn.
     if p.loading && !info.opening.is_empty() { state += 4 }
-    let key = "$k|$state|${p.bare && p.faces && names_font(x)}"
+    // While the fonts are not known yet, `x` comes without their names.
+    let key = "$k|$state|${p.bare && p.faces}"
     if p.ready.lookup(key) is .Some(s) { return s.clone() }
     let s = p.place(x, model.symbols[k])?
     p.ready.insert(key, s.clone())
@@ -572,7 +586,6 @@ fn Plotter.place(mut p: Plotter, x: kicad_sexpr.Tree, info: eeschema.erc.SymbolI
     let lib = x.value("lib_name", 0)
     if lib.is_empty() { lib = x.value("lib_id", 0) }
     let body = p.body_at.lookup(lib)
-    if body.is_none() { fail Unsupported { what: "symbol without a library copy" } }
     let style = number(if x.find("body_style").is_some() { x.value("body_style", 0) } else { x.value("convert", 0) }).to_u64()
     // While a file is read, a symbol is what the first place saved with it says.
     let first: Option<(str, u64)> = if p.early { first_place(x) } else { .None }
@@ -607,6 +620,7 @@ fn Plotter.place(mut p: Plotter, x: kicad_sexpr.Tree, info: eeschema.erc.SymbolI
         }
         let listed: Option<str> = if name == "Footprint" { p.footprints.lookup(eeschema.erc.lower(x.value("uuid", 0))) } else { .None }
         if listed is .Some(v) { shown = v.clone() }
+        if p.library_unit && name != "Reference" { shown = eeschema.erc.unescape(raw) }
         let small = eeschema.erc.lower(name)
         let fixed = SMALL.any({ k => k == small })
         // Only what the file itself says is trimmed.
@@ -635,6 +649,8 @@ fn Plotter.place(mut p: Plotter, x: kicad_sexpr.Tree, info: eeschema.erc.SymbolI
         let color = if name == "Reference" { p.t.reference } else if name == "Value" { p.t.value } else { p.t.field }
         if p.read_field(f, shown, color)? is .Some(d) {
             if name == "Value" && body is .Some(k) { d.signed = p.bodies[k].local_power }
+            // The question mark is only drawn.
+            if p.library_unit && name == "Reference" { d.measured = .Some(raw.clone()) }
             if !p.loading && name != "Reference" {
                 let key = "${p.file}|${s.id}|$n"
                 if p.first_said.lookup(key) is .Some(t) { d.measured = .Some(t.clone()) } else { p.first_said.insert(key, d.text.clone()) }
@@ -1057,14 +1073,14 @@ fn Plotter.label_fields(mut p: Plotter, x: kicad_sexpr.Tree, look: NetLook, by: 
         if p.unplaced(x)? is .Some(h) { spots = .Some(p.field_spots(x, h, model)?) }
     }
     for f in items {
-        if f is .Atom(_) || f.head() != "property" || f.arg(1).is_empty() { continue }
+        if f is .Atom(_) || f.head() != "property" || says_nothing(f, f.arg(1)) { continue }
         let e = effects_of(f, p.version, p.font)?
         if e.hide || has_word(f, "hide") { continue }
         // Shown or not by a project setting, whatever the file says.
         if is_refs(f) { continue }
         let says = p.field_text(eeschema.erc.lower(x.value("uuid", 0)), f, model)?
         check_words(x, f.arg(1), says)?
-        if says.is_empty() { continue }
+        if says_nothing(f, says) { continue }
         // On a net label these two have the color of a flag.
         let layer = if x.head() == "label" && (f.arg(0) == "Netclass" || f.arg(0) == "Component Class") { p.t.class_flag } else { p.t.field }
         let .Some(d) = p.read_field(f, says, layer, true)? else { continue }
@@ -1153,8 +1169,8 @@ fn Plotter.sheet_symbol(mut p: Plotter, x: kicad_sexpr.Tree, model: eeschema.erc
     let far = plus(at, point(x, "size"))
     let s = stroke_of(x)
     let dnp = x.value("dnp", 0) == "yes"
-    let edge = s.color ?? p.t.sheet
-    let fill: Option<Color> = if x.find("fill") is .Some(f) { color_of(f) } else { .None }
+    let edge = if p.t.over_sheets { p.t.sheet } else { s.color ?? p.t.sheet }
+    let fill: Option<Color> = if p.t.over_sheets { .None } else if x.find("fill") is .Some(f) { color_of(f) } else { .None }
     let inside = fill ?? p.t.sheet_fill
     if dnp { edge = faded(edge, inside) }
     p.dim = dnp
@@ -1325,7 +1341,6 @@ fn Plotter.free_text(mut p: Plotter, x: kicad_sexpr.Tree) fails { Unsupported } 
         // A variable without a name is nothing.
         shown = p.world.drawn(std.text.replace(p.root_named(raw, s), "$${}", ""))?
         if !fx.hide { check_words(x, raw, shown)? }
-        if shown.is_empty() { return }
     }
     let at = point(x, "at")
     let l = fx.label(shown, at, upright(number(x.value("at", 2))))
@@ -1338,6 +1353,8 @@ fn Plotter.free_text(mut p: Plotter, x: kicad_sexpr.Tree) fails { Unsupported } 
             p.c.notes.links.push(Link { area: box_of(a, spin_about(P { x: b.right(), y: b.bottom() }, at, l.angle)), url: e.value("href", 0) })
         }
     }
+    // SCH_TEXT sets the pen and hyperlink even when there are no lines to plot.
+    if l.text.is_empty() { return }
     spread(mut p.c, l, color, high(fx.pen(p.look.line), p.look.thin))
     // KiCad places the lines first and lowers them all by the same step. Outline fonts are moved
     // to where a field would have them.
@@ -2045,7 +2062,7 @@ pub fn plot_schematic(path: str, options: SchematicOptions) -> Vec<Plotted> need
 
 /// The file name without its ending, the project file, and what it sets.
 fn project_of(path: str, options: SchematicOptions) -> (str, str, eeschema.erc.Settings, Drawing) needs { std.sys.Fs } fails { Unsupported } {
-    let stem = if path.ends_with(".kicad_sch") { path[0..(path.len() - 10)].clone() } else { path.clone() }
+    let stem = eeschema.erc.sheet_stem(path)
     let pro = (try std.sys.Fs.read_text("$stem.kicad_pro")).ok() ?? ""
     // KiCad takes its defaults where it can't read the file.
     if (try std.json.Value.parse(pro)).is_err() { pro = "" }
@@ -2054,6 +2071,7 @@ fn project_of(path: str, options: SchematicOptions) -> (str, str, eeschema.erc.S
         settings = eeschema.erc.Settings.parse(pro) catch { _ => eeschema.erc.Settings.parse(mended(pro)) catch { _ => fail Unsupported { what: "project file" } } }
     }
     let drawing = read_drawing(pro, options.default_hop) catch { _ => fail Unsupported { what: "project file" } }
+    if !options.show_hop_over { drawing.hop_radius = 0.0 }
     drawing.own_line = drawing.line
     if options.zero_pen { drawing.line = 0 }
     for k in options.defined.keys() { settings.text_vars.insert(k.clone(), options.defined.lookup(k.clone()) ?? "") }
@@ -2077,6 +2095,8 @@ pub fn plot_schematic_in(path: str, options: SchematicOptions, mut font: Font) -
     settings.varied = options.varied.clone()
     settings.in_variant = !options.variant.is_empty()
     settings.nets_before = settings.in_variant
+    let tops = eeschema.erc.other_tops(path, settings)
+    tops.push(screens[0].file.clone())
     for k in 0..screens.len() {
         let key = screens[k].key()
         for c in screens[k].sheets {
@@ -2085,6 +2105,8 @@ pub fn plot_schematic_in(path: str, options: SchematicOptions, mut font: Font) -
         }
         let kept = (try std.sys.Fs.read_text(screens[k].file)).ok() ?? ""
         let text = options.texts.lookup(key) ?? kept.clone()
+        // KiCad opens no damaged sheet at the top, so there nothing is left out in silence.
+        if !tops.contains(screens[k].file) { text = eeschema.erc.as_read(text) }
         if !options.answered && asks_variant(text) { fail Unsupported { what: OTHER_VARIANT } }
         world.learn(text, path)
         world.add_words(mut settings.text_vars, text, pro, "")?
@@ -2093,7 +2115,7 @@ pub fn plot_schematic_in(path: str, options: SchematicOptions, mut font: Font) -
         if text.contains("(table_cell") && text.contains("$${") {
             if (try kicad_sexpr.tree(text)).ok() is .Some(t) { cells.insert(key.clone(), asked_cells(t)) }
         }
-        if has_old_models(text) { modelled.push((key.clone(), text)) }
+        if !options.library_unit && has_old_models(text) { modelled.push((key.clone(), text)) }
     }
     if !modelled.is_empty() {
         // What KiCad makes of a model depends on the symbol's reference and pins.
@@ -2155,7 +2177,9 @@ fn screens_again(path: str, made: Map<str, str>, settings: eeschema.erc.Settings
 // The text a sheet shows.
 fn text_of(made: Map<str, str>, sheet: eeschema.erc.Sheet) -> str needs { std.sys.Fs } fails { Unsupported } {
     if made.lookup(eeschema.erc.use_key(sheet.file, sheet.uuid_path)) is .Some(t) { return t }
-    made.lookup(sheet.file) ?? (std.sys.Fs.read_text(sheet.file) catch { _ => fail Unsupported { what: "sheet file" } })
+    if made.lookup(sheet.file) is .Some(t) { return t }
+    let text = std.sys.Fs.read_text(sheet.file) catch { _ => fail Unsupported { what: "sheet file" } }
+    if sheet.depth > 1 { eeschema.erc.as_read(text) } else { text }
 }
 
 // The pages of a model. `made` has the text of files that are not read as they are on disk. When only the order is
@@ -2201,6 +2225,7 @@ fn plot_model(
     let drawing_line = drawing.line
     let p = Plotter {
         library_unit: options.library_unit,
+        library_hidden_pins: options.library_hidden_pins,
         library_hidden_fields: options.library_unit && options.library_hidden_fields,
         c: Canvas.new(10000.0), font: std.mem.replace(mut font, Font.new()), d: drawing, t: theme_now, look, sheet: 0, old: false, version: 0, facts: Map.new(), spots: Map.new(), ready: Map.new(), texts: Map.new()
         bodies: [], body_at: Map.new(), runs: [], taps: [], file: "", first_said: Map.new(), held: Map.new(), sheets: [], footprints: Map.new(), root_name: base_name(path), world: world.clone(), links: options.links, popups: options.popups
@@ -2367,13 +2392,16 @@ fn plot_model(
         while model.sheets[top].parent < model.sheets.len() { top = model.sheets[top].parent }
         // The names of the sheets below it, which name its file.
         let below = "/"
+        let first = true
         for n in written_names(model, i) {
             let one = std.text.replace(std.text.replace(n, "/", "_"), "\\", "_")
-            below = if below == "/" { "/$one" } else { "$below-$one" }
+            // A name may be empty.
+            below = if first { "/$one" } else { "$below-$one" }
+            first = false
         }
-        if below != "/" { below = "$below/" }
+        if !first { below = "$below/" }
         let root_file = base_name(model.sheets[top].file)
-        if root_file.ends_with(".kicad_sch") { root_file = root_file[0..(root_file.len() - 10)].clone() }
+        root_file = eeschema.erc.sheet_stem(root_file)
         out.push(Plotted {
             library_box: std.mem.replace(mut p.library_box, .None),
             path: shown_path(model, i), root: root_file, below, name: kicad_doc.text_vars.unescaped(if steps.len() > 0 { steps[steps.len() - 1].clone() } else { top_name(model, i) })
@@ -2445,6 +2473,22 @@ test "the fields of a global label whose pages were never placed go below it" {
     }
 }
 
+test "empty schematic text keeps its hyperlink without an SVG text element" {
+    provide { std.sys.MemFs() } {
+        let sheet = r#"(kicad_sch (version 20260306) (generator "eeschema") (uuid "00000000-0000-4000-8000-000000000001") (paper "A4")
+            (lib_symbols)
+            (text "" (at 50 50 0) (effects (font (size 1.27 1.27)) (href "https://example.com/")) (uuid "00000000-0000-4000-8000-000000000002"))
+            (text "still visible" (at 50 60 0) (effects (font (size 1.27 1.27))) (uuid "00000000-0000-4000-8000-000000000003"))
+            (sheet_instances (path "/" (page "1"))))"#
+        std.sys.Fs.write_atomic("a.kicad_sch", std.bytes.of_str(sheet))?
+        let page = plot_schematic("a.kicad_sch", SchematicOptions { links: true, frame: false })?[0].clone()
+        assert page.canvas.notes.links.any({ link => link.url == "https://example.com/" })
+        let font = Font.new()
+        let svg = write_svg(page.canvas, SvgPage { name: "", creator: "", date: "", view: Box { x: 0, y: 0, w: 2970000, h: 2100000 } }, mut font).into_str_lossy()
+        assert svg.contains("still visible</text>") && svg.split("</text>").len() == 2
+    }
+}
+
 test "empty variable values are allowed but losing literal words fails the plot" {
     let flag = kicad_sexpr.tree("(netclass_flag (uuid abc))")?
     check_words(flag, "$${DNP} $${SYMBOL_DESCRIPTION}", "")?
@@ -2461,5 +2505,18 @@ test "schematic items without bounds cannot silently disappear during indexing" 
             let .Err(Unsupported { what: reason }) = try plot_schematic("a.kicad_sch", SchematicOptions { frame: false }) else { assert false; continue }
             assert reason.starts_with(kicad_sexpr.tree(item)?.head())
         }
+    }
+}
+
+test "show_hop_over false suppresses wire hop-overs even when project sets hop_over_size_choice" {
+    provide { std.sys.MemFs() } {
+        let sch = "(kicad_sch (version 20250114) (uuid \"1\") (paper \"A4\") (lib_symbols) (wire (pts (xy 50 50) (xy 90 50)) (stroke (width 0) (type default)) (uuid \"2\")) (wire (pts (xy 70 30) (xy 70 70)) (stroke (width 0) (type default)) (uuid \"3\")) (sheet_instances (path \"/\" (page \"1\"))))"
+        let pro = r#"{"schematic":{"drawing":{"hop_over_size_choice":2}}}"#
+        std.sys.Fs.write_atomic("cross.kicad_sch", std.bytes.of_str(sch))?
+        std.sys.Fs.write_atomic("cross.kicad_pro", std.bytes.of_str(pro))?
+        let with_hop = plot_schematic("cross.kicad_sch", SchematicOptions { frame: false, show_hop_over: true })?[0].clone()
+        let no_hop = plot_schematic("cross.kicad_sch", SchematicOptions { frame: false, show_hop_over: false })?[0].clone()
+        assert with_hop.canvas.ops.any({ op => op.shape is .Arc(_, _, _, _) })
+        assert !no_hop.canvas.ops.any({ op => op.shape is .Arc(_, _, _, _) })
     }
 }

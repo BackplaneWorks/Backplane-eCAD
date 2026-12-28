@@ -267,8 +267,8 @@ fn Svg.arc(mut s: Svg, at: PF, radius: f64, start: f64, sweep: f64, pen: Pen, fi
     // The centre is cut to whole units, the angles and radius are not.
     let cx = s.x(at.x.to_i64())
     let cy = s.y(at.y.to_i64())
-    let p = spin(PF { x: r, y: 0.0 }, a)
-    let q = spin(PF { x: r, y: 0.0 }, b)
+    let p = exact_spin(PF { x: r, y: 0.0 }, a)
+    let q = exact_spin(PF { x: r, y: 0.0 }, b)
     let t1 = a * RADIANS
     let t2 = b * RADIANS
     if t1 < 0.0 { t1 += TAU }

@@ -1,0 +1,89 @@
+/// The order in which a sorted set of the C++ library gives its elements back.
+///
+/// KiCad takes coordinates of a board's shapes for equal when they are at most 2 nm apart. With a chain of such
+/// neighbours "before" is no order any more, and where a shape ends up depends on what it was compared with on its way
+/// into the set: so this fills the same red-black tree in the same way.
+namespace kicad_cli.upgrade;
+
+struct SetOrder { keys: Vec<str>, left: Vec<i64>, right: Vec<i64>, up: Vec<i64>, red: Vec<bool>, root: i64, last: i64 }
+
+/// Turns the tree at `x`: its child on the right (or left) takes its place.
+priv fn SetOrder.turn(mut s: SetOrder, x: i64, to_left: bool) {
+    let y = if to_left { s.right[x.to_u64()] } else { s.left[x.to_u64()] }
+    let inner = if to_left { s.left[y.to_u64()] } else { s.right[y.to_u64()] }
+    if to_left { s.right[x.to_u64()] = inner } else { s.left[x.to_u64()] = inner }
+    if inner >= 0 { s.up[inner.to_u64()] = x }
+    let above = s.up[x.to_u64()]
+    s.up[y.to_u64()] = above
+    if above < 0 { s.root = y } else if s.left[above.to_u64()] == x { s.left[above.to_u64()] = y } else { s.right[above.to_u64()] = y }
+    if to_left { s.left[y.to_u64()] = x } else { s.right[y.to_u64()] = x }
+    s.up[x.to_u64()] = y
+}
+
+priv fn SetOrder.add(mut s: SetOrder, key: str) {
+    let n = s.keys.len().to_i64()
+    let above: i64 = -1
+    let before = false
+    // What goes behind the last one is put there without a search.
+    if n > 0 && nearly_before(s.keys[s.last.to_u64()], key) { above = s.last } else {
+        let x = s.root
+        while x >= 0 {
+            above = x
+            before = nearly_before(key, s.keys[x.to_u64()])
+            x = if before { s.left[x.to_u64()] } else { s.right[x.to_u64()] }
+        }
+    }
+    s.keys.push(key.clone())
+    s.left.push(-1)
+    s.right.push(-1)
+    s.up.push(above)
+    s.red.push(true)
+    if above < 0 { s.root = n } else if before { s.left[above.to_u64()] = n } else { s.right[above.to_u64()] = n }
+    if above < 0 || (above == s.last && !before) { s.last = n }
+    let x = n
+    while x != s.root && s.red[s.up[x.to_u64()].to_u64()] {
+        let p = s.up[x.to_u64()]
+        let g = s.up[p.to_u64()]
+        let on_left = s.left[g.to_u64()] == p
+        let uncle = if on_left { s.right[g.to_u64()] } else { s.left[g.to_u64()] }
+        s.red[g.to_u64()] = true
+        if uncle >= 0 && s.red[uncle.to_u64()] {
+            s.red[p.to_u64()] = false
+            s.red[uncle.to_u64()] = false
+            x = g
+            continue
+        }
+        let inner = if on_left { s.right[p.to_u64()] } else { s.left[p.to_u64()] }
+        if x == inner {
+            s.turn(p, on_left)
+            x = p
+        }
+        s.red[s.up[x.to_u64()].to_u64()] = false
+        s.turn(g, !on_left)
+    }
+    s.red[s.root.to_u64()] = false
+}
+
+/// `keys` as KiCad's set of drawings gives them back when they go into it one after another.
+priv fn set_order(keys: [str]) -> Vec<str> {
+    let s = SetOrder { keys: [], left: [], right: [], up: [], red: [], root: -1, last: -1 }
+    for k in keys { s.add(k) }
+    let out: Vec<str> = []
+    let open: Vec<i64> = []
+    let x = s.root
+    while x >= 0 || !open.is_empty() {
+        while x >= 0 { open.push(x); x = s.left[x.to_u64()] }
+        x = (try open.pop()).ok() ?? break
+        out.push(s.keys[x.to_u64()].clone())
+        x = s.right[x.to_u64()]
+    }
+    out
+}
+
+test "a set gives clear keys back in order, however they go in" {
+    let keys: Vec<str> = []
+    for i in 0..200u64 { keys.push(wide(i * 73 % 200, 4)) }
+    let out = set_order(keys)
+    assert out.len() == 200
+    for i in 0..200u64 { assert out[i] == wide(i, 4) }
+}

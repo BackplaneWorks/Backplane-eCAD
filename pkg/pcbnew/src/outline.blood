@@ -27,10 +27,11 @@ pub fn join(b: pcbnew.board.Board, ids: [u64], eps: i64) -> Rings {
 }
 
 /// The board's outline drawn with KiCad's chords, or nothing where KiCad finds it open or crossing itself.
-pub fn sound(b: pcbnew.board.Board, ids: [u64]) -> Option<Vec<Vec<pcbnew.geom.P>>> {
+/// Where KiCad keeps the arcs (`arcs`, as for its solids) it does not join cutouts that cross, and has no outline then.
+pub fn sound(b: pcbnew.board.Board, ids: [u64], arcs: bool = false) -> Option<Vec<Vec<pcbnew.geom.P>>> {
     let joined = draw(b, ids, b.setup.max_error, false)
     if !joined.sound() || joined.rings.is_empty() { return .None }
-    let rings = settle(joined.rings)
+    let rings = if arcs { joined.rings.clone() } else { settle(joined.rings) }
     if tangled(rings) { return .None }
     .Some(rings)
 }

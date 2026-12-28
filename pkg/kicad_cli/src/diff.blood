@@ -817,7 +817,7 @@ pub fn run(domain: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         }
     }
     if fmt != "json" && fmt != "text" && fmt != "png" && fmt != "svg" {
-        std.sys.Stdio.eprintln("Invalid diff format: $fmt")
+        std.sys.Stdio.eprintln("Invalid output format '$fmt' (expected 'json', 'text', 'png', or 'svg')")
         return 1
     }
     if files.len() != 2 {
@@ -825,18 +825,24 @@ pub fn run(domain: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         return 1
     }
     if (fmt == "png" || fmt == "svg") && !exit_only && out_path.is_empty() {
-        std.sys.Stdio.eprintln("Output path is required for $fmt format")
+        std.sys.Stdio.eprintln("--output is required for png/svg formats")
         return 1
     }
     let raw_a = ""
     let raw_b = ""
     let changes: Vec<ItemChange> = if domain == "fp" {
-        if (try std.sys.Fs.stat(files[0])).is_err() { std.sys.Stdio.eprintln("Failed to read ${files[0]}"); return 1 }
-        if (try std.sys.Fs.stat(files[1])).is_err() { std.sys.Stdio.eprintln("Failed to read ${files[1]}"); return 1 }
+        if (try std.sys.Fs.stat(files[0])).is_err() { std.sys.Stdio.eprintln("Failed to load ${files[0]}: Footprint library '${files[0]}' not found."); return 3 }
+        if (try std.sys.Fs.stat(files[1])).is_err() { std.sys.Stdio.eprintln("Failed to load ${files[1]}: Footprint library '${files[1]}' not found."); return 3 }
         diff_fp_dirs(files[0], files[1])
     } else {
-        raw_a = std.sys.Fs.read_text(files[0]) catch { _ => { std.sys.Stdio.eprintln("Failed to read ${files[0]}"); return 1 } }
-        raw_b = std.sys.Fs.read_text(files[1]) catch { _ => { std.sys.Stdio.eprintln("Failed to read ${files[1]}"); return 1 } }
+        raw_a = std.sys.Fs.read_text(files[0]) catch { _ => {
+            std.sys.Stdio.eprintln(if domain == "sym" { "Failed to load ${files[0]}: Library '${files[0]}' not found." } else { "Failed to load ${files[0]}" })
+            return 3
+        } }
+        raw_b = std.sys.Fs.read_text(files[1]) catch { _ => {
+            std.sys.Stdio.eprintln(if domain == "sym" { "Failed to load ${files[1]}: Library '${files[1]}' not found." } else { "Failed to load ${files[1]}" })
+            return 3
+        } }
         if domain == "sym" { diff_sym(raw_a, raw_b) } else { diff_docs(raw_a, raw_b, domain == "sch") }
     }
     let rc: u8 = if changes.is_empty() { 0 } else { 5 }
@@ -868,7 +874,7 @@ pub fn run(domain: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         }
         return rc
     }
-    let doc_type = if domain == "sch" { "kicad_sch" } else if domain == "sym" { "kicad_sym" } else if domain == "fp" { "kicad_mod" } else { "kicad_pcb" }
+    let doc_type = if domain == "sch" { "kicad_sch" } else if domain == "sym" { "kicad_sym" } else if domain == "fp" { "pretty" } else { "kicad_pcb" }
     let text = if fmt == "text" { format_text(changes, files[0], files[1]) } else { format_json(changes, doc_type, files[1]) }
     if !out_path.is_empty() {
         if !kicad_cli.paths.write_export(out_path, text) { return 1 }
@@ -976,6 +982,13 @@ test "pcb diff and sch diff render native svg and png visual diffs" {
         assert run("fp", ["--format", "png", "-o", "/p/fp.png", "/p/a.pretty", "/p/b.pretty"]) == 5
         assert std.sys.Fs.read("/p/fp.png")?.view_of()[0] == 137
         assert run("fp", ["--format", "png", "-o", "/p/fp0.png", "/p/a.pretty", "/p/a.pretty"]) == 0
+        assert run("fp", ["--format", "json", "-o", "/p/fp0.json", "/p/a.pretty", "/p/a.pretty"]) == 0
+        assert (std.sys.Fs.read_text("/p/fp0.json") ?? "").contains("\"docType\": \"pretty\"")
+        // Missing input files/dirs exit 3 across all four diff domains
+        assert run("pcb", ["/p/missing.kicad_pcb", "/p/a.kicad_pcb"]) == 3
+        assert run("sch", ["/p/missing.kicad_sch", "/p/a.kicad_sch"]) == 3
+        assert run("sym", ["/p/missing.kicad_sym", "/p/a.kicad_sym"]) == 3
+        assert run("fp", ["/p/missing.pretty", "/p/a.pretty"]) == 3
 
         // --flag=value syntax, --help, unknown flag, and trailing flag without value (zero 254 fallbacks)
         assert run("pcb", ["--format=svg", "--output=/p/eq.svg", "/p/a.kicad_pcb", "/p/b.kicad_pcb"]) == 5

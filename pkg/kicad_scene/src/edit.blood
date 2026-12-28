@@ -53,7 +53,7 @@ priv fn is_coord(h: str) -> bool {
 
 /// Shift every page coordinate in one serialized item by (dx, dy). Only the
 /// coordinate tokens change; all other bytes stay as they were. `legacy` is a
-/// file older than 20260616, whose footprint zones hold board coordinates.
+/// file older than 20260616, whose footprint zones and points hold board coordinates.
 pub fn moved(src: str, dx: i64, dy: i64, legacy: bool) -> str fails { kicad_sexpr.Bad, Refused } {
     let nodes = kicad_sexpr.parse(src)?
     let kind = head(src, nodes, 0)
@@ -67,7 +67,7 @@ pub fn moved(src: str, dx: i64, dy: i64, legacy: bool) -> str fails { kicad_sexp
             else if h == "transform" {
                 let .Some(t) = kicad_sexpr.child(src, nodes, j, "translate") else { fail Refused.Shape }
                 shift(src, nodes, t, dx, dy, mut patches)
-            } else if h == "barcode" || h == "image" {
+            } else if h == "barcode" || h == "image" || (legacy && h == "point") {
                 if kicad_sexpr.child(src, nodes, j, "at") is .Some(a) { shift(src, nodes, a, dx, dy, mut patches) }
             } else if h == "dimension" || (h == "zone" && legacy) { sweep(src, nodes, j, dx, dy, mut patches) }
             if nodes[j].list && h != "zone" && h != "dimension" {
@@ -136,6 +136,8 @@ pub fn rotated(src: str, udeg: i64, cx: i64, cy: i64, legacy: bool, schematic: b
                 put(mut patches, n, degrees(nano(src[n.start..n.end]) + udeg))
             } else if h == "barcode" {
                 if kicad_sexpr.child(src, nodes, j, "at") is .Some(a) { spin(src, nodes, a, f, udeg, true, mut patches) }
+            } else if legacy && h == "point" {
+                if kicad_sexpr.child(src, nodes, j, "at") is .Some(a) { spin(src, nodes, a, f, udeg, false, mut patches) }
             } else if h == "image" {
                 spin_image(src, nodes, j, f, udeg, mut patches)
             } else if h == "pad" || h == "property" || h == "fp_text" {

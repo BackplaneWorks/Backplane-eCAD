@@ -35,12 +35,18 @@ echo "==> Building release blood-kicad-cli..."
 printf '%s' '(kicad_pcb' > "$ISO/incomplete.txt"
 status=0
 "$BIN" pcb export pos -o "$ISO/invalid.csv" "$ISO/incomplete.txt" 2>"$ISO/error" || status=$?
-test "$status" = 1
+test "$status" = 3
 grep -q 'invalid board' "$ISO/error"
 test ! -e "$ISO/invalid.csv"
 
 echo "==> Running differential parity & benchmark suite against kicad-cli 10.99.0-bp.17.4..."
 python3 "$ROOT/test/parity/compare_parity.py" "$BIN"
+
+echo "==> Exporting files that are no board or schematic..."
+BP_TMP="$BP_TMP" python3 "$ROOT/test/parity/unreadable_exports.py" "$BIN" "$ROOT/test/parity/pcb_shapes/escapes/escapes.kicad_pcb"
+BP_TMP="$BP_TMP" python3 "$ROOT/test/parity/unreadable_files.py" "$BIN"
+BP_TMP="$BP_TMP" python3 "$ROOT/test/parity/broken_text.py" "$BIN" "$ROOT"/test/parity/pcb_shapes/{choices/choices,parts/parts,words/words}.kicad_pcb "$ROOT"/test/parity/sch_shapes/{names/names,cells/cells,words/words}.kicad_sch
+BP_TMP="$BP_TMP" python3 "$ROOT/test/parity/missing_fonts.py" "$BIN"
 
 echo "==> Comparing file format upgrades with kicad-cli..."
 BP_TMP="$BP_TMP" python3 "$ROOT/test/parity/upgrade_diff.py" "$BIN"

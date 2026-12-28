@@ -23,8 +23,12 @@ use board_edits::Batch;
 mod fill;
 #[path = "drag_shapes.rs"]
 mod drag_shapes;
+#[path = "mirrored.rs"]
+pub mod mirrored;
 #[path = "exposed.rs"]
 mod exposed;
+#[path = "shape_looks.rs"]
+mod shape_looks;
 #[path = "new_ids.rs"]
 mod new_ids;
 #[path = "routing.rs"]
@@ -41,8 +45,12 @@ pub(crate) mod plates;
 mod via_spans;
 #[path = "pair.rs"]
 mod pair;
+#[path = "pair_ends.rs"]
+mod pair_ends;
 #[path = "nets.rs"]
 mod nets;
+#[path = "align_grid.rs"]
+mod align_grid;
 #[path = "sections.rs"]
 mod sections;
 #[path = "change_symbol.rs"]
@@ -53,6 +61,10 @@ pub(crate) mod arrange;
 pub(crate) mod bulk;
 #[path = "cleanup.rs"]
 pub(crate) mod cleanup;
+#[path = "reannotate.rs"]
+pub(crate) mod reannotate;
+#[path = "unused_pads.rs"]
+pub(crate) mod unused_pads;
 #[path = "tidy_drawings.rs"]
 pub(crate) mod tidy_drawings;
 #[path = "dimensions.rs"]
@@ -65,6 +77,8 @@ mod drill_charts;
 mod stackup_table;
 #[path = "statistics.rs"]
 pub mod statistics;
+#[path = "resolution.rs"]
+pub mod resolution;
 #[path = "pads.rs"]
 pub mod pads;
 #[path = "pad_pieces.rs"]
@@ -95,6 +109,8 @@ mod mend;
 pub mod via_stacks;
 #[path = "outset.rs"]
 pub mod outset;
+#[path = "recut.rs"]
+mod recut;
 #[path = "corner_cuts.rs"]
 pub(crate) mod corner_cuts;
 #[path = "zone_settings.rs"]
@@ -105,10 +121,35 @@ pub(crate) mod zone_shapes;
 pub(crate) mod connection;
 #[path = "groups.rs"]
 mod groups;
+#[path = "group_edits.rs"]
+mod group_edits;
+#[path = "select_tools.rs"]
+pub(crate) mod select_tools;
+#[path = "quick_edits.rs"]
+pub(crate) mod quick_edits;
+#[path = "pad_tools.rs"]
+pub(crate) mod pad_tools;
+#[path = "swap_pad_nets.rs"]
+pub(crate) mod swap_pad_nets;
+#[path = "table_edits.rs"]
+pub(crate) mod table_edits;
+#[path = "chamfer_corner.rs"]
+pub(crate) mod chamfer_corner;
+#[path = "remove_constraints.rs"]
+pub(crate) mod remove_constraints;
+pub(crate) use group_edits::{GroupOp, GroupPropertiesInfo};
+pub(crate) use table_edits::TableOp;
+pub(crate) use pad_tools::{PadSettings, PushPadFilter};
+pub(crate) use quick_edits::{
+    FootprintAttr, HorizJustify, SymbolAttr, is_default_variant_name, same_variant_name,
+};
+pub(crate) use select_tools::BoardSelectOp;
 #[path = "new_copies.rs"]
 pub(crate) mod new_copies;
 #[path = "clipboard.rs"]
 pub(crate) mod clipboard;
+#[path = "apply_design_block.rs"]
+pub(crate) mod apply_design_block;
 #[path = "instances.rs"]
 pub(crate) mod instances;
 #[path = "sheet_nets.rs"]
@@ -116,6 +157,8 @@ pub(crate) mod sheet_nets;
 pub use nets::NetRow;
 #[path = "tune.rs"]
 mod tune;
+#[path = "running_width.rs"]
+mod running_width;
 #[path = "ratsnest.rs"]
 mod ratsnest;
 #[path = "pieces.rs"]
@@ -136,6 +179,14 @@ mod sheet_rule_area;
 pub(crate) use back_annotate::letter as unit_letter;
 #[path = "units.rs"]
 pub mod units;
+#[path = "unseen.rs"]
+mod unseen;
+#[path = "paste_special.rs"]
+pub mod paste_special;
+#[path = "pin_icons.rs"]
+mod pin_icons;
+#[path = "net_tree.rs"]
+pub mod net_tree;
 #[path = "sheet_fields.rs"]
 mod sheet_fields;
 #[path = "sheet_settings.rs"]
@@ -147,6 +198,8 @@ use joints::Doing;
 mod junctions;
 #[path = "text_vars.rs"]
 pub(crate) mod text_vars;
+#[path = "footprint_format.rs"]
+mod footprint_format;
 #[path = "old_footprint.rs"]
 mod old_footprint;
 #[path = "change_footprint.rs"]
@@ -168,8 +221,10 @@ pub(crate) mod loose_ends;
 pub(crate) mod back_nets;
 pub use back_annotate::{BackKind, BackLine, BackOptions, SchematicUpdate, plan_back_annotation};
 pub use update_pcb::{BoardUpdate, Sheets, UpdateKind, UpdateLine, UpdateOptions};
+pub(crate) use update_pcb::sheets_ready;
 pub use board_edits::length;
-pub use routing::Sizes;
+pub use track_drag::optimize::Tally as OptimizedTracks;
+pub use routing::{Joining, Ruled, Sizes};
 pub use fill::{Fill, Filled, STALE as FILL_STALE};
 
 pub(super) type R<T> = Result<T, String>;
@@ -278,9 +333,13 @@ struct Doc {
     fonts: board_text::Fonts,
     looks: look::Looks,
     legacy_dots: Option<bool>,
+    /// Wires that are dragged slant instead of bending.
+    free_wires: bool,
     /// Closes the handle after the last view of it. A reader has none.
     open: Option<Shown>,
     locked: HashMap<u64, bool>,
+    /// Of the file, once asked for: the engine goes through the whole board to say it.
+    version: std::cell::Cell<Option<i64>>,
     groups: groups::Groups,
     refs: Option<HashMap<String, Option<u64>>>,
     rev: u64,
@@ -292,6 +351,8 @@ struct Doc {
     /// The project a sheet is shown in, which its file name does not tell, and which copy of the
     /// sheet it is: the full path from the root's UUID on.
     here: Option<(String, String)>,
+    /// Incremented on `reread_project()` so a pre-refresh `Reader` cannot restore stale project classes.
+    project_gen: u64,
     /// Where that copy is, and whether a text on it says so.
     place: text_vars::Place,
     placed: std::cell::Cell<bool>,
@@ -303,6 +364,8 @@ struct Doc {
     assembly: Option<(String, PathBuf)>,
     /// Where the file was opened: the project's own libraries are beside it.
     folder: PathBuf,
+    /// Full path of the open file (used for file-based sheet recursion checks).
+    file: PathBuf,
     items: Vec<Raw>,
     /// Memory for the next `items`, primitives and points.
     spare: Vec<Raw>,
@@ -332,6 +395,8 @@ struct Doc {
     fans: pair::Fans,
     stacks: via_stacks::Stacks,
     measured: tune::Measured,
+    cutters: recut::Cutters,
+    optimized: track_drag::optimize::Tally,
     classes_known: nets::Classes,
     airwires: ratsnest::Known,
     sheet_nets: sheet_nets::SheetNets,
@@ -341,6 +406,7 @@ struct Open {
     h: u64,
     project: String,
     folder: PathBuf,
+    file: PathBuf,
     views: std::sync::atomic::AtomicUsize,
     /// As they were when it was opened, for further views.
     kept: std::sync::Mutex<(via_stacks::Stacks, board_text::Fonts)>,
@@ -373,6 +439,11 @@ impl Origin for Open {
         let mut info = kicad_ffi_Info::default();
         status("info", unsafe { api().kb_doc_info(self.h, &mut info) })?;
         Ok(info.dirty != 0)
+    }
+    fn revision(&self) -> R<u64> {
+        let mut info = kicad_ffi_Info::default();
+        status("info", unsafe { api().kb_doc_info(self.h, &mut info) })?;
+        Ok(info.revision)
     }
     fn text(&self) -> R<Vec<u8>> {
         let _turn = agents::person();
@@ -512,6 +583,7 @@ fn open_doc(path: &Path) -> R<Doc> {
             views: Default::default(),
             project: path.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
             folder: path.parent().unwrap_or(Path::new("")).to_owned(),
+            file: path.to_owned(),
             kept: std::sync::Mutex::new(if routable { (via_stacks::Stacks::of_file(path), board_text::Fonts::of_board(path)) } else { Default::default() }),
         }))?;
         R::Ok(doc)
@@ -531,9 +603,15 @@ fn open_doc(path: &Path) -> R<Doc> {
 }
 
 impl Doc {
+    fn invalidate_project_looks(&mut self) {
+        self.layout = None;
+        self.project_gen = self.project_gen.wrapping_add(1);
+        self.looks = look::Looks::default();
+    }
     fn show(&mut self, open: std::sync::Arc<Open>) -> R<()> {
         self.project = open.project.clone();
         self.folder = open.folder.clone();
+        self.file = open.file.clone();
         {
             let kept = open.kept.lock().unwrap_or_else(|e| e.into_inner());
             (self.stacks, self.fonts) = (kept.0.beside(), kept.1.clone());
@@ -573,6 +651,8 @@ impl Doc {
         self.rev = info.revision;
         self.redo_count = info.redo_count;
         self.remote_keys.get_mut().clear();
+        // A document that is read anew can be at the same revision as the one before.
+        self.cutters = Default::default();
         if before.is_some() {
             self.items = std::mem::take(&mut self.spare);
         }
@@ -585,6 +665,7 @@ impl Doc {
         profile.mark("scene_items");
         self.refs = None;
         self.locked.clear();
+        self.version.set(None);
         let (mut steady, before) = match before.map(|b| self.steady(b, info.prim_count as usize)) {
             Some(Ok(steady)) => (Some(steady), None),
             Some(Err(before)) => (None, Some(before)),
@@ -701,9 +782,11 @@ impl Doc {
                 *colors.get(&layer).unwrap_or(&0x9ca3afff)
             };
             let kind = self.items[p.item as usize].kind;
-            let body = (kind == KB_ITEM_SYMBOL && layer == KB_LAYER_SYMBOL as i32)
-                .then(|| self.looks.of_body(self.items[p.item as usize], p.kind == KB_PRIM_TEXT, &mut drawn))
-                .flatten();
+            let (body, body_face) = if kind == KB_ITEM_SYMBOL && layer == KB_LAYER_SYMBOL as i32 {
+                self.looks.of_body(self.items[p.item as usize], p.kind == KB_PRIM_TEXT, &mut drawn)
+            } else {
+                (None, None)
+            };
             let pass = if matches!(info.kind, KB_DOC_SCHEMATIC | KB_DOC_SYMBOL_LIB) {
                 match layer as u32 {
                     // The cross over a part or sheet that is not to be fitted.
@@ -765,7 +848,7 @@ impl Doc {
                 if text.contains("${") || text.contains("@{") {
                     text = self.spelled(&text, self.layer_name(layer), self.sheet_symbol(p.item).as_deref(), &vars);
                 }
-                for (shape, cut) in self.lettering(&p, &text)? {
+                for (shape, cut) in self.lettering(&p, &text, body_face)? {
                     for (shape, color) in self.inked(&p, id, if cut { 0x10161eff } else { color }, shape, body) {
                         out.push((Item { id, layer, color, shape }, p.item));
                     }
@@ -1009,6 +1092,10 @@ impl Doc {
             scene.nets = self.owners.iter().map(|&i| keys[i as usize]).collect();
             self.keep = (plain && self.drills.is_empty()).then(|| recycle::Keep::new(info.revision, ends, keys, spelled));
         }
+        if info.kind == KB_DOC_SCHEMATIC {
+            // For `pin_icons`. Those of a board are many, and nobody asks for them.
+            (self.prims, self.points) = (prims, pts);
+        }
         profile.mark("scene_bounds");
         self.finish(scene)
     }
@@ -1027,6 +1114,7 @@ impl Doc {
                     .map(|layer| layer.id),
             );
         }
+        scene.keep_fills = self.kind == KB_DOC_SCHEMATIC;
         if matches!(self.kind, KB_DOC_BOARD | KB_DOC_SCHEMATIC) {
             self.worksheet(&mut scene);
         }
@@ -1139,6 +1227,25 @@ impl Reader {
         }
         Ok(self)
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn outline_text(
+        at: XY,
+        text: &str,
+        face: &str,
+        wide_mm: f64,
+        high_mm: f64,
+        angle_deg: f64,
+        hjust: i64,
+        vjust: i64,
+        bold: bool,
+        italic: bool,
+        mirror: bool,
+        spacing: f64,
+        files: &str,
+    ) -> Option<(Vec<Vec<XY>>, Vec<Vec<XY>>)> {
+        board_text::outline_text(at, text, face, wide_mm, high_mm, angle_deg, hjust, vjust, bold, italic, mirror, spacing, files)
+    }
 }
 
 fn arc(a: XY, b: XY, c: XY, w: f64) -> Shape {
@@ -1166,6 +1273,7 @@ fn arc(a: XY, b: XY, c: XY, w: f64) -> Shape {
 }
 
 use crate::editors::sexpr;
+use crate::editors::track_corners::Bend;
 use crate::editors::via_stacks::Stack;
 
 fn kind_name(t: Raw) -> &'static str {
@@ -1249,9 +1357,24 @@ impl Doc {
         }
         if let Edit::Rotate { center, degrees, .. } = edit && t.kind == KB_ITEM_IMAGE {
             let mut n = self.expression(t)?;
-            pictures::turn(&mut n, *center, *degrees)?;
+            let board_version = (self.kind == KB_DOC_BOARD)
+                .then(|| self.file_version().ok())
+                .flatten();
+            pictures::turn_for(&mut n, *center, *degrees, board_version)?;
             let text = if self.kind == KB_DOC_SCHEMATIC { sections::as_filed(&n) } else { n.compact() };
             return status("turn", unsafe { a.kb_tx_put(h, tx, hi, lo, text.as_ptr(), text.len()) });
+        }
+        if let Edit::Rotate { center, degrees, .. } = edit
+            && self.kind == KB_DOC_BOARD
+            && t.kind == KB_ITEM_FOOTPRINT
+            && self.file_version().is_ok_and(|v| v < pictures::PICTURE_TRANSFORM_SINCE)
+        {
+            let mut n = self.expression(t)?;
+            if n.all("image").next().is_some() {
+                board_edits::rotate_footprint_with(&mut n, *center, *degrees, self.file_version().ok())?;
+                let text = n.compact();
+                return status("turn", unsafe { a.kb_tx_put(h, tx, hi, lo, text.as_ptr(), text.len()) });
+            }
         }
         if t.kind == KB_ITEM_GRAPHIC && t.prim_count == 0 && matches!(edit, Edit::Move { .. } | Edit::Rotate { .. }) {
             let mut n = self.expression(t)?;
@@ -1282,10 +1405,12 @@ impl Doc {
 
 /// What the undo history calls an edit.
 fn op_label(edit: &Edit) -> &'static str {
+    use crate::editors::recut::Recut;
     use crate::editors::tools::{Corner, Form, Mend, Together};
     match edit {
         Edit::DragTrack { .. } => "Drag",
         Edit::Flip { .. } => "Flip",
+        Edit::Mirrored { .. } | Edit::MirroredAbout { .. } => "Mirror",
         Edit::Duplicate { .. } => "Duplicate",
         Edit::Drag { .. } | Edit::DragTurned { .. } => "Drag",
         Edit::Zone { .. } => "Add zone",
@@ -1297,6 +1422,7 @@ fn op_label(edit: &Edit) -> &'static str {
         Edit::Autoplace { .. } => "Autoplace fields",
         Edit::ChangeText { .. } => "Change to",
         Edit::SwapPlaces { .. } => "Swap",
+        Edit::AlignToGrid { .. } => "Align to grid",
         Edit::SwapLabels { .. } => "Swap labels",
         Edit::Unfold { .. } => "Unfold from bus",
         Edit::PutOn { what, .. } => match what {
@@ -1304,7 +1430,7 @@ fn op_label(edit: &Edit) -> &'static str {
             crate::editors::tools::PutOn::NoConnects => "No connect pins",
             crate::editors::tools::PutOn::Labels(_) => "Label pins",
         },
-        Edit::Sheet { .. } => "Draw sheet",
+        Edit::Sheet { .. } | Edit::SheetFromDesignBlock { .. } => "Draw sheet",
         Edit::SheetPin { .. } => "Add sheet pin",
         Edit::SheetPins { .. } => "Add sheet pins",
         Edit::DropPins { .. } => "Clean up sheet pins",
@@ -1314,6 +1440,11 @@ fn op_label(edit: &Edit) -> &'static str {
             Corner::Chamfer { .. } => "Chamfer",
             Corner::Dogbone { .. } => "Dogbone corners",
             Corner::Extend => "Extend lines to meet",
+        },
+        Edit::OptimizeTracks { .. } => "Optimize tracks",
+        Edit::Recut { how, .. } => match how {
+            Recut::Trim => "Trim shape",
+            Recut::Extend => "Extend line or arc",
         },
         Edit::PutTogether { how, .. } => match how {
             Together::Merge => "Merge outlines",
@@ -1355,6 +1486,7 @@ fn op_label(edit: &Edit) -> &'static str {
             Some(("Locked", _)) => "Unlock",
             Some(("Width", _)) => "Track width",
             Some(("Size", _)) => "Via size",
+            Some((unused_pads::KEY, _)) => "Unused pads",
             _ => "Edit properties",
         },
         _ => "Edit properties",
@@ -1366,6 +1498,13 @@ fn json_result(call: impl FnMut(*mut u8, usize, *mut u64) -> i32) -> R<Value> {
     serde_json::from_slice(&bytes).map_err(|e| format!("Invalid Blood event data: {e}"))
 }
 
+/// Of the circle through three points.
+fn centre([ax, ay]: XY, [bx, by]: XY, [cx, cy]: XY) -> Option<XY> {
+    let (bx, by, cx, cy) = (bx - ax, by - ay, cx - ax, cy - ay);
+    let d = 2. * (bx * cy - by * cx);
+    let (b, c) = (bx * bx + by * by, cx * cx + cy * cy);
+    (d.abs() > 1e-12).then(|| [ax + (cy * b - by * c) / d, ay + (bx * c - cx * b) / d])
+}
 fn uuid_text(hi: u64, lo: u64) -> String {
     let d = format!("{hi:016x}{lo:016x}");
     format!("{}-{}-{}-{}-{}", &d[..8], &d[8..12], &d[12..16], &d[16..20], &d[20..])
@@ -1404,11 +1543,14 @@ impl Doc {
 }
 
 impl Session for Doc {
-    fn route_start(&mut self, path: &Path, at: XY, grid: Option<XY>, layer: &str, reach: f64) -> R<Start> {
+    fn route_start(&mut self, path: &Path, at: XY, grid: Option<XY>, layer: &str, reach: Joining) -> R<Start> {
         self.route_start(path, at, grid, layer, reach)
     }
     fn hold_track(&mut self, ids: &[u64], at: XY, free: bool, alone: bool) -> R<Option<track_drag::Held>> {
         self.hold_track(ids, at, free, alone)
+    }
+    fn grab_point(&mut self, ids: &[u64], at: XY, grid: XY) -> R<XY> {
+        self.grab_point(ids, at, grid)
     }
     fn hold_block(&mut self, ids: &[u64], at: XY) -> R<Option<track_drag::Held>> {
         self.hold_block(ids, at)
@@ -1417,23 +1559,32 @@ impl Session for Doc {
         self.drag_lead(held, to, way)
     }
     fn route_lead(
-        &mut self, net: &str, layer: &str, sizes: routing::Sizes, from: XY, to: XY, raw: XY, straight: bool, way: Way, reach: f64,
+        &mut self, net: &str, layer: &str, sizes: routing::Sizes, from: XY, to: XY, raw: XY, bend: Bend, way: Way, reach: Joining,
     ) -> R<Lead> {
-        self.route_lead(net, layer, sizes, from, to, raw, straight, way, reach)
+        self.route_lead(net, layer, sizes, from, to, raw, bend, way, reach)
     }
     fn tune_lead(&mut self, path: &Path, at: XY, layer: &str, reach: f64, spec: &TuneSpec) -> R<Option<Tuned>> {
         self.tune_lead(path, at, layer, reach, spec)
     }
-    fn pair_start(&mut self, path: &Path, at: XY, layer: &str, reach: f64) -> R<PairStart> {
-        self.pair_start(path, at, layer, reach)
+    fn optimized(&self) -> track_drag::optimize::Tally {
+        self.optimized
+    }
+    fn recut_lead(&mut self, ids: &[u64], at: XY, how: crate::editors::recut::Recut, unseen: u16) -> R<Option<crate::editors::recut::Lead>> {
+        self.recut_lead(ids, at, how, unseen)
+    }
+    fn pair_start(&mut self, path: &Path, at: XY, grid: Option<XY>, layer: &str, reach: Joining) -> R<PairStart> {
+        self.pair_start(path, at, grid, layer, reach)
     }
     fn pair_lead(
-        &mut self, nets: &Two<String>, leg: &PairLeg, sizes: PairSizes, to: XY, raw: XY, straight: bool, way: Way, reach: f64, vias: Option<&crate::editors::tools::Span>,
+        &mut self, nets: &Two<String>, leg: &PairLeg, sizes: PairSizes, to: XY, raw: XY, straight: bool, way: Way, reach: Joining, vias: Option<&crate::editors::tools::Span>,
     ) -> R<PairLead> {
-        self.pair_lead(nets, leg, sizes, to, raw, straight, way, reach, vias)
+        self.pair_lead(nets, leg, sizes, to, raw, straight, way, &reach, vias)
     }
     fn check_layer_change(&mut self, from: &str, next: &str, pair: Option<&[String; 2]>, span: Option<&crate::editors::tools::Span>, at: XY, anchor: Option<RouteTarget>) -> R<String> {
         self.check_layer_change(from, next, pair, span, at, anchor)
+    }
+    fn sizes_on(&mut self, net: &str, mate: Option<&str>, layer: &str, at: XY) -> R<Option<Ruled>> {
+        self.ruled_sizes(net, mate, layer, at, true)
     }
     fn via_fits(&mut self, net: &str, at: XY, sizes: routing::Sizes) -> R<bool> {
         self.via_fits(net, at, sizes)
@@ -1450,14 +1601,26 @@ impl Session for Doc {
     fn ghost(&mut self, edits: &[Edit]) -> R<Vec<Item>> {
         Doc::ghost(self, edits)
     }
+    fn special_clip(&mut self, clip: &str, how: paste_special::References, no_nets: bool) -> R<String> {
+        Doc::special_clip(self, clip, how, no_nets)
+    }
+    fn unseen(&mut self, pins: bool, icons: bool, fields: bool) -> R<Vec<Item>> {
+        Doc::unseen(self, pins, icons, fields)
+    }
     fn unit_of(&self, id: u64) -> R<units::Unit> {
         Doc::unit_of(self, id)
     }
     fn class_net(&mut self, id: u64) -> R<Option<String>> {
         Doc::class_net(self, id)
     }
+    fn bus_alias_item(&mut self, id: u64) -> R<Option<super::BusAliasItem>> {
+        Doc::bus_alias_item(self, id)
+    }
     fn all_nets(&mut self) -> R<Vec<String>> {
         Doc::all_nets(self)
+    }
+    fn pins_on(&mut self, net: &str) -> R<Vec<(String, String)>> {
+        Doc::pins_on(self, net)
     }
     fn swappable(&mut self) -> R<std::sync::Arc<Vec<pin_swaps::Swappable>>> {
         let now = (self.revision(), self.here.clone());
@@ -1467,6 +1630,9 @@ impl Session for Doc {
         let pins = std::sync::Arc::new(Doc::swappable(self)?);
         self.known_pins = Some((now, pins.clone()));
         Ok(pins)
+    }
+    fn pin_icons(&self) -> R<Vec<Item>> {
+        Doc::pin_icons(self)
     }
     fn sheet_pin_spots(&mut self) -> R<Vec<(u64, on_pins::PinSpot)>> {
         Doc::sheet_pin_spots(self)
@@ -1481,6 +1647,12 @@ impl Session for Doc {
     fn owner(&self, id: u64) -> R<u64> {
         Doc::owner(self, id)
     }
+    fn mirrorable(&self, ids: &[u64], slanted: bool) -> R<(Vec<u64>, super::Skipped)> {
+        Doc::mirrorable(self, ids, slanted)
+    }
+    fn out_of_sheet(&self, at: XY) -> R<Option<f64>> {
+        Doc::out_of_sheet(self, at)
+    }
     fn free_ends(&mut self) -> R<Vec<loose_ends::LooseEnd>> {
         Doc::free_ends(self)
     }
@@ -1492,6 +1664,37 @@ impl Session for Doc {
     }
     fn sheet_choices(&self, id: u64, key: &str, now: &str) -> Vec<String> {
         Doc::choices(self, id, key, now)
+    }
+    fn filed(&self, id: u64) -> R<super::Filed> {
+        let t = self.raw(id)?;
+        let n = if pieces::is_pad(id) {
+            let (_, at, part) = self.pad_in_file(self.piece_at(id)?)?;
+            part.all("pad").nth(at).cloned().ok_or("The pad is not in its footprint")?
+        } else if matches!(t.kind, KB_ITEM_PIN | KB_ITEM_SHEET_PIN) {
+            // On the sheet these are where the symbol has them, which their own nodes do not say.
+            return Ok(super::Filed { key: "pin".into(), at: [mm(t.at_x), mm(t.at_y)], ..Default::default() });
+        } else {
+            self.node_of(id)?
+        };
+        // `node_of` gives a part's field as a text on the board.
+        let field = pieces::is_piece(id) && !pieces::is_pad(id) && self.kind != KB_DOC_SCHEMATIC && {
+            let part = self.expression(self.get(self.owner(id)?)?)?;
+            part.items()[self.place_in(&part, id)?].key() == "property"
+        };
+        let layers = n.get("layers").or(n.get("layer")).map(|l| l.items()[1..].iter().map(|l| l.text()).collect()).unwrap_or_default();
+        let round = matches!(n.key(), "gr_arc" | "fp_arc") || self.kind == KB_DOC_SCHEMATIC && n.key() == "arc";
+        let bow = || Some([n.xy("start")?, n.xy("mid")?, n.xy("end")?]).and_then(|[a, b, c]| centre(a, b, c));
+        let first = || n.get("pts").or_else(|| n.at(&["polygon", "pts"]))?.xy("xy");
+        let at = if pieces::is_piece(id) { None } else {
+            n.xy("at").or_else(|| if round { bow() } else { None }).or_else(|| n.xy("center")).or_else(|| n.xy("start")).or_else(first)
+        };
+        Ok(super::Filed {
+            // KiCad reads a sheet's polyline of two points as a plain line.
+            key: if n.key() == "polyline" && n.get("pts").is_some_and(|p| p.items().len() == 3) { "line" } else if field { "property" } else { n.key() }.to_owned(),
+            sort: n.get("type").map(|s| s.arg(0)).unwrap_or_default(),
+            layers,
+            at: at.unwrap_or([mm(t.at_x), mm(t.at_y)]),
+        })
     }
     fn uuid(&self, id: u64) -> R<String> {
         let t = self.raw(id)?;
@@ -1561,7 +1764,7 @@ impl Session for Doc {
         (symbols, wires)
     }
     fn reread_project(&mut self) -> R<()> {
-        self.layout = None;
+        Doc::invalidate_project_looks(self);
         self.refresh()
     }
     fn show_classes(&mut self) -> R<bool> {
@@ -1778,6 +1981,7 @@ impl Session for Doc {
         doc.page = self.page.clone();
         doc.layout = self.layout.clone();
         doc.here = self.here.clone();
+        doc.project_gen = self.project_gen;
         doc.place = self.place.clone();
         doc.remote = self.remote.clone();
         doc.fonts = self.fonts.clone();
@@ -1789,18 +1993,26 @@ impl Session for Doc {
     fn install(&mut self, reader: Reader) -> Option<(Vec<Change>, bool)> {
         let Reader { base, unsaved, changes, mut doc } = reader;
         // Item numbers are handed out here too, so a read is only good if nothing was read since.
-        if doc.h != self.h || base != self.rev || doc.here != self.here || doc.place != self.place || doc.remote != self.remote {
+        if doc.h != self.h
+            || base != self.rev
+            || doc.here != self.here
+            || doc.place != self.place
+            || doc.remote != self.remote
+            || doc.project_gen != self.project_gen
+        {
             return None;
         }
         self.placed.set(doc.placed.get());
         self.remote_keys = std::mem::take(&mut doc.remote_keys);
         self.locked.clear();
+        self.version.set(None);
         self.refs = None;
         self.rev = doc.rev;
         self.redo_count = doc.redo_count;
         self.kind = doc.kind;
         self.groups = std::mem::take(&mut doc.groups);
         self.items = std::mem::take(&mut doc.items);
+        self.cutters = Default::default();
         self.ids = std::mem::take(&mut doc.ids);
         self.index = std::mem::take(&mut doc.index);
         self.stable = std::mem::take(&mut doc.stable);
@@ -1848,6 +2060,17 @@ impl Session for Doc {
 
     fn mark_saved(&mut self) -> R<()> {
         status("mark saved", unsafe { api().kb_doc_mark_saved(self.h) })
+    }
+    fn mark_saved_at(&mut self, revision: u64) -> R<()> {
+        status("mark saved", unsafe { api().doc_mark_saved_at(self.h, revision) }.ok_or("The engine is older than this app")?)
+    }
+    fn saved_revision(&self) -> R<Option<u64>> {
+        let mut revision = 0;
+        let Some(code) = (unsafe { api().doc_saved_revision(self.h, &mut revision) }) else { return Ok(None) };
+        status("saved revision", code).map(|()| Some(revision))
+    }
+    fn saves_behind(&self) -> bool {
+        api().can_mark_saved_at()
     }
     fn zone_read(&mut self, op: &str, input: &Value) -> R<String> {
         let bytes = serde_json::to_vec(input).map_err(|e| e.to_string())?;
@@ -1913,6 +2136,12 @@ impl Session for Doc {
     fn section(&self, name: &str) -> R<crate::editors::sexpr::Sexpr> {
         Doc::section(self, name)
     }
+    fn mend_places(&mut self, actor: &str, path: &Path) -> R<Option<String>> {
+        Doc::mend_places(self, actor, path)
+    }
+    fn board_version(&self) -> R<i64> {
+        self.file_version()
+    }
     fn put_sections(&mut self, actor: &str, label: &str, sections: &[crate::editors::sexpr::Sexpr]) -> R<()> {
         Doc::put_sections(self, actor, label, sections)
     }
@@ -1950,8 +2179,20 @@ impl Session for Doc {
     fn drawings(&mut self) -> R<tidy_drawings::Drawings> {
         Doc::drawings(self)
     }
+    fn numbered(&mut self) -> R<Vec<reannotate::Numbered>> {
+        Doc::numbered(self)
+    }
+    fn rings(&mut self) -> R<Vec<unused_pads::Ring>> {
+        Doc::rings(self)
+    }
     fn counting(&mut self, path: &Path) -> R<statistics::Counting> {
         Doc::counting(self, path)
+    }
+    fn counted(&self, ids: &[u64], entered: Option<u64>) -> Vec<u64> {
+        Doc::counted(self, ids, entered)
+    }
+    fn question(&mut self, path: &Path, item: u64, other: Option<u64>, layer: &str, units: &str) -> R<resolution::Question> {
+        Doc::question(self, path, item, other, layer, units)
     }
     fn all_copper_pieces(&mut self) -> R<cleanup::Copper> {
         Doc::copper_pieces(self)
@@ -1973,6 +2214,9 @@ impl Session for Doc {
     }
     fn mending(&mut self, ids: &[u64], how: crate::editors::tools::Mend) -> R<usize> {
         Ok(self.mend(ids, how)?.1)
+    }
+    fn own_pads(&self, id: u64) -> Vec<u64> {
+        Doc::own_pads(self, id)
     }
     fn pad_place(&self, id: u64) -> R<(u64, usize)> {
         Doc::pad_place(self, id)
@@ -2006,6 +2250,12 @@ impl Session for Doc {
     }
     fn zones(&mut self) -> R<Vec<figures::ZoneLine>> {
         Doc::zones(self)
+    }
+    fn board_zone_names_by_id(&self) -> R<Vec<(u64, String)>> {
+        Doc::board_zone_names_by_id(self)
+    }
+    fn slant_wires(&mut self, free: bool) {
+        self.free_wires = free;
     }
     fn pulled(&mut self, ids: &[u64]) -> R<sheet_drag::Pulled> {
         Doc::pulled(self, ids)
@@ -2044,6 +2294,269 @@ impl Session for Doc {
     }
     fn parent_group(&self, ids: &[u64], expand: bool) -> R<Option<(u64, Vec<u64>)>> {
         self.groups.enclosing(ids, expand)
+    }
+    fn is_group(&self, id: u64) -> bool {
+        self.groups.is_group(id)
+    }
+    fn group_leaves(&self, ids: &[u64]) -> Vec<u64> {
+        self.groups.leaves(ids)
+    }
+    fn promote_in_group(&self, ids: &[u64], entered: Option<u64>) -> Vec<u64> {
+        self.groups.promote_in_group(ids, entered, |id| self.owner(id).ok())
+    }
+    fn promote_contained_in_group(
+        &self,
+        ids: &[u64],
+        entered: Option<u64>,
+        group_fits: &dyn Fn(u64, &[(u64, usize)]) -> bool,
+    ) -> Vec<u64> {
+        self.groups.promote_contained_in_group(
+            ids,
+            entered,
+            |id| self.owner(id).ok(),
+            |gid, leaves| group_fits(gid, leaves),
+        )
+    }
+    fn enter_group_target(&self, ids: &[u64], entered: Option<u64>) -> Option<u64> {
+        self.groups.enter_target(ids, entered)
+    }
+    fn group_op(&mut self, actor: &str, op: &GroupOp) -> R<Vec<u64>> {
+        let (label, batch) = match op {
+            GroupOp::Group(ids, entered) => ("Group items", self.group_items(ids, *entered)?),
+            GroupOp::Ungroup(ids, entered) => ("Ungroup items", self.ungroup_items(ids, *entered)?),
+            GroupOp::Add(ids, entered) => ("Add items to group", self.add_to_group(ids, *entered)?),
+            GroupOp::Remove(ids, entered) => ("Remove items from group", self.remove_from_group(ids, *entered)?),
+            GroupOp::DesignBlockCreate { name, lib_id, member_uuids } => {
+                ("Group Items", self.design_block_create_group(name, lib_id, member_uuids)?)
+            }
+            GroupOp::DesignBlockLink { group_uuid, lib_id } => {
+                ("Set Group Design Block Link", self.design_block_link_group(group_uuid, lib_id)?)
+            }
+            GroupOp::DesignBlockExtend { group_uuid, lib_id, extra_uuids } => {
+                ("Update Design Block Group", self.design_block_extend_group(group_uuid, lib_id, extra_uuids)?)
+            }
+        };
+        self.commit_batch(actor, label, batch)
+    }
+    fn selection_uuids(&self, ids: &[u64], entered: Option<u64>) -> R<Vec<String>> {
+        Doc::selection_uuids(self, ids, entered)
+    }
+    fn inspect_group_properties(&self, ids: &[u64], entered: Option<u64>) -> R<GroupPropertiesInfo> {
+        Doc::inspect_group_properties(self, ids, entered)
+    }
+    fn edit_group_properties(
+        &mut self,
+        actor: &str,
+        target_uuid: &str,
+        name: &str,
+        locked: Option<bool>,
+        lib_id: &str,
+        keep_members: Option<&[String]>,
+    ) -> R<Vec<u64>> {
+        let batch = Doc::edit_group_properties(self, target_uuid, name, locked, lib_id, keep_members)?;
+        self.commit_batch(actor, "Edit Group Properties", batch)
+    }
+    fn toggle_footprint_attr(
+        &mut self,
+        actor: &str,
+        ids: &[u64],
+        flag: FootprintAttr,
+        active_variant: Option<&str>,
+    ) -> R<bool> {
+        Doc::toggle_footprint_attr(self, actor, ids, flag, active_variant)
+    }
+    fn cycle_body_style(&mut self, actor: &str, id: u64) -> R<Option<u32>> {
+        Doc::cycle_body_style(self, actor, id)
+    }
+    fn clear_variant_symbol(
+        &mut self,
+        actor: &str,
+        id: u64,
+        sheet_path: Option<&str>,
+        active_variant: &str,
+    ) -> R<bool> {
+        Doc::clear_variant_symbol(self, actor, id, sheet_path, active_variant)
+    }
+    fn remove_constraints(
+        &mut self,
+        actor: &str,
+        ids: &[u64],
+        entered_group: Option<u64>,
+    ) -> R<usize> {
+        Doc::remove_constraints(self, actor, ids, entered_group)
+    }
+    fn remove_constraint_uuids(&mut self, actor: &str, uuids: &[String]) -> R<usize> {
+        Doc::remove_constraint_uuids(self, actor, uuids)
+    }
+    fn is_power_symbol(&mut self, id: u64) -> R<bool> {
+        Doc::is_power_symbol(self, id)
+    }
+    fn toggle_symbol_attr(
+        &mut self,
+        actor: &str,
+        ids: &[u64],
+        attr: SymbolAttr,
+        sheet_path: Option<&str>,
+        active_variant: Option<&str>,
+    ) -> R<bool> {
+        Doc::toggle_symbol_attr(self, actor, ids, attr, sheet_path, active_variant)
+    }
+    fn justify_text(
+        &mut self,
+        actor: &str,
+        ids: &[u64],
+        horiz: HorizJustify,
+    ) -> R<usize> {
+        Doc::justify_text(self, actor, ids, horiz)
+    }
+    fn copy_pad_settings(&mut self, pad_id: u64) -> R<PadSettings> {
+        Doc::copy_pad_settings(self, pad_id)
+    }
+    fn apply_pad_settings_to(&mut self, actor: &str, pad_ids: &[u64], src: &PadSettings) -> R<usize> {
+        Doc::apply_pad_settings_to(self, actor, pad_ids, src)
+    }
+    fn push_pad_settings_from(&mut self, actor: &str, pad_id: u64, filter: PushPadFilter) -> R<usize> {
+        Doc::push_pad_settings_from(self, actor, pad_id, filter)
+    }
+    fn inspect_swap_pad_nets(&mut self, pad_ids: &[u64]) -> R<Vec<String>> {
+        Doc::inspect_swap_pad_nets(self, pad_ids)
+    }
+    fn swap_pad_nets(&mut self, actor: &str, pad_ids: &[u64], include_connected_pads: bool) -> R<usize> {
+        Doc::swap_pad_nets(self, actor, pad_ids, include_connected_pads)
+    }
+    fn inspect_swap_gate_nets(&mut self, pad_ids: &[u64]) -> R<Vec<String>> {
+        Doc::inspect_swap_gate_nets(self, pad_ids)
+    }
+    fn swap_gate_nets(&mut self, actor: &str, pad_ids: &[u64], include_connected_pads: bool) -> R<usize> {
+        Doc::swap_gate_nets(self, actor, pad_ids, include_connected_pads)
+    }
+    fn commit_apply_design_block(
+        &mut self,
+        actor: &str,
+        diff: &apply_design_block::ApplyBoardDiff,
+    ) -> R<()> {
+        if diff.put_sections.is_empty() && diff.delete_ids.is_empty() && diff.put_items.is_empty() {
+            return Ok(());
+        }
+        let mut keys: Vec<(u64, u64)> =
+            Vec::with_capacity(diff.put_sections.len() + diff.put_items.len());
+        let mut put: Vec<crate::editors::sexpr::Sexpr> =
+            Vec::with_capacity(diff.put_sections.len() + diff.put_items.len());
+        for sec in &diff.put_sections {
+            keys.push(sections::section_id(sec.key())?);
+            put.push(sec.clone());
+        }
+        for (id, item) in &diff.put_items {
+            keys.push(uuid_words(id).ok_or_else(|| format!("Invalid item UUID: {id}"))?);
+            put.push(item.clone());
+        }
+        let gone: Vec<Raw> = diff
+            .delete_ids
+            .iter()
+            .map(|id| {
+                let (uuid_hi, uuid_lo) =
+                    uuid_words(id).ok_or_else(|| format!("Invalid item UUID: {id}"))?;
+                Ok(Raw {
+                    uuid_hi,
+                    uuid_lo,
+                    ..Default::default()
+                })
+            })
+            .collect::<R<_>>()?;
+        let batch = Batch {
+            put,
+            gone,
+            ..Default::default()
+        };
+        self.commit_keyed(
+            actor,
+            "Apply Design Block Layout",
+            batch,
+            keys,
+            clipboard::append_board::filed,
+        )
+        .map(|_| ())
+    }
+    fn edit_table(&mut self, actor: &str, ids: &[u64], op: TableOp, cursor: Option<XY>) -> R<bool> {
+        Doc::edit_table(self, actor, ids, op, cursor)
+    }
+    fn export_table_csv(&self, ids: &[u64], sheet_path: Option<&str>) -> R<String> {
+        Doc::export_table_csv(self, ids, sheet_path)
+    }
+    fn chamfer_corner(&mut self, actor: &str, ids: &[u64], cursor: XY) -> R<()> {
+        Doc::chamfer_corner(self, actor, ids, cursor)
+    }
+    fn board_sheet_paths(&mut self) -> R<Vec<(String, String)>> {
+        let mut all_items = Vec::new();
+        for (i, &t) in self.items.iter().enumerate() {
+            if t.parent == KB_NONE {
+                all_items.push((self.ids[i], self.expression(t)?));
+            }
+        }
+        Ok(select_tools::board_sheet_paths(&all_items))
+    }
+    fn board_select(&mut self, op: &BoardSelectOp) -> R<Vec<u64>> {
+        let mut all_items = Vec::new();
+        for (i, &t) in self.items.iter().enumerate() {
+            if t.parent == KB_NONE {
+                all_items.push((self.ids[i], self.expression(t)?));
+            }
+        }
+        let parse_root = |doc: &mut Doc| -> R<sexpr::Sexpr> {
+            let bytes = doc.written_out()?;
+            let text = String::from_utf8(bytes).map_err(|e| e.to_string())?;
+            sexpr::parse(&text).map_err(|e| e.to_string())
+        };
+        match op {
+            BoardSelectOp::SameSheet(selected) => {
+                let root = parse_root(self)?;
+                let net_names = select_tools::parse_board_nets(&root);
+                let norm: Vec<u64> = selected
+                    .iter()
+                    .map(|&id| if is_pad(id) { self.owner(id).unwrap_or(id) } else { id })
+                    .collect();
+                select_tools::select_same_sheet(&all_items, &norm, &net_names)
+            }
+            BoardSelectOp::OnSheet(sheet_path) => {
+                let root = parse_root(self)?;
+                let net_names = select_tools::parse_board_nets(&root);
+                Ok(select_tools::select_on_sheet(&all_items, sheet_path, &net_names))
+            }
+            BoardSelectOp::NetChain(selected) => {
+                let root = parse_root(self)?;
+                let net_names = select_tools::parse_board_nets(&root);
+                let chains = select_tools::parse_board_net_chains(&root, &net_names);
+                let mut extra_nets = Vec::new();
+                for &id in selected {
+                    if is_pad(id)
+                        && let Ok(props) = self.properties(id)
+                        && let Some(net) = props.iter().find(|p| p.0 == "Net").map(|p| p.1.clone())
+                        && !net.is_empty()
+                    {
+                        extra_nets.push(net);
+                    }
+                }
+                select_tools::select_net_chain(&all_items, selected, &extra_nets, &net_names, &chains)
+            }
+            BoardSelectOp::Filter { selected, kinds, keep_locked, keep_unlocked } => {
+                let filter = select_tools::SelectionFilter {
+                    kinds: kinds.clone(),
+                    keep_locked: *keep_locked,
+                    keep_unlocked: *keep_unlocked,
+                };
+                let mut out = select_tools::filter_selection(&all_items, selected, &filter);
+                // Also handle selected pads (which are child items, not top-level).
+                for &id in selected {
+                    if is_pad(id) && kinds.contains("pad") {
+                        let locked = self.kind(id).is_ok_and(|(_, l)| l);
+                        if (locked && *keep_locked) || (!locked && *keep_unlocked) {
+                            out.push(id);
+                        }
+                    }
+                }
+                Ok(out)
+            }
+        }
     }
     fn connection(&mut self, ids: &[u64], reach: Option<Reach>) -> R<Vec<u64>> {
         Doc::connection(self, ids, reach)
@@ -2088,8 +2601,8 @@ impl Session for Doc {
     fn loose(&mut self, ids: &[u64]) -> R<Vec<Loose>> {
         Doc::loose(self, ids)
     }
-    fn targets(&mut self, net: &str, from: XY) -> R<Vec<RouteTarget>> {
-        Doc::targets(self, net, from)
+    fn targets(&mut self, net: &str, from: XY, layer: Option<&str>) -> R<Vec<RouteTarget>> {
+        Doc::targets(self, net, from, layer)
     }
     fn connects(&mut self, at: XY) -> R<bool> {
         for i in self.hits(at, 0.01)? {
@@ -2176,8 +2689,12 @@ impl Session for Doc {
             }
             return self.commit_batch(actor, "Route", batch);
         }
-        if let (Edit::DragTrack { ids, from, to, way, free, alone }, KB_DOC_BOARD) = (edit, self.kind) {
-            return self.drag_track(actor, ids, *from, *to, *way, *free, *alone);
+        if let (Edit::DragTrack { ids, from, to, way, free, alone, trail }, KB_DOC_BOARD) = (edit, self.kind) {
+            return self.drag_track(actor, ids, *from, *to, *way, *free, *alone, trail);
+        }
+        if let (Edit::OptimizeTracks { ids, corners }, KB_DOC_BOARD) = (edit, self.kind) {
+            let batch = self.optimize_tracks(ids, *corners)?;
+            return if batch.put.is_empty() && batch.gone.is_empty() { Ok(vec![]) } else { self.commit_batch(actor, op_label(edit), batch) };
         }
         if let (Edit::Reshape { id, points }, KB_DOC_BOARD) = (edit, self.kind) {
             let batch = self.reshape(*id, points)?;
@@ -2280,7 +2797,7 @@ impl Session for Doc {
         let asked = crate::editors::shared::touches(edit).0;
         let (pieces, whole) = self.split_pieces(&asked)?;
         let (label, ids): (&str, &[u64]) = match edit {
-            Edit::Move { .. } => ("Move", &whole),
+            Edit::Move { .. } | Edit::MovePad { .. } => ("Move", &whole),
             Edit::Rotate { .. } => ("Rotate", &whole),
             Edit::Delete { .. } if self.kind == KB_DOC_BOARD => {
                 let mut all = self.groups.deletion(&whole);
@@ -2344,12 +2861,52 @@ impl Session for Doc {
             _ => Ok(vec![]),
         };
         let held = held.and_then(|mut all| {
-            if matches!(edit, Edit::Delete { .. }) && self.kind == KB_DOC_BOARD {
-                let mut batch = board_edits::Batch { gone: ids.iter().map(|id| self.get(*id)).collect::<R<_>>()?, ..Default::default() };
-                self.settle_groups(&mut batch)?;
+            let mut extra_gone = Vec::new();
+            if matches!(self.kind, KB_DOC_BOARD | KB_DOC_SCHEMATIC)
+                && (matches!(edit, Edit::Delete { .. })
+                    || (self.kind == KB_DOC_SCHEMATIC && !spare.is_empty()))
+            {
+                let mut gone_init = if matches!(edit, Edit::Delete { .. }) {
+                    ids.iter().map(|id| self.get(*id)).collect::<R<Vec<_>>>()?
+                } else {
+                    Vec::new()
+                };
+                if self.kind == KB_DOC_SCHEMATIC {
+                    for &(hi, lo) in &spare {
+                        if !gone_init.iter().any(|g| (g.uuid_hi, g.uuid_lo) == (hi, lo)) {
+                            let mut raw: Raw = unsafe { std::mem::zeroed() };
+                            raw.uuid_hi = hi;
+                            raw.uuid_lo = lo;
+                            gone_init.push(raw);
+                        }
+                    }
+                }
+                let init_len = gone_init.len();
+                let mut batch = board_edits::Batch { gone: gone_init, ..Default::default() };
+                if self.kind == KB_DOC_BOARD {
+                    self.settle_groups(&mut batch)?;
+                } else {
+                    self.settle_schematic_groups(&mut batch)?;
+                }
                 all.extend(batch.put);
+                extra_gone.extend(batch.gone.into_iter().skip(init_len));
             }
-            all.iter().chain(&parts).try_for_each(|n| self.stage_node(tx, n))
+            for n in all.iter().chain(&parts) {
+                if self.kind == KB_DOC_SCHEMATIC {
+                    let (hi, lo) = uuid_words(
+                        &board_edits::identity(n).ok_or("The item has no UUID")?.arg(0),
+                    )
+                    .ok_or("Invalid item UUID")?;
+                    let text = sections::as_filed(n);
+                    status("write", unsafe { a.kb_tx_put(self.h, tx, hi, lo, text.as_ptr(), text.len()) })?;
+                } else {
+                    self.stage_node(tx, n)?;
+                }
+            }
+            for g in &extra_gone {
+                status("delete", unsafe { a.kb_tx_delete(self.h, tx, g.uuid_hi, g.uuid_lo) })?;
+            }
+            Ok(())
         });
         if let Err(e) = held.and_then(|()| self.stage_drops(tx)) {
             status("rollback", unsafe { a.kb_tx_rollback(self.h, tx) })?;
@@ -2754,5 +3311,28 @@ impl Document {
         doc.here = Some((project.into(), path.into()));
         doc.refresh()?;
         doc.scene()
+    }
+}
+
+#[cfg(test)]
+mod project_gen_tests {
+    use super::*;
+
+    #[test]
+    fn reread_project_invalidates_classes_and_rejects_stale_reader() {
+        let mut doc = Doc::default();
+        doc.kind = KB_DOC_SCHEMATIC;
+        doc.looks.read = Some((doc.rev, doc.here.clone()));
+
+        // Capture a completed Reader before a project-only write (no sheet revision change).
+        let stale_reader = doc.reader();
+        doc.invalidate_project_looks();
+        assert_eq!(doc.looks.read, None);
+        assert!(doc.install(stale_reader).is_none());
+        assert_eq!(doc.looks.read, None);
+
+        // A Reader created after the project refresh installs cleanly.
+        let fresh_reader = doc.reader();
+        assert!(doc.install(fresh_reader).is_some());
     }
 }

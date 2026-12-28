@@ -19,6 +19,12 @@ pub fn Seg.holds(s: Seg, p: kicad_plot.P) -> bool { pcbnew.parts.away(geom_of(s.
 /// SEG::NearestPoint
 pub fn Seg.nearest(s: Seg, p: kicad_plot.P) -> kicad_plot.P { plot_of(pcbnew.parts.foot(geom_of(s.a), geom_of(s.b), geom_of(p), false)) }
 
+/// SEG::Collinear
+pub fn Seg.along(s: Seg, t: Seg) -> bool {
+    let v = minus(s.b, s.a)
+    size_of(cross_of(v, minus(t.a, s.a))) <= 1 && size_of(cross_of(v, minus(t.b, s.a))) <= 1
+}
+
 /// VECTOR2I::Resize
 pub fn stretched(v: kicad_plot.P, long: i64) -> kicad_plot.P { plot_of(pcbnew.parts.resized(geom_of(v), long)) }
 

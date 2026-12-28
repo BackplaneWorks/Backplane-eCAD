@@ -64,6 +64,9 @@ fn Layers.list(s: Layers) -> Vec<i64> {
 fn Layers.count(s: Layers) -> u64 { s.list().len() }
 
 /// The copper of a board of `n` layers, front to back.
+/// In30.Cu, the last inner layer in KiCad's masks of copper.
+const DEEPEST: i64 = 62
+
 fn copper_of(n: i64) -> Vec<i64> {
     let out: Vec<i64> = [F_CU]
     for i in 1..n - 1 { out.push(2 * i + 2) }
@@ -84,7 +87,7 @@ pub fn layer_text(id: i64) -> str {
 }
 
 @derive(Copy, Eq)
-pub enum Form { Line, Box, Arc, Circle, Poly }
+pub enum Form { Line, Box, Arc, Circle, Poly, Curve }
 
 /// A drawn shape. A circle has its centre in `a` and a point on it in `b`; an arc runs from `a` over `m` to `b`.
 /// `c` is the centre of an arc made from one. `pen`: 0 solid, 1 whatever is usual, 2 dashes, 3 dots, 4 and 5 a dash and one or two dots. `lines`: filled with lines, 1 one way and 2 the other. `rings` hold an outline and then its holes.
@@ -121,6 +124,8 @@ pub struct Pad {
     paste: Option<i64> = .None, share: Option<f64> = .None, mask: Option<i64> = .None, clear: Option<i64> = .None, tent_front: Option<bool> = .None, tent_back: Option<bool> = .None
     locked: bool = false, die: i64 = 0, die_delay: i64 = 0, contact: bool = false, more: bool = false, odd: bool = false, tear: bool = false, stamp: u64 = 0
     custom_props: Vec<(str, str)> = []
+    /// `trimmed` when it has no land on inner layers where nothing meets it; `flashed` are the layers where a zone does.
+    trimmed: bool = false, flashed: Vec<i64> = []
 }
 
 /// A zone or a rule area. `join`: 0 with spokes, 1 whole, 2 not at all, 3 with spokes only at holes. `islands`: 0 all go, 1 all stay, 2 those smaller than `least` go.
@@ -144,7 +149,17 @@ pub struct Words {
     text: str, layer: i64, at: kicad_plot.P, angle: f64 = 0.0, wide: i64, high: i64, pen: i64 = 0, bold: bool = false, italic: bool = false
     mirror: bool = false, across: i64 = 0, down: i64 = 0, face: str = "", knock: bool = false, free: bool = false, hidden: bool = false
     boxed: bool = false, room: kicad_plot.P, margin: i64 = 0, stamp: u64 = 0, locked: bool = false
+    /// How far apart its lines are, of what is usual.
+    spacing: f64 = 1.0
+    /// How it is drawn as a barcode, if it is one: `wide` and `high` are the size of all of it.
+    bars: Option<Bars> = .None
+    /// The letters that are saved with it as they stand, for a text that reads otherwise once KiCad opens the board.
+    letters: str = ""
 }
+
+/// A barcode's kind in KiCad's words, and its margins, for one drawn light on dark.
+/// `own` is its place in the footprint it belongs to.
+pub struct Bars { kind: str, margin: kicad_plot.P, own: kicad_plot.P = pt(0, 0) }
 
 /// A 3D body; `outside` when its file is not kept in the board.
 pub struct Shape3 { file: str, offset: P3, turn: P3, opacity: f64, outside: bool = false, scale: Option<P3> = .None }
@@ -162,10 +177,13 @@ pub struct Bundle { name: str, foots: Vec<u64> = [], tracks: Vec<u64> = [], vias
 /// `baked` when those are written the way KiCad has them on a board.
 /// `listed` for one that is only on the board, but still in its lists of parts.
 /// `more` are its fields after the value, all of them when there is any. `ties` are the pads that join nets.
+/// A raster reference image (`(image ...)`), on the board or inside a footprint.
+pub struct RefImage { at: kicad_plot.P, layer: i64, angle: f64 = 0.0, scale: f64 = 1.0, opacity: f64 = 1.0, locked: bool = false, data: str }
+
 pub struct Foot {
-    lib: str, name: str, back: bool, at: kicad_plot.P, angle: f64, locked: bool = false, height: i64 = 0, reference: Words, value: Words
+    lib: str, name: str, back: bool, layer: Option<i64> = .None, at: kicad_plot.P, angle: f64, locked: bool = false, height: i64 = 0, reference: Words, value: Words
     path: str = "", sheet: str = "", sheet_file: str = "", smd: bool = false, through: bool = false, board_only: bool = false, listed: bool = false
-    drawn: Vec<Drawn> = [], texts: Vec<Words> = [], pads: Vec<Pad> = [], zones: Vec<Zone> = []
+    drawn: Vec<Drawn> = [], texts: Vec<Words> = [], images: Vec<RefImage> = [], pads: Vec<Pad> = [], zones: Vec<Zone> = []
     shapes: Vec<Shape3> = [], files: Vec<(str, u64)> = [], stack: Vec<i64> = [], turned_over: bool = false
     own_frame: bool = false, baked: bool = false, about: str = "", more: Vec<(str, Words)> = [], groups: Vec<Group> = [], ties: Vec<str> = [], stamp: u64 = 0
     /// Whether KiCad follows the arcs of its outlines in the footprint's own coordinates, and not in the board's.
@@ -181,6 +199,8 @@ pub struct Via {
     at: kicad_plot.P, size: i64, drill: i64, from: i64, to: i64, kind: u64, net: u64, locked: bool, tent_front: bool, tent_back: bool
     mode: u64, sizes: Vec<(i64, i64)>, usual_tents: bool = false, tents: str = "", tear: bool = false, stamp: u64 = 0
     custom_props: Vec<(str, str)> = []
+    /// As those of a pad.
+    trimmed: bool = false, flashed: Vec<i64> = []
 }
 
 pub struct Track { a: kicad_plot.P, m: kicad_plot.P, b: kicad_plot.P, center: kicad_plot.P, round: bool, width: i64, layer: i64, net: u64, union: u64 = 0, stamp: u64 = 0, locked: bool = false }
@@ -205,6 +225,15 @@ fn Foot.seen_from(f: Foot, p: kicad_plot.P) -> kicad_plot.P {
     let v = kicad_plot.spin(kicad_plot.PF { x: (p.x - f.at.x).to_f64(), y: (p.y - f.at.y).to_f64() }, -f.angle)
     pt(nearest(v.x), nearest(v.y))
 }
+
+/// Where a text box from `at` of the size `room` begins as its part sees it: its sides stay upright and only its middle turns.
+fn Foot.box_inside(f: Foot, at: kicad_plot.P, room: kicad_plot.P) -> kicad_plot.P {
+    let half = pt(room.x / 2, room.y / 2)
+    minus(f.inside(plus(at, half)), half)
+}
+
+/// The angle of a text box as its part sees it, which KiCad leaves below 0.
+fn Foot.box_angle(f: Foot, angle: f64) -> f64 { turned(angle) - (if f.angle > 180.0 { f.angle - 360.0 } else { f.angle }) }
 
 fn Foot.outside(f: Foot, p: kicad_plot.P) -> kicad_plot.P {
     let v = kicad_plot.spin(kicad_plot.PF { x: p.x.to_f64(), y: p.y.to_f64() }, f.angle)
@@ -300,6 +329,14 @@ fn Drawn.area(d: Drawn, error: i64, outside: bool = false) -> kicad_plot.PolySet
             if d.rings.len() > 1 { whole = whole.fractured() }
             if d.width > 0 { whole = whole.grown(d.width / 2 + (if outside { error } else { 0 }), kicad_plot.Corners.Round, error) }
             out.append(whole)
+        }
+        .Curve => {
+            let pts = kicad_plot.curve_points(d.a, d.m, d.c ?? d.b, d.b, error)
+            for i in 1..pts.len() {
+                let p0 = pt(nearest(pts[i - 1].x), nearest(pts[i - 1].y))
+                let p1 = pt(nearest(pts[i].x), nearest(pts[i].y))
+                out.oval(p0, p1, d.width, error, 0, outside)
+            }
         }
     }
     out

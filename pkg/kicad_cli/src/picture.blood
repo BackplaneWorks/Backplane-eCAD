@@ -64,7 +64,41 @@ priv fn picture(t: kicad_sexpr.Tree, version: str, board: bool, lower: bool) -> 
     for x in t.parts() {
         if is_list(x, "scale") { continue }
         if !told && (is_list(x, "uuid") || is_list(x, "data") || is_list(x, "locked")) { out.push(node("scale", eeschema.sim.general(scale))); told = true }
-        out.push(x.clone())
+        out.push(if is_list(x, "data") { data_rows(raw) } else { x.clone() })
+    }
+    .List(move out)
+}
+
+/// The bytes of a picture in the rows of 76 characters KiCad writes them in.
+priv fn data_rows(raw: [u8]) -> kicad_sexpr.Tree {
+    let code = pcbnew.embedded_codec.base64(raw)
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("data")]
+    let from: u64 = 0
+    while from < code.len() {
+        let end = std.num.min(from + 76, code.len())
+        out.push(kicad_sexpr.atom("\"${code[from..end]}\""))
+        from = end
+    }
+    .List(move out)
+}
+
+/// The picture `t` of a sheet as KiCad writes it.
+priv fn placed_picture(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree { picture_in_order(t, ["at", "rotate", "scale", "opacity", "uuid", "locked", "data"]) }
+
+/// The picture `t` with its parts by `names`: its turn from 0 up to 360 degrees, and how much one sees of it when that is
+/// not all.
+priv fn picture_in_order(t: kicad_sexpr.Tree, names: [str]) -> kicad_sexpr.Tree {
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("image")]
+    for name in names {
+        let x = t.find(name) ?? continue
+        if name == "rotate" {
+            let turn = number(x.arg(0))
+            turn = turn - std.f64.floor(turn / 360.0) * 360.0
+            if turn != 0.0 { out.push(node("rotate", eeschema.sim.general_to(turn, 10))) }
+        } else if name == "opacity" {
+            let seen = std.f64.max(number(x.arg(0)), 0.0)
+            if seen < 1.0 { out.push(node("opacity", eeschema.sim.general(seen))) }
+        } else if name != "locked" || x.arg(0) != "no" { out.push(x.clone()) }
     }
     .List(move out)
 }
@@ -72,7 +106,7 @@ priv fn picture(t: kicad_sexpr.Tree, version: str, board: bool, lower: bool) -> 
 /// `t` with every picture on the board and in its footprints as `picture` has it.
 priv fn pictures(t: kicad_sexpr.Tree, version: str, lower: bool) -> kicad_sexpr.Tree {
     let out: Vec<kicad_sexpr.Tree> = []
-    for x in t.parts() { out.push(if is_list(x, "image") { picture(x, version, true, lower) } else if is_list(x, "footprint") { pictures(x, version, lower) } else { x.clone() }) }
+    for x in t.parts() { out.push(if is_list(x, "image") { picture_in_order(picture(x, version, true, lower), ["at", "layer", "rotate", "scale", "opacity", "locked", "data", "uuid", "custom_property"]) } else if is_list(x, "footprint") { pictures(x, version, lower) } else { x.clone() }) }
     .List(move out)
 }
 
@@ -94,4 +128,20 @@ test "dots per inch of a picture" {
     let c = picture_dots(sample(72, 0))
     assert c.now == 72.0 && c.old == 72.0
     assert picture_dots(sample(50, 1)).now == 300.0
+}
+
+test "the bytes of a picture in rows" {
+    let long = std.bytes.Bytes.new()
+    for _ in 0..40 { long.push_str("QUJD") }
+    let t = kicad_sexpr.tree("(image (at 1 2) (data \"${long.into_str_lossy()}\"))") catch { _ => { assert false; .List([]) } }
+    let q = picture(t, "20261001", false, false).find("data") ?? kicad_sexpr.atom("none")
+    assert q.items().len() == 4 && q.arg(0).len() == 76 && q.arg(2).len() == 8
+}
+
+test "a turned and faint picture on a sheet" {
+    let t = kicad_sexpr.tree("(image (opacity .50) (at 1 2) (rotate -90) (uuid \"u\") (locked no) (data \"\"))") catch { _ => { assert false; .List([]) } }
+    let q = placed_picture(t)
+    assert q.value("rotate", 0) == "270" && q.value("opacity", 0) == "0.5" && q.find("locked").is_none() && q.parts()[2].is("rotate")
+    let plain = kicad_sexpr.tree("(image (at 1 2) (rotate 360) (opacity 2))") catch { _ => { assert false; .List([]) } }
+    assert placed_picture(plain).parts().len() == 2
 }

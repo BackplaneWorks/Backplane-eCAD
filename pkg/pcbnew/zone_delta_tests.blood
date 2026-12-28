@@ -21,11 +21,11 @@ test "three actors merge from the same snapshot and undo independently" {
         return }
     let ns = kicad_sexpr.parse(text) ?? []
     let rows = pcbnew.zone_io.query(text, ns, "F.Cu", .None) ?? []
-    let .Some(a) = prepare(src.doc, "power", 0, [request(rows[0])]) else { assert false
+    let .Some(a) = prepare(src, "power", 0, [request(rows[0])]) else { assert false
         return }
-    let .Some(b) = prepare(src.doc, "rf", 0, [request(rows[1])]) else { assert false
+    let .Some(b) = prepare(src, "rf", 0, [request(rows[1])]) else { assert false
         return }
-    let .Some(c) = prepare(src.doc, "", 0, [request(rows[2])]) else { assert false
+    let .Some(c) = prepare(src, "", 0, [request(rows[2])]) else { assert false
         return }
     let log = journal()
     assert apply(mut src.doc, mut log, 5, a).changed == 1
@@ -47,7 +47,7 @@ test "late human lease blocks entire batch and expired leases permit retry" {
         return }
     let ns = kicad_sexpr.parse(text) ?? []
     let rows = pcbnew.zone_io.query(text, ns, "F.Cu", .None) ?? []
-    let .Some(batch) = prepare(src.doc, "rf", 0, [request(rows[0]), request(rows[1])]) else { assert false
+    let .Some(batch) = prepare(src, "rf", 0, [request(rows[0]), request(rows[1])]) else { assert false
         return }
     let log = journal()
     let area = footprint_of_change(batch).dirty_bbox[1]
@@ -83,9 +83,9 @@ test "a foreign route invalidates nearby copper and permits a distant zone" {
         return }
     let ns = kicad_sexpr.parse(s) ?? []
     let rows = pcbnew.zone_io.query(s, ns, "F.Cu", .None) ?? []
-    let .Some(a) = prepare(src.doc, "power", 0, [request(rows[0])]) else { assert false
+    let .Some(a) = prepare(src, "power", 0, [request(rows[0])]) else { assert false
         return }
-    let .Some(b) = prepare(src.doc, "remote", 0, [request(rows[2])]) else { assert false
+    let .Some(b) = prepare(src, "remote", 0, [request(rows[2])]) else { assert false
         return }
     let log = journal()
     let id = "00000000-0000-0000-0000-000000000004"
@@ -121,14 +121,14 @@ test "multilayer zone replacements group by uuid and reject duplicate uuid+layer
         pcbnew.polygon.point(2000000, 4000000)
     ] }
     // Duplicate (uuid, layer) must still be rejected.
-    let dup = prepare(src.doc, "agent", 0, [
+    let dup = prepare(src, "agent", 0, [
         Replacement { uuid: uid.clone(), layer: "F.Cu", pours: [p_f.clone()] },
         Replacement { uuid: uid.clone(), layer: "F.Cu", pours: [p_b.clone()] }
     ])
     assert dup.is_none()
 
     // Distinct layers on the same multi-layer zone UUID succeed in one atomic edit.
-    let .Some(delta) = prepare(src.doc, "agent", 0, [
+    let .Some(delta) = prepare(src, "agent", 0, [
         Replacement { uuid: uid.clone(), layer: "F.Cu", pours: [p_f.clone()] },
         Replacement { uuid: uid.clone(), layer: "B.Cu", pours: [p_b.clone()] }
     ]) else { assert false
@@ -158,4 +158,26 @@ test "multilayer zone replacements group by uuid and reject duplicate uuid+layer
 
     assert kicad_doc.undo(mut src.doc, "agent")
     assert (kicad_doc.render(src) ?? "") == orig
+}
+
+test "a refill of an older file marks the copper of both layers whole in one edit" {
+    let uid = "00000000-0000-0000-0000-000000000010"
+    let zone = "(zone (net \"GND\") (layers \"F.Cu\" \"B.Cu\") (uuid \"$uid\") (min_thickness 0.25) (polygon (pts (xy 0 0) (xy 6 0) (xy 6 6))))"
+    let pour = pcbnew.zone_io.Pour { points: pcbnew.polygon.rectangle(1000000, 1000000, 5000000, 5000000) }
+    let changes: Vec<Replacement> = []
+    for layer in ["F.Cu", "B.Cu"] { changes.push(Replacement { uuid: uid.clone(), layer: layer.clone(), pours: [pour.clone()] }) }
+    for version in ["20241229", "20250210"] {
+        let src = kicad_doc.open("# (version 20261031)\n (kicad_pcb (version $version) $zone)")?
+        // Neither a comment nor a space in the head hides it.
+        for head in ["(kicad_pcb (version $version)", "(kicad_pcb # (version 20261031)\n (version $version)", "(kicad_pcb ( version $version)"] {
+            assert kicad_doc.file_version(kicad_doc.open("$head)")?) == std.num.parse_u64(version)?
+        }
+        assert kicad_doc.file_version(src) == std.num.parse_u64(version)?
+        let .Some(delta) = prepare(src, "agent", 0, changes.clone()) else { assert false; return }
+        let log = journal()
+        assert apply(mut src.doc, mut log, 0, delta).status == "OK"
+        let text = kicad_doc.render(src)?
+        assert text.contains("(filled_areas_thickness no)") == (version == "20241229")
+        for layer in ["F.Cu", "B.Cu"] { assert text.contains("(filled_polygon (layer \"$layer\")") }
+    }
 }

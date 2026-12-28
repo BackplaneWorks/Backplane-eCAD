@@ -324,14 +324,82 @@ fn renewed(placed: &Sexpr, def: &Sexpr, lib: &str, how: &Renewal, numbers: &mut 
     Ok((out, what))
 }
 /// The pins that the library has, and none of the other functions that it no longer has.
+/// Preserves duplicate-number pin UUIDs in saved order (`sch_symbol.cpp:1148-1164,1220-1255`).
 fn renew_pins(out: &mut Sexpr, def: &Sexpr, how: &Renewal, what: &mut BTreeSet<&'static str>) {
-    let theirs: Vec<&Sexpr> = def.all("symbol").flat_map(|s| s.all("pin")).collect();
-    let mut order: Vec<String> = theirs.iter().map(|p| word(p, "number")).collect();
-    let mut seen = HashSet::new();
-    order.retain(|n| seen.insert(n.clone()));
-    let own: HashSet<String> = out.all("pin").map(|p| p.arg(0)).collect();
-    if own != seen {
-        let pins: Vec<Sexpr> = order.iter().map(|n| out.all("pin").find(|p| p.arg(0) == *n).cloned().unwrap_or_else(|| list("pin", [quote(n), placement::fresh()]))).collect();
+    let body_style = out
+        .get("body_style")
+        .or_else(|| out.get("convert"))
+        .and_then(|n| n.arg(0).parse::<u32>().ok())
+        .unwrap_or(1);
+    let matches_style = |sub: &Sexpr| {
+        let name = sub.arg(0);
+        let style = name
+            .rsplit('_')
+            .next()
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+        style == 0 || style == body_style
+    };
+    let theirs: Vec<&Sexpr> = def
+        .all("symbol")
+        .filter(|s| matches_style(s))
+        .flat_map(|s| s.all("pin"))
+        .collect();
+    let order: Vec<String> = theirs.iter().map(|p| word(p, "number")).collect();
+    let mut want_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for n in &order {
+        *want_counts.entry(n.as_str()).or_default() += 1;
+    }
+    let mut own_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for p in out.all("pin") {
+        *own_counts.entry(p.arg(0)).or_default() += 1;
+    }
+    let counts_match = own_counts.len() == want_counts.len()
+        && want_counts
+            .iter()
+            .all(|(k, &v)| own_counts.get(*k).copied() == Some(v));
+    if !counts_match {
+        // Two-pass match (`sch_symbol.cpp:1255-1339`):
+        // 1. Reserve exact pin-number matches in saved order.
+        // 2. Reuse any remaining unmatched old pins in saved order (renumbering and clearing
+        //    stale alternates) before minting fresh UUIDs.
+        let old_pins: Vec<Sexpr> = out.all("pin").cloned().collect();
+        let mut by_num: HashMap<String, std::collections::VecDeque<usize>> = HashMap::new();
+        for (idx, p) in old_pins.iter().enumerate() {
+            by_num.entry(p.arg(0)).or_default().push_back(idx);
+        }
+        let mut used = vec![false; old_pins.len()];
+        let mut assigned: Vec<Option<Sexpr>> = Vec::with_capacity(order.len());
+        for n in &order {
+            if let Some(idx) = by_num.get_mut(n).and_then(|q| q.pop_front()) {
+                used[idx] = true;
+                assigned.push(Some(old_pins[idx].clone()));
+            } else {
+                assigned.push(None);
+            }
+        }
+        let mut unmatched: std::collections::VecDeque<Sexpr> = old_pins
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, p)| (!used[i]).then_some(p))
+            .collect();
+        let pins: Vec<Sexpr> = order
+            .iter()
+            .zip(assigned)
+            .map(|(n, slot)| match slot {
+                Some(p) => p,
+                None => match unmatched.pop_front() {
+                    Some(mut reused) => {
+                        if reused.items().len() > 1 {
+                            reused.items_mut()[1] = quote(n);
+                        }
+                        reused.items_mut().retain(|c| c.key() != "alternate");
+                        reused
+                    }
+                    None => list("pin", [quote(n), placement::fresh()]),
+                },
+            })
+            .collect();
         out.items_mut().retain(|n| n.key() != "pin");
         let at = out.items().iter().position(|n| n.key() == "instances").unwrap_or(out.items().len());
         out.items_mut().splice(at..at, pins);

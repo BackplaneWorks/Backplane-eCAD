@@ -1,0 +1,124 @@
+namespace kicad_import
+
+/// A record: its kind and the numbers after its length.
+fn emf_test_record(mut d: Vec<u8>, kind: u64, v: [i64]) {
+    let all: Vec<i64> = [kind.to_i64(), v.len().to_i64() * 4 + 8]
+    for x in v { all.push(x) }
+    for x in all { for k in 0..4i64 { d.push((x >> 8 * k & 255).to_u8()) } }
+}
+
+/// A drawing of 20 by 10 with these records and an end.
+fn emf_test_file(records: [u8]) -> Vec<u8> {
+    let d: Vec<u8> = []
+    let n = 108 + records.len() + 20
+    emf_test_record(mut d, 1, [0, 0, 20, 10, 0, 0, 0, 0, 0x464D4520, 0x10000, n.to_i64(), 3, 5, 0, 0, 0, 1000, 1000, 100, 100, 0, 0, 0, 0, 0])
+    for b in records { d.push(b) }
+    emf_test_record(mut d, 14, [0, 16, 20])
+    d
+}
+
+/// An older metafile with this one in two pieces.
+fn emf_test_carried(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let put = 0u64
+    for w in [1u64, 9, 0x300, 0, 0, 0, 999, 0, 0] { out.push((w & 255).to_u8()); out.push((w >> 8).to_u8()) }
+    for part in 0..2 {
+        let size: u64 = if part == 0 { 50 } else { d.len() - 50 }
+        put += size
+        let words = (size + 44) / 2
+        for (v, n) in [(words, 4u64), (0x626u64, 2u64), (15, 2), (size + 34, 2), (0x43464D57, 4), (1, 4), (0x10000, 4), (0, 2), (0, 4), (2, 4), (size, 4), (d.len() - put, 4), (d.len(), 4)] { for k in 0..n { out.push((v >> 8 * k & 255).to_u8()) } }
+        for b in d[put - size..put] { out.push(b) }
+    }
+    for v in [3u8, 0, 0, 0, 0, 0] { out.push(v) }
+    out
+}
+
+test "a newer metafile in the comments of an older one" {
+    let d = emf_test_file([])
+    let w = emf_test_carried(d)
+    assert wmf_inner(w) == d
+    // Pieces that do not belong together are none.
+    w[18 + 28] = 3
+    assert wmf_inner(w).is_empty()
+    assert wmf_inner(emf_test_carried(d)[0..60]).is_empty()
+}
+
+test "an enhanced metafile as SVG text" {
+    let r: Vec<u8> = []
+    // A red brush, no pen, a box, and a line in a dashed pen.
+    emf_test_record(mut r, 39, [1, 0, 0x0000FF, 0])
+    emf_test_record(mut r, 37, [1])
+    emf_test_record(mut r, 37, [0x80000008])
+    emf_test_record(mut r, 43, [0, 0, 10, 10])
+    emf_test_record(mut r, 38, [2, 1, 2, 0, 0x00FF00])
+    emf_test_record(mut r, 37, [2])
+    emf_test_record(mut r, 27, [1, 2])
+    emf_test_record(mut r, 54, [19, 2])
+    let fonts = EmfFonts.new()
+    let s = std.bytes.Bytes.new()
+    for b in emf_svg(emf_test_file(r), 40, 20, mut fonts)? { s.push_byte(b) }
+    let text = s.into_str_lossy()
+    assert text.starts_with("<?xml version=\"1.0\"  encoding=\"UTF-8\" standalone=\"no\"?>\n<svg version=\"1.1\" xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" width=\"40.0000\" height=\"20.0000\">\n<g transform=\"translate(-0.0000, -0.0000)\">\n")
+    assert text.contains("<rect x=\"0.0000\" y=\"0.0000\" width=\"20.0000\" height=\"20.0000\"  fill=\"#FF0000\" stroke-width=\"1px\" stroke=\"#FF0000\" />\n")
+    assert text.contains("<path d=\"M 2.0000,4.0000 L 38.0000,4.0000 \" stroke=\"#00FF00\" stroke-width=\"2.0000\" stroke-dasharray=\"20.0000,20.0000\"  stroke-linecap=\"round\"  stroke-linejoin=\"round\"  fill=\"none\" />\n")
+    assert text.ends_with("</g>\n</svg>\n")
+    // A record of a kind nobody knows is counted each time KiCad comes to it, one that is too short ends it all.
+    emf_test_record(mut r, 200, [])
+    let _ = emf_svg(emf_test_file(r), 40, 20, mut fonts)?
+    assert fonts.strange == 2
+    emf_test_record(mut r, 54, [1])
+    assert (try emf_svg(emf_test_file(r), 40, 20, mut fonts)).ok() is .None
+}
+
+test "an enhanced metafile painted" {
+    let r: Vec<u8> = []
+    emf_test_record(mut r, 39, [1, 0, 0x0000FF, 0])
+    emf_test_record(mut r, 37, [1])
+    emf_test_record(mut r, 37, [0x80000008])
+    emf_test_record(mut r, 43, [0, 0, 10, 10])
+    let fonts = EmfFonts.new()
+    let .Some(k) = emf_picture(emf_test_file(r), 40, 40, mut fonts)? else { assert false; return }
+    assert k.w == 20 && k.h == 10
+    // The middle of the box is red, what is right of it white.
+    assert k.rgb[(5 * 20 + 5) * 3] == 255 && k.rgb[(5 * 20 + 5) * 3 + 1] == 0 && k.rgb[(5 * 20 + 15) * 3 + 1] == 255
+    // One with nothing in it is no picture, nor is one with a bitmap.
+    assert emf_picture(emf_test_file([]), 40, 40, mut fonts)? is .None
+    // A text without a font has no size and does not show. One with a font needs that, and it is not there: that is left to KiCad.
+    let text: [i64; 18] = [0, 0, 0, 0, 2, 0, 0, 1, 1, 1, 76, 0, 0, 0, 0, 0, 0, 65]
+    emf_test_record(mut r, 84, text)
+    assert emf_picture(emf_test_file(r), 40, 40, mut fonts)? is .Some(_)
+    emf_test_record(mut r, 82, [2, -5, 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    emf_test_record(mut r, 37, [2])
+    emf_test_record(mut r, 84, text)
+    assert (try emf_picture(emf_test_file(r), 40, 40, mut fonts)).ok() is .None
+}
+
+test "numbers the way printf writes them" {
+    let s = std.bytes.Bytes.new()
+    for v in [1.5f64, -0.0, 18446744073709551616.0, -1e22] { push_four(mut s, v); s.push_byte(' ') }
+    assert s.into_str_lossy() == "1.5000 -0.0000 18446744073709551616.0000 -10000000000000000000000.0000 "
+}
+
+test "which font stands for another" {
+    assert emf_font(["Calibri"], 80, false) == 4 && emf_font(["Calibri"], 200, false) == 5
+    assert emf_font(["Arial"], 200, true) == 9 && emf_font(["Source Sans Pro"], 80, false) == 0
+    assert emf_font(["Nobody's"], 80, false) == 2
+    assert emf_weight(400) == 80 && emf_weight(700) == 200 && emf_weight(650) == 190
+}
+
+test "cosines and sines as glibc has them" {
+    // The bits of an angle, of its cosine and of its sine; many are not the nearest number there is.
+    for (a, c, s) in [
+        (0xc27c167eu64, 0x3f7b633eu64, 0xbe41810cu64), (0xc0adcf18, 0x3f28a319, 0x3f409b71), (0x4d5aad71, 0x3f5345d1, 0xbf109158), (0x3eb02765, 0x3f70ff56, 0x3eacb2fc), (0xbfffbc3a, 0xbed41a94, 0xbf68ffff), (0x4c3cc7f2, 0xbf7843f6, 0xbe79cee7)
+        (0x3eb90e43, 0x3f6f75b2, 0x3eb50d82), (0x3f70ab76, 0x3f16f631, 0x3f4ec09f), (0x48eb2577, 0x3e87d285, 0xbf76d3f9), (0x4164b6b2, 0xbe208cbb, 0x3f7cd57b), (0x3e383603, 0x3f7bde6e, 0x3e373812), (0x46a51847, 0xbe5b27d0, 0x3f7a117f)
+        (0x3ebb2874, 0x3f6f1606, 0x3eb70489), (0x400c57e0, 0xbf152ce5, 0x3f500b83), (0xc7f7da99, 0x3f74b110, 0x3e967e16), (0xc27dd4ed, 0x3f4f71c0, 0xbf16026e), (0x41420f22, 0x3f67de84, 0xbed90100), (0x48c9b516, 0xbf3a6299, 0x3f2f7d53)
+        (0x3e12fe97, 0x3f7d5dee, 0x3e127d7c), (0xc1a5947f, 0xbe8c180b, 0xbf763afd), (0xc9091c4c, 0x3ef0ecee, 0xbf61e2f4), (0xc2c667bd, 0x3e75d6c4, 0x3f788353), (0x3e73f1b2, 0x3f78c521, 0x3e71a4ae), (0xc3d5ba2d, 0x3f7b00e1, 0xbe4953aa)
+        (0x42d82b62, 0x3e976948, 0x3f748cc7), (0x3f490a22, 0x3f3508ff, 0x3f3500e7), (0x46bbdcb3, 0x3f535df4, 0x3f106e0c), (0xbfd5bb7a, 0xbdca6540, 0xbf7ebf2f), (0xbf5c2f2b, 0x3f270170, 0xbf420605), (0xc38bec7e, 0xbf784d66, 0x3e793897)
+        (0xc1a645df, 0xbeb62ac0, 0xbf6f3f97), (0x42101ec7, 0xbdc8e96e, 0xbf7ec3e2), (0x4dc7ecf4, 0x3edd1b86, 0x3f66e5e1), (0x3f860f25, 0x3efff026, 0x3f5db86a), (0xc1ffe8fa, 0x3f572276, 0xbf0ac16a), (0xcd94789b, 0x3f74413b, 0x3e994e05)
+        (0xc0f8c438, 0x3da3b98d, 0xbf7f2e3e), (0xc22c4d5f, 0x3f1dc6ef, 0x3f49997f), (0xc5fa13ac, 0xbf2e2e53, 0x3f3b9bce), (0xc24fbfdc, 0xbdceaadd, 0xbf7eb177), (0x41f1e8e5, 0x3ec45aaf, 0xbf6c6d0e), (0xc58968f8, 0x3ee44c7b, 0x3f652447)
+        (0x3ecd71d1, 0x3f6baa7a, 0x3ec7f9ca), (0xbedccdb8, 0x3f688f97, 0xbed605ce), (0x4a31d791, 0x3f7e9b81, 0xbdd552fb), (0xc1d85ffb, 0xbeac59ce, 0xbf710f4c), (0xc1118818, 0xbf7243f0, 0xbea57364), (0x484ecfe5, 0x3f2f250a, 0x3f3ab591)
+    ] {
+        let v = std.f32.from_bits(a.to_u32())
+        assert std.f32.to_bits(f32_cos(v)).to_u64() == c && std.f32.to_bits(f32_sin(v)).to_u64() == s
+    }
+}

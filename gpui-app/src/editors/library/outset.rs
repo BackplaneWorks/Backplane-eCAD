@@ -71,6 +71,7 @@ pub(super) enum Asked {
     Outset,
     Cleanup,
     Create,
+    Renumber,
 }
 
 impl LibraryEditor {
@@ -94,6 +95,10 @@ impl LibraryEditor {
     }
     pub(super) fn set_outset(&mut self, row: usize, value: &str) {
         let Some(f) = self.outset.as_mut().and_then(|r| r.get_mut(row)) else { return };
+        if f.kind == FieldKind::Text {
+            f.value = value.trim().into();
+            return;
+        }
         let blank = f.kind == FieldKind::Optional && value.trim().is_empty();
         if blank || value.trim().parse::<f64>().is_ok_and(|v| v.is_finite() && v.abs() <= 1000.) {
             f.value = value.trim().into();
@@ -124,6 +129,7 @@ impl LibraryEditor {
             Asked::Outset => {}
             Asked::Cleanup => return self.make_cleanup(cx),
             Asked::Create => return self.make_convert(cx),
+            Asked::Renumber => return self.begin_numbers(cx),
         }
         let (Some(rows), Some(cell)) = (&self.outset, self.cell()) else { return };
         let picked: Vec<(u64, &Sexpr)> = self.selected.iter().filter_map(|&i| Some((i, node(cell, i)?))).filter(|n| n.1.key() != "property").collect();
@@ -165,6 +171,7 @@ impl LibraryEditor {
             Asked::Outset => ("Outset: draw around the selection", "Draw"),
             Asked::Cleanup => ("Clean up the drawings", "Clean Up"),
             Asked::Create => ("Create from the selection", "Create"),
+            Asked::Renumber => ("Renumber pads", "Start"),
         };
         self.render_ask(title, verb, fields, Self::make_outset, cx)
     }

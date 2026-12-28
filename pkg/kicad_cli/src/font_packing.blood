@@ -1,0 +1,252 @@
+/// The font files that boards, sheets, symbols and footprints carry. With `(embedded_fonts yes)` KiCad packs the fonts of
+/// the texts whenever it saves, and without it forgets those that were packed before.
+namespace kicad_cli.upgrade;
+
+/// Finds font files, and keeps those of this computer once found.
+struct Packer { places: Option<kicad_plot.FontPlaces>, shelf: Vec<kicad_plot.FontShelf>, found: Map<str, kicad_plot.PackedFont> }
+
+fn packer(places: Option<kicad_plot.FontPlaces>) -> Packer { Packer { places: places.clone(), shelf: [], found: Map.new() } }
+
+/// The contents of a `file` record, or nothing when it has none or they are damaged.
+priv fn contents(f: kicad_sexpr.Tree) -> Option<Vec<u8>> {
+    let d = f.find("data") ?? return .None
+    let packed = std.bytes.Bytes.new()
+    for y in d.parts()[1..d.parts().len()] { let part: [u8] = y.raw(); for c in part { if c > ' ' && c != '|' { packed.push_byte(c) } } }
+    if packed.len() == 0 { return .None }
+    let raw = std.enc.base64_decode_vec(packed.view_of(), std.enc.Base64.Standard) catch { _ => return .None }
+    let plain = std.compress.zstd.decompress(raw, 268435456) catch { _ => return .None }
+    if !pcbnew.embedded_codec.verified(plain, f.value("checksum", 0)) { return .None }
+    .Some(move plain)
+}
+
+/// The files a library symbol carries, with the checksums KiCad makes now.
+fn sound_files(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree fails { NoUpgrade } {
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in t.parts() {
+        if !is_list(x, "file") { out.push(x.clone()); continue }
+        let plain = contents(x) ?? fail NoUpgrade { what: "a library symbol with a damaged embedded file" }
+        out.push(x.with("checksum", kicad_sexpr.strings("checksum", [pcbnew.embedded_codec.encode(plain).checksum])))
+    }
+    .List(by_name(out))
+}
+
+/// The record of a file, its contents in lines as KiCad breaks them.
+priv fn file_record(name: str, kind: str, data: [u8]) -> kicad_sexpr.Tree {
+    let e = pcbnew.embedded_codec.encode(data)
+    let rows: Vec<str> = []
+    let at: u64 = 0
+    while at < e.base64.len() {
+        let end = std.num.min(at + 76, e.base64.len())
+        rows.push("${if at == 0 { "|" } else { "" }}${e.base64[at..end]}${if end == e.base64.len() { "|" } else { "" }}")
+        at = end
+    }
+    .List([kicad_sexpr.atom("file"), kicad_sexpr.strings("name", [name.clone()]), node("type", kind), kicad_sexpr.atoms("data", rows), kicad_sexpr.strings("checksum", [e.checksum.clone()])])
+}
+
+/// The files of an `embedded_files` record in the order of their names. Of two with one name the first counts.
+priv fn by_name(rows: [kicad_sexpr.Tree]) -> Vec<kicad_sexpr.Tree> {
+    let all: Map<str, kicad_sexpr.Tree> = Map.new()
+    for x in rows { if is_list(x, "file") && !all.contains(x.value("name", 0)) { all.insert(x.value("name", 0), x.clone()) } }
+    let names = all.keys()
+    names.sort()
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("embedded_files")]
+    for n in names { if all.lookup(n) is .Some(x) { out.push(x) } }
+    out
+}
+
+priv fn files_of(t: kicad_sexpr.Tree) -> Vec<kicad_sexpr.Tree> {
+    let out: Vec<kicad_sexpr.Tree> = []
+    if t.find("embedded_files") is .Some(all) { for x in all.parts() { if is_list(x, "file") { out.push(x.clone()) } } }
+    out
+}
+
+/// `t` with these files after its font setting, or without a record of them when there are none.
+priv fn with_files(t: kicad_sexpr.Tree, files: [kicad_sexpr.Tree]) -> kicad_sexpr.Tree {
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in t.parts() {
+        if is_list(x, "embedded_files") { continue }
+        out.push(x.clone())
+        if is_list(x, "embedded_fonts") && !files.is_empty() { out.push(.List(by_name(files))) }
+    }
+    .List(move out)
+}
+
+/// `files` without the fonts, but for those in `kept`.
+priv fn without_fonts(files: [kicad_sexpr.Tree], kept: Map<str, bool>) -> Vec<kicad_sexpr.Tree> {
+    let out: Vec<kicad_sexpr.Tree> = []
+    for f in files { if f.value("type", 0) != "font" || kept.contains(f.value("name", 0)) { out.push(f.clone()) } }
+    out
+}
+
+/// Whether KiCad reads a word like `bold` in a font as set.
+priv fn is_set(font: kicad_sexpr.Tree, word: str) -> bool {
+    for x in font.parts() { if x.raw() == word { return true } }
+    font.value(word, 0) == "yes"
+}
+
+/// Adds the files for the fonts of `texts` to `files`, but for those that may not be passed on. With `once` a font that is
+/// there under another name is not added again, as KiCad does for footprints alone.
+fn Packer.add(mut p: Packer, mut files: Vec<kicad_sexpr.Tree>, texts: [kicad_sexpr.Tree], once: bool = false) needs { std.sys.Fs } fails { NoUpgrade } {
+    // KiCad unpacks the fonts a design carries under names of their own, and takes them where this computer has none.
+    let held: Vec<(str, Vec<u8>)> = []
+    for f in files {
+        if f.value("type", 0) != "font" { continue }
+        let name = f.value("name", 0)
+        let dot = name.rfind(".") catch { _ => name.len() }
+        if contents(f) is .Some(plain) { held.push(("kicad_embedded_${pcbnew.embedded_codec.encode(plain).checksum}${name[dot..name.len()]}", move plain)) }
+    }
+    let own: Vec<kicad_plot.FontShelf> = []
+    for t in texts {
+        let font = (t.find("effects") ?? continue).find("font") ?? continue
+        let family = font.value("face", 0)
+        if !kicad_plot.is_outline(family) { continue }
+        let (bold, italic) = (is_set(font, "bold"), is_set(font, "italic"))
+        let key = "$family|$bold|$italic"
+        let made: Option<kicad_plot.PackedFont> = if held.is_empty() { p.found.lookup(key) } else { .None }
+        if made is .None {
+            let .Some(places) = p.places else { fail NoUpgrade { what: "fonts to embed" } }
+            if held.is_empty() {
+                if p.shelf.is_empty() { p.shelf.push(kicad_plot.font_shelf(places, []) ?? fail NoUpgrade { what: "fonts to embed on a computer without fontconfig" }) }
+                made = p.shelf[0].file(family, bold, italic)
+                if made is .Some(f) { p.found.insert(key, f.clone()) }
+            } else {
+                if own.is_empty() { own.push(kicad_plot.font_shelf(places, held) ?? fail NoUpgrade { what: "fonts to embed on a computer without fontconfig" }) }
+                made = own[0].file(family, bold, italic)
+            }
+        }
+        let .Some(f) = made else { fail NoUpgrade { what: "the font '$family' to embed" } }
+        if !f.open { continue }
+        let there = false
+        for x in files { if x.value("name", 0) == f.name { there = true } }
+        if there { continue }
+        if once {
+            for x in files { if x.value("type", 0) == "font" && pcbnew.embedded_codec.verified(f.data, x.value("checksum", 0)) { there = true } }
+        }
+        if !there { files.push(file_record(f.name, "font", f.data)) }
+    }
+}
+
+/// `t`, which has a font setting and files of its own, as KiCad saves it with these texts.
+priv fn Packer.fill(mut p: Packer, t: kicad_sexpr.Tree, texts: [kicad_sexpr.Tree], once: bool = false) -> kicad_sexpr.Tree needs { std.sys.Fs } fails { NoUpgrade } {
+    let files = files_of(t)
+    if t.value("embedded_fonts", 0) == "yes" { p.add(mut files, texts, once)? }
+    else { files = without_fonts(files, Map.new()) }
+    if files.is_empty() && files_of(t).is_empty() { return t.clone() }
+    with_files(t, files)
+}
+
+/// The texts of a library symbol whose fonts count: its fields and plain texts, not its text boxes.
+priv fn Packer.symbol(mut p: Packer, t: kicad_sexpr.Tree) -> kicad_sexpr.Tree needs { std.sys.Fs } fails { NoUpgrade } {
+    let texts: Vec<kicad_sexpr.Tree> = []
+    for x in t.parts() {
+        if is_list(x, "property") { texts.push(x.clone()) }
+        if is_list(x, "symbol") { for y in x.parts() { if is_list(y, "text") { texts.push(y.clone()) } } }
+    }
+    p.fill(t, texts)?
+}
+
+/// A symbol library, or a sheet, with the fonts of its library symbols. Those of the sheet itself are not looked at.
+fn symbols_packed(t: kicad_sexpr.Tree, places: Option<kicad_plot.FontPlaces>) -> kicad_sexpr.Tree needs { std.sys.Fs } fails { NoUpgrade } {
+    let p = packer(places)
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in t.parts() {
+        if t.head() == "kicad_symbol_lib" && is_list(x, "symbol") { out.push(p.symbol(x)?) }
+        else if is_list(x, "lib_symbols") {
+            let all: Vec<kicad_sexpr.Tree> = []
+            for y in x.parts() { all.push(if is_list(y, "symbol") { p.symbol(y)? } else { y.clone() }) }
+            out.push(.List(move all))
+        } else { out.push(x.clone()) }
+    }
+    .List(move out)
+}
+
+/// Whether the text of a file has fonts to pack or to forget, or a footprint with files.
+pub fn wants_fonts(src: str) -> bool { src.contains("embedded_fonts yes") || src.contains("embedded_files") }
+
+/// The text of a symbol library or sheet with the fonts of its library symbols.
+pub fn symbol_fonts(text: str, places: Option<kicad_plot.FontPlaces>) -> str needs { std.sys.Fs } fails { NoUpgrade } {
+    if !wants_fonts(text) { return text.clone() }
+    let t = kicad_sexpr.tree(text) catch { _ => fail NoUpgrade { what: "a file that cannot be read" } }
+    symbols_packed(t, places)?.pretty()
+}
+
+/// The texts in `t`, a board or a footprint, that count: those of dimensions too, but not of tables.
+priv fn board_texts(t: kicad_sexpr.Tree) -> Vec<kicad_sexpr.Tree> {
+    let out: Vec<kicad_sexpr.Tree> = []
+    let own = t.is("footprint")
+    for x in t.parts() {
+        if is_list(x, "gr_text") || is_list(x, "gr_text_box") || is_list(x, "fp_text") || is_list(x, "fp_text_box") || (own && is_list(x, "property")) { out.push(x.clone()) }
+        if is_list(x, "dimension") { for y in x.parts() { if is_list(y, "gr_text") || is_list(y, "fp_text") { out.push(y.clone()) } } }
+    }
+    out
+}
+
+/// The footprint of a library with its fonts.
+fn footprint_packed(t: kicad_sexpr.Tree, places: Option<kicad_plot.FontPlaces>) -> kicad_sexpr.Tree needs { std.sys.Fs } fails { NoUpgrade } {
+    let p = packer(places)
+    p.fill(t, board_texts(t), true)?
+}
+
+/// The board with its fonts. The files of its footprints lie in the board's own record, and the footprints only name them.
+fn board_packed(t: kicad_sexpr.Tree, places: Option<kicad_plot.FontPlaces>) -> kicad_sexpr.Tree needs { std.sys.Fs } fails { NoUpgrade } {
+    let named: Map<str, bool> = Map.new()
+    let lifted: Vec<kicad_sexpr.Tree> = []
+    let rows: Vec<kicad_sexpr.Tree> = []
+    for x in t.parts() {
+        if !is_list(x, "footprint") || x.find("embedded_files").is_none() { rows.push(x.clone()); continue }
+        let bare: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("embedded_files")]
+        for f in files_of(x) {
+            named.insert(f.value("name", 0), true)
+            if contents(f).is_some() { lifted.push(f.clone()) }
+            bare.push(f.without(["data"]))
+        }
+        rows.push(x.with("embedded_files", .List(move bare)))
+    }
+    let files = files_of(t)
+    let on = t.value("embedded_fonts", 0) == "yes"
+    if !on { files = without_fonts(files, named) }
+    let p = packer(places)
+    if on { p.add(mut files, board_texts(t))? }
+    for f in lifted { files.push(f.clone()) }
+    let whole: kicad_sexpr.Tree = .List(move rows)
+    // Of files that are only named there is an empty record.
+    if files.is_empty() && (files_of(t).is_empty() || !named.keys().is_empty()) { return if files_of(t).is_empty() { whole } else { whole.with("embedded_files", .List([kicad_sexpr.atom("embedded_files")])) } }
+    with_files(whole, files)
+}
+
+/// The sheets of a design as one: the root sheet has the files of all, and with `on` the fonts of the texts on all.
+fn sheets_packed(sheets: [kicad_sexpr.Tree], on: bool, places: Option<kicad_plot.FontPlaces>) -> kicad_sexpr.Tree needs { std.sys.Fs } fails { NoUpgrade } {
+    let files: Vec<kicad_sexpr.Tree> = []
+    let texts: Vec<kicad_sexpr.Tree> = []
+    for s in sheets {
+        for f in files_of(s) { files.push(f.clone()) }
+        for x in s.parts() { if x is .List(_) { match x.head() { "text" | "text_box" | "label" | "global_label" | "hierarchical_label" | "netclass_flag" => texts.push(x.clone()), _ => {} } } }
+    }
+    let p = packer(places)
+    if on { p.add(mut files, texts)? } else { files = without_fonts(files, Map.new()) }
+    let root = sheets[0].without(["embedded_files", "embedded_fonts"]).items()
+    root.push(node("embedded_fonts", if on { "yes" } else { "no" }))
+    with_files(.List(move root), files)
+}
+
+test "a board without the setting forgets its fonts, but not those a footprint names" {
+    let font = file_record("b.ttf", "font", [1, 2, 3])
+    let other = file_record("a.txt", "other", [4])
+    let head = "(kicad_pcb"
+    let tail = "(embedded_fonts no) (embedded_files ${font.pretty()} ${other.pretty()}))"
+    let names = names_kept(kicad_sexpr.tree("$head $tail") catch { _ => .List([]) })
+    assert names == "a.txt"
+    names = names_kept(kicad_sexpr.tree("$head (footprint \"x\" (embedded_files ${font.pretty()})) (embedded_fonts no))") catch { _ => .List([]) })
+    assert names == "b.ttf"
+    names = names_kept(kicad_sexpr.tree("$head (footprint \"x\" (embedded_files ${font.without(["data"]).pretty()})) $tail") catch { _ => .List([]) })
+    assert names == "a.txt b.ttf"
+}
+
+priv fn names_kept(t: kicad_sexpr.Tree) -> str {
+    let out = ""
+    provide { std.sys.MemFs() } {
+        let done = board_packed(t, .None) catch { _ => .List([]) }
+        for f in files_of(done) { out.push(if out.is_empty() { f.value("name", 0) } else { " ${f.value("name", 0)}" }) }
+    }
+    out
+}

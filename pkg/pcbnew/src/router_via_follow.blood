@@ -1,0 +1,560 @@
+namespace pcbnew.router;
+
+// PNS::DRAGGER with a via (DM_VIA): the via goes to each place of the mouse,
+// and its tracks follow. In shove mode other copper gives way. Where that
+// fails, and in walk-around mode, the via itself is pushed off what it hits
+// and its tracks go around.
+const VIA_ROUNDS: u64 = 40
+
+priv fn spread(v: u64) -> u64 {
+    let x = v & 0xffffffff
+    x = (x | (x << 16)) & 0x0000ffff0000ffff
+    x = (x | (x << 8)) & 0x00ff00ff00ff00ff
+    x = (x | (x << 4)) & 0x0f0f0f0f0f0f0f0f
+    x = (x | (x << 2)) & 0x3333333333333333
+    (x | (x << 1)) & 0x5555555555555555
+}
+
+// KIRTREE::HilbertXY2D of order 16.
+priv fn hilbert(x: u64,y: u64) -> u64 {
+    let ones: u64 = 0xffffffff
+    let a = x ^ y
+    let b = ones ^ a
+    let c = ones ^ (x | y)
+    let d = x & (y ^ ones)
+    let aa = a | (b >> 1)
+    let bb = (a >> 1) ^ a
+    let cc = ((c >> 1) ^ (b & (d >> 1))) ^ c
+    let dd = ((a & (c >> 1)) ^ (d >> 1)) ^ d
+    for by in [2u64,4,8,16] {
+        a = aa
+        b = bb
+        c = cc
+        d = dd
+        aa = (a & (a >> by)) ^ (b & (b >> by))
+        bb = (a & (b >> by)) ^ (b & ((a ^ b) >> by))
+        cc = cc ^ ((a & (c >> by)) ^ (b & (d >> by)))
+        dd = dd ^ ((b & (c >> by)) ^ ((a ^ b) & (d >> by)))
+    }
+    a = cc ^ (cc >> 1)
+    b = dd ^ (dd >> 1)
+    let i0 = x ^ y
+    let i1 = b | (ones ^ (i0 | a))
+    (spread(i1) << 1) | spread(i0)
+}
+
+// The box of all copper on a layer, which KiCad's index is laid out in.
+priv fn layer_box(b: pcbnew.board.Board,idx: BoardIndex,layer: u64) -> pcbnew.geom.Box2 {
+    let out: Option<pcbnew.geom.Box2> = .None
+    for e in idx.entries {
+        if !pcbnew.board.has(e.layers,layer) { continue }
+        let bb = b.geo.prims[e.prim].bb
+        // A board edge is in there without its width.
+        if pcbnew.board.has(b.items[e.item].layers,pcbnew.board.EDGE) {
+            let r = b.geo.prims[e.prim].r
+            bb = pcbnew.geom.Box2 { x0:bb.x0+r,y0:bb.y0+r,x1:bb.x1-r,y1:bb.y1-r }
+        }
+        out = .Some(if out is .Some(q) { pcbnew.geom.box_union(q,bb) } else { bb })
+    }
+    out ?? pcbnew.geom.Box2 { x0:0,y0:0,x1:1,y1:1 }
+}
+
+// Where along its index KiCad comes across an obstacle.
+priv fn order_in(b: pcbnew.board.Board,e: Obstacle,all: pcbnew.geom.Box2) -> u64 {
+    let bb = b.geo.prims[e.prim].bb
+    hilbert(cell_of(bb.x0,bb.x1,all.x0,all.x1),cell_of(bb.y0,bb.y1,all.y0,all.y1))
+}
+
+priv fn cell_of(lo: i64,hi: i64,from: i64,to: i64) -> u64 {
+    if to <= from { return 0 }
+    (((lo.to_f64()+hi.to_f64())*0.5-from.to_f64())*(65535.0/(to.to_f64()-from.to_f64()))).to_i64().to_u64()
+}
+
+// Pads come to the router before the tracks.
+priv fn age_of(b: pcbnew.board.Board,k: u64) -> u64 { if b.items[k].kind == .Pad { k } else { k+b.items.len() } }
+
+// NODE::CheckColliding for a via: the first of each layer, and of these the
+// one that was made first.
+priv fn first_hit(b: pcbnew.board.Board,idx: BoardIndex,boxes: Vec<(u64,pcbnew.geom.Box2)>,hits: Vec<(u64,i64)>) -> u64 {
+    let out: Option<u64> = .None
+    for box in boxes {
+        let best: Option<u64> = .None
+        let least = std.u64.MAX
+        for hit in hits {
+            let e = idx.entries[hit.0]
+            if !pcbnew.board.has(e.layers,box.0) { continue }
+            let o = order_in(b,e,box.1)
+            if best.is_none() || o < least { least = o; best = .Some(hit.0) }
+        }
+        if best is .Some(k) { if out is .Some(q) { if age_of(b,idx.entries[k].item) < age_of(b,idx.entries[q].item) { out = .Some(k) } } else { out = .Some(k) } }
+    }
+    out ?? hits[0].0
+}
+
+// What a via and its hole have to keep from an obstacle.
+priv fn rooms(b: pcbnew.board.Board,idx: BoardIndex,via: u64,k: u64) -> (i64,i64) {
+    let e = idx.entries[k]
+    let hole = e.kind == .HoleClearance
+    if idx.compiled.is_empty() { return (if hole { idx.limits.hole } else { e.gap },idx.limits.hole) }
+    (required(b,idx,if hole { .HoleClearance } else { e.kind },via,e.item),required(b,idx,if hole { .HoleToHole } else { .HoleClearance },via,e.item))
+}
+
+// VIA::PushoutForce off one obstacle.
+priv fn force_off(b: pcbnew.board.Board,idx: BoardIndex,via: u64,k: u64) -> Point {
+    let e = idx.entries[k]
+    let c = center(b,via)
+    let it = b.items[via]
+    let gap = rooms(b,idx,via,k)
+    // On one net only the holes keep apart.
+    let best = if of_net(b,e,it.net.to_i64()) { spot(0,0) } else { off_solid(b,e,c,via_size(b,via,e.layers & it.layers)/2,gap.0) }
+    if it.hr > 0 {
+        let f = off_solid(b,e,c,it.hr,gap.1)
+        if f.x*f.x+f.y*f.y > best.x*best.x+best.y*best.y { best = f }
+    }
+    best
+}
+
+// What is in the way of a via. The router takes a pad that is not a plain
+// shape as the polygon around it, for this and for the push alike.
+priv fn pressing(mut b: pcbnew.board.Board,idx: BoardIndex,via: u64) -> Vec<(u64,i64)> {
+    let out: Vec<(u64,i64)> = []
+    for hit in via_hits(mut b,idx,via,.None,1) { if !ringed(b,idx.entries[hit.0]) && !curved(b,idx.entries[hit.0]) { out.push(hit) } }
+    for hit in via_hits(mut b,idx,via,.None,-b.setup.max_error-1) {
+        let e = idx.entries[hit.0]
+        if curved(b,e) {
+            let (gap,it,c) = (rooms(b,idx,via,hit.0),b.items[via].clone(),center(b,via))
+            let near = arc_to_disc(b.items[e.item],c,via_size(b,via,e.layers & it.layers)/2).1
+            let bore = if it.hr > 0 { arc_to_disc(b.items[e.item],c,it.hr).1 } else { std.i64.MAX }
+            if near == 0 || near < gap.0*gap.0 || bore == 0 || bore < gap.1*gap.1 { out.push(hit) }
+            continue
+        }
+        if !ringed(b,e) { continue }
+        let (ring,gap,it,c) = (pad_ring(b,e),rooms(b,idx,via,hit.0),b.items[via].clone(),center(b,via))
+        if meets_ring(c,via_size(b,via,e.layers & it.layers)/2,ring,gap.0-1) || (it.hr > 0 && meets_ring(c,it.hr,ring,gap.1-1)) { out.push(hit) }
+    }
+    out
+}
+
+priv fn curved(b: pcbnew.board.Board,e: Obstacle) -> bool { b.items[e.item].kind == .Arc && !arc_is_flat(b.items[e.item]) }
+
+priv fn ringed(b: pcbnew.board.Board,e: Obstacle) -> bool {
+    let q = b.geo.prims[e.prim]
+    b.items[e.item].kind == .Pad && e.kind != .HoleClearance && q.bow == pcbnew.board.NONE && q.len > 2 && (q.len != 4 || q.r > 0) && pad_ring(b,e).len() > 2
+}
+
+// VIA::PushoutForce: the place nearest to `at` where the via has room, as an
+// item of the board. None where 40 rounds do not lead there.
+priv fn settled_via(mut p: Push,mut b: pcbnew.board.Board,idx: BoardIndex,via: u64,at: Point,lead: Point,boxes: Vec<(u64,pcbnew.geom.Box2)>) -> Option<u64> {
+    let place = at
+    let fourth = via_size(b,via,boxes_mask(boxes))/4
+    for round in 0..VIA_ROUNDS {
+        let now = put_via(mut p,mut b,via,place)
+        let hits = pressing(mut b,idx,now)
+        if hits.is_empty() { return .Some(now) }
+        let f = force_off(b,idx,now,first_hit(b,idx,boxes,hits))
+        take_out(mut p,now)
+        if f.x == 0 && f.y == 0 { return .None }
+        let far = (f.x.to_f64()*f.x.to_f64()+f.y.to_f64()*f.y.to_f64()).sqrt().round().to_i64()
+        // A quarter of the width is KiCad's limit on the lead only: the one it
+        // means to set on the force itself has no effect.
+        if round > VIA_ROUNDS/2 && far > fourth { f = resized(lead,fourth) }
+        place = shift(place,f.x,f.y)
+    }
+    .None
+}
+
+priv fn boxes_mask(boxes: Vec<(u64,pcbnew.geom.Box2)>) -> u64 { let m: u64 = 0; for box in boxes { m |= pcbnew.board.bit(box.0) }; m }
+
+priv struct ViaDragged {
+    via: u64,
+    from: Point,
+    first: Point,
+    /// The tracks at the via, each from there to its other end.
+    leads: Vec<Rope>,
+    boxes: Vec<(u64,pcbnew.geom.Box2)>,
+    bend: bool = false,
+}
+
+// LINE::DragCorner for the end at the via, in the direction of the line.
+priv fn lead_to(r: Rope,from: Point,at: Point) -> Vec<Point> {
+    if r.line[0] != from {
+        let out = end_moved(r.line,at,r.trace)
+        let held = held_by(out,r.bends)
+        return drop_straight(out,held)
+    }
+    let line = r.line.clone()
+    line.reverse()
+    let out = end_moved(line,at,r.trace)
+    out.reverse()
+    let held = held_by(out,r.bends)
+    drop_straight(out,held)
+}
+
+// NODE::Add of a line: a piece that is there already is not laid again.
+priv fn lay(mut p: Push,mut b: pcbnew.board.Board,mut idx: BoardIndex,r: Rope,line: Vec<Point>) {
+    let next: u64 = 1
+    while next < line.len() {
+        let i = next
+        next += 1
+        let (a,z) = (line[i-1],line[i])
+        if a == z { continue }
+        if put_bend(mut p,mut b,r,line,i) is .Some((_,after)) { next = after; continue }
+        let there = false
+        for k in joint(b,idx,a,b.items[r.like].net,r.trace.layers) {
+            let it = b.items[k]
+            if it.kind != .Track || (it.layers & r.trace.layers) == 0 { continue }
+            let (s,e) = (Point { x:it.at.x,y:it.at.y },Point { x:it.end.x,y:it.end.y })
+            if (s == a && e == z) || (s == z && e == a) { there = true }
+        }
+        if !there { let _ = put_track(mut p,mut b,r.like,a,z,r.trace) }
+    }
+    reindex(p,mut idx,b)
+}
+
+// SHAPE_ARC::ConstructFromStartEndCenter: the middle, turned from the end that stays.
+priv fn half_way(c: RopeArc,a: Point,z: Point,back: bool) -> Point {
+    let (s,e) = if back { (between(c.center,z),between(c.center,a)) } else { (between(c.center,a),between(c.center,z)) }
+    let by = (e.y.to_f64().atan2(e.x.to_f64())-s.y.to_f64().atan2(s.x.to_f64()))*DEGREES
+    while by < 0.0 { by += 360.0 }
+    while by >= 360.0 { by -= 360.0 }
+    if (c.sweep < 0.0) != back { by -= 360.0 }
+    let half = by/2.0/DEGREES
+    let (x,y) = (s.x.to_f64(),s.y.to_f64())
+    shift(c.center,(x*half.cos()-y*half.sin()).round().to_i64(),(y*half.cos()+x*half.sin()).round().to_i64())
+}
+
+priv fn lifted(mut p: Push,b: pcbnew.board.Board,mut idx: BoardIndex,v: ViaDragged) {
+    take_out(mut p,v.via)
+    for r in v.leads { for k in r.links { take_out(mut p,k) } }
+    reindex(p,mut idx,b)
+}
+
+// DRAGGER::dragViasWalkaround. The push falls back to the way from the mouse,
+// not from the place that is tried.
+priv fn via_round(mut p: Push,mut b: pcbnew.board.Board,mut idx: BoardIndex,v: ViaDragged,at: Point,mouse: Point) -> bool {
+    go_to(mut p,mut idx,b,[],[])
+    via_walk(mut p,mut b,mut idx,v,at,mouse)
+}
+
+priv fn via_walk(mut p: Push,mut b: pcbnew.board.Board,mut idx: BoardIndex,v: ViaDragged,at: Point,mouse: Point) -> bool {
+    lifted(mut p,b,mut idx,v)
+    let .Some(now) = settled_via(mut p,mut b,idx,v.via,at,between(mouse,v.first),v.boxes) else { return false }
+    reindex(p,mut idx,b)
+    let to = center(b,now)
+    for r in v.leads {
+        let line = lead_to(r,v.from,to)
+        let around = Clearing { occupied:[],gone:Set.new(),any_width:true }
+        if line.len() > 1 && !points_clear(mut b,idx,line,r.trace,mut around) {
+            let walks = Walks { held:r.bends.points.clone() }
+            let .Some(way) = walk_past(mut walks,mut b,idx,line,r.trace,mut around) else { return false }
+            line = vertices(tidied(mut b,idx,way,r.line,as_line(r.line,r.trace),at,r.trace,r.bends,mut around))
+        }
+        lay(mut p,mut b,mut idx,r,line)
+    }
+    true
+}
+
+// DRAGGER::dragViasMarkObstacles: nothing gives way, and only a clear place stays.
+priv fn via_mark(mut p: Push,mut b: pcbnew.board.Board,mut idx: BoardIndex,v: ViaDragged,at: Point) -> bool {
+    go_to(mut p,mut idx,b,[],[])
+    lifted(mut p,b,mut idx,v)
+    let now = put_via(mut p,mut b,v.via,at)
+    reindex(p,mut idx,b)
+    let good = via_hits(mut b,idx,now,.None).is_empty()
+    for r in v.leads {
+        let line = lead_to(r,v.from,at)
+        let around = Clearing { occupied:[],gone:Set.new(),any_width:true }
+        good = good && points_clear(mut b,idx,line,r.trace,mut around)
+        lay(mut p,mut b,mut idx,r,line)
+    }
+    good
+}
+
+// The tracks at a via as the board now is. None where one of them cannot follow.
+priv fn leads_at(b: pcbnew.board.Board,idx: BoardIndex,via: u64,bend: bool) -> Option<Vec<Rope>> {
+    let out: Vec<Rope> = []
+    let (at,it) = (center(b,via),b.items[via].clone())
+    for k in joint(b,idx,at,it.net,it.layers & pcbnew.board.ALL_CU) {
+        if b.items[k].kind == .Arc && !bend { return .None }
+        if b.items[k].kind != .Track && b.items[k].kind != .Arc { continue }
+        // Without `bend` a rounded corner on the way stays, and the track is laid from there.
+        let .Some(r) = (if bend { assembled_bent(b,idx,k) } else { assembled(b,idx,k,true) }) else { return .None }
+        if r.line[0] != at && r.line[r.line.len()-1] != at { return .None }
+        out.push(move r)
+    }
+    .Some(move out)
+}
+
+// The dragged via among what was pushed.
+priv fn via_now(p: Push,b: pcbnew.board.Board,seed: u64) -> u64 {
+    for k in p.added { if b.items[k].kind == .Via && b.items[k].uuid == b.items[seed].uuid { return k } }
+    seed
+}
+
+// DRAGGER::dragShove with SHOVE::Run. What earlier places pushed aside only
+// comes back where the via now stands clear of it; the first place always
+// stays. Where nothing more gives way, the via goes around from there.
+priv fn via_shove(mut p: Push,mut b: pcbnew.board.Board,mut idx: BoardIndex,v: ViaDragged,at: Point) -> bool {
+    let via = v.via
+    if !p.rungs.is_empty() {
+        let head = p.rungs[p.rungs.len()-1].via
+        if p.head_via != pcbnew.board.NONE { head = p.head_via }
+        // SHOVE::reduceSpringback
+        loop {
+            let (gone,added) = (p.rungs[p.rungs.len()-1].gone.clone(),p.rungs[p.rungs.len()-1].added.clone())
+            go_to(mut p,mut idx,b,gone,added)
+            if p.rungs.len() == 1 || !via_hits(mut b,idx,head,.None).is_empty() { break }
+            let _ = try p.rungs.pop()
+        }
+        via = p.rungs[p.rungs.len()-1].via
+    } else { go_to(mut p,mut idx,b,[],[]) }
+    let (gone,added) = (p.gone.clone(),p.added.clone())
+    p.head_via = via
+    p.stack = []
+    p.queue = []
+    p.head = []
+    p.area = .None
+    p.ranks = Map.new()
+    let ok = push_via(mut p,mut b,mut idx,via,between(center(b,via),at),0,true) == .Done
+    // SHOVE::shoveMainLoop starts with no area: how the via's own tracks moved does not limit the clean-up.
+    p.area = .None
+    let steps: u64 = 0
+    let run = Run {}
+    while ok && !p.stack.is_empty() {
+        ok = push_once(mut p,mut b,mut idx,mut run)
+        steps += 1
+        if steps >= PUSH_STEPS { ok = false }
+    }
+    if ok {
+        tidy_pushed(mut p,mut b,mut idx)
+        let area = p.area
+        if !p.rungs.is_empty() && p.rungs[p.rungs.len()-1].area is .Some(q) { area = .Some(if area is .Some(r) { merge(q,r) } else { q }) }
+        p.head_via = via_now(p,b,v.via)
+        p.rungs.push(Rung { gone:p.gone.clone(),added:p.added.clone(),area,via:p.head_via })
+        return true
+    }
+    go_to(mut p,mut idx,b,gone,added)
+    let .Some(leads) = leads_at(b,idx,via,v.bend) else { return false }
+    via_walk(mut p,mut b,mut idx,ViaDragged { via,from:center(b,via),first:v.first,leads:move leads,boxes:v.boxes.clone(),bend:v.bend },at,at)
+}
+
+/// A drag of a via or a track after the last place of the mouse, for the next one to go on
+/// from. Only the RuleBoard it was made with can take it up.
+priv struct Trail {
+    seed: u64, shove: bool, bend: bool,
+    mouse: Vec<Point>,
+    // DRAGGER::Drag, with the last place that worked.
+    last: Point, good: bool = false, marking: bool = false,
+    v: ViaDragged,
+    /// The dragged track instead, and how it lay at the last place that worked.
+    line: Option<LineDragged> = .None,
+    done: Option<Drawn> = .None,
+    /// In the mode "Walk around": what the last place that worked gave, and
+    /// whether a branch stopped the track since.
+    walked: Option<LineChanges> = .None, loose: bool = false, hand: Hand = .Along,
+    /// Several tracks instead, and how they lay at the last place, if that worked.
+    seeds: Vec<u64> = [], bunch: Option<Bunch> = .None, lanes: Option<Vec<StrandWay>> = .None,
+    p: Push,
+    /// How much the board has of its own, and what the drag added to it. The items in `p` go by their number.
+    sizes: [u64; 5],
+    prims: Vec<pcbnew.geom.Prim> = [],
+    pts: Vec<pcbnew.geom.P> = [],
+    grids: Vec<pcbnew.geom.Grid> = [],
+    items: Vec<pcbnew.board.Item> = [],
+    vias: Vec<pcbnew.board.Via> = [],
+}
+
+priv fn sizes_of(b: pcbnew.board.Board) -> [u64; 5] {
+    [b.geo.prims.len(),b.geo.pts.len(),b.geo.grids.len(),b.items.len(),b.vias.len()]
+}
+
+priv fn cut_back(mut b: pcbnew.board.Board,sizes: [u64; 5]) {
+    b.geo.prims.truncate(sizes[0])
+    b.geo.pts.truncate(sizes[1])
+    b.geo.grids.truncate(sizes[2])
+    b.items.truncate(sizes[3])
+    b.vias.truncate(sizes[4])
+}
+
+// What the drag added before, on the board again and at the same numbers.
+priv fn lay_again(t: Trail,mut b: pcbnew.board.Board) {
+    for x in t.prims { b.geo.prims.push(x.clone()) }
+    for x in t.pts { b.geo.pts.push(x) }
+    for x in t.grids { b.geo.grids.push(x.clone()) }
+    for x in t.items { b.items.push(x.clone()) }
+    for x in t.vias { b.vias.push(x.clone()) }
+}
+
+priv fn keep_added(mut t: Trail,b: pcbnew.board.Board) {
+    for i in t.sizes[0]+t.prims.len()..b.geo.prims.len() { t.prims.push(b.geo.prims[i].clone()) }
+    for i in t.sizes[1]+t.pts.len()..b.geo.pts.len() { t.pts.push(b.geo.pts[i]) }
+    for i in t.sizes[2]+t.grids.len()..b.geo.grids.len() { t.grids.push(b.geo.grids[i].clone()) }
+    for i in t.sizes[3]+t.items.len()..b.items.len() { t.items.push(b.items[i].clone()) }
+    for i in t.sizes[4]+t.vias.len()..b.vias.len() { t.vias.push(b.vias[i].clone()) }
+}
+
+// Nothing pushed yet.
+priv fn pushes(b: pcbnew.board.Board,idx: BoardIndex) -> Push {
+    let tail: Vec<Obstacle> = []
+    for i in idx.base..idx.entries.len() { tail.push(idx.entries[i]) }
+    Push { first:b.items.len(),base:idx.base,tail:move tail,shadowed:idx.shadowed.clone() }
+}
+
+/// Drag a via as the editor does, along the way of the mouse, in its mode
+/// "Shove" or "Walk around". The board and the index are as before afterwards.
+/// With `bend` it cuts the rounded corners of the via's own tracks as KiCad
+/// does, see `arcs` of the result; without, they stay whole.
+pub fn follow_via(mut b: pcbnew.board.Board,mut idx: BoardIndex,seed: u64,mouse: [Point],shove: bool,bend: bool = false) -> Option<ShoveChanges> {
+    let trail: Vec<Trail> = []
+    follow_on(mut b,mut idx,mut trail,seed,mouse,shove,bend)
+}
+
+/// The same, from where `trail` was left if the mouse only went on since. At
+/// most one drag is kept. The result is that of the whole way.
+priv fn follow_on(mut b: pcbnew.board.Board,mut idx: BoardIndex,mut trail: Vec<Trail>,seed: u64,mouse: [Point],shove: bool,bend: bool) -> Option<ShoveChanges> {
+    if seed >= b.items.len() || b.items[seed].kind != .Via { return .None }
+    let work = taken_off(mut b,seed)
+    let out = follow_plain(mut b,mut idx,mut trail,seed,mouse,shove,bend,work)
+    put_on(mut b,seed,work)
+    move out
+}
+
+// What a backdrill or post-machining takes off a via.
+priv struct Machining { hole: u64, widest: u64, layers: u64 }
+
+// PNS::VIA has only the plain drill as its hole: KiCad drags a machined via as any other.
+priv fn taken_off(mut b: pcbnew.board.Board,via: u64) -> Machining {
+    let sub = b.items[via].sub
+    let out = Machining { hole:b.items[via].machined_hole,widest:b.items[via].widest_hole,layers:b.vias[sub].machined }
+    b.items[via].machined_hole = pcbnew.board.NONE
+    b.items[via].widest_hole = pcbnew.board.NONE
+    b.vias[sub].machined = 0
+    out
+}
+
+priv fn put_on(mut b: pcbnew.board.Board,via: u64,m: Machining) {
+    b.items[via].machined_hole = m.hole
+    b.items[via].widest_hole = m.widest
+    b.vias[b.items[via].sub].machined = m.layers
+}
+
+// What a via has around it, layer by layer as they are machined.
+priv fn around_via(mut b: pcbnew.board.Board,idx: BoardIndex,via: u64,layers: u64) -> Vec<(u64,i64)> {
+    let out: Vec<(u64,i64)> = []
+    let (at,it) = (center(b,via),b.items[via].clone())
+    for shape in it.shapes {
+        for mask in [shape.mask & pcbnew.board.ALL_CU & ~layers,shape.mask & layers] {
+            if mask == 0 { continue }
+            let s = Segment { a:at,b:at,trace:Trace { net:it.net.to_i64(),width:shape.size,layers:mask } }
+            for hit in query_blockers_for(mut b,idx,s,false,via,501,false) ?? [] { out.push(hit) }
+        }
+    }
+    move out
+}
+
+// Where the via ends its wide bore must not come too near to anything, which
+// KiCad only finds in the DRC. Tracks of its own net may end in it as before,
+// and come as near as they like, but the drill must not cut one: that the DRC
+// does not find.
+priv fn bore_fits(mut b: pcbnew.board.Board,idx: BoardIndex,via: u64,m: Machining) -> bool {
+    if (m.hole == pcbnew.board.NONE && m.layers == 0) || idx.compiled.is_empty() { return true }
+    let known: Set<u64> = Set.new()
+    for hit in around_via(mut b,idx,via,m.layers) { let _ = known.insert(hit.0) }
+    let (at,net) = (center(b,via),b.items[via].net)
+    let was = taken_off(mut b,via)
+    let hole = if m.hole == pcbnew.board.NONE { m.hole } else { disc_at(mut b,m.hole,at) }
+    put_on(mut b,via,Machining { hole,widest:hole,layers:m.layers })
+    let hits = around_via(mut b,idx,via,m.layers)
+    put_on(mut b,via,was)
+    let r = std.num.max(via_size(b,via,m.layers)/2,if hole == pcbnew.board.NONE { 0 } else { b.geo.prims[hole].r })
+    let cut = b.geo.prims[b.geo.seg(plane(at),plane(at),r)]
+    for hit in hits {
+        if known.contains(hit.0) { continue }
+        let e = idx.entries[hit.0]
+        let it = b.items[e.item]
+        if (it.kind is .Track | .Arc) && it.net == net {
+            if spot(it.at.x,it.at.y) == at || spot(it.end.x,it.end.y) == at { continue }
+            if pcbnew.geom.prim_gap(b.geo,cut,b.geo.prims[e.prim],0).d > 0.0 { continue }
+        }
+        return false
+    }
+    true
+}
+
+priv fn follow_plain(mut b: pcbnew.board.Board,mut idx: BoardIndex,mut trail: Vec<Trail>,seed: u64,mouse: [Point],shove: bool,bend: bool,work: Machining) -> Option<ShoveChanges> {
+    let sizes = sizes_of(b)
+    if !trail.is_empty() && !goes_on(trail[0],sizes,seed,mouse,shove,bend) { trail.clear() }
+    if trail.is_empty() {
+        let .Some(t) = trail_of(b,idx,seed,mouse,shove,bend) else { return .None }
+        trail.push(move t)
+    }
+    let out = following(mut trail[0],mut b,mut idx,mouse,work)
+    cut_back(mut b,sizes)
+    move out
+}
+
+priv fn goes_on(t: Trail,sizes: [u64; 5],seed: u64,mouse: [Point],shove: bool,bend: bool) -> bool {
+    if t.seed != seed || t.shove != shove || t.bend != bend || t.sizes != sizes || t.mouse.len() > mouse.len() { return false }
+    for n in 0..t.mouse.len() { if t.mouse[n] != mouse[n] { return false } }
+    true
+}
+
+priv fn trail_of(b: pcbnew.board.Board,idx: BoardIndex,seed: u64,mouse: [Point],shove: bool,bend: bool) -> Option<Trail> {
+    if seed >= b.items.len() || mouse.is_empty() { return .None }
+    let it = b.items[seed].clone()
+    if it.kind != .Via || it.locked || it.uuid.is_empty() || !route_member_allowed(b,it.uuid) { return .None }
+    let from = center(b,seed)
+    let .Some(leads) = leads_at(b,idx,seed,bend) else { return .None }
+    let v = ViaDragged { via:seed,from,first:mouse[0],leads:move leads,boxes:[],bend }
+    for i in 0..64u64 { if pcbnew.board.has(it.layers & pcbnew.board.ALL_CU,i) { v.boxes.push((i,layer_box(b,idx,i))) } }
+    let p = pushes(b,idx)
+    if bend { p.bent = it.net }
+    .Some(Trail { seed,shove,bend,mouse:[],last:mouse[0],v:move v,p:move p,sizes:sizes_of(b) })
+}
+
+// Leaves the index as it was, but not what was added to the board.
+priv fn following(mut t: Trail,mut b: pcbnew.board.Board,mut idx: BoardIndex,mouse: [Point],work: Machining) -> Option<ShoveChanges> {
+    lay_again(t,mut b)
+    reindex(t.p,mut idx,b)
+    for n in t.mouse.len()..mouse.len() { drag_on(mut t,mut b,mut idx,mouse[n]) }
+    keep_added(mut t,b)
+    // DRAGGER::FixRoute, which a mouse that goes on does not see.
+    let p = t.p.clone()
+    let good = t.good
+    if !good && !t.marking { good = if t.shove { via_shove(mut p,mut b,mut idx,t.v,t.last) } else { via_round(mut p,mut b,mut idx,t.v,t.last,t.last) } }
+    // A stack of another net is not torn apart as in KiCad: the via goes around it.
+    if good && tears_stack(p,b,idx,t.seed) { good = via_round(mut p,mut b,mut idx,t.v,t.last,t.last) }
+    good = good && bore_fits(mut b,idx,via_now(p,b,t.seed),work)
+    let left: Set<u64> = Set.new()
+    for k in joint(b,idx,t.v.from,b.items[t.seed].net,b.items[t.seed].layers & pcbnew.board.ALL_CU) { if b.items[k].kind == .Via { let _ = left.insert(k) } }
+    let out: Option<ShoveChanges> = if good { all_or_nothing(p,mut b,idx,OwnLine { chain:[],was:[],parts:[],old:[],own:Bends {},holds:Holds {},at:0 },[],left,t.seed) } else { .None }
+    go_to(mut p,mut idx,b,[],[])
+    move out
+}
+
+// DRAGGER::Drag for one place of the mouse.
+priv fn drag_on(mut t: Trail,mut b: pcbnew.board.Board,mut idx: BoardIndex,at: Point) {
+    let first = t.mouse.is_empty()
+    t.mouse.push(at)
+    t.good = if t.marking { via_mark(mut t.p,mut b,mut idx,t.v,at) } else if t.shove { via_shove(mut t.p,mut b,mut idx,t.v,at) } else { via_round(mut t.p,mut b,mut idx,t.v,at,at) }
+    if t.good { t.last = at; return }
+    if t.marking { return }
+    if first {
+        t.marking = true
+        t.good = via_mark(mut t.p,mut b,mut idx,t.v,at)
+        return
+    }
+    if t.shove { return }
+    // DRAGGER::dragWalkaroundNearest
+    let blocked = at
+    for _ in 0..8u64 {
+        let mid = spot(t.last.x+cut_half(blocked.x-t.last.x),t.last.y+cut_half(blocked.y-t.last.y))
+        if mid == t.last { break }
+        t.good = via_round(mut t.p,mut b,mut idx,t.v,mid,at)
+        if t.good { t.last = mid } else { blocked = mid }
+    }
+    if !t.good { t.good = via_round(mut t.p,mut b,mut idx,t.v,t.last,at) }
+}
+
+// VECTOR2I rounds what it divides.
+priv fn cut_half(v: i64) -> i64 { if v < 0 { -((1-v)/2) } else { (v+1)/2 } }

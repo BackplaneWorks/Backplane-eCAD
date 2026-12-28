@@ -1,0 +1,119 @@
+namespace kicad_import
+
+// What a `.PrjPcb` says beside its list of documents: parameters, assembly variants, and whether power ports name nets
+// ahead of labels. KiCad reads it with wxFileConfig, so names count without regard to case, groups come in the order of
+// their names, and what is said last counts. Variables of the environment in values are left as they are written.
+
+/// One part that a variant fits otherwise. `id` is that of the part in its sheet.
+struct AltFit { mark: str, id: str, kind: i64, other: Map<str, str> }
+
+struct AltVariant { name: str, fits: Vec<AltFit> }
+
+pub struct AltProject {
+    words: Map<str, str> = Map.new()
+    variants: Vec<AltVariant> = []
+    /// Whether a power port names its net ahead of a label on it.
+    ports_first: bool = true
+}
+
+/// Names that KiCad gives a value itself.
+const ALT_OWN_WORDS: [str; 32] = [
+    "LAYER", "FILENAME", "FILEPATH", "PROJECTNAME", "VARIANT", "VARIANT_DESC", "ISSUE_DATE", "CURRENT_DATE", "CURRENT_TIME_LOCALE", "CURRENT_TIME_HH_MM_SS", "REVISION", "TITLE",
+    "COMPANY", "COMMENT1", "COMMENT2", "COMMENT3", "COMMENT4", "COMMENT5", "COMMENT6", "COMMENT7", "COMMENT8", "COMMENT9", "VCSHASH", "VCSSHORTHASH", "KICAD_VERSION", "PAPER", "SHEETNAME",
+    "SHEETPATH", "DRC_WARNING", "DRC_ERROR", "ERC_WARNING", "ERC_ERROR",
+]
+
+fn alt_count(s: str) -> Option<i64> { (try std.text.parse_i64(s)).ok() }
+
+fn alt_fit(text: str) -> AltFit {
+    let f = AltFit { mark: "", id: "", kind: 0, other: Map.new() }
+    let other = false
+    for bit in text.split("|") {
+        let at = bit.find("=") ?? continue
+        let (key, value) = (trimmed(bit[0..at]), trimmed(bit[at + 1..bit.len()]))
+        let k = lower(key)
+        if k == "alternatepart" { other = true; if !value.is_empty() { f.other.insert("LibReference", value) } }
+        else if other { if !value.is_empty() { f.other.insert(key, value) } }
+        else if k == "designator" { f.mark = value }
+        else if k == "uniqueid" { let way = value.split("\\"); f.id = way[way.len() - 1].clone() }
+        else if k == "kind" { f.kind = std.text.parse_i64(value) ?? 0 }
+    }
+    f
+}
+
+pub fn read_altium_project(d: [u8]) -> AltProject {
+    let raw = if d.len() >= 3 && d[0] == 0xef && d[1] == 0xbb && d[2] == 0xbf { d[3..d.len()].to_vec() } else { d.to_vec() }
+    let text = std.text.from_utf8_slice(raw) ?? ora_cp1252(raw)
+    // Groups by their names in small letters: the name as first written, and what it says.
+    let groups: Map<str, (str, Map<str, str>)> = Map.new()
+    let now = ""
+    for line in text.replace("\r", "\n").split("\n") {
+        let s = trimmed_start(line)
+        if s.is_empty() || s.starts_with("#") || s.starts_with(";") { continue }
+        if s.starts_with("[") {
+            let end = s.find("]") ?? continue
+            now = lower(s[1..end])
+            if !groups.contains(now) { groups.insert(now.clone(), (s[1..end].clone(), Map.new())) }
+            continue
+        }
+        let at = s.find("=") ?? continue
+        let (name, all) = groups.remove(now) ?? (now.clone(), Map.new())
+        all.insert(lower(trimmed(s[0..at])), trimmed_start(s[at + 1..s.len()]))
+        groups.insert(now.clone(), (name, all))
+    }
+    let p = AltProject { ports_first: false }
+    let names = groups.keys()
+    names.sort()
+    for n in names {
+        let (name, all) = groups.lookup(n) ?? continue
+        if name.starts_with("Parameter") && alt_count(name[9..name.len()]).is_some() {
+            let word = (all.lookup("name") ?? "").upper()
+            if !word.is_empty() && !ALT_OWN_WORDS.any({ w => w == word }) { p.words.insert(word, all.lookup("value") ?? "") }
+        } else if name.starts_with("ProjectVariant") && alt_count(name[14..name.len()]).is_some() {
+            let v = AltVariant { name: all.lookup("description") ?? "", fits: [] }
+            if v.name.is_empty() { v.name = name.clone() }
+            let count = std.text.parse_i64(all.lookup("variationcount") ?? "") ?? 0
+            for k in 1..(count + 1) { if all.lookup("variation$k") is .Some(s) { let f = alt_fit(s); if !f.mark.is_empty() { v.fits.push(move f) } } }
+            if !v.fits.is_empty() { p.variants.push(move v) }
+        } else if n == "design" { p.ports_first = (std.text.parse_i64(all.lookup("powerportnamestakepriority") ?? "") ?? 0) != 0 }
+    }
+    p
+}
+
+/// The variants of a part with this id and designator, as `(variant ...)`. An id counts first; one that several fits share is told apart by the designator.
+fn AltProject.fitted(p: AltProject, id: str, mark: str) -> str {
+    let (by_id, by_mark): (Vec<(u64, u64)>, Vec<(u64, u64)>) = ([], [])
+    for i in 0..p.variants.len() { for k in 0..p.variants[i].fits.len() {
+        let f = p.variants[i].fits[k]
+        if !id.is_empty() && f.id == id { by_id.push((i, k)) }
+        if f.mark == mark { by_mark.push((i, k)) }
+    } }
+    let hits = if by_id.is_empty() { by_mark } else { by_id }
+    let several = by_id.len() > 1
+    let out: Map<str, str> = Map.new()
+    for h in hits {
+        let f = p.variants[h.0].fits[h.1]
+        let name = p.variants[h.0].name.clone()
+        if (several && f.mark != mark) || out.contains(name) { continue }
+        let text = "(variant (name ${kicad_sexpr.quote(name)})"
+        let differs = f.kind == 1
+        if f.kind == 1 { text.push("(dnp yes)(in_bom no)(in_pos_files no)") }
+        if f.kind == 0 {
+            for w in [("Description", "description"), ("Footprint", "footprint"), ("Value", "libreference")] {
+                for key in f.other.keys() {
+                    if lower(key) != w.1 { continue }
+                    let value = f.other.lookup(key) ?? ""
+                    differs = true
+                    text.push("(field (name \"${w.0}\")(value ${kicad_sexpr.quote(value)}))")
+                    break
+                }
+            }
+        }
+        out.insert(name, if differs { "$text)" } else { "" })
+    }
+    let names = out.keys()
+    names.sort()
+    let all = ""
+    for n in names { all.push(out.lookup(n) ?? "") }
+    all
+}

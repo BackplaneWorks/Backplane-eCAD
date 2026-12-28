@@ -7,7 +7,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 mod action;
+pub(crate) mod checks;
+pub(crate) mod chrome;
+pub(crate) mod comment;
+mod ems;
+pub mod events;
+mod gerbers;
+pub(crate) mod keys;
 mod plan;
+pub mod progress;
+mod reload;
+pub(crate) mod theme;
+mod show;
 
 const MAX_FRAME: u64 = 1 << 30;
 
@@ -60,6 +71,25 @@ fn receive(
     Err(broken("no request id"))
 }
 
+/// NNG's greeting: a request socket is told that this is a reply socket.
+fn greet(from: &mut impl Read, to: &mut impl Write) -> io::Result<()> {
+    let mut hello = [0u8; 8];
+    from.read_exact(&mut hello)?;
+    if hello != *b"\0SP\0\0\x30\0\0" {
+        return Err(broken("not a request socket"));
+    }
+    to.write_all(b"\0SP\0\0\x31\0\0")
+}
+
+fn send(to: &mut impl Write, id: Vec<u8>, reply: &[u8]) -> io::Result<()> {
+    let mut head = vec![1];
+    head.extend(((id.len() + reply.len()) as u64).to_be_bytes());
+    head.extend(id);
+    to.write_all(&head)?;
+    to.write_all(reply)?;
+    to.flush()
+}
+
 /// Serve one client until it hangs up or `stop` is set. `changed` is called after each answer.
 pub fn converse(
     mut from: impl Read,
@@ -69,12 +99,7 @@ pub fn converse(
     peer: crate::ipc::takeover::Peer,
     client: IpcClient,
 ) -> io::Result<()> {
-    let mut hello = [0u8; 8];
-    from.read_exact(&mut hello)?;
-    if hello != *b"\0SP\0\0\x30\0\0" {
-        return Err(broken("not a request socket"));
-    }
-    to.write_all(b"\0SP\0\0\x31\0\0")?;
+    greet(&mut from, &mut to)?;
     let going = || !stop.load(Ordering::Relaxed);
     while let Some((id, request)) = receive(&mut from, going)? {
         let review_cmd = kind(&request)
@@ -84,8 +109,20 @@ pub fn converse(
         // the pane. Leave all engine turns before waiting for the GPUI thread.
         let select = kind(&request) == Some(plan::SELECT);
         let run = kind(&request) == Some(action::RUN);
+        let comment = kind(&request) == Some(comment::COMMENT);
+        let reload = matches!(kind(&request), Some(reload::RELOAD | reload::RESOLVE));
+        let check = kind(&request) == Some(checks::RUN);
+        let get_markers = kind(&request) == Some(checks::MARKERS);
+        let set_host_markers = kind(&request) == Some(checks::SET_HOST_MARKERS);
+        let click_marker = kind(&request) == Some(checks::CLICK_MARKER);
+        let set_theme = kind(&request) == Some(theme::SET);
+        let set_chrome = kind(&request) == Some(chrome::SET);
+        let open_gerbers = kind(&request) == Some(gerbers::OPEN);
+        let field_sim = ems::ours(&request);
+        let show = !field_sim && matches!(kind(&request), Some(show::SHOW | show::HIDE | show::CLOSE | show::SELECT));
+        let event = matches!(kind(&request), Some(events::NEXT | events::FRAMES | progress::CANCEL | keys::SET));
         let probe =
-            (review_cmd.is_some() || select || run || kind(&request) == Some(plan::GET)).then(|| {
+            (review_cmd.is_some() || select || run || comment || reload || check || get_markers || set_host_markers || click_marker || set_theme || set_chrome || open_gerbers || show || event || field_sim || kind(&request) == Some(plan::GET)).then(|| {
                 let any = [
                     field(1, b"type.googleapis.com/kiapi.backplane.v2.ListDocuments"),
                     field(2, &field(1, b"{}")),
@@ -127,17 +164,45 @@ pub fn converse(
                 plan::select(&request, reply, &client)
             } else if run {
                 action::run(&request, reply, &client)
+            } else if comment {
+                comment::select(&request, reply, &client)
+            } else if reload {
+                reload::reload(&request, reply, &client)
+            } else if check {
+                checks::run(&request, reply, &client)
+            } else if get_markers {
+                checks::markers(&request, reply, &client)
+            } else if set_host_markers {
+                checks::set_host_markers(&request, reply, &client)
+            } else if click_marker {
+                checks::click_marker(&request, reply, &client)
+            } else if set_theme {
+                theme::set(&request, reply, &client)
+            } else if set_chrome {
+                chrome::set(&request, reply, &client)
+            } else if open_gerbers {
+                gerbers::open(&request, reply, &client)
+            } else if show {
+                show::serve(&request, reply, &client)
+            } else if field_sim {
+                let Some(reply) = ems::serve(&request, reply, &client, dispatch)? else {
+                    return Ok(());
+                };
+                reply
+            } else if event && plan::documents(&reply).is_some() {
+                match kind(&request) {
+                    Some(events::NEXT) => events::next(&request, &reply, client.events(), false),
+                    // The editor may be busy with that very job, so it is not asked.
+                    Some(progress::CANCEL) => progress::cancel(&request, &reply, client.events()),
+                    Some(keys::SET) => keys::set(&request, &reply, client.events()),
+                    _ => plan::response(&reply, "kiapi.backplane.embed.GetFramesResponse", &client.events().frames()),
+                }
             } else {
                 plan::capabilities(&request, reply)
             }
         };
         changed();
-        let mut head = vec![1];
-        head.extend(((id.len() + reply.len()) as u64).to_be_bytes());
-        head.extend(id);
-        to.write_all(&head)?;
-        to.write_all(&reply)?;
-        to.flush()?;
+        send(&mut to, id, &reply)?;
     }
     Ok(())
 }

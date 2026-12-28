@@ -14,34 +14,14 @@ fn ora_test_wire() -> Vec<u8> {
 test "OrCAD wire nested record sizes and every truncated prefix" {
     let bytes = ora_test_wire()
     for n in 0..bytes.len() {
-        let r = Reader { d: bytes[0..n].to_vec() }
-        let w = r.ora_wire(n,bytes) catch { _ => continue }
+        let r = ora_reader(bytes[0..n].to_vec())
+        let w = r.ora_structure([]) catch { _ => continue }
         assert false
     }
-    let r = Reader { d: bytes.clone() }
-    let w = r.ora_wire(bytes.len(),bytes)?
-    assert w.net == 7 && w.b.x == 20 && w.a.y == 10 && w.style == "default"
+    let r = ora_reader(bytes.clone())
+    let .Wire(w) = r.ora_structure([])? else { assert false; return }
+    assert w.id == 7 && w.x2 == 20 && w.y1 == 10 && w.line_style == 5
     assert r.left() == 0
-}
-
-test "OrCAD interrupted net has separate labels and a three-way junction" {
-    let sh = SchSheet { file:"", items:[] }
-    let names: Map<u64,str> = Map.new()
-    names.insert(1,"CLK")
-    let wires = [
-        OraWire { net:1, a:pt(0,0), b:pt(10,0) },
-        OraWire { net:1, a:pt(10,0), b:pt(20,0) },
-        OraWire { net:1, a:pt(10,0), b:pt(10,10) },
-        OraWire { net:1, a:pt(50,0), b:pt(60,0) },
-    ]
-    sh.ora_wiring(wires,names)?
-    let joints = 0u64
-    let labels = 0u64
-    for t in sh.items {
-        if t.is("junction") { joints += 1; assert t.value("at",0) == "2.54" }
-        if t.is("label") { labels += 1; assert t.arg(0) == "CLK" }
-    }
-    assert joints == 1 && labels == 2
 }
 
 test "OrCAD frame converts imperial paper and axis directions" {
@@ -76,7 +56,7 @@ test "OrCAD unsupported objects prevent a partial page result" {
     data[2] = (len >> 8).to_u8()
     let lib: Vec<u8> = []
     let sh = ora_page(data.clone(),"",lib)?
-    assert sh.items.len() == 2 && sh.items[1].is("wire")
+    assert sh.items.len() == 1
     for k in 0..7 {
         let bad = data.clone()
         bad[271+2*k] = 1
@@ -99,4 +79,345 @@ test "OrCAD symbol helpers, calendar date, and orientation transforms" {
     assert hj1 == "right" && vj1 == "bottom"
     assert ora_norm_newlines("a\r\nb\rc") == "a\nb\nc"
     assert ora_format_f64_10(23813.0 / 28560.0) == "0.8337885154"
+}
+
+test "orcad pages get files and sheets of their own" {
+    assert ora_page_file(2, "PAGE1") == "P02_PAGE1.kicad_sch"
+    assert ora_page_file(12, " a/b:c. ") == "P12_a_b_c.kicad_sch"
+    assert ora_page_file(3, "") == "P03_unnamed.kicad_sch"
+    let used: Set<str> = Set.new()
+    assert ora_sheet_name(mut used, "Main") == "Main"
+    assert ora_sheet_name(mut used, "MAIN") == "MAIN (2)"
+    assert ora_sheet_name(mut used, "main") == "main (3)"
+}
+
+/// Two wires on one sheet, 10 mm apart, whose trial names are `a` and `b`; the third is a wire of the first net again.
+fn ora_test_graph(a: str, b: str) -> (SchDesign, Vec<OraLaid>) {
+    let d = SchDesign.new()
+    d.sheets.push(SchSheet { file: "", page: "1", top: true, items: [], way: ["11111111-0000-0000-0000-000000000000"] })
+    let w = OraWiring { sheet: 0 }
+    let l = OraLaid { w: move w, g: OraGround {}, pieces: [], tags: [], far: [] }
+    for i in 0..3u64 {
+        let y = 100000 * i.to_i64()
+        l.w.lines.push((false, "", i))
+        l.pieces.push(OraPiece { a: pt(0, y), b: pt(100000, y), wire: i, note: false, id: "2222222$i-0000-0000-0000-000000000000" })
+        l.g.wires.push((pt(0, y), pt(100000, y)))
+        l.tags.push(OraTag { text: if i == 1 { b.clone() } else { a.clone() }, at: pt(50000, y), id: "3333333$i-0000-0000-0000-000000000000", given: true })
+    }
+    (d, [move l])
+}
+
+test "orcad nets that fall apart get their name back, and only there" {
+    let (d, laid) = ora_test_graph("A", "B")
+    let (kept, repairs, _) = d.ora_minimize(laid, "S")?
+    assert kept.is_empty() && repairs.len() == 3
+    let names: Vec<str> = []
+    for r in repairs { names.push(r.1.clone()) }
+    names.sort()
+    assert names[0] == "A" && names[1] == "A" && names[2] == "B"
+    // One name for all: one net.
+    let (one, all) = ora_test_graph("A", "A")
+    let (_, same, _) = one.ora_minimize(all, "S")?
+    assert same.len() == 3 && !same.any({ r => r.1 != "A" })
+}
+
+fn ora_test_page(nets: [(u64, str)]) -> OraPage {
+    let settings = OraPageSettings {
+        create_ts: 0, modify_ts: 0, width: 0, height: 0, pin_to_pin: 0, horiz_count: 0, vert_count: 0, horiz_width: 0, vert_width: 0,
+        horiz_char: false, horiz_asc: false, vert_char: false, vert_asc: false, is_metric: false, border_displayed: false, border_printed: false,
+        grid_ref_displayed: false, grid_ref_printed: false, titleblock_displayed: false, titleblock_printed: false, ansi_grid_refs: false,
+    }
+    let netmap: Map<u64, str> = Map.new()
+    for n in nets { netmap.insert(n.0, n.1.clone()) }
+    OraPage {
+        name: "P", page_size: "A4", settings, props: Map.new(), title_blocks: [], net_groups: [], netmap, net_aliases: Map.new(),
+        wires: [], instances: [], blocks: [], ports: [], globals: [], offpage: [], erc_objects: [], bus_entries: [], graphics: [],
+    }
+}
+
+test "orcad nets that Capture named itself count as renamed once each" {
+    let lost: Set<(u64, u64)> = Set.new()
+    let (d, laid) = ora_test_graph("A", "B")
+    let (_, _, nets) = d.ora_minimize(laid, "S")?
+    // Names of the user are no reason to rename.
+    d.ora_count_renames(laid, nets, [(ora_test_page([(1, "N111"), (2, "CLK")]), OraScope {}, 0)], lost)
+    assert d.renamed == 1 && d.noted.is_empty()
+    // One name for two nets.
+    d.renamed = 0
+    d.ora_count_renames(laid, nets, [(ora_test_page([(1, "N111")]), OraScope {}, 0), (ora_test_page([(2, "N111")]), OraScope {}, 0)], lost)
+    assert d.renamed == 0 && d.noted == ["Ambiguous imported net name 'N111'; board net rename omitted."]
+    // Two names for one net: KiCad says so for each of them.
+    let (one, all) = ora_test_graph("A", "A")
+    let (_, _, same) = one.ora_minimize(all, "S")?
+    one.ora_count_renames(all, same, [(ora_test_page([(1, "N111"), (2, "N222")]), OraScope {}, 0)], lost)
+    assert one.renamed == 0 && one.noted.len() == 2 && one.noted[0].contains("is claimed by more than one source net")
+}
+
+test "orcad buses keep their lines under another name" {
+    let names: Vec<(str, str)> = [("D[3..0]", "DATA[4..7]"), ("A[0..7]", "X[0..3]")]
+    assert ora_bus_line("D3", names) == "DATA4" && ora_bus_line("D0", names) == "DATA7"
+    assert ora_bus_line("D4", names) == "D4"
+    // Another width is another bus.
+    assert ora_bus_line("A1", names) == "A1"
+    assert ora_bus_range("D[2..1]", names) == "DATA[5..6]"
+    assert ora_bus_range("D[9..1]", names) == "D[9..1]"
+    assert ora_scoped_bus("D[3..0]", 12) == "D_ORCAD_12[3..0]" && ora_scoped_bus("CLK", 12) == "CLK"
+    assert OraBus.of("D[-1:2]") is .Some(_)
+    assert OraBus.of("D[1..x]") is .None
+}
+
+test "orcad folders below blocks go by their page number, then name" {
+    let t = OraTree { pages: [ora_test_page([])] }
+    let top = OraOccScope {}
+    for f in ["Zeta", "2 - Power", "Alpha", "1 - Main"] { top.blocks.push(OraOccBlock { target_db_id: 1, child_folder: f.clone(), scope: OraOccScope {} }); t.folders.insert(ora_lower(f), [ora_test_page([]), ora_test_page([])]) }
+    t.add_room(top, 0, "")
+    let l: Vec<str> = []
+    for k in t.in_order(0) { l.push(t.rooms[k].folder.clone()) }
+    assert l == ["1 - Main", "2 - Power", "Alpha", "Zeta"]
+    assert t.pages_below(1, 0) == 9
+}
+
+test "orcad pins are in the net their page lists, and in none that it does not" {
+    let a = OraPinInst { pin_index: 1, x: 10, y: 20, word_a: 5, word_b: 7, display_props: [] }
+    let page = ora_test_page([(7, "N7")])
+    assert page.net_of_pin(a) == [7]
+    // Not a net of the page, and no wire has the number.
+    let b = a.clone()
+    b.word_b = 8
+    assert page.net_of_pin(b).is_empty()
+}
+
+/// A bus that is called `D[0..3]` and a wire with the trial name `net` that ends in its middle, with a dot there or not.
+fn ora_test_bus(net: str, dot: bool) -> (SchDesign, Vec<OraLaid>) fails { Broken } {
+    let d = SchDesign.new()
+    d.sheets.push(SchSheet { file: "", page: "1", top: true, items: [], way: ["11111111-0000-0000-0000-000000000000"] })
+    if dot { d.sheets[0].ora_add("(junction (at 10 10))")? }
+    let l = OraLaid { w: OraWiring { sheet: 0 }, g: OraGround {}, pieces: [], tags: [], far: [] }
+    let ends = [(pt(100000, 0), pt(100000, 200000)), (pt(100000, 100000), pt(300000, 100000))]
+    for i in 0..2u64 {
+        l.w.lines.push((i == 0, "", i + 1))
+        l.pieces.push(OraPiece { a: ends[i].0, b: ends[i].1, wire: i, note: false, id: "2222222$i-0000-0000-0000-000000000000" })
+        l.g.wires.push(ends[i])
+        l.tags.push(OraTag { text: if i == 0 { "D[0..3]" } else { net.clone() }, look: if i == 0 { "0|(effects (font (size 1.27 1.27)))" } else { "" }, at: ends[i].1, id: "3333333$i-0000-0000-0000-000000000000", given: true })
+    }
+    (d, [move l])
+}
+
+test "orcad wires that end in the middle of a bus are one piece with it where a dot is" {
+    let (d, laid) = ora_test_bus("B", true)?
+    let (_, repairs, _) = d.ora_minimize(laid, "S")?
+    assert repairs.is_empty()
+    let (apart, others) = ora_test_bus("B", false)?
+    let (_, own, _) = apart.ora_minimize(others, "S")?
+    assert own.len() == 1 && own[0].1 == "B"
+}
+
+test "orcad wires on a bus do not take its name, and its label does" {
+    let (d, laid) = ora_test_bus("Q", true)?
+    let none: Set<str> = Set.new()
+    let g = d.ora_base("S")?.graph(laid, "S", d, none, [], Map.new())
+    let (wire, label) = (g.at.lookup("0 22222221-0000-0000-0000-000000000000") ?? 99, g.at.lookup("0 33333330-0000-0000-0000-000000000000") ?? 99)
+    assert g.tie(wire) is .Some(_)
+    assert g.net(wire).is_none() && g.worn(wire).is_none()
+    let called = if g.worn(label) is .Some(t) { t.short() } else { "" }
+    assert called == "D[0..3]"
+}
+
+fn ora_test_unit(letter: str, netted: [bool]) -> OraUnitInfo {
+    OraUnitInfo { letter: letter.clone(), sym_name: "DUAL.Normal", sym_variant: -1, pin_numbers: ["1", "8"], pin_num_visible: [true, true], pin_ignore: [false, false], pin_steps: [0, 0], pin_netted: netted.to_vec() }
+}
+
+test "OrCAD units with supplies by name get one symbol" {
+    let none = OraLib { intro: "", ver_major: 3, ver_minor: 0, create_ts: 0, modify_ts: 0, fonts: [], template_fonts: [], pin_name_font: 0, pin_number_font: 0, part_fields: [], pin_to_pin: 100, strings: [], part_aliases: [], schematic_name: "" }
+    let st = OraState { lib: none, syms: Map.new(), pkgs: Map.new(), occ_root: OraOccScope {} }
+    let plain: Vec<OraUnitInfo> = [ora_test_unit("A", [true, true]), ora_test_unit("B", [true, true])]
+    st.entries.insert("DUAL", OraLibEntry { name: "DUAL", units: plain.clone() })
+    st.entry_order.push("DUAL")
+    st.prepared_units.insert("DUAL", plain.clone())
+    st.prepared.insert("L\nDUAL\nDUALA\n0\nA", ("DUAL", 1))
+    st.prepared.insert("L\nDUAL\nDUALB\n0\nB", ("DUAL", 2))
+    st.supplied.insert("L\nDUAL")
+    let d = SchDesign.new()
+    let part = kicad_sexpr.tree("(symbol (lib_id \"orcad_import:DUAL\") (at 0 0 0) (unit 1))") catch { _ => .List([]) }
+    d.sheets.push(SchSheet { file: "", items: [part.clone(), part.clone(), part.clone()] })
+    let a = ora_test_unit("A", [true, false])
+    st.placed_units.push(OraPlacedUnit { sheet: 0, item: 0, scope: "room 0", reference: "U1", key: "L\nDUAL\nDUALA\n0\nA", family: "L\nDUAL", unit: a.clone() })
+    st.placed_units.push(OraPlacedUnit { sheet: 0, item: 1, scope: "room 0", reference: "U1", key: "L\nDUAL\nDUALB\n0\nB", family: "L\nDUAL", unit: plain[1].clone() })
+    st.placed_units.push(OraPlacedUnit { sheet: 0, item: 2, scope: "room 0", reference: "U?", key: "L\nDUAL\nDUALA\n0\nA", family: "L\nDUAL", unit: a.clone() })
+    st.join_units(mut d)
+    assert d.sheets[0].items[0].value("lib_id", 0) == "orcad_import:DUAL_pins2" && d.sheets[0].items[0].value("unit", 0) == "1"
+    assert d.sheets[0].items[1].value("lib_id", 0) == "orcad_import:DUAL_pins2" && d.sheets[0].items[1].value("unit", 0) == "2"
+    assert d.sheets[0].items[2].value("lib_id", 0) == "orcad_import:DUAL" && st.warnings.len() == 1 && st.placed_units.is_empty()
+}
+
+test "OrCAD sheets number looks of one name" {
+    let k = OraKeep {}
+    let (one, two) = ([ora_test_unit("A", [true, true])], [ora_test_unit("A", [true, false])])
+    assert k.add("X", one) == "" && k.add("X", two) == "X_1" && k.add("X", two) == "X_2" && k.add("X", one) == ""
+    k.drop("X", "X_1")
+    assert k.add("X", two) == "X_1"
+}
+
+test "orcad pins of parts that are not on the board name their net" {
+    for on in ["yes", "no"] {
+        let (d, laid) = ora_test_graph("A", "B")
+        for i in 0..3u64 { laid[0].tags[i].given = false; laid[0].tags[i].text = "N$i" }
+        d.looks.insert("L:R", kicad_sexpr.tree("(symbol \"L:R\" (symbol \"R_1_1\" (pin passive line (at 0 0 0) (length 0) (name \"K\") (number \"1\"))))") catch { _ => fail broken("") })
+        d.sheets[0].ora_add("(symbol (lib_id \"L:R\") (at 0 0 0) (unit 1) (on_board $on) (property \"Reference\" \"R1\" (at 0 0 0)) (property \"Value\" \"R\" (at 0 0 0)))")?
+        let (_, repairs, g) = d.ora_minimize(laid, "S")?
+        assert repairs.is_empty()
+        let wire = g.at.lookup("0 22222220-0000-0000-0000-000000000000") ?? 99
+        assert (g.net(wire) ?? "") == "unconnected-(R1-K-Pad1)"
+    }
+}
+
+test "orcad pins of parts placed with a # name nothing, unless their library has the #" {
+    for (library, placed, named) in [("R", "#R1", false), ("#R", "#R1", true), ("#R", "R1", true)] {
+        let (d, laid) = ora_test_graph("A", "B")
+        for i in 0..3u64 { laid[0].tags[i].given = false; laid[0].tags[i].text = "N$i" }
+        d.looks.insert("L:R", kicad_sexpr.tree("(symbol \"L:R\" (property \"Reference\" \"$library\" (at 0 0 0)) (symbol \"R_1_1\" (pin passive line (at 0 0 0) (length 0) (name \"K\") (number \"1\"))))") catch { _ => fail broken("") })
+        d.sheets[0].ora_add("(symbol (lib_id \"L:R\") (at 0 0 0) (unit 1) (on_board yes) (property \"Reference\" \"$placed\" (at 0 0 0)) (property \"Value\" \"R\" (at 0 0 0)))")?
+        let (_, repairs, _) = d.ora_minimize(laid, "S")?
+        // A net without a name gets its label back.
+        assert repairs.is_empty() == named
+    }
+}
+
+test "orcad texts in symbols lie as the part that shows them" {
+    // Where KiCad has them for two parts of one symbol in its own design, once lying and once standing.
+    let pens = OraPens { font: kicad_plot.Font.new(), faces: Map.new() }
+    let words: Vec<OraWord> = [OraWord { text: "1", at: pt(-5080, 60960), w: 11900, h: 17000 }]
+    let cases = [(OraLie { turn: 0 }, "(at -0.508 5.4484 0)"), (OraLie { turn: 3, x: 30 }, "(at -5.4484 -8.128 900)"), (OraLie {}, "(at -0.508 -6.096 0)")]
+    for (lie, at) in cases {
+        let drawn: Vec<Vec<str>> = [["", "(rectangle)"]]
+        pens.set_words(mut drawn, words, [lie.clone()])?
+        assert drawn[0][0].contains(at) && drawn[0][0].contains("(size 1.7 1.19)") && drawn[0][1] == "(rectangle)"
+    }
+    // One with a box has its letters in the middle of it.
+    let mid = OraWord { text: "W", at: pt(0, 0), w: 12700, h: 12700, boxed: true, mid: true }
+    let drawn: Vec<Vec<str>> = [[""]]
+    pens.set_words(mut drawn, [mid.clone()], [OraLie { turn: 0 }])?
+    assert drawn[0][0].contains("(text \"W\"") && !drawn[0][0].contains("justify")
+}
+
+test "orcad circles by a text are its degree sign" {
+    let drawn: Vec<Vec<str>> = [["", "(circle (center 1 0) (radius 0.254) (stroke (width 0)) (fill (type none)))", "(circle (center 9 0) (radius 0.254) (stroke (width 0)) (fill (type none)))"]]
+    let word = OraWord { text: "90", at: pt(0, 0), w: 12700, h: 12700 }
+    let signs = ora_degree_signs(drawn, [word.clone()])?
+    assert signs.len() == 1 && signs[0].0 == 0 && signs[0].1.slot == 1
+    drawn[0].push("(polyline (pts (xy 1 0) (xy 2 0)))")
+    assert ora_degree_signs(drawn, [word.clone()])?.is_empty()
+}
+
+test "orcad underscores below a rectangle go" {
+    let t = OraPrim { kind: 8, x1: 0, y1: 0, x2: 10, y2: 10, text: "A_B" }
+    let r = OraPrim { kind: 1, x1: 0, y1: 0, x2: 10, y2: 11, line_width: 0 }
+    assert ora_underlines_hidden([t.clone(), r.clone()], 0) && !ora_underlines_hidden([r.clone(), t.clone()], 1)
+    r.y2 = 13
+    assert !ora_underlines_hidden([t, r], 0)
+}
+
+test "orcad hatching is lines" {
+    let lib = OraLib { intro: "", ver_major: 3, ver_minor: 0, create_ts: 0, modify_ts: 0, fonts: [], template_fonts: [], pin_name_font: 0, pin_number_font: 0, part_fields: [], pin_to_pin: 100, strings: [], part_aliases: [], schematic_name: "" }
+    let area = kicad_plot.PolySet.new()
+    area.add([pt(1000, 1000), pt(26400, 1000), pt(26400, 26400), pt(1000, 26400)])
+    let p = OraPrim { kind: 1, fill_style: 2, hatch_style: 0 }
+    let count = (0u64, 0u64)
+    for late in [false, true] {
+        lib.modify_ts = if late { 1700000000 } else { 1400000000 }
+        let out: Vec<str> = []
+        ora_hatch(lib, p, 48, area, mut out)
+        assert out.len() > 0 && out[0].contains(if late { "(width 0.254)" } else { "(width 0.0762)" })
+        if late { count.1 = out.len() } else { count.0 = out.len() }
+    }
+    assert count.0 == 4 && count.1 == 1
+}
+
+test "wires, labels and notes keep the order in which they were added" {
+    let w = OraWiring {}
+    let piece = OraPiece { a: pt(0, 0), b: pt(1, 0), wire: 0, note: false }
+    w.pieces.push(piece.clone())
+    w.tags.push(OraTag { at: pt(0, 0), text: "A" })
+    w.mark()
+    w.pieces.push(piece)
+    w.mark()
+    w.notes.push("(text)")
+    w.mark()
+    w.mark()
+    assert w.steps == [(0, 0), (1, 0), (0, 1), (2, 0)]
+}
+
+test "a page frame has the two marks of a field before its two texts" {
+    let sh = SchSheet { file: "", items: [] }
+    sh.ora_grid(false, 100, 80, 10, 2, false, true)?
+    let heads: Vec<str> = []
+    for t in sh.items { heads.push(t.head()) }
+    assert heads == ["text", "text", "polyline", "polyline", "text", "text"]
+}
+
+fn ora_words_said(what: str, data: [u8]) -> str {
+    let r = ora_reader(data.to_vec())
+    let e: str = match what {
+        "text" => { r.ora_lzt() catch { x => return x.what.clone() } }
+        "record" => { r.ora_structure([]) catch { x => return x.what.clone() }; "" }
+        "folders" => { ora_parse_folder_order(data.to_vec()) catch { x => return x.what.clone() }; "" }
+        _ => { r.uint(4) catch { x => return x.what.clone() }; "" }
+    }
+    e
+}
+
+test "an OrCAD stream that ends early says where in KiCad's words" {
+    assert ora_words_said("number", [1, 2]) == "OrCAD stream: read of 4 bytes past end at 0x0 (stream size 0x2)"
+    assert ora_words_said("text", [5, 0, 'a']) == "OrCAD stream: string of length 5 at 0x0 exceeds stream"
+    assert ora_words_said("text", [1, 0, 'a', 'b']) == "OrCAD stream: string at 0x0 missing NUL terminator"
+    assert ora_words_said("record", []) == "OrCAD structure: missing structure type"
+    assert ora_words_said("record", [99]) == "OrCAD structure: unregistered structure type 99"
+    assert ora_words_said("folders", [0, 0, 0, 0, 1, 0, 0, 0, 0, 8, 0]) == "OrCAD Views Directory: invalid folder record"
+}
+
+test "a damaged OrCAD record is told of and left out, and reading goes on behind it" {
+    let bytes = ora_test_wire()
+    // As many names as its record has no room for.
+    let harmed = bytes.clone()
+    harmed[58] = 1
+    let both = harmed.clone()
+    for b in bytes { both.push(b) }
+    let r = ora_reader(both)
+    assert r.ora_structure([])? is .Nothing
+    assert r.told.len() == 1 && r.told[0].starts_with("OrCAD structure type 20 at 0x0: ") && r.told[0].ends_with("; skipped")
+    assert r.pos == bytes.len()
+    assert r.ora_structure([])? is .Wire(_)
+    assert r.left() == 0
+}
+
+test "what an OrCAD cache holds before its damage stays" {
+    let syms: Map<str, OraSymDef> = Map.new()
+    let pkgs: Map<str, OraPackage> = Map.new()
+    let warnings: Vec<str> = []
+    ora_parse_cache([0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [], mut syms, mut pkgs, mut warnings)
+    assert warnings.is_empty()
+    ora_parse_cache([0, 0, 0, 0, 0, 0, 0, 0], [], mut syms, mut pkgs, mut warnings)
+    ora_parse_cache([1, 0], [], mut syms, mut pkgs, mut warnings)
+    assert warnings == [
+        "OrCAD Cache: stopped at 0x8 (OrCAD stream: read of 2 bytes past end at 0x8 (stream size 0x8)); symbols after this point fall back to synthesized placeholders",
+        "OrCAD Cache: stopped at 0x2 (OrCAD Cache: invalid marker); symbols after this point fall back to synthesized placeholders",
+    ]
+}
+
+test "OrCAD places begin again behind 32 bits and curves stop there, as in KiCad" {
+    assert ora_units(100) == 254000 && ora_units(-3) == -7620
+    assert ora_units(16777216) == -335544320 && ora_units(-16777216) == 335544320
+    assert ora_near(1.0e12) == 2147483647 && ora_near(-1.0e12) == -2147483648 && ora_near(2.6) == 3
+    // From one end to the other.
+    assert !ora_beside(pt(-2147483648, -2147483648), pt(2147483647, 2147483647), pt(5, 100))
+    assert ora_beside(pt(0, 0), pt(100, 0), pt(50, 1)) && !ora_beside(pt(0, 0), pt(100, 0), pt(50, 3))
+}
+
+test "sch orcad: KiCad measures a symbol on a further sheet with the reference of its library" {
+    let look = kicad_sexpr.tree("(symbol \"L:R\" (property \"Reference\" \"R\" (at 0 0 0)))") catch { _ => fail broken("") }
+    let t = kicad_sexpr.tree("(symbol (lib_id \"L:R\") (property \"Reference\" \"R50091\" (at 1 2 0)))") catch { _ => fail broken("") }
+    for (s, want) in [(0u64, "R50091"), (1u64, "R")] {
+        let p = ora_as_measured(t, look, s).find("property") ?? .List([])
+        assert p.arg(1) == want && p.value("at", 1) == "2"
+    }
 }

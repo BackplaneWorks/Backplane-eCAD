@@ -47,7 +47,7 @@ fn several_tracks_keep_their_distance() {
     // The third one was drawn the other way round.
     let runs = vec![lane("A", &[[0., 0.], [10., 0.]], &[1]), lane("B", &[[0., 1.], [10., 1.]], &[2]), lane("C", &[[10., -2.], [0., -2.]], &[3])];
     let gaps = ["A", "B", "C"].map(|n| (n.to_owned(), 0.2)).into();
-    let held = Held { net: "A".into(), runs, grip: Grip::Many(vec![0, 0, 0]), own: vec![], gaps, free: false, stack: false };
+    let held = Held { net: "A".into(), runs, grip: Grip::Many(vec![0, 0, 0]), own: vec![], gaps, free: false, stack: false, trail: vec![], pair: Pair::AsPicked };
     let lines = held.laid([5., 2.]);
     assert_eq!(lines[0], [[0., 0.], [2., 2.], [8., 2.], [10., 0.]]);
     assert_eq!(lines[1], [[0., 1.], [2., 3.], [8., 3.], [10., 1.]]);
@@ -65,7 +65,7 @@ fn loose_ends_go_side_by_side() {
     // Three open ends, not in line with each other. The first one follows the cursor.
     let runs = vec![lane("A", &[[0., 0.], [10., 0.]], &[1]), lane("B", &[[0., 1.], [9., 1.]], &[2]), lane("C", &[[0., -1.], [8., -1.]], &[3])];
     let gaps = ["A", "B", "C"].map(|n| (n.to_owned(), 0.2)).into();
-    let held = Held { net: "A".into(), runs, grip: Grip::Ends, own: vec![], gaps, free: false, stack: false };
+    let held = Held { net: "A".into(), runs, grip: Grip::Ends, own: vec![], gaps, free: false, stack: false, trail: vec![], pair: Pair::AsPicked };
     let last = |l: &Vec<XY>| l[l.len() - 1];
     // Straight on: all of them up to a line across the cursor.
     let lines = held.laid([12., 0.]);
@@ -86,7 +86,7 @@ fn loose_ends_go_side_by_side() {
     // A step shorter than the track is wide, away from a close neighbour.
     let runs = vec![lane("A", &[[0., 0.], [10., 0.]], &[1]), lane("B", &[[0., -0.4], [9.9, -0.4]], &[2])];
     let gaps = ["A", "B"].map(|n| (n.to_owned(), 0.2)).into();
-    let held = Held { net: "A".into(), runs, grip: Grip::Ends, own: vec![], gaps, free: false, stack: false };
+    let held = Held { net: "A".into(), runs, grip: Grip::Ends, own: vec![], gaps, free: false, stack: false, trail: vec![], pair: Pair::AsPicked };
     for d in [[0.1, 0.1], [-0.1, 0.1], [0.1, -0.1], [-0.1, -0.1], [0.05, 0.1]] {
         let lines = held.laid([10. + d[0], d[1]]);
         assert!(held.apart(&lines), "{d:?} {lines:?}");
@@ -102,7 +102,7 @@ fn a_pair_turns_one_after_the_other() {
         if flip { b.reverse() }
         let runs = vec![lane("A", &[[0., 0.], [10., 0.]], &[1]), lane("B", &b, &[2])];
         let gaps = ["A", "B"].map(|n| (n.to_owned(), 0.2)).into();
-        let held = Held { net: "A".into(), runs, grip: Grip::Many(vec![0, 0]), own: vec![], gaps, free: false, stack: false };
+        let held = Held { net: "A".into(), runs, grip: Grip::Many(vec![0, 0]), own: vec![], gaps, free: false, stack: false, trail: vec![], pair: Pair::AsPicked };
         let lines = held.laid([5., 2. * up]);
         assert!(held.apart(&lines) && lines.iter().map(Vec::len).max() == Some(6), "{lines:?}");
         // The one ahead turns at once.
@@ -114,7 +114,7 @@ fn a_pair_turns_one_after_the_other() {
         lane("B", &[[0.45, 9.], [0.45, 8.05], [0.4, 8.], [0.4, 0.1657], [6.4, -5.8343]], &[2]),
     ];
     let gaps = ["A", "B"].map(|n| (n.to_owned(), 0.2)).into();
-    let held = Held { net: "A".into(), runs, grip: Grip::Many(vec![2, 2]), own: vec![], gaps, free: false, stack: false };
+    let held = Held { net: "A".into(), runs, grip: Grip::Many(vec![2, 2]), own: vec![], gaps, free: false, stack: false, trail: vec![], pair: Pair::AsPicked };
     for x in [-0.6, -0.3, 0.3, 0.6] {
         let lines = held.laid([x, 4.]);
         assert!(held.apart(&lines), "{x} {lines:?}");
@@ -142,7 +142,7 @@ fn a_curve_at_a_via_stays_and_a_straight_track_leads_on() {
     stub.curve = Some((7, up));
     let span = Span { ends: ["F.Cu".into(), "B.Cu".into()], size: 0.6, drill: 0.3, micro: false, stack: None };
     let grip = Grip::Via { id: 9, at: [1., 1.], span, through: true };
-    let held = Held { net: "A".into(), runs: vec![stub], grip, own: vec![], gaps: HashMap::new(), free: false, stack: false };
+    let held = Held { net: "A".into(), runs: vec![stub], grip, own: vec![], gaps: HashMap::new(), free: false, stack: false, trail: vec![], pair: Pair::AsPicked };
     assert_eq!(held.laid([1.5, 3.]), [[[1., 1.], [1., 2.5], [1.5, 3.]]]);
     assert_eq!(held.laid([3., 1.5]), [[[1., 1.], [1.5, 1.5], [3., 1.5]]]);
     // One that lies on the via as a whole goes along.
@@ -177,7 +177,7 @@ fn a_pad_holds_a_track_that_only_passes_over_its_edge() {
 fn all_tracks_that_meet_move_together() {
     // Three that meet, one of them a little beside the others.
     let runs = vec![lane("A", &[[0., 0.], [5., 0.]], &[1]), lane("A", &[[10., 0.], [5., 0.]], &[2]), lane("A", &[[5., 5.], [5., 0.05]], &[3])];
-    let held = Held { net: "A".into(), runs, grip: Grip::Joint { at: [5., 0.], size: 0.2 }, own: vec![], gaps: HashMap::new(), free: false, stack: false };
+    let held = Held { net: "A".into(), runs, grip: Grip::Joint { at: [5., 0.], size: 0.2 }, own: vec![], gaps: HashMap::new(), free: false, stack: false, trail: vec![], pair: Pair::AsPicked };
     let lines = held.laid([5., 1.]);
     assert_eq!(lines.iter().map(|l| l[l.len() - 1]).collect::<Vec<_>>(), [[5., 1.], [5., 1.], [5., 1.05]]);
     assert_eq!(lines.iter().map(|l| l[0]).collect::<Vec<_>>(), [[0., 0.], [10., 0.], [5., 5.]]);
@@ -192,6 +192,74 @@ fn runs_with_a_track_in_common_are_written_together() {
     assert_eq!(shared(&[lane("A", &p, &[1, 2]), lane("A", &p, &[3]), lane("A", &p, &[4, 2]), lane("A", &p, &[5, 3])]), [vec![0, 2], vec![1, 3]]);
 }
 
+/// A curve in short tracks is one line, though each lies within the width of the next ones. A track
+/// that ends there, and is not of the line, still counts.
+#[test]
+fn a_chopped_curve_has_no_branches() {
+    let at = |k: usize| { let t = k as f64 * std::f64::consts::FRAC_PI_2 / 8.; nm([10. + 0.1 * t.cos(), 10. + 0.1 * t.sin()]) };
+    let line: Vec<XY> = [[10.1, 8.]].into_iter().chain((0..=8).map(at)).chain([[8., 10.1]]).collect();
+    let mut tracks: Vec<Piece> = line.windows(2).enumerate().map(|(k, w)| Piece { id: k as u64, ends: [w[0], w[1]], width: 0.15 }).collect();
+    let ends = |t: &[Piece]| t.iter().flat_map(|t| t.ends).collect::<Vec<_>>();
+    let mut stops = HashSet::new();
+    assert_eq!(split(tracks.clone(), ends(&tracks), &mut stops).len(), 10);
+    assert!(stops.is_empty(), "{stops:?}");
+    tracks.push(Piece { id: 20, ends: [[12., 9.], [10.15, 9.]], width: 0.15 });
+    assert_eq!(split(tracks.clone(), ends(&tracks), &mut stops).len(), 12);
+    assert!(stops.contains(&key([10.15, 9.])));
+}
+
+/// Worked out from KiCad's `snapToItem` and `AlignToSegment`.
+#[test]
+fn a_track_is_taken_where_the_grid_crosses_it() {
+    let grab = |at: XY, line| grip_point(at, at.map(|v| (v * 2.).round() / 2.), line, 0.25);
+    let long = [[0., 0.], [10., 0.]];
+    assert_eq!(grab([4.1, 0.05], long), [4., 0.]);
+    // Within half the width of an end, or where the grid is at the corner anyway.
+    assert_eq!((grab([0.1, 0.], long), grab([9.8, 0.05], long)), ([0., 0.], [10., 0.]));
+    // Off the grid: the nearest line of the grid that crosses it.
+    let off = grab([4.1, 0.2], [[0., 0.2], [10., 0.2]]);
+    assert!(away(off, [4., 0.2]) < 1e-9, "{off:?}");
+    // The end is nearer to the mouse than the crossing is to the grid.
+    assert_eq!(grab([4.2, 0.24], [[4.05, 0.24], [4.45, 0.24]]), [4.05, 0.24]);
+    // In the middle of a short one: its end, or its start where that is half the width away or more.
+    let (short, wide) = ([[4.125, 0.], [4.375, 0.]], [[4.0625, 0.], [4.4375, 0.]]);
+    assert_eq!((grab([4.25, 0.], [[4.1875, 0.], [4.3125, 0.]]), grab([4.25, 0.], [[4.3125, 0.], [4.1875, 0.]])), ([4.3125, 0.], [4.1875, 0.]));
+    assert_eq!((grab([4.25, 0.], short), grab([4.25, 0.], [short[1], short[0]])), (short[0], short[1]));
+    assert_eq!((grab([4.25, 0.], wide), grab([4.25, 0.], [wide[1], wide[0]])), (wide[0], wide[1]));
+}
+
+/// 0.2 mm beside a corner, on a grid of 0.5 mm: KiCad drags the corner, and by the mouse alone it would be the whole track.
+#[test]
+#[ignore = "requires the real Blood library; KICAD_TEST_OUT is a folder for the board"]
+fn beside_a_corner_the_grid_takes_the_corner() {
+    let path = PathBuf::from(std::env::var_os("KICAD_TEST_OUT").unwrap()).join("grab.kicad_pcb");
+    std::fs::write(&path, r#"(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.0") (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user)) (setup (pad_to_mask_clearance 0))
+(gr_rect (start 0 0) (end 30 30) (stroke (width 0.1) (type default)) (fill no) (layer "Edge.Cuts") (uuid "50000000-0000-4000-8000-000000000099"))
+(segment (start 5 10) (end 10 10) (width 0.2) (layer "F.Cu") (net "A") (uuid "50000000-0000-4000-8000-000000000001"))
+(segment (start 10 10) (end 14 14) (width 0.2) (layer "F.Cu") (net "A") (uuid "50000000-0000-4000-8000-000000000002"))
+(via (at 5 10) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "A") (uuid "50000000-0000-4000-8000-000000000003")))"#).unwrap();
+    let mut doc = Document::open(&path).unwrap();
+    let find = |doc: &mut Document, last: u64| doc.find(&format!("50000000-0000-4000-8000-{last:012}")).unwrap();
+    let (id, via) = (find(&mut doc, 1), find(&mut doc, 3));
+    let (mouse, grid) = ([9.8, 10.02], [10., 10.]);
+    let at = doc.grab_point(&[id], mouse, grid).unwrap();
+    assert_eq!(at, [10., 10.]);
+    let grip = |doc: &mut Document, at| doc.hold_track(&[id], at, false, false).unwrap().unwrap().grip;
+    assert!(matches!(grip(&mut doc, at), Grip::Corner(_)) && matches!(grip(&mut doc, mouse), Grip::Segment(_)));
+    // Further off it is the track, on its middle line.
+    let at = doc.grab_point(&[id], [7.6, 10.05], [7.5, 10.]).unwrap();
+    assert!(at == [7.5, 10.] && matches!(grip(&mut doc, at), Grip::Segment(_)));
+    // Of several the nearest one, and a via where the mouse is.
+    let other = find(&mut doc, 2);
+    assert_eq!(doc.grab_point(&[id, other], [12.1, 12.05], [12., 12.]).unwrap(), [12., 12.]);
+    assert_eq!(doc.grab_point(&[via], [5.1, 10.1], [5., 10.]).unwrap(), [5.1, 10.1]);
+}
+
+/// Where the via with this UUID is.
+fn place(board: &str, uuid: &str) -> XY {
+    sexpr::parse(board).unwrap().all("via").find(|v| v.get("uuid").is_some_and(|u| u.arg(0) == uuid)).unwrap().xy("at").unwrap()
+}
+
 #[test]
 #[ignore = "requires KICAD_TEST_BOARD and the real Blood library; KICAD_TEST_OUT gets the board after"]
 fn drags_on_a_real_board() {
@@ -202,12 +270,16 @@ fn drags_on_a_real_board() {
     let most: usize = std::env::var("KICAD_TEST_DRAGS").ok().and_then(|n| n.parse().ok()).unwrap_or(30);
     let mut doc = Document::open(&board).unwrap();
     let tree = sexpr::parse(&doc.text().unwrap()).unwrap();
-    let names: HashSet<String> = tree.all("segment").filter_map(|n| Some(n.get("net")?.arg(0))).collect();
+    // Older boards have numbers on their tracks, and a list of the names.
+    let named: HashMap<String, String> = tree.all("net").map(|n| (n.arg(0), n.arg(1))).collect();
+    let name = |net: String| named.get(&net).cloned().unwrap_or(net);
+    let names: HashSet<String> = tree.all("segment").filter_map(|n| Some(name(n.get("net")?.arg(0)))).collect();
     let pick = |kind: &str| {
         // "joint" is a track taken by its start, "pair" one of a differential pair.
         let start = kind == "joint";
         let some = |net: String| !net.is_empty() && (kind != "pair" || crate::editors::pair::partner(&net).is_some_and(|p| names.contains(&p.0)));
-        let all: Vec<_> = tree.all(if start || kind == "pair" { "segment" } else { kind }).filter(|n| n.get("net").is_some_and(|n| some(n.arg(0)))).collect();
+        let all: Vec<_> = tree.all(if start || kind == "pair" { "segment" } else { kind }).filter(|n| n.get("net").is_some_and(|n| some(name(n.arg(0))))).collect();
+        assert!(kind != "pair" || !all.is_empty(), "no pair on this board");
         let step = all.len() / most + 1;
         let first: usize = std::env::var("KICAD_TEST_FIRST").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
         all.into_iter().skip(first).step_by(step).filter_map(|n| {
@@ -219,6 +291,8 @@ fn drags_on_a_real_board() {
     let (mut count, mut slow, mut first, mut holds) = (BTreeMap::<String, usize>::new(), vec![], vec![], vec![]);
     let only = std::env::var("KICAD_TEST_ONLY").ok();
     // Every so many are undone too. That compares the whole text, slow on a large board.
+    let steps: usize = std::env::var("KICAD_TEST_STEPS").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
+    let mut moves = vec![];
     let undone: usize = std::env::var("KICAD_TEST_UNDO").ok().and_then(|n| n.parse().ok()).unwrap_or(5);
     for (i, (kind, uuid, at)) in all.iter().enumerate().filter(|(_, t)| only.as_ref().is_none_or(|o| o.split(',').any(|o| t.1.starts_with(o)))) {
         let mut say = |what: &str| *count.entry(format!("{kind} {what}")).or_default() += 1;
@@ -226,7 +300,7 @@ fn drags_on_a_real_board() {
         let Ok(id) = doc.find(uuid) else { say("gone"); continue };
         let d = [[0.3, 0.2], [-0.2, 0.3], [0.1, -0.4], [-0.5, -0.1]][i % 4];
         let began = std::time::Instant::now();
-        let held = match doc.hold_track(&[id], *at, free, alone) {
+        let mut held = match doc.hold_track(&[id], *at, free, alone) {
             Ok(Some(held)) => held,
             Ok(None) => { say("not dragged"); continue }
             Err(why) => { println!("refused: {uuid} {at:?} {why}"); say("refused"); continue }
@@ -235,6 +309,22 @@ fn drags_on_a_real_board() {
         holds.push(taken.as_secs_f64() * 1e3);
         let d = if kind == "arc" { d.map(|v| v * 0.3) } else { d };
         let to = [at[0] + d[0], at[1] + d[1]];
+        // The cursor goes there in this many steps, not straight.
+        let mut was: Option<bool> = None;
+        for k in 1..=steps {
+            let t = k as f64 / steps as f64;
+            let aside = 0.6 * (t * std::f64::consts::TAU).sin();
+            let clock = std::time::Instant::now();
+            let lead = doc.drag_lead(&held, [at[0] + t * d[0] - aside * d[1], at[1] + t * d[1] + aside * d[0]], way).unwrap();
+            let took = clock.elapsed().as_secs_f64() * 1e3;
+            if k > 1 { moves.push(took); }
+            if took > 500. { println!("slow step: {uuid} {k} {:?} {took:.0} ms, by the router {}", lead.aim, lead.routed); }
+            held.went(lead.aim);
+            if lead.clear && was.replace(lead.routed).is_some_and(|w| w != lead.routed) {
+                println!("changes: {uuid} {k} {:?} to the router {}, held by {:?} of {}", lead.aim, lead.routed, held.grip, held.runs.len());
+                say("changes its method on the way");
+            }
+        }
         let lead = doc.drag_lead(&held, to, way).unwrap();
         first.push(began.elapsed().as_secs_f64() * 1e3);
         if first[first.len() - 1] > 1500. {
@@ -244,7 +334,8 @@ fn drags_on_a_real_board() {
         let clock = std::time::Instant::now();
         doc.drag_lead(&held, [to[0] + 0.01, to[1]], way).unwrap();
         slow.push(clock.elapsed().as_secs_f64() * 1e3);
-        let edit = Edit::DragTrack { ids: vec![id], from: *at, to, way, free, alone };
+        if slow[slow.len() - 1] > 500. { println!("slow after: {uuid} {:.0} ms", slow[slow.len() - 1]); }
+        let edit = Edit::DragTrack { ids: vec![id], from: *at, to, way, free, alone, trail: lead.trail.clone() };
         if !lead.clear {
             say("without room");
             assert!(doc.apply(&edit).is_err());
@@ -284,6 +375,10 @@ fn drags_on_a_real_board() {
         if i % undone == 0 && !still {
             let was = doc.text().unwrap();
             doc.apply(&edit).unwrap();
+            if kind == "via" {
+                let now = place(&doc.text().unwrap(), uuid);
+                assert!(away(now, lead.to) < 1e-5, "{uuid} is at {now:?}, shown {:?}", lead.to);
+            }
             // One that its neighbours hold is no step, and the undo would take the drag before it.
             if doc.text().unwrap() != was {
                 doc.undo().unwrap();
@@ -296,8 +391,26 @@ fn drags_on_a_real_board() {
             assert!(now == was, "{kind} {i} {uuid}: undo gives the same board; before {:#?} after {:#?}", only(&was, &now), only(&now, &was));
         }
         let made = doc.apply(&edit).unwrap_or_else(|e| panic!("{kind} {uuid} {to:?}: {e}"));
+        // The undo may have put tracks in another order, and the router then pushes in another order too.
+        if kind == "via" && i % undone == 0 && away(place(&doc.text().unwrap(), uuid), lead.to) > 1e-5 {
+            say("elsewhere after an undo");
+        }
         if kind == "arc" && doc.uuid(id).is_err() {
             say("dragged into its corner");
+            continue;
+        }
+        if lead.routed && kind != "via" {
+            // The router lays it anew: what is held after is the piece at the cursor.
+            // Both halves, where a pair was taken.
+            let both = held.runs.len() == 2 && matches!(held.grip, Grip::Many(_));
+            assert!(made.len() == 1 || made.len() == 2 && both, "{kind} {uuid}: {made:?} is held after");
+            assert!(made.iter().all(|id| doc.kind(*id).unwrap().0 == "track"));
+            if i % undone == 0 {
+                let tree = sexpr::parse(&doc.text().unwrap()).unwrap();
+                let there: HashSet<[At; 2]> = tree.all("segment").map(|s| [s.xy("start").unwrap(), s.xy("end").unwrap()].map(key)).flat_map(|[a, b]| [[a, b], [b, a]]).collect();
+                let lost = lead.runs.iter().filter(|r| r.2.len() == 2 && !there.contains(&[key(r.2[0]), key(r.2[1])])).count();
+                assert_eq!(lost, 0, "{kind} {uuid}: tracks shown and not written");
+            }
             continue;
         }
         assert!(made == [id] || lead.runs.iter().all(|r| r.2 == held.runs[0].points), "{kind} {uuid}: {made:?} is held after, not {id}");
@@ -305,6 +418,8 @@ fn drags_on_a_real_board() {
     slow.sort_by(f64::total_cmp);
     first.sort_by(f64::total_cmp);
     holds.sort_by(f64::total_cmp);
+    moves.sort_by(f64::total_cmp);
+    if let Some(most) = moves.last() { println!("steps: {} of them, {:.0} ms middle, {:.0} at 99%, {most:.0} most", moves.len(), moves[moves.len() / 2], moves[moves.len() * 99 / 100]); }
     if first.is_empty() { println!("note: nothing dragged, {count:?}"); return; }
     println!("note: {count:?}; taking hold {:.1} ms middle, with the first move {:.0}, {:.0} at most, then per move {:.0} middle, {:.0} most", holds[holds.len() / 2], first[first.len() / 2], first[first.len() - 1], slow[slow.len() / 2], slow[slow.len() - 1]);
     if let Some(out) = std::env::var_os("KICAD_TEST_OUT") {
@@ -329,8 +444,8 @@ fn three_tracks_push_a_fourth() {
         let held = doc.hold_track(&ids, from, false, false).unwrap().unwrap();
         assert_eq!((held.runs.len(), held.grip == Grip::Ends), (3, grip == "end"));
         let lead = doc.drag_lead(&held, to, Way::Shove).unwrap();
-        assert!(lead.clear && !lead.round && !lead.pushed.is_empty(), "{grip}: {lead:?}");
-        doc.apply(&Edit::DragTrack { ids: ids.clone(), from, to, way: Way::Shove, free: false, alone: false }).unwrap();
+        assert!(lead.clear && !lead.round && lead.routed, "{grip}: {lead:?}");
+        doc.apply(&Edit::DragTrack { ids: ids.clone(), from, to, way: Way::Shove, free: false, alone: false, trail: vec![] }).unwrap();
         let tree = sexpr::parse(&doc.text().unwrap()).unwrap();
         let tracks: Vec<_> = tree.all("segment").map(|n| (n.get("net").unwrap().arg(0), [n.xy("start").unwrap(), n.xy("end").unwrap()])).collect();
         for (i, a) in tracks.iter().enumerate() {
@@ -371,7 +486,7 @@ fn a_curve_pushes_a_track() {
     assert!(lead.pushed.is_empty() && lead.round == lead.clear, "{lead:?}");
     let lead = doc.drag_lead(&held, to, Way::Shove).unwrap();
     assert!(lead.clear && !lead.pushed.is_empty() && !lead.round, "{lead:?}");
-    doc.apply(&Edit::DragTrack { ids, from, to, way: Way::Shove, free: false, alone: false }).unwrap();
+    doc.apply(&Edit::DragTrack { ids, from, to, way: Way::Shove, free: false, alone: false, trail: vec![] }).unwrap();
     let tree = sexpr::parse(&doc.text().unwrap()).unwrap();
     assert_eq!(tree.all("arc").count(), 1, "it stays a curve");
     let line: Vec<XY> = lead.runs[0].2.clone();
@@ -381,6 +496,48 @@ fn a_curve_pushes_a_track() {
     }
     doc.undo().unwrap();
     assert!(doc.text().unwrap() == was, "one step takes it back");
+}
+
+/// One end on a pad, which stays there. A pad on the other side of the board holds nothing.
+#[test]
+#[ignore = "requires the real Blood library"]
+fn a_curve_on_a_pad_is_dragged() {
+    let m = 20. + 5. * std::f64::consts::FRAC_1_SQRT_2;
+    let curve = format!(r#"(segment (start 10 15) (end 20 15) (width 0.2) (layer "F.Cu") (net "A") (uuid "22222222-2222-4222-8222-222222222201"))
+        (arc (start 20 15) (mid {m:.6} {:.6}) (end 25 20) (width 0.2) (layer "F.Cu") (net "A") (uuid "22222222-2222-4222-8222-222222222202"))
+        (segment (start 25 20) (end 25 35) (width 0.2) (layer "F.Cu") (net "A") (uuid "22222222-2222-4222-8222-222222222203"))"#, 40. - m);
+    let through = r#"thru_hole circle (at 0 0) (size 0.6 0.6) (drill 0.3) (layers "*.Cu" "*.Mask")"#.to_owned();
+    let flat = |side: &str| format!(r#"smd rect (at 0 0) (size 0.6 0.6) (layers "{side}.Cu" "{side}.Mask")"#);
+    for (side, pad, joined) in [("F", flat("F"), true), ("B", flat("B"), false), ("B", through, true)] {
+        let pad = format!(r#"(footprint "L:P" (layer "{side}.Cu") (uuid "44444444-4444-4444-8444-444444444401") (at 25 20)
+            (pad "1" {pad} (net "A") (uuid "44444444-4444-4444-8444-444444444402")))"#);
+        let path = std::env::temp_dir().join(format!("curve-pad-{side}-{}.kicad_pcb", std::process::id()));
+        std::fs::write(&path, format!(r#"(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.99") (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (1 "F.Mask" user) (3 "B.Mask" user) (25 "Edge.Cuts" user)) (setup (pad_to_mask_clearance 0)) {pad} {curve})"#)).unwrap();
+        let mut doc = Document::open(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let was = doc.text().unwrap();
+        let ids = vec![doc.find("22222222-2222-4222-8222-222222222202").unwrap()];
+        let from = [m, 40. - m];
+        let held = doc.hold_track(&ids, from, false, false).unwrap().unwrap();
+        let Grip::Arc { on, .. } = &held.grip else { panic!("{:?}", held.grip) };
+        assert_eq!([on[0].is_some(), on[1].is_some()], [true, !joined], "{side}");
+        // Away from the corner it has to grow, and cannot where the pad holds its end. Towards the corner it can.
+        for (by, still) in [(-0.3, joined), (0.3, false)] {
+            let to = [from[0] + by, from[1] - by];
+            doc.apply(&Edit::DragTrack { ids: ids.clone(), from, to, way: Way::Shove, free: false, alone: false, trail: vec![] }).unwrap();
+            let now = doc.text().unwrap();
+            assert_eq!(now == was, still, "{side} {by}");
+            let tree = sexpr::parse(&now).unwrap();
+            assert_eq!(tree.get("arc").unwrap().xy("end").unwrap() == [25., 20.], still, "{side} {by}");
+            // What is on the pad stays connected to it.
+            let ends = tree.all("segment").chain(tree.all("arc")).filter(|n| [n.xy("start"), n.xy("end")].contains(&Some([25., 20.]))).count();
+            assert!(!joined || ends == 2, "{side} {by}: {ends}");
+            if !still {
+                doc.undo().unwrap();
+                assert!(doc.text().unwrap() == was, "one step takes it back");
+            }
+        }
+    }
 }
 
 /// Rounded corners inside one another: the inner one with a smaller radius pushes the outer two.
@@ -406,7 +563,7 @@ fn a_curve_pushes_curves() {
     assert!(!doc.drag_lead(&held, to, Way::Walk).unwrap().clear);
     let lead = doc.drag_lead(&held, to, Way::Shove).unwrap();
     assert!(lead.clear && lead.pushed.iter().filter(|p| p.mid.is_some()).count() == 2, "{lead:?}");
-    doc.apply(&Edit::DragTrack { ids, from, to, way: Way::Shove, free: false, alone: false }).unwrap();
+    doc.apply(&Edit::DragTrack { ids, from, to, way: Way::Shove, free: false, alone: false, trail: vec![] }).unwrap();
     let tree = sexpr::parse(&doc.text().unwrap()).unwrap();
     assert_eq!((tree.all("arc").count(), tree.all("segment").count()), (3, 6), "nothing is cut up");
     let mut lines = vec![];
@@ -470,19 +627,19 @@ fn drags_several_on_a_real_board() {
         let clock = std::time::Instant::now();
         let lead = doc.drag_lead(&held, to, push).unwrap();
         slow.push(clock.elapsed().as_secs_f64() * 1e3);
-        let edit = Edit::DragTrack { ids: ids.clone(), from: *at, to, way: push, free: false, alone: false };
-        *count.entry(format!("{}{} {}", held.runs.len(), if held.grip == Grip::Ends { " ends" } else { "" }, if lead.round { "round" } else if !lead.pushed.is_empty() { "pushing" } else if lead.clear { "free" } else { "without room" })).or_default() += 1;
+        let edit = Edit::DragTrack { ids: ids.clone(), from: *at, to, way: push, free: false, alone: false, trail: vec![] };
+        *count.entry(format!("{}{} {}", held.runs.len(), if held.grip == Grip::Ends { " ends" } else { "" }, if lead.routed { "by the router" } else if lead.round { "round" } else if !lead.pushed.is_empty() { "pushing" } else if lead.clear { "free" } else { "without room" })).or_default() += 1;
         if !lead.clear {
             assert!(doc.apply(&edit).is_err());
             continue;
         }
-        println!("several: {} {at:?} {to:?} {set:?}", held.runs.len());
+        println!("several: {} {} {at:?} {to:?} {:?}", held.runs.len(), lead.routed, held.runs.iter().map(|r| &r.net).collect::<Vec<_>>());
         let sorted = |t: String| { let mut l: Vec<String> = t.lines().map(str::to_owned).collect(); l.sort(); l };
         let was = sorted(doc.text().unwrap());
         doc.apply(&edit).unwrap_or_else(|e| panic!("{set:?} {to:?}: {e}"));
         // Where an earlier drag brought them there already nothing is written, and there is no step to undo.
         if sorted(doc.text().unwrap()) == was {
-            assert!(held.runs.iter().zip(&lead.runs).all(|(r, l)| plain(r.points.iter().copied()) == l.2), "{set:?}: something was to change");
+            assert!(lead.routed || held.runs.iter().zip(&lead.runs).all(|(r, l)| plain(r.points.iter().copied()) == l.2), "{set:?}: something was to change");
             *count.entry("there already".into()).or_default() += 1;
         } else if i % 5 == 0 {
             doc.undo().unwrap();
@@ -523,7 +680,7 @@ fn a_new_route_takes_the_older_one_away() {
         let mut doc = Document::open(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
         let was = doc.text().unwrap();
-        let leg = crate::editors::tools::Leg { layer: "F.Cu".into(), points: points.clone() };
+        let leg = crate::editors::tools::Leg::new("F.Cu", points.clone());
         doc.apply(&Edit::Route { legs: vec![leg], vias: vec![], spans: vec![], width: 0.2, via_size: 0.6, via_drill: 0.3, keep_loops: false, shove: true }).unwrap();
         let tree = sexpr::parse(&doc.text().unwrap()).unwrap();
         let all: Vec<_> = tree.all("segment").collect();
@@ -551,7 +708,7 @@ fn a_new_route_leaves_a_tuning_pattern_alone() {
         std::fs::write(&path, format!(r#"(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.99") (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user)) (setup (pad_to_mask_clearance 0)) {old} {made})"#)).unwrap();
         let mut doc = Document::open(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
-        let leg = crate::editors::tools::Leg { layer: "F.Cu".into(), points: vec![[10., 10.], [12., 12.], [18., 12.], [20., 10.]] };
+        let leg = crate::editors::tools::Leg::new("F.Cu", vec![[10., 10.], [12., 12.], [18., 12.], [20., 10.]]);
         doc.apply(&Edit::Route { legs: vec![leg], vias: vec![], spans: vec![], width: 0.2, via_size: 0.6, via_drill: 0.3, keep_loops: false, shove: true }).unwrap();
         assert_eq!(sexpr::parse(&doc.text().unwrap()).unwrap().all("segment").count(), left, "{made}");
     }
@@ -577,7 +734,7 @@ fn redrawing_keeps_nets_whole() {
         let far = next.filter_map(|o| { let (s, e) = (o.xy("start")?, o.xy("end")?); if s == b { Some(e) } else { (e == b).then_some(s) } }).next();
         let beside = [a[0] + d[0] / 2. - d[1] * 0.2, a[1] + d[1] / 2. + d[0] * 0.2];
         for (how, points) in [("over", [Some(a), Some(b), far]), ("beside", [Some(a), Some(beside), far.or(Some(b))])] {
-            let leg = crate::editors::tools::Leg { layer: n.get("layer").unwrap().arg(0), points: points.into_iter().flatten().collect() };
+            let leg = crate::editors::tools::Leg::new(n.get("layer").unwrap().arg(0), points.into_iter().flatten().collect());
             let width = n.get("width").unwrap().num(0).unwrap();
             if doc.apply(&Edit::Route { legs: vec![leg.clone()], vias: vec![], spans: vec![], width, via_size: 0.6, via_drill: 0.3, keep_loops: false, shove: true }).is_err() {
                 *count.entry("refused").or_default() += 1;
@@ -618,7 +775,7 @@ fn a_new_route_clears_the_dead_end_it_leaves() {
         let mut doc = Document::open(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
         let was = doc.text().unwrap();
-        let leg = crate::editors::tools::Leg { layer: "F.Cu".into(), points: vec![[15., 5.], [15., 10.]] };
+        let leg = crate::editors::tools::Leg::new("F.Cu", vec![[15., 5.], [15., 10.]]);
         doc.apply(&Edit::Route { legs: vec![leg], vias: vec![], spans: vec![], width: 0.2, via_size: 0.6, via_drill: 0.3, keep_loops, shove: true }).unwrap();
         let tree = sexpr::parse(&doc.text().unwrap()).unwrap();
         assert_eq!(tree.all("segment").count(), left, "{more} {keep_loops}");
@@ -673,20 +830,20 @@ fn exposed_tracks_are_dragged_and_pushed_as_they_are() {
     let at = |t: &[XY; 2], p: XY| t.iter().any(|q| away(*q, p) < 1e-6);
     // The via takes its open track along.
     let via = doc.find(&id(1)).unwrap();
-    doc.apply(&Edit::DragTrack { ids: vec![via], from: [10., 10.], to: [10., 12.], way: Way::Walk, free: false, alone: false }).unwrap();
+    doc.apply(&Edit::DragTrack { ids: vec![via], from: [10., 10.], to: [10., 12.], way: Way::Walk, free: false, alone: false, trail: vec![] }).unwrap();
     let now = of(&mut doc, "A");
     assert!(now.iter().any(|t| at(&t.0, [10., 12.]) && t.1 && t.2 == Some(-0.05)), "{now:?}");
     assert!(now.iter().any(|t| at(&t.0, [20., 15.]) && !t.1 && t.2.is_none()), "{now:?}");
     doc.undo().unwrap();
     // Dragged itself.
     let own = doc.find(&id(2)).unwrap();
-    doc.apply(&Edit::DragTrack { ids: vec![own], from: [12., 10.], to: [12., 11.], way: Way::Walk, free: false, alone: false }).unwrap();
+    doc.apply(&Edit::DragTrack { ids: vec![own], from: [12., 10.], to: [12., 11.], way: Way::Walk, free: false, alone: false, trail: vec![] }).unwrap();
     let now = of(&mut doc, "A");
     assert!(now.iter().any(|t| at(&t.0, [10., 10.]) && t.1) && now.iter().any(|t| !t.1), "{now:?}");
     doc.undo().unwrap();
     // Pushed by its neighbour.
     let pushes = doc.find(&id(6)).unwrap();
-    doc.apply(&Edit::DragTrack { ids: vec![pushes], from: [35., 20.], to: [35., 20.3], way: Way::Shove, free: false, alone: false }).unwrap();
+    doc.apply(&Edit::DragTrack { ids: vec![pushes], from: [35., 20.], to: [35., 20.3], way: Way::Shove, free: false, alone: false, trail: vec![] }).unwrap();
     let now = of(&mut doc, "B");
     assert!(now.len() > 2, "{now:?}");
     assert!(now.iter().all(|t| t.1 == (t.0[0][1] < 25.)), "{now:?}");
@@ -704,4 +861,60 @@ fn exposed_tracks_are_dragged_and_pushed_as_they_are() {
         doc.undo().unwrap();
     }
     assert!(doc.text().unwrap() == was);
+}
+
+/// A via holds tracks on its own layers only. Every case is on In1.Cu, with each kind of via at the place.
+#[test]
+#[ignore = "requires the real Blood library"]
+fn a_via_holds_only_on_its_layers() {
+    let id = |n: u32| format!("22222222-2222-4222-8222-2222222222{n:02}");
+    let mut wrong = vec![];
+    for (kind, ends, holds) in [
+        ("", "", false),
+        ("", r#""F.Cu" "B.Cu""#, true),
+        ("blind", r#""F.Cu" "In1.Cu""#, true),
+        ("blind", r#""F.Cu" "In2.Cu""#, true),
+        ("buried", r#""In2.Cu" "B.Cu""#, false),
+        ("micro", r#""In2.Cu" "B.Cu""#, false),
+    ] {
+        let track = |n: u32, net: &str, a: XY, b: XY| format!(r#"(segment (start {} {}) (end {} {}) (width 0.2) (layer "In1.Cu") (net "{net}") (uuid "{}"))"#, a[0], a[1], b[0], b[1], id(n));
+        let via = |n: u32, net: &str, p: XY| if ends.is_empty() { String::new() } else { format!(r#"(via {kind} (at {} {}) (size 0.6) (drill 0.3) (layers {ends}) (net "{net}") (uuid "{}"))"#, p[0], p[1], id(n)) };
+        let items = [
+            // Two that meet, and three.
+            track(1, "A", [10., 10.], [20., 10.]), track(2, "A", [20., 10.], [25., 15.]), via(3, "A", [20., 10.]),
+            track(4, "B", [40., 10.], [50., 10.]), track(5, "B", [50., 10.], [60., 10.]), track(6, "B", [50., 10.], [50., 20.]), via(7, "B", [50., 10.]),
+            // A curve that runs on into a straight track.
+            track(8, "C", [10., 40.], [20., 40.]), track(9, "C", [25., 45.], [25., 55.]), via(10, "C", [20., 40.]),
+            format!(r#"(arc (start 20 40) (mid 23.535534 41.464466) (end 25 45) (width 0.2) (layer "In1.Cu") (net "C") (uuid "{}"))"#, id(11)),
+            // A detour.
+            track(12, "D", [40., 40.], [42., 40.]), track(13, "D", [42., 40.], [42., 45.]), track(14, "D", [42., 45.], [48., 45.]), track(15, "D", [48., 45.], [48., 40.]), track(16, "D", [48., 40.], [50., 40.]), via(17, "D", [42., 45.]),
+        ].concat();
+        let edge = r#"(gr_rect (start 0 0) (end 80 70) (stroke (width 0.05) (type default)) (fill no) (layer "Edge.Cuts") (uuid "33333333-3333-4333-8333-333333333333"))"#;
+        let path = std::env::temp_dir().join(format!("spans-{}.kicad_pcb", std::process::id()));
+        std::fs::write(&path, format!(r#"(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.99") (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (4 "In1.Cu" signal) (6 "In2.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user)) (setup (pad_to_mask_clearance 0)) {edge} {items})"#)).unwrap();
+        let mut doc = Document::open(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let was = doc.text().unwrap();
+        // The ends of the straight tracks of a net after an edit, which is taken back.
+        let mut after = |edit: &dyn Fn(u64) -> Edit, track: u32, net: &str| -> Vec<[XY; 2]> {
+            let own = doc.find(&id(track)).unwrap();
+            doc.apply(&edit(own)).unwrap();
+            let tree = sexpr::parse(&doc.text().unwrap()).unwrap();
+            if doc.text().unwrap() != was {
+                doc.undo().unwrap();
+            }
+            assert!(doc.text().unwrap() == was);
+            tree.all("segment").filter(|n| n.get("net").unwrap().arg(0) == net).map(|n| [n.xy("start").unwrap(), n.xy("end").unwrap()]).collect()
+        };
+        let drag = |from: XY, to: XY| move |id: u64| Edit::DragTrack { ids: vec![id], from, to, way: Way::Walk, free: false, alone: true, trail: vec![] };
+        let ends_at = |all: &[[XY; 2]], p: XY| all.iter().flatten().filter(|q| away(**q, p) < 1e-6).count();
+        let found = [
+            ("corner", ends_at(&after(&drag([20., 10.], [20., 7.]), 1, "A"), [20., 7.]) == 0),
+            ("joint", ends_at(&after(&drag([50., 10.], [51., 8.]), 5, "B"), [50., 10.]) == 3),
+            ("curve", ends_at(&after(&drag([23.535534, 41.464466], [22.8, 42.2]), 11, "C"), [20., 40.]) > 0),
+            ("detour", after(&|id| Edit::OptimizeTracks { ids: vec![id], corners: crate::editors::track_corners::Corners::Sharp45 }, 13, "D").len() > 1),
+        ];
+        wrong.extend(found.iter().filter(|f| f.1 != holds).map(|f| format!("{kind} {ends}: {}", f.0)));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

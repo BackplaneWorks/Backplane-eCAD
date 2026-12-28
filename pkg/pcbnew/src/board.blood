@@ -164,6 +164,9 @@ pub struct Pad {
     pub one_inner: bool = false
     pub paste_margin: i64 = 0
     pub paste_ratio: f64 = 0.0
+    /// Are these two its own? Nothing else counts then, not even beside a zero.
+    pub own_paste: bool = false
+    pub own_paste_ratio: bool = false
     /// Zones keep clear of a custom pad's convex hull, not of its own shape.
     pub hull_in_zone: bool = false
     /// Thermal spokes drawn by hand in a custom pad.
@@ -307,6 +310,8 @@ pub struct Shape {
     pub bezier: u64 = NONE
     /// The middle of an arc as the file has it. KiCad outlines the arc through it, whichever way it sweeps.
     pub stored_mid: Option<pcbnew.geom.P> = .None
+    /// Angle-defined arcs have an explicit centre. Their rounded middle cannot reproduce it exactly.
+    pub legacy_center: Option<pcbnew.geom.P> = .None
     /// Where a rounded rectangle off the axes starts. Its outline starts elsewhere.
     pub corner: Option<pcbnew.geom.P> = .None
     /// The file names no net, not even the empty one.
@@ -494,7 +499,10 @@ pub struct Board {
     /// Text variables: title block, board properties and project.
     pub paper_width: i64 = 297002200
     pub paper_height: i64 = 210007200
+    /// What images, points, grids and drill charts take up.
     pub reference_bounds: pcbnew.geom.Box2 = pcbnew.geom.box_empty()
+    /// The offset of each drill map and how far its marks reach from a hole.
+    pub drill_maps: Vec<(pcbnew.geom.P, i64)> = []
     pub has_barcodes: bool = false
     pub variant: str = ""
     pub variant_desc: str = ""
@@ -506,6 +514,10 @@ pub struct Board {
     pub vars: Map<str, str>
     /// The board's file, for `${FILENAME}` and its like; empty when nobody said.
     pub file: str = ""
+    /// Texts only know their own footprint, as in a library.
+    pub boardless: bool = false
+    /// Read without a project, so its title block stands for what it says and no more.
+    pub projectless: bool = false
     /// The time and what version control says, for the texts that ask. See `tell`.
     pub world: kicad_doc.text_math.World = kicad_doc.text_math.World {}
     /// Counted when a text may ask for them.
@@ -519,6 +531,9 @@ pub struct Board {
     pub version: u64 = 0
     pub thickness: i64 = 1600000
     pub mask_expansion: i64 = 0
+    /// What pads without margins of their own give their paste.
+    pub paste_margin: i64 = 0
+    pub paste_ratio: f64 = 0.0
     /// The outlines of its zones and courtyards, for whoever prepares it again after edits that leave those alone.
     pub outlines: Option<pcbnew.rules.Outlines> = .None
     /// Per item the expansion a design rule gives it, front and back. Empty without such rules.
@@ -1643,6 +1658,8 @@ priv fn read_pad(mut b: Board, d: Doc, i: u64, f: Frame, expand_plated: bool) {
     p.non_component = type_name == "non_component"
     if form == .Custom && (it.mask_margin ?? 0) < 0 { p.least_part = least_part(d, i) }
     p.paste_margin = length(d, i, "solder_paste_margin")
+    p.own_paste = kid(d, i, "solder_paste_margin") != NONE
+    p.own_paste_ratio = kid(d, i, "solder_paste_margin_ratio") != NONE
     p.paste_ratio = num_at(d, kid_arg(d, i, "solder_paste_margin_ratio"))
     let prims = kid(d, i, "primitives")
     if prims != NONE {
@@ -1986,7 +2003,7 @@ priv fn draw(mut b: Board, d: Doc, i: u64, f: Frame, width: i64, fill: bool) -> 
             // Do not fit another circle through a rounded middle point.
             let q = pcbnew.geom.arc_from_center(a, start, end)
             let _ = b.geo.arc(start, q[1], q[2], r)
-            return (Shape { form: .Arc }, start, end, q[1])
+            return (Shape { form: .Arc, legacy_center: .Some(a) }, start, end, q[1])
         }
         if f.bent() {
             let p = point(d, kid(d, i, "start"))
@@ -2398,10 +2415,13 @@ priv fn read_text(mut b: Board, d: Doc, i: u64, f: Frame, kind: Kind, value: str
     if ft != NONE {
         t.style.thick = length(d, ft, "thickness")
         t.style.italic = flag(d, ft, "italic")
-        t.outline_font = kid(d, ft, "face") != NONE
+        // KiCad's own font by name is the one of texts that name none.
+        let family = string(d,ft,"face")
+        if family.starts_with("KiCad Font") { family = "" }
+        t.outline_font = kid(d, ft, "face") != NONE && (!family.is_empty() || string(d,ft,"face").is_empty())
         bold = flag(d, ft, "bold")
         t.bold = bold
-        t.family = string(d,ft,"face")
+        t.family = family
         let ls = kid_arg(d, ft, "line_spacing")
         if ls != NONE { t.style.spacing = num_at(d, ls) }
     }
@@ -2500,6 +2520,51 @@ priv fn corners_of(d: Doc, i: u64, f: Frame, deg: f64) -> (pcbnew.geom.Box2, Vec
     let c = pcbnew.geom.pt((q.x0 + q.x1) / 2, (q.y0 + q.y1) / 2)
     for p in [pcbnew.geom.pt(q.x0, q.y0), pcbnew.geom.pt(q.x1, q.y0), pcbnew.geom.pt(q.x1, q.y1), pcbnew.geom.pt(q.x0, q.y1)] { out.push(pcbnew.geom.rotate_about(p, c, deg)) }
     (q, out)
+}
+
+priv fn add_point(mut b: Board, d: Doc, i: u64, at: pcbnew.geom.P) {
+    let size = if kid(d, i, "size") == NONE { 1000000 } else { length(d, i, "size") }
+    let low = pcbnew.geom.pt(at.x - size / 2, at.y - size / 2)
+    b.reference_bounds = pcbnew.geom.box_add(pcbnew.geom.box_add(b.reference_bounds, low, 0), pcbnew.geom.pt(low.x + size, low.y + size), 0)
+}
+
+// The room of a drill chart: its cells and the pen round them.
+priv fn chart_box(d: Doc, i: u64, world: Frame) -> pcbnew.geom.Box2 {
+    let out = pcbnew.geom.box_empty()
+    let cs = kid(d, i, "cells")
+    if cs == NONE { return out }
+    let j = cs + 2
+    while j < d.n[cs].after {
+        if d.n[j].list && head(d, j) == "table_cell" {
+            let (_, ring) = corners_of(d, j, world, num_at(d, kid_arg(d, j, "angle")))
+            for p in ring { out = pcbnew.geom.box_add(out, p, 0) }
+        }
+        j = d.n[j].after
+    }
+    let border = kid(d, i, "border")
+    if out.x0 > out.x1 || border == NONE || string(d, border, "external") != "yes" { return out }
+    pcbnew.geom.box_grow(out, pen_of(d, border) / 2)
+}
+
+// The outline of a local grid: a box, or a sector with 32 sides.
+priv fn grid_corners(d: Doc, i: u64) -> Vec<pcbnew.geom.P> {
+    let at = point(d, kid(d, i, "at"))
+    let deg = num_at(d, kid_arg(d, i, "angle"))
+    let extent = kid(d, i, "extent")
+    let out: Vec<pcbnew.geom.P> = []
+    if word(d, i, 0) == "polar" {
+        let r = length(d, i, "extent").to_f64()
+        let whole = num_at(d, arg(d, extent, 1)) * 0.017453292519943295
+        if whole + 0.000000001 < 6.283185307179586 { out.push(at) }
+        for k in 0..33i64 {
+            let phi = whole * k.to_f64() / 32.0
+            out.push(pcbnew.geom.add(at, pcbnew.geom.rotate(pcbnew.geom.pt(pcbnew.geom.round(r * phi.cos()), pcbnew.geom.round(r * phi.sin())), deg)))
+        }
+        return out
+    }
+    let q = point(d, extent)
+    for p in [pcbnew.geom.pt(-q.x, -q.y), pcbnew.geom.pt(q.x, -q.y), q, pcbnew.geom.pt(-q.x, q.y)] { out.push(pcbnew.geom.add(at, pcbnew.geom.rotate(p, deg))) }
+    out
 }
 
 /// Lays the text of a text box or table cell into its frame.
@@ -2764,6 +2829,17 @@ priv fn read_zone(mut b: Board, d: Doc, i: u64, f: Frame) {
     it.fp = f.fp
     it.net = net_of(mut b, d, i)
     it.layers = mask_of(d, i, copper_mask(b.copper))
+    // Only a pour of copper has a net. KiCad takes none by number before it knows of a copper layer either, and
+    // older files give the number first: the net they mean is that of `net_name`.
+    let copper = it.layers & ALL_CU != 0
+    let numbered = kid(d, i, "net")
+    let early = numbered != NONE && is_code(raw(d, arg(d, numbered, 0))) && numbered < std.num.min(kid(d, i, "layer"), kid(d, i, "layers"))
+    if early || !copper || kid(d, i, "keepout") != NONE { it.net = 0 }
+    let named = string(d, i, "net_name")
+    if !named.is_empty() && b.nets[it.net].name != named {
+        let id = net_id(mut b, named)
+        if copper { it.net = id }
+    }
     it.orphan = kid(d, i, "net") == NONE && it.layers & ALL_CU != 0 && kid(d, i, "keepout") == NONE
     it.locked = flag(d, i, "locked")
     // What the file leaves out is as ZONE_SETTINGS has it.
@@ -3141,6 +3217,10 @@ priv fn read_footprint(mut b: Board, d: Doc, i: u64) {
                 } else { read_text(mut b, d, j, fr, .Text, value, "") }
             } else if h == "barcode" {
                 read_barcode(mut b,d,j,fr)
+            } else if h == "point" {
+                // Older files have it where it is on the board.
+                let at = point(d, kid(d, j, "at"))
+                add_point(mut b, d, j, if b.version < 20260616 { at } else { place(fr, at) })
             } else if h == "fp_text_box" {
                 read_text(mut b, d, j, fr, .TextBox, word(d, j, 0), "")
             } else if h == "zone" {
@@ -3328,7 +3408,9 @@ priv fn build_variant(move src: str, move nodes: Vec<kicad_sexpr.Node>, variant:
             b.enabled |= bit(id)
             if is_copper(id) { b.copper += 1 }
             let user = arg(d, j, 2)
-            if id < 64 && user != NONE { b.names[id] = text_at(d, user) }
+            // Before 20200922 a layer had one name. A word without quotes there is `hide`.
+            if id < 64 && b.version < 20200922 && b.version != 0 { b.names[id] = word(d, j, 0) }
+            else if id < 64 && user != NONE && raw(d, user) != "hide" { b.names[id] = text_at(d, user) }
             j = d.n[j].after
         }
     }
@@ -3346,6 +3428,8 @@ priv fn build_variant(move src: str, move nodes: Vec<kicad_sexpr.Node>, variant:
     if su != NONE {
         b.hatch_defaults = hatch_offsets(d, kid(d, su, "zone_defaults"))
         b.mask_expansion = length(d, su, "pad_to_mask_clearance")
+        b.paste_margin = length(d, su, "pad_to_paste_clearance")
+        b.paste_ratio = num_at(d, kid_arg(d, su, "pad_to_paste_clearance_ratio"))
         b.mask_min_width = length(d, su, "solder_mask_min_width")
         let tent = kid(d, su, "tenting")
         if tent != NONE { b.vias_open = tented(d, tent, bit(F_MASK) | bit(B_MASK)) }
@@ -3413,6 +3497,17 @@ priv fn build_variant(move src: str, move nodes: Vec<kicad_sexpr.Node>, variant:
                 if reference_bounds(d,j,b.version) is .Some(q) {
                     b.reference_bounds = pcbnew.geom.box_union(b.reference_bounds,q)
                 }
+            } else if h == "grid_item" {
+                for p in grid_corners(d, j) { b.reference_bounds = pcbnew.geom.box_add(b.reference_bounds, p, 0) }
+            } else if h == "point" {
+                add_point(mut b, d, j, point(d, kid(d, j, "at")))
+            } else if h == "drill_chart" {
+                b.reference_bounds = pcbnew.geom.box_union(b.reference_bounds, chart_box(d, j, world))
+            } else if h == "drill_map" {
+                let size = kid_arg(d, j, "size")
+                let profile = kid(d, kid(d, 0, "setup"), "drill_symbol_profile")
+                let pen = if profile == NONE || kid(d, profile, "width") == NONE { 150000 } else { length(d, profile, "width") }
+                b.drill_maps.push((point(d, kid(d, j, "offset")), 3 * (if size == NONE { 1500000 } else { std.num.max(1, length(d, j, "size")) }) + 2 * pen))
             } else if h == "gr_text" {
                 read_text(mut b, d, j, world, .Text, word(d, j, 0), "")
             } else if h == "gr_text_box" {
@@ -3488,9 +3583,10 @@ priv fn build_variant(move src: str, move nodes: Vec<kicad_sexpr.Node>, variant:
         j = d.n[j].after
     }
     // Legacy net codes follow declaration order, even if the first
-    // footprint references the nets in a different order.
+    // footprint references the nets in a different order. A net that is
+    // declared exists even with nothing on it, as the partner of a pair may.
     for node in declarations {
-        let id = net_known(b, word(d,node,1))
+        let id = net_id(mut b, word(d,node,1))
         if id != 0 && b.nets[id].declaration == NONE { b.nets[id].declaration = node }
     }
     if !b.setup.legacy_classes.is_empty() { resolve_via_drills(mut b, std.json.Value.Null) }
@@ -3905,6 +4001,8 @@ pub fn level_box(b: Board, font: pcbnew.stroke.Font, i: u64) -> pcbnew.geom.Box2
     let st = t.style
     let rows: Vec<str> = []
     for r in shown(b, i).split("\n") { rows.push(r.clone()) }
+    // A line break at the very end begins no line.
+    if rows.len() > 1 && rows[rows.len() - 1].is_empty() { let _ = (try rows.pop()).ok() }
     let edge = pcbnew.geom.round(t.thick.to_f64() * 1.5) * 2
     let w: i64 = 0
     for r in rows {
@@ -3912,7 +4010,8 @@ pub fn level_box(b: Board, font: pcbnew.stroke.Font, i: u64) -> pcbnew.geom.Box2
         if n != 0 { n = std.num.max(n - pcbnew.geom.round(st.width.to_f64() * 0.2), 0) }
         w = std.num.max(w, n + edge)
     }
-    let tall = st.height + edge
+    // A first line without a letter has no height.
+    let tall = (if rows.is_empty() || rows[0].is_empty() { 0 } else { st.height }) + edge
     let fudge = pcbnew.geom.round(tall.to_f64() * 0.17)
     let step = pcbnew.geom.round(st.height.to_f64() * 1.68 * 0.9583 * st.spacing)
     let h = tall + fudge + step * (rows.len() - 1).to_i64()

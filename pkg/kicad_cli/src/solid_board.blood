@@ -53,6 +53,8 @@ struct Tool { ring: Vec<kicad_geom.arcs.Side>, low: f64, high: f64, body: bool, 
 
 const EXTRA: i64 = 5000
 const ALONG: f64 = 0.001
+/// Silkscreen lies this far over the copper.
+const SILK: i64 = 40000
 
 priv fn mm(nm: i64) -> f64 { nm.to_f64() / 1000000.0 }
 
@@ -109,6 +111,9 @@ fn Work.tool(mut w: Work, a: kicad_plot.P, b: kicad_plot.P, width: i64, low: f64
     })
 }
 
+/// What the plating leaves open of a hole. Of one too narrow for it KiCad takes the width without its sign.
+fn inside(width: i64) -> i64 { std.i64.abs(width - 2 * kicad_plot.PLATING) }
+
 /// Drills, second drills and counterbores. Tells what they leave open on the layers they come through.
 fn Work.drill(mut w: Work, plot: kicad_plot.BoardPlot, board: kicad_cli.model.BoardModel) -> Vec<(u64, kicad_plot.P, i64, bool)> fails { kicad_plot.Unsupported } {
     let (front, back) = (level_of(w.stack, kicad_plot.F_CU), level_of(w.stack, kicad_plot.B_CU))
@@ -116,12 +121,12 @@ fn Work.drill(mut w: Work, plot: kicad_plot.BoardPlot, board: kicad_cli.model.Bo
     for h in plot.pad_bores() {
         let (low, high) = (mm(back.bottom()) - room, mm(front.top()) + room)
         w.tool(h.a, h.b, h.width, low, high, true, false)
-        w.tool(h.a, h.b, if h.plated { h.width - 2 * kicad_plot.PLATING } else { h.width }, low, high, false, true)
+        w.tool(h.a, h.b, if h.plated { inside(h.width) } else { h.width }, low, high, false, true)
     }
     let copper = plot.copper_upward()
     for v in plot.barrels(copper) {
         let (low, high) = (mm(level_of(w.stack, v.to).bottom()) - ALONG, mm(level_of(w.stack, v.from).top()) + ALONG)
-        if !w.a.fill_vias { w.tool(v.at, v.at, v.drill - 2 * kicad_plot.PLATING, low, high, false, true) }
+        if !w.a.fill_vias { w.tool(v.at, v.at, inside(v.drill), low, high, false, true) }
         if w.a.cut_vias { w.tool(v.at, v.at, v.drill, low, high, true, false) }
     }
     let open: Vec<(u64, kicad_plot.P, i64, bool)> = []
@@ -391,9 +396,8 @@ fn refit(ring: [kicad_plot.P], bends: [Bend]) -> Vec<kicad_geom.arcs.Side> {
 }
 
 /// The outline of the board and its cutouts as polygons, y down.
-fn edges_of(plot: kicad_plot.BoardPlot, board: kicad_cli.model.BoardModel) -> kicad_plot.PolySet {
-    let own = plot.board_edges()
-    if !own.polys.is_empty() { return own }
+fn edges_of(mut plot: kicad_plot.BoardPlot, board: kicad_cli.model.BoardModel) -> kicad_plot.PolySet {
+    if (try plot.edges_or_box(true)).ok() is .Some(both) { return both.0.clone() }
     let one: Vec<Vec<kicad_plot.P>> = []
     for ring in kicad_cli.step.inferred_profiles(board, 32, false) {
         let pts: Vec<kicad_plot.P> = []
@@ -450,14 +454,26 @@ pub fn body_look(src: str, path: str, a: Ask) -> Look needs { std.sys.Fs } fails
 
 /// The parts of a board's file in the order KiCad has them.
 pub fn made(board: kicad_cli.model.BoardModel, src: str, path: str, a: Ask) -> Vec<Product> needs { std.sys.Fs, std.sys.Env } fails { kicad_plot.Unsupported } {
+    let thin: Option<i64> = .None
+    made_told(board, src, path, a, mut thin)?
+}
+
+/// The same. `thin` gets the thickness of the body where the stackup, read in its order, gives next to none.
+pub fn made_told(board: kicad_cli.model.BoardModel, src: str, path: str, a: Ask, mut thin: Option<i64>) -> Vec<Product> needs { std.sys.Fs, std.sys.Env } fails { kicad_plot.Unsupported } {
     let options = kicad_plot.BoardOptions { frame: false, drill: 0 }
     kicad_cli.plot.configure_fonts(mut options)
     let plot = kicad_plot.board_from(src.clone(), path, options)?
-    let w = Work { a: a.clone(), tools: [], stack: plot.stackup()?, edges: edges_of(plot, board) }
+    let told = plot.stackup()?
+    // The layers lie where the order in the file puts them, however odd that is.
+    let laid = told.clone()
+    if told.written is .Some(own) && !own.is_empty() { laid.lines = own.clone() }
+    let w = Work { a: a.clone(), tools: [], stack: move laid, edges: edges_of(mut plot, board) }
     let open = w.drill(plot, board)?
     let (front, back) = (level_of(w.stack, kicad_plot.F_CU), level_of(w.stack, kicad_plot.B_CU))
+    let apart = front.bottom() - back.top()
+    if apart < 10000 { thin = .Some(kicad_cli.models3d_glb.body_nm(board)) }
     let copper = Look { rgb: [0.7, 0.61, 0.0], metallic: 1.0, rough: 0.4 }
-    let Looks { body, masks, silks, masked } = looks(plot, w.stack, a)
+    let Looks { body, masks, silks, masked } = looks(plot, told, a)
     let out: Vec<Product> = []
     if a.is_rich() {
         let layers: Vec<u64> = []
@@ -488,6 +504,12 @@ pub fn made(board: kicad_cli.model.BoardModel, src: str, path: str, a: Ask) -> V
         for k in pads {
             let p = got.pads[k]
             for (l, area) in p.lands {
+                if l == kicad_plot.F_SILK || l == kicad_plot.B_SILK {
+                    let top = l == kicad_plot.F_SILK
+                    let z = mm(if top { front.top() + SILK } else { back.bottom() - SILK })
+                    for poly in area.polys { if a.fuse { kicad_geom.stack.sheet(w.outline_of(poly), z, mut wires, top) } else { kicad_geom.stack.sheet(w.outline_of(poly), z, mut lands, top) } }
+                    continue
+                }
                 let at = level_of(w.stack, l)
                 let (low, high) = (at.bottom() - (if l == kicad_plot.B_CU { more } else { 0 }), at.top() + (if l == kicad_plot.F_CU { more } else { 0 }))
                 for poly in area.polys {
@@ -525,10 +547,10 @@ pub fn made(board: kicad_cli.model.BoardModel, src: str, path: str, a: Ask) -> V
             names.sort()
             for name in names { w.raise(false, nets.lookup(name) ?? [], "fused copper", mut wires)? }
         }
-        if !wires.solids.is_empty() { out.push(Product { tail: "copper", look: Look { ..copper }, shape: move wires }) }
-        if !lands.solids.is_empty() { out.push(Product { tail: "pad", look: if a.parts { Look { rgb: [0.5, 0.5, 0.5], metallic: 1.0, rough: 0.4 } } else { Look { ..copper } }, shape: move lands, probes }) }
+        if !wires.solids.is_empty() || !wires.sheets.is_empty() { out.push(Product { tail: "copper", look: Look { ..copper }, shape: move wires }) }
+        if !lands.solids.is_empty() || !lands.sheets.is_empty() { out.push(Product { tail: "pad", look: if a.parts { Look { rgb: [0.5, 0.5, 0.5], metallic: 1.0, rough: 0.4 } } else { Look { ..copper } }, shape: move lands, probes }) }
         if !barrels.solids.is_empty() { out.push(Product { tail: "via", look: Look { ..copper }, shape: move barrels }) }
-        for (l, tail, off) in [(kicad_plot.F_SILK, "silkscreen", 40000i64), (kicad_plot.B_SILK, "silkscreen", 40000), (kicad_plot.F_MASK, "soldermask", 15000), (kicad_plot.B_MASK, "soldermask", 15000)] {
+        for (l, tail, off) in [(kicad_plot.F_SILK, "silkscreen", SILK), (kicad_plot.B_SILK, "silkscreen", SILK), (kicad_plot.F_MASK, "soldermask", 15000), (kicad_plot.B_MASK, "soldermask", 15000)] {
             let top = l == kicad_plot.F_SILK || l == kicad_plot.F_MASK
             let z = if top { front.top() + off } else { back.bottom() - off }
             let shape = kicad_geom.stack.Shape {}
@@ -543,7 +565,7 @@ pub fn made(board: kicad_cli.model.BoardModel, src: str, path: str, a: Ask) -> V
     let bends: Vec<Bend> = []
     bends_of(board.gr_arcs, board.gr_rects, board.gr_circles, board.gr_polys, mut bends)
     for fp in board.footprints { bends_of(fp.arcs, fp.rects, fp.circles, fp.polys, mut bends) }
-    let thick = if front.bottom() - back.top() >= 10000 { front.bottom() } else { kicad_cli.models3d_glb.body_nm(board) }
+    let (low, high) = if apart >= 10000 { (back.top(), front.bottom()) } else { (0i64, kicad_cli.models3d_glb.body_nm(board)) }
     for poly in w.edges.polys {
         let rings: Vec<Vec<kicad_geom.arcs.Side>> = []
         for ring in poly {
@@ -553,7 +575,7 @@ pub fn made(board: kicad_cli.model.BoardModel, src: str, path: str, a: Ask) -> V
         }
         if rings.is_empty() { continue }
         let shape = kicad_geom.stack.Shape {}
-        w.raise(true, [block(rings, 0, thick)], "board body", mut shape)?
+        w.raise(true, [block(rings, low, high)], "board body", mut shape)?
         if !shape.solids.is_empty() { out.push(Product { tail: "PCB", look: Look { ..body }, shape: move shape }) }
     }
     out
@@ -562,4 +584,69 @@ pub fn made(board: kicad_cli.model.BoardModel, src: str, path: str, a: Ask) -> V
 fn Ask.wants(a: Ask, net: str) -> bool {
     for p in a.nets { if kicad_plot.name_fits(net, p) { return true } }
     false
+}
+
+test "a cutout of a part stays in the box of an outline that is open" {
+    provide { std.sys.MemFs(), std.sys.Env.Empty } {
+      // As in KiCad: four sides, top, bottom and the wall of the hole. A pad across the circle makes it no hole, though its middle and corners are outside.
+      for (pad, faces) in [("(at 5 0) (size 1 1)", 7u64), ("(at 2.5 0) (size 2 6)", 6u64)] {
+        let src = r#"(kicad_pcb (version 20260101) (generator "x") (general (thickness 1.6)) (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+          (gr_line (start 0 0) (end 30 0) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts") (uuid "00000000-0000-4000-8000-000000000001"))
+          (gr_line (start 30 0) (end 30 20) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts") (uuid "00000000-0000-4000-8000-000000000002"))
+          (gr_line (start 30 20) (end 0 20) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts") (uuid "00000000-0000-4000-8000-000000000003"))
+          (footprint "x:a" (layer "F.Cu") (uuid "00000000-0000-4000-8000-000000000004") (at 15 10)
+            (fp_circle (center 0 0) (end 2 0) (stroke (width 0.1) (type solid)) (fill no) (layer "Edge.Cuts") (uuid "00000000-0000-4000-8000-000000000005"))
+            (pad "1" smd rect PAD (layers "F.Cu") (uuid "00000000-0000-4000-8000-000000000006"))))"#.replace("PAD", pad)
+        let all = made(kicad_cli.model.parse_board(src, "a"), src, "/a.kicad_pcb", Ask {})?
+        assert all.len() == 1 && all[0].shape.faces.len() == faces
+      }
+    }
+}
+
+test "a stackup out of order has its layers where the file puts them" {
+    provide { std.sys.MemFs(), std.sys.Env.Empty } {
+        let (f, b, d) = ("(layer \"F.Cu\" (type \"copper\") (thickness 0.035))", "(layer \"B.Cu\" (type \"copper\") (thickness 0.035))", "(layer \"dielectric 1\" (type \"core\") (thickness 0.7))")
+        for (stack, said) in [("$f $d $b", false), ("$b $d $f", true), ("$d $f $b", true)] {
+            let src = r#"(kicad_pcb (version 20260101) (generator "x") (general (thickness 1.6)) (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user)) (setup (stackup STACK))
+              (gr_rect (start 0 0) (end 30 20) (stroke (width 0.1) (type solid)) (fill no) (layer "Edge.Cuts") (uuid "00000000-0000-4000-8000-000000000001")))"#.replace("STACK", stack)
+            let thin: Option<i64> = .None
+            let all = made_told(kicad_cli.model.parse_board(src, "a"), src, "/a.kicad_pcb", Ask {}, mut thin)?
+            assert all.len() == 1 && thin == (if said { .Some(700000) } else { .None })
+        }
+    }
+}
+
+test "cutouts that cross leave a plain box, and a pad on silkscreen is a sheet there too" {
+    provide { std.sys.MemFs(), std.sys.Env.Empty } {
+        // Apart they are holes: eight walls more. Two that cross have no outline in KiCad's solids.
+        for (x, faces) in [("18", 14u64), ("9", 6u64)] {
+            let src = r#"(kicad_pcb (version 20260101) (generator "x") (general (thickness 1.6)) (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (5 "F.SilkS" user) (25 "Edge.Cuts" user))
+              (gr_rect (start 0 0) (end 30 20) (stroke (width 0.1) (type solid)) (fill no) (layer "Edge.Cuts") (uuid "00000000-0000-4000-8000-000000000001"))
+              (gr_rect (start 5 5) (end 10 10) (stroke (width 0.1) (type solid)) (fill no) (layer "Edge.Cuts") (uuid "00000000-0000-4000-8000-000000000002"))
+              (gr_rect (start XX 6) (end 20 9) (stroke (width 0.1) (type solid)) (fill no) (layer "Edge.Cuts") (uuid "00000000-0000-4000-8000-000000000003"))
+              (footprint "x:a" (layer "F.Cu") (uuid "00000000-0000-4000-8000-000000000004") (at 25 15)
+                (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.SilkS") (uuid "00000000-0000-4000-8000-000000000006"))))"#.replace("XX", x)
+            let all = made(kicad_cli.model.parse_board(src, "a"), src, "/a.kicad_pcb", Ask { pads: true, silk: true })?
+            assert all.len() == 2
+            assert all[0].tail == "pad" && all[0].shape.solids.len() == 1 && all[0].shape.sheets.len() == 1
+            assert all[1].tail == "PCB" && all[1].shape.faces.len() == faces
+        }
+    }
+}
+
+test "a board without an outline is as large as its texts read" {
+    provide { std.sys.MemFs(), std.sys.Env.Empty } {
+        let wide: Vec<f64> = []
+        for word in ["U1", "$${00000000-0000-0000-0000-00005e384273:REFERENCE}"] {
+            let src = r#"(kicad_pcb (version 20260101) (generator "x") (general (thickness 1.6)) (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+              (footprint "x:a" (layer "F.Cu") (uuid "00000000-0000-0000-0000-00005e384273") (at 10 10) (property "Reference" "U1" (at 0 0 0) (layer "F.Cu") (hide yes)))
+              (gr_text "WORD" (at 10 10) (layer "F.Cu") (uuid "00000000-0000-0000-0000-000000000002") (effects (font (size 1 1) (thickness 0.15)))))"#.replace("WORD", word)
+            let all = made(kicad_cli.model.parse_board(src, "a"), src, "/a.kicad_pcb", Ask {})?
+            assert all.len() == 1
+            let (low, high) = (1e300f64, -1e300f64)
+            for p in all[0].shape.spots { low = std.f64.min(low, p.x); high = std.f64.max(high, p.x) }
+            wide.push(high - low)
+        }
+        assert wide[0] > 0.5 && wide[0] < 4.0 && wide[0] == wide[1]
+    }
 }

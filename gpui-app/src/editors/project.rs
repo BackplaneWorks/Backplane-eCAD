@@ -103,9 +103,10 @@ fn read(path: &Path) -> Result<Sexpr, String> {
 /// The libraries in a project's own `sym-lib-table` or `fp-lib-table`: name and resolved path.
 pub fn table(dir: &Path, file: &str) -> Vec<(String, PathBuf)> {
     let Ok(root) = read(&dir.join(file)) else { return vec![] };
+    let vars = super::lib_tables::load_kicad_common_vars();
     root.all("lib").filter(|l| !l.flag("disabled")).filter_map(|l| {
         let uri = l.get("uri")?.arg(0);
-        Some((l.get("name")?.arg(0), super::lib_tables::resolved(&uri, dir, file == "sym-lib-table")?))
+        Some((l.get("name")?.arg(0), super::lib_tables::resolved_with_vars(&uri, dir, file == "sym-lib-table", &vars)?))
     }).collect()
 }
 
@@ -287,6 +288,7 @@ impl Project {
         for (file, label) in [("sym-lib-table", "Manage Symbol Libraries…"), ("fp-lib-table", "Manage Footprint Libraries…")] {
             entries.push(Entry { kind: FileKind::LibraryTable, label: label.into(), note: file.into(), missing: false, path: dir.join(file), depth: 1 });
         }
+        let common_vars = super::lib_tables::load_kicad_common_vars();
         for (label, tables, extension, folder) in [
             ("Symbol libraries", "sym-lib-table", "kicad_sym", "kicad_symdir"),
             ("Footprint libraries", "fp-lib-table", "", "pretty"),
@@ -294,7 +296,7 @@ impl Project {
             let mut libs = table(&dir, tables);
             let disabled: BTreeSet<_> = read(&dir.join(tables)).ok().into_iter().flat_map(|root| {
                 root.all("lib").filter(|l| l.flag("disabled")).filter_map(|l|
-                    super::lib_tables::resolved(&l.get("uri")?.arg(0), &dir, tables == "sym-lib-table")).collect::<Vec<_>>()
+                    super::lib_tables::resolved_with_vars(&l.get("uri")?.arg(0), &dir, tables == "sym-lib-table", &common_vars)).collect::<Vec<_>>()
             }).collect();
             for p in sorted(&dir, extension).into_iter().chain(sorted(&dir, folder)) {
                 if !disabled.contains(&p) && !libs.iter().any(|(_, known)| *known == p) {
@@ -385,15 +387,11 @@ fn sheets(file: &Path, depth: usize, trail: &mut Vec<PathBuf>, seen: &mut BTreeS
     let mut inside: Vec<&Sexpr> = root.all("sheet").collect();
     inside.sort_by_key(|s| page(s));
     for sheet in inside {
-        // KiCad 6 wrote "Sheet name" and "Sheet file" with a space.
-        let prop = |a: &str, b: &str| {
-            sheet.all("property").find(|p| [a, b].contains(&p.arg(0).as_str())).map(|p| p.arg(1)).unwrap_or_default()
-        };
-        let path = dir.join(prop("Sheetfile", "Sheet file"));
+        let path = dir.join(sheet.sheet_file().unwrap_or_default());
         let looped = trail.contains(&path);
         out.push(Entry {
             kind: FileKind::Schematic,
-            label: prop("Sheetname", "Sheet name"),
+            label: sheet.sheet_name().unwrap_or_default(),
             note: if looped { "contains itself".into() } else { file_name(&path) },
             missing: !path.is_file(),
             path: path.clone(),
@@ -471,6 +469,8 @@ fn blank_board() -> Sexpr {
 pub struct Open(pub PathBuf);
 /// The project is wanted as a copy for an older KiCad.
 pub struct ExportOlder;
+/// The files of another program are wanted as a new project.
+pub struct ImportForeign;
 /// There is no file dialog, so a path is typed on this page.
 pub struct Typing;
 
@@ -507,6 +507,7 @@ pub struct ProjectManager {
 
 impl EventEmitter<Open> for ProjectManager {}
 impl EventEmitter<ExportOlder> for ProjectManager {}
+impl EventEmitter<ImportForeign> for ProjectManager {}
 impl EventEmitter<Typing> for ProjectManager {}
 
 impl Focusable for ProjectManager {
@@ -1016,10 +1017,10 @@ impl gpui::EntityInputHandler for ProjectManager {
         &mut self,
         _: std::ops::Range<usize>,
         element_bounds: gpui::Bounds<gpui::Pixels>,
-        _: &mut Window,
+        window: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<gpui::Bounds<gpui::Pixels>> {
-        Some(gpui::Bounds::new(element_bounds.origin, gpui::size(px(1.), px(18.))))
+        Some(crate::ui::caret::within(window, element_bounds))
     }
 
     fn character_index_for_point(
@@ -1125,6 +1126,7 @@ impl Render for ProjectManager {
         let ime_hook = gpui::canvas(
             |_, _, _| {},
             move |bounds, _, window, cx| {
+                crate::ui::caret::begin(window, bounds);
                 window.handle_input(
                     &ime_focus,
                     gpui::ElementInputHandler::new(bounds, ime_entity.clone()),
@@ -1191,6 +1193,10 @@ impl Render for ProjectManager {
                             })),
                     )
                     .child(
+                        button("import-foreign", Icon::Import, "Import", "Import a Project, Board or Schematic of Another Program", None)
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(ImportForeign))),
+                    )
+                    .child(
                         button("new-system", Icon::Hierarchy, "New multi-board", "Create a Schematic that Joins Several Boards", None)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.focus.focus(window);
@@ -1222,7 +1228,7 @@ impl Render for ProjectManager {
                             New::System => "New multi-board schematic",
                             New::Project => "New project folder",
                         }))
-                        .child(format!("{text}|")),
+                        .child(crate::ui::caret::text(format!("{text}|"), text.len())),
                 )
             })
             .child(list)

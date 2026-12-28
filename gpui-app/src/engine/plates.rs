@@ -22,8 +22,7 @@ pub(crate) fn choices(key: &str) -> Vec<String> {
         "Show text" | "Knockout" | "Border" | "Outer border" | "Header line" | "Row lines" | "Column lines" => vec!["yes".into(), "no".into()],
         "Target shape" => vec!["plus".into(), "x".into()],
         _ => {
-            let zone = zone_settings::choices(key);
-            if zone.is_empty() { words::choices(key) } else { zone }
+            [zone_settings::choices(key), shape_looks::choices(key)].into_iter().find(|c| !c.is_empty()).unwrap_or_else(|| words::choices(key))
         }
     }
 }
@@ -251,7 +250,7 @@ pub(super) fn write_table_box(table: &mut Sexpr, box_: &crate::editors::corners:
     }
     layout_table(table, None)
 }
-fn layout_table(table: &mut Sexpr, resize: Option<(usize, usize, i64)>) -> R<()> {
+pub(super) fn layout_table(table: &mut Sexpr, resize: Option<(usize, usize, i64)>) -> R<()> {
     let mut grid = [vec![0.], vec![0.]];
     for (dim, line) in grid.iter_mut().enumerate() {
         let values = table.get(SIZES[dim]).ok_or("Missing table sizes")?;

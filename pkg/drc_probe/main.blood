@@ -52,10 +52,11 @@ priv fn fonts(mut b: pcbnew.board.Board) needs { std.sys.Host } {
             italic:st.italic, bold:q.bold, mirror:st.mirrored
         }
         let .Some(paths) = kicad_plot.outline_rings(q.family,label,places) else { continue }
+        if paths.is_empty() || paths.any({ r => r.0.len() == 2 }) { continue }
         let rings: Vec<Vec<pcbnew.geom.P>> = []
         for path in paths {
             let ring: Vec<pcbnew.geom.P> = []
-            for p in path { ring.push(pcbnew.geom.pt(p.x,p.y)) }
+            for p in path.0 { ring.push(pcbnew.geom.pt(p.x,p.y)) }
             rings.push(move ring)
         }
         let _ = pcbnew.board.install_outline(mut b,i,q.text,rings)

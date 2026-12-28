@@ -31,18 +31,28 @@ fn flex_named(f: FlexBoard) -> Vec<(str, Look, pcbnew.fold_body.Solid)> {
     out
 }
 
-/// A mesh for each solid. None where a face cannot be cut into triangles.
-fn flex_meshes(f: FlexBoard) -> Option<Vec<(str, kicad_cli.models3d_glb.GlbPrim)>> {
-    let out: Vec<(str, kicad_cli.models3d_glb.GlbPrim)> = []
+/// What KiCad shows a person for each solid, in the same order.
+fn flex_shown(f: FlexBoard) -> Vec<str> {
+    let plain = true
+    for x in f.solids { if x.role != .Rigid { plain = false } }
+    let out: Vec<str> = []
+    for (_name, l, _x) in flex_named(f) { out.push(match l.word { "PCB" => if plain { "Body" } else { "Rigid laminate" }, "Flex" => "Flex polyimide", _ => l.word.clone() }) }
+    out
+}
+
+/// Each solid with a mesh for each of its faces, as KiCad has them. None where a face cannot be cut into triangles.
+fn flex_meshes(f: FlexBoard) -> Option<Vec<(str, Vec<kicad_cli.models3d_glb.GlbPrim>)>> {
+    let out: Vec<(str, Vec<kicad_cli.models3d_glb.GlbPrim>)> = []
     for (name, l, x) in flex_named(f) { out.push((name.clone(), solid_mesh(x, l) ?? return .None)) }
     .Some(out)
 }
 
-priv fn solid_mesh(x: pcbnew.fold_body.Solid, l: Look) -> Option<kicad_cli.models3d_glb.GlbPrim> {
-    let spots: Vec<f32> = []
-    let turns: Vec<f32> = []
-    let corners: Vec<u32> = []
+priv fn solid_mesh(x: pcbnew.fold_body.Solid, l: Look) -> Option<Vec<kicad_cli.models3d_glb.GlbPrim>> {
+    let out: Vec<kicad_cli.models3d_glb.GlbPrim> = []
     for f in x.faces {
+        let spots: Vec<f32> = []
+        let turns: Vec<f32> = []
+        let corners: Vec<u32> = []
         let n = across(f.rings[0])
         // Cut as seen along the axis the face looks along most.
         let k = if std.f64.abs(n[0]) > std.f64.abs(n[1]) && std.f64.abs(n[0]) > std.f64.abs(n[2]) { 0u64 } else if std.f64.abs(n[1]) > std.f64.abs(n[2]) { 1u64 } else { 2u64 }
@@ -80,8 +90,10 @@ priv fn solid_mesh(x: pcbnew.fold_body.Solid, l: Look) -> Option<kicad_cli.model
                 corners.push(first + (if keep { c } else { b }).to_u32())
             }
         }
+        if corners.is_empty() { continue }
+        out.push(kicad_cli.models3d_glb.GlbPrim { positions: move spots, normals: move turns, indices: move corners, r: l.r, g: l.g, b: l.b, a: 1.0, metallic: 0.0, roughness: l.rough })
     }
-    .Some(kicad_cli.models3d_glb.GlbPrim { positions: move spots, normals: move turns, indices: move corners, r: l.r, g: l.g, b: l.b, a: 1.0, metallic: 0.0, roughness: l.rough })
+    .Some(out)
 }
 
 /// Unit normal of a flat ring.
@@ -118,13 +130,17 @@ test "the mesh of a solid with a hole closes and looks outwards" {
     }
     faces.push(pcbnew.fold_body.Face { rings: move top })
     faces.push(pcbnew.fold_body.Face { rings: move low })
-    let m = solid_mesh(pcbnew.fold_body.Solid { role: .Flex, owner: "x", piece: 0, faces }, look(.Flex)) ?? return
+    let all = solid_mesh(pcbnew.fold_body.Solid { role: .Flex, owner: "x", piece: 0, faces }, look(.Flex)) ?? []
+    // Four walls outside, four in the hole, top and bottom.
+    assert all.len() == 10
     let six = 0.0
-    let p = m.positions
-    for t in 0..m.indices.len() / 3 {
-        let c: Vec<f64> = []
-        for i in 0..3 { for j in 0..3 { c.push(p[m.indices[t * 3 + i].to_u64() * 3 + j].to_f64() * 1000.0) } }
-        six += c[0] * (c[4] * c[8] - c[5] * c[7]) + c[1] * (c[5] * c[6] - c[3] * c[8]) + c[2] * (c[3] * c[7] - c[4] * c[6])
+    for m in all {
+        let p = m.positions
+        for t in 0..m.indices.len() / 3 {
+            let c: Vec<f64> = []
+            for i in 0..3 { for j in 0..3 { c.push(p[m.indices[t * 3 + i].to_u64() * 3 + j].to_f64() * 1000.0) } }
+            six += c[0] * (c[4] * c[8] - c[5] * c[7]) + c[1] * (c[5] * c[6] - c[3] * c[8]) + c[2] * (c[3] * c[7] - c[4] * c[6])
+        }
     }
     assert std.f64.abs(six / 6.0 - 24.0) < 0.0001
 }

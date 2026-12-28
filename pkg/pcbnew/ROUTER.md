@@ -330,7 +330,9 @@ With `"shove":true,"curves":true`, `route.board_hits` may change the
 radius of a rounded corner between two straight tracks of the same
 width and net. The outer endpoints stay fixed. The search samples
 midpoint changes up to 2 mm within the requested margin and checks
-the arc with inner and outer line segments. Locked or grouped corners,
+the arc with inner and outer line segments. If no radius has room, the
+arc is replaced by straight tracks: its UUID is then in `replaced` and
+the new tracks are in `displaced`. This also stops at the margin. Locked or grouped corners,
 branches at the arc and unsupported shapes can prevent the shove.
 
 Apply each `reshaped` entry in place by UUID, in the same transaction
@@ -342,8 +344,343 @@ the arc and both adjoining tracks in the same undo step as the new path.
 It checks leases across both old and new copper. The `moving` list
 remains preview-only.
 
+Where this search finds no room for a pair (`mate_path`), the preview tries
+once more with KiCad's own shove, the one that drags use: each half on one
+layer, with a through via at its end or none, and no `mates`, `moving` or
+`keepouts`. The halves stay as they were sent. In the reply an arc that was
+cut is in `reshaped`, shorter and with its UUID; one that is gone is in
+`replaced`. It refuses where two old arcs could be the one that was cut, or
+where the old via nearest to a new place is not the one that went there, and
+as soon as a half touches something fixed or has to give way.
+`plan_board_shove` does not do this and refuses. KiCad's StickHub
+is the case it was made for: `/U5D` on F.Cu pushes a +5V track with rounded
+corners, and all 6 new pieces are the same as in the editor to the nanometre.
+
 The `router_probe.shove.main pair` fixture exercises a two-sided via move
 and checks byte-exact undo before emitting the routed board.
+
+### Comparison with the running editor
+
+`pkg/router_probe/live_drag.py` starts a separate pcbnew on a virtual
+screen, drags tracks with mouse and keys, saves, and compares the saved
+board with ours. Against KiCad 10.99.0-bp.17.4:
+
+| Drags | Same to the nanometer | The others |
+|---|---|---|
+| On the grid | 349 of 350 | A track dragged along itself: KiCad joins two pieces of one line, the copper is the same |
+| Off the grid, odd angles | 296 of 304 | In 6 KiCad snaps the cursor to the axes through the start of the drag, before the router sees it. In 2 one corner is 1 nm away |
+| Other copper in the way | 140 of 140 | |
+| Right onto vias, tracks and pads | 699 of 700 | Joins two pieces of one line |
+| Onto two to four of them close together, of several nets | 420 of 420 | |
+| Right onto arcs | 292 of 350 | In 56 the cursor had no clear place. KiCad then halves the way back to the last place that worked, so where it ends depends on how the mouse moved. With the same movement ours gives the same line, within 10 nm. 2 are the same line for a place that KiCad's halving reaches and the tried movements do not |
+| Right onto rule areas | 348 of 350 | KiCad cuts a rule area into triangles. When the track meets two of them at the same distance, the one with the lower memory address goes first. The same two drags copied across one board came out as ours in 63 of 70 and 39 of 46 copies, the other way in the rest |
+| Right onto drawn lines, arcs, circles, boxes and polygons on Edge.Cuts, Margin and F.Cu, hollow and filled, 0 to 0.3 mm wide | 418 of 420 (301 before), 22 of them within 10 nm and only with the same movement of the mouse | 2 are the same line cut in other pieces |
+| Three of these again with the drawn line or shape in 70 places close by | 210 of 210, 70 of them only with the same movement of the mouse | |
+| Tracks with rounded corners of their own | 435 of 435, 225 of them right onto other copper | Counted the same: an arc that KiCad cuts in pieces |
+| Drawn across their own rounded corner by the way around, about 1 drag in 3000 | 35 of 35, each done twice in KiCad | In 2 KiCad did it differently the second time, ours is one of the two |
+| Vias, branches, arcs, other widths | 11 of 13 | A branch in the middle of the segment, deliberate |
+| Loose ends of single shapes | 7 of 7 | |
+
+In a walk KiCad measures from the nearest point on whole nanometres and allows
+a drawn line 1 nm. A slanted way right along its hull is therefore touched again
+at some places of the mouse, about four in ten for one of the lines above, the walk
+gives up after 40 steps, and the drag stops short of the cursor. `walk_strikes`
+does the same. Every place that 17.4 tried in seven such drags was read from it
+with a debugger: 157, and the rule tells for each whether it worked.
+
+KiCad takes each side of a drawn outline as an obstacle of its own, a round
+corner as an arc, and the area of a filled one besides (`in_sides`, `sides`
+in `router_walk.blood`). Lines on Edge.Cuts have no width there, nor in DRC;
+on Margin they have theirs. The recordings are made with `record ... 1800` to
+`1805`.
+
+In KiCad's mode "Shove" the same kinds of boards were dragged (`live_drag.py
+record ... 1`, then `shoves`). Compared were all tracks, arcs and vias of
+all nets: position, width, layer, net, midpoints of arcs, size, drill and
+layers of vias. In 278 of the 1306 drags KiCad pushed other copper aside.
+
+| Drags | Result |
+|---|---|
+| 1288 | The same in all of this, with the mouse as recorded |
+| 3 | The same, but only when the mouse passes other places on its way than the recorded ones |
+| 9 | The same but for one net name: copper of two other nets touched before the drag, and KiCad gives both one net |
+| 1 | One corner is 1 nm away |
+| 1 | A pushed via is 10 nm away |
+| 1 | A pushed via ends elsewhere; it touched a track of another net before the drag |
+| 3 | Not explained: a pushed track has its corners in another order, a pushed via ends elsewhere, and once KiCad stops the line where ours pushes on |
+
+Tracks taken by a corner or a loose end were dragged in both modes
+(`record ... 1400` to `1407`), whichever way round they were drawn:
+
+| Drags | Shove | Walk around |
+|---|---|---|
+| All but the next two rows | 406 of 409 | 405 of 409 |
+| Right onto arcs | 10 of 69 | 69 of 69 |
+| Rounded corners of their own | 42 of 49 | 42 of 49 |
+
+One of the others in each mode is a recording: the mouse missed the end of a
+thin track. In "Walk around" three stop one halving step away, in "Shove" two
+pushed tracks have a corner more or lie elsewhere. Onto arcs in "Shove" ours
+refuses the 59, as KiCad takes no notice of an arc there. The 7 with rounded
+corners were all taken where a track meets its arc, where KiCad can take the
+arc instead.
+
+Drags off the grid are not in these numbers, as KiCad then snaps the
+cursor to lines nearby before the router sees it (68 of 70 the same in one
+set). Also known and not counted: when a locked track of another net ends
+exactly on the dragged line, KiCad refuses the drag and ours goes around
+the track.
+
+Two to four tracks side by side, selected and dragged together (`record ...
+1500` and up, from 1550 on right onto other copper), gave the same copper in
+811 of 840 drags, both modes together. In that recording the drags lie close
+together, and a drag also pushes what the one before left behind. Recorded
+again with nothing beside them, 11 of the 29 differed. Five of these have the same copper with one more point on a
+straight line, two still reached the next drag's copper, in two KiCad itself
+gives different results from run to run, and two were errors in ours, now
+corrected.
+
+One track of a differential pair was dragged in 560 drags (`record ... 1700`
+and up, from 1750 on right onto other copper), both modes together. The
+halves had either polarity, were drawn the same or the opposite way round,
+in one piece or several, 0.2 to 0.4 mm apart, and some spread out at an end.
+The recorder's screen has about 0.1 mm to a pixel, too coarse for the 98 with
+a piece under 0.75 mm. These were recorded again with six cells to a board,
+and 22 long ones with them, which all gave the same copper. Of the 98, 69 did.
+Of the other 29, 5 are KiCad's error below. In 4 KiCad's copper is what ours
+makes of the piece next to the one meant. 13 KiCad left as they were, seven
+pieces no longer than the track is wide (0.25 mm): the mouse is then on three
+tracks at once and KiCad opens its menu to choose one, seen on a picture of
+the screen for each. 2, of one
+piece, come out the same with the start moved to its other end, which a pixel
+of the mouse decides. 5, of three pieces, are not explained.
+Of the 462 of 0.75 mm and longer, 435 gave the same copper. Of the other 27,
+6 had copper of the next drag in them and 5 have one more point on a
+straight line. The remaining 16 are an error in KiCad, which ours does not
+copy: with halves drawn in opposite ways and a row of pieces in the second
+one, it takes hold of the leg after the right one and bends the pair out of
+shape, or refuses. A build of ours with that error in it gave KiCad's result
+in all 16. KiCad also moves the place where the mouse took hold to its
+grid, which can make it the end of a short piece, or a corner; the
+comparison and the app do so too (`grip_point` in the app).
+
+Vias with their tracks were dragged onto other copper, 70 drags a set
+(`record ... 1000` and up). Every set was recorded twice. KiCad's router
+keeps its index from one drag to the next, so the recorder undoes and
+redoes between drags to have it built anew. Even so KiCad does not always
+repeat itself: which of two obstacles pushes the via first depends on
+memory addresses.
+
+| Drags of a via | The same as KiCad |
+|---|---|
+| KiCad did the same both times | 176 of 189 |
+| KiCad did it two ways, ours is one of them | 17 of 21 |
+| Another seed (1100), KiCad did the same both times | 51 of 52 |
+| Another seed, KiCad did it two ways | 7 of 10 |
+| Rounded corners in the via's own tracks, KiCad did the same both times | 67 of 73 |
+| Rounded corners, KiCad did it two ways | 3 of 5 |
+| Rounded corners in the tracks of the other nets (1210), KiCad did the same every time | 236 of 242 |
+| The same, KiCad varies | 24 of 38 |
+| The same 140 drags of a via without a net, recorded once in each mode | 243 of 280 |
+| Three vias of StickHub and issue11814 with their own tracks, other copper left out | 60 of 60 |
+
+For the two rows with 1210, two sets of 70 drags were recorded in both
+modes, four or five times each, also with `GLIBC_TUNABLES` set to
+`glibc.malloc.tcache_count=0`, with and without `glibc.malloc.mxfast=0`.
+That matters: KiCad pushes a via off one neighbour at a time and takes the
+one at the lowest memory address first. Of the 6 that differ, ours refuses 3. In two of these KiCad lays the dragged track
+across another net, and both have one net name afterwards; in the third it leaves
+0.022 mm to a rounded corner. The other 3 are within 0.3 µm. One thing that looks
+like a mistake in KiCad is copied: where a track would have to give way to
+the dragged via and that via has no track on the same layer, KiCad asks for
+no clearance between them, so the shove fails and the via goes around. The 37 drags
+of a via without a net that differ all differ with a net too, in at least one
+recording.
+
+The drag may cut a rounded corner in the via's own track and leave a
+shorter arc, or straighten it. That is done only for a caller that asks for
+it (`bend`, or `"arcs":true` through the C ABI), as the result then has
+arcs. For others the corner stays whole and the track is laid up to it.
+
+A track dragged in mode "Shove" pushes tracks of other nets that have
+rounded corners, for a caller that asks for it in the same way. Dragged
+onto such tracks (`record ... 1300` and `1301`), 140 of 140 drags leave all
+copper the same as in KiCad, the middle of each arc included; in 2 of them
+only for another way of the mouse than the recorded one.
+
+Of the 13 in the first row that differ, 2 are 1 nm away and 2 leave the board as it was. In
+the other 9 the via or a track ends elsewhere, once by 2.5 µm. These are
+not explained yet.
+
+KiCad's DRC found nothing new on 24 of 25 boards saved after such drags on
+StickHub and issue11814. The other one is the via
+`e3c6e10a-9462-42f3-a584-f7e79fa8d246` of StickHub moved by -0.6/-0.5 mm
+with `shove` and `arcs`: a pushed +1V8 track comes to lie at the mask opening of
+a logo and makes 3 solder mask bridges. The router does not look at mask
+openings. Our full DRC finds the same 3 at the same places.
+
+Differential pairs were drawn in KiCad on StickHub without its pairs, from
+the pads straight to where the old vias were, with new vias at the end
+(`live_pairs.py`, twice, each pair on a fresh board without its zones). In
+the mode "Walk around" KiCad draws 1 of 11, ours 3; in "Shove" KiCad draws
+2, ours 3. Ours draws one after the other on the same board. Only what gets
+drawn was compared, not the shape. `/U5D+` on F.Cu in "Shove", where KiCad
+pushes a +5V track with rounded corners aside, is drawn by ours too: where
+the older search finds no room, the port of KiCad's push lays the pair.
+
+A single drawn track gets the same: with `curves`, on one layer and with a via
+only at its end, the port of KiCad's push is asked where the older search
+finds no room. `neighbours_give_way` in the app draws tracks of a board again
+0.1 to 0.2 mm aside. Each on the untouched board (`KICAD_TEST_ALONE`), 11 of 18
+can be laid on StickHub and 44 of 60 on CM5_MINIMA_3. One after the other, where
+what was laid changes what comes next, it is 8 of 14 and 42 of 58. KiCad's DRC
+then finds the same as before on StickHub. On CM5 one ground pad loses its pour:
+two tracks that were asked for close the gap to it, and the router does not
+look at pours. The track is laid as asked or not at all.
+
+With `yields` the answer may have another `path`, which the caller lays instead
+of its own: the track goes around fixed copper first, as in KiCad's
+`rhWalkBase`, then pushes and may give way itself, and where the push finds no
+end it goes around everything. Where the place of the cursor cannot be reached
+it ends as near to it as it gets. Without `yields` such a path is refused, also
+one of the same length. The app shows that line and then lays it exactly.
+
+Twelve tracks of StickHub that need room were drawn in 17.4 in its mode
+"Shove", each on its own copy of the board, with the cursor 0.1 or 0.2 mm beside
+the old track, reached in one step of the mouse. KiCad lays 11, ours the same 11.
+For the other (`/U3D+`) both find no way to the cursor. With more steps KiCad keeps
+the line of the mouse place before: with that at 93.2, 94.2 and 94.7 mm the
+track ends right there. The app does the same.
+
+What the app lays and pushes is the same to the nanometre, vias and arcs
+included, in 9 of the 11:
+
+| Track | Against KiCad |
+|---|---|
+| 1, 3, 4, 5, 6, 9, 10, 11, 12 | the same |
+| 2 | the same copper; KiCad leaves one straight track in two pieces |
+| 8 | the same up to the last 0.2 mm, which KiCad laid at the second click of the recording |
+
+More steps of the mouse give other shapes in KiCad, as each push starts from the one before.
+The slowest of the 12 takes 0.9 s, the middle one 13 ms. KiCad's DRC finds nothing on our 11 boards.
+
+Which copper a click takes when a track starts, and where its end snaps to, is
+`TOOL_BASE::pickSingleItem` and `snapToItem` (`picked` in the app's `routing.rs`).
+What is right under the pointer comes first, and only without any, what is
+within a step of the grid. Of that pads and vias go before tracks, however near
+those are, and copper on the layer in hand before other. Then the nearest
+middle or end of a track counts. A track is joined at its end if the pointer is on that, or
+else where a line of the grid or a diagonal crosses it, or at its nearer end if that is nearer.
+Two things in KiCad are not to be seen on the board:
+
+- Where straight tracks of another width or solder mask meet without a pad or
+  via, and at the ends of a locked track, its router has a via (`FixupVirtualVias`). It is taken
+  before the tracks, but only right under the pointer.
+- The round cap past the end of an arc is not part of the arc for the first
+  look (`sliceContainsPoint`), so a click there may take a via a step away.
+
+108 clicks on StickHub were recorded in 17.4 with a grid of 0.5 mm, each with where the
+cursor snaps to next. All starts and 106 of the 108 ends are the same to the
+nanometre. In the other two, two tracks have the same nearest end. KiCad then takes
+the one at the lower address in memory: one such click started in two places when it was recorded twice.
+The end of a track keeps to the layer in hand, but copper of another layer right under the
+pointer still keeps the wider look from being taken: it then ends on the grid. Where a via comes there (`to_via`) copper of any layer
+will do: what is right under the pointer on another layer goes before what is only near on this one.
+Of 29 such clicks 28 are the same (13 without `to_via`); the other is again two tracks with the same nearest end.
+
+Copper only on hidden layers is not there for either look. In high contrast, dimmed or hidden, copper of
+other layers than the one in hand is not joined, but right under the pointer it still keeps the wider look
+from being taken. 29 clicks were recorded for each of: B.Cu or F.Cu hidden, and high contrast, both with and
+without a via. One recording broke off; the other 115 are all the same. Not looked at: the
+magnet settings, tracks, vias or pads hidden as objects, and a grid of its own for vias.
+
+A pair starts on the same copper as a single track. Where its two halves begin is KiCad's
+`FindDpPrimitivePair` (`pair_ends.rs` in the app):
+
+- On a pad or via, or within half the width of the loose end of a track, it is that and the nearest pad, via or
+  loose end of the other net, however far and on whichever layer. Pads and vias must be on the same
+  layers. With two loose ends the first one of the track counts, whichever was clicked.
+- Else, on a straight track, it is that place and the nearest one on the line of the other net that runs beside
+  it: as wide, and parallel to the nanometre. Arcs are followed along the same chords as in KiCad.
+- Else there is no pair, as in KiCad. The app used to take the nearest copper of the other net within 3 mm.
+
+At the end (`QueryHoverItems`) the pointer has to be on the copper, or nearer than the pair's gap to copper of
+both halves of a pair. A search a grid step wide, as for single tracks, is not made.
+
+72 clicks were recorded on StickHub in 17.4 with both places. All 72 starts are the same to the
+nanometre, 30 of which KiCad refuses, and 38 of the 40 ends. The other two go back to where the pair started,
+which the app does not take for an end. Of a straight track and an arc that end in the same place KiCad takes
+the one at the lower address; the app takes the straight one, which a pair can join.
+
+With vias in hand the app also looks on other layers. When the two target directions agree, it aims
+at the midpoint of the pair. It prefers an approach that lets the traces spread before the vias.
+On a short last segment the vias can still land beyond that point.
+
+On StickHub, 35 recorded moves produced two via positions in KiCad. In free mode the app matched
+12 of those midpoints within 2.5 nm, including 9 of 16 where KiCad found a target pair. In 21 of
+the 23 differences KiCad moved the cursor away from the picked point or target midpoint. The free
+mode comparison does not reproduce KiCad's obstacle displacement and projection onto the starting
+direction. In the other two the app could not fit a route.
+
+The app gets this with `as_kicad`: the port of KiCad's push is asked first and
+the older search only where that finds no room. Without it the older search
+comes first, as `plan_board_shove` knows no other; it refuses a query with
+`as_kicad`, so nothing is laid that was not shown.
+
+KiCad's router knows only the plain drill of a via. It drags a backdrilled
+or post-machined via as any other and pushes one aside as any other, and so
+does ours. Eight sets of 70 drags on four-layer boards, with only the
+dragged via backdrilled or with all of them, came out as in the editor in
+251 of 280 with "Shove" and in 235 of 280 with "Walk around". The others are
+drags that also differ for a plain via, but for two that change with a single
+place of the mouse. Unlike KiCad ours then looks at the wide bore: where the
+via ends, or one that was pushed, it has to keep the clearance of its holes,
+and must not cut another track of its own net. Otherwise the drag is refused
+at that place. KiCad saves it, and only its DRC tells of the first, nothing
+of the second. After 473 such drags, 335 of them with a bore of 0.9 mm on
+vias of 0.6 mm, KiCad's DRC found nothing new.
+
+The older search refuses a push that brings the holes of two vias too close
+to each other, on one net as well.
+
+`route.drag.preview` and `route.drag.commit` drag a via this way when it
+is not stacked with another it shares a layer with and, without `arcs`, no arc
+ends at it. `shove` picks the mode, `way` holds the places of the mouse
+before the last one; without it the via goes straight from its own place.
+Any other via takes the older search, which was not compared with the
+editor.
+
+D over two vias at one place drags one of them in KiCad: the other stays,
+and the tracks of both go along if the two share a layer. That leaves the
+net open. `preview_via_follow` does the same only with `split`, for
+comparisons; without it, and in `route.drag.*` without `stack`, such a via
+is refused. For a via from F.Cu to In1.Cu on one from In1.Cu to B.Cu, 58
+of 70 drags came out as in the editor with "Shove" and 62 of 70 with "Walk
+around", where a plain via has 62 and 61; with tracks on In2.Cu, which only
+the via that stays reaches, 54 of 70 with "Shove". Stacks of other nets in
+the way: 58 and 57 of 70 in two recordings with "Shove". In one of these
+drags KiCad pushes one via out of such a stack and leaves that net open.
+Ours goes around instead, and a dragged track that would do it is refused.
+
+With `stack` the whole stack moves, which is what the app asks for. The
+editor has nothing to compare this with: with both vias selected KiCad drags
+them as a block, which only marks what is in the way.
+
+For curves, KiCad dragged 295 paths beside a rounded corner in shove mode.
+Ours then made room for the paths that KiCad saved:
+
+| KiCad | Cases | Ours |
+|---|---|---|
+| Left the corner alone | 83 | The same in all |
+| Left it alone with too little clearance, by its own DRC | 41 | Another radius |
+| Replaced the arc by a straight track | 84 | Another radius in 20, straight in 54, refused in 10 |
+| Saved the path across the corner, which shorts the nets | 87 | Another radius in 64, straight in 23 |
+
+KiCad's DRC finds no clearance error or short on our boards. Keeping the
+rounding is deliberate. In the 10 refused cases a loose end of the
+neighbor is itself in the way: KiCad moves that end, ours keeps it.
+The short circuits were seen with a scripted mouse, which moves faster
+than a hand.
 
 ## Open-board obstacle queries
 
@@ -592,6 +929,26 @@ one remained after a merge, and undo restored the original hit set. QPP
 still exceeds 50 ms on first use and may incur the same cost after edits.
 These measurements cover collision queries only.
 
+### Sizes for a new route
+
+`route.sizes` takes `net`, `layers` (one copper layer, as a mask), `at`,
+`project` and `rules`, and for a pair also `mate`. It answers with `width`,
+`via` and `drill`, and for a pair `pair_width` and `pair_gap`, all in nm: what
+the custom rules want there, then the net's class, never below the board's
+minimum. This is `PNS_KICAD_IFACE_BASE::ImportSizes` with the sizes of the net
+class chosen. Two things are as in KiCad and may surprise:
+
+- A single track on a net that has a partner gets the class's pair width.
+- `pair_width` is the best width as it is written, even outside the rule's own
+  limits. With `later` set, for a route that comes from another layer, it is
+  put within them. All other sizes always are.
+
+The app asks at the start of a route, and with `later` at each change of
+layer. What was drawn before keeps its width. Sizes that the person chose
+stay as they are, or with `Use Starting Track Width` on, only where the new
+layer allows them: with `later` the answer has `within`, the least and the
+greatest width and for a pair also gap.
+
 ## Copper text differential
 
 Run `python3 pkg/kicad_ffi/router_text_test.py LIBRARY BOARD` with the fork
@@ -730,16 +1087,99 @@ for each preview in a drag. Discard a refused preview.
   leg it contributed. Neither function writes the document.
 - **Drag a straight segment.** Build `board_index(board, limits)` once.
   `drag_segment(mut board, index, seed, cursor)` returns `Option<LineChanges>`.
-  Horizontal, vertical and diagonal segments move between two existing
-  bends or with one or both ends loose. Each loose end moves perpendicular
-  to the seed without a stub, while each connected flank keeps its outer
-  endpoint fixed. Pads, vias and branches touching the swept seed block
-  this simple drag. The replacements take over the mask layer and margin of
-  the track they replace, as via drags and shoves do. A flank that differs
-  in either counts as another track. The sweep stops at the first
-  obstruction and rounds half-grid intersections toward the original line.
+  The line around the segment moves as in KiCad 10.99.0-bp.17.4: the
+  segment shifts sideways to the cursor, its neighbors get longer or
+  shorter, and corners are smoothed near the change. The ends of the
+  line stay where they are, with a 45-degree leg back to them where one
+  is needed. A line ends at a loose end, pad, via, branch, locked
+  track, or a track of another width, mask layer or mask margin. The
+  replacements take over the mask layer and margin of the track they
+  replace, as via drags and shoves do. Tracks that do not change keep
+  their UUIDs, where KiCad writes new ones. The track may jump over
+  other copper if there is room at the cursor. If there is none, it goes
+  around what is in the way, as KiCad's walk-around does, and else stops
+  short. That holds for rule areas and arcs too. The line goes on past
+  arcs of its own, and the arcs keep their place. As in KiCad, corners
+  are not merged while the line has an arc in it. KiCad cuts an arc in
+  two where the cursor is nearest to it and where the line crosses it;
+  ours stays whole, the copper is the same. KiCad gives up on time (100 ms),
+  which depends on the machine; ours after 300 hulls per drag, so the same
+  drag always gives the same result. If a branch ends in
+  the middle of the segment, the drag stops before the branch comes
+  loose. This is deliberate: KiCad leaves it disconnected.
   Pass the result to `selection_delta(board, changes, actor, seq, ids, registry)`
   with one fresh UUID per segment in `changes.changed`.
+  `walk_segment(mut board, index, seed, mouse)`, on a snapshot
+  `preview_segment_walk`, does it along the way of the mouse from where the
+  track was taken hold of: from a blocked place it halves the way back to
+  the last one that worked, as KiCad does. `route.drag.*` does this when the
+  request has a `way`. If `mouse` starts within half the track's width of a
+  corner or a loose end, that goes to the cursor instead, here and in
+  `shove_segment`. KiCad does the same to an end at a pad, via or branch,
+  and pulls it off; here such a track moves along. With `bend` a rounded
+  corner of the line may be cut, and what is left of it is in `arcs`.
+- **Shove while dragging a segment.** `shove_segment(mut board, mut index,
+  seed, mouse)` does the same drag in KiCad's mode "Shove": tracks and vias
+  in the way move aside, and what cannot move is walked around. `mouse` is
+  the way of the cursor from the start of the drag, not just its end: what
+  was pushed returns only where nothing is in its way, so the result
+  depends on it, as in KiCad. `preview_segment_shove(mut snap, seed, mouse,
+  project, rules)` does it on a snapshot with the project's rules. The
+  result, `ShoveChanges`, has the replaced tracks of all nets in `tracks`
+  and the moved vias in `vias`; the vias keep their UUIDs. The board and the
+  index are as before afterwards. KiCad gives up on time (350 ms), ours
+  after a fixed number of steps, or once a line that goes to and fro lies
+  as before. With one more argument, `bend`, a pushed
+  track may have rounded corners: those the way around does not touch stay,
+  one that it crosses is cut or straightened as in KiCad, and the new arcs
+  are in `tracks.arcs`. Without `bend` such a track is not pushed. An arc
+  that is itself in the way is not pushed: KiCad lays tracks across it and
+  leaves a short, ours refuses. A drag that
+  cuts an arc in the dragged line itself is refused without `bend` too.
+  `pushed_vias(snap, result)` turns a result with moved vias into a
+  `ViaDrag` for `via_drag_delta`; without moved vias use `selection_delta`.
+  Through the C ABI, send `route.drag.preview` or `route.drag.commit` with
+  `"shove":true` and a track as `seed`, and `"arcs":true` for `bend`. `x` and `y` are where the mouse is
+  now; the optional `way`, `[{"x":..,"y":..}]`, has the places it was
+  before, oldest first and at most 1000. Send the same `way` for the commit
+  as for the preview it follows. Without it the drag goes straight there.
+  Where the track stays as it was, as when the last place that worked is the
+  first, the reply has no changes and the commit succeeds without a new
+  revision.
+- **Drag several tracks at once.** `preview_segments_drag(mut snap, seeds,
+  mouse, project, rules, shove, bend)` drags the tracks in `seeds` together,
+  in KiCad's mode "Shove" or, without `shove`, "Walk around". The first seed
+  is the one under the mouse. Tracks parallel to it keep their distance to
+  it, and may take the place another of them leaves; the others stay as
+  they are. If `mouse` starts at a corner or loose end, the tracks that end
+  beside it go along by their ends. The result is a `ShoveChanges` as above.
+  Where one of the tracks cannot go, none does. Through the C
+  ABI, add the UUIDs of the other tracks as `also` to a `route.drag.preview`
+  or `route.drag.commit` that has a `way`.
+- **Drag a differential pair.** A track of a pair takes the other half along
+  in `preview_segment_walk`, `preview_segment_shove` and
+  `preview_segments_drag`, as KiCad does with its setting for keeping pairs
+  coupled, which is on by default. That needs a stretch of the other half
+  beside it, of the same width, with a gap that the rules allow for a pair
+  (up to 0.01 mm over the preferred gap if they give no maximum). Without
+  one the track goes by itself. The ends of a coupled pair stay where they
+  are, also loose ones. The last argument `alone` of the first two, or
+  `"alone":true` in `route.drag.preview` and `route.drag.commit`, leaves the
+  other half where it is.
+- **Drag a via as the editor does.** `preview_via_follow(mut snap, seed,
+  mouse, project, rules, shove, bend)` drags a via and its tracks along the way
+  of the mouse, in KiCad's mode "Shove" or, without `shove`, "Walk around".
+  `mouse` starts where the via was taken hold of. The result is a
+  `ShoveChanges` as above. With `bend` the drag may cut the rounded corners
+  of the via's own tracks: what is left of each is in `tracks.arcs`.
+  `selection_delta` and `via_drag_delta` take one more UUID for each of
+  them, after those for `changed`. Ask `via_follows(snap, seed, bend)`
+  first; for vias it does not take, and for checks of a single place, use
+  the following two. Through the C ABI, `"arcs":true` in
+  `route.drag.preview` and `route.drag.commit` stands for `bend`. The reply
+  then lists the new arcs in `arcs`, each with `x1`, `y1`, `mx`, `my` (the
+  middle), `x2`, `y2`, `width`, `layer` and `net`; what they replace is in
+  `removed`. Send the same value for the preview and its commit.
 - **Drag a via.** Create `snapshot(move board)`. Pass the project and custom
   rule contents to `preview_via_drag(mut snap, seed, cursor, project, rules, allow_tracks)`.
   Set `allow_tracks` to permit rerouting attached straight tracks.

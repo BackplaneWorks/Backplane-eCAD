@@ -60,9 +60,17 @@ def manifests():
 
 
 def run(cli, folder, args):
-    r = subprocess.run([cli, "pcb", "assembly", *args], cwd=folder, capture_output=True, text=True, env=ENV, timeout=100)
+    # Its own temporary folder: KiCad names files there after the clock only, and runs started together can share a name.
+    with tempfile.TemporaryDirectory(prefix="asm-") as own:
+        r = subprocess.run([cli, "pcb", "assembly", *args], cwd=folder, capture_output=True, text=True, env=dict(ENV, TMPDIR=own), timeout=100)
     # OpenCASCADE prints its own statistics, in green, when no board was loaded before it writes. They are not KiCad's.
     return re.sub(r"\x1b\[32;1m.*?\x1b\[0m\n", "", r.stdout, flags=re.S), r.stderr, r.returncode
+
+
+def is_empty_step(path):
+    t = path.read_text(errors="replace")
+    return ("ISO-10303-21;" in t and "END-ISO-10303-21;" in t
+            and "SHAPE_REPRESENTATION" in t and "MANIFOLD_SOLID_BREP" not in t)
 
 
 def compare(mine, reader, folder, name, path):
@@ -78,8 +86,11 @@ def compare(mine, reader, folder, name, path):
         if k.exists() != b.exists():
             wrong.append("only one wrote a file")
         elif k.exists():
-            d = solids_differ(measure(reader, b), measure(reader, k))
-            wrong += [d] if d else []
+            if is_empty_step(k) and is_empty_step(b):
+                pass
+            else:
+                d = solids_differ(measure(reader, b), measure(reader, k))
+                wrong += [d] if d else []
     return wrong, left, theirs[2]
 
 

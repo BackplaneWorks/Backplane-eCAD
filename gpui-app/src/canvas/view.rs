@@ -4,6 +4,24 @@ use std::{cell::Cell, rc::Rc};
 pub type XY = [f64; 2];
 pub type Rect = [f64; 4];
 
+/// Crosshair cursor style (`common.Control.cursor*Crosshairs`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CrosshairMode {
+    Small,
+    #[default]
+    Full,
+    Diag45,
+}
+impl CrosshairMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Small => "Small",
+            Self::Full => "Full-window",
+            Self::Diag45 => "45-degree",
+        }
+    }
+}
+
 /// Measurements are shared with the deferred GPUI canvas prepaint callback.
 /// Screen coordinates are window-relative logical pixels, model coordinates
 /// are millimetres in KiCad's +Y down convention.
@@ -21,6 +39,8 @@ pub struct Viewport {
     auto_fit: Option<Rect>,
     pub grid_mm: f64,
     pub mil: bool,
+    /// Display coordinates in inches (`common.Control.imperialUnits`).
+    pub use_inches: bool,
     pub lines: bool,
     pub cursor: Option<XY>,
     pub origin: XY,
@@ -29,6 +49,31 @@ pub struct Viewport {
     pub drill_at: XY,
     /// Where a click goes when that is not the nearest grid point.
     pub magnet: Option<XY>,
+    /// True after keyboard cursor stepping until the pointer moves; preserves the exact stepped target
+    /// without re-snapping to `active_grid_mm()`.
+    pub keyboard_cursor: bool,
+    /// Mirror X around the viewport center (`pcbnew.Control.flipBoard`).
+    pub flipped: bool,
+    /// Crosshair style (`common.Control.cursor*Crosshairs`).
+    pub crosshair: CrosshairMode,
+    /// Always show crosshairs even when idle (`common.Control.toggleCursor`).
+    pub force_cursor: bool,
+    /// Whether an interactive drawing/editing tool is currently active.
+    pub tool_active: bool,
+    /// Magnetic snapping across all visible layers (`true`) or active layer only (`false`).
+    pub snap_all_layers: bool,
+    /// Item-specific grid overrides (`common.Control.toggleGridOverrides`).
+    pub grid_overrides: bool,
+    /// Current tool-specific override grid in mm when `grid_overrides` is enabled.
+    pub grid_override_mm: Option<f64>,
+    /// Fast grid presets (`common.Control.gridFast1`, `gridFast2`, `gridFastCycle`).
+    pub fast_grid_1: f64,
+    pub fast_grid_2: f64,
+    /// Display relative coordinates as polar `(d, θ)` (`common.Control.togglePolarCoords`).
+    pub polar_coords: bool,
+    /// Camera history for `common.Control.undoZoom` / `redoZoom`.
+    zoom_undo: Vec<(XY, f64)>,
+    zoom_redo: Vec<(XY, f64)>,
 }
 
 impl Default for Viewport {
@@ -44,12 +89,26 @@ impl Default for Viewport {
             auto_fit: None,
             grid_mm: 0.5,
             mil: false,
+            use_inches: false,
             lines: false,
             cursor: None,
             origin: [0.; 2],
             grid_at: [0.; 2],
             drill_at: [0.; 2],
             magnet: None,
+            keyboard_cursor: false,
+            flipped: false,
+            crosshair: CrosshairMode::Full,
+            force_cursor: true,
+            tool_active: false,
+            snap_all_layers: true,
+            grid_overrides: false,
+            grid_override_mm: None,
+            fast_grid_1: 0.5,
+            fast_grid_2: 0.25,
+            polar_coords: false,
+            zoom_undo: Vec::new(),
+            zoom_redo: Vec::new(),
         }
     }
 }
@@ -62,18 +121,21 @@ fn xy(p: Point<Pixels>) -> XY {
 pub(super) struct Transform {
     pub scale: f64,
     pub offset: XY,
+    pub flipped: bool,
 }
 
 impl Transform {
     pub fn project(self, [x, y]: XY) -> XY {
+        let sx = if self.flipped { -self.scale } else { self.scale };
         [
-            x * self.scale + self.offset[0],
+            x * sx + self.offset[0],
             y * self.scale + self.offset[1],
         ]
     }
     pub fn inverse(self, [x, y]: XY) -> XY {
+        let sx = if self.flipped { -self.scale } else { self.scale };
         [
-            (x - self.offset[0]) / self.scale,
+            (x - self.offset[0]) / sx,
             (y - self.offset[1]) / self.scale,
         ]
     }
@@ -147,6 +209,14 @@ impl Viewport {
         self.cursor = None;
         true
     }
+    /// The area of the window it was last drawn in.
+    pub(crate) fn frame(&self) -> Option<Rect> {
+        self.size_px().map(|_| self.frame.get())
+    }
+    /// What it shows all of, however large the canvas is.
+    pub(crate) fn fitted(&self) -> Option<Rect> {
+        self.auto_fit
+    }
     /// It shows a whole area, however large the canvas is.
     pub fn is_fitted(&self) -> bool {
         self.auto_fit.is_some()
@@ -166,9 +236,11 @@ impl Viewport {
     pub(super) fn transform(&self) -> Transform {
         let [x, y, w, h] = self.frame.get();
         let ([cx, cy], scale) = self.camera();
+        let sx = if self.flipped { -scale } else { scale };
         Transform {
             scale,
-            offset: [x + w * 0.5 - cx * scale, y + h * 0.5 - cy * scale],
+            offset: [x + w * 0.5 - cx * sx, y + h * 0.5 - cy * scale],
+            flipped: self.flipped,
         }
     }
     /// Where a point of the document is drawn, from the top left of the view.
@@ -187,34 +259,161 @@ impl Viewport {
         self.cursor = Some(q);
         q
     }
+    /// Effective grid spacing in mm, honouring `grid_overrides` when active.
+    pub fn active_grid_mm(&self) -> f64 {
+        if self.grid_overrides {
+            self.grid_override_mm.unwrap_or(self.grid_mm)
+        } else {
+            self.grid_mm
+        }
+    }
+    pub fn set_fast_grid_1(&mut self) -> f64 {
+        self.grid_mm = self.fast_grid_1;
+        self.grid_mm
+    }
+    pub fn set_fast_grid_2(&mut self) -> f64 {
+        self.grid_mm = self.fast_grid_2;
+        self.grid_mm
+    }
+    /// Matches KiCad `COMMON_TOOLS::GridFastCycle`: if currently on fast_grid_1, switch to fast_grid_2; otherwise fast_grid_1.
+    pub fn cycle_fast_grid(&mut self) -> f64 {
+        if (self.grid_mm - self.fast_grid_1).abs() < 1e-9 {
+            self.set_fast_grid_2()
+        } else {
+            self.set_fast_grid_1()
+        }
+    }
     pub fn snap(&self, p: XY) -> XY {
         self.snap_to(p, 1.)
     }
     /// On this part of the grid: 0.5 also takes the points halfway.
     pub fn snap_to(&self, p: XY, part: f64) -> XY {
-        let g = self.grid_mm * part;
+        let g = self.active_grid_mm() * part;
         if g.is_finite() && g > 0. {
             std::array::from_fn(|i| ((p[i] - self.grid_at[i]) / g).round() * g + self.grid_at[i])
         } else {
             p
         }
     }
+    /// Record the current camera before a discrete zoom/fit/center change.
+    pub fn record_zoom(&mut self) {
+        let now = self.camera();
+        let same = self.zoom_undo.last().is_some_and(|&(c, s)| {
+            (c[0] - now.0[0]).abs() < 1e-6 && (c[1] - now.0[1]).abs() < 1e-6 && (s - now.1).abs() < 1e-6
+        });
+        if !same {
+            if self.zoom_undo.len() >= 64 {
+                self.zoom_undo.remove(0);
+            }
+            self.zoom_undo.push(now);
+            self.zoom_redo.clear();
+        }
+    }
+    /// Center the viewport on the current cursor position (`common.Control.zoomCenter`), keeping scale.
+    pub fn center_on_cursor(&mut self) -> bool {
+        let Some(at) = self.cursor else { return false };
+        let (_, s) = self.camera();
+        self.record_zoom();
+        self.auto_fit = None;
+        self.center = at;
+        self.scale = s;
+        true
+    }
+    /// Cursor position shown in crosshairs and status bar: honors `magnet`, preserves the exact
+    /// keyboard-stepped target while `keyboard_cursor` is active, otherwise snaps to `active_grid_mm()`.
+    pub fn display_cursor(&self) -> Option<XY> {
+        let c = self.cursor?;
+        Some(self.magnet.unwrap_or_else(|| if self.keyboard_cursor { c } else { self.snap(c) }))
+    }
+    /// Step the canvas cursor by 1x or 10x `active_grid_mm()` (`common.Control.cursor{Up,Down,Left,Right}{,Fast}`,
+    /// matching KiCad `COMMON_TOOLS::CursorControl`), inverting horizontal world direction when `self.flipped`
+    /// and recentering the viewport if the destination crosses outside the measured canvas (`wx_view_controls.cpp:999-1060`).
+    pub fn step_cursor(&mut self, dx: i8, dy: i8, fast: bool) -> XY {
+        self.step_cursor_by(dx, dy, fast, self.active_grid_mm())
+    }
+    /// Step the canvas cursor using an explicit grid size in mm (e.g. selection-override grid).
+    pub fn step_cursor_by(&mut self, dx: i8, dy: i8, fast: bool, grid_mm: f64) -> XY {
+        let step = if grid_mm.is_finite() && grid_mm > 0. { grid_mm } else { 0.5 } * if fast { 10. } else { 1. };
+        let [x, y] = self.cursor.unwrap_or_else(|| self.camera().0);
+        let sx = if self.flipped { -f64::from(dx) } else { f64::from(dx) };
+        let next = [x + sx * step, y + f64::from(dy) * step];
+        self.cursor = Some(next);
+        if let Some([w, h]) = self.size_px() {
+            let (center, scale) = self.camera();
+            let px_x = (next[0] - center[0]) * if self.flipped { -scale } else { scale } + w * 0.5;
+            let px_y = (next[1] - center[1]) * scale + h * 0.5;
+            if px_x < 0. || px_x > w || px_y < 0. || px_y > h {
+                self.auto_fit = None;
+                self.center = next;
+                self.scale = scale;
+            }
+        }
+        next
+    }
+    /// Return to the previous camera in the zoom history (`common.Control.undoZoom`).
+    pub fn undo_zoom(&mut self) -> bool {
+        let Some((center, scale)) = self.zoom_undo.pop() else { return false };
+        let now = self.camera();
+        self.zoom_redo.push(now);
+        self.auto_fit = None;
+        self.center = center;
+        self.scale = scale;
+        true
+    }
+    /// Re-apply an undone camera in the zoom history (`common.Control.redoZoom`).
+    pub fn redo_zoom(&mut self) -> bool {
+        let Some((center, scale)) = self.zoom_redo.pop() else { return false };
+        let now = self.camera();
+        self.zoom_undo.push(now);
+        self.auto_fit = None;
+        self.center = center;
+        self.scale = scale;
+        true
+    }
+    /// Zoom in (left drag, `zoom_out = false`: `scale / ratio`) or zoom out (right drag, `zoom_out = true`: `scale * ratio`)
+    /// around a dragged world rectangle (`common.Control.zoomTool`, matching KiCad `ZOOM_TOOL::selectRegion`), recording zoom history.
+    /// Returns `false` for zero-area rectangles or before layout has measured the viewport.
+    pub fn zoom_to_rect(&mut self, rect: Rect, zoom_out: bool) -> bool {
+        let [l, u, r, d] = [rect[0].min(rect[2]), rect[1].min(rect[3]), rect[0].max(rect[2]), rect[1].max(rect[3])];
+        let (bw, bh) = (r - l, d - u);
+        if !bw.is_finite() || !bh.is_finite() || bw <= 1e-6 || bh <= 1e-6 {
+            return false;
+        }
+        let Some([w, h]) = self.size_px() else { return false };
+        let (_, cur_scale) = self.camera();
+        let (sw, sh) = (w / cur_scale, h / cur_scale);
+        let ratio = (bw / sw).max(bh / sh);
+        if !ratio.is_finite() || ratio <= 0. {
+            return false;
+        }
+        let scale = if zoom_out { cur_scale * ratio } else { cur_scale / ratio }.clamp(0.001, 100000.);
+        self.record_zoom();
+        self.auto_fit = None;
+        self.center = [(l + r) * 0.5, (u + d) * 0.5];
+        self.scale = scale;
+        true
+    }
     pub fn fit(&mut self, bounds: Rect) {
         if bounds.iter().all(|v| v.is_finite()) {
+            if self.size_px().is_some() {
+                self.record_zoom();
+            }
             self.auto_fit = Some(bounds);
             self.cursor = None;
         }
     }
     pub fn pan(&mut self, [dx, dy]: XY) {
         let ([x, y], s) = self.camera();
+        let sx = if self.flipped { -s } else { s };
         self.auto_fit = None;
         self.scale = s;
-        self.center = [x - dx / s, y - dy / s];
+        self.center = [x - dx / sx, y - dy / s];
     }
     pub fn zoom(&mut self, p: Point<Pixels>, factor: f64) {
         if !factor.is_finite() || factor <= 0. {
             return;
         }
+        self.record_zoom();
         let anchor = self.world(p);
         let (c, s) = self.camera();
         self.auto_fit = None;
@@ -223,30 +422,47 @@ impl Viewport {
         self.cursor = Some(anchor);
     }
     pub fn status(&self) -> String {
-        let (unit, k) = if self.mil {
+        let (unit, k) = if self.use_inches {
+            ("in", 1. / 25.4)
+        } else if self.mil {
             ("mil", 1. / 0.0254)
         } else {
             ("mm", 1.)
         };
         let [x, y] = self.cursor.unwrap_or(self.origin);
-        format!(
-            "X {:.3}   Y {:.3}    ΔX {:.3}   ΔY {:.3}    Grid {:.4} {}",
-            x * k,
-            y * k,
-            (x - self.origin[0]) * k,
-            (y - self.origin[1]) * k,
-            self.grid_mm * k,
-            unit
-        )
+        let [dx, dy] = [x - self.origin[0], y - self.origin[1]];
+        if self.polar_coords {
+            let ro = dx.hypot(dy);
+            let theta = (-dy).atan2(dx).to_degrees();
+            format!(
+                "X {:.3}   Y {:.3}    d {:.3}   θ {:.3}°    Grid {:.4} {}",
+                x * k,
+                y * k,
+                ro * k,
+                theta,
+                self.active_grid_mm() * k,
+                unit
+            )
+        } else {
+            format!(
+                "X {:.3}   Y {:.3}    ΔX {:.3}   ΔY {:.3}    Grid {:.4} {}",
+                x * k,
+                y * k,
+                dx * k,
+                dy * k,
+                self.active_grid_mm() * k,
+                unit
+            )
+        }
     }
     // Keep the displayed lattice nested in the actual snap grid at any zoom.
     pub(super) fn grid_step(&self) -> Option<f64> {
-        let mut step = self.grid_mm * self.px_per_mm();
+        let mut step = self.active_grid_mm() * self.px_per_mm();
         if !step.is_finite() || step <= 0. {
             return None;
         }
         while step < 14. {
-            step *= if self.mil { 2. } else { 5. };
+            step *= if self.mil || self.use_inches { 2. } else { 5. };
         }
         Some(step)
     }
@@ -268,6 +484,27 @@ mod tests {
         v.zoom(p, 2.);
         v.pan([36., -72.]);
         assert_eq!(v.world(point(px(366.), px(130.))), q);
+    }
+    #[test]
+    fn flipped_viewport_mirrors_x_and_preserves_pan_and_zoom() {
+        let mut v = Viewport::default();
+        v.measure([100., 50., 800., 600.]);
+        v.set_camera([10., 20.], 10.);
+        // Center [10, 20] maps to screen center [500, 350] whether flipped or not.
+        assert_eq!(v.transform().project([10., 20.]), [500., 350.]);
+        assert_eq!(v.transform().project([12., 20.]), [520., 350.]);
+        v.flipped = true;
+        assert_eq!(v.transform().project([10., 20.]), [500., 350.]);
+        assert_eq!(v.transform().project([12., 20.]), [480., 350.]);
+        // Zoom keeps world point under cursor fixed; pan shifts it by the drag delta.
+        let p = point(px(330.), px(202.));
+        let q = v.world(p);
+        v.zoom(p, 2.);
+        let after_zoom = v.world(p);
+        assert!((after_zoom[0] - q[0]).abs() < 1e-9 && (after_zoom[1] - q[1]).abs() < 1e-9);
+        v.pan([36., -72.]);
+        let after_pan = v.world(point(px(366.), px(130.)));
+        assert!((after_pan[0] - q[0]).abs() < 1e-9 && (after_pan[1] - q[1]).abs() < 1e-9);
     }
     #[test]
     fn collapsed_frame_never_fits_to_one_pixel() {
@@ -294,8 +531,67 @@ mod tests {
         v.mil = true;
         v.grid_mm = 0.254;
         assert!(v.status().contains("10.0000 mil"));
+        v.mil = false;
+        v.use_inches = true;
+        v.grid_mm = 2.54;
+        assert!(v.status().contains("0.1000 in"));
+        v.use_inches = false;
+        // Grid overrides replace snap spacing only while enabled.
+        v.grid_at = [0., 0.];
+        v.grid_mm = 1.0;
+        v.grid_override_mm = Some(0.25);
+        assert_eq!(v.snap([0.26, 0.]), [0., 0.]);
+        v.grid_overrides = true;
+        assert_eq!(v.snap([0.26, 0.]), [0.25, 0.]);
+        v.grid_overrides = false;
+        // Fast grids and cycling match KiCad COMMON_TOOLS::GridFastCycle.
+        v.fast_grid_1 = 0.5;
+        v.fast_grid_2 = 0.1;
+        v.grid_mm = 2.0;
+        assert_eq!(v.cycle_fast_grid(), 0.5);
+        assert_eq!(v.cycle_fast_grid(), 0.1);
+        assert_eq!(v.cycle_fast_grid(), 0.5);
+        assert_eq!(v.set_fast_grid_2(), 0.1);
+        assert_eq!(v.set_fast_grid_1(), 0.5);
+        // Polar coordinates match KiCad's atan2(-dy, dx) convention.
+        v.origin = [0., 0.];
+        v.cursor = Some([3., -4.]);
+        v.polar_coords = true;
+        let polar = v.status();
+        assert!(polar.contains("d 5.000") && polar.contains("θ 53.130°"), "{polar}");
+        v.polar_coords = false;
         v.grid_mm = 0.;
         assert_eq!(v.grid_step(), None);
+    }
+
+    #[test]
+    fn zoom_center_and_zoom_history_undo_redo() {
+        let mut v = Viewport::default();
+        v.measure([0., 0., 800., 600.]);
+        v.set_camera([10., 20.], 10.);
+        assert!(!v.undo_zoom());
+        assert!(!v.center_on_cursor());
+        v.cursor = Some([25., 35.]);
+        assert!(v.center_on_cursor());
+        assert_eq!(v.camera(), ([25., 35.], 10.));
+        v.zoom(point(px(400.), px(300.)), 2.);
+        assert_eq!(v.camera(), ([25., 35.], 20.));
+        assert!(v.undo_zoom());
+        assert_eq!(v.camera(), ([25., 35.], 10.));
+        assert!(v.undo_zoom());
+        assert_eq!(v.camera(), ([10., 20.], 10.));
+        assert!(!v.undo_zoom());
+        assert!(v.redo_zoom());
+        assert_eq!(v.camera(), ([25., 35.], 10.));
+        assert!(v.redo_zoom());
+        assert_eq!(v.camera(), ([25., 35.], 20.));
+        assert!(!v.redo_zoom());
+        // Zoom to dragged rectangle: zero-area ignored, valid rect fits and records history.
+        assert!(!v.zoom_to_rect([10., 10., 10., 20.], false));
+        assert!(v.zoom_to_rect([0., 0., 40., 20.], false));
+        assert_eq!(v.camera(), ([20., 10.], 20.));
+        assert!(v.undo_zoom());
+        assert_eq!(v.camera(), ([25., 35.], 20.));
     }
 }
 
@@ -330,4 +626,51 @@ fn presentation_skips_superseded_and_incomplete_draws() {
     stats.record_present(4, t + dt * 2);
     assert_eq!(stats.first_complete, Some(t + dt));
     assert_eq!(stats.presented_frame, 4);
+}
+
+#[test]
+fn zoom_to_rect_doubles_on_left_and_halves_on_right() {
+    let mut view = Viewport::default();
+    view.measure([0., 0., 200., 100.]);
+    assert!(view.set_camera([0., 0.], 2.0));
+    // Viewport world size is 100 x 50 mm; half-width x half-height drag is 50 x 25 mm centered at (15, 10).
+    assert!(view.zoom_to_rect([-10., -2.5, 40., 22.5], false));
+    let (c, s) = view.camera();
+    assert!((c[0] - 15.).abs() < 1e-9 && (c[1] - 10.).abs() < 1e-9);
+    assert!((s - 4.0).abs() < 1e-9, "left half-size drag should double scale, got {s}");
+    // Reset to scale 2.0 and right-drag the same half-size rectangle: should halve scale and center on rect.
+    assert!(view.set_camera([0., 0.], 2.0));
+    assert!(view.zoom_to_rect([-10., -2.5, 40., 22.5], true));
+    let (c, s) = view.camera();
+    assert!((c[0] - 15.).abs() < 1e-9 && (c[1] - 10.).abs() < 1e-9);
+    assert!((s - 1.0).abs() < 1e-9, "right half-size drag should halve scale, got {s}");
+}
+
+#[test]
+fn step_cursor_honors_grid_fast_and_flipped_x() {
+    let mut v = Viewport::default();
+    v.grid_mm = 0.5;
+    v.cursor = Some([10., 20.]);
+    assert_eq!(v.step_cursor(1, 0, false), [10.5, 20.]);
+    assert_eq!(v.step_cursor(0, -1, true), [10.5, 15.]);
+    assert_eq!(v.step_cursor(-1, 0, false), [10., 15.]);
+    // Flipped board view mirrors horizontal cursor steps (KiCad `mirroredX`).
+    v.flipped = true;
+    assert_eq!(v.step_cursor(1, 0, false), [9.5, 15.]);
+    assert_eq!(v.step_cursor(-1, 0, true), [14.5, 15.]);
+    // Stepping across the measured canvas edge recenters on the destination (`wx_view_controls.cpp:999-1060`).
+    v.flipped = false;
+    v.measure([0., 0., 100., 100.]);
+    assert!(v.set_camera([0., 0.], 10.0)); // visible world span is [-5, 5] x [-5, 5]
+    v.cursor = Some([3., 0.]);
+    assert_eq!(v.step_cursor(1, 0, true), [8., 0.]); // crosses x = 5 edge
+    assert_eq!(v.camera().0, [8., 0.]);
+    // With keyboard_cursor active, display_cursor preserves the exact target (e.g. 5.2 on 0.2 track grid)
+    // instead of re-snapping to current grid 0.5 (5.0).
+    v.grid_mm = 0.5;
+    v.cursor = Some([5.2, 0.]);
+    v.keyboard_cursor = true;
+    assert_eq!(v.display_cursor(), Some([5.2, 0.]));
+    v.keyboard_cursor = false;
+    assert_eq!(v.display_cursor(), Some([5.0, 0.]));
 }

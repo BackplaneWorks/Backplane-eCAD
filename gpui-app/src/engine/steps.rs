@@ -22,8 +22,21 @@ struct Group {
     invalid: AtomicBool,
 }
 
+/// A step that a later change can still be part of.
+#[derive(Clone, Debug)]
+pub struct Joinable(Arc<Group>);
+impl PartialEq for Joinable {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 /// Whatever `change` does to any number of files is one step.
 pub fn together<T>(change: impl FnOnce() -> T) -> T {
+    onto(None, change)
+}
+/// The same as a part of a step there is already. That has to be the last one of the files it is in.
+pub fn onto<T>(step: Option<Joinable>, change: impl FnOnce() -> T) -> T {
     if SAME.with_borrow(Option::is_some) {
         return change();
     }
@@ -34,10 +47,7 @@ pub fn together<T>(change: impl FnOnce() -> T) -> T {
         }
     }
     let _end = Reset;
-    SAME.set(Some(Arc::new(Group {
-        step: next(),
-        invalid: AtomicBool::new(false),
-    })));
+    SAME.set(Some(step.map_or_else(|| Arc::new(Group { step: next(), invalid: AtomicBool::new(false) }), |j| j.0)));
     change()
 }
 
@@ -173,6 +183,10 @@ impl Steps {
     pub fn last(&self) -> Option<u64> {
         self.done.last().map(|e| e.step)
     }
+    /// The last step, when it was made to be joined.
+    pub(crate) fn last_group(&self) -> Option<Joinable> {
+        self.done.last()?.group.clone().map(Joinable)
+    }
     /// The step to redo next, unless something new was done after it was taken back.
     pub fn next(&self, edited: u64) -> Option<u64> {
         self.undone
@@ -237,6 +251,26 @@ mod tests {
         a.replay(false, 0, 0);
         assert_eq!(at(&a, &b, true), a.next(0));
     }
+}
+
+#[test]
+fn a_later_change_can_join_the_last_step() {
+    let mut a = Steps::default();
+    a.edit(1);
+    assert!(a.last_group().is_none());
+    together(|| a.edit(2));
+    let (first, step) = (a.last_group(), a.last());
+    onto(first.clone(), || a.edit(3));
+    assert_eq!((a.last(), a.last_group() == first), (step, true));
+    // Both are taken back, and come again, as one.
+    a.replay(false, 0, 4);
+    assert_eq!(a.last(), step);
+    a.replay(false, 0, 5);
+    assert!(a.last() < step && a.at(true) == step);
+    a.replay(true, 0, 6);
+    assert_eq!((a.last(), a.at(true)), (step, step));
+    together(|| a.edit(7));
+    assert!(a.last_group() != first && a.last() > step);
 }
 
 #[test]

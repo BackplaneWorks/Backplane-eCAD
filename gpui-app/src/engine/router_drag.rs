@@ -1,8 +1,10 @@
 //! Dragging a via that has to push its neighbours, or a stack of vias as one. Blood's router works
 //! out what moves where, and writes it itself, from the same question.
-use super::track_drag::{Dragged, Held};
+use super::drag_shapes::nm;
+use super::track_drag::{Dragged, Held, Pair};
 use super::*;
 use crate::editors::sexpr::{self, Sexpr};
+use crate::editors::track_corners::chords;
 use serde_json::json;
 use std::collections::HashSet;
 
@@ -61,14 +63,20 @@ impl Doc {
     }
     fn drag_question(&self, held: &Held, to: XY, shove: bool) -> R<Value> {
         let (project, dru) = self.rules.texts();
+        // The cursor again where it was last is no new place: the router would have to start over.
+        let mut way = held.way();
+        way.pop_if(|p| nm(*p) == nm(to));
+        let way = way.into_iter().map(|p| Ok(json!({ "x": units(p[0])?, "y": units(p[1])? }))).collect::<R<Vec<_>>>()?;
         Ok(json!({
             "base_seq": self.rev, "seed": held.seed(), "x": units(to[0])?, "y": units(to[1])?,
             "project": project, "dru": dru, "shove": shove, "stack": held.stack,
+            // Rounded corners may be cut, as `router_lead` shows them. An older engine leaves them whole.
+            "arcs": true, "way": way, "also": held.others(), "alone": held.pair == Pair::Alone,
         }))
     }
     /// How a via lies with the cursor at `to`, and what it pushes. Not clear where the router finds no way.
     pub(super) fn router_lead(&mut self, held: &Held, to: XY, shove: bool) -> R<Dragged> {
-        let mut out = Dragged { aim: to, to, routed: true, ..Dragged::default() };
+        let mut out = Dragged { aim: to, to, routed: true, trail: held.trail.clone(), ..Dragged::default() };
         let question = self.drag_question(held, to, shove)?;
         let reply = match self.zone_read("route.drag.preview", &question) {
             Ok(reply) => reply,
@@ -83,14 +91,25 @@ impl Doc {
             return Ok(out);
         }
         let list = |k: &str| reply[k].as_array().ok_or(format!("Invalid Blood reply: no {k}"));
-        for s in list("segments")? {
+        let arcs = reply["arcs"].as_array().map_or(&[][..], |a| a);
+        // Nothing changes: the last place that worked is where it was.
+        if arcs.is_empty() && list("removed")?.is_empty() && list("segments")?.is_empty() && list("vias")?.is_empty() {
+            return Ok(held.as_it_was(out));
+        }
+        for (s, bent) in list("segments")?.iter().map(|s| (s, false)).chain(arcs.iter().map(|s| (s, true))) {
             let n = |k: &str| s[k].as_i64().ok_or("Invalid Blood reply: a track without a place");
             let layer = self.layers.iter().find(|l| l.copper && Some(l.id as i64) == s["layer"].as_i64()).ok_or("Unknown copper layer")?;
-            out.runs.push((layer.name.clone(), mm(n("width")?), vec![xy(n("x1")?, n("y1")?), xy(n("x2")?, n("y2")?)]));
+            let (a, b) = (xy(n("x1")?, n("y1")?), xy(n("x2")?, n("y2")?));
+            let line = if bent { chords([a, xy(n("mx")?, n("my")?), b]).0 } else { vec![a, b] };
+            out.runs.push((layer.name.clone(), mm(n("width")?), line));
         }
         for v in list("vias")? {
             let at = v["x"].as_i64().zip(v["y"].as_i64()).ok_or("Invalid Blood reply: a via without a place")?;
             let id = v["uuid"].as_str().and_then(uuid_words).and_then(|k| self.stable.get(&k)).ok_or("Something moved meanwhile")?;
+            // It may stop beside the cursor.
+            if v["uuid"].as_str() == Some(held.seed()) {
+                out.to = xy(at.0, at.1);
+            }
             let size = self.expression(self.get(*id)?)?.get("size").and_then(|s| s.num(0)).unwrap_or(0.);
             out.vias.push((xy(at.0, at.1), size));
         }

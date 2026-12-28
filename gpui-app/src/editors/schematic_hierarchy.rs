@@ -230,7 +230,8 @@ struct Walk<'a> {
 impl Walk<'_> {
     fn file(&mut self, file: &Path) -> Option<Rc<Sexpr>> {
         if !self.files.contains_key(file) {
-            let read = if file.is_file() { (self.read)(file).ok().map(Rc::new) } else { None };
+            // It can be open, or the engine have it, before it is written for the first time.
+            let read = (self.read)(file).ok().map(Rc::new);
             self.files.insert(file.to_owned(), read);
         }
         self.files[file].clone()
@@ -247,14 +248,15 @@ impl Walk<'_> {
         let parent_path = parent_path.trim_end_matches('/');
         let parent_full = format!("/{}{parent_path}", self.root_uuid);
         for (idx, sheet) in children.into_iter().enumerate() {
-            let name = Some(sheet_prop(sheet, "Sheetname", "Sheet name")).filter(|n| !n.is_empty()).unwrap_or_else(|| format!("Sheet {}", idx + 1));
-            let variable_file = sheet_prop(sheet, "Sheetfile", "Sheet file");
+            let name = sheet.sheet_name().unwrap_or_else(|| format!("Sheet {}", idx + 1));
+            let variable_file = sheet.sheet_file().unwrap_or_default();
             let child_file = dir.join(&variable_file);
             let uuid = Some(uuid(sheet)).filter(|u| !u.is_empty()).unwrap_or_else(|| format!("sheet-{}", idx + 1));
             let instance_path = format!("{parent_path}/{uuid}");
             let looped = trail.contains(&child_file);
             let missing = !child_file.is_file();
-            let inside = if missing || looped { None } else { self.file(&child_file) };
+            let inside = if variable_file.is_empty() || looped { None } else { self.file(&child_file) };
+            let known = inside.is_some();
             let (symbol_count, wire_count) = inside.map(|s| count_symbols_and_wires(&s)).unwrap_or_default();
             let page = sheet_page(sheet, &parent_full).or_else(|| self.old.get(&instance_path).cloned()).unwrap_or_default();
             let canonical_file = std::fs::canonicalize(&child_file).unwrap_or_else(|_| child_file.clone());
@@ -274,13 +276,20 @@ impl Walk<'_> {
                 missing,
                 looped,
             });
-            if !missing && !looped && depth < 32 {
+            if known && depth < 32 {
                 trail.push(child_file.clone());
                 self.children(&child_file, &instance_path, depth + 1, trail);
                 trail.pop();
             }
         }
     }
+}
+
+/// The file that an entry of a project's `top_level_sheets` names, from the folder of the project.
+/// KiCad on Windows writes backslashes, which are the same file on every system.
+pub(crate) fn top_sheet_file(entry: &serde_json::Value) -> Option<String> {
+    let file = entry["filename"].as_str()?.trim().replace('\\', "/");
+    (!file.is_empty()).then_some(file)
 }
 
 impl HierarchyTree {
@@ -293,7 +302,7 @@ impl HierarchyTree {
     pub(crate) fn read(root_sch: &Path, read: &mut dyn FnMut(&Path) -> Result<Sexpr, String>) -> Result<Self, String> {
         let root = Rc::new(read(root_sch)?);
         let bytes = std::fs::read(root_sch.with_extension("kicad_pro")).ok();
-        let settings = bytes.map(|bytes| serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null));
+        let settings = bytes.map(|bytes| crate::engine::jsonc::parse(&bytes).unwrap_or(serde_json::Value::Null));
         Self::read_tops(root_sch, root, settings.as_ref(), read)
     }
 
@@ -303,14 +312,14 @@ impl HierarchyTree {
         let settings = project.unwrap_or(&serde_json::Value::Null);
         let tops = settings["schematic"]["top_level_sheets"].as_array().map(Vec::as_slice).unwrap_or_default();
         let fallback = (settings.is_null() || settings.get("meta").is_some()) && project.is_some()
-            && (tops.is_empty() || tops.iter().any(|t| t["filename"].as_str().is_some_and(|f| !dir.join(f).exists())));
+            && (tops.is_empty() || tops.iter().any(|t| top_sheet_file(t).is_some_and(|f| !dir.join(f).exists())));
         // Keep the open file's spelling (and its unsaved contents) when a top
         // sheet entry reaches it through a symlink or a relative directory alias.
         let primary = root_sch.canonicalize().ok();
         let mut main = &serde_json::Value::Null;
         let mut extra = Vec::new();
         for entry in tops {
-            let Some(name) = entry["filename"].as_str().filter(|s| !s.is_empty()) else { continue };
+            let Some(name) = top_sheet_file(entry) else { continue };
             let file = dir.join(name);
             if file == root_sch {
                 main = entry;
@@ -387,7 +396,14 @@ impl HierarchyTree {
     }
 
     pub fn find_by_file(&self, file: &Path) -> Vec<&SheetNode> {
-        self.nodes.iter().filter(|n| n.file == file).collect()
+        // Batch callers iterate unique_files by spelling. Keep those groups
+        // disjoint, falling back to disk identity only for a new spelling.
+        let exact: Vec<_> = self.nodes.iter().filter(|n| n.file == file).collect();
+        if !exact.is_empty() {
+            return exact;
+        }
+        let Ok(target) = file.canonicalize() else { return exact };
+        self.nodes.iter().filter(|n| n.canonical_file == target).collect()
     }
 
     /// Update live in-memory symbol and wire counts for every sheet instance referencing `file`.
@@ -618,6 +634,25 @@ pub struct HierarchyNavState {
     pub filter: String,
     /// Files of sheets drawn here, which are made when the schematic is saved.
     pub new_files: Vec<PathBuf>,
+    /// The trees of other schematics that are open here, as they were left.
+    pub aside: Vec<Aside>,
+}
+/// The tree of a schematic that is not on screen, and where one was in it.
+#[derive(Debug, Clone)]
+pub struct Aside {
+    pub tree: HierarchyTree,
+    active_path: String,
+    back_stack: Vec<String>,
+    forward_stack: Vec<String>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Followed {
+    /// The file is in the tree that was shown.
+    Here,
+    /// The tree that has the file is shown again. Its sheets may have changed since.
+    Back,
+    /// No tree has it, so none is shown.
+    Nowhere,
 }
 
 impl Default for HierarchyNavState {
@@ -630,18 +665,70 @@ impl Default for HierarchyNavState {
             sidebar_open: true,
             filter: String::new(),
             new_files: Vec::new(),
+            aside: Vec::new(),
         }
     }
 }
 
 impl HierarchyNavState {
     pub fn load_root(&mut self, root_sch: &Path) -> Result<(), String> {
-        let tree = HierarchyTree::from_root(root_sch)?;
-        self.tree = Some(tree);
-        self.active_path = "/".to_string();
-        self.back_stack.clear();
-        self.forward_stack.clear();
+        self.show_tree(HierarchyTree::from_root(root_sch)?);
         Ok(())
+    }
+    /// Shows the first sheet of `tree`. The tree of another schematic is kept aside.
+    pub fn show_tree(&mut self, tree: HierarchyTree) {
+        self.put_aside();
+        self.aside.retain(|a| a.tree.root_file != tree.root_file);
+        self.tree = Some(tree);
+    }
+    fn put_aside(&mut self) {
+        let (back_stack, forward_stack) = (std::mem::take(&mut self.back_stack), std::mem::take(&mut self.forward_stack));
+        let active_path = std::mem::replace(&mut self.active_path, "/".to_string());
+        if let Some(tree) = self.tree.take() {
+            self.aside.push(Aside { tree, active_path, back_stack, forward_stack });
+        }
+    }
+    fn take_back(&mut self, i: usize) {
+        let next = self.aside.remove(i);
+        self.put_aside();
+        (self.tree, self.active_path) = (Some(next.tree), next.active_path);
+        (self.back_stack, self.forward_stack) = (next.back_stack, next.forward_stack);
+    }
+    /// The tree of the schematic whose first sheet is `root`, at the sheet where one was in it.
+    pub fn show_project(&mut self, root: &Path) -> Followed {
+        let real = root.canonicalize().ok();
+        let is = |t: &HierarchyTree| t.root_file == root || real.is_some() && t.root_file.canonicalize().ok() == real;
+        if self.tree.as_ref().is_some_and(is) {
+            return Followed::Here;
+        }
+        if let Some(i) = self.aside.iter().rposition(|a| is(&a.tree)) {
+            self.take_back(i);
+            return Followed::Back;
+        }
+        self.put_aside();
+        Followed::Nowhere
+    }
+    /// The tree goes with the schematic on screen: that of `file`, by preference one that has it at
+    /// `instance`, as two schematics can share a sheet.
+    pub fn follow(&mut self, file: &Path, instance: Option<&str>) -> Followed {
+        let has = |tree: &HierarchyTree, at: Option<&str>| tree.find_by_file(file).iter().any(|n| at.is_none_or(|i| n.instance_path == i));
+        for at in [instance, None] {
+            if self.tree.as_ref().is_some_and(|t| has(t, at)) {
+                self.sync_open_file(file);
+                return Followed::Here;
+            }
+            if let Some(i) = self.aside.iter().rposition(|a| has(&a.tree, at)) {
+                self.take_back(i);
+                self.sync_open_file(file);
+                return Followed::Back;
+            }
+        }
+        self.put_aside();
+        Followed::Nowhere
+    }
+    /// The tree on screen and the others.
+    pub fn trees(&self) -> impl Iterator<Item = &HierarchyTree> {
+        self.tree.iter().chain(self.aside.iter().map(|a| &a.tree))
     }
 
     /// Sync active path when the user opens a `.kicad_sch` file directly (e.g. from project tree).
@@ -651,7 +738,7 @@ impl HierarchyNavState {
         };
         if tree
             .find_by_path(&self.active_path)
-            .is_some_and(|n| n.file == file)
+            .is_some_and(|n| n.file == file || file.canonicalize().is_ok_and(|f| f == n.canonical_file))
         {
             return;
         }
@@ -1147,6 +1234,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_sheet_without_a_file_is_followed_when_it_can_be_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sheet = |id: &str, file: &str| format!(r#"(kicad_sch (uuid "{id}") (sheet (uuid "s{id}") (property "Sheetname" "S") (property "Sheetfile" "{file}")))"#);
+        let root = tmp.path().join("root.kicad_sch");
+        std::fs::write(&root, sheet("r", "mid.kicad_sch")).unwrap();
+        let (mid, leaf) = (tmp.path().join("mid.kicad_sch"), tmp.path().join("leaf.kicad_sch"));
+        let live = sheet("m", "leaf.kicad_sch");
+        let tree = HierarchyTree::read(&root, &mut |f| if f == mid { Ok(crate::editors::sexpr::parse(&live).unwrap()) } else { parse_sch_file(f) }).unwrap();
+        let files = |t: &HierarchyTree| t.nodes.iter().map(|n| (n.file.clone(), n.missing)).collect::<Vec<_>>();
+        assert_eq!(files(&tree), [(root.clone(), false), (mid.clone(), true), (leaf, true)]);
+        // Nothing but the file to go by.
+        assert_eq!(files(&HierarchyTree::from_root(&root).unwrap()), [(root, false), (mid, true)]);
+    }
+    #[test]
+    fn a_sheet_written_with_backslashes_is_found() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("sub/child.kicad_sch"), r#"(kicad_sch (uuid "c") (symbol (uuid "r1")))"#).unwrap();
+        let root = dir.path().join("top.kicad_sch");
+        std::fs::write(&root, r#"(kicad_sch (uuid "t") (sheet (at 0 0) (uuid "s") (property "SheetName" "One") (property "SheetFile" " sub\\child.kicad_sch ")))"#).unwrap();
+        let tree = HierarchyTree::from_root(&root).unwrap();
+        let node = &tree.nodes[1];
+        assert_eq!((node.name.as_str(), node.missing, node.symbol_count, node.variable_file.as_str()), ("One", false, 1, "sub/child.kicad_sch"));
+    }
+
+    #[test]
     fn distinct_top_sheets_keep_their_own_paths_and_pages() {
         let dir = tempfile::tempdir().unwrap();
         let first = dir.path().join("first");
@@ -1156,7 +1269,7 @@ mod tests {
         std::fs::create_dir(dir.path().join("sub")).unwrap();
         let tops = [
             serde_json::json!({"filename":"sub/../first", "uuid":"a", "name":"One"}),
-            serde_json::json!({"filename":"second", "uuid":"b", "name":"Two"}),
+            serde_json::json!({"filename":"sub\\..\\second", "uuid":"b", "name":"Two"}),
         ];
         let screen = sexpr::parse("(kicad_sch (uuid screen) (sheet_instances (path \"/\" (page 1))))").unwrap();
         for (project, expected) in [
@@ -1175,7 +1288,7 @@ mod tests {
         assert_eq!(one.nodes[0].variable_file, "first");
         let project = serde_json::json!({"schematic":{"top_level_sheets":tops}});
         let tree = HierarchyTree::read_tops(&first, Rc::new(screen.clone()), Some(&project), &mut |f| {
-            assert_eq!(f, second);
+            assert_eq!(f.canonicalize().unwrap(), second.canonicalize().unwrap());
             Ok(screen.clone())
         }).unwrap();
         assert_eq!(tree.count(), 2);
@@ -1273,6 +1386,55 @@ mod tests {
         alias_tree.update_counts(&dir.join("sub/../channel.kicad_sch"), 5, 2);
         assert_eq!((alias_tree.nodes[1].symbol_count, alias_tree.nodes[1].wire_count), (5, 2));
         assert_eq!((alias_tree.nodes[2].symbol_count, alias_tree.nodes[2].wire_count), (5, 2));
+
+        // The editor opens a normalized path even when the hierarchy
+        // entered a specific instance via a different spelling.
+        let direct = dir.join("channel.kicad_sch");
+        let other = dir.join("sub/../sub/../channel.kicad_sch");
+        assert_eq!(alias_tree.find_by_file(&direct).len(), 1);
+        assert_eq!(alias_tree.find_by_file(&other).len(), 2);
+        let mut copies = HierarchyNavState::default();
+        copies.tree = Some(alias_tree);
+        copies.enter_sheet("/a2").unwrap();
+        copies.sync_open_file(&direct);
+        assert_eq!(copies.active_path, "/a2");
+        copies.sync_open_file(&other);
+        assert_eq!(copies.active_path, "/a2");
+        copies.sync_open_file(&alias_root);
+        assert_eq!(copies.active_path, "/");
+        copies.sync_open_file(&other);
+        assert_eq!(copies.active_path, "/a1");
+
+        // Another schematic beside it: each has its own tree, and comes back where it was left.
+        let own_root = nav.tree.as_ref().unwrap().root_file.clone();
+        let mut two = nav.clone();
+        two.enter_sheet("/ch1-uuid").unwrap();
+        two.load_root(&alias_root).unwrap();
+        assert_eq!((two.tree.as_ref().unwrap().root_file.clone(), two.active_path.as_str(), two.can_go_back()), (alias_root.clone(), "/", false));
+        assert_eq!(two.trees().count(), 2);
+        // The sheet they share is that of the tree on screen, unless the other's copy is asked for.
+        assert_eq!(two.follow(&direct, None), Followed::Here);
+        assert_eq!(two.follow(&direct, Some("/ch1-uuid")), Followed::Back);
+        assert_eq!((two.tree.as_ref().unwrap().root_file.clone(), two.active_path.as_str(), two.can_go_back()), (own_root.clone(), "/ch1-uuid", true));
+        assert_eq!(two.follow(&alias_root, None), Followed::Back);
+        assert_eq!(two.tree.as_ref().unwrap().root_file, alias_root);
+        assert_eq!(two.follow(&own_root, Some("/")), Followed::Back);
+        assert_eq!(two.active_path, "/");
+        // Choosing a project keeps the sheet one is at, also when it is the one shown already.
+        two.enter_sheet("/ch1-uuid").unwrap();
+        assert_eq!((two.show_project(&own_root), two.active_path.as_str()), (Followed::Here, "/ch1-uuid"));
+        assert_eq!((two.show_project(&dir.join("sub/../alias.kicad_sch")), two.active_path.as_str()), (Followed::Back, "/"));
+        assert_eq!((two.show_project(&own_root), two.active_path.as_str()), (Followed::Back, "/ch1-uuid"));
+        // A sheet inside of the one shown is not its project.
+        assert_eq!(two.show_project(&direct), Followed::Nowhere);
+        assert_eq!(two.follow(&own_root, Some("/")), Followed::Back);
+        // One that no tree has shows none, rather than that of another.
+        assert_eq!(two.follow(&dir.join("other.kicad_sch"), None), Followed::Nowhere);
+        assert!(two.tree.is_none() && two.trees().count() == 2 && two.active_instance().is_none());
+        assert_eq!(two.follow(&own_root, None), Followed::Back);
+        // The same schematic read again does not become a second one.
+        two.load_root(&own_root).unwrap();
+        assert_eq!(two.trees().count(), 2);
 
         let ch1_file = nav.enter_sheet("/ch1-uuid").unwrap();
         assert_eq!(ch1_file, dir.join("channel.kicad_sch"));
@@ -1430,5 +1592,10 @@ fn separate_project_roots_share_a_child() {
     assert_eq!(nav.active_node().unwrap().page, "3");
     assert!(!nav.can_leave());
     nav.go_back().unwrap();
+    assert_eq!(nav.active_path, path);
+    // The board is that of the first root, also for the other's copy of the shared sheet.
+    let root = nav.tree.as_ref().unwrap().root_file.clone();
+    assert_eq!((nav.show_project(&root), nav.active_path.as_str()), (Followed::Here, path.as_str()));
+    nav.sync_open_file(&root.with_file_name("shared1.kicad_sch"));
     assert_eq!(nav.active_path, path);
 }

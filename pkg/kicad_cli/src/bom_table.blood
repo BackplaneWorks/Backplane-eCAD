@@ -154,7 +154,7 @@ fn Item.unnumbered(i: Item) -> bool { i.number == "?" }
 
 /// Reads a schematic with all its sheets.
 pub fn open(path: str, project: str, defined: [(str, str)], home: Option<eeschema.erc.LibraryHome>, world: kicad_doc.text_math.World = kicad_doc.text_math.World {}) -> Table needs { std.sys.Fs } fails { Unsupported } {
-    let stem = path[0..path.len() - 10].clone()
+    let stem = eeschema.erc.sheet_stem(path)
     let base = if (try stem.rfind("/")).ok() is .Some(k) { stem[k + 1..stem.len()].clone() } else { stem.clone() }
     let settings = eeschema.erc.Settings.parse(project) catch { _ => eeschema.erc.Settings.new() }
     settings.world = world.clone()
@@ -164,7 +164,7 @@ pub fn open(path: str, project: str, defined: [(str, str)], home: Option<eeschem
     if tops == 1 && settings.top_level_sheets[0].uuid == "00000000-0000-0000-0000-000000000000" { settings.top_level_sheets[0].uuid = "" }
     let secret: Set<str> = Set.new()
     let unplaced: Set<str> = Set.new()
-    for s in screens { read_marks(std.sys.Fs.read_text(s.file) ?? "", mut secret, mut unplaced) }
+    for s in screens { read_marks(eeschema.erc.as_read(std.sys.Fs.read_text(s.file) ?? ""), mut secret, mut unplaced) }
     let (model, asker) = eeschema.erc.Model.build_asked(move screens, settings, base)
     // Several units of one name: the one drawn first answers.
     if !model.asks_units.is_empty() {
@@ -951,7 +951,7 @@ fn read_request(args: [str], ending: str) -> Option<Request> needs { std.sys.Std
         }
         if flag { continue }
         if !has {
-            if i >= args.len() || args[i].len() > 1 && args[i].starts_with("-") { return .None }
+            if i >= args.len() || kicad_cli.usage.is_named(args[i]) { return .None }
             value = args[i].clone()
             i += 1
         }
@@ -977,13 +977,15 @@ fn read_request(args: [str], ending: str) -> Option<Request> needs { std.sys.Std
             "--string-delimiter" => r.text.quote = value,
             "--ref-delimiter" => r.text.reference = value,
             "--ref-range-delimiter" => r.text.range = value,
+            // KiCad 17.4 ends with an exception here; this does what its help says.
+            "--sort-asc" if value == "true" || value == "false" => r.table.ascending = value == "true",
             // Only jobsets say these.
             "--sort-descending" => r.table.ascending = value != "true",
             "--no-group-symbols" => r.table.group = value != "true",
             _ => return .None
         }
     }
-    if r.input.is_empty() || !r.input.ends_with(ending) || r.out.replace(VARIANT, "").contains(r"${") { return .None }
+    if r.input.is_empty() || !r.input.ends_with(ending) && !(ending == ".kicad_sch" && r.input.ends_with(".sch")) { return .None }
     .Some(move r)
 }
 
@@ -1028,7 +1030,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, st
         for w in why { std.sys.Stdio.eprintln(w) }
         return 3
     }
-    let project = std.sys.Fs.read_text("${path[0..path.len() - 10]}.kicad_pro") ?? ""
+    let project = std.sys.Fs.read_text("${eeschema.erc.sheet_stem(path)}.kicad_pro") ?? ""
     let texts: Vec<str> = []
     try {
         let t = open(path, project, r.defined, .Some(kicad_cli.erc.packaged_home()), kicad_cli.drc.world_here())?
@@ -1064,10 +1066,10 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, st
             texts.push(text)
         }
     } catch { Unsupported { what } => {
-        if std.sys.Env.var("BLOOD_KICAD_BRIDGE") is .None { std.sys.Stdio.eprintln("not written natively: $what") }
+        if !kicad_cli.plot.bridge_enabled() { std.sys.Stdio.eprintln("not written natively: $what") }
         return kicad_cli.plot.BRIDGE
     } }
-    publish_all(r.out, "${kicad_plot.base_name(path[0..path.len() - 10])}.csv", names, texts)
+    publish_all(r.out, "${kicad_plot.base_name(eeschema.erc.sheet_stem(path))}.csv", names, texts)
 }
 
 /// Writes each variant's table to its own file.

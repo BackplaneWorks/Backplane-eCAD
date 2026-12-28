@@ -38,9 +38,9 @@ const WHAT: [str; 19] = [
 fn folder_of(maker: u64, which: u64) -> str { match maker { 1 => STUDIO[which].clone(), 2 => MAKER[which].clone(), 3 => SOLIDWORKS[which].clone(), _ => DESIGNER[which].clone() } }
 
 /// The records of one folder. A folder that must be there and is not is only told of.
-fn Board.open(mut b: Board, file: Compound, maker: u64, which: u64, needed: bool) -> Option<Reader> {
+fn Board.open(mut b: Board, file: Compound, maker: u64, which: u64, needed: bool) -> Option<Reader> fails { Broken } {
     let name = "${folder_of(maker, which)}\\Data"
-    if file.stream(name) is .Some(d) { return .Some(Reader { d }) }
+    if file.stream_strict(name)? is .Some(d) { return .Some(Reader { d }) }
     if needed { b.tell(2, "File not found: '$name' for directory '${WHAT[which]}'.") }
     .None
 }
@@ -56,23 +56,23 @@ pub fn read_altium(file: Compound, maker: u64, mut pens: Pens, map: Vec<(str, st
         fail broken("This file does not appear to be in a valid PCB Binary Version 6.0 format. In Altium Designer, make sure to save as \"PCB Binary Files (*.PcbDoc)\".")
     }
     if !file.has("FileHeader") { b.tell(2, "File not found: 'FileHeader' for directory 'FILE_HEADER'.") }
-    if b.open(file, maker, 1, true) is .Some(r) { let whole = read_board(mut r)?; r.whole("Board6")?; b.set_layers(whole)? }
-    if maker == 0 && file.stream("ExtendedPrimitiveInformation\\Data") is .Some(d) {
+    if b.open(file, maker, 1, true)? is .Some(r) { let whole = read_board(mut r)?; r.whole("Board6")?; b.set_layers(whole)? }
+    if maker == 0 && file.stream_strict("ExtendedPrimitiveInformation\\Data")? is .Some(d) {
         let r = Reader { d }
         b.add_openings(mut r)?
         r.whole("ExtendedPrimitiveInformation")?
     }
-    if b.open(file, maker, 4, true) is .Some(r) { while r.left() >= 4 { b.add_component(read_component(mut r)?) }; r.whole("Components6")? }
-    if b.open(file, maker, 8, false) is .Some(r) { if r.left() > 0 { b.add_models(mut r, file, folder_of(maker, 8))?; r.whole("Models")? } }
-    if b.open(file, maker, 5, true) is .Some(r) {
+    if b.open(file, maker, 4, true)? is .Some(r) { while r.left() >= 4 { b.add_component(read_component(mut r)?) }; r.whole("Components6")? }
+    if b.open(file, maker, 8, false)? is .Some(r) { if r.left() > 0 { b.add_models(mut r, file, folder_of(maker, 8))?; r.whole("Models")? } }
+    if b.open(file, maker, 5, true)? is .Some(r) {
         let at: Map<str, u64> = Map.new()
         for i in 0..b.models.len() { at.insert(b.models[i].id.clone(), i) }
         while r.left() >= 4 { b.add_body(read_body(mut r)?, at)? }
         r.whole("ComponentsBodies6")?
     }
-    if b.open(file, maker, 9, true) is .Some(r) { b.name_nets(mut r)?; r.whole("Nets6")? }
+    if b.open(file, maker, 9, true)? is .Some(r) { b.name_nets(mut r)?; r.whole("Nets6")? }
     let classes: Vec<Class> = []
-    if b.open(file, maker, 3, true) is .Some(r) {
+    if b.open(file, maker, 3, true)? is .Some(r) {
         let seen: Set<str> = Set.new()
         while r.left() >= 4 {
             let c = read_class(mut r)?
@@ -83,22 +83,23 @@ pub fn read_altium(file: Compound, maker: u64, mut pens: Pens, map: Vec<(str, st
         }
         r.whole("Classes6")?
     }
-    if b.open(file, maker, 13, true) is .Some(r) { b.read_rules(mut r, classes)?; r.whole("Rules6")? }
-    if b.open(file, maker, 6, true) is .Some(r) { while r.left() >= 4 { b.add_dimension(read_dimension(mut r)?)? }; r.whole("Dimensions6")? }
-    if b.open(file, maker, 11, true) is .Some(r) { while r.left() >= 4 { b.add_polygon(read_polygon(mut r)?)? }; r.whole("Polygons6")? }
-    if b.open(file, maker, 0, true) is .Some(r) { let i: u64 = 0; while r.left() >= 4 { b.add_arc(read_arc(mut r)?, i)?; i += 1 }; r.whole("Arcs6")? }
-    if b.open(file, maker, 10, true) is .Some(r) { while r.left() >= 4 { b.add_pad(read_pad(mut r)?)? }; r.whole("Pads6")? }
-    if b.open(file, maker, 17, true) is .Some(r) { while r.left() >= 4 { b.take_via(read_via(mut r)?)? }; r.whole("Vias6")? }
-    if b.open(file, maker, 16, true) is .Some(r) { let i: u64 = 0; while r.left() >= 4 { b.add_track(read_track(mut r)?, i)?; i += 1 }; r.whole("Tracks6")? }
-    if maker == 0 && file.stream("SmartUnions\\Data") is .Some(d) { let r = Reader { d }; b.read_tunings(mut r)? }
-    if maker == 0 && file.stream("UnionNames\\Data") is .Some(d) { let r = Reader { d }; b.name_tunings(mut r)? }
+    if b.open(file, maker, 13, true)? is .Some(r) { b.read_rules(mut r, classes)?; r.whole("Rules6")? }
+    else { b.apply_altium_classes(classes); if b.pro.classes.is_empty() && b.pro.patterns.is_empty() { b.pro.keep_default_priority = true } }
+    if b.open(file, maker, 6, true)? is .Some(r) { while r.left() >= 4 { b.add_dimension(read_dimension(mut r)?)? }; r.whole("Dimensions6")? }
+    if b.open(file, maker, 11, true)? is .Some(r) { while r.left() >= 4 { b.add_polygon(read_polygon(mut r)?)? }; r.whole("Polygons6")? }
+    if b.open(file, maker, 0, true)? is .Some(r) { let i: u64 = 0; while r.left() >= 4 { b.add_arc(read_arc(mut r)?, i)?; i += 1 }; r.whole("Arcs6")? }
+    if b.open(file, maker, 10, true)? is .Some(r) { while r.left() >= 4 { b.add_pad(read_pad(mut r)?)? }; r.whole("Pads6")? }
+    if b.open(file, maker, 17, true)? is .Some(r) { while r.left() >= 4 { b.take_via(read_via(mut r)?)? }; r.whole("Vias6")? }
+    if b.open(file, maker, 16, true)? is .Some(r) { let i: u64 = 0; while r.left() >= 4 { b.add_track(read_track(mut r)?, i)?; i += 1 }; r.whole("Tracks6")? }
+    if maker == 0 && file.stream_strict("SmartUnions\\Data")? is .Some(d) { let r = Reader { d }; b.read_tunings(mut r)? }
+    if maker == 0 && file.stream_strict("UnionNames\\Data")? is .Some(d) { let r = Reader { d }; b.name_tunings(mut r)? }
     let words: Map<u64, str> = Map.new()
-    if b.open(file, maker, 18, false) is .Some(r) { words = r.words(); r.whole("WideStrings6")? }
-    if b.open(file, maker, 15, true) is .Some(r) { while r.left() >= 4 { b.add_text(mut pens, read_text(mut r, words)?)? }; r.whole("Texts6")? }
-    if b.open(file, maker, 7, true) is .Some(r) { while r.left() >= 4 { b.add_block(read_fill(mut r)?)? }; r.whole("Fills6")? }
-    if b.open(file, maker, 2, false) is .Some(r) { while r.left() >= 4 { let _ = read_area(mut r, false)? }; r.whole("BoardRegions")? }
-    if b.open(file, maker, 14, true) is .Some(r) { let i: u64 = 0; while r.left() >= 4 { b.add_region(read_area(mut r, true)?, i)?; i += 1 }; r.whole("ShapeBasedRegions6")? }
-    if b.open(file, maker, 12, true) is .Some(r) { while r.left() >= 4 { b.add_fill(read_area(mut r, false)?)? }; r.whole("Regions6")? }
+    if b.open(file, maker, 18, false)? is .Some(r) { words = r.words(); r.whole("WideStrings6")? }
+    if b.open(file, maker, 15, true)? is .Some(r) { while r.left() >= 4 { b.add_text(mut pens, read_text(mut r, words)?)? }; r.whole("Texts6")? }
+    if b.open(file, maker, 7, true)? is .Some(r) { while r.left() >= 4 { b.add_block(read_fill(mut r)?)? }; r.whole("Fills6")? }
+    if b.open(file, maker, 2, false)? is .Some(r) { while r.left() >= 4 { let _ = read_area(mut r, false)? }; r.whole("BoardRegions")? }
+    if b.open(file, maker, 14, true)? is .Some(r) { let i: u64 = 0; while r.left() >= 4 { b.add_region(read_area(mut r, true)?, i)?; i += 1 }; r.whole("ShapeBasedRegions6")? }
+    if b.open(file, maker, 12, true)? is .Some(r) { while r.left() >= 4 { b.add_fill(read_area(mut r, false)?)? }; r.whole("Regions6")? }
     b.finish()?
     let met: Set<str> = Set.new()
     for l in b.layer_names { met.insert(l.0.clone()) }

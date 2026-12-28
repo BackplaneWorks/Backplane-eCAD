@@ -146,7 +146,7 @@ fn old_way(owner: &Sexpr) -> bool {
 }
 /// Whether this field says which file a sheet shows. Files of KiCad 6 write it as two words.
 fn links(owner: &Sexpr, name: &str) -> bool {
-    owner.key() == "sheet" && matches!(name, "Sheetfile" | "Sheet file")
+    owner.key() == "sheet" && sexpr::is_sheet_file(name)
 }
 /// Once a person has put a field somewhere, KiCad arranges none of that item by itself.
 fn by_hand(owner: &mut Sexpr) {

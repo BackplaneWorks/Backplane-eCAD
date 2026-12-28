@@ -7,9 +7,13 @@ fn is_oval_form(form: str) -> bool { form == "ellipse" || form == "ellipse_arc" 
 fn BoardPlot.oval_of(b: BoardPlot, i: u64, part: u64) -> Oval {
     let open = b.d.name(i).ends_with("_arc")
     let angle = b.d.real(b.d.kid(i, "rotation_angle"), 0)
-    if part < b.parts.len() { angle -= b.parts[part].angle }
+    let s = 1.0
+    if part < b.parts.len() {
+        angle -= b.parts[part].angle
+        s = b.parts[part].scale
+    }
     Oval {
-        center: b.placed(part, b.d.spot(i, "center")), major: b.d.length(i, "major_radius"), minor: b.d.length(i, "minor_radius"), turn: angle
+        center: b.placed(part, b.d.spot(i, "center")), major: scaled(b.d.length(i, "major_radius"), s), minor: scaled(b.d.length(i, "minor_radius"), s), turn: angle
         from: b.d.real(b.d.kid(i, "start_angle"), 0), to: b.d.real(b.d.kid(i, "end_angle"), 0), open
     }
 }

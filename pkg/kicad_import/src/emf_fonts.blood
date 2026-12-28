@@ -1,0 +1,95 @@
+namespace kicad_import
+
+// The fonts KiCad brings along for the texts in enhanced metafiles, and which of them stands for a font by name.
+
+/// In the order in which fontconfig finds them.
+const EMF_FONTS: [str; 10] = [
+    "SourceSansPro-Regular.ttf", "SourceSansPro-Semibold.ttf", "SourceSans3-Regular.otf", "SourceSans3-Semibold.otf", "Carlito-Regular.ttf"
+    "Carlito-Bold.ttf", "NimbusSans-Regular.t1", "NimbusSans-Bold.t1", "NimbusSans-Italic.t1", "NimbusSans-BoldItalic.t1"
+]
+const EMF_WEIGHTS: [i64; 10] = [80, 180, 80, 180, 80, 200, 80, 200, 80, 200]
+const EMF_FAMILIES: [str; 10] = ["sourcesanspro", "sourcesanspro", "sourcesans3", "sourcesans3", "carlito", "carlito", "nimbussans", "nimbussans", "nimbussans", "nimbussans"]
+/// Among fonts that are as good, newer versions and kinds come first.
+const EMF_RANKS: [i64; 10] = [1, 1, 0, 0, 2, 2, 3, 3, 3, 3]
+
+/// The fonts there are, where each of the list is among them, and the characters their letters stand for once asked for.
+/// `strange` counts the records in all drawings that KiCad says it does not know.
+struct EmfFonts { files: Vec<kicad_plot.FreeFont>, places: Vec<Option<u64>>, firsts: Map<u64, Vec<u64>>, strange: u64 }
+
+fn EmfFonts.new() -> EmfFonts { EmfFonts { files: [], places: [], firsts: Map.new(), strange: 0 } }
+
+/// Reads the fonts, for the first picture that has another in it.
+fn EmfFonts.fetch(mut f: EmfFonts, d: [u8], places: kicad_plot.FontPlaces) needs { std.sys.Fs } {
+    if !f.places.is_empty() || wmf_inner(d).is_empty() { return }
+    for name in EMF_FONTS {
+        let at: Option<u64> = .None
+        for folder in places.kicad {
+            let file = std.sys.Fs.read("$folder/libwmf/fonts/$name") catch { _ => continue }
+            if (try kicad_plot.FreeFont.read(move file)).ok() is .Some(font) {
+                at = .Some(f.files.len())
+                f.files.push(move font)
+            }
+            break
+        }
+        f.places.push(at)
+    }
+}
+
+/// How bold a font is on fontconfig's scale, from the one that OpenType uses.
+fn emf_weight(v: i64) -> i64 {
+    let v = v.to_f64()
+    let steps: [(f64, f64); 11] = [(100.0, 0.0), (200.0, 40.0), (300.0, 50.0), (350.0, 55.0), (380.0, 75.0), (400.0, 80.0), (500.0, 100.0), (600.0, 180.0), (700.0, 200.0), (800.0, 205.0), (900.0, 210.0)]
+    if v <= 100.0 { return 0 }
+    for i in 1..11 {
+        let (a, b) = (steps[i - 1], steps[i])
+        if v <= b.0 { return std.f64.floor(a.1 + (v - a.0) * (b.1 - a.1) / (b.0 - a.0) + 0.5).to_i64() }
+    }
+    if v >= 1000.0 { 215 } else { std.f64.floor(210.0 + (v - 900.0) * 5.0 / 100.0 + 0.5).to_i64() }
+}
+
+/// The font for a list of families: one that is there, else one that is known to be alike, else any.
+fn emf_font(families: [str], weight: i64, slant: bool) -> u64 {
+    let names: Vec<str> = []
+    for s in families {
+        let b = std.bytes.Bytes.new()
+        for i in 0..s.len() {
+            let c = s.byte(i)
+            if c != ' ' { b.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+        }
+        names.push(b.into_str_lossy())
+    }
+    let fits: Vec<bool> = Vec.filled(10, false)
+    let found = false
+    for s in names {
+        if found { break }
+        for i in 0..10 { if s == EMF_FAMILIES[i] || i is 1 | 3 && s == "${EMF_FAMILIES[i]}semibold" { fits[i] = true; found = true } }
+    }
+    for s in names {
+        if found { break }
+        let like = if s == "calibri" { "carlito" } else if s == "arial" { "nimbussans" } else if s == "sans-serif" { "sourcesans3" } else { "" }
+        for i in 0..10 { if like == EMF_FAMILIES[i] { fits[i] = true; found = true } }
+    }
+    let (best, least): (u64, i64) = (0, 0x7fffffffffff)
+    for i in 0..10 {
+        if found && !fits[i] { continue }
+        let far = size_of((if slant { 100i64 } else { 0 }) - (if i >= 8 { 100i64 } else { 0 })) * 1000000 + size_of(weight - EMF_WEIGHTS[i]) * 100 + EMF_RANKS[i]
+        if far < least { best = i; least = far }
+    }
+    best
+}
+
+/// The first character of each letter in the font for a family.
+fn EmfFonts.known(mut f: EmfFonts, family: str, weight: u64, slant: bool) -> Vec<u64> fails { EmfEnd } {
+    let own = whole_of(weight.to_i64())
+    let i = emf_font([family.clone()], emf_weight(if own == 0 { 400 } else { own }), slant)
+    if f.firsts.lookup(i) is .Some(v) { return v.clone() }
+    let v = f.files[f.at(i)?].first_chars()
+    f.firsts.insert(i, v.clone())
+    v
+}
+
+/// Where the font `i` of the list is.
+fn EmfFonts.at(f: EmfFonts, i: u64) -> u64 fails { EmfEnd } {
+    if i >= f.places.len() { fail .Beyond }
+    f.places[i] ?? fail .Beyond
+}

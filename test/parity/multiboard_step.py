@@ -18,6 +18,8 @@ from multiboard_diff import DEMO, ENV, ORACLE, ROOT
 from step_assembly import measure
 
 BRIDGE = 127
+# With this one set a command never asks KiCad, and what is left to it could not be told from an error.
+LEFT_SHOWS = {k: v for k, v in ENV.items() if k != "BLOOD_KICAD_NO_BRIDGE"}
 
 
 def mate(standoff=10, offset="0 0", flip="no", rotate=0):
@@ -30,8 +32,14 @@ def board(name, at, turn="0 0 0", fixed="yes"):
 
 GONE = ("mate", "MATE_MEZZ_J1", None)
 ASSEMBLIES = {
+    # The demo exports a 1.51 mm substrate after excluding copper and masks.
+    "vertical-edge": [board("power_io_board", "85 -55 0")], "horizontal-edge": [board("power_io_board", "85 -8 1.51")],
+    "corner": [board("power_io_board", "85 -55 1.51")], "corner-gap": [board("power_io_board", "85.001 -55 1.51")],
     "demo": [], "high": [mate(20)], "higher": [mate(40)], "close": [mate(9)], "pins": [mate(12)], "shifted": [mate(10, "1.27 0")], "turned": [mate(10, rotate=90)],
     "flipped": [mate(10, flip="yes")], "overlap": [board("power_io_board", "40 -8 0")], "abut": [board("power_io_board", "85 -8 0")], "gap": [board("power_io_board", "85.2 -8 0")],
+    # A micron apart or in each other, and side by side after a turn.
+    "hair": [board("power_io_board", "85.001 -8 0")], "hair-in": [board("power_io_board", "84.999 -8 0")], "gap-near": [board("power_io_board", "85.05 -8 0")],
+    "abut-turned": [board("power_io_board", "85 -50 0", "0 0 90")], "abut-below": [board("power_io_board", "10 -55 0")], "hair-turned": [board("power_io_board", "85.001 -50 0", "0 0 90")],
     "above": [board("power_io_board", "20 -8 30")], "tilted": [board("power_io_board", "96 -8 0", "10 20 30")], "tilted-in": [board("power_io_board", "60 -8 -5", "10 20 30")],
     "loose": [GONE], "loose-in": [GONE, board("sensor_mezzanine", "36 -5 1", fixed="no")], "loose-far": [GONE, board("sensor_mezzanine", "36 -5 60", fixed="no")],
     "all-apart": [mate(40), board("power_io_board", "120 -8 0", "0 0 90")], "base-turned": [mate(20), board("motherboard", "5 6 7", "0 0 45"), board("power_io_board", "300 0 0")],
@@ -53,7 +61,9 @@ def make(project, root):
 
 
 def run(cli, folder, args, out=None):
-    r = subprocess.run([cli, "multiboard", "export-step", *args, *(["-o", out] if out else []), "system.kicad_mbasm"], cwd=folder, capture_output=True, text=True, env=ENV, timeout=100)
+    # KiCad names its temporary files after the clock only: runs started together can get the same name and each other's boards.
+    with tempfile.TemporaryDirectory(prefix="tmp-", dir=folder) as own:
+        r = subprocess.run([cli, "multiboard", "export-step", *args, *(["-o", out] if out else []), "system.kicad_mbasm"], cwd=folder, capture_output=True, text=True, env=dict(LEFT_SHOWS, TMPDIR=own), timeout=100)
     return settled(r.stdout), r.stderr, r.returncode
 
 
@@ -92,6 +102,20 @@ def compare(mine, reader, root, name):
     return name, wrong, left, theirs
 
 
+def empty_assembly(mine, root):
+    """A project before its first board still exports a named STEP product."""
+    (root / "system.kicad_mbasm").write_text('(kicad_mbasm (name "empty_system"))')
+    for cli, filename in [(ORACLE, "oracle.step"), (mine, "native.step")]:
+        _, err, code = run(cli, root, [], filename)
+        assert (err, code) == ("", 0), (cli, err, code)
+        # There are no solids for STEPControl_Reader to transfer in either file.
+        text = (root / filename).read_text()
+        assert re.findall(r"PRODUCT\('([^']*)'", text) == ["empty_system"]
+        assert re.search(r"SHAPE_REPRESENTATION\('',\(#\d+\),#\d+\)", text)
+        assert "NEXT_ASSEMBLY_USAGE_OCCURRENCE" not in text
+        assert text.rstrip().endswith("END-ISO-10303-21;")
+
+
 def missing_helper(mine, root):
     """A failed collision check must not publish a STEP file or report success."""
     env = dict(ENV, BACKPLANE_STEP2GLB=str(root / "absent-helper"), BLOOD_KICAD_NO_BRIDGE="1")
@@ -115,6 +139,7 @@ def main():
         reader = root / "verify"
         subprocess.run([os.getenv("CXX", "c++"), "-std=c++17", "-isystem", os.getenv("OCCT_INCLUDE", "/usr/include/opencascade"), HERE.parent / "step/verify.cpp", "-o", reader,
                         "-lTKDESTEP", "-lTKXSBase", "-lTKTopAlgo", "-lTKBRep", "-lTKG3d", "-lTKMath", "-lTKernel"], check=True)
+        empty_assembly(mine, root)
         make(project, root)
         bad = left = 0
         with cf.ThreadPoolExecutor(int(os.environ.get("P", 4))) as pool:
@@ -125,7 +150,7 @@ def main():
                 for w in wrong:
                     print("   ", w[:900])
     print(f"{len(names) - bad} of {len(names)} assemblies the same, {left} checks left to KiCad")
-    return bool(bad)
+    return bool(bad or left)
 
 
 if __name__ == "__main__":

@@ -61,9 +61,69 @@ priv fn sim_symbol_model(x: eeschema.sim.SymbolModel) -> std.bytes.Bytes {
     for v in x.pins { put_message(mut o, 16, sim_pin_map(v)) }
     for v in x.params { put_message(mut o, 17, sim_param(v)) }
     put_text(mut o, 18, x.netlist_line)
-    put_uint(mut o, 19, sim_enum(x.error_kind, ["ME_NONE", "ME_NO_MODEL", "ME_LIBRARY_NOT_FOUND", "ME_MODEL_NOT_IN_LIBRARY", "ME_PIN_MISMATCH", "ME_BAD_PARAMS", "ME_OTHER"]))
+    put_uint(mut o, 19, sim_error_kind(x.error_kind))
     put_text(mut o, 20, x.error)
     o
+}
+
+priv fn sim_error_kind(name: str) -> u64 {
+    sim_enum(name, ["ME_NONE", "ME_NO_MODEL", "ME_LIBRARY_NOT_FOUND", "ME_MODEL_NOT_IN_LIBRARY", "ME_PIN_MISMATCH", "ME_BAD_PARAMS", "ME_OTHER"])
+}
+
+priv fn sim_params(b: [u8]) -> Vec<eeschema.sim.ParamAsk> {
+    let out: Vec<eeschema.sim.ParamAsk> = []
+    for f in every(b, 3) {
+        let p = b[f.from..f.to]
+        out.push(eeschema.sim.ParamAsk { name: text(p, 1), value: text(p, 2) })
+    }
+    out
+}
+
+priv fn assign_simulation_model(mut s: Server, di: u64, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
+    let base = simulation_request(s, di, "GetSimulationSetup", body) catch {
+        Failed { why } => return refuse(INTERNAL, why)
+    }
+    let q = eeschema.sim.AssignRequest {
+        path: base.path.clone(), texts: base.texts.clone(), vars: base.vars.clone(), share: base.share.clone(),
+        references: sim_strings(body, 2), exclude_from_sim: sim_flag(body, 8), partial: uint(body, 9) != 0,
+    }
+    // The last model in wire order wins the protobuf oneof.
+    let model: u64 = 0
+    let at: u64 = 0
+    let ok = true
+    loop {
+        let f = step(body, mut at, mut ok)
+        if f.num == 0 { break }
+        if f.num >= 3 && f.num <= 6 { model = f.num }
+    }
+    let b = part(body, model)
+    match model {
+        3 => { q.builtin = .Some(eeschema.sim.BuiltinAsk { device: text(b, 1), type: text(b, 2), params: sim_params(b) }) }
+        4 => { q.library = .Some(eeschema.sim.LibraryAsk { library: text(b, 1), name: text(b, 2), params: sim_params(b) }) }
+        5 => { q.raw = .Some(eeschema.sim.RawAsk { primitive: text(b, 1), model: text(b, 2), library: text(b, 3) }) }
+        6 => { q.clear = uint(body, 6) != 0 }
+        _ => {}
+    }
+    for f in every(body, 7) {
+        let pin = body[f.from..f.to]
+        q.pins.push(eeschema.sim.PinAsk { pin_number: text(pin, 1), model_node: text(pin, 3) })
+    }
+    let result = eeschema.sim.assign(q)
+    if !result.refused.is_empty() { return refuse(BAD, result.refused) }
+    if sw_apply_sch_files(mut s, di, c, "AssignSimulationModel", result.files) is .Some(err) { return err }
+    let out = std.bytes.Bytes.new()
+    for r in result.results {
+        let row = std.bytes.Bytes.new()
+        put_text(mut row, 1, r.reference)
+        put_bool(mut row, 2, r.changed)
+        if r.model is .Some(m) { put_message(mut row, 3, sim_symbol_model(m)) }
+        put_uint(mut row, 4, sim_error_kind(r.error_kind))
+        put_text(mut row, 5, r.error)
+        put_message(mut out, 1, row)
+    }
+    put_uint(mut out, 2, result.changed)
+    put_uint(mut out, 3, result.failed)
+    good("kiapi.backplane.sim.AssignSimulationModelResponse", move out)
 }
 
 priv fn sim_get_simulation_models_response(x: eeschema.sim.ModelsReply) -> std.bytes.Bytes {
@@ -277,7 +337,7 @@ priv fn simulation_request(s: Server, i: u64, op: str, body: [u8]) -> eeschema.s
     let q = eeschema.sim.Request { path: s.docs[i].path.clone() }
     if op == "GetSimulationResult" || op == "StopSimulation" {
         q.run_id = uint(body, 2)
-        if has(body, 3) { q.wait_ms = .Some(uint(body, 3)) }
+        if has(body, 3) { q.wait_ms = .Some(std.num.min(uint(body, 3), 600000)) }
         return move q
     }
     for d in s.docs {
@@ -332,7 +392,10 @@ priv fn simulation_request(s: Server, i: u64, op: str, body: [u8]) -> eeschema.s
         q.measures = sim_strings(body, 6)
         q.include_netlist = uint(body, 7) != 0
         q.timeout_ms = uint(body, 9)
-        if has(body, 11) { q.wait_ms = .Some(uint(body, 11)) }
+        if has(body, 11) {
+            let timeout = if q.timeout_ms == 0 { 120000u64 } else { q.timeout_ms }
+            q.wait_ms = .Some(std.num.min(uint(body, 11), timeout + 1000))
+        }
         q.max_points = uint(body, 12)
         q.netlist = text(body, 13)
         q.max_run_points = uint(body, 15)
@@ -383,14 +446,14 @@ pub fn simulation_document_open(s: Server, id: str) -> bool {
 pub struct SimulationTask { pub document_id: str, pub op: str, pub request: eeschema.sim.Request }
 
 priv fn schedule_simulation(mut s: Server, c: Call, body: [u8]) -> Answer needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
-    let .Some(i) = resolve_sch_doc(mut s, body) else { return Answer { bytes: envelope(s, unhandled(c.kind)) } }
+    let .Some(i) = resolve_sch_doc(mut s, body) else { return Answer { bytes: envelope(s, sim_missing_doc(s, c.kind, body)) } }
     let op = cut_dots(c.kind)
     let q = simulation_request(s, i, op, body) catch { Failed { why } => return Answer { bytes: envelope(s, refuse(BAD, why)) } }
     Answer { bytes: std.bytes.Bytes.new(), simulation: .Some(SimulationTask { document_id: s.docs[i].id.clone(), op, request: move q }) }
 }
 
-pub fn simulation_result(s: Server, r: eeschema.sim.RunReply) -> Answer {
-    let reply = if !r.refused.is_empty() { refuse(BAD, r.refused) } else {
+pub fn simulation_result(s: Server, r: eeschema.sim.RunReply, busy: bool = false) -> Answer {
+    let reply = if !r.refused.is_empty() { refuse(if busy { BUSY } else { BAD }, r.refused) } else {
         good("kiapi.backplane.sim.RunSimulationResponse", sim_run_simulation_response(r))
     }
     Answer { bytes: envelope(s, reply) }

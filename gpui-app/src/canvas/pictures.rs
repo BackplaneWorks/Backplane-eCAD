@@ -14,7 +14,9 @@ pub(crate) struct Decoded {
 }
 
 /// The dots per inch a file asks for (`BITMAP_BASE::updatePPI`).
-fn resolution(bytes: &[u8]) -> Option<f64> {
+/// When `legacy_dpi` is true (boards older than `20260623`), PNG `pHYs` dots-per-metre
+/// truncates `n / 100` before converting to inches, matching KiCad 10.0.
+fn resolution_with(bytes: &[u8], legacy_dpi: bool) -> Option<f64> {
     let word = |at: usize| Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
     let found = if bytes.starts_with(b"\x89PNG") {
         // Chunks follow the signature: length, name, data, checksum.
@@ -22,13 +24,25 @@ fn resolution(bytes: &[u8]) -> Option<f64> {
         loop {
             let (Some(size), Some(name)) = (word(at), bytes.get(at + 4..at + 8)) else { break None };
             match name {
-                b"pHYs" if bytes.get(at + 16) == Some(&1) => break word(at + 8).map(|n| f64::from(n) / 100. * 2.54),
+                b"pHYs" if bytes.get(at + 16) == Some(&1) => {
+                    break word(at + 8).filter(|&n| n > 100).map(|n| {
+                        if legacy_dpi && n >= 200 {
+                            f64::from(n / 100) * 2.54
+                        } else {
+                            f64::from(n) / 100. * 2.54
+                        }
+                    });
+                }
                 b"pHYs" | b"IDAT" | b"IEND" => break None,
                 _ => at = at.saturating_add(size as usize).saturating_add(12),
             }
         }
     } else if bytes.starts_with(&[0xff, 0xd8, 0xff, 0xe0]) && bytes.get(6..11) == Some(b"JFIF\0") {
-        let dots = bytes.get(14..16).map(|b| f64::from(u16::from_be_bytes([b[0], b[1]])));
+        let dots = bytes
+            .get(14..16)
+            .map(|b| u16::from_be_bytes([b[0], b[1]]))
+            .filter(|&d| d > 1)
+            .map(f64::from);
         match bytes.get(13) {
             Some(1) => dots,
             Some(2) => dots.map(|d| d * 2.54),
@@ -40,9 +54,13 @@ fn resolution(bytes: &[u8]) -> Option<f64> {
     found.map(f64::round).filter(|n| *n > 1.)
 }
 
+fn resolution(bytes: &[u8]) -> Option<f64> {
+    resolution_with(bytes, false)
+}
+
 /// Millimetres for each pixel. Without a resolution KiCad takes 300 to the inch.
-fn pitch(bytes: &[u8]) -> f64 {
-    25.4 / resolution(bytes).unwrap_or(300.)
+pub(crate) fn pitch_with(bytes: &[u8], legacy_dpi: bool) -> f64 {
+    25.4 / resolution_with(bytes, legacy_dpi).unwrap_or(300.)
 }
 fn reader(bytes: &[u8]) -> Option<image::ImageReader<std::io::Cursor<&[u8]>>> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
@@ -54,27 +72,51 @@ fn reader(bytes: &[u8]) -> Option<image::ImageReader<std::io::Cursor<&[u8]>>> {
     Some(reader)
 }
 /// How large a file is at scale 1, which its first bytes tell.
-pub(crate) fn size(bytes: &[u8]) -> Option<XY> {
+pub(crate) fn size_with(bytes: &[u8], legacy_dpi: bool) -> Option<XY> {
     let (w, h) = reader(bytes)?.into_dimensions().ok()?;
-    Some([w, h].map(|n| f64::from(n) * pitch(bytes)))
+    Some([w, h].map(|n| f64::from(n) * pitch_with(bytes, legacy_dpi)))
+}
+/// How large a file is at scale 1 under the modern DPI convention.
+pub(crate) fn size(bytes: &[u8]) -> Option<XY> {
+    size_with(bytes, false)
 }
 /// The pixels of a file, at most `most` across or down.
-pub(crate) fn decode(bytes: &[u8], most: u32) -> Option<Decoded> {
+pub(crate) fn decode_with(bytes: &[u8], most: u32, legacy_dpi: bool) -> Option<Decoded> {
     let raw = reader(bytes)?.decode().ok()?;
-    let mm = [raw.width(), raw.height()].map(|n| f64::from(n) * pitch(bytes));
+    let mm = [raw.width(), raw.height()].map(|n| f64::from(n) * pitch_with(bytes, legacy_dpi));
     let raw = if raw.width().max(raw.height()) > most { raw.thumbnail(most, most) } else { raw };
     let mut pixels = raw.into_rgba8();
     pixels.pixels_mut().for_each(|p| p.0.swap(0, 2));
     Some(Decoded { pixels, mm })
 }
-/// A PNG that asks for the resolution given.
-fn png(picture: &image::DynamicImage, ppi: Option<f64>) -> Option<Vec<u8>> {
+/// The pixels of a file, at most `most` across or down, under the modern DPI convention.
+pub(crate) fn decode(bytes: &[u8], most: u32) -> Option<Decoded> {
+    decode_with(bytes, most, false)
+}
+/// Raw PNG `pHYs` `(x, y)` dots-per-metre when unit is metres (`1`).
+fn png_phys_dots_per_metre(bytes: &[u8]) -> Option<(u32, u32)> {
+    if !bytes.starts_with(b"\x89PNG") {
+        return None;
+    }
+    let word = |at: usize| Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
+    let mut at = 8usize;
+    loop {
+        let (Some(size), Some(name)) = (word(at), bytes.get(at + 4..at + 8)) else { return None };
+        match name {
+            b"pHYs" if bytes.get(at + 16) == Some(&1) => return Some((word(at + 8)?, word(at + 12)?)),
+            b"pHYs" | b"IDAT" | b"IEND" => return None,
+            _ => at = at.saturating_add(size as usize).saturating_add(12),
+        }
+    }
+}
+/// A PNG that asks for the given `pHYs` dots-per-metre.
+fn png_with_phys(picture: &image::DynamicImage, dots: Option<(u32, u32)>) -> Option<Vec<u8>> {
     let mut out = vec![];
     picture.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).ok()?;
-    if let Some(ppi) = ppi {
+    if let Some((x_ppm, y_ppm)) = dots {
         let mut chunk = b"pHYs".to_vec();
-        let dots = ((ppi / 2.54 * 100.).round() as u32).to_be_bytes();
-        chunk.extend([dots, dots].concat());
+        chunk.extend_from_slice(&x_ppm.to_be_bytes());
+        chunk.extend_from_slice(&y_ppm.to_be_bytes());
         chunk.push(1);
         let sum = !chunk.iter().fold(!0u32, |sum, b| {
             (0..8).fold(sum ^ u32::from(*b), |s, _| if s & 1 == 1 { s >> 1 ^ 0xedb8_8320 } else { s >> 1 })
@@ -84,11 +126,45 @@ fn png(picture: &image::DynamicImage, ppi: Option<f64>) -> Option<Vec<u8>> {
     }
     Some(out)
 }
+/// A PNG that asks for the resolution given.
+fn png(picture: &image::DynamicImage, ppi: Option<f64>) -> Option<Vec<u8>> {
+    let dots = ppi.map(|p| {
+        let d = (p / 2.54 * 100.).round() as u32;
+        (d, d)
+    });
+    png_with_phys(picture, dots)
+}
+/// The file of the same picture turned counter-clockwise by `ccw_quarters` quarter-turns
+/// (`1` = +90° CCW, `2` = 180°, `3` = 270° / -90°). Preserves raw PNG `pHYs` `(x, y)` density
+/// metadata in its original order (matching KiCad `BITMAP_BASE::Rotate`).
+pub(crate) fn rotated_quarter(bytes: &[u8], ccw_quarters: u8) -> Option<Vec<u8>> {
+    let q = ccw_quarters % 4;
+    if q == 0 {
+        return Some(bytes.to_vec());
+    }
+    let raw = reader(bytes)?.decode().ok()?;
+    let turned = match q {
+        1 => raw.rotate270(),
+        2 => raw.rotate180(),
+        _ => raw.rotate90(),
+    };
+    if let Some(dots) = png_phys_dots_per_metre(bytes) {
+        png_with_phys(&turned, Some(dots))
+    } else {
+        png(&turned, resolution(bytes))
+    }
+}
 /// The file of the same picture seen in a mirror, left to right or top to bottom. It loses
-/// nothing: a JPEG is not written as one again.
+/// nothing: a JPEG is not written as one again. Raw PNG `pHYs` dots-per-metre are preserved
+/// verbatim so mirroring never drifts legacy or modern PPI.
 pub(crate) fn mirrored(bytes: &[u8], across: bool) -> Option<Vec<u8>> {
     let raw = reader(bytes)?.decode().ok()?;
-    png(&if across { raw.fliph() } else { raw.flipv() }, resolution(bytes))
+    let flipped = if across { raw.fliph() } else { raw.flipv() };
+    if let Some(dots) = png_phys_dots_per_metre(bytes) {
+        png_with_phys(&flipped, Some(dots))
+    } else {
+        png(&flipped, resolution(bytes))
+    }
 }
 /// A file as KiCad can keep it: PNG and JPEG stay what they are, others become PNG.
 pub(crate) fn fileable(bytes: &[u8]) -> Option<Vec<u8>> {
@@ -102,6 +178,7 @@ pub(crate) fn fileable(bytes: &[u8]) -> Option<Vec<u8>> {
 #[derive(Debug)]
 pub(crate) struct Print {
     pixels: Arc<gpui::RenderImage>,
+    flipped: Arc<gpui::RenderImage>,
     size: [u32; 2],
     /// Its own width and height at scale 1.
     own: XY,
@@ -117,15 +194,17 @@ impl Print {
             pixels.pixels_mut().for_each(|p| p.0[3] = (f64::from(p.0[3]) * opacity.max(0.)).round() as u8);
         }
         let size = [pixels.width(), pixels.height()];
+        let flipped = image::imageops::flip_horizontal(&pixels);
         let pixels = Arc::new(gpui::RenderImage::new(vec![image::Frame::new(pixels)]));
-        Self { pixels, size, own, mm: own, span: own }.scaled(scale, degrees)
+        let flipped = Arc::new(gpui::RenderImage::new(vec![image::Frame::new(flipped)]));
+        Self { pixels, flipped, size, own, mm: own, span: own }.scaled(scale, degrees)
     }
     /// The same pixels in another size.
     pub fn scaled(&self, scale: f64, degrees: f64) -> Self {
         let mm = self.own.map(|d| d * scale);
         let (s, c) = degrees.to_radians().sin_cos();
         let span = [mm[0] * c.abs() + mm[1] * s.abs(), mm[0] * s.abs() + mm[1] * c.abs()];
-        Self { pixels: self.pixels.clone(), size: self.size, own: self.own, mm, span }
+        Self { pixels: self.pixels.clone(), flipped: self.flipped.clone(), size: self.size, own: self.own, mm, span }
     }
 }
 
@@ -171,7 +250,7 @@ fn turned(from: image::RgbaImage, degrees: f64) -> image::RgbaImage {
 /// Takes the pictures that are no longer there out of the graphics memory.
 pub(super) fn forget(w: &mut gpui::Window, held: &std::cell::RefCell<Vec<Arc<gpui::RenderImage>>>, now: &[&[Picture]]) {
     let mut held = held.borrow_mut();
-    let all = || now.iter().flat_map(|p| p.iter()).map(|p| &p.print.pixels);
+    let all = || now.iter().flat_map(|p| p.iter()).flat_map(|p| [&p.print.pixels, &p.print.flipped]);
     held.retain(|old| {
         let stays = all().any(|p| Arc::ptr_eq(p, old));
         if !stays {
@@ -207,11 +286,13 @@ impl Picture {
             return;
         }
         let bounds = Bounds::new(point(px(x as f32), px(y as f32)), size(px((r - x) as f32), px((b - y) as f32)));
-        let _ = w.paint_image(bounds, Default::default(), self.print.pixels.clone(), 0, false);
+        let img = if t.flipped { &self.print.flipped } else { &self.print.pixels };
+        let _ = w.paint_image(bounds, Default::default(), img.clone(), 0, false);
     }
     pub(super) fn raster(&self, surface: &mut image::RgbImage, t: Transform) {
         let [l, u, r, b] = self.bounds(t);
-        let Some(bytes) = self.print.pixels.as_bytes(0) else { return };
+        let img = if t.flipped { &self.print.flipped } else { &self.print.pixels };
+        let Some(bytes) = img.as_bytes(0) else { return };
         let [w, h] = self.print.size;
         // Sample only the visible rectangle, even at maximum zoom.
         for y in u.round() as u32..(b.round() as u32).min(surface.height()) {
@@ -223,6 +304,39 @@ impl Picture {
                 let pixel = surface.get_pixel_mut(x, y);
                 for k in 0..3 {
                     pixel[k] = ((u32::from(pixel[k]) * (255 - alpha) + u32::from(bytes[at + 2 - k]) * alpha + 127) / 255) as u8;
+                }
+            }
+        }
+    }
+
+    pub(super) fn raster_rgba(&self, surface: &mut image::RgbaImage, t: Transform) {
+        let [l, u, r, b] = self.bounds(t);
+        let img = if t.flipped { &self.print.flipped } else { &self.print.pixels };
+        let Some(bytes) = img.as_bytes(0) else { return };
+        let [w, h] = self.print.size;
+        for y in u.round() as u32..(b.round() as u32).min(surface.height()) {
+            let row = (((y as f64 + 0.5 - u) * h as f64 / (b - u)) as u32).min(h - 1);
+            for x in l.round() as u32..(r.round() as u32).min(surface.width()) {
+                let col = (((x as f64 + 0.5 - l) * w as f64 / (r - l)) as u32).min(w - 1);
+                let at = ((row * w + col) * 4) as usize;
+                let sa = bytes[at + 3];
+                if sa == 0 {
+                    continue;
+                }
+                let [sb, sg, sr] = [bytes[at], bytes[at + 1], bytes[at + 2]];
+                let pixel = surface.get_pixel_mut(x, y);
+                if sa == 255 || pixel.0[3] == 0 {
+                    pixel.0 = [sr, sg, sb, sa];
+                } else {
+                    let sa_u = u32::from(sa);
+                    let da_u = u32::from(pixel.0[3]);
+                    let inv_sa = 255 - sa_u;
+                    let out_a_num = sa_u * 255 + da_u * inv_sa;
+                    for (d, s) in pixel.0[..3].iter_mut().zip([sr, sg, sb]) {
+                        let num = u32::from(s) * sa_u * 255 + u32::from(*d) * da_u * inv_sa;
+                        *d = ((num + out_a_num / 2) / out_a_num).min(255) as u8;
+                    }
+                    pixel.0[3] = ((out_a_num + 127) / 255).min(255) as u8;
                 }
             }
         }
@@ -268,5 +382,28 @@ mod tests {
         let bent = turned(d().pixels, 45.);
         let (w, h) = bent.dimensions();
         assert_eq!((bent.get_pixel(w / 2, h / 2).0[2], bent.get_pixel(0, 0).0[3]), (1, 0));
+    }
+    #[test]
+    fn flipped_transform_mirrors_reference_image_horizontally() {
+        // BGRA pixel order (as decode() swaps R and B for GPUI): left half red, right half blue.
+        let mut pixels = image::RgbaImage::new(4, 2);
+        for y in 0..2 {
+            for x in 0..4 {
+                pixels.put_pixel(x, y, if x < 2 { image::Rgba([0, 0, 255, 255]) } else { image::Rgba([255, 0, 0, 255]) });
+            }
+        }
+        let pic = Picture {
+            layer: 0,
+            center: [0., 0.],
+            print: Arc::new(Print::new(Decoded { pixels, mm: [4., 2.] }, 1., 0., 1.)),
+        };
+        let mut normal = image::RgbImage::new(40, 20);
+        pic.raster(&mut normal, Transform { scale: 10., offset: [20., 10.], flipped: false });
+        assert_eq!(normal.get_pixel(5, 10).0, [255, 0, 0]);
+        assert_eq!(normal.get_pixel(35, 10).0, [0, 0, 255]);
+        let mut mirrored = image::RgbImage::new(40, 20);
+        pic.raster(&mut mirrored, Transform { scale: 10., offset: [20., 10.], flipped: true });
+        assert_eq!(mirrored.get_pixel(5, 10).0, [0, 0, 255]);
+        assert_eq!(mirrored.get_pixel(35, 10).0, [255, 0, 0]);
     }
 }

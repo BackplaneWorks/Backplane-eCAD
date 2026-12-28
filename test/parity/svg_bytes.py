@@ -22,8 +22,7 @@ MOST = 20_000_000
 OWN = re.compile(rb'<title>.*?</title>|<!--.*?-->', re.S)
 # A sheet from the person's template folder, and text in outline fonts.
 QA = ('issue14559', 'issue22475/issue22475', 'issue14549')
-# One end of one arc is a tenth of a micrometre off.
-KNOWN = {'CM5_MINIMA_3.kicad_pcb': 1}
+KNOWN = {}
 
 
 def default_boards():

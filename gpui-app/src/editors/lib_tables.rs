@@ -12,7 +12,7 @@ use gpui::{
     UniformListScrollHandle, Window, div, prelude::*, px, size, uniform_list,
 };
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -20,6 +20,7 @@ use std::{
 
 pub const SYM: &str = "sym-lib-table";
 pub const FP: &str = "fp-lib-table";
+pub const DESIGN_BLOCK: &str = "design-block-lib-table";
 const FIELDS: [(&str, &str); 5] = [
     ("name", "Nickname"),
     ("uri", "Path / URI"),
@@ -32,12 +33,40 @@ pub fn kind(file: &Path) -> Option<&'static str> {
     match file.file_name()?.to_str()? {
         SYM => Some(SYM),
         FP => Some(FP),
+        DESIGN_BLOCK => Some(DESIGN_BLOCK),
         _ => None,
     }
 }
 
 pub fn globals(file: &str) -> Vec<PathBuf> {
     symbol_browser::global_lib_tables(file, HostPlatform::current(), &|k| std::env::var(k).ok())
+}
+pub fn default_global(file: &str) -> Result<PathBuf, String> {
+    global(file)
+}
+
+/// True if `table_file` exists and already contains a `(lib (name <name>) ...)` row.
+pub fn has_nickname(table_file: &Path, name: &str) -> Result<bool, String> {
+    let table = Table::open(table_file.to_path_buf())?;
+    Ok(table.root.all("lib").any(|row| value(row, 0) == name))
+}
+
+/// Append a library row `(lib (name ...) (type ...) (uri ...) (options "") (descr ""))` to
+/// `table_file` (creating it if missing) and atomically save via `Table::save`.
+pub fn register_library(
+    table_file: &Path,
+    name: &str,
+    uri: &str,
+    plugin: &str,
+) -> Result<(), String> {
+    let mut table = Table::open(table_file.to_path_buf())?;
+    let idx = table.add();
+    if let Some(row) = table.root.items_mut().get_mut(idx) {
+        put(row, 0, name);
+        put(row, 1, uri);
+        put(row, 2, plugin);
+    }
+    table.save()
 }
 fn global(file: &str) -> Result<PathBuf, String> {
     if let Some(p) = globals(file).into_iter().next() {
@@ -70,6 +99,16 @@ pub fn resolve(
     symbol: bool,
     get: &dyn Fn(&str) -> Option<String>,
 ) -> Option<PathBuf> {
+    resolve_for_kind(raw, project, stock, if symbol { SYM } else { FP }, get)
+}
+
+pub fn resolve_for_kind(
+    raw: &str,
+    project: Option<&Path>,
+    stock: Option<&Path>,
+    table_kind: &str,
+    get: &dyn Fn(&str) -> Option<String>,
+) -> Option<PathBuf> {
     if raw.is_empty() {
         return None;
     }
@@ -88,10 +127,10 @@ pub fn resolve(
         };
         let (key, next) = rest[1..].split_once(end)?;
         rest = next;
-        let suffix = if symbol {
-            "SYMBOL_DIR"
-        } else {
-            "FOOTPRINT_DIR"
+        let suffix = match table_kind {
+            SYM => "SYMBOL_DIR",
+            DESIGN_BLOCK => "DESIGN_BLOCK_DIR",
+            _ => "FOOTPRINT_DIR",
         };
         let value = if key == "KIPRJMOD" {
             project?.to_string_lossy().into_owned()
@@ -111,7 +150,86 @@ pub fn resolve(
     Some(project.unwrap_or(Path::new("")).join(result))
 }
 
+/// Load `environment.vars` from KiCad's `kicad_common.json` once for a discovery/preview pass.
+pub fn load_kicad_common_vars() -> BTreeMap<String, String> {
+    let Some(dir) = crate::engine::kicad_settings() else {
+        return BTreeMap::new();
+    };
+    let Ok(text) = fs::read_to_string(dir.join("kicad_common.json")) else {
+        return BTreeMap::new();
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return BTreeMap::new();
+    };
+    val.get("environment")
+        .and_then(|e| e.get("vars"))
+        .and_then(|v| v.as_object())
+        .map(|obj| {
+            obj.iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// External-first environment lookup (`std::env::var`, falling back to `kicad_common.json` vars)
+/// without mutating the process environment.
+pub fn env_with_settings(vars: &BTreeMap<String, String>, key: &str) -> Option<String> {
+    std::env::var(key).ok().or_else(|| vars.get(key).cloned())
+}
+
 pub fn resolved(raw: &str, project: &Path, symbol: bool) -> Option<PathBuf> {
+    resolved_opt(raw, Some(project), symbol)
+}
+
+pub fn resolved_with_vars(
+    raw: &str,
+    project: &Path,
+    symbol: bool,
+    vars: &BTreeMap<String, String>,
+) -> Option<PathBuf> {
+    resolved_opt_with_vars(raw, Some(project), symbol, vars)
+}
+
+pub fn resolved_design_block(raw: &str, project: Option<&Path>) -> Option<PathBuf> {
+    resolved_opt_for_kind(raw, project, DESIGN_BLOCK)
+}
+
+fn resolved_opt_for_kind(raw: &str, project: Option<&Path>, table_kind: &str) -> Option<PathBuf> {
+    let vars = if raw.contains('$') {
+        load_kicad_common_vars()
+    } else {
+        BTreeMap::new()
+    };
+    let folder_kind = match table_kind {
+        SYM => "SYMBOL",
+        DESIGN_BLOCK => "DESIGN_BLOCK",
+        _ => "FOOTPRINT",
+    };
+    let dirs = if raw.contains("KICAD") {
+        symbol_browser::library_folders(folder_kind)
+    } else {
+        vec![]
+    };
+    resolve_for_kind(
+        raw,
+        project,
+        dirs.iter().find(|p| p.is_dir()).map(PathBuf::as_path),
+        table_kind,
+        &|k| env_with_settings(&vars, k),
+    )
+}
+
+fn resolved_opt(raw: &str, project: Option<&Path>, symbol: bool) -> Option<PathBuf> {
+    resolved_opt_for_kind(raw, project, if symbol { SYM } else { FP })
+}
+
+fn resolved_opt_with_vars(
+    raw: &str,
+    project: Option<&Path>,
+    symbol: bool,
+    vars: &BTreeMap<String, String>,
+) -> Option<PathBuf> {
     let dirs = if raw.contains("KICAD") {
         symbol_browser::library_folders(if symbol { "SYMBOL" } else { "FOOTPRINT" })
     } else {
@@ -119,10 +237,10 @@ pub fn resolved(raw: &str, project: &Path, symbol: bool) -> Option<PathBuf> {
     };
     resolve(
         raw,
-        Some(project),
+        project,
         dirs.iter().find(|p| p.is_dir()).map(PathBuf::as_path),
         symbol,
-        &|k| std::env::var(k).ok(),
+        &|k| env_with_settings(vars, k),
     )
 }
 
@@ -142,10 +260,10 @@ fn put(row: &mut Sexpr, i: usize, s: &str) {
 }
 impl Table {
     fn open(file: PathBuf) -> Result<Self, String> {
-        let head = if kind(&file) == Some(SYM) {
-            "sym_lib_table"
-        } else {
-            "fp_lib_table"
+        let head = match kind(&file) {
+            Some(SYM) => "sym_lib_table",
+            Some(DESIGN_BLOCK) => "design_block_lib_table",
+            _ => "fp_lib_table",
         };
         let (root, original) = match fs::read(&file) {
             Ok(bytes) => {
@@ -244,7 +362,8 @@ impl Reload {
 }
 
 pub struct Manager {
-    project: PathBuf,
+    project: Option<PathBuf>,
+    table_kind: &'static str,
     table: Table,
     selected: usize,
     editing: Option<(usize, TextBox)>,
@@ -264,8 +383,11 @@ impl Focusable for Manager {
 impl Manager {
     pub fn open(file: &Path, theme: Theme, cx: &mut App) -> Result<gpui::Entity<Self>, String> {
         let table = Table::open(file.into())?;
+        let table_kind = kind(file).unwrap_or(SYM);
+        let is_global = global(table_kind).ok().is_some_and(|g| g == file);
         Ok(cx.new(|cx| Self {
-            project: file.into(),
+            project: (!is_global).then(|| file.into()),
+            table_kind,
             table,
             selected: 0,
             editing: None,
@@ -274,7 +396,7 @@ impl Manager {
             scroll: Default::default(),
             theme,
             focus: cx.focus_handle(),
-            global: false,
+            global: is_global,
             reload: Reload::default(),
         }))
     }
@@ -306,9 +428,11 @@ impl Manager {
             return Err("Save or revert your edits before switching tables".into());
         }
         let file = if global_scope {
-            global(kind(&self.project).unwrap())?
+            global(self.table_kind)?
         } else {
-            self.project.clone()
+            self.project
+                .clone()
+                .ok_or("No project library table is open")?
         };
         self.table = Table::open(file)?;
         self.global = global_scope;
@@ -400,7 +524,7 @@ impl Manager {
     fn browse(&mut self, cx: &mut Context<Self>) {
         self.reload.cancel(&mut self.message);
         cx.notify();
-        let sym = kind(&self.project) == Some(SYM);
+        let sym = self.table_kind == SYM;
         let answer = cx.prompt_for_paths(PathPromptOptions {
             files: sym,
             directories: !sym,
@@ -425,7 +549,10 @@ impl Manager {
                             let uri = if this.global {
                                 None
                             } else {
-                                p.strip_prefix(this.project.parent().unwrap()).ok()
+                                this.project
+                                    .as_deref()
+                                    .and_then(Path::parent)
+                                    .and_then(|dir| p.strip_prefix(dir).ok())
                             }
                             .map(|s| {
                                 format!("${{KIPRJMOD}}/{}", s.to_string_lossy().replace('\\', "/"))
@@ -599,10 +726,10 @@ impl EntityInputHandler for Manager {
         &mut self,
         _: std::ops::Range<usize>,
         element_bounds: Bounds<Pixels>,
-        _: &mut Window,
+        window: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        Some(Bounds::new(element_bounds.origin, size(px(1.), px(16.))))
+        Some(crate::ui::caret::within(window, element_bounds))
     }
 
     fn character_index_for_point(
@@ -618,7 +745,7 @@ impl EntityInputHandler for Manager {
 impl Render for Manager {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
-        let sym = kind(&self.project) == Some(SYM);
+        let table_kind = self.table_kind;
         let row = self.table.root.all("lib").nth(self.selected);
         let disabled = row.is_some_and(|r| r.flag("disabled"));
         let button = |name: &'static str, active: bool| {
@@ -710,12 +837,14 @@ impl Render for Manager {
                     .flex_wrap()
                     .gap_1()
                     .items_center()
-                    .child(if sym {
-                        "Symbol libraries"
-                    } else {
-                        "Footprint libraries"
+                    .child(match table_kind {
+                        SYM => "Symbol libraries",
+                        DESIGN_BLOCK => "Design block libraries",
+                        _ => "Footprint libraries",
                     })
-                    .child(button("Project", !self.global))
+                    .when(self.project.is_some(), |d| {
+                        d.child(button("Project", !self.global))
+                    })
                     .child(button("Global", self.global))
                     .child(button("Reload", false))
                     .child(button("Save", self.is_unsaved())),
@@ -745,7 +874,11 @@ impl Render for Manager {
             })
             .when_some(row, |d, row| {
                 let uri = value(row, 1);
-                let preview = resolved(&uri, self.project.parent().unwrap(), sym);
+                let preview = resolved_opt_for_kind(
+                    &uri,
+                    self.project.as_deref().and_then(Path::parent),
+                    table_kind,
+                );
                 d.child(
                     div()
                         .id("library-properties")
@@ -780,11 +913,11 @@ impl Render for Manager {
                                             self.editing.as_ref().filter(|e| e.0 == i),
                                             |d, (_, text)| {
                                                 d.border_color(t.accent())
-                                                    .child(typed(text, &t))
                                                     .child(
                                                         gpui::canvas(
                                                             |_, _, _| {},
                                                             move |bounds, _, window, cx| {
+                                                                crate::ui::caret::begin(window, bounds);
                                                                 window.handle_input(
                                                                     &ime_focus,
                                                                     ElementInputHandler::new(bounds, ime_entity.clone()),
@@ -795,6 +928,7 @@ impl Render for Manager {
                                                         .absolute()
                                                         .inset_0(),
                                                     )
+                                                    .child(typed(text, &t))
                                             },
                                         )
                                         .when(self.editing.as_ref().is_none_or(|e| e.0 != i), |d| {
@@ -923,6 +1057,73 @@ mod tests {
             );
         }
         assert_eq!(resolve("${UNKNOWN}/a", None, None, true, &get), None);
+        assert_eq!(
+            resolve_for_kind(
+                "${KICAD10_DESIGN_BLOCK_DIR}/Power.kicad_blocks",
+                Some(dir.path()),
+                Some(&dir.path().join("blocks")),
+                DESIGN_BLOCK,
+                &get,
+            ),
+            Some(dir.path().join("blocks/Power.kicad_blocks"))
+        );
+    }
+
+    #[test]
+    fn design_block_lib_table_round_trips_header_rows_table_entries_and_stock_blocks_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DESIGN_BLOCK);
+        assert_eq!(kind(&path), Some(DESIGN_BLOCK));
+
+        // Seed with a `(type "Table")` delegation row and verify adding a new library keeps it intact.
+        fs::write(
+            &path,
+            "(design_block_lib_table\n  (version 7)\n  (lib (name \"KiCad\") (type \"Table\") (uri \"${KICAD10_DESIGN_BLOCK_DIR}/design-block-lib-table\") (options \"\") (descr \"\"))\n)\n",
+        )
+        .unwrap();
+        register_library(&path, "Power", "${KIPRJMOD}/Power.kicad_blocks", "KiCad").unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("(design_block_lib_table"), "got: {text}");
+        assert!(has_nickname(&path, "KiCad").unwrap());
+        assert!(has_nickname(&path, "Power").unwrap());
+        let reopened = Table::open(path).unwrap();
+        assert_eq!(reopened.root.key(), "design_block_lib_table");
+        let rows: Vec<_> = reopened.root.all("lib").collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(value(rows[0], 0), "KiCad");
+        assert_eq!(value(rows[0], 2), "Table");
+        assert_eq!(value(rows[1], 0), "Power");
+        assert_eq!(value(rows[1], 1), "${KIPRJMOD}/Power.kicad_blocks");
+        assert_eq!(value(rows[1], 2), "KiCad");
+
+        // Temp KiCad runtime `<tmp>/bin/kicad-cli` + `<tmp>/share/kicad/blocks` with
+        // KICAD10_DESIGN_BLOCK_DIR unset discovers `blocks` (not `design_blocks`) and resolves
+        // `${KICAD10_DESIGN_BLOCK_DIR}/Example.kicad_blocks`.
+        let runtime = dir.path().join("rt");
+        let blocks = runtime.join("share/kicad/blocks");
+        fs::create_dir_all(runtime.join("bin")).unwrap();
+        fs::create_dir_all(&blocks).unwrap();
+        let cli = runtime.join("bin/kicad-cli");
+        fs::write(&cli, "").unwrap();
+        let env_get = |k: &str| (k == "KICAD_CLI").then(|| cli.to_string_lossy().into_owned());
+        let dirs = symbol_browser::library_folders_for(
+            "DESIGN_BLOCK",
+            HostPlatform::Linux,
+            &env_get,
+            &[],
+        );
+        assert!(dirs.contains(&blocks), "expected {} in {dirs:?}", blocks.display());
+        let stock = dirs.iter().find(|p| p.is_dir()).map(PathBuf::as_path);
+        assert_eq!(
+            resolve_for_kind(
+                "${KICAD10_DESIGN_BLOCK_DIR}/Example.kicad_blocks",
+                None,
+                stock,
+                DESIGN_BLOCK,
+                &env_get,
+            ),
+            Some(blocks.join("Example.kicad_blocks"))
+        );
     }
 
     #[test]

@@ -59,10 +59,14 @@ fn layers_text(layers: Layers, all: i64, each: bool) -> str {
     let left = layers
     let out = "(layers"
     if !each {
-        let board = layers_of(copper_of(all))
-        let copper = left.both(board)
-        if copper.same(board) { out.push(" \"*.Cu\""); left = left.less(ALL_COPPER) }
-        else if copper.same(layers_of([F_CU, B_CU])) { out.push(" \"*.Cu\""); left = left.less(copper) }
+        if all > 0 {
+            let board = layers_of(copper_of(all))
+            let copper = left.both(board)
+            if copper.same(board) { out.push(" \"*.Cu\""); left = left.less(ALL_COPPER) }
+            else if copper.same(layers_of([F_CU, B_CU])) { out.push(" \"*.Cu\""); left = left.less(copper) }
+        } else if left.both(ALL_COPPER).same(ALL_COPPER) {
+            out.push(" \"*.Cu\""); left = left.less(ALL_COPPER)
+        }
         let pairs: [(i64, i64, str)] = [(F_ADHES, B_ADHES, "Adhes"), (F_PASTE, B_PASTE, "Paste"), (F_SILK, B_SILK, "SilkS"), (F_MASK, B_MASK, "Mask"), (F_YARD, B_YARD, "CrtYd"), (F_FAB, B_FAB, "Fab")]
         for p in pairs { if left.has(p.0) && left.has(p.1) { out.push(" \"*.${p.2}\""); left.cut(p.0); left.cut(p.1) } }
     }
@@ -84,8 +88,13 @@ fn Sheet.drawing(mut s: Sheet, d: Drawn, f: Option<Foot>, part: bool, nets: [str
         .Circle => s.put("(${kind}_circle (center ${mm2(a)}) (end ${mm2(e)})"),
         .Arc => s.put("(${kind}_arc (start ${mm2(a)}) (mid ${mm2(m)}) (end ${mm2(e)})"),
         .Poly => { s.put("(${kind}_poly"); if !d.rings.is_empty() { s.points(d.rings[0], f) } }
+        .Curve => {
+            let c2 = d.c ?? d.b
+            if f is .Some(o) { if !o.own_frame { c2 = o.inside(c2) } }
+            s.put("(${kind}_curve (pts (xy ${mm2(a)}) (xy ${mm2(m)}) (xy ${mm2(c2)}) (xy ${mm2(e)}))")
+        }
     }
-    let filled = if d.form == Form.Line || d.form == Form.Arc { "" } else { "(fill ${match d.lines { 1 => "hatch", 2 => "reverse_hatch", _ => yes_no(d.filled) }})" }
+    let filled = if d.form == Form.Line || d.form == Form.Arc || d.form == Form.Curve { "" } else { "(fill ${match d.lines { 1 => "hatch", 2 => "reverse_hatch", _ => yes_no(d.filled) }})" }
     if part { s.put("(width ${mm(d.width)})$filled)"); return }
     s.put("(stroke (width ${mm(std.num.max(0, d.width))}) (type ${match d.pen { 0 => "solid", 1 => "default", 3 => "dot", 4 => "dash_dot", 5 => "dash_dot_dot", _ => "dash" }}))$filled${if d.locked { "(locked yes)" } else { "" }}(layer ${quoted(layer_text(d.layer))})")
     if d.net > 0 { s.put("(net ${quoted(nets[d.net])})") }
@@ -162,6 +171,7 @@ fn effects(w: Words) -> str {
     let out = "(effects (font "
     if !w.face.is_empty() { out.push("(face ${quoted(w.face)})") }
     out.push("(size ${mm(w.high)} ${mm(w.wide)})")
+    if w.spacing != 1.0 { out.push("(line_spacing ${real_text(w.spacing)})") }
     if w.pen > 0 { out.push("(thickness ${mm(w.pen)})") }
     if w.bold { out.push("(bold yes)") }
     if w.italic { out.push("(italic yes)") }
@@ -174,12 +184,14 @@ fn effects(w: Words) -> str {
         out.push(")")
     }
     out.push(")")
+    if !w.letters.is_empty() { out.push(w.letters) }
     out
 }
 
 /// Where a text stands and how it looks. `field` for those that can be hidden.
 fn Sheet.words(mut s: Sheet, w: Words, f: Option<Foot>, field: bool, id: str = "") {
-    let at = if f is .Some(o) { o.inside(w.at) } else { w.at }
+    // KiCad writes a text of a part by its place on the board, which turns it there and back once more.
+    let at = if f is .Some(o) { if o.own_frame { o.inside(w.at) } else { o.seen_from(o.outside(o.seen_from(w.at))) } } else { w.at }
     s.put("(at ${mm2(at)} ${angle_text(turned(w.angle) + 0.0)})")
     if f.is_some() && w.free { s.put("(unlocked yes)") }
     s.put("(layer ${quoted(layer_text(w.layer))}${if w.knock { " knockout" } else { "" }})")
@@ -190,11 +202,20 @@ fn Sheet.words(mut s: Sheet, w: Words, f: Option<Foot>, field: bool, id: str = "
 
 fn Sheet.text(mut s: Sheet, w: Words, f: Option<Foot>, id: str = "") {
     let kind = if f is .Some(_) { "fp" } else { "gr" }
+    if w.bars is .Some(c) {
+        let turn = turned(w.angle + (if f is .Some(o) { o.angle } else { 0.0 }))
+        s.put("(barcode (at ${mm2(w.at)} ${angle_text(turn)})(layer ${quoted(layer_text(w.layer))})(size ${mm(w.wide)} ${mm(w.high)})(text ${quoted(w.text)})(text_height 1.27)(type ${c.kind})(hide no)(knockout ${yes_no(w.knock)})")
+        if c.margin.x != 0 || c.margin.y != 0 { s.put("(margins ${mm(c.margin.x)} ${mm(c.margin.y)})") }
+        // Where it stands in the file tells it from another with the same words.
+        s.put_id(if id.is_empty() { id_of("barcode ${s.out.len()} ${w.text} ${mm2(w.at)}") } else { id }, w.stamp)
+        s.put(")")
+        return
+    }
     if w.boxed {
         let from = w.at
         let to = plus(from, w.room)
         let angle = turned(w.angle)
-        if f is .Some(o) { from = o.inside(from); to = plus(from, w.room); angle = turned(angle - o.angle) }
+        if f is .Some(o) { from = o.box_inside(from, w.room); to = plus(from, w.room); angle = o.box_angle(angle) }
         let g = mm(w.margin)
         s.put("(${kind}_text_box ${quoted(w.text)} (start ${mm2(from)}) (end ${mm2(to)})(margins $g $g $g $g)")
         if angle != 0.0 { s.put("(angle ${angle_text(angle)})") }
@@ -245,6 +266,13 @@ fn Sheet.layer_land(mut s: Sheet, l: Land) {
     if l.full { s.put("(zone_connect 2)") } else if l.join is .Some(v) { s.put("(zone_connect $v)") }
 }
 
+/// The copper layers on which a zone meets a pad or via that has no land elsewhere.
+fn Sheet.flashed(mut s: Sheet, on: [i64], copper: i64) {
+    s.put("(zone_layer_connections")
+    for k in copper_of(copper) { if on.any({ f => f == k }) { s.put(" ${quoted(layer_text(k))}") } }
+    s.put(")")
+}
+
 fn Sheet.pad(mut s: Sheet, p: Pad, f: Foot, copper: i64, nets: [str], all: i64, home: bool) {
     let l = p.lands[0].clone()
     s.put("(pad ${quoted(p.name)} ${match p.mount { .Smd => if p.contact { "connect" } else { "smd" }, .Plated => "thru_hole", .Bare => "np_thru_hole" }} ${land_text(l)}")
@@ -264,7 +292,7 @@ fn Sheet.pad(mut s: Sheet, p: Pad, f: Foot, copper: i64, nets: [str], all: i64, 
         s.put(")")
     }
     s.put(layers_text(p.layers, all, false))
-    if p.mount == Mount.Plated { s.put("(remove_unused_layers no)") }
+    if p.mount == Mount.Plated { if p.trimmed { s.put("(remove_unused_layers yes)(keep_end_layers yes)"); if home { s.flashed(p.flashed, copper) } } else { s.put("(remove_unused_layers no)") } }
     s.put(corners_text(l))
     if p.net > 0 { s.put("(net ${quoted(nets[p.net])})") }
     if p.die != 0 { s.put("(die_length ${mm(p.die)})") }
@@ -319,7 +347,7 @@ fn Sheet.zone(mut s: Sheet, z: Zone, f: Option<Foot>, on: Layers, nets: [str], i
     s.put_id(id, z.stamp)
     if !z.name.is_empty() { s.put("(name ${quoted(z.name)})") }
     s.put("(hatch ${if z.all_lines { "full" } else if z.edge { "edge" } else { "none" }} 0.5)")
-    if z.priority > 0 { s.put("(priority ${z.priority})") }
+    if z.priority != 0 { s.put("(priority ${z.priority})") }
     if z.tear { s.put("(attr (teardrop (type ${if z.at_pad { "padvia" } else { "track_end" }})))") }
     s.put("(connect_pads ${match z.join { 1 => "yes", 2 => "no", 3 => "thru_hole_only", _ => "" }} (clearance ${mm(z.clear)}))(min_thickness ${mm(z.thin)})")
     if z.rule {
@@ -361,7 +389,7 @@ fn Sheet.foot(mut s: Sheet, f: Foot, b: Board, sums: [Kept], alone: bool = false
     s.put("(footprint ${quoted(name)}")
     if f.locked { s.put("(locked yes)") }
     if f.placed { s.put("(placed yes)") }
-    s.put("(layer ${quoted(layer_text(if f.back { B_CU } else { F_CU }))})")
+    s.put("(layer ${quoted(layer_text(f.layer ?? (if f.back { B_CU } else { F_CU })))})")
     s.put_id(id, f.stamp)
     s.put("(transform (translate ${mm2(f.at)}) (rotate ${angle_text(f.angle)}) (scale 1 1))")
     if !f.about.is_empty() { s.put("(descr ${quoted(f.about)})") }
@@ -393,6 +421,7 @@ fn Sheet.foot(mut s: Sheet, f: Foot, b: Board, sums: [Kept], alone: bool = false
     s.put("(duplicate_pad_numbers_are_jumpers no)")
     s.drawings(f.drawn, f.groups, me, b.nets, "${f.reference.text} ${mm2(f.at)}${if alone { " $name" } else { "" }}")
     for t in f.texts { s.text(t, me) }
+    for img in f.images { s.image(img) }
     for p in f.pads { s.pad(p, f, b.copper, b.nets, if alone { 32 } else { b.copper }, !alone) }
     // A library knows nothing of the board's number of copper layers.
     let on = if alone { b.enabled.either(layers_of(copper_of(32))) } else { b.enabled }
@@ -417,6 +446,50 @@ fn Sheet.foot(mut s: Sheet, f: Foot, b: Board, sums: [Kept], alone: bool = false
     s.put(")")
 }
 
+/// Formats a floating-point number with 6 significant digits (`fmt::format("{:g}", v)`).
+fn general_6(v: f64) -> str {
+    if v == 0.0 { return if std.f64.to_bits(v) >> 63 == 1 { "-0" } else { "0" } }
+    let neg = v < 0.0
+    let a = std.f64.abs(v)
+    let exp: i64 = 0
+    let m = a
+    while m >= 10.0 { m /= 10.0; exp += 1 }
+    while m < 1.0 && m > 0.0 { m *= 10.0; exp -= 1 }
+    let scaled = nearest(m * 100000.0)
+    if scaled >= 1000000 { scaled = 100000; exp += 1 }
+    let out = ""
+    if exp >= -4 && exp < 6 {
+        let dec = 5 - exp
+        let scale = std.f64.pow(10.0, dec.to_f64())
+        out = without_zeros(kicad_plot.fixed_text(scaled.to_f64() / 100000.0 * std.f64.pow(10.0, exp.to_f64()), if dec > 0 { dec.to_u64() } else { 0 }))
+    } else {
+        let mant = without_zeros(kicad_plot.fixed_text(scaled.to_f64() / 100000.0, 5))
+        let sign = if exp < 0 { "-" } else { "+" }
+        let ae = if exp < 0 { -exp } else { exp }
+        let pad = if ae < 10 { "0" } else { "" }
+        out = "${mant}e${sign}${pad}${ae}"
+    }
+    if neg { "-$out" } else { out }
+}
+
+fn Sheet.image(mut s: Sheet, img: RefImage) {
+    s.put("(image (at ${mm2(img.at)}) (layer ${quoted(layer_text(img.layer))})")
+    if img.angle != 0.0 { s.put("(rotate ${real_text(img.angle)})") }
+    if img.scale != 1.0 { s.put("(scale ${general_6(img.scale)})") }
+    if img.opacity < 1.0 { s.put("(opacity ${general_6(img.opacity)})") }
+    if img.locked { s.put("(locked yes)") }
+    s.put("(data")
+    let at: u64 = 0
+    while at < img.data.len() {
+        let end = std.num.min(at + 76, img.data.len())
+        s.put(" ${quoted(img.data[at..end])}")
+        at = end
+    }
+    s.put(")")
+    s.put_id("", 0)
+    s.put(")")
+}
+
 fn Sheet.dimension(mut s: Sheet, d: Dimension) {
     let layer = "(layer ${quoted(layer_text(d.layer))})"
     s.put("(dimension (type ${match d.kind { 0 => "aligned", 1 => "radial", 3 => "leader", 4 => "orthogonal", _ => "center" }})$layer")
@@ -436,9 +509,11 @@ fn Sheet.dimension(mut s: Sheet, d: Dimension) {
     s.put(")")
 }
 
-fn Sheet.via(mut s: Sheet, v: Via, nets: [str], id: str) {
+fn Sheet.via(mut s: Sheet, v: Via, nets: [str], id: str, copper: i64) {
     s.put("(via${match v.kind { 1 => " blind", 2 => " buried", 3 => " micro", _ => "" }} (at ${mm2(v.at)}) (size ${mm(v.size)}) (drill ${mm(v.drill)}) (layers ${quoted(layer_text(v.from))} ${quoted(layer_text(v.to))})")
+    if v.trimmed { s.put("(remove_unused_layers yes)(keep_end_layers yes)") }
     if v.locked { s.put("(locked yes)") }
+    if v.trimmed { s.flashed(v.flashed, copper) }
     if !v.tents.is_empty() { s.put("(tenting ${v.tents})") }
     if !v.usual_tents { s.put("(tenting (front ${yes_no(v.tent_front)}) (back ${yes_no(v.tent_back)}))") }
     if v.mode == 1 { s.put("(padstack (mode front_inner_back) (layer \"Inner\" (size ${mm(v.sizes[1].1)})) (layer \"B.Cu\" (size ${mm(v.sizes[2].1)})))") }
@@ -496,8 +571,8 @@ fn usual_name(k: i64) -> str {
 fn Sheet.layers(mut s: Sheet, b: Board) {
     s.put("(layers")
     // A layer beyond the board's own is there too when something was sent to it.
-    let copper: Vec<i64> = [F_CU]
-    for k in b.enabled.either(layers_of(copper_of(b.copper))).list() { if is_inner(k) { copper.push(k) } }
+    let copper: Vec<i64> = if b.copper > 0 { [F_CU] } else { [] }
+    for k in (if b.bare || b.copper == 0 { b.enabled } else { b.enabled.either(layers_of(copper_of(b.copper))) }).list() { if is_inner(k) { copper.push(k) } }
     if b.copper > 1 { copper.push(B_CU) }
     for k in copper {
         let name = b.names.lookup(k) ?? layer_text(k)
@@ -547,7 +622,7 @@ fn Sheet.stack(mut s: Sheet, b: Board) {
         let t = b.tiers[b.stack[i] - 1].clone()
         s.put("(layer ${quoted(layer_text(copper[i]))} (type \"copper\") (thickness ${mm(t.copper)}))")
         if i + 1 == b.stack.len() { continue }
-        s.put("(layer \"dielectric ${i + 1}\" (type ${if i % 2 == 0 { "\"core\"" } else { "\"prepreg\"" }}) (thickness ${mm(t.thick)})")
+        s.put("(layer \"dielectric ${i + 1}\" (type ${if i % 2 == 0 { "\"core\"" } else { "\"prepreg\"" }}) (thickness ${mm(t.thick)}${if t.locked { " locked" } else { "" }})")
         if !t.material.is_empty() {
             s.put("(material ${quoted(t.material)}) (epsilon_r ${real_text(t.constant)}) (loss_tangent ${real_text(if t.tangent > 0.0 { t.tangent } else { 0.02 })}) (spec_frequency 1000000000) (dielectric_model constant)")
         }
@@ -579,9 +654,10 @@ pub fn Board.text(b: Board, plot: str, kept: [Kept]) -> str {
     for i in 0..b.words.len() { s.text(b.words[i], .None, held.lookup((4, i)) ?? "") }
     for d in b.dimensions { s.dimension(d) }
     for t in b.targets { s.target(t) }
+    for img in b.images { s.image(img) }
     for i in 0..b.tracks.len() { s.track(b.tracks[i], b.nets, if b.tuned(b.tracks[i].union) { track_id(b, i) } else { held.lookup((1, i)) ?? "" }) }
     for i in 0..b.tunings.len() { s.tuning(b, i) }
-    for i in 0..b.vias.len() { s.via(b.vias[i], b.nets, held.lookup((2, i)) ?? "") }
+    for i in 0..b.vias.len() { s.via(b.vias[i], b.nets, held.lookup((2, i)) ?? "", b.copper) }
     for i in 0..b.zones.len() { s.zone(b.zones[i], .None, b.enabled, b.nets, held.lookup((5, i)) ?? "") }
     s.groups(b.groups, "")
     s.bundles(b, held)

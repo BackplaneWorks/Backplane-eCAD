@@ -1,0 +1,162 @@
+/// The areas KiCad's VRML exporter raises from a board: its body, the layers of both faces and the plated holes.
+/// EXPORTER_PCB_VRML and VRML_LAYER.
+namespace kicad_plot
+
+pub struct VrmlAreas {
+    pub body: PolySet
+    /// The layers in the order KiCad writes them.
+    pub layers: Vec<(u64, PolySet)>
+    /// The plated holes, joined where they overlap.
+    pub wells: PolySet
+    /// The corners of the plated holes as they are cut out of the body.
+    pub plated: Set<(i64, i64)>
+}
+
+/// How KiCad divides a round: the most sides, and the least and the greatest length of one.
+@derive(Copy)
+struct VrmlSides { most: i64, least: f64, longest: f64 }
+
+/// KiCad's step from a plated hole to the board about it, in units of the file.
+const PLATE_STEP: f64 = 0.005
+
+fn vrml_sides(steps: i64, least: f64) -> VrmlSides { VrmlSides { most: high(8, steps * 2), least, longest: least * 2.0 } }
+
+// VRML_LAYER::AppendCircle. Lengths are in units of the file, which has `unit` nanometres in one.
+fn vrml_circle(at: P, r: f64, s: VrmlSides, unit: f64) -> Vec<P> {
+    let n = (PI * 2.0 * r / s.least).to_i64()
+    if n > s.most { n = if n > 2 * s.most { (PI * 2.0 * r / s.longest).to_i64() } else { n / 2 } }
+    n = high(6, n)
+    if n % 2 == 1 { n += 1 }
+    let out: Vec<P> = []
+    let step = PI * 2.0 / n.to_f64()
+    for k in 0..n {
+        let a = step * k.to_f64()
+        out.push(P { x: at.x + near(r * std.f64.cos(a) * unit), y: at.y + near(r * std.f64.sin(a) * unit) })
+    }
+    out
+}
+
+// VRML_LAYER::calcNSides for half a round.
+fn cap_sides(r: f64, s: VrmlSides) -> i64 {
+    let most = high(3, s.most)
+    let n = (r * PI / s.least).to_i64()
+    if n > most { n = if n < 2 * most { n / 2 } else { (n.to_f64() * s.least / s.longest).to_i64() } }
+    n = high(3, n)
+    if n % 2 == 0 { n + 1 } else { n }
+}
+
+// VRML_LAYER::AddSlot.
+fn vrml_slot(at: P, length: f64, width: f64, degrees: f64, s: VrmlSides, unit: f64) -> Vec<P> {
+    let (long, wide, turn) = (length, width, degrees * PI / 180.0)
+    if wide > long {
+        turn += PI / 2.0
+        long = width
+        wide = length
+    }
+    let r = wide / 2.0
+    let arm = long / 2.0 - r
+    let n = cap_sides(r, s)
+    let out: Vec<P> = []
+    for side in [1.0f64, -1.0f64] {
+        let (cx, cy) = (side * std.f64.cos(turn) * arm, side * std.f64.sin(turn) * arm)
+        for k in 0..n + 1 {
+            let a = turn + side * PI / 2.0 - PI * k.to_f64() / n.to_f64()
+            // The file has y up.
+            out.push(P { x: at.x + near((cx + r * std.f64.cos(a)) * unit), y: at.y - near((cy + r * std.f64.sin(a)) * unit) })
+        }
+    }
+    out
+}
+
+fn VrmlAreas.well(mut v: VrmlAreas, mut holes: PolySet, hole: [P], wall: [P]) {
+    for p in hole { v.plated.insert((p.x, p.y)) }
+    holes.add(hole)
+    v.wells.add(wall)
+}
+
+/// The edges of the board and whether they are sound, or the box KiCad takes where they do not close, without the cutouts of its parts.
+/// With `arcs` cutouts that cross are not sound, as where KiCad keeps the arcs.
+pub fn BoardPlot.edges_or_box(mut b: BoardPlot, arcs: bool = false) -> (PolySet, bool) fails { Unsupported } {
+    let own = b.edge_polys(false, arcs)?
+    if !own.polys.is_empty() { return (own, true) }
+    let r = b.whole_area(true, true)?
+    if r.w == 0 || r.h == 0 { r = b.whole_area(true, false)? }
+    if r.w == 0 || r.h == 0 { r = Box { x: r.x - 1000000, y: r.y - 1000000, w: r.w + 2000000, h: r.h + 2000000 } }
+    let out = PolySet.new()
+    out.add([P { x: r.x, y: r.y }, P { x: r.x, y: r.bottom() }, P { x: r.right(), y: r.bottom() }, P { x: r.right(), y: r.y }])
+    let slots = b.slot_polys()?
+    if slots.polys.is_empty() { (move out, false) } else { (out.with(.Subtract, slots), b.has_only_slots()?) }
+}
+
+/// The areas of a board with these edges. `unit` is how many nanometres the file has in one of its units.
+pub fn BoardPlot.vrml_areas(mut b: BoardPlot, edges: PolySet, unit: f64) -> VrmlAreas fails { Unsupported } {
+    b.drew = []
+    for _ in 0..b.parts.len() { b.drew.push(false) }
+    let out = VrmlAreas { body: PolySet.new(), layers: [], wells: PolySet.new(), plated: Set.new() }
+    let holes = PolySet.new()
+    // Cutouts are holes like any other, so an island in one is lost, in KiCad too.
+    for poly in edges.polys {
+        for k in 0..poly.len() { if k == 0 { out.body.add(poly[0]) } else { holes.add(poly[k]) } }
+    }
+    let error = near(0.005 / (unit / 1000000.0) * 1000000.0)
+    for t in b.vias {
+        let ends = b.d.kid(t.node, "layers")
+        let (from, to) = (layer_number(b.d.word(ends, 0)), layer_number(b.d.word(ends, 1)))
+        // KiCad leaves out buried ones and takes all others right through.
+        if from != F_CU && to != F_CU && from != B_CU && to != B_CU { continue }
+        let drill = b.d.length(t.node, "drill")
+        if drill <= 0 { continue }
+        let r = drill.to_f64() / unit / 2.0
+        let steps = arc_sides(drill, error, 360.0)
+        let ring = vrml_circle(b.d.spot(t.node, "at"), r, vrml_sides(steps, PI * 2.0 * r / steps.to_f64()), unit)
+        out.well(mut holes, ring, ring)
+    }
+    for k in 0..b.parts.len() {
+        for x in 0..b.parts[k].pads.len() {
+            let i = b.parts[k].pads[x].node
+            let (size, slot) = b.hole(i)
+            if size.x <= 0 || size.y <= 0 { continue }
+            let at = b.parts[k].world(b.d.spot(i, "at"))
+            let angle = b.d.real(b.d.kid(i, "at"), 2)
+            let (w, h) = (size.x.to_f64() / unit, size.y.to_f64() / unit)
+            let r = std.f64.min(w, h) / 2.0
+            // KiCad counts the sides of a radius in millimetres as if it were one in nanometres: always eight.
+            let s = vrml_sides(8, PI * r / 8.0)
+            let plated = b.d.word(i, 1) != "np_thru_hole"
+            let more = if plated { PLATE_STEP } else { 0.0 }
+            let hole = if slot { vrml_slot(at, w + more, h + more, angle, s, unit) } else { vrml_circle(at, r + more, s, unit) }
+            if !plated {
+                holes.add(hole)
+                continue
+            }
+            out.well(mut holes, hole, if slot { vrml_slot(at, w, h, angle, s, unit) } else { vrml_circle(at, r, s, unit) })
+        }
+    }
+    let cut = holes.with(.Union, PolySet.new())
+    out.body = out.body.with(.Subtract, cut)
+    out.wells = out.wells.with(.Union, PolySet.new())
+    for l in [F_CU, F_PASTE, F_MASK, B_CU, B_PASTE, B_MASK, F_SILK, B_SILK] {
+        let all = b.contours(l)?
+        let area = if l == F_MASK || l == B_MASK { edges.with(.Subtract, all) } else { all.with(.Intersect, edges) }
+        out.layers.push((l, area.with(.Subtract, cut)))
+    }
+    out
+}
+
+test "rounds and slots of VRML have the corners KiCad gives them" {
+    let unit = 1000000.0
+    // A via of 0.3 mm: 23 steps of its diameter, evened to 24 or 22.
+    let steps = arc_sides(300000, 5000, 360.0)
+    let via = vrml_circle(P { x: 0, y: 0 }, 0.15, vrml_sides(steps, PI * 0.3 / steps.to_f64()), unit)
+    assert via.len() % 2 == 0 && via.len().to_i64() - steps <= 1 && steps - via.len().to_i64() <= 1
+    // The hole of a pad has sixteen sides, and eight where the step about it is a large part of it.
+    let pad = vrml_sides(8, PI * 0.5 / 8.0)
+    assert vrml_circle(P { x: 0, y: 0 }, 0.505, pad, unit).len() == 16
+    assert vrml_circle(P { x: 0, y: 0 }, 0.055, vrml_sides(8, PI * 0.05 / 8.0), unit).len() == 8
+    // Nine sides on each end of a slot.
+    let slot = vrml_slot(P { x: 0, y: 0 }, 1.0, 2.0, 0.0, pad, unit)
+    assert slot.len() == 20
+    let (top, right) = (0i64, 0i64)
+    for p in slot { top = high(top, p.y); right = high(right, p.x) }
+    assert right == 500000 && top > 990000 && top <= 1000000
+}

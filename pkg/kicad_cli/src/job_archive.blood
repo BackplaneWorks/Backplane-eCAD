@@ -125,11 +125,22 @@ pub fn finish(dir: str, dest: str, success: bool, directories: bool = false, emp
 }
 
 /// Moves what the jobs of a folder destination wrote to that folder, over files of the same name, except
-/// for the files of `kept`.
+/// for the files of `kept`. Nothing is moved where a report would take the place of a design.
 pub fn deliver(dir: str, dest: str, kept: [str] = []) -> bool needs { std.sys.Fs } {
-    let ok = move_all(dir, dest, kept)
+    let ok = clash(dir, dest, kept).is_none() && move_all(dir, dest, kept)
     std.sys.Fs.remove_tree(dir) catch { _ => return false }
     ok
+}
+
+/// A design in `to` whose place something else in `from` would take.
+fn clash(from: str, to: str, kept: [str]) -> Option<str> needs { std.sys.Fs } {
+    for entry in std.sys.Fs.list(from) catch { _ => return .None } {
+        if entry.name == "." || entry.name == ".." { continue }
+        let (a, b) = (within(from, entry.name), within(to, entry.name))
+        if entry.kind == .Dir { if clash(a, b, kept) is .Some(c) { return .Some(c) } }
+        else if !kept.any({ k => k == a }) && kicad_cli.paths.move_destroys_design(a, b) { return .Some(b) }
+    }
+    .None
 }
 
 fn move_all(from: str, to: str, kept: [str]) -> bool needs { std.sys.Fs } {
@@ -145,4 +156,21 @@ fn move_all(from: str, to: str, kept: [str]) -> bool needs { std.sys.Fs } {
         }
     }
     true
+}
+
+test "a folder with a report named like a design is not delivered, and copies of designs are" {
+    provide { std.sys.MemFs() } {
+        for d in ["/job/sub", "/out/sub"] { std.sys.Fs.make_dir_all(d)? }
+        let files = [("/out/sub/a.kicad_pcb", "(kicad_pcb 1)"), ("/job/a.txt", "x"), ("/job/sub/a.kicad_pcb", "** report **")]
+        for (path, text) in files { std.sys.Fs.write(path, std.bytes.of_str(text))? }
+        assert !deliver("/job", "/out", [])
+        assert std.sys.Fs.read_text("/out/sub/a.kicad_pcb")? == "(kicad_pcb 1)" && std.sys.Fs.list("/out")?.len() == 1
+        std.sys.Fs.make_dir_all("/job/sub")?
+        for (path, text) in files { if path != "/out/sub/a.kicad_pcb" { std.sys.Fs.write(path, std.bytes.of_str(text))? } }
+        assert deliver("/job", "/out", ["/job/sub/a.kicad_pcb"])
+        assert std.sys.Fs.read_text("/out/sub/a.kicad_pcb")? == "(kicad_pcb 1)" && std.sys.Fs.list("/out")?.len() == 2
+        std.sys.Fs.make_dir_all("/job/sub")?
+        std.sys.Fs.write("/job/sub/a.kicad_pcb", std.bytes.of_str("(kicad_pcb 2)"))?
+        assert deliver("/job", "/out", []) && std.sys.Fs.read_text("/out/sub/a.kicad_pcb")? == "(kicad_pcb 2)"
+    }
 }

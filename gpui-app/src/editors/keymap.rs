@@ -2,6 +2,7 @@
 //! schematic and fills zones on a board).
 //! One departure: Ctrl+Shift+Z is redo in both editors, so a board's zone tool is on Shift+Z.
 use crate::ui::EditorMode;
+use super::pane::finish_route::Taking;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -14,6 +15,8 @@ pub enum Command {
     Cancel,
     Finish,
     StepBack,
+    /// The last number or letters of the selected labels or texts, or with `place` 1 those before them.
+    Increment { by: i64, place: usize },
     Delete,
     Move,
     Drag,
@@ -24,12 +27,24 @@ pub enum Command {
     Copy,
     CopyText,
     Paste,
+    PasteSpecial,
+    NetNavigator,
+    FindNet,
+    /// The next item on the net that stands out, or the one before.
+    NetItem(bool),
     Rotate,
     RotateBack,
     /// To any angle, with the pointer or typed.
     RotateFreely,
     Flip,
     FlipVertical,
+    /// On the side they are on, which X and Y do on sheets.
+    MirrorAcross,
+    MirrorDown,
+    /// About a line that two clicks draw.
+    MirrorAbout,
+    /// Tracks take the width of the one they start on, or do not.
+    StartingWidth,
     Properties,
     Place,
     Wire,
@@ -76,6 +91,16 @@ pub enum Command {
     TuneSkew,
     Via,
     Posture,
+    /// At what angles lines run, or the next of these.
+    LineMode(Option<super::line_modes::Lines>),
+    /// What an arc keeps when one of its points is pulled, or the next of these.
+    ArcMode(Option<super::arc_edit::ArcEdit>),
+    /// Draw arcs this way, or the next one.
+    DrawArcs(Option<super::arc_draw::ArcDraw>),
+    /// The other one of the two arcs that the points of the one being drawn leave.
+    TurnArc,
+    /// The arrows of the dimension being drawn point the other way.
+    SwitchArrows,
     Zone,
     FillZones,
     RuleArea,
@@ -83,9 +108,25 @@ pub enum Command {
     Measure,
     Dimension,
     Highlight,
+    ToggleNetHighlight,
+    ToggleLastNetHighlight,
+    ClearHighlight,
     Find,
     FindNext,
+    FindPrevious,
     Replace,
+    GroupItems,
+    UngroupItems,
+    AddToGroup,
+    RemoveFromGroup,
+    EnterGroup,
+    LeaveGroup,
+    EditReference,
+    EditValue,
+    EditFootprint,
+    ShowDatasheet,
+    EditInLibrary,
+    ClearLocalRatsnest,
     ChangeSymbol,
     UpdateSymbols,
     ChangeFootprint,
@@ -97,6 +138,8 @@ pub enum Command {
     Open,
     Save,
     SaveAs,
+    SaveCopy,
+    Revert,
     Fit,
     FitSelection,
     ZoomIn,
@@ -110,10 +153,12 @@ pub enum Command {
     PlanPlane,
     FrontLayer,
     BackLayer,
+    InnerLayer(u8),
     Page(EditorMode),
     UpdatePcb,
     UpdateSchematic,
     Palette,
+    ListHotkeys,
     Print,
     Export,
     SelectGroup,
@@ -132,8 +177,32 @@ pub enum Command {
     AutoplaceFields,
     GrabUnconnected,
     MoveEach,
+    /// The selection by a point of it that is clicked first.
+    MoveByPoint,
+    CopyByPoint,
+    /// A footprint by its reference.
+    FindToMove,
+    /// Fewer corners in the selected tracks.
+    OptimizeTracks,
+    MatchProperties,
+    /// The selected footprints side by side.
+    PackToMove,
     Skip,
     LayerToggle,
+    /// The next preset of the two layers that `LayerToggle` goes between.
+    NextLayerPair,
+    /// Of the lines being drawn: thicker, or thinner.
+    LineWidth { up: bool },
+    /// Ask for the width of tracks and the size of vias.
+    CustomSizes,
+    /// How tracks bend: this way, or the next one there is.
+    TrackCorners(Option<super::track_corners::Corners>),
+    /// Of the bumps that make a track longer.
+    BumpStep { spacing: bool, up: bool },
+    /// Of the track being drawn: on to the nearest open end, or go on from there.
+    AttemptFinish,
+    RouteFromEnd,
+    RouteSelected(super::pane::finish_route::Taking),
     BlindVia,
     MicroVia,
     ViaTo(super::pane::ViaSort),
@@ -157,7 +226,58 @@ pub enum Command {
     ViaNext,
     ViaPrevious,
     LayerNext,
+    /// The selected tracks go to the copper layer after or before the active one, which goes there too.
+    TracksToNext,
+    TracksToPrevious,
+    /// The selected tracks and vias take the sizes that the next ones would have.
+    TracksSized,
     LayerPrevious,
+    HighContrastMode,
+    HighContrastModeCycle,
+    FlipBoard,
+    ToggleCursor,
+    CursorSmall,
+    CursorFull,
+    Cursor45,
+    MagneticSnapActiveLayer,
+    MagneticSnapAllLayers,
+    MagneticSnapToggle,
+    ToggleGridOverrides,
+    GridFast1,
+    GridFast2,
+    GridFastCycle,
+    ImperialUnits,
+    TogglePolarCoords,
+    ZoomCenter,
+    ZoomTool,
+    UndoZoom,
+    RedoZoom,
+    TrackDisplayMode,
+    ViaDisplayMode,
+    PadDisplayMode,
+    GraphicOutlines,
+    TextOutlines,
+    LayerAlphaInc,
+    LayerAlphaDec,
+    RatsnestLineMode,
+    /// Which nets have their missing connections shown.
+    NetLines(super::pane::hidden_nets::Lines),
+    RatsnestModeCycle,
+    LocalRatsnestTool,
+    NetColorModeCycle,
+    ZoneDisplayFilled,
+    ZoneDisplayOutlines,
+    ZoneDisplayFractured,
+    ZoneDisplayTriangulated,
+    ZoneDisplayToggle,
+    CursorStep { dx: i8, dy: i8, fast: bool },
+    CursorClick,
+    CursorDblClick,
+    ToggleBoundingBoxes,
+    ShowErcErrors,
+    ShowErcWarnings,
+    ShowErcExclusions,
+    AnnotateAuto,
     /// The same document again in a new pane.
     SplitRight,
     SplitDown,
@@ -175,7 +295,7 @@ impl Command {
     /// These work on every page.
     pub fn of_panes(self) -> bool {
         use Command::*;
-        matches!(self, Open | SplitRight | SplitDown | Beside(_) | ClosePane | NextPane | NextTab | PreviousTab | CloseTab)
+        matches!(self, Open | ListHotkeys | SplitRight | SplitDown | Beside(_) | ClosePane | NextPane | NextTab | PreviousTab | CloseTab)
     }
 }
 
@@ -183,14 +303,23 @@ impl Command {
 pub fn command(kind: Kind, key: &str, cmd: bool, shift: bool, alt: bool) -> Option<Command> {
     use Command::*;
     use Kind::*;
+    // Those of the number pad go by names of their own on Linux.
+    let key = match key {
+        "add" => "+",
+        "subtract" => "-",
+        key => key,
+    };
     Some(match (cmd, shift, alt, key) {
         (false, false, false, "escape") => Cancel,
-        (false, false, false, "enter" | "end") => Finish,
+        (false, false, false, "enter") => CursorClick,
+        (false, false, false, "end") => CursorDblClick,
         (false, false, false, "backspace") => StepBack,
         (false, false, false, "tab") if kind == Pcb => Skip,
+        (false, shift, false, "tab") if kind == Schematic => NetItem(!shift),
         (false, false, false, "delete") => Delete,
         (false, false, false, "m") => Move,
         (false, false, false, "g") if kind == Schematic => Drag,
+        (false, false, false, "d") if kind == Schematic => ShowDatasheet,
         (false, false, false, "d") if kind == Pcb => Drag,
         (false, false, false, "g") if kind == Pcb => DragFree,
         (true, false, false, "d") => Duplicate,
@@ -198,6 +327,8 @@ pub fn command(kind: Kind, key: &str, cmd: bool, shift: bool, alt: bool) -> Opti
         (true, false, false, "c") => Copy,
         (true, true, false, "c") if matches!(kind, Schematic | Pcb) => CopyText,
         (true, false, false, "v") => Paste,
+        // While a track is drawn it is a microvia stack.
+        (true, true, false, "v") if matches!(kind, Schematic | Pcb) => PasteSpecial,
         (false, false, false, "r") => Rotate,
         (false, true, false, "r") => RotateBack,
         (true, false, false, "r") if kind == Pcb && !cfg!(target_os = "macos") => RotateFreely,
@@ -205,16 +336,23 @@ pub fn command(kind: Kind, key: &str, cmd: bool, shift: bool, alt: bool) -> Opti
         (false, false, false, "x") if kind == Schematic => Flip,
         (false, false, false, "y") if kind == Schematic => FlipVertical,
         (false, false, false, "f") if kind == Pcb => Flip,
+        (false, false, false, "f") if kind == Schematic => EditFootprint,
         (false, false, false, "e") => Properties,
+        (true, true, false, "e") if matches!(kind, Schematic | Pcb) => EditInLibrary,
         (false, false, false, "a") => Place,
         (false, false, false, "w") if kind == Schematic => Wire,
         (false, false, false, "b") if kind == Schematic => Bus,
         (false, false, false, "l") if kind == Schematic => Label,
         (true, false, false, "l") if kind == Schematic => GlobalLabel,
         (false, false, false, "h") if kind == Schematic => HierLabel,
+        (false, false, false, "h") if kind == Pcb => HighContrastModeCycle,
+        (false, false, false, "k") if kind == Pcb => TrackDisplayMode,
+        (false, _, false, "}") if kind == Pcb => LayerAlphaInc,
+        (false, _, false, "{") if kind == Pcb => LayerAlphaDec,
         (false, false, false, "s") if kind == Schematic => Sheet,
         (false, false, false, "j") if kind == Schematic => Junction,
         (false, false, false, "q") if kind == Schematic => NoConnect,
+        (false, false, false, "q") => CustomSizes,
         (false, false, false, "t") if kind == Schematic => Text,
         (true, true, false, "t") if kind == Pcb => Text,
         (false, false, false, "x") if kind == Pcb => Route,
@@ -223,12 +361,21 @@ pub fn command(kind: Kind, key: &str, cmd: bool, shift: bool, alt: bool) -> Opti
         (false, false, false, "8") if kind == Pcb => TunePair,
         (false, false, false, "9") if kind == Pcb => TuneSkew,
         (false, false, false, "v") if kind == Pcb => LayerToggle,
+        (false, true, false, "v") if kind == Pcb => NextLayerPair,
+        (false, false, false, "1") if kind == Pcb => BumpStep { spacing: true, up: true },
+        (false, false, false, "2") if kind == Pcb => BumpStep { spacing: true, up: false },
+        (false, false, false, "3") if kind == Pcb => BumpStep { spacing: false, up: true },
+        (false, false, false, "4") if kind == Pcb => BumpStep { spacing: false, up: false },
+        (false, true, false, "x") if kind == Pcb => RouteSelected(Taking::Near),
+        (false, true, false, "e") if kind == Pcb => RouteSelected(Taking::Far),
+        (false, true, false, "f") if kind == Pcb => RouteSelected(Taking::Alone),
+        (false, false, false, "v") if kind == Schematic => EditValue,
         (false, true, true, "v") if kind == Pcb => BlindVia,
-        (true, true, false, "v") if kind == Pcb => StackHere,
         (false, true, false, ",") | (false, _, false, "<") if kind == Pcb => ViaTo(super::pane::ViaSort::Through),
         (false, true, true, ",") | (false, _, true, "<") if kind == Pcb => ViaTo(super::pane::ViaSort::Blind),
         (true, true, false, "x") if kind == Pcb => Via,
         (false, _, false, "/") => Posture,
+        (false, false, true, "/") if matches!(kind, Schematic | Pcb) => DrawArcs(None),
         (false, true, false, "z") if kind == Pcb => Zone,
         (true, true, false, "k") if matches!(kind, Schematic | Pcb) => RuleArea,
         (false, false, false, "b") if kind == Pcb => FillZones,
@@ -236,11 +383,22 @@ pub fn command(kind: Kind, key: &str, cmd: bool, shift: bool, alt: bool) -> Opti
         (true, true, false, "m") => Measure,
         (true, true, false, "h") if kind == Pcb => Dimension,
         (false, false, false, "`") => Highlight,
+        (false, false, true, "`") if kind == Pcb => ToggleNetHighlight,
+        (false, false, false, "~") | (false, true, false, "`") => ClearHighlight,
         // Shift is how some keyboards type it.
         (false, _, false, ";") => Comment,
         (true, false, false, "f") => Find,
         (false, false, false, "f3") => FindNext,
+        (false, false, true, "f3") => FindPrevious,
         (true, false, true, "f") if kind == Schematic => Replace,
+        (false, false, false, "up") => CursorStep { dx: 0, dy: -1, fast: false },
+        (false, false, false, "down") => CursorStep { dx: 0, dy: 1, fast: false },
+        (false, false, false, "left") => CursorStep { dx: -1, dy: 0, fast: false },
+        (false, false, false, "right") => CursorStep { dx: 1, dy: 0, fast: false },
+        (true, false, false, "up") => CursorStep { dx: 0, dy: -1, fast: true },
+        (true, false, false, "down") => CursorStep { dx: 0, dy: 1, fast: true },
+        (true, false, false, "left") => CursorStep { dx: -1, dy: 0, fast: true },
+        (true, false, false, "right") => CursorStep { dx: 1, dy: 0, fast: true },
         (true, false, false, "a") => SelectAll,
         (true, false, false, "z") => Undo,
         (true, false, false, "y") => Redo,
@@ -252,16 +410,26 @@ pub fn command(kind: Kind, key: &str, cmd: bool, shift: bool, alt: bool) -> Opti
         (true, false, false, "home") => FitSelection,
         // As KiCad has it on Macs, which have no Insert key.
         (false, false, false, "f1") if kind == Schematic && cfg!(target_os = "macos") => RepeatLast,
+        // Except on a Mac KiCad has these for tracks, and zooms with F1 and F2.
+        (true, _, false, "+") | (true, true, false, "=") if kind == Pcb && !cfg!(target_os = "macos") => TracksToNext,
+        (true, false, false, "-") if kind == Pcb && !cfg!(target_os = "macos") => TracksToPrevious,
         (false, _, false, "f1") | (true, _, false, "=" | "+") => ZoomIn,
         (false, false, false, "f2") | (true, false, false, "-") => ZoomOut,
+        (false, false, false, "f4") => ZoomCenter,
+        (true, false, false, "f5") => ZoomTool,
         (false, false, false, "n") => GridNext,
         (false, true, false, "n") => GridPrevious,
+        (true, true, false, "g") => ToggleGridOverrides,
+        (false, true, false, "s") if kind == Pcb => MagneticSnapToggle,
         (true, false, false, "u") => Units,
         (false, false, false, "space") => ResetOrigin,
+        (false, true, false, "space") if matches!(kind, Schematic | Pcb) => LineMode(None),
+        (true, false, false, "space") if matches!(kind, Schematic | Pcb) => ArcMode(None),
         (true, true, false, "r") if kind == Pcb => PlanView,
         (true, true, false, "b") if kind == Pcb => PlanCorridor,
         (true, true, false, "n") if kind == Pcb => PlanPlane,
         (false, false, false, "u") if kind == Pcb => SelectConnection,
+        (false, false, false, "u") if kind == Schematic => EditReference,
         (true, false, false, "b") if kind == Pcb => UnfillAll,
         (false, true, false, "c") if kind == Pcb => CutZone,
         (true, true, false, ".") | (true, _, false, ">") if kind == Pcb => SimilarZone,
@@ -275,6 +443,9 @@ pub fn command(kind: Kind, key: &str, cmd: bool, shift: bool, alt: bool) -> Opti
         (false, false, true, "s") if kind == Schematic => SwapPlaces,
         (false, true, false, "o") if kind == Pcb => GrabUnconnected,
         (true, false, false, "m") if kind == Pcb => MoveEach,
+        (false, false, false, "t") if kind == Pcb => FindToMove,
+        (false, true, false, "t") if kind == Pcb => OptimizeTracks,
+        (false, false, false, "p") if kind == Pcb => PackToMove,
         (false, true, false, "m") if kind == Pcb => MoveExactly,
         (false, true, false, "p") if kind == Pcb => PositionRelative,
         (true, false, false, "t") if kind == Pcb => CreateArray,
@@ -296,6 +467,7 @@ pub fn command(kind: Kind, key: &str, cmd: bool, shift: bool, alt: bool) -> Opti
         (false, false, true, "4") => Page(EditorMode::Symbol),
         (false, false, true, "5") => Page(EditorMode::Footprint),
         (false, false, false, "f8") => UpdatePcb,
+        (true, false, false, "f1") => ListHotkeys,
         (true, false, false, "k") | (true, true, false, "p") => Palette,
         (true, false, false, "p") if matches!(kind, Pcb | Schematic) => Print,
         (true, false, false, "e") => Export,
@@ -324,11 +496,46 @@ mod tests {
         assert_eq!(at(Kind::Pcb, "w"), Some(Command::WidthNext));
         assert_eq!(at(Kind::Pcb, "l"), Some(Command::ToggleLock));
         assert_eq!(at(Kind::Schematic, "l"), Some(Command::Label));
-        assert_eq!(at(Kind::Schematic, "u"), None);
+        assert_eq!(at(Kind::Pcb, "h"), Some(Command::HighContrastModeCycle));
+        assert_eq!(at(Kind::Schematic, "h"), Some(Command::HierLabel));
+        assert_eq!(at(Kind::Pcb, "k"), Some(Command::TrackDisplayMode));
+        assert_eq!(at(Kind::Schematic, "k"), None);
+        assert_eq!(command(Kind::Pcb, "}", false, true, false), Some(Command::LayerAlphaInc));
+        assert_eq!(command(Kind::Pcb, "{", false, true, false), Some(Command::LayerAlphaDec));
+        assert_eq!(command(Kind::Pcb, "s", false, true, false), Some(Command::MagneticSnapToggle));
+        assert_eq!(command(Kind::Schematic, "s", false, true, false), None);
+        assert_eq!(command(Kind::Pcb, "g", true, true, false), Some(Command::ToggleGridOverrides));
+        assert_eq!(command(Kind::Schematic, "g", true, true, false), Some(Command::ToggleGridOverrides));
+        assert_eq!(at(Kind::Pcb, "f4"), Some(Command::ZoomCenter));
+        assert_eq!(at(Kind::Schematic, "f4"), Some(Command::ZoomCenter));
+        assert_eq!(at(Kind::Pcb, "enter"), Some(Command::CursorClick));
+        assert_eq!(at(Kind::Schematic, "enter"), Some(Command::CursorClick));
+        assert_eq!(at(Kind::Pcb, "end"), Some(Command::CursorDblClick));
+        assert_eq!(at(Kind::Schematic, "end"), Some(Command::CursorDblClick));
+        assert_eq!(command(Kind::Pcb, "f5", true, false, false), Some(Command::ZoomTool));
+        assert_eq!(command(Kind::Schematic, "f5", true, false, false), Some(Command::ZoomTool));
+        assert_eq!(at(Kind::Schematic, "u"), Some(Command::EditReference));
+        assert_eq!(at(Kind::Schematic, "v"), Some(Command::EditValue));
+        assert_eq!(at(Kind::Schematic, "f"), Some(Command::EditFootprint));
+        assert_eq!(at(Kind::Schematic, "d"), Some(Command::ShowDatasheet));
+        assert_eq!(at(Kind::Pcb, "d"), Some(Command::Drag));
+        assert_eq!(command(Kind::Schematic, "e", true, true, false), Some(Command::EditInLibrary));
+        assert_eq!(command(Kind::Pcb, "e", true, true, false), Some(Command::EditInLibrary));
         // One zooms, the other changes the layer.
-        assert_eq!(command(Kind::Pcb, "-", true, false, false), Some(Command::ZoomOut));
+        assert_eq!(command(Kind::Schematic, "-", true, false, false), Some(Command::ZoomOut));
+        let tracks = !cfg!(target_os = "macos");
+        assert_eq!(command(Kind::Pcb, "-", true, false, false), Some(if tracks { Command::TracksToPrevious } else { Command::ZoomOut }));
+        assert_eq!(command(Kind::Pcb, "=", true, true, false), Some(if tracks { Command::TracksToNext } else { Command::ZoomIn }));
+        assert_eq!(command(Kind::Pcb, "=", true, false, false), Some(Command::ZoomIn));
+        for (pad, main) in [("add", "+"), ("subtract", "-")] {
+            for cmd in [true, false] {
+                assert_eq!(command(Kind::Pcb, pad, cmd, false, false), command(Kind::Pcb, main, cmd, false, false));
+            }
+        }
         assert_eq!(at(Kind::Pcb, "-"), Some(Command::LayerPrevious));
         assert_eq!(command(Kind::Pcb, "z", false, true, false), Some(Command::Zone));
+        assert_eq!(command(Kind::Pcb, "f1", true, false, false), Some(Command::ListHotkeys));
+        assert_eq!(command(Kind::Schematic, "f1", true, false, false), Some(Command::ListHotkeys));
         assert_eq!(command(Kind::Pcb, "z", true, true, false), Some(Command::Redo));
         assert_eq!(command(Kind::Schematic, "z", true, true, false), Some(Command::Redo));
     }

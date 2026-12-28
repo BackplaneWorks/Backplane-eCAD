@@ -1,6 +1,7 @@
 //! Drawing sheets, their pins and net class flags: what is asked, and the files of new sheets.
 use super::*;
 use crate::editors::sexpr::{self, Sexpr};
+use crate::editors::schematic_hierarchy::SheetNode;
 
 /// The file that KiCad's users would give a sheet of this name.
 fn file_for(name: &str) -> String {
@@ -91,7 +92,7 @@ impl KicadBloodPane {
     }
     /// The sheet that a sheet symbol stands for, as it is in the editor or else on disk.
     fn sheet_inside(&mut self, sheet: &Sexpr) -> Result<Option<Sexpr>, String> {
-        let named = sheet.all("property").find(|p| matches!(p.arg(0).as_str(), "Sheetfile" | "Sheet file")).map(|p| p.arg(1)).unwrap_or_default();
+        let named = sheet.sheet_file().unwrap_or_default();
         let file = self.sheet()?.doc.path().parent().unwrap_or(Path::new("")).join(named);
         let open = self.open_schematics().find(|s| is_file(&file, s.doc.path())).map(|s| s.doc.text()).transpose()?;
         let text = match open {
@@ -186,9 +187,14 @@ impl KicadBloodPane {
         self.hierarchy.new_files.retain(|f| f != file);
         self.reread_tree()
     }
-    /// The files of all sheets drawn here that are still on some sheet.
+    /// The files of all sheets drawn here that are still on some sheet of a schematic that is open.
     pub(super) fn make_sheets(&mut self) -> Result<(), String> {
-        let shown: Vec<PathBuf> = self.hierarchy.tree.iter().flat_map(|t| &t.nodes).map(|n| n.file.clone()).collect();
+        self.make_sheets_on(None)
+    }
+    /// The same, of those drawn on these sheets only.
+    pub(super) fn make_sheets_on(&mut self, sheets: Option<&[PathBuf]>) -> Result<(), String> {
+        let on = |t: &HierarchyTree, n: &SheetNode| sheets.is_none_or(|sheets| above(t, n).is_none_or(|a| sheets.iter().any(|s| is_file(s, a))));
+        let shown: Vec<PathBuf> = self.open_trees().flat_map(|t| t.nodes.iter().filter(move |n| on(t, n))).map(|n| n.file.clone()).collect();
         let wanted: Vec<PathBuf> = self.hierarchy.new_files.iter().filter(|f| shown.contains(f)).cloned().collect();
         wanted.iter().try_for_each(|f| self.make_sheet(f))
     }
@@ -201,12 +207,29 @@ impl KicadBloodPane {
     }
 }
 
+/// The file of the sheet that this one is drawn on.
+fn above<'a>(tree: &'a HierarchyTree, node: &SheetNode) -> Option<&'a Path> {
+    let (path, _) = node.instance_path.trim_end_matches('/').rsplit_once('/')?;
+    tree.nodes.iter().find(|n| n.instance_path.trim_end_matches('/') == path).map(|n| n.file.as_path())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{file_for, spare_pins, unplaced, with_ending};
+    use super::{above, file_for, spare_pins, unplaced, with_ending};
     use crate::editors::sexpr::parse;
     use core::prelude::v1::test;
 
+    #[test]
+    fn a_new_sheet_knows_the_sheet_it_is_drawn_on() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sheet = |id: u32, file: &str| format!(r#"(sheet (at 0 0) (size 9 9) (uuid "{id}") (property "Sheetname" "{file}") (property "Sheetfile" "{file}.kicad_sch"))"#);
+        for (name, inside) in [("top", format!("{} {}", sheet(1, "a"), sheet(2, "b"))), ("a", sheet(3, "new")), ("b", String::new())] {
+            std::fs::write(tmp.path().join(name).with_extension("kicad_sch"), format!(r#"(kicad_sch (version 20260306) (uuid "{name}") {inside})"#)).unwrap();
+        }
+        let tree = crate::editors::schematic_hierarchy::HierarchyTree::from_root(&tmp.path().join("top.kicad_sch")).unwrap();
+        let on = |name: &str| above(&tree, tree.nodes.iter().find(|n| n.file.ends_with(name)).unwrap()).map(|f| f.file_name().unwrap().to_str().unwrap());
+        assert_eq!([on("new.kicad_sch"), on("a.kicad_sch"), on("b.kicad_sch")], [Some("a.kicad_sch"), Some("top.kicad_sch"), Some("top.kicad_sch")]);
+    }
     #[test]
     fn a_sheet_gets_a_file_of_its_name() {
         assert_eq!(file_for("Power / 5 V"), "Power___5_V.kicad_sch");

@@ -1110,13 +1110,17 @@ priv fn gather(first_edge: u64, first_face: u64, lift: [f64], mut out: Shape) fa
     }
     for u in uses { if u.0 != 1 || u.1 != 1 { fail Tangled { why: "a side has not two faces" } } }
     let size: Vec<f64> = Vec.filled(n, 0.0f64)
+    let coned: Vec<bool> = Vec.filled(n, false)
     let faces: Vec<Vec<u64>> = []
     for _ in 0..n { faces.push([]) }
     for f in 0..n {
         let r = root(mut up, f)
         size[r] += lift[f]
+        if out.faces[first_face + f].grow != 0.0 { coned[r] = true }
         faces[r].push(first_face + f)
     }
+    // Level faces beside a cone were laid out with other circles than they have now.
+    for r in 0..n { if coned[r] { size[r] = volume(out, Solid { faces: faces[r].clone() }) } }
     let holes: Vec<u64> = []
     let boxes: Vec<(Frame, f64, f64)> = []
     let first = out.solids.len()
@@ -1179,6 +1183,14 @@ pub fn sheet(rings: [Vec<kicad_geom.arcs.Side>], z: f64, mut out: Shape, up: boo
     out.faces.push(Face { flat: true, up, side: kicad_geom.arcs.Side { ax: 0.0, ay: 0.0, bx: 0.0, by: 0.0 }, loops })
 }
 
+/// What stands over or under the wall of a cone, which always looks to its middle.
+priv fn under_cone(shape: Shape, face: Face) -> f64 {
+    let top = face.z
+    for ring in face.loops { for (e, _) in ring { top = std.f64.max(top, std.f64.max(shape.spots[shape.edges[e].a].z, shape.spots[shape.edges[e].b].z)) } }
+    let (h, r, g) = (top - face.z, face.side.r, face.grow)
+    TURN * g * (r * face.z * h + (r + g * face.z) * h * h / 2.0 + g * h * h * h / 3.0)
+}
+
 /// How much room a solid takes, from its level faces.
 pub fn volume(shape: Shape, solid: Solid) -> f64 {
     let out = 0.0
@@ -1186,13 +1198,7 @@ pub fn volume(shape: Shape, solid: Solid) -> f64 {
     for v in solid.voids { for f in v { all.push(f) } }
     for f in all {
         let face = shape.faces[f]
-        if face.grow != 0.0 {
-            // What stands over or under the wall of a cone, which always looks to its middle.
-            let top = face.z
-            for ring in face.loops { for (e, _) in ring { top = std.f64.max(top, std.f64.max(shape.spots[shape.edges[e].a].z, shape.spots[shape.edges[e].b].z)) } }
-            let (h, r, g) = (top - face.z, face.side.r, face.grow)
-            out += TURN * g * (r * face.z * h + (r + g * face.z) * h * h / 2.0 + g * h * h * h / 3.0)
-        }
+        if face.grow != 0.0 { out += under_cone(shape, face) }
         if !face.flat { continue }
         for ring in face.loops {
             let sides: Vec<kicad_geom.arcs.Side> = []
@@ -1301,6 +1307,22 @@ test "cones from both sides that meet, and one through a plated wall" {
     raised([wall, Block { rings: [[kicad_geom.arcs.hoop(0.0, 0.0, 0.4)]], low: -0.1, high: 1.1, cut: true }, cone(0.0, 0.0, 0.2, 2.0, 0.1, 1.9)], mut t)?
     // The wall is whole up to 0.5 and gone from 0.6 on.
     assert t.solids.len() == 1 && t.faces.len() == 4 && near(volume(t, t.solids[0]), TURN / 2.0 * (0.25 * 0.6 - 0.16 * 0.5) - stump(0.1, 0.4, 0.5))
+}
+
+test "a plated wall that ends in a cone is no hollow" {
+    // Its only level face looks down, so the cone must count.
+    let s = Shape {}
+    raised([Block { rings: [[kicad_geom.arcs.hoop(0.0, 0.0, 0.4)]], low: 0.3, high: 1.6 }, Block { rings: [[kicad_geom.arcs.hoop(0.0, 0.0, 0.375)]], low: -0.1, high: 1.7, cut: true }, cone(0.0, 0.0, 1.0, 1.7, 0.0, 0.7)], mut s)?
+    assert s.solids.len() == 1 && s.solids[0].voids.is_empty() && s.faces.len() == 4
+    assert near(volume(s, s.solids[0]), TURN / 2.0 * ((0.16 - 0.140625) * 1.075 + 0.16 * 0.025 - (0.064 - 0.052734375) / 3.0))
+}
+
+test "a land with no more than its upper edge broken" {
+    // The hole is as wide as the cone at the copper's face, which the land stands over a little.
+    let g = std.f64.tan(41.0 * TURN / 360.0)
+    let s = Shape {}
+    raised([Block { rings: [square(-0.85, -0.85, 1.7, 1.7), [kicad_geom.arcs.hoop(0.0, 0.0, 0.5)]], low: 1.0, high: 1.04 }, Block { rings: [[kicad_geom.arcs.hoop(0.0, 0.0, 0.475)]], low: 0.0, high: 2.0, cut: true }, cone(0.0, 0.0, 1.035 - 0.5 / g, 1.535, 0.0, 0.5 + 0.5 * g)], mut s)?
+    assert s.solids.len() == 1 && s.solids[0].voids.is_empty()
 }
 
 test "tracks that end at a cone and reach into it a little" {

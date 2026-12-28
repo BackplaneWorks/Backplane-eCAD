@@ -125,7 +125,7 @@ pub fn ignored_checks(b: pcbnew.board.Board) -> Vec<(str, str)> {
 }
 
 // Findings KiCad's checks tell no rule of.
-const RULELESS: [str; 40] = [
+const RULELESS: [str; 43] = [
     "unconnected_items", "shorting_items", "text_on_edge_cuts", "copper_outside_board", "isolated_copper", "holes_co_located"
     "flex_structure", "flex_bend_keepout", "flex_transition_keepout", "flex_bend_crossing_angle", "flex_stacked_copper"
     "flex_coverlay_opening", "flex_stiffener_clearance", "flex_missing_teardrop", "padstack", "padstack_invalid"
@@ -133,12 +133,13 @@ const RULELESS: [str; 40] = [
     "missing_courtyard", "malformed_courtyard", "pth_inside_courtyard", "npth_inside_courtyard", "item_on_disabled_layer"
     "invalid_outline", "via_stitch_overlap", "lib_footprint_issues", "lib_footprint_mismatch", "unresolved_variable"
     "generic_warning", "generic_error", "copper_sliver", "footprint", "footprint_type_mismatch"
-    "through_hole_pad_without_hole", "footprint_scaled_with_pads", "missing_tuning_profile"
-    "mirrored_text_on_front_layer", "nonmirrored_text_on_back_layer"
+    "through_hole_pad_without_hole", "footprint_scaled_with_pads", "missing_tuning_profile", "net_chain_tuning_profiles"
+    "mirrored_text_on_front_layer", "nonmirrored_text_on_back_layer", "track_not_centered_on_via", "track_on_post_machined_layer"
 ]
 
 /// The rule KiCad makes from the net class of an item, which holds the board's minimum too.
 priv fn class_rule(b: pcbnew.board.Board, s: State, v: Violation) -> Option<str> {
+    if v.items.is_empty() { return .None }
     let it = b.items[v.items[0]]
     let n = s.rules.nets[it.net]
     if n.name.ends_with("\\") { return .None }
@@ -154,6 +155,12 @@ priv fn class_rule(b: pcbnew.board.Board, s: State, v: Violation) -> Option<str>
 
 /// What KiCad's text report says of the rule behind a finding: `DRC_ITEM::GetViolatingRuleDesc`.
 pub fn rule_words(b: pcbnew.board.Board, s: State, v: Violation) -> str {
+    if v.kind == "shorting_items" && v.items.len() == 2 && b.items[v.items[0]].kind is .Text | .Field | .TextBox && b.items[v.items[1]].kind == .Zone {
+        // A knockout text on two zones: a short found by their clearance.
+        let as_gap = v.clone()
+        as_gap.kind = "clearance"
+        return rule_words(b, s, as_gap)
+    }
     for k in RULELESS { if k == v.kind { return "Local override" } }
     if v.kind == "solder_mask_bridge" { return "Rule: board setup solder mask min width" }
     if v.rule != NONE { return "Rule: ${s.rules.rules[v.rule].name}" }
@@ -280,7 +287,10 @@ priv fn source(b: pcbnew.board.Board, s: State, v: Violation) -> str {
     }
     match v.kind {
         "copper_edge_clearance" => { return "board setup constraints edge" }
-        "silk_edge_clearance" | "silk_overlap" | "silk_over_copper" => { return "board setup constraints silk" }
+        // Without a layer for silkscreen that rule is not in force, and nothing asks for the limit.
+        "silk_edge_clearance" | "silk_overlap" | "silk_over_copper" => {
+            return if pcbnew.board.has(b.enabled, pcbnew.board.F_SILK) || pcbnew.board.has(b.enabled, pcbnew.board.B_SILK) { "board setup constraints silk" } else { "" }
+        }
         "courtyards_overlap" => { return "board setup constraints courtyard" }
         "text_height" => { return "board setup constraints silk text height" }
         "line_width" => { return "board setup constraints silk line width" }

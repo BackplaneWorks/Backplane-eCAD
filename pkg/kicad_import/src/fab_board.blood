@@ -509,6 +509,7 @@ pub fn read_fabmaster(data: [u8], file: str, mut told: Vec<Note>) -> Board fails
         f: read_fab_rows(data)?, b: Board.new(), file: file.clone(), layers: Map.new(), pads: Map.new(), customs: Map.new(), shapes: Map.new(), loose: [], held: Map.new(), vias: []
         traces: [], zones: [], refs: [], trace_at: Map.new(), zone_at: Map.new(), ref_at: Map.new(), parts: Map.new(), pins: Map.new(), pin_nets: Map.new(), nets: Set.new()
     }
+    o.b.pro.omit_meta_filename = true
     o.read() catch { Broken { what } => { for n in o.b.notes { told.push(n.clone()) }; fail broken(what) } }
     o.place()?
     let b = o.b.clone()

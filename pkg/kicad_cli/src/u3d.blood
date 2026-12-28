@@ -1,0 +1,210 @@
+namespace kicad_cli.u3d
+
+/// What a file holds: the name of a part, whether it belongs to the board itself, and where which of the meshes is.
+pub struct Part { pub name: str, pub board: bool, pub mesh: u64, pub at: Vec<f64> }
+
+/// A file, and the box around everything in it in millimetres.
+pub struct Model { pub data: std.bytes.Bytes, pub low: [f64; 3], pub high: [f64; 3] }
+
+/// All there is of one colour in a part.
+priv struct Mesh { name: str, parent: str, color: [f32; 4], spots: Vec<f32> = [], corners: Vec<u32> = [] }
+
+priv const HEADER: u64 = 0x00443355
+priv const CHAIN: u64 = 0xffffff14
+priv const GROUP: u64 = 0xffffff21
+priv const NODE: u64 = 0xffffff22
+priv const DECLARATION: u64 = 0xffffff31
+priv const CONTINUATION: u64 = 0xffffff3b
+priv const SHADING: u64 = 0xffffff45
+priv const SHADER: u64 = 0xffffff53
+priv const MATERIAL: u64 = 0xffffff54
+
+/// The words each part has in the tree. No two may be the same, so a second one gets a number.
+priv fn told_apart(parts: [Part]) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Map<str, u64> = Map.new()
+    for p in parts {
+        let name = if p.name.is_empty() { "NoName" } else { p.name.clone() }
+        let n = (seen.lookup(name) ?? 0) + 1
+        seen.insert(name.clone(), n)
+        out.push(if n > 1 { "$name$n" } else { name })
+    }
+    out
+}
+
+/// What Open Cascade paints a face of a model that has no colour. After a face with one it goes on with that colour in
+/// KiCad's files; here it is always this one.
+priv const UNSTYLED: [f32; 4] = [1.0, 1.0, 0.0, 1.0]
+
+/// The meshes of a part, one for each colour it has, in millimetres with the height upwards.
+priv fn collected(p: Part, name: str, prims: [kicad_cli.models3d_glb.GlbPrim], mut out: Vec<Mesh>, mut low: [f64; 3], mut high: [f64; 3]) {
+    let start = out.len()
+    let mirrored = kicad_cli.models3d_glb.turned_inside_out(p.at.view_of())
+    for pr in prims {
+        if pr.lines || pr.indices.is_empty() { continue }
+        let color: [f32; 4] = if pr.unstyled { UNSTYLED } else { [pr.r, pr.g, pr.b, pr.a] }
+        let which = out.len()
+        for k in start..out.len() { if out[k].color == color { which = k; break } }
+        if which == out.len() { out.push(Mesh { name: "${name}_${which - start}", parent: name.clone(), color }) }
+        let first = (out[which].spots.len() / 3).to_u32()
+        for i in 0..pr.positions.len() / 3 {
+            let q = kicad_cli.models3d_glb.placed(pr.positions.view_of(), i.to_u32(), p.at.view_of())
+            let spot = [q.x, q.y, q.z]
+            for k in 0..3u64 {
+                low[k] = std.f64.min(low[k], spot[k])
+                high[k] = std.f64.max(high[k], spot[k])
+                out[which].spots.push(spot[k].to_f32())
+            }
+        }
+        for i in 0..pr.indices.len() / 3 {
+            out[which].corners.push(first + pr.indices[3 * i])
+            out[which].corners.push(first + pr.indices[3 * i + (if mirrored { 2 } else { 1 })])
+            out[which].corners.push(first + pr.indices[3 * i + (if mirrored { 1 } else { 2 })])
+        }
+    }
+}
+
+priv fn Bits.parent(mut b: Bits, name: str) {
+    if name.is_empty() { b.u32(0); return }
+    b.u32(1)
+    b.text(name)
+    for k in 0..16u64 { b.f32(if k % 5 == 0 { 1.0 } else { 0.0 }) }
+}
+
+/// A chain of blocks under a name. `sort` is 0 for places in the tree and 1 for meshes.
+priv fn put_chain(name: str, sort: u64, blocks: [(u64, std.bytes.Bytes)], mut out: std.bytes.Bytes) {
+    let b = bits()
+    b.text(name)
+    b.u32(sort)
+    b.u32(0)
+    b.align()
+    b.u32(blocks.len())
+    for (kind, data) in blocks { put_block(kind, data, mut b.out) }
+    put_block(CHAIN, b.finish(), mut out)
+}
+
+priv fn put_look(m: Mesh, mut out: std.bytes.Bytes) {
+    let b = bits()
+    b.text("s_${m.name}")
+    b.u32(1)
+    b.f32(0.0)
+    // Every opacity passes, colours blend by it, and the first pass is the only one.
+    for v in [0x617u64, 0x606, 1, 0, 0] { b.u32(v) }
+    b.text("m_${m.name}")
+    put_block(SHADER, b.finish(), mut out)
+    let c = bits()
+    c.text("m_${m.name}")
+    // It says its colour, gloss, reflection and opacity.
+    c.u32(0x36)
+    for v in [0.0f32, 0.0, 0.0, m.color[0], m.color[1], m.color[2], 0.2, 0.2, 0.2, 0.0, 0.0, 0.0, 0.32, m.color[3]] { c.f32(v) }
+    put_block(MATERIAL, c.finish(), mut out)
+}
+
+priv fn declared(m: Mesh) -> std.bytes.Bytes {
+    let b = bits()
+    let (spots, faces) = (m.spots.len() / 3, m.corners.len() / 3)
+    b.text("n_${m.name}")
+    b.u32(0)
+    b.u32(1)
+    // Corners have no outward direction or colour of their own.
+    for v in [faces, spots, 0, 0, 0, 0, 1, 0, 0, 0, 0, spots, 300, 300, 300] { b.u32(v) }
+    for v in [0.001f32, 0.001, 0.001, 0.001, 0.001, 0.9, 0.5, 0.985] { b.f32(v) }
+    b.u32(0)
+    b.finish()
+}
+
+priv fn continued(m: Mesh) -> std.bytes.Bytes {
+    let b = bits()
+    let spots = m.spots.len() / 3
+    b.text("n_${m.name}")
+    for v in [0u64, m.corners.len() / 3, spots, 0, 0, 0, 0] { b.u32(v) }
+    for v in m.spots { b.f32(v) }
+    for i in 0..m.corners.len() {
+        if i % 3 == 0 { b.shading() }
+        b.one_of(m.corners[i].to_u64(), spots)
+    }
+    b.finish()
+}
+
+/// The parts of a board as a Universal 3D file, each under "Board" or "Components".
+pub fn model(parts: [Part], meshes: [Vec<kicad_cli.models3d_glb.GlbPrim>]) -> Model {
+    let (low, high): ([f64; 3], [f64; 3]) = ([1e300, 1e300, 1e300], [-1e300, -1e300, -1e300])
+    let names = told_apart(parts)
+    let all: Vec<Mesh> = []
+    let groups: Vec<(u64, std.bytes.Bytes)> = []
+    for (name, under) in [("Board", ""), ("Components", "")] {
+        let b = bits()
+        b.text(name)
+        b.parent(under)
+        groups.push((GROUP, b.finish()))
+    }
+    for k in 0..parts.len() {
+        let under = if parts[k].board { "Board" } else { "Components" }
+        let b = bits()
+        b.text(names[k])
+        b.parent(if names[k] == under { "" } else { under })
+        groups.push((GROUP, b.finish()))
+        collected(parts[k], names[k], meshes[parts[k].mesh].view_of(), mut all, mut low, mut high)
+    }
+    all.sort_by(|a, b| a.name.cmp(b.name))
+    let first = std.bytes.Bytes.new()
+    let rest = std.bytes.Bytes.new()
+    put_chain("groups", 0, groups, mut first)
+    for m in all {
+        let name = "n_${m.name}"
+        let node = bits()
+        node.text(m.name)
+        node.parent(m.parent)
+        node.text(name)
+        // Seen from the front and the back.
+        node.u32(3)
+        let shade = bits()
+        shade.text(name)
+        for v in [1u64, 15, 1, 1] { shade.u32(v) }
+        shade.text("s_${m.name}")
+        put_chain(name, 0, [(NODE, node.finish()), (SHADING, shade.finish())], mut first)
+        put_chain(name, 1, [(DECLARATION, declared(m))], mut first)
+        put_look(m, mut first)
+        put_block(CONTINUATION, continued(m), mut rest)
+    }
+    let head = bits()
+    // The size of the header is that of its data alone, as KiCad has it.
+    for v in [256u64, 8, 36 + first.len(), 36 + first.len() + rest.len(), 0, 106] { head.u32(v) }
+    // A millimetre in metres, cut to 32 bits on its way.
+    let unit = std.f64.to_bits(0.001f32.to_f64())
+    head.u32(unit & 0xffffffff)
+    head.u32(unit >> 32)
+    let out = std.bytes.Bytes.with_capacity(first.len() + rest.len() + 48)
+    put_block(HEADER, head.finish(), mut out)
+    out.push_bytes(first.view_of())
+    out.push_bytes(rest.view_of())
+    Model { data: move out, low, high }
+}
+
+priv fn corner(r: f32) -> kicad_cli.models3d_glb.GlbPrim {
+    kicad_cli.models3d_glb.GlbPrim {
+        positions: [0.0, 0.0, 0.0, 0.001, 0.0, 0.0, 0.0, 0.0, -0.001], normals: [], indices: [0, 1, 2], r, g: 0.0, b: 0.0, a: 1.0, metallic: 0.0, roughness: 0.0
+    }
+}
+
+test "parts of one name are told apart, and colours have a mesh each" {
+    let still: Vec<f64> = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    let flipped: Vec<f64> = [-1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    let parts = [Part { name: "Body", board: true, mesh: 0, at: still.clone() }, Part { name: "Body", board: true, mesh: 0, at: move still }, Part { name: "", board: false, mesh: 0, at: flipped.clone() }]
+    assert told_apart(parts) == ["Body", "Body2", "NoName"]
+    let (low, high): ([f64; 3], [f64; 3]) = ([9.0, 9.0, 9.0], [-9.0, -9.0, -9.0])
+    let got: Vec<Mesh> = []
+    collected(parts[2], "R1", [corner(1.0), corner(0.5), corner(1.0)], mut got, mut low, mut high)
+    assert got.len() == 2 && got[0].name == "R1_0" && got[1].name == "R1_1"
+    assert got[0].spots.len() == 18 && got[0].corners == [0u32, 2, 1, 3, 5, 4]
+    let plain = corner(0.5)
+    plain.unstyled = true
+    let bare: Vec<Mesh> = []
+    let (under, over): ([f64; 3], [f64; 3]) = ([9.0, 9.0, 9.0], [-9.0, -9.0, -9.0])
+    collected(parts[0], "R2", [plain, corner(0.5)], mut bare, mut under, mut over)
+    assert bare.len() == 2 && bare[0].color == [1.0f32, 1.0, 0.0, 1.0] && bare[1].color != bare[0].color
+    // A millimetre in 32 bits is not quite one.
+    for (v, want) in [(low[0], -1.0f64), (low[1], 0.0), (low[2], 0.0), (high[0], 0.0), (high[1], 1.0), (high[2], 0.0)] { assert std.f64.abs(v - want) < 0.0000001 }
+    let whole = model(parts, [[corner(1.0)]])
+    assert whole.data.len() % 4 == 0 && whole.data.view_of()[0..4] == [0x55u8, 0x33, 0x44, 0]
+}

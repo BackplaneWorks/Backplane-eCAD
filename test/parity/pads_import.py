@@ -9,6 +9,7 @@ Compared are the board, the design rules it writes beside the input, the report 
 """
 import json, os, re, shutil, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
+from pcb_import_status import deferred
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CLI, KICAD, GIVEN = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2]), [os.path.abspath(p) for p in sys.argv[3:]]
@@ -131,12 +132,12 @@ def load(cli, file, side):
     r = subprocess.run([cli, 'pcb', 'import', 'in/' + n, '-o', 'out.kicad_pcb', '--report-format', 'json', '--report-file', 'r.json'] + more, cwd=d, env=dict(os.environ, BLOOD_KICAD_BRIDGE='/nonexistent'), capture_output=True, text=True, timeout=300)
     said = re.sub(r'(?m)^\d\d:\d\d:\d\d [AP]M: ', '', r.stdout + r.stderr)
     text = lambda p: open(p).read() if os.path.exists(p) else None
-    return r.returncode, said, text(d + '/r.json'), text(f'{d}/in/{stem}.kicad_dru'), d + '/out.kicad_pcb'
+    return r.returncode, said, text(d + '/r.json'), (text(f'{d}/in/{stem}.kicad_dru') or '') + (text(d + '/out.kicad_dru') or ''), d + '/out.kicad_pcb'
 
 def one(file):
     n = os.path.basename(file)
     ours, theirs = load(CLI, file, 'ours'), load(KICAD, file, 'kicad')
-    if ours[0] in (127, 254): return n, f'left to KiCad ({theirs[0]}) {theirs[1].splitlines()[-1][:300] if theirs[1].strip() else ""}'
+    if deferred(ours[0], ours[1]): return n, f'left to KiCad ({theirs[0]}) {theirs[1].splitlines()[-1][:300] if theirs[1].strip() else ""}'
     if ours[:2] != theirs[:2]: return n, f'DIFFERS: {ours[0]} {ours[1]!r}\n  KiCad: {theirs[0]} {theirs[1]!r}'
     if ours[2:4] != theirs[2:4]:
         k = 2 if ours[2] != theirs[2] else 3; a, b = (ours[k] or '').split('\n'), (theirs[k] or '').split('\n')

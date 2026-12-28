@@ -62,7 +62,18 @@ priv fn join(mut desk: Desk, doc: u64, path: str) -> i32 needs { std.sys.Fs, std
         .Busy => return E_BUSY,
     }
     let (lease, s) = move held
+    let other = kicad_ipc.hands_over(desk.server, path)
     let r = kicad_ipc.attach(mut desk.server, path, mut s.source, mut s.saved)
+    if other && r.is_ok() {
+        // Another document is in its place, whose revisions may have the same numbers.
+        s.fresh = false
+        s.shown = kicad_doc.sequence(s.source.doc) + 1
+        s.routing.clear()
+        s.ready.clear()
+        s.answers.clear()
+        s.checked.clear()
+        s.erc_checked.clear()
+    }
     let code = match move r {
         .Ok(id) => {
             desk.docs.push(Attached { doc, id: move id })
@@ -90,6 +101,35 @@ pub fn c_ipc_detach(server: u64, doc: u64) -> i32 {
     desk.docs.retain { a => a.doc != doc }
     std.hot.box_restore(move lease, move desk)
     code
+}
+
+@export("kb_ipc_discard_lazy")
+pub fn c_ipc_discard_lazy(server: u64, path: [u8]) -> i32 {
+    let .Some(name) = utf8(path) else { return E_UTF8 }
+    let held = match std.hot.try_box_lease<Desk>(server, DESK_KEY) {
+        .Claimed(p) => move p,
+        .Invalid => return E_HANDLE,
+        .Busy => return E_BUSY,
+    }
+    let (lease, desk) = move held
+    kicad_ipc.discard_lazy(mut desk.server, name)
+    std.hot.box_restore(move lease, move desk)
+    OK
+}
+
+@export("kb_ipc_discard_sheet")
+pub fn c_ipc_discard_sheet(server: u64, root: [u8], sheet: [u8]) -> i32 {
+    let .Some(root_name) = utf8(root) else { return E_UTF8 }
+    let .Some(sheet_name) = utf8(sheet) else { return E_UTF8 }
+    let held = match std.hot.try_box_lease<Desk>(server, DESK_KEY) {
+        .Claimed(p) => move p,
+        .Invalid => return E_HANDLE,
+        .Busy => return E_BUSY,
+    }
+    let (lease, desk) = move held
+    kicad_ipc.discard_sheet(mut desk.server, root_name, sheet_name)
+    std.hot.box_restore(move lease, move desk)
+    OK
 }
 
 /// Answer one kiapi.common.ApiRequest, v1 or v2. Fetch the ApiResponse with

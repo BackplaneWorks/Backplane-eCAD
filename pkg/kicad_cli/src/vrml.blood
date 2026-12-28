@@ -11,31 +11,7 @@ priv fn vrml_unit_scale(units: str) -> Option<f64> {
     }
 }
 
-priv fn parse_user_origin_nm(spec: str) -> Option<(i64, i64)> {
-    let s = spec.trim()
-    if s.is_empty() { return .Some((0, 0)) }
-    let mul: f64 = 1_000_000.0
-    if s.ends_with("inch") {
-        mul = 25_400_000.0
-        s = s[0..s.len() - 4].trim()
-    } else if s.ends_with("in") {
-        mul = 25_400_000.0
-        s = s[0..s.len() - 2].trim()
-    } else if s.ends_with("mm") {
-        mul = 1_000_000.0
-        s = s[0..s.len() - 2].trim()
-    }
-    let sep = (try s.find("x")).ok() ?? ((try s.find("X")).ok() ?? ((try s.find(",")).ok() ?? return .None))
-    let xs = s[0..sep].trim()
-    let ys = s[sep + 1..s.len()].trim()
-    let xv = std.num.parse_f64(xs) catch { _ => return .None }
-    let yv = std.num.parse_f64(ys) catch { _ => return .None }
-    let ox = if xv * mul >= 0.0 { (xv * mul + 0.5).floor().to_i64() } else { -((-xv * mul + 0.5).floor().to_i64()) }
-    let oy = if yv * mul >= 0.0 { (yv * mul + 0.5).floor().to_i64() } else { -((-yv * mul + 0.5).floor().to_i64()) }
-    .Some((ox, oy))
-}
-
-priv fn fmt_vrml_f(v: f64) -> str {
+fn fmt_vrml_f(v: f64) -> str {
     let x = if v.abs() < 1e-9 { 0.0 } else { v }
     let neg = x < 0.0
     let a = if neg { -x } else { x }
@@ -56,6 +32,9 @@ priv fn clamp01(v: f32) -> f64 {
     if f < 0.0 { 0.0 } else if f > 1.0 { 1.0 } else { f }
 }
 
+/// A linear colour as screens and VRML have it.
+priv fn screen_color(v: f64) -> f64 { if v <= 0.0031308 { v * 12.92 } else { 1.055 * std.f64.pow(v, 1.0 / 2.4) - 0.055 } }
+
 priv fn write_prim_shape(
     mut out: std.bytes.Bytes,
     pr: GlbPrim,
@@ -66,18 +45,25 @@ priv fn write_prim_shape(
 ) {
     if pr.lines || pr.indices.len() < 3 || pr.positions.len() < 9 { return }
     let nverts = pr.positions.len() / 3
-    let r = fmt_vrml_f(clamp01(pr.r))
-    let g = fmt_vrml_f(clamp01(pr.g))
-    let b = fmt_vrml_f(clamp01(pr.b))
+    // A STEP model's colours are linear and its light is always the same; one without colours is grey.
+    let said = pr.look.len() == 8
+    let color: Vec<f64> = []
+    for v in [pr.r, pr.g, pr.b] { color.push(if said { clamp01(v) } else if pr.unstyled { 0.6 } else { screen_color(clamp01(v)) }) }
+    let look: Vec<f64> = []
+    if said { for v in pr.look { look.push(v.to_f64()) } } else {
+        let (gloss, shine) = if pr.unstyled { (0.05f64, 0.04f64) } else { (0.1f64, 0.12f64) }
+        look = [kicad_cli.vrml_layers.ambient_share(0.1, color[0], color[1], color[2]), gloss, shine, shine, shine, 0.0, 0.0, 0.0]
+    }
+    let clear = if pr.unstyled { 0.0 } else { 1.0 - clamp01(pr.a) }
     out.push_str("  DEF SHAPE_${shape_id} Shape {\n")
     out.push_str("    appearance Appearance {\n")
     out.push_str("      material Material {\n")
-    out.push_str("        ambientIntensity 0.2\n")
-    out.push_str("        diffuseColor ${r} ${g} ${b}\n")
-    out.push_str("        emissiveColor 0 0 0\n")
-    out.push_str("        shininess 0.1\n")
-    out.push_str("        specularColor 0.12 0.12 0.12\n")
-    out.push_str("        transparency 0\n")
+    out.push_str("        ambientIntensity ${fmt_vrml_f(look[0])}\n")
+    out.push_str("        diffuseColor ${fmt_vrml_f(color[0])} ${fmt_vrml_f(color[1])} ${fmt_vrml_f(color[2])}\n")
+    out.push_str("        emissiveColor ${fmt_vrml_f(look[5])} ${fmt_vrml_f(look[6])} ${fmt_vrml_f(look[7])}\n")
+    out.push_str("        shininess ${fmt_vrml_f(look[1])}\n")
+    out.push_str("        specularColor ${fmt_vrml_f(look[2])} ${fmt_vrml_f(look[3])} ${fmt_vrml_f(look[4])}\n")
+    out.push_str("        transparency ${fmt_vrml_f(clear)}\n")
     out.push_str("      }\n")
     out.push_str("    }\n")
     out.push_str("    geometry IndexedFaceSet {\n")
@@ -168,11 +154,14 @@ priv fn pack_vrml_with_models(
     mesh_urls: [str],
     nodes: [(str, u64, Vec<f64>)],
     unit_scale: f64,
-    z_shift_mm: f64 = 0.0
+    z_shift_mm: f64,
+    world: f64,
+    more: [u8]
 ) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity(65536)
     out.push_str("#VRML V2.0 utf8\n")
     out.push_str("Transform {\n")
+    if world != 1.0 { out.push_str("  scale $world $world $world\n") }
     out.push_str("  children [\n")
     let shape_id: u64 = 1
     for node in nodes {
@@ -204,6 +193,7 @@ priv fn pack_vrml_with_models(
             shape_id += 1
         }
     }
+    out.push_bytes(more)
     out.push_str("  ]\n")
     out.push_str("}\n")
     move out
@@ -215,11 +205,17 @@ priv fn pack_vrml(
     unit_scale: f64,
     z_shift_mm: f64 = 0.0
 ) -> std.bytes.Bytes {
-    pack_vrml_with_models(meshes, [], nodes, unit_scale, z_shift_mm)
+    pack_vrml_with_models(meshes, [], nodes, unit_scale, z_shift_mm, 1.0, [])
+}
+
+/// What takes a part from its height in a STEP file to its height in VRML. STEP parts stand on the outer copper and a
+/// little above it; KiCad's VRML has them right on the faces of a board as thick as its setup says.
+priv fn onto_faces(bottom: bool, thickness_mm: f64, top_z_mm: f64, bottom_z_mm: f64) -> f64 {
+    if bottom { pcbnew.models3d.BOARD_OFFSET_MM - bottom_z_mm } else { thickness_mm - top_z_mm - pcbnew.models3d.BOARD_OFFSET_MM }
 }
 
 pub fn export_vrml_assembly(
-    board_prim: Option<GlbPrim>,
+    layers: [u8],
     pcb_text: str,
     board_dir: str,
     ox_nm: i64,
@@ -227,13 +223,15 @@ pub fn export_vrml_assembly(
     no_dnp: bool,
     selection: Selection,
     unit_scale: f64,
-    z_shift_mm: f64 = 0.0,
-    models_dir: str = "",
-    models_relative: bool = false
-) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    z_shift_mm: f64,
+    models_dir: str,
+    models_relative: bool,
+    defined: [(str, str)]
+) -> Option<std.bytes.Bytes> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     let ox_mm = ox_nm.to_f64() / 1_000_000.0
     let oy_mm = oy_nm.to_f64() / 1_000_000.0
     let (env, libraries, outside) = model_places(pcb_text, board_dir)
+    for d in defined { env.insert(d.0.clone(), d.1.clone()) }
     let req = pcbnew.models3d.Resolve3DRequest {
         pcb: pcb_text.clone(),
         board_dir: board_dir.clone(),
@@ -250,21 +248,32 @@ pub fn export_vrml_assembly(
     let meshes: Vec<Vec<GlbPrim>> = []
     let mesh_keys: Vec<str> = []
     let nodes: Vec<(str, u64, Vec<f64>)> = []
-    if board_prim is .Some(bp) {
-        meshes.push([bp.clone()])
-        mesh_keys.push("")
-        nodes.push(("PCB", 0, [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]))
-    }
     let mesh_cache: Map<str, u64> = Map.new()
     let helper = step_helper()
     let embedded = embedded_index(pcb_text)
     let jobs: Vec<u64> = []
+    let catalog: Map<str, Vec<str>> = Map.new()
+    let searched = false
     for i in 0..asm.placements.len() {
         let p = asm.placements[i]
         if !selected(selection, p) { continue }
-        if !p.file_exists && p.step_path.is_empty() { continue }
+        if !p.file_exists && p.step_path.is_empty() && models_dir.is_empty() && is_wrl(p.raw_path) && !p.raw_path.starts_with("kicad-embed://") {
+            if !searched { catalog = step_catalog(board_dir); searched = true }
+            let other = step_match(catalog, p.raw_path)
+            if !other.is_empty() {
+                asm.placements[i].resolved_path = other.clone()
+                asm.placements[i].step_path = other
+                asm.placements[i].companions = []
+                asm.placements[i].file_exists = true
+                p = asm.placements[i]
+            }
+        }
         // With a folder KiCad takes the file the board names, and no STEP model in place of one that is not there.
-        if !models_dir.is_empty() && !p.file_exists { continue }
+        if !p.file_exists && (p.step_path.is_empty() || !models_dir.is_empty()) {
+            // KiCad says nothing here. A part that is not in the file should have a reason.
+            if !p.raw_path.is_empty() { std.sys.Stdio.eprintln("warning: the 3D model of ${if p.reference.is_empty() { p.fpid.clone() } else { p.reference.clone() }} is left out, file not found: ${p.raw_path}") }
+            continue
+        }
         let cache_key = if !p.step_path.is_empty() { p.step_path.clone() } else if !p.resolved_path.is_empty() { p.resolved_path.clone() } else { "proxy:${p.fpid}" }
         let mesh_id: u64 = 0
         if mesh_cache.lookup(cache_key) is .Some(existing) {
@@ -275,14 +284,14 @@ pub fn export_vrml_assembly(
             mesh_keys.push(cache_key.clone())
             mesh_cache.insert(cache_key, mesh_id)
         }
-        let gmat = kicad_mm_to_gltf_col_major(p.matrix.view_of())
+        let at = p.matrix.clone()
+        if at.len() == 16 { at[11] += onto_faces(p.side == "bottom", -2.0 * z_shift_mm, asm.top_z_mm, asm.bottom_z_mm) }
+        let gmat = kicad_mm_to_gltf_col_major(at.view_of())
         let name = if p.reference.is_empty() { p.fpid.clone() } else { p.reference.clone() }
         nodes.push((name, mesh_id, move gmat))
     }
 
-    let tmp = std.sys.Env.var("TMPDIR") ?? (std.sys.Env.var("TEMP") ?? "/tmp")
-    let seed = std.sys.Fs.temp_seed("vrml")
-    let dir = kicad_cli.paths.join(tmp, "blood-vrml-${seed.0}-${seed.1}")
+    let dir = kicad_cli.paths.scratch_name("vrml")
     let ready = jobs.len() > 1 && !helper.is_empty() && (try std.sys.Fs.create_dir_mode(dir, 448)).is_ok()
     let base: u64 = 0
     while base < jobs.len() {
@@ -318,11 +327,16 @@ pub fn export_vrml_assembly(
                     if (try std.sys.Fs.read("$dir/$base-$j.glb")).ok() is .Some(raw) {
                         prims = step_prims(raw.view_of())
                     }
+                    if (try std.sys.Fs.read_text(step)).ok() is .Some(text) && unstyled_step(text) {
+                        for k in 0..prims.len() { prims[k].unstyled = true }
+                    }
                     std.sys.Fs.remove_tree("$dir/$base-$j.glb") ?? ()
                 }
                 if prims.is_empty() {
                     let said: Vec<str> = []
-                    prims = mesh_part(helper, p, pcb_text, embedded, mut said).prims.clone()
+                    let made = mesh_part(helper, p, pcb_text, embedded, mut said)
+                    if unread_for_want_of_a_folder(helper, made) { return .None }
+                    prims = made.prims.clone()
                 }
                 if prims.is_empty() && try_sibling_wrl(p.resolved_path) is .Some(wrl_path) {
                     if (try std.sys.Fs.read_text(wrl_path)).ok() is .Some(wrl_text) {
@@ -359,12 +373,22 @@ pub fn export_vrml_assembly(
             let _ = kicad_cli.paths.write_export(full, sub_str)
             mesh_urls.push(model_url(models_dir, fname, models_relative))
         }
-        return pack_vrml_with_models(meshes.view_of(), mesh_urls.view_of(), nodes.view_of(), unit_scale, z_shift_mm)
+        return .Some(pack_vrml_with_models(meshes.view_of(), mesh_urls.view_of(), nodes.view_of(), 1.0 / MODEL_UNIT, z_shift_mm, unit_scale * MODEL_UNIT, layers))
     }
-    pack_vrml(meshes.view_of(), nodes.view_of(), unit_scale, z_shift_mm)
+    .Some(pack_vrml_with_models(meshes.view_of(), [], nodes.view_of(), 1.0 / MODEL_UNIT, z_shift_mm, unit_scale * MODEL_UNIT, layers))
 }
 
-pub fn run_vrml(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+priv fn note_defined(said: str, mut defined: Vec<(str, str)>) {
+    let eq = said.find("=") ?? return
+    defined.push((said[0..eq].clone(), said[eq + 1..said.len()].clone()))
+}
+
+/// What KiCad says of the command and its options.
+priv fn vrml_help() -> str {
+    if kicad_cli.usage.answer(["pcb", "export", "vrml", "--help"]) is .Some(a) { a.text.clone() } else { "" }
+}
+
+pub fn run_vrml(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     let out_path = ""
     let board_path = ""
     let units = "in"
@@ -372,14 +396,14 @@ pub fn run_vrml(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Proc
     let models_dir = ""
     let models_relative = false
     let variants: Vec<str> = []
+    let defined: Vec<(str, str)> = []
     let no_dnp = false
     let no_unspecified = false
     let i: u64 = 3
     while i < args.len() {
         let a = args[i]
         if a == "-h" || a == "--help" {
-            let help = "Usage: export vrml [--help] [--output OUTPUT_FILE] [--define-var KEY=VALUE]... [--force] [--no-unspecified] [--no-dnp] [--variant VAR]... [--user-origin VAR] [--units VAR] [--models-dir VAR] [--models-relative] INPUT_FILE\n\nExport VRML\n"
-            let _ = try std.sys.Stdio.write_out(std.bytes.of_str(help))
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str(vrml_help()))
             return 0
         } else if (a == "-o" || a == "--output") && i + 1 < args.len() {
             out_path = kicad_cli.paths.portable(args[i + 1])
@@ -423,8 +447,13 @@ pub fn run_vrml(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Proc
             variants.push(a[10..a.len()].clone())
             i += 1
         } else if (a == "-D" || a == "--define-var") && i + 1 < args.len() {
+            note_defined(args[i + 1], mut defined)
             i += 2
         } else if a.starts_with("--define-var=") {
+            note_defined(a[13..a.len()], mut defined)
+            i += 1
+        } else if a == "--units" || a == "--user-origin" || a == "--models-dir" || a == "--variant" || a == "-D" || a == "--define-var" {
+            // KiCad takes a last option without its value as if it were not there.
             i += 1
         } else if a.starts_with("-") {
             std.sys.Stdio.eprintln("Unknown option '${a}'")
@@ -435,12 +464,12 @@ pub fn run_vrml(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Proc
         }
     }
     let .Some(unit_scale) = vrml_unit_scale(units) else {
-        std.sys.Stdio.eprintln("Invalid VRML units '${units}'")
-        return 2
+        std.sys.Stdio.eprintln("Invalid units specified")
+        return 1
     }
-    let .Some((ox_nm, oy_nm)) = parse_user_origin_nm(user_origin) else {
-        std.sys.Stdio.eprintln("Invalid user origin '${user_origin}'")
-        return 2
+    let .Some((ox_nm, oy_nm)) = kicad_cli.export3d.user_origin(user_origin) else {
+        let _ = try std.sys.Stdio.write_out(std.bytes.of_str(vrml_help()))
+        return 1
     }
     if board_path.is_empty() {
         std.sys.Stdio.eprintln("Board file does not exist or is not accessible")
@@ -456,12 +485,13 @@ pub fn run_vrml(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Proc
         return 1
     }
     let raw_src = std.sys.Fs.read_text(board_path) catch { _ => {
-        std.sys.Stdio.eprintln("Board file does not exist or is not accessible")
-        return 2
+        if std.sys.Fs.exists(board_path) ?? false { return kicad_cli.plot.give_up("a board that is not UTF-8") }
+        std.sys.Stdio.eprintln("Failed to load board")
+        return 3
     } }
     let run_variants: Vec<str> = if variants.is_empty() { [""] } else { variants.clone() }
-    let board_dir = kicad_cli.paths.parent(board_path)
-    if board_dir.is_empty() { board_dir = "." }
+    let beside_board = kicad_cli.paths.parent(board_path)
+    let board_dir = kicad_cli.paths.from_root(if beside_board.is_empty() { "." } else { beside_board })
     for variant in run_variants {
         let src = raw_src.clone()
         if !variant.is_empty() {
@@ -471,8 +501,15 @@ pub fn run_vrml(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Proc
         }
         let dest = if variant.is_empty() { out_path.clone() } else { out_path.replace(r#"${VARIANT}"#, variant) }
         let (board, _) = kicad_cli.model.checked_board_with_nodes(src, leaf, false, kicad_cli.model.Settled {}, true) catch { _ => {
-            std.sys.Stdio.eprintln("Failed to parse board '${board_path}'")
-            return 2
+            // KiCad reads no further than the end of the board, whatever comes there.
+            let _ = kicad_plot.board_nodes(mut src) catch { _ => {
+                std.sys.Stdio.eprintln("Failed to load board")
+                return 3
+            } }
+            kicad_cli.model.checked_board_with_nodes(src, leaf, false, kicad_cli.model.Settled {}, true) catch { _ => {
+                std.sys.Stdio.eprintln("Failed to load board")
+                return 3
+            } }
         } }
         prepare_body(mut board)
         let selection = Selection {}
@@ -483,46 +520,22 @@ pub fn run_vrml(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Proc
                 }
             }
         }
-        let (vox_nm, voy_nm) = if user_origin.trim().is_empty() {
-            let probe = kicad_cli.mesh3d.board_body_prim_opts(board, 0, 0, false)
-            if probe is .Some(bp) && bp.positions.len() >= 3 {
-                let min_x = bp.positions[0].to_f64()
-                let max_x = min_x
-                let min_z = bp.positions[2].to_f64()
-                let max_z = min_z
-                let k: u64 = 3
-                while k + 2 < bp.positions.len() {
-                    let px = bp.positions[k].to_f64()
-                    let pz = bp.positions[k + 2].to_f64()
-                    if px < min_x { min_x = px }
-                    if px > max_x { max_x = px }
-                    if pz < min_z { min_z = pz }
-                    if pz > max_z { max_z = pz }
-                    k += 3
-                }
-                let cx = ((min_x + max_x) * 0.5 * 1_000_000_000.0)
-                let cy = ((min_z + max_z) * 0.5 * 1_000_000_000.0)
-                let ix = if cx >= 0.0 { (cx + 0.5).floor().to_i64() } else { -((-cx + 0.5).floor().to_i64()) }
-                let iy = if cy >= 0.0 { (cy + 0.5).floor().to_i64() } else { -((-cy + 0.5).floor().to_i64()) }
-                (ix, iy)
-            } else { (0i64, 0i64) }
-        } else {
-            (ox_nm, oy_nm)
-        }
-        let board_prim = kicad_cli.mesh3d.board_body_prim_opts(board, vox_nm, voy_nm, false)
+        let (made, middle) = kicad_cli.vrml_layers.read(src, board_path, !models_dir.is_empty(), defined) catch { kicad_plot.Unsupported { what } => return kicad_cli.plot.give_up(what) }
+        let (vox_nm, voy_nm) = if user_origin.is_empty() { middle } else { (ox_nm, oy_nm) }
+        let layers = made.shapes((vox_nm, voy_nm)) catch { kicad_plot.Unsupported { what } => return kicad_cli.plot.give_up(what) }
         let z_shift_mm = -(board.thickness_nm.to_f64() / 2_000_000.0)
         let folder = if models_dir.is_empty() { "" } else { models_folder(models_dir, dest) }
         let beside = kicad_cli.paths.parent(dest)
-        if !beside.is_empty() { std.sys.Fs.make_dir_all(beside) ?? () }
+        if !beside.is_empty() { std.sys.Fs.make_dir_all(beside) catch { _ => { std.sys.Stdio.eprintln("Failed to create output directory"); return 4 } } }
         // KiCad makes the last folder of the path alone.
         if !folder.is_empty() && !(std.sys.Fs.exists(folder) ?? false) && (try std.sys.Fs.create_dir(folder)).is_err() {
             std.sys.Stdio.eprintln("Error: Directory '$folder/' couldn't be created")
             std.sys.Stdio.eprintln("Error exporting VRML")
             return 2
         }
-        let wrl = export_vrml_assembly(board_prim, src, board_dir, vox_nm, voy_nm, no_dnp, selection, unit_scale, z_shift_mm, folder, models_relative)
+        let .Some(wrl) = export_vrml_assembly(layers.view_of(), src, board_dir, vox_nm, voy_nm, no_dnp, selection, unit_scale, z_shift_mm, folder, models_relative, defined) else { return 2 }
         let wrl_str = std.bytes.to_str(wrl.view_of()) ?? ""
-        if !kicad_cli.paths.write_export(dest, wrl_str) {
+        if !kicad_cli.paths.publish(dest, wrl_str) {
             std.sys.Stdio.eprintln("Failed to write VRML file '${dest}'")
             return 2
         }
@@ -537,9 +550,7 @@ test "vrml unit scale, origin parser, and minimal mesh" {
     assert vrml_unit_scale("in").is_some()
     assert vrml_unit_scale("tenths").is_some()
     assert vrml_unit_scale("km").is_none()
-    assert parse_user_origin_nm("") == .Some((0, 0))
-    assert parse_user_origin_nm("25.4x50.8mm") == .Some((25_400_000, 50_800_000))
-    assert parse_user_origin_nm("1x2in") == .Some((25_400_000, 50_800_000))
+    assert vrml_help().starts_with("Usage: export vrml ") && vrml_help().contains("--models-relative")
     let prim = make_proxy_box_prim(10.0, 20.0, 2.0, "U1")
     let ident: Vec<f64> = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
     let wrl = pack_vrml([[prim]], [("U1", 0, ident)], 1.0)
@@ -548,6 +559,14 @@ test "vrml unit scale, origin parser, and minimal mesh" {
     assert text.contains("IndexedFaceSet")
     assert text.contains("diffuseColor")
     assert text.contains("coordIndex")
+}
+
+test "parts in VRML stand on the faces of the board" {
+    for bottom in [false, true] {
+        let m = pcbnew.models3d.compute_model_matrix(bottom, 0.0, 0.0, 0.0, 1.545, -0.035, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0)
+        let z = m[11] + onto_faces(bottom, 1.6, 1.545, -0.035)
+        assert std.f64.abs(z - (if bottom { 0.0 } else { 1.6 })) < 0.000001
+    }
 }
 
 test "a model beside a VRML file keeps its turn and size, and its link the last folder" {

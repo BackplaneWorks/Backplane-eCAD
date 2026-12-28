@@ -16,6 +16,11 @@ pub struct Numbering {
     pub reset: bool,
     /// Numbers begin at a hundred times the page.
     pub by_page: bool,
+    /// Optional explicit KiCad algorithm (`"incremental"`, `"sheet_x100"`, `"sheet_x1000"`).
+    /// When `None`, falls back to `by_page`.
+    pub algo: Option<String>,
+    /// When true and `sheet` is `Some`, also annotate child sheets recursively.
+    pub recursive: bool,
     pub start: u32,
 }
 
@@ -68,7 +73,26 @@ fn text(v: &Value, key: &str) -> String {
     v[key].as_str().unwrap_or_default().to_owned()
 }
 
+/// Run `AnnotateSchematic` for a specific scope (`how`) using `open_texts` for any unsaved
+/// schematics in memory, returning the `(path, new_text)` files that changed.
+pub fn annotate_sheet_files(
+    root: &Path,
+    open_texts: &[(PathBuf, String)],
+    how: &Numbering,
+) -> Result<Vec<(PathBuf, String)>, String> {
+    let mut texts = serde_json::Map::new();
+    for (p, t) in open_texts {
+        texts.insert(plain(p).to_string_lossy().into_owned(), Value::String(t.clone()));
+    }
+    let planned = plan(root, &texts, how)?;
+    Ok(planned.files)
+}
+
 fn plan(root: &Path, texts: &serde_json::Map<String, Value>, how: &Numbering) -> Result<Annotation, String> {
+    let algo = how
+        .algo
+        .as_deref()
+        .unwrap_or(if how.by_page { "sheet_x100" } else { "incremental" });
     let reply = blood::dispatch(
         "AnnotateSchematic",
         &serde_json::json!({
@@ -76,8 +100,10 @@ fn plan(root: &Path, texts: &serde_json::Map<String, Value>, how: &Numbering) ->
             "scope": if how.sheet.is_some() { "sheet" } else { "all" },
             "sheet": how.sheet.as_deref().unwrap_or_default(),
             "order": if how.by_y { "y" } else { "x" },
-            "algo": if how.by_page { "sheet_x100" } else { "incremental" },
-            "reset_existing": how.reset, "start_number": how.start,
+            "algo": algo,
+            "reset_existing": how.reset,
+            "recursive": how.recursive,
+            "start_number": how.start,
         }),
     )
     .map_err(|e| match e.contains("not found") {
@@ -127,6 +153,11 @@ fn rewritten(old: &str, new: &str) -> Result<Vec<Sexpr>, String> {
 }
 
 impl Document {
+    /// Whether an open file has something for Save to write. In `unsaved_files` there may also be one whose changes
+    /// were all undone, and that one no Save would take off the list.
+    pub(crate) fn still_unsaved(path: &Path) -> bool {
+        Self::join(path).map_or(true, |mut doc| doc.unsaved_now())
+    }
     /// Write these items over the ones with the same UUIDs, as one step of the person's.
     pub fn rewrite(&mut self, label: &str, items: &[Sexpr]) -> Result<(), String> {
         self.rewrite_without(label, items, &[])

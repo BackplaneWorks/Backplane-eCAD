@@ -11,6 +11,7 @@ namespace kicad_import
 //     `looks` holds under its `lib_id`. The keys are the reader's own; what is written is worked out from them.
 //   - A symbol without `instances` gets one for every way to its sheet, with its `Reference` and `unit`. Those a
 //     reader gives stay as they are, also with a `Reference` that says something else.
+//   - A symbol may have `(variant ...)` in it, which goes to each of those places. Only without `instances`.
 //   - A sheet symbol names its file in the property `Sheetfile`, and may give its number as `(page "3")`.
 //   - `lib_symbols`, `sheet_instances` and `version` are not the reader's to give.
 
@@ -24,15 +25,51 @@ pub struct SchSheet {
     pub top: bool = false
     /// The number of a sheet that stands by itself, as KiCad's importer gives it: often `1` or `#`. Empty where it gives none.
     pub page: str = ""
+    /// The ids of the sheets that lead to it and its own, where its place counts.
+    pub way: Vec<str> = []
+    /// Which one of the pages it is, where that is not its number among the sheets.
+    pub order: u64 = 0
     /// `uuid`, `paper`, `title_block` and all that is drawn.
     pub items: Vec<kicad_sexpr.Tree>
     /// The numbers of its symbols, the first in `items` being 0, in the order KiCad comes to them when it makes the library:
     /// that takes the first of those that look different. Empty where it is the order of `items`.
     pub library_order: Vec<u64> = []
+    /// The names under which the sheet kept the looks of its symbols while it was read, by their numbers as above, where
+    /// that was not their `lib_id`. For readers that take symbols off a sheet and put them back.
+    pub kept_names: Map<u64, str> = Map.new()
 }
 
 /// A symbol of the design's own libraries: `(symbol "name" ...)`.
 pub struct SchPart { pub library: str, pub name: str, pub tree: kicad_sexpr.Tree }
+
+/// What a reader sets in the project of a design.
+pub struct SchProject {
+    /// The names of the part variants, and what some of them are about.
+    pub variants: Vec<str> = []
+    pub about: Map<str, str> = Map.new()
+    /// The lengths of dashes and gaps in line widths.
+    pub dashes: Option<(str, str)> = .None
+    /// Whether parts that are not fitted are left unmarked.
+    pub plain: bool = false
+    /// Text variables that replace the project's, and those that it gets where it has none of that name.
+    pub words: Map<str, str> = Map.new()
+    pub more_words: Map<str, str> = Map.new()
+    /// Names for several nets of a bus, with those.
+    pub aliases: Vec<(str, Vec<str>)> = []
+    /// How wide wires and buses are, in thousandths of an inch; 0 is as usual.
+    pub wire: i64 = 0
+    pub bus: i64 = 0
+    /// The letter between a part's name and that of its unit, which then counts from A; 0 is as usual.
+    pub divider: i64 = 0
+    /// Whether the parts of a sheet that is there several times are told apart by its suffixes.
+    pub suffixes: bool = false
+    /// Whether labels name nets ahead of power ports, which `sch import` then sees to.
+    pub labels_first: bool = false
+    /// The drawing sheet, where that is not an empty one.
+    pub frame: str = ""
+    /// Every place of every sheet, as id and name in the order of their numbers. `sch import` fills it.
+    pub places: Vec<(str, str)> = []
+}
 
 pub struct SchDesign {
     pub sheets: Vec<SchSheet> = []
@@ -51,10 +88,16 @@ pub struct SchDesign {
     pub numbered_once: bool = false
     /// Placed symbols look as they do in the libraries that KiCad knows, where those have them.
     pub from_libraries: bool = false
+    /// The items of sheets by number in the order in which KiCad comes to them when it joins wires, where the reader knows.
+    pub trees: Map<u64, SchItemTree> = Map.new()
     /// Lines for stderr that are in no report.
     pub said: Vec<str> = []
+    /// Lines for stdout that are in no report.
+    pub noted: Vec<str> = []
     pub warnings: Vec<str> = []
     pub errors: Vec<str> = []
+    /// For `import`, which makes a project.
+    pub project: SchProject = SchProject {}
     /// How many nets of the board go by another name in the schematic.
     pub renamed: u64 = 0
 }

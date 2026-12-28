@@ -40,6 +40,11 @@ fn held_fonts(t: kicad_sexpr.Tree, depth: u64) -> Vec<(str, Vec<u8>)> {
     out
 }
 
+/// The fonts that the file `text` carries, by name.
+pub fn fonts_within(text: str) -> Vec<(str, Vec<u8>)> {
+    if (try kicad_sexpr.tree(text)).ok() is .Some(t) { held_fonts(t, 0) } else { [] }
+}
+
 /// A file being read, whether it is on disk or in memory.
 struct Held { fd: Option<std.os.Fd>, d: Vec<u8> }
 

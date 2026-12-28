@@ -112,6 +112,9 @@ priv fn dispatch_stateless(op: str, input: str) -> Option<str> needs { std.sys.F
     if pcbnew.pcb_sync.dispatch(op, input) is .Some(res) {
         return .Some(move res)
     }
+    if pcbnew.replicate.dispatch(op, input)? is .Some(res) {
+        return .Some(move res)
+    }
     if eeschema.hierarchy.dispatch(op, input) is .Some(res) {
         return .Some(move res)
     }
@@ -124,7 +127,11 @@ priv fn dispatch_stateless(op: str, input: str) -> Option<str> needs { std.sys.F
 /// KB_E_UTF8 (-2) or KB_E_PARSE (-3) on malformed input.
 @export("kb_engine_dispatch")
 pub fn c_engine_dispatch(op: [u8], input: [u8], mut out: [u8], mut needed: u64) -> i32 {
-    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv, std.tasks.PoolTasks, kicad_opencl.OnCard } {
+        // The field simulator is the only one that needs a graphics card.
+        if op.len() > 4 && op[0] == 'e' && op[1] == 'm' && op[2] == 's' && op[3] == '.' {
+            return ems_bytes(op, input, mut out, mut needed)
+        }
         engine_bytes(op, input, mut out, mut needed)
     }
 }
@@ -199,6 +206,8 @@ pub fn c_doc_engine_dispatch(doc: u64, op: [u8], input: [u8], mut out: [u8], mut
         change_layer(mut s, in_s, mut out, mut needed)
     } else if op_s == "route.board_hits" || op_s == "route.board_walk" {
         board_command(mut s, op_s == "route.board_walk", in_s, mut out, mut needed)
+    } else if op_s == "route.sizes" {
+        sizes_command(mut s, in_s, mut out, mut needed)
     } else if op_s == "route.moved_hits" {
         moved_hits_command(mut s, in_s, mut out, mut needed)
     } else {
@@ -366,7 +375,7 @@ priv fn commit_zones(mut s: Session, input: str, mut out: [u8], mut needed: u64)
     let .Some(i) = find_tx(s, req.tx) else { return E_NO_TX }
     if !s.txs[i].edits.is_empty() { return E_INVALID }
     if s.txs[i].base != req.base_seq || kicad_doc.sequence(s.source.doc) != req.base_seq { return E_STALE }
-    let .Some(delta) = pcbnew.zone_delta.prepare(s.source.doc, s.txs[i].actor, req.base_seq, req.replacements)
+    let .Some(delta) = pcbnew.zone_delta.prepare(s.source, s.txs[i].actor, req.base_seq, req.replacements)
         else { return E_INVALID }
     let reply = r#"{"ok":true}"#
     if out.len() < reply.len() {
@@ -390,7 +399,7 @@ priv fn zone_command(mut s: Session, op: str, input: str, mut out: [u8], mut nee
         let req = std.json.decode<pcbnew.zone_delta.Replacement>(input) catch { std.json.Bad { .. } => return E_PARSE }
         let .Some(item) = kicad_doc.item(s.source.doc, req.uuid) else { return E_NOT_FOUND }
         let .Some(text) = item.fields.lookup("sexpr") else { return E_PARSE }
-        let patch = pcbnew.zone_io.patch(text, req.uuid, req.layer, req.pours) catch {
+        let patch = pcbnew.zone_io.refilled(text, req.uuid, [(req.layer.clone(), req.pours.clone())], kicad_doc.file_version(s.source)) catch {
             kicad_sexpr.Bad { .. } => return E_PARSE
         }
         return copy_bytes(patch, mut out, mut needed)
@@ -530,6 +539,9 @@ priv struct RefillBoardRequest {
     uuids: Vec<str> = []
     /// Make the teardrops anew as well. For the whole board only.
     teardrops: bool = false
+    /// With `uuids`, give the rings and the neighbours too. The rings go by the new pours of
+    /// these zones and the saved copper of all others.
+    selected_rings: bool = false
 }
 
 @derive(std.Json)
@@ -549,6 +561,11 @@ priv struct RefillBoardResult {
     /// With `teardrops`, the text of every teardrop the board is to have in place of all it has. None
     /// when it neither has nor wants any, or has those of an old version, which stay as they are.
     drops: Option<Vec<str>> = .None
+    /// Whether `selected_rings` was asked for and done.
+    selected_rings: bool = false
+    /// With `selected_rings`, the new pours of zones outside `uuids` that those in it give way to. Not to
+    /// be put on the board: one that differs from its saved copper means the replacements do not fit it.
+    neighbours: Vec<pcbnew.zone_delta.Replacement> = []
 }
 
 priv fn stage_refill_board(mut s: Session, input: str,
@@ -558,6 +575,7 @@ priv fn stage_refill_board(mut s: Session, input: str,
     let req = std.json.decode<RefillBoardRequest>(input) catch { std.json.Bad { .. } => return E_PARSE }
     if req.base_seq != kicad_doc.sequence(s.source.doc) { return E_STALE }
     if req.teardrops && !req.uuids.is_empty() { return E_INVALID }
+    if req.selected_rings && req.uuids.is_empty() { return E_INVALID }
     let code = ensure_board(mut s, false)
     if code != OK { return code }
     let cache_key = "board:${input}"
@@ -587,6 +605,14 @@ priv fn stage_refill_board(mut s: Session, input: str,
     OK
 }
 
+priv fn as_replacements(filled: Vec<pcbnew.zone_board.ZoneFillResult>) -> Vec<pcbnew.zone_delta.Replacement> {
+    let out: Vec<pcbnew.zone_delta.Replacement> = []
+    for item in filled {
+        out.push(pcbnew.zone_delta.Replacement { uuid: item.uuid.clone(), layer: item.layer_name.clone(), pours: item.pours.clone() })
+    }
+    out
+}
+
 priv fn finish_refill_board(doc: u64, input: str, board: pcbnew.board.Board, rules: Vec<pcbnew.rules.Rules>,
                             mut out: [u8], mut needed: u64) -> i32 needs { std.tasks.Tasks } {
     let req = std.json.decode<RefillBoardRequest>(input) catch { std.json.Bad { .. } => return E_PARSE }
@@ -599,32 +625,33 @@ priv fn finish_refill_board(doc: u64, input: str, board: pcbnew.board.Board, rul
     let filled: Vec<pcbnew.zone_board.ZoneFillResult> = []
     let drops: Option<Vec<str>> = .None
     let kept: Vec<pcbnew.zone_board.KeptRings> = []
+    let around: Vec<pcbnew.zone_board.ZoneFillResult> = []
     if rules.is_empty() {
         let .Some(all) = pcbnew.zone_board.refill_rebuilt(board, req.project, req.dru) else { return E_INVALID }
         let .Ok(texts) = try pcbnew.zone_io.drop_texts(board, all.drops) else { return E_PARSE }
         drops = .Some(move texts)
         filled = move all.fills
         kept = move all.rings
-    } else if filter.is_empty() {
+    } else if filter.is_empty() || req.selected_rings {
         let all = pcbnew.zone_board.refill_board_rings(board, rules[0], filter)
         filled = move all.fills
         kept = move all.rings
+        around = move all.neighbours
     } else {
         // A pour outside the filter can still require a ring.
         filled = pcbnew.zone_board.refill_board_parallel(board, rules[0], filter)
     }
     let rings: Vec<RefillRing> = []
     for item in kept { rings.push(RefillRing { uuid: item.uuid.clone(), layers: item.layers.clone() }) }
-    let reps: Vec<pcbnew.zone_delta.Replacement> = []
-    for item in filled {
-        reps.push(pcbnew.zone_delta.Replacement { uuid: item.uuid.clone(), layer: item.layer_name.clone(), pours: item.pours.clone() })
-    }
+    let reps = as_replacements(filled)
     let payload = std.json.encode(RefillBoardResult {
         rings: move rings,
         rules: !req.project.is_empty() || !req.dru.is_empty(),
         base_seq: req.base_seq,
         replacements: move reps,
         drops: move drops,
+        selected_rings: req.selected_rings,
+        neighbours: as_replacements(around),
     })
     let held = match std.hot.try_box_lease<Session>(doc, KEY) {
         .Claimed(p) => move p,

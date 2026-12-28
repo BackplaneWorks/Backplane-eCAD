@@ -2,7 +2,7 @@
 //! changes when one of its points is dragged (pcb_point_editor.cpp).
 use crate::{
     canvas::{Shape, XY, text_width},
-    editors::sexpr::{Sexpr, atom, list, num, quote},
+    editors::{sexpr::{Sexpr, atom, list, num, quote}, text_style::BOLDER},
 };
 use serde::{Deserialize, Serialize};
 
@@ -90,6 +90,8 @@ pub struct Art {
 }
 
 const TIP: f64 = 27.5;
+/// What KiCad does not let a person set for the letters of a dimension, though other texts have it.
+pub(crate) const FIXED: [&str; 2] = ["Aligned along", "Knockout"];
 
 fn add(a: XY, b: XY) -> XY {
     [a[0] + b[0], a[1] + b[1]]
@@ -168,12 +170,17 @@ fn meets_ring(c: XY, r: f64, p: XY, q: XY) -> Option<XY> {
     Some(add(p, [way[0] * t, way[1] * t]))
 }
 
+/// The pen that a font asks for. KiCad takes one of up to a nanometre for none.
+fn pen_of(font: &Sexpr) -> Option<f64> {
+    font.get("thickness")?.num(0).filter(|w| *w > 1.5e-6)
+}
+
 impl Words {
     fn read(t: &Sexpr) -> Option<Self> {
         let size = t.at(&["effects", "font", "size"])?;
         let size = [size.num(1)?, size.num(0)?];
         let bold = t.at(&["effects", "font"]).is_some_and(|f| f.flag("bold"));
-        let pen = t.at(&["effects", "font", "thickness"]).and_then(|w| w.num(0)).filter(|w| *w > 0.);
+        let pen = pen_of(t.at(&["effects", "font"])?);
         let pen = pen.unwrap_or(size[0] / if bold { 5. } else { 8. }).min(size[0].min(size[1]) / 4.);
         let has = |w: &str| t.at(&["effects", "justify"]).is_some_and(|j| j.items()[1..].iter().any(|v| v.text() == w));
         let side = |low, high| if has(low) { -1 } else { i8::from(has(high)) };
@@ -187,6 +194,13 @@ impl Words {
             mirror: has("mirror"),
             justify: [side("left", "right"), side("top", "bottom")],
         })
+    }
+    /// The pen of bold letters where the file has the plain one, as of `PLAIN_PEN`. `None` when they are not
+    /// widened: without bold, with a font of outlines, or when the pen goes by the size.
+    fn bolder(&self, t: &Sexpr) -> Option<f64> {
+        let font = t.at(&["effects", "font"]).filter(|f| f.flag("bold") && f.get("face").is_none())?;
+        let own = pen_of(font)?;
+        Some((own * BOLDER).min(self.size[0].min(self.size[1]) / 4.))
     }
     /// Its box before it is turned, by KiCad's measure of its letters.
     fn area(&self) -> [f64; 4] {
@@ -245,7 +259,29 @@ impl Art {
 
 impl Dimension {
     /// None for what is not a dimension, or one from before KiCad 6, which has another form.
+    /// `plain` says that the file has the pen of bold letters without what bold adds.
+    pub fn read_as(n: &Sexpr, plain: bool) -> Option<Self> {
+        let mut d = Self::stored(n)?;
+        if let Some(pen) = n.get("gr_text").and_then(|t| d.words.bolder(t)).filter(|_| plain) {
+            d.words.pen = pen;
+        }
+        Some(d)
+    }
+    /// Without the file at hand: where the text stands tells which pen its place was made with.
     pub fn read(n: &Sexpr) -> Option<Self> {
+        let mut d = Self::stored(n)?;
+        if d.kind.barred() && d.place == OUTSIDE && let Some(pen) = n.get("gr_text").and_then(|t| d.words.bolder(t)) {
+            let (a, b) = d.bar();
+            let room = long(sub(d.words.at, half(a, b))) - d.words.size[1];
+            let off = |pen: f64| (room - pen).abs();
+            // Of two thin pens both can be that near.
+            if off(pen) < 5e-6 && off(pen) < off(d.words.pen) {
+                d.words.pen = pen;
+            }
+        }
+        Some(d)
+    }
+    fn stored(n: &Sexpr) -> Option<Self> {
         if n.key() != "dimension" {
             return None;
         }
@@ -821,6 +857,7 @@ impl Dimension {
         if self.kind != Kind::Center {
             out.push(("Prefix", self.prefix.clone()));
             out.push(("Suffix", self.suffix.clone()));
+            out.push(("Text width", mm(self.words.size[0])));
             out.push(("Text height", mm(self.words.size[1])));
         }
         if self.kind.barred() {
@@ -881,7 +918,8 @@ impl Dimension {
             "Arrows" => self.inward = pick()? == 1,
             "Drop end zeros" => self.short = pick()? == 0,
             "Text along line" => self.turns = pick()? == 0,
-            "Text height" => self.words.size = [mm(0.001)?; 2],
+            "Text width" => self.words.size[0] = mm(0.001)?,
+            "Text height" => self.words.size[1] = mm(0.001)?,
             "Line width" => self.width = mm(1e-6)?,
             "Arrow length" => self.arrow = mm(1e-6)?,
             "Extension offset" => self.gap = mm(0.)?,

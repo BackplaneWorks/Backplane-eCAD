@@ -118,8 +118,10 @@ priv fn push_physical_nets(mut out: std.bytes.Bytes, mut d: Dicts, mut nets: Net
 
 /// A slot as revision B has it: the outline of its hole.
 priv fn slot_outline(mut d: Dicts, pad: kicad_cli.model.Pad, prec: Dimensions) -> str {
-    let pen = std.num.min(pad.drill_nm / 2, pad.drill_y_nm / 2)
-    let reach = kicad_plot.spin_about(kicad_plot.P { x: pad.drill_nm / 2 - pen, y: pad.drill_y_nm / 2 - pen }, kicad_plot.P { x: 0, y: 0 }, pad.angle_mdeg.to_f64() / 1000.0)
+    // KiCad halves both sides first, rounding up.
+    let (across, up) = ((pad.drill_nm + 1) / 2, (pad.drill_y_nm + 1) / 2)
+    let pen = std.num.min(across, up)
+    let reach = kicad_plot.spin_about(kicad_plot.P { x: across - pen, y: up - pen }, kicad_plot.P { x: 0, y: 0 }, pad.angle_mdeg.to_f64() / 1000.0)
     let hole = kicad_plot.PolySet.new()
     hole.oval(kicad_plot.P { x: pad.x - reach.x, y: pad.y - reach.y }, kicad_plot.P { x: pad.x + reach.x, y: pad.y + reach.y }, pen * 2, 5000, 0)
     let ring: Vec<kicad_cli.model.Pt> = []
@@ -164,4 +166,40 @@ test "ipc2581 holds what its data set and revision allow" {
     let b = one_file(pcb, "userdef", "KBCASUMPLRDOIEFG", true)
     assert b.contains("revision=\"B\"") && b.contains("mode=\"USERDEF\" level=\"1\"") && b.contains("refDes=\"J_\"") && b.contains("<LogicalNet name=\"A\">")
     assert !b.contains("geometryUsage") && b.contains("<SlotCavity") && !b.contains("OtherSideView") && !b.contains("stackupStatus")
+}
+
+test "ipc2581 says what is wrong with the board" {
+    let pcb = r#"(kicad_pcb (version 20261031) (general (thickness 1.6))
+        (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+        (footprint "T:F" (layer "F.Cu") (uuid 0-0-0-0-000000000500) (at 5 5)
+            (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu"))))"#
+    let told: Vec<str> = []
+    let xml = export_ipc2581_told(kicad_cli.model.parse_board(pcb, "t"), Ipc2581Config { when: "2026-12-25T17:00:37" }, mut told)
+    assert told == ["Board outline is invalid or missing.  Please run DRC."]
+    assert xml.contains("origination=\"2026-12-25T17:00:37\"") && xml.contains("datetime=\"2026-12-25T17:00:37\"")
+    // An id KiCad cannot read names no part.
+    assert xml.contains("NOREF_00000000") && !xml.contains("NOREF_0-0")
+    let quiet: Vec<str> = []
+    let _ = export_ipc2581_told(kicad_cli.model.parse_board(pcb, "t"), Ipc2581Config { sections: "KBCA" }, mut quiet)
+    assert quiet.is_empty()
+}
+
+priv fn first_pin(pads: str, hidden: Set<str>) -> str {
+    let pcb = "(kicad_pcb (version 20261031) (general (thickness 1.6))
+        (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal) (5 \"F.SilkS\" user))
+        (footprint \"T:P\" (layer \"F.Cu\") (at 5 5)
+            (property \"Reference\" \"R1\" (at 0 6) (layer \"F.SilkS\") (effects (font (size 1 1) (thickness 0.15)))) $pads))"
+    let xml = flat(export_ipc2581_with_config(kicad_cli.model.parse_board(pcb, "t"), Ipc2581Config { hidden: hidden.clone() }))
+    let at = xml.find("pinOne=") ?? return ""
+    xml[at..at + (xml[at..xml.len()].find(">") ?? 0)].clone()
+}
+
+test "ipc2581 finds the first pin and where it lies" {
+    let two = "(pad \"1\" smd rect (at -2 0) (size 1 1) (layers \"F.Cu\")) (pad \"2\" smd rect (at 2 0) (size 1 1) (layers \"F.Cu\"))"
+    // The reference below the pads makes the box taller, unless its layer is hidden.
+    assert first_pin(two, Set.new()) == "pinOne=\"1\" pinOneOrientation=\"UPPER_LEFT\""
+    let hidden: Set<str> = Set.new(); hidden.insert("F.SilkS")
+    assert first_pin(two, hidden) == "pinOne=\"1\" pinOneOrientation=\"LEFT\""
+    assert first_pin("(pad \"A1\" smd rect (at 2 0) (size 1 1) (layers \"F.Cu\")) $two", Set.new()).starts_with("pinOne=\"1\"")
+    assert first_pin("(pad \"K\" smd rect (at 2 0) (size 1 1) (layers \"F.Cu\")) (pad \"Anode\" smd rect (at -2 0) (size 1 1) (layers \"F.Cu\"))", Set.new()).starts_with("pinOne=\"Anode\" pinOneOrientation=\"OTHER\"")
 }

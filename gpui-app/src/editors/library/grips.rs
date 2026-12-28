@@ -2,7 +2,7 @@
 //! coordinates of its file. The rules for pads are those of KiCad's `PAD_POINT_EDIT_BEHAVIOR`.
 use super::*;
 use crate::{
-    editors::corners::{Grip, spread},
+    editors::{arc_edit::ArcEdit, corners::{Grip, spread}},
     engine::figures::{drawing, drawing_with},
 };
 
@@ -126,15 +126,19 @@ pub(super) fn marks(cell: &Sexpr) -> Vec<XY> {
     };
     cell.items().iter().filter(|n| !n.items().is_empty()).flat_map(of).collect()
 }
+/// The thin lines that show with the points of an arc.
+pub(super) fn spokes(n: &Sexpr) -> Vec<[XY; 2]> {
+    if n.key() == "pad" { vec![] } else { drawing(n).map_or(vec![], |f| f.spokes()) }
+}
 /// The item with that point at `to`.
-pub(super) fn pulled(n: &Sexpr, grip: Grip, to: XY) -> Result<Sexpr, String> {
+pub(super) fn pulled(n: &Sexpr, grip: Grip, to: XY, arcs: ArcEdit) -> Result<Sexpr, String> {
     if n.key() == "pad" {
         let mut out = n.clone();
         Pad::read(n).ok_or("This pad has no points to pull")?.pull(&mut out, grip, to);
         return Ok(out);
     }
     let figure = drawing(n).ok_or("This has no points to pull")?;
-    drawing_with(n, &figure.moved(grip, to))
+    drawing_with(n, &figure.moved_as(grip, to, arcs))
 }
 /// Its edge in thin lines, which show above what it was.
 pub(super) fn edge(n: &Sexpr) -> Vec<Vec<XY>> {
@@ -154,6 +158,10 @@ pub(super) fn edge(n: &Sexpr) -> Vec<Vec<XY>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pulled(n: &Sexpr, grip: Grip, to: XY) -> Result<Sexpr, String> {
+        super::pulled(n, grip, to, ArcEdit::default())
+    }
 
     fn pad(shape: &str, rest: &str) -> Sexpr {
         sexpr::parse(&format!("(pad \"1\" thru_hole {shape} {rest} (layers \"*.Cu\"))")).unwrap()
@@ -241,14 +249,14 @@ mod tests {
             (format!("(fp_line (start 0 0) (end 5 0) {rest})"), 2),
             (format!("(fp_rect (start 0 0) (end 5 4) {rest})"), 10),
             (format!("(fp_circle (center 0 0) (end 3 0) {rest})"), 2),
-            (format!("(fp_arc (start 0 0) (mid 2 2) (end 4 0) {rest})"), 3),
+            (format!("(fp_arc (start 0 0) (mid 2 2) (end 4 0) {rest})"), 4),
             (format!("(fp_curve (pts (xy 0 0) (xy 2 2) (xy 4 2) (xy 6 0)) {rest})"), 4),
             (format!("(fp_poly (pts (xy 0 0) (xy 5 0) (xy 5 5)) {rest})"), 6),
             (format!("(fp_text_box \"a\" (start 0 0) (end 8 4) {rest})"), 8),
             ("(polyline (pts (xy 0 0) (xy 5 0) (xy 5 5)))".into(), 5),
             ("(rectangle (start -5 5) (end 5 -5))".into(), 10),
             ("(circle (center 0 0) (radius 5))".into(), 2),
-            ("(arc (start 0 0) (mid 2 2) (end 4 0))".into(), 3),
+            ("(arc (start 0 0) (mid 2 2) (end 4 0))".into(), 4),
             ("(text_box \"a\" (at -5 5 0) (size 10 -10))".into(), 8),
         ] {
             let n = sexpr::parse(&text).unwrap();

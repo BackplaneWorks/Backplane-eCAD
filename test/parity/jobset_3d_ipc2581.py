@@ -24,7 +24,7 @@ KICAD = os.environ.get(
     "KICAD_CLI",
     os.path.join(HOME, ".backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli"),
 )
-TMP = os.environ.get("BP_TMP", "/data/bp-tmp")
+TMP = os.environ.get("BP_TMP")
 
 IPC2581_CASES = [
     ("default", {}),
@@ -202,7 +202,7 @@ def run_one(cli, proj_src: Path, job_type: str, case_name: str, settings: dict):
                 cwd=str(work),
                 capture_output=True,
                 text=True,
-                env=env,
+                env={**env, "TMPDIR": tmp},
                 timeout=120,
             )
             files = {

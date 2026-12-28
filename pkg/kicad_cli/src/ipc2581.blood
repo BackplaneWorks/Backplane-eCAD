@@ -26,6 +26,21 @@ pub struct Ipc2581Config {
     pub columns: BomColumns = BomColumns {}
     /// Valid rigid-flex construction of the board, or an empty one.
     pub structure: pcbnew.structure.Structure = pcbnew.structure.Structure {}
+    /// When the file is made, as in `2026-12-25T17:00:37`.
+    pub when: str = "2026-01-01T00:00:00"
+    /// The layers its project does not show, whose references and values do not count in the box of a part.
+    pub hidden: Set<str> = Set.new()
+    /// What `part_edges` says of the board.
+    pub outline: Option<(kicad_plot.PolySet, kicad_plot.PolySet, bool)> = .None
+}
+
+/// The board, the cutouts parts bring, and whether all of it closes, where a part has edges. Most boards have none in parts.
+pub fn part_edges(board: kicad_cli.model.BoardModel, src: str) -> Option<(kicad_plot.PolySet, kicad_plot.PolySet, bool)> {
+    let on = "Edge.Cuts"
+    if !board.footprints.any({ fp => fp.lines.any({ x => x.layer == on }) || fp.arcs.any({ x => x.layer == on }) || fp.curves.any({ x => x.layer == on }) ||
+        fp.circles.any({ x => x.layer == on }) || fp.polys.any({ x => x.layer == on }) || fp.rects.any({ x => x.layer == on }) }) { return .None }
+    let b = pcbnew.board.parse(src) catch { _ => return .None }
+    .Some(kicad_plot.outline_parts(b))
 }
 
 @derive(Copy)
@@ -35,6 +50,47 @@ priv fn abs_i64(v: i64) -> i64 { if v < 0 { -v } else { v } }
 
 priv fn pts_near(x1: i64, y1: i64, x2: i64, y2: i64) -> bool {
     abs_i64(x1 - x2) <= 1000 && abs_i64(y1 - y2) <= 1000
+}
+
+/// The ends of a piece of an outline.
+pub struct Ends { pub x1: i64, pub y1: i64, pub x2: i64, pub y2: i64 }
+
+// BOARD::GetOutlinesChainingEpsilon, squared.
+priv const JOIN: f64 = 100000000.0
+
+priv fn gap2(x1: i64, y1: i64, x2: i64, y2: i64) -> f64 {
+    let (x, y) = ((x1 - x2).to_f64(), (y1 - y2).to_f64())
+    x * x + y * y
+}
+
+/// Whether KiCad takes an outline that comes back this close to its start for closed.
+pub fn edges_meet(x1: i64, y1: i64, x2: i64, y2: i64) -> bool { gap2(x1, y1, x2, y2) <= JOIN }
+
+/// The piece that goes on from a point, and whether it is walked from its end: the one with the nearest end within reach,
+/// the first of several. None stands for a piece that is taken.
+pub fn next_edge(all: [Option<Ends>], x: i64, y: i64) -> Option<(u64, bool)> {
+    let best = JOIN
+    let out: Option<(u64, bool)> = .None
+    for i in 0..all.len() {
+        let .Some(e) = all[i] else { continue }
+        let (a, b) = (gap2(x, y, e.x1, e.y1), gap2(x, y, e.x2, e.y2))
+        let d = std.f64.min(a, b)
+        if d < best {
+            best = d
+            out = .Some((i, b <= a))
+        }
+    }
+    out
+}
+
+test "pieces of an outline join over small gaps, the nearest first" {
+    let a = Ends { x1: 0, y1: 0, x2: 50000, y2: 0 }
+    let b = Ends { x1: 90000, y1: 0, x2: 52500, y2: 0 }
+    let c = Ends { x1: 56000, y1: 0, x2: 90000, y2: 90000 }
+    assert next_edge([.None, .Some(c.clone()), .Some(b)], a.x2, a.y2) == .Some((2, true))
+    assert next_edge([.None, .Some(c), .None], a.x2, a.y2) == .Some((1, false))
+    assert next_edge([.None, .Some(Ends { x1: 60000, y1: 0, x2: 0, y2: 90000 })], a.x2, a.y2).is_none()
+    assert edges_meet(0, 0, 10000, 0) && !edges_meet(0, 0, 8000, 8000)
 }
 
 priv fn push_xml_esc(mut out: std.bytes.Bytes, s: str) {
@@ -195,6 +251,7 @@ priv fn rename_part(mut fp: kicad_cli.model.Footprint, names: Map<str, str>) {
     for x in mut fp.circles { if names.lookup(x.layer) is .Some(n) { x.layer = n } }
     for x in mut fp.polys { if names.lookup(x.layer) is .Some(n) { x.layer = n } }
     for x in mut fp.texts { if names.lookup(x.layer) is .Some(n) { x.layer = n } }
+    for x in mut fp.boxes { if names.lookup(x.layer) is .Some(n) { x.layer = n } }
 }
 priv fn renamed(layers: [str], names: Map<str, str>) -> Vec<str> {
     let out: Vec<str> = []
@@ -622,25 +679,32 @@ pub fn extract_edge_loops(whole: kicad_cli.model.BoardModel) -> Vec<Vec<kicad_cl
         let head = first.pts[0].clone()
         let tail = first.pts[first.pts.len() - 1].clone()
         let chain: Vec<Edge> = [move first]
+        // Where nothing goes on from the end, KiCad goes on from the start.
+        let back = false
         loop {
-            if (chain.len() > 1 || chain[0].pts.len() > 2) && pts_near(tail.x, tail.y, head.x, head.y) { break }
-            let found = false
+            let ends: Vec<Option<Ends>> = []
             for j in 0..parts.len() {
-                if used[j] { continue }
-                let e = parts[j].clone()
-                let last = e.pts[e.pts.len() - 1].clone()
-                if !pts_near(tail.x, tail.y, e.pts[0].x, e.pts[0].y) {
-                    if !pts_near(tail.x, tail.y, last.x, last.y) { continue }
-                    e.pts.reverse()
-                }
-                used[j] = true
-                tail = e.pts[e.pts.len() - 1].clone()
-                chain.push(move e)
-                found = true
-                break
+                let e = parts[j]
+                let last = e.pts[e.pts.len() - 1]
+                ends.push(if used[j] { .None } else { .Some(Ends { x1: e.pts[0].x, y1: e.pts[0].y, x2: last.x, y2: last.y }) })
             }
+            if next_edge(ends, if back { head.x } else { tail.x }, if back { head.y } else { tail.y }) is .Some((j, turned)) {
+                let e = parts[j].clone()
+                if turned != back { e.pts.reverse() }
+                used[j] = true
+                if back {
+                    head = e.pts[0].clone()
+                    chain.insert(0, move e) catch { _ => {} }
+                } else {
+                    tail = e.pts[e.pts.len() - 1].clone()
+                    chain.push(move e)
+                }
+                continue
+            }
+            if (chain.len() > 1 || chain[0].pts.len() > 2) && edges_meet(tail.x, tail.y, head.x, head.y) { break }
             // An outline with a gap is none at all.
-            if !found { return [] }
+            if back { return [] }
+            back = true
         }
         loops.push(joined(chain))
     }
@@ -662,6 +726,9 @@ pub fn extract_edge_loops(whole: kicad_cli.model.BoardModel) -> Vec<Vec<kicad_cl
 }
 
 priv struct Dicts {
+    hidden: Set<str> = Set.new()
+    // What to tell the person about the board, in turn.
+    told: Vec<str> = []
     // Whether sets name the part they belong to, and pins theirs.
     include_refdes: bool = true
     pin_refs: bool = true
@@ -1305,6 +1372,32 @@ pub fn ipc_strokes(input: kicad_scene.StrokedText) -> kicad_scene.StrokedText {
     kicad_scene.StrokedText { runs: move runs, points: move points }
 }
 
+/// A letter in an outline font, or a bar over some, drawn with the pen of the text.
+priv fn push_letter(mut out: std.bytes.Bytes, mut d: Dicts, pts: Vec<kicad_cli.model.Pt>, bar: bool, pen: i64, prec: Dimensions) {
+    let lid = intern_line_desc(mut d, if bar { pen } else { 0 }, prec)
+    if !bar {
+        out.push_str("<Outline>")
+        push_polygon_xml(mut out, pts, prec, true)
+        out.push_str("<LineDescRef id=\""); out.push_str(lid); out.push_str("\"/></Outline>")
+        return
+    }
+    let (a, b) = (pts[0], pts[pts.len() - 1])
+    if pts.len() == 2 {
+        out.push_str("<Line startX=\""); push_length(mut out, a.x, prec)
+        out.push_str("\" startY=\""); push_length(mut out, -a.y, prec)
+        out.push_str("\" endX=\""); push_length(mut out, b.x, prec)
+        out.push_str("\" endY=\""); push_length(mut out, -b.y, prec)
+        out.push_str("\"><LineDescRef id=\""); out.push_str(lid); out.push_str("\"/></Line>")
+        return
+    }
+    out.push_str("<Polyline>")
+    for i in 0..pts.len() {
+        out.push_str(if i == 0 { "<PolyBegin x=\"" } else { "<PolyStepSegment x=\"" })
+        push_length(mut out, pts[i].x, prec); out.push_str("\" y=\""); push_length(mut out, -pts[i].y, prec); out.push_str("\"/>")
+    }
+    out.push_str("<LineDescRef id=\""); out.push_str(lid); out.push_str("\"/></Polyline>")
+}
+
 priv fn emit_text_feat(mut out: std.bytes.Bytes, mut d: Dicts, fp_ref: str, shown: str, fp_val: str, t: kicad_cli.model.GrText, prec: Dimensions) {
     let txt = t.text.replace(r#"${REFERENCE}"#, shown).replace(r#"${VALUE}"#, fp_val)
     if txt.is_empty() { return }
@@ -1325,13 +1418,7 @@ priv fn emit_text_feat(mut out: std.bytes.Bytes, mut d: Dicts, fp_ref: str, show
             }
         }
     } else if !t.outlines.is_empty() {
-        let lid = intern_line_desc(mut d, 0, prec)
-        for ring in t.outlines {
-            if ring.len() < 3 { continue }
-            body.push_str("<Outline>")
-            push_polygon_xml(mut body, ring, prec, true)
-            body.push_str("<LineDescRef id=\""); body.push_str(lid); body.push_str("\"/></Outline>")
-        }
+        for q in kicad_cli.odb.outline_parts(t, false) { push_letter(mut body, mut d, q.0, q.1, t.thickness_nm, prec) }
     } else {
         let at = kicad_scene.Pt { x: t.x, y: t.y }
         let style = kicad_scene.TextStyle {
@@ -1380,8 +1467,10 @@ priv fn emit_text_feat(mut out: std.bytes.Bytes, mut d: Dicts, fp_ref: str, show
     out.push_str("</Set>\n")
 }
 
-/// The border of a text box. One given by two corners is written upright, however it is turned.
-priv fn push_border(mut out: std.bytes.Bytes, mut d: Dicts, t: kicad_cli.model.GrText, width: i64, prec: Dimensions) {
+/// The border of a text box. KiCad takes boxes given by four points for one another if they say the same, and leaves all
+/// their borders where the first is; here each has its own. One given by two corners is written upright, however it is turned.
+priv fn push_border(mut out: std.bytes.Bytes, mut d: Dicts, t: kicad_cli.model.GrText, given: i64, prec: Dimensions) {
+    let width = std.num.max(given, 0)
     let q = t.frame
     if q.len() < 4 { return }
     let b = std.bytes.Bytes.new()
@@ -1392,8 +1481,7 @@ priv fn push_border(mut out: std.bytes.Bytes, mut d: Dicts, t: kicad_cli.model.G
     } else {
         for p in q { mx += p.x; my += p.y }
         mx = round_i64(mx.to_f64() / 4.0); my = round_i64(my.to_f64() / 4.0)
-        let w = round_i64(std.f64.hypot((q[1].x - q[0].x).to_f64(), (q[1].y - q[0].y).to_f64()))
-        let h = round_i64(std.f64.hypot((q[2].x - q[1].x).to_f64(), (q[2].y - q[1].y).to_f64()))
+        let (w, h) = if t.plate.len() == 4 { (t.plate[1].x - t.plate[0].x, t.plate[2].y - t.plate[1].y) } else { (0i64, 0i64) }
         b.push_str("<RectCenter width=\""); push_length(mut b, w, prec)
         b.push_str("\" height=\""); push_length(mut b, h, prec)
         b.push_str("\"><LineDesc lineWidth=\""); push_length(mut b, width, prec)
@@ -1401,7 +1489,7 @@ priv fn push_border(mut out: std.bytes.Bytes, mut d: Dicts, t: kicad_cli.model.G
     }
     b.push_str("</UserSpecial>")
     let body = (b.to_str() ?? "").replace("lineEnd=\"ROUND\"", "lineEnd=\"ROUND\"${line_property(t.border_style)}")
-    let uid = intern_usr(mut d, "URECT", "$mx $my ${q[0].x} ${q[0].y} $body", body)
+    let uid = intern_usr(mut d, if t.frame_free { "UPOLY" } else { "URECT" }, "$mx $my ${q[0].x} ${q[0].y} $body", body)
     out.push_str("<Location x=\""); push_length(mut out, mx, prec)
     out.push_str("\" y=\""); push_length(mut out, -my, prec)
     out.push_str("\"/><UserPrimitiveRef id=\""); out.push_str(uid); out.push_str("\"/>")
@@ -1553,17 +1641,29 @@ priv fn custom_paths(placed: kicad_cli.model.Pad, exp: i64, within: bool) -> Vec
     let zero = kicad_plot.P { x: 0, y: 0 }
     let whole = kicad_plot.PolySet.new()
     if pad.sx > 0 && pad.sy > 0 {
-        if pad.circle_anchor { whole.circle(zero, pad.sx / 2, error, 0) }
+        if pad.circle_anchor { whole.circle(zero, pad.sx / 2, error, 0, !within) }
         else {
             let x = -(pad.sx / 2); let y = -(pad.sy / 2)
             whole.add([kicad_plot.P { x, y }, kicad_plot.P { x: x + pad.sx, y }, kicad_plot.P { x: x + pad.sx, y: y + pad.sy }, kicad_plot.P { x, y: y + pad.sy }])
         }
     }
-    let drawn = kicad_plot.PolySet.new()
+    // Joined in the order the file has them, as KiCad does.
+    let row: Vec<(u64, kicad_plot.PolySet)> = []
     for cp in pad.custom_polys {
+        let drawn = kicad_plot.PolySet.new()
         let ring: Vec<kicad_plot.P> = []
         for pt in expand_poly_pts(cp) { ring.push(pad_point(pad, pt.x, pt.y)) }
         if ring.len() < 2 { continue }
+        if cp.radius_nm > 0 && ring.len() == 4 {
+            let (l, t) = (std.num.min(ring[0].x, ring[2].x), std.num.min(ring[0].y, ring[2].y))
+            let (w, h) = (std.num.max(ring[0].x, ring[2].x) - l, std.num.max(ring[0].y, ring[2].y) - t)
+            let mid = kicad_plot.P { x: l + w / 2, y: t + h / 2 }
+            let pen = cp.width_nm / 2
+            if within { drawn.add(kicad_plot.soft_box(mid, w + 2 * pen, h + 2 * pen, 0.0, cp.radius_nm + pen, [false, false, false, false], 0, error)) }
+            else { drawn.soft(mid, kicad_plot.P { x: w, y: h }, 0.0, cp.radius_nm, 0.0, [false, false, false, false], pen, error, true) }
+            row.push((cp.seq, move drawn))
+            continue
+        }
         if cp.fill {
             let one = kicad_plot.PolySet.new()
             one.add(ring)
@@ -1572,18 +1672,30 @@ priv fn custom_paths(placed: kicad_cli.model.Pad, exp: i64, within: bool) -> Vec
         } else {
             for i in 0..ring.len() { drawn.oval(ring[i], ring[(i + 1) % ring.len()], cp.width_nm, error, 0, !within) }
         }
+        row.push((cp.seq, move drawn))
     }
     for c in pad.custom_circles {
+        let drawn = kicad_plot.PolySet.new()
         let at = pad_point(pad, c.cx, c.cy)
         let edge = pad_point(pad, c.ex, c.ey)
         let radius = std.num.max(1, round_i64(std.f64.hypot((edge.x - at.x).to_f64(), (edge.y - at.y).to_f64())))
         if c.fill { drawn.circle(at, radius + c.width_nm / 2, error, 0, !within) } else { drawn.hoop(at, radius, c.width_nm, error, within, !within) }
+        row.push((c.seq, move drawn))
     }
-    for l in pad.custom_lines { drawn.oval(pad_point(pad, l.x1, l.y1), pad_point(pad, l.x2, l.y2), l.width_nm, error, 0, !within) }
+    for l in pad.custom_lines {
+        let drawn = kicad_plot.PolySet.new()
+        drawn.oval(pad_point(pad, l.x1, l.y1), pad_point(pad, l.x2, l.y2), l.width_nm, error, 0, !within)
+        row.push((l.seq, move drawn))
+    }
     for a in pad.custom_arcs {
+        let drawn = kicad_plot.PolySet.new()
         let (from, to) = one_way(pad_point(pad, a.x1, a.y1), pad_point(pad, a.mx, a.my), pad_point(pad, a.x2, a.y2))
         drawn.arc(from, pad_point(pad, a.mx, a.my), to, a.width_nm, error, within)
+        row.push((a.seq, move drawn))
     }
+    row.sort_by { a, b => a.0.cmp(b.0) }
+    let drawn = kicad_plot.PolySet.new()
+    for one in mut row { drawn.polys.append_move(std.mem.take(mut one.1.polys)) }
     drawn = drawn.simplified()
     if !drawn.polys.is_empty() { whole = whole.with(.Union, drawn).fractured() }
     if exp != 0 { whole = whole.reopened().grown(exp, .Round, error).fractured() }
@@ -2233,6 +2345,25 @@ priv fn push_courtyard(mut out: std.bytes.Bytes, mut d: Dicts, fp: kicad_cli.mod
 pub fn package_text_bounds(initial: kicad_cli.model.BBox, t: kicad_cli.model.GrText, txt: str,
                            lp: kicad_cli.model.Pt, tang: i64) -> kicad_cli.model.BBox {
     let bb = initial
+    if t.face_box is .Some(q) {
+        if !txt.is_empty() {
+            for c in [(q.min_x, q.min_y), (q.max_x, q.min_y), (q.max_x, q.max_y), (q.min_x, q.max_y)] {
+                let p = xform(lp.x, lp.y, tang, c.0, c.1)
+                bb = kicad_cli.model.bbox_include(bb, p.x, p.y)
+            }
+            return bb
+        }
+    }
+    // Raised letters and bars change how wide a line is.
+    if txt.contains("{") {
+        let font = kicad_plot.Font.new()
+        let q = font.text_box(kicad_cli.odb.level_label(t, txt), t.thickness_nm, true)
+        for c in [(q.x, q.y), (q.right(), q.y), (q.right(), q.bottom()), (q.x, q.bottom())] {
+            let p = xform(lp.x, lp.y, tang, c.0, c.1)
+            bb = kicad_cli.model.bbox_include(bb, p.x, p.y)
+        }
+        return bb
+    }
     let margin = ((3*t.thickness_nm + 1)/2)*2
     let rows: i64 = 0
     let w: i64 = 0
@@ -2256,6 +2387,24 @@ pub fn package_text_bounds(initial: kicad_cli.model.BBox, t: kicad_cli.model.GrT
         }
     }
     bb
+}
+
+/// A text box reaches as far as its corners and half its line, drawn or not, whatever it says.
+pub fn box_reach(initial: kicad_cli.model.BBox, t: kicad_cli.model.GrText) -> kicad_cli.model.BBox {
+    let bb = initial
+    let edge = std.num.max(t.box_pen_nm, 0) / 2
+    for p in t.frame { bb = kicad_cli.model.bbox_include(kicad_cli.model.bbox_include(bb, p.x - edge, p.y - edge), p.x + edge, p.y + edge) }
+    bb
+}
+
+/// What a package says: its texts and text boxes in the file's order, without its fields.
+priv fn package_words(fp: kicad_cli.model.Footprint) -> Vec<kicad_cli.model.GrText> {
+    let out: Vec<kicad_cli.model.GrText> = []
+    for t in fp.texts { if !t.is_field && t.frame.is_empty() { out.push(t.clone()) } }
+    if fp.boxes.is_empty() { return move out }
+    for t in fp.boxes { out.push(t.clone()) }
+    out.sort_by_key(|t: kicad_cli.model.GrText| t.seq)
+    move out
 }
 
 /// Corners of a regular polygon drawn around a circle, `least` or more.
@@ -2319,13 +2468,21 @@ priv fn has_ring(board: kicad_cli.model.BoardModel, v: kicad_cli.model.Via, laye
     ring_reaches(v, board.copper_layers, layer) && !v.bare.contains(layer)
 }
 
+/// A text of a package that is turned over: it reads the other way round if its layer has another side.
+priv fn seen_from(t: kicad_cli.model.GrText, unflip: bool) -> kicad_cli.model.GrText {
+    let out = t.clone()
+    if unflip && swap_fb_layer(canon_layer(t.layer)) != canon_layer(t.layer) { out.flags = out.flags ^ kicad_scene.MIRROR }
+    move out
+}
+
 /// A part's first pin, and where it lies in the part's box: anything within 5% of the
 /// middle is central. Texts and shown fields count by their boxes.
 priv fn pin_one(d: Dicts, fp: kicad_cli.model.Footprint) -> (str, str) {
     let first = fp.pads.len()
-    for i in 0..fp.pads.len() {
-        if fp.pads[i].kind == "np_thru_hole" { continue }
-        match fp.pads[i].num { "1" | "A1" | "A" | "a1" | "a" => { first = i; break }, _ => {} }
+    // The names a first pin goes by, the likeliest first.
+    for known in ["1", "A1", "A", "a", "a1", "Anode", "ANODE"] {
+        for i in 0..fp.pads.len() { if fp.pads[i].num == known && fp.pads[i].kind != "np_thru_hole" { first = i; break } }
+        if first < fp.pads.len() { break }
     }
     if first == fp.pads.len() { return ("UNKNOWN", "OTHER") }
     let name = fp.pads[first].num.clone()
@@ -2334,21 +2491,24 @@ priv fn pin_one(d: Dicts, fp: kicad_cli.model.Footprint) -> (str, str) {
     let over = fp.layer == "B.Cu"
     let bare = fp.clone()
     bare.texts = []
+    bare.boxes = []
     let bb = kicad_cli.model.bbox_empty()
     for p in package_hull(bare, over, false) { bb = kicad_cli.model.bbox_include(bb, p.x, -p.y) }
     for p in fp.zone_corners { let q = fp_local_pt(fp, p.x, p.y, over); bb = kicad_cli.model.bbox_include(bb, q.x, q.y) }
-    let texts = fp.texts.clone()
+    for t in fp.boxes { bb = box_reach(bb, t) }
+    let texts: Vec<kicad_cli.model.GrText> = []
+    for t in fp.texts { if t.frame.is_empty() { texts.push(t.clone()) } }
     for t in fp.blanks { texts.push(t.clone()) }
     for t in texts {
-        // A field on a layer the board doesn't have is not seen.
-        if t.is_field && d.labels.lookup(canon_layer(t.layer)) is .None { continue }
+        // A field on a layer that is hidden, or not in the board, is not seen.
+        if t.is_field && (d.hidden.contains(t.layer) || d.labels.lookup(canon_layer(t.layer)) is .None) { continue }
         let txt = t.text.replace(r#"${REFERENCE}"#, fp.shown_ref).replace(r#"${VALUE}"#, fp.value)
         if txt.is_empty() {
             let one = t.clone(); one.size_x_nm = 0
             bb = package_text_bounds(bb, one, "", fp_local_pt(fp, t.x, t.y, over), text_turn(fp, t, over))
             continue
         }
-        bb = package_text_bounds(bb, t, txt, fp_local_pt(fp, t.x, t.y, over), text_turn(fp, t, over))
+        bb = package_text_bounds(bb, seen_from(t, over), txt, fp_local_pt(fp, t.x, t.y, over), text_turn(fp, t, over))
     }
     let at = fp_local_pt(fp, fp.pads[first].x, fp.pads[first].y, over)
     let dx = (at.x - (bb.min_x + bb.max_x) / 2).to_f64()
@@ -2424,11 +2584,27 @@ pub fn alone(placed: kicad_cli.model.Pad, over: bool) -> kicad_cli.model.Pad {
         g.x1 = a.x; g.y1 = a.y; g.x2 = b.x; g.y2 = b.y
     }
     for g in mut pad.custom_arcs {
-        let a = own_point(whole, g.x1, g.y1, over); let m = own_point(whole, g.mx, g.my, over); let b = own_point(whole, g.x2, g.y2, over)
+        let a = own_point(whole, g.x1, g.y1, over); let b = own_point(whole, g.x2, g.y2, over)
+        let m = if over { turned_middle(own_point(whole, g.x1, g.y1, false), own_point(whole, g.mx, g.my, false), own_point(whole, g.x2, g.y2, false)) }
+            else { own_point(whole, g.mx, g.my, false) }
         g.x1 = a.x; g.y1 = a.y; g.mx = m.x; g.my = m.y; g.x2 = b.x; g.y2 = b.y
     }
     pad.x = 0; pad.y = 0; pad.angle_mdeg = 0
     move pad
+}
+
+/// The middle of an arc of a pad once it is turned over: KiCad finds it anew there, from the centre in whole nanometres.
+priv fn turned_middle(a: kicad_cli.model.Pt, m: kicad_cli.model.Pt, b: kicad_cli.model.Pt) -> kicad_cli.model.Pt {
+    let (from, to) = one_way(kicad_plot.P { x: a.x, y: a.y }, kicad_plot.P { x: m.x, y: m.y }, kicad_plot.P { x: b.x, y: b.y })
+    let c = kicad_plot.whole_center(kicad_plot.P { x: a.x, y: a.y }, kicad_plot.P { x: m.x, y: m.y }, kicad_plot.P { x: b.x, y: b.y })
+    let o = kicad_plot.P { x: round_i64(c.x), y: -round_i64(c.y) }
+    // Its ends change places, so that it still runs the same way round.
+    let first = kicad_plot.P { x: to.x, y: -to.y }
+    let start = std.f64.atan2((first.y - o.y).to_f64(), (first.x - o.x).to_f64()) * 180.0 / 3.141592653589793
+    let end = std.f64.atan2((-from.y - o.y).to_f64(), (from.x - o.x).to_f64()) * 180.0 / 3.141592653589793
+    while end <= start { end += 360.0 }
+    let q = kicad_plot.spin_about(first, o, (start - end) / 2.0)
+    kicad_cli.model.Pt { x: q.x, y: q.y }
 }
 
 priv fn own_point(pad: kicad_cli.model.Pad, x: i64, y: i64, over: bool) -> kicad_cli.model.Pt {
@@ -2570,8 +2746,15 @@ priv fn package_hull(fp: kicad_cli.model.Footprint, unflip: bool, odb: bool, ext
             all.append(move whole)
         } else { for i in 0..ring.len() { all.oval(ring[i], ring[(i + 1) % ring.len()], drawn_width(p.width_nm), LOOSE, 0, true) } }
     }
+    for t in fp.boxes {
+        // Filled, whatever it says.
+        let at: Vec<kicad_plot.P> = []
+        for p in t.plate { at.push(kicad_plot.P { x: p.x, y: p.y }) }
+        if at.len() > 2 { all.add(at) }
+        if t.border_nm is .Some(pen) { if pen > 0 { for k in 0..at.len() { all.oval(at[k], at[(k + 1) % at.len()], pen, LOOSE, 0, true) } } }
+    }
     for t in fp.texts {
-        if t.is_field { continue }
+        if t.is_field || !t.frame.is_empty() { continue }
         let txt = t.text.replace(r#"${REFERENCE}"#, if odb { fp.refdes } else { fp.shown_ref }).replace(r#"${VALUE}"#, fp.value)
         if txt.is_empty() { continue }
         // Turned over, a text only reads the other way round if its layer has another side.
@@ -2581,16 +2764,22 @@ priv fn package_hull(fp: kicad_cli.model.Footprint, unflip: bool, odb: bool, ext
             angle: text_turn(fp, t, unflip) * 1000, spacing: 1000000, flags: if turned { t.flags ^ kicad_scene.MIRROR } else { t.flags } }
         if !t.outlines.is_empty() {
             let ink = kicad_plot.PolySet.new()
-            for path in t.outlines {
+            let own = odb && !t.own_outlines.is_empty()
+            for path in if own { t.own_outlines } else { t.outlines } {
                 let ring: Vec<kicad_plot.P> = []
-                for p in path { ring.push(own_spot(fp, unflip, p.x, p.y)) }
-                ink.add(ring)
+                for p in path { ring.push(if own { kicad_plot.P { x: p.x, y: p.y } } else { own_spot(fp, unflip, p.x, p.y) }) }
+                if ring.len() == 2 { ink.oval(ring[0], ring[1], t.thickness_nm, LOOSE, 0, true); continue }
+                // KiCad joins the letters from triangles, which leaves out points on nearly straight edges.
+                let shape = kicad_plot.thinned(ring)
+                if shape.len() > 2 { ink.add(shape) }
             }
             let spot = own_spot(fp, unflip, t.x, t.y)
+            // Made one first: the seams between holes and outlines would count as corners.
+            ink = ink.simplified()
             all.append(text_box(ink.grown(LOOSE, .Round, LOOSE), spot, style.angle.to_f64() / 1000000.0, 0))
             continue
         }
-        all.append(hull_text(txt, fp_local_pt(fp, t.x, t.y, unflip), style, t.thickness_nm, t.knockout && t.frame.is_empty()))
+        all.append(hull_text(txt, fp_local_pt(fp, t.x, t.y, unflip), style, t.thickness_nm, t.knockout))
     }
     for placed in fp.pads {
         let whole = if unflip { turned_over(placed) } else { placed.clone() }
@@ -2657,10 +2846,45 @@ priv fn on_sweep(cx: i64, cy: i64, a: kicad_cli.model.Pt, b: kicad_cli.model.Pt,
     if cw { at >= end || at == 0.0 } else { at <= end }
 }
 
+/// What a package has for the border of a text box. KiCad joins the box to its letters there and writes only the
+/// first piece: the outline of the first stroke, or of the box's first side if it says nothing. A box without a stroke
+/// has no sides.
+priv fn first_stroke(t: kicad_cli.model.GrText, txt: str) -> Vec<kicad_cli.model.Pt> {
+    let out: Vec<kicad_cli.model.Pt> = []
+    let ink = kicad_plot.PolySet.new()
+    let style = kicad_scene.TextStyle { width: t.size_x_nm, height: t.size_y_nm, thick: t.thickness_nm, angle: t.angle_mdeg * 1000, spacing: 1000000, flags: t.flags }
+    let lines = kicad_scene.stroke_text(if t.outlines.is_empty() { kicad_cli.model.strokable(txt) } else { "" }, kicad_scene.Pt { x: t.x, y: t.y }, style)
+    if !lines.runs.is_empty() && lines.runs[0].count > 1 {
+        let at = lines.runs[0].first.to_u64()
+        let a = lines.points[at]; let b = lines.points[at + 1]
+        ink.oval(kicad_plot.P { x: a.x, y: a.y }, kicad_plot.P { x: b.x, y: b.y }, t.thickness_nm, 1, 0, false)
+    } else if !t.outlines.is_empty() && t.outlines[0].len() > 2 {
+        // Outline letters are cut in triangles.
+        let rings: Vec<Vec<pcbnew.geom.P>> = []
+        let letter = t.first_letter.clone()
+        if letter.is_empty() { letter.push(t.outlines[0].clone()) }
+        for path in letter {
+            let ring: Vec<pcbnew.geom.P> = []
+            for p in path { ring.push(pcbnew.geom.pt(p.x, p.y)) }
+            rings.push(move ring)
+        }
+        if pcbnew.triangles.cut_holed(rings) is .Some(mesh) {
+            if mesh.corners.len() > 2 { for k in 0u64..3 { let p = mesh.spots[mesh.corners[k]]; out.push(kicad_cli.model.Pt { x: p.x, y: p.y }) } }
+        }
+        return move out
+    } else if t.outlines.is_empty() && t.plate.len() > 1 && t.box_pen_nm >= 0 {
+        ink.oval(kicad_plot.P { x: t.plate[0].x, y: t.plate[0].y }, kicad_plot.P { x: t.plate[1].x, y: t.plate[1].y }, std.num.max(t.box_pen_nm, 0), 1, 0, false)
+    }
+    if ink.polys.is_empty() { return move out }
+    for p in ink.polys[0][0] { out.push(kicad_cli.model.Pt { x: p.x, y: p.y }) }
+    move out
+}
+
 priv fn emit_pkg_layer_node(mut out: std.bytes.Bytes, mut d: Dicts, fp: kicad_cli.model.Footprint,
                             target_lay: str, node_name: str, is_fab: bool, unflip: bool, prec: Dimensions) {
     let abs_buf = std.bytes.Bytes.new()
-    // Lines, arcs, polygons and texts stand in the file's order.
+    // Lines, arcs, polygons and texts stand in the file's order, borders after what is in them.
+    let borders: Vec<(u64, str)> = []
     let rows: Vec<(u64, str)> = []
     let rel_buf = std.bytes.Bytes.new()
     let bb = kicad_cli.model.bbox_empty()
@@ -2805,12 +3029,22 @@ priv fn emit_pkg_layer_node(mut out: std.bytes.Bytes, mut d: Dicts, fp: kicad_cl
         rel_buf.push_str("\" lineEnd=\"ROUND\"${line_property(c.style)}/></Polyline>")
         rel_buf.push_str("</Marking>")
     }
-    for t in fp.texts {
-        if t.is_field { continue }
+    for t in package_words(fp) {
         let tl = canon_layer(t.layer)
         if tl != target_lay { continue }
         let txt = t.text.replace(r#"${REFERENCE}"#, fp.shown_ref).replace(r#"${VALUE}"#, fp.value)
-        let lp = fp_local_pt(fp, t.x, t.y, unflip)
+        let boxed = !t.frame.is_empty()
+        if boxed {
+            bb = box_reach(bb, t)
+            let edge = first_stroke(t, txt)
+            if edge.len() > 2 && t.border_nm is .Some(pen) {
+                let made = std.bytes.Bytes.new()
+                made.push_str("<Contour>"); push_polygon_xml_styled(mut made, edge, std.num.max(pen, 0), false, prec, true); made.push_str("</Contour>")
+                borders.push((t.seq, made.to_str() ?? ""))
+            }
+            if txt.is_empty() { continue }
+        }
+        let lp = if boxed { kicad_cli.model.Pt { x: t.x, y: t.y } } else { fp_local_pt(fp, t.x, t.y, unflip) }
         if txt.is_empty() {
             // Only the margin around nothing is left of it.
             if is_fab {
@@ -2820,26 +3054,24 @@ priv fn emit_pkg_layer_node(mut out: std.bytes.Bytes, mut d: Dicts, fp: kicad_cl
             }
             continue
         }
-        let tang = text_turn(fp, t, unflip)
+        let tang = if boxed { t.angle_mdeg } else { text_turn(fp, t, unflip) }
         // AssemblyDrawing uses the complete text box, including the
         // Newstroke side bearings, pen margin and vertical clearance.
-        if is_fab {
-            bb = package_text_bounds(bb, t, txt, lp, tang)
+        if is_fab && !boxed {
+            bb = package_text_bounds(bb, seen_from(t, unflip), txt, lp, tang)
         }
         let at = kicad_scene.Pt { x: lp.x, y: lp.y }
         let style = kicad_scene.TextStyle {
             width: t.size_x_nm, height: t.size_y_nm, thick: t.thickness_nm,
-            angle: tang * 1000, spacing: 1000000, flags: if unflip { t.flags ^ kicad_scene.MIRROR } else { t.flags },
+            angle: tang * 1000, spacing: 1000000, flags: if unflip && !boxed { t.flags ^ kicad_scene.MIRROR } else { t.flags },
         }
         let strokes = ipc_strokes(kicad_scene.stroke_text(if t.outlines.is_empty() { kicad_cli.model.strokable(txt) } else { "" }, at, style))
         let lid = if strokes.runs.is_empty() { "" } else { intern_line_desc(mut d, t.thickness_nm, prec) }
         let tbuf = std.bytes.Bytes.new()
-        for path in t.outlines {
-            if path.len() < 3 { continue }
+        for q in kicad_cli.odb.outline_parts(t, false) {
             let ring: Vec<kicad_cli.model.Pt> = []
-            for p in path { ring.push(fp_local_pt(fp, p.x, p.y, unflip)) }
-            tbuf.push_str("<Outline>"); push_polygon_xml(mut tbuf, ring, prec, true)
-            tbuf.push_str("<LineDescRef id=\"${intern_line_desc(mut d, 0, prec)}\"/></Outline>")
+            for p in q.0 { ring.push(if boxed { p } else { fp_local_pt(fp, p.x, p.y, unflip) }) }
+            push_letter(mut tbuf, mut d, ring, q.1, t.thickness_nm, prec)
         }
         for run in strokes.runs {
             let start = run.first.to_u64()
@@ -2868,6 +3100,7 @@ priv fn emit_pkg_layer_node(mut out: std.bytes.Bytes, mut d: Dicts, fp: kicad_cl
             rows.push((t.seq, "<UserSpecial>${tbuf.to_str() ?? ""}</UserSpecial>"))
         }
     }
+    for x in borders { rows.push(x.clone()) }
     rows.sort_by_key(|x: (u64, str)| x.0)
     for x in rows { abs_buf.push_str(x.1) }
     if abs_buf.is_empty() && rel_buf.is_empty() && !bb.valid { return }
@@ -3052,12 +3285,11 @@ priv fn package_key(d: Dicts, fp: kicad_cli.model.Footprint) -> str {
         for p in g.pts { let q = fp_local_pt(fp, p.x, p.y, unflip); row = "$row ${q.x} ${q.y}" }
         rows.push(row)
     }
+    for t in fp.boxes { rows.push("x ${t.flags} ${t.size_x_nm} ${t.size_y_nm} ${t.box_key}") }
     for t in fp.texts {
-        if t.is_field { continue }
+        if t.is_field || !t.frame.is_empty() { continue }
         let p = fp_local_pt(fp, t.x, t.y, unflip)
-        let row = "t ${t.text} ${if unflip { t.flags ^ kicad_scene.MIRROR } else { t.flags }} ${t.size_x_nm} ${t.size_y_nm} ${p.x} ${p.y}"
-        for f in t.frame { let q = fp_local_pt(fp, f.x, f.y, unflip); row = "$row ${q.x} ${q.y}" }
-        rows.push(row)
+        rows.push("t ${t.text} ${if unflip { t.flags ^ kicad_scene.MIRROR } else { t.flags }} ${t.size_x_nm} ${t.size_y_nm} ${p.x} ${p.y}")
     }
     for placed in fp.pads {
         let (_, stacked, turn, _) = package_pad(d, fp, placed, unflip)
@@ -3075,10 +3307,12 @@ priv fn name_text_pens(mut d: Dicts, fp: kicad_cli.model.Footprint, unflip: bool
     for side in if unflip { ["B.Silkscreen", "F.Silkscreen", "F.Fab", "B.Fab"] } else { ["F.Silkscreen", "B.Silkscreen", "B.Fab", "F.Fab"] } {
         // Revision B leaves out what is printed on the far side.
         if d.rev_b && side == (if unflip { "F.Silkscreen" } else { "B.Silkscreen" }) { continue }
-        for t in fp.texts {
-            if t.is_field || canon_layer(t.layer) != side { continue }
+        for t in package_words(fp) {
+            if canon_layer(t.layer) != side { continue }
             let txt = t.text.replace(r#"${REFERENCE}"#, fp.shown_ref).replace(r#"${VALUE}"#, fp.value)
-            if !txt.trim().is_empty() { let _ = intern_line_desc(mut d, if t.outlines.is_empty() { t.thickness_nm } else { 0 }, prec) }
+            if txt.trim().is_empty() { continue }
+            if t.outlines.is_empty() { let _ = intern_line_desc(mut d, t.thickness_nm, prec); continue }
+            for q in kicad_cli.odb.outline_parts(t, false) { let _ = intern_line_desc(mut d, if q.1 { t.thickness_nm } else { 0 }, prec) }
         }
     }
 }
@@ -3246,6 +3480,7 @@ priv fn split_part(mut fp: kicad_cli.model.Footprint) {
 priv fn at_home(fp: kicad_cli.model.Footprint) -> kicad_cli.model.Footprint {
     if fp.home.is_empty() { return fp.clone() }
     let out = fp.home[0].clone()
+    out.boxes = fp.boxes.clone()
     out.refdes = fp.refdes.clone(); out.shown_ref = fp.shown_ref.clone(); out.value = fp.value.clone()
     // Lines without a width have KiCad's usual one.
     for g in mut out.lines { g.width_nm = drawn_width(g.width_nm) }
@@ -3257,6 +3492,12 @@ priv fn at_home(fp: kicad_cli.model.Footprint) -> kicad_cli.model.Footprint {
 }
 
 pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc2581Config) -> str {
+    let told: Vec<str> = []
+    export_ipc2581_told(input, opts, mut told)
+}
+
+/// The same, with what KiCad says about the board while it writes the file added to `told`.
+pub fn export_ipc2581_told(input: kicad_cli.model.BoardModel, opts: Ipc2581Config, mut told: Vec<str>) -> str {
     let board = with_layer_names(input)
     let via_open: Vec<Vec<bool>> = []
     for via in mut board.vias {
@@ -3276,7 +3517,7 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
     let ref_pool = pool_new()
     for fp in mut board.footprints {
         fp.shown_ref = fp.refdes.clone()
-        if fp.refdes.is_empty() { fp.refdes = "NOREF_${if fp.uuid.len() < 8 { "00000000" } else { fp.uuid[0..8] }}" }
+        if fp.refdes.is_empty() { fp.refdes = "NOREF_${if fp.uuid.len() != 36 { "00000000" } else { fp.uuid[0..8] }}" }
         fp.refdes = pool_name(mut ref_pool, opts.rev_b, fp.refdes)
         let base = fp.refdes.clone()
         let n: u64 = 0
@@ -3309,6 +3550,7 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
     let dicts = dicts_new()
     dicts.has = has.clone()
     dicts.rev_b = opts.rev_b
+    dicts.hidden = opts.hidden.clone()
     dicts.include_refdes = opts.include_refdes && has.contains("A")
     dicts.pin_refs = (opts.rev_b || opts.include_refdes) && has.contains(if opts.rev_b { "A" } else { "B" })
 
@@ -3507,7 +3749,8 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
         for vi in 0..board.vias.len() {
             let via = board.vias[vi]
             // One with no ring anywhere has no padstack, and KiCad leaves its hole out.
-            if via_hole[vi] != hi || stacks.vias[vi].is_empty() { continue }
+            if via_hole[vi] != hi { continue }
+            if stacks.vias[vi].is_empty() { dicts.told.push("Via uses unsupported padstack; omitted from drill data."); continue }
             let ps_id = stacks.vias[vi].clone()
             lf_buf.push_str("          <Set geometry=\""); lf_buf.push_str(ps_id); lf_buf.push_str("\"")
             if opts.include_nets && !via.net.is_empty() {
@@ -3527,7 +3770,10 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
                 if pad.drill_nm <= 0 || is_drill_slot(pad) { continue }
                 // One that shows on no layer still has the padstack its package gave it.
                 if stacks.pads[fi][pi].is_empty() {
-                    let .Some(known) = dicts.ps_map.lookup(pad_stack_key(dicts, pad, ps_layers, pad.angle_mdeg - fp.angle_mdeg)) else { continue }
+                    let .Some(known) = dicts.ps_map.lookup(pad_stack_key(dicts, pad, ps_layers, pad.angle_mdeg - fp.angle_mdeg)) else {
+                        dicts.told.push("Pad uses unsupported padstack; hole was omitted from drill data.")
+                        continue
+                    }
                     stacks.pads[fi][pi] = move known
                 }
                 let diam = round_drill(pad)
@@ -3727,7 +3973,22 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
         }
     }
     loops = settled_profile(if islands { every } else { loops })
+    if opts.outline is .Some(o) {
+        // KiCad has the first outline only, and none if one of the contours is open.
+        loops = []
+        let area = o.0.cut_by(o.1)
+        if o.2 && !area.polys.is_empty() {
+            for l in area.polys[0] {
+                let ring: Vec<kicad_cli.model.Pt> = []
+                for p in l { ring.push(kicad_cli.model.Pt { x: p.x, y: -p.y }) }
+                loops.push(move ring)
+            }
+        }
+    }
     if !has.contains("U") { loops = [] }
+    // KiCad gives its warnings first and then what is wrong.
+    for line in dicts.told { told.push(line.clone()) }
+    if has.contains("U") && needs_cad && loops.is_empty() { told.push("Board outline is invalid or missing.  Please run DRC.") }
     let has_cad = needs_cad && !declared_layers.is_empty()
     let declared_kinds: Vec<(str, str)> = []
     if has_cad { for dl in declared_layers { declared_kinds.push((dl.1.clone(), dl.2.clone())) } }
@@ -3747,7 +4008,8 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
         if has.contains("C") && !pkg_entries.is_empty() { held = "${held}C" }
         if has.contains("A") && !board.footprints.is_empty() { held = "${held}A" }
         if has.contains("S") { held = "${held}S" }
-        if !loops.is_empty() { held = "${held}U" }
+        // The parts of a flex stack have outlines too.
+        if !loops.is_empty() || flex_stackups(build, dicts, prec).contains("<Profile>") { held = "${held}U" }
         if net_words.contains("<LogicalNet ") { held = "${held}G" }
         if net_words.contains("<PhyNetGroup ") { held = "${held}Y" }
     }
@@ -3798,7 +4060,7 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
     out.push_str(firms)
     out.push_str("    <Person name=\"UNKNOWN\" enterpriseRef=\"UNKNOWN\" roleRef=\"Owner\"/>\n")
     out.push_str("  </LogisticHeader>\n")
-    out.push_str("  <HistoryRecord number=\"1\" origination=\"2026-01-01T00:00:00\" software=\"KiCad EDA\" lastChange=\"2026-01-01T00:00:00\">\n")
+    out.push_str("  <HistoryRecord number=\"1\" origination=\"${opts.when}\" software=\"KiCad EDA\" lastChange=\"${opts.when}\">\n")
     out.push_str("    <FileRevision fileRevisionId=\"1\" comment=\"NO COMMENT\" label=\"NO LABEL\">\n")
     out.push_str("      <SoftwarePackage name=\"kicad-blood\" revision=\"10.99.0\" vendor=\"Backplane\"><Certification certificationStatus=\"SELFTEST\"/></SoftwarePackage>\n")
     out.push_str("    </FileRevision>\n")
@@ -4108,7 +4370,7 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
     out.push_str("  </Ecad>\n")
     if has_bom {
     out.push_str("  <Avl name=\"Primary_Vendor_List\">\n")
-    out.push_str("    <AvlHeader title=\"BOM\" source=\"KiCad\" author=\"OWNER\" datetime=\"2026-01-01T00:00:00\" version=\"1\"/>\n")
+    out.push_str("    <AvlHeader title=\"BOM\" source=\"KiCad\" author=\"OWNER\" datetime=\"${opts.when}\" version=\"1\"/>\n")
     out.push_str(vendor_rows)
     out.push_str("  </Avl>\n")
     }
@@ -4547,4 +4809,29 @@ test "layers go by KiCad's number" {
     let names: Vec<str> = ["User.2", "F.CrtYd", "B.CrtYd", "B.Cu", "In2.Cu", "In1.Cu", "F.Mask", "F.Cu", "B.SilkS"]
     names.sort_by_key(|n: str| layer_place(n))
     assert std.text.join(names, " ") == "F.Cu F.Mask B.Cu In1.Cu In2.Cu B.SilkS B.CrtYd F.CrtYd User.2"
+}
+
+test "the middle of an arc of a pad that is turned over is found anew from its whole centre" {
+    let q = turned_middle(kicad_cli.model.Pt { x: 1000000, y: 0 }, kicad_cli.model.Pt { x: 707107, y: 707107 }, kicad_cli.model.Pt { x: 0, y: 1000000 })
+    assert q.x == 707107 && q.y == -707107
+}
+
+test "a package with a text box reaches around the box, not its words" {
+    let t = kicad_cli.model.GrText { text: "", x: 0, y: 0, angle_mdeg: 0, size_x_nm: 1000000, size_y_nm: 1000000, thickness_nm: 150000, layer: "F.SilkS", box_pen_nm: 100000 }
+    for p in [(-5i64, -4i64), (6i64, -4i64), (6i64, 4i64), (-5i64, 4i64)] { t.frame.push(kicad_cli.model.Pt { x: p.0 * 1000000, y: p.1 * 1000000 }) }
+    let bb = box_reach(kicad_cli.model.bbox_empty(), t)
+    assert bb.min_x == -5050000 && bb.min_y == -4050000 && bb.max_x == 6050000 && bb.max_y == 4050000
+}
+
+test "edges in a part are the board or cutouts, by its pads on any layer" {
+    let ring = "(fp_circle (center 0 0) (end 3 0) (stroke (width 0.1) (type solid)) (fill no) (layer \"Edge.Cuts\"))"
+    // The pad inside: the board. One for the mask only beside it, or a round one whose box alone touches: a cutout.
+    let cases: Vec<(str, u64)> = [("(at 0 0) (size 1 1) (layers \"F.Cu\")", 1), ("(at 9 0) (size 1 1) (layers \"F.Mask\")", 0), ("(at 3.6 3.6) (size 3.6 3.6) (layers \"F.Cu\")", 0), ("(at 3.8 0) (size 2 1) (layers \"F.Cu\")", 1)]
+    for c in cases {
+        let src = "(kicad_pcb (version 20260206) (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal) (1 \"F.Mask\" user) (25 \"Edge.Cuts\" user)) (footprint \"T:F\" (layer \"F.Cu\") (at 100 100) $ring (pad \"1\" smd circle ${c.0})))"
+        let .Some(o) = part_edges(kicad_cli.model.parse_board(src, "t"), src) else { assert false; return }
+        assert o.2 && o.0.polys.len() == c.1 && o.1.polys.len() == 1 - c.1
+    }
+    let bare = "(kicad_pcb (version 20260206) (layers (0 \"F.Cu\" signal) (25 \"Edge.Cuts\" user)))"
+    assert part_edges(kicad_cli.model.parse_board(bare, "t"), bare).is_none()
 }

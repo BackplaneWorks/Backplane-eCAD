@@ -7,14 +7,38 @@ use crate::editors::{text_style, tools::Numbers};
 use super::board_edits::identity;
 use std::collections::{HashMap, HashSet};
 
+#[path = "append_board.rs"]
+pub(crate) mod append_board;
+#[path = "import_sheet.rs"]
+pub(crate) mod import_sheet;
+
 /// What a clipboard holds.
 #[derive(Debug, Default)]
 pub(super) struct Clip {
     board: bool,
     version: Option<Sexpr>,
     layers: Option<Sexpr>,
+    properties: Vec<(String, String)>,
+    embedded_files: Vec<Sexpr>,
+    embedded_fonts: bool,
+    net_chains: Vec<Sexpr>,
+    variants: Vec<Sexpr>,
     definitions: Vec<Sexpr>,
     items: Vec<Sexpr>,
+    /// Paste Special: only power symbols are numbered.
+    pub as_written: bool,
+    /// Design block placement with Keep off + Auto-annotate on: start numbering from sheet start
+    /// (matching KiCad's `AnnotateSymbols(..., aResetAnnotation = true)`) while keeping multi-unit
+    /// symbols grouped by their original reference.
+    pub reset_annotations: bool,
+    /// A whole board, whose layers come along.
+    appended: bool,
+    /// Append Board: apply incoming custom layer aliases onto existing destination layers.
+    take_layer_names: bool,
+    /// Custom undo step label (e.g. `"Place Design Block"`).
+    undo_label: Option<String>,
+    /// Pre-renew UUID of an outer group that should be selected after paste.
+    select_group: Option<String>,
 }
 
 /// What a clipboard holds, as it looks.
@@ -35,11 +59,38 @@ impl Clip {
         let (mut nets, mut items) = (HashMap::new(), vec![]);
         let mut take = |n: &Sexpr| match n.key() {
             "version" => clip.version = Some(n.clone()),
+            paste_special::NOTE => clip.as_written = true,
+            import_sheet::RESET_ANNOTATIONS => clip.reset_annotations = true,
+            append_board::NOTE => clip.appended = true,
+            append_board::TAKE_NAMES_NOTE => clip.take_layer_names = true,
+            append_board::UNDO_LABEL_NOTE => {
+                let s = n.arg(0);
+                if !s.is_empty() {
+                    clip.undo_label = Some(s);
+                }
+            }
+            append_board::SELECT_GROUP_NOTE => {
+                let s = n.arg(0);
+                if !s.is_empty() {
+                    clip.select_group = Some(s);
+                }
+            }
             "layers" => clip.layers = Some(n.clone()),
+            "property" if n.items().len() == 3 => clip.properties.push((n.arg(0), n.arg(1))),
+            "embedded_files" => clip.embedded_files.extend(n.all("file").cloned()),
+            "embedded_fonts" => {
+                if n.arg(0) == "yes" {
+                    clip.embedded_fonts = true;
+                }
+            }
+            "net_chains" => clip.net_chains.extend(n.all("net_chain").cloned()),
+            "variants" => clip.variants.extend(n.all("variant").cloned()),
             "lib_symbols" => clip.definitions.extend(n.all("symbol").cloned()),
             "net" => {
                 nets.insert(n.arg(0), n.arg(1));
             }
+            // As in KiCad, these do not come along: they are fitted anew to the pads and vias that have them on.
+            "zone" if n.at(&["attr", "teardrop"]).is_some() => {}
             _ if identity(n).is_some() => {
                 let mut item = n.clone();
                 board_edits::by_uuid(&mut item);
@@ -60,6 +111,7 @@ impl Clip {
         }
         if clip.board {
             clip.items.iter_mut().for_each(|n| name_nets(n, &nets));
+            clip.net_chains.iter_mut().for_each(|n| name_nets(n, &nets));
         }
         Ok(clip)
     }
@@ -117,16 +169,18 @@ fn number_nets(item: &mut Sexpr, codes: &HashMap<String, u32>) -> R<()> {
     Ok(())
 }
 
-/// A footprint's place as KiCad 10.99 writes it, or as KiCad 10 does. Nothing else differs.
-fn placed_as(n: &mut Sexpr, newer: bool) -> R<()> {
+/// A footprint's place as KiCad 10.99 writes it, or as KiCad 10 does. Beside it only the outlines of its zones and its points differ.
+pub(super) fn placed_as(n: &mut Sexpr, newer: bool) -> R<()> {
     let Some(i) = n.items().iter().position(|c| matches!(c.key(), "at" | "transform")) else {
         return Err("A footprint without a place".into());
     };
-    let old = &n.items()[i];
-    n.items_mut()[i] = match (old.key(), newer) {
+    let old = n.items()[i].clone();
+    let new = match (old.key(), newer) {
         ("at", true) => {
-            let at = |i| num(old.num(i).unwrap_or(0.));
-            list("transform", [list("translate", [at(0), at(1)]), list("rotate", [at(2)]), list("scale", [num(1.), num(1.)])])
+            let [x, y, angle] = [0, 1, 2].map(|i| old.num(i).unwrap_or(0.));
+            let back = board_edits::rotate_ccw([0.; 2], -angle);
+            board_edits::map_zones(n, &|p| back([p[0] - x, p[1] - y]));
+            list("transform", [list("translate", [num(x), num(y)]), list("rotate", [num(angle)]), list("scale", [num(1.), num(1.)])])
         }
         ("transform", false) => {
             let [x, y] = old.xy("translate").ok_or("A footprint without a place")?;
@@ -134,19 +188,32 @@ fn placed_as(n: &mut Sexpr, newer: bool) -> R<()> {
                 return Err("This footprint is scaled, which the board's older format cannot hold".into());
             }
             let angle = old.get("rotate").and_then(|r| r.num(0)).filter(|a| *a != 0.);
+            let there = board_edits::rotate_ccw([0.; 2], angle.unwrap_or(0.));
+            board_edits::map_zones(n, &|p| { let [dx, dy] = there(p); [x + dx, y + dy] });
             list("at", [x, y].into_iter().chain(angle).map(num))
         }
         _ => return Ok(()),
     };
+    n.items_mut()[i] = new;
     Ok(())
 }
 
+/// The part of the schematic that a footprint belongs to, in one spelling: as KiCad reads a path, without empty steps,
+/// with ids in either case and those of old files short.
+fn link_of(footprint: &Sexpr) -> Option<String> {
+    let path = footprint.get("path")?.arg(0).to_ascii_lowercase();
+    let short = |step: &str| step.len() <= 8 && step.bytes().all(|b| b.is_ascii_hexdigit());
+    let steps: Vec<String> = path.split('/').filter(|s| !s.is_empty())
+        .map(|s| if short(s) { format!("00000000-0000-0000-0000-{s:0>12}") } else { s.to_owned() }).collect();
+    (!steps.is_empty()).then(|| steps.join("/"))
+}
+
 /// New UUIDs throughout. What names another item of the same clipboard, as a group its members,
-/// names the new one.
-fn renew(items: &mut [Sexpr]) {
+/// names the new one. Returns the map from lowercased old UUID to fresh UUID node.
+fn renew(items: &mut [Sexpr]) -> HashMap<String, Sexpr> {
     fn each(n: &mut Sexpr, new: &mut HashMap<String, Sexpr>) {
         if matches!(n.key(), "uuid" | "tstamp") {
-            let old = n.arg(0);
+            let old = n.arg(0).to_lowercase();
             *n = new.entry(old).or_insert_with(placement::fresh).clone();
         } else if let Sexpr::List(children) = n {
             children.iter_mut().for_each(|c| each(c, new));
@@ -157,7 +224,17 @@ fn renew(items: &mut [Sexpr]) {
     fn reconnect(n: &mut Sexpr, new: &HashMap<String, Sexpr>) {
         if let Some(members) = n.get_mut("members") {
             let kept: Vec<_> = (0..members.items().len() - 1)
-                .filter_map(|i| Some(quote(&new.get(&members.arg(i))?.arg(0)))).collect();
+                .filter_map(|i| match &members.items()[i + 1] {
+                    // A constraint also tells which point of the item. One that is not here stays named, as in KiCad.
+                    Sexpr::List(_) => {
+                        let mut member = members.items()[i + 1].clone();
+                        if let Some(id) = new.get(&member.arg(0).to_lowercase()) {
+                            member.items_mut()[1] = quote(&id.arg(0));
+                        }
+                        Some(member)
+                    }
+                    _ => Some(quote(&new.get(&members.arg(i).to_lowercase())?.arg(0))),
+                }).collect();
             *members = list("members", kept);
         }
         if let Sexpr::List(children) = n {
@@ -165,6 +242,7 @@ fn renew(items: &mut [Sexpr]) {
         }
     }
     items.iter_mut().for_each(|n| reconnect(n, &new));
+    new
 }
 
 /// `R12` where that is free, else the first number that is. `R?` stays.
@@ -179,6 +257,47 @@ fn numbered(name: &str, used: &HashSet<String>) -> String {
     (1u64..).map(|n| format!("{prefix}{n:0wide$}")).find(|n| !used.contains(n)).expect("endless numbers")
 }
 
+/// Match KiCad's `BOARD::MakeUniqueZoneName` (`pcbnew/board.cpp:1512`):
+/// empty stays empty; an unused name stays as-is; otherwise strip a trailing
+/// `_<digits>` suffix so repeated copies increment the root (`foo_1` -> `foo_2`)
+/// instead of stacking (`foo_1_1`), and return the first free `<root>_<n>` (`n >= 1`).
+pub(crate) fn make_unique_zone_name(base: &str, used: &mut HashSet<String>) -> String {
+    if base.is_empty() {
+        return String::new();
+    }
+    if used.insert(base.to_owned()) {
+        return base.to_owned();
+    }
+    let root = match base.rsplit_once('_') {
+        Some((prefix, suffix)) if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) => prefix,
+        _ => base,
+    };
+    for i in 1u64.. {
+        let candidate = format!("{root}_{i}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+    }
+    unreachable!("endless numbers")
+}
+
+/// If `zone` is a top-level `zone` node with a non-empty `(name ...)`,
+/// update its name to a unique one via `make_unique_zone_name`.
+pub(super) fn deduplicate_zone_name(zone: &mut Sexpr, used: &mut HashSet<String>) {
+    if zone.key() != "zone" {
+        return;
+    }
+    let Some(cur) = zone.get("name").map(|nm| nm.arg(0)).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let next = make_unique_zone_name(&cur, used);
+    if next != cur
+        && let Some(nm) = zone.get_mut("name")
+    {
+        *nm = list("name", [quote(&next)]);
+    }
+}
+
 /// `R12` is `R` and 12, `#PWR01` is `#PWR` and 1, and `R?` has no number.
 pub(super) fn split(name: &str) -> (&str, Option<u64>) {
     let prefix = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '?');
@@ -187,6 +306,17 @@ pub(super) fn split(name: &str) -> (&str, Option<u64>) {
 /// Number new symbols in every copy of their sheet in this project, as KiCad does. Those that
 /// have a number keep it where it is free, or else count on from it. Fields say what they are `here`.
 pub(super) fn number(symbols: &mut [&mut Sexpr], project: &str, here: Option<&str>, numbers: &Numbers) {
+    number_with_defs(symbols, project, here, numbers, &[], false);
+}
+
+fn number_with_defs(
+    symbols: &mut [&mut Sexpr],
+    project: &str,
+    here: Option<&str>,
+    numbers: &Numbers,
+    definitions: &[Sexpr],
+    reset_numbers: bool,
+) {
     let mut used: HashSet<(String, u64)> = numbers.taken.iter().filter_map(|t| split(t).1.map(|n| (split(t).0.to_owned(), n))).collect();
     let mut occupied: HashMap<(String, u64), Vec<(String, String, u32)>> = HashMap::new();
     for (reference, lib, value, unit) in &numbers.parts {
@@ -194,14 +324,55 @@ pub(super) fn number(symbols: &mut [&mut Sexpr], project: &str, here: Option<&st
         occupied.entry((prefix.to_owned(), n)).or_default().push((lib.clone(), value.clone(), *unit));
     }
     let names: Vec<String> = symbols.iter().map(|s| reference_of(s).unwrap_or_default()).collect();
+    let always_power: Vec<bool> = symbols.iter().map(|s| paste_special::always(s, definitions)).collect();
     let metas: Vec<(String, String, u32)> = symbols.iter().map(|s| {
         let lib = s.get("lib_id").map(|l| l.arg(0)).unwrap_or_default();
         let val = s.all("property").find(|p| p.arg(0) == "Value").map(|p| p.arg(1)).unwrap_or_default();
         let unit = s.get("unit").and_then(|u| u.num(0)).unwrap_or(1.).round().max(1.) as u32;
         (lib, val, unit)
     }).collect();
+    let coords: Vec<(i64, i64)> = symbols
+        .iter()
+        .map(|s| {
+            let (x, y) = s
+                .get("at")
+                .map(|a| (a.num(0).unwrap_or(0.0), a.num(1).unwrap_or(0.0)))
+                .unwrap_or((0.0, 0.0));
+            ((x * 1000.0).round() as i64, (y * 1000.0).round() as i64)
+        })
+        .collect();
     let mut order: Vec<usize> = (0..symbols.len()).filter(|&i| !names[i].is_empty()).collect();
-    order.sort_by_key(|&i| (split(&names[i]).0, split(&names[i]).1.unwrap_or(u64::MAX)));
+    if reset_numbers {
+        // Match KiCad's `AnnotateSymbols` (`sch_drawing_tools.cpp:952`, `schematic_settings.cpp:239`):
+        // sort per prefix by X then Y (sort_order=0) or Y then X (sort_order=1).
+        order.sort_by_key(|&i| {
+            let (x, y) = coords[i];
+            let (p, s) = if numbers.sort_by_y { (y, x) } else { (x, y) };
+            (split(&names[i]).0, p, s, split(&names[i]).1.unwrap_or(u64::MAX))
+        });
+    } else {
+        order.sort_by_key(|&i| (split(&names[i]).0, split(&names[i]).1.unwrap_or(u64::MAX)));
+    }
+    // Some converted schematics give each gate its own library ID (sonde xilinx).
+    // Keep a numbered package together only when its units are unambiguous.
+    // An empty grouping key also prevents attaching it to an existing package.
+    let mut packages = HashMap::new();
+    for &i in &order {
+        let (lib, val, unit) = &metas[i];
+        if split(&names[i]).1.is_some() && !val.is_empty() {
+            let (first, mixed, units, unique) = packages.entry((&names[i], val))
+                .or_insert_with(|| (lib, false, HashSet::new(), true));
+            *mixed |= *first != lib;
+            *unique &= units.insert(*unit);
+        }
+    }
+    let package = |i: usize| {
+        let (lib, val, _) = &metas[i];
+        match packages.get(&(&names[i], val)) {
+            Some((_, true, _, true)) => "",
+            _ => lib.as_str(),
+        }
+    };
     let mut given: Vec<Vec<String>> = vec![vec![]; symbols.len()];
     for (_, after) in &numbers.copies {
         // The units of a part stay together.
@@ -210,8 +381,9 @@ pub(super) fn number(symbols: &mut [&mut Sexpr], project: &str, here: Option<&st
             let name = &*names[i];
             let (lib, val, unit) = &metas[i];
             let (prefix, own) = split(name);
-            let power = name.starts_with('#');
-            if let Some(new) = parts.get(&(name, lib.as_str(), val.as_str())).filter(|_| own.is_some()) {
+            let hash_pad = name.starts_with('#');
+            let power = hash_pad || always_power[i] || numbers.power_only;
+            if let Some(new) = parts.get(&(name, package(i), val.as_str())).filter(|_| own.is_some()) {
                 if let Some(n) = split(new).1 {
                     occupied.entry((prefix.to_owned(), n)).or_default().push((lib.clone(), val.clone(), *unit));
                 }
@@ -219,7 +391,7 @@ pub(super) fn number(symbols: &mut [&mut Sexpr], project: &str, here: Option<&st
                 continue;
             }
             let group_units: Vec<u32> = if own.is_some() {
-                order.iter().copied().filter(|&j| names[j] == name && metas[j].0 == *lib && metas[j].1 == *val).map(|j| metas[j].2).collect()
+                order.iter().copied().filter(|&j| names[j] == name && package(j) == package(i) && metas[j].1 == *val).map(|j| metas[j].2).collect()
             } else {
                 vec![*unit]
             };
@@ -234,7 +406,7 @@ pub(super) fn number(symbols: &mut [&mut Sexpr], project: &str, here: Option<&st
                 if !used.contains(&key) {
                     return true;
                 }
-                if power || lib.is_empty() || !unique_units {
+                if power || package(i).is_empty() || !unique_units {
                     return false;
                 }
                 occupied.get(&key).is_some_and(|existing| {
@@ -242,14 +414,18 @@ pub(super) fn number(symbols: &mut [&mut Sexpr], project: &str, here: Option<&st
                         && existing.iter().all(|(el, ev, eu)| el == lib && ev == val && !group_units.contains(eu))
                 })
             };
-            let from = own.filter(|n| *n > 0 && !numbers.by_page).unwrap_or(after + 1);
+            let from = if reset_numbers {
+                after + 1
+            } else {
+                own.filter(|n| *n > 0 && !numbers.by_page).unwrap_or(after + 1)
+            };
             let new = match given[i].first() {
                 Some(first) if numbers.shared && !power => first.clone(),
                 _ => {
                     let n = (from..).find(|&n| fits(n, &used, &occupied)).expect("endless numbers");
                     match own == Some(n) {
                         true => name.to_owned(),
-                        false => format!("{prefix}{}{n}", if power { "0" } else { "" }),
+                        false => format!("{prefix}{}{n}", if hash_pad { "0" } else { "" }),
                     }
                 }
             };
@@ -258,7 +434,7 @@ pub(super) fn number(symbols: &mut [&mut Sexpr], project: &str, here: Option<&st
                 used.insert(key.clone());
                 occupied.entry(key).or_default().push((lib.clone(), val.clone(), *unit));
             }
-            parts.insert((name, lib.as_str(), val.as_str()), new.clone());
+            parts.insert((name, package(i), val.as_str()), new.clone());
             given[i].push(new);
         }
     }
@@ -335,30 +511,45 @@ fn unique_sheet_name(name: &str, used: &HashSet<String>) -> String {
 
 /// Check that pasting a `(sheet ...)` referencing `sheetfile` into a schematic with UUID `dest_uuid`
 /// in `dest_folder` will not create a direct or indirect recursive sheet hierarchy (A -> A or A -> B -> A).
-fn check_sheet_cycle(sheetfile: &str, dest_folder: &std::path::Path, dest_uuid: &str) -> R<()> {
-    if sheetfile.is_empty() || dest_uuid.is_empty() || dest_folder.as_os_str().is_empty() {
+fn check_sheet_cycle(
+    sheetfile: &str,
+    dest_folder: &std::path::Path,
+    dest_uuid: &str,
+    dest_file: Option<&std::path::Path>,
+) -> R<()> {
+    if sheetfile.is_empty() || dest_folder.as_os_str().is_empty() {
         return Ok(());
     }
     let canon = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let dest_canon = dest_file
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(canon);
+    if dest_canon.is_none() && dest_uuid.is_empty() {
+        return Ok(());
+    }
     let mut stack = vec![canon(&dest_folder.join(sheetfile))];
     let mut visited = HashSet::new();
     while let Some(cur) = stack.pop() {
         if !visited.insert(cur.clone()) {
             continue;
         }
+        if let Some(ref df) = dest_canon
+            && cur == *df
+        {
+            return Err(format!(
+                "Cannot paste sheet \"{sheetfile}\": it would create a recursive sheet hierarchy"
+            ));
+        }
         let Ok(text) = std::fs::read_to_string(&cur) else { continue };
         let Ok(parsed) = sexpr::parse(&text) else { continue };
-        if parsed.get("uuid").is_some_and(|u| u.arg(0) == dest_uuid) {
+        if dest_canon.is_none() && parsed.get("uuid").is_some_and(|u| u.arg(0) == dest_uuid) {
             return Err(format!(
                 "Cannot paste sheet \"{sheetfile}\": it would create a recursive sheet hierarchy"
             ));
         }
         let base = cur.parent().unwrap_or_else(|| std::path::Path::new("."));
         for child in parsed.all("sheet") {
-            let Some(sf) = child.all("property").find(|p| p.arg(0) == "Sheetfile").map(|p| p.arg(1)) else {
-                continue;
-            };
-            if !sf.is_empty() {
+            if let Some(sf) = child.sheet_file() {
                 stack.push(canon(&base.join(&sf)));
             }
         }
@@ -377,6 +568,17 @@ pub(super) fn fit_pasted_sheets(
     dest_folder: &std::path::Path,
     original_sheets: &HashMap<usize, Sexpr>,
 ) -> R<()> {
+    fit_pasted_sheets_for(items, target, paths, dest_folder, None, original_sheets)
+}
+
+pub(super) fn fit_pasted_sheets_for(
+    items: &mut [Sexpr],
+    target: &Sexpr,
+    paths: &Sexpr,
+    dest_folder: &std::path::Path,
+    dest_file: Option<&std::path::Path>,
+    original_sheets: &HashMap<usize, Sexpr>,
+) -> R<()> {
     let dest_uuid = target.get("uuid").map(|u| u.arg(0)).unwrap_or_default();
     let mut existing_uuids: HashSet<String> = target
         .items()
@@ -390,7 +592,7 @@ pub(super) fn fit_pasted_sheets(
     }
     let mut used_names: HashSet<String> = target
         .all("sheet")
-        .filter_map(|s| s.all("property").find(|p| p.arg(0) == "Sheetname").map(|p| p.arg(1)))
+        .filter_map(|s| s.sheet_name())
         .collect();
     let mut used_pages: HashSet<String> = target
         .all("sheet")
@@ -404,8 +606,8 @@ pub(super) fn fit_pasted_sheets(
     used_pages.insert("1".into());
 
     for (idx, n) in items.iter_mut().enumerate().filter(|(_, n)| n.key() == "sheet") {
-        if let Some(sf) = n.all("property").find(|p| p.arg(0) == "Sheetfile").map(|p| p.arg(1)) {
-            check_sheet_cycle(&sf, dest_folder, &dest_uuid)?;
+        if let Some(sf) = n.sheet_file() {
+            check_sheet_cycle(&sf, dest_folder, &dest_uuid, dest_file)?;
         }
         // An unused UUID alone does not establish a move: the clipboard may
         // have come from an entirely different parent or project.
@@ -430,7 +632,7 @@ pub(super) fn fit_pasted_sheets(
                 }
             }
         }
-        if let Some(p) = n.items_mut().iter_mut().find(|p| p.key() == "property" && p.arg(0) == "Sheetname") {
+        if let Some(p) = n.items_mut().iter_mut().find(|p| p.key() == "property" && sexpr::is_sheet_name(&p.arg(0))) {
             let old = p.arg(1);
             let new = unique_sheet_name(&old, &used_names);
             used_names.insert(new.clone());
@@ -590,7 +792,7 @@ impl Doc {
             // As it is on the clipboard, with the numbers its parts will have.
             let mut clip = Clip::parse(text)?;
             let sheet = sexpr::parse(&decode_snapshot(self.render()?)?).map_err(|e| e.to_string())?;
-            self.renumber(&mut clip.items, numbers, &sheet)?;
+            self.renumber_clip(&mut clip, numbers, &sheet, &[])?;
             return Doc::drawn_from(clip.document().as_bytes());
         }
         let mut clip = Clip { board, ..Clip::default() };
@@ -762,7 +964,18 @@ impl Doc {
             .filter(|(_, n)| n.key() == "sheet")
             .map(|(i, n)| (i, n.clone()))
             .collect();
-        renew(&mut clip.items);
+        let renewed = renew(&mut clip.items);
+        for chain in &mut clip.net_chains {
+            if let Sexpr::List(children) = chain {
+                for child in children.iter_mut() {
+                    if child.key() == "terminal_pad"
+                        && let Some(fresh) = renewed.get(&child.arg(0).to_lowercase())
+                    {
+                        *child = list("terminal_pad", [quote(&fresh.arg(0))]);
+                    }
+                }
+            }
+        }
         clip.items.iter_mut().for_each(|n| board_edits::shift(n, delta));
         let mut batch = Batch { join: !board, ..Batch::default() };
         let mut keys = vec![];
@@ -777,7 +990,25 @@ impl Doc {
             }
             let version = self.file_version()?;
             clip.items.iter().try_for_each(|n| zone_settings::fits(n, version))?;
-            self.fit_board(&mut clip.items)?;
+            clip.items
+                .iter()
+                .try_for_each(|n| footprint_format::holds(n, "kicad_pcb", version))?;
+            for n in &mut clip.items {
+                footprint_format::lighten(n, version);
+            }
+            let clip_from = clip
+                .version
+                .as_ref()
+                .and_then(|v| v.num(0))
+                .map(|v| v.round() as i64);
+            convert_clip_items_for_version(&mut clip.items, clip_from, version);
+            let grown = self.grown_for(&clip)?;
+            let layers = clip.layers.as_ref().filter(|_| clip.appended);
+            self.fit_board(&mut clip.items, layers, !clip.appended)?;
+            for n in grown {
+                keys.push(sections::section_id(n.key())?);
+                batch.put.push(n);
+            }
         } else {
             for (name, def) in self.fit_sheet(&mut clip, numbers, &original_sheets)? {
                 let (mut hi, mut lo) = (0, 0);
@@ -786,10 +1017,20 @@ impl Doc {
                 batch.put.push(def);
             }
         }
+        let select_group_uuid = clip
+            .select_group
+            .as_deref()
+            .and_then(|old| renewed.get(&old.to_lowercase()))
+            .map(|u| u.arg(0));
         for n in clip.items {
-            keys.push(uuid_words(&n.get("uuid").ok_or("The item has no UUID")?.arg(0)).ok_or("Invalid item UUID")?);
-            // A non-drawing group must not be moved a second time with its members.
-            if !matches!(n.key(), "group" | "generated") {
+            let item_uuid = n.get("uuid").ok_or("The item has no UUID")?.arg(0);
+            keys.push(uuid_words(&item_uuid).ok_or("Invalid item UUID")?);
+            if let Some(want) = &select_group_uuid {
+                if n.key() == "group" && item_uuid.eq_ignore_ascii_case(want) {
+                    batch.made.push(batch.put.len());
+                }
+            } else if !matches!(n.key(), "group" | "generated" | "constraint") {
+                // A non-drawing group must not be moved a second time with its members.
                 batch.made.push(batch.put.len());
             }
             batch.put.push(n);
@@ -798,13 +1039,42 @@ impl Doc {
             "symbol" => change_symbol::filed(n),
             _ => sections::as_filed(n),
         };
-        self.commit_keyed(actor, "Paste", batch, keys, if board { Sexpr::compact } else { filed })
+        let label = clip.undo_label.as_deref().unwrap_or("Paste");
+        self.commit_keyed(actor, label, batch, keys, if board { append_board::filed } else { filed })
     }
 
-    fn fit_board(&mut self, items: &mut [Sexpr]) -> R<()> {
+    /// Collect `(id, name)` for every top-level board zone (excluding footprint zones and
+    /// UUID-less auto-generated teardrop zones).
+    pub(crate) fn board_zone_names_by_id(&self) -> R<Vec<(u64, String)>> {
+        let mut out = Vec::new();
+        for (t, &id) in self.items.iter().zip(&self.ids) {
+            if t.kind == KB_ITEM_ZONE && t.parent == KB_NONE && (t.uuid_hi | t.uuid_lo) != 0 {
+                let n = self.expression(*t)?;
+                let name = n.get("name").map(|nm| nm.arg(0)).unwrap_or_default();
+                out.push((id, name));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Collect all non-empty names of top-level board zones (excluding footprint zones).
+    pub(super) fn board_zone_names(&self) -> R<HashSet<String>> {
+        let mut used = HashSet::new();
+        for (_, name) in self.board_zone_names_by_id()? {
+            if !name.is_empty() {
+                used.insert(name);
+            }
+        }
+        Ok(used)
+    }
+
+    /// `coming` are the layers that this paste brings.
+    /// `unique_zone_names` is true for normal board paste (`isNew` in KiCad's
+    /// `placeBoardItems`, `pcb_control.cpp:1978,2068`) and false for Append Board / design blocks.
+    fn fit_board(&mut self, items: &mut [Sexpr], coming: Option<&Sexpr>, unique_zone_names: bool) -> R<()> {
         for n in items.iter().filter(|n| n.key() != "footprint") {
             for layer in n.all("layer").map(|l| l.arg(0)).chain(n.all("layers").flat_map(|l| (0..l.items().len() - 1).map(|i| l.arg(i)))) {
-                if !layer.contains(['*', '&']) {
+                if !layer.contains(['*', '&']) && !coming.is_some_and(|c| c.items().iter().skip(1).any(|l| l.arg(0) == layer)) {
                     self.known_layer(&layer)?;
                 }
             }
@@ -829,16 +1099,27 @@ impl Doc {
             for t in self.items.clone().into_iter().filter(|t| t.kind == KB_ITEM_FOOTPRINT) {
                 let n = self.expression(t)?;
                 moved = moved.or(Some(place(&n)));
-                linked.extend(n.get("path").map(|p| p.arg(0)));
+                linked.extend(link_of(&n));
             }
+        }
+        // A board without any goes by its version.
+        const TRANSFORMED_SINCE: i64 = 20260616;
+        if moved.is_none() && items.iter().any(|n| n.key() == "footprint") {
+            moved = self.file_version().ok().map(|v| v >= TRANSFORMED_SINCE);
         }
         for n in items.iter_mut().filter(|n| n.key() == "footprint") {
             if let Some(newer) = moved {
                 placed_as(n, newer)?;
             }
             n.items_mut().retain(|c| !matches!(c.key(), "version" | "generator" | "generator_version"));
-            if n.get("path").is_some_and(|p| !linked.insert(p.arg(0))) {
+            if link_of(n).is_some_and(|link| !linked.insert(link)) {
                 n.items_mut().retain(|c| !matches!(c.key(), "path" | "sheetname" | "sheetfile"));
+            }
+        }
+        if unique_zone_names && items.iter().any(|n| n.key() == "zone") {
+            let mut used_zones = self.board_zone_names()?;
+            for n in items.iter_mut() {
+                deduplicate_zone_name(n, &mut used_zones);
             }
         }
         Ok(())
@@ -878,14 +1159,43 @@ impl Doc {
             n.items_mut().push(own);
         }
         if let Some(numbers) = numbers {
-            self.renumber(&mut clip.items, numbers, &sheet)?;
+            self.renumber_clip(clip, numbers, &sheet, &added)?;
         }
         let dest_folder = self.folder.clone();
-        fit_pasted_sheets(&mut clip.items, &sheet, &paths, &dest_folder, original_sheets)?;
+        let dest_file = (!self.file.as_os_str().is_empty()).then_some(self.file.as_path());
+        fit_pasted_sheets_for(&mut clip.items, &sheet, &paths, &dest_folder, dest_file, original_sheets)?;
         Ok(added)
     }
     /// Number what is new on `sheet`, beside what the project and the sheet have.
     pub(super) fn renumber(&self, items: &mut [Sexpr], numbers: &Numbers, sheet: &Sexpr) -> R<()> {
+        let definitions: Vec<Sexpr> = sheet
+            .get("lib_symbols")
+            .into_iter()
+            .flat_map(|lib| lib.all("symbol").cloned())
+            .collect();
+        let symbols = partition_duplicate_symbols(items, &definitions, numbers.power_only);
+        self.renumber_some(symbols, numbers, sheet, &definitions, false)
+    }
+    fn renumber_clip(
+        &self,
+        clip: &mut Clip,
+        numbers: &Numbers,
+        sheet: &Sexpr,
+        added: &[(String, Sexpr)],
+    ) -> R<()> {
+        let Clip { items, definitions, as_written, reset_annotations, .. } = clip;
+        let all_defs = combined_clip_definitions(added, definitions, sheet);
+        let meant = |n: &Sexpr| n.key() == "symbol" && (!*as_written || paste_special::always(n, &all_defs));
+        self.renumber_some(items.iter_mut().filter(|n| meant(n)).collect(), numbers, sheet, &all_defs, *reset_annotations)
+    }
+    fn renumber_some(
+        &self,
+        mut symbols: Vec<&mut Sexpr>,
+        numbers: &Numbers,
+        sheet: &Sexpr,
+        definitions: &[Sexpr],
+        reset_numbers: bool,
+    ) -> R<()> {
         let mut numbers = numbers.clone();
         numbers.taken.extend(references(sheet));
         let (project, here) = self.copy();
@@ -894,7 +1204,7 @@ impl Doc {
             let own = paths.all("project").find(|p| p.arg(0) == project).or(paths.all("project").next());
             numbers.copies = own.into_iter().flat_map(|p| p.all("path")).map(|p| (p.arg(0), 0)).collect();
         }
-        number(&mut items.iter_mut().filter(|n| n.key() == "symbol").collect::<Vec<_>>(), project, here, &numbers);
+        number_with_defs(&mut symbols, project, here, &numbers, definitions, reset_numbers);
         Ok(())
     }
     /// The copies of this sheet, as its symbols list them.
@@ -940,7 +1250,7 @@ impl Doc {
     }
 }
 /// The definition a placed symbol is drawn from.
-fn name_of(n: &Sexpr) -> Option<String> {
+pub(super) fn name_of(n: &Sexpr) -> Option<String> {
     n.get("lib_name").or(n.get("lib_id")).map(|l| l.arg(0))
 }
 fn wrong_kind(board: bool) -> String {
@@ -950,6 +1260,7 @@ fn wrong_kind(board: bool) -> String {
 /// Read the text on a clipboard and draw it, for a `board` or a sheet.
 /// Items copied from a sheet as Repeat Last Item puts them down again: with the next number in a label.
 pub fn counted_clip(text: &str) -> R<String> {
+    let text = paste_special::without_note(text);
     let mut clip = Clip::parse(text)?;
     let labels = clip.items.iter_mut().filter(|n| matches!(n.key(), "label" | "global_label" | "hierarchical_label"));
     let mut out = String::new();
@@ -982,6 +1293,188 @@ pub fn glimpse_after(text: &str, board: bool, then: &[Edit]) -> R<Glimpse> {
     }
     let shapes = Doc::drawn_from(clip.document().as_bytes())?.seen_after(then)?;
     Ok(Glimpse { board, shapes })
+}
+
+fn combined_clip_definitions(added: &[(String, Sexpr)], clip_defs: &[Sexpr], sheet: &Sexpr) -> Vec<Sexpr> {
+    let mut all_defs: Vec<Sexpr> = added.iter().map(|(_, def)| def.clone()).collect();
+    all_defs.extend(clip_defs.iter().cloned());
+    if let Some(lib) = sheet.get("lib_symbols") {
+        all_defs.extend(lib.all("symbol").cloned());
+    }
+    all_defs
+}
+
+fn partition_duplicate_symbols<'a>(
+    items: &'a mut [Sexpr],
+    definitions: &[Sexpr],
+    power_only: bool,
+) -> Vec<&'a mut Sexpr> {
+    let mut to_number = Vec::new();
+    for n in items.iter_mut().filter(|n| n.key() == "symbol") {
+        if power_only && !paste_special::always(n, definitions) {
+            placement::unnumber(n);
+        } else {
+            to_number.push(n);
+        }
+    }
+    to_number
+}
+
+#[cfg(test)]
+mod power_only_duplicate_tests {
+    use super::*;
+
+    #[test]
+    fn power_only_duplicate_clears_ordinary_ref_and_numbers_power_symbols() {
+        let defs = vec![
+            sexpr::parse(r#"(symbol "Device:R")"#).unwrap(),
+            sexpr::parse(r#"(symbol "power:GND" (power))"#).unwrap(),
+            sexpr::parse(r#"(symbol "power:MY_GND" (extends "GND"))"#).unwrap(),
+        ];
+        let mut items = vec![
+            sexpr::parse(
+                r#"(symbol (lib_id "Device:R") (unit 1) (property "Reference" "R17") (property "Value" "10k") (instances (project "p" (path "/root" (reference "R17") (unit 1)))))"#,
+            )
+            .unwrap(),
+            sexpr::parse(
+                r##"(symbol (lib_id "power:GND") (unit 1) (property "Reference" "#PWR01") (property "Value" "GND") (instances (project "p" (path "/root" (reference "#PWR01") (unit 1)))))"##,
+            )
+            .unwrap(),
+            sexpr::parse(
+                r#"(symbol (lib_id "power:MY_GND") (unit 1) (property "Reference" "PWR1") (property "Value" "MY_GND") (instances (project "p" (path "/root" (reference "PWR1") (unit 1)))))"#,
+            )
+            .unwrap(),
+        ];
+        let numbers = Numbers {
+            taken: vec!["R17".into(), "#PWR01".into(), "PWR1".into()],
+            parts: vec![],
+            copies: vec![("/root".into(), 0)],
+            by_page: false,
+            shared: false,
+            power_only: true,
+            sort_by_y: false,
+        };
+        let mut to_number = partition_duplicate_symbols(&mut items, &defs, numbers.power_only);
+        assert_eq!(to_number.len(), 2, "only #PWR01 and derived PWR1 should be numbered");
+        number(&mut to_number, "p", Some("/root"), &numbers);
+
+        assert_eq!(reference_of(&items[0]).as_deref(), Some("R?"));
+        assert_eq!(reference_of(&items[1]).as_deref(), Some("#PWR02"));
+        assert_eq!(reference_of(&items[2]).as_deref(), Some("PWR2"));
+
+        // Shared sheet copies (`/A`, `/B`) with `shared = true` (`p1798320449`, `p1798320455`):
+        // Mixed `R17` + derived custom `PWR1` must exempt `PWR1` per-symbol whether `power_only` is
+        // `false` (auto-on Duplicate & Paste Unique: `R18`/`R18`, `PWR2`/`PWR3`) OR `true` (`R?`/`R?`, `PWR2`/`PWR3`).
+        for power_only in [false, true] {
+            let mut shared_items = vec![
+                sexpr::parse(
+                    r#"(symbol (lib_id "Device:R") (unit 1) (property "Reference" "R17") (property "Value" "10k") (instances (project "p" (path "/A" (reference "R17") (unit 1)) (path "/B" (reference "R17") (unit 1)))))"#,
+                )
+                .unwrap(),
+                sexpr::parse(
+                    r#"(symbol (lib_id "power:MY_GND") (unit 1) (property "Reference" "PWR1") (property "Value" "MY_GND") (instances (project "p" (path "/A" (reference "PWR1") (unit 1)) (path "/B" (reference "PWR1") (unit 1)))))"#,
+                )
+                .unwrap(),
+            ];
+            let shared_numbers = Numbers {
+                taken: vec!["R17".into(), "PWR1".into()],
+                parts: vec![],
+                copies: vec![("/A".into(), 0), ("/B".into(), 0)],
+                by_page: false,
+                shared: true,
+                power_only,
+                sort_by_y: false,
+            };
+            let mut to_num = partition_duplicate_symbols(&mut shared_items, &defs, shared_numbers.power_only);
+            number_with_defs(&mut to_num, "p", Some("/A"), &shared_numbers, &defs, false);
+            if power_only {
+                assert_eq!(instances::reference(&shared_items[0], "p", Some("/A")).as_deref(), Some("R?"));
+                assert_eq!(instances::reference(&shared_items[0], "p", Some("/B")).as_deref(), Some("R?"));
+            } else {
+                assert_eq!(instances::reference(&shared_items[0], "p", Some("/A")).as_deref(), Some("R18"));
+                assert_eq!(instances::reference(&shared_items[0], "p", Some("/B")).as_deref(), Some("R18"));
+            }
+            assert_eq!(instances::reference(&shared_items[1], "p", Some("/A")).as_deref(), Some("PWR2"));
+            assert_eq!(instances::reference(&shared_items[1], "p", Some("/B")).as_deref(), Some("PWR3"));
+        }
+
+        // Cross-project Paste alias case (`p1798321225-8598860`): destination already has non-power `power:MY`,
+        // `fit_definition` stores incoming power def as `power:MY_1` in `added` and sets `(lib_name "power:MY_1")`.
+        let dest_sheet = sexpr::parse(r#"(kicad_sch (lib_symbols (symbol "power:MY")))"#).unwrap();
+        let clip_defs = vec![sexpr::parse(r#"(symbol "power:MY" (power))"#).unwrap()];
+        let added = vec![("power:MY_1".to_owned(), sexpr::parse(r#"(symbol "power:MY_1" (power))"#).unwrap())];
+        let all_defs = combined_clip_definitions(&added, &clip_defs, &dest_sheet);
+        let mut aliased = vec![
+            sexpr::parse(
+                r#"(symbol (lib_name "power:MY_1") (lib_id "power:MY") (unit 1) (property "Reference" "PWR?") (property "Value" "MY") (instances (project "p" (path "/A" (reference "PWR?") (unit 1)) (path "/B" (reference "PWR?") (unit 1)))))"#,
+            )
+            .unwrap(),
+        ];
+        assert!(paste_special::always(&aliased[0], &all_defs), "aliased MY_1 power def in added must match always()");
+        let paste_numbers = Numbers {
+            taken: vec!["PWR1".into()],
+            parts: vec![],
+            copies: vec![("/A".into(), 0), ("/B".into(), 0)],
+            by_page: false,
+            shared: true,
+            power_only: false,
+            sort_by_y: false,
+        };
+        let mut to_num: Vec<&mut Sexpr> = aliased.iter_mut().collect();
+        number_with_defs(&mut to_num, "p", Some("/A"), &paste_numbers, &all_defs, false);
+        assert_eq!(instances::reference(&aliased[0], "p", Some("/A")).as_deref(), Some("PWR2"));
+        assert_eq!(instances::reference(&aliased[0], "p", Some("/B")).as_deref(), Some("PWR3"));
+    }
+
+    #[test]
+    fn standalone_footprint_paste_falls_back_to_item_version_without_double_converting() {
+        let standalone = r#"(footprint "R:R_0603" (version 20261031) (layer "F.Cu") (uuid "00000000-0000-4000-8000-000000000001")
+            (fp_text user "Hi" (at 0 0) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15) (bold yes)))))"#;
+        let mut clip = Clip::parse(standalone).unwrap();
+        assert!(clip.version.is_none());
+        convert_clip_items_for_version(&mut clip.items, None, 20260206);
+        let thick = clip.items[0]
+            .get("fp_text")
+            .unwrap()
+            .at(&["effects", "font", "thickness"])
+            .unwrap()
+            .num(0)
+            .unwrap();
+        assert!((thick - 0.24).abs() < 1e-4, "expected 0.15 * 1.6 = 0.24, got {thick}");
+
+        // When enclosing clip.version is already 20260206 (e.g. post-fitted()), it is authoritative
+        // and does not re-convert even if the item still carries `(version 20261031)`.
+        let mut already_converted = Clip::parse(standalone).unwrap();
+        convert_clip_items_for_version(&mut already_converted.items, Some(20260206), 20260206);
+        let unchanged = already_converted.items[0]
+            .get("fp_text")
+            .unwrap()
+            .at(&["effects", "font", "thickness"])
+            .unwrap()
+            .num(0)
+            .unwrap();
+        assert!((unchanged - 0.15).abs() < 1e-4, "expected unchanged 0.15, got {unchanged}");
+    }
+}
+
+fn convert_clip_items_for_version(items: &mut [Sexpr], clip_from: Option<i64>, version: i64) {
+    let thin = crate::editors::text_style::PLAIN_PEN as i64;
+    let pic = footprint_format::PICTURE_DPI_SINCE;
+    for n in items {
+        let from = clip_from.or_else(|| {
+            n.get("version")
+                .and_then(|v| v.num(0))
+                .map(|v| v.round() as i64)
+        });
+        if let Some(from) = from {
+            if (from < thin) != (version < thin) {
+                footprint_format::pens(n, version < thin);
+            }
+            if (from < pic) != (version < pic) {
+                footprint_format::pictures(n, version < pic);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

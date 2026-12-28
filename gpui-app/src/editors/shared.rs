@@ -44,12 +44,15 @@ pub fn union(a: Rect, b: Rect) -> Rect {
 pub fn touches(edit: &Edit) -> (Vec<u64>, Vec<XY>) {
     match edit {
         Edit::Move { ids, .. }
+        | Edit::MovePad { ids, .. }
         | Edit::Drag { ids, .. }
         | Edit::DragTurned { ids, .. }
         | Edit::DragTrack { ids, .. }
         | Edit::Duplicate { ids, .. }
         | Edit::Rotate { ids, .. }
         | Edit::Flip { ids, .. }
+        | Edit::Mirrored { ids, .. }
+        | Edit::MirroredAbout { ids, .. }
         | Edit::RenewFootprints { ids, .. }
         | Edit::Unfill { ids }
         | Edit::MergeZones { ids }
@@ -59,15 +62,17 @@ pub fn touches(edit: &Edit) -> (Vec<u64>, Vec<XY>) {
         | Edit::TidyDrawings { ids, .. }
         | Edit::Convert { ids, .. }
         | Edit::CutCorners { ids, .. }
+        | Edit::OptimizeTracks { ids, .. }
         | Edit::BreakWires { ids, .. }
         | Edit::Autoplace { ids }
         | Edit::ChangeText { ids, .. }
         | Edit::SwapPlaces { ids }
+        | Edit::AlignToGrid { ids, .. }
         | Edit::PutTogether { ids, .. }
         | Edit::Delete { ids } => (ids.clone(), vec![]),
         Edit::CleanUp { gone, grown } => (gone.iter().copied().chain(grown.iter().map(|g| g.0)).collect(), vec![]),
         Edit::SwapLabels { rows } => (rows.concat(), vec![]),
-        Edit::SwapPins { id, .. } | Edit::Pad { id, .. } | Edit::SetProperty { id, .. } | Edit::Redraw { id, .. } | Edit::BreakTrack { id, .. } => (vec![*id], vec![]),
+        Edit::SwapPins { id, .. } | Edit::Pad { id, .. } | Edit::SetProperty { id, .. } | Edit::Redraw { id, .. } | Edit::Recut { id, .. } | Edit::BreakTrack { id, .. } => (vec![*id], vec![]),
         Edit::Arrange { moves, copies, .. } => (moves.iter().chain(copies).map(|m| m.0).collect::<std::collections::BTreeSet<_>>().into_iter().collect(), vec![]),
         Edit::Teardrops { sites, .. } => (sites.iter().map(|s| s.0).collect::<std::collections::BTreeSet<_>>().into_iter().collect(), vec![]),
         Edit::SetProperties { changes } => (changes.iter().map(|c| c.0).collect(), vec![]),
@@ -81,7 +86,9 @@ pub fn touches(edit: &Edit) -> (Vec<u64>, Vec<XY>) {
         | Edit::SheetPin { at, .. }
         | Edit::Text { at, .. } => (vec![], vec![*at]),
         Edit::Plate { ends, .. } => (vec![], ends.to_vec()),
-        Edit::Sheet { at, size, .. } => (vec![], vec![*at, [at[0] + size[0], at[1] + size[1]]]),
+        Edit::Sheet { at, size, .. } | Edit::SheetFromDesignBlock { at, size, .. } => {
+            (vec![], vec![*at, [at[0] + size[0], at[1] + size[1]]])
+        }
         Edit::SheetPins { id, .. } | Edit::DropPins { id, .. } => (vec![*id], vec![]),
         Edit::Paste { to, .. } => (vec![], vec![*to]),
         Edit::PutOn { spots, .. } => (vec![], spots.iter().map(|s| s.at).collect()),

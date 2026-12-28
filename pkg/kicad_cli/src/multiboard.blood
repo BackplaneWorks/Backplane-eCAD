@@ -127,12 +127,40 @@ const NO_OUTPUT: u8 = 4
 /// `ASSEMBLY_MANIFEST::Validate` and FlattenAssembly on what `ToAssemblyManifestJson` writes: why no assembly comes of it.
 fn unfit(a: pcbnew.mb.Assembly) -> Option<str> {
     let seen: Set<str> = Set.new()
-    for x in a.instances { if x.id.is_empty() || !seen.insert(x.id.clone()) { return .Some("nested assembly mates could not be applied") } }
+    for x in a.instances { if x.id.is_empty() || x.pcb.is_empty() || !seen.insert(x.id.clone()) { return .Some("nested assembly mates could not be applied") } }
     .None
 }
 
+// Discovery accepts empty files and arbitrary lists. The STEP reader still
+// needs a board root followed by a record, even for a collision-only check.
+priv fn board_header_error(path: str) -> Option<str> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Read) catch { _ => return .None }
+    let first = std.bytes.Bytes.new()
+    let read = try std.sys.Fs.read_at(fd, 0, 4096, mut first)
+    std.sys.Fs.close(move fd) ?? ()
+    if read.is_err() { return .None }
+    let b = first.view_of()
+    let unknown = "Plugin type 'UNKNOWN (25)' is not found."
+    if b.is_empty() { return .Some(unknown) }
+    let at = kicad_cli.kicad_text.first_token(b)
+    if at >= b.len() || b[at] != '(' { return .None }
+    at += 1
+    at += kicad_cli.kicad_text.first_token(b[at..b.len()])
+    let head = "kicad_pcb"
+    for i in 0..head.len() {
+        if at + i >= b.len() { return .None }
+        if b[at + i] != head.byte(i) { return .Some(unknown) }
+    }
+    at += head.len()
+    at += kicad_cli.kicad_text.first_token(b[at..b.len()])
+    if at >= b.len() || b[at] == '(' { return .None }
+    let (line, start) = (1u64, 0u64)
+    for i in 0..at { if b[i] == '\n' { line += 1; start = i + 1 } }
+    .Some("Expecting ''('' in '$path', line $line, offset ${at - start + 1}.")
+}
+
 /// The board of an instance as STEP, which these two commands never fold. Empty where KiCad makes none either, None where it may do otherwise.
-fn board_step(path: str, name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+fn board_step(path: str, name: str) -> Option<str> needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process } {
     .Some(kicad_cli.step.whole_board(path, name, false) catch {
         pcbnew.structure.Bad { .. } => ""
         kicad_cli.step.NotRead { .. } => return .None
@@ -152,10 +180,7 @@ fn placed_solid(step: str, at: pcbnew.assembly.Pose) -> kicad_cli.step.Solid nee
 // No triangles means meshing failed, distinct from an inconclusive contact
 // between two valid meshes. Keep the configured companion available for both.
 priv fn mesh_solid(step: str, at: pcbnew.assembly.Pose) -> Option<kicad_cli.step.Solid> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    let tmp = std.sys.Env.var("TMPDIR") ?? (std.sys.Env.var("TEMP") ?? "/tmp")
-    let seed = std.sys.Fs.temp_seed("asm")
-    let dir = kicad_cli.paths.join(tmp, "blood-asm-${seed.0}-${seed.1}")
-    std.sys.Fs.create_dir_mode(dir, 448) catch { _ => return .None }
+    let .Some(dir) = kicad_cli.paths.scratch("asm") else { return .None }
     let path = "$dir/board.step"
     let xyz: Vec<f64> = []
     if (try kicad_cli.paths.put_bytes(path, std.bytes.of_str(step))).ok().is_some() {
@@ -173,7 +198,9 @@ priv fn mesh_solid(step: str, at: pcbnew.assembly.Pose) -> Option<kicad_cli.step
     }
     std.sys.Fs.remove_tree(dir) ?? ()
     if xyz.is_empty() { return .None }
-    .Some(kicad_cli.step.solid(xyz))
+    let out = kicad_cli.step.solid(xyz)
+    for f in kicad_cli.step.flats(step) { out.flats.push(f.placed(at)) }
+    .Some(out)
 }
 
 fn export_step(asked: Asked) -> Option<u8> needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } fails { pcbnew.mb.Bad } {
@@ -183,21 +210,27 @@ fn export_step(asked: Asked) -> Option<u8> needs { std.sys.Fs, std.sys.Stdio, st
         for w in wrong { std.sys.Stdio.eprintln("Mate error: $w") }
         return .Some(FAILED)
     }
-    if a.instances.is_empty() { return .None }
     let bad = unfit(a)
     let paths: Vec<str> = []
     let places: Vec<pcbnew.assembly.Pose> = []
     let steps: Vec<str> = []
     let gone = ""
     for x in a.instances {
-        if x.pcb.is_empty() || !std.f64.is_finite(x.at[0] + x.at[1] + x.at[2] + x.deg[0] + x.deg[1] + x.deg[2]) { return .None }
+        if bad.is_some() { break }
+        if !std.f64.is_finite(x.at[0] + x.at[1] + x.at[2] + x.deg[0] + x.deg[1] + x.deg[2]) { return .None }
         let path = pcbnew.mb.resolved(a.base, x.pcb)
         path = std.path.resolve(path) catch { _ => return .None }
         if gone.is_empty() && !(std.sys.Fs.exists(path) ?? false) { gone = path.clone() }
         paths.push(path)
         places.push(pcbnew.assembly.Pose { pos: pcbnew.assembly.vec3(x.at[0], x.at[1], x.at[2]), rot: pcbnew.assembly.vec3(x.deg[0], x.deg[1], x.deg[2]) })
     }
-    if bad.is_none() && gone.is_empty() { for i in 0..paths.len() { steps.push(board_step(paths[i], a.instances[i].id) ?? return .None) } }
+    if bad.is_none() && gone.is_empty() {
+        for i in 0..paths.len() {
+            bad = board_header_error(paths[i])
+            if bad.is_some() { break }
+            steps.push(board_step(paths[i], a.instances[i].id) ?? return .None)
+        }
+    }
     // How the check speaks of a board that cannot be exported is not known.
     if asked.collisions && steps.any({ x => x.is_empty() }) { return .None }
     let said = ""
@@ -228,7 +261,11 @@ fn export_step(asked: Asked) -> Option<u8> needs { std.sys.Fs, std.sys.Stdio, st
             if steps.len() > 1 {
                 for i in 0..steps.len() {
                     let .Some(mesh) = mesh_solid(steps[i], places[i]) else {
-                        if std.sys.Env.var("BLOOD_KICAD_BRIDGE").is_some() { return .None }
+                        if kicad_cli.plot.bridge_enabled() { return .None }
+                        if kicad_cli.paths.no_scratch() is .Some(why) {
+                            std.sys.Stdio.eprintln("error: multiboard export-step: cannot check collisions for ${a.instances[i].id}: $why")
+                            return .Some(FAILED)
+                        }
                         std.sys.Stdio.eprintln("error: multiboard export-step: cannot check collisions for ${a.instances[i].id}. No mesh from backplane-step2glb. Check that it is installed or set BACKPLANE_STEP2GLB to the executable.")
                         return .Some(FAILED)
                     }
@@ -240,7 +277,10 @@ fn export_step(asked: Asked) -> Option<u8> needs { std.sys.Fs, std.sys.Stdio, st
                     match kicad_cli.step.touching(solids[i], solids[j]) {
                         .No => {}
                         .Yes => { trouble.push("Assembly collision: ${a.instances[i].id} / ${a.instances[j].id} (0.000000 mm)\n") }
-                        .Unsure => return .None
+                        .Unsure => {
+                            if !kicad_cli.plot.bridge_enabled() { std.sys.Stdio.eprintln("not checked natively: whether ${a.instances[i].id} and ${a.instances[j].id} touch, which are nearer than their meshes are exact") }
+                            return .None
+                        }
                     }
                 }
             }
@@ -276,6 +316,6 @@ fn write_step(name: str, ids: [str], steps: [str], places: [pcbnew.assembly.Pose
             x_axis: axis(at, pcbnew.assembly.vec3(1.0, 0.0, 0.0)), z_axis: axis(at, pcbnew.assembly.vec3(0.0, 0.0, 1.0))
         })
     }
-    let text = kicad_cli.step.placed_step(name, placed, kicad_cli.step.StepFile { name: kicad_cli.paths.leaf(output), timestamp: kicad_cli.plot.timestamp() })
+    let text = kicad_cli.step.placed_step(name, placed, kicad_cli.step.StepFile { name: kicad_cli.paths.leaf(output), timestamp: kicad_cli.plot.timestamp() }, true)
     !text.is_empty() && (try kicad_cli.paths.put_bytes(output, std.bytes.of_str(text))).ok().is_some()
 }

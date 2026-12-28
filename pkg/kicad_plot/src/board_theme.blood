@@ -97,7 +97,7 @@ pub struct BoardTheme {
 pub fn BoardTheme.of(t: BoardTheme, layer: u64) -> Color {
     let c = t.layers[layer]
     // White on paper would not show, so KiCad plots light grey.
-    if c.r == 1.0 && c.g == 1.0 && c.b == 1.0 && c.a == 1.0 { rgb(192, 192, 192) } else { c }
+    if c.r == 1.0 && c.g == 1.0 && c.b == 1.0 && c.a == 1.0 { rgb(194, 194, 194) } else { c }
 }
 
 fn css(v: [f64; 4]) -> Color { Color { r: v[0] / 255.0, g: v[1] / 255.0, b: v[2] / 255.0, a: v[3] } }
@@ -159,18 +159,6 @@ fn classic_theme() -> BoardTheme {
     BoardTheme { layers: move all, frame: rgb(72, 0, 0), dnp: Color { r: 1.0, g: 0.0, b: 0.0, a: 0.85 }, ground: rgb(0, 0, 0) }
 }
 
-// `rgb(1, 2, 3)` and `rgba(1, 2, 3, 0.5)`; colours are kept in 256 steps.
-pub fn theme_color(s: str) -> Option<Color> {
-    let from: u64 = if s.starts_with("rgb(") { 4 } else if s.starts_with("rgba(") { 5 } else { return .None }
-    if !s.ends_with(")") { return .None }
-    let part = s[from..s.len() - 1].clone().split(",")
-    if part.len() != from - 1 { return .None }
-    let v: Vec<f64> = []
-    for p in part { v.push(std.num.parse_f64(p.trim()) catch { _ => return .None }) }
-    let a = if v.len() == 4 { std.f64.round(v[3] * 255.0) } else { 255.0 }
-    .Some(Color { r: v[0] / 255.0, g: v[1] / 255.0, b: v[2] / 255.0, a: a / 255.0 })
-}
-
 fn theme_key(layer: u64) -> str {
     if layer == F_CU { return "f" }
     if layer == B_CU { return "b" }
@@ -179,79 +167,163 @@ fn theme_key(layer: u64) -> str {
     std.text.replace(name, ".", "_")
 }
 
-fn read_theme(text: str) -> BoardTheme fails { Unsupported } {
-    let root = std.json.Value.parse(text) catch { _ => fail Unsupported { what: "colour theme file" } }
-    let version: i64 = 0
-    if root.get_view("meta") is .Some(m) { if m.get_view("version") is .Some(v) { version = v.as_i64() ?? 0 } }
-    if version != 6 { fail Unsupported { what: "colour theme of another version" } }
-    let t = default_theme()
-    if root.get_view("schematic") is .Some(g) {
-        if g.get_view("dnp_marker") is .Some(v) { if theme_color(v.as_str() ?? "") is .Some(c) { t.dnp = c } }
+// A colour of a theme file: what is no text leaves the usual one, a text KiCad cannot read is black.
+fn color_said(group: std.json.Value, key: str) -> Option<Color> {
+    let .Some(v) = group.get_view(key) else { return .None }
+    let .Some(s) = v.as_str() else { return .None }
+    .Some(theme_color(s) ?? rgb(0, 0, 0))
+}
+
+// The JSON of a theme file without the comments KiCad allows; nothing where it cannot read the file and takes its usual colours.
+fn theme_json(text: str) -> Option<std.json.Value> {
+    let marked = text.len() >= 3 && text.byte(0) == 0xEF && text.byte(1) == 0xBB && text.byte(2) == 0xBF
+    let bare = if marked { text[3..text.len()].clone() } else { text.clone() }
+    if (try std.json.Value.parse(bare)) is .Ok(v) { return .Some(v) }
+    if !bare.contains("//") && !bare.contains("/*") { return .None }
+    (try std.json.Value.parse(without_comments(bare))).ok()
+}
+
+priv fn without_comments(text: str) -> str {
+    let b = std.bytes.of_str(text)
+    let out: Vec<str> = []
+    let from = 0u64
+    let i = 0u64
+    let quoted = false
+    while i < b.len() {
+        let c = b[i]
+        if quoted {
+            if c == '\\' { i += 1 } else if c == '"' { quoted = false }
+        } else if c == '"' { quoted = true } else if c == '/' && i + 1 < b.len() && (b[i + 1] == '/' || b[i + 1] == '*') {
+            out.push(text[from..i].clone())
+            let block = b[i + 1] == '*'
+            i += 2
+            while i < b.len() && !(block && b[i] == '*' && i + 1 < b.len() && b[i + 1] == '/') && !(!block && b[i] == '\n') { i += 1 }
+            // One that never ends is an error, which the slash left here brings about.
+            if block && i >= b.len() { return "/" }
+            if block { i += 2 }
+            from = i
+            continue
+        }
+        i += 1
     }
+    out.push(text[low(from.to_i64(), text.len().to_i64()).to_u64()..text.len()].clone())
+    std.text.join(out, " ")
+}
+
+fn read_theme(text: str) -> BoardTheme {
+    let t = default_theme()
+    let .Some(root) = theme_json(text) else { return t }
+    if root.get_view("schematic") is .Some(g) { t.dnp = color_said(g.clone(), "dnp_marker") ?? t.dnp }
     let .Some(board) = root.get_view("board") else { return t }
     for i in 0..128 {
         if i == 37 || i >= 64 && i % 2 == 0 { continue }
         let from = if is_copper(i) { board.get_view("copper") } else { Option.Some(board) }
         let .Some(group) = from else { continue }
-        let .Some(v) = group.get_view(theme_key(i)) else { continue }
-        let .Some(c) = theme_color(v.as_str() ?? "") else { fail Unsupported { what: "colour in the theme" } }
-        t.layers[i] = c
+        t.layers[i] = color_said(group.clone(), theme_key(i)) ?? t.layers[i]
     }
-    if board.get_view("background") is .Some(v) { if theme_color(v.as_str() ?? "") is .Some(c) { t.ground = c } }
-    if board.get_view("worksheet") is .Some(v) { if theme_color(v.as_str() ?? "") is .Some(c) { t.frame = c } }
+    t.ground = color_said(board.clone(), "background") ?? t.ground
+    t.frame = color_said(board.clone(), "worksheet") ?? t.frame
     t
 }
 
-/// The theme called `name`, or the PCB editor's own. `config` is KiCad's settings folder.
-pub fn board_theme(name: str, config: str) -> BoardTheme needs { std.sys.Fs } fails { Unsupported } {
-    let own = name.clone()
-    if own.is_empty() {
-        own = "user"
-        let raw = (try std.sys.Fs.read_text("$config/pcbnew.json")).ok() ?? ""
-        if !raw.is_empty() {
-            let set = std.json.Value.parse(raw) catch { _ => fail Unsupported { what: "PCB editor settings" } }
-            if set.get_view("appearance") is .Some(a) { if a.get_view("color_theme") is .Some(t) { own = t.as_str() ?? own } }
+/// Where a person's themes are: `mine` is KiCad's settings folder, `installed` that of its plugin manager.
+pub struct ThemePlaces { pub mine: str = "", pub installed: str = "" }
+
+// A theme KiCad knows from the start, by its key (the name of its file, or its whole path) and the name people see.
+priv struct KnownTheme { key: str, name: str, text: str }
+
+priv const BUILT_IN: [str; 3] = ["_builtin_backplane_dark", "_builtin_classic", "_builtin_default"]
+
+// The name people see. The two of KiCad's own belong to it, so other themes with them get the name of their file added.
+priv fn shown_name(text: str, file: str) -> str {
+    let name = "KiCad Default"
+    if theme_json(text) is .Some(root) {
+        if root.get_view("meta") is .Some(m) { if m.get_view("name") is .Some(v) { name = v.as_str() ?? name } }
+    }
+    if name == "KiCad Default" || name == "KiCad Classic" { "$name ($file)" } else { name }
+}
+
+// The JSON files of a folder and those in it, by their path in it without the ending.
+priv fn theme_files(folder: str, inside: str, deep: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    for e in (try std.sys.Fs.list("$folder/$inside")).ok() ?? [] {
+        if e.name.ends_with(".json") && e.kind != .Dir { out.push("$inside${e.name[0..e.name.len() - 5]}") } else if deep < 16 && e.kind != .File {
+            theme_files(folder, "$inside${e.name}/", deep + 1, mut out)
         }
     }
-    if own == "_builtin_default" { return default_theme() }
-    if own == "_builtin_backplane_dark" { return dark_theme() }
-    if own == "_builtin_classic" { return classic_theme() }
-    if own.starts_with("_builtin") || own.contains("/") { fail Unsupported { what: "colour theme $own" } }
-    let text = (try std.sys.Fs.read_text("$config/colors/$own.json")).ok() ?? ""
-    if text.is_empty() {
-        if own == "user" && name.is_empty() { return default_theme() }
-        // A theme goes by the name people see, too.
-        let shown = own.lower()
-        if shown == "kicad default" { return default_theme() }
-        if shown == "backplane dark" { return dark_theme() }
-        if shown == "kicad classic" { return classic_theme() }
-        let named = theme_by_name(own, config)
-        if named.is_empty() { fail Unsupported { what: "colour theme $own" } }
-        return read_theme(named)?
-    }
-    read_theme(text)?
 }
 
-/// The text of the theme file whose theme people see as `name`, or nothing.
-fn theme_by_name(name: str, config: str) -> str needs { std.sys.Fs } {
-    for e in std.sys.Fs.list("$config/colors") ?? [] {
-        if !e.name.ends_with(".json") { continue }
-        let text = std.sys.Fs.read_text("$config/colors/${e.name}") ?? ""
-        let root = std.json.Value.parse(text) catch { _ => continue }
-        let .Some(m) = root.get_view("meta") else { continue }
-        let .Some(v) = m.get_view("name") else { continue }
-        if (v.as_str() ?? "").lower() == name.lower() { return text }
-    }
-    ""
+priv fn file_part(at: str) -> str {
+    let part = at.split("/")
+    part[part.len() - 1].clone()
 }
 
-/// Whether there is a theme called `name`. KiCad draws in its usual colours when there is none.
-pub fn theme_exists(name: str, config: str) -> bool needs { std.sys.Fs } {
-    if name.starts_with("_builtin") { return name == "_builtin_default" || name == "_builtin_classic" || name == "_builtin_backplane_dark" }
+priv fn known_themes(places: ThemePlaces) -> Vec<KnownTheme> needs { std.sys.Fs } {
+    let own: Vec<KnownTheme> = []
+    if !places.installed.is_empty() {
+        let folder = if places.installed.ends_with("/") { "${places.installed}colors" } else { "${places.installed}/colors" }
+        let found: Vec<str> = []
+        theme_files(folder, "", 0, mut found)
+        found.sort()
+        for at in found {
+            let text = (try std.sys.Fs.read_text("$folder/$at.json")).ok() ?? ""
+            own.push(KnownTheme { key: "$folder/$at.json", name: shown_name(text, file_part(at)), text })
+        }
+    }
+    own.push(KnownTheme { key: "/american-embedded-dark.json", name: "American Embedded Dark", text: STOCK_DARK })
+    own.push(KnownTheme { key: "/american-embedded-light.json", name: "American Embedded Light", text: STOCK_LIGHT })
+    let mine: Vec<KnownTheme> = [
+        KnownTheme { key: BUILT_IN[0].clone(), name: "KiCad Default (${BUILT_IN[0]})", text: "" }
+        KnownTheme { key: BUILT_IN[1].clone(), name: "KiCad Classic", text: "" }
+        KnownTheme { key: BUILT_IN[2].clone(), name: "KiCad Default", text: "" }
+    ]
+    if !places.mine.is_empty() {
+        let found: Vec<str> = []
+        theme_files("${places.mine}/colors", "", 0, mut found)
+        let seen: Set<str> = Set.new()
+        for k in BUILT_IN { seen.insert(k.clone()) }
+        for at in found {
+            let key = file_part(at)
+            if !seen.insert(key.clone()) { continue }
+            // KiCad looks for one in a folder outside it, and so finds nothing in it.
+            let text = (try std.sys.Fs.read_text("${places.mine}/colors/$key.json")).ok() ?? ""
+            mine.push(KnownTheme { name: shown_name(text, key), key, text })
+        }
+    }
+    // Where two have one name, which of them KiCad takes is chance. Here a person's own come first.
+    mine.sort_by { a, b => a.key.cmp(b.key) }
+    mine.append_move(own)
+    mine
+}
+
+/// SETTINGS_MANAGER::GetColorSettings: the theme called `name`, as the key of one in the program or the text of a file.
+/// Nothing where there is none, for which KiCad takes its usual colours.
+fn find_theme(name: str, places: ThemePlaces) -> Option<(str, str)> needs { std.sys.Fs } {
+    if name.is_empty() { return .None }
+    if BUILT_IN.any({ k => k == name }) { return .Some((name.clone(), "")) }
+    let known = known_themes(places)
+    for t in known { if t.key == name { return .Some((t.key.clone(), t.text.clone())) } }
     let shown = name.lower()
-    if shown == "kicad default" || shown == "kicad classic" || shown == "backplane dark" { return true }
-    if !name.contains("/") && (std.sys.Fs.exists("$config/colors/$name.json") ?? false) { return true }
-    !theme_by_name(name, config).is_empty()
+    for t in known { if t.name.lower() == shown { return .Some((t.key.clone(), t.text.clone())) } }
+    let file = "${places.mine}/colors/$name.json"
+    if places.mine.is_empty() || !(std.sys.Fs.exists(file) ?? false) { return .None }
+    .Some((name.clone(), (try std.sys.Fs.read_text(file)).ok() ?? ""))
+}
+
+/// The theme called `name`, or the PCB editor's own; and its name where there is none, which KiCad tells.
+pub fn board_theme(name: str, places: ThemePlaces) -> (BoardTheme, str) needs { std.sys.Fs } {
+    let own = name.clone()
+    if own.is_empty() {
+        own = BUILT_IN[2].clone()
+        let raw = (try std.sys.Fs.read_text("${places.mine}/pcbnew.json")).ok() ?? ""
+        if !raw.is_empty() { if theme_json(raw) is .Some(set) {
+            if set.get_view("appearance") is .Some(a) { if a.get_view("color_theme") is .Some(t) { own = t.as_str() ?? own } }
+        } }
+    }
+    let .Some((key, text)) = find_theme(own, places) else {
+        return (default_theme(), own)
+    }
+    let theme = if key == BUILT_IN[0] { dark_theme() } else if key == BUILT_IN[1] { classic_theme() } else if key == BUILT_IN[2] { default_theme() } else { read_theme(text) }
+    (theme, "")
 }
 
 test "layers keep KiCad's numbers and names" {
@@ -268,9 +340,9 @@ test "theme colours are read in 256 steps" {
 test "the classic theme has its own colours and goes by its name" {
     provide { std.sys.MemFs() } {
         for name in ["_builtin_classic", "KiCad Classic"] {
-            let t = board_theme(name, "/none")?
+            let t = board_theme(name, ThemePlaces { mine: "/none" }).0
             assert t.of(F_CU).r == 132.0 / 255.0 && t.of(B_CU).g == 132.0 / 255.0 && t.of(EDGE_CUTS).g == 194.0 / 255.0 && t.of(39).b == 132.0 / 255.0
         }
-        assert board_theme("Backplane Dark", "/none")?.of(F_CU).r == 200.0 / 255.0
+        assert board_theme("Backplane Dark", ThemePlaces { mine: "/none" }).1 == "Backplane Dark"
     }
 }

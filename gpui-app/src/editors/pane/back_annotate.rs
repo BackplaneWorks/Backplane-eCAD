@@ -100,6 +100,7 @@ impl KicadBloodPane {
         let options = self.back_annotation.as_ref().map(|b| b.options).unwrap_or_default();
         self.bring_schematic()?;
         self.bring_board()?;
+        self.take_in_sheets()?;
         let root = self.schematic_root_path().ok_or("This board has no schematic beside it")?;
         let board = self.sheets.get_mut(&EditorMode::Pcb).ok_or("Open the board too")?;
         if !is_file(&root, &board.doc.path().with_extension("kicad_sch")) {
@@ -117,6 +118,8 @@ impl KicadBloodPane {
     }
     /// Carry out the list on screen: all sheets and the board's links, or nothing.
     fn run_back(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        // No agent changes a sheet between this reading and the writing below.
+        let _turn = crate::engine::person_turn();
         let (plan, options) = self.back_plan()?;
         if self.back_annotation.as_ref().is_none_or(|b| b.lines != plan.lines || b.mark != plan.mark) {
             return Err("The board or the schematic changed. Look at the new list, then update".into());

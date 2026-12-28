@@ -1,6 +1,7 @@
 //! The points by which a zone or a drawing is taken hold of, and what it becomes when one of them
 //! is moved, added or removed. The rules are KiCad's point editor's: a side keeps its direction
 //! and slides between its neighbours, the corner across from a rectangle's stays.
+use super::arc_edit::{self, ArcEdit};
 use crate::{canvas::XY, engine::Dimension};
 use serde::{Deserialize, Serialize};
 use std::f64::consts::TAU;
@@ -327,7 +328,7 @@ fn square(a: XY, b: XY) -> [XY; 4] {
     [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
 }
 /// Centre, radius, first angle and turn of the arc through three points.
-fn circle(a: XY, m: XY, b: XY) -> Option<(XY, f64, f64, f64)> {
+pub fn circle(a: XY, m: XY, b: XY) -> Option<(XY, f64, f64, f64)> {
     let (u, v) = (sub(m, a), sub(b, a));
     let d = 2. * cross(u, v);
     if d.abs() < 1e-9 {
@@ -380,7 +381,7 @@ impl Figure {
         match self {
             Self::Line(a, b) => point(&[*a, *b]),
             Self::Circle(c, e) => point(&[*c, *e]),
-            Self::Arc(a, m, b) => point(&[*a, *m, *b]),
+            Self::Arc(a, m, b) => point(&[*a, *m, *b].into_iter().chain(arc_edit::center([*a, *m, *b])).collect::<Vec<_>>()),
             Self::Curve(v) => point(v),
             Self::Dimension(d) => point(&d.grips()),
             Self::Rect(a, b) => ring(0, &square(*a, *b)),
@@ -413,12 +414,22 @@ impl Figure {
         nearest_grip(&self.grips(), at, reach)
     }
 
+    /// The thin lines that show with its points: from the centre of an arc to its ends.
+    pub fn spokes(&self) -> Vec<[XY; 2]> {
+        let Self::Arc(a, m, b) = *self else { return vec![] };
+        arc_edit::center([a, m, b]).map_or(vec![], |c| vec![[c, a], [c, b]])
+    }
+
     /// What it becomes with that grip at `to`.
     pub fn moved(&self, grip: Grip, to: XY) -> Figure {
+        self.moved_as(grip, to, ArcEdit::default())
+    }
+    /// `arcs` says what an arc keeps.
+    pub fn moved_as(&self, grip: Grip, to: XY, arcs: ArcEdit) -> Figure {
         let mut new = self.clone();
         match (&mut new, grip) {
             (Self::Line(a, b), Grip::Point(i)) => *(if i == 0 { a } else { b }) = to,
-            (Self::Arc(a, m, b), Grip::Point(i)) => *[a, m, b][i.min(2)] = to,
+            (Self::Arc(a, m, b), Grip::Point(i)) => [*a, *m, *b] = arcs.moved([*a, *m, *b], i, to),
             (Self::Curve(v), Grip::Point(i)) => {
                 // An end takes its handle along.
                 let by = sub(to, v[i]);

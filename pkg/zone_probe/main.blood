@@ -57,7 +57,7 @@ pub fn main() -> u8 {
             let next = row.pours.clone()
             next[0].points = move path
             let req = pcbnew.zone_delta.Replacement { uuid: row.uuid.clone(), layer: row.layer.clone(), pours: move next }
-            let .Some(d) = pcbnew.zone_delta.prepare(src.doc, actors[staged.len()], 0, [req.clone()]) else { return 4 }
+            let .Some(d) = pcbnew.zone_delta.prepare(src, actors[staged.len()], 0, [req.clone()]) else { return 4 }
             let conflict = for prior in staged {
                 if pcbnew.zone_delta.intersects(pcbnew.zone_delta.footprint_of_change(prior), pcbnew.zone_delta.footprint_of_change(d)) { break true }
             } else { false }

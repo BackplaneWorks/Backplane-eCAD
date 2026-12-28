@@ -252,6 +252,14 @@ priv fn ends_join(mut ends: Vec<Pt2>) -> bool {
     true
 }
 
+/// A line too short to keep still joins the two beside it, so its ends count.
+priv fn add_line(mut segs: Vec<Seg2>, mut ends: Vec<Pt2>, x1: i64, y1: i64, x2: i64, y2: i64) {
+    if x1 == x2 && y1 == y2 { return }
+    ends.push(Pt2 { x: x1, y: y1 })
+    ends.push(Pt2 { x: x2, y: y2 })
+    if !pts_near(x1, -y1, x2, -y2) { segs.push(Seg2 { x1, y1: -y1, x2, y2: -y2 }) }
+}
+
 priv fn pts_near(x1: i64, y1: i64, x2: i64, y2: i64) -> bool {
     // 25 um tolerance for coalescing and reconnecting tessellated segments
     abs_i64(x1 - x2) <= 25000 && abs_i64(y1 - y2) <= 25000
@@ -402,11 +410,7 @@ pub fn profiles(board: kicad_cli.model.BoardModel, arc_steps: u64, include_slots
     let i: u64 = 0
     while i < board.gr_lines.len() {
         let g = board.gr_lines[i]
-        if g.layer == "Edge.Cuts" && !pts_near(g.x1, -g.y1, g.x2, -g.y2) {
-            ends.push(Pt2 { x: g.x1, y: g.y1 })
-            ends.push(Pt2 { x: g.x2, y: g.y2 })
-            segs.push(Seg2 { x1: g.x1, y1: -g.y1, x2: g.x2, y2: -g.y2 })
-        }
+        if g.layer == "Edge.Cuts" { add_line(mut segs, mut ends, g.x1, g.y1, g.x2, g.y2) }
         i = i + 1
     }
     i = 0
@@ -475,11 +479,7 @@ pub fn profiles(board: kicad_cli.model.BoardModel, arc_steps: u64, include_slots
     // Also collect footprint Edge.Cuts graphics (e.g. Tiny Tapeout board outlines in footprints)
     for fp in board.footprints {
         for g in fp.lines {
-            if g.layer == "Edge.Cuts" && !pts_near(g.x1, -g.y1, g.x2, -g.y2) {
-                ends.push(Pt2 { x: g.x1, y: g.y1 })
-                ends.push(Pt2 { x: g.x2, y: g.y2 })
-                segs.push(Seg2 { x1: g.x1, y1: -g.y1, x2: g.x2, y2: -g.y2 })
-            }
+            if g.layer == "Edge.Cuts" { add_line(mut segs, mut ends, g.x1, g.y1, g.x2, g.y2) }
         }
         for a in fp.arcs {
             if a.layer == "Edge.Cuts" {
@@ -550,17 +550,23 @@ pub fn profiles(board: kicad_cli.model.BoardModel, arc_steps: u64, include_slots
         let closed = true
         while !pts_near(x,y,first.x1,first.y1) {
             poly.push(Pt2 { x, y })
-            let found = false
+            // The nearest end, as another can lie within the tolerance too where lines are short.
+            let best = segs.len()
+            let least: i64 = 0
+            let turned = false
             for j in 0..segs.len() {
                 let edge = segs[j]
-                if pts_near(x,y,edge.x1,edge.y1) { x = edge.x2; y = edge.y2 }
-                else if pts_near(x,y,edge.x2,edge.y2) { x = edge.x1; y = edge.y1 }
-                else { continue }
-                let _ = segs.swap_remove(j) ?? edge
-                found = true
-                break
+                for back in [false, true] {
+                    let (ex, ey) = if back { (edge.x2, edge.y2) } else { (edge.x1, edge.y1) }
+                    if !pts_near(x, y, ex, ey) { continue }
+                    let far = (x - ex) * (x - ex) + (y - ey) * (y - ey)
+                    if best == segs.len() || far < least { best = j; least = far; turned = back }
+                }
+                if best < segs.len() && least == 0 { break }
             }
-            if !found { closed = false; break }
+            if best == segs.len() { closed = false; break }
+            let edge = segs.swap_remove(best) ?? break
+            if turned { x = edge.x1; y = edge.y1 } else { x = edge.x2; y = edge.y2 }
         }
         if !closed { return [] }
         let area = std.f64.abs(polygon_signed_area2(poly))
@@ -1337,4 +1343,7 @@ test "STEP joins Edge.Cuts within 10 micrometres radially" {
         let b = kicad_cli.model.checked_board("(kicad_pcb $edges $side)", "gap")?
         assert profiles(b, 16).is_empty() == (gap == "0.012666")
     }
+    // A line of 20 um in the last corner joins the two beside it.
+    let last = r#"(gr_line (start 0 20) (end 0 0.02) (layer "Edge.Cuts")) (gr_line (start 0 0.02) (end 0 0) (layer "Edge.Cuts"))"#
+    assert profiles(kicad_cli.model.checked_board("(kicad_pcb $edges $last)", "short")?, 16).len() == 1
 }

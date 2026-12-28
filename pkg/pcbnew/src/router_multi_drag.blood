@@ -1,0 +1,508 @@
+namespace pcbnew.router;
+
+// PNS::MULTI_DRAGGER: several tracks taken hold of at once. One of them, the
+// lead, goes with the cursor. The others keep their distance to it.
+
+/// A line with a selected track in it.
+priv struct Strand {
+    seed: u64, whole: OwnLine, trace: Trace,
+    /// The line as it is dragged, and whether that is the other way round.
+    line: Vec<Point>, turned: bool = false, own: Bends,
+    /// Which leg goes along, and the leg that gives the direction.
+    at: u64 = pcbnew.board.NONE, mid: (Point,Point),
+    /// Held by an end that a selected track has, and whether that is the last one.
+    corner: bool = false, last: bool = false,
+    /// The cursor is on it.
+    strict: bool = false, from_corner: i64 = 0, from_leg: i64 = 0,
+    lead: bool = false,
+    /// Ends that nothing else touches. They go along with their track.
+    loose: Loose = Loose {},
+    /// Half of a pair. KiCad never takes its ends as loose.
+    half: bool = false,
+}
+
+priv struct Bunch { strands: Vec<Strand>, by_end: bool, start: Point }
+
+/// How a strand lies after a drag, and how far it went to one side.
+priv struct StrandWay { strand: u64, line: Vec<Point>, far: i64 = 0 }
+
+priv fn norm(v: Point) -> i64 { (v.x.to_f64()*v.x.to_f64()+v.y.to_f64()*v.y.to_f64()).sqrt().round().to_i64() }
+
+priv fn whole_root(v: i64) -> i64 {
+    let r = v.to_f64().sqrt().floor().to_i64()
+    if r*r > v { r-1 } else if (r+1)*(r+1) <= v { r+1 } else { r }
+}
+
+// SEG::LineDistance, with its side.
+priv fn off_to(a: Point,z: Point,p: Point) -> i64 {
+    let (u,v) = (a.y-z.y,z.x-a.x)
+    let size = u*u+v*v
+    if size == 0 { return 0 }
+    let det = u*(p.x-a.x)+v*(p.y-a.y)
+    let far = whole_root(kicad_geom.clip.rescale(det,det,size))
+    if det < 0 { -far } else { far }
+}
+
+priv fn across(a: Point,z: Point) -> Point { Point { x:a.y-z.y,y:z.x-a.x } }
+
+priv fn scaled_to(v: Point,to: i64) -> Point {
+    let q = resized(v,abs_nm(to))
+    if to < 0 { Point { x:-q.x,y:-q.y } } else { q }
+}
+
+/// 0 for one direction, 1 to 3 for steps of 45 degrees, 4 for opposite. -1 without a direction.
+priv fn apart(a: i64,b: i64) -> i64 {
+    if a < 0 || b < 0 { return -1 }
+    let d = abs_nm(a-b)
+    std.num.min(d,8-d)
+}
+
+// MULTI_DRAGGER::isLooseEnd
+priv fn is_loose(mut b: pcbnew.board.Board,idx: BoardIndex,s: Strand,p: Point) -> bool {
+    if !ends_alone(b,idx,s,p) { return false }
+    for j in live_entries(idx,rect_of(pcbnew.geom.Box2 { x0:p.x,y0:p.y,x1:p.x,y1:p.y },1)) {
+        let e = idx.entries[j]
+        if e.kind != .Clearance || (e.layers & s.trace.layers) == 0 || b.items[e.item].kind == .Zone || mine_too(s.whole,e.item) { continue }
+        if copper_at(mut b,p,e) { return false }
+    }
+    true
+}
+
+// JOINT::IsTrivialEndpoint
+priv fn ends_alone(b: pcbnew.board.Board,idx: BoardIndex,s: Strand,p: Point) -> bool {
+    let there = joint(b,idx,p,s.trace.net.to_u64(),s.trace.layers)
+    there.len() == 1 && b.items[there[0]].kind == .Track
+}
+
+priv fn turned_bends(own: Bends) -> Bends {
+    let legs: Set<Leg> = Set.new()
+    for l in own.legs.items() { let _ = legs.insert(Leg { a:l.b,b:l.a }) }
+    Bends { points:own.points.clone(),legs:move legs }
+}
+
+/// Whether the track is of a pair. KiCad then drags the other half along.
+priv fn is_half(b: pcbnew.board.Board,idx: BoardIndex,seed: u64) -> bool {
+    if idx.compiled.is_empty() || seed >= b.items.len() || b.items[seed].kind != .Track { return false }
+    idx.compiled[0].nets[b.items[seed].net].mate != pcbnew.rules.NONE
+}
+
+/// MULTI_DRAGGER::Start. None where a track is not one to drag.
+priv fn bunch_of(mut b: pcbnew.board.Board,idx: BoardIndex,seeds: [u64],start: Point) -> Option<Bunch> {
+    let strands: Vec<Strand> = []
+    for seed in seeds {
+        if seed >= b.items.len() { return .None }
+        let it = b.items[seed]
+        if it.kind != .Track || it.net == 0 || it.width <= 0 || it.locked || it.at == it.end { return .None }
+        let known = false
+        for s in strands { if mine_too(s.whole,seed) { known = true; break } }
+        if known { continue }
+        if halves_of(b,idx,seed) is .Some((plus,minus)) {
+            for h in [plus,minus] {
+                // KiCad drags a locked half along with the other.
+                for link in h.whole.chain { if b.items[link.item].locked { return .None } }
+                strands.push(Strand { seed:h.seed,trace:track_trace(b.items[h.seed]),mid:(h.line[h.at],h.line[h.at+1]),own:h.whole.own.clone(),line:h.line.clone(),whole:h.whole.clone(),at:h.at,half:true })
+            }
+            continue
+        }
+        let .Some(whole) = own_line(b,idx,seed) else { return .None }
+        let line = vertices(whole.old)
+        strands.push(Strand { seed,trace:track_trace(it),mid:(line[0],line[1]),own:whole.own.clone(),line:move line,whole:move whole })
+    }
+    if strands.is_empty() { return .None }
+    let ends: Set<Point> = Set.new()
+    let picked: Set<Leg> = Set.new()
+    for seed in seeds {
+        let (a,z) = (spot(b.items[seed].at.x,b.items[seed].at.y),spot(b.items[seed].end.x,b.items[seed].end.y))
+        let _ = ends.insert(a)
+        let _ = ends.insert(z)
+        let _ = picked.insert(Leg { a,b:z })
+    }
+    let (corners,middles) = (false,false)
+    for i in 0..strands.len() {
+        take_hold(mut strands[i],start,ends,picked)
+        if strands[i].at == pcbnew.board.NONE { return .None }
+        if strands[i].strict { if strands[i].corner { corners = true } else { middles = true } }
+    }
+    let by_end = corners
+    if !corners && !middles {
+        let (near,close): (u64,u64) = (0,0)
+        for i in 1..strands.len() {
+            if strands[i].from_corner < strands[near].from_corner { near = i }
+            if strands[i].from_leg < strands[close].from_leg { close = i }
+        }
+        by_end = strands[near].from_corner < strands[close].from_leg
+        strands[if by_end { near } else { close }].lead = true
+    } else {
+        for i in 0..strands.len() { if strands[i].strict { strands[i].lead = true; break } }
+    }
+    if by_end {
+        // Only where all of them end there without anything on it.
+        for i in 0..strands.len() {
+            if !strands[i].last {
+                strands[i].line.reverse()
+                strands[i].own = turned_bends(strands[i].own)
+                strands[i].turned = true
+                strands[i].last = true
+            }
+            if !ends_alone(b,idx,strands[i],strands[i].line[strands[i].line.len()-1]) { by_end = false }
+        }
+    }
+    for i in 0..strands.len() {
+        if strands[i].half { continue }
+        let s = strands[i].clone()
+        strands[i].loose = Loose { first:is_loose(mut b,idx,s,s.line[0]),last:is_loose(mut b,idx,s,s.line[s.line.len()-1]) }
+    }
+    .Some(Bunch { strands,by_end,start })
+}
+
+priv fn take_hold(mut s: Strand,start: Point,ends: Set<Point>,picked: Set<Leg>) {
+    let thr = s.trace.width/2
+    let n = s.line.len()
+    let (first,last) = (s.line[0],s.line[n-1])
+    let (to_first,to_last) = (norm(between(start,first)),norm(between(start,last)))
+    s.from_corner = std.num.min(to_first,to_last)
+    let (a,z) = (ends.contains(first),ends.contains(last))
+    if a || z {
+        let front = if a && z { to_first < to_last } else { a }
+        s.last = !front
+        s.corner = true
+        s.at = if front { 0 } else { n-2 }
+        s.from_corner = if front { to_first } else { to_last }
+        if s.from_corner <= thr { s.strict = true; s.from_corner = 0 }
+    }
+    for i in 0..n-1 {
+        let (p,q) = (s.line[i],s.line[i+1])
+        let mine = picked.contains(Leg { a:p,b:q })
+        if s.at == pcbnew.board.NONE && !mine { continue }
+        if mine { s.mid = (p,q) }
+        if s.at == pcbnew.board.NONE { s.at = i }
+        if i != s.at { continue }
+        s.mid = (p,q)
+        let far = whole_root(apart_squared(start,p,q).to_i64())
+        s.from_leg = far+thr
+        if far < thr && !s.strict { s.corner = false; s.strict = true; s.from_leg = 0 }
+    }
+}
+
+/// MULTI_DRAGGER::Drag up to the walk or the push: how the lines lie with the
+/// cursor there. A line that is not parallel to the lead is not among them,
+/// and stays. None where the lead itself cannot be laid.
+priv fn lanes_at(k: Bunch,cursor: Point) -> Option<Vec<StrandWay>> {
+    let lead: u64 = 0
+    for i in 0..k.strands.len() { if k.strands[i].lead { lead = i } }
+    if !k.by_end { return by_legs(k,lead,cursor) }
+    for variant in 0..3u64 {
+        let good = true
+        let out = by_ends(k,lead,cursor,variant,mut good)
+        if good || variant == 2 { return .Some(move out) }
+    }
+    .None
+}
+
+priv fn by_legs(k: Bunch,lead: u64,cursor: Point) -> Option<Vec<StrandWay>> {
+    let l = k.strands[lead]
+    let reach = l.trace.width/4
+    let was = (l.line[l.at],l.line[l.at+1])
+    let side = across(l.mid.0,l.mid.1)
+    // How far to a side, from where the drag began.
+    let end = shift(cursor,scaled_to(side,10000000).x,scaled_to(side,10000000).y)
+    let v = between(cursor,end)
+    let size = v.x*v.x+v.y*v.y
+    if size == 0 { return .None }
+    let w = between(cursor,k.start)
+    let t = v.x*w.x+v.y*w.y
+    let from = shift(cursor,kicad_geom.clip.rescale(t,v.x,size),kicad_geom.clip.rescale(t,v.y,size))
+    let out: Vec<StrandWay> = []
+    for i in 0..k.strands.len() {
+        let s = k.strands[i]
+        if s.own.legs.contains(Leg { a:s.line[s.at],b:s.line[s.at+1] }) { return .None }
+        let turn = apart(heading(was.0,was.1,l.trace),heading(s.mid.0,s.mid.1,s.trace))
+        if i != lead && turn != 0 && turn != 4 { continue }
+        let off = scaled_to(side,off_to(was.0,was.1,s.line[s.at]))
+        let to = if i == lead { cursor } else { shift(cursor,off.x,off.y) }
+        let went = between(from,shift(cursor,off.x,off.y))
+        let way = went.x.to_f64()*side.x.to_f64()+went.y.to_f64()*side.y.to_f64()
+        let far = if way > 0.0 { norm(went) } else if way < 0.0 { -norm(went) } else { 0 }
+        let holds = Holds {
+            arc_before: s.at > 0 && s.own.legs.contains(Leg { a:s.line[s.at-1],b:s.line[s.at] }),
+            arc_after: s.at+2 < s.line.len() && s.own.legs.contains(Leg { a:s.line[s.at+1],b:s.line[s.at+2] }) }
+        let .Some(line) = slide(s.line,s.at,to,s.trace,holds,s.own.points,reach,s.loose) else { return .None }
+        out.push(StrandWay { strand:i,line,far })
+    }
+    .Some(move out)
+}
+
+// One of the three postures KiCad tries with the ends of the lines.
+priv fn by_ends(k: Bunch,lead: u64,cursor: Point,variant: u64,mut good: bool) -> Vec<StrandWay> {
+    let l = k.strands[lead]
+    // The second one drops the last point of each line.
+    let short = variant == 1 && l.line.len() > 2
+    let mine = if short { l.line[0..l.line.len()-1].to_vec() } else { l.line.clone() }
+    let n = mine.len()
+    let was = (mine[n-2],mine[n-1])
+    let dir = heading(was.0,was.1,l.trace)
+    let .Some(laid) = pull(mine,n-1,cursor,l.trace,l.own,l.trace.width/4) else { good = false; return [] }
+    let tail = (laid[laid.len()-2],laid[laid.len()-1])
+    let goal = if variant == 2 { was } else { tail }
+    if heading(tail.0,tail.1,l.trace) != dir && norm(between(tail.0,tail.1)) < l.trace.width { goal = was }
+    let side = across(goal.0,goal.1)
+    let ending = heading(goal.0,goal.1,l.trace)
+    let out: Vec<StrandWay> = []
+    for i in 0..k.strands.len() {
+        if i == lead { out.push(StrandWay { strand:i,line:laid.clone() }); continue }
+        let s = k.strands[i]
+        let line = if short { s.line[0..s.line.len()-1].to_vec() } else { s.line.clone() }
+        let m = line.len()
+        if m < 2 { continue }
+        let turn = apart(dir,heading(line[m-2],line[m-1],s.trace))
+        if turn < 0 || turn > 2 { continue }
+        let off = scaled_to(side,off_to(was.0,was.1,line[m-1]))
+        let .Some(next) = pull(line,m-1,shift(cursor,off.x,off.y),s.trace,s.own,0,ending) else { continue }
+        if heading(next[next.len()-2],next[next.len()-1],s.trace) != ending { good = false }
+        out.push(StrandWay { strand:i,line:move next })
+    }
+    move out
+}
+
+priv fn in_order(lanes: Vec<StrandWay>) -> Vec<StrandWay> {
+    let out: Vec<StrandWay> = []
+    for l in lanes {
+        let i = out.len()
+        while i > 0 && l.far < out[i-1].far { i -= 1 }
+        let _ = try out.insert(i,l.clone())
+    }
+    move out
+}
+
+priv fn legs_of(k: Bunch,l: StrandWay) -> Vec<Segment> {
+    let s = k.strands[l.strand]
+    let line = l.line.clone()
+    if s.turned { line.reverse() }
+    as_line(line,s.trace)
+}
+
+// MULTI_DRAGGER::multidragWalkaround: from one side to the other, and back.
+// Each line goes around what is in its way, and is in the way of the next.
+priv fn walk_bunch(mut b: pcbnew.board.Board,mut idx: BoardIndex,k: Bunch,lanes: Vec<StrandWay>) -> Option<Vec<StrandWay>> {
+    let p = pushes(b,idx)
+    let gone: Vec<u64> = []
+    for l in lanes { for link in k.strands[l.strand].whole.chain { gone.push(link.item) } }
+    let best: Option<Vec<StrandWay>> = .None
+    let least: i64 = 0
+    for back in [false,true] {
+        go_to(mut p,mut idx,b,gone,[])
+        let out: Vec<StrandWay> = []
+        let longer: i64 = 0
+        for i in 0..lanes.len() {
+            let l = lanes[if back { lanes.len()-1-i } else { i }].clone()
+            let s = k.strands[l.strand]
+            let walks = Walks { held:s.own.points.clone() }
+            let around = Clearing { occupied:[],gone:Set.new(),any_width:true }
+            let .Some(way) = walk_past(mut walks,mut b,idx,l.line,s.trace,mut around,Set.new(),3) else { break }
+            longer += path_length(way)-path_length(l.line)
+            for j in 1..way.len() { if way[j-1] != way[j] { let _ = put_track(mut p,mut b,s.seed,way[j-1],way[j],s.trace) } }
+            reindex(p,mut idx,b)
+            out.push(StrandWay { strand:l.strand,line:way,far:l.far })
+        }
+        if out.len() < lanes.len() { continue }
+        if best.is_none() || longer <= least { best = .Some(move out); least = longer }
+    }
+    go_to(mut p,mut idx,b,[],[])
+    move best
+}
+
+/// Drag several tracks in the mode "Walk around". Only where the mouse is
+/// now counts. Without changes it is blocked there, and KiCad leaves all as
+/// it was. None where a branch would come loose, or the tracks are not ones
+/// to drag like this.
+pub fn walk_segments(mut b: pcbnew.board.Board,mut idx: BoardIndex,seeds: [u64],mouse: [Point],bend: bool = false) -> Option<LineChanges> {
+    if mouse.is_empty() { return .None }
+    let sizes = sizes_of(b)
+    let out = walked(mut b,mut idx,seeds,mouse,bend)
+    cut_back(mut b,sizes)
+    move out
+}
+
+priv fn walked(mut b: pcbnew.board.Board,mut idx: BoardIndex,seeds: [u64],mouse: [Point],bend: bool) -> Option<LineChanges> {
+    let .Some(k) = bunch_of(mut b,idx,seeds,mouse[0]) else { return .None }
+    let .Some(lanes) = lanes_at(k,mouse[mouse.len()-1]) else { return .None }
+    let result = LineChanges { considered:k.strands.len(),optimized:k.strands.len() }
+    let .Some(ways) = walk_bunch(mut b,mut idx,k,in_order(lanes)) else { return .Some(result) }
+    let gone: Set<u64> = Set.new()
+    for l in ways { for link in k.strands[l.strand].whole.chain { let _ = gone.insert(link.item) } }
+    for l in ways {
+        let whole = k.strands[l.strand].whole.clone()
+        let legs = legs_of(k,l)
+        if !bend && cuts_arc(legs,whole.parts,whole.old,whole.own) { return .None }
+        if drops_branch(mut b,idx,whole.old,legs,gone) { return .None }
+        for i in 0..whole.chain.len() {
+            if arc_whole(legs,whole.parts[i],whole.old) { continue }
+            let id = b.items[whole.chain[i].item].uuid.clone()
+            if id.is_empty() || !route_member_allowed(b,id) { return .None }
+            result.removed.push(id)
+            result.original.push(whole.was[i])
+        }
+        for s in legs { if !has_leg(whole.old,s) { result.changed.push(s) } }
+        for c in arcs_left(b,whole,legs) { result.arcs.push(c) }
+    }
+    .Some(move result)
+}
+
+// SHOVE::Run with several heads, one after the other. A later one may push an
+// earlier one. As `push_for` does it for a single line.
+priv fn push_bunch(mut p: Push,mut b: pcbnew.board.Board,mut idx: BoardIndex,k: Bunch,lanes: Vec<StrandWay>) -> Option<Vec<StrandWay>> {
+    while p.rungs.len() > 1 {
+        let clear = true
+        for l in lanes {
+            let around = Clearing { occupied:[],gone:Set.new(),any_width:true }
+            if !points_clear(mut b,idx,l.line,k.strands[l.strand].trace,mut around) { clear = false; break }
+        }
+        if !clear { break }
+        let _ = try p.rungs.pop()
+        let (gone,added) = (p.rungs[p.rungs.len()-1].gone.clone(),p.rungs[p.rungs.len()-1].added.clone())
+        go_to(mut p,mut idx,b,gone,added)
+    }
+    let (gone,added) = (p.gone.clone(),p.added.clone())
+    p.stack = []
+    p.queue = []
+    p.head = []
+    p.lanes = Map.new()
+    p.fronts = []
+    for _ in lanes { p.fronts.push(.None) }
+    for n in 0..lanes.len() {
+        if !push_lane(mut p,mut b,mut idx,k.strands[lanes[n].strand],lanes[n].line,n) { go_to(mut p,mut idx,b,gone,added); return .None }
+    }
+    tidy_pushed(mut p,mut b,mut idx)
+    let out: Vec<StrandWay> = []
+    for n in 0..lanes.len() {
+        let l = lanes[n].clone()
+        if p.fronts[n] is .Some(r) {
+            let line = r.line.clone()
+            if line[0] == l.line[l.line.len()-1] && line[0] != l.line[0] { line.reverse() }
+            if !same_way(line,l.line) { l.line = move line }
+        }
+        out.push(move l)
+    }
+    let kept: Vec<u64> = []
+    for i in p.added { if p.roots.lookup(i) != .Some(true) { kept.push(i) } }
+    p.added = move kept
+    reindex(p,mut idx,b)
+    let area = p.area
+    if !p.rungs.is_empty() && p.rungs[p.rungs.len()-1].area is .Some(q) { area = .Some(if area is .Some(r) { merge(q,r) } else { q }) }
+    p.rungs.push(Rung { gone:p.gone.clone(),added:p.added.clone(),area })
+    .Some(move out)
+}
+
+priv fn push_lane(mut p: Push,mut b: pcbnew.board.Board,mut idx: BoardIndex,s: Strand,line: Vec<Point>,n: u64) -> bool {
+    p.ranks = Map.new()
+    p.area = .None
+    let head = Rope { line:line.clone(),trace:s.trace,like:s.seed,arcs:s.own.legs.clone() }
+    for i in 1..line.len() {
+        if line[i-1] == line[i] { continue }
+        let k = put_track(mut p,mut b,s.seed,line[i-1],line[i],s.trace)
+        head.links.push(k)
+        p.roots.insert(k,true)
+        p.lanes.insert(k,n)
+    }
+    if head.links.is_empty() { return false }
+    set_rank(mut p,mut head,HEAD_RANK)
+    reindex(p,mut idx,b)
+    if !stack_up(mut p,b,head) { return false }
+    let steps: u64 = 0
+    let run = Run {}
+    while !p.stack.is_empty() {
+        if !push_once(mut p,mut b,mut idx,mut run) { return false }
+        steps += 1
+        if steps >= PUSH_STEPS { return false }
+    }
+    true
+}
+
+/// Drag several tracks in the mode "Shove". See `shove_segment` for `mouse`
+/// and `bend`, and `walk_segments` for what no changes and None mean.
+pub fn shove_segments(mut b: pcbnew.board.Board,mut idx: BoardIndex,seeds: [u64],mouse: [Point],bend: bool = false) -> Option<ShoveChanges> {
+    let trail: Vec<Trail> = []
+    shove_many(mut b,mut idx,mut trail,seeds,mouse,bend)
+}
+
+priv fn shove_many(mut b: pcbnew.board.Board,mut idx: BoardIndex,mut trail: Vec<Trail>,seeds: [u64],mouse: [Point],bend: bool) -> Option<ShoveChanges> {
+    if mouse.is_empty() { return .None }
+    let sizes = sizes_of(b)
+    if !trail.is_empty() && (trail[0].seeds != seeds.to_vec() || !goes_on(trail[0],sizes,pcbnew.board.NONE,mouse,true,bend)) { trail.clear() }
+    if trail.is_empty() {
+        let found = bunch_of(mut b,idx,seeds,mouse[0])
+        cut_back(mut b,sizes)
+        let .Some(k) = found else { return .None }
+        let p = pushes(b,idx)
+        p.bent = if bend { ANY_NET } else { pcbnew.board.NONE }
+        for s in k.strands {
+            for link in s.whole.chain { p.gone.push(link.item) }
+            for q in s.own.points.items() { let _ = p.own.points.insert(q) }
+            for l in s.own.legs.items() { let _ = p.own.legs.insert(l) }
+            for l in s.whole.own.legs.items() { let _ = p.own.legs.insert(l) }
+        }
+        let v = ViaDragged { via:pcbnew.board.NONE,from:mouse[0],first:mouse[0],leads:[],boxes:[],bend }
+        trail.push(Trail { seed:pcbnew.board.NONE,seeds:seeds.to_vec(),bunch:.Some(k),shove:true,bend,mouse:[],last:mouse[0],v:move v,p:move p,sizes })
+    }
+    let out = shoving_many(mut trail[0],mut b,mut idx,mouse)
+    cut_back(mut b,sizes)
+    move out
+}
+
+priv fn shoving_many(mut t: Trail,mut b: pcbnew.board.Board,mut idx: BoardIndex,mouse: [Point]) -> Option<ShoveChanges> {
+    let .Some(k) = t.bunch.clone() else { return .None }
+    lay_again(t,mut b)
+    reindex(t.p,mut idx,b)
+    for n in t.mouse.len()..mouse.len() {
+        t.mouse.push(mouse[n])
+        t.lanes = .None
+        if lanes_at(k,mouse[n]) is .Some(l) { t.lanes = push_bunch(mut t.p,mut b,mut idx,k,in_order(l)) }
+    }
+    keep_added(mut t,b)
+    let p = t.p.clone()
+    let out: Option<ShoveChanges> = .Some(ShoveChanges { tracks:LineChanges { considered:k.strands.len(),optimized:k.strands.len() } })
+    if t.lanes is .Some(l) { out = pushed_bunch(mut p,mut b,mut idx,k,l,t.bend) }
+    go_to(mut p,mut idx,b,[],[])
+    move out
+}
+
+priv fn pushed_bunch(mut p: Push,mut b: pcbnew.board.Board,mut idx: BoardIndex,k: Bunch,lanes: Vec<StrandWay>,bend: bool) -> Option<ShoveChanges> {
+    // The lines one behind the other, as one.
+    let all = OwnLine { chain:[],was:[],parts:[],old:[],own:p.own.clone(),holds:Holds {},at:0 }
+    let legs: Vec<Segment> = []
+    let moved: Set<u64> = Set.new()
+    for l in lanes {
+        let w = k.strands[l.strand].whole.clone()
+        let now = legs_of(k,l)
+        if !bend && cuts_arc(now,w.parts,w.old,w.own) { return .None }
+        let from = all.old.len()
+        for i in 0..w.chain.len() {
+            all.chain.push(w.chain[i])
+            all.was.push(w.was[i])
+            all.parts.push((from+w.parts[i].0,from+w.parts[i].1))
+            let _ = moved.insert(w.chain[i].item)
+        }
+        for s in w.old { all.old.push(s) }
+        for s in now { legs.push(s) }
+    }
+    // A line that was not dragged is back where it was.
+    for s in k.strands {
+        if moved.contains(s.whole.chain[0].item) { continue }
+        for link in s.whole.chain { p.gone.retain(|i| i != link.item) }
+    }
+    let added = p.added.clone()
+    for l in lanes {
+        let s = k.strands[l.strand]
+        for i in 1..l.line.len() { if l.line[i-1] != l.line[i] { let _ = put_track(mut p,mut b,s.seed,l.line[i-1],l.line[i],s.trace) } }
+    }
+    reindex(p,mut idx,b)
+    for l in lanes {
+        let around = Clearing { occupied:[],gone:Set.new(),any_width:true }
+        let fresh: Vec<Segment> = []
+        for s in as_line(l.line,k.strands[l.strand].trace) { if !has_leg(all.old,s) && !has_leg(all.old,leg(s.b,s.a,s.trace)) { fresh.push(s) } }
+        if !clear_path(mut b,idx,fresh,mut around) { return .None }
+    }
+    let gone = p.gone.clone()
+    go_to(mut p,mut idx,b,gone,added)
+    all_or_nothing(p,mut b,idx,all,legs)
+}

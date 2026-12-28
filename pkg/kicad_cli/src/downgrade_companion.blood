@@ -1,0 +1,612 @@
+/// The file of Backplane's beside a drawing (`x.kicad_sch.backplane.json`): what KiCad takes from it into the drawing,
+/// and what it says when it cannot.
+namespace kicad_cli.downgrade;
+
+/// What a companion file holds. `said` is why KiCad would not open the drawing.
+priv struct Companion { said: str = "", items: std.json.Value = .Null, structure: Option<std.json.Value> = .None }
+
+/// The words of the JSON reader in KiCad, down to where it stands when something is wrong.
+priv struct JsonLex { s: Vec<u8>, at: u64 = 0, now: i64 = 0, again: bool = false, total: u64 = 0, line: u64 = 0, column: u64 = 0, held: Vec<u8> = [], why: str = "" }
+
+priv const END: str = "end of input"
+priv const VALUE: str = "'[', '{', or a literal"
+priv const CONTROLS: [str; 32] = ["NUL", "SOH", "STX", "ETX", "EOT", "ENQ", "ACK", "BEL", "BS", "HT", "LF", "VT", "FF", "CR", "SO", "SI", "DLE", "DC1", "DC2", "DC3", "DC4", "NAK", "SYN", "ETB", "CAN", "EM", "SUB", "ESC", "FS", "GS", "RS", "US"]
+
+priv fn hex4(v: u64) -> str {
+    let digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B", "C", "D", "E", "F"]
+    "${digits[v / 4096 % 16]}${digits[v / 256 % 16]}${digits[v / 16 % 16]}${digits[v % 16]}"
+}
+
+/// The next character, or -1 at the end.
+priv fn JsonLex.get(mut r: JsonLex) -> i64 {
+    r.total += 1
+    r.column += 1
+    if r.again { r.again = false } else if r.at < r.s.len() { r.now = r.s[r.at].to_i64(); r.at += 1 } else { r.now = -1 }
+    if r.now >= 0 { r.held.push(r.now.to_u8()) }
+    if r.now == 10 { r.line += 1; r.column = 0 }
+    r.now
+}
+
+priv fn JsonLex.unget(mut r: JsonLex) {
+    r.again = true
+    r.total -= 1
+    if r.column == 0 { if r.line > 0 { r.line -= 1 } } else { r.column -= 1 }
+    if r.now >= 0 { let _ = r.held.pop() ?? 0 }
+}
+
+priv fn JsonLex.restart(mut r: JsonLex) { let c = r.now; r.held = []; if c >= 0 { r.held.push(c.to_u8()) } }
+
+/// The four digits after `\u`, or -1.
+priv fn JsonLex.code(mut r: JsonLex) -> i64 {
+    let v: i64 = 0
+    for _ in 0..4 {
+        let c = r.get()
+        let digit: i64 = if c >= 48 && c <= 57 { c - 48 } else if c >= 65 && c <= 70 { c - 55 } else if c >= 97 && c <= 102 { c - 87 } else { return -1 }
+        v = v * 16 + digit
+    }
+    v
+}
+
+/// The string from here on; what is wrong with it is in `why`.
+priv fn JsonLex.string(mut r: JsonLex) -> str {
+    r.restart()
+    loop {
+        let c = r.get()
+        if c == -1 { r.why = "invalid string: missing closing quote"; return "" }
+        if c == 34 { return "string literal" }
+        if c == 92 {
+            let e = r.get()
+            if e == 34 || e == 92 || e == 47 || e == 98 || e == 102 || e == 110 || e == 114 || e == 116 { continue }
+            if e != 117 { r.why = "invalid string: forbidden character after backslash"; return "" }
+            let bad = "invalid string: '\\u' must be followed by 4 hex digits"
+            let v = r.code()
+            if v < 0 { r.why = bad; return "" }
+            if v >= 0xDC00 && v <= 0xDFFF { r.why = "invalid string: surrogate U+DC00..U+DFFF must follow U+D800..U+DBFF"; return "" }
+            if v < 0xD800 || v > 0xDFFF { continue }
+            let lone = "invalid string: surrogate U+D800..U+DBFF must be followed by U+DC00..U+DFFF"
+            if r.get() != 92 || r.get() != 117 { r.why = lone; return "" }
+            let low = r.code()
+            if low < 0 { r.why = bad; return "" }
+            if low < 0xDC00 || low > 0xDFFF { r.why = lone; return "" }
+            continue
+        }
+        if c < 32 {
+            let k = c.to_u64()
+            let short = match c { 8 => " or \\b", 9 => " or \\t", 10 => " or \\n", 12 => " or \\f", 13 => " or \\r", _ => "" }
+            r.why = "invalid string: control character U+${hex4(k)} (${CONTROLS[k]}) must be escaped to \\u${hex4(k)}$short"
+            return ""
+        }
+    }
+}
+
+priv fn figure(c: i64) -> bool { c >= 48 && c <= 57 }
+
+priv fn JsonLex.number(mut r: JsonLex) -> str {
+    r.restart()
+    let c = r.now
+    if c == 45 { c = r.get(); if !figure(c) { r.why = "invalid number; expected digit after '-'"; return "" } }
+    if c == 48 { c = r.get() } else { while figure(c) { c = r.get() } }
+    if c == 46 {
+        c = r.get()
+        if !figure(c) { r.why = "invalid number; expected digit after '.'"; return "" }
+        while figure(c) { c = r.get() }
+    }
+    if c == 101 || c == 69 {
+        c = r.get()
+        if c == 43 || c == 45 {
+            c = r.get()
+            if !figure(c) { r.why = "invalid number; expected digit after exponent sign"; return "" }
+        } else if !figure(c) { r.why = "invalid number; expected '+', '-', or digit after exponent"; return "" }
+        while figure(c) { c = r.get() }
+    }
+    r.unget()
+    "number literal"
+}
+
+/// The kind of the next word, or nothing when it is none.
+priv fn JsonLex.next(mut r: JsonLex) -> str {
+    if r.total == 0 && r.s.len() >= 3 && r.s[0] == 0xEF && r.s[1] == 0xBB && r.s[2] == 0xBF { for _ in 0..3 { let _ = r.get() } }
+    let c = r.get()
+    while c == 32 || c == 9 || c == 10 || c == 13 { c = r.get() }
+    let signs: [(i64, str); 7] = [(91, "'['"), (93, "']'"), (123, "'{'"), (125, "'}'"), (58, "':'"), (44, "','"), (-1, END)]
+    for s in signs { if c == s.0 { return s.1.clone() } }
+    for word in ["true", "false", "null"] {
+        let w = bytes_of(word)
+        if c != w[0].to_i64() { continue }
+        for i in 1..w.len() { if r.get() != w[i].to_i64() { r.why = "invalid literal"; return "" } }
+        return "$word literal"
+    }
+    if c == 34 { return r.string() }
+    if c == 45 || figure(c) { return r.number() }
+    r.why = "invalid literal"
+    ""
+}
+
+/// What was read last, with control characters by number.
+priv fn JsonLex.seen(r: JsonLex) -> str {
+    let out: Vec<u8> = []
+    for c in r.held { if c < 32 { for b in bytes_of("<U+${hex4(c.to_u64())}>") { out.push(b) } } else { out.push(c) } }
+    out.to_str() catch { _ => "" }
+}
+
+priv fn JsonLex.wrong(r: JsonLex, got: str, wants: str, what: str) -> str {
+    let said = if got.is_empty() { "${r.why}; last read: '${r.seen()}'" } else { "unexpected $got" }
+    "[json.exception.parse_error.101] parse error at line ${r.line + 1}, column ${r.column}: syntax error while parsing $what - $said; expected $wants"
+}
+
+/// What KiCad says of a text that is no JSON, or nothing.
+priv fn json_complaint(text: str) -> str {
+    let r = JsonLex { s: bytes_of(text) }
+    // Whether each list around this place is an object.
+    let around: Vec<bool> = []
+    let got = r.next()
+    loop {
+        // A value.
+        let open = false
+        if got == "'{'" {
+            got = r.next()
+            if got != "'}'" {
+                if got != "string literal" { return r.wrong(got, "string literal", "object key") }
+                got = r.next()
+                if got != "':'" { return r.wrong(got, "':'", "object separator") }
+                around.push(true)
+                got = r.next()
+                open = true
+            }
+        } else if got == "'['" {
+            got = r.next()
+            if got != "']'" { around.push(false); open = true }
+        } else if got == "number literal" {
+            if json_of(r.seen()).as_f64() is .None { return "[json.exception.out_of_range.406] number overflow parsing '${r.seen()}'" }
+        } else if got == END && r.total == 1 {
+            return "[json.exception.parse_error.101] parse error at line 1, column 1: attempting to parse an empty input; check that your input string or stream contains the expected JSON"
+        } else if got.is_empty() {
+            // A word that is none has nothing it was expected to be.
+            let said = r.wrong(got, "", "value")
+            return said[0..said.len() - 11].clone()
+        } else if !got.ends_with(" literal") { return r.wrong(got, VALUE, "value") }
+        if open { continue }
+        // What follows it.
+        loop {
+            if around.is_empty() {
+                got = r.next()
+                return if got == END { "" } else { r.wrong(got, END, "value") }
+            }
+            let object = around[around.len() - 1]
+            got = r.next()
+            if got == "','" {
+                got = r.next()
+                if object {
+                    if got != "string literal" { return r.wrong(got, "string literal", "object key") }
+                    got = r.next()
+                    if got != "':'" { return r.wrong(got, "':'", "object separator") }
+                    got = r.next()
+                }
+                break
+            }
+            if got != (if object { "'}'" } else { "']'" }) { return r.wrong(got, if object { "'}'" } else { "']'" }, if object { "object" } else { "array" }) }
+            let _ = around.pop() ?? false
+        }
+    }
+}
+
+priv fn json_kind(v: std.json.Value) -> str {
+    match v { .Null => "null", .Bool { .. } => "boolean", .Number { .. } => "number", .Str { .. } => "string", .List { .. } => "array", .Object { .. } => "object" }
+}
+
+/// Why KiCad could not take a value.
+priv struct NoValue { why: str }
+
+/// `v[key]`, which must be there.
+priv fn asked(v: std.json.Value, key: str) -> std.json.Value fails { NoValue } {
+    if !v.is_object() { fail NoValue { why: "[json.exception.type_error.304] cannot use at() with ${json_kind(v)}" } }
+    v.get(key) catch { _ => fail NoValue { why: "[json.exception.out_of_range.403] key '$key' not found" } }
+}
+
+priv fn real_in(v: std.json.Value) -> f64 fails { NoValue } {
+    if v.as_bool() is .Some(b) { return if b { 1.0 } else { 0.0 } }
+    v.as_f64() ?? fail NoValue { why: "[json.exception.type_error.302] type must be number, but is ${json_kind(v)}" }
+}
+
+/// As in C++, what follows the point is cut off and only 32 bits stay.
+priv fn whole_in(v: std.json.Value) -> i64 fails { NoValue } {
+    let n = v.as_i64() ?? real_in(v)?.to_i64()
+    let low = n % 4294967296
+    if low < 0 { low += 4294967296 }
+    if low > 2147483647 { low - 4294967296 } else { low }
+}
+
+/// The members of an object in the order KiCad goes through them, each once.
+priv fn members(v: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    let .Object { keys, values } = v else { return out }
+    let last: Map<str, u64> = Map.new()
+    for i in 0..keys.len() { last.insert(keys[i].clone(), i) }
+    let names = last.keys()
+    names.sort()
+    for n in names { out.push((n.clone(), values[last.lookup(n) ?? 0].clone())) }
+    out
+}
+
+/// What the companion file `text` holds, which lies at `path`.
+priv fn companion_in(text: str, path: str) -> Companion {
+    let out = Companion {}
+    let whole = text[0..text.find("\0") ?? text.len()].clone()
+    let bad = "Invalid Backplane companion metadata $path: "
+    let wrong = json_complaint(whole)
+    // A message that ends within a letter is lost.
+    if !wrong.is_empty() { out.said = if wrong.contains("last read: ''") { bad } else { "$bad$wrong" }; return out }
+    let doc = json_of(whole[if whole.starts_with("\u{FEFF}") { 3 } else { 0 }..whole.len()])
+    let version = asked(doc, "version") catch { NoValue { why } => { out.said = "$bad$why"; return out } }
+    let exact = match version { .Number { value } => !value.text.contains(".") && !value.text.contains("e") && !value.text.contains("E"), _ => false }
+    if !exact { out.said = "Backplane companion version must be an integer"; return out }
+    let format = asked(doc, "format") catch { NoValue { why } => { out.said = "$bad$why"; return out } }
+    let n = whole_in(version) catch { _ => 0 }
+    if format.as_str() != .Some("backplane-kicad-metadata") || (n != 1 && n != 2) { out.said = "Unsupported Backplane companion metadata: $path"; return out }
+    let root: Option<std.json.Value> = .None
+    if n == 1 {
+        let items = asked(doc, "items") catch { NoValue { why } => { out.said = "$bad$why"; return out } }
+        if !items.is_object() { out.said = "Backplane companion items must be an object"; return out }
+        for m in members(items) { if !m.1.is_object() { out.said = "Backplane companion item must be an object"; return out } }
+        root = member(items, "root")
+        out.items = items
+    } else {
+        let more = asked(doc, "extensions") catch { NoValue { why } => { out.said = "$bad$why"; return out } }
+        if !more.is_object() { out.said = "Backplane companion extensions must be an object"; return out }
+        for m in members(more) { if !m.1.is_object() { out.said = "Backplane companion extension record must be an object"; return out } }
+        root = member(more, "root")
+    }
+    if root is .Some(r) { out.structure = member(r, "board_structure") }
+    out
+}
+
+/// What lies beside the drawing `path`.
+priv fn read_beside(path: str) -> Companion needs { std.sys.Fs } {
+    let beside = "$path.backplane.json"
+    if !(std.sys.Fs.exists(beside) ?? false) { return Companion {} }
+    // One that is no UTF-8 counts as empty.
+    let text = std.sys.Fs.read_text(beside) catch { std.Malformed { .. } => "", _ => return Companion { said: "Cannot read Backplane companion metadata: $beside" } }
+    companion_in(text, beside)
+}
+
+/// Brings the items of a companion file into a drawing.
+struct Join { items: std.json.Value, board: bool, said: str = "", used: bool = false }
+
+priv fn Join.entry(j: Join, key: str) -> Option<std.json.Value> { if key.is_empty() { .None } else { member(j.items, key) } }
+
+/// The name of `t` in the tables below. `parent` is what it stands in.
+priv fn kind_name(t: kicad_sexpr.Tree, parent: str, board: bool) -> str {
+    let head = t.head()
+    if !board { return if head == "pin" && parent == "sheet" { "sheet_pin" } else { head } }
+    if head == "arc" { return "track_arc" }
+    if head.starts_with("gr_") || head.starts_with("fp_") { return head[3..head.len()].clone() }
+    head
+}
+
+priv fn built_in(kind: str, name: str, board: bool) -> bool {
+    let low = "|${name.lower()}|"
+    for row in if board { BOARD_NAMES[0..BOARD_NAMES.len()] } else { SHEET_NAMES[0..SHEET_NAMES.len()] } { if row.0.contains("|$kind|") { return row.1.contains(low) } }
+    // Kinds that are not in the table have what all items have.
+    if board { "|allowed copper|layer|locked|parent|position x|position y|region|regional stack|type|".contains(low) } else { "|body style|locked|private|type|unit|".contains(low) }
+}
+
+/// One end of a line as the file writes it, or nothing.
+priv fn end_shape(name: str, v: std.json.Value, board: bool) -> Option<kicad_sexpr.Tree> fails { NoValue } {
+    let style = whole_in(asked(v, "style")?)?
+    // That says so without a prefix, which the caller sees by the first letter.
+    if style < 0 || style > 4 { fail NoValue { why: "Unknown line-ending style in Backplane companion metadata" } }
+    let long = whole_in(asked(v, "length")?)?
+    let wide = whole_in(asked(v, "width")?)?
+    let pen = whole_in(asked(v, "stroke_width")?)?
+    let color = asked(v, "stroke_color")?
+    let look = whole_in(asked(v, "stroke_style")?)?
+    if !color.is_array() { fail NoValue { why: "[json.exception.type_error.304] cannot use at() with ${json_kind(color)}" } }
+    let part: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    for i in 0..4 { part[i] = real_in(color.at(i) catch { _ => fail NoValue { why: "[json.exception.out_of_range.401] array index $i is out of range" } })? }
+    if style == 0 { return .None }
+    let unit: i64 = if board { 1 } else { 100 }
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom(name), kicad_sexpr.atom(["none", "arrow", "circle", "square", "arrow_open"][style.to_u64()])]
+    if long > 0 { out.push(node("length", kicad_scene.millimetres(long * unit))) }
+    if wide > 0 { out.push(node("width", kicad_scene.millimetres(wide * unit))) }
+    let line = match look { 1 => "dash", 2 => "dot", 3 => "dash_dot", 4 => "dash_dot_dot", _ => "solid" }
+    let plain = part[0] == 0.0 && part[1] == 0.0 && part[2] == 0.0 && part[3] == 0.0
+    if pen > 0 || line != "solid" || !plain {
+        let stroke: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("stroke"), node("width", kicad_scene.millimetres(pen * unit)), node("type", line)]
+        if !plain { stroke.push(kicad_sexpr.atoms("color", ["${std.f64.round(part[0] * 255.0).to_i64()}", "${std.f64.round(part[1] * 255.0).to_i64()}", "${std.f64.round(part[2] * 255.0).to_i64()}", "${part[3]}"])) }
+        out.push(.List(move stroke))
+    }
+    .Some(.List(move out))
+}
+
+priv fn one_end(entry: std.json.Value, name: str, token: str, board: bool) -> Option<kicad_sexpr.Tree> fails { NoValue } { end_shape(token, asked(entry, name)?, board)? }
+
+/// `t` with what the companion says of the item `key`.
+priv fn Join.told(mut j: Join, t: kicad_sexpr.Tree, key: str, kind: str) -> kicad_sexpr.Tree {
+    let .Some(entry) = j.entry(key) else { return t.clone() }
+    if !j.said.is_empty() { return t.clone() }
+    let out = t.items().clone()
+    if member(entry, "custom_properties") is .Some(given) {
+        if !given.is_object() { j.said = "Custom properties in Backplane metadata must be an object"; return t.clone() }
+        let all: Map<str, str> = Map.new()
+        for x in t.parts() { if x.is("custom_property") { all.insert(x.arg(0), x.arg(1)) } }
+        for m in members(given) {
+            let .Some(value) = m.1.as_str() else { j.said = "Invalid Backplane item metadata for $key: [json.exception.type_error.302] type must be string, but is ${json_kind(m.1)}"; return t.clone() }
+            if !all.contains(m.0) { all.insert(m.0.clone(), value.clone()) }
+        }
+        // Names that differ only by their letters' size are one: the first name with the last value.
+        let names = all.keys()
+        names.sort()
+        let kept: Vec<(str, str)> = []
+        for n in names {
+            let known = false
+            for i in 0..kept.len() { if kept[i].0.lower() == n.lower() { kept[i].1 = all.lookup(n) ?? ""; known = true; break } }
+            if !known { kept.push((n.clone(), all.lookup(n) ?? "")) }
+        }
+        let rest: Vec<kicad_sexpr.Tree> = []
+        for x in out { if !x.is("custom_property") { rest.push(x.clone()) } }
+        for k in kept { if kind == "board" || !built_in(kind, k.0, j.board) { rest.push(kicad_sexpr.strings("custom_property", [k.0.clone(), k.1.clone()])) } }
+        out = move rest
+        j.used = true
+    }
+    let shape = if j.board { "|line|arc|circle|rect|poly|curve|ellipse|ellipse_arc|text_box|table_cell|" } else { "|arc|bezier|circle|ellipse|ellipse_arc|polyline|rectangle|text_box|table_cell|rule_area|wire|bus|" }
+    if shape.contains("|$kind|") && member(entry, "start_ending").is_some() {
+        let ends: Vec<Option<kicad_sexpr.Tree>> = []
+        for (name, token) in [("start_ending", "start_shape"), ("end_ending", "end_shape")] {
+            let one = one_end(entry, name, token, j.board) catch { NoValue { why } => {
+                j.said = if why.starts_with("[") { "Invalid Backplane line-ending metadata for $key: $why" } else { why.clone() }
+                return t.clone()
+            } }
+            ends.push(one)
+        }
+        if j.board && has(["text_box", "table_cell"], kind) { return .List(move out) }
+        for i in 0..2 {
+            let token = if i == 0 { "start_shape" } else { "end_shape" }
+            if t.find(token) is .Some(old) { if old.arg(0) != "none" { continue } }
+            let .Some(new) = ends[i].clone() else { continue }
+            let rest: Vec<kicad_sexpr.Tree> = []
+            for x in out { if !x.is(token) { rest.push(x.clone()) } }
+            rest.push(new)
+            out = move rest
+            j.used = true
+        }
+    }
+    .List(move out)
+}
+
+priv const OWN_FIELDS: Vec<str> = ["Reference", "Value", "Footprint", "Datasheet", "Description"]
+
+/// What a field is called in a companion file. Those that a global label has of itself have no name there.
+priv fn field_key(name: str, parent: str) -> str {
+    match name {
+        "Sheet name" => if parent == "sheet" { "Sheetname" } else { name.clone() },
+        "Sheet file" => if parent == "sheet" { "Sheetfile" } else { name.clone() },
+        "Netclass" => if parent == "netclass_flag" { "Net Class" } else { name.clone() },
+        "Intersheetrefs" | "Intersheet References" => "",
+        _ => name.clone(),
+    }
+}
+
+/// An item of a sheet, with its fields, pins and cells.
+priv fn Join.sheet_item(mut j: Join, t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    let head = t.head()
+    let id = if head == "rule_area" { (t.find("polyline") ?? t.clone()).value("uuid", 0) } else { t.value("uuid", 0) }
+    let rows: Vec<kicad_sexpr.Tree> = []
+    let fields: Map<str, bool> = Map.new()
+    for x in t.items() {
+        if x.is("property") {
+            let name = field_key(x.arg(0), head)
+            fields.insert(name.clone(), true)
+            rows.push(if name.is_empty() { x.clone() } else { j.told(x, "$id/field/$name", "property") })
+        } else if x.is("pin") && (head == "symbol" || head == "sheet") {
+            rows.push(j.told(x, x.value("uuid", 0), kind_name(x, head, false)))
+        } else if x.is("cells") {
+            let cells: Vec<kicad_sexpr.Tree> = []
+            for c in x.items() { cells.push(if c is .List(_) { j.told(c, c.value("uuid", 0), "table_cell") } else { c.clone() }) }
+            rows.push(.List(move cells))
+        } else { rows.push(x.clone()) }
+    }
+    // They stand before the fields of the person's own.
+    let place = rows.len()
+    for i in 0..rows.len() { if rows[i].is("property") && has(OWN_FIELDS, rows[i].arg(0)) { place = i + 1 } }
+    if head == "symbol" { for name in OWN_FIELDS {
+        // KiCad gives every symbol these fields, also when its file lacks them.
+        if fields.contains(name) || j.entry("$id/field/$name").is_none() { continue }
+        let at = t.find("at") ?? continue
+        let blank: kicad_sexpr.Tree = .List([kicad_sexpr.atom("property"), kicad_sexpr.quoted(name), kicad_sexpr.quoted(""), kicad_sexpr.atoms("at", [at.arg(0), at.arg(1), "0"]),
+            .List([kicad_sexpr.atom("effects"), .List([kicad_sexpr.atom("font"), kicad_sexpr.atoms("size", ["1.27", "1.27"])])])])
+        rows.push(j.told(blank, "$id/field/$name", "property"))
+        for i in place..rows.len() - 1 { let k = rows.len() - 1 - (i - place); let up = rows[k - 1].clone(); rows[k - 1] = rows[k].clone(); rows[k] = up }
+        place += 1
+    } }
+    j.told(.List(move rows), id, kind_name(t, "", false))
+}
+
+/// A sheet without the properties that KiCad does not take from its file: on pins and on the fields and outlines it makes itself.
+priv fn own_sheet(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in t.items() {
+        let head = x.head()
+        if !(x is .List(_)) || !has(["symbol", "sheet", "rule_area"], head) { out.push(x.clone()); continue }
+        let rows: Vec<kicad_sexpr.Tree> = []
+        for y in x.items() {
+            let made = match head {
+                "symbol" => y.is("pin") || (y.is("property") && has(OWN_FIELDS, y.arg(0))),
+                "sheet" => y.is("property") && has(["Sheetname", "Sheetfile"], field_key(y.arg(0), head)),
+                _ => y.is("polyline"),
+            }
+            rows.push(if made { y.without(["custom_property"]) } else { y.clone() })
+        }
+        out.push(.List(move rows))
+    }
+    .List(move out)
+}
+
+/// The sheet `t` with the items of its companion file, or nothing when they change nothing.
+fn Join.sheet(mut j: Join, t: kicad_sexpr.Tree) -> Option<kicad_sexpr.Tree> {
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in t.items() { out.push(if x is .List(_) && !x.is("lib_symbols") { j.sheet_item(x) } else { x.clone() }) }
+    if j.used { .Some(.List(move out)) } else { .None }
+}
+
+/// What the companion says of the simulation of a footprint, in the words of the file.
+priv fn Join.simulated(mut j: Join, t: kicad_sexpr.Tree, id: str) -> kicad_sexpr.Tree {
+    let .Some(entry) = j.entry(id) else { return t.clone() }
+    let .Some(extra) = member(entry, "footprint") else { return t.clone() }
+    if extra is .Null || !j.said.is_empty() { return t.clone() }
+    if !extra.is_object() { j.said = "[json.exception.type_error.306] cannot use value() with ${json_kind(extra)}"; return t.clone() }
+    let off = false
+    if member(extra, "exclude_from_simulation") is .Some(v) {
+        let .Some(b) = v.as_bool() else { j.said = "[json.exception.type_error.302] type must be boolean, but is ${json_kind(v)}"; return t.clone() }
+        off = b
+    }
+    let named: Map<str, bool> = Map.new()
+    for m in members(member(extra, "variant_simulation") ?? .Null) {
+        let known = false
+        for x in t.parts() { if x.is("variant") && x.value("name", 0) == m.0 { known = true } }
+        if !known { continue }
+        let .Some(b) = m.1.as_bool() else { j.said = "[json.exception.type_error.302] type must be boolean, but is ${json_kind(m.1)}"; return t.clone() }
+        if b { named.insert(m.0.clone(), true) }
+    }
+    if !off && named.len() == 0 { return t.clone() }
+    j.used = true
+    let out: Vec<kicad_sexpr.Tree> = []
+    let done = false
+    for x in t.items() {
+        if x.is("attr") && off {
+            done = true
+            let words = x.items().clone()
+            if !words.any({ w => w.raw() == "exclude_from_sim" }) { words.push(kicad_sexpr.atom("exclude_from_sim")) }
+            out.push(.List(move words))
+        } else if x.is("variant") && named.contains(x.value("name", 0)) {
+            let rows = x.without(["exclude_from_sim"]).items().clone()
+            rows.push(node("exclude_from_sim", "yes"))
+            out.push(.List(move rows))
+        } else { out.push(x.clone()) }
+    }
+    if off && !done { out.push(node("attr", "exclude_from_sim")) }
+    .List(move out)
+}
+
+/// An item of a board and what it holds.
+priv fn Join.board_item(mut j: Join, t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    let .List(items) = t else { return t.clone() }
+    let head = t.head()
+    if !(head.starts_with("fp_") || head.starts_with("gr_") || has(["footprint", "module", "pad", "zone", "group", "property", "table", "cells", "table_cell", "dimension", "segment", "arc", "via", "target", "point", "image", "barcode", "generated"], head)) { return t.clone() }
+    let id = t.value("uuid", 0)
+    if head == "dimension" { for x in t.parts() { if (x.is("gr_text") || x.is("fp_text")) && !x.value("uuid", 0).is_empty() { id = x.value("uuid", 0) } } }
+    // The item itself is asked for before what it holds.
+    let own = j.told(t, id, kind_name(t, "", true))
+    if head == "footprint" { own = j.simulated(own, id) }
+    if !has(["footprint", "module", "table", "cells"], head) { return move own }
+    let rows: Vec<kicad_sexpr.Tree> = []
+    for x in own.items() { rows.push(j.board_item(x)) }
+    .List(move rows)
+}
+
+/// The board `src` with the items of its companion file, or nothing when they change nothing.
+priv fn Join.whole_board(mut j: Join, src: str) -> Option<str> {
+    let t = kicad_sexpr.tree(src) catch { _ => return .None }
+    // Properties of the board itself become its variables.
+    let root = j.told(.List([kicad_sexpr.atom("kicad_pcb")]), "root", "board")
+    let named: Map<str, kicad_sexpr.Tree> = Map.new()
+    for x in root.parts() { if x.is("custom_property") { named.insert(x.arg(0), kicad_sexpr.strings("property", [x.arg(0), x.arg(1)])) } }
+    let fresh = named.len() > 0
+    if fresh { for x in t.parts() { if x.is("property") { named.insert(x.arg(0), x.clone()) } } }
+    let out: Vec<kicad_sexpr.Tree> = []
+    let told = !fresh
+    let early = ["kicad_pcb", "version", "generator", "generator_version", "host", "general", "page", "paper", "title_block", "layers", "setup"]
+    for x in t.items() {
+        if fresh && x.is("property") { continue }
+        if !told && x is .List(_) && !has(early, x.head()) {
+            told = true
+            let names = named.keys()
+            names.sort()
+            for n in names { if named.lookup(n) is .Some(p) { out.push(p.clone()) } }
+        }
+        out.push(j.board_item(x))
+    }
+    if j.used { .Some(kicad_sexpr.Tree.List(move out).pretty()) } else { .None }
+}
+
+/// Brings into the board `src` what lies beside the file `path`. Returns why KiCad would not open it, or nothing.
+priv fn join_board(mut src: str, path: str) -> str needs { std.sys.Fs } {
+    let c = read_beside(path)
+    if !c.said.is_empty() { return c.said.clone() }
+    if c.structure is .Some(s) {
+        if !(s is .Null) { let _ = pcbnew.structure.parse(s) catch { pcbnew.structure.Bad { why } => return "Invalid Backplane board structure: $why" } }
+    }
+    if c.items is .Null { return "" }
+    let j = Join { items: c.items.clone(), board: true }
+    let new = j.whole_board(src)
+    if !j.said.is_empty() { return j.said.clone() }
+    if new is .Some(text) { src = text.clone() }
+    ""
+}
+
+test "a companion file that is no JSON is told of as KiCad does" {
+    let at = "[json.exception.parse_error.101] parse error at line "
+    assert json_complaint("") == "${at}1, column 1: attempting to parse an empty input; check that your input string or stream contains the expected JSON"
+    assert json_complaint("hello") == "${at}1, column 1: syntax error while parsing value - invalid literal; last read: 'h'"
+    assert json_complaint("{\n \"a\": 1,\n b\n}") == "${at}3, column 2: syntax error while parsing object key - invalid literal; last read: '1,<U+000A> b'; expected string literal"
+    assert json_complaint("{\"a\": 1.}") == "${at}1, column 9: syntax error while parsing value - invalid number; expected digit after '.'; last read: '1.}'"
+    assert json_complaint("{\"a\": [1, {\"b\": null}], \"c\": -0.5e+3}\n").is_empty()
+}
+
+test "a companion file of version 1 is brought into the sheet" {
+    let file = "{\"format\":\"backplane-kicad-metadata\",\"version\":1,\"items\":{\"u\":{\"custom_properties\":{\"Locked\":\"1\",\"mine\":\"2\"},\"start_ending\":{\"style\":1,\"length\":7000,\"width\":4000,\"stroke_width\":0,\"stroke_style\":0,\"stroke_color\":[0,0,0,0]},\"end_ending\":{\"style\":0,\"length\":0,\"width\":0,\"stroke_width\":0,\"stroke_style\":0,\"stroke_color\":[0,0,0,0]}}}}"
+    let c = companion_in(file, "x")
+    assert c.said.is_empty()
+    let j = Join { items: c.items.clone(), board: false }
+    let t = kicad_sexpr.tree("(kicad_sch (polyline (pts (xy 0 0) (xy 1 0)) (uuid \"u\")))") catch { _ => { assert false; return } }
+    let .Some(new) = j.sheet(t) else { assert false; return }
+    let line = new.parts()[1]
+    assert line.value("custom_property", 0) == "mine" && line.value("start_shape", 0) == "arrow" && line.find("end_shape").is_none()
+    assert companion_in("{\"format\":\"backplane-kicad-metadata\",\"version\":2,\"extensions\":{\"a\":{\"b\":1}}}", "x").said.is_empty()
+    assert companion_in("{\"format\":\"backplane-kicad-metadata\",\"version\":3}", "x").said == "Unsupported Backplane companion metadata: x"
+    assert companion_in("[]", "x").said == "Invalid Backplane companion metadata x: [json.exception.type_error.304] cannot use at() with array"
+}
+
+/// Names that the items of a sheet have for themselves, in small letters: the kinds of item, then the names.
+priv const SHEET_NAMES: [(str, str); 19] = [
+    ("|arc|bezier|circle|ellipse|ellipse_arc|rectangle|", "|angle|arc end angle|arc start angle|body style|center x|center y|corner radius|ellipse rotation|end length|end shape|end stroke width|end width|end x|end y|fill|fill color|fill mode|height|line color|line style|line width|locked|major radius|minor radius|position x|position y|private|radius|shape|start length|start shape|start stroke width|start width|start x|start y|type|unit|width|"),
+    ("|text|", "|auto thickness|body style|bold|color|font|horizontal justification|hyperlink|italic|locked|private|text|text size|type|unit|vertical justification|visible|"),
+    ("|text_box|", "|angle|arc end angle|arc start angle|auto thickness|body style|bold|center x|center y|color|ellipse rotation|end length|end shape|end stroke width|end width|end x|end y|fill|fill color|fill mode|font|height|horizontal justification|hyperlink|italic|line color|line style|line width|locked|major radius|margin bottom|margin left|margin right|margin top|minor radius|mirrored|position x|position y|private|radius|start length|start shape|start stroke width|start width|start x|start y|text|text size|type|unit|vertical justification|visible|width|"),
+    ("|junction|", "|body style|color|diameter|locked|private|type|unit|"),
+    ("|no_connect|", "||"),
+    ("|bus_entry|", "|body style|color|line width|locked|private|type|unit|wire style|"),
+    ("|bus|polyline|wire|", "|body style|color|end length|end shape|end stroke width|end width|end x|end y|length|line style|line width|locked|private|start length|start shape|start stroke width|start width|start x|start y|type|unit|wire style|"),
+    ("|table|", "|body style|border color|border style|border width|cell separators|external border|header border|locked|private|row separators|separators color|separators style|separators width|start x|start y|type|unit|"),
+    ("|table_cell|", "|angle|arc end angle|arc start angle|auto thickness|background fill|background fill color|body style|bold|center x|center y|color|column width|ellipse rotation|end length|end shape|end stroke width|end width|fill mode|font|horizontal justification|italic|locked|major radius|margin bottom|margin left|margin right|margin top|minor radius|position x|position y|private|radius|row height|start length|start shape|start stroke width|start width|text|text size|type|unit|vertical justification|"),
+    ("|global_label|hierarchical_label|label|", "|auto thickness|body style|bold|color|font|horizontal justification|italic|locked|private|shape|text|text size|type|unit|vertical justification|visible|"),
+    ("|rule_area|", "|angle|arc end angle|arc start angle|body style|center x|center y|corner radius|do not populate|ellipse rotation|end length|end shape|end stroke width|end width|end x|end y|exclude from bill of materials|exclude from board|exclude from simulation|fill|fill color|fill mode|height|line color|line style|line width|locked|major radius|minor radius|position x|position y|private|radius|shape|start length|start shape|start stroke width|start width|start x|start y|type|unit|width|"),
+    ("|netclass_flag|", "|auto thickness|body style|color|font|locked|pin length|private|shape|text size|type|unit|visible|"),
+    ("|property|", "|allow autoplacement|auto thickness|bold|color|font|horizontal justification|italic|private|show field name|text|text size|type|vertical justification|visible|"),
+    ("|symbol|", "|body style|composed reference|datasheet|description|do not populate|exclude from bill of materials|exclude from board|exclude from position files|exclude from simulation|footprint|keywords|library description|library link|local power|locked|mirror x|mirror y|orientation|pin name position offset|pin names|pin numbers|position x|position y|private|reference|show pin name|show pin number|type|unit|value|"),
+    ("|pin|", "|body style|electrical type|graphic style|length|name text size|number text size|orientation|pin name|pin number|pin-stack icon on name|pin-stack notation|position x|position y|private|type|unit|visible|"),
+    ("|group|", "|body style|locked|name|private|type|unit|"),
+    ("|sheet|", "|background color|body style|border color|border width|do not populate|exclude from bill of materials|exclude from board|exclude from simulation|full suffix|locked|private|sheet name|type|unit|"),
+    ("|sheet_pin|", "|auto thickness|body style|bold|color|font|horizontal justification|italic|private|shape|text|text size|type|unit|vertical justification|visible|"),
+    ("|image|", "|body style|height|locked|opacity|orientation|position x|position y|private|scale|transform offset x|transform offset y|unit|width|"),
+]
+
+/// Names that the items of a board have for themselves, in small letters: the kinds of item, then the names.
+priv const BOARD_NAMES: [(str, str); 17] = [
+    ("|footprint|", "|allowed copper|clearance override|component class|datasheet|description|do not populate|exclude from bill of materials|exclude from position files|exclude from simulation|exempt from courtyard requirement|footprint type|height|keywords|layer|library description|library link|locked|not in schematic|orientation|parent|position x|position y|reference|region|regional stack|scale x|scale y|solderpaste margin override|solderpaste margin ratio override|type|value|zone connection style|"),
+    ("|property|", "|allowed copper|auto thickness|bold|font|height|horizontal justification|italic|keep upright|knockout|layer|locked|mirrored|name|orientation|parent|position x|position y|region|regional stack|text|thickness|type|vertical justification|visible|width|"),
+    ("|arc|circle|curve|ellipse|line|poly|rect|", "|allow teardrops to span two tracks|allowed copper|angle|arc end angle|arc start angle|best length ratio|best width ratio|center x|center y|corner radius|curved teardrops|ellipse rotation|enable teardrops|end length|end shape|end stroke width|end width|end x|end y|fill|height|layer|line style|line width|locked|major radius|max length|max width|max width ratio|minor radius|net|net class|netclass|netname|number box|parent|position x|position y|prefer zone connections|radius|region|regional stack|shape|soldermask|soldermask margin override|start length|start shape|start stroke width|start width|start x|start y|thermal spoke template|type|width|"),
+    ("|text|", "|allowed copper|auto thickness|bold|font|height|horizontal justification|italic|keep upright|knockout|layer|locked|mirrored|orientation|parent|position x|position y|region|regional stack|text|thickness|type|vertical justification|visible|width|"),
+    ("|pad|", "|allow teardrops to span two tracks|allowed copper|backdrill mode|best length ratio|best width ratio|bottom backdrill must-cut|bottom backdrill size|bottom counterbore depth|bottom countersink angle|bottom post-machining|bottom post-machining size|clearance override|copper layers|corner radius ratio|corner radius size|curved teardrops|enable teardrops|fabrication property|hole shape|hole size x|hole size y|max length|max width|max width ratio|net|net class|netclass|netname|orientation|pad number|pad shape|pad to die delay|pad to die length|pad type|parent|pin name|pin type|position x|position y|prefer zone connections|region|regional stack|simulation electrical type|size x|size y|soldermask margin override|solderpaste margin override|solderpaste margin ratio override|thermal relief gap|thermal relief spoke angle|thermal relief spoke width|top backdrill must-cut|top backdrill size|top counterbore depth|top countersink angle|top post-machining|top post-machining size|type|zone connection style|"),
+    ("|text_box|", "|allow teardrops to span two tracks|allowed copper|angle|arc end angle|arc start angle|auto thickness|best length ratio|best width ratio|bold|border|border style|border width|center x|center y|curved teardrops|ellipse rotation|enable teardrops|end length|end shape|end stroke width|end width|fill|fill color|font|height|horizontal justification|italic|knockout|layer|locked|major radius|margin bottom|margin left|margin right|margin top|max length|max width|max width ratio|minor radius|mirrored|net|net class|netclass|netname|number box|orientation|parent|position x|position y|prefer zone connections|radius|region|regional stack|start length|start shape|start stroke width|start width|text|thermal spoke template|thickness|type|vertical justification|visible|width|"),
+    ("|table|", "|allowed copper|border color|border style|border width|cell separators|external border|header border|layer|locked|parent|position x|position y|region|regional stack|row separators|separators color|separators style|separators width|start x|start y|type|"),
+    ("|table_cell|", "|allow teardrops to span two tracks|allowed copper|angle|arc end angle|arc start angle|auto thickness|best length ratio|best width ratio|bold|center x|center y|column width|curved teardrops|ellipse rotation|enable teardrops|end length|end shape|end stroke width|end width|fill|fill color|font|font name|font size|height|horizontal justification|italic|knockout|locked|major radius|margin bottom|margin left|margin right|margin top|max length|max width|max width ratio|minor radius|mirrored|net class|netclass|netname|number box|parent|prefer zone connections|radius|region|regional stack|row height|start length|start shape|start stroke width|start width|text|thermal spoke template|thickness|type|vertical justification|visible|width|"),
+    ("|barcode|", "|allowed copper|barcode type|error correction|height|knockout|layer|locked|margin x|margin y|orientation|parent|position x|position y|region|regional stack|show text|text|text size|type|width|"),
+    ("|dimension|", "|allowed copper|arrow direction|arrow length|auto thickness|bold|color|crossbar height|extension line offset|extension line overshoot|font|height|horizontal justification|hyperlink|italic|keep aligned with dimension|keep upright|knockout|layer|line thickness|locked|mirrored|orientation|override text|parent|position x|position y|precision|prefix|region|regional stack|suffix|suppress trailing zeroes|text|text position|thickness|type|units|units format|value|value mode|vertical justification|visible|width|"),
+    ("|target|", "|allowed copper|layer|locked|parent|position x|position y|region|regional stack|shape|size|type|width|"),
+    ("|point|", "|allowed copper|layer|locked|parent|position x|position y|region|regional stack|size|type|"),
+    ("|segment|track_arc|", "|allow teardrops to span two tracks|allowed copper|best length ratio|best width ratio|curved teardrops|enable teardrops|end x|end y|layer|locked|max length|max width|max width ratio|net|net class|netclass|netname|parent|prefer zone connections|region|regional stack|soldermask|soldermask margin override|start x|start y|type|width|"),
+    ("|via|", "|allow teardrops to span two tracks|allowed copper|automatically update net|back covering|back plugging|back post-machining|back post-machining angle|back post-machining depth|back post-machining size|back tenting|backdrill mode|best length ratio|best width ratio|bottom backdrill must-cut|bottom backdrill size|capping|curved teardrops|diameter|enable teardrops|filling|front covering|front plugging|front post-machining|front post-machining angle|front post-machining depth|front post-machining size|front tenting|hole|layer bottom|layer top|locked|max length|max width|max width ratio|net|net class|netclass|netname|parent|position x|position y|prefer zone connections|region|regional stack|top backdrill must-cut|top backdrill size|type|via type|"),
+    ("|zone|", "|allow teardrops to span two tracks|allowed copper|best length ratio|best width ratio|clearance|curved teardrops|enable|enable teardrops|fill mode|hatch gap|hatch minimum hole ratio|hatch orientation|hatch width|keep out footprints|keep out pads|keep out tracks|keep out vias|keep out zone fills|layer|locked|max length|max width|max width ratio|minimum island area|minimum width|name|net|net class|netclass|netname|pad connections|parent|position x|position y|prefer zone connections|priority|region|regional stack|remove islands|smoothing amount|smoothing effort|source name|source type|thermal relief gap|thermal relief spoke width|thieving element size|thieving gap|thieving line width|thieving orientation|thieving pattern|thieving stagger|type|"),
+    ("|group|", "|allowed copper|locked|name|parent|region|regional stack|type|"),
+    ("|image|", "|allowed copper|associated layer|height|locked|opacity|orientation|parent|position x|position y|region|regional stack|scale|transform offset x|transform offset y|type|width|"),
+]
+

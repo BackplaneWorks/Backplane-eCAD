@@ -8,6 +8,16 @@ priv fn markup_at(s: str, i: u64) -> bool {
     c == '~' || c == '_' || c == '^'
 }
 
+/// Whether a label with that name is one of a bus.
+pub fn is_bus_name(s: str) -> bool { parse_vector(s).is_some() || parse_group(s).is_some() }
+
+/// The nets of the bus with that name.
+pub fn bus_members(s: str) -> Vec<str> {
+    if parse_vector(s) is .Some(v) { return v.1 }
+    if parse_group(s) is .Some(v) { return v.1 }
+    []
+}
+
 /// `D[0..7]` as its prefix and members.
 priv fn parse_vector(s: str) -> Option<(str, Vec<str>)> {
     let prefix: Vec<u8> = []
@@ -448,6 +458,15 @@ priv fn below_root(path: str) -> str {
     path[k..path.len()].clone()
 }
 
+priv fn unannotated_ref(raw: str) -> str {
+    let end = raw.len()
+    while end > 0 {
+        let c = raw.byte(end - 1)
+        if c == '?' || (c >= '0' && c <= '9') { end -= 1 } else { break }
+    }
+    "${raw[0..end]}?"
+}
+
 fn World.placed(w: World, y: RawSymbol, n: u64, part: Option<view LibPart>, sheet: u64, old: Map<str, u64>) -> Placed {
     let path = w.sheets[sheet].uuid_path.clone()
     let out = Placed { reference: "", with_unit: "", unit: y.unit, found: false }
@@ -477,7 +496,18 @@ fn World.placed(w: World, y: RawSymbol, n: u64, part: Option<view LibPart>, shee
             if rank < best { best = rank; from = i.path.clone(); out.reference = i.reference.clone(); out.unit = i.unit; out.found = true }
         }
     }
-    if out.reference.is_empty() { out.reference = field_text(y.fields, "Reference"); out.found = true }
+    if out.reference.is_empty() {
+        // KiCad's AddHierarchicalReference overwrites the Reference field with instances[0].reference;
+        // when both the matched instance and field are empty, refFor falls back to GetRefDesUnannotated(m_prefix).
+        let field_ref = if !y.instances.is_empty() { y.instances[0].reference.clone() } else { field_text(y.fields, "Reference") }
+        if !field_ref.is_empty() {
+            out.reference = move field_ref
+        } else {
+            let stored = field_text(y.fields, "Reference")
+            if !stored.is_empty() { out.reference = unannotated_ref(stored) }
+        }
+        out.found = true
+    }
     let unit = ""
     if part is .Some(p) {
         if p.units > 1 && out.found { unit = unit_label(w.settings, p, out.unit, true) }
@@ -677,7 +707,7 @@ priv fn pair_pins(y: RawSymbol, part: LibPart) -> Vec<(u64, str, str)> {
     for slot in open {
         while next < y.pins.len() && used.contains(next) { next += 1 }
         let id = "~p${y.id}.$slot"
-        if next < y.pins.len() { id = y.pins[next].id.clone(); next += 1 }
+        if next < y.pins.len() { if !y.pins[next].id.is_empty() { id = y.pins[next].id.clone() }; next += 1 }
         out[slot] = (out[slot].0, id, out[slot].2.clone())
     }
     out
@@ -764,6 +794,11 @@ fn World.symbol_drafts(
             }
         }
     }
+    let hushed = who.reference.starts_with("#")
+    if w.settings.library_references {
+        hushed = false
+        for f in part.fields { if f.0 == "Reference" { hushed = f.1.starts_with("#") } }
+    }
     let order: u64 = 0
     for q in pairs {
         let p = part.pins[q.0]
@@ -782,7 +817,7 @@ fn World.symbol_drafts(
             let key = if part.jumpers { p.number.clone() } else { "${p.number}\n${at.x} ${at.y}" }
             group = groups.lookup(key) ?? group
         }
-        let drive = gp || lp || (fitted && !who.reference.starts_with("#"))
+        let drive = gp || lp || (fitted && !hushed)
         let name = ""
         let nc_name = ""
         if gp || lp {
@@ -1870,7 +1905,7 @@ pub fn Model.build_asked(move screens: Vec<Screen>, settings: Settings, project:
     w.apply_areas(children, old)
     let aliases: Map<str, Vec<str>> = Map.new()
     for n in settings.bus_aliases.keys() { aliases.insert(n.clone(), settings.bus_aliases.lookup(n) ?? []) }
-    for s in w.screens { for a in s.aliases { aliases.insert(a.0.trim(), a.1.clone()) } }
+    if !settings.bus_table { for s in w.screens { for a in s.aliases { aliases.insert(a.0.trim(), a.1.clone()) } } }
 
     let m = Model.new()
     if w.settings.drawn.is_empty() { m.asks_units = w.unit_questions() }

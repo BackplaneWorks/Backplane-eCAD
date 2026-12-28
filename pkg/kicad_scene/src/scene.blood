@@ -786,21 +786,45 @@ priv fn graphic(mut b: B, node: u64, layer: i32, f: Frame, minimum: i64) -> bool
     true
 }
 
+priv fn counted(nm: i64, unit: f64) -> f64 { round(nm.to_f64() / unit).to_f64() }
+
+/// The pen that KiCad draws letters with, of what `font` has written for them.
+priv fn pen_of(b: B, font: Option<u64>, bold: bool, gw: i64, gh: i64) -> i64 {
+    let written: i64 = 0
+    let stroked = true
+    if font is .Some(o) {
+        written = child_num(b, o, "thickness", 1)
+        if find(b, o, "face") is .Some(k) { stroked = k + 2 >= b.nodes[k].after || word(b, k + 2, "KiCad Font") || word(b, k + 2, "") }
+    }
+    // KiCad counts in nanometres on a board and in hundreds of them on a sheet, and one of them is no pen.
+    let unit = if b.out.kind == SCHEMATIC || b.out.kind == SYMBOL_LIB { 100.0 } else { 1.0 }
+    let pen = counted(written, unit)
+    if pen <= 1.0 {
+        pen = round(counted(gw, unit) / (if bold { 5.0 } else { 8.0 })).to_f64()
+    } else if bold && stroked {
+        // Since 20260826 files say how thick bold letters would be without being bold.
+        if b.out.version < 20260826 { pen = std.num.max(2i64, round(pen / 1.6)).to_f64() }
+        pen = round(pen * 1.6).to_f64()
+    }
+    let least = std.num.min(std.f64.abs(counted(gw, unit)), std.f64.abs(counted(gh, unit)))
+    round(std.num.min(pen, round(least * 0.25).to_f64()) * unit)
+}
+
 /// Font, justification and pose of `node`'s `(at)` and `(effects)`.
 priv fn text(mut b: B, node: u64, s: str, layer: i32, p: Pt, udeg: i64, extra: u32) {
     if s.is_empty() { return }
     let gw: i64 = 1_270_000
     let gh: i64 = 1_270_000
-    let thick: i64 = 0
+    let written: Option<u64> = .None
     let spacing: i64 = 1_000_000
     let flags = extra
     if find(b, node, "effects") is .Some(e) {
+        written = find(b, e, "font")
         if find(b, e, "font") is .Some(o) {
             if find(b, o, "size") is .Some(_) {
                 gh = child_num(b, o, "size", 1)
                 gw = child_num(b, o, "size", 2)
             }
-            thick = child_num(b, o, "thickness", 1)
             if find(b, o, "line_spacing") is .Some(_) { spacing = child_num(b, o, "line_spacing", 1) }
             if flag(b, o, "bold") { flags |= BOLD }
             if flag(b, o, "italic") { flags |= ITALIC }
@@ -815,7 +839,7 @@ priv fn text(mut b: B, node: u64, s: str, layer: i32, p: Pt, udeg: i64, extra: u
             }
         }
     }
-    if thick == 0 { thick = if flags & BOLD != 0 { gw / 5 } else { gw / 8 } }
+    let thick = pen_of(b, written, flags & BOLD != 0, gw, gh)
     let t = intern(mut b, s)
     prim(mut b, TEXT, layer, flags, p, Pt { x: gw, y: gh }, Pt { x: udeg, y: spacing }, thick, t.off.to_u64(), t.len.to_u64())
 }

@@ -115,6 +115,7 @@ fn blood_exporter(renderer: &Path) -> Result<PathBuf> {
         &env::current_exe()?,
         renderer,
     );
+    dirs.extend(kicad_blood_sys::runtime_dirs());
     if let Some(path) = env::var_os("PATH") {
         dirs.extend(env::split_paths(&path).filter(|p| p.is_absolute()));
     }
@@ -697,6 +698,65 @@ fn matches_source(path: &Path, text: &str) -> std::io::Result<bool> {
     Ok(file.read(&mut buf[..1])? == 0)
 }
 
+/// A scene kept from before `asked` whose board has no faces to put copper and silkscreen on. Exporters wrote those
+/// for a day, and the helper does not see that the exporter is another one.
+fn bare_from_before(scene: &Path, asked: std::time::SystemTime) -> bool {
+    use std::io::Read;
+    let kept = fs::metadata(scene).and_then(|m| m.modified()).is_ok_and(|t| t < asked);
+    let head = || -> std::io::Result<Vec<u8>> {
+        let mut file = fs::File::open(scene.with_file_name("board.glb"))?;
+        let mut start = [0; 20];
+        file.read_exact(&mut start)?;
+        let long = u32::from_le_bytes([start[12], start[13], start[14], start[15]]);
+        let mut json = Vec::new();
+        file.take(long.into()).read_to_end(&mut json)?;
+        Ok(json)
+    };
+    let name = b"\"board_top\"";
+    kept && head().is_ok_and(|json| !json.windows(name.len()).any(|w| w == name))
+}
+
+/// Writes a board with unsaved edits to `copy`, with its project beside it: the project holds the
+/// text variables. Both still name the folder of `source` where they say `${KIPRJMOD}`.
+fn stage_unsaved(source: &Path, text: &str, copy: &Path) -> Result<()> {
+    const HERE: &str = "${KIPRJMOD}";
+    let parent = model_directory(
+        source.parent().context("Missing project directory")?,
+        cfg!(windows),
+    )?;
+    // KiCad looks for a model with a plain relative path in the project's folder.
+    const MODEL: &str = "(model \"";
+    let folder = source.parent().unwrap_or(Path::new(""));
+    let mut board = String::with_capacity(text.len() + 4096);
+    let mut parts = text.split(MODEL);
+    board.push_str(parts.next().unwrap_or_default());
+    for part in parts {
+        board.push_str(MODEL);
+        let name = part.split('"').next().unwrap_or_default();
+        if !name.is_empty() && !name.contains(['$', '\\']) && Path::new(name).is_relative()
+            && folder.join(name).is_file()
+        {
+            board.push_str(&parent);
+            board.push('/');
+        }
+        board.push_str(part);
+    }
+    if board.contains(HERE) {
+        board = board.replace(HERE, &parent);
+    }
+    fs::write(copy, board)?;
+    match fs::read_to_string(source.with_extension("kicad_pro")) {
+        // JSON and board files escape a path in the same way.
+        Ok(project) => fs::write(
+            copy.with_extension("kicad_pro"),
+            project.replace(HERE, &parent),
+        )?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e).context("Reading the board's project"),
+    }
+    Ok(())
+}
+
 impl Scene {
     pub fn prepare(board: &Board3dSummary, bridge: SexcrandrBridge) -> Result<Self> {
         Self::prepare_with_progress(board, bridge, None, |_| {})
@@ -706,7 +766,7 @@ impl Scene {
         board: &Board3dSummary,
         bridge: SexcrandrBridge,
         previous: Option<Arc<PrivateScene>>,
-        progress: impl Fn(&'static str) + Send,
+        progress: impl Fn(&'static str) + Send + Sync,
     ) -> Result<Self> {
         if board.is_multiboard_assembly() {
             let bin = bridge.command()?.get_program().to_owned();
@@ -753,19 +813,12 @@ impl Scene {
         let pcb = if saved {
             source.clone()
         } else {
-            dir.path().join("board.kicad_pcb")
+            // The board's own name: `${FILENAME}` and `${PROJECTNAME}` may be printed on it.
+            dir.path().join(source.file_name().context("Missing board name")?)
         };
         // Never save the editor's working document to prepare an unsaved revision.
         if !saved {
-            let parent = model_directory(
-                source.parent().context("Missing project directory")?,
-                cfg!(windows),
-            )?;
-            if board.text.contains("${KIPRJMOD}") {
-                fs::write(&pcb, board.text.replace("${KIPRJMOD}", &parent))?;
-            } else {
-                fs::write(&pcb, board.text.as_bytes())?;
-            }
+            stage_unsaved(&source, &board.text, &pcb)?;
         }
         let cached = SCENES
             .lock()
@@ -780,9 +833,7 @@ impl Scene {
                 && entry.valid()
         });
         let reused = hit.is_some();
-        let info = if let Some(entry) = hit {
-            entry.info.clone()
-        } else {
+        let ask = |force: bool| -> Result<Value> {
             let mut cmd = prepare_command(
                 Path::new(&bin),
                 env::var_os("BACKPLANE_SEXCRANDR_PYTHON").map(PathBuf::from),
@@ -793,7 +844,8 @@ impl Scene {
                 .arg(&helper)
                 .arg("prepare")
                 .arg("--pcb")
-                .arg(&pcb);
+                .arg(&pcb)
+                .args(force.then_some("--force"));
             configure_exporter(&mut cmd, &exporter, Path::new(&bin));
             use std::{
                 io::{BufRead, BufReader},
@@ -806,6 +858,7 @@ impl Scene {
                 .context("Starting SexyRendr scene preparation")?;
             let stderr = child.stderr.take().unwrap();
             // Read both pipes concurrently. Ignore unrelated diagnostics on success.
+            let progress = &progress;
             let (out, detail) = std::thread::scope(|scope| {
                 let reader = scope.spawn(move || {
                     let mut detail = None;
@@ -827,7 +880,16 @@ impl Scene {
                 "{}",
                 detail.as_deref().unwrap_or("Scene preparation failed")
             );
-            serde_json::from_slice::<Value>(&out.stdout)?
+            Ok(serde_json::from_slice::<Value>(&out.stdout)?)
+        };
+        let asked = std::time::SystemTime::now();
+        let info = match hit {
+            Some(entry) => entry.info.clone(),
+            None => {
+                let info = ask(false)?;
+                let kept = info["scene_json"].as_str().map(Path::new);
+                if kept.is_some_and(|scene| bare_from_before(scene, asked)) { ask(true)? } else { info }
+            }
         };
         let manifest = PathBuf::from(
             info["scene_json"]
@@ -911,7 +973,7 @@ impl Scene {
         bridge: SexcrandrBridge,
         exporter: &Path,
         mesher: &Path,
-        progress: impl Fn(&'static str) + Send,
+        progress: impl Fn(&'static str) + Send + Sync,
     ) -> Result<Self> {
         let dir = Arc::new(tempfile::Builder::new().prefix("kicad-mb3d-").tempdir()?);
         let source = board
@@ -1538,6 +1600,55 @@ PY
         );
         assert!(!out.exists());
     }
+    #[test]
+    fn a_kept_scene_without_a_top_is_made_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let scene = dir.path().join("scene.json");
+        fs::write(&scene, "{}").unwrap();
+        let made = fs::metadata(&scene).unwrap().modified().unwrap();
+        let (before, after) = (made - std::time::Duration::from_secs(1), made + std::time::Duration::from_secs(1));
+        let glb = |json: &str| {
+            let mut data = b"glTF\x02\0\0\0\0\0\0\0".to_vec();
+            data.extend((json.len() as u32).to_le_bytes());
+            data.extend(b"JSON");
+            data.extend(json.as_bytes());
+            fs::write(dir.path().join("board.glb"), data).unwrap();
+        };
+        assert!(!bare_from_before(&scene, after)); // no board file to tell by
+        glb(r#"{"meshes":[{"name":"board_edge"}],"materials":[{"name":"board_top_mat"}]}"#);
+        assert!(bare_from_before(&scene, after));
+        assert!(!bare_from_before(&scene, before)); // just made: making it again gives the same
+        glb(r#"{"meshes":[{"name":"board_top"},{"name":"board_edge"}]}"#);
+        assert!(!bare_from_before(&scene, after));
+    }
+
+    #[test]
+    fn an_unsaved_board_is_staged_with_its_project() {
+        let (home, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let source = home.path().join("carrier.kicad_pcb");
+        let copy = out.path().join("carrier.kicad_pcb");
+        stage_unsaved(&source, "(kicad_pcb)", &copy).unwrap();
+        assert_eq!(fs::read_to_string(&copy).unwrap(), "(kicad_pcb)");
+        assert!(!copy.with_extension("kicad_pro").exists());
+        fs::write(
+            source.with_extension("kicad_pro"),
+            r#"{"text_variables": {"REV": "B", "HOME": "${KIPRJMOD}/x"}}"#,
+        )
+        .unwrap();
+        stage_unsaved(&source, r#"(kicad_pcb (model "${KIPRJMOD}/a.step"))"#, &copy).unwrap();
+        let dir = model_directory(home.path(), cfg!(windows)).unwrap();
+        assert!(fs::read_to_string(&copy).unwrap().contains(&format!("\"{dir}/a.step\"")));
+        fs::write(home.path().join("r.step"), "").unwrap();
+        let models = r#"(model "r.step") (model "gone.step") (model "${X}/r.step") (model "/r.step")"#;
+        stage_unsaved(&source, models, &copy).unwrap();
+        let want = models.replacen("r.step", &format!("{dir}/r.step"), 1);
+        assert_eq!(fs::read_to_string(&copy).unwrap(), want);
+        let project: Value =
+            serde_json::from_slice(&fs::read(copy.with_extension("kicad_pro")).unwrap()).unwrap();
+        assert_eq!(project["text_variables"]["REV"], "B");
+        assert!(!project["text_variables"]["HOME"].as_str().unwrap().contains("KIPRJMOD"));
+    }
+
     #[test]
     fn source_match_checks_length_and_late_edits() {
         let dir = tempfile::tempdir().unwrap();

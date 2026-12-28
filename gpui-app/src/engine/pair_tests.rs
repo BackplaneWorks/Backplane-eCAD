@@ -82,9 +82,13 @@ fn draw(name: &str, hidden: f64, backwards: bool, way_on: Way) {
         .iter()
         .filter_map(|n| partner(n).filter(|p| p.1 && names.contains(&p.0)).map(|p| [n.clone(), p.0]))
         .collect();
+    // Boards from before KiCad 10 list their nets, and the tracks have the number.
+    let codes: BTreeMap<String, String> = whole.all("net").map(|n| (n.arg(1), n.arg(0))).collect();
+    let filed = |net: &str| codes.get(net).cloned().unwrap_or_else(|| net.to_owned());
+    let taken: Vec<String> = pairs.iter().flatten().map(|n| filed(n)).collect();
     let mut gone = vec![];
     for n in ["segment", "arc", "via"].iter().flat_map(|k| whole.all(k)) {
-        if n.get("net").is_some_and(|w| pairs.iter().flatten().any(|p| *p == w.arg(0))) {
+        if n.get("net").is_some_and(|w| taken.contains(&w.arg(0))) {
             gone.push(doc.find(&n.get("uuid").unwrap().arg(0)).unwrap());
         }
     }
@@ -94,7 +98,7 @@ fn draw(name: &str, hidden: f64, backwards: bool, way_on: Way) {
     let (mut tried, mut done, mut clicks, mut refused, mut slow) = (0, 0, 0, 0, vec![]);
     let mut pushing = 0;
     for [p, n] in &pairs {
-        let (theirs, others) = (runs(&whole, p), runs(&whole, n));
+        let (theirs, others) = (runs(&whole, &filed(p)), runs(&whole, &filed(n)));
         for (layer, run) in &theirs {
             // The other half's run between the same two places.
             let close = |q: &[XY], a: XY, b: XY| far(q[0], a) < 2.5 && far(q[q.len() - 1], b) < 2.5;
@@ -167,9 +171,9 @@ fn draw(name: &str, hidden: f64, backwards: bool, way_on: Way) {
             if !good {
                 continue;
             }
-            let onto_vias = lead.end.is_some_and(|e| far(e[0], ends[0]) > 1e-3);
-            let vias = [0, 1].map(|i| if onto_vias { vec![lead.end.unwrap()[i]] } else { vec![] });
-            let halves = [0, 1].map(|i| Half { legs: vec![Leg { layer: layer.clone(), points: lead.traces[i].clone() }], vias: vias[i].clone(), spans: vec![] });
+            // Those that the lead was asked for: a pad's middle may be off the end of the old track.
+            let vias = [0, 1].map(|i| if vias { vec![lead.end.unwrap()[i]] } else { vec![] });
+            let halves = [0, 1].map(|i| Half { legs: vec![Leg { layer: layer.clone(), points: lead.traces[i].clone(), arcs: vec![], width: None }], vias: vias[i].clone(), spans: vec![] });
             doc.apply(&Edit::RoutePair { halves, width: z.width, via_size: z.via, via_drill: z.drill, keep_loops: false, shove: way_on == Way::Shove }).unwrap_or_else(|e| panic!("{p}: {e}"));
             done += 1;
             pushing += usize::from(!lead.pushed.is_empty());
@@ -183,6 +187,7 @@ fn draw(name: &str, hidden: f64, backwards: bool, way_on: Way) {
             std::fs::write(PathBuf::from(&out).join(format!("{name}.kicad_pcb")), text).unwrap();
         }
     }
+    assert!(tried > 0, "no pair of this board was tried");
     for _ in 0..done {
         doc.undo().unwrap();
     }
@@ -219,7 +224,7 @@ fn one_pair_is_drawn_through_these_places() {
             break;
         }
         if lead.end.is_some() {
-            let halves = [0, 1].map(|i| Half { legs: vec![Leg { layer: s.layer.clone(), points: lead.traces[i].clone() }], vias: vec![], spans: vec![] });
+            let halves = [0, 1].map(|i| Half { legs: vec![Leg { layer: s.layer.clone(), points: lead.traces[i].clone(), arcs: vec![], width: None }], vias: vec![], spans: vec![] });
             doc.apply(&Edit::RoutePair { halves, width: z.width, via_size: z.via, via_drill: z.drill, keep_loops: false, shove: way == Way::Shove }).unwrap();
             let out = PathBuf::from(std::env::var_os("KICAD_TEST_OUT").unwrap());
             std::fs::write(out.join("one.kicad_pcb"), doc.text().unwrap()).unwrap();
@@ -257,6 +262,12 @@ fn a_pair_goes_through_micro_vias() {
         doc.pair_lead(&s.nets, &PairLeg::new(s.layer.clone(), s.at), sizes(&s), to, to, true, way, 0.05, Some(span)).unwrap()
     };
     let apart = |lead: &PairLead| lead.end.map(|[a, b]| far(a, b)).unwrap();
+    // With through vias, a parallel pair on the back supplies the centre, even off the grid.
+    let back = track("D+", "B.Cu", [16., 10.2], [22., 10.2], 0.2, 3)
+        + &track("D-", "B.Cu", [16., 10.900001], [22., 10.900001], 0.2, 4);
+    let mut target = open("pair-target", &back);
+    let landed = ask(&mut target, &whole, Way::Free).end.unwrap();
+    assert!(far(middle(landed), [16., 10.550001]) < 1e-6, "{landed:?}");
     let mut doc = open("pair-plain", "");
     let lead = ask(&mut doc, &micro, Way::Walk);
     assert!(lead.clear);
@@ -268,6 +279,7 @@ fn a_pair_goes_through_micro_vias() {
         far(v, plus(w[0], d, k)) - 0.15
     }).fold(f64::MAX, f64::min);
     let ends = lead.end.unwrap();
+    assert!(far(middle(ends), to) < 1e-6);
     assert!((0..2).all(|i| hole(ends[i], &lead.traces[1 - i]) >= 0.25), "{}", hole(ends[0], &lead.traces[1]));
     assert!((apart(&ask(&mut doc, &whole, Way::Walk)) - 0.7).abs() < 1e-5);
     let [p, n] = lead.end.unwrap();
@@ -279,7 +291,7 @@ fn a_pair_goes_through_micro_vias() {
     let lead = ask(&mut doc, &micro, Way::Walk);
     assert!(lead.clear && lead.end == Some([p, n]) && lead.pushed.is_empty());
     let edit = |lead: &PairLead, span: Option<&Span>, shove| Edit::RoutePair {
-        halves: [0, 1].map(|i| Half { legs: vec![Leg { layer: "F.Cu".into(), points: lead.traces[i].clone() }], vias: vec![lead.end.unwrap()[i]], spans: span.map(|s| Some(s.clone())).into_iter().collect() }),
+        halves: [0, 1].map(|i| Half { legs: vec![Leg { layer: "F.Cu".into(), points: lead.traces[i].clone(), arcs: vec![], width: None }], vias: vec![lead.end.unwrap()[i]], spans: span.map(|s| Some(s.clone())).into_iter().collect() }),
         width: 0.2, via_size: 0.6, via_drill: 0.3, keep_loops: false, shove,
     };
     for shove in [false, true] {
@@ -370,7 +382,7 @@ fn a_pair_keeps_off_what_it_drew_before() {
     // The last leg goes right to left on `layer`, straight at the first via, whose place is `a`.
     let a: Two = [[20., 30.], [20., 30.7]];
     let b: Two = [[30., 30.], [30., 30.7]];
-    let mut ask = |vias: Vec<(Two, Span)>, traces: Vec<(String, Two<Vec<XY>>)>, layer: &str, to: XY, onto: Option<&Span>| {
+    let mut ask = |vias: Vec<(Two, Span)>, traces: Vec<(String, Two<Vec<XY>>, PairSizes)>, layer: &str, to: XY, onto: Option<&Span>| {
         let leg = PairLeg { before: Before { traces, vias }, ..PairLeg::new(layer.into(), b) };
         doc.pair_lead(&s.nets, &leg, z, to, to, true, Way::Walk, 0.05, onto).unwrap()
     };
@@ -390,12 +402,12 @@ fn a_pair_keeps_off_what_it_drew_before() {
     assert!(lead.clear && lead.traces == plain.traces);
     // Its own earlier traces, on this layer and on another.
     let across: Two<Vec<XY>> = [vec![[20., 25.], [20., 36.]], vec![[20.3, 25.], [20.3, 36.]]];
-    assert!(!ask(vec![(b, buried.clone())], vec![("In2.Cu".into(), across.clone())], "In2.Cu", past, None).clear);
-    assert!(ask(vec![(b, buried.clone())], vec![("F.Cu".into(), across.clone())], "In2.Cu", past, None).clear);
+    assert!(!ask(vec![(b, buried.clone())], vec![("In2.Cu".into(), across.clone(), z)], "In2.Cu", past, None).clear);
+    assert!(ask(vec![(b, buried.clone())], vec![("F.Cu".into(), across.clone(), z)], "In2.Cu", past, None).clear);
     // New vias come down on those of another layer only where they reach it.
     let onto = [20.1, 30.35];
-    let reach = |ask: &mut dyn FnMut(Vec<(Two, Span)>, Vec<(String, Two<Vec<XY>>)>, &str, XY, Option<&Span>) -> PairLead, span: &Span| {
-        let lead = ask(vec![(b, buried.clone())], vec![("F.Cu".into(), across.clone())], "In2.Cu", onto, Some(span));
+    let reach = |ask: &mut dyn FnMut(Vec<(Two, Span)>, Vec<(String, Two<Vec<XY>>, PairSizes)>, &str, XY, Option<&Span>) -> PairLead, span: &Span| {
+        let lead = ask(vec![(b, buried.clone())], vec![("F.Cu".into(), across.clone(), z)], "In2.Cu", onto, Some(span));
         let ends = lead.end.unwrap();
         (lead.clear, (0..2).map(|i| apart(&[ends[i], ends[i]], &across[1 - i])).fold(f64::MAX, f64::min))
     };
@@ -437,7 +449,7 @@ fn holes_of_a_pair_keep_apart_on_one_net() {
         };
         let first = start(&mut doc, &free).unwrap();
         let wall = [vec![[23., 20.], [23., 45.]], vec![[23.3, 20.], [23.3, 45.]]];
-        let blocked = Before { traces: vec![("B.Cu".into(), wall)], vias: vec![] };
+        let blocked = Before { traces: vec![("B.Cu".into(), wall, PairSizes { width: 0.2, gap: 0.1, via: 0.6, drill: 0.3 })], vias: vec![] };
         assert!(start(&mut doc, &blocked).is_none());
         assert_eq!(start(&mut doc, &free).unwrap().traces, first.traces);
     }
@@ -468,5 +480,150 @@ fn a_micro_via_keeps_off_a_drilled_hole() {
         let to = was.map(|p| [p[0] + 0.45, p[1]]);
         let traces = [0, 1].map(|i| vec![was[i], to[i]]);
         assert_eq!(doc.keeps_off(&ask, Some(to), &traces).unwrap(), good, "{end}");
+    }
+}
+
+/// Which places a pair takes up and ends on, against recordings of KiCad: `[layer, pointer, grid, snapped, places or null,
+/// end]`, the end being `[pointer, snapped, places or false]` or only the pointer where KiCad joined nothing.
+#[test]
+#[ignore = "takes a board and clicks recorded in KiCad"]
+fn pairs_join_what_kicads_do() {
+    let mut doc = Document::open(&PathBuf::from(std::env::var_os("KICAD_TEST_BOARD").unwrap())).unwrap();
+    let clicks = std::fs::read_to_string(std::env::var_os("KICAD_TEST_CLICKS").unwrap()).unwrap();
+    let clicks: Vec<Vec<serde_json::Value>> = serde_json::from_str(&clicks).unwrap();
+    let spot = |v: &serde_json::Value| -> XY { [v[0].as_f64().unwrap(), v[1].as_f64().unwrap()] };
+    let two = |v: &serde_json::Value| v.as_array().map(|v| [spot(&v[0]), spot(&v[1])]);
+    let same = |a: Option<Two>, b: Option<Two>| match (a, b) {
+        (Some(a), Some(b)) => (0..2).all(|i| far(a[i], b[i]) < 1.5e-6),
+        (a, b) => a.is_none() && b.is_none(),
+    };
+    let (mut starts, mut ends, mut tried) = (0, 0, 0);
+    for (i, c) in clicks.iter().enumerate() {
+        let ours = doc.pair_start_on(spot(&c[1]), Some(spot(&c[2])), c[0].as_str().unwrap(), 0.5);
+        let kicad = two(&c[4]);
+        let at = ours.as_ref().ok().map(|s| s.at);
+        if same(at, kicad) { starts += 1 } else { println!("note: {i} start {:?} {:?}: KiCad {kicad:?}, ours {at:?} {:?}", c[1], c[3], ours.as_ref().err()) }
+        let (Ok(s), Some(_), Some(end)) = (ours, kicad, c[5].as_array()) else { continue };
+        tried += 1;
+        let kicad = end.get(2).and_then(two);
+        let to = spot(end.get(1).unwrap_or(&end[0]));
+        let leg = PairLeg::new(s.layer.clone(), s.at);
+        let at = doc.pair_lead(&s.nets, &leg, sizes(&s), to, spot(&end[0]), true, Way::Free, 0.5, None).unwrap().end;
+        if same(at, kicad) { ends += 1 } else { println!("note: {i} end {} {end:?}: KiCad {kicad:?}, ours {at:?}", s.layer) }
+    }
+    println!("fill: pairs: {starts} of {} starts and {ends} of {tried} ends as in KiCad", clicks.len());
+}
+
+/// Where the two vias at the end of a pair go, against recordings of KiCad: `[number, layer, start, its grid, end, its grid or
+/// snapped place, places found or null, middle of the vias, vias, optional saved-pair flag]`.
+#[test]
+#[ignore = "takes a board and clicks recorded in KiCad"]
+fn vias_of_pairs_go_where_kicads_do() {
+    let mut doc = Document::open(&PathBuf::from(std::env::var_os("KICAD_TEST_BOARD").unwrap())).unwrap();
+    let clicks = std::fs::read_to_string(std::env::var_os("KICAD_TEST_CLICKS").unwrap()).unwrap();
+    let clicks: Vec<Vec<serde_json::Value>> = serde_json::from_str(&clicks).unwrap();
+    let spot = |v: &serde_json::Value| -> XY { [v[0].as_f64().unwrap(), v[1].as_f64().unwrap()] };
+    for (name, way) in [("free", Way::Free), ("shove", Way::Shove)] {
+        let (mut same, mut tried, mut snapped, mut on) = (0, 0, 0, 0);
+        let mut reference_fits = 0;
+        let mut outcomes = 0;
+        let (mut spacing, mut both, mut clear, mut clear_both) = (0, 0, 0, 0);
+        for c in &clicks {
+            let Some(vias) = c[8].as_array().map(|v| [spot(&v[0]), spot(&v[1])]) else { continue };
+            let s = doc.pair_start_on(spot(&c[2]), Some(spot(&c[3])), c[1].as_str().unwrap(), 0.5)
+                .unwrap_or_else(|e| panic!("recorded via pair {} failed to start: {e}", c[0]));
+            let z = sizes(&s);
+            let span = Span { ends: ["F.Cu", "B.Cu"].map(String::from), micro: false, size: z.via, drill: z.drill, stack: None };
+            let leg = PairLeg::new(s.layer.clone(), s.at);
+            // A recorded preview need not have been accepted. Check how many
+            // reference pairs would fit on the unchanged board, before shoving.
+            let fits = [0, 1].into_iter().any(|i| {
+                s.nets.iter().enumerate().all(|(k, net)| doc.via_fits(net, vias[k ^ i], [z.width, z.via, z.drill], Some(&span)).unwrap())
+            });
+            reference_fits += usize::from(fits);
+            let lead = doc.pair_lead(&s.nets, &leg, z, spot(&c[5]), spot(&c[4]), true, way, 0.5, Some(&span)).unwrap();
+            if way == Way::Shove && c.len() > 9 {
+                let saved = c[9].as_bool().expect("expected a saved-pair flag");
+                assert_eq!(lead.clear && lead.end.is_some(), saved, "Shove placement at click {}", c[0]);
+                outcomes += 1;
+            }
+            let ours = lead.end.map(middle);
+            let theirs = middle(vias);
+            let right = ours.is_some_and(|o| far(o, theirs) < 2.5e-6);
+            // The recording has positions but no net labels. Compare both assignments.
+            let matched = lead.end.is_some_and(|[a, b]| {
+                spacing += usize::from((far(a, b) - far(vias[0], vias[1])).abs() < 2.5e-6);
+                [0, 1].into_iter().any(|i| far(a, vias[i]) < 2.5e-6 && far(b, vias[1 - i]) < 2.5e-6)
+            });
+            both += usize::from(matched);
+            clear += usize::from(lead.clear);
+            clear_both += usize::from(lead.clear && matched);
+            tried += 1;
+            same += usize::from(right);
+            if !c[6].is_null() {
+                snapped += 1;
+                on += usize::from(right);
+            }
+            if !matched {
+                println!("note: {name} {}: KiCad {vias:?}, ours {:?}, clear {}", c[0], lead.end, lead.clear);
+            }
+        }
+        assert!(tried > 0);
+        if outcomes > 0 {
+            assert_eq!(outcomes, tried, "partial saved-pair annotations");
+            println!("fill: {outcomes} Shove decisions agree with the saved boards");
+        }
+        println!("fill: {name}: spacing {spacing}, both {both}, clear {clear}, clear and both {clear_both}, reference vias fit before shove {reference_fits}");
+        println!("fill: vias: the middle of {same} of {tried} as in KiCad, {on} of {snapped} where it found a pair");
+    }
+}
+
+#[test]
+fn virtual_head_walks_by_the_strongest_force_but_returns_one_step() {
+    let mut visits = vec![];
+    let result = pushed_head([1., 2.], |p| {
+        visits.push(p);
+        match visits.len() {
+            1 => Some((3, [0.1, 0.])),
+            2 => Some((5, [0., 0.2])),
+            3 => Some((7, [-0.2, 0.])),
+            _ => Some((3, [0.5, 0.])),
+        }
+    });
+    assert_eq!(visits.into_iter().map(snapped).collect::<Vec<_>>(), [[1., 2.], [1.1, 2.], [1.1, 2.2], [1.1, 2.4]]);
+    assert_eq!(result, [1., 2.2]);
+}
+
+#[test]
+fn virtual_head_uses_the_nearest_pad_edge_or_rounded_corner() {
+    // A pair of 0.5 mm vias with 0.15 mm gap and 0.15 mm clearance.
+    let reach = 0.575 + 0.15;
+    let push = |at| pad_force(at, [1., 2.], 0.25, reach).map(snapped);
+    assert_eq!(push([1.3, 0.]), None);
+    assert_eq!(push([-1., 0.]), Some([-0.225, 0.]));
+    assert_eq!(push([0., 0.7]), Some([0., 1.025]));
+    assert_eq!(push([0.55, 1.15]), Some([0.285, 0.38]));
+}
+
+#[test]
+#[ignore = "requires the real Blood library"]
+fn shove_moves_both_vias_away_from_a_back_pad() {
+    let mut doc = Doc::drawn_from(br#"(kicad_pcb (version 20260206) (generator "pcbnew")
+        (layers (0 "F.Cu" signal) (4 "In1.Cu" signal) (2 "B.Cu" signal))
+        (footprint "Test" (layer "B.Cu") (at 10 10) (uuid "40000000-0000-4000-8000-000000000001")
+            (pad "1" smd roundrect (at 0 0 90) (size 1 0.5) (layers "B.Cu") (roundrect_rratio 0.2)
+                (net "GND") (uuid "40000000-0000-4000-8000-000000000002"))))"#).unwrap();
+    doc.refresh().unwrap();
+    let nets = ["D+", "D-"].map(String::from);
+    let sizes = PairSizes { width: 0.15, gap: 0.15, via: 0.5, drill: 0.3 };
+    for (last, push) in [("B.Cu", true), ("In1.Cu", false)] {
+        let span = Span { ends: ["F.Cu", last].map(String::from), micro: false, size: 0.5, drill: 0.3, stack: None };
+        let ask = Ask { nets: &nets, layer: "F.Cu", sizes, span: Some(&span), before: &Before::default(), holes: [0.; 2] };
+        let at = [9.5, 10.];
+        let expected = if push { [10. - 0.25 - 0.575 - doc.rules.clearance(), 10.] } else { at };
+        assert_eq!(doc.via_head(&ask, &span, at).unwrap(), snapped(expected));
+        let same = ["GND", "D-"].map(String::from);
+        let own = Ask { nets: &same, ..ask };
+        assert_eq!(doc.via_head(&own, &span, at).unwrap(), at);
     }
 }

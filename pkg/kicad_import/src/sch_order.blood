@@ -19,13 +19,16 @@ fn SchMeasure.leaf(mut m: SchMeasure, t: kicad_sexpr.Tree, look: kicad_sexpr.Tre
             (11, e.grown(pen))
         }
         "junction" => (7, m.item(t)),
+        "no_connect" => (8, m.item(t).grown(pen)),
+        "bus_entry" => (9, m.item(t).grown(pen)),
         "text" => (3, m.item(t).grown(letters_of(t).pen())),
         "label" => (15, m.label(t, true).grown(letters_of(t).pen())),
         "global_label" => (16, m.label(t, true).grown(letters_of(t).pen())),
         "hierarchical_label" => (17, m.label(t, true).grown(letters_of(t).pen())),
         "sheet" => (23, m.item(t).grown(pen)),
         "symbol" => (20, m.item(t, look, key)),
-        _ => (1, m.item(t).grown(pen)),
+        // A drawn shape has the width it was given, also none, or less than none where only its area shows.
+        _ => (1, m.item(t).grown(if t.find("stroke") is .Some(s) { sch_units(s.value("width", 0)) } else { 0 })),
     }
 }
 
@@ -57,4 +60,13 @@ fn SchMeasure.arrange(mut m: SchMeasure, mut s: SchSheet, looks: Map<str, kicad_
     for i in o.items() { if place.lookup(i) is .Some(k) { s.library_order.push(k) } }
     let had = s.items.clone()
     for k in 0..slots.len() { s.items[slots[k]] = had[first[k]].clone() }
+}
+
+test "sch order: each kind of item has KiCad's number and room" {
+    let m = SchMeasure.new()
+    let none: kicad_sexpr.Tree = .List([])
+    let (kind, e) = m.leaf(tree_of("(bus_entry (at 10 10) (size 2.54 2.54) (stroke (width 0) (type default)))"), none, "")
+    assert kind == 9 && e.x0 == 100000 - 2287 && e.x1 == 125400 + 2287
+    let (kind, e) = m.leaf(tree_of("(no_connect (at 10 10))"), none, "")
+    assert kind == 8 && e.x1 - e.x0 == 1524 + 12192 + 2 * 1524
 }

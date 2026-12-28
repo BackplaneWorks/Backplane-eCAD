@@ -1,0 +1,123 @@
+/// `only_this_sheet` of `SaveDocument`: a save that leaves every other unsaved sheet of the design as it is.
+namespace kicad_ipc
+
+priv fn one_sheet(n: str, name: str, file: str) -> str {
+    let id = "${n}${n}${n}${n}${n}${n}${n}${n}-0000-4000-8000-000000000000"
+    "(sheet (at 30 40) (size 20 15) (uuid \"$id\") (property \"Sheetname\" \"$name\" (at 30 39 0)) (property \"Sheetfile\" \"$file\" (at 30 56 0)))"
+}
+
+priv fn one_file(n: str, body: str) -> str {
+    "(kicad_sch (version 20250114) (generator \"eeschema\") (uuid \"${n}0000000-0000-4000-8000-000000000001\") (paper \"A4\") (lib_symbols) $body)\n"
+}
+
+/// The root uses mid.kicad_sch twice, and that uses leaf.kicad_sch twice. All three are open and changed.
+priv fn one_server() -> Server needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Failed, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/o/parts")?
+    let root = one_file("a", "${one_sheet("1", "M1", "parts/mid.kicad_sch")} ${one_sheet("2", "M2", "parts/mid.kicad_sch")}")
+    let mid = one_file("b", "${one_sheet("3", "L1", "leaf.kicad_sch")} ${one_sheet("4", "L2", "leaf.kicad_sch")}")
+    std.sys.write_text("/o/root.kicad_sch", root)?
+    std.sys.write_text("/o/parts/mid.kicad_sch", mid)?
+    std.sys.write_text("/o/parts/leaf.kicad_sch", one_file("c", ""))?
+    let s = server("")
+    for path in ["/o/root.kicad_sch", "/o/parts/mid.kicad_sch", "/o/parts/leaf.kicad_sch"] {
+        let d = open_doc(DOC_SCH, path)?
+        let id = "dddddddd-0000-4000-8000-000000000000"
+        let e = kicad_doc.raw(id, "(text \"changed\" (at 10 10 0) (uuid \"$id\"))")
+        if commit(mut d, "agent", "CreateItems", [e], 0, 0).status != "OK" { fail Failed { why: "no edit on $path" } }
+        s.docs.push(move d)
+    }
+    s
+}
+
+priv fn one_save(mut s: Server, spec: std.bytes.Bytes, alone: bool) -> u64 needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let body = std.bytes.Bytes.new()
+    put_message(mut body, 1, spec)
+    if alone { put_uint(mut body, 100, 1) }
+    let req = request("agent", "kiapi.common.commands.SaveDocument", body)
+    uint(part(handle(mut s, req.view_of(), 1, 1).bytes.view_of(), 2), 1)
+}
+
+/// Which of root, mid and leaf are unsaved, and which files have the change.
+priv fn one_state(s: Server) -> str needs { std.sys.Fs } {
+    let out = ""
+    for d in s.docs {
+        let written = (std.sys.Fs.read_text(d.path) ?? "").contains("changed")
+        let word = if modified(d) && !written { "unsaved" } else if !modified(d) && written { "saved" } else { "wrong" }
+        out = "$out${stem(d.file)} $word, "
+    }
+    out
+}
+
+test "a save of one sheet leaves the unsaved sheets below and above it" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty, std.tasks.Tasks.Deterministic } {
+        let s = one_server()?
+        assert one_state(s) == "root unsaved, mid unsaved, leaf unsaved, "
+        let leaf = std.sys.Fs.read_text("/o/parts/leaf.kicad_sch")?
+        assert one_save(mut s, sw_test_doc_spec("/o/parts/mid.kicad_sch"), true) == OK
+        assert one_state(s) == "root unsaved, mid saved, leaf unsaved, "
+        assert std.sys.Fs.read_text("/o/parts/leaf.kicad_sch")? == leaf
+        // Again: nothing left to write, and still only this sheet.
+        assert one_save(mut s, sw_test_doc_spec("/o/parts/mid.kicad_sch"), true) == OK
+        assert one_state(s) == "root unsaved, mid saved, leaf unsaved, "
+        assert one_save(mut s, sw_test_doc_spec("/o/parts/leaf.kicad_sch"), true) == OK
+        assert one_state(s) == "root unsaved, mid saved, leaf saved, "
+    }
+}
+
+test "a save of the root sheet alone, by name or by project" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty, std.tasks.Tasks.Deterministic } {
+        let s = one_server()?
+        assert one_save(mut s, sw_test_doc_spec("/o/root.kicad_sch"), true) == OK
+        assert one_state(s) == "root saved, mid unsaved, leaf unsaved, "
+        let t = one_server()?
+        assert one_save(mut t, specifier(t.docs[0], 1), true) == OK
+        assert one_state(t) == "root saved, mid unsaved, leaf unsaved, "
+    }
+}
+
+test "a save of one sheet that isn't open, or changed on disk, writes nothing" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty, std.tasks.Tasks.Deterministic } {
+        let s = one_server()?
+        assert one_save(mut s, sw_test_doc_spec("/o/parts/other.kicad_sch"), true) != OK
+        assert one_state(s) == "root unsaved, mid unsaved, leaf unsaved, "
+        // The changed file is the leaf's: it stops a save of the leaf, not one of the sheet above.
+        s.docs[2].stamp = (0, 0)
+        assert one_save(mut s, sw_test_doc_spec("/o/parts/leaf.kicad_sch"), true) == BUSY
+        assert one_save(mut s, sw_test_doc_spec("/o/parts/mid.kicad_sch"), true) == OK
+        assert one_state(s) == "root unsaved, mid saved, leaf unsaved, "
+    }
+}
+
+test "a save without only_this_sheet still writes the sheets below" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty, std.tasks.Tasks.Deterministic } {
+        let s = one_server()?
+        assert one_save(mut s, sw_test_doc_spec("/o/parts/mid.kicad_sch"), false) == OK
+        assert one_state(s) == "root unsaved, mid saved, leaf saved, "
+        let t = one_server()?
+        assert one_save(mut t, sw_test_doc_spec("/o/root.kicad_sch"), false) == OK
+        assert one_state(t) == "root saved, mid saved, leaf saved, "
+    }
+}
+
+test "a save of one sheet doesn't guess between two of one name, or without a name" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty, std.tasks.Tasks.Deterministic } {
+        let s = one_server()?
+        std.sys.Fs.make_dir_all("/o/more")?
+        std.sys.write_text("/o/more/mid.kicad_sch", one_file("e", ""))?
+        let d = open_doc(DOC_SCH, "/o/more/mid.kicad_sch")?
+        let id = "eeeeeeee-0000-4000-8000-000000000000"
+        let e = kicad_doc.raw(id, "(text \"changed\" (at 10 10 0) (uuid \"$id\"))")
+        assert commit(mut d, "agent", "CreateItems", [e], 0, 0).status == "OK"
+        s.docs.push(move d)
+        assert one_save(mut s, sw_test_doc_spec("mid.kicad_sch"), true) == BAD
+        assert one_save(mut s, sw_test_doc_spec(""), true) == BAD
+        let bare = std.bytes.Bytes.new()
+        put_uint(mut bare, 1, DOC_SCH)
+        assert one_save(mut s, bare, true) == BAD
+        assert one_state(s) == "root unsaved, mid unsaved, leaf unsaved, mid unsaved, "
+        // A name only one sheet has is enough, and the full path always is.
+        assert one_save(mut s, sw_test_doc_spec("leaf.kicad_sch"), true) == OK
+        assert one_save(mut s, sw_test_doc_spec("/o/more/mid.kicad_sch"), true) == OK
+        assert one_state(s) == "root unsaved, mid unsaved, leaf saved, mid saved, "
+    }
+}

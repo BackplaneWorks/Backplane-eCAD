@@ -8,10 +8,11 @@ priv const NO_NODE: u64 = 18446744073709551615
 // polygons, though dashed lines are shorter for it.
 struct Drawn { form: str, width: i64, solid: bool, a: P, m: P, b: P, radius: i64, pts: Vec<P>, pieces: Vec<Seg>, dashed: bool }
 
-fn BoardPlot.read_drawn(b: BoardPlot, i: u64, on: Mask, part: u64, in_pad: bool, solid_line: bool = false) -> Drawn fails { Unsupported } {
+fn BoardPlot.read_drawn(b: BoardPlot, i: u64, on: Mask, part: u64, in_pad: bool, solid_line: bool = false, pad_scale: f64 = 1.0) -> Drawn fails { Unsupported } {
     let kind = b.d.name(i).to_owned()
     let form = if kind.starts_with("gr_") || kind.starts_with("fp_") { kind[3..kind.len()].clone() } else { kind.clone() }
     if form != "line" && form != "arc" && form != "circle" && form != "rect" && form != "poly" && form != "curve" && !is_oval_form(form) { fail Unsupported { what: kind } }
+    let sc = if part != NO_NODE { b.parts[part].scale } else { pad_scale }
     let stroke = b.d.kid(i, "stroke")
     let width = if stroke == NO_NODE { b.d.length(i, "width") } else { b.d.length(stroke, "width") }
     let style = b.d.string(stroke, "type")
@@ -21,11 +22,11 @@ fn BoardPlot.read_drawn(b: BoardPlot, i: u64, on: Mask, part: u64, in_pad: bool,
         let v = b.d.word(fill, 0)
         if b.d.kid(fill, "type") != NO_NODE { v = b.d.string(fill, "type") }
         solid = v == "yes" || v == "solid"
-        // KiCad's outlines take a hatched shape for a solid one. Only a DXF asks for whole lines.
-        if v.contains("hatch") && solid_line { solid = true } else if v.contains("hatch") && in_pad { fail Unsupported { what: "hatched shape" } }
+        // KiCad's outlines take a hatched shape for a solid one, and so does a pad. Only a DXF asks for whole lines.
+        if v.contains("hatch") && (solid_line || in_pad) { solid = true }
     }
-    if width <= 0 && !solid && !in_pad && b.hatch_kind(i) is .None { width = 100000 }
-    let s = Drawn { form: form.clone(), width: high(0, width), solid, a: b.d.spot(i, "start"), m: P { x: 0, y: 0 }, b: b.d.spot(i, "end"), radius: 0, pts: [], pieces: [], dashed: !in_pad && !solid_line && is_dashed(style) }
+    if width <= 0 && !solid && (in_pad || b.hatch_kind(i) is .None) { width = 100000 }
+    let s = Drawn { form: form.clone(), width: scaled(high(0, width), sc), solid, a: b.d.spot(i, "start"), m: P { x: 0, y: 0 }, b: b.d.spot(i, "end"), radius: 0, pts: [], pieces: [], dashed: !in_pad && !solid_line && is_dashed(style) }
     if s.dashed {
         let (first, last) = b.endings(i, s.form)?
         s.pieces = b.dashes(i, s.form, part, style, (first.depth(s.width), last.depth(s.width)))?
@@ -33,6 +34,11 @@ fn BoardPlot.read_drawn(b: BoardPlot, i: u64, on: Mask, part: u64, in_pad: bool,
     }
     if is_oval_form(s.form) {
         let o = b.oval_of(i, part)
+        if part == NO_NODE && sc != 1.0 {
+            o.center = scaled_pt(o.center, sc)
+            o.major = scaled(o.major, sc)
+            o.minor = scaled(o.minor, sc)
+        }
         if s.solid && !o.open {
             s.form = "poly"
             s.pts = o.points(b.error)
@@ -44,14 +50,17 @@ fn BoardPlot.read_drawn(b: BoardPlot, i: u64, on: Mask, part: u64, in_pad: bool,
     }
     if s.form == "curve" {
         if b.curve_of(i, part) is .Some(q) {
-            let pts = curve_points(q.0, q.1, q.2, q.3, b.error)
+            let (p0, p1, p2, p3) = if part == NO_NODE && sc != 1.0 {
+                (scaled_pt(q.0, sc), scaled_pt(q.1, sc), scaled_pt(q.2, sc), scaled_pt(q.3, sc))
+            } else { q }
+            let pts = curve_points(p0, p1, p2, p3, b.error)
             for k in 1..pts.len() { s.pieces.push(Seg { a: P { x: near(pts[k - 1].x), y: near(pts[k - 1].y) }, b: P { x: near(pts[k].x), y: near(pts[k].y) } }) }
         }
         return s
     }
     if s.form == "circle" { s.a = b.d.spot(i, "center") }
     if s.form == "rect" {
-        s.radius = b.d.length(i, "radius")
+        s.radius = scaled(b.d.length(i, "radius"), sc)
         let q = if part == NO_NODE { 0.0 } else { turn(b.parts[part].angle) }
         if q != 0.0 && q != 90.0 && q != 180.0 && q != 270.0 {
             if s.radius > 0 {
@@ -65,14 +74,19 @@ fn BoardPlot.read_drawn(b: BoardPlot, i: u64, on: Mask, part: u64, in_pad: bool,
             s.pts = [s.a, P { x: s.b.x, y: s.a.y }, s.b, P { x: s.a.x, y: s.b.y }]
         }
     }
-    s.a = b.placed(part, s.a)
-    s.b = b.placed(part, s.b)
-    if form == "poly" { s.pts = b.outline_of(i, part) } else { for k in 0..s.pts.len() { s.pts[k] = b.placed(part, s.pts[k]) } }
+    s.a = if part == NO_NODE { scaled_pt(s.a, sc) } else { b.placed(part, s.a) }
+    s.b = if part == NO_NODE { scaled_pt(s.b, sc) } else { b.placed(part, s.b) }
+    if form == "poly" {
+        s.pts = b.outline_of(i, part)
+        if part == NO_NODE && sc != 1.0 { for k in 0..s.pts.len() { s.pts[k] = scaled_pt(s.pts[k], sc) } }
+    } else {
+        for k in 0..s.pts.len() { s.pts[k] = if part == NO_NODE { scaled_pt(s.pts[k], sc) } else { b.placed(part, s.pts[k]) } }
+    }
     if s.form == "arc" {
         let (a, m, e, _) = b.arc_of(i, part)
-        s.a = a
-        s.m = m
-        s.b = e
+        s.a = if part == NO_NODE { scaled_pt(a, sc) } else { a }
+        s.m = if part == NO_NODE { scaled_pt(m, sc) } else { m }
+        s.b = if part == NO_NODE { scaled_pt(e, sc) } else { e }
     }
     move s
 }
@@ -328,6 +342,7 @@ fn PolySet.unfractured(s: PolySet) -> PolySet {
 
 /// A pad KiCad draws by way of a custom one: `shape` grown by `more`, then joined with the
 /// anchor if that has a size.
+// In a scaled footprint KiCad scales such a pad once more, so a mask opening gets 4 times too large at scale 4. We do not.
 fn BoardPlot.dummy_pad(b: BoardPlot, f: Land, shape: PolySet, more: i64, size: P) -> PolySet {
     let one = shape.unfractured().grown(more, .Round, b.error).fractured()
     let out = PolySet.new()
@@ -359,7 +374,7 @@ fn BoardPlot.custom_polys(b: BoardPlot, f: Land, size: P, within: bool, over: bo
         let now = j
         j = b.d.n[j].after
         if !b.d.n[now].list || b.d.name(now) == "gr_bbox" || b.d.name(now) == "gr_vector" { continue }
-        let one = b.read_drawn(now, no_layers(), NO_NODE, true)?
+        let one = b.read_drawn(now, no_layers(), NO_NODE, true, false, f.scale)?
         if over { one.flip() }
         more.drawn(one, 0, b.error, within)?
     }
@@ -370,20 +385,32 @@ fn BoardPlot.custom_polys(b: BoardPlot, f: Land, size: P, within: bool, over: bo
 
 fn BoardPlot.pad_polys(b: BoardPlot, k: u64, x: u64, layer: u64, more: i64, mut out: PolySet) fails { Unsupported } {
     let pad = b.parts[k].pads[x]
-    let i = pad.node
-    let f = b.face(i, layer)
-    let size = f.size
     let by = more
     if (layer == F_MASK || layer == B_MASK) && pad.on.copper() {
-        if b.margin_rules { fail Unsupported { what: "margin rule" } }
-        let m = b.d.given(i, "solder_mask_margin") ?? b.d.given(b.parts[k].node, "solder_mask_margin") ?? b.mask_margin
+        let size = b.face(pad.node, layer).size
+        let m = b.pad_mask_margin(pad.node, b.parts[k].node, layer)
         by += high(m, -(low(size.x, size.y) / 2))
     }
+    b.pad_grown(k, x, layer, P { x: by, y: by }, mut out)?
+}
+
+// A pad with its width and height grown each by its own margin. One that shrinks, or grows unevenly,
+// is a pad of that size: its corners keep their share of the shorter side.
+fn BoardPlot.pad_grown(b: BoardPlot, k: u64, x: u64, layer: u64, more: P, mut out: PolySet, within: bool = false) fails { Unsupported } {
+    let i = b.parts[k].pads[x].node
+    let f = b.face(i, layer)
+    let size = f.size
+    let by = more.x
     let form = f.form.clone()
-    if by < 0 && form != "custom" {
-        size = P { x: size.x + 2 * by, y: size.y + 2 * by }
+    let small = low(f.raw_size.x, f.raw_size.y)
+    let resized = (more.x < 0 || more.x != more.y) && form != "custom"
+    if resized {
+        size = P { x: size.x + 2 * more.x, y: size.y + 2 * more.y }
         by = 0
         if size.x <= 0 || size.y <= 0 { return }
+        let (full, kept) = resized_pad(size, f.scale)
+        size = full
+        small = low(kept.x, kept.y)
     }
     let angle = b.d.real(b.d.kid(i, "at"), 2)
     let at = plus(b.parts[k].world(b.d.spot(i, "at")), spin_about(f.offset, P { x: 0, y: 0 }, angle))
@@ -393,17 +420,17 @@ fn BoardPlot.pad_polys(b: BoardPlot, k: u64, x: u64, layer: u64, more: i64, mut 
         let half = low(hx, hy)
         let arm = spin_about(P { x: hx - half, y: hy - half }, P { x: 0, y: 0 }, angle)
         out.oval(minus(at, arm), plus(at, arm), (half + by) * 2, b.error, 16)
-    } else if form == "rect" { out.slab(at, size, angle, 0, 0, by, b.error) } else if form == "trapezoid" {
+    } else if form == "rect" { out.slab(at, size, angle, 0, 0, by, b.error, within) } else if form == "trapezoid" {
         let t = f.delta
         // The file has them the other way round.
-        out.slab(at, size, angle, t.x / 2, t.y / 2, by, b.error)
+        out.slab(at, size, angle, t.x / 2, t.y / 2, by, b.error, within)
     } else if form == "roundrect" {
-        let radius = near(low(size.x, size.y).to_f64() * f.ratio)
+        let radius = near(small.to_f64() * f.ratio)
         let ratio = f.chamfer
         let cut: [bool; 4] = [false, false, false, false]
         // Named corners are square when nothing is cut off them.
         if f.chamfered { cut = f.cut }
-        out.soft(at, size, angle, radius, ratio, cut, by, b.error)
+        out.soft(at, size, angle, radius, ratio, cut, by, b.error, false, within)
     } else if form == "custom" {
         let one = b.custom_polys(f, size, false)?
         one.place(angle, at)
@@ -445,16 +472,16 @@ fn BoardPlot.collect(mut b: BoardPlot, layer: u64, more: i64, mark: bool, mut ou
     for t in b.vias { if t.on.has(layer) { ways.push(t) } }
     ways.sort_by(|p, q| p.node.cmp(q.node))
     for t in ways {
-        if b.margin_rules { fail Unsupported { what: "margin rule" } }
         let a = b.d.spot(t.node, "start")
         let e = b.d.spot(t.node, "end")
         if b.d.name(t.node) == "via" {
             let half = b.via_width(t.node, layer) / 2
-            out.circle(b.d.spot(t.node, "at"), half + high(b.mask_margin, -half) + more, b.error, 0)
+            out.circle(b.d.spot(t.node, "at"), half + high(b.via_mask_margin(t.node), -half) + more, b.error, 0)
             continue
         }
         let width = b.d.length(t.node, "width")
-        width += 2 * (high(b.d.given(t.node, "solder_mask_margin") ?? b.mask_margin, -(width / 2)) + more)
+        let home = if t.on.has(F_CU) { F_CU } else { B_CU }
+        width += 2 * (high(b.item_mask_margin(t.node, home), -(width / 2)) + more)
         if b.d.name(t.node) == "arc" { out.arc(a, b.d.spot(t.node, "mid"), e, width, b.error, false) } else { out.oval(a, e, width, b.error, 0) }
     }
     for x in 0..b.drawings.len() {

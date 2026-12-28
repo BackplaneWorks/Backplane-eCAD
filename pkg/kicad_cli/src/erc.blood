@@ -90,7 +90,7 @@ priv fn check(path: str, name: str, defines: [(str,str)], unit: str = "mm") -> e
 pub fn check_design(
     path: str, name: str, texts: Map<str, str>, home: eeschema.erc.LibraryHome, defines: [(str, str)], unit: str, mut told: Vec<str>,
 ) -> eeschema.erc.ErcRun needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { eeschema.erc.BadSheet } {
-    let project = if path.ends_with(".kicad_sch") { "${path[0..path.len()-10]}.kicad_pro" } else { "$path.kicad_pro" }
+    let project = "${eeschema.erc.sheet_stem(path)}.kicad_pro"
     let file = texts.lookup(project)
     if file.is_none() { file = (try std.sys.Fs.read_text(project)).ok() }
     let settings = eeschema.erc.Settings.new()
@@ -195,8 +195,10 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     // Only jobsets ask for none.
     if !errors && !warnings && !exclusions && !args.any({ a => a == "--severity-none" }) { errors = true; warnings = true }
     let source = kicad_cli.paths.leaf(path)
-    let stem = if source.ends_with(".kicad_sch") { source[0..source.len()-10].clone() } else { source.clone() }
-    if dest.is_empty() { dest = if fmt == "json" { "$stem-erc.json" } else { "$stem-erc.rpt" } }
+    let stem = eeschema.erc.sheet_stem(source)
+    let default_leaf = if fmt == "json" { "$stem-erc.json" } else { "$stem-erc.rpt" }
+    if dest.is_empty() { dest = default_leaf }
+    else if (try std.sys.Fs.stat(dest)) is .Ok(st) && st.kind == std.sys.FileKind.Dir { dest = kicad_cli.paths.join(dest, default_leaf) }
     // The project's own library tables are beside the schematic, also when only a file name is given.
     let from = if kicad_cli.paths.parent(path).is_empty() { "./$path" } else { path.clone() }
     let why = kicad_cli.plot.why_no_schematic(path, "Failed to load schematic")
@@ -234,9 +236,10 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     }
     let dir = kicad_cli.paths.parent(dest)
     if !dir.is_empty() { std.sys.Fs.make_dir_all(dir) catch { _ => { std.sys.Stdio.eprintln("Failed to create $dir"); return 4 } } }
-    kicad_cli.paths.put_bytes(dest, std.bytes.of_str(text)) catch { _ => { std.sys.Stdio.eprintln("Failed to write $dest"); return 4 } }
     let count = violation_count(report.rows)
-    std.sys.Stdio.write_out("Found $count violations\nSaved ERC Report to $dest\n") catch { _ => return 4 }
+    std.sys.Stdio.write_out("Found $count violations\n") catch { _ => return 4 }
+    kicad_cli.paths.put_bytes(dest, std.bytes.of_str(text)) catch { _ => { std.sys.Stdio.eprintln("Unable to save ERC report to $dest"); return 4 } }
+    std.sys.Stdio.write_out("Saved ERC Report to $dest\n") catch { _ => return 4 }
     if exit_code && count != 0 { 5 } else { 0 }
 }
 

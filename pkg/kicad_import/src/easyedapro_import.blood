@@ -4,25 +4,43 @@ namespace kicad_import
 
 fn cells(r: std.json.Value) -> u64 { match r { .List { items } => items.len(), _ => 0 } }
 
+fn pro_bad_type(expected: str, v: std.json.Value) -> Broken {
+    let actual = match v {
+        .Str { .. } => "string", .Bool { .. } => "boolean", .Number { .. } => "number",
+        .List { .. } => "array", .Object { .. } => "object", .Null => "null",
+    }
+    broken("[json.exception.type_error.302] type must be $expected, but is $actual")
+}
+
+/// What KiCad's JSON reader says of a text that is no JSON; nothing when it reads it.
+fn pro_json_error(text: str) -> str { pcbnew.ems.json_error(std.bytes.of_str(text)) ?? "" }
+
+/// The JSON of a text. KiCad's reader refuses some that ours takes: numbers too large, half a surrogate pair.
+fn pro_json(text: str, place: str) -> std.json.Value fails { Broken } {
+    let why = pro_json_error(text)
+    if !why.is_empty() { fail broken("$place: $why") }
+    std.json.Value.parse(text) catch { _ => fail broken("") }
+}
+
 fn cell(r: std.json.Value, i: u64) -> std.json.Value fails { Broken } {
     let .List { items } = r else { fail broken("") }
-    if i >= items.len() { fail broken("") }
+    if i >= items.len() { fail broken("[json.exception.out_of_range.401] array index $i is out of range") }
     items[i].clone()
 }
 fn cell_real(r: std.json.Value, i: u64) -> f64 fails { Broken } {
     let .List { items } = r else { fail broken("") }
-    if i >= items.len() { fail broken("") }
-    items[i].as_f64() ?? fail broken("")
+    if i >= items.len() { fail broken("[json.exception.out_of_range.401] array index $i is out of range") }
+    items[i].as_f64() ?? fail pro_bad_type("number", items[i])
 }
 fn cell_int(r: std.json.Value, i: u64) -> i64 fails { Broken } {
     let .List { items } = r else { fail broken("") }
-    if i >= items.len() { fail broken("") }
+    if i >= items.len() { fail broken("[json.exception.out_of_range.401] array index $i is out of range") }
     match items[i] { .Bool { value } => if value { 1 } else { 0 }, .Number { .. } => cell_real(r, i)?.to_i64(), _ => fail broken("") }
 }
 fn cell_text(r: std.json.Value, i: u64) -> str fails { Broken } {
     let .List { items } = r else { fail broken("") }
-    if i >= items.len() { fail broken("") }
-    match items[i] { .Str { value } => value.clone(), _ => fail broken("") }
+    if i >= items.len() { fail broken("[json.exception.out_of_range.401] array index $i is out of range") }
+    match items[i] { .Str { value } => value.clone(), _ => fail pro_bad_type("string", items[i]) }
 }
 /// Zero for what is no number.
 fn cell_some(r: std.json.Value, i: u64) -> f64 { cell_real(r, i) catch { _ => 0.0 } }
@@ -37,7 +55,7 @@ fn json_blocks(data: [u8]) -> Vec<Vec<std.json.Value>> fails { Broken } {
     let out: Vec<Vec<std.json.Value>> = [[]]
     for l in text.split("\n") {
         if l.is_empty() { out.push([]); continue }
-        if (try std.json.Value.parse(l)).ok() is .Some(v) { out[out.len() - 1].push(v) }
+        if (try pro_json(l, "")).ok() is .Some(v) { out[out.len() - 1].push(v) }
     }
     out
 }
@@ -50,7 +68,8 @@ fn bare_stem(name: str) -> str {
 }
 
 /// The project a file belongs to: its lists of boards, footprints and devices.
-struct Project { whole: std.json.Value, bodies: Map<str, str> }
+/// `wrong` is what KiCad says of the devices when it first looks at them, which is with the first footprint.
+struct Project { whole: std.json.Value, bodies: Map<str, str>, wrong: str = "" }
 
 fn sorted_keys(v: std.json.Value) -> Vec<str> { let out: Vec<str> = []; if v is .Object { keys, .. } { for k in 0..keys.len() { out.push(keys[k].clone()) } }; out.sort(); out }
 
@@ -64,10 +83,15 @@ fn Project.item(p: Project, kind: str, id: str) -> std.json.Value fails { Broken
 
 fn read_project(data: [u8]) -> Project fails { Broken } {
     let text = std.text.from_utf8_slice(data) ?? fail broken("")
-    let p = Project { whole: std.json.Value.parse(text) catch { _ => fail broken("") }, bodies: Map.new() }
+    let p = Project { whole: pro_json(text, "JSON error reading 'project.json'")?, bodies: Map.new() }
     // Of the devices with one footprint the first has its body.
     if p.whole.get_view("devices") is .Some(all) {
         for id in sorted_keys(all) {
+            let one = all.get_view(id) ?? fail broken("")
+            for names in [["desc", "description"], ["display_title", "title"]] {
+                let v = one.get_view(names[0]) ?? one.get_view(names[1]) ?? continue
+                if p.wrong.is_empty() && v.as_str() is .None { p.wrong = pro_bad_type("string", v.to_owned()).what }
+            }
             if (all.get_view(id) ?? fail broken("")).get_view("attributes") is .Some(a) { if a.get_view("Footprint") is .Some(.Str { value }) { if !p.bodies.contains(value) { p.bodies.insert(value.clone(), id.clone()) } } }
         }
     }
@@ -153,6 +177,7 @@ fn read_part(p: Project, lib: str, id: str, title: str, rows: [std.json.Value]) 
             _ => {},
         }
     }
+    if !p.wrong.is_empty() { fail broken(p.wrong) }
     if p.bodies.lookup(id) is .Some(device) {
         let a = p.item("devices", device)?.get_view("attributes") ?? fail broken("")
         let body = attribute(a, "3D Model", false)? ?? ""
@@ -169,7 +194,7 @@ struct Files { data: Vec<u8>, places: Map<str, u64>, members: Vec<Member>, proje
 fn Files.part(mut a: Files, id: str) -> Option<Foot> fails { Broken } {
     if a.made.lookup(id) is .Some(f) { return .Some(f) }
     let at = a.places.lookup(id) ?? return .None
-    let title = match a.project.item("footprints", id)?.get_view("title") { .Some(.Str { value }) => value.clone(), _ => fail broken("") }
+    let title = match a.project.item("footprints", id)?.get_view("title") { .Some(.Str { value }) => value.clone(), .Some(v) => fail pro_bad_type("string", v.to_owned()), .None => fail lost_key("title") }
     let rows: Vec<std.json.Value> = []
     for block in json_blocks(a.members[at].open(a.data)?)? { for r in block { rows.push(r.clone()) } }
     let f = read_part(a.project, a.lib, id, title, rows)?
@@ -198,15 +223,62 @@ fn read_profiles(rows: [std.json.Value]) -> Profiles fails { Broken } {
     out
 }
 
-fn Pro.read_row(mut p: Pro, mut all: Foot, r: std.json.Value, own: Profiles) fails { Broken } {
+/// Populates `.kicad_pro` clearance and edge-clearance rules from EasyEDA Pro's `safeSpacing` table.
+fn Pro.apply_pro_spacing(mut p: Pro, s: Spacing) {
+    let track_clear = s.first(0)
+    if track_clear > 0.0 {
+        let c = pro_size(track_clear)
+        p.board.pro.min_clearance = c
+        p.board.pro.has_rules = true
+        if p.board.pro.classes.is_empty() {
+            p.board.pro.classes.push(ProNetClass { name: "Default", clearance: c })
+        } else {
+            p.board.pro.classes[0].clearance = c
+        }
+    }
+    if s.rows.len() > 11 {
+        let min_edge: f64 = 0.0
+        for ov in s.rows[11] {
+            if ov is .Some(v) && v > 0.0 && (min_edge == 0.0 || v < min_edge) { min_edge = v }
+        }
+        if min_edge > 0.0 {
+            p.board.pro.min_copper_edge_clearance = pro_size(min_edge)
+            p.board.pro.has_rules = true
+        }
+    }
+}
+
+fn Pro.read_row(mut p: Pro, mut all: Foot, r: std.json.Value, own: Profiles, blobs: Map<str, str>) fails { Broken } {
     match cell_text(r, 0)? {
         "LAYER" => { let name = cell_text(r, 3)?; if cell_int(r, 4)? != 0 { p.use_layer(cell_int(r, 1)?, name) } }
         "NET" => { let _ = p.add_net(cell_text(r, 1)?) }
         "RULE" => {
-            if cell_int(r, 3)? != 0 && cell_text(r, 1)? == "1" {
-                let table = cell(cell(r, 4)?, 1)?
-                if is_row(table) { p.spacing = spacing_of(table)? }
-                p.set_spacing(p.spacing)
+            if cell_int(r, 3)? != 0 {
+                let kind = cell_text(r, 1)?
+                if kind == "1" {
+                    let table = cell(cell(r, 4)?, 1)?
+                    if is_row(table) { p.spacing = spacing_of(table)? }
+                    p.set_spacing(p.spacing)
+                    p.apply_pro_spacing(p.spacing)
+                } else if kind == "3" {
+                    let data = cell(r, 4)?
+                    if cells(data) > 1 {
+                        let v1 = cell(data, 1)?
+                        if v1.as_f64() is .Some(min_w) {
+                            p.board.pro.min_track_width = pro_size(min_w)
+                            p.board.pro.has_rules = true
+                        } else if v1 is .Object { keys, values } {
+                            for i in 0..values.len() {
+                                if values[i] is .List { items } && items.len() > 0 {
+                                    if items[0].as_f64() is .Some(min_w) {
+                                        p.board.pro.min_track_width = pro_size(min_w)
+                                        p.board.pro.has_rules = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         "POURED" => { if cell(r, 2)? is .Str { value: id } {
@@ -232,8 +304,12 @@ fn Pro.read_row(mut p: Pro, mut all: Foot, r: std.json.Value, own: Profiles) fai
             let (at, size) = (cell_point(r, 4)?, cell_point(r, 6)?)
             all.picture(Picture { layer: pro_layer(cell_int(r, 3)?), x: at.x, y: at.y, wide: size.x, high: size.y, angle: cell_real(r, 8)?, mirror: cell_int(r, 9)? != 0, ways: cell_ways(r, 10)? }, false)?
         }
-        // Pictures made of dots are left to KiCad.
-        "OBJ" => { if cell(r, 3)?.as_f64().is_some() && cell_text(r, 11)?.starts_with("blob:") { fail broken("") } }
+        "OBJ" => {
+            if cell(r, 3)?.as_f64().is_some() {
+                let (at, size) = (cell_point(r, 5)?, cell_point(r, 7)?)
+                all.raster_obj(pro_layer(cell_int(r, 3)?), at.x, at.y, size.x, size.y, cell_real(r, 9)?, cell_int(r, 10)? != 0, cell_text(r, 11)?, blobs)?
+            }
+        }
         "STRING" => {
             let at = cell_point(r, 4)?
             all.texts.push(free_text(Label { layer: pro_layer(cell_int(r, 3)?), text: cell_text(r, 6)?, x: at.x, y: at.y, face: cell_text(r, 7)?, high: cell_real(r, 8)?, pen: cell_real(r, 9)?, origin: cell_int(r, 12)?, angle: cell_real(r, 13)?, knock: cell_int(r, 14)? != 0, mirror: cell_int(r, 16)? != 0 }))
@@ -267,7 +343,7 @@ fn Pro.read_placed(mut p: Pro, mut a: Files, rows: [std.json.Value]) fails { Bro
         }
     }
     if device.is_empty() { return }
-    let words = a.project.item("devices", device)?.get_view("attributes") ?? fail broken("")
+    let words = a.project.item("devices", device)?.get_view("attributes") ?? fail lost_key("attributes")
     if print.is_empty() { print = attribute(words, "Footprint", true)? ?? fail lost_key("Footprint") }
     let f = a.part(print)? ?? return
     let body = attribute(own, "3D Model", true)? ?? attribute(words, "3D Model", true)? ?? ""
@@ -300,8 +376,52 @@ pub fn pro_version(name: str, data: [u8]) -> u64 {
 
 const NO_BOARD: str = "No PCB was found in the project to import."
 
+/// Lists `(pcb_id, pcb_name)` pairs in sorted ID order for an EasyEDA Pro v2 project archive.
+pub fn easyeda_pro_pcbs(data: [u8]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if !is_zip(data) { return out }
+    let members = zip_members(data) catch { _ => return out }
+    let index: Option<Member> = .None
+    for m in members { if index is .None && m.name == "project.json" { index = .Some(m.clone()) } }
+    let .Some(first) = index else { return out }
+    let raw = first.open(data) catch { _ => return out }
+    let project = read_project(raw) catch { _ => return out }
+    let .Some(pcbs) = project.whole.get_view("pcbs") else { return out }
+    let boards = sorted_keys(pcbs)
+    for id in boards {
+        let name = if pcbs.get_view(id) is .Some(.Str { value }) { value.clone() } else { id.clone() }
+        out.push((id.clone(), name))
+    }
+    out
+}
+
+/// Returns the root schematic name (first sorted key in `project.json`'s `schematics`) for EasyEDA Pro v2.
+pub fn easyeda_pro_root_sch_name(data: [u8]) -> str {
+    if !is_zip(data) { return "" }
+    let members = zip_members(data) catch { _ => return "" }
+    let index: Option<Member> = .None
+    for m in members { if index is .None && m.name == "project.json" { index = .Some(m.clone()) } }
+    let .Some(first) = index else { return "" }
+    let raw = first.open(data) catch { _ => return "" }
+    let project = read_project(raw) catch { _ => return "" }
+    let .Some(schs) = project.whole.get_view("schematics") else { return "" }
+    let keys = sorted_keys(schs)
+    if keys.is_empty() { return "" }
+    if schs.get_view(keys[0]) is .Some(entry) {
+        if entry.get_view("name") is .Some(.Str { value }) { return value.clone() }
+    }
+    ""
+}
+
 /// A board of the professional edition's second version. A failure without words is something only KiCad reads.
 pub fn read_easyeda_pro(name: str, data: [u8]) -> Board fails { Broken } {
+    let reached = Board.new()
+    read_easyeda_pro_id(name, data, "", mut reached)?
+}
+
+/// Like `read_easyeda_pro`, choosing `want_id` when non-empty. `reached` gets the texts and parts read
+/// before a failure: KiCad has opened their fonts by then.
+pub fn read_easyeda_pro_id(name: str, data: [u8], want_id: str, mut reached: Board) -> Board fails { Broken } {
     let no_project = "'$name' does not appear to be a valid EasyEDA (JLCEDA) Pro project or library file. Cannot find project.json or device.json."
     if !is_zip(data) { fail broken("") }
     let members = zip_members(data)?
@@ -313,15 +433,37 @@ pub fn read_easyeda_pro(name: str, data: [u8]) -> Board fails { Broken } {
     let project = read_project(first.open(data)?)?
     let boards = sorted_keys(project.whole.get_view("pcbs") ?? fail broken(""))
     if boards.is_empty() { fail broken(NO_BOARD) }
+    let target = if want_id.is_empty() { boards[0].clone() } else { want_id.clone() }
     let a = Files { data: data.to_vec(), places: Map.new(), members, project, lib: pro_library(name), made: Map.new() }
     let sheet: Option<u64> = .None
+    let blobs: Map<str, str> = Map.new()
     for i in 0..a.members.len() {
         let id = bare_stem(a.members[i].name)
-        if a.members[i].name.ends_with(".efoo") && !a.places.contains(id) { a.places.insert(id.clone(), i) }
-        if a.members[i].name.ends_with(".epcb") && id == boards[0] && sheet.is_none() { sheet = .Some(i) }
+        if a.members[i].name.ends_with(".efoo") && !a.places.contains(id) {
+            a.places.insert(id.clone(), i)
+            // KiCad reads them all before the board, also those that no part uses.
+            let _ = a.part(id) catch { Broken { what } => fail epro_said(a.members[i].name, what) }
+        }
+        if a.members[i].name.ends_with(".epcb") && id == target && sheet.is_none() { sheet = .Some(i) }
+        if a.members[i].name.ends_with(".eblob") {
+            let bmember = a.members[i].name.clone()
+            let bblocks = json_blocks(a.members[i].open(a.data)?)?
+            for blk in bblocks {
+                for r in blk {
+                    if cells(r) == 0 { continue }
+                    let tag = cell_text(r, 0) catch { Broken { what } => fail broken(if what.is_empty() { "" } else { "JSON error reading '$bmember': $what" }) }
+                    if tag == "BLOB" {
+                        let oid = cell_text(r, 1) catch { Broken { what } => fail broken(if what.is_empty() { "" } else { "JSON error reading '$bmember': $what" }) }
+                        let url = cell_text(r, 3) catch { Broken { what } => fail broken(if what.is_empty() { "" } else { "JSON error reading '$bmember': $what" }) }
+                        blobs.insert(oid, url)
+                    }
+                }
+            }
+        }
     }
     // Without the board's file KiCad makes an empty board.
     let .Some(at) = sheet else { let none = Pro.new(true); none.board.name_layers(); return none.board.clone() }
+    let board_member = a.members[at].name.clone()
     let blocks = json_blocks(a.members[at].open(a.data)?)?
     let rows = 0u64
     for i in 0..(if blocks.len() > 1 { blocks.len() } else { 0 }) {
@@ -349,7 +491,13 @@ pub fn read_easyeda_pro(name: str, data: [u8]) -> Board fails { Broken } {
     for i in 0..blocks[rows].len() {
         if cells(blocks[rows][i]) == 0 { continue }
         let at: u64 = match cell_text(blocks[rows][i], 0)? { "COMPONENT" | "PAD_NET" => 1, "ATTR" => 3, _ => 0 }
-        if at == 0 { p.read_row(mut all, blocks[rows][i], own)?; continue }
+        if at == 0 {
+            p.read_row(mut all, blocks[rows][i], own, blobs) catch { Broken { what } => {
+                reached.words = all.texts.clone()
+                fail epro_said(board_member, what)
+            } }
+            continue
+        }
         let id = cell_text(blocks[rows][i], at)?
         let mine = placed.lookup(id) ?? { names.push(id.clone()); [] }
         mine.push(i)
@@ -360,7 +508,11 @@ pub fn read_easyeda_pro(name: str, data: [u8]) -> Board fails { Broken } {
     for id in names {
         let mine: Vec<std.json.Value> = []
         for i in placed.lookup(id) ?? [] { mine.push(blocks[rows][i].clone()) }
-        p.read_placed(mut a, mine) catch { Broken { what } => fail broken(if what.is_empty() { "" } else { "JSON error reading '${a.members[at].name}': $what" }) }
+        p.read_placed(mut a, mine) catch { Broken { what } => {
+            reached.words = all.texts.clone()
+            reached.foots = p.board.foots.clone()
+            fail epro_said(board_member, what)
+        } }
     }
     // Of the project's footprints with one name the library takes the first, whether a part uses it or not.
     let wanted: Set<str> = Set.new()
@@ -393,4 +545,26 @@ test "empty lines part the blocks of a file, and what is no JSON is passed over"
     let all = json_blocks(std.bytes.of_str("[\"DOCTYPE\",\"FOOTPRINT\"]\nnonsense\n\r\n[\"DOCTYPE\",\"PCB\"]\n[1]"))?
     assert all.len() == 2 && all[0].len() == 1 && all[1].len() == 2
     assert bare_stem("a/b\\c.d.epcb") == "c"
+}
+
+fn refused_json(s: str) -> str {
+    let _ = pro_json(s, "here") catch { Broken { what } => return what }
+    ""
+}
+
+test "what KiCad's JSON reader refuses, ours refuses in its words" {
+    assert refused_json("{\"a\":[1,2.5e3,\"\\u00e9\"]}").is_empty()
+    assert refused_json("{\"a\":1e999}") == "here: [json.exception.out_of_range.406] number overflow parsing '1e999'"
+    assert refused_json("{\"a\":\"\\ud800x\"}").contains("surrogate U+D800..U+DBFF must be followed by U+DC00..U+DFFF")
+    assert refused_json("{\"a\":fals}").contains("column 10: syntax error while parsing value - invalid literal; last read: '\"a\":fals}'")
+}
+
+test "a broken place of a 3D body is told as KiCad does, but for the third number, which it leaves out" {
+    let f = part_foot("L", "F")
+    f.body("m", "m", "1,2,x,0,0,0,0,0,0")?
+    assert f.has_field("JLC_3D_Size")
+    let g = part_foot("L", "F")
+    let what = ""
+    g.body("m", "m", "1,2,3,0;0,0,0,0,0,0") catch { Broken { what: w } => { what = w } }
+    assert what == "Failed to parse value: '0;0'"
 }

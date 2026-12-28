@@ -182,6 +182,7 @@ fn TraxBoard.join(mut o: TraxBoard, pins: [(str, str)], first: u64) {
 pub fn read_autotrax(d: [u8]) -> Board fails { Broken } {
     let t = read_trax(d)?
     let o = TraxBoard { b: Board.new() }
+    o.b.pro.omit_meta_filename = true
     o.b.thick = 1600000
     for n in t.notes { o.b.tell(1, n) }
     let (deep, top): (i64, f64) = (0, 0.0)
@@ -232,6 +233,7 @@ test "a small Autotrax board" {
     for c in std.bytes.of_str("PCB FILE 4\r\nCOMP\r\nU-1\r\nDIP\r\n\r\n0 0 60 0 10 7\r\n0 100 60 17 10 7\r\n0 0 2 1\r\nCP\r\n0 0 62 62 2 25 1 13\r\n1\r\nCA\r\n0 0 50 3 8 7\r\nENDCOMP\r\nFT\r\n0 0 1000 1000 10 3\r\nFT\r\n1 2\r\nNETDEF\r\nVCC\r\n(\r\nU-1-1\r\nU9-1\r\n)\r\nENDPCB\r\n") { data.push(c) }
     assert is_autotrax(data)
     let b = read_autotrax(data) catch { _ => Board.new() }
+    assert b.pro.omit_meta_filename
     assert b.tracks.len() == 1 && b.tracks[0].layer == 6 && b.copper == 4 && b.tracks[0].b.y == 0 && b.foots.len() == 1
     let f = b.foots[0].clone()
     assert f.reference.hidden && f.reference.mirror && f.reference.angle == 270.0 && !f.value.hidden && f.at.y == 25400000 && f.drawn.len() == 1 && b.nets[f.pads[0].net] == "VCC"

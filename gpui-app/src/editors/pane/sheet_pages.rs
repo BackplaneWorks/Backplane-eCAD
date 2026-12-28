@@ -3,6 +3,7 @@ use super::schematic_hierarchy::{HierarchyTree, SheetNode, with_page};
 use super::*;
 use crate::editors::sexpr::{self, Sexpr};
 use crate::engine::Place;
+use crate::engine::agents::{attached_doc_key, canonical_path, exact_doc_key};
 
 /// The sheet block with this id.
 fn block(root: &Sexpr, uuid: &str) -> Option<Sexpr> {
@@ -98,20 +99,44 @@ impl KicadBloodPane {
         self.sync();
         Ok(())
     }
-    /// The tree of the sheets as they are now, saved or not.
+    /// The tree of the sheets as they are now, saved or not, also where an agent changed one that nobody has open.
+    /// When one of them cannot be read the tree stays as it was.
     pub(super) fn reread_tree(&mut self) -> Result<(), String> {
         let Some(root) = self.hierarchy.tree.as_ref().map(|t| t.root_file.clone()) else { return Ok(()) };
-        let mut open = vec![];
-        for sheet in self.open_schematics() {
-            open.push((sheet.doc.path().to_owned(), sheet.doc.text()?));
-        }
+        let _turn = crate::engine::person_turn();
+        let _ = self.see_apart();
+        let apart = self.apart.1.clone();
+        let mut open: Vec<&mut Sheet> = self.open_schematics().collect();
+        // As the engine names them: from the root's real folder, with links below it left as they are. A link is
+        // another document there than the file it leads to, which can be open here.
+        let real = canonical_path(&root).unwrap_or_else(|_| root.clone());
+        let dirs = root.parent().zip(real.parent());
+        let key = |file: &Path| {
+            let below = dirs.and_then(|(shown, real)| Some(real.join(file.strip_prefix(shown).ok()?)));
+            exact_doc_key(below.as_deref().unwrap_or(file))
+        };
+        let mut failed = None;
         let tree = HierarchyTree::read(&root, &mut |file| {
-            let text = match open.iter().find(|(path, _)| is_file(file, path)) {
-                Some((_, text)) => text.clone(),
-                None => crate::engine::text_of(file)?,
+            let id = key(file);
+            let changed = apart.iter().find(|f| exact_doc_key(f) == id);
+            // An open sheet by the name it was given to the engine under, which is never that of a link.
+            let at = open.iter().position(|s| attached_doc_key(s.doc.handle(), s.doc.path()) == id);
+            let at = at.or_else(|| if changed.is_some() { None } else { open.iter().position(|s| is_file(file, s.doc.path())) });
+            let text = match at {
+                Some(at) => open[at].doc.text(),
+                None => match changed {
+                    Some(sheet) => crate::engine::agents::engine_text(sheet),
+                    None if !file.exists() => return Err(format!("{} is missing", file.display())),
+                    None => crate::engine::text_of(file),
+                },
             };
-            sexpr::parse(&text).map_err(|e| format!("{}: {e}", file.display()))
+            let read = text.and_then(|t| sexpr::parse(&t).map_err(|e| format!("{}: {e}", file.display())));
+            // The tree itself only leaves out what is below such a sheet.
+            read.inspect_err(|e| failed = failed.take().or(Some(e.clone())))
         })?;
+        if let Some(why) = failed {
+            return Err(why);
+        }
         self.hierarchy.tree = Some(tree);
         if let Some(file) = self.sheets.get(&EditorMode::Schematic).map(|s| s.doc.path().to_owned()) {
             self.hierarchy.sync_open_file(&file);
@@ -156,6 +181,98 @@ mod tests {
     use crate::editors::sexpr::parse;
     use std::path::Path;
 
+    /// Root is shown and Leaf, below Mid, is parked. An agent takes Leaf out of Mid, which nobody has open, or
+    /// which is parked too.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires isolated X display and Blood runtime"]
+    fn the_tree_follows_sheets_that_are_not_shown() {
+        use crate::editors::pane::*;
+        use crate::engine::agents::{self, field};
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let at = |name: &str| dir.join(name).with_extension("kicad_sch");
+        let u = |n: u32| format!("50000000-0000-4000-8000-{n:012}");
+        let small = "(effects (font (size 1.27 1.27)))";
+        let sheet = |id: u32, file: &str, path: String| format!(r#"(sheet (at {id} 50) (size 1 1) (exclude_from_sim no) (in_bom yes) (on_board yes) (dnp no) (stroke (width 0) (type solid)) (fill (color 0 0 0 0)) (uuid "{}")
+            (property "Sheetname" "s{id}" (at 50 49 0) {small}) (property "Sheetfile" "{file}.kicad_sch" (at 50 71 0) {small}) (instances (project "root" (path "{path}" (page "{id}")))))"#, u(id));
+        let below = |id: u32| format!("/{}/{}", u(1), u(id));
+        for (id, name, body) in [
+            (1, "root", format!("{} {}", sheet(11, "mid", format!("/{}", u(1))), sheet(12, "other", format!("/{}", u(1)))) + &sheet(15, "alias", format!("/{}", u(1))) + &sheet(17, "link", format!("/{}", u(1)))),
+            (6, "real", sheet(16, "bud", below(15))),
+            (7, "bud", String::new()),
+            (8, "far", sheet(18, "tip", below(17))),
+            (9, "tip", String::new()),
+            (2, "mid", sheet(13, "leaf", below(11))),
+            (3, "other", sheet(14, "twig", below(12))),
+            (4, "leaf", String::new()),
+            (5, "twig", String::new()),
+        ] {
+            std::fs::write(at(name), format!(r#"(kicad_sch (version 20260306) (generator "eeschema") (generator_version "10.0") (uuid "{}") (paper "A4") (lib_symbols) {body} (embedded_fonts no))"#, u(id))).unwrap();
+        }
+        std::fs::write(dir.join("root.kicad_pro"), "{}").unwrap();
+        std::os::unix::fs::symlink("real.kicad_sch", at("alias")).unwrap();
+        std::os::unix::fs::symlink("far.kicad_sch", at("link")).unwrap();
+        let done = std::rc::Rc::new(std::cell::Cell::new(false));
+        let ended = done.clone();
+        Application::new().with_assets(crate::ui::icons::Assets).run(move |cx| {
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let options = Options { started: Instant::now(), path: Some(dir.join("root.kicad_sch")), socket: None, timings: false };
+                let host = cx.new(|cx| KicadBloodPane::new(options, window, cx));
+                let pane = host.clone();
+                cx.spawn(async move |cx| {
+                    for _ in 0..200 {
+                        cx.background_executor().timer(Duration::from_millis(50)).await;
+                        if pane.update(cx, |p, _| p.sheets.contains_key(&EditorMode::Schematic) && p.hierarchy.tree.is_some()).unwrap() {
+                            break;
+                        }
+                    }
+                    pane.update(cx, |p, _| {
+                        let at = |name: &str| dir.join(name).with_extension("kicad_sch");
+                        for name in ["leaf", "twig", "other", "bud", "real", "tip", "link", "root"] {
+                            p.activate_schematic_sync(&at(name), None).unwrap();
+                        }
+                        let delete = |file: &str, id: u32| {
+                            let project = [field(1, b"root"), field(2, dir.to_str().unwrap().as_bytes())].concat();
+                            let document = [vec![8, 1], field(3, &field(2, file.as_bytes())), field(5, &project)].concat();
+                            let body = [field(1, &field(1, &document)), field(2, &field(1, u(id).as_bytes()))].concat();
+                            let command = [field(1, b"type.googleapis.com/kiapi.common.commands.DeleteItems"), field(2, &body)].concat();
+                            let request = [field(1, &field(2, b"agent:test")), field(2, &command)].concat();
+                            agents::answer(&request, Duration::from_secs(5)).unwrap();
+                        };
+                        let has = |p: &KicadBloodPane| ["mid", "leaf", "other", "twig"].map(|f| super::super::tabs::on_screen(&p.hierarchy, &at(f)));
+                        p.reread_tree().unwrap();
+                        assert_eq!(has(p), [true; 4]);
+                        delete("mid.kicad_sch", 13);
+                        assert_eq!(crate::engine::unsaved_apart().unwrap(), [at("mid")]);
+                        p.reread_tree().unwrap();
+                        assert_eq!(has(p), [true, false, true, true]);
+                        delete("other.kicad_sch", 14);
+                        p.reread_tree().unwrap();
+                        assert_eq!(has(p), [true, false, true, false]);
+                        // A link is a document of its own, also while the file it leads to is open, by either name.
+                        let shows = |p: &KicadBloodPane, f: &str| super::super::tabs::on_screen(&p.hierarchy, &at(f));
+                        for (link, id, below) in [("alias", 16, "bud"), ("link", 18, "tip")] {
+                            assert!(shows(p, below));
+                            delete(&format!("{link}.kicad_sch"), id);
+                            assert!(crate::engine::unsaved_apart().unwrap().contains(&at(link)));
+                            p.reread_tree().unwrap();
+                            assert!(!shows(p, below), "{link}");
+                        }
+                        // One that cannot be read leaves the tree as it is.
+                        std::fs::write(at("mid"), "(").unwrap();
+                        crate::engine::agents::discard_lazy_sheet(&at("root"), &at("mid")).unwrap();
+                        assert!(p.reread_tree().is_err());
+                        assert_eq!(has(p), [true, false, true, false]);
+                    }).unwrap();
+                    ended.set(true);
+                    cx.update(|cx| cx.quit()).unwrap();
+                }).detach();
+                host
+            }).unwrap();
+        });
+        assert!(done.get(), "the check did not finish");
+    }
     #[test]
     fn a_page_belongs_to_one_sheet() {
         let sheet = |id: &str, page: &str| format!(r#"(sheet (uuid "{id}") (property "Sheetname" "N{id}") (instances (project "t" (path "/r" (page "{page}")))))"#);

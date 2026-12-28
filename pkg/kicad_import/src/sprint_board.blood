@@ -542,6 +542,7 @@ pub fn read_sprint(move d: Vec<u8>) -> Board fails { Broken } {
     let (version, s) = read_sprint_file(move d)?
     let o = SprintBoard { b: Board.new(), version, planes: s.planes, font: kicad_plot.Font.new(), owners: Map.new(), sets: Map.new(), met: Set.new() }
     o.b.thick = 1600000
+    o.b.pro.omit_meta_filename = true
     o.b.copper = if s.inside || s.things.any({ t => t.layer == 5 || t.layer == 6 }) { 4 } else { 2 }
     let planes = NO_LAYERS
     for k in [F_CU, B_CU, IN1_CU, 6] { if o.has_plane(k) { planes.put(k) } }
@@ -614,6 +615,7 @@ test "a small Sprint Layout board" {
     let b = read_sprint(d) catch { _ => Board.new() }
     // The outline is a triangle, whose middle comes to the page's; a group has both tracks.
     assert b.foots.len() == 1 && b.foots[0].pads.len() == 1 && b.foots[0].pads[0].lands[0].size.x == 1600000 && alike(b.foots[0].at, pt(148501100, 105003600))
+    assert b.pro.omit_meta_filename
     assert b.clusters.len() == 1 && b.clusters[0].members.len() == 2 && b.drawn.any({ q => q.layer == EDGE })
     let why = ""
     let _ = read_sprint(short) catch { Broken { what } => { why = what.clone(); Board.new() } }

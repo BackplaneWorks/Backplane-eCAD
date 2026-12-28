@@ -8,10 +8,11 @@ fn count(n: usize) -> String {
 
 /// The project's choices in Annotate.
 pub(super) struct Rules {
-    start: u64,
+    pub(super) start: u64,
     /// So many numbers for each page.
-    by: Option<u64>,
+    pub(super) by: Option<u64>,
     pub(super) shared: bool,
+    pub(super) sort_by_y: bool,
 }
 impl Rules {
     /// On the sheet in this place of the page order, numbers by the page come after this.
@@ -23,6 +24,10 @@ impl Rules {
 impl KicadBloodPane {
     /// The selection, or what is under the cursor, onto the clipboard.
     pub(super) fn copy(&mut self, cut: bool, cx: &mut Context<Self>) -> Result<(), String> {
+        self.copy_by(cut, None, cx)
+    }
+    /// The same, held by this point.
+    pub(super) fn copy_by(&mut self, cut: bool, by: Option<XY>, cx: &mut Context<Self>) -> Result<(), String> {
         let (sheet, filter) = self.picked()?;
         let spared = cut && !filter.is_enabled(ui::FilterCategory::LockedItems);
         let _turn = sheet.doc.turn()?;
@@ -44,7 +49,7 @@ impl KicadBloodPane {
         let area = sheet.bounds_of(&ids).unwrap_or_default();
         let inside = |p: &XY| p[0] >= area[0] && p[0] <= area[2] && p[1] >= area[1] && p[1] <= area[3];
         let middle = [(area[0] + area[2]) / 2., (area[1] + area[3]) / 2.];
-        let from = sheet.view.snap(sheet.view.cursor.filter(inside).unwrap_or(middle));
+        let from = by.unwrap_or_else(|| sheet.view.snap(sheet.view.cursor.filter(inside).unwrap_or(middle)));
         let text = sheet.doc.copy_out(&ids, from)?;
         // As in KiCad a pad is copied and stays in its footprint.
         let (pads, others): (Vec<u64>, Vec<u64>) = ids.iter().partition(|id| is_pad(**id));
@@ -149,19 +154,86 @@ impl KicadBloodPane {
         let bytes = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
         let board = self.mode() == EditorMode::Pcb;
         let sheet = self.sheet()?;
-        let layers = if board { Some(sheet.doc.section("layers")?) } else { None };
-        let text = crate::engine::picture_clip(&bytes, layers.as_ref().map(|l| (l, sheet.tools.layer.as_str())))?;
+        let board_ctx = if board {
+            Some((sheet.doc.section("layers")?, sheet.doc.board_version()?))
+        } else {
+            None
+        };
+        let text = crate::engine::picture_clip(
+            &bytes,
+            board_ctx.as_ref().map(|(l, v)| (l, sheet.tools.layer.as_str(), *v)),
+        )?;
         self.hold_clip(text)
     }
     pub(super) fn hold_clip(&mut self, text: String) -> Result<(), String> {
         let board = self.mode() == EditorMode::Pcb;
+        let text = if !board && !self.auto_annotate {
+            let existing = self.active_project_references()?;
+            crate::engine::clear_taken_for_sheet(&text, &existing)?
+        } else {
+            text
+        };
+        self.hold_clip_prepared(text)
+    }
+    /// Active project's live instance references across the active hierarchy tree, ignoring stale
+    /// base `(property "Reference" ...)` values on shared sheets and foreign projects (`p1798319158-8586535`).
+    fn active_project_references(&mut self) -> Result<std::collections::HashSet<String>, String> {
+        let sheets = self.sheets_now()?;
+        if let Some(tree) = self.hierarchy.tree.as_ref() {
+            let project = tree
+                .root_file
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_owned();
+            let instances: Vec<(PathBuf, String)> = tree
+                .nodes
+                .iter()
+                .map(|n| (n.file.clone(), tree.kicad_instance_path(n)))
+                .collect();
+            return Ok(project_instance_references(&sheets, &project, &instances));
+        }
+        let path = self.sheet()?.doc.path().to_owned();
+        let project = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_owned();
+        let root_path = sheets
+            .iter()
+            .find(|(f, _)| is_file(f, &path))
+            .and_then(|(_, s)| s.get("uuid").map(|u| format!("/{}", u.arg(0))))
+            .unwrap_or_else(|| "/".to_owned());
+        Ok(project_instance_references(&sheets, &project, &[(path, root_path)]))
+    }
+    pub(super) fn hold_clip_prepared(&mut self, text: String) -> Result<(), String> {
+        self.hold_clip_with_anchor(text, None)
+    }
+
+    pub(super) fn hold_clip_with_anchor(
+        &mut self,
+        text: String,
+        explicit_anchor: Option<[f64; 2]>,
+    ) -> Result<(), String> {
+        // Any new clip (Ctrl+V, Import Sheet, etc.) replaces any previously carried design block.
+        self.design_blocks.placing_block = None;
+        self.design_blocks.rearm_repeat = None;
+        self.design_blocks.place_gen = self.design_blocks.place_gen.wrapping_add(1);
+        let board = self.mode() == EditorMode::Pcb;
         let sheet = self.sheet()?;
+        let text = if board {
+            // Before it is drawn, so that it goes down as it looks. As it is, it could mean something else here.
+            crate::editors::board_format::fitted(text, sheet.doc.board_version()?)?.0
+        } else {
+            text
+        };
         let clip = crate::engine::glimpse(&text, board)?;
         let area = clip.shapes.iter().map(|i| i.bounds()).reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]);
         // A board's clipboard has its origin where it is held; a sheet's has the items where they were.
-        let from = match area {
-            Some([x, y, r, b]) if !board => sheet.view.snap([(x + r) / 2., (y + b) / 2.]),
-            _ => [0.; 2],
+        // Design blocks use the EXACT `designBlockAnchor` as `from` (not snapped), so moving it onto
+        // the snapped cursor lands the anchor cleanly on the grid (matching KiCad 17.4).
+        let from = match explicit_anchor {
+            Some(a) if !board => a,
+            _ => match area {
+                Some([x, y, r, b]) if !board => sheet.view.snap([(x + r) / 2., (y + b) / 2.]),
+                _ => [0.; 2],
+            },
         };
         let mut shapes = clip.shapes;
         sheet.pasting = None;
@@ -175,12 +247,15 @@ impl KicadBloodPane {
             }
         }
         self.sheet()?.tools.hold(text, shapes, from);
+        // Clear any pending two-point placement (e.g. microwave inductor repeat or 1st-click preview)
+        // so the placement click goes straight to Phase::Paste.
+        self.drop_origin();
         self.message = None;
         Ok(())
     }
     /// Pasted and new symbols on a sheet with the references that the whole project has.
     pub(super) fn numbered<'a>(&mut self, edits: &'a [Edit]) -> Result<Cow<'a, [Edit]>, String> {
-        let open = |e: &Edit| matches!(e, Edit::Paste { numbers: None, .. } | Edit::Duplicate { numbers: None, .. } | Edit::PlaceSymbol { numbers: None, .. } | Edit::Sheet { .. });
+        let open = |e: &Edit| matches!(e, Edit::Paste { numbers: None, .. } | Edit::Duplicate { numbers: None, .. } | Edit::PlaceSymbol { numbers: None, .. } | Edit::Sheet { .. } | Edit::SheetFromDesignBlock { .. });
         if self.mode() != EditorMode::Schematic || !edits.iter().any(open) {
             return Ok(edits.into());
         }
@@ -190,10 +265,18 @@ impl KicadBloodPane {
         let mut edits = edits.to_vec();
         for e in &mut edits {
             match e {
-                Edit::Paste { numbers: numbers @ None, .. }
-                | Edit::Duplicate { numbers: numbers @ None, .. }
-                | Edit::PlaceSymbol { numbers: numbers @ None, .. } => *numbers = self.numbers_with_parts(all.clone(), parts.clone()),
-                Edit::Sheet { pages, .. } if pages.is_empty() => *pages = self.pages(),
+                // Paste clips already encode Keep/Clear via `(references_as_written yes)`, so explicit
+                // Paste Special `Unique` must still number even when `auto_annotate` is off.
+                Edit::Paste { numbers: numbers @ None, .. } => {
+                    *numbers = self.numbers_with_parts_mode(all.clone(), parts.clone(), false);
+                }
+                // Duplicate and PlaceSymbol honor `auto_annotate` via `power_only`: when off,
+                // ordinary symbols clear to `R?` while power / `#`-prefixed symbols still number.
+                Edit::Duplicate { numbers: numbers @ None, .. }
+                | Edit::PlaceSymbol { numbers: numbers @ None, .. } => {
+                    *numbers = self.numbers_with_parts(all.clone(), parts.clone());
+                }
+                Edit::Sheet { pages, .. } | Edit::SheetFromDesignBlock { pages, .. } if pages.is_empty() => *pages = self.pages(),
                 _ => {}
             }
         }
@@ -201,16 +284,28 @@ impl KicadBloodPane {
     }
     /// How the project numbers new symbols on this sheet, as Annotate was last set for it.
     pub(super) fn numbers_with_parts(&mut self, taken: Vec<String>, parts: Vec<(String, String, String, u32)>) -> Option<crate::editors::tools::Numbers> {
+        let power_only = !self.auto_annotate;
+        self.numbers_with_parts_mode(taken, parts, power_only)
+    }
+    fn numbers_with_parts_mode(&mut self, taken: Vec<String>, parts: Vec<(String, String, String, u32)>, power_only: bool) -> Option<crate::editors::tools::Numbers> {
         let file = self.sheet().ok()?.doc.path().to_owned();
         let rules = self.numbering_rules();
         let tree = self.hierarchy.tree.as_ref()?;
         let copies = tree.in_page_order().into_iter().enumerate().filter(|(_, n)| is_file(&n.file, &file));
         let copies = copies.map(|(i, n)| (tree.kicad_instance_path(n), rules.after(i).unwrap_or(rules.start))).collect();
-        Some(crate::editors::tools::Numbers { taken, parts, copies, by_page: rules.by.is_some(), shared: rules.shared })
+        Some(crate::editors::tools::Numbers {
+            taken,
+            parts,
+            copies,
+            by_page: rules.by.is_some(),
+            shared: rules.shared,
+            power_only,
+            sort_by_y: rules.sort_by_y,
+        })
     }
     pub(super) fn numbering_rules(&self) -> Rules {
         let file = self.hierarchy.tree.as_ref().map(|t| t.root_file.with_extension("kicad_pro"));
-        let project: serde_json::Value = file.and_then(|f| std::fs::read(f).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let project: serde_json::Value = file.and_then(|f| std::fs::read(f).ok()).and_then(|b| crate::engine::jsonc::parse(&b).ok()).unwrap_or_default();
         let how = &project["schematic"];
         Rules {
             start: how["annotate_start_num"].as_u64().unwrap_or(0),
@@ -220,6 +315,104 @@ impl KicadBloodPane {
                 _ => None,
             },
             shared: how["annotation"]["reused_sheet_suffixes"].as_bool() == Some(true),
+            sort_by_y: how["annotation"]["sort_order"].as_u64() == Some(1),
         }
+    }
+}
+
+fn project_instance_references(
+    sheets: &[(PathBuf, crate::editors::sexpr::Sexpr)],
+    project: &str,
+    instances: &[(PathBuf, String)],
+) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    for (file, inst_path) in instances {
+        let Some((_, sheet)) = sheets.iter().find(|(f, _)| is_file(f, file)) else {
+            continue;
+        };
+        for sym in sheet.all("symbol") {
+            if let Some((r, _)) = crate::engine::reference_unit(sym, project, Some(inst_path)) {
+                if !r.is_empty() {
+                    out.insert(r);
+                }
+            } else if sym.get("instances").is_none()
+                && let Some(prop) = sym.all("property").find(|p| p.arg(0) == "Reference")
+            {
+                let r = prop.arg(1);
+                if !r.is_empty() {
+                    out.insert(r);
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod auto_annotate_clipboard_tests {
+    use super::*;
+    use crate::editors::sexpr;
+    use core::prelude::v1::test;
+
+    #[test]
+    fn project_instance_references_ignores_stale_base_and_foreign_project() {
+        let child = sexpr::parse(
+            r#"(kicad_sch
+  (symbol (lib_id "Device:R") (at 10 10 0) (unit 1) (uuid "00000000-0000-0000-0000-000000000010")
+    (property "Reference" "R17" (at 10 10 0))
+    (instances
+      (project "cur"
+        (path "/root/A" (reference "R101") (unit 1))
+        (path "/root/B" (reference "R201") (unit 1))
+      )
+      (project "other"
+        (path "/root/A" (reference "R17") (unit 1))
+      )
+    )
+  )
+)"#,
+        )
+        .unwrap();
+        let sheets = vec![(PathBuf::from("child.kicad_sch"), child)];
+        let live = project_instance_references(
+            &sheets,
+            "cur",
+            &[
+                (PathBuf::from("child.kicad_sch"), "/root/A/".into()),
+                (PathBuf::from("child.kicad_sch"), "/root/B".into()),
+            ],
+        );
+        assert_eq!(live, ["R101".to_owned(), "R201".to_owned()].into_iter().collect());
+        assert!(!live.contains("R17"), "stale base R17 and foreign project R17 must not count as live");
+
+        // Cut R17 pasted back into the sheet must keep R17 in both property and instance path!
+        let clip = r#"(symbol (lib_id "Device:R") (at 20 20 0) (unit 1) (uuid "00000000-0000-0000-0000-000000000020")
+  (property "Reference" "R17" (at 20 20 0))
+  (instances (project "cur" (path "/root" (reference "R17") (unit 1))))
+)"#;
+        let pasted = crate::engine::clear_taken_for_sheet(clip, &live).unwrap();
+        assert!(pasted.contains(r#"(property "Reference" "R17""#));
+        assert!(pasted.contains(r#"(reference "R17")"#));
+
+        // Save As case (`p1798320220-8592663`): only `(project "cur" ...)` stored, queried as `"renamed"`.
+        let renamed_child = sexpr::parse(
+            r#"(kicad_sch
+  (symbol (lib_id "Device:R") (at 10 10 0) (unit 1) (uuid "00000000-0000-0000-0000-000000000010")
+    (property "Reference" "R17" (at 10 10 0))
+    (instances
+      (project "cur"
+        (path "/root/A" (reference "R101") (unit 1))
+      )
+    )
+  )
+)"#,
+        )
+        .unwrap();
+        let renamed_live = project_instance_references(
+            &[(PathBuf::from("child.kicad_sch"), renamed_child)],
+            "renamed",
+            &[(PathBuf::from("child.kicad_sch"), "/root/A".into())],
+        );
+        assert_eq!(renamed_live, ["R101".to_owned()].into_iter().collect());
     }
 }

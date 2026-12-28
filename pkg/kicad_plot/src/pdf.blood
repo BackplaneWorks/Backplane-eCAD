@@ -990,17 +990,60 @@ fn Pdf.write_entries(mut p: Pdf) -> u64 {
     root
 }
 
-/// The whole PDF file.
-pub fn write_pdf(pages: [PdfPage], info: PdfInfo, mut font: Font) -> std.bytes.Bytes fails { Unsupported } {
+fn new_pdf(ascii_hex: bool, room: u64) -> Pdf {
     let p = Pdf {
-        ascii_hex: info.ascii_hex,
-        out: std.bytes.Bytes.with_capacity(1048576), offsets: [0], page: std.bytes.Bytes.with_capacity(1048576), unit: 1.0, paper: 0, across: 0, view: as_drawn()
+        ascii_hex, out: std.bytes.Bytes.with_capacity(room), offsets: [0], page: std.bytes.Bytes.with_capacity(if room < 1048576 { 0 } else { 1048576 }), unit: 1.0, paper: 0, across: 0, view: as_drawn()
         width: 0, color: .None, alpha: 1.0, dash: SOLID, dash_width: 0, alphas: [], faces: [], files: [], plain_fonts: false, entries: [], pictures: [], numbers: [], pages: []
     }
     p.entries.push(Chapter { title: "", handle: 0, action: 0, parent: 0, kids: [] })
+    p
+}
+
+/// The first two lines, the second to show that the file is not only text.
+fn Pdf.begin(mut p: Pdf) {
     p.out.push_str("%PDF-1.5\n%")
-    if !info.ascii_hex { for b in 128..132 { p.out.push_byte(b.to_u8()) } }
+    if !p.ascii_hex { for b in 128..132 { p.out.push_byte(b.to_u8()) } }
     p.out.push_byte('\n')
+}
+
+/// Who made the file, when, and what it says of itself.
+fn Pdf.about(mut p: Pdf, info: PdfInfo) -> u64 {
+    let about = p.alloc()
+    p.open(about)
+    p.out.push_str("<<\n/Producer (KiCad PDF)\n/CreationDate (D:${info.date})\n/Creator ")
+    push_pdf_text(mut p.out, info.creator)
+    p.out.push_str("\n/Title ")
+    push_pdf_text(mut p.out, info.title)
+    p.out.push_str("\n/Author ")
+    push_pdf_text(mut p.out, info.author)
+    p.out.push_str("\n/Subject ")
+    push_pdf_text(mut p.out, info.subject)
+    p.out.push_str("\n>>\n")
+    p.close()
+    about
+}
+
+/// The table of where each object starts, and the whole file.
+fn Pdf.finish(mut p: Pdf, catalog: u64, about: u64) -> std.bytes.Bytes {
+    let start = p.out.len()
+    let count = p.offsets.len()
+    p.out.push_str("xref\n0 $count\n0000000000 65535 f \n")
+    for i in 1..count {
+        let place: u64 = 1000000000
+        while place > 0 {
+            p.out.push_byte('0' + (p.offsets[i] / place % 10).to_u8())
+            place /= 10
+        }
+        p.out.push_str(" 00000 n \n")
+    }
+    p.out.push_str("trailer\n<< /Size $count /Root $catalog 0 R /Info $about 0 R >>\nstartxref\n$start\n%%EOF\n")
+    std.mem.take(mut p.out)
+}
+
+/// The whole PDF file.
+pub fn write_pdf(pages: [PdfPage], info: PdfInfo, mut font: Font) -> std.bytes.Bytes fails { Unsupported } {
+    let p = new_pdf(info.ascii_hex, 1048576)
+    p.begin()
     let tree = p.alloc()
     let fonts = p.alloc()
     let pictures = p.alloc()
@@ -1134,33 +1177,10 @@ pub fn write_pdf(pages: [PdfPage], info: PdfInfo, mut font: Font) -> std.bytes.B
     table = ""
     for h in p.pages { table = "$table$h 0 R\n" }
     p.object(tree, "<<\n/Type /Pages\n/Kids [\n$table]\n/Count ${p.pages.len()}\n>>\n")
-    let about = p.alloc()
-    p.open(about)
-    p.out.push_str("<<\n/Producer (KiCad PDF)\n/CreationDate (D:${info.date})\n/Creator ")
-    push_pdf_text(mut p.out, info.creator)
-    p.out.push_str("\n/Title ")
-    push_pdf_text(mut p.out, info.title)
-    p.out.push_str("\n/Author ")
-    push_pdf_text(mut p.out, info.author)
-    p.out.push_str("\n/Subject ")
-    push_pdf_text(mut p.out, info.subject)
-    p.out.push_str("\n>>\n")
-    p.close()
+    let about = p.about(info)
     let outline = p.write_entries()
     let catalog = p.new_object("<<\n/Type /Catalog\n/Pages $tree 0 R\n/Version /1.5\n/PageMode /UseOutlines\n/Outlines $outline 0 R\n/Names $scripts 0 R\n/PageLayout /SinglePage\n>>\n")
-    let start = p.out.len()
-    let count = p.offsets.len()
-    p.out.push_str("xref\n0 $count\n0000000000 65535 f \n")
-    for i in 1..count {
-        let place: u64 = 1000000000
-        while place > 0 {
-            p.out.push_byte('0' + (p.offsets[i] / place % 10).to_u8())
-            place /= 10
-        }
-        p.out.push_str(" 00000 n \n")
-    }
-    p.out.push_str("trailer\n<< /Size $count /Root $catalog 0 R /Info $about 0 R >>\nstartxref\n$start\n%%EOF\n")
-    p.out
+    p.finish(catalog, about)
 }
 
 test "numbers have six digits and no exponent" {

@@ -83,7 +83,7 @@ priv fn parts_of(model: eeschema.erc.Model, gone: Set<u64> = Set.new()) -> Vec<P
     let whole: Map<str, u64> = Map.new()
     for i in 0..model.symbols.len() {
         let sym = model.symbols[i]
-        if sym.reference.is_empty() || sym.reference.starts_with("#") || sym.power || gone.contains(i) { continue }
+        if sym.reference.is_empty() || sym.reference.starts_with("#") || gone.contains(i) { continue }
         let several = sym.units.len() > 1
         if several && eeschema.erc.owned_elsewhere(model, i, gone) { continue }
         let key = "${sym.sheet} ${sym.reference}"
@@ -192,7 +192,7 @@ priv fn unit_pins(copy: LibCopy, unit: u64) -> Vec<str> {
 
 priv fn property_doc(name: str, value: str) -> Doc { doc("property", [("name", name.clone()), ("value", value.clone())]) }
 
-priv fn design_doc(model: eeschema.erc.Model, more: Extras, path: str, now: str) -> Doc {
+priv fn design_doc(model: eeschema.erc.Model, more: Extras, path: str, now: str, known: Map<str, str>) -> Doc {
     let d = doc("design", [])
     d.kids.push(text_doc("source", [], path))
     d.kids.push(text_doc("date", [], now))
@@ -200,6 +200,10 @@ priv fn design_doc(model: eeschema.erc.Model, more: Extras, path: str, now: str)
     for v in more.text_vars { d.kids.push(text_doc("textvar", [("name", v.0.clone())], v.1)) }
     let vars: Map<str, str> = Map.new()
     for v in more.text_vars { vars.insert(v.0.clone(), v.1.clone()) }
+    // Built-ins expand in the title block without creating project textvar entries.
+    for key in ["VCSHASH", "VCSSHORTHASH"] {
+        if known.lookup(key) is .Some(value) { vars.insert(key.clone(), value) }
+    }
     vars.insert("PROJECTNAME", if model.root.projectless { "" } else { more.project.clone() })
     vars.insert("CURRENT_DATE", (if now.len() > 10 { now[0..10].clone() } else { now.clone() }))
     for i in 0..model.sheets.len() {
@@ -444,7 +448,7 @@ priv fn component_doc(model: eeschema.erc.Model, more: Extras, part: Part, proje
     }
     c.kids.push(fields)
 
-    let (lib, name) = lib_part(shape)
+    let (lib, name) = if shape.asked.is_empty() { lib_part(shape) } else { split_lib_id(shape.asked) }
     c.kids.push(doc("libsource", [("lib", lib), ("part", name), ("description", model.symbols[voice].description.clone())]))
     for f in own_fields(model, more, [voice]) { c.kids.push(property_doc(f.0, f.1)) }
 
@@ -624,9 +628,33 @@ priv fn off_the_board(model: eeschema.erc.Model, more: Extras) -> Set<u64> {
     out
 }
 
-priv fn nets_doc(model: eeschema.erc.Model, more: Extras, sexpr: bool) -> Doc {
+/// The symbol or the sheet it is on is excluded from BOM.
+priv fn bom_leaves_out(model: eeschema.erc.Model, more: Extras) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let sheets: Vec<bool> = []
+    for k in 0..model.sheets.len() { sheets.push(above(model, more, k).flags[0]) }
+    for sym in model.symbols {
+        let gone = !sym.in_bom || sheets[sym.sheet]
+        if more.facts.get_view(facts_place(more, model.sheets[sym.sheet])) is .Some(facts) {
+            if facts.placed.get_view(sym.id) is .Some(p) && !p.in_bom { gone = true }
+        }
+        if gone { let _ = out.insert("${sym.sheet} ${sym.id}") }
+    }
+    out
+}
+
+priv fn off_the_bom(model: eeschema.erc.Model, more: Extras) -> Set<u64> {
+    if more.gone is .Some(gone) { return gone.clone() }
+    let out: Set<u64> = Set.new()
+    let left = bom_leaves_out(model, more)
+    for i in 0..model.symbols.len() { if left.contains("${model.symbols[i].sheet} ${model.symbols[i].id}") { let _ = out.insert(i) } }
+    out
+}
+
+priv fn nets_doc(model: eeschema.erc.Model, more: Extras, sexpr: bool, for_bom: bool = false) -> Doc {
     let d = doc("nets", [])
-    let rows = pad_rows(model, more, collect_rows(more.wired.clone() ?? model.clone(), if sexpr { board_leaves_out(model, more) } else { Set.new() }, true))
+    let left = if sexpr { board_leaves_out(model, more) } else if for_bom { bom_leaves_out(model, more) } else { Set.new() }
+    let rows = pad_rows(model, more, collect_rows(more.wired.clone() ?? model.clone(), left, true))
     // Each format sorts by the name it writes.
     if sexpr { rows.sort_by { a, b => str_num_cmp(a.name, b.name) } }
     else { rows.sort_by { a, b => str_num_cmp(a.name.replace("{slash}", "/"), b.name.replace("{slash}", "/")) } }
@@ -707,7 +735,11 @@ priv fn groups_doc(model: eeschema.erc.Model, more: Extras) -> Doc {
     for sh in model.sheets {
         let .Some(facts) = more.facts.get_view(facts_place(more, sh)) else { continue }
         let at = sheet_tstamps(sh.uuid_path)
-        for g in facts.groups {
+        let seen: Vec<(u64, u64)> = []
+        for k in 0..facts.groups.len() { seen.push((more.drawn.lookup("${sh.file} ${facts.groups[k].id.lower()}") ?? k, k)) }
+        seen.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+        for (_, k) in seen {
+            let g = facts.groups[k]
             let one = doc("group", [("name", g.name.clone()), ("uuid", "$at${g.id}"), ("lib_id", g.lib_id.clone())])
             let list = doc("members", [])
             for m in as_held(g.members) {
@@ -722,10 +754,17 @@ priv fn groups_doc(model: eeschema.erc.Model, more: Extras) -> Doc {
     d
 }
 
-priv fn export_doc(model: eeschema.erc.Model, more: Extras, path: str, project: str, now: str, sexpr: bool) -> Doc {
+priv fn export_doc(model: eeschema.erc.Model, more: Extras, path: str, project: str, now: str, sexpr: bool, known: Map<str, str>, for_bom: bool = false) -> Doc {
     let top = doc("export", [("version", "E")])
-    top.kids.push(design_doc(model, more, path, now))
-    let parts = parts_of(model, if sexpr { off_the_board(model, more) } else { Set.new() })
+    top.kids.push(design_doc(model, more, path, now, known))
+    let gone = if sexpr { off_the_board(model, more) } else if for_bom { off_the_bom(model, more) } else { Set.new() }
+    for i in 0..model.symbols.len() {
+        let sym = model.symbols[i]
+        let .Some(facts) = more.facts.get_view(facts_place(more, model.sheets[sym.sheet])) else { continue }
+        let .Some(placed) = facts.placed.get_view(sym.id) else { continue }
+        if placed.copy.is_empty() || (!facts.copies.is_empty() && facts.copies.get_view(placed.copy).is_none()) { let _ = gone.insert(i) }
+    }
+    let parts = parts_of(model, gone)
     let comps = doc("components", [])
     let copies: Map<str, LibCopy> = Map.new()
     // library, part, name of the copy
@@ -773,7 +812,7 @@ priv fn export_doc(model: eeschema.erc.Model, more: Extras, path: str, project: 
         known.kids.push(one)
     }
     top.kids.push(known)
-    top.kids.push(nets_doc(model, more, sexpr))
+    top.kids.push(nets_doc(model, more, sexpr, for_bom))
     if sexpr {
         let all = chains_doc(model, more)
         if !all.kids.is_empty() { top.kids.push(all) }
@@ -827,7 +866,7 @@ priv fn read_extras(model: eeschema.erc.Model, settings: eeschema.erc.Settings, 
         if texts.lookup(own) is .Some(src) { more.facts.insert(own, read_facts(src)) }
         if more.facts.contains(sh.file) { continue }
         let src = texts.lookup(sh.file) ?? ((try std.sys.Fs.read_text(sh.file)).ok() ?? "")
-        more.facts.insert(sh.file.clone(), read_facts(src))
+        more.facts.insert(sh.file.clone(), read_facts(eeschema.erc.as_read(src)))
     }
     // Two units come out the same whichever is drawn first.
     let wanted: Set<str> = Set.new()
@@ -840,6 +879,11 @@ priv fn read_extras(model: eeschema.erc.Model, settings: eeschema.erc.Settings, 
         if (try kicad_plot.symbol_order_of(path, kicad_plot.SchematicOptions { varied: settings.varied.clone(), answered: true }, model, wanted)).ok() is .Some(drawn) {
             for file in drawn.keys() { if drawn.get_view(file) is .Some(ids) { for k in 0..ids.len() { more.drawn.insert("$file ${ids[k]}", k) } } }
         }
+    }
+    // Several groups of a sheet come as KiCad's tree has them.
+    if more.facts.keys().any({ f => (more.facts.get_view(f) is .Some(own)) && own.groups.len() > 1 }) {
+        let held = kicad_plot.held_order(path, texts)
+        for place in held.keys() { if held.lookup(place) is .Some(k) && !more.drawn.contains(place) { more.drawn.insert(place.clone(), k) } }
     }
     for k in settings.text_vars.keys() { more.text_vars.push((k.clone(), settings.text_vars.lookup(k) ?? "")) }
     more.text_vars.sort_by { a, b => a.0.cmp(b.0) }

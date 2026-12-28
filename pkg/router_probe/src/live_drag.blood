@@ -1,0 +1,92 @@
+namespace router_probe.live_drag;
+
+@derive(std.Json)
+priv struct Move { seed: str, x: i64, y: i64, mouse: Vec<Vec<i64>> = [], shove: bool = false, also: Vec<str> = [] }
+
+priv fn layer_of(mask: u64) -> str {
+    for i in 0..64u64 { if pcbnew.board.has(mask,i) { return pcbnew.board.layer_name(i) } }
+    "-"
+}
+
+priv fn say(s: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$s\n") }
+
+// live_drag push BOARD QUERIES.json: lays the path of each query, one after
+// the other, making room for it, and prints the board. What gave way goes
+// to stderr.
+priv fn push(board: str,queries: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let src = std.sys.Fs.read_text(board) ?? ""
+    let .Ok(list) = try std.json.decode<Vec<str>>(std.sys.Fs.read_text(queries) ?? "") else { return 2 }
+    for k in 0..list.len() {
+        let input = list[k].clone()
+        let .Ok(b) = try pcbnew.board.parse(src) else { return 3 }
+        let snap = pcbnew.router.snapshot(move b)
+        let .Ok(reply) = try pcbnew.router.snapshot_preview(mut snap,false,input.replace("[\"IDS\"]","[]")) else { return 4 }
+        let .Ok(plan) = try std.json.decode<pcbnew.router.BoardShove>(reply ?? "") else { std.sys.Stdio.eprintln("$k refused"); continue }
+        let ids: Vec<str> = []
+        for i in 0..plan.ids_required { ids.push("f0000000-0000-4000-8000-0000${100+k}00${100+i}") }
+        let .Some(d) = pcbnew.router.plan_board_shove(mut snap,"push",0,input.replace("[\"IDS\"]",std.json.encode(ids)),pcbnew.coedit.LeaseRegistry.new()) else {
+            std.sys.Stdio.eprintln("$k refused")
+            continue
+        }
+        let .Ok(doc) = try kicad_doc.open(src) else { return 5 }
+        if pcbnew.router.commit_route(mut doc.doc,[],d,1) != "OK" { return 6 }
+        src = kicad_doc.render(doc) ?? ""
+        std.sys.Stdio.eprintln("$k reshaped ${plan.reshaped.len()} replaced ${plan.replaced.len()}")
+    }
+    say(src)
+    0
+}
+
+// live_drag BOARD MOVES.json: prints what each drag, on its own from the
+// board as it is, leaves of the dragged track's net. live_drag.py compares
+// that with what KiCad's editor saves. With `shove` it is the drag that
+// pushes other copper aside, and all copper that changed is printed.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() == 3 && args[0] == "push" { return push(args[1],args[2]) }
+        if args.len() != 2 && args.len() != 3 { return 1 }
+        // With the rules of a project, if its file is given too.
+        let pro = if args.len() == 3 { std.sys.Fs.read_text(args[2]) ?? "" } else { "" }
+        let src = std.sys.Fs.read_text(args[0]) ?? ""
+        let .Ok(moves) = try std.json.decode<Vec<Move>>(std.sys.Fs.read_text(args[1]) ?? "") else { return 2 }
+        let .Ok(board) = try pcbnew.board.parse(src) else { return 3 }
+        let slots: Map<str,u64> = Map.new()
+        for i in 0..board.items.len() { slots.insert(board.items[i].uuid.clone(),i) }
+        let nets: Vec<str> = []
+        for n in board.nets { nets.push(if n.name.is_empty() { "-" } else { n.name.clone() }) }
+        let snap = pcbnew.router.snapshot(board)
+        let k = 0u64
+        for m in moves {
+            let .Some(seed) = slots.lookup(m.seed) else { return 4 }
+            let via = pcbnew.router.board_view(snap).items[seed].kind == .Via
+            if m.shove || via || !m.also.is_empty() {
+                let way: Vec<pcbnew.router.Point> = []
+                for p in m.mouse { way.push(pcbnew.router.Point { x:p[0],y:p[1] }) }
+                let seeds: Vec<u64> = [seed]
+                for id in m.also { let .Some(i) = slots.lookup(id) else { return 4 }; seeds.push(i) }
+                let plan = if seeds.len() > 1 { pcbnew.router.preview_segments_drag(mut snap,seeds,way,pro,"",m.shove,true) } else if via { pcbnew.router.preview_via_follow(mut snap,seed,way,pro,"",m.shove,true,true) } else { pcbnew.router.preview_segment_shove(mut snap,seed,way,pro,"",true) }
+                if plan is .Some(p) {
+                    say("$k moved")
+                    for id in p.tracks.removed { say("$k - $id") }
+                    for s in p.tracks.changed { say("$k + ${s.a.x} ${s.a.y} ${s.b.x} ${s.b.y} ${s.trace.width} ${nets[s.trace.net.to_u64()]} ${layer_of(s.trace.layers)}") }
+                    for c in p.tracks.arcs { say("$k a ${c.a.x} ${c.a.y} ${c.mid.x} ${c.mid.y} ${c.b.x} ${c.b.y} ${c.trace.width} ${nets[c.trace.net.to_u64()]} ${layer_of(c.trace.layers)}") }
+                    for v in p.vias { say("$k v ${v.id} ${v.to.x} ${v.to.y} ${nets[v.net.to_u64()]}") }
+                } else { say("$k same") }
+                k += 1
+                continue
+            }
+            let way: Vec<pcbnew.router.Point> = []
+            for p in m.mouse { way.push(pcbnew.router.Point { x:p[0],y:p[1] }) }
+            let plan = if m.mouse.is_empty() { pcbnew.router.preview_segment_drag(mut snap,seed,pcbnew.router.Point { x:m.x,y:m.y },pro,"") } else { pcbnew.router.preview_segment_walk(mut snap,seed,way,pro,"",true) }
+            if plan is .Some(p) {
+                say("$k moved")
+                for id in p.removed { say("$k - $id") }
+                for s in p.changed { say("$k + ${s.a.x} ${s.a.y} ${s.b.x} ${s.b.y} ${s.trace.width} ${nets[s.trace.net.to_u64()]} ${layer_of(s.trace.layers)}") }
+                for c in p.arcs { say("$k a ${c.a.x} ${c.a.y} ${c.mid.x} ${c.mid.y} ${c.b.x} ${c.b.y} ${c.trace.width} ${nets[c.trace.net.to_u64()]} ${layer_of(c.trace.layers)}") }
+            } else { say("$k same") }
+            k += 1
+        }
+    }
+    0
+}

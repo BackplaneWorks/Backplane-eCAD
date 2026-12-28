@@ -13,6 +13,7 @@ const RULE_AREA: u64 = 1
 const SHEET: u64 = 2
 const GROUP: u64 = 3
 const CLASS: u64 = 4
+const DESIGN_BLOCK: u64 = 5
 
 @derive(Copy, std.Json)
 pub struct Offset { pub x_nm: i64 = 0, pub y_nm: i64 = 0 }
@@ -46,6 +47,15 @@ pub struct Request {
     pub dry_run: bool = false
     /// Any text not used before; the uuids of new items follow from it.
     pub seed: str = ""
+    /// Design-block apply mode (off by default; ordinary Repeat Layout is unchanged).
+    pub design_block_mode: bool = false
+    /// Exact UUIDs of the source design-block items when `design_block_mode` is true.
+    pub source_item_ids: Vec<str> = []
+    /// Target group UUID when `design_block_mode` is true and `targets` is empty.
+    pub target_group_id: str = ""
+    /// Temporary auto-net names isolated for the appended design block; unmapped temporary
+    /// nets are cleared to no-net, while other unmapped nets keep their net.
+    pub temporary_nets: Vec<str> = []
 }
 
 @derive(std.Json)
@@ -481,6 +491,8 @@ priv struct Area {
     /// Entry of the rule area on the board, or `NONE`.
     zone: u64 = NONE
     parts: std.BTreeSet<u64>
+    /// Exact entry indices for `DESIGN_BLOCK` sources; empty for all other channel kinds.
+    items: std.BTreeSet<u64>
     group: u64 = NONE
     at: pcbnew.geom.P
     ring: Vec<pcbnew.geom.P>
@@ -492,7 +504,7 @@ priv fn Area.scratch(a: Area) -> bool { a.zone == NONE }
 priv fn Area.shown(a: Area) -> str { if a.zone != NONE && a.name != "" { a.name.clone() } else { a.origin.clone() } }
 
 priv fn area(kind: u64, from: u64, origin: str) -> Area {
-    Area { kind, from, origin: origin.clone(), name: origin.clone(), parts: std.BTreeSet.new(), at: pcbnew.geom.pt(0, 0), ring: [] }
+    Area { kind, from, origin: origin.clone(), name: origin.clone(), parts: std.BTreeSet.new(), items: std.BTreeSet.new(), at: pcbnew.geom.pt(0, 0), ring: [] }
 }
 
 priv fn same(a: std.BTreeSet<u64>, b: std.BTreeSet<u64>) -> bool {
@@ -761,9 +773,92 @@ priv fn squared(h: Vec<pcbnew.geom.P>) -> Vec<pcbnew.geom.P> {
     out
 }
 
+/// Squared convex hull of the inflated bounding boxes of `entries` (matches KiCad's
+/// `generateBoundingBox` in `ApplyDesignBlockLayout`).
+priv fn Sheet.box_hull(s: Sheet, entries: std.BTreeSet<u64>) -> Vec<pcbnew.geom.P> {
+    let pts: Vec<pcbnew.geom.P> = []
+    for e in entries.to_vec_cloned() {
+        let q = s.box_of(e)
+        if q.x1 < q.x0 { continue }
+        for p in corners(pcbnew.geom.box_grow(q, MARGIN)) { pts.push(p) }
+    }
+    let ring = squared(hull(move pts))
+    if ring.len() < 3 {
+        let q = pcbnew.geom.box_empty()
+        for e in entries.to_vec_cloned() { q = pcbnew.geom.box_union(q, s.box_of(e)) }
+        if q.x1 < q.x0 { q = span(0, 0, 0, 0) }
+        ring = corners(pcbnew.geom.box_grow(q, MARGIN))
+    }
+    ring
+}
+
+/// Builds a `DESIGN_BLOCK` source area from the exact appended item UUIDs.
+priv fn Sheet.design_block_source(s: Sheet, name: str, ids: Vec<str>) -> Area fails { Refused } {
+    if ids.is_empty() { fail Refused { why: "the design block's board layout is empty" } }
+    let by_id: Map<str, u64> = Map.new()
+    for e in 0..s.entries.len() {
+        if s.entries[e].uuid != "" { by_id.insert(s.entries[e].uuid.lower(), e) }
+    }
+    let label = if name != "" { name.clone() } else { "design_block" }
+    let a = area(DESIGN_BLOCK, DESIGN_BLOCK, label)
+    a.asked = name.clone()
+    a.layers = pcbnew.board.ALL_CU
+    let missing: u64 = 0
+    let first_missing = ""
+    for raw in ids {
+        let .Some(e) = by_id.lookup(raw.lower()) else {
+            if missing == 0 { first_missing = raw.clone() }
+            missing += 1
+            continue
+        }
+        a.items.insert(e)
+        if s.entries[e].sort == .Footprint { a.parts.insert(s.fp(e)) }
+        if s.entries[e].sort == .Generator {
+            let k = s.set_of(e)
+            if k != NONE { for m in s.sets[k].members { a.items.insert(m) } }
+        }
+    }
+    if missing > 0 {
+        fail Refused { why: "design block source item '$first_missing' not found on board ($missing missing)" }
+    }
+    if a.items.is_empty() { fail Refused { why: "the design block's board layout is empty" } }
+    a.ring = s.box_hull(a.items)
+    a.at = centre(ring_box(a.ring))
+    a
+}
+
+/// Resolves a target group for `DESIGN_BLOCK` apply by UUID first, then by exact group name.
+priv fn Sheet.design_block_target(s: Sheet, name: str) -> Area fails { Refused } {
+    let want = name.lower()
+    let found = NONE
+    for k in 0..s.sets.len() {
+        if s.sets[k].generated { continue }
+        if s.entries[s.sets[k].entry].uuid.lower() == want {
+            found = k
+            break
+        }
+    }
+    if found == NONE { found = s.group_named(name, false) }
+    if found == NONE { fail Refused { why: "target group '$name' not found" } }
+    let gname = s.sets[found].name.clone()
+    let t = area(GROUP, GROUP, gname)
+    t.asked = name.clone()
+    t.group = found
+    t.layers = pcbnew.board.ALL_CU
+    let members: std.BTreeSet<u64> = std.BTreeSet.new()
+    for e in s.sets[found].members {
+        members.insert(e)
+        if s.entries[e].sort == .Footprint { t.parts.insert(s.fp(e)) }
+    }
+    t.items = members.clone()
+    t.ring = s.box_hull(members)
+    t.at = centre(ring_box(t.ring))
+    t
+}
+
 /// Gives a sheet, group or class the outline KiCad would draw around it.
 priv fn Sheet.surround(s: Sheet, mut a: Area) {
-    if a.zone != NONE { return }
+    if a.zone != NONE || a.from == DESIGN_BLOCK || !a.ring.is_empty() { return }
     let picked: std.BTreeSet<u64> = std.BTreeSet.new()
     if a.from == GROUP { for g in s.sets { if !g.generated && pcbnew.rules.wild(a.origin, g.name) { for e in g.members { picked.insert(e) } } } }
     if picked.is_empty() {
@@ -929,6 +1024,10 @@ priv fn Sheet.linked(s: Sheet, a: Area) -> u64 {
 /// Tracks, vias and copper graphics of a channel, before nets are looked at.
 priv fn Sheet.routing(s: Sheet, a: Area) -> Vec<u64> {
     let out: Vec<u64> = []
+    if a.from == DESIGN_BLOCK {
+        for e in a.items.to_vec_cloned() { if s.wired(e) && !s.in_generator(e) { out.push(e) } }
+        return out
+    }
     let g = s.linked(a)
     if g != NONE {
         for e in s.held(g) { if s.wired(e) && !s.in_generator(e) { out.push(e) } }
@@ -986,6 +1085,10 @@ priv fn Sheet.run(s: Sheet, a: Area, nets: Set<u64>, strict: bool) -> Vec<u64> {
 /// Zones and unconnected graphics of a channel.
 priv fn Sheet.others(s: Sheet, a: Area) -> Vec<u64> {
     let out: Vec<u64> = []
+    if a.from == DESIGN_BLOCK {
+        for e in a.items.to_vec_cloned() { if (s.entries[e].sort is .Zone | .Drawing) && !s.wired(e) { out.push(e) } }
+        return out
+    }
     let g = s.linked(a)
     if g == NONE && a.zone == NONE && a.from == GROUP {
         g = a.group
@@ -1073,6 +1176,9 @@ priv fn Sheet.rails(s: Sheet, areas: Vec<Area>) -> Set<u64> {
 priv struct Paired { pairs: Vec<pcbnew.topo_match.Edge>, reasons: Vec<str> }
 
 priv fn Sheet.pair(s: Sheet, a: Area, t: Area, rails: Set<u64>, names: [str]) -> Paired {
+    if a.from == DESIGN_BLOCK && a.parts.is_empty() && t.parts.is_empty() {
+        return Paired { pairs: [], reasons: [] }
+    }
     let shared: std.BTreeSet<u64> = std.BTreeSet.new()
     for f in a.parts.to_vec_cloned() { if t.parts.contains(f) { shared.insert(f) } }
     if !shared.is_empty() {
@@ -1177,6 +1283,10 @@ priv struct Work {
     /// First the board's own groups, in the order of `Sheet.sets`, then new ones.
     sets: Vec<Cluster>
     home: Map<str, u64>
+    /// Net codes of temporary auto-nets isolated for `design_block_mode`.
+    temp_nets: Set<u64>
+    /// Zone names already used on the board or created earlier in this run (used in `design_block_mode`).
+    zone_names: Set<str>
     count: u64 = 0
     salt: u64
 }
@@ -1252,11 +1362,30 @@ priv fn Work.drop(mut w: Work, mut d: Delta, e: u64) {
 priv fn Work.add(mut w: Work, mut d: Delta, move t: kicad_sexpr.Tree, sort: Sort) -> str {
     let id = w.uuid()
     let out = pcbnew.turn.set(t.without(["tstamp", "id"]), kicad_sexpr.strings("uuid", [id.clone()]))
-    if sort == .Zone { if t.value("name", 0) != "" { out = out.with("name", kicad_sexpr.strings("name", [w.s.zone_name(t.value("name", 0))])) } }
+    if sort == .Zone { if t.value("name", 0) != "" {
+        let zname = if w.r.design_block_mode { w.next_zone_name(t.value("name", 0)) } else { w.s.zone_name(t.value("name", 0)) }
+        out = out.with("name", kicad_sexpr.strings("name", [move zname]))
+    } }
     w.made.push(New { tree: move out, uuid: id.clone(), sort })
     d.groupable.push(id.clone())
     d.created.push(id.clone())
     id
+}
+
+/// A zone name not used on the board or by any zone created earlier in this run.
+priv fn Work.next_zone_name(mut w: Work, name: str) -> str {
+    if !w.zone_names.contains(name) {
+        w.zone_names.insert(name.clone())
+        return name.clone()
+    }
+    let i = name.len()
+    while i > 0 && name.byte(i - 1) >= '0' && name.byte(i - 1) <= '9' { i -= 1 }
+    let root = if i < name.len() && i > 1 && name.byte(i - 1) == '_' { name[0..i - 1].clone() } else { name.clone() }
+    let k: u64 = 1
+    while w.zone_names.contains("${root}_$k") { k += 1 }
+    let out = "${root}_$k"
+    w.zone_names.insert(out.clone())
+    out
 }
 
 /// A zone name no zone of the board has yet: "GND", then "GND_1".
@@ -1283,9 +1412,17 @@ priv fn own_layer(layers: u64) -> u64 {
 }
 
 /// A copy of an item with the target's net.
-priv fn Work.copied(w: Work, e: u64, m: pcbnew.turn.Motion, nets: Map<u64, u64>) -> kicad_sexpr.Tree {
+/// In design-block mode, unmapped copper nets are cleared to no-net when nothing was matched
+/// (`clear_unmapped`) or the net is a temporary isolated auto-net; other unmapped nets stay.
+priv fn Work.copied(w: Work, e: u64, m: pcbnew.turn.Motion, nets: Map<u64, u64>, clear_unmapped: bool) -> kicad_sexpr.Tree {
     let t = pcbnew.turn.turned(w.s.tree(e), m)
-    match nets.lookup(w.s.net(e)) { .Some(n) => w.s.with_net(t, w.s.b.nets[n].name), .None => t }
+    let ref_net = w.s.net(e)
+    match nets.lookup(ref_net) {
+        .Some(n) => w.s.with_net(t, if w.r.design_block_mode && n == 0 { "" } else { w.s.b.nets[n].name })
+        .None => if w.r.design_block_mode && (w.s.wired(e) || w.s.entries[e].sort == .Zone) && (clear_unmapped || w.temp_nets.contains(ref_net)) {
+            w.s.with_net(t, "")
+        } else { t }
+    }
 }
 
 /// Which copies would short to copper of another net. `tests` are finished copies, `more` copper beside the board's.
@@ -1385,9 +1522,12 @@ priv fn Work.repeat_on(mut w: Work, a: Area, t: Area, pairs: Vec<pcbnew.topo_mat
             have.insert(a.zone)
         }
     }
+    let db_mode = a.from == DESIGN_BLOCK
+    let clear_unmapped = db_mode && pairs.is_empty()
+    let skip_layers = db_mode && t.from == GROUP
     if o.tracks {
-        let old = w.s.run(t, to_nets, w.r.connected_routing_only)
-        let fresh = w.s.run(a, from_nets, w.r.connected_routing_only)
+        let old = if db_mode { w.s.routing(t) } else { w.s.run(t, to_nets, w.r.connected_routing_only) }
+        let fresh = if db_mode { w.s.routing(a) } else { w.s.run(a, from_nets, w.r.connected_routing_only) }
         fresh.sort()
         let near: std.BTreeSet<u64> = std.BTreeSet.new()
         for f in t.parts.to_vec_cloned() { for q in w.s.pads[f] { near.insert(w.s.b.items[q].net) } }
@@ -1396,7 +1536,7 @@ priv fn Work.repeat_on(mut w: Work, a: Area, t: Area, pairs: Vec<pcbnew.topo_mat
             own.insert(e)
             if w.s.wired(e) || w.s.entries[e].sort == .Zone { near.insert(w.s.net(e)) }
         } }
-        if w.s.linked(t) != NONE {
+        if !db_mode && w.s.linked(t) != NONE {
             // Shared buses stay: only nets that hardly leave the channel are cleared.
             let outside: Map<u64, u64> = Map.new()
             for f in 0..w.s.b.fps.len() {
@@ -1410,21 +1550,24 @@ priv fn Work.repeat_on(mut w: Work, a: Area, t: Area, pairs: Vec<pcbnew.topo_mat
             near = move few
         }
         for e in old {
+            if db_mode && a.items.contains(e) { continue }
             if t.group != NONE && !own.contains(e) {
                 let n = w.s.net(e)
                 if w.s.entries[e].group != NONE || w.s.locked(e) || n == 0 || !near.contains(n) { continue }
             }
+            if db_mode && w.r.connected_routing_only && !to_nets.contains(w.s.net(e)) { continue }
             if (w.s.locked(e) && !o.locked) || !has(t.layers, own_layer(w.s.entries[e].layers)) { continue }
             w.drop(mut d, e)
         }
         let made: Vec<(u64, kicad_sexpr.Tree)> = []
         let out: Vec<u64> = []
         for e in fresh {
+            if db_mode && w.r.connected_routing_only && !from_nets.contains(w.s.net(e)) { continue }
             let l = own_layer(w.s.entries[e].layers)
             if (w.s.locked(e) && !o.locked) || !has(a.layers, l) || !has(t.layers, l) { continue }
             let it = w.s.b.items[w.s.entries[e].item]
             if !it.shapes.is_empty() && crosses(w.s.b.geo, ref_ring, it.shapes[0].span) { out.push(made.len()) }
-            made.push((e, w.copied(e, m, nets)))
+            made.push((e, w.copied(e, m, nets, clear_unmapped)))
         }
         let skip: Set<u64> = Set.new()
         if !out.is_empty() {
@@ -1445,23 +1588,28 @@ priv fn Work.repeat_on(mut w: Work, a: Area, t: Area, pairs: Vec<pcbnew.topo_mat
                 have.insert(e)
             }
         }
-        w.generators(mut d, a, t, m, o, nets)
+        w.generators(mut d, a, t, m, o, nets, clear_unmapped)
     }
     if o.zones || o.drawings {
         for e in w.s.others(t) {
+            if db_mode && a.items.contains(e) { continue }
             let z = w.s.entries[e].sort == .Zone
             if (w.s.locked(e) && !o.locked) || !(if z { o.zones } else { o.drawings }) { continue }
             // What an earlier target changed stays.
             if w.changed.contains(e) { continue }
-            if z { if !lies_in(t.layers, w.s.entries[e].layers) { continue } } else if !has(t.layers, w.s.entries[e].layers) { continue }
+            if !skip_layers {
+                if z { if !lies_in(t.layers, w.s.entries[e].layers) { continue } } else if !has(t.layers, w.s.entries[e].layers) { continue }
+            }
             w.drop(mut d, e)
         }
         for e in w.s.others(a) {
             let z = w.s.entries[e].sort == .Zone
             if (w.s.locked(e) && !o.locked) || !(if z { o.zones } else { o.drawings }) { continue }
-            let l = w.s.entries[e].layers
-            if z { if !lies_in(a.layers, l) || !lies_in(t.layers, l) { continue } } else if !has(a.layers, l) || !has(t.layers, l) { continue }
-            let id = w.add(mut d, w.copied(e, m, nets), w.s.entries[e].sort)
+            if !skip_layers {
+                let l = w.s.entries[e].layers
+                if z { if !lies_in(a.layers, l) || !lies_in(t.layers, l) { continue } } else if !has(a.layers, l) || !has(t.layers, l) { continue }
+            }
+            let id = w.add(mut d, w.copied(e, m, nets, clear_unmapped), w.s.entries[e].sort)
             if keep {
                 if w.s.entries[e].group != NONE { twins.push((e, id.clone())) }
                 have.insert(e)
@@ -1474,7 +1622,7 @@ priv fn Work.repeat_on(mut w: Work, a: Area, t: Area, pairs: Vec<pcbnew.topo_mat
             let f = w.s.of_fp[p.b]
             let l = w.s.entries[e].layers
             if !has(a.layers, l) || !has(t.layers, l) { continue }
-            if w.s.linked(a) == NONE && !w.s.reaches(p.a, ref_ring) { continue }
+            if !db_mode && w.s.linked(a) == NONE && !w.s.reaches(p.a, ref_ring) { continue }
             if w.s.locked(f) && !o.locked { continue }
             let was = w.changed.lookup(f) ?? w.s.tree(f)
             w.changed.insert(f, pcbnew.turn.placed(w.s.tree(e), was, m, w.s.b.copper))
@@ -1526,7 +1674,8 @@ priv fn Sheet.reaches(s: Sheet, f: u64, ring: pcbnew.outline.Area) -> bool {
 }
 
 /// Tuning patterns go over whole, with their tracks.
-priv fn Work.generators(mut w: Work, mut d: Delta, a: Area, t: Area, m: pcbnew.turn.Motion, o: Options, nets: Map<u64, u64>) {
+priv fn Work.generators(mut w: Work, mut d: Delta, a: Area, t: Area, m: pcbnew.turn.Motion, o: Options, nets: Map<u64, u64>, clear_unmapped: bool) {
+    let db_mode = a.from == DESIGN_BLOCK
     let ga = w.s.linked(a)
     let gt = w.s.linked(t)
     let fresh: Vec<u64> = []
@@ -1534,9 +1683,16 @@ priv fn Work.generators(mut w: Work, mut d: Delta, a: Area, t: Area, m: pcbnew.t
     for k in 0..w.s.sets.len() {
         if !w.s.sets[k].generated { continue }
         let above = w.s.above(w.s.sets[k].entry)
-        let mine = if ga != NONE { above.contains(ga) } else { w.s.sets[k].tuning && w.s.meets(k, a) }
+        let mine = if db_mode { a.items.contains(w.s.sets[k].entry) } else if ga != NONE { above.contains(ga) } else { w.s.sets[k].tuning && w.s.meets(k, a) }
         if mine { fresh.push(k) }
-        if if gt != NONE { above.contains(gt) } else { w.s.sets[k].tuning && !mine && w.s.meets(k, t) } { old.push(k) }
+        let theirs = if db_mode {
+            !mine && t.group != NONE && above.contains(t.group)
+        } else if gt != NONE {
+            above.contains(gt)
+        } else {
+            w.s.sets[k].tuning && !mine && w.s.meets(k, t)
+        }
+        if theirs { old.push(k) }
     }
     for k in old {
         let e = w.s.sets[k].entry
@@ -1549,7 +1705,7 @@ priv fn Work.generators(mut w: Work, mut d: Delta, a: Area, t: Area, m: pcbnew.t
         if w.s.locked(e) && !o.locked { continue }
         let ids: Vec<str> = []
         for x in w.s.sets[k].members.clone() {
-            let id = w.add(mut d, w.copied(x, m, nets), w.s.entries[x].sort)
+            let id = w.add(mut d, w.copied(x, m, nets, clear_unmapped), w.s.entries[x].sort)
             ids.push(move id)
             d.groupable.truncate(d.groupable.len() - 1)
         }
@@ -1686,7 +1842,7 @@ priv fn sorted(v: Vec<str>) -> Vec<str> {
 
 /// Does what the request asks.
 pub fn replicate(move r: Request) -> Reply fails { Refused } {
-    if r.source == "" { fail Refused { why: "ReplicateLayout needs a non-empty `source` channel" } }
+    if !r.design_block_mode && r.source == "" { fail Refused { why: "ReplicateLayout needs a non-empty `source` channel" } }
     let o = Options {
         placement: r.copy_placement ?? true, tracks: r.copy_tracks ?? true, zones: r.copy_zones ?? true
         drawings: r.copy_drawings ?? true, locked: r.include_locked ?? true
@@ -1697,8 +1853,13 @@ pub fn replicate(move r: Request) -> Reply fails { Refused } {
     let s = open(r.board)?
     let on = s.placed()
     let may = s.possible()
-    let a = s.resolve(r.source, r.source_kind, on, may)?
-    if a.parts.is_empty() { fail Refused { why: "source channel '${r.source}' contains no footprints" } }
+    let a = if r.design_block_mode {
+        s.design_block_source(r.source, r.source_item_ids)?
+    } else {
+        let x = s.resolve(r.source, r.source_kind, on, may)?
+        if x.parts.is_empty() { fail Refused { why: "source channel '${r.source}' contains no footprints" } }
+        move x
+    }
     let anchor = NONE
     if r.anchor_id != "" {
         if !is_uuid(r.anchor_id) { fail Refused { why: "invalid anchor_id '${r.anchor_id}'" } }
@@ -1714,7 +1875,23 @@ pub fn replicate(move r: Request) -> Reply fails { Refused } {
     // The source comes first, then the targets.
     let areas: Vec<Area> = [a.clone()]
     let wants: Vec<Target> = []
-    if !r.targets.is_empty() {
+    if r.design_block_mode {
+        let req_targets = r.targets.clone()
+        if req_targets.is_empty() && r.target_group_id != "" {
+            req_targets.push(Target { name: r.target_group_id.clone(), kind: GROUP })
+        }
+        for t in req_targets {
+            if t.name == "" { fail Refused { why: "ReplicateTarget.name must not be empty" } }
+            let x = s.design_block_target(t.name)?
+            for i in 1..areas.len() {
+                if x.group != NONE && x.group == areas[i].group {
+                    fail Refused { why: "duplicate target '${t.name}'" }
+                }
+            }
+            areas.push(move x)
+            wants.push(t.clone())
+        }
+    } else if !r.targets.is_empty() {
         for t in r.targets {
             if t.name == "" { fail Refused { why: "ReplicateTarget.name must not be empty" } }
             let x = s.resolve(t.name, t.kind, on, may)?
@@ -1762,6 +1939,14 @@ pub fn replicate(move r: Request) -> Reply fails { Refused } {
     let moves: Vec<pcbnew.turn.Motion> = []
     for i in 1..areas.len() {
         let res = Result { target: areas[i].asked.clone(), resolved_kind: areas[i].kind }
+        if r.design_block_mode && areas[i].group != NONE && s.sets[areas[i].group].members.is_empty() {
+            res.error_message = "the group has no items"
+            reply.failed_count += 1
+            pairs.push([])
+            moves.push(pcbnew.turn.Motion { deg: 0.0, by: pcbnew.geom.pt(0, 0) })
+            reply.results.push(move res)
+            continue
+        }
         let got = s.pair(areas[0], areas[i], rails, names)
         if !got.reasons.is_empty() {
             res.error_message = got.reasons[0].clone()
@@ -1774,7 +1959,8 @@ pub fn replicate(move r: Request) -> Reply fails { Refused } {
             reply.succeeded_count += 1
             let p = got.pairs.clone()
             p.sort_by { x, y => natural(s.b.fps[x.a].reference, s.b.fps[y.a].reference).then(s.b.items[s.b.fps[x.a].item].uuid.cmp(s.b.items[s.b.fps[y.a].item].uuid)) }
-            let m = s.motion(areas[0], areas[i], wants[i - 1], anchor, p)
+            let eff_anchor = if r.design_block_mode && anchor == NONE && !p.is_empty() { s.anchor_pair(p, NONE).a } else { anchor }
+            let m = s.motion(areas[0], areas[i], wants[i - 1], eff_anchor, p)
             res.displacement = .Some(Offset { x_nm: m.by.x, y_nm: m.by.y })
             res.rotation = .Some(m.deg)
             for e in p {
@@ -1792,7 +1978,15 @@ pub fn replicate(move r: Request) -> Reply fails { Refused } {
     if r.dry_run || reply.succeeded_count == 0 { return move reply }
     let salt: u64 = 0xcbf29ce484222325
     for i in 0..r.seed.len() { salt = (salt ^ r.seed.byte(i).to_u64()).wrapping_mul(0x100000001b3) }
-    let w = Work { s: move s, r: move r, changed: Map.new(), gone: std.BTreeSet.new(), made: [], sets: [], home: Map.new(), salt }
+    let temp_nets: Set<u64> = Set.new()
+    if r.design_block_mode && !r.temporary_nets.is_empty() {
+        let want_tmp: Set<str> = Set.new()
+        for n in r.temporary_nets { want_tmp.insert(n.clone()) }
+        for code in 0..s.b.nets.len() { if want_tmp.contains(s.b.nets[code].name) { temp_nets.insert(code) } }
+    }
+    let zone_names: Set<str> = Set.new()
+    for z in s.b.zones { zone_names.insert(z.name.clone()) }
+    let w = Work { s: move s, r: move r, changed: Map.new(), gone: std.BTreeSet.new(), made: [], sets: [], home: Map.new(), temp_nets: move temp_nets, zone_names: move zone_names, salt }
     for k in 0..w.s.sets.len() {
         let ids: Vec<str> = []
         for e in w.s.sets[k].members {
@@ -1806,7 +2000,7 @@ pub fn replicate(move r: Request) -> Reply fails { Refused } {
     for _ in areas { made.push(NONE) }
     let layers: Vec<str> = []
     for l in 0..64 { if pcbnew.board.has(w.s.b.enabled, l) { layers.push(pcbnew.board.layer_name(l)) } }
-    let create = w.r.create_rule_areas || w.r.link_areas
+    let create = !w.r.design_block_mode && (w.r.create_rule_areas || w.r.link_areas)
     for i in 1..areas.len() {
         if !reply.results[i - 1].ok { continue }
         let m = moves[i - 1]
@@ -1822,7 +2016,9 @@ pub fn replicate(move r: Request) -> Reply fails { Refused } {
             let _ = id
             made[i] = w.made.len() - 1
         }
-        if w.r.group_items { w.gather(mut d, areas[i]) }
+        if w.r.design_block_mode && areas[i].group != NONE {
+            w.gather_preserving_nested(mut d, areas[i].group)
+        } else if w.r.group_items { w.gather(mut d, areas[i]) }
         w.report(d, mut reply.results[i - 1])
     }
     if create && areas[0].zone == NONE {
@@ -1855,6 +2051,28 @@ priv fn Work.tell(mut w: Work, mut d: Delta, g: u64) {
     if w.sets[g].told { return }
     w.sets[g].told = true
     d.modified.push(w.sets[g].uuid.clone())
+}
+
+/// Whether `id` is already a member of group `target` (directly or via a nested group).
+priv fn Work.inside_group(w: Work, id: str, target: u64) -> bool {
+    let at = id.clone()
+    for _ in 0..w.sets.len() {
+        let .Some(k) = w.home.lookup(at) else { return false }
+        if k == target { return true }
+        at = w.sets[k].uuid.clone()
+    }
+    false
+}
+
+/// Adds newly copied items to target group `k` without pulling items out of nested groups
+/// (matches KiCad `RepeatLayout` for `GROUP_PLACEMENT` targets in design-block apply).
+priv fn Work.gather_preserving_nested(mut w: Work, mut d: Delta, k: u64) {
+    w.tell(mut d, k)
+    for id in d.groupable.clone() {
+        if w.inside_group(id, k) { continue }
+        if w.home.lookup(id) is .Some(h) { if w.s.sets.len() > h && w.s.sets[h].generated { continue } }
+        w.join(k, id)
+    }
 }
 
 /// Puts everything a target got into one group.

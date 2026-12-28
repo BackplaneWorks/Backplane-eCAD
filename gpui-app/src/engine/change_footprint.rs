@@ -512,9 +512,21 @@ struct Updated {
 
 /// `old` with the pads and drawing of `new`, which stands at the same angle and side, and what else is
 /// taken. It is another footprint when their names differ.
+#[cfg(test)]
 fn updated(old: &Sexpr, new: &Sexpr, how: &Taking) -> R<Updated> {
-    if old.get("transform").is_none() && [old, new].iter().any(|f| f.get("zone").is_some()) {
-        return Err("The board is in an older file format. Save it first".into());
+    updated_for(old, new, how, None)
+}
+fn updated_for(old: &Sexpr, new: &Sexpr, how: &Taking, board_version: Option<i64>) -> R<Updated> {
+    // The zones and points of older boards are in board coordinates, so those are compared as newer ones have them.
+    if old.get("transform").is_none() && [old, new].iter().any(|f| f.get("zone").is_some() || f.get("point").is_some()) {
+        let [mut o, mut n] = [old, new].map(Clone::clone);
+        clipboard::placed_as(&mut o, true)?;
+        clipboard::placed_as(&mut n, true)?;
+        let mut done = updated_for(&o, &n, how, board_version)?;
+        if let Some(part) = &mut done.part {
+            clipboard::placed_as(part, false)?;
+        }
+        return Ok(done);
     }
     let mut what: BTreeSet<&'static str> = BTreeSet::new();
     let pads = |fp: &Sexpr| fp.all("pad").cloned().collect::<Vec<_>>();
@@ -527,7 +539,7 @@ fn updated(old: &Sexpr, new: &Sexpr, how: &Taking) -> R<Updated> {
         what.insert("place");
         if degrees != 0. {
             let mut n = new.clone();
-            board_edits::set_footprint_angle(&mut n, turn(&out))?;
+            board_edits::set_footprint_angle_with(&mut n, turn(&out), board_version)?;
             turned = Some(n);
         }
     }
@@ -839,6 +851,7 @@ pub struct Shelf {
     pub parts: Vec<Placed>,
     library: HashMap<Stand, R<Sexpr>>,
     to: Option<String>,
+    board_version: Option<i64>,
 }
 impl Shelf {
     fn stand(&self, part: &Sexpr) -> Stand {
@@ -851,11 +864,11 @@ impl Shelf {
             out.parts += 1;
             let key = self.stand(&p.node);
             let new = self.library.get(&key).cloned().unwrap_or_else(|| Err("not looked up".into()));
-            let made = new.and_then(|mut new| match updated(&p.node, &new, how)? {
+            let made = new.and_then(|mut new| match updated_for(&p.node, &new, how, self.board_version)? {
                 // What is new in it gets ids of its own in each part.
                 Updated { part: Some(_), .. } => {
                     placement::renew(&mut new);
-                    updated(&p.node, &new, how)
+                    updated_for(&p.node, &new, how, self.board_version)
                 }
                 same => Ok(same),
             });
@@ -879,7 +892,11 @@ impl Doc {
             return Err("Only a board has footprints".into());
         }
         let chosen = ids.iter().map(|&id| self.get(id).map(|t| (t.uuid_hi, t.uuid_lo))).collect::<R<BTreeSet<_>>>()?;
-        let mut out = Shelf { to: to.map(str::to_owned), ..Default::default() };
+        let mut out = Shelf {
+            to: to.map(str::to_owned),
+            board_version: self.file_version().ok(),
+            ..Default::default()
+        };
         for t in self.items.iter().filter(|t| t.kind == KB_ITEM_FOOTPRINT) {
             let key = (t.uuid_hi, t.uuid_lo);
             if !chosen.is_empty() && !chosen.contains(&key) {
@@ -923,7 +940,7 @@ impl Doc {
             }
         }
         if back {
-            board_edits::flip_footprint(&mut fp, 0., self.copper())?;
+            board_edits::flip_footprint_with(&mut fp, 0., self.copper(), self.file_version().ok())?;
         }
         // Libraries name every inner layer there can be, and the outer ones where a board has no more.
         let inner = self.copper().saturating_sub(2);

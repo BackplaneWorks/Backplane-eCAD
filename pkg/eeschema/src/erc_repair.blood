@@ -52,9 +52,9 @@ priv fn on_line(l: RawLine, p: Point) -> bool {
 }
 
 /// Lines by the row or column they run along, so a point asks only the lines that can hold it.
-priv struct Lines {
-    all: Vec<RawLine>
-    alive: Vec<bool>
+pub struct Lines {
+    pub all: Vec<RawLine>
+    pub alive: Vec<bool>
     rows: Map<i64, Vec<u64>>
     columns: Map<i64, Vec<u64>>
     slanted: Vec<u64>
@@ -115,10 +115,19 @@ priv fn Lines.pin_hits(t: Lines, p: Point) -> Vec<u64> {
 @derive(Copy)
 priv struct Spot { pins: u64 = 0, entries: u64 = 0, near: u64 = 0, wire_labels: u64 = 0, bus_labels: u64 = 0, dots: u64 = 0 }
 
+/// The way to `to` in whole degrees. Straight to the left is -180, as in KiCad, and so another way than 180, almost straight.
 priv fn angle(from: Point, to: Point) -> i64 {
+    if to.y == from.y { return if to.x >= from.x { 0 } else { -180 } }
     let dx = (to.x - from.x).to_f64()
     let dy = (to.y - from.y).to_f64()
     std.f64.round(std.f64.atan2(dy, dx) * 57.29577951308232).to_i64()
+}
+
+/// Whether `p` lies between `a` and `b`, all three on one line. Angles in whole degrees would take a slight slant for straight.
+priv fn opposite(p: Point, a: Point, b: Point) -> bool {
+    let (ax, ay) = (a.x / 100 - p.x / 100, a.y / 100 - p.y / 100)
+    let (bx, by) = (b.x / 100 - p.x / 100, b.y / 100 - p.y / 100)
+    ax * by == ay * bx && ax * bx + ay * by < 0
 }
 
 @derive(Copy)
@@ -145,12 +154,12 @@ priv fn meeting(t: Lines, spots: Map<Point, Spot>, p: Point, break_crossings: bo
         // Collinear lines of one stroke that meet here count as one line, which may pass through.
         let through: Set<i64> = Set.new()
         let stops: Set<i64> = Set.new()
-        let sides: Set<(str, i64)> = Set.new()
+        let sides: Vec<(str, Point)> = []
         for i in found {
             let l = t.all[i]
             if l.bus != (kind == 1) || l.a == l.b { continue }
-            if l.a != p { sides.insert((l.stroke.clone(), angle(p, l.a))) }
-            if l.b != p { sides.insert((l.stroke.clone(), angle(p, l.b))) }
+            if l.a != p { sides.push((l.stroke.clone(), l.a)) }
+            if l.b != p { sides.push((l.stroke.clone(), l.b)) }
         }
         for i in found {
             let l = t.all[i]
@@ -158,7 +167,7 @@ priv fn meeting(t: Lines, spots: Map<Point, Spot>, p: Point, break_crossings: bo
             let a = if l.a == p { angle(p, l.b) } else { angle(p, l.a) }
             let back = if a > 0 { a - 180 } else { a + 180 }
             let passes = l.a != p && l.b != p
-            if !passes && !keep { passes = sides.contains((l.stroke.clone(), back)) || (a == 0 && sides.contains((l.stroke.clone(), -180))) }
+            if !passes && !keep { for q in sides { if q.0 == l.stroke && opposite(p, if l.a == p { l.b } else { l.a }, q.1) { passes = true; back = angle(p, q.1); break } } }
             if passes {
                 through.insert(a)
                 // GetReverseAngleFrom uses the other endpoint. At a pin just
@@ -249,6 +258,7 @@ priv fn line_key(l: RawLine) -> str {
 /// SCHEMATIC::CleanUp for lines: from left to right through all of them, again and again until nothing changes. Whether two
 /// that touch become one can depend on what has become one before.
 priv fn clean(mut t: Lines, spots: Map<Point, Spot>) {
+    let none: Vec<(bool, u64)> = []
     let numbers: Map<str, u64> = Map.new()
     let sort: Vec<u64> = []
     // Lines of a sort that has only one never change.
@@ -268,27 +278,75 @@ priv fn clean(mut t: Lines, spots: Map<Point, Spot>) {
         let live: Vec<(i64, i64, u64)> = []
         for i in 0..t.all.len() { if t.alive[i] && many[sort[i]] > 1 { live.push((std.num.min(t.all[i].a.x, t.all[i].b.x), std.num.max(t.all[i].a.x, t.all[i].b.x), i)) } }
         live.sort_by { a, b => if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { num_cmp(a.2, b.2) } }
-        for i in 0..live.len() {
-            let a = live[i].2
-            if !t.alive[a] { continue }
-            for j in (i + 1)..live.len() {
-                if live[j].0 > live[i].1 { break }
-                let b = live[j].2
-                if sort[a] != sort[b] || !t.alive[b] { continue }
-                let x = t.all[a].clone()
-                let y = t.all[b].clone()
-                if (y.a == x.a && y.b == x.b) || (y.a == x.b && y.b == x.a) { t.alive[b] = false; changed = true; continue }
-                if merge(t, spots, x, y) is .Some(l) {
-                    t.alive[a] = false
-                    t.alive[b] = false
-                    sort.push(sort[a])
-                    t.add(l)
-                    changed = true
-                    break
-                }
+        changed = t.once(spots, mut sort, live, mut none)
+    }
+}
+
+/// Once through the lines of `live`, which has where each begins and ends in x. `steps` gets the lines that went (false)
+/// and came (true). Tells whether anything changed.
+priv fn Lines.once(mut t: Lines, spots: Map<Point, Spot>, mut sort: Vec<u64>, live: [(i64, i64, u64)], mut steps: Vec<(bool, u64)>) -> bool {
+    let changed = false
+    for i in 0..live.len() {
+        let a = live[i].2
+        if !t.alive[a] { continue }
+        for j in (i + 1)..live.len() {
+            if live[j].0 > live[i].1 { break }
+            let b = live[j].2
+            if sort[a] != sort[b] || !t.alive[b] { continue }
+            let x = t.all[a].clone()
+            let y = t.all[b].clone()
+            if (y.a == x.a && y.b == x.b) || (y.a == x.b && y.b == x.a) { t.alive[b] = false; steps.push((false, b)); changed = true; continue }
+            if merge(t, spots, x, y) is .Some(l) {
+                t.alive[a] = false
+                t.alive[b] = false
+                steps.push((false, a))
+                steps.push((false, b))
+                sort.push(sort[a])
+                steps.push((true, t.all.len()))
+                t.add(l)
+                changed = true
+                break
             }
         }
     }
+    changed
+}
+
+/// A sheet whose lines are being joined in an order that comes from outside.
+pub struct Joining { pub lines: Lines, pub marks: Vec<RawMark>, spots: Map<Point, Spot>, sort: Vec<u64> }
+
+/// The start of `repair` for a sheet that needs no more junctions, without joining any lines.
+pub fn Screen.joining(s: Screen) -> Joining {
+    let own = s.clone()
+    let (t, spots, marks) = own.repairing(false)
+    let numbers: Map<str, u64> = Map.new()
+    let sort: Vec<u64> = []
+    for i in 0..t.all.len() {
+        if t.all[i].a == t.all[i].b { t.alive[i] = false }
+        let key = line_key(t.all[i])
+        let k = numbers.lookup(key) ?? numbers.len()
+        numbers.insert(key, k)
+        sort.push(k)
+    }
+    Joining { lines: move t, marks: move marks, spots: move spots, sort }
+}
+
+/// Goes through the lines once in the order of `turn`, which has to be from left to right. Gives the lines that went
+/// (false) and came (true); none when all is done.
+pub fn Joining.pass(mut j: Joining, turn: [u64]) -> Vec<(bool, u64)> {
+    let live: Vec<(i64, i64, u64)> = []
+    for i in turn { let l = j.lines.all[i]; if j.lines.alive[i] { live.push((std.num.min(l.a.x, l.b.x), std.num.max(l.a.x, l.b.x), i)) } }
+    let steps: Vec<(bool, u64)> = []
+    let _ = j.lines.once(j.spots, mut j.sort, live, mut steps)
+    steps
+}
+
+/// Takes over what was joined.
+pub fn Screen.joined(mut s: Screen, j: Joining) {
+    let lines: Vec<RawLine> = []
+    for i in 0..j.lines.all.len() { if j.lines.alive[i] { lines.push(j.lines.all[i].clone()) } }
+    s.lines = lines
+    s.marks = j.marks.clone()
 }
 
 /// Whether a hidden pin lies outside the plain box of its unit, so that it takes a closer look to say if KiCad finds it.
@@ -340,6 +398,16 @@ priv const ENTRY_REACH: i64 = 228700
 /// Adds the junctions a file from before `CURRENT_VERSION` only implies (`old`) and splits the wires under them,
 /// then drops the junctions that join nothing and merges collinear wires.
 pub fn Screen.repair(mut s: Screen, old: bool) {
+    let (t, spots, kept) = s.repairing(old)
+    clean(mut t, spots)
+    let lines: Vec<RawLine> = []
+    for i in 0..t.all.len() { if t.alive[i] { lines.push(t.all[i].clone()) } }
+    s.lines = lines
+    s.marks = kept
+}
+
+/// All of that but the last: the lines, what is where, and the marks that stay.
+priv fn Screen.repairing(mut s: Screen, old: bool) -> (Lines, Map<Point, Spot>, Vec<RawMark>) {
     let t = Lines { all: [], alive: [], rows: Map.new(), columns: Map.new(), slanted: [] }
     for l in s.lines { t.add(l) }
     let spots: Map<Point, Spot> = Map.new()
@@ -435,11 +503,7 @@ pub fn Screen.repair(mut s: Screen, old: bool) {
         x.dots = 0
         spots.insert(p, x)
     }
-    clean(mut t, spots)
-    let lines: Vec<RawLine> = []
-    for i in 0..t.all.len() { if t.alive[i] { lines.push(t.all[i].clone()) } }
-    s.lines = lines
-    s.marks = kept
+    (move t, move spots, move kept)
 }
 
 /// Files from before editable power symbols: the hidden pin's name is the net, whatever the value says.
@@ -470,4 +534,13 @@ test "wires that touch become one from left to right, whichever way they were dr
     let back = as_wires([(0, 0, 4, 2), (6, 3, 2, 1)])
     clean(mut back, Map.new())
     assert back.living() == 1
+}
+
+test "a wire that slants a little is not in line with the one it ends on" {
+    // The second ends on the first, half a degree off it, then exactly along it.
+    let slant = as_wires([(0, 0, 2000, 0), (0, 10, 1000, 0)])
+    assert wire_junctions(slant.all, [], []) == [Point { x: 25400000, y: 0 }]
+    assert wire_junctions(as_wires([(0, 0, 2000, 0), (0, 0, 1000, 0)]).all, [], []).is_empty()
+    // Three that end at one point, two of them almost one way.
+    assert wire_junctions(as_wires([(0, 0, 1000, 0), (2000, 0, 1000, 0), (0, 5, 1000, 0)]).all, [], []) == [Point { x: 25400000, y: 0 }]
 }

@@ -1,0 +1,194 @@
+namespace kicad_import
+
+// Pictures in OrCAD designs: a DIB, one with the picture's own file behind it, or an OLE object after a short head.
+
+/// The picture's own file that newer versions of Capture put behind the DIB they show; empty if there is none.
+fn ora_own_picture(d: [u8]) -> Vec<u8> {
+    let none: Vec<u8> = []
+    if d.len() < 40 || little(d, 0, 4) != 40 || little(d, 12, 2) != 1 { return none }
+    let (w, h, deep) = (little(d, 4, 4), little(d, 8, 4), little(d, 14, 2))
+    if w == 0 || w >= 0x80000000 || h == 0 || !(deep is 1 | 4 | 8 | 16 | 24 | 32) { return none }
+    let entries = little(d, 32, 4)
+    if entries == 0 && deep <= 8 { entries = 1 << deep }
+    let at = 40 + entries * 4 + (w * deep + 31) / 32 * 4 * (if h >= 0x80000000 { 0x100000000 - h } else { h })
+    let mark = "~~CI_IMAGE~~"
+    if at > d.len() || d.len() - at < mark.len() + 2 { return none }
+    for i in 0..mark.len() { if d[at + i] != mark.byte(i) { return none } }
+    at += mark.len()
+    let digits = d[at + 1].to_u64()
+    if d[at] != 0 || digits < 1 || digits > 10 || d.len() - at < 2 + digits { return none }
+    let size: u64 = 0
+    for i in 0..digits {
+        let c = d[at + 2 + i]
+        if c < '0' || c > '9' { return none }
+        size = size * 10 + (c - '0').to_u64()
+    }
+    at += 2 + digits
+    if d.len() - at < size { none } else { d[at..at + size].to_vec() }
+}
+
+/// The compound file in the data of a picture; empty if there is none.
+fn ora_object(d: [u8]) -> Vec<u8> {
+    let none: Vec<u8> = []
+    if d.len() < 34 || little(d, 0, 4) != little(d, 22, 4) + 22 || little(d, 22, 4) < 8 || little(d, 26, 8) != 0xE11AB1A1E011CFD0 { return none }
+    let out = d[26..26 + std.num.min(little(d, 22, 4), d.len() - 26)].to_vec()
+    while out.len() % 512 != 0 { out.push(0) }
+    out
+}
+
+/// What KiCad says it could not read.
+fn ora_picture_word(d: [u8]) -> str {
+    if d.len() >= 4 {
+        let four = little(d, 0, 4)
+        if four == 0x474E5089 { return "PNG" }
+        if four & 0xffffff == 0xFFD8FF { return "JPEG" }
+        if four == 0x38464947 { return "GIF" }
+        if four & 0xffff == 0x4D42 { return "BMP" }
+        if four == 0x2A4949 || four == 0x2A004D4D { return "TIFF" }
+        if four == 0x9AC6CDD7 { return "placeable WMF" }
+        if four == 0x90001 { return "WMF" }
+        if d.len() >= 44 && little(d, 40, 4) == 0x20464D45 { return "EMF" }
+        if four == 0xE011CFD0 { return "OLE compound document" }
+    }
+    let head = ""
+    for i in 0..std.num.min(8u64, d.len()) { head.push("${"0123456789ABCDEF"[(d[i] >> 4).to_u64()..(d[i] >> 4).to_u64() + 1]}${"0123456789ABCDEF"[(d[i] & 15).to_u64()..(d[i] & 15).to_u64() + 1]}") }
+    "unrecognized, ${d.len()} bytes starting $head"
+}
+
+/// The width and height of a picture `w` by `h` that is stretched to the shape of a box, longer on one side only.
+fn ora_stretched(w: i64, h: i64, box_w: i64, box_h: i64) -> (i64, i64) {
+    let (own, to) = (w * box_h, box_w * h)
+    if own == to { return (w, h) }
+    if own < to { (std.num.max(1i64, (h * box_w + box_h / 2) / box_h), h) } else { (w, std.num.max(1i64, (w * box_h + box_w / 2) / box_w)) }
+}
+
+/// The metafiles among the pictures of a drawing.
+fn OraPrim.metafiles(p: OraPrim, mut out: Vec<Vec<u8>>) {
+    if p.kind == 9 {
+        let c = open_compound(ora_object(p.image)) catch { _ => return }
+        if pb_picture_in(c) is .Some((kind, data)) && kind == "wmf" { out.push(data) }
+    }
+    for q in p.children { q.metafiles(mut out) }
+}
+
+/// Those of a symbol, with its other drawings.
+fn OraSymDef.metafiles(s: OraSymDef, mut out: Vec<Vec<u8>>) {
+    for p in s.primitives { p.metafiles(mut out) }
+    for v in s.variants { v.metafiles(mut out) }
+}
+
+fn OraPage.metafiles(q: OraPage, mut out: Vec<Vec<u8>>) {
+    for g in q.graphics { g.nested.metafiles(mut out) }
+    for t in q.title_blocks { t.nested.metafiles(mut out) }
+}
+
+/// A picture on a page, turned like the part it is in. Notes those that cannot be read.
+fn OraPens.picture(mut pens: OraPens, p: OraPrim, ori: i64, mut sh: SchSheet) fails { Broken } {
+    pens.from_newer = false
+    let (w, h) = (ora_abs(p.x2 - p.x1), ora_abs(p.y2 - p.y1))
+    if w < 2 || h < 2 || p.image.is_empty() { return }
+    // What it is as a file, or as drawn from a metafile.
+    let file = ora_own_picture(p.image)
+    let drawn: Option<kicad_plot.LoosePicture> = .None
+    let head = little(p.image, 0, 4)
+    if file.is_empty() && p.image.len() >= 40 && head >= 40 && head <= 200 { file = dib_file(p.image) ?? file }
+    if file.is_empty() {
+        let object = ora_object(p.image)
+        if !object.is_empty() { if pb_picture_in(open_compound(object) catch { _ => fail broken("") }) is .Some((kind, data)) {
+            if kind == "wmf" {
+                let (most_w, most_h, shape) = (std.num.min(w * 4, 4096), std.num.min(h * 4, 4096), w.to_f64() / h.to_f64())
+                let k: Option<kicad_plot.Pixels> = .None
+                // A newer metafile in it is drawn instead, if it can be.
+                let inner = wmf_inner(data)
+                if !inner.is_empty() { k = emf_picture(inner, most_w, most_h, mut pens.newer, shape)?; pens.from_newer = k.is_some() }
+                if k.is_none() { k = wmf_picture(data, most_w, most_h, pens.letters, shape)? }
+                if move k is .Some(k) { drawn = .Some(kicad_plot.LoosePicture { k, said: [] }) }
+            } else { file = if kind == "dib" { dib_file(data) ?? file } else { data } }
+        } }
+    }
+    if file.is_empty() && drawn.is_none() {
+        pens.notes.push("An embedded picture could not be decoded and was skipped (${ora_picture_word(p.image)}).")
+        return
+    }
+    let (own_w, own_h, dots) = (0i64, 0i64, 300i64)
+    if drawn is .Some(q) { own_w = q.k.w.to_i64(); own_h = q.k.h.to_i64() } else {
+        let f = pb_facts(file) ?? fail broken("")
+        own_w = f.0
+        own_h = f.1
+        dots = f.2
+    }
+    let (to_w, to_h) = ora_stretched(own_w, own_h, w, h)
+    if to_w > 32767 || to_h > 32767 { fail broken("") }
+    // KiCad only writes a picture anew that is mirrored or that it drew itself.
+    let turns = [0u64, 1, 2, 3, 0, 1, 0, 3][ori.to_u64()]
+    let (across, down) = (ori == 4, ori > 4)
+    if drawn.is_none() && (across || down) { drawn = .Some(kicad_plot.read_loose(file) ?? fail broken("")) }
+    if drawn is .Some(q) {
+        file = kicad_plot.picture_file(kicad_plot.turned_over(kicad_plot.resized(q, to_w.to_u64(), to_h.to_u64()), across, down))
+    }
+    let dot = 254000.0 / dots.to_f64()
+    let scale = std.f64.min((w * ORA_IU_PER_DBU).to_f64() / nearest(to_w.to_f64() * dot).to_f64(), (h * ORA_IU_PER_DBU).to_f64() / nearest(to_h.to_f64() * dot).to_f64())
+    // The room it takes is that of what KiCad stretched, not of what it writes.
+    let room = pt(nearest(to_w.to_f64() * (dot * scale)), nearest(to_h.to_f64() * (dot * scale)))
+    pens.rooms.push((sh.items.len(), if turns % 2 == 1 { pt(room.y, room.x) } else { room }))
+    sh.ora_add(image_item(pt((p.x1 + p.x2) * (ORA_IU_PER_DBU / 2), (p.y1 + p.y2) * (ORA_IU_PER_DBU / 2)), scale, file, turns * 90))?
+}
+
+/// Takes over what was said about pictures.
+fn OraState.hear(mut st: OraState, mut pens: OraPens) { for t in pens.notes { st.warnings.push(t.clone()) }; pens.notes = [] }
+
+/// What KiCad says on stderr about the records of newer metafiles.
+fn OraPens.strange(pens: OraPens, mut design: SchDesign) { for _ in 0..pens.newer.strange { design.said.push("EMF WARNING:  could not safety check record because that type has not been implemented!") } }
+
+/// The pictures in the symbol of a placed part.
+fn OraPens.part_pictures(mut pens: OraPens, def: OraSymDef, x: i64, y: i64, ori: i64, mut sh: SchSheet) fails { Broken } {
+    let b = if def.bbox.valid { def.bbox } else { OraBBox {} }
+    for p in def.primitives { pens.part_picture(p, 0, 0, b, x, y, ori, mut sh)? }
+}
+
+fn OraPens.part_picture(mut pens: OraPens, p: OraPrim, ox: i64, oy: i64, b: OraBBox, x: i64, y: i64, ori: i64, mut sh: SchSheet) fails { Broken } {
+    for q in p.children { pens.part_picture(q, ox + p.x1, oy + p.y1, b, x, y, ori, mut sh)? }
+    if p.kind != 9 { return }
+    let mid = ora_orient_transform(ori, b.x2 - b.x1, b.y2 - b.y1, x, y, ox + (p.x1 + p.x2) / 2, oy + (p.y1 + p.y2) / 2)
+    let (w, h) = (ora_abs(p.x2 - p.x1), ora_abs(p.y2 - p.y1))
+    let q = p.clone()
+    q.x1 = mid.x - w / 2
+    q.y1 = mid.y - h / 2
+    q.x2 = q.x1 + w
+    q.y2 = q.y1 + h
+    pens.picture(q, ori, mut sh)?
+}
+
+test "orcad pictures: the bitmap, or the file kept behind it" {
+    // One dot of 24 bits, blue 1, green 2, red 3.
+    let d: Vec<u8> = [40, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 24, 0]
+    for _ in 0..24 { d.push(0) }
+    for c in [1u8, 2, 3, 0] { d.push(c) }
+    let b = dib_file(d) ?? []
+    assert b.len() == d.len() + 14 && b[0] == 'B' && little(b, 2, 4) == 58 && little(b, 10, 4) == 54
+    assert dib_file(d[0..39]) is .None
+    assert ora_own_picture(d).is_empty()
+    let mark = "~~CI_IMAGE~~"
+    for i in 0..mark.len() { d.push(mark.byte(i)) }
+    for c in [0u8, 1, '3', 7, 8, 9] { d.push(c) }
+    let own = ora_own_picture(d)
+    assert own.len() == 3 && own[0] == 7 && own[2] == 9
+    // Cut short it does not count.
+    assert ora_own_picture(d[0..d.len() - 1]).is_empty()
+    assert ora_object(d).is_empty()
+}
+
+test "orcad pictures take the shape of their box" {
+    let (w, h) = ora_stretched(100, 50, 40, 20)
+    assert w == 100 && h == 50
+    let wide = ora_stretched(100, 50, 40, 10)
+    assert wide.0 == 200 && wide.1 == 50
+    let high = ora_stretched(100, 50, 10, 10)
+    assert high.0 == 100 && high.1 == 100
+}
+
+test "orcad pictures that cannot be read are named" {
+    assert ora_picture_word([0x47, 0x49, 0x46, 0x38, 0x39]) == "GIF"
+    assert ora_picture_word([0xD7, 0xCD, 0xC6, 0x9A]) == "placeable WMF"
+    assert ora_picture_word([0x01, 0xAB]) == "unrecognized, 2 bytes starting 01AB"
+}

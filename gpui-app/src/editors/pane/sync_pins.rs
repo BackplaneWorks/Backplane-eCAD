@@ -13,7 +13,7 @@ struct Port {
     shape: String,
     uuids: Vec<String>,
 }
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 struct Row {
     /// Where the sheet symbol is, and which it is.
     file: PathBuf,
@@ -26,6 +26,8 @@ struct Row {
     /// Labels without a pin, and pins without a label.
     ports: [Vec<Port>; 2],
     same: Vec<String>,
+    /// Every label and pin by itself, which `ports` has by name, to tell whether one was changed.
+    each: Vec<[String; 3]>,
 }
 #[derive(Default)]
 pub(super) struct Sync {
@@ -84,6 +86,13 @@ fn compare(sheet: &Sexpr, inside: &Sexpr) -> ([Vec<Port>; 2], Vec<String>) {
     pins.sort_by_cached_key(|p| natural(&p.name));
     same.sort_by_cached_key(|n| natural(n));
     ([labels, pins], same)
+}
+/// The id, name and direction of every label of `inside` and every pin on `sheet`.
+fn each(sheet: &Sexpr, inside: &Sexpr) -> Vec<[String; 3]> {
+    let labels = inside.all("hierarchical_label").map(|l| [uuid(l), l.arg(0), l.get("shape").map(|s| s.arg(0)).unwrap_or_default()]);
+    let mut all: Vec<_> = labels.chain(sheet.all("pin").map(|p| [uuid(p), p.arg(0), p.arg(1)])).collect();
+    all.sort();
+    all
 }
 /// `item`, a pin or a label, under this name and with this direction.
 fn become_like(item: &mut Sexpr, like: &Port) {
@@ -149,18 +158,31 @@ impl KicadBloodPane {
         let mut rows = vec![];
         for (file, page) in &sheets {
             for sheet in page.all("sheet") {
-                let field = |names: [&str; 2]| sheet.all("property").find(|p| names.contains(&p.arg(0).as_str())).map(|p| p.arg(1)).unwrap_or_default();
-                let to = file.parent().unwrap_or(Path::new("")).join(field(["Sheetfile", "Sheet file"]));
+                let to = file.parent().unwrap_or(Path::new("")).join(sheet.sheet_file().unwrap_or_default());
                 let inside = sheets.iter().find(|s| is_file(&s.0, &to));
                 let (ports, same) = inside.map(|i| compare(sheet, &i.1)).unwrap_or_default();
-                let name = field(["Sheetname", "Sheet name"]);
-                rows.push(Row { file: file.clone(), uuid: uuid(sheet), name, inside: inside.map(|i| i.0.clone()), shown: 0, ports, same });
+                let each = inside.map(|i| each(sheet, &i.1)).unwrap_or_default();
+                let name = sheet.sheet_name().unwrap_or_default();
+                rows.push(Row { file: file.clone(), uuid: uuid(sheet), name, inside: inside.map(|i| i.0.clone()), shown: 0, ports, same, each });
             }
         }
         for i in 0..rows.len() {
             rows[i].shown = rows.iter().filter(|r| r.inside.is_some() && r.inside == rows[i].inside).count();
         }
         Ok(rows)
+    }
+    /// Whether the sheet shown has the pins and labels it has on screen. If not, shows what there is now.
+    fn still_as_shown(&mut self) -> Result<(), String> {
+        let rows = self.sync_rows()?;
+        let s = self.sync_pins.as_mut().ok_or("The window was closed")?;
+        let old = &s.rows[s.at];
+        if rows.contains(old) {
+            return Ok(());
+        }
+        let at = rows.iter().position(|r| r.uuid == old.uuid && r.file == old.file).unwrap_or(s.at);
+        s.rows = rows;
+        s.go(at);
+        Err("The sheets were changed meanwhile. Nothing was done yet: this is what there is now".into())
     }
     pub(super) fn open_sync(&mut self) -> Result<(), String> {
         self.schematic_only()?;
@@ -207,6 +229,14 @@ impl KicadBloodPane {
             }
             _ if !s.can(action) => return,
             _ => {}
+        }
+        // What was chosen is from when the row was shown. No agent changes the sheets between this look and the writing.
+        let _turn = crate::engine::person_turn();
+        if !matches!(action, Action::Undo(_)) && let Err(why) = self.still_as_shown() {
+            if let Some(s) = self.sync_pins.as_mut() {
+                (s.note, s.bad) = (why, true);
+            }
+            return self.sync();
         }
         if action == Action::PlaceLabels {
             let gone = self.labels_for_pins();
@@ -474,6 +504,21 @@ mod tests {
         assert_eq!(names(&labels), ["B", "N2", "N10"]);
         assert_eq!(names(&pins), ["B", "OLD"]);
         assert_eq!(same, ["A"]);
+    }
+    /// Labels of one name are one line, with the direction of the first.
+    #[test]
+    fn a_change_to_one_of_several_namesakes_is_seen() {
+        let sheet = parse(r#"(sheet (pin "P" bidirectional (uuid "1")))"#).unwrap();
+        let row = |second: &str| {
+            let inside = parse(&format!(r#"(kicad_sch (hierarchical_label "L" (shape input) (uuid "a")) {second})"#)).unwrap();
+            let (ports, same) = compare(&sheet, &inside);
+            Row { ports, same, each: each(&sheet, &inside), ..Default::default() }
+        };
+        let shown = row(r#"(hierarchical_label "L" (shape input) (uuid "b"))"#);
+        let turned = row(r#"(hierarchical_label "L" (shape output) (uuid "b"))"#);
+        assert!(shown.ports == turned.ports && shown != turned);
+        assert!(shown == row(r#"(hierarchical_label "L" (shape input) (at 5 5 0) (uuid "b"))"#), "moved only");
+        assert!(shown != row(r#"(hierarchical_label "X" (shape input) (uuid "b"))"#));
     }
     #[test]
     fn a_namesake_is_chosen_along() {

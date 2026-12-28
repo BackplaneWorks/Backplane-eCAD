@@ -1,7 +1,7 @@
 //! Differential pairs on a real board: finding the other half, leaving and reaching pads side by
 //! side, and asking the engine whether both traces clear what is there.
 use super::board_edits::Batch;
-use super::routing::Sizes;
+use super::routing::{Joining, Sizes};
 use super::*;
 use crate::editors::pair::*;
 use crate::editors::tools::{Half, Pushed, Span, Way, elbow45};
@@ -16,7 +16,7 @@ struct Fan {
 }
 /// The ways off the pads last asked about, so the cursor can move freely.
 #[derive(Default)]
-pub(super) struct Fans(Vec<(String, Vec<Fan>)>, Option<(String, PairLead)>);
+pub(super) struct Fans(Vec<(String, Vec<Fan>)>, Option<(String, PairLead)>, PadCache);
 
 /// How far a line runs straight before it bends.
 const STUBS: [f64; 3] = [0., 1., 2.];
@@ -44,60 +44,145 @@ fn far(a: XY, b: XY) -> f64 {
     (a[0] - b[0]).hypot(a[1] - b[1])
 }
 
-impl Doc {
-    /// The copper of `net` nearest to `at`: the middle of a pad or via, or the end of a track.
-    fn mate(&mut self, net: &str, at: XY, layer: &str) -> R<Option<XY>> {
-        let ids: Vec<i32> = self.layers.iter().filter(|l| l.copper && l.name == layer).map(|l| l.id).collect();
-        let (x, y) = (units(at[0])?, units(at[1])?);
-        let hits = read(64, |p, n, want| unsafe {
-            api().kb_hit_test(self.h, x, y, 3_000_000, ids.as_ptr(), ids.len(), p, n, want)
-        })?;
-        let mut best: Option<XY> = None;
-        for i in hits {
-            let t = self.items[i as usize];
-            if t.net_len == 0 || self.text_at(t.net_off, t.net_len)? != net {
-                continue;
-            }
-            let ends = match t.kind {
-                KB_ITEM_PAD | KB_ITEM_VIA => vec![xy(t.at_x, t.at_y)],
-                KB_ITEM_TRACK => {
-                    let s = self.expression(t)?;
-                    ["start", "end"].iter().filter_map(|k| s.get(k).and_then(|p| Some([p.num(0)?, p.num(1)?]))).collect()
-                }
-                _ => continue,
-            };
-            for p in ends {
-                if best.is_none_or(|b| far(p, at) < far(b, at)) {
-                    best = Some(p);
-                }
-            }
+#[derive(Default)]
+struct PadCache {
+    revision: u64,
+    pads: std::collections::HashMap<usize, super::pads::Look>,
+}
+
+/// Minimum translation of a circular head out of a rounded rectangle, in pad coordinates.
+fn pad_force(point: XY, size: XY, corner: f64, reach: f64) -> Option<XY> {
+    let half = size.map(|v| (v / 2. - corner).max(0.));
+    let delta = [0, 1].map(|k| point[k].abs() - half[k]);
+    let out = delta.map(|v| v.max(0.));
+    let distance = out[0].hypot(out[1]);
+    let radius = reach + corner;
+    if distance >= radius {
+        return None;
+    }
+    if distance > 0. {
+        return Some([0, 1].map(|k| (out[k] * (radius / distance - 1.)).copysign(point[k])));
+    }
+    let axis = usize::from(delta[1] > delta[0]);
+    let mut force = [0.; 2];
+    force[axis] = (radius - delta[axis]).copysign(point[axis]);
+    Some(force)
+}
+
+/// PNS walks the virtual head cumulatively, but applies only the strongest
+/// single displacement to the original cursor. Equal forces keep the first.
+fn pushed_head(at: XY, mut obstacle: impl FnMut(XY) -> Option<(usize, XY)>) -> XY {
+    let mut pos = at;
+    let mut force = [0.; 2];
+    let mut seen = Vec::new();
+    for _ in 0..40 {
+        let Some((id, next)) = obstacle(pos) else { break };
+        if seen.contains(&id) {
+            break;
         }
-        Ok(best)
+        seen.push(id);
+        if dot(next, next) > dot(force, force) {
+            force = next;
+        }
+        pos = plus(pos, force, 1.);
+    }
+    if seen.len() == 40 { at } else { snapped(plus(at, force, 1.)) }
+}
+
+impl Doc {
+    fn via_head(&mut self, ask: &Ask, span: &Span, at: XY) -> R<XY> {
+        use super::pads::{self, Look, Place};
+        use super::board_edits::rotate_ccw;
+        if self.fans.2.revision != self.rev {
+            self.fans.2 = PadCache { revision: self.rev, ..PadCache::default() };
+        }
+        let layers: Vec<_> = self.spanned(span)?.into_iter().map(|(_, name)| name.to_owned()).collect();
+        let copper = self.copper_names();
+        let radius = span.size + between_vias(&ask.sizes, ask.holes) / 2.;
+        let clearance = self.rules.clearance();
+        Ok(pushed_head(at, |pos| {
+            for (i, t) in self.items.iter().enumerate() {
+                if t.kind != KB_ITEM_PAD {
+                    continue;
+                }
+                let margin = radius + clearance;
+                if pos[0] < mm(t.x0) - margin || pos[0] > mm(t.x1) + margin ||
+                   pos[1] < mm(t.y0) - margin || pos[1] > mm(t.y1) + margin {
+                    continue;
+                }
+                if !self.fans.2.pads.contains_key(&i) {
+                    let Ok((_, n, fp)) = self.pad_in_file(i) else { continue };
+                    let (Some(pad), Ok(place)) = (fp.all("pad").nth(n), Place::of(&fp)) else { continue };
+                    let mut look = Look::read(pad, &place, &copper);
+                    look.angle += place.turn;
+                    self.fans.2.pads.insert(i, look);
+                }
+                let pad = &self.fans.2.pads[&i];
+                if ask.nets.contains(&pad.net) || pad.copper == pads::NONE {
+                    continue;
+                }
+                let local = rotate_ccw([0.; 2], -pad.angle)(plus(pos, pad.at, -1.));
+                let mut strongest = [0.; 2];
+                for layer in &layers {
+                    if pad.copper.ends_with(".Cu") && !pad.copper.split_whitespace().any(|l| l == layer) {
+                        continue;
+                    }
+                    let inner = !matches!(layer.as_str(), "F.Cu" | "B.Cu");
+                    let index = pad.layers.iter().position(|(l, _)| l == layer || inner && l == pads::INNER);
+                    let face = pad.face(index.map_or(0, |n| n + 1));
+                    let small = face.size[0].min(face.size[1]);
+                    let corner = match face.shape {
+                        pads::RECT => 0.,
+                        pads::ROUNDED => small * face.radius.clamp(0., 0.5),
+                        pads::OVAL | pads::CIRCLE => small / 2.,
+                        _ => continue,
+                    };
+                    let reach = radius + pad.clearance.filter(|v| *v > 0.).unwrap_or(clearance);
+                    if let Some(f) = pad_force(plus(local, face.offset, -1.), face.size, corner, reach) {
+                        let f = snapped(rotate_ccw([0.; 2], pad.angle)(f));
+                        if dot(f, f) > dot(strongest, strongest) {
+                            strongest = f;
+                        }
+                    }
+                }
+                if strongest != [0.; 2] {
+                    return Some((i, strongest));
+                }
+            }
+            None
+        }))
     }
 
-    pub(super) fn pair_start(&mut self, path: &Path, at: XY, layer: &str, reach: f64) -> R<PairStart> {
-        let start = self.route_start(path, at, None, layer, reach)?;
+    pub(super) fn pair_start(&mut self, path: &Path, at: XY, grid: Option<XY>, layer: &str, reach: Joining) -> R<PairStart> {
+        let picked = self.picked(at, grid, Some(layer), false, &reach, None)?;
+        let start = self.route_start(path, at, grid, layer, reach)?;
+        let running = self.running_pair(&start, at)?;
         let (other, positive) = partner(&start.net).ok_or_else(|| {
             format!("{} is not half of a pair. Pairs are named with + and -, or P and N, at the end", start.net)
         })?;
-        let Some(mate) = self.mate(&other, start.at, &start.layer)? else {
+        let found = match picked {
+            Some(picked) => self.halves(&picked)?.map(|h| h.at),
+            None => None,
+        };
+        let Some([own, mate]) = found else {
             let known = (0..self.items.len()).any(|i| {
                 let t = self.items[i];
                 t.net_len > 0 && self.text_at(t.net_off, t.net_len).is_ok_and(|n| n == other)
             });
             return Err(if known {
-                format!("There is no {other} beside it on {}", start.layer)
+                format!("{other} has nothing to start from together with this. Start both at a pad, a via or a loose end, or on a straight track that has the other beside it")
             } else {
                 format!("{} is not half of a pair: there is no {other} on this board", start.net)
             });
         };
         let mut out = PairStart {
-            nets: [start.net.clone(), other],
-            at: [start.at, mate],
+            nets: [start.net.clone(), other.clone()],
+            at: [own, mate],
             layer: start.layer,
             via_size: start.via_size,
             via_drill: start.via_drill,
             micro: start.micro,
+            running,
             ..PairStart::default()
         };
         if !positive {
@@ -110,6 +195,9 @@ impl Doc {
             let size = |k: &str| class[k].as_i64().filter(|&v| v > 0).map(mm);
             out.width = size("diff_pair_width_nm");
             out.gap = size("diff_pair_gap_nm");
+        }
+        if let Some(ruled) = self.ruled_sizes(&start.net, Some(&other), &out.layer, start.at, false)? {
+            (out.width, out.gap) = (ruled.pair_width, ruled.pair_gap);
         }
         Ok(out)
     }
@@ -130,7 +218,10 @@ impl Doc {
             Some((at, span)) => Some((at, span, layers(span)?)),
             None => None,
         };
-        if new.as_ref().is_some_and(|(at, span, _)| off(at, traces) < room(span) + width / 2.) {
+        if new.as_ref().is_some_and(|(at, span, _)| {
+            nearer(at[0], at[1], span.size + between_vias(&ask.sizes, ask.holes) - 2e-6)
+                || off(at, traces) < room(span) + width / 2.
+        }) {
             return Ok(false);
         }
         for (at, span) in &ask.before.vias {
@@ -149,11 +240,11 @@ impl Doc {
                 }
             }
         }
-        for (layer, was) in &ask.before.traces {
-            if layer == ask.layer && (0..2).any(|i| apart(&was[i], &traces[1 - i]) < width + gap - 3e-6) {
+        for (layer, was, sizes) in &ask.before.traces {
+            if layer == ask.layer && (0..2).any(|i| apart(&was[i], &traces[1 - i]) < (width + sizes.width) / 2. + gap - 3e-6) {
                 return Ok(false);
             }
-            if new.as_ref().is_some_and(|(at, span, on)| on.contains(layer) && off(at, was) < room(span) + width / 2.) {
+            if new.as_ref().is_some_and(|(at, span, on)| on.contains(layer) && off(at, was) < room(span) + sizes.width / 2.) {
                 return Ok(false);
             }
         }
@@ -199,7 +290,7 @@ impl Doc {
 
     /// The nearest clear way off two pads in each of the eight directions.
     fn fans(&mut self, ask: &Ask, ends: Two, way: Way) -> R<Vec<Fan>> {
-        let key = format!("{} {way:?} {ends:?} {} {:?} {:?}", self.rev, ask.layer, ask.sizes, ask.before);
+        let key = format!("{} {:?} {way:?} {ends:?} {} {:?} {:?}", self.rev, ask.nets, ask.layer, ask.sizes, ask.before);
         if let Some(known) = self.fans.0.iter().find(|f| f.0 == key) {
             return Ok(known.1.clone());
         }
@@ -242,7 +333,7 @@ impl Doc {
     /// ends on two of them instead.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn pair_lead(
-        &mut self, nets: &Two<String>, leg: &PairLeg, sizes: PairSizes, to: XY, raw: XY, straight: bool, way: Way, reach: f64, vias: Option<&Span>,
+        &mut self, nets: &Two<String>, leg: &PairLeg, sizes: PairSizes, to: XY, raw: XY, straight: bool, way: Way, reach: &Joining, vias: Option<&Span>,
     ) -> R<PairLead> {
         // Vias of another kind have a size of their own.
         let sizes = vias.map_or(sizes, |s| PairSizes { via: s.size, drill: s.drill, ..sizes });
@@ -382,7 +473,7 @@ impl Doc {
         if far(from, to) < ask.sizes.pitch() {
             return Ok(None);
         }
-        let key = format!("{} start {pads:?} {to:?} {} {:?} {:?}", self.rev, ask.layer, ask.sizes, ask.before);
+        let key = format!("{} {:?} start {pads:?} {to:?} {} {:?} {:?}", self.rev, ask.nets, ask.layer, ask.sizes, ask.before);
         if let Some((_, lead)) = self.fans.1.as_ref().filter(|k| k.0 == key) {
             return Ok(Some(lead.clone()).filter(|l| l.clear));
         }
@@ -454,7 +545,7 @@ impl Doc {
     /// Onto pads the pair cannot reach side by side. When there is no way on from the last corner,
     /// the corner gives way a little: a click on the grid seldom hits the middle of a narrow place.
     fn finish_alone(&mut self, ask: &Ask, leg: &PairLeg, pads: Two) -> R<Option<PairLead>> {
-        let key = format!("{} end {leg:?} {pads:?} {:?}", self.rev, ask.sizes);
+        let key = format!("{} {:?} end {leg:?} {pads:?} {:?}", self.rev, ask.nets, ask.sizes);
         if let Some((_, lead)) = self.fans.1.as_ref().filter(|k| k.0 == key) {
             return Ok(Some(lead.clone()).filter(|l| l.clear));
         }
@@ -568,20 +659,32 @@ impl Doc {
 
     #[allow(clippy::too_many_arguments)]
     fn pair_lead_to(
-        &mut self, nets: &Two<String>, leg: &PairLeg, sizes: PairSizes, to: XY, raw: XY, straight: bool, way: Way, reach: f64, vias: Option<&Span>, holes: [f64; 2],
+        &mut self, nets: &Two<String>, leg: &PairLeg, sizes: PairSizes, to: XY, raw: XY, straight: bool, way: Way, reach: &Joining, vias: Option<&Span>, holes: [f64; 2],
     ) -> R<PairLead> {
         let ask = Ask { nets, layer: &leg.layer, sizes, span: vias, before: &leg.before, holes };
         let pitch = sizes.pitch();
-        let mut end = None;
-        for (i, net) in nets.iter().enumerate().filter(|_| vias.is_none()) {
-            let Some((_, at, _)) = self.joint(raw, None, Some(&leg.layer), reach, Some(net))? else { continue };
-            if leg.from.iter().any(|p| far(*p, at) < 1e-6) {
-                continue;
+        let (mut to, mut end) = (to, None);
+        if let Some(picked) = self.pair_end(nets, &leg.layer, vias.is_some(), raw, to, sizes.gap, reach)? {
+            // Tracks cannot finish on their own start. A layer change can
+            // still use that pair as the centre for a new pair of vias.
+            let at_start = |p: &XY| leg.from.iter().any(|q| far(*p, *q) < 1e-6);
+            let there = self.halves(&picked)?.filter(|h| {
+                !h.at.iter().any(at_start) || vias.is_some() && way == Way::Shove && h.at.iter().all(at_start)
+            });
+            if let Some(there) = there {
+                // A nonparallel pair can be a direct target, but two new
+                // vias cannot share its anchors if their rings would overlap.
+                let tight = nearer(there.at[0], there.at[1], sizes.via + between_vias(&sizes, holes));
+                if vias.is_some() && (there.alike || way == Way::Shove && (tight || there.at.iter().all(at_start))) {
+                    // New vias go about the middle of the two, with half a nanometre rounded away from zero as in KiCad.
+                    to = [0, 1].map(|k| (((there.at[0][k] + there.at[1][k]) * 1e6).round() / 2.).round() / 1e6);
+                } else {
+                    end = Some(if picked.net == nets[0] { there.at } else { [there.at[1], there.at[0]] });
+                }
             }
-            if let Some(mate) = self.mate(&nets[1 - i], at, &leg.layer)?.filter(|m| leg.from.iter().all(|p| far(*p, *m) > 1e-6)) {
-                end = Some(if i == 0 { [at, mate] } else { [mate, at] });
-                break;
-            }
+        }
+        if let Some(span) = vias.filter(|_| way == Way::Shove && end.is_none()) {
+            to = self.via_head(&ask, span, to)?;
         }
         let stub = |f: &Fan, k: f64| {
             let mut run = vec![f.at];
@@ -607,11 +710,19 @@ impl Doc {
         let between = between_vias(&sizes, holes);
         let shape = |line: &[XY]| -> Option<(Two<Vec<XY>>, Option<Two>)> {
             // It leaves its pads the way it came off them.
-            let there = if vias.is_some() {
-                let [.., a, b] = line else { return None };
-                let d = toward(*a, *b)?;
+            let mut line = line.to_vec();
+            let there = if vias.is_some() && end.is_none() {
+                let [.., a, b] = line[..] else { return None };
+                let d = toward(a, b)?;
                 let half = (sizes.via + between) / 2.;
-                let centre = plus(*b, d, (half - pitch / 2.).max(0.));
+                // The vias are on either side of its end, as in KiCad, and the traces turn off to them before that. Where
+                // the last piece has no room for this they are a little further on.
+                let turn = (half - pitch / 2.).max(0.);
+                let room = far(a, b) > turn + pitch / 2.;
+                let centre = if room { b } else { plus(b, d, turn) };
+                if room {
+                    *line.last_mut()? = plus(b, d, -turn);
+                }
                 let from = [leg.from[0][0] - leg.from[1][0], leg.from[0][1] - leg.from[1][1]];
                 let side = dot(from, left(toward(line[0], line[1])?)).signum();
                 let n = plus([0.; 2], left(d), side * half);
@@ -619,7 +730,7 @@ impl Doc {
             } else {
                 end
             };
-            Some((leg.traces(line, there, pitch)?, there))
+            Some((leg.traces(&line, there, pitch)?, there))
         };
         let mut found: Vec<(f64, Vec<XY>, Two<Vec<XY>>, Option<Two>)> = vec![];
         for a in &starts {
@@ -654,7 +765,42 @@ impl Doc {
                 }
             }
         }
-        found.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // At short range there may be no common straight section between the
+        // start and the two vias. PNS also tries all eight via orientations.
+        let short = far(middle(leg.from), to) <= far(leg.from[0], leg.from[1]) + sizes.via + between + pitch;
+        if short && way == Way::Shove && vias.is_some() && end.is_none() && leg.corners.is_empty() && leg.alone.is_none() {
+            let half = (sizes.via + between) / 2.;
+            for i in 0..8 {
+                let (s, c) = (f64::from(i) * std::f64::consts::FRAC_PI_4).sin_cos();
+                let at = [half, -half].map(|k| snapped(plus(to, [c, s], k)));
+                let Some(runs) = fan(leg.from, at, pitch) else { continue };
+                // Like the coupled candidates, a blocked preview remains visible.
+                // Both vias_fit and pair_push check keeps_off before accepting it.
+                if runs.iter().any(|r| r.len() < 2) {
+                    continue;
+                }
+                let (p, n) = (span(&runs[0]), span(&runs[1]));
+                // Prefer coupled approaches over two independent elbows.
+                found.push((p.max(n) + 1.2, vec![], runs, Some(at)));
+            }
+        }
+        // Prefer an approach with room to spread the vias without shifting their centre.
+        let shifted = |at: Option<Two>| vias.is_some() && end.is_none() && at.is_some_and(|v| far(middle(v), to) > 1e-6);
+        // On a layer change centred on the start, the shortest elbows
+        // put the new drills almost on top of the old anchors. Prefer the
+        // orientation with most room for both holes before comparing length.
+        let centred = way == Way::Shove && vias.is_some() && leg.corners.is_empty() && far(middle(leg.from), to) < 1e-6;
+        let separation = |at: Option<Two>| {
+            at.into_iter().flatten().flat_map(|p| leg.from.map(|q| far(p, q))).fold(f64::MAX, f64::min)
+        };
+        found.sort_by(|a, b| {
+            shifted(a.3).cmp(&shifted(b.3))
+                .then_with(|| if centred { separation(b.3).total_cmp(&separation(a.3)) } else { std::cmp::Ordering::Equal })
+                .then_with(|| a.0.total_cmp(&b.0))
+        });
+        // Different ways off the pads can come to the same traces. Each is tried once.
+        let mut seen: Vec<Two<Vec<XY>>> = vec![];
+        found.retain(|f| !seen.contains(&f.2) && { seen.push(f.2.clone()); true });
         let kept = leg.corners.len();
         let lead = |(_, line, traces, there): (f64, Vec<XY>, Two<Vec<XY>>, Option<Two>), clear| PairLead {
             corners: line,
@@ -826,16 +972,20 @@ fn snapped(p: XY) -> XY {
 }
 
 impl Document {
-    pub fn pair_start(&mut self, at: XY, layer: &str, reach: f64) -> Result<PairStart, String> {
+    pub fn pair_start(&mut self, at: XY, layer: &str, reach: impl Into<Joining>) -> Result<PairStart, String> {
+        self.pair_start_on(at, None, layer, reach)
+    }
+    /// The same with the place on the grid that is nearest to `at`.
+    pub fn pair_start_on(&mut self, at: XY, grid: Option<XY>, layer: &str, reach: impl Into<Joining>) -> Result<PairStart, String> {
         let _turn = agents::person();
-        self.engine.pair_start(&self.path, at, layer, reach)
+        self.engine.pair_start(&self.path, at, grid, layer, reach.into())
     }
     #[allow(clippy::too_many_arguments)]
     pub fn pair_lead(
-        &mut self, nets: &Two<String>, leg: &PairLeg, sizes: PairSizes, to: XY, raw: XY, straight: bool, way: Way, reach: f64, vias: Option<&Span>,
+        &mut self, nets: &Two<String>, leg: &PairLeg, sizes: PairSizes, to: XY, raw: XY, straight: bool, way: Way, reach: impl Into<Joining>, vias: Option<&Span>,
     ) -> Result<PairLead, String> {
         let _turn = agents::person();
-        self.engine.pair_lead(nets, leg, sizes, to, raw, straight, way, reach, vias)
+        self.engine.pair_lead(nets, leg, sizes, to, raw, straight, way, reach.into(), vias)
     }
 }
 

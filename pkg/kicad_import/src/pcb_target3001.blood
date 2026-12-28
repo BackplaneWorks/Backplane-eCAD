@@ -178,32 +178,8 @@ fn t3001_pcb_parse_poly_pour(val: str) -> Option<T3001PcbPolyPour> {
     .Some(T3001PcbPolyPour { layer, id, width, hatch_gap, rank, thermals, remove_islands, edge_clearance, aura, outline })
 }
 
-fn t3001_pcb_parse_base(mut r: T3001Reader, expected_tag: u8) -> T3001Base fails { Broken } {
-    let b = T3001Base { props: [] }
-    b.component = r.u16()?
-    b.signal = r.u16()?
-    b.x = r.s32()?
-    b.y = r.s32()?
-    b.flags = r.u8()?
-    b.status = r.u8()?
-    b.layer = r.u8()?
-    b.class_tag = r.u8()?
-    if b.class_tag != expected_tag { fail broken("invalid TARGET 3001! element") }
-    if (b.flags & 0xfe) == 2 { let _ = r.u32()? }
-    let nstrs = r.count(4)?
-    if (nstrs % 2) != 0 { fail broken("odd property count") }
-    let pi: u64 = 0
-    while pi < nstrs {
-        let k = r.lstr()?
-        let v = r.lstr()?
-        b.props.push((k, v))
-        pi += 2
-    }
-    move b
-}
-
 fn t3001_pcb_append_flat(mut r: T3001Reader, mut out: Vec<T3001PcbElem>, depth: i64) fails { Broken } {
-    if depth > T3001_MAX_DEPTH { fail broken("nesting too deep") }
+    if depth > T3001_MAX_DEPTH { fail broken("Invalid TARGET 3001! file at offset ${r.pos} (element nesting too deep).") }
     let tag = r.u8()?
     if tag == T3001_TAG_NONE { return }
     if tag == T3001_TAG_LIST {
@@ -212,12 +188,15 @@ fn t3001_pcb_append_flat(mut r: T3001Reader, mut out: Vec<T3001PcbElem>, depth: 
         return
     }
     if tag == T3001_TAG_LAYER_FUNCS {
-        r.skip(200)?
+        r.skip_counted_strings()?
         return
+    }
+    if tag < T3001_TAG_LINE || tag > T3001_TAG_DRC_MARKER {
+        fail broken("Invalid TARGET 3001! file at offset ${r.pos} (unknown element class).")
     }
     let e = t3001_pcb_empty()
     e.tag = tag
-    e.base = t3001_pcb_parse_base(mut r, tag)?
+    e.base = t3001_parse_base(mut r)?
     match tag {
         1 => { // LINE
             e.line.x2 = r.s32()?
@@ -259,6 +238,10 @@ fn t3001_pcb_append_flat(mut r: T3001Reader, mut out: Vec<T3001PcbElem>, depth: 
             e.arc.clearance = r.s32()?
             e.arc.start_angle = r.f32()?
             e.arc.end_angle = r.f32()?
+            if e.arc.start_angle.is_nan() || e.arc.start_angle.is_infinite()
+                || e.arc.end_angle.is_nan() || e.arc.end_angle.is_infinite() {
+                fail broken("Invalid TARGET 3001! file at offset ${r.pos} (arc angle is not a number).")
+            }
         }
         7 => { e.disc_radius = r.s32()? }
         8 => { // TEXT
@@ -331,13 +314,13 @@ fn t3001_pcb_append_flat(mut r: T3001Reader, mut out: Vec<T3001PcbElem>, depth: 
         15 => { // DRC_MARKER
             let _ = r.s32()?; let _ = r.lstr()?
         }
-        _ => fail broken("unknown TARGET 3001! element tag"),
+        _ => fail broken("Invalid TARGET 3001! file at offset ${r.pos} (unknown element class)."),
     }
     out.push(move e)
 }
 
 fn t3001_pcb_parse_top_list(mut r: T3001Reader) -> (Vec<T3001PcbElem>, u64) fails { Broken } {
-    if r.u8()? != T3001_TAG_LIST { fail broken("element list expected") }
+    if r.u8()? != T3001_TAG_LIST { fail broken("Invalid TARGET 3001! file at offset ${r.pos} (element list expected).") }
     let n = r.count(1)?
     let out: Vec<T3001PcbElem> = []
     for _ in 0..n {
@@ -378,8 +361,11 @@ fn t3001_pcb_parse_project(path: str, move data: Vec<u8>) -> T3001PcbProject fai
     }
     let _ = r.lstr_raw()?
     let _ = r.lstr_raw()?
-    r.skip(70 + 94)?
+    r.skip(70)?
+    r.skip(94)?
+    r.require(T3001_BOARD_LAYER_COUNT)?
     for _ in 0..T3001_BOARD_LAYER_COUNT { p.layer_funcs.push(r.u8()?) }
+    r.require(T3001_BOARD_LAYER_COUNT)?
     for _ in 0..T3001_BOARD_LAYER_COUNT { p.layer_assocs.push(r.u8()?) }
     r.skip(119)?
     let pfx_count = r.u8()?
@@ -400,7 +386,11 @@ fn t3001_pcb_parse_project(path: str, move data: Vec<u8>) -> T3001PcbProject fai
     t3001_pcb_append_flat(mut r, mut p.board_items, 0)?
 
     // Parse settings block (padstacks + properties + textLanguage)
-    r.skip(16 + 16 + 52 + 12 + 40 + 40 + 20 + 29 + 29)?
+    r.skip(16 + 16 + 52)?
+    r.skip(3 * 4)?
+    r.skip(40 + 40)?
+    r.skip(5 * 4)?
+    r.skip(29 + 29)?
     let recs = r.count(16)?
     r.skip(recs * 16)?
     r.skip_counted_strings()?
@@ -428,7 +418,9 @@ fn t3001_pcb_parse_project(path: str, move data: Vec<u8>) -> T3001PcbProject fai
         for _ in 0..T3001_BOARD_LAYER_COUNT { ovs.push(r.s32()?.to_i64()) }
         p.padstacks.push(T3001PcbPadstack { name: pname, on_layer: on_l, oversize: ovs })
     }
-    r.skip(route_layers * 5 + pstacks * 8)?
+    r.skip(route_layers * 5)?
+    r.skip(pstacks * 8)?
+    let _ = t3001_parse_settings_tail(mut r, p.version, comp_slots)?
     move p
 }
 
@@ -446,9 +438,15 @@ struct T3001PcbBuilder {
     contour_zero_clr: bool = false
     sig_clearances: Map<u16, Map<i64, u64>>
     has_zones: bool = false
-    has_unsupported: bool = false
-    poly_edge_clrs: Set<i64>
-    poly_auras: Set<i64>
+    has_pour_areas: bool = false
+    has_poly_pours: bool = false
+    font: kicad_plot.Font
+    places: kicad_plot.FontPlaces
+    avg_widths: Map<u64, f64>
+    aura_values: Map<i64, bool>
+    no_aura_layers: Map<i64, bool>
+    poly_edge_clrs: Map<i64, bool>
+    poly_auras: Map<i64, bool>
 }
 
 fn t3001_ki_pt(x: i32, y: i32) -> kicad_plot.P { pt(x.to_i64(), -y.to_i64()) }
@@ -632,6 +630,62 @@ fn t3001_pcb_line_style(dash: u8) -> u64 {
     match dash { 1 => 1, 2 => 3, 3 => 4, 4 => 2, _ => 0 }
 }
 
+fn t3001_ellipse_eval(a: f64, b: f64, cos_rot: f64, sin_rot: f64, theta: f64) -> kicad_plot.P {
+    let lx = a * std.f64.cos(theta)
+    let ly = b * std.f64.sin(theta)
+    let wx = lx * cos_rot - ly * sin_rot
+    let wy = lx * sin_rot + ly * cos_rot
+    pt(nearest(wx), nearest(wy))
+}
+
+fn t3001_subdivide_ellipse(
+    t0: f64,
+    p0: kicad_plot.P,
+    t1: f64,
+    p1: kicad_plot.P,
+    max_err_sq: f64,
+    depth: i64,
+    a: f64,
+    b: f64,
+    cos_rot: f64,
+    sin_rot: f64,
+    mut out: Vec<kicad_plot.P>,
+) {
+    if depth <= 0 {
+        out.push(p1)
+        return
+    }
+    let tm = 0.5 * (t0 + t1)
+    let pm = t3001_ellipse_eval(a, b, cos_rot, sin_rot, tm)
+    let mx = 0.5 * (p0.x.to_f64() + p1.x.to_f64())
+    let my = 0.5 * (p0.y.to_f64() + p1.y.to_f64())
+    let ex = pm.x.to_f64() - mx
+    let ey = pm.y.to_f64() - my
+    if ex * ex + ey * ey <= max_err_sq {
+        out.push(p1)
+        return
+    }
+    t3001_subdivide_ellipse(t0, p0, tm, pm, max_err_sq, depth - 1, a, b, cos_rot, sin_rot, mut out)
+    t3001_subdivide_ellipse(tm, pm, t1, p1, max_err_sq, depth - 1, a, b, cos_rot, sin_rot, mut out)
+}
+
+fn t3001_ellipse_poly(sx: i64, sy: i64) -> Vec<kicad_plot.P> {
+    let wide = sx > sy
+    let a = (std.num.max(sx, sy) / 2).to_f64()
+    let b = (std.num.min(sx, sy) / 2).to_f64()
+    let (cos_rot, sin_rot) = if wide { (1.0f64, 0.0f64) } else { (0.0f64, 1.0f64) }
+    let t_start = 0.0
+    let t_end = 2.0 * PI
+    let p_start = t3001_ellipse_eval(a, b, cos_rot, sin_rot, t_start)
+    let p_end = t3001_ellipse_eval(a, b, cos_rot, sin_rot, t_end)
+    let out: Vec<kicad_plot.P> = [p_start]
+    t3001_subdivide_ellipse(t_start, p_start, t_end, p_end, 5000.0 * 5000.0, 20, a, b, cos_rot, sin_rot, mut out)
+    if out.len() > 1 && out[0].x == out[out.len() - 1].x && out[0].y == out[out.len() - 1].y {
+        let _ = try out.pop()
+    }
+    out
+}
+
 fn T3001PcbBuilder.add_pad(mut tb: T3001PcbBuilder, e: T3001PcbElem, has_fp: bool, mut fp: Foot) {
     let src = e.pad
     let b = e.base
@@ -652,12 +706,7 @@ fn T3001PcbBuilder.add_pad(mut tb: T3001PcbBuilder, e: T3001PcbElem, has_fp: boo
                 look = Look.Circle
             } else {
                 look = Look.Custom
-                let rx = sx.to_f64() / 2.0
-                let ry = sy.to_f64() / 2.0
-                for k in 0..32u64 {
-                    let a = 2.0 * PI * k.to_f64() / 32.0
-                    custom_poly.push(pt(nearest(rx * std.f64.cos(a)), nearest(ry * std.f64.sin(a))))
-                }
+                custom_poly = t3001_ellipse_poly(sx, sy)
                 let a = std.num.min(sx, sy)
                 anchor_sz = pt(a, a)
             }
@@ -796,9 +845,10 @@ fn T3001PcbBuilder.add_via(mut tb: T3001PcbBuilder, e: T3001PcbElem) {
     }
 }
 
-fn T3001PcbBuilder.aura_props(tb: T3001PcbBuilder, b: T3001Base, aura: i32) -> Vec<(str, str)> {
+fn T3001PcbBuilder.aura_props(mut tb: T3001PcbBuilder, b: T3001Base, aura: i32) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = [("TARGET3001_AURA", "${aura}")]
     if aura <= 0 { return out }
+    tb.aura_values.insert(aura.to_i64(), true)
     if t3001_pcb_find_prop(b, "NO_AURA") is .Some(list) {
         let layers = ""
         for tok in list.split(",") {
@@ -811,6 +861,7 @@ fn T3001PcbBuilder.aura_props(tb: T3001PcbBuilder, b: T3001Base, aura: i32) -> V
             if cu >= 0 {
                 if layers.is_empty() { layers.push(",") }
                 layers.push("${layer_text(cu)},")
+                tb.no_aura_layers.insert(cu, true)
             }
         }
         if !layers.is_empty() { out.push(("TARGET3001_NO_AURA", layers)) }
@@ -879,8 +930,14 @@ fn T3001PcbBuilder.add_shape(mut tb: T3001PcbBuilder, e: T3001PcbElem, has_fp: b
     }
 
     if e.tag == T3001_TAG_SPLINE {
-        // Quadratic Bezier curves have no Form.Curve in Board yet; defer to KiCad.
-        tb.has_unsupported = true
+        let s = e.spline
+        let p0 = t3001_ki_pt(b.x, b.y)
+        let c = t3001_ki_pt(s.ctrl_x, s.ctrl_y)
+        let p2 = t3001_ki_pt(s.end_x, s.end_y)
+        let c1 = pt(p0.x + nearest(((c.x - p0.x) * 2).to_f64() / 3.0), p0.y + nearest(((c.y - p0.y) * 2).to_f64() / 3.0))
+        let c2 = pt(p2.x + nearest(((c.x - p2.x) * 2).to_f64() / 3.0), p2.y + nearest(((c.y - p2.y) * 2).to_f64() / 3.0))
+        let d = Drawn { layer, form: Form.Curve, a: p0, m: c1, c: .Some(c2), b: p2, width: s.width.to_i64(), pen: 0, net: net_code }
+        if has_fp { fp.drawn.push(move d) } else { tb.b.drawn.push(move d) }
         return
     }
 
@@ -950,63 +1007,101 @@ fn T3001PcbBuilder.add_shape(mut tb: T3001PcbBuilder, e: T3001PcbElem, has_fp: b
     }
 }
 
-fn T3001PcbBuilder.configure_text(mut tb: T3001PcbBuilder, e: T3001PcbElem, layer: i64, mut w: Words) {
+const T3001_AVG_WEIGHTS: [(str, i64); 27] = [
+    ("a", 64), ("b", 14), ("c", 27), ("d", 35), ("e", 100), ("f", 20), ("g", 14),
+    ("h", 42), ("i", 63), ("j", 3),  ("k", 6),  ("l", 35),  ("m", 20), ("n", 56),
+    ("o", 56), ("p", 17), ("q", 4),  ("r", 49), ("s", 56),  ("t", 71), ("u", 31),
+    ("v", 10), ("w", 18), ("x", 3),  ("y", 18), ("z", 2),   (" ", 166),
+]
+
+fn T3001PcbBuilder.apply_truetype(mut tb: T3001PcbBuilder, e: T3001PcbElem, mut w: Words) -> u64 needs { std.sys.Fs } {
+    let t = e.text
+    let name = t.font.trim().clone()
+    let key = lower(name)
+    if key.is_empty() || key == "target" || key == "din-iso-ansi" { return 0 }
+    let bold = t.weight.to_i64() * 35 >= 551
+    let italic = t3001_pcb_flag_prop(e.base, "ITALIC")
+    let face = tb.font.face_named(name, bold, italic, tb.places)
+    if face == 0 { return 0 }
+    let avg = if tb.avg_widths.lookup(face) is .Some(v) {
+        v
+    } else {
+        let total = 0.0
+        for item in T3001_AVG_WEIGHTS {
+            let adv = tb.font.face_advance(face, item.0, 1000000, 1000000, 0)
+            total += adv.to_f64() * item.1.to_f64()
+        }
+        let v = total / 1000.0 / 1000000.0
+        tb.avg_widths.insert(face, v)
+        v
+    }
+    let divisor = if key == "calibri" { 241.0 } else { 222.0 }
+    let em = 300.0 / divisor * t.height.to_f64()
+    let width = if avg > 0.0 { t.width.to_f64() / avg } else { t.width.to_f64() }
+    w.face = name
+    w.bold = bold
+    w.italic = italic
+    w.wide = std.num.max(1i64, t3001_round(width))
+    w.high = std.num.max(1i64, t3001_round(em / 1.4))
+    face
+}
+
+fn T3001PcbBuilder.configure_text(mut tb: T3001PcbBuilder, e: T3001PcbElem, layer: i64, mut w: Words) needs { std.sys.Fs } {
     let t = e.text
     let b = e.base
     w.layer = layer
-    let fname = lower(t.font.trim())
-    if !fname.is_empty() && fname != "target" && fname != "din-iso-ansi" {
-        tb.has_unsupported = true
-        return
-    }
-    let weight = if t.weight != 0 { t.weight.to_i64() } else { 10 }
-    let height = t.height.to_f64()
-    let width = t.width.to_f64()
-    let sx = width
-    let sy = height
-    let stroke_base = width
-    let cps = t3001_utf8_codepoints(w.text)
-    if fname == "din-iso-ansi" {
-        let scale = if height > width { height } else { width }
-        let pen = scale * weight.to_f64() * 0.01
-        sx = 0.68 * scale
-        sy = 0.9 * scale
-        stroke_base = scale
-        let din_c: Vec<f64> = []
-        let cur = 0.0
-        for cp in cps {
-            if cp == 32 { cur += 0.43 * scale; continue }
-            let gw = t3001_din_units(cp).to_f64() * 0.045 * scale
-            din_c.push(cur + gw / 2.0)
-            cur += gw + 0.1 * scale + pen
-        }
-        let spans: Vec<(f64, f64)> = []
-        let xcur = 0.0
-        for cp in cps {
-            let gm = t3001_glyph_metrics(cp)
-            if gm.1 { spans.push((xcur + gm.2, xcur + gm.3)) }
-            xcur += gm.0
-        }
-        let h_m = t3001_glyph_metrics(72)
-        let stem = if h_m.1 { h_m.2 } else { 0.0 }
-        let (cross, norm) = (0.0f64, 0.0f64)
-        if din_c.len() > 1 && din_c.len() == spans.len() {
-            for i in 0..din_c.len() {
-                let c = (spans[i].0 + spans[i].1) / 2.0 - stem
-                cross += c * din_c[i]
-                norm += c * c
+    let face = tb.apply_truetype(e, mut w)
+    if face == 0 {
+        let fname = lower(t.font.trim())
+        let weight = if t.weight != 0 { t.weight.to_i64() } else { 10 }
+        let height = t.height.to_f64()
+        let width = t.width.to_f64()
+        let sx = width
+        let sy = height
+        let stroke_base = width
+        let cps = t3001_utf8_codepoints(w.text)
+        if fname == "din-iso-ansi" {
+            let scale = if height > width { height } else { width }
+            let pen = scale * weight.to_f64() * 0.01
+            sx = 0.68 * scale
+            sy = 0.9 * scale
+            stroke_base = scale
+            let din_c: Vec<f64> = []
+            let cur = 0.0
+            for cp in cps {
+                if cp == 32 { cur += 0.43 * scale; continue }
+                let gw = t3001_din_units(cp).to_f64() * 0.045 * scale
+                din_c.push(cur + gw / 2.0)
+                cur += gw + 0.1 * scale + pen
             }
+            let spans: Vec<(f64, f64)> = []
+            let xcur = 0.0
+            for cp in cps {
+                let gm = t3001_glyph_metrics(cp)
+                if gm.1 { spans.push((xcur + gm.2, xcur + gm.3)) }
+                xcur += gm.0
+            }
+            let h_m = t3001_glyph_metrics(72)
+            let stem = if h_m.1 { h_m.2 } else { 0.0 }
+            let (cross, norm) = (0.0f64, 0.0f64)
+            if din_c.len() > 1 && din_c.len() == spans.len() {
+                for i in 0..din_c.len() {
+                    let c = (spans[i].0 + spans[i].1) / 2.0 - stem
+                    cross += c * din_c[i]
+                    norm += c * c
+                }
+            }
+            if cross > 0.0 && norm > 0.0 { sx = cross / norm }
+        } else {
+            let pitch = width * (1.0 + 2.0 * 0.01 * weight.to_f64())
+            let total_adv = 0.0
+            for cp in cps { total_adv += t3001_glyph_metrics(cp).0 }
+            if total_adv > 0.0 { sx = pitch * cps.len().to_f64() / total_adv }
         }
-        if cross > 0.0 && norm > 0.0 { sx = cross / norm }
-    } else {
-        let pitch = width * (1.0 + 2.0 * 0.01 * weight.to_f64())
-        let total_adv = 0.0
-        for cp in cps { total_adv += t3001_glyph_metrics(cp).0 }
-        if total_adv > 0.0 { sx = pitch * cps.len().to_f64() / total_adv }
+        w.wide = std.num.max(1i64, t3001_round(sx))
+        w.high = std.num.max(1i64, t3001_round(sy))
+        w.pen = std.num.max(1i64, t3001_round(stroke_base * weight.to_f64() * 0.01))
     }
-    w.wide = std.num.max(1i64, t3001_round(sx))
-    w.high = std.num.max(1i64, t3001_round(sy))
-    w.pen = std.num.max(1i64, t3001_round(stroke_base * weight.to_f64() * 0.01))
     w.angle = turned(t.direction)
     w.mirror = t.mirrored != 0
     w.down = 1
@@ -1017,19 +1112,33 @@ fn T3001PcbBuilder.configure_text(mut tb: T3001PcbBuilder, e: T3001PcbElem, laye
         w.across = 1
     }
     // BaselineShift in nm (matching TARGET3001::FONTS::BaselineShift)
-    let h_m = t3001_glyph_metrics(72)
-    let off_x = t3001_round(w.pen.to_f64() / 1.52)
-    let off_y = w.high - t3001_round(w.pen.to_f64() * 0.052) - t3001_round(w.high.to_f64() * 1.17)
-    let shx = if w.across == 1 { 0i64 } else { -(t3001_round(h_m.2 * w.wide.to_f64()) + off_x) }
-    if w.mirror { shx = -shx }
-    let shy = -(off_y - t3001_round(h_m.4 * w.high.to_f64()))
+    let shx: i64 = 0
+    let shy: i64 = 0
+    if face != 0 {
+        let rings = tb.font.rings(kicad_plot.Label { text: "H", at: pt(0, 0), w: w.wide, h: w.high, hjust: -1, vjust: 1, bold: w.bold, italic: w.italic, face })
+        let has_ink = false
+        let max_y: i64 = 0
+        for ring in rings {
+            for p in ring.0 {
+                if !has_ink || p.y > max_y { max_y = p.y; has_ink = true }
+            }
+        }
+        if has_ink { shy = -max_y }
+    } else {
+        let h_m = t3001_glyph_metrics(72)
+        let off_x = t3001_round(w.pen.to_f64() / 1.52)
+        let off_y = w.high - t3001_round(w.pen.to_f64() * 0.052) - t3001_round(w.high.to_f64() * 1.17)
+        shx = if w.across == 1 { 0i64 } else { -(t3001_round(h_m.2 * w.wide.to_f64()) + off_x) }
+        if w.mirror { shx = -shx }
+        shy = -(off_y - t3001_round(h_m.4 * w.high.to_f64()))
+    }
     let rot_sh = kicad_plot.spin(kicad_plot.PF { x: shx.to_f64(), y: shy.to_f64() }, w.angle)
     w.at = pt(w.at.x + nearest(rot_sh.x), w.at.y + nearest(rot_sh.y))
     w.hidden = (b.flags & 1) != 0 || t.weight == 0
     w.free = false
 }
 
-fn T3001PcbBuilder.add_text(mut tb: T3001PcbBuilder, e: T3001PcbElem, has_fp: bool, mut fp: Foot, layer: i64) {
+fn T3001PcbBuilder.add_text(mut tb: T3001PcbBuilder, e: T3001PcbElem, has_fp: bool, mut fp: Foot, layer: i64) needs { std.sys.Fs } {
     let t = e.text
     if has_fp && t.function == 1 {
         fp.reference.text = t.text.clone()
@@ -1046,7 +1155,7 @@ fn T3001PcbBuilder.add_text(mut tb: T3001PcbBuilder, e: T3001PcbElem, has_fp: bo
     if has_fp { fp.texts.push(move w) } else { tb.b.words.push(move w) }
 }
 
-fn T3001PcbBuilder.add_item(mut tb: T3001PcbBuilder, e: T3001PcbElem, has_fp: bool, mut fp: Foot, is_track: bool) {
+fn T3001PcbBuilder.add_item(mut tb: T3001PcbBuilder, e: T3001PcbElem, has_fp: bool, mut fp: Foot, is_track: bool) needs { std.sys.Fs } {
     let b = e.base
     if tb.has_contour && b.layer.to_u64() == tb.contour_layer && b.flags == 0 && e.tag != T3001_TAG_TEXT {
         if (e.tag == T3001_TAG_LINE && e.line.clearance == 0)
@@ -1095,6 +1204,7 @@ fn T3001PcbBuilder.add_item(mut tb: T3001PcbBuilder, e: T3001PcbElem, has_fp: bo
                         custom_props: [("TARGET3001_AREA", "1")],
                     })
                     tb.has_zones = true
+                    tb.has_pour_areas = true
                 } else if !is_area {
                     tb.b.zones.push(Zone { layers: layers_of([pour_l]), rings, clear: 0, rule: true, no_pour: true })
                 }
@@ -1116,7 +1226,7 @@ fn T3001PcbBuilder.add_item(mut tb: T3001PcbBuilder, e: T3001PcbElem, has_fp: bo
     }
 }
 
-fn T3001PcbBuilder.build_components(mut tb: T3001PcbBuilder) {
+fn T3001PcbBuilder.build_components(mut tb: T3001PcbBuilder) needs { std.sys.Fs } {
     for comp in tb.p.components {
         if comp.tag != T3001_TAG_COMPONENT || comp.comp_pkg_items.is_empty() { continue }
         let pl = comp.comp_pkg_items[0]
@@ -1147,7 +1257,7 @@ fn T3001PcbBuilder.build_components(mut tb: T3001PcbBuilder) {
     }
 }
 
-fn T3001PcbBuilder.build_signal_copper(mut tb: T3001PcbBuilder) {
+fn T3001PcbBuilder.build_signal_copper(mut tb: T3001PcbBuilder) needs { std.sys.Fs } {
     let dummy = Foot { lib: "", name: "", back: false, at: pt(0, 0), angle: 0.0, reference: hold_words("", F_SILK, pt(0, 0)), value: hold_words("", F_FAB, pt(0, 0)) }
     for sig in tb.p.signals {
         if sig.tag != T3001_TAG_SIGNAL { continue }
@@ -1170,11 +1280,11 @@ fn T3001PcbBuilder.build_signal_copper(mut tb: T3001PcbBuilder) {
             let cprops: Vec<(str, str)> = []
             if poly.edge_clearance > 0 {
                 cprops.push(("TARGET3001_EDGE_CLEARANCE", "${poly.edge_clearance}"))
-                tb.poly_edge_clrs.insert(poly.edge_clearance)
+                tb.poly_edge_clrs.insert(poly.edge_clearance, true)
             }
             if poly.aura > 0 {
                 cprops.push(("TARGET3001_POLYGON_AURA", "${poly.aura}"))
-                tb.poly_auras.insert(poly.aura)
+                tb.poly_auras.insert(poly.aura, true)
             }
             let z = Zone {
                 layers: layers_of([l]),
@@ -1190,11 +1300,12 @@ fn T3001PcbBuilder.build_signal_copper(mut tb: T3001PcbBuilder) {
             }
             tb.b.zones.push(move z)
             tb.has_zones = true
+            tb.has_poly_pours = true
         }
     }
 }
 
-fn T3001PcbBuilder.build_free_items(mut tb: T3001PcbBuilder) {
+fn T3001PcbBuilder.build_free_items(mut tb: T3001PcbBuilder) needs { std.sys.Fs } {
     let dummy = Foot { lib: "", name: "", back: false, at: pt(0, 0), angle: 0.0, reference: hold_words("", F_SILK, pt(0, 0)), value: hold_words("", F_FAB, pt(0, 0)) }
     for item in tb.p.board_items {
         tb.add_item(item, false, mut dummy, false)
@@ -1219,43 +1330,58 @@ fn t3001_shift_drawn(mut d: Drawn, dx: i64, dy: i64) {
     for i in 0..d.rings.len() { t3001_shift_ring(mut d.rings[i], dx, dy) }
 }
 
-fn t3001_shift_board(mut b: Board) {
-    let has = false
-    let min_x: i64 = 0
-    let min_y: i64 = 0
-    // First try Edge.Cuts bounding box (including half stroke width, matching GetBoardEdgesBoundingBox)
+fn t3001_shift_board(mut b: Board, mut font: kicad_plot.Font, places: kicad_plot.FontPlaces) needs { std.sys.Fs } {
+    let r = Reach4 { x0: 0, y0: 0, x1: 0, y1: 0, any: false }
+    // First try Edge.Cuts bounding box (board + footprint Edge.Cuts, matching GetBoardEdgesBoundingBox)
     for d in b.drawn {
-        if d.layer != EDGE { continue }
-        let hw = d.width / 2
-        for p in [d.a, d.b] {
-            if !has { has = true; min_x = p.x - hw; min_y = p.y - hw }
-            else {
-                if p.x - hw < min_x { min_x = p.x - hw }
-                if p.y - hw < min_y { min_y = p.y - hw }
-            }
+        if d.layer == EDGE { r.drawing(d) }
+    }
+    for f in b.foots {
+        for d in f.drawn {
+            if d.layer == EDGE { r.drawing(d) }
         }
     }
-    if !has {
+    // Match target3001_pcb_builder.cpp:187-191: fall back to ComputeBoundingBox(false) if absent or zero-width/height
+    if !r.any || r.x0 == r.x1 || r.y0 == r.y1 {
+        r = Reach4 { x0: 0, y0: 0, x1: 0, y1: 0, any: false }
+        for d in b.drawn { r.drawing(d) }
         for t in b.tracks {
-            for p in [t.a, t.b] {
-                if !has { has = true; min_x = p.x; min_y = p.y }
-                else {
-                    if p.x < min_x { min_x = p.x }
-                    if p.y < min_y { min_y = p.y }
-                }
+            if t.round {
+                // Match PCB_TRACK::GetBoundingBox (pcb_track.cpp:1215-1237) + SHAPE_ARC::BBox (shape_arc.cpp:491-492)
+                let pad_r = (if t.width != 0 { nearest(t.width.to_f64() / 2.0) + 1 } else { 0 }) + (t.width + 1) / 2
+                let ar = Reach4 { x0: 0, y0: 0, x1: 0, y1: 0, any: false }
+                ar.drawing(Drawn { layer: t.layer, form: Form.Arc, a: t.a, m: t.m, b: t.b, width: 0 })
+                if ar.any { r.around(pt(ar.x0, ar.y0), pt(ar.x1, ar.y1), pad_r) }
+            } else {
+                r.around(t.a, t.b, (t.width + 1) / 2)
+            }
+        }
+        for v in b.vias { r.around(v.at, v.at, (v.size + 1) / 2) }
+        for z in b.zones {
+            for ring in z.rings {
+                for p in ring.points() { r.meet(p.x, p.y) }
             }
         }
         for f in b.foots {
-            if !has { has = true; min_x = f.at.x; min_y = f.at.y }
-            else {
-                if f.at.x < min_x { min_x = f.at.x }
-                if f.at.y < min_y { min_y = f.at.y }
+            for p in f.pads { r.pad(p) }
+            for d in f.drawn { r.drawing(d) }
+            if f.pads.is_empty() && f.drawn.is_empty() { r.meet(f.at.x, f.at.y) }
+        }
+        for w in b.words {
+            if w.hidden || w.text.is_empty() { continue }
+            let pen = kicad_plot.text_pen(w.pen, w.wide, w.high, w.bold, 0)
+            let lbl = w.label(w.at)
+            if !w.face.is_empty() { lbl.face = font.face_named(w.face, w.bold, w.italic, places) }
+            let box = font.text_box(lbl, pen, true)
+            for p in [pt(box.x, box.y), pt(box.x + box.w, box.y), pt(box.x + box.w, box.y + box.h), pt(box.x, box.y + box.h)] {
+                let q = if w.angle == 0.0 { p } else { kicad_plot.spin_about(p, w.at, w.angle) }
+                r.meet(q.x, q.y)
             }
         }
     }
-    if !has { return }
-    let dx = 20000000 - min_x
-    let dy = 20000000 - min_y
+    if !r.any { return }
+    let dx = 20000000 - r.x0
+    let dy = 20000000 - r.y0
     if dx == 0 && dy == 0 { return }
     for i in 0..b.drawn.len() { t3001_shift_drawn(mut b.drawn[i], dx, dy) }
     for i in 0..b.tracks.len() {
@@ -1279,8 +1405,141 @@ fn t3001_shift_board(mut b: Board) {
     }
 }
 
-pub fn read_target3001_pcb(move data: Vec<u8>, path: str = "") -> Board fails { Broken } {
-    if !is_target3001_pcb(data) { fail broken("") }
+fn t3001_rule_mm(v: i64) -> str { "${kicad_scene.millimetres(v)}mm" }
+
+fn t3001_rule_literal(s: str) -> str {
+    let out = "'"
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch == '\\' { out.push("\\\\") }
+        else if ch == '\'' { out.push("\\\\'") }
+        else if ch == '"' { out.push("\\\"") }
+        else { out.push(s[i..i + 1]) }
+    }
+    out.push("'")
+    out
+}
+
+fn t3001_most_common(counts: Map<i64, u64>) -> i64 {
+    let keys: Vec<i64> = []
+    for k in counts.keys() { keys.push(k) }
+    keys.sort()
+    let best_k: i64 = 0
+    let best_n: u64 = 0
+    for k in keys {
+        let n = counts.lookup(k) ?? 0
+        if n > best_n { best_n = n; best_k = k }
+    }
+    best_k
+}
+
+fn t3001_sorted_set(s: Map<i64, bool>) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for k in s.keys() { out.push(k) }
+    out.sort()
+    out
+}
+
+fn T3001PcbBuilder.build_design_rules(mut tb: T3001PcbBuilder) {
+    let dru = ""
+    // 1. Area clearance rules
+    if tb.has_pour_areas || tb.has_poly_pours {
+        let board_counts: Map<i64, u64> = Map.new()
+        let nets_by_clr: Map<i64, Vec<str>> = Map.new()
+        let sig_keys: Vec<u16> = []
+        for sk in tb.sig_clearances.keys() { sig_keys.push(sk) }
+        sig_keys.sort()
+        for sig in sig_keys {
+            let net_code = tb.net_of(sig)
+            if net_code == 0 || net_code >= tb.b.nets.len() { continue }
+            let counts = tb.sig_clearances.lookup(sig) ?? continue
+            if counts.is_empty() { continue }
+            let mc = t3001_most_common(counts)
+            let list = nets_by_clr.remove(mc) ?? []
+            list.push(tb.b.nets[net_code].clone())
+            nets_by_clr.insert(mc, move list)
+            for ck in counts.keys() {
+                let c = counts.lookup(ck) ?? 0
+                let prev = board_counts.lookup(ck) ?? 0
+                board_counts.insert(ck, prev + c)
+            }
+        }
+        if !board_counts.is_empty() {
+            let base = t3001_most_common(board_counts)
+            dru = "(version 1)\n"
+            dru.push("\n(rule \"TARGET 3001! copper areas\"\n    (constraint clearance (min ${t3001_rule_mm(base)}))\n    (condition \"A.Type == 'Zone'\"))\n")
+            let clr_keys: Vec<i64> = []
+            for ck in nets_by_clr.keys() { clr_keys.push(ck) }
+            clr_keys.sort()
+            for clr in clr_keys {
+                if clr == base { continue }
+                let nets = nets_by_clr.lookup(clr) ?? continue
+                let cond = ""
+                for nm in nets {
+                    if !cond.is_empty() { cond.push(" || ") }
+                    cond.push("B.NetName == ${t3001_rule_literal(nm)}")
+                }
+                let rmm = t3001_rule_mm(clr)
+                dru.push("\n(rule \"TARGET 3001! copper areas to ${rmm} signals\"\n    (constraint clearance (min ${rmm}))\n    (condition \"A.Type == 'Zone' && (${cond})\"))\n")
+            }
+        }
+    }
+    // 2. Aura rules
+    if tb.has_pour_areas {
+        if dru.is_empty() { dru = "(version 1)\n" }
+        dru.push("\n(rule \"TARGET 3001! areas join own pads and vias\"\n    (condition \"A.hasCustomProperty('TARGET3001_AURA') && B.hasCustomProperty('TARGET3001_AREA')\")\n    (constraint zone_connection solid))\n")
+        dru.push("\n(rule \"TARGET 3001! area spokes\"\n    (condition \"B.hasCustomProperty('TARGET3001_AREA')\")\n    (constraint min_resolved_spokes 1))\n")
+        for aura in t3001_sorted_set(tb.aura_values) {
+            let rmm = t3001_rule_mm(aura)
+            dru.push("\n(rule \"TARGET 3001! aura ${rmm}\"\n    (condition \"A.customProperty('TARGET3001_AURA') == '${aura}' && B.hasCustomProperty('TARGET3001_AREA')\")\n    (constraint zone_connection none)\n    (constraint physical_clearance (min ${rmm})))\n")
+        }
+        for cu in t3001_sorted_set(tb.no_aura_layers) {
+            let lname = layer_text(cu)
+            dru.push("\n(rule \"TARGET 3001! no aura on ${lname}\"\n    (layer \"${lname}\")\n    (condition \"A.customProperty('TARGET3001_NO_AURA') == '*,${lname},*' && B.hasCustomProperty('TARGET3001_AREA')\")\n    (constraint zone_connection solid)\n    (constraint physical_clearance (min 0mm)))\n")
+        }
+    }
+    // 3. Polygon pour rules
+    if !tb.poly_edge_clrs.is_empty() || !tb.poly_auras.is_empty() {
+        if dru.is_empty() { dru = "(version 1)\n" }
+        for clr in t3001_sorted_set(tb.poly_edge_clrs) {
+            let rmm = t3001_rule_mm(clr)
+            dru.push("\n(rule \"TARGET 3001! polygon contour distance ${rmm}\"\n    (condition \"A.customProperty('TARGET3001_EDGE_CLEARANCE') == '${clr}'\")\n    (constraint edge_clearance (min ${rmm})))\n")
+        }
+        for aura in t3001_sorted_set(tb.poly_auras) {
+            let rmm = t3001_rule_mm(aura)
+            dru.push("\n(rule \"TARGET 3001! polygon aura ${rmm}\"\n    (condition \"A.customProperty('TARGET3001_POLYGON_AURA') == '${aura}' && B.Type == 'Zone'\")\n    (constraint clearance (min ${rmm})))\n")
+        }
+    }
+    tb.b.dru = dru
+}
+
+fn T3001PcbBuilder.build_known_footprints(mut tb: T3001PcbBuilder) {
+    // Match pcb_io_target3001.cpp:68-85: seed Board.known with one front-side, unrotated copy per package name.
+    // KiCad flips back-side packages with FLIP_DIRECTION::LEFT_RIGHT before SetOrientation(0), which leaves
+    // upright default fields at 0° when the placed rotation is in (0, 180] and 180° otherwise.
+    let seen: Set<str> = Set.new()
+    for f in tb.b.foots {
+        if f.name.is_empty() || seen.contains(f.name) { continue }
+        seen.insert(f.name.clone())
+        let def = f.laid(tb.b.copper)
+        let rot = turned(f.angle)
+        if f.back && rot > 0.0 && rot <= 180.0 {
+            if !def.reference.free && def.reference.angle == 180.0 { def.reference.angle = 0.0 }
+            if !def.value.free && def.value.angle == 180.0 { def.value.angle = 0.0 }
+            if def.more.is_empty() {
+                for k in ["Datasheet", "Description"] {
+                    let w = hold_words("", B_FAB, pt(0, 0))
+                    w.mirror = true
+                    w.hidden = true
+                    def.more.push((k.clone(), move w))
+                }
+            }
+        }
+        tb.b.known.push(move def)
+    }
+}
+
+pub fn read_target3001_pcb(move data: Vec<u8>, path: str = "", places: kicad_plot.FontPlaces = kicad_plot.FontPlaces {}) -> Board needs { std.sys.Fs } fails { Broken } {
     let proj = t3001_pcb_parse_project(path, move data)?
     let tb = T3001PcbBuilder {
         p: move proj,
@@ -1289,8 +1548,13 @@ pub fn read_target3001_pcb(move data: Vec<u8>, path: str = "") -> Board fails { 
         copper_stack: [],
         net_by_sig: Map.new(),
         sig_clearances: Map.new(),
-        poly_edge_clrs: Set.new(),
-        poly_auras: Set.new(),
+        font: kicad_plot.Font.new(),
+        places: places.clone(),
+        avg_widths: Map.new(),
+        aura_values: Map.new(),
+        no_aura_layers: Map.new(),
+        poly_edge_clrs: Map.new(),
+        poly_auras: Map.new(),
     }
     tb.b.thick = 1600000
     tb.build_layer_map()?
@@ -1298,7 +1562,8 @@ pub fn read_target3001_pcb(move data: Vec<u8>, path: str = "") -> Board fails { 
     tb.build_components()
     tb.build_signal_copper()
     tb.build_free_items()
-    if tb.has_unsupported { fail broken("") }
-    t3001_shift_board(mut tb.b)
+    tb.build_design_rules()
+    t3001_shift_board(mut tb.b, mut tb.font, tb.places)
+    tb.build_known_footprints()
     move tb.b
 }

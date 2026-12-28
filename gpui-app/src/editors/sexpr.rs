@@ -69,6 +69,18 @@ pub fn parse(src: &str) -> Result<Sexpr, ParseError> {
                 i += 1;
                 Sexpr::Atom(src[start..i].to_string())
             }
+            b'|' if open.last().is_some_and(|list| list.len() == 1 && matches!(&list[0], Sexpr::Atom(k) if k == "data")) => {
+                let start = i;
+                i += 1;
+                while i < b.len() && b[i] != b'|' {
+                    i += 1;
+                }
+                if i >= b.len() {
+                    return fail(start, "unterminated embedded data block");
+                }
+                i += 1;
+                Sexpr::Atom(src[start..i].to_string())
+            }
             _ => {
                 let start = i;
                 while i < b.len() && !b[i].is_ascii_whitespace() && !matches!(b[i], b'(' | b')' | b'"') {
@@ -121,7 +133,27 @@ pub fn list(key: &str, items: impl IntoIterator<Item = Sexpr>) -> Sexpr {
     Sexpr::List(std::iter::once(atom(key)).chain(items).collect())
 }
 
+/// Whether a property of a sheet symbol with this name says which file it shows. As in KiCad in any case, and in two
+/// words as KiCad 6 wrote it.
+pub fn is_sheet_file(name: &str) -> bool {
+    name.eq_ignore_ascii_case("Sheetfile") || name.eq_ignore_ascii_case("Sheet file")
+}
+/// The same for the name of the sheet.
+pub fn is_sheet_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("Sheetname") || name.eq_ignore_ascii_case("Sheet name")
+}
+
 impl Sexpr {
+    /// The file that a sheet symbol shows, from the folder of the sheet it is on. One written with backslashes is
+    /// the same file on every system. Of two such properties KiCad takes the first.
+    pub fn sheet_file(&self) -> Option<String> {
+        let file = self.all("property").find(|p| is_sheet_file(&p.arg(0)))?.arg(1).trim().replace('\\', "/");
+        (!file.is_empty()).then_some(file)
+    }
+    pub fn sheet_name(&self) -> Option<String> {
+        let name = self.all("property").find(|p| is_sheet_name(&p.arg(0)))?.arg(1).trim().to_owned();
+        (!name.is_empty()).then_some(name)
+    }
     pub fn items(&self) -> &[Sexpr] {
         match self {
             Sexpr::List(v) => v,
@@ -338,6 +370,18 @@ mod tests {
     }
 
     #[test]
+    fn a_sheets_file_is_read_as_kicad_reads_it() {
+        let of = |props: &str| parse(&format!("(sheet {props})")).unwrap();
+        for name in ["Sheetfile", "SheetFile", "Sheet file", "Sheet File"] {
+            assert_eq!(of(&format!(r#"(property "Sheetname" "a\\b") (property "{name}" " sub\\in/child.kicad_sch ")"#)).sheet_file().unwrap(), "sub/in/child.kicad_sch");
+        }
+        assert_eq!(of(r#"(property "SHEET NAME" " a\\b ")"#).sheet_name().unwrap(), r"a\b");
+        assert_eq!(of(r#"(property "Sheetfile" "one") (property "SHEET FILE" "two")"#).sheet_file().unwrap(), "one");
+        assert_eq!(of(r#"(property "Sheetname" " ")"#).sheet_name(), None);
+        assert_eq!((of(r#"(property "Sheetfile" " ")"#).sheet_file(), of(r#"(property "File" "a")"#).sheet_file()), (None, None));
+    }
+
+    #[test]
     fn numbers_match_kicad() {
         for (v, s) in [(1.27, "1.27"), (-0.0000001, "0"), (100.0, "100"), (0.0, "0"), (-2.54, "-2.54")] {
             assert_eq!(num(v), atom(s));
@@ -350,6 +394,20 @@ mod tests {
             assert!(parse(s).is_err(), "{s:?}");
         }
         assert!(parse(&"(".repeat(100_000)).is_err());
+    }
+
+    #[test]
+    fn pipe_data_blocks_only_apply_inside_data_lists() {
+        // An old board with an unquoted net name starting with `|` must parse as a normal atom.
+        let old_net = parse("(kicad_pcb (net 1 |OE) (net 2 GND))").unwrap();
+        assert_eq!(old_net.all("net").nth(0).unwrap().arg(1), "|OE");
+        assert_eq!(old_net.all("net").nth(1).unwrap().arg(1), "GND");
+
+        // Multiline embedded file `(data |...|)` stays a single lossless atom.
+        let emb = parse("(embedded_files (file (name \"a.dat\") (type other) (data |KLUv/\n\tAAA|) (checksum \"1\")))").unwrap();
+        let data = emb.at(&["file", "data"]).unwrap();
+        assert_eq!(data.items().len(), 2);
+        assert_eq!(data.arg(0), "|KLUv/\n\tAAA|");
     }
 
     /// Every library KiCad ships must survive open and save: byte for byte when KiCad wrote it, and with the

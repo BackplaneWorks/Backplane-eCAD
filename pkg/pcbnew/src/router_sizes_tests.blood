@@ -1,0 +1,65 @@
+namespace pcbnew.router;
+
+priv const SIZED: str = r#"(kicad_pcb (version 20250216) (layers (0 "F.Cu" signal) (4 "In1.Cu" signal) (2 "B.Cu" signal)) (net 0 "") (net 1 "D+") (net 2 "D-") (net 3 "VCC")
+    (segment (start 0 0) (end 1 0) (width 0.2) (layer "F.Cu") (net 1) (uuid "p"))
+    (segment (start 0 1) (end 1 1) (width 0.2) (layer "F.Cu") (net 2) (uuid "n"))
+    (segment (start 0 3) (end 1 3) (width 0.2) (layer "F.Cu") (net 3) (uuid "v")))"#
+
+priv const CLASSES: str = r#"{"board":{"design_settings":{"rules":{"min_track_width":0.1,"min_clearance":0.1,"min_via_diameter":0.45,"min_through_hole_diameter":0.2}}},
+    "net_settings":{"classes":[{"name":"Default","clearance":0.1,"track_width":0.15,"via_diameter":0.6,"via_drill":0.3,"diff_pair_width":5.0,"diff_pair_gap":4.0}]}}"#
+
+priv fn sized(net: str,mate: str,layers: u64,rules: str,later: bool = false) -> str fails { std.json.Bad } {
+    let snap = snapshot(pcbnew.board.parse(SIZED) catch { _ => { return "no board" } })
+    let q = SizeQuery { net:net.clone(),mate:mate.clone(),layers,at:pt(1000000,0),rules:rules.clone(),project:CLASSES.clone(),later }
+    (snapshot_sizes(mut snap,std.json.encode(q))? ?? "none").replace(",\"within\":null","")
+}
+
+test "a route starts with the sizes of its net class" {
+    assert sized("VCC","",1,"")? == r#"{"width":150000,"via":600000,"drill":300000,"pair_width":null,"pair_gap":null}"#
+    // KiCad has a rule for the tracks of a net with a partner, also for one drawn alone.
+    assert sized("D+","",1,"")? == r#"{"width":5000000,"via":600000,"drill":300000,"pair_width":null,"pair_gap":null}"#
+    assert sized("D+","D-",1,"")? == r#"{"width":5000000,"via":600000,"drill":300000,"pair_width":5000000,"pair_gap":4000000}"#
+    assert sized("nowhere","",1,"")? == "none"
+    assert sized("VCC","",5,"")? == "none"
+}
+
+// As on NVIDIA's Jetson AGX Thor baseboard.
+test "custom rules give a pair other sizes on each layer" {
+    let rules = r#"(version 1)
+        (rule "inner" (layer inner) (condition "A.NetName == 'D*'") (constraint track_width (opt 0.125mm)) (constraint diff_pair_gap (opt 0.1mm)))
+        (rule "outer" (layer outer) (condition "A.NetName == 'D*'") (constraint track_width (opt 0.17mm)) (constraint diff_pair_gap (opt 0.18mm)))"#
+    assert sized("D+","D-",1,rules)? == r#"{"width":170000,"via":600000,"drill":300000,"pair_width":170000,"pair_gap":180000}"#
+    assert sized("D+","D-",16,rules)? == r#"{"width":125000,"via":600000,"drill":300000,"pair_width":125000,"pair_gap":100000}"#
+    assert sized("D+","D-",4,rules)? == sized("D+","D-",1,rules)?
+    assert sized("VCC","",1,rules)? == r#"{"width":150000,"via":600000,"drill":300000,"pair_width":null,"pair_gap":null}"#
+}
+
+test "sizes from rules keep to the limits as KiCad does" {
+    let rules = r#"(version 1)
+        (rule "w" (constraint track_width (min 0.3mm) (opt 0.2mm)) (constraint diff_pair_gap (max 0.2mm)))
+        (rule "v" (constraint via_diameter (min 0.8mm)) (constraint hole_size (max 0.25mm)))"#
+    // A new pair takes the best width as it is written, everything else is put within its limits.
+    assert sized("D+","D-",1,rules)? == r#"{"width":300000,"via":800000,"drill":250000,"pair_width":200000,"pair_gap":200000}"#
+    assert sized("D+","D-",1,rules,true)? == r#"{"width":300000,"via":800000,"drill":250000,"pair_width":300000,"pair_gap":200000,"within":[300000,9223372036854775807,100000,200000]}"#
+    // Never below what the board allows.
+    let thin = r#"(version 1) (rule "w" (constraint track_width (opt 0.05mm)) (constraint via_diameter (opt 0.1mm)) (constraint hole_size (opt 0.1mm)) (constraint diff_pair_gap (opt 0.01mm)))"#
+    assert sized("D+","D-",1,thin)? == r#"{"width":100000,"via":450000,"drill":200000,"pair_width":100000,"pair_gap":100000}"#
+}
+
+test "a new layer says what its limits are" {
+    let rules = r#"(version 1) (rule "w" (layer inner) (constraint track_width (min 0.12mm) (opt 0.125mm) (max 0.13mm)))"#
+    assert sized("VCC","",16,rules,true)? == r#"{"width":125000,"via":600000,"drill":300000,"pair_width":null,"pair_gap":null,"within":[120000,130000]}"#
+    // The least of the board holds with any rule, and there is no greatest one without.
+    assert sized("VCC","",1,rules,true)? == r#"{"width":150000,"via":600000,"drill":300000,"pair_width":null,"pair_gap":null,"within":[100000,9223372036854775807]}"#
+}
+
+test "asking for sizes leaves the previews as they are" {
+    let snap = snapshot(pcbnew.board.parse(SIZED)?)
+    let path: Vec<Segment> = [Segment { a:pt(2000000,0),b:pt(2000000,2000000),trace:Trace { net:1,width:150000,layers:1 } }]
+    let q = std.json.encode(BoardQuery { net:"VCC",project:CLASSES.clone(),drill:300000,path,copper:0,edge:0,hole:0,cached_pours:.Some(false) })
+    let before = snapshot_preview(mut snap,false,q)?
+    let s = std.json.encode(SizeQuery { net:"D+",mate:"D-",layers:1,at:pt(1000000,0),project:CLASSES.clone() })
+    let first = snapshot_sizes(mut snap,s)?
+    assert first.is_some() && first == snapshot_sizes(mut snap,s)?
+    assert snapshot_preview(mut snap,false,q)? == before
+}

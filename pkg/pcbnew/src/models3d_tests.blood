@@ -83,15 +83,17 @@ test "anonymous model keys follow board order before placement filters" {
           (footprint "M" (model "two.step") (model "three.step"))
           (footprint "named" (uuid "real") (model "four.step")))"#
         let plain = resolve_board_3d(Resolve3DRequest { pcb: pcb.clone() })
-        assert plain.ok && plain.footprint_count == 4 && plain.placements.len() == 3
+        assert plain.ok && plain.footprint_count == 6 && plain.placements.len() == 4
         assert plain.placements[0].footprint_uuid.is_empty()
-        assert plain.placements[2].footprint_uuid == "real"
+        assert plain.placements[3].footprint_uuid == "real"
         let keyed = resolve_board_3d(Resolve3DRequest { pcb, anonymous_keys: true })
         assert keyed.ok && keyed.footprint_count == 6 && keyed.placements.len() == 4
         assert keyed.placements[0].footprint_uuid == "@footprint:0"
         assert keyed.placements[1].footprint_uuid == "@footprint:4"
         assert keyed.placements[2].footprint_uuid == footprint_key("", 4)
         assert keyed.placements[3].footprint_uuid == footprint_key("real", 5)
+        let inches = resolve_board_3d(Resolve3DRequest { pcb: r#"(kicad_pcb (module "M" (at 10 20) (model "old.step" (at (xyz 0.1 0 0)))))"# })
+        assert std.f64.abs(inches.placements[0].matrix[3] - 12.54) < 0.000001
         let legacy = resolve_board_3d(Resolve3DRequest { pcb: r#"(kicad_pcb (module "M" (tstamp 1234) (model "old.step")))"#, anonymous_keys: true })
         assert legacy.placements[0].footprint_uuid == footprint_key("", 0)
     }

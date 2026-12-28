@@ -1,0 +1,165 @@
+/// Which fonts a design asks for that this computer does not have, said as KiCad says it: once for
+/// each while it reads the files, whatever it is then asked to do with them.
+namespace kicad_cli.missing_fonts
+
+/// A font a text names, bold or italic, and the list at the top of the file that the text is in.
+@derive(Eq)
+struct Wanted { family: str, bold: bool, italic: bool, top: str }
+
+struct Reading { fonts: Vec<Wanted>, sheets: Vec<str> }
+
+priv fn ends_word(c: u8) -> bool { c == ' ' || c >= 9 && c <= 13 || c == '(' || c == ')' || c == '"' }
+
+/// The word at `at` or after the blanks there, without its quotes, and where it ends.
+priv fn word_at(text: str, start: u64) -> (str, u64) {
+    let at = start
+    while at < text.len() && (text.byte(at) == ' ' || text.byte(at) >= 9 && text.byte(at) <= 13) { at += 1 }
+    let from = at
+    if at < text.len() && text.byte(at) == '"' {
+        at += 1
+        while at < text.len() && text.byte(at) != '"' { at += if text.byte(at) == '\\' { 2u64 } else { 1u64 } }
+        if at >= text.len() { return ("", text.len()) }
+        let inner = text[from + 1..at].clone()
+        if inner.contains("\\") { inner = inner.replace("\\\"", "\"").replace("\\\\", "\\") }
+        return (inner, at + 1)
+    }
+    while at < text.len() && !ends_word(text.byte(at)) { at += 1 }
+    (text[from..at].clone(), at)
+}
+
+/// Whether only blanks stand before `at` in its line, which makes a `#` there the start of a comment.
+priv fn begins_line(text: str, at: u64) -> bool {
+    let i = at
+    while i > 0 && text.byte(i - 1) != '\n' { i -= 1; if !(text.byte(i) == ' ' || text.byte(i) >= 9 && text.byte(i) <= 13) { return false } }
+    true
+}
+
+/// The fonts and the sheets named in a file, or nothing when it is no whole one.
+priv fn read(text: str) -> Option<Reading> {
+    let out = Reading { fonts: [], sheets: [] }
+    let (at, depth, font) = (0u64, 0u64, 0u64)
+    let top = ""
+    let now = Wanted { family: "", bold: false, italic: false, top: "" }
+    while at < text.len() {
+        let c = text.byte(at)
+        if c == '"' { at = word_at(text, at).1 }
+        else if c == '#' && begins_line(text, at) { while at < text.len() && text.byte(at) != '\n' { at += 1 } }
+        else if c == ')' {
+            if depth == font && font != 0 {
+                if !now.family.is_empty() { out.fonts.push(now.clone()) }
+                font = 0
+            }
+            if depth <= 1 { return .Some(out) }
+            depth -= 1
+            at += 1
+        } else if c == '(' {
+            depth += 1
+            let from = at + 1
+            at = from
+            while at < text.len() && !ends_word(text.byte(at)) { at += 1 }
+            let head = text[from..at]
+            if depth == 2 { top = head.clone() }
+            if head == "font" {
+                font = depth
+                now = Wanted { family: "", bold: false, italic: false, top: top.clone() }
+            } else if font != 0 && depth == font + 1 && (head == "face" || head == "bold" || head == "italic") {
+                let (word, end) = word_at(text, at)
+                at = end
+                if head == "face" { now.family = word } else if head == "bold" { now.bold = word != "no" } else { now.italic = word != "no" }
+            } else if head == "property" && depth == 3 && top == "sheet" {
+                let (name, end) = word_at(text, at)
+                let (value, after) = word_at(text, end)
+                at = after
+                if name == "Sheetfile" || name == "Sheet file" { out.sheets.push(value) }
+            }
+        } else if font != 0 && depth == font && (c == 'b' || c == 'i') {
+            // Older files write these without a list of their own.
+            let (word, end) = word_at(text, at)
+            at = end
+            if word == "bold" { now.bold = true }
+            if word == "italic" { now.italic = true }
+        } else { at += 1 }
+    }
+    .None
+}
+
+/// The fonts in the order KiCad looks for them: file by file, and in each what is in a list `first` before all else.
+priv fn in_order(all: [Reading], first: str) -> Vec<Wanted> {
+    let out: Vec<Wanted> = []
+    for r in all { for ahead in [true, false] { for w in r.fonts { if (w.top == first) == ahead { out.push(w.clone()) } } } }
+    out
+}
+
+/// Every file of a schematic, a sheet before those on it.
+priv fn follow(path: str, mut seen: Set<str>, mut all: Vec<Reading>, mut held: Vec<(str, Vec<u8>)>) needs { std.sys.Fs } {
+    if !seen.insert(path.clone()) || seen.len() > 10000 { return }
+    let text = std.sys.Fs.read_text(path) catch { _ => return }
+    // Of a damaged sheet only what KiCad has of it.
+    if path.ends_with(".kicad_sch") { text = eeschema.erc.as_read(text) }
+    let r = read(text) ?? return
+    if text.contains("(type font)") { for f in kicad_plot.fonts_within(text) { held.push(f.clone()) } }
+    let sheets = r.sheets.clone()
+    all.push(move r)
+    for s in sheets { if !s.is_empty() { follow(kicad_cli.paths.normalize(kicad_cli.paths.join(kicad_cli.paths.parent(path), s)), mut seen, mut all, mut held) } }
+}
+
+/// Says which fonts the design of a command lacks. `said` keeps what was named before in the same run.
+pub fn say(args: [str], mut said: Set<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    if args.len() < 3 { return }
+    let pcb = args[0] == "pcb" && (args[1] == "drc" || args[1] == "upgrade" || args[1] == "render" || args[1] == "export")
+    let sch = args[0] == "sch" && (args[1] == "erc" || args[1] == "upgrade" || args[1] == "export")
+    if !pcb && !sch { return }
+    let named = kicad_cli.unreadable.input_of(args, if pcb { ".kicad_pcb" } else { ".kicad_sch" })
+    if !named.is_empty() {
+        // Upgrade and downgrade say what they read on their own.
+        say_in(kicad_cli.paths.portable(named), pcb, mut said, pcb && args[1] != "upgrade")
+    }
+}
+
+/// The same for the board or schematic at `path`.
+pub fn say_in(path: str, pcb: bool, mut said: Set<str>, warn_read: bool = false) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let all: Vec<Reading> = []
+    let held: Vec<(str, Vec<u8>)> = []
+    let warned: Option<str> = .None
+    if pcb {
+        let text = std.sys.Fs.read_text(path) catch { _ => return }
+        if warn_read { warned = kicad_cli.upgrade.read_warning(text, path) }
+        if text.contains("(face ") {
+            all.push(read(text) ?? return)
+            if text.contains("(type font)") { held = kicad_plot.fonts_within(text) }
+        }
+    } else {
+        let seen: Set<str> = Set.new()
+        follow(path, mut seen, mut all, mut held)
+    }
+    let asked: Vec<(str, bool, bool)> = []
+    for w in in_order(all, if pcb { "footprint" } else { "lib_symbols" }) {
+        if said.insert("${w.family}|${w.bold}|${w.italic}") { asked.push((w.family.clone(), w.bold, w.italic)) }
+    }
+    for words in kicad_plot.fonts_missed(asked, kicad_cli.plot.places_here(), held) { std.sys.Stdio.eprintln("${kicad_cli.drill.creation_date()[11..19]}: $words") }
+    kicad_cli.upgrade.say_fills(warned, 1)
+}
+
+test "fonts are read with their style and place" {
+    let r = read("(kicad_pcb (gr_text \"say (face \\\"No\\\") (\" (effects (font (face \"A \\\"b\\\"\") (size 1 1) (bold yes) (italic no)))) (footprint \"x\" (fp_text user \"y\" (effects (font (face \"B\") (size 1 1) bold italic) (justify left bold)))) (gr_text \"z\" (effects (font (size 1 1)))))") ?? { assert false; return }
+    assert r.fonts == [Wanted { family: "A \"b\"", bold: true, italic: false, top: "gr_text" }, Wanted { family: "B", bold: true, italic: true, top: "footprint" }]
+    let noted = read("(kicad_pcb\n # (font (face \"Ghost\")) )\n(gr_text \"z\" (effects (font (face \"C\")))))") ?? { assert false; return }
+    assert noted.fonts.len() == 1 && noted.fonts[0].family == "C"
+    let order = in_order([r], "footprint")
+    assert order[0].family == "B" && order[1].family == "A \"b\""
+    assert read("(kicad_pcb (gr_text \"z\" (effects (font (face \"A\"") is .None
+}
+
+test "the sheets of a schematic are followed once each" {
+    provide { std.sys.MemFs() } {
+        let one = "(kicad_sch (version 20260629) (sheet (property \"Sheetname\" \"k\" (at 0 0)) (property \"Sheetfile\" \"sub/k.kicad_sch\" (effects (font (face \"S\"))))))"
+        std.sys.Fs.make_dir_all("/p/sub") catch { _ => assert false }
+        std.sys.Fs.write("/p/top.kicad_sch", std.bytes.of_str(one)) catch { _ => assert false }
+        std.sys.Fs.write("/p/sub/k.kicad_sch", std.bytes.of_str("(kicad_sch (version 20260629) (text \"t\" (effects (font (face \"K\")))) (sheet (property \"Sheetfile\" \"../top.kicad_sch\")))")) catch { _ => assert false }
+        let seen: Set<str> = Set.new()
+        let all: Vec<Reading> = []
+        let held: Vec<(str, Vec<u8>)> = []
+        follow("/p/top.kicad_sch", mut seen, mut all, mut held)
+        assert all.len() == 2 && in_order(all, "lib_symbols").map({ w => w.family.clone() }) == ["S", "K"]
+    }
+}

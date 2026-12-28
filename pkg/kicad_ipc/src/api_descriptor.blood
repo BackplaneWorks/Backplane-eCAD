@@ -3869,6 +3869,7 @@ M OpenDocumentResponse
 100 foreign_lock m:kiapi.common.commands.ForeignLock
 M SaveDocument
 1 document m:kiapi.common.types.DocumentSpecifier
+100 only_this_sheet bool
 M GetTextVariables
 1 document m:kiapi.common.types.DocumentSpecifier
 M SetTextVariables

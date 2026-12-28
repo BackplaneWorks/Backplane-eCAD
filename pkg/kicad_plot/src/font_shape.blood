@@ -507,18 +507,25 @@ fn SizedFont.shape(s: SizedFont, text: str) -> Vec<Cell> fails { Unsupported } {
 
 /// The same at any scale and with a feature more. When `loose`, a character the font does not have
 /// is no reason to give up.
-fn FontFile.shape_at(f: FontFile, text: str, asked: i64, scale: i64, extra: str, loose: bool) -> Vec<Cell> fails { Unsupported } {
+fn FontFile.shape_at(f: FontFile, text: str, asked: i64, scale: i64, extra: str, loose: bool) -> Vec<Cell> fails { Unsupported } { f.shape_chars(chars_of(text), asked, scale, extra, loose)? }
+
+/// The same for characters by their numbers. When `apart`, no letters are joined to one by the usual ligatures.
+/// `any` takes more kinds of characters.
+fn FontFile.shape_chars(f: FontFile, text: [u64], asked: i64, scale: i64, extra: str, loose: bool, apart: bool = false, any: bool = false) -> Vec<Cell> fails { Unsupported } {
     let bad = Unsupported { what: NO_FONT }
     let script: u64 = 0
     let cells: Vec<Cell> = []
-    for c in chars_of(text) {
-        let .Some(k) = script_of(c) else { fail bad }
+    for c in text {
+        // Pictures and control characters belong to no script and cannot be written another way.
+        let odd = any && (c < 0x20 || c >= 0x7F && c < 0xA0 || c >= 0x1F300 && c < 0x1F3FB || c >= 0x1F400 && c < 0x1FB00)
+        let k: u64 = if odd { 0 } else { script_of(c) ?? fail bad }
         if script == 0 { script = k }
         let g = f.glyph_of(c)
         // HarfBuzz tries other ways to write what the font does not have, and then its empty box.
-        if g == 0 && !loose && !is_whole(c) { fail bad }
+        if g == 0 && !loose && !odd && !is_whole(c) { fail bad }
         cells.push(Cell { g, wide: 0, tall: 0, from: cells.len() })
     }
+    let (liga, clig) = if apart { ("", "") } else { ("liga", "clig") }
     let (gsub, _) = f.table("GSUB")
     let (gpos, _) = f.table("GPOS")
     let (kern, _) = f.table("kern")
@@ -527,14 +534,14 @@ fn FontFile.shape_at(f: FontFile, text: str, asked: i64, scale: i64, extra: str,
     let r = Shaper { cells: move cells, base: gsub, places: false, flags: 0, kinds, scale, failed: false }
     if gsub != 0 {
         r.use_all(f, f.lookups(gsub, script, ["rvrn"]))
-        r.use_all(f, f.lookups(gsub, script, ["ltra", "ltrm", "ccmp", "locl", "rlig", "calt", "clig", "liga", "rclt", "abvm", "blwm", extra.clone()]))
+        r.use_all(f, f.lookups(gsub, script, ["ltra", "ltrm", "ccmp", "locl", "rlig", "calt", clig.clone(), liga.clone(), "rclt", "abvm", "blwm", extra.clone()]))
     }
     let named = f.moves_widths() && !loose
     for i in 0..r.cells.len() { r.cells[i].wide = if named { f.named_advance(r.cells[i].g, asked) } else { single_of(single_of(mul_div(f.width_of(r.cells[i].g).0, asked, 64)) + 512) >> 10 } }
     if gpos != 0 {
         r.base = gpos
         r.places = true
-        r.use_all(f, f.lookups(gpos, script, ["kern", "dist", "curs", "calt", "clig", "liga", "rclt", "ccmp", "locl", "rlig", extra.clone()]))
+        r.use_all(f, f.lookups(gpos, script, ["kern", "dist", "curs", "calt", clig, liga, "rclt", "ccmp", "locl", "rlig", extra.clone()]))
     }
     if kern != 0 && f.lookups(gpos, script, ["kern"]).is_empty() { r.kern(f, kern) }
     if r.failed { fail bad }

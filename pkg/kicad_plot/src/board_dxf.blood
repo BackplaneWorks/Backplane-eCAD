@@ -248,9 +248,10 @@ fn BoardPlot.edged(mut b: BoardPlot, mut out: Canvas, t: Thing, part: u64, layer
     let dashed = is_dashed(b.d.string(b.d.kid(i, "stroke"), "type"))
     let box = kind == "gr_rect" || kind == "fp_rect"
     let poly = kind == "gr_poly" || kind == "fp_poly"
-    if kind == "drill_chart" && part == NO_PLACE {
+    if (kind == "drill_chart" || kind == "stackup_table") && part == NO_PLACE {
         b.table(mut c, i, part, layer)?
         b.sides(c, mut out, false, false)?
+        if kind == "stackup_table" { return }
         let marks = b.fresh()
         b.chart_marks(mut marks, i)?
         b.plain(marks, mut out)?
@@ -283,12 +284,30 @@ fn BoardPlot.edged(mut b: BoardPlot, mut out: Canvas, t: Thing, part: u64, layer
             return
         }
     }
-    b.sides(c, mut out, false, poly || sharp || kind == "barcode" || is_text_box(kind))?
+    let arcs = poly && b.d.only_arc_vertices(i)
+    b.sides(c, mut out, false, poly || sharp || kind == "barcode" || is_text_box(kind), arcs)?
+}
+
+// In a chain of separated arcs joined by straight edges, every sampled
+// vertex belongs to an arc and none is shared by two arcs.
+fn Source.only_arc_vertices(d: Source, i: u64) -> bool {
+    let pts = d.kid(i, "pts")
+    let first = d.arg(pts, 0)
+    if first == NOWHERE { return false }
+    let j = first
+    while j < d.n[pts].after {
+        if d.name(j) != "arc" { return false }
+        let next = d.n[j].after
+        let after = if next == d.n[pts].after { first } else { next }
+        if same(d.spot(j, "end"), d.spot(after, "start")) { return false }
+        j = next
+    }
+    return true
 }
 
 // Both sides of every line drawn. With `whole` the first outline is a polygon, whose line is
 // followed outside and inside as one.
-fn BoardPlot.sides(mut b: BoardPlot, from: Canvas, mut c: Canvas, words: bool, whole: bool) fails { Unsupported } {
+fn BoardPlot.sides(mut b: BoardPlot, from: Canvas, mut c: Canvas, words: bool, whole: bool, arcs: bool = false) fails { Unsupported } {
     let i: u64 = 0
     let whole = whole
     while i < from.ops.len() {
@@ -328,7 +347,16 @@ fn BoardPlot.sides(mut b: BoardPlot, from: Canvas, mut c: Canvas, words: bool, w
                 let half = w / 2
                 for by in [half, -half] {
                     let grown = one.grown(by, .Round, 5080)
-                    if !grown.polys.is_empty() { c.chain(grown.polys[0][0].clone(), false, 0) }
+                    if grown.polys.is_empty() { continue }
+                    let ring = grown.polys[0][0]
+                    if arcs && by != 0 && ring.len() > 2 {
+                        // No offset vertex is an original arc start. KiCad's
+                        // fixIndicesRotation stops after n + 2 right rotations.
+                        let n = ring.len()
+                        let shifted = ring.slice(n - 2, n)
+                        for j in 0..(n - 2) { shifted.push(ring[j]) }
+                        c.chain(shifted, false, 0)
+                    } else { c.chain(ring.clone(), false, 0) }
                 }
             }
             .Chain(pts) | .Trace(pts) if !op.fill && w > 0 => for k in 0..pts.len() { c.side(pts[k], pts[(k + 1) % pts.len()], w) },
@@ -386,6 +414,10 @@ fn BoardPlot.plain(mut b: BoardPlot, from: Canvas, mut c: Canvas, words: bool = 
             .Text(t) => {
                 let t = t.clone()
                 if from.raw { t.text = b.o.world.work(t.text)? }
+                if t.face != 0 {
+                    for q in b.font.face_pieces(t) { if q.bar { c.line(q.pts[0], q.pts[1]) } else { c.chain(q.pts.clone(), false, 0) } }
+                    continue
+                }
                 for s in b.font.strokes(t, op.pen.width) { c.line(s.a, s.b) }
             }
             .Bezier(p, q, r, s) => {
@@ -431,6 +463,10 @@ fn BoardPlot.areas(mut b: BoardPlot, c: Canvas, mut out: PolySet, least: i64 = 0
         let pen = op.pen.width
         match op.shape {
             .Path(pts) => for k in 1..pts.len() { out.oval(pts[k - 1], pts[k], pen, b.error, least) },
+            .Bezier(p, q, r, s) => {
+                let pts = curve_points(p, q, r, s, b.error)
+                for k in 1..pts.len() { out.oval(P { x: near(pts[k - 1].x), y: near(pts[k - 1].y) }, P { x: near(pts[k].x), y: near(pts[k].y) }, pen, b.error, least) }
+            }
             .Circle(at, d) => if op.fill { out.circle(at, d / 2, b.error, least) } else { out.hoop(at, d / 2, pen, b.error, true) },
             .Arc(at, r, start, sweep) => {
                 let o = P { x: near(at.x), y: near(at.y) }
@@ -495,8 +531,36 @@ fn BoardPlot.item_areas(mut b: BoardPlot, t: Thing, part: u64, layer: u64, mut o
         if words != NO_PLACE { b.text_areas(words, b.dimension_text(t.node), NO_PLACE, layer, mut out)? }
         return
     }
-    if kind == "table" || kind == "drill_chart" || kind == "target" || kind == "barcode" {
+    if kind == "table" || kind == "drill_chart" || kind == "stackup_table" {
+        // PCB_TABLE::TransformGraphicItemsToPolySet joins each cell's strokes
+        // separately. Chart drill symbols are not part of these contours.
+        for line in b.table_lines(t.node, part)? {
+            let stroke = b.d.kid(line.2, "stroke")
+            let width = b.d.length(stroke, "width")
+            let style = b.d.string(stroke, "type")
+            if !is_dashed(style) {
+                out.oval(line.0, line.1, width, b.error, 0)
+                continue
+            }
+            let segments: Vec<Seg> = []
+            dash_line(b.dash_steps(style, high(0, width)), line.0, line.1, mut segments)
+            for seg in segments {
+                if same(seg.a, seg.b) { out.circle(seg.a, width / 2, b.error, 0) } else {
+                    // KiCad adds one internal unit to both start coordinates.
+                    out.oval(P { x: seg.a.x + 1, y: seg.a.y + 1 }, seg.b, width, b.error, 0)
+                }
+            }
+        }
+        for cell in b.table_cells(t.node) {
+            b.text_areas(cell, b.d.said(cell, 0), part, layer, mut out)?
+        }
+        return
+    }
+    if kind == "target" || kind == "barcode" {
         let c = Canvas.new(1000000.0)
+        // The barcode already has its holes joined. Fracturing it again
+        // introduces extra vertices where those joins meet the boundary.
+        c.as_given = kind == "barcode"
         c.dash_ratio = b.dash_ratio
         c.gap_ratio = b.gap_ratio
         b.shape(mut c, t.node, t.on, part, layer)?
@@ -532,12 +596,20 @@ fn BoardPlot.contours(mut b: BoardPlot, layer: u64) -> PolySet fails { Unsupport
     let out = PolySet.new()
     for x in 0..b.drawings.len() {
         let t = b.drawings[x]
-        if t.on.has(layer) { b.item_areas(t, NO_PLACE, layer, mut out)? }
+        // ConvertBrdLayerToPolygonalContours skips alignment targets.
+        if t.on.has(layer) && b.d.name(t.node) != "target" { b.item_areas(t, NO_PLACE, layer, mut out)? }
     }
     // Copper the board lacks has its pads through all copper, and its vias.
     let absent = is_copper(layer) && !b.enabled.has(layer)
     let words = PolySet.new()
     for k in 0..b.parts.len() {
+        // KiCad unions pads before footprint graphics. The order matters
+        // when pad edges coincide with a mask opening on the footprint.
+        for x in 0..b.parts[k].pads.len() {
+            let t = b.parts[k].pads[x]
+            if !t.on.has(layer) && !(absent && b.goes_through(t.node)) { continue }
+            b.pad_areas(k, x, layer, mut out)?
+        }
         b.part_words(k, layer, mut words)?
         for x in 0..b.parts[k].shapes.len() {
             let t = b.parts[k].shapes[x]
@@ -549,11 +621,6 @@ fn BoardPlot.contours(mut b: BoardPlot, layer: u64) -> PolySet fails { Unsupport
             if !is_copper(layer) && (t.on.has(F_CU) || t.on.has(B_CU)) { continue }
             b.item_areas(t, k, layer, mut out)?
             out.append(b.hatch_ink(t.node, t.on, k, false)?)
-        }
-        for x in 0..b.parts[k].pads.len() {
-            let t = b.parts[k].pads[x]
-            if !t.on.has(layer) && !(absent && b.goes_through(t.node)) { continue }
-            b.pad_areas(k, x, layer, mut out)?
         }
     }
     out.append(words)
@@ -569,7 +636,10 @@ fn BoardPlot.contours(mut b: BoardPlot, layer: u64) -> PolySet fails { Unsupport
         let t = b.tracks[x]
         if !t.on.has(layer) { continue }
         let width = b.d.length(t.node, "width")
-        if mask { width += 2 * high(b.d.given(t.node, "solder_mask_margin") ?? b.mask_margin, -(width / 2)) }
+        if mask {
+            let home = if t.on.has(F_CU) { F_CU } else { B_CU }
+            width += 2 * high(b.item_mask_margin(t.node, home), -(width / 2))
+        }
         let (p, q) = (b.d.spot(t.node, "start"), b.d.spot(t.node, "end"))
         if b.d.name(t.node) == "arc" { out.arc(p, b.d.spot(t.node, "mid"), q, width, b.error, true) } else { out.oval(p, q, width, b.error, 0) }
     }
@@ -598,37 +668,26 @@ fn BoardPlot.pad_areas(mut b: BoardPlot, k: u64, x: u64, layer: u64, mut out: Po
     let form = f.form.clone()
     let mask = layer == F_MASK || layer == B_MASK
     let paste = (layer == F_PASTE || layer == B_PASTE) && b.parts[k].pads[x].on.copper()
-    let by: i64 = 0
-    let share = 0.0
+    let grow = P { x: 0, y: 0 }
     if mask && b.parts[k].pads[x].on.copper() {
-        if b.margin_rules { fail Unsupported { what: "margin rule" } }
-        by = high(b.d.given(i, "solder_mask_margin") ?? b.d.given(own, "solder_mask_margin") ?? b.mask_margin, -(low(f.size.x, f.size.y) / 2))
+        let m = high(b.pad_mask_margin(i, own, layer), -(low(f.size.x, f.size.y) / 2))
+        grow = P { x: m, y: m }
     } else if paste {
-        by = b.d.given(i, "solder_paste_margin") ?? b.d.given(own, "solder_paste_margin") ?? b.paste_margin
-        share = b.paste_ratio
-        for at in [own, i] {
-            for word in ["solder_paste_ratio", "solder_paste_margin_ratio"] { if b.d.kid(at, word) != NO_PLACE { share = b.d.real(b.d.kid(at, word), 0) } }
-        }
+        let m = b.pad_paste_margin(i, own, layer)
+        let share = b.pad_paste_ratio(i, own, layer)
+        grow = P { x: m + near(f.size.x.to_f64() * share), y: m + near(f.size.y.to_f64() * share) }
+        if form != "custom" { grow = P { x: high(grow.x, -(f.size.x / 2)), y: high(grow.y, -(f.size.y / 2)) } }
     }
-    // A share of the size grows a pad's two ways apart, as it is plotted.
-    if form == "circle" || form == "oval" || form == "rect" || share != 0.0 {
-        let c = Canvas.new(1000000.0)
-        b.pad(mut c, k, x, layer)?
-        b.areas(c, mut out, 16)?
-        return
-    }
-    if form == "roundrect" || form == "trapezoid" && by <= 0 {
-        b.pad_polys(k, x, layer, if paste { by } else { 0 }, mut out)?
+    let by = grow.x
+    if form != "custom" {
+        b.pad_grown(k, x, layer, grow, mut out, true)?
         return
     }
     let angle = b.d.real(b.d.kid(i, "at"), 2)
     let at = plus(b.parts[k].world(b.d.spot(i, "at")), spin_about(f.offset, P { x: 0, y: 0 }, angle))
-    let one = PolySet.new()
-    if form == "trapezoid" { one.slab(at, f.size, angle, f.delta.x / 2, f.delta.y / 2, by, low(b.error, near(arc_error(by, 16)))) } else {
-        one = b.custom_polys(f, f.size, true)?
-        one.place(angle, at)
-    }
-    if by != 0 && form != "trapezoid" { one = one.grown(by, if by > 0 { .Round } else { .Miter }, b.error).fractured() }
+    let one = b.custom_polys(f, f.size, true)?
+    one.place(angle, at)
+    if by != 0 { one = one.grown(by, if by > 0 { .Round } else { .Miter }, b.error).fractured() }
     out.append(one)
 }
 
@@ -648,8 +707,7 @@ fn from_top(layer: u64) -> u64 { if layer == B_CU { NO_LAYER } else { layer } }
 fn BoardPlot.via_here(mut b: BoardPlot, i: u64, layer: u64) -> i64 fails { Unsupported } {
     let width = b.via_width(i, layer)
     if layer == F_MASK || layer == B_MASK {
-        if b.margin_rules { fail Unsupported { what: "margin rule" } }
-        return width + 2 * high(b.mask_margin, -(width / 2))
+        return width + 2 * high(b.via_mask_margin(i), -(width / 2))
     }
     width
 }
@@ -684,12 +742,13 @@ fn BoardPlot.hole_marks(mut b: BoardPlot, mut c: Canvas, layer: u64) {
         for k in 0..b.parts.len() {
             for x in 0..b.parts[k].pads.len() {
                 let i = b.parts[k].pads[x].node
-                let (hole, slot) = b.hole(i)
+                let (hole, _) = b.hole(i)
                 if hole.x == 0 { continue }
                 let f = b.face(i, layer)
                 let angle = b.d.real(b.d.kid(i, "at"), 2)
                 let at = plus(b.parts[k].world(b.d.spot(i, "at")), spin_about(f.offset, P { x: 0, y: 0 }, angle))
-                if slot { c.slot(at, f.size, angle) } else { c.circle(at, if b.o.drill == 1 { low(350000, hole.x) } else { hole.x }, false, 0) }
+                // The contour pass compares the two dimensions even without an oval keyword.
+                if hole.x != hole.y { c.slot(at, f.size, angle) } else { c.circle(at, if b.o.drill == 1 { low(350000, hole.x) } else { hole.x }, false, 0) }
             }
         }
     }
@@ -799,5 +858,47 @@ test "a sketched pad is drawn from the corner KiCad starts its outline at, with 
         let own = b.fresh()
         b.pad_sketch(mut own, 0, 0, F_FAB, true)?
         assert own.ops[0].shape is .Chain(pts) && is_at(pts[1], P { x: -2000000, y: 1000000 })
+    }
+}
+
+test "DXF starts both offset rings of a polygon made of separated arcs as in KiCad" {
+    provide { std.sys.MemFs() } {
+        let src = "(kicad_pcb (version 20260623) (layers (0 \"F.Cu\" signal) (5 \"F.SilkS\" user))
+            (gr_poly (pts
+                (arc (start 85.1 125.9) (mid 85.807107 125.607107) (end 86.1 124.9))
+                (arc (start 86.1 121) (mid 85.807107 120.292893) (end 85.1 120))
+                (arc (start 81 120) (mid 80.292893 120.292893) (end 80 121))
+                (arc (start 80 124.9) (mid 80.292893 125.607107) (end 81 125.9)))
+                (stroke (width 0.1) (type solid)) (fill no) (layer \"F.SilkS\")))"
+        let b = board_from(src, "/a.kicad_pcb", BoardOptions {})?
+        let c = b.fresh()
+        b.sketches(mut c, F_SILK, true, true)?
+        let starts: Vec<P> = []
+        for op in c.ops { if op.shape is .Chain(pts) { starts.push(pts[0]) } }
+        assert starts.len() == 2
+        assert is_at(starts[0], P { x: 81000000, y: 119950000 })
+        assert is_at(starts[1], P { x: 80958819, y: 120050452 })
+    }
+}
+
+test "DXF contours omit targets and use pad sized arcs for unequal drill dimensions" {
+    provide { std.sys.MemFs() } {
+        let src = "(kicad_pcb (version 20260623) (layers (0 \"F.Cu\" signal) (25 \"Edge.Cuts\" user))
+            (target plus (at 10 10) (size 5) (width 0.15) (layer \"Edge.Cuts\"))
+            (footprint \"Part\" (layer \"F.Cu\") (at 0 0)
+                (pad \"1\" thru_hole circle (at 0 0) (size 2 2) (drill 1 1.3) (layers \"*.Cu\" \"*.Mask\"))))"
+        let b = board_from(src, "/a.kicad_pcb", BoardOptions {})?
+        assert b.drawings.len() == 1 && b.drawings[0].on.has(EDGE_CUTS)
+        assert b.contours(EDGE_CUTS)?.polys.is_empty()
+        let c = b.fresh()
+        b.hole_marks(mut c, EDGE_CUTS)
+        let arcs: u64 = 0
+        for op in c.ops {
+            if op.shape is .Arc(_, radius, _, _) {
+                assert radius == 1000000.0
+                arcs += 1
+            }
+        }
+        assert arcs == 2
     }
 }

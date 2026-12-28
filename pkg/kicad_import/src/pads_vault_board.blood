@@ -26,6 +26,8 @@ pub fn read_binary_pads(move data: Vec<u8>, map: Vec<(str, str)> = [], asked: bo
     v.read_dimensions()?
     let owners = v.settle_pins()?
     let o = PadsBoard { p: v.p.clone(), b: Board.new(), rows: [], to: Map.new(), nets: Map.new(), pins: Map.new() }
+    o.b.pro.omit_meta_filename = true
+    o.pair_classes()
     for m in map { o.b.given.insert(m.0.clone(), m.1.clone()) }
     o.b.thick = 1600000
     o.by_name = true
@@ -265,3 +267,23 @@ fn PadsBoard.vault_pad(o: PadsBoard, rows: [PadsRow], pin: PadsPin, f: Foot, par
 
 fn is_front(k: i64) -> bool { k == F_MASK || k == F_SILK || k == F_ADHES || k == F_PASTE || k == F_YARD || k == F_FAB }
 fn is_rear(k: i64) -> bool { k == B_MASK || k == B_SILK || k == B_ADHES || k == B_PASTE || k == B_YARD || k == B_FAB }
+
+// KiCad saves classes in name order and assignments in pair order.
+fn PadsBoard.pair_classes(mut o: PadsBoard) {
+    if o.p.pairs.is_empty() { return }
+    let classes: Map<str, ProNetClass> = Map.new()
+    for d in o.p.pairs {
+        let name = "DiffPair_${d.name}"
+        let nc = ProNetClass { name: name.clone() }
+        if d.gap > 0.0 { nc.diff_pair_gap = o.size(d.gap) }
+        if d.width > 0.0 { nc.track_width = o.size(d.width); nc.diff_pair_width = nc.track_width }
+        classes.insert(name.clone(), nc)
+        o.b.pro.patterns.push((net_shown(d.plus), name.clone()))
+        o.b.pro.patterns.push((net_shown(d.minus), name.clone()))
+    }
+    o.b.pro.classes.push(ProNetClass { name: "Default" })
+    let names: Vec<str> = []
+    for k in classes.keys() { names.push(k.clone()) }
+    names.sort()
+    for k in names { if classes.lookup(k) is .Some(c) { o.b.pro.classes.push(c.clone()) } }
+}

@@ -1,0 +1,777 @@
+/// Clearance Resolution and Constraints Resolution: which rules were looked at for an item or for two of them,
+/// and what came of each, in the words of KiCad's BOARD_INSPECTION_TOOL and DRC_ENGINE::EvalRules. The values
+/// at the end are those DRC uses (`pcbnew.rules.find`).
+namespace pcbnew.drc
+
+/// `kind` is `head`, `item`, `text`, `result`, or `gap` for an empty line.
+pub struct TextLine { pub kind: str, pub text: str }
+/// More than one part when the page is told layer by layer.
+pub struct PagePart { pub name: str = "", pub lines: Vec<TextLine> }
+pub struct ReportPage { pub title: str, pub parts: Vec<PagePart> }
+
+/// A limit that no written rule gives.
+priv struct Given {
+    name: str
+    limit: pcbnew.rules.Limit
+    layers: u64 = 0xffffffffffffffff
+    applies: bool = true
+    /// It holds for everything, so nothing had to be compared.
+    plain: bool = true
+}
+
+priv fn put(mut out: Vec<TextLine>, kind: str, text: str) { out.push(TextLine { kind: kind.clone(), text: text.clone() }) }
+priv fn say(mut out: Vec<TextLine>, text: str) { put(mut out, "text", text) }
+priv fn gap_line(mut out: Vec<TextLine>) { put(mut out, "gap", "") }
+/// A new paragraph.
+priv fn begin(mut out: Vec<TextLine>, text: str) { gap_line(mut out); say(mut out, text) }
+priv fn result(mut out: Vec<TextLine>, text: str) { gap_line(mut out); put(mut out, "result", text) }
+
+priv fn msg(b: pcbnew.board.Board, v: i64) -> str { measure_text(b, v.to_f64(), false) }
+priv fn exact(b: pcbnew.board.Board, v: i64) -> str {
+    let digits: u64 = match b.shown_in { .Mm => 10, .Mils => 5, .Inch => 8 }
+    "${full(in_unit(b, v.to_f64()), digits)} ${unit_name(b)}"
+}
+priv fn maybe_exact(b: pcbnew.board.Board, v: Option<i64>) -> str { if v is .Some(x) { exact(b, x) } else { "undefined" } }
+priv fn maybe_msg(b: pcbnew.board.Board, v: Option<i64>) -> str { if v is .Some(x) { msg(b, x) } else { "undefined" } }
+priv fn percent(v: i64) -> str { "${trimmed(v.to_f64() / 10.0, 2)}%" }
+
+priv fn connection_name(v: i64) -> str {
+    match v { 0 => "none", 1 => "thermal reliefs", 2 => "solid", 3 => "thermal reliefs for PTH", _ => "inherited" }
+}
+
+/// NETCLASS::GetHumanReadableName.
+priv fn class_title(n: pcbnew.rules.NetRule) -> str {
+    let c = n.classes
+    match c.len() {
+        0 => n.name.clone()
+        1 => c[0].clone()
+        2 => "${c[0]} and ${c[1]}"
+        3 => "${c[0]}, ${c[1]} and ${c[2]}"
+        _ => "${c[0]}, ${c[1]} and ${c.len() - 2} more"
+    }
+}
+
+priv fn labelled(b: pcbnew.board.Board, r: pcbnew.rules.Rules, i: u64) -> str {
+    let it = b.items[i]
+    let out = item_description(b, i)
+    let bare = it.kind == .Pad && b.pads[it.sub].kind == .Unplated
+    if pcbnew.rules.connected(b, i) && !bare { out.push(" [netclass ${class_title(r.nets[it.net])}]") }
+    out
+}
+
+priv fn headline(mut out: Vec<TextLine>, b: pcbnew.board.Board, r: pcbnew.rules.Rules, title: str, items: [u64], layer: u64) {
+    put(mut out, "head", title)
+    if layer < 64 { put(mut out, "item", "Layer ${layer_title(b, layer)}") }
+    for i in items { put(mut out, "item", labelled(b, r, i)) }
+}
+
+/// What the board setup and the net classes ask for, in the order KiCad makes rules of them.
+priv fn givens(b: pcbnew.board.Board, r: pcbnew.rules.Rules, k: pcbnew.rules.Ct, x: u64, y: u64) -> Vec<Given> {
+    let su = b.setup
+    let out: Vec<Given> = []
+    let base = "board setup constraints"
+    let pair = y != NONE
+    let small = x != NONE && pcbnew.rules.micro(b, x)
+    let silk = pcbnew.board.bit(pcbnew.board.F_SILK) | pcbnew.board.bit(pcbnew.board.B_SILK)
+    let least: Option<i64> = match k {
+        .TrackWidth => .Some(su.track), .Connection => .Some(su.connection), .HoleSize => .Some(su.hole)
+        .Annular => .Some(su.ring), .ViaDiameter => .Some(su.via), .HoleToHole => .Some(su.hole_to_hole)
+        .Spokes => .Some(su.spokes), .Silk => .Some(su.silk_clearance), .TextHeight => .Some(su.text_height)
+        .LineWidth => .Some(su.text_thickness), .HoleClearance => .Some(su.hole_clearance), .Edge => .Some(su.edge)
+        .Courtyard => .Some(0), _ => .None
+    }
+    if least.is_some() {
+        let name = match k {
+            .Spokes => "$base zone fill strategy", .Silk => "$base silk", .TextHeight => "$base silk text height"
+            .LineWidth => "$base silk text thickness", .HoleClearance => "$base hole", .Edge => "$base edge"
+            .Courtyard => "$base courtyard", _ => base.clone()
+        }
+        out.push(Given { name, limit: pcbnew.rules.Limit { kind: k, min: least }, layers: if k is .Silk | .TextHeight | .LineWidth { silk } else { 0xffffffffffffffff } })
+    }
+    if k is .HoleSize | .ViaDiameter {
+        let v = if k == .HoleSize { su.uvia_drill } else { su.uvia_diameter }
+        out.push(Given { name: "$base micro-via", limit: pcbnew.rules.Limit { kind: k, min: .Some(v) }, applies: small, plain: false })
+    }
+    if k == .Physical {
+        let marked = pcbnew.board.is_barcode(b, x) || (pair && pcbnew.board.is_barcode(b, y))
+        out.push(Given { name: "barcode visual separation default", limit: pcbnew.rules.Limit { kind: k, min: .Some(1000000) }, applies: marked, plain: false })
+    }
+    if !(k is .Clearance | .TrackWidth | .ViaDiameter | .HoleSize | .PairGap) { return out }
+    // Each class once, the wider clearance last, since the last one counts.
+    let nets: Vec<u64> = []
+    for i in [x, y] {
+        if i == NONE || !pcbnew.rules.connected(b, i) { continue }
+        let n = b.items[i].net
+        if r.nets[n].name.ends_with("\\") { continue }
+        let known = false
+        for o in nets { if r.nets[o].name == r.nets[n].name { known = true } }
+        if !known { nets.push(n) }
+    }
+    if k == .Clearance {
+        nets.sort_by { p, q =>
+            let m = r.nets[p].clone()
+            let n = r.nets[q].clone()
+            m.clearance.cmp(n.clearance).then((m.name != "Default").cmp(n.name != "Default")).then(m.name.cmp(n.name))
+        }
+        for n in nets {
+            let c = r.nets[n]
+            out.push(Given { name: "netclass '${c.clearance_from}'", limit: pcbnew.rules.Limit { kind: k, min: .Some(c.clearance) }, plain: false })
+        }
+        for n in nets {
+            let c = r.nets[n]
+            if pair && c.pair_gap < c.clearance && pcbnew.rules.coupled(r, b, x, y) {
+                out.push(Given { name: "netclass '${c.gap_from}' diff pair", limit: pcbnew.rules.Limit { kind: k, min: .Some(c.pair_gap) }, plain: false })
+            }
+        }
+        return out
+    }
+    if nets.is_empty() || (k is .ViaDiameter | .HoleSize && b.items[x].kind != .Via) { return out }
+    let n = b.items[x].net
+    let c = r.nets[n]
+    let (from, wanted) = match k {
+        .TrackWidth => (c.track_from.clone(), c.track)
+        .ViaDiameter => if small { ("${c.micro_via_from}", c.micro_via) } else { ("${c.via_from}", c.via) }
+        .HoleSize => if small { ("${c.micro_drill_from}", c.micro_drill) } else { ("${c.drill_from}", c.drill) }
+        _ => (c.gap_from.clone(), c.pair_gap)
+    }
+    out.push(Given { name: "netclass '$from'${if small { " uvia" } else { "" }}", limit: pcbnew.rules.Limit { kind: k, opt: .Some(wanted) }, plain: false })
+    if k == .TrackWidth && c.mate != NONE && n != 0 {
+        out.push(Given { name: "netclass '${c.pair_width_from}' diff pair", limit: pcbnew.rules.Limit { kind: k, opt: .Some(c.pair_track) }, plain: false })
+    }
+    out
+}
+
+/// The sentence that names a limit and what it asks for.
+priv fn checking(b: pcbnew.board.Board, name: str, l: pcbnew.rules.Limit, implicit: bool) -> str {
+    let least = msg(b, l.min ?? 0)
+    let most = msg(b, l.max ?? 0)
+    let best = msg(b, l.opt ?? 0)
+    let either = if l.opt.is_some() { "opt $best" } else { "min $least" }
+    match l.kind {
+        .Clearance | .Courtyard | .Silk | .HoleClearance | .Edge | .Physical | .PhysicalHole => "Checking $name clearance: $least."
+        .Creepage => "Checking $name creepage: $least."
+        .Uncoupled => "Checking $name max uncoupled length: $most."
+        .Skew => "Checking $name max skew: $most."
+        .ThermalGap => "Checking $name gap: $least."
+        .ThermalWidth => "Checking $name thermal spoke width: ${if l.opt.is_some() { best } else { least }}."
+        .MaskExpansion => "Checking $name solder mask expansion: $best."
+        .PasteAbs => "Checking $name solder paste absolute clearance: $best."
+        .PasteRel => "Checking $name solder paste relative clearance: ${percent(l.opt ?? 0)}."
+        .Spokes => "Checking $name min spoke count: ${l.min ?? 0}."
+        .ZoneConnect => "Checking $name zone connection: ${connection_name(l.flags.to_i64())}."
+        .TrackWidth if implicit => "Checking $name track width: $either."
+        .Annular if implicit => "Checking $name annular width: min $least."
+        .ViaDiameter if implicit => "Checking $name via diameter: $either."
+        .HoleSize if implicit => "Checking $name hole size: $either."
+        .PairGap if implicit => "Checking $name diff pair gap: $either."
+        .HoleToHole if implicit => "Checking $name hole to hole: min $least."
+        .TextHeight | .LineWidth | .Connection if implicit => "Checking $name: min $least."
+        .TrackWidth | .Annular | .ViaDiameter | .HoleSize | .TextHeight | .LineWidth | .PairGap | .Connection | .HoleToHole
+            => "Checking $name: min ${maybe_msg(b, l.min)}; opt ${maybe_msg(b, l.opt)}; max ${maybe_msg(b, l.max)}."
+        _ => "Checking $name."
+    }
+}
+
+/// The net whose tie lets the two touch, as in `find`: the item with the tie.
+priv fn tied_by(b: pcbnew.board.Board, r: pcbnew.rules.Rules, x: u64, y: u64) -> u64 {
+    if y == NONE || pcbnew.rules.bare_copper(b, x) || pcbnew.rules.bare_copper(b, y) { return NONE }
+    let (ax, ay) = (pcbnew.rules.connected(b, x), pcbnew.rules.connected(b, y))
+    let (fx, fy) = (b.items[x].fp, b.items[y].fp)
+    if !(ax != ay || (fx == fy && fx != NONE)) { return NONE }
+    if ay && r.ties[x].contains(b.items[y].net) { return x }
+    if ax && r.ties[y].contains(b.items[x].net) { return y }
+    NONE
+}
+
+/// Goes through the limits of one kind and tells about each. What DRC takes comes back.
+pub fn tell(mut out: Vec<TextLine>, b: pcbnew.board.Board, r: pcbnew.rules.Rules, k: pcbnew.rules.Ct, x: u64, y: u64, layer: u64) -> pcbnew.rules.Found {
+    let pair = y != NONE
+    let near = k is .Clearance | .HoleClearance
+    let found = pcbnew.rules.find(r, b, k, x, y, layer)
+    let (bare_x, bare_y) = (pcbnew.rules.bare_copper(b, x), pair && pcbnew.rules.bare_copper(b, y))
+    if k == .Clearance {
+        let t = tied_by(b, r, x, y)
+        if t != NONE {
+            begin(mut out, "Net tie on ${item_description(b, b.fps[b.items[t].fp].item)}; clearance: 0.")
+            return found
+        }
+    }
+    if near && pair {
+        let own: i64 = 0
+        let set = false
+        for (i, other) in [(x, bare_y), (y, bare_x)] {
+            if other { continue }
+            if pcbnew.rules.own_clearance(b, i) is .Some(v) {
+                begin(mut out, "Local override on ${item_description(b, i)}; clearance: ${msg(b, v)}.")
+                own = if set { std.num.max(own, v) } else { v }
+                set = true
+            }
+        }
+        if own != 0 {
+            let floor = if k == .Clearance { b.setup.clearance } else { b.setup.hole_clearance }
+            if own < floor { begin(mut out, "Board minimum ${if k == .Clearance { "" } else { "hole " }}clearance: ${msg(b, floor)}.") }
+            return found
+        }
+    }
+    let dry = k == .Clearance && (bare_x || bare_y)
+    for g in givens(b, r, k, x, y) {
+        begin(mut out, checking(b, g.name, g.limit, true))
+        if dry { say(mut out, "Netclass clearances apply only between copper items.") }
+        else if (layer < 64 && !pcbnew.board.has(g.layers, layer)) || g.layers & b.enabled == 0 { say(mut out, "Constraint layer not matched.") }
+        else if k == .HoleToHole && (b.items[x].hr == 0 || !pair || b.items[y].hr == 0) { say(mut out, no_hole(b, x, y)) }
+        else if g.plain { say(mut out, "Unconditional constraint applied.") }
+        else { say(mut out, if g.applies { "Constraint applied." } else { "Membership not satisfied; constraint ignored." }) }
+    }
+    for e in r.index[pcbnew.rules.slot_of(k)] {
+        let rule = r.rules[e.0]
+        let l = rule.limits[e.1]
+        let tuning = !rule.profile_class.is_empty()
+        begin(mut out, checking(b, if tuning { rule.name.clone() } else { "rule '${rule.name}'" }, l, tuning))
+        let _ = weigh(mut out, b, r, e.0, l, pcbnew.rules.Case { kind: k, a: x, b: y, layer }, dry)
+    }
+    if k == .PairGap && pair {
+        begin(mut out, "Resolved minimum clearance: ${msg(b, pcbnew.rules.find(r, b, .Clearance, x, y, layer).min ?? 0)}.")
+        return found
+    }
+    if k == .Clearance && (found.rule == NONE || !r.rules[found.rule].profile_class.is_empty()) {
+        gap_line(mut out)
+        for i in [x, y] {
+            if i == NONE || !pcbnew.rules.connected(b, i) { continue }
+            if b.items[i].clearance is .Some(v) { say(mut out, "Local clearance on ${item_description(b, i)}: ${msg(b, v)}.") }
+        }
+        if !dry { say(mut out, "Board minimum clearance: ${msg(b, b.setup.clearance)}.") }
+    }
+    found
+}
+
+priv fn no_hole(b: pcbnew.board.Board, x: u64, y: u64) -> str {
+    "${item_description(b, if b.items[x].hr > 0 && y != NONE { y } else { x })} does not have a hole; rule ignored."
+}
+
+/// Whether one written rule applies, and why: the same questions in the same order as `find_case`.
+priv fn weigh(mut out: Vec<TextLine>, b: pcbnew.board.Board, r: pcbnew.rules.Rules, n: u64, l: pcbnew.rules.Limit, c: pcbnew.rules.Case, dry: bool) -> bool {
+    let rule = r.rules[n]
+    let (x, y) = (c.a, c.b)
+    let tuning = !rule.profile_class.is_empty()
+    let elsewhere = "Rule layer '${rule.layer_source}' not matched; rule ignored."
+    if dry {
+        say(mut out, "${item_description(b, if pcbnew.rules.bare_copper(b, x) { x } else { y })} contains no copper.  Constraint ignored.")
+        return false
+    }
+    if c.kind == .Disallow {
+        if l.flags & pcbnew.rules.item_flag(b, x, c.hole) == 0 { say(mut out, "Disallow constraint not met."); return false }
+        if rule.layers & pcbnew.rules.covers(r, b, x) == 0 { say(mut out, elsewhere); return false }
+    }
+    if tuning {
+        let on = pcbnew.rules.connected(b, x) && b.items[x].layers & rule.layers != 0 && (c.layer >= 64 || pcbnew.board.has(rule.layers, c.layer))
+        if on {
+            let net = r.nets[b.items[x].net]
+            on = net.classes.contains(rule.profile_class) && (!rule.differential || net.mate != NONE)
+            if on && c.kind == .Clearance { on = y != NONE && pcbnew.rules.coupled(r, b, x, y) }
+        }
+        say(mut out, if on { "Constraint applied." } else { "Membership not satisfied; constraint ignored." })
+        return on
+    }
+    if (c.layer < 64 && !pcbnew.board.has(rule.layers, c.layer)) || rule.layers & b.enabled == 0 { say(mut out, elsewhere); return false }
+    if c.kind == .HoleToHole && (b.items[x].hr == 0 || y == NONE || b.items[y].hr == 0) { say(mut out, no_hole(b, x, y)); return false }
+    if rule.when == NONE { say(mut out, "Unconditional rule applied; overrides previous constraints."); return true }
+    say(mut out, "Checking rule condition '${rule.source}'.")
+    let on = pcbnew.rules.holds(r, b, rule.when, c)
+    say(mut out, if on { "Rule applied; overrides previous constraints." } else { "Condition not satisfied; rule ignored." })
+    on
+}
+
+priv fn handed_word(b: pcbnew.board.Board, k: pcbnew.rules.Ct, v: i64) -> str {
+    match k { .ZoneConnect => connection_name(v), .PasteRel => percent(v), _ => msg(b, v) }
+}
+priv fn thousandth(v: f64) -> i64 { pcbnew.geom.round(v * 1000.0) }
+
+/// What a pad can set itself, or take from its footprint, its zone or the board. `z` is the zone for the
+/// kinds that ask for one.
+priv fn handed_down(mut out: Vec<TextLine>, b: pcbnew.board.Board, r: pcbnew.rules.Rules, k: pcbnew.rules.Ct, x: u64, z: u64, layer: u64) -> i64 {
+    let it = b.items[x]
+    let pad = it.kind == .Pad
+    let f = if pad && it.fp < b.fps.len() { it.fp } else { NONE }
+    let what = match k {
+        .ZoneConnect => "zone connection", .ThermalGap => "thermal relief gap", .ThermalWidth => "thermal spoke width"
+        .MaskExpansion => "solder mask expansion", .PasteAbs => "solder paste absolute clearance", _ => "solder paste relative clearance"
+    }
+    let own: Option<i64> = .None
+    let by = x
+    match k {
+        .ZoneConnect => if pad && b.pads[it.sub].zone_connect >= 0 { own = .Some(b.pads[it.sub].zone_connect) }
+        .ThermalGap => if pad && b.pads[it.sub].thermal_gap > 0 { own = .Some(b.pads[it.sub].thermal_gap) }
+        .ThermalWidth => if pad && b.pads[it.sub].thermal_width > 0 { own = .Some(b.pads[it.sub].thermal_width) }
+        .MaskExpansion => own = it.mask_margin
+        .PasteAbs => if pad && b.pads[it.sub].own_paste { own = .Some(b.pads[it.sub].paste_margin) }
+        _ => if pad && b.pads[it.sub].own_paste_ratio { own = .Some(thousandth(b.pads[it.sub].paste_ratio)) }
+    }
+    if own.is_none() && f != NONE {
+        own = match k {
+            .MaskExpansion => b.fps[f].mask_margin, .PasteAbs => b.fps[f].paste_margin
+            .PasteRel => if b.fps[f].paste_ratio is .Some(v) { .Some(thousandth(v)) } else { .None }
+            _ => .None
+        }
+        if own.is_some() { by = b.fps[f].item }
+    }
+    if own is .Some(v) {
+        begin(mut out, "Local override on ${item_description(b, by)}; $what: ${handed_word(b, k, v)}.")
+        if k == .ThermalWidth && z != NONE && b.zones[b.items[z].sub].min_thickness > v {
+            let least = b.zones[b.items[z].sub].min_thickness
+            begin(mut out, "${item_description(b, z)} min thickness: ${msg(b, least)}.")
+            return least
+        }
+        return v
+    }
+    let asked: Vec<u64> = [x]
+    if f != NONE { asked.push(b.fps[f].item) }
+    for i in asked {
+        if i != x { begin(mut out, "Inheriting from parent: ${item_description(b, i)}.") }
+        let g = tell(mut out, b, r, k, i, z, layer)
+        if g.rule != NONE {
+            return match k { .ZoneConnect => g.flags.to_i64(), .ThermalGap => g.min ?? 0, _ => g.opt ?? g.min ?? 0 }
+        }
+    }
+    if k == .ZoneConnect && f != NONE && b.fps[f].zone_connect >= 0 {
+        begin(mut out, "${item_description(b, b.fps[f].item)} zone connection: ${handed_word(b, k, b.fps[f].zone_connect)}.")
+        return b.fps[f].zone_connect
+    }
+    if z != NONE {
+        let q = b.zones[b.items[z].sub]
+        let v = match k { .ZoneConnect => q.connect, .ThermalGap => q.thermal_gap, _ => q.thermal_width }
+        begin(mut out, "${item_description(b, z)} ${if k == .ZoneConnect { "pad connection" } else { what }}: ${handed_word(b, k, v)}.")
+        return v
+    }
+    let v = match k { .MaskExpansion => b.mask_expansion, .PasteAbs => b.paste_margin, _ => thousandth(b.paste_ratio) }
+    begin(mut out, "Board setup $what: ${handed_word(b, k, v)}.")
+    v
+}
+
+/// The rules of a file KiCad would not take do not count.
+priv fn unread(mut out: Vec<TextLine>, r: pcbnew.rules.Rules) {
+    if r.fault.is_some() { begin(mut out, "Report incomplete: could not compile custom design rules.") }
+}
+priv fn whole_page(title: str, lines: Vec<TextLine>) -> ReportPage { ReportPage { title: title.clone(), parts: [PagePart { lines: lines.clone() }] } }
+
+priv fn home_layer(b: pcbnew.board.Board, i: u64) -> u64 {
+    let it = b.items[i]
+    if it.kind == .Footprint { return if b.fps[it.fp].back { 2 } else { 0 } }
+    // A via starts at its upper layer, and B.Cu is under all the others whatever its number.
+    if it.kind == .Via { for k in 0..b.copper { if pcbnew.board.has(it.layers, pcbnew.board.stack_layer(b, k)) { return pcbnew.board.stack_layer(b, k) } } }
+    let cu = it.layers & pcbnew.board.ALL_CU
+    low(if cu != 0 { cu } else { it.layers })
+}
+priv fn round_hole(b: pcbnew.board.Board, i: u64) -> bool {
+    let it = b.items[i]
+    if it.kind == .Via { return b.vias[it.sub].kind != .Micro }
+    it.kind == .Pad && it.hr > 0 && b.pads[it.sub].drill.x == b.pads[it.sub].drill.y
+}
+
+/// A footprint whose pads are all the same one stands for that pad.
+priv fn lone_pad(b: pcbnew.board.Board, i: u64) -> u64 {
+    if b.items[i].kind != .Footprint { return i }
+    let fp = b.fps[b.items[i].fp]
+    let one = NONE
+    for k in fp.first..fp.first + fp.count {
+        if b.items[k].kind != .Pad { continue }
+        if one != NONE && (b.pads[b.items[k].sub].number.is_empty() || b.pads[b.items[k].sub].number != b.pads[b.items[one].sub].number) { return i }
+        one = k
+    }
+    if one == NONE { i } else { one }
+}
+
+priv fn is_zone(b: pcbnew.board.Board, i: u64) -> bool { b.items[i].kind == .Zone }
+priv fn is_whole(b: pcbnew.board.Board, i: u64) -> bool { b.items[i].kind == .Footprint }
+priv fn is_on(b: pcbnew.board.Board, i: u64, l: u64) -> bool { l < 64 && pcbnew.board.has(b.items[i].layers, l) }
+
+/// BOARD_INSPECTION_TOOL::reportClearance.
+pub fn clearance_pages(b: pcbnew.board.Board, r: pcbnew.rules.Rules, first: u64, second: u64, active: u64) -> Vec<ReportPage> {
+    let (x, y) = (lone_pad(b, first), lone_pad(b, second))
+    if (!is_zone(b, x) && is_zone(b, y)) || (is_zone(b, x) == is_zone(b, y) && !pcbnew.rules.connected(b, x) && pcbnew.rules.connected(b, y)) {
+        let was = x
+        x = y
+        y = was
+    }
+    let p = b.items[x]
+    let q = b.items[y]
+    let (cx, cy) = (pcbnew.rules.connected(b, x), pcbnew.rules.connected(b, y))
+    let both = [x, y]
+    let shared = p.layers & q.layers
+    let copper_shared = shared & pcbnew.board.ALL_CU & b.enabled
+    let pages: Vec<ReportPage> = []
+    let active_copper = active < 64 && pcbnew.board.is_copper(active)
+    if copper_shared != 0 && is_zone(b, x) && q.kind == .Pad && p.net == q.net {
+        pages.push(whole_page("Zone", zone_lines(b, r, x, y, if is_on(b, x, active) { active } else { low(p.layers) })))
+    } else if copper_shared != 0 && !is_whole(b, x) && !is_whole(b, y) {
+        let layers: Vec<u64> = []
+        if active_copper && pcbnew.board.has(copper_shared, active) { layers.push(active) }
+        for l in 0..64u64 { if l != active && pcbnew.board.has(copper_shared, l) { layers.push(l) } }
+        let parts: Vec<PagePart> = []
+        for l in layers {
+            let out: Vec<TextLine> = []
+            headline(mut out, b, r, "Clearance resolution for:", both, l)
+            if cx && cy && p.net != 0 && p.net == q.net {
+                result(mut out, "Items belong to the same net. Min clearance is 0.")
+            } else {
+                let f = tell(mut out, b, r, .Clearance, x, y, l)
+                unread(mut out, r)
+                let v = f.min ?? 0
+                result(mut out, if !f.any { "Min clearance is 0." } else if v < 0 { "Resolved clearance: ${exact(b, v)}; clearance will not be tested." } else { "Resolved min clearance: ${exact(b, v)}." })
+            }
+            parts.push(PagePart { name: layer_title(b, l), lines: move out })
+        }
+        let title = if parts.len() == 1 { parts[0].name.clone() } else { "Clearance" }
+        pages.push(ReportPage { title, parts: move parts })
+    }
+    if cx && cy && pcbnew.rules.coupled(r, b, x, y) {
+        let l = if copper_shared == 0 || (active < 64 && pcbnew.board.has(copper_shared, active)) { active } else { low(copper_shared) }
+        let out: Vec<TextLine> = []
+        headline(mut out, b, r, "Diff-pair gap resolution for:", both, l)
+        let f = tell(mut out, b, r, .PairGap, x, y, l)
+        result(mut out, "Resolved gap constraints: min ${maybe_exact(b, f.min)}; opt ${maybe_exact(b, f.opt)}; max ${maybe_exact(b, f.max)}.")
+        gap_line(mut out)
+        headline(mut out, b, r, "Diff-pair max uncoupled length resolution for:", both, l)
+        if !pcbnew.rules.has_rules(r, .Uncoupled) { result(mut out, "No 'diff_pair_uncoupled' constraints defined.") }
+        else {
+            let g = tell(mut out, b, r, .Uncoupled, x, y, l)
+            result(mut out, "Resolved max uncoupled length: ${maybe_exact(b, g.max)}.")
+        }
+        unread(mut out, r)
+        pages.push(whole_page("Diff Pair", out))
+    }
+    for l in [pcbnew.board.F_SILK, pcbnew.board.B_SILK] {
+        let note = ""
+        let met = false
+        for (i, j) in [(x, y), (y, x)] {
+            if met || !is_on(b, i, l) { continue }
+            let mask = if l == pcbnew.board.F_SILK { pcbnew.board.F_MASK } else { pcbnew.board.B_MASK }
+            let via = b.items[j].kind == .Via
+            let open = if via { pcbnew.board.has(b.vias[b.items[j].sub].open, mask) } else { is_on(b, j, mask) }
+            if is_on(b, j, l) || open { met = true }
+            else if via && is_on(b, j, if l == pcbnew.board.F_SILK { 0 } else { 2 }) {
+                met = true
+                note = "Note: ${labelled(b, r, j)} is tented; clearance will only be applied to holes."
+            }
+        }
+        if !met { continue }
+        let out: Vec<TextLine> = []
+        headline(mut out, b, r, "Silkscreen clearance resolution for:", both, l)
+        let f = tell(mut out, b, r, .Silk, x, y, l)
+        unread(mut out, r)
+        if !note.is_empty() { begin(mut out, note) }
+        result(mut out, "Resolved min clearance: ${exact(b, f.min ?? 0)}.")
+        pages.push(whole_page(layer_title(b, l), out))
+    }
+    if is_whole(b, x) && is_whole(b, y) {
+        for l in [pcbnew.board.F_CRTYD, pcbnew.board.B_CRTYD] {
+            let yards = if l == pcbnew.board.F_CRTYD { r.front } else { r.back }
+            if pcbnew.outline.is_empty(yards[p.fp]) || pcbnew.outline.is_empty(yards[q.fp]) { continue }
+            let out: Vec<TextLine> = []
+            headline(mut out, b, r, "Courtyard clearance resolution for:", both, l)
+            let f = tell(mut out, b, r, .Courtyard, x, y, l)
+            unread(mut out, r)
+            result(mut out, "Resolved min clearance: ${exact(b, f.min ?? 0)}.")
+            pages.push(whole_page(layer_title(b, l), out))
+        }
+    }
+    let drilled = p.hr > 0 || q.hr > 0
+    if drilled {
+        let l: u64 = 64
+        if active_copper && ((p.hr > 0 && is_on(b, y, active)) || (q.hr > 0 && is_on(b, x, active))) { l = active }
+        else if p.hr > 0 && q.layers & pcbnew.board.ALL_CU != 0 { l = home_layer(b, y) }
+        else if q.hr > 0 && p.layers & pcbnew.board.ALL_CU != 0 { l = home_layer(b, x) }
+        let out: Vec<TextLine> = []
+        if l < 64 {
+            headline(mut out, b, r, "Hole clearance resolution for:", both, l)
+            let f = tell(mut out, b, r, .HoleClearance, x, y, l)
+            unread(mut out, r)
+            result(mut out, "Resolved min clearance: ${exact(b, f.min ?? 0)}.")
+        }
+        if round_hole(b, x) || round_hole(b, y) {
+            if !out.is_empty() { gap_line(mut out) }
+            headline(mut out, b, r, "Hole-to-hole clearance resolution for:", both, 64)
+            let f = tell(mut out, b, r, .HoleToHole, x, y, 64)
+            unread(mut out, r)
+            // Only two holes can be too close to each other.
+            result(mut out, "Resolved min clearance: ${exact(b, if p.hr > 0 && q.hr > 0 { f.min ?? 0 } else { 0 })}.")
+        }
+        if !out.is_empty() { pages.push(whole_page("Hole", out)) }
+    }
+    for edge in [pcbnew.board.EDGE, pcbnew.board.MARGIN] {
+        let l: u64 = 64
+        for (i, j) in [(x, y), (y, x)] {
+            if l < 64 || !is_on(b, i, edge) || is_whole(b, j) { continue }
+            if active_copper && is_on(b, j, active) { l = active } else if b.items[j].layers & pcbnew.board.ALL_CU != 0 { l = home_layer(b, j) }
+        }
+        if l >= 64 { continue }
+        let out: Vec<TextLine> = []
+        headline(mut out, b, r, "Edge clearance resolution for:", both, l)
+        let f = tell(mut out, b, r, .Edge, x, y, l)
+        unread(mut out, r)
+        result(mut out, "Resolved min clearance: ${exact(b, f.min ?? 0)}.")
+        pages.push(whole_page("${layer_title(b, edge)} Clearance", out))
+    }
+    let out: Vec<TextLine> = []
+    if r.fault.is_some() { unread(mut out, r) }
+    else {
+        let physical: u64 = 0x3fff | pcbnew.board.ALL_CU
+        let mask = shared & b.enabled
+        for (i, j) in [(x, y), (y, x)] {
+            if is_on(b, i, pcbnew.board.EDGE) {
+                mask |= if is_whole(b, j) { pcbnew.board.bit(pcbnew.board.F_CRTYD) | pcbnew.board.bit(pcbnew.board.B_CRTYD) } else { b.items[j].layers & physical & b.enabled }
+            }
+        }
+        if mask == 0 {
+            headline(mut out, b, r, "Physical clearance resolution for:", both, 64)
+            result(mut out, "Items share no relevant layers.  No 'physical_clearance' constraints will be applied.")
+        }
+        for l in 0..64u64 {
+            if !pcbnew.board.has(mask, l) { continue }
+            if !out.is_empty() { gap_line(mut out) }
+            headline(mut out, b, r, "Physical clearance resolution for:", both, l)
+            let f = tell(mut out, b, r, .Physical, x, y, l)
+            result(mut out, if f.any { "Resolved min clearance: ${exact(b, f.min ?? 0)}." } else { "No 'physical_clearance' constraints in effect on ${layer_title(b, l)}." })
+        }
+    }
+    if drilled {
+        let l = if active < 64 && ((p.hr > 0 && is_on(b, y, active)) || (q.hr > 0 && is_on(b, x, active))) { active } else if p.hr > 0 { home_layer(b, y) } else { home_layer(b, x) }
+        gap_line(mut out)
+        headline(mut out, b, r, "Physical hole clearance resolution for:", both, l)
+        if !pcbnew.rules.has_rules(r, .PhysicalHole) { result(mut out, "No 'physical_hole_clearance' constraints defined.") }
+        else {
+            let f = tell(mut out, b, r, .PhysicalHole, x, y, l)
+            result(mut out, "Resolved min clearance: ${exact(b, f.min ?? 0)}.")
+        }
+    }
+    pages.push(whole_page("Physical Clearances", out))
+    pages
+}
+
+/// How a zone joins a pad of its own net.
+priv fn zone_lines(b: pcbnew.board.Board, r: pcbnew.rules.Rules, z: u64, pad: u64, layer: u64) -> Vec<TextLine> {
+    let out: Vec<TextLine> = []
+    let both = [z, pad]
+    headline(mut out, b, r, "Zone connection resolution for:", both, layer)
+    let how = handed_down(mut out, b, r, .ZoneConnect, pad, z, layer)
+    begin(mut out, "Resolved zone connection type: ${connection_name(how)}.")
+    if how == 3 {
+        if b.pads[b.items[pad].sub].kind == .Plated { how = 1 }
+        else { say(mut out, "Pad is not a through hole pad; connection will be: solid."); how = 2 }
+    }
+    gap_line(mut out)
+    if how == 1 {
+        headline(mut out, b, r, "Thermal-relief gap resolution for:", both, layer)
+        let v = handed_down(mut out, b, r, .ThermalGap, pad, z, layer)
+        result(mut out, "Resolved thermal relief gap: ${exact(b, v)}.")
+        gap_line(mut out)
+        headline(mut out, b, r, "Thermal-relief spoke width resolution for:", both, layer)
+        let w = handed_down(mut out, b, r, .ThermalWidth, pad, z, layer)
+        result(mut out, "Resolved spoke width: ${exact(b, w)}.")
+        gap_line(mut out)
+        headline(mut out, b, r, "Thermal-relief min spoke count resolution for:", both, layer)
+        let f = tell(mut out, b, r, .Spokes, pad, z, layer)
+        result(mut out, "Resolved min spoke count: ${f.min ?? 0}.")
+    } else {
+        headline(mut out, b, r, "Zone clearance resolution for:", both, layer)
+        let v: i64 = 0
+        if how == 0 {
+            v = b.items[z].clearance ?? 0
+            begin(mut out, "Zone clearance: ${exact(b, v)}.")
+            let kinds: Vec<(pcbnew.rules.Ct, str)> = [(.Physical, "physical clearance")]
+            if on_layer(b, pad, layer).len == 0 { kinds.push((.PhysicalHole, "physical hole clearance")) }
+            for (k, name) in kinds {
+                let f = tell(mut out, b, r, k, pad, z, layer)
+                if (f.min ?? 0) > v {
+                    v = f.min ?? 0
+                    let from = if f.rule == NONE { "barcode visual separation default" } else { "rule '${r.rules[f.rule].name}'" }
+                    begin(mut out, "Overridden by larger $name from $from; clearance: ${exact(b, v)}.")
+                }
+            }
+        }
+        result(mut out, "Resolved min clearance: ${exact(b, v)}.")
+    }
+    unread(mut out, r)
+    out
+}
+
+/// BOARD_INSPECTION_TOOL::InspectConstraints.
+pub fn constraint_pages(b: pcbnew.board.Board, r: pcbnew.rules.Rules, x: u64) -> Vec<ReportPage> {
+    let it = b.items[x]
+    let pages: Vec<ReportPage> = []
+    let one = [x]
+    let kinds: Vec<(str, str, str, pcbnew.rules.Ct, u64)> = []
+    if it.kind == .Track { kinds.push(("Track Width", "Track width", "width", .TrackWidth, home_layer(b, x))) }
+    if it.kind == .Via {
+        kinds.push(("Via Diameter", "Via diameter", "diameter", .ViaDiameter, 64))
+        kinds.push(("Via Annular Width", "Via annular width", "annular width", .Annular, 64))
+    }
+    if it.kind is .Pad | .Via && it.hr > 0 { kinds.push(("Hole Size", "Hole size", "hole size", .HoleSize, 64)) }
+    for (title, about, what, k, l) in kinds {
+        let out: Vec<TextLine> = []
+        headline(mut out, b, r, "$about resolution for:", one, 64)
+        let f = tell(mut out, b, r, k, x, NONE, l)
+        unread(mut out, r)
+        result(mut out, limits_said(b, what, f))
+        pages.push(whole_page(title, out))
+    }
+    if it.kind is .Pad | .Shape | .Track | .Arc | .Via {
+        let out: Vec<TextLine> = []
+        headline(mut out, b, r, "Solder mask expansion resolution for:", one, 64)
+        let v = handed_down(mut out, b, r, .MaskExpansion, x, NONE, 64)
+        unread(mut out, r)
+        result(mut out, "Resolved solder mask expansion: ${exact(b, v)}.")
+        pages.push(whole_page("Solder Mask", out))
+    }
+    if it.kind == .Pad {
+        let out: Vec<TextLine> = []
+        headline(mut out, b, r, "Solder paste absolute clearance resolution for:", one, 64)
+        let v = handed_down(mut out, b, r, .PasteAbs, x, NONE, 64)
+        unread(mut out, r)
+        result(mut out, "Resolved solder paste absolute clearance: ${exact(b, v)}.")
+        gap_line(mut out)
+        headline(mut out, b, r, "Solder paste relative clearance resolution for:", one, 64)
+        let w = handed_down(mut out, b, r, .PasteRel, x, NONE, 64)
+        unread(mut out, r)
+        result(mut out, "Resolved solder paste relative clearance: ${percent(w)}.")
+        pages.push(whole_page("Solder Paste", out))
+    }
+    if it.kind is .Text | .Field | .TextBox && !pcbnew.board.is_cell(b, x) {
+        let out: Vec<TextLine> = []
+        headline(mut out, b, r, "Text height resolution for:", one, 64)
+        // KiCad asks without a layer here, and then tells of the silkscreen's limits for every text.
+        let l = home_layer(b, x)
+        let f = tell(mut out, b, r, .TextHeight, x, NONE, l)
+        unread(mut out, r)
+        result(mut out, limits_said(b, "height", f))
+        gap_line(mut out)
+        headline(mut out, b, r, "Text thickness resolution for:", one, 64)
+        let g = tell(mut out, b, r, .LineWidth, x, NONE, l)
+        unread(mut out, r)
+        result(mut out, limits_said(b, "thickness", g))
+        pages.push(whole_page("Text Size", out))
+    }
+    pages.push(whole_page("Keepouts", keepout_lines(b, r, x)))
+    let out: Vec<TextLine> = []
+    headline(mut out, b, r, "Assertions for:", one, 64)
+    unread(mut out, r)
+    if !pcbnew.rules.has_rules(r, .Assertion) { begin(mut out, "No 'assertion' constraints defined.") }
+    for e in r.index[pcbnew.rules.slot_of(.Assertion)] {
+        let rule = r.rules[e.0]
+        begin(mut out, "Checking rule '${rule.name}'.")
+        if it.layers != 0 && it.layers & rule.layers == 0 { say(mut out, "Rule layer '${rule.layer_source}' not matched; rule ignored."); continue }
+        let c = pcbnew.rules.Case { kind: .Assertion, a: x, b: NONE, layer: low(it.layers) }
+        if rule.when == NONE { say(mut out, "Unconditional rule applied.") }
+        else {
+            say(mut out, "Checking rule condition '${rule.source}'.")
+            if !pcbnew.rules.holds(r, b, rule.when, c) { say(mut out, "Condition not satisfied; rule ignored."); continue }
+            say(mut out, "Rule applied.")
+        }
+        say(mut out, "Checking rule assertion '${rule.assertion}'.")
+        put(mut out, "result", if pcbnew.rules.holds(r, b, rule.limits[e.1].check, c) { "Assertion passed." } else { "--> Assertion failed. <--" })
+    }
+    pages.push(whole_page("Assertions", out))
+    pages
+}
+
+priv fn limits_said(b: pcbnew.board.Board, what: str, f: pcbnew.rules.Found) -> str {
+    "Resolved $what constraints: min ${maybe_exact(b, f.min)}; opt ${maybe_exact(b, f.opt)}; max ${maybe_exact(b, f.max)}."
+}
+
+priv fn keepout_lines(b: pcbnew.board.Board, r: pcbnew.rules.Rules, x: u64) -> Vec<TextLine> {
+    let it = b.items[x]
+    let out: Vec<TextLine> = []
+    headline(mut out, b, r, "Keepout resolution for:", [x], 64)
+    let barred = false
+    // DRC asks without a layer.
+    let c = pcbnew.rules.Case { kind: .Disallow, a: x, b: NONE, layer: 64 }
+    // Those of the board come before those of footprints.
+    for inside in [false, true] {
+        for k in r.keepouts {
+            let zi = b.items[k]
+            if (zi.fp != NONE) != inside || k == x { continue }
+            let z = b.zones[zi.sub]
+            begin(mut out, "Checking ${keepout_title(b, k)}.")
+            if it.kind == .Footprint && it.fp == zi.fp { say(mut out, "Keepout belongs to the footprint under test; constraint ignored."); continue }
+            let bars: u64 = 0
+            if z.no_tracks { bars |= pcbnew.rules.NO_TRACK }
+            if z.no_vias { bars |= pcbnew.rules.NO_THROUGH | pcbnew.rules.NO_BLIND | pcbnew.rules.NO_BURIED | pcbnew.rules.NO_MICRO }
+            if z.no_pads { bars |= pcbnew.rules.NO_PAD }
+            if z.no_pour { bars |= pcbnew.rules.NO_ZONE }
+            if z.no_footprints { bars |= pcbnew.rules.NO_FOOTPRINT }
+            if bars & pcbnew.rules.item_flag(b, x, false) == 0 { say(mut out, "Keepout constraint not met."); continue }
+            // On any of its layers, as DRC sees it; KiCad's report only looks at the first one of the item.
+            if pcbnew.rules.covers(r, b, x) & zi.layers == 0 { say(mut out, "Keepout layer(s) not matched."); continue }
+            let met = pcbnew.rules.in_area(r, b, x, k, c, true)
+            say(mut out, if met { "Constraint applied." } else { "Membership not satisfied; constraint ignored." })
+            if met { barred = true }
+        }
+    }
+    for e in r.index[pcbnew.rules.slot_of(.Disallow)] {
+        let rule = r.rules[e.0]
+        begin(mut out, "Checking rule '${rule.name}'.")
+        if weigh(mut out, b, r, e.0, rule.limits[e.1], c, false) { barred = true }
+    }
+    unread(mut out, r)
+    for n in r.bad_courtyard { if n > 0 { begin(mut out, "Report may be incomplete: some footprint courtyards are malformed. Run DRC for a full analysis."); break } }
+    result(mut out, if barred { "Item disallowed at current location." } else { "Item allowed at current location." })
+    out
+}
+
+/// The item with this id; the first member of a group.
+priv fn item_named(b: pcbnew.board.Board, id: str) -> Result<u64, str> {
+    for i in 0..b.items.len() { if b.items[i].uuid == id { return .Ok(i) } }
+    for g in b.groups {
+        if g.uuid != id { continue }
+        for m in g.members { if item_named(b, m) is .Ok(i) { return .Ok(i) } }
+        return .Err("Cannot generate clearance report on empty group.")
+    }
+    .Err("The item is not on the board")
+}
+
+priv fn refused_report(why: str) -> str { "{\"ok\":false,\"error\":${std.json.encode(why)}}" }
+
+/// The files that lie beside a board and decide about it, read as DRC reads them.
+pub struct Beside { project: str, legacy: str, rules: str, build: str }
+
+pub fn beside(v: std.json.Value) -> Beside needs { std.sys.Fs } {
+    let path = field(v, "path") ?? ""
+    let base = if path.ends_with(".kicad_pcb") { "${path[0..path.len() - 10]}" } else { path.clone() }
+    let project = field(v, "project") ?? (try std.sys.Fs.read_text("$base.kicad_pro")).ok() ?? ""
+    let legacy = legacy_source(v, base, project)
+    let rules = field(v, "rules") ?? (try std.sys.Fs.read_text("$base.kicad_dru")).ok() ?? ""
+    let build = ruled_build(v, path, rules)
+    Beside { project: move project, legacy: move legacy, rules: move rules, build: move build }
+}
+
+/// `a` and `b` are ids, `b` only for a clearance. `layer` is the active one, `units` mm, mils or in.
+pub fn explain(text: str, from: Beside, v: std.json.Value) -> str {
+    let b = pcbnew.board.parse_variant(text, field(v, "variant") ?? "") catch { pcbnew.board.Bad { why } => return refused_report(why) }
+    if !from.project.is_empty() { pcbnew.board.read_project(mut b, from.project) catch { std.json.Bad { .. } => return refused_report("malformed project") } }
+    else if !from.legacy.is_empty() { pcbnew.board.read_legacy_variables(mut b, from.legacy) }
+    if !from.build.is_empty() { load_structure(mut b, from.build) }
+    b.shown_in = match field(v, "units") ?? "" { "mils" => .Mils, "in" => .Inch, _ => .Mm }
+    let r = pcbnew.rules.prepare(mut b, from.project, from.rules)
+    let x = match item_named(b, field(v, "a") ?? "") { .Ok(i) => i, .Err(why) => return refused_report(why) }
+    let pages: Vec<ReportPage> = []
+    if field(v, "b") is .Some(other) {
+        let y = match item_named(b, other) { .Ok(i) => i, .Err(why) => return refused_report(why) }
+        if x == y { return refused_report("Select two different items for clearance resolution.") }
+        pages = clearance_pages(b, r, x, y, pcbnew.board.layer_id(field(v, "layer") ?? ""))
+    } else { pages = constraint_pages(b, r, x) }
+    let o = std.bytes.Bytes.new()
+    o.push_str("{\"ok\":true,\"pages\":[")
+    for i in 0..pages.len() {
+        if i > 0 { o.push_str(",") }
+        o.push_str("{\"title\":${std.json.encode(pages[i].title)},\"parts\":[")
+        for j in 0..pages[i].parts.len() {
+            if j > 0 { o.push_str(",") }
+            o.push_str("{\"name\":${std.json.encode(pages[i].parts[j].name)},\"lines\":[")
+            let lines = pages[i].parts[j].lines
+            for k in 0..lines.len() { o.push_str("${if k > 0 { "," } else { "" }}[${std.json.encode(lines[k].kind)},${std.json.encode(lines[k].text)}]") }
+            o.push_str("]}")
+        }
+        o.push_str("]}")
+    }
+    o.push_str("]}")
+    o.to_str() ?? refused_report("The report is not text")
+}

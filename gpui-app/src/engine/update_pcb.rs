@@ -121,11 +121,157 @@ pub(super) fn read_sheets(read: &Schematic) -> Sheets {
     out
 }
 
+/// Normalize a KiCad KIID path (`common/kiid.cpp:129-150,385-392`):
+/// - Splits on `'/'` skipping empty segments (`//4B3A1558///a/` -> two segments).
+/// - Expands 1..=8 ASCII hex-digit legacy KiCad 5 timestamps to
+///   `00000000-0000-0000-0000-0000{hex8}` (lowercase, zero-padded on the left).
+/// - Lowercases full UUID segments.
+pub(crate) fn normalize_kiid_path(raw: &str) -> String {
+    let mut segs: Vec<String> = Vec::new();
+    for seg in raw.trim().split('/').filter(|s| !s.is_empty()) {
+        if (1..=8).contains(&seg.len()) && seg.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let lower = seg.to_ascii_lowercase();
+            segs.push(format!("00000000-0000-0000-0000-0000{lower:0>8}"));
+        } else {
+            segs.push(seg.to_ascii_lowercase());
+        }
+    }
+    if segs.is_empty() {
+        String::new()
+    } else {
+        format!("/{}", segs.join("/"))
+    }
+}
+
+/// Compute KiCad's effective net name (`kicad_netlist_reader.cpp:310-319`):
+/// - If an explicit `(code ...)` parses as `<= 0`, the net is ignored (`None`).
+/// - If `(name ...)` is non-empty, use it as-is.
+/// - If `(name ...)` is empty and `(code ...)` parses as `c > 0`, synthesize `"N-00000" + raw_code`
+///   (preserving leading zeros, e.g. code `12` -> `N-0000012`, `012` -> `N-00000012`).
+/// - If both `(code ...)` and `(name ...)` are absent/empty, return `None`.
+fn effective_net_name(net: &Sexpr) -> Option<String> {
+    let raw_code = word(net, "code");
+    let trimmed_code = raw_code.trim();
+    let parsed_code: Option<i64> = if trimmed_code.is_empty() {
+        None
+    } else {
+        trimmed_code.parse::<i64>().ok()
+    };
+    if let Some(c) = parsed_code
+        && c <= 0
+    {
+        return None;
+    }
+    let name = word(net, "name");
+    if !name.is_empty() {
+        return Some(name);
+    }
+    parsed_code.filter(|&c| c > 0).map(|_| format!("N-00000{trimmed_code}"))
+}
+
+pub fn parse_kicad_netlist_text(text: &str) -> R<Sexpr> {
+    let trimmed = text.trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return Err("The netlist file is empty".into());
+    }
+    let root = sexpr::parse(trimmed).map_err(|e| format!("Invalid KiCad netlist: {e}"))?;
+    if root.key() != "export" {
+        return Err(format!(
+            "Not a KiCad S-expression netlist (expected `(export ...)`, got `{}`)",
+            root.key()
+        ));
+    }
+    let comp_sections: Vec<&Sexpr> = root.all("components").collect();
+    if comp_sections.len() != 1 {
+        return Err(if comp_sections.is_empty() {
+            "The netlist has no `(components ...)` section".into()
+        } else {
+            format!(
+                "The netlist has {} `(components ...)` sections (expected exactly 1)",
+                comp_sections.len()
+            )
+        });
+    }
+    let net_sections: Vec<&Sexpr> = root.all("nets").collect();
+    if net_sections.len() != 1 {
+        return Err(if net_sections.is_empty() {
+            "The netlist has no `(nets ...)` section".into()
+        } else {
+            format!(
+                "The netlist has {} `(nets ...)` sections (expected exactly 1)",
+                net_sections.len()
+            )
+        });
+    }
+    let mut seen_refs_upper: BTreeSet<String> = BTreeSet::new();
+    let mut active_refs: BTreeSet<String> = BTreeSet::new();
+    for comp in comp_sections[0].all("comp") {
+        let refs: Vec<&Sexpr> = comp.all("ref").collect();
+        if refs.len() != 1 {
+            return Err(format!(
+                "A netlist component has {} `(ref ...)` entries (expected exactly 1)",
+                refs.len()
+            ));
+        }
+        let r = refs[0].arg(0);
+        if r.trim().is_empty() {
+            return Err("A netlist component has an empty `(ref ...)`".into());
+        }
+        if !seen_refs_upper.insert(r.to_ascii_uppercase()) {
+            return Err(format!("The netlist lists component `{r}` more than once (case-insensitive)"));
+        }
+        let excluded = comp
+            .all("property")
+            .any(|p| word(p, "name") == "exclude_from_board");
+        if !excluded {
+            active_refs.insert(r);
+        }
+    }
+    if active_refs.is_empty() {
+        return Err("The netlist lists no board components".into());
+    }
+    let mut pin_nets: BTreeMap<(String, String), String> = BTreeMap::new();
+    let mut usable_active_nodes = 0usize;
+    for net in net_sections[0].all("net") {
+        let Some(net_name) = effective_net_name(net) else {
+            continue;
+        };
+        for node in net.all("node") {
+            let r = word(node, "ref");
+            let pin = word(node, "pin");
+            if r.trim().is_empty() || pin.trim().is_empty() {
+                return Err(format!(
+                    "A netlist node in net `{net_name}` is missing `(ref ...)` or `(pin ...)`"
+                ));
+            }
+            if let Some(prev) = pin_nets.insert((r.clone(), pin.clone()), net_name.clone())
+                && prev != net_name
+            {
+                return Err(format!(
+                    "Pin `{r}.{pin}` is assigned to conflicting nets (`{prev}` and `{net_name}`)"
+                ));
+            }
+            if active_refs.contains(&r) {
+                usable_active_nodes += 1;
+            }
+        }
+    }
+    if usable_active_nodes == 0 {
+        return Err("The netlist has no named pin connections for any board component in `(nets ...)`".into());
+    }
+    Ok(root)
+}
+
 pub(super) fn read_netlist(n: &Sexpr, folder: &Path) -> R<(Vec<Part>, BTreeMap<(String, String), Node>)> {
     let folder = folder.to_string_lossy();
     let mut parts = vec![];
     for c in n.get("components").ok_or("The netlist lists no parts")?.all("comp") {
         let own: Vec<(String, String)> = c.all("property").map(|p| (word(p, "name"), word(p, "value"))).collect();
+        // Match KiCad `board_netlist_updater.cpp:2349`: components marked `exclude_from_board`
+        // are skipped (and any existing footprint on the board is treated as extra).
+        if own.iter().any(|p| p.0 == "exclude_from_board") {
+            continue;
+        }
         // KiCad lists the person's own fields in both places.
         let listed = c.get("fields").into_iter().flat_map(|f| f.all("field")).map(|f| (word(f, "name"), f.arg(1)));
         let said = |key: &str| own.iter().find(|p| p.0 == key).map(|p| p.1.clone()).unwrap_or_default();
@@ -143,10 +289,23 @@ pub(super) fn read_netlist(n: &Sexpr, folder: &Path) -> R<(Vec<Part>, BTreeMap<(
         let file = said("Sheetfile");
         // One id for each unit of the symbol, after the path of its sheet. Older engines wrote both as one.
         let sheet = c.at(&["sheetpath", "tstamps"]).map(|s| s.arg(0)).unwrap_or_default();
-        let ids = c.get("tstamps").map(|t| (0..t.items().len().saturating_sub(1)).map(|i| t.arg(i)).collect()).unwrap_or(vec![]);
+        let ids: Vec<String> = c
+            .get("tstamps")
+            .or_else(|| c.get("tstamp"))
+            .map(|t| (0..t.items().len().saturating_sub(1)).map(|i| t.arg(i)).collect())
+            .unwrap_or_default();
         let links: Vec<String> = ids
             .into_iter()
-            .map(|id: String| if id.starts_with('/') { id } else { format!("{}/{id}", sheet.trim_end_matches('/')) })
+            .filter(|id| !id.trim().is_empty())
+            .map(|id| {
+                let raw = if id.starts_with('/') {
+                    id
+                } else {
+                    format!("{}/{id}", sheet.trim_end_matches('/'))
+                };
+                normalize_kiid_path(&raw)
+            })
+            .filter(|p| !p.is_empty())
             .collect();
         parts.push(Part {
             reference: word(c, "ref"),
@@ -156,13 +315,22 @@ pub(super) fn read_netlist(n: &Sexpr, folder: &Path) -> R<(Vec<Part>, BTreeMap<(
             units: links,
             sheet: c.at(&["sheetpath", "names"]).map(|s| s.arg(0)).unwrap_or_default(),
             file: file.strip_prefix(&*folder).map(|f| f.trim_start_matches('/').to_owned()).unwrap_or(file),
-            flags: vec![("dnp", own.iter().any(|p| p.0 == "dnp"))],
+            // Match KiCad `board_netlist_updater.cpp:795,831,868,904` & `kicad_netlist_reader.cpp:455`:
+            // base component properties are presence-based even when `(value "0")` is written.
+            flags: vec![
+                ("dnp", own.iter().any(|p| p.0 == "dnp")),
+                ("exclude_from_bom", own.iter().any(|p| p.0 == "exclude_from_bom")),
+                ("exclude_from_sim", own.iter().any(|p| p.0 == "exclude_from_sim")),
+                ("exclude_from_pos_files", own.iter().any(|p| p.0 == "exclude_from_pos_files")),
+            ],
             fields,
         });
     }
     let mut nodes = BTreeMap::new();
     for net in n.get("nets").ok_or("The netlist lists no nets")?.all("net") {
-        let name = word(net, "name");
+        let Some(name) = effective_net_name(net) else {
+            continue;
+        };
         for p in net.all("node") {
             let mut kind = word(p, "pintype");
             if name.starts_with("unconnected-(") && !kind.contains("no_connect") {
@@ -284,15 +452,39 @@ fn bring_up(
             told.push(format!("{field} {value}"));
         }
     }
-    // A link to another unit of the same symbol is as good.
-    let path = Some(word(fp, "path")).filter(|p| part.units.contains(p)).unwrap_or_else(|| part.path.clone());
+    // A link to another unit of the same symbol is as good; preserve an existing board path when a
+    // linkless netlist matched by reference.
+    let existing_path = word(fp, "path");
+    let existing_norm = normalize_kiid_path(&existing_path);
+    let path = if !existing_norm.is_empty() && part.units.contains(&existing_norm) {
+        existing_norm
+    } else if !part.path.is_empty() {
+        part.path.clone()
+    } else {
+        existing_path
+    };
     // Every part has these two, if only empty.
     for field in ["Datasheet", "Description"] {
         if property(fp, field).is_none() {
             say(fp, field, "");
         }
     }
-    let links = [("path", &path), ("sheetname", &part.sheet), ("sheetfile", &part.file)];
+    // Preserve existing `sheetname`/`sheetfile` when a linkless netlist omits them (`p1798468443`).
+    let sheetname = if !part.sheet.is_empty() {
+        part.sheet.clone()
+    } else if part.units.is_empty() {
+        word(fp, "sheetname")
+    } else {
+        String::new()
+    };
+    let sheetfile = if !part.file.is_empty() {
+        part.file.clone()
+    } else if part.units.is_empty() {
+        word(fp, "sheetfile")
+    } else {
+        String::new()
+    };
+    let links = [("path", &path), ("sheetname", &sheetname), ("sheetfile", &sheetfile)];
     if links.map(|(key, v)| name(fp, key, v)).contains(&true) {
         told.push("link to its symbol".into());
     }
@@ -369,7 +561,7 @@ impl Doc {
         let back = on_back(old);
         let mut new = self.footprint(id, at, if back { 180. - angle } else { angle })?;
         if back {
-            flip_footprint(&mut new, at[0], self.copper())?;
+            board_edits::flip_footprint_with(&mut new, at[0], self.copper(), self.file_version().ok())?;
         }
         if let Some(u) = board_edits::identity(old) {
             new.set(list("uuid", [quote(&u.arg(0))]));
@@ -396,12 +588,27 @@ impl Doc {
             return Err("Only a board can be updated from a schematic".into());
         }
         self.named_nets()?;
+        // `exclude_from_sim` in footprint `(attr ...)` was introduced in board format `20260828`
+        // (`pcb_io_kicad_sexpr.h:220`, `footprint_format.rs:245`). Never write or clear it on
+        // pre-20260828 boards (such as KiCad 10 `20260206`) so KiCad 10 can still load them.
+        let supports_exclude_from_sim = self.file_version()? >= 20260828;
         let (mut parts, nodes) = read_netlist(netlist, &self.folder)?;
         for p in &mut parts {
             let drawn = sheets.remove(&p.reference).unwrap_or_default();
-            p.units = drawn.units;
-            p.flags.extend(drawn.flags);
-            if !p.units.contains(&p.path) {
+            if !drawn.units.is_empty() {
+                p.units = drawn.units.into_iter().map(|u| normalize_kiid_path(&u)).filter(|u| !u.is_empty()).collect();
+            }
+            for (flag, on) in drawn.flags {
+                if let Some(slot) = p.flags.iter_mut().find(|(k, _)| *k == flag) {
+                    slot.1 = on;
+                } else {
+                    p.flags.push((flag, on));
+                }
+            }
+            if !supports_exclude_from_sim {
+                p.flags.retain(|(k, _)| *k != "exclude_from_sim");
+            }
+            if !p.path.is_empty() && !p.units.contains(&p.path) {
                 p.units.push(p.path.clone());
             }
         }
@@ -413,11 +620,11 @@ impl Doc {
         let mut by_path: BTreeMap<String, usize> = BTreeMap::new();
         let mut by_name: BTreeMap<String, usize> = BTreeMap::new();
         for (i, (_, fp)) in there.iter().enumerate() {
-            let path = word(fp, "path");
+            let path = normalize_kiid_path(&word(fp, "path"));
             if !path.is_empty() {
                 by_path.entry(path).or_insert(i);
             }
-            by_name.entry(said(fp, "Reference")).or_insert(i);
+            by_name.entry(said(fp, "Reference").to_ascii_uppercase()).or_insert(i);
         }
 
         // What each net's pads are on afterwards.
@@ -432,7 +639,23 @@ impl Doc {
                 footprint: part.footprint.clone(),
                 detail,
             };
-            let found = if options.relink { by_name.get(&part.reference) } else { part.units.iter().find_map(|u| by_path.get(u)) };
+            let ref_upper = part.reference.to_ascii_uppercase();
+            let found = if options.relink {
+                by_name.get(&ref_upper)
+            } else if part.units.is_empty() {
+                // Never silently remove and re-add an existing footprint when the netlist omits
+                // timestamps: fall back to reference matching with a warning.
+                let hit = by_name.get(&ref_upper);
+                if hit.is_some() {
+                    out.warnings.push(format!(
+                        "{} has no timestamp link in the netlist; matched by reference",
+                        part.reference
+                    ));
+                }
+                hit
+            } else {
+                part.units.iter().find_map(|u| by_path.get(u))
+            };
             let Some(&i) = found.filter(|i| !used.contains(*i)) else {
                 if part.footprint.is_empty() {
                     out.warnings.push(format!("{} has no footprint", part.reference));
@@ -606,13 +829,33 @@ impl Doc {
     }
 }
 
-/// A schematic as an update reads it: as it stands, with what is unsaved in any pane or by any agent.
+/// A schematic as an update reads it: as it stands, with what is unsaved in any pane. What an agent changed in a
+/// sheet nobody has open is only in the engine, so that is refused until it is saved or the sheet is open.
 pub(super) struct Schematic {
     pub(super) tree: HierarchyTree,
     pub(super) files: Vec<(PathBuf, Sexpr)>,
     pub(super) netlist: Sexpr,
     /// Tells its contents from others.
     pub(super) mark: u64,
+}
+
+/// Refuses, by name, when an agent has changed one of these sheets while nobody has it open.
+fn none_apart(files: &[PathBuf]) -> R<()> {
+    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_owned());
+    let apart = unsaved_apart().map_err(|e| format!("Cannot tell whether an agent has changed a sheet: {e}. Try again"))?;
+    let apart: Vec<_> = apart.iter().map(|f| real(f)).collect();
+    let mut missed: Vec<_> = files.iter().filter(|f| apart.contains(&real(f))).map(|f| f.file_name().unwrap_or_default().to_string_lossy().into_owned()).collect();
+    missed.sort();
+    missed.dedup();
+    if missed.is_empty() { Ok(()) } else { Err(format!("Save the schematic first. An agent changed {}", missed.join(", "))) }
+}
+/// The same for all sheets of the schematic beside this board.
+pub(crate) fn sheets_ready(board: &Path) -> R<()> {
+    let _turn = agents::person();
+    let root = board.with_extension("kicad_sch");
+    // One that cannot be read is for the check itself to tell.
+    let tree = HierarchyTree::read(&root, &mut |file| sexpr::parse(&text_of(file)?).map_err(|e| e.to_string()));
+    none_apart(&tree.map_or(vec![root], |t| t.unique_files()))
 }
 
 pub(super) fn schematic(root: &Path) -> R<Schematic> {
@@ -631,6 +874,8 @@ pub(super) fn schematic(root: &Path) -> R<Schematic> {
         read.insert(file.to_owned(), sheet.clone());
         Ok(sheet)
     })?;
+    // Of the sheets as they are now: an open one can have another that its file does not have yet.
+    none_apart(&tree.unique_files())?;
     fs::read(root.with_extension("kicad_pro")).ok().hash(&mut mark);
     let mark = mark.finish();
     let files: Vec<_> = tree.unique_files().into_iter().filter_map(|f| read.remove_entry(&f)).collect();
@@ -653,6 +898,20 @@ impl Document {
         let _turn = self.turn()?;
         let plan = self.engine.plan_update(&read.netlist, read_sheets(&read), options)?;
         Ok(BoardUpdate { sheets: read.mark, ..plan })
+    }
+
+    /// What importing a standalone KiCad `.net` S-expression netlist file into this board
+    /// (`pcbnew.EditorControl.importNetlist`) would change.
+    pub fn plan_netlist_import(&mut self, netlist_path: &Path, options: UpdateOptions) -> R<BoardUpdate> {
+        use std::hash::{Hash, Hasher};
+        let text = std::fs::read_to_string(netlist_path)
+            .map_err(|e| format!("Cannot read netlist {}: {e}", netlist_path.display()))?;
+        let netlist = parse_kicad_netlist_text(&text)?;
+        let mut mark = std::hash::DefaultHasher::new();
+        (netlist_path, &text).hash(&mut mark);
+        let _turn = self.turn()?;
+        let plan = self.engine.plan_update(&netlist, Sheets::default(), options)?;
+        Ok(BoardUpdate { sheets: mark.finish(), ..plan })
     }
 
     /// Carry out a plan as one step. Gives the ids of the new parts.
@@ -689,4 +948,193 @@ fn separate_project_roots_use_board_links_without_the_top_uuid() {
     let file = std::env::var_os("KICAD_TEST_FILE").unwrap();
     let sheets = read_sheets(&schematic(Path::new(&file)).unwrap());
     assert_eq!(sheets["C1"].units, ["/721e2e69-2870-4f3f-9d5a-3b28fa2c5f6b/6dcb05a7-9e4a-4970-ba31-6b35737319d7"]);
+}
+
+#[test]
+fn parse_kicad_netlist_text_validates_and_preserves_multi_unit_and_flags() {
+    // Structural refusals (`p1798467927`, `p1798467933`, `p1798468116`).
+    assert!(parse_kicad_netlist_text("").is_err());
+    assert!(parse_kicad_netlist_text("(kicad_pcb (version 20260206))").is_err());
+    assert!(parse_kicad_netlist_text("(export (version \"E\") (components))").is_err());
+    assert!(parse_kicad_netlist_text("(export (version \"E\") (nets))").is_err());
+    assert!(parse_kicad_netlist_text("(export (version \"E\") (components) (nets))").is_err());
+    // Duplicate `(components ...)` or `(nets ...)` sections refused.
+    assert!(
+        parse_kicad_netlist_text(
+            "(export (components (comp (ref R1) (tstamp a))) (components (comp (ref R2) (tstamp b))) (nets (net (name A) (node (ref R1) (pin 1)))))"
+        )
+        .is_err()
+    );
+    assert!(
+        parse_kicad_netlist_text(
+            "(export (components (comp (ref R1) (tstamp a))) (nets) (nets (net (name A) (node (ref R1) (pin 1)))))"
+        )
+        .is_err()
+    );
+    // Multiple `(ref ...)` on one comp, duplicate component refs, missing pin, conflicting pin nets, zero nodes.
+    assert!(
+        parse_kicad_netlist_text(
+            "(export (components (comp (ref R1) (ref R2))) (nets (net (name A) (node (ref R1) (pin 1)))))"
+        )
+        .is_err()
+    );
+    assert!(
+        parse_kicad_netlist_text(
+            "(export (components (comp (ref R1)) (comp (ref R1))) (nets (net (name A) (node (ref R1) (pin 1)))))"
+        )
+        .is_err()
+    );
+    assert!(
+        parse_kicad_netlist_text(
+            "(export (components (comp (ref R1))) (nets (net (name A) (node (ref R1)))))"
+        )
+        .is_err()
+    );
+    assert!(
+        parse_kicad_netlist_text(
+            "(export (components (comp (ref R1))) (nets (net (name A) (node (ref R1) (pin 1))) (net (name B) (node (ref R1) (pin 1)))))"
+        )
+        .is_err()
+    );
+    assert!(
+        parse_kicad_netlist_text(
+            "(export (components (comp (ref R1))) (nets (net (name A))))"
+        )
+        .is_err()
+    );
+
+    // Orphan-only, excluded-only, unnamed/no-code, code-0, unnamed code 1/2 conflict, and `R1`/`r1` collision refused.
+    assert!(
+        parse_kicad_netlist_text(
+            "(export (components (comp (ref R1))) (nets (net (code 1) (name A) (node (ref X1) (pin 1)))))"
+        )
+        .is_err()
+    );
+    assert!(
+        parse_kicad_netlist_text(
+            "(export (components (comp (ref R1)) (comp (ref X1) (property (name exclude_from_board)))) (nets (net (code 1) (name A) (node (ref X1) (pin 1)))))"
+        )
+        .is_err()
+    );
+    assert!(
+        parse_kicad_netlist_text(
+            "(export (components (comp (ref R1))) (nets (net (node (ref R1) (pin 1)))))"
+        )
+        .is_err()
+    );
+    assert!(
+        parse_kicad_netlist_text(
+            "(export (components (comp (ref R1))) (nets (net (code 0) (name A) (node (ref R1) (pin 1)))))"
+        )
+        .is_err()
+    );
+    assert!(
+        parse_kicad_netlist_text(
+            "(export (components (comp (ref R1))) (nets (net (code 1) (name \"\") (node (ref R1) (pin 1))) (net (code 2) (name \"\") (node (ref R1) (pin 1)))))"
+        )
+        .is_err()
+    );
+    assert!(
+        parse_kicad_netlist_text(
+            "(export (components (comp (ref R1)) (comp (ref r1))) (nets (net (code 1) (name A) (node (ref R1) (pin 1)))))"
+        )
+        .is_err()
+    );
+
+    // KIID path normalization (`common/kiid.cpp:129-150,385-392`).
+    assert_eq!(
+        normalize_kiid_path("//4B3A1558///a/"),
+        "/00000000-0000-0000-0000-00004b3a1558/00000000-0000-0000-0000-00000000000a"
+    );
+    assert_eq!(
+        normalize_kiid_path("/AABBCCDD-1111-2222-3333-444455556666"),
+        "/aabbccdd-1111-2222-3333-444455556666"
+    );
+
+    // Valid mixed netlist: `exclude_from_board` skipped, presence-based flags (even `(value "0")`),
+    // multi-unit + KiCad 5 short `tstamp`, and orphan node for excluded component tolerated.
+    let net_src = "\u{feff}(export (version \"E\")
+        (components
+            (comp (ref \"U1\")
+                (value \"LM358\")
+                (footprint \"Package_SO:SOIC-8\")
+                (property (name \"dnp\") (value \"0\"))
+                (property (name \"exclude_from_bom\"))
+                (property (name \"exclude_from_sim\"))
+                (sheetpath (names \"/Power/\") (tstamps \"/4B3A1558/\"))
+                (tstamps \"AABBCCDD-1111-2222-3333-444455556666\" \"unit-b\"))
+            (comp (ref \"X1\")
+                (value \"TP\")
+                (footprint \"TestPoint:TP\")
+                (property (name \"exclude_from_board\"))
+                (sheetpath (names \"/\") (tstamps \"/\"))
+                (tstamps \"a\" \"b\"))
+            (comp (ref \"R1\")
+                (value \"10k\")
+                (footprint \"Resistor_SMD:R_0603\")
+                (property (name \"exclude_from_pos_files\"))
+                (sheetpath (names \"/\") (tstamps \"/\"))
+                (tstamp \"5A0B1C2D\")))
+        (nets
+            (net (code \"0\") (name \"IGNORED\")
+                (node (ref \"R1\") (pin \"2\") (pintype \"passive\")))
+            (net (code \"1\") (name \"\")
+                (node (ref \"U1\") (pin \"8\") (pinfunction \"V+\") (pintype \"power_in\"))
+                (node (ref \"X1\") (pin \"1\") (pintype \"passive\"))
+                (node (ref \"R1\") (pin \"1\") (pintype \"passive\")))))";
+    let parsed = parse_kicad_netlist_text(net_src).unwrap();
+    let (parts, nodes) = read_netlist(&parsed, Path::new("/project")).unwrap();
+    assert_eq!(parts.len(), 2, "exclude_from_board X1 must be skipped");
+    assert_eq!(parts[0].reference, "U1");
+    assert_eq!(
+        parts[0].units,
+        vec![
+            "/00000000-0000-0000-0000-00004b3a1558/aabbccdd-1111-2222-3333-444455556666",
+            "/00000000-0000-0000-0000-00004b3a1558/unit-b"
+        ]
+    );
+    assert_eq!(
+        parts[0].flags,
+        vec![
+            ("dnp", true),
+            ("exclude_from_bom", true),
+            ("exclude_from_sim", true),
+            ("exclude_from_pos_files", false),
+        ]
+    );
+    assert_eq!(parts[1].reference, "R1");
+    assert_eq!(parts[1].units, vec!["/00000000-0000-0000-0000-00005a0b1c2d"]);
+    assert_eq!(
+        parts[1].flags,
+        vec![
+            ("dnp", false),
+            ("exclude_from_bom", false),
+            ("exclude_from_sim", false),
+            ("exclude_from_pos_files", true),
+        ]
+    );
+    assert_eq!(nodes[&("U1".into(), "8".into())].net, "N-000001");
+    assert_eq!(nodes[&("R1".into(), "1".into())].net, "N-000001");
+    assert!(!nodes.contains_key(&("R1".into(), "2".into())), "code 0 net must be skipped");
+
+    // Multi-digit & leading-zero unnamed net codes (`kicad_netlist_reader.cpp:314`):
+    // `"N-00000" + raw_code`, never colliding with explicit `N-000012`.
+    let code_src = "(export
+        (components (comp (ref R1)))
+        (nets
+            (net (code 12) (node (ref R1) (pin 1)))
+            (net (code 012) (node (ref R1) (pin 2)))
+            (net (code 13) (name \"N-000012\") (node (ref R1) (pin 3)))))";
+    let code_parsed = parse_kicad_netlist_text(code_src).unwrap();
+    let (_, code_nodes) = read_netlist(&code_parsed, Path::new("/project")).unwrap();
+    assert_eq!(code_nodes[&("R1".into(), "1".into())].net, "N-0000012");
+    assert_eq!(code_nodes[&("R1".into(), "2".into())].net, "N-00000012");
+    assert_eq!(code_nodes[&("R1".into(), "3".into())].net, "N-000012");
+    // Conflicting code 12 (`N-0000012`) vs explicit `N-000012` on the same pin must be refused.
+    assert!(
+        parse_kicad_netlist_text(
+            "(export (components (comp (ref R1))) (nets (net (code 12) (node (ref R1) (pin 1))) (net (code 13) (name \"N-000012\") (node (ref R1) (pin 1)))))"
+        )
+        .is_err()
+    );
 }

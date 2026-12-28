@@ -74,9 +74,9 @@ fn published(home: str, items: [kicad_import.Item], replace: bool, mut pens: kic
     for i in items {
         let text = i.text.clone()
         if text.contains("(face ") {
-            // Letters are worked out on a board, with the footprint where it was found but unturned.
+            // Letters are worked out on a board, with the footprint where it was found but unturned. It asks no board for words.
             let head = "(kicad_pcb (version 20261031) (generator \"pcbnew\") (generator_version \"10.99\") (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal) (5 \"F.SilkS\" user) (7 \"B.SilkS\" user)) "
-            if kicad_plot.letters_by(mut pens.font, "$head$text)", "", "", pens.places) is .Some(whole) { text = whole[head.len()..whole.len() - 1].clone() }
+            if kicad_plot.letters_by(mut pens.font, "$head$text)", "", "", pens.places, "", .None, [], false, true) is .Some(whole) { text = whole[head.len()..whole.len() - 1].clone() }
         }
         let t = (kicad_sexpr.tree(text) catch { _ => return false }).without(["transform"])
         let parts = top.items().clone()

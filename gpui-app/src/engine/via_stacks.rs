@@ -69,6 +69,10 @@ fn turn_over(n: &mut Sexpr, copper: usize) {
             *l = sexpr::list(key, [quote(&board_edits::other_side(&l.arg(0), copper))]);
         }
     }
+    reversed(n);
+}
+/// A tuning pattern that is seen from the other side, or in a mirror.
+fn reversed(n: &mut Sexpr) {
     // As in KiCad, which takes it from the line, also where the file said something else.
     let line = n.get("base_line").and_then(|l| l.get("pts")).map(|p| p.items()[1..].to_vec()).unwrap_or_default();
     // A curve in the line stands there with its own ends.
@@ -215,6 +219,12 @@ impl Doc {
         all.iter_mut().for_each(|n| turn_over(n, copper));
         Ok(all)
     }
+    /// The same mirrored on the layers they have.
+    pub(super) fn stacks_mirrored(&self, ids: &[u64], over: &dyn Fn(XY) -> XY) -> R<Vec<Sexpr>> {
+        let mut all = self.stacks_moved(ids, over)?;
+        all.iter_mut().for_each(reversed);
+        Ok(all)
+    }
     /// Stacks go with the first of their vias, and tuning patterns with the first of their tracks. What is left of one is plain copper.
     pub(super) fn stacks_deleted(&mut self, ids: &[u64]) -> R<Vec<u64>> {
         let gone: Vec<Key> = self.made_of(ids, true)?.into_iter().map(|s| s.0).collect();
@@ -298,13 +308,23 @@ impl Doc {
         Ok(None)
     }
 
-    /// The width of the tracks between staggered vias: the net's, and no less than the board allows.
-    fn stack_track(&mut self, net: &str) -> R<f64> {
+    /// Resolves netclass, board `min_track_width`, parsed `.kicad_dru` rules, and (only when
+    /// spatial predicates exist) zone areas once per staggered stack.
+    fn stack_track_rules(&mut self, net: &str) -> R<StackTrackRules> {
         let path = self.board_file();
-        let own = self.net_sizes(&path, std::iter::once(net.to_owned()).collect())?.remove(net).and_then(|s| s.width);
-        let project: Value = serde_json::from_str(self.rules.texts().0).unwrap_or(Value::Null);
-        let least = project.pointer("/board/design_settings/rules/min_track_width").and_then(Value::as_f64).unwrap_or(0.);
-        Ok(own.unwrap_or(0.2).max(least))
+        let info = self.net_sizes(&path, std::iter::once(net.to_owned()).collect())?.remove(net);
+        let class_name = info.as_ref().map_or_else(|| "Default".to_owned(), |s| s.class.clone());
+        let own = info.as_ref().and_then(|s| s.width);
+        let areas = {
+            let dru = self.rules.texts().1;
+            if dru.contains("insideArea") || dru.contains("intersectsArea") {
+                self.dru_areas()?
+            } else {
+                vec![]
+            }
+        };
+        let (project_json, dru_text) = self.rules.texts();
+        Ok(StackTrackRules::from_texts(class_name, own, project_json, dru_text, areas))
     }
     fn stack_size(&mut self, stack: &Stack, net: &str) -> R<[f64; 2]> {
         if !stack.by_class {
@@ -328,11 +348,15 @@ impl Doc {
                 return Ok(false);
             }
         }
-        let width = self.stack_track(net)?;
-        for i in 1..steps {
-            let run = self.legs(&[stack.hop(i - 1), stack.hop(i)], width, self.mask(&layers[i])?)?;
-            if !self.clear(net, &run, 0.)? {
-                return Ok(false);
+        if steps > 1 {
+            let track_rules = self.stack_track_rules(net)?;
+            for i in 1..steps {
+                let hops = [stack.hop(i - 1), stack.hop(i)];
+                let width = track_rules.width_on(net, &layers[i], &hops, false);
+                let run = self.legs(&hops, width, self.mask(&layers[i])?)?;
+                if !self.clear(net, &run, 0.)? {
+                    return Ok(false);
+                }
             }
         }
         Ok(true)
@@ -378,12 +402,13 @@ impl Doc {
             out.push(sexpr::list("via", n));
         }
         if stack.staggered && steps > 1 {
-            let width = self.stack_track(net)?;
+            let track_rules = self.stack_track_rules(net)?;
             for i in 1..steps {
                 let (a, b) = (whole.hop(i - 1), whole.hop(i));
                 if a == b {
                     continue;
                 }
+                let width = track_rules.width_on(net, &layers[i], &[a, b], locked);
                 let same = reused(&(false, [layers[i].clone(), String::new()]));
                 let mut n = vec![place("start", a), place("end", b), sexpr::list("width", [num(width)])];
                 n.extend(locked.then(|| said("locked", true)));
@@ -467,6 +492,75 @@ impl Doc {
         // Its items stay as they are, in hand.
         Ok(Batch { put: vec![stack.node(&uuid().text(), &names, false)], ..Batch::default() })
     }
+}
+
+struct StackTrackRules {
+    class_name: String,
+    class_width: Option<f64>,
+    least: Option<f64>,
+    rules: Vec<bulk::DruRule>,
+    areas: Vec<bulk::DruArea>,
+}
+
+impl StackTrackRules {
+    fn from_texts(
+        class_name: String,
+        class_width: Option<f64>,
+        project_json: &str,
+        dru_text: &str,
+        areas: Vec<bulk::DruArea>,
+    ) -> Self {
+        let project: Value = serde_json::from_str(project_json).unwrap_or(Value::Null);
+        let least = project
+            .pointer("/board/design_settings/rules/min_track_width")
+            .and_then(Value::as_f64)
+            .filter(|&v| v > 0.0);
+        let rules = bulk::parse_dru_rules(dru_text);
+        Self { class_name, class_width, least, rules, areas }
+    }
+
+    fn width_on(&self, net: &str, layer: &str, pts: &[[f64; 2]], locked: bool) -> f64 {
+        let probe = bulk::Line {
+            id: 0,
+            class: bulk::Class::Track,
+            net: net.to_owned(),
+            name: String::new(),
+            layers: vec![layer.to_owned()],
+            size: self.class_width.unwrap_or(0.2),
+            drill: 0.0,
+            locked,
+            pts: pts.to_vec(),
+            rings: vec![],
+        };
+        bulk::resolve_track_width(
+            &self.rules,
+            &probe,
+            &self.class_name,
+            self.class_width.or(Some(0.2)),
+            self.least,
+            &self.areas,
+        )
+        .unwrap_or_else(|| self.class_width.unwrap_or(0.2).max(self.least.unwrap_or(0.0)))
+    }
+}
+
+/// Resolves the track width between two staggered microvias on `layer`, honoring `.kicad_dru`
+/// `track_width` rules (including layer filters and `A.insideArea(...)`), board `min_track_width`,
+/// and the net class width.
+#[cfg(test)]
+pub(super) fn resolve_staggered_track_width(
+    net: &str,
+    layer: &str,
+    pts: &[[f64; 2]],
+    locked: bool,
+    net_class: &str,
+    class_width: Option<f64>,
+    project_json: &str,
+    dru_text: &str,
+    areas: &[bulk::DruArea],
+) -> f64 {
+    StackTrackRules::from_texts(net_class.to_owned(), class_width, project_json, dru_text, areas.to_vec())
+        .width_on(net, layer, pts, locked)
 }
 
 #[cfg(test)]

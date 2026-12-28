@@ -10,7 +10,13 @@ pub struct LineChanges {
     pub removed: Vec<str> = [],
     pub original: Vec<Segment> = [],
     pub changed: Vec<Segment> = [],
+    /// New arcs, behind `changed` in the ids of `selection_delta`.
+    pub arcs: Vec<CutArc> = [],
 }
+
+/// What is left of an arc where a drag cuts it.
+@derive(Copy, std.Json)
+pub struct CutArc { pub a: Point, pub mid: Point, pub b: Point, pub trace: Trace }
 
 @derive(Copy)
 priv struct Link { item: u64, reverse: bool }
@@ -212,8 +218,9 @@ priv fn as_line(points: Vec<Point>,t: Trace) -> Vec<Segment> {
 
 // SHAPE_LINE_CHAIN::Simplify2. A run is measured from its first point, with
 // a nanometre to spare, and a line that doubles back on itself is one too.
-// Three points are only ever tested for a repeated one.
-priv fn simplify_points(line: Vec<Point>) -> Vec<Point> {
+// Three points are only ever tested for a repeated one. The points of an
+// arc, in `held`, all stay.
+priv fn simplify_points(line: Vec<Point>,held: Set<Point> = Set.new()) -> Vec<Point> {
     if line.len() < 3 { return line.clone() }
     let points: Vec<Point> = []
     for p in line { if points.is_empty() || points[points.len()-1] != p { points.push(p) } }
@@ -224,7 +231,7 @@ priv fn simplify_points(line: Vec<Point>) -> Vec<Point> {
     while first+2 < n {
         let a = points[first]
         let last = first
-        while last+2 < n {
+        while last+2 < n && !held.contains(a) && !held.contains(points[first+1]) {
             let z = points[last+2]
             let p = points[last+1]
             let x = (z.x-a.x).to_f64()
@@ -272,6 +279,9 @@ priv fn initial_trace(a: Point,z: Point,diagonal: bool) -> Vec<Point> {
 @derive(Copy,Eq,Hash)
 priv struct Leg { a: Point, b: Point }
 
+// The arcs of the line itself, as the short legs KiCad's router sees.
+priv struct Bends { points: Set<Point> = Set.new(), legs: Set<Leg> = Set.new() }
+
 priv fn rejected(legs: [Segment],blocked: Set<Leg>) -> bool {
     for s in legs { if blocked.contains(Leg { a:s.a,b:s.b }) { return true } }
     false
@@ -279,7 +289,9 @@ priv fn rejected(legs: [Segment],blocked: Set<Leg>) -> bool {
 
 // What a search has learned of the copper around the line. `occupied` holds
 // the new tracks of the lines before it and `gone` the tracks they replace.
-priv struct Clearing { occupied: Vec<Segment>, gone: Set<u64>, checked: Set<Leg> = Set.new(), blocked: Set<Leg> = Set.new() }
+priv struct Clearing { occupied: Vec<Segment>, gone: Set<u64>, checked: Set<Leg> = Set.new(), blocked: Set<Leg> = Set.new(),
+    // A dragged track keeps the width it has, whatever the rules say of it.
+    any_width: bool = false }
 
 priv fn points_clear(mut b: pcbnew.board.Board,idx: BoardIndex,p: Vec<Point>,t: Trace,mut around: Clearing) -> bool {
     clear_path(mut b,idx,as_line(p,t),mut around)
@@ -296,11 +308,37 @@ priv fn only_obtuse(line: Vec<Point>,n: u64,after: u64,way: Vec<Point>,t: Trace)
     true
 }
 
+// A drag only tidies up where it changed the line, and leaves the point
+// under the cursor on it.
+@derive(Copy)
+priv struct Hold { area: Bounds, keep: Option<Point> = .None }
+
+priv fn within(r: Bounds,p: Point) -> bool { p.x >= r.left && p.x <= r.right && p.y >= r.top && p.y <= r.bottom }
+
+// AREA_CONSTRAINT and PRESERVE_VERTEX_CONSTRAINT. A track that leads out of
+// the area may be cut short on its own line.
+priv fn hold_allows(hold: Hold,line: Vec<Point>,n: u64,after: u64,way: Vec<Point>) -> bool {
+    let a = within(hold.area,line[n])
+    let z = within(hold.area,line[after])
+    if !a || !z {
+        if way.len() < 2 { return false }
+        let ok = if !a && z && within(hold.area,line[n+1]) { turn(between(way[0],way[1]),between(line[n],line[n+1])) == 0.0 }
+            else if a && !z && within(hold.area,line[after-1]) { turn(between(way[way.len()-2],way[way.len()-1]),between(line[after-1],line[after])) == 0.0 }
+            else { false }
+        if !ok { return false }
+    }
+    let .Some(keep) = hold.keep else { return true }
+    for i in n..after {
+        if apart_squared(keep,line[i],line[i+1]) <= 1.0 { return passes(way,keep) }
+    }
+    true
+}
+
 // OPTIMIZER::mergeFull: replace ever shorter windows by one of two elbows
 // while that lowers the corner cost of the whole line. The window is at
 // most all segments but one, and starts from the count before simplifying.
 priv fn merge_full(mut b: pcbnew.board.Board,idx: BoardIndex,original: Vec<Point>,t: Trace,strict: bool,
-                   mut around: Clearing) -> Vec<Point> {
+                   mut around: Clearing,hold: Option<Hold> = .None) -> Vec<Point> {
     let line = simplify_points(original)
     let step = original.len()-2
     // Bounds the work on lines of many hundreds of tracks. What was merged
@@ -320,12 +358,15 @@ priv fn merge_full(mut b: pcbnew.board.Board,idx: BoardIndex,original: Vec<Point
             for k in 0..2 {
                 let way = initial_trace(line[n],line[after],k == 1)
                 let next: Vec<Point> = []
-                if (!strict || only_obtuse(line,n,after,way,t)) && points_clear(mut b,idx,way,t,mut around) {
+                let allowed = if hold is .Some(h) { hold_allows(h,line,n,after,way) } else { true }
+                if allowed && (!strict || only_obtuse(line,n,after,way,t)) {
                     for i in 0..n { next.push(line[i]) }
                     for p in way { next.push(p) }
                     for i in after+1..line.len() { next.push(line[i]) }
                     next = simplify_points(next)
-                    costs[k] = line_cost(next,t)
+                    // The board is only asked about what would be an improvement.
+                    let price = line_cost(next,t)
+                    if price < cost && points_clear(mut b,idx,way,t,mut around) { costs[k] = price }
                 }
                 found.push(move next)
             }
@@ -406,7 +447,7 @@ priv fn merge_obtuse(mut b: pcbnew.board.Board,idx: BoardIndex,original: Vec<Poi
 
 // OPTIMIZER::mergeColinear drops the point between two tracks of one line,
 // then looks at the pair after the next.
-priv fn merge_straight(original: Vec<Point>) -> Vec<Point> {
+priv fn merge_straight(original: Vec<Point>,held: Set<Point> = Set.new()) -> Vec<Point> {
     let line = original.clone()
     let i: u64 = 0
     while i+2 < line.len() {
@@ -414,7 +455,7 @@ priv fn merge_straight(original: Vec<Point>) -> Vec<Point> {
         let p = line[i+1]
         let z = line[i+2]
         let turn = (p.x-a.x).to_f64()*(z.y-a.y).to_f64()-(p.y-a.y).to_f64()*(z.x-a.x).to_f64()
-        if a != p && p != z && turn.abs() <= 1.0 { let _ = try line.remove(i+1) }
+        if a != p && p != z && turn.abs() <= 1.0 && !held.contains(p) { let _ = try line.remove(i+1) }
         i += 1
     }
     move line
@@ -528,15 +569,15 @@ priv fn clear_path(mut b: pcbnew.board.Board,idx: BoardIndex,path: Vec<Segment>,
 }
 
 priv fn leg_clear(mut b: pcbnew.board.Board,idx: BoardIndex,s: Segment,around: Clearing) -> bool {
-    let .Some(hits) = blockers(mut b,idx,s) else { return false }
+    let .Some(hits) = query_blockers(mut b,idx,s,false,0,!around.any_width) else { return false }
     for hit in hits {
         let e = idx.entries[hit.0]
-        if (e.net > 0 && e.net == s.trace.net) || around.gone.contains(e.item) { continue }
+        if (e.net > 0 && e.net == s.trace.net) || around.gone.contains(e.item) || (around.any_width && of_net(b,e,s.trace.net)) { continue }
         // PNS subtracts the board DRC epsilon from positive clearances.
         if hit.1 > 500 {
             let n = b.geo.pts.len()
             let i = b.geo.seg(plane(s.a),plane(s.b),(s.trace.width+1)/2)
-            let gap = pcbnew.geom.prim_gap(b.geo,b.geo.prims[i],b.geo.prims[e.prim],hit.1)
+            let gap = pcbnew.geom.prim_gap(b.geo,b.geo.prims[i],body(b,e),hit.1)
             let _ = try b.geo.prims.pop()
             b.geo.pts.truncate(n)
             if gap.d >= (hit.1-500).to_f64() { continue }
@@ -684,9 +725,16 @@ pub fn optimize_selection(b: pcbnew.board.Board,ids: Vec<str>,strict: bool,proje
 }
 
 /// Use only the LineChanges produced against this board and sequence.
+priv fn bend_delta(mut e: pcbnew.coedit.ItemDelta,t: Trace,mid: Point) {
+    let r = bounds(mid,mid,radius(t))
+    e.kind = "arc"
+    e.bbox = e.bbox.union(pcbnew.coedit.BBoxNm.from_rect(r.left,r.top,r.right,r.bottom))
+}
+
 pub fn selection_delta(b: pcbnew.board.Board,changes: LineChanges,actor: str,seq: u64,
                        ids: Vec<str>,reg: pcbnew.coedit.LeaseRegistry) -> Option<pcbnew.coedit.OperationDelta> {
-    if changes.changed.is_empty() || changes.removed.len() != changes.original.len() { return .None }
+    let (n,m) = (changes.changed.len(),changes.arcs.len())
+    if (n == 0 && m == 0 && changes.removed.is_empty()) || ids.len() != n+m || changes.removed.len() != changes.original.len() { return .None }
     // A standalone delta has no group edits to transfer membership.
     for id in changes.removed {
         if b.group_of.contains(id) || b.protected_members.contains(id) { return .None }
@@ -697,11 +745,31 @@ pub fn selection_delta(b: pcbnew.board.Board,changes: LineChanges,actor: str,seq
         layers.push(Layer { mask:pcbnew.board.bit(layer),name:pcbnew.board.layer_name(layer) })
     }
     let names: Vec<Names> = []
-    for i in 1..b.nets.len() { names.push(Names { net:i.to_i64(),name:b.nets[i].name.clone() }) }
-    let .Some(raw) = additions(changes.changed,ids,names,layers,0) else { return .None }
+    // A shove can push tracks without a net.
+    for i in 0..b.nets.len() { names.push(Names { net:i.to_i64(),name:b.nets[i].name.clone() }) }
+    let first: Vec<str> = []
+    for i in 0..n { first.push(ids[i].clone()) }
+    let raw: Vec<RawEdit> = []
+    if n > 0 { raw = additions(changes.changed,first,names,layers,0) ?? return .None }
     let d = pcbnew.coedit.OperationDelta.new(actor,seq,"Optimize tracks")
-    for i in 0..changes.removed.len() { d.push_item(item_delta(changes.original[i],changes.removed[i],"")) }
+    let curved: Map<str,Point> = Map.new()
+    for it in b.items { if it.kind == .Arc { curved.insert(it.uuid.clone(),spot(it.mid.x,it.mid.y)) } }
+    for i in 0..changes.removed.len() {
+        let e = item_delta(changes.original[i],changes.removed[i],"")
+        if curved.lookup(changes.removed[i]) is .Some(mid) { bend_delta(mut e,changes.original[i].trace,mid) }
+        d.push_item(e)
+    }
     for i in 0..raw.len() { d.push_item(item_delta(changes.changed[i],raw[i].id,raw[i].sexpr)) }
+    for i in 0..m {
+        let c = changes.arcs[i]
+        let id = ids[n+i].clone()
+        // The text of a track of the same ends, with a middle.
+        let .Some(like) = additions([Segment { a:c.a,b:c.b,trace:c.trace }],[id.clone()],names,layers,0) else { return .None }
+        let text = like[0].sexpr.replace("(segment (start ${coord(c.a)})","(arc (start ${coord(c.a)}) (mid ${coord(c.mid)})")
+        let e = item_delta(Segment { a:c.a,b:c.b,trace:c.trace },id,text)
+        bend_delta(mut e,c.trace,c.mid)
+        d.push_item(e)
+    }
     if d.deltas.len() != d.touched_uuids.len() || !pcbnew.coedit.check_delta_conflicts(d,reg).is_empty() { return .None }
     .Some(move d)
 }

@@ -41,7 +41,8 @@ fn BoardPlot.dash_round_box(b: BoardPlot, i: u64, part: u64, style: str, steps: 
         for k in 0..pts.len() { dash_line(steps, pts[k], pts[(k + 1) % pts.len()], mut out) }
         return
     }
-    for e in sides_of(b.placed(part, b.d.spot(i, "start")), b.placed(part, b.d.spot(i, "end")), b.d.length(i, "radius")) {
+    let s = if part == 18446744073709551615 { 1.0 } else { b.parts[part].scale }
+    for e in sides_of(b.placed(part, b.d.spot(i, "start")), b.placed(part, b.d.spot(i, "end")), scaled(b.d.length(i, "radius"), s)) {
         if !e.curve {
             dash_line(steps, e.a, e.b, mut out)
             continue

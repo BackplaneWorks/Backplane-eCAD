@@ -53,7 +53,21 @@ enum Job { Unknown, Copper, Unassigned, Mask, Paste, Silk, Assembly, Notes, Dril
 
 struct PadsLayer { number: i64, name: str, job: Job, copper: bool, thick: f64 = 0.0, foil: f64 = 0.0, constant: f64 = 0.0 }
 
-struct PadsPair { name: str, plus: str = "", minus: str = "", gap: f64 = 0.0 }
+struct PadsPair { name: str, plus: str = "", minus: str = "", gap: f64 = 0.0, width: f64 = 0.0 }
+
+struct PadsNetClass {
+    name: str, clearance: f64 = 0.0, track_width: f64 = 0.0, via_size: f64 = 0.0, via_drill: f64 = 0.0
+    diff_pair_gap: f64 = 0.0, diff_pair_width: f64 = 0.0, nets: Vec<str> = []
+}
+
+struct PadsRules {
+    min_clearance: Option<f64> = .None, default_clearance: Option<f64> = .None
+    min_track_width: Option<f64> = .None, default_track_width: Option<f64> = .None
+    min_via_size: Option<f64> = .None, default_via_size: Option<f64> = .None
+    min_via_drill: Option<f64> = .None, default_via_drill: Option<f64> = .None
+    hole_to_hole: Option<f64> = .None, silk_clearance: Option<f64> = .None
+    mask_clearance: Option<f64> = .None, copper_edge_clearance: Option<f64> = .None
+}
 
 struct PadsKind { decal: str, words: Map<str, str> }
 
@@ -61,6 +75,7 @@ struct PadsKind { decal: str, words: Map<str, str> }
 struct Pads {
     lines: Lines, unit: f64 = 25400.0, basic: bool = false, easy: bool = false, font_lines: bool = true, layers: i64 = 2, x0: f64 = 0.0, y0: f64 = 0.0
     spoke: f64 = 30.0, relief: f64 = 5.0, mask: Option<f64> = .None, signal_via: str = ""
+    rules: PadsRules = PadsRules {}, net_classes: Vec<PadsNetClass> = []
     parts: Vec<PadsPart>, decals: Map<str, PadsDecal>, kinds: Map<str, PadsKind>, words: Map<str, Map<str, str>>
     nets: Vec<(str, Vec<(str, str)>)>, routes: Vec<PadsRoute>, vias: Map<str, PadsViaKind>, pours: Vec<PadsPour>, texts: Vec<PadsText>, edges: Vec<PadsShape>, copper: Vec<PadsShape>
     drawings: Vec<PadsShape>, dimensions: Vec<PadsDimension>, keepouts: Vec<PadsKeepout>, points: Vec<PadsTestPoint>, tiers: Map<i64, PadsLayer>, pairs: Vec<PadsPair>

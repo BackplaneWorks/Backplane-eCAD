@@ -333,6 +333,23 @@ test "outline reports distinguish absent edges from tiny graphics" {
     assert issues[0].detail == "(segment has null or very small length: 500 nm)"
 }
 
+test "a missing outline is marked in the middle of drill maps, charts and grids too" {
+    let head = "(kicad_pcb (version 20261031) (layers (0 F.Cu signal) (2 B.Cu signal) (25 Edge.Cuts user) (17 Dwgs.User user))"
+    let via = "(via (at 50 50) (size 0.8) (drill 0.4) (layers F.Cu B.Cu))"
+    let map = "(drill_map (layer Dwgs.User) (offset 0 0) (size 1.5) (span all))"
+    // The marks reach 4.8 mm from the hole, and the origin counts.
+    assert missing_edge_position(pcbnew.board.parse("$head $via $map)")?) == pcbnew.geom.pt(27400000, 27400000)
+    assert missing_edge_position(pcbnew.board.parse("$head $map)")?) == pcbnew.geom.pt(0, 0)
+    // A part without fields has an empty reference, which reaches 0.2786 mm above and below it; the via alone ends at 90.4.
+    let part = "(footprint \"L:N\" (layer \"F.Cu\") (at 50 50) (pad \"1\" smd rect (at 0 0) (size 0.1 0.1) (layers \"F.Cu\")))"
+    let far = "(via (at 90 90) (size 0.8) (drill 0.4) (layers \"F.Cu\" \"B.Cu\"))"
+    let mark = missing_edge_position(pcbnew.board.parse("(kicad_pcb (version 20261031) (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal) (5 \"F.SilkS\" user) (25 \"Edge.Cuts\" user)) $part $far)")?)
+    assert mark.x == 70075000 && mark.y == 70060697
+    assert missing_edge_position(pcbnew.board.parse("$head (grid_item xy (at 70 30) (extent 5 4) (spacing 1 1) (angle 30)))")?) == pcbnew.geom.pt(70000000, 30000000)
+    let chart = "(drill_chart (layer Dwgs.User) (border (external yes) (header yes) (stroke (width 0.1) (type default))) (cells (table_cell \"x\" (start 10 20) (end 30 26) (layer Dwgs.User))))"
+    assert missing_edge_position(pcbnew.board.parse("$head $chart)")?) == pcbnew.geom.pt(20000000, 23000000)
+}
+
 test "outline reports include the gap between unjoined segments" {
     let b = pcbnew.board.parse(r#"(kicad_pcb (version 20250926)
         (layers (0 F.Cu signal) (2 B.Cu signal) (25 Edge.Cuts user))

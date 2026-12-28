@@ -234,24 +234,29 @@ priv fn other_bus(s: [u8], v9: bool) -> bool fails { kicad_cli.upgrade.NoUpgrade
 priv fn bus_tally(s: str, mut n: Map<str, u64>, v9: bool) fails { kicad_cli.upgrade.NoUpgrade } {
     let text = bytes_of(s)
     let padded = padded_bus(text)
-    // Only numbers in brackets can make a difference, so a variable matters when its value may have some.
-    if s.contains("$${") || s.contains("@{") {
-        if s.contains("[") || s.contains("]") || s.contains(":") { fail refuse("a bus named by a variable") }
-        add(mut n, BY_NAME)
-    }
     if padded { add(mut n, PADDED) }
+    // Those with variables are counted with what they stand for, by `bus_names`.
+    if s.contains("$${") || s.contains("@{") { add(mut n, BY_NAME); return }
     if padded || other_bus(text, v9)? { add(mut n, OTHER) }
 }
 
-/// Whether a field or the title of a sheet has a bracket, which a variable could bring into a label.
-priv fn bracket_values(t: kicad_sexpr.Tree) -> bool {
+/// Counts the labels of the sheet file `path` whose variables stand for a bus, or that are one themselves.
+priv fn bus_names(t: kicad_sexpr.Tree, path: str, design: eeschema.erc.OlderTexts, v9: bool) -> u64 fails { kicad_cli.upgrade.NoUpgrade } {
+    let count: u64 = 0
     for x in t.parts() {
-        if x is .Atom(_) || is(x, "lib_symbols") || is(x, "data") { continue }
-        if is(x, "property") { if x.arg(1).contains("[") { return true }; continue }
-        if is(x, "title_block") { if x.pretty().contains("[") { return true }; continue }
-        if bracket_values(x) { return true }
+        if x is .Atom(_) { continue }
+        let rows: Vec<(str, kicad_sexpr.Tree)> = []
+        if has(["label", "global_label", "hierarchical_label"], x.head()) { rows.push(("", x.clone())) }
+        if x.is("sheet") { for y in x.parts() { if y.is("pin") { rows.push((x.value("uuid", 0), y.clone())) } } }
+        for r in rows {
+            let text = r.1.arg(0)
+            if !text.contains(r"${") && !text.contains("@{") { continue }
+            let odd = other_bus(bytes_of(text), v9)?
+            for name in design.names(path, r.0, r.1.value("uuid", 0), text) { if padded_bus(bytes_of(name)) || other_bus(bytes_of(name), v9)? { odd = true } }
+            if odd { count += 1 }
+        }
     }
-    false
+    count
 }
 
 priv fn reads_alike(s: str, v9: bool) -> bool { !padded_bus(bytes_of(s)) && !(other_bus(bytes_of(s), v9) catch { _ => true }) }

@@ -1,0 +1,145 @@
+namespace kicad_import
+
+// Buses of OrCAD designs that go into blocks: KiCad gives them a name of their own within the block's sheet.
+
+/// `NAME[3..0]`: its name, first and last line.
+struct OraBus { name: str, first: i64, last: i64 }
+
+fn ora_signed(s: str) -> Option<i64> {
+    let minus = s.starts_with("-")
+    let own = if minus { s[1..s.len()].clone() } else { s.clone() }
+    if own.is_empty() { return .None }
+    for i in 0..own.len() { if !digit(own.byte(i)) { return .None } }
+    let n = std.text.parse_u64(own) catch { _ => return .None }
+    if n > 0x7fffffff { .None } else { .Some(if minus { -n.to_i64() } else { n.to_i64() }) }
+}
+
+fn OraBus.of(s: str) -> Option<OraBus> {
+    if !s.ends_with("]") { return .None }
+    let open: Option<u64> = .None
+    for i in 0..s.len() { if open.is_none() && s.byte(i) == '[' { open = .Some(i) } }
+    let .Some(at) = open else { return .None }
+    let within = s[at + 1..s.len() - 1].clone()
+    let bits = within.split("..")
+    if bits.len() < 2 { bits = within.split(":") }
+    if bits.len() != 2 { return .None }
+    let first = ora_signed(bits[0]) ?? return .None
+    let last = ora_signed(bits[1]) ?? return .None
+    .Some(OraBus { name: s[0..at].clone(), first, last })
+}
+
+fn OraBus.size(b: OraBus) -> i64 { ora_abs(b.last - b.first) + 1 }
+fn OraBus.line(b: OraBus, k: i64) -> i64 { if b.last >= b.first { b.first + k } else { b.first - k } }
+fn OraBus.place(b: OraBus, n: i64) -> Option<i64> { let k = if b.last >= b.first { n - b.first } else { b.first - n }; if k < 0 || k >= b.size() { .None } else { .Some(k) } }
+
+/// The buses of a sheet that have another name of the same width.
+fn ora_bus_pairs(l: [(str, str)]) -> Vec<(OraBus, OraBus)> {
+    let out: Vec<(OraBus, OraBus)> = []
+    for b in l {
+        let from = OraBus.of(b.0) ?? continue
+        let to = OraBus.of(b.1) ?? continue
+        if from.size() == to.size() { out.push((move from, move to)) }
+    }
+    out
+}
+
+/// What a line of a renamed bus is called.
+fn ora_bus_line(name: str, l: [(str, str)]) -> str {
+    for b in ora_bus_pairs(l) {
+        if !name.starts_with(b.0.name) { continue }
+        let n = ora_signed(name[b.0.name.len()..name.len()]) ?? continue
+        if b.0.place(n) is .Some(k) { return "${b.1.name}${b.1.line(k)}" }
+    }
+    name.clone()
+}
+
+/// What a part of a renamed bus is called.
+fn ora_bus_range(name: str, l: [(str, str)]) -> str {
+    let own = OraBus.of(name) ?? return name.clone()
+    for b in ora_bus_pairs(l) {
+        if b.0.name != own.name { continue }
+        let i = b.0.place(own.first) ?? continue
+        let k = b.0.place(own.last) ?? continue
+        return "${b.1.name}[${b.1.line(i)}..${b.1.line(k)}]"
+    }
+    name.clone()
+}
+
+/// The name a bus gets that ends at a block's pin without a wire.
+fn ora_scoped_bus(name: str, target: u64) -> str {
+    for i in 0..name.len() { if name.byte(i) == '[' { return if name[i..name.len()].contains("..") { "${name[0..i]}_ORCAD_$target${name[i..name.len()]}" } else { name.clone() } } }
+    name.clone()
+}
+
+/// The bus at a block's pin, one that ends there before one that passes; 0 for none.
+fn OraPage.bus_at(page: OraPage, q: OraBlockPin) -> u64 {
+    let (ends, passes): (u64, u64) = (0, 0)
+    for w in page.wires {
+        if !w.is_bus || !w.covers(q.x, q.y) { continue }
+        if w.ends_at(q.x, q.y) { if ends == 0 || w.id < ends { ends = w.id } } else if passes == 0 || w.id < passes { passes = w.id }
+    }
+    if ends != 0 { ends } else { passes }
+}
+
+/// The runs of letters and digits in a name.
+fn ora_name_runs(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let own = ""
+    for i in 0..s.len() + 1 {
+        let c: u8 = if i < s.len() { s.byte(i) } else { '_' }
+        if digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') { own.push(s[i..i + 1]) }
+        else if !own.is_empty() { out.push(own.clone()); own = "" }
+    }
+    out
+}
+
+/// KiCad's connectedBusName: the bus at a block's pin when that is another one of the same width.
+fn OraNames.bus_name_at(n: OraNames, page: OraPage, q: OraBlockPin, own: str) -> str {
+    let from = OraBus.of(own) ?? return own.clone()
+    let todo: Vec<u64> = []
+    for i in 0..page.wires.len() { if page.wires[i].is_bus && page.wires[i].covers(q.x, q.y) { todo.push(i) } }
+    let at: u64 = 0
+    while at < todo.len() {
+        let a = page.wires[todo[at]]
+        for i in 0..page.wires.len() {
+            let b = page.wires[i]
+            if b.is_bus && !todo.contains(i) && (a.covers(b.x1, b.y1) || a.covers(b.x2, b.y2) || b.covers(a.x1, a.y1) || b.covers(a.x2, a.y2)) { todo.push(i) }
+        }
+        at += 1
+    }
+    let names: Vec<str> = []
+    let nets: Set<u64> = Set.new()
+    for i in todo {
+        let w = page.wires[i]
+        nets.insert(w.id)
+        for a in w.aliases { ora_put(mut names, a.name) }
+        ora_put_all(mut names, page.names_at(w.id))
+    }
+    for list in [page.ports.clone(), page.offpage.clone()] { for c in list { if todo.is_empty() || todo.any({ i => page.wires[i].covers(c.x, c.y) }) { ora_put(mut names, c.name); ora_put(mut names, c.logical_name) } } }
+    if names.contains(own) { return own.clone() }
+    for g in page.net_groups {
+        if !nets.contains(g.id) || g.members.len().to_i64() != from.size() { continue }
+        let there: Set<str> = Set.new()
+        for m in g.members { for s in page.names_at(m) { there.insert(s.clone()) } }
+        let all = true
+        for k in 0..from.size() { if !there.contains("${from.name}${from.line(k)}") { all = false; break } }
+        if all { return own.clone() }
+    }
+    let fits: Vec<str> = []
+    for s in names { if OraBus.of(s) is .Some(b) { if b.size() == from.size() { ora_put(mut fits, ora_bus_name(s)) } } }
+    let runs = ora_name_runs(from.name)
+    let mine: Vec<str> = []
+    for r in runs { if r.len() > 1 { ora_put(mut mine, r) } }
+    for s in fits {
+        let to = OraBus.of(s) ?? continue
+        let theirs = ora_name_runs(to.name)
+        let long: Vec<str> = []
+        for r in theirs { if r.len() > 1 { ora_put(mut long, r) } }
+        let both: Vec<str> = []
+        for r in mine { if long.contains(r) { both.push(r.clone()) } }
+        // Alike only in the word that both begin with.
+        let lead = both.len() == 1 && mine.len() > 1 && long.len() > 1 && !runs.is_empty() && !theirs.is_empty() && both[0] == runs[0] && both[0] == theirs[0]
+        if !both.is_empty() && !lead { return own.clone() }
+    }
+    if fits.len() == 1 { fits[0].clone() } else { own.clone() }
+}

@@ -4,7 +4,7 @@
 Converts real Altium QA .PcbDoc OLE2 compound files to SolidWorks PCB GUID
 directory layout and compares native Blood import against live KiCad.
 """
-import os, shutil, struct, subprocess, sys
+import os, shutil, struct, subprocess, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
@@ -14,7 +14,7 @@ QA_CANDIDATES = [
     os.path.join(os.path.dirname(os.path.dirname(REPO)), '.ref', 'Backplane_KiCad', 'qa', 'data', 'pcbnew', 'plugins', 'altium'),
 ]
 QA = next((p for p in QA_CANDIDATES if os.path.isdir(p)), QA_CANDIDATES[1])
-T = f"{os.environ.get('BP_TMP', '/data/bp-tmp')}/sw-pcb-{os.getpid()}/"
+T = f"{os.environ.get('BP_TMP', tempfile.gettempdir())}/sw-pcb-{os.getpid()}/"
 os.makedirs(T, exist_ok=True)
 
 RENAME = {

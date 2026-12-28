@@ -24,12 +24,10 @@ pub fn pour_letters(mut b: pcbnew.board.Board, text: str, places: FontPlaces) ne
             vjust: if st.v == .Top { LOW } else if st.v == .Bottom { HIGH } else { MID }, mirror: st.mirrored, spacing: st.spacing
         }
         let parts = (try font.uses[face - 1].font.pieces(q.text, l)).ok() ?? []
-        // A bar is drawn with a pen, which these letters have no place for.
-        if parts.any({ g => g.bar }) { continue }
         let rings: Vec<Vec<pcbnew.geom.P>> = []
         for g in parts {
             let ring: Vec<pcbnew.geom.P> = []
-            for p in g.pts { ring.push(pcbnew.geom.pt(p.x, p.y)) }
+            for p in g.ring(b.texts[b.items[i].sub].thick, b.setup.max_error) { ring.push(pcbnew.geom.pt(p.x, p.y)) }
             if ring.len() > 2 { rings.push(move ring) }
         }
         let _ = pcbnew.board.install_pour_letters(mut b, i, rings)

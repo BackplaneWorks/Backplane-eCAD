@@ -24,12 +24,12 @@ test "structure.proto persists board_structure, viewer state, and construction l
         assert rep.code == OK && uint(rep.body.view_of(), 2) == 1
     }
 
-    // Validate invalid JSON -> valid=false with error
+    // Validate invalid JSON -> BAD (matching KiCad 17.4 AS_BAD_REQUEST)
     let bad = std.bytes.Bytes.new()
     put_text(mut bad, 2, "{bad json")
     let rbad = dispatch_backplane_meta(s, meta_call("kiapi.backplane.ValidateBoardStructure", "human"), bad.view_of())
     if rbad is .Some(rep) {
-        assert rep.code == OK && uint(rep.body.view_of(), 2) == 0 && !text(rep.body.view_of(), 3).is_empty()
+        assert rep.code == BAD && !rep.words.is_empty()
     }
 
     // SetBoardStructure persists to .backplane.json
@@ -59,10 +59,11 @@ test "rigid_flex.proto zones, bend lines, fold preview, and bend-radius DRC" {
     let bpath = "/meta-rf.kicad_pcb"
     let s = meta_test_server(bpath)
 
-    // Create flex stackup zone (thickness 0.25mm -> min bend radius 1.5mm)
+    // Create flex stackup zone (1 copper foil, thickness 0.25mm -> min bend radius 1.5mm)
     let zm = std.bytes.Bytes.new()
     put_text(mut zm, 1, "flex1")
     put_text(mut zm, 3, "flex")
+    put_uint(mut zm, 5, 2)
     put_double(mut zm, 6, 0.25)
     let cz = std.bytes.Bytes.new()
     put_message(mut cz, 2, zm)

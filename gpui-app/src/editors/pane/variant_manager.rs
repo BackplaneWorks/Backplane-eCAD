@@ -138,15 +138,14 @@ impl Editor {
         if next.is_empty() && old.is_empty() {
             return Err("Enter a variant name".into());
         }
-        if next.eq_ignore_ascii_case("< Default >")
-            || next.eq_ignore_ascii_case("Base design")
+        if (!next.is_empty() && crate::engine::is_default_variant_name(next))
             || next.chars().any(char::is_control)
         {
             return Err("Choose a different variant name".into());
         }
         if names
             .iter()
-            .any(|n| n != old && n.to_lowercase() == next.to_lowercase())
+            .any(|n| n != old && crate::engine::same_variant_name(n, next))
         {
             return Err("A variant with that name already exists".into());
         }
@@ -232,6 +231,8 @@ impl KicadBloodPane {
                     .to_string_lossy()
                     .into_owned();
                 let original = table.views.original.clone();
+                // No agent changes a sheet between this reading and the writing below.
+                let _turn = crate::engine::person_turn();
                 let sheets = self.sheets_now()?;
                 let bytes = self
                     .fields

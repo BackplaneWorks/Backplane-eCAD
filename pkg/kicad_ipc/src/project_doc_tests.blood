@@ -223,6 +223,15 @@ test "project_doc Variants lifecycle (all 8 RPCs)" {
 
         let .Some(rgcv3) = dispatch_project_doc(mut s, pdoc_call("kiapi.common.commands.GetCurrentVariant"), gcv.view_of()) else { assert false; return }
         assert rgcv3.code == OK && text(rgcv3.body.view_of(), 1).is_empty()
+
+        // Names are the same in any case of any alphabet; "Default" is one, and "< Default >" is KiCad's for none.
+        for (name, taken) in [("Default", true), ("default", false), ("Été", true), ("éTÉ", false), ("Σας", true), ("ΣΑΣ", true), ("Straße", true), ("STRASSE", true), ("STRAẞE", false), ("< Default >", false), ("< default >", false)] {
+            let add = std.bytes.Bytes.new()
+            put_message(mut add, 1, dspec.clone())
+            put_text(mut add, 2, name)
+            let .Some(r) = dispatch_project_doc(mut s, pdoc_call("kiapi.common.commands.AddVariant"), add.view_of()) else { assert false; return }
+            assert (r.code == OK) == taken
+        }
     }
 }
 

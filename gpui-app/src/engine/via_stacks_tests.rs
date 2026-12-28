@@ -140,7 +140,7 @@ fn a_stack_out_of_micro_vias_and_one_in_a_route() {
 
     let before = doc.text().unwrap();
     let span = Stack { ends: ["F.Cu".into(), "In3.Cu".into()], size: 0.3, drill: 0.1, ..Stack::default() }.span();
-    let leg = |layer: &str, points: &[XY]| Leg { layer: layer.into(), points: points.to_vec() };
+    let leg = |layer: &str, points: &[XY]| Leg { layer: layer.into(), points: points.to_vec(), arcs: vec![], width: None };
     let legs = vec![leg("F.Cu", &[[10., 10.], [14., 10.]]), leg("In3.Cu", &[[14., 10.], [18., 10.]])];
     doc.apply(&Edit::Route { legs, vias: vec![[14., 10.]], spans: vec![Some(span)], width: 0.2, via_size: 0.6, via_drill: 0.3, keep_loops: false, shove: false }).unwrap();
     let n = generated(&mut doc);
@@ -339,4 +339,40 @@ fn a_group_with_a_tuning_pattern_is_cut_out_of_another() {
         doc.undo().unwrap();
         assert!(doc.text().unwrap() == blank);
     }
+}
+
+#[test]
+fn staggered_microvia_tracks_honor_custom_dru_rules() {
+    let pro = r#"{"board":{"design_settings":{"rules":{"min_track_width":0.15}}}}"#;
+    let dru = r#"
+(version 1)
+# (rule "disabled" (constraint track_width (opt 0.99mm)))
+(rule "In1 wide" (layer "In1.Cu") (condition "A.NetClass == 'Power'") (constraint track_width (opt 0.40mm)))
+(rule "BGA neckdown" (priority 10) (condition "A.insideArea('BGA')") (constraint track_width (min 0.12mm) (opt 0.12mm)))
+"#;
+    let bga = bulk::DruArea {
+        name: "BGA".into(),
+        layers: vec!["*.Cu".into()],
+        rings: vec![vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]]],
+    };
+    // Outside BGA on In1.Cu: Power rule sets 0.40 mm.
+    let w_in1 = resolve_staggered_track_width(
+        "GND", "In1.Cu", &[[20.0, 20.0], [20.5, 20.0]], false, "Power", Some(0.25), pro, dru, &[bga.clone()],
+    );
+    assert_eq!(w_in1, 0.40);
+    // Outside BGA on In2.Cu: no matching rule -> netclass 0.25 mm.
+    let w_in2 = resolve_staggered_track_width(
+        "GND", "In2.Cu", &[[20.5, 20.0], [20.5, 20.5]], false, "Power", Some(0.25), pro, dru, &[bga.clone()],
+    );
+    assert_eq!(w_in2, 0.25);
+    // Inside BGA on In1.Cu: priority-10 neckdown overrides both Power rule and board min (0.15 -> 0.12 mm).
+    let w_bga = resolve_staggered_track_width(
+        "GND", "In1.Cu", &[[4.0, 4.0], [4.5, 4.0]], false, "Power", Some(0.25), pro, dru, &[bga],
+    );
+    assert_eq!(w_bga, 0.12);
+    // Class 0.10 mm below board min 0.15 mm without DRU pins to 0.15 mm.
+    let w_min = resolve_staggered_track_width(
+        "SIG", "In2.Cu", &[[20.0, 20.0], [20.5, 20.0]], false, "Default", Some(0.10), pro, "", &[],
+    );
+    assert_eq!(w_min, 0.15);
 }

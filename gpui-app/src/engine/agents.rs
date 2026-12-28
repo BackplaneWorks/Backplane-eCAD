@@ -106,9 +106,25 @@ struct Entry {
     stamp: Option<Stamp>,
     compare: bool,
     state: State,
+    /// While waiting: the engine has said that no agent changed this sheet before it was opened here. Whatever
+    /// an agent does from then on attaches the document first.
+    clear: bool,
+    /// It took over what agents had changed before it was opened here, so its first revision is not the file.
+    handed: bool,
     claims: Vec<Claim>,
     merges: Vec<MergeNotice>,
     pending_review: Option<Value>,
+}
+
+struct OpenCommit {
+    id: String,
+    doc_type: u64,
+    filename: String,
+    project_path: String,
+    /// Attached document handles that owned this commit at `BeginCommit` time.
+    /// Used on confirmed `kb_ipc_detach` so detaching an unrelated sibling or child
+    /// never clears a still-attached root's commit.
+    docs: Vec<u64>,
 }
 
 struct Desk {
@@ -117,8 +133,578 @@ struct Desk {
     person: String,
     docs: Vec<Entry>,
     closed: Vec<u64>,
+    open_commits: Vec<OpenCommit>,
 }
-static DESK: Mutex<Desk> = Mutex::new(Desk { server: 0, person: String::new(), docs: Vec::new(), closed: Vec::new() });
+static DESK: Mutex<Desk> = Mutex::new(Desk {
+    server: 0,
+    person: String::new(),
+    docs: Vec::new(),
+    closed: Vec::new(),
+    open_commits: Vec::new(),
+});
+
+/// One attached document reported by the engine's `ListDocuments`.
+#[derive(Clone, Debug)]
+pub(crate) struct EngineDoc {
+    pub path: PathBuf,
+    pub kind: String,
+    pub seq: u64,
+    pub modified: bool,
+    pub open_commits: u64,
+    /// Length and time of the file as the engine read or wrote it. Older ones do not tell.
+    pub file: Option<(u64, i64)>,
+}
+
+/// Snapshot of engine documents under the caller's turn.
+/// `has_open_commits` is `false` ONLY when `server == 0` or a successful `ListDocuments` reply
+/// came from an older `libkicad_blood` omitting `open_commits` — `docs` is still preserved for
+/// `modified` checks even on older libraries.
+#[derive(Clone, Debug)]
+pub(crate) struct EngineDocs {
+    docs: Vec<EngineDoc>,
+    has_open_commits: bool,
+}
+
+impl EngineDocs {
+    pub(crate) fn has_any_open_commit(&self) -> bool {
+        if self.has_open_commits {
+            self.docs.iter().any(|d| d.open_commits > 0)
+        } else {
+            !lock(&DESK).open_commits.is_empty()
+        }
+    }
+    pub(crate) fn has_open_commit(&self, path: &Path) -> bool {
+        if self.has_open_commits {
+            let canon = canonical_path(path).unwrap_or_else(|_| path.to_path_buf());
+            self.docs.iter().any(|d| {
+                d.open_commits > 0
+                    && canonical_path(&d.path).unwrap_or_else(|_| d.path.clone()) == canon
+            })
+        } else {
+            lock(&DESK)
+                .open_commits
+                .iter()
+                .any(|c| commit_matches_path(c, path))
+        }
+    }
+    /// Whether the engine has this file open, under whatever name.
+    pub(crate) fn has(&self, path: &Path) -> bool {
+        let real = canonical_path(path).ok();
+        self.docs.iter().any(|d| exact_doc_key(&d.path) == exact_doc_key(path) || real.is_some() && canonical_path(&d.path).ok() == real)
+    }
+    pub(crate) fn modified_docs(&self) -> &[EngineDoc] {
+        &self.docs
+    }
+}
+
+/// Take ONE `ListDocuments` snapshot under the caller's turn.
+/// Returns `Err` if `prepare(a, true)` cannot flush pending detaches or `dispatch` is busy
+/// (e.g. a `Run*` preview holds the server) — never silently falling back to the Rust tracker.
+pub(crate) fn snapshot_engine_docs() -> Result<EngineDocs, String> {
+    let server = lock(&DESK).server;
+    if server == 0 {
+        return Ok(EngineDocs { docs: Vec::new(), has_open_commits: false });
+    }
+    let a = library()?;
+    if !prepare(a, true)? {
+        return Err("engine is busy".into());
+    }
+    let reply = match dispatch(
+        a,
+        server,
+        &call("", "kiapi.backplane.v2.ListDocuments", &[]),
+        Duration::ZERO,
+    )? {
+        Some(Answer::Reply(bytes)) => bytes,
+        _ => return Err("engine is busy".into()),
+    };
+    let Some(json_bytes) = part(&reply, 3)
+        .and_then(|any| part(any, 2))
+        .and_then(|body| part(body, 1))
+    else {
+        return Err("engine returned malformed ListDocuments".into());
+    };
+    let val: Value = serde_json::from_slice(json_bytes).map_err(|e| e.to_string())?;
+    parse_engine_docs(&val)
+}
+
+fn parse_engine_docs(val: &Value) -> Result<EngineDocs, String> {
+    let Some(raw_docs) = val["documents"].as_array() else {
+        return Err("engine returned malformed ListDocuments".into());
+    };
+    let some_commits = raw_docs.iter().any(|d| d.get("open_commits").is_some());
+    let all_commits = raw_docs.iter().all(|d| d.get("open_commits").is_some());
+    if some_commits && !all_commits {
+        return Err("engine returned ListDocuments with mixed open_commits presence".into());
+    }
+    let has_open_commits = raw_docs.is_empty() || all_commits;
+    let docs = raw_docs
+        .iter()
+        .map(|d| {
+            let path = d
+                .get("doc_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "engine returned ListDocuments row without doc_id".to_owned())?;
+            let kind = d
+                .get("kind")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "engine returned ListDocuments row without kind".to_owned())?;
+            let modified = d
+                .get("modified")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| "engine returned ListDocuments row without modified".to_owned())?;
+            let open_commits = match d.get("open_commits") {
+                None => 0,
+                Some(v) => v
+                    .as_u64()
+                    .ok_or_else(|| "engine returned ListDocuments row with invalid open_commits".to_owned())?,
+            };
+            let file = match (d.get("file_len"), d.get("file_ns")) {
+                (None, None) => None,
+                (Some(l), Some(n)) => Some((
+                    l.as_u64()
+                        .ok_or_else(|| "engine returned ListDocuments row with invalid file_len".to_owned())?,
+                    n.as_i64()
+                        .ok_or_else(|| "engine returned ListDocuments row with invalid file_ns".to_owned())?,
+                )),
+                _ => {
+                    return Err("engine returned ListDocuments row with partial file stamp".into());
+                }
+            };
+            Ok(EngineDoc {
+                path: PathBuf::from(path),
+                kind: kind.to_owned(),
+                seq: d.get("seq").and_then(Value::as_u64).unwrap_or(0),
+                modified,
+                open_commits,
+                file,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(EngineDocs { docs, has_open_commits })
+}
+
+fn schematic_root_spec(root: &Path) -> Option<Vec<u8>> {
+    let canon = canonical_path(root).unwrap_or_else(|_| root.to_path_buf());
+    let s = canon.to_str()?;
+    // `type = DOCTYPE_SCHEMATIC (1)`, absolute root `doc_id` in field 4, no `sheet_path` (field 3)
+    // so Blood resolves that exact root and walks its true hierarchy (`sch_sheets.blood:385-419`).
+    Some([vec![8, 1], field(4, s.as_bytes())].concat())
+}
+
+/// True if `root` or any lazy-opened descendant in its hierarchy is modified in the engine.
+/// Usable under the caller's turn from `Close`, window close, tab close, or `unsaved_here`.
+pub(crate) fn schematic_root_modified(root: &Path) -> Result<bool, String> {
+    let server = lock(&DESK).server;
+    if server == 0 {
+        return Ok(false);
+    }
+    let Some(spec) = schematic_root_spec(root) else {
+        return Ok(false);
+    };
+    let a = library()?;
+    let req = call("", "kiapi.common.commands.GetDocumentModifiedState", &field(1, &spec));
+    match dispatch(a, server, &req, Duration::ZERO)? {
+        Some(Answer::Reply(bytes)) if part(&bytes, 2).is_some_and(|s| number(s, 1) == 1) => {
+            let state = part(&bytes, 3)
+                .and_then(|any| part(any, 2))
+                .map(|body| number(body, 1))
+                .unwrap_or(0);
+            Ok(state == 2)
+        }
+        // Not attached in the engine (e.g. never served to agents): no engine-only edits.
+        Some(Answer::Reply(_)) => Ok(false),
+        _ => Err("engine is busy".into()),
+    }
+}
+
+/// Save `root` and all dirty lazy-opened descendants in its hierarchy via `SaveDocument`
+/// (`sch_sheets.blood::save_schematic_target`), checking external stamps first.
+pub(crate) fn save_schematic_root(root: &Path) -> Result<(), String> {
+    let server = lock(&DESK).server;
+    if server == 0 {
+        return Ok(());
+    }
+    let Some(spec) = schematic_root_spec(root) else {
+        return Ok(());
+    };
+    let a = library()?;
+    let req = call("", "kiapi.common.commands.SaveDocument", &field(1, &spec));
+    match dispatch(a, server, &req, Duration::ZERO)? {
+        Some(Answer::Reply(bytes)) if part(&bytes, 2).is_some_and(|s| number(s, 1) == 1) => {
+            remember_api_saves(a);
+            Ok(())
+        }
+        Some(Answer::Reply(bytes)) => {
+            let msg = part(&bytes, 2)
+                .and_then(|s| part(s, 2))
+                .and_then(|b| std::str::from_utf8(b).ok())
+                .unwrap_or("SaveDocument failed");
+            Err(msg.to_owned())
+        }
+        _ => Err("engine is busy".into()),
+    }
+}
+
+/// Explicitly discard server-owned lazy child sheets owned by `root_path` (called only when the
+/// user chooses Discard or `Close(CM_DISCARD)`). Returns `Err` if the engine is busy or the loaded
+/// `libkicad_blood` predates `kb_ipc_discard_lazy`.
+pub(crate) fn discard_lazy_children(root_path: &Path) -> Result<(), String> {
+    let server = lock(&DESK).server;
+    if server == 0 {
+        return Ok(());
+    }
+    let canon = canonical_path(root_path).unwrap_or_else(|_| root_path.to_path_buf());
+    let Some(name) = canon.to_str() else {
+        return Ok(());
+    };
+    let a = library()?;
+    let Some(code) = (unsafe { a.ipc_discard_lazy(server, name.as_ptr(), name.len()) }) else {
+        return Err("engine does not support kb_ipc_discard_lazy".into());
+    };
+    status("discard lazy children", code)?;
+    ring();
+    Ok(())
+}
+
+/// Explicitly discard one server-owned lazy sheet (`sheet_path`) on behalf of `root_path`
+/// (never touches host-attached docs, foreign roots' sheets, or shared sheets owned by another
+/// currently host-attached root). `sheet_path` is passed verbatim (exact `ListDocuments` `doc_id`,
+/// NOT canonicalized) so symlink aliases match the engine's logical `doc_id`.
+pub(crate) fn discard_lazy_sheet(root_path: &Path, sheet_path: &Path) -> Result<(), String> {
+    let server = lock(&DESK).server;
+    if server == 0 {
+        return Ok(());
+    }
+    let root_canon = if root_path.as_os_str().is_empty() {
+        PathBuf::new()
+    } else {
+        canonical_path(root_path).unwrap_or_else(|_| root_path.to_path_buf())
+    };
+    let (Some(r), Some(s)) = (root_canon.to_str(), sheet_path.to_str()) else {
+        return Ok(());
+    };
+    let a = library()?;
+    let Some(code) = (unsafe { a.ipc_discard_sheet(server, r.as_ptr(), r.len(), s.as_ptr(), s.len()) }) else {
+        return Err("engine does not support kb_ipc_discard_sheet".into());
+    };
+    status("discard lazy sheet", code)?;
+    ring();
+    Ok(())
+}
+
+/// The body of the engine's answer to a request about one document or none.
+fn asked(kind: &str, body: &[u8]) -> Result<Vec<u8>, String> {
+    let server = lock(&DESK).server;
+    match dispatch(library()?, server, &call("", kind, body), Duration::ZERO)? {
+        Some(Answer::Reply(bytes)) => message(&bytes),
+        _ => Err("engine is busy".into()),
+    }
+}
+/// Whether the engine knows `only_this_sheet`. An older one ignores it and saves the sheets below too.
+pub(crate) fn saves_one_sheet() -> Result<bool, String> {
+    Ok(texts(&asked("kiapi.backplane.GetCapabilities", &[])?, 5).iter().any(|c| c == "save-one-sheet"))
+}
+/// A schematic sheet as the engine has it, with what is unsaved.
+pub(crate) fn engine_text(path: &Path) -> Result<String, String> {
+    let name = path.to_str().ok_or("The path is not text")?;
+    let spec = [vec![8, 1], field(4, name.as_bytes())].concat();
+    let reply = asked("kiapi.common.commands.SaveDocumentToString", &field(1, &spec))?;
+    texts(&reply, 2).pop().ok_or_else(|| format!("The engine gave no text for {}", path.display()))
+}
+
+fn check_unique_schematic_basename<'a>(
+    docs: &[EngineDoc],
+    target_key: &str,
+    basename: &'a str,
+) -> Result<&'a str, String> {
+    let matches: Vec<&EngineDoc> = docs
+        .iter()
+        .filter(|d| {
+            d.kind == "sch"
+                && d.path.file_name().and_then(|s| s.to_str()) == Some(basename)
+        })
+        .collect();
+    if matches.len() == 1 {
+        let only = &matches[0].path;
+        let only_key = exact_doc_key(&canonical_path(only).unwrap_or_else(|_| only.clone()));
+        if only_key == target_key {
+            return Ok(basename);
+        }
+    }
+    Err(format!(
+        "Cannot safely query active variant for {basename}: ambiguous or unopened schematic root"
+    ))
+}
+
+fn query_current_variant(key: &str, doc_type: u8) -> Result<Option<String>, String> {
+    let full_spec = [vec![8, doc_type], field(4, key.as_bytes())].concat();
+    match asked("kiapi.common.commands.GetCurrentVariant", &field(1, &full_spec)) {
+        Ok(reply) => Ok(texts(&reply, 1).into_iter().find(|s| !s.is_empty())),
+        Err(err) if doc_type == 1 && err.contains("no handler available for request of type doc") => {
+            let basename = Path::new(key)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .ok_or_else(|| err.clone())?;
+            let snap = snapshot_engine_docs()?;
+            let safe = check_unique_schematic_basename(&snap.docs, key, basename)?;
+            let base_spec = [vec![8, 1], field(4, safe.as_bytes())].concat();
+            let reply = asked("kiapi.common.commands.GetCurrentVariant", &field(1, &base_spec))?;
+            Ok(texts(&reply, 1).into_iter().find(|s| !s.is_empty()))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Active variant name from the engine (`kiapi.common.commands.GetCurrentVariant`) under the
+/// caller's turn (`doc_type`: `1` = schematic, `3` = board). Uses the exact attached full path in
+/// `DocumentSpecifier` field 4; for `DOC_SCH` on older engines that only match by basename, checks
+/// `snapshot_engine_docs()` and refuses unless exactly one open schematic has that basename and it
+/// is the intended root. Propagates busy or error replies rather than silently falling back to base.
+pub(crate) fn current_variant(doc: u64, doc_type: u8) -> Result<Option<String>, String> {
+    if lock(&DESK).server == 0 {
+        return Ok(None);
+    }
+    let Some(key) = attached_only_doc_key(doc) else {
+        return Ok(None);
+    };
+    query_current_variant(&key, doc_type)
+}
+
+/// Active variant name for a specific document file path (e.g. the owning schematic root when
+/// editing a shared child sheet, since `GetCurrentVariant` stores the variant per root document).
+pub(crate) fn current_variant_for_path(path: &Path, doc_type: u8) -> Result<Option<String>, String> {
+    if lock(&DESK).server == 0 {
+        return Ok(None);
+    }
+    let c = canonical_path(path).unwrap_or_else(|_| path.to_path_buf());
+    let key = exact_doc_key(&c);
+    query_current_variant(&key, doc_type)
+}
+
+fn send_set_current_variant(key: &str, doc_type: u8, name: Option<&str>) -> Result<(), String> {
+    let build = |spec_key: &str| {
+        let spec = [vec![8, doc_type], field(4, spec_key.as_bytes())].concat();
+        let mut req = field(1, &spec);
+        if let Some(n) = name.filter(|s| !s.is_empty()) {
+            req.extend(field(2, n.as_bytes()));
+        }
+        req
+    };
+    match asked("kiapi.common.commands.SetCurrentVariant", &build(key)) {
+        Ok(_) => Ok(()),
+        Err(err) if doc_type == 1 && err.contains("no handler available for request of type doc") => {
+            let basename = Path::new(key)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .ok_or_else(|| err.clone())?;
+            let snap = snapshot_engine_docs()?;
+            let safe = check_unique_schematic_basename(&snap.docs, key, basename)?;
+            asked("kiapi.common.commands.SetCurrentVariant", &build(&safe))?;
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Set (or clear to default when `None`) the active variant on the engine
+/// (`kiapi.common.commands.SetCurrentVariant`) for a specific document file path.
+pub(crate) fn set_current_variant_for_path(
+    path: &Path,
+    doc_type: u8,
+    name: Option<&str>,
+) -> Result<(), String> {
+    if lock(&DESK).server == 0 {
+        return Ok(());
+    }
+    let c = canonical_path(path).unwrap_or_else(|_| path.to_path_buf());
+    let key = exact_doc_key(&c);
+    send_set_current_variant(&key, doc_type, name)
+}
+
+/// Save an engine-only modified document under the caller's turn using its exact `ListDocuments`
+/// `doc_id` (NOT canonicalized) so a dirty symlink alias saves itself rather than a clean real path.
+/// Sheets below a schematic sheet keep their changes unsaved; an engine without `save-one-sheet` still writes them too.
+pub(crate) fn save_engine_document(path: &Path, kind_word: &str) -> Result<(), String> {
+    let server = lock(&DESK).server;
+    if server == 0 {
+        return Ok(());
+    }
+    let Some(s) = path.to_str() else {
+        return Ok(());
+    };
+    let a = library()?;
+    let doc_type = if kind_word == "sch" { 1u8 } else { 3u8 };
+    let spec = [vec![8, doc_type], field(4, s.as_bytes())].concat();
+    let mut body = field(1, &spec);
+    if kind_word == "sch" {
+        // `only_this_sheet`
+        varint(100 << 3, &mut body);
+        varint(1, &mut body);
+    }
+    let req = call("", "kiapi.common.commands.SaveDocument", &body);
+    match dispatch(a, server, &req, Duration::ZERO)? {
+        Some(Answer::Reply(bytes)) if part(&bytes, 2).is_some_and(|s| number(s, 1) == 1) => {
+            remember_api_saves(a);
+            ring();
+            Ok(())
+        }
+        Some(Answer::Reply(bytes)) => {
+            let msg = part(&bytes, 2)
+                .and_then(|s| part(s, 2))
+                .and_then(|b| std::str::from_utf8(b).ok())
+                .unwrap_or("SaveDocument failed");
+            Err(msg.to_owned())
+        }
+        _ => Err("engine is busy".into()),
+    }
+}
+
+/// True when any agent holds an open `BeginCommit` on the engine.
+#[cfg(test)]
+pub(crate) fn has_any_open_commit() -> bool {
+    snapshot_engine_docs().map_or(true, |d| d.has_any_open_commit())
+}
+
+fn commit_direct_match(c: &OpenCommit, path: &Path) -> bool {
+    // KiCad `DocumentType`: DOCTYPE_SCHEMATIC = 1, DOCTYPE_PCB = 3.
+    let want = match path.extension().and_then(|e| e.to_str()) {
+        Some("kicad_pcb") => 3,
+        Some("kicad_sch") => 1,
+        _ => return false,
+    };
+    if c.doc_type != 0 && c.doc_type != want {
+        return false;
+    }
+    let canon = canonical_path(path).unwrap_or_else(|_| path.to_path_buf());
+    if c.filename.is_empty() {
+        return if !c.project_path.is_empty() {
+            let dir = canonical_path(Path::new(&c.project_path))
+                .unwrap_or_else(|_| PathBuf::from(&c.project_path));
+            canon.starts_with(&dir)
+        } else {
+            true
+        };
+    }
+    let p = Path::new(&c.filename);
+    if p.is_absolute() {
+        canonical_path(p).unwrap_or_else(|_| p.to_path_buf()) == canon
+    } else if !c.project_path.is_empty() {
+        let full = Path::new(&c.project_path).join(p);
+        canonical_path(&full).unwrap_or(full) == canon
+    } else {
+        canon.file_name() == p.file_name()
+    }
+}
+
+fn commit_matches_path(c: &OpenCommit, path: &Path) -> bool {
+    if commit_direct_match(c, path) {
+        return true;
+    }
+    // Schematic commits span their hierarchy, so closing any sheet in the same project
+    // directory is also blocked while the root commit is open.
+    if path.extension().and_then(|e| e.to_str()) == Some("kicad_sch") && (c.doc_type == 0 || c.doc_type == 1) {
+        let canon = canonical_path(path).unwrap_or_else(|_| path.to_path_buf());
+        let dir = if !c.project_path.is_empty() {
+            Some(PathBuf::from(&c.project_path))
+        } else {
+            Path::new(&c.filename)
+                .parent()
+                .filter(|d| !d.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+        };
+        if let Some(d) = dir {
+            let cd = canonical_path(&d).unwrap_or(d);
+            return canon.starts_with(&cd);
+        }
+    }
+    false
+}
+
+fn clear_detached_commit(desk: &mut Desk, doc: u64) {
+    desk.open_commits.retain_mut(|c| {
+        if c.docs.is_empty() {
+            return true;
+        }
+        c.docs.retain(|d| *d != doc);
+        !c.docs.is_empty()
+    });
+}
+
+/// True when any agent holds an open `BeginCommit` covering `path` (including schematic hierarchies).
+#[cfg(test)]
+pub(crate) fn has_open_commit(path: &Path) -> bool {
+    snapshot_engine_docs().map_or(true, |d| d.has_open_commit(path))
+}
+
+fn record_commit_lifecycle(request: &[u8], reply: &[u8]) {
+    let status = part(reply, 2).map(|s| number(s, 1)).unwrap_or(0);
+    match kind(request) {
+        Some("kiapi.common.commands.BeginCommit") if status == 1 => {
+            let Some(id) = part(reply, 3)
+                .and_then(|any| part(any, 2))
+                .and_then(|body| part(body, 1))
+                .and_then(|cid| part(cid, 1))
+                .and_then(|b| std::str::from_utf8(b).ok())
+                .filter(|s| !s.is_empty())
+            else {
+                return;
+            };
+            // `BeginCommit` wraps `header: ItemHeader` (field 1) -> `document: DocumentSpecifier` (field 1).
+            let spec = part(request, 2)
+                .and_then(|any| part(any, 2))
+                .and_then(|body| part(body, 1))
+                .and_then(|header| part(header, 1))
+                .unwrap_or_default();
+            let doc_type = number(spec, 1);
+            let board_filename = part(spec, 4)
+                .and_then(|b| std::str::from_utf8(b).ok())
+                .unwrap_or_default();
+            let sheet_name = part(spec, 3)
+                .and_then(|sp| part(sp, 2))
+                .and_then(|b| std::str::from_utf8(b).ok())
+                .unwrap_or_default();
+            let filename = if !board_filename.is_empty() {
+                board_filename.to_owned()
+            } else {
+                sheet_name.to_owned()
+            };
+            let project_path = part(spec, 5)
+                .and_then(|p| part(p, 2))
+                .and_then(|b| std::str::from_utf8(b).ok())
+                .unwrap_or_default()
+                .to_owned();
+            let mut commit = OpenCommit {
+                id: id.to_owned(),
+                doc_type,
+                filename,
+                project_path,
+                docs: Vec::new(),
+            };
+            let mut desk = lock(&DESK);
+            commit.docs = desk
+                .docs
+                .iter()
+                .filter(|d| matches!(d.state, State::Attached) && commit_direct_match(&commit, &d.path))
+                .map(|d| d.doc)
+                .collect();
+            desk.open_commits.push(commit);
+        }
+        Some("kiapi.common.commands.EndCommit") if status == 1 || status == 7 => {
+            if let Some(id) = part(request, 2)
+                .and_then(|any| part(any, 2))
+                .and_then(|body| part(body, 1))
+                .and_then(|cid| part(cid, 1))
+                .and_then(|b| std::str::from_utf8(b).ok())
+            {
+                lock(&DESK).open_commits.retain(|c| c.id != id);
+            }
+        }
+        _ => {}
+    }
+}
 
 /// Strip Windows verbatim path prefixes (`\\?\C:\...` -> `C:\...`, `\\?\UNC\s\x` -> `\\s\x`)
 /// so paths passed to Blood FFI/IPC and serialized as `doc_id` never trigger `/?/C:/...` read errors.
@@ -156,19 +742,80 @@ pub(crate) fn canonical_path(path: &Path) -> std::io::Result<PathBuf> {
     path.canonicalize().map(strip_verbatim_prefix)
 }
 
+/// Exact engine document-ID key: strips Windows verbatim prefixes and normalizes separators and
+/// `.`/`..` lexically WITHOUT resolving symlinks (matching Blood `server.blood::normalize_path`).
+/// Used to distinguish a host-attached canonical document (`Real.kicad_sch`) from a separate lazy
+/// symlink document (`Alias.kicad_sch`) in the engine.
+pub(crate) fn exact_doc_key(path: &Path) -> String {
+    let raw = strip_verbatim_prefix(path.to_path_buf());
+    let raw_s = raw.to_string_lossy();
+    // Match Blood `server.blood::file_path`: keep literal backslashes on single-leading-slash
+    // POSIX absolute paths (`/p/sub\Leaf`), while normalizing Windows drive (`C:\...`) and
+    // UNC (`\\server\share\...`) separators to `/`.
+    let posix_abs = raw_s.starts_with('/') && !raw_s.starts_with("//");
+    let s = if posix_abs { raw_s.into_owned() } else { raw_s.replace('\\', "/") };
+    let unc = s.starts_with("//");
+    let rooted = s.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in s.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if !parts.is_empty() && parts.last() != Some(&"..") {
+                    parts.pop();
+                } else if !rooted {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    if unc {
+        format!("//{}", parts.join("/"))
+    } else if rooted {
+        format!("/{}", parts.join("/"))
+    } else {
+        parts.join("/")
+    }
+}
+
+/// Exact engine document-ID key for a GUI-opened document handle, preferring the path
+/// registered in `DESK` (stable even if a symlink on disk is later repointed) and falling
+/// back to the canonicalized `fallback_path`.
+pub(crate) fn attached_doc_key(doc: u64, fallback_path: &Path) -> String {
+    if let Some(p) = lock(&DESK).docs.iter().find(|d| d.doc == doc).map(|d| d.path.clone()) {
+        return exact_doc_key(&p);
+    }
+    let c = canonical_path(fallback_path).unwrap_or_else(|_| fallback_path.to_path_buf());
+    exact_doc_key(&c)
+}
+
+/// Exact engine document-ID key for a GUI document ONLY when it is currently `State::Attached`
+/// in the engine. Returns `None` while `State::Waiting` (e.g. if the engine was busy at open)
+/// so `Close` never masks an unhanded-over lazy engine copy.
+pub(crate) fn attached_only_doc_key(doc: u64) -> Option<String> {
+    lock(&DESK)
+        .docs
+        .iter()
+        .find(|d| d.doc == doc && matches!(d.state, State::Attached))
+        .map(|d| exact_doc_key(&d.path))
+}
+
 /// Offer a document to agents. `stamp` is the file from before it was read.
 pub(super) fn offer(doc: u64, path: &Path, stamp: Option<Stamp>) {
     let Ok(path) = canonical_path(path) else { return };
     if !path.extension().is_some_and(|e| e == "kicad_pcb" || e == "kicad_sch") {
         return;
     }
-    let entry = Entry { doc, path, stamp, compare: true, state: State::Waiting, claims: vec![], merges: vec![], pending_review: None };
+    let entry = Entry { doc, path, stamp, compare: true, state: State::Waiting, clear: false, handed: false, claims: vec![], merges: vec![], pending_review: None };
     lock(&DESK).docs.push(entry);
 }
 pub(super) fn withdraw(doc: u64) {
     let mut desk = lock(&DESK);
     if desk.docs.iter().any(|d| d.doc == doc && matches!(d.state, State::Attached)) {
         desk.closed.push(doc);
+        // Its sheet is one that nobody has open now.
+        ring();
     }
     desk.docs.retain(|d| d.doc != doc);
 }
@@ -182,6 +829,8 @@ pub(super) fn saved(doc: u64, path: &Path, stamp: Option<Stamp>) {
     if moved || !attached {
         d.state = State::Waiting;
     }
+    d.clear &= d.path == path;
+    d.handed = false;
     (d.path, d.stamp, d.compare) = (path, stamp, true);
     if moved {
         desk.closed.push(doc);
@@ -216,13 +865,44 @@ fn remember_api_saves(a: Api) {
     }
 }
 
+/// Has what agents changed in a sheet before it was opened here in this document, for what is done with it next:
+/// until the engine attaches it, it is only the file, and attaching puts the agents' copy in its place. An error
+/// when the engine cannot do that now; the document must not be edited, written or taken for the truth then.
+pub(super) fn hand_over(doc: u64) -> Result<(), String> {
+    let waits = |desk: &Desk| {
+        let d = desk.docs.iter().find(|d| d.doc == doc)?;
+        let open = desk.docs.iter().any(|o| o.path == d.path && matches!(o.state, State::Attached));
+        // Agents work on a sheet without a document of ours only in schematics.
+        (desk.server != 0 && matches!(d.state, State::Waiting) && !d.clear && !open && d.path.extension().is_some_and(|e| e == "kicad_sch"))
+            .then(|| d.path.clone())
+    };
+    if waits(&lock(&DESK)).is_none() {
+        return Ok(());
+    }
+    let _turn = person();
+    let Some(path) = waits(&lock(&DESK)) else { return Ok(()) };
+    let key = exact_doc_key(&path);
+    let changed = snapshot_engine_docs()?.docs.iter().any(|d| d.kind == "sch" && (d.modified || d.open_commits > 0) && exact_doc_key(&d.path) == key);
+    if changed && !prepare(library()?, false)? {
+        return Err("engine is busy".into());
+    }
+    let mut desk = lock(&DESK);
+    if let Some(d) = desk.docs.iter_mut().find(|d| d.doc == doc) {
+        if !changed {
+            d.clear = true;
+        } else if matches!(d.state, State::Waiting) {
+            return Err(format!("The changes agents made in {} cannot be taken over", path.display()));
+        }
+    }
+    Ok(())
+}
+/// Whether its first revision here is not what the file has.
+pub(super) fn handed(doc: u64) -> bool {
+    lock(&DESK).docs.iter().any(|d| d.doc == doc && d.handed)
+}
 /// Whether agents can be editing this document.
 pub(super) fn attached(doc: u64) -> bool {
     lock(&DESK).docs.iter().any(|d| d.doc == doc && matches!(d.state, State::Attached))
-}
-/// Whether agents are kept out because the file changed on disk.
-pub(super) fn changed_on_disk(doc: u64) -> bool {
-    lock(&DESK).docs.iter().any(|d| d.doc == doc && matches!(d.state, State::Changed))
 }
 pub(super) fn claims(doc: u64) -> Vec<Claim> {
     let now = Instant::now();
@@ -240,6 +920,7 @@ pub(super) fn forget(doc: u64, tokens: &[u64]) {
 static BELL: Mutex<u64> = Mutex::new(0);
 static RUNG: Condvar = Condvar::new();
 /// Something may have changed that a waiting request is waiting for.
+/// Also when a sheet that agents changed is opened, given up or saved here: panes ask again then who has what unsaved.
 pub(super) fn ring() {
     *lock(&BELL) += 1;
     RUNG.notify_all();
@@ -397,6 +1078,9 @@ pub(crate) fn answer_from(
         };
         if let Some(answer) = done {
             if !apart {
+                if let Answer::Reply(bytes) = &answer {
+                    record_commit_lifecycle(request, bytes);
+                }
                 if kind(request) == Some("kiapi.common.commands.SaveDocument")
                     && matches!(answer, Answer::Reply(_))
                 {
@@ -440,10 +1124,12 @@ fn prepare(a: Api, apart: bool) -> Result<bool, String> {
         }
         (desk.server, desk.closed.clone())
     };
-    let detach = |doc| {
+    let detach = |doc: u64| {
         let done = unsafe { a.kb_ipc_detach(server, doc) } != KB_E_BUSY;
         if done {
-            lock(&DESK).closed.retain(|d| *d != doc);
+            let mut desk = lock(&DESK);
+            desk.closed.retain(|d| *d != doc);
+            clear_detached_commit(&mut desk, doc);
         }
         done
     };
@@ -468,6 +1154,34 @@ fn prepare(a: Api, apart: bool) -> Result<bool, String> {
         };
         if attach {
             let Some(name) = path.to_str() else { continue };
+            // Only a sheet can have been changed before it was opened here. This may build its scene.
+            let sheet = path.extension().is_some_and(|e| e == "kicad_sch");
+            let revision = || {
+                if !sheet {
+                    return Ok(0);
+                }
+                let mut info = kicad_ffi_Info::default();
+                status("info", unsafe { a.kb_doc_info(doc, &mut info) }).map(|()| info.revision)
+            };
+            // Agents may have changed this sheet as the file was before somebody else wrote it. The document that
+            // takes that over is not based on the file read here, and must not be saved over it unasked.
+            if sheet && lock(&DESK).docs.iter().any(|d| d.doc == doc && !d.clear) {
+                let docs = match snapshot_engine_docs() {
+                    Ok(snap) => snap.docs,
+                    Err(e) if e == "engine is busy" => return Ok(false),
+                    Err(e) => return Err(e),
+                };
+                let key = exact_doc_key(&path);
+                let based = docs.iter().find(|d| (d.modified || d.open_commits > 0) && exact_doc_key(&d.path) == key).and_then(|d| d.file);
+                let mut desk = lock(&DESK);
+                if let Some((len, ns)) = based
+                    && let Some(d) = desk.docs.iter_mut().find(|d| d.doc == doc)
+                    && !d.stamp.is_some_and(|s| s.is(len, ns))
+                {
+                    d.stamp = Some(Stamp::past(len, ns));
+                }
+            }
+            let was = revision();
             let code = unsafe { a.kb_ipc_attach(server, doc, name.as_ptr(), name.len()) };
             if code == KB_E_BUSY {
                 return Ok(false);
@@ -476,12 +1190,15 @@ fn prepare(a: Api, apart: bool) -> Result<bool, String> {
                 eprintln!("{name} is not served to agents: {e}");
                 continue;
             }
+            let now = revision();
             let mut desk = lock(&DESK);
             let Some(d) = desk.docs.iter_mut().find(|d| d.doc == doc) else {
                 desk.closed.push(doc);
                 continue;
             };
             d.state = State::Attached;
+            d.handed |= was != now;
+            ring();
         }
         // The server notes the file's size and time when it attaches, and when it next sees a
         // document that was saved here. Compare after that with what was really read or written.
@@ -816,6 +1533,11 @@ mod tests {
         assert!(matches!(answer(&req, Duration::ZERO).unwrap(), Answer::Reply(_)));
         assert_eq!(fs::read(&path).unwrap(), doc.text().unwrap().as_bytes());
         assert!(!doc.written_elsewhere());
+        // The person's save has nothing to write, so the agent's next one is not refused.
+        doc.save_changed().unwrap();
+        doc.apply(&movement).unwrap();
+        assert!(matches!(answer(&req, Duration::ZERO).unwrap(), Answer::Reply(_)));
+        assert_eq!(fs::read(&path).unwrap(), doc.text().unwrap().as_bytes());
         doc.apply(&movement).unwrap();
         doc.save().unwrap();
         doc.apply(&movement).unwrap();
@@ -1008,6 +1730,113 @@ mod takeover_tests {
         assert!(claim(&mut trusted, &who, false).is_none());
         assert_eq!(doc.text().unwrap(), original);
     }
+
+    #[test]
+    fn open_commit_lifecycle_tracks_begin_and_end_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("board.kicad_pcb");
+        let other = dir.path().join("other.kicad_pcb");
+        let sch = dir.path().join("sheet.kicad_sch");
+        std::fs::write(&board, "").unwrap();
+        std::fs::write(&other, "").unwrap();
+        std::fs::write(&sch, "").unwrap();
+
+        let spec = [
+            vec![8, 3],
+            field(4, b"board.kicad_pcb"),
+            field(5, &field(2, dir.path().to_str().unwrap().as_bytes())),
+        ]
+        .concat();
+        // Real `BeginCommit` wraps `header: ItemHeader` (field 1) -> `document: DocumentSpecifier` (field 1).
+        let begin_req = call(
+            "agent:tx",
+            "kiapi.common.commands.BeginCommit",
+            &field(1, &field(1, &spec)),
+        );
+        let ok_reply = |ty: &str, body: &[u8]| {
+            [
+                field(2, &[8, 1]),
+                field(3, &[field(1, ty.as_bytes()), field(2, body)].concat()),
+            ]
+            .concat()
+        };
+        let commit_id = field(1, b"tx-commit-test-1");
+        let begin_ok = ok_reply("kiapi.common.commands.BeginCommitResponse", &field(1, &commit_id));
+        record_commit_lifecycle(&begin_req, &begin_ok);
+        assert!(has_any_open_commit());
+        assert!(has_open_commit(&board));
+        assert!(!has_open_commit(&other));
+        assert!(!has_open_commit(&sch));
+
+        let end_req = call(
+            "agent:tx",
+            "kiapi.common.commands.EndCommit",
+            &[field(1, &commit_id), vec![16, 1]].concat(),
+        );
+        // BAD_REQUEST keeps the commit open.
+        record_commit_lifecycle(&end_req, &field(2, &[8, 3]));
+        assert!(has_open_commit(&board));
+        // AS_OK removes the commit.
+        record_commit_lifecycle(&end_req, &ok_reply("kiapi.common.commands.EndCommitResponse", &[]));
+        assert!(!has_open_commit(&board));
+
+        // Detaching an unrelated sibling schematic (or a child) must NOT clear root's open commit;
+        // detaching the owner handle itself clears it.
+        let sch_b = dir.path().join("other.kicad_sch");
+        std::fs::write(&sch_b, "").unwrap();
+        let (h_a, h_b) = (900_001, 900_002);
+        {
+            let mut desk = lock(&DESK);
+            desk.docs.push(Entry {
+                doc: h_a,
+                path: canonical_path(&sch).unwrap(),
+                stamp: None,
+                compare: false,
+                state: State::Attached,
+                claims: vec![],
+                merges: vec![],
+                pending_review: None,
+                clear: false,
+                handed: false,
+            });
+            desk.docs.push(Entry {
+                doc: h_b,
+                path: canonical_path(&sch_b).unwrap(),
+                stamp: None,
+                compare: false,
+                state: State::Attached,
+                claims: vec![],
+                merges: vec![],
+                pending_review: None,
+                clear: false,
+                handed: false,
+            });
+        }
+        let sch_spec = [
+            vec![8, 1],
+            field(3, &field(2, b"sheet.kicad_sch")),
+            field(5, &field(2, dir.path().to_str().unwrap().as_bytes())),
+        ]
+        .concat();
+        let sch_begin = call(
+            "agent:tx",
+            "kiapi.common.commands.BeginCommit",
+            &field(1, &field(1, &sch_spec)),
+        );
+        let sch_cid = field(1, b"tx-sch-owner-1");
+        record_commit_lifecycle(
+            &sch_begin,
+            &ok_reply("kiapi.common.commands.BeginCommitResponse", &field(1, &sch_cid)),
+        );
+        assert!(has_open_commit(&sch));
+        // Detaching sibling B leaves A's commit intact.
+        clear_detached_commit(&mut lock(&DESK), h_b);
+        assert!(has_open_commit(&sch));
+        // Detaching owner A clears A's commit.
+        clear_detached_commit(&mut lock(&DESK), h_a);
+        assert!(!has_open_commit(&sch));
+        lock(&DESK).docs.retain(|d| d.doc != h_a && d.doc != h_b);
+    }
 }
 
 pub(crate) fn take_review(path: &Path) -> Option<Value> {
@@ -1104,4 +1933,268 @@ fn strip_verbatim_prefix_handles_drive_unc_and_plain_paths() {
         strip_verbatim_prefix(PathBuf::from(r"\\?\Volume{01234567}\board.kicad_pcb")),
         PathBuf::from(r"\\?\Volume{01234567}\board.kicad_pcb")
     );
+}
+
+#[test]
+fn exact_doc_key_preserves_symlink_alias_and_normalizes_separators() {
+    assert_eq!(
+        exact_doc_key(Path::new("/p/alias/../alias/Child.kicad_sch")),
+        "/p/alias/Child.kicad_sch"
+    );
+    assert_ne!(
+        exact_doc_key(Path::new("/p/alias/Child.kicad_sch")),
+        exact_doc_key(Path::new("/p/real/Child.kicad_sch"))
+    );
+    assert_eq!(
+        exact_doc_key(Path::new(r"\\?\C:\bp\proj\Child.kicad_sch")),
+        "C:/bp/proj/Child.kicad_sch"
+    );
+    assert_eq!(
+        exact_doc_key(Path::new(r"\\?\UNC\server\share\proj\board.kicad_pcb")),
+        "//server/share/proj/board.kicad_pcb"
+    );
+    // Literal backslash on POSIX absolute path stays distinct from slash separator.
+    assert_eq!(
+        exact_doc_key(Path::new(r"/p/sub\Leaf.kicad_sch")),
+        r"/p/sub\Leaf.kicad_sch"
+    );
+    assert_ne!(
+        exact_doc_key(Path::new(r"/p/sub\Leaf.kicad_sch")),
+        exact_doc_key(Path::new("/p/sub/Leaf.kicad_sch"))
+    );
+}
+
+#[test]
+fn parse_engine_docs_requires_core_fields_and_allows_older_optional_fields() {
+    let empty = parse_engine_docs(&json!({"documents": []})).unwrap();
+    assert!(empty.docs.is_empty());
+    assert!(empty.has_open_commits);
+
+    let older = json!({"documents": [{"doc_id": "/p/a.kicad_sch", "kind": "sch", "modified": true}]});
+    let parsed = parse_engine_docs(&older).unwrap();
+    assert!(!parsed.has_open_commits);
+    assert_eq!(parsed.docs.len(), 1);
+    assert_eq!(parsed.docs[0].path, PathBuf::from("/p/a.kicad_sch"));
+    assert!(parsed.docs[0].modified);
+    assert_eq!(parsed.docs[0].file, None);
+
+    let full = json!({"documents": [{"doc_id": "/p/b.kicad_sch", "kind": "sch", "seq": 4, "modified": false, "open_commits": 2, "file_len": 123, "file_ns": 456}]});
+    let parsed = parse_engine_docs(&full).unwrap();
+    assert!(parsed.has_open_commits);
+    assert_eq!(parsed.docs[0].open_commits, 2);
+    assert_eq!(parsed.docs[0].file, Some((123, 456)));
+
+    for bad in [
+        json!({"documents": [{"kind": "sch", "modified": true}]}),
+        json!({"documents": [{"doc_id": "/p/a.kicad_sch", "modified": true}]}),
+        json!({"documents": [{"doc_id": "/p/a.kicad_sch", "kind": "sch"}]}),
+        json!({"documents": [{"doc_id": "/p/a.kicad_sch", "kind": "sch", "modified": "yes"}]}),
+        json!({"documents": [{"doc_id": "/p/a.kicad_sch", "kind": "sch", "modified": false, "open_commits": 0}, {"doc_id": "/p/b.kicad_sch", "kind": "sch", "modified": false}]}),
+        json!({"documents": [{"doc_id": "/p/a.kicad_sch", "kind": "sch", "modified": false, "open_commits": null}]}),
+        json!({"documents": [{"doc_id": "/p/a.kicad_sch", "kind": "sch", "modified": false, "file_len": 123}]}),
+        json!({"documents": [{"doc_id": "/p/a.kicad_sch", "kind": "sch", "modified": false, "file_ns": 456}]}),
+        json!({"documents": [{"doc_id": "/p/a.kicad_sch", "kind": "sch", "modified": false, "file_len": 123, "file_ns": null}]}),
+    ] {
+        assert!(parse_engine_docs(&bad).is_err(), "expected error for {bad}");
+    }
+}
+
+#[test]
+#[ignore = "needs libkicad_blood"]
+fn current_variant_distinguishes_same_basename_boards_and_toggles_override() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir_a = tmp.path().join("A");
+    let dir_b = tmp.path().join("B");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    let board = |vname: &str| {
+        format!(
+            r#"(kicad_pcb
+	(version 20260206)
+	(generator "pcbnew")
+	(generator_version "10.0")
+	(general (thickness 1.6))
+	(paper "A4")
+	(layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+	(setup)
+	(variants (variant (name "{vname}") (description "")))
+	(net 0 "")
+	(footprint "R"
+		(layer "F.Cu")
+		(uuid "11111111-1111-1111-1111-111111111111")
+		(at 10 10)
+		(attr smd)
+	)
+)
+"#
+        )
+    };
+    let path_a = dir_a.join("main.kicad_pcb");
+    let path_b = dir_b.join("main.kicad_pcb");
+    std::fs::write(&path_a, board("VarA")).unwrap();
+    std::fs::write(&path_b, board("VarB")).unwrap();
+
+    let mut doc_a = crate::engine::Document::open(&path_a).unwrap();
+    let mut doc_b = crate::engine::Document::open(&path_b).unwrap();
+    // Attach both documents to the shared agent server.
+    let key_a = attached_doc_key(doc_a.handle(), &path_a);
+    let key_b = attached_doc_key(doc_b.handle(), &path_b);
+    let set_var = |key: &str, vname: &str| {
+        let spec = [vec![8, 3], field(4, key.as_bytes())].concat();
+        let body = [field(1, &spec), field(2, vname.as_bytes())].concat();
+        let req = call("agent:var", "kiapi.common.commands.SetCurrentVariant", &body);
+        let Answer::Reply(reply) = answer(&req, Duration::ZERO).unwrap() else {
+            panic!("busy");
+        };
+        assert!(
+            part(&reply, 2).unwrap().starts_with(&[8, 1]),
+            "SetCurrentVariant({key}, {vname}) failed: {:?}",
+            String::from_utf8_lossy(&reply)
+        );
+    };
+    set_var(&key_a, "VarA");
+    set_var(&key_b, "VarB");
+
+    let id_a = doc_a.find("11111111-1111-1111-1111-111111111111").unwrap();
+    let id_b = doc_b.find("11111111-1111-1111-1111-111111111111").unwrap();
+
+    // Passing active_variant=None queries GetCurrentVariant under the turn using the full path.
+    assert!(doc_a.toggle_footprint_attr(&[id_a], crate::engine::FootprintAttr::ExcludeFromBom, None).unwrap());
+    assert!(doc_b.toggle_footprint_attr(&[id_b], crate::engine::FootprintAttr::ExcludeFromBom, None).unwrap());
+
+    let root_a = crate::editors::sexpr::parse(&doc_a.text().unwrap()).unwrap();
+    let root_b = crate::editors::sexpr::parse(&doc_b.text().unwrap()).unwrap();
+    let fp_a = root_a.all("footprint").find(|f| f.arg(0) == "R").unwrap();
+    let fp_b = root_b.all("footprint").find(|f| f.arg(0) == "R").unwrap();
+
+    assert!(crate::engine::blood::quick_edits::effective_fp_attr(fp_a, crate::engine::FootprintAttr::ExcludeFromBom, Some("VarA")));
+    assert!(!crate::engine::blood::quick_edits::effective_fp_attr(fp_a, crate::engine::FootprintAttr::ExcludeFromBom, None));
+    assert_eq!(fp_a.get("variant").unwrap().get("name").unwrap().arg(0), "VarA");
+
+    assert!(crate::engine::blood::quick_edits::effective_fp_attr(fp_b, crate::engine::FootprintAttr::ExcludeFromBom, Some("VarB")));
+    assert!(!crate::engine::blood::quick_edits::effective_fp_attr(fp_b, crate::engine::FootprintAttr::ExcludeFromBom, None));
+    assert_eq!(fp_b.get("variant").unwrap().get("name").unwrap().arg(0), "VarB");
+}
+
+#[test]
+#[ignore = "needs libkicad_blood"]
+fn current_variant_on_shared_child_uses_owning_schematic_root() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root_a = tmp.path().join("RootA.kicad_sch");
+    let root_b = tmp.path().join("RootB.kicad_sch");
+    let child = tmp.path().join("Child.kicad_sch");
+    let make_root = |uuid: &str, vname: &str| {
+        format!(
+            r#"(kicad_sch
+	(version 20260206)
+	(generator "eeschema")
+	(generator_version "10.0")
+	(uuid "{uuid}")
+	(paper "A4")
+	(variants (variant (name "{vname}") (description "")))
+	(lib_symbols)
+	(sheet (at 10 10) (size 20 20) (uuid "cccccccc-0000-0000-0000-000000000001")
+		(property "Sheetname" "Child" (at 10 9 0))
+		(property "Sheetfile" "Child.kicad_sch" (at 10 31 0))
+	)
+)
+"#
+        )
+    };
+    let child_text = r#"(kicad_sch
+	(version 20260206)
+	(generator "eeschema")
+	(generator_version "10.0")
+	(uuid "dddddddd-0000-0000-0000-000000000001")
+	(paper "A4")
+	(lib_symbols
+		(symbol "Device:R" (symbol "R_1_1"))
+	)
+	(symbol
+		(lib_id "Device:R")
+		(at 20 20 0)
+		(unit 1)
+		(in_bom yes)
+		(on_board yes)
+		(dnp no)
+		(uuid "eeeeeeee-0000-0000-0000-000000000001")
+		(property "Reference" "R1" (at 20 18 0))
+		(property "Value" "10k" (at 20 22 0))
+		(instances
+			(project "RootA" (path "/aaaaaaaa-0000-0000-0000-000000000001/cccccccc-0000-0000-0000-000000000001" (reference "R1") (unit 1)))
+			(project "RootB" (path "/bbbbbbbb-0000-0000-0000-000000000001/cccccccc-0000-0000-0000-000000000001" (reference "R1") (unit 1)))
+		)
+	)
+)
+"#;
+    std::fs::write(&root_a, make_root("aaaaaaaa-0000-0000-0000-000000000001", "VarA")).unwrap();
+    std::fs::write(&root_b, make_root("bbbbbbbb-0000-0000-0000-000000000001", "VarB")).unwrap();
+    std::fs::write(&child, child_text).unwrap();
+
+    let _doc_a = crate::engine::Document::open(&root_a).unwrap();
+    let _doc_b = crate::engine::Document::open(&root_b).unwrap();
+    let mut doc_c = crate::engine::Document::open(&child).unwrap();
+    let set_var = |fname: &str, vname: &str| {
+        let spec = [vec![8, 1], field(4, fname.as_bytes())].concat();
+        let body = [field(1, &spec), field(2, vname.as_bytes())].concat();
+        let req = call("agent:sch_var", "kiapi.common.commands.SetCurrentVariant", &body);
+        let Answer::Reply(reply) = answer(&req, Duration::ZERO).unwrap() else {
+            panic!("busy");
+        };
+        assert!(
+            part(&reply, 2).unwrap().starts_with(&[8, 1]),
+            "SetCurrentVariant({fname}, {vname}) failed: {:?}",
+            String::from_utf8_lossy(&reply)
+        );
+    };
+    set_var("RootA.kicad_sch", "VarA");
+    set_var("RootB.kicad_sch", "VarB");
+
+    let id_r1 = doc_c.find("eeeeeeee-0000-0000-0000-000000000001").unwrap();
+    let path_a = "/aaaaaaaa-0000-0000-0000-000000000001/cccccccc-0000-0000-0000-000000000001";
+    let path_b = "/bbbbbbbb-0000-0000-0000-000000000001/cccccccc-0000-0000-0000-000000000001";
+
+    // Toggling DNP on Child under RootA queries RootA's active variant ("VarA") and writes only path_a.
+    assert!(doc_c.toggle_symbol_attr(&[id_r1], crate::engine::SymbolAttr::Dnp, Some(path_a), Some(&root_a), None).unwrap());
+    // Toggling DNP on Child under RootB queries RootB's active variant ("VarB") and writes only path_b.
+    assert!(doc_c.toggle_symbol_attr(&[id_r1], crate::engine::SymbolAttr::Dnp, Some(path_b), Some(&root_b), None).unwrap());
+
+    let parsed = crate::editors::sexpr::parse(&doc_c.text().unwrap()).unwrap();
+    let sym = parsed.all("symbol").next().unwrap();
+    assert!(crate::engine::blood::quick_edits::effective_symbol_attr(sym, crate::engine::SymbolAttr::Dnp, Some(path_a), Some("VarA")));
+    assert!(!crate::engine::blood::quick_edits::effective_symbol_attr(sym, crate::engine::SymbolAttr::Dnp, Some(path_a), None));
+    assert!(crate::engine::blood::quick_edits::effective_symbol_attr(sym, crate::engine::SymbolAttr::Dnp, Some(path_b), Some("VarB")));
+    assert!(!crate::engine::blood::quick_edits::effective_symbol_attr(sym, crate::engine::SymbolAttr::Dnp, Some(path_b), None));
+}
+
+#[test]
+fn resolve_schematic_basename_fallback_requires_unique_intended_root() {
+    let doc_a = EngineDoc {
+        path: PathBuf::from("/proj/A/main.kicad_sch"),
+        kind: "sch".into(),
+        seq: 0,
+        modified: false,
+        open_commits: 0,
+        file: None,
+    };
+    let doc_b = EngineDoc {
+        path: PathBuf::from("/proj/B/main.kicad_sch"),
+        kind: "sch".into(),
+        seq: 0,
+        modified: false,
+        open_commits: 0,
+        file: None,
+    };
+    let key_a = exact_doc_key(&doc_a.path);
+    let key_b = exact_doc_key(&doc_b.path);
+
+    // 1. Only A/main open, querying A/main -> allowed.
+    assert_eq!(
+        check_unique_schematic_basename(std::slice::from_ref(&doc_a), &key_a, "main.kicad_sch").unwrap(),
+        "main.kicad_sch"
+    );
+    // 2. Only A/main open, querying B/main -> refused (catches missing B).
+    assert!(check_unique_schematic_basename(std::slice::from_ref(&doc_a), &key_b, "main.kicad_sch").is_err());
+    // 3. Both A/main and B/main open, querying B/main -> refused (ambiguous basename).
+    assert!(check_unique_schematic_basename(&[doc_a, doc_b], &key_b, "main.kicad_sch").is_err());
 }

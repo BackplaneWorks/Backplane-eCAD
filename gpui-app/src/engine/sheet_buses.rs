@@ -6,15 +6,15 @@ use super::*;
 type At = (i64, i64);
 
 #[derive(Default)]
-pub(super) struct Buses {
+pub(in super::super) struct Buses {
     /// Each bus with the names on it: its labels and sheet pins.
-    pub(super) named: Vec<(Vec<String>, String)>,
+    pub(in super::super) named: Vec<(Vec<String>, String)>,
     /// Each bus entry with the wire or label at one of its ends, by UUID.
-    pub(super) entries: Vec<(String, String)>,
+    pub(in super::super) entries: Vec<(String, String)>,
     /// Each sheet pin with the wire or label at it. Those on a bus are in `named`.
-    pub(super) pins: Vec<(String, String)>,
+    pub(in super::super) pins: Vec<(String, String)>,
     /// Each net class label with the wire or bus that it stands on, and its classes.
-    pub(super) flags: Vec<(String, String)>,
+    pub(in super::super) flags: Vec<(String, String)>,
 }
 
 fn at(n: &Sexpr) -> Option<At> {
@@ -22,7 +22,7 @@ fn at(n: &Sexpr) -> Option<At> {
     Some((nm(n.num(0)?), nm(n.num(1)?)))
 }
 
-fn on(p: At, [a, b]: [At; 2]) -> bool {
+pub(in super::super) fn on(p: At, [a, b]: [At; 2]) -> bool {
     let [d, e] = [(b.0 - a.0, b.1 - a.1), (p.0 - a.0, p.1 - a.1)].map(|v| (v.0 as i128, v.1 as i128));
     d.0 * e.1 == d.1 * e.0 && (0..=d.0 * d.0 + d.1 * d.1).contains(&(d.0 * e.0 + d.1 * e.1))
 }
@@ -49,7 +49,7 @@ fn touches(area: &[At], line: [At; 2]) -> bool {
 }
 
 impl Buses {
-    pub(super) fn read(tree: &Sexpr) -> Self {
+    pub(in super::super) fn read(tree: &Sexpr) -> Self {
         let id = |n: &Sexpr| n.get("uuid").map(|u| u.arg(0)).unwrap_or_default();
         let lines = |key: &'static str| tree.all(key).flat_map(move |n| {
             let points: Vec<At> = n.get("pts").into_iter().flat_map(|p| p.all("xy")).filter_map(at).collect();

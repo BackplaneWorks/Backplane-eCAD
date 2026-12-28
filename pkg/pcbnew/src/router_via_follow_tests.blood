@@ -1,0 +1,479 @@
+namespace pcbnew.router;
+
+// The boards, the ways of the mouse and what became of the copper are from the
+// KiCad 17.4 editor (`live_drag.py record`), to the nanometre. The via with
+// the id 64 is dragged.
+priv fn followed_as(copper: str,mouse: [Point],shove: bool,want: str,bend: bool = false) -> bool {
+    let b = pcbnew.board.parse(board_of(copper)) catch { _ => return false }
+    let idx = board_index(b,BoardLimits { copper:200000,edge:500000,hole:250000 })
+    let k: u64 = 0
+    for i in 0..b.items.len() { if b.items[i].uuid == "64" { k = i } }
+    let sizes = [b.items.len(),b.vias.len(),b.geo.prims.len(),b.geo.pts.len(),idx.entries.len()]
+    let lines: Vec<str> = []
+    for l in want.split("; ") { lines.push(l.clone()) }
+    lines.sort()
+    // Twice, as nothing of the first drag may stay.
+    for _ in 0..2u64 {
+        let .Some(s) = follow_via(mut b,mut idx,k,mouse,shove,bend) else { return false }
+        let now = copper_after(b,s)
+        if now != lines { let _ = dbg(now); return false }
+        if [b.items.len(),b.vias.len(),b.geo.prims.len(),b.geo.pts.len(),idx.entries.len()] != sizes { return false }
+    }
+    let steps: Vec<Point> = []
+    for p in mouse { steps.push(p) }
+    goes_on_alike(mut b,mut idx,k,steps,shove,bend)
+}
+
+// Place by place, each asked for twice as by a preview and its commit: the
+// same as the whole way at once.
+priv fn goes_on_alike(mut b: pcbnew.board.Board,mut idx: BoardIndex,k: u64,mouse: Vec<Point>,shove: bool,bend: bool) -> bool {
+    let trail: Vec<Trail> = []
+    let sizes = [b.items.len(),b.vias.len(),b.geo.prims.len(),b.geo.pts.len(),b.geo.grids.len(),idx.entries.len()]
+    let way: Vec<Point> = []
+    for p in mouse {
+        way.push(p)
+        let whole = after_drag(b,follow_via(mut b,mut idx,k,way,shove,bend))
+        for _ in 0..2u64 {
+            if after_drag(b,follow_on(mut b,mut idx,mut trail,k,way,shove,bend)) != whole { let _ = dbg((way.len(),whole.clone())); return false }
+            if !trail.is_empty() && trail[0].mouse.len() != way.len() { return false }
+            if [b.items.len(),b.vias.len(),b.geo.prims.len(),b.geo.pts.len(),b.geo.grids.len(),idx.entries.len()] != sizes { return false }
+        }
+    }
+    true
+}
+
+priv fn after_drag(b: pcbnew.board.Board,s: Option<ShoveChanges>) -> Vec<str> {
+    let .Some(c) = s else { return ["refused"] }
+    let out = copper_after(b,c)
+    for id in c.tracks.removed { out.push("less $id") }
+    out
+}
+
+// A via that pushes a track towards a pad until neither has room, comes back,
+// and goes past the start. In walk-around mode it stops on the way.
+test "a drag goes on from the last place as along the whole way" {
+    let copper = r#"(via (at 4 4.5) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1) (uuid "64"))
+        (segment (start 4 4.5) (end 4.71716 5.21716) (width 0.25) (layer "B.Cu") (net 1) (uuid "65"))
+        (arc (start 4.71716 5.21716) (mid 5.03045 5.42649) (end 5.4 5.5) (width 0.25) (layer "B.Cu") (net 1) (uuid "66"))
+        (segment (start 5.4 5.5) (end 6.8 5.5) (width 0.25) (layer "B.Cu") (net 1) (uuid "67"))
+        (segment (start 6 1) (end 6 9) (width 0.25) (layer "F.Cu") (net 2) (uuid "68"))
+        (footprint "p" (layer "F.Cu") (uuid "69") (at 7.4 4.5) (pad "1" smd rect (at 0 0) (size 1 6) (layers "F.Cu") (net 3 "b")))
+        (via (at 3 3) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 4) (uuid "6a"))"#
+    let way = [spot(4000000,4500000),spot(5000000,4500000),spot(5600000,4500000),spot(6100000,4500000),spot(6600000,4400000),
+        spot(7400000,4500000),spot(7400000,4500000),spot(5600000,4600000),spot(4000000,4500000),spot(3100000,3100000),spot(2500000,4500000)]
+    let still: u64 = 0
+    for shove in [false,true] {
+        for bend in [false,true] {
+            let b = pcbnew.board.parse(board_of(copper))?
+            let idx = board_index(b,BoardLimits { copper:200000,edge:500000,hole:250000 })
+            let steps: Vec<Point> = []
+            for p in way { steps.push(p) }
+            assert goes_on_alike(mut b,mut idx,0,steps,shove,bend)
+            // From a place that has no room, KiCad only marks what is in the way.
+            steps[0] = spot(7400000,4500000)
+            assert goes_on_alike(mut b,mut idx,0,steps,shove,bend)
+            // Anything else starts anew: another mode, the way back, another first place.
+            let trail: Vec<Trail> = []
+            for n in [6u64,3,11,1,4] {
+                for m in [shove,!shove] {
+                    let whole = after_drag(b,follow_via(mut b,mut idx,0,way[0..n],m,bend))
+                    assert after_drag(b,follow_on(mut b,mut idx,mut trail,0,way[0..n],m,bend)) == whole
+                    if whole == after_drag(b,.Some(ShoveChanges { tracks:LineChanges { considered:1,optimized:1 } })) { still += 1 }
+                }
+            }
+        }
+    }
+    // From the start of the way the via is not moved yet.
+    assert still > 0 && still < 40
+}
+
+test "a dragged via pushes a track and a via aside" {
+    assert followed_as(r#"(via (at 6 5) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1) (uuid "64"))
+        (segment (start 6 5) (end 8.5 5) (width 0.25) (layer "B.Cu") (net 1) (uuid "65"))
+        (segment (start 8.5 5) (end 10.5 7) (width 0.25) (layer "B.Cu") (net 1) (uuid "66"))
+        (segment (start 9.083 4.987) (end 7.483 3.387) (width 0.25) (layer "F.Cu") (net 2) (uuid "67"))
+        (via (at 7.483 3.387) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 2) (uuid "68"))
+        (footprint "p" (layer "F.Cu") (uuid "69") (at 9.343 4.026) (pad "1" smd roundrect (at 0 0) (size 0.7 0.6) (layers "F.Cu") (roundrect_rratio 0.25) (net 3 "b")))
+        (segment (start 9.343 4.026) (end 9.343 2.826) (width 0.25) (layer "F.Cu") (net 3) (uuid "6a"))
+        (segment (start 7.885 5.043) (end 7.885 6.243) (width 0.25) (layer "F.Cu") (net 4) (uuid "6b"))
+        (via (at 7.885 6.243) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 4) (uuid "6c"))
+        (segment (start 7.885 6.243) (end 9.085 7.443) (width 0.25) (layer "B.Cu") (net 4) (uuid "6d"))
+        (segment (start 9.085 7.443) (end 9.085 8.643) (width 0.25) (layer "B.Cu") (net 4) (uuid "6e"))"#,
+        [spot(6000000,5000000),spot(7000000,4500000),spot(8000000,4500000),spot(8500000,4000000),spot(8500000,4000000)],true,"7483000,3387000 7483000,4004848; 7483000,4004848 8465152,4987000; 7885000,5043000 7885000,6243000; 7885000,6243000 9085000,7443000; 8443000,4010253 8443000,4943000; 8443000,4943000 10500000,7000000; 8465152,4987000 9083000,4987000; 9085000,7443000 9085000,8643000; 9343000,2826000 9343000,4026000; via 7483000,3387000; via 7885000,6243000; via 8443000,4010253")
+}
+
+test "a dragged via pushes tracks on two layers" {
+    assert followed_as(r#"(via (at 5 5) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1) (uuid "64"))
+        (segment (start 5 5) (end 4 4) (width 0.25) (layer "F.Cu") (net 1) (uuid "65"))
+        (segment (start 6.609 5.244) (end 7.809 4.044) (width 0.25) (layer "F.Cu") (net 2) (uuid "66"))
+        (segment (start 7.809 4.044) (end 8.209 4.044) (width 0.25) (layer "F.Cu") (net 2) (uuid "67"))
+        (segment (start 8.209 4.044) (end 8.609 4.444) (width 0.25) (layer "F.Cu") (net 2) (uuid "68"))
+        (segment (start 8.483 5.936) (end 7.683 5.936) (width 0.25) (layer "F.Cu") (net 3) (uuid "69"))
+        (segment (start 7.683 5.936) (end 6.083 7.536) (width 0.25) (layer "F.Cu") (net 3) (uuid "6a"))
+        (segment (start 6.083 7.536) (end 4.883 7.536) (width 0.25) (layer "F.Cu") (net 3) (uuid "6b"))
+        (via (at 4.883 7.536) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 3) (uuid "6c"))
+        (segment (start 4.883 7.536) (end 4.083 8.336) (width 0.25) (layer "B.Cu") (net 3) (uuid "6d"))
+        (segment (start 8.089 5.361) (end 9.689 5.361) (width 0.25) (layer "F.Cu") (net 4) (uuid "6e"))"#,
+        [spot(5000000,5000000),spot(6000000,5500000),spot(7000000,5500000),spot(7500000,6000000),spot(7500000,6000000)],true,"4000000,4000000 6000000,6000000; 4083000,8336000 4883000,7536000; 4883000,7536000 6083000,7536000; 6000000,6000000 7500000,6000000; 6083000,7536000 6944000,6675000; 6609000,5244000 7809000,4044000; 6944000,6675000 7744000,6675000; 7744000,6675000 8483000,5936000; 7809000,4044000 8209000,4044000; 8089000,5361000 9689000,5361000; 8209000,4044000 8609000,4444000; via 4883000,7536000; via 7500000,6000000")
+}
+
+test "in walk-around mode the via keeps off what a shove pushes" {
+    assert followed_as(r#"(via (at 6 5) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1) (uuid "64"))
+        (segment (start 6 5) (end 8.5 5) (width 0.25) (layer "B.Cu") (net 1) (uuid "65"))
+        (segment (start 8.5 5) (end 10.5 7) (width 0.25) (layer "B.Cu") (net 1) (uuid "66"))
+        (segment (start 9.083 4.987) (end 7.483 3.387) (width 0.25) (layer "F.Cu") (net 2) (uuid "67"))
+        (via (at 7.483 3.387) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 2) (uuid "68"))
+        (footprint "p" (layer "F.Cu") (uuid "69") (at 9.343 4.026) (pad "1" smd roundrect (at 0 0) (size 0.7 0.6) (layers "F.Cu") (roundrect_rratio 0.25) (net 3 "b")))
+        (segment (start 9.343 4.026) (end 9.343 2.826) (width 0.25) (layer "F.Cu") (net 3) (uuid "6a"))
+        (segment (start 7.885 5.043) (end 7.885 6.243) (width 0.25) (layer "F.Cu") (net 4) (uuid "6b"))
+        (via (at 7.885 6.243) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 4) (uuid "6c"))
+        (segment (start 7.885 6.243) (end 9.085 7.443) (width 0.25) (layer "B.Cu") (net 4) (uuid "6d"))
+        (segment (start 9.085 7.443) (end 9.085 8.643) (width 0.25) (layer "B.Cu") (net 4) (uuid "6e"))"#,
+        [spot(6000000,5000000),spot(7000000,4500000),spot(8000000,4500000),spot(8500000,4000000),spot(8500000,4000000)],false,"7483000,3387000 9083000,4987000; 7885000,5043000 7885000,6243000; 7885000,6243000 9085000,7443000; 8500000,3642240 8500000,5000000; 8500000,3642240 8561062,3581178; 8500000,5000000 10500000,7000000; 9085000,7443000 9085000,8643000; 9343000,2826000 9343000,4026000; via 7483000,3387000; via 7885000,6243000; via 8561062,3581178")
+}
+
+test "in walk-around mode the leads go around" {
+    assert followed_as(r#"(via (at 7 5) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1) (uuid "64"))
+        (segment (start 7 5) (end 9.5 2.5) (width 0.25) (layer "B.Cu") (net 1) (uuid "65"))
+        (footprint "p" (layer "F.Cu") (uuid "66") (at 5.782 3.925) (pad "1" smd roundrect (at 0 0) (size 0.7 0.6) (layers "F.Cu") (roundrect_rratio 0.25) (net 2 "b")))
+        (segment (start 5.782 3.925) (end 4.982 3.925) (width 0.25) (layer "F.Cu") (net 2) (uuid "67"))
+        (via (at 4.982 3.925) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 2) (uuid "68"))
+        (segment (start 4.012 4.891) (end 5.612 6.491) (width 0.25) (layer "F.Cu") (net 3) (uuid "69"))
+        (via (at 5.612 6.491) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 3) (uuid "6a"))
+        (segment (start 5.612 6.491) (end 5.612 8.091) (width 0.25) (layer "B.Cu") (net 3) (uuid "6b"))
+        (segment (start 6.172 5.461) (end 7.372 6.661) (width 0.25) (layer "F.Cu") (net 4) (uuid "6c"))"#,
+        [spot(7000000,5000000),spot(6500000,5000000),spot(5500000,4500000),spot(5000000,4500000),spot(5000000,4500000)],false,"4012000,4891000 5612000,6491000; 4982000,3925000 5782000,3925000; 5007031,4724611 7275389,4724611; 5612000,6491000 5612000,8091000; 6172000,5461000 7372000,6661000; 7275389,4724611 9500000,2500000; via 4982000,3925000; via 5007031,4724611; via 5612000,6491000")
+}
+
+test "a via is pushed off a rounded pad to the nanometre" {
+    assert followed_as(r#"(via (at 4.5 6) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1) (uuid "64"))
+        (footprint "p" (layer "F.Cu") (uuid "65") (at 3.519 5.954) (pad "1" smd roundrect (at 0 0) (size 0.7 0.6) (layers "F.Cu") (roundrect_rratio 0.25) (net 2 "b")))
+        (segment (start 3.519 5.954) (end 2.719 5.954) (width 0.25) (layer "F.Cu") (net 2) (uuid "66"))
+        (segment (start 2.831 6.826) (end 2.431 6.826) (width 0.25) (layer "F.Cu") (net 3) (uuid "67"))
+        (segment (start 2.431 6.826) (end 1.231 8.026) (width 0.25) (layer "F.Cu") (net 3) (uuid "68"))
+        (footprint "p" (layer "F.Cu") (uuid "69") (at 1.231 8.026) (pad "1" smd roundrect (at 0 0) (size 0.7 0.6) (layers "F.Cu") (roundrect_rratio 0.25) (net 3 "b")))
+        (footprint "p" (layer "F.Cu") (uuid "6a") (at 3.761 7.65) (pad "1" smd roundrect (at 0 0) (size 0.7 0.6) (layers "F.Cu") (roundrect_rratio 0.25) (net 4 "b")))
+        (segment (start 3.761 7.65) (end 3.361 7.65) (width 0.25) (layer "F.Cu") (net 4) (uuid "6b"))"#,
+        [spot(4500000,6000000),spot(4000000,6500000),spot(4000000,6500000),spot(3500000,7000000),spot(3500000,7000000)],true,"1231000,8026000 2431000,6826000; 2431000,6826000 2831000,6826000; 2719000,5954000 3519000,5954000; 3361000,7650000 3761000,7650000; via 3516617,6850878")
+}
+
+test "a dragged via with two leads pushes three tracks" {
+    assert followed_as(r#"(via (at 5.5 4) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1) (uuid "64"))
+        (segment (start 5.5 4) (end 5.5 1.5) (width 0.25) (layer "F.Cu") (net 1) (uuid "65"))
+        (segment (start 5.5 4) (end 5.5 5.5) (width 0.25) (layer "F.Cu") (net 1) (uuid "66"))
+        (segment (start 7.069 2.016) (end 7.469 2.416) (width 0.25) (layer "F.Cu") (net 2) (uuid "67"))
+        (via (at 7.469 2.416) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 2) (uuid "68"))
+        (segment (start 7.469 2.416) (end 7.469 3.616) (width 0.25) (layer "B.Cu") (net 2) (uuid "69"))
+        (segment (start 7.469 3.616) (end 6.669 4.416) (width 0.25) (layer "B.Cu") (net 2) (uuid "6a"))
+        (via (at 6.669 4.416) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 2) (uuid "6b"))
+        (segment (start 7.395 1.528) (end 6.595 1.528) (width 0.25) (layer "F.Cu") (net 3) (uuid "6c"))"#,
+        [spot(5500000,4000000),spot(6000000,3500000),spot(6000000,2500000),spot(6500000,2000000),spot(6500000,2000000)],true,"5500000,1500000 6000000,1500000; 5500000,3000000 5500000,5500000; 5500000,3000000 6500000,2000000; 6000000,1500000 6500000,2000000; 6595000,1325000 7192000,1325000; 6669000,4416000 7469000,3616000; 7175000,2016000 7175000,2122000; 7175000,2122000 7469000,2416000; 7192000,1325000 7395000,1528000; 7469000,2416000 7469000,3616000; via 6500000,2000000; via 6669000,4416000; via 7469000,2416000")
+}
+
+test "which vias follow the mouse" {
+    let via = r#"(via (at 5 5) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1) (uuid "64"))"#
+    let arc = r#"(arc (start 5 5) (mid 6 5.4) (end 6.4 6.4) (width 0.25) (layer "F.Cu") (net 1) (uuid "65"))"#
+    let short = via.replace("B.Cu","In1.Cu")
+    let low = via.replace("64","66").replace("F.Cu","In1.Cu")
+    let deep = arc.replace("F.Cu","B.Cu")
+    let middle = via.replace("64","67").replace("F.Cu","In1.Cu").replace("B.Cu","In2.Cu")
+    for (copper,want) in [(via.clone(),true),(via.replace("(net 1)","(net 0)"),true),("$via$arc",false),
+        ("$via${via.replace("64","65")}",false),
+        ("$short$low",false),("$short${low.replace("In1.Cu","In2.Cu")}$deep",true),("$middle$short$low",false),("$via${arc.replace("(net 1)","(net 2)")}",true)] {
+        let snap = snapshot(pcbnew.board.parse(board_of(copper))?)
+        assert via_follows(snap,0) == want && (want || copper.contains("arc") || !via_follows(snap,0,true))
+        assert !via_follows(snap,9)
+    }
+}
+
+test "a rounded corner on the way to the via stays" {
+    let copper = r#"(via (at 5 5) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1) (uuid "64"))
+        (segment (start 5 5) (end 5 7) (width 0.25) (layer "F.Cu") (net 1) (uuid "65"))
+        (arc (start 5 7) (mid 5.292893 7.707107) (end 6 8) (width 0.25) (layer "F.Cu") (net 1) (uuid "66"))
+        (segment (start 6 8) (end 9 8) (width 0.25) (layer "F.Cu") (net 1) (uuid "67"))"#
+    for shove in [false,true] {
+        assert followed_as(copper,[spot(5000000,5000000),spot(4500000,5000000)],shove,
+            "4500000,5000000 5000000,5500000; 5000000,5500000 5000000,7000000; 5000000,7000000 6000000,8000000; 6000000,8000000 9000000,8000000; via 4500000,5000000")
+    }
+}
+
+// Two of the leads of case 6 of `landing(1100)`. KiCad cuts both corners at
+// these places in either mode, with these midpoints for what is left.
+test "a drag cuts the rounded corners of the via's own tracks" {
+    let b = pcbnew.board.parse(board_of(r#"(via (at 4 4.5) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1) (uuid "64"))
+        (segment (start 4 4.5) (end 4.71716 5.21716) (width 0.25) (layer "B.Cu") (net 1) (uuid "65"))
+        (arc (start 4.71716 5.21716) (mid 5.03045 5.42649) (end 5.4 5.5) (width 0.25) (layer "B.Cu") (net 1) (uuid "66"))
+        (segment (start 5.4 5.5) (end 6.8 5.5) (width 0.25) (layer "B.Cu") (net 1) (uuid "67"))
+        (segment (start 4 4.5) (end 4.71716 3.78284) (width 0.25) (layer "F.Cu") (net 1) (uuid "68"))
+        (arc (start 4.71716 3.78284) (mid 5.03045 3.57351) (end 5.4 3.5) (width 0.25) (layer "F.Cu") (net 1) (uuid "69"))
+        (segment (start 5.4 3.5) (end 5.7 3.5) (width 0.25) (layer "F.Cu") (net 1) (uuid "6a"))"#))?
+    let idx = board_index(b,BoardLimits { copper:200000,edge:500000,hole:250000 })
+    for shove in [false,true] {
+        let .Some(s) = follow_via(mut b,mut idx,0,[spot(4000000,4500000),spot(5000000,4000000)],shove,true) else { assert false; return }
+        let cut: Vec<str> = []
+        for a in s.tracks.arcs { cut.push("${ends(a.a,a.b)} by ${a.mid.x},${a.mid.y}") }
+        cut.sort()
+        let lines: Vec<str> = []
+        for x in s.tracks.changed { lines.push(ends(x.a,x.b)) }
+        lines.sort()
+        assert cut == ["5030252,3573030 5400000,3500000 by 5211605,3518557","5030252,5426970 5400000,5500000 by 5211605,5481443"]
+        assert lines == ["5000000,3603282 5000000,4000000","5000000,3603282 5030252,3573030","5000000,4000000 5000000,5396718","5000000,5396718 5030252,5426970"]
+        assert s.tracks.removed.len() == 4 && s.vias.len() == 1
+        // Without `bend` the arcs stay.
+        let .Some(kept) = follow_via(mut b,mut idx,0,[spot(4000000,4500000),spot(5000000,4000000)],shove) else { assert false; return }
+        assert kept.tracks.arcs.is_empty() && !kept.tracks.removed.contains("66") && !kept.tracks.removed.contains("69")
+    }
+}
+
+// Cases of `landing(1100)` with rounded corners, all copper.
+test "a shoved via cuts one rounded corner and straightens two" {
+    assert followed_as(r#"(via (at 7.5 4.5) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1) (uuid "64"))
+        (segment (start 7.5 4.5) (end 8.3 4.5) (width 0.25) (layer "F.Cu") (net 1) (uuid "65"))
+        (arc (start 8.3 4.5) (mid 8.48478 4.46325) (end 8.64142 4.35858) (width 0.25) (layer "F.Cu") (net 1) (uuid "66"))
+        (segment (start 8.64142 4.35858) (end 9.21716 3.78284) (width 0.25) (layer "F.Cu") (net 1) (uuid "67"))
+        (arc (start 9.21716 3.78284) (mid 9.42649 3.46955) (end 9.5 3.1) (width 0.25) (layer "F.Cu") (net 1) (uuid "68"))
+        (segment (start 9.5 3.1) (end 9.5 2.5) (width 0.25) (layer "F.Cu") (net 1) (uuid "69"))
+        (segment (start 7.5 4.5) (end 5.4 4.5) (width 0.25) (layer "B.Cu") (net 1) (uuid "6a"))
+        (arc (start 5.4 4.5) (mid 5.03045 4.42649) (end 4.71716 4.21716) (width 0.25) (layer "B.Cu") (net 1) (uuid "6b"))
+        (segment (start 4.71716 4.21716) (end 4.14142 3.64142) (width 0.25) (layer "B.Cu") (net 1) (uuid "6c"))
+        (arc (start 4.14142 3.64142) (mid 4.03675 3.48478) (end 4 3.3) (width 0.25) (layer "B.Cu") (net 1) (uuid "6d"))
+        (segment (start 4 3.3) (end 4 2.5) (width 0.25) (layer "B.Cu") (net 1) (uuid "6e"))
+        (segment (start 4.965 2.463) (end 4.165 2.463) (width 0.25) (layer "F.Cu") (net 2) (uuid "6f"))
+        (segment (start 5.364 2.722) (end 4.164 3.922) (width 0.25) (layer "F.Cu") (net 3) (uuid "70"))
+        (segment (start 4.164 3.922) (end 4.164 5.522) (width 0.25) (layer "F.Cu") (net 3) (uuid "71"))
+        (via (at 4.164 5.522) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 3) (uuid "72"))
+        (segment (start 4.164 5.522) (end 4.564 5.922) (width 0.25) (layer "B.Cu") (net 3) (uuid "73"))
+        (segment (start 4.564 5.922) (end 5.764 5.922) (width 0.25) (layer "B.Cu") (net 3) (uuid "74"))
+        (segment (start 5.381 1.762) (end 5.781 1.762) (width 0.25) (layer "F.Cu") (net 4) (uuid "75"))
+        (via (at 5.781 1.762) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 4) (uuid "76"))
+        (segment (start 5.781 1.762) (end 6.581 2.562) (width 0.25) (layer "B.Cu") (net 4) (uuid "77"))"#,
+        [spot(7500000,4500000),spot(7000000,4000000),spot(6500000,3000000),spot(6000000,2000000),spot(6000000,2000000)],true,"4000000,2500000 5500000,2500000; 4164000,3922000 4164000,5522000; 4164000,3922000 5364000,2722000; 4164000,5522000 4564000,5922000; 4165000,2463000 4965000,2463000; 4564000,5922000 5764000,5922000; 5381000,1417952 5381000,1762000; 5381000,1417952 5424443,1374509; 5424443,1374509 6329104,1374509; 5500000,2500000 6000000,2000000; 6000000,2000000 8463710,4463710; 6329104,1374509 6675000,1720405; 6581000,2562000 6675000,2468000; 6675000,1720405 6675000,2468000; 8463710,4463710 8484967,4463710; 8484967,4463710 8641420,4358580; 8641420,4358580 9217160,3782840; 9217160,3782840 9500000,3100000; 9500000,2500000 9500000,3100000; via 4164000,5522000; via 5424443,1374509; via 6000000,2000000",true)
+}
+
+test "a rounded corner is cut in shove mode" {
+    assert followed_as(r#"(via (at 6.5 4) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1) (uuid "64"))
+        (segment (start 6.5 4) (end 8.21716 2.28284) (width 0.25) (layer "B.Cu") (net 1) (uuid "65"))
+        (arc (start 8.21716 2.28284) (mid 8.53045 2.07351) (end 8.9 2) (width 0.25) (layer "B.Cu") (net 1) (uuid "66"))
+        (segment (start 8.9 2) (end 10 2) (width 0.25) (layer "B.Cu") (net 1) (uuid "67"))
+        (segment (start 6.5 4) (end 9 4) (width 0.25) (layer "F.Cu") (net 1) (uuid "68"))
+        (segment (start 6.715 1.956) (end 7.515 1.956) (width 0.25) (layer "F.Cu") (net 2) (uuid "69"))
+        (segment (start 5.688 3.087) (end 4.888 3.887) (width 0.25) (layer "F.Cu") (net 3) (uuid "6a"))
+        (footprint "p" (layer "F.Cu") (uuid "6b") (at 5.361 1.573) (pad "1" smd roundrect (at 0 0) (size 0.7 0.6) (layers "F.Cu") (roundrect_rratio 0.25) (net 4 "b")))
+        (segment (start 5.361 1.573) (end 4.561 2.373) (width 0.25) (layer "F.Cu") (net 4) (uuid "6c"))
+        (segment (start 4.561 2.373) (end 3.361 2.373) (width 0.25) (layer "F.Cu") (net 4) (uuid "6d"))
+        (via (at 3.361 2.373) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 4) (uuid "6e"))"#,
+        [spot(6500000,4000000),spot(6500000,3500000),spot(6500000,2500000),spot(6500000,2000000),spot(6500000,2000000)],true,"3361000,2373000 4561000,2373000; 4561000,2373000 5361000,1573000; 4888000,3887000 5688000,3087000; 6102843,2082046 8020797,4000000; 6102843,2082046 8521236,2082046; 6715000,1956000 7515000,1956000; 8020797,4000000 9000000,4000000; 8521236,2082046 8530252,2073030; 8530252,2073030 8900000,2000000; 8900000,2000000 10000000,2000000; via 3361000,2373000; via 6102843,2082046",true)
+}
+
+test "one of two rounded corners is cut in shove mode" {
+    assert followed_as(r#"(via (at 5 6) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1) (uuid "64"))
+        (segment (start 5 6) (end 4.2 6) (width 0.25) (layer "F.Cu") (net 1) (uuid "65"))
+        (arc (start 4.2 6) (mid 4.01522 5.96325) (end 3.85858 5.85858) (width 0.25) (layer "F.Cu") (net 1) (uuid "66"))
+        (segment (start 3.85858 5.85858) (end 1.71213 3.71213) (width 0.25) (layer "F.Cu") (net 1) (uuid "67"))
+        (arc (start 1.71213 3.71213) (mid 1.55513 3.47716) (end 1.5 3.2) (width 0.25) (layer "F.Cu") (net 1) (uuid "68"))
+        (segment (start 1.5 3.2) (end 1.5 1.5) (width 0.25) (layer "F.Cu") (net 1) (uuid "69"))
+        (segment (start 5 6) (end 6.5 6) (width 0.25) (layer "B.Cu") (net 1) (uuid "6a"))
+        (footprint "p" (layer "F.Cu") (uuid "6b") (at 3.3 7.719) (pad "1" smd roundrect (at 0 0) (size 0.7 0.6) (layers "F.Cu") (roundrect_rratio 0.25) (net 2 "b")))
+        (segment (start 3.3 7.719) (end 2.9 8.119) (width 0.25) (layer "F.Cu") (net 2) (uuid "6c"))
+        (segment (start 4.253 7.036) (end 4.253 7.436) (width 0.25) (layer "F.Cu") (net 3) (uuid "6d"))
+        (footprint "p" (layer "F.Cu") (uuid "6e") (at 5.057 8.148) (pad "1" smd roundrect (at 0 0) (size 0.7 0.6) (layers "F.Cu") (roundrect_rratio 0.25) (net 4 "b")))
+        (segment (start 5.057 8.148) (end 6.257 8.148) (width 0.25) (layer "F.Cu") (net 4) (uuid "6f"))"#,
+        [spot(5000000,6000000),spot(4500000,6500000),spot(4500000,6500000),spot(4000000,7000000),spot(4000000,7000000)],true,"1500000,1500000 1500000,3200000; 1500000,3200000 1712130,3712130; 1712130,3712130 3858580,5858580; 2900000,8119000 3300000,7719000; 3636477,6933412 4015033,6554856; 3636477,6933412 4569889,6000000; 3858580,5858580 4015033,5963710; 4015033,5963710 4015033,6554856; 4253000,7036000 4253000,7436000; 4569889,6000000 6500000,6000000; 5057000,8148000 6257000,8148000; via 3636477,6933412",true)
+}
+
+test "a rounded corner is cut in walk-around mode" {
+    assert followed_as(r#"(via (at 7 6) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1) (uuid "64"))
+        (segment (start 7 6) (end 6.3 6) (width 0.25) (layer "B.Cu") (net 1) (uuid "65"))
+        (arc (start 6.3 6) (mid 6.02284 5.94487) (end 5.78787 5.78787) (width 0.25) (layer "B.Cu") (net 1) (uuid "66"))
+        (segment (start 5.78787 5.78787) (end 3.5 3.5) (width 0.25) (layer "B.Cu") (net 1) (uuid "67"))
+        (segment (start 7 6) (end 7.78787 5.21213) (width 0.25) (layer "B.Cu") (net 1) (uuid "68"))
+        (arc (start 7.78787 5.21213) (mid 8.02284 5.05513) (end 8.3 5) (width 0.25) (layer "B.Cu") (net 1) (uuid "69"))
+        (segment (start 8.3 5) (end 8.7 5) (width 0.25) (layer "B.Cu") (net 1) (uuid "6a"))
+        (arc (start 8.7 5) (mid 8.97716 4.94487) (end 9.21213 4.78787) (width 0.25) (layer "B.Cu") (net 1) (uuid "6b"))
+        (segment (start 9.21213 4.78787) (end 10 4) (width 0.25) (layer "B.Cu") (net 1) (uuid "6c"))
+        (segment (start 7 6) (end 5.5 7.5) (width 0.25) (layer "F.Cu") (net 1) (uuid "6d"))
+        (segment (start 3.418 5.666) (end 3.018 6.066) (width 0.25) (layer "F.Cu") (net 2) (uuid "6e"))
+        (via (at 3.018 6.066) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 2) (uuid "6f"))
+        (segment (start 3.7 6.353) (end 4.5 5.553) (width 0.25) (layer "F.Cu") (net 3) (uuid "70"))
+        (via (at 4.5 5.553) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 3) (uuid "71"))
+        (segment (start 4.229 4.355) (end 4.229 4.755) (width 0.25) (layer "F.Cu") (net 4) (uuid "72"))"#,
+        [spot(7000000,6000000),spot(6500000,6000000),spot(5500000,5500000),spot(4500000,5500000),spot(4500000,5500000)],false,"3018000,6066000 3418000,5666000; 3500000,3500000 4752997,4752997; 3700000,6353000 4500000,5553000; 4229000,4355000 4229000,4755000; 4752997,4752997 4854000,4752997; 4854000,4752997 4854000,5023116; 4854000,4752997 7766974,4752997; 4854000,5023116 5125000,5294116; 5125000,5294116 5125000,7125000; 5125000,7125000 5500000,7500000; 7766974,4752997 8055832,5041855; 8055832,5041855 8300000,5000000; 8300000,5000000 8700000,5000000; 8700000,5000000 9212130,4787870; 9212130,4787870 10000000,4000000; via 3018000,6066000; via 4500000,5553000; via 4854000,4752997",true)
+}
+
+test "one rounded corner of three is cut in walk-around mode" {
+    assert followed_as(r#"(via (at 7 5) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1) (uuid "64"))
+        (segment (start 7 5) (end 5.14142 3.14142) (width 0.25) (layer "B.Cu") (net 1) (uuid "65"))
+        (arc (start 5.14142 3.14142) (mid 4.98478 3.03675) (end 4.8 3) (width 0.25) (layer "B.Cu") (net 1) (uuid "66"))
+        (segment (start 4.8 3) (end 4.2 3) (width 0.25) (layer "B.Cu") (net 1) (uuid "67"))
+        (arc (start 4.2 3) (mid 4.01522 2.96325) (end 3.85858 2.85858) (width 0.25) (layer "B.Cu") (net 1) (uuid "68"))
+        (segment (start 3.85858 2.85858) (end 3 2) (width 0.25) (layer "B.Cu") (net 1) (uuid "69"))
+        (segment (start 7 5) (end 8.71716 6.71716) (width 0.25) (layer "F.Cu") (net 1) (uuid "6a"))
+        (arc (start 8.71716 6.71716) (mid 8.92649 7.03045) (end 9 7.4) (width 0.25) (layer "F.Cu") (net 1) (uuid "6b"))
+        (segment (start 9 7.4) (end 9 9) (width 0.25) (layer "F.Cu") (net 1) (uuid "6c"))
+        (segment (start 7 5) (end 7 3.5) (width 0.25) (layer "B.Cu") (net 1) (uuid "6d"))
+        (footprint "p" (layer "F.Cu") (uuid "6e") (at 6.56 2.165) (pad "1" smd roundrect (at 0 0) (size 0.7 0.6) (layers "F.Cu") (roundrect_rratio 0.25) (net 2 "b")))
+        (segment (start 6.56 2.165) (end 6.56 2.565) (width 0.25) (layer "F.Cu") (net 2) (uuid "6f"))
+        (segment (start 6.56 2.565) (end 4.96 4.165) (width 0.25) (layer "F.Cu") (net 2) (uuid "70"))
+        (segment (start 5.812 1.864) (end 5.012 1.064) (width 0.25) (layer "F.Cu") (net 3) (uuid "71"))
+        (segment (start 6.537 3.88) (end 7.737 3.88) (width 0.25) (layer "F.Cu") (net 4) (uuid "72"))
+        (footprint "p" (layer "F.Cu") (uuid "73") (at 7.737 3.88) (pad "1" smd roundrect (at 0 0) (size 0.7 0.6) (layers "F.Cu") (roundrect_rratio 0.25) (net 4 "b")))"#,
+        [spot(7000000,5000000),spot(6500000,4500000),spot(6500000,3500000),spot(6000000,3000000),spot(6000000,3000000)],false,"3000000,2000000 3858580,2858580; 3858580,2858580 4200000,3000000; 4200000,3000000 4800000,3000000; 4510000,3978604 4510000,4351396; 4510000,3978604 5620558,2868046; 4510000,4351396 4773604,4615000; 4773604,4615000 5146396,4615000; 4800000,3000000 4984967,3036290; 4960000,4165000 6560000,2565000; 4984967,3036290 5400699,2620558; 5012000,1064000 5812000,1864000; 5146396,4615000 5880698,3880698; 5400699,2620558 5620558,2620558; 5620558,2620558 5620558,2868046; 5620558,2620558 6500000,3500000; 5880698,3880698 8717160,6717160; 6500000,3500000 7000000,3500000; 6537000,3880000 7737000,3880000; 6560000,2165000 6560000,2565000; 8717160,6717160 9000000,7400000; 9000000,7400000 9000000,9000000; via 5620558,2620558",true)
+}
+
+test "the rest of a corner that went is no point of the line" {
+    assert followed_as(r#"(via (at 5 5) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1) (uuid "64"))
+        (segment (start 5.37678 4.62322) (end 5 5) (width 0.25) (layer "F.Cu") (net 1) (uuid "65"))
+        (arc (start 5.37678 4.62322) (mid 5.45788 4.56903) (end 5.55355 4.55) (width 0.25) (layer "F.Cu") (net 1) (uuid "66"))
+        (segment (start 5.80279 4.55) (end 5.55355 4.55) (width 0.25) (layer "F.Cu") (net 1) (uuid "67"))
+        (segment (start 6.13132 4.55) (end 5.80279 4.55) (width 0.25) (layer "F.Cu") (net 1) (uuid "68"))
+        (arc (start 6.13132 4.55) (mid 6.24613 4.57284) (end 6.34345 4.63787) (width 0.25) (layer "F.Cu") (net 1) (uuid "69"))
+        (segment (start 6.95558 5.25) (end 6.34345 4.63787) (width 0.25) (layer "F.Cu") (net 1) (uuid "6a"))
+        (segment (start 5 5.32289) (end 5 5) (width 0.25) (layer "B.Cu") (net 1) (uuid "6b"))
+        (arc (start 5 5.32289) (mid 5.03806 5.51424) (end 5.14645 5.67645) (width 0.25) (layer "B.Cu") (net 1) (uuid "6c"))
+        (segment (start 9.71462 10.2446) (end 5.14645 5.67645) (width 0.25) (layer "B.Cu") (net 1) (uuid "6d"))"#,
+        [spot(5000000,5000000),spot(5000000,5000000),spot(5500000,4500000),spot(5500000,4500000),spot(5500000,4500000)],false,"5000000,5000000 5000000,5322890; 5000000,5000000 5500000,4500000; 5000000,5322890 5146450,5676450; 5146450,5676450 9714620,10244600; 5500000,4500000 5550000,4550000; 5550000,4550000 6131320,4550000; 6131320,4550000 6343450,4637870; 6343450,4637870 6955580,5250000; via 5500000,4500000",true)
+}
+
+// Also from the 17.4 editor: PNS::VIA has no bore but the plain drill, so
+// backdrilled vias are dragged and pushed as any others.
+test "a backdrilled via pushes a backdrilled one aside" {
+    let copper = r#"(via (at 4 4.5) (size 0.6) (drill 0.3) (backdrill (size 0.5) (layers "B.Cu" "In2.Cu")) (layers "F.Cu" "B.Cu") (net 1) (uuid "64"))
+        (segment (start 4 4.5) (end 4 3) (width 0.25) (layer "F.Cu") (net 1) (uuid "65"))
+        (segment (start 1.355 3.543) (end 1.355 4.343) (width 0.25) (layer "F.Cu") (net 2) (uuid "66"))
+        (via (at 1.355 4.343) (size 0.6) (drill 0.3) (backdrill (size 0.5) (layers "B.Cu" "In2.Cu")) (layers "F.Cu" "B.Cu") (net 2) (uuid "67"))
+        (segment (start 1.355 4.343) (end 1.542868 4.530868) (width 0.25) (layer "In1.Cu") (net 2) (uuid "68"))
+        (arc (start 1.542868 4.530868) (mid 1.699869 4.765836) (end 1.755 5.043) (width 0.25) (layer "In1.Cu") (net 2) (uuid "69"))
+        (segment (start 1.755 5.043) (end 1.755 5.543) (width 0.25) (layer "In1.Cu") (net 2) (uuid "6a"))"#
+    let way = [spot(4000000,4500000),spot(3500000,4500000),spot(2500000,4000000),spot(1500000,4000000),spot(1500000,4000000)]
+    let want = "1169028,4782919 1755000,5368891; 1220405,3325000 1355000,3325000; 1500000,4000000 2500000,3000000; 1755000,5368891 1755000,5543000; 2500000,3000000 4000000,3000000; 825000,3720405 1220405,3325000; 825000,3720405 825000,4438891; 825000,4438891 1169028,4782919; via 1169028,4782919; via 1500000,4000000"
+    assert followed_as(copper,way,true,want,true)
+}
+
+priv fn bored(copper: str,layers: str) -> str {
+    let via = r#"(via (at 4 4) (size 0.6) (drill 0.3) (backdrill (size 1) (layers LAYERS)) (layers "F.Cu" "B.Cu") (net 1) (uuid "64"))
+        (segment (start 4 4) (end 4 2) (width 0.25) (layer "In1.Cu") (net 1) (uuid "65"))
+        "#.replace("LAYERS",layers)
+    board_of("$via$copper")
+}
+
+const NEAR_BORE: str = r#"{"board":{"design_settings":{"rules":{"min_clearance":0.2,"min_hole_clearance":0.25,"min_hole_to_hole":0.25}}}}"#
+
+// Each place asked for anew, and the drag that goes on, must agree. True for each place that has room.
+priv fn room_along(src: str,xs: [i64],shove: bool) -> Vec<bool> fails { pcbnew.board.Bad } {
+    let out: Vec<bool> = []
+    let going = snapshot(pcbnew.board.parse(src)?)
+    let way: Vec<Point> = [spot(4000000,4000000)]
+    for x in xs {
+        way.push(spot(x,4000000))
+        let fresh = snapshot(pcbnew.board.parse(src)?)
+        assert via_follows(fresh,0,true)
+        let one = after_drag(fresh.board,preview_via_follow(mut fresh,0,way,NEAR_BORE,"",shove,true))
+        assert after_drag(going.board,preview_via_follow(mut going,0,way,NEAR_BORE,"",shove,true)) == one
+        out.push(one[0] != "refused")
+        // The via of the board is as wide as before.
+        let v = going.configured[0].board.items[0]
+        assert v.machined_hole == going.board.items[0].machined_hole && v.widest_hole == going.board.items[0].widest_hole
+        assert going.configured[0].board.vias[v.sub].machined == going.board.vias[v.sub].machined
+    }
+    move out
+}
+
+test "a dragged backdrilled via ends only where its wide bore has room" {
+    // Half of the bore, the clearance and half of the track are 0.875, for the plain via 0.625.
+    for shove in [true,false] {
+        for layer in ["F.Cu","In1.Cu","In2.Cu","B.Cu"] {
+            let line = r#"(segment (start 7 1) (end 7 7) (width 0.25) (layer "L") (net 2) (uuid "66"))"#.replace("L\"","$layer\"")
+            let cut = layer == "In2.Cu" || layer == "B.Cu"
+            assert room_along(bored(line,r#""B.Cu" "In2.Cu""#),[5000000,6125000,6130000,6370000,6000000],shove)? == [true,true,!cut,!cut,true]
+            // Drilled from the other side it is the other way round.
+            assert room_along(bored(line,r#""F.Cu" "In1.Cu""#),[6125000,6370000,6000000],shove)? == [true,cut,true]
+        }
+        // Too close at the start only.
+        let line = r#"(segment (start 3.2 1) (end 3.2 7) (width 0.25) (layer "B.Cu") (net 2) (uuid "66"))"#
+        assert room_along(bored(line,r#""B.Cu" "In2.Cu""#),[4070000,4080000,6000000,4000000],shove)? == [false,true,true,false]
+    }
+}
+
+test "the wide bores of dragged and pushed vias keep their distance" {
+    // From the bore to the other's copper on a machined layer: 0.5, 0.25 and 0.3. In the mode "Shove" it is pushed to 0.8 only.
+    let other = r#"(via (at 7 4) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 2) (uuid "66"))"#
+    let two = r#""B.Cu" "In2.Cu""#
+    assert room_along(bored(other,two),[5950000,5960000,6190000,5900000],false)? == [true,false,false,true]
+    assert room_along(bored(other,two),[5950000,6500000,3000000],true)? == [true,false,true]
+    // On layers that keep their copper only the holes count: 0.5, 0.25 and 0.15.
+    let blind = other.replace("(via ","(via blind ").replace("\"B.Cu\"","\"In1.Cu\"")
+    assert room_along(bored(blind,two),[6100000,6110000,6190000,6000000],false)? == [true,false,false,true]
+    // A plain via keeps clear of the wide bore of another one.
+    let wide = other.replace("(drill 0.3)",r#"(drill 0.3) (backdrill (size 1) (layers "F.Cu" "In1.Cu"))"#)
+    let snap = snapshot(pcbnew.board.parse(bored(wide,two).replace("(backdrill (size 1) (layers $two))",""))?)
+    let .Some(s) = preview_via_follow(mut snap,0,[spot(4000000,4000000),spot(6000000,4000000)],NEAR_BORE,"",false,true) else { assert false; return }
+    assert s.vias.len() == 1 && sketch_distance(s.vias[0].to,spot(7000000,4000000)) >= 1049000.0
+    // One's own track must only not be cut.
+    let own = r#"(segment (start 7 1) (end 7 7) (width 0.25) (layer "B.Cu") (net 1) (uuid "66"))"#
+    assert room_along(bored(own,two),[6370000,6380000,8000000],false)? == [true,false,true]
+    assert room_along(bored(own.replace("B.Cu","In1.Cu"),two),[6500000,6600000,8000000],false)? == [true,true,true]
+}
+
+test "two wide bores on opposite faces keep their distance" {
+    // The bores share no layer: 0.5, 0.25 and 0.5 between the holes, with a plain one 0.5, 0.25 and 0.15.
+    let far = r#"(via (at 7 4) (size 0.6) (drill 0.3) (backdrill (size 1) (layers "F.Cu" "In1.Cu")) (layers "F.Cu" "B.Cu") (net 2) (uuid "66"))"#
+    let two = r#""B.Cu" "In2.Cu""#
+    let one = far.replace(r#" (backdrill (size 1) (layers "F.Cu" "In1.Cu"))"#,"")
+    for shove in [false,true] {
+        assert room_along(bored(far,two),[5750000,5760000,5900000,5700000],shove)? == [true,false,false,true]
+        assert room_along(bored(one,two),[5750000,5760000,5900000,5700000],shove)? == [true,true,true,true]
+    }
+    // Pushed along, the other one comes to lie 1.1 mm or less away.
+    assert room_along(bored(far,two),[6500000,7000000,3000000],true)? == [false,false,true]
+}
+
+priv fn out_of_stack(copper: str,mouse: [Point],shove: bool) -> Vec<str> fails { pcbnew.board.Bad } {
+    let snap = snapshot(pcbnew.board.parse(board_of(copper))?)
+    // Only who asks for it can split a stack.
+    if !via_follows(snap,0,true) { assert preview_via_follow(mut snap,0,mouse,NEAR_BORE,"",shove,true).is_none() }
+    after_drag(snap.board,preview_via_follow(mut snap,0,mouse,NEAR_BORE,"",shove,true,true))
+}
+
+// From the 17.4 editor: D over two vias at one place drags one of them. What
+// is joined to either comes along, also on layers that only the other one has.
+// That leaves the net open, so `via_follows` keeps callers from it.
+test "one via leaves a stack and takes the tracks of both along" {
+    let copper = r#"(via blind (at 5 5) (size 0.6) (drill 0.3) (layers "F.Cu" "In1.Cu") (net 1) (uuid "64"))
+        (segment (start 5 5) (end 3 3) (width 0.25) (layer "In1.Cu") (net 1) (uuid "65"))
+        (segment (start 5 5) (end 5 7) (width 0.25) (layer "F.Cu") (net 1) (uuid "66"))
+        (segment (start 5 7) (end 7 9) (width 0.25) (layer "F.Cu") (net 1) (uuid "67"))
+        (via blind (at 5 5) (size 0.6) (drill 0.3) (layers "In1.Cu" "B.Cu") (net 1) (uuid "72"))"#
+    let way = [spot(5000000,5000000),spot(4500000,5500000),spot(4000000,6000000)]
+    for shove in [true,false] {
+        for text in [copper.clone(),copper.replace("(layer \"In1.Cu\")","(layer \"In2.Cu\")")] {
+            let now = out_of_stack(text,way,shove)?
+            for x in ["3000000,3000000 4000000,4000000","4000000,4000000 4000000,6000000","4000000,6000000 7000000,9000000","via 4000000,6000000","via 5000000,5000000"] { assert now.contains(x) }
+        }
+        // Two that share no layer: the track of the other one stays.
+        let apart = copper.replace(r#""In1.Cu" "B.Cu""#,r#""In2.Cu" "B.Cu""#).replace("(layer \"In1.Cu\")","(layer \"In2.Cu\")")
+        assert out_of_stack(apart,way,shove)?.contains("3000000,3000000 5000000,5000000")
+    }
+}
+
+test "a via beside the one it was stacked with keeps the distance of the holes only" {
+    let copper = r#"(via blind (at 4.5 5) (size 0.6) (drill 0.3) (layers "F.Cu" "In1.Cu") (net 1) (uuid "64"))
+        (segment (start 4.5 5) (end 2 7.5) (width 0.25) (layer "F.Cu") (net 1) (uuid "65"))
+        (via blind (at 4.5 5) (size 0.6) (drill 0.3) (layers "In1.Cu" "B.Cu") (net 1) (uuid "6f"))"#
+    let now = out_of_stack(copper,[spot(4500000,5000000),spot(4500000,5500000)],false)?
+    assert now.contains("via 4500000,5550003") && now.contains("via 4500000,5000000")
+}
+
+// KiCad pushes one via of another net out of its stack and leaves that net open.
+test "a drag does not tear a stack of another net apart" {
+    let copper = r#"(via (at 4 4) (size 0.6) (drill 0.3) (layers "F.Cu" "In1.Cu") (net 1) (uuid "64"))
+        (via blind (at 6 4) (size 0.6) (drill 0.3) (layers "F.Cu" "In1.Cu") (net 2) (uuid "65"))
+        OTHER"#
+    let below = r#"(via blind (at 6 4) (size 0.6) (drill 0.3) (layers "In1.Cu" "B.Cu") (net 2) (uuid "66"))"#
+    let way = [spot(4000000,4000000),spot(5000000,4000000),spot(5500000,4000000)]
+    let alone = out_of_stack(copper.replace("OTHER",""),way,true)?
+    assert alone.contains("via 5500000,4000000") && !alone.contains("via 6000000,4000000")
+    let now = out_of_stack(copper.replace("OTHER",below),way,true)?
+    let still: u64 = 0
+    for x in now { if x == "via 6000000,4000000" { still += 1 } }
+    assert still == 2 && !now.contains("via 5500000,4000000") && !now.contains("via 4000000,4000000")
+}

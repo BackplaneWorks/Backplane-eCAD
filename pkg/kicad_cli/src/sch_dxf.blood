@@ -276,99 +276,14 @@ priv fn nearest(inks: [Ink], c: kicad_plot.Color) -> u64 {
     best
 }
 
-struct Dxf {
-    out: std.bytes.Bytes
-    unit: f64
-    id: u64 = 512
-    layer: str = "BLACK"
-    style: str = "CONTINUOUS"
-}
-
-priv fn ltype(mut out: std.bytes.Bytes, id: str, name: str, count: u64, period: str, pattern: [str]) {
-    out.push_str("0\nLTYPE\n5\n$id\n330\n1\n100\nAcDbSymbolTableRecord\n100\nAcDbLinetypeTableRecord\n2\n$name\n70\n0\n3\n$name\n72\n65\n73\n$count\n40\n$period\n")
-    for part in pattern { out.push_str("49\n$part\n74\n0\n") }
-}
-
-priv fn header(mut out: std.bytes.Bytes, inks: [Ink], bw: bool) {
-    out.push_str("0\nSECTION\n2\nHEADER\n9\n$$ACADVER\n1\nAC1018\n9\n$$HANDSEED\n5\nFFFFFFFF\n9\n$$ANGBASE\n50\n0\n9\n$$ANGDIR\n70\n1\n9\n$$MEASUREMENT\n70\n1\n9\n$$INSUNITS\n70\n4\n0\nENDSEC\n0\nSECTION\n2\nTABLES\n")
-    out.push_str("0\nTABLE\n2\nLTYPE\n5\n1\n330\n0\n100\nAcDbSymbolTable\n70\n7\n")
-    ltype(mut out,"2","ByBlock",0,"0",[])
-    ltype(mut out,"3","ByLayer",0,"0",[])
-    ltype(mut out,"4","CONTINUOUS",0,"0",[])
-    ltype(mut out,"5","DASHDOT",4,"2",["1.25","-0.25","0.25","-0.25"])
-    ltype(mut out,"6","DASHED",2,"0.75",["0.5","-0.25"])
-    ltype(mut out,"7","DOTTED",2,"0.2",["0","-0.2"])
-    ltype(mut out,"8","DIVIDE",6,"2.5",["1.25","-0.25","0.25","-0.25","0.25","-0.25"])
-    let n = if bw { 2 } else { inks.len() + 1 }
-    out.push_str("0\nENDTAB\n0\nTABLE\n2\nLAYER\n5\n9\n330\n0\n100\nAcDbSymbolTable\n70\n$n\n")
-    for i in 0..n {
-        let layer = if i == 0 { "0" } else { inks[i-1].name.clone() }
-        let code = if i == 0 { 7 } else { inks[i-1].aci }
-        out.push_str("0\nLAYER\n5\n")
-        out.push_hex(16+i,1,.Upper)
-        out.push_str("\n330\n9\n100\nAcDbSymbolTableRecord\n100\nAcDbLayerTableRecord\n2\n$layer\n70\n0\n62\n$code\n6\nCONTINUOUS\n")
-    }
-    out.push_str("0\nENDTAB\n0\nTABLE\n2\nBLOCK_RECORD\n5\nA\n330\n0\n100\nAcDbSymbolTable\n70\n2\n")
-    for i in 0..2 {
-        let name = if i == 0 { "*Model_Space" } else { "*Paper_Space" }
-        let id = if i == 0 { "B" } else { "C" }
-        out.push_str("0\nBLOCK_RECORD\n5\n$id\n330\nA\n100\nAcDbSymbolTableRecord\n100\nAcDbBlockTableRecord\n2\n$name\n")
-    }
-    out.push_str("0\nENDTAB\n0\nENDSEC\n0\nSECTION\n2\nBLOCKS\n")
-    for i in 0..2 {
-        let name = if i == 0 { "*Model_Space" } else { "*Paper_Space" }
-        let owner = if i == 0 { "B" } else { "C" }
-        let begin = if i == 0 { "110" } else { "112" }
-        let end = if i == 0 { "111" } else { "113" }
-        out.push_str("0\nBLOCK\n5\n$begin\n330\n$owner\n100\nAcDbEntity\n8\n0\n100\nAcDbBlockBegin\n2\n$name\n70\n0\n10\n0\n20\n0\n30\n0\n3\n$name\n1\n\n0\nENDBLK\n5\n$end\n330\n$owner\n100\nAcDbEntity\n8\n0\n100\nAcDbBlockEnd\n")
-    }
-    out.push_str("0\nENDSEC\n0\nSECTION\n2\nENTITIES\n")
-}
-
-priv fn Dxf.entity(mut d: Dxf, kind: str, sub: str, owner: u64) {
-    d.out.push_str("0\n$kind\n5\n")
-    d.out.push_hex(d.id,1,.Upper)
-    d.id += 1
-    d.out.push_str("\n330\n")
-    d.out.push_hex(owner,1,.Upper)
-    d.out.push_str("\n100\nAcDbEntity\n8\n")
-    d.out.push_str(d.layer)
-    d.out.push_str("\n6\n")
-    d.out.push_str(d.style)
-    d.out.push_byte('\n')
-    if !sub.is_empty() { d.out.push_str("100\n$sub\n") }
-}
-
-priv fn Dxf.num(mut d: Dxf, tag: str, v: f64) {
-    d.out.push_str(tag)
-    d.out.push_byte('\n')
-    kicad_plot.push_fixed(mut d.out,v,if tag == "40" { 14 } else { 8 })
-    d.out.push_byte('\n')
-}
-
-priv fn Dxf.pos(mut d: Dxf, x: f64, y: f64) {
-    d.num("10",x*d.unit)
-    d.num("20",-y*d.unit)
-    d.out.push_str("30\n0\n")
-}
-
-priv fn Dxf.line(mut d: Dxf, a: kicad_plot.P, b: kicad_plot.P) {
-    if a.x == b.x && a.y == b.y { return }
-    d.entity("LINE","AcDbLine",11)
-    d.pos(a.x.to_f64(),a.y.to_f64())
-    d.num("11",b.x.to_f64()*d.unit)
-    d.num("21",-b.y.to_f64()*d.unit)
-    d.out.push_str("31\n0\n")
-}
-
-priv fn Dxf.path(mut d: Dxf, pts: [kicad_plot.P], closed: bool) {
+fn BoardDxf.path(mut d: BoardDxf, pts: [kicad_plot.P], closed: bool) {
     if pts.len() < 2 { return }
     for i in 1..pts.len() { d.line(pts[i-1],pts[i]) }
     if closed { d.line(pts[pts.len()-1],pts[0]) }
 }
 
 // DXF_PLOTTER::PlotPoly for a filled shape with a line: the shape and a round stroke on each side in one outline.
-priv fn Dxf.filled(mut d: Dxf, pts: [kicad_plot.P], width: i64) {
+fn BoardDxf.filled(mut d: BoardDxf, pts: [kicad_plot.P], width: i64) {
     let base = kicad_plot.PolySet.new()
     base.add(pts)
     let strokes = kicad_plot.PolySet.new()
@@ -377,38 +292,9 @@ priv fn Dxf.filled(mut d: Dxf, pts: [kicad_plot.P], width: i64) {
     if !all.polys.is_empty() { d.path(all.polys[0][0],true) }
 }
 
-priv fn Dxf.circle(mut d: Dxf, at: kicad_plot.P, diameter: i64, fill: bool) {
-    let r = diameter.to_f64() * 0.5
-    if r <= 0.0 {
-        d.entity("POINT","AcDbPoint",11)
-        d.pos(at.x.to_f64(),at.y.to_f64())
-    } else if !fill {
-        d.entity("CIRCLE","AcDbCircle",11)
-        d.pos(at.x.to_f64(),at.y.to_f64())
-        d.num("40",r*d.unit)
-    } else {
-        // Two semicircles of width r swept around a centreline of radius r/2.
-        let parent = d.id
-        d.entity("POLYLINE","AcDb2dPolyline",11)
-        d.out.push_str("66\n1\n10\n0\n20\n0\n30\n0\n70\n1\n")
-        d.num("40",r*d.unit)
-        d.num("41",r*d.unit)
-        for i in 0..2 {
-            d.entity("VERTEX","AcDbVertex",parent)
-            d.out.push_str("100\nAcDb2dVertex\n")
-            d.pos(at.x.to_f64() + (if i == 0 { -r } else { r }) * 0.5,at.y.to_f64())
-            d.out.push_str("42\n1.0\n")
-        }
-        d.entity("SEQEND","",parent)
-    }
-}
-
-priv fn Dxf.rect(mut d: Dxf, a: kicad_plot.P, b: kicad_plot.P) {
-    if a.x == b.x && a.y == b.y {
-        d.entity("POINT","AcDbPoint",11)
-        d.pos(a.x.to_f64(),a.y.to_f64())
-        return
-    }
+fn BoardDxf.rect(mut d: BoardDxf, a: kicad_plot.P, b: kicad_plot.P) {
+    // Of nothing it is a point.
+    if a.x == b.x && a.y == b.y { d.circle(a,0,false); return }
     let p = kicad_plot.P { x: a.x, y: b.y }
     let q = kicad_plot.P { x: b.x, y: a.y }
     d.line(a,p)
@@ -418,14 +304,21 @@ priv fn Dxf.rect(mut d: Dxf, a: kicad_plot.P, b: kicad_plot.P) {
 }
 
 priv fn draw_dxf(c: kicad_plot.Canvas, mut font: kicad_plot.Font, inks: [Ink], bw: bool) -> Option<std.bytes.Bytes> {
-    let d = Dxf { out: std.bytes.Bytes.with_capacity(1048576), unit: 1.0 / c.per_mm }
-    header(mut d.out, inks, bw)
+    // The table has every colour KiCad knows a name for.
+    let rows: Vec<Row> = []
+    for ink in inks { if !bw || rows.is_empty() { rows.push(Row { name: ink.name.clone(), aci: ink.aci }) } }
+    let d = begun(rows, false, 1.0 / c.per_mm)
+    d.layer = "BLACK"
+    d.enter(d.layer.clone(), kicad_plot.as_drawn())
     let styles: Vec<str> = ["CONTINUOUS","DASHED","DOTTED","DASHDOT","DIVIDE"]
     for i in 0..c.ops.len() {
         let op = c.ops[i]
-        if !bw { d.layer = inks[nearest(inks,op.pen.color)].name.clone() }
         if op.pen.dash >= styles.len() { return .None }
-        d.style = styles[op.pen.dash].clone()
+        let layer = inks[nearest(inks,op.pen.color)].name.clone()
+        if layer != d.layer || styles[op.pen.dash] != d.style {
+            d.style = styles[op.pen.dash].clone()
+            d.enter(layer, kicad_plot.as_drawn())
+        }
         match op.shape {
             .Path(pts) => d.path(pts,false),
             .Poly(pts) => {
@@ -449,16 +342,7 @@ priv fn draw_dxf(c: kicad_plot.Canvas, mut font: kicad_plot.Font, inks: [Ink], b
                 d.rect(kicad_plot.P { x, y },kicad_plot.P { x: x+w, y: y+h })
             }
             .Circle(at,diameter) => d.circle(at,diameter,op.fill),
-            .Arc(at,r,start,sweep) => {
-                if r > 0.0 {
-                    d.entity("ARC","AcDbCircle",11)
-                    d.pos(at.x.to_i64().to_f64(),at.y.to_i64().to_f64())
-                    d.num("40",r*d.unit)
-                    d.out.push_str("100\nAcDbArc\n")
-                    d.num("50",if sweep > 0.0 { -start-sweep } else { -start })
-                    d.num("51",if sweep > 0.0 { -start } else { -start-sweep })
-                }
-            }
+            .Arc(at,r,start,sweep) => d.arc(kicad_plot.PF { x: at.x.to_i64().to_f64(), y: at.y.to_i64().to_f64() },r,start,sweep),
             .Text(t) => {
                 if t.face == 0 {
                     for seg in font.strokes(t,op.pen.width) { d.line(seg.a,seg.b) }
@@ -473,8 +357,7 @@ priv fn draw_dxf(c: kicad_plot.Canvas, mut font: kicad_plot.Font, inks: [Ink], b
             _ => return .None
         }
     }
-    d.out.push_str("0\nENDSEC\n0\nEOF\n")
-    .Some(d.out)
+    .Some(finished(move d, rows.len()))
 }
 
 pub fn schematic_dxf(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Process } {
@@ -501,7 +384,7 @@ pub fn schematic_dxf(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
         done.push((kicad_cli.paths.join(dir, "${page.root}${sheet_tail(page.below)}.dxf"), dxf))
     }
     if !font.trouble.is_empty() { return give_up(font.trouble) }
-    for (path, data) in move done { if !save(path, move data) { return 1 } }
+    if !save_sheets(dir, move done) { return 2 }
     for n in font.notes { std.sys.Stdio.eprintln("warning: $n") }
     let _ = try std.sys.Stdio.write_out("Done.\n")
     0
@@ -517,14 +400,15 @@ test "schematic DXF uses millimetres, legacy colors and owned semicircles" {
     let inks = palette()
     let .Some(bytes) = draw_dxf(c,mut font,inks,false) else { assert(false); return }
     let text = bytes.into_str_lossy()
-    assert(text.contains("$$INSUNITS\n70\n4\n"))
-    assert(text.contains("POLYLINE\n5\n200\n330\nB\n100\nAcDbEntity\n8\nLIGHTGREEN\n"))
-    assert(text.contains("VERTEX\n5\n201\n330\n200\n"))
-    assert(text.contains("10\n1.75000000\n20\n-3.00000000\n"))
-    assert(text.contains("10\n2.25000000\n20\n-3.00000000\n"))
-    assert(text.contains("SEQEND\n5\n203\n330\n200\n"))
-    assert(text.contains("10\n1.00000000\n20\n-2.00000000\n"))
-    assert(text.contains("50\n-100.00000000\n51\n-10.00000000\n"))
+    assert text.contains("$$INSUNITS\n  70\n4\n")
+    // The 249 colours come first in the file, so the first thing drawn has the number after theirs.
+    assert text.contains("POLYLINE\n  5\n121\n330\n113\n100\nAcDbEntity\n  8\nLIGHTGREEN\n")
+    assert text.contains("VERTEX\n  5\n122\n330\n121\n")
+    assert text.contains(" 10\n1.75\n 20\n-3.\n")
+    assert text.contains(" 10\n2.25\n 20\n-3.\n")
+    assert text.contains("SEQEND\n  5\n124\n330\n121\n")
+    assert text.contains(" 10\n1.\n 20\n-2.\n")
+    assert text.contains(" 50\n-100.00000000\n 51\n-10.00000000\n")
 }
 
 priv fn lines_of(pts: Vec<kicad_plot.P>) -> u64 {
@@ -552,4 +436,13 @@ test "sch export dxf refuses what is no schematic" {
         assert schematic_dxf(["sch","export","dxf","/a.kicad_sch"]) == 3
         assert schematic_dxf(["sch","export","dxf","/b.kicad_sch"]) == 3
     }
+}
+
+test "white stays white in a black and white DXF" {
+    let c = kicad_plot.Canvas.new(10000.0)
+    c.pen.color = kicad_plot.rgb(255,255,255)
+    c.rect(kicad_plot.P { x: 0, y: 0 },kicad_plot.P { x: 10000, y: 20000 },false,0)
+    let font = kicad_plot.Font.new()
+    let .Some(bytes) = draw_dxf(c,mut font,palette(),true) else { assert(false); return }
+    assert bytes.into_str_lossy().contains("AcDbEntity\n  8\nWHITE\n")
 }

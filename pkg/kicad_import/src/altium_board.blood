@@ -13,18 +13,43 @@ enum Origin { Track(TrackRecord), Arc(Arc), Fill(Fill), Region(Area, u64) }
 
 pub struct Model { id: str, name: str, stream: str }
 
+/// Project-level netclass settings populated by a PCB importer for `.kicad_pro`.
+/// Negative nm values mean "unset" (keep KiCad's default on Default, omit on sparse classes).
+pub struct ProNetClass {
+    name: str, full: bool = true
+    clearance: i64 = -1, track_width: i64 = -1, via_diameter: i64 = -1, via_drill: i64 = -1
+    microvia_diameter: i64 = -1, microvia_drill: i64 = -1
+    diff_pair_gap: i64 = -1, diff_pair_width: i64 = -1
+}
+
+/// Project-level board design rules and netclass settings populated by a PCB importer for `.kicad_pro`.
+pub struct ProSettings {
+    has_rules: bool = false
+    omit_meta_filename: bool = false
+    keep_default_priority: bool = false
+    has_min_via_annular_width: bool = false
+    min_clearance: i64 = -1, min_copper_edge_clearance: i64 = -1, min_hole_clearance: i64 = -1
+    min_hole_to_hole: i64 = -1, min_microvia_diameter: i64 = -1, min_microvia_drill: i64 = -1
+    min_silk_clearance: i64 = -1, min_through_hole_diameter: i64 = -1, min_track_width: i64 = -1
+    min_via_annular_width: i64 = -1, min_via_diameter: i64 = -1, solder_mask_to_copper_clearance: i64 = -1
+    zone_min_clearance: i64 = -1
+    defaults_nm: Vec<(str, i64)> = [], track_widths: Vec<i64> = [], via_dimensions: Vec<(i64, i64)> = []
+    classes: Vec<ProNetClass> = [], patterns: Vec<(str, str)> = [], text_variables: Vec<(str, str)> = []
+}
+
 pub struct Board {
     layers: Map<u64, i64>, given: Map<str, str>, chosen: Set<str>, late: Vec<str>, known: Vec<Foot>, dru: str = "", tiers: Vec<Tier>, stack: Vec<u64>, copper: i64 = 2, enabled: Layers, names: Map<i64, str>, kinds: Map<i64, str>
     layer_names: Vec<(str, i64)>, spots: Map<i64, u64>
     origin: kicad_plot.P, thick: i64 = 0, outline: Ring, cutouts: Vec<Ring>, jogs: u64 = 0, jog_most: f64 = 0.0
     nets: Vec<str>, net_of: Vec<u64>, rules: Vec<Rule>, openings: Map<u64, Vec<Opening>>, models: Vec<Model>
-    foots: Vec<Foot>, parts: u64 = 0, drawn: Vec<Drawn>, words: Vec<Words>, dimensions: Vec<Dimension>, vias: Vec<Via>, tracks: Vec<Track>, zones: Vec<Zone>
+    foots: Vec<Foot>, parts: u64 = 0, drawn: Vec<Drawn>, words: Vec<Words>, images: Vec<RefImage> = [], dimensions: Vec<Dimension>, vias: Vec<Via>, tracks: Vec<Track>, zones: Vec<Zone>
     polygons: Vec<i64>, highest: i64 = 0, planes: Vec<(u64, u64)>
     loose: Vec<Loose>, loose_vias: Vec<(u64, ViaRecord)>, notes: Vec<Note>
     mask: i64 = 0, paste: i64 = 0, tunings: Vec<Tuning>, groups: Vec<Group> = [], grid_too: bool = true, tinted: bool = false, said: Vec<str> = [], bundles: Vec<Bundle> = [], clusters: Vec<Cluster> = [], page: Option<(f64, f64)> = .None, plies: Vec<Ply> = []
     /// `paper` is KiCad's word for the sheet when it is not A4, `title` what its title block says. `bare` when only the enabled layers are listed.
     /// `plot` are settings for plotting other than the usual ones, `grid` the origin of the grid when it is one of its own.
     paper: str = "", title: Vec<(str, str)> = [], bare: bool = false, plot: Vec<(str, str)> = [], tents: bool = true, mask_least: i64 = 0, share: f64 = 0.0, grid: Option<kicad_plot.P> = .None, targets: Vec<Target> = []
+    pro: ProSettings = ProSettings {}
 }
 
 fn Board.new() -> Board {
@@ -130,20 +155,39 @@ fn Board.set_layers(mut b: Board, r: BoardRecord) fails { Broken } {
         b.stack.push(id)
         id = std.num.max(r.tiers[id - 1].next, 0).to_u64()
     }
-    // KiCad adds an unused layer to an odd number of them.
-    if b.stack.len() % 2 != 0 || b.stack.len() < 2 { fail broken("") }
-    b.copper = b.stack.len().to_i64()
+    // KiCad adds an unused copper layer (and locked 0-thickness dielectric) before B.Cu when the count is odd.
+    if b.stack.is_empty() || b.stack.len() > 60 { fail broken("") }
+    let last = r.tiers[b.stack[b.stack.len() - 1] - 1].next
+    let odd = b.stack.len() % 2 != 0
+    if last != 0 && !odd { fail broken("Board6 stream, unexpected id while parsing last stackup layer") }
+    b.copper = if odd { b.stack.len().to_i64() + 1 } else { b.stack.len().to_i64() }
     let kicad = copper_of(b.copper)
     for k in kicad { b.enabled.put(k) }
-    let last = r.tiers[b.stack[b.stack.len() - 1] - 1].next
-    if last != 0 { fail broken("") }
+    b.tiers = r.tiers.clone()
+    if last != 0 {
+        // The way through the layers leads out of the list: the back stays as KiCad makes it.
+        b.tiers.push(Tier { id: 0, name: "", next: 0, prev: 0, copper: 35000, constant: 4.5, thick: 0, material: "FR4", tangent: 0.02, used: true, kind: 0 })
+        b.stack.push(b.tiers.len())
+    } else if odd {
+        b.tiers.push(Tier { id: 0, name: "[unused]", next: 0, prev: 0, copper: 0, constant: 4.5, thick: 0, material: "FR4", tangent: 0.02, used: true, kind: 0, locked: true })
+        let unused_idx = b.tiers.len()
+        let end = b.stack.len() - 1
+        let tail = b.stack[end]
+        b.stack[end] = unused_idx
+        b.stack.push(tail)
+    }
     let total: i64 = 20000
     for i in 0..b.stack.len() {
-        let t = r.tiers[b.stack[i] - 1]
-        b.layers.insert(b.stack[i], kicad[i])
+        let aid = b.stack[i]
+        let t = b.tiers[aid - 1]
+        if t.id == 0 && t.name.is_empty() { total += t.copper; continue }
         b.names.insert(kicad[i], t.name.clone())
-        if t.copper == 0 { b.kinds.insert(kicad[i], "jumper") } else if is_plane(b.stack[i]) { b.kinds.insert(kicad[i], "power") }
-        if b.stack[i] >= A_TOP && b.stack[i] <= A_BOTTOM { b.spots.insert(kicad[i], b.stack[i] - A_TOP) }
+        if t.id == 0 { continue }
+        // KiCad counts through 32 layers here: the last of those is the back, and deeper ones have no place but the last of all.
+        let to = if i + 1 == b.stack.len() || i == 31 { B_CU } else if i > 31 { LOST } else { kicad[i] }
+        b.layers.insert(aid, to)
+        if t.copper == 0 { b.kinds.insert(kicad[i], "jumper") } else if is_plane(aid) { b.kinds.insert(kicad[i], "power") }
+        if aid >= A_TOP && aid <= A_BOTTOM && to >= 0 && aid - A_TOP >= (b.spots.lookup(to) ?? 0) { b.spots.insert(to, aid - A_TOP) }
         total += t.copper
         if i + 1 < b.stack.len() { total += t.thick }
     }
@@ -162,7 +206,6 @@ fn Board.set_layers(mut b: Board, r: BoardRecord) fails { Broken } {
         if k >= 0 { b.names.insert(k, t.name.clone()) }
     }
     if r.lost > 0 { b.tell(2, "Board outline has ${r.lost} vertices outside the coordinate range; they were dropped.") }
-    b.tiers = r.tiers.clone()
 }
 
 /// KiCad's layer of a name, its own or the usual one; -1 for none.
@@ -229,6 +272,23 @@ fn Board.read_rules(mut b: Board, mut r: Reader, classes: [Class]) fails { Broke
     b.rules = in_priority(b.rules)
     if b.rule(Kind.Solder) is .Some(x) { b.mask = x.solder }
     if b.rule(Kind.Paste) is .Some(x) { b.paste = x.paste }
+    b.pro.has_rules = true
+    let def_nc = ProNetClass { name: "Default", full: true }
+    let def_touched = false
+    if b.rule(Kind.Clearance) is .Some(x) { b.pro.min_clearance = x.gap; def_nc.clearance = x.gap; def_touched = true }
+    if b.rule(Kind.Width) is .Some(x) { b.pro.min_track_width = x.least; def_nc.track_width = x.preferred; def_touched = true }
+    if b.rule(Kind.Vias) is .Some(x) {
+        b.pro.min_via_diameter = x.least_width
+        b.pro.min_through_hole_diameter = x.least_hole
+        def_nc.via_diameter = x.width
+        def_nc.via_drill = x.hole
+        def_touched = true
+    }
+    if b.rule(Kind.HoleToHole) is .Some(x) { b.pro.min_hole_to_hole = x.gap }
+    if b.rule(Kind.Outline) is .Some(x) { b.pro.min_copper_edge_clearance = x.gap }
+    if def_touched { b.pro.classes.push(def_nc) }
+    b.apply_altium_classes(classes)
+    if b.pro.classes.is_empty() && b.pro.patterns.is_empty() { b.pro.keep_default_priority = true }
     // KiCad goes through the kinds in the order Altium numbers them.
     for kind in [Kind.Clearance, Kind.Width, Kind.Vias] {
         for x in b.rules.clone() {
@@ -238,6 +298,38 @@ fn Board.read_rules(mut b: Board, mut r: Reader, classes: [Class]) fails { Broke
             for c in classes { if c.kind == 0 && c.name == name { there = true } }
             if !there { b.tell(0, "Altium rule '${x.name}' applies to netclass '$name', which this board does not define. Its constraint is not imported.") }
         }
+    }
+}
+
+fn Board.apply_altium_classes(mut b: Board, classes: [Class]) {
+    let seen_nc: Set<str> = Set.new()
+    seen_nc.insert("Default")
+    let pat_seen: Set<str> = Set.new()
+    let extra: Vec<ProNetClass> = []
+    for c in classes {
+        if c.kind != 0 || c.name.is_empty() { continue }
+        for m in c.members {
+            let pk = "$m\x00${c.name}"
+            if pat_seen.insert(pk) { b.pro.patterns.push((m.clone(), c.name.clone())) }
+        }
+        if seen_nc.contains(c.name) { continue }
+        seen_nc.insert(c.name.clone())
+        let nc = ProNetClass { name: c.name.clone(), full: false }
+        for x in b.rules.clone() {
+            if !x.enabled || !all_scope(x.two) || x.one != "InNetClass('${c.name}')" { continue }
+            match x.kind {
+                .Clearance => { if nc.clearance < 0 { nc.clearance = x.gap } }
+                .Width => { if nc.track_width < 0 { nc.track_width = x.preferred } }
+                .Vias => { if nc.via_diameter < 0 { nc.via_diameter = x.width; nc.via_drill = x.hole } }
+                _ => {}
+            }
+        }
+        extra.push(nc)
+    }
+    if !extra.is_empty() {
+        if b.pro.classes.is_empty() { b.pro.classes.push(ProNetClass { name: "Default", full: true }) }
+        extra.sort_by() { a, b => a.name.cmp(b.name) }
+        for nc in extra { b.pro.classes.push(nc.clone()) }
     }
 }
 
@@ -394,4 +486,22 @@ fn Board.leader(mut b: Board, d: DimensionRecord) {
     words.across = -1
     words.down = 1
     b.words.push(words)
+}
+
+test "Altium odd copper layer stacks add an unused copper layer and locked dielectric" {
+    let t1 = Tier { id: 1, name: "L1", next: 0, prev: 0, copper: 43000, constant: 3.95, thick: 74000, material: "VT47", tangent: 0.02, used: true, kind: 0 }
+    let t2 = Tier { id: 2, name: "L2", next: 3, prev: 1, copper: 18000, constant: 4.12, thick: 102000, material: "FR4", tangent: 0.02, used: true, kind: 0 }
+    let t3 = Tier { id: 3, name: "L3", next: 0, prev: 2, copper: 18000, constant: 4.0, thick: 0, material: "FR4", tangent: 0.02, used: true, kind: 0 }
+    let t4 = Tier { id: 4, name: "L4", next: 0, prev: 0, copper: 0, constant: 0.0, thick: 0, material: "", tangent: 0.0, used: false, kind: 0 }
+    let b1 = Board.new()
+    b1.set_layers(BoardRecord { origin: pt(0, 0), layers: 1, tiers: [t1.clone(), t2.clone(), t3.clone(), t4.clone()], corners: [], lost: 0 })?
+    assert b1.copper == 2 && b1.thick == 63000 && b1.layer(1) == B_CU
+    assert b1.names.lookup(F_CU) == .Some("[unused]") && b1.names.lookup(B_CU) == .Some("L1")
+    let out1 = b1.text("", [])
+    assert out1.contains("(0 \"F.Cu\" signal \"[unused]\")") && out1.contains("(thickness 0 locked)")
+    let t1b = t1.clone(); t1b.next = 2
+    let b3 = Board.new()
+    b3.set_layers(BoardRecord { origin: pt(0, 0), layers: 3, tiers: [t1b, t2, t3, t4], corners: [], lost: 0 })?
+    assert b3.copper == 4 && b3.layer(1) == F_CU && b3.layer(2) == 4 && b3.layer(3) == B_CU
+    assert b3.names.lookup(6) == .Some("[unused]") && b3.names.lookup(B_CU) == .Some("L3")
 }

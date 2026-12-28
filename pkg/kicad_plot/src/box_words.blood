@@ -31,6 +31,12 @@ pub struct BoxWords {
     pub style: str
     /// Whether the letters are cut out of the filled box.
     pub cut_out: bool
+    /// The text as the file has it.
+    pub raw: str
+    /// The width its border has, or would have.
+    pub width: i64
+    /// What KiCad fills for it: its corners, but for one given by two of them always upright.
+    pub plate: Vec<P>
 }
 
 fn BoardPlot.box_words(mut b: BoardPlot, i: u64, part: u64) -> BoxWords fails { Unsupported } {
@@ -44,12 +50,18 @@ fn BoardPlot.box_words(mut b: BoardPlot, i: u64, part: u64) -> BoxWords fails { 
     let stroke = b.d.kid(i, "stroke")
     let (w, h) = b.text_size(i)
     let outline: Vec<P> = []
-    if r.free { for p in b.d.outline(i) { outline.push(b.placed(part, p)) } }
+    if r.free { outline = b.box_points(i, part) }
+    let plate = outline.clone()
+    if !r.free {
+        let q = r.level
+        plate = [P { x: q.x, y: q.y }, P { x: q.right(), y: q.y }, P { x: q.right(), y: q.bottom() }, P { x: q.x, y: q.bottom() }]
+    }
+    let width = if stroke == NO_BOX { -1 } else { b.d.length(stroke, "width") }
     BoxWords {
         node: i, part: if part == NO_BOX { .None } else { .Some(part) }, layer: name, text, at, angle, size: P { x: w, y: h }, pen: b.pen_of(i), given: b.stored_pen(f)
-        left: b.d.flag(j, "left"), right: b.d.flag(j, "right"), top: b.d.flag(j, "top"), bottom: b.d.flag(j, "bottom"), mirror: b.d.flag(j, "mirror")
+        left: b.d.flag(j, "left"), right: b.d.flag(j, "right"), top: b.d.flag(j, "top"), bottom: b.d.flag(j, "bottom"), mirror: b.reads_back(i)
         bold: b.d.flag(f, "bold"), italic: b.d.flag(f, "italic"), family: if b.is_stroked(f) { "" } else { b.d.string(f, "face") }, corners: r.corners.clone(), outline
-        border: if b.has_border(i) { .Some(if stroke == NO_BOX { -1 } else { b.d.length(stroke, "width") }) } else { .None }, style: b.d.string(stroke, "type"), cut_out: b.is_cut_out(i)
+        border: if b.has_border(i) { .Some(width) } else { .None }, style: b.d.string(stroke, "type"), cut_out: b.is_cut_out(i), raw: raw.clone(), width, plate: move plate
     }
 }
 
@@ -60,6 +72,28 @@ pub fn BoardPlot.text_boxes(mut b: BoardPlot) -> Vec<BoxWords> fails { Unsupport
     for k in 0..b.parts.len() { for t in b.parts[k].shapes { if is_text_box(b.d.name(t.node)) { all.push((t.node, k)) } } }
     let out: Vec<BoxWords> = []
     for x in all { if !b.is_hidden(x.0) { out.push(b.box_words(x.0, x.1)?) } }
+    move out
+}
+
+/// The text boxes of the parts as they lie in their packages: each part at the origin and not turned, with
+/// `over` parts on the back seen from there.
+pub fn BoardPlot.package_boxes(mut b: BoardPlot, over: bool) -> Vec<BoxWords> fails { Unsupported } {
+    let out: Vec<BoxWords> = []
+    for k in 0..b.parts.len() {
+        let all: Vec<u64> = []
+        for t in b.parts[k].shapes { if is_text_box(b.d.name(t.node)) && b.d.name(t.node) != "table_cell" && !b.is_hidden(t.node) { all.push(t.node) } }
+        if all.is_empty() { continue }
+        let (at, angle) = (b.parts[k].at, b.parts[k].angle)
+        b.parts[k].at = P { x: 0, y: 0 }
+        b.parts[k].angle = 0.0
+        b.at_home = true
+        b.over = over && b.parts[k].back
+        for i in all { out.push(b.box_words(i, k)?) }
+        b.at_home = false
+        b.over = false
+        b.parts[k].at = at
+        b.parts[k].angle = angle
+    }
     move out
 }
 

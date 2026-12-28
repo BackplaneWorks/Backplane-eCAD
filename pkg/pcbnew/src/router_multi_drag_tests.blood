@@ -1,0 +1,167 @@
+namespace pcbnew.router;
+
+// Two lines side by side, a slanted track, and a wall far above.
+const BUS: str = r#"(kicad_pcb (version 20261031)
+    (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+    (segment (start 2 3) (end 3 4) (width 0.2) (layer "F.Cu") (net "A") (uuid "a0"))
+    (segment (start 3 4) (end 9 4) (width 0.2) (layer "F.Cu") (net "A") (uuid "a1"))
+    (segment (start 9 4) (end 10 3) (width 0.2) (layer "F.Cu") (net "A") (uuid "a2"))
+    (segment (start 2 4) (end 3 5) (width 0.2) (layer "F.Cu") (net "B") (uuid "b0"))
+    (segment (start 3 5) (end 9 5) (width 0.2) (layer "F.Cu") (net "B") (uuid "b1"))
+    (segment (start 9 5) (end 10 4) (width 0.2) (layer "F.Cu") (net "B") (uuid "b2"))
+    (segment (start 14 14) (end 16 16) (width 0.2) (layer "F.Cu") (net "C") (uuid "c"))
+    (segment (start 1 7) (end 11 7) (width 0.2) (layer "F.Cu") (net "D") (uuid "d")))"#
+
+priv fn laid_as(c: LineChanges,net: i64) -> Vec<Point> {
+    let mine: Vec<Segment> = []
+    for s in c.changed { if s.trace.net == net { mine.push(s) } }
+    vertices(mine)
+}
+
+test "tracks dragged together keep their distance, also onto where the other one was" {
+    let b = pcbnew.board.parse(BUS)?
+    let idx = board_index(b,clearance())
+    let sizes = sizes_of(b)
+    let mouse = [spot(6000000,4000000),spot(6000000,5000000)]
+    let .Some(walk) = walk_segments(mut b,mut idx,[1,4],mouse) else { assert false; return }
+    let .Some(shove) = shove_segments(mut b,mut idx,[1,4],mouse) else { assert false; return }
+    assert shove.vias.is_empty() && sizes_of(b) == sizes
+    let (a,z) = (b.items[1].net.to_i64(),b.items[4].net.to_i64())
+    for c in [walk,shove.tracks] {
+        assert c.removed.len() == 6
+        assert laid_as(c,a) == [spot(2000000,3000000),spot(4000000,5000000),spot(8000000,5000000),spot(10000000,3000000)]
+        assert laid_as(c,z) == [spot(2000000,4000000),spot(4000000,6000000),spot(8000000,6000000),spot(10000000,4000000)]
+    }
+}
+
+test "a selected track that is not parallel stays, with its id" {
+    let b = pcbnew.board.parse(BUS)?
+    let idx = board_index(b,clearance())
+    let mouse = [spot(6000000,4000000),spot(6000000,4500000)]
+    let .Some(walk) = walk_segments(mut b,mut idx,[1,4,6],mouse) else { assert false; return }
+    let .Some(shove) = shove_segments(mut b,mut idx,[1,4,6],mouse) else { assert false; return }
+    for c in [walk,shove.tracks] {
+        assert !c.removed.contains("c") && c.removed.len() == 6
+        assert laid_as(c,b.items[6].net.to_i64()).is_empty()
+        assert laid_as(c,b.items[1].net.to_i64())[1] == spot(3500000,4500000)
+    }
+}
+
+test "in shove a track in the way moves, and comes back with the mouse" {
+    let b = pcbnew.board.parse(BUS)?
+    let idx = board_index(b,clearance())
+    let trail: Vec<Trail> = []
+    let way: Vec<Point> = [spot(6000000,4000000),spot(6000000,5900000)]
+    let .Some(far) = shove_many(mut b,mut idx,mut trail,[1,4],way,false) else { assert false; return }
+    assert far.tracks.removed.contains("d")
+    assert laid_as(far.tracks,b.items[7].net.to_i64()).len() > 2
+    way.push(spot(6000000,4500000))
+    let .Some(near) = shove_many(mut b,mut idx,mut trail,[1,4],way,false) else { assert false; return }
+    let .Some(anew) = shove_segments(mut b,mut idx,[1,4],way) else { assert false; return }
+    assert std.json.encode(near.tracks.changed) == std.json.encode(anew.tracks.changed)
+    assert laid_as(near.tracks,b.items[1].net.to_i64())[1] == spot(3500000,4500000)
+}
+
+test "loose ends go along with their tracks, held ones do not" {
+    let text = r#"(kicad_pcb (version 20261031)
+        (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        (segment (start 2 2) (end 8 2) (width 0.2) (layer "F.Cu") (net "A") (uuid "a"))
+        (segment (start 2 3) (end 8 3) (width 0.2) (layer "F.Cu") (net "B") (uuid "b"))
+        (via (at 8 3) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "B") (uuid "v")))"#
+    let b = pcbnew.board.parse(text)?
+    let idx = board_index(b,clearance())
+    let .Some(c) = walk_segments(mut b,mut idx,[0,1],[spot(5000000,2000000),spot(5000000,1000000)]) else { assert false; return }
+    assert laid_as(c,b.items[0].net.to_i64()) == [spot(2000000,1000000),spot(8000000,1000000)]
+    assert laid_as(c,b.items[1].net.to_i64()) == [spot(2000000,2000000),spot(7000000,2000000),spot(8000000,3000000)]
+}
+
+test "several tracks are pushed as in the KiCad 17.4 editor" {
+    // The second line starts on what was the first one's way: KiCad takes that as inside.
+    let text = r#"(kicad_pcb (version 20261031)
+        (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        (segment (start 5.5 2.5) (end 6.5 1.5) (width 0.25) (layer "F.Cu") (net "A") (uuid "a0"))
+        (segment (start 6.5 1.5) (end 9 1.5) (width 0.25) (layer "F.Cu") (net "A") (uuid "a1"))
+        (segment (start 5.924264 2.924264) (end 6.748528 2.1) (width 0.25) (layer "F.Cu") (net "B") (uuid "b0"))
+        (segment (start 6.748528 2.1) (end 9 2.1) (width 0.25) (layer "F.Cu") (net "B") (uuid "b1"))
+        (segment (start 7.572 3.301) (end 8.372 3.301) (width 0.25) (layer "F.Cu") (net "C") (uuid "c")))"#
+    let b = pcbnew.board.parse(text)?
+    let idx = board_index(b,BoardLimits { copper: 200000, edge: 200000, hole: 200000 })
+    let mouse = [spot(7750000,1500000),spot(8000000,2000000),spot(8000000,2500000),spot(8000000,3000000),spot(8000000,3000000)]
+    let .Some(c) = shove_segments(mut b,mut idx,[1,3],mouse) else { assert false; return }
+    let a = laid_as(c.tracks,b.items[1].net.to_i64())
+    assert a.len() == 12 && a[1] == spot(5606066,2606066) && a[5] == spot(7122000,3000000) && a[11] == spot(9000000,3000000)
+    assert laid_as(c.tracks,b.items[3].net.to_i64()) == [spot(5924264,2924264),spot(6600000,3600000),spot(9000000,3600000)]
+    assert laid_as(c.tracks,b.items[4].net.to_i64()) == [spot(7572000,3148000),spot(8372000,3148000)]
+}
+
+// Half of a pair in three pieces, and the other one, which is drawn the other way round and in two.
+priv fn coupled(y: str) -> str {
+    r#"(kicad_pcb (version 20261031)
+        (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        (segment (start 2 5) (end 4 5) (width 0.25) (layer "F.Cu") (net "D_P") (uuid "p0"))
+        (segment (start 4 5) (end 7 5) (width 0.25) (layer "F.Cu") (net "D_P") (uuid "p1"))
+        (segment (start 7 5) (end 10 5) (width 0.25) (layer "F.Cu") (net "D_P") (uuid "p2"))
+        (segment (start 10 Y) (end 5 Y) (width 0.25) (layer "F.Cu") (net "D_N") (uuid "n0"))
+        (segment (start 5 Y) (end 2 Y) (width 0.25) (layer "F.Cu") (net "D_N") (uuid "n1")))"#.replace("Y",y)
+}
+
+priv fn along_at(c: LineChanges,net: i64,y: i64) -> bool {
+    // Where both are pushed, the second one moves the first on by 2 um, as in KiCad.
+    for s in c.changed { if s.trace.net == net && s.a.y == s.b.y && abs_nm(s.a.y-y) <= 2000 && abs_nm(s.a.x-s.b.x) > 900000 { return true } }
+    false
+}
+
+test "half of a pair takes the other half along where the gap is that of a pair" {
+    let mouse = [spot(5500000,5000000),spot(5500000,4500000),spot(5500000,4000000)]
+    // 0.2 mm apart, and 0.4 mm: more than the class asks for.
+    for (y,at,pair) in [("5.45",4450000i64,true),("5.65",4650000i64,false)] {
+        let snap = snapshot(pcbnew.board.parse(coupled(y))?)
+        let (p,n) = (snap.board.items[1].net.to_i64(),snap.board.items[3].net.to_i64())
+        let .Some(walk) = preview_segment_walk(mut snap,1,mouse,"","") else { assert false; return }
+        let .Some(shove) = preview_segment_shove(mut snap,1,mouse,"","") else { assert false; return }
+        assert along_at(walk,p,4000000) && along_at(walk,n,at) == pair && along_at(shove.tracks,p,4000000) && along_at(shove.tracks,n,at) == pair
+        if pair {
+            // The ends stay where they were.
+            let held: u64 = 0
+            for s in walk.changed { for q in [s.a,s.b] { if q == spot(2000000,5000000) || q == spot(10000000,5450000) { held += 1 } } }
+            assert held == 2 && walk.removed.len() == 5 && shove.tracks.removed.len() == 5
+        }
+        let .Some(one) = preview_segment_walk(mut snap,1,mouse,"","",false,true) else { assert false; return }
+        assert along_at(one,p,4000000) && !along_at(one,n,at) && one.removed.len() == 1
+    }
+}
+
+test "a loose end goes along where the other half of the pair is only declared" {
+    for (partner,pair) in [("D_N",true),("E_N",false)] {
+        let text = r#"(kicad_pcb (version 20241229)
+            (layers (0 "F.Cu" signal) (2 "B.Cu" signal)) (net 0 "") (net 1 "D_P") (net 2 "OTHER")
+            (segment (start 2 2) (end 8 2) (width 0.2) (layer "F.Cu") (net 1) (uuid "a")))"#.replace("OTHER",partner)
+        let snap = snapshot(pcbnew.board.parse(text)?)
+        let .Some(c) = preview_segment_walk(mut snap,0,[spot(5000000,2000000),spot(5000000,1000000)],"","") else { assert false; return }
+        let way = laid_as(c,snap.board.items[0].net.to_i64())
+        assert (way == [spot(2000000,1000000),spot(8000000,1000000)]) == pair
+    }
+}
+
+test "deleting the other half and reopening the board drag alike" {
+    // The numbers have gaps, and the net of the half that goes is declared after its use.
+    let gone = "(segment (start 20 9) (end 24 9) (width 0.2) (layer \"F.Cu\") (net 40) (uuid \"n\"))"
+    let text = r#"(kicad_pcb (version 20241229)
+        (layers (0 "F.Cu" signal) (2 "B.Cu" signal)) (net 0 "") (net 7 "D_P")
+        (segment (start 2 2) (end 8 2) (width 0.2) (layer "F.Cu") (net 7) (uuid "a"))
+        GONE
+        (net 40 "D_N"))"#.replace("GONE",gone)
+    let after = text.replace(gone,"")
+    let (kept,ix) = pcbnew.board.parse_indexed(text,"")?
+    let .Some(e) = pcbnew.board.route_edit(kept,ix,after) else { assert false; return }
+    assert pcbnew.board.patch_routes(mut kept,mut ix,move e,after)
+    let opened = pcbnew.board.parse(after)?
+    assert kept.items.len() == 1 && opened.items.len() == 1
+    assert kept.net_ids.lookup("D_N") == .Some(2) && opened.net_ids.lookup("D_N") == .Some(2)
+    for b in [move kept,move opened] {
+        let net = b.items[0].net.to_i64()
+        let snap = snapshot(b.clone())
+        let .Some(c) = preview_segment_walk(mut snap,0,[spot(5000000,2000000),spot(5000000,1000000)],"","") else { assert false; return }
+        assert laid_as(c,net) == [spot(2000000,1000000),spot(8000000,1000000)]
+    }
+}

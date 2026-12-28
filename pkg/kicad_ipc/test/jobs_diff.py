@@ -61,6 +61,14 @@ JOBS = [
     ("Drill", "out", "units: U_MILS"),
     ("Ps", "out/", "plot_settings { %s } page_mode: BJPM_EACH_LAYER_OWN_FILE x_scale_adjust: 1 y_scale_adjust: 1" % FULL),
     ("Ps", "out.ps", "plot_settings { %s mirror: true black_and_white: true } page_mode: BJPM_ALL_LAYERS_ONE_PAGE x_scale_adjust: 1 y_scale_adjust: 1 force_a4: true" % FULL),
+    ("3D", "out.u3d", "format: B3D_U3D board_only: true export_board_body: true export_components: true extra_pad_thickness: true"),
+    ("3D", "out.u3d", "format: B3D_U3D board_only: true export_board_body: true export_components: true extra_pad_thickness: true export_tracks_and_vias: true export_pads: true export_soldermask: true"),
+    ("3D", "out.pdf", "format: B3D_PDF board_only: true export_board_body: true export_components: true extra_pad_thickness: true"),
+    ("3D", "out.u3d", "format: B3D_U3D board_only: true"),
+    ("3D", "out.wrl", "format: B3D_VRML"),
+    ("3D", "out.wrl", "format: B3D_VRML vrml_units: U_MM"),
+    ("3D", "out.wrl", "format: B3D_VRML vrml_units: U_INCH"),
+    ("3D", "out.wrl", "format: B3D_VRML vrml_units: U_TENTHS"),
 ]
 if os.environ.get("ONLY"):
     JOBS = [j for j in JOBS if j[0] in os.environ["ONLY"].split(",")]
@@ -69,9 +77,40 @@ EDIT = os.environ.get("EDIT") == "1"
 OWN = re.compile(rb"Generat|GENERAT|Creat|CREAT|\"(Vendor|Application|Version)\"|SoftwarePackage|Person |[Dd]ate|DATE|DRILL file|\d{4}[-/]\d\d[-/]\d\d|^P  JOB")
 
 
+def solids(path):
+    """The parts of a 3D model with their colours, areas and boxes."""
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../../test/parity"))
+    from u3d_diff import measured, model_of, read
+    _, groups, meshes = read(model_of(path)[0])
+    out = [repr(groups)]
+    # Heights end in 5, so the tenths are not cut there.
+    for name, m in sorted(meshes.items()):
+        area, _, box = measured(m)
+        out.append(f"{name} {[round(v, 3) for v in m['look']]} {area:.3g} mm2 {[round(v + 0.0123, 1) + 0.0 for v in box]}")
+    return out
+
+
+def vrml_summary(b):
+    """Top-level unit scale and XY coordinate extents of a VRML file."""
+    txt = b.decode("latin1")
+    m = re.search(r"scale\s+([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)\s+([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)\s+([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)", txt)
+    sc = [round(float(m.group(i)), 6) for i in (1, 2, 3)] if m else []
+    xs, ys = [], []
+    for blk in re.findall(r"point\s*\[([^\]]+)\]", txt):
+        nums = [float(v) for v in re.findall(r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?", blk)]
+        for i in range(0, len(nums) - 2, 3):
+            xs.append(nums[i]); ys.append(nums[i + 1])
+    box = [round(min(xs), 4), round(max(xs), 4), round(min(ys), 4), round(max(ys), 4)] if xs else []
+    return [f"scale {sc}", f"xy {box}"]
+
+
 def words(path, top):
     with open(path, "rb") as f:
         b = f.read().replace(top.encode(), b"DIR")
+    if path.endswith(".u3d") or b"/Subtype /U3D" in b:
+        return solids(path)
+    if path.endswith(".wrl"):
+        return vrml_summary(b)
     if path.endswith(".png"):
         from PIL import Image
         with Image.open(path) as im:
@@ -131,11 +170,15 @@ def answer(side, n, job, where, settings):
     for at, _, names in os.walk(root):
         for f in names:
             files[os.path.relpath(os.path.join(at, f), root)] = words(os.path.join(at, f), side.dir)
+    if job == "3D":
+        reply = re.sub(r'\noutput_path: "[^"]*"', "", reply)  # KiCad names no file for these.
+        if "status: JS_ERROR" in reply:
+            reply = re.sub(r'\nmessage: ".*"', "", reply, flags=re.S)  # Progress lines differ on 3D failure.
     return reply.replace(root, "ROOT").replace(side.dir, "DIR"), files
 
 
 def one_board(server, board):
-    bad, clock = [], [0.0, 0.0]
+    bad, ran, clock = [], 0, [0.0, 0.0]
     with tempfile.TemporaryDirectory(prefix="jobs", dir=os.environ.get("BP_TMP")) as root:
         sides = [Side(t, a, root, board) for t, a in (("k", [RUNTIME + "/bin/kicad-cli", "api-server"]), ("b", [server]))]
         try:
@@ -144,16 +187,20 @@ def one_board(server, board):
                     status, said, _, _ = s.ask(C + "OpenDocument", varint(8) + varint(3) + ld(2, s.path))
                     if "not ready" not in said: break
                     time.sleep(0.5)
-                if status != "AS_OK": return board, [("open", said)], clock
-                with open(s.path, encoding="utf-8") as f:
-                    gone = re.search(r'\n\t\(segment\n(?:\t\t.*\n)*?\t\t\(uuid "([^"]+)"', f.read())
-                if gone and EDIT:
+                if status != "AS_OK": return board, 0, [("open", said)], clock
+                if EDIT:
+                    with open(s.path, encoding="utf-8") as f:
+                        gone = re.search(r'\n\t\(segment\n(?:\t\t.*\n)*?\t\t\(uuid "([^"]+)"', f.read())
+                    if not gone:
+                        return board, 0, [("edit", "no segment found for EDIT=1")], clock
                     status, said, _, _ = s.ask(C + "DeleteItems", encode(C + "DeleteItems",
                         'header { document { type: DOCTYPE_PCB board_filename: "%s" } } item_ids { value: "%s" }' % (s.file, gone.group(1))))
-                    if status == "AS_OK" and s.tag == "k":
+                    if status != "AS_OK": return board, 0, [("delete", said)], clock
+                    if s.tag == "k":
                         status, said, _, _ = s.ask(C + "SaveDocument", encode(C + "SaveDocument", 'document { type: DOCTYPE_PCB board_filename: "%s" }' % s.file))
-                    if status != "AS_OK": return board, [("delete", said)], clock
+                        if status != "AS_OK": return board, 0, [("save", said)], clock
             for n, (job, where, settings) in enumerate(JOBS):
+                ran += 1
                 got = []
                 for k, s in enumerate(sides):
                     t = time.monotonic()
@@ -171,9 +218,9 @@ def one_board(server, board):
                         x, y = (z[i][:90] if i < len(z) else b"end" for z in (a, b))
                         why.append(f"{f} line {i} of {len(a)}: {x!r} <> {y!r}")
                 if why: bad.append((f"{n} {job} {settings[:60]}", "\n    ".join(why[:6])))
-            return board, bad, clock
+            return board, ran, bad, clock
         except (EOFError, OSError) as e:
-            return board, bad + [("lost", repr(e))], clock
+            return board, ran, bad + [("lost", repr(e))], clock
         finally:
             for s in sides:
                 s.p.kill()
@@ -182,12 +229,17 @@ def one_board(server, board):
 
 if __name__ == "__main__":
     server, *boards = sys.argv[1:]
-    wrong, clock = 0, [0.0, 0.0]
+    ran_total, wrong, skipped, clock = 0, 0, 0, [0.0, 0.0]
     with ThreadPoolExecutor(int(os.environ.get("JOBS", "3"))) as pool:
-        for board, bad, spent in pool.map(lambda b: one_board(server, b), boards):
-            wrong += len(bad)
+        for board, ran, bad, spent in pool.map(lambda b: one_board(server, b), boards):
+            ran_total += ran
+            if ran == 0 and bad:
+                skipped += 1
+            else:
+                wrong += len(bad)
             clock = [a + b for a, b in zip(clock, spent)]
             for label, said in bad: print("DIFF", os.path.basename(board), label, "\n    " + said)
-    total = len(boards) * len(JOBS)
-    print(f"{total - wrong} of {total} jobs the same on {len(boards)} boards; KiCad {clock[0]:.1f} s, ours {clock[1]:.1f} s")
-    sys.exit(1 if wrong else 0)
+    ran_boards = len(boards) - skipped
+    skip_note = f" ({skipped} board(s) skipped)" if skipped else ""
+    print(f"{ran_total - wrong} of {ran_total} jobs the same on {ran_boards} boards{skip_note}; KiCad {clock[0]:.1f} s, ours {clock[1]:.1f} s")
+    sys.exit(1 if (wrong or skipped) else 0)

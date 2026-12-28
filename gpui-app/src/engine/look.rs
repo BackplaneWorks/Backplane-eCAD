@@ -10,6 +10,8 @@ use std::collections::HashSet;
 const PAPER: u32 = 0x0b0f14;
 /// The line of a class or item that names none.
 pub(super) const LINE: f64 = 0.1524;
+/// The bus width of a class that names none (12 mil).
+const BUS: f64 = 0.3048;
 /// How far KiCad draws free text of a schematic above its place, whatever its size.
 const RAISED: f64 = 0.25;
 /// The cross over a part or sheet that is not to be fitted, as KiCad has it.
@@ -33,6 +35,8 @@ pub(super) struct Look {
 
 /// How the shapes and the texts in the body of a symbol look, each in the order of the library.
 type Body = std::sync::Arc<[Vec<Look>; 2]>;
+/// The optional outline font faces of texts in the body of a symbol, in library order.
+type BodyFaces = std::sync::Arc<Vec<Option<String>>>;
 
 /// The settings of a net class that say how its wires look.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -61,6 +65,8 @@ pub(super) struct Looks {
     entries: HashSet<u64>,
     /// The symbols whose bodies have colours or line styles of their own.
     bodies: HashMap<(u64, u64), Body>,
+    /// The symbols whose body texts name an outline font face, in library text order.
+    body_faces: HashMap<(u64, u64), BodyFaces>,
     /// The fonts of the computer that texts name, by the item, and for a field with its name.
     faces: HashMap<(u64, u64), Vec<(String, String)>>,
     /// The fonts that the sheet brings along.
@@ -73,6 +79,8 @@ pub(super) struct Looks {
     pub(super) sheets: u64,
     /// The function chosen for a pin that has several, by the pin.
     alternates: HashMap<(u64, u64), String>,
+    /// The pins that have several, see `pin_icons`.
+    pub(super) several: HashMap<(u64, u64), bool>,
     /// The words of sheet pins, and of labels on a bus, that have a colour of their own.
     words: HashMap<(u64, u64), Option<u32>>,
     /// The revision and the copy of the sheet that `nets` was read for.
@@ -259,7 +267,138 @@ fn css(text: &str) -> Option<u32> {
     shade([*part.first()?, *part.get(1)?, *part.get(2)?], part.get(3).copied().unwrap_or(1.)).filter(|c| c & 0xff != 0)
 }
 
+/// Symbol instance properties as `schematic.blood:449-456` populates `b.vars`.
+fn symbol_vars(sym: &Sexpr) -> HashMap<String, String> {
+    let mut vars = HashMap::new();
+    for p in sym.all("property") {
+        if !matches!(p.items().get(1), Some(Sexpr::Atom(_))) || !matches!(p.items().get(2), Some(Sexpr::Atom(_))) {
+            continue;
+        }
+        let name = p.arg(0);
+        let val = p.arg(1);
+        match name.as_str() {
+            "Reference" => { vars.insert("REFERENCE".into(), val.clone()); }
+            "Value" => { vars.insert("VALUE".into(), val.clone()); }
+            "Footprint" => { vars.insert("FOOTPRINT".into(), val.clone()); }
+            "Datasheet" => { vars.insert("DATASHEET".into(), val.clone()); }
+            _ => {}
+        }
+        vars.insert(name, val);
+    }
+    vars
+}
+
+/// Exact mirror of `scene.blood:823-840`: single-pass `${NAME}` expansion; unknown names stay literal.
+fn expand_body_text(s: &str, vars: &HashMap<String, String>) -> String {
+    if !s.contains("${") {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < s.len() {
+        let Some(rel) = s[i..].find("${") else {
+            out.push_str(&s[i..]);
+            break;
+        };
+        let at = i + rel;
+        out.push_str(&s[i..at]);
+        let Some(end_rel) = s[at..].find('}') else {
+            out.push_str(&s[at..]);
+            break;
+        };
+        let end = at + end_rel;
+        let key = &s[at + 2..end];
+        if let Some(v) = vars.get(key) {
+            out.push_str(v);
+        } else {
+            out.push_str(&s[at..=end]);
+        }
+        i = end + 1;
+    }
+    out
+}
+
+fn plain_look(l: &Look) -> bool {
+    *l == Look::default() || *l == Look { style: Some(0), ..Look::default() }
+}
+
+/// Cached library body template before per-instance `${...}` filtering.
+struct BodyTemplate {
+    shapes: Vec<Look>,
+    texts: Vec<(String, Look, Option<String>)>,
+    has_vars: bool,
+    plain_body: Option<Body>,
+    plain_faces: Option<BodyFaces>,
+}
+
+impl BodyTemplate {
+    fn of(lib: &Sexpr, unit: u32, style: u32) -> Self {
+        let mut shapes = vec![];
+        let mut texts = vec![];
+        let mut has_vars = false;
+        for part in lib.all("symbol") {
+            let name = part.arg(0);
+            let mut ends = name.rsplitn(3, '_').map(|n| n.parse().unwrap_or(0));
+            let (s, u) = (ends.next().unwrap_or(0), ends.next().unwrap_or(0));
+            if (u != 0 && u != unit) || (s != 0 && s != style) {
+                continue;
+            }
+            for n in part.items() {
+                match n.key() {
+                    "arc" | "bezier" | "circle" | "curve" | "line" | "polyline" | "rectangle" => {
+                        shapes.push(Look { width: None, raised: false, ..Look::read(n) });
+                    }
+                    "text" => {
+                        let raw = n.arg(0);
+                        if !raw.is_empty() {
+                            if raw.contains("${") {
+                                has_vars = true;
+                            }
+                            texts.push((raw, Look { width: None, raised: false, ..Look::read(n) }, Doc::face(n)));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let plain_body = if !has_vars {
+            let t_looks: Vec<Look> = texts.iter().map(|(_, l, _)| *l).collect();
+            (!shapes.iter().all(plain_look) || !t_looks.iter().all(plain_look))
+                .then(|| [shapes.clone(), t_looks].into())
+        } else {
+            None
+        };
+        let plain_faces = if !has_vars {
+            let f: Vec<Option<String>> = texts.iter().map(|(_, _, f)| f.clone()).collect();
+            f.iter().any(Option::is_some).then(|| f.into())
+        } else {
+            None
+        };
+        Self { shapes, texts, has_vars, plain_body, plain_faces }
+    }
+
+    fn resolve(&self, sym: &Sexpr) -> (Option<Body>, Option<BodyFaces>) {
+        if !self.has_vars {
+            return (self.plain_body.clone(), self.plain_faces.clone());
+        }
+        let vars = symbol_vars(sym);
+        let mut t_looks = vec![];
+        let mut faces = vec![];
+        for (raw, look, face) in &self.texts {
+            if !expand_body_text(raw, &vars).is_empty() {
+                t_looks.push(*look);
+                faces.push(face.clone());
+            }
+        }
+        let body = (!self.shapes.iter().all(plain_look) || !t_looks.iter().all(plain_look))
+            .then(|| [self.shapes.clone(), t_looks].into());
+        let faces = faces.iter().any(Option::is_some).then(|| faces.into());
+        (body, faces)
+    }
+}
+
 /// The body of a library symbol as this unit and style of it show it, if anything in it has a look of its own.
+#[cfg(test)]
 fn body(lib: &Sexpr, unit: u32, style: u32) -> Option<Body> {
     let mut all = [vec![], vec![]];
     for part in lib.all("symbol") {
@@ -278,18 +417,27 @@ fn body(lib: &Sexpr, unit: u32, style: u32) -> Option<Body> {
             all[which].push(Look { width: None, raised: false, ..Look::read(n) });
         }
     }
-    let plain = |l: &Look| *l == Look::default() || *l == Look { style: Some(0), ..Look::default() };
-    (!all.iter().flatten().all(plain)).then(|| all.into())
+    (!all.iter().flatten().all(plain_look)).then(|| all.into())
 }
 
 impl Looks {
-    /// The look of the next shape or text that is drawn of a symbol's body. `drawn` counts them.
-    pub(super) fn of_body(&self, symbol: Raw, text: bool, drawn: &mut HashMap<(u64, u64), [usize; 2]>) -> Option<Look> {
+    /// The look and optional outline font face of the next shape or text drawn of a symbol's body. `drawn` counts them.
+    pub(super) fn of_body(&self, symbol: Raw, text: bool, drawn: &mut HashMap<(u64, u64), [usize; 2]>) -> (Option<Look>, Option<&str>) {
         let id = (symbol.uuid_hi, symbol.uuid_lo);
-        let body = self.bodies.get(&id)?;
+        let body = self.bodies.get(&id);
+        let faces = if text { self.body_faces.get(&id) } else { None };
+        if body.is_none() && faces.is_none() {
+            return (None, None);
+        }
         let n = &mut drawn.entry(id).or_default()[usize::from(text)];
         *n += 1;
-        body[usize::from(text)].get(*n - 1).copied()
+        let idx = *n - 1;
+        let look = body.and_then(|b| b[usize::from(text)].get(idx).copied());
+        let face = faces.and_then(|f| f.get(idx)).and_then(|f| f.as_deref());
+        (look, face)
+    }
+    fn has_body_faces(&self) -> bool {
+        !self.body_faces.is_empty()
     }
     fn read_faces(&mut self, tree: &Sexpr) {
         self.faces.clear();
@@ -304,21 +452,30 @@ impl Looks {
                 }
             }
         }
-        // Not those of its library symbols: KiCad has them only for what is drawn in the symbols.
-        let files = if self.faces.is_empty() { None } else { super::board_text::brought(tree) };
+        // Include document-embedded fonts whenever sheet items or symbol body texts reference a face.
+        let files = if self.faces.is_empty() && !self.has_body_faces() { None } else { super::board_text::brought(tree) };
         self.files = super::board_text::marked(files.unwrap_or_default());
     }
     fn read_bodies(&mut self, tree: &Sexpr) {
         let libs: HashMap<String, &Sexpr> = tree.get("lib_symbols").into_iter().flat_map(|l| l.all("symbol")).map(|n| (n.arg(0), n)).collect();
-        let mut known: HashMap<(String, u32, u32), Option<Body>> = HashMap::new();
-        self.bodies = tree.all("symbol").filter_map(|n| {
-            let name = n.get("lib_name").or_else(|| n.get("lib_id"))?.arg(0);
+        let mut templates: HashMap<(String, u32, u32), BodyTemplate> = HashMap::new();
+        self.bodies.clear();
+        self.body_faces.clear();
+        for n in tree.all("symbol") {
+            let Some(name) = n.get("lib_name").or_else(|| n.get("lib_id")).map(|v| v.arg(0)) else { continue };
             let one = |k: &str| n.get(k).and_then(|v| v.arg(0).parse().ok()).filter(|v| *v > 0);
             let (unit, style) = (one("unit").unwrap_or(1), one("body_style").or_else(|| one("convert")).unwrap_or(1));
-            let id = uuid_words(&n.get("uuid")?.arg(0))?;
-            let lib = libs.get(&name)?;
-            Some((id, known.entry((name, unit, style)).or_insert_with(|| body(lib, unit, style)).clone()?))
-        }).collect();
+            let Some(id) = n.get("uuid").and_then(|u| uuid_words(&u.arg(0))) else { continue };
+            let Some(lib) = libs.get(&name) else { continue };
+            let tmpl = templates.entry((name, unit, style)).or_insert_with(|| BodyTemplate::of(lib, unit, style));
+            let (b, f) = tmpl.resolve(n);
+            if let Some(b) = b {
+                self.bodies.insert(id, b);
+            }
+            if let Some(f) = f {
+                self.body_faces.insert(id, f);
+            }
+        }
         self.fields = tree.items().iter().filter_map(|n| {
             let colors: Vec<_> = n.all("property").filter_map(|p| Some((p.arg(0), Look::read(p).words?))).collect();
             (!colors.is_empty()).then_some((uuid_words(&n.get("uuid")?.arg(0))?, colors))
@@ -500,6 +657,7 @@ impl Doc {
         let unfitted = tree.items().iter().filter(|n| matches!(n.key(), "symbol" | "sheet") && n.get("dnp").is_some_and(|d| d.arg(0) == "yes"));
         let pins = tree.items().iter().filter(|n| n.key() == "symbol").flat_map(|n| n.all("pin"));
         self.looks.alternates = pins.filter_map(|n| Some((uuid_words(&n.get("uuid")?.arg(0))?, n.get("alternate")?.arg(0)))).collect();
+        self.looks.several = pin_icons::read(&tree);
         self.looks.tables = tree.all("table").filter_map(|table| {
             Some((uuid_words(&table.get("uuid")?.arg(0))?, TableStyle::read(table)?))
         }).collect();
@@ -565,10 +723,15 @@ impl Doc {
         }).unwrap_or_default()
     }
 
-    /// Whether any class of the project changes how a wire looks.
+    /// Whether any class of the project changes how a wire or bus looks.
     fn classes_show(&self) -> bool {
         let looks = &self.looks;
-        looks.classes.iter().any(|(_, c)| c.color.is_some() || c.style.is_some_and(|s| s > 0) || c.wire.is_some_and(|w| (w - LINE).abs() > 1e-6))
+        looks.classes.iter().any(|(_, c)| {
+            c.color.is_some()
+                || c.style.is_some_and(|s| s > 0)
+                || c.wire.is_some_and(|w| (w - LINE).abs() > 1e-6)
+                || c.bus.is_some_and(|w| (w - BUS).abs() > 1e-6)
+        })
     }
 
     /// Whether the wires may be on other nets, or the classes other ones, than they are drawn for.
@@ -824,4 +987,153 @@ fn header_and_external_lines_share_the_border_stroke() {
     assert_eq!(style.line([6., 3.], [6., 1.]), style.border);
     assert_eq!(style.line([11., 3.], [6., 3.]), style.border);
     assert_eq!(style.line([6., 3.], [6., 5.]).style, Some(2));
+}
+
+#[test]
+fn symbol_body_text_preserves_outline_font_face_and_embedded_fonts() {
+    let sch = sexpr::parse(r#"(kicad_sch
+        (lib_symbols
+            (symbol "Demo:U"
+                (symbol "U_0_1"
+                    (rectangle (start -5 5) (end 5 -5))
+                    (text "PLAIN" (at 0 2 0) (effects (font (size 1.27 1.27))))
+                    (text "CLK" (at 0 -2 0) (effects (font (face "DejaVu Sans") (size 1.27 1.27))))
+                )
+            )
+        )
+        (symbol (lib_id "Demo:U") (at 10 10 0) (unit 1) (uuid "00000000-0000-0000-0000-000000000001"))
+        (embedded_files (file (name "demo.ttf") (type font) (data |AAAA|)))
+    )"#).unwrap();
+    let mut looks = Looks::default();
+    looks.read_bodies(&sch);
+    looks.read_faces(&sch);
+    assert!(looks.has_body_faces());
+    assert!(looks.files.1.contains("demo.ttf"));
+    let sym = Raw { kind: KB_ITEM_SYMBOL, uuid_hi: 0, uuid_lo: 1, ..unsafe { std::mem::zeroed() } };
+    let mut drawn = HashMap::new();
+    let (_, f0) = looks.of_body(sym, false, &mut drawn);
+    assert_eq!(f0, None);
+    let (_, f1) = looks.of_body(sym, true, &mut drawn);
+    assert_eq!(f1, None);
+    let (_, f2) = looks.of_body(sym, true, &mut drawn);
+    assert_eq!(f2, Some("DejaVu Sans"));
+}
+
+#[test]
+fn symbol_body_text_ordinals_follow_per_instance_variable_expansion() {
+    let sch = sexpr::parse(r#"(kicad_sch
+        (lib_symbols
+            (symbol "Demo:Dual"
+                (symbol "Dual_0_1"
+                    (text "${FOOTPRINT}" (at 0 4 0) (effects (font (face "DejaVu Sans") (size 1.27 1.27) (color 200 10 10 1))))
+                    (text "${DATASHEET}" (at 0 2 0) (effects (font (face "DejaVu Serif") (size 1.27 1.27) (color 10 200 10 1))))
+                    (text "${FOOTPRINT}${DATASHEET}" (at 0 0 0) (effects (font (size 1.27 1.27))))
+                    (text "HIDDEN" (at 0 -2 0) (effects (font (face "DejaVu Sans Mono") (size 1.27 1.27)) (hide yes)))
+                    (text "ABC" (at 0 -4 0) (effects (font (face "Liberation Sans") (size 1.27 1.27) (color 10 10 200 1))))
+                )
+            )
+        )
+        (symbol (lib_id "Demo:Dual") (at 10 10 0) (unit 1) (uuid "00000000-0000-0000-0000-000000000001")
+            (property "Footprint" "ABC")
+            (property "Datasheet" "")
+        )
+        (symbol (lib_id "Demo:Dual") (at 30 10 0) (unit 1) (uuid "00000000-0000-0000-0000-000000000002")
+            (property "Footprint" "")
+            (property "Datasheet" "ABC")
+        )
+        (symbol (lib_id "Demo:Dual") (at 50 10 0) (unit 1) (uuid "00000000-0000-0000-0000-000000000003")
+            (property "Footprint" "")
+            (property "Datasheet" "")
+        )
+        (symbol (lib_id "Demo:Dual") (at 70 10 0) (unit 1) (uuid "00000000-0000-0000-0000-000000000004")
+            (property "Footprint" "")
+        )
+        (symbol (lib_id "Demo:Dual") (at 90 10 0) (unit 1) (uuid "00000000-0000-0000-0000-000000000005")
+            (property "Footprint" " ")
+            (property "Datasheet" "")
+        )
+    )"#).unwrap();
+    let mut looks = Looks::default();
+    looks.read_bodies(&sch);
+    looks.read_faces(&sch);
+
+    let slots = |lo: u64| -> Vec<(Option<u32>, Option<String>)> {
+        let sym = Raw { kind: KB_ITEM_SYMBOL, uuid_hi: 0, uuid_lo: lo, ..unsafe { std::mem::zeroed() } };
+        let mut drawn = HashMap::new();
+        let mut out = vec![];
+        for _ in 0..8 {
+            let (l, f) = looks.of_body(sym, true, &mut drawn);
+            if l.is_none() && f.is_none() {
+                break;
+            }
+            out.push((l.and_then(|l| l.words), f.map(str::to_owned)));
+        }
+        out
+    };
+
+    // Instance 1: Footprint=ABC, Datasheet="" -> ${FOOTPRINT} (Sans), ${FOOTPRINT}${DATASHEET} (plain), HIDDEN (Mono), ABC (Liberation)
+    let s1 = slots(1);
+    assert_eq!(s1.iter().map(|(_, f)| f.as_deref()).collect::<Vec<_>>(), vec![
+        Some("DejaVu Sans"), None, Some("DejaVu Sans Mono"), Some("Liberation Sans"),
+    ]);
+    assert!(s1[0].0.is_some() && s1[3].0.is_some() && s1[0].0 != s1[3].0);
+
+    // Instance 2: Footprint="", Datasheet=ABC -> ${DATASHEET} (Serif), ${FOOTPRINT}${DATASHEET} (plain), HIDDEN (Mono), ABC (Liberation)
+    let s2 = slots(2);
+    assert_eq!(s2.iter().map(|(_, f)| f.as_deref()).collect::<Vec<_>>(), vec![
+        Some("DejaVu Serif"), None, Some("DejaVu Sans Mono"), Some("Liberation Sans"),
+    ]);
+    assert!(s2[0].0.is_some() && s2[0].0 != s1[0].0);
+
+    // Instance 3: both empty -> ${FOOTPRINT}, ${DATASHEET}, ${FOOTPRINT}${DATASHEET} all skipped; HIDDEN (Mono), ABC (Liberation) remain
+    let s3 = slots(3);
+    assert_eq!(s3.iter().map(|(_, f)| f.as_deref()).collect::<Vec<_>>(), vec![
+        Some("DejaVu Sans Mono"), Some("Liberation Sans"),
+    ]);
+
+    // Instance 4: Footprint="", Datasheet property absent -> ${DATASHEET} stays literal, ${FOOTPRINT}${DATASHEET} stays literal
+    let s4 = slots(4);
+    assert_eq!(s4.iter().map(|(_, f)| f.as_deref()).collect::<Vec<_>>(), vec![
+        Some("DejaVu Serif"), None, Some("DejaVu Sans Mono"), Some("Liberation Sans"),
+    ]);
+
+    // Instance 5: Footprint=" " (non-empty space) -> consumes slot 0 (Sans) and slot 2 (plain)
+    let s5 = slots(5);
+    assert_eq!(s5.iter().map(|(_, f)| f.as_deref()).collect::<Vec<_>>(), vec![
+        Some("DejaVu Sans"), None, Some("DejaVu Sans Mono"), Some("Liberation Sans"),
+    ]);
+}
+
+#[test]
+fn classes_show_detects_bus_only_width_override_and_reset() {
+    let mut doc = Doc::default();
+    doc.kind = KB_DOC_SCHEMATIC;
+    // Bus-only width override (24 mil = 0.6096 mm), default 6 mil wire, transparent color, solid style 0.
+    doc.looks.read_project(&serde_json::json!({
+        "net_settings": {
+            "classes": [
+                { "name": "Default", "wire_width": 6, "bus_width": 12, "schematic_color": "rgba(0, 0, 0, 0)", "line_style": 0 },
+                { "name": "WideBus", "wire_width": 6, "bus_width": 24, "schematic_color": "rgba(0, 0, 0, 0)", "line_style": 0 }
+            ],
+            "netclass_patterns": [
+                { "netclass": "WideBus", "pattern": "DATA*" }
+            ]
+        }
+    }));
+    assert!(doc.classes_show());
+    assert!(doc.classes_stale());
+    let cls = doc.looks.class_of("DATA0");
+    assert!((cls.bus.unwrap() - 0.6096).abs() < 1e-6);
+
+    // Reset back to default 12 mil bus width: no visual override remains.
+    doc.looks.read_project(&serde_json::json!({
+        "net_settings": {
+            "classes": [
+                { "name": "Default", "wire_width": 6, "bus_width": 12, "schematic_color": "rgba(0, 0, 0, 0)", "line_style": 0 },
+                { "name": "WideBus", "wire_width": 6, "bus_width": 12, "schematic_color": "rgba(0, 0, 0, 0)", "line_style": 0 }
+            ]
+        }
+    }));
+    assert!(!doc.classes_show());
+    assert!(!doc.classes_stale());
 }

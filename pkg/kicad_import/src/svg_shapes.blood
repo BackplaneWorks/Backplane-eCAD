@@ -1,0 +1,1514 @@
+namespace kicad_import
+
+// Lightweight SVG-to-KiCad shape importer matching KiCad's NanoSVG + SVG_IMPORT_PLUGIN +
+// GRAPHICS_IMPORTER_BUFFER::PostprocessNestedPolygons pipeline.
+
+@derive(Copy)
+pub struct SvgColor {
+    pub r: i64 = 0
+    pub g: i64 = 0
+    pub b: i64 = 0
+    pub a: f64 = 1.0
+    pub set: bool = false
+}
+
+pub struct SvgPoly {
+    pub pts: Vec<(f64, f64)>
+    pub closed: bool = true
+    pub stroke_width: f64 = -1.0
+    pub stroke_dash: str = "solid"
+    pub stroke_color: SvgColor = SvgColor {}
+    pub filled: bool = false
+    pub fill_color: SvgColor = SvgColor {}
+}
+
+pub struct SvgDoc {
+    pub width_mm: f64 = 0.0
+    pub height_mm: f64 = 0.0
+    pub polys: Vec<SvgPoly> = []
+    pub strands: Vec<SvgStrand> = []
+    /// Whether it has a text whose font or letters are not read here.
+    pub strange: bool = false
+}
+
+/// One curve of a line that is not closed, as its four Bezier points.
+pub struct SvgStrand {
+    pub pts: [(f64, f64); 4]
+    pub stroke_width: f64 = 0.0
+    pub stroke_dash: str = "solid"
+    pub stroke_color: SvgColor = SvgColor {}
+    /// How many of the areas KiCad draws before it. It holds back those of a shape until the next one with areas.
+    pub after: u64 = 0
+}
+
+/// A path as Bezier curves: its first point, then three for each curve. KiCad reads pictures with nanosvg, which counts in 32 bits.
+priv struct SvgSubpath { pts: Vec<(f32, f32)>, closed: bool }
+
+priv struct SvgRawShape {
+    paths: Vec<SvgSubpath>
+    st: SvgStyle
+    /// How much its place makes it larger.
+    grown: f32
+}
+
+priv struct SvgStyle {
+    filled: bool = true
+    fill_color: SvgColor = SvgColor { a: 255.0, set: true }
+    fill_opacity: f32 = 1.0
+    even_odd: bool = false
+    stroked: bool = false
+    stroke_color: SvgColor = SvgColor { a: 255.0, set: true }
+    stroke_width: f32 = 0.0
+    stroke_opacity: f32 = 1.0
+    dashes: Vec<f32> = []
+    visible: bool = true
+    font_size: f32 = 16.0
+    /// The names of the gradients to fill and to draw with, if any.
+    fill_from: Option<str> = .None
+    stroke_from: Option<str> = .None
+    family: str = "sans-serif"
+    weight: i64 = 80
+    slant: bool = false
+    anchor: u64 = 0
+    /// Whether blanks stay as they are.
+    keep: bool = false
+    xform: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+}
+
+/// What is read of a picture so far.
+priv struct SvgReader {
+    minx: f32 = 0.0, miny: f32 = 0.0, view_w: f32 = 0.0, view_h: f32 = 0.0, wide: f32 = 0.0, tall: f32 = 0.0
+    align: str = ""
+    classes: Vec<(str, str)> = []
+    shapes: Vec<SvgRawShape> = []
+    styles: Vec<SvgStyle> = [SvgStyle {}]
+    /// The last one first counts among gradients of one name.
+    shades: Vec<SvgShade> = []
+    /// How deep in definitions it is, and whether in a style sheet.
+    defs: u64 = 0
+    sheets: bool = false
+    words: SvgWords = SvgWords {}
+    /// Whether it has something in it that is not read here.
+    strange: bool = false
+}
+
+/// A gradient: what is asked is only whether it has colors, itself or by the one it refers to.
+priv struct SvgShade { id: str, like: str, stops: u64 }
+
+/// Where the letters of a text go: the lists of a `text` or `tspan`, and how many letters came since it began.
+priv struct SvgPlaces { lists: [Vec<f32>; 4], from: u64 }
+
+/// The text being read. `chunk` has its shapes since the last place that was given.
+priv struct SvgWords {
+    places: Vec<SvgPlaces> = []
+    chunk: Vec<u64> = []
+    x: f32 = 0.0, y: f32 = 0.0, start: f32 = 0.0
+    anchor: u64 = 0
+    lost: u64 = 0
+    active: bool = false, space: bool = false, began: bool = false
+}
+
+/// The fonts that pictures ask for. A reader only notes them; texts whose fonts were not opened yet are left out.
+pub struct SvgFonts { asked: Vec<(str, i64, bool)> = [], places: Vec<Option<u64>> = [], files: Vec<kicad_plot.FreeFont> = [] }
+
+/// Opens what was asked for since the last time, and says whether there was anything, so that the file has to be read again.
+pub fn SvgFonts.open(mut f: SvgFonts, mut font: kicad_plot.Font, places: kicad_plot.FontPlaces) -> bool needs { std.sys.Fs } {
+    let more = f.places.len() < f.asked.len()
+    while f.places.len() < f.asked.len() {
+        let (families, weight, slant) = f.asked[f.places.len()].clone()
+        if font.free_font(nano_families(std.bytes.of_str(families)), weight, slant, places) is .Some(one) {
+            f.places.push(.Some(f.files.len()))
+            f.files.push(move one)
+        } else { f.places.push(.None) }
+    }
+    more
+}
+
+fn SvgFonts.at(mut f: SvgFonts, st: SvgStyle) -> u64 {
+    for i in 0..f.asked.len() { let a = f.asked[i]; if a.0 == st.family && a.1 == st.weight && a.2 == st.slant { return i } }
+    f.asked.push((st.family.clone(), st.weight, st.slant))
+    f.asked.len() - 1
+}
+
+/// The first `n` bytes at most, as nanosvg keeps names.
+fn svg_name(s: str, n: u64) -> str {
+    let to = std.num.min(s.len(), n)
+    while to > 0 && to < s.len() && s.byte(to) & 0xc0 == 0x80 { to -= 1 }
+    s[0..to].clone()
+}
+
+/// The name in url(#name).
+fn svg_url(s: str) -> str {
+    let from: u64 = if s.len() > 4 && s.byte(4) == '#' { 5 } else { 4 }
+    let to = from
+    while to < s.len() && s.byte(to) != ')' { to += 1 }
+    svg_name(s[from..to].clone(), 63)
+}
+
+/// Whether there is a gradient of that name with colors.
+fn SvgReader.shaded(p: SvgReader, id: str) -> bool {
+    let name = id.clone()
+    for _ in 0..33 {
+        if name.is_empty() { return false }
+        let found: Option<u64> = .None
+        for i in 0..p.shades.len() { if p.shades[i].id == name { found = .Some(i) } }
+        let i = found ?? return false
+        if p.shades[i].stops > 0 { return true }
+        name = p.shades[i].like.clone()
+    }
+    false
+}
+
+fn svg_round(v: f64) -> i64 {
+    if v >= 0.0 { (v + 0.5).to_i64() } else { (v - 0.5).to_i64() }
+}
+
+fn svg_space(b: u8) -> bool { b == ' ' || b >= 9 && b <= 13 }
+fn svg_gap(b: u8) -> bool { svg_space(b) || b == ',' }
+fn svg_least(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+fn svg_most(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+
+/// `t` and then `s`.
+fn svg_then(t: [f32; 6], s: [f32; 6]) -> [f32; 6] {
+    [
+        t[0] * s[0] + t[1] * s[2], t[0] * s[1] + t[1] * s[3],
+        t[2] * s[0] + t[3] * s[2], t[2] * s[1] + t[3] * s[3],
+        t[4] * s[0] + t[5] * s[2] + s[4], t[4] * s[1] + t[5] * s[3] + s[5],
+    ]
+}
+
+fn svg_xform_pt(t: [f32; 6], x: f32, y: f32) -> (f32, f32) {
+    (x * t[0] + y * t[2] + t[4], x * t[1] + y * t[3] + t[5])
+}
+
+/// Where the number that starts at `i` ends.
+fn svg_number_end(s: str, from: u64) -> u64 {
+    let i = from
+    let n = s.len()
+    if i < n && (s.byte(i) == '-' || s.byte(i) == '+') { i += 1 }
+    while i < n && digit(s.byte(i)) { i += 1 }
+    if i < n && s.byte(i) == '.' { i += 1; while i < n && digit(s.byte(i)) { i += 1 } }
+    if i < n && (s.byte(i) == 'e' || s.byte(i) == 'E') && !(i + 1 < n && (s.byte(i + 1) == 'm' || s.byte(i + 1) == 'x')) {
+        i += 1
+        if i < n && (s.byte(i) == '-' || s.byte(i) == '+') { i += 1 }
+        while i < n && digit(s.byte(i)) { i += 1 }
+    }
+    i
+}
+
+/// The digits from `i` on as a whole number, and where they end.
+fn svg_whole(s: str, from: u64) -> (i64, u64) {
+    let (v, i) = (0i64, from)
+    while i < s.len() && digit(s.byte(i)) {
+        let d = (s.byte(i) - '0').to_i64()
+        v = if v > (9223372036854775807 - d) / 10 { 9223372036854775807 } else { v * 10 + d }
+        i += 1
+    }
+    (v, i)
+}
+
+/// nanosvg's own way from text to number.
+fn svg_real(s: str) -> f64 {
+    let i: u64 = 0
+    let sign: f64 = 1.0
+    if s.starts_with("-") { sign = -1.0; i = 1 } else if s.starts_with("+") { i = 1 }
+    let (whole, end) = svg_whole(s, i)
+    let v = whole.to_f64()
+    let any = end > i
+    i = end
+    if i < s.len() && s.byte(i) == '.' {
+        let (part, stop) = svg_whole(s, i + 1)
+        if stop > i + 1 { v += part.to_f64() / std.f64.pow(10.0, (stop - i - 1).to_f64()); any = true }
+        i = stop
+    }
+    if !any { return 0.0 }
+    if i < s.len() && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+        i += 1
+        let down = i < s.len() && s.byte(i) == '-'
+        if i < s.len() && (s.byte(i) == '-' || s.byte(i) == '+') { i += 1 }
+        let (power, stop) = svg_whole(s, i)
+        if stop > i { v *= std.f64.pow(10.0, if down { -power.to_f64() } else { power.to_f64() }) }
+    }
+    v * sign
+}
+
+fn svg_f32(s: str) -> f32 { svg_real(s).to_f32() }
+
+/// A length with its unit. `from` and `span` are what a percentage is of.
+fn svg_coord(s: str, st: SvgStyle, from: f32, span: f32) -> f32 {
+    let end = svg_number_end(s, 0)
+    let v = svg_f32(s[0..end].clone())
+    let dpi: f32 = 96.0
+    let unit = s[end..s.len()].clone()
+    if unit.starts_with("pt") { return v / 72.0 * dpi }
+    if unit.starts_with("pc") { return v / 6.0 * dpi }
+    if unit.starts_with("mm") { return v / 25.4 * dpi }
+    if unit.starts_with("cm") { return v / 2.54 * dpi }
+    if unit.starts_with("in") { return v * dpi }
+    if unit.starts_with("%") { return from + v / 100.0 * span }
+    if unit.starts_with("em") { return v * st.font_size }
+    if unit.starts_with("ex") { return v * st.font_size * 0.52 }
+    v
+}
+
+fn SvgReader.span(p: SvgReader) -> f32 {
+    let two: f32 = 2.0
+    std.f32.sqrt(p.view_w * p.view_w + p.view_h * p.view_h) / std.f32.sqrt(two)
+}
+
+fn svg_hex_nibble(b: u8) -> i64 {
+    if b >= '0' && b <= '9' { return (b - '0').to_i64() }
+    if b >= 'a' && b <= 'f' { return (b - 'a').to_i64() + 10 }
+    if b >= 'A' && b <= 'F' { return (b - 'A').to_i64() + 10 }
+    -1
+}
+
+/// The colors nanosvg knows by name, as KiCad builds it.
+const SVG_COLORS: [(str, i64); 10] = [
+    ("red", 16711680), ("green", 32768), ("blue", 255), ("yellow", 16776960), ("cyan", 65535), ("magenta", 16711935),
+    ("black", 0), ("grey", 8421504), ("gray", 8421504), ("white", 16777215),
+]
+
+/// A color. What nanosvg does not understand is gray to it.
+fn svg_color(raw: str) -> SvgColor {
+    let from: u64 = 0
+    while from < raw.len() && raw.byte(from) == ' ' { from += 1 }
+    let s = raw[from..raw.len()].clone()
+    let gray = SvgColor { r: 128, g: 128, b: 128, set: true }
+    if s.starts_with("#") {
+        let h: Vec<i64> = []
+        for i in 1..s.len() { let v = svg_hex_nibble(s.byte(i)); if v < 0 { break }; h.push(v) }
+        if h.len() >= 5 { return SvgColor { r: h[0] * 16 + h[1], g: h[2] * 16 + h[3], b: if h.len() > 5 { h[4] * 16 + h[5] } else { h[4] }, set: true } }
+        if h.len() >= 3 { return SvgColor { r: h[0] * 17, g: h[1] * 17, b: h[2] * 17, set: true } }
+        return gray
+    }
+    if s.starts_with("rgb(") {
+        for parts_of_hundred in [false, true] {
+            let i: u64 = 4
+            let v: Vec<i64> = []
+            for k in 0..3u64 {
+                while i < s.len() && svg_space(s.byte(i)) { i += 1 }
+                if i < s.len() && s.byte(i) == '+' { i += 1 }
+                let end = i
+                while end < s.len() && (digit(s.byte(end)) || parts_of_hundred && s.byte(end) == '.') { end += 1 }
+                if end == i { break }
+                if parts_of_hundred {
+                    if end >= s.len() || s.byte(end) != '%' { break }
+                    let share: f32 = svg_f32(s[i..end].clone()) * 2.55
+                    v.push(std.num.min(nearest(share.to_f64()), 255))
+                    end += 1
+                    while end < s.len() && svg_space(s.byte(end)) { end += 1 }
+                } else { v.push(std.num.min(svg_whole(s, i).0, 255)) }
+                i = end
+                if k < 2 || parts_of_hundred { if i >= s.len() || s.byte(i) != (if k < 2 { ',' } else { ')' }) { if k == 2 { v = [] }; break }; i += 1 }
+            }
+            if v.len() == 3 { return SvgColor { r: v[0], g: v[1], b: v[2], set: true } }
+        }
+        return gray
+    }
+    for (name, rgb) in SVG_COLORS { if name == s { return SvgColor { r: rgb >> 16, g: (rgb >> 8) & 255, b: rgb & 255, set: true } } }
+    gray
+}
+
+fn svg_share(s: str) -> f32 { svg_most(0.0, svg_least(1.0, svg_f32(s))) }
+
+fn svg_parse_transform(raw: str) -> [f32; 6] {
+    let all: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+    let half: f32 = 180.0
+    let pi: f32 = 3.14159265358979323846
+    let i: u64 = 0
+    while i < raw.len() {
+        let kind = ""
+        for k in ["matrix", "translate", "scale", "rotate", "skewX", "skewY"] { if raw[i..raw.len()].starts_with(k) { kind = k.clone(); break } }
+        if kind.is_empty() { i += 1; continue }
+        let at = i
+        while at < raw.len() && raw.byte(at) != '(' { at += 1 }
+        let end = at
+        while end < raw.len() && raw.byte(end) != ')' { end += 1 }
+        let v: Vec<f32> = []
+        let most: u64 = match kind { "matrix" => 6, "rotate" => 3, "skewX" | "skewY" => 1, _ => 2 }
+        let many = false
+        if end < raw.len() {
+            while at < end {
+                let c = raw.byte(at)
+                if c == '-' || c == '+' || c == '.' || digit(c) {
+                    if v.len() >= most { many = true; break }
+                    let stop = svg_number_end(raw, at)
+                    v.push(svg_f32(raw[at..stop].clone()))
+                    at = stop
+                } else { at += 1 }
+            }
+        }
+        // nanosvg goes on a letter later where it does not understand one.
+        if many || end >= raw.len() || v.is_empty() || kind == "matrix" && v.len() != 6 { i += 1; continue }
+        i = end
+        let t: [f32; 6] = match kind {
+            "matrix" => [v[0], v[1], v[2], v[3], v[4], v[5]],
+            "translate" => [1.0, 0.0, 0.0, 1.0, v[0], if v.len() > 1 { v[1] } else { 0.0 }],
+            "scale" => [v[0], 0.0, 0.0, if v.len() > 1 { v[1] } else { v[0] }, 0.0, 0.0],
+            "skewX" => [1.0, 0.0, std.f64.tan((v[0] / half * pi).to_f64()).to_f32(), 1.0, 0.0, 0.0],
+            "skewY" => [1.0, std.f64.tan((v[0] / half * pi).to_f64()).to_f32(), 0.0, 1.0, 0.0, 0.0],
+            _ => {
+                let a = v[0] / half * pi
+                let (c, s) = (f32_cos(a), f32_sin(a))
+                let (x, y): (f32, f32) = if v.len() > 2 { (v[1], v[2]) } else { (0.0, 0.0) }
+                let m: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+                if v.len() > 1 { m = svg_then(m, [1.0, 0.0, 0.0, 1.0, -x, -y]) }
+                m = svg_then(m, [c, s, -s, c, 0.0, 0.0])
+                if v.len() > 1 { m = svg_then(m, [1.0, 0.0, 0.0, 1.0, x, y]) }
+                m
+            }
+        }
+        all = svg_then(t, all)
+    }
+    all
+}
+
+/// Takes one attribute into `st`.
+fn SvgReader.attr(mut p: SvgReader, mut st: SvgStyle, name: str, value: str) {
+    match name {
+        "style" => p.styles(mut st, value),
+        "display" => { if value == "none" { st.visible = false } }
+        "fill" => {
+            st.filled = value != "none"
+            st.fill_from = .None
+            if value.starts_with("url(") { st.fill_from = .Some(svg_url(value)) } else if st.filled { st.fill_color = svg_color(value) }
+        }
+        "stroke" => {
+            st.stroked = value != "none"
+            st.stroke_from = .None
+            if value.starts_with("url(") { st.stroke_from = .Some(svg_url(value)) } else if st.stroked { st.stroke_color = svg_color(value) }
+        }
+        "fill-opacity" => { st.fill_opacity = svg_share(value) }
+        "stroke-opacity" => { st.stroke_opacity = svg_share(value) }
+        "stroke-width" => { st.stroke_width = svg_coord(value, st, 0.0, p.span()) }
+        "stroke-dasharray" => {
+            let all: Vec<f32> = []
+            let sum: f32 = 0.0
+            if !value.starts_with("n") {
+                let i: u64 = 0
+                while i < value.len() {
+                    while i < value.len() && svg_gap(value.byte(i)) { i += 1 }
+                    let from = i
+                    while i < value.len() && !svg_gap(value.byte(i)) { i += 1 }
+                    if i > from && all.len() < 8 { let v = std.f32.abs(svg_coord(value[from..i].clone(), st, 0.0, p.span())); all.push(v); sum += v }
+                }
+            }
+            if sum <= 1e-6 { all = [] }
+            st.dashes = move all
+        }
+        "fill-rule" => { st.even_odd = value == "evenodd" }
+        "font-size" => { st.font_size = svg_coord(value, st, 0.0, st.font_size) }
+        "font-family" => { st.family = svg_name(value, 255) }
+        "font-weight" => {
+            // As atoi reads it.
+            let i: u64 = 0
+            while i < value.len() && svg_space(value.byte(i)) { i += 1 }
+            let minus = i < value.len() && value.byte(i) == '-'
+            if i < value.len() && (minus || value.byte(i) == '+') { i += 1 }
+            let n = if value == "bold" { 700 } else { svg_whole(value, i).0 }
+            st.weight = emf_weight(if minus || n == 0 { 400 } else { n })
+        }
+        "font-style" => { st.slant = value == "italic" || value == "oblique" }
+        "text-anchor" => { st.anchor = if value == "middle" { 1 } else if value == "end" { 2 } else { 0 } }
+        "xml:space" | "white-space" => { st.keep = value == "preserve" || value == "pre" }
+        "transform" => { st.xform = svg_then(svg_parse_transform(value), st.xform) }
+        "class" => {
+            for word in value.replace("\t", " ").replace("\n", " ").replace("\r", " ").split(" ") {
+                if word.is_empty() { continue }
+                // The styles that come first in the picture come last here, and win.
+                let k = p.classes.len()
+                while k > 0 { k -= 1; if p.classes[k].0 == word { let text = p.classes[k].1.clone(); p.styles(mut st, text) } }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn SvgReader.styles(mut p: SvgReader, mut st: SvgStyle, text: str) {
+    for one in text.split(";") {
+        let colon = (try one.find(":")).ok() ?? continue
+        let from = colon
+        while from < one.len() && (one.byte(from) == ':' || svg_space(one.byte(from))) { from += 1 }
+        p.attr(mut st, trimmed_ends(one[0..colon].clone()), trimmed_ends(one[from..one.len()].clone()))
+    }
+}
+
+/// The classes in a style sheet.
+fn SvgReader.sheet(mut p: SvgReader, text: str) {
+    let i: u64 = 0
+    while i < text.len() {
+        let names: Vec<str> = []
+        while i < text.len() && text.byte(i) != '{' {
+            while i < text.len() && svg_gap(text.byte(i)) { i += 1 }
+            let from = i
+            while i < text.len() && !svg_gap(text.byte(i)) && text.byte(i) != '{' { i += 1 }
+            if i > from && text.byte(from) == '.' { names.push(text[from + 1..i].clone()) }
+        }
+        if i >= text.len() { return }
+        i += 1
+        let from = i
+        while i < text.len() && text.byte(i) != '}' { i += 1 }
+        for n in names { p.classes.push((n.clone(), text[from..i].clone())) }
+        i += 1
+    }
+}
+
+/// The points of the path that is being drawn.
+priv struct SvgPen { pts: Vec<(f32, f32)> = [], done: Vec<SvgSubpath> = [] }
+
+fn SvgPen.move_to(mut q: SvgPen, x: f32, y: f32) { if !q.pts.is_empty() { let _ = q.pts.pop() catch { _ => (x, y) } }; q.pts.push((x, y)) }
+
+fn SvgPen.line_to(mut q: SvgPen, x: f32, y: f32) {
+    if q.pts.is_empty() { return }
+    let (px, py) = q.pts[q.pts.len() - 1]
+    let (dx, dy) = (x - px, y - py)
+    let three: f32 = 3.0
+    q.pts.push((px + dx / three, py + dy / three))
+    q.pts.push((x - dx / three, y - dy / three))
+    q.pts.push((x, y))
+}
+
+fn SvgPen.curve_to(mut q: SvgPen, ax: f32, ay: f32, bx: f32, by: f32, x: f32, y: f32) {
+    if q.pts.is_empty() { return }
+    q.pts.push((ax, ay))
+    q.pts.push((bx, by))
+    q.pts.push((x, y))
+}
+
+fn SvgPen.finish(mut q: SvgPen, closed: bool, t: [f32; 6]) {
+    if q.pts.len() < 4 { return }
+    if closed { let (x, y) = q.pts[0]; q.line_to(x, y) }
+    if q.pts.len() % 3 != 1 { return }
+    let pts: Vec<(f32, f32)> = []
+    for v in q.pts { pts.push(svg_xform_pt(t, v.0, v.1)) }
+    q.done.push(SvgSubpath { pts: move pts, closed })
+}
+
+fn SvgPen.oval(mut q: SvgPen, cx: f32, cy: f32, rx: f32, ry: f32) {
+    let k: f32 = 0.5522847493
+    q.move_to(cx + rx, cy)
+    q.curve_to(cx + rx, cy + ry * k, cx + rx * k, cy + ry, cx, cy + ry)
+    q.curve_to(cx - rx * k, cy + ry, cx - rx, cy + ry * k, cx - rx, cy)
+    q.curve_to(cx - rx, cy - ry * k, cx - rx * k, cy - ry, cx, cy - ry)
+    q.curve_to(cx + rx * k, cy - ry, cx + rx, cy - ry * k, cx + rx, cy)
+}
+
+fn svg_vec_angle(ux: f32, uy: f32, vx: f32, vy: f32) -> f32 {
+    let r: f32 = (ux * vx + uy * vy) / (std.f32.sqrt(ux * ux + uy * uy) * std.f32.sqrt(vx * vx + vy * vy))
+    let a = std.f64.acos(svg_most(-1.0, svg_least(1.0, r)).to_f64()).to_f32()
+    if ux * vy < uy * vx { -a } else { a }
+}
+
+fn SvgPen.arc_to(mut q: SvgPen, x1: f32, y1: f32, v: [f32], x2: f32, y2: f32) {
+    let (one, two, pi): (f32, f32, f32) = (1.0, 2.0, 3.14159265358979323846)
+    let (rx, ry) = (std.f32.abs(v[0]), std.f32.abs(v[1]))
+    let turn: f32 = v[2] / 180.0 * pi
+    let (far, sweep) = (std.f32.abs(v[3]).to_f64() > 1e-6, std.f32.abs(v[4]).to_f64() > 1e-6)
+    let (dx, dy) = (x1 - x2, y1 - y2)
+    let d = std.f32.sqrt(dx * dx + dy * dy)
+    if d < 1e-6 || rx < 1e-6 || ry < 1e-6 { q.line_to(x2, y2); return }
+    let (sn, cs) = (f32_sin(turn), f32_cos(turn))
+    let x1p = cs * dx / two + sn * dy / two
+    let y1p = -sn * dx / two + cs * dy / two
+    d = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry)
+    if d > 1.0 { d = std.f32.sqrt(d); rx *= d; ry *= d }
+    let s: f32 = 0.0
+    let sa = (rx * rx) * (ry * ry) - (rx * rx) * (y1p * y1p) - (ry * ry) * (x1p * x1p)
+    let sb = (rx * rx) * (y1p * y1p) + (ry * ry) * (x1p * x1p)
+    if sa < 0.0 { sa = 0.0 }
+    if sb > 0.0 { s = std.f32.sqrt(sa / sb) }
+    if far == sweep { s = -s }
+    let cxp = s * rx * y1p / ry
+    let cyp = s * -ry * x1p / rx
+    let cx = (x1 + x2) / two + cs * cxp - sn * cyp
+    let cy = (y1 + y2) / two + sn * cxp + cs * cyp
+    let (ux, uy, wx, wy) = ((x1p - cxp) / rx, (y1p - cyp) / ry, (-x1p - cxp) / rx, (-y1p - cyp) / ry)
+    let a1 = svg_vec_angle(1.0, 0.0, ux, uy)
+    let da = svg_vec_angle(ux, uy, wx, wy)
+    if !sweep && da > 0.0 { da -= two * pi } else if sweep && da < 0.0 { da += two * pi }
+    let half: f32 = 0.5
+    let parts = (std.f32.abs(da) / (pi * half) + one).to_f64().to_i64()
+    let hda = da / parts.to_f64().to_f32() / two
+    if hda < 1e-3 && hda > -1e-3 { hda *= half } else { hda = (one - f32_cos(hda)) / f32_sin(hda) }
+    let (four, three): (f32, f32) = (4.0, 3.0)
+    let kappa = std.f32.abs(four / three * hda)
+    if da < 0.0 { kappa = -kappa }
+    let t: [f32; 6] = [cs, sn, -sn, cs, cx, cy]
+    let (px, py, ptx, pty): (f32, f32, f32, f32) = (0.0, 0.0, 0.0, 0.0)
+    for i in 0..parts + 1 {
+        let a = a1 + da * (i.to_f64().to_f32() / parts.to_f64().to_f32())
+        let (c, z) = (f32_cos(a), f32_sin(a))
+        let (x, y) = svg_xform_pt(t, c * rx, z * ry)
+        let (vx, vy) = (-z * rx * kappa, c * ry * kappa)
+        let (tx, ty) = (vx * t[0] + vy * t[2], vx * t[1] + vy * t[3])
+        if i > 0 { q.curve_to(px + ptx, py + pty, x - tx, y - ty, x, y) }
+        px = x; py = y; ptx = tx; pty = ty
+    }
+}
+
+fn SvgPen.path(mut q: SvgPen, d: str, t: [f32; 6]) {
+    let (cpx, cpy, cpx2, cpy2): (f32, f32, f32, f32) = (0.0, 0.0, 0.0, 0.0)
+    let (two, third): (f32, f32) = (2.0, 2.0)
+    third = third / 3.0
+    let cmd: u8 = 0
+    let need: i64 = 0
+    let v: Vec<f32> = []
+    let started = false
+    let i: u64 = 0
+    while i < d.len() {
+        while i < d.len() && svg_gap(d.byte(i)) { i += 1 }
+        if i >= d.len() { break }
+        let c = d.byte(i)
+        let from = i
+        if (cmd == 'A' || cmd == 'a') && (v.len() == 3 || v.len() == 4) && (c == '0' || c == '1') { i += 1 }
+        else if c == '-' || c == '+' || c == '.' || digit(c) { i = svg_number_end(d, i) }
+        else { i += 1 }
+        let sure = if (c == '-' || c == '+') && from + 1 < d.len() { d.byte(from + 1) } else { c }
+        if cmd != 0 && (digit(sure) || sure == '.') {
+            if v.len() < 10 { v.push(svg_f32(d[from..i].clone())) }
+            if v.len().to_i64() < need { continue }
+            let rel = cmd >= 'a'
+            let (ox, oy): (f32, f32) = if rel { (cpx, cpy) } else { (0.0, 0.0) }
+            match cmd {
+                'm' | 'M' => {
+                    cpx = if rel { cpx + v[0] } else { v[0] }
+                    cpy = if rel { cpy + v[1] } else { v[1] }
+                    q.move_to(cpx, cpy)
+                    cmd = if rel { 'l' } else { 'L' }
+                    cpx2 = cpx; cpy2 = cpy
+                    started = true
+                }
+                'l' | 'L' | 'h' | 'H' | 'v' | 'V' => {
+                    if cmd == 'v' || cmd == 'V' { cpy = if rel { cpy + v[0] } else { v[0] } } else { cpx = if rel { cpx + v[0] } else { v[0] } }
+                    if cmd == 'l' || cmd == 'L' { cpy = if rel { cpy + v[1] } else { v[1] } }
+                    q.line_to(cpx, cpy)
+                    cpx2 = cpx; cpy2 = cpy
+                }
+                'c' | 'C' => {
+                    let (ax, ay) = (if rel { ox + v[0] } else { v[0] }, if rel { oy + v[1] } else { v[1] })
+                    cpx2 = if rel { ox + v[2] } else { v[2] }
+                    cpy2 = if rel { oy + v[3] } else { v[3] }
+                    cpx = if rel { ox + v[4] } else { v[4] }
+                    cpy = if rel { oy + v[5] } else { v[5] }
+                    q.curve_to(ax, ay, cpx2, cpy2, cpx, cpy)
+                }
+                's' | 'S' => {
+                    let (ax, ay) = (two * cpx - cpx2, two * cpy - cpy2)
+                    cpx2 = if rel { ox + v[0] } else { v[0] }
+                    cpy2 = if rel { oy + v[1] } else { v[1] }
+                    cpx = if rel { ox + v[2] } else { v[2] }
+                    cpy = if rel { oy + v[3] } else { v[3] }
+                    q.curve_to(ax, ay, cpx2, cpy2, cpx, cpy)
+                }
+                'q' | 'Q' | 't' | 'T' => {
+                    let short = cmd == 't' || cmd == 'T'
+                    let (x1, y1) = (cpx, cpy)
+                    let k: u64 = if short { 0 } else { 2 }
+                    let (cx, cy) = if short { (two * x1 - cpx2, two * y1 - cpy2) } else { (if rel { ox + v[0] } else { v[0] }, if rel { oy + v[1] } else { v[1] }) }
+                    cpx = if rel { ox + v[k] } else { v[k] }
+                    cpy = if rel { oy + v[k + 1] } else { v[k + 1] }
+                    q.curve_to(x1 + third * (cx - x1), y1 + third * (cy - y1), cpx + third * (cx - cpx), cpy + third * (cy - cpy), cpx, cpy)
+                    cpx2 = cx; cpy2 = cy
+                }
+                'a' | 'A' => {
+                    let (x2, y2) = (if rel { ox + v[5] } else { v[5] }, if rel { oy + v[6] } else { v[6] })
+                    q.arc_to(cpx, cpy, v, x2, y2)
+                    cpx = x2; cpy = y2; cpx2 = x2; cpy2 = y2
+                }
+                _ => { if v.len() >= 2 { cpx = v[v.len() - 2]; cpy = v[v.len() - 1]; cpx2 = cpx; cpy2 = cpy } }
+            }
+            v = []
+            continue
+        }
+        cmd = c
+        if cmd == 'M' || cmd == 'm' {
+            q.finish(false, t)
+            q.pts = []
+            v = []
+        } else if !started { cmd = 0 }
+        if cmd == 'Z' || cmd == 'z' {
+            if !q.pts.is_empty() {
+                cpx = q.pts[0].0; cpy = q.pts[0].1; cpx2 = cpx; cpy2 = cpy
+                q.finish(true, t)
+            }
+            q.pts = []
+            q.move_to(cpx, cpy)
+            v = []
+        }
+        need = match cmd {
+            'v' | 'V' | 'h' | 'H' => 1, 'm' | 'M' | 'l' | 'L' | 't' | 'T' => 2, 'q' | 'Q' | 's' | 'S' => 4,
+            'c' | 'C' => 6, 'a' | 'A' => 7, 'z' | 'Z' => 0, _ => -1,
+        }
+        if need < 0 { cmd = 0; need = 0 }
+    }
+    q.finish(false, t)
+}
+
+fn SvgReader.shape(mut p: SvgReader, move st: SvgStyle, move q: SvgPen) {
+    if q.done.is_empty() { return }
+    let t = st.xform
+    let half: f32 = 0.5
+    let grown = (std.f32.sqrt(t[0] * t[0] + t[2] * t[2]) + std.f32.sqrt(t[1] * t[1] + t[3] * t[3])) * half
+    // nanosvg has the last path first.
+    q.done.reverse()
+    p.shapes.push(SvgRawShape { paths: q.done, st: move st, grown })
+}
+
+/// The last fact of that name.
+fn svg_fact(facts: [(str, str)], name: str) -> str {
+    let out = ""
+    for (k, v) in facts { if k == name { out = v.clone() } }
+    out
+}
+
+/// Takes the facts about how things are drawn, with classes after the others and the style last.
+fn SvgReader.dress(mut p: SvgReader, mut st: SvgStyle, facts: [(str, str)]) {
+    for pass in 0..3u64 { for (k, v) in facts { if pass == (if k == "style" { 2u64 } else if k == "class" { 1 } else { 0 }) { p.attr(mut st, k, v) } } }
+}
+
+fn SvgReader.top(p: SvgReader) -> SvgStyle { p.styles[p.styles.len() - 1].clone() }
+fn SvgReader.lay(mut p: SvgReader, move st: SvgStyle) { let k = p.styles.len() - 1; p.styles[k] = move st }
+fn SvgReader.push(mut p: SvgReader) { if p.styles.len() < 128 { p.styles.push(p.top()) } }
+fn SvgReader.pop(mut p: SvgReader) { if p.styles.len() > 1 { let _ = (try p.styles.pop()).ok() } }
+
+/// What stands between < and >.
+fn SvgReader.mark(mut p: SvgReader, v: str) {
+    let (i, n) = (0u64, v.len())
+    while i < n && svg_space(v.byte(i)) { i += 1 }
+    let end = i < n && v.byte(i) == '/'
+    if end { i += 1 }
+    let begin = !end
+    if i >= n || v.byte(i) == '?' || v.byte(i) == '!' { return }
+    let from = i
+    while i < n && !svg_space(v.byte(i)) { i += 1 }
+    let name = v[from..i].clone()
+    let facts: Vec<(str, str)> = []
+    while !end && i < n && facts.len() < 127 {
+        while i < n && svg_space(v.byte(i)) { i += 1 }
+        if i >= n { break }
+        if v.byte(i) == '/' { end = true; break }
+        let a = i
+        while i < n && !svg_space(v.byte(i)) && v.byte(i) != '=' { i += 1 }
+        let b = i
+        if i < n { i += 1 }
+        while i < n && v.byte(i) != '"' && v.byte(i) != 39 { i += 1 }
+        if i >= n { break }
+        let quote = v.byte(i)
+        i += 1
+        let c = i
+        while i < n && v.byte(i) != quote { i += 1 }
+        facts.push((v[a..b].clone(), v[c..i].clone()))
+        if i < n { i += 1 }
+    }
+    if begin { p.begin(name, facts) }
+    if end { p.end(name) }
+}
+
+fn SvgReader.begin(mut p: SvgReader, name: str, facts: [(str, str)]) {
+    if name == "linearGradient" || name == "radialGradient" {
+        let shade = SvgShade { id: "", like: "", stops: 0 }
+        let st = p.top()
+        for (k, v) in facts {
+            if k == "id" { shade.id = svg_name(v, 63) } else if k == "xlink:href" { if !v.is_empty() { shade.like = svg_name(v[1..v.len()].clone(), 62) } } else { p.attr(mut st, k, v) }
+        }
+        p.lay(move st)
+        p.shades.push(move shade)
+        return
+    }
+    if name == "stop" {
+        let st = p.top()
+        for (k, v) in facts { p.attr(mut st, k, v) }
+        p.lay(move st)
+        if !p.shades.is_empty() { p.shades[p.shades.len() - 1].stops += 1 }
+        return
+    }
+    if name == "style" { p.sheets = true; return }
+    if name == "defs" { p.defs += 1; return }
+    if p.defs > 0 { return }
+    if name == "text" || name == "tspan" { p.begin_text(name, facts); return }
+    if name == "g" {
+        p.push()
+        let st = p.top()
+        p.dress(mut st, facts)
+        p.lay(move st)
+        return
+    }
+    if name == "svg" {
+        let st = p.top()
+        for (k, v) in facts {
+            p.attr(mut st, k, v)
+            if k == "width" { p.wide = svg_coord(v, st, 0.0, 0.0) }
+            if k == "height" { p.tall = svg_coord(v, st, 0.0, 0.0) }
+            if k == "preserveAspectRatio" { p.align = v.clone() }
+            if k == "viewBox" {
+                let i: u64 = 0
+                for n in 0..4u64 {
+                    let end = svg_number_end(v, i)
+                    let x = svg_f32(v[i..end].clone())
+                    if n == 0 { p.minx = x } else if n == 1 { p.miny = x } else if n == 2 { p.view_w = x } else { p.view_h = x }
+                    i = end
+                    while i < v.len() && (svg_gap(v.byte(i)) || v.byte(i) == '%') { i += 1 }
+                    if i >= v.len() { break }
+                }
+            }
+        }
+        p.lay(move st)
+        return
+    }
+    if ["path", "rect", "circle", "ellipse", "line", "polyline", "polygon"].any({ k => k == name }) { p.draw(name, facts) }
+}
+
+fn SvgReader.end(mut p: SvgReader, name: str) {
+    if name == "style" { p.sheets = false; return }
+    if name == "defs" { if p.defs > 0 { p.defs -= 1 }; return }
+    if p.defs > 0 { return }
+    if name == "text" || name == "tspan" { p.end_text() } else if name == "g" { p.pop() }
+}
+
+fn SvgReader.draw(mut p: SvgReader, name: str, facts: [(str, str)]) {
+    let own = p.top()
+    let q = SvgPen {}
+    let at: Map<str, f32> = Map.new()
+    for pass in 0..3u64 { for (k, v) in facts {
+        // Only a path lets its style win over its attributes wherever it is.
+        let when: u64 = if name != "path" { 0 } else if k == "style" { 2 } else if k == "class" { 1 } else { 0 }
+        if pass != when { continue }
+        p.attr(mut own, k, v)
+        let (from, span) = match k {
+            "x" | "cx" | "x1" | "x2" => (p.minx, p.view_w), "y" | "cy" | "y1" | "y2" => (p.miny, p.view_h),
+            "height" | "ry" => (0.0f32, p.view_h), "r" => (0.0f32, p.span()), _ => (0.0f32, p.view_w),
+        }
+        if ["x", "y", "width", "height", "rx", "ry", "cx", "cy", "r", "x1", "y1", "x2", "y2"].any({ w => w == k }) { at.insert(k.clone(), svg_coord(v, own, from, span)) }
+    } }
+    let size = svg_sizes(at)
+    match name {
+        "path" => { q.path(svg_fact(facts, "d"), own.xform) }
+        "rect" => {
+            let (x, y, w, h) = (size.of("x"), size.of("y"), size.of("width"), size.of("height"))
+            let (rx, ry): (f32, f32) = (-1.0, -1.0)
+            if at.contains("rx") { rx = std.f32.abs(size.of("rx")) }
+            if at.contains("ry") { ry = std.f32.abs(size.of("ry")) }
+            if rx < 0.0 && ry > 0.0 { rx = ry }
+            if ry < 0.0 && rx > 0.0 { ry = rx }
+            rx = svg_least(svg_most(rx, 0.0), w / 2.0)
+            ry = svg_least(svg_most(ry, 0.0), h / 2.0)
+            if w != 0.0 && h != 0.0 {
+                if rx < 0.00001 || ry < 0.0001 {
+                    q.move_to(x, y)
+                    q.line_to(x + w, y)
+                    q.line_to(x + w, y + h)
+                    q.line_to(x, y + h)
+                } else {
+                    let k: f32 = 0.5522847493
+                    k = 1.0 - k
+                    q.move_to(x + rx, y)
+                    q.line_to(x + w - rx, y)
+                    q.curve_to(x + w - rx * k, y, x + w, y + ry * k, x + w, y + ry)
+                    q.line_to(x + w, y + h - ry)
+                    q.curve_to(x + w, y + h - ry * k, x + w - rx * k, y + h, x + w - rx, y + h)
+                    q.line_to(x + rx, y + h)
+                    q.curve_to(x + rx * k, y + h, x, y + h - ry * k, x, y + h - ry)
+                    q.line_to(x, y + ry)
+                    q.curve_to(x, y + ry * k, x + rx * k, y, x + rx, y)
+                }
+                q.finish(true, own.xform)
+            }
+        }
+        "circle" | "ellipse" => {
+            let (rx, ry) = if name == "circle" { (std.f32.abs(size.of("r")), std.f32.abs(size.of("r"))) } else { (std.f32.abs(size.of("rx")), std.f32.abs(size.of("ry"))) }
+            if rx > 0.0 && ry > 0.0 { q.oval(size.of("cx"), size.of("cy"), rx, ry); q.finish(true, own.xform) }
+        }
+        "line" => { q.move_to(size.of("x1"), size.of("y1")); q.line_to(size.of("x2"), size.of("y2")); q.finish(false, own.xform) }
+        _ => {
+            let s = svg_fact(facts, "points")
+            let i: u64 = 0
+            let v: Vec<f32> = []
+            while i < s.len() {
+                while i < s.len() && svg_gap(s.byte(i)) { i += 1 }
+                let from = i
+                if i < s.len() { let c = s.byte(i); i = if c == '-' || c == '+' || c == '.' || digit(c) { svg_number_end(s, i) } else { i + 1 } }
+                v.push(svg_f32(s[from..i].clone()))
+                if v.len() == 2 { if q.pts.is_empty() { q.move_to(v[0], v[1]) } else { q.line_to(v[0], v[1]) }; v = [] }
+            }
+            q.finish(name == "polygon", own.xform)
+        }
+    }
+    p.shape(move own, move q)
+}
+
+/// The letters since the last place go to where the text ends or has its middle.
+fn SvgReader.end_chunk(mut p: SvgReader) {
+    let half: f32 = 0.5
+    let by: f32 = -(p.words.x - p.words.start) * p.words.anchor.to_i64().to_f64().to_f32() * half
+    let chunk = p.words.chunk.clone()
+    for i in chunk {
+        let (dx, dy) = (by * p.shapes[i].st.xform[0], by * p.shapes[i].st.xform[1])
+        for k in 0..p.shapes[i].paths.len() {
+            for j in 0..p.shapes[i].paths[k].pts.len() {
+                let (x, y) = p.shapes[i].paths[k].pts[j]
+                p.shapes[i].paths[k].pts[j] = (x + dx, y + dy)
+            }
+        }
+    }
+    p.words.chunk = []
+    p.words.active = false
+    p.words.start = p.words.x
+}
+
+fn SvgReader.begin_text(mut p: SvgReader, name: str, facts: [(str, str)]) {
+    if p.words.lost > 0 || p.styles.len() == 128 { p.words.lost += 1; return }
+    if p.words.places.is_empty() {
+        if name != "text" { return }
+        p.words.x = 0.0
+        p.words.y = 0.0
+        p.words.start = 0.0
+        p.words.began = false
+        p.words.space = false
+    }
+    p.push()
+    let st = p.top()
+    p.dress(mut st, facts)
+    let at: [Vec<f32>; 4] = [[], [], [], []]
+    let names = ["x", "y", "dx", "dy"]
+    for (k, v) in facts { for axis in 0..4u64 {
+        if k != names[axis] { continue }
+        let i: u64 = 0
+        loop {
+            while i < v.len() && svg_gap(v.byte(i)) { i += 1 }
+            let from = i
+            while i < v.len() && !svg_gap(v.byte(i)) { i += 1 }
+            if i == from { break }
+            let x = svg_coord(svg_name(v[from..i].clone(), 63), st, 0.0, if axis % 2 == 1 { p.view_h } else { p.view_w })
+            if x - x == 0.0 { at[axis].push(x) }
+        }
+    } }
+    p.lay(move st)
+    p.words.places.push(SvgPlaces { lists: move at, from: 0 })
+}
+
+fn SvgReader.end_text(mut p: SvgReader) {
+    if p.words.lost > 0 { p.words.lost -= 1; return }
+    if p.words.places.is_empty() { return }
+    let _ = (try p.words.places.pop()).ok()
+    p.pop()
+    if p.words.places.is_empty() { p.end_chunk() }
+}
+
+/// The characters of a text; `raw` has no entities.
+fn svg_letters(s: str, raw: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i).to_u64()
+        let more: u64 = if c < 0x80 { 0 } else if c < 0xe0 { 1 } else if c < 0xf0 { 2 } else { 3 }
+        if more > 0 { c = c & (0x3f >> more) }
+        for k in 1..more + 1 { if i + k < s.len() { c = c << 6 | s.byte(i + k).to_u64() & 0x3f } }
+        let on = more + 1
+        if c == 38 && !raw {
+            let end = i
+            while end < s.len() && end < i + 13 && s.byte(end) != ';' { end += 1 }
+            if end < s.len() && end < i + 13 {
+                let word = s[i + 1..end].clone()
+                let told: Option<u64> = match word { "amp" => .Some(38), "lt" => .Some(60), "gt" => .Some(62), "quot" => .Some(34), "apos" => .Some(39), _ => .None }
+                if word.starts_with("#") {
+                    let hex = word.starts_with("#x")
+                    let from: u64 = if hex { 2 } else { 1 }
+                    let v: u64 = 0
+                    let good = word.len() > from
+                    for k in from..word.len() {
+                        let d = nano_hex(word.byte(k)) ?? 99
+                        if d >= (if hex { 16u64 } else { 10 }) { good = false; break }
+                        v = v * (if hex { 16 } else { 10 }) + d
+                    }
+                    if good { told = .Some(if v > 0 && v <= 0x10ffff && (v < 0xd800 || v > 0xdfff) { v } else { 0xfffd }) }
+                }
+                if told is .Some(v) { c = v; on = end - i + 1 }
+            }
+        }
+        out.push(c)
+        i += on
+    }
+    out
+}
+
+/// What stands between two marks.
+fn SvgReader.content(mut p: SvgReader, s: str, raw: bool, mut fonts: SvgFonts) {
+    if p.sheets { p.sheet(s); return }
+    if p.defs > 0 || p.words.places.is_empty() || p.words.lost > 0 { return }
+    let st = p.top()
+    let text: Vec<u64> = []
+    for c in svg_letters(s, raw) {
+        let blank = c is 32 | 9 | 13 | 10
+        if !st.keep && blank { p.words.space = p.words.began || !text.is_empty(); continue }
+        if p.words.space { text.push(32) }
+        p.words.space = false
+        text.push(if blank { 32u64 } else { c })
+    }
+    if text.is_empty() || !(st.font_size > 0.0 && st.font_size <= 1000000.0) { return }
+    if st.font_size > 65000.0 { p.strange = true; return }
+    let asked = fonts.at(st)
+    if asked >= fonts.places.len() { return }
+    let .Some(i) = fonts.places[asked] else { p.strange = true; return }
+    let all: f32 = 64.0
+    fonts.files[i].size(cut_whole((st.font_size * all).to_f64()))
+    let spread = false
+    for one in p.words.places { for list in one.lists { spread = spread || list.len() > 1 } }
+    let line = (try fonts.files[i].line(text, spread)).ok() ?? []
+    if line.is_empty() { p.strange = true; return }
+    let last: u64 = 0xffffffff
+    for g in line {
+        let at: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+        let has = [false, false, false, false]
+        if g.from != last {
+            for one in p.words.places { for axis in 0..4u64 {
+                let k = one.from + g.from
+                if k < one.lists[axis].len() { at[axis] = one.lists[axis][k]; has[axis] = true }
+            } }
+        }
+        last = g.from
+        if has[0] || has[1] { p.end_chunk() }
+        if has[0] { p.words.x = at[0] }
+        if has[1] { p.words.y = at[1] }
+        if !p.words.active {
+            p.words.start = p.words.x
+            p.words.anchor = st.anchor
+            p.words.active = true
+        }
+        p.words.x += at[2]
+        p.words.y += at[3]
+        let higher: f32 = g.tall.to_f64().to_f32() / all
+        if (try fonts.files[i].outline(g.g)).ok() is .Some(o) {
+            let pen = nano_new()
+            pen.styles[0].axes = st.xform
+            pen.outline(o, p.words.x, p.words.y - higher)
+            let q = SvgPen {}
+            for path in pen.paths { q.done.push(SvgSubpath { pts: path.p.clone(), closed: path.closed }) }
+            let before = p.shapes.len()
+            p.shape(st.clone(), move q)
+            if p.shapes.len() > before { p.words.chunk.push(before) }
+        } else { p.strange = true }
+        let on: f32 = g.wide.to_f64().to_f32() / all
+        p.words.x += on
+    }
+    for k in 0..p.words.places.len() { p.words.places[k].from += text.len() }
+    p.words.began = true
+}
+
+/// Goes through the text as nanosvg does, which minds neither what is open nor what is no XML.
+fn SvgReader.read(mut p: SvgReader, whole: str, mut fonts: SvgFonts) {
+    let s = whole[0..(try whole.find("\u{0000}")).ok() ?? whole.len()].clone()
+    let (i, mark, tag) = (0u64, 0u64, false)
+    while i < s.len() {
+        if s.byte(i) == '<' && !tag {
+            if i > mark { p.content(s[mark..i].clone(), false, mut fonts) }
+            i += 1
+            let cdata = svg_here(s, i, "![CDATA[")
+            if cdata || svg_here(s, i, "!--") {
+                let from = i + (if cdata { 8u64 } else { 3 })
+                let to = from
+                while to < s.len() && !svg_here(s, to, if cdata { "]]>" } else { "-->" }) { to += 1 }
+                if to >= s.len() { return }
+                if cdata { p.content(s[from..to].clone(), true, mut fonts) }
+                i = to + 3
+                mark = i
+                continue
+            }
+            mark = i
+            tag = true
+        } else if s.byte(i) == '>' && tag {
+            p.mark(s[mark..i].clone())
+            i += 1
+            mark = i
+            tag = false
+        } else { i += 1 }
+    }
+}
+
+fn svg_here(s: str, at: u64, what: str) -> bool {
+    if at + what.len() > s.len() { return false }
+    for k in 0..what.len() { if s.byte(at + k) != what.byte(k) { return false } }
+    true
+}
+
+/// The lengths of a shape by name, 0 for one that is not there.
+priv struct SvgSizes { at: Map<str, f32> }
+fn svg_sizes(at: Map<str, f32>) -> SvgSizes { SvgSizes { at: at.clone() } }
+fn SvgSizes.of(s: SvgSizes, name: str) -> f32 { s.at.lookup(name) ?? 0.0 }
+
+/// The room of all shapes, with where their curves turn back.
+fn SvgReader.room(p: SvgReader) -> (f32, f32, f32, f32) {
+    let (x0, y0, x1, y1): (f32, f32, f32, f32) = (0.0, 0.0, 0.0, 0.0)
+    let any = false
+    for sh in p.shapes { for pa in sh.paths {
+        let i: u64 = 0
+        while i + 3 < pa.pts.len() {
+            let c = [pa.pts[i], pa.pts[i + 1], pa.pts[i + 2], pa.pts[i + 3]]
+            let (lx, hx) = svg_reach(c[0].0, c[1].0, c[2].0, c[3].0)
+            let (ly, hy) = svg_reach(c[0].1, c[1].1, c[2].1, c[3].1)
+            x0 = if any { svg_least(x0, lx) } else { lx }
+            y0 = if any { svg_least(y0, ly) } else { ly }
+            x1 = if any { svg_most(x1, hx) } else { hx }
+            y1 = if any { svg_most(y1, hy) } else { hy }
+            any = true
+            i += 3
+        }
+    } }
+    (x0, y0, x1, y1)
+}
+
+fn svg_reach(p0: f32, p1: f32, p2: f32, p3: f32) -> (f32, f32) {
+    let (low, high) = (svg_least(p0, p3), svg_most(p0, p3))
+    if p1 >= low && p1 <= high && p2 >= low && p2 <= high { return (low, high) }
+    let (v0, v1, v2, v3) = (p0.to_f64(), p1.to_f64(), p2.to_f64(), p3.to_f64())
+    let (a, b, c) = (-3.0 * v0 + 9.0 * v1 - 9.0 * v2 + 3.0 * v3, 6.0 * v0 - 12.0 * v1 + 6.0 * v2, 3.0 * v1 - 3.0 * v0)
+    let roots: Vec<f64> = []
+    if std.f64.abs(a) < 1e-12 { if std.f64.abs(b) > 1e-12 { roots.push(-c / b) } } else {
+        let q = b * b - 4.0 * c * a
+        if q > 1e-12 { roots.push((-b + std.f64.sqrt(q)) / (2.0 * a)); roots.push((-b - std.f64.sqrt(q)) / (2.0 * a)) }
+    }
+    for t in roots {
+        if t <= 1e-12 || t >= 1.0 - 1e-12 { continue }
+        let u = 1.0 - t
+        let v = (u * u * u * v0 + 3.0 * u * u * t * v1 + 3.0 * u * t * t * v2 + t * t * t * v3).to_f32()
+        low = svg_least(low, v)
+        high = svg_most(high, v)
+    }
+    (low, high)
+}
+
+// --- Bezier tessellation (exact port of KiCad's svg_import_plugin.cpp) ---
+
+fn svg_lerp(a: (f64, f64), b: (f64, f64), t: f64) -> (f64, f64) {
+    (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t)
+}
+
+fn svg_bezier_pt(p0: (f64, f64), c1: (f64, f64), c2: (f64, f64), p3: (f64, f64), t: f64) -> (f64, f64) {
+    let q0 = svg_lerp(p0, c1, t)
+    let q1 = svg_lerp(c1, c2, t)
+    let q2 = svg_lerp(c2, p3, t)
+    let r0 = svg_lerp(q0, q1, t)
+    let r1 = svg_lerp(q1, q2, t)
+    svg_lerp(r0, r1, t)
+}
+
+/// 32 bits of what is left of `v`, as KiCad has it.
+fn svg_short(v: f64) -> f64 { v.to_f32().to_f64() }
+
+fn svg_bezier_thresh(p0: (f64, f64), c1: (f64, f64), c2: (f64, f64)) -> f64 {
+    // KiCad looks at the first three points only.
+    let min_x = std.f64.min(p0.0, std.f64.min(c1.0, c2.0))
+    let min_y = std.f64.min(p0.1, std.f64.min(c1.1, c2.1))
+    let max_x = std.f64.max(p0.0, std.f64.max(c1.0, c2.0))
+    let max_y = std.f64.max(p0.1, std.f64.max(c1.1, c2.1))
+    svg_short(0.001 * std.f64.max(max_x - min_x, max_y - min_y))
+}
+
+/// How far `p` is from the line through `a` and `b`.
+fn svg_off_line(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1)
+    let (x, y) = (p.0 - a.0, p.1 - a.1)
+    if dx == 0.0 && dy == 0.0 { return svg_short(std.f64.sqrt(x * x + y * y)) }
+    let n = resized_real(kicad_plot.PF { x: -dy, y: dx }, 1.0)
+    svg_short(std.f64.abs(n.x * x + n.y * y))
+}
+
+fn svg_seg_bezier(
+    a: (f64, f64), b: (f64, f64), offset: f64, step: f64,
+    p0: (f64, f64), c1: (f64, f64), c2: (f64, f64), p3: (f64, f64),
+    thresh: f64, depth: i64, mut out: Vec<(f64, f64)>,
+) {
+    if depth > 24 { return }
+    let mid = svg_bezier_pt(p0, c1, c2, p3, offset + step)
+    if svg_off_line(mid, a, b) > thresh {
+        let half = step * 0.5
+        svg_seg_bezier(a, mid, offset, half, p0, c1, c2, p3, thresh, depth + 1, mut out)
+        out.push(mid)
+        svg_seg_bezier(mid, b, offset + step, half, p0, c1, c2, p3, thresh, depth + 1, mut out)
+    }
+}
+
+fn svg_interp_subpath(pts: [(f64, f64)]) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    let i: u64 = 0
+    while i + 3 < pts.len() {
+        let (p0, c1, c2, p3) = (pts[i], pts[i + 1], pts[i + 2], pts[i + 3])
+        let thresh = svg_bezier_thresh(p0, c1, c2)
+        let end = svg_bezier_pt(p0, c1, c2, p3, 1.0)
+        if out.is_empty() || out[out.len() - 1].0 != p0.0 || out[out.len() - 1].1 != p0.1 { out.push(p0) }
+        svg_seg_bezier(p0, end, 0.0, 0.5, p0, c1, c2, p3, thresh, 0, mut out)
+        out.push(end)
+        i += 3
+    }
+    out
+}
+
+fn svg_gather_nests(nests: [kicad_plot.Nest], idx: u64, mut ps: kicad_plot.PolySet) {
+    let poly: Vec<Vec<kicad_plot.P>> = [nests[idx].path.clone()]
+    for hole in nests[idx].kids {
+        poly.push(nests[hole].path.clone())
+        for inner in nests[hole].kids { svg_gather_nests(nests, inner, mut ps) }
+    }
+    ps.polys.push(move poly)
+}
+
+fn svg_convert_polygons(
+    subpolys: [Vec<(f64, f64)>],
+    even_odd: bool,
+    stroke_w: f64,
+    stroke_dash: str,
+    stroke_color: SvgColor,
+    filled: bool,
+    fill_color: SvgColor,
+    mut out: Vec<SvgPoly>,
+) {
+    if subpolys.is_empty() { return }
+    // KiCad starts with the smallest number above nothing, so the largest is never below that.
+    let (min_x, min_y, max_x, max_y) = (1.0e300f64, 1.0e300f64, 2.2250738585072014e-308f64, 2.2250738585072014e-308f64)
+    for sp in subpolys {
+        for p in sp {
+            if p.0 < min_x { min_x = p.0 }
+            if p.0 > max_x { max_x = p.0 }
+            if p.1 < min_y { min_y = p.1 }
+            if p.1 > max_y { max_y = p.1 }
+        }
+    }
+    if min_x == 1.0e300 { return }
+    let orig_w = max_x - min_x
+    let orig_h = max_y - min_y
+    if orig_w <= 0.0 || orig_h <= 0.0 { return }
+    let convert_scale: f64 = 1000000000.0
+    let (up_w, up_h): (f64, f64) = if orig_w > orig_h {
+        (convert_scale, orig_h * convert_scale / orig_w)
+    } else {
+        (orig_w * convert_scale / orig_h, convert_scale)
+    }
+    let sx = up_w / orig_w
+    let sy = up_h / orig_h
+
+    let ps = kicad_plot.PolySet.new()
+    if even_odd {
+        for sp in subpolys {
+            if sp.len() < 3 { continue }
+            let ring: Vec<kicad_plot.P> = []
+            for p in sp { ring.push(kicad_plot.P { x: svg_round((p.0 - min_x) * sx), y: svg_round((p.1 - min_y) * sy) }) }
+            let one = kicad_plot.PolySet.new()
+            one.add(ring)
+            ps = ps.with(.Exclusive, one)
+        }
+    } else {
+        let clip = kicad_plot.Clip.new(true)
+        for sp in subpolys {
+            if sp.len() < 3 { continue }
+            let ring: Vec<kicad_plot.P> = []
+            for p in sp { ring.push(kicad_plot.P { x: svg_round((p.0 - min_x) * sx), y: svg_round((p.1 - min_y) * sy) }) }
+            clip.add(ring, false)
+        }
+        let nests = clip.nested(.Union, .NonZero)
+        if !nests.is_empty() {
+            for idx in nests[0].kids { svg_gather_nests(nests, idx, mut ps) }
+        }
+    }
+    ps = ps.fractured()
+
+    let inv_x = orig_w / up_w
+    let inv_y = orig_h / up_h
+    for poly in ps.polys {
+        if poly.is_empty() || poly[0].len() < 3 { continue }
+        let pts: Vec<(f64, f64)> = []
+        for p in poly[0] {
+            pts.push((p.x.to_f64() * inv_x + min_x, p.y.to_f64() * inv_y + min_y))
+        }
+        out.push(SvgPoly {
+            pts: move pts,
+            closed: true,
+            stroke_width: stroke_w,
+            stroke_dash: stroke_dash.clone(),
+            stroke_color,
+            filled,
+            fill_color,
+        })
+    }
+}
+
+fn svg_byte(share: f32) -> i64 { (share * 255.0).to_f64().to_i64() }
+
+/// Parse an SVG XML string into tessellated, fractured KiCad-ready polygons (in mm at 96 DPI).
+pub fn parse_svg_doc(xml: str, mut fonts: SvgFonts) -> Option<SvgDoc> {
+    let p = SvgReader {}
+    p.read(xml, mut fonts)
+    for i in 0..p.shapes.len() {
+        let (fill, line) = (p.shapes[i].st.fill_from.clone(), p.shapes[i].st.stroke_from.clone())
+        if fill is .Some(id) { p.shapes[i].st.filled = p.shaded(id) }
+        if line is .Some(id) { p.shapes[i].st.stroked = p.shaded(id) }
+    }
+    if p.shapes.is_empty() { return .Some(SvgDoc { strange: p.strange }) }
+
+    // As nanosvg fits a picture into its view, in mm.
+    let (bx0, by0, bx1, by1) = p.room()
+    if p.view_w == 0.0 { if p.wide > 0.0 { p.view_w = p.wide } else { p.minx = bx0; p.view_w = bx1 - bx0 } }
+    if p.view_h == 0.0 { if p.tall > 0.0 { p.view_h = p.tall } else { p.miny = by0; p.view_h = by1 - by0 } }
+    let (free_w, free_h) = (p.wide == 0.0, p.tall == 0.0)
+    if free_w { p.wide = p.view_w }
+    if free_h { p.tall = p.view_h }
+    let (tx, ty) = (-p.minx, -p.miny)
+    let sx: f32 = if p.view_w > 0.0 { p.wide / p.view_w } else { 0.0 }
+    let sy: f32 = if p.view_h > 0.0 { p.tall / p.view_h } else { 0.0 }
+    if !p.align.contains("none") {
+        let s = if p.align.contains("slice") { svg_most(sx, sy) } else { svg_least(sx, sy) }
+        if s <= 0.0 { return .None }
+        sx = s
+        sy = s
+        if free_w { p.wide = p.view_w * sx }
+        if free_h { p.tall = p.view_h * sy }
+        let half: f32 = 0.5
+        let over = p.wide - p.view_w * sx
+        tx += (if p.align.contains("xMin") { 0.0 } else if p.align.contains("xMid") || !p.align.contains("xMax") { over * half } else { over }) / sx
+        over = p.tall - p.view_h * sy
+        ty += (if p.align.contains("yMin") { 0.0 } else if p.align.contains("yMid") || !p.align.contains("yMax") { over * half } else { over }) / sy
+    }
+    let (one, inch, dpi): (f32, f32, f32) = (1.0, 25.4, 96.0)
+    let us = one / (one / inch * dpi)
+    sx *= us
+    sy *= us
+    let avgs = (sx + sy) / 2.0
+
+    let out_polys: Vec<SvgPoly> = []
+    let strands: Vec<SvgStrand> = []
+    let settled: u64 = 0
+    for sh in p.shapes {
+        let st = sh.st
+        if !st.visible || !st.filled && !st.stroked { continue }
+        let byte = svg_byte(st.fill_opacity)
+        // The opacity of a gradient is a piece of an address in KiCad, which is hardly ever nothing.
+        let filled = st.filled && (byte > 0 || st.fill_from is .Some(_))
+        let fill_color = if st.filled && st.fill_from is .None { SvgColor { a: byte.to_f64() / 255.0, ..st.fill_color } } else { SvgColor {} }
+        // KiCad takes black for a color that could not be read.
+        if fill_color.r == 0 && fill_color.g == 0 && fill_color.b == 0 && byte == 255 { fill_color = SvgColor {} }
+        let stroke_w = if st.stroked { (st.stroke_width * sh.grown * avgs).to_f64() } else { -1.0 }
+        byte = svg_byte(st.stroke_opacity)
+        let stroke_color = if st.stroked && st.stroke_from is .None { SvgColor { a: byte.to_f64() / 255.0, ..st.stroke_color } } else { SvgColor {} }
+        if stroke_color.r == 0 && stroke_color.g == 0 && stroke_color.b == 0 && byte == 255 { stroke_color = SvgColor {} }
+        let (dots, long) = (0i64, 0i64)
+        let least: f32 = st.stroke_width * sh.grown * avgs * 1.9
+        for i in 0..st.dashes.len() { if i % 2 == 0 { if st.dashes[i] * sh.grown * avgs < least { dots += 1 } else { long += 1 } } }
+        let dash = if dots > 0 && long == 0 { "dot" } else if dots == 0 && long > 0 { "dash" } else if dots == 1 && long == 1 { "dash_dot" } else if dots == 2 && long == 1 { "dash_dot_dot" } else { "solid" }
+
+        let closed_subs: Vec<Vec<(f64, f64)>> = []
+        // KiCad fills a line that is not closed without a border, and draws the line beside it.
+        let bare = filled && sh.paths.any({ x => !x.closed })
+        for pa in sh.paths {
+            let scaled: Vec<(f64, f64)> = []
+            for v in pa.pts { scaled.push((((v.0 + tx) * sx).to_f64(), ((v.1 + ty) * sy).to_f64())) }
+            let closed = pa.closed || filled
+            let flat = false
+            if closed {
+                let interp = svg_interp_subpath(scaled)
+                if interp.len() > 2 { settled = out_polys.len(); closed_subs.push(move interp) } else { flat = true }
+            }
+            // A filled line that is not closed and has no area is drawn without a width, and then as it is.
+            let twice = filled && !pa.closed
+            for pass in 0..2u64 {
+                let bare = twice && pass == 0
+                if !(if bare { flat } else if twice { stroke_w > 0.0 } else { pass == 1 && (flat || !closed) }) { continue }
+                let i: u64 = 0
+                while i + 3 < scaled.len() {
+                    let pts = [scaled[i], scaled[i + 1], scaled[i + 2], scaled[i + 3]]
+                    strands.push(if bare { SvgStrand { pts, stroke_width: -1.0, after: settled } } else { SvgStrand { pts, stroke_width: stroke_w, stroke_dash: dash.clone(), stroke_color, after: settled } })
+                    i += 3
+                }
+            }
+        }
+        if !closed_subs.is_empty() {
+            svg_convert_polygons(
+                closed_subs,
+                st.even_odd,
+                if bare { -1.0 } else { stroke_w },
+                if bare { "solid" } else { dash },
+                if bare { SvgColor {} } else { stroke_color },
+                filled,
+                fill_color,
+                mut out_polys,
+            )
+        }
+    }
+
+    .Some(SvgDoc {
+        width_mm: (p.wide / dpi).to_f64() * 25.4,
+        height_mm: (p.tall / dpi).to_f64() * 25.4,
+        strange: p.strange,
+        polys: move out_polys,
+        strands: move strands,
+    })
+}
+
+/// A picture, or nothing to go by when KiCad has to read it.
+fn svg_drawing(xml: str, mut fonts: SvgFonts) -> SvgDoc fails { Broken } {
+    let doc = parse_svg_doc(xml, mut fonts) ?? fail broken("")
+    if doc.strange || !doc.polys.is_empty() && !(doc.width_mm > 0.0 && doc.height_mm > 0.0) { fail broken("") }
+    doc
+}
+
+/// Convert an SVG document into KiCad LIB_SYMBOL `(polyline ...)` trees plus Y-down nm points for bbox.
+pub fn svg_to_lib_symbol_shapes(
+    doc: SvgDoc,
+    offset_x_mm: f64,
+    offset_y_mm: f64,
+    size_x_mm: f64,
+    size_y_mm: f64,
+    upside_down: bool,
+    on_sheet: bool = false,
+) -> (Vec<kicad_sexpr.Tree>, Vec<(i64, i64)>) {
+    let shapes: Vec<kicad_sexpr.Tree> = []
+    let bbox_pts: Vec<(i64, i64)> = []
+    if doc.width_mm <= 0.0 || doc.height_mm <= 0.0 { return (shapes, bbox_pts) }
+    let sx = size_x_mm / doc.width_mm
+    let sy = size_y_mm / doc.height_mm
+    if upside_down { sy = -sy }
+    let avg_scale = (std.f64.abs(sx) + std.f64.abs(sy)) * 0.5
+
+    let areas: Vec<kicad_sexpr.Tree> = []
+    // How many areas there are up to each of the document's.
+    let upto: Vec<u64> = []
+    for poly in doc.polys {
+        upto.push(areas.len())
+        if poly.pts.len() < 3 { continue }
+        let pts_tree: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("pts")]
+        let first_xy: (i64, i64) = (0, 0)
+        for i in 0..poly.pts.len() {
+            let p = poly.pts[i]
+            let ix_iu = svg_round((p.0 * sx + offset_x_mm) * 10000.0)
+            let iy_iu = svg_round((p.1 * sy + offset_y_mm) * 10000.0)
+            let ix_nm = ix_iu * 100
+            let iy_nm = iy_iu * 100
+            if i == 0 { first_xy = (ix_nm, iy_nm) }
+            else if bbox_pts[bbox_pts.len() - 1].0 == ix_nm && bbox_pts[bbox_pts.len() - 1].1 == iy_nm { continue }
+            bbox_pts.push((ix_nm, iy_nm))
+            pts_tree.push(epro_xy(ix_nm, -iy_nm))
+        }
+        // KiCad GRAPHICS_IMPORTER_LIB_SYMBOL::AddPolygon closes the polyline by repeating pts[0].
+        pts_tree.push(epro_xy(first_xy.0, -first_xy.1))
+
+        let stroke = svg_stroke(poly.stroke_width, avg_scale, poly.stroke_dash, poly.stroke_color)
+
+        let fill_items: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("fill")]
+        if poly.filled {
+            if poly.fill_color.set {
+                fill_items.push(kicad_sexpr.atoms("type", ["color"]))
+                fill_items.push(kicad_sexpr.atoms("color", [
+                    "${poly.fill_color.r}", "${poly.fill_color.g}", "${poly.fill_color.b}", epro_alpha_str(poly.fill_color.a),
+                ]))
+            } else {
+                fill_items.push(kicad_sexpr.atoms("type", ["outline"]))
+            }
+        } else {
+            fill_items.push(kicad_sexpr.atoms("type", ["none"]))
+        }
+
+        areas.push(.List([
+            kicad_sexpr.atom("polyline"),
+            .List(move pts_tree),
+            move stroke,
+            .List(move fill_items),
+        ]))
+    }
+
+    let drawn: u64 = 0
+    for strand in doc.strands {
+        let due = if strand.after < upto.len() { upto[strand.after] } else { areas.len() }
+        while drawn < due { shapes.push(areas[drawn].clone()); drawn += 1 }
+        let iu: Vec<kicad_plot.P> = []
+        for p in strand.pts { iu.push(kicad_plot.P { x: svg_round((p.0 * sx + offset_x_mm) * 10000.0), y: svg_round((p.1 * sy + offset_y_mm) * 10000.0) }) }
+        // Symbols and sheets each have their own way to tell a line.
+        let straight = on_sheet && svg_off_line(real_pair(iu[1]), real_pair(iu[0]), real_pair(iu[3])) <= 1.0 && svg_off_line(real_pair(iu[2]), real_pair(iu[0]), real_pair(iu[3])) <= 1.0
+        let error = if on_sheet { (strand.stroke_width / 2.0).to_i64() } else { 200 }
+        if !straight { straight = kicad_plot.curve_points(iu[0], iu[1], iu[2], iu[3], if error > 0 { error } else { 10 }).len() <= 2 }
+        if straight {
+            // KiCad leaves out what is shorter than 20 of its units on a sheet, and points everywhere.
+            let (dx, dy) = ((iu[3].x - iu[0].x).to_f64(), (iu[3].y - iu[0].y).to_f64())
+            if std.f64.sqrt(dx * dx + dy * dy) < (if on_sheet { 20.0 } else { 1.0 }) { continue }
+            iu = [iu[0], iu[3]]
+        }
+        let pts: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("pts")]
+        let width = svg_stroke(strand.stroke_width, avg_scale, strand.stroke_dash, strand.stroke_color)
+        for p in iu {
+            bbox_pts.push((p.x * 100, p.y * 100))
+            pts.push(epro_xy(p.x * 100, -p.y * 100))
+        }
+        let shape: Vec<kicad_sexpr.Tree> = [
+            kicad_sexpr.atom(if straight { "polyline" } else { "bezier" }),
+            .List(move pts),
+            move width,
+            .List([kicad_sexpr.atom("fill"), kicad_sexpr.atoms("type", ["none"])]),
+        ]
+        // How finely KiCad bends it until it is saved, which tells the room it takes.
+        if on_sheet && !straight { shape.push(kicad_sexpr.atoms("bends", [if error > 0 { "$error" } else { "10" }])) }
+        shapes.push(.List(move shape))
+    }
+    for i in drawn..areas.len() { shapes.push(areas[i].clone()) }
+
+    (shapes, bbox_pts)
+}
+
+fn real_pair(p: kicad_plot.P) -> (f64, f64) { (p.x.to_f64(), p.y.to_f64()) }
+
+/// How KiCad writes a line of `width` mm in the picture. One without a width is 1 mm wide.
+fn svg_stroke(width: f64, scale: f64, dash: str, color: SvgColor) -> kicad_sexpr.Tree {
+    let w_iu: i64 = if width < 0.0 {
+        -1
+    } else if width == 0.0 {
+        (scale * 10000.0).to_i64()
+    } else {
+        (width * scale * 10000.0).to_i64()
+    }
+    let items: Vec<kicad_sexpr.Tree> = [
+        kicad_sexpr.atom("stroke"),
+        kicad_sexpr.atoms("width", [epro_mm(w_iu * 100)]),
+        kicad_sexpr.atoms("type", [dash.clone()]),
+    ]
+    if color.set {
+        items.push(kicad_sexpr.atoms("color", ["${color.r}", "${color.g}", "${color.b}", epro_alpha_str(color.a)]))
+    }
+    .List(move items)
+}
+
+/// How opaque a color is, with ten digits that count, as KiCad writes it.
+fn epro_alpha_str(a: f64) -> str {
+    if a >= 1.0 { return "1" }
+    if a < 0.0001 { return "0" }
+    let (places, up) = (10u64, 10000000000.0f64)
+    while a * up < 1000000000.0 { up *= 10.0; places += 1 }
+    let digits = "${std.f64.round(a * up).to_i64()}"
+    while digits.len() < places { digits = "0$digits" }
+    if digits.len() > places { return "1" }
+    while digits.ends_with("0") { digits = digits[0..digits.len() - 1].clone() }
+    "0.$digits"
+}
+
+/// Decode a base64-encoded SVG payload into UTF-8 text.
+pub fn svg_decode_base64(b64: str) -> Option<str> {
+    let cleaned: Vec<u8> = []
+    for i in 0..b64.len() {
+        let b = b64.byte(i)
+        if b != ' ' && b != '\t' && b != '\r' && b != '\n' { cleaned.push(b) }
+    }
+    let b64_clean = (try std.text.from_utf8_slice(cleaned[0..cleaned.len()])).ok() ?? return .None
+    let raw = std.enc.base64_decode_vec(b64_clean, std.enc.Base64.Standard) catch { _ => return .None }
+    (try std.text.from_utf8_slice(raw[0..raw.len()])).ok()
+}
+
+/// Extract and decode an `image/svg+xml` payload from a `data:` or `blob:` URL.
+pub fn svg_decode_url(url: str, blobs: Map<str, str>) -> Option<str> {
+    let actual = url.clone()
+    if actual.starts_with("blob:") {
+        let last_colon = (try actual.rfind(":")).ok() ?? return .None
+        let oid = actual[last_colon + 1..actual.len()].clone()
+        actual = blobs.lookup(oid) ?? return .None
+    }
+    if !actual.starts_with("data:") { return .None }
+    let comma = (try actual.find(",")).ok() ?? return .None
+    let header = actual[5..comma].clone()
+    let mime = if (try header.find(";")).ok() is .Some(sc) { header[0..sc].clone() } else { header }
+    if mime != "image/svg+xml" { return .None }
+    svg_decode_base64(actual[comma + 1..actual.len()].clone())
+}

@@ -114,7 +114,7 @@ fn read_opening(mut r: Reader) -> Opening fails { Broken } {
 pub struct Tier {
     id: u64, name: str, next: i64, prev: i64, copper: i64
     constant: f64, thick: i64, material: str, tangent: f64 = 0.0
-    used: bool, kind: u64
+    used: bool, kind: u64, locked: bool = false
 }
 
 fn read_tier(p: Props, key: str, id: u64) -> Tier {

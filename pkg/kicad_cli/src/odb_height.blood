@@ -161,7 +161,8 @@ priv fn unread_models(homeless: u64, unmeshed: u64, broken: [str]) -> Vec<str> {
 /// The heights of the parts by footprint in whole nanometres; see `part_heights`.
 pub fn odb_heights(src: str, dir: str, mut told: Vec<str>, idf: bool = false) -> Map<str,i64> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
     let out: Map<str,i64> = Map.new()
-    let all = part_heights(src, dir, mut told, idf)
+    let stop: Option<str> = .None
+    let all = part_heights(src, dir, mut told, mut stop, idf)
     for k in all.keys() {
         let nm = std.f64.round((all.lookup(k) ?? 0.0)*1000000.0).to_i64()
         if nm > 0 { out.insert(k.clone(), nm) }
@@ -170,8 +171,8 @@ pub fn odb_heights(src: str, dir: str, mut told: Vec<str>, idf: bool = false) ->
 }
 
 /// The heights of the parts by footprint in millimetres, and in `told` why some of them may be missing.
-/// They are not rounded: in inches the last digit would tell.
-pub fn part_heights(src: str, dir: str, mut told: Vec<str>, idf: bool = false) -> Map<str,f64> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+/// They are not rounded: in inches the last digit would tell. `stop` says why no STEP model could be read at all.
+pub fn part_heights(src: str, dir: str, mut told: Vec<str>, mut stop: Option<str>, idf: bool = false) -> Map<str,f64> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
     let (env, libraries, outside) = model_places(src, dir)
     // A migrated library may supply STEP in place of an old VRML asset.
     // Keep an explicitly configured old library authoritative.
@@ -241,9 +242,7 @@ pub fn part_heights(src: str, dir: str, mut told: Vec<str>, idf: bool = false) -
     // maximum is independent of processing order.
     jobs.sort_by { a, b => b.bytes.cmp(a.bytes) }
     let heights: Map<str,f64> = Map.new()
-    let tmp = std.sys.Env.var("TMPDIR") ?? (std.sys.Env.var("TEMP") ?? "/tmp")
-    let seed = std.sys.Fs.temp_seed("height")
-    let folder = kicad_cli.paths.join(tmp,"blood-height-${seed.0}-${seed.1}")
+    let folder = kicad_cli.paths.scratch_name("height")
     let ready = (try std.sys.Fs.create_dir_mode(folder,448)).is_ok()
     let base: u64 = 0
     while base < jobs.len() {
@@ -313,7 +312,15 @@ pub fn part_heights(src: str, dir: str, mut told: Vec<str>, idf: bool = false) -
         base += paths.len()
     }
     if ready { std.sys.Fs.remove_tree(folder) ?? () }
-    for line in unread_models(homeless, unmeshed, broken) { told.push(line.clone()) }
+    // Without a folder no model was tried, whatever was counted.
+    let solid = false
+    for job in jobs {
+        let name = asm.placements[job.indices[0]].resolved_path.lower()
+        if name.ends_with(".step") || name.ends_with(".stp") { solid = true }
+    }
+    if !ready && solid { stop = kicad_cli.paths.no_scratch() }
+    if stop is .Some(why) { told.push("warning: part heights may be missing: $why") }
+    else { for line in unread_models(homeless, unmeshed, broken) { told.push(line.clone()) } }
     heights
 }
 

@@ -37,6 +37,127 @@ priv fn describe_shove(r: Request) -> Option<BoardShove> {
                        names:r.names.clone(),reshaped:move reshaped })
 }
 
+// The answer where `shove_past` has none: a track or a pair pushes as in the
+// editor. An arc that is cut stays the same item with another shape, so one
+// that falls apart in two is refused.
+// The caller hears where vias went, not which: it takes the nearest one of
+// the net that is not taken yet. That has to be the right one.
+priv fn vias_told_apart(b: pcbnew.board.Board,moved: Vec<MovedVia>) -> bool {
+    let left: Vec<(str,i64,Point)> = []
+    for v in moved {
+        for i in 0..b.items.len() {
+            let it = b.items[i]
+            if it.kind == .Via && it.uuid == v.id { left.push((v.id.clone(),v.net,spot(it.at.x,it.at.y))) }
+        }
+    }
+    for v in moved {
+        let best: Option<u64> = .None
+        for i in 0..left.len() {
+            if left[i].1 != v.net { continue }
+            if best is .Some(k) { if far_away(left[k].2,v.to) <= far_away(left[i].2,v.to) { continue } }
+            best = .Some(i)
+        }
+        let .Some(k) = best else { return false }
+        if left[k].0 != v.id { return false }
+        let _ = try left.remove(k)
+    }
+    true
+}
+
+// The arc that this one is cut from. None also where two would do.
+priv fn arc_before(b: pcbnew.board.Board,removed: Vec<str>,c: CutArc) -> Option<str> {
+    let ends: Vec<str> = []
+    let within: Vec<str> = []
+    for i in 0..b.items.len() {
+        let it = b.items[i]
+        if it.kind != .Arc || !removed.contains(it.uuid) { continue }
+        let was = track_trace(it)
+        if was.net != c.trace.net || was.width != c.trace.width || was.layers != c.trace.layers { continue }
+        let (at,mid,end) = (spot(it.at.x,it.at.y),spot(it.mid.x,it.mid.y),spot(it.end.x,it.end.y))
+        if at == c.a || at == c.b || end == c.a || end == c.b { ends.push(it.uuid.clone()) }
+        else if lies_on(c,at,mid,end) { within.push(it.uuid.clone()) }
+    }
+    if ends.len() == 1 { return .Some(ends[0].clone()) }
+    if ends.is_empty() && within.len() == 1 { return .Some(within[0].clone()) }
+    .None
+}
+
+// Whether a piece that was cut at both ends is of this arc, to a micrometre.
+priv fn lies_on(c: CutArc,a: Point,m: Point,z: Point) -> bool {
+    let .Some((q,radius)) = pcbnew.geom.arc_center(plane(a),plane(m),plane(z)) else { return false }
+    let o = spot(q.x,q.y)
+    let whole = arc_sweep(a,m,z,o)
+    for p in [c.a,c.mid,c.b] {
+        if (far_away(o,p)-far_away(o,a)).abs() > 1000.0 { return false }
+        // Seen from the start it lies the same way round, and not past the end.
+        if p == a || p == z { continue }
+        let part = arc_sweep(a,p,z,o)
+        if (part-whole).abs() > 1.0 { return false }
+    }
+    true
+}
+
+priv fn describe_push(mut b: pcbnew.board.Board,mut idx: BoardIndex,q: BoardQuery) -> Option<BoardShove> {
+    let r = Request { op:"shove",path:[],world:[],margin:q.margin,budget:q.budget,drill:q.drill }
+    if q.net == q.mate_net || !append_lane(mut r,mut b,idx,q.net,q.path,q.drill) { return .None }
+    let halves: Vec<(str,Vec<Segment>)> = [(q.net.clone(),q.path.clone())]
+    if !q.mate_path.is_empty() {
+        if !append_lane(mut r,mut b,idx,q.mate_net,q.mate_path,q.drill) { return .None }
+        if !lane_fits(mut b,idx,r.path,q.path.len(),[q.mate_gap],[q.path.len()]) { return .None }
+        halves.push((q.mate_net.clone(),q.mate_path.clone()))
+    }
+    let lanes: Vec<PairHalf> = []
+    for one in halves {
+        let .Some(net) = b.net_ids.lookup(one.0) else { return .None }
+        let .Some(l) = lane_of(net,one.1,q.drill) else { return .None }
+        lanes.push(l)
+    }
+    // Who lets it give way has asked before without that, and got nothing.
+    let single = lanes.len() == 1 && lanes[0].via == 0
+    let found: Option<ShoveChanges> = if single && q.yields { .None } else { push_for_pair(mut b,mut idx,lanes) }
+    if found.is_none() && single {
+        // It may give way for a while and come back. Only who asks for it gets another line.
+        let .Some(way) = push_and_yield(mut b,mut idx,lanes[0],q.yields) else { return .None }
+        if q.yields { let trace = r.path[0].trace; r.path = as_line(way.1,trace) } else if way.1 != lanes[0].line { return .None }
+        found = .Some(way.0)
+    }
+    let .Some(s) = move found else { return .None }
+    let out = BoardShove { replaced:[],path:r.path.clone(),displaced:s.tracks.changed.clone(),ids_required:r.path.len()+s.tracks.changed.len() }
+    let same: Set<str> = Set.new()
+    for c in s.tracks.arcs {
+        let .Some(id) = arc_before(b,s.tracks.removed,c) else { return .None }
+        if !same.insert(id.clone()) { return .None }
+        out.reshaped.push(Reshaped { uuid:move id,a:c.a,mid:.Some(c.mid),b:c.b,trace:c.trace })
+    }
+    for id in s.tracks.removed { if !same.contains(id) { out.replaced.push(id.clone()) } }
+    if !vias_told_apart(b,s.vias) { return .None }
+    for v in s.vias {
+        out.replaced.push(v.id.clone())
+        for i in 0..b.items.len() {
+            let it = b.items[i]
+            if it.kind == .Via && it.uuid == v.id { out.displaced.push(Segment { a:v.to,b:v.to,trace:Trace { net:v.net,width:it.width,layers:it.layers & pcbnew.board.ALL_CU } }) }
+        }
+    }
+    let named: Set<i64> = Set.new()
+    for x in out.displaced { if named.insert(x.trace.net) { out.names.push(Names { net:x.trace.net,name:b.nets[x.trace.net.to_u64()].name.clone() }) } }
+    .Some(move out)
+}
+
+priv fn may_push(q: BoardQuery) -> bool {
+    q.curves && q.mates.is_empty() && q.moving.is_empty() && q.keepouts.is_empty() && q.via_kind == "through"
+}
+
+priv fn snapshot_push(mut snap: Snapshot,q: BoardQuery) -> Option<BoardShove> {
+    if !may_push(q) || !prepare_snapshot(mut snap,q) { return .None }
+    if configured(q) { return configured_push(mut snap.configured[0],q) }
+    describe_push(mut snap.board,mut snap.index,q)
+}
+
+priv fn configured_push(mut state: RuleBoard,q: BoardQuery) -> Option<BoardShove> {
+    set_candidate_via(mut state.index,q)
+    describe_push(mut state.board,mut state.index,q)
+}
+
 // Both preview and commit omit the collision proxies. Their copper stays
 // in the original three document items, with new coordinates.
 priv fn split_bends(r: Request,change: Displacement,mut kept: Set<u64>,mut chords: Set<u64>) -> Vec<Reshaped> {
@@ -183,6 +304,24 @@ priv fn bores_fit(mut b: pcbnew.board.Board,idx: BoardIndex,a: Segment,z: Segmen
     if a.a == z.a { return true }
     if idx.compiled.is_empty() { return sketch_distance(a.a,z.a) >= idx.drill.to_f64() }
     lanes_clear(mut b,idx,a,z,gap)
+}
+
+// Vias that move in one go: each is only looked at against the board, where
+// the others still have their old places. Holes keep their distance whatever
+// the net. Two that were as near before are let be.
+priv fn moved_vias_fit(b: pcbnew.board.Board,idx: BoardIndex,moved: Vec<(u64,Point)>) -> bool {
+    for j in 1..moved.len() {
+        for i in 0..j {
+            let (k,n) = (moved[i].0,moved[j].0)
+            let (r,t) = (b.items[k].hr,b.items[n].hr)
+            if b.items[k].layers & b.items[n].layers & pcbnew.board.ALL_CU == 0 || r == 0 || t == 0 { continue }
+            let now = sketch_distance(moved[i].1,moved[j].1)
+            if now >= sketch_distance(center(b,k),center(b,n)) { continue }
+            let gap = if idx.compiled.is_empty() { 0i64 } else { minimum(pcbnew.rules.find(idx.compiled[0],b,.HoleToHole,k,n,64)) }
+            if now-(r+t).to_f64() < (gap-1).to_f64() { return false }
+        }
+    }
+    true
 }
 
 // A lane is continuous on its own. Its net always comes from the board.
@@ -378,13 +517,17 @@ priv fn shove_fanout(mut b: pcbnew.board.Board,idx: BoardIndex,q: BoardQuery,
     let wide: Set<u64> = Set.new()
     let stiff: Set<u64> = Set.new()
     for _ in 0..q.budget {
-        let .Some(change) = displaced(r) else { return .None }
+        let .Some(change) = displaced(r) else {
+            if r.curves.is_empty() || !straighten(mut r) { return .None }
+            continue
+        }
         let proposed = r.path.clone()
         for s in change.added { proposed.push(s) }
         let added = false
         // relocate emits moved vias in removal order, just as in
         // protected_delta. Test each at its new site using its own bore.
         let cursor: u64 = 0
+        let moved: Vec<(u64,Point)> = []
         for n in 0..proposed.len() {
             let s = proposed[n]
             let result = if n >= first_lead && n < r.path.len() {
@@ -400,6 +543,7 @@ priv fn shove_fanout(mut b: pcbnew.board.Board,idx: BoardIndex,q: BoardQuery,
                 cursor += 1
                 let .Some(i) = shove_source(b,idx,r.world[k],r.world_ids[k]) else { return .None }
                 if b.items[i].kind != .Via { return .None }
+                moved.push((i,s.a))
                 query_blockers_for(mut b,idx,s,false,i)
             } else { blockers(mut b,idx,s) }
             let .Some(hits) = result else { return .None }
@@ -446,6 +590,7 @@ priv fn shove_fanout(mut b: pcbnew.board.Board,idx: BoardIndex,q: BoardQuery,
             }
         }
         if !added {
+            if !moved_vias_fit(b,idx,moved) { return .None }
             // The client patches each reshaped item by UUID in place.
             if !change.bent.is_empty() {
                 let edits: Set<str> = Set.new()
@@ -503,7 +648,7 @@ pub fn plan_board_shove(mut snap: Snapshot,actor: str,base_seq: u64,input: str,
         reg: pcbnew.coedit.LeaseRegistry) -> Option<pcbnew.coedit.OperationDelta> {
     let q = std.json.decode<BoardQuery>(input) catch { std.json.Bad { .. } => { return .None } }
     // This plan does not take the old copper away, so it cannot look past it.
-    if !q.shove || !q.moving.is_empty() || !valid_query(q) { return .None }
+    if !q.shove || q.as_kicad || !q.moving.is_empty() || !valid_query(q) { return .None }
     let .Some(r) = snapshot_shove(mut snap,q) else { return .None }
     let .Some(d) = protected_delta(actor,base_seq,r,reg,true) else { return .None }
     // In-place via and curve changes preserve membership. Standalone

@@ -10,6 +10,18 @@ priv struct Obstacle {
     free_pad: bool = false,
     // A rule area. Its edge is the limit itself: no clearance, and touching is allowed.
     exact: bool = false,
+    // What its line adds to each side where KiCad's router gives it no width: on Edge.Cuts.
+    line: i64 = 0,
+}
+
+// The shape of an obstacle as KiCad's router has it.
+priv fn body(b: pcbnew.board.Board,e: Obstacle) -> pcbnew.geom.Prim {
+    let p = b.geo.prims[e.prim]
+    if e.line == 0 { return p }
+    p.r -= e.line
+    p.smooth = pcbnew.board.NONE
+    p.bb = pcbnew.geom.Box2 { x0:p.bb.x0+e.line,y0:p.bb.y0+e.line,x1:p.bb.x1-e.line,y1:p.bb.y1-e.line }
+    p
 }
 
 pub struct BoardIndex {
@@ -108,7 +120,15 @@ priv fn obstacles_for(mut entries: Vec<Obstacle>, b: pcbnew.board.Board, i: u64,
         let span = if item.kind is .Text | .Field {
             b.texts[item.sub].plot ?? shape.span
         } else { shape.span }
+        let first = entries.len()
         insert_span(mut entries, span, o)
+        if item.kind == .Shape && pcbnew.board.has(shape.mask,pcbnew.board.EDGE) {
+            for k in first..entries.len() {
+                let p = b.geo.prims[entries[k].prim]
+                // A disc comes without its line, which is a ring of its own.
+                if p.len > 1 { entries[k].line = p.r }
+            }
+        }
         // A same-net track contacting the former annulus would trigger
         // track_on_post_machined_layer even if it misses the drill itself.
         if (o.layers & removed) != 0 {
@@ -211,6 +231,10 @@ priv fn query_blockers_for(mut b: pcbnew.board.Board,idx: BoardIndex,s: Segment,
     let at = b.geo.pts.len()
     let id = b.geo.seg(pcbnew.geom.pt(s.a.x,s.a.y), pcbnew.geom.pt(s.b.x,s.b.y), (s.trace.width+1)/2)
     let test_prim = b.geo.prims[id]
+    // ITEM::collideSimple takes 1 nm off the clearance: a hull lies exactly on
+    // it, and a way along one must not count as touching what it goes round.
+    let slim = test_prim
+    slim.r = std.num.max(0,slim.r-1)
     let found: Vec<(u64,i64)> = []
     let slot = b.items.len()
     let valid = true
@@ -251,8 +275,8 @@ priv fn query_blockers_for(mut b: pcbnew.board.Board,idx: BoardIndex,s: Segment,
                   else if idx.compiled.is_empty() { std.num.max(s.trace.clearance,e.gap) }
                   else { candidate_gap_with_bore(b,idx.compiled[0],slot,e,s.trace.clearance,max_radius) }
         if gap < 0 { continue }
-        // Never relax a zero gap or erase an entire clearance.
-        let limit = if slack > 0 && slack < gap { gap-slack } else { gap }
+        // Never relax a zero gap or erase an entire clearance. A negative slack looks farther.
+        let limit = if slack < 0 || (slack > 0 && slack < gap) { gap-slack } else { gap }
         if !via && e.kind == .Clearance && b.items[e.item].kind == .Track {
             let other = b.items[e.item]
             let track = Segment {
@@ -271,7 +295,11 @@ priv fn query_blockers_for(mut b: pcbnew.board.Board,idx: BoardIndex,s: Segment,
             found.push((i,gap))
             continue
         }
-        if strikes(b,test_prim,e,limit) { found.push((i,gap)) }
+        let hit = if !walking || e.exact { strikes(b,test_prim,e,limit) }
+                  // Its sides are measured one by one later, by the same rule.
+                  else if in_sides(b,e) { strikes(b,test_prim,e,limit+2) }
+                  else { walk_strikes(b,slim,s,e,limit) }
+        if hit { found.push((i,gap)) }
     }
     if !idx.compiled.is_empty() {
         if source != pcbnew.board.NONE { b.items.swap(source,b.items.len()-1) }
@@ -312,8 +340,30 @@ priv fn strikes(b: pcbnew.board.Board,test_prim: pcbnew.geom.Prim,e: Obstacle,ga
         thin.r = std.num.max(0,thin.r-2)
         return pcbnew.geom.prim_gap(b.geo,thin,b.geo.prims[e.prim],0).d <= 0.0
     }
-    let hit = pcbnew.geom.prim_gap(b.geo,test_prim,b.geo.prims[e.prim],gap)
+    let hit = pcbnew.geom.prim_gap(b.geo,test_prim,body(b,e),gap)
     hit.d <= 0.0 || hit.d < gap.to_f64()
+}
+
+// The same for the walk, which allows only that 1 nm and measures from the
+// nearest point on whole nanometres. A slanted way right along a hull is touched
+// again at some heights and not at others, and there KiCad finds no way past.
+// `slim` is the leg `s` made 1 nm thinner on each side.
+priv fn walk_strikes(b: pcbnew.board.Board,slim: pcbnew.geom.Prim,s: Segment,e: Obstacle,gap: i64) -> bool {
+    let p = body(b,e)
+    // What is farther than asked for is not measured.
+    let d = pcbnew.geom.prim_gap(b.geo,slim,p,gap+4).d
+    let apart = d-gap.to_f64()
+    let sharp = p.len == 2 || (p.len > 2 && p.r == 0)
+    if d <= 0.0 || s.a == s.b || !sharp || p.bow != pcbnew.geom.NONE || apart > 3.0 || apart < -3.0 {
+        return d <= 0.0 || apart < 0.0
+    }
+    let t = Trace { net:0,width:2*p.r,layers:e.layers,clearance:0 }
+    for i in 0..(if p.len == 2 { 1u64 } else { p.len }) {
+        let a = b.geo.pts[p.first+i]
+        let z = b.geo.pts[p.first+(i+1)%p.len]
+        if a != z && segment_hit(s,Segment { a:spot(a.x,a.y),b:spot(z.x,z.y),trace:t },gap-1) { return true }
+    }
+    false
 }
 
 const MOST_EDGES: u64 = 64
@@ -345,7 +395,7 @@ priv fn obstacle_proxies(b: pcbnew.board.Board,e: Obstacle,gap: i64,wide: bool) 
 // one. For polygons first try the capsule inside the bounds, then use
 // the enclosing capsule if the exact geometry still blocks a leg.
 priv fn obstacle_proxy(b: pcbnew.board.Board,e: Obstacle,gap: i64,wide: bool) -> Option<Segment> {
-    let p = b.geo.prims[e.prim]
+    let p = body(b,e)
     if !wide && p.bow == pcbnew.geom.NONE && (p.len == 1 || p.len == 2) && p.r > 0 {
         let a = b.geo.pts[p.first]
         let z = b.geo.pts[p.first+p.len-1]
@@ -461,6 +511,12 @@ priv struct BoardQuery {
     priv moving: Vec<str> = [],
     /// Also move curved tracks aside. Preview callers must apply `reshaped` in place.
     priv curves: bool = false,
+    /// The path itself may give way too: a single track, from end to end. The
+    /// caller lays the `path` of the answer instead of its own.
+    priv yields: bool = false,
+    /// Pushes as KiCad does first, and only then looks with the older search. For
+    /// who lays the answer itself: plan_board_shove knows the older search only.
+    priv as_kicad: bool = false,
 }
 
 @derive(std.Json)
@@ -529,8 +585,11 @@ pub fn snapshot_preview(mut snap: Snapshot, walk_mode: bool, input: str) -> Opti
     if !valid_query(q) { return .None }
     if q.shove {
         if walk_mode { return .None }
-        let .Some(req) = snapshot_shove(mut snap,q) else { return .None }
-        return .Some(std.json.encode(describe_shove(req)))
+        if q.as_kicad { if snapshot_push(mut snap,q) is .Some(pushed) { return .Some(std.json.encode(pushed)) } }
+        if snapshot_shove(mut snap,q) is .Some(req) { return .Some(std.json.encode(describe_shove(req))) }
+        if q.as_kicad { return .None }
+        let .Some(pushed) = snapshot_push(mut snap,q) else { return .None }
+        return .Some(std.json.encode(pushed))
     }
     if configured(q) && !snap.configured.is_empty() && matches_query(snap.configured[0],q) {
         return configured_preview(mut snap.configured[0],walk_mode,move q)
@@ -619,14 +678,17 @@ priv fn valid_query(q: BoardQuery) -> bool {
         if n < 0 || n > 1000000000 { return false }
     }
     if q.budget > 512 { return false }
-    (q.moving.is_empty() && !q.curves) || q.shove
+    (q.moving.is_empty() && !q.curves && !q.yields && !q.as_kicad) || q.shove
 }
 
 priv fn query_shape(mut b: pcbnew.board.Board, mut idx: BoardIndex, walk_mode: bool, move q: BoardQuery) -> Option<str> {
     if q.shove {
         if walk_mode { return .None }
-        let .Some(req) = shove_past(mut b,mut idx,q) else { return .None }
-        return .Some(std.json.encode(describe_shove(req)))
+        if q.as_kicad && may_push(q) { if describe_push(mut b,mut idx,q) is .Some(pushed) { return .Some(std.json.encode(pushed)) } }
+        if shove_past(mut b,mut idx,q) is .Some(req) { return .Some(std.json.encode(describe_shove(req))) }
+        if q.as_kicad || !may_push(q) { return .None }
+        let .Some(pushed) = describe_push(mut b,mut idx,q) else { return .None }
+        return .Some(std.json.encode(pushed))
     }
     let net = if q.net.is_empty() { 0u64 } else {
         let .Some(id) = b.net_ids.lookup(q.net) else { return .None }
@@ -693,6 +755,7 @@ pub fn translate_snapshot(mut snap: Snapshot,i: u64,uuid: str,d: pcbnew.geom.P) 
 }
 
 priv fn slide_configured(mut state: RuleBoard,i: u64,d: pcbnew.geom.P) {
+    state.trail.clear()
     slide_conductor(mut state.board,i,d)
     let _ = update_slots(mut state.index,state.board,[i],[])
 }

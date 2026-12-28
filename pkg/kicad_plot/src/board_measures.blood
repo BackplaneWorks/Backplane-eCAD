@@ -317,7 +317,7 @@ pub fn BoardPlot.hit(mut b: BoardPlot, s: ItemSpot, p: P, slack: i64, all: Map<s
                 || line_gap(p, P { x: q.x - r, y: q.y + r }, P { x: q.x + r, y: q.y - r }) <= most * most
                 || distance(p, q) <= (r / 2).to_f64() + most
         }
-        "target" | "image" | "table" | "drill_chart" => return b.item_box(s, false, Map.new(), |x: str| x.clone())?.grown(slack).holds(p),
+        "target" | "image" | "table" | "drill_chart" | "stackup_table" => return b.item_box(s, false, Map.new(), |x: str| x.clone())?.grown(slack).holds(p),
         "table_cell" => return box_around(b.frame_of(i, s.part)?.corners).grown(slack).holds(p),
         "dimension" => {
             let (art, words) = b.dimension_art(i)?

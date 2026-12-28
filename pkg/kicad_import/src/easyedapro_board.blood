@@ -41,11 +41,11 @@ fn Pro.use_layer(mut p: Pro, n: i64, name: str) {
     if name.is_empty() { let _ = p.board.names.remove(k) } else if !name.contains("\"") { p.board.names.insert(k, name.clone()) }
 }
 
-/// What the layers come to. KiCad has boards with an even number of copper layers only; what it makes of others is its own.
+/// Imported copper may have an odd count but must still be contiguous.
 fn Pro.settle_layers(mut p: Pro) fails { Broken } {
     let copper = p.board.enabled.both(ALL_COPPER)
     p.board.copper = copper.count().to_i64()
-    if p.board.copper % 2 != 0 || !copper.same(layers_of(copper_of(p.board.copper))) { fail broken("") }
+    if !copper.same(layers_of(copper_of(p.board.copper))) { fail broken("") }
 }
 
 fn Pro.set_spacing(mut p: Pro, s: Spacing) {
@@ -190,6 +190,87 @@ fn Foot.picture(mut f: Foot, q: Picture, newer: bool) fails { Broken } {
     }
 }
 
+fn pro_b64_val(c: u8) -> i64 {
+    if c >= 'A' && c <= 'Z' { (c - 'A').to_i64() }
+    else if c >= 'a' && c <= 'z' { (c - 'a').to_i64() + 26 }
+    else if c >= '0' && c <= '9' { (c - '0').to_i64() + 52 }
+    else if c == '+' { 62 }
+    else if c == '/' { 63 }
+    else { -1 }
+}
+
+fn pro_decode_base64(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let buf: i64 = 0
+    let bits: i64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '=' { break }
+        let v = pro_b64_val(c)
+        if v < 0 { continue }
+        buf = (buf << 6) | v
+        bits += 6
+        if bits >= 8 {
+            bits -= 8
+            out.push(((buf >> bits) & 0xff).to_u8())
+        }
+    }
+    out
+}
+
+const PRO_B64_CHARS: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+fn pro_encode_base64(data: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let n = data.len()
+    while i < n {
+        let b0 = data[i].to_u64()
+        let b1 = if i + 1 < n { data[i + 1].to_u64() } else { 0u64 }
+        let b2 = if i + 2 < n { data[i + 2].to_u64() } else { 0u64 }
+        let triple = (b0 << 16) | (b1 << 8) | b2
+        out.push_byte(PRO_B64_CHARS.byte((triple >> 18) & 63))
+        out.push_byte(PRO_B64_CHARS.byte((triple >> 12) & 63))
+        out.push_byte(if i + 1 < n { PRO_B64_CHARS.byte((triple >> 6) & 63) } else { '=' })
+        out.push_byte(if i + 2 < n { PRO_B64_CHARS.byte(triple & 63) } else { '=' })
+        i += 3
+    }
+    out.into_str_lossy()
+}
+
+/// Imports an EasyEDA Pro `OBJ` `blob:` raster image (`PCB_REFERENCE_IMAGE`), matching `pcb_io_easyedapro_parser.cpp:1732-1812`.
+fn Foot.raster_obj(mut f: Foot, layer: i64, x: f64, y: f64, wide: f64, high: f64, angle: f64, mirror: bool, url: str, blobs: Map<str, str>) fails { Broken } {
+    if !url.starts_with("blob:") { return }
+    let id = url.clone()
+    if (try url.rfind(":")).ok() is .Some(at) { id = url[at + 1..url.len()].clone() }
+    let blob_url = blobs.lookup(id) ?? return
+    if !blob_url.starts_with("data:") { return }
+    let comma = (try blob_url.find(",")).ok() ?? return
+    let meta = blob_url[5..comma].clone()
+    let b64 = blob_url[comma + 1..blob_url.len()].clone()
+    let mime = meta.clone()
+    if (try meta.find(";")).ok() is .Some(semi) { mime = meta[0..semi].clone() }
+    if mime.is_empty() || b64.is_empty() || mime == "image/svg+xml" { return }
+    let raw = pro_decode_base64(b64)
+    if raw.is_empty() { return }
+    let .Some(pic) = kicad_plot.read_loose(raw) else { return }
+    if pic.k.w == 0 || pic.k.h == 0 { return }
+    let dpi: i64 = if kicad_plot.png_facts(pic.said) is .Some(pf) { pf.2 } else { 300 }
+    let ppi = if dpi > 0 { dpi.to_f64() } else { 300.0 }
+    let pixel_size_iu = 25400000.0 / ppi
+    let img_size_x = nearest(pic.k.w.to_f64() * pixel_size_iu)
+    let scale = if img_size_x > 0 { pro_size(wide).to_f64() / img_size_x.to_f64() } else { 1.0 }
+    let kstart = pro_at(x, y)
+    let ksize = pt(pro_size(wide), pro_size(high))
+    let kcenter = pt(kstart.x + ksize.x / 2, kstart.y + ksize.y / 2)
+    if angle != 0.0 { kcenter = kicad_plot.spin_about(kcenter, kstart, angle) }
+    if mirror {
+        kcenter = pt(2 * kstart.x - kcenter.x, kcenter.y)
+        raw = kicad_plot.picture_file(kicad_plot.turned_over(move pic, true, false))
+    }
+    f.images.push(RefImage { at: kcenter, layer, angle: turned(angle), scale, data: pro_encode_base64(raw) })
+}
+
 /// `origin`: from 1 on, left, middle, right, and in each top, middle, bottom.
 struct Label { layer: i64, text: str, x: f64, y: f64, placed: bool = true, face: str, high: f64, pen: f64, origin: i64, angle: f64, knock: bool, mirror: bool = false, shown: bool = true }
 
@@ -306,6 +387,7 @@ fn Foot.complete(mut f: Foot, zero: kicad_plot.P) {
     for i in 0..f.more.len() { f.more[i].1.at = plus(f.more[i].1.at, by) }
     for i in 0..f.drawn.len() { f.drawn[i].shift(by) }
     for i in 0..f.texts.len() { f.texts[i].at = plus(f.texts[i].at, by) }
+    for i in 0..f.images.len() { f.images[i].at = plus(f.images[i].at, by) }
     for i in 0..f.pads.len() { f.pads[i].at = plus(f.pads[i].at, by) }
     for i in 0..f.zones.len() { f.zones[i].shift(by) }
     for i in 0..f.shapes.len() { f.shapes[i].offset.x += in_mm(by.x.to_f64()); f.shapes[i].offset.y -= in_mm(by.y.to_f64()) }
@@ -327,7 +409,15 @@ fn Foot.body(mut f: Foot, id: str, title: str, place: str) fails { Broken } {
     let (offset, turn) = (P3 { x: 0.0, y: 0.0, z: 0.0 }, P3 { x: 0.0, y: 0.0, z: 0.0 })
     if !place.is_empty() && !f.has_field("JLC_3D_Size") {
         let v: Vec<f64> = []
-        for w in place.split(",") { v.push(easy_number(cut_end(w))?) }
+        for w in place.split(",") {
+            // KiCad does not look at the third, nor at more than nine.
+            if v.len() == 2 || v.len() > 8 { v.push(0.0); continue }
+            v.push(easy_number(cut_end(w)) catch { Broken { what } => {
+                // These KiCad takes for numbers.
+                let odd = lower(w)
+                fail broken(if what.is_empty() || odd.contains("nan") || odd.contains("inf") { "" } else { "Failed to parse value: '$w'" })
+            } })
+        }
         if v.len() < 9 { fail broken("") }
         if pro_mm(v[0]) > 0.0 && pro_mm(v[1]) > 0.0 { f.field("JLC_3D_Size", "${six_digits(pro_mm(v[0]))} ${six_digits(pro_mm(v[1]))}") }
         turn = P3 { x: -v[4], y: -v[5], z: -v[3] }
@@ -361,6 +451,14 @@ fn Foot.over(mut f: Foot, copper: i64) {
         f.zones[i].layers = f.zones[i].layers.over_on(copper)
         for r in 0..f.zones[i].rings.len() { for k in 0..f.zones[i].rings[r].nodes.len() { let n = f.zones[i].rings[r].nodes[k]; f.zones[i].rings[r].nodes[k] = Node { p: mirrored(n.p, true), m: mirrored(n.m, true), e: mirrored(n.e, true), round: n.round } } }
     }
+    for i in 0..f.images.len() {
+        f.images[i].at.y = -f.images[i].at.y
+        f.images[i].layer = other_side(f.images[i].layer, copper)
+        f.images[i].angle = turned(-f.images[i].angle)
+        if kicad_plot.read_loose(pro_decode_base64(f.images[i].data)) is .Some(pic) {
+            f.images[i].data = pro_encode_base64(kicad_plot.picture_file(kicad_plot.turned_over(move pic, false, true)))
+        }
+    }
 }
 
 /// Puts a part on the board. One that stood there before is moved.
@@ -374,6 +472,11 @@ fn Foot.stand(mut f: Foot, layer: i64, x: f64, y: f64, angle: f64, copper: i64) 
     f.value.angle = turned(f.value.angle + by)
     for i in 0..f.more.len() { f.more[i].1.angle = turned(f.more[i].1.angle + by) }
     for i in 0..f.texts.len() { f.texts[i].angle = turned(f.texts[i].angle + by) }
+    for i in 0..f.images.len() {
+        if by != 0.0 { f.images[i].at = kicad_plot.spin_about(f.images[i].at, pt(0, 0), by) }
+        f.images[i].at = plus(f.images[i].at, f.at)
+        f.images[i].angle = turned(f.images[i].angle + by)
+    }
     // KiCad works out the places of pads on the board and back again.
     for i in 0..f.pads.len() { f.pads[i].angle = turned(f.pads[i].angle + by); f.pads[i].at = f.seen_from(f.outside(f.pads[i].at)) }
 }
@@ -431,11 +534,14 @@ fn Pro.finish(mut p: Pro, all: Foot) -> Board fails { Broken } {
     let b = p.board.clone()
     b.drawn = all.drawn.clone()
     b.words = all.texts.clone()
+    b.images = all.images.clone()
     b.groups = all.groups.clone()
     join_shapes(mut b.drawn, EDGE, 1500000)
     b.dru = p.spacing.text()
     b.name_layers()
     b.settle_on_sheet()
+    for i in 0..b.images.len() { b.images[i].at = plus(b.images[i].at, b.origin) }
+    for i in 0..b.foots.len() { for j in 0..b.foots[i].images.len() { b.foots[i].images[j].at = plus(b.foots[i].images[j].at, b.origin) } }
     b
 }
 

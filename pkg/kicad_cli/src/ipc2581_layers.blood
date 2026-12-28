@@ -191,6 +191,7 @@ priv fn push_net_sets(mut out: Vec<Group>, mut d: Dicts, board: kicad_cli.model.
     out.push(group(own))
     let pads: Option<u64> = .None
     let drops: Option<u64> = .None
+    let drops_told = false
     for x in items {
         let made = std.bytes.Bytes.new()
         d.far = d.rev_b && x.part > 0 && lay == (if board.footprints[x.fp].layer == "B.Cu" { "F.Silkscreen" } else { "B.Silkscreen" })
@@ -218,6 +219,10 @@ priv fn push_net_sets(mut out: Vec<Group>, mut d: Dicts, board: kicad_cli.model.
             .Pour => {
                 let z = board.zones[x.at]
                 let to = main
+                if z.teardrop && d.rev_b && !drops_told {
+                    drops_told = true
+                    d.told.push("Teardrops are not supported in IPC-2581 revision B; they were exported as zones.")
+                }
                 if z.teardrop && !d.rev_b {
                     if drops is .None {
                         drops = .Some(out.len())

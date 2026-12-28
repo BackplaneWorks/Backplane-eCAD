@@ -33,10 +33,11 @@ struct Request {
     /// Pixels to an inch of a PNG file, and whether its edges are soft.
     dpi: i64 = 300
     smooth: bool = true
-    /// Only jobs of a jobset say these: the paper to fit the pages on, the thinnest line, and the one sheet to plot.
+    /// Only jobs of a jobset or API say these: the paper to fit the pages on, the thinnest line, the one sheet to plot, and disabling hop-overs.
     paper: str = ""
     thin: Option<i64> = .None
     one: Option<str> = .None
+    hop: bool = true
 }
 
 /// Fits a page on another paper, `A4` or `A`. PostScript keeps its paper and only draws smaller or larger.
@@ -72,6 +73,8 @@ priv fn read_request(args: [str], pdf: bool, png: bool = false) -> Option<Reques
             r.mono = true
         } else if a == "--draw-hop-over" {
             // Wires hop as the project says, with it or without.
+        } else if a == "--no-hop-over" {
+            r.hop = false
         } else if a == "--pages" && i < args.len() {
             r.pages = []
             if !args[i].is_empty() { for n in args[i].split(",") { r.pages.push(n.trim().clone()) } }
@@ -128,8 +131,8 @@ priv fn read_request(args: [str], pdf: bool, png: bool = false) -> Option<Reques
 // How a schematic is to be drawn, but for what only some files have.
 priv fn schematic_options(r: Request) -> kicad_plot.SchematicOptions needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } fails { kicad_plot.Unsupported } {
     let o = kicad_plot.SchematicOptions {
-        mono: r.mono, family: r.family.clone(), defined: r.defined.clone(), sheet: sheet_from_here(r.sheet), pages: r.pages.clone(), theme: colours(r)?
-        default_hop: schematic_hop(), background: r.background, frame: r.frame, version: BUILD, places: .Some(places_here()), vars: sheet_vars(), world: world_here()
+        mono: r.mono, family: r.family.clone(), defined: r.defined.clone(), sheet: sheet_from_here(r.sheet), pages: r.pages.clone(), theme: colours(r)
+        default_hop: schematic_hop(), show_hop_over: r.hop, background: r.background, frame: r.frame, version: BUILD, places: .Some(places_here()), vars: sheet_vars(), world: world_here()
     }
     if r.thin is .Some(n) { o.thin = n }
     o.one = r.one.clone()
@@ -171,27 +174,84 @@ priv fn save(path: str, move data: std.bytes.Bytes) -> bool needs { std.sys.Fs, 
     tell_saved(path, kicad_cli.paths.publish_bytes(path, data.view_of()))
 }
 
+/// Writes a file for each sheet of a schematic into `dir`; false when one cannot be.
+fn save_sheets(dir: str, move files: Vec<(str, std.bytes.Bytes)>) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    for (path, data) in move files {
+        if !kicad_cli.paths.publish_bytes(path, data.view_of()) {
+            std.sys.Stdio.eprintln("Failed to write plot files to folder '$dir'.")
+            return false
+        }
+        let _ = tell_saved(path, true)
+    }
+    true
+}
+
 // Says how writing a file went, as KiCad does.
 priv fn tell_saved(path: str, saved: bool) -> bool needs { std.sys.Stdio } {
     if !saved {
-        std.sys.Stdio.eprintln("error: cannot write $path")
+        std.sys.Stdio.eprintln("Failed to create file '$path'.")
         return false
     }
     let _ = try std.sys.Stdio.write_out("Plotted to '$path'.\n")
     true
 }
 
-// Says what stopped a native plot when no companion can finish it.
-priv fn give_up(what: str) -> u8 needs { std.sys.Stdio, std.sys.Env } {
-    if std.sys.Env.var("BLOOD_KICAD_BRIDGE") is .None { std.sys.Stdio.eprintln("not drawn natively: $what") }
+// Says what stopped a native plot when no companion can finish it. A file that is no board fails here as it does in KiCad.
+pub fn give_up(what: str) -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    if what == "board file" {
+        std.sys.Stdio.eprintln("Failed to load board")
+        return 3
+    }
+    if !bridge_enabled() { std.sys.Stdio.eprintln("not drawn natively: $what") }
     BRIDGE
 }
 
+/// The configured KiCad bridge executable, or `None` when `BLOOD_KICAD_NO_BRIDGE=1` or unset.
+pub fn bridge_path() -> Option<str> needs { std.sys.Env } {
+    if (std.sys.Env.var("BLOOD_KICAD_NO_BRIDGE") ?? "") == "1" { return .None }
+    std.sys.Env.var("BLOOD_KICAD_BRIDGE")
+}
+
+/// Whether a KiCad bridge fallback is enabled (`BLOOD_KICAD_BRIDGE` set and `BLOOD_KICAD_NO_BRIDGE != "1"`).
+pub fn bridge_enabled() -> bool needs { std.sys.Env } { bridge_path().is_some() }
+
+priv layer BridgeTestEnv(bridge: Option<str>, no_bridge: Option<str>): std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> Option<str> {
+        if name == "BLOOD_KICAD_BRIDGE" { return bridge.clone() }
+        if name == "BLOOD_KICAD_NO_BRIDGE" { return no_bridge.clone() }
+        std.sys.Env.var(name)
+    }
+    ..
+}
+
+test "bridge_path and bridge_enabled honor BLOOD_KICAD_NO_BRIDGE=1 over BLOOD_KICAD_BRIDGE" {
+    provide { std.sys.Env.Empty } {
+        assert bridge_path().is_none() && !bridge_enabled()
+        provide { BridgeTestEnv(.Some("/opt/kicad-cli"), .None) } {
+            assert bridge_path() == .Some("/opt/kicad-cli") && bridge_enabled()
+        }
+        provide { BridgeTestEnv(.Some("/opt/kicad-cli"), .Some("1")) } {
+            assert bridge_path().is_none() && !bridge_enabled()
+        }
+        provide { BridgeTestEnv(.Some("/opt/kicad-cli"), .Some("0")) } {
+            assert bridge_path() == .Some("/opt/kicad-cli") && bridge_enabled()
+        }
+    }
+}
+
 // The colours a person asked for.
-priv fn colours(r: Request) -> Option<kicad_plot.Theme> needs { std.sys.Fs, std.sys.Env } fails { kicad_plot.Unsupported } {
+priv fn colours(r: Request) -> Option<kicad_plot.Theme> needs { std.sys.Fs, std.sys.Env } {
     let .Some(name) = r.theme else { return .None }
-    if !kicad_plot.theme_exists(name, settings_folder()) { return .None }
-    .Some(kicad_plot.schematic_theme(name, settings_folder())?)
+    kicad_plot.schematic_theme(name, theme_places())
+}
+
+/// Where colour themes are.
+pub fn theme_places() -> kicad_plot.ThemePlaces needs { std.sys.Fs, std.sys.Env } {
+    let vars: Map<str, str> = Map.new()
+    if std.sys.Env.var("KICAD10_3RD_PARTY") is .Some(v) { vars.insert("KICAD10_3RD_PARTY", v) }
+    with_own(mut vars)
+    let set = vars.lookup("KICAD10_3RD_PARTY") ?? ""
+    kicad_plot.ThemePlaces { mine: settings_folder(), installed: if set.is_empty() { "${documents_folder()}/kicad/10.99/3rdparty" } else { kicad_cli.paths.portable(set) } }
 }
 
 // A drawing sheet given on the command line may be in the folder one is in. Otherwise it is looked for beside the project.
@@ -220,16 +280,38 @@ pub fn no_schematic(path: str) -> Option<u8> needs { std.sys.Fs, std.sys.Stdio }
 /// What KiCad says when it doesn't open the schematic at `path`, line by line; nothing when it does.
 pub fn why_no_schematic(path: str, missing: str) -> Vec<str> needs { std.sys.Fs } {
     if !(std.sys.Fs.exists(path) ?? false) { return [missing.clone()] }
-    if path.ends_with(".kicad_sch") && !starts_as_schematic(std.sys.Fs.read_text(path) ?? "") { return ["Failed to load schematic"] }
+    // KiCad opens a file that is not UTF-8, and we cannot; so nothing is wrong with it here.
+    let text = std.sys.Fs.read_text(path) catch { _ => return [] }
+    if path.ends_with(".kicad_sch") && (!starts_as_schematic(text) || is_cut_off(text)) { return ["Failed to load schematic"] }
+    if path.ends_with(".kicad_sch") {
+        // Neither does it open one whose own list has a wrong item, or that stands beside a sheet it cannot read.
+        if eeschema.erc.read_until(text).is_some() { return ["Failed to load schematic"] }
+        let pro = (try std.sys.Fs.read_text("${eeschema.erc.sheet_stem(path)}.kicad_pro")).ok() ?? ""
+        let settings = eeschema.erc.Settings.parse(pro) catch { _ => eeschema.erc.Settings.new() }
+        for f in eeschema.erc.other_tops(path, settings) {
+            if (try std.sys.Fs.read_text(f)).ok() is .Some(t) { if eeschema.erc.read_until(t).is_some() { return ["Failed to load schematic"] } }
+        }
+    }
     if !is_only_a_child(path) { return [] }
     ["Schematic '${whole_path(path)}' is a hierarchical subsheet; load its root schematic.", "Failed to load schematic"]
 }
 
 // Whether a file begins as KiCad's schematics do.
 priv fn starts_as_schematic(text: str) -> bool {
-    let from: u64 = 0
-    while from < text.len() && text.byte(from) <= ' ' { from += 1 }
+    let from = kicad_cli.kicad_text.first_token(std.bytes.of_str(text))
     text[from..text.len()].starts_with("(kicad_sch")
+}
+
+// Whether the first list of a file never ends. KiCad doesn't look at what comes after it.
+priv fn is_cut_off(text: str) -> bool {
+    kicad_cli.kicad_text.closed_at(text).is_none()
+}
+
+test "a schematic is cut off when its list never ends" {
+    assert starts_as_schematic("  # (\n(kicad_sch)")
+    assert !is_cut_off("(kicad_sch\n # ((( \"\n)")
+    assert is_cut_off("(kicad_sch (version 1)") && is_cut_off("(kicad_sch (title \"a)") && is_cut_off("(kicad_sch \"\\\")\"")
+    assert !is_cut_off("(kicad_sch (title \"(\"))") && !is_cut_off("(kicad_sch) more (words") && !is_cut_off("(kicad_sch))")
 }
 
 // Whether the file is a sheet of other schematics and never a root.
@@ -259,7 +341,7 @@ priv fn is_only_a_child(path: str) -> bool needs { std.sys.Fs } {
 
 // Whether the project beside the file has it as a top sheet.
 priv fn is_named_root(path: str) -> bool needs { std.sys.Fs } {
-    let stem = if path.ends_with(".kicad_sch") { path[0..path.len() - 10].clone() } else { path.clone() }
+    let stem = eeschema.erc.sheet_stem(path)
     let pro = std.json.Value.parse(std.sys.Fs.read_text("$stem.kicad_pro") ?? "") catch { _ => return false }
     let .Some(set) = pro.get_view("schematic") else { return false }
     let .Some(tops) = set.get_view("top_level_sheets") else { return false }
@@ -303,7 +385,7 @@ pub fn schematic_svg(args: [str]) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std
         done.push((kicad_cli.paths.join(dir, name), kicad_plot.write_svg(p.canvas, page, mut font)))
     }
     if !font.trouble.is_empty() { return give_up(font.trouble) }
-    for (path, data) in move done { if !save(path, move data) { return 1 } }
+    if !save_sheets(dir, move done) { return 2 }
     for n in font.notes { std.sys.Stdio.eprintln("warning: $n") }
     let _ = try std.sys.Stdio.write_out("Done.\n")
     0
@@ -346,7 +428,7 @@ pub fn schematic_ps(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
         done.push((kicad_cli.paths.join(dir, "${p.root}${sheet_tail(p.below)}.ps"), data))
     }
     if !font.trouble.is_empty() { return give_up(font.trouble) }
-    for (path, data) in move done { if !save(path, move data) { return 1 } }
+    if !save_sheets(dir, move done) { return 2 }
     for n in font.notes { std.sys.Stdio.eprintln("warning: $n") }
     let _ = try std.sys.Stdio.write_out("Done.\n")
     0
@@ -380,7 +462,7 @@ pub fn schematic_png(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
         files.push((kicad_cli.paths.join(dir, "${p.root}${sheet_tail(p.below)}.png"), kicad_plot.png_of(drawn)))
     }
     if !font.trouble.is_empty() { return give_up(font.trouble) }
-    for (path, data) in move files { if !save(path, move data) { return 1 } }
+    if !save_sheets(dir, move files) { return 2 }
     for n in font.notes { std.sys.Stdio.eprintln("warning: $n") }
     let _ = try std.sys.Stdio.write_out("Done.\n")
     0
@@ -425,9 +507,9 @@ pub fn schematic_pdf(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
     }
     if drawn.is_empty() { return no_sheets() }
     for i in 0..drawn.len() { put_on(mut drawn[i], r.paper, false) }
-    let stem = kicad_plot.base_name(r.input)
-    if stem.ends_with(".kicad_sch") { stem = stem[0..(stem.len() - 10)].clone() }
-    let path = if folder { "${r.out}${drawn[0].root}${sheet_tail(drawn[0].below)}.pdf" } else if r.out.is_empty() { "$stem.pdf" } else { r.out.clone() }
+    let stem = eeschema.erc.sheet_stem(kicad_plot.base_name(r.input))
+    let out_dir = !r.out.is_empty() && !folder && (try std.sys.Fs.stat(r.out)) is .Ok(st) && st.kind == std.sys.FileKind.Dir
+    let path = if folder { "${r.out}${drawn[0].root}${sheet_tail(drawn[0].below)}.pdf" } else if out_dir { kicad_cli.paths.join(r.out, "$stem.pdf") } else if r.out.is_empty() { "$stem.pdf" } else { r.out.clone() }
     let now = timestamp()
     let info = kicad_plot.PdfInfo {
         creator: "Eeschema-PDF", title: drawn[0].title.title.clone()
@@ -450,7 +532,7 @@ pub fn schematic_pdf(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
     let data = kicad_plot.write_pdf(pages, info, mut font) catch { kicad_plot.Unsupported { what } => return give_up(what) }
     let dir = kicad_cli.paths.parent(path)
     if !dir.is_empty() { std.sys.Fs.make_dir_all(dir) catch { _ => {} } }
-    if !save(path, data) { return 1 }
+    if !save(path, data) { return 2 }
     for n in font.notes { std.sys.Stdio.eprintln("warning: $n") }
     let _ = try std.sys.Stdio.write_out("Done.\n")
     0
@@ -549,8 +631,6 @@ struct BoardRequest {
     /// Pixels to an inch of a PNG file, and whether its edges are soft.
     dpi: i64 = 300
     smooth: bool = true
-    /// A colour theme asked for that there isn't.
-    lost_theme: str = ""
     board: kicad_plot.BoardOptions = kicad_plot.BoardOptions {}
 }
 
@@ -629,8 +709,11 @@ priv fn read_board_request(args: [str], pdf: bool, ps: bool = false, png: bool =
         } else if pdf && a == "--no-metadata" { r.named = false } else if pdf && (a.starts_with("--background-color=") || a.starts_with("--bg-color=") || a == "--bg-color" && has) {
             let said = if a == "--bg-color" { args[i].clone() } else { a[(a.find("=") catch { _ => 0 }) + 1..a.len()].clone() }
             if a == "--bg-color" { i += 1 }
-            let .Some(c) = kicad_plot.theme_color(said) else { return .None }
-            if c.r != 0.0 || c.g != 0.0 || c.b != 0.0 || c.a != 0.0 { r.board.ground = .Some(c) }
+            // As with a stackup's colour, a text that cannot be read is black.
+            let (red, green, blue, seen) = kicad_plot.color_parts(said)
+            if !said.is_empty() && red + green + blue + seen > 0 {
+                r.board.ground = .Some(kicad_plot.Color { r: red.to_f64() / 255.0, g: green.to_f64() / 255.0, b: blue.to_f64() / 255.0, a: seen.to_f64() / 255.0 })
+            }
         } else if a == "--check-zones" { r.check_zones = true } else if a == "--all-copper-layers" { r.all_copper = true } else if (a == "-m" || a == "--mirror") {
             r.board.mirror = true
         } else if a == "--sp" || a == "--sketch-pads-on-fab-layers" { r.board.sketch_pads = true } else if a == "--spn" || a == "--sketch-pad-numbers" {
@@ -648,7 +731,7 @@ priv fn read_board_request(args: [str], pdf: bool, ps: bool = false, png: bool =
     }
     if r.wrong is .Some(_) { return .Some(r) }
     if r.input.is_empty() || r.digits > 9 { return .None }
-    if pdf && r.many && r.pages { return .None }
+    if pdf && r.many && r.pages { r.wrong = .Some("Cannot use more than one mode flag"); return .Some(r) }
     r.board.frame = r.frame
     r.board.pdf = pdf
     r.board.version = BUILD
@@ -671,7 +754,7 @@ priv fn home_dir() -> str needs { std.sys.Env } {
 }
 
 // KiCad 17.4 uses choice 2 (four line widths) in a fresh profile.
-priv fn schematic_hop() -> u64 needs { std.sys.Fs, std.sys.Env } {
+pub fn schematic_hop() -> u64 needs { std.sys.Fs, std.sys.Env } {
     let folder = settings_folder()
     if folder.is_empty() { return 2 }
     let raw = std.sys.Fs.read_text("$folder/eeschema.json") ?? ""
@@ -761,6 +844,8 @@ fn kicad_shares() -> Vec<str> needs { std.sys.Env } {
     let out: Vec<str> = []
     let named = std.sys.Env.var("KICAD_SHARE") ?? ""
     if !named.is_empty() { out.push(named) }
+    if std.sys.Env.var("KICAD_STOCK_DATA_HOME") is .Some(stock) { out.push(stock) }
+    if std.sys.Env.var("KICAD_RUNTIME") is .Some(root) { out.push("$root/share/kicad"); out.push("$root/SharedSupport") }
     let program = (std.sys.Env.var("BLOOD_KICAD_BRIDGE") ?? "").replace("\\", "/")
     let bin = std.path.parent(program) ?? ""
     if !bin.is_empty() { out.push("$bin/../share/kicad"); out.push("$bin/../SharedSupport") }
@@ -872,16 +957,6 @@ priv fn with_values(s: str, vars: Map<str, str>) -> str {
     out.into_str_lossy()
 }
 
-/// Fills in the path of the output. False when a name in it is one that KiCad has a value for and this has not.
-priv fn settle_out(mut r: BoardRequest, b: kicad_plot.BoardPlot) -> bool needs { std.sys.Env } {
-    if !r.out.contains("$${") { return true }
-    let all = link_vars(b.variables())
-    for k in r.defines.keys() { all.insert(k.clone(), r.defines.lookup(k.clone()) ?? "") }
-    r.out = with_values(r.out, all)
-    for word in ["PROJECTNAME", "CURRENT_", "VCS", "KI", "TITLE", "REVISION", "ISSUE_DATE", "COMPANY", "COMMENT"] { if r.out.contains("$${$word") { return false } }
-    true
-}
-
 // Says what is wrong with the options.
 priv fn refuse(why: str) -> u8 needs { std.sys.Stdio } {
     if !why.is_empty() { std.sys.Stdio.eprintln(why) }
@@ -899,18 +974,18 @@ priv fn picked(b: kicad_plot.BoardPlot, r: BoardRequest) -> Option<(Vec<u64>, Ve
         std.sys.Stdio.eprintln("At least one layer must be specified")
         return .None
     }
-    if !r.lost_theme.is_empty() && !r.board.mono { let _ = try std.sys.Stdio.write_out("Color theme '${r.lost_theme}' not found, will use theme from PCB Editor.\n") }
+    if !b.lost_theme.is_empty() && !r.board.mono { let _ = try std.sys.Stdio.write_out("Color theme '${b.lost_theme}' not found, will use theme from PCB Editor.\n") }
     .Some((all, common))
 }
 
-priv fn no_board(path: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+pub fn no_board(path: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
     if std.sys.Fs.exists(path) ?? false { return false }
     std.sys.Stdio.eprintln("Board file does not exist or is not accessible")
     true
 }
 
-priv fn load_board(mut r: BoardRequest) -> kicad_plot.BoardPlot needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { kicad_plot.Unsupported } {
-    let text = if r.given.is_empty() { std.sys.Fs.read_text(r.input) catch { _ => fail kicad_plot.Unsupported { what: "board file" } } } else { r.given.clone() }
+priv fn load_board(mut r: BoardRequest) -> kicad_plot.BoardPlot needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { kicad_plot.Unsupported } {
+    let text = if r.given.is_empty() { std.sys.Fs.read_text(r.input) catch { _ => fail kicad_plot.Unsupported { what: "a board that is not UTF-8" } } } else { r.given.clone() }
     if r.check_zones {
         text = match kicad_cli.board_zones.refilled(r.input, text, if r.variants.is_empty() { "" } else { r.variants[0] }) {
             .Ok(s) => move s
@@ -920,7 +995,7 @@ priv fn load_board(mut r: BoardRequest) -> kicad_plot.BoardPlot needs { std.sys.
     let stem = if r.input.ends_with(".kicad_pcb") { r.input[0..(r.input.len() - 10)].clone() } else { r.input.clone() }
     let pro = (try std.sys.Fs.read_text("$stem.kicad_pro")).ok() ?? ""
     r.board.config = settings_folder()
-    if !r.board.theme.is_empty() && !kicad_plot.theme_exists(r.board.theme, r.board.config) { r.lost_theme = std.mem.replace(mut r.board.theme, "_builtin_default") }
+    r.board.installed = theme_places().installed
     r.board.vars = sheet_vars()
     r.board.defined = r.defines.clone()
     if r.board.frame && !r.sheet.is_empty() { r.board.sheet = sheet_place(r.sheet, project_folder(r.input), r.board.vars) }
@@ -939,19 +1014,23 @@ priv fn load_board(mut r: BoardRequest) -> kicad_plot.BoardPlot needs { std.sys.
 }
 
 /// The board at `path`, or `given` in its place, ready for Gerber files.
-pub fn gerber_board(path: str, given: str = "") -> kicad_plot.BoardPlot needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { kicad_plot.Unsupported } {
+/// `stored_charts` leaves drill charts and stackup tables as the file has them.
+pub fn gerber_board(path: str, given: str = "", stored_charts: bool = false) -> kicad_plot.BoardPlot needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { kicad_plot.Unsupported } {
     let r = BoardRequest { input: path.clone(), given: given.clone() }
     r.board.frame = false
     r.board.drill = 0
     r.board.gerber = true
+    r.board.stored_charts = stored_charts
     load_board(mut r)?
 }
 
 /// Already-normalized board text and parsed nodes, ready for Gerber files without re-reading or re-parsing.
 /// `sheet` draws the drawing sheet too: the one named, or the project's for "". `plain` is the board before its variant.
-pub fn gerber_board_nodes(move text: str, move nodes: Vec<kicad_sexpr.Node>, path: str, pro: str, defined: Map<str, str>, variant: str, about: str, sheet: Option<str> = .None, plain: str = "") -> kicad_plot.BoardPlot needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { kicad_plot.Unsupported } {
+pub fn gerber_board_nodes(move text: str, move nodes: Vec<kicad_sexpr.Node>, path: str, pro: str, defined: Map<str, str>, variant: str, about: str, sheet: Option<str> = .None, plain: str = "") -> kicad_plot.BoardPlot needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { kicad_plot.Unsupported } {
     let opt = kicad_plot.BoardOptions { frame: false, drill: 0, gerber: true, defined: defined.clone(), variant: variant.clone(), variant_about: about.clone(), plain: plain.clone() }
-    opt.config = settings_folder()
+    let places = theme_places()
+    opt.config = places.mine.clone()
+    opt.installed = places.installed.clone()
     opt.vars = sheet_vars()
     if sheet is .Some(name) {
         opt.frame = true
@@ -986,13 +1065,19 @@ fn outline_box(path: str) -> Option<kicad_plot.Box> needs { std.sys.Fs } {
     box
 }
 
+/// None of the layers is one of the board: KiCad makes the folder and no file.
+priv fn nothing_plotted(r: BoardRequest) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if r.many && !r.out.is_empty() { std.sys.Fs.make_dir_all(r.out) catch { _ => {} } }
+    let _ = try std.sys.Stdio.write_out("Done.\n")
+    0
+}
+
 pub fn board_svg(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     let .Some(r) = read_board_request(args, false) else { return give_up("this option") }
     if r.wrong is .Some(why) { return refuse(why) }
     if !r.many && r.out.ends_with("/") { return BRIDGE }
     if no_board(r.input) { return 3 }
     let b = load_board(mut r) catch { kicad_plot.Unsupported { what } => return give_up(what) }
-    if !settle_out(mut r, b) { return give_up("this output path") }
     let .Some((all, common)) = picked(b, r) else { return 1 }
     let runs: Vec<Vec<u64>> = []
     for layer in all {
@@ -1001,7 +1086,7 @@ pub fn board_svg(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.C
         for k in common { if k != layer { run.push(k) } }
         runs.push(run)
     }
-    if runs.is_empty() { return BRIDGE }
+    if runs.is_empty() { return nothing_plotted(r) }
     let stem = board_stem(r.input)
     let view = kicad_plot.Box { x: 0, y: 0, w: b.w.to_i64() * 25400, h: b.h.to_i64() * 25400 }
     if r.fit {
@@ -1023,7 +1108,6 @@ pub fn board_svg(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.C
         let c = b.page(runs, b.title_of(runs[0][0]), 1, runs.len()) catch { kicad_plot.Unsupported { what } => return give_up(what) }
         pages.push((if r.out.is_empty() { "$stem.svg" } else { r.out.clone() }, c))
     }
-    let font = kicad_plot.Font.new()
     let date = timestamp()
     for p in pages {
         let dir = std.path.parent(p.0) catch { _ => "" }
@@ -1032,7 +1116,10 @@ pub fn board_svg(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.C
             name: kicad_plot.base_name(p.0), creator: "PCBNEW", date: date.clone(), view, boxed: r.fit, digits: r.digits
             across: b.w.to_i64() * 25400, down: b.h.to_i64() * 25400, head: if r.frame { .Some(b.frame_view()) } else { .None }
         }
-        if !save(p.0, kicad_plot.write_svg(p.1, page, mut font)) { return 1 }
+        if !save(p.0, b.svg(p.1, page)) {
+            let _ = try std.sys.Stdio.write_out("Done.\n")
+            return 2
+        }
     }
     for n in b.notes { std.sys.Stdio.eprintln("warning: $n") }
     let _ = try std.sys.Stdio.write_out("Done.\n")
@@ -1048,7 +1135,6 @@ pub fn board_ps(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Cl
     if !many { for k in ["LAYER", "SHEETNAME", "SHEETPATH"] { if r.defines.contains(k) { return give_up("the variable $k of a single file") } } }
     if no_board(r.input) { return 3 }
     let b = load_board(mut r) catch { kicad_plot.Unsupported { what } => return give_up(what) }
-    if !settle_out(mut r, b) { return give_up("this output path") }
     let .Some((all, common)) = picked(b, r) else { return 1 }
     let runs: Vec<Vec<u64>> = []
     for layer in all {
@@ -1057,7 +1143,7 @@ pub fn board_ps(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Cl
         for k in common { if k != layer { run.push(k) } }
         runs.push(run)
     }
-    if runs.is_empty() { return BRIDGE }
+    if runs.is_empty() { return nothing_plotted(r) }
     let stem = board_stem(r.input)
     let date = date_words()
     let (w, h) = b.sheet_size()
@@ -1069,21 +1155,20 @@ pub fn board_ps(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Cl
         let area = b.area() catch { kicad_plot.Unsupported { what } => return give_up(what) }
         if area.w <= 0 || area.h <= 0 { line = 0 }
     }
-    let font = kicad_plot.Font.new()
     let files: Vec<(str, std.bytes.Bytes)> = []
     for i in 0..(if many { runs.len() } else { 1 }) {
         let name = b.title_of(runs[i][0])
         let c = b.page(if many { [runs[i].clone()] } else { runs.clone() }, name, i + 1, runs.len()) catch { kicad_plot.Unsupported { what } => return give_up(what) }
         let page = kicad_plot.PsPage { creator: "PCBNEW", date: date.clone(), number: name.clone(), paper: b.paper_name(), w, h, line, stretch: r.stretch, head }
-        let data = kicad_plot.write_ps(c, page, mut font) catch { kicad_plot.Unsupported { what } => return give_up(what) }
+        let data = b.ps(c, page) catch { kicad_plot.Unsupported { what } => return give_up(what) }
         let path = if many { kicad_cli.paths.join(r.out, "$stem-${file_part(name)}.ps") } else if r.out.is_empty() { "$stem.ps" } else { r.out.clone() }
         files.push((path, data))
     }
-    if !font.trouble.is_empty() { return give_up(font.trouble) }
+    if !b.trouble().is_empty() { return give_up(b.trouble()) }
     for (path, data) in move files {
         let dir = std.path.parent(path) catch { _ => "" }
         if !dir.is_empty() { std.sys.Fs.make_dir_all(dir) catch { _ => {} } }
-        if !save(path, move data) { return 1 }
+        if !save(path, move data) { return 2 }
     }
     for n in b.notes { std.sys.Stdio.eprintln("warning: $n") }
     let _ = try std.sys.Stdio.write_out("Done.\n")
@@ -1097,7 +1182,6 @@ pub fn board_png(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.C
     if !good_dots(r.dpi) { return 1 }
     if no_board(r.input) { return 3 }
     let b = load_board(mut r) catch { kicad_plot.Unsupported { what } => return give_up(what) }
-    if !settle_out(mut r, b) { return give_up("this output path") }
     let .Some((all, common)) = picked(b, r) else { return 1 }
     let runs: Vec<Vec<u64>> = []
     for layer in all {
@@ -1106,7 +1190,7 @@ pub fn board_png(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.C
         for k in common { if k != layer { run.push(k) } }
         runs.push(run)
     }
-    if runs.is_empty() { return BRIDGE }
+    if runs.is_empty() { return nothing_plotted(r) }
     let stem = board_stem(r.input)
     let count = runs.len()
     // Only a job can ask for one page with every layer.
@@ -1118,18 +1202,17 @@ pub fn board_png(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.C
         w: kicad_plot.near(kicad_plot.near(b.w * 25400.0).to_f64() * r.dpi.to_f64() / 25400000.0), h: kicad_plot.near(kicad_plot.near(b.h * 25400.0).to_f64() * r.dpi.to_f64() / 25400000.0)
         dpi: r.dpi, smooth: r.smooth, head: .Some(head)
     }
-    let font = kicad_plot.Font.new()
     let files: Vec<(str, std.bytes.Bytes)> = []
     for i in 0..pages.len() {
         let name = b.title_of(pages[i][0][0])
         let c = b.page(pages[i], name, i + 1, count) catch { kicad_plot.Unsupported { what } => return give_up(what) }
-        let drawn = kicad_plot.draw_png(c, page, mut font) catch { kicad_plot.Unsupported { what } => return give_up(what) }
+        let drawn = b.png(c, page) catch { kicad_plot.Unsupported { what } => return give_up(what) }
         files.push((if !r.single { kicad_cli.paths.join(r.out, "$stem-${file_part(name)}.png") } else if r.out.is_empty() { "$stem.png" } else { r.out.clone() }, kicad_plot.png_of(drawn)))
     }
-    if !font.trouble.is_empty() { return give_up(font.trouble) }
+    if !b.trouble().is_empty() { return give_up(b.trouble()) }
     let dir = if r.single { std.path.parent(files[0].0) catch { _ => "" } } else { r.out.clone() }
     if !dir.is_empty() { std.sys.Fs.make_dir_all(dir) catch { _ => {} } }
-    for (path, data) in move files { if !save(path, move data) { return 1 } }
+    for (path, data) in move files { if !save(path, move data) { return 2 } }
     for n in b.notes { std.sys.Stdio.eprintln("warning: $n") }
     let _ = try std.sys.Stdio.write_out("Done.\n")
     0
@@ -1151,7 +1234,7 @@ fn write_board_pdf(args: [str], numbered: bool) -> u8 needs { std.sys.Fs, std.sy
     if !r.many && r.out.ends_with("/") { return BRIDGE }
     if no_board(r.input) { return 3 }
     let b = load_board(mut r) catch { kicad_plot.Unsupported { what } => return give_up(what) }
-    if !settle_out(mut r, b) { return give_up("this output path") }
+    r.out = with_values(r.out, r.defines)
     let .Some((all, common)) = picked(b, r) else { return 1 }
     let runs: Vec<Vec<u64>> = []
     if r.many || r.pages {
@@ -1162,7 +1245,7 @@ fn write_board_pdf(args: [str], numbered: bool) -> u8 needs { std.sys.Fs, std.sy
             runs.push(run)
         }
     } else if !all.is_empty() && b.keeps(all[0]) { runs.push(all.clone()) }
-    if runs.is_empty() { return BRIDGE }
+    if runs.is_empty() { return nothing_plotted(r) }
     let stem = board_stem(r.input)
     let head = b.heading() catch { kicad_plot.Unsupported { what } => return give_up(what) }
     if !r.named {
@@ -1193,10 +1276,14 @@ fn write_board_pdf(args: [str], numbered: bool) -> u8 needs { std.sys.Fs, std.sy
     for f in files {
         let dir = std.path.parent(f.0) catch { _ => "" }
         if !dir.is_empty() { std.sys.Fs.make_dir_all(dir) catch { _ => {} } }
-        if !save(f.0, f.1.clone()) { return 1 }
+        if !save(f.0, f.1.clone()) {
+            if numbered { let _ = try std.sys.Stdio.write_out("Done.\n") }
+            return 2
+        }
     }
     for n in b.notes { std.sys.Stdio.eprintln("warning: $n") }
-    let _ = try std.sys.Stdio.write_out("Done.\n")
+    // Among Gerber files it is one of many.
+    if numbered { let _ = try std.sys.Stdio.write_out("Done.\n") }
     0
 }
 

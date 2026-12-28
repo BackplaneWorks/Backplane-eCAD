@@ -100,7 +100,7 @@ pub fn main() -> u8 {
             let pours = pcbnew.zone_io.fracture(rings)
             reqs.push(pcbnew.zone_delta.Replacement { uuid: uid.clone(), layer: "F.Cu", pours: move pours })
         }
-        let .Some(delta) = pcbnew.zone_delta.prepare(src.doc, "agent:zone-refill", 0, reqs) else { return 7 }
+        let .Some(delta) = pcbnew.zone_delta.prepare(src, "agent:zone-refill", 0, reqs) else { return 7 }
         let log = pcbnew.zone_delta.journal()
         let res = pcbnew.zone_delta.apply(mut src.doc, mut log, 1, delta)
         if res.status != "OK" { return 8 }

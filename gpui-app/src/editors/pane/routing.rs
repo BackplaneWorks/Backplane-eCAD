@@ -7,7 +7,7 @@ use crate::engine::Reach;
 use std::collections::BTreeSet;
 
 /// The sizes in Board Setup for a setting, after those of the default net class.
-fn sizes(board: &Path, setting: &str) -> (Option<Vec<f64>>, Vec<Vec<f64>>) {
+pub(super) fn sizes(board: &Path, setting: &str) -> (Option<Vec<f64>>, Vec<Vec<f64>>) {
     let keys: &[&str] = match setting {
         "Track width" => &["track_width"],
         "Via size" => &["via_diameter", "via_drill"],
@@ -51,19 +51,77 @@ fn beside(copper: &[(String, bool)], now: &str, forward: bool) -> Option<String>
     order.map(|i| &copper[i]).find(|l| l.1).map(|l| l.0.clone())
 }
 
-fn many(n: usize, one: &str) -> String {
+pub(super) fn many(n: usize, one: &str) -> String {
     if n == 1 { format!("1 {one}") } else { format!("{n} {one}s") }
 }
 
+impl Sheet {
+    /// How many of the selection it no longer has, as they are locked. As in KiCad a group with something locked in it
+    /// stays as a whole.
+    pub(super) fn leave_locked(&mut self, filter: &ui::SelectionFilterState) -> Result<usize, String> {
+        const LOCKED: &str = "It is locked. L unlocks it";
+        if filter.is_enabled(ui::FilterCategory::LockedItems) {
+            return Ok(0);
+        }
+        let entered = self.entered_group;
+        let pointed = self.tools.selection.is_empty();
+        let chosen: Vec<u64> = if !pointed {
+            self.tools.selection.iter().copied().collect()
+        } else if !self.tools.busy() {
+            // What is under the cursor would be taken.
+            let (tools, mut pick) = self.picking(filter);
+            pick.hit(tools.at()).into_iter().collect()
+        } else {
+            return Ok(0);
+        };
+        // For a pad its footprint is taken, and for something in a group all of that. A text of a part is by itself.
+        let mut stay = BTreeSet::new();
+        let mut whole = vec![];
+        for &id in &chosen {
+            for taken in if crate::engine::is_piece(id) { self.doc.in_place_of_pins(&[id])? } else { vec![id] } {
+                if crate::engine::is_piece(taken) {
+                    if self.doc.kind(taken)?.1 {
+                        stay.insert(id);
+                    }
+                } else {
+                    whole.push((id, taken));
+                }
+            }
+        }
+        let taken: Vec<u64> = whole.iter().map(|t| t.1).collect();
+        let mut locked = vec![];
+        for id in self.doc.promote_in_group(&taken, entered)? {
+            if self.doc.kind(id)?.1 {
+                locked.push(id);
+            }
+        }
+        let locked: BTreeSet<u64> = self.doc.promote_in_group(&locked, entered)?.into_iter().chain(locked).collect();
+        stay.extend(whole.into_iter().filter(|t| locked.contains(&t.1)).map(|t| t.0));
+        if pointed {
+            return if stay.is_empty() { Ok(0) } else { Err(LOCKED.into()) };
+        }
+        let free: BTreeSet<u64> = chosen.iter().copied().filter(|id| !stay.contains(id)).collect();
+        let left = chosen.len() - free.len();
+        if left == 0 {
+            return Ok(0);
+        }
+        if free.is_empty() {
+            return Err(LOCKED.into());
+        }
+        self.tools.selection = free;
+        Ok(left)
+    }
+}
+
 impl KicadBloodPane {
-    fn board(&mut self) -> Result<(&mut Sheet, &ui::SelectionFilterState), String> {
+    pub(super) fn board(&mut self) -> Result<(&mut Sheet, &ui::SelectionFilterState), String> {
         if self.mode() != EditorMode::Pcb {
             return Err("This works on a board".into());
         }
         self.picked()
     }
     /// The selection, or what is under the cursor.
-    fn at_hand(&mut self) -> Result<Vec<u64>, String> {
+    pub(super) fn at_hand(&mut self) -> Result<Vec<u64>, String> {
         let (sheet, filter) = self.board()?;
         let (tools, mut pick) = sheet.picking(filter);
         if tools.busy() {
@@ -170,7 +228,7 @@ impl KicadBloodPane {
         let ids = self.sheet()?.tools.in_order();
         self.carry(ids)
     }
-    fn carry(&mut self, ids: Vec<u64>) -> Result<(), String> {
+    pub(super) fn carry(&mut self, ids: Vec<u64>) -> Result<(), String> {
         let sheet = self.sheet()?;
         let mut spots = sheet.doc.spots(&ids, false)?;
         spots.sort_by_key(|s| ids.iter().position(|id| *id == s.id));
@@ -306,24 +364,10 @@ impl KicadBloodPane {
     /// selection filter lets locked items through.
     pub(super) fn leave_locked(&mut self) -> Result<(), String> {
         let (sheet, filter) = self.picked()?;
-        if filter.is_enabled(ui::FilterCategory::LockedItems) || sheet.tools.selection.is_empty() {
-            return Ok(());
+        let left = sheet.leave_locked(filter)?;
+        if left > 0 {
+            self.message = Some(format!("{} locked and left alone", if left == 1 { "1 item is".into() } else { format!("{left} items are") }));
         }
-        let mut free = BTreeSet::new();
-        for id in sheet.tools.selection.iter().copied() {
-            if !sheet.doc.kind(id)?.1 {
-                free.insert(id);
-            }
-        }
-        let left = sheet.tools.selection.len() - free.len();
-        if left == 0 {
-            return Ok(());
-        }
-        if free.is_empty() {
-            return Err("It is locked. L unlocks it".into());
-        }
-        sheet.tools.selection = free;
-        self.message = Some(format!("{} locked and left alone", if left == 1 { "1 item is".into() } else { format!("{left} items are") }));
         Ok(())
     }
 
@@ -362,25 +406,31 @@ impl KicadBloodPane {
         let pair = !via && *sheet.tools.mode() == Mode::Pair;
         let (setting, name) = if via { ("Via size", "via sizes") } else if pair { ("Pair width", "pair sizes") } else { ("Track width", "track widths") };
         let own = sizes(&board, setting).1;
-        let r = &mut sheet.tools.rules;
-        let now = if via { vec![r.via_size, r.via_drill] } else if pair { vec![r.pair_width, r.pair_gap] } else { vec![r.width] };
-        let next = turn(&own, sheet.tools.own_sizes.then_some(&now[..]), up).ok_or_else(|| format!("Board Setup has no {name} to choose from"))?;
-        match next[..] {
-            [size, drill] if via => (r.via_size, r.via_drill) = (size, drill),
-            [width, gap] => (r.pair_width, r.pair_gap) = (width, gap),
-            _ => r.width = next[0],
-        }
-        sheet.tools.own_sizes = true;
+        let next = apply_step_size(&mut sheet.tools, &own, via, pair, up, name)?;
         let shown: Vec<String> = next.iter().map(|mm| tool_options::shown(*mm, mils)).collect();
         self.message = Some(format!("{setting} {}", shown.join(" / ")));
         self.guide_on()
     }
+    /// KiCad's `autoTrackWidth`: tracks are as wide as the one they start on, or as the size that is set. Sizes that are
+    /// typed and not from Board Setup go, and then it is always on.
+    pub(super) fn turn_starting_width(&mut self) -> Result<(), String> {
+        let sheet = self.board()?.0;
+        let r = &sheet.tools.rules;
+        let has = |setting, now: &[f64]| {
+            let (class, own) = sizes(sheet.doc.path(), setting);
+            class.iter().chain(&own).any(|s| s.iter().zip(now).all(|(a, b)| (a - b).abs() < 1e-6))
+        };
+        let typed = sheet.tools.own_sizes && !(has("Track width", &[r.width]) && has("Via size", &[r.via_size, r.via_drill]));
+        let on = sheet.tools.turn_starting_width(typed);
+        self.message = Some(if on { "New tracks are as wide as the one they start on" } else { "New tracks have the width that is set" }.into());
+        Ok(())
+    }
     /// What is being drawn, again with the settings as they are now.
-    fn guide_on(&mut self) -> Result<(), String> {
+    pub(super) fn guide_on(&mut self) -> Result<(), String> {
         let (sheet, filter) = self.picked()?;
         let cursor = sheet.view.cursor.unwrap_or_default();
         let (tools, mut pick) = sheet.picking(filter);
-        if tools.routing() {
+        if tools.guided() {
             tools.guide(cursor, &mut pick);
         }
         pick.error.take().map_or(Ok(()), Err)
@@ -458,6 +508,41 @@ impl KicadBloodPane {
     }
 }
 
+fn apply_step_size(
+    tools: &mut Tools,
+    presets: &[Vec<f64>],
+    via: bool,
+    pair: bool,
+    up: bool,
+    name: &str,
+) -> Result<Vec<f64>, String> {
+    let r = &mut tools.rules;
+    let now = if via {
+        vec![r.via_size, r.via_drill]
+    } else if pair {
+        vec![r.pair_width, r.pair_gap]
+    } else {
+        vec![r.width]
+    };
+    let custom = if pair { tools.own_pair_sizes } else { tools.own_sizes };
+    let next = turn(presets, custom.then_some(&now[..]), up)
+        .ok_or_else(|| format!("Board Setup has no {name} to choose from"))?
+        .to_vec();
+    match next[..] {
+        [size, drill] if via => (r.via_size, r.via_drill) = (size, drill),
+        [width, gap] => (r.pair_width, r.pair_gap) = (width, gap),
+        _ => r.width = next[0],
+    }
+    if via {
+        tools.own_sizes = true;
+    } else if pair {
+        tools.choose_pair_sizes();
+    } else {
+        tools.choose_sizes();
+    }
+    Ok(next)
+}
+
 const NO_TRACK: &str = "Draw a track first. The via comes at its end";
 
 /// The sorts of via that a track can go through.
@@ -533,5 +618,101 @@ mod tests {
         assert_eq!(at("F.SilkS", true), "B.Cu");
         assert_eq!(at("F.SilkS", false), "F.Cu");
         assert_eq!(beside(&copper[..1], "F.Cu", true), None);
+    }
+    #[test]
+    #[ignore = "requires the real Blood library"]
+    fn a_group_with_something_locked_stays_whole() {
+        use crate::editors::tools::Picker;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("b.kicad_pcb");
+        let uuid = |n: usize| format!("40000000-0000-4000-8000-{n:012}");
+        let line = |n: usize, more: &str| format!("(gr_line (start {n}0 10) (end {n}4 13) {more}(stroke (width 0.2) (type solid)) (layer \"F.SilkS\") (uuid \"{}\"))", uuid(n));
+        let text = format!(
+            "(kicad_pcb (version 20260206) (generator \"pcbnew\") (generator_version \"10.0\") (general (thickness 1.6)) (paper \"A4\") (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal) (5 \"F.SilkS\" user) (25 \"Edge.Cuts\" user)) (setup (pad_to_mask_clearance 0)) {} {} {} (group \"G\" (uuid \"{}\") (members \"{}\" \"{}\")))",
+            line(1, ""), line(2, "(locked yes) "), line(3, ""), uuid(9), uuid(1), uuid(2)
+        );
+        let part = |n: usize, more: &str| format!("(footprint \"x:y\" {more}(layer \"F.Cu\") (uuid \"{}\") (at {n}0 10) (pad \"1\" smd rect (at 0 0) (size 2 2) (layers \"F.Cu\") (uuid \"{}\")))", uuid(n), uuid(n + 10));
+        let parts = [part(5, "(locked yes) "), part(6, "(locked yes) "), part(7, ""), part(8, "")].join(" ");
+        let text = text.replace("(group \"G\"", &format!("{parts} (group \"P\" (uuid \"{}\") (members \"{}\" \"{}\")) (group \"G\"", uuid(30), uuid(6), uuid(7)));
+        std::fs::write(&file, text).unwrap();
+        let mut sheet = super::Sheet::new(super::Sheet::load(&file, None).unwrap());
+        let [a, b, c, group] = [1, 2, 3, 9].map(|n| sheet.doc.find(&uuid(n)).unwrap());
+        let mut filter = crate::ui::SelectionFilterState::default();
+        if filter.is_enabled(crate::ui::FilterCategory::LockedItems) {
+            filter.toggle(crate::ui::FilterCategory::LockedItems);
+        }
+        // Also when only the unlocked one of the two is chosen.
+        for chosen in [vec![a, b, c], vec![a, c]] {
+            let n = chosen.len() - 1;
+            sheet.tools.choose(&chosen);
+            assert_eq!(sheet.leave_locked(&filter), Ok(n));
+            assert_eq!(sheet.tools.selection, [c].into());
+        }
+        // Only under the cursor.
+        sheet.tools.selection.clear();
+        sheet.tools.point([10., 10.]);
+        assert!(sheet.leave_locked(&filter).is_err());
+        sheet.tools.point([30., 10.]);
+        assert_eq!(sheet.leave_locked(&filter), Ok(0));
+        // A pad stands for its footprint: locked itself, or in a group with one that is.
+        for (x, stays) in [(50., true), (60., true), (70., true), (80., false)] {
+            sheet.tools.selection.clear();
+            sheet.tools.point([x, 10.]);
+            let hit = {
+                let (tools, mut pick) = sheet.picking(&filter);
+                pick.hit(tools.at()).expect("a part or its pad")
+            };
+            // A locked footprint is only hit by its pad.
+            assert!(crate::engine::is_pad(hit) || x > 60.);
+            let pad = sheet.doc.hits_seen([x, 10.], 0.1, &sheet.scene).unwrap().into_iter().find(|id| crate::engine::is_pad(*id)).unwrap();
+            assert_eq!(sheet.leave_locked(&filter).is_err(), stays, "under the cursor at {x}");
+            sheet.tools.choose(&[pad, c]);
+            assert_eq!(sheet.leave_locked(&filter), Ok(usize::from(stays)), "selected at {x}");
+        }
+        // Another tool in hand takes what is under the cursor just the same.
+        sheet.tools.selection.clear();
+        sheet.tools.set_mode(super::Mode::Route);
+        for (at, stays) in [([10., 10.], true), ([50., 10.], true), ([30., 10.], false)] {
+            sheet.tools.point(at);
+            assert_eq!(sheet.leave_locked(&filter).is_err(), stays, "with a tool at {at:?}");
+        }
+        // While a new part is placed, Delete does not take what is under it.
+        sheet.tools.set_mode(super::Mode::PlaceFootprint("x:y".into()));
+        sheet.tools.point([30., 10.]);
+        let (tools, mut pick) = sheet.picking(&filter);
+        assert!(tools.places() && tools.delete(&mut pick).is_empty());
+        sheet.tools.set_mode(super::Mode::Select);
+        // Inside the group each is by itself.
+        sheet.entered_group = Some(group);
+        sheet.tools.choose(&[a, b]);
+        assert_eq!(sheet.leave_locked(&filter), Ok(1));
+        assert_eq!(sheet.tools.selection, [a].into());
+    }
+
+    #[test]
+    fn step_size_in_pair_mode_uses_own_pair_sizes_and_keeps_own_sizes_untouched() {
+        let presets = vec![vec![0.15, 0.18], vec![0.20, 0.22], vec![0.25, 0.27]];
+        let mut t = super::Tools::default();
+        t.rules.pair_width = 0.15;
+        t.rules.pair_gap = 0.18;
+        t.own_pair_sizes = true;
+        t.own_sizes = false;
+        t.running = Some(0.4);
+        t.lent_pair = Some((0.30, 0.30));
+
+        // W in Pair mode advances from 0.15/0.18 -> 0.20/0.22, clears lent_pair, and
+        // preserves own_sizes = false and running = Some(0.4).
+        let next = super::apply_step_size(&mut t, &presets, false, true, true, "pair sizes").unwrap();
+        assert_eq!(next, vec![0.20, 0.22]);
+        assert!(t.own_pair_sizes);
+        assert!(!t.own_sizes);
+        assert_eq!(t.running, Some(0.4));
+        assert!(t.lent_pair.is_none());
+
+        // Shift+W steps back to 0.15/0.18, still keeping own_sizes = false.
+        let prev = super::apply_step_size(&mut t, &presets, false, true, false, "pair sizes").unwrap();
+        assert_eq!(prev, vec![0.15, 0.18]);
+        assert!(t.own_pair_sizes);
+        assert!(!t.own_sizes);
     }
 }

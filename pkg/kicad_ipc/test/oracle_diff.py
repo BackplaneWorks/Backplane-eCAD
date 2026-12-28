@@ -68,6 +68,11 @@ def items(b):
     return out
 
 
+def net_inventory(reply):
+    """NetsResponse.nets is field 1. Compare names including duplicates, ignoring deprecated net codes."""
+    return Counter(one(net, 2) for field, wire, net in fields(reply) if field == 1 and wire == 2)
+
+
 def inventory(reply):
     """Count items by type and distinguish generated copper without relying on regenerated zone UUIDs."""
     result = Counter()
@@ -240,12 +245,17 @@ def main(server, boards):
                 m = items(k.ask(C + "GetItems", head + ld(2, varint(TRACK) + varint(VIA) + varint(ARC)))[3])
                 every = k.ask(C + "GetItems", head)[3]
                 par = {i: UUID.sub(lambda u: u.group(0) if u.group(0) in s.file_ids or u.group(0).startswith(b"0000000") else b"*", v) for i, v in m.items() if i.encode() in s.file_ids or i.startswith("0000000")}
-                seen.append((par, len(m), inventory(every), k.ask(B + "GetNets", ld(1, doc))[3].count(b"\x12")))
+                nets = k.ask(B + "GetNets", ld(1, doc))
+                assert nets[0] == "AS_OK", (s.tag, nets)
+                seen.append((par, len(m), inventory(every), net_inventory(nets[3])))
                 k.ask(C + "CloseDocument", ld(1, doc))
             if seen[0] != seen[1]:
                 fails.append("reopen")
                 left, right = seen
-                print("  DIFF reopen: copper counts", left[1], right[1], "net counts", left[3], right[3])
+                print("  DIFF reopen: copper counts", left[1], right[1], "net counts", sum(left[3].values()), sum(right[3].values()))
+                if left[3] != right[3]:
+                    print("  missing nets:", (left[3] - right[3]).most_common(3))
+                    print("  extra nets:", (right[3] - left[3]).most_common(3))
                 print("  missing:", (left[2] - right[2]).most_common(3))
                 print("  extra:", (right[2] - left[2]).most_common(3))
                 print("  changed copper:", [i for i in left[0] if left[0][i] != right[0].get(i)][:3])

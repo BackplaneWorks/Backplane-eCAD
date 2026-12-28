@@ -63,8 +63,11 @@ fn an_arc_is_as_kicad_straightens_it() {
 }
 #[test]
 fn copies_get_the_next_free_name() {
-    let taken = ["GND", "GND_1", "A_x"].map(String::from);
-    let names = ["GND", "GND_1", "A_x", "new", ""].map(|n| free_name(n, &taken));
+    let taken: std::collections::HashSet<String> = ["GND", "GND_1", "A_x"].map(String::from).into_iter().collect();
+    let names = ["GND", "GND_1", "A_x", "new", ""].map(|n| {
+        let mut u = taken.clone();
+        super::super::clipboard::make_unique_zone_name(n, &mut u)
+    });
     assert_eq!(names, ["GND_2", "GND_2", "A_x_1", "new", ""]);
 }
 

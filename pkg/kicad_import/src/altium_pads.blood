@@ -202,18 +202,19 @@ const FOOT_WORDS: [(str, str); 7] = [
     ("PRINT_TIME", "CURRENT_TIME_LOCALE"), ("PCB_FILE_NAME_NO_PATH", "FILENAME"),
 ]
 
-fn variable(name: str, words: [(str, str)]) -> str {
+fn variable_collect(name: str, words: [(str, str)], mut vars: Vec<(str, str)>) -> str {
     let up = upper(name)
     for w in words { if w.0 == up { return "$${${w.1}}" } }
+    if !vars.any({ p => p.0 == up }) { vars.push((up.clone(), "")) }
     "$${$up}"
 }
 
-/// A text with Altium's special strings as KiCad's variables.
-fn special(text: str, words: [(str, str)]) -> str {
+/// A text with Altium's special strings as KiCad's variables, recording unknown names into `vars`.
+fn special_collect(text: str, words: [(str, str)], mut vars: Vec<(str, str)>) -> str {
     if text.starts_with(".") {
         let rest = text[1..text.len()].clone()
         if rest.contains("=") { return text.clone() }
-        return variable(rest, words)
+        return variable_collect(rest, words, mut vars)
     }
     if !text.contains("'.") { return text.clone() }
     let out = text.clone()
@@ -224,25 +225,55 @@ fn special(text: str, words: [(str, str)]) -> str {
         let end = i + 1
         while end < out.len() && out.byte(end) != '\'' { end += 1 }
         if end >= out.len() { continue }
-        out = "${out[0..i - 1]}${variable(out[i + 1..end], words)}${out[end + 1..out.len()]}"
+        out = "${out[0..i - 1]}${variable_collect(out[i + 1..end], words, mut vars)}${out[end + 1..out.len()]}"
     }
     out
 }
 
-/// A text as it is shown, or nothing when it has a variable that is not known here.
-fn filled(text: str, known: [(str, str)]) -> Option<str> {
-    let out = text.clone()
-    for k in known { if !k.1.contains("$${") { out = out.replace("$${${k.0}}", k.1) } }
-    if out.contains("$${") { .None } else { .Some(out) }
+/// A text with Altium's special strings as KiCad's variables.
+fn special(text: str, words: [(str, str)]) -> str { let ignored: Vec<(str, str)> = []; special_collect(text, words, mut ignored) }
+
+/// Names that say nothing on a board just read, as its sheet has no words yet.
+const BLANK_WORDS: [str; 6] = ["ISSUE_DATE", "REVISION", "TITLE", "COMPANY", "VARIANT", "VARIANT_DESC"]
+
+/// Other names that KiCad gives a value itself.
+const KICAD_WORDS: [str; 14] = ["EXCLUDE_FROM_BOM", "EXCLUDE_FROM_POS_FILES", "EXCLUDE_FROM_BOARD", "EXCLUDE_FROM_SIM", "DNP", "FILEPATH", "PROJECTNAME", "DRILL_OPERATIONS", "DRILL_SITES", "DRILL_GROUPS", "FOOTPRINT_LIBRARY", "FOOTPRINT_NAME", "DATASHEET", "DESCRIPTION"]
+
+/// A text as KiCad shows it, which leaves names it does not know as they stand. Nothing for what is not worked out here.
+fn Pens.filled(f: Pens, text: str, known: [(str, str)]) -> Option<str> {
+    if !text.contains("$${") && !text.contains("@{") { return .Some(text.clone()) }
+    if text.contains("@{") || text.contains("\\") || text.contains("<<<") { return .None }
+    let out = ""
+    let rest = text.clone()
+    while (try rest.find("$${")).ok() is .Some(at) {
+        let end = at + (rest[at..rest.len()].find("}") ?? return .None)
+        let name = rest[at + 2..end].clone()
+        out.push(rest[0..at])
+        out.push(f.word(name, known) ?? return .None)
+        rest = rest[end + 1..rest.len()].clone()
+    }
+    out.push(rest)
+    .Some(out)
+}
+
+fn Pens.word(f: Pens, name: str, known: [(str, str)]) -> Option<str> {
+    if name.is_empty() || name.contains("$") || name.contains("{") || name.contains(":") || name.contains("(") || name.starts_with("PROPERTY.") { return .None }
+    for k in known { if k.0 == name { return if k.1.contains("$${") || k.1.contains("@{") { .None } else { .Some(k.1.clone()) } } }
+    if name == "FILENAME" { return if f.file.is_empty() { .None } else { .Some(f.file.clone()) } }
+    for w in kicad_plot.WORLD_WORDS { if w == name { return f.world.word(name) } }
+    for w in BLANK_WORDS { if w == name { return .Some("") } }
+    if name.len() == 8 && name.starts_with("COMMENT") && name.byte(7) >= '1' && name.byte(7) <= '9' { return .Some("") }
+    for w in KICAD_WORDS { if w == name { return .None } }
+    .Some("$${$name}")
 }
 
 fn Board.layer_name(b: Board, layer: i64) -> str { b.names.lookup(layer) ?? usual_name(layer) }
 
 /// What is needed to know the size of a text.
-pub struct Pens { font: kicad_plot.Font, places: kicad_plot.FontPlaces }
+pub struct Pens { font: kicad_plot.Font, places: kicad_plot.FontPlaces, world: kicad_plot.World = kicad_plot.World {}, file: str = "" }
 
-fn Pens.words(mut f: Pens, t: TextRecord, layer: i64, names: [(str, str)], known: [(str, str)], boxed: bool) -> Words needs { std.sys.Fs } fails { Broken } {
-    let w = plain_words(special(t.text, names), layer, t.at, t.height, t.pen)
+fn Pens.words(mut f: Pens, t: TextRecord, layer: i64, names: [(str, str)], known: [(str, str)], boxed: bool, mut vars: Vec<(str, str)>) -> Words needs { std.sys.Fs } fails { Broken } {
+    let w = plain_words(special_collect(t.text, names, mut vars), layer, t.at, t.height, t.pen)
     let face: u64 = 0
     let outline = t.font == 1 && !t.face.is_empty() && t.face != "KiCad Font"
     if outline {
@@ -252,6 +283,8 @@ fn Pens.words(mut f: Pens, t: TextRecord, layer: i64, names: [(str, str)], known
         w.wide = (t.height.to_f64() * share).to_i64()
         w.high = w.wide
         w.face = t.face.clone()
+        // Its letters are stored with the name of the project, which is not known here.
+        if w.text.contains("$${PROJECTNAME}") { fail broken("") }
     }
     w.bold = t.bold
     if t.bold && !outline && w.pen > 1 { w.pen = std.num.max(2, nearest(w.pen.to_f64() / 1.6)) }
@@ -279,7 +312,7 @@ fn Pens.words(mut f: Pens, t: TextRecord, layer: i64, names: [(str, str)], known
         at = pt(if t.mirrored { at.x - margin } else { at.x + margin }, at.y - margin)
         high = t.high - margin * 2
     } else if w.across >= 0 {
-        let .Some(shown) = filled(w.text, known) else { fail broken("") }
+        let .Some(shown) = f.filled(w.text, known) else { fail broken("") }
         let pen = if outline { kicad_plot.text_pen(w.pen, w.wide, w.high, false, 0) } else { pen_of(w) }
         let label = kicad_plot.Label { text: shown, at: pt(0, 0), w: w.wide, h: w.high, italic: w.italic, bold: w.bold, mirror: w.mirror, face }
         wide = f.font.text_box(label, pen, true).w
@@ -295,16 +328,54 @@ fn Pens.words(mut f: Pens, t: TextRecord, layer: i64, names: [(str, str)], known
     w
 }
 
+/// Turns a text box about its corner, as KiCad does: its sides stay upright and only the middle goes round. One in a part begins at the angle of the part.
+fn Words.box_turned(mut w: Words, from: f64) {
+    let mid = kicad_plot.PF { x: w.room.x.to_f64() / 2.0, y: w.room.y.to_f64() / 2.0 }
+    let gone = kicad_plot.spin(mid, turned(w.angle - from))
+    w.at = plus(w.at, pt(nearest(gone.x - mid.x), nearest(gone.y - mid.y)))
+}
+
+/// Whether outline letters name a layer deeper than In30, whose name the board that draws them does not know. The library's copy of a part may be turned over.
+fn Board.too_deep(b: Board, w: Words, k: i64, in_part: bool) -> bool {
+    !w.face.is_empty() && is_inner(k) && (k > DEEPEST || (in_part && b.copper > 32)) && w.text.contains("$${LAYER}")
+}
+
 fn Board.add_text(mut b: Board, mut f: Pens, t: TextRecord) needs { std.sys.Fs } fails { Broken } {
     let foot: Option<u64> = if t.component == NO_COMPONENT { .None } else { .Some(b.foot(t.component)?) }
     let layers = b.each_layer(t.layer)
-    // Barcodes stay with KiCad.
-    if t.font == 2 && !layers.is_empty() { fail broken("") }
+    if t.font == 2 {
+        for k in layers {
+            let w = plain_words(t.text, k, t.at, t.high, 0)
+            w.wide = t.wide
+            w.knock = t.code_inverted
+            let bars = Bars { kind: if t.code == 1 { "code128" } else { "code39" }, margin: t.code_margin, own: pt(0, 0) }
+            if foot is .Some(i) {
+                // KiCad moves it there from the zero point of the part, and rounds both ends of the way.
+                let f = b.foots[i].clone()
+                bars.own = minus(f.seen_from(minus(t.at, f.at)), f.seen_from(pt(0, 0)))
+                w.at = f.outside(bars.own)
+                w.bars = .Some(bars)
+                b.foots[i].texts.push(w)
+            } else {
+                w.bars = .Some(bars)
+                b.words.push(w)
+            }
+        }
+        return
+    }
     for k in layers {
-        let .Some(i) = foot else { b.words.push(f.words(t, k, BOARD_WORDS, [("LAYER", b.layer_name(k))], t.frame && !t.inverted)?); continue }
+        let .Some(i) = foot else {
+            let w = f.words(t, k, BOARD_WORDS, [("LAYER", b.layer_name(k))], t.frame && !t.inverted, mut b.pro.text_variables)?
+            if b.too_deep(w, k, false) { fail broken("") }
+            if w.boxed { w.box_turned(0.0) }
+            b.words.push(w)
+            continue
+        }
         let field = t.designator || t.comment
         let known: [(str, str); 3] = [("REFERENCE", b.foots[i].reference.text.clone()), ("VALUE", b.foots[i].value.text.clone()), ("LAYER", b.layer_name(k))]
-        let w = f.words(t, k, FOOT_WORDS, known, t.frame && !t.inverted && !field)?
+        let w = f.words(t, k, FOOT_WORDS, known, t.frame && !t.inverted && !field, mut b.pro.text_variables)?
+        if b.too_deep(w, k, true) { fail broken("") }
+        if w.boxed { w.box_turned(b.foots[i].angle) }
         w.free = true
         if t.designator { w.hidden = b.foots[i].reference.hidden; b.foots[i].reference = w }
         else if t.comment { w.hidden = b.foots[i].value.hidden; b.foots[i].value = w }
@@ -312,8 +383,10 @@ fn Board.add_text(mut b: Board, mut f: Pens, t: TextRecord) needs { std.sys.Fs }
     }
 }
 
-test "a text is measured with its variables filled in, when all of them are known" {
-    assert (filled("R $${REFERENCE}/$${LAYER}", [("REFERENCE", "U1"), ("LAYER", "Top")]) ?? "") == "R U1/Top"
-    assert filled("$${PCB_REVISION}", [("LAYER", "Top")]).is_none()
+test "a text is measured with its variables filled in" {
+    let f = Pens { font: kicad_plot.Font.new(), places: kicad_plot.FontPlaces {}, file: "a.PcbDoc" }
+    assert (f.filled("R $${REFERENCE}/$${LAYER}", [("REFERENCE", "U1"), ("LAYER", "Top")]) ?? "") == "R U1/Top"
+    assert (f.filled("$${PCB_REVISION}$${REVISION} $${FILENAME}", [("LAYER", "Top")]) ?? "") == "$${PCB_REVISION} a.PcbDoc"
+    assert f.filled("$${CURRENT_DATE}", []).is_none() && f.filled("$${A $${B}}", []).is_none()
     assert special("rev '.Layer_Name'", BOARD_WORDS) == "rev $${LAYER}"
 }

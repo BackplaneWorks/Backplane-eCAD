@@ -90,6 +90,8 @@ priv struct Placed {
     copy: str
     /// `copy` is the file's own name for it, not a library's.
     named: bool = false
+    /// What the part says it is, where an old schematic had to take it from its own cache under another name.
+    asked: str = ""
     in_bom: bool = true
     on_board: bool = true
     in_pos: bool = true
@@ -263,7 +265,9 @@ priv fn read_facts(src: str) -> FileFacts {
             let id = f.value(i, "uuid")
             if id.is_empty() { id = "~s$count" }
             count += 1
-            out.placed.insert(id, read_placed(f, i))
+            let p = read_placed(f, i)
+            if p.named && f.value(0, "generator") == kicad_plot.OLD_SHEET { p.asked = f.value(i, "lib_id") }
+            out.placed.insert(id, p)
         } else if f.is(i, "sheet") {
             let file = ""
             for k in f.args(i) {

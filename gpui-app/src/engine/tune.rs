@@ -191,7 +191,7 @@ impl Doc {
             // A pair is as long as its longer half, as in KiCad.
             now = now.max(*other);
         }
-        let mut out = Tuned { track: id, net: net.clone(), width, layer: on.clone(), now, then: now, target: spec.target, ..Tuned::default() };
+        let mut out = Tuned { track: id, net: net.clone(), width, gap: self.rules.clearance(), layer: on.clone(), now, then: now, target: spec.target, ..Tuned::default() };
         if spec.partner {
             let Some((_, length)) = &self.measured.partner else {
                 out.why = Some(format!("{net} has no routed other half to match"));

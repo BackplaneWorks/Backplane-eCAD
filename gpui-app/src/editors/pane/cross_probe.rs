@@ -25,6 +25,11 @@ fn sheet_of(found: &[SymbolInstanceLocation], here: &str) -> Option<(PathBuf, St
     Some((first.sheet_file.clone(), first.instance_path.clone(), on.map(|l| l.symbol_uuid.clone()).collect()))
 }
 
+/// Whether `root` is the schematic of `board`: the one of the same name beside it, as in KiCad.
+fn own_schematic(root: &Path, board: &Path) -> bool {
+    is_file(root, &board.with_extension("kicad_sch"))
+}
+
 impl Sheet {
     /// The references of the parts selected, also of those with only a pad or pin selected.
     fn chosen_parts(&mut self) -> Vec<String> {
@@ -54,7 +59,8 @@ impl Sheet {
         if self.doc.net_items(net)?.is_empty() {
             return Ok(false);
         }
-        self.highlight(Some(net))?;
+        let shown = self.highlight_mem.highlight_explicit(Some(net)).to_vec();
+        self.highlight_many(&shown)?;
         if let Some(bounds) = self.scene.lit_bounds() {
             self.view.fit(around(bounds));
         }
@@ -85,6 +91,27 @@ impl KicadBloodPane {
             Err(why) => self.message = Some(why),
         }
     }
+    /// Both belong together when the schematic's first sheet has the board's name and folder.
+    pub(super) fn same_project(&self) -> Result<(), String> {
+        let board = self.sheets.get(&EditorMode::Pcb).ok_or("Open the board first")?.doc.path();
+        let root = self.schematic_root_path().ok_or("Open the schematic first")?;
+        if own_schematic(&root, board) { Ok(()) } else { Err(format!("{} belongs to another schematic", board.display())) }
+    }
+    /// The tree of the schematic `root`, at the sheet that is on screen if it is one of its own.
+    fn show_project(&mut self, root: &Path) -> Result<(), String> {
+        match self.hierarchy.show_project(root) {
+            Followed::Here => {}
+            Followed::Back => {
+                let read = self.reread_tree();
+                self.say(read);
+            }
+            Followed::Nowhere => self.hierarchy.load_root(root)?,
+        }
+        if let Some(shown) = self.sheets.get(&EditorMode::Schematic) {
+            self.hierarchy.sync_open_file(shown.doc.path());
+        }
+        Ok(())
+    }
     /// The parts selected, or else the net of what is selected, or else the net that stands out.
     fn chosen(&mut self, mode: EditorMode) -> Result<Target, String> {
         let sheet = self.sheets.get_mut(&mode).ok_or("Open a board or schematic first")?;
@@ -98,6 +125,7 @@ impl KicadBloodPane {
     fn probe_board(&mut self) -> Result<Option<String>, String> {
         let target = self.chosen(EditorMode::Schematic)?;
         self.bring_board()?;
+        self.same_project()?;
         let board = self.sheets.get_mut(&EditorMode::Pcb).ok_or("Open the board first")?;
         let parts = match target {
             Target::Parts(parts) => parts,
@@ -117,12 +145,25 @@ impl KicadBloodPane {
     }
     fn probe_schematic(&mut self) -> Result<Option<String>, String> {
         let target = self.chosen(EditorMode::Pcb)?;
-        if self.hierarchy.tree.is_none() {
-            let board = self.sheets.get(&EditorMode::Pcb).ok_or("Open the board first")?.doc.path().to_owned();
-            let root = [Some(board.clone()), only_project(&board)].into_iter().flatten().map(|p| p.with_extension("kicad_sch"));
-            let root = root.into_iter().find(|p| p.is_file()).ok_or("This board has no schematic beside it")?;
-            self.hierarchy.load_root(&root)?;
+        // That of the board, whatever other schematic is on screen.
+        let root = self.sheets.get(&EditorMode::Pcb).ok_or("Open the board first")?.doc.path().with_extension("kicad_sch");
+        if !root.is_file() {
+            return Err("This board has no schematic beside it".into());
         }
+        let shown = |pane: &Self| pane.sheets.get(&EditorMode::Schematic).map(|s| s.doc.path().to_owned());
+        let before = (shown(self), self.hierarchy.tree.as_ref().map(|t| t.root_file.clone()));
+        let done = self.show_project(&root).and_then(|()| self.probe_parts_or_net(target));
+        if done.is_err() {
+            // The tree is that of the schematic on screen, also when two schematics share the sheet.
+            let now = shown(self);
+            match before {
+                (was, Some(tree)) if was == now => _ = self.show_project(&tree).and_then(|()| self.show_active_copy()),
+                _ => if let Some(now) = now { self.follow_schematic(&now, None) },
+            }
+        }
+        done
+    }
+    fn probe_parts_or_net(&mut self, target: Target) -> Result<Option<String>, String> {
         let parts = match target {
             Target::Parts(parts) => parts,
             Target::Net(net) => return self.probe_net(net).map(|()| None),
@@ -162,7 +203,10 @@ impl KicadBloodPane {
     /// The sheet on screen if the net is on it, or else that of the first part on the net.
     fn probe_net(&mut self, net: String) -> Result<(), String> {
         self.show_active_copy()?;
-        let here = self.sheets.get_mut(&EditorMode::Schematic).map(|s| s.go_to_net(&net)).transpose()?;
+        // Another schematic may have a net of that name, too.
+        let tree = self.hierarchy.tree.as_ref();
+        let own = self.sheets.get_mut(&EditorMode::Schematic).filter(|s| tree.is_some_and(|t| !t.find_by_file(s.doc.path()).is_empty()));
+        let here = own.map(|s| s.go_to_net(&net)).transpose()?;
         if here != Some(true) {
             let board = self.sheets.get_mut(&EditorMode::Pcb).ok_or("Open the board first")?;
             let on = board.doc.net_items(&net)?;
@@ -184,7 +228,20 @@ impl KicadBloodPane {
 
 #[cfg(test)]
 mod tests {
-    use super::{SymbolInstanceLocation, around, sheet_of};
+    use super::{SymbolInstanceLocation, around, own_schematic, sheet_of};
+
+    #[test]
+    fn a_board_goes_with_the_schematic_of_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        for name in ["a.kicad_sch", "a.kicad_pro", "sub.kicad_sch"] {
+            std::fs::write(at(name), "").unwrap();
+        }
+        assert!(own_schematic(&at("a.kicad_sch"), &at("a.kicad_pcb")));
+        assert!(!own_schematic(&at("sub.kicad_sch"), &at("a.kicad_pcb")));
+        // The only project of the folder is still not that of a board with another name.
+        assert!(!own_schematic(&at("a.kicad_sch"), &at("orphan.kicad_pcb")));
+    }
 
     #[test]
     fn a_small_part_keeps_room_and_a_large_one_grows() {

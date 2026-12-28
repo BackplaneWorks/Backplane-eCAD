@@ -1727,7 +1727,8 @@ priv fn check_island_fills(fills: Vec<ZoneFillResult>) {
     }
     assert seen.lookup("silk-net0") == .Some([true])
     assert seen.lookup("mask-net0") == .Some([true])
-    assert seen.lookup("silk-net1") == .Some([false])
+    // KiCad gives it no net, as it is not on copper.
+    assert seen.lookup("silk-net1") == .Some([true])
     assert seen.lookup("cu-net0") == .Some([true])
     // One piece touches pad 1 (false), the other is cut off by net B track and kept (true).
     let .Some(kept) = seen.lookup("cu-kept") else { assert false; return }
@@ -1813,4 +1814,60 @@ test "only foreign teardrops extend tile margins and they stay first-pass obstac
     assert job.higher.len() == 1 && job.higher[0][0].x <= 2000000
     assert !job.pruned_twice && job.beside.is_empty()
     assert job.obstacles.len() == 1 && !job.obstacles[0].late
+}
+
+priv fn some_zones(copper: str) -> str {
+    // The via lies in "new" on In1.Cu, which has no copper yet, and in "rest" on In2.Cu. "new" gives way to "above".
+    r#"(kicad_pcb (version 20261031) (generator "pcbnew") (general (thickness 1.6)) (paper "A4")
+      (layers (0 "F.Cu" signal) (4 "In1.Cu" signal) (6 "In2.Cu" signal) (2 "B.Cu" signal))
+      (via (at 7 3) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (remove_unused_layers yes) (keep_end_layers yes) (free yes) (zone_layer_connections "In2.Cu") (net "A") (uuid "v"))
+      (zone (net "A") (layer "In1.Cu") (uuid "new") (connect_pads (clearance 0.2)) (min_thickness 0.2) (fill yes) (polygon (pts (xy 1 1) (xy 9 1) (xy 9 5) (xy 1 5))))
+      (zone (net "B") (layer "In1.Cu") (uuid "above") (priority 1) (connect_pads (clearance 0.2)) (min_thickness 0.2) (fill yes (island_removal_mode 1)) (polygon (pts (xy 2 2) (xy 4 2) (xy 4 4) (xy 2 4))))
+      (zone (net "A") (layer "In2.Cu") (uuid "rest") (connect_pads (clearance 0.2)) (min_thickness 0.2) (fill yes) (polygon (pts (xy 1 1) (xy 9 1) (xy 9 5) (xy 1 5))) COPPER))"#.replace("COPPER", copper)
+}
+
+test "a refill of some zones asks no ring for copper that the rest do not have, and names what it gives way to" {
+    let b = pcbnew.board.parse(some_zones(""))?
+    let rules = pcbnew.rules.prepare(mut b, "", "")
+    let only: Set<str> = Set.new()
+    let _ = only.insert("new")
+    provide { std.tasks.Tasks.Deterministic } {
+        let some = refill_board_rings(b, rules, only)
+        assert some.fills.len() == 1 && some.fills[0].uuid == "new"
+        assert some.rings.len() == 1 && some.rings[0].layers == ["In1.Cu"]
+        assert some.neighbours.len() == 1 && some.neighbours[0].uuid == "above" && some.neighbours[0].pours.len() == 1
+    }
+}
+
+test "a refill of some zones names a zone of equal priority only when it gives way to it" {
+    // At equal priority the higher UUID wins: "new" gives way to "zed", but not to "above".
+    // KiCad compares the parsed UUIDs, so case makes no difference.
+    for name in ["zed", "above", "ZED", "ABOVE"] {
+        let wins = name.lower() == "zed"
+        let b = pcbnew.board.parse(some_zones("").replace("(uuid \"above\") (priority 1)", "(uuid \"NAME\")".replace("NAME", name)))?
+        let rules = pcbnew.rules.prepare(mut b, "", "")
+        let only: Set<str> = Set.new()
+        let _ = only.insert("new")
+        provide { std.tasks.Tasks.Deterministic } {
+            let some = refill_board_rings(b, rules, only)
+            assert some.fills.len() == 1 && some.fills[0].uuid == "new"
+            assert some.neighbours.is_empty() != wins
+            if wins { assert some.neighbours.len() == 1 && some.neighbours[0].uuid == name && some.neighbours[0].pours.len() == 1 }
+            let other: Set<str> = Set.new()
+            let _ = other.insert(name.clone())
+            let turned = refill_board_rings(b, rules, other)
+            assert turned.fills.len() == 1 && turned.neighbours.is_empty() == wins
+        }
+    }
+}
+
+test "a refill of some zones keeps the rings that saved copper of the rest needs" {
+    let b = pcbnew.board.parse(some_zones("(filled_polygon (layer \"In2.Cu\") (pts (xy 1 1) (xy 9 1) (xy 9 5) (xy 1 5)))"))?
+    let rules = pcbnew.rules.prepare(mut b, "", "")
+    let only: Set<str> = Set.new()
+    let _ = only.insert("new")
+    provide { std.tasks.Tasks.Deterministic } {
+        let some = refill_board_rings(b, rules, only)
+        assert some.rings.len() == 1 && some.rings[0].layers == ["In1.Cu", "In2.Cu"]
+    }
 }

@@ -66,6 +66,12 @@ impl Request {
     }
 }
 
+fn preview_scene(items: Vec<canvas::Item>, schematic: bool) -> canvas::Scene {
+    let mut scene = canvas::Scene::new(items);
+    scene.keep_fills = schematic;
+    scene
+}
+
 impl Form {
     pub(in super::super) fn import_preview(
         &self,
@@ -75,6 +81,7 @@ impl Form {
         let cache = &self.brought.preview.0;
         if cache.get().is_none() {
             let request = Request::new(self)?;
+            let schematic = request.layers.is_none();
             let ticket = Rc::downgrade(cache.get_or_init(Default::default));
             cx.spawn(async move |this, cx| {
                 cx.background_executor()
@@ -90,7 +97,7 @@ impl Form {
                 let Some(slot) = ticket.upgrade() else { return };
                 let _ = this.update(cx, |_, cx| {
                     let _ = slot.set(result.map(|items| {
-                        let scene = canvas::Scene::new(items);
+                        let scene = preview_scene(items, schematic);
                         let mut view = canvas::Viewport::default();
                         view.grid_mm = 0.;
                         view.fit(scene.bounds());
@@ -118,5 +125,23 @@ impl Form {
             Some(Err(e)) => frame.child(div().px_3().child(format!("Preview unavailable · {e}"))),
             Some(Ok(image)) => frame.child(canvas::render_themed(&image.view, &image.scene, t)),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    #[test]
+    fn preview_scene_keeps_fills_only_for_schematic_imports() {
+        let item = canvas::Item {
+            id: 1,
+            layer: 0,
+            color: 0xffff96ff,
+            shape: canvas::Shape::Rect([10., 10.], [8., 6.], 0., 0.),
+        };
+        assert!(preview_scene(vec![item.clone()], true).keep_fills);
+        assert!(!preview_scene(vec![item], false).keep_fills);
     }
 }

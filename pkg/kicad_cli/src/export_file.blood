@@ -18,6 +18,124 @@ pub fn put_bytes(path: str, content: [u8]) needs { std.sys.Fs } fails { std.sys.
 
 priv fn save_text(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } { replace(path, std.bytes.of_str(content), true)? }
 
+/// What a design file says it is in its first word, as today's files have it, also for those from before version 6.
+/// Empty for everything else.
+priv fn design_kind(b: [u8]) -> str {
+    let i = kicad_cli.kicad_text.first_token(b)
+    for (old, now) in [("eeschema schematic", "kicad_sch"), ("eeschema-library", "kicad_symbol_lib"), ("pcbnew-board", "kicad_pcb"), ("pcbnew-libmodule", "footprint")] { if starts_at(b, i, old) { return now.clone() } }
+    if i >= b.len() || b[i] != '(' { return "" }
+    i += 1
+    while i < b.len() && b[i] <= ' ' { i += 1 }
+    for kind in ["kicad_pcb", "kicad_sch", "kicad_symbol_lib", "footprint", "kicad_mbsch", "kicad_mbasm", "kicad_wks", "page_layout", "fp_lib_table", "sym_lib_table", "design_block_lib_table"] { if starts_at(b, i, kind) { return kind.clone() } }
+    // What a footprint was called up to version 5, and the list around it since 10.99.
+    if starts_at(b, i, "module") || starts_at(b, i, "kicad_footprint_lib") { "footprint" } else { "" }
+}
+
+/// Whether `word`, in small letters, stands there in any.
+priv fn starts_at(b: [u8], at: u64, word: str) -> bool {
+    if at + word.len() > b.len() { return false }
+    for i in 0..word.len() { if b[at + i] != word.byte(i) && (b[at + i] < 'A' || b[at + i] > 'Z' || b[at + i] + 32 != word.byte(i)) { return false } }
+    true
+}
+
+/// How much of a file is looked at. A design may begin with blank lines and comments.
+const LOOK: u64 = 65536
+
+/// What the files beside a design are told by, as their own words do not say it: the end of their name, without case.
+/// Empty for all others.
+priv fn beside_kind(path: str) -> str {
+    let name = path.lower()
+    if name.ends_with(".backplane.json") { return "companion" }
+    for end in [".kicad_pro", ".kicad_prl", ".kicad_jobset"] { if name.ends_with(end) { return "project" } }
+    if name.ends_with(".kicad_dru") { "rules" } else { "" }
+}
+
+/// What a companion file without its mark is known by: either container, or what older ones have at the top.
+const COMPANION: [str; 8] = ["extensions", "items", "board_structure", "rigid_flex", "viewer_construction_view", "viewer_folded_view", "construction_active_layer", "construction_vis"]
+
+/// Whether `b` is such a file, and not a report that is JSON as well.
+priv fn is_beside(kind: str, b: [u8]) -> bool {
+    if kind == "rules" {
+        // Rules may be nothing but comments.
+        let i = kicad_cli.kicad_text.first_token(b)
+        return i >= b.len() || starts_at(b, i, "(version") || starts_at(b, i, "(rule")
+    }
+    let .Some(v) = (try std.json.Value.parse(std.text.from_utf8_lossy(b))).ok() else { return false }
+    if kind == "companion" {
+        if v.get_view("format") is .Some(f) && (f.as_str() ?? "") == "backplane-kicad-metadata" { return true }
+        return COMPANION.any({ k => v.get_view(k).is_some() })
+    }
+    v.get_view("meta").is_some()
+}
+
+/// What the file that is there is, empty where it may be replaced. None where that cannot be told: it may be a design.
+priv fn kind_there(named: str) -> Option<str> needs { std.sys.Fs } {
+    let path = std.sys.Fs.resolve(named) ?? named.clone()
+    let beside = beside_kind(path)
+    let .Some(b) = beginning(path, if beside.is_empty() { LOOK } else { 0 }) else { return .None }
+    let word = kicad_cli.kicad_text.first_token(b.view_of())
+    // Its first word is further on than was looked, or cut off there.
+    if beside.is_empty() && b.len() == LOOK && word + 64 > LOOK { return .None }
+    // Rules that are nothing but comments are somebody's still.
+    if word >= b.len() { return .Some(if beside == "rules" && b.view_of().any({ c => c > 32 }) { beside } else { "" }) }
+    if beside.is_empty() { return .Some(design_kind(b.view_of())) }
+    // One without its mark, as `{}`, is nobody's work yet, but one that is broken may be.
+    let whole = beside == "rules" || (try std.json.Value.parse(std.text.from_utf8_lossy(b.view_of()))).is_ok()
+    .Some(if whole && !is_beside(beside, b.view_of()) { "" } else { beside })
+}
+
+/// Whether `content` would take the place of a design that it is no newer state of, as a report does whose `-o` names the
+/// board, by a link or not. KiCad writes it all the same, and the board is gone.
+priv fn destroys_design(path: str, content: [u8]) -> bool needs { std.sys.Fs } {
+    let .Some(was) = kind_there(path) else { return true }
+    if was.is_empty() { return false }
+    if was == "companion" || was == "project" || was == "rules" { return !is_beside(was, content) }
+    was != design_kind(content[0..std.num.min(content.len(), LOOK)])
+}
+
+/// The same for a file that is to be moved over another.
+fn move_destroys_design(from: str, to: str) -> bool needs { std.sys.Fs } {
+    let whole = !beside_kind(std.sys.Fs.resolve(to) ?? to.clone()).is_empty()
+    destroys_design(to, (beginning(from, if whole { 0 } else { LOOK }) ?? []).view_of())
+}
+
+/// Options that name a file for a report.
+const REPORTS: [str; 5] = ["--report", "--report-file", "--report-json", "--report-path", "--model-report"]
+
+/// The design file, or one that cannot be told from one, that a command would write a report or an export over.
+fn design_in_the_way(args: [str]) -> Option<str> needs { std.sys.Fs } {
+    // The output of these is a design itself.
+    let makes = !args.is_empty() && args[0] == "import" || args.len() > 1 && (args[1] == "import" || args[1] == "upgrade" || args[1] == "downgrade")
+    for i in 0..args.len() {
+        let eq = args[i].find("=") ?? args[i].len()
+        let name = args[i][0..eq].clone()
+        if !REPORTS.any({ o => o == name }) && (makes || name != "--output" && name != "-o") { continue }
+        let to = if eq < args[i].len() { args[i][eq + 1..args[i].len()].clone() } else if i + 1 < args.len() { args[i + 1].clone() } else { continue }
+        let .Some(kind) = kind_there(to) else { return .Some(to) }
+        if !kind.is_empty() { return .Some(to) }
+    }
+    .None
+}
+
+/// Why nothing took the place of this file.
+fn kept_because(path: str) -> str needs { std.sys.Fs } {
+    let what = if kind_there(path).is_none() { "cannot be read and may be a KiCad design file" } else { "is a KiCad design file" }
+    "'$path' $what, which reports and exports do not replace"
+}
+
+/// How a file begins, nothing for one that is not there. None for one that cannot be read. All of it where `most` is 0.
+/// Pipes and devices have no beginning to look at: opening one may wait for ever.
+priv fn beginning(path: str, most: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let .Some(there) = (try std.sys.Fs.stat(path)).ok() else { return .Some([]) }
+    if there.kind != .File { return .Some([]) }
+    if most == 0 { return (try std.sys.Fs.read(path)).ok() }
+    let fd = std.sys.Fs.open(path, .Read) catch { _ => return .None }
+    let first = std.bytes.Bytes.new()
+    let read = try std.sys.Fs.read_at(fd, 0, most, mut first)
+    std.sys.Fs.close(move fd) ?? ()
+    if read.is_err() { .None } else { .Some(first.into_vec()) }
+}
+
 priv fn replace(named: str, content: [u8], durable: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
     let mode: u32 = 438
     let path = named.clone()
@@ -36,6 +154,7 @@ priv fn replace(named: str, content: [u8], durable: bool) needs { std.sys.Fs } f
             written?
             return
         }
+        if destroys_design(path, content) { fail std.sys.IoError { kind: .Exists, path: named.clone() } }
         if old.kind == .File && old.mode != 0 { mode = old.mode.to_u32() & 511 }
     }
     let seed = std.sys.Fs.temp_seed(path)
@@ -59,7 +178,7 @@ priv fn replace(named: str, content: [u8], durable: bool) needs { std.sys.Fs } f
 /// Atomic output for generated text files only. Keep durable writes for user documents.
 pub fn write_export(path: str, content: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
     if publish(path, content) { return true }
-    std.sys.Stdio.eprintln("error: failed to write $path")
+    std.sys.Stdio.eprintln("Failed to create file '$path'.")
     false
 }
 
@@ -83,5 +202,68 @@ test "a document is replaced whole, and a failed save leaves it alone" {
         std.sys.Fs.make_dir_all("/d/dir")?
         assert (try save_text("/d/dir", "x")).is_err()
         assert std.sys.Fs.list("/d")?.len() == 2
+    }
+}
+
+test "a report does not take the place of a design, and a design of its own kind does" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/d")?
+        let report = std.bytes.of_str("** Drc report **")
+        for (name, was, newer) in [("a.kicad_pcb", "(kicad_pcb (version 1))", "(kicad_pcb (version 2))"), ("a.kicad_sch", "\n( kicad_sch)", "(kicad_sch (version 2))"),
+                                   ("a.kicad_mod", "(module x)", "(footprint x)"), ("b.kicad_mod", "(footprint x)", "(kicad_footprint_lib (footprint x))"), ("c.kicad_mod", "(kicad_footprint_lib)", "(footprint x)"), ("a.sch", "EESchema Schematic File Version 4", "(kicad_sch)"), ("a.lib", "EESchema-LIBRARY Version 2.4", "(kicad_symbol_lib)"), ("a.brd", "PCBNEW-BOARD Version 1", "(kicad_pcb)")] {
+            let path = "/d/$name"
+            std.sys.Fs.write(path, std.bytes.of_str(was))?
+            assert !publish_bytes(path, report)
+            assert (try put_bytes(path, std.bytes.of_str("(export (version \"E\"))"))).is_err() && (try save_bytes(path, report)).is_err()
+            // Nor does another kind of design.
+            assert !publish_bytes(path, std.bytes.of_str("(kicad_wks)"))
+            assert std.sys.Fs.read_text(path)? == was
+            put_bytes(path, std.bytes.of_str(newer))?
+            assert std.sys.Fs.read_text(path)? == newer
+        }
+        assert std.sys.Fs.list("/d")?.len() == 8
+        // A sheet does not replace a board either; what is no design is replaced as ever.
+        assert (try save_text("/d/a.kicad_pcb", "(kicad_sch)")).is_err()
+        std.sys.Fs.write("/d/a.kicad_pcb", std.bytes.of_str("(kicad_pcb)"))?
+        for (line, there) in [("sch erc -o /d/a.kicad_pcb x", true), ("pcb drc --output=/d/a.kicad_pcb", true), ("pcb import -o /d/a.kicad_pcb", false), ("pcb drc -o /d/none", false), ("pcb drc /d/a.kicad_pcb -o", false), ("pcb import --report-file /d/a.kicad_pcb", true), ("sch downgrade --report=/d/a.kicad_pcb x", true), ("project downgrade --report-json /d/a.kicad_pcb", true), ("import x -o /d/a.kicad_pcb", false)] {
+            let args: Vec<str> = []
+            for w in line.split(" ") { args.push(w.clone()) }
+            assert design_in_the_way(args.view_of()).is_some() == there
+        }
+        for text in ["(version 1)", "(kicad", "", "(export)"] {
+            std.sys.Fs.write("/d/r.txt", std.bytes.of_str(text))?
+            assert publish_bytes("/d/r.txt", report)
+        }
+    }
+}
+
+test "what stands beside a design is kept from reports, takes updates, and blanks do not hide a design" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/d")?
+        let report = "{\"$$schema\":\"https://schemas.kicad.org/erc.v1.json\",\"sheets\":[],\"source\":\"a\"}"
+        for (name, was, newer) in [("a.kicad_pro", "{\"meta\":{\"version\":1},\"sheets\":[]}", "{\"board\":{},\"meta\":{\"version\":3}}"), ("a.kicad_jobset", "{\"jobs\":[],\"meta\":{}}", "{\"meta\":{}}"),
+                                   ("a.kicad_pcb.backplane.json", "{\"format\":\"backplane-kicad-metadata\",\"version\":1}", "{\"version\":2,\"format\":\"backplane-kicad-metadata\"}"),
+                                   ("a.kicad_dru", "# mine\n(version 1)", "# none\n"), ("b.kicad_dru", "# keep these rules\n", "(version 1)"),
+                                   ("b.backplane.json", "{\"extensions\":{\"root\":{\"board_structure\":{}}}}", "{\"format\":\"backplane-kicad-metadata\"}"), ("c.backplane.json", "{\"items\":{}}", "{\"extensions\":{}}"),
+                                   ("d.backplane.json", "{\"board_structure\":\"{}\"}", "{\"rigid_flex\":{}}"), ("e.backplane.json", "{\"viewer_folded_view\":true}", "{\"construction_vis\":1}"),
+                                   ("b.kicad_pro", "{\"meta\": broken", "{\"meta\":{}}"), ("fp-lib-table", "(fp_lib_table (version 7))", "(fp_lib_table)")] {
+            let path = "/d/$name"
+            std.sys.Fs.write(path, std.bytes.of_str(was))?
+            for text in [report.clone(), "ISO-10303-21;", "(export (version \"E\"))"] { assert !publish_bytes(path, std.bytes.of_str(text)) }
+            assert std.sys.Fs.read_text(path)? == was
+            save_text(path, newer)?
+            assert std.sys.Fs.read_text(path)? == newer
+        }
+        // Nothing of anybody is in these.
+        for (name, was) in [("c.kicad_pro", "{}"), ("c.kicad_pro", ""), ("c.kicad_dru", " \n"), ("f.backplane.json", "{}"), ("r.json", "{\"meta\":{}}")] {
+            std.sys.Fs.write("/d/$name", std.bytes.of_str(was))?
+            assert publish_bytes("/d/$name", std.bytes.of_str(report))
+        }
+        for n in [4096u64, 65530, 65536, 200000] {
+            let far = "${" ".repeat(n)}(kicad_sch (version 1))"
+            std.sys.Fs.write("/d/far.kicad_sch", std.bytes.of_str(far))?
+            assert !publish_bytes("/d/far.kicad_sch", std.bytes.of_str(report))
+            assert std.sys.Fs.read_text("/d/far.kicad_sch")? == far
+        }
     }
 }

@@ -410,6 +410,42 @@ pub fn patch(zone: str, uuid: str, layer: str, pours: Vec<Pour>) -> str fails { 
     out.to_str() ?? fail kicad_sexpr.Bad { at: 0 }
 }
 
+/// `patch` for a zone of a file of `version`. KiCad reads the pours of files before 20250210 as drawn with a pen of
+/// the minimum width, unless the zone says they are whole, and ours are. That word counts for all layers of the
+/// zone, so the pours of a layer that is not in `fills` become as wide as they were drawn.
+pub fn refilled(zone: str, uuid: str, fills: [(str, Vec<Pour>)], version: u64) -> str fails { kicad_sexpr.Bad } {
+    let out = zone.clone()
+    let ns = kicad_sexpr.parse(zone)?
+    let penned = version < 20250210 && !ns.is_empty() && field(zone, ns, 0, "filled_areas_thickness") != "no"
+    if penned {
+        let pen = (nm(field(zone, ns, 0, "min_thickness")) ?? 250000) / 2
+        let kept: Vec<str> = []
+        let i: u64 = 2
+        while i < ns[0].after {
+            if matches(zone, ns, i, "filled_polygon") {
+                let layer = field(zone, ns, i, "layer")
+                if layer.is_empty() { layer = field(zone, ns, 0, "layer") }
+                let known = kept.contains(layer)
+                for f in fills { if f.0 == layer { known = true } }
+                if !known { kept.push(layer) }
+            }
+            i = ns[i].after
+        }
+        for layer in kept {
+            let whole: Vec<Pour> = []
+            for p in record(zone, ns, 0, layer)?.pours {
+                // KiCad widens with half of ARC_HIGH_DEF for the corners.
+                for made in fracture(pcbnew.polygon.inflate([p.points.clone()], pen, 2500, .Round, false)) {
+                    whole.push(Pour { points: made.points.clone(), island: p.island })
+                }
+            }
+            out = patch(out, uuid, layer, whole)?
+        }
+    }
+    for f in fills { out = patch(out, uuid, f.0, f.1.clone())? }
+    if penned { whole_pours(out)? } else { out }
+}
+
 // All coordinates are signed 32-bit nanometres. Write the same fixed six
 // decimals as mm(), without allocating temporary strings for every vertex.
 priv fn write_mm(mut out: std.bytes.Bytes, value: i64) {

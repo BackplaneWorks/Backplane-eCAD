@@ -44,6 +44,16 @@ priv fn numeric(s: [u8]) -> bool {
 
 priv fn cut(s: [u8], from: u64, to: u64) -> str { s[from..to].to_str() ?? "" }
 
+/// What KiCad says about a text without an end, which must come in the line where the text begins.
+priv fn unended(s: [u8], from: u64) -> str {
+    let line: u64 = 1
+    let start: u64 = 0
+    for i in 0..from { if s[i] == '\n' { line += 1; start = i + 1 } }
+    let end = from
+    while end < s.len() && s[end] != '\n' { end += 1 }
+    "Unterminated delimited string in 'drc_rules_downgrade', line $line, offset ${std.num.min(end + 1, s.len()) - start}."
+}
+
 /// The tokens of a rules file, or what is wrong with it.
 priv fn rule_tokens(s: [u8], mut bad: str) -> Vec<Token> fails { kicad_cli.upgrade.NoUpgrade } {
     let out: Vec<Token> = []
@@ -79,7 +89,7 @@ priv fn rule_tokens(s: [u8], mut bad: str) -> Vec<Token> fails { kicad_cli.upgra
                 }
                 i += 2
             }
-            if i >= s.len() || s[i] != '"' { bad = "Unterminated delimited string"; return out }
+            if i >= s.len() || s[i] != '"' { bad = unended(s, from); return out }
             i += 1
             out.push(Token { kind: .Text, text: text.to_str() ?? "", at: from })
             continue

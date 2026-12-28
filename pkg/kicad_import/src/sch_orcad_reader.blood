@@ -106,7 +106,7 @@ struct OraPinInst {
     display_props: Vec<OraDisplayProp>
 }
 
-fn OraPinInst.is_no_connect(p: OraPinInst) -> bool { (p.word_a & 0x2000) != 0 }
+fn OraPinInst.is_no_connect(p: OraPinInst) -> bool { p.pin_index < 0 }
 
 struct OraPlacedInst {
     source_library: str
@@ -151,7 +151,7 @@ struct OraPrim {
     font_idx: u64 = 0
     text: str = ""
     children: Vec<OraPrim> = []
-    has_image: bool = false
+    image: Vec<u8> = []
 }
 
 struct OraSymPin {
@@ -177,6 +177,9 @@ struct OraSymDef {
     props: Map<str, str>
     general_flags: i64 = -1
     variants: Vec<OraSymDef> = []
+    /// Made here for a placed part, not read; and without places of its own for the pins.
+    made_up: bool = false
+    placeless: bool = false
 }
 
 struct OraDevice {
@@ -326,9 +329,11 @@ fn ora_normalize_cfb_name(name: str) -> str {
     out.into_str_lossy()
 }
 
+/// Text of Windows-1252, which for KiCad ends at a zero wherever that is.
 fn ora_cp1252(raw: [u8]) -> str {
     let out = std.bytes.Bytes.new()
     for b in raw {
+        if b == 0 { break }
         if b < 0x80 { out.push_byte(b); continue }
         let cp: u32 = match b {
             0x80 => 0x20AC, 0x82 => 0x201A, 0x83 => 0x0192, 0x84 => 0x201E,
@@ -353,6 +358,7 @@ fn ora_cp1252(raw: [u8]) -> str {
     out.into_str_lossy()
 }
 
+/// The text at the cursor of the readers that go on past damage.
 fn Reader.ora_lzt(mut r: Reader) -> str fails { Broken } {
     if r.left() < 2 { fail broken("") }
     let n = r.word()
@@ -362,70 +368,168 @@ fn Reader.ora_lzt(mut r: Reader) -> str fails { Broken } {
     move value
 }
 
-fn Reader.ora_zt(mut r: Reader) -> str {
-    let start = r.pos
-    while r.pos < r.d.len() && r.d[r.pos] != 0 { r.pos += 1 }
-    let value = ora_cp1252(r.d[start..r.pos])
-    if r.pos < r.d.len() { r.pos += 1 }
-    move value
+/// Reads a stream the way KiCad does: every step is checked, and what stops it says why and where in KiCad's words.
+/// `end` lies nearer while a record is read. After a failure the cursor stays where that left it.
+struct OraReader {
+    d: Vec<u8>
+    end: u64
+    pos: u64 = 0
+    depth: u64 = 0
+    /// Records without lengths, as before 2003.
+    legacy: bool = false
+    told: Vec<str> = []
 }
 
-fn Reader.ora_i16(mut r: Reader) -> i64 {
-    let v = r.word()
-    if v >= 32768 { v.to_i64() - 65536 } else { v.to_i64() }
+fn ora_reader(move d: Vec<u8>) -> OraReader { let end = d.len(); OraReader { d: move d, end } }
+
+fn ora_at(v: u64) -> str { "0x${hex(v, 1)}" }
+
+fn ora_bytes_text(d: [u8]) -> str { let out = ""; for b in d { out.push(hex(b.to_u64(), 2)) }; out }
+
+fn OraReader.left(r: OraReader) -> u64 { if r.pos >= r.end { 0 } else { r.end - r.pos } }
+
+fn OraReader.need(r: OraReader, n: u64) fails { Broken } {
+    if n > r.left() { fail broken("OrCAD stream: read of $n bytes past end at ${ora_at(r.pos)} (stream size ${ora_at(r.end)})") }
 }
 
-fn Reader.ora_peek_u8(r: Reader) -> i64 {
-    if r.pos >= r.d.len() { -1 } else { r.d[r.pos].to_i64() }
+fn OraReader.uint(mut r: OraReader, n: u64) -> u64 fails { Broken } {
+    r.need(n)?
+    let v = little(r.d, r.pos, n)
+    r.pos += n
+    v
 }
 
-fn Reader.ora_at_preamble(r: Reader) -> bool {
-    r.left() >= 4 && little(r.d, r.pos, 4) == 0x395ce4ff
+fn OraReader.byte(mut r: OraReader) -> u64 fails { Broken } { r.uint(1)? }
+fn OraReader.word(mut r: OraReader) -> u64 fails { Broken } { r.uint(2)? }
+
+fn OraReader.long(mut r: OraReader) -> i64 fails { Broken } {
+    let v = r.uint(4)?.to_i64()
+    if v >= 0x80000000 { v - 0x100000000 } else { v }
 }
 
-fn Reader.ora_skip_opt_preamble(mut r: Reader) {
-    if r.ora_at_preamble() {
-        r.skip(4)
-        let n = r.uint(4)
-        if n <= r.left() { r.skip(n) }
+fn OraReader.short(mut r: OraReader) -> i64 fails { Broken } {
+    let v = r.uint(2)?.to_i64()
+    if v >= 32768 { v - 65536 } else { v }
+}
+
+fn OraReader.skip(mut r: OraReader, n: u64) fails { Broken } {
+    if n > r.left() { fail broken("OrCAD stream: skip of $n bytes past end at ${ora_at(r.pos)} (stream size ${ora_at(r.end)})") }
+    r.pos += n
+}
+
+fn OraReader.seek(mut r: OraReader, at: u64) fails { Broken } {
+    if at > r.end { fail broken("OrCAD stream: seek past end to ${ora_at(at)} (stream size ${ora_at(r.end)})") }
+    r.pos = at
+}
+
+/// Has the stream end at `at` and gives where it did.
+fn OraReader.bound(mut r: OraReader, at: u64) -> u64 fails { Broken } {
+    if at > r.end || at < r.pos { fail broken("OrCAD stream: invalid record bound ${ora_at(at)} at ${ora_at(r.pos)}") }
+    let was = r.end
+    r.end = at
+    was
+}
+
+fn OraReader.deeper(mut r: OraReader, what: str) fails { Broken } {
+    if r.depth >= 64 { fail broken("OrCAD $what: nested deeper than 64 levels") }
+    r.depth += 1
+}
+
+fn OraReader.ora_lzt(mut r: OraReader) -> str fails { Broken } {
+    let at = r.pos
+    let n = r.word()?
+    if n + 1 > r.left() { fail broken("OrCAD stream: string of length $n at ${ora_at(at)} exceeds stream") }
+    let value = ora_cp1252(r.d[r.pos..r.pos + n])
+    r.pos += n
+    if r.d[r.pos] != 0 { fail broken("OrCAD stream: string at ${ora_at(at)} missing NUL terminator") }
+    r.pos += 1
+    value
+}
+
+fn OraReader.ora_zt(mut r: OraReader) -> str fails { Broken } {
+    if r.pos >= r.end { fail broken("OrCAD stream: read past end at ${ora_at(r.pos)}") }
+    let to = r.pos
+    while to < r.end && r.d[to] != 0 { to += 1 }
+    if to == r.end { fail broken("OrCAD stream: unterminated string at ${ora_at(r.pos)}") }
+    let value = ora_cp1252(r.d[r.pos..to])
+    r.pos = to + 1
+    value
+}
+
+fn OraReader.ora_peek_u8(r: OraReader) -> i64 { if r.pos >= r.end { -1 } else { r.d[r.pos].to_i64() } }
+
+fn OraReader.expect(mut r: OraReader, want: [u8], what: str) fails { Broken } {
+    let at = r.pos
+    r.need(want.len())?
+    r.pos += want.len()
+    for i in 0..want.len() {
+        if r.d[at + i] != want[i] { fail broken("OrCAD stream: expected ${ora_bytes_text(want)} got ${ora_bytes_text(r.d[at..r.pos])} at ${ora_at(at)} ($what)") }
     }
 }
 
-fn Reader.ora_prefixes(mut r: Reader, expect: i64, limit: u64, force_long: i64 = -1) -> OraPrefixes fails { Broken } {
+fn OraReader.ora_skip_opt_preamble(mut r: OraReader) fails { Broken } {
+    if r.left() < 4 || little(r.d, r.pos, 4) != 0x395ce4ff { return }
+    r.skip(4)?
+    let n = r.uint(4)?
+    r.skip(n)?
+}
+
+/// A place in the table of texts.
+fn OraReader.text_no(mut r: OraReader) -> u64 fails { Broken } { r.uint(if r.legacy { 2 } else { 4 })? }
+
+fn OraReader.count(mut r: OraReader) -> u64 fails { Broken } {
+    let n = r.word()?
+    if r.legacy && (n > 30000 || n > r.left()) { fail broken("OrCAD legacy repeat count $n exceeds the sane bound (${r.left()} bytes remain)") }
+    n
+}
+
+fn OraReader.ora_short_prefix(mut r: OraReader, expect: i64) -> OraPrefixes fails { Broken } {
+    let start = r.pos
+    let type_id = r.byte()?
+    if expect >= 0 && type_id.to_i64() != expect { fail broken("OrCAD structure: expected type $expect, got $type_id") }
+    let count = r.short()?
+    if count > 1000 { fail broken("OrCAD legacy prefix: absurd property count $count") }
+    let props: Vec<(u64, u64)> = []
+    if count > 0 { for _ in 0..count.to_u64() { let k = r.word()?; props.push((k, r.word()?)) } }
+    OraPrefixes { start, type_id, body_start: r.pos, end: 0, stops: [], props }
+}
+
+/// What stands before a record: of type `expect` unless that is negative, all of it before `limit`.
+fn OraReader.ora_prefixes(mut r: OraReader, expect: i64, limit: u64 = ORA_NOWHERE, force_long: i64 = -1) -> OraPrefixes fails { Broken } {
+    if r.legacy { return r.ora_short_prefix(expect)? }
     let start = r.pos
     let type_id = r.ora_peek_u8()
-    if type_id < 0 { fail broken("") }
-    if expect >= 0 && type_id != expect { fail broken("") }
+    if type_id < 0 { fail broken("OrCAD structure: missing structure type") }
+    if expect >= 0 && type_id != expect { fail broken("OrCAD structure: expected type $expect, got $type_id") }
     let lcount = if force_long >= 0 { force_long } else { ora_long_prefix_count(type_id.to_u64()) }
-    if lcount <= 0 { fail broken("") }
-    let bound = if limit > r.d.len() { r.d.len() } else { limit }
+    if lcount < 0 { fail broken("OrCAD structure: unregistered structure type $type_id") }
+    let bound = if limit == ORA_NOWHERE { r.end } else { limit }
+    if bound > r.end { fail broken("OrCAD structure: enclosing bound exceeds stream") }
     let body_lens: Vec<u64> = []
     for i in 0..lcount.to_u64() {
-        let pt = r.byte()
-        if pt.to_i64() != type_id { fail broken("") }
-        body_lens.push(r.uint(4))
-        if r.uint(4) != 0 { fail broken("") }
+        let pt = r.byte()?.to_i64()
+        if pt != type_id { fail broken("OrCAD structure: prefix type mismatch $pt != $type_id") }
+        body_lens.push(r.uint(4)?)
+        if r.uint(4)? != 0 { fail broken("OrCAD structure: long prefix pad not zero") }
     }
-    if r.byte().to_i64() != type_id { fail broken("") }
-    let prop_count = r.ora_i16()
+    if r.byte()?.to_i64() != type_id { fail broken("OrCAD structure: short prefix type mismatch") }
+    let prop_count = r.short()?
     let props: Vec<(u64, u64)> = []
     if prop_count > 0 {
         for i in 0..prop_count.to_u64() {
-            let k = r.uint(4)
-            let v = r.uint(4)
+            let k = r.uint(4)?
+            let v = r.uint(4)?
             props.push((k, v))
         }
     }
-    if r.uint(4) != 0x395ce4ff { fail broken("") }
-    let trail = r.uint(4)
-    r.skip(trail)
-    if r.bad { fail broken("") }
+    r.expect([0xff, 0xe4, 0x5c, 0x39], "structure preamble")?
+    let trail = r.uint(4)?
+    r.skip(trail)?
     let body_start = r.pos
     let stops: Vec<u64> = []
     for i in 0..body_lens.len() {
-        let header_end = start + 9 * i + 9
-        let stop = header_end + body_lens[i]
-        if stop < body_start || stop > bound { fail broken("") }
+        let stop = start + 9 * i + 9 + body_lens[i]
+        if stop < body_start || stop > bound { fail broken("OrCAD structure: stop ${ora_at(stop)} outside the enclosing bound") }
         stops.push(stop)
     }
     let end = stops[0]
@@ -436,45 +540,105 @@ fn ora_resolve_str(strings: [str], idx: u64) -> str {
     if idx < strings.len() { strings[idx].clone() } else { "" }
 }
 
-fn ora_props_dict(pfx: OraPrefixes, strings: [str]) -> Map<str, str> {
+fn OraReader.text(mut r: OraReader, strings: [str]) -> str fails { Broken } {
+    let k = r.text_no()?
+    if r.legacy && k == 0xffff { "" } else { ora_resolve_str(strings, k) }
+}
+
+fn OraReader.props_dict(r: OraReader, pfx: OraPrefixes, strings: [str]) -> Map<str, str> {
     let out: Map<str, str> = Map.new()
     for pair in pfx.props {
-        let name = ora_resolve_str(strings, pair.0)
-        if !name.is_empty() { out.insert(move name, ora_resolve_str(strings, pair.1)) }
+        let name = if r.legacy && pair.0 == 0xffff { "" } else { ora_resolve_str(strings, pair.0) }
+        let value = if r.legacy && pair.1 == 0xffff { "" } else { ora_resolve_str(strings, pair.1) }
+        if !name.is_empty() || r.legacy { out.insert(move name, move value) }
     }
     move out
 }
 
-fn Reader.ora_page_settings(mut r: Reader) -> OraPageSettings fails { Broken } {
-    if r.left() < 156 { fail broken("") }
-    let create_ts = r.uint(4)
-    let modify_ts = r.uint(4)
-    r.skip(16)
-    let width = r.uint(4)
-    let height = r.uint(4)
-    let pin_to_pin = r.uint(4)
-    r.skip(2)
-    let horiz_count = r.word()
-    let vert_count = r.word()
-    r.skip(2)
-    let horiz_width = r.uint(4)
-    let vert_width = r.uint(4)
-    r.skip(48)
-    let horiz_char = r.uint(4) != 0
-    r.skip(4)
-    let horiz_asc = r.uint(4) != 0
-    let vert_char = r.uint(4) != 0
-    r.skip(4)
-    let vert_asc = r.uint(4) != 0
-    let is_metric = r.uint(4) != 0
-    let border_displayed = r.uint(4) != 0
-    let border_printed = r.uint(4) != 0
-    let grid_ref_displayed = r.uint(4) != 0
-    let grid_ref_printed = r.uint(4) != 0
-    let titleblock_displayed = r.uint(4) != 0
-    let titleblock_printed = r.uint(4) != 0
-    let ansi_grid_refs = r.uint(4) != 0
-    if r.bad { fail broken("") }
+/// What a record holds that may stand among others.
+enum OraRecord {
+    Nothing, Wire(OraRawWire), Alias(OraAlias), Shown(OraDisplayProp), Part(OraPlacedInst), Graphic(OraGraphicInst),
+    Entry(OraBusEntry), Pin(OraPinInst), Symbol(OraSymDef), Block(OraDrawnInst),
+}
+
+/// The record at the cursor. One that cannot be read is told of and left out, for its frame says where the next starts.
+fn OraReader.ora_structure(mut r: OraReader, strings: [str]) -> OraRecord fails { Broken } {
+    let deep = r.depth
+    r.deeper("structure")?
+    let start = r.pos
+    let pfx = r.ora_prefixes(-1)?
+    let was = r.end
+    if !r.legacy { r.end = pfx.end }
+    let out = r.ora_record(pfx, strings) catch { e => {
+        if r.legacy { fail e }
+        r.told.push("OrCAD structure type ${pfx.type_id} at ${ora_at(start)}: ${e.what}; skipped")
+        r.pos = pfx.end
+        OraRecord.Nothing
+    } }
+    r.end = was
+    r.depth = deep
+    if r.pos < pfx.end { r.pos = pfx.end }
+    out
+}
+
+fn OraReader.ora_record(mut r: OraReader, pfx: OraPrefixes, strings: [str]) -> OraRecord fails { Broken } {
+    match pfx.type_id {
+        20 | 21 => .Wire(r.ora_raw_wire(pfx, strings)?),
+        49 => .Alias(r.ora_alias()?),
+        39 => .Shown(r.ora_display_prop(strings)?),
+        13 => .Part(r.ora_placed_inst(pfx, strings)?),
+        23 | 65 | 77 => {
+            let g = r.ora_graphic_inst(pfx, strings)?
+            if r.legacy {
+                if pfx.type_id == 77 { for _ in 0..3 { r.ora_lzt()? } } else { r.skip(if pfx.type_id == 23 { 9 } else { 12 })? }
+            }
+            .Graphic(g)
+        }
+        37 | 38 | 55 | 56 | 57 | 58 | 59 | 60 | 61 | 62 | 88 | 89 => .Graphic(r.ora_graphic_inst(pfx, strings)?),
+        29 => {
+            let color = r.uint(4)?.to_i64()
+            let x1 = r.long()?; let y1 = r.long()?; let x2 = r.long()?; let y2 = r.long()?
+            r.skip(8)?
+            .Entry(OraBusEntry { color, x1, y1, x2, y2 })
+        }
+        16 | 17 => .Pin(r.ora_pin_inst(strings)?),
+        2 => .Symbol(r.ora_sym_def(pfx, strings, false)?),
+        12 => .Block(r.ora_drawn_inst(pfx, strings)?),
+        _ => {
+            if r.legacy { fail broken("OrCAD legacy structure: unhandled type ${pfx.type_id}") }
+            .Nothing
+        }
+    }
+}
+
+fn OraReader.ora_page_settings(mut r: OraReader) -> OraPageSettings fails { Broken } {
+    let create_ts = r.uint(4)?
+    let modify_ts = r.uint(4)?
+    r.skip(16)?
+    let width = r.uint(4)?
+    let height = r.uint(4)?
+    let pin_to_pin = r.uint(4)?
+    r.skip(2)?
+    let horiz_count = r.word()?
+    let vert_count = r.word()?
+    r.skip(2)?
+    let horiz_width = r.uint(4)?
+    let vert_width = r.uint(4)?
+    r.skip(48)?
+    let horiz_char = r.uint(4)? != 0
+    r.skip(4)?
+    let horiz_asc = r.uint(4)? != 0
+    let vert_char = r.uint(4)? != 0
+    r.skip(4)?
+    let vert_asc = r.uint(4)? != 0
+    let is_metric = r.uint(4)? != 0
+    let border_displayed = r.uint(4)? != 0
+    let border_printed = r.uint(4)? != 0
+    let grid_ref_displayed = r.uint(4)? != 0
+    let grid_ref_printed = r.uint(4)? != 0
+    let titleblock_displayed = r.uint(4)? != 0
+    let titleblock_printed = r.uint(4)? != 0
+    let ansi_grid_refs = r.uint(4)? != 0
     OraPageSettings {
         create_ts, modify_ts, width, height, pin_to_pin,
         horiz_count, vert_count, horiz_width, vert_width,
@@ -486,72 +650,55 @@ fn Reader.ora_page_settings(mut r: Reader) -> OraPageSettings fails { Broken } {
 }
 
 fn ora_parse_library(move data: Vec<u8>) -> OraLib fails { Broken } {
-    let r = Reader { d: move data }
-    let intro = r.ora_zt()
-    if r.d.len() < 50 { fail broken("") }
-    r.pos = 32
-    let ver_major = r.word()
-    let ver_minor = r.word()
-    let create_ts = r.uint(4)
-    let modify_ts = r.uint(4)
-    r.skip(4)
-    let font_count = r.word()
+    let r = ora_reader(move data)
+    let intro = r.ora_zt()?
+    r.seek(32)?
+    let ver_major = r.word()?
+    let ver_minor = r.word()?
+    let create_ts = r.uint(4)?
+    let modify_ts = r.uint(4)?
+    r.skip(4)?
+    let font_count = r.word()?
     let fonts: Vec<OraFont> = []
     if font_count > 1 {
         for i in 0..(font_count - 1) {
-            let height = r.long()
-            let width = r.long()
-            let escapement = r.long()
-            let orientation = r.long()
-            let bold = r.long() >= 600
-            let italic = r.byte() != 0
-            r.skip(6)
-            let pitch_and_family = r.byte()
-            if r.left() < 32 { fail broken("") }
+            let height = r.long()?
+            let width = r.long()?
+            let escapement = r.long()?
+            let orientation = r.long()?
+            let bold = r.long()? >= 600
+            let italic = r.byte()? != 0
+            r.skip(6)?
+            let pitch_and_family = r.byte()?
+            r.need(32)?
             let flen: u64 = 0
             while flen < 32 && r.d[r.pos + flen] != 0 { flen += 1 }
             let face = ora_cp1252(r.d[r.pos..r.pos + flen])
-            r.skip(32)
+            r.skip(32)?
             fonts.push(OraFont { height, width, escapement, orientation, bold, italic, pitch_and_family, face })
         }
     }
-    let tcount = if ver_major >= 2 { r.word() } else { 17u64 }
+    let tcount = if ver_major >= 2 { r.word()? } else { 17u64 }
     let template_fonts: Vec<u64> = []
     let pin_name_font: i64 = -1
     let pin_number_font: i64 = -1
     for i in 0..tcount {
-        let fidx = r.word()
+        let fidx = r.word()?
         template_fonts.push(fidx)
         if i == 10 && fidx > 0 { pin_name_font = i.to_i64() }
         if i == 11 && fidx > 0 { pin_number_font = i.to_i64() }
     }
-    r.skip(8)
+    r.skip(8)?
     let part_fields: Vec<str> = []
     for i in 0..8 { part_fields.push(r.ora_lzt()?) }
     let settings = r.ora_page_settings()?
-    let scount = if ver_major < 3 { r.word() } else { r.uint(4) }
-    if scount > 2000000 || scount * 3 > r.left() + 16 { fail broken("") }
+    let scount = if ver_major < 3 { r.word()? } else { r.uint(4)? }
+    if scount > 2000000 || scount * 3 > r.left() + 16 { fail broken("OrCAD library: string table count $scount does not fit the stream") }
     let strings: Vec<str> = []
     for i in 0..scount { strings.push(r.ora_lzt()?) }
     let part_aliases: Vec<(str, str)> = []
     let schematic_name = ""
-    if r.left() >= 2 {
-        let acount = r.word()
-        if acount * 2 <= r.left() + 4 {
-            let ok = true
-            for i in 0..acount {
-                let a = r.ora_lzt() catch { _ => { ok = false; "" } }
-                if !ok { break }
-                let b = r.ora_lzt() catch { _ => { ok = false; "" } }
-                if !ok { break }
-                part_aliases.push((move a, move b))
-            }
-            if ok && intro.starts_with("OrCAD Windows Design") && r.left() >= 10 {
-                r.skip(8)
-                schematic_name = r.ora_lzt() catch { _ => "" }
-            }
-        }
-    }
+    r.ora_library_tail(intro, mut part_aliases, mut schematic_name) catch { _ => {} }
     OraLib {
         intro, ver_major, ver_minor, create_ts, modify_ts,
         fonts, template_fonts, pin_name_font, pin_number_font,
@@ -560,214 +707,240 @@ fn ora_parse_library(move data: Vec<u8>) -> OraLib fails { Broken } {
     }
 }
 
-fn Reader.ora_prim_fields(mut r: Reader, t: u64) -> (bool, OraPrim) fails { Broken } {
+/// The other names of parts and the name of the root folder. Not every library has them.
+fn OraReader.ora_library_tail(mut r: OraReader, intro: str, mut aliases: Vec<(str, str)>, mut schematic_name: str) fails { Broken } {
+    let n = r.word()?
+    if n * 2 <= r.left() + 4 { for _ in 0..n { let a = r.ora_lzt()?; aliases.push((move a, r.ora_lzt()?)) } }
+    if intro.starts_with("OrCAD Windows Design") {
+        r.skip(8)?
+        schematic_name = r.ora_lzt()?
+    }
+}
+
+fn OraReader.ora_prim_fields(mut r: OraReader, t: u64) -> (bool, OraPrim) fails { Broken } {
     if t == 40 || t == 43 {
-        let x1 = r.long(); let y1 = r.long(); let x2 = r.long(); let y2 = r.long()
-        let ls = r.uint(4); let lw = r.uint(4); let fs = r.uint(4); let hs = r.uint(4)
+        let x1 = r.long()?; let y1 = r.long()?; let x2 = r.long()?; let y2 = r.long()?
+        let ls = r.uint(4)?; let lw = r.uint(4)?; let fs = r.uint(4)?; let hs = r.uint(4)?
         return (true, OraPrim { kind: if t == 40 { 1 } else { 4 }, x1, y1, x2, y2, line_style: ls, line_width: lw, fill_style: fs, hatch_style: hs })
     }
     if t == 41 {
-        let x1 = r.long(); let y1 = r.long(); let x2 = r.long(); let y2 = r.long()
-        let ls = r.uint(4); let lw = r.uint(4)
+        let x1 = r.long()?; let y1 = r.long()?; let x2 = r.long()?; let y2 = r.long()?
+        let ls = r.uint(4)?; let lw = r.uint(4)?
         return (true, OraPrim { kind: 2, x1, y1, x2, y2, line_style: ls, line_width: lw })
     }
     if t == 42 {
-        let x1 = r.long(); let y1 = r.long(); let x2 = r.long(); let y2 = r.long()
-        let sx = r.long(); let sy = r.long(); let ex = r.long(); let ey = r.long()
-        let ls = r.uint(4); let lw = r.uint(4)
+        let x1 = r.long()?; let y1 = r.long()?; let x2 = r.long()?; let y2 = r.long()?
+        let sx = r.long()?; let sy = r.long()?; let ex = r.long()?; let ey = r.long()?
+        let ls = r.uint(4)?; let lw = r.uint(4)?
         return (true, OraPrim { kind: 3, x1, y1, x2, y2, sx, sy, ex, ey, line_style: ls, line_width: lw })
     }
     if t == 44 || t == 45 || t == 87 {
-        let ls = r.uint(4); let lw = r.uint(4)
-        let fs = if t == 44 { r.uint(4) } else { 1u64 }
-        let hs = if t == 44 { r.uint(4) } else { 0u64 }
-        let pc = r.word()
+        let ls = r.uint(4)?; let lw = r.uint(4)?
+        let fs = if t == 44 { r.uint(4)? } else { 1u64 }
+        let hs = if t == 44 { r.uint(4)? } else { 0u64 }
+        let pc = r.word()?
         let pts: Vec<kicad_plot.P> = []
         for i in 0..pc {
-            let py = r.ora_i16()
-            let px = r.ora_i16()
+            let py = r.short()?
+            let px = r.short()?
             pts.push(pt(px, py))
         }
         let kind: u64 = if t == 44 { 5 } else if t == 87 { 7 } else { 6 }
         return (true, OraPrim { kind, line_style: ls, line_width: lw, fill_style: fs, hatch_style: hs, points: move pts })
     }
     if t == 46 {
-        let x1 = r.long(); let y1 = r.long(); let x2 = r.long(); let y2 = r.long()
-        let tbx = r.long(); let tby = r.long()
-        let font_idx = r.word()
-        r.skip(2)
+        let x1 = r.long()?; let y1 = r.long()?; let x2 = r.long()?; let y2 = r.long()?
+        let tbx = r.long()?; let tby = r.long()?
+        let font_idx = r.word()?
+        r.skip(2)?
         let text = r.ora_lzt()?
         return (true, OraPrim { kind: 8, x1, y1, x2, y2, text_bx: tbx, text_by: tby, font_idx, text })
     }
     if t == 47 {
-        let x1 = r.long(); let y1 = r.long(); let x2 = r.long(); let y2 = r.long()
-        r.skip(16)
-        let dlen = r.uint(4)
-        r.skip(dlen)
-        return (true, OraPrim { kind: 9, x1, y1, x2, y2, has_image: true })
+        let x1 = r.long()?; let y1 = r.long()?; let x2 = r.long()?; let y2 = r.long()?
+        r.skip(16)?
+        let dlen = r.uint(4)?
+        r.need(dlen)?
+        let from = r.pos
+        r.pos += dlen
+        return (true, OraPrim { kind: 9, x1, y1, x2, y2, image: r.d[from..r.pos].to_vec() })
     }
     (false, OraPrim { kind: 0 })
 }
 
-fn Reader.ora_prim_body(mut r: Reader, t1: u64, limit: u64) -> (bool, OraPrim) fails { Broken } {
+fn OraReader.ora_prim_body(mut r: OraReader, t1: u64) -> (bool, OraPrim) fails { Broken } {
     let start = r.pos
-    let size = r.uint(4)
-    let avail = if limit > start { limit - start } else { 0 }
-    if size > avail { fail broken("") }
+    let size = r.uint(4)?
+    let avail = r.end - start
+    if size > avail { fail broken("primitive type $t1 at ${ora_at(start)} exceeds its enclosing structure") }
     let rec_size = size
     if t1 != 90 && avail - size >= 8 { rec_size += 8 }
-    let pad = r.uint(4)
-    if pad != 0 { fail broken("") }
+    let was = r.bound(start + rec_size)?
+    r.expect([0, 0, 0, 0], "primitive pad")?
     let has = false
     let prim = OraPrim { kind: 0 }
     if t1 == 90 {
-        let x1 = r.long(); let y1 = r.long(); let x2 = r.long(); let y2 = r.long()
-        r.skip(16)
+        let x1 = r.long()?; let y1 = r.long()?; let x2 = r.long()?; let y2 = r.long()?
+        r.skip(16)?
         let to = start + size
-        if to < r.pos { fail broken("") }
-        r.pos = to
+        if to < r.pos { fail broken("OLE primitive at ${ora_at(start)} is shorter than its header") }
         has = true
-        prim = OraPrim { kind: 9, x1, y1, x2, y2, has_image: true }
+        prim = OraPrim { kind: 9, x1, y1, x2, y2, image: r.d[r.pos..to].to_vec() }
+        r.pos = to
     } else {
         let (ok, p) = r.ora_prim_fields(t1)?
         has = ok
         prim = move p
     }
     if t1 == 46 {
-        r.pos = start + rec_size
+        r.seek(start + rec_size)?
     } else {
         let phys = r.pos - start
-        let valid = if t1 == 90 { size == phys } else { size == phys || size + 8 == phys }
-        if !valid { fail broken("") }
+        if size != phys && (t1 == 90 || size + 8 != phys) { fail broken("primitive type $t1 stores $size bytes but consumes $phys") }
     }
-    r.ora_skip_opt_preamble()
+    r.end = was
+    r.ora_skip_opt_preamble()?
     (has, move prim)
 }
 
-fn Reader.ora_sym_vector(mut r: Reader, limit: u64) -> OraPrim fails { Broken } {
-    let pfx = r.ora_prefixes(48, limit, 1)?
-    let x1 = r.ora_i16()
-    let y1 = r.ora_i16()
-    let count = r.word()
+fn OraReader.ora_sym_vector(mut r: OraReader) -> OraPrim fails { Broken } {
+    r.deeper("symbol vector")?
+    let pfx = r.ora_prefixes(48, ORA_NOWHERE, 1)?
+    let was = r.bound(pfx.end)?
+    let x1 = r.short()?
+    let y1 = r.short()?
+    let count = r.word()?
     let children: Vec<OraPrim> = []
     for i in 0..count {
-        let t = r.byte()
-        if r.byte() != 0 || !ora_is_prim_type(t) { fail broken("") }
+        let t = r.byte()?
+        r.expect([0], "symbol vector prim pad")?
+        if !ora_is_prim_type(t) { fail broken("symbol vector prim prefix mismatch") }
         if t == 48 {
-            children.push(r.ora_sym_vector(pfx.end)?)
+            children.push(r.ora_sym_vector()?)
         } else {
-            let t2 = r.byte()
-            if t != t2 { fail broken("") }
-            let (ok, ch) = r.ora_prim_body(t, pfx.end)?
+            if r.byte()? != t { fail broken("symbol vector prim prefix mismatch") }
+            let (ok, ch) = r.ora_prim_body(t)?
             if ok { children.push(move ch) }
         }
     }
-    let _vname = r.ora_lzt()?
+    r.ora_lzt()?
     if pfx.end > r.pos { r.pos = pfx.end }
+    r.end = was
+    r.depth -= 1
     OraPrim { kind: 0, x1, y1, children }
 }
 
-fn Reader.ora_primitive(mut r: Reader, limit: u64) -> (bool, OraPrim) fails { Broken } {
-    let t1 = r.byte()
-    if !ora_is_prim_type(t1) { fail broken("") }
-    if t1 == 48 { return (true, r.ora_sym_vector(limit)?) }
-    let t2 = r.byte()
-    if t1 != t2 { fail broken("") }
-    r.ora_prim_body(t1, limit)?
-}
-
-fn Reader.ora_display_prop(mut r: Reader, strings: [str], limit: u64) -> OraDisplayProp fails { Broken } {
-    let pfx = r.ora_prefixes(39, limit)?
-    let name_idx = r.uint(4)
-    let name = ora_resolve_str(strings, name_idx)
-    let x = r.ora_i16()
-    let y = r.ora_i16()
-    let rot_font = r.word()
-    let font_idx = rot_font & 0x3FFF
-    let rotation = (rot_font >> 14) & 0x3
-    let color = r.byte()
-    let disp_mode = r.word()
-    if r.byte() != 0 { fail broken("") }
-    if pfx.end > r.pos { r.pos = pfx.end }
-    OraDisplayProp { name_idx, name, x, y, font_idx, rotation, color, disp_mode }
-}
-
-fn Reader.ora_display_prop_list(mut r: Reader, strings: [str], limit: u64) -> Vec<OraDisplayProp> fails { Broken } {
-    let count = r.word()
-    let out: Vec<OraDisplayProp> = []
-    for i in 0..count {
-        if r.ora_peek_u8() == 39 {
-            out.push(r.ora_display_prop(strings, limit)?)
-        } else {
-            let pfx = r.ora_prefixes(-1, limit)?
-            r.pos = pfx.end
-        }
+/// Before 2003 a drawing is one byte of type and its fields, and a group has its own in place.
+fn OraReader.ora_short_primitive(mut r: OraReader, t: u64) -> OraPrim fails { Broken } {
+    if t != 48 {
+        let (ok, p) = r.ora_prim_fields(t)?
+        if !ok { fail broken("OrCAD legacy primitive: unhandled type $t at ${ora_at(r.pos)}") }
+        return p
     }
+    r.deeper("legacy symbol vector")?
+    r.expect([48], "legacy symbol vector pair")?
+    let props = r.short()?
+    r.skip(if props > 0 { props.to_u64() * 4 } else { 0 })?
+    let x1 = r.short()?
+    let y1 = r.short()?
+    let count = r.count()?
+    let children: Vec<OraPrim> = []
+    for _ in 0..count {
+        let kind = r.byte()?
+        r.expect([0], "legacy vector prim pad")?
+        children.push(r.ora_short_primitive(kind)?)
+    }
+    r.ora_lzt()?
+    r.depth -= 1
+    OraPrim { kind: 0, x1, y1, children }
+}
+
+fn OraReader.ora_primitive(mut r: OraReader) -> (bool, OraPrim) fails { Broken } {
+    let t1 = r.byte()?
+    if r.legacy { return (true, r.ora_short_primitive(t1)?) }
+    if !ora_is_prim_type(t1) { fail broken("bad primitive type $t1 at ${ora_at(r.pos - 1)}") }
+    if t1 == 48 { return (true, r.ora_sym_vector()?) }
+    let t2 = r.byte()?
+    if t1 != t2 { fail broken("bad primitive prefix $t1/$t2 at ${ora_at(r.pos - 2)}") }
+    r.ora_prim_body(t1)?
+}
+
+fn OraReader.ora_display_prop(mut r: OraReader, strings: [str]) -> OraDisplayProp fails { Broken } {
+    let name_idx = r.text_no()?
+    let name = if r.legacy && name_idx == 0xffff { "" } else { ora_resolve_str(strings, name_idx) }
+    let x = r.short()?
+    let y = r.short()?
+    let rot_font = r.word()?
+    let color = r.byte()?
+    let disp_mode = r.word()?
+    r.expect([0], "display prop tail")?
+    OraDisplayProp { name_idx, name, x, y, font_idx: rot_font & 0x3FFF, rotation: (rot_font >> 14) & 0x3, color, disp_mode }
+}
+
+fn OraReader.ora_display_prop_list(mut r: OraReader, strings: [str]) -> Vec<OraDisplayProp> fails { Broken } {
+    let count = r.count()?
+    let out: Vec<OraDisplayProp> = []
+    for i in 0..count { if r.ora_structure(strings)? is .Shown(p) { out.push(p) } }
     move out
 }
 
-fn Reader.ora_sym_pin(mut r: Reader, strings: [str], limit: u64) -> (bool, OraSymPin) fails { Broken } {
+fn OraReader.ora_sym_pin(mut r: OraReader, strings: [str]) -> (bool, OraSymPin) fails { Broken } {
     let empty = OraSymPin { position: 0, name: "", start_x: 0, start_y: 0, hotpt_x: 0, hotpt_y: 0, shape_bits: 0, port_type: 4, display_props: [] }
     if r.ora_peek_u8() == 0 {
-        r.skip(1)
+        r.skip(1)?
         return (false, move empty)
     }
-    let pfx = r.ora_prefixes(-1, limit)?
-    if pfx.type_id != 26 && pfx.type_id != 27 { fail broken("") }
+    let pfx = r.ora_prefixes(-1)?
+    if pfx.type_id != 26 && pfx.type_id != 27 { fail broken("expected symbol pin, got type ${pfx.type_id}") }
     let name = r.ora_lzt()?
-    let start_x = r.long()
-    let start_y = r.long()
-    let hotpt_x = r.long()
-    let hotpt_y = r.long()
-    let shape_bits = r.word()
-    r.skip(2)
-    let pt_raw = r.uint(4)
+    let start_x = r.long()?
+    let start_y = r.long()?
+    let hotpt_x = r.long()?
+    let hotpt_y = r.long()?
+    let shape_bits = r.word()?
+    r.skip(2)?
+    let pt_raw = r.uint(4)?
     let port_type = if pt_raw <= 7 { pt_raw } else { 4u64 }
     let display_props: Vec<OraDisplayProp> = []
-    if pfx.end >= r.pos + 6 && r.ora_peek_u8() == pfx.type_id.to_i64() {
-        r.skip(4)
-        display_props = r.ora_display_prop_list(strings, pfx.end)?
+    if r.legacy || (pfx.end >= r.pos + 6 && r.ora_peek_u8() == pfx.type_id.to_i64()) {
+        r.expect([pfx.type_id.to_u8()], "symbol pin type echo")?
+        r.skip(3)?
+        display_props = r.ora_display_prop_list(strings)?
     }
-    if pfx.end > r.pos { r.pos = pfx.end }
+    if pfx.end >= r.pos { r.seek(pfx.end)? }
     (true, OraSymPin { position: 0, name, start_x, start_y, hotpt_x, hotpt_y, shape_bits, port_type, display_props })
 }
 
-fn Reader.ora_sym_def(mut r: Reader, pfx: OraPrefixes, strings: [str], with_pins: bool) -> OraSymDef fails { Broken } {
+fn OraReader.ora_sym_def(mut r: OraReader, pfx: OraPrefixes, strings: [str], with_pins: bool) -> OraSymDef fails { Broken } {
     let stops = pfx.stops.clone()
-    // Sort stops ascending
-    for i in 1..stops.len() {
-        let j = i
-        while j > 0 && stops[j - 1] > stops[j] {
-            let tmp = stops[j - 1]; stops[j - 1] = stops[j]; stops[j] = tmp
-            j -= 1
-        }
-    }
+    stops.sort()
     let name = r.ora_lzt()?
     let source_lib = r.ora_lzt()?
-    let props = ora_props_dict(pfx, strings)
-    let color = r.uint(4).to_i64()
-    let pcount = r.word()
+    let props = r.props_dict(pfx, strings)
+    let color = r.uint(4)?.to_i64()
+    let pcount = r.count()?
     let primitives: Vec<OraPrim> = []
     for i in 0..pcount {
-        let (ok, p) = r.ora_primitive(pfx.end)?
+        let (ok, p) = r.ora_primitive()?
         if ok { primitives.push(move p) }
         if i + 1 < pcount && r.left() >= 8 {
             let z = true
             for k in 0..8u64 { if r.d[r.pos + k] != 0 { z = false; break } }
-            if z { r.skip(8) }
+            if z { r.skip(8)? }
         }
     }
     // Find first stop > r.pos
     let bbox = OraBBox {}
+    if r.legacy { bbox = OraBBox { x1: r.short()?, y1: r.short()?, x2: r.short()?, y2: r.short()?, valid: true } }
     for st in stops {
         if st > r.pos {
             let gap = st - r.pos
             if gap >= 8 {
                 r.pos = st - 8
-                let x1 = r.ora_i16()
-                let y1 = r.ora_i16()
-                let x2 = r.ora_i16()
-                let y2 = r.ora_i16()
+                let x1 = r.short()?
+                let y1 = r.short()?
+                let x2 = r.short()?
+                let y2 = r.short()?
                 if x1 <= x2 && y1 <= y2 && x2 - x1 <= 4000 && y2 - y1 <= 4000 {
                     bbox = OraBBox { x1, y1, x2, y2, valid: true }
                 }
@@ -780,30 +953,25 @@ fn Reader.ora_sym_def(mut r: Reader, pfx: OraPrefixes, strings: [str], with_pins
     let pins: Vec<OraSymPin> = []
     let general_flags: i64 = -1
     if with_pins {
-        let pin_count = r.word()
+        let pin_count = r.count()?
         for i in 0..pin_count {
-            let (ok, pin) = r.ora_sym_pin(strings, pfx.end)?
+            let (ok, pin) = r.ora_sym_pin(strings)?
             if ok {
                 pin.position = i
                 pins.push(move pin)
             }
         }
-        let prop_count = r.word()
-        for i in 0..prop_count {
-            let pp = r.ora_prefixes(-1, pfx.end)?
-            r.pos = pp.end
-        }
+        let prop_count = r.count()?
+        for i in 0..prop_count { let _ = r.ora_structure(strings)? }
         if pfx.type_id == 24 && pfx.stops.len() >= 2 {
             let save = r.pos
             let tail_start = pfx.stops[1]
             if r.pos == tail_start && tail_start < pfx.end {
-                let ok_tail = true
-                let impl_path = r.ora_lzt() catch { _ => { ok_tail = false; "" } }
-                let impl_name = if ok_tail { r.ora_lzt() catch { _ => { ok_tail = false; "" } } } else { "" }
-                let _ref_pfx = if ok_tail { r.ora_lzt() catch { _ => { ok_tail = false; "" } } } else { "" }
-                let _part_val = if ok_tail { r.ora_lzt() catch { _ => { ok_tail = false; "" } } } else { "" }
-                let flags = if ok_tail && r.left() >= 2 { r.word() } else { ok_tail = false; 0u64 }
-                if ok_tail && r.pos == pfx.end {
+                let impl_path = r.ora_lzt()?
+                let impl_name = r.ora_lzt()?
+                for _ in 0..2 { r.ora_lzt()? }
+                let flags = r.word()?
+                if r.pos == pfx.end {
                     if !impl_path.is_empty() { props.insert("Implementation Path", move impl_path) }
                     if !impl_name.is_empty() { props.insert("Implementation", move impl_name) }
                     general_flags = flags.to_i64()
@@ -816,38 +984,38 @@ fn Reader.ora_sym_def(mut r: Reader, pfx: OraPrefixes, strings: [str], with_pins
     OraSymDef { type_id: pfx.type_id, name, source_lib, color, primitives, bbox, pins, props, general_flags }
 }
 
-fn Reader.ora_device(mut r: Reader, limit: u64) -> OraDevice fails { Broken } {
-    let pfx = r.ora_prefixes(32, limit)?
+fn OraReader.ora_device(mut r: OraReader) -> OraDevice fails { Broken } {
+    let pfx = r.ora_prefixes(32)?
     let unit_ref = r.ora_lzt()?
     let ref_des = r.ora_lzt()?
-    let pcount = r.word()
+    let pcount = r.count()?
     let pin_numbers: Vec<str> = []
     let pin_ignore: Vec<bool> = []
     for i in 0..pcount {
         if r.left() >= 2 && r.d[r.pos] == 0xFF && r.d[r.pos + 1] == 0xFF {
-            r.skip(2)
+            r.skip(2)?
             pin_numbers.push("")
             pin_ignore.push(true)
             continue
         }
         pin_numbers.push(r.ora_lzt()?)
-        let cfg = r.byte()
+        let cfg = r.byte()?
         pin_ignore.push((cfg & 0x80) != 0)
     }
     if pfx.end > r.pos { r.pos = pfx.end }
     OraDevice { unit_ref, ref_des, pin_numbers, pin_ignore }
 }
 
-fn Reader.ora_package(mut r: Reader, pfx: OraPrefixes, strings: [str]) -> OraPackage fails { Broken } {
+fn OraReader.ora_package(mut r: OraReader, pfx: OraPrefixes, strings: [str]) -> OraPackage fails { Broken } {
     let name = r.ora_lzt()?
     let source_lib = r.ora_lzt()?
     let ref_des = r.ora_lzt()?
     let _unk = r.ora_lzt()?
     let pcb_footprint = r.ora_lzt()?
-    let dcount = r.word()
+    let dcount = r.count()?
     let devices: Vec<OraDevice> = []
-    for i in 0..dcount { devices.push(r.ora_device(pfx.end)?) }
-    let props = ora_props_dict(pfx, strings)
+    for i in 0..dcount { devices.push(r.ora_device()?) }
+    let props = r.props_dict(pfx, strings)
     if pfx.end > r.pos { r.pos = pfx.end }
     OraPackage { name, source_lib, ref_des, pcb_footprint, devices, props }
 }
@@ -885,68 +1053,101 @@ fn ora_cache_accepts(section: u64, type_id: u64) -> bool {
     type_id == 31
 }
 
-fn ora_parse_cache(move data: Vec<u8>, strings: [str], mut syms: Map<str, OraSymDef>, mut pkgs: Map<str, OraPackage>) {
-    let r = Reader { d: move data }
-    if r.left() < 2 || r.word() != 0 { return }
+/// The drawings and packages the design keeps. An entry that cannot be read is told of and left out; where the entries
+/// themselves cannot be told apart any more reading ends, and what was read until then stays.
+fn ora_parse_cache(move data: Vec<u8>, strings: [str], mut syms: Map<str, OraSymDef>, mut pkgs: Map<str, OraPackage>, mut warnings: Vec<str>) {
+    let r = ora_reader(move data)
+    r.ora_cache(strings, mut syms, mut pkgs) catch { e => {
+        r.told.push("OrCAD Cache: stopped at ${ora_at(r.pos)} (${e.what}); symbols after this point fall back to synthesized placeholders")
+    } }
+    for t in r.told { warnings.push(t.clone()) }
+}
+
+fn OraReader.ora_cache(mut r: OraReader, strings: [str], mut syms: Map<str, OraSymDef>, mut pkgs: Map<str, OraPackage>) fails { Broken } {
+    if r.word()? != 0 { fail broken("OrCAD Cache: invalid marker") }
     for section in 0..4u64 {
-        if r.left() < 2 { return }
-        let gcount = r.word()
+        let gcount = r.count()?
         for g in 0..gcount {
-            let _gname = r.ora_lzt() catch { _ => return }
-            let vcount = r.word()
+            r.ora_lzt()?
+            let vcount = r.count()?
             for v in 0..vcount {
-                let _slib = r.ora_lzt() catch { _ => return }
-                r.skip(8)
-                let type_id = r.byte()
-                if r.byte() != 0 || !ora_cache_accepts(section, type_id) { return }
-                let pfx = r.ora_prefixes(type_id.to_i64(), r.d.len()) catch { _ => return }
-                let next_pos = pfx.end
-                if ora_is_symbol_type(type_id) {
-                    let s = r.ora_sym_def(pfx, strings, true) catch { _ => { r.pos = next_pos; continue } }
-                    ora_add_sym_or_variant(mut syms, move s)
-                } else if type_id == 31 {
-                    let p = r.ora_package(pfx, strings) catch { _ => { r.pos = next_pos; continue } }
-                    ora_add_pkg_or_variant(mut pkgs, move p)
-                }
-                r.pos = next_pos
+                r.ora_lzt()?
+                for _ in 0..2 { r.uint(4)? }
+                let type_id = r.byte()?
+                r.expect([0], "Cache entry pad")?
+                if !ora_cache_accepts(section, type_id) { fail broken("OrCAD Cache: section $section cannot hold structure type $type_id") }
+                let pfx = r.ora_prefixes(type_id.to_i64())?
+                let was = r.end
+                let deep = r.depth
+                r.end = pfx.end
+                r.ora_cache_entry(pfx, strings, mut syms, mut pkgs) catch { e => {
+                    r.told.push("cache struct type $type_id at ${ora_at(pfx.start)}: ${e.what}")
+                } }
+                r.end = was
+                r.depth = deep
+                r.pos = pfx.end
             }
         }
     }
+    if r.left() > 0 { fail broken("OrCAD Cache: ${r.left()} trailing bytes") }
 }
 
+fn OraReader.ora_cache_entry(mut r: OraReader, pfx: OraPrefixes, strings: [str], mut syms: Map<str, OraSymDef>, mut pkgs: Map<str, OraPackage>) fails { Broken } {
+    if ora_is_symbol_type(pfx.type_id) { ora_add_sym_or_variant(mut syms, r.ora_sym_def(pfx, strings, true)?) }
+    else if pfx.type_id == 31 { ora_add_pkg_or_variant(mut pkgs, r.ora_package(pfx, strings)?) }
+}
+
+/// What ends a part without lengths; gives the letters its references start with.
+fn OraReader.ora_short_part_tail(mut r: OraReader, mut s: OraSymDef) -> str fails { Broken } {
+    let way = r.ora_lzt()?
+    if !way.is_empty() { s.props.insert("Implementation Path", move way) }
+    r.ora_lzt()?
+    let start = r.ora_lzt()?
+    r.ora_lzt()?
+    s.general_flags = r.word()?.to_i64()
+    start
+}
+
+/// A part changed in the design itself. Some of these have records without lengths in a newer design as well.
 fn ora_parse_package_stream(move data: Vec<u8>, strings: [str], mut syms: Map<str, OraSymDef>, mut pkgs: Map<str, OraPackage>) fails { Broken } {
-    if data.len() < 11 { fail broken("") }
-    if little(data, 7, 4) != 0 || little(data, 3, 4) > data.len() - 11 { fail broken("") }
-    let r = Reader { d: move data }
-    let cell_count = r.word()
-    if cell_count > 1000 { fail broken("") }
+    let legacy = data.len() < 11 || little(data, 7, 4) != 0 || little(data, 3, 4) > data.len() - 11
+    let r = ora_reader(move data)
+    r.legacy = legacy
+    let start_of_names = ""
+    let cell_count = r.count()?
+    if cell_count > 1000 { fail broken("OrCAD package stream: implausible PartCell count") }
     let extra_syms: Map<str, OraSymDef> = Map.new()
     let extra_pkgs: Map<str, OraPackage> = Map.new()
     for i in 0..cell_count {
-        let cpfx = r.ora_prefixes(6, r.d.len())?
-        let cprops = ora_props_dict(cpfx, strings)
-        let _cname = r.ora_lzt()?
-        let _slib = r.ora_lzt()?
-        let vcount = r.word()
-        if vcount > 1000 { fail broken("") }
-        for v in 0..vcount { let _ = r.ora_lzt()? }
-        if r.pos > cpfx.end { fail broken("") }
-        r.pos = cpfx.end
-        let scount = r.word()
-        if scount > 1000 { fail broken("") }
+        let cpfx = r.ora_prefixes(6)?
+        let cprops = r.props_dict(cpfx, strings)
+        for _ in 0..2 { r.ora_lzt()? }
+        let vcount = r.count()?
+        if vcount > 1000 { fail broken("OrCAD package stream: implausible view count") }
+        for v in 0..vcount { r.ora_lzt()? }
+        if !legacy {
+            if r.pos > cpfx.end { fail broken("OrCAD package stream: PartCell exceeds its frame") }
+            r.seek(cpfx.end)?
+        }
+        let scount = r.count()?
+        if scount > 1000 { fail broken("OrCAD package stream: implausible LibraryPart count") }
+        let own_start = ""
         for si in 0..scount {
-            let spfx = r.ora_prefixes(24, r.d.len())?
+            let spfx = r.ora_prefixes(24)?
             let s = r.ora_sym_def(spfx, strings, true)?
+            if legacy { own_start = r.ora_short_part_tail(mut s)? }
             for k in cprops.keys() {
                 if !s.props.contains(k) { s.props.insert(k.clone(), cprops.lookup(k) ?? "") }
             }
-            ora_add_sym_or_variant(mut extra_syms, move s)
+            if !legacy || !s.name.is_empty() { ora_add_sym_or_variant(mut extra_syms, move s) }
         }
+        if start_of_names.is_empty() { start_of_names = move own_start }
     }
-    let ppfx = r.ora_prefixes(31, r.d.len())?
+    let ppfx = r.ora_prefixes(31)?
     let pkg = r.ora_package(ppfx, strings)?
-    if r.left() != 0 { fail broken("") }
-    ora_add_pkg_or_variant(mut extra_pkgs, move pkg)
+    if r.left() != 0 { fail broken("OrCAD package stream: trailing bytes") }
+    if pkg.ref_des.is_empty() { pkg.ref_des = move start_of_names }
+    if !legacy || !pkg.name.is_empty() { ora_add_pkg_or_variant(mut extra_pkgs, move pkg) }
     // Merge into main maps
     for k in extra_syms.keys() {
         let item = extra_syms.remove(k)
@@ -1000,80 +1201,75 @@ fn ora_orient_transform(orient: i64, w: i64, h: i64, bx: i64, by: i64, px: i64, 
     }
 }
 
-fn Reader.ora_pin_inst(mut r: Reader, strings: [str], limit: u64) -> OraPinInst fails { Broken } {
-    let pfx = r.ora_prefixes(-1, limit)?
-    if pfx.type_id != 16 && pfx.type_id != 17 { fail broken("") }
-    let pin_index = r.ora_i16()
-    let x = r.ora_i16()
-    let y = r.ora_i16()
-    let word_a = r.uint(4)
-    let word_b = r.uint(4)
-    let display_props = r.ora_display_prop_list(strings, pfx.end)?
-    if pfx.end > r.pos { r.pos = pfx.end }
+fn OraReader.ora_pin_inst(mut r: OraReader, strings: [str]) -> OraPinInst fails { Broken } {
+    let pin_index = r.short()?
+    let x = r.short()?
+    let y = r.short()?
+    let word_a = r.uint(4)?
+    let word_b = r.uint(4)?
+    let display_props = r.ora_display_prop_list(strings)?
     OraPinInst { pin_index, x, y, word_a, word_b, display_props }
 }
 
-fn Reader.ora_raw_wire(mut r: Reader, strings: [str], limit: u64) -> OraRawWire fails { Broken } {
-    let pfx = r.ora_prefixes(-1, limit)?
-    if pfx.type_id != 20 && pfx.type_id != 21 { fail broken("") }
-    let db_id = r.uint(4)
-    let id = r.uint(4)
-    let color = r.uint(4).to_i64()
-    let x1 = r.long()
-    let y1 = r.long()
-    let x2 = r.long()
-    let y2 = r.long()
-    r.skip(1)
-    let acount = r.word()
+fn OraReader.ora_alias(mut r: OraReader) -> OraAlias fails { Broken } {
+    let x = r.long()?
+    let y = r.long()?
+    let color = r.uint(4)?.to_i64()
+    let rotation = (r.uint(4)? & 3).to_i64()
+    let font_idx = r.uint(4)?.to_i64()
+    OraAlias { x, y, color, rotation, font_idx, name: r.ora_lzt()? }
+}
+
+fn OraReader.ora_raw_wire(mut r: OraReader, pfx: OraPrefixes, strings: [str]) -> OraRawWire fails { Broken } {
+    let db_id = r.uint(4)?
+    let id = r.uint(4)?
+    let color = r.uint(4)?.to_i64()
+    let x1 = r.long()?
+    let y1 = r.long()?
+    let x2 = r.long()?
+    let y2 = r.long()?
+    r.skip(1)?
+    let acount = r.word()?
     let aliases: Vec<OraAlias> = []
-    for i in 0..acount {
-        let apfx = r.ora_prefixes(49, pfx.end)?
-        let ax = r.long()
-        let ay = r.long()
-        let acolor = r.uint(4).to_i64()
-        let arot = (r.uint(4) & 3).to_i64()
-        let afont = r.uint(4).to_i64()
-        let aname = r.ora_lzt()?
-        if apfx.end > r.pos { r.pos = apfx.end }
-        aliases.push(OraAlias { x: ax, y: ay, color: acolor, rotation: arot, font_idx: afont, name: aname })
+    for i in 0..acount { if r.ora_structure(strings)? is .Alias(a) { aliases.push(a) } }
+    let pcount = r.word()?
+    for i in 0..pcount { let _ = r.ora_structure(strings)? }
+    let line_width: i64 = 3
+    let line_style: i64 = 5
+    if !r.legacy {
+        line_width = r.uint(4)?.to_i64()
+        line_style = r.uint(4)?.to_i64()
     }
-    let pcount = r.word()
-    for i in 0..pcount {
-        let pp = r.ora_prefixes(-1, pfx.end)?
-        r.pos = pp.end
-    }
-    let line_width = r.uint(4).to_i64()
-    let line_style = r.uint(4).to_i64()
-    if pfx.end > r.pos { r.pos = pfx.end }
     OraRawWire { db_id, id, color, x1, y1, x2, y2, aliases, line_width, line_style, is_bus: pfx.type_id == 21 }
 }
 
-fn Reader.ora_placed_inst(mut r: Reader, pfx: OraPrefixes, strings: [str]) -> OraPlacedInst fails { Broken } {
-    let _u0 = r.uint(4)
-    let source_library = ora_resolve_str(strings, r.uint(4))
+fn OraReader.ora_placed_inst(mut r: OraReader, pfx: OraPrefixes, strings: [str]) -> OraPlacedInst fails { Broken } {
+    r.text_no()?
+    let source_library = r.text(strings)?
+    if r.legacy { r.skip(4)? }
     let pkg_name = r.ora_lzt()?
-    let db_id = r.uint(4)
-    let by1 = r.ora_i16(); let bx1 = r.ora_i16(); let by2 = r.ora_i16(); let bx2 = r.ora_i16()
+    let db_id = r.uint(4)?
+    let by1 = r.short()?; let bx1 = r.short()?; let by2 = r.short()?; let bx2 = r.short()?
     let bbox = OraBBox { x1: bx1, y1: by1, x2: bx2, y2: by2, valid: true }
-    let x = r.ora_i16()
-    let y = r.ora_i16()
-    let color = r.byte()
-    let orient = r.byte()
+    let x = r.short()?
+    let y = r.short()?
+    let color = r.byte()?
+    let orient = r.byte()?
     let rotation = (orient & 3).to_i64()
     let mirror = (orient & 4) != 0
-    let part_index = r.byte()
-    let part_byte = r.byte()
-    let display_props = r.ora_display_prop_list(strings, pfx.end)?
-    r.skip(1)
+    let part_index = r.byte()?
+    let part_byte = r.byte()?
+    let display_props = r.ora_display_prop_list(strings)?
+    r.skip(1)?
     let reference = r.ora_lzt()?
-    let value = ora_resolve_str(strings, r.uint(4))
-    r.skip(10)
-    let pcount = r.word()
+    let value = r.text(strings)?
+    r.skip(if r.legacy { 6 } else { 10 })?
+    let pcount = r.word()?
     let pins: Vec<OraPinInst> = []
-    for i in 0..pcount { pins.push(r.ora_pin_inst(strings, pfx.end)?) }
+    for i in 0..pcount { if r.ora_structure(strings)? is .Pin(p) { pins.push(p) } }
     let source_package = r.ora_lzt()?
-    let unit_index = r.word()
-    let props = ora_props_dict(pfx, strings)
+    let unit_index = r.word()?
+    let props = r.props_dict(pfx, strings)
     if pfx.end > r.pos { r.pos = pfx.end }
     OraPlacedInst {
         source_library, pkg_name, db_id, bbox, x, y, color, rotation, mirror,
@@ -1082,31 +1278,30 @@ fn Reader.ora_placed_inst(mut r: Reader, pfx: OraPrefixes, strings: [str]) -> Or
     }
 }
 
-fn Reader.ora_graphic_inst(mut r: Reader, pfx: OraPrefixes, strings: [str]) -> OraGraphicInst fails { Broken } {
-    let name_idx = r.uint(4)
-    let _slib_idx = r.uint(4)
+fn OraReader.ora_graphic_inst(mut r: OraReader, pfx: OraPrefixes, strings: [str]) -> OraGraphicInst fails { Broken } {
+    let logical_name = r.text(strings)?
+    let library = r.text(strings)?
+    if r.legacy { r.skip(4)? }
     let name = r.ora_lzt()?
-    let db_id = r.uint(4)
-    let y = r.ora_i16(); let x = r.ora_i16()
-    let y2 = r.ora_i16(); let x2 = r.ora_i16()
-    let x1 = r.ora_i16(); let y1 = r.ora_i16()
+    let db_id = r.uint(4)?
+    let y = r.short()?; let x = r.short()?
+    let y2 = r.short()?; let x2 = r.short()?
+    let x1 = r.short()?; let y1 = r.short()?
     let bbox = OraBBox { x1, y1, x2, y2, valid: true }
-    let color = r.byte()
-    let orient = r.byte()
+    let color = r.byte()?
+    let orient = r.byte()?
     let rotation = (orient & 3).to_i64()
     let mirror = (orient & 4) != 0
-    r.skip(2)
-    let display_props = r.ora_display_prop_list(strings, pfx.end)?
-    let flag = r.byte()
+    r.skip(2)?
+    let display_props = r.ora_display_prop_list(strings)?
+    let flag = r.byte()?
     let has_nested = false
     let nested = OraSymDef { type_id: 0, name: "", source_lib: "", color: 0, primitives: [], bbox: OraBBox {}, pins: [], props: Map.new() }
     if flag == 2 {
-        let npfx = r.ora_prefixes(2, pfx.end)?
-        nested = r.ora_sym_def(npfx, strings, false)?
-        has_nested = true
+        if r.ora_structure(strings)? is .Symbol(own) { nested = own; has_nested = true }
     }
-    let props = ora_props_dict(pfx, strings)
-    let logical_name = ora_resolve_str(strings, name_idx)
+    let props = r.props_dict(pfx, strings)
+    if r.legacy && !library.is_empty() { props.insert("Source Library", move library) }
     if pfx.end > r.pos { r.pos = pfx.end }
     OraGraphicInst {
         type_id: pfx.type_id, name, logical_name, db_id, x, y, bbox,
@@ -1114,40 +1309,47 @@ fn Reader.ora_graphic_inst(mut r: Reader, pfx: OraPrefixes, strings: [str]) -> O
     }
 }
 
-fn Reader.ora_drawn_inst(mut r: Reader, pfx: OraPrefixes, strings: [str]) -> OraDrawnInst fails { Broken } {
-    let name_idx = r.uint(4)
-    let _slib_idx = r.uint(4)
+fn OraReader.ora_drawn_inst(mut r: OraReader, pfx: OraPrefixes, strings: [str]) -> OraDrawnInst fails { Broken } {
+    let own_name = r.text(strings)?
+    r.text_no()?
+    if r.legacy { r.skip(4)? }
     let _raw_name = r.ora_lzt()?
-    let db_id = r.uint(4)
-    let _ay = r.ora_i16(); let _ax = r.ora_i16()
-    let _by2 = r.ora_i16(); let _bx2 = r.ora_i16()
-    let x1 = r.ora_i16(); let y1 = r.ora_i16()
-    let _col = r.byte()
-    let orient = r.byte().to_i64()
-    r.skip(2)
-    let display_props = r.ora_display_prop_list(strings, pfx.end)?
-    let flag = r.byte()
-    if flag != 24 { fail broken("") }
-    let npfx = r.ora_prefixes(24, pfx.end)?
+    let db_id = r.uint(4)?
+    let _ay = r.short()?; let _ax = r.short()?
+    let _by2 = r.short()?; let _bx2 = r.short()?
+    let x1 = r.short()?; let y1 = r.short()?
+    let _col = r.byte()?
+    let orient = r.byte()?.to_i64()
+    r.skip(2)?
+    let display_props = r.ora_display_prop_list(strings)?
+    let flag = r.byte()?
+    if flag != 24 { fail broken("drawn instance nested flag $flag at ${ora_at(r.pos - 1)}") }
+    let npfx = r.ora_prefixes(24, if r.legacy { ORA_NOWHERE } else { pfx.end })?
     let nested = r.ora_sym_def(npfx, strings, true)?
     let box = nested.bbox
     let qturn = (orient & 1) != 0
     let w = if qturn { box.y2 - box.y1 } else { box.x2 - box.x1 }
     let h = if qturn { box.x2 - box.x1 } else { box.y2 - box.y1 }
-    let stops = pfx.stops.clone()
-    for i in 1..stops.len() {
-        let j = i
-        while j > 0 && stops[j - 1] > stops[j] {
-            let tmp = stops[j - 1]; stops[j - 1] = stops[j]; stops[j] = tmp
-            j -= 1
-        }
+    let props = r.props_dict(pfx, strings)
+    let reference = ""
+    if r.legacy {
+        for k in nested.props.keys() { if !props.contains(k) { props.insert(k.clone(), nested.props.lookup(k) ?? "") } }
+        r.skip(14)?
+        reference = r.ora_lzt()?
+        props.insert("Value", r.text(strings)?)
+        r.text_no()?
+        props.insert("Implementation", r.text(strings)?)
+        r.text_no()?
+    } else {
+        let stops = pfx.stops.clone()
+        stops.sort()
+        if stops.len() >= 2 && stops[stops.len() - 2] >= r.pos { r.seek(stops[stops.len() - 2])? }
+        reference = r.ora_lzt()?
+        r.skip(14)?
     }
-    if stops.len() >= 2 && stops[stops.len() - 2] >= r.pos { r.pos = stops[stops.len() - 2] }
-    let reference = r.ora_lzt()?
-    r.skip(14)
-    let pcount = r.word()
+    let pcount = r.count()?
     let pin_insts: Vec<OraPinInst> = []
-    for i in 0..pcount { pin_insts.push(r.ora_pin_inst(strings, pfx.end)?) }
+    for i in 0..pcount { if r.ora_structure(strings)? is .Pin(p) { pin_insts.push(p) } }
     // Resolve block pins
     let placed_pts: Set<str> = Set.new()
     for pi in pin_insts { placed_pts.insert("${pi.x},${pi.y}") }
@@ -1174,41 +1376,52 @@ fn Reader.ora_drawn_inst(mut r: Reader, pfx: OraPrefixes, strings: [str]) -> Ora
             }
         }
     }
-    let props = ora_props_dict(pfx, strings)
-    if pfx.end > r.pos { r.pos = pfx.end }
-    OraDrawnInst { db_id, name: ora_resolve_str(strings, name_idx), reference, x1, y1, w, h, display_props, pins, props }
+    OraDrawnInst { db_id, name: own_name, reference, x1, y1, w, h, display_props, pins, props }
 }
 
-fn ora_parse_full_page(move data: Vec<u8>, strings: [str]) -> OraPage fails { Broken } {
-    let r = Reader { d: move data }
-    let pfx = r.ora_prefixes(10, r.d.len())?
-    let props = ora_props_dict(pfx, strings)
+/// The records of a list that hold graphics, as title blocks and ports.
+fn OraReader.ora_graphics(mut r: OraReader, strings: [str], more: u64 = 0) -> Vec<OraGraphicInst> fails { Broken } {
+    let out: Vec<OraGraphicInst> = []
+    let count = r.word()?
+    for _ in 0..count {
+        if r.ora_structure(strings)? is .Graphic(g) { out.push(g) }
+        if more > 0 { r.skip(more)? }
+    }
+    out
+}
+
+/// A page of the design, and in `warnings` what was left out of it.
+fn ora_parse_full_page(move data: Vec<u8>, strings: [str], mut warnings: Vec<str>) -> OraPage fails { Broken } {
+    let r = ora_reader(move data)
+    let p = r.ora_page_body(strings) catch { e => {
+        for t in r.told { warnings.push(t.clone()) }
+        fail e
+    } }
+    for t in r.told { warnings.push(t.clone()) }
+    p
+}
+
+fn OraReader.ora_page_body(mut r: OraReader, strings: [str]) -> OraPage fails { Broken } {
+    let pfx = r.ora_prefixes(10)?
+    let props = r.props_dict(pfx, strings)
     let name = r.ora_lzt()?
     let page_size = r.ora_lzt()?
     let settings = r.ora_page_settings()?
-
-    // Title blocks
-    let tb_count = r.word()
-    let title_blocks: Vec<OraGraphicInst> = []
-    for i in 0..tb_count {
-        let sp = r.ora_prefixes(-1, pfx.end)?
-        if sp.type_id == 65 { title_blocks.push(r.ora_graphic_inst(sp, strings)?) }
-        else { r.pos = sp.end }
-    }
+    let title_blocks = r.ora_graphics(strings)?
 
     // Net groups T0x34 and T0x35
     let net_groups: Vec<OraNetGroup> = []
     for group in 0..2u64 {
-        let gc = r.word()
+        let gc = r.word()?
         for i in 0..gc {
-            r.skip(9)
-            let nid = r.uint(4)
+            r.skip(9)?
+            let nid = r.uint(4)?
             let nname = r.ora_lzt()?
-            r.skip(16)
+            for _ in 0..4 { r.uint(4)? }
             let members: Vec<u64> = []
             if group == 1 {
-                let mc = r.word()
-                for m in 0..mc { members.push(r.uint(4)) }
+                let mc = r.word()?
+                for m in 0..mc { members.push(r.uint(4)?) }
             }
             net_groups.push(OraNetGroup { id: nid, name: nname, members })
         }
@@ -1217,100 +1430,41 @@ fn ora_parse_full_page(move data: Vec<u8>, strings: [str]) -> OraPage fails { Br
     // Net table
     let netmap: Map<u64, str> = Map.new()
     let net_aliases: Map<u64, Vec<str>> = Map.new()
-    let ncount = r.word()
+    let ncount = r.word()?
     for i in 0..ncount {
         let nname = r.ora_lzt()?
-        let nid = r.uint(4)
+        let nid = r.uint(4)?
         let list = net_aliases.remove(nid) ?? []
         list.push(nname.clone())
         net_aliases.insert(nid, move list)
         netmap.insert(nid, move nname)
     }
 
-    // Wires
-    let wcount = r.word()
     let wires: Vec<OraRawWire> = []
-    for i in 0..wcount {
-        let w = r.ora_raw_wire(strings, pfx.end)?
-        wires.push(move w)
-    }
+    let wcount = r.word()?
+    for i in 0..wcount { if r.ora_structure(strings)? is .Wire(w) { wires.push(w) } }
 
-    // Placed instances (13) and drawn hierarchical blocks (12)
-    let icount = r.word()
     let instances: Vec<OraPlacedInst> = []
     let blocks: Vec<OraDrawnInst> = []
+    let icount = r.word()?
     for i in 0..icount {
-        let sp = r.ora_prefixes(-1, pfx.end)?
-        if sp.type_id == 13 { instances.push(r.ora_placed_inst(sp, strings)?) }
-        else if sp.type_id == 12 { blocks.push(r.ora_drawn_inst(sp, strings)?) }
-        else { r.pos = sp.end }
+        match r.ora_structure(strings)? {
+            .Part(p) => instances.push(p),
+            .Block(b) => blocks.push(b),
+            _ => {}
+        }
     }
 
-    // Ports
-    let pt_count = r.word()
-    let ports: Vec<OraGraphicInst> = []
-    for i in 0..pt_count {
-        let sp = r.ora_prefixes(-1, pfx.end)?
-        if sp.type_id == 23 { ports.push(r.ora_graphic_inst(sp, strings)?) }
-        else { r.pos = sp.end }
-    }
-
-    // Globals (+ 5 trailing bytes each)
-    let gl_count = r.word()
-    let globals: Vec<OraGraphicInst> = []
-    for i in 0..gl_count {
-        let sp = r.ora_prefixes(-1, pfx.end)?
-        if sp.type_id == 37 { globals.push(r.ora_graphic_inst(sp, strings)?) }
-        else { r.pos = sp.end }
-        r.skip(5)
-    }
-
-    // Off-page connectors (+ 5 trailing bytes each)
-    let op_count = r.word()
-    let offpage: Vec<OraGraphicInst> = []
-    for i in 0..op_count {
-        let sp = r.ora_prefixes(-1, pfx.end)?
-        if sp.type_id == 38 { offpage.push(r.ora_graphic_inst(sp, strings)?) }
-        else { r.pos = sp.end }
-        r.skip(5)
-    }
-
-    // ERC objects
-    let erc_count = r.word()
-    let erc_objects: Vec<OraGraphicInst> = []
-    for i in 0..erc_count {
-        let sp = r.ora_prefixes(-1, pfx.end)?
-        if sp.type_id == 77 { erc_objects.push(r.ora_graphic_inst(sp, strings)?) }
-        else { r.pos = sp.end }
-    }
-
-    // Bus entries
-    let be_count = r.word()
+    let ports = r.ora_graphics(strings)?
+    let globals = r.ora_graphics(strings, 5)?
+    let offpage = r.ora_graphics(strings, 5)?
+    let erc_objects = r.ora_graphics(strings)?
     let bus_entries: Vec<OraBusEntry> = []
-    for i in 0..be_count {
-        let sp = r.ora_prefixes(-1, pfx.end)?
-        if sp.type_id == 29 {
-            let color = r.uint(4).to_i64()
-            let x1 = r.long(); let y1 = r.long(); let x2 = r.long(); let y2 = r.long()
-            r.skip(8)
-            bus_entries.push(OraBusEntry { color, x1, y1, x2, y2 })
-        }
-        if sp.end > r.pos { r.pos = sp.end }
-    }
+    let be_count = r.word()?
+    for i in 0..be_count { if r.ora_structure(strings)? is .Entry(e) { bus_entries.push(e) } }
+    let graphics = r.ora_graphics(strings)?
 
-    // Graphics
-    let gr_count = r.word()
-    let graphics: Vec<OraGraphicInst> = []
-    for i in 0..gr_count {
-        let sp = r.ora_prefixes(-1, pfx.end)?
-        if (sp.type_id >= 55 && sp.type_id <= 62) || sp.type_id == 88 || sp.type_id == 89 {
-            graphics.push(r.ora_graphic_inst(sp, strings)?)
-        } else {
-            r.pos = sp.end
-        }
-    }
-
-    if r.bad || r.pos > pfx.end { fail broken("") }
+    if r.pos > pfx.end { fail broken("OrCAD page stream: page body exceeds its outer stop") }
     OraPage {
         name, page_size, settings, props, title_blocks, net_groups,
         netmap, net_aliases, wires, instances, blocks, ports, globals,
@@ -1319,74 +1473,68 @@ fn ora_parse_full_page(move data: Vec<u8>, strings: [str]) -> OraPage fails { Br
 }
 
 fn ora_parse_folder_order(move data: Vec<u8>) -> Vec<str> fails { Broken } {
-    let r = Reader { d: move data }
-    r.skip(4)
-    let count = r.word()
+    let r = ora_reader(move data)
+    r.skip(4)?
+    let count = r.word()?
     let names: Vec<str> = []
     for i in 0..count {
         names.push(ora_normalize_cfb_name(r.ora_lzt()?))
-        if r.word() != 9 { fail broken("") }
-        r.skip(20)
+        if r.word()? != 9 { fail broken("OrCAD Views Directory: invalid folder record") }
+        r.skip(20)?
     }
-    if r.left() != 0 { fail broken("") }
+    if r.left() != 0 { fail broken("OrCAD Views Directory: trailing data") }
     move names
 }
 
 fn ora_parse_page_order(move data: Vec<u8>) -> Vec<str> fails { Broken } {
-    let r = Reader { d: move data }
-    let _pfx = r.ora_prefixes(9, r.d.len())?
-    let _fname = r.ora_lzt()?
-    r.skip(4)
-    let count = r.word()
+    let r = ora_reader(move data)
+    r.ora_prefixes(9)?
+    r.ora_lzt()?
+    r.skip(4)?
+    let count = r.word()?
     let names: Vec<str> = []
     for i in 0..count { names.push(r.ora_lzt()?) }
-    // Reverse
-    let i: u64 = 0
-    while i * 2 < names.len() {
-        let j = names.len() - 1 - i
-        let tmp = names[i].clone()
-        names[i] = names[j].clone()
-        names[j] = move tmp
-        i += 1
-    }
+    names.reverse()
     move names
 }
 
-fn Reader.ora_occ_scope(mut r: Reader, strings: [str]) -> OraOccScope fails { Broken } {
+fn OraReader.ora_occ_scope(mut r: OraReader, strings: [str]) -> OraOccScope fails { Broken } {
+    r.deeper("occurrence scope")?
     let scope = OraOccScope {}
-    let ncount = r.word()
+    let ncount = r.count()?
     for i in 0..ncount {
-        let _h = r.ora_prefixes(0x43, r.d.len(), 1)?
-        let oid = r.uint(4)
+        r.ora_prefixes(0x43, ORA_NOWHERE, 1)?
+        let oid = r.uint(4)?
         let nname = r.ora_lzt()?
         scope.net_names.insert(oid, move nname)
     }
-    let tbcount = r.word()
+    let tbcount = r.count()?
     for i in 0..tbcount {
-        let _h = r.ora_prefixes(0x52, r.d.len(), 1)?
-        r.skip(8)
+        r.ora_prefixes(0x52, ORA_NOWHERE, 1)?
+        for _ in 0..2 { r.uint(4)? }
     }
-    let gcount = r.uint(4)
+    let gcount = r.uint(4)?
     for i in 0..gcount {
-        let _h = r.ora_prefixes(0x5b, r.d.len(), 1)?
-        r.skip(8)
+        r.ora_prefixes(0x5b, ORA_NOWHERE, 1)?
+        for _ in 0..2 { r.uint(4)? }
     }
-    r.ora_skip_opt_preamble()
-    let ocount = r.word()
+    r.ora_skip_opt_preamble()?
+    let ocount = r.count()?
     for i in 0..ocount {
-        let h = r.ora_prefixes(0x42, r.d.len(), 1)?
-        let props = ora_props_dict(h, strings)
-        let occ_id = r.uint(4)
-        let target_id = r.uint(4)
-        if r.byte() != 0x42 { fail broken("") }
-        r.skip(8)
+        let h = r.ora_prefixes(0x42, ORA_NOWHERE, 1)?
+        let props = r.props_dict(h, strings)
+        let occ_id = r.uint(4)?
+        let target_id = r.uint(4)?
+        r.expect([0x42], "occurrence inner marker")?
+        for _ in 0..2 { r.uint(4)? }
         let child = r.ora_lzt()?
         let ref_str = r.ora_lzt()?
-        let unit_ref = ora_resolve_str(strings, r.uint(4))
-        let pcount = r.word()
+        let unit_ref = r.text(strings)?
+        let pcount = r.count()?
         for pi in 0..pcount {
-            let _ph = r.ora_prefixes(-1, r.d.len(), 1)?
-            r.skip(6)
+            r.ora_prefixes(-1, ORA_NOWHERE, 1)?
+            r.uint(4)?
+            r.word()?
         }
         let nested = r.ora_occ_scope(strings)?
         if !child.is_empty() {
@@ -1398,20 +1546,28 @@ fn Reader.ora_occ_scope(mut r: Reader, strings: [str]) -> OraOccScope fails { Br
             scope.part_occ_ids.insert(target_id, occ_id)
         }
     }
+    r.depth -= 1
     move scope
 }
 
-fn ora_parse_occ_tree(move data: Vec<u8>, strings: [str]) -> OraOccScope {
-    if data.len() < 9 || data[0] != 0x42 || little(data, 5, 4) != 0 { return OraOccScope {} }
-    let r = Reader { d: move data }
-    r.skip(9)
-    let _vname = r.ora_lzt() catch { _ => return OraOccScope {} }
-    r.skip(7)
-    let pcount = r.word()
+fn OraReader.ora_occ_tree(mut r: OraReader, strings: [str]) -> OraOccScope fails { Broken } {
+    r.skip(9)?
+    r.ora_lzt()?
+    r.skip(7)?
+    let pcount = r.count()?
     for i in 0..pcount {
-        let _ph = r.ora_prefixes(0x44, r.d.len(), 1) catch { _ => return OraOccScope {} }
-        r.skip(4)
-        let _pname = r.ora_lzt() catch { _ => return OraOccScope {} }
+        r.ora_prefixes(0x44, ORA_NOWHERE, 1)?
+        r.uint(4)?
+        r.ora_lzt()?
     }
-    r.ora_occ_scope(strings) catch { _ => OraOccScope {} }
+    r.ora_occ_scope(strings)?
+}
+
+fn ora_parse_occ_tree(move data: Vec<u8>, strings: [str], mut warnings: Vec<str>) -> OraOccScope {
+    if data.len() < 9 || data[0] != 0x42 || little(data, 5, 4) != 0 { return OraOccScope {} }
+    let r = ora_reader(move data)
+    r.ora_occ_tree(strings) catch { e => {
+        warnings.push("The design occurrence tree could not be fully read (${e.what}); reference designators fall back to the placed instances.")
+        OraOccScope {}
+    } }
 }

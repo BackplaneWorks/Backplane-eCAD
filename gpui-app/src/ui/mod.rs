@@ -4,6 +4,7 @@
 //! and emit `UiAction` values through a single `UiCallback`, keeping UI logic testable
 //! and decoupled from `KicadBloodPane` and Blood FFI internals.
 
+pub(crate) mod caret;
 pub mod command_palette;
 pub mod erc_drc_panel;
 pub mod export_dialog;
@@ -122,6 +123,8 @@ pub enum UiAction {
     ApplyLayerPreset(LayerPreset),
     ToggleObjectVisibility(String),
     HighlightNet(Option<String>),
+    /// Shows or hides the missing connections of a net.
+    ToggleNetLines(String),
     SortNets(net_inspector::NetColumn),
     /// Begin to type the net inspector's filter.
     FilterNets,

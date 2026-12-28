@@ -209,18 +209,6 @@ pub(super) fn empty(n: &mut Sexpr) {
         fill.items_mut().remove(1);
     }
 }
-/// `name`, or with the next free number after it, as KiCad gives them.
-fn free_name(name: &str, taken: &[String]) -> String {
-    let used = |n: &str| taken.iter().any(|t| t == n);
-    if name.is_empty() || !used(name) {
-        return name.into();
-    }
-    let root = match name.rsplit_once('_') {
-        Some((root, end)) if !end.is_empty() && end.bytes().all(|b| b.is_ascii_digit()) => root,
-        _ => name,
-    };
-    (1..).map(|i| format!("{root}_{i}")).find(|n| !used(n)).expect("numbers do not end")
-}
 
 impl Doc {
     pub(super) fn merging(&mut self, ids: &[u64]) -> R<Merging> {
@@ -327,13 +315,8 @@ impl Doc {
             let all: Vec<String> = self.layers.iter().map(|l| l.name.clone()).collect();
             zone_settings::lay(&mut n, vec![layer.to_owned()], &all)?;
         }
-        if let Some(name) = n.get("name").map(|c| c.arg(0)) {
-            let mut taken = vec![];
-            for z in self.zones()? {
-                taken.extend(self.expression(self.get(z.id)?)?.get("name").map(|c| c.arg(0)));
-            }
-            n.set(list("name", [quote(&free_name(&name, &taken))]));
-        }
+        let mut used = self.board_zone_names()?;
+        super::clipboard::deduplicate_zone_name(&mut n, &mut used);
         Ok(Batch { put: vec![n], ..Batch::default() })
     }
 }

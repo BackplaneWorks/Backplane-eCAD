@@ -12,6 +12,14 @@ priv fn quoted_atom(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
     t.clone()
 }
 
+priv fn net_after_layer(t: kicad_sexpr.Tree) -> bool {
+    for x in t.parts() {
+        if x.is("net") { return false }
+        if x.is("layer") || x.is("layers") { return true }
+    }
+    false
+}
+
 priv fn is_shape(head: str) -> bool { (head.starts_with("gr_") || head.starts_with("fp_")) && !head.contains("text") }
 
 /// Whether a bare word in a `head` item is a flag that is a list of its own now.
@@ -106,7 +114,7 @@ priv fn modern_words(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
         "property" | "fp_text" | "gr_text" => {
             let kept: Vec<kicad_sexpr.Tree> = []
             for x in whole.parts() { if !(head == "gr_text" && is_list(x, "hide")) { kept.push(x.clone()) } }
-            .List(arranged(kept, ["at", "unlocked", "locked", "layer", "hide", "uuid", "effects"], []))
+            .List(arranged(kept, ["locked", "at", "unlocked", "layer", "hide", "uuid", "effects"], []))
         }
         "group" => .List(arranged(whole.items(), ["uuid", "locked"], ["members"])),
         "segment" | "arc" => if whole.find("width") is .Some(_) { .List(arranged(whole.items(), ["start", "mid", "end", "width", "locked", "layer", "net", "uuid"], [])) } else { whole },
@@ -116,7 +124,8 @@ priv fn modern_words(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
             if v.find("keep_end_layers") is .Some(_) { v = missing(v, ["at", "size", "drill", "layers", "remove_unused_layers", "keep_end_layers"], [.List([kicad_sexpr.atom("zone_layer_connections")])]) }
             .List(arranged(v.items(), [], ["net", "uuid"]))
         }
-        "zone" => .List(arranged(whole.items(), ["net", "net_name", "locked", "layer", "layers", "uuid", "name"], [])),
+        // A net after the layer stays there: `zone` asks which came first.
+        "zone" => if net_after_layer(whole) { .List(arranged(whole.items(), ["locked", "layer", "layers", "uuid", "name"], [])) } else { .List(arranged(whole.items(), ["net", "net_name", "locked", "layer", "layers", "uuid", "name"], [])) }
         "pad" => {
             let rows = arranged(whole.items(), [], ["uuid"])
             // A mounting hole has no number.

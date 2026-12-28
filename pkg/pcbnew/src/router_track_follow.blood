@@ -1,0 +1,148 @@
+namespace pcbnew.router;
+
+// The last result a drag had, and the board it was made on.
+priv struct Drawn { legs: Vec<Segment>, cursor: Point }
+
+/// The line of a dragged track, as it was before.
+priv struct LineDragged { whole: OwnLine, line: Vec<Point>, old: Vec<Segment>, trace: Trace, hand: Hand }
+
+/// Drag one straight track as the editor does in its mode "Shove": tracks
+/// and vias in the way move aside. `mouse` is the way of the cursor, as the
+/// result depends on it in KiCad too: what was pushed only comes back where
+/// nothing is in its way. With `bend` a pushed track may have rounded corners,
+/// see `arcs` of the result; without, such a track is not pushed. A result without
+/// changes means that the track stays as it was, as KiCad then leaves it.
+pub fn shove_segment(mut b: pcbnew.board.Board,mut idx: BoardIndex,seed: u64,mouse: [Point],bend: bool = false) -> Option<ShoveChanges> {
+    let trail: Vec<Trail> = []
+    shove_on(mut b,mut idx,mut trail,seed,mouse,bend)
+}
+
+/// The same, from where `trail` was left if the mouse only went on since.
+priv fn shove_on(mut b: pcbnew.board.Board,mut idx: BoardIndex,mut trail: Vec<Trail>,seed: u64,mouse: [Point],bend: bool) -> Option<ShoveChanges> {
+    for c in mouse { if c.x < -2147483648 || c.x > 2147483647 || c.y < -2147483648 || c.y > 2147483647 { return .None } }
+    let sizes = sizes_of(b)
+    if !trail.is_empty() && !goes_on(trail[0],sizes,seed,mouse,true,bend) { trail.clear() }
+    if trail.is_empty() {
+        let .Some(t) = line_trail(mut b,idx,seed,mouse,bend) else { return .None }
+        trail.push(move t)
+    }
+    let out = shoving(mut trail[0],mut b,mut idx,mouse)
+    cut_back(mut b,sizes)
+    move out
+}
+
+priv fn line_trail(mut b: pcbnew.board.Board,idx: BoardIndex,seed: u64,mouse: [Point],bend: bool) -> Option<Trail> {
+    if seed >= b.items.len() || mouse.is_empty() { return .None }
+    let it = b.items[seed]
+    if it.kind != .Track || it.net == 0 || it.width <= 0 || it.locked || it.at == it.end { return .None }
+    let .Some(whole) = own_line(b,idx,seed) else { return .None }
+    let p = pushes(b,idx)
+    p.bent = if bend { ANY_NET } else { pcbnew.board.NONE }
+    for link in whole.chain { p.gone.push(link.item) }
+    p.own = whole.own.clone()
+    let hand = hand_on(mut b,idx,whole,seed,mouse[0])
+    p.backward = whole.at == 0 && hand == .Start
+    let line = LineDragged { line:vertices(whole.old),old:whole.old.clone(),trace:track_trace(it),hand,whole:move whole }
+    let v = ViaDragged { via:pcbnew.board.NONE,from:mouse[0],first:mouse[0],leads:[],boxes:[],bend }
+    .Some(Trail { seed,shove:true,bend,mouse:[],last:mouse[0],v:move v,line:.Some(move line),p:move p,sizes:sizes_of(b) })
+}
+
+// Leaves the index as it was, but not what was added to the board.
+priv fn shoving(mut t: Trail,mut b: pcbnew.board.Board,mut idx: BoardIndex,mouse: [Point]) -> Option<ShoveChanges> {
+    lay_again(t,mut b)
+    reindex(t.p,mut idx,b)
+    for n in t.mouse.len()..mouse.len() { shove_step(mut t,mut b,mut idx,mouse[n]) }
+    keep_added(mut t,b)
+    let p = t.p.clone()
+    let out: Option<ShoveChanges> = .None
+    if t.line is .Some(l) {
+        let last = t.done.clone()
+        // DRAGGER::FixRoute goes once more to the last place that worked. A
+        // mouse that goes on does not see that.
+        if !t.good && !t.marking { if t.done is .Some(d) { last = drawn_at(mut p,mut b,mut idx,l,t.seed,d.cursor,false) } }
+        if (t.good || !t.marking) && last is .Some(d) {
+            if t.bend || p.own.legs.is_empty() || !cuts_arc(d.legs,l.whole.parts,l.old,p.own) { out = all_or_nothing(p,mut b,idx,l.whole,d.legs) }
+        }
+    }
+    go_to(mut p,mut idx,b,[],[])
+    move out
+}
+
+// DRAGGER::Drag for one place of the mouse.
+priv fn shove_step(mut t: Trail,mut b: pcbnew.board.Board,mut idx: BoardIndex,at: Point) {
+    t.mouse.push(at)
+    let now: Option<Drawn> = .None
+    let fresh = t.done.is_none()
+    if t.line is .Some(l) {
+        now = drawn_at(mut t.p,mut b,mut idx,l,t.seed,at,t.marking)
+        if now.is_none() && !t.marking && fresh {
+            t.marking = true
+            now = drawn_at(mut t.p,mut b,mut idx,l,t.seed,at,true)
+        }
+    }
+    t.good = now.is_some()
+    if t.good { t.done = move now }
+}
+
+// How the line lies with the cursor there, after pushing what is in the way.
+priv fn drawn_at(mut p: Push,mut b: pcbnew.board.Board,mut idx: BoardIndex,l: LineDragged,seed: u64,cursor: Point,marking: bool) -> Option<Drawn> {
+    let trace = l.trace
+    let reach = if marking { trace.width/4 } else { trace.width/2 }
+    let laid_out = if l.hand == .Along { slide(l.line,l.whole.at,cursor,trace,l.whole.holds,l.whole.own.points,reach) }
+        else { pull(l.line,if l.hand == .End { l.whole.at+1 } else { l.whole.at },cursor,trace,l.whole.own,reach) }
+    let .Some(now) = laid_out else { return .None }
+    let around = Clearing { occupied:[],gone:Set.new(),any_width:true }
+    if marking {
+        // DRAGGER::dragMarkObstacles: nothing moves, and only a clear line stays.
+        if !points_clear(mut b,idx,now,trace,mut around) { return .None }
+        return .Some(Drawn { legs:as_line(now,trace),cursor })
+    }
+    let .Some(after) = push_for(mut p,mut b,mut idx,now,trace,seed) else { return .None }
+    .Some(Drawn { legs:tidied(mut b,idx,after,l.line,l.old,cursor,trace,l.whole.own,mut around),cursor })
+}
+
+/// Drag one straight track as the editor does in its mode "Walk around",
+/// along the way of the mouse from where it was taken hold of. Where a place
+/// is blocked, KiCad halves the way back to the last one that worked, so the
+/// result depends on the way. None where a branch would come loose at once.
+/// With `bend` a rounded corner of its own may be cut, see `arcs` of the result.
+pub fn walk_segment(mut b: pcbnew.board.Board,idx: BoardIndex,seed: u64,mouse: [Point],bend: bool = false) -> Option<LineChanges> {
+    let trail: Vec<Trail> = []
+    walk_on(mut b,idx,mut trail,seed,mouse,bend)
+}
+
+/// The same, from where `trail` was left if the mouse only went on since.
+priv fn walk_on(mut b: pcbnew.board.Board,idx: BoardIndex,mut trail: Vec<Trail>,seed: u64,mouse: [Point],bend: bool = false) -> Option<LineChanges> {
+    if seed >= b.items.len() || mouse.is_empty() { return .None }
+    let sizes = sizes_of(b)
+    if !trail.is_empty() && !goes_on(trail[0],sizes,seed,mouse,false,bend) { trail.clear() }
+    if trail.is_empty() {
+        let .Some(whole) = own_line(b,idx,seed) else { return .None }
+        let hand = hand_on(mut b,idx,whole,seed,mouse[0])
+        let v = ViaDragged { via:pcbnew.board.NONE,from:mouse[0],first:mouse[0],leads:[],boxes:[],bend:false }
+        trail.push(Trail { seed,shove:false,bend,hand,mouse:[],last:mouse[0],v:move v,p:Push { first:b.items.len(),base:idx.base,tail:[],shadowed:Set.new() },sizes })
+    }
+    for n in trail[0].mouse.len()..mouse.len() {
+        walk_step(mut trail[0],mut b,idx,mouse[n])
+        cut_back(mut b,sizes)
+    }
+    let .Some(out) = trail[0].walked.clone() else { return .None }
+    if trail[0].loose && out.changed.is_empty() && out.removed.is_empty() { return .None }
+    .Some(move out)
+}
+
+// DRAGGER::dragWalkaround for one place of the mouse.
+priv fn walk_step(mut t: Trail,mut b: pcbnew.board.Board,idx: BoardIndex,at: Point) {
+    t.mouse.push(at)
+    t.loose = false
+    let seed = t.seed
+    let hand = t.hand
+    let walks = Walks {}
+    if dragged(mut b,idx,seed,hand,at,false,t.bend,mut t.loose,mut walks) is .Some(now) { t.walked = .Some(now); t.last = at; return }
+    let blocked = at
+    for _ in 0..8u64 {
+        let mid = spot(t.last.x+cut_half(blocked.x-t.last.x),t.last.y+cut_half(blocked.y-t.last.y))
+        if mid == t.last { break }
+        if dragged(mut b,idx,seed,hand,mid,false,t.bend,mut t.loose,mut walks) is .Some(now) { t.walked = .Some(now); t.last = mid } else { blocked = mid }
+    }
+}

@@ -6,9 +6,9 @@ namespace kicad_cli.upgrade;
 pub struct BadLine { pub what: str, pub line: u64, pub at: u64, pub docs: bool }
 
 /// One line, with its line end, and how far it has been read.
-priv struct Cursor { s: str, line: u64, at: u64 }
+struct Cursor { s: str, line: u64, at: u64 }
 
-priv struct Lines { all: Vec<str>, next: u64 }
+struct Lines { all: Vec<str>, next: u64 }
 
 priv struct LegacyField { name: str, text: str, x: i64, y: i64, size: i64, upright: bool, hidden: bool, side: str, italic: bool, bold: bool, order: str }
 
@@ -16,14 +16,14 @@ priv struct LegacyPart { name: str, parent: str, head: str, fields: Vec<LegacyFi
 
 priv fn is_blank(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
 
-priv fn Cursor.over_blanks(mut c: Cursor) { while c.at < c.s.len() && is_blank(c.s.byte(c.at)) { c.at += 1 } }
+fn Cursor.over_blanks(mut c: Cursor) { while c.at < c.s.len() && is_blank(c.s.byte(c.at)) { c.at += 1 } }
 
-priv fn Cursor.ended(c: Cursor) -> bool { c.at >= c.s.len() }
+fn Cursor.ended(c: Cursor) -> bool { c.at >= c.s.len() }
 
-priv fn Cursor.wrong(c: Cursor, what: str) -> BadLine { BadLine { what: what.clone(), line: c.line, at: c.at, docs: false } }
+fn Cursor.wrong(c: Cursor, what: str) -> BadLine { BadLine { what: what.clone(), line: c.line, at: c.at, docs: false } }
 
 /// Goes behind `word` if the line has it here, in either case and as a whole word.
-priv fn Cursor.takes(mut c: Cursor, word: str) -> bool {
+fn Cursor.takes(mut c: Cursor, word: str) -> bool {
     let end = c.at + word.len()
     if end > c.s.len() { return false }
     for i in 0..word.len() { if small_letter(c.s.byte(c.at + i)) != small_letter(word.byte(i)) { return false } }
@@ -36,7 +36,7 @@ priv fn Cursor.takes(mut c: Cursor, word: str) -> bool {
 priv fn small_letter(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
 
 /// A whole number; without a digit it is 0 and nothing is read, as with strtol.
-priv fn Cursor.whole(mut c: Cursor) -> i64 fails { BadLine } {
+fn Cursor.whole(mut c: Cursor) -> i64 fails { BadLine } {
     if c.ended() { fail c.wrong("unexpected end of line") }
     let i = c.at
     while i < c.s.len() && is_blank(c.s.byte(i)) { i += 1 }
@@ -54,7 +54,7 @@ priv fn Cursor.whole(mut c: Cursor) -> i64 fails { BadLine } {
     if less { -v } else { v }
 }
 
-priv fn Cursor.letter(mut c: Cursor) -> u8 fails { BadLine } {
+fn Cursor.letter(mut c: Cursor) -> u8 fails { BadLine } {
     c.over_blanks()
     if c.ended() { fail c.wrong("unexpected end of line") }
     if c.at + 1 >= c.s.len() || !is_blank(c.s.byte(c.at + 1)) { fail c.wrong("expected single character token") }
@@ -64,7 +64,7 @@ priv fn Cursor.letter(mut c: Cursor) -> u8 fails { BadLine } {
     one
 }
 
-priv fn Cursor.word(mut c: Cursor) -> str fails { BadLine } {
+fn Cursor.word(mut c: Cursor) -> str fails { BadLine } {
     let start = c.at
     c.over_blanks()
     if c.ended() { c.at = start; fail c.wrong("unexpected end of line") }
@@ -76,7 +76,7 @@ priv fn Cursor.word(mut c: Cursor) -> str fails { BadLine } {
 }
 
 /// A text in quotes, or nothing at the end of the line if it may be missing.
-priv fn Cursor.in_quotes(mut c: Cursor, optional: bool) -> str fails { BadLine } {
+fn Cursor.in_quotes(mut c: Cursor, optional: bool) -> str fails { BadLine } {
     let start = c.at
     c.over_blanks()
     if c.ended() { c.at = start; if optional { return "" }; fail c.wrong("unexpected end of line") }
@@ -98,10 +98,10 @@ priv fn Cursor.in_quotes(mut c: Cursor, optional: bool) -> str fails { BadLine }
     out.into_str_lossy()
 }
 
-priv fn Lines.more(l: Lines) -> bool { l.next < l.all.len() }
+fn Lines.more(l: Lines) -> bool { l.next < l.all.len() }
 
 /// The next line; at the end of the file an empty one.
-priv fn Lines.take(mut l: Lines) -> Cursor {
+fn Lines.take(mut l: Lines) -> Cursor {
     let s = if l.next < l.all.len() { l.all[l.next].clone() } else { "" }
     l.next += 1
     Cursor { s: s, line: l.next, at: 0 }
@@ -292,7 +292,7 @@ priv fn justified(side: u8, up: u8) -> str {
     if up == 'T' { "$out top" } else if up == 'B' { "$out bottom" } else { out }
 }
 
-priv fn Cursor.fill(mut c: Cursor) -> str fails { BadLine } {
+fn Cursor.fill(mut c: Cursor) -> str fails { BadLine } {
     if c.ended() { return "(fill (type none))" }
     let start = c.at
     match c.letter()? {

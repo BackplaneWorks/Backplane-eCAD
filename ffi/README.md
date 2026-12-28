@@ -34,6 +34,7 @@ A refused request answers `{"ok": false, "error"}`.
 | --- | --- | --- | --- |
 | `PcbRunDrc`, `StreamIncrementalDrc` | board | `dirty_bbox_nm?`, `known?`, `project?`, `rules?` | as `docs/IPC_10X.md` |
 | `QueryRatsnest` | board | `nets?` | `airwires`, `unrouted_count`; zone fills count as connections |
+| `ExplainConstraint` | board | `a`, `b?`, `layer?`, `units?`, `project?`, `rules?` | `pages`: what limits an item, or two of them, in KiCad's words |
 | `plan.get_derived` | board | `plan` | plan audit against the board's nets and copper layers |
 | `plan.verify` | board | `current`, `client?` | `plan`, `verified`, `reports`; DRC errors, missing connections and lengths are measured on the board |
 | `QueryTraceLengthSkew` | board | `nets`, `board_thickness_nm?`, `prop_delay_ps_per_mm?` | per net lengths, `skew_nm` |

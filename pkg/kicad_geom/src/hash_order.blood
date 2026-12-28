@@ -1,0 +1,83 @@
+/// The order in which the C++ library's (libstdc++'s) std::unordered_map lists what is in it, which KiCad's results
+/// can hang on.
+namespace kicad_geom
+
+/// How many buckets a table has as it grows. It does when it gets more entries than buckets.
+priv const ROOMS: [u64; 15] = [13, 29, 59, 127, 257, 541, 1109, 2357, 5087, 10273, 20753, 42043, 85229, 172933, 351061]
+
+/// The places in `hashes` as the table lists them, for different keys with these hashes put in one after the other.
+/// `before` is how many entries the table had once, before it was cleared: it keeps its size.
+pub fn hash_order(hashes: [u64], before: u64 = 0) -> Vec<u64> {
+    let size: u64 = 0
+    while size + 1 < ROOMS.len() && ROOMS[size] < before { size += 1 }
+    let end = hashes.len()
+    // The entry after each; the last place is the one before all. And before the first entry of each bucket.
+    let next: Vec<u64> = Vec.filled(end + 1, end)
+    let heads: Vec<u64> = Vec.filled(ROOMS[size], end + 1)
+    for i in 0..end {
+        if i + 1 > ROOMS[size] && size + 1 < ROOMS.len() {
+            // More room: all move over, one after the other.
+            size += 1
+            let old: Vec<u64> = []
+            let k = next[end]
+            while k != end { old.push(k); k = next[k] }
+            heads = Vec.filled(ROOMS[size], end + 1)
+            next[end] = end
+            for o in old { hang(mut next, mut heads, hashes, ROOMS[size], o) }
+        }
+        hang(mut next, mut heads, hashes, ROOMS[size], i)
+    }
+    let out: Vec<u64> = []
+    let k = next[end]
+    while k != end { out.push(k); k = next[k] }
+    out
+}
+
+/// An entry goes in front of those in its bucket, or in front of all.
+priv fn hang(mut next: Vec<u64>, mut heads: Vec<u64>, hashes: [u64], room: u64, k: u64) {
+    let end = hashes.len()
+    let own = hashes[k] % room
+    if heads[own] <= end {
+        next[k] = next[heads[own]]
+        next[heads[own]] = k
+        return
+    }
+    let first = next[end]
+    next[k] = first
+    next[end] = k
+    heads[own] = end
+    if first != end { heads[hashes[first] % room] = k }
+}
+
+/// std::hash of a wide text: of four bytes for every character.
+pub fn wide_hash(text: str) -> u64 {
+    let m: u64 = 0xc6a4a7935bd1e995
+    let marks: Vec<u64> = []
+    for c in text.chars() { marks.push(c.to_u64()) }
+    let h: u64 = 0xc70f6907 ^ (marks.len() * 4).wrapping_mul(m)
+    let i: u64 = 0
+    while i + 1 < marks.len() {
+        let d = (marks[i] | (marks[i + 1] << 32)).wrapping_mul(m)
+        d = (d ^ (d >> 47)).wrapping_mul(m)
+        h = (h ^ d).wrapping_mul(m)
+        i += 2
+    }
+    if i < marks.len() { h = (h ^ marks[i]).wrapping_mul(m) }
+    h = (h ^ (h >> 47)).wrapping_mul(m)
+    h ^ (h >> 47)
+}
+
+test "entries come in the order of std::unordered_map" {
+    // The sums are those of libstdc++ given the same numbers, in a new table and in one that had a hundred entries.
+    for (n, fresh, used) in [(5u64, 1880770u64, 3785410u64), (14, 3629857413, 570470233), (40, 82080270, 3798411256), (3000, 2005204350, 3537253436)] {
+        let hashes: Vec<u64> = []
+        let x: u64 = 1
+        for _ in 0..n { x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); hashes.push(x) }
+        for (before, sum) in [(0u64, fresh), (100, used)] {
+            let s: u64 = 0
+            for i in hash_order(hashes, before) { s = (s * 31 + i) & 0xffffffff }
+            assert s == sum
+        }
+    }
+    assert wide_hash("GND") == 9008355630435871496 && wide_hash("/VREG/PAGE1/N08855") == 605328928372418895
+}

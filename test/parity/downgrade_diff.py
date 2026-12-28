@@ -14,7 +14,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 LOG = re.compile(r"^\d\d:\d\d:\d\d (?:[AP]M)?: .*\n?", re.M)
 CLOCK = re.compile(r"^\d\d:\d\d:\d\d(?: [AP]M)?: (?=Warning: )", re.M)
-ID = re.compile(r'"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"')
+# 9.0 has the ids of drawings without quotes.
+ID = re.compile(r'(?:(?<=")|(?<=\(uuid ))([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?=["\)])')
 
 
 def messages(text):
@@ -53,7 +54,7 @@ def settled(lines):
 
     def close():
         nonlocal group
-        if any('\t\t(uuid "NEW")' in x for x in group):
+        if any('\t\t(uuid "NEW")' in x or '\t\t(uuid NEW)' in x for x in group):
             group.sort()
         for x in group:
             out.extend(x)
@@ -82,14 +83,14 @@ def settled(lines):
 def board_order(lines):
     """Sort whole generated records within the same parent, keeping known IDs in order."""
     out = []
-    records = re.compile(r"^(\t{1,2})\((segment|via|arc|pad|fp_text|zone|gr_text|gr_line|gr_arc|gr_circle)\b")
+    records = re.compile(r"^(\t{1,2})\((segment|via|arc|pad|fp_text|zone|gr_text|gr_line|gr_arc|gr_circle|gr_poly|fp_poly)\b")
 
     def key(line):
         match = records.match(line)
         if match:
             indent, kind = match.groups()
             # Lines, circles and arcs share a single drawing order.
-            return indent, "shape" if kind in ("gr_line", "gr_arc", "gr_circle") else kind
+            return indent, "shape" if kind in ("gr_line", "gr_arc", "gr_circle", "gr_poly") else kind
 
     i = 0
     while i < len(lines):
@@ -161,7 +162,7 @@ def main():
         ours_dir, theirs_dir = os.path.join(tmp, key), os.path.join(a.cache or tmp, key + "-kicad")
         try:
             mine = run(a.ours, src, target, options, ours_dir, env)
-            if "unsupported" in mine[1] and mine[0] == 2:
+            if "downgrade: unsupported" in mine[1] and mine[0] == 2:
                 return job, "bridged", [mine[1].strip()]
             kept = os.path.join(theirs_dir, "answer")
             if os.path.exists(kept):
@@ -175,7 +176,7 @@ def main():
         finally:
             shutil.rmtree(ours_dir, ignore_errors=True)
         known = set(re.findall(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", old))
-        same = lambda t: ID.sub(lambda m: m[0] if m[1] in known else '"NEW"', t).splitlines()
+        same = lambda t: ID.sub(lambda m: m[0] if m[1] in known else "NEW", t).splitlines()
         rows, bad = [], []
         for name, x, y in zip(("code", "messages", "report", "file"), theirs, mine):
             x, y = same(str(x)), same(str(y))

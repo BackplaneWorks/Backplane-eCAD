@@ -83,6 +83,16 @@ priv fn board_command(mut s: Session, walk: bool, input: str, mut out: [u8], mut
     copy_bytes(payload, mut out, mut needed)
 }
 
+priv fn sizes_command(mut s: Session, input: str, mut out: [u8], mut needed: u64) -> i32 {
+    let code = ensure_board(mut s)
+    if code != OK { return code }
+    let result = pcbnew.router.snapshot_sizes(mut s.routing[0].snapshot, input) catch {
+        std.json.Bad { .. } => return E_PARSE
+    }
+    let .Some(payload) = result else { return E_INVALID }
+    copy_bytes(payload, mut out, mut needed)
+}
+
 priv fn moved_hits_command(mut s: Session, input: str, mut out: [u8], mut needed: u64) -> i32 {
     if s.scene.kind != kicad_scene.BOARD { return E_INVALID }
     let code = ensure_board(mut s)

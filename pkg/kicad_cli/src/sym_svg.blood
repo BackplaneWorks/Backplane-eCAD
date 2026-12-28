@@ -10,11 +10,210 @@ priv fn timestamp() -> str needs { std.sys.Clock } {
 
 priv struct SymEntry {
     name: str
+    /// The symbol whole. KiCad measures the page with the texts of the drawing as they are written.
     raw: str
+    /// The same with the texts as the symbol it derives from shows them, which are drawn.
+    shown: str
     units: u64
-    styles: u64
-    props_raw: Vec<str>
-    ref_val: str
+    /// What a file of each body style has after the unit, one for each style.
+    styles: Vec<str>
+    /// The fields KiCad draws: those of the symbol itself, also when it derives from another.
+    own: Fields
+    /// The fields KiCad measures the page with: those of the parents too.
+    whole: Fields
+    /// The page is measured with something else than what is drawn.
+    apart: bool
+}
+
+priv struct Fields { props: Vec<str>, reference: str }
+
+priv struct SymField {
+    rank: u64
+    text: str
+    x: f64
+    y: f64
+    name: str
+    raw: str
+}
+
+priv fn number(s: str) -> f64 { std.num.parse_f64(s) catch { _ => 0.0 } }
+
+// SCH_FIELD::operator<: the fields people add come before the ones every symbol has.
+priv fn field_rank(name: str) -> u64 {
+    if name == "Reference" { 1 } else if name == "Value" { 2 } else if name == "Footprint" { 3 } else if name == "Datasheet" { 4 } else if name == "Description" { 5 } else { 0 }
+}
+
+priv fn field_order(a: SymField, b: SymField) -> std.Ordering {
+    if a.rank != b.rank { return a.rank.cmp(b.rank) }
+    if a.text != b.text { return a.text.cmp(b.text) }
+    if a.x != b.x { return if a.x < b.x { .Less } else { .Greater } }
+    if a.y != b.y { return if a.y < b.y { .Less } else { .Greater } }
+    a.name.cmp(b.name)
+}
+
+// What a symbol has of a field its file does not name.
+priv fn unnamed(name: str) -> kicad_sexpr.Tree {
+    let hide = if name == "Reference" || name == "Value" { "" } else { " (hide yes)" }
+    kicad_sexpr.tree("(property \"$name\" \"\" (at 0 0 0)$hide (effects (font (size 1.27 1.27))))") ?? .List([])
+}
+
+// The fields as KiCad's parser leaves them: the five every symbol has are always there, search words
+// are none, and a second field of a name gets a number behind it.
+priv fn with_known_fields(body: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    let fixed: Vec<(str, kicad_sexpr.Tree)> = []
+    for name in ["Reference", "Value", "Footprint", "Datasheet", "Description"] { fixed.push((name.clone(), unnamed(name))) }
+    let named: Vec<str> = []
+    let more: Vec<kicad_sexpr.Tree> = []
+    for p in body.items() {
+        if p.head() != "property" { continue }
+        let name = eeschema.symbol_format.property_name(p)
+        if name == "ki_description" { fixed[4].1 = eeschema.symbol_format.with_text(fixed[4].1, eeschema.symbol_format.property_text(p)) }
+        if name == "ki_keywords" || name == "ki_description" || name == "ki_fp_filters" || name == "ki_locked" { continue }
+        let known = eeschema.symbol_format.mandatory(name)
+        if !known.is_empty() {
+            for k in 0..fixed.len() { if fixed[k].0 == known { fixed[k].1 = with_name(p, known) } }
+            continue
+        }
+        let title = name.clone()
+        let i: u64 = 1
+        while named.contains(title) && i < 10 {
+            title = "${name}_$i"
+            i += 1
+        }
+        if named.contains(title) { continue }
+        named.push(title.clone())
+        more.push(if title == name { p.clone() } else { with_name(p, title) })
+    }
+    let out: Vec<kicad_sexpr.Tree> = []
+    let put = false
+    for x in body.items() {
+        if x.head() == "property" { continue }
+        if !put && (x.head() == "symbol" || x.head() == "embedded_fonts") {
+            put = true
+            for f in fixed { out.push(f.1.clone()) }
+            for f in more { out.push(f.clone()) }
+        }
+        out.push(x.clone())
+    }
+    if !put {
+        for f in fixed { out.push(f.1.clone()) }
+        for f in more { out.push(f.clone()) }
+    }
+    .List(move out)
+}
+
+priv fn with_name(p: kicad_sexpr.Tree, name: str) -> kicad_sexpr.Tree {
+    let items = p.items()
+    let at: u64 = if p.arg(0) == "private" { 2 } else { 1 }
+    if at < items.len() { items[at] = kicad_sexpr.quoted(name) }
+    .List(move items)
+}
+
+// Switches that a schematic drops as it loads. In a library they are fields like others.
+priv const SWITCHES: [str; 2] = ["Sim.Enable", "Spice_Netlist_Enabled"]
+
+priv fn as_drawn(p: kicad_sexpr.Tree, k: Known) -> kicad_sexpr.Tree {
+    let out = eeschema.symbol_format.with_text(p, k.shown(eeschema.symbol_format.property_text(p)))
+    let name = eeschema.symbol_format.property_name(p)
+    if !SWITCHES.any({ s => s == name }) { return out }
+    if p.find("show_name") is .Some(s) {
+        if s.arg(0) != "no" { out = eeschema.symbol_format.with_text(out.without(["show_name"]), "$name: ${eeschema.symbol_format.property_text(out)}") }
+    }
+    with_name(out, "Switch $name")
+}
+
+/// What a library symbol knows of itself.
+priv struct Known { body: kicad_sexpr.Tree, keywords: str, parent: str, root: str, power: u64 }
+
+priv fn known(all: [eeschema.symbol_format.Entry], line: [u64], at: u64, body: kicad_sexpr.Tree) -> Known {
+    let root = line[line.len() - 1]
+    let power: u64 = 0
+    if all[root].body.find("power") is .Some(w) { power = if w.arg(0) == "local" { 2 } else { 1 } }
+    Known {
+        body: body.clone(), keywords: eeschema.symbol_format.field(all[at].body, "ki_keywords"), parent: all[at].parent.clone(), root: all[root].name.clone(), power
+    }
+}
+
+// SCH_FIELD and SCH_TEXT::GetShownText in a library. What nobody knows stays as it is written.
+priv fn Known.shown(k: Known, text: str) -> str {
+    if !text.contains("$${") && !text.contains("@{") { return text.clone() }
+    let asked: Vec<kicad_doc.text_math.Asked> = []
+    kicad_doc.text_vars.drawn_in(eeschema.erc.unescape(text), 0, kicad_doc.text_math.World {}, mut asked) { key, level => k.lookup(key, level) }
+}
+
+priv fn Known.inside(k: Known, text: str, level: u64) -> str {
+    kicad_doc.text_vars.inside(eeschema.erc.unescape(text), level + 1) { key, deep => k.lookup(key, deep) }
+}
+
+// LIB_SYMBOL::ResolveTextVar.
+priv fn Known.lookup(k: Known, token: str, level: u64) -> Option<str> {
+    let key = eeschema.erc.lower(token)
+    let footprint = ""
+    let told = ""
+    for p in k.body.items() {
+        if p.head() != "property" { continue }
+        let name = eeschema.symbol_format.property_name(p)
+        let text = eeschema.symbol_format.property_text(p)
+        if eeschema.erc.lower(name) == key { return .Some(k.inside(text, level)) }
+        if name == "Footprint" { footprint = text.clone() }
+        if name == "Description" { told = text.clone() }
+    }
+    match token {
+        "SIM.DEVICE" | "SIM.TYPE" | "SIM.PINS" | "SIM.PARAMS" | "SIM.LIBRARY" | "SIM.NAME" | "SYMBOL_LIBRARY" | "DNP" => .Some("")
+        "FOOTPRINT_LIBRARY" => .Some(k.inside(footprint, level).split(":")[0].clone())
+        "FOOTPRINT_NAME" => {
+            let parts = k.inside(footprint, level).split(":")
+            .Some(if parts.len() > 1 { parts[1].clone() } else { "" })
+        }
+        "SYMBOL_NAME" => .Some(k.body.arg(0))
+        "SYMBOL_PARENT" => .Some(k.parent.clone())
+        "SYMBOL_ROOT" => .Some(k.root.clone())
+        "SYMBOL_DESCRIPTION" => .Some(k.inside(told, level))
+        "SYMBOL_KEYWORDS" => .Some(k.inside(k.keywords, level))
+        "SYMBOL_IS_POWER" => .Some(if k.power != 0 { "Power Symbol" } else { "" })
+        "SYMBOL_IS_LOCAL_POWER" => .Some(if k.power == 2 { "Local Power Symbol" } else { "" })
+        "EXCLUDE_FROM_BOM" => .Some(if k.body.value("in_bom", 0) == "no" { "Excluded from BOM" } else { "" })
+        "EXCLUDE_FROM_BOARD" => .Some(if k.body.value("on_board", 0) == "no" { "Excluded from board" } else { "" })
+        "EXCLUDE_FROM_SIM" => .Some(if k.body.value("exclude_from_sim", 0) == "yes" { "Excluded from simulation" } else { "" })
+        _ => .None
+    }
+}
+
+// The body with the texts of its drawing as they show. Text boxes show the names of variables.
+priv fn with_shown_texts(body: kicad_sexpr.Tree, k: Known) -> kicad_sexpr.Tree {
+    let items = body.items()
+    for i in 0..items.len() {
+        if items[i].head() != "symbol" { continue }
+        let parts = items[i].items()
+        for j in 0..parts.len() {
+            if parts[j].head() != "text" { continue }
+            let words = parts[j].items()
+            let at: u64 = if words.len() > 2 && words[1].raw() == "private" { 2 } else { 1 }
+            words[at] = kicad_sexpr.quoted(k.shown(words[at].text()))
+            parts[j] = .List(move words)
+        }
+        items[i] = .List(move parts)
+    }
+    .List(move items)
+}
+
+// The fields of a body in the order KiCad draws them, with what they show.
+priv fn fields_of(k: Known) -> Fields {
+    let body = k.body.clone()
+    let fields: Vec<SymField> = []
+    let reference = ""
+    for part in body.items() {
+        if part.head() != "property" { continue }
+        let name = eeschema.symbol_format.property_name(part)
+        let text = eeschema.symbol_format.property_text(part)
+        if name == "Reference" { reference = k.shown(text) }
+        let at = part.find("at") ?? .List([])
+        fields.push(SymField { rank: field_rank(name), text, x: number(at.arg(0)), y: -number(at.arg(1)), name, raw: as_drawn(part, k).pretty() })
+    }
+    fields.sort_by { a, b => field_order(a, b) }
+    let props: Vec<str> = []
+    for f in fields { props.push(f.raw.clone()) }
+    Fields { props, reference }
 }
 
 priv fn sanitize_filename(name: str) -> str {
@@ -45,40 +244,36 @@ priv fn parse_unit_style(sub_name: str) -> (u64, u64) {
 }
 
 // Resolve the complete inheritance chain before counting units and body styles.
-priv fn symbol_entry(all: [eeschema.symbol_format.Entry], idx: u64, hidden_pins: bool = false) -> Option<SymEntry> {
-    let body = if all[idx].parent.is_empty() { all[idx].body.clone() } else { eeschema.symbol_format.flat(all, idx)? }
+priv fn symbol_entry(all: [eeschema.symbol_format.Entry], idx: u64) -> Option<SymEntry> {
+    let up = eeschema.symbol_format.chain(all, idx)?
+    let root = up[up.len() - 1]
+    let mine = known(all, up, idx, with_known_fields(all[idx].body))
+    let body = mine.body.clone()
+    let whole = fields_of(mine)
+    if up.len() > 1 {
+        let line: Vec<eeschema.symbol_format.Entry> = []
+        for k in up { line.push(eeschema.symbol_format.Entry { name: all[k].name.clone(), parent: all[k].parent.clone(), body: with_known_fields(all[k].body) }) }
+        body = eeschema.symbol_format.flat(line, 0)?
+        whole = fields_of(known(all, up, idx, body))
+    }
+    let drawn = with_shown_texts(body, known(all, [root], root, with_known_fields(all[root].body)))
     let units: u64 = 1
-    let styles: u64 = 1
-    let props_raw: Vec<str> = []
-    let ref_val = "U"
+    // The declared body styles count, whatever the drawings say. The reader declares those of old files.
+    let styles: Vec<str> = []
+    if body.find("body_styles") is .Some(s) {
+        if s.parts().any({ x => x is .Atom(v) && v == "demorgan" }) { styles = ["", "_demorgan"] } else {
+            for i in 0..(s.parts().len() - 1) { styles.push("_${s.arg(i).lower()}") }
+        }
+    }
+    if styles.is_empty() { styles.push("") }
     for part in body.items() {
-        if part.head() == "symbol" {
-            let (u, style) = parse_unit_style(part.arg(0))
-            if u > units { units = u }
-            if style > styles { styles = style }
-        } else if part.head() == "property" {
-            if part.arg(0) == "Reference" && !part.arg(1).is_empty() { ref_val = part.arg(1) }
-            props_raw.push(part.pretty())
-        }
+        if part.head() != "symbol" { continue }
+        let (u, _) = parse_unit_style(part.arg(0))
+        if u > units { units = u }
     }
-    .Some(SymEntry { name: all[idx].name.clone(), raw: if hidden_pins { reveal_pins(body).pretty() } else { body.pretty() }, units, styles, props_raw, ref_val })
-}
-
-// Only actual pins become visible. Keep independent visibility settings
-// for pin names, numbers, fields and text.
-priv fn reveal_pins(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
-    if t.is("pin") {
-        let pin: Vec<kicad_sexpr.Tree> = []
-        for x in t.parts() {
-            if x.is("hide") || (x is .Atom(v) && v == "hide") { continue }
-            pin.push(x.clone())
-        }
-        return .List(move pin)
-    }
-    if !t.is("symbol") { return t.clone() }
-    let out: Vec<kicad_sexpr.Tree> = []
-    for x in t.parts() { out.push(reveal_pins(x)) }
-    .List(move out)
+    let (raw, shown) = (body.pretty(), drawn.pretty())
+    let apart = up.len() > 1 || raw != shown
+    .Some(SymEntry { name: all[idx].name.clone(), raw, shown, units, styles, own: fields_of(mine), whole, apart })
 }
 
 priv fn negate_num(s: str) -> str {
@@ -106,18 +301,18 @@ priv fn flip_prop_y(prop_raw: str) -> str {
     prop_raw.clone()
 }
 
-priv fn build_synthetic_sch(sym: SymEntry, unit: u64, style: u64) -> str {
-    let o = std.bytes.Bytes.with_capacity(sym.raw.len() + 1024)
-    o.push_str("(kicad_sch (version 20250114) (generator \"eeschema\") (uuid \"00000000-0000-0000-0000-000000000001\")\n")
+priv fn build_synthetic_sch(sym: SymEntry, body: str, fields: Fields, unit: u64, style: u64) -> str {
+    let o = std.bytes.Bytes.with_capacity(body.len() + 1024)
+    o.push_str("(kicad_sch (version 20260826) (generator \"eeschema\") (uuid \"00000000-0000-0000-0000-000000000001\")\n")
     o.push_str("  (paper \"A4\")\n  (lib_symbols\n")
-    o.push_str("    ${sym.raw}\n  )\n")
+    o.push_str("    $body\n  )\n")
     o.push_str("  (symbol (lib_id ${kicad_sexpr.quote(sym.name)}) (at 0 0 0) (unit $unit) (convert $style) (in_bom yes) (on_board yes) (dnp no)\n")
     o.push_str("    (uuid \"00000000-0000-0000-0000-000000000002\")\n")
-    for p in sym.props_raw {
+    for p in fields.props {
         let pr = flip_prop_y(p)
         o.push_str("    $pr\n")
     }
-    let ref_shown = if !sym.ref_val.starts_with("#") && !sym.ref_val.ends_with("?") { "${sym.ref_val}?" } else { sym.ref_val.clone() }
+    let ref_shown = "${fields.reference}?" // LIB_SYMBOL::PlotFields adds it to any reference.
     o.push_str("    (instances (project \"\" (path \"/00000000-0000-0000-0000-000000000001\" (reference ${kicad_sexpr.quote(ref_shown)}) (unit $unit))))\n")
     o.push_str("  )\n)\n")
     o.into_str_lossy()
@@ -127,10 +322,22 @@ priv fn build_synthetic_sch(sym: SymEntry, unit: u64, style: u64) -> str {
 // case KiCad loads the folder, but an unfiltered export still draws only
 // symbols from the requested file.
 priv fn svg_symbols(input: str, filter: str) -> Option<(Vec<eeschema.symbol_format.Entry>, Vec<u64>)> needs { std.sys.Fs } {
-    let syms = eeschema.library.load_symbols(input) catch { _ => return .None }
-    let selected: Vec<u64> = []
     let resolved = std.sys.Fs.resolve(input) catch { _ => return .None }
     let info = std.sys.Fs.stat(resolved) catch { _ => return .None }
+    let syms = eeschema.library.load_symbols(input) catch { _ => {
+        // Like KiCad's SCH_IO_KICAD_SEXPR_LIB_CACHE fallback in JobSymExportSvg:
+        // when a single file cannot load as a symbol library, retry its enclosing folder
+        // and restrict to symbols from the requested file (none, since it did not load).
+        if info.kind != std.sys.FileKind.Dir {
+            let dir = kicad_cli.paths.parent(input)
+            let _ = eeschema.library.load_symbols(if dir.is_empty() { "." } else { dir }) catch { _ => return .None }
+            let empty_syms: Vec<eeschema.symbol_format.Entry> = []
+            let empty_sel: Vec<u64> = []
+            return .Some((move empty_syms, move empty_sel))
+        }
+        return .None
+    } }
+    let selected: Vec<u64> = []
     if info.kind != std.sys.FileKind.Dir && syms.any({ e => !e.parent.is_empty() && eeschema.symbol_format.find(syms, e.parent).is_none() }) {
         let dir = kicad_cli.paths.parent(input)
         let folder = eeschema.library.load_symbols(if dir.is_empty() { "." } else { dir }) catch { _ => return .None }
@@ -164,6 +371,50 @@ test "sym export svg splits a long option only at the first equals sign" {
     assert option_parts("-s=R").1.is_none()
 }
 
+// KiCad uses wxFileName::Mkdir(dir) without wxPATH_MKDIR_FULL: creates one directory level only.
+priv fn ensure_single_dir(dir: str) -> bool needs { std.sys.Fs } {
+    if dir.is_empty() { return true }
+    let trimmed = dir.clone()
+    while trimmed.len() > 1 && trimmed.ends_with("/") { trimmed = trimmed[0..trimmed.len() - 1].clone() }
+    if (try std.sys.Fs.stat(trimmed)) is .Ok(st) {
+        return st.kind == std.sys.FileKind.Dir
+    }
+    let parent = kicad_cli.paths.parent(trimmed)
+    if !parent.is_empty() {
+        let .Ok(pst) = (try std.sys.Fs.stat(parent)) else { return false }
+        if pst.kind != std.sys.FileKind.Dir { return false }
+    }
+    std.sys.Fs.make_dir_all(trimmed) catch { _ => return false }
+    true
+}
+
+// The drawing of one unit in one body style with these fields, and its box. Says itself what went wrong.
+priv fn picture(
+    sym: SymEntry, body: str, fields: Fields, unit: u64, style: u64, item: str, file: str, options: kicad_plot.SchematicOptions, mut font: kicad_plot.Font
+) -> Option<(kicad_plot.Canvas, kicad_plot.Box)> needs { std.sys.Fs, std.sys.Stdio } {
+    std.sys.write_text(file, build_synthetic_sch(sym, body, fields, unit, style)) catch { _ => {
+        std.sys.Fs.remove(file) catch { _ => {} }
+        std.sys.Stdio.eprintln("Cannot prepare $item for plotting")
+        return .None
+    } }
+    let plotted = kicad_plot.plot_schematic_in(file, options, mut font) catch { kicad_plot.Unsupported { what } => {
+        std.sys.Fs.remove(file) catch { _ => {} }
+        std.sys.Stdio.eprintln("Cannot plot $item: $what")
+        return .None
+    } }
+    if plotted.is_empty() {
+        std.sys.Fs.remove(file) catch { _ => {} }
+        std.sys.Stdio.eprintln("Cannot plot $item: no page")
+        return .None
+    }
+    let .Some(bounds) = plotted[0].library_box else {
+        std.sys.Fs.remove(file) catch { _ => {} }
+        std.sys.Stdio.eprintln("Cannot plot $item: no drawing bounds")
+        return .None
+    }
+    .Some((plotted[0].canvas.clone(), bounds))
+}
+
 pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
     let out_dir = ""
     let filter_sym = ""
@@ -180,7 +431,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
             i += 1
             let value = ""
             if inline_value is .Some(v) { value = v }
-            else if i < args.len() && !args[i].starts_with("-") {
+            else if i < args.len() && !kicad_cli.usage.is_named(args[i]) {
                 value = args[i].clone()
                 i += 1
             }
@@ -210,14 +461,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
         }
     }
     if input_path.is_empty() { std.sys.Stdio.eprintln("Missing input file"); return 1 }
-    let config = kicad_cli.plot.settings_folder()
-    let theme: Option<kicad_plot.Theme> = .None
-    if !bw && !theme_name.is_empty() && kicad_plot.theme_exists(theme_name, config) {
-        theme = .Some(kicad_plot.schematic_theme(theme_name, config) catch { kicad_plot.Unsupported { what } => {
-            std.sys.Stdio.eprintln("Cannot use theme '$theme_name': $what")
-            return 2
-        } })
-    }
+    let theme: Option<kicad_plot.Theme> = if bw { .None } else { kicad_plot.schematic_theme(theme_name, kicad_cli.plot.theme_places()) }
     if !(std.sys.Fs.exists(input_path) ?? false) {
         std.sys.Stdio.eprintln("Symbol file does not exist or is not accessible")
         return 3
@@ -226,62 +470,50 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
         std.sys.Stdio.eprintln("Unable to load library")
         return 2
     }
-    if selected.is_empty() {
+    // KiCad keeps a library sorted by name.
+    let order: Vec<(str, u64)> = []
+    for i in selected { order.push((syms[i].name.clone(), i)) }
+    order.sort_by { a, b => a.0.cmp(b.0) }
+    if selected.is_empty() && !filter_sym.is_empty() {
         std.sys.Stdio.eprintln("There is no symbol selected to save.")
         return 1
     }
 
     let dir = out_dir
-    if !dir.is_empty() {
-        std.sys.Fs.make_dir_all(dir) catch { _ => {
-            std.sys.Stdio.eprintln("Unable to create output directory '$dir'.")
-            return 2
-        } }
+    if !ensure_single_dir(dir) {
+        std.sys.Stdio.eprintln("Unable to create output directory '$dir'.")
+        return 2
     }
-    let tmp_base = std.sys.Env.var("TMPDIR") ?? (std.sys.Env.var("TEMP") ?? "/tmp")
-    let seed = std.sys.Fs.temp_seed("symsvg")
-    let tmp_sch = kicad_cli.paths.join(tmp_base, "blood-symsvg-${seed.0}-${seed.1}.kicad_sch")
+    if selected.is_empty() { return 0 }
+    if kicad_cli.paths.no_scratch() is .Some(why) {
+        std.sys.Stdio.eprintln("Cannot draw symbols: $why")
+        return 2
+    }
+    let tmp_sch = "${kicad_cli.paths.scratch_name("symsvg")}.kicad_sch"
 
     let font = kicad_plot.Font.new()
-    let options = kicad_plot.SchematicOptions { background: false, frame: false, theme, library_unit: true, library_hidden_fields: hidden_fields }
+    let options = kicad_plot.SchematicOptions { background: false, frame: false, theme, library_unit: true, library_hidden_fields: hidden_fields, library_hidden_pins: hidden_pins, mono: bw, thin: 212, places: .Some(kicad_cli.plot.places_here()) }
     let now_date = timestamp()
     let written: u64 = 0
-    for idx in selected {
-        let .Some(sym) = symbol_entry(syms, idx, hidden_pins) else {
+    for (_, idx) in order {
+        let .Some(sym) = symbol_entry(syms, idx) else {
             std.sys.Fs.remove(tmp_sch) catch { _ => {} }
             std.sys.Stdio.eprintln("Cannot resolve parent of symbol '${syms[idx].name}'")
             return 1
         }
         let safe = sanitize_filename(sym.name)
         for u in 1..=sym.units {
-            for s in 1..=sym.styles {
-                let sch_text = build_synthetic_sch(sym, u, s)
+            for s in 1..=sym.styles.len() {
                 let item = "symbol '${sym.name}' unit $u style $s"
-                std.sys.write_text(tmp_sch, sch_text) catch { _ => {
-                    std.sys.Fs.remove(tmp_sch) catch { _ => {} }
-                    std.sys.Stdio.eprintln("Cannot prepare $item for plotting")
-                    return 2
-                } }
-                let plotted = kicad_plot.plot_schematic_in(tmp_sch, options, mut font) catch { kicad_plot.Unsupported { what } => {
-                    std.sys.Fs.remove(tmp_sch) catch { _ => {} }
-                    std.sys.Stdio.eprintln("Cannot plot $item: $what")
-                    return 2
-                } }
-                if plotted.is_empty() {
-                    std.sys.Fs.remove(tmp_sch) catch { _ => {} }
-                    std.sys.Stdio.eprintln("Cannot plot $item: no page")
-                    return 2
+                let .Some(drawn) = picture(sym, sym.shown, sym.own, u, s, item, tmp_sch, options, mut font) else { return 2 }
+                let bounds = drawn.1
+                if sym.apart {
+                    let .Some(measured) = picture(sym, sym.raw, sym.whole, u, s, item, tmp_sch, options, mut font) else { return 2 }
+                    bounds = measured.1
                 }
-                let canvas = plotted[0].canvas.clone()
-                if bw { canvas.without_colors() }
-                let .Some(bounds) = plotted[0].library_box else {
-                    std.sys.Fs.remove(tmp_sch) catch { _ => {} }
-                    std.sys.Stdio.eprintln("Cannot plot $item: no drawing bounds")
-                    return 2
-                }
+                let canvas = drawn.0
                 let bbox = bounds.grown(20000) // KiCad adds 2 mm on every side.
-                let suffix = if s == 2 { "_demorgan" } else if s > 2 { "_alt$s" } else { "" }
-                let leaf = "${safe}_unit$u$suffix.svg"
+                let leaf = "${safe}_unit$u${sym.styles[s - 1]}.svg"
                 let out_path = kicad_cli.paths.join(dir, leaf)
                 let page = kicad_plot.SvgPage {
                     name: leaf.clone(),
@@ -314,11 +546,17 @@ test "sym export svg parses symbol library units, styles, and generates syntheti
         (symbol "R_Test_0_1" (rectangle (start -1 -2) (end 1 2) (stroke (width 0.254))))
         (symbol "R_Test_1_1" (pin passive line (at 0 3.81 270) (length 1.27) (name "~") (number "1")))))"#
     let .Some(sym) = symbol_entry(eeschema.symbol_format.read(lib)?, 0) else { assert false; return }
-    assert sym.name == "R_Test" && sym.units == 1 && sym.styles == 1
-    let sch = build_synthetic_sch(sym, 1, 1)
+    assert sym.name == "R_Test" && sym.units == 1 && sym.styles.len() == 1
+    let sch = build_synthetic_sch(sym, sym.shown, sym.own, 1, 1)
     assert sch.contains("(lib_id \"R_Test\")") && sch.contains("(unit 1)") && sch.contains("(reference \"R?\")")
     assert sch.contains("(at 0 -2 0)") && sch.contains("(at 0 2 0)")
     assert sanitize_filename("A/B:C") == "A B C"
+}
+
+test "sym export svg names files after body styles as KiCad does" {
+    let lib = r#"(kicad_symbol_lib (version 20260826) (symbol "S" (body_styles "Wide" "Ünder") (symbol "S_1_1" (circle (center 0 0) (radius 1)))))"#
+    let .Some(sym) = symbol_entry(eeschema.symbol_format.read(lib)?, 0) else { assert false; return }
+    assert sym.styles == ["_wide", "_ünder"]
 }
 
 test "sym export svg inherits drawings and styles across folder library files" {
@@ -332,24 +570,17 @@ test "sym export svg inherits drawings and styles across folder library files" {
         let all = eeschema.library.load_symbols(dir)?
         let .Some(i) = eeschema.symbol_format.find(all, "A") else { assert false; return }
         let .Some(sym) = symbol_entry(all, i) else { assert false; return }
-        assert sym.units == 2 && sym.styles == 2 && sym.name == "A"
+        assert sym.units == 2 && sym.styles.len() == 1 && sym.name == "A"
         assert sym.raw.contains("(circle") && !sym.raw.contains("(extends")
         let .Some((siblings, selected)) = svg_symbols("$dir/A.kicad_sym", "") else { assert false; return }
         assert selected.len() == 1 && siblings[selected[0]].name == "A"
         let .Some(child) = symbol_entry(siblings, selected[0]) else { assert false; return }
-        assert child.raw.contains("(circle") && child.styles == 2
+        assert child.raw.contains("(circle") && child.styles.len() == 1
         let .Some((others, named)) = svg_symbols("$dir/A.kicad_sym", "Base") else { assert false; return }
         assert named.len() == 1 && others[named[0]].name == "Base"
         std.sys.Fs.remove("$dir/Base.kicad_sym")?
         assert svg_symbols("$dir/A.kicad_sym", "").is_none()
     }
-}
-
-test "sym export svg keeps pin labels hidden when revealing pins" {
-    let t = reveal_pins(kicad_sexpr.tree(r#"(symbol "A" (pin_numbers (hide yes)) (symbol "A_1_1" (pin passive line (hide yes))))"#)?)
-    assert (t.find("pin_numbers") ?? .List([])).value("hide", 0) == "yes"
-    let sub = t.find("symbol") ?? .List([])
-    assert (sub.find("pin") ?? .List([])).find("hide").is_none()
 }
 
 test "sym export svg hidden fields enlarge the viewport without adding ink" {
@@ -362,7 +593,7 @@ test "sym export svg hidden fields enlarge the viewport without adding ink" {
                 (symbol "Block_0_1" (rectangle (start -1 -1) (end 1 1) (stroke (width 0.2))))))"#
         let .Some(sym) = symbol_entry(eeschema.symbol_format.read(lib)?, 0) else { assert false; return }
         let file = "/unit.kicad_sch"
-        std.sys.write_text(file, build_synthetic_sch(sym, 1, 1))?
+        std.sys.write_text(file, build_synthetic_sch(sym, sym.shown, sym.own, 1, 1))?
         let opts = kicad_plot.SchematicOptions { background: false, frame: false, library_unit: true }
         let normal = kicad_plot.plot_schematic(file, opts)?
         opts.library_hidden_fields = true
@@ -375,4 +606,46 @@ test "sym export svg hidden fields enlarge the viewport without adding ink" {
         let svg = kicad_plot.write_svg(shown[0].canvas, page, mut font).into_str_lossy()
         assert svg.contains("Block") && !svg.contains("Invisible")
     }
+}
+
+test "sym export svg creates only one output directory level and falls back on non-library files" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.write_text("/w/blocked", "file")?
+        std.sys.write_text("/w/table", "(sym_lib_table (version 7))")?
+        assert ensure_single_dir("/w/out")
+        assert ensure_single_dir("/w/out")
+        assert !ensure_single_dir("/w/new/deep/x")
+        assert !ensure_single_dir("/w/blocked")
+        assert !ensure_single_dir("/w/blocked/x")
+        let .Some((_, sel)) = svg_symbols("/w/table", "") else { assert false; return }
+        assert sel.is_empty()
+        std.sys.write_text("/w/bad.kicad_sym", "not a library")?
+        assert svg_symbols("/w/bad.kicad_sym", "").is_none()
+    }
+}
+
+test "the fields of a library symbol are what KiCad's parser leaves of them" {
+    let t = kicad_sexpr.tree(r#"(symbol "S" (property "value" "x" (at 1 2 0)) (property "A" "1") (property "A" "2") (property "ki_keywords" "k")
+        (property "ki_locked" "") (property "Description" "old" (at 9 9 0)) (property "ki_description" "told") (symbol "S_1_1"))"#)?
+    let out = with_known_fields(t)
+    let names: Vec<str> = []
+    for x in out.items() { if x.head() == "property" { names.push("${x.arg(0)}=${x.arg(1)}") } }
+    assert names == ["Reference=", "Value=x", "Footprint=", "Datasheet=", "Description=told", "A=1", "A_1=2"]
+    assert out.items()[out.items().len() - 1].head() == "symbol"
+}
+
+test "a derived symbol draws its own fields on the parent's drawing, and the page fits those it inherits" {
+    let lib = r#"(kicad_symbol_lib (version 20251024)
+        (symbol "Base" (property "Reference" "U" (at 0 5 0)) (property "Value" "Base" (at 0 1 0)) (property "Far" "far off" (at 40 0 0))
+            (symbol "Base_1_1" (text "${VALUE} ${UNIT}" (at 0 0 0)) (text_box "${VALUE}" (at 0 0 0))))
+        (symbol "Kid" (extends "Base") (property "Reference" "" (at 0 0 0)) (property "Value" "Kid" (at 0 2 0)) (property "Sim.Enable" "${Value}" (at 0 3 0))))"#
+    let all = eeschema.symbol_format.read(lib)?
+    let .Some(i) = eeschema.symbol_format.find(all, "Kid") else { assert false; return }
+    let .Some(sym) = symbol_entry(all, i) else { assert false; return }
+    let (own, inherited) = (std.text.join(sym.own.props, "\n"), std.text.join(sym.whole.props, "\n"))
+    assert sym.own.reference == "" && sym.whole.reference == "U" && sym.apart
+    assert !own.contains("far off") && inherited.contains("far off")
+    assert own.contains("\"Switch Sim.Enable\" \"Kid\"")
+    assert sym.shown.contains(r#"(text "Base ${UNIT}""#) && sym.shown.contains(r#"(text_box "${VALUE}""#)
 }

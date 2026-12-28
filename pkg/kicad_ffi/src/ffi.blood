@@ -298,6 +298,39 @@ pub fn c_mark_saved(doc: u64) -> i32 {
     code
 }
 
+/// Tell the document that its file is as it was at `revision`, for a host that writes it while the document is edited
+/// on. KB_E_INVALID for one that is not reached yet, or older than what is known to be on disk.
+@export("kb_doc_mark_saved_at")
+pub fn c_mark_saved_at(doc: u64, revision: u64) -> i32 {
+    let held = match std.hot.try_box_lease<Session>(doc, KEY) {
+        .Claimed(p) => move p,
+        .Invalid => return E_HANDLE,
+        .Busy => return E_BUSY,
+    }
+    let (lease, s) = move held
+    let now = kicad_doc.sequence(s.source.doc)
+    // A document that was replaced as a whole is saved at a number that it never reaches.
+    let good = revision <= now && (revision >= s.saved || s.saved > now)
+    if good { s.saved = revision }
+    std.hot.box_restore(move lease, move s)
+    if good { OK } else { E_INVALID }
+}
+
+/// The revision that is on disk, whoever wrote it: the host or an agent. Beyond the current one when
+/// none is, and another number each time the whole document was replaced.
+@export("kb_doc_saved_revision")
+pub fn c_saved_revision(doc: u64, mut out: u64) -> i32 {
+    let held = match std.hot.try_box_lease<Session>(doc, KEY) {
+        .Claimed(p) => move p,
+        .Invalid => return E_HANDLE,
+        .Busy => return E_BUSY,
+    }
+    let (lease, s) = move held
+    out = s.saved
+    std.hot.box_restore(move lease, move s)
+    OK
+}
+
 /// Write atomically (temporary file, then rename) and mark saved.
 @export("kb_doc_save")
 pub fn c_save(doc: u64, path: [u8]) -> i32 {
@@ -739,7 +772,7 @@ pub fn c_section(name: [u8], mut uuid_hi: u64, mut uuid_lo: u64) -> i32 {
     uuid_hi = 0
     uuid_lo = 0
     let .Some(n) = utf8(name) else { return E_UTF8 }
-    if n != "general" && n != "layers" && n != "setup" && n != "paper" && n != "title_block" && n != "sheet_instances" && n != "teardrops" { return E_INVALID }
+    if n != "general" && n != "layers" && n != "setup" && n != "paper" && n != "title_block" && n != "sheet_instances" && n != "teardrops" && n != "embedded_files" && n != "embedded_fonts" && n != "net_chains" && n != "variants" { return E_INVALID }
     unpack_id(kicad_doc.section_id(n), mut uuid_hi, mut uuid_lo)
 }
 

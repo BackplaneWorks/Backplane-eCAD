@@ -63,10 +63,65 @@ priv fn parity_participant(b: pcbnew.board.Board, by_uuid: Map<str, u64>, id: st
     near_id
 }
 
-/// A marker and its participants have independent positions. A board-level
-/// marker has no stored item UUID.
+/// Whether an item has the id that stands for none, by which KiCad does not find it again for its report.
+priv fn nameless(b: pcbnew.board.Board, i: u64) -> bool { i != pcbnew.board.NONE && b.items[i].uuid == "00000000-0000-0000-0000-000000000000" }
+
+/// The items a report lists of a finding. As text it lists none at all when the first has no id.
+priv fn told_items(b: pcbnew.board.Board, v: pcbnew.drc.Violation, text: bool) -> Vec<u64> {
+    let all = pcbnew.drc.report_items(v)
+    let out: Vec<u64> = []
+    if text && !all.is_empty() && nameless(b, all[0]) { return out }
+    for i in all { if !nameless(b, i) { out.push(i) } }
+    out
+}
+
+/// A saved id as KIID reads it: up to 8 digits are an old time stamp, and what is no UUID counts as none.
+priv fn read_id(s: str) -> str {
+    let hex = std.bytes.Bytes.with_capacity(32)
+    let low = s.lower()
+    for i in 0..low.len() {
+        let c = low.byte(i)
+        if c >= '0' && c <= '9' || c >= 'a' && c <= 'f' { hex.push_byte(c); continue }
+        if c != '-' || low.len() != 36 || !(i == 8 || i == 13 || i == 18 || i == 23) { return "" }
+    }
+    let digits = hex.into_str_lossy()
+    if !digits.is_empty() && low.len() <= 8 { digits = "${"00000000000000000000000000000000"[0..32 - digits.len()]}$digits" }
+    if digits.len() != 32 { return "" }
+    "${digits[0..8]}-${digits[8..12]}-${digits[12..16]}-${digits[16..20]}-${digits[20..32]}"
+}
+
+/// The id of an item: the saved one, else one made from its place in the file, as the schematic check names its
+/// parts. KiCad draws a new one at each start.
+priv fn told_id(b: pcbnew.board.Board, i: u64) -> str {
+    if i == pcbnew.board.NONE { return kicad_doc.definition_id("pcb-report-board") }
+    let it = b.items[i]
+    let saved = read_id(it.uuid)
+    if saved.is_empty() { kicad_doc.definition_id("pcb-report-${it.node}-0") } else { saved }
+}
+
+/// Matches KiCad's `BOARD_ITEM_INDEX`: each non-nil saved UUID resolves to the
+/// last item bound with that UUID when reporting violation participants.
+priv fn build_uuid_index(b: pcbnew.board.Board) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    for j in 0..b.items.len() {
+        let uid = read_id(b.items[j].uuid)
+        if !uid.is_empty() && uid != "00000000-0000-0000-0000-000000000000" {
+            out.insert(move uid, j)
+        }
+    }
+    move out
+}
+
+priv fn resolve_item(b: pcbnew.board.Board, by_id: Map<str, u64>, i: u64) -> u64 {
+    if i == pcbnew.board.NONE { return i }
+    let uid = read_id(b.items[i].uuid)
+    if uid.is_empty() || uid == "00000000-0000-0000-0000-000000000000" { return i }
+    by_id.lookup(uid) ?? i
+}
+
+/// A marker and its participants have independent positions.
 priv fn participant_json(b: pcbnew.board.Board, i: u64, mut items: std.bytes.Bytes) {
-    let uid = if i == pcbnew.board.NONE { "" } else { b.items[i].uuid.clone() }
+    let uid = told_id(b, i)
     let pt = pcbnew.drc.item_position(b, i)
     let label = pcbnew.drc.item_description(b, i)
     if items.len() > 1 { items.push_byte(',') }
@@ -104,6 +159,21 @@ fn tell_world(mut b: pcbnew.board.Board, path: str) needs { std.sys.Fs, std.sys.
     kicad_plot.tell_board(mut b, file, world_here())
 }
 
+/// The netlist of a schematic from before KiCad 6; none if KiCad would not open it.
+priv fn old_netlist(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { kicad_cli.upgrade.NoUpgrade } {
+    if !kicad_cli.upgrade.is_old_sheet(path) { return .None }
+    // PCB jobs activate a project directory even without a saved project file.
+    let folder = kicad_cli.paths.parent(kicad_cli.paths.from_root(path))
+    let sheets = kicad_cli.upgrade.old_schematic(path, eeschema.erc.symbol_library_files(kicad_cli.erc.library_home(), folder)) catch {
+        kicad_cli.upgrade.NotOpened {} => return .None
+        kicad_cli.upgrade.NoUpgrade { what } => fail kicad_cli.upgrade.NoUpgrade { what }
+    }
+    provide { kicad_cli.upgrade.OldSheets(move sheets) } {
+        let text = kicad_cli.netlist.export_netlist(path, "kicadsexpr", Map.new(), .Some(kicad_cli.erc.packaged_home())) catch { _ => fail kicad_cli.upgrade.NoUpgrade { what: "a sheet" } }
+        .Some(text)
+    }
+}
+
 /// Runs native PCB DRC via `pcbnew.drc` (and `pcbnew.drc_parity` for `--schematic-parity`,
 /// `pcbnew.zone_board` + `pcbnew.polygon` for `--refill-zones` / `--save-board`), including `--variant`.
 pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
@@ -111,7 +181,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     let dest = ""
     let fmt = "report"
     let unit = "mm"
-    let variant = ""
+    let variants: Vec<str> = []
     let inc_err = false
     let inc_warn = false
     let inc_excl = false
@@ -136,7 +206,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
         else if a == "--refill-zones" { refill_zones = true }
         else if a == "--save-board" { save_board = true }
         else if a.starts_with("--variant=") {
-            variant = a[10..a.len()].clone()
+            variants.push(a[10..a.len()].clone())
         } else if a.starts_with("--output=") {
             dest = kicad_cli.paths.portable(a[9..a.len()].clone())
         } else if a.starts_with("--format=") {
@@ -156,7 +226,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
             i += 1
             if a == "--format" { fmt = v.clone() }
             else if a == "--units" { unit = v.clone() }
-            else if a == "--variant" { variant = v.clone() }
+            else if a == "--variant" { variants.push(v.clone()) }
             else if a == "-o" || a == "--output" { dest = kicad_cli.paths.portable(v) }
             else {
                 let eq = v.find("=") ?? 0
@@ -175,7 +245,20 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     let stem = if source.ends_with(".kicad_pcb") { source[0..source.len() - 10].clone() } else { source.clone() }
     if dest.is_empty() { dest = if fmt == "json" { "$stem-drc.json" } else { "$stem-drc.rpt" } }
 
+    // AsKiCad.read_text stops at the first list. Keep the actual bytes for the save check.
+    let saving = refill_zones && save_board
+    let original = if saving {
+        std.sys.Fs.read(path) catch { _ => { std.sys.Stdio.eprintln("Failed to load board"); return BAD_FILE } }
+    } else { std.bytes.of_str("") }
     let pcb_text = std.sys.Fs.read_text(path) catch { _ => { std.sys.Stdio.eprintln("Failed to load board"); return BAD_FILE } }
+    if is_the_board(dest, path) { return 4 }
+    if variants.len() > 1 {
+        for v in variants[0..variants.len() - 1] {
+            let _ = pcbnew.board.parse_variant(pcb_text, v) catch { pcbnew.board.Bad { why } => return error(if why.starts_with("The board has no variant") { why } else { "DRC error: $why" }) }
+        }
+    }
+    let variant = if variants.is_empty() { "" } else { variants[variants.len() - 1].clone() }
+    let given = if save_board { pcb_text.clone() } else { "" }
     if refill_zones {
         pcb_text = match kicad_cli.board_zones.refilled(path, pcb_text, variant) {
             .Ok(s) => move s
@@ -184,6 +267,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     }
     let refilled = if save_board { pcb_text.clone() } else { "" }
     if kicad_cli.plot.lettered(path, pcb_text, variant, .Some(world_here()), defines) is .Some(full) { pcb_text = move full }
+    pcb_text = kicad_cli.upgrade.read_anew(pcb_text)
     let base = if path.ends_with(".kicad_pcb") { path[0..path.len() - 10].clone() } else { path.clone() }
     let project = std.sys.Fs.read_text("$base.kicad_pro") ?? ""
     let rules = std.sys.Fs.read_text("$base.kicad_dru") ?? ""
@@ -206,7 +290,6 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
         std.sys.Stdio.eprintln("DRC incomplete: could not compile custom design rules.\n${pcbnew.rules.told(f, kicad_cli.paths.normalize(file))}")
         return BAD_FILE
     }
-    if refill_zones && save_board { kicad_cli.paths.save_bytes(path, std.bytes.of_str(refilled)) catch { _ => return error("Failed to save refilled board $path") } }
     kicad_plot.drc_fonts(mut state, b, kicad_cli.plot.places_here())
     let result = if all_tracks { pcbnew.drc.check(state, b, .None) } else { pcbnew.drc.check_default(state, b) }
     pcbnew.drc.check_structure(mut result, b, pcb_text, path, .None)
@@ -223,6 +306,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     let rpt_viol = std.bytes.Bytes.new()
     let rpt_unconn = std.bytes.Bytes.new()
     let comments = exclusion_comments(project, b.setup.exclusions)
+    let by_id = build_uuid_index(b)
     for idx in pcbnew.drc.report_order(b, state, result.found) {
         let v = result.found[idx]
         let excluded = v.excluded
@@ -244,7 +328,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
             let ay = v.at.y
             let items_json = std.bytes.Bytes.with_capacity(256)
             items_json.push_byte('[')
-            for id in pcbnew.drc.report_items(v) { participant_json(b, id, mut items_json) }
+            for id in told_items(b, v, false) { participant_json(b, resolve_item(b, by_id, id), mut items_json) }
             items_json.push_byte(']')
             let row = std.bytes.Bytes.with_capacity(items_json.len() + 192)
             row.push_byte('{')
@@ -278,11 +362,11 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
             let head = "[$code]: $msg\n    ${pcbnew.drc.rule_words(b, state, v)}; $how\n"
             if code == "unconnected_items" {
                 rpt_unconn.push_str(head)
-                for id in pcbnew.drc.report_items(v) { participant_rpt(b, id, mut rpt_unconn) }
+                for id in told_items(b, v, true) { participant_rpt(b, resolve_item(b, by_id, id), mut rpt_unconn) }
                 unconn_count += 1
             } else {
                 rpt_viol.push_str(head)
-                for id in pcbnew.drc.report_items(v) { participant_rpt(b, id, mut rpt_viol) }
+                for id in told_items(b, v, true) { participant_rpt(b, resolve_item(b, by_id, id), mut rpt_viol) }
                 viol_count += 1
             }
             if !comment.is_empty() {
@@ -294,14 +378,27 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
 
     let parity_rows: Vec<str> = []
     let parity_count: u64 = 0
+    let compared = false
     let rpt_parity = std.bytes.Bytes.new()
     if sch_parity {
         let sch_path = if path.ends_with(".kicad_pcb") {
             "${path[0..path.len() - 10]}.kicad_sch"
         } else { "$path.kicad_sch" }
-        let sch_exists = std.sys.Fs.exists(sch_path) catch { _ => false }
-        if sch_exists {
-            let knet = kicad_cli.netlist.export_netlist(sch_path, "kicadsexpr", Map.new(), .Some(kicad_cli.erc.packaged_home())) catch { _ => return error("Failed to load $sch_path") }
+        if !(std.sys.Fs.exists(sch_path) ?? false) {
+            let old = "${sch_path[0..sch_path.len() - 10]}.sch"
+            if std.sys.Fs.exists(old) ?? false { sch_path = old }
+        }
+        let knet: Option<str> = .None
+        if sch_path.ends_with(".sch") {
+            knet = old_netlist(sch_path) catch { _ => return error("Failed to load $sch_path") }
+        } else if (std.sys.Fs.exists(sch_path) ?? false) && kicad_cli.plot.why_no_schematic(sch_path, "").is_empty() {
+            knet = .Some(kicad_cli.netlist.export_netlist(sch_path, "kicadsexpr", Map.new(), .Some(kicad_cli.erc.packaged_home())) catch { _ => return error("Failed to load $sch_path") })
+        }
+        if knet is .None {
+            std.sys.Stdio.eprintln("Failed to fetch schematic netlist for parity tests.\nSchematic parity tests require a fully annotated schematic.")
+        }
+        if knet is .Some(knet) {
+            compared = true
             let findings = pcbnew.drc_parity.check_report(mut b, pcb_text, knet)
             let by_uuid: Map<str, u64> = Map.new()
             for j in 0..b.items.len() {
@@ -405,10 +502,158 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
 
     let dir = kicad_cli.paths.parent(dest)
     if !dir.is_empty() { std.sys.Fs.make_dir_all(dir) catch { _ => return error("Failed to create $dir") } }
-    if !kicad_cli.paths.publish_bytes(dest, out.view_of()) { return error("Failed to write $dest") }
+    std.sys.Stdio.write_out("Found $viol_count violations\nFound $unconn_count unconnected items\n${if compared { "Found $parity_count schematic parity issues\n" } else { "" }}") catch { _ => return 4 }
+    // Once more: folders were made and time has passed.
+    if is_the_board(dest, path) { return 4 }
+    if !kicad_cli.paths.publish_bytes(dest, out.view_of()) {
+        std.sys.Stdio.eprintln("Unable to save DRC report to $dest")
+        return 4
+    }
     let total = viol_count + unconn_count + parity_count
-    std.sys.Stdio.write_out("Found $viol_count violations\nFound $unconn_count unconnected items\nSaved DRC Report to $dest\n") catch { _ => return 4 }
+    std.sys.Stdio.write_out("Saved DRC Report to $dest\n") catch { _ => return 4 }
+    if saving {
+        for loss in kicad_cli.upgrade.tail_losses(path, original.view_of()) {
+            std.sys.Stdio.eprintln("Failed to save board: saving would discard $loss.")
+            return 4
+        }
+        let text = saved_board(given, refilled, path, variant) catch { kicad_cli.upgrade.NoUpgrade { what } => {
+            std.sys.Stdio.eprintln("The board keeps its file format and only gets the new fills: unsupported $what")
+            refilled.clone()
+        } }
+        // KiCad would write over what someone else saved in the meantime.
+        let now = std.sys.Fs.read(path) catch { _ => { std.sys.Stdio.eprintln("Failed to save board."); return 4 } }
+        if now != original { std.sys.Stdio.eprintln("Failed to save board: it was changed while DRC ran."); return 4 }
+        kicad_cli.paths.save_bytes(path, std.bytes.of_str(text)) catch { _ => { std.sys.Stdio.eprintln("Failed to save board."); return 4 } }
+        std.sys.Stdio.write_out("Saved board\n") catch { _ => return 4 }
+    }
     if exit_code && total != 0 { 5 } else { 0 }
+}
+
+/// Whether a report at `dest` would replace the board, and says so. KiCad writes it over the board.
+priv fn is_the_board(dest: str, path: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let same = kicad_cli.downgrade.real_path(dest) == kicad_cli.downgrade.real_path(path)
+    if same { std.sys.Stdio.eprintln("Unable to save DRC report to $dest: that is the board") }
+    same
+}
+
+/// The board with what KiCad sets in it when it fills and saves: all zones count as filled, and the text variables of the
+/// project take the place of those the board has kept. Without a project KiCad forgets the board's; here they stay.
+priv fn settled_board(text: str, path: str) -> str needs { std.sys.Fs } fails { kicad_cli.upgrade.NoUpgrade } {
+    let whole = kicad_sexpr.tree(text) catch { _ => fail kicad_cli.upgrade.NoUpgrade { what: "a file that cannot be read" } }
+    let base = if path.ends_with(".kicad_pcb") { path[0..path.len() - 10].clone() } else { path.clone() }
+    let project = std.json.Value.parse(std.sys.Fs.read_text("$base.kicad_pro") ?? "") catch { _ => .Null }
+    let known = project is .Object { .. }
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in whole.parts() {
+        if known && x.is("property") { continue }
+        let fill: Option<kicad_sexpr.Tree> = if x.is("zone") && x.find("keepout").is_none() && x.find("placement").is_none() { x.find("fill") } else { .None }
+        let .Some(f) = fill else { out.push(x.clone()); continue }
+        if f.arg(0) == "yes" { out.push(x.clone()); continue }
+        let row: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("fill"), kicad_sexpr.atom("yes")]
+        for y in f.parts()[1..f.parts().len()] { if y is .List(_) { row.push(y.clone()) } }
+        out.push(x.with("fill", .List(move row)))
+    }
+    let vars: Map<str, str> = Map.new()
+    if project is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != "text_variables" { continue }
+            if values[i] is .Object { keys: names, values: words } { for k in 0..names.len() { if words[k] is .Str { value } { vars.insert(names[k].clone(), value.clone()) } } }
+        }
+    }
+    let names = vars.keys()
+    names.sort()
+    for n in names { out.push(kicad_sexpr.strings("property", [n.clone(), vars.lookup(n) ?? ""])) }
+    kicad_sexpr.Tree.List(move out).pretty()
+}
+
+/// The board file `given` with its zones filled anew, in the format KiCad saves now. `filled` is its own text with the fills.
+priv fn saved_board(given: str, filled: str, path: str, variant: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { kicad_cli.upgrade.NoUpgrade } {
+    if read_back(given)?.value("version", 0) == kicad_cli.upgrade.BOARD_FORMAT {
+        let ready = settled_board(filled, path)?
+        return kicad_cli.upgrade.all_copper(as_written(read_back(kicad_cli.upgrade.upgrade_board_at(ready, path)?)?, read_back(ready)?, .None).pretty())
+    }
+    // The fills of older formats mean something else, so that the format comes first. What KiCad says of them has been said.
+    let now = kicad_cli.upgrade.upgrade_empty_board(given) ?? kicad_cli.upgrade.upgrade_board_at(given, path)?
+    match kicad_cli.board_zones.refilled(path, now, variant, true) {
+        .Ok(text) => {
+            let ready = settled_board(text, path)?
+            let first = read_back(now)?
+            let done = as_written(read_back(kicad_cli.upgrade.upgrade_board_at(ready, path)?)?, read_back(ready)?, .Some(first.clone()))
+            // Read a second time, layers without a name of their own would get one.
+            if first.find("layers") is .Some(l) { done = done.with("layers", l) }
+            kicad_cli.upgrade.all_copper(done.pretty())
+        }
+        .Err(why) => fail kicad_cli.upgrade.NoUpgrade { what: why }
+    }
+}
+
+priv fn read_back(text: str) -> kicad_sexpr.Tree fails { kicad_cli.upgrade.NoUpgrade } {
+    kicad_sexpr.tree(text) catch { _ => fail kicad_cli.upgrade.NoUpgrade { what: "a file that cannot be read" } }
+}
+
+/// The board `done` without what reading it once more has changed: new teardrops keep a first point that `ready` repeats
+/// at the end, and the drawings of footprints are those of `first`, whose points were rounded once.
+priv fn as_written(done: kicad_sexpr.Tree, ready: kicad_sexpr.Tree, first: Option<kicad_sexpr.Tree>) -> kicad_sexpr.Tree {
+    let closed: Set<str> = Set.new()
+    for x in ready.parts() {
+        if !x.is("zone") || !kicad_cli.upgrade.is_teardrop(x) { continue }
+        let pts = corners(x)
+        if pts.len() > 3 && place(pts[0]) == place(pts[pts.len() - 1]) { let _ = closed.insert(outline_key(x, pts)) }
+    }
+    let parts: Map<str, kicad_sexpr.Tree> = Map.new()
+    if first is .Some(f) {
+        // An id that two footprints share tells neither.
+        let seen: Set<str> = Set.new()
+        for x in f.parts() {
+            if !x.is("footprint") { continue }
+            let id = x.value("uuid", 0)
+            if seen.insert(id.clone()) { parts.insert(id, x.clone()) } else { let _ = parts.remove(id) }
+        }
+    }
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in done.parts() {
+        if x.is("zone") && kicad_cli.upgrade.is_teardrop(x) {
+            let pts = corners(x)
+            if pts.len() > 2 && place(pts[0]) != place(pts[pts.len() - 1]) && closed.contains(outline_key(x, pts)) {
+                let ring: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("pts")]
+                for p in pts { ring.push(p.clone()) }
+                ring.push(pts[0].clone())
+                out.push(x.with("polygon", .List([kicad_sexpr.atom("polygon"), .List(move ring)])))
+                continue
+            }
+        }
+        if x.is("footprint") && parts.lookup(x.value("uuid", 0)) is .Some(f) { out.push(drawn_as(x, f)); continue }
+        out.push(x.clone())
+    }
+    .List(move out)
+}
+
+/// The footprint `now` with the drawings of `before`, the same one. The refill can change its pads and zones.
+priv fn drawn_as(now: kicad_sexpr.Tree, before: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    let a = now.parts()
+    let b = before.parts()
+    if a.len() != b.len() { return now.clone() }
+    let out: Vec<kicad_sexpr.Tree> = []
+    for i in 0..a.len() {
+        let drawn = false
+        for w in ["fp_poly", "fp_line", "fp_rect", "fp_circle", "fp_arc", "fp_curve"] { if a[i].is(w) && b[i].is(w) && a[i].value("uuid", 0) == b[i].value("uuid", 0) { drawn = true } }
+        out.push(if drawn { b[i].clone() } else { a[i].clone() })
+    }
+    .List(move out)
+}
+
+priv fn place(xy: kicad_sexpr.Tree) -> str { "${kicad_cli.upgrade.number(xy.arg(0))} ${kicad_cli.upgrade.number(xy.arg(1))}" }
+
+/// Tells a new teardrop, which has no id in the file, by its layer and first corners.
+priv fn outline_key(zone: kicad_sexpr.Tree, pts: [kicad_sexpr.Tree]) -> str { "${zone.value("layer", 0)} ${place(pts[0])} ${place(pts[1])} ${place(pts[2])}" }
+
+/// The corners of a zone's outline.
+priv fn corners(zone: kicad_sexpr.Tree) -> Vec<kicad_sexpr.Tree> {
+    let .Some(p) = zone.find("polygon") else { return [] }
+    let .Some(pts) = p.find("pts") else { return [] }
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in pts.parts() { if x.is("xy") { out.push(x.clone()) } }
+    out
 }
 
 test "pcb drc --variant evaluates board variant rules natively" {
@@ -449,9 +694,41 @@ test "pcb drc --refill-zones refills legacy tstamp zones and errors on bad board
         std.sys.write_text("/legacy.kicad_pcb", pcb)?
         assert run(["--format", "json", "--refill-zones", "--save-board", "-o", "/legacy.json", "/legacy.kicad_pcb"]) == 0
         let saved = std.sys.Fs.read_text("/legacy.kicad_pcb")?
-        assert saved.contains("(filled_polygon (layer \"B.Cu\")")
+        assert saved.contains("(version 20261031)") && saved.contains("(filled_polygon\n\t\t\t(layer \"B.Cu\")")
         std.sys.write_text("/broken.kicad_pcb", "(kicad_pcb (broken")?
         assert run(["--format", "json", "--refill-zones", "-o", "/broken.json", "/broken.kicad_pcb"]) != 0
+    }
+}
+
+test "a saved board has its zones marked as filled and the project's variables" {
+    provide { std.sys.MemFs() } {
+        let board = "(kicad_pcb (property \"A\" \"old\") (property \"GONE\" \"1\") (zone (layer \"F.Cu\") (fill (thermal_gap 0.5))) (zone (layer \"B.Cu\") (keepout (tracks allowed)) (fill (thermal_gap 0.5))))"
+        let alone = settled_board(board, "/a.kicad_pcb")?
+        assert alone.contains("\"GONE\"") && alone.split("(fill yes").len() == 2
+        std.sys.write_text("/a.kicad_pro", "{\"text_variables\": {\"B\": \"2\", \"A\": \"new\"}}")?
+        let done = settled_board(board, "/a.kicad_pcb")?
+        assert !done.contains("GONE") && !done.contains("\"old\"") && done.contains("(property \"A\" \"new\")") && done.contains("(property \"B\" \"2\")")
+    }
+}
+
+test "a saved board keeps the closing points of new teardrops and the drawings of the first reading" {
+    let done = kicad_sexpr.tree("(b (zone (layer \"F.Cu\") (attr (teardrop (type padvia))) (polygon (pts (xy 1 1) (xy 2 1) (xy 2 2)))) (zone (layer \"F.Cu\") (attr (teardrop (type padvia))) (polygon (pts (xy 5 1) (xy 2 1) (xy 2 2)))) (footprint \"A\" (uuid \"f\") (fp_line (x 2)) (pad (x 2))) (footprint \"B\" (uuid \"g\") (fp_line (x 2))) (footprint \"C\" (uuid \"g\") (fp_line (x 3))))")?
+    let ready = kicad_sexpr.tree("(b (zone (layer \"F.Cu\") (attr (teardrop (type padvia))) (polygon (pts (xy 1.000000 1) (xy 2 1) (xy 2 2) (xy 1.000000 1)))) (zone (layer \"F.Cu\") (attr (teardrop (type padvia))) (polygon (pts (xy 5 1) (xy 2 1) (xy 2 2)))))")?
+    let first = kicad_sexpr.tree("(b (footprint \"A\" (uuid \"f\") (fp_line (x 1)) (pad (x 1))) (footprint \"B\" (uuid \"g\") (fp_line (x 1))) (footprint \"C\" (uuid \"g\") (fp_line (x 1))))")?
+    let out = as_written(done, ready, .Some(first)).pretty()
+    assert out.split("(xy 1 1)").len() == 3 && out.split("(xy 5 1)").len() == 2
+    assert out.split("(x 1)").len() == 2 && out.split("(x 2)").len() == 3 && out.contains("(x 3)")
+}
+
+test "pcb drc does not put its report over the board" {
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture(), std.sys.Env.Empty, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic } {
+        let board = "(kicad_pcb (version 20261031) (generator \"pcbnew\") (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal) (25 \"Edge.Cuts\" user)))"
+        std.sys.Fs.make_dir_all("/d")?
+        std.sys.write_text("/d/a.kicad_pcb", board)?
+        assert run(["-o", "/d/a.kicad_pcb", "/d/a.kicad_pcb"]) == 4
+        assert run(["--refill-zones", "--save-board", "-o", "/d/../d/a.kicad_pcb", "/d/a.kicad_pcb"]) == 4
+        assert run(["-o", "/d/new/../a.kicad_pcb", "/d/a.kicad_pcb"]) == 4
+        assert std.sys.Fs.read_text("/d/a.kicad_pcb")? == board
     }
 }
 
@@ -639,6 +916,19 @@ test "pcb drc message_of delegates to pcbnew.drc.words" {
     }
 }
 
+test "pcb drc names nets and items of an old board as KiCad reads them" {
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture(), std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Process.Test, std.tasks.Tasks.Deterministic } {
+        let pcb = "(kicad_pcb (version 20171130) (host pcbnew 5.1) (layers (0 F.Cu signal) (31 B.Cu signal)) (net 0 \"\") (net 1 /~RST~) (net 2 A) (segment (start 0 0) (end 5 0) (width 0.2) (layer F.Cu) (net 1) (tstamp 5A0B1C2D)) (segment (start 0 0.25) (end 5 0.25) (width 0.2) (layer F.Cu) (net 2) (tstamp 5A0B1C2E)))"
+        std.sys.Fs.write("/old.kicad_pcb", std.bytes.of_str(pcb))?
+        assert run(["--format", "json", "-o", "/old.json", "/old.kicad_pcb"]) == 0
+        let said = std.sys.Fs.read_text("/old.json")?
+        assert said.contains("[/~{RST}]") && !said.contains("~RST~")
+        assert said.contains("00000000-0000-0000-0000-00005a0b1c2d") && !said.contains("5A0B1C2D")
+        // The board itself stays as it was.
+        assert std.sys.Fs.read_text("/old.kicad_pcb")? == pcb
+    }
+}
+
 test "pcb drc supports --flag=value options and exits 3 on missing board" {
     provide { std.sys.MemFs(), std.sys.Stdio.Capture(), std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Process.Test, std.tasks.Tasks.Deterministic } {
         assert run(["-o", "/out.rpt", "/missing.kicad_pcb"]) == 3
@@ -647,5 +937,48 @@ test "pcb drc supports --flag=value options and exits 3 on missing board" {
         assert run(["--format=json", "--units=in", "--output=/eq.json", "--define-var=FOO=bar", "/ok.kicad_pcb"]) == 0
         let out = std.sys.Fs.read_text("/eq.json") ?? ""
         assert out.contains("\"coordinate_units\": \"in\"")
+        let vpcb = "(kicad_pcb (version 20241229) (generator pcbnew)\n  (layers (0 \"F.Cu\" signal) (31 \"B.Cu\" signal))\n  (variants (variant (name \"Var1\") (description \"one\")))\n  (net 0 \"\")\n)\n"
+        std.sys.Fs.write("/var.kicad_pcb", std.bytes.of_str(vpcb))?
+        assert run(["--format=json", "--variant", "BadVar", "--variant", "Var1", "-o", "/v.json", "/var.kicad_pcb"]) == 1
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("The board has no variant named 'BadVar'.")
+    }
+}
+
+test "an item saved without an id has one in the report" {
+    let b = pcbnew.board.parse(r#"(kicad_pcb (version 20240108) (net 0 "") (segment (start 1 1) (end 5 1) (width 0.2) (layer "F.Cu") (net 0)) (segment (start 1 2) (end 5 2) (width 0.2) (layer "F.Cu") (net 0)) (segment (start 1 3) (end 5 3) (width 0.2) (layer "F.Cu") (net 0) (uuid "00000000-0000-4000-8000-000000000001")))"#)?
+    let ids: Vec<str> = []
+    for i in 0..b.items.len() { if b.items[i].kind == .Track { ids.push(told_id(b, i)) } }
+    assert ids.len() == 3 && ids[0].len() == 36 && ids[1].len() == 36 && ids[0] != ids[1]
+    assert ids[2] == "00000000-0000-4000-8000-000000000001" && told_id(b, pcbnew.board.NONE).len() == 36
+}
+
+test "a saved id is read as KiCad reads it" {
+    assert read_id("5B22134F") == "00000000-0000-0000-0000-00005b22134f" && read_id("1f") == "00000000-0000-0000-0000-00000000001f"
+    assert read_id("9CCEEC0F-0ebc-5d6e-bf3e-1d867b849734") == "9cceec0f-0ebc-5d6e-bf3e-1d867b849734"
+    assert read_id("9cceec0f0ebc5d6ebf3e1d867b849734") == "9cceec0f-0ebc-5d6e-bf3e-1d867b849734"
+    assert read_id("").is_empty() && read_id("0-0-0-0-000000000500").is_empty() && read_id("not-an-id").is_empty()
+}
+
+test "pcb drc resolves duplicate item UUIDs to the last bound item as KiCad does" {
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture(), std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Process.Test, std.tasks.Tasks.Deterministic } {
+        let pcb = r#"(kicad_pcb (version 20240108) (generator "pcbnew")
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (36 "B.SilkS" user) (37 "F.SilkS" user) (38 "B.Mask" user) (39 "F.Mask" user))
+  (net 0 "") (net 1 "GND")
+  (footprint "Test:SW" (layer "F.Cu") (uuid "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa") (at 10 10)
+    (property "Reference" "SW1" (at 0 0) (layer "F.SilkS") (uuid "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"))
+    (pad "4" thru_hole circle (at 0 0) (size 1.2 1.2) (drill 0.9) (layers "*.Cu" "*.Mask") (net 1 "GND") (uuid "23616150-7ca8-4c62-9a81-a76026f2f92b"))
+    (pad "4" smd rect (at 0.6 0.15) (size 1 1.5) (layers "F.Cu" "F.Mask" "F.Paste") (net 1 "GND") (uuid "23616150-7ca8-4c62-9a81-a76026f2f92b"))
+  )
+  (gr_line (start 9 10) (end 11 10) (stroke (width 0.15) (type solid)) (layer "B.SilkS") (uuid "cccccccc-cccc-4ccc-8ccc-cccccccccccc"))
+)"#
+        std.sys.Fs.write("/dup.kicad_pcb", std.bytes.of_str(pcb))?
+        assert run(["--format", "json", "--severity-all", "-o", "/dup.json", "/dup.kicad_pcb"]) == 0
+        let js = std.sys.Fs.read_text("/dup.json")?
+        assert js.contains("Pad 4 [GND] of SW1 on F.Cu") && !js.contains("PTH pad 4")
+        assert js.contains("10.6") && js.contains("10.15")
+        assert run(["--format", "report", "--severity-all", "-o", "/dup.rpt", "/dup.kicad_pcb"]) == 0
+        let rpt = std.sys.Fs.read_text("/dup.rpt")?
+        assert rpt.contains("Pad 4 [GND] of SW1 on F.Cu") && !rpt.contains("PTH pad 4")
+        assert rpt.contains("10.6000 mm, 10.1500 mm")
     }
 }

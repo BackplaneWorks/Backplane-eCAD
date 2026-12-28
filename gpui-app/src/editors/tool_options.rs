@@ -1,5 +1,6 @@
 //! The strip above the canvas with the settings of the tool in hand: shapes and line widths, what
 //! a zone joins and how, what a rule area keeps out, track and via sizes.
+use crate::editors::arc_draw::ArcDraw;
 use crate::editors::tools::{GraphicKind, Keepout, Mode, NOTES, Plate, Tools, Way};
 use crate::engine::{LayerInfo, dimensions::Kind, length};
 use crate::theme::{Theme, layer_color};
@@ -43,8 +44,12 @@ pub enum Opt {
     Another,
     Solid,
     FillPolygon,
+    /// How arcs are drawn.
+    ArcBy(ArcDraw),
     /// Sizes come from the net's class.
     ClassSizes,
+    /// The width comes from the track that a new one starts on.
+    StartingWidth,
     /// As long as the other half of the pair.
     Partner,
     /// Both halves of the pair at once.
@@ -63,11 +68,11 @@ const SHAPES: [(GraphicKind, Icon, &str); 8] = [
     (GraphicKind::Line, Icon::Line, "Line: click each corner, Esc to stop"),
     (GraphicKind::Rect, Icon::Rectangle, "Rectangle: two corners"),
     (GraphicKind::Circle, Icon::Circle, "Circle: centre, then radius"),
-    (GraphicKind::Arc, Icon::Arc, "Arc: centre, start, end. / takes the other way round"),
+    (GraphicKind::Arc, Icon::Arc, "Arc: the next choice says how it is drawn"),
     (GraphicKind::Curve, Icon::Bezier, "Curve: start, its handle, end, its handle, and on from there. Esc to stop"),
     (GraphicKind::Ellipse, Icon::Ellipse, "Ellipse: two corners of the box around it"),
     (GraphicKind::EllipseArc, Icon::EllipseArc, "Elliptical arc: two corners of the box, then start and end"),
-    (GraphicKind::Poly, Icon::Polygon, "Polygon: click each corner, Enter to close"),
+    (GraphicKind::Poly, Icon::Polygon, "Polygon: click each corner, double-click or End to close"),
 ];
 
 const WRITTEN: [(Option<Plate>, Icon, &str); 5] = [
@@ -131,7 +136,9 @@ impl Opt {
             Another => "Another layer",
             Solid => "Solid pads",
             FillPolygon => "Fill",
+            ArcBy(by) => by.label(),
             ClassSizes => "Net class sizes",
+            StartingWidth => "Starting track width",
             RuleArea(_) => "Rule area",
             NoTracks => "Tracks",
             NoVias => "Vias",
@@ -167,6 +174,9 @@ impl Opt {
         if *self == Width && tools.layer == NOTES && tools.graphic_width == 0. {
             return "default".into();
         }
+        if let Some(mm) = tools.running.filter(|_| *self == TrackWidth) {
+            return shown(mm, mils);
+        }
         if let Some(mm) = self.size(tools) {
             return shown(*mm, mils);
         }
@@ -191,10 +201,11 @@ impl Opt {
             let rules = &mut tools.rules;
             if *self == ViaSize {
                 (rules.via_size, rules.via_drill) = (size, other);
+                tools.own_sizes = true;
             } else {
                 (rules.pair_width, rules.pair_gap) = (size, other);
+                tools.choose_pair_sizes();
             }
-            tools.own_sizes = true;
             return Ok(());
         }
         if self.size(tools).is_some() {
@@ -211,7 +222,13 @@ impl Opt {
             if let Some(field) = self.size(tools) {
                 *field = mm;
             }
-            tools.own_sizes |= matches!(self, TrackWidth | PairWidth | PairGap | ViaSize | ViaDrill);
+            if *self == TrackWidth {
+                tools.choose_sizes();
+            }
+            tools.own_sizes |= matches!(self, ViaSize | ViaDrill);
+            if matches!(self, PairWidth | PairGap) {
+                tools.choose_pair_sizes();
+            }
             return Ok(());
         }
         match self {
@@ -252,7 +269,13 @@ impl Opt {
             Around(way) => tools.way = *way,
             PairsStay => flip(&mut tools.alone),
             RemoveLoops => flip(&mut tools.keep_loops),
-            ClassSizes => tools.own_sizes = !tools.own_sizes,
+            ClassSizes => {
+                if *tools.mode() == Mode::Pair {
+                    tools.own_pair_sizes = !tools.own_pair_sizes;
+                } else {
+                    tools.own_sizes = !tools.own_sizes;
+                }
+            }
             Partner => {
                 flip(&mut tools.tune.partner);
                 tools.tune.pair = false;
@@ -275,7 +298,10 @@ impl Opt {
             },
             FillPolygon => flip(&mut tools.fill_polygon),
             Solid => flip(&mut tools.zone.solid),
-            RuleArea(on) => tools.zone.keepout = on.then(|| tools.zone.keepout.clone().unwrap_or_default()),
+            RuleArea(on) => {
+                tools.zone.thieving = false;
+                tools.zone.keepout = on.then(|| tools.zone.keepout.clone().unwrap_or_default());
+            }
             NoTracks | NoVias | NoPads | NoCopper | NoFootprints => {
                 let no = tools.zone.keepout.get_or_insert_with(Keepout::default);
                 flip(match self {
@@ -296,15 +322,17 @@ impl Opt {
             Shape(kind) => *tools.mode() == Mode::Graphic(*kind),
             Measures(kind) => *tools.mode() == Mode::Dimension(*kind),
             Around(way) => tools.way == *way,
+            ArcBy(by) => tools.arc_way() == *by,
             PairsStay => !tools.alone,
             RemoveLoops => !tools.keep_loops,
-            ClassSizes => !tools.own_sizes,
+            ClassSizes => if *tools.mode() == Mode::Pair { !tools.own_pair_sizes } else { !tools.own_sizes },
+            StartingWidth => tools.starting_width,
             Partner => tools.tune.partner,
             Both => tools.tune.pair,
             Also(layer) => tools.layer == *layer || tools.zone.layers.contains(layer),
             Solid => tools.zone.solid,
             FillPolygon => tools.fill_polygon,
-            RuleArea(on) => no.is_some() == *on,
+            RuleArea(on) => !tools.zone.thieving && no.is_some() == *on,
             NoTracks => no.is_some_and(|n| n.tracks),
             NoVias => no.is_some_and(|n| n.vias),
             NoPads => no.is_some_and(|n| n.pads),
@@ -338,6 +366,7 @@ pub fn typed(tools: &Tools, board: bool) -> Vec<Opt> {
         Mode::Via => vec![ViaSize, ViaDrill],
         Mode::Zone if !board => vec![],
         Mode::Zone if tools.zone.keepout.is_some() => vec![Name],
+        Mode::Zone if tools.zone.thieving => vec![Clearance, MinWidth],
         Mode::Zone if !tools.layer.ends_with(".Cu") => vec![MinWidth, Name],
         Mode::Zone => vec![Net, Clearance, MinWidth, ThermalGap, Spoke, Priority, Name],
         _ => vec![],
@@ -429,6 +458,25 @@ pub fn render(
                 .on_mouse_down(MouseButton::Left, press(Shape(k)))
         });
         bar = bar.child(group().gap(px(2.)).children(shapes)).child(rule());
+        if kind == GraphicKind::Arc {
+            let now = tools.arc_way();
+            let next = ArcBy(now.next());
+            bar = bar.child(
+                div()
+                    .id(id(&next))
+                    .px_1()
+                    .h(px(22.))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(t.rule())
+                    .hover(move |s| s.bg(t.hover()))
+                    .tooltip(tooltip(format!("{}. Click for the next way", now.said()), Some("Alt+/"), t))
+                    .on_mouse_down(MouseButton::Left, press(next))
+                    .child(now.label()),
+            );
+        }
         if !board && kind == GraphicKind::Poly {
             bar = bar.child(check(FillPolygon, FillPolygon.label().into(), "Fill the polygon with its outline color".into(), None));
         }
@@ -467,6 +515,8 @@ pub fn render(
         });
         bar = bar.child(group().gap(px(2.)).children(ways)).child(rule());
         bar = bar.child(check(ClassSizes, ClassSizes.label().into(), "Take widths and vias from the net's class".into(), None));
+        let tip = "A track that starts on another one is as wide as that";
+        bar = bar.child(check(StartingWidth, StartingWidth.label().into(), tip.into(), None));
         let tip = "Dragging a track of a differential pair moves the other half along";
         bar = bar.child(check(PairsStay, PairsStay.label().into(), tip.into(), None));
         let tip = "Remove redundant tracks when a new route connects the same points";
@@ -522,7 +572,7 @@ pub fn render(
             ),
         );
     }
-    if *tools.mode() == Mode::Zone {
+    if *tools.mode() == Mode::Zone && !tools.zone.thieving {
         if tools.zone.keepout.is_none() && tools.layer.ends_with(".Cu") {
             bar = bar.child(check(Solid, Solid.label().into(), "Join pads without thermal spokes".into(), None));
         }
@@ -636,5 +686,42 @@ mod tests {
         assert!(!NoCopper.on(&tools));
         RuleArea(false).press(&mut tools);
         assert!(typed(&tools, true).contains(&Net));
+    }
+
+    #[test]
+    fn copper_thieving_hides_incompatible_options_and_clears_on_toolbar_switch() {
+        let mut tools = Tools::default();
+        tools.layer = "F.Cu".into();
+        tools.zone.net = "GND".into();
+        tools.zone.name = "PowerPour".into();
+        tools.zone.solid = true;
+        tools.zone.layers = vec!["B.Cu".into()];
+        tools.zone.priority = 4;
+        tools.zone.thieving = true;
+        tools.set_mode(Mode::Zone);
+
+        // Thieving hides Net, ThermalGap, Spoke, Priority, Name, and neither Zone nor RuleArea is active.
+        assert_eq!(typed(&tools, true), [Clearance, MinWidth]);
+        assert!(!RuleArea(false).on(&tools));
+        assert!(!RuleArea(true).on(&tools));
+
+        // Toolbar Rule Area clears thieving and activates keepout.
+        assert!(RuleArea(true).press(&mut tools));
+        assert!(!tools.zone.thieving);
+        assert!(tools.zone.keepout.is_some());
+        assert!(RuleArea(true).on(&tools));
+        assert_eq!(typed(&tools, true), [Name]);
+
+        // Toolbar Zone clears thieving & keepout and preserves the user's prior normal zone settings.
+        tools.zone.thieving = true;
+        assert!(RuleArea(false).press(&mut tools));
+        assert!(!tools.zone.thieving);
+        assert!(tools.zone.keepout.is_none());
+        assert!(RuleArea(false).on(&tools));
+        assert_eq!(tools.zone.net, "GND");
+        assert_eq!(tools.zone.name, "PowerPour");
+        assert!(tools.zone.solid);
+        assert_eq!(tools.zone.layers, vec!["B.Cu".to_owned()]);
+        assert_eq!(tools.zone.priority, 4);
     }
 }

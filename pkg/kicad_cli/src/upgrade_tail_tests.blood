@@ -1,0 +1,92 @@
+namespace kicad_cli.upgrade;
+
+test "board and schematic upgrades refuse a trailing list even with force" {
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture(), std.sys.Env.Empty, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic } {
+        provide { kicad_cli.kicad_text.AsKiCad() } {
+            for kind in ["pcb", "sch"] {
+                let file = "/a.kicad_$kind"
+                let root = if kind == "pcb" { "(kicad_pcb (version 20241229) (generator pcbnew))" }
+                    else { r#"(kicad_sch (version 20250114) (generator "eeschema") (uuid "10000000-0000-0000-0000-000000000000") (paper "A4") (lib_symbols))"# }
+                let raw = "$root\n# note (mm)\n(extra data)"
+                std.sys.write_text(file, "$root\n# note (mm)")?
+                assert kicad_cli.main.run_cli([kind.clone(),"upgrade",file.clone()]) == 0
+                assert is_current(std.sys.Fs.read_text(file)?, kind == "pcb")
+                std.sys.write_text(file, raw)?
+                assert kicad_cli.main.run_cli([kind.clone(),"upgrade",file.clone()]) == 2
+                assert kicad_cli.main.run_cli([kind.clone(),"upgrade",file.clone(),"--force"]) == 2
+                assert kicad_cli.main.run_cli([kind.clone(),"upgrade","--force",file.clone()]) == 2
+                assert std.sys.Fs.read(file)? == std.bytes.of_str(raw)
+                let (args, allow) = loss_choice([kind.clone(),"upgrade",ALLOW_LOSS,file.clone()])
+                assert kicad_cli.main.run_cli(args, allow) == 0
+                let saved = std.bytes.to_str(std.sys.Fs.read(file)?)?
+                assert !saved.contains("extra data")
+                assert is_current(saved, kind == "pcb")
+                std.sys.write_text(file, "$saved\n(extra data)")?
+                assert kicad_cli.main.run_cli([kind.clone(),"upgrade",file.clone()]) == 0
+                assert kicad_cli.main.run_cli([kind.clone(),"upgrade","--force",file.clone()]) == 2
+                assert std.sys.Fs.read(file)? == std.bytes.of_str("$saved\n(extra data)")
+                std.sys.write_text(file, "\u{FEFF}$raw")?
+                assert kicad_cli.main.run_cli([kind.clone(),"upgrade","--force",file.clone()]) != 0
+                assert std.sys.Fs.read(file)? == std.bytes.of_str("\u{FEFF}$raw")
+            }
+        }
+    }
+}
+
+// Append a second list after the initial read, invisible through AsKiCad.
+priv layer AppendDuringCheck(): std.sys.Fs needs { std.sys.Fs } {
+    fn read_text(p: str) -> str fails { std.sys.IoError, std.Malformed } {
+        let text = std.sys.Fs.read_text(p)?
+        if p == "/a.kicad_pcb" { std.sys.Fs.write(p, std.bytes.of_str("$text\n(extra data)"))? }
+        move text
+    }
+    ..
+}
+
+test "DRC leaves trailing lists intact whether present at entry or appended during the check" {
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture(), std.sys.Env.Empty, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic } {
+        let path = "/a.kicad_pcb"
+        let root = r#"(kicad_pcb (version 20241229) (generator pcbnew) (layers (0 "F.Cu" signal) (31 "B.Cu" signal)))"#
+        let raw = "$root\n(extra data)"
+        provide { kicad_cli.kicad_text.AsKiCad() } {
+            std.sys.write_text(path, raw)?
+            assert kicad_cli.drc.run(["--refill-zones","-o","/a.rpt",path.clone()]) == 0
+            assert kicad_cli.drc.run(["--refill-zones","--save-board","-o","/a.rpt",path.clone()]) == 4
+            assert std.sys.Fs.read(path)? == std.bytes.of_str(raw)
+            std.sys.write_text(path, root)?
+            provide { AppendDuringCheck() } {
+                assert kicad_cli.drc.run(["--refill-zones","--save-board","-o","/a.rpt",path.clone()]) == 4
+            }
+            assert std.sys.Fs.read(path)? == std.bytes.of_str(raw)
+        }
+    }
+}
+
+priv layer TailBridge(): std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> Option<str> {
+        if name == "BLOOD_KICAD_BRIDGE" { return .Some("/sentinel") }
+        std.sys.Env.var(name)
+    }
+    ..
+}
+
+test "non UTF-8 drawings with a trailing list never reach the bridge for an in-place write" {
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture(), std.sys.Env.Empty, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic } {
+        provide { TailBridge(), kicad_cli.kicad_text.AsKiCad() } {
+            for kind in ["pcb", "sch"] {
+                let file = "/a.kicad_$kind"
+                let raw = std.bytes.of_str("(kicad_$kind (version 20241229) (unknown \"")
+                raw.push(0xff)
+                for c in std.bytes.of_str("\"))\n(extra data)") { raw.push(c) }
+                std.sys.Fs.write(file, raw)?
+                let args = [kind.clone(), "upgrade", "--force", file.clone()]
+                assert kicad_cli.unreadable.verdict(args) is .Leave(_)
+                assert kicad_cli.main.run_cli(args) == 2
+                if kind == "pcb" {
+                    assert kicad_cli.main.run_cli(["pcb","drc","--refill-zones","--save-board",file.clone()]) == 4
+                }
+                assert std.sys.Fs.read(file)? == raw
+            }
+        }
+    }
+}

@@ -48,7 +48,7 @@ fn BoardPlot.item_spread(mut b: BoardPlot, t: Thing, part: u64, layer: u64, fine
     }
     if kind == "gr_text" || kind == "fp_text" || kind == "property" {
         b.words_hull(t.node, b.d.said(t.node, if kind == "gr_text" { 0 } else { 1 }), part, layer, mut out)?
-    } else if is_text_box(kind) { b.box_area(t.node, part, mut out)? } else if kind == "table" || kind == "drill_chart" {
+    } else if is_text_box(kind) { b.box_area(t.node, part, mut out)? } else if kind == "table" || kind == "drill_chart" || kind == "stackup_table" {
         for l in b.table_lines(t.node, part)? { out.oval(l.0, l.1, b.d.length(b.d.kid(l.2, "stroke"), "width"), b.error, 0) }
         for c in b.table_cells(t.node) { b.text_areas(c, b.d.said(c, 0), part, layer, mut out)? }
     } else if kind == "dimension" { b.graphic_polys(t.node, t.on, part, layer, 0, mut out)? } else {
@@ -112,7 +112,7 @@ fn BoardPlot.pad_spread(mut b: BoardPlot, k: u64, x: u64, layer: u64, more: i64,
     b.error = coarse
     let angle = b.d.real(b.d.kid(i, "at"), 2)
     one.place(angle, plus(b.parts[k].world(b.d.spot(i, "at")), spin_about(f.offset, P { x: 0, y: 0 }, angle)))
-    if more > 0 { one = one.grown(more, .Round, coarse).fractured() }
+    if more != 0 { one = one.grown(more, if more > 0 { .Round } else { .Miter }, coarse).fractured() }
     out.append(one)
 }
 
@@ -168,6 +168,19 @@ fn yards(b: pcbnew.board.Board, layer: u64) -> PolySet {
         if !one.polys.is_empty() { out.append(one.simplified().grown(-5000, .Miter, 5000)) }
     }
     out
+}
+
+/// Names the project lacks are read from the board's own list, what its project said when it was saved. KiCad does so for its
+/// statistics, and in no plot.
+pub fn BoardPlot.read_kept_vars(mut b: BoardPlot) {
+    let k: u64 = 2
+    while k < b.d.n[0].after {
+        if b.d.name(k) == "property" {
+            let name = b.d.word(k, 0)
+            if !b.vars.contains(name) { b.vars.insert(name, b.d.word(k, 1)) }
+        }
+        k = b.d.n[k].after
+    }
 }
 
 /// The areas of the outer copper layers, less the holes when `drilled`, and what the parts on either side take. Pads

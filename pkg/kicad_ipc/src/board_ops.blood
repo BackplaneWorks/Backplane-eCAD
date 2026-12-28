@@ -49,7 +49,9 @@ priv fn replace_board_text(mut d: Open, move updated: str) -> Option<Reply> {
     d.settled_seq = 18446744073709551615
     d.settled_nets = Map.new()
     d.synced = 0
-    d.saved = 18446744073709551615
+    // Not on disk at any revision. Another number each time, so that who writes the file can tell that what they
+    // have is from before.
+    d.saved = if d.saved > kicad_doc.sequence(d.src.doc) && d.saved > 9223372036854775808 { d.saved - 1 } else { 18446744073709551615 }
     .None
 }
 

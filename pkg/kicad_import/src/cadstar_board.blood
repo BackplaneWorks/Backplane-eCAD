@@ -14,6 +14,11 @@ struct CadBoard {
     layout: Vec<u64>, tech: Vec<u64>, to: Map<str, i64>, planes: Vec<str>, halved: str = ""
     library: Vec<CadPart> = [], kind_of: Map<str, u64>, placed: Map<str, u64>, groups: Map<str, u64>, nets: Map<str, u64>, net_list: Vec<(str, u64)>, net_node: Map<str, u64>
     space: i64 = 0, making: Vec<Drawn> = [], told: Set<str>, drops: bool = false, areas: Vec<(str, u64)>
+    /// A list with nothing in it, for the codes that the file does not have.
+    none: u64
+    font: kicad_plot.Font, places: kicad_plot.FontPlaces
+    /// The texts by where they are in the file, and the project's variables that come of them.
+    read: Map<u64, str>, files: Map<str, str>
 }
 
 fn halved(v: i64) -> i64 { if v < 0 { -((-v + 1) / 2) } else { (v + 1) / 2 } }
@@ -81,7 +86,7 @@ fn CadBoard.sheet(o: CadBoard, id: str, usual: (i64, str, f64, f64)) -> (i64, st
     if !made.1.is_empty() {
         let m = o.materials.lookup(made.1) ?? fail broken("")
         out.1 = o.c.s(m, 1); out.2 = o.c.power(m, "RELPERMIT"); out.3 = o.c.power(m, "LOSSTANGENT")
-        if out.1 == "Not specified" { fail broken("") }
+        if out.1 == "Not specified" || !std.f64.is_finite(out.2) || !std.f64.is_finite(out.3) { fail broken("") }
     }
     if made.0 != 0 { out.0 = cad_size(made.0, 10000) }
     out
@@ -233,15 +238,20 @@ fn CadBoard.layer_set(o: CadBoard, id: str) -> Layers fails { Broken } {
     match o.kind(id) {
         "ALLDOC" => docs, "ALLELEC" => copper,
         "ALLLAYER" => copper.either(docs).either(layers_of([F_MASK, B_MASK, F_SILK, B_SILK, F_ADHES, B_ADHES, F_PASTE, B_PASTE])),
+        "NOLAYER" => layers_of([]),
         _ => layers_of([o.layer(id)?]),
     }
 }
 
 /// The spacing of a rule, 0 when the file has none.
-fn CadBoard.spacing(mut o: CadBoard, id: str) -> i64 {
-    if o.spaces.lookup(id) is .Some(k) { return cad_size(o.c.n(k, 1), -1) }
+fn CadBoard.spacing_opt(mut o: CadBoard, id: str) -> Option<i64> {
+    if o.spaces.lookup(id) is .Some(k) { return .Some(cad_size(o.c.n(k, 1), -1)) }
     o.b.tell(1, "Design rule $id was not found. This was ignored.")
-    0
+    .None
+}
+
+fn CadBoard.spacing(mut o: CadBoard, id: str) -> i64 {
+    o.spacing_opt(id) ?? 0
 }
 
 fn CadBoard.set_groups(mut o: CadBoard) fails { Broken } {
@@ -289,8 +299,9 @@ fn CadBoard.lock_groups(mut o: CadBoard) fails { Broken } {
 }
 
 /// A board of CADSTAR's. `map` says where layers are to go; `told` gets what KiCad says before it gives up.
-pub fn read_cadstar(d: [u8], map: Vec<(str, str)>, mut told: Vec<str>) -> Board fails { Broken } {
-    let c = read_cadstar_lists(d)?
+/// `told` and `said` are the notes and what KiCad says of fonts, for a board that cannot be read.
+pub fn read_cadstar(d: [u8], map: Vec<(str, str)>, mut told: Vec<str>, mut said: Vec<str>, source: str = "", places: kicad_plot.FontPlaces = kicad_plot.FontPlaces {}) -> Board needs { std.sys.Fs } fails { Broken } {
+    let c = read_cadstar_lists(d, source)?
     let assigned = c.all(0, "ASSIGNMENTS")
     let (defs, codes, tech): (Vec<u64>, Vec<u64>, Vec<u64>) = ([], [], [])
     for a in assigned { for k in c.all(a, "LAYERDEFS") { defs.push(k) }; for k in c.all(a, "CODEDEFS") { codes.push(k) }; for k in c.all(a, "TECHNOLOGY") { tech.push(k) } }
@@ -300,6 +311,8 @@ pub fn read_cadstar(d: [u8], map: Vec<(str, str)>, mut told: Vec<str>) -> Board 
     let center = pt(-1, -1)
     for t in tech { if c.last(t, "DESIGNAREA") is .Some(k) { let p = c.all(k, "PT"); center = mid_of(c.place(p[0]), c.place(p[1])) } }
     for i in 0..c.nodes.len() { if c.nodes[i].name == "PT" { let p = minus(c.place(i), center); if size_of(p.x) > CAD_MOST || size_of(p.y) > CAD_MOST { fail broken("") } } }
+    let none = c.nodes.len()
+    c.nodes.push(CadNode { name: "", words: [], kids: [] })
     let symbols = c.by_id(library, "SYMDEF")
     let net_list = c.by_id(layout, "NET")
     let o = CadBoard {
@@ -307,13 +320,13 @@ pub fn read_cadstar(d: [u8], map: Vec<(str, str)>, mut told: Vec<str>) -> Board 
         layers: c.table(defs, "LAYER"), lines: c.table(codes, "LINECODE"), hatches: c.table(codes, "HATCHCODE"), looks: c.table(codes, "TEXTCODE"), routes: c.table(codes, "ROUTECODE"), coppers: c.table(codes, "COPPERCODE")
         pads: c.table(codes, "PADCODE"), vias: c.table(codes, "VIACODE"), pairs: c.table(codes, "LAYERPAIR"), spaces: c.table(codes, "SPACINGCODE"), titles: c.table(codes, "ATTRNAME"), materials: c.table(defs, "MATERIAL")
         symbols, symbol: c.table(library, "SYMDEF"), parts: c.table(parts, "PART"), layout, tech, to: Map.new(), planes: []
-        kind_of: Map.new(), placed: Map.new(), groups: Map.new(), nets: Map.new(), net_node: c.table(layout, "NET"), net_list, told: Set.new(), areas: [], c: move c
+        kind_of: Map.new(), placed: Map.new(), groups: Map.new(), nets: Map.new(), net_node: c.table(layout, "NET"), net_list, told: Set.new(), areas: [], none, font: kicad_plot.Font.new(), places: places.clone(), read: Map.new(), files: Map.new(), c: move c
     }
-    o.load(defs, map) catch { Broken { what } => { for n in o.b.notes { told.push(n.text.clone()) }; fail Broken { what } } }
+    o.load(defs, map) catch { Broken { what } => { for n in o.b.notes { told.push(n.text.clone()) }; for n in o.b.said { said.push(n.clone()) }; fail Broken { what } } }
     o.b.clone()
 }
 
-fn CadBoard.load(mut o: CadBoard, defs: [u64], map: [(str, str)]) fails { Broken } {
+fn CadBoard.load(mut o: CadBoard, defs: [u64], map: [(str, str)]) needs { std.sys.Fs } fails { Broken } {
     // KiCad gives a layer that is swapped before it is described neither name nor kind.
     for k in defs { let met: Set<str> = Set.new(); for i in o.c.nodes[k].kids { let id = o.c.s(i, 0); if o.c.nodes[i].name == "LAYER" { met.insert(id) } else if o.c.nodes[i].name == "SWAPPAIR" && !met.contains(id) { fail broken("") } } }
     for m in map { o.b.given.insert(m.0.clone(), m.1.clone()) }
@@ -322,11 +335,31 @@ fn CadBoard.load(mut o: CadBoard, defs: [u64], map: [(str, str)]) fails { Broken
     for k in defs { for i in o.c.all(k, "LAYERSTACK") { for w in o.c.nodes[i].words { order.push(w.clone()) } } }
     let source = o.set_stack(order)?
     o.set_layers(order, source)?
-    o.space = o.spacing("T_T")
-    let _ = o.spacing("C_B")
-    let _ = o.spacing("H_H")
-    let _ = o.spacing("T_T")
+    let t_t = o.spacing_opt("T_T")
+    o.space = t_t ?? 0
+    let c_b = o.spacing_opt("C_B")
+    let h_h = o.spacing_opt("H_H")
+    let def_t_t = o.spacing_opt("T_T")
+    let min_rw: i64 = 200000
+    for tech in o.tech {
+        if o.c.first(tech, "MINROUTEWIDTH") is .Some(mw) {
+            min_rw = cad_size(o.c.n(mw, 0), 200000)
+        }
+    }
+    o.b.pro.has_rules = true
+    if t_t is .Some(v) && v >= 0 { o.b.pro.min_clearance = v }
+    if c_b is .Some(v) && v >= 0 { o.b.pro.min_copper_edge_clearance = v }
+    if h_h is .Some(v) && v >= 0 { o.b.pro.min_hole_to_hole = v }
+    o.b.pro.min_track_width = min_rw
+    o.b.pro.min_via_diameter = min_rw
+    o.b.pro.min_via_annular_width = min_rw / 2
+    o.b.pro.min_through_hole_diameter = 50800
+    o.b.pro.min_hole_clearance = 0
+    if def_t_t is .Some(v) && v >= 0 {
+        o.b.pro.classes.push(ProNetClass { name: "Default", full: true, clearance: v })
+    }
     o.b.tell(1, "KiCad design rules are different from CADSTAR ones. Only the compatible design rules were imported. It is recommended that you review the design rules that have been applied.")
+    o.read_texts()
     o.read_library()?
     o.set_groups()?
     o.read_outlines()?
@@ -340,16 +373,23 @@ fn CadBoard.load(mut o: CadBoard, defs: [u64], map: [(str, str)]) fails { Broken
     for k in copper_of(o.b.copper) { o.rank_pours(k)? }
     o.read_nets()?
     if !o.c.by_id(o.layout, "TRUNK").is_empty() { o.b.tell(1, "The CADSTAR design contains Trunk routing elements, which have no KiCad equivalent. These elements were not loaded.") }
-    let variants: Vec<(str, str)> = []
-    for l in o.layout { for h in o.c.all(l, "VHIERARCHY") { for i in o.c.nodes[h].kids { if o.c.nodes[i].name == "VMASTER" { variants.push((o.c.s(i, 0), o.c.s(i, 1))) } else if o.c.nodes[i].name == "VARIANT" { variants.push((o.c.s(i, 0), o.c.s(i, 2))) } } } }
+    let variants: Vec<(str, str, str)> = []
+    for l in o.layout { for h in o.c.all(l, "VHIERARCHY") { for i in o.c.nodes[h].kids { if o.c.nodes[i].name == "VMASTER" { variants.push((o.c.s(i, 0), o.c.s(i, 1), o.c.s(i, 2))) } else if o.c.nodes[i].name == "VARIANT" { variants.push((o.c.s(i, 0), o.c.s(i, 2), o.c.s(i, 3))) } } } }
     if !variants.is_empty() {
         let first = variants[0].clone()
         for v in variants { if v.0 < first.0 { first = v.clone() } }
+        o.files.insert("VARIANT_NAME", first.1.clone())
+        o.files.insert("VARIANT_DESCRIPTION", first.2.clone())
         o.b.tell(1, "The CADSTAR design contains variants which has no KiCad equivalent. Only the variant '${first.1}' was loaded.")
     }
     if !o.c.by_id(o.layout, "REUSEBLOCK").is_empty() { o.b.tell(1, "The CADSTAR design contains re-use blocks which has no KiCad equivalent. The re-use block information has been discarded during the import.") }
     o.b.tell(1, "CADSTAR fonts are different to the ones in KiCad. This will likely result in alignment issues that may cause DRC errors. Please review the imported text elements carefully and correct manually if required.")
     o.b.tell(0, "The CADSTAR design has been imported successfully.\nPlease review the import errors and warnings (if any).")
+    o.files.insert("DESIGN_TITLE", if o.c.first(0, "HEADER") is .Some(h) { o.c.said(h, "JOBTITLE") } else { "" })
+    let known: Vec<(str, str)> = []
+    for k in o.files.keys() { known.push((k.clone(), o.files.lookup(k) ?? "")) }
+    known.sort()
+    o.b.pro.text_variables = known
     o.lock_groups()?
     o.b.tell_unmet(map)
 }
@@ -361,9 +401,9 @@ test "a small CADSTAR board" {
 (LIBRARY(SYMDEF S0 "TWO" ""(PT 0 0)(VERSION 1)(PAD 1 (PT 0 0) P0 THRU)(PAD 2 (PT 250000 0) P1 TOP)))
 (PARTS(PART K0 "PART"(PARTDEFINITION "PART")))
 (LAYOUT(BOARD B0 LC0 (OUTLINE(PT 1000000 1000000)(PT 7000000 1000000)(PT 7000000 5000000)(PT 1000000 1000000)))(COMP C0 "U1" K0 S0 (PT 3000000 2000000)(ORIENT 90000))(COMP C1 "U2" K0 S0 (PT 5000000 2000000)(MIRROR))(NET N1(NETCODE W0)(SIGNUM 1)(SIGNAME "A")(PIN P0 C0 1)(PIN P1 C1 1)(CONN P0 P1 W0(ROUTE C1 (PT 3000000 2000000)(ROUTEWIDTH 20000)(PT 5000000 2000000))))))"#
-    let said: Vec<str> = []
+    let (told, said): (Vec<str>, Vec<str>) = ([], [])
     assert is_cadstar(std.bytes.of_str(text)) && !is_cadstar(std.bytes.of_str("(CADSTARSCM"))
-    let b = read_cadstar(std.bytes.of_str(text), [], mut said)?
+    let b = provide { std.sys.MemFs() } { read_cadstar(std.bytes.of_str(text), [], mut told, mut said)? }
     assert b.copper == 2 && b.foots.len() == 2 && b.known.len() == 1 && b.drawn.len() == 3
     let (f, g) = (b.foots[0].clone(), b.foots[1].clone())
     assert f.reference.text == "U1" && !f.back && f.angle == 90.0 && f.at.x == -20000000 && f.at.y == 30000000
@@ -373,7 +413,7 @@ test "a small CADSTAR board" {
 }
 
 test "a CADSTAR file cut short, and a library" {
-    let said: Vec<str> = []
-    assert (try read_cadstar(std.bytes.of_str("(CADSTARPCB(HEADER(FORMAT LAYOUT 2 21)"), [], mut said)).ok().is_none()
-    assert (try read_cadstar(std.bytes.of_str("(CADSTARPCB(HEADER(FORMAT LIBRARY 2 21)))"), [], mut said)).ok().is_none()
+    let (told, said): (Vec<str>, Vec<str>) = ([], [])
+    provide { std.sys.MemFs() } { assert (try read_cadstar(std.bytes.of_str("(CADSTARPCB(HEADER(FORMAT LAYOUT 2 21)"), [], mut told, mut said)).ok().is_none() }
+    provide { std.sys.MemFs() } { assert (try read_cadstar(std.bytes.of_str("(CADSTARPCB(HEADER(FORMAT LIBRARY 2 21)))"), [], mut told, mut said)).ok().is_none() }
 }

@@ -1,0 +1,202 @@
+/// Files of a project that are damaged or closed, and what KiCad says about them.
+namespace kicad_cli.downgrade;
+
+/// `bytes` as KiCad reads settings, rules and library tables: all as Latin-1 when they are not UTF-8.
+priv fn loose_text(bytes: [u8]) -> str {
+    let from: u64 = if bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF { 3 } else { 0 }
+    if (try std.bytes.to_str(bytes[from..bytes.len()])).ok() is .Some(text) { return text.clone() }
+    let out = std.bytes.Bytes.new()
+    for b in bytes { if b < 128 { out.push_byte(b) } else { out.push_byte(192 + b / 64); out.push_byte(128 + b % 64) } }
+    out.into_str_lossy()
+}
+
+/// The text of such a file; nothing when it may not be read.
+priv fn read_loose(path: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch { _ => return .None }
+    .Some(loose_text(bytes))
+}
+
+priv fn closed_line(path: str) -> str { "Error: can't open file '$path' (error 13: Permission denied)" }
+
+/// How long the sign is that begins with the backslash at `at`: a letter, a number in hex or octal, or the backslash alone.
+priv fn sign_length(bytes: [u8], at: u64) -> u64 {
+    let c = bytes[at + 1]
+    if c is '"' | '\\' | 'a' | 'b' | 'f' | 'n' | 'r' | 't' | 'v' { return 2 }
+    let n: u64 = 0
+    if c == 'x' {
+        while n < 2 && at + 2 + n < bytes.len() && (bytes[at + 2 + n] >= '0' && bytes[at + 2 + n] <= '9' || (bytes[at + 2 + n] | 32) >= 'a' && (bytes[at + 2 + n] | 32) <= 'f') { n += 1 }
+        return 2 + n
+    }
+    while n < 3 && at + 1 + n < bytes.len() && bytes[at + 1 + n] >= '0' && bytes[at + 1 + n] <= '7' { n += 1 }
+    1 + n
+}
+
+/// What KiCad says about a drawing or library that ends before its first list does, in the words after which the file
+/// comes: the message, the line and the place in it. Nothing when that takes the whole of its grammar to tell.
+priv fn torn(bytes: [u8], board: bool, sheet: bool = false) -> Option<(str, u64, u64)> {
+    let line: u64 = 1
+    let start: u64 = 0
+    let at: u64 = 0
+    let begun = false
+    let fresh = true
+    while at < bytes.len() {
+        let c = bytes[at]
+        if c == '\n' { at += 1; line += 1; start = at; fresh = true; continue }
+        if blank(c) || c == 11 || c == 12 { at += 1; continue }
+        if c == '#' && fresh { while at < bytes.len() && bytes[at] != '\n' { at += 1 }; continue }
+        fresh = false
+        if c == '"' {
+            at += 1
+            // A text ends in its line. The place KiCad gives counts the letters it stands for.
+            let signs: u64 = 0
+            while at < bytes.len() && bytes[at] != '"' && bytes[at] != '\n' {
+                if bytes[at] == '\\' && at + 1 < bytes.len() && bytes[at + 1] != '\n' { let n = sign_length(bytes, at); signs += n - 1; at += n } else { at += 1 }
+            }
+            if at >= bytes.len() { return .Some(("Unterminated delimited string", line, bytes.len() - start - signs)) }
+            if bytes[at] == '\n' { return .Some(("Unterminated delimited string", line, at + 1 - start - signs)) }
+        }
+        if !begun && c != '(' { return .Some(("Expecting ''(''", line, if c == '"' { return .None } else { at + 1 - start })) }
+        begun = true
+        at += 1
+    }
+    if begun {
+        // ParseSchematic expects another '(' at EOF between complete records.
+        // Supply only the outer close to recognize that case, never to save it.
+        if !sheet { return .None }
+        let text = (try std.bytes.to_str(bytes)).ok() ?? return .None
+        let whole = "$text\n)"
+        let tree = kicad_sexpr.tree(whole) catch { _ => return .None }
+        if tree.head() != "kicad_sch" || tree.value("version", 0).len() != 8 || tree.find("generator").is_none() || kicad_cli.upgrade.unknown_sheet_record(whole) { return .None }
+        let items = tree.parts()
+        for i in 1..items.len() { if items[i] is .Atom(_) { return .None } }
+    }
+    .Some((if board { "Unexpected ''end of input''" } else { "Expecting ''(''" }, if at > start { line + 1 } else { line }, 1))
+}
+
+/// Texts of a library that KiCad takes for empty when they are not UTF-8, by their list and their place in it. Each was
+/// measured (test/parity/project_downgrade_rest.py).
+priv const LIBRARY_EMPTIED: str = " footprint#1 generator#1 generator_version#1 property#2 unit_name#1 text#1 name#1 number#1 fp_text#2 group#1 pad#1 "
+/// The same as if the whole list were not there.
+priv const LIBRARY_DROPPED: str = " descr#1 tags#1 model#1 net_tie_pad_groups#1 "
+
+/// A library as KiCad understands it when some of its texts are not UTF-8, or nothing when we do not know how it does.
+priv fn library_letters(bytes: [u8]) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    let kept: u64 = 0
+    // Of each open list: where it begins, its name, and how many words follow that.
+    let open: Vec<(u64, str, u64)> = []
+    let gone: Option<u64> = .None
+    let at: u64 = 0
+    while at < bytes.len() {
+        let c = bytes[at]
+        if blank(c) || c == '\n' { at += 1; continue }
+        if c == '(' { open.push((at, "", 0)); at += 1; continue }
+        if c == ')' {
+            at += 1
+            let .Some(done) = (try open.pop()).ok() else { return .None }
+            if gone == .Some(done.0) { kept = at; gone = .None }
+            if open.is_empty() { break }
+            continue
+        }
+        if open.is_empty() { return .None }
+        let from = at
+        at += 1
+        if c == '"' {
+            while at < bytes.len() && bytes[at] != '"' { at += if bytes[at] == '\\' { 2 } else { 1 } }
+            at = std.num.min(at + 1, bytes.len())
+        } else { while at < bytes.len() && !blank(bytes[at]) && !(bytes[at] is '\n' | '(' | ')' | '"') { at += 1 } }
+        let last = open.len() - 1
+        let word = (try std.bytes.to_str(bytes[from..at])).ok()
+        if open[last].1.is_empty() { open[last].1 = word ?? return .None; continue }
+        open[last].2 += 1
+        if word is .Some(_) || gone.is_some() { continue }
+        let place = " ${open[last].1}#${open[last].2} "
+        if LIBRARY_DROPPED.contains(place) {
+            out.push_bytes(bytes[kept..open[last].0])
+            gone = .Some(open[last].0)
+        } else if LIBRARY_EMPTIED.contains(place) {
+            out.push_bytes(bytes[kept..from])
+            out.push_str("\"\"")
+            kept = at
+        } else { return .None }
+    }
+    if gone.is_some() || !open.is_empty() || at == 0 || bytes[at - 1] != ')' { return .None }
+    out.push_bytes(bytes[kept..at])
+    (try out.to_str()).ok()
+}
+
+/// A drawing or library as far as KiCad reads it, or why it does not take it.
+priv struct Opened { text: str = "", wrong: str = "", closed: bool = false }
+
+/// What KiCad says about the sheet `text` of the file it calls `shown` when it does not read it to its end.
+priv fn sheet_stop(text: str, shown: str) -> str {
+    let .Some(s) = eeschema.erc.stopped(text) else { return "" }
+    if s.newer is .Some(v) {
+        let to = if v.0.is_empty() { "a version dated ${v.1} or later" } else { "version ${v.0} or later (file format dated ${v.1} or later)" }
+        return "KiCad was unable to open this file because it was created with a more recent version than the one you are running.\n\nTo open it you will need to upgrade KiCad to $to."
+    }
+    if s.at < text.len() && s.said.is_empty() {
+        if text.byte(s.at) == ')' { return "" }
+        // Cut inside an item: its grammar would tell what is missing, so only the place is KiCad's.
+        if torn(bytes_of(text), false, true) is .Some(why) { return "${why.0} in '$shown', line ${why.1}, offset ${why.2}." }
+        let lines = text.split("\n")
+        return "Unexpected ''end of input'' in '$shown', line ${lines.len() + if text.ends_with("\n") { 0 } else { 1 }}, offset 1."
+    }
+    let head = text[0..s.at].clone()
+    let before = head.split("\n")
+    if s.at >= text.len() { return "${s.said} in '$shown', line ${before.len() + if text.ends_with("\n") || text.is_empty() { 0 } else { 1 }}, offset 1." }
+    "${s.said} in '$shown', line ${before.len()}, offset ${before[before.len() - 1].len() + 1}."
+}
+
+/// Reads the drawing or library `path`, which KiCad calls `shown`.
+priv fn open_drawing(path: str, shown: str) -> Opened needs { std.sys.Fs } fails { kicad_cli.upgrade.NoUpgrade } {
+    let bytes = std.sys.Fs.read(path) catch { _ => return Opened { closed: true } }
+    if (try std.sys.Fs.read_text(path)).ok() is .Some(text) {
+        if path.ends_with(".kicad_sch") { let wrong = sheet_stop(text, shown); if !wrong.is_empty() { return Opened { wrong } } }
+        if kicad_cli.kicad_text.closed_at(text) is .Some(end) { return Opened { text: text[0..end].clone() } }
+    }
+    if path.ends_with(".kicad_sym") || path.ends_with(".kicad_mod") { if library_letters(bytes) is .Some(text) { return Opened { text: text } } }
+    let .Some(why) = torn(bytes, path.ends_with(".kicad_pcb"), path.ends_with(".kicad_sch")) else { fail refuse("a file that cannot be read") }
+    Opened { wrong: "${why.0} in '$shown', line ${why.1}, offset ${why.2}." }
+}
+
+test "a file cut off is told of as KiCad does" {
+    let quoted = "Unterminated delimited string"
+    for one in [("", false, "Expecting ''(''", 1u64, 1u64), ("\n  \n", true, "Unexpected ''end of input''", 3, 1), ("\n\n  hello\n", false, "Expecting ''(''", 3, 3), ("# a\n  # b\n x\n", true, "Expecting ''(''", 3, 2),
+        ("(a \"b", false, quoted.clone(), 1, 5), ("(a \"b\nmore\n", false, quoted.clone(), 1, 6), ("(a \"b\\n\\x41\\101\\q", false, quoted, 1, 10)] {
+        let .Some(got) = torn(bytes_of(one.0), one.1) else { assert false; return }
+        assert got.0 == one.2 && got.1 == one.3 && got.2 == one.4
+    }
+    assert torn(bytes_of("(a \"b\\\"\" (c"), false) is .None
+    assert loose_text([0x61, 0xFF]) == "aÿ" && loose_text([0xEF, 0xBB, 0xBF, 0x61]) == "a"
+}
+
+priv fn with_letter(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in bytes_of(s) { out.push(if b == '~' { 0xE9 } else { b }) }
+    out
+}
+
+test "texts of a library that are not UTF-8 are emptied or left out" {
+    assert (library_letters(with_letter("(footprint \"X\" (descr \"~\") (property \"V\" \"a~\" (at 0 0)) (pad \"~\" smd)) more")) ?? "") == "(footprint \"X\"  (property \"V\" \"\" (at 0 0)) (pad \"\" smd))"
+    assert library_letters(with_letter("(footprint \"X\" (layer \"~\"))")).is_none() && library_letters(with_letter("(footprint \"X\" (descr \"~\")")).is_none()
+    assert library_letters(bytes_of("")).is_none() && library_letters(bytes_of("\n  \n")).is_none()
+}
+
+test "sch downgrade reports EOF after the final complete sheet record" {
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture(), std.sys.Env.Empty, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let cut = r#"(kicad_sch (version 20250114) (generator "eeschema") (generator_version "9.0") (uuid "00000000-0000-4000-8000-000000000002") (paper "A4") (lib_symbols) (junction (at 50 50) (diameter 0) (color 0 0 0 0) (uuid "00000000-0000-4000-8000-000000000003")) (sheet_instances (path "/" (page "1")))"#
+        for ending in ["", "\n", "\n  ", "\n# )"] {
+            let text = "$cut$ending"
+            std.sys.write_text("/cut.kicad_sch", text)?
+            let opened = open_drawing("/cut.kicad_sch", "/cut.kicad_sch") catch { _ => { assert false; return } }
+            let line: u64 = if ending.len() > 1 { 3 } else { 2 }
+            assert opened.wrong == "Expecting ''('' in '/cut.kicad_sch', line $line, offset 1."
+            assert (run(["sch", "downgrade", "--force", "--target", "10.0", "-o", "/low", "/cut.kicad_sch"]) catch { _ => 99 }) == BAD_INPUT
+            assert !std.sys.Fs.exists("/low")?
+        }
+        assert torn(bytes_of("$cut (junction (at 1 2)"), false, true).is_none()
+        assert torn(bytes_of("$cut (unknown)"), false, true).is_none()
+        assert torn(bytes_of(cut), false).is_none()
+    }
+}

@@ -2,7 +2,7 @@
 //! `arrange` those that put items in place. One form with ticks, lists and lines to type in does
 //! them all, and says what it is about to change before it does.
 use super::*;
-use crate::engine::{Class, Line, NetSizes, Spot};
+use crate::engine::{Class, DruArea, DruRule, Line, NetSizes, Spot, dru_areas_from_lines, parse_dru_rules, resolve_track_width, resolve_via_size};
 use board_setup::{Clip, TextBox};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use crate::editors::tools::Place;
@@ -20,14 +20,49 @@ mod item_form;
 mod cleanup;
 #[path = "cleanup_drawings.rs"]
 mod cleanup_drawings;
+#[path = "match_properties.rs"]
+pub(super) mod match_properties;
 #[path = "options.rs"]
 mod options;
+mod grids;
+mod layer_pairs;
+mod bus_alias;
+mod increment_annotations;
+mod variant_manage;
+mod edit_vertices;
+mod zones_manager;
+mod drill_groups;
+mod footprint_fields;
+mod manage_constraints;
+mod edit_lib_links;
+mod find_by_properties;
+mod set_variant_symbol;
+mod save_symbol_as;
+mod update_symbol_fields;
+mod symbol_pin_maps;
+mod migrate_3d_models;
+mod router_settings;
+mod schematic_setup;
+mod configure_paths;
+mod import_fp_assignments;
+mod new_library;
+pub(in crate::editors::pane) use grids::GridOverrides;
+pub(in crate::editors::pane) use variant_manage::VariantOp;
+mod paste_special;
+mod push_pad;
+pub(super) use push_pad::HighlightMemory;
+#[path = "reannotate.rs"]
+mod reannotate;
+#[path = "unused_pads.rs"]
+mod unused_pads;
 #[path = "renew.rs"]
 mod renew;
 #[path = "renew_parts.rs"]
 mod renew_parts;
 #[path = "convert.rs"]
 mod convert;
+#[path = "move_point.rs"]
+mod move_point;
 #[path = "outset.rs"]
 mod outset;
 #[path = "via_stacks.rs"]
@@ -36,6 +71,8 @@ mod via_stacks;
 mod text_graphics;
 #[path = "import_drawing.rs"]
 mod import_drawing;
+#[path = "append_layers_form.rs"]
+pub(super) mod append_layers_form;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Kind {
@@ -50,14 +87,95 @@ pub(super) enum Kind {
     Own,
     /// Cleanup Graphics.
     Neaten,
+    /// Geographical Reannotate.
+    Numbers,
     /// Outset Items.
     Outset,
     /// Create from Selection.
     Convert,
     /// Microvia stack properties.
     Stack,
+    /// Remove Unused Pads.
+    Unused,
     /// Editing Options, which change no document.
     Options,
+    /// What Match Properties copies, which changes no document.
+    Matching,
+    /// Edit Grids (`common.Control.editGrids`), which changes no document.
+    Grids,
+    /// Set Layer Pair, which changes only the project.
+    Pairs,
+    /// Map Layers before placing an appended board (`DIALOG_MAP_LAYERS`).
+    AppendLayers,
+    /// Paste Special.
+    Special,
+    /// Push Pad Properties.
+    PushPad,
+    /// Swap Pad Nets (connected pads decision).
+    SwapPadNets,
+    /// Swap Gate Nets (connected pads decision).
+    SwapGateNets,
+    /// Group Properties (`common.Groups.groupProperties`).
+    GroupProperties,
+    /// Create Bus Alias (`eeschema.InteractiveEdit.createBusAlias`).
+    BusAlias,
+    /// Increment Annotations (`eeschema.EditorControl.incrementAnnotations`).
+    IncrementAnnotations,
+    /// Schematic Design Variant management (`add/remove/editDescription/rename/copy`).
+    VariantManage(VariantOp),
+    /// Edit Vertices (`pcbnew.InteractiveEdit.editVertices`).
+    EditVertices,
+    /// Zones Manager (`pcbnew.Control.zonesManager`).
+    ZonesManager,
+    /// Drill Groups (`pcbnew.InteractiveDrawing.showDrillGroups`).
+    DrillGroups,
+    /// Edit Footprint Fields (`pcbnew.EditorControl.editFootprintFields`).
+    FootprintFields,
+    /// Manage Geometric Constraints (`pcbnew.ConstraintEditor.manageConstraints`).
+    ManageConstraints,
+    /// Bulk Edit Symbol Library Links (`eeschema.EditorControl.editSymbolLibraryLinks`).
+    EditLibLinks,
+    /// Find by Properties (`pcbnew.EditorControl.findByProperties`).
+    FindByProperties,
+    /// Set Variant Symbol Override (`eeschema.InteractiveEdit.setVariantSymbol`).
+    SetVariantSymbol,
+    /// Save Symbol As / Save Symbol Copy As (`eeschema.SymbolLibraryControl.saveSymbolAs`, `saveSymbolCopyAs`).
+    SaveSymbolAs(bool),
+    /// Update Symbol Fields from parent (`eeschema.SymbolLibraryControl.updateSymbolFields`).
+    UpdateSymbolFields,
+    /// Edit Symbol Pin Maps (`eeschema.InteractiveEdit.editSymbolPinMaps`).
+    EditSymbolPinMaps,
+    /// Migrate 3D Models (`pcbnew.GlobalEdit.migrate3DModels`).
+    Migrate3DModels,
+    /// Interactive Router Settings (`pcbnew.InteractiveRouter.SettingsDialog`).
+    RouterSettings,
+    /// Differential Pair Dimensions (`pcbnew.InteractiveRouter.DiffPairDialog`).
+    DiffPairDimensions,
+    /// Length Tuning Settings (`pcbnew.LengthTuner.Settings`).
+    TuneSettings,
+    /// Schematic Setup (`eeschema.EditorControl.schematicSetup`).
+    SchematicSetup,
+    /// Configure Paths (`common.SuiteControl.configurePaths`).
+    ConfigurePaths,
+    /// New Library (`true`) / Add Library (`false`) (`common.Control.newLibrary`, `addLibrary`).
+    NewLibrary(bool),
+    /// Import Footprint Assignments (`eeschema.EditorControl.importFPAssignments`).
+    ImportFpAssignments,
+    /// Merge Table Cells (`common.TableEditor.mergeCells`).
+    MergeTableCells,
+    /// Edit Table (`pcbnew.TableEditor.editTable`).
+    EditTable,
+    /// Edit Simulation Command (`eeschema.Simulation.simAnalysisProperties`).
+    SimAnalysis,
+    /// Edit User-Defined Signals (`eeschema.Simulation.editUserDefinedSignals`).
+    SimUserSignals,
+    /// Microwave Polynomial Shape (`pcbnew.MicrowaveTool.createFunctionShape`).
+    MicrowavePolygon,
+    /// Convert Image to Outlines (`pcbnew`/`eeschema` `InteractiveDrawing.convertImageToOutlines`).
+    ConvertImageToOutlines(bool),
+    RepeatLayout,
+    /// Move Corner To, or Midpoint (`pcbnew.InteractiveEdit.moveCorner`, `moveMidpoint`).
+    Point,
     Layers,
     Move,
     Relative,
@@ -86,13 +204,59 @@ impl Kind {
             Self::Own => ("Properties", Icon::Properties, "Apply"),
             Self::CleanUp => ("Cleanup Tracks & Vias", Icon::Merge, "Clean Up"),
             Self::Neaten => ("Cleanup Graphics", Icon::Merge, "Clean Up"),
+            Self::Numbers => ("Geographical Reannotate", Icon::Annotate, "Renumber"),
+            Self::Unused => ("Remove Unused Pads", Icon::Via, "Apply"),
             Self::Outset => ("Outset Items", Icon::Polygon, "Draw"),
             Self::Convert => ("Create from Selection", Icon::Polygon, "Create"),
             Self::Stack => ("Microvia Stack", Icon::ViaStack, "Apply"),
             Self::Options => ("Editing Options", Icon::Settings, "Set"),
+            Self::Matching => ("Match Properties Settings", Icon::Properties, "Set"),
+            Self::Grids => ("Edit Grids", Icon::Grid, "Apply"),
+            Self::Pairs => ("Set Layer Pair", Icon::LayerPair, "Set"),
+            Self::AppendLayers => ("Map Layers", Icon::LayerPair, "Append"),
+            Self::Special => ("Paste Special", Icon::Paste, "Paste"),
+            Self::PushPad => ("Push Pad Properties", Icon::Pad, "Apply"),
+            Self::SwapPadNets => ("Swap Pad Nets", Icon::Pad, "Apply"),
+            Self::SwapGateNets => ("Swap Gate Nets", Icon::Pad, "Apply"),
+            Self::GroupProperties => ("Group Properties", Icon::Properties, "Apply"),
+            Self::BusAlias => ("Create Bus Alias", Icon::Bus, "Create"),
+            Self::IncrementAnnotations => ("Increment Annotations From", Icon::Annotate, "Increment"),
+            Self::VariantManage(op) => {
+                let (title, ok) = op.title();
+                (title, Icon::Properties, ok)
+            }
+            Self::EditVertices => ("Edit Vertices", Icon::Polygon, "Apply"),
+            Self::ZonesManager => ("Zones Manager", Icon::Zone, "Apply"),
+            Self::DrillGroups => ("Drill Groups", Icon::Via, "Apply"),
+            Self::FootprintFields => ("Edit Footprint Fields", Icon::Bom, "Apply"),
+            Self::ManageConstraints => ("Manage Geometric Constraints", Icon::Properties, "Apply"),
+            Self::EditLibLinks => ("Edit Symbol Library Links", Icon::Replace, "Apply"),
+            Self::FindByProperties => ("Find by Properties", Icon::Properties, "Select"),
+            Self::SetVariantSymbol => ("Set Variant Symbol", Icon::Properties, "Apply"),
+            Self::SaveSymbolAs(true) => ("Save Symbol As", Icon::SymbolEditor, "Save"),
+            Self::SaveSymbolAs(false) => ("Save Symbol Copy As", Icon::SymbolEditor, "Save"),
+            Self::UpdateSymbolFields => ("Update Symbol Fields", Icon::SymbolEditor, "Update"),
+            Self::EditSymbolPinMaps => ("Edit Symbol Pin Maps", Icon::Pin, "Apply"),
+            Self::Migrate3DModels => ("Migrate 3D Models", Icon::View3d, "Replace Models"),
+            Self::RouterSettings => ("Interactive Router Settings", Icon::RouteTrack, "Apply"),
+            Self::DiffPairDimensions => ("Differential Pair Dimensions", Icon::RouteDiffPair, "Apply"),
+            Self::TuneSettings => ("Length Tuning Settings", Icon::TuneLength, "Apply"),
+            Self::SchematicSetup => ("Schematic Setup", Icon::Settings, "Apply"),
+            Self::ConfigurePaths => ("Configure Paths", Icon::Settings, "Save"),
+            Self::NewLibrary(true) => ("New Library", Icon::SymbolEditor, "Create"),
+            Self::NewLibrary(false) => ("Add Library", Icon::SymbolEditor, "Add"),
+            Self::ImportFpAssignments => ("Import Footprint Assignments", Icon::Import, "Apply"),
+            Self::MergeTableCells => ("Merge Table Cells", Icon::Table, "Merge"),
+            Self::EditTable => ("Edit Table", Icon::Table, "Apply"),
+            Self::SimAnalysis => ("Edit Simulation Command", Icon::Simulate, "Apply"),
+            Self::SimUserSignals => ("User-Defined Signals", Icon::Simulate, "Apply"),
+            Self::MicrowavePolygon => ("Microwave Polynomial Shape", Icon::Pad, "Place"),
+            Self::ConvertImageToOutlines(_) => ("Convert Image to Outlines", Icon::Image, "Convert"),
+            Self::RepeatLayout => ("Repeat Layout", Icon::Copy, "Replicate"),
             Self::Delete => ("Global Deletions", Icon::Delete, "Delete"),
             Self::Layers => ("Swap Layers", Icon::Layers, "Swap"),
             Self::Move => ("Move Exactly", Icon::Move, "Move"),
+            Self::Point => ("Move Point To", Icon::Move, "Move"),
             Self::Relative => ("Position Relative To", Icon::Move, "Move"),
             Self::Array | Self::Ring => ("Create Array", Icon::Array, "Create"),
             Self::Ink => ("Edit Text & Graphics", Icon::Text, "Apply"),
@@ -169,6 +333,14 @@ pub(super) struct Form {
     lines: Vec<Line>,
     selected: BTreeSet<u64>,
     classes: HashMap<String, NetSizes>,
+    dru_rules: Vec<DruRule>,
+    dru_areas: Vec<DruArea>,
+    /// Board design_settings/rules minima: [track_width, via_diameter, through_hole, microvia_diameter, microvia_drill].
+    board_mins: [Option<f64>; 5],
+    copper_layers: Vec<String>,
+    pub(super) convert_image_uuid: Option<String>,
+    pub(super) convert_image_layers: Vec<String>,
+    pub(super) repeat_layout_channels: Vec<super::multichannel::ChannelInfo>,
     /// The sizes from Board Setup.
     widths: Vec<f64>,
     vias: Vec<(f64, f64)>,
@@ -184,12 +356,439 @@ pub(super) struct Form {
     own: item_form::Own,
     tidy: cleanup::Tidy,
     neat: cleanup_drawings::Neat,
+    numbers: reannotate::Numbers,
+    unused: unused_pads::Unused,
     brought: import_drawing::Brought,
     outset: outset::Outsets,
+    point: move_point::Held,
     convert: convert::Converts,
     stacks: via_stacks::Stacks,
     symbols: renew::Symbols,
     parts: renew_parts::Parts,
+    pairs: layer_pairs::Pairs,
+    append_layers: append_layers_form::AppendLayersForm,
+    matching: match_properties::Offered,
+    bus_alias: bus_alias::BusAliasForm,
+    variant_manage: variant_manage::VariantManageForm,
+    edit_vertices: edit_vertices::EditVerticesForm,
+    zones_manager: zones_manager::ZonesManagerForm,
+    drill_groups: drill_groups::DrillGroupsForm,
+    pub(super) footprint_fields: footprint_fields::FootprintFieldsForm,
+    manage_constraints: manage_constraints::ManageConstraintsForm,
+    edit_lib_links: edit_lib_links::EditLibLinksForm,
+    find_by_props: find_by_properties::FindByPropertiesForm,
+    set_variant_sym: set_variant_symbol::SetVariantSymbolForm,
+    save_sym_as: save_symbol_as::SaveSymbolAsForm,
+    update_sym_fields: update_symbol_fields::UpdateSymbolFieldsForm,
+    sym_pin_maps: symbol_pin_maps::SymbolPinMapsForm,
+    migrate_3d: migrate_3d_models::Migrate3DModelsForm,
+    router_settings: router_settings::RouterSettingsForm,
+    schematic_setup: schematic_setup::SchematicSetupForm,
+    configure_paths: configure_paths::ConfigurePathsForm,
+    import_fp: import_fp_assignments::ImportFpAssignmentsForm,
+    new_lib: new_library::NewLibraryForm,
+    merge_table: MergeTableCellsForm,
+    edit_table: EditTableForm,
+    clip: String,
+    push_pad_mark: Option<crate::engine::Mark>,
+    swap_pad_ids: Vec<u64>,
+    swap_connected: Vec<String>,
+    group_props: Option<(crate::engine::GroupPropertiesInfo, bool)>,
+}
+
+#[derive(Clone, Debug)]
+struct MergeTableCellsForm {
+    mark: Option<crate::engine::Mark>,
+    table_id: u64,
+    table: crate::editors::sexpr::Sexpr,
+    is_pcb: bool,
+}
+
+impl Default for MergeTableCellsForm {
+    fn default() -> Self {
+        Self {
+            mark: None,
+            table_id: 0,
+            table: crate::editors::sexpr::Sexpr::List(vec![]),
+            is_pcb: true,
+        }
+    }
+}
+
+impl Form {
+    fn lay_out_merge_table_cells(
+        &mut self,
+        data: MergeTableCellsForm,
+        from: (usize, usize),
+        to: (usize, usize),
+    ) {
+        use crate::engine::TableOp;
+        self.text("From cell", TableOp::format_cell_ref(from.0, from.1, data.is_pcb));
+        self.text("To cell", TableOp::format_cell_ref(to.0, to.1, data.is_pcb));
+        self.merge_table = data;
+        self.active = 0;
+    }
+
+    fn merge_table_cells_said(&self) -> Result<String, String> {
+        use crate::engine::TableOp;
+        let is_pcb = self.merge_table.is_pcb;
+        let from_raw = match self.fields.first().map(|f| &f.value) {
+            Some(Value::Text(tb)) => tb.text.as_str(),
+            _ => "",
+        };
+        let to_raw = match self.fields.get(1).map(|f| &f.value) {
+            Some(Value::Text(tb)) => tb.text.as_str(),
+            _ => "",
+        };
+        let from = TableOp::parse_cell_ref(from_raw, is_pcb)?;
+        let to = TableOp::parse_cell_ref(to_raw, is_pcb)?;
+        let (r_min, r_max, c_min, c_max) =
+            TableOp::expand_merge_bounds(&self.merge_table.table, from, to)?;
+        let a = TableOp::format_cell_ref(r_min, c_min, is_pcb);
+        let b = TableOp::format_cell_ref(r_max, c_max, is_pcb);
+        let span_w = c_max - c_min + 1;
+        let span_h = r_max - r_min + 1;
+        let expanded = (r_min, r_max, c_min, c_max)
+            != (from.0.min(to.0), from.0.max(to.0), from.1.min(to.1), from.1.max(to.1));
+        let note = if expanded {
+            " (expanded over overlapping merged cells)"
+        } else {
+            ""
+        };
+        Ok(format!("Will merge {a}:{b} ({span_w}×{span_h} cells){note}"))
+    }
+}
+
+impl KicadBloodPane {
+    fn open_merge_table_cells(&mut self) -> Result<(), String> {
+        use crate::editors::sexpr;
+        use crate::engine::TableOp;
+        if !matches!(self.mode(), EditorMode::Pcb | EditorMode::Schematic) {
+            return Err("Merge Table Cells is available in the PCB and Schematic editors.".into());
+        }
+        let is_pcb = self.mode() == EditorMode::Pcb;
+        let (sheet, _) = self.picked()?;
+        if sheet.tools.busy() {
+            return Err("Finish or cancel the active tool first".into());
+        }
+        let ids: Vec<u64> = sheet.tools.selection.iter().copied().collect();
+        if ids.len() != 1 {
+            return Err("Select a single table first".into());
+        }
+        let table_id = ids[0];
+        if sheet.doc.kind(table_id)?.1 {
+            return Err("Selected table is locked.".into());
+        }
+        let uuid = sheet.doc.uuid(table_id)?;
+        let text = sheet.doc.text()?;
+        let tree = sexpr::parse(&text)
+            .map_err(|e| format!("{}: {e:?}", sheet.doc.path().display()))?;
+        let table = tree
+            .items()
+            .iter()
+            .skip(1)
+            .find(|n| {
+                matches!(n.key(), "table" | "drill_chart" | "stackup_table")
+                    && (n.get("uuid").is_some_and(|u| u.arg(0) == uuid)
+                        || n.get("cells").is_some_and(|c| {
+                            c.all("table_cell")
+                                .any(|tc| tc.get("uuid").is_some_and(|u| u.arg(0) == uuid))
+                        }))
+            })
+            .cloned()
+            .ok_or("Select a table first")?;
+        let (from, to, _, _) = TableOp::default_merge_range(&table, sheet.view.cursor)?;
+        let mark = Some(sheet.doc.mark());
+        let doc_path = sheet.doc.path().to_owned();
+        let revision = sheet.doc.revision();
+
+        let mut form = Form::new(Kind::MergeTableCells, doc_path, revision);
+        form.lay_out_merge_table_cells(
+            MergeTableCellsForm {
+                mark,
+                table_id,
+                table,
+                is_pcb,
+            },
+            from,
+            to,
+        );
+        form.settle();
+        self.bulk = Some(form);
+        Ok(())
+    }
+
+    fn apply_merge_table_cells(&mut self) -> Result<(), String> {
+        use crate::engine::TableOp;
+        let Some(form) = self.bulk.as_ref() else {
+            return Ok(());
+        };
+        let is_pcb = form.merge_table.is_pcb;
+        let table_id = form.merge_table.table_id;
+        let expected_mark = form.merge_table.mark;
+        let from_raw = match form.fields.first().map(|f| &f.value) {
+            Some(Value::Text(tb)) => tb.text.clone(),
+            _ => String::new(),
+        };
+        let to_raw = match form.fields.get(1).map(|f| &f.value) {
+            Some(Value::Text(tb)) => tb.text.clone(),
+            _ => String::new(),
+        };
+        let from = TableOp::parse_cell_ref(&from_raw, is_pcb)?;
+        let to = TableOp::parse_cell_ref(&to_raw, is_pcb)?;
+        let (r_min, r_max, c_min, c_max) =
+            TableOp::expand_merge_bounds(&form.merge_table.table, from, to)?;
+        let a = TableOp::format_cell_ref(r_min, c_min, is_pcb);
+        let b = TableOp::format_cell_ref(r_max, c_max, is_pcb);
+
+        let (sheet, _) = self.picked()?;
+        if expected_mark.is_some() && Some(sheet.doc.mark()) != expected_mark {
+            return Err("The document changed while Merge Table Cells was open; reopen it.".into());
+        }
+        sheet.doc.edit_table(&[table_id], TableOp::MergeCells { from, to }, None)?;
+        sheet.refresh()?;
+        self.message = Some(format!("Merged table cells {a}:{b}"));
+        Ok(())
+    }
+
+    fn open_edit_table(&mut self) -> Result<(), String> {
+        use crate::editors::sexpr;
+        use crate::engine::TableOp;
+        if !matches!(self.mode(), EditorMode::Pcb | EditorMode::Schematic) {
+            return Err("Edit Table is available in the PCB and Schematic editors.".into());
+        }
+        let is_pcb = self.mode() == EditorMode::Pcb;
+        let (sheet, _) = self.picked()?;
+        if sheet.tools.busy() {
+            return Err("Finish or cancel the active tool first".into());
+        }
+        let ids: Vec<u64> = sheet.tools.selection.iter().copied().collect();
+        if ids.len() != 1 {
+            return Err("Select a single table first".into());
+        }
+        let table_id = ids[0];
+        if sheet.doc.kind(table_id)?.1 {
+            return Err("Selected table is locked.".into());
+        }
+        let uuid = sheet.doc.uuid(table_id)?;
+        let text = sheet.doc.text()?;
+        let tree = sexpr::parse(&text)
+            .map_err(|e| format!("{}: {e:?}", sheet.doc.path().display()))?;
+        let table = tree
+            .items()
+            .iter()
+            .skip(1)
+            .find(|n| {
+                matches!(n.key(), "table" | "drill_chart" | "stackup_table")
+                    && (n.get("uuid").is_some_and(|u| u.arg(0) == uuid)
+                        || n.get("cells").is_some_and(|c| {
+                            c.all("table_cell")
+                                .any(|tc| tc.get("uuid").is_some_and(|u| u.arg(0) == uuid))
+                        }))
+            })
+            .cloned()
+            .ok_or("Select a table first")?;
+        let (visible, widths, heights) = TableOp::extract_edit_data(&table)?;
+        let mark = Some(sheet.doc.mark());
+        let doc_path = sheet.doc.path().to_owned();
+        let revision = sheet.doc.revision();
+
+        let mut form = Form::new(Kind::EditTable, doc_path, revision);
+        form.lay_out_edit_table(
+            EditTableForm {
+                mark,
+                table,
+                is_pcb,
+                cell_indices: visible.iter().map(|(idx, _, _, _)| *idx).collect(),
+                col_count: widths.len(),
+                row_count: heights.len(),
+            },
+            &visible,
+            &widths,
+            &heights,
+        );
+        form.settle();
+        self.bulk = Some(form);
+        Ok(())
+    }
+
+    fn apply_edit_table(&mut self) -> Result<(), String> {
+        use crate::engine::TableOp;
+        let Some(form) = self.bulk.as_ref() else {
+            return Ok(());
+        };
+        let expected_mark = form.edit_table.mark;
+        let (texts, widths, heights) = form.parsed_edit_table()?;
+        let planned = TableOp::plan_edit_table(
+            &form.edit_table.table,
+            form.edit_table.is_pcb,
+            &texts,
+            &widths,
+            &heights,
+        )?;
+        let (sheet, _) = self.picked()?;
+        if expected_mark.is_some() && Some(sheet.doc.mark()) != expected_mark {
+            return Err("The document changed while Edit Table was open; reopen it.".into());
+        }
+        let Some((updated, cc, cw, ch)) = planned else {
+            self.message = Some("No table changes".into());
+            return Ok(());
+        };
+        sheet.doc.rewrite("Edit Table", &[updated])?;
+        sheet.refresh()?;
+        let mut parts = Vec::new();
+        if cc > 0 {
+            parts.push(counted(cc, "cell"));
+        }
+        if cw > 0 {
+            parts.push(counted(cw, "column width"));
+        }
+        if ch > 0 {
+            parts.push(counted(ch, "row height"));
+        }
+        self.message = Some(format!("Updated table ({})", parts.join(", ")));
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+struct EditTableForm {
+    mark: Option<crate::engine::Mark>,
+    table: crate::editors::sexpr::Sexpr,
+    is_pcb: bool,
+    cell_indices: Vec<usize>,
+    col_count: usize,
+    row_count: usize,
+}
+
+impl Default for EditTableForm {
+    fn default() -> Self {
+        Self {
+            mark: None,
+            table: crate::editors::sexpr::Sexpr::List(vec![]),
+            is_pcb: true,
+            cell_indices: vec![],
+            col_count: 0,
+            row_count: 0,
+        }
+    }
+}
+
+impl Form {
+    fn lay_out_edit_table(
+        &mut self,
+        data: EditTableForm,
+        visible: &[(usize, usize, usize, String)],
+        widths: &[f64],
+        heights: &[f64],
+    ) {
+        use crate::engine::TableOp;
+        let is_pcb = data.is_pcb;
+        self.head("Cells");
+        for &(_, r, c, ref text) in visible {
+            self.text(&TableOp::format_cell_ref(r, c, is_pcb), text.clone());
+        }
+        self.head("Column widths (mm)");
+        for (c, &w) in widths.iter().enumerate() {
+            self.text(&format!("Column {}", TableOp::column_letters(c)), mm(w));
+        }
+        self.head("Row heights (mm)");
+        for (r, &h) in heights.iter().enumerate() {
+            self.text(&format!("Row {}", r + usize::from(is_pcb)), mm(h));
+        }
+        self.edit_table = data;
+        self.active = if self.fields.len() > 1 { 1 } else { 0 };
+    }
+
+    fn parsed_edit_table(&self) -> Result<(Vec<(usize, String)>, Vec<f64>, Vec<f64>), String> {
+        use crate::engine::TableOp;
+        let n_cells = self.edit_table.cell_indices.len();
+        let n_cols = self.edit_table.col_count;
+        let n_rows = self.edit_table.row_count;
+        let mut texts = Vec::with_capacity(n_cells);
+        for (i, &flat_idx) in self.edit_table.cell_indices.iter().enumerate() {
+            let field_idx = 1 + i;
+            let s = match self.fields.get(field_idx).map(|f| &f.value) {
+                Some(Value::Text(tb)) => tb.text.clone(),
+                _ => return Err("Missing cell text field".into()),
+            };
+            texts.push((flat_idx, s));
+        }
+        let col_base = 1 + n_cells + 1;
+        let mut widths = Vec::with_capacity(n_cols);
+        for c in 0..n_cols {
+            let raw = match self.fields.get(col_base + c).map(|f| &f.value) {
+                Some(Value::Text(tb)) => tb.text.as_str(),
+                _ => return Err("Missing column width field".into()),
+            };
+            let v = parse_mm_dim(raw).map_err(|_| {
+                format!(
+                    "Column {} width '{}' must be a positive number in mm.",
+                    TableOp::column_letters(c),
+                    raw.trim()
+                )
+            })?;
+            widths.push(v);
+        }
+        let row_base = col_base + n_cols + 1;
+        let base_row = usize::from(self.edit_table.is_pcb);
+        let mut heights = Vec::with_capacity(n_rows);
+        for r in 0..n_rows {
+            let raw = match self.fields.get(row_base + r).map(|f| &f.value) {
+                Some(Value::Text(tb)) => tb.text.as_str(),
+                _ => return Err("Missing row height field".into()),
+            };
+            let v = parse_mm_dim(raw).map_err(|_| {
+                format!(
+                    "Row {} height '{}' must be a positive number in mm.",
+                    r + base_row,
+                    raw.trim()
+                )
+            })?;
+            heights.push(v);
+        }
+        Ok((texts, widths, heights))
+    }
+
+    fn edit_table_said(&self) -> Result<String, String> {
+        use crate::engine::TableOp;
+        let (texts, widths, heights) = self.parsed_edit_table()?;
+        let Some((_, cc, cw, ch)) = TableOp::plan_edit_table(
+            &self.edit_table.table,
+            self.edit_table.is_pcb,
+            &texts,
+            &widths,
+            &heights,
+        )?
+        else {
+            return Ok("No changes".into());
+        };
+        let mut parts = Vec::new();
+        if cc > 0 {
+            parts.push(counted(cc, "cell"));
+        }
+        if cw > 0 {
+            parts.push(counted(cw, "column width"));
+        }
+        if ch > 0 {
+            parts.push(counted(ch, "row height"));
+        }
+        Ok(format!("Will update {}", parts.join(", ")))
+    }
+}
+
+fn parse_mm_dim(raw: &str) -> Result<f64, String> {
+    let trimmed = raw.trim();
+    let num_str = trimmed
+        .strip_suffix("mm")
+        .or_else(|| trimmed.strip_suffix("MM"))
+        .or_else(|| trimmed.strip_suffix("Mm"))
+        .or_else(|| trimmed.strip_suffix("mM"))
+        .unwrap_or(trimmed)
+        .trim();
+    num_str
+        .parse::<f64>()
+        .map_err(|_| format!("'{trimmed}' must be a positive number in mm."))
 }
 
 const KEEP: &str = "leave as it is";
@@ -210,6 +809,22 @@ pub(super) fn via_sizes(id: u64, old_drill: f64, size: f64, drill: f64) -> [(u64
     if size > old_drill { [size_is, drill_is] } else { [drill_is, size_is] }
 }
 
+/// Tracks and vias at these sizes, as KiCad's Change Track Width has it: a microvia takes that of its net class.
+/// Vias then have the same copper on all layers.
+fn sized(l: &Line, width: f64, via: (f64, f64), micro: impl Fn(&Line) -> Option<(f64, f64)>) -> Vec<(u64, String, String)> {
+    let (size, drill) = match l.class {
+        Class::Track => return vec![(l.id, "Width".into(), format!("{width} mm"))],
+        Class::Micro => match micro(l) {
+            Some(sizes) => sizes,
+            None => return vec![],
+        },
+        c if c.via() => via,
+        _ => return vec![],
+    };
+    let alike = (l.id, "Sizes".to_owned(), "alike on all layers".to_owned());
+    std::iter::once(alike).chain(via_sizes(l.id, l.drill, size, drill)).collect()
+}
+
 impl Form {
     fn new(kind: Kind, path: PathBuf, revision: u64) -> Self {
         Self {
@@ -219,9 +834,21 @@ impl Form {
             lines: vec![],
             selected: BTreeSet::new(),
             classes: HashMap::new(),
+            dru_rules: vec![],
+            dru_areas: vec![],
+            board_mins: [None; 5],
+            copper_layers: vec![],
+            convert_image_uuid: None,
+            convert_image_layers: vec![],
+            repeat_layout_channels: vec![],
             widths: vec![],
             vias: vec![],
             fields: vec![],
+            clip: String::new(),
+            push_pad_mark: None,
+            swap_pad_ids: vec![],
+            swap_connected: vec![],
+            group_props: None,
             active: 0,
             open: None,
             error: String::new(),
@@ -233,12 +860,39 @@ impl Form {
             own: Default::default(),
             tidy: Default::default(),
             neat: Default::default(),
+            numbers: Default::default(),
+            unused: Default::default(),
             brought: Default::default(),
             outset: Default::default(),
+            point: Default::default(),
             convert: Default::default(),
             stacks: Default::default(),
             symbols: Default::default(),
             parts: Default::default(),
+            pairs: Default::default(),
+            append_layers: Default::default(),
+            matching: Default::default(),
+            bus_alias: Default::default(),
+            variant_manage: Default::default(),
+            edit_vertices: Default::default(),
+            zones_manager: Default::default(),
+            drill_groups: Default::default(),
+            footprint_fields: Default::default(),
+            manage_constraints: Default::default(),
+            edit_lib_links: Default::default(),
+            find_by_props: Default::default(),
+            set_variant_sym: Default::default(),
+            save_sym_as: Default::default(),
+            update_sym_fields: Default::default(),
+            sym_pin_maps: Default::default(),
+            migrate_3d: Default::default(),
+            router_settings: Default::default(),
+            schematic_setup: Default::default(),
+            configure_paths: Default::default(),
+            import_fp: Default::default(),
+            new_lib: Default::default(),
+            merge_table: Default::default(),
+            edit_table: Default::default(),
         }
     }
     fn tick(&mut self, name: impl Into<String>, on: bool) {
@@ -254,6 +908,11 @@ impl Form {
     fn is(&self, name: &str) -> bool {
         self.fields.iter().any(|f| f.name == name && matches!(f.value, Value::Tick(true)))
     }
+    fn set_tick(&mut self, name: &str, to: bool) {
+        if let Some(Field { value: Value::Tick(on), .. }) = self.fields.iter_mut().find(|f| f.name == name && matches!(f.value, Value::Tick(_))) {
+            *on = to;
+        }
+    }
     /// What was chosen, unless that is the first of the list.
     fn chosen(&self, name: &str) -> Option<&str> {
         self.fields.iter().find(|f| f.name == name).and_then(|f| match &f.value {
@@ -263,6 +922,9 @@ impl Form {
     }
 
     fn shows(&self, i: usize) -> bool {
+        if self.kind == Kind::EditSymbolPinMaps && !self.symbol_pin_maps_shows(i) {
+            return false;
+        }
         self.fields[i].when.is_none_or(|(name, at)| self.fields.iter().any(|f| f.name == name && matches!(f.value, Value::One(_, now) if now == at)))
     }
 
@@ -337,7 +999,9 @@ impl Form {
             Kind::Pad => self.lay_out_pad(),
             Kind::Own => {}
             Kind::Neaten => self.lay_out_neat(),
-            Kind::Outset | Kind::Convert | Kind::Stack | Kind::Options => {}
+            Kind::Unused => self.lay_out_unused(),
+            // Laid out where the grid is known.
+            Kind::Numbers | Kind::Outset | Kind::Convert | Kind::Stack | Kind::Options | Kind::Matching | Kind::Grids | Kind::Pairs | Kind::AppendLayers | Kind::Special | Kind::PushPad | Kind::SwapPadNets | Kind::SwapGateNets | Kind::GroupProperties | Kind::BusAlias | Kind::IncrementAnnotations | Kind::VariantManage(_) | Kind::EditVertices | Kind::ZonesManager | Kind::DrillGroups | Kind::FootprintFields | Kind::ManageConstraints | Kind::EditLibLinks | Kind::FindByProperties | Kind::SetVariantSymbol | Kind::SaveSymbolAs(_) | Kind::UpdateSymbolFields | Kind::EditSymbolPinMaps | Kind::Migrate3DModels | Kind::RouterSettings | Kind::DiffPairDimensions | Kind::TuneSettings | Kind::SchematicSetup | Kind::ConfigurePaths | Kind::NewLibrary(_) | Kind::ImportFpAssignments | Kind::MergeTableCells | Kind::EditTable | Kind::SimAnalysis | Kind::SimUserSignals | Kind::MicrowavePolygon | Kind::ConvertImageToOutlines(_) | Kind::RepeatLayout | Kind::Point => {}
             Kind::Layers => {
                 for (group, on) in [("Copper", true), ("Other layers", false)] {
                     self.head(group);
@@ -373,16 +1037,41 @@ impl Form {
     }
     fn new_width(&self, l: &Line) -> Option<f64> {
         match self.chosen("Track width")? {
-            CLASS => self.classes.get(&l.net)?.width,
+            CLASS => {
+                let info = self.classes.get(&l.net);
+                let class_name = info.map_or("Default", |c| c.class.as_str());
+                resolve_track_width(
+                    &self.dru_rules,
+                    l,
+                    class_name,
+                    info.and_then(|c| c.width),
+                    self.board_mins[0],
+                    &self.dru_areas,
+                )
+            }
             text => self.widths.iter().copied().find(|w| mm(*w) == text),
         }
     }
+    /// The size and drill that its net class asks of a via, within what the rules allow.
+    fn class_via(&self, l: &Line) -> Option<(f64, f64)> {
+        let info = self.classes.get(&l.net);
+        let class_name = info.map_or("Default", |c| c.class.as_str());
+        let (base, mins) = if l.class == Class::Micro {
+            (info.and_then(|c| c.micro), (self.board_mins[3], self.board_mins[4]))
+        } else {
+            (info.and_then(|c| c.via), (self.board_mins[1], self.board_mins[2]))
+        };
+        resolve_via_size(&self.dru_rules, l, class_name, base, mins, &self.copper_layers, &self.dru_areas)
+    }
+    /// What makes the selected tracks and vias these sizes.
+    pub(super) fn resized(&self, width: f64, via: (f64, f64)) -> Vec<(u64, String, String)> {
+        self.lines.iter().filter(|l| self.selected.contains(&l.id)).flat_map(|l| sized(l, width, via, |l| self.class_via(l))).collect()
+    }
     fn new_via(&self, l: &Line) -> Option<(f64, f64)> {
-        let class = || self.classes.get(&l.net);
         match self.chosen("Via size / drill")? {
-            // A microvia only ever has the size of its class.
-            _ if l.class == Class::Micro => class()?.micro,
-            CLASS => class()?.via,
+            CLASS => self.class_via(l),
+            // A microvia only ever has the size of its class when a fixed via preset is chosen.
+            _ if l.class == Class::Micro => self.classes.get(&l.net)?.micro,
             text => self.vias.iter().copied().find(|(s, d)| format!("{} / {}", mm(*s), mm(*d)) == text),
         }
     }
@@ -481,10 +1170,13 @@ impl Form {
             Kind::Pad => self.pad_edit(),
             Kind::Own => self.own_edit(),
             Kind::Neaten => self.neat_edit(),
+            Kind::Numbers => self.numbers_edit(),
+            Kind::Unused => self.unused_edit(),
             Kind::Outset => self.outset_edit(),
+            Kind::Point => self.point_edit(),
             Kind::Convert => self.convert_edit(),
             Kind::Stack => self.stack_edit(),
-            Kind::Options | Kind::Renew | Kind::Exchange | Kind::RenewParts | Kind::ExchangeParts => Err("These are not one edit".into()),
+            Kind::Options | Kind::Matching | Kind::Grids | Kind::Pairs | Kind::AppendLayers | Kind::Special | Kind::PushPad | Kind::SwapPadNets | Kind::SwapGateNets | Kind::GroupProperties | Kind::BusAlias | Kind::IncrementAnnotations | Kind::VariantManage(_) | Kind::EditVertices | Kind::ZonesManager | Kind::DrillGroups | Kind::FootprintFields | Kind::ManageConstraints | Kind::EditLibLinks | Kind::FindByProperties | Kind::SetVariantSymbol | Kind::SaveSymbolAs(_) | Kind::UpdateSymbolFields | Kind::EditSymbolPinMaps | Kind::Migrate3DModels | Kind::RouterSettings | Kind::DiffPairDimensions | Kind::TuneSettings | Kind::SchematicSetup | Kind::ConfigurePaths | Kind::NewLibrary(_) | Kind::ImportFpAssignments | Kind::MergeTableCells | Kind::EditTable | Kind::SimAnalysis | Kind::SimUserSignals | Kind::MicrowavePolygon | Kind::ConvertImageToOutlines(_) | Kind::RepeatLayout | Kind::Renew | Kind::Exchange | Kind::RenewParts | Kind::ExchangeParts => Err("These are not one edit".into()),
             _ => self.place(),
         }
     }
@@ -534,6 +1226,9 @@ impl Form {
         if let Value::One(all, at) = &mut self.fields[self.active].value {
             *at = (*at + if back { all.len() - 1 } else { 1 }) % all.len();
         }
+        if self.kind == Kind::EditSymbolPinMaps && self.active == 0 {
+            self.sync_symbol_pin_maps_selection();
+        }
     }
     fn pick(&mut self, to: usize) {
         let new = self.new_net();
@@ -544,6 +1239,9 @@ impl Form {
             *at = to.min(all.len() - 1);
         }
         self.open = None;
+        if self.kind == Kind::EditSymbolPinMaps && self.active == 0 {
+            self.sync_symbol_pin_maps_selection();
+        }
     }
     /// What a key does. `Some` for what the whole form has to do.
     fn key(&mut self, key: &str, shift: bool, typed: Option<&str>) -> Option<Action> {
@@ -629,6 +1327,31 @@ impl KicadBloodPane {
             Kind::Convert => return self.open_convert(),
             Kind::Stack => return self.open_stack(None, vec![]),
             Kind::Options => return self.open_options(),
+            Kind::Matching => return self.open_matching(),
+            Kind::Grids => return self.open_grids(),
+            Kind::Pairs => return self.open_pairs(),
+            Kind::AppendLayers => return Err("Use Append Board to map layers".into()),
+            Kind::Special => return Err("Paste Special starts from the clipboard".into()),
+            Kind::PushPad => return self.open_push_pad(),
+            Kind::SwapPadNets => return self.run_swap_pad_nets(),
+            Kind::SwapGateNets => return self.run_swap_gate_nets(),
+            Kind::GroupProperties => return self.open_group_props(),
+            Kind::BusAlias => return self.open_bus_alias(),
+            Kind::IncrementAnnotations => return self.open_increment_annotations(),
+            Kind::VariantManage(op) => return self.open_variant_manage(op),
+            Kind::EditVertices => return self.open_edit_vertices(),
+            Kind::ZonesManager => return self.open_zones_manager(),
+            Kind::DrillGroups => return self.open_drill_groups(),
+            Kind::FootprintFields => return self.open_footprint_fields(),
+            Kind::ManageConstraints => return self.open_manage_constraints(),
+            Kind::Point => return self.open_move_point(),
+            Kind::EditLibLinks => return self.open_edit_lib_links(),
+            Kind::FindByProperties => return self.open_find_by_properties(),
+            Kind::SetVariantSymbol => return self.open_set_variant_symbol(),
+            Kind::MergeTableCells => return self.open_merge_table_cells(),
+            Kind::EditTable => return self.open_edit_table(),
+            Kind::SimAnalysis => return self.open_sim_analysis(),
+            Kind::SimUserSignals => return self.open_sim_user_signals(),
             _ => {}
         }
         if self.mode() != EditorMode::Pcb {
@@ -692,25 +1415,68 @@ impl KicadBloodPane {
         let drops = if kind == Kind::Drops { drops::Drops::read(&mut sheet.doc)? } else { Default::default() };
         let nets: BTreeSet<String> = drops.nets().chain(lines.iter().filter(|l| l.class == Class::Track || l.class.via()).map(|l| l.net.clone())).collect();
         let classes = if matches!(kind, Kind::Tracks | Kind::CleanUp | Kind::Drops) { sheet.doc.net_sizes(nets)? } else { HashMap::new() };
+        let dru_areas = if kind == Kind::Tracks { dru_areas_from_lines(&lines) } else { vec![] };
+        let dru_rules = if kind == Kind::Tracks {
+            std::fs::read_to_string(path.with_extension("kicad_dru"))
+                .map(|text| parse_dru_rules(&text))
+                .unwrap_or_default()
+        } else {
+            vec![]
+        };
+        let board_mins = if kind == Kind::Tracks {
+            std::fs::read(&path.with_extension("kicad_pro"))
+                .ok()
+                .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+                .map(|pro| {
+                    let rule = |k: &str| {
+                        pro.pointer(&format!("/board/design_settings/rules/{k}"))
+                            .and_then(serde_json::Value::as_f64)
+                            .filter(|&v| v > 0.0)
+                    };
+                    [
+                        rule("min_track_width"),
+                        rule("min_via_diameter"),
+                        rule("min_through_hole_diameter"),
+                        rule("min_microvia_diameter"),
+                        rule("min_microvia_drill"),
+                    ]
+                })
+                .unwrap_or([None; 5])
+        } else {
+            [None; 5]
+        };
         // Front to back, as the layers panel has them.
         let mut layers: Vec<_> = sheet.layers.iter().collect();
         layers.sort_by_key(|l| (!l.copper, l.copper && l.name == BACK, l.copper && l.name != FRONT));
         let layers: Vec<(String, bool)> = layers.into_iter().map(|l| (l.name.clone(), l.copper)).collect();
+        let copper_layers: Vec<String> = layers.iter().filter(|(_, cu)| *cu).map(|(n, _)| n.clone()).collect();
         let tidy = if kind == Kind::CleanUp { cleanup::Tidy::read(&mut sheet.doc)? } else { Default::default() };
         let neat = if kind == Kind::Neaten { cleanup_drawings::Neat::read(&mut sheet.doc)? } else { Default::default() };
+        let numbers = if kind == Kind::Numbers { reannotate::Numbers::read(&mut sheet.doc)? } else { Default::default() };
+        let unused = if kind == Kind::Unused { unused_pads::Unused::read(&mut sheet.doc)? } else { Default::default() };
+        let grid = sheet.view.grid_mm;
         let revision = sheet.doc.revision();
         let mut form = Form {
             lines,
             selected: sheet.tools.selection.clone(),
             classes,
+            dru_rules,
+            dru_areas,
+            board_mins,
+            copper_layers,
             widths: board_setup::sizes(&path, "Track width").into_iter().map(|s| s[0]).collect(),
             vias: board_setup::sizes(&path, "Via size").into_iter().map(|s| (s[0], s[1])).collect(),
             ground,
             drops,
             tidy,
             neat,
+            numbers,
+            unused,
             ..Form::new(kind, path, revision)
         };
+        if kind == Kind::Numbers {
+            form.lay_out_numbers(grid.into());
+        }
         form.lay_out(&layers);
         form.settle();
         self.bulk = Some(form);
@@ -752,15 +1518,60 @@ impl KicadBloodPane {
                 self.refocus = true;
             }
             Action::Apply => {
-                if let Err(e) = self.bulk_apply() {
+                let res = if matches!(form.kind, Kind::SaveSymbolAs(_)) {
+                    self.apply_save_symbol_as(cx)
+                } else if form.kind == Kind::UpdateSymbolFields {
+                    self.apply_update_symbol_fields(cx)
+                } else if form.kind == Kind::EditSymbolPinMaps {
+                    self.apply_symbol_pin_maps(cx)
+                } else if form.kind == Kind::Migrate3DModels {
+                    self.apply_migrate_3d_models()
+                } else if form.kind == Kind::RouterSettings {
+                    self.apply_router_settings()
+                } else if form.kind == Kind::DiffPairDimensions {
+                    self.apply_diff_pair_dimensions()
+                } else if form.kind == Kind::TuneSettings {
+                    self.apply_tune_settings()
+                } else if form.kind == Kind::SchematicSetup {
+                    self.apply_schematic_setup()
+                } else if form.kind == Kind::ConfigurePaths {
+                    self.apply_configure_paths()
+                } else if matches!(form.kind, Kind::NewLibrary(_)) {
+                    self.apply_new_library(cx)
+                } else if form.kind == Kind::SimAnalysis {
+                    self.apply_sim_analysis()
+                } else if form.kind == Kind::SimUserSignals {
+                    self.apply_sim_user_signals()
+                } else if form.kind == Kind::MicrowavePolygon {
+                    self.apply_microwave_polygon()
+                } else if matches!(form.kind, Kind::ConvertImageToOutlines(_)) {
+                    self.apply_convert_image_to_outlines()
+                } else if form.kind == Kind::RepeatLayout {
+                    self.apply_repeat_layout()
+                } else {
+                    self.bulk_apply()
+                };
+                if let Err(e) = res {
                     if let Some(form) = self.bulk.as_mut() {
                         form.error = e;
                     }
                     return;
                 }
-                let fill = self.bulk.take().is_some_and(|f| f.kind == Kind::Drops);
+                let done = self.bulk.take();
+                let fill = done.as_ref().is_some_and(|f| {
+                    f.kind == Kind::Drops
+                        || f.kind == Kind::Unused && f.has_zones()
+                        || f.kind == Kind::ZonesManager && f.zones_manager_repour()
+                });
+                let project_changed = done.as_ref().is_some_and(|f| {
+                    matches!(f.kind, Kind::BusAlias | Kind::VariantManage(_))
+                        || (f.kind == Kind::SchematicSetup && f.schematic_setup.written)
+                });
                 self.refocus = true;
                 self.sync();
+                if project_changed {
+                    self.project_written(cx);
+                }
                 if fill {
                     self.fill_zones(None, None, 0, cx);
                 }
@@ -768,6 +1579,8 @@ impl KicadBloodPane {
         }
     }
     fn bulk_apply(&mut self) -> Result<(), String> {
+        // No agent changes a sheet between this reading and the writing below.
+        let _turn = crate::engine::person_turn();
         let Some(form) = self.bulk.as_ref() else { return Ok(()) };
         if form.kind == Kind::Ink {
             let what = form.outcome()?;
@@ -787,12 +1600,84 @@ impl KicadBloodPane {
         if form.kind == Kind::Options {
             return self.keep_options();
         }
+        if form.kind == Kind::Matching {
+            return self.keep_matching();
+        }
+        if form.kind == Kind::Grids {
+            return self.keep_grids();
+        }
+        if form.kind == Kind::Pairs {
+            return self.keep_pairs();
+        }
+        if form.kind == Kind::AppendLayers {
+            return self.apply_append_layers();
+        }
+        if form.kind == Kind::Special {
+            return self.paste_special();
+        }
+        if form.kind == Kind::PushPad {
+            return self.apply_push_pad();
+        }
+        if matches!(form.kind, Kind::SwapPadNets | Kind::SwapGateNets) {
+            return self.apply_swap_pad_nets();
+        }
+        if form.kind == Kind::GroupProperties {
+            return self.apply_group_props();
+        }
+        if form.kind == Kind::BusAlias {
+            return self.apply_bus_alias();
+        }
+        if form.kind == Kind::IncrementAnnotations {
+            return self.apply_increment_annotations();
+        }
+        if matches!(form.kind, Kind::VariantManage(_)) {
+            return self.apply_variant_manage();
+        }
+        if form.kind == Kind::EditVertices {
+            return self.apply_edit_vertices();
+        }
+        if form.kind == Kind::ZonesManager {
+            return self.apply_zones_manager();
+        }
+        if form.kind == Kind::DrillGroups {
+            return self.apply_drill_groups();
+        }
+        if form.kind == Kind::FootprintFields {
+            return self.apply_footprint_fields();
+        }
+        if form.kind == Kind::Point {
+            return self.apply_move_point();
+        }
+        if form.kind == Kind::ManageConstraints {
+            return self.apply_manage_constraints();
+        }
+        if form.kind == Kind::EditLibLinks {
+            return self.apply_edit_lib_links();
+        }
+        if form.kind == Kind::FindByProperties {
+            return self.apply_find_by_properties();
+        }
+        if form.kind == Kind::SetVariantSymbol {
+            return self.apply_set_variant_symbol();
+        }
+        if form.kind == Kind::ImportFpAssignments {
+            return self.apply_import_fp_assignments();
+        }
+        if form.kind == Kind::MergeTableCells {
+            return self.apply_merge_table_cells();
+        }
+        if form.kind == Kind::EditTable {
+            return self.apply_edit_table();
+        }
         if let Some(stack) = form.stack_to_place() {
             return self.stack_in_hand(stack?);
         }
         let (kind, revision, path) = (form.kind, form.revision, form.path.clone());
         let zones = form.kind == Kind::Layers && form.lines.iter().any(|l| l.class == Class::Zone);
-        let (edit, what) = form.edit()?;
+        if kind == Kind::Numbers {
+            form.numbers.still(&path)?;
+        }
+        let (mut edit, what) = form.edit()?;
         let sheet = self.sheet()?;
         if sheet.doc.path() != path || sheet.doc.revision() != revision || sheet.doc.behind()? {
             return Err("The document changed meanwhile. Close this and open it again".into());
@@ -803,6 +1688,7 @@ impl KicadBloodPane {
         if kind == Kind::Drops {
             self.bulk.as_ref().map_or(Ok(()), |f| f.keep_drops(&path))?;
         }
+        let zone_note = self.deduplicate_person_zone_names(std::slice::from_mut(&mut edit))?;
         if !matches!(&edit, Edit::Teardrops { sites, .. } if sites.is_empty()) {
             self.apply(std::slice::from_ref(&edit))?;
         }
@@ -812,10 +1698,12 @@ impl KicadBloodPane {
             Kind::Delete => what.replacen("Deletes", "Deleted", 1),
             Kind::CleanUp => format!("{}. Run DRC", cleanup::done(&what)),
             Kind::Neaten => cleanup_drawings::done(&what),
+            Kind::Numbers => self.bulk.as_ref().map(Form::numbers_done).unwrap_or_default(),
+            Kind::Unused => unused_pads::done(&what),
             Kind::Outset => self.outset_done(&what),
             Kind::Convert => self.convert_done(&what),
             Kind::Stack => format!("{}. Run DRC", what.replacen("Changes", "Changed", 1)),
-            Kind::Drops | Kind::Options => what,
+            Kind::Drops | Kind::Options | Kind::Matching | Kind::Grids | Kind::Pairs | Kind::AppendLayers | Kind::Special | Kind::PushPad | Kind::SwapPadNets | Kind::SwapGateNets | Kind::GroupProperties | Kind::BusAlias | Kind::IncrementAnnotations | Kind::VariantManage(_) | Kind::EditVertices | Kind::ZonesManager | Kind::DrillGroups | Kind::FootprintFields | Kind::ManageConstraints | Kind::EditLibLinks | Kind::FindByProperties | Kind::SetVariantSymbol | Kind::SaveSymbolAs(_) | Kind::UpdateSymbolFields | Kind::EditSymbolPinMaps | Kind::Migrate3DModels | Kind::RouterSettings | Kind::DiffPairDimensions | Kind::TuneSettings | Kind::SchematicSetup | Kind::ConfigurePaths | Kind::NewLibrary(_) | Kind::ImportFpAssignments | Kind::MergeTableCells | Kind::EditTable | Kind::SimAnalysis | Kind::SimUserSignals | Kind::MicrowavePolygon | Kind::ConvertImageToOutlines(_) | Kind::RepeatLayout | Kind::Point => what,
             // With nothing else to change, nothing did.
             Kind::Own if net_kept.is_some() && what.starts_with("Changes Net") && !what.contains(',') => net_kept.unwrap_or_default(),
             Kind::Pad | Kind::Own => {
@@ -829,6 +1717,12 @@ impl KicadBloodPane {
             Kind::Ink | Kind::Import | Kind::Renew | Kind::Exchange | Kind::RenewParts | Kind::ExchangeParts => what,
             Kind::Array | Kind::Ring => what.replacen("Adds", "Added", 1).replacen("Puts", "Put", 1),
         });
+        if let Some(note) = zone_note {
+            self.message = Some(match self.message.take() {
+                Some(prev) if !prev.is_empty() && !matches!(kind, Kind::Own) => format!("{prev}. {note}"),
+                _ => note,
+            });
+        }
         Ok(())
     }
 }
@@ -890,7 +1784,7 @@ pub(super) fn render(form: &Form, t: &Theme, cx: &mut Context<KicadBloodPane>) -
                     .border_1()
                     .border_color(if active { t.accent() } else { t.line() })
                     .on_mouse_down(MouseButton::Left, click(Action::Press(i)))
-                    .child(div().truncate().child(shown));
+                    .child(div().truncate().map(|d| if active { d.child(crate::ui::caret::text(shown, text.caret)) } else { d.child(shown) }));
                 label(div().flex().items_center().gap_2().h(px(29.)).px_1()).child(line)
             }
             Value::One(all, at) => {
@@ -950,7 +1844,43 @@ pub(super) fn render(form: &Form, t: &Theme, cx: &mut Context<KicadBloodPane>) -
         };
         rows = rows.child(row);
     }
-    let edit = form.outcome();
+    let edit = if form.kind == Kind::UpdateSymbolFields {
+        form.update_symbol_fields_said()
+    } else if form.kind == Kind::EditSymbolPinMaps {
+        form.symbol_pin_maps_said()
+    } else if form.kind == Kind::Migrate3DModels {
+        form.migrate_3d_models_said()
+    } else if form.kind == Kind::RouterSettings {
+        form.router_settings_said()
+    } else if form.kind == Kind::DiffPairDimensions {
+        form.diff_pair_dimensions_said()
+    } else if form.kind == Kind::TuneSettings {
+        form.tune_settings_said()
+    } else if form.kind == Kind::SchematicSetup {
+        form.schematic_setup_said()
+    } else if form.kind == Kind::MergeTableCells {
+        form.merge_table_cells_said()
+    } else if form.kind == Kind::EditTable {
+        form.edit_table_said()
+    } else if form.kind == Kind::SimAnalysis {
+        form.sim_analysis_said()
+    } else if form.kind == Kind::SimUserSignals {
+        form.sim_user_signals_said()
+    } else if form.kind == Kind::MicrowavePolygon {
+        form.microwave_polygon_said()
+    } else if matches!(form.kind, Kind::ConvertImageToOutlines(_)) {
+        form.convert_image_to_outlines_said()
+    } else if form.kind == Kind::RepeatLayout {
+        form.repeat_layout_said()
+    } else if form.kind == Kind::ConfigurePaths {
+        form.configure_paths_said()
+    } else if matches!(form.kind, Kind::NewLibrary(_)) {
+        form.new_library_said()
+    } else if form.kind == Kind::AppendLayers {
+        form.append_layers_said()
+    } else {
+        form.outcome()
+    };
     let ready = edit.is_ok();
     let (say, colour) = match (&edit, form.error.is_empty()) {
         (_, false) => (form.error.clone(), t.warn()),
@@ -999,6 +1929,7 @@ pub(super) fn render(form: &Form, t: &Theme, cx: &mut Context<KicadBloodPane>) -
             )
             .children(preview)
             .child(rows)
+            .children(form.numbers_list(t))
             .child(
                 div()
                     .flex()
@@ -1014,12 +1945,423 @@ pub(super) fn render(form: &Form, t: &Theme, cx: &mut Context<KicadBloodPane>) -
     )
 }
 
+impl Form {
+    fn sim_analysis_parts(&self) -> (&str, &str) {
+        let cmd = match self.fields.first().map(|f| &f.value) {
+            Some(Value::Text(tb)) => tb.text.as_str(),
+            _ => "",
+        };
+        let opts = match self.fields.get(1).map(|f| &f.value) {
+            Some(Value::Text(tb)) => tb.text.as_str(),
+            _ => "",
+        };
+        (cmd, opts)
+    }
+
+    fn sim_analysis_said(&self) -> Result<String, String> {
+        let (cmd, opts) = self.sim_analysis_parts();
+        let (mode, full) = super::super::schematic_dialogs::parse_sim_analysis_command(cmd, opts)?;
+        Ok(format!("{} — {}", mode.label(), full.replace('\n', " ; ")))
+    }
+
+    pub(super) fn microwave_polygon_form(
+        doc_path: PathBuf,
+        revision: u64,
+        size_x_text: String,
+        size_y_text: String,
+    ) -> Self {
+        let mut form = Self::new(Kind::MicrowavePolygon, doc_path, revision);
+        form.fields.push(Field::new(
+            "Shape",
+            Value::One(
+                vec![
+                    "Normal".to_string(),
+                    "Symmetrical".to_string(),
+                    "Mirrored".to_string(),
+                ],
+                0,
+            ),
+        ));
+        form.fields
+            .push(Field::new("X Size", Value::Text(TextBox::line(size_x_text))));
+        form.fields
+            .push(Field::new("Y Size", Value::Text(TextBox::line(size_y_text))));
+        form.settle();
+        form
+    }
+
+    pub(super) fn microwave_polygon_meta(&self) -> (PathBuf, u64) {
+        (self.path.clone(), self.revision)
+    }
+
+    pub(super) fn microwave_polygon_values(&self) -> (usize, String, String) {
+        let mode_idx = self
+            .fields
+            .first()
+            .and_then(|f| match &f.value {
+                Value::One(_, pick) => Some(*pick),
+                _ => None,
+            })
+            .unwrap_or(0);
+        let x_raw = self
+            .fields
+            .get(1)
+            .and_then(|f| match &f.value {
+                Value::Text(tb) => Some(tb.text.trim().to_owned()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let y_raw = self
+            .fields
+            .get(2)
+            .and_then(|f| match &f.value {
+                Value::Text(tb) => Some(tb.text.trim().to_owned()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        (mode_idx, x_raw, y_raw)
+    }
+
+    pub(super) fn convert_image_to_outlines_form(
+        board: bool,
+        doc_path: PathBuf,
+        revision: u64,
+        image_uuid: String,
+        layer_entries: Vec<(String, String)>,
+        default_layer_idx: usize,
+    ) -> Self {
+        let mut form = Self::new(Kind::ConvertImageToOutlines(board), doc_path, revision);
+        form.convert_image_uuid = Some(image_uuid);
+        form.fields.push(Field::new(
+            "Threshold (%)",
+            Value::Text(TextBox::line("50".to_string())),
+        ));
+        form.fields
+            .push(Field::new("Invert Colors", Value::Tick(false)));
+        if board && !layer_entries.is_empty() {
+            let (canonical, display): (Vec<String>, Vec<String>) =
+                layer_entries.into_iter().unzip();
+            let pick = default_layer_idx.min(canonical.len() - 1);
+            form.convert_image_layers = canonical;
+            form.fields
+                .push(Field::new("Layer", Value::One(display, pick)));
+        }
+        form.settle();
+        form
+    }
+
+    pub(super) fn convert_image_to_outlines_meta(&self) -> Option<(bool, PathBuf, u64, String)> {
+        let Kind::ConvertImageToOutlines(board) = self.kind else {
+            return None;
+        };
+        let uuid = self.convert_image_uuid.clone()?;
+        Some((board, self.path.clone(), self.revision, uuid))
+    }
+
+    pub(super) fn convert_image_to_outlines_values(
+        &self,
+    ) -> Result<(f64, bool, Option<String>), String> {
+        let raw = self
+            .fields
+            .first()
+            .and_then(|f| match &f.value {
+                Value::Text(tb) => Some(tb.text.trim().to_owned()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let pct: f64 = raw
+            .trim_end_matches('%')
+            .trim()
+            .parse()
+            .map_err(|_| "Enter a threshold percentage between 0 and 100.".to_string())?;
+        if !pct.is_finite() || !(0.0..=100.0).contains(&pct) {
+            return Err("Threshold percentage must be between 0 and 100.".into());
+        }
+        let invert = self
+            .fields
+            .get(1)
+            .and_then(|f| match &f.value {
+                Value::Tick(b) => Some(*b),
+                _ => None,
+            })
+            .unwrap_or(false);
+        let layer = if matches!(self.kind, Kind::ConvertImageToOutlines(true)) {
+            let pick = self
+                .fields
+                .get(2)
+                .and_then(|f| match &f.value {
+                    Value::One(_, pick) => Some(*pick),
+                    _ => None,
+                })
+                .ok_or("Board has no valid layers in its (layers ...) table.")?;
+            let canonical = self
+                .convert_image_layers
+                .get(pick)
+                .cloned()
+                .ok_or("Selected layer is not in the board's (layers ...) table.")?;
+            Some(canonical)
+        } else {
+            None
+        };
+        Ok((pct / 100.0, invert, layer))
+    }
+
+    pub(super) fn repeat_layout(
+        doc_path: PathBuf,
+        revision: u64,
+        channels: Vec<super::multichannel::ChannelInfo>,
+        default_idx: usize,
+    ) -> Self {
+        let mut form = Self::new(Kind::RepeatLayout, doc_path, revision);
+        let labels: Vec<String> = channels.iter().map(|c| c.label.clone()).collect();
+        let pick = default_idx.min(labels.len().saturating_sub(1));
+        form.repeat_layout_channels = channels;
+        form.fields.push(Field::new("Source channel", Value::One(labels, pick)));
+        form.fields.push(Field::new(
+            "Target channels (blank = all matching)",
+            Value::Text(TextBox::line(String::new())),
+        ));
+        form.fields.push(Field::new("Copy placement", Value::Tick(true)));
+        form.fields.push(Field::new("Copy tracks & vias", Value::Tick(true)));
+        form.fields.push(Field::new("Copy zones", Value::Tick(true)));
+        form.fields.push(Field::new("Copy drawings", Value::Tick(true)));
+        form.fields.push(Field::new("Connected routing only", Value::Tick(false)));
+        form.fields.push(Field::new("Include locked items", Value::Tick(false)));
+        form.fields.push(Field::new("Group replicated items", Value::Tick(false)));
+        form.fields.push(Field::new("Link rule areas", Value::Tick(false)));
+        form.fields.push(Field::new("Create rule areas", Value::Tick(false)));
+        form.settle();
+        form
+    }
+
+    pub(super) fn repeat_layout_values(
+        &self,
+    ) -> Result<(PathBuf, u64, super::multichannel::ReplicateRequestSpec), String> {
+        if self.kind != Kind::RepeatLayout {
+            return Err("Not a Repeat Layout form.".into());
+        }
+        let pick = self
+            .fields
+            .first()
+            .and_then(|f| match &f.value {
+                Value::One(_, idx) => Some(*idx),
+                _ => None,
+            })
+            .ok_or("No source channel selected.")?;
+        let source = self
+            .repeat_layout_channels
+            .get(pick)
+            .ok_or("Selected source channel is no longer available.")?;
+        let raw_targets = self
+            .fields
+            .get(1)
+            .and_then(|f| match &f.value {
+                Value::Text(tb) => Some(tb.text.as_str()),
+                _ => None,
+            })
+            .unwrap_or("");
+        let targets =
+            super::multichannel::parse_target_list(raw_targets, &self.repeat_layout_channels)?;
+        let tick = |i: usize| -> bool {
+            self.fields
+                .get(i)
+                .and_then(|f| match &f.value {
+                    Value::Tick(b) => Some(*b),
+                    _ => None,
+                })
+                .unwrap_or(false)
+        };
+        let copy_placement = tick(2);
+        let copy_tracks = tick(3);
+        let copy_zones = tick(4);
+        let copy_drawings = tick(5);
+        if !copy_placement && !copy_tracks && !copy_zones && !copy_drawings {
+            return Err("Enable at least one of Copy placement, tracks, zones, or drawings.".into());
+        }
+        Ok((
+            self.path.clone(),
+            self.revision,
+            super::multichannel::ReplicateRequestSpec {
+                source: source.rpc_target(),
+                source_kind: source.kind as u64,
+                targets,
+                copy_placement,
+                copy_tracks,
+                copy_zones,
+                copy_drawings,
+                connected_routing_only: tick(6),
+                include_locked: tick(7),
+                group_items: tick(8),
+                link_areas: tick(9),
+                create_rule_areas: tick(10),
+                anchor_id: None,
+                dry_run: false,
+            },
+        ))
+    }
+
+    pub(super) fn repeat_layout_said(&self) -> Result<String, String> {
+        let (_, _, spec) = self.repeat_layout_values()?;
+        let pick = self
+            .fields
+            .first()
+            .and_then(|f| match &f.value {
+                Value::One(_, idx) => Some(*idx),
+                _ => None,
+            })
+            .unwrap_or(0);
+        let source_name = self
+            .repeat_layout_channels
+            .get(pick)
+            .map(|c| c.name.as_str())
+            .unwrap_or(spec.source.as_str());
+        let mut msg = if spec.targets.is_empty() {
+            format!("Replicate '{source_name}' onto all matching channels")
+        } else {
+            format!(
+                "Replicate '{source_name}' onto {} target channel{}",
+                spec.targets.len(),
+                if spec.targets.len() == 1 { "" } else { "s" }
+            )
+        };
+        let overlaps = super::multichannel::overlapping_rule_area_targets(
+            pick,
+            &spec.targets,
+            &self.repeat_layout_channels,
+        );
+        if !overlaps.is_empty() {
+            msg.push_str(&format!(
+                " — Warning: overlaps {} (source routing inside overlap may be removed)",
+                overlaps.join(", ")
+            ));
+        }
+        Ok(msg)
+    }
+
+    fn convert_image_to_outlines_said(&self) -> Result<String, String> {
+        let (frac, invert, layer) = self.convert_image_to_outlines_values()?;
+        let pct = (frac * 100.0).round() as i32;
+        let inv = if invert { ", inverted" } else { "" };
+        match layer {
+            Some(l) => Ok(format!("Trace image at {pct}% threshold{inv} on {l}")),
+            None => Ok(format!("Trace image at {pct}% threshold{inv}")),
+        }
+    }
+
+    fn microwave_polygon_said(&self) -> Result<String, String> {
+        let (mode_idx, x_raw, y_raw) = self.microwave_polygon_values();
+        let x_nm = super::microwave::parse_signed_microwave_length_nm(&x_raw, "X Size")?;
+        let y_nm = super::microwave::parse_signed_microwave_length_nm(&y_raw, "Y Size")?;
+        if x_nm == 0 || y_nm == 0 {
+            return Err("Shape has a null size.".into());
+        }
+        let mode = match mode_idx {
+            1 => "Symmetrical",
+            2 => "Mirrored",
+            _ => "Normal",
+        };
+        Ok(format!(
+            "{mode} · {} × {} mm",
+            super::microwave::format_nm_as_mm(x_nm),
+            super::microwave::format_nm_as_mm(y_nm)
+        ))
+    }
+
+    fn sim_user_signals_raw(&self) -> &str {
+        match self.fields.first().map(|f| &f.value) {
+            Some(Value::Text(tb)) => tb.text.as_str(),
+            _ => "",
+        }
+    }
+
+    fn sim_user_signals_said(&self) -> Result<String, String> {
+        let list = super::super::schematic_dialogs::parse_user_defined_signals(
+            self.sim_user_signals_raw(),
+        )?;
+        if list.is_empty() {
+            Ok("No user-defined signals (clear)".into())
+        } else {
+            Ok(format!("{} signal(s): {}", list.len(), list.join("; ")))
+        }
+    }
+}
+
+impl KicadBloodPane {
+    pub(super) fn open_sim_analysis(&mut self) -> Result<(), String> {
+        if self.mode() != EditorMode::Schematic {
+            return Err("SPICE Simulator is available on schematics only.".into());
+        }
+        if !self.spice_sim.is_open {
+            return Err("Open SPICE Simulator first.".into());
+        }
+        let (doc_path, revision) = self
+            .sheet()
+            .map(|s| (s.doc.path().to_owned(), s.doc.revision()))
+            .unwrap_or_else(|_| (PathBuf::new(), 0));
+        let (cmd, opts) = self.spice_sim.current_analysis_command_parts();
+        let mut form = Form::new(Kind::SimAnalysis, doc_path, revision);
+        form.fields.push(Field::new("Command", Value::Text(TextBox::line(cmd))));
+        form.fields.push(Field::new("Options", Value::Text(TextBox::line(opts))));
+        form.settle();
+        self.bulk = Some(form);
+        Ok(())
+    }
+
+    fn apply_sim_analysis(&mut self) -> Result<(), String> {
+        let Some(form) = self.bulk.as_ref() else {
+            return Ok(());
+        };
+        let (cmd, opts) = form.sim_analysis_parts();
+        let (changed, summary) = self.spice_sim.apply_custom_analysis_command(cmd, opts)?;
+        if changed && self.spice_sim.running {
+            self.cancel_spice_simulation();
+        }
+        self.message = Some(format!("Simulation analysis: {summary}"));
+        Ok(())
+    }
+
+    pub(super) fn open_sim_user_signals(&mut self) -> Result<(), String> {
+        if self.mode() != EditorMode::Schematic {
+            return Err("SPICE Simulator is available on schematics only.".into());
+        }
+        if !self.spice_sim.is_open {
+            return Err("Open SPICE Simulator first.".into());
+        }
+        let (doc_path, revision) = self
+            .sheet()
+            .map(|s| (s.doc.path().to_owned(), s.doc.revision()))
+            .unwrap_or_else(|_| (PathBuf::new(), 0));
+        let current = self.spice_sim.user_defined_signals_text();
+        let mut form = Form::new(Kind::SimUserSignals, doc_path, revision);
+        form.fields.push(Field::new(
+            "Signals (; separated)",
+            Value::Text(TextBox::line(current)),
+        ));
+        form.settle();
+        self.bulk = Some(form);
+        Ok(())
+    }
+
+    fn apply_sim_user_signals(&mut self) -> Result<(), String> {
+        let Some(form) = self.bulk.as_ref() else {
+            return Ok(());
+        };
+        let raw = form.sim_user_signals_raw();
+        let (changed, summary) = self.spice_sim.apply_user_defined_signals(raw)?;
+        if changed {
+            self.spice_sim.set_probes(true);
+        }
+        self.message = Some(format!("User-defined signals: {summary}"));
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Class, Edit, Form, HashMap, Kind, Line, NetSizes, PathBuf, TextBox, Value, via_sizes};
 
     fn line(id: u64, class: Class, net: &str, layers: &[&str], size: f64, locked: bool) -> Line {
-        Line { id, class, net: net.into(), layers: layers.iter().map(|l| l.to_string()).collect(), size, drill: if class.via() { size / 2. } else { 0. }, locked }
+        Line { id, class, net: net.into(), name: String::new(), layers: layers.iter().map(|l| l.to_string()).collect(), size, drill: if class.via() { size / 2. } else { 0. }, locked, pts: vec![], rings: vec![] }
     }
     fn form(kind: Kind) -> Form {
         let lines = vec![
@@ -1053,6 +2395,24 @@ mod tests {
             Value::Head => panic!(),
         }
     }
+    #[test]
+    fn tracks_and_vias_take_the_current_sizes() {
+        let mut f = form(Kind::Tracks);
+        f.lines.push(line(9, Class::Micro, "GND", &["F.Cu", "In1.Cu"], 0.4, false));
+        f.lines.push(line(10, Class::Blind, "GND", &["F.Cu", "In1.Cu"], 1.4, false));
+        f.classes.get_mut("GND").unwrap().micro = Some((0.3, 0.1));
+        f.selected = [1, 3, 4, 5, 8, 9, 10].into();
+        let said: Vec<(u64, String)> = f.resized(0.25, (0.5, 0.3)).into_iter().map(|(id, key, value)| (id, format!("{key} {value}"))).collect();
+        let is = |id, s: &str| (id, s.to_string());
+        assert_eq!(said, [
+            is(1, "Width 0.25 mm"), is(3, "Width 0.25 mm"),
+            is(4, "Sizes alike on all layers"), is(4, "Size 0.5 mm"), is(4, "Drill 0.3 mm"),
+            // That of its class, whatever is set for the others.
+            is(9, "Sizes alike on all layers"), is(9, "Size 0.3 mm"), is(9, "Drill 0.1 mm"),
+            // Never a drill wider than the via on the way.
+            is(10, "Sizes alike on all layers"), is(10, "Drill 0.3 mm"), is(10, "Size 0.5 mm"),
+        ]);
+    }
     fn changes(f: &Form) -> Vec<(u64, String)> {
         let Edit::SetProperties { changes } = f.edit().unwrap().0 else { panic!() };
         changes.into_iter().map(|(id, key, value)| (id, format!("{key} {value}"))).collect()
@@ -1080,6 +2440,56 @@ mod tests {
         assert_eq!(via_sizes(4, 0.5, 0.4, 0.2)[0].1, "Drill");
         assert_eq!(via_sizes(4, 0.3, 0.9, 0.5)[0].1, "Size");
     }
+    #[test]
+    fn edit_table_lay_out_and_parse_round_trip_with_mm_suffix() {
+        use super::{EditTableForm, parse_mm_dim};
+        use crate::editors::sexpr;
+        use crate::engine::TableOp;
+        let tbl = sexpr::parse(
+            r#"(table
+                (column_count 2)
+                (column_widths 10 20)
+                (row_heights 5 8)
+                (cells
+                    (table_cell "A1" (start 0 0) (end 10 5))
+                    (table_cell "B1" (start 10 0) (end 30 5))
+                    (table_cell "A2" (start 0 5) (end 10 13))
+                    (table_cell "B2" (start 10 5) (end 30 13))
+                )
+            )"#,
+        )
+        .unwrap();
+        let (vis, widths, heights) = TableOp::extract_edit_data(&tbl).unwrap();
+        let mut f = Form::new(Kind::EditTable, PathBuf::from("b.kicad_pcb"), 1);
+        f.lay_out_edit_table(
+            EditTableForm {
+                mark: None,
+                table: tbl.clone(),
+                is_pcb: true,
+                cell_indices: vis.iter().map(|(i, _, _, _)| *i).collect(),
+                col_count: widths.len(),
+                row_count: heights.len(),
+            },
+            &vis,
+            &widths,
+            &heights,
+        );
+        // Untouched `"10 mm"` / `"20 mm"` / `"5 mm"` / `"8 mm"` seeded by `mm(w)` must round-trip cleanly.
+        assert_eq!(f.edit_table_said().unwrap(), "No changes");
+
+        // Changing a single cell text while leaving `"10 mm"` dimensions untouched must succeed.
+        if let Value::Text(tb) = &mut f.fields[1].value {
+            tb.text = "Edited".into();
+        }
+        assert_eq!(f.edit_table_said().unwrap(), "Will update 1 cell");
+
+        // Bare numbers and compact `"mm"` suffix both parse cleanly.
+        assert!((parse_mm_dim("12.345678 mm").unwrap() - 12.345678).abs() < 1e-9);
+        assert!((parse_mm_dim("2.54mm").unwrap() - 2.54).abs() < 1e-9);
+        assert!((parse_mm_dim("15").unwrap() - 15.0).abs() < 1e-9);
+        assert!(parse_mm_dim("bad").is_err());
+    }
+
     #[test]
     fn edit_tracks_and_vias_sets_annular_rings_and_protection() {
         let mut f = form(Kind::Tracks);
@@ -1167,5 +2577,36 @@ mod tests {
         assert_eq!(f.edit().unwrap().1, "2 items on these layers. What is on B.Cu stays there too");
         set(&mut f, "B.Cu", "F.Cu");
         assert_eq!(f.edit().unwrap().1, "4 items on these layers");
+    }
+
+    #[test]
+    fn edit_tracks_and_vias_honors_custom_dru_rules() {
+        let mut f = form(Kind::Tracks);
+        f.dru_rules = crate::engine::parse_dru_rules(
+            r#"(version 1)
+(rule "Power F.Cu width"
+    (layer "F.Cu")
+    (condition "A.NetClass == 'Power'")
+    (constraint track_width (min 0.7mm) (opt 0.8mm))
+)
+(rule "Power via size"
+    (condition "A.hasNetclass('Power')")
+    (constraint via_diameter (opt 1.0mm))
+    (constraint hole_size (min 0.5mm))
+)
+"#,
+        );
+        set(&mut f, "Track width", "as the net class has it");
+        set(&mut f, "Via size / drill", "as the net class has it");
+        // Track 1 (GND/Power on F.Cu) takes DRU 0.8mm; track 2 (GND/Power on B.Cu) keeps netclass 0.5mm;
+        // track 3 (SIG/Default on F.Cu) keeps netclass 0.25mm; via 4 (GND/Power) takes DRU 1.0mm / 0.5mm.
+        assert_eq!(
+            changes(&f),
+            [
+                (1, "Width 0.8 mm".into()),
+                (4, "Size 1 mm".into()),
+                (4, "Drill 0.5 mm".into()),
+            ]
+        );
     }
 }

@@ -2,15 +2,15 @@
 namespace kicad_cli.upgrade;
 
 /// A symbol library as KiCad 10.99 would save it, or why this cannot do it.
-pub fn upgrade_symbols(src: str) -> str fails { NoUpgrade } { symbols_made(src, false)? }
+pub fn upgrade_symbols(src: str, lossy: bool = false) -> str fails { NoUpgrade } { symbols_made(src, false, 0, lossy)? }
 
 /// `fresh` is a library that was only just made from another kind, and never read as a file. `sorts`: see `Sheet`.
-priv fn symbols_made(src: str, fresh: bool, sorts: u64 = 0) -> str fails { NoUpgrade } {
+priv fn symbols_made(src: str, fresh: bool, sorts: u64 = 0, lossy: bool = false) -> str fails { NoUpgrade } {
     let whole = kicad_sexpr.tree(src) catch { _ => fail NoUpgrade { what: "a file that cannot be read" } }
     let version = whole.value("version", 0)
     if whole.head() != "kicad_symbol_lib" { fail NoUpgrade { what: "a file that is no symbol library" } }
     if version.len() != 8 || version < OLDEST_SHEET || version > SCHEMATIC_FORMAT { fail NoUpgrade { what: "library format $version" } }
-    let on = Sheet { root: "", project: "", wide_bold: version < STROKE_KEPT, tilde_empty: version < TILDE_KEPT, bom_turned: false, dashed: false, rename: false, mend_arcs: version <= ARCS_MENDED, old_bars: version < BARS_NEW, pins_alike: false, fresh: fresh, sorts: sorts }
+    let on = Sheet { root: "", project: "", wide_bold: version < STROKE_KEPT, tilde_empty: version < TILDE_KEPT, bom_turned: false, dashed: false, rename: false, mend_arcs: version <= ARCS_MENDED, old_bars: version < BARS_NEW, pins_alike: false, fresh: fresh, sorts: sorts, lossy: lossy }
     // A name used again takes the place of the first.
     let parts: Map<str, kicad_sexpr.Tree> = Map.new()
     for x in whole.parts() {
@@ -54,23 +54,33 @@ priv fn plus(t: kicad_sexpr.Tree, x: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
     .List(move items)
 }
 
-/// A symbol derived from another has no drawings of its own.
+/// A symbol derived from another has no drawings of its own, and all the fields that KiCad knows itself.
 priv fn derived(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
     if t.find("extends") is .None { return t.clone() }
     let out = t.without(["symbol"])
-    let known = false
-    for x in out.parts() { if is_list(x, "property") && x.arg(0) == "Description" { known = true } }
-    if !known {
-        let rows: Vec<kicad_sexpr.Tree> = []
-        let added = false
-        for x in out.parts() {
-            rows.push(x.clone())
-            if added || !is_list(x, "property") || x.arg(0) != "Datasheet" { continue }
-            added = true
-            rows.push(.List([kicad_sexpr.atom("property"), kicad_sexpr.quoted("Description"), kicad_sexpr.quoted(""), kicad_sexpr.atoms("at", ["0", "0", "0"]),
-                node("show_name", "no"), node("do_not_autoplace", "no"), node("hide", "yes"), plain_effects()]))
+    let last = "Value"
+    for name in ["Footprint", "Datasheet", "Description"] {
+        let known = false
+        let after: Option<u64> = .None
+        let items = out.items()
+        for i in 0..items.len() {
+            if !is_list(items[i], "property") { continue }
+            if items[i].arg(0) == name { known = true }
+            if items[i].arg(0) == last { after = .Some(i) }
         }
-        out = .List(move rows)
+        let place = after ?? continue
+        if !known {
+            let rows: Vec<kicad_sexpr.Tree> = []
+            for i in 0..items.len() {
+                rows.push(items[i].clone())
+                if i == place {
+                    rows.push(.List([kicad_sexpr.atom("property"), kicad_sexpr.quoted(name), kicad_sexpr.quoted(""), kicad_sexpr.atoms("at", ["0", "0", "0"]),
+                        node("show_name", "no"), node("do_not_autoplace", "no"), node("hide", "yes"), plain_effects()]))
+                }
+            }
+            out = .List(move rows)
+        }
+        last = name.clone()
     }
     if out.find("embedded_fonts") is .None { out = plus(out, node("embedded_fonts", "no")) }
     out
@@ -109,18 +119,87 @@ priv fn holds_footprints(dir: str) -> bool needs { std.sys.Fs } {
     false
 }
 
+priv fn save_new_bytes(path: str, content: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 438)?
+    let written = try std.sys.Fs.write_all(fd, content)
+    if written.is_ok() { written = try std.sys.Fs.sync(fd, .Ordered) }
+    let closed = try std.sys.Fs.close(move fd)
+    if written.is_ok() { written = move closed }
+    if written.is_ok() { return }
+    std.sys.Fs.remove(path) ?? ()
+    written?
+}
+
+priv fn rollback_created(created: [(str, str)]) needs { std.sys.Fs, std.sys.Stdio } {
+    for (p, expected) in created {
+        let same = (try std.sys.Fs.read(p)) is .Ok(got) && got == std.bytes.of_str(expected)
+        if same {
+            if (try std.sys.Fs.remove(p)).is_err() {
+                std.sys.Stdio.eprintln("Could not remove partial file '$p'.")
+            }
+        } else {
+            std.sys.Stdio.eprintln("Left modified or unreadable file '$p' intact.")
+        }
+    }
+}
+
+/// Whether an upgrade writes the library file `path` anew: when it is older than `newest`, or cannot be read here and
+/// KiCad gets it.
+priv fn written_anew(path: str, newest: str) -> bool needs { std.sys.Fs } {
+    let src = std.sys.Fs.read_text(path) catch { _ => return true }
+    let whole = kicad_sexpr.tree(src) catch { _ => return true }
+    whole.value("version", 0) < newest
+}
+
 /// `sym upgrade [-o OUTPUT] [--force] LIBRARY`
-pub fn run_symbols(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { NoUpgrade } {
+pub fn run_symbols(args: [str], lossy: bool = false) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { NoUpgrade } {
     let (input, output, force) = library_args(args)?
     if !(std.sys.Fs.exists(input) ?? false) { std.sys.Stdio.eprintln("Symbol library does not exist or is not accessible"); return 3 }
     if !input.ends_with(".kicad_sym") && output.is_empty() { return needs_output() }
-    if !output.is_empty() && (std.sys.Fs.exists(output) ?? false) { std.sys.Stdio.eprintln("Output path must not conflict with existing path"); return 4 }
+    let out_is_dir = !output.is_empty() && (try std.sys.Fs.stat(output)) is .Ok(st) && st.kind == std.sys.FileKind.Dir
+    if !output.is_empty() && !out_is_dir && (std.sys.Fs.exists(output) ?? false) { std.sys.Stdio.eprintln("Output path must not conflict with existing path"); return 4 }
     if input.lower().ends_with(".lib") { return run_legacy(input, output)? }
     if !input.ends_with(".kicad_sym") { fail NoUpgrade { what: "library that is not a .kicad_sym file" } }
+    // First of all, as whatever cannot be done here goes to KiCad, which cuts that off.
+    let behind = behind_the_end(input)
+    if !behind.is_empty() && !lossy && (force || written_anew(input, SCHEMATIC_FORMAT)) { say_losses("sym upgrade", input, behind, true); return 2 }
     let src = std.sys.Fs.read_text(input) catch { _ => fail NoUpgrade { what: "a file that cannot be read" } }
+    if kicad_cli.kicad_text.closed_at(src).is_none() { std.sys.Stdio.eprintln("Unable to load library"); return 2 }
     let whole = kicad_sexpr.tree(src) catch { _ => fail NoUpgrade { what: "a file that cannot be read" } }
     if !force && whole.value("version", 0) == SCHEMATIC_FORMAT { std.sys.Stdio.eprintln("Symbol library was not updated"); return 0 }
-    let text = upgrade_symbols(src)?
+    let lost = library_losses(src)
+    for l in behind { lost.push(l.clone()) }
+    if !lost.is_empty() && !lossy { say_losses("sym upgrade", input, lost, true); return 2 }
+    let text = symbol_fonts(upgrade_symbols(src, lossy)?, .Some(kicad_cli.plot.places_here()))?
+    if !lost.is_empty() { say_losses("sym upgrade", input, lost, false) }
+    if out_is_dir {
+        let entries = eeschema.symbol_format.read(text) catch { _ => { std.sys.Stdio.write_out(std.bytes.of_str("Unable to save library\n")) catch { _ => () }; return 2 } }
+        let input_resolved = (try std.sys.Fs.resolve(input)).ok() ?? kicad_cli.paths.normalize(input)
+        let seen: Vec<str> = []
+        let planned: Vec<(str, str)> = []
+        for e in entries {
+            let dest = kicad_cli.paths.join(output, "${kicad_sexpr.item_file_name(e.name)}.kicad_sym")
+            let dest_norm = (try std.sys.Fs.resolve(dest)).ok() ?? kicad_cli.paths.normalize(dest)
+            let absent = (try std.sys.Fs.exists(dest)) is .Ok(false)
+            if dest_norm == input_resolved || !absent || seen.contains(dest_norm) {
+                std.sys.Stdio.eprintln("Output path must not conflict with existing path")
+                return 4
+            }
+            seen.push(dest_norm)
+            planned.push((dest, eeschema.symbol_format.write([e.clone()])))
+        }
+        std.sys.Stdio.write_out(std.bytes.of_str("Saving symbol library in updated format\n")) catch { _ => () }
+        let created: Vec<(str, str)> = []
+        for (dest, one) in planned {
+            save_new_bytes(dest, std.bytes.of_str(one)) catch { _ => {
+                rollback_created(created)
+                std.sys.Stdio.write_out(std.bytes.of_str("Unable to save library\n")) catch { _ => () }
+                return 2
+            } }
+            created.push((dest.clone(), one.clone()))
+        }
+        return 0
+    }
     std.sys.Stdio.write_out(std.bytes.of_str("Saving symbol library in updated format\n")) catch { _ => () }
     if output.is_empty() { output = input }
     kicad_cli.paths.save_bytes(output, std.bytes.of_str(text)) catch { _ => { std.sys.Stdio.write_out(std.bytes.of_str("Unable to save library\n")) catch { _ => () }; return 2 } }
@@ -172,15 +251,15 @@ pub fn all_copper(text: str) -> str { text.replace("(layers \"F&B.Cu\"", "(layer
 
 /// A footprint of a library as KiCad 10.99 would save it. `name` is that of its file.
 pub fn upgrade_footprint(src: str, name: str) -> str fails { NoUpgrade } {
-    let made = upgraded_board(footprint_on_board(src)?)?.tree.find("footprint") ?? fail NoUpgrade { what: "a footprint that is lost" }
+    let made = upgraded_board(footprint_on_board(src)?, false, false, true)?.tree.find("footprint") ?? fail NoUpgrade { what: "a footprint that is lost" }
     let rows: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("footprint"), kicad_sexpr.quoted(name)]
     for x in library_rows(made, ["uuid", "transform", "path", "locked"], ["pad", "zone"]) { rows.push(x.clone()) }
     let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("kicad_footprint_lib"), node("version", BOARD_FORMAT), kicad_sexpr.strings("generator", ["kicad_footprint_editor"]), kicad_sexpr.strings("generator_version", ["10.99"]), .List(move rows)]
     all_copper(kicad_sexpr.Tree.List(move out).pretty())
 }
 
-/// `fp upgrade [-o OUTPUT] [--force] LIBRARY.pretty`. Every footprint is converted before the first is written.
-pub fn run_footprints(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { NoUpgrade } {
+/// `fp upgrade [-o OUTPUT] [--force] [--allow-data-loss] LIBRARY.pretty`. Every footprint is converted before the first is written.
+pub fn run_footprints(args: [str], lossy: bool = false) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { NoUpgrade } {
     let (input, output, force) = library_args(args)?
     while input.len() > 1 && input.ends_with("/") { input = input[0..input.len() - 1].clone() }
     if output.is_empty() && !holds_footprints(input) { return needs_output() }
@@ -192,15 +271,29 @@ pub fn run_footprints(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fai
     names.sort()
     let made: Vec<(str, str)> = []
     let old = force
+    // First of all, as a library with one footprint that cannot be done here goes to KiCad, which cuts that off.
+    let lost: Vec<str> = []
+    for n in names { if n.ends_with(".kicad_mod") { for l in behind_the_end("$input/$n") { lost.push(l.clone()) } } }
+    if !lost.is_empty() && !lossy && (force || names.any({ n => n.ends_with(".kicad_mod") && written_anew("$input/$n", BOARD_FORMAT) })) {
+        say_losses("fp upgrade", input, lost, true)
+        return 2
+    }
     for n in names {
         if !n.ends_with(".kicad_mod") { continue }
         let src = std.sys.Fs.read_text("$input/$n") catch { _ => fail NoUpgrade { what: "a file that cannot be read" } }
+        if kicad_cli.kicad_text.closed_at(src).is_none() { std.sys.Stdio.eprintln("Unable to load library"); return 2 }
         let whole = kicad_sexpr.tree(src) catch { _ => fail NoUpgrade { what: "a file that cannot be read" } }
         if whole.value("version", 0) < BOARD_FORMAT { old = true }
-        made.push((n.clone(), upgrade_footprint(src, n[0..n.len() - 10])?))
+        let text = upgrade_footprint(src, n[0..n.len() - 10])?
+        if wants_fonts(text) {
+            let lib = kicad_sexpr.tree(text) catch { _ => fail NoUpgrade { what: "a file that cannot be read" } }
+            if lib.find("footprint") is .Some(f) { text = all_copper(lib.with("footprint", footprint_packed(f, .Some(kicad_cli.plot.places_here()))?).pretty()) }
+        }
+        made.push((n.clone(), text))
     }
     if made.is_empty() { fail NoUpgrade { what: "library without footprints" } }
     if !old { std.sys.Stdio.eprintln("Footprint library was not updated"); return 0 }
+    if !lost.is_empty() { say_losses("fp upgrade", input, lost, false) }
     if output.is_empty() { output = input.clone() }
     else { std.sys.Fs.create_dir(output) catch { _ => { std.sys.Stdio.eprintln("Unable to save library"); return 2 } } }
     for m in made { kicad_cli.paths.save_bytes("$output/${m.0}", std.bytes.of_str(m.1)) catch { _ => { std.sys.Stdio.eprintln("Unable to save library"); return 2 } } }
@@ -244,4 +337,96 @@ test "a footprint copied from a board loses its net numbers" {
 test "a hidden text of a footprint becomes a field" {
     let text = upgrade_footprint("(footprint \"old\" (version 20241229) (generator \"pcbnew\") (generator_version \"9.0\") (layer \"F.Cu\") (fp_text user \"30\" (at 1 2 0) (layer \"F.SilkS\") (hide yes) (uuid \"00000000-0000-0000-0000-000000000001\") (effects (font (size 1 1) (thickness 0.15)))))", "new") catch { _ => { assert false; "" } }
     assert text.contains("(property \"Field4\" \"30\"") && !text.contains("fp_text")
+}
+
+test "an upgrade of libraries in their place saves them, and names what stands behind their end" {
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture(), std.sys.Env.Empty } {
+        let sound = "(footprint \"A\" (version 20241229) (generator \"pcbnew\") (generator_version \"9.0\") (layer \"F.Cu\"))"
+        let symbols = "(kicad_symbol_lib (version 20211014) (generator x) (symbol \"Only\" (property \"Reference\" \"U\" (at 0 0 0) (effects (font (size 1.27 1.27))))))"
+        std.sys.Fs.make_dir_all("/L.pretty")?
+        provide { kicad_cli.kicad_text.AsKiCad() } {
+            for more in ["", "\n)\n", "\n(pad \"2\")\n)\n"] {
+                let whole = !more.contains("pad")
+                std.sys.write_text("/L.pretty/A.kicad_mod", "$sound$more")?
+                std.sys.write_text("/s.kicad_sym", "$symbols$more")?
+                assert (run_footprints(["--force", "/L.pretty"]) catch { _ => 99 }) == (if whole { 0 } else { 2 })
+                assert (run_symbols(["--force", "/s.kicad_sym"]) catch { _ => 99 }) == (if whole { 0 } else { 2 })
+                if !whole {
+                    assert std.bytes.to_str(std.sys.Fs.read("/L.pretty/A.kicad_mod")?)? == "$sound$more"
+                    assert std.bytes.to_str(std.sys.Fs.read("/s.kicad_sym")?)? == "$symbols$more"
+                    assert (run_footprints(["--force", "/L.pretty"], true) catch { _ => 99 }) == 0
+                    assert (run_symbols(["--force", "/s.kicad_sym"], true) catch { _ => 99 }) == 0
+                }
+                assert std.bytes.to_str(std.sys.Fs.read("/L.pretty/A.kicad_mod")?)?.starts_with("(kicad_footprint_lib")
+                assert std.bytes.to_str(std.sys.Fs.read("/s.kicad_sym")?)?.contains("(version $SCHEMATIC_FORMAT)")
+            }
+            // Nor does the library go to KiCad for another footprint that cannot be done here.
+            for (first, second) in [("$sound\n(pad \"2\")", "(other)"), ("(other)", "$sound\n(pad \"2\")")] {
+                std.sys.Fs.make_dir_all("/M.pretty")?
+                std.sys.write_text("/M.pretty/A.kicad_mod", first)?
+                std.sys.write_text("/M.pretty/B.kicad_mod", second)?
+                assert (run_footprints(["/M.pretty"]) catch { _ => 99 }) == 2 && (run_footprints(["/M.pretty"], true) catch { _ => 99 }) == 99
+            }
+            // One of today that is not written anew may hold what it likes.
+            std.sys.Fs.make_dir_all("/N.pretty")?
+            std.sys.write_text("/N.pretty/A.kicad_mod", "(kicad_footprint_lib (version $BOARD_FORMAT) (generator \"x\") (footprint \"A\" (layer \"F.Cu\")))\n(pad \"2\")")?
+            assert (run_footprints(["/N.pretty"]) catch { _ => 99 }) == 0 && (run_footprints(["--force", "/N.pretty"]) catch { _ => 99 }) == 2
+            // What a library loses otherwise is still seen when a bracket too many follows.
+            let hidden = "(kicad_symbol_lib (version 20241209) (generator \"x\") (symbol \"B\" (symbol \"B_0_1\" (text private \"gone\" (at 0 0 0) (effects (font (size 1 1)) (hide yes))))))\n)"
+            std.sys.write_text("/h.kicad_sym", hidden)?
+            assert library_losses(std.sys.Fs.read_text("/h.kicad_sym")?).len() == 1
+            assert (run_symbols(["--force", "/h.kicad_sym"]) catch { _ => 99 }) == 2
+        }
+    }
+}
+
+test "sym upgrade to a folder refuses source alias, existing targets, and duplicate normalized names without partial writes" {
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture(), std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("/d")?
+        let src_alias = "(kicad_symbol_lib (version 20211014) (generator x) (symbol \"Foo\" (property \"Reference\" \"U\" (at 0 0 0) (effects (font (size 1.27 1.27))))) (symbol \"Bar\" (property \"Reference\" \"U\" (at 0 0 0) (effects (font (size 1.27 1.27))))))"
+        std.sys.write_text("/d/Foo.kicad_sym", src_alias)?
+        let rc_alias = run_symbols(["--force", "-o", "/d", "/d/Foo.kicad_sym"]) catch { _ => 99 }
+        assert rc_alias == 4
+        assert std.sys.Fs.read_text("/d/Foo.kicad_sym")? == src_alias
+        assert !(std.sys.Fs.exists("/d/Bar.kicad_sym") ?? true)
+
+        std.sys.Fs.make_dir_all("/d2")?
+        let src_exist = "(kicad_symbol_lib (version 20211014) (generator x) (symbol \"Alpha\" (property \"Reference\" \"U\" (at 0 0 0) (effects (font (size 1.27 1.27))))) (symbol \"Beta\" (property \"Reference\" \"U\" (at 0 0 0) (effects (font (size 1.27 1.27))))))"
+        std.sys.write_text("/d2/lib.kicad_sym", src_exist)?
+        std.sys.write_text("/d2/Beta.kicad_sym", "keep-me")?
+        let rc_exist = run_symbols(["--force", "-o", "/d2", "/d2/lib.kicad_sym"]) catch { _ => 99 }
+        assert rc_exist == 4
+        assert std.sys.Fs.read_text("/d2/Beta.kicad_sym")? == "keep-me"
+        assert !(std.sys.Fs.exists("/d2/Alpha.kicad_sym") ?? true)
+
+        std.sys.Fs.make_dir_all("/d3")?
+        let src_dup = "(kicad_symbol_lib (version 20211014) (generator x) (symbol \"A?B\" (property \"Reference\" \"U\" (at 0 0 0) (effects (font (size 1.27 1.27))))) (symbol \"A_B\" (property \"Reference\" \"U\" (at 0 0 0) (effects (font (size 1.27 1.27))))))"
+        std.sys.write_text("/d3/dup.kicad_sym", src_dup)?
+        let rc_dup = run_symbols(["--force", "-o", "/d3", "/d3/dup.kicad_sym"]) catch { _ => 99 }
+        assert rc_dup == 4
+        assert !(std.sys.Fs.exists("/d3/A_B.kicad_sym") ?? true)
+
+        std.sys.Fs.make_dir_all("/d4")?
+        let src_ok = "(kicad_symbol_lib (version 20211014) (generator x) (symbol \"Only\" (property \"Reference\" \"U\" (at 0 0 0) (effects (font (size 1.27 1.27))))))"
+        std.sys.write_text("/d4/one.kicad_sym", src_ok)?
+        let rc_ok = run_symbols(["-o", "/d4", "/d4/one.kicad_sym"]) catch { _ => 99 }
+        assert rc_ok == 0
+        assert std.sys.Fs.read_text("/d4/one.kicad_sym")? == src_ok
+        assert (std.sys.Fs.read_text("/d4/Only.kicad_sym")?).contains("(symbol \"Only\"")
+
+        // Exclusive create refuses to overwrite an existing file directly.
+        let exists_err = false
+        save_new_bytes("/d4/Only.kicad_sym", std.bytes.of_str("overwrite")) catch { _ => { exists_err = true } }
+        assert exists_err
+        assert (std.sys.Fs.read_text("/d4/Only.kicad_sym")?).contains("(symbol \"Only\"")
+
+        // Rollback removes only files still matching written bytes and preserves modified ones.
+        std.sys.Fs.make_dir_all("/d5")?
+        save_new_bytes("/d5/Same.kicad_sym", std.bytes.of_str("written-1"))?
+        save_new_bytes("/d5/Edited.kicad_sym", std.bytes.of_str("written-2"))?
+        std.sys.write_text("/d5/Edited.kicad_sym", "concurrent-edit")?
+        rollback_created([("/d5/Same.kicad_sym", "written-1"), ("/d5/Edited.kicad_sym", "written-2"), ("/d5/Missing.kicad_sym", "written-3")])
+        assert !(std.sys.Fs.exists("/d5/Same.kicad_sym") ?? true)
+        assert std.sys.Fs.read_text("/d5/Edited.kicad_sym")? == "concurrent-edit"
+    }
 }

@@ -1,0 +1,280 @@
+/// Models in VRML 2.0 (.wrl): shapes with their materials, wherever a file defines them once and uses them again, and
+/// every Transform above them. What KiCad's own reader leaves out (lines, texts, boxes, shapes without an appearance
+/// or colours) is left out here.
+namespace kicad_cli.models3d_glb
+
+priv struct WrlNode { kind: str, numbers: Map<str, Vec<f64>>, nodes: Vec<(str, u64)> }
+
+priv struct WrlReader { text: str, at: u64, nodes: Vec<WrlNode>, names: Map<str, u64>, depth: u64 }
+
+priv const WRL_DEPTH: u64 = 100
+priv const WRL_SHAPES: u64 = 200000
+
+/// The next word, bracket or quoted text; empty at the end of the file.
+priv fn wrl_word(mut r: WrlReader) -> str {
+    let n = r.text.len()
+    while r.at < n {
+        let c = r.text.byte(r.at)
+        if is_ws_or_sep(c) { r.at += 1; continue }
+        if c != '#' { break }
+        while r.at < n && r.text.byte(r.at) != '\n' { r.at += 1 }
+    }
+    if r.at >= n { return "" }
+    let from = r.at
+    let c = r.text.byte(from)
+    r.at += 1
+    if c == '{' || c == '}' || c == '[' || c == ']' { return r.text[from..r.at].clone() }
+    if c == '"' {
+        while r.at < n && r.text.byte(r.at) != '"' { r.at += if r.text.byte(r.at) == '\\' { 2u64 } else { 1u64 } }
+        r.at = if r.at < n { r.at + 1 } else { n }
+        return "\""
+    }
+    while r.at < n {
+        let d = r.text.byte(r.at)
+        if is_ws_or_sep(d) || d == '{' || d == '}' || d == '[' || d == ']' || d == '#' || d == '"' { break }
+        r.at += 1
+    }
+    r.text[from..r.at].clone()
+}
+
+priv fn wrl_peek(mut r: WrlReader) -> str {
+    let was = r.at
+    let w = wrl_word(mut r)
+    r.at = was
+    w
+}
+
+priv fn wrl_number(w: str) -> Option<f64> {
+    if w.is_empty() { return .None }
+    let c = w.byte(0)
+    if !(c == '-' || c == '+' || c == '.' || (c >= '0' && c <= '9')) { return .None }
+    (try std.num.parse_f64(if c == '+' { w[1..w.len()].clone() } else { w.clone() })).ok()
+}
+
+/// Past a bracket and all inside it.
+priv fn wrl_skip(mut r: WrlReader) {
+    let open: u64 = 0
+    while true {
+        let w = wrl_word(mut r)
+        if w.is_empty() { return }
+        if w == "[" || w == "{" { open += 1 }
+        if w == "]" || w == "}" { if open <= 1 { return }; open -= 1 }
+    }
+}
+
+/// The node that starts with this word, or none when the word starts no node.
+priv fn wrl_node(mut r: WrlReader, first: str) -> Option<u64> {
+    let word = first.clone()
+    if word == "USE" { let name = wrl_word(mut r); return r.names.lookup(name) }
+    let name = ""
+    if word == "DEF" { name = wrl_word(mut r); word = wrl_word(mut r) }
+    if wrl_peek(mut r) != "{" { return .None }
+    if r.depth >= WRL_DEPTH { wrl_skip(mut r); return .None }
+    let _ = wrl_word(mut r)
+    r.depth += 1
+    let made = WrlNode { kind: word, numbers: Map.new(), nodes: [] }
+    while true {
+        let field = wrl_word(mut r)
+        if field.is_empty() || field == "}" { break }
+        if field == "[" || field == "{" { r.at -= 1; wrl_skip(mut r); continue }
+        wrl_field(mut r, field, mut made)
+    }
+    r.depth -= 1
+    let id = r.nodes.len()
+    r.nodes.push(move made)
+    // A node has its name once it is whole, so none can hold itself.
+    if !name.is_empty() { r.names.insert(name, id) }
+    .Some(id)
+}
+
+priv fn wrl_field(mut r: WrlReader, field: str, mut made: WrlNode) {
+    if field == "ROUTE" { for _ in 0..3 { let _ = wrl_word(mut r) }; return }
+    let list = wrl_peek(mut r) == "["
+    if list { let _ = wrl_word(mut r) }
+    let numbers: Vec<f64> = []
+    while true {
+        let was = r.at
+        let w = wrl_word(mut r)
+        if w.is_empty() { break }
+        if w == "]" { if !list { r.at = was }; break }
+        if wrl_number(w) is .Some(v) { numbers.push(v); continue }
+        if w == "TRUE" || w == "FALSE" { numbers.push(if w == "TRUE" { 1.0f64 } else { 0.0f64 }); if list { continue }; break }
+        if w == "NULL" || w == "\"" { if list { continue }; break }
+        // A word after numbers is the next field.
+        if w == "}" || (!list && !numbers.is_empty()) { r.at = was; break }
+        if w == "{" || w == "[" { r.at = was; wrl_skip(mut r); if list { continue }; break }
+        if wrl_node(mut r, w) is .Some(id) { made.nodes.push((field.clone(), id)) }
+        if !list { break }
+    }
+    if !numbers.is_empty() { made.numbers.insert(field.clone(), move numbers) }
+}
+
+priv fn wrl_value(n: WrlNode, field: str, usual: [f64]) -> Vec<f64> {
+    let said = n.numbers.lookup(field) ?? []
+    if said.len() >= usual.len() { said } else { usual.to_vec() }
+}
+
+priv fn wrl_child(r: WrlReader, id: u64, field: str) -> Option<u64> {
+    for k in r.nodes[id].nodes { if k.0 == field { return .Some(k.1) } }
+    .None
+}
+
+/// a after b, each three rows of four.
+priv fn wrl_mul(a: [f64], b: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for i in 0..3 { for j in 0..4 {
+        let sum = a[i * 4] * b[j] + a[i * 4 + 1] * b[4 + j] + a[i * 4 + 2] * b[8 + j]
+        out.push(if j == 3 { sum + a[i * 4 + 3] } else { sum })
+    } }
+    out
+}
+
+priv fn wrl_shift(x: f64, y: f64, z: f64) -> Vec<f64> { [1.0f64, 0.0, 0.0, x, 0.0, 1.0, 0.0, y, 0.0, 0.0, 1.0, z] }
+
+priv fn wrl_turn(t: [f64], way: f64) -> Vec<f64> {
+    let l = std.f64.sqrt(t[0] * t[0] + t[1] * t[1] + t[2] * t[2])
+    if l == 0.0 || t[3] == 0.0 { return wrl_shift(0.0, 0.0, 0.0) }
+    let x = t[0] / l; let y = t[1] / l; let z = t[2] / l
+    let c = std.f64.cos(t[3]); let s = std.f64.sin(t[3]) * way; let d = 1.0 - c
+    [c + x * x * d, x * y * d - z * s, x * z * d + y * s, 0.0, y * x * d + z * s, c + y * y * d, y * z * d - x * s, 0.0,
+     z * x * d - y * s, z * y * d + x * s, c + z * z * d, 0.0]
+}
+
+priv fn wrl_matrix(n: WrlNode) -> Vec<f64> {
+    let t = wrl_value(n, "translation", [0.0, 0.0, 0.0])
+    let c = wrl_value(n, "center", [0.0, 0.0, 0.0])
+    let s = wrl_value(n, "scale", [1.0, 1.0, 1.0])
+    let lean = wrl_value(n, "scaleOrientation", [0.0, 0.0, 1.0, 0.0])
+    let m = wrl_mul(wrl_shift(t[0] + c[0], t[1] + c[1], t[2] + c[2]), wrl_turn(wrl_value(n, "rotation", [0.0, 0.0, 1.0, 0.0]), 1.0))
+    m = wrl_mul(m, wrl_turn(lean, 1.0))
+    m = wrl_mul(m, [s[0], 0.0, 0.0, 0.0, 0.0, s[1], 0.0, 0.0, 0.0, 0.0, s[2], 0.0])
+    m = wrl_mul(m, wrl_turn(lean, -1.0))
+    wrl_mul(m, wrl_shift(-c[0], -c[1], -c[2]))
+}
+
+priv fn wrl_place(r: WrlReader, id: u64, m: [f64], unit: f64, mut out: Vec<GlbPrim>) {
+    if out.len() >= WRL_SHAPES { return }
+    let n = r.nodes[id]
+    if n.kind == "Shape" {
+        if wrl_shape(r, id, m, unit) is .Some(made) { out.push(move made) }
+    } else if n.kind == "Transform" || n.kind == "Group" {
+        let here = if n.kind == "Group" { m.to_vec() } else { wrl_mul(m, wrl_matrix(n)) }
+        for k in n.nodes { if k.0 == "children" { wrl_place(r, k.1, here, unit, mut out) } }
+    } else if n.kind == "Switch" {
+        let which = wrl_value(n, "whichChoice", [-1.0])[0]
+        let i = 0.0
+        for k in n.nodes { if k.0 == "choice" { if i == which { wrl_place(r, k.1, m, unit, mut out) }; i += 1.0 } }
+    }
+}
+
+priv fn wrl_unit(v: f64) -> f32 { if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v.to_f32() } }
+
+priv fn wrl_shape(r: WrlReader, id: u64, m: [f64], unit: f64) -> Option<GlbPrim> {
+    let faces = wrl_child(r, id, "geometry")?
+    if r.nodes[faces].kind != "IndexedFaceSet" { return .None }
+    let own: Vec<f64> = if wrl_child(r, faces, "color") is .Some(c) { wrl_value(r.nodes[c], "color", []) } else { [] }
+    let color: Vec<f64> = [0.8, 0.8, 0.8]
+    let glow: Vec<f64> = [0.0, 0.0, 0.0]
+    let shine: Vec<f64> = [0.0, 0.0, 0.0]
+    let (ambient, gloss, clear) = (0.2f64, 0.2f64, 0.0f64)
+    if wrl_child(r, id, "appearance") is .Some(look) {
+        if wrl_child(r, look, "texture") is .Some(_) {
+            color = [0.65, 0.65, 0.65]
+            shine = color.clone()
+        } else {
+            let mat = r.nodes[wrl_child(r, look, "material")?]
+            color = wrl_value(mat, "diffuseColor", color)
+            glow = wrl_value(mat, "emissiveColor", glow)
+            shine = wrl_value(mat, "specularColor", shine)
+            ambient = wrl_value(mat, "ambientIntensity", [ambient])[0]
+            gloss = wrl_value(mat, "shininess", [gloss])[0]
+            clear = wrl_value(mat, "transparency", [clear])[0]
+        }
+    } else if own.len() < 3 { return .None } else { color = own.clone() }
+    let pts = wrl_value(r.nodes[wrl_child(r, faces, "coord")?], "point", [])
+    let count = pts.len() / 3
+    let order = wrl_value(r.nodes[faces], "coordIndex", [])
+    if count < 3 || order.len() < 3 { return .None }
+    for i in order { if i >= count.to_f64() { return .None } }
+    let xyz: Vec<f32> = []
+    for i in 0..count {
+        let x = pts[i * 3]; let y = pts[i * 3 + 1]; let z = pts[i * 3 + 2]
+        // glTF has Y up: x, z, -y.
+        xyz.push(((m[0] * x + m[1] * y + m[2] * z + m[3]) * unit).to_f32())
+        xyz.push(((m[8] * x + m[9] * y + m[10] * z + m[11]) * unit).to_f32())
+        xyz.push((-(m[4] * x + m[5] * y + m[6] * z + m[7]) * unit).to_f32())
+    }
+    let det = m[0] * (m[5] * m[10] - m[6] * m[9]) - m[1] * (m[4] * m[10] - m[6] * m[8]) + m[2] * (m[4] * m[9] - m[5] * m[8])
+    let turned = (wrl_value(r.nodes[faces], "ccw", [1.0])[0] == 0.0) != (det < 0.0)
+    let positions: Vec<f32> = []
+    let normals: Vec<f32> = []
+    let indices: Vec<u32> = []
+    let face: Vec<u64> = []
+    for k in 0..order.len() + 1 {
+        if k < order.len() && order[k] >= 0.0 { face.push(order[k].to_u64()); continue }
+        for j in 2..face.len() {
+            let (a, b, c) = if turned { (face[0], face[j], face[j - 1]) } else { (face[0], face[j - 1], face[j]) }
+            let ux = xyz[b * 3] - xyz[a * 3]; let uy = xyz[b * 3 + 1] - xyz[a * 3 + 1]; let uz = xyz[b * 3 + 2] - xyz[a * 3 + 2]
+            let vx = xyz[c * 3] - xyz[a * 3]; let vy = xyz[c * 3 + 1] - xyz[a * 3 + 1]; let vz = xyz[c * 3 + 2] - xyz[a * 3 + 2]
+            let nx = uy * vz - uz * vy; let ny = uz * vx - ux * vz; let nz = ux * vy - uy * vx
+            let l = std.f32.sqrt(nx * nx + ny * ny + nz * nz)
+            for p in [a, b, c] {
+                indices.push(indices.len().to_u32())
+                for d in 0..3 { positions.push(xyz[p * 3 + d]) }
+                if l > 0.0 { normals.push(nx / l); normals.push(ny / l); normals.push(nz / l) }
+                else { normals.push(0.0); normals.push(1.0); normals.push(0.0) }
+            }
+        }
+        // Too few points: KiCad starts the face again.
+        face.clear()
+    }
+    if indices.is_empty() { return .None }
+    let light = 0.212671 * color[0] + 0.71516 * color[1] + 0.072169 * color[2]
+    let look: Vec<f32> = [wrl_unit(if light < 0.004 { ambient * light / 0.004 } else { ambient }), wrl_unit(gloss)]
+    for v in shine[0..3] { look.push(wrl_unit(v)) }
+    for v in glow[0..3] { look.push(wrl_unit(v)) }
+    .Some(GlbPrim { positions: move positions, normals: move normals, indices: move indices, look: move look,
+        r: wrl_unit(color[0]), g: wrl_unit(color[1]), b: wrl_unit(color[2]), a: wrl_unit(1.0 - clear), metallic: 0.15, roughness: 0.55 })
+}
+
+/// The shapes of a VRML 2.0 model in glTF's axes. A unit of the file is a tenth of an inch: metres as it is, for glTF.
+pub fn parse_wrl_prims(text: str, unit_scale: f32 = 0.00254) -> Vec<GlbPrim> {
+    let out: Vec<GlbPrim> = []
+    let r = WrlReader { text: text.clone(), at: 0, nodes: [], names: Map.new(), depth: 0 }
+    let top: Vec<u64> = []
+    while true {
+        let w = wrl_word(mut r)
+        if w.is_empty() { break }
+        if w == "{" || w == "[" { r.at -= 1; wrl_skip(mut r); continue }
+        if w == "PROTO" || w == "EXTERNPROTO" { let _ = wrl_word(mut r); wrl_skip(mut r); continue }
+        if w == "ROUTE" { for _ in 0..3 { let _ = wrl_word(mut r) }; continue }
+        if wrl_node(mut r, w) is .Some(id) { top.push(id) }
+    }
+    for id in top { wrl_place(r, id, wrl_shift(0.0, 0.0, 0.0), unit_scale.to_f64(), mut out) }
+    out
+}
+
+test "a VRML model keeps shared materials, shared shapes, transforms and its own shine" {
+    let wrl = r#"#VRML V2.0 utf8
+Shape { appearance Appearance { material DEF PIN Material { ambientIntensity 0.27 diffuseColor 0.8 0.7 0.6 specularColor 0.3 0.2 0.1 shininess 0.7 transparency 0.25 } } }
+DEF ONE Transform { translation 10 0 0 rotation 0 0 1 1.5707963 scale 2 1 1 children [
+  DEF TRI Shape { geometry IndexedFaceSet { creaseAngle 0.5 coordIndex [0,1,2,-1] coord Coordinate { point [1 0 0, 0 1 0, 0 0 1] } } appearance Appearance { material USE PIN } }
+] }
+Group { children [ USE ONE USE TRI ] }
+Shape { geometry IndexedFaceSet { coord Coordinate { point [0 0 0, 1 0 0, 0 1 0] } coordIndex [0 1 2 -1] } }
+Shape { appearance Appearance { material Material { } } geometry IndexedLineSet { coord Coordinate { point [0 0 0, 1 0 0, 0 1 0] } coordIndex [0 1 2 -1] } }
+Switch { whichChoice 1 choice [ USE ONE Shape { appearance Appearance { material Material { } } geometry IndexedFaceSet { ccw FALSE coord Coordinate { point [0 0 0, 1 0 0, 1 1 0, 0 1 0] } coordIndex [0 1 2 3] } } ] }"#
+    let p = parse_wrl_prims(wrl, 1.0)
+    assert p.len() == 4
+    // 1 0 0 doubled along x, turned a quarter, moved by 10: 10 2 0, and with y up 10 0 -2.
+    for i in 0..2 {
+        assert std.f32.abs(p[i].positions[0] - 10.0) < 0.0001 && std.f32.abs(p[i].positions[1]) < 0.0001 && std.f32.abs(p[i].positions[2] + 2.0) < 0.0001
+    }
+    assert p[2].positions[0] == 1.0
+    assert std.f32.abs(p[1].r - 0.8) < 0.0001 && p[1].a == 0.75
+    assert std.f32.abs(p[1].look[0] - 0.27) < 0.0001 && std.f32.abs(p[1].look[1] - 0.7) < 0.0001 && std.f32.abs(p[1].look[4] - 0.1) < 0.0001
+    // Two triangles seen from below, in the usual material.
+    assert p[3].indices.len() == 6 && p[3].normals[1] == -1.0 && std.f32.abs(p[3].r - 0.8) < 0.0001
+    assert parse_wrl_prims("Shape { geometry IndexedFaceSet { coordIndex [0 1").is_empty()
+    assert parse_wrl_prims("").is_empty()
+}

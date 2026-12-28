@@ -8,6 +8,7 @@ shapes, turned parts on both sides, bodies, archives and broken files. Compared 
 """
 import io, json, os, re, subprocess, sys, tempfile, zipfile
 from concurrent.futures import ThreadPoolExecutor
+from pcb_import_status import deferred
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CLI, KICAD, GIVEN = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2]), [os.path.abspath(p) for p in sys.argv[3:]]
@@ -71,6 +72,22 @@ f('schematic', BOX, head={'docType': '1'}); f('footprint', BOX, head={'docType':
 open(D + 'wrapped.json', 'w').write(json.dumps({'success': True, 'result': {'dataStr': doc(BOX)}})); open(D + 'inside.json', 'w').write(json.dumps({'dataStr': doc(BOX)})); open(D + 'astext.json', 'w').write(json.dumps({'dataStr': json.dumps(doc(BOX))}))
 open(D + 'broken.json', 'w').write('{"head":'); open(D + 'other.json', 'w').write('{"a": 1}'); open(D + 'list.json', 'w').write('[1, 2]'); open(D + 'nothing.json', 'w').write('')
 f('badnum', BOX + ['TRACK~wide~1~GND~4010 3010 4050 3010~a~0']); f('badpath', BOX + ['SOLIDREGION~1~~Q 1 2~solid~r']); f('short', BOX + ['PAD~RECT~1', 'VIA', 'LIB~1', 'TEXT~L', 'WHAT~1', '']); f('badshape', {'a': 1}); f('nolayers', BOX, layers=[])
+for i, width in enumerate(['\t1', '\r1', '\n1', '\v1', '\f1', ' 1', '1 ', '1\t', '1x', '1e', '-', '.', '1e+', '+1', '.5', '1.', '1e-1', '1.2.3', '1e999']):
+    f(f'width_{i}', BOX + [f'TRACK~{width}~1~GND~4010 3010 4050 3010~a~0'])
+# Exact subnormals are accepted. A rounded result near zero can signal ERANGE.
+tiny = ['1e-999', '1e-320', '1e-310', '1e-308', '0e-999', '-0.000E-321', '+1e-307',
+        '2.2250738585072014e-308', '2.2250738585072013e-308', '2.2250738585072012e-308',
+        '2.225073858507201e-308', '-1e-315', '0.' + '0' * 325 + '1', '0e999',
+        f'{5**1074}e-1074', f'{5**1023}e-1023', f'{(2**54-1)*5**1076}e-1076']
+for i, width in enumerate(tiny):
+    f(f'tiny_{i}', BOX + [f'TRACK~{width}~1~GND~4010 3010 4050 3010~a~0'])
+hex_widths = ['0x1', '+0X1.F', '  -0x.8p1', '\t0xaP-3', '0x1.', '0X.4', '0x1e-2', '0x1e',
+              '0x1.2p+1', '0x', '0X.', '0x.p0', '0x1p', '0x1p+', '0x1x', '0x1p2 ', '0x1.2.3',
+              '0x1p-1074', '0x1p-1075', '0x1p-1022', '0x1.fffffffffffffp-1023',
+              '0x1.fffffffffffffcp-1023', '0x0p99999', '-0x0p-99999', '0x1p+1024',
+              '0x1.00000000000008p0', '0x1.0000000000000801p0', '0x000000000000000000.0fp4']
+for i, width in enumerate(hex_widths):
+    f(f'hex_{i}', BOX + [f'TRACK~{width}~1~GND~4010 3010 4050 3010~a~0'])
 def z(name, *members):
     with zipfile.ZipFile(D + name + '.zip', 'w', zipfile.ZIP_DEFLATED) as a:
         for n, d in members: a.writestr(n, d)
@@ -86,13 +103,13 @@ def load(cli, file, side):
     n = os.path.basename(file).rsplit('.', 1)[0]; d = f'{ROOT}/{side}/{n}'; os.makedirs(d, exist_ok=True)
     r = subprocess.run([cli, 'pcb', 'import', file, '-o', f'{side}/{n}/{n}.kicad_pcb', '--report-format', 'json', '--report-file', f'{side}/{n}/r.json'] + (['--layer-map', MAPS[n]] if n in MAPS else []),
                        cwd=ROOT, env=dict(os.environ, BLOOD_KICAD_BRIDGE='/nonexistent'), capture_output=True, text=True, timeout=300)
-    said = re.sub(r'(?m)^\d\d:\d\d:\d\d [AP]M: ', '', (r.stdout + r.stderr).replace(f"'{side}/", "'"))
+    said = re.sub(r'(?m)^\d{1,2}:\d\d:\d\d(?: [AP]M)?: ', '', (r.stdout + r.stderr).replace(f"'{side}/", "'"))
     return r.returncode, said, open(d + '/r.json').read() if os.path.exists(d + '/r.json') else None, f'{d}/{n}.kicad_pcb'
 
 def one(file):
     n = os.path.basename(file)
     ours, theirs = load(CLI, file, 'ours'), load(KICAD, file, 'kicad')
-    if ours[0] in (127, 254): return n, f'left to KiCad ({theirs[0]}) {theirs[1].splitlines()[-1][:110] if theirs[1].strip() else ""}'
+    if deferred(ours[0], ours[1]): return n, f'left to KiCad ({theirs[0]}) {theirs[1].splitlines()[-1][:110] if theirs[1].strip() else ""}'
     if ours[:3] != theirs[:3]: return n, f'DIFFERS: {ours[0]} {ours[1]!r}\n  KiCad: {theirs[0]} {theirs[1]!r}'
     if ours[0]: return n, 'same'
     out = subprocess.run([sys.executable, HERE + '/import_diff.py', ours[3], theirs[3]], capture_output=True, text=True).stdout.strip()

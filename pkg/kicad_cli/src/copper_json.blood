@@ -242,15 +242,15 @@ priv fn read_request(args: [str]) -> Option<Request> {
     .Some(move r)
 }
 
-pub fn write_board(r: Request, src: str, mut b: kicad_plot.BoardPlot, project: str) -> std.bytes.Bytes needs { std.tasks.Tasks } fails { kicad_plot.Unsupported } {
+pub fn write_board(r: Request, src: str, mut b: kicad_plot.BoardPlot, project: str, numbers: Option<Map<str, i64>> = .None) -> std.bytes.Bytes needs { std.tasks.Tasks } fails { kicad_plot.Unsupported } {
     b.settle_nets(project)
-    let codes = b.net_numbers()
+    let codes = numbers ?? b.net_numbers()
     let board = kicad_cli.model.parse_board(src, r.input)
     let coarse = std.num.max(r.error_mm, 0.0001)
     let error = std.num.max(1, std.f64.round(coarse * 1000000.0).to_i64())
     let layers = b.copper_upward()
     if !r.layers.is_empty() {
-        let .Some(named) = b.pick(r.layers) else { fail kicad_plot.Unsupported { what: "these layers" } }
+        let named = b.pick_all(r.layers).0
         let kept: Vec<u64> = []
         for l in named { if layers.contains(l) { kept.push(l) } }
         if kept.is_empty() { fail kicad_plot.Unsupported { what: "these layers" } }
@@ -436,9 +436,12 @@ pub fn write_board(r: Request, src: str, mut b: kicad_plot.BoardPlot, project: s
 pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let .Some(r) = read_request(args) else { return kicad_cli.plot.BRIDGE }
     let path = kicad_cli.paths.portable(r.input)
-    let src = std.sys.Fs.read_text(path) catch { _ => return kicad_cli.plot.BRIDGE }
+    if kicad_cli.plot.no_board(path) { return 3 }
+    let src = std.sys.Fs.read_text(path) catch { _ => return kicad_cli.plot.give_up("a board that is not UTF-8") }
     let project = std.sys.Fs.read_text("${path[0..path.len() - 10]}.kicad_pro") ?? ""
+    let before: Option<str> = .None
     if r.check_zones {
+        before = .Some(src.clone())
         src = match kicad_cli.board_zones.refilled(path, src) {
             .Ok(s) => move s
             .Err(why) => {
@@ -449,19 +452,35 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, st
     }
     let out = std.bytes.Bytes.new()
     try {
-        let b = kicad_cli.plot.gerber_board(path, src)?
-        out = write_board(r, src, mut b, project)?
+        let b = kicad_cli.plot.gerber_board(path, src, true)?
+        if !r.layers.is_empty() {
+            let (named, wrong) = b.pick_all(r.layers)
+            for n in wrong { std.sys.Stdio.write_out("Invalid layer name '$n'\n") ?? () }
+            let copper = b.copper_upward()
+            let any = false
+            for l in named { if copper.contains(l) { any = true } }
+            if !any {
+                std.sys.Stdio.eprintln("No valid enabled copper layers specified")
+                return 1
+            }
+        }
+        // A refill may drop the last item of a net. The others keep the numbers they had.
+        let numbers: Option<Map<str, i64>> = .None
+        if before is .Some(text) && text != src {
+            let whole = kicad_cli.plot.gerber_board(path, text, true)?
+            whole.settle_nets(project)
+            numbers = .Some(whole.net_numbers())
+        }
+        out = write_board(r, src, mut b, project, numbers)?
         for n in b.notes { std.sys.Stdio.eprintln("warning: $n") }
-    } catch { kicad_plot.Unsupported { what } => {
-        if std.sys.Env.var("BLOOD_KICAD_BRIDGE") is .None { std.sys.Stdio.eprintln("not drawn natively: $what") }
-        return kicad_cli.plot.BRIDGE
-    } }
+    } catch { kicad_plot.Unsupported { what } => return kicad_cli.plot.give_up(what) }
     let dest = kicad_cli.paths.portable(if r.out.is_empty() { "${kicad_plot.base_name(r.input[0..r.input.len() - 10])}_copper.json" } else { r.out.clone() })
     let dir = std.path.parent(dest) catch { _ => "" }
     if !dir.is_empty() { std.sys.Fs.make_dir_all(dir) catch { _ => {} } }
     if !kicad_cli.paths.publish(dest, out.to_str() ?? "") {
         std.sys.Stdio.eprintln("Failed to create file '$dest'.")
-        return 6
+        return 4
     }
+    std.sys.Stdio.write_out("Wrote copper JSON to '$dest'.\n") ?? ()
     0
 }

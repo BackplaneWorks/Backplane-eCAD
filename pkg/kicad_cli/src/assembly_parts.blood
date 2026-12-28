@@ -11,8 +11,8 @@ pub struct StepInstance {
 
 /// Place all free products from each file, retaining child placements and colours.
 /// A missing product invalidates the entire export.
-pub fn placed_step(name: str, parts: [StepInstance], file: StepFile = StepFile {}) -> str {
-    if parts.is_empty() { return "" }
+pub fn placed_step(name: str, parts: [StepInstance], file: StepFile = StepFile {}, allow_empty: bool = false) -> str {
+    if !allow_empty && parts.is_empty() { return "" }
     let w = writer_new()
     let h = step_header(mut w, if name.is_empty() { "assembly" } else { name }, file)
     let instances: Vec<(StepPart,u64,str)> = []

@@ -202,19 +202,19 @@ priv fn cell(mut b: B, j: u64, edged: bool) {
     if !edged && filled(b, j) != 0 { rect(mut b, L_NOTES, p.x, p.y, p.x + w, p.y + h, 1, filled(b, j), HERE) }
     let gh: i64 = 1_270_000
     let gw: i64 = 1_270_000
-    let pen: i64 = 0
+    let written: Option<u64> = .None
     let bold = false
     let has_left = false
     let has_right = false
     let has_top = false
     let has_bottom = false
     if find(b, j, "effects") is .Some(e) {
-        if find(b, e, "font") is .Some(o) {
+        written = find(b, e, "font")
+        if written is .Some(o) {
             if find(b, o, "size") is .Some(_) {
                 gh = child_num(b, o, "size", 1)
                 gw = child_num(b, o, "size", 2)
             }
-            pen = child_num(b, o, "thickness", 1)
             bold = flag(b, o, "bold")
         }
         if find(b, e, "justify") is .Some(ju) {
@@ -226,7 +226,7 @@ priv fn cell(mut b: B, j: u64, edged: bool) {
             }
         }
     }
-    if pen == 0 { pen = if bold { gw / 5 } else { gw / 8 } }
+    let pen = pen_of(b, written, bold, gw, gh)
     let one = (if sw >= 0 { sw_eff } else { 0 }) / 2 + round(gh.to_f64() * 0.75)
     let ml = one
     let mt = one
@@ -488,12 +488,13 @@ priv fn words_box(b: B, p: Prim, pin: bool) -> kicad_geom.Box {
     let h = p.y1 + 3 * p.width
     let f = frame(p.x0, p.y0, p.x2)
     if pin {
-        // It stands 0.3048 mm out of the edge, and its text runs inwards.
+        // KiCad SCH_HIERLABEL::GetBodyBoundingBox: starts 12 mil (0.3048 mm) outside the sheet
+        // edge at the pin anchor (it.x, it.y) and runs inwards along it.angle + 180°.
+        let it = b.out.items[p.item.to_u64()]
+        let pf = frame(it.at_x, it.at_y, it.angle.to_i64() + 180_000_000)
         let tall = p.y1 + p.width + round(p.y1.to_f64() * 0.15)
         let far = w + tall - 304_800
-        let back: i64 = -304_800
-        if p.flags & RIGHT != 0 { far = 0 - far; back = 0 - back }
-        return spanned(map(f, back, 0 - tall / 2), map(f, far, tall / 2))
+        return spanned(map(pf, -304_800, 0 - tall / 2), map(pf, far, tall / 2))
     }
     let spare = round(h.to_f64() * 0.17)
     let lean = if p.flags & ITALIC != 0 { p.y1 / 8 } else { 0 }

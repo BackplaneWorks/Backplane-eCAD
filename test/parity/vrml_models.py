@@ -67,6 +67,13 @@ def job(cli, board, settings, d):
         open(os.path.join(d, n), "wb").write(data)
     return rc, os.path.join(d, settings.get("output_filename", os.path.splitext(os.path.basename(board))[0] + ".wrl"))
 
+# KiCad writes six digits, so a file in metres with a far origin is good to 0.001 mm; meshes of curved models differ by a little more.
+NEAR = 0.02
+def unit_mm(args):
+    """Millimetres in one unit of the file: inches unless the command says otherwise, metres unless the job does."""
+    unit = args.get("vrml_units", "m") if isinstance(args, dict) else args[args.index("--units") + 1] if "--units" in args else "in"
+    return {"mm": 1, "m": 1000, "in": 25.4, "tenths": 2.54}[unit]
+
 M, R = "--models-dir", "--models-relative"
 WAYS = [(command, a) for a in ([M, "m", R], [M, "m"], [M, "m", R, "--units", "mm"], [M, "m", R, "--units", "m", "--user-origin", "10x20mm"], [M, "a/m", R], [M, "../m/", R], [M, "@/abs", R], [M, "@/abs"])]
 WAYS += [(job, {"vrml_model_dir": "m", "vrml_relative_paths": True, **c}) for c in ({}, {"output_filename": "x/b.wrl"}, {"vrml_units": "tenths"})] + [(job, {"vrml_model_dir": "a/m"})]
@@ -85,12 +92,12 @@ def one(t):
     k, b = got
     for what, i in (("exit", 0), ("files", 1), ("links", 2)):
         if k[i] != b[i]: return "DIFF", f"{name}: {what} {str(k[i])[:200]} != {str(b[i])[:200]}"
-    size = max([v for _, x in k[3] for v in map(abs, x)], default=1)
     worst, rest = 0, list(b[3])
     for n, x in k[3]:
         at, off = min(((i, max(abs(p - q) for p, q in zip(x, y))) for i, (m, y) in enumerate(rest) if m == n), key=lambda c: c[1])
         rest.pop(at); worst = max(worst, off)
-    return ("SAME" if worst <= size * 1e-3 else "DIFF"), f"{name}: exit {k[0]}, {len(k[2])} links, models within {worst / size:.1e} of the board's size"
+    worst *= unit_mm(args)
+    return ("SAME" if worst <= NEAR else "DIFF"), f"{name}: exit {k[0]}, {len(k[2])} links, models within {worst:.4f} mm"
 
 if __name__ == "__main__":
     cli = os.path.abspath(sys.argv[1])

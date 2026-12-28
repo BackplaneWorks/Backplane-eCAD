@@ -57,7 +57,7 @@ impl<'a> Net<'a> {
         self.at.get(&(layer, p)).into_iter().flatten().copied().filter(|i| !self.out.contains(i)).collect()
     }
     fn landed(&self, layer: &str, p: At) -> bool {
-        self.lands.iter().any(|l| (l.layers.is_empty() || l.layers.iter().any(|n| n == layer)) && l.holds(p))
+        self.lands.iter().any(|l| l.on(layer) && l.holds(p))
     }
     /// The one track that goes on from `i` at `p`: of the same width, with nothing else there.
     fn next(&self, i: usize, p: At) -> Option<usize> {
@@ -100,7 +100,6 @@ impl<'a> Net<'a> {
         };
         gone.iter().filter(|&&i| !under(&self.wires[i])).any(|&i| {
             let (w, line) = (&self.wires[i], self.wires[i].line());
-            let on = |l: &Land| l.layers.is_empty() || l.layers.contains(&w.layer);
             let kept = |p: XY| [a, b].contains(&key(p));
             self.wires.iter().enumerate().any(|(j, o)| {
                 // A little more than touching, for curves drawn as straight pieces.
@@ -111,7 +110,7 @@ impl<'a> Net<'a> {
                 }
             }) || self.lands.iter().any(|l| {
                 let (r, [x, y, u, v]) = ((w.width * 5e5) as i64, l.area);
-                on(l) && !kept(l.at) && line.windows(2).any(|s| crosses([x - r, y - r, u + r, v + r], s[0], s[1]))
+                l.on(&w.layer) && !kept(l.at) && line.windows(2).any(|s| crosses([x - r, y - r, u + r, v + r], s[0], s[1]))
             })
         })
     }
@@ -125,8 +124,7 @@ impl Net<'_> {
             if p == join || !seen.insert(p) {
                 continue;
             }
-            let on = |l: &Land| l.layers.is_empty() || l.layers.iter().any(|n| n == layer);
-            if if sure { self.lands.iter().any(|l| on(l) && key(l.at) == p) } else { self.landed(layer, p) } {
+            if if sure { self.lands.iter().any(|l| l.on(layer) && key(l.at) == p) } else { self.landed(layer, p) } {
                 return true;
             }
             for i in self.here(layer, p) {
@@ -294,7 +292,7 @@ impl Doc {
             if n.key() == "via" {
                 let (Some(at), Some(size)) = (n.xy("at"), n.get("size").and_then(|s| s.num(0))) else { continue };
                 let ([x, y], r) = (at.map(|v| (v * 1e6).round() as i64), (size * 5e5) as i64);
-                lands.push(Land { at, area: [x - r, y - r, x + r, y + r], layers: vec![] });
+                lands.push(Land { at, area: [x - r, y - r, x + r, y + r], layers: self.layers_of_via(n) });
                 continue;
             }
             let (Some(a), Some(b), Some(layer), Some(width)) = (n.xy("start"), n.xy("end"), exposed::copper(n), n.get("width").and_then(|w| w.num(0))) else { continue };

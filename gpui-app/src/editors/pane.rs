@@ -4,16 +4,25 @@ use super::align::{self, AlignOp};
 use super::board_setup::{self, BoardSetup};
 use super::keymap::{self, Command, Kind};
 use super::library::{LibDoc, LibraryEditor, LibraryEvent};
+use super::import_project::{self, ImportProject};
 use super::older_version::{self, OlderVersion};
 use super::project::{self, ProjectManager};
 use super::rotation::Pressed;
 use super::schematic_dialogs::{
-    self, AnnotateAction, AnnotateDialogState, SpiceSimAction,
+    self, AnnotateAction, AnnotateDialogState, SpiceCancel, SpiceRunGuard, SpiceSimAction,
     SpiceSimState, UpdatePcbAction, UpdatePcbDialogState,
 };
-use super::schematic_hierarchy::{self, HierarchyAction, HierarchyNavState};
+use super::schematic_hierarchy::{self, Followed, HierarchyAction, HierarchyNavState, HierarchyTree};
 use super::shared::{self, Shared};
+use super::design_block_panel::{
+    self, BlockDeleteDialog, BlockPropertiesDialog, DesignBlockPanelAction, DesignBlockPanelState,
+};
+use super::design_block_write::{self, WriteError};
 use super::symbol_browser::{self, SymbolBrowserAction, SymbolBrowserState};
+use super::arc_draw::{self, ArcDraw};
+use super::arc_edit::ArcEdit;
+use super::line_modes::Lines;
+use super::track_corners::Corners;
 use super::tools::{Becomes, Helper, PutOn, Edit, GraphicKind, Plate, Keepout, LabelKind, Lead, Mirror, Mode, Mods, Picker, Start, Starts, Tools, elbow45};
 use crate::canvas::{self, Rect, Scene, Viewport, XY};
 use crate::editors::tune::Tuned;
@@ -21,6 +30,7 @@ use crate::editors::pair::{PairLead, PairLeg, PairStart, Two};
 use crate::engine::{BoardUpdate, Child, Document, FILL_STALE, is_pad, is_sheet_field, LayerInfo, Numbering, Loose, Pivot, dimensions, Report, Unrouted, agents::{self, Claim}};
 use crate::coedit::{ActorPresence, HUMAN_ACTOR_ID, actor_color_rgb};
 use crate::ipc::{Address, IpcBridge, IpcClient, IpcCommand, IpcEnvelope};
+use crate::nng::progress::{self, Job};
 use crate::theme::Theme;
 use crate::ui::{self, EditorMode, ToolKind, UiAction, UiCallback, UiState};
 use crate::viewer3d;
@@ -37,8 +47,20 @@ use std::time::{Duration, Instant};
 mod notices;
 #[path = "pane/actions.rs"]
 mod actions;
+#[path = "pane/autoplace.rs"]
+mod autoplace;
+#[path = "pane/datasheet.rs"]
+mod datasheet;
+#[path = "pane/edit_in_library.rs"]
+mod edit_in_library;
 #[path = "pane/comment.rs"]
 pub mod comment;
+#[path = "pane/events.rs"]
+mod events;
+/// Files that someone else changes while they are open.
+mod watch;
+#[path = "pane/graphics.rs"]
+pub mod graphics;
 #[path = "pane/change_footprint.rs"]
 mod change_footprint;
 #[path = "pane/back_annotate.rs"]
@@ -49,17 +71,60 @@ mod change_symbol;
 mod clipboard;
 #[path = "pane/new_copies.rs"]
 mod new_copies;
+#[path = "pane/pin_library.rs"]
+mod pin_library;
+#[path = "pane/sheet_clipboard.rs"]
+mod sheet_clipboard;
 #[path = "pane/routing.rs"]
 mod routing;
+
+mod retrack;
+mod unseen;
+mod net_tree;
 pub use routing::Sort as ViaSort;
 #[path = "pane/bulk.rs"]
 mod bulk;
+#[path = "pane/multichannel.rs"]
+mod multichannel;
 #[path = "pane/symbol_fields.rs"]
 mod symbol_fields;
 #[path = "pane/print.rs"]
 mod print;
+#[path = "pane/side_panels.rs"]
+mod side_panels;
+#[path = "pane/staged.rs"]
+mod staged;
 #[path = "pane/statistics.rs"]
 mod statistics;
+mod append_board;
+mod import_sheet;
+mod export_cmp;
+mod export_rpt;
+mod footprint_associations;
+mod library_diff;
+mod symbol_checker;
+mod footprint_checker;
+mod footprint_users;
+mod library_fields_table;
+mod compare_file;
+mod syntax_help;
+mod hotkeys_help;
+mod export_footprints;
+mod export_symbols;
+mod characteristics_table;
+mod microwave;
+mod net_chain_highlight;
+mod sim_exclusions;
+mod op_overlay;
+mod repair_board;
+#[path = "pane/resolution.rs"]
+mod resolution;
+#[path = "pane/em_sim.rs"]
+pub(crate) mod em_sim;
+#[path = "pane/em_sim_view.rs"]
+mod em_sim_view;
+#[path = "pane/em_plot.rs"]
+mod em_plot;
 #[path = "pane/sync_pins.rs"]
 mod sync_pins;
 #[path = "pane/text_variables.rs"]
@@ -78,6 +143,18 @@ mod net_classes;
 mod relabel;
 #[path = "pane/sheet_tools.rs"]
 mod sheet_tools;
+#[path = "pane/optimize_tracks.rs"]
+mod optimize_tracks;
+#[path = "pane/corner_modes.rs"]
+mod corner_modes;
+#[path = "pane/custom_sizes.rs"]
+mod custom_sizes;
+#[path = "pane/line_width.rs"]
+mod line_width;
+#[path = "pane/tune_steps.rs"]
+mod tune_steps;
+#[path = "pane/finish_route.rs"]
+pub(crate) mod finish_route;
 #[path = "pane/history.rs"]
 mod history;
 #[path = "pane/reshape.rs"]
@@ -88,11 +165,28 @@ mod whole;
 mod zones;
 #[path = "pane/origins.rs"]
 mod origins;
+#[path = "pane/hidden_nets.rs"]
+pub(super) mod hidden_nets;
+#[path = "pane/mirror_axis.rs"]
+mod mirror_axis;
+mod by_reference;
+mod increment;
+#[cfg(all(test, target_os = "linux"))]
+mod increment_tests;
+mod pack;
 #[path = "pane/cross_probe.rs"]
 mod cross_probe;
 mod find;
+mod show_frame;
 #[path = "pane/live_probe.rs"]
 pub mod live_probe;
+#[path = "pane/revert.rs"]
+mod revert;
+#[path = "pane/saving.rs"]
+mod saving;
+#[cfg(test)]
+#[path = "pane/save_older_engine_tests.rs"]
+mod save_older_engine_tests;
 #[path = "pane/tabs.rs"]
 pub mod tabs;
 mod replace;
@@ -135,17 +229,35 @@ struct Sheet {
     shared: Shared,
     /// Which items are zones, as they are asked about.
     zones: HashMap<u64, bool>,
+    /// Currently entered group for individual member editing (`common.Interactive.groupEnter`).
+    entered_group: Option<u64>,
+    /// Drawn like selected ones: what was or would be picked while a click is awaited.
+    bright: Vec<u64>,
+    /// Net highlight history for `toggleNetHighlight` / `toggleLastNetHighlight` / `clearHighlight`.
+    highlight_mem: bulk::HighlightMemory,
+    /// Active highlighted net chain name (`pcbnew.EditorControl.highlightNetChain`).
+    highlighted_net_chain: Option<String>,
+    /// Cached `LAYER_EXCLUDED_FROM_SIM` overlay markers (`eeschema.EditorControl.markSimExclusions`).
+    sim_exclusions: sim_exclusions::SimExclusionCache,
     /// The selection last published, and its area, so a mouse move does not measure it again.
     held: (bool, Vec<u64>, Option<Rect>),
     /// Changed since the panels last read it.
     stale: bool,
     /// Agents may have claimed or released something since the claims were read.
     look: bool,
-    /// The person knows that the file changed on disk.
-    warned: bool,
     /// The revision on the canvas.
     shown: u64,
     field_sources: Option<sheet_pages::FieldSources>,
+    /// The line that the selection is to be mirrored about, while it is drawn.
+    axis: Option<[XY; 2]>,
+    inductor_preview: bool,
+    /// The nets whose missing connections are not shown.
+    hidden_nets: std::collections::BTreeSet<String>,
+    /// The layer pair last chosen by hand, which stays among the presets of `Shift+V`.
+    manual_pair: Option<[String; 2]>,
+    /// The step that the track in hand goes on with, and what Route Selected has left.
+    joins: Option<crate::engine::steps::Joinable>,
+    queue: Option<finish_route::Queue>,
     /// Blood's copies of the regions in `shared`, by lease: the token and when, and what was claimed.
     mirrored: HashMap<u64, ((u64, Instant), Region)>,
     /// What KiCad API agents hold, and where that is.
@@ -154,6 +266,8 @@ struct Sheet {
     /// long as they hold.
     unrouted: Vec<Unrouted>,
     carried: Option<(u64, Vec<u64>, Vec<Loose>)>,
+    /// Move delta (`tools.carried()`) at which `pcbnew.Control.hideDynamicRatsnest` hid carried lines.
+    dynamic_ratsnest_hidden: Option<XY>,
     /// The revision and the item that the tools' figure was read from.
     figured: Option<(u64, u64)>,
     /// What the tools' ghost was drawn from.
@@ -174,6 +288,14 @@ struct Sheet {
     /// The routing plan beside the board, and what of the board it was last checked against.
     plan: crate::plan::PlanFile,
     planned: Option<plan::Planned>,
+    /// Per-tool grid overrides (`common.Control.editGrids`).
+    grid_overrides: bulk::GridOverrides,
+    /// Cached `.kicad_pro` PCB net-color rules keyed by `(len, mtime)` and already-resolved net keys.
+    net_color_cache: Option<((u64, Option<std::time::SystemTime>), canvas::PcbNetColorRules, HashSet<u64>)>,
+    /// True when `MarkersSet` installed custom canvas markers that ERC visibility toggles must not overwrite.
+    custom_markers: bool,
+    /// Last `(markers_gen, doc_handle, root_path, active_kicad, root_uuid, vis)` reflected in `scene.markers`.
+    erc_stamp: Option<ErcCanvasStamp>,
 }
 /// A lease's number, holder, items and area.
 type Region = (u64, String, Vec<u64>, Rect);
@@ -212,16 +334,34 @@ struct Pick<'a> {
     scene: &'a Scene,
     filter: &'a ui::SelectionFilterState,
     tolerance: f64,
+    /// How far from the pointer a track looks for copper to join: a step of the grid, as in KiCad.
+    grid: f64,
+    entered_group: Option<u64>,
+    entered_members: Option<std::collections::HashSet<u64>>,
     error: Option<String>,
 }
+fn keep_first_error(slot: &mut Option<String>, msg: impl FnOnce() -> String) {
+    slot.get_or_insert_with(msg);
+}
+
 impl Pick<'_> {
     fn ok<T: Default>(&mut self, result: Result<T, String>) -> T {
         result.unwrap_or_else(|e| {
-            self.error = Some(e);
+            keep_first_error(&mut self.error, || e);
             T::default()
         })
     }
+    fn in_entered_scope(&mut self, id: u64) -> bool {
+        let Some(members) = &self.entered_members else {
+            return true;
+        };
+        let check = self.doc.owner(id).unwrap_or(id);
+        members.contains(&check)
+    }
     fn allowed(&mut self, id: u64) -> bool {
+        if !self.in_entered_scope(id) {
+            return false;
+        }
         let kind = self.doc.kind(id);
         let (kind, locked) = self.ok(kind);
         // Teardrops are made with the pours: they have no name, and nothing to edit.
@@ -229,6 +369,18 @@ impl Pick<'_> {
     }
 }
 impl Pick<'_> {
+    /// What is under the pointer and may be picked, the best first.
+    fn hits_allowed(&mut self, at: XY) -> Vec<u64> {
+        // What the filter keeps out does not hide what lies under it.
+        let found = self.doc.hits_seen(at, self.tolerance, self.scene);
+        // As in KiCad a click takes the pad of a locked footprint, which stays where it is.
+        // Scope check runs before the pad exception so an outside footprint's pad cannot hide a member underneath.
+        let pads = self.filter.allows_kind("pad", false);
+        self.ok(found)
+            .into_iter()
+            .filter(|&id| self.in_entered_scope(id) && (pads && is_pad(id) || self.allowed(id)))
+            .collect()
+    }
     /// The free ends at `at`, or as close to `raw` as the pointer reaches: the one on the grid point first,
     /// then the nearest.
     fn ends_at(&mut self, raw: XY, at: XY) -> Vec<crate::engine::LooseEnd> {
@@ -251,6 +403,14 @@ impl Pick<'_> {
         self.loose_end(item, raw, at)
     }
 }
+impl Pick<'_> {
+    /// What a track may join, as the board is shown.
+    fn reach(&self, to_via: bool) -> crate::engine::Joining {
+        let dimmed = self.scene.high_contrast != crate::canvas::HighContrastMode::Normal;
+        crate::engine::Joining { step: self.grid, to_via, hidden: self.scene.hidden.iter().copied().collect(), dimmed }
+    }
+}
+
 impl Picker for Pick<'_> {
     fn loose_end(&mut self, item: u64, raw: XY, at: XY) -> Option<(XY, Starts)> {
         // The end of a pin goes by its symbol.
@@ -265,18 +425,41 @@ impl Picker for Pick<'_> {
         if ids.iter().any(|id| is_pad(*id)) { ids } else { self.workable(ids) }
     }
     fn hit(&mut self, at: XY) -> Option<u64> {
-        // What the filter keeps out does not hide what lies under it.
-        let found = self.doc.hits_seen(at, self.tolerance, self.scene);
-        // As in KiCad a click takes the pad of a locked footprint, which stays where it is.
-        let pads = self.filter.allows_kind("pad", false);
-        self.ok(found).into_iter().find(|&id| pads && is_pad(id) || self.allowed(id))
+        self.hits_allowed(at).into_iter().next()
     }
     fn within(&mut self, area: Rect, touching: bool) -> Vec<u64> {
         let pins = self.scene.pieces.iter().find(|p| !is_sheet_field(p.1)).is_some_and(|p| self.doc.kind(p.1).is_ok_and(|k| k.0.ends_with("pin")));
         within(self.scene, area, touching, pins, &mut |id| self.allowed(id))
     }
+    fn within_lasso(&mut self, polygon: &[XY], touching: bool) -> Vec<u64> {
+        let mut hits: HashMap<u64, (bool, bool)> = HashMap::new();
+        for (i, item) in self.scene.items().iter().enumerate() {
+            if !self.scene.shows(i) {
+                continue;
+            }
+            let h = crate::engine::select_tools::lasso_hits_shape(
+                &item.shape,
+                item.bounds(),
+                polygon,
+                touching,
+            );
+            hits.entry(item.id)
+                .and_modify(|(any_h, all_h)| {
+                    *any_h |= h;
+                    *all_h &= h;
+                })
+                .or_insert((h, h));
+        }
+        let mut out = Vec::new();
+        for (id, (any_h, all_h)) in hits {
+            if (if touching { any_h } else { all_h }) && self.allowed(id) {
+                out.push(id);
+            }
+        }
+        out
+    }
     fn route_start(&mut self, raw: XY, at: XY, layer: &str) -> Option<Start> {
-        match self.doc.route_start_on(raw, Some(at), layer, self.tolerance) {
+        match self.doc.route_start_on(raw, Some(at), layer, self.reach(false)) {
             Ok(start) => Some(start),
             Err(e) => {
                 self.error = Some(e);
@@ -287,16 +470,53 @@ impl Picker for Pick<'_> {
     fn route_lead(&mut self, tools: &Tools, raw: XY, from: XY, to: XY, straight_first: bool) -> Lead {
         // Over copper of its own net it is pulled there; elsewhere it keeps to the grid.
         let r = &tools.rules;
-        let sizes = [r.width, r.via_size, r.via_drill];
-        let reach = self.tolerance.min(0.25);
+        let sizes = [tools.track_width(), r.via_size, r.via_drill];
+        let reach = self.reach(tools.to_via);
         let layer = tools.leg_layer().to_owned();
-        match self.doc.route_lead(&tools.net, &layer, sizes, from, to, raw, straight_first, tools.way, reach) {
+        match self.doc.route_lead(&tools.net, &layer, sizes, from, to, raw, tools.bend(straight_first), tools.way, reach) {
             Ok(lead) => lead,
             Err(e) => {
                 self.error = Some(e);
-                Lead { points: elbow45(from, to, straight_first), ..Lead::default() }
+                let (points, arc) = tools.bend(straight_first).trace(from, to);
+                Lead { points, arc, ..Lead::default() }
             }
         }
+    }
+    fn recut_lead(&mut self, raw: XY, how: super::recut::Recut) -> Option<super::recut::Lead> {
+        let found = self.doc.hits_seen(raw, self.tolerance, self.scene);
+        let mut ids = self.ok(found);
+        ids.retain(|id| self.allowed(*id));
+        let lead = self.doc.recut_lead(&ids, raw, how, self.scene.veiled);
+        self.ok(lead)
+    }
+    fn arc_seed(&mut self, at: XY, layer: &str) -> Option<arc_draw::Seed> {
+        let found = self.doc.hits_seen(at, self.tolerance, self.scene);
+        self.ok(found).into_iter().find_map(|id| {
+            let kind = self.doc.kind(id);
+            if self.ok(kind).0 != "graphic" {
+                return None;
+            }
+            let drawn = self.doc.figure(id);
+            let drawn = self.ok(drawn).filter(|d| layer.is_empty() || d.layer == layer)?;
+            arc_draw::Seed::on(&drawn.figure, at, self.tolerance)
+        })
+    }
+    fn match_family(&mut self, id: u64) -> Option<&'static str> {
+        // Reading a large footprint takes a while, and it has nothing to give.
+        if self.doc.kind(id).ok()?.0 == "footprint" {
+            return None;
+        }
+        crate::editors::match_properties::family(&self.doc.properties(id).ok()?)
+    }
+    fn under(&mut self, raw: XY) -> Vec<u64> {
+        self.hits_allowed(raw)
+    }
+    fn drawn(&mut self, ids: &[u64]) -> Vec<crate::canvas::Item> {
+        self.scene.among(&ids.iter().copied().collect()).filter(|(i, _)| self.scene.shows(*i)).map(|(_, item)| item.clone()).collect()
+    }
+    fn match_edit(&mut self, source: u64, to: &[u64], on: &crate::editors::match_properties::Keys) -> Option<Edit> {
+        let edit = bulk::match_properties::edit(self.doc, source, to, on);
+        self.ok(edit.map(Some))
     }
     fn tune_lead(&mut self, tools: &Tools, raw: XY) -> Option<Tuned> {
         match self.doc.tune_lead(raw, &tools.layer, self.tolerance, &tools.tune) {
@@ -307,8 +527,14 @@ impl Picker for Pick<'_> {
             }
         }
     }
-    fn pair_start(&mut self, raw: XY, layer: &str) -> Option<PairStart> {
-        match self.doc.pair_start(raw, layer, self.tolerance) {
+    fn sizes_on(&mut self, net: &str, mate: Option<&str>, layer: &str, at: XY) -> Option<crate::engine::Ruled> {
+        self.doc.sizes_on(net, mate, layer, at).unwrap_or_else(|e| {
+            self.error = Some(e);
+            None
+        })
+    }
+    fn pair_start(&mut self, raw: XY, at: XY, layer: &str) -> Option<PairStart> {
+        match self.doc.pair_start_on(raw, Some(at), layer, self.reach(false)) {
             Ok(start) => Some(start),
             Err(e) => {
                 self.error = Some(e);
@@ -317,7 +543,7 @@ impl Picker for Pick<'_> {
         }
     }
     fn pair_lead(&mut self, tools: &Tools, nets: &Two<String>, leg: &PairLeg, raw: XY, to: XY, vias: Option<&super::tools::Span>) -> PairLead {
-        let reach = self.tolerance.min(0.25);
+        let reach = self.reach(false);
         match self.doc.pair_lead(nets, leg, tools.pair_sizes(), to, raw, tools.straight(), tools.way, reach, vias) {
             Ok(lead) => lead,
             Err(e) => {
@@ -342,7 +568,7 @@ impl Picker for Pick<'_> {
             return true;
         }
         let r = &tools.rules;
-        let fits = self.doc.via_fits(&tools.net, at, [r.width, r.via_size, r.via_drill], span);
+        let fits = self.doc.via_fits(&tools.net, at, [tools.track_width(), r.via_size, r.via_drill], span);
         self.ok(fits)
     }
     fn stack_footing(&mut self, stack: &super::via_stacks::Stack, raw: XY, at: XY) -> Option<crate::engine::via_stacks::Footing> {
@@ -353,11 +579,72 @@ impl Picker for Pick<'_> {
         self.ok(fits)
     }
     fn whole(&mut self, ids: Vec<u64>) -> Vec<u64> {
-        match self.doc.whole_stacks(&ids) {
+        let mut all = match self.doc.whole_stacks(&ids) {
             Ok(all) => all,
             Err(e) => {
                 self.error = Some(e);
                 ids
+            }
+        };
+        match self.doc.promote_in_group(&all, self.entered_group) {
+            Ok(promoted) => all = promoted,
+            Err(e) => keep_first_error(&mut self.error, || e),
+        }
+        all
+    }
+    fn whole_contained_rect(&mut self, ids: Vec<u64>, area: Rect) -> Vec<u64> {
+        let all = match self.doc.whole_stacks(&ids) {
+            Ok(all) => all,
+            Err(e) => {
+                self.error = Some(e);
+                ids
+            }
+        };
+        let item_bounds = cached_item_bounds(self.scene);
+        let fits = |_gid: u64, leaves: &[(u64, usize)]| -> bool {
+            let mut merged: Option<Rect> = None;
+            for &(leaf, depth) in leaves {
+                let Some(&[x0, y0, x1, y1]) = item_bounds.get(&leaf) else { continue };
+                let pad = 0.25 * (depth as f64);
+                let b = [x0 - pad, y0 - pad, x1 + pad, y1 + pad];
+                merged = Some(merged.map_or(b, |m| shared::union(m, b)));
+            }
+            let Some([x0, y0, x1, y1]) = merged else { return false };
+            x0 >= area[0] && x1 <= area[2] && y0 >= area[1] && y1 <= area[3]
+        };
+        match self.doc.promote_contained_in_group(&all, self.entered_group, &fits) {
+            Ok(promoted) => promoted,
+            Err(e) => {
+                keep_first_error(&mut self.error, || e);
+                all
+            }
+        }
+    }
+    fn whole_contained_lasso(&mut self, ids: Vec<u64>, polygon: &[XY]) -> Vec<u64> {
+        let all = match self.doc.whole_stacks(&ids) {
+            Ok(all) => all,
+            Err(e) => {
+                self.error = Some(e);
+                ids
+            }
+        };
+        let item_bounds = cached_item_bounds(self.scene);
+        let fits = |_gid: u64, leaves: &[(u64, usize)]| -> bool {
+            let mut merged: Option<Rect> = None;
+            for &(leaf, depth) in leaves {
+                let Some(&[x0, y0, x1, y1]) = item_bounds.get(&leaf) else { continue };
+                let pad = 0.25 * (depth as f64);
+                let b = [x0 - pad, y0 - pad, x1 + pad, y1 + pad];
+                merged = Some(merged.map_or(b, |m| shared::union(m, b)));
+            }
+            let Some(b) = merged else { return false };
+            crate::engine::select_tools::lasso_hits_box(b, polygon, false)
+        };
+        match self.doc.promote_contained_in_group(&all, self.entered_group, &fits) {
+            Ok(promoted) => promoted,
+            Err(e) => {
+                keep_first_error(&mut self.error, || e);
+                all
             }
         }
     }
@@ -365,12 +652,87 @@ impl Picker for Pick<'_> {
         self.tolerance
     }
     fn refuse(&mut self, why: &str) {
-        self.error = Some(why.into());
+        keep_first_error(&mut self.error, || why.into());
+    }
+    fn mirrorable(&mut self, ids: Vec<u64>) -> (Vec<u64>, Option<String>) {
+        let found = self.doc.mirrorable(&ids, false);
+        let (ids, left) = self.ok(found);
+        let why = match mirror_axis::left_alone(left, false) {
+            None if left.others > 0 && ids.is_empty() => Some("This cannot be mirrored"),
+            why => why,
+        };
+        (ids, why.map(str::to_owned))
+    }
+    fn out_of_sheet(&mut self, at: XY) -> Option<f64> {
+        let way = self.doc.out_of_sheet(at);
+        self.ok(way)
     }
     fn connects(&mut self, at: XY) -> bool {
         let found = self.doc.connects(at);
         self.ok(found)
     }
+}
+
+/// Precompute per-item bounding boxes in a single O(S) pass using `Scene::boxes()`,
+/// including hidden shapes just as `Scene::among()` does for whole IDs.
+fn cached_item_bounds(scene: &Scene) -> HashMap<u64, Rect> {
+    let mut out: HashMap<u64, Rect> = HashMap::new();
+    for (item, &b) in scene.items().iter().zip(scene.boxes()) {
+        out.entry(item.id)
+            .and_modify(|cur| *cur = shared::union(*cur, b))
+            .or_insert(b);
+    }
+    out
+}
+
+/// Resolve and guard `Edit::Delete` edits produced by `Mode::Delete` clicks (`pcb_control.cpp:856-891`):
+/// - Resolves clicked pads/pins to their owning footprint/symbol (`in_place_of_pins`) before group
+///   promotion (`promote_in_group`), emitting board-level/group IDs rather than raw pad IDs.
+/// - Always refuses if any target item or member of its enclosing group is locked, even when
+///   `LockedItems` is enabled in the selection filter.
+fn guard_delete_locked(
+    sheet: &mut Sheet,
+    edits: Vec<Edit>,
+) -> Result<Vec<Edit>, String> {
+    if !edits.iter().any(|e| matches!(e, Edit::Delete { .. })) {
+        return Ok(edits);
+    }
+    let entered = sheet.entered_group;
+    let mut out = Vec::with_capacity(edits.len());
+    for edit in edits {
+        match edit {
+            Edit::Delete { ids } => {
+                let mut whole = Vec::new();
+                let mut piece_ids = Vec::new();
+                for id in ids {
+                    for taken in if crate::engine::is_piece(id) {
+                        sheet.doc.in_place_of_pins(&[id])?
+                    } else {
+                        vec![id]
+                    } {
+                        if crate::engine::is_piece(taken) {
+                            if sheet.doc.kind(taken)?.1 {
+                                return Err("It is locked. L unlocks it".into());
+                            }
+                            piece_ids.push(taken);
+                        } else {
+                            whole.push(taken);
+                        }
+                    }
+                }
+                let mut resolved = sheet.doc.promote_in_group(&whole, entered)?;
+                for &id in &resolved {
+                    if sheet.doc.kind(id)?.1 {
+                        return Err("It is locked. L unlocks it".into());
+                    }
+                }
+                resolved.extend(piece_ids);
+                out.push(Edit::Delete { ids: resolved });
+            }
+            other => out.push(other),
+        }
+    }
+    Ok(out)
 }
 
 /// Ids whose combined visible outline lies in `area`, or overlaps it when `touching`.
@@ -443,7 +805,9 @@ impl Sheet {
     /// The part of opening that runs off the UI thread.
     /// With the canvas's `frame` it also builds the picture, so the first frame shows all of it.
     fn load(path: &Path, frame: Option<Rect>) -> Result<Read, String> {
-        let mut doc = Document::open_shared(path)?;
+        Self::read(Document::join(path)?, frame)
+    }
+    fn read(mut doc: Document, frame: Option<Rect>) -> Result<Read, String> {
         let scene = doc.scene()?;
         let layers = doc.layers()?;
         // The missing connections take as long as the picture, so both are worked out at once.
@@ -461,14 +825,50 @@ impl Sheet {
         if let Some(picture) = picture {
             view.adopt(picture);
         }
-        let mut sheet = Self { unrouted, carried: None, figured: None, ghosted: vec![], pasting: None, laid: None, foreseen: None, aim: None, free_ends: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), held: Default::default(), stale: true, warned: false, look: true, shown, field_sources: None, mirrored: HashMap::new(), others: vec![], children: vec![], plan: Default::default(), planned: None };
-        if sheet.doc.path().extension().is_some_and(|e| e == "kicad_sch") {
+        let is_sch = doc.path().extension().is_some_and(|e| e == "kicad_sch");
+        let grid_overrides = bulk::GridOverrides::for_mode(if is_sch { EditorMode::Schematic } else { EditorMode::Pcb });
+        let mut sheet = Self { unrouted, carried: None, dynamic_ratsnest_hidden: None, figured: None, ghosted: vec![], pasting: None, laid: None, foreseen: None, aim: None, free_ends: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), entered_group: None, bright: vec![], highlight_mem: Default::default(), highlighted_net_chain: None, sim_exclusions: sim_exclusions::SimExclusionCache::default(), held: Default::default(), stale: true, look: true, shown, axis: None, inductor_preview: false, hidden_nets: Default::default(), manual_pair: Some([FRONT, BACK].map(String::from)), joins: None, queue: None, field_sources: None, mirrored: HashMap::new(), others: vec![], children: vec![], plan: Default::default(), planned: None, grid_overrides, net_color_cache: None, custom_markers: false, erc_stamp: None };
+        if is_sch {
             sheet.tools.layer = super::tools::NOTES.into();
             sheet.tools.graphic_width = 0.;
+            sheet.scene.veiled |= unseen::veil();
+            sheet.show_unseen();
         }
+        sheet.refresh_net_colors();
         sheet.show_unrouted(Default::default());
         sheet.show_origins();
         sheet
+    }
+    /// Refresh copper layer IDs and cached `.kicad_pro` PCB net/netclass colors on the scene.
+    fn refresh_net_colors(&mut self) {
+        self.scene.copper_layers = self.layers.iter().filter(|l| l.copper).map(|l| l.id).collect();
+        if self.scene.net_color_mode == canvas::NetColorMode::Off
+            || !self.doc.path().extension().is_some_and(|e| e == "kicad_pcb")
+        {
+            return;
+        }
+        let pro = self.doc.path().with_extension("kicad_pro");
+        let Ok(meta) = std::fs::metadata(&pro) else {
+            self.net_color_cache = None;
+            self.scene.net_colors.clear();
+            return;
+        };
+        let stamp = (meta.len(), meta.modified().ok());
+        let reload = self.net_color_cache.as_ref().is_none_or(|(s, _, _)| *s != stamp);
+        if reload {
+            let rules = std::fs::read_to_string(&pro)
+                .map(|text| canvas::PcbNetColorRules::parse(&text))
+                .unwrap_or_default();
+            self.scene.net_colors.clear();
+            self.net_color_cache = Some((stamp, rules, HashSet::new()));
+        }
+        if let Some((_, rules, resolved)) = self.net_color_cache.as_mut() {
+            if rules.is_empty() {
+                return;
+            }
+            let names: Vec<String> = self.doc.nets().unwrap_or_default().into_iter().map(|n| n.0).collect();
+            rules.resolve_missing(&names, resolved, &mut self.scene.net_colors);
+        }
     }
     /// Fresh geometry from the engine under the same camera, selection and visibility.
     fn refresh(&mut self) -> Result<(), String> {
@@ -476,13 +876,22 @@ impl Sheet {
         self.scene.refresh_from(self.doc.scene()?);
         self.unrouted = self.doc.unrouted()?;
         self.layers = self.doc.layers()?;
+        self.refresh_net_colors();
         self.show_origins();
         self.show_unrouted(Default::default());
+        self.show_unseen();
         self.stale = true;
+        self.tools.recut = None;
+        self.tools.matching.forget();
         // A variable of the project can have changed what a label is called.
         self.free_ends = None;
         let live: std::collections::HashSet<u64> = self.scene.items().iter().map(|i| i.id).chain(self.scene.pieces.iter().map(|p| p.1)).collect();
         self.tools.selection.retain(|id| live.contains(id));
+        if let Some(gid) = self.entered_group
+            && !self.doc.is_group(gid).unwrap_or(false)
+        {
+            self.entered_group = None;
+        }
         let doc = &mut self.doc;
         self.children = self.children.drain(..).filter_map(|c| doc.child(&c.address).ok()).collect();
         self.refresh_review_focus()
@@ -673,6 +1082,8 @@ impl Sheet {
     /// Has what is dragged on a board follow the cursor.
     fn drag_along(&mut self) -> Result<(), String> {
         if let Some((ids, at, free)) = self.tools.to_hold() {
+            let at = self.doc.grab_point(&ids, at, self.tools.began()).unwrap_or(at);
+            self.tools.grab_at(at);
             let held = self.doc.hold_track(&ids, at, free, self.tools.alone).and_then(|h| if free && h.is_none() { Err("Only one track or via at a time is dragged at a free angle".into()) } else { Ok(h) });
             // Footprints, and vias and tracks together.
             let held = match held {
@@ -702,7 +1113,17 @@ impl Sheet {
     }
     fn picking<'a>(&'a mut self, filter: &'a ui::SelectionFilterState) -> (&'a mut Tools, Pick<'a>) {
         let tolerance = 5. / self.view.px_per_mm();
-        (&mut self.tools, Pick { free_ends: &mut self.free_ends, aim: self.aim.as_ref(), doc: &mut self.doc, scene: &self.scene, filter, tolerance, error: None })
+        let grid = Some(self.view.active_grid_mm()).filter(|g| g.is_finite() && *g > 0.).unwrap_or(tolerance);
+        let entered_group = self
+            .entered_group
+            .filter(|&gid| self.doc.is_group(gid).unwrap_or(false));
+        let entered_members = entered_group.and_then(|gid| {
+            self.doc
+                .group_leaves(&[gid])
+                .ok()
+                .map(|v| v.into_iter().collect())
+        });
+        (&mut self.tools, Pick { free_ends: &mut self.free_ends, aim: self.aim.as_ref(), doc: &mut self.doc, scene: &self.scene, filter, tolerance, grid, entered_group, entered_members, error: None })
     }
     /// What these turn about, or mirror at.
     fn pivot(&mut self, ids: &[u64], turn: bool) -> Result<Option<XY>, String> {
@@ -716,6 +1137,7 @@ impl Sheet {
     }
     /// Highlight a net; its name again, or `None`, clears it.
     fn highlight(&mut self, net: Option<&str>) -> Result<(), String> {
+        self.highlighted_net_chain = None;
         match net {
             Some(net) => {
                 let lit = self.lit_by(&[net.to_owned()])?;
@@ -724,6 +1146,22 @@ impl Sheet {
             None => self.light(Default::default()),
         }
         Ok(())
+    }
+    /// Highlight zero, one, or many nets on the canvas.
+    fn highlight_many(&mut self, nets: &[String]) -> Result<(), String> {
+        self.highlighted_net_chain = None;
+        if nets.is_empty() {
+            self.light(Default::default());
+        } else {
+            let lit = self.lit_by(nets)?;
+            self.light(lit);
+        }
+        Ok(())
+    }
+    /// Clear net highlighting and wipe both current and last highlight history (`~`).
+    fn clear_highlight(&mut self) -> Result<(), String> {
+        self.highlight_mem.clear();
+        self.highlight(None)
     }
     /// While a track is drawn its own net stands out, and this waits.
     fn light(&mut self, lit: Lit) {
@@ -751,8 +1189,23 @@ impl Sheet {
     }
     /// The missing connections, without those that end on something being carried.
     fn show_unrouted(&mut self, moving: HashSet<[u64; 2]>) {
-        let still = |line: &&[XY; 2]| moving.is_empty() || !line.iter().any(|p| moving.contains(&p.map(f64::to_bits)));
-        self.scene.airwires = self.unrouted.iter().flat_map(|u| u.lines.iter().filter(still).copied()).collect();
+        let still = |line: &[XY; 2]| moving.is_empty() || !line.iter().any(|p| moving.contains(&p.map(f64::to_bits)));
+        let (mut lines, mut meta) = (Vec::new(), Vec::new());
+        for u in self.unrouted.iter().filter(|u| !self.hidden_nets.contains(&u.net)) {
+            for (i, line) in u.lines.iter().enumerate() {
+                if still(line) {
+                    lines.push(*line);
+                    meta.push(
+                        u.meta
+                            .get(i)
+                            .copied()
+                            .unwrap_or(canvas::AirwireMeta { layers: [u64::MAX; 2], owners: [0; 2], pads: [0; 2], net: 0 }),
+                    );
+                }
+            }
+        }
+        self.scene.airwires = lines.into();
+        self.scene.airwire_meta = meta.into();
     }
     /// The nets being drawn stand out until they are done. Then what stood out before does again.
     fn light_drawn_nets(&mut self) -> Result<(), String> {
@@ -769,20 +1222,32 @@ impl Sheet {
         self.lit = Some((nets, before));
         Ok(())
     }
+    /// Clear temporary dynamic ratsnest move lines and restore suppressed anchors
+    /// (`pcbnew.Control.hideDynamicRatsnest`, `connectivity_data.cpp:402-415`),
+    /// leaving per-pad `local_ratsnest_ids` and active routing guides untouched.
+    fn hide_dynamic_ratsnest(&mut self) {
+        self.dynamic_ratsnest_hidden = self.tools.carried();
+        if self.carried.take().is_some() {
+            self.show_unrouted(Default::default());
+        }
+    }
     /// Where the carried items connect, and what the drawn track still has to reach.
     fn show_guides(&mut self) -> Result<(), String> {
         self.scene.guides.clear();
         self.light_drawn_nets()?;
         let (revision, far) = (self.doc.revision(), |a: XY, b: XY| (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2));
-        if self.tools.carried().is_some() {
+        let carried_now = self.tools.carried();
+        let suppressed = dynamic_ratsnest_suppressed(&mut self.dynamic_ratsnest_hidden, carried_now);
+        if carried_now.is_some() && !suppressed {
             if !self.carried.as_ref().is_some_and(|c| c.0 == revision && c.1.iter().eq(&self.tools.selection)) {
                 let ids: Vec<u64> = self.tools.selection.iter().copied().collect();
                 let loose = self.doc.loose(&ids)?;
                 self.show_unrouted(loose.iter().flat_map(|l| &l.here).map(|p| p.map(f64::to_bits)).collect());
                 self.carried = Some((revision, ids, loose));
             }
-            for l in self.carried.iter().flat_map(|c| &c.2) {
-                let here = l.here.iter().map(|p| self.tools.lands(*p));
+            for l in self.carried.iter().flat_map(|c| &c.2).filter(|l| !self.hidden_nets.contains(&l.net)) {
+                // Which part a point belongs to is not known here, so there is no line while parts lie differently.
+                let here = l.here.iter().filter(|_| !self.tools.is_spread()).map(|p| self.tools.lands(*p));
                 let nearest = here.flat_map(|a| l.there.iter().map(move |&b| (far(a, b), [a, b]))).min_by(|a, b| a.0.total_cmp(&b.0));
                 self.scene.guides.extend(nearest.map(|n| n.1));
             }
@@ -792,12 +1257,12 @@ impl Sheet {
         match self.tools.heading() {
             Some((net, from, head)) => {
                 if !self.aim.as_ref().is_some_and(|a| a.0 == revision && a.1 == net && a.2 == from) {
-                    self.aim = Some((revision, net.into(), from, self.doc.route_targets(net, from)?));
+                    self.aim = Some((revision, net.into(), from, self.doc.route_targets(net, from, self.tools.began_on())?));
                 }
                 let nearest = self.aim.as_ref().and_then(|a| nearest_target(a, head));
                 self.scene.guides.extend(nearest.map(|p| [head, p.at]));
             }
-            None => self.aim = None,
+            None => (self.aim, self.joins) = (None, None),
         }
         Ok(())
     }
@@ -815,19 +1280,88 @@ impl Sheet {
         }
         Ok(())
     }
+    fn sync_sim_exclusions(
+        &mut self,
+        enabled: bool,
+        project: Option<&str>,
+        sheet_path: Option<&str>,
+        variant_root: Option<&Path>,
+    ) {
+        if !enabled {
+            self.sim_exclusions.clear();
+            return;
+        }
+        let active_variant = match match variant_root {
+            Some(root) => crate::engine::agents::current_variant_for_path(root, 1),
+            None => crate::engine::agents::current_variant(self.doc.handle(), 1),
+        } {
+            Ok(v) => v.unwrap_or_default(),
+            // Engine busy or variant unconfirmed: keep currently displayed markers instead of
+            // flashing back to the base variant.
+            Err(_) => return,
+        };
+        let revision = self.doc.revision();
+        let shown_copy = self.doc.shown_copy();
+        let sheet_path_str = sheet_path.unwrap_or("");
+        let doc = &mut self.doc;
+        let scene = &self.scene;
+        self.sim_exclusions.sync(
+            enabled,
+            revision,
+            shown_copy,
+            sheet_path_str,
+            &active_variant,
+            || {
+                let Ok(text) = doc.text() else {
+                    return Vec::new();
+                };
+                if !sim_exclusions::may_have_sim_exclusions(&text) {
+                    return Vec::new();
+                }
+                let Ok(sch_root) = super::sexpr::parse(&text) else {
+                    return Vec::new();
+                };
+                let body_map = sim_exclusions::symbol_body_bounds(
+                    scene,
+                    kicad_blood_sys::KB_LAYER_SYMBOL as i32,
+                );
+                let var_opt = (!active_variant.is_empty()).then_some(active_variant.as_str());
+                sim_exclusions::collect_sim_exclusion_markers(
+                    &sch_root,
+                    project,
+                    sheet_path,
+                    var_opt,
+                    |uuid| doc.find(uuid).ok().and_then(|id| body_map.get(&id).copied()),
+                )
+            },
+        );
+    }
+
     fn show_tools(&mut self) -> Result<(), String> {
         self.show_figure()?;
         self.show_ghost();
         let layers = &self.layers;
-        self.scene.selected = self.tools.selection.iter().copied().collect();
+        self.scene.selected = self.tools.selection.iter().chain(&self.bright).copied().collect();
         self.scene.overlay =
             self.tools.preview(&self.scene, self.view.px_per_mm(), &|name| Self::color(layers, name));
+        self.scene.overlay.extend(self.sim_exclusions.items().iter().cloned());
         let gap = 2. / self.view.px_per_mm();
         self.scene.overlay.extend(self.children.iter().map(|c| {
             let [x, y, r, b] = [c.bounds[0] - gap, c.bounds[1] - gap, c.bounds[2] + gap, c.bounds[3] + gap];
             let outline = canvas::Shape::Polygon([[x, y], [r, y], [r, b], [x, b]].into(), gap);
             canvas::Item { id: 0, layer: 0, color: CHILD, shape: outline }
         }));
+        if self.inductor_preview {
+            if let Some([from, to]) = self.axis {
+                self.scene.overlay.extend(microwave::inductor_preview_items(
+                    from,
+                    to,
+                    self.view.px_per_mm(),
+                ));
+            }
+        } else {
+            self.scene.overlay.extend(self.axis_line());
+        }
         self.show_guides()
     }
 }
@@ -843,6 +1377,8 @@ enum Ask {
     SheetFile { name: String },
     /// The labels inside the sheet that have no pin yet, with their shapes.
     SheetPin { inside: Vec<(String, String)> },
+    /// The footprint to carry, out of all on the board as the list shows them.
+    PartToMove { parts: Vec<String> },
     /// The pattern of nets that get a class, out of all of these.
     ClassNets { nets: Vec<String> },
     ClassName { pattern: String },
@@ -853,10 +1389,14 @@ enum Ask {
     Text,
     /// The file of a picture, when there is no file chooser to ask.
     Picture,
+    /// The file of a board to append, in the same case.
+    Board,
+    ImportSheet,
     Part,
     /// Another footprint for these parts, which go by `names`.
     Footprint { names: String },
     SaveAs,
+    SaveCopy,
     /// The page of this copy of a sheet.
     SheetPage { instance: String, name: String },
     Find,
@@ -871,6 +1411,8 @@ enum Ask {
     PlanNets { layer: String, path: Vec<XY> },
     PlanNet { layer: String, outline: Vec<XY> },
     PlanNote { layer: String, at: XY, target: String },
+    /// The note of a comment to Backplane. It may have several lines.
+    Comment(Box<comment::Draft>),
     PlanSplit { id: String },
     /// How large the corners become.
     Corner(super::tools::Corner),
@@ -880,6 +1422,35 @@ enum Ask {
     Stack { routed: Option<(XY, XY)> },
     /// How near counts, or how far around.
     Mend(super::tools::Mend),
+    /// Pick a hierarchical sheet to select on the board.
+    SelectOnSheet(Vec<(String, String)>),
+    /// Filter current PCB selection by item category or lock state.
+    FilterSelection,
+    /// Size prompt for `pcbnew.MicrowaveTool.createGap` / `createStub` / `createStubArc`.
+    MicrowaveSize(microwave::MicrowaveKind),
+    /// Second prompt (angle in degrees) for `pcbnew.MicrowaveTool.createStubArc`.
+    MicrowaveArcAngle { radius_nm: i64 },
+    /// Length prompt for `pcbnew.MicrowaveTool.createLine` (`mw_inductor`).
+    MicrowaveInductorLength {
+        start_nm: (i64, i64),
+        end_nm: (i64, i64),
+        track_width_nm: i64,
+    },
+    /// Component value prompt for `pcbnew.MicrowaveTool.createLine` (`mw_inductor`).
+    MicrowaveInductorValue {
+        start_nm: (i64, i64),
+        end_nm: (i64, i64),
+        length_nm: i64,
+        track_width_nm: i64,
+    },
+    /// Confirmation prompt when a Specctra `.ses` import has skipped items, unknown nets,
+    /// or would wipe unlocked routing while adding zero routes/vias.
+    ConfirmSpecctraImport {
+        board_path: PathBuf,
+        revision: u64,
+        ses_text: String,
+        prompt: String,
+    },
 }
 struct Prompt {
     ask: Ask,
@@ -987,10 +1558,730 @@ struct Transaction {
     pending: Vec<PendingEdit>,
 }
 
-// Keep 360 logical pixels for the drawing after the 44 px rail. The
-// inspector takes 248 px and the hierarchy another 216 px when docked.
-const INSPECTOR_WIDTH: f32 = 44. + 360. + 248.;
-const TREE_WIDTH: f32 = INSPECTOR_WIDTH + 216.;
+/// Key for `GetMarkers` results shared across split panes on `self.group.main`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum MarkerKey {
+    /// Board handle (automatically invalidated on reload, which creates a new handle).
+    Pcb(u64),
+    /// Canonical schematic root path (preserved across sheet switches within the same project).
+    Schematic(PathBuf),
+}
+
+/// Key for `SetHostMarkers` overlay state shared across split panes on `self.group.main`.
+/// Uses canonical document paths so host review markers survive board reloads and sheet switches
+/// (matching KiCad `HOST_MARKERS_TOOL::Reset`), while remaining isolated per board/project.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum HostMarkerKey {
+    Pcb(PathBuf),
+    Schematic(PathBuf),
+}
+
+/// One resolved host review marker (`kiapi.backplane.embed.HostMarker`).
+#[derive(Clone, Debug, PartialEq)]
+struct HostMarkerEntry {
+    set: String,
+    id: String,
+    title: String,
+    detail: String,
+    severity: u8,
+    at_nm: [i64; 2],
+    at_mm: XY,
+    items: Vec<String>,
+    sheet_path: String,
+    layer: String,
+}
+
+impl HostMarkerEntry {
+    fn to_embed_json(&self, mode: EditorMode) -> Value {
+        let severity = match self.severity {
+            2 => "error",
+            1 => "warning",
+            _ => "info",
+        };
+        let mut obj = serde_json::json!({
+            "type": "host",
+            "severity": severity,
+            "message": self.title,
+            "x_nm": self.at_nm[0],
+            "y_nm": self.at_nm[1],
+            "items": self.items,
+            "host": {
+                "set": self.set,
+                "id": self.id,
+            },
+        });
+        if mode == EditorMode::Pcb && !self.layer.is_empty() {
+            obj["layer"] = Value::String(self.layer.clone());
+        }
+        if mode == EditorMode::Schematic && !self.sheet_path.is_empty() {
+            obj["sheet_path"] = Value::String(self.sheet_path.clone());
+        }
+        obj
+    }
+}
+
+/// Private per-row DRC/ERC exclusion identity stored on `KicadBloodPane`, keyed by `ViolationEntry::id`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ExclusionTarget {
+    code: String,
+    message: String,
+    marker_id: Option<String>,
+    item_uuids: Vec<String>,
+    pos_nm: Option<[i64; 2]>,
+    canonical_layer: Option<String>,
+    layer_unresolvable: bool,
+    items_missing_from_board: bool,
+    sheet_path: Option<String>,
+}
+
+fn normalized_uuid_set(uuids: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = uuids
+        .iter()
+        .map(|u| u.trim().to_ascii_lowercase())
+        .filter(|u| !u.is_empty())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn mark_stored_marker_excluded(
+    stored: &mut [Value],
+    target: &ExclusionTarget,
+    pos_nm: [i64; 2],
+    layer: Option<&str>,
+) -> bool {
+    let want_items = normalized_uuid_set(&target.item_uuids);
+    let found = stored.iter_mut().find(|m| {
+        if m["excluded"].as_bool().unwrap_or(false) {
+            return false;
+        }
+        if let Some(id) = target.marker_id.as_deref() {
+            if m["id"].as_str() != Some(id) {
+                return false;
+            }
+        }
+        let same_pos =
+            m["x_nm"].as_i64() == Some(pos_nm[0]) && m["y_nm"].as_i64() == Some(pos_nm[1]);
+        let same_type = m["type"]
+            .as_str()
+            .unwrap_or("")
+            .eq_ignore_ascii_case(&target.code);
+        let same_layer = match layer {
+            Some(l) => m["layer"].as_str().unwrap_or("") == l,
+            None => true,
+        };
+        let same_sheet = match target.sheet_path.as_deref() {
+            Some(sp) => m["sheet_path"].as_str().unwrap_or("") == sp,
+            None => true,
+        };
+        if !(same_pos && same_type && same_layer && same_sheet) {
+            return false;
+        }
+        let got_items: Vec<String> = m["items"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|u| u.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        normalized_uuid_set(&got_items) == want_items
+    });
+    if let Some(m) = found {
+        m["excluded"] = json!(true);
+        m["severity"] = json!("exclusion");
+        true
+    } else {
+        false
+    }
+}
+
+fn resolve_exclusion_target<'a>(
+    violations: &'a [ui::ViolationEntry],
+    targets: &'a HashMap<u64, ExclusionTarget>,
+    selected_id: u64,
+) -> Result<(usize, &'a ui::ViolationEntry, &'a ExclusionTarget), String> {
+    let idx = violations
+        .iter()
+        .position(|v| v.id == selected_id)
+        .ok_or_else(|| "Selected violation is no longer present.".to_owned())?;
+    let v = &violations[idx];
+    let target = targets
+        .get(&v.id)
+        .ok_or_else(|| "Selected violation metadata is missing; rerun DRC first.".to_owned())?;
+    if target.code != v.code || target.message != v.message {
+        return Err("Selected violation no longer matches the active report; rerun DRC first.".into());
+    }
+    Ok((idx, v, target))
+}
+
+fn host_marker_color(severity: u8) -> u32 {
+    match severity {
+        2 => 0xed459eff, // error: magenta (0.93, 0.27, 0.62)
+        1 => 0xfaa82eff, // warning: amber (0.98, 0.66, 0.18)
+        _ => 0x40b3faff, // info: sky (0.25, 0.70, 0.98)
+    }
+}
+
+/// Normalize host marker coordinates to editor internal units: PCB is exact 1 nm, while
+/// KiCad's schematic editor uses 100 nm internal units (`api_handler_sch.cpp:3500,3740`).
+fn normalize_host_marker_nm(mode: EditorMode, x_nm: i64, y_nm: i64) -> ([i64; 2], XY) {
+    let [x, y] = if mode == EditorMode::Schematic {
+        [
+            ((x_nm as f64 / 100.0).round() as i64) * 100,
+            ((y_nm as f64 / 100.0).round() as i64) * 100,
+        ]
+    } else {
+        [x_nm, y_nm]
+    };
+    ([x, y], [x as f64 / 1e6, y as f64 / 1e6])
+}
+
+/// Return true if `sheet` contains any schematic item (or sheet pin) with the given UUID.
+fn sexpr_has_item_uuid(sheet: &super::sexpr::Sexpr, uuid: &str) -> bool {
+    for child in sheet.items().iter().skip(1) {
+        let key = child.key();
+        if matches!(
+            key,
+            "version" | "generator" | "generator_version" | "uuid" | "paper" | "title_block" | "lib_symbols" | "sheet_instances" | "symbol_instances"
+        ) {
+            continue;
+        }
+        if child.get("uuid").is_some_and(|u| u.arg(0).eq_ignore_ascii_case(uuid)) {
+            return true;
+        }
+        if key == "sheet"
+            && child
+                .all("pin")
+                .any(|pin| pin.get("uuid").is_some_and(|u| u.arg(0).eq_ignore_ascii_case(uuid)))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Infer a schematic host marker's KIID `sheet_path` in item order then hierarchy order
+/// (`api_handler_sch.cpp:3480–3495`), independent of which sheet is currently displayed
+/// and decoupled from geometry extraction.
+fn infer_schematic_sheet_path(
+    items: &[String],
+    tree_copies: &[(String, &super::sexpr::Sexpr)],
+) -> Option<String> {
+    for uuid in items {
+        for (copy_path, sexpr) in tree_copies {
+            if sexpr_has_item_uuid(sexpr, uuid) {
+                return Some(copy_path.clone());
+            }
+        }
+    }
+    None
+}
+
+/// True when a schematic tab `(file, instance)` belongs to `tree` (mirroring `tabs.rs:369–383`).
+fn schematic_tab_in_tree(
+    tree: &super::schematic_hierarchy::HierarchyTree,
+    file: &Path,
+    instance: Option<&str>,
+) -> bool {
+    (is_file(file, &tree.root_file) && matches!(instance, None | Some("/")))
+        || tree.nodes.iter().any(|n| {
+            is_file(&n.file, file) && instance.is_none_or(|inst| inst == n.instance_path)
+        })
+}
+
+/// Retain only host marker sets whose canonical board or schematic root is still open in some pane.
+fn prune_host_markers(
+    map: &mut HashMap<HostMarkerKey, std::collections::BTreeMap<String, Vec<HostMarkerEntry>>>,
+    live: &HashSet<HostMarkerKey>,
+) {
+    map.retain(|k, _| live.contains(k));
+}
+
+fn host_sheet_matches(marker_path: &str, active_kicad_path: &str, root_uuid: &str) -> bool {
+    if marker_path.is_empty() {
+        return true;
+    }
+    if marker_path == "/" {
+        if active_kicad_path == "/" {
+            return true;
+        }
+        return !root_uuid.is_empty()
+            && active_kicad_path
+                .trim_end_matches('/')
+                .eq_ignore_ascii_case(&format!("/{root_uuid}"));
+    }
+    marker_path
+        .trim_end_matches('/')
+        .eq_ignore_ascii_case(active_kicad_path.trim_end_matches('/'))
+}
+
+fn parse_xy_pair(node: &super::sexpr::Sexpr) -> Option<XY> {
+    let x: f64 = node.arg(0).parse().ok()?;
+    let y: f64 = node.arg(1).parse().ok()?;
+    Some([x, y])
+}
+
+/// Extract a best-effort world-space (mm) bounding box for a schematic item by UUID from a parsed `Sexpr`.
+fn sexpr_item_bounds(sheet: &super::sexpr::Sexpr, uuid: &str) -> Option<canvas::Rect> {
+    let mut bounds: Option<canvas::Rect> = None;
+    let merge_pt = |acc: &mut Option<canvas::Rect>, [x, y]: XY| {
+        let r = [x, y, x, y];
+        *acc = Some(match *acc {
+            Some(prev) => shared::union(prev, r),
+            None => r,
+        });
+    };
+    for child in sheet.items().iter().skip(1) {
+        let key = child.key();
+        if matches!(
+            key,
+            "version" | "generator" | "generator_version" | "uuid" | "paper" | "title_block" | "lib_symbols" | "sheet_instances" | "symbol_instances"
+        ) {
+            continue;
+        }
+        let matches_self = child
+            .get("uuid")
+            .is_some_and(|u| u.arg(0).eq_ignore_ascii_case(uuid));
+        if matches_self {
+            if let Some(pts) = child.get("pts") {
+                for xy in pts.all("xy") {
+                    if let Some(p) = parse_xy_pair(xy) {
+                        merge_pt(&mut bounds, p);
+                    }
+                }
+            }
+            for tag in ["start", "mid", "end"] {
+                if let Some(node) = child.get(tag) && let Some(p) = parse_xy_pair(node) {
+                    merge_pt(&mut bounds, p);
+                }
+            }
+            if let Some(center) = child.get("center") && let Some([cx, cy]) = parse_xy_pair(center) {
+                let r = child.get("radius").and_then(|n| n.num(0)).unwrap_or(0.0).abs();
+                merge_pt(&mut bounds, [cx - r, cy - r]);
+                merge_pt(&mut bounds, [cx + r, cy + r]);
+            }
+            if let Some(at) = child.get("at") && let Some([x, y]) = parse_xy_pair(at) {
+                merge_pt(&mut bounds, [x, y]);
+                if let Some(sz) = child.get("size") && let Some([w, h]) = parse_xy_pair(sz) {
+                    merge_pt(&mut bounds, [x + w, y + h]);
+                }
+            }
+            continue;
+        }
+        if key == "sheet" {
+            for pin in child.all("pin") {
+                if pin.get("uuid").is_some_and(|u| u.arg(0).eq_ignore_ascii_case(uuid))
+                    && let Some(at) = pin.get("at")
+                    && let Some(p) = parse_xy_pair(at)
+                {
+                    merge_pt(&mut bounds, p);
+                }
+            }
+        }
+    }
+    bounds
+}
+
+fn hit_host_marker<'a>(
+    sets: &'a std::collections::BTreeMap<String, Vec<HostMarkerEntry>>,
+    mode: EditorMode,
+    active_kicad_path: &str,
+    root_uuid: &str,
+    at: XY,
+    radius: f64,
+) -> Option<&'a HostMarkerEntry> {
+    let mut best: Option<(&HostMarkerEntry, f64)> = None;
+    for markers in sets.values() {
+        for m in markers {
+            if mode == EditorMode::Schematic && !host_sheet_matches(&m.sheet_path, active_kicad_path, root_uuid) {
+                continue;
+            }
+            let dist = (m.at_mm[0] - at[0]).hypot(m.at_mm[1] - at[1]);
+            if dist <= radius && best.is_none_or(|(_, d)| dist < d) {
+                best = Some((m, dist));
+            }
+        }
+    }
+    best.map(|(m, _)| m)
+}
+
+/// Whether dynamic move ratsnest lines stay suppressed for the current `tools.carried()` delta.
+/// Clears suppression automatically when the move ends (`None`) or advances to a new delta.
+fn dynamic_ratsnest_suppressed(hidden: &mut Option<XY>, carried: Option<XY>) -> bool {
+    match (*hidden, carried) {
+        (Some(h), Some(c)) if h == c => true,
+        _ => {
+            *hidden = None;
+            false
+        }
+    }
+}
+
+/// Starting cursor position for `CursorStep` before stepping by `(dx, dy)`:
+/// - In idle Select (`!busy`) when transitioning from pointer motion (`!keyboard_cursor`) with a
+///   selection, recenter on the selection's bounding-box center (KiCad `common_tools.cpp:120-123`).
+/// - While any tool is active (`busy`, e.g. dragging a track after moving the mouse to `y=1.0`),
+///   preserve the live cursor so the first arrow step advances from `y=1.0` to `y=1.5`.
+fn cursor_step_start_point(
+    cursor: Option<XY>,
+    keyboard_cursor: bool,
+    busy: bool,
+    sel_bounds: Option<[f64; 4]>,
+) -> Option<XY> {
+    if !keyboard_cursor && !busy && let Some([x0, y0, x1, y1]) = sel_bounds {
+        Some([(x0 + x1) * 0.5, (y0 + y1) * 0.5])
+    } else {
+        cursor
+    }
+}
+
+/// Compute `(raw, at)` for `common.Control.cursorClick` / `cursorDblClick`:
+/// - Uses the current cursor if set, otherwise viewport center.
+/// - When `keyboard_cursor` is active (e.g. after arrow-key stepping to `X = 5.2` on a `0.2`
+///   track grid while current grid is `0.5`), preserves `raw` verbatim without re-snapping via `meant()`.
+fn resolve_cursor_click_point(
+    cursor: Option<XY>,
+    keyboard_cursor: bool,
+    center: XY,
+    snap: impl FnOnce(XY) -> XY,
+) -> (XY, XY) {
+    let raw = cursor.unwrap_or(center);
+    let at = if keyboard_cursor { raw } else { snap(raw) };
+    (raw, at)
+}
+
+/// Cache stamp for schematic ERC canvas markers so `alone()` skips `canonicalize()` and vector
+/// rebuilds on unchanged frames (e.g. panning/zooming), while invalidating on report changes,
+/// root switches (including copied roots with identical UUIDs), instance switches, or visibility toggles.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ErcCanvasStamp {
+    markers_gen: u64,
+    doc_handle: u64,
+    root_path: Option<PathBuf>,
+    active_kicad: String,
+    root_uuid: String,
+    vis: ErcVisibility,
+}
+
+/// Update schematic canvas ERC markers only when `stamp` differs from `cached_stamp`.
+/// Clears non-custom markers on cache miss (`lookup() == None`) and preserves custom markers.
+fn sync_erc_canvas_markers(
+    scene_markers: &mut Vec<canvas::Marker>,
+    custom_markers: bool,
+    cached_stamp: &mut Option<ErcCanvasStamp>,
+    stamp: ErcCanvasStamp,
+    lookup: impl FnOnce() -> Option<Vec<canvas::Marker>>,
+) -> bool {
+    if custom_markers {
+        return false;
+    }
+    if cached_stamp.as_ref() == Some(&stamp) {
+        return false;
+    }
+    match lookup() {
+        Some(rebuilt) => *scene_markers = rebuilt,
+        None => scene_markers.clear(),
+    }
+    *cached_stamp = Some(stamp);
+    true
+}
+
+/// Schematic ERC marker visibility flags (`eeschema_settings.cpp:213-220`, `sch_editor_control.cpp:3552-3581`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ErcVisibility {
+    errors: bool,
+    warnings: bool,
+    exclusions: bool,
+}
+impl Default for ErcVisibility {
+    fn default() -> Self {
+        Self { errors: true, warnings: true, exclusions: false }
+    }
+}
+
+/// Resolve the canvas color for one schematic ERC marker under `vis` (`sch_marker.cpp:335-348`):
+/// - Report-only `unresolved_sheet_path` rows never appear on the canvas.
+/// - `excluded` takes precedence over severity (`show_erc_exclusions`).
+/// - `"ignore"` has no layer and is never drawn.
+fn erc_marker_color(m: &Value, vis: ErcVisibility) -> Option<u32> {
+    if m["unresolved_sheet_path"].as_str().is_some_and(|s| !s.is_empty()) {
+        return None;
+    }
+    if m["excluded"].as_bool().unwrap_or(false) {
+        return vis.exclusions.then_some(0x8e98a8cc);
+    }
+    match m["severity"].as_str().unwrap_or_default() {
+        "error" => vis.errors.then_some(0xff5c5cff),
+        "ignore" => None,
+        _ => vis.warnings.then_some(0xf2b84bff),
+    }
+}
+
+/// Build schematic canvas markers from stored `last_markers` using the exact same `host_sheet_matches`
+/// and `erc_marker_color` rules as `hit_drc_marker_filtered`.
+fn erc_canvas_markers(
+    markers: &[Value],
+    active_kicad_path: &str,
+    root_uuid: &str,
+    vis: ErcVisibility,
+) -> Vec<canvas::Marker> {
+    markers
+        .iter()
+        .filter_map(|m| {
+            let color = erc_marker_color(m, vis)?;
+            let sp = m["sheet_path"].as_str().unwrap_or_default();
+            if !sp.is_empty() && !host_sheet_matches(sp, active_kicad_path, root_uuid) {
+                return None;
+            }
+            let x_mm = m["x_nm"].as_i64().unwrap_or(0) as f64 / 1e6;
+            let y_mm = m["y_nm"].as_i64().unwrap_or(0) as f64 / 1e6;
+            Some(canvas::Marker { at: [x_mm, y_mm], color })
+        })
+        .collect()
+}
+
+fn hit_drc_marker<'a>(
+    markers: &'a [Value],
+    mode: EditorMode,
+    active_kicad_path: &str,
+    root_uuid: &str,
+    at: XY,
+    radius: f64,
+) -> Option<&'a Value> {
+    hit_drc_marker_filtered(markers, mode, active_kicad_path, root_uuid, ErcVisibility::default(), at, radius)
+}
+
+fn hit_drc_marker_filtered<'a>(
+    markers: &'a [Value],
+    mode: EditorMode,
+    active_kicad_path: &str,
+    root_uuid: &str,
+    vis: ErcVisibility,
+    at: XY,
+    radius: f64,
+) -> Option<&'a Value> {
+    let mut best: Option<(&Value, f64)> = None;
+    for m in markers {
+        if mode == EditorMode::Schematic {
+            if erc_marker_color(m, vis).is_none() {
+                continue;
+            }
+            let sp = m["sheet_path"].as_str().unwrap_or_default();
+            if !sp.is_empty() && !host_sheet_matches(sp, active_kicad_path, root_uuid) {
+                continue;
+            }
+        } else if m["excluded"].as_bool().unwrap_or(false) {
+            continue;
+        }
+        let x_mm = m["x_nm"].as_i64().unwrap_or(0) as f64 / 1e6;
+        let y_mm = m["y_nm"].as_i64().unwrap_or(0) as f64 / 1e6;
+        let dist = (x_mm - at[0]).hypot(y_mm - at[1]);
+        if dist <= radius && best.is_none_or(|(_, d)| dist < d) {
+            best = Some((m, dist));
+        }
+    }
+    best.map(|(m, _)| m)
+}
+
+/// Assign deterministic UUIDv5-format `id` strings to cached DRC/ERC markers that lack one,
+/// so `GetMarkers` populates field 9 (`Marker.id`) and `ClickMarker{marker: id}` round-trips.
+fn stamp_marker_ids(markers: &mut [Value]) {
+    use std::hash::{Hash as _, Hasher as _};
+    for (idx, m) in markers.iter_mut().enumerate() {
+        // Report-only exclusions for removed/re-keyed sheets carry no marker ID in KiCad
+        // (`api_handler_sch.cpp:3961–3983`) and must remain non-clickable in `GetMarkers`.
+        if m["unresolved_sheet_path"].as_str().is_some_and(|s| !s.is_empty()) {
+            continue;
+        }
+        if m["id"].as_str().is_some_and(|s| !s.is_empty()) {
+            continue;
+        }
+        let mut h1 = std::collections::hash_map::DefaultHasher::new();
+        idx.hash(&mut h1);
+        m["type"].as_str().unwrap_or_default().hash(&mut h1);
+        m["severity"].as_str().unwrap_or_default().hash(&mut h1);
+        m["group"].as_str().unwrap_or_default().hash(&mut h1);
+        m["x_nm"].as_i64().unwrap_or(0).hash(&mut h1);
+        m["y_nm"].as_i64().unwrap_or(0).hash(&mut h1);
+        let hi = h1.finish();
+
+        let mut h2 = std::collections::hash_map::DefaultHasher::new();
+        0x9e37_79b9_7f4a_7c15u64.hash(&mut h2);
+        idx.hash(&mut h2);
+        m["sheet_path"].as_str().unwrap_or_default().hash(&mut h2);
+        m["message"].as_str().unwrap_or_default().hash(&mut h2);
+        m["layer"].as_str().unwrap_or_default().hash(&mut h2);
+        let lo = h2.finish();
+
+        let mut bytes = [0u8; 16];
+        bytes[..8].copy_from_slice(&hi.to_be_bytes());
+        bytes[8..].copy_from_slice(&lo.to_be_bytes());
+        bytes[6] = (bytes[6] & 0x0f) | 0x50; // version 5
+        bytes[8] = (bytes[8] & 0x3f) | 0x80; // RFC 4122 variant
+        let uuid = format!(
+            "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+            bytes[0], bytes[1], bytes[2], bytes[3],
+            bytes[4], bytes[5], bytes[6], bytes[7],
+            bytes[8], bytes[9], bytes[10], bytes[11],
+            bytes[12], bytes[13], bytes[14], bytes[15],
+        );
+        m["id"] = Value::String(uuid);
+    }
+}
+
+/// Find a host review marker by `(set, id)` across all sets.
+fn find_host_marker<'a>(
+    sets: &'a std::collections::BTreeMap<String, Vec<HostMarkerEntry>>,
+    set: &str,
+    id: &str,
+) -> Option<&'a HostMarkerEntry> {
+    sets.get(set)?.iter().find(|m| m.id == id)
+}
+
+/// Find a DRC/ERC marker by `id` (case-insensitive), preferring the currently displayed schematic
+/// sheet instance first on shared screens (matching KiCad `api_handler_sch.cpp:3617–3637`).
+fn find_drc_marker<'a>(
+    markers: &'a [Value],
+    mode: EditorMode,
+    active_kicad_path: &str,
+    root_uuid: &str,
+    id: &str,
+) -> Option<&'a Value> {
+    if id.is_empty() {
+        return None;
+    }
+    let matches_id = |m: &&Value| m["id"].as_str().is_some_and(|u| u.eq_ignore_ascii_case(id));
+    if mode == EditorMode::Schematic {
+        if let Some(m) = markers.iter().find(|m| {
+            matches_id(m)
+                && host_sheet_matches(
+                    m["sheet_path"].as_str().unwrap_or_default(),
+                    active_kicad_path,
+                    root_uuid,
+                )
+        }) {
+            return Some(m);
+        }
+    }
+    markers.iter().find(matches_id)
+}
+
+/// Outcome of resolving a schematic ERC marker's `sheet_path` against the current hierarchy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ErcClickTarget {
+    /// `(file, instance_path)` to switch to, or `None` if the active instance already displays the screen.
+    switch_to: Option<(PathBuf, String)>,
+    /// The chosen KIID `sheet_path` to emit in `ET_MARKER_CLICKED`.
+    chosen_sheet_path: String,
+    /// Sheet identity hints (KIID path, instance path, human name/path) for matching `erc_drc.violations`.
+    sheet_hints: Vec<String>,
+}
+
+fn resolve_erc_click_sheet(
+    tree: &super::schematic_hierarchy::HierarchyTree,
+    active_instance_path: &str,
+    marker_sheet_path: &str,
+) -> Option<ErcClickTarget> {
+    let active_node = tree
+        .find_by_path(active_instance_path)
+        .or_else(|| tree.nodes.first());
+    let active_kicad = active_node
+        .map(|n| tree.kicad_instance_path(n))
+        .unwrap_or_else(|| format!("/{}", tree.root_uuid));
+    let node_hints = |n: &super::schematic_hierarchy::SheetNode| -> Vec<String> {
+        let mut hints = vec![tree.kicad_instance_path(n), n.instance_path.clone()];
+        let np = tree.name_path(&n.instance_path);
+        if !np.is_empty() {
+            hints.push(np);
+        }
+        if !n.name.is_empty() {
+            hints.push(n.name.clone());
+            hints.push(format!("/{}/", n.name));
+        }
+        hints
+    };
+    if marker_sheet_path.is_empty() {
+        return Some(ErcClickTarget {
+            switch_to: None,
+            chosen_sheet_path: active_kicad,
+            sheet_hints: active_node.map(node_hints).unwrap_or_default(),
+        });
+    }
+    let target = tree.nodes.iter().find(|n| {
+        host_sheet_matches(marker_sheet_path, &tree.kicad_instance_path(n), &tree.root_uuid)
+    })?;
+    if let Some(active) = active_node {
+        // Shared-screen parity (`api_handler_sch.cpp:3617–3645`): if the active sheet displays the
+        // same `.kicad_sch` file as the marker's sheet, stay on the active instance without
+        // switching away, and emit the active instance's KIID path in `ET_MARKER_CLICKED`.
+        if is_file(&active.file, &target.file) {
+            return Some(ErcClickTarget {
+                switch_to: None,
+                chosen_sheet_path: active_kicad,
+                sheet_hints: node_hints(active),
+            });
+        }
+    }
+    Some(ErcClickTarget {
+        switch_to: Some((target.file.clone(), target.instance_path.clone())),
+        chosen_sheet_path: tree.kicad_instance_path(target),
+        sheet_hints: node_hints(target),
+    })
+}
+
+fn select_panel_violation(
+    violations: &[ui::ViolationEntry],
+    message: &str,
+    x_mm: f64,
+    y_mm: f64,
+    chosen_sheet_hints: &[String],
+    is_active_sheet: bool,
+) -> Option<u64> {
+    let matches_pos = |v: &&ui::ViolationEntry| {
+        if (v.x_mm - x_mm).abs() >= 1e-4 || (v.y_mm - y_mm).abs() >= 1e-4 {
+            return false;
+        }
+        if v.message == message {
+            return true;
+        }
+        if let Some(sheet) = v.sheet.as_deref()
+            && v.message
+                .strip_prefix(sheet)
+                .and_then(|rest| rest.strip_prefix(' '))
+                == Some(message)
+        {
+            return true;
+        }
+        chosen_sheet_hints.iter().any(|h| {
+            !h.is_empty()
+                && v.message
+                    .strip_prefix(h.as_str())
+                    .and_then(|rest| rest.strip_prefix(' '))
+                    == Some(message)
+        })
+    };
+    let matches_hint = |s: &str| {
+        let s_trim = s.trim_matches('/');
+        chosen_sheet_hints.iter().any(|h| {
+            let h_trim = h.trim_matches('/');
+            !h_trim.is_empty() && s_trim.eq_ignore_ascii_case(h_trim)
+        })
+    };
+    if let Some(v) = violations
+        .iter()
+        .find(|v| matches_pos(v) && v.sheet.as_deref().is_some_and(matches_hint))
+    {
+        return Some(v.id);
+    }
+    if is_active_sheet
+        && let Some(v) = violations.iter().find(|v| matches_pos(v) && v.sheet.is_none())
+    {
+        return Some(v.id);
+    }
+    violations.iter().find(matches_pos).map(|v| v.id)
+}
 
 pub struct KicadBloodPane {
     options: Options,
@@ -1003,7 +2294,9 @@ pub struct KicadBloodPane {
     /// A file that a view of another kind asked for: who, whether beside it, and the pane that has it.
     asked: Option<(EntityId, PathBuf, bool, Option<EntityId>)>,
     /// The state of the open files that the other panes know of.
-    told: Vec<(PathBuf, (u64, u64))>,
+    told: Vec<(PathBuf, crate::engine::Mark)>,
+    /// Files being written by a save.
+    saving: Option<saving::Run>,
     seen_tree: u64,
     hover: Option<u64>,
     /// Where the pointer went since the last picture, to be looked up once for the next.
@@ -1026,6 +2319,14 @@ pub struct KicadBloodPane {
     project: Entity<ProjectManager>,
     /// Give the keyboard back to the view on screen once no overlay has it.
     refocus: bool,
+    /// A host brings an editor up here and keeps the keyboard.
+    keep_focus: bool,
+    /// Optional exit callback installed by the standalone app (`main.rs`) for `Close(FK_UNKNOWN)`.
+    /// Left `None` in embedded panes so whole-app `Close` never quits the host application.
+    on_exit: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
+    /// True only when `enable_standalone_exit` was called by standalone `main.rs`, allowing
+    /// `Close(FK_UNKNOWN)` to hold the agents' turn until process exit.
+    standalone_exit: bool,
     /// UTF-16 length of the active IME preedit/composition string (0 when not composing).
     ime_marked_utf16: usize,
     watching_plan: bool,
@@ -1043,13 +2344,43 @@ pub struct KicadBloodPane {
     stack_kept: String,
     /// For Repeat Last Item: what was last drawn on a sheet.
     last_made: Option<Edit>,
+    /// Buffer for Copy / Apply Pad Settings (`pcbnew.PadTool.{Copy,Apply}PadSettings`).
+    pad_settings: Option<crate::engine::PadSettings>,
     viewer: Option<Entity<viewer3d::Viewer3dView>>,
     prompt: Option<Prompt>,
+    /// While sizes are asked for with `Q`: what they were, for Esc.
+    sizes_before: Option<custom_sizes::Sizes>,
     found: find::Found,
+    navigator: net_tree::Navigator,
     ipc: IpcBridge,
+    /// The hosts on the socket are told by this, also of a pane beside the main one.
+    events: crate::nng::events::Teller,
+    /// What the hosts know to be chosen on the board and on the sheet.
+    chosen: HashMap<EditorMode, Vec<u64>>,
+    /// The open files that someone else has changed.
+    outside: HashMap<PathBuf, watch::Outside>,
     transactions: HashMap<u64, Transaction>,
     /// Zones are being poured on another thread.
     filling: bool,
+    /// The same as the hosts see it.
+    fill_job: Option<Job>,
+    /// DRC or ERC is running on another thread.
+    checking: bool,
+    /// Last DRC/ERC markers stored on `self.group.main`, keyed by board handle or canonical schematic root.
+    last_markers: HashMap<MarkerKey, Vec<Value>>,
+    /// Document path that produced the currently displayed `self.ui.erc_drc` report.
+    erc_drc_checked_doc: Option<PathBuf>,
+    /// Per-row exclusion identity keyed by `ViolationEntry::id` for `self.ui.erc_drc.violations`.
+    erc_drc_targets: HashMap<u64, ExclusionTarget>,
+    /// Monotonic generation bumped on `self.group.main` whenever `last_markers` is inserted or removed.
+    markers_gen: u64,
+    /// Schematic ERC canvas/hit-test visibility flags (`eeschema.EditorControl.showERC*`).
+    erc_vis: ErcVisibility,
+    /// Schematic automatic annotation toggle (`eeschema.EditorControl.annotateAutomatically`, default `true`).
+    auto_annotate: bool,
+    /// Host review markers (`SetHostMarkers`) stored on `self.group.main`, keyed by canonical board/root path
+    /// and then by independent named set (`BTreeMap` for deterministic `GetMarkers` ordering).
+    host_markers: HashMap<HostMarkerKey, std::collections::BTreeMap<String, Vec<HostMarkerEntry>>>,
     /// A timer is waiting to clear marks and expired regions.
     expiring: bool,
     /// The canvas is behind the document.
@@ -1061,11 +2392,15 @@ pub struct KicadBloodPane {
     /// The board changed since the 3D page last drew it.
     stale_3d: bool,
     studio_generation: u64,
+    /// Board path whose 3D viewer has been opened on this pane, even if hidden before first load finishes.
+    viewer_3d_opened: Option<PathBuf>,
     message: Option<String>,
     loading: Option<PathBuf>,
     /// Counts what was asked to be read: one file can be asked for twice.
     load_seq: u64,
     panning: Option<Point<Pixels>>,
+    /// True while a left mouse press started on this pane's canvas (guards `on_mouse_up_out`).
+    canvas_down: bool,
     painted: bool,
     /// When the document now on its way to the screen was asked for, and its read time in ms.
     /// When a document still to be shown was asked for, its read time, and whether that was launch.
@@ -1076,10 +2411,17 @@ pub struct KicadBloodPane {
     pane_width: Rc<Cell<f32>>,
     compact_tree: bool,
     compact_inspector: bool,
+    chrome: crate::nng::chrome::Chrome,
+    /// The side panels that the person opened.
+    own_sides: side_panels::Sides,
     /// Multi-sheet schematic hierarchy navigation state.
     hierarchy: HierarchyNavState,
+    /// Sheets that agents changed and nobody has open, and where the change bell stood then.
+    apart: (Option<u64>, Vec<PathBuf>),
     /// Searchable Place Symbol / Place Power library browser modal.
     symbol_browser: SymbolBrowserState,
+    /// Docked Design Blocks browser panel (schematic & board).
+    design_blocks: DesignBlockPanelState,
     footprints: chosen_footprint::Footprints,
     pictured: chosen_footprint::Pictured,
     /// Schematic Annotate dialog state.
@@ -1092,26 +2434,50 @@ pub struct KicadBloodPane {
     printing: Option<print::Printing>,
     /// The window for a copy for an older KiCad.
     older: Option<Entity<OlderVersion>>,
+    /// The window for the files of another program.
+    importing: Option<Entity<ImportProject>>,
     print_choice: print::Choice,
     /// The pages of the last preview, which its viewer may still read.
     print_preview: Option<tempfile::TempDir>,
     statistics: Option<statistics::Counted>,
+    resolution: Option<resolution::Report>,
+    /// How many resolution reports were asked for.
+    questions: u64,
     count_options: crate::engine::statistics::Options,
     /// The open schematic file and its sheets when the tree was last compared with them.
     seen_sheets: Option<(PathBuf, u64)>,
-    /// Update PCB from Schematic (F8) & back-annotation dialog state.
+    /// Update PCB from Schematic (F8) & Import Netlist dialog state.
     update_pcb_dialog: UpdatePcbDialogState,
+    /// Saved F8 Update PCB options so toggling options in Import Netlist never carries over to F8.
+    update_pcb_f8_options: crate::engine::UpdateOptions,
     /// The sheets its list was made from.
     update_from: u64,
     back_annotation: Option<back_annotate::BackAnnotation>,
     /// SPICE simulation runner & waveform viewer modal state.
     spice_sim: SpiceSimState,
+    /// Schematic root path whose SPICE simulator was hidden via `HideFrame(FK_SIMULATOR)`.
+    spice_sim_hidden: Option<PathBuf>,
     spice_run_seq: u64,
+    /// Sequence number of a run explicitly halted by Stop so its partial log still reaches the console.
+    spice_stopped_seq: Option<u64>,
+    spice_cancel: SpiceRunGuard,
     page_settings: Option<page_settings::Page>,
     /// The next click puts this origin.
-    placing: Option<origins::Origin>,
+    placing: Option<origins::Waits>,
+    microwave_polygon: Option<(String, microwave::PolygonShapeFile)>,
     bulk: Option<bulk::Form>,
     board_setup: BoardSetup,
+    /// `eeschema.EditorControl.markSimExclusions` (default `true`, `eeschema_settings.cpp:222`).
+    mark_sim_exclusions: bool,
+    /// `eeschema.EditorControl.showOperatingPointVoltages` (default `true`, `eeschema_settings.cpp:225`).
+    show_op_voltages: bool,
+    /// `eeschema.EditorControl.showOperatingPointCurrents` (default `true`, `eeschema_settings.cpp:228`).
+    show_op_currents: bool,
+    /// `(root_path, sheet_revision)` of the last completed Operating Point simulation run,
+    /// so stale OP badges from another schematic, analysis, or pre-edit revision are never shown.
+    op_result_meta: Option<(PathBuf, Option<u64>)>,
+    fp_auto_zoom: bool,
+    sync_pins_mode: bool,
 }
 
 enum Loaded {
@@ -1171,12 +2537,13 @@ const BACK: &str = "B.Cu";
 /// An edit's name on the wire.
 fn op_name(edit: &Edit) -> &'static str {
     match edit {
-        Edit::Move { .. } => "move",
+        Edit::Move { .. } | Edit::MovePad { .. } => "move",
         Edit::Drag { .. } => "drag",
         Edit::DragTurned { .. } => "drag_turned",
         Edit::DragTrack { .. } => "drag_track",
         Edit::Rotate { .. } => "rotate",
         Edit::Flip { .. } => "flip",
+        Edit::Mirrored { .. } | Edit::MirroredAbout { .. } => "mirror",
         Edit::Delete { .. } => "delete",
         Edit::Duplicate { .. } => "duplicate",
         Edit::Paste { .. } => "paste",
@@ -1193,10 +2560,12 @@ fn op_name(edit: &Edit) -> &'static str {
         Edit::Unfold { .. } => "unfold_bus",
         Edit::ChangeText { .. } => "change_text",
         Edit::SwapPlaces { .. } => "swap",
+        Edit::AlignToGrid { .. } => "align_to_grid",
         Edit::SwapPins { .. } => "swap_pins",
         Edit::PutOn { .. } => "pin_helper",
         Edit::SwapLabels { .. } => "swap_labels",
         Edit::Sheet { .. } => "sheet",
+        Edit::SheetFromDesignBlock { .. } => "sheet_from_design_block",
         Edit::SheetPin { .. } => "sheet_pin",
         Edit::SheetPins { .. } => "sheet_pins",
         Edit::DropPins { .. } => "drop_sheet_pins",
@@ -1219,6 +2588,8 @@ fn op_name(edit: &Edit) -> &'static str {
         Edit::Autoplace { .. } => "autoplace_fields",
         Edit::CutCorners { .. } => "cut_corners",
         Edit::PutTogether { .. } => "put_together",
+        Edit::Recut { .. } => "recut",
+        Edit::OptimizeTracks { .. } => "optimize_tracks",
         Edit::Convert { .. } => "convert",
         Edit::Mend { .. } => "mend",
         Edit::Outset { .. } => "outset",
@@ -1251,7 +2622,12 @@ fn check_kind(mode: EditorMode) -> Option<ui::ViolationKind> {
     }
 }
 fn editor_for(path: &Path) -> Result<EditorMode, String> {
-    match path.extension().and_then(|e| e.to_str()) {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
         Some("kicad_pcb") => Ok(EditorMode::Pcb),
         Some("kicad_sch") => Ok(EditorMode::Schematic),
         Some("kicad_sym") => Ok(EditorMode::Symbol),
@@ -1280,6 +2656,7 @@ impl KicadBloodPane {
         let project = cx.new(ProjectManager::new);
         cx.subscribe(&project, |this, _, open: &project::Open, cx| this.open(open.0.clone(), None, cx)).detach();
         cx.subscribe(&project, |this, _, _: &project::Typing, cx| this.enter(EditorMode::Project, cx)).detach();
+        cx.subscribe(&project, |this, _, _: &project::ImportForeign, cx| this.open_import_project(cx)).detach();
         cx.subscribe(&project, |this, _, _: &project::ExportOlder, cx| {
             let opened = this.open_older(cx);
             this.say(opened);
@@ -1323,6 +2700,7 @@ impl KicadBloodPane {
             asked: None,
             told: vec![],
             seen_tree: 0,
+            saving: None,
             hover: None,
             hover_at: None,
             probed: Default::default(),
@@ -1337,6 +2715,9 @@ impl KicadBloodPane {
             parked_libraries: vec![],
             project,
             refocus: false,
+            keep_focus: false,
+            on_exit: None,
+            standalone_exit: false,
             ime_marked_utf16: 0,
             watching_plan: false,
             plan_hand: None,
@@ -1347,22 +2728,39 @@ impl KicadBloodPane {
             editing: super::editing::Editing::kept(),
             stack_kept: String::new(),
             last_made: None,
+            pad_settings: None,
             viewer: None,
             prompt: None,
+            sizes_before: None,
             found: Default::default(),
+            navigator: Default::default(),
+            events: crate::nng::events::Teller::new(ipc.events()),
+            chosen: HashMap::new(),
+            outside: HashMap::new(),
             ipc,
             transactions: HashMap::new(),
             filling: false,
+            fill_job: None,
+            checking: false,
+            last_markers: HashMap::new(),
+            erc_drc_checked_doc: None,
+            erc_drc_targets: HashMap::new(),
+            markers_gen: 0,
+            erc_vis: ErcVisibility::default(),
+            auto_annotate: true,
+            host_markers: HashMap::new(),
             expiring: false,
             behind: false,
             reviewed: None,
             reading: false,
             stale_3d: false,
             studio_generation: 0,
+            viewer_3d_opened: None,
             message,
             loading: None,
             load_seq: 0,
             panning: None,
+            canvas_down: false,
             painted: false,
             opening: None,
             launching: false,
@@ -1370,8 +2768,12 @@ impl KicadBloodPane {
             pane_width: Default::default(),
             compact_tree: false,
             compact_inspector: false,
+            chrome: crate::nng::chrome::Chrome::default(),
+            own_sides: Default::default(),
             hierarchy: HierarchyNavState::default(),
+            apart: (None, vec![]),
             symbol_browser: SymbolBrowserState::default(),
+            design_blocks: DesignBlockPanelState::default(),
             footprints: Default::default(),
             pictured: Default::default(),
             annotate_dialog: AnnotateDialogState::default(),
@@ -1379,27 +2781,43 @@ impl KicadBloodPane {
             assign: None,
             printing: None,
             older: None,
+            importing: None,
             print_choice: Default::default(),
             print_preview: None,
             statistics: None,
+            resolution: None,
+            questions: 0,
             count_options: Default::default(),
             variables: None,
             sync_pins: None,
             seen_sheets: None,
             update_pcb_dialog: UpdatePcbDialogState::default(),
+            update_pcb_f8_options: crate::engine::UpdateOptions { replace: true, ..Default::default() },
             update_from: 0,
             back_annotation: None,
             page_settings: None,
             placing: None,
+            microwave_polygon: None,
             bulk: None,
             board_setup: BoardSetup::default(),
+            mark_sim_exclusions: true,
+            show_op_voltages: true,
+            show_op_currents: true,
+            op_result_meta: None,
+            fp_auto_zoom: true,
+            sync_pins_mode: true,
             spice_sim: SpiceSimState::default(),
+            spice_sim_hidden: None,
             spice_run_seq: 0,
+            spice_stopped_seq: None,
+            spice_cancel: SpiceRunGuard::default(),
             options,
         };
         pane.ui.status_bar.timings.t_window_ms = Some(pane.elapsed());
         pane.ui.status_bar.timings.t_ipc_ready_ms = Some(pane.elapsed());
+        *pane.group.keys.borrow_mut() = Some(pane.events.key_forwarder());
         pane.report("window", pane.elapsed());
+        pane.watch_files(cx);
         if let Some((asked, path)) = early.as_ref().and_then(|e| Some((e.path.clone(), super::split::guest_file(&e.path)?))) {
             // Beside the page with all the files of the project.
             pane.ui.apply_local(&UiAction::SwitchMode(EditorMode::Project));
@@ -1416,6 +2834,17 @@ impl KicadBloodPane {
     pub fn client(&self) -> IpcClient {
         self.ipc.in_process_client()
     }
+    /// Installs an explicit exit handler for `kiapi.backplane.embed.Close(FK_UNKNOWN)`.
+    /// Embedders that handle their own project close should use this (never leaks `TURNS`).
+    pub fn set_exit_handler(&mut self, handler: impl Fn(&mut Window, &mut App) + 'static) {
+        self.on_exit = Some(Rc::new(handler));
+        self.standalone_exit = false;
+    }
+    /// Enables standalone process exit on `kiapi.backplane.embed.Close(FK_UNKNOWN)` (called only by `main.rs`).
+    pub fn enable_standalone_exit(&mut self) {
+        self.on_exit = Some(Rc::new(|_, cx| cx.quit()));
+        self.standalone_exit = true;
+    }
     pub fn focus_handle(&self) -> FocusHandle {
         self.focus.clone()
     }
@@ -1425,7 +2854,7 @@ impl KicadBloodPane {
         for pane in self.other_panes() {
             all.extend(pane.update(cx, |p, cx| p.unsaved_here(cx)));
         }
-        all.extend(self.group.guests().iter().filter(|g| g.unsaved(cx)).map(|g| g.path(cx)));
+        all.extend(self.group.all_guests().iter().filter(|g| g.unsaved(cx)).map(|g| g.path(cx)));
         let mut seen = HashSet::new();
         all.retain(|p| seen.insert(p.canonicalize().unwrap_or_else(|_| p.clone())));
         all
@@ -1435,33 +2864,30 @@ impl KicadBloodPane {
         for pane in self.other_panes() {
             pane.update(cx, |p, cx| p.save_here(cx))?;
         }
-        self.group.guests().iter().try_for_each(|g| if g.unsaved(cx) { g.save(cx) } else { Ok(()) })
+        self.group.all_guests().iter().try_for_each(|g| if g.unsaved(cx) { g.save(cx) } else { Ok(()) })
     }
     fn unsaved_sheets(&mut self) -> Vec<PathBuf> {
+        let saved = self.settle_saves();
+        self.say(saved);
         self
             .sheets
             .values_mut()
             .chain(self.parked_schematics.values_mut())
             .filter_map(|s| {
                 // It may have been saved in another pane.
-                let _ = s.doc.turn();
-                s.doc.dirty().then(|| s.doc.path().to_owned())
+                s.doc.unsaved_now().then(|| s.doc.path().to_owned())
             })
             .collect()
     }
     fn unsaved_here(&mut self, cx: &App) -> Vec<PathBuf> {
         let libraries: Vec<_> = self.open_libraries().map(|l| l.read(cx)).filter(|l| l.dirty()).map(|l| l.doc.path.clone()).collect();
-        self.unsaved_sheets().into_iter().chain(libraries).collect()
+        self.unsaved_sheets().into_iter().chain(self.unsaved_apart()).chain(libraries).collect()
     }
     fn save_here(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        self.settle_saves()?;
         self.make_sheets()?;
-        self.sheets
-            .values_mut()
-            .chain(self.parked_schematics.values_mut())
-            .try_for_each(|s| {
-                let _ = s.doc.turn();
-                if s.doc.dirty() { s.doc.save() } else { Ok(()) }
-            })?;
+        Document::save_each(self.sheets.values_mut().chain(self.parked_schematics.values_mut()).map(|s| &mut s.doc))?;
+        self.save_apart(&self.apart_everywhere())?;
         self.save_libraries(None, cx)
     }
     /// Every sheet of the schematic that is open, the one on screen first.
@@ -1475,27 +2901,10 @@ impl KicadBloodPane {
             _ => self.sheets.get_mut(&mode).is_some_and(|s| s.doc.dirty()),
         }
     }
-    fn save(&mut self) -> Result<(), String> {
-        self.sheet()?;
-        if self.mode() != EditorMode::Schematic {
-            return self.sheet()?.doc.save();
-        }
-        self.make_sheets()?;
-        // One that cannot be written does not keep the others from it.
-        let failed: Vec<String> = self
-            .open_schematics()
-            .filter_map(|s| {
-                if !s.doc.dirty() {
-                    return None;
-                }
-                let why = s.doc.save().err()?;
-                Some(format!("{}: {why}", s.doc.path().file_name().unwrap_or_default().to_string_lossy()))
-            })
-            .collect();
-        if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
-    }
     fn unsaved_in(&mut self, mode: EditorMode) -> bool {
-        self.sheets.get_mut(&mode).is_some_and(|s| s.doc.alone() && s.doc.dirty())
+        let saved = self.settle_saves();
+        self.say(saved);
+        self.sheets.get_mut(&mode).is_some_and(|s| s.doc.alone() && s.doc.unsaved_now())
     }
 
     fn elapsed(&self) -> f64 {
@@ -1529,7 +2938,7 @@ impl KicadBloodPane {
 
     /// Swap an already-open parked `.kicad_sch` into the active `EditorMode::Schematic` slot
     /// without dropping or refusing unsaved edits on the previously active sheet.
-    fn activate_parked_schematic(&mut self, path: &Path) -> bool {
+    fn activate_parked_schematic(&mut self, path: &Path, instance: Option<&str>) -> bool {
         if self
             .sheets
             .get(&EditorMode::Schematic)
@@ -1539,7 +2948,7 @@ impl KicadBloodPane {
             if self.sheets.get_mut(&EditorMode::Schematic).is_some_and(|s| s.doc.written_elsewhere() && !s.doc.dirty()) {
                 return false;
             }
-            self.hierarchy.sync_open_file(path);
+            self.follow_schematic(path, instance);
             return true;
         }
         let key = self
@@ -1562,10 +2971,32 @@ impl KicadBloodPane {
                 let prev_path = prev.doc.path().to_path_buf();
                 self.parked_schematics.insert(prev_path, prev);
             }
-            self.hierarchy.sync_open_file(path);
+            self.follow_schematic(path, instance);
             return true;
         }
         false
+    }
+    /// The tree of the schematic `path`, which is on screen now, with what is unsaved. What works on
+    /// the whole project takes its files from there.
+    fn follow_schematic(&mut self, path: &Path, instance: Option<&str>) {
+        match self.hierarchy.follow(path, instance) {
+            Followed::Here => {}
+            Followed::Back => {
+                let read = self.reread_tree();
+                self.say(read);
+            }
+            Followed::Nowhere => {
+                // A sheet opened by itself still belongs to its schematic.
+                let root = std::fs::read_to_string(path).map_err(|e| e.to_string()).and_then(|t| crate::engine::root_sheet(path, &t));
+                match root.and_then(|r| HierarchyTree::from_root(&r)) {
+                    Ok(tree) if !tree.find_by_file(path).is_empty() => {
+                        self.hierarchy.show_tree(tree);
+                        self.hierarchy.sync_open_file(path);
+                    }
+                    _ => _ = self.hierarchy.load_root(path),
+                }
+            }
+        }
     }
 
     /// Synchronously activate (or load and park the previous) `.kicad_sch` sheet for cross-probing.
@@ -1574,7 +3005,7 @@ impl KicadBloodPane {
         path: &Path,
         instance_path: Option<&str>,
     ) -> Result<(), String> {
-        if !self.activate_parked_schematic(path) {
+        if !self.activate_parked_schematic(path, instance_path) {
             let loaded = Sheet::load(path, self.canvas_frame.get())?;
             if let Some(prev) = self.sheets.insert(EditorMode::Schematic, Sheet::new(loaded)) {
                 let prev_path = prev.doc.path().to_path_buf();
@@ -1582,11 +3013,10 @@ impl KicadBloodPane {
                     self.parked_schematics.insert(prev_path, prev);
                 }
             }
+            self.follow_schematic(path, instance_path);
         }
         if let Some(inst) = instance_path {
             let _ = self.hierarchy.enter_sheet(inst);
-        } else {
-            self.hierarchy.sync_open_file(path);
         }
         self.follow_tab();
         Ok(())
@@ -1594,7 +3024,7 @@ impl KicadBloodPane {
 
     /// Opens off the UI thread. A project opens its schematic and its board.
     pub fn open(&mut self, path: PathBuf, reply: Option<IpcEnvelope>, cx: &mut Context<Self>) {
-        if path.extension().is_some_and(|e| e == "kicad_sch") && self.activate_parked_schematic(&path) {
+        if path.extension().is_some_and(|e| e == "kicad_sch") && self.activate_parked_schematic(&path, None) {
             self.message = None;
             self.enter(EditorMode::Schematic, cx);
             if let Some(reply) = reply {
@@ -1652,17 +3082,25 @@ impl KicadBloodPane {
         self.loading = Some(path.clone());
         self.load_seq += 1;
         let seq = self.load_seq;
-        let project = path.with_extension("kicad_pro");
-        if project.is_file() && self.project.read(cx).project().is_none_or(|p| p.file != project) {
-            self.project.update(cx, |p, cx| p.load(project, cx));
-        }
+        let title = format!("Loading {}", path.file_name().unwrap_or(path.as_os_str()).to_string_lossy());
+        let job = self.events.job(None, &title, true);
         let task = cx.background_executor().spawn(async move {
             thread.join().unwrap_or_else(|_| (vec![Err("Reading the file failed unexpectedly".into())], 0.))
         });
         cx.spawn(async move |this, cx| {
             let (loaded, read_ms) = task.await;
             let _ = this.update(cx, |this, cx| {
+                let withdraw_loaded = |items: Vec<Result<(EditorMode, Loaded), String>>, cx: &mut Context<Self>| {
+                    for one in items {
+                        if let Ok((_, Loaded::Sheet(mut sheet))) = one {
+                            sheet.0.withdraw();
+                            cx.background_executor().spawn(async move { drop(sheet.0) }).detach();
+                        }
+                    }
+                };
                 if this.loading.as_ref() != Some(&path) || this.load_seq != seq {
+                    withdraw_loaded(loaded, cx);
+                    drop(job);
                     // A later open took over.
                     if let Some(reply) = reply {
                         reply.reply_err("Another file was opened meanwhile");
@@ -1670,22 +3108,58 @@ impl KicadBloodPane {
                     return;
                 }
                 this.loading = None;
+                if !job.keep() {
+                    withdraw_loaded(loaded, cx);
+                    drop(job);
+                    let msg = "Loading was cancelled";
+                    match reply {
+                        Some(reply) => reply.reply_err(msg),
+                        None => this.message = Some(msg.into()),
+                    }
+                    return cx.notify();
+                }
                 let mut errors = Vec::new();
                 let mut last = None;
                 for one in loaded {
                     match one {
                         Ok((mode, Loaded::Library(doc))) => {
-                            if this.open_libraries().map(|l| l.read(cx)).any(|l| l.dirty() && is_file(&l.doc.path, &doc.path)) {
+                            if this.open_libraries().map(|l| l.read(cx)).any(|l| (l.dirty() || l.busy()) && is_file(&l.doc.path, &doc.path)) {
                                 errors.push(format!("{} was changed here meanwhile, so it was not read again", doc.path.display()));
                                 continue;
                             }
+                            // Open already: it keeps its part, unit and view.
+                            let open = this.open_libraries().find(|l| is_file(&l.read(cx).doc.path, &doc.path)).cloned();
+                            if let Some(open) = open {
+                                open.update(cx, |l, cx| l.take(doc, cx));
+                                this.put_library(mode, open);
+                                last = Some(mode);
+                                continue;
+                            }
                             let editor = cx.new(|cx| LibraryEditor::new(doc, cx));
-                            let theme = this.theme;
-                            editor.update(cx, |l, cx| l.set_theme(theme, cx));
-                            cx.subscribe(&editor, |this, _, event: &LibraryEvent, cx| {
+                            let (theme, chrome, forwarder, fp_auto_zoom, sync_pins_mode) = (
+                                this.theme,
+                                this.chrome,
+                                this.events.key_forwarder(),
+                                this.fp_auto_zoom,
+                                this.sync_pins_mode,
+                            );
+                            editor.update(cx, |l, cx| {
+                                l.set_theme(theme, cx);
+                                l.set_chrome(chrome, cx);
+                                l.set_key_forwarder(forwarder);
+                                l.set_fp_auto_zoom(fp_auto_zoom);
+                                l.set_synced_pins_mode(sync_pins_mode);
+                            });
+                            cx.subscribe(&editor, |this, emitter, event: &LibraryEvent, cx| {
                                 match event {
                                     LibraryEvent::Created(path) => this.open(path.clone(), None, cx),
                                     LibraryEvent::Saved(path) => this.library_saved(path.clone(), cx),
+                                    LibraryEvent::Renamed { from, to } => {
+                                        this.library_renamed(from.clone(), to.clone(), cx);
+                                    }
+                                    LibraryEvent::Deleted(path) => {
+                                        this.library_deleted(emitter, path.clone(), cx);
+                                    }
                                     LibraryEvent::Changed => {}
                                 }
                                 this.title(cx);
@@ -1697,7 +3171,51 @@ impl KicadBloodPane {
                         }
                         Ok((mode, Loaded::Sheet(loaded))) => {
                             let new_path = loaded.0.path().to_path_buf();
+                            // Another pane went over to a newer file while this one was being drawn.
+                            let loaded = if loaded.0.superseded() {
+                                match Document::join(&new_path).and_then(|doc| Sheet::read(doc, None)) {
+                                    Ok(read) => Box::new(read),
+                                    Err(e) => {
+                                        errors.push(e);
+                                        continue;
+                                    }
+                                }
+                            } else {
+                                loaded
+                            };
                             if mode == EditorMode::Schematic {
+                                let has_open_sheet_in_tree = |pane: &Self| {
+                                    let open_tabs = pane.tabs.schematic_tabs();
+                                    let open: Vec<(&Path, Option<&str>)> = if !open_tabs.is_empty() {
+                                        open_tabs
+                                    } else {
+                                        pane.sheets
+                                            .get(&EditorMode::Schematic)
+                                            .into_iter()
+                                            .map(|s| {
+                                                let inst = (!pane.hierarchy.active_path.is_empty())
+                                                    .then_some(pane.hierarchy.active_path.as_str());
+                                                (s.doc.path(), inst)
+                                            })
+                                            .chain(pane.parked_schematics.values().map(|s| (s.doc.path(), None)))
+                                            .collect()
+                                    };
+                                    if open.iter().any(|(p, inst)| {
+                                        is_file(p, &new_path) && matches!(*inst, None | Some("/"))
+                                    }) {
+                                        return true;
+                                    }
+                                    pane.hierarchy.trees().any(|t| {
+                                        (is_file(&t.root_file, &new_path) || !t.find_by_file(&new_path).is_empty())
+                                            && open.iter().any(|(p, inst)| schematic_tab_in_tree(t, p, *inst))
+                                    })
+                                };
+                                let reopened_fresh = !has_open_sheet_in_tree(this)
+                                    && !this.other_panes().iter().any(|p| has_open_sheet_in_tree(p.read(cx)));
+                                if reopened_fresh {
+                                    this.forget_markers_for(EditorMode::Schematic, &new_path, None, cx);
+                                    this.forget_host_markers_for(EditorMode::Schematic, &new_path, cx);
+                                }
                                 // Park any other open schematic sheet instead of refusing dirty edits.
                                 if let Some(old) = this.sheets.remove(&EditorMode::Schematic) {
                                     let old_path = old.doc.path().to_path_buf();
@@ -1713,9 +3231,21 @@ impl KicadBloodPane {
                                 this.sheets.insert(mode, Sheet::new(*loaded));
                             } else {
                                 // An agent may have worked on it while the new one was being read.
-                                if this.sheets.get_mut(&mode).is_some_and(|s| s.doc.alone() && s.doc.dirty()) {
+                                if this.unsaved_in(mode) {
                                     errors.push(format!("Save the open {} first: it was changed meanwhile", mode.label()));
                                     continue;
+                                }
+                                if mode == EditorMode::Pcb {
+                                    let has_open_pcb = |pane: &Self| {
+                                        pane.sheets
+                                            .get(&EditorMode::Pcb)
+                                            .is_some_and(|s| is_file(s.doc.path(), &new_path))
+                                    };
+                                    let reopened_fresh = !has_open_pcb(this)
+                                        && !this.other_panes().iter().any(|p| has_open_pcb(p.read(cx)));
+                                    if reopened_fresh {
+                                        this.forget_host_markers_for(EditorMode::Pcb, &new_path, cx);
+                                    }
                                 }
                                 if let Some(old) = this.sheets.get_mut(&mode) {
                                     old.doc.withdraw();
@@ -1727,29 +3257,12 @@ impl KicadBloodPane {
                             }
                             if mode == EditorMode::Pcb {
                                 this.viewer = None;
+                                this.viewer_3d_opened = None;
                             }
                             if mode == EditorMode::Schematic {
                                 if let Some(sch_sheet) = this.sheets.get(&EditorMode::Schematic) {
                                     let sch_path = sch_sheet.doc.path().to_path_buf();
-                                    let already_in_tree = this
-                                        .hierarchy
-                                        .tree
-                                        .as_ref()
-                                        .is_some_and(|t| !t.find_by_file(&sch_path).is_empty());
-                                    if already_in_tree {
-                                        this.hierarchy.sync_open_file(&sch_path);
-                                    } else {
-                                        // A sheet opened by itself still belongs to its schematic.
-                                        let root = std::fs::read_to_string(&sch_path).map_err(|e| e.to_string());
-                                        let root = root.and_then(|t| crate::engine::root_sheet(&sch_path, &t));
-                                        if root.is_ok_and(|r| this.hierarchy.load_root(&r).is_ok())
-                                            && this.hierarchy.tree.as_ref().is_some_and(|t| !t.find_by_file(&sch_path).is_empty())
-                                        {
-                                            this.hierarchy.sync_open_file(&sch_path);
-                                        } else {
-                                            let _ = this.hierarchy.load_root(&sch_path);
-                                        }
-                                    }
+                                    this.follow_schematic(&sch_path, None);
                                 }
                             }
                             // Findings about the document this one replaced.
@@ -1762,18 +3275,27 @@ impl KicadBloodPane {
                     }
                 }
                 if let Some(mode) = last {
+                    let project = path.with_extension("kicad_pro");
+                    if project.is_file() && this.project.read(cx).project().is_none_or(|p| p.file != project) {
+                        this.project.update(cx, |p, cx| p.load(project, cx));
+                    }
                     this.enter(mode, cx);
                     this.as_wanted(cx);
                     if this.sheets.contains_key(&mode) {
                         this.opening = Some((asked, read_ms, std::mem::take(&mut this.launching)));
                     }
                 }
-                if last.is_none() {
+                if last.is_none() && this.sheets.is_empty() && this.libraries.is_empty() {
                     this.ui.toolbar.project_title =
                         path.file_name().unwrap_or_default().to_string_lossy().into_owned();
                 }
                 if !errors.is_empty() {
                     this.message = Some(errors.join("; "));
+                }
+                // What was repaired and has to be looked at, beside what went wrong.
+                let told: Vec<String> = this.sheets.values_mut().filter_map(|s| s.doc.take_notice()).collect();
+                if !told.is_empty() {
+                    this.message = Some((!errors.is_empty()).then(|| errors.join("; ")).into_iter().chain(told).collect::<Vec<_>>().join(". "));
                 }
                 if last == Some(EditorMode::Pcb) {
                     this.announce_plan();
@@ -1803,6 +3325,8 @@ impl KicadBloodPane {
 
     fn enter(&mut self, mode: EditorMode, cx: &mut Context<Self>) {
         self.prompt = None;
+        let back = self.put_sizes_back();
+        self.say(back);
         self.drop_reread(cx);
         self.refocus = true;
         self.studio_generation += 1;
@@ -1827,6 +3351,7 @@ impl KicadBloodPane {
             self.count_unrouted();
         }
         if mode == EditorMode::Viewer3D {
+            self.viewer_3d_opened = self.sheets.get(&EditorMode::Pcb).map(|s| s.doc.path().to_path_buf());
             self.open_3d(cx);
         }
         self.sync();
@@ -1842,10 +3367,14 @@ impl KicadBloodPane {
         if self.sheets.contains_key(&mode) || self.loading.is_some() {
             return;
         }
-        let Some(open) = self.sheets.get(&other).map(|s| s.doc.path().to_owned()) else { return };
+        let open = self.sheets.get(&other).map(|s| s.doc.path().to_owned());
         // A sub-sheet has no board of its own name. Its project does.
-        let project = only_project(&open);
-        let found = [Some(open), project].into_iter().flatten().map(|p| p.with_extension(extension)).find(|p| p.is_file());
+        let project = match &open {
+            Some(open) => only_project(open),
+            // All tabs are closed. The project that is still listed is meant.
+            None => self.project.read(cx).project().map(|p| p.file.clone()),
+        };
+        let found = [open, project].into_iter().flatten().map(|p| p.with_extension(extension)).find(|p| p.is_file());
         if let Some(path) = found {
             self.open(path, None, cx);
         }
@@ -1859,7 +3388,7 @@ impl KicadBloodPane {
         match self.sheet().and_then(|s| s.doc.nets()) {
             Ok(nets) => {
                 self.ui.layers.nets =
-                    nets.into_iter().map(|(name, pad_count)| ui::NetEntry { name, pad_count, color: None, unrouted: 0 }).collect();
+                    nets.into_iter().map(|(name, pad_count)| ui::NetEntry { name, pad_count, color: None, unrouted: 0, hidden: None }).collect();
                 self.count_unrouted();
             }
             Err(e) => self.message = Some(e),
@@ -1874,6 +3403,7 @@ impl KicadBloodPane {
         for net in &mut self.ui.layers.nets {
             net.unrouted = open.get(net.name.as_str()).copied().unwrap_or_default();
         }
+        self.mark_hidden_nets();
         self.inspect_nets();
     }
 
@@ -1901,7 +3431,11 @@ impl KicadBloodPane {
         if let Some(name) = path.as_deref().and_then(Path::file_name) {
             self.ui.toolbar.project_title = name.to_string_lossy().into_owned();
         }
-        self.ui.toolbar.dirty = dirty || self.dirty(mode);
+        // What Save would write: not another schematic in a tab here.
+        let shown = &self.hierarchy;
+        let others = mode == EditorMode::Schematic
+            && (tabs::has_apart(shown, &self.apart.1) || self.parked_schematics.iter_mut().any(|(f, s)| s.doc.dirty() && tabs::on_screen(shown, f)));
+        self.ui.toolbar.dirty = dirty || others || self.sheets.get_mut(&mode).is_some_and(|s| s.doc.dirty());
     }
 
     /// The board as it stands, unsaved edits included.
@@ -1932,8 +3466,19 @@ impl KicadBloodPane {
                 if generation != this.studio_generation { return; }
                 match board {
                     Ok(board) => match &this.viewer {
-                        Some(viewer) => viewer.update(cx, |v, cx| v.sync_board_live(board, cx)),
-                        None => this.viewer = Some(cx.new(|_| viewer3d::Viewer3dView::new(board))),
+                        Some(viewer) => {
+                            viewer.update(cx, |v, cx| v.sync_board_live(board, cx));
+                        }
+                        None => {
+                            let forwarder = this.events.key_forwarder();
+                            let parent_focus = this.focus.clone();
+                            this.viewer = Some(cx.new(|_| {
+                                let mut view = viewer3d::Viewer3dView::new(board);
+                                view.set_key_forwarder(forwarder);
+                                view.set_parent_focus(parent_focus);
+                                view
+                            }));
+                        }
                     },
                     Err(e) => this.message = Some(format!("3D: {e}")),
                 }
@@ -1978,6 +3523,24 @@ impl KicadBloodPane {
 
     // Edits
 
+    /// Expand any group IDs in `ids` to their visible leaf members so selection
+    /// survives `Sheet::refresh()` (which retains only visible scene items) and
+    /// matches Blood's group-selection representation across every edit.
+    fn expand_group_selection(doc: &mut Document, ids: &[u64]) -> Vec<u64> {
+        let mut out = Vec::with_capacity(ids.len());
+        for &id in ids {
+            if doc.is_group(id).unwrap_or(false) {
+                match doc.group_leaves(&[id]) {
+                    Ok(leaves) if !leaves.is_empty() => out.extend(leaves),
+                    _ => out.push(id),
+                }
+            } else {
+                out.push(id);
+            }
+        }
+        out
+    }
+
     /// The person's edits. An agent's region under one is taken over.
     fn apply_edits(&mut self, edits: &[Edit]) -> Result<Vec<u64>, String> {
         if edits.is_empty() {
@@ -1992,15 +3555,16 @@ impl KicadBloodPane {
             match sheet.doc.apply(edit) {
                 Ok(made) => {
                     if matches!(edit, Edit::Dimension { .. } | Edit::Duplicate { .. } | Edit::Paste { .. } | Edit::Arrange { .. } | Edit::BreakTrack { .. } | Edit::BreakWires { .. } | Edit::ChangeText { .. } | Edit::PutTogether { .. } | Edit::Convert { .. } | Edit::Outset { .. } | Edit::Stack { .. } | Edit::MergeZones { .. } | Edit::CutZone { .. } | Edit::CopyZone { .. }) {
-                        sheet.tools.selection = made.iter().copied().collect();
+                        sheet.tools.selection = Self::expand_group_selection(&mut sheet.doc, &made).into_iter().collect();
                     }
                     if let Edit::PutOn { what, .. } = edit {
                         // As in KiCad crosses are left alone, the rest is there to be moved on.
-                        sheet.tools.choose(if *what == PutOn::NoConnects { &[] } else { &made });
+                        let chosen = if *what == PutOn::NoConnects { vec![] } else { Self::expand_group_selection(&mut sheet.doc, &made) };
+                        sheet.tools.choose(&chosen);
                     }
                     if matches!(edit, Edit::CutCorners { .. }) {
                         // What could not be cut stays selected too.
-                        sheet.tools.selection.extend(made.iter().copied());
+                        sheet.tools.selection.extend(Self::expand_group_selection(&mut sheet.doc, &made));
                     }
                     if mode == EditorMode::Schematic {
                         if let Some(last) = Self::to_repeat(sheet, edit, &made) {
@@ -2088,7 +3652,14 @@ impl KicadBloodPane {
         }
         Ok(())
     }
-    fn commit(&mut self, edits: Vec<Edit>) {
+    fn commit(&mut self, mut edits: Vec<Edit>) {
+        let zone_note = match self.deduplicate_person_zone_names(&mut edits) {
+            Ok(note) => note,
+            Err(e) => {
+                self.say(Err(e));
+                return;
+            }
+        };
         let result = self.apply(&edits);
         let done = result.is_ok();
         let made = result.as_deref().map(<[u64]>::to_vec).unwrap_or_default();
@@ -2103,8 +3674,32 @@ impl KicadBloodPane {
             }
         }
         if done {
+            let matched_block = self
+                .design_blocks
+                .placing_block
+                .as_ref()
+                .and_then(|(entry, held_text)| {
+                    edits
+                        .iter()
+                        .any(|e| matches!(e, Edit::Paste { text, .. } if text == held_text))
+                        .then(|| entry.clone())
+                });
+            if let Some(entry) = matched_block {
+                self.design_blocks.placing_block = None;
+                if self.design_blocks.repeated_placement {
+                    self.design_blocks.rearm_repeat = Some(entry);
+                }
+            } else if !self.sheet().is_ok_and(|s| s.tools.holding()) {
+                self.design_blocks.placing_block = None;
+            }
             if let Some(said) = self.net_kept(&edits) {
                 self.message = Some(said);
+            }
+            if let Some(note) = zone_note {
+                self.message = Some(match self.message.take() {
+                    Some(prev) if !prev.is_empty() => format!("{prev} {note}"),
+                    _ => note,
+                });
             }
             self.after_zone(&edits);
         }
@@ -2119,30 +3714,768 @@ impl KicadBloodPane {
         self.commit(edits);
         Ok(())
     }
+    fn run_group_op(&mut self, which: u8) -> Result<(), String> {
+        let mode = self.mode();
+        if !matches!(mode, EditorMode::Pcb | EditorMode::Schematic) {
+            return Err("Group commands are available on boards and schematics".into());
+        }
+        let sheet = self.sheet()?;
+        if sheet.tools.busy() {
+            return Err("Finish or cancel the active tool first".into());
+        }
+        let ids = sheet.tools.ordered();
+        let entered = sheet.entered_group;
+        let op = match which {
+            0 => crate::engine::GroupOp::Group(ids.clone(), entered),
+            1 => crate::engine::GroupOp::Ungroup(ids.clone(), entered),
+            2 => crate::engine::GroupOp::Add(ids.clone(), entered),
+            _ => crate::engine::GroupOp::Remove(ids.clone(), entered),
+        };
+        sheet.doc.group_op(op)?;
+        if which == 3 {
+            sheet.tools.selection.clear();
+        }
+        sheet.refresh()?;
+        self.sync();
+        self.message = Some(match which {
+            0 => "Grouped selected items".into(),
+            1 => "Ungrouped selection".into(),
+            2 => "Added items to group".into(),
+            _ => "Removed items from group".into(),
+        });
+        Ok(())
+    }
+
+    fn enter_group(&mut self) -> Result<(), String> {
+        let sheet = self.sheet()?;
+        let ids = sheet.tools.ordered();
+        let Some(gid) = sheet.doc.enter_group_target(&ids, sheet.entered_group)? else {
+            return Err("Enter Group: select a single group".into());
+        };
+        sheet.entered_group = Some(gid);
+        sheet.tools.selection.clear();
+        self.sync();
+        self.message = Some("Entered group".into());
+        Ok(())
+    }
+
+    fn quick_edit_symbol_field(&mut self, field_key: &str) -> Result<(), String> {
+        if self.mode() != EditorMode::Schematic {
+            return Err(format!("Edit {field_key} is available on schematics only"));
+        }
+        let (sheet, filter) = self.picked()?;
+        if sheet.tools.busy() {
+            return Err("Finish or cancel the active tool first".into());
+        }
+        let raw_id = if sheet.tools.selection.len() == 1 {
+            *sheet.tools.selection.iter().next().unwrap()
+        } else if sheet.tools.selection.is_empty() {
+            let (tools, mut pick) = sheet.picking(filter);
+            pick.hit(tools.at())
+                .ok_or_else(|| format!("Edit {field_key}: select or hover over a symbol"))?
+        } else {
+            return Err(format!("Edit {field_key}: select a single symbol"));
+        };
+        let target = if crate::engine::is_piece(raw_id) {
+            sheet.doc.owner(raw_id).unwrap_or(raw_id)
+        } else {
+            raw_id
+        };
+        let (kind, _) = sheet.doc.kind(target)?;
+        if kind != "symbol" {
+            return Err(format!("Edit {field_key}: select a schematic symbol"));
+        }
+        if field_key == "Footprint" && sheet.doc.is_power_symbol(target)? {
+            return Err("Edit Footprint: power symbols do not have a Footprint".into());
+        }
+        let props = sheet.doc.properties(target)?;
+        let Some((k, v, _)) = props.into_iter().find(|(k, _, editable)| k == field_key && *editable)
+        else {
+            return Err(format!("Edit {field_key}: field not editable on this symbol"));
+        };
+        self.ask(Ask::Property { id: target, fields: vec![(k, v.clone())], index: 0 }, v);
+        Ok(())
+    }
+
+    fn run_quick_edit(&mut self, action: QuickAction, cx: &mut Context<Self>) -> Result<(), String> {
+        match action {
+            QuickAction::CycleBodyStyle => {
+                if self.mode() != EditorMode::Schematic {
+                    return Err("Cycle Body Style is available on schematics only".into());
+                }
+                let (sheet, filter) = self.picked()?;
+                if sheet.tools.busy() {
+                    return Err("Finish or cancel the active tool first".into());
+                }
+                let raw_id = if let Some(&first) = sheet.tools.ordered().first() {
+                    first
+                } else {
+                    let (tools, mut pick) = sheet.picking(filter);
+                    pick.hit(tools.at())
+                        .ok_or("Cycle Body Style: select or hover over a symbol")?
+                };
+                let target = if crate::engine::is_piece(raw_id) {
+                    sheet.doc.owner(raw_id).unwrap_or(raw_id)
+                } else {
+                    raw_id
+                };
+                match sheet.doc.cycle_body_style(target)? {
+                    Some(next) => {
+                        sheet.refresh()?;
+                        self.sync();
+                        self.message = Some(format!("Body style set to {next}"));
+                    }
+                    None => {
+                        self.message = Some("Symbol has only one body style".into());
+                    }
+                }
+            }
+            QuickAction::ClearVariantSymbol => {
+                if self.mode() != EditorMode::Schematic {
+                    return Err("Clear Variant Symbol is available on schematics only".into());
+                }
+                let active_sheet = self.active_kicad_sheet_path().0;
+                let sheet_path = (!active_sheet.is_empty()).then_some(active_sheet.as_str());
+                let variant_root = self.hierarchy.tree.as_ref().map(|t| t.root_file.clone());
+                let (sheet, filter) = self.picked()?;
+                if sheet.tools.busy() {
+                    return Err("Finish or cancel the active tool first".into());
+                }
+                // `sch_edit_tool.cpp:2853-2876`: first selected symbol in selection order only
+                // (or hovered symbol if nothing is selected).
+                let raw_id = if let Some(&first) = sheet.tools.ordered().first() {
+                    first
+                } else {
+                    let (tools, mut pick) = sheet.picking(filter);
+                    pick.hit(tools.at())
+                        .ok_or("Clear Variant Symbol: select or hover over a symbol")?
+                };
+                let target = if crate::engine::is_piece(raw_id) {
+                    sheet.doc.owner(raw_id).unwrap_or(raw_id)
+                } else {
+                    raw_id
+                };
+                let cleared = sheet.doc.clear_variant_symbol(
+                    target,
+                    sheet_path,
+                    variant_root.as_deref(),
+                    None,
+                )?;
+                if cleared {
+                    sheet.refresh()?;
+                    self.sync();
+                    self.message = Some("Cleared variant symbol override".into());
+                } else {
+                    self.message =
+                        Some("Symbol has no variant override for the active variant".into());
+                }
+            }
+            QuickAction::RemoveConstraints => {
+                if self.mode() != EditorMode::Pcb {
+                    return Err("Remove Geometric Constraints is available on boards only".into());
+                }
+                let (sheet, _) = self.picked()?;
+                if sheet.tools.busy() {
+                    return Err("Finish or cancel the active tool first".into());
+                }
+                // `constraint_edit_tool.cpp:1563`: uses `GetSelection()` (no hover fallback).
+                let ids = sheet.tools.ordered();
+                if ids.is_empty() {
+                    self.message = Some("No items selected".into());
+                    return Ok(());
+                }
+                let entered = sheet.entered_group;
+                let removed = sheet.doc.remove_constraints(&ids, entered)?;
+                if removed > 0 {
+                    sheet.refresh()?;
+                    self.sync();
+                    self.message = Some(format!(
+                        "Removed {removed} geometric constraint{}",
+                        if removed == 1 { "" } else { "s" }
+                    ));
+                } else {
+                    self.message = Some("No geometric constraints on selection".into());
+                }
+            }
+            QuickAction::ToggleFpAttr(flag) => {
+                if self.mode() != EditorMode::Pcb {
+                    return Err(format!("{} is available on boards only", flag.label()));
+                }
+                let (sheet, filter) = self.picked()?;
+                if sheet.tools.busy() {
+                    return Err("Finish or cancel the active tool first".into());
+                }
+                sheet.leave_locked(filter)?;
+                let raw_ids = if !sheet.tools.selection.is_empty() {
+                    sheet.tools.ordered()
+                } else {
+                    let (tools, mut pick) = sheet.picking(filter);
+                    pick.hit(tools.at()).into_iter().collect()
+                };
+                let mut fp_ids = Vec::new();
+                for id in raw_ids {
+                    let resolved = if crate::engine::is_piece(id) {
+                        sheet.doc.in_place_of_pins(&[id])?
+                    } else {
+                        vec![id]
+                    };
+                    for r in resolved {
+                        if !fp_ids.contains(&r) {
+                            fp_ids.push(r);
+                        }
+                    }
+                }
+                let new_state = sheet.doc.toggle_footprint_attr(&fp_ids, flag, None)?;
+                sheet.refresh()?;
+                self.sync();
+                self.message = Some(format!(
+                    "{}: {}",
+                    flag.label(),
+                    if new_state { "excluded" } else { "included" }
+                ));
+            }
+            QuickAction::CopyPadSettings => {
+                if self.mode() != EditorMode::Pcb {
+                    return Err("Copy Pad Settings is available on boards only".into());
+                }
+                let (sheet, _) = self.picked()?;
+                if sheet.tools.busy() {
+                    return Err("Finish or cancel the active tool first".into());
+                }
+                if sheet.tools.selection.len() != 1 {
+                    return Err("Copy Pad Settings: select a single pad".into());
+                }
+                let pad_id = *sheet.tools.selection.iter().next().unwrap();
+                if !crate::engine::is_pad(pad_id) {
+                    return Err("Copy Pad Settings: select a single pad".into());
+                }
+                let copied = sheet.doc.copy_pad_settings(pad_id)?;
+                self.pad_settings = Some(copied);
+                self.message = Some("Copied pad settings".into());
+            }
+            QuickAction::ApplyPadSettings => {
+                if self.mode() != EditorMode::Pcb {
+                    return Err("Apply Pad Settings is available on boards only".into());
+                }
+                let Some(src) = self.pad_settings.clone() else {
+                    return Err("Apply Pad Settings: copy pad settings first".into());
+                };
+                let (sheet, filter) = self.picked()?;
+                if sheet.tools.busy() {
+                    return Err("Finish or cancel the active tool first".into());
+                }
+                sheet.leave_locked(filter)?;
+                let pad_ids: Vec<u64> = sheet
+                    .tools
+                    .ordered()
+                    .into_iter()
+                    .filter(|&id| crate::engine::is_pad(id))
+                    .collect();
+                if pad_ids.is_empty() {
+                    return Err("Apply Pad Settings: select one or more pads".into());
+                }
+                let n = sheet.doc.apply_pad_settings_to(&pad_ids, &src)?;
+                sheet.refresh()?;
+                self.sync();
+                self.message = Some(format!("Applied pad settings to {n} pad(s)"));
+            }
+            QuickAction::PushPadSettings => {
+                self.open_push_pad()?;
+            }
+            QuickAction::SwapPadNets => {
+                self.run_swap_pad_nets()?;
+            }
+            QuickAction::Table(op) => {
+                let (sheet, _) = self.picked()?;
+                if sheet.tools.busy() {
+                    return Err("Finish or cancel the active tool first".into());
+                }
+                let ids: Vec<u64> = sheet.tools.selection.iter().copied().collect();
+                let cursor = sheet.view.cursor;
+                let deleted = sheet.doc.edit_table(&ids, op, cursor)?;
+                if deleted {
+                    sheet.tools.selection.clear();
+                }
+                sheet.refresh()?;
+                self.sync();
+                self.message = Some(if deleted {
+                    "Deleted table".into()
+                } else {
+                    op.label().into()
+                });
+            }
+            QuickAction::ChamferCorner => {
+                if self.mode() != EditorMode::Pcb {
+                    return Err("Chamfer Corner is available on boards only".into());
+                }
+                let (sheet, _) = self.picked()?;
+                if sheet.tools.busy() {
+                    return Err("Finish or cancel the active tool first".into());
+                }
+                let Some(cursor) = sheet.view.cursor else {
+                    return Err("Chamfer Corner: point at a corner of the polygon or zone".into());
+                };
+                let ids: Vec<u64> = sheet.tools.selection.iter().copied().collect();
+                sheet.doc.chamfer_corner(&ids, cursor)?;
+                sheet.refresh()?;
+                self.sync();
+                self.message = Some("Chamfered corner".into());
+            }
+            QuickAction::JustifyText(horiz) => {
+                if !matches!(self.mode(), EditorMode::Pcb | EditorMode::Schematic) {
+                    return Err("Text justification is available in PCB and Schematic editors".into());
+                }
+                let (sheet, filter) = self.picked()?;
+                if sheet.tools.routing() {
+                    return Err("Finish or cancel routing first".into());
+                }
+                let hover_pick = sheet.tools.selection.is_empty();
+                if hover_pick && !sheet.tools.busy() {
+                    let (tools, mut pick) = sheet.picking(filter);
+                    tools.asked(&mut pick);
+                }
+                let ids: Vec<u64> = sheet.tools.selection.iter().copied().collect();
+                if hover_pick {
+                    sheet.tools.selection.clear();
+                }
+                if ids.is_empty() {
+                    return Err("Select or point at text to justify".into());
+                }
+                let n = sheet.doc.justify_text(&ids, horiz)?;
+                if n > 0 {
+                    sheet.refresh()?;
+                    self.sync();
+                    self.message = Some(format!("{}: {n} item{}", horiz.label(), if n == 1 { "" } else { "s" }));
+                } else {
+                    self.message = Some(format!("{}: no justifiable text changed", horiz.label()));
+                }
+            }
+            QuickAction::ExportTableCsv => {
+                let (sheet, _) = self.picked()?;
+                if sheet.tools.busy() {
+                    return Err("Finish or cancel the active tool first".into());
+                }
+                let ids: Vec<u64> = sheet.tools.selection.iter().copied().collect();
+                let csv = sheet.doc.export_table_csv(&ids, None)?;
+                let doc_path = sheet.doc.path().to_path_buf();
+                let stem = doc_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("table");
+                let dir = doc_path.parent().unwrap_or_else(|| std::path::Path::new("."));
+                let prompt = cx.prompt_for_new_path(dir, Some(&format!("{stem}_table.csv")));
+                cx.spawn(async move |this, cx| {
+                    let note = match prompt.await {
+                        Ok(Ok(None)) => return,
+                        Ok(Ok(Some(chosen))) => {
+                            let has_csv = chosen
+                                .extension()
+                                .is_some_and(|e| e.eq_ignore_ascii_case("csv"));
+                            let (final_path, appended) = if has_csv {
+                                (chosen, false)
+                            } else {
+                                let mut os = chosen.into_os_string();
+                                os.push(".csv");
+                                (std::path::PathBuf::from(os), true)
+                            };
+                            let shown = final_path.display().to_string();
+                            match cx
+                                .background_executor()
+                                .spawn(async move {
+                                    if appended {
+                                        use std::io::Write;
+                                        let mut f = std::fs::OpenOptions::new()
+                                            .write(true)
+                                            .create_new(true)
+                                            .open(&final_path)?;
+                                        f.write_all(csv.as_bytes())
+                                    } else {
+                                        std::fs::write(&final_path, csv)
+                                    }
+                                })
+                                .await
+                            {
+                                Ok(()) => format!("Exported table CSV to {shown}"),
+                                Err(e) if appended && e.kind() == std::io::ErrorKind::AlreadyExists => format!(
+                                    "Export Table to CSV: {shown} already exists — select it with .csv to overwrite"
+                                ),
+                                Err(e) => format!("Export Table to CSV failed ({shown}): {e}"),
+                            }
+                        }
+                        Ok(Err(e)) => format!("Export Table to CSV failed: {e}"),
+                        Err(e) => format!("Export Table to CSV failed: {e}"),
+                    };
+                    let _ = this.update(cx, |this, cx| {
+                        this.message = Some(note);
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            QuickAction::ToggleSymAttr(attr) => {
+                if self.mode() != EditorMode::Schematic {
+                    return Err(format!("{} is available on schematics only", attr.label()));
+                }
+                let active_sheet = self.active_kicad_sheet_path().0;
+                let sheet_path = (!active_sheet.is_empty()).then_some(active_sheet.as_str());
+                let variant_root = self.hierarchy.tree.as_ref().map(|t| t.root_file.clone());
+                let (sheet, filter) = self.picked()?;
+                if sheet.tools.busy() {
+                    return Err("Finish or cancel the active tool first".into());
+                }
+                let raw_ids = if !sheet.tools.selection.is_empty() {
+                    sheet.tools.ordered()
+                } else {
+                    let (tools, mut pick) = sheet.picking(filter);
+                    pick.hit(tools.at()).into_iter().collect()
+                };
+                let mut target_ids = Vec::new();
+                for id in raw_ids {
+                    let resolved = if crate::engine::is_piece(id) {
+                        sheet.doc.owner(id).unwrap_or(id)
+                    } else {
+                        id
+                    };
+                    if !target_ids.contains(&resolved) {
+                        target_ids.push(resolved);
+                    }
+                }
+                let new_state = sheet.doc.toggle_symbol_attr(
+                    &target_ids,
+                    attr,
+                    sheet_path,
+                    variant_root.as_deref(),
+                    None,
+                )?;
+                sheet.refresh()?;
+                self.sync();
+                self.message = Some(format!(
+                    "{}: {}",
+                    attr.label(),
+                    if new_state { "on" } else { "off" }
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn leave_group(&mut self) -> Result<(), String> {
+        let sheet = self.sheet()?;
+        let Some(gid) = sheet.entered_group.take() else {
+            self.message = Some("Not inside a group".into());
+            return Ok(());
+        };
+        if !sheet.doc.is_group(gid)? {
+            self.sync();
+            self.message = Some("Left group".into());
+            return Ok(());
+        }
+        let leaves = sheet.doc.group_leaves(&[gid])?;
+        sheet.tools.selection = leaves.into_iter().collect();
+        self.sync();
+        self.message = Some("Left group".into());
+        Ok(())
+    }
+
+    fn run_board_select(&mut self, action: SelectAction) -> Result<(), String> {
+        match action {
+            SelectAction::Rect => {
+                let sheet = self.sheet()?;
+                sheet.tools.lasso = false;
+                sheet.tools.set_mode(Mode::Select);
+                self.sync();
+                self.message = Some("Selection mode: Rectangle".into());
+                return Ok(());
+            }
+            SelectAction::Lasso => {
+                let sheet = self.sheet()?;
+                sheet.tools.lasso = true;
+                sheet.tools.set_mode(Mode::Select);
+                self.sync();
+                self.message = Some("Selection mode: Lasso".into());
+                return Ok(());
+            }
+            SelectAction::DeleteTool => {
+                let sheet = self.sheet()?;
+                sheet.tools.set_mode(Mode::Delete);
+                self.sync();
+                self.message = Some("Delete tool: click items to delete, Esc to exit".into());
+                return Ok(());
+            }
+            _ => {}
+        }
+        if self.mode() != EditorMode::Pcb {
+            return Err("This selection command is available on boards only".into());
+        }
+        match action {
+            SelectAction::SameSheet => {
+                let sheet = self.sheet()?;
+                if sheet.tools.busy() {
+                    return Err("Finish or cancel the active tool first".into());
+                }
+                let ids = sheet.tools.ordered();
+                let found = sheet.doc.board_select(crate::engine::BoardSelectOp::SameSheet(ids))?;
+                let n = found.len();
+                sheet.tools.selection = found.into_iter().collect();
+                self.sync();
+                self.message = Some(format!("Selected {n} item{} on same sheet", if n == 1 { "" } else { "s" }));
+            }
+            SelectAction::OnSheet => {
+                let sheet = self.sheet()?;
+                if sheet.tools.busy() {
+                    return Err("Finish or cancel the active tool first".into());
+                }
+                let sheets = sheet.doc.board_sheet_paths()?;
+                if sheets.is_empty() {
+                    return Err("Select on Sheet: no schematic sheet paths found on board".into());
+                }
+                if sheets.len() == 1 {
+                    let path = sheets[0].0.clone();
+                    let found = sheet.doc.board_select(crate::engine::BoardSelectOp::OnSheet(path.clone()))?;
+                    let n = found.len();
+                    if let Some(area) = sheet.scene.bounds_of(&found) {
+                        sheet.view.fit(area);
+                    }
+                    sheet.tools.selection = found.into_iter().collect();
+                    self.sync();
+                    self.message = Some(format!("Selected {n} item{} on sheet {path}", if n == 1 { "" } else { "s" }));
+                } else {
+                    let choices: Vec<String> = sheets
+                        .iter()
+                        .map(|(p, name)| {
+                            if name.is_empty() || name == p {
+                                p.clone()
+                            } else {
+                                format!("{p}  ({name})")
+                            }
+                        })
+                        .collect();
+                    self.prompt = Some(Prompt {
+                        ask: Ask::SelectOnSheet(sheets),
+                        value: String::new(),
+                        choices,
+                        typed: false,
+                        at: Some(0),
+                    });
+                }
+            }
+            SelectAction::NetChain => {
+                let (sheet, filter) = self.picked()?;
+                if sheet.tools.busy() {
+                    return Err("Finish or cancel the active tool first".into());
+                }
+                if sheet.tools.selection.is_empty() {
+                    let (tools, mut pick) = sheet.picking(filter);
+                    if let Some(hit) = pick.hit(tools.at()) {
+                        let whole = pick.whole(vec![hit]);
+                        tools.selection.extend(whole);
+                    }
+                }
+                let ids = sheet.tools.ordered();
+                let found = sheet.doc.board_select(crate::engine::BoardSelectOp::NetChain(ids))?;
+                let mut added = 0usize;
+                for id in found {
+                    if let Ok((kind, locked)) = sheet.doc.kind(id)
+                        && filter.allows_kind(&kind, locked)
+                        && sheet.tools.selection.insert(id)
+                    {
+                        added += 1;
+                    }
+                }
+                let total = sheet.tools.selection.len();
+                self.sync();
+                self.message = Some(format!(
+                    "Selected net chain (+{added}, {total} item{} selected)",
+                    if total == 1 { "" } else { "s" }
+                ));
+            }
+            SelectAction::Filter => {
+                let sheet = self.sheet()?;
+                if sheet.tools.busy() {
+                    return Err("Finish or cancel the active tool first".into());
+                }
+                if sheet.tools.selection.is_empty() {
+                    return Err("Filter Selected Items: select items first".into());
+                }
+                let choices = vec![
+                    "Apply Selection Filter Panel".into(),
+                    "Footprints".into(),
+                    "Tracks & Vias".into(),
+                    "Pads".into(),
+                    "Zones".into(),
+                    "Graphics & Text".into(),
+                    "Unlocked Only".into(),
+                    "Locked Only".into(),
+                ];
+                self.prompt = Some(Prompt {
+                    ask: Ask::FilterSelection,
+                    value: String::new(),
+                    choices,
+                    typed: false,
+                    at: Some(0),
+                });
+            }
+            SelectAction::Rect | SelectAction::Lasso | SelectAction::DeleteTool => unreachable!(),
+        }
+        Ok(())
+    }
+
+    fn select_on_sheet_answer(&mut self, sheets: &[(String, String)], answer: &str) -> Result<(), String> {
+        let trimmed = answer.trim();
+        let chosen_path = sheets
+            .iter()
+            .find(|(p, name)| {
+                let label = if name.is_empty() || name == p {
+                    p.clone()
+                } else {
+                    format!("{p}  ({name})")
+                };
+                trimmed == label || trimmed == p || trimmed == name
+            })
+            .map(|(p, _)| p.clone())
+            .unwrap_or_else(|| trimmed.split("  (").next().unwrap_or(trimmed).to_owned());
+        let sheet = self.sheet()?;
+        let found = sheet.doc.board_select(crate::engine::BoardSelectOp::OnSheet(chosen_path.clone()))?;
+        let n = found.len();
+        if let Some(area) = sheet.scene.bounds_of(&found) {
+            sheet.view.fit(area);
+        }
+        sheet.tools.selection = found.into_iter().collect();
+        self.sync();
+        self.message = Some(format!("Selected {n} item{} on sheet {chosen_path}", if n == 1 { "" } else { "s" }));
+        Ok(())
+    }
+
+    fn filter_selection_answer(&mut self, answer: &str) -> Result<(), String> {
+        let choice = answer.trim();
+        let (sheet, filter_state) = self.picked()?;
+        let ids = sheet.tools.ordered();
+        let kept = if choice.eq_ignore_ascii_case("Apply Selection Filter Panel") {
+            let mut out = Vec::new();
+            for id in ids {
+                if let Ok((kind, locked)) = sheet.doc.kind(id)
+                    && filter_state.allows_kind(&kind, locked)
+                {
+                    out.push(id);
+                }
+            }
+            out
+        } else {
+            let all_kinds = |list: &[&str]| -> std::collections::HashSet<String> {
+                list.iter().map(|s| (*s).to_owned()).collect()
+            };
+            let (kinds, keep_locked, keep_unlocked) = match choice {
+                "Footprints" => (all_kinds(&["footprint"]), true, true),
+                "Tracks & Vias" => (all_kinds(&["segment", "arc", "via"]), true, true),
+                "Pads" => (all_kinds(&["pad"]), true, true),
+                "Zones" => (all_kinds(&["zone"]), true, true),
+                "Graphics & Text" => (
+                    all_kinds(&[
+                        "gr_line", "gr_arc", "gr_rect", "gr_circle", "gr_poly", "gr_curve",
+                        "gr_text", "gr_text_box", "dimension",
+                    ]),
+                    true,
+                    true,
+                ),
+                "Unlocked Only" => (
+                    all_kinds(&[
+                        "footprint", "segment", "arc", "via", "pad", "zone",
+                        "gr_line", "gr_arc", "gr_rect", "gr_circle", "gr_poly", "gr_curve",
+                        "gr_text", "gr_text_box", "dimension", "group",
+                    ]),
+                    false,
+                    true,
+                ),
+                "Locked Only" => (
+                    all_kinds(&[
+                        "footprint", "segment", "arc", "via", "pad", "zone",
+                        "gr_line", "gr_arc", "gr_rect", "gr_circle", "gr_poly", "gr_curve",
+                        "gr_text", "gr_text_box", "dimension", "group",
+                    ]),
+                    true,
+                    false,
+                ),
+                other => {
+                    let parsed: std::collections::HashSet<String> = other
+                        .split(',')
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if parsed.is_empty() {
+                        return Err("Filter Selected Items: choose a filter".into());
+                    }
+                    (parsed, true, true)
+                }
+            };
+            sheet.doc.board_select(crate::engine::BoardSelectOp::Filter {
+                selected: ids,
+                kinds,
+                keep_locked,
+                keep_unlocked,
+            })?
+        };
+        let n = kept.len();
+        sheet.tools.selection = kept.into_iter().collect();
+        self.sync();
+        self.message = Some(format!("Filtered selection to {n} item{}", if n == 1 { "" } else { "s" }));
+        Ok(())
+    }
+
     fn align_selection(&mut self, op: AlignOp) {
         let mode = self.mode();
         if !matches!(mode, EditorMode::Pcb | EditorMode::Schematic) {
             self.message = Some("Align and Distribute are available on boards and schematics".into());
             return;
         }
+        // As in KiCad nothing is spread out when something of it is locked.
+        if op.distributes() && mode == EditorMode::Pcb {
+            let left = self.picked().and_then(|(sheet, filter)| sheet.leave_locked(filter));
+            if left != Ok(0) {
+                return self.message = Some(left.err().unwrap_or_else(|| "Something selected is locked. L unlocks it".into()));
+            }
+        }
         let planned = match self.sheet() {
+            Ok(sheet) if op == AlignOp::ToGrid && mode == EditorMode::Schematic => {
+                let ids = sheet.tools.ordered();
+                if ids.is_empty() {
+                    Err("Align Items to Grid requires at least 1 selected item (have 0)".into())
+                } else {
+                    Ok(vec![Edit::AlignToGrid {
+                        ids,
+                        grid_mm: sheet.view.grid_mm,
+                        grid_origin: sheet.view.grid_at,
+                    }])
+                }
+            }
+            Ok(sheet) if op == AlignOp::ToGrid => {
+                let ids = sheet.tools.ordered();
+                sheet.doc.spots(&ids, false).and_then(|spots| {
+                    align::plan_align_to_grid(&ids, &spots, sheet.view.grid_mm, sheet.view.grid_at, is_pad)
+                })
+            }
             Ok(sheet) => {
                 let ids: Vec<u64> = sheet.tools.selection.iter().copied().collect();
-                let boxes = align::item_bounds(&sheet.scene, &ids);
-                // A pad comes to the line with its footprint, and one of them moves that.
-                let mut moved = std::collections::HashSet::new();
-                align::plan_align(op, &boxes).and_then(|edits| {
+                sheet.edges(&ids, mode == EditorMode::Pcb).and_then(|units| {
+                    let boxes: Vec<(u64, Rect)> = units.iter().map(|u| (u.0[0], u.1)).collect();
+                    // For Distribute on a board, pads move alone as in KiCad's DistributeItems.
+                    // For Align, a pad comes to the line with its footprint, and one of them moves that.
+                    let mut moved = HashSet::new();
                     let mut out = vec![];
-                    for edit in edits {
-                        match edit {
-                            Edit::Move { ids, delta } if ids.iter().any(|id| is_pad(*id)) => {
-                                let mut ids = sheet.doc.in_place_of_pins(&ids)?;
-                                ids.retain(|id| moved.insert(*id));
-                                if !ids.is_empty() {
-                                    out.push(Edit::Move { ids, delta });
-                                }
-                            }
-                            edit => out.push(edit),
+                    for edit in align::plan_align(op, &boxes)? {
+                        let Edit::Move { ids, delta } = edit else { continue };
+                        let pad_alone = op.distributes() && mode == EditorMode::Pcb && is_pad(ids[0]);
+                        let mut ids = match units.iter().find(|u| u.0[0] == ids[0]) {
+                            Some((unit, _)) if unit.len() > 1 => unit.clone(),
+                            _ if pad_alone => ids,
+                            _ => sheet.doc.in_place_of_pins(&ids)?,
+                        };
+                        // What stands at an end or between two others cannot take one of those along.
+                        if op.distributes() && sheet.takes_another(&units, &ids)? {
+                            return Err("Select only one pad of a footprint that is to move".into());
+                        }
+                        ids.retain(|id| moved.insert(*id));
+                        if !ids.is_empty() {
+                            out.push(if pad_alone { Edit::MovePad { ids, delta } } else { Edit::Move { ids, delta } });
                         }
                     }
                     Ok(out)
@@ -2221,19 +4554,32 @@ impl KicadBloodPane {
         }
         if mode == EditorMode::Schematic {
             self.follow_sheets();
+            let _ = self.see_apart();
         }
         self.foresee();
         let place = self.hierarchy.tree.as_ref().and_then(|t| sheet_pages::place(t, &self.hierarchy.active_path));
         let sheet_steps = (mode == EditorMode::Schematic).then(|| self.sheet_steps());
         let copy = self.hierarchy.active_node().map(|n| n.file.clone()).zip(self.hierarchy.active_instance());
+        let mark_sim_exclusions = self.mark_sim_exclusions;
+        let sim_sheet_path = (mode == EditorMode::Schematic).then(|| self.active_kicad_sheet_path().0);
+        let sim_variant_root = self.hierarchy.tree.as_ref().map(|t| t.root_file.clone());
+        let sim_project = sim_variant_root
+            .as_deref()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .map(str::to_string);
         let Some(sheet) = self.sheets.get_mut(&mode) else {
             self.ui.properties.clear();
             return;
         };
         sheet.view.grid_mm = self.ui.status_bar.grid_mm;
-        sheet.tools.grid = self.ui.status_bar.grid_mm;
+        sheet.view.grid_override_mm = sheet.grid_overrides.for_tool(mode, sheet.tools.mode());
+        sheet.tools.grid = sheet.view.active_grid_mm();
         sheet.tools.follow_layer();
+        sheet.tools.flipped = sheet.view.flipped;
         sheet.view.mil = self.ui.status_bar.use_mils;
+        sheet.view.use_inches = self.ui.status_bar.use_inches;
+        sheet.view.polar_coords = self.ui.status_bar.polar_coords;
         sheet.view.lines = self.ui.status_bar.grid_style == ui::GridStyle::Lines;
         // Drawing and the mouse never wait for an agent's request, nor for reading what it did.
         let turn = sheet.doc.turn_now();
@@ -2267,6 +4613,17 @@ impl KicadBloodPane {
         } else {
             self.behind = true;
         }
+        if mode == EditorMode::Schematic && turn.is_some() {
+            let sp = sim_sheet_path
+                .as_deref()
+                .filter(|s| !s.is_empty());
+            sheet.sync_sim_exclusions(
+                mark_sim_exclusions,
+                sim_project.as_deref(),
+                sp,
+                sim_variant_root.as_deref(),
+            );
+        }
         if let Err(e) = sheet.show_tools() {
             caught = Err(e);
         }
@@ -2278,13 +4635,25 @@ impl KicadBloodPane {
             if let Some(actor) = sheet.publish() {
                 self.ui.status_bar.takeover_banner = Some(format!("Took over {actor}'s region"));
             }
-            let others = mode == EditorMode::Schematic && self.parked_schematics.values_mut().any(|s| s.doc.dirty());
+            let others = mode == EditorMode::Schematic
+                && (tabs::has_apart(&self.hierarchy, &self.apart.1) || self.parked_schematics.iter_mut().any(|(f, s)| s.doc.dirty() && tabs::on_screen(&self.hierarchy, f)));
             self.ui.toolbar.dirty = sheet.doc.dirty() || others;
         }
         (self.ui.toolbar.can_undo, self.ui.toolbar.can_redo) = sheet_steps.unwrap_or_else(|| sheet.doc.steps());
         let check = &mut self.ui.erc_drc;
         if check_kind(mode) == Some(check.kind) {
-            check.outdated = check.checked.is_some_and(|r| sheet.doc.changed_since(r));
+            // An agent's change to a sheet nobody has open rings the bell.
+            let bell = crate::engine::agents::bell();
+            if turn.is_some() && check.checked.is_some() && check.apart_at != Some(bell)
+                && let Some(apart) = crate::engine::Document::changed_apart(&check.checked_deps, false)
+            {
+                (check.apart, check.apart_at) = (apart, Some(bell));
+            }
+            check.outdated = check.checked.is_some_and(|r| {
+                sheet.doc.changed_since(r)
+                    || crate::engine::Document::deps_outdated(&check.checked_deps)
+                    || check.apart
+            });
         }
         if let Err(e) = caught {
             self.message = Some(e);
@@ -2318,11 +4687,12 @@ impl KicadBloodPane {
             Mode::Graphic(_) => ToolKind::DrawGraphic,
             Mode::Text(_) | Mode::Plate(..) => ToolKind::PlaceText,
             Mode::Label { .. } | Mode::Inside { .. } => ToolKind::Label,
-            Mode::Sheet { .. } | Mode::SheetPin { .. } => ToolKind::Sheet,
+            Mode::Sheet { .. } | Mode::BlockSheet | Mode::SheetPin { .. } => ToolKind::Sheet,
             Mode::PlaceSymbol(_) | Mode::PlaceUnit { .. } => ToolKind::PlaceSymbol,
             Mode::PlaceFootprint(_) => ToolKind::PlaceFootprint,
             Mode::Measure => ToolKind::Measure,
             Mode::Dimension(_) => ToolKind::Dimension,
+            Mode::Delete | Mode::ZoomArea | Mode::Recut(_) | Mode::Match(_) => ToolKind::Select,
         };
         let status = &mut self.ui.status_bar;
         status.active_tool = match sheet.tools.measured() {
@@ -2354,15 +4724,16 @@ impl KicadBloodPane {
                         ui::format_coord(p - n, status.use_mils)
                     ),
                     None => match sheet.tools.mode() {
+                        Mode::Graphic(GraphicKind::Arc) => format!("Arc: {} · {}", sheet.tools.arc_way().label(), sheet.tools.arc_hint()),
                         Mode::BusEntry => "Bus entry · Click where the bus is, R turns".into(),
                         Mode::Unfold { net, .. } => format!("{} · Click where its label goes, R turns it, then draw on", net.replace("{slash}", "/")),
                         Mode::Inside { left } if !left.is_empty() => format!("{} · Click where this label goes, R turns it ({} to place)", left[0].0.replace("{slash}", "/"), left.len()),
                         Mode::Plate(Plate::Table, _) => "Table · Click opposite corners, then edit cells in Properties".into(),
                         Mode::Plate(Plate::TextBox, _) => "Text box · Click opposite corners".into(),
                         Mode::Plate(Plate::Point, _) => "Point · Click where it goes".into(),
-                        Mode::Zone if mode == EditorMode::Schematic => "Rule area · Click corners, Enter to close".into(),
-                        Mode::ZoneFrom { cut: true, .. } => "Zone cutout · Click outline vertices, Enter to close".into(),
-                        Mode::ZoneFrom { .. } => "Similar zone · Click outline vertices, Enter to close".into(),
+                        Mode::Zone if mode == EditorMode::Schematic => "Rule area · Click corners, double-click or End to close".into(),
+                        Mode::ZoneFrom { cut: true, .. } => "Zone cutout · Click outline vertices, double-click or End to close".into(),
+                        Mode::ZoneFrom { .. } => "Similar zone · Click outline vertices, double-click or End to close".into(),
                         _ => match sheet.tools.turning() {
                             Some(t) => format!("θ {:.2}°  Δθ {:+.2}°  type an angle, R next 90°, click or Enter done, Esc cancel", t.orientation(), t.delta()),
                             None => self.ui.toolbar.active_tool.status_hint().to_string(),
@@ -2374,8 +4745,10 @@ impl KicadBloodPane {
         if mode == EditorMode::Pcb {
             self.ui.layers.active_layer = sheet.tools.layer.clone();
             status.active_layer = sheet.tools.layer.clone();
+            sheet.scene.active_layer = sheet.layers.iter().find(|l| l.name == sheet.tools.layer).map(|l| l.id);
         }
-        status.cursor_mm = sheet.view.cursor.map_or(status.cursor_mm, |c| sheet.view.magnet.unwrap_or(sheet.view.snap(c)));
+        sheet.view.tool_active = !matches!(sheet.tools.mode(), Mode::Select);
+        status.cursor_mm = sheet.view.display_cursor().unwrap_or(status.cursor_mm);
         status.origin_mm = sheet.view.origin;
         status.zoom_pct = sheet.view.px_per_mm() / 4. * 100.;
 
@@ -2422,6 +4795,284 @@ impl KicadBloodPane {
     /// Pours every zone on a copy of the board, then puts the copper in as one step.
     /// `actor` is the agent that asked, or `None` for the person.
     fn fill_zones(&mut self, actor: Option<String>, reply: Option<IpcEnvelope>, tries: u32, cx: &mut Context<Self>) {
+        self.fill_zones_scoped(actor, reply, None, tries, cx);
+    }
+
+    fn fill_selected_zones(&mut self, cx: &mut Context<Self>) {
+        if self.mode() != EditorMode::Pcb {
+            self.message = Some("Fill Selected Zones is only available in the PCB Editor.".into());
+            return;
+        }
+        if self.filling {
+            self.message = Some("The zones are already being filled".into());
+            return;
+        }
+        let only = (|| -> Result<Vec<String>, String> {
+            let sheet = self.sheets.get_mut(&EditorMode::Pcb).ok_or("No board is open")?;
+            if sheet.tools.busy() {
+                return Err("Finish or cancel the active tool before filling zones.".into());
+            }
+            let selected: std::collections::HashSet<String> = sheet
+                .tools
+                .selection
+                .iter()
+                .filter_map(|&id| sheet.doc.uuid(id).ok())
+                .collect();
+            if selected.is_empty() {
+                return Err("Select one or more zones to fill.".into());
+            }
+            let text = sheet.doc.text()?;
+            let board = super::sexpr::parse(&text).map_err(|e| e.to_string())?;
+            let only = crate::engine::Fill::selected_zone_uuids(&board, &selected);
+            if only.is_empty() {
+                return Err("Select one or more zones to fill.".into());
+            }
+            Ok(only)
+        })();
+        match only {
+            Ok(only) => self.fill_zones_scoped(None, None, Some(only), 0, cx),
+            Err(e) => self.message = Some(e),
+        }
+    }
+
+    fn exclude_selected_marker(&mut self, cx: &mut Context<Self>) -> Result<String, String> {
+        let mode = self.mode();
+        let schematic = match mode {
+            EditorMode::Schematic => {
+                return Err(
+                    "Exclude ERC violations in KiCad for now (pending engine exclusion_entry support)."
+                        .into(),
+                );
+            }
+            EditorMode::Pcb => false,
+            _ => {
+                return Err(
+                    "Exclude Marker is only available in the PCB Editor.".into(),
+                );
+            }
+        };
+        let expected_kind = if schematic {
+            ui::ViolationKind::Erc
+        } else {
+            ui::ViolationKind::Drc
+        };
+        if self.ui.erc_drc.kind != expected_kind || self.ui.erc_drc.violations.is_empty() {
+            return Err("Run ERC/DRC and select a violation to exclude.".into());
+        }
+        let current_doc = if schematic {
+            self.schematic_root_path().or_else(|| {
+                self.sheets
+                    .get(&EditorMode::Schematic)
+                    .map(|s| s.doc.path().to_path_buf())
+            })
+        } else {
+            self.sheets
+                .get(&EditorMode::Pcb)
+                .map(|s| s.doc.path().to_path_buf())
+        };
+        let Some(checked_doc) = self.erc_drc_checked_doc.as_ref() else {
+            return Err("Run DRC on this board before excluding a violation.".into());
+        };
+        if current_doc.as_ref().is_none_or(|p| !is_file(p, checked_doc)) {
+            return Err("DRC results belong to another document; run checks again first.".into());
+        }
+        let stale = self.ui.erc_drc.outdated
+            || self.ui.erc_drc.apart
+            || self.ui.erc_drc.checked.is_none_or(|rev| {
+                self.sheets
+                    .get(&mode)
+                    .is_none_or(|s| s.doc.changed_since(rev))
+            })
+            || Document::deps_outdated(&self.ui.erc_drc.checked_deps);
+        if stale {
+            return Err("Document changed since the last check; run DRC again before excluding.".into());
+        }
+        let selected_id = self
+            .ui
+            .erc_drc
+            .selected_id
+            .ok_or("Select a DRC violation to exclude.")?;
+        let (idx, v, target) = {
+            let (idx, v, target) = resolve_exclusion_target(
+                &self.ui.erc_drc.violations,
+                &self.erc_drc_targets,
+                selected_id,
+            )?;
+            (idx, v.clone(), target.clone())
+        };
+        if v.severity == ui::ViolationSeverity::Excluded {
+            return Ok("Violation is already excluded.".into());
+        }
+        if target.items_missing_from_board {
+            return Err(
+                "Save the board first: one or more violation items have no stored UUID in the board file."
+                    .into(),
+            );
+        }
+        let pos_nm = target
+            .pos_nm
+            .ok_or("Selected violation has no exact marker position; rerun DRC first.")?;
+        let unresolvable_label = target
+            .layer_unresolvable
+            .then(|| format!("unresolvable:{}", v.layer.as_deref().unwrap_or("")));
+        let exclusion_layer = if target.layer_unresolvable {
+            unresolvable_label.as_deref()
+        } else {
+            target.canonical_layer.as_deref().or(v.layer.as_deref())
+        };
+        let entry = crate::engine::build_exclusion_entry(
+            &v.code,
+            pos_nm,
+            &target.item_uuids,
+            exclusion_layer,
+            target.sheet_path.as_deref(),
+            v.severity == ui::ViolationSeverity::Warning,
+            schematic,
+        )?;
+        let pro_base = current_doc
+            .filter(|p| p.with_extension("kicad_pro").is_file())
+            .ok_or("No sibling project file (.kicad_pro) found for this board to save the exclusion.")?;
+
+        let mut added = false;
+        super::board_setup::change_project(&pro_base, |root| {
+            added = crate::engine::add_project_exclusion_value(root, &entry, schematic)?;
+            Ok(())
+        })?;
+        if added {
+            self.project_written(cx);
+        }
+
+        // Update panel row and canvas markers immediately.
+        self.ui.erc_drc.violations[idx].severity = ui::ViolationSeverity::Excluded;
+        if let Some(key) = self.marker_key(mode) {
+            if self.group.main.entity_id() == self.id() {
+                let erc_ctx = schematic.then(|| self.active_kicad_sheet_path());
+                let erc_vis = self.erc_vis;
+                let mut updated_erc_markers = None;
+                let mut changed_stored = false;
+                if let Some(stored) = self.last_markers.get_mut(&key) {
+                    changed_stored =
+                        mark_stored_marker_excluded(stored, &target, pos_nm, v.layer.as_deref());
+                    if let Some((active_kicad, root_uuid)) = erc_ctx {
+                        updated_erc_markers =
+                            Some(erc_canvas_markers(stored, &active_kicad, &root_uuid, erc_vis));
+                    }
+                }
+                if let Some(markers) = updated_erc_markers {
+                    if let Some(sheet) = self.sheets.get_mut(&EditorMode::Schematic) {
+                        sheet.scene.markers = markers;
+                    }
+                }
+                if changed_stored {
+                    self.markers_gen = self.markers_gen.wrapping_add(1);
+                }
+            } else {
+                let main = self.group.main.clone();
+                let target_for_main = target.clone();
+                let layer_for_main = v.layer.clone();
+                cx.defer(move |cx| {
+                    let _ = main.update(cx, |m, cx| {
+                        if let Some(stored) = m.last_markers.get_mut(&key) {
+                            if mark_stored_marker_excluded(
+                                stored,
+                                &target_for_main,
+                                pos_nm,
+                                layer_for_main.as_deref(),
+                            ) {
+                                m.markers_gen = m.markers_gen.wrapping_add(1);
+                                cx.notify();
+                            }
+                        }
+                    });
+                });
+            }
+        }
+        if !schematic {
+            if let Some(sheet) = self.sheets.get_mut(&EditorMode::Pcb) {
+                sheet.scene.markers = self
+                    .ui
+                    .erc_drc
+                    .violations
+                    .iter()
+                    .filter(|r| {
+                        r.sheet.is_none() && r.severity != ui::ViolationSeverity::Excluded
+                    })
+                    .map(|r| canvas::Marker {
+                        at: [r.x_mm, r.y_mm],
+                        color: if r.severity == ui::ViolationSeverity::Error {
+                            0xff5c5cff
+                        } else {
+                            0xf2b84bff
+                        },
+                    })
+                    .collect();
+            }
+        }
+        Ok(if added {
+            format!("Excluded violation ({})", v.code)
+        } else {
+            format!("Violation ({}) already excluded in project.", v.code)
+        })
+    }
+
+    fn export_drawing_to_clipboard(&mut self, cx: &mut Context<Self>) -> Result<String, String> {
+        if self.mode() != EditorMode::Schematic {
+            return Err("Export Drawing to Clipboard is only available on schematics.".into());
+        }
+        let sheet = self
+            .sheets
+            .get_mut(&EditorMode::Schematic)
+            .ok_or("No schematic is open.")?;
+        let paper_mm = sheet
+            .doc
+            .text()
+            .ok()
+            .and_then(|src| sheet_clipboard::paper_dimensions_from_source(&src));
+        let png = sheet_clipboard::render_sheet_to_clipboard_png(&sheet.scene, paper_mm)?;
+        cx.write_to_clipboard(ClipboardItem::new_image(&gpui::Image::from_bytes(
+            gpui::ImageFormat::Png,
+            png,
+        )));
+        Ok("Copied schematic drawing to clipboard".into())
+    }
+
+    fn fill_completion_warning(
+        scoped: bool,
+        ruled: bool,
+        overlap_warning: Option<&str>,
+    ) -> String {
+        if let Some(w) = overlap_warning {
+            if ruled {
+                format!("{w} Run DRC afterwards.")
+            } else {
+                format!(
+                    "{w} Filled without project clearance rules. Refill in KiCad and run DRC before fabrication."
+                )
+            }
+        } else if scoped {
+            if ruled {
+                "Selected zone(s) filled. Run DRC to check connections, thermal reliefs and keepouts."
+                    .to_owned()
+            } else {
+                "Selected zone(s) filled without project clearance rules. Refill in KiCad and run DRC before fabrication."
+                    .to_owned()
+            }
+        } else if ruled {
+            "Zones filled. Run DRC to check connections, thermal reliefs and keepouts.".to_owned()
+        } else {
+            "Zones filled without project clearance rules. Refill in KiCad and run DRC before fabrication."
+                .to_owned()
+        }
+    }
+
+    fn fill_zones_scoped(
+        &mut self,
+        actor: Option<String>,
+        reply: Option<IpcEnvelope>,
+        only: Option<Vec<String>>,
+        tries: u32,
+        cx: &mut Context<Self>,
+    ) {
         const FILLING: &str = "Filling zones...";
         fn may(sheet: &mut Sheet, actor: &Option<String>) -> Result<(), String> {
             let Some(actor) = actor else { return Ok(()) };
@@ -2432,21 +5083,32 @@ impl KicadBloodPane {
             .and_then(|_| {
                 let sheet = self.sheets.get_mut(&EditorMode::Pcb).ok_or("No board is open")?;
                 may(sheet, &actor)?;
-                Ok((sheet.doc.start_fill()?, sheet.doc.path().to_owned()))
+                let mut fill = sheet.doc.start_fill()?;
+                if let Some(only) = &only {
+                    fill = fill.with_only_zones(only.clone());
+                }
+                Ok((fill, sheet.doc.path().to_owned()))
             });
         let (fill, path) = match started {
             Ok(started) => started,
             Err(e) => {
                 self.filling &= tries == 0;
+                if tries > 0 { self.fill_job = None }
                 return match reply {
                     Some(reply) => reply.reply_err(e),
                     None => self.message = Some(e),
                 };
             }
         };
+        let scoped = only.is_some();
         self.filling = true;
         self.message = Some(FILLING.into());
         cx.notify();
+        if tries == 0 {
+            let frame = self.frame_at(&path, cx);
+            let label = if scoped { "Fill Selected Zones" } else { "Fill All Zones" };
+            self.fill_job = Some(self.events.job(frame, label, true));
+        }
         let task = cx.background_executor().spawn(async move { fill.run() });
         cx.spawn(async move |this, cx| {
             let filled = task.await;
@@ -2455,15 +5117,20 @@ impl KicadBloodPane {
                     this.message = None;
                 }
                 let ruled = filled.as_ref().is_ok_and(|f| f.ruled);
-                let result = filled.and_then(|filled| {
+                let overlap_warning = filled.as_ref().ok().and_then(|f| f.warning.clone());
+                // The engine pours to the end. What was cancelled meanwhile is not used.
+                let job = this.fill_job.take();
+                let result = if job.as_ref().is_none_or(Job::keep) { filled } else { Err("Filling the zones was cancelled".into()) }.and_then(|filled| {
                     let open = this.sheets.get_mut(&EditorMode::Pcb).filter(|s| s.doc.path() == path);
                     let sheet = open.ok_or("The board was closed while its zones were being filled")?;
                     may(sheet, &actor)?;
                     sheet.doc.finish_fill(actor.as_deref(), filled)
                 });
-                // Someone was quicker. Pour what the board is now.
+                // Someone was quicker. Pour what the board is now (preserving original UUID set).
                 if result.as_ref().is_err_and(|e| e == FILL_STALE) && tries < 3 {
-                    return this.fill_zones(actor, reply, tries + 1, cx);
+                    job.iter().for_each(Job::again);
+                    this.fill_job = job;
+                    return this.fill_zones_scoped(actor, reply, only, tries + 1, cx);
                 }
                 this.filling = false;
                 let result = result.and_then(|made| {
@@ -2475,11 +5142,7 @@ impl KicadBloodPane {
                     Ok(made)
                 });
                 // Applying project rules does not verify the resulting connectivity.
-                let warning = if ruled {
-                    "Zones filled. Run DRC to check connections, thermal reliefs and keepouts."
-                } else {
-                    "Zones filled without project clearance rules. Refill in KiCad and run DRC before fabrication."
-                };
+                let warning = Self::fill_completion_warning(scoped, ruled, overlap_warning.as_deref());
                 match (reply, result) {
                     (Some(reply), Ok(ids)) => {
                         let uuids = this.sheets.get(&EditorMode::Pcb).map(|s| s.uuids(&ids));
@@ -2487,7 +5150,7 @@ impl KicadBloodPane {
                     }
                     (Some(reply), Err(e)) => reply.reply_err(e),
                     (None, Err(e)) => this.message = Some(e),
-                    (None, Ok(_)) => this.message = Some(warning.into()),
+                    (None, Ok(_)) => this.message = Some(warning),
                 }
                 this.sync();
                 cx.notify();
@@ -2499,12 +5162,21 @@ impl KicadBloodPane {
     /// Runs KiCad's rules on a copy of the document, off the UI thread: it takes seconds.
     fn check(&mut self, mode: EditorMode, reply: Option<IpcEnvelope>, cx: &mut Context<Self>) {
         const CHECKING: &str = "Checking the design rules...";
+        if self.checking {
+            let e = if mode == EditorMode::Pcb { "DRC is already running" } else { "ERC is already running" };
+            return match reply {
+                Some(reply) => reply.reply_err(e),
+                None => self.message = Some(e.into()),
+            };
+        }
+        let taken = if mode == EditorMode::Schematic { self.take_in_sheets() } else { Ok(()) };
         let started = self
             .sheets
             .get_mut(&mode)
             .ok_or_else(|| format!("No {} is open", mode.label()))
-            .and_then(|sheet| Ok((sheet.doc.start_check()?, sheet.doc.path().to_owned())));
-        let (check, path) = match started {
+            .and_then(|sheet| taken.map(|()| sheet))
+            .and_then(|sheet| Ok((sheet.doc.start_check()?, sheet.doc.path().to_owned(), sheet.doc.handle())));
+        let (check, path, handle) = match started {
             Ok(started) => started,
             Err(e) => {
                 return match reply {
@@ -2513,19 +5185,24 @@ impl KicadBloodPane {
                 };
             }
         };
+        self.checking = true;
         self.message = Some(CHECKING.into());
         cx.notify();
-        let task = cx.background_executor().spawn(async move { check.run() });
+        let frame = self.frame_at(&path, cx);
+        let job = self.events.job(frame, if mode == EditorMode::Pcb { "Running DRC" } else { "Running ERC" }, true);
+        let stop = job.stop();
+        let task = cx.background_executor().spawn(async move { check.run_until(&stop) });
         cx.spawn(async move |this, cx| {
             let report = task.await;
             let _ = this.update(cx, |this, cx| {
+                this.checking = false;
                 if this.message.as_deref() == Some(CHECKING) {
                     this.message = None;
                 }
-                let result = report.and_then(|report| {
-                    let open = this.sheets.get(&mode).filter(|s| s.doc.path() == path);
+                let result = if job.keep() { report } else { Err("The check was cancelled".into()) }.and_then(|report| {
+                    let open = this.sheets.get(&mode).filter(|s| s.doc.handle() == handle && s.doc.path() == path);
                     let outdated = open.ok_or("The document was closed during the check")?.doc.outdates(&report);
-                    let count = this.show_report(mode, &report)?;
+                    let count = this.show_report(mode, &report, cx)?;
                     if outdated {
                         this.message = Some("The document changed during the check; run it again".into());
                     }
@@ -2549,44 +5226,1018 @@ impl KicadBloodPane {
         })
         .detach();
     }
-    fn show_report(&mut self, mode: EditorMode, report: &Report) -> Result<usize, String> {
+    fn marker_key(&self, mode: EditorMode) -> Option<MarkerKey> {
+        let sheet = self.sheets.get(&mode)?;
+        match mode {
+            EditorMode::Pcb => Some(MarkerKey::Pcb(sheet.doc.handle())),
+            EditorMode::Schematic => {
+                let root = self.schematic_root_path().unwrap_or_else(|| sheet.doc.path().to_path_buf());
+                let canon = root.canonicalize().unwrap_or(root);
+                Some(MarkerKey::Schematic(canon))
+            }
+            _ => None,
+        }
+    }
+    fn host_marker_key(&self, mode: EditorMode) -> Option<HostMarkerKey> {
+        let sheet = self.sheets.get(&mode)?;
+        match mode {
+            EditorMode::Pcb => {
+                let p = sheet.doc.path().to_path_buf();
+                Some(HostMarkerKey::Pcb(p.canonicalize().unwrap_or(p)))
+            }
+            EditorMode::Schematic => {
+                let root = self.schematic_root_path().unwrap_or_else(|| sheet.doc.path().to_path_buf());
+                let canon = root.canonicalize().unwrap_or(root);
+                Some(HostMarkerKey::Schematic(canon))
+            }
+            _ => None,
+        }
+    }
+    fn open_host_marker_keys(&self) -> Vec<HostMarkerKey> {
+        let mut keys = Vec::new();
+        if let Some(sheet) = self.sheets.get(&EditorMode::Pcb) {
+            let p = sheet.doc.path().to_path_buf();
+            keys.push(HostMarkerKey::Pcb(p.canonicalize().unwrap_or(p)));
+        }
+        let open_tabs = self.tabs.schematic_tabs();
+        let open_sch: Vec<(&Path, Option<&str>)> = if !open_tabs.is_empty() {
+            open_tabs
+        } else {
+            self.sheets
+                .get(&EditorMode::Schematic)
+                .into_iter()
+                .map(|s| {
+                    let inst = (!self.hierarchy.active_path.is_empty())
+                        .then_some(self.hierarchy.active_path.as_str());
+                    (s.doc.path(), inst)
+                })
+                .chain(self.parked_schematics.values().map(|s| (s.doc.path(), None)))
+                .collect()
+        };
+        for (p, inst) in open_sch {
+            let mut matched = false;
+            for tree in self.hierarchy.trees() {
+                if schematic_tab_in_tree(tree, p, inst) {
+                    let root = tree.root_file.canonicalize().unwrap_or_else(|_| tree.root_file.clone());
+                    keys.push(HostMarkerKey::Schematic(root));
+                    matched = true;
+                }
+            }
+            if !matched {
+                let root = self.schematic_root_path().unwrap_or_else(|| p.to_path_buf());
+                keys.push(HostMarkerKey::Schematic(root.canonicalize().unwrap_or(root)));
+            }
+        }
+        keys
+    }
+    fn forget_host_markers_for(&mut self, mode: EditorMode, path: &Path, cx: &mut Context<Self>) {
+        let mut keys = Vec::new();
+        match mode {
+            EditorMode::Pcb => {
+                keys.push(HostMarkerKey::Pcb(path.canonicalize().unwrap_or_else(|_| path.to_path_buf())));
+            }
+            EditorMode::Schematic => {
+                for tree in self.hierarchy.trees() {
+                    if is_file(&tree.root_file, path) || !tree.find_by_file(path).is_empty() {
+                        let root = tree.root_file.canonicalize().unwrap_or_else(|_| tree.root_file.clone());
+                        keys.push(HostMarkerKey::Schematic(root));
+                    }
+                }
+                keys.push(HostMarkerKey::Schematic(path.canonicalize().unwrap_or_else(|_| path.to_path_buf())));
+            }
+            _ => return,
+        }
+        if self.group.main.entity_id() == self.id() {
+            for key in keys {
+                self.host_markers.remove(&key);
+            }
+        } else {
+            let main = self.group.main.clone();
+            cx.defer(move |cx| {
+                let _ = main.update(cx, |m, _| {
+                    for key in keys {
+                        m.host_markers.remove(&key);
+                    }
+                });
+            });
+        }
+    }
+    fn prune_closed_host_markers(&mut self, cx: &App) {
+        if self.host_markers.is_empty() {
+            return;
+        }
+        let mut live: HashSet<HostMarkerKey> = self.open_host_marker_keys().into_iter().collect();
+        for peer in self.other_panes() {
+            live.extend(peer.read(cx).open_host_marker_keys());
+        }
+        prune_host_markers(&mut self.host_markers, &live);
+    }
+    fn active_kicad_sheet_path(&self) -> (String, String) {
+        let Some(tree) = self.hierarchy.tree.as_ref() else {
+            return (String::new(), String::new());
+        };
+        let active = tree
+            .find_by_path(&self.hierarchy.active_path)
+            .map(|n| tree.kicad_instance_path(n))
+            .unwrap_or_else(|| format!("/{}", tree.root_uuid));
+        (active, tree.root_uuid.clone())
+    }
+    fn sync_host_markers_overlay(
+        &mut self,
+        map: &HashMap<HostMarkerKey, std::collections::BTreeMap<String, Vec<HostMarkerEntry>>>,
+    ) {
+        let (active_kicad, root_uuid) = self.active_kicad_sheet_path();
+        for mode in [EditorMode::Pcb, EditorMode::Schematic] {
+            let key = self.host_marker_key(mode);
+            let Some(sheet) = self.sheets.get_mut(&mode) else { continue };
+            let mut overlay = Vec::new();
+            if let Some(sets) = key.and_then(|k| map.get(&k)) {
+                for markers in sets.values() {
+                    for m in markers {
+                        if mode == EditorMode::Schematic
+                            && !host_sheet_matches(&m.sheet_path, &active_kicad, &root_uuid)
+                        {
+                            continue;
+                        }
+                        overlay.push(canvas::Marker {
+                            at: m.at_mm,
+                            color: host_marker_color(m.severity),
+                        });
+                    }
+                }
+            }
+            sheet.scene.host_markers = overlay;
+        }
+    }
+    pub(super) fn forget_markers_for(&mut self, mode: EditorMode, path: &Path, old_handle: Option<u64>, cx: &mut Context<Self>) {
+        let mut keys = Vec::new();
+        match mode {
+            EditorMode::Pcb => {
+                if let Some(handle) = old_handle.or_else(|| self.sheets.get(&EditorMode::Pcb).map(|s| s.doc.handle())) {
+                    keys.push(MarkerKey::Pcb(handle));
+                }
+            }
+            EditorMode::Schematic => {
+                for tree in self.hierarchy.trees() {
+                    if is_file(&tree.root_file, path) || !tree.find_by_file(path).is_empty() {
+                        let root = tree.root_file.canonicalize().unwrap_or_else(|_| tree.root_file.clone());
+                        keys.push(MarkerKey::Schematic(root));
+                    }
+                }
+                let self_canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+                keys.push(MarkerKey::Schematic(self_canon));
+            }
+            _ => return,
+        }
+        if keys.is_empty() {
+            return;
+        }
+        if self.group.main.entity_id() == self.id() {
+            for key in keys {
+                self.last_markers.remove(&key);
+            }
+            self.markers_gen = self.markers_gen.wrapping_add(1);
+        } else {
+            let main = self.group.main.clone();
+            cx.defer(move |cx| {
+                let _ = main.update(cx, |m, cx| {
+                    for key in keys {
+                        m.last_markers.remove(&key);
+                    }
+                    m.markers_gen = m.markers_gen.wrapping_add(1);
+                    cx.notify();
+                });
+            });
+        }
+    }
+    fn show_report(&mut self, mode: EditorMode, report: &Report, cx: &mut Context<Self>) -> Result<usize, String> {
         let kind = check_kind(mode).ok_or("Only schematics and boards are checked")?;
         let sheet = self.sheets.get_mut(&mode).ok_or_else(|| format!("No {} is open", mode.label()))?;
         let found = sheet.doc.markers(report)?;
         let excluded = sheet.doc.excluded_markers(report)?;
-        sheet.scene.markers = found
-            .iter()
-            .filter(|m| m.sheet.is_none())
-            .map(|m| canvas::Marker { at: m.at, color: if m.severity == "error" { 0xff5c5cff } else { 0xf2b84bff } })
-            .collect();
+        sheet.custom_markers = false;
+        let mut stored = report.embed_markers();
+        stamp_marker_ids(&mut stored);
+        let sch_context = if mode == EditorMode::Schematic {
+            let (active_kicad, root_uuid) = self.active_kicad_sheet_path();
+            let root_path = self.schematic_root_path();
+            if let Some(sheet) = self.sheets.get_mut(&mode) {
+                sheet.scene.markers = erc_canvas_markers(&stored, &active_kicad, &root_uuid, self.erc_vis);
+            }
+            Some((root_path, active_kicad, root_uuid))
+        } else {
+            if let Some(sheet) = self.sheets.get_mut(&mode) {
+                sheet.scene.markers = found
+                    .iter()
+                    .filter(|m| m.sheet.is_none())
+                    .map(|m| canvas::Marker { at: m.at, color: if m.severity == "error" { 0xff5c5cff } else { 0xf2b84bff } })
+                    .collect();
+            }
+            None
+        };
+        let sheet = self.sheets.get_mut(&mode).ok_or_else(|| format!("No {} is open", mode.label()))?;
+        let doc_handle = sheet.doc.handle();
         let count = found.len();
         let outdated = sheet.doc.outdates(report);
         self.ui.show_check(kind);
+        let checked_doc = if mode == EditorMode::Schematic {
+            sch_context
+                .as_ref()
+                .and_then(|(rp, _, _)| rp.clone())
+                .unwrap_or_else(|| sheet.doc.path().to_path_buf())
+        } else {
+            sheet.doc.path().to_path_buf()
+        };
         self.ui.erc_drc.checked = Some(report.revision);
+        self.erc_drc_checked_doc = Some(checked_doc);
+        self.ui.erc_drc.checked_deps = report.consumed_deps.clone();
         self.ui.erc_drc.outdated = outdated;
+        (self.ui.erc_drc.apart, self.ui.erc_drc.apart_at) = (outdated, None);
         self.ui.erc_drc.selected_id = None;
+        let stored_ordered: Vec<&Value> = stored
+            .iter()
+            .filter(|m| !m["excluded"].as_bool().unwrap_or(false))
+            .chain(stored.iter().filter(|m| m["excluded"].as_bool().unwrap_or(false)))
+            .collect();
+        self.erc_drc_targets.clear();
+        let mut next_targets = HashMap::new();
         self.ui.erc_drc.violations = found
             .into_iter()
             .chain(excluded)
             .enumerate()
-            .map(|(i, m)| ui::ViolationEntry {
-                id: i as u64,
-                severity: match m.severity.as_str() {
-                    "error" => ui::ViolationSeverity::Error,
-                    "unconnected" => ui::ViolationSeverity::Unconnected,
-                    "excluded" => ui::ViolationSeverity::Excluded,
-                    _ => ui::ViolationSeverity::Warning,
-                },
-                code: String::new(),
-                message: m.message,
-                x_mm: m.at[0],
-                y_mm: m.at[1],
-                layer: None,
-                sheet: m.sheet,
+            .map(|(i, m)| {
+                let id = i as u64;
+                let meta = stored_ordered.get(i).copied();
+                let code = meta
+                    .and_then(|v| v["type"].as_str())
+                    .unwrap_or("")
+                    .to_owned();
+                let layer = meta
+                    .and_then(|v| v["layer"].as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let marker_id = meta
+                    .and_then(|v| v["id"].as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let item_uuids = meta
+                    .and_then(|v| v["items"].as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|u| u.as_str().filter(|s| !s.is_empty()).map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let pos_nm = meta
+                    .and_then(|v| v.get("marker_pos_nm")?.as_array())
+                    .and_then(|arr| Some([arr.first()?.as_i64()?, arr.get(1)?.as_i64()?]));
+                let canonical_layer = meta
+                    .and_then(|v| v["canonical_layer"].as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let layer_unresolvable = meta
+                    .and_then(|v| v["layer_unresolvable"].as_bool())
+                    .unwrap_or(false);
+                let items_missing_from_board = meta
+                    .and_then(|v| v["items_missing_from_board"].as_bool())
+                    .unwrap_or(false);
+                let sheet_path = meta
+                    .and_then(|v| v["sheet_path"].as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                next_targets.insert(
+                    id,
+                    ExclusionTarget {
+                        code: code.clone(),
+                        message: m.message.clone(),
+                        marker_id,
+                        item_uuids,
+                        pos_nm,
+                        canonical_layer,
+                        layer_unresolvable,
+                        items_missing_from_board,
+                        sheet_path,
+                    },
+                );
+                ui::ViolationEntry {
+                    id,
+                    severity: match m.severity.as_str() {
+                        "error" => ui::ViolationSeverity::Error,
+                        "unconnected" => ui::ViolationSeverity::Unconnected,
+                        "excluded" => ui::ViolationSeverity::Excluded,
+                        _ => ui::ViolationSeverity::Warning,
+                    },
+                    code,
+                    message: m.message,
+                    x_mm: m.at[0],
+                    y_mm: m.at[1],
+                    layer,
+                    sheet: m.sheet,
+                }
             })
             .collect();
+        self.erc_drc_targets = next_targets;
         self.ui.show_erc_drc = true;
+        let stamped_gen = if let Some(key) = self.marker_key(mode) {
+            if self.group.main.entity_id() == self.id() {
+                self.last_markers.insert(key, stored);
+                self.markers_gen = self.markers_gen.wrapping_add(1);
+                self.markers_gen
+            } else {
+                let cur_gen = self.group.main.upgrade().map_or(self.markers_gen, |m| m.read(cx).markers_gen);
+                let main = self.group.main.clone();
+                cx.defer(move |cx| {
+                    let _ = main.update(cx, |m, cx| {
+                        m.last_markers.insert(key, stored);
+                        m.markers_gen = m.markers_gen.wrapping_add(1);
+                        cx.notify();
+                    });
+                });
+                cur_gen
+            }
+        } else {
+            self.group.main.upgrade().map_or(self.markers_gen, |m| m.read(cx).markers_gen)
+        };
+        if let Some((root_path, active_kicad, root_uuid)) = sch_context
+            && let Some(sheet) = self.sheets.get_mut(&EditorMode::Schematic)
+        {
+            sheet.erc_stamp = Some(ErcCanvasStamp {
+                markers_gen: stamped_gen,
+                doc_handle,
+                root_path,
+                active_kicad,
+                root_uuid,
+                vis: self.erc_vis,
+            });
+        }
         Ok(count)
+    }
+
+    /// Rebuild schematic canvas ERC markers from `last_markers` only when `ErcCanvasStamp` changes,
+    /// clearing non-custom overlays on cache miss and preserving custom markers installed via `MarkersSet`.
+    fn refresh_erc_canvas_markers(&mut self, cx: &Context<Self>) {
+        if self.mode() != EditorMode::Schematic {
+            return;
+        }
+        let Some((custom_markers, doc_handle, cached_stamp)) = self
+            .sheets
+            .get(&EditorMode::Schematic)
+            .map(|s| (s.custom_markers, s.doc.handle(), s.erc_stamp.clone()))
+        else {
+            return;
+        };
+        if custom_markers {
+            return;
+        }
+        let main = (self.group.main.entity_id() != self.id()).then(|| self.group.main.upgrade()).flatten();
+        let markers_gen = main.as_ref().map_or(self.markers_gen, |m| m.read(cx).markers_gen);
+        let root_path = self.schematic_root_path();
+        let (active_kicad, root_uuid) = self.active_kicad_sheet_path();
+        let stamp = ErcCanvasStamp { markers_gen, doc_handle, root_path, active_kicad, root_uuid, vis: self.erc_vis };
+        if cached_stamp.as_ref() == Some(&stamp) {
+            return;
+        }
+        let rebuilt = self.marker_key(EditorMode::Schematic).and_then(|key| {
+            let drc_map = main.as_ref().map_or(&self.last_markers, |m| &m.read(cx).last_markers);
+            drc_map.get(&key).map(|ms| erc_canvas_markers(ms, &stamp.active_kicad, &stamp.root_uuid, stamp.vis))
+        });
+        if let Some(sheet) = self.sheets.get_mut(&EditorMode::Schematic) {
+            sync_erc_canvas_markers(&mut sheet.scene.markers, sheet.custom_markers, &mut sheet.erc_stamp, stamp, || {
+                rebuilt
+            });
+        }
+    }
+
+    fn resolve_host_markers(&mut self, mode: EditorMode, set: &str, raw_markers: &[Value]) -> Vec<HostMarkerEntry> {
+        let mut resolved = Vec::new();
+        let sch_sheets = if mode == EditorMode::Schematic {
+            self.sheets_now().ok().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let (active_kicad, _) = self.active_kicad_sheet_path();
+        let tree_copies: Vec<(String, &super::sexpr::Sexpr)> = if mode == EditorMode::Schematic {
+            self.hierarchy
+                .tree
+                .as_ref()
+                .map(|tree| {
+                    tree.nodes
+                        .iter()
+                        .filter_map(|n| {
+                            let (_, sexpr) = sch_sheets.iter().find(|s| s.0 == n.file)?;
+                            Some((tree.kicad_instance_path(n), sexpr))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        for m in raw_markers {
+            let id = m["id"].as_str().unwrap_or_default().to_owned();
+            let title = m["title"].as_str().unwrap_or_default().to_owned();
+            let detail = m["detail"].as_str().unwrap_or_default().to_owned();
+            let severity = m["severity"].as_u64().unwrap_or(0).min(2) as u8;
+            let has_at_nm = m["has_at_nm"].as_bool().unwrap_or(false);
+            let mut sheet_path = m["sheet_path"].as_str().unwrap_or_default().to_owned();
+            let layer = m["layer"].as_str().unwrap_or_default().to_owned();
+            let items: Vec<String> = m["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect();
+
+            let mut item_bounds: Option<canvas::Rect> = None;
+            let merge = |acc: &mut Option<canvas::Rect>, r: canvas::Rect| {
+                *acc = Some(match *acc {
+                    Some(prev) => shared::union(prev, r),
+                    None => r,
+                });
+            };
+            if mode == EditorMode::Pcb {
+                if !has_at_nm && !items.is_empty() && let Some(sheet) = self.sheets.get_mut(&EditorMode::Pcb) {
+                    let mut ids = Vec::new();
+                    for uuid in &items {
+                        if let Ok(item_id) = sheet.doc.find(uuid)
+                            && sheet.doc.uuid(item_id).is_ok_and(|u| u.eq_ignore_ascii_case(uuid))
+                        {
+                            ids.push(item_id);
+                        } else if !uuid.contains('.') && let Ok(child) = sheet.doc.child(uuid) {
+                            merge(&mut item_bounds, child.bounds);
+                        }
+                    }
+                    if let Some(b) = sheet.scene.bounds_of(&ids) {
+                        merge(&mut item_bounds, b);
+                    }
+                }
+            } else if !items.is_empty() && (!has_at_nm || sheet_path.is_empty()) {
+                // Use the currently loaded schematic sheet only for exact rendered geometry;
+                // sheet_path inference follows item order then hierarchy order (`api_handler_sch.cpp:3480–3495`).
+                let mut found_here = false;
+                if !has_at_nm && let Some(sheet) = self.sheets.get_mut(&EditorMode::Schematic) {
+                    let mut ids = Vec::new();
+                    for uuid in &items {
+                        if let Ok(item_id) = sheet.doc.find(uuid)
+                            && sheet.doc.uuid(item_id).is_ok_and(|u| u.eq_ignore_ascii_case(uuid))
+                        {
+                            ids.push(item_id);
+                            found_here = true;
+                        } else if !uuid.contains('.') && let Ok(child) = sheet.doc.child(uuid) {
+                            merge(&mut item_bounds, child.bounds);
+                            found_here = true;
+                        }
+                    }
+                    if let Some(b) = sheet.scene.bounds_of(&ids) {
+                        merge(&mut item_bounds, b);
+                    }
+                }
+                if sheet_path.is_empty() {
+                    if let Some(inferred) = infer_schematic_sheet_path(&items, &tree_copies) {
+                        sheet_path = inferred;
+                    } else if tree_copies.is_empty() && found_here && !active_kicad.is_empty() {
+                        sheet_path = active_kicad.clone();
+                    }
+                }
+                if !has_at_nm {
+                    for uuid in &items {
+                        for (copy_path, sexpr) in &tree_copies {
+                            if let Some(b) = sexpr_item_bounds(sexpr, uuid) {
+                                if copy_path != &active_kicad || item_bounds.is_none() {
+                                    merge(&mut item_bounds, b);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let (at_nm, at_mm) = if has_at_nm {
+                let x_nm = m["x_nm"].as_i64().unwrap_or(0);
+                let y_nm = m["y_nm"].as_i64().unwrap_or(0);
+                normalize_host_marker_nm(mode, x_nm, y_nm)
+            } else if let Some([x0, y0, x1, y1]) = item_bounds {
+                let cx = (x0 + x1) * 0.5;
+                let cy = (y0 + y1) * 0.5;
+                normalize_host_marker_nm(mode, (cx * 1e6).round() as i64, (cy * 1e6).round() as i64)
+            } else {
+                // Nowhere to draw it (matches KiCad `api_handler_pcb.cpp:3733` / `api_handler_sch.cpp:3506`).
+                continue;
+            };
+
+            resolved.push(HostMarkerEntry {
+                set: set.to_owned(),
+                id,
+                title,
+                detail,
+                severity,
+                at_nm,
+                at_mm,
+                items,
+                sheet_path,
+                layer,
+            });
+        }
+        resolved
+    }
+
+    fn apply_host_markers_store(
+        &mut self,
+        host_key: HostMarkerKey,
+        set: String,
+        entries: Vec<HostMarkerEntry>,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        let count = entries.len();
+        if entries.is_empty() {
+            if let Some(sets) = self.host_markers.get_mut(&host_key) {
+                sets.remove(&set);
+                if sets.is_empty() {
+                    self.host_markers.remove(&host_key);
+                }
+            }
+        } else {
+            self.host_markers.entry(host_key).or_default().insert(set, entries);
+        }
+        let snapshot = self.host_markers.clone();
+        self.sync_host_markers_overlay(&snapshot);
+        cx.notify();
+        let peers = self.other_panes();
+        if !peers.is_empty() {
+            cx.defer(move |cx| {
+                for peer in peers {
+                    peer.update(cx, |p, cx| {
+                        p.sync_host_markers_overlay(&snapshot);
+                        cx.notify();
+                    });
+                }
+            });
+        }
+        count
+    }
+
+    fn route_set_host_markers(&mut self, request: IpcEnvelope, window: &mut Window, cx: &mut Context<Self>) {
+        let IpcCommand::Raw { params, .. } = &request.command else { unreachable!() };
+        let kind = params["kind"].as_u64().unwrap_or(0) as u8;
+        let mode = match kind {
+            1 => EditorMode::Pcb,
+            2 => EditorMode::Schematic,
+            _ => return request.reply_ok(json!({"status": 5, "error": ""})),
+        };
+        let set = params["set"].as_str().unwrap_or_default().to_owned();
+        let raw_markers = params["markers"].as_array().cloned().unwrap_or_default();
+        match self.pane_with(mode, cx) {
+            None => request.reply_ok(json!({"status": 5, "error": ""})),
+            Some(None) => {
+                let Some(host_key) = self.host_marker_key(mode) else {
+                    return request.reply_ok(json!({"status": 5, "error": ""}));
+                };
+                let entries = self.resolve_host_markers(mode, &set, &raw_markers);
+                if self.group.main.entity_id() == self.id() {
+                    let count = self.apply_host_markers_store(host_key, set, entries, cx);
+                    request.reply_ok(json!({"status": 0, "count": count}));
+                } else {
+                    let main = self.group.main.clone();
+                    window.defer(cx, move |_, cx| {
+                        let count = main
+                            .upgrade()
+                            .map(|m| m.update(cx, |m, cx| m.apply_host_markers_store(host_key, set, entries, cx)))
+                            .unwrap_or(0);
+                        request.reply_ok(json!({"status": 0, "count": count}));
+                    });
+                }
+            }
+            Some(Some(peer)) => {
+                let main = self.group.main.clone();
+                window.defer(cx, move |_, cx| {
+                    let resolved = peer.update(cx, |p, _| {
+                        let host_key = p.host_marker_key(mode)?;
+                        let entries = p.resolve_host_markers(mode, &set, &raw_markers);
+                        Some((host_key, entries))
+                    });
+                    let Some((host_key, entries)) = resolved else {
+                        return request.reply_ok(json!({"status": 5, "error": ""}));
+                    };
+                    let count = main
+                        .upgrade()
+                        .map(|m| m.update(cx, |m, cx| m.apply_host_markers_store(host_key, set, entries, cx)))
+                        .unwrap_or(0);
+                    request.reply_ok(json!({"status": 0, "count": count}));
+                });
+            }
+        }
+    }
+
+    fn route_markers(&mut self, request: IpcEnvelope, window: &mut Window, cx: &mut Context<Self>) {
+        let IpcCommand::Raw { params, .. } = &request.command else { unreachable!() };
+        let kind = params["kind"].as_u64().unwrap_or(0) as u8;
+        let include_host = params["include_host"].as_bool().unwrap_or(false);
+        let mode = match kind {
+            1 => EditorMode::Pcb,
+            2 => EditorMode::Schematic,
+            _ => return request.reply_ok(json!({"status": 5, "error": ""})),
+        };
+        let (key, host_key) = match self.pane_with(mode, cx) {
+            None => return request.reply_ok(json!({"status": 5, "error": ""})),
+            Some(Some(peer)) => {
+                let p = peer.read(cx);
+                (p.marker_key(mode), p.host_marker_key(mode))
+            }
+            Some(None) => (self.marker_key(mode), self.host_marker_key(mode)),
+        };
+        let Some(key) = key else {
+            return request.reply_ok(json!({"status": 5, "error": ""}));
+        };
+        let collect = move |m: &KicadBloodPane| {
+            let mut markers = m.last_markers.get(&key).cloned().unwrap_or_default();
+            if include_host && let Some(sets) = host_key.as_ref().and_then(|k| m.host_markers.get(k)) {
+                for entries in sets.values() {
+                    for entry in entries {
+                        markers.push(entry.to_embed_json(mode));
+                    }
+                }
+            }
+            markers
+        };
+        if self.group.main.entity_id() == self.id() {
+            let markers = collect(self);
+            request.reply_ok(json!({"status": 0, "markers": markers}));
+        } else {
+            let main = self.group.main.clone();
+            window.defer(cx, move |_, cx| {
+                let markers = main.upgrade().map(|m| collect(m.read(cx))).unwrap_or_default();
+                request.reply_ok(json!({"status": 0, "markers": markers}));
+            });
+        }
+    }
+
+    fn route_click_marker(&mut self, request: IpcEnvelope, window: &mut Window, cx: &mut Context<Self>) {
+        let IpcCommand::Raw { params, .. } = &request.command else { unreachable!() };
+        let kind = params["kind"].as_u64().unwrap_or(0) as u8;
+        let mode = match kind {
+            1 => EditorMode::Pcb,
+            2 => EditorMode::Schematic,
+            _ => return request.reply_ok(json!({"status": 5, "error": ""})),
+        };
+        match self.pane_with(mode, cx) {
+            None => request.reply_ok(json!({"status": 5, "error": ""})),
+            Some(None) => self.click_marker_local(request, mode, cx),
+            Some(Some(peer)) => {
+                window.defer(cx, move |_, cx| {
+                    peer.update(cx, |p, cx| p.click_marker_local(request, mode, cx));
+                });
+            }
+        }
+    }
+
+    fn click_marker_local(&mut self, request: IpcEnvelope, mode: EditorMode, cx: &mut Context<Self>) {
+        let IpcCommand::Raw { params, .. } = &request.command else { unreachable!() };
+        let simulator = std::mem::take(&mut self.spice_sim.is_open);
+        let modal = self.overlaid();
+        self.spice_sim.is_open = simulator;
+        let at_work = self.plan_hand.is_some() && mode == EditorMode::Pcb
+            || self.sheets.get(&mode).is_some_and(|s| s.tools.busy() || s.tools.turning().is_some());
+        if modal || at_work {
+            return request.reply_ok(json!({"status": 7, "error": actions::OCCUPIED}));
+        }
+        let editor_name = if mode == EditorMode::Pcb {
+            "the PCB editor"
+        } else {
+            "the schematic editor"
+        };
+        let zoom = params["zoom"].as_bool().unwrap_or(false);
+        let has_host = params["has_host"].as_bool().unwrap_or(false);
+        let host_set = params["host_set"].as_str().unwrap_or_default().to_owned();
+        let host_id = params["host_id"].as_str().unwrap_or_default().to_owned();
+        let marker_id = params["marker"].as_str().unwrap_or_default().to_owned();
+
+        let main = (self.group.main.entity_id() != self.id())
+            .then(|| self.group.main.upgrade())
+            .flatten();
+
+        // Nonempty `host.id` always takes precedence over `marker` with no fallback
+        // (matching KiCad `api_handler_pcb.cpp:3821` / `api_handler_sch.cpp:3589`).
+        if has_host && !host_id.is_empty() {
+            let found = {
+                let host_key = self.host_marker_key(mode);
+                let host_map = main.as_ref().map_or(&self.host_markers, |m| &m.read(cx).host_markers);
+                host_key
+                    .as_ref()
+                    .and_then(|k| host_map.get(k))
+                    .and_then(|sets| find_host_marker(sets, &host_set, &host_id))
+                    .cloned()
+            };
+            let Some(found) = found else {
+                return request.reply_ok(json!({
+                    "status": 3,
+                    "error": format!("ClickMarker: no marker {host_set}/{host_id} in {editor_name}"),
+                }));
+            };
+            if zoom && let Some(sheet) = self.sheets.get_mut(&mode) {
+                let scale = sheet.view.camera().1;
+                sheet.view.set_camera(found.at_mm, scale);
+            }
+            let path = self.sheets.get(&mode).map(|s| s.doc.path().to_path_buf());
+            let frame = path.as_deref().and_then(|p| self.frame_at(p, cx));
+            let seq = self.events.marker_clicked(frame.as_ref(), &host_set, &host_id, None);
+            cx.notify();
+            return request.reply_ok(json!({"status": 0, "event_seq": seq}));
+        }
+
+        let (active_kicad, root_uuid) = self.active_kicad_sheet_path();
+        let found = {
+            let marker_key = self.marker_key(mode);
+            let drc_map = main.as_ref().map_or(&self.last_markers, |m| &m.read(cx).last_markers);
+            marker_key
+                .as_ref()
+                .and_then(|k| drc_map.get(k))
+                .and_then(|ms| find_drc_marker(ms, mode, &active_kicad, &root_uuid, &marker_id))
+                .cloned()
+        };
+        let Some(found) = found else {
+            return request.reply_ok(json!({
+                "status": 3,
+                "error": format!("ClickMarker: no marker {marker_id} in {editor_name}"),
+            }));
+        };
+
+        let mut found = found;
+        let mut sheet_hints: Vec<String> = Vec::new();
+        let mut is_active_sheet = true;
+
+        // For ERC markers: stay on the active instance if it displays the same shared `.kicad_sch`
+        // screen file (`api_handler_sch.cpp:3617–3645`), otherwise switch sheets (even when
+        // `zoom == false`, without bringing a hidden frame to the front). Propagate any load error
+        // before mutating selection, camera, or emitting `ET_MARKER_CLICKED`.
+        if mode == EditorMode::Schematic {
+            let target_sp = found["sheet_path"].as_str().unwrap_or_default().to_owned();
+            if !target_sp.is_empty() {
+                let Some(resolved) = self
+                    .hierarchy
+                    .tree
+                    .as_ref()
+                    .and_then(|tree| resolve_erc_click_sheet(tree, &self.hierarchy.active_path, &target_sp))
+                else {
+                    return request.reply_ok(json!({
+                        "status": 3,
+                        "error": format!("ClickMarker: no marker {marker_id} in {editor_name}"),
+                    }));
+                };
+                sheet_hints = resolved.sheet_hints;
+                if let Some((file, inst)) = resolved.switch_to {
+                    if let Err(why) = self.activate_schematic_sync(&file, Some(&inst)) {
+                        return request.reply_ok(json!({"status": 9, "error": why}));
+                    }
+                    is_active_sheet = false;
+                }
+                found["sheet_path"] = Value::String(resolved.chosen_sheet_path);
+            }
+        }
+
+        // Clear item selection (as KiCad's selection tool does when clicking a marker) and highlight
+        // the matching violation row in the DRC/ERC panel if present.
+        if let Some(sheet) = self.sheets.get_mut(&mode) {
+            sheet.tools.choose(&[]);
+            sheet.scene.selected.clear();
+            sheet.children.clear();
+            if zoom {
+                let at_mm = [
+                    found["x_nm"].as_i64().unwrap_or(0) as f64 / 1e6,
+                    found["y_nm"].as_i64().unwrap_or(0) as f64 / 1e6,
+                ];
+                let scale = sheet.view.camera().1;
+                sheet.view.set_camera(at_mm, scale);
+            }
+        }
+        let msg = found["message"].as_str().unwrap_or_default();
+        let fx = found["x_nm"].as_i64().unwrap_or(0) as f64 / 1e6;
+        let fy = found["y_nm"].as_i64().unwrap_or(0) as f64 / 1e6;
+        if let Some(id) = select_panel_violation(
+            &self.ui.erc_drc.violations,
+            msg,
+            fx,
+            fy,
+            &sheet_hints,
+            is_active_sheet,
+        ) {
+            self.ui.erc_drc.selected_id = Some(id);
+        }
+
+        let path = self.sheets.get(&mode).map(|s| s.doc.path().to_path_buf());
+        let frame = path.as_deref().and_then(|p| self.frame_at(p, cx));
+        let encoded = crate::nng::checks::encode_marker(&found);
+        let seq = self.events.marker_clicked(frame.as_ref(), "", "", Some(&encoded));
+        cx.notify();
+        request.reply_ok(json!({"status": 0, "event_seq": seq}));
+    }
+
+    fn route_checks(&mut self, request: IpcEnvelope, window: &mut Window, cx: &mut Context<Self>) {
+        let IpcCommand::Raw { params, .. } = &request.command else { unreachable!() };
+        let kind = params["kind"].as_u64().unwrap_or(0) as u8;
+        let refill_zones = params["refill_zones"].as_bool().unwrap_or(false);
+        let parity = params["parity"].as_bool().unwrap_or(false);
+        let min_canvas_idle_ms = params["min_canvas_idle_ms"].as_u64().unwrap_or(0);
+        let mode = match kind {
+            1 => EditorMode::Pcb,
+            2 => EditorMode::Schematic,
+            _ => return request.reply_ok(json!({"status": 3, "error": "RunChecks requires frame kind FK_PCB (1) or FK_SCH (2)"})),
+        };
+        match self.pane_with(mode, cx) {
+            None => request.reply_ok(json!({"status": 3, "error": format!("No {} is open", mode.label())})),
+            Some(Some(peer)) => {
+                window.defer(cx, move |_, cx| {
+                    peer.update(cx, |p, cx| p.run_checks(request, mode, kind, refill_zones, parity, min_canvas_idle_ms, cx))
+                });
+            }
+            Some(None) => self.run_checks(request, mode, kind, refill_zones, parity, min_canvas_idle_ms, cx),
+        }
+    }
+
+    /// KiCad's `RunChecks`: returns a `progress_id` at once, emits `ET_PROGRESS` (cancellable via
+    /// `CancelProgress`), and finishes with `ET_CHECKS_DONE`.
+    fn run_checks(
+        &mut self,
+        request: IpcEnvelope,
+        mode: EditorMode,
+        kind: u8,
+        refill_zones: bool,
+        parity: bool,
+        min_canvas_idle_ms: u64,
+        cx: &mut Context<Self>,
+    ) {
+        const CHECKING: &str = "Checking the design rules...";
+        if self.overlaid() {
+            return request.reply_ok(json!({"status": 7, "error": "a dialog or prompt is open"}));
+        }
+        if min_canvas_idle_ms > 0 {
+            let inputs = self.events.active_inputs();
+            let mut sch_busy = self
+                .sheets
+                .get(&EditorMode::Schematic)
+                .is_some_and(|s| s.tools.busy() || s.tools.turning().is_some());
+            for peer in self.other_panes() {
+                let p = peer.read(cx);
+                if p.sheets
+                    .get(&EditorMode::Schematic)
+                    .is_some_and(|s| s.tools.busy() || s.tools.turning().is_some())
+                {
+                    sch_busy = true;
+                }
+            }
+            if let Some(why) = canvas_in_use(&inputs, Instant::now(), min_canvas_idle_ms) {
+                return request.reply_ok(json!({"status": 7, "error": why}));
+            }
+            if mode == EditorMode::Pcb && parity && sch_busy {
+                return request.reply_ok(json!({"status": 7, "error": "a tool is active in the schematic editor"}));
+            }
+        }
+        if self.loading.is_some() {
+            return request.reply_ok(json!({"status": 7, "error": "a document is loading"}));
+        }
+        if self.checking {
+            let why = if mode == EditorMode::Pcb { "DRC is already running" } else { "ERC is already running" };
+            return request.reply_ok(json!({"status": 7, "error": why}));
+        }
+        if self.filling || self.plan_hand.is_some() || !self.transactions.is_empty() {
+            return request.reply_ok(json!({"status": 7, "error": "another task is already running"}));
+        }
+        let Some(sheet) = self.sheets.get_mut(&mode) else {
+            return request.reply_ok(json!({"status": 3, "error": format!("No {} is open", mode.label())}));
+        };
+        if sheet.tools.busy() || sheet.tools.turning().is_some() {
+            let why = if mode == EditorMode::Pcb {
+                "a tool is active in the PCB editor"
+            } else {
+                "a tool is active in the schematic editor"
+            };
+            return request.reply_ok(json!({"status": 7, "error": why}));
+        }
+        // The check of a board alone reads no sheets.
+        if (mode == EditorMode::Schematic || parity) && let Err(why) = self.take_in_sheets() {
+            return request.reply_ok(json!({"status": 7, "error": why}));
+        }
+        let Some(sheet) = self.sheets.get_mut(&mode) else {
+            return request.reply_ok(json!({"status": 3, "error": format!("No {} is open", mode.label())}));
+        };
+        let path = sheet.doc.path().to_owned();
+        let handle = sheet.doc.handle();
+        let initial_modified = sheet.doc.dirty();
+        let initial = if mode == EditorMode::Pcb && refill_zones {
+            sheet.doc.start_fill().map(Err)
+        } else {
+            sheet.doc.start_check().and_then(|c| c.with_parity(parity)).map(Ok)
+        };
+        let initial = match initial {
+            Ok(work) => work,
+            Err(e) => return request.reply_ok(json!({"status": 9, "error": e})),
+        };
+        let frame = self.frame_at(&path, cx);
+        let title = if mode == EditorMode::Pcb { "Running DRC" } else { "Running ERC" };
+        let job = self.events.job(frame.clone(), title, true);
+        let progress_id = job.id();
+        let stop = job.stop();
+        self.checking = true;
+        self.message = Some(CHECKING.into());
+        request.reply_ok(json!({"status": 0, "progress_id": progress_id}));
+        cx.notify();
+
+        let finish_path = path.clone();
+        let finish = move |this: &mut Self,
+                           job: Job,
+                           result: Result<crate::engine::Report, String>,
+                           cx: &mut Context<Self>| {
+            this.checking = false;
+            if this.message.as_deref() == Some(CHECKING) {
+                this.message = None;
+            }
+            let kept = job.keep();
+            let document_modified = this
+                .sheets
+                .get_mut(&mode)
+                .filter(|s| s.doc.handle() == handle)
+                .map_or(initial_modified, |s| s.doc.dirty());
+            let mut summary = crate::nng::events::Checks {
+                kind,
+                cancelled: !kept,
+                progress_id,
+                document_modified,
+                ..Default::default()
+            };
+            if kept {
+                let applied = result.and_then(|report| {
+                    let open = this.sheets.get(&mode).filter(|s| s.doc.handle() == handle && s.doc.path() == finish_path);
+                    let outdated = open.ok_or("The document was closed during the check")?.doc.outdates(&report);
+                    this.show_report(mode, &report, cx)?;
+                    if outdated {
+                        this.message = Some("The document changed during the check; run it again".into());
+                    }
+                    Ok(())
+                });
+                match applied {
+                    Ok(()) => {
+                        for v in &this.ui.erc_drc.violations {
+                            match v.severity {
+                                ui::ViolationSeverity::Error => summary.errors += 1,
+                                ui::ViolationSeverity::Warning => summary.warnings += 1,
+                                ui::ViolationSeverity::Unconnected => summary.unconnected += 1,
+                                ui::ViolationSeverity::Excluded => summary.exclusions += 1,
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        this.message = Some(e.clone());
+                        summary.error = e;
+                    }
+                }
+            }
+            // Drop job first so ET_PROGRESS(done=true) precedes ET_CHECKS_DONE.
+            drop(job);
+            this.events.checks_done(frame.as_ref(), &summary);
+            cx.notify();
+        };
+
+        cx.spawn(async move |this, cx| {
+            let check = match initial {
+                Ok(check) => Ok(check),
+                Err(fill) => {
+                    job.update(-1., "Refilling all zones...");
+                    let filled = cx.background_executor().spawn(async move { fill.run() }).await;
+                    let mut next = Err("The editor closed during the check".to_string());
+                    let _ = this.update(cx, |this, cx| {
+                        if stop.asked() {
+                            next = Err(crate::nng::progress::STOPPED.into());
+                            return;
+                        }
+                        next = filled.and_then(|filled| {
+                            let sheet = this
+                                .sheets
+                                .get_mut(&EditorMode::Pcb)
+                                .filter(|s| s.doc.handle() == handle && s.doc.path() == path)
+                                .ok_or("The board was closed while its zones were being filled")?;
+                            let made = sheet.doc.finish_fill(None, filled)?;
+                            sheet.shared.record(HUMAN_ACTOR_ID, "fill_zones", made);
+                            this.refresh(EditorMode::Pcb)?;
+                            this.sync();
+                            this.sheets
+                                .get_mut(&EditorMode::Pcb)
+                                .filter(|s| s.doc.handle() == handle && s.doc.path() == path)
+                                .ok_or("The board was closed during the check")?
+                                .doc
+                                .start_check()
+                                .and_then(|c| c.with_parity(parity))
+                        });
+                        cx.notify();
+                    });
+                    next
+                }
+            };
+            let report = match check {
+                Ok(check) => cx.background_executor().spawn(async move { check.run_until(&stop) }).await,
+                Err(e) => Err(e),
+            };
+            let _ = this.update(cx, |this, cx| finish(this, job, report, cx));
+        })
+        .detach();
     }
 
     /// Runs the Blood command-line exporter on the saved file.
@@ -2614,13 +6265,8 @@ impl KicadBloodPane {
             } else {
                 Vec::new()
             };
-            let tree_has_subsheets = self
-                .hierarchy
-                .tree
-                .as_ref()
-                .is_some_and(|t| t.nodes.len() > 1);
             let sheet = self.sheets.get_mut(&mode).ok_or_else(|| format!("No {} is open", mode.label()))?;
-            if sheet.doc.dirty() {
+            if sheet.doc.unsaved_now() {
                 return Err("Save before exporting".to_string());
             }
             let layers = fabrication_layers(sheet.layers.iter().map(|l| (l.name.as_str(), l.copper)));
@@ -2630,15 +6276,11 @@ impl KicadBloodPane {
                 sheet.doc.path().to_owned()
             };
             if mode == EditorMode::Schematic {
-                let target_set = schematic_export_target_set(&path, &hierarchy_files);
-                let has_dirty_sheet =
-                    has_dirty_schematic_in_target(&target_set, &crate::engine::unsaved_files());
-                if has_dirty_sheet {
-                    return Err("Save all open schematic sheets before exporting".to_string());
+                let text = schematic_text(&path)?;
+                let (target_set, has_subsheets) = sheets_now_in(&path, Some((&path, &text)), &hierarchy_files);
+                if let Some(names) = unsaved_names(&target_set)? {
+                    return Err(format!("Save the schematic before exporting. Unsaved: {names}"));
                 }
-                let has_subsheets = tree_has_subsheets
-                    || target_set.len() > 1
-                    || crate::engine::text_of(&path).is_ok_and(|t| t.contains("\"Sheetfile\""));
                 if !matches!(format, Dxf | SchNetlist) && has_subsheets {
                     return Err("Open the board too: the schematic export would leave out the sub-sheets".into());
                 }
@@ -2667,6 +6309,9 @@ impl KicadBloodPane {
         self.ui.export_dialog.busy = true;
         self.ui.export_dialog.last_status = None;
         let made = out.clone();
+        let shown = self.sheets.get(&if domain == "pcb" { EditorMode::Pcb } else { EditorMode::Schematic }).map(|s| s.doc.path().to_owned());
+        let frame = shown.and_then(|p| self.frame_at(&p, cx));
+        let job = self.events.job(frame, &format!("Export {}", format.label()), true);
         let task = cx.background_executor().spawn(async move {
             std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
             if verb == "render" {
@@ -2683,25 +6328,32 @@ impl KicadBloodPane {
                             .capture_png(&staged, 1920, 1200)
                             .map_err(|e| e.to_string())
                     })
-                    .and_then(|_| validate_and_persist_png(&staged, &out, 1920, 1200))
+                    .and_then(|_| validate_and_persist_png(&staged, &out, 1920, 1200, &job))
                 {
-                    Ok(()) => return Ok(()),
+                    Ok(()) => return Ok(Vec::new()),
+                    // The picture was good, and its place is not: another renderer would not help.
+                    Err(e) if job.kept() => return Err(e),
                     Err(e) => e,
                 };
+                job.stop().check()?;
                 let cli = find_blood_cli().ok_or_else(|| {
                     format!(
                         "3D render failed (SexyRendr: {sexy_err}; blood-kicad-cli not found for software fallback)"
                     )
                 })?;
-                return run_blood_pcb_render(&cli, &path, &out, 1920, 1200).map_err(|cli_err| {
-                    format!("3D render failed (SexyRendr: {sexy_err}; software fallback: {cli_err})")
-                });
+                return run_blood_pcb_render(&cli, &path, &out, 1920, 1200, &job)
+                    .map_err(|cli_err| {
+                        if job.stop().asked() {
+                            return cli_err;
+                        }
+                        format!("3D render failed (SexyRendr: {sexy_err}; software fallback: {cli_err})")
+                    });
             }
             let cli = find_blood_cli()
-                .ok_or("blood-kicad-cli is not beside the editor (or set KICAD_BLOOD_CLI)")?;
-            let export_to = |out: &Path| {
-                let began = std::time::SystemTime::now() - std::time::Duration::from_secs(1);
-                let before = export_snapshot(out, is_dir_output, format);
+                .ok_or("No blood-kicad-cli beside the editor or installed (or set KICAD_BLOOD_CLI)")?;
+            let cli = std::path::absolute(&cli).unwrap_or(cli);
+            let mut warnings = Vec::new();
+            let mut export_to = |staged_out: &Path| {
                 let mut cmd = std::process::Command::new(&cli);
                 #[cfg(windows)]
                 {
@@ -2709,40 +6361,58 @@ impl KicadBloodPane {
                     cmd.creation_flags(0x08000000);
                 }
                 let extra = export_cli_extra_args(domain, verb, &layers);
-                let run = cmd
-                    .args([domain, "export", verb, "-o"])
-                    .arg(out)
+                cmd.args([domain, "export", verb, "-o"])
+                    .arg(staged_out)
                     .args(extra)
-                    .arg(&path)
-                    .env("BLOOD_KICAD_NO_BRIDGE", "1")
-                    .output()
-                    .map_err(|e| format!("{}: {e}", cli.display()))?;
+                    .env("BLOOD_KICAD_NO_BRIDGE", "1");
+                name_board(&mut cmd, format, &path);
+                let run = run_until(&mut cmd, &cli, &job.stop())?;
                 // The exporter reports a failure on stderr but can still exit 0, so ask for the output too.
                 let said = String::from_utf8_lossy(&run.stderr);
-                let written = fresh_export_written(out, is_dir_output, format, &before, began);
+                let written = export_written(staged_out, is_dir_output, format);
                 if run.status.success() && !said.contains("exited with status") && written {
+                    warnings = export_stderr_warnings(&said);
+                    if format == SpecctraDsn {
+                        let dsn = std::fs::read_to_string(staged_out)
+                            .map_err(|e| format!("Specctra DSN read failed: {e}"))?;
+                        let fixed = rewrite_specctra_dsn_header(&dsn, &out);
+                        if fixed != dsn {
+                            std::fs::write(staged_out, fixed)
+                                .map_err(|e| format!("Specctra DSN rewrite failed: {e}"))?;
+                        }
+                        let stdout = String::from_utf8_lossy(&run.stdout);
+                        warnings.extend(specctra_stdout_warnings(&stdout));
+                    }
                     Ok(())
                 } else {
                     Err(format!("{domain} export {verb} failed: {}", said.lines().next().unwrap_or("nothing was written")))
                 }
             };
-            if verb == "idf" {
-                idf::export(&out, export_to)
+            let res = if verb == "idf" {
+                idf::export(&out, |to| {
+                    export_to(to)?;
+                    if job.keep() { Ok(()) } else { Err(progress::STOPPED.into()) }
+                })
+            } else if is_dir_output {
+                staged::export(&out, &job, export_to)
             } else {
-                export_to(&out)
-            }
+                staged::export(&dir, &job, |to| export_to(&to.join(out.file_name().unwrap_or_default())))
+            };
+            res.map(|()| warnings)
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
                 this.ui.export_dialog.busy = false;
-                this.ui.export_dialog.last_status =
-                    Some(result.clone().map_or_else(|e| e, |_| format!("Wrote {}", made.display())));
+                this.ui.export_dialog.last_status = Some(match &result {
+                    Ok(warnings) => format_export_status(&made, warnings),
+                    Err(e) => e.clone(),
+                });
                 cx.notify();
             });
             if let Some(reply) = reply {
                 match result {
-                    Ok(()) => reply.reply_ok(json!({ "path": made })),
+                    Ok(warnings) => reply.reply_ok(json!({ "path": made, "warnings": warnings })),
                     Err(e) => reply.reply_err(e),
                 }
             }
@@ -2751,9 +6421,482 @@ impl KicadBloodPane {
         cx.notify();
     }
 
+    fn start_import_netlist(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        if self.mode() != EditorMode::Pcb {
+            return Err("Import Netlist is only available in the PCB Editor.".into());
+        }
+        let expected_board = {
+            let sheet = self.sheet()?;
+            if sheet.tools.busy() {
+                return Err("Finish or cancel the active tool first.".into());
+            }
+            sheet.doc.turn()?;
+            sheet.doc.path().to_owned()
+        };
+        let prompt = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Import Netlist (.net)".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let chosen = match prompt.await {
+                Ok(Ok(Some(mut paths))) => paths.pop(),
+                _ => None,
+            };
+            let Some(path) = chosen else { return };
+            let _ = this.update(cx, |this, cx| {
+                if this.mode() != EditorMode::Pcb
+                    || this
+                        .sheet()
+                        .map(|s| s.doc.path() != expected_board.as_path())
+                        .unwrap_or(true)
+                {
+                    return;
+                }
+                this.open_import_netlist_dialog(path);
+                cx.notify();
+            });
+        })
+        .detach();
+        Ok(())
+    }
+
+    fn open_import_netlist_dialog(&mut self, path: PathBuf) {
+        self.update_pcb_dialog.is_open = true;
+        self.update_pcb_dialog.netlist_path = Some(path);
+        // Keep `delete_extra` off by default so importing a partial netlist never removes footprints unexpectedly.
+        self.update_pcb_dialog.options =
+            crate::engine::UpdateOptions { relink: false, delete_extra: false, replace: true };
+        self.refresh_update_preview();
+    }
+
+    fn start_import_specctra_session(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        if self.mode() != EditorMode::Pcb {
+            return Err("Import Specctra Session is only available in the PCB Editor.".into());
+        }
+        let expected_board = {
+            let sheet = self.sheet()?;
+            if sheet.tools.busy() {
+                return Err("Finish or cancel the active tool first.".into());
+            }
+            sheet.doc.turn()?;
+            sheet.doc.path().to_owned()
+        };
+        let prompt = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Import Specctra Session (.ses)".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let chosen = match prompt.await {
+                Ok(Ok(Some(mut paths))) => paths.pop(),
+                _ => None,
+            };
+            let Some(path) = chosen else { return };
+            let text = std::fs::read_to_string(&path);
+            let _ = this.update(cx, |this, cx| {
+                if this.mode() != EditorMode::Pcb
+                    || this
+                        .sheet()
+                        .map(|s| s.doc.path() != expected_board.as_path())
+                        .unwrap_or(true)
+                {
+                    return;
+                }
+                let res = match text {
+                    Ok(contents) => this.import_specctra_session_text(&contents, false),
+                    Err(e) => Err(format!("Could not read {}: {e}", path.display())),
+                };
+                this.say(res);
+                cx.notify();
+            });
+        })
+        .detach();
+        Ok(())
+    }
+
+    fn import_specctra_session_text(&mut self, ses_text: &str, confirmed: bool) -> Result<(), String> {
+        if self.mode() != EditorMode::Pcb {
+            return Err("Import Specctra Session is only available in the PCB Editor.".into());
+        }
+        let _turn = crate::engine::person_turn();
+        let (plan, edits, board_path, revision, ask_prompt) = {
+            let sheet = self.sheet()?;
+            if sheet.doc.behind()? {
+                return Err(
+                    "The board changed in another turn; refresh before importing a Specctra session."
+                        .into(),
+                );
+            }
+            let board_path = sheet.doc.path().to_owned();
+            let revision = sheet.doc.revision();
+            let board_text = sheet.doc.text()?;
+            let board_sexpr = crate::editors::sexpr::parse(&board_text)
+                .map_err(|e| format!("Could not parse board S-expression: {e}"))?;
+            let board_version = sheet
+                .doc
+                .board_version()
+                .ok()
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(20261031);
+            let (default_drill_nm, net_drills) =
+                crate::engine::specctra_ses::load_project_via_drills(sheet.doc.path());
+            let plan = crate::engine::specctra_ses::plan_specctra_session_import(
+                &board_sexpr,
+                ses_text,
+                default_drill_nm,
+                &net_drills,
+            )?;
+            if !confirmed && plan.needs_confirmation() {
+                let prompt = plan.confirmation_prompt();
+                (plan, Vec::new(), board_path, revision, Some(prompt))
+            } else {
+                if plan.removed_without_uuid > 0 {
+                    return Err(
+                        "Board contains unlocked tracks/vias without UUIDs; save and reload the board before importing a Specctra session."
+                            .into(),
+                    );
+                }
+                let mut edits = Vec::new();
+                let mut delete_ids = Vec::with_capacity(plan.removed_uuids.len());
+                for u in &plan.removed_uuids {
+                    let id = sheet
+                        .doc
+                        .find(u)
+                        .map_err(|e| format!("Could not resolve unlocked item {u}: {e}"))?;
+                    delete_ids.push(id);
+                }
+                if !delete_ids.is_empty() {
+                    edits.push(Edit::Delete { ids: delete_ids });
+                }
+                for mv in &plan.footprint_moves {
+                    if mv.uuid.is_empty() {
+                        return Err(format!(
+                            "Footprint '{}' has no UUID; save and reload the board before importing a Specctra session.",
+                            mv.reference
+                        ));
+                    }
+                    let fp_id = sheet
+                        .doc
+                        .find(&mv.uuid)
+                        .map_err(|e| format!("Could not resolve footprint '{}': {e}", mv.reference))?;
+                    let dx = (mv.pos_nm.0 - mv.current_pos_nm.0) as f64 / 1e6;
+                    let dy = (mv.pos_nm.1 - mv.current_pos_nm.1) as f64 / 1e6;
+                    if dx.abs() > 1e-9 || dy.abs() > 1e-9 {
+                        edits.push(Edit::Move {
+                            ids: vec![fp_id],
+                            delta: [dx, dy],
+                        });
+                    }
+                    let center = [mv.pos_nm.0 as f64 / 1e6, mv.pos_nm.1 as f64 / 1e6];
+                    if mv.flip_needed {
+                        edits.push(Edit::Flip {
+                            ids: vec![fp_id],
+                            center,
+                            mirror: Default::default(),
+                        });
+                    }
+                    let after_rot = if mv.flip_needed {
+                        (180.0 - mv.current_rot_deg).rem_euclid(360.0)
+                    } else {
+                        mv.current_rot_deg.rem_euclid(360.0)
+                    };
+                    let delta_rot = (mv.rotation_deg.rem_euclid(360.0) - after_rot).rem_euclid(360.0);
+                    if delta_rot > 1e-6 && (360.0 - delta_rot) > 1e-6 {
+                        edits.push(Edit::Rotate {
+                            ids: vec![fp_id],
+                            center,
+                            degrees: delta_rot,
+                        });
+                    }
+                }
+                if plan.total_added() > 0 {
+                    let clip =
+                        crate::engine::specctra_ses::build_routes_clip(&plan, board_version);
+                    edits.push(Edit::Paste {
+                        text: clip,
+                        from: [0.; 2],
+                        to: [0.; 2],
+                        numbers: None,
+                    });
+                }
+                (plan, edits, board_path, revision, None)
+            }
+        };
+        if let Some(prompt) = ask_prompt {
+            self.ask(
+                Ask::ConfirmSpecctraImport {
+                    board_path,
+                    revision,
+                    ses_text: ses_text.to_owned(),
+                    prompt,
+                },
+                "yes",
+            );
+            return Ok(());
+        }
+        let saved_selection = self.sheet().ok().map(|s| s.tools.selection.clone());
+        if let Ok(sheet) = self.sheet() {
+            sheet.tools.selection.clear();
+        }
+        if !edits.is_empty() {
+            if let Err(e) = self.apply_together(&edits) {
+                if let (Some(chosen), Ok(sheet)) = (saved_selection, self.sheet()) {
+                    sheet.tools.selection = chosen;
+                }
+                return Err(e);
+            }
+        }
+        self.message = Some(plan.summary());
+        Ok(())
+    }
+
+    fn start_convert_image_to_outlines(&mut self) -> Result<(), String> {
+        let mode = self.mode();
+        let board = match mode {
+            EditorMode::Pcb => true,
+            EditorMode::Schematic => false,
+            _ => {
+                return Err(
+                    "Convert Image to Outlines is only available in the PCB and Schematic editors."
+                        .into(),
+                );
+            }
+        };
+        let sheet = self.sheet()?;
+        if sheet.tools.selection.len() != 1 {
+            return Err("Select a single reference image to convert to outlines.".into());
+        }
+        let image_id = *sheet.tools.selection.iter().next().unwrap();
+        let image_uuid = sheet.doc.uuid(image_id)?;
+        let doc_path = sheet.doc.path().to_owned();
+        let revision = sheet.doc.revision();
+        let text = sheet.doc.text()?;
+        let root = crate::editors::sexpr::parse(&text)
+            .map_err(|e| format!("Could not parse document S-expression: {e}"))?;
+        let img_node = root
+            .all("image")
+            .find(|n| {
+                n.get("uuid")
+                    .is_some_and(|u| u.arg(0).eq_ignore_ascii_case(&image_uuid))
+            })
+            .ok_or("Select a single reference image to convert to outlines.")?;
+        let legacy_dpi = board
+            && root
+                .get("version")
+                .and_then(|v| v.arg(0).parse::<i64>().ok())
+                .is_some_and(|v| v < 20260623);
+        let parsed =
+            crate::engine::image_outlines::parse_image_node_with_dpi(img_node, legacy_dpi)?;
+        let (layer_entries, default_layer_idx) = if board {
+            let entries = crate::engine::image_outlines::board_layer_table(&root);
+            if entries.is_empty() {
+                return Err("Board has no layers defined in its (layers ...) table.".into());
+            }
+            let preferred = parsed.layer.as_deref().unwrap_or("F.SilkS");
+            let idx = entries
+                .iter()
+                .position(|(canon, _)| canon == preferred)
+                .or_else(|| entries.iter().position(|(canon, _)| canon == "F.SilkS"))
+                .unwrap_or(0);
+            (entries, idx)
+        } else {
+            (Vec::new(), 0)
+        };
+        self.bulk = Some(bulk::Form::convert_image_to_outlines_form(
+            board,
+            doc_path,
+            revision,
+            image_uuid,
+            layer_entries,
+            default_layer_idx,
+        ));
+        Ok(())
+    }
+
+    fn apply_convert_image_to_outlines(&mut self) -> Result<(), String> {
+        let _turn = crate::engine::person_turn();
+        let Some(form) = self.bulk.as_ref() else {
+            return Ok(());
+        };
+        let Some((board, expected_path, expected_rev, image_uuid)) =
+            form.convert_image_to_outlines_meta()
+        else {
+            return Err("No Convert Image to Outlines form is open.".into());
+        };
+        let (threshold_fraction, invert, chosen_layer) =
+            form.convert_image_to_outlines_values()?;
+        let expected_mode = if board {
+            EditorMode::Pcb
+        } else {
+            EditorMode::Schematic
+        };
+        if self.mode() != expected_mode {
+            return Err("Active editor changed; reopen Convert Image to Outlines.".into());
+        }
+        let (image_id, clip, outline_count) = {
+            let sheet = self.sheet()?;
+            if sheet.doc.path() != expected_path.as_path()
+                || sheet.doc.revision() != expected_rev
+                || sheet.doc.behind()?
+            {
+                return Err(
+                    "The document changed while Convert Image to Outlines was open; reopen and retry."
+                        .into(),
+                );
+            }
+            let image_id = sheet
+                .doc
+                .find(&image_uuid)
+                .map_err(|_| "The selected image is no longer present in the document.".to_string())?;
+            if !sheet.doc.uuid(image_id)?.eq_ignore_ascii_case(&image_uuid) {
+                return Err("The selected image UUID no longer matches.".into());
+            }
+            let text = sheet.doc.text()?;
+            let root = crate::editors::sexpr::parse(&text)
+                .map_err(|e| format!("Could not parse document S-expression: {e}"))?;
+            let img_node = root
+                .all("image")
+                .find(|n| {
+                    n.get("uuid")
+                        .is_some_and(|u| u.arg(0).eq_ignore_ascii_case(&image_uuid))
+                })
+                .ok_or("The selected image is no longer present in the document.")?;
+            let legacy_dpi = board && sheet.doc.board_version().is_ok_and(|v| v < 20260623);
+            let parsed =
+                crate::engine::image_outlines::parse_image_node_with_dpi(img_node, legacy_dpi)?;
+            let traced = crate::engine::image_outlines::trace_image_to_outlines(
+                &parsed,
+                threshold_fraction,
+                invert,
+            )?;
+            if traced.outlines.is_empty() {
+                return Err("No shapes to trace at this threshold.".into());
+            }
+            let clip = if board {
+                let valid_layers = crate::engine::image_outlines::board_layer_table(&root);
+                let layer = chosen_layer
+                    .as_deref()
+                    .ok_or("No valid board layer selected.")?;
+                if !valid_layers.iter().any(|(canon, _)| canon == layer) {
+                    return Err(format!(
+                        "Layer '{layer}' is not defined in this board's (layers ...) table."
+                    ));
+                }
+                let board_version = sheet
+                    .doc
+                    .board_version()
+                    .ok()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(20261031);
+                crate::engine::image_outlines::build_pcb_outlines_clip(
+                    &traced.outlines,
+                    layer,
+                    board_version,
+                )?
+            } else {
+                crate::engine::image_outlines::build_sch_outlines_clip(&traced.outlines)?
+            };
+            (image_id, clip, traced.outlines.len())
+        };
+        let edits = vec![
+            Edit::Delete {
+                ids: vec![image_id],
+            },
+            Edit::Paste {
+                text: clip,
+                from: [0.0, 0.0],
+                to: [0.0, 0.0],
+                numbers: None,
+            },
+        ];
+        let saved_selection = self.sheet().ok().map(|s| s.tools.selection.clone());
+        if let Ok(sheet) = self.sheet() {
+            sheet.tools.selection.clear();
+        }
+        if let Err(e) = self.apply_together(&edits) {
+            if let (Some(chosen), Ok(sheet)) = (saved_selection, self.sheet()) {
+                sheet.tools.selection = chosen;
+            }
+            return Err(e);
+        }
+        self.message = Some(format!(
+            "Added {} shape{}.",
+            outline_count,
+            if outline_count == 1 { "" } else { "s" }
+        ));
+        Ok(())
+    }
+
+    fn start_copper_thieving_zone(&mut self) -> Result<(), String> {
+        if self.mode() != EditorMode::Pcb {
+            return Err("Draw Copper Thieving Zone is only available in the PCB Editor.".into());
+        }
+        let sheet = self.sheet()?;
+        if !sheet.tools.layer.ends_with(".Cu") {
+            return Err("Copper thieving needs a copper layer — switch to a copper layer first.".into());
+        }
+        if let Ok(ver) = sheet.doc.board_version() {
+            if ver < 20260513 {
+                return Err(
+                    "This board's file is from before copper thieving. Save it in the newest KiCad first."
+                        .into(),
+                );
+            }
+        }
+        sheet.tools.zone.keepout = None;
+        sheet.tools.zone.thieving = true;
+        sheet.tools.set_mode(Mode::Zone);
+        if sheet.scene.veiled & canvas::class::ZONES != 0 {
+            sheet.scene.veiled &= !canvas::class::ZONES;
+            if let Some(obj) = self.ui.layers.objects.iter_mut().find(|o| o.name == "Zones") {
+                obj.visible = true;
+            }
+        }
+        self.message =
+            Some("Copper thieving zone · Click corners, double-click or End to close".into());
+        Ok(())
+    }
+
+    /// Apply a sequence of board edits as a single atomic Undo/Redo step, rolling back all
+    /// prior edits in the batch if any step fails.
+    fn apply_together(&mut self, edits: &[Edit]) -> Result<(), String> {
+        if edits.is_empty() {
+            return Ok(());
+        }
+        let _turn = crate::engine::person_turn();
+        let mode = self.mode();
+        let earlier = self.sheet()?.doc.history().last();
+        let (last, chosen) = (
+            self.last_made.clone(),
+            self.sheet()?.tools.selection.clone(),
+        );
+        crate::engine::steps::together(|| {
+            for edit in edits {
+                if let Err(e) = self.apply_edits(std::slice::from_ref(edit)) {
+                    if let Ok(sheet) = self.sheet() {
+                        if rollback_together_step(&mut sheet.doc, earlier)? {
+                            sheet.refresh()?;
+                        }
+                    }
+                    self.last_made = last;
+                    if let Ok(sheet) = self.sheet() {
+                        sheet.tools.selection = chosen;
+                    }
+                    let _ = self.refresh(mode);
+                    return Err(e);
+                }
+            }
+            Ok(())
+        })
+    }
+
     // Input
 
     fn ask(&mut self, ask: Ask, value: impl Into<String>) {
+        self.sizes_before = None;
         let choices = match &ask {
             Ask::Property { id, fields, index } if self.mode() == EditorMode::Schematic => {
                 let (key, now) = &fields[*index];
@@ -2773,6 +6916,7 @@ impl KicadBloodPane {
             Ask::Label(LabelKind::Flag) => self.class_names(),
             Ask::SheetFile { .. } => self.sheet_files(),
             Ask::Unfold { nets, .. } => nets.clone(),
+            Ask::PartToMove { parts } => parts.clone(),
             Ask::SwapPin { with, .. } => with.iter().map(|w| w.0.clone()).collect(),
             Ask::ClassName { .. } => self.class_names().into_iter().chain(["Default".to_owned()]).collect(),
             Ask::SheetPin { inside } => inside.iter().map(|l| l.0.clone()).collect(),
@@ -2816,7 +6960,14 @@ impl KicadBloodPane {
         self.message = None;
         self.focus.focus(window);
         let mils = self.ui.status_bar.use_mils;
-        if let Ok(sheet) = self.sheet() {
+        if option == Opt::StartingWidth {
+            // The check box is the same as the command, which knows the sizes in Board Setup.
+            let done = self.turn_starting_width();
+            self.say(done);
+        } else if let Opt::ArcBy(by) = option {
+            let done = self.draw_arcs(Some(by), window, cx);
+            self.say(done);
+        } else if let Ok(sheet) = self.sheet() {
             if option.press(&mut sheet.tools) {
                 self.prompt = None;
             } else {
@@ -2834,33 +6985,132 @@ impl KicadBloodPane {
         sheet.tools.follow_layer();
         Ok(())
     }
-    fn set_option(&mut self, option: &Opt, value: &str) {
+    /// Whether it was taken.
+    fn set_option(&mut self, option: &Opt, value: &str) -> bool {
         let result = self.sheet().and_then(|s| {
             if *option == Opt::Another && !value.is_empty() && !tool_options::other_layers(&s.tools, &s.layers).iter().any(|l| l == value) {
                 return Err(format!("{value} is not another layer without copper"));
             }
             option.set(&mut s.tools, value)
         });
+        // What is being drawn may fit now, or not any more.
+        let result = result.and_then(|_| self.sized_anew());
+        let taken = result.is_ok();
         self.say(result);
+        taken
     }
     fn answer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(prompt) = self.prompt.take() else { return };
+        let before = self.sizes_before.take();
         let new_net = prompt.makes_net();
         let (value, typed, ask) = (prompt.answer(), prompt.value, prompt.ask);
-        if value.is_empty() && !matches!(ask, Ask::Property { .. } | Ask::Option(_) | Ask::With { .. }) {
+        if value.is_empty()
+            && !matches!(
+                ask,
+                Ask::Property { .. }
+                    | Ask::Option(_)
+                    | Ask::With { .. }
+                    | Ask::MicrowaveInductorLength { .. }
+                    | Ask::MicrowaveInductorValue { .. }
+            )
+        {
             return;
         }
         let place = if self.mode() == EditorMode::Schematic { Mode::PlaceSymbol } else { Mode::PlaceFootprint };
         let mode = match ask {
             Ask::Label(kind) => Mode::Label { text: value, kind },
             Ask::Text => Mode::Text(value),
+            Ask::Comment(draft) => {
+                let result = self.send_comment(*draft, value, cx);
+                return self.say(result);
+            }
             Ask::ClassNets { .. } => return self.ask_class_name(value),
+            Ask::PartToMove { .. } => {
+                let result = self.carry_part(&value);
+                return self.say(result);
+            }
             Ask::ClassName { pattern } => {
                 let result = self.assign_class(&pattern, &value);
+                if result.is_ok() {
+                    self.project_written(cx);
+                }
                 return self.say(result);
             }
             Ask::Picture => {
                 let result = self.hold_picture(std::path::Path::new(value.trim()));
+                return self.say(result);
+            }
+            Ask::Board => {
+                let result = self.append_file(PathBuf::from(value.trim()), cx);
+                return self.say(result);
+            }
+            Ask::ImportSheet => {
+                let result = self.import_sheet_file(PathBuf::from(value.trim()), cx);
+                return self.say(result);
+            }
+            Ask::MicrowaveSize(kind) => {
+                let result = self.finish_microwave_size(kind, &value);
+                return self.say(result);
+            }
+            Ask::MicrowaveArcAngle { radius_nm } => {
+                let result = self.finish_microwave_arc_angle(radius_nm, &value);
+                return self.say(result);
+            }
+            Ask::MicrowaveInductorLength {
+                start_nm,
+                end_nm,
+                track_width_nm,
+            } => {
+                let result = self.finish_microwave_inductor_length(
+                    start_nm,
+                    end_nm,
+                    track_width_nm,
+                    &value,
+                );
+                return self.say(result);
+            }
+            Ask::MicrowaveInductorValue {
+                start_nm,
+                end_nm,
+                length_nm,
+                track_width_nm,
+            } => {
+                let result = self.finish_microwave_inductor_value(
+                    start_nm,
+                    end_nm,
+                    length_nm,
+                    track_width_nm,
+                    &value,
+                );
+                return self.say(result);
+            }
+            Ask::ConfirmSpecctraImport {
+                board_path,
+                revision,
+                ses_text,
+                ..
+            } => {
+                let confirmed = value.trim().eq_ignore_ascii_case("yes")
+                    || value.trim().eq_ignore_ascii_case("y");
+                if !confirmed {
+                    self.message = Some("Specctra session import cancelled.".into());
+                    return;
+                }
+                let _turn = crate::engine::person_turn();
+                let still_same = self
+                    .sheet()
+                    .map(|s| {
+                        s.doc.path() == board_path.as_path()
+                            && s.doc.revision() == revision
+                            && !s.doc.behind().unwrap_or(true)
+                    })
+                    .unwrap_or(false);
+                if !still_same {
+                    return self.say(Err(
+                        "The board changed while waiting for confirmation; import cancelled.".into(),
+                    ));
+                }
+                let result = self.import_specctra_session_text(&ses_text, true);
                 return self.say(result);
             }
             Ask::Unfold { nets, .. } if !nets.contains(&value) => return self.say(Err(format!("{value} is not in this bus"))),
@@ -2888,13 +7138,18 @@ impl KicadBloodPane {
                 let result = self.open_parts(Some(value));
                 return self.say(result);
             }
-            Ask::Option(option) => return self.set_option(&option, &value),
+            Ask::Option(option) => {
+                if !self.set_option(&option, &value) && before.is_some() {
+                    self.ask_again(option, value, before);
+                }
+                return;
+            }
             Ask::Replace(lines) => {
                 let result = self.ask_with(value, lines);
                 return self.say(result);
             }
-            Ask::With { old, .. } => {
-                let result = self.replace(&old, &value);
+            Ask::With { old, lines } => {
+                let result = self.replace(&old, &value, &lines);
                 return self.say(result);
             }
             Ask::Find => {
@@ -2904,6 +7159,14 @@ impl KicadBloodPane {
             Ask::PlanNets { .. } | Ask::PlanNet { .. } | Ask::PlanNote { .. } | Ask::PlanSplit { .. } => return self.plan_answer(ask, value),
             Ask::Mend(how) => {
                 let result = self.mend_answer(how, &value);
+                return self.say(result);
+            }
+            Ask::SelectOnSheet(sheets) => {
+                let result = self.select_on_sheet_answer(&sheets, &value);
+                return self.say(result);
+            }
+            Ask::FilterSelection => {
+                let result = self.filter_selection_answer(&value);
                 return self.say(result);
             }
             Ask::ViaTo { sort, raw, at } => {
@@ -2924,6 +7187,10 @@ impl KicadBloodPane {
             }
             Ask::SaveAs => {
                 let result = self.save_under(PathBuf::from(value));
+                return self.say(result);
+            }
+            Ask::SaveCopy => {
+                let result = self.save_copy_under(PathBuf::from(value));
                 return self.say(result);
             }
             Ask::Property { id, fields, index } => {
@@ -2974,6 +7241,7 @@ impl KicadBloodPane {
         self.save_as(self.mode(), path)
     }
     fn save_as(&mut self, mode: EditorMode, path: PathBuf) -> Result<(), String> {
+        self.settle_saves()?;
         let sheet = self.sheets.get_mut(&mode).ok_or("That document is not open")?;
         // By the name it has now, which another view may have changed.
         let _turn = sheet.doc.turn()?;
@@ -3036,6 +7304,11 @@ impl KicadBloodPane {
             || self.ui.command_palette.is_open
             || self.symbol_browser.is_open
             || (self.ui.nets.is_open && self.ui.nets.typing && self.mode() == EditorMode::Pcb)
+            || (self.design_blocks.is_open && self.design_blocks.search_focused && matches!(self.mode(), EditorMode::Schematic | EditorMode::Pcb))
+            || self.design_blocks.properties_dialog.is_some()
+            || self.design_blocks.sheet_dialog.is_some()
+            || self.design_blocks.save_sheet_dialog.is_some()
+            || (self.navigator.typing() && self.mode() == EditorMode::Schematic)
             || self.fields.is_some()
             || self.assign.is_some()
             || self.printing.is_some()
@@ -3054,6 +7327,12 @@ impl KicadBloodPane {
             let s = ch.to_string();
             if self.page_settings.is_some() {
                 self.page_key("", false, false, Some(&s), cx);
+            } else if let Some(dlg) = &mut self.design_blocks.properties_dialog {
+                let _ = dlg.key("", false, Some(&s));
+            } else if let Some(dlg) = &mut self.design_blocks.sheet_dialog {
+                let _ = dlg.key("", Some(&s), false);
+            } else if let Some(dlg) = &mut self.design_blocks.save_sheet_dialog {
+                let _ = dlg.key("", Some(&s), false);
             } else if self.variables.is_some() {
                 self.variables_key("", false, false, Some(&s), cx);
             } else if self.bulk.is_some() {
@@ -3066,6 +7345,13 @@ impl KicadBloodPane {
                 self.symbol_browser_key("", Some(s), window, cx);
             } else if self.ui.nets.is_open && self.ui.nets.typing && self.mode() == EditorMode::Pcb {
                 let _ = self.ui.nets.key("", Some(&s));
+            } else if self.design_blocks.is_open && self.design_blocks.search_focused && matches!(self.mode(), EditorMode::Schematic | EditorMode::Pcb) {
+                let (_, sel_changed) = self.design_blocks.key("", Some(&s));
+                if sel_changed {
+                    self.spawn_design_block_preview(cx);
+                }
+            } else if self.navigator.typing() && self.mode() == EditorMode::Schematic {
+                let _ = self.navigator.key("", Some(&s));
             } else if self.fields.is_some() {
                 self.fields_key("", false, false, Some(&s), cx);
             } else if self.assign.is_some() {
@@ -3085,7 +7371,24 @@ impl KicadBloodPane {
         true
     }
 
+    fn note_canvas_input(&mut self) {
+        let kind = match self.mode() {
+            EditorMode::Pcb => Some(1u8),
+            EditorMode::Schematic => Some(2u8),
+            EditorMode::Symbol => Some(3u8),
+            EditorMode::Footprint => Some(4u8),
+            EditorMode::Viewer3D => Some(5u8),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            self.events.canvas_input(kind, Instant::now());
+        }
+    }
+
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.overlaid() {
+            self.note_canvas_input();
+        }
         let k = &event.keystroke;
         let m = k.modifiers;
         let cmd = if cfg!(target_os = "macos") { m.platform } else { m.control };
@@ -3094,6 +7397,62 @@ impl KicadBloodPane {
         cx.notify();
         if self.page_settings.is_some() {
             return self.page_key(&k.key, cmd, m.shift, typed.as_deref(), cx);
+        }
+        if let Some(dlg) = &mut self.design_blocks.properties_dialog {
+            if let Some(save) = dlg.key(&k.key, m.shift, typed.as_deref()) {
+                if save {
+                    self.save_design_block_properties(cx);
+                } else {
+                    self.design_blocks.properties_dialog = None;
+                    self.refocus = true;
+                }
+            }
+            return;
+        }
+        if let Some(dlg) = &self.design_blocks.delete_dialog {
+            if !dlg.busy {
+                match k.key.as_str() {
+                    "escape" => {
+                        self.design_blocks.delete_dialog = None;
+                        self.refocus = true;
+                    }
+                    "enter" => self.confirm_design_block_delete(cx),
+                    _ => {}
+                }
+            }
+            return;
+        }
+        if let Some(dlg) = &mut self.design_blocks.sheet_dialog {
+            if let Some(action) = dlg.key(&k.key, typed.as_deref(), m.shift) {
+                self.handle_design_block_panel_action(action, window, cx);
+            }
+            return;
+        }
+        if let Some(dlg) = &mut self.design_blocks.save_sheet_dialog {
+            if let Some(action) = dlg.key(&k.key, typed.as_deref(), m.shift) {
+                self.handle_design_block_panel_action(action, window, cx);
+            }
+            return;
+        }
+        if self.design_blocks.apply_progress.is_some() {
+            if k.key == "escape" {
+                self.handle_design_block_panel_action(
+                    DesignBlockPanelAction::CancelApplyLayout,
+                    window,
+                    cx,
+                );
+            }
+            return;
+        }
+        if self.design_blocks.apply_summary.is_some() {
+            if matches!(k.key.as_str(), "escape" | "enter") {
+                self.handle_design_block_panel_action(
+                    DesignBlockPanelAction::CloseApplySummary,
+                    window,
+                    cx,
+                );
+            }
+            return;
         }
         if self.sync_pins.is_some() {
             return self.sync_key(&k.key, cmd, m.shift, cx);
@@ -3104,7 +7463,10 @@ impl KicadBloodPane {
         if self.bulk.is_some() {
             return self.bulk_key(&k.key, cmd, m.shift, typed.as_deref(), cx);
         }
-        if self.prompt.is_some() {
+        if let Some(prompt) = &mut self.prompt {
+            if k.key == "enter" && m.shift && matches!(prompt.ask, Ask::Comment(_)) {
+                return prompt.value.push('\n');
+            }
             return self.prompt_key(&k.key, typed, window, cx);
         }
         if self.ui.command_palette.is_open {
@@ -3120,6 +7482,21 @@ impl KicadBloodPane {
             return self.symbol_browser_key(&k.key, typed, window, cx);
         }
         if self.ui.nets.is_open && self.ui.nets.typing && self.mode() == EditorMode::Pcb && self.ui.nets.key(&k.key, typed.as_deref()) {
+            return;
+        }
+        if self.design_blocks.is_open
+            && self.design_blocks.search_focused
+            && matches!(self.mode(), EditorMode::Schematic | EditorMode::Pcb)
+        {
+            let (handled, sel_changed) = self.design_blocks.key(&k.key, typed.as_deref());
+            if sel_changed {
+                self.spawn_design_block_preview(cx);
+            }
+            if handled {
+                return;
+            }
+        }
+        if self.navigator.typing() && self.mode() == EditorMode::Schematic && self.navigator.key(&k.key, typed.as_deref()) {
             return;
         }
         if self.annotate_dialog.is_open {
@@ -3140,6 +7517,9 @@ impl KicadBloodPane {
         }
         if self.statistics.is_some() {
             return self.statistics_key(&k.key, cmd, cx);
+        }
+        if self.resolution.is_some() {
+            return self.resolution_key(&k.key, cmd, cx);
         }
         if self.back_annotation.is_some() {
             return self.back_annotation_key(&k.key, cx);
@@ -3169,12 +7549,29 @@ impl KicadBloodPane {
         }
         if self.spice_sim.is_open {
             if k.key == "escape" {
+                self.cancel_spice_simulation();
                 self.spice_sim.is_open = false;
-                self.spice_sim.running = false;
-                self.spice_run_seq = self.spice_run_seq.wrapping_add(1);
                 self.refocus = true;
+                cx.notify();
+            } else if (m.control || m.platform) && !m.alt && k.key.eq_ignore_ascii_case("k") {
+                self.ui.command_palette.open_scoped("sim.");
+                cx.notify();
             }
             return;
+        }
+        if !self.libraries.contains_key(&self.mode()) {
+            let path = self.sheet().ok().map(|s| s.doc.path().to_owned());
+            let frame = path
+                .as_deref()
+                .and_then(|p| self.frame_at(p, cx))
+                .or_else(|| {
+                    (self.mode() == EditorMode::Viewer3D)
+                        .then(|| self.frames(cx).into_iter().find(|f| f.kind == 5 && f.shown))
+                        .flatten()
+                });
+            if self.events.forward_reserved_key(frame.as_ref(), &k.key, m.control, m.alt, m.shift, m.platform) {
+                return;
+            }
         }
         if self.mode() == EditorMode::Schematic {
             if m.alt && k.key == "backspace" {
@@ -3201,9 +7598,30 @@ impl KicadBloodPane {
         let kind = if self.mode() == EditorMode::Schematic { Kind::Schematic } else { Kind::Pcb };
         // The other pages have keys of their own.
         let drawing = matches!(self.mode(), EditorMode::Schematic | EditorMode::Pcb);
-        let command = keymap::command(kind, &k.key, cmd, m.shift, m.alt);
+        let mut command = keymap::command(kind, &k.key, cmd, m.shift, m.alt);
+        if kind == Kind::Pcb && self.sheet().is_ok_and(|s| s.tools.routing()) {
+            // These mean something else while a track is drawn.
+            command = command.map(|c| match c {
+                Command::Flip => Command::AttemptFinish,
+                Command::Export => Command::RouteFromEnd,
+                c => c,
+            });
+        }
+        if kind == Kind::Pcb && self.sheet().is_ok_and(|s| s.tools.draws_lines()) {
+            command = command.map(|c| line_width::while_drawing(c, cmd));
+        }
+        if kind == Kind::Pcb && drawing && self.sheet().is_ok_and(|s| matches!(s.tools.mode(), Mode::Route | Mode::Pair)) {
+            command = corner_modes::while_routing(&k.key, cmd, m.shift, m.alt).or(command);
+        }
+        if kind == Kind::Pcb && drawing && cmd && k.key == "," && self.sheet().is_ok_and(|s| matches!(s.tools.mode(), Mode::Match(_))) {
+            let opened = self.open_matching();
+            self.say(opened);
+            self.sync();
+            return cx.notify();
+        }
         // Esc first ends what the person is doing, then the review.
-        if command == Some(Command::Cancel) && drawing && self.drop_origin() {
+        if command == Some(Command::Cancel) && drawing && (self.step_back_axis() || self.step_back_inductor() || self.drop_origin_on_escape()) {
+            self.sync();
             return cx.notify();
         }
         if command == Some(Command::Cancel) && drawing && self.review_is_last() {
@@ -3234,7 +7652,24 @@ impl KicadBloodPane {
         let Some(prompt) = &mut self.prompt else { return };
         self.pictured.over = None;
         match key {
-            "escape" => self.prompt = None,
+            "escape" => {
+                let cancelled = self.prompt.take();
+                if matches!(
+                    cancelled.as_ref().map(|p| &p.ask),
+                    Some(Ask::MicrowaveInductorLength { .. } | Ask::MicrowaveInductorValue { .. })
+                ) {
+                    self.begin_wait(origins::Waits::Inductor(microwave::InductorPick::default()));
+                    self.message = Some(microwave::INDUCTOR_FIRST.into());
+                } else if matches!(
+                    cancelled.as_ref().map(|p| &p.ask),
+                    Some(Ask::MicrowaveSize(_) | Ask::MicrowaveArcAngle { .. })
+                ) {
+                    self.message = None;
+                }
+                let back = self.put_sizes_back();
+                self.say(back);
+                self.sync();
+            }
             "enter" => {
                 self.answer(window, cx);
                 self.sync();
@@ -3250,7 +7685,11 @@ impl KicadBloodPane {
             "tab" => {
                 if let Ask::Option(option) = prompt.ask.clone() {
                     let value = prompt.answer();
-                    self.set_option(&option, &value);
+                    let before = self.sizes_before.take();
+                    if !self.set_option(&option, &value) && before.is_some() {
+                        self.ask_again(option, value, before);
+                        return self.sync();
+                    }
                     let (board, mils) = (self.mode() == EditorMode::Pcb, self.ui.status_bar.use_mils);
                     let Ok(sheet) = self.sheet() else { return };
                     let all = tool_options::typed(&sheet.tools, board);
@@ -3258,6 +7697,7 @@ impl KicadBloodPane {
                     if let Some(next) = all.get(next).cloned() {
                         let value = next.value(&mut sheet.tools, mils);
                         self.ask(Ask::Option(next), value);
+                        self.sizes_before = before;
                     }
                     self.sync();
                 } else if let Ask::Property { id, fields, index } = prompt.ask.clone() {
@@ -3277,7 +7717,22 @@ impl KicadBloodPane {
             _ => {
                 if let Some(typed) = typed {
                     // The first key replaces the value there was. Backspace edits it instead.
-                    if matches!(prompt.ask, Ask::Option(_) | Ask::Property { .. } | Ask::SheetPage { .. } | Ask::SheetFile { .. } | Ask::SheetPin { .. } | Ask::Unfold { .. } | Ask::SwapPin { .. } | Ask::ClassName { .. }) && !prompt.typed {
+                    if matches!(
+                        prompt.ask,
+                        Ask::Option(_)
+                            | Ask::Property { .. }
+                            | Ask::SheetPage { .. }
+                            | Ask::SheetFile { .. }
+                            | Ask::SheetPin { .. }
+                            | Ask::Unfold { .. }
+                            | Ask::SwapPin { .. }
+                            | Ask::ClassName { .. }
+                            | Ask::MicrowaveSize(_)
+                            | Ask::MicrowaveArcAngle { .. }
+                            | Ask::MicrowaveInductorLength { .. }
+                            | Ask::MicrowaveInductorValue { .. }
+                    ) && !prompt.typed
+                    {
                         prompt.value.clear();
                     }
                     prompt.value.push_str(&typed);
@@ -3321,12 +7776,14 @@ impl KicadBloodPane {
         self.ui.status_bar.takeover_banner = None;
         // Anything but a step or a look around gives up a turn by hand.
         let goes_on = matches!(command, Command::Rotate | Command::RotateBack | Command::RotateFreely | Command::ZoomIn | Command::ZoomOut | Command::Fit
-            | Command::FitSelection | Command::GridNext | Command::GridPrevious | Command::Units | Command::ResetOrigin | Command::Comment);
+            | Command::FitSelection | Command::GridNext | Command::GridPrevious | Command::Units | Command::ResetOrigin | Command::Comment | Command::LineMode(_) | Command::ArcMode(_) | Command::TurnArc | Command::DrawArcs(None));
         if !goes_on && let Ok(sheet) = self.sheet() && sheet.tools.turning().is_some() {
             sheet.tools.cancel();
         }
+        let drawn = self.sheet().is_ok_and(|s| s.tools.routing());
         let result = self.run_inner(command, window, cx);
-        self.say(result);
+        let on = self.keep_routing(command, drawn);
+        self.say(result.and(on));
         self.sync();
         cx.notify();
     }
@@ -3347,6 +7804,10 @@ impl KicadBloodPane {
                     library.update(cx, |l, cx| l.redo(cx));
                     Ok(())
                 },
+                TurnArc => return {
+                    library.update(cx, |l, cx| l.turn_arc(cx));
+                    Ok(())
+                },
                 ImportGraphics => return {
                     library.update(cx, |l, cx| l.open_import(cx));
                     Ok(())
@@ -3359,15 +7820,99 @@ impl KicadBloodPane {
                 self.focus.focus(window);
                 self.ui.command_palette.open();
             }
+            ListHotkeys => self.show_hotkeys_help(window, cx),
             Print => self.open_print(cx)?,
             Export => {
                 self.ui.apply_local(&UiAction::OpenExportDialog);
             }
             Units => {
+                self.ui.status_bar.use_inches = false;
                 self.ui.apply_local(&UiAction::ToggleUnits);
             }
+            ImperialUnits => {
+                self.ui.status_bar.use_mils = false;
+                self.ui.status_bar.use_inches = true;
+                self.message = Some("Units: inches".into());
+            }
             GridNext => self.ui.status_bar.cycle_grid(),
+            LineMode(to) => self.choose_lines(to)?,
+            ArcMode(to) => self.choose_arcs(to, cx)?,
+            DrawArcs(to) => self.draw_arcs(to, window, cx)?,
+            SwitchArrows => {
+                let said = self.board()?.0.tools.switch_arrows()?;
+                self.message = Some(said.into());
+            }
             GridPrevious => self.ui.status_bar.step_grid(false),
+            GridFast1 | GridFast2 | GridFastCycle => {
+                let schematic = self.mode() == EditorMode::Schematic;
+                let sheet = self.sheet()?;
+                if schematic {
+                    sheet.view.fast_grid_1 = 1.27;
+                    sheet.view.fast_grid_2 = 0.635;
+                } else {
+                    sheet.view.fast_grid_1 = 0.5;
+                    sheet.view.fast_grid_2 = 0.25;
+                }
+                let next = match command {
+                    GridFast1 => sheet.view.set_fast_grid_1(),
+                    GridFast2 => sheet.view.set_fast_grid_2(),
+                    _ => sheet.view.cycle_fast_grid(),
+                };
+                self.ui.status_bar.grid_mm = next;
+                self.message = Some(format!(
+                    "Grid: {}",
+                    ui::status_bar::format_coord_unit(next, self.ui.status_bar.use_mils, self.ui.status_bar.use_inches)
+                ));
+            }
+            ToggleGridOverrides => {
+                let sheet = self.sheet()?;
+                sheet.view.grid_overrides = !sheet.view.grid_overrides;
+                self.message = Some(if sheet.view.grid_overrides { "Grid overrides: on" } else { "Grid overrides: off" }.into());
+            }
+            TogglePolarCoords => {
+                self.ui.status_bar.polar_coords = !self.ui.status_bar.polar_coords;
+                self.message = Some(
+                    if self.ui.status_bar.polar_coords { "Coordinates: polar" } else { "Coordinates: cartesian" }.into(),
+                );
+            }
+            ZoomCenter => {
+                if !self.sheet()?.view.center_on_cursor() {
+                    self.message = Some("Move pointer over the canvas first".into());
+                }
+            }
+            ZoomTool => {
+                let sheet = self.sheet()?;
+                if *sheet.tools.mode() == Mode::ZoomArea {
+                    sheet.tools.set_mode(Mode::Select);
+                } else {
+                    sheet.tools.set_mode(Mode::ZoomArea);
+                    self.message = Some("Zoom to area · Drag a rectangle, Esc to cancel".into());
+                }
+            }
+            UndoZoom => {
+                if !self.sheet()?.view.undo_zoom() {
+                    self.message = Some("No previous zoom".into());
+                }
+            }
+            RedoZoom => {
+                if !self.sheet()?.view.redo_zoom() {
+                    self.message = Some("No zoom to redo".into());
+                }
+            }
+            MagneticSnapActiveLayer | MagneticSnapAllLayers | MagneticSnapToggle => {
+                if self.mode() != EditorMode::Pcb {
+                    return Err("Magnetic snapping layer mode is only in the board editor".into());
+                }
+                let sheet = self.sheet()?;
+                sheet.view.snap_all_layers = match command {
+                    MagneticSnapActiveLayer => false,
+                    MagneticSnapAllLayers => true,
+                    _ => !sheet.view.snap_all_layers,
+                };
+                self.message = Some(
+                    if sheet.view.snap_all_layers { "Snap: all visible layers" } else { "Snap: active layer only" }.into(),
+                );
+            }
             Page(mode) => self.enter(mode, cx),
             SplitRight | SplitDown => self.show_beside(tabs::Beside::Same, command == SplitDown, window, cx)?,
             Beside(mode) => self.show_beside(tabs::Beside::Partner(mode), false, window, cx)?,
@@ -3381,11 +7926,36 @@ impl KicadBloodPane {
                 let at = self.tab_at();
                 self.close_tab(at, window, cx);
             }
-            Undo => self.history(false)?,
+            Undo => {
+                if self.design_blocks.placing_block.is_some()
+                    && self.sheet().is_ok_and(|s| s.tools.holding())
+                {
+                    if let Ok(sheet) = self.sheet() {
+                        sheet.tools.cancel();
+                        sheet.pasting = None;
+                    }
+                    self.design_blocks.placing_block = None;
+                    self.design_blocks.rearm_repeat = None;
+                    self.design_blocks.place_gen = self.design_blocks.place_gen.wrapping_add(1);
+                    self.message = None;
+                    return Ok(());
+                }
+                if self.design_blocks.placing_sheet.is_some()
+                    && self.sheet().is_ok_and(|s| *s.tools.mode() == Mode::BlockSheet && s.tools.busy())
+                {
+                    if let Ok(sheet) = self.sheet() {
+                        sheet.tools.cancel();
+                    }
+                    return Ok(());
+                }
+                self.history(false)?
+            }
             Redo => self.history(true)?,
             Open => self.project.update(cx, |p, cx| p.ask_file(cx)),
-            Save => self.save()?,
+            Save => self.save_behind(cx)?,
             SaveAs => self.ask_save_as(cx)?,
+            SaveCopy => self.ask_save_copy(cx)?,
+            Revert => self.ask_revert(window, cx)?,
             Cut | Copy => {
                 self.copy(command == Cut, cx)?;
             }
@@ -3397,6 +7967,23 @@ impl KicadBloodPane {
             AutoplaceFields => self.autoplace_fields()?,
             GrabUnconnected => self.grab_unconnected()?,
             MoveEach => self.move_each()?,
+            MoveByPoint => self.take_reference(false)?,
+            CopyByPoint => self.take_reference(true)?,
+            MirrorAbout => self.take_axis()?,
+            StartingWidth => self.turn_starting_width()?,
+            NextLayerPair => self.next_pair()?,
+            CustomSizes => self.ask_sizes()?,
+            TrackCorners(to) => self.bend_tracks(to)?,
+            LineWidth { up } => self.step_line_width(up)?,
+            BumpStep { spacing, up } => self.step_bumps(spacing, up)?,
+            AttemptFinish => _ = self.attempt_finish()?,
+            RouteFromEnd => self.route_from_end()?,
+            RouteSelected(how) => self.route_selected(how)?,
+            NetLines(how) => self.hide_chosen_nets(how)?,
+            FindToMove => self.ask_part_to_move()?,
+            OptimizeTracks => self.optimize_tracks()?,
+            MatchProperties => self.match_properties()?,
+            PackToMove => self.pack_to_move()?,
             UnfillAll => self.unfill(true)?,
             MergeZones => self.merge_zones()?,
             CutZone | SimilarZone => self.zone_from(command == CutZone)?,
@@ -3417,10 +8004,17 @@ impl KicadBloodPane {
             WidthNext | WidthPrevious => self.step_size(false, command == WidthNext)?,
             ViaNext | ViaPrevious => self.step_size(true, command == ViaNext)?,
             LayerNext | LayerPrevious => self.step_layer(command == LayerNext)?,
+            TracksToNext | TracksToPrevious => self.step_tracks(command == TracksToNext)?,
+            TracksSized => self.size_tracks()?,
             // Ctrl+V is the micro via while a track is drawn, as in KiCad.
             Paste | MicroVia if self.sheet()?.tools.routing() => self.via_by(routing::Sort::Micro, None)?,
             MicroVia | BlindVia => self.via_by(if command == BlindVia { routing::Sort::Blind } else { routing::Sort::Micro }, None)?,
             ViaTo(sort) => self.ask_via(sort)?,
+            PasteSpecial if self.sheet()?.tools.routing() => self.stack_at_end()?,
+            PasteSpecial => self.open_special(cx)?,
+            NetNavigator => self.toggle_net_tree()?,
+            FindNet => self.find_net()?,
+            NetItem(forward) => self.net_item(forward, cx)?,
             StackHere => self.stack_at_end()?,
             StackPlace => self.place_stack()?,
             StackFrom => self.stack_from()?,
@@ -3483,6 +8077,330 @@ impl KicadBloodPane {
             Comment => self.comment_key(cx)?,
             Find => self.open_find()?,
             FindNext => self.find_next(cx)?,
+            FindPrevious => self.find_prev(cx)?,
+            GroupItems => self.run_group_op(0)?,
+            UngroupItems => self.run_group_op(1)?,
+            HighContrastMode => {
+                if self.mode() != EditorMode::Pcb {
+                    return Err("High contrast mode is only in the board editor".into());
+                }
+                let sheet = self.sheet()?;
+                sheet.scene.active_layer = sheet.layers.iter().find(|l| l.name == sheet.tools.layer).map(|l| l.id);
+                sheet.scene.high_contrast = sheet.scene.high_contrast.toggle();
+                self.message = Some(format!("High contrast: {}", sheet.scene.high_contrast.label()));
+            }
+            HighContrastModeCycle => {
+                if self.mode() != EditorMode::Pcb {
+                    return Err("High contrast mode is only in the board editor".into());
+                }
+                let sheet = self.sheet()?;
+                sheet.scene.active_layer = sheet.layers.iter().find(|l| l.name == sheet.tools.layer).map(|l| l.id);
+                sheet.scene.high_contrast = sheet.scene.high_contrast.cycle();
+                self.message = Some(format!("High contrast: {}", sheet.scene.high_contrast.label()));
+            }
+            FlipBoard => {
+                if self.mode() != EditorMode::Pcb {
+                    return Err("Flip board view is only in the board editor".into());
+                }
+                let sheet = self.sheet()?;
+                sheet.view.flipped = !sheet.view.flipped;
+                sheet.tools.flipped = sheet.view.flipped;
+                self.message = Some(if sheet.view.flipped { "Board view: flipped" } else { "Board view: normal" }.into());
+            }
+            TrackDisplayMode | ViaDisplayMode | PadDisplayMode | GraphicOutlines | TextOutlines => {
+                if self.mode() != EditorMode::Pcb {
+                    return Err("Outline display modes are only in the board editor".into());
+                }
+                let (bit, name) = match command {
+                    TrackDisplayMode => (canvas::sketch::TRACKS, "tracks"),
+                    ViaDisplayMode => (canvas::sketch::VIAS, "vias"),
+                    PadDisplayMode => (canvas::sketch::PADS, "pads"),
+                    GraphicOutlines => (canvas::sketch::GRAPHICS, "graphics"),
+                    _ => (canvas::sketch::TEXT, "text"),
+                };
+                let sheet = self.sheet()?;
+                sheet.scene.sketch ^= bit;
+                let on = sheet.scene.sketch & bit != 0;
+                self.message = Some(format!("Sketch {name}: {}", if on { "on" } else { "off" }));
+            }
+            LayerAlphaInc | LayerAlphaDec => {
+                if self.mode() != EditorMode::Pcb {
+                    return Err("Layer opacity is only in the board editor".into());
+                }
+                let sheet = self.sheet()?;
+                let layer_name = sheet.tools.layer.clone();
+                let layer_id = sheet
+                    .layers
+                    .iter()
+                    .find(|l| l.name == layer_name)
+                    .map(|l| l.id)
+                    .ok_or("No active layer")?;
+                let default_color = (crate::theme::layer_color_u32(&layer_name) << 8) | 0xff;
+                let alpha = sheet.scene.step_layer_alpha(layer_id, default_color, command == LayerAlphaInc);
+                let pct = (u32::from(alpha) * 100 + 127) / 255;
+                self.message = Some(format!("{layer_name} opacity: {pct}%"));
+            }
+            RatsnestLineMode => {
+                if self.mode() != EditorMode::Pcb {
+                    return Err("Ratsnest line mode is only in the board editor".into());
+                }
+                let sheet = self.sheet()?;
+                sheet.scene.curved_ratsnest = !sheet.scene.curved_ratsnest;
+                self.message = Some(
+                    if sheet.scene.curved_ratsnest { "Ratsnest lines: curved" } else { "Ratsnest lines: straight" }.into(),
+                );
+            }
+            RatsnestModeCycle => {
+                if self.mode() != EditorMode::Pcb {
+                    return Err("Ratsnest mode is only in the board editor".into());
+                }
+                let sheet = self.sheet()?;
+                let (show_global, label) = if sheet.scene.veiled & canvas::class::RATSNEST != 0 {
+                    sheet.scene.veiled &= !canvas::class::RATSNEST;
+                    sheet.scene.ratsnest_mode = canvas::RatsnestMode::All;
+                    (true, canvas::RatsnestMode::All.label())
+                } else if sheet.scene.ratsnest_mode == canvas::RatsnestMode::All {
+                    sheet.scene.ratsnest_mode = canvas::RatsnestMode::Visible;
+                    (true, canvas::RatsnestMode::Visible.label())
+                } else {
+                    // Retain Visible when cycled off (pcb_control.cpp:454-464) so showRatsnest restores Visible.
+                    sheet.scene.veiled |= canvas::class::RATSNEST;
+                    (false, "Off")
+                };
+                if let Some(obj) = self.ui.layers.objects.iter_mut().find(|o| o.name == "Ratsnest") {
+                    obj.visible = show_global;
+                }
+                self.message = Some(format!("Ratsnest: {label}"));
+            }
+            LocalRatsnestTool => {
+                if self.mode() != EditorMode::Pcb {
+                    return Err("Local ratsnest is only in the board editor".into());
+                }
+                let sheet = self.sheet()?;
+                if sheet.tools.selection.is_empty() {
+                    if !sheet.scene.local_ratsnest_ids.is_empty() {
+                        sheet.scene.local_ratsnest_ids.clear();
+                        self.message = Some("Local ratsnest: cleared".into());
+                    } else {
+                        self.message = Some("Select items to toggle local ratsnest".into());
+                    }
+                } else {
+                    // Match KiCad `BOARD_INSPECTION_TOOL::LocalRatsnestTool`: store strictly per-pad
+                    // flags in `local_ratsnest_ids`, expanding a footprint body click to all of its
+                    // pads ordered by file index (`Document::pad_place`) and setting every pad to
+                    // the inverse of pad 0.
+                    let selection: Vec<u64> = sheet.tools.selection.iter().copied().collect();
+                    let mut changed = false;
+                    for id in selection {
+                        if crate::engine::is_pad(id) {
+                            if !sheet.scene.local_ratsnest_ids.remove(&id) {
+                                sheet.scene.local_ratsnest_ids.insert(id);
+                            }
+                            changed = true;
+                        } else {
+                            let items = sheet.scene.items();
+                            let mut pads: Vec<(usize, u64)> = Vec::new();
+                            let mut seen = HashSet::new();
+                            for &(shape_idx, piece_id) in sheet.scene.pieces.iter() {
+                                if !crate::engine::is_pad(piece_id) || !seen.insert(piece_id) {
+                                    continue;
+                                }
+                                if items.get(shape_idx as usize).is_some_and(|it| it.id == id) {
+                                    let file_idx = sheet.doc.pad_place(piece_id).map(|(_, idx)| idx).unwrap_or(usize::MAX);
+                                    pads.push((file_idx, piece_id));
+                                }
+                            }
+                            pads.sort_by_key(|&(file_idx, pid)| (file_idx, pid));
+                            if let Some(&(_, first_pad)) = pads.first() {
+                                let enable = !sheet.scene.local_ratsnest_ids.contains(&first_pad);
+                                for &(_, pid) in &pads {
+                                    if enable {
+                                        sheet.scene.local_ratsnest_ids.insert(pid);
+                                    } else {
+                                        sheet.scene.local_ratsnest_ids.remove(&pid);
+                                    }
+                                }
+                                changed = true;
+                            }
+                        }
+                    }
+                    if changed {
+                        self.message = Some("Local ratsnest: toggled for selection".into());
+                    }
+                }
+            }
+            NetColorModeCycle => {
+                if self.mode() != EditorMode::Pcb {
+                    return Err("Net color mode is only in the board editor".into());
+                }
+                let sheet = self.sheet()?;
+                let next = sheet.scene.net_color_mode.cycle();
+                sheet.scene.net_color_mode = next;
+                sheet.refresh_net_colors();
+                self.message = Some(format!("Net colors: {}", next.label()));
+            }
+            ZoneDisplayFilled
+            | ZoneDisplayOutlines
+            | ZoneDisplayFractured
+            | ZoneDisplayTriangulated
+            | ZoneDisplayToggle => {
+                if self.mode() != EditorMode::Pcb {
+                    return Err("Zone display mode is only in the board editor".into());
+                }
+                let sheet = self.sheet()?;
+                let next = match command {
+                    ZoneDisplayFilled => canvas::ZoneDisplayMode::Filled,
+                    ZoneDisplayOutlines => canvas::ZoneDisplayMode::Outlines,
+                    ZoneDisplayFractured => canvas::ZoneDisplayMode::Fractured,
+                    ZoneDisplayTriangulated => canvas::ZoneDisplayMode::Triangulated,
+                    ZoneDisplayToggle => {
+                        if sheet.scene.zone_display == canvas::ZoneDisplayMode::Filled {
+                            canvas::ZoneDisplayMode::Outlines
+                        } else {
+                            canvas::ZoneDisplayMode::Filled
+                        }
+                    }
+                    _ => unreachable!(),
+                };
+                sheet.scene.zone_display = next;
+                self.message = Some(format!("Zones: {}", next.label()));
+            }
+            CursorStep { dx, dy, fast } => {
+                let mode = self.mode();
+                let sheet = self.sheet()?;
+                let sel_ids: Vec<u64> = sheet.tools.selection.iter().copied().collect();
+                let step_grid = if mode == EditorMode::Schematic {
+                    schematic_selection_cursor_grid(
+                        &mut sheet.doc,
+                        &sel_ids,
+                        sheet.grid_overrides,
+                        sheet.view.grid_overrides,
+                        sheet.view.active_grid_mm(),
+                    )
+                } else {
+                    selection_cursor_grid(
+                        mode,
+                        &sheet.scene,
+                        &sel_ids,
+                        sheet.grid_overrides,
+                        sheet.view.grid_overrides,
+                        sheet.view.active_grid_mm(),
+                    )
+                };
+                sheet.view.magnet = None;
+                let sel_bounds = (!sheet.view.keyboard_cursor && !sheet.tools.busy() && !sel_ids.is_empty())
+                    .then(|| sheet.scene.bounds_of(&sel_ids))
+                    .flatten();
+                sheet.view.cursor = cursor_step_start_point(
+                    sheet.view.cursor,
+                    sheet.view.keyboard_cursor,
+                    sheet.tools.busy(),
+                    sel_bounds,
+                );
+                sheet.view.keyboard_cursor = true;
+                let raw_next = sheet.view.step_cursor_by(dx, dy, fast, step_grid);
+                let target = if step_grid.is_finite() && step_grid > 0. {
+                    std::array::from_fn(|i| {
+                        ((raw_next[i] - sheet.view.grid_at[i]) / step_grid).round() * step_grid
+                            + sheet.view.grid_at[i]
+                    })
+                } else {
+                    raw_next
+                };
+                sheet.view.cursor = Some(target);
+                let threshold = 4. / sheet.view.px_per_mm();
+                sheet.tools.moved_to(target, target, threshold);
+                let drag_err = (mode != EditorMode::Schematic).then(|| sheet.drag_along().err()).flatten();
+                let guided = sheet.tools.guided();
+                if let Some(why) = drag_err {
+                    self.message = Some(why);
+                }
+                if guided
+                    && let Ok((sheet, filter)) = self.picked()
+                {
+                    let (tools, mut pick) = sheet.picking(filter);
+                    tools.guide(target, &mut pick);
+                    if pick.error.is_some() {
+                        self.message = pick.error;
+                    }
+                }
+            }
+            CursorClick => self.cursor_click(false, cx)?,
+            CursorDblClick => self.cursor_click(true, cx)?,
+            ShowDatasheet => self.show_datasheet(cx),
+            EditInLibrary => self.edit_in_library_editor(cx),
+            ClearLocalRatsnest => {
+                if self.mode() != EditorMode::Pcb {
+                    return Err("Dynamic ratsnest is only in the PCB editor".into());
+                }
+                let sheet = self.sheet()?;
+                sheet.hide_dynamic_ratsnest();
+                self.message = Some("Dynamic ratsnest hidden".into());
+            }
+            ToggleBoundingBoxes => {
+                let sheet = self.sheet()?;
+                sheet.scene.draw_bounding_boxes = !sheet.scene.draw_bounding_boxes;
+                self.message = Some(
+                    if sheet.scene.draw_bounding_boxes { "Bounding boxes: on" } else { "Bounding boxes: off" }.into(),
+                );
+            }
+            ShowErcErrors | ShowErcWarnings | ShowErcExclusions => {
+                if self.mode() != EditorMode::Schematic {
+                    return Err("ERC marker visibility is only in the schematic editor".into());
+                }
+                let (label, on) = match command {
+                    ShowErcErrors => {
+                        self.erc_vis.errors = !self.erc_vis.errors;
+                        ("ERC errors", self.erc_vis.errors)
+                    }
+                    ShowErcWarnings => {
+                        self.erc_vis.warnings = !self.erc_vis.warnings;
+                        ("ERC warnings", self.erc_vis.warnings)
+                    }
+                    _ => {
+                        self.erc_vis.exclusions = !self.erc_vis.exclusions;
+                        ("ERC exclusions", self.erc_vis.exclusions)
+                    }
+                };
+                self.refresh_erc_canvas_markers(cx);
+                self.message = Some(format!("{label}: {}", if on { "shown" } else { "hidden" }));
+            }
+            AnnotateAuto => {
+                if self.mode() != EditorMode::Schematic {
+                    return Err("Automatic annotation is only in the schematic editor".into());
+                }
+                self.auto_annotate = !self.auto_annotate;
+                if let Ok(sheet) = self.sheet() {
+                    sheet.foreseen = None;
+                }
+                self.message = Some(
+                    if self.auto_annotate { "Annotate automatically: on" } else { "Annotate automatically: off" }.into(),
+                );
+            }
+            ToggleCursor => {
+                let sheet = self.sheet()?;
+                sheet.view.force_cursor = !sheet.view.force_cursor;
+                self.message = Some(
+                    if sheet.view.force_cursor { "Crosshairs: always shown" } else { "Crosshairs: active tool only" }.into(),
+                );
+            }
+            CursorSmall | CursorFull | Cursor45 => {
+                let mode = match command {
+                    CursorSmall => canvas::CrosshairMode::Small,
+                    Cursor45 => canvas::CrosshairMode::Diag45,
+                    _ => canvas::CrosshairMode::Full,
+                };
+                let sheet = self.sheet()?;
+                sheet.view.crosshair = mode;
+                self.message = Some(format!("Crosshairs: {}", mode.label()));
+            }
+            AddToGroup => self.run_group_op(2)?,
+            RemoveFromGroup => self.run_group_op(3)?,
+            EnterGroup => self.enter_group()?,
+            LeaveGroup => self.leave_group()?,
+            EditReference => self.quick_edit_symbol_field("Reference")?,
+            EditValue => self.quick_edit_symbol_field("Value")?,
+            EditFootprint => self.quick_edit_symbol_field("Footprint")?,
             Replace => self.open_replace()?,
             ChangeSymbol => self.open_change_symbol(cx)?,
             UpdateSymbols => self.open_symbols(None)?,
@@ -3501,8 +8419,25 @@ impl KicadBloodPane {
                     Some(id) => sheet.doc.properties(id)?.into_iter().find(|p| p.0 == "Net").map(|p| p.1),
                     None => None,
                 };
-                sheet.highlight(net.as_deref())?;
-                self.ui.layers.highlighted_net = net;
+                let shown = sheet.highlight_mem.highlight_cursor(net.as_deref()).to_vec();
+                sheet.highlight_many(&shown)?;
+                self.ui.layers.highlighted_net = shown.first().cloned();
+            }
+            ToggleNetHighlight => {
+                let sheet = self.sheet()?;
+                let shown = sheet.highlight_mem.toggle_current().to_vec();
+                sheet.highlight_many(&shown)?;
+                self.ui.layers.highlighted_net = shown.first().cloned();
+            }
+            ToggleLastNetHighlight => {
+                let sheet = self.sheet()?;
+                let shown = sheet.highlight_mem.toggle_last().to_vec();
+                sheet.highlight_many(&shown)?;
+                self.ui.layers.highlighted_net = shown.first().cloned();
+            }
+            ClearHighlight => {
+                self.sheet()?.clear_highlight()?;
+                self.ui.layers.highlighted_net = None;
             }
             FillZones => {
                 if self.mode() != EditorMode::Pcb {
@@ -3511,14 +8446,32 @@ impl KicadBloodPane {
                 self.fill_zones(None, None, 0, cx);
             }
             Properties => self.open_bulk(bulk::Kind::Own)?,
+            Increment { by, place } => self.increment(by, place)?,
             _ => {
                 if command == StepBack && self.unroute_segment()? {
                     return Ok(());
                 }
-                if matches!(command, Delete | Move | Drag | DragFree | Rotate | RotateBack | RotateFreely | Flip | FlipVertical) {
+                let turns = matches!(command, Rotate | RotateBack | RotateFreely | Flip | FlipVertical);
+                // A new part that is being placed is turned itself, whatever lies under it.
+                let taken = turns && !self.sheet()?.tools.places() || matches!(command, Delete | Move | Drag | DragFree | MirrorAcross | MirrorDown);
+                if taken {
                     self.leave_locked()?;
                 }
                 let edits = self.tool_command(command, window)?;
+                if matches!(command, Cancel)
+                    || !self.sheet().is_ok_and(|s| s.tools.holding())
+                {
+                    self.design_blocks.placing_block = None;
+                    self.design_blocks.rearm_repeat = None;
+                    if matches!(command, Cancel) {
+                        self.design_blocks.place_gen = self.design_blocks.place_gen.wrapping_add(1);
+                    }
+                }
+                if matches!(command, Cancel)
+                    || !self.sheet().is_ok_and(|s| *s.tools.mode() == Mode::BlockSheet)
+                {
+                    self.design_blocks.placing_sheet = None;
+                }
                 self.apply(&edits)?;
                 self.after_zone(&edits);
             }
@@ -3534,7 +8487,7 @@ impl KicadBloodPane {
         let (sheet, filter) = self.picked()?;
         let turn = matches!(command, Rotate | RotateBack | RotateFreely);
         let mut stands = None;
-        let center = if (turn || matches!(command, Flip | FlipVertical)) && *sheet.tools.mode() == Mode::Select && !sheet.tools.holding() && sheet.tools.turning().is_none() {
+        let center = if (turn || matches!(command, Flip | FlipVertical | MirrorAcross | MirrorDown)) && *sheet.tools.mode() == Mode::Select && !sheet.tools.holding() && sheet.tools.turning().is_none() {
             let (tools, mut pick) = sheet.picking(filter);
             let ids = tools.chosen(&mut pick);
             let ordered = tools.in_order();
@@ -3562,12 +8515,14 @@ impl KicadBloodPane {
         let (seen, near) = (sheet.view.cursor, 3. / sheet.view.px_per_mm());
         let cursor = seen.unwrap_or_default();
         let style = matches!(command, Dimension | Line).then(|| dimensions::Style::of(sheet.doc.path()));
+        let direct_layer = (!schematic && matches!(command, FrontLayer | BackLayer | InnerLayer(_)))
+            .then(|| direct_copper_layer_target(command, &sheet.layers));
         let (tools, mut pick) = sheet.picking(filter);
-        let mut edits = vec![];
+        let (mut edits, mut left_alone) = (vec![], None);
         match command {
             Cancel if tools.bending() => edits = tools.finish(),
             Cancel => tools.cancel(),
-            Finish => edits = tools.finish(),
+            Finish => edits = tools.finish_here(&mut pick),
             StepBack => tools.step_back(),
             Skip => _ = tools.skip(),
             Delete => edits = tools.delete(&mut pick),
@@ -3585,6 +8540,11 @@ impl KicadBloodPane {
             }
             Flip => edits = tools.flip(center, own.flip, &mut pick),
             FlipVertical => edits = tools.flip(center, Mirror::Vertical, &mut pick),
+            MirrorAcross | MirrorDown if schematic => return Err("X and Y mirror on a sheet".into()),
+            MirrorAcross | MirrorDown => {
+                let how = if command == MirrorAcross { Mirror::Horizontal } else { Mirror::Vertical };
+                (edits, left_alone) = tools.mirror(center, how, &mut pick);
+            }
             Wire => tools.set_mode(Mode::Wire { bus: false }),
             Bus => tools.set_mode(Mode::Wire { bus: true }),
             Junction => tools.set_mode(Mode::Junction),
@@ -3600,17 +8560,20 @@ impl KicadBloodPane {
             Via => tools.via(cursor, &mut pick),
             // While a track is drawn the key puts a via and goes on, as in KiCad.
             LayerToggle if tools.routing() => tools.via(cursor, &mut pick),
-            LayerToggle => tools.layer = if tools.layer == FRONT { BACK } else { FRONT }.into(),
+            LayerToggle => tools.layer = tools.rules.other_of_pair(&tools.layer),
+            TurnArc => tools.turn_arc(),
             Posture => {
                 tools.swap_posture();
                 tools.guide(cursor, &mut pick);
             }
             RuleArea if schematic => {
+                tools.zone.thieving = false;
                 tools.zone.keepout = Some(Keepout::default());
                 tools.set_mode(Mode::Zone);
             }
             Zone | RuleArea => {
                 // On the active layer, whatever it is. On copper it takes the net of what is selected.
+                tools.zone.thieving = false;
                 tools.zone.layers.retain(|l| *l != tools.layer);
                 if command == Zone {
                     tools.zone.net = net.unwrap_or_else(|| std::mem::take(&mut tools.zone.net));
@@ -3628,14 +8591,18 @@ impl KicadBloodPane {
                 tools.dimensions = style.unwrap_or_default();
                 tools.set_mode(Mode::Dimension(dimensions::Kind::Aligned));
             }
-            FrontLayer | BackLayer => {
-                let next = if command == FrontLayer { FRONT } else { BACK };
-                if tools.routing() {
-                    tools.go_to(next.into(), cursor, &mut pick);
-                } else {
-                    tools.layer = next.into();
+            FrontLayer | BackLayer | InnerLayer(_) if schematic => return Err("This works on a board".into()),
+            FrontLayer | BackLayer | InnerLayer(_) => match direct_layer {
+                Some(Ok(next)) => {
+                    if tools.routing() {
+                        tools.go_to(next, cursor, &mut pick);
+                    } else {
+                        tools.layer = next;
+                    }
                 }
-            }
+                Some(Err(why)) => left_alone = Some(why),
+                None => {}
+            },
             SelectAll => {
                 let all = [f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY];
                 tools.selection = pick.within(all, true).into_iter().collect();
@@ -3655,6 +8622,9 @@ impl KicadBloodPane {
             ResetOrigin => sheet.view.origin = sheet.view.cursor.map_or([0.; 2], |c| sheet.view.snap(c)),
             _ => {}
         }
+        if left_alone.is_some() {
+            self.message = left_alone;
+        }
         Ok(edits)
     }
 
@@ -3668,6 +8638,13 @@ impl KicadBloodPane {
             UiAction::SelectTool(tool) => return self.run(tool_command(tool), window, cx),
             UiAction::ExecuteCommand(id) => {
                 self.ui.command_palette.close();
+                if self.spice_sim.is_open && !id.starts_with("sim.") {
+                    self.say(Err(
+                        "Close the SPICE Simulator before running canvas commands.".into(),
+                    ));
+                    cx.notify();
+                    return;
+                }
                 match id.as_str() {
                     "sch.place_power" => {
                         self.open_symbol_browser(true, cx);
@@ -3683,28 +8660,7 @@ impl KicadBloodPane {
                 }
                 match palette(&id) {
                     Some(Entry::Spice) => {
-                        let root = self.schematic_root_path();
-                        if self.spice_sim.source_schematic.as_ref() != root.as_ref() {
-                            self.spice_run_seq = self.spice_run_seq.wrapping_add(1);
-                            self.spice_sim.source_schematic = root;
-                            self.spice_sim.analysis_overridden = false;
-                            self.spice_sim.deck.clear();
-                            self.spice_sim.result = None;
-                            self.spice_sim.error = None;
-                            self.spice_sim.running = false;
-                        }
-                        if self.spice_sim.open() {
-                            let check = cx.background_executor().spawn(async { SpiceSimState::check_ngspice() });
-                            cx.spawn(async move |this, cx| {
-                                let ready = check.await;
-                                let _ = this.update(cx, |this, cx| {
-                                    this.spice_sim.checked(ready);
-                                    if this.spice_sim.is_open {
-                                        cx.notify();
-                                    }
-                                });
-                            }).detach();
-                        }
+                        self.open_simulator(cx);
                         cx.notify();
                         return;
                     }
@@ -3715,9 +8671,900 @@ impl KicadBloodPane {
                         cx.notify();
                         return;
                     }
+                    Some(Entry::ImportForeign) => return self.open_import_project(cx),
                     Some(Entry::OlderVersion) => {
                         let opened = self.open_older(cx);
                         self.say(opened);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::AppendBoard) => {
+                        let res = self.append_board(cx);
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::ImportSheet) => {
+                        let res = self.import_sheet(cx);
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::ExportCmp) => {
+                        let res = self.export_footprint_associations(cx);
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::ImportFpAssignments) => {
+                        let res = self.open_import_fp_assignments(cx);
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::ExportRpt) => {
+                        let res = self.export_footprint_report(cx);
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::FootprintAssociations) => {
+                        let res = self.show_footprint_associations();
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::DiffFootprint) => {
+                        let res = self.diff_footprint();
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::DiffSymbol) => {
+                        let res = self.diff_symbol();
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::CheckSymbol) => {
+                        let res = self.check_symbol(cx);
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::CheckFootprint) => {
+                        let res = self.check_footprint(cx);
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::ShowFootprintUsers) => {
+                        let res = self.show_footprint_users(cx);
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::LibrarySymbolFields { related_only }) => {
+                        let res = self.show_symbol_fields_table(related_only, cx);
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::LibraryFootprintFields) => {
+                        let res = self.show_footprint_fields_table(cx);
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::CompareFile(kind)) => {
+                        let res = self.compare_with_file_prompt(kind, cx);
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::Autoplace { selected_only }) => {
+                        let res = self.run_autoplace(selected_only);
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::LibraryNav(nav)) => {
+                        let res = self.run_library_nav(nav, window, cx);
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::ManageLibTable(file)) => {
+                        let res = self.open_library_table(file, cx);
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::DesignBlocks) => {
+                        self.toggle_design_blocks_panel(cx);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::DesignBlockProperties) => {
+                        let res = self.open_design_block_properties(cx);
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::DesignBlockDelete) => {
+                        let res = self.open_design_block_delete(cx);
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::DesignBlockPlace) => {
+                        let res = self.place_selected_design_block(cx);
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::DesignBlockPlaceAsSheet) => {
+                        let res = self.place_selected_design_block_as_sheet(cx);
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::DesignBlockSaveSheet) => {
+                        let res = self.open_save_sheet_as_design_block(cx);
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::DesignBlockUpdateFromSheet) => {
+                        let res = self.open_update_design_block_from_sheet(cx);
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::DesignBlockSaveSelection) => {
+                        let res = self.open_save_selection_as_design_block(cx);
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::DesignBlockUpdateFromSelection) => {
+                        let res = self.open_update_design_block_from_selection(cx);
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::DesignBlockPlaceLinked) => {
+                        let res = self.place_linked_design_block(cx);
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::DesignBlockSaveToLinked) => {
+                        let res = self.save_to_linked_design_block(cx);
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::DesignBlockApplyLayout) => {
+                        let res = self.apply_design_block_layout(cx);
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::ConfigurePaths) => {
+                        let res = self.open_configure_paths(cx);
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::Migrate3DModels) => {
+                        let res = self.open_migrate_3d_models(cx);
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::RouterSettings) => {
+                        let res = self.open_router_settings();
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::DiffPairDimensions) => {
+                        let res = self.open_diff_pair_dimensions();
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::TuneSettings) => {
+                        let res = self.open_tune_settings();
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::SchematicSetup) => {
+                        let res = self.open_schematic_setup();
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::BusSyntaxHelp) => {
+                        let res = self.show_bus_syntax_help();
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::ListHotkeys) => {
+                        self.show_hotkeys_help(window, cx);
+                        return;
+                    }
+                    Some(Entry::About) => {
+                        self.show_about_dialog(window, cx);
+                        return;
+                    }
+                    Some(Entry::ExportFootprints) => {
+                        self.export_board_footprints(cx);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::ExportSymbols) => {
+                        let res = self.export_symbols_to_library(cx);
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::ExportDrawingToClipboard) => {
+                        match self.export_drawing_to_clipboard(cx) {
+                            Ok(msg) => self.message = Some(msg),
+                            Err(err) => self.say(Err(err)),
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::ExcludeMarker) => {
+                        match self.exclude_selected_marker(cx) {
+                            Ok(msg) => self.message = Some(msg),
+                            Err(err) => self.say(Err(err)),
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::CharacteristicsTable) => {
+                        let res = self.place_characteristics_table();
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::Microwave(kind)) => {
+                        let res = self.start_microwave_prompt(kind);
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::MicrowaveInductor) => {
+                        let res = self.start_microwave_inductor();
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::MicrowavePolygon) => {
+                        let res = self.start_microwave_polygon(cx);
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::ConvertImageToOutlines) => {
+                        let res = self.start_convert_image_to_outlines();
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::CopperThievingZone) => {
+                        let res = self.start_copper_thieving_zone();
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::RepeatLayout) => {
+                        let res = self.open_repeat_layout();
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::UpdateLinkedLayouts) => {
+                        let res = self.update_linked_layouts();
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::ImportSpecctraSession) => {
+                        let res = self.start_import_specctra_session(cx);
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::ImportNetlist) => {
+                        let res = self.start_import_netlist(cx);
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::HighlightNetChain) => {
+                        let res = self.highlight_net_chain();
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::UpdateNetHighlighting) => {
+                        let res = self.update_net_highlighting();
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::MarkSimExclusions) => {
+                        if self.mode() != EditorMode::Schematic {
+                            self.say(Err(
+                                "Mark Items Excluded from Simulation is available on schematics only."
+                                    .into(),
+                            ));
+                        } else {
+                            self.mark_sim_exclusions = !self.mark_sim_exclusions;
+                            self.sync();
+                            self.message = Some(format!(
+                                "Mark items excluded from simulation: {}",
+                                if self.mark_sim_exclusions { "on" } else { "off" }
+                            ));
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::ShowOpVoltages) => {
+                        if self.mode() != EditorMode::Schematic {
+                            self.say(Err(
+                                "Show Operating Point Voltages is available on schematics only."
+                                    .into(),
+                            ));
+                        } else {
+                            self.show_op_voltages = !self.show_op_voltages;
+                            self.message = Some(format!(
+                                "Operating point voltages: {}",
+                                if self.show_op_voltages { "shown" } else { "hidden" }
+                            ));
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::ShowOpCurrents) => {
+                        if self.mode() != EditorMode::Schematic {
+                            self.say(Err(
+                                "Show Operating Point Currents is available on schematics only."
+                                    .into(),
+                            ));
+                        } else {
+                            self.show_op_currents = !self.show_op_currents;
+                            self.message = Some(format!(
+                                "Operating point currents: {}",
+                                if self.show_op_currents { "shown" } else { "hidden" }
+                            ));
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::SimToggleLegend) => {
+                        if self.mode() != EditorMode::Schematic {
+                            self.say(Err("SPICE Simulator is available on schematics only.".into()));
+                        } else {
+                            let on = self.spice_sim.toggle_legend();
+                            self.message = Some(format!(
+                                "Simulator legend: {}",
+                                if on { "shown" } else { "hidden" }
+                            ));
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::SimToggleCursors) => {
+                        if self.mode() != EditorMode::Schematic {
+                            self.say(Err("SPICE Simulator is available on schematics only.".into()));
+                        } else {
+                            let on = self.spice_sim.toggle_cursors();
+                            self.message = Some(format!(
+                                "Simulator cursors: {}",
+                                if on { "shown" } else { "hidden" }
+                            ));
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::SimToggleTrackCursor) => {
+                        if self.mode() != EditorMode::Schematic {
+                            self.say(Err("SPICE Simulator is available on schematics only.".into()));
+                        } else {
+                            let on = self.spice_sim.toggle_track_cursor();
+                            self.message = Some(format!(
+                                "Simulator track cursor: {}",
+                                if on { "on" } else { "off" }
+                            ));
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::SimEditAnalysis) => {
+                        let res = self.open_sim_analysis();
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::SimUserDefinedSignals) => {
+                        let res = self.open_sim_user_signals();
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::SimToggleDottedSecondary) => {
+                        if self.mode() != EditorMode::Schematic {
+                            self.say(Err("SPICE Simulator is available on schematics only.".into()));
+                        } else {
+                            let on = self.spice_sim.toggle_dotted_secondary();
+                            self.message = Some(format!(
+                                "Simulator secondary traces: {}",
+                                if on { "dotted" } else { "solid" }
+                            ));
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::SimToggleDarkModePlots) => {
+                        if self.mode() != EditorMode::Schematic {
+                            self.say(Err("SPICE Simulator is available on schematics only.".into()));
+                        } else {
+                            let on = self.spice_sim.toggle_dark_mode_plots();
+                            self.message = Some(format!(
+                                "Simulator plots: {}",
+                                if on { "dark mode" } else { "light mode" }
+                            ));
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::SimRun) => {
+                        if self.mode() != EditorMode::Schematic {
+                            self.say(Err("SPICE Simulator is available on schematics only.".into()));
+                        } else {
+                            if !self.spice_sim.is_open {
+                                self.open_simulator(cx);
+                            }
+                            self.run_spice_simulation(cx);
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::SimStop) => {
+                        if self.mode() != EditorMode::Schematic {
+                            self.say(Err("SPICE Simulator is available on schematics only.".into()));
+                        } else if self.spice_sim.running {
+                            self.stop_spice_simulation();
+                            self.message = Some("SPICE simulation stopped.".into());
+                        } else {
+                            self.message = Some("No SPICE simulation is running.".into());
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::SimProbe) => {
+                        let res = self.start_sim_probe(cx);
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::SimTune) => {
+                        let res = self.start_sim_tune(cx);
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::SimExportCsv) => {
+                        if self.mode() != EditorMode::Schematic {
+                            self.say(Err("SPICE Simulator is available on schematics only.".into()));
+                        } else if self.spice_sim.source_schematic.as_ref()
+                            != self.schematic_root_path().as_ref()
+                        {
+                            self.say(Err(
+                                "Run simulation on the active schematic before exporting.".into(),
+                            ));
+                        } else {
+                            match self.spice_sim.export_csv() {
+                                Ok(path) => {
+                                    self.message = Some(format!("Exported {}", path.display()));
+                                }
+                                Err(err) => self.say(Err(err)),
+                            }
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::SimExportPng) => {
+                        if self.mode() != EditorMode::Schematic {
+                            self.say(Err("SPICE Simulator is available on schematics only.".into()));
+                        } else if self.spice_sim.source_schematic.as_ref()
+                            != self.schematic_root_path().as_ref()
+                        {
+                            self.say(Err(
+                                "Run simulation on the active schematic before exporting.".into(),
+                            ));
+                        } else {
+                            match self.spice_sim.export_png() {
+                                Ok(path) => {
+                                    self.message = Some(format!("Exported {}", path.display()));
+                                }
+                                Err(err) => self.say(Err(err)),
+                            }
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::SimExportToClipboard) => {
+                        if self.mode() != EditorMode::Schematic {
+                            self.say(Err("SPICE Simulator is available on schematics only.".into()));
+                        } else if self.spice_sim.source_schematic.as_ref()
+                            != self.schematic_root_path().as_ref()
+                        {
+                            self.say(Err(
+                                "Run simulation on the active schematic before exporting.".into(),
+                            ));
+                        } else {
+                            match self.spice_sim.render_plot_png_bytes() {
+                                Ok(bytes) => {
+                                    cx.write_to_clipboard(ClipboardItem::new_image(
+                                        &gpui::Image::from_bytes(gpui::ImageFormat::Png, bytes),
+                                    ));
+                                    let msg = "Copied plot PNG to clipboard".to_string();
+                                    self.spice_sim.set_export_notice(true, msg.clone());
+                                    self.message = Some(msg);
+                                }
+                                Err(err) => self.say(Err(err)),
+                            }
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::SimExportPlotToSchematic) => {
+                        if self.mode() != EditorMode::Schematic {
+                            self.say(Err("SPICE Simulator is available on schematics only.".into()));
+                        } else if self.spice_sim.source_schematic.as_ref()
+                            != self.schematic_root_path().as_ref()
+                        {
+                            self.say(Err(
+                                "Run simulation on the active schematic before exporting.".into(),
+                            ));
+                        } else if self.sheet().is_ok_and(|s| sheet_busy_for_insert(&s.tools)) {
+                            self.say(Err("Finish the active schematic tool first.".into()));
+                        } else {
+                            match self.spice_sim.render_plot_png_bytes() {
+                                Ok(bytes) => {
+                                    let sexpr = crate::editors::schematic_dialogs::spice_plot_to_schematic_image_sexpr(&bytes);
+                                    cx.write_to_clipboard(ClipboardItem::new_string(sexpr.clone()));
+                                    match self.hold_clip(sexpr) {
+                                        Ok(()) => {
+                                            self.spice_sim.is_open = false;
+                                            self.cancel_spice_simulation();
+                                            self.message = Some(
+                                                "Click on the schematic to place the exported plot."
+                                                    .into(),
+                                            );
+                                        }
+                                        Err(err) => {
+                                            self.spice_sim.set_export_notice(false, err.clone());
+                                            self.say(Err(err));
+                                        }
+                                    }
+                                }
+                                Err(err) => self.say(Err(err)),
+                            }
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::SimToggleSidePanel) => {
+                        if self.mode() != EditorMode::Schematic {
+                            self.say(Err("SPICE Simulator is available on schematics only.".into()));
+                        } else {
+                            let was_open = self.spice_sim.is_open;
+                            if !was_open {
+                                self.open_simulator(cx);
+                            }
+                            let on = if was_open {
+                                self.spice_sim.toggle_side_panel()
+                            } else {
+                                self.spice_sim.set_side_panel(true);
+                                true
+                            };
+                            self.message = Some(format!(
+                                "Simulator side panel: {}",
+                                if on { "shown" } else { "hidden" }
+                            ));
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::SimZoomInX) => {
+                        if self.mode() != EditorMode::Schematic || !self.spice_sim.is_open {
+                            self.say(Err("Open the SPICE Simulator on a schematic first.".into()));
+                        } else {
+                            self.spice_sim.zoom_in_x();
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::SimZoomOutX) => {
+                        if self.mode() != EditorMode::Schematic || !self.spice_sim.is_open {
+                            self.say(Err("Open the SPICE Simulator on a schematic first.".into()));
+                        } else {
+                            self.spice_sim.zoom_out_x();
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::SimZoomInY) => {
+                        if self.mode() != EditorMode::Schematic || !self.spice_sim.is_open {
+                            self.say(Err("Open the SPICE Simulator on a schematic first.".into()));
+                        } else {
+                            self.spice_sim.zoom_in_y();
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::SimZoomOutY) => {
+                        if self.mode() != EditorMode::Schematic || !self.spice_sim.is_open {
+                            self.say(Err("Open the SPICE Simulator on a schematic first.".into()));
+                        } else {
+                            self.spice_sim.zoom_out_y();
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::SimUndoZoom) => {
+                        if self.mode() != EditorMode::Schematic || !self.spice_sim.is_open {
+                            self.say(Err("Open the SPICE Simulator on a schematic first.".into()));
+                        } else if !self.spice_sim.undo_zoom() {
+                            self.message = Some("No previous simulator zoom state.".into());
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::SimRedoZoom) => {
+                        if self.mode() != EditorMode::Schematic || !self.spice_sim.is_open {
+                            self.say(Err("Open the SPICE Simulator on a schematic first.".into()));
+                        } else if !self.spice_sim.redo_zoom() {
+                            self.message = Some("No undone simulator zoom state.".into());
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::SimOpenWorkbook) => {
+                        if self.mode() != EditorMode::Schematic {
+                            self.say(Err("SPICE Simulator is available on schematics only.".into()));
+                            cx.notify();
+                            return;
+                        }
+                        if !self.spice_sim.is_open {
+                            self.open_simulator(cx);
+                        }
+                        let expected_root = self.schematic_root_path();
+                        let prompt = cx.prompt_for_paths(PathPromptOptions {
+                            files: true,
+                            directories: false,
+                            multiple: false,
+                            prompt: Some("Open SPICE Workbook (.wbk)".into()),
+                        });
+                        cx.spawn(async move |this, cx| {
+                            let chosen = match prompt.await {
+                                Ok(Ok(Some(mut paths))) => paths.pop(),
+                                _ => None,
+                            };
+                            let Some(path) = chosen else { return };
+                            let text = std::fs::read_to_string(&path);
+                            let _ = this.update(cx, |this, cx| {
+                                if this.mode() != EditorMode::Schematic
+                                    || this.schematic_root_path() != expected_root
+                                {
+                                    return;
+                                }
+                                match text {
+                                    Ok(contents) => {
+                                        match this.spice_sim.load_workbook_json(&contents) {
+                                            Ok(msg) => {
+                                                this.cancel_spice_simulation();
+                                                this.spice_sim.workbook_path = Some(path);
+                                                this.message = Some(msg);
+                                            }
+                                            Err(e) => this.say(Err(e)),
+                                        }
+                                    }
+                                    Err(e) => this.say(Err(format!(
+                                        "Cannot read workbook {}: {e}",
+                                        path.display()
+                                    ))),
+                                }
+                                cx.notify();
+                            });
+                        })
+                        .detach();
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::SimSaveWorkbook) => {
+                        if self.mode() != EditorMode::Schematic {
+                            self.say(Err("SPICE Simulator is available on schematics only.".into()));
+                            cx.notify();
+                            return;
+                        }
+                        if let Some(target) = self.spice_sim.default_workbook_path() {
+                            let json = self.spice_sim.save_workbook_json();
+                            let expected = self.spice_sim.workbook_expected_bytes(&target).map(|b| b.to_vec());
+                            match crate::editors::schematic_dialogs::write_spice_workbook(
+                                &target,
+                                &json,
+                                expected.as_deref(),
+                                false,
+                            ) {
+                                Ok(saved) => {
+                                    let msg = format!("Saved workbook {}", saved.display());
+                                    self.spice_sim.record_workbook_saved(saved, &json);
+                                    self.spice_sim.set_export_notice(true, msg.clone());
+                                    self.message = Some(msg);
+                                }
+                                Err(e) => {
+                                    self.spice_sim.set_export_notice(false, e.clone());
+                                    self.say(Err(e));
+                                }
+                            }
+                            cx.notify();
+                            return;
+                        }
+                        self.prompt_save_spice_workbook(cx);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::SimSaveWorkbookAs) => {
+                        if self.mode() != EditorMode::Schematic {
+                            self.say(Err("SPICE Simulator is available on schematics only.".into()));
+                            cx.notify();
+                            return;
+                        }
+                        self.prompt_save_spice_workbook(cx);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::SimToggleProbes) => {
+                        if self.mode() != EditorMode::Schematic {
+                            self.say(Err("SPICE Simulator is available on schematics only.".into()));
+                        } else {
+                            let was_open = self.spice_sim.is_open;
+                            if !was_open {
+                                self.open_simulator(cx);
+                            }
+                            let on = if was_open {
+                                self.spice_sim.toggle_probes()
+                            } else {
+                                self.spice_sim.set_probes(true);
+                                true
+                            };
+                            self.message = Some(format!(
+                                "Simulator probes panel: {}",
+                                if on { "shown" } else { "hidden" }
+                            ));
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::SimToggleTuner) => {
+                        if self.mode() != EditorMode::Schematic {
+                            self.say(Err("SPICE Simulator is available on schematics only.".into()));
+                        } else {
+                            let was_open = self.spice_sim.is_open;
+                            if !was_open {
+                                self.open_simulator(cx);
+                            }
+                            let on = if was_open {
+                                self.spice_sim.toggle_tuner()
+                            } else {
+                                self.spice_sim.set_tuner(true);
+                                true
+                            };
+                            self.message = Some(format!(
+                                "Simulator component tuner: {}",
+                                if on { "shown" } else { "hidden" }
+                            ));
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::SimShowNetlist) => {
+                        if self.mode() != EditorMode::Schematic {
+                            self.say(Err("SPICE Simulator is available on schematics only.".into()));
+                        } else {
+                            let was_open = self.spice_sim.is_open;
+                            if !was_open {
+                                self.open_simulator(cx);
+                            }
+                            let on = if was_open {
+                                self.spice_sim.toggle_netlist()
+                            } else {
+                                self.spice_sim.set_netlist(true);
+                                true
+                            };
+                            self.message = Some(format!(
+                                "Simulator SPICE netlist: {}",
+                                if on { "shown" } else { "hidden" }
+                            ));
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::SimToggleConsole) => {
+                        if self.mode() != EditorMode::Schematic {
+                            self.say(Err("SPICE Simulator is available on schematics only.".into()));
+                        } else {
+                            let was_open = self.spice_sim.is_open;
+                            if !was_open {
+                                self.open_simulator(cx);
+                            }
+                            let on = if was_open {
+                                self.spice_sim.toggle_console()
+                            } else {
+                                self.spice_sim.set_console(true);
+                                true
+                            };
+                            self.message = Some(format!(
+                                "Simulator ngspice console: {}",
+                                if on { "shown" } else { "hidden" }
+                            ));
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::NewLibrary) => {
+                        self.open_new_library(true, cx);
+                        return;
+                    }
+                    Some(Entry::AddLibrary) => {
+                        self.open_new_library(false, cx);
+                        return;
+                    }
+                    Some(Entry::PinLibrary { pin }) => {
+                        self.pin_active_library(pin, cx);
+                        return;
+                    }
+                    Some(Entry::UpdateLocalRatsnest) => {
+                        let res = if self.mode() != EditorMode::Pcb {
+                            Err("Update Local Ratsnest is only available on boards.".into())
+                        } else {
+                            self.sheet().and_then(|s| {
+                                s.carried = None;
+                                s.dynamic_ratsnest_hidden = None;
+                                if s.tools.carried().is_none() {
+                                    s.show_unrouted(Default::default());
+                                }
+                                s.show_guides()
+                            })
+                        };
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::RehatchShapes) => {
+                        let res = if self.mode() != EditorMode::Pcb {
+                            Err("Rehatch Shapes is only available on boards.".into())
+                        } else {
+                            self.refresh(EditorMode::Pcb)
+                        };
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::RepairBoard) => {
+                        let res = self.repair_board();
+                        self.say(res);
                         cx.notify();
                         return;
                     }
@@ -3730,9 +9577,22 @@ impl KicadBloodPane {
                         cx.notify();
                         return;
                     }
+                    Some(Entry::EmSimulator { chosen }) => {
+                        let opened = self.open_em_sim(chosen, window, cx);
+                        self.say(opened);
+                        cx.notify();
+                        return;
+                    }
                     Some(Entry::Statistics) => {
                         let opened = self.open_statistics(cx);
                         self.say(opened);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::Resolution { pair }) => {
+                        let opened = self.open_resolution(pair, cx);
+                        self.say(opened);
+                        self.sync();
                         cx.notify();
                         return;
                     }
@@ -3774,8 +9634,28 @@ impl KicadBloodPane {
                         cx.notify();
                         return;
                     }
+                    Some(Entry::FillSelectedZones) => {
+                        self.fill_selected_zones(cx);
+                        self.sync();
+                        cx.notify();
+                        return;
+                    }
                     Some(entry @ (Entry::Zone(_) | Entry::Unfill)) => {
                         let done = if let Entry::Zone(to) = entry { self.order_zone(to) } else { self.unfill(false) };
+                        self.say(done);
+                        self.sync();
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::Select(action)) => {
+                        let done = self.run_board_select(action);
+                        self.say(done);
+                        self.sync();
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::QuickEdit(action)) => {
+                        let done = self.run_quick_edit(action, cx);
                         self.say(done);
                         self.sync();
                         cx.notify();
@@ -3803,7 +9683,8 @@ impl KicadBloodPane {
             }
             UiAction::NextTheme => {
                 let preset = self.theme.preset.next();
-                self.set_theme(Theme::from_preset(preset), cx);
+                self.apply_theme_all(Theme::from_preset(preset), cx);
+                self.events.theme_changed(0, "kicad");
                 self.message = Some(match preset.remember() {
                     Ok(()) => format!("{} theme", preset.label()),
                     Err(why) => format!("{} theme, for now only: {why}", preset.label()),
@@ -3845,8 +9726,15 @@ impl KicadBloodPane {
                 let value = value.display(false);
                 self.set_property(item_id, key, value);
             }
+            UiAction::ToggleNetLines(ref net) => {
+                let done = self.turn_net(net);
+                self.say(done);
+            }
             UiAction::HighlightNet(ref net) => {
-                let result = self.sheet().and_then(|s| s.highlight(net.as_deref()));
+                let result = self.sheet().and_then(|s| {
+                    let shown = s.highlight_mem.highlight_explicit(net.as_deref()).to_vec();
+                    s.highlight_many(&shown)
+                });
                 if result.is_ok() {
                     self.ui.apply_local(&action);
                 }
@@ -3897,6 +9785,9 @@ impl KicadBloodPane {
                     let veiled = ui::layers_panel::veiled(&self.ui.layers.objects);
                     if let Ok(sheet) = self.sheet() {
                         sheet.scene.veiled = veiled;
+                    }
+                    if self.mode() == EditorMode::Schematic {
+                        self.veil_sheets(veiled);
                     }
                 }
                 if matches!(action, UiAction::ToggleLayerVisibility(_) | UiAction::ApplyLayerPreset(_)) {
@@ -3976,45 +9867,251 @@ impl KicadBloodPane {
         })
         .detach();
     }
+    fn emit_marker_click_at(&mut self, raw: XY, cx: &App) {
+        let mode = self.mode();
+        if !matches!(mode, EditorMode::Pcb | EditorMode::Schematic) {
+            return;
+        }
+        // In plan view a click belongs to the plan: no marker under it is clicked as well.
+        if mode == EditorMode::Pcb && self.ui.plan.is_open && self.ui.plan.alone {
+            return;
+        }
+        let Some(sheet) = self.sheets.get(&mode) else { return };
+        let radius = 10.0 / sheet.view.px_per_mm().max(1e-6);
+        let drc_visible = sheet.scene.review.as_ref().is_none_or(|r| r.markers)
+            && sheet.scene.veiled & canvas::class::MARKERS == 0;
+        let path = sheet.doc.path().to_path_buf();
+        let host_key = self.host_marker_key(mode);
+        let marker_key = self.marker_key(mode);
+        let (active_kicad, root_uuid) = self.active_kicad_sheet_path();
+        let main = (self.group.main.entity_id() != self.id())
+            .then(|| self.group.main.upgrade())
+            .flatten();
+        let host_hit = {
+            let host_map = main.as_ref().map_or(&self.host_markers, |m| &m.read(cx).host_markers);
+            host_key
+                .as_ref()
+                .and_then(|k| host_map.get(k))
+                .and_then(|sets| hit_host_marker(sets, mode, &active_kicad, &root_uuid, raw, radius))
+                .map(|m| (m.set.clone(), m.id.clone()))
+        };
+        if let Some((set, id)) = host_hit {
+            let frame = self.frame_at(&path, cx);
+            self.events.marker_clicked(frame.as_ref(), &set, &id, None);
+            return;
+        }
+        if !drc_visible {
+            return;
+        }
+        let drc_hit = {
+            let drc_map = main.as_ref().map_or(&self.last_markers, |m| &m.read(cx).last_markers);
+            marker_key
+                .as_ref()
+                .and_then(|k| drc_map.get(k))
+                .and_then(|ms| hit_drc_marker_filtered(ms, mode, &active_kicad, &root_uuid, self.erc_vis, raw, radius))
+                .map(crate::nng::checks::encode_marker)
+        };
+        if let Some(encoded) = drc_hit {
+            let frame = self.frame_at(&path, cx);
+            self.events.marker_clicked(frame.as_ref(), "", "", Some(&encoded));
+        }
+    }
     fn mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlaid() {
+            return;
+        }
+        self.note_canvas_input();
         self.focus.focus(window);
         cx.notify();
         if e.button != MouseButton::Left {
-            if e.button == MouseButton::Right && let Ok(sheet) = self.sheet() && sheet.tools.turning().is_some() {
-                sheet.tools.cancel();
-                return self.sync();
+            if e.button == MouseButton::Right && let Ok(sheet) = self.sheet() {
+                if sheet.tools.turning().is_some() {
+                    sheet.tools.cancel();
+                    return self.sync();
+                }
+                if *sheet.tools.mode() == Mode::ZoomArea {
+                    let raw = sheet.view.pointer(e.position);
+                    sheet.tools.start_zoom_out(raw);
+                    return self.sync();
+                }
             }
             self.panning = Some(e.position);
             return;
         }
+        self.canvas_down = true;
         let _turn = self.my_turn();
         let Ok(sheet) = self.sheet() else { return };
         let raw = sheet.view.pointer(e.position);
         let at = sheet.meant(raw, Mods { shift: e.modifiers.shift, ctrl: e.modifiers.secondary() });
         let mods = Mods { shift: e.modifiers.shift, ctrl: e.modifiers.secondary() };
         sheet.children.clear();
-        if self.aim_origin(raw, mods, true) {
+        if self.aim_origin(raw, mods, true, cx) {
             return self.sync();
         }
         if self.click_plan(raw, at, mods.shift, e.click_count) {
             return self.sync();
         }
+        self.emit_marker_click_at(raw, cx);
+        self.fit_lines(mods.ctrl);
         let Ok((sheet, filter)) = self.picked() else { return };
+        if let Some(gid) = sheet.entered_group
+            && !sheet.tools.busy()
+        {
+            let tol = 5. / sheet.view.px_per_mm();
+            let inside = sheet.doc.is_group(gid).unwrap_or(false)
+                && sheet
+                    .doc
+                    .group_leaves(&[gid])
+                    .ok()
+                    .and_then(|leaves| sheet.scene.bounds_of(&leaves))
+                    .is_some_and(|[x0, y0, x1, y1]| {
+                        raw[0] >= x0 - tol && raw[0] <= x1 + tol && raw[1] >= y0 - tol && raw[1] <= y1 + tol
+                    });
+            if !inside {
+                sheet.entered_group = None;
+            }
+        }
         let (tools, mut pick) = sheet.picking(filter);
         let edits = tools.down(raw, at, e.click_count, mods, &mut pick);
-        let error = pick.error;
+        let block_sheet_rect = tools.take_block_sheet_rect();
+        let mut error = pick.error;
+        let edits = match guard_delete_locked(sheet, edits) {
+            Ok(edits) => edits,
+            Err(why) => {
+                error.get_or_insert(why);
+                vec![]
+            }
+        };
         self.message = error;
         self.commit(edits);
+        if let Some((corner, size)) = block_sheet_rect {
+            self.open_block_sheet_dialog(corner, size);
+        }
+        self.point_again();
+        let on = self.go_on_routing();
+        self.say(on);
         self.sync();
     }
+    /// Synthesize a left click (`dbl == false`) or left double-click (`dbl == true`) at the active
+    /// cursor (`common.Control.cursorClick` / `cursorDblClick`, `common_tools.cpp:150-177`).
+    /// While actively routing or pairing (`tools.routing()`), preserves `Finish` behavior for `Enter`/`End`;
+    /// all other phases (idle `Select`, `Phase::Path` wires/shapes, `Phase::Carry` Move, `Phase::Paste` Ctrl+V)
+    /// take the real `down` + `up` click at the cursor.
+    fn cursor_click(&mut self, dbl: bool, cx: &mut Context<Self>) -> Result<(), String> {
+        let routing = self.sheet()?.tools.routing();
+        if routing {
+            let (sheet, filter) = self.picked()?;
+            let (tools, mut pick) = sheet.picking(filter);
+            let edits = tools.finish_here(&mut pick);
+            let mut error = pick.error;
+            let edits = match guard_delete_locked(sheet, edits) {
+                Ok(edits) => edits,
+                Err(why) => {
+                    error.get_or_insert(why);
+                    vec![]
+                }
+            };
+            self.message = error;
+            self.commit(edits);
+            let on = self.go_on_routing();
+            self.say(on);
+            self.sync();
+            return Ok(());
+        }
+        let clicks = if dbl { 2 } else { 1 };
+        let mods = Mods::default();
+        let (raw, at) = {
+            let sheet = self.sheet()?;
+            let center = sheet.view.camera().0;
+            let (raw, at) = resolve_cursor_click_point(sheet.view.cursor, sheet.view.keyboard_cursor, center, |p| {
+                sheet.meant(p, mods)
+            });
+            sheet.children.clear();
+            (raw, at)
+        };
+        if self.aim_origin(raw, mods, true, cx) {
+            self.sync();
+            return Ok(());
+        }
+        if self.click_plan(raw, at, mods.shift, clicks) {
+            self.sync();
+            return Ok(());
+        }
+        self.emit_marker_click_at(raw, cx);
+        self.fit_lines(mods.ctrl);
+        let (sheet, filter) = self.picked()?;
+        if let Some(gid) = sheet.entered_group
+            && !sheet.tools.busy()
+        {
+            let tol = 5. / sheet.view.px_per_mm();
+            let inside = sheet.doc.is_group(gid).unwrap_or(false)
+                && sheet
+                    .doc
+                    .group_leaves(&[gid])
+                    .ok()
+                    .and_then(|leaves| sheet.scene.bounds_of(&leaves))
+                    .is_some_and(|[x0, y0, x1, y1]| {
+                        raw[0] >= x0 - tol && raw[0] <= x1 + tol && raw[1] >= y0 - tol && raw[1] <= y1 + tol
+                    });
+            if !inside {
+                sheet.entered_group = None;
+            }
+        }
+        let (tools, mut pick) = sheet.picking(filter);
+        let edits = tools.down(raw, at, clicks, mods, &mut pick);
+        let mut error = pick.error;
+        let edits = match guard_delete_locked(sheet, edits) {
+            Ok(edits) => edits,
+            Err(why) => {
+                error.get_or_insert(why);
+                vec![]
+            }
+        };
+        self.message = error;
+        self.commit(edits);
+        let on = self.go_on_routing();
+        self.say(on);
+        if let Ok((sheet, filter)) = self.picked() {
+            let (tools, mut pick) = sheet.picking(filter);
+            tools.set_box_end(raw);
+            let edits_up = tools.up(at, &mut pick);
+            let zoom_rect = tools.take_zoom_rect();
+            let block_sheet_rect = tools.take_block_sheet_rect();
+            let err = pick.error;
+            if let Some((rect, zoom_out)) = zoom_rect {
+                sheet.view.zoom_to_rect(rect, zoom_out);
+            }
+            if err.is_some() {
+                self.message = err;
+            }
+            self.commit(edits_up);
+            if let Some((corner, size)) = block_sheet_rect {
+                self.open_block_sheet_dialog(corner, size);
+            }
+            self.point_again();
+            self.say_pins();
+        }
+        self.sync();
+        Ok(())
+    }
     fn mouse_move(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let from = if matches!(e.pressed_button, Some(MouseButton::Middle | MouseButton::Right)) {
+        if self.overlaid() {
+            self.panning = None;
+            return;
+        }
+        if e.pressed_button.is_some() {
+            self.note_canvas_input();
+        }
+        let zoom_right = e.pressed_button == Some(MouseButton::Right)
+            && self.sheets.get(&self.mode()).is_some_and(|s| *s.tools.mode() == Mode::ZoomArea);
+        let from = if !zoom_right && matches!(e.pressed_button, Some(MouseButton::Middle | MouseButton::Right)) {
             self.panning.replace(e.position)
         } else {
             self.panning = None;
             None
         };
         let Ok(sheet) = self.sheet() else { return };
+        sheet.view.keyboard_cursor = false;
         if let Some(from) = from {
             let d = e.position - from;
             sheet.view.pan([f32::from(d.x) as f64, f32::from(d.y) as f64]);
@@ -4022,7 +10119,7 @@ impl KicadBloodPane {
         let raw = sheet.view.pointer(e.position);
         let at = sheet.meant(raw, Mods { shift: e.modifiers.shift, ctrl: e.modifiers.secondary() });
         let threshold = 4. / sheet.view.px_per_mm();
-        if self.aim_origin(raw, Mods { shift: e.modifiers.shift, ctrl: e.modifiers.secondary() }, false) {
+        if self.aim_origin(raw, Mods { shift: e.modifiers.shift, ctrl: e.modifiers.secondary() }, false, cx) {
             self.sync();
             return cx.notify();
         }
@@ -4032,7 +10129,7 @@ impl KicadBloodPane {
         }
         let schematic = self.mode() == EditorMode::Schematic;
         let Ok(sheet) = self.sheet() else { return };
-        sheet.tools.keeps_wires = schematic;
+        self.fit_lines(e.modifiers.secondary());
         self.see_start(raw, at, Mods { shift: e.modifiers.shift, ctrl: e.modifiers.secondary() }, e.pressed_button.is_none());
         let Ok(sheet) = self.sheet() else { return };
         sheet.tools.moved_to(raw, at, threshold);
@@ -4074,23 +10171,82 @@ impl KicadBloodPane {
         tools.start = if idle { pick.start_at(raw, at) } else { None };
     }
     fn mouse_up(&mut self, e: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let was_down = std::mem::take(&mut self.canvas_down);
+        if self.overlaid() || !was_down {
+            return;
+        }
+        self.note_canvas_input();
         if self.drop_plan() {
             self.sync();
             return cx.notify();
         }
         let _turn = self.my_turn();
+        let Ok(sheet) = self.sheet() else { return };
+        let raw = sheet.view.pointer(e.position);
+        let mods = Mods { shift: e.modifiers.shift, ctrl: e.modifiers.secondary() };
+        if self.drop_axis(raw, mods) || self.drop_inductor(raw, mods) {
+            self.sync();
+            return cx.notify();
+        }
+        let Ok((sheet, filter)) = self.picked() else { return };
+        let at = sheet.meant(raw, mods);
+        let (tools, mut pick) = sheet.picking(filter);
+        tools.set_box_end(raw);
+        let edits = tools.up(at, &mut pick);
+        let zoom_rect = tools.take_zoom_rect();
+        let block_sheet_rect = tools.take_block_sheet_rect();
+        let err = pick.error;
+        if let Some((rect, zoom_out)) = zoom_rect {
+            sheet.view.zoom_to_rect(rect, zoom_out);
+        }
+        if err.is_some() {
+            self.message = err;
+        }
+        self.commit(edits);
+        if let Some((corner, size)) = block_sheet_rect {
+            self.open_block_sheet_dialog(corner, size);
+        }
+        self.point_again();
+        self.say_pins();
+        self.sync();
+        cx.notify();
+    }
+    fn mouse_up_out(&mut self, e: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.canvas_down {
+            self.mouse_up(e, window, cx);
+        }
+    }
+    fn finish_zoom_out(&mut self, e: &MouseUpEvent, cx: &mut Context<Self>) {
         let Ok((sheet, filter)) = self.picked() else { return };
         let raw = sheet.view.pointer(e.position);
         let at = sheet.meant(raw, Mods { shift: e.modifiers.shift, ctrl: e.modifiers.secondary() });
         let (tools, mut pick) = sheet.picking(filter);
-        let edits = tools.up(at, &mut pick);
-        if pick.error.is_some() {
-            self.message = pick.error;
+        tools.set_box_end(raw);
+        let _ = tools.up(at, &mut pick);
+        if let Some((rect, zoom_out)) = tools.take_zoom_rect() {
+            sheet.view.zoom_to_rect(rect, zoom_out);
         }
-        self.commit(edits);
-        self.say_pins();
         self.sync();
         cx.notify();
+    }
+    fn pan_up(&mut self, e: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if e.button == MouseButton::Right
+            && self.sheets.get(&self.mode()).is_some_and(|s| s.tools.zooming_out())
+        {
+            return self.finish_zoom_out(e, cx);
+        }
+        self.panning = None;
+        self.note_canvas_input();
+    }
+    fn pan_up_out(&mut self, e: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if e.button == MouseButton::Right
+            && self.sheets.get(&self.mode()).is_some_and(|s| s.tools.zooming_out())
+        {
+            return self.finish_zoom_out(e, cx);
+        }
+        if self.panning.take().is_some() {
+            self.note_canvas_input();
+        }
     }
     /// The angle of what is turned by hand, beside it. A click marks it to type another.
     fn angle_field(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
@@ -4111,11 +10267,15 @@ impl KicadBloodPane {
         };
         let text = div().flex().items_center().text_color(theme.text());
         let text = match turn.parts() {
-            None => text.child(turn.readout()),
+            // The first digit takes the place of the angle shown.
+            None => text.child(crate::ui::caret::text(turn.readout(), 0)),
             Some([before, marked, after]) => {
-                let caret = || div().w(px(1.)).h(px(16.)).bg(theme.accent());
+                let caret = || div().w(px(1.)).h(px(16.)).relative().bg(theme.accent()).child(crate::ui::caret::mark());
                 text.child(before)
-                    .child(if marked.is_empty() { caret() } else { div().bg(theme.accent()).text_color(theme.canvas_bg()).child(marked) })
+                    .child(if marked.is_empty() { caret() } else { {
+                        let at = if turn.caret_first() { 0 } else { marked.len() };
+                        div().bg(theme.accent()).text_color(theme.on_accent()).child(crate::ui::caret::text(marked, at))
+                    } })
                     .child(after)
             }
         };
@@ -4148,6 +10308,10 @@ impl KicadBloodPane {
     }
     /// KiCad's defaults: the wheel zooms, Shift scrolls up and down, Ctrl sideways. A trackpad pans.
     fn scroll(&mut self, e: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.overlaid() {
+            return;
+        }
+        self.note_canvas_input();
         let Ok(sheet) = self.sheet() else { return };
         let (dx, dy, wheel) = match e.delta {
             ScrollDelta::Lines(d) => (d.x as f64 * 40., d.y as f64 * 40., true),
@@ -4171,16 +10335,19 @@ impl KicadBloodPane {
         let only_opening =
             !requests.is_empty() && requests.iter().all(|r| matches!(r.command, IpcCommand::Open { .. }));
         for request in requests {
+            if self.group.exiting.get() {
+                match &request.command {
+                    IpcCommand::Raw { .. } => request.reply_ok(json!({"status": 7, "error": "KiCad is closing"})),
+                    _ => request.reply_err("KiCad is closing"),
+                }
+                continue;
+            }
             self.handle(request, window, cx);
         }
         if only_opening {
             return;
         }
         for sheet in self.sheets.values_mut() {
-            if sheet.doc.changed_on_disk() && !std::mem::replace(&mut sheet.warned, true) {
-                let name = sheet.doc.path().display();
-                self.message = Some(format!("{name} changed on disk. Use Save As to keep your edits, or reopen the file to load the changes."));
-            }
             sheet.look = true;
         }
         self.sync();
@@ -4191,8 +10358,96 @@ impl KicadBloodPane {
         let peers = self.other_panes();
         cx.defer(move |cx| peers.iter().for_each(|p| p.update(cx, |p, cx| p.look_again(cx))));
     }
+    fn prompt_save_spice_workbook(&mut self, cx: &mut Context<Self>) {
+        let default_path = self.spice_sim.default_workbook_path();
+        let dir = default_path
+            .as_deref()
+            .and_then(Path::parent)
+            .filter(|p| p.is_dir())
+            .map(Path::to_path_buf)
+            .or_else(|| {
+                self.schematic_root_path()
+                    .and_then(|p| p.parent().map(Path::to_path_buf))
+            })
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        let suggested = default_path
+            .as_deref()
+            .and_then(Path::file_name)
+            .and_then(|n| n.to_str())
+            .unwrap_or("simulation.wbk")
+            .to_string();
+        let expected_root = self.schematic_root_path();
+        let json = self.spice_sim.save_workbook_json();
+        let prompt = cx.prompt_for_new_path(&dir, Some(&suggested));
+        cx.spawn(async move |this, cx| {
+            let chosen = match prompt.await {
+                Ok(Ok(Some(p))) => p,
+                _ => return,
+            };
+            // Only allow overwrite if the user picked a path that already ended in `.wbk`
+            // (so the OS save dialog already confirmed overwriting that exact target). If we
+            // have to append `.wbk`, refuse to silently overwrite a pre-existing `<name>.wbk`.
+            let had_wbk_ext = chosen
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("wbk"));
+            let _ = this.update(cx, |this, cx| {
+                if this.mode() != EditorMode::Schematic
+                    || this.schematic_root_path() != expected_root
+                {
+                    return;
+                }
+                match crate::editors::schematic_dialogs::write_spice_workbook(
+                    &chosen,
+                    &json,
+                    None,
+                    had_wbk_ext,
+                ) {
+                    Ok(saved) => {
+                        let msg = format!("Saved workbook {}", saved.display());
+                        this.spice_sim.record_workbook_saved(saved, &json);
+                        this.spice_sim.set_export_notice(true, msg.clone());
+                        this.message = Some(msg);
+                    }
+                    Err(e) => {
+                        this.spice_sim.set_export_notice(false, e.clone());
+                        this.say(Err(e));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The circuit simulator, with the schematic that is open.
+    fn open_simulator(&mut self, cx: &mut Context<Self>) {
+        self.spice_sim_hidden = None;
+        let root = self.schematic_root_path();
+        if self.spice_sim.switch_root(root) {
+            self.cancel_spice_simulation();
+            self.op_result_meta = None;
+        }
+        if self.spice_sim.open() {
+            let check = cx.background_executor().spawn(async { SpiceSimState::check_ngspice() });
+            cx.spawn(async move |this, cx| {
+                let ready = check.await;
+                let _ = this.update(cx, |this, cx| {
+                    this.spice_sim.checked(ready);
+                    if this.spice_sim.is_open {
+                        cx.notify();
+                    }
+                });
+            }).detach();
+        }
+    }
     /// A dialog, a list or a question is over the page.
     fn overlaid(&self) -> bool {
+        self.overlaid_except_simulator() || self.spice_sim.is_open
+    }
+
+    /// True when any modal other than the SPICE simulator is open (used so `sim.*` IPC
+    /// actions such as `stopSimulation` remain reachable while the simulator is open).
+    fn overlaid_except_simulator(&self) -> bool {
         self.prompt.is_some()
             || self.ui.command_palette.is_open
             || self.ui.export_dialog.is_open
@@ -4202,22 +10457,72 @@ impl KicadBloodPane {
             || self.assign.is_some()
             || self.printing.is_some()
             || self.older.is_some()
+            || self.importing.is_some()
             || self.statistics.is_some()
+            || self.resolution.is_some()
             || self.update_pcb_dialog.is_open
             || self.back_annotation.is_some()
-            || self.spice_sim.is_open
             || self.page_settings.is_some()
             || self.bulk.is_some()
             || self.variables.is_some()
             || self.sync_pins.is_some()
             || self.board_setup.is_open
+            || self.design_blocks.has_modal()
     }
     fn handle(&mut self, request: IpcEnvelope, window: &mut Window, cx: &mut Context<Self>) {
+        if self.group.exiting.get() {
+            return match &request.command {
+                IpcCommand::Raw { .. } => request.reply_ok(json!({"status": 7, "error": "KiCad is closing"})),
+                _ => request.reply_err("KiCad is closing"),
+            };
+        }
         if matches!(&request.command, IpcCommand::Raw { cmd, .. } if matches!(cmd.as_str(), "plan.select" | "plan.view_state")) {
             return self.route_plan(request, cx);
         }
         if matches!(&request.command, IpcCommand::Raw { cmd, .. } if cmd == "action.run") {
             return self.route_action(request, window, cx);
+        }
+        if matches!(&request.command, IpcCommand::Raw { cmd, .. } if cmd.starts_with("em.")) {
+            return self.em_request(request, window, cx);
+        }
+        if matches!(&request.command, IpcCommand::Raw { cmd, .. } if cmd == "comment.capture") {
+            return self.route_comment(request, window, cx);
+        }
+        if matches!(&request.command, IpcCommand::Raw { cmd, .. } if cmd == "document.reload") {
+            return self.route_reload(request, window, cx);
+        }
+        if matches!(&request.command, IpcCommand::Raw { cmd, .. } if cmd == "checks.run") {
+            return self.route_checks(request, window, cx);
+        }
+        if matches!(&request.command, IpcCommand::Raw { cmd, .. } if cmd == "checks.markers") {
+            return self.route_markers(request, window, cx);
+        }
+        if matches!(&request.command, IpcCommand::Raw { cmd, .. } if cmd == "checks.set_host_markers") {
+            return self.route_set_host_markers(request, window, cx);
+        }
+        if matches!(&request.command, IpcCommand::Raw { cmd, .. } if cmd == "checks.click_marker") {
+            return self.route_click_marker(request, window, cx);
+        }
+        if matches!(&request.command, IpcCommand::Raw { cmd, .. } if cmd == "frame.show") {
+            return self.route_show(request, window, cx);
+        }
+        if matches!(&request.command, IpcCommand::Raw { cmd, .. } if cmd == "frame.hide") {
+            return self.route_hide(request, cx);
+        }
+        if matches!(&request.command, IpcCommand::Raw { cmd, .. } if cmd == "frame.close") {
+            return self.route_close(request, window, cx);
+        }
+        if matches!(&request.command, IpcCommand::Raw { cmd, .. } if cmd == "items.select") {
+            return self.route_select(request, window, cx);
+        }
+        if matches!(&request.command, IpcCommand::Raw { cmd, .. } if cmd == "embed.set_theme") {
+            return self.route_set_theme(request, cx);
+        }
+        if matches!(&request.command, IpcCommand::Raw { cmd, .. } if cmd == "embed.set_chrome") {
+            return self.route_set_chrome(request, cx);
+        }
+        if matches!(&request.command, IpcCommand::Raw { cmd, .. } if cmd == "embed.open_gerbers") {
+            return self.route_open_gerbers(request, window, cx);
         }
         if let IpcCommand::Raw { cmd, params } = &request.command
             && let Some(cmd) = crate::ipc::review::command(cmd)
@@ -4400,7 +10705,7 @@ impl KicadBloodPane {
                 .find(|p| Path::new(doc_name) == p.as_path() || p.file_name().is_some_and(|f| f == doc_name))
                 .cloned();
             if let Some(parked_path) = parked_match {
-                let _ = self.activate_parked_schematic(&parked_path);
+                let _ = self.activate_parked_schematic(&parked_path, None);
             }
         }
         let target = self.target(document.as_deref(), changes);
@@ -4425,7 +10730,7 @@ impl KicadBloodPane {
                     "loaded_ms": t.t_board_loaded_ms, "ipc_ready_ms": t.t_ipc_ready_ms,
                 }))
             }
-            Save => sheet!().doc.save().and_then(|_| done()),
+            Save => sheet!().doc.save_changed().and_then(|_| done()),
             SaveAs { path } => {
                 let mode = target?;
                 self.save_as(mode, path).and_then(|_| done())
@@ -4496,8 +10801,10 @@ impl KicadBloodPane {
                 done()
             }
             HighlightSet { net: Some(net), .. } => {
-                sheet!().highlight(Some(&net))?;
-                self.ui.layers.highlighted_net = Some(net);
+                let sheet = sheet!();
+                let shown = sheet.highlight_mem.highlight_explicit(Some(&net)).to_vec();
+                sheet.highlight_many(&shown)?;
+                self.ui.layers.highlighted_net = shown.first().cloned();
                 done()
             }
             HighlightSet { ids, net: None } => {
@@ -4507,17 +10814,22 @@ impl KicadBloodPane {
                 done()
             }
             HighlightClear => {
-                sheet!().highlight(None)?;
+                sheet!().clear_highlight()?;
                 self.ui.layers.highlighted_net = None;
                 done()
             }
             MarkersSet { markers } => {
-                sheet!().scene.markers =
+                let s = sheet!();
+                s.custom_markers = true;
+                s.erc_stamp = None;
+                s.scene.markers =
                     markers.iter().map(|m| canvas::Marker { at: m.at, color: m.color }).collect();
                 done()
             }
             MarkersClear => {
-                sheet!().scene.markers.clear();
+                let s = sheet!();
+                s.custom_markers = false;
+                s.scene.markers.clear();
                 done()
             }
             TxBegin { .. } => {
@@ -4739,8 +11051,106 @@ enum Entry {
     Fields,
     Assign,
     OlderVersion,
+    AppendBoard,
+    ImportSheet,
+    ExportCmp,
+    ImportFpAssignments,
+    ExportRpt,
+    FootprintAssociations,
+    DiffFootprint,
+    DiffSymbol,
+    CheckSymbol,
+    CompareFile(compare_file::CompareKind),
+    Autoplace { selected_only: bool },
+    LibraryNav(LibraryNav),
+    ManageLibTable(&'static str),
+    DesignBlocks,
+    DesignBlockProperties,
+    DesignBlockDelete,
+    DesignBlockPlace,
+    DesignBlockPlaceAsSheet,
+    DesignBlockSaveSheet,
+    DesignBlockUpdateFromSheet,
+    DesignBlockSaveSelection,
+    DesignBlockUpdateFromSelection,
+    DesignBlockPlaceLinked,
+    DesignBlockSaveToLinked,
+    DesignBlockApplyLayout,
+    ConfigurePaths,
+    Migrate3DModels,
+    RouterSettings,
+    DiffPairDimensions,
+    TuneSettings,
+    SchematicSetup,
+    FillSelectedZones,
+    BusSyntaxHelp,
+    ListHotkeys,
+    About,
+    ExportFootprints,
+    ExportSymbols,
+    ExportDrawingToClipboard,
+    ExcludeMarker,
+    CharacteristicsTable,
+    Microwave(microwave::MicrowaveKind),
+    MicrowaveInductor,
+    MicrowavePolygon,
+    ConvertImageToOutlines,
+    CopperThievingZone,
+    RepeatLayout,
+    UpdateLinkedLayouts,
+    ImportSpecctraSession,
+    ImportNetlist,
+    HighlightNetChain,
+    UpdateNetHighlighting,
+    MarkSimExclusions,
+    ShowOpVoltages,
+    ShowOpCurrents,
+    SimToggleLegend,
+    SimToggleCursors,
+    SimToggleTrackCursor,
+    SimEditAnalysis,
+    SimUserDefinedSignals,
+    SimToggleDottedSecondary,
+    SimToggleDarkModePlots,
+    SimRun,
+    SimStop,
+    SimProbe,
+    SimTune,
+    SimExportCsv,
+    SimExportPng,
+    SimExportToClipboard,
+    SimExportPlotToSchematic,
+    SimToggleProbes,
+    SimToggleTuner,
+    SimShowNetlist,
+    SimToggleConsole,
+    SimToggleSidePanel,
+    SimZoomInX,
+    SimZoomOutX,
+    SimZoomInY,
+    SimZoomOutY,
+    SimUndoZoom,
+    SimRedoZoom,
+    SimOpenWorkbook,
+    SimSaveWorkbook,
+    SimSaveWorkbookAs,
+    NewLibrary,
+    AddLibrary,
+    PinLibrary { pin: bool },
+    UpdateLocalRatsnest,
+    RehatchShapes,
+    RepairBoard,
+    CheckFootprint,
+    ShowFootprintUsers,
+    LibrarySymbolFields { related_only: bool },
+    LibraryFootprintFields,
+    ImportForeign,
     Calculator,
+    /// The field simulator, of the whole board or of what is chosen.
+    EmSimulator { chosen: bool },
     Statistics,
+    /// What limits an item, or two of them.
+    Resolution { pair: bool },
     Bulk(bulk::Kind),
     Variables,
     SheetPage,
@@ -4749,11 +11159,1463 @@ enum Entry {
     /// Put an origin with the next click, or back in the corner.
     Origin(origins::Origin, bool),
     Unfill,
+    Select(SelectAction),
+    QuickEdit(QuickAction),
     Align(AlignOp),
     Run(Command),
     Act(UiAction),
 }
+#[derive(Clone, Copy)]
+enum QuickAction {
+    CycleBodyStyle,
+    ClearVariantSymbol,
+    RemoveConstraints,
+    ToggleFpAttr(crate::engine::FootprintAttr),
+    CopyPadSettings,
+    ApplyPadSettings,
+    PushPadSettings,
+    SwapPadNets,
+    ToggleSymAttr(crate::engine::SymbolAttr),
+    Table(crate::engine::TableOp),
+    ExportTableCsv,
+    ChamferCorner,
+    JustifyText(crate::engine::HorizJustify),
+}
+/// Resolve a symbol editor file (`sym_path`) + symbol name (`sym_name`) to a `Nickname:Name`
+/// library ID using the exact same ancestor `sym-lib-table` + `discover_libraries` lookup that
+/// `engine/placement.rs:701-702` uses. Refuses unregistered or shadowed libraries instead of
+/// falling back to a potentially conflicting stem.
+fn resolve_symbol_lib_id_for_sheet(
+    sch_dir: &Path,
+    sym_path: &Path,
+    sym_name: &str,
+) -> Result<String, String> {
+    let project = sch_dir
+        .ancestors()
+        .take(3)
+        .find(|dir| dir.join("sym-lib-table").is_file())
+        .unwrap_or(sch_dir);
+    let listed = crate::editors::symbol_browser::discover_libraries(Some(project));
+    let lib_target = sym_path
+        .parent()
+        .filter(|p| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("kicad_symdir"))
+        })
+        .unwrap_or(sym_path);
+    let target = std::fs::canonicalize(lib_target).unwrap_or_else(|_| lib_target.to_path_buf());
+    for entry in &listed {
+        let cand = std::fs::canonicalize(&entry.path).unwrap_or_else(|_| entry.path.clone());
+        if cand == target {
+            return Ok(format!("{}:{sym_name}", entry.nickname));
+        }
+    }
+    Err(format!(
+        "Library '{}' is not registered in the symbol library table (or its nickname is shadowed).",
+        lib_target.display()
+    ))
+}
+
+/// Canonicalize a flattened symbol definition for exact placement-equivalence checks:
+/// - strips `Lib:` prefix from top-level and sub-symbol names,
+/// - preserves max unit count (minimum 1) while dropping empty sub-symbols like `(symbol "PWR_FLAG_1_1")`,
+/// - strips legacy property `(id N)` and `(uuid ...)` children,
+/// - normalizes `"~"` to `""` on every property value and pin name/number when `version < 20250318`,
+/// - normalizes KiCad default flags (`in_bom`, `on_board`, `in_pos_files`, `exclude_from_sim`,
+///   `dnp`, `duplicate_pin_numbers_are_jumpers`, `embedded_fonts`), `(power)` == `(power global)`,
+///   property defaults (`show_name no`, `do_not_autoplace no`, `hide no`), and lifts `hide` from
+///   `(effects ...)` to property-level `(hide yes)`,
+/// - sorts top-level, property trailing, and sub-symbol children canonically.
+fn canonical_symbol_for_placement(sym: &super::sexpr::Sexpr, version: u32) -> String {
+    use super::sexpr::{Sexpr, atom, list, quote};
+
+    fn normalize_prop(p: &Sexpr, version: u32) -> Sexpr {
+        let items = p.items();
+        let is_private = matches!(items.get(1), Some(Sexpr::Atom(tok)) if tok == "private");
+        let name_idx = if is_private { 2 } else { 1 };
+        let val_idx = name_idx + 1;
+        let mut head = Vec::with_capacity(val_idx + 1);
+        let mut tail: Vec<String> = Vec::new();
+        let mut has_hide = false;
+        for (idx, child) in items.iter().enumerate() {
+            if idx <= val_idx {
+                if idx == val_idx && version < 20250318 && child.text() == "~" {
+                    head.push(quote(""));
+                } else {
+                    head.push(child.clone());
+                }
+                continue;
+            }
+            match child {
+                Sexpr::Atom(tok) if tok == "hide" => {
+                    has_hide = true;
+                }
+                Sexpr::List(_) => match child.key() {
+                    "id" | "uuid" => continue,
+                    "show_name" | "do_not_autoplace" if child.arg(0) == "no" => continue,
+                    "hide" => {
+                        if child.arg(0) != "no" {
+                            has_hide = true;
+                        }
+                    }
+                    "effects" => {
+                        let mut eff_items = Vec::with_capacity(child.items().len());
+                        for (ei, ec) in child.items().iter().enumerate() {
+                            if ei == 0 {
+                                eff_items.push(ec.clone());
+                                continue;
+                            }
+                            match ec {
+                                Sexpr::Atom(tok) if tok == "hide" => {
+                                    has_hide = true;
+                                }
+                                Sexpr::List(_) if ec.key() == "hide" => {
+                                    if ec.arg(0) != "no" {
+                                        has_hide = true;
+                                    }
+                                }
+                                _ => eff_items.push(ec.clone()),
+                            }
+                        }
+                        tail.push(Sexpr::List(eff_items).compact());
+                    }
+                    _ => tail.push(child.compact()),
+                },
+                _ => tail.push(child.compact()),
+            }
+        }
+        if has_hide {
+            tail.push(list("hide", [atom("yes")]).compact());
+        }
+        tail.sort();
+        for t in tail {
+            if let Ok(parsed) = super::sexpr::parse(&t) {
+                head.push(parsed);
+            }
+        }
+        Sexpr::List(head)
+    }
+
+    fn normalize_sub(sub: &Sexpr, base_name: &str, version: u32) -> (u32, Option<Sexpr>) {
+        let raw = sub.arg(0);
+        let suffix = raw.rsplitn(3, '_').collect::<Vec<_>>();
+        let (unit_num, norm_name) = if suffix.len() == 3
+            && suffix[0].chars().all(|c| c.is_ascii_digit())
+            && suffix[1].chars().all(|c| c.is_ascii_digit())
+        {
+            (
+                suffix[1].parse::<u32>().unwrap_or(0),
+                format!("{base_name}_{}_{}", suffix[1], suffix[0]),
+            )
+        } else {
+            (0, raw)
+        };
+        let mut children: Vec<String> = sub
+            .items()
+            .iter()
+            .skip(2)
+            .filter(|c| c.key() != "uuid")
+            .map(|c| {
+                // Strip any nested `(uuid ...)` inside pins/graphics, and normalize
+                // pre-20250318 pin `(name "~")` / `(number "~")` to `""` (parser :2170, :2207).
+                let mut cloned = c.clone();
+                if let Sexpr::List(ref mut inner) = cloned {
+                    let is_pin = inner.first().is_some_and(|k| k.text() == "pin");
+                    inner.retain(|x| x.key() != "uuid");
+                    if is_pin && version < 20250318 {
+                        for item in inner.iter_mut() {
+                            if let Sexpr::List(sub_items) = item
+                                && matches!(sub_items.first().map(Sexpr::text).as_deref(), Some("name" | "number"))
+                                && sub_items.get(1).is_some_and(|v| v.text() == "~")
+                            {
+                                sub_items[1] = quote("");
+                            }
+                        }
+                    }
+                }
+                cloned.compact()
+            })
+            .collect();
+        if children.is_empty() {
+            return (unit_num, None);
+        }
+        children.sort();
+        let mut out = vec![atom("symbol"), quote(&norm_name)];
+        for c in children {
+            if let Ok(parsed) = super::sexpr::parse(&c) {
+                out.push(parsed);
+            }
+        }
+        (unit_num, Some(Sexpr::List(out)))
+    }
+
+    let raw_name = sym.arg(0);
+    let base_name = raw_name.split_once(':').map_or(raw_name.as_str(), |(_, n)| n);
+
+    let mut max_unit: u32 = 1;
+    let mut children: Vec<String> = Vec::new();
+
+    for child in sym.items().iter().skip(2) {
+        match child.key() {
+            "uuid" => continue,
+            "in_bom" | "on_board" | "in_pos_files" if child.arg(0) == "yes" => continue,
+            "exclude_from_sim"
+            | "dnp"
+            | "duplicate_pin_numbers_are_jumpers"
+            | "embedded_fonts"
+                if child.arg(0) == "no" =>
+            {
+                continue;
+            }
+            "power" => {
+                if child.items().len() <= 1 || child.arg(0) == "global" {
+                    children.push(list("power", [atom("global")]).compact());
+                } else {
+                    children.push(child.compact());
+                }
+            }
+            "property" => {
+                children.push(normalize_prop(child, version).compact());
+            }
+            "symbol" => {
+                let (u, norm) = normalize_sub(child, base_name, version);
+                if u > max_unit {
+                    max_unit = u;
+                }
+                if let Some(sub_expr) = norm {
+                    children.push(sub_expr.compact());
+                }
+            }
+            _ => children.push(child.compact()),
+        }
+    }
+    children.push(format!("(unit_count {max_unit})"));
+    children.sort();
+    format!("(symbol {} {})", quote(base_name).compact(), children.join(" "))
+}
+
+/// Refuse `addSymbolToSchematic` when the open schematic's `lib_symbols` already embeds a
+/// different copy of `lib_id` (since `engine/placement.rs` prefers the embedded copy over disk).
+fn check_embedded_symbol_matches(
+    sch_root: &super::sexpr::Sexpr,
+    lib_id: &str,
+    lib_flat: &super::sexpr::Sexpr,
+    lib_version: u32,
+) -> Result<(), String> {
+    let Some(lib_symbols) = sch_root.get("lib_symbols") else {
+        return Ok(());
+    };
+    let Some(embedded) = lib_symbols.all("symbol").find(|s| s.arg(0) == lib_id) else {
+        return Ok(());
+    };
+    let sch_version = sch_root
+        .get("version")
+        .and_then(|v| v.arg(0).parse::<u32>().ok())
+        .unwrap_or(0);
+    let default_ns = lib_id.split_once(':').map(|(ns, _)| ns);
+    let emb_flat = library_diff::flatten_symbol_in_container(lib_symbols, lib_id, default_ns)
+        .unwrap_or_else(|| embedded.clone());
+    if canonical_symbol_for_placement(&emb_flat, sch_version)
+        != canonical_symbol_for_placement(lib_flat, lib_version)
+    {
+        return Err(format!(
+            "The schematic already embeds a different copy of '{lib_id}'; update symbols from library first."
+        ));
+    }
+    Ok(())
+}
+
+/// Resolve an open Footprint Editor `.kicad_mod` file to a `Nickname:Name` footprint ID using
+/// `engine/placement.rs`'s exact `footprint_files(pcb_dir)` lookup. Refuses unregistered or
+/// shadowed footprints instead of falling back to the folder stem.
+fn resolve_footprint_lib_id_for_board(
+    pcb_dir: &Path,
+    fp_path: &Path,
+) -> Result<String, String> {
+    let target = std::fs::canonicalize(fp_path).unwrap_or_else(|_| fp_path.to_path_buf());
+    for (fp_id, path) in crate::engine::footprint_files(pcb_dir) {
+        let cand = std::fs::canonicalize(&path).unwrap_or(path);
+        if cand == target {
+            return Ok(fp_id);
+        }
+    }
+    Err(format!(
+        "Footprint '{}' is not registered in the footprint library table (or its library nickname is shadowed).",
+        fp_path.display()
+    ))
+}
+
+#[derive(Clone, Copy)]
+enum LibraryNav {
+    PrevUnit,
+    NextUnit,
+    PrevPart,
+    NextPart,
+    OpenDirectory,
+    OpenWithTextEditor,
+    ConvertStackedPins,
+    ExplodeStackedPin,
+    FlattenSymbol,
+    PushPinLength,
+    PushPinNameSize,
+    PushPinNumSize,
+    RepairFootprint,
+    DuplicateIncrementPads,
+    ExportSymbolSvg,
+    ExportSymbolView,
+    SaveLibraryAs,
+    SaveLibraryAsPacked,
+    SaveLibraryAsUnpacked,
+    SaveSymbolAs,
+    SaveSymbolCopyAs,
+    UpdateSymbolFields,
+    EditSymbolPinMaps,
+    ExplodePad,
+    RecombinePad,
+    AddSymbolToSchematic,
+    InsertFootprintToBoard,
+    ExportFootprintSvg,
+    NextSymbolTab,
+    PrevSymbolTab,
+    CloseSymbolTab,
+    NextFootprintTab,
+    PrevFootprintTab,
+    CloseFootprintTab,
+    ExportSymbol,
+    ImportSymbol,
+    ExportFootprint,
+    ImportFootprint,
+    TogglePinNumbers,
+    ToggleHiddenPins,
+    ToggleHiddenFields,
+    ToggleElectricalTypes,
+    TogglePinAltIcons,
+    ToggleSyncedPinsMode,
+    ToggleLibraryTree,
+    HideLibraryTree,
+    FocusTreeSearch,
+    TogglePadNumbers,
+    TogglePadDisplayMode,
+    ToggleGraphicOutlines,
+    ToggleTextOutlines,
+    ToggleFpAutoZoom,
+    FootprintPlaceAnchor,
+    NewSymbol,
+    DuplicateSymbol,
+    DeriveSymbol,
+    RenameSymbol,
+    DeleteSymbol,
+    CopySymbol,
+    CutSymbol,
+    PasteSymbol,
+    SymbolTool(super::library::Tool),
+    EditPart,
+    PinTable,
+    NewFootprint,
+    DuplicateFootprint,
+    RenameFootprint,
+    DeleteFootprint,
+    FootprintProperties,
+    CopyFootprint,
+    CutFootprint,
+    PasteFootprint,
+    PadTable,
+    RenumberPads,
+    PlacePad(Option<super::library::place_pads::PadType>),
+}
+
+/// True when a target sheet already has an active tool or an uncommitted part placement in hand
+/// (`tools.set_mode(Mode::Place*)` stays `Phase::Idle` until the first click).
+fn sheet_busy_for_insert(tools: &Tools) -> bool {
+    tools.busy()
+        || matches!(
+            tools.mode(),
+            Mode::PlaceFootprint(_) | Mode::PlaceSymbol(_) | Mode::PlaceUnit { .. }
+        )
+}
+
+impl KicadBloodPane {
+    /// Open the active Symbol Editor symbol for placement in the open Schematic Editor
+    /// (`eeschema.SymbolLibraryControl.addSymbolToSchematic`, `symbol_editor_control.cpp:1025-1085`).
+    fn add_symbol_to_schematic(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        if self.mode() != EditorMode::Symbol {
+            return Err("Add Symbol to Schematic is only available in the Symbol Editor.".into());
+        }
+        if !self.sheets.contains_key(&EditorMode::Schematic) {
+            return Err("No schematic currently open.".into());
+        }
+        if self
+            .sheets
+            .get(&EditorMode::Schematic)
+            .is_some_and(|s| sheet_busy_for_insert(&s.tools))
+        {
+            return Err("Finish or cancel the active tool on the schematic first.".into());
+        }
+        let lib = self
+            .libraries
+            .get(&EditorMode::Symbol)
+            .ok_or("No symbol library is open.")?
+            .clone();
+        let (sym_name, sym_path, unit, dirty, lib_flat, lib_version) = {
+            let ed = lib.read(cx);
+            let (cell, _) = ed
+                .current_symbol_for_check()
+                .ok_or("No symbol to add to schematic.")?;
+            let name = cell.arg(0);
+            if name.is_empty() {
+                return Err("No symbol to add to schematic.".into());
+            }
+            let ver = ed
+                .doc
+                .cells()
+                .iter()
+                .find(|c| c.key() == "version")
+                .and_then(|v| v.arg(0).parse::<u32>().ok())
+                .unwrap_or(0);
+            (
+                name,
+                ed.doc.origin_path().to_path_buf(),
+                ed.current_unit(),
+                ed.dirty(),
+                cell,
+                ver,
+            )
+        };
+        if dirty {
+            return Err("Save the symbol library before adding to schematic.".into());
+        }
+        if unit.style > 1 {
+            return Err(
+                "Placing an alternate body style is not yet supported; switch to the default body style first."
+                    .into(),
+            );
+        }
+        let sch_dir = self
+            .sheets
+            .get(&EditorMode::Schematic)
+            .and_then(|s| s.doc.path().parent().map(Path::to_path_buf))
+            .ok_or("No schematic currently open.")?;
+        let lib_id = resolve_symbol_lib_id_for_sheet(&sch_dir, &sym_path, &sym_name)?;
+        let sch_text = self
+            .sheets
+            .get_mut(&EditorMode::Schematic)
+            .ok_or("No schematic currently open.")?
+            .doc
+            .text()?;
+        if let Ok(sch_root) = super::sexpr::parse(&sch_text) {
+            check_embedded_symbol_matches(&sch_root, &lib_id, &lib_flat, lib_version)?;
+        }
+        self.enter(EditorMode::Schematic, cx);
+        if let Ok(sheet) = self.sheet() {
+            sheet.tools.set_mode(Mode::PlaceSymbol(lib_id.clone()));
+            sheet.tools.part.unit = unit.number;
+        }
+        self.message = Some(format!("Place {lib_id}"));
+        Ok(())
+    }
+
+    /// Open the active Footprint Editor footprint for placement in the open PCB Editor
+    /// (`pcbnew.ModuleEditor.saveFootprintToBoard`, `pcb_actions.cpp:1656-1661`).
+    fn insert_footprint_to_board(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        if self.mode() != EditorMode::Footprint {
+            return Err(
+                "Insert Footprint into PCB is only available in the Footprint Editor.".into(),
+            );
+        }
+        if !self.sheets.contains_key(&EditorMode::Pcb) {
+            return Err("No board currently open.".into());
+        }
+        if self
+            .sheets
+            .get(&EditorMode::Pcb)
+            .is_some_and(|s| sheet_busy_for_insert(&s.tools))
+        {
+            return Err("Finish or cancel the active tool on the board first.".into());
+        }
+        let lib = self
+            .libraries
+            .get(&EditorMode::Footprint)
+            .ok_or("No footprint is open.")?
+            .clone();
+        let (fp_path, dirty) = {
+            let ed = lib.read(cx);
+            if ed.current_symbol_for_check().is_none() {
+                return Err("No footprint to insert into PCB.".into());
+            }
+            (ed.doc.origin_path().to_path_buf(), ed.dirty())
+        };
+        if dirty {
+            return Err("Save the footprint before inserting into PCB.".into());
+        }
+        let pcb_dir = self
+            .sheets
+            .get(&EditorMode::Pcb)
+            .and_then(|s| s.doc.path().parent().map(Path::to_path_buf))
+            .ok_or("No board currently open.")?;
+        let fp_id = resolve_footprint_lib_id_for_board(&pcb_dir, &fp_path)?;
+        self.enter(EditorMode::Pcb, cx);
+        if let Ok(sheet) = self.sheet() {
+            sheet.tools.set_mode(Mode::PlaceFootprint(fp_id.clone()));
+        }
+        self.message = Some(format!("Place {fp_id}"));
+        Ok(())
+    }
+
+    fn reserved_footprint_stems(
+        &self,
+        dir: &Path,
+        exclude: Option<&Entity<LibraryEditor>>,
+        cx: &App,
+    ) -> std::collections::BTreeSet<String> {
+        let mut reserved = std::collections::BTreeSet::new();
+        let mut collect_from = |l: &Entity<LibraryEditor>| {
+            if exclude.is_some_and(|ex| ex == l) {
+                return;
+            }
+            let doc = &l.read(cx).doc;
+            if doc.symbols {
+                return;
+            }
+            for p in [&doc.path, doc.origin_path()] {
+                if p.parent().is_some_and(|d| is_file(d, dir))
+                    && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+                {
+                    reserved.insert(stem.to_lowercase());
+                }
+            }
+        };
+        for l in self.open_libraries() {
+            collect_from(l);
+        }
+        for peer in self.other_panes() {
+            let peer_libs: Vec<Entity<LibraryEditor>> =
+                peer.read(cx).open_libraries().cloned().collect();
+            for l in &peer_libs {
+                collect_from(l);
+            }
+        }
+        reserved
+    }
+
+    fn run_library_nav(
+        &mut self,
+        nav: LibraryNav,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let mode = self.mode();
+        match nav {
+            LibraryNav::PrevUnit
+            | LibraryNav::NextUnit
+            | LibraryNav::ConvertStackedPins
+            | LibraryNav::ExplodeStackedPin
+            | LibraryNav::FlattenSymbol
+            | LibraryNav::PushPinLength
+            | LibraryNav::PushPinNameSize
+            | LibraryNav::PushPinNumSize
+            | LibraryNav::ExportSymbolSvg
+            | LibraryNav::ExportSymbolView
+            | LibraryNav::SaveLibraryAs
+            | LibraryNav::SaveLibraryAsPacked
+            | LibraryNav::SaveLibraryAsUnpacked
+            | LibraryNav::SaveSymbolAs
+            | LibraryNav::SaveSymbolCopyAs
+            | LibraryNav::UpdateSymbolFields
+            | LibraryNav::EditSymbolPinMaps
+            | LibraryNav::AddSymbolToSchematic
+            | LibraryNav::ExportSymbol
+            | LibraryNav::ImportSymbol
+            | LibraryNav::TogglePinNumbers
+            | LibraryNav::ToggleHiddenPins
+            | LibraryNav::ToggleHiddenFields
+            | LibraryNav::ToggleElectricalTypes
+            | LibraryNav::TogglePinAltIcons
+            | LibraryNav::ToggleSyncedPinsMode
+            | LibraryNav::ToggleLibraryTree
+            | LibraryNav::HideLibraryTree
+            | LibraryNav::FocusTreeSearch
+            | LibraryNav::NewSymbol
+            | LibraryNav::DuplicateSymbol
+            | LibraryNav::DeriveSymbol
+            | LibraryNav::RenameSymbol
+            | LibraryNav::DeleteSymbol
+            | LibraryNav::CopySymbol
+            | LibraryNav::CutSymbol
+            | LibraryNav::PasteSymbol
+            | LibraryNav::SymbolTool(_)
+            | LibraryNav::PinTable => {
+                if mode != EditorMode::Symbol {
+                    return Err("This action is only available in the Symbol Editor.".into());
+                }
+                let lib = self
+                    .libraries
+                    .get(&EditorMode::Symbol)
+                    .ok_or("No symbol library is open.")?
+                    .clone();
+                match nav {
+                    LibraryNav::NextUnit => lib.update(cx, |editor, cx| editor.step_unit(1, cx)),
+                    LibraryNav::PrevUnit => lib.update(cx, |editor, cx| editor.step_unit(-1, cx)),
+                    LibraryNav::ConvertStackedPins => {
+                        lib.update(cx, |editor, cx| editor.convert_stacked_pins(cx))
+                    }
+                    LibraryNav::ExplodeStackedPin => {
+                        lib.update(cx, |editor, cx| editor.explode_stacked_pin(cx))
+                    }
+                    LibraryNav::FlattenSymbol => {
+                        lib.update(cx, |editor, cx| editor.flatten_symbol(cx))
+                    }
+                    LibraryNav::PushPinLength => {
+                        lib.update(cx, |editor, cx| editor.push_pin_length(cx))
+                    }
+                    LibraryNav::PushPinNameSize => {
+                        lib.update(cx, |editor, cx| editor.push_pin_name_size(cx))
+                    }
+                    LibraryNav::PushPinNumSize => {
+                        lib.update(cx, |editor, cx| editor.push_pin_num_size(cx))
+                    }
+                    LibraryNav::ExportSymbolSvg => {
+                        lib.update(cx, |editor, cx| editor.export_svg(cx))
+                    }
+                    LibraryNav::ExportSymbolView => {
+                        let project_dir = self
+                            .sheets
+                            .values()
+                            .next()
+                            .and_then(|s| s.doc.path().parent().map(Path::to_path_buf));
+                        lib.update(cx, |editor, cx| editor.export_view_png(project_dir, cx))
+                    }
+                    LibraryNav::SaveLibraryAs => {
+                        let pane_weak = cx.weak_entity();
+                        let lib_for_check = lib.clone();
+                        let open_others = Box::new(move |cx: &App| {
+                            let mut paths = Vec::new();
+                            let Some(pane) = pane_weak.upgrade() else {
+                                return paths;
+                            };
+                            let mut collect = |l: &Entity<LibraryEditor>| {
+                                if l == &lib_for_check {
+                                    return;
+                                }
+                                let doc = &l.read(cx).doc;
+                                paths.push(doc.path.clone());
+                                paths.push(doc.origin_path().to_path_buf());
+                            };
+                            let p = pane.read(cx);
+                            for l in p.open_libraries() {
+                                collect(l);
+                            }
+                            for peer in p.other_panes() {
+                                let peer_libs: Vec<Entity<LibraryEditor>> =
+                                    peer.read(cx).open_libraries().cloned().collect();
+                                for l in &peer_libs {
+                                    collect(l);
+                                }
+                            }
+                            paths
+                        });
+                        lib.update(cx, |editor, cx| editor.save_library_as(open_others, cx))
+                    }
+                    LibraryNav::SaveLibraryAsPacked | LibraryNav::SaveLibraryAsUnpacked => {
+                        let packed = matches!(nav, LibraryNav::SaveLibraryAsPacked);
+                        let pane_weak = cx.weak_entity();
+                        let lib_for_check = lib.clone();
+                        let open_others = Box::new(move |cx: &App| {
+                            let mut infos = Vec::new();
+                            let Some(pane) = pane_weak.upgrade() else {
+                                return infos;
+                            };
+                            let mut collect = |l: &Entity<LibraryEditor>| {
+                                if l == &lib_for_check {
+                                    return;
+                                }
+                                let ed = l.read(cx);
+                                infos.push((
+                                    ed.doc.origin_path().to_path_buf(),
+                                    ed.doc.path.clone(),
+                                    ed.dirty(),
+                                ));
+                            };
+                            let p = pane.read(cx);
+                            for l in p.open_libraries() {
+                                collect(l);
+                            }
+                            for peer in p.other_panes() {
+                                let peer_libs: Vec<Entity<LibraryEditor>> =
+                                    peer.read(cx).open_libraries().cloned().collect();
+                                for l in &peer_libs {
+                                    collect(l);
+                                }
+                            }
+                            infos
+                        });
+                        lib.update(cx, |editor, cx| {
+                            if packed {
+                                editor.save_library_as_packed(open_others, cx)
+                            } else {
+                                editor.save_library_as_unpacked(open_others, cx)
+                            }
+                        })
+                    }
+                    LibraryNav::SaveSymbolAs => self.open_save_symbol_as(true, cx),
+                    LibraryNav::SaveSymbolCopyAs => self.open_save_symbol_as(false, cx),
+                    LibraryNav::UpdateSymbolFields => self.open_update_symbol_fields(cx),
+                    LibraryNav::EditSymbolPinMaps => self.open_symbol_pin_maps(cx),
+                    LibraryNav::AddSymbolToSchematic => self.add_symbol_to_schematic(cx),
+                    LibraryNav::ExportSymbol => {
+                        lib.update(cx, |editor, cx| editor.export_symbol(cx))
+                    }
+                    LibraryNav::ImportSymbol => {
+                        lib.update(cx, |editor, cx| editor.import_symbol(cx))
+                    }
+                    LibraryNav::TogglePinNumbers => {
+                        lib.update(cx, |editor, cx| editor.toggle_pin_numbers(cx))
+                    }
+                    LibraryNav::ToggleHiddenPins => {
+                        lib.update(cx, |editor, cx| editor.toggle_hidden_pins(cx))
+                    }
+                    LibraryNav::ToggleHiddenFields => {
+                        lib.update(cx, |editor, cx| editor.toggle_hidden_fields(cx))
+                    }
+                    LibraryNav::ToggleElectricalTypes => {
+                        lib.update(cx, |editor, cx| editor.toggle_electrical_types(cx))
+                    }
+                    LibraryNav::TogglePinAltIcons => {
+                        lib.update(cx, |editor, cx| editor.toggle_pin_alt_icons(cx))
+                    }
+                    LibraryNav::ToggleSyncedPinsMode => {
+                        self.sync_pins_mode = !self.sync_pins_mode;
+                        let on = self.sync_pins_mode;
+                        let libs: Vec<Entity<LibraryEditor>> =
+                            self.open_libraries().cloned().collect();
+                        for l in libs {
+                            l.update(cx, |editor, _| editor.set_synced_pins_mode(on));
+                        }
+                        self.message = Some(format!(
+                            "Synchronized Pins Mode: {}",
+                            if on { "on" } else { "off" }
+                        ));
+                        Ok(())
+                    }
+                    LibraryNav::ToggleLibraryTree => {
+                        lib.update(cx, |editor, cx| editor.toggle_library_tree(cx))
+                    }
+                    LibraryNav::HideLibraryTree => {
+                        lib.update(cx, |editor, cx| editor.hide_library_tree(cx))
+                    }
+                    LibraryNav::FocusTreeSearch => {
+                        let res = lib.update(cx, |editor, cx| editor.focus_library_tree_search(cx));
+                        if res.is_ok() {
+                            self.refocus = true;
+                        }
+                        res
+                    }
+                    LibraryNav::NewSymbol => {
+                        lib.update(cx, |editor, cx| editor.new_symbol(cx))
+                    }
+                    LibraryNav::DuplicateSymbol => {
+                        lib.update(cx, |editor, cx| editor.duplicate_symbol(cx))
+                    }
+                    LibraryNav::DeriveSymbol => {
+                        lib.update(cx, |editor, cx| editor.derive_symbol(cx))
+                    }
+                    LibraryNav::RenameSymbol => {
+                        lib.update(cx, |editor, cx| editor.rename_symbol(cx))
+                    }
+                    LibraryNav::DeleteSymbol => {
+                        lib.update(cx, |editor, cx| editor.delete_symbol(cx))
+                    }
+                    LibraryNav::CopySymbol => {
+                        lib.update(cx, |editor, cx| editor.copy_symbol(cx))
+                    }
+                    LibraryNav::CutSymbol => {
+                        lib.update(cx, |editor, cx| editor.cut_symbol(cx))
+                    }
+                    LibraryNav::PasteSymbol => {
+                        lib.update(cx, |editor, cx| editor.paste_symbol(cx))
+                    }
+                    LibraryNav::SymbolTool(tool) => {
+                        lib.update(cx, |editor, cx| editor.pick_tool(tool, cx))
+                    }
+                    LibraryNav::PinTable => {
+                        lib.update(cx, |editor, cx| editor.toggle_table(cx))
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            LibraryNav::RepairFootprint => {
+                if mode != EditorMode::Footprint {
+                    return Err("Repair Footprint is only available in the Footprint Editor.".into());
+                }
+                let lib = self
+                    .libraries
+                    .get(&EditorMode::Footprint)
+                    .ok_or("No footprint library is open.")?
+                    .clone();
+                let msg = lib.update(cx, |editor, cx| editor.repair_footprint(cx))?;
+                self.message = Some(msg);
+                Ok(())
+            }
+            LibraryNav::DuplicateIncrementPads => {
+                if mode != EditorMode::Footprint {
+                    return Err(
+                        "Duplicate and Increment Pad Numbers is only available in the Footprint Editor."
+                            .into(),
+                    );
+                }
+                let lib = self
+                    .libraries
+                    .get(&EditorMode::Footprint)
+                    .ok_or("No footprint library is open.")?
+                    .clone();
+                lib.update(cx, |editor, cx| editor.duplicate_increment_pads(cx))
+            }
+            LibraryNav::ExplodePad => {
+                if mode != EditorMode::Footprint {
+                    return Err("Explode Pad is only available in the Footprint Editor.".into());
+                }
+                let lib = self
+                    .libraries
+                    .get(&EditorMode::Footprint)
+                    .ok_or("No footprint library is open.")?
+                    .clone();
+                lib.update(cx, |editor, cx| editor.explode_pad(cx))
+            }
+            LibraryNav::RecombinePad => {
+                if mode != EditorMode::Footprint {
+                    return Err("Recombine Pad is only available in the Footprint Editor.".into());
+                }
+                let lib = self
+                    .libraries
+                    .get(&EditorMode::Footprint)
+                    .ok_or("No footprint library is open.")?
+                    .clone();
+                lib.update(cx, |editor, cx| editor.recombine_pad(cx))
+            }
+            LibraryNav::NextSymbolTab => {
+                if mode != EditorMode::Symbol {
+                    return Err("Next Symbol Tab is only available in the Symbol Editor.".into());
+                }
+                self.step_mode_tab(EditorMode::Symbol, false, cx);
+                Ok(())
+            }
+            LibraryNav::PrevSymbolTab => {
+                if mode != EditorMode::Symbol {
+                    return Err("Previous Symbol Tab is only available in the Symbol Editor.".into());
+                }
+                self.step_mode_tab(EditorMode::Symbol, true, cx);
+                Ok(())
+            }
+            LibraryNav::CloseSymbolTab => {
+                if mode != EditorMode::Symbol {
+                    return Err("Close Symbol Tab is only available in the Symbol Editor.".into());
+                }
+                self.close_mode_tab(EditorMode::Symbol, window, cx);
+                Ok(())
+            }
+            LibraryNav::NextFootprintTab => {
+                if mode != EditorMode::Footprint {
+                    return Err("Next Footprint Tab is only available in the Footprint Editor.".into());
+                }
+                self.step_mode_tab(EditorMode::Footprint, false, cx);
+                Ok(())
+            }
+            LibraryNav::PrevFootprintTab => {
+                if mode != EditorMode::Footprint {
+                    return Err("Previous Footprint Tab is only available in the Footprint Editor.".into());
+                }
+                self.step_mode_tab(EditorMode::Footprint, true, cx);
+                Ok(())
+            }
+            LibraryNav::CloseFootprintTab => {
+                if mode != EditorMode::Footprint {
+                    return Err("Close Footprint Tab is only available in the Footprint Editor.".into());
+                }
+                self.close_mode_tab(EditorMode::Footprint, window, cx);
+                Ok(())
+            }
+            LibraryNav::InsertFootprintToBoard => self.insert_footprint_to_board(cx),
+            LibraryNav::ExportFootprintSvg => {
+                if mode != EditorMode::Footprint {
+                    return Err(
+                        "Export Footprint as SVG is only available in the Footprint Editor.".into(),
+                    );
+                }
+                let lib = self
+                    .libraries
+                    .get(&EditorMode::Footprint)
+                    .ok_or("No footprint library is open.")?
+                    .clone();
+                lib.update(cx, |editor, cx| editor.export_svg(cx))
+            }
+            LibraryNav::TogglePadNumbers
+            | LibraryNav::TogglePadDisplayMode
+            | LibraryNav::ToggleGraphicOutlines
+            | LibraryNav::ToggleTextOutlines
+            | LibraryNav::ToggleFpAutoZoom
+            | LibraryNav::FootprintPlaceAnchor => {
+                if mode != EditorMode::Footprint {
+                    return Err(
+                        "Footprint display toggles are only available in the Footprint Editor."
+                            .into(),
+                    );
+                }
+                let lib = self
+                    .libraries
+                    .get(&EditorMode::Footprint)
+                    .ok_or("No footprint library is open.")?
+                    .clone();
+                match nav {
+                    LibraryNav::TogglePadNumbers => {
+                        lib.update(cx, |editor, cx| editor.toggle_pad_numbers(cx))
+                    }
+                    LibraryNav::TogglePadDisplayMode => {
+                        lib.update(cx, |editor, cx| editor.toggle_pad_display_mode(cx))
+                    }
+                    LibraryNav::ToggleGraphicOutlines => {
+                        lib.update(cx, |editor, cx| editor.toggle_graphic_outlines(cx))
+                    }
+                    LibraryNav::ToggleTextOutlines => {
+                        lib.update(cx, |editor, cx| editor.toggle_text_outlines(cx))
+                    }
+                    LibraryNav::ToggleFpAutoZoom => {
+                        self.fp_auto_zoom = !self.fp_auto_zoom;
+                        let on = self.fp_auto_zoom;
+                        let libs: Vec<Entity<LibraryEditor>> =
+                            self.open_libraries().cloned().collect();
+                        for l in libs {
+                            l.update(cx, |editor, _| editor.set_fp_auto_zoom(on));
+                        }
+                        self.message = Some(if on {
+                            "Automatic zoom on footprint change: on".into()
+                        } else {
+                            "Automatic zoom on footprint change: off".into()
+                        });
+                        cx.notify();
+                        Ok(())
+                    }
+                    LibraryNav::FootprintPlaceAnchor => {
+                        lib.update(cx, |editor, cx| {
+                            editor.pick_tool(crate::editors::library::Tool::Origin, cx)
+                        })
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            LibraryNav::ExportFootprint => {
+                if mode != EditorMode::Footprint {
+                    return Err(
+                        "Export Footprint is only available in the Footprint Editor.".into(),
+                    );
+                }
+                let lib = self
+                    .libraries
+                    .get(&EditorMode::Footprint)
+                    .ok_or("No footprint library is open.")?
+                    .clone();
+                lib.update(cx, |editor, cx| editor.export_footprint(cx))
+            }
+            LibraryNav::ImportFootprint => {
+                if mode != EditorMode::Footprint {
+                    return Err(
+                        "Import Footprint is only available in the Footprint Editor.".into(),
+                    );
+                }
+                let lib = self
+                    .libraries
+                    .get(&EditorMode::Footprint)
+                    .ok_or("No footprint library is open.")?
+                    .clone();
+                lib.update(cx, |editor, cx| editor.import_footprint(cx))
+            }
+            LibraryNav::NewFootprint => {
+                if mode != EditorMode::Footprint {
+                    return Err("New Footprint is only available in the Footprint Editor.".into());
+                }
+                let lib = self
+                    .libraries
+                    .get(&EditorMode::Footprint)
+                    .ok_or("No footprint library is open.")?
+                    .clone();
+                lib.update(cx, |editor, cx| editor.new_footprint_action(cx))
+            }
+            LibraryNav::DuplicateFootprint => {
+                if mode != EditorMode::Footprint {
+                    return Err(
+                        "Duplicate Footprint is only available in the Footprint Editor.".into(),
+                    );
+                }
+                let lib = self
+                    .libraries
+                    .get(&EditorMode::Footprint)
+                    .ok_or("No footprint library is open.")?
+                    .clone();
+                let reserved = lib
+                    .read(cx)
+                    .doc
+                    .origin_path()
+                    .parent()
+                    .map(|dir| self.reserved_footprint_stems(dir, None, cx))
+                    .unwrap_or_default();
+                lib.update(cx, |editor, cx| editor.duplicate_footprint(&reserved, cx))
+            }
+            LibraryNav::RenameFootprint => {
+                if mode != EditorMode::Footprint {
+                    return Err(
+                        "Rename Footprint is only available in the Footprint Editor.".into(),
+                    );
+                }
+                let lib = self
+                    .libraries
+                    .get(&EditorMode::Footprint)
+                    .ok_or("No footprint library is open.")?
+                    .clone();
+                let dir = lib
+                    .read(cx)
+                    .doc
+                    .origin_path()
+                    .parent()
+                    .map(Path::to_path_buf);
+                let pane_weak = cx.weak_entity();
+                let lib_for_check = lib.clone();
+                let reserved_fn = Box::new(move |cx: &App| {
+                    let Some(ref dir) = dir else {
+                        return std::collections::BTreeSet::new();
+                    };
+                    pane_weak
+                        .upgrade()
+                        .map(|pane| pane.read(cx).reserved_footprint_stems(dir, Some(&lib_for_check), cx))
+                        .unwrap_or_default()
+                });
+                lib.update(cx, |editor, cx| editor.rename_footprint(reserved_fn, cx))
+            }
+            LibraryNav::DeleteFootprint => {
+                if mode != EditorMode::Footprint {
+                    return Err(
+                        "Delete Footprint is only available in the Footprint Editor.".into(),
+                    );
+                }
+                let lib = self
+                    .libraries
+                    .get(&EditorMode::Footprint)
+                    .ok_or("No footprint library is open.")?
+                    .clone();
+                lib.update(cx, |editor, cx| editor.delete_footprint(window, cx))
+            }
+            LibraryNav::CopyFootprint => {
+                if mode != EditorMode::Footprint {
+                    return Err(
+                        "Copy Footprint is only available in the Footprint Editor.".into(),
+                    );
+                }
+                let lib = self
+                    .libraries
+                    .get(&EditorMode::Footprint)
+                    .ok_or("No footprint library is open.")?
+                    .clone();
+                lib.update(cx, |editor, cx| editor.copy_footprint(cx))
+            }
+            LibraryNav::CutFootprint => {
+                if mode != EditorMode::Footprint {
+                    return Err("Cut Footprint is only available in the Footprint Editor.".into());
+                }
+                let lib = self
+                    .libraries
+                    .get(&EditorMode::Footprint)
+                    .ok_or("No footprint library is open.")?
+                    .clone();
+                lib.update(cx, |editor, cx| editor.cut_footprint(window, cx))
+            }
+            LibraryNav::PasteFootprint => {
+                if mode != EditorMode::Footprint {
+                    return Err(
+                        "Paste Footprint is only available in the Footprint Editor.".into(),
+                    );
+                }
+                let lib = self
+                    .libraries
+                    .get(&EditorMode::Footprint)
+                    .ok_or("No footprint library is open.")?
+                    .clone();
+                let reserved = lib
+                    .read(cx)
+                    .doc
+                    .origin_path()
+                    .parent()
+                    .map(|dir| self.reserved_footprint_stems(dir, None, cx))
+                    .unwrap_or_default();
+                lib.update(cx, |editor, cx| editor.paste_footprint(&reserved, cx))
+            }
+            LibraryNav::EditPart => {
+                if !matches!(mode, EditorMode::Symbol | EditorMode::Footprint) {
+                    return Err("Edit Symbol / Footprint is only available in a Library Editor.".into());
+                }
+                let lib = self
+                    .libraries
+                    .get(&mode)
+                    .ok_or("No library is open.")?
+                    .clone();
+                lib.update(cx, |editor, cx| editor.edit_part(cx))
+            }
+            LibraryNav::FootprintProperties => {
+                if mode != EditorMode::Footprint {
+                    return Err(
+                        "Footprint Properties is only available in the Footprint Editor.".into(),
+                    );
+                }
+                let lib = self
+                    .libraries
+                    .get(&EditorMode::Footprint)
+                    .ok_or("No footprint library is open.")?
+                    .clone();
+                lib.update(cx, |editor, cx| editor.footprint_properties(cx))
+            }
+            LibraryNav::PadTable => {
+                if mode != EditorMode::Footprint {
+                    return Err("Pad Table is only available in the Footprint Editor.".into());
+                }
+                let lib = self
+                    .libraries
+                    .get(&EditorMode::Footprint)
+                    .ok_or("No footprint library is open.")?
+                    .clone();
+                lib.update(cx, |editor, cx| editor.toggle_table(cx))
+            }
+            LibraryNav::RenumberPads => {
+                if mode != EditorMode::Footprint {
+                    return Err("Open a footprint in the Footprint Editor first".into());
+                }
+                let lib = self.libraries.get(&mode).ok_or("No footprint is open")?.clone();
+                lib.update(cx, |editor, cx| editor.renumber_pads(cx))
+            }
+            LibraryNav::PlacePad(kind) => {
+                if mode != EditorMode::Footprint {
+                    return Err("Open a footprint in the Footprint Editor first".into());
+                }
+                let lib = self.libraries.get(&mode).ok_or("No footprint is open")?.clone();
+                lib.update(cx, |editor, cx| editor.place_pads(kind, cx))
+            }
+            LibraryNav::PrevPart | LibraryNav::NextPart => {
+                if !matches!(mode, EditorMode::Symbol | EditorMode::Footprint) {
+                    return Err(
+                        "Library part navigation is only available in the Symbol or Footprint Editor."
+                            .into(),
+                    );
+                }
+                let lib = self
+                    .libraries
+                    .get(&mode)
+                    .ok_or("No library is open.")?
+                    .clone();
+                let delta = if matches!(nav, LibraryNav::NextPart) { 1 } else { -1 };
+                lib.update(cx, |editor, cx| editor.step_part(delta, cx))
+            }
+            LibraryNav::OpenDirectory | LibraryNav::OpenWithTextEditor => {
+                if !matches!(mode, EditorMode::Symbol | EditorMode::Footprint) {
+                    return Err(
+                        "This action is only available in the Symbol or Footprint Editor.".into(),
+                    );
+                }
+                let lib = self
+                    .libraries
+                    .get(&mode)
+                    .ok_or("No library is open.")?
+                    .clone();
+                let (origin, dirty) = {
+                    let ed = lib.read(cx);
+                    (ed.doc.origin_path().to_path_buf(), ed.dirty())
+                };
+                let is_dir = matches!(nav, LibraryNav::OpenDirectory);
+                let target = resolve_library_open_target(&origin, is_dir)?;
+                if is_dir {
+                    let url = datasheet::path_to_file_url(&target);
+                    cx.open_url(&url);
+                    self.message = Some(format!("Opened {}", target.display()));
+                    Ok(())
+                } else {
+                    let kicad_ed = read_kicad_text_editor();
+                    let visual = std::env::var("VISUAL").ok();
+                    let editor = std::env::var("EDITOR").ok();
+                    let (prog, args) = resolve_text_editor_command(
+                        kicad_ed.as_deref(),
+                        visual.as_deref(),
+                        editor.as_deref(),
+                        super::symbol_browser::HostPlatform::current(),
+                    )?;
+                    let mut child = std::process::Command::new(&prog)
+                        .args(&args)
+                        .arg(&target)
+                        .spawn()
+                        .map_err(|e| format!("Could not start text editor '{prog}': {e}"))?;
+                    std::thread::spawn(move || {
+                        let _ = child.wait();
+                    });
+                    let unsaved = if dirty {
+                        " (unsaved edits in this tab are not on disk yet)"
+                    } else {
+                        ""
+                    };
+                    self.message = Some(format!(
+                        "Opened {} in {prog}{unsaved}",
+                        target.display()
+                    ));
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    fn open_library_table(
+        &mut self,
+        file: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let sheet_dir = self
+            .sheets
+            .get(&self.mode())
+            .or_else(|| self.sheets.values().next())
+            .and_then(|s| s.doc.path().parent().map(Path::to_path_buf));
+        let proj_dir = self
+            .project
+            .read(cx)
+            .project()
+            .and_then(|p| p.file.parent().map(Path::to_path_buf))
+            .filter(|d| !d.as_os_str().is_empty() && d.is_dir());
+        let lib_origin = self
+            .libraries
+            .get(&self.mode())
+            .or_else(|| self.libraries.values().next())
+            .map(|l| l.read(cx).doc.origin_path().to_path_buf());
+        let path = resolve_library_table_path(
+            file,
+            sheet_dir.as_deref(),
+            proj_dir.as_deref(),
+            lib_origin.as_deref(),
+            || super::lib_tables::default_global(file),
+        )?;
+        self.open(path, None, cx);
+        Ok(())
+    }
+}
+
+fn dir_has_kicad_pro(dir: &Path) -> bool {
+    std::fs::read_dir(dir).ok().is_some_and(|rd| {
+        rd.flatten().any(|e| {
+            let p = e.path();
+            p.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("kicad_pro"))
+                && p.is_file()
+        })
+    })
+}
+
+fn nearest_kicad_pro_dir(start: &Path) -> Option<PathBuf> {
+    start
+        .ancestors()
+        .find(|d| d.is_dir() && dir_has_kicad_pro(d))
+        .map(Path::to_path_buf)
+}
+
+/// Take back the grouped step recorded after `earlier`, leaving no Redo entry for the failed batch.
+fn rollback_together_step(doc: &mut Document, earlier: Option<u64>) -> Result<bool, String> {
+    let step = doc.history().last().filter(|s| Some(*s) != earlier);
+    let mut any = false;
+    while step.is_some() && doc.history().last() == step {
+        doc.take_back()?;
+        any = true;
+    }
+    Ok(any)
+}
+
+fn resolve_design_block_project_dir(
+    proj_file: Option<&Path>,
+    sheet_path: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(dir) = proj_file
+        .and_then(Path::parent)
+        .filter(|d| !d.as_os_str().is_empty() && d.is_dir())
+    {
+        return Some(dir.to_path_buf());
+    }
+    let sheet_dir = sheet_path.and_then(Path::parent)?;
+    nearest_kicad_pro_dir(sheet_dir).or_else(|| Some(sheet_dir.to_path_buf()))
+}
+
+fn resolve_library_table_path(
+    file: &str,
+    sheet_dir: Option<&Path>,
+    project_dir: Option<&Path>,
+    lib_origin: Option<&Path>,
+    global_fallback: impl FnOnce() -> Result<PathBuf, String>,
+) -> Result<PathBuf, String> {
+    resolve_library_table_path_with(
+        file,
+        sheet_dir,
+        project_dir,
+        lib_origin,
+        nearest_kicad_pro_dir,
+        global_fallback,
+    )
+}
+
+fn resolve_library_table_path_with(
+    file: &str,
+    sheet_dir: Option<&Path>,
+    project_dir: Option<&Path>,
+    lib_origin: Option<&Path>,
+    nearest_project: impl Fn(&Path) -> Option<PathBuf>,
+    global_fallback: impl FnOnce() -> Result<PathBuf, String>,
+) -> Result<PathBuf, String> {
+    let valid_proj = project_dir.filter(|d| d.is_dir());
+    if let Some(sdir) = sheet_dir.filter(|d| d.is_dir()) {
+        if let Some(pdir) = valid_proj
+            && sdir.starts_with(pdir)
+        {
+            return Ok(pdir.join(file));
+        }
+        if let Some(found) = nearest_project(sdir) {
+            return Ok(found.join(file));
+        }
+        return Ok(sdir.join(file));
+    }
+    if let Some(pdir) = valid_proj {
+        return Ok(pdir.join(file));
+    }
+    if let Some(origin) = lib_origin
+        && let Some(found) = origin.parent().and_then(|d| nearest_project(d))
+    {
+        return Ok(found.join(file));
+    }
+    global_fallback()
+}
+
+fn read_kicad_text_editor() -> Option<String> {
+    let path = crate::engine::kicad_settings()?.join("kicad_common.json");
+    let text = std::fs::read_to_string(path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let ed = val.get("system")?.get("text_editor")?.as_str()?.trim();
+    (!ed.is_empty()).then(|| ed.to_owned())
+}
+
+fn split_command_line(raw: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut quote_ch: Option<char> = None;
+    for ch in raw.chars() {
+        match quote_ch {
+            Some(q) if ch == q => quote_ch = None,
+            Some(_) => cur.push(ch),
+            None if ch == '"' || ch == '\'' => quote_ch = Some(ch),
+            None if ch.is_whitespace() => {
+                if !cur.is_empty() {
+                    parts.push(std::mem::take(&mut cur));
+                }
+            }
+            None => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        parts.push(cur);
+    }
+    parts
+}
+
+fn strip_matching_quotes(s: &str) -> &str {
+    if s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"'))
+            || (s.starts_with('\'') && s.ends_with('\'')))
+    {
+        &s[1..s.len() - 1]
+    } else {
+        s
+    }
+}
+
+fn resolve_text_editor_command(
+    kicad_setting: Option<&str>,
+    visual_env: Option<&str>,
+    editor_env: Option<&str>,
+    platform: super::symbol_browser::HostPlatform,
+) -> Result<(String, Vec<String>), String> {
+    let candidates = [
+        (kicad_setting, true),
+        (visual_env, false),
+        (editor_env, false),
+    ];
+    for (raw, from_kicad_setting) in candidates {
+        let Some(raw) = raw else { continue };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let unquoted = strip_matching_quotes(trimmed);
+        // On Windows, KiCad stores `system.text_editor` as a bare executable path (e.g.
+        // `C:\Program Files\Notepad++\notepad++.exe`) and executes it whole without splitting
+        // (`common/gestfich.cpp:176-245`). Also accept any unsplit existing file path whole.
+        if (from_kicad_setting && platform == super::symbol_browser::HostPlatform::Windows)
+            || Path::new(unquoted).is_file()
+        {
+            return Ok((unquoted.to_owned(), Vec::new()));
+        }
+        let mut parts = split_command_line(trimmed);
+        if !parts.is_empty() {
+            let prog = parts.remove(0);
+            return Ok((prog, parts));
+        }
+    }
+    match platform {
+        super::symbol_browser::HostPlatform::MacOs => {
+            Ok(("/usr/bin/open".into(), vec!["-e".into()]))
+        }
+        super::symbol_browser::HostPlatform::Windows => Ok(("notepad.exe".into(), Vec::new())),
+        super::symbol_browser::HostPlatform::Linux => Err(
+            "No text editor is configured. Set system.text_editor in KiCad preferences or $EDITOR."
+                .into(),
+        ),
+    }
+}
+
+fn resolve_library_open_target(origin: &Path, directory: bool) -> Result<PathBuf, String> {
+    if directory {
+        let dir = origin
+            .parent()
+            .filter(|d| d.is_dir())
+            .ok_or("Save the library to disk before opening its directory.")?;
+        Ok(dir.to_path_buf())
+    } else if origin.is_file() {
+        Ok(origin.to_path_buf())
+    } else {
+        Err("Save the library to disk before opening it in a text editor.".into())
+    }
+}
+#[derive(Clone, Copy)]
+enum SelectAction {
+    SameSheet,
+    OnSheet,
+    NetChain,
+    Filter,
+    Rect,
+    Lasso,
+    DeleteTool,
+}
 /// The command palette's ids.
+/// Resolves a direct copper layer switch command (`FrontLayer`, `BackLayer`, `InnerLayer(1..=30)`)
+/// against the board's enabled copper layers (`PCB_EDIT_FRAME::SwitchLayer`, `pcb_edit_frame.cpp:3682-3698`).
+fn direct_copper_layer_target(command: Command, layers: &[LayerInfo]) -> Result<String, String> {
+    let target = match command {
+        Command::FrontLayer => FRONT.to_owned(),
+        Command::BackLayer => BACK.to_owned(),
+        Command::InnerLayer(n) if (1..=30).contains(&n) => format!("In{n}.Cu"),
+        Command::InnerLayer(n) => return Err(format!("Inner layer {n} is out of range (1..=30)")),
+        _ => return Err("Not a direct copper layer command".into()),
+    };
+    if layers.iter().any(|l| l.copper && l.name == target) {
+        Ok(target)
+    } else {
+        Err(format!("{target} is not enabled on this board"))
+    }
+}
+
 fn palette(id: &str) -> Option<Entry> {
     use Entry::*;
     if let Some(op) = AlignOp::from_palette_id(id) {
@@ -4765,12 +12627,275 @@ fn palette(id: &str) -> Option<Entry> {
         "file.open" => Command::Open,
         "file.save" => Command::Save,
         "file.save_as" => Command::SaveAs,
+        "file.save_copy" => Command::SaveCopy,
+        "file.revert" => Command::Revert,
         "tools.bom" => return Some(Fields),
         "tools.assign_footprints" => return Some(Assign),
         "file.export_older" => return Some(OlderVersion),
+        "file.append_board" => return Some(AppendBoard),
+        "file.import_sheet" => return Some(ImportSheet),
+        "file.export_cmp" => return Some(ExportCmp),
+        "file.import_fp_assignments" => return Some(ImportFpAssignments),
+        "file.export_rpt" => return Some(ExportRpt),
+        "inspect.footprint_associations" => return Some(FootprintAssociations),
+        "inspect.diff_footprint" => return Some(DiffFootprint),
+        "inspect.diff_symbol" => return Some(DiffSymbol),
+        "inspect.check_symbol" => return Some(CheckSymbol),
+        "library.check_footprint" => return Some(CheckFootprint),
+        "library.show_footprint_users" => return Some(ShowFootprintUsers),
+        "library.symbol_fields_table" => {
+            return Some(LibrarySymbolFields { related_only: false })
+        }
+        "library.related_symbol_fields_table" => {
+            return Some(LibrarySymbolFields { related_only: true })
+        }
+        "library.footprint_fields_table" => return Some(LibraryFootprintFields),
+        "inspect.compare_board_with_file" => return Some(CompareFile(compare_file::CompareKind::Board)),
+        "inspect.compare_schematic_with_file" => return Some(CompareFile(compare_file::CompareKind::Schematic)),
+        "inspect.compare_library_with_file" => return Some(CompareFile(compare_file::CompareKind::SymbolLibrary)),
+        "inspect.compare_footprint_library_with_file" => return Some(CompareFile(compare_file::CompareKind::FootprintLibrary)),
+        "edit.autoplace_offboard" => return Some(Autoplace { selected_only: false }),
+        "edit.autoplace_selected" => return Some(Autoplace { selected_only: true }),
+        "library.prev_unit" => return Some(LibraryNav(self::LibraryNav::PrevUnit)),
+        "library.next_unit" => return Some(LibraryNav(self::LibraryNav::NextUnit)),
+        "library.prev_part" => return Some(LibraryNav(self::LibraryNav::PrevPart)),
+        "library.next_part" => return Some(LibraryNav(self::LibraryNav::NextPart)),
+        "library.open_directory" => return Some(LibraryNav(self::LibraryNav::OpenDirectory)),
+        "library.new_library" => return Some(NewLibrary),
+        "library.add_library" => return Some(AddLibrary),
+        "library.pin_library" => return Some(PinLibrary { pin: true }),
+        "library.unpin_library" => return Some(PinLibrary { pin: false }),
+        "library.open_with_text_editor" => {
+            return Some(LibraryNav(self::LibraryNav::OpenWithTextEditor))
+        }
+        "tools.manage_symbol_libraries" => {
+            return Some(ManageLibTable(super::lib_tables::SYM))
+        }
+        "tools.manage_footprint_libraries" => {
+            return Some(ManageLibTable(super::lib_tables::FP))
+        }
+        "tools.manage_design_block_libraries" => {
+            return Some(ManageLibTable(super::lib_tables::DESIGN_BLOCK))
+        }
+        "view.design_blocks" => return Some(DesignBlocks),
+        "design_blocks.properties" => return Some(DesignBlockProperties),
+        "design_blocks.delete" => return Some(DesignBlockDelete),
+        "design_blocks.place" => return Some(DesignBlockPlace),
+        "design_blocks.place_as_sheet" => return Some(DesignBlockPlaceAsSheet),
+        "design_blocks.save_sheet" | "design_blocks.save_board" => return Some(DesignBlockSaveSheet),
+        "design_blocks.update_from_sheet" | "design_blocks.update_from_board" => {
+            return Some(DesignBlockUpdateFromSheet)
+        }
+        "design_blocks.save_selection" => return Some(DesignBlockSaveSelection),
+        "design_blocks.update_from_selection" => return Some(DesignBlockUpdateFromSelection),
+        "design_blocks.place_linked" => return Some(DesignBlockPlaceLinked),
+        "design_blocks.save_to_linked" => return Some(DesignBlockSaveToLinked),
+        "design_blocks.apply_layout" => return Some(DesignBlockApplyLayout),
+        "tools.configure_paths" => return Some(ConfigurePaths),
+        "tools.migrate_3d_models" => return Some(Migrate3DModels),
+        "route.settings" => return Some(RouterSettings),
+        "route.diff_pair_dimensions" => return Some(DiffPairDimensions),
+        "tune.settings" => return Some(TuneSettings),
+        "edit.convert_stacked_pins" => return Some(LibraryNav(self::LibraryNav::ConvertStackedPins)),
+        "edit.explode_stacked_pin" => return Some(LibraryNav(self::LibraryNav::ExplodeStackedPin)),
+        "library.flatten_symbol" => return Some(LibraryNav(self::LibraryNav::FlattenSymbol)),
+        "library.push_pin_length" => return Some(LibraryNav(self::LibraryNav::PushPinLength)),
+        "library.push_pin_name_size" => return Some(LibraryNav(self::LibraryNav::PushPinNameSize)),
+        "library.push_pin_num_size" => return Some(LibraryNav(self::LibraryNav::PushPinNumSize)),
+        "library.repair_footprint" => return Some(LibraryNav(self::LibraryNav::RepairFootprint)),
+        "library.duplicate_increment_pads" => {
+            return Some(LibraryNav(self::LibraryNav::DuplicateIncrementPads))
+        }
+        "library.export_symbol_svg" => return Some(LibraryNav(self::LibraryNav::ExportSymbolSvg)),
+        "library.export_symbol_view" => return Some(LibraryNav(self::LibraryNav::ExportSymbolView)),
+        "library.save_library_as" => return Some(LibraryNav(self::LibraryNav::SaveLibraryAs)),
+        "library.save_library_as_packed" => {
+            return Some(LibraryNav(self::LibraryNav::SaveLibraryAsPacked))
+        }
+        "library.save_library_as_unpacked" => {
+            return Some(LibraryNav(self::LibraryNav::SaveLibraryAsUnpacked))
+        }
+        "library.save_symbol_as" => return Some(LibraryNav(self::LibraryNav::SaveSymbolAs)),
+        "library.save_symbol_copy_as" => {
+            return Some(LibraryNav(self::LibraryNav::SaveSymbolCopyAs))
+        }
+        "library.update_symbol_fields" => {
+            return Some(LibraryNav(self::LibraryNav::UpdateSymbolFields))
+        }
+        "library.edit_symbol_pin_maps" => {
+            return Some(LibraryNav(self::LibraryNav::EditSymbolPinMaps))
+        }
+        "library.explode_pad" => return Some(LibraryNav(self::LibraryNav::ExplodePad)),
+        "library.recombine_pad" => return Some(LibraryNav(self::LibraryNav::RecombinePad)),
+        "library.add_symbol_to_schematic" => {
+            return Some(LibraryNav(self::LibraryNav::AddSymbolToSchematic))
+        }
+        "library.insert_footprint_to_board" => {
+            return Some(LibraryNav(self::LibraryNav::InsertFootprintToBoard))
+        }
+        "library.export_footprint_svg" => {
+            return Some(LibraryNav(self::LibraryNav::ExportFootprintSvg))
+        }
+        "library.next_symbol_tab" => return Some(LibraryNav(self::LibraryNav::NextSymbolTab)),
+        "library.prev_symbol_tab" => return Some(LibraryNav(self::LibraryNav::PrevSymbolTab)),
+        "library.close_symbol_tab" => return Some(LibraryNav(self::LibraryNav::CloseSymbolTab)),
+        "library.next_footprint_tab" => return Some(LibraryNav(self::LibraryNav::NextFootprintTab)),
+        "library.prev_footprint_tab" => return Some(LibraryNav(self::LibraryNav::PrevFootprintTab)),
+        "library.close_footprint_tab" => {
+            return Some(LibraryNav(self::LibraryNav::CloseFootprintTab))
+        }
+        "library.export_symbol" => return Some(LibraryNav(self::LibraryNav::ExportSymbol)),
+        "library.import_symbol" => return Some(LibraryNav(self::LibraryNav::ImportSymbol)),
+        "library.export_footprint" => return Some(LibraryNav(self::LibraryNav::ExportFootprint)),
+        "library.import_footprint" => return Some(LibraryNav(self::LibraryNav::ImportFootprint)),
+        "library.toggle_pin_numbers" => {
+            return Some(LibraryNav(self::LibraryNav::TogglePinNumbers))
+        }
+        "library.toggle_hidden_pins" => {
+            return Some(LibraryNav(self::LibraryNav::ToggleHiddenPins))
+        }
+        "library.toggle_hidden_fields" => {
+            return Some(LibraryNav(self::LibraryNav::ToggleHiddenFields))
+        }
+        "library.toggle_electrical_types" => {
+            return Some(LibraryNav(self::LibraryNav::ToggleElectricalTypes))
+        }
+        "library.toggle_pin_alt_icons" => {
+            return Some(LibraryNav(self::LibraryNav::TogglePinAltIcons))
+        }
+        "library.toggle_synced_pins_mode" => {
+            return Some(LibraryNav(self::LibraryNav::ToggleSyncedPinsMode))
+        }
+        "library.toggle_library_tree" => {
+            return Some(LibraryNav(self::LibraryNav::ToggleLibraryTree))
+        }
+        "library.hide_library_tree" => {
+            return Some(LibraryNav(self::LibraryNav::HideLibraryTree))
+        }
+        "library.focus_tree_search" => {
+            return Some(LibraryNav(self::LibraryNav::FocusTreeSearch))
+        }
+        "library.toggle_pad_numbers" => {
+            return Some(LibraryNav(self::LibraryNav::TogglePadNumbers))
+        }
+        "library.toggle_pad_display_mode" => {
+            return Some(LibraryNav(self::LibraryNav::TogglePadDisplayMode))
+        }
+        "library.toggle_graphic_outlines" => {
+            return Some(LibraryNav(self::LibraryNav::ToggleGraphicOutlines))
+        }
+        "library.toggle_text_outlines" => {
+            return Some(LibraryNav(self::LibraryNav::ToggleTextOutlines))
+        }
+        "library.toggle_fp_auto_zoom" => {
+            return Some(LibraryNav(self::LibraryNav::ToggleFpAutoZoom))
+        }
+        "library.footprint_place_anchor" => {
+            return Some(LibraryNav(self::LibraryNav::FootprintPlaceAnchor))
+        }
+        "library.new_symbol" => return Some(LibraryNav(self::LibraryNav::NewSymbol)),
+        "library.duplicate_symbol" => return Some(LibraryNav(self::LibraryNav::DuplicateSymbol)),
+        "library.derive_symbol" => return Some(LibraryNav(self::LibraryNav::DeriveSymbol)),
+        "library.rename_symbol" => return Some(LibraryNav(self::LibraryNav::RenameSymbol)),
+        "library.delete_symbol" => return Some(LibraryNav(self::LibraryNav::DeleteSymbol)),
+        "library.edit_part" => return Some(LibraryNav(self::LibraryNav::EditPart)),
+        "library.footprint_properties" => return Some(LibraryNav(self::LibraryNav::FootprintProperties)),
+        "library.copy_symbol" => return Some(LibraryNav(self::LibraryNav::CopySymbol)),
+        "library.cut_symbol" => return Some(LibraryNav(self::LibraryNav::CutSymbol)),
+        "library.paste_symbol" => return Some(LibraryNav(self::LibraryNav::PasteSymbol)),
+        "library.symbol_draw_lines" => {
+            return Some(LibraryNav(self::LibraryNav::SymbolTool(super::library::Tool::Line)))
+        }
+        "library.symbol_draw_polygon" => {
+            return Some(LibraryNav(self::LibraryNav::SymbolTool(super::library::Tool::Polygon)))
+        }
+        "library.symbol_place_pin" => {
+            return Some(LibraryNav(self::LibraryNav::SymbolTool(super::library::Tool::Pin)))
+        }
+        "library.symbol_place_text" => {
+            return Some(LibraryNav(self::LibraryNav::SymbolTool(super::library::Tool::Text)))
+        }
+        "library.symbol_draw_text_box" => {
+            return Some(LibraryNav(self::LibraryNav::SymbolTool(super::library::Tool::TextBox)))
+        }
+        "library.symbol_place_anchor" => {
+            return Some(LibraryNav(self::LibraryNav::SymbolTool(super::library::Tool::Origin)))
+        }
+        "library.pin_table" => return Some(LibraryNav(self::LibraryNav::PinTable)),
+        "library.new_footprint" => return Some(LibraryNav(self::LibraryNav::NewFootprint)),
+        "library.duplicate_footprint" => return Some(LibraryNav(self::LibraryNav::DuplicateFootprint)),
+        "library.rename_footprint" => return Some(LibraryNav(self::LibraryNav::RenameFootprint)),
+        "library.delete_footprint" => return Some(LibraryNav(self::LibraryNav::DeleteFootprint)),
+        "library.copy_footprint" => return Some(LibraryNav(self::LibraryNav::CopyFootprint)),
+        "library.cut_footprint" => return Some(LibraryNav(self::LibraryNav::CutFootprint)),
+        "library.paste_footprint" => return Some(LibraryNav(self::LibraryNav::PasteFootprint)),
+        "library.pad_table" => return Some(LibraryNav(self::LibraryNav::PadTable)),
+        "library.renumber_pads" => return Some(LibraryNav(self::LibraryNav::RenumberPads)),
+        "library.place_pad" => return Some(LibraryNav(self::LibraryNav::PlacePad(None))),
+        "library.place_tht_pad" => return Some(LibraryNav(self::LibraryNav::PlacePad(Some(super::library::place_pads::PadType::Through)))),
+        "library.place_smd_pad" => return Some(LibraryNav(self::LibraryNav::PlacePad(Some(super::library::place_pads::PadType::Surface)))),
+        "library.place_npth_pad" => return Some(LibraryNav(self::LibraryNav::PlacePad(Some(super::library::place_pads::PadType::Unplated)))),
+        "library.place_paste_pad" => return Some(LibraryNav(self::LibraryNav::PlacePad(Some(super::library::place_pads::PadType::Paste)))),
+        "help.bus_syntax" => return Some(BusSyntaxHelp),
+        "help.list_hotkeys" => return Some(ListHotkeys),
+        "help.about" => return Some(About),
+        "file.export_footprints" => return Some(ExportFootprints),
+        "file.export_symbols" => return Some(ExportSymbols),
+        "file.export_drawing_to_clipboard" => return Some(ExportDrawingToClipboard),
+        "inspect.exclude_marker" => return Some(ExcludeMarker),
+        "tool.characteristics_table" => return Some(CharacteristicsTable),
+        "tool.microwave_gap" => return Some(Microwave(microwave::MicrowaveKind::Gap)),
+        "tool.microwave_stub" => return Some(Microwave(microwave::MicrowaveKind::Stub)),
+        "tool.microwave_stub_arc" => return Some(Microwave(microwave::MicrowaveKind::StubArc)),
+        "tool.microwave_inductor" => return Some(MicrowaveInductor),
+        "tool.microwave_polygon" => return Some(MicrowavePolygon),
+        "edit.convert_image_to_outlines" => return Some(ConvertImageToOutlines),
+        "tool.copper_thieving_zone" => return Some(CopperThievingZone),
+        "multichannel.repeat_layout" => return Some(RepeatLayout),
+        "multichannel.update_linked_layouts" => return Some(UpdateLinkedLayouts),
+        "view.highlight_net_chain" => return Some(HighlightNetChain),
+        "view.update_net_highlighting" => return Some(UpdateNetHighlighting),
+        "view.mark_sim_exclusions" => return Some(MarkSimExclusions),
+        "view.show_op_voltages" => return Some(ShowOpVoltages),
+        "view.show_op_currents" => return Some(ShowOpCurrents),
+        "view.update_local_ratsnest" => return Some(UpdateLocalRatsnest),
+        "view.rehatch_shapes" => return Some(RehatchShapes),
+        "tools.repair_board" => return Some(RepairBoard),
+        "file.import_foreign" => return Some(ImportForeign),
+        "tools.em_simulator" => return Some(EmSimulator { chosen: false }),
+        "tools.em_simulate_selected" => return Some(EmSimulator { chosen: true }),
         "tools.board_statistics" => return Some(Statistics),
         "tools.text_variables" => return Some(Variables),
-        "tools.spice" | "sch.spice" | "sim.run" => return Some(Spice),
+        "tools.spice" | "sch.spice" => return Some(Spice),
+        "sim.run" => return Some(SimRun),
+        "sim.stop" => return Some(SimStop),
+        "sim.probe" => return Some(SimProbe),
+        "sim.tune" => return Some(SimTune),
+        "sim.export_csv" => return Some(SimExportCsv),
+        "sim.export_png" => return Some(SimExportPng),
+        "sim.export_to_clipboard" => return Some(SimExportToClipboard),
+        "sim.export_plot_to_schematic" => return Some(SimExportPlotToSchematic),
+        "sim.toggle_legend" => return Some(SimToggleLegend),
+        "sim.toggle_cursors" => return Some(SimToggleCursors),
+        "sim.toggle_track_cursor" => return Some(SimToggleTrackCursor),
+        "sim.edit_analysis" => return Some(SimEditAnalysis),
+        "sim.user_defined_signals" => return Some(SimUserDefinedSignals),
+        "sim.toggle_dotted_secondary" => return Some(SimToggleDottedSecondary),
+        "sim.toggle_dark_mode_plots" => return Some(SimToggleDarkModePlots),
+        "sim.toggle_probes" => return Some(SimToggleProbes),
+        "sim.toggle_tuner" => return Some(SimToggleTuner),
+        "sim.show_netlist" => return Some(SimShowNetlist),
+        "sim.toggle_console" => return Some(SimToggleConsole),
+        "sim.toggle_side_panel" => return Some(SimToggleSidePanel),
+        "sim.zoom_in_x" => return Some(SimZoomInX),
+        "sim.zoom_out_x" => return Some(SimZoomOutX),
+        "sim.zoom_in_y" => return Some(SimZoomInY),
+        "sim.zoom_out_y" => return Some(SimZoomOutY),
+        "sim.undo_zoom" => return Some(SimUndoZoom),
+        "sim.redo_zoom" => return Some(SimRedoZoom),
+        "sim.open_workbook" => return Some(SimOpenWorkbook),
+        "sim.save_workbook" => return Some(SimSaveWorkbook),
+        "sim.save_workbook_as" => return Some(SimSaveWorkbookAs),
         "tools.pcb_calculator" => return Some(Calculator),
         "edit.sheet_page" => return Some(SheetPage),
         "file.print" => Command::Print,
@@ -4782,6 +12907,11 @@ fn palette(id: &str) -> Option<Entry> {
         "file.export_ipc2581" => return export(ui::ExportFormat::Ipc2581),
         "file.export_ipcd356" => return export(ui::ExportFormat::IpcD356),
         "file.export_gencad" => return export(ui::ExportFormat::GenCad),
+        "file.export_odb" => return export(ui::ExportFormat::Odb),
+        "file.export_hyperlynx" => return export(ui::ExportFormat::Hyperlynx),
+        "file.export_specctra_dsn" => return export(ui::ExportFormat::SpecctraDsn),
+        "file.import_specctra_ses" => return Some(ImportSpecctraSession),
+        "file.import_netlist" => return Some(ImportNetlist),
         "file.export_dxf" => return export(ui::ExportFormat::Dxf),
         "file.export_stats" => return export(ui::ExportFormat::Stats),
         "file.export_stackup" => return export(ui::ExportFormat::Stackup),
@@ -4819,7 +12949,13 @@ fn palette(id: &str) -> Option<Entry> {
         "edit.autoplace" => Command::AutoplaceFields,
         "select.grab" => Command::GrabUnconnected,
         "tool.move_each" => Command::MoveEach,
+        "tool.move_by_point" => Command::MoveByPoint,
+        "edit.copy_by_point" => Command::CopyByPoint,
+        "tool.find_to_move" => Command::FindToMove,
+        "tool.pack_to_move" => Command::PackToMove,
         "layer.toggle" => Command::LayerToggle,
+        "layer.pair" => return Some(Bulk(bulk::Kind::Pairs)),
+        "layer.next_pair" => Command::NextLayerPair,
         "via.blind" => Command::BlindVia,
         "via.micro" => Command::MicroVia,
         "via.stack" => Command::StackPlace,
@@ -4849,6 +12985,8 @@ fn palette(id: &str) -> Option<Entry> {
         "shape.fillet" => return Some(Reshape(reshape::Act::Corner(crate::editors::tools::Corner::Fillet { radius: 1. }))),
         "shape.chamfer" => return Some(Reshape(reshape::Act::Corner(crate::editors::tools::Corner::Chamfer { setback: 1. }))),
         "shape.dogbone" => return Some(Reshape(reshape::Act::Corner(crate::editors::tools::Corner::Dogbone { radius: 1. }))),
+        "shape.trim" => return Some(Reshape(reshape::Act::Point(crate::editors::recut::Recut::Trim))),
+        "shape.extend_to" => return Some(Reshape(reshape::Act::Point(crate::editors::recut::Recut::Extend))),
         "shape.extend" => return Some(Reshape(reshape::Act::Corner(crate::editors::tools::Corner::Extend))),
         "shape.merge" => return Some(Reshape(reshape::Act::Together(crate::editors::tools::Together::Merge))),
         "shape.subtract" => return Some(Reshape(reshape::Act::Together(crate::editors::tools::Together::Subtract))),
@@ -4857,6 +12995,7 @@ fn palette(id: &str) -> Option<Entry> {
         "zone.lower" => return Some(Entry::Zone(zones::Order::Lower)),
         "zone.top" => return Some(Entry::Zone(zones::Order::Top)),
         "zone.bottom" => return Some(Entry::Zone(zones::Order::Bottom)),
+        "zone.fill" => return Some(Entry::FillSelectedZones),
         "zone.unfill" => return Some(Entry::Unfill),
         "zone.unfill_all" => Command::UnfillAll,
         "zone.merge" => Command::MergeZones,
@@ -4873,15 +13012,122 @@ fn palette(id: &str) -> Option<Entry> {
         "edit.tracks_vias" => return Some(Bulk(bulk::Kind::Tracks)),
         "edit.text_graphics" => return Some(Bulk(bulk::Kind::Ink)),
         "edit.global_delete" => return Some(Bulk(bulk::Kind::Delete)),
+        "tools.reannotate" => return Some(Bulk(bulk::Kind::Numbers)),
         "edit.cleanup_graphics" => return Some(Bulk(bulk::Kind::Neaten)),
         "edit.cleanup_tracks" => return Some(Bulk(bulk::Kind::CleanUp)),
         "edit.pad" => return Some(Bulk(bulk::Kind::Pad)),
         "edit.teardrops" => return Some(Bulk(bulk::Kind::Drops)),
+        "edit.unused_pads" => return Some(Bulk(bulk::Kind::Unused)),
         "edit.swap_layers" => return Some(Bulk(bulk::Kind::Layers)),
+        "edit.match_settings" => return Some(Bulk(bulk::Kind::Matching)),
         "file.editing_options" => return Some(Bulk(bulk::Kind::Options)),
+        "view.edit_grids" => return Some(Bulk(bulk::Kind::Grids)),
         "file.board_setup" => return Some(Act(UiAction::OpenBoardSetup)),
+        "file.schematic_setup" => return Some(SchematicSetup),
         "edit.find" => Command::Find,
         "edit.find_next" => Command::FindNext,
+        "edit.find_prev" => Command::FindPrevious,
+        "group.create" => Command::GroupItems,
+        "group.ungroup" => Command::UngroupItems,
+        "group.add" => Command::AddToGroup,
+        "group.remove" => Command::RemoveFromGroup,
+        "group.enter" => Command::EnterGroup,
+        "group.leave" => Command::LeaveGroup,
+        "group.properties" => return Some(Entry::Bulk(bulk::Kind::GroupProperties)),
+        "edit.create_bus_alias" => return Some(Entry::Bulk(bulk::Kind::BusAlias)),
+        "tools.increment_annotations" => return Some(Entry::Bulk(bulk::Kind::IncrementAnnotations)),
+        "tools.edit_symbol_library_links" => return Some(Entry::Bulk(bulk::Kind::EditLibLinks)),
+        "sch.variant_add" => return Some(Entry::Bulk(bulk::Kind::VariantManage(bulk::VariantOp::Add))),
+        "sch.variant_remove" => return Some(Entry::Bulk(bulk::Kind::VariantManage(bulk::VariantOp::Remove))),
+        "sch.variant_description" => return Some(Entry::Bulk(bulk::Kind::VariantManage(bulk::VariantOp::EditDescription))),
+        "sch.variant_rename" => return Some(Entry::Bulk(bulk::Kind::VariantManage(bulk::VariantOp::Rename))),
+        "sch.variant_copy" => return Some(Entry::Bulk(bulk::Kind::VariantManage(bulk::VariantOp::Copy))),
+        "table.add_row_above" => return Some(Entry::QuickEdit(QuickAction::Table(crate::engine::TableOp::AddRowAbove))),
+        "table.add_row_below" => return Some(Entry::QuickEdit(QuickAction::Table(crate::engine::TableOp::AddRowBelow))),
+        "table.add_col_before" => return Some(Entry::QuickEdit(QuickAction::Table(crate::engine::TableOp::AddColBefore))),
+        "table.add_col_after" => return Some(Entry::QuickEdit(QuickAction::Table(crate::engine::TableOp::AddColAfter))),
+        "table.delete_rows" => return Some(Entry::QuickEdit(QuickAction::Table(crate::engine::TableOp::DeleteRow))),
+        "table.delete_columns" => return Some(Entry::QuickEdit(QuickAction::Table(crate::engine::TableOp::DeleteCol))),
+        "table.merge_cells" => return Some(Entry::Bulk(bulk::Kind::MergeTableCells)),
+        "table.unmerge_cell" => return Some(Entry::QuickEdit(QuickAction::Table(crate::engine::TableOp::UnmergeCell))),
+        "table.edit_table" => return Some(Entry::Bulk(bulk::Kind::EditTable)),
+        "table.export_csv" => return Some(Entry::QuickEdit(QuickAction::ExportTableCsv)),
+        "view.toggle_net_highlight" => Command::ToggleNetHighlight,
+        "view.toggle_last_net_highlight" => Command::ToggleLastNetHighlight,
+        "edit.reference" => Command::EditReference,
+        "edit.value" => Command::EditValue,
+        "edit.footprint" => Command::EditFootprint,
+        "edit.cycle_body_style" => return Some(Entry::QuickEdit(QuickAction::CycleBodyStyle)),
+        "edit.clear_variant_symbol" => return Some(Entry::QuickEdit(QuickAction::ClearVariantSymbol)),
+        "edit.set_variant_symbol" => return Some(Entry::Bulk(bulk::Kind::SetVariantSymbol)),
+        "edit.remove_constraints" => return Some(Entry::QuickEdit(QuickAction::RemoveConstraints)),
+        "edit.toggle_exclude_bom" => {
+            return Some(Entry::QuickEdit(QuickAction::ToggleFpAttr(
+                crate::engine::FootprintAttr::ExcludeFromBom,
+            )));
+        }
+        "edit.toggle_exclude_pos" => {
+            return Some(Entry::QuickEdit(QuickAction::ToggleFpAttr(
+                crate::engine::FootprintAttr::ExcludeFromPosFiles,
+            )));
+        }
+        "edit.toggle_exclude_sim" => {
+            return Some(Entry::QuickEdit(QuickAction::ToggleFpAttr(
+                crate::engine::FootprintAttr::ExcludeFromSim,
+            )));
+        }
+        "edit.copy_pad_settings" => return Some(Entry::QuickEdit(QuickAction::CopyPadSettings)),
+        "edit.apply_pad_settings" => return Some(Entry::QuickEdit(QuickAction::ApplyPadSettings)),
+        "edit.push_pad_settings" => return Some(Entry::QuickEdit(QuickAction::PushPadSettings)),
+        "edit.swap_pad_nets" => return Some(Entry::QuickEdit(QuickAction::SwapPadNets)),
+        "edit.swap_gate_nets" => return Some(Entry::Bulk(bulk::Kind::SwapGateNets)),
+        "edit.chamfer_corner" => return Some(Entry::QuickEdit(QuickAction::ChamferCorner)),
+        "edit.vertices" => return Some(Entry::Bulk(bulk::Kind::EditVertices)),
+        "tools.zones_manager" => return Some(Entry::Bulk(bulk::Kind::ZonesManager)),
+        "tool.drill_groups" => return Some(Entry::Bulk(bulk::Kind::DrillGroups)),
+        "tools.footprint_fields" => return Some(Entry::Bulk(bulk::Kind::FootprintFields)),
+        "tools.manage_constraints" => return Some(Entry::Bulk(bulk::Kind::ManageConstraints)),
+        "edit.find_by_properties" => return Some(Entry::Bulk(bulk::Kind::FindByProperties)),
+        "edit.justify_left" => {
+            return Some(Entry::QuickEdit(QuickAction::JustifyText(
+                crate::engine::HorizJustify::Left,
+            )));
+        }
+        "edit.justify_center" => {
+            return Some(Entry::QuickEdit(QuickAction::JustifyText(
+                crate::engine::HorizJustify::Center,
+            )));
+        }
+        "edit.justify_right" => {
+            return Some(Entry::QuickEdit(QuickAction::JustifyText(
+                crate::engine::HorizJustify::Right,
+            )));
+        }
+        "edit.sch_toggle_dnp" => {
+            return Some(Entry::QuickEdit(QuickAction::ToggleSymAttr(
+                crate::engine::SymbolAttr::Dnp,
+            )));
+        }
+        "edit.sch_toggle_exclude_bom" => {
+            return Some(Entry::QuickEdit(QuickAction::ToggleSymAttr(
+                crate::engine::SymbolAttr::ExcludeFromBom,
+            )));
+        }
+        "edit.sch_toggle_exclude_board" => {
+            return Some(Entry::QuickEdit(QuickAction::ToggleSymAttr(
+                crate::engine::SymbolAttr::ExcludeFromBoard,
+            )));
+        }
+        "edit.sch_toggle_exclude_sim" => {
+            return Some(Entry::QuickEdit(QuickAction::ToggleSymAttr(
+                crate::engine::SymbolAttr::ExcludeFromSim,
+            )));
+        }
+        "edit.sch_toggle_exclude_pos" => {
+            return Some(Entry::QuickEdit(QuickAction::ToggleSymAttr(
+                crate::engine::SymbolAttr::ExcludeFromPosFiles,
+            )));
+        }
         "edit.replace" => Command::Replace,
         "edit.change_symbol" => Command::ChangeSymbol,
         "tools.update_symbols" => Command::UpdateSymbols,
@@ -4891,11 +13137,70 @@ fn palette(id: &str) -> Option<Entry> {
         "view.theme" => return Some(Act(UiAction::NextTheme)),
         "view.units" => Command::Units,
         "view.grid_style" => return Some(Act(UiAction::ToggleGridStyle)),
+        "view.high_contrast" => Command::HighContrastMode,
+        "view.high_contrast_cycle" => Command::HighContrastModeCycle,
+        "view.flip_board" => Command::FlipBoard,
+        "view.toggle_cursor" => Command::ToggleCursor,
+        "view.cursor_small" => Command::CursorSmall,
+        "view.cursor_full" => Command::CursorFull,
+        "view.cursor_45" => Command::Cursor45,
+        "view.imperial_units" => Command::ImperialUnits,
+        "view.grid_fast_1" => Command::GridFast1,
+        "view.grid_fast_2" => Command::GridFast2,
+        "view.grid_fast_cycle" => Command::GridFastCycle,
+        "view.grid_overrides" => Command::ToggleGridOverrides,
+        "view.snap_active_layer" => Command::MagneticSnapActiveLayer,
+        "view.snap_all_layers" => Command::MagneticSnapAllLayers,
+        "view.snap_toggle" => Command::MagneticSnapToggle,
+        "view.polar_coords" => Command::TogglePolarCoords,
+        "view.zoom_center" => Command::ZoomCenter,
+        "view.zoom_area" => Command::ZoomTool,
+        "view.undo_zoom" => Command::UndoZoom,
+        "view.redo_zoom" => Command::RedoZoom,
+        "view.sketch_tracks" => Command::TrackDisplayMode,
+        "view.sketch_vias" => Command::ViaDisplayMode,
+        "view.sketch_pads" => Command::PadDisplayMode,
+        "view.sketch_graphics" => Command::GraphicOutlines,
+        "view.sketch_text" => Command::TextOutlines,
+        "view.layer_alpha_inc" => Command::LayerAlphaInc,
+        "view.layer_alpha_dec" => Command::LayerAlphaDec,
+        "view.pin_icons" => return Some(Act(UiAction::ToggleObjectVisibility("Alternate pin icons".into()))),
+        "view.hidden_pins" => return Some(Act(UiAction::ToggleObjectVisibility("Hidden pins".into()))),
+        "view.hidden_fields" => return Some(Act(UiAction::ToggleObjectVisibility("Hidden fields".into()))),
+        "view.directive_labels" => return Some(Act(UiAction::ToggleObjectVisibility("Directive labels".into()))),
+        "view.ratsnest_curved" => Command::RatsnestLineMode,
+        "view.ratsnest_mode_cycle" => Command::RatsnestModeCycle,
+        "view.local_ratsnest" => Command::LocalRatsnestTool,
+        "view.net_color_mode" => Command::NetColorModeCycle,
+        "view.hide_net" => Command::NetLines(hidden_nets::Lines::Hide),
+        "view.show_net" => Command::NetLines(hidden_nets::Lines::Show),
+        "view.show_all_nets" => Command::NetLines(hidden_nets::Lines::ShowAll),
+        "view.hide_other_nets" => Command::NetLines(hidden_nets::Lines::HideOthers),
+        "view.zone_filled" => Command::ZoneDisplayFilled,
+        "view.zone_outlines" => Command::ZoneDisplayOutlines,
+        "view.zone_fractured" => Command::ZoneDisplayFractured,
+        "view.zone_triangulated" => Command::ZoneDisplayTriangulated,
+        "view.zone_toggle" => Command::ZoneDisplayToggle,
+        "view.toggle_bounding_boxes" => Command::ToggleBoundingBoxes,
+        "view.show_erc_errors" => Command::ShowErcErrors,
+        "view.show_erc_warnings" => Command::ShowErcWarnings,
+        "view.show_erc_exclusions" => Command::ShowErcExclusions,
+        "edit.annotate_automatically" => Command::AnnotateAuto,
+        "view.cursor_click" => Command::CursorClick,
+        "view.cursor_dbl_click" => Command::CursorDblClick,
+        "view.show_datasheet" => Command::ShowDatasheet,
+        "view.clear_local_ratsnest" => Command::ClearLocalRatsnest,
+        "edit.lib_symbol" => Command::EditInLibrary,
+        "edit.lib_footprint" => Command::EditInLibrary,
         "mode.project" => return mode(EditorMode::Project),
         "mode.schematic" => return mode(EditorMode::Schematic),
         "mode.pcb" => return mode(EditorMode::Pcb),
         "mode.symbol" => return mode(EditorMode::Symbol),
         "mode.footprint" => return mode(EditorMode::Footprint),
+        "edit.increment" => Command::Increment { by: 1, place: 0 },
+        "edit.decrement" => Command::Increment { by: -1, place: 0 },
+        "edit.increment_secondary" => Command::Increment { by: 1, place: 1 },
+        "edit.decrement_secondary" => Command::Increment { by: -1, place: 1 },
         "tool.select" => Command::Cancel,
         "tool.move" => Command::Move,
         "tool.drag" => Command::Drag,
@@ -4959,11 +13264,25 @@ fn palette(id: &str) -> Option<Entry> {
         "edit.copy" => Command::Copy,
         "edit.copy_text" => Command::CopyText,
         "edit.paste" => Command::Paste,
+        "edit.paste_special" => Command::PasteSpecial,
+        "view.net_navigator" => Command::NetNavigator,
+        "view.find_net" => Command::FindNet,
+        "view.next_net_item" => Command::NetItem(true),
+        "view.previous_net_item" => Command::NetItem(false),
         "select.group" => Command::SelectGroup,
         "select.connection" => Command::SelectConnection,
         "select.net" => Command::SelectNet,
         "select.not_net" => Command::DeselectNet,
+        "select.same_sheet" => return Some(Entry::Select(SelectAction::SameSheet)),
+        "select.on_sheet" => return Some(Entry::Select(SelectAction::OnSheet)),
+        "select.net_chain" => return Some(Entry::Select(SelectAction::NetChain)),
+        "select.filter" => return Some(Entry::Select(SelectAction::Filter)),
+        "select.rect" => return Some(Entry::Select(SelectAction::Rect)),
+        "select.lasso" => return Some(Entry::Select(SelectAction::Lasso)),
+        "tool.delete_tool" => return Some(Entry::Select(SelectAction::DeleteTool)),
         "route.unroute" => Command::Unroute,
+        "route.optimize" => Command::OptimizeTracks,
+        "edit.match_properties" => Command::MatchProperties,
         "route.delete_full" => Command::DeleteFull,
         "edit.toggle_lock" => Command::ToggleLock,
         "edit.lock" => Command::Lock,
@@ -4973,15 +13292,66 @@ fn palette(id: &str) -> Option<Entry> {
         "route.via_next" => Command::ViaNext,
         "route.via_previous" => Command::ViaPrevious,
         "view.layer_next" => Command::LayerNext,
+        "route.to_next_layer" => Command::TracksToNext,
+        "route.to_previous_layer" => Command::TracksToPrevious,
+        "route.apply_size" => Command::TracksSized,
         "view.layer_previous" => Command::LayerPrevious,
+        "view.layer_top" => Command::FrontLayer,
+        "view.layer_bottom" => Command::BackLayer,
+        id if id.starts_with("view.layer_inner_") => {
+            let n = id.strip_prefix("view.layer_inner_")?;
+            let idx = n.parse::<u8>().ok().filter(|i| (1..=30).contains(i) && i.to_string() == n)?;
+            Command::InnerLayer(idx)
+        }
         "tool.measure" => Command::Measure,
         "tool.dimension" => Command::Dimension,
         "tool.mirror_vertical" => Command::FlipVertical,
+        "edit.mirror_across" => Command::MirrorAcross,
+        "edit.mirror_down" => Command::MirrorDown,
+        "edit.mirror_about" => Command::MirrorAbout,
+        "route.starting_width" => Command::StartingWidth,
+        "route.custom_sizes" => Command::CustomSizes,
+        "route.corners_next" => Command::TrackCorners(None),
+        "route.corners_45" => Command::TrackCorners(Some(Corners::Sharp45)),
+        "route.corners_round_45" => Command::TrackCorners(Some(Corners::Round45)),
+        "route.corners_90" => Command::TrackCorners(Some(Corners::Sharp90)),
+        "route.corners_round_90" => Command::TrackCorners(Some(Corners::Round90)),
+        "draw.thicker" => Command::LineWidth { up: true },
+        "draw.thinner" => Command::LineWidth { up: false },
+        "tune.wider" => Command::BumpStep { spacing: true, up: true },
+        "tune.narrower" => Command::BumpStep { spacing: true, up: false },
+        "tune.higher" => Command::BumpStep { spacing: false, up: true },
+        "tune.lower" => Command::BumpStep { spacing: false, up: false },
+        "route.attempt_finish" => Command::AttemptFinish,
+        "route.from_end" => Command::RouteFromEnd,
+        "route.selected" => Command::RouteSelected(finish_route::Taking::Near),
+        "route.selected_from_end" => Command::RouteSelected(finish_route::Taking::Far),
+        "route.selected_alone" => Command::RouteSelected(finish_route::Taking::Alone),
+        "tool.posture" => Command::Posture,
+        "tool.lines_next" => Command::LineMode(None),
+        "tool.lines_free" => Command::LineMode(Some(Lines::Free)),
+        "tool.lines_right" => Command::LineMode(Some(Lines::Right)),
+        "tool.lines_eighth" => Command::LineMode(Some(Lines::Eighth)),
+        "tool.arc_next" => Command::DrawArcs(None),
+        "tool.arc_center" => Command::DrawArcs(Some(ArcDraw::Center)),
+        "tool.arc_ends_middle" => Command::DrawArcs(Some(ArcDraw::EndsMiddle)),
+        "tool.arc_ends_center" => Command::DrawArcs(Some(ArcDraw::EndsCenter)),
+        "tool.arc_tangent" => Command::DrawArcs(Some(ArcDraw::Tangent)),
+        "tool.arc_direction" => Command::DrawArcs(Some(ArcDraw::Direction)),
+        "tool.arc_turn" => Command::TurnArc,
+        "tool.arcs_next" => Command::ArcMode(None),
+        "tool.arcs_center" => Command::ArcMode(Some(ArcEdit::Center)),
+        "tool.arcs_radius" => Command::ArcMode(Some(ArcEdit::Radius)),
+        "tool.arcs_ends" => Command::ArcMode(Some(ArcEdit::Ends)),
+        "tool.dimension_arrows" => Command::SwitchArrows,
+        "edit.move_point" => return Some(Entry::Bulk(bulk::Kind::Point)),
         "tool.properties" => Command::Properties,
         "tools.annotate" => return Some(Act(UiAction::Annotate)),
         "tools.update_pcb" => Command::UpdatePcb,
         "tools.update_schematic" => Command::UpdateSchematic,
         "inspect.erc" => return Some(Act(UiAction::RunErc)),
+        "inspect.clearance" => return Some(Resolution { pair: true }),
+        "inspect.constraints" => return Some(Resolution { pair: false }),
         "inspect.drc" => return Some(Act(UiAction::RunDrc)),
         "review.clear_focus" => return Some(Act(UiAction::ClearReviewFocus)),
         "review.zoom_focus" => return Some(Act(UiAction::ZoomToReviewFocus)),
@@ -5012,6 +13382,9 @@ fn export_output_target(
         Ipc2581 => ("ipc2581", dir.join(format!("{stem}.xml")), false),
         IpcD356 => ("ipcd356", dir.join(format!("{stem}.d356")), false),
         GenCad => ("gencad", dir.join(format!("{stem}.cad")), false),
+        Odb => ("odb", dir.join(format!("{stem}-odb.zip")), false),
+        Hyperlynx => ("hyperlynx", dir.join(format!("{stem}.hyp")), false),
+        SpecctraDsn => ("specctra", dir.join(format!("{stem}.dsn")), false),
         Pdf => (
             "pdf",
             if domain == "pcb" {
@@ -5050,31 +13423,160 @@ fn export_output_target(
     }
 }
 
-fn schematic_export_target_set(
-    root_path: &Path,
-    cached_files: &[PathBuf],
-) -> std::collections::HashSet<PathBuf> {
-    let files: Vec<PathBuf> = if !cached_files.is_empty() {
-        cached_files.to_vec()
-    } else if let Ok(tree) = super::schematic_hierarchy::HierarchyTree::from_root(root_path) {
-        tree.unique_files()
+/// The files of the project as they are now: on disk, but for the sheet `own` with its live text. The `remembered`
+/// ones count only when a sheet cannot be read, as the tree on screen can be older than the files. And whether there
+/// is more than one sheet, also when the files of the others are not there.
+fn sheets_now_in(root: &Path, own: Option<(&Path, &str)>, remembered: &[PathBuf]) -> (std::collections::HashSet<PathBuf>, bool) {
+    let mut unread = false;
+    let tree = schematic_hierarchy::HierarchyTree::read(root, &mut |file| {
+        let text = match own {
+            Some((path, text)) if is_file(file, path) => text.to_owned(),
+            _ => std::fs::read_to_string(file).unwrap_or_default(),
+        };
+        parse_schematic(&text).inspect_err(|_| unread = true)
+    });
+    let whole = !unread && tree.as_ref().is_ok_and(|t| t.nodes.iter().all(|n| !n.missing));
+    let several = tree.as_ref().is_ok_and(|t| t.nodes.len() > 1);
+    let files = tree.map_or_else(|_| vec![root.to_owned()], |t| t.unique_files());
+    let more = if whole { &[] } else { remembered };
+    (files.into_iter().chain(more.iter().cloned()).map(|p| std::fs::canonicalize(&p).unwrap_or(p)).collect(), several)
+}
+
+fn parse_schematic(text: &str) -> Result<super::sexpr::Sexpr, String> {
+    let tree = super::sexpr::parse(text).map_err(|e| e.to_string())?;
+    if tree.key() == "kicad_sch" { Ok(tree) } else { Err("it is not a schematic".into()) }
+}
+/// The text of a schematic, or why it cannot be read.
+fn schematic_text(root: &Path) -> Result<String, String> {
+    let read = std::fs::read_to_string(root).map_err(|e| e.to_string()).and_then(|t| parse_schematic(&t).map(|_| t));
+    read.map_err(|e| format!("Cannot read {}: {e}", root.display()))
+}
+
+fn those_in(target_set: &std::collections::HashSet<PathBuf>, unsaved: Vec<PathBuf>) -> Vec<PathBuf> {
+    unsaved.into_iter().filter(|p| target_set.contains(&std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))).collect()
+}
+/// The names of those of these sheets that are unsaved, in any pane or by an agent in a sheet nobody has open,
+/// for the person to save first. An error when the engine cannot tell.
+fn unsaved_names(target_set: &std::collections::HashSet<PathBuf>) -> Result<Option<String>, String> {
+    let open = those_in(target_set, crate::engine::unsaved_files()).into_iter().filter(|p| Document::still_unsaved(p));
+    let apart = crate::engine::unsaved_apart().map_err(|e| format!("Cannot tell whether an agent has changed a sheet: {e}. Try again"))?;
+    let mut names: Vec<_> = open
+        .chain(those_in(target_set, apart))
+        .map(|p| p.file_name().unwrap_or_default().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names.dedup();
+    Ok((!names.is_empty()).then(|| names.join(", ")))
+}
+
+/// Normalize a filesystem path matching `pkg/kicad_cli/src/paths.blood:7-21`:
+/// convert `\` to `/` and strip Windows verbatim `\\?\` / `\\?\UNC\` prefixes.
+fn portable_dsn_path(path: &Path) -> String {
+    let p = path.to_string_lossy().replace('\\', "/");
+    if let Some(rest) = p.strip_prefix("//?/") {
+        if rest.len() >= 4
+            && rest.as_bytes()[..3].eq_ignore_ascii_case(b"UNC")
+            && rest.as_bytes()[3] == b'/'
+        {
+            return format!("//{}", &rest[4..]);
+        }
+        let b = rest.as_bytes();
+        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            return rest.to_owned();
+        }
+    }
+    p
+}
+
+/// Quote a Specctra DSN token matching `pkg/kicad_cli/src/specctra.blood:166-179,1448`.
+fn quote_specctra_dsn_path(path: &Path) -> String {
+    let clean = portable_dsn_path(path)
+        .replace('"', "''")
+        .replace(['\n', '\r'], " ");
+    let needs_quote = clean.is_empty()
+        || clean.starts_with('#')
+        || clean.bytes().enumerate().any(|(i, c)| {
+            matches!(c, b' ' | b'\t' | b'(' | b')' | b'%' | b'{' | b'}') || (i > 0 && c == b'-')
+        });
+    if needs_quote {
+        format!("\"{clean}\"")
     } else {
-        vec![root_path.to_path_buf()]
+        clean
+    }
+}
+
+/// The file to export, as the command's last argument. HyperLynx and GenCAD files name their board as the command was given it, and
+/// go to others: they get the file's name alone, so the person's folders stay out of it.
+fn name_board(cmd: &mut std::process::Command, format: ui::ExportFormat, path: &Path) {
+    match (path.parent(), path.file_name()) {
+        (Some(folder), Some(name)) if matches!(format, ui::ExportFormat::Hyperlynx | ui::ExportFormat::GenCad) && path.is_absolute() => cmd.current_dir(folder).arg(name),
+        _ => cmd.arg(path),
     };
-    files
-        .into_iter()
-        .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+}
+
+/// Replace the staged temp path on line 1 `(pcb ...)` of a Specctra `.dsn` with `final_path`.
+fn rewrite_specctra_dsn_header(text: &str, final_path: &Path) -> String {
+    if !text.starts_with("(pcb ") {
+        return text.to_owned();
+    }
+    let header = format!("(pcb {}", quote_specctra_dsn_path(final_path));
+    match text.find('\n') {
+        Some(nl) => {
+            let cr = nl > 0 && text.as_bytes()[nl - 1] == b'\r';
+            if cr {
+                format!("{header}\r{}", &text[nl..])
+            } else {
+                format!("{header}{}", &text[nl..])
+            }
+        }
+        None => header,
+    }
+}
+
+/// Extract warning lines printed on stdout by `pcb export specctra` (excluding the success line).
+fn specctra_stdout_warnings(stdout: &str) -> Vec<String> {
+    stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && *line != "Successfully created Specctra DSN file")
+        .map(str::to_owned)
         .collect()
 }
 
-fn has_dirty_schematic_in_target(
-    target_set: &std::collections::HashSet<PathBuf>,
-    unsaved: &[PathBuf],
-) -> bool {
-    unsaved.iter().any(|p| {
-        let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
-        target_set.contains(&canon)
-    })
+#[cfg(test)]
+#[core::prelude::v1::test]
+fn specctra_dsn_header_rewrite_and_stdout_warnings() {
+    let staged = "(pcb \"/tmp/out/.kb-export-123/board.dsn\"\n  (parser\n  )\n)\n";
+    let final_path = Path::new("/work/my dir/board.dsn");
+    let rewritten = rewrite_specctra_dsn_header(staged, final_path);
+    assert_eq!(
+        rewritten,
+        "(pcb \"/work/my dir/board.dsn\"\n  (parser\n  )\n)\n"
+    );
+    let simple_path = Path::new("/work/board.dsn");
+    assert_eq!(
+        rewrite_specctra_dsn_header(staged, simple_path).lines().next(),
+        Some("(pcb /work/board.dsn")
+    );
+    assert_eq!(
+        quote_specctra_dsn_path(Path::new(r"foo\carrier.dsn")),
+        "foo/carrier.dsn"
+    );
+    assert_eq!(
+        quote_specctra_dsn_path(Path::new(r"\\?\C:\my dir\board.dsn")),
+        "\"C:/my dir/board.dsn\""
+    );
+    assert_eq!(
+        quote_specctra_dsn_path(Path::new(r"\\?\UNC\srv\share\board.dsn")),
+        "//srv/share/board.dsn"
+    );
+    let warns = specctra_stdout_warnings(
+        "Board outline is malformed. Run DRC for a full analysis.\nSuccessfully created Specctra DSN file\n",
+    );
+    assert_eq!(
+        warns,
+        vec!["Board outline is malformed. Run DRC for a full analysis."]
+    );
 }
 
 fn export_cli_extra_args<'a>(domain: &str, verb: &str, layers: &'a str) -> Vec<&'a str> {
@@ -5089,13 +13591,11 @@ fn export_cli_extra_args<'a>(domain: &str, verb: &str, layers: &'a str) -> Vec<&
         ("pcb", "step" | "brep" | "stl" | "ply" | "xao") => vec!["--subst-models"],
         ("pcb", "stats") => vec!["--format", "json"],
         ("pcb", "stackup") => vec!["--format", "csv"],
+        ("pcb", "odb") => vec!["--compression", "zip"],
         ("sch", "netlist") => vec!["--format", "kicadsexpr"],
         _ => vec![],
     }
 }
-
-type ExportSnapshot =
-    std::collections::BTreeMap<std::ffi::OsString, (u64, Option<std::time::SystemTime>)>;
 
 fn export_matches_ext(format: ui::ExportFormat, path: &Path) -> bool {
     let ext = path
@@ -5120,57 +13620,56 @@ fn export_matches_ext(format: ui::ExportFormat, path: &Path) -> bool {
     }
 }
 
-fn export_snapshot(out: &Path, is_dir: bool, format: ui::ExportFormat) -> ExportSnapshot {
-    let mut snap = ExportSnapshot::new();
+/// Whether an export wrote a file of its kind. `out` was not there before it ran, or was empty.
+fn export_written(out: &Path, is_dir: bool, format: ui::ExportFormat) -> bool {
     if !is_dir {
-        if let Ok(m) = std::fs::metadata(out) {
-            if m.is_file() {
-                if let Some(name) = out.file_name() {
-                    snap.insert(name.to_os_string(), (m.len(), m.modified().ok()));
-                }
-            }
-        }
-        return snap;
+        return out.is_file();
     }
-    if let Ok(entries) = std::fs::read_dir(out) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !export_matches_ext(format, &path) {
-                continue;
-            }
-            if let Ok(m) = entry.metadata() {
-                if m.is_file() {
-                    snap.insert(entry.file_name(), (m.len(), m.modified().ok()));
-                }
-            }
-        }
-    }
-    snap
+    let files = std::fs::read_dir(out).into_iter().flatten().flatten().map(|e| e.path());
+    files.into_iter().any(|p| p.is_file() && export_matches_ext(format, &p))
 }
 
-fn fresh_export_written(
-    out: &Path,
-    is_dir: bool,
-    format: ui::ExportFormat,
-    before: &ExportSnapshot,
-    began: std::time::SystemTime,
-) -> bool {
-    let after = export_snapshot(out, is_dir, format);
-    after.iter().any(|(name, &(len, mtime))| match before.get(name) {
-        None => true,
-        Some(&(old_len, old_mtime)) => {
-            len != old_len || (mtime != old_mtime && mtime.is_some_and(|t| t >= began))
+fn export_stderr_warnings(stderr: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in stderr.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
         }
-    })
+        let msg = trimmed
+            .strip_prefix("warning:")
+            .or_else(|| trimmed.strip_prefix("Warning:"))
+            .or_else(|| trimmed.strip_prefix("WARNING:"))
+            .unwrap_or(trimmed)
+            .trim();
+        if !msg.is_empty() && !out.iter().any(|prev| prev == msg) {
+            out.push(msg.to_owned());
+        }
+    }
+    out
+}
+
+fn format_export_status(made: &Path, warnings: &[String]) -> String {
+    if warnings.is_empty() {
+        format!("Wrote {}", made.display())
+    } else {
+        format!("Wrote {} (warning: {})", made.display(), warnings.join("; "))
+    }
+}
+
+/// Runs the exporter until it ends or its job is cancelled.
+fn run_until(cmd: &mut std::process::Command, cli: &Path, stop: &progress::Stop) -> Result<std::process::Output, String> {
+    progress::output(cmd, stop).map_err(|e| if stop.asked() { e } else { format!("{}: {e}", cli.display()) })
 }
 
 fn validate_and_persist_png(
-    staged: &Path,
+    png: &Path,
     out: &Path,
     width: u32,
     height: u32,
+    job: &Job,
 ) -> Result<(), String> {
-    let bytes = std::fs::read(staged)
+    let bytes = std::fs::read(png)
         .map_err(|_| "render failed: no output PNG was written".to_string())?;
     let img = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
         .map_err(|e| format!("render produced invalid PNG: {e}"))?;
@@ -5183,11 +13682,11 @@ fn validate_and_persist_png(
             height
         ));
     }
-    #[cfg(windows)]
-    if out.exists() {
-        let _ = std::fs::remove_file(out);
+    if !job.keep() {
+        return Err(progress::STOPPED.into());
     }
-    std::fs::rename(staged, out)
+    staged::real(out)
+        .and_then(|to| staged::put(png, &to))
         .map_err(|e| format!("Cannot move rendered PNG to {}: {e}", out.display()))
 }
 
@@ -5197,7 +13696,26 @@ fn run_blood_pcb_render(
     out: &Path,
     width: u32,
     height: u32,
-) -> Result<(), String> {
+    job: &Job,
+) -> Result<Vec<String>, String> {
+    let mut cmd = std::process::Command::new(cli);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    run_blood_pcb_render_cmd(&mut cmd, cli, board, out, width, height, job)
+}
+
+fn run_blood_pcb_render_cmd(
+    cmd: &mut std::process::Command,
+    cli_label: &Path,
+    board: &Path,
+    out: &Path,
+    width: u32,
+    height: u32,
+    job: &Job,
+) -> Result<Vec<String>, String> {
     let parent = out.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     let staging = tempfile::Builder::new()
@@ -5206,22 +13724,14 @@ fn run_blood_pcb_render(
         .map_err(|e| format!("Cannot create render staging dir: {e}"))?;
     let staged = staging.path().join("render.png");
 
-    let mut cmd = std::process::Command::new(cli);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
     let w = width.to_string();
     let h = height.to_string();
-    let run = cmd
-        .args(["pcb", "render", "-o"])
+    cmd.args(["pcb", "render", "-o"])
         .arg(&staged)
         .args(["--width", &w, "--height", &h])
         .arg(board)
-        .env("BLOOD_KICAD_NO_BRIDGE", "1")
-        .output()
-        .map_err(|e| format!("{}: {e}", cli.display()))?;
+        .env("BLOOD_KICAD_NO_BRIDGE", "1");
+    let run = run_until(cmd, cli_label, &job.stop())?;
     let said = String::from_utf8_lossy(&run.stderr);
     if !run.status.success() || said.contains("exited with status") {
         return Err(format!(
@@ -5229,7 +13739,8 @@ fn run_blood_pcb_render(
             said.lines().next().unwrap_or("non-zero exit")
         ));
     }
-    validate_and_persist_png(&staged, out, width, height)
+    validate_and_persist_png(&staged, out, width, height, job)?;
+    Ok(export_stderr_warnings(&said))
 }
 
 fn export_format(name: &str) -> Option<ui::ExportFormat> {
@@ -5242,6 +13753,9 @@ fn export_format(name: &str) -> Option<ui::ExportFormat> {
         "ipc2581" | "ipc-2581" => Ipc2581,
         "ipcd356" | "ipc-d-356" | "d356" => IpcD356,
         "gencad" | "cad" => GenCad,
+        "odb" | "odb++" | "odbpp" => Odb,
+        "hyperlynx" | "hyp" => Hyperlynx,
+        "specctra" | "dsn" => SpecctraDsn,
         "pdf" => Pdf,
         "svg" => Svg,
         "dxf" => Dxf,
@@ -5320,10 +13834,10 @@ impl EntityInputHandler for KicadBloodPane {
         &mut self,
         _: std::ops::Range<usize>,
         element_bounds: Bounds<Pixels>,
-        _: &mut Window,
+        window: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        Some(Bounds::new(element_bounds.origin, size(px(1.), px(18.))))
+        Some(crate::ui::caret::within(window, element_bounds))
     }
 
     fn character_index_for_point(&mut self, _: Point<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
@@ -5344,8 +13858,19 @@ impl KicadBloodPane {
     /// This pane without those beside it.
     pub(super) fn alone(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         self.keep_up(cx);
+        if let Some(entry) = self.design_blocks.rearm_repeat.take() {
+            let res = self.place_design_block(entry, cx);
+            self.say(res);
+        } else if self.design_blocks.placing_block.is_some()
+            && (!matches!(self.mode(), EditorMode::Schematic | EditorMode::Pcb)
+                || !self.sheet().is_ok_and(|s| s.tools.holding()))
+        {
+            self.design_blocks.placing_block = None;
+        }
+        self.refresh_erc_canvas_markers(cx);
         if !self.painted {
             self.painted = true;
+            self.tell_graphics(window, cx);
             let weak = cx.weak_entity();
             window.after_present(move |_, cx| {
                 let _ = weak.update(cx, |this, cx| {
@@ -5370,9 +13895,19 @@ impl KicadBloodPane {
         if let Some(older) = self.older.as_ref().map(|o| o.focus_handle(cx)).filter(|o| !o.contains_focused(window, cx)) {
             older.focus(window);
         }
-        if !overlay && std::mem::take(&mut self.refocus) {
+        if let Some(form) = self.importing.as_ref().map(|f| f.focus_handle(cx)).filter(|f| !f.contains_focused(window, cx)) {
+            form.focus(window);
+        }
+        if !overlay && std::mem::take(&mut self.refocus) && !self.keep_focus {
             match (self.mode(), self.libraries.get(&self.mode())) {
                 (EditorMode::Project, _) => self.project.focus_handle(cx).focus(window),
+                (EditorMode::Viewer3D, _) => {
+                    if let Some(handle) = self.viewer.as_ref().and_then(|v| v.read(cx).focus_handle()) {
+                        handle.focus(window);
+                    } else {
+                        self.focus.focus(window);
+                    }
+                }
                 (_, Some(library)) => library.focus_handle(cx).focus(window),
                 _ => self.focus.focus(window),
             }
@@ -5380,6 +13915,18 @@ impl KicadBloodPane {
         self.ui.status_bar.drawing = matches!(self.mode(), EditorMode::Schematic | EditorMode::Pcb);
         // The main pane answers for all.
         let answers = if self.group.main.entity_id() == self.id() { None } else { self.group.main.upgrade() };
+        if answers.is_none() {
+            self.prune_closed_host_markers(cx);
+        }
+        let has_any_host = answers
+            .as_ref()
+            .map_or(!self.host_markers.is_empty(), |m| !m.read(cx).host_markers.is_empty());
+        if has_any_host || self.sheets.values().any(|s| !s.scene.host_markers.is_empty()) {
+            let map = answers
+                .as_ref()
+                .map_or_else(|| self.host_markers.clone(), |m| m.read(cx).host_markers.clone());
+            self.sync_host_markers_overlay(&map);
+        }
         self.ui.status_bar.ipc = match answers.as_ref().map_or(&self.ipc, |p| &p.read(cx).ipc).socket_path() {
             Some(p) => ui::status_bar::IpcStatus::Listening {
                 socket: p.display().to_string(),
@@ -5393,6 +13940,8 @@ impl KicadBloodPane {
         });
         let tab_row = self.tab_row(cx);
         let tab_row_hidden = self.tab_count() == 0 && !self.group.is_split();
+        let net_tree = (self.navigator.open && self.mode() == EditorMode::Schematic).then(|| self.net_tree_panel(cx));
+        let op_badges = self.op_overlay_badges();
         let theme = &self.theme;
         let mode = self.mode();
         let strip = |text: String, color: Rgba| {
@@ -5422,7 +13971,11 @@ impl KicadBloodPane {
         } else if mode == EditorMode::Project {
             middle = middle.child(self.project.clone());
         } else if let Some(library) = self.libraries.get(&mode) {
-            middle = middle.child(library.clone());
+            // The library's own bar is at the top, so the question goes above it.
+            middle = match self.conflict_bar(cx) {
+                Some(bar) => middle.child(div().size_full().flex().flex_col().child(div().flex_none().w_full().child(bar)).child(div().flex_1().min_h_0().w_full().child(library.clone()))),
+                None => middle.child(library.clone()),
+            };
         } else if let Some(sheet) = self.sheets.get(&mode) {
             middle = middle
                 .cursor(CursorStyle::Crosshair)
@@ -5432,7 +13985,11 @@ impl KicadBloodPane {
                 .on_mouse_down(MouseButton::Right, cx.listener(Self::mouse_down))
                 .on_mouse_move(cx.listener(Self::mouse_move))
                 .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
-                .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
+                .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up_out))
+                .on_mouse_up(MouseButton::Middle, cx.listener(Self::pan_up))
+                .on_mouse_up(MouseButton::Right, cx.listener(Self::pan_up))
+                .on_mouse_up_out(MouseButton::Middle, cx.listener(Self::pan_up_out))
+                .on_mouse_up_out(MouseButton::Right, cx.listener(Self::pan_up_out))
                 .on_scroll_wheel(cx.listener(Self::scroll));
         }
         if !overlay {
@@ -5473,11 +14030,14 @@ impl KicadBloodPane {
         let cb_opt: tool_options::OptCallback = Rc::new(move |option, window, cx| {
             let _ = weak_opt.update(cx, |this, cx| this.option(option, window, cx));
         });
-        let options = self.sheets.get_mut(&mode).and_then(|s| {
-            tool_options::render(&mut s.tools, &s.layers, mode == EditorMode::Pcb, mils, theme, &cb_opt)
-        });
+        let options = self.chrome.top_toolbar.then(|| {
+            self.sheets.get_mut(&mode).and_then(|s| {
+                tool_options::render(&mut s.tools, &s.layers, mode == EditorMode::Pcb, mils, theme, &cb_opt)
+            })
+        }).flatten();
         middle = middle.children(self.angle_field(cx));
-        let mut top = div().absolute().top_0().left_0().right_0().children(options);
+        middle = middle.children(op_badges);
+        let mut top = div().absolute().top_0().left_0().right_0().children(self.sheets.contains_key(&mode).then(|| self.conflict_bar(cx)).flatten()).children(options);
         if self.ui.review_banner.active && matches!(mode, EditorMode::Schematic | EditorMode::Pcb) {
             top = top.child(div().occlude().child(ui::render_review_banner(&self.ui.review_banner, mils, theme, &cb)));
         }
@@ -5493,15 +14053,24 @@ impl KicadBloodPane {
                 Ask::ClassNets { .. } => format!("Nets for a net class · {} match", prompt.choices.len()),
                 Ask::ClassName { pattern } => format!("Net class for {pattern}"),
                 Ask::Unfold { .. } => "Net to lead out of the bus".to_string(),
+                Ask::PartToMove { .. } => "Footprint to move".to_string(),
                 Ask::SwapPin { from, labels: true, .. } => format!("Swap the label of {} pin {} with that of", from.reference, from.number),
                 Ask::SwapPin { from, .. } => format!("Swap pin {} of {} with", from.number, from.reference),
                 Ask::Text => "Text".to_string(),
                 Ask::Picture => "Picture file".to_string(),
+                Ask::Board => "Board file".to_string(),
+                Ask::ImportSheet => "Schematic file".to_string(),
+                Ask::MicrowaveSize(kind) => kind.prompt_label().to_string(),
+                Ask::MicrowaveArcAngle { .. } => "Arc Stub Angle in degrees (5–180)".to_string(),
+                Ask::MicrowaveInductorLength { .. } => "Length of track (mm, mil, in, um)".to_string(),
+                Ask::MicrowaveInductorValue { .. } => "Component value".to_string(),
+                Ask::ConfirmSpecctraImport { prompt, .. } => prompt.clone(),
                 Ask::Part if mode == EditorMode::Schematic => "Symbol (library:name)".to_string(),
                 Ask::Part => "Footprint".to_string(),
                 Ask::Footprint { names } => format!("Another footprint for {names}"),
                 Ask::SheetPage { name, .. } => format!("Page of {name}"),
                 Ask::SaveAs => "Save as".to_string(),
+                Ask::SaveCopy => "Save a copy as".to_string(),
                 Ask::Find => "Find".to_string(),
                 Ask::Replace(_) => "Replace (capitals count)".to_string(),
                 Ask::With { old, lines } => format!("Replace {old} in {} place{} with", lines.len(), if lines.len() == 1 { "" } else { "s" }),
@@ -5513,7 +14082,10 @@ impl KicadBloodPane {
                 Ask::Stack { .. } => "Microvia stack".to_string(),
                 Ask::ViaTo { sort, .. } => format!("{} to layer", sort.name()),
                 Ask::Mend(how) => reshape::mend_asks(*how).to_string(),
+                Ask::SelectOnSheet(_) => "Select items on schematic sheet".to_string(),
+                Ask::FilterSelection => "Filter selected items".to_string(),
                 Ask::PlanNote { .. } => "Note for the agent".to_string(),
+                Ask::Comment(draft) => format!("Comment to Backplane · {}. Enter sends, Shift+Enter starts a new line", draft.about()),
                 Ask::PlanSplit { .. } => "Nets for a corridor of their own, like *_N".to_string(),
             };
             let (found, chosen) = (prompt.matches(), prompt.choice());
@@ -5569,11 +14141,20 @@ impl KicadBloodPane {
                 });
             top = top.child(
                 div().occlude().px_2().pt_2().child(
-                    strip(String::new(), theme.text())
-                        .flex()
-                        .gap_2()
-                        .child(div().text_color(theme.dim()).child(title))
-                        .child(format!("{}|", prompt.said(&prompt.value))),
+                    if matches!(prompt.ask, Ask::Comment(_)) {
+                        // A note may be long: it goes below.
+                        strip(title, theme.dim()).child(div().text_color(theme.text()).child(crate::ui::caret::text(format!("{}|", prompt.value), prompt.value.len())))
+                    } else {
+                        strip(String::new(), theme.text())
+                            .flex()
+                            .gap_2()
+                            .child(div().text_color(theme.dim()).child(title))
+                            .child({
+                                let said = prompt.said(&prompt.value);
+                                let end = said.len();
+                                crate::ui::caret::text(format!("{said}|"), end)
+                            })
+                    },
                 )
                 .when(listed, |d| d.child(if pictures {
                     div().flex().items_start().child(list.flex_1().min_w_0()).child(self.pictured.view(theme))
@@ -5587,10 +14168,8 @@ impl KicadBloodPane {
         // Measure the host allocation, not the enclosing desktop window.
         // Compact panels float above the drawing without changing its camera.
         let width = self.pane_width.get();
-        let dock_tree = width >= TREE_WIDTH;
-        // Panes beside each other leave the room to their drawings.
-        let dock_inspector = width >= INSPECTOR_WIDTH + if self.group.is_split() { 200. } else { 0. };
         let schematic = mode == EditorMode::Schematic;
+        let side_panels::Sides { tree: dock_tree, inspector: dock_inspector } = self.docked_sides(schematic, editing);
         if dock_tree || !schematic {
             self.compact_tree = false;
         }
@@ -5618,9 +14197,8 @@ impl KicadBloodPane {
         if editing && !dock_inspector {
             let button = ui::icons::icon_button("compact-inspector", ui::icons::Icon::PanelRight,
                 "Layers and properties", "", self.compact_inspector, theme)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.compact_tree = false;
-                    this.compact_inspector = !this.compact_inspector;
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_inspector(schematic);
                     cx.notify();
                 }));
             middle = middle.child(div().absolute().bottom_2().right_2().occlude().bg(theme.panel()).child(button));
@@ -5632,6 +14210,10 @@ impl KicadBloodPane {
         let weak_sym = cx.weak_entity();
         let cb_sym: symbol_browser::SymbolBrowserCallback = Rc::new(move |action, window, cx| {
             let _ = weak_sym.update(cx, |this, cx| this.handle_symbol_browser_action(action, window, cx));
+        });
+        let weak_db = cx.weak_entity();
+        let cb_db: design_block_panel::DesignBlockPanelCallback = Rc::new(move |action, window, cx| {
+            let _ = weak_db.update(cx, |this, cx| this.handle_design_block_panel_action(action, window, cx));
         });
         let weak_ann = cx.weak_entity();
         let cb_ann: schematic_dialogs::AnnotateCallback = Rc::new(move |action, window, cx| {
@@ -5655,6 +14237,7 @@ impl KicadBloodPane {
         let ime_hook = gpui::canvas(
             |_, _, _| {},
             move |bounds, _, window, cx| {
+                crate::ui::caret::begin(window, bounds);
                 window.handle_input(
                     &ime_focus,
                     ElementInputHandler::new(bounds, ime_entity.clone()),
@@ -5684,7 +14267,7 @@ impl KicadBloodPane {
                 }
             }))
             .when(!tab_row_hidden, |d| d.child(tab_row))
-            .child(ui::toolbar::top_bar(&self.ui.toolbar, theme, &cb, width))
+            .when(self.chrome.top_toolbar, |d| d.child(ui::toolbar::top_bar(&self.ui.toolbar, theme, &cb, width)))
             .when(mode == EditorMode::Schematic, |d| {
                 d.child(schematic_hierarchy::breadcrumb_bar(&self.hierarchy, theme, &cb_hier, width))
             })
@@ -5695,16 +14278,19 @@ impl KicadBloodPane {
                     .min_h_0()
                     .relative()
                     .child(measure_width)
-                    .when(editing, |d| d.child(ui::toolbar::render_tool_rail(&self.ui.toolbar, theme, &cb)))
-                    .when(schematic && dock_tree && self.hierarchy.sidebar_open, |d| {
+                    .when(editing && self.chrome.side_toolbars, |d| d.child(ui::toolbar::render_tool_rail(&self.ui.toolbar, theme, &cb)))
+                    .when(dock_tree, |d| {
                         d.child(schematic_hierarchy::render_hierarchy_sidebar(&self.hierarchy, theme, &cb_hier))
+                    })
+                    .when(editing && self.design_blocks.is_open, |d| {
+                        d.child(design_block_panel::render_design_block_panel(&self.design_blocks, mode, theme, &cb_db))
                     })
                     .child(middle)
                     .when(dock_inspector || self.compact_inspector, |d| {
                         d.child(side.when(!dock_inspector, |s| s.absolute().top_0().right_0().bottom(px(44.)).h_auto().occlude().bg(theme.panel())))
                     })
                     .when(self.compact_tree, |d| {
-                        d.child(div().absolute().left(px(44.)).top_0().h_full().occlude()
+                        d.child(div().absolute().left(px(if editing && self.chrome.side_toolbars { 44. } else { 0. })).top_0().h_full().occlude()
                             .child(schematic_hierarchy::render_hierarchy_sidebar(&self.hierarchy, theme, &cb_hier)))
                     }),
             )
@@ -5715,11 +14301,11 @@ impl KicadBloodPane {
                 let lit = self.ui.layers.highlighted_net.as_deref();
                 d.child(ui::net_inspector::render_net_inspector(&self.ui.nets, lit, mils, theme, &cb))
             })
+            .children(net_tree)
             .when(mode == EditorMode::Pcb && self.ui.plan.is_open, |d| {
                 d.child(ui::plan_panel::render_plan_panel(&self.ui.plan, theme, &cb))
             })
-            .child(ui::status_bar::status_bar(&self.ui.status_bar, theme, &cb, width))
-            .child(ui::command_palette::render_command_palette(&self.ui.command_palette, theme, &cb))
+            .when(self.chrome.status_bar, |d| d.child(ui::status_bar::status_bar(&self.ui.status_bar, theme, &cb, width)))
             .child(ui::export_dialog::render_export_dialog(&self.ui.export_dialog, theme, &cb))
             .when(self.symbol_browser.is_open, |d| {
                 d.child(symbol_browser::render_symbol_browser(&self.symbol_browser, self.footprint_views(theme, cx), theme, &cb_sym))
@@ -5729,8 +14315,10 @@ impl KicadBloodPane {
             })
             .when_some(self.fields.as_ref(), |d, table| d.child(symbol_fields::render(table, theme, cx)))
             .children(self.older.clone())
+            .children(self.importing.clone())
             .when_some(self.printing.as_ref(), |d, p| d.child(print::render(p, &self.print_choice, theme, cx)))
             .when_some(self.statistics.as_ref(), |d, s| d.child(statistics::render(s, self.count_options, mils, theme, cx)))
+            .when_some(self.resolution.as_ref(), |d, r| d.child(resolution::render(r, theme, cx)))
             .when_some(self.assign.as_ref(), |d, a| d.child(symbol_fields::assign_view::render(a, theme, cx)))
             .when(self.update_pcb_dialog.is_open, |d| {
                 d.child(schematic_dialogs::render_update_pcb_dialog(&self.update_pcb_dialog, theme, &cb_upd))
@@ -5739,15 +14327,59 @@ impl KicadBloodPane {
             .when_some(self.page_settings.as_ref(), |d, page| d.child(page_settings::render(page, theme, cx)))
             .when_some(self.variables.as_ref(), |d, v| d.child(text_variables::render(v, theme, cx)))
             .when_some(self.sync_pins.as_ref(), |d, v| d.child(sync_pins::render(v, theme, cx)))
-            .when_some(self.bulk.as_ref(), |d, form| d.child(bulk::render(form, theme, cx)))
             .when(self.board_setup.is_open, |d| d.child(board_setup::render(&self.board_setup, theme, &cb_setup, window)))
             .when(self.spice_sim.is_open, |d| {
                 d.child(schematic_dialogs::render_spice_sim_dialog(&self.spice_sim, theme, &cb_spice))
             })
+            .when_some(self.bulk.as_ref(), |d, form| d.child(bulk::render(form, theme, cx)))
+            .when_some(self.design_blocks.properties_dialog.as_ref(), |d, dlg| {
+                d.child(design_block_panel::render_properties_dialog(dlg, theme, &cb_db))
+            })
+            .when_some(self.design_blocks.delete_dialog.as_ref(), |d, dlg| {
+                d.child(design_block_panel::render_delete_dialog(dlg, theme, &cb_db))
+            })
+            .when_some(self.design_blocks.sheet_dialog.as_ref(), |d, dlg| {
+                d.child(design_block_panel::render_block_sheet_dialog(dlg, theme, &cb_db))
+            })
+            .when_some(self.design_blocks.save_sheet_dialog.as_ref(), |d, dlg| {
+                d.child(design_block_panel::render_save_sheet_dialog(dlg, theme, &cb_db))
+            })
+            .when_some(self.design_blocks.apply_progress.as_ref(), |d, dlg| {
+                d.child(design_block_panel::render_apply_progress_dialog(dlg, theme, &cb_db))
+            })
+            .when_some(self.design_blocks.apply_summary.as_ref(), |d, dlg| {
+                d.child(design_block_panel::render_apply_summary_dialog(dlg, theme, &cb_db))
+            })
+            .child(ui::command_palette::render_command_palette(&self.ui.command_palette, theme, &cb))
     }
 }
 
 impl KicadBloodPane {
+    /// The files of another program become a new project, which opens here.
+    fn open_import_project(&mut self, cx: &mut Context<Self>) {
+        let (me, theme) = (self.me.clone(), self.theme);
+        let begin = std::rc::Rc::new(move |title: &str, cx: &mut App| me.update(cx, |p, _| p.events.job(None, title, true)).ok());
+        let view = cx.new(|cx| ImportProject::new(theme, begin, cx));
+        cx.subscribe(&view, |this, view, event: &import_project::Event, cx| {
+            let wanted = if let import_project::Event::Open(project) = event { Some(project.clone()) } else { None };
+            // Its board would take the place of the one that is open.
+            if let Some(project) = wanted.as_ref().filter(|p| p.with_extension("kicad_pcb").is_file()) && this.unsaved_in(EditorMode::Pcb) {
+                return view.update(cx, |v, cx| v.wait_for_save(project, cx));
+            }
+            this.importing = None;
+            this.refocus = true;
+            match wanted {
+                Some(project) => this.open(project, None, cx),
+                None => if let Some(project) = view.read(cx).made() {
+                    this.message = Some(format!("Imported to {}", project.display()));
+                },
+            }
+            cx.notify();
+        })
+        .detach();
+        self.importing = Some(view);
+        cx.notify();
+    }
     /// A copy of what is shown here, for people with an older KiCad.
     fn open_older(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
         use older_version::What;
@@ -5850,15 +14482,6 @@ impl KicadBloodPane {
         cx.notify();
     }
 
-    fn toggle_tree(&mut self) {
-        if self.pane_width.get() < TREE_WIDTH {
-            self.compact_inspector = false;
-            self.compact_tree = !self.compact_tree;
-        } else {
-            self.hierarchy.sidebar_open = !self.hierarchy.sidebar_open;
-        }
-    }
-
     fn handle_hierarchy_action(
         &mut self,
         action: HierarchyAction,
@@ -5917,6 +14540,527 @@ impl KicadBloodPane {
             }
         }
         cx.notify();
+    }
+
+    fn design_block_project_dir(&self, cx: &Context<Self>) -> Option<PathBuf> {
+        let proj_file = self
+            .project
+            .read(cx)
+            .project()
+            .map(|p| p.file.clone());
+        let sheet_path = self
+            .sheets
+            .get(&self.mode())
+            .or_else(|| self.sheets.values().next())
+            .map(|s| s.doc.path().to_path_buf());
+        resolve_design_block_project_dir(proj_file.as_deref(), sheet_path.as_deref())
+    }
+
+    fn spawn_design_block_refresh(&mut self, cx: &mut Context<Self>) {
+        let ticket = self.design_blocks.begin_refresh();
+        let proj_dir = self.design_block_project_dir(cx);
+        cx.spawn(async move |this, cx| {
+            let catalog = cx
+                .background_executor()
+                .spawn(async move {
+                    super::design_block_io::DesignBlockCatalog::load_for_project(
+                        proj_dir.as_deref(),
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let mode = this.mode();
+                if this.design_blocks.finish_refresh(ticket, catalog, mode) {
+                    this.spawn_design_block_preview(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn spawn_design_block_preview(&mut self, cx: &mut Context<Self>) {
+        let Some((ticket, path, is_sch)) = self.design_blocks.begin_preview(self.mode()) else {
+            return;
+        };
+        let path_bg = path.clone();
+        cx.spawn(async move |this, cx| {
+            let items = cx
+                .background_executor()
+                .spawn(async move {
+                    super::design_block_io::load_engine_preview_items(&path_bg)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let result = items.and_then(|it| {
+                    super::design_block_io::BlockPreview::from_items(it, is_sch)
+                });
+                if this.design_blocks.finish_preview(ticket, path, result) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_design_blocks_panel(&mut self, cx: &mut Context<Self>) {
+        self.design_blocks.is_open = !self.design_blocks.is_open;
+        if self.design_blocks.is_open {
+            self.spawn_design_block_refresh(cx);
+        } else {
+            self.design_blocks.search_focused = false;
+        }
+    }
+
+    fn handle_design_block_panel_action(
+        &mut self,
+        action: DesignBlockPanelAction,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            DesignBlockPanelAction::Close => {
+                self.design_blocks.is_open = false;
+                self.design_blocks.search_focused = false;
+            }
+            DesignBlockPanelAction::Refresh => {
+                self.spawn_design_block_refresh(cx);
+            }
+            DesignBlockPanelAction::ToggleLib(name) => {
+                self.design_blocks.toggle_lib(&name);
+            }
+            DesignBlockPanelAction::Select(lib, name) => {
+                self.design_blocks.select(lib, name);
+                self.spawn_design_block_preview(cx);
+            }
+            DesignBlockPanelAction::SetPreviewHalf(half) => {
+                self.design_blocks.set_preview_half(half);
+                self.spawn_design_block_preview(cx);
+            }
+            DesignBlockPanelAction::FocusSearch(focused) => {
+                self.design_blocks.search_focused = focused;
+            }
+            DesignBlockPanelAction::ClearSearch => {
+                self.design_blocks.query.clear();
+                self.design_blocks.rebuild_rows();
+            }
+            DesignBlockPanelAction::DismissError => {
+                self.design_blocks.panel_error = None;
+            }
+            DesignBlockPanelAction::OpenProperties => {
+                let res = self.open_design_block_properties(cx);
+                self.say(res);
+            }
+            DesignBlockPanelAction::OpenDelete => {
+                let res = self.open_design_block_delete(cx);
+                self.say(res);
+            }
+            DesignBlockPanelAction::PropsFocus(f) => {
+                if let Some(dlg) = &mut self.design_blocks.properties_dialog {
+                    dlg.focus = f;
+                }
+            }
+            DesignBlockPanelAction::PropsAddField => {
+                if let Some(dlg) = &mut self.design_blocks.properties_dialog {
+                    let idx = dlg.fields.len();
+                    dlg.fields.push((String::new(), String::new()));
+                    dlg.focus = design_block_panel::BlockPropFocus::FieldKey(idx);
+                }
+            }
+            DesignBlockPanelAction::PropsRemoveField(idx) => {
+                if let Some(dlg) = &mut self.design_blocks.properties_dialog {
+                    if idx < dlg.fields.len() {
+                        dlg.fields.remove(idx);
+                        dlg.focus = design_block_panel::BlockPropFocus::Name;
+                    }
+                }
+            }
+            DesignBlockPanelAction::PropsToggleReplaceDamaged => {
+                if let Some(dlg) = &mut self.design_blocks.properties_dialog {
+                    dlg.replace_damaged = !dlg.replace_damaged;
+                    dlg.error = None;
+                }
+            }
+            DesignBlockPanelAction::PropsToggleAllowOverwrite => {
+                if let Some(dlg) = &mut self.design_blocks.properties_dialog {
+                    dlg.allow_overwrite = !dlg.allow_overwrite;
+                    dlg.error = None;
+                }
+            }
+            DesignBlockPanelAction::PropsReload => {
+                if let Some(dlg) = &mut self.design_blocks.properties_dialog {
+                    if !dlg.busy {
+                        dlg.reload_from_disk();
+                    }
+                }
+            }
+            DesignBlockPanelAction::PropsSave => {
+                self.save_design_block_properties(cx);
+            }
+            DesignBlockPanelAction::PropsCancel => {
+                if !self.design_blocks.properties_dialog.as_ref().is_some_and(|d| d.busy) {
+                    self.design_blocks.properties_dialog = None;
+                    self.refocus = true;
+                }
+            }
+            DesignBlockPanelAction::DeleteConfirm => {
+                self.confirm_design_block_delete(cx);
+            }
+            DesignBlockPanelAction::DeleteCancel => {
+                if !self.design_blocks.delete_dialog.as_ref().is_some_and(|d| d.busy) {
+                    self.design_blocks.delete_dialog = None;
+                    self.refocus = true;
+                }
+            }
+            DesignBlockPanelAction::SheetFocus(f) => {
+                if let Some(dlg) = &mut self.design_blocks.sheet_dialog {
+                    dlg.focus = f;
+                }
+            }
+            DesignBlockPanelAction::SheetConfirm => {
+                self.confirm_block_sheet_dialog();
+            }
+            DesignBlockPanelAction::SheetCancel => {
+                self.design_blocks.sheet_dialog = None;
+                self.refocus = true;
+                // Nothing written; if repeated placement is off, leave Mode::BlockSheet only when
+                // user presses Esc on canvas (matches KiCad 17.4: cancel dialog stays in sheet tool).
+            }
+            DesignBlockPanelAction::SheetLinkExisting => {
+                if let Some(dlg) = &mut self.design_blocks.sheet_dialog
+                    && let Some(prompt) = dlg.existing_prompt.take()
+                {
+                    // Always link using the actual on-disk spelling (fixes case-only mismatch on Linux).
+                    dlg.sheet_file = prompt.display_file;
+                    dlg.error = None;
+                }
+                self.commit_block_sheet_dialog(true);
+            }
+            DesignBlockPanelAction::SheetUseNewFile => {
+                if let Some(dlg) = &mut self.design_blocks.sheet_dialog
+                    && let Some(prompt) = dlg.existing_prompt.take()
+                {
+                    dlg.sheet_file = prompt.suggested_new_file;
+                    dlg.error = None;
+                }
+                self.commit_block_sheet_dialog(false);
+            }
+            DesignBlockPanelAction::SheetExistingBack => {
+                if let Some(dlg) = &mut self.design_blocks.sheet_dialog {
+                    dlg.existing_prompt = None;
+                    dlg.error = None;
+                }
+            }
+            DesignBlockPanelAction::SaveSheet => {
+                let res = self.open_save_sheet_as_design_block(cx);
+                self.say(res);
+            }
+            DesignBlockPanelAction::UpdateFromSheet => {
+                let res = self.open_update_design_block_from_sheet(cx);
+                self.say(res);
+            }
+            DesignBlockPanelAction::SaveSelection => {
+                let res = self.open_save_selection_as_design_block(cx);
+                self.say(res);
+            }
+            DesignBlockPanelAction::UpdateFromSelection => {
+                let res = self.open_update_design_block_from_selection(cx);
+                self.say(res);
+            }
+            DesignBlockPanelAction::SaveSheetFocus(f) => {
+                if let Some(dlg) = &mut self.design_blocks.save_sheet_dialog {
+                    dlg.focus = f;
+                }
+            }
+            DesignBlockPanelAction::SaveSheetAddField => {
+                if let Some(dlg) = &mut self.design_blocks.save_sheet_dialog {
+                    let idx = dlg.fields.len();
+                    dlg.fields.push((String::new(), String::new()));
+                    dlg.focus = design_block_panel::BlockPropFocus::FieldKey(idx);
+                }
+            }
+            DesignBlockPanelAction::SaveSheetRemoveField(idx) => {
+                if let Some(dlg) = &mut self.design_blocks.save_sheet_dialog
+                    && idx < dlg.fields.len()
+                {
+                    dlg.fields.remove(idx);
+                    dlg.focus = if dlg.is_update {
+                        design_block_panel::BlockPropFocus::Keywords
+                    } else {
+                        design_block_panel::BlockPropFocus::Name
+                    };
+                }
+            }
+            DesignBlockPanelAction::SaveSheetToggleReplaceDamaged => {
+                if let Some(dlg) = &mut self.design_blocks.save_sheet_dialog {
+                    dlg.replace_damaged = !dlg.replace_damaged;
+                    dlg.error = None;
+                }
+            }
+            DesignBlockPanelAction::SaveSheetReload => {
+                self.reload_save_sheet_dialog();
+            }
+            DesignBlockPanelAction::SaveSheetConfirmOverwrite => {
+                self.confirm_save_sheet_overwrite(cx);
+            }
+            DesignBlockPanelAction::SaveSheetSubmit => {
+                self.submit_save_sheet_dialog(cx);
+            }
+            DesignBlockPanelAction::SaveSheetCancel => {
+                if !self
+                    .design_blocks
+                    .save_sheet_dialog
+                    .as_ref()
+                    .is_some_and(|d| d.busy)
+                {
+                    self.design_blocks.save_sheet_dialog = None;
+                    self.refocus = true;
+                }
+            }
+            DesignBlockPanelAction::PlaceSelected => {
+                let res = self.place_selected_design_block(cx);
+                self.say(res);
+            }
+            DesignBlockPanelAction::ToggleRepeated => {
+                self.design_blocks.repeated_placement = !self.design_blocks.repeated_placement;
+                let _ = super::editing::Editing::remember_design_block_options(
+                    self.design_blocks.repeated_placement,
+                    self.design_blocks.place_as_group,
+                    self.design_blocks.place_as_sheet,
+                    self.design_blocks.keep_annotations,
+                );
+            }
+            DesignBlockPanelAction::ToggleAsGroup => {
+                self.design_blocks.place_as_group = !self.design_blocks.place_as_group;
+                let _ = super::editing::Editing::remember_design_block_options(
+                    self.design_blocks.repeated_placement,
+                    self.design_blocks.place_as_group,
+                    self.design_blocks.place_as_sheet,
+                    self.design_blocks.keep_annotations,
+                );
+            }
+            DesignBlockPanelAction::ToggleAsSheet => {
+                self.design_blocks.place_as_sheet = !self.design_blocks.place_as_sheet;
+                let _ = super::editing::Editing::remember_design_block_options(
+                    self.design_blocks.repeated_placement,
+                    self.design_blocks.place_as_group,
+                    self.design_blocks.place_as_sheet,
+                    self.design_blocks.keep_annotations,
+                );
+            }
+            DesignBlockPanelAction::ToggleKeepAnnotations => {
+                self.design_blocks.keep_annotations = !self.design_blocks.keep_annotations;
+                let _ = super::editing::Editing::remember_design_block_options(
+                    self.design_blocks.repeated_placement,
+                    self.design_blocks.place_as_group,
+                    self.design_blocks.place_as_sheet,
+                    self.design_blocks.keep_annotations,
+                );
+            }
+            DesignBlockPanelAction::CancelApplyLayout => {
+                self.design_blocks.cancel_apply_layout();
+                self.message = Some("Apply design block layout cancelled.".into());
+            }
+            DesignBlockPanelAction::CloseApplySummary => {
+                self.design_blocks.apply_summary = None;
+            }
+        }
+        cx.notify();
+    }
+
+    fn open_design_block_properties(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        self.design_blocks.is_open = true;
+        self.design_blocks.search_focused = false;
+        self.design_blocks.panel_error = None;
+        let Some(entry) = self.design_blocks.selected_entry().cloned() else {
+            let msg = "Select a design block in the Design Blocks panel first.".to_string();
+            self.design_blocks.panel_error = Some(msg.clone());
+            self.spawn_design_block_refresh(cx);
+            return Err(msg);
+        };
+        let Some(lib_dir) = self.design_blocks.selected_library_dir() else {
+            let msg = format!("Library folder for '{}' is unavailable.", entry.lib_name);
+            self.design_blocks.panel_error = Some(msg.clone());
+            return Err(msg);
+        };
+        let dlg = match BlockPropertiesDialog::open_fresh(lib_dir, &entry) {
+            Ok(d) => d,
+            Err(msg) => {
+                self.design_blocks.panel_error = Some(msg.clone());
+                return Err(msg);
+            }
+        };
+        if dlg.entry.symlinked {
+            let msg = format!(
+                "Cannot modify linked (symlinked) design block '{}'.",
+                dlg.entry.lib_id()
+            );
+            self.design_blocks.panel_error = Some(msg.clone());
+            return Err(msg);
+        }
+        self.design_blocks.delete_dialog = None;
+        self.design_blocks.properties_dialog = Some(dlg);
+        Ok(())
+    }
+
+    fn open_design_block_delete(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        self.design_blocks.is_open = true;
+        self.design_blocks.search_focused = false;
+        self.design_blocks.panel_error = None;
+        let Some(entry) = self.design_blocks.selected_entry().cloned() else {
+            let msg = "Select a design block in the Design Blocks panel first.".to_string();
+            self.design_blocks.panel_error = Some(msg.clone());
+            self.spawn_design_block_refresh(cx);
+            return Err(msg);
+        };
+        let fresh = design_block_write::reload_block_entry(&entry);
+        if fresh.symlinked {
+            let msg = format!(
+                "Cannot delete linked (symlinked) design block '{}'.",
+                fresh.lib_id()
+            );
+            self.design_blocks.panel_error = Some(msg.clone());
+            return Err(msg);
+        }
+        let Some(lib_dir) = self.design_blocks.selected_library_dir() else {
+            let msg = format!("Library folder for '{}' is unavailable.", fresh.lib_name);
+            self.design_blocks.panel_error = Some(msg.clone());
+            return Err(msg);
+        };
+        self.design_blocks.properties_dialog = None;
+        self.design_blocks.delete_dialog = Some(BlockDeleteDialog {
+            lib_dir,
+            entry: fresh,
+            busy: false,
+            error: None,
+        });
+        Ok(())
+    }
+
+    fn save_design_block_properties(&mut self, cx: &mut Context<Self>) {
+        let Some(dlg) = self.design_blocks.properties_dialog.as_mut() else {
+            return;
+        };
+        if dlg.busy {
+            return;
+        }
+        let lib_dir = dlg.lib_dir.clone();
+        let entry = dlg.entry.clone();
+        let req = dlg.to_request();
+        let stamp = dlg.stamp.clone();
+        let renaming = dlg.is_renaming();
+        dlg.busy = true;
+        dlg.error = None;
+        // Drop any cached/in-flight preview before renaming so no handle or stale render lingers.
+        if renaming {
+            self.design_blocks.drop_preview();
+        }
+        cx.notify();
+
+        let req_name = req.new_name.clone();
+        let lib_name = entry.lib_name.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    design_block_write::save_block_properties(&lib_dir, &entry, &req, &stamp)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(outcome) => {
+                        this.design_blocks.properties_dialog = None;
+                        this.design_blocks.panel_error = if outcome.warnings.is_empty() {
+                            None
+                        } else {
+                            Some(outcome.warnings.join("; "))
+                        };
+                        this.design_blocks.selected =
+                            Some((lib_name.clone(), outcome.final_name.clone()));
+                        this.design_blocks.drop_preview();
+                        this.refocus = true;
+                        let mut msg = match outcome.backup_path {
+                            Some(bak) => format!(
+                                "Saved {}:{} (damaged metadata backed up to {})",
+                                lib_name,
+                                outcome.final_name,
+                                bak.display()
+                            ),
+                            None => format!("Saved {}:{}", lib_name, outcome.final_name),
+                        };
+                        if !outcome.warnings.is_empty() {
+                            msg.push_str(&format!(" — warning: {}", outcome.warnings.join("; ")));
+                        }
+                        this.message = Some(msg);
+                        this.spawn_design_block_refresh(cx);
+                    }
+                    Err(err) => {
+                        if let Some(active) = &mut this.design_blocks.properties_dialog {
+                            active.busy = false;
+                            match &err {
+                                WriteError::ExternalConflict(_) => active.external_conflict = true,
+                                WriteError::TargetExists(_) => {
+                                    active.needs_overwrite_confirm = true;
+                                    active.allow_overwrite = false;
+                                    active.overwrite_target_name = Some(req_name);
+                                }
+                                _ => {}
+                            }
+                            active.error = Some(err.message());
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn confirm_design_block_delete(&mut self, cx: &mut Context<Self>) {
+        let Some(dlg) = self.design_blocks.delete_dialog.as_mut() else {
+            return;
+        };
+        if dlg.busy {
+            return;
+        }
+        let lib_dir = dlg.lib_dir.clone();
+        let entry = dlg.entry.clone();
+        dlg.busy = true;
+        dlg.error = None;
+        // Drop any cached/in-flight preview before deleting.
+        self.design_blocks.drop_preview();
+        cx.notify();
+
+        let id = entry.lib_id();
+        let key = (entry.lib_name.clone(), entry.name.clone());
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { design_block_write::delete_block(&lib_dir, &entry) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(()) => {
+                        this.design_blocks.delete_dialog = None;
+                        this.design_blocks.panel_error = None;
+                        if this.design_blocks.selected.as_ref() == Some(&key) {
+                            this.design_blocks.selected = None;
+                        }
+                        this.refocus = true;
+                        this.message = Some(format!("Deleted design block {id}"));
+                        this.spawn_design_block_refresh(cx);
+                    }
+                    Err(err) => {
+                        if let Some(active) = &mut this.design_blocks.delete_dialog {
+                            active.busy = false;
+                            active.error = Some(err.message());
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn handle_symbol_browser_action(
@@ -5994,14 +15138,23 @@ impl KicadBloodPane {
 
     /// Carry out the list on screen. The dialog stays, with the reason, when that is refused.
     fn annotate(&mut self) -> Result<(), String> {
+        // No agent changes a sheet between this reading and the writing below.
+        let _turn = crate::engine::person_turn();
         let (root, names, how) = self.annotation_scope()?;
         let plan = self.annotate_dialog.plan.clone();
         if plan.changes.is_empty() {
             return Err("There is nothing to annotate".into());
         }
-        // The other sheets are changed in their files.
-        if self.parked_schematics.values_mut().any(|s| s.doc.dirty()) {
-            return Err("Save the schematic first: other sheets have unsaved changes".into());
+        // The other sheets of the project are read from their files and changed there, whatever pane they are open in.
+        let files = self.hierarchy.tree.as_ref().map(|t| t.unique_files()).unwrap_or_default();
+        let doc = &mut self.sheets.get_mut(&EditorMode::Schematic).ok_or("Open the schematic first")?.doc;
+        let (own, text) = (doc.path().to_owned(), doc.text()?);
+        let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_owned());
+        let mut others = sheets_now_in(&root, Some((&own, &text)), &files).0;
+        others.extend(plan.elsewhere(&own).into_iter().map(real));
+        others.remove(&real(&own));
+        if let Some(names) = unsaved_names(&others)? {
+            return Err(format!("Save the schematic first. Other sheets with unsaved changes: {names}"));
         }
         let sheet = self.sheets.get_mut(&EditorMode::Schematic).ok_or("Open the schematic first")?;
         let others = sheet.doc.annotate(&root, &names, &how, &plan)?;
@@ -6064,12 +15217,97 @@ impl KicadBloodPane {
         if let Some(older) = &self.older {
             older.update(cx, |o, cx| o.set_theme(theme, cx));
         }
+        if let Some(form) = &self.importing {
+            form.update(cx, |f, cx| f.set_theme(theme, cx));
+        }
         if self.group.main.entity_id() == self.id() {
             self.group.guests().iter().for_each(|g| g.set_theme(theme, cx));
+            for parked in self.group.parked_gerbviews() {
+                parked.update(cx, |v, cx| v.set_theme(theme, cx));
+            }
+            for parked in self.group.parked_em_sims() {
+                parked.update(cx, |v, cx| v.set_theme(theme, cx));
+            }
             let peers = self.other_panes();
             cx.defer(move |cx| peers.iter().for_each(|p| p.update(cx, |p, cx| p.set_theme(theme, cx))));
         }
         cx.notify();
+    }
+    fn apply_theme_all(&mut self, theme: Theme, cx: &mut Context<Self>) {
+        if self.group.main.entity_id() == self.id() {
+            self.set_theme(theme, cx);
+        } else {
+            self.set_theme(theme, cx);
+            let main = self.group.main.clone();
+            cx.defer(move |cx| {
+                let _ = main.update(cx, |m, cx| m.set_theme(theme, cx));
+            });
+        }
+    }
+    fn route_set_theme(&mut self, request: IpcEnvelope, cx: &mut Context<Self>) {
+        let IpcCommand::Raw { params, .. } = &request.command else { return };
+        let mode = params["mode"].as_u64().unwrap_or(0);
+        let color_theme = params["color_theme"].as_str().unwrap_or_default();
+        let applied = match crate::nng::theme::resolve_theme(mode, color_theme, Theme::default().preset) {
+            Ok(applied) => applied,
+            Err(why) => {
+                request.reply_ok(serde_json::json!({ "status": 3, "error": why }));
+                return;
+            }
+        };
+        let theme = Theme::with_canvas(applied.chrome_preset, applied.canvas_preset);
+        self.apply_theme_all(theme, cx);
+        self.events.theme_changed(applied.mode, applied.detail);
+        request.reply_ok(serde_json::json!({
+            "status": 0,
+            "mode": applied.mode,
+            "gtk_dark": applied.gtk_dark,
+            "color_theme": applied.color_theme,
+            "icon_theme": applied.icon_theme,
+        }));
+    }
+    pub(super) fn set_chrome(&mut self, chrome: crate::nng::chrome::Chrome, cx: &mut Context<Self>) {
+        self.chrome = chrome;
+        self.group.chrome.set(chrome);
+        for library in self.open_libraries() {
+            library.update(cx, |l, cx| l.set_chrome(chrome, cx));
+        }
+        if self.group.main.entity_id() == self.id() {
+            self.group.guests().iter().for_each(|g| g.set_chrome(chrome, cx));
+            for parked in self.group.parked_gerbviews() {
+                parked.update(cx, |v, cx| v.set_chrome(chrome, cx));
+            }
+            let peers = self.other_panes();
+            cx.defer(move |cx| peers.iter().for_each(|p| p.update(cx, |p, cx| p.set_chrome(chrome, cx))));
+        }
+        cx.notify();
+    }
+    fn route_set_chrome(&mut self, request: IpcEnvelope, cx: &mut Context<Self>) {
+        let IpcCommand::Raw { params, .. } = &request.command else { return };
+        let patch = crate::nng::chrome::ChromePatch {
+            menubar: params["menubar"].as_bool(),
+            top_toolbar: params["top_toolbar"].as_bool(),
+            side_toolbars: params["side_toolbars"].as_bool(),
+            status_bar: params["status_bar"].as_bool(),
+        };
+        let mut chrome = self.chrome;
+        chrome.apply(patch);
+        if self.group.main.entity_id() == self.id() {
+            self.set_chrome(chrome, cx);
+        } else {
+            self.set_chrome(chrome, cx);
+            let main = self.group.main.clone();
+            cx.defer(move |cx| {
+                let _ = main.update(cx, |m, cx| m.set_chrome(chrome, cx));
+            });
+        }
+        request.reply_ok(serde_json::json!({
+            "status": 0,
+            "menubar": chrome.menubar,
+            "top_toolbar": chrome.top_toolbar,
+            "side_toolbars": chrome.side_toolbars,
+            "status_bar": chrome.status_bar,
+        }));
     }
     fn open_board_setup(&mut self) {
         let mils = self.ui.status_bar.use_mils;
@@ -6115,10 +15353,13 @@ impl KicadBloodPane {
         let loaded = Sheet::load(&board, self.canvas_frame.get())?;
         self.sheets.insert(EditorMode::Pcb, Sheet::new(loaded));
         self.viewer = None;
+        self.viewer_3d_opened = None;
         Ok(())
     }
     fn open_update_pcb_dialog(&mut self) {
         self.update_pcb_dialog.is_open = true;
+        self.update_pcb_dialog.netlist_path = None;
+        self.update_pcb_dialog.options = self.update_pcb_f8_options;
         if let Err(why) = self.bring_board() {
             let dialog = &mut self.update_pcb_dialog;
             (dialog.lines, dialog.warnings, dialog.status) = (vec![], vec![], Some(why));
@@ -6127,12 +15368,24 @@ impl KicadBloodPane {
         self.refresh_update_preview();
     }
 
-    /// What the update would do to the board, from the schematic as it stands in any pane.
+    /// What the update would do to the board, from the schematic as it stands in any pane (or from
+    /// the selected standalone `.net` file when importing a netlist).
     fn plan_board_update(&mut self) -> Result<BoardUpdate, String> {
+        if let Some(net_path) = self.update_pcb_dialog.netlist_path.clone() {
+            let options = self.update_pcb_dialog.options;
+            let board = self.sheets.get_mut(&EditorMode::Pcb).ok_or("Open the board first")?;
+            return board.doc.plan_netlist_import(&net_path, options);
+        }
+        if self.mode() == EditorMode::Schematic {
+            self.same_project()?;
+        }
         let board = self.sheets.get(&EditorMode::Pcb).ok_or("Open the board first")?;
-        // The board's own schematic, open or not.
-        let own = board.doc.path().with_extension("kicad_sch");
-        let root = if own.is_file() { own } else { self.schematic_root_path().ok_or("This board has no schematic beside it")? };
+        // The board's own schematic, open or not. One that is not saved yet is only open.
+        let root = board.doc.path().with_extension("kicad_sch");
+        if !root.is_file() && self.same_project().is_err() {
+            return Err("This board has no schematic beside it".into());
+        }
+        self.take_in_sheets()?;
         let options = self.update_pcb_dialog.options;
         let board = self.sheets.get_mut(&EditorMode::Pcb).ok_or("Open the board too")?;
         board.doc.plan_update(&root, options)
@@ -6149,19 +15402,38 @@ impl KicadBloodPane {
 
     /// Carry out the list on screen. The dialog stays, with the reason, when that is refused.
     fn update_board(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        // No agent changes the board or a sheet between this list and the writing below.
+        let _turn = crate::engine::person_turn();
+        let is_netlist = self.update_pcb_dialog.netlist_path.is_some();
         let plan = self.plan_board_update()?;
         if plan.lines != self.update_pcb_dialog.lines || plan.sheets != self.update_from {
-            return Err("The board or the schematic changed. Look at the new list, then update".into());
+            return Err(if is_netlist {
+                "The board or the netlist changed. Look at the new list, then import".into()
+            } else {
+                "The board or the schematic changed. Look at the new list, then update".into()
+            });
         }
         if plan.lines.is_empty() {
-            return Err("The board matches the schematic".into());
+            return Err(if is_netlist {
+                "The board matches the netlist".into()
+            } else {
+                "The board matches the schematic".into()
+            });
         }
         let board = self.sheets.get_mut(&EditorMode::Pcb).ok_or("Open the board too")?;
         let made = board.doc.update_board(plan)?;
-        board.shared.record(HUMAN_ACTOR_ID, "update from schematic", vec![]);
+        board.shared.record(
+            HUMAN_ACTOR_ID,
+            if is_netlist { "import netlist" } else { "update from schematic" },
+            vec![],
+        );
         board.tools.set_mode(Mode::Select);
         board.tools.selection = made.into_iter().collect();
-        self.message = Some(format!("Board updated: {}", self.update_pcb_dialog.summary()));
+        self.message = Some(format!(
+            "{}: {}",
+            if is_netlist { "Netlist imported" } else { "Board updated" },
+            self.update_pcb_dialog.summary()
+        ));
         self.enter(EditorMode::Pcb, cx);
         self.refresh(EditorMode::Pcb)
     }
@@ -6180,14 +15452,23 @@ impl KicadBloodPane {
             }
             UpdatePcbAction::ToggleRelinkByRef => {
                 options.relink = !options.relink;
+                if self.update_pcb_dialog.netlist_path.is_none() {
+                    self.update_pcb_f8_options = self.update_pcb_dialog.options;
+                }
                 self.refresh_update_preview();
             }
             UpdatePcbAction::ToggleDeleteExtra => {
                 options.delete_extra = !options.delete_extra;
+                if self.update_pcb_dialog.netlist_path.is_none() {
+                    self.update_pcb_f8_options = self.update_pcb_dialog.options;
+                }
                 self.refresh_update_preview();
             }
             UpdatePcbAction::ToggleReplaceFootprints => {
                 options.replace = !options.replace;
+                if self.update_pcb_dialog.netlist_path.is_none() {
+                    self.update_pcb_f8_options = self.update_pcb_dialog.options;
+                }
                 self.refresh_update_preview();
             }
             UpdatePcbAction::RunUpdatePcb => match self.update_board(cx) {
@@ -6233,6 +15514,19 @@ impl KicadBloodPane {
         Ok(out)
     }
 
+    fn cancel_spice_simulation(&mut self) {
+        self.spice_stopped_seq = None;
+        self.spice_cancel.cancel();
+        self.spice_sim.running = false;
+        self.spice_run_seq = self.spice_run_seq.wrapping_add(1);
+    }
+
+    fn stop_spice_simulation(&mut self) {
+        let stopped_seq = self.spice_run_seq;
+        self.cancel_spice_simulation();
+        self.spice_stopped_seq = Some(stopped_seq);
+    }
+
     fn handle_spice_action(
         &mut self,
         action: SpiceSimAction,
@@ -6241,17 +15535,31 @@ impl KicadBloodPane {
     ) {
         match action {
             SpiceSimAction::Close => {
+                self.cancel_spice_simulation();
                 self.spice_sim.is_open = false;
-                self.spice_sim.running = false;
-                self.spice_run_seq = self.spice_run_seq.wrapping_add(1);
                 self.refocus = true;
             }
             SpiceSimAction::SetAnalysis(a) => {
                 self.spice_sim.set_analysis(a);
                 if self.spice_sim.running {
-                    self.spice_sim.running = false;
-                    self.spice_run_seq = self.spice_run_seq.wrapping_add(1);
+                    self.cancel_spice_simulation();
                 }
+            }
+            SpiceSimAction::EditAnalysis => {
+                let res = self.open_sim_analysis();
+                self.say(res);
+            }
+            SpiceSimAction::EditUserSignals => {
+                let res = self.open_sim_user_signals();
+                self.say(res);
+            }
+            SpiceSimAction::StartProbe => {
+                let res = self.start_sim_probe(cx);
+                self.say(res);
+            }
+            SpiceSimAction::StartTune => {
+                let res = self.start_sim_tune(cx);
+                self.say(res);
             }
             SpiceSimAction::ToggleTrace(idx) => {
                 if let Some(res) = self.spice_sim.result.as_mut() {
@@ -6261,84 +15569,322 @@ impl KicadBloodPane {
                 }
             }
             SpiceSimAction::RunSimulation => {
-                let Some(root) = self.schematic_root_path() else {
-                    self.spice_sim.set_load_error(
-                        None,
-                        "Open a schematic first to run SPICE simulation.".into(),
-                    );
-                    cx.notify();
-                    return;
-                };
-                let unsaved = match self.collect_unsaved_schematic_sheets(&root) {
-                    Ok(sheets) => sheets,
-                    Err(err) => {
-                        self.spice_sim.set_load_error(Some(root), err);
-                        cx.notify();
-                        return;
-                    }
-                };
-                let cli = find_blood_cli();
-                let same_root = self.spice_sim.source_schematic.as_deref() == Some(root.as_path());
-                if !same_root {
-                    self.spice_sim.analysis_overridden = false;
-                    self.spice_sim.clear_tuning();
+                self.run_spice_simulation(cx);
+                return;
+            }
+            SpiceSimAction::StopSimulation => {
+                if self.spice_sim.running {
+                    self.stop_spice_simulation();
+                    self.message = Some("SPICE simulation stopped.".into());
                 }
-                let mode_override = self.spice_sim.analysis_overridden.then_some(self.spice_sim.analysis);
-                let fallback_analysis = self.spice_sim.analysis;
-                let tuner_overrides = self.spice_sim.tuner_overrides();
-                let custom_probes = self.spice_sim.custom_probes();
-                self.spice_run_seq = self.spice_run_seq.wrapping_add(1);
-                let seq = self.spice_run_seq;
-                self.spice_sim.source_schematic = Some(root.clone());
-                self.spice_sim.running = true;
-                self.spice_sim.error = None;
-
-                let work = cx.background_executor().spawn(async move {
-                    let raw_deck = schematic_dialogs::export_schematic_spice_deck(
-                        &root,
-                        &unsaved,
-                        cli.as_deref(),
-                    )?;
-                    let (final_analysis, deck) = schematic_dialogs::prepare_schematic_deck(
-                        &raw_deck,
-                        mode_override,
-                        fallback_analysis,
-                    );
-                    let run_deck = schematic_dialogs::apply_tuner_and_probes(
-                        &deck,
-                        final_analysis,
-                        &tuner_overrides,
-                        &custom_probes,
-                    );
-                    let run_res = schematic_dialogs::run_ngspice_in(&run_deck, root.parent());
-                    Ok::<_, String>((root, final_analysis, deck, run_res))
-                });
-                cx.spawn(async move |this, cx| {
-                    let outcome = work.await;
-                    let _ = this.update(cx, |this, cx| {
-                        if this.spice_run_seq != seq {
-                            return;
-                        }
-                        match outcome {
-                            Ok((root, final_analysis, deck, run_res)) => {
-                                this.spice_sim.source_schematic = Some(root);
-                                this.spice_sim.analysis = final_analysis;
-                                this.spice_sim.deck = deck;
-                                this.spice_sim.set_run_result(run_res);
-                            }
-                            Err(err) => {
-                                this.spice_sim.set_load_error(
-                                    this.spice_sim.source_schematic.clone(),
-                                    err,
-                                );
-                            }
-                        }
-                        cx.notify();
-                    });
-                })
-                .detach();
             }
         }
+        cx.notify();
+    }
+
+    fn start_sim_probe(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        if self.mode() != EditorMode::Schematic {
+            return Err("Probe Schematic is available on schematics only.".into());
+        }
+        if self.spice_sim.running {
+            return Err("Stop the running simulation before probing the schematic.".into());
+        }
+        self.open_simulator(cx);
+        self.spice_sim.is_open = false;
+        if let Ok(sheet) = self.sheet() {
+            sheet.tools.cancel();
+            sheet.tools.set_mode(Mode::Select);
+            sheet.tools.selection.clear();
+        }
+        self.begin_wait(origins::Waits::SimProbe);
+        self.message = Some(
+            "Probe Schematic: click a wire, label, junction, or symbol pin (Esc to return to Simulator)"
+                .into(),
+        );
+        Ok(())
+    }
+
+    fn start_sim_tune(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        if self.mode() != EditorMode::Schematic {
+            return Err("Add Tuned Value is available on schematics only.".into());
+        }
+        if self.spice_sim.running {
+            return Err("Stop the running simulation before adding a tuned value.".into());
+        }
+        self.open_simulator(cx);
+        self.spice_sim.is_open = false;
+        if let Ok(sheet) = self.sheet() {
+            sheet.tools.cancel();
+            sheet.tools.set_mode(Mode::Select);
+            sheet.tools.selection.clear();
+        }
+        self.begin_wait(origins::Waits::SimTune);
+        self.message = Some(
+            "Add Tuned Value: click a schematic R, C, or L symbol (Esc to return to Simulator)"
+                .into(),
+        );
+        Ok(())
+    }
+
+    pub(super) fn aim_sim_probe(&mut self, raw: XY, click: bool) -> Result<(), String> {
+        let candidate: Option<(u64, Result<String, String>)> = {
+            let sheet = self.sheet()?;
+            let tol = 8.0 / sheet.view.px_per_mm();
+            let hits = sheet.doc.hits_seen(raw, tol, &sheet.scene)?;
+            let mut found: Option<(u64, Result<String, String>)> = None;
+            // Prefer symbol pins for current probes (`sch_editor_control.cpp:935-987`).
+            for &id in &hits {
+                let kind = sheet.doc.kind(id).map(|k| k.0).unwrap_or_default();
+                if kind == "pin" {
+                    let owner = sheet.doc.owner(id).unwrap_or(id);
+                    if sheet.doc.kind(owner).is_ok_and(|k| k.0 == "symbol") {
+                        let refdes = sheet
+                            .doc
+                            .properties(owner)
+                            .ok()
+                            .and_then(|props| {
+                                props
+                                    .into_iter()
+                                    .find(|(k, _, _)| k == "Reference")
+                                    .map(|(_, v, _)| v)
+                            })
+                            .unwrap_or_default();
+                        found = Some((
+                            owner,
+                            schematic_dialogs::format_spice_current_probe(&refdes),
+                        ));
+                        break;
+                    }
+                }
+            }
+            if found.is_none() {
+                for &id in &hits {
+                    let kind = sheet.doc.kind(id).map(|k| k.0).unwrap_or_default();
+                    if !matches!(
+                        kind.as_str(),
+                        "wire"
+                            | "junction"
+                            | "label"
+                            | "global_label"
+                            | "hierarchical_label"
+                            | "sheet_pin"
+                    ) {
+                        continue;
+                    }
+                    if matches!(
+                        sheet.doc.bus_alias_item(id).ok().flatten(),
+                        Some(crate::engine::BusAliasItem::Bus)
+                    ) {
+                        continue;
+                    }
+                    let net = sheet
+                        .doc
+                        .properties(id)
+                        .ok()
+                        .and_then(|props| {
+                            props
+                                .into_iter()
+                                .find(|(k, _, _)| k == "Net")
+                                .map(|(_, v, _)| v)
+                        })
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| sheet.doc.class_net(id).ok().flatten().filter(|s| !s.is_empty()));
+                    if let Some(net_name) = net {
+                        found = Some((
+                            id,
+                            schematic_dialogs::format_spice_voltage_probe(&net_name),
+                        ));
+                        break;
+                    }
+                }
+            }
+            sheet.bright.clear();
+            if let Some((hl, _)) = &found {
+                sheet.bright.push(*hl);
+            }
+            found
+        };
+        if !click {
+            return Ok(());
+        }
+        let Some((_, sig_res)) = candidate else {
+            self.message = Some(
+                "No wire, label, junction, or symbol pin at cursor (Esc to return to Simulator)"
+                    .into(),
+            );
+            return Ok(());
+        };
+        let sig = sig_res?;
+        let added = self.spice_sim.add_probe_signal(&sig)?;
+        self.message = Some(if added {
+            format!("Added probe {sig} (click another, or Esc to return to Simulator)")
+        } else {
+            format!("Probe {sig} already active (Esc to return to Simulator)")
+        });
+        Ok(())
+    }
+
+    pub(super) fn aim_sim_tune(&mut self, raw: XY, click: bool) -> Result<(), String> {
+        let candidate: Option<(u64, String, String)> = {
+            let sheet = self.sheet()?;
+            let tol = 8.0 / sheet.view.px_per_mm();
+            let hits = sheet.doc.hits_seen(raw, tol, &sheet.scene)?;
+            let mut found: Option<(u64, String, String)> = None;
+            for &id in &hits {
+                let owner = if crate::engine::is_piece(id) {
+                    sheet.doc.owner(id).unwrap_or(id)
+                } else {
+                    id
+                };
+                if sheet.doc.kind(owner).is_ok_and(|k| k.0 == "symbol") {
+                    let props = sheet.doc.properties(owner).unwrap_or_default();
+                    let refdes = props
+                        .iter()
+                        .find(|(k, _, _)| k == "Reference")
+                        .map(|(_, v, _)| v.clone())
+                        .unwrap_or_default();
+                    let value = props
+                        .iter()
+                        .find(|(k, _, _)| k == "Value")
+                        .map(|(_, v, _)| v.clone())
+                        .unwrap_or_default();
+                    found = Some((owner, refdes, value));
+                    break;
+                }
+            }
+            sheet.bright.clear();
+            if let Some((hl, _, _)) = &found {
+                sheet.bright.push(*hl);
+            }
+            found
+        };
+        if !click {
+            return Ok(());
+        }
+        let Some((_, refdes, value)) = candidate else {
+            self.message = Some(
+                "No schematic symbol at cursor (Esc to return to Simulator)".into(),
+            );
+            return Ok(());
+        };
+        let added = self.spice_sim.add_tuner_for_symbol(&refdes, &value)?;
+        self.message = Some(if added {
+            format!("Added tuner for {refdes} ({value}) (click another, or Esc to return to Simulator)")
+        } else {
+            format!("{refdes} is already in the tuner (Esc to return to Simulator)")
+        });
+        Ok(())
+    }
+
+    fn run_spice_simulation(&mut self, cx: &mut Context<Self>) {
+        self.cancel_spice_simulation();
+        let Some(root) = self.schematic_root_path() else {
+            self.spice_sim.set_load_error(
+                None,
+                "Open a schematic first to run SPICE simulation.".into(),
+            );
+            cx.notify();
+            return;
+        };
+        if self.spice_sim.switch_root(Some(root.clone())) {
+            self.op_result_meta = None;
+        }
+        let unsaved = match self.take_in_sheets().and_then(|()| self.collect_unsaved_schematic_sheets(&root)) {
+            Ok(sheets) => sheets,
+            Err(err) => {
+                self.spice_sim.set_load_error(Some(root), err);
+                cx.notify();
+                return;
+            }
+        };
+        let cli = find_blood_cli();
+        let mode_override = self.spice_sim.analysis_overridden.then_some(self.spice_sim.analysis);
+        let fallback_analysis = self.spice_sim.analysis;
+        let tuner_overrides = self.spice_sim.tuner_overrides();
+        let custom_probes = self.spice_sim.custom_probes();
+        let user_defined_signals = self.spice_sim.user_defined_signals.clone();
+        let workbook_directive = self.spice_sim.workbook_directive.clone();
+        let workbook_extra_directives = self.spice_sim.workbook_extra_directives.clone();
+        let seq = self.spice_run_seq;
+        let cancel = SpiceCancel::new();
+        let cancel_bg = cancel.clone();
+        self.spice_cancel.set(cancel);
+        let run_rev = self.sheets.get(&EditorMode::Schematic).map(|s| s.doc.revision());
+        self.spice_sim.source_schematic = Some(root.clone());
+        self.op_result_meta = None;
+        self.spice_sim.running = true;
+        self.spice_sim.error = None;
+
+        let work = cx.background_executor().spawn(async move {
+            let raw_deck = schematic_dialogs::export_schematic_spice_deck(
+                &root,
+                &unsaved,
+                cli.as_deref(),
+            )?;
+            let (final_analysis, deck) = schematic_dialogs::prepare_run_deck(
+                &raw_deck,
+                mode_override,
+                fallback_analysis,
+                workbook_directive.as_deref(),
+                &workbook_extra_directives,
+            );
+            let run_deck = schematic_dialogs::apply_tuner_and_probes_with_user_signals(
+                &deck,
+                final_analysis,
+                &tuner_overrides,
+                &custom_probes,
+                &user_defined_signals,
+            );
+            let compat = schematic_dialogs::NgspiceCompatMode::from_project_path(
+                &root.with_extension("kicad_pro"),
+            );
+            let run_outcome = schematic_dialogs::run_ngspice_cancellable_with_compat(
+                &run_deck,
+                root.parent(),
+                compat,
+                Some(&cancel_bg),
+            );
+            Ok::<_, String>((root, final_analysis, raw_deck, deck, run_outcome))
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = work.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.spice_run_seq != seq {
+                    if this.spice_stopped_seq == Some(seq) {
+                        this.spice_stopped_seq = None;
+                        if let Ok((root, _, _, _, run_outcome)) = outcome
+                            && this.spice_sim.source_schematic.as_ref() == Some(&root)
+                        {
+                            this.spice_sim.last_log = run_outcome.combined_log;
+                            cx.notify();
+                        }
+                    }
+                    return;
+                }
+                this.spice_cancel.clear();
+                match outcome {
+                    Ok((root, final_analysis, raw_deck, deck, run_outcome)) => {
+                        this.op_result_meta = (final_analysis
+                            == schematic_dialogs::SpiceAnalysis::OperatingPoint
+                            && run_outcome.result.is_ok())
+                        .then(|| (root.clone(), run_rev));
+                        this.spice_sim.source_schematic = Some(root);
+                        this.spice_sim.analysis = final_analysis;
+                        this.spice_sim.raw_deck = raw_deck;
+                        this.spice_sim.deck = deck;
+                        this.spice_sim.set_run_outcome(run_outcome);
+                    }
+                    Err(err) => {
+                        this.spice_sim.set_load_error(
+                            this.spice_sim.source_schematic.clone(),
+                            err,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 }
@@ -6429,18 +15975,40 @@ mod tests {
         }
     }
     #[test]
+    fn arc_keys_are_those_of_kicad() {
+        for kind in [Kind::Schematic, Kind::Pcb] {
+            assert_eq!(keymap::command(kind, "/", false, false, false), Some(Command::Posture));
+            assert_eq!(keymap::command(kind, "/", false, false, true), Some(Command::DrawArcs(None)));
+        }
+    }
+    #[test]
     fn every_palette_command_is_wired() {
         for command in ui::default_commands() {
             let entry = palette(&command.id);
             assert!(entry.is_some(), "{} does nothing", command.id);
             // A page's key must open that page.
-            if let Some(key) = command.shortcut.strip_prefix("Alt+").filter(|_| !command.id.starts_with("via.") && !command.id.starts_with("edit.")) {
+            if let Some(key) = command.shortcut.strip_prefix("Alt+").filter(|_| {
+                !command.id.starts_with("via.")
+                    && !command.id.starts_with("edit.")
+                    // Only while the tool that draws tracks is in hand.
+                    && !command.id.starts_with("route.corners")
+                    && command.id != "tool.arc_next"
+                    && command.id != "view.toggle_net_highlight"
+            }) {
                 let (Some(Entry::Act(UiAction::SwitchMode(mode))) | Some(Entry::Run(Command::Page(mode)))) = entry else {
                     panic!("{} is not a page", command.id)
                 };
                 assert_eq!(keymap::command(Kind::Pcb, key, false, false, true), Some(Command::Page(mode)));
             }
         }
+        for command in ui::default_commands().iter().filter(|c| c.id.starts_with("route.corners")) {
+            let parts: Vec<&str> = command.shortcut.split('+').collect();
+            let (key, held) = parts.split_last().unwrap();
+            let found = corner_modes::while_routing(&key.to_lowercase(), held.contains(&"Ctrl"), held.contains(&"Shift"), held.contains(&"Alt"));
+            assert!(matches!((palette(&command.id), found), (Some(Entry::Run(a)), Some(b)) if a == b), "{}", command.id);
+        }
+        assert_eq!(keymap::command(Kind::Pcb, "`", false, false, true), Some(Command::ToggleNetHighlight));
+        assert_eq!(keymap::command(Kind::Pcb, "~", false, false, false), Some(Command::ClearHighlight));
     }
 
     #[test]
@@ -6570,6 +16138,20 @@ mod tests {
     }
 
     #[test]
+    fn hyperlynx_and_gencad_files_are_not_told_the_folder_of_their_board() {
+        let path = std::env::temp_dir().join("some one").join("b.kicad_pcb");
+        let told = |format| {
+            let mut cmd = std::process::Command::new("cli");
+            name_board(&mut cmd, format, &path);
+            (cmd.get_args().map(PathBuf::from).collect::<Vec<_>>(), cmd.get_current_dir().map(Path::to_path_buf))
+        };
+        for format in [ui::ExportFormat::Hyperlynx, ui::ExportFormat::GenCad] {
+            assert_eq!(told(format), (vec!["b.kicad_pcb".into()], path.parent().map(Path::to_path_buf)));
+        }
+        assert_eq!(told(ui::ExportFormat::Step3d), (vec![path.clone()], None));
+    }
+
+    #[test]
     fn find_blood_cli_discovers_windows_exe_and_runtime_dirs() {
         let dir = std::env::temp_dir().join(format!(
             "kicad-blood-cli-find-{}",
@@ -6626,6 +16208,34 @@ mod tests {
         );
         assert_eq!(export_cli_extra_args("pcb", "step", layers), vec!["--subst-models"]);
         assert_eq!(export_cli_extra_args("pcb", "brep", layers), vec!["--subst-models"]);
+        assert_eq!(export_cli_extra_args("pcb", "odb", layers), vec!["--compression", "zip"]);
+        assert_eq!(
+            export_output_target(ui::ExportFormat::Odb, "pcb", "demo", Path::new("/out")),
+            ("odb", PathBuf::from("/out/demo-odb.zip"), false)
+        );
+        assert_eq!(export_format("odb"), Some(ui::ExportFormat::Odb));
+        assert_eq!(export_format("odb++"), Some(ui::ExportFormat::Odb));
+        assert!(export_stderr_warnings("  \n\t\n").is_empty());
+        let warnings = export_stderr_warnings(
+            "warning: 10 3D models skipped; component heights may be missing\n\
+             warning: 10 3D models skipped; component heights may be missing\n\
+             Warning: fallback font used\n",
+        );
+        assert_eq!(
+            warnings,
+            vec![
+                "10 3D models skipped; component heights may be missing",
+                "fallback font used",
+            ]
+        );
+        assert_eq!(
+            format_export_status(Path::new("/out/demo-odb.zip"), &[]),
+            "Wrote /out/demo-odb.zip"
+        );
+        assert_eq!(
+            format_export_status(Path::new("/out/demo-odb.zip"), &warnings[..1]),
+            "Wrote /out/demo-odb.zip (warning: 10 3D models skipped; component heights may be missing)"
+        );
         for verb in ["drill", "bom", "pos", "ipc2581", "ipcd356", "gencad", "vrml", "glb"] {
             assert!(
                 export_cli_extra_args("pcb", verb, layers).is_empty(),
@@ -6716,39 +16326,50 @@ mod tests {
         std::fs::write(&leaf_sch, "(kicad_sch (version 20250114))\n").unwrap();
         std::fs::write(&other_sch, "(kicad_sch (version 20250114))\n").unwrap();
 
-        // With hierarchy.tree not yet loaded (empty cached_files), target set still walks root -> sub -> leaf.
-        let targets = schematic_export_target_set(&root_sch, &[]);
+        // What is on disk counts, not what the tree on screen was made from.
+        let targets = sheets_now_in(&root_sch, None, &[]).0;
         assert_eq!(targets.len(), 3);
-        assert!(has_dirty_schematic_in_target(&targets, &[sub_sch.clone()]));
-        assert!(has_dirty_schematic_in_target(&targets, &[leaf_sch.clone()]));
-        assert!(!has_dirty_schematic_in_target(&targets, &[other_sch.clone()]));
+        assert_eq!(sheets_now_in(&root_sch, None, &[root_sch.clone()]).0, targets);
+        assert_eq!(sheets_now_in(&root_sch, None, &[other_sch.clone()]).0, targets);
+        // Only a real sheet is one more, be its file there or not. So is another top sheet.
+        let several = |text: &str| sheets_now_in(&root_sch, Some((&root_sch, text)), &[]).1;
+        assert!(!several(r#"(kicad_sch (text "Sheetfile" (at 0 0 0)) (symbol (property "Sheetfile" "Other.kicad_sch")) (sheet_instances (path "/")))"#));
+        assert!(several(r#"(kicad_sch (sheet (property "Sheetfile" "gone.kicad_sch")))"#));
+        let project = root_sch.with_extension("kicad_pro");
+        std::fs::write(&project, r#"{"meta": {"version": 3}, "schematic": {"top_level_sheets": [{"filename": "root.kicad_sch", "uuid": "a"}, {"filename": "gone.kicad_sch", "uuid": "b"}]}}"#).unwrap();
+        assert!(several("(kicad_sch)"));
+        std::fs::remove_file(&project).unwrap();
+        // A root that is gone or broken is told by its path.
+        assert!(schematic_text(&root_sch).is_ok());
+        let gone = sch_dir.path().join("gone.kicad_sch");
+        assert!(schematic_text(&gone).unwrap_err().contains("gone.kicad_sch"));
+        for wrong in ["(kicad_sch", "()", "(kicad_pcb)"] {
+            std::fs::write(&gone, wrong).unwrap();
+            assert!(schematic_text(&gone).unwrap_err().contains("gone.kicad_sch"), "{wrong}");
+        }
+        // The open sheet counts as it is on screen, here without the one inside, or with another.
+        assert_eq!(sheets_now_in(&root_sch, Some((&sub_sch, "(kicad_sch)")), &[]).0.len(), 2);
+        let with_other = std::fs::read_to_string(&sub_sch).unwrap().replace("leaf.", "other.");
+        let live = sheets_now_in(&root_sch, Some((&sub_sch, &with_other)), &[]).0;
+        assert_eq!(those_in(&live, vec![other_sch.clone(), leaf_sch.clone()]), [other_sch.clone()]);
+        // With one that cannot be read, those known before are the best guess.
+        assert_eq!(sheets_now_in(&root_sch, Some((&sub_sch, "(kicad")), &[leaf_sch.clone()]).0.len(), 3);
+        assert_eq!(those_in(&targets, vec![other_sch.clone(), sub_sch.clone(), leaf_sch.clone()]), [sub_sch, leaf_sch]);
+        assert!(those_in(&targets, vec![other_sch]).is_empty());
 
         let tmp = tempfile::Builder::new().prefix("kb-export-check-").tempdir().unwrap();
-        let began = std::time::SystemTime::now() - std::time::Duration::from_secs(1);
-        // Preexisting Gerber and unchanged recent drill file must NOT satisfy a zero-output drill run
         std::fs::write(tmp.path().join("amp-F_Cu.gbr"), "%FSLAX46Y46*%\n").unwrap();
-        std::fs::write(tmp.path().join("amp.drl"), "M48\nM30\n").unwrap();
-        let before_drill = export_snapshot(tmp.path(), true, ui::ExportFormat::ExcellonDrill);
-        assert!(
-            !fresh_export_written(tmp.path(), true, ui::ExportFormat::ExcellonDrill, &before_drill, began),
-            "unchanged preexisting drill and unrelated Gerber must not count as a fresh drill export"
-        );
+        let drill = || export_written(tmp.path(), true, ui::ExportFormat::ExcellonDrill);
+        assert!(!drill(), "a Gerber must not count as a drill export");
         std::fs::write(tmp.path().join("amp-NPTH.drl"), "M48\nT1C0.8\nM30\n").unwrap();
-        assert!(fresh_export_written(
-            tmp.path(),
-            true,
-            ui::ExportFormat::ExcellonDrill,
-            &before_drill,
-            began
-        ));
+        assert!(drill());
     }
 
     #[cfg(unix)]
     #[test]
     fn blood_pcb_render_fallback_validates_png_and_rejects_empty_runs() {
-        use std::os::unix::fs::PermissionsExt;
-
         let tmp = tempfile::Builder::new().prefix("kb-render-fb-").tempdir().unwrap();
+        let job = crate::nng::events::Teller::new(Default::default()).job(None, "Export", true);
         let board = tmp.path().join("board.kicad_pcb");
         std::fs::write(&board, "(kicad_pcb)\n").unwrap();
         let out_png = tmp.path().join("board.png");
@@ -6761,26 +16382,25 @@ mod tests {
         let sentinel_bytes = std::fs::read(&sentinel_path).unwrap();
         std::fs::write(&out_png, &sentinel_bytes).unwrap();
 
-        let make_cli = |name: &str, body: &str| {
-            let p = tmp.path().join(name);
-            std::fs::write(&p, body).unwrap();
-            let mut perms = std::fs::metadata(&p).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&p, perms).unwrap();
-            p
+        // Run stand-in CLI scripts via `/bin/sh -c` so concurrent test forks
+        // cannot hit ETXTBSY on a freshly written executable file.
+        let run_standin = |body: &str| {
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.args(["-c", body, "fake-cli"]);
+            run_blood_pcb_render_cmd(&mut cmd, Path::new("fake-cli"), &board, &out_png, 32, 24, &job)
         };
 
         // 1. Zero-exit CLI that writes nothing must fail and leave out_png intact
-        let noop_cli = make_cli("noop-cli.sh", "#!/bin/sh\nexit 0\n");
-        assert!(run_blood_pcb_render(&noop_cli, &board, &out_png, 32, 24).is_err());
+        let err = run_standin("exit 0").unwrap_err();
+        assert!(err.contains("no output PNG was written"), "unexpected error: {err}");
         assert_eq!(std::fs::read(&out_png).unwrap(), sentinel_bytes);
 
         // 2. Truncated PNG (signature + FAKE) must fail and leave out_png intact
-        let trunc_cli = make_cli(
-            "trunc-cli.sh",
-            "#!/bin/sh\nout=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  case \"$1\" in -o) out=\"$2\"; shift 2 ;; *) shift ;; esac\ndone\nprintf '\\211PNG\\r\\n\\032\\nFAKE' > \"$out\"\n",
-        );
-        assert!(run_blood_pcb_render(&trunc_cli, &board, &out_png, 32, 24).is_err());
+        let err = run_standin(
+            "out=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  case \"$1\" in -o) out=\"$2\"; shift 2 ;; *) shift ;; esac\ndone\nprintf '\\211PNG\\r\\n\\032\\nFAKE' > \"$out\"\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("render produced invalid PNG"), "unexpected error: {err}");
         assert_eq!(std::fs::read(&out_png).unwrap(), sentinel_bytes);
 
         // 3. Valid PNG with wrong dimensions (1x1 instead of 32x24) must fail and leave out_png intact
@@ -6788,14 +16408,12 @@ mod tests {
         image::RgbaImage::from_pixel(1, 1, image::Rgba([1, 2, 3, 255]))
             .save(&wrong_size)
             .unwrap();
-        let wrong_cli = make_cli(
-            "wrong-size-cli.sh",
-            &format!(
-                "#!/bin/sh\nout=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  case \"$1\" in -o) out=\"$2\"; shift 2 ;; *) shift ;; esac\ndone\ncp '{}' \"$out\"\n",
-                wrong_size.display()
-            ),
-        );
-        assert!(run_blood_pcb_render(&wrong_cli, &board, &out_png, 32, 24).is_err());
+        let err = run_standin(&format!(
+            "out=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  case \"$1\" in -o) out=\"$2\"; shift 2 ;; *) shift ;; esac\ndone\ncp '{}' \"$out\"\n",
+            wrong_size.display()
+        ))
+        .unwrap_err();
+        assert!(err.contains("1x1 PNG, expected 32x24"), "unexpected error: {err}");
         assert_eq!(std::fs::read(&out_png).unwrap(), sentinel_bytes);
 
         // 4. Positive control: CLI verifies `pcb render`, `--width 32`, `--height 24`, and writes a real 32x24 PNG
@@ -6804,15 +16422,36 @@ mod tests {
             .save(&good_src)
             .unwrap();
         let good_bytes = std::fs::read(&good_src).unwrap();
-        let good_cli = make_cli(
-            "good-cli.sh",
-            &format!(
-                "#!/bin/sh\nif [ \"$1\" != \"pcb\" ] || [ \"$2\" != \"render\" ]; then exit 2; fi\nout=\"\"; w=\"\"; h=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  case \"$1\" in\n    -o) out=\"$2\"; shift 2 ;;\n    --width) w=\"$2\"; shift 2 ;;\n    --height) h=\"$2\"; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nif [ \"$w\" != \"32\" ] || [ \"$h\" != \"24\" ]; then exit 3; fi\ncp '{}' \"$out\"\n",
-                good_src.display()
-            ),
-        );
-        run_blood_pcb_render(&good_cli, &board, &out_png, 32, 24).unwrap();
+        let warnings = run_standin(&format!(
+            "if [ \"$1\" != \"pcb\" ] || [ \"$2\" != \"render\" ]; then exit 2; fi\nout=\"\"; w=\"\"; h=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  case \"$1\" in\n    -o) out=\"$2\"; shift 2 ;;\n    --width) w=\"$2\"; shift 2 ;;\n    --height) h=\"$2\"; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nif [ \"$w\" != \"32\" ] || [ \"$h\" != \"24\" ]; then exit 3; fi\necho 'warning: skipped missing 3D model' >&2\necho 'warning: skipped missing 3D model' >&2\ncp '{}' \"$out\"\n",
+            good_src.display()
+        ))
+        .unwrap();
+        assert_eq!(warnings, vec!["skipped missing 3D model"]);
         assert_eq!(std::fs::read(&out_png).unwrap(), good_bytes);
+    }
+
+    #[test]
+    fn pick_refuse_preserves_prior_engine_error_over_no_room() {
+        let mut err: Option<String> = None;
+        let fits: Result<bool, String> = Err("zone read failed".into());
+        let ok = fits.unwrap_or_else(|e| {
+            keep_first_error(&mut err, || e);
+            false
+        });
+        assert!(!ok);
+        keep_first_error(&mut err, || "There is no room for this stack here".into());
+        assert_eq!(err.as_deref(), Some("zone read failed"));
+
+        let mut no_room: Option<String> = None;
+        let fits: Result<bool, String> = Ok(false);
+        let ok = fits.unwrap_or_else(|e| {
+            keep_first_error(&mut no_room, || e);
+            false
+        });
+        assert!(!ok);
+        keep_first_error(&mut no_room, || "There is no room for this stack here".into());
+        assert_eq!(no_room.as_deref(), Some("There is no room for this stack here"));
     }
 }
 
@@ -6823,6 +16462,7 @@ fn find_blood_cli() -> Option<PathBuf> {
         &|k| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from),
         exe.as_deref(),
     )
+    .or_else(|| kicad_blood_sys::program("blood-kicad-cli"))
 }
 
 fn find_blood_cli_for(
@@ -6852,4 +16492,1994 @@ fn find_blood_cli_for(
 fn heading(fields: &[(String, String, bool)]) -> String {
     let kind = fields.iter().find(|f| f.0 == "Kind").map_or("item".into(), |f| f.1.replace('_', " "));
     kind[..1].to_uppercase() + &kind[1..]
+}
+
+/// Returns a `canvas in use: ...` reason when any open pane had canvas input within `min_idle_ms`.
+fn canvas_in_use(last_inputs: &[Option<Instant>], now: Instant, min_idle_ms: u64) -> Option<String> {
+    if min_idle_ms == 0 {
+        return None;
+    }
+    let min_idle = Duration::from_millis(min_idle_ms);
+    for input in last_inputs.iter().flatten() {
+        let elapsed = now.saturating_duration_since(*input);
+        if elapsed < min_idle {
+            return Some(format!(
+                "canvas in use: input {}ms ago (need {}ms idle)",
+                elapsed.as_millis(),
+                min_idle_ms
+            ));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod run_checks_idle_tests {
+    use super::{Duration, Instant, canvas_in_use};
+
+    #[test]
+    fn canvas_in_use_checks_every_pane_and_respects_zero() {
+        let now = Instant::now();
+        let recent = now - Duration::from_millis(200);
+        let old = now - Duration::from_millis(2000);
+        // Zero disables the check even with fresh input.
+        assert_eq!(canvas_in_use(&[Some(recent)], now, 0), None);
+        // Any recent pane (e.g. a split schematic panned 200 ms ago) blocks a 1000 ms idle requirement.
+        assert!(canvas_in_use(&[Some(old), Some(recent)], now, 1000).is_some());
+        // Once all panes exceed the idle window (or have no input), the check passes.
+        assert_eq!(canvas_in_use(&[None, Some(old)], now, 1000), None);
+    }
+
+    #[test]
+    fn host_marker_sheet_matching_hit_testing_and_sexpr_bounds() {
+        use super::{
+            EditorMode, HostMarkerEntry, hit_drc_marker, hit_host_marker, host_sheet_matches,
+            sexpr_item_bounds,
+        };
+        use crate::editors::sexpr;
+        use std::collections::BTreeMap;
+
+        let root = "11111111-2222-3333-4444-555555555555";
+        let child = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        assert!(host_sheet_matches("", &format!("/{root}/{child}"), root));
+        assert!(host_sheet_matches("/", &format!("/{root}"), root));
+        assert!(!host_sheet_matches("/", &format!("/{root}/{child}"), root));
+        assert!(host_sheet_matches(&format!("/{root}/{child}/"), &format!("/{root}/{child}"), root));
+        assert!(!host_sheet_matches(&format!("/{root}/{child}"), &format!("/{root}"), root));
+
+        let mut sets: BTreeMap<String, Vec<HostMarkerEntry>> = BTreeMap::new();
+        sets.insert(
+            "review".into(),
+            vec![
+                HostMarkerEntry {
+                    set: "review".into(),
+                    id: "m-root".into(),
+                    title: "Root issue".into(),
+                    detail: String::new(),
+                    severity: 2,
+                    at_nm: [10_000_000, 20_000_000],
+                    at_mm: [10.0, 20.0],
+                    items: vec![],
+                    sheet_path: format!("/{root}"),
+                    layer: String::new(),
+                },
+                HostMarkerEntry {
+                    set: "review".into(),
+                    id: "m-child".into(),
+                    title: "Child issue".into(),
+                    detail: String::new(),
+                    severity: 1,
+                    at_nm: [10_100_000, 20_000_000],
+                    at_mm: [10.1, 20.0],
+                    items: vec![],
+                    sheet_path: format!("/{root}/{child}"),
+                    layer: String::new(),
+                },
+            ],
+        );
+        // On root sheet, only m-root is hit even though m-child is closer to [10.1, 20.0].
+        let hit = hit_host_marker(&sets, EditorMode::Schematic, &format!("/{root}"), root, [10.1, 20.0], 1.0).unwrap();
+        assert_eq!(hit.id, "m-root");
+        // On child sheet, only m-child is hit.
+        let hit = hit_host_marker(&sets, EditorMode::Schematic, &format!("/{root}/{child}"), root, [10.0, 20.0], 1.0).unwrap();
+        assert_eq!(hit.id, "m-child");
+        // Outside radius returns None.
+        assert!(hit_host_marker(&sets, EditorMode::Pcb, "", "", [50.0, 50.0], 1.0).is_none());
+
+        // Excluded DRC markers are not hit.
+        let drc = vec![
+            serde_json::json!({"type": "clearance", "severity": "exclusion", "excluded": true, "x_nm": 10_000_000, "y_nm": 20_000_000}),
+            serde_json::json!({"type": "clearance", "severity": "error", "excluded": false, "x_nm": 10_200_000, "y_nm": 20_000_000}),
+        ];
+        let dh = hit_drc_marker(&drc, EditorMode::Pcb, "", "", [10.0, 20.0], 1.0).unwrap();
+        assert_eq!(dh["severity"], "error");
+
+        // Schematic S-expr bounds resolution for symbol, wire, and sheet pin.
+        let sch = sexpr::parse(
+            r#"(kicad_sch
+                (symbol (lib_id "Device:R") (at 25.4 50.8 0) (uuid "11111111-1111-1111-1111-111111111111"))
+                (wire (pts (xy 10 20) (xy 30 40)) (uuid "22222222-2222-2222-2222-222222222222"))
+                (sheet (at 100 200) (size 20 10) (uuid "33333333-3333-3333-3333-333333333333")
+                    (pin "VCC" input (at 100 205 180) (uuid "44444444-4444-4444-4444-444444444444")))
+                (circle (center 12 8) (radius 2) (uuid "55555555-5555-5555-5555-555555555555"))
+                (custom_item (uuid "66666666-6666-6666-6666-666666666666"))
+            )"#,
+        )
+        .unwrap();
+        assert_eq!(sexpr_item_bounds(&sch, "11111111-1111-1111-1111-111111111111"), Some([25.4, 50.8, 25.4, 50.8]));
+        assert_eq!(sexpr_item_bounds(&sch, "22222222-2222-2222-2222-222222222222"), Some([10.0, 20.0, 30.0, 40.0]));
+        assert_eq!(sexpr_item_bounds(&sch, "33333333-3333-3333-3333-333333333333"), Some([100.0, 200.0, 120.0, 210.0]));
+        assert_eq!(sexpr_item_bounds(&sch, "44444444-4444-4444-4444-444444444444"), Some([100.0, 205.0, 100.0, 205.0]));
+        assert_eq!(sexpr_item_bounds(&sch, "55555555-5555-5555-5555-555555555555"), Some([10.0, 6.0, 14.0, 10.0]));
+        // Sheet inference decouples UUID membership from geometry extraction.
+        assert_eq!(sexpr_item_bounds(&sch, "66666666-6666-6666-6666-666666666666"), None);
+        assert!(super::sexpr_has_item_uuid(&sch, "66666666-6666-6666-6666-666666666666"));
+
+        // Shared Common.kicad_sch under A (/uuidA) and B (/uuidB): tab instance distinguishes owning tree.
+        let tmp = tempfile::tempdir().unwrap();
+        let common = tmp.path().join("Common.kicad_sch");
+        std::fs::write(&common, "(kicad_sch (version 20231120) (uuid \"cccc0000-0000-0000-0000-000000000000\"))\n").unwrap();
+        let a_path = tmp.path().join("A.kicad_sch");
+        let b_path = tmp.path().join("B.kicad_sch");
+        let write_root = |path: &std::path::Path, root_id: &str, sheet_id: &str| {
+            std::fs::write(
+                path,
+                format!(
+                    "(kicad_sch (version 20231120) (uuid \"{root_id}\")\n\
+                     (sheet (at 0 0) (size 10 10) (uuid \"{sheet_id}\")\n\
+                       (property \"Sheetname\" \"Common\")\n\
+                       (property \"Sheetfile\" \"Common.kicad_sch\")))\n"
+                ),
+            )
+            .unwrap();
+        };
+        write_root(&a_path, "aaaa0000-0000-0000-0000-000000000000", "11110000-0000-0000-0000-000000000001");
+        write_root(&b_path, "bbbb0000-0000-0000-0000-000000000000", "22220000-0000-0000-0000-000000000002");
+        let tree_a = crate::editors::schematic_hierarchy::HierarchyTree::from_root(&a_path).unwrap();
+        let tree_b = crate::editors::schematic_hierarchy::HierarchyTree::from_root(&b_path).unwrap();
+        let inst_a = tree_a.nodes.iter().find(|n| n.depth == 1).unwrap().instance_path.clone();
+        let inst_b = tree_b.nodes.iter().find(|n| n.depth == 1).unwrap().instance_path.clone();
+        assert_ne!(inst_a, inst_b);
+        assert!(!super::schematic_tab_in_tree(&tree_a, &common, Some(&inst_b)));
+        assert!(super::schematic_tab_in_tree(&tree_b, &common, Some(&inst_b)));
+        assert!(super::schematic_tab_in_tree(&tree_a, &common, Some(&inst_a)));
+
+        // Schematic at_nm rounds to 100 nm IU; PCB stays exact.
+        assert_eq!(
+            super::normalize_host_marker_nm(EditorMode::Schematic, 149, -151).0,
+            [100, -200]
+        );
+        assert_eq!(
+            super::normalize_host_marker_nm(EditorMode::Pcb, 149, -151).0,
+            [149, -151]
+        );
+
+        // Shared child instances A then B: infer_schematic_sheet_path always picks A in hierarchy order.
+        let copies = vec![
+            (format!("/{root}/inst-a"), &sch),
+            (format!("/{root}/inst-b"), &sch),
+        ];
+        assert_eq!(
+            super::infer_schematic_sheet_path(&["11111111-1111-1111-1111-111111111111".into()], &copies),
+            Some(format!("/{root}/inst-a"))
+        );
+
+        // Overlap tie order: set Z inserted before A at identical coordinates; A's first id wins.
+        let mut tie_sets: BTreeMap<String, Vec<HostMarkerEntry>> = BTreeMap::new();
+        let mk = |set: &str, id: &str| HostMarkerEntry {
+            set: set.into(),
+            id: id.into(),
+            title: id.into(),
+            detail: String::new(),
+            severity: 2,
+            at_nm: [5_000_000, 5_000_000],
+            at_mm: [5.0, 5.0],
+            items: vec![],
+            sheet_path: String::new(),
+            layer: String::new(),
+        };
+        tie_sets.insert("Z".into(), vec![mk("Z", "z1")]);
+        tie_sets.insert("A".into(), vec![mk("A", "a1"), mk("A", "a2")]);
+        let winner = hit_host_marker(&tie_sets, EditorMode::Schematic, "", root, [5.0, 5.0], 1.0).unwrap();
+        assert_eq!((winner.set.as_str(), winner.id.as_str()), ("A", "a1"));
+
+        // Frame-lifetime pruning drops closed boards while keeping open ones.
+        let mut store = std::collections::HashMap::new();
+        let k_a = super::HostMarkerKey::Pcb(std::path::PathBuf::from("/p/a.kicad_pcb"));
+        let k_b = super::HostMarkerKey::Pcb(std::path::PathBuf::from("/p/b.kicad_pcb"));
+        store.insert(k_a.clone(), tie_sets.clone());
+        store.insert(k_b.clone(), tie_sets);
+        let live: std::collections::HashSet<_> = [k_b.clone()].into_iter().collect();
+        super::prune_host_markers(&mut store, &live);
+        assert!(!store.contains_key(&k_a));
+        assert!(store.contains_key(&k_b));
+
+        // Shared-screen ERC ClickMarker on unmodified `stamp_marker_ids` output over a real
+        // HierarchyTree where Common.kicad_sch is instantiated twice (ChildA and ChildB).
+        let shared_root = tmp.path().join("SharedRoot.kicad_sch");
+        std::fs::write(
+            &shared_root,
+            "(kicad_sch (version 20231120) (uuid \"rrrr0000-0000-0000-0000-000000000000\")\n\
+             (sheet (at 0 0) (size 10 10) (uuid \"aaaa1111-0000-0000-0000-000000000001\")\n\
+               (property \"Sheetname\" \"ChildA\") (property \"Sheetfile\" \"Common.kicad_sch\"))\n\
+             (sheet (at 20 0) (size 10 10) (uuid \"bbbb2222-0000-0000-0000-000000000002\")\n\
+               (property \"Sheetname\" \"ChildB\") (property \"Sheetfile\" \"Common.kicad_sch\")))\n",
+        )
+        .unwrap();
+        let shared_tree = crate::editors::schematic_hierarchy::HierarchyTree::from_root(&shared_root).unwrap();
+        let node_a = shared_tree.nodes.iter().find(|n| n.name == "ChildA").unwrap();
+        let node_b = shared_tree.nodes.iter().find(|n| n.name == "ChildB").unwrap();
+        let kicad_a = shared_tree.kicad_instance_path(node_a);
+        let kicad_b = shared_tree.kicad_instance_path(node_b);
+
+        let mut stamped = vec![
+            serde_json::json!({"type": "pin_not_connected", "severity": "error", "group": "violation", "x_nm": 1_000_000, "y_nm": 2_000_000, "sheet_path": kicad_a, "message": "Pin unconnected"}),
+            serde_json::json!({"type": "pin_not_connected", "severity": "error", "group": "violation", "x_nm": 1_000_000, "y_nm": 2_000_000, "sheet_path": kicad_b, "message": "Pin unconnected"}),
+        ];
+        super::stamp_marker_ids(&mut stamped);
+        let id_a = stamped[0]["id"].as_str().unwrap().to_owned();
+        let id_b = stamped[1]["id"].as_str().unwrap().to_owned();
+        assert_eq!(id_a.len(), 36);
+        assert_ne!(id_a, id_b);
+
+        // Viewing ChildB and clicking ChildA's marker stays on ChildB (same shared screen file)
+        // and emits ChildB's instance path.
+        let found_a = super::find_drc_marker(&stamped, EditorMode::Schematic, &kicad_b, &shared_tree.root_uuid, &id_a).unwrap();
+        let res_stay = super::resolve_erc_click_sheet(&shared_tree, &node_b.instance_path, found_a["sheet_path"].as_str().unwrap()).unwrap();
+        assert_eq!(res_stay.switch_to, None);
+        assert_eq!(res_stay.chosen_sheet_path, kicad_b);
+
+        // Viewing Root and clicking ChildB's marker switches to ChildB and selects ChildB's panel row (not ChildA's).
+        let found_b = super::find_drc_marker(&stamped, EditorMode::Schematic, &format!("/{}", shared_tree.root_uuid), &shared_tree.root_uuid, &id_b).unwrap();
+        let res_switch = super::resolve_erc_click_sheet(&shared_tree, "/", found_b["sheet_path"].as_str().unwrap()).unwrap();
+        assert_eq!(res_switch.switch_to.as_ref().map(|(_, inst)| inst.as_str()), Some(node_b.instance_path.as_str()));
+        assert_eq!(res_switch.chosen_sheet_path, kicad_b);
+
+        // Stale/vanished non-empty sheet path returns None (ClickMarker replies AS_BAD_REQUEST before side effects).
+        assert_eq!(
+            super::resolve_erc_click_sheet(
+                &shared_tree,
+                "/",
+                &format!("/{}/deadbeef-0000-0000-0000-000000000000", shared_tree.root_uuid),
+            ),
+            None
+        );
+
+        let panel_rows = vec![
+            crate::ui::ViolationEntry {
+                id: 10,
+                severity: crate::ui::ViolationSeverity::Error,
+                code: String::new(),
+                message: "/ChildA/ Pin unconnected".into(),
+                x_mm: 1.0,
+                y_mm: 2.0,
+                layer: None,
+                sheet: Some("/ChildA/".into()),
+            },
+            crate::ui::ViolationEntry {
+                id: 11,
+                severity: crate::ui::ViolationSeverity::Error,
+                code: String::new(),
+                message: "/ChildB/ Pin unconnected".into(),
+                x_mm: 1.0,
+                y_mm: 2.0,
+                layer: None,
+                sheet: Some("/ChildB/".into()),
+            },
+        ];
+        assert_eq!(
+            super::select_panel_violation(&panel_rows, "Pin unconnected", 1.0, 2.0, &res_switch.sheet_hints, false),
+            Some(11)
+        );
+        assert!(super::find_drc_marker(&stamped, EditorMode::Pcb, "", "", "").is_none());
+
+        // Report-only unresolved exclusions keep no field-9 ID, while real exclusions remain stamped/clickable.
+        let mut excl = vec![
+            serde_json::json!({"type": "pin_not_connected", "severity": "exclusion", "excluded": true, "group": "violation", "x_nm": 100, "y_nm": 200, "sheet_path": "/", "unresolved_sheet_path": "/removed/", "message": "Stale"}),
+            serde_json::json!({"type": "pin_not_connected", "severity": "exclusion", "excluded": true, "group": "violation", "x_nm": 100, "y_nm": 200, "sheet_path": "/", "unresolved_sheet_path": "", "message": "Real"}),
+        ];
+        super::stamp_marker_ids(&mut excl);
+        assert!(excl[0].get("id").is_none());
+        let real_excl_id = excl[1]["id"].as_str().unwrap();
+        assert_eq!(real_excl_id.len(), 36);
+        assert!(super::find_drc_marker(&excl, EditorMode::Schematic, "/", &shared_tree.root_uuid, real_excl_id).is_some());
+
+        // find_host_marker looks up exact (set, id).
+        assert_eq!(super::find_host_marker(&sets, "review", "m-child").map(|m| m.id.as_str()), Some("m-child"));
+        assert!(super::find_host_marker(&sets, "review", "missing").is_none());
+        assert!(super::find_host_marker(&sets, "other", "m-child").is_none());
+    }
+
+    #[test]
+    fn exclude_target_lookup_uses_entry_id_and_verifies_identity() {
+        let rows = vec![
+            crate::ui::ViolationEntry {
+                id: 0,
+                severity: crate::ui::ViolationSeverity::Warning,
+                code: "track_dangling".into(),
+                message: "Track A has unconnected end".into(),
+                x_mm: 10.0,
+                y_mm: 10.0,
+                layer: Some("F.Cu".into()),
+                sheet: None,
+            },
+            crate::ui::ViolationEntry {
+                id: 1,
+                severity: crate::ui::ViolationSeverity::Error,
+                code: "track_dangling".into(),
+                message: "Track B has unconnected end".into(),
+                x_mm: 20.0,
+                y_mm: 30.0,
+                layer: Some("B.Cu".into()),
+                sheet: None,
+            },
+        ];
+        let mut targets = std::collections::HashMap::new();
+        targets.insert(
+            0,
+            super::ExclusionTarget {
+                code: "track_dangling".into(),
+                message: "Track A has unconnected end".into(),
+                marker_id: Some("id-0".into()),
+                item_uuids: vec!["11111111-1111-4111-8111-111111111111".into()],
+                pos_nm: Some([10_000_000, 10_000_000]),
+                canonical_layer: Some("F.Cu".into()),
+                layer_unresolvable: false,
+                items_missing_from_board: false,
+                sheet_path: None,
+            },
+        );
+        targets.insert(
+            1,
+            super::ExclusionTarget {
+                code: "track_dangling".into(),
+                message: "Track B has unconnected end".into(),
+                marker_id: Some("id-1".into()),
+                item_uuids: vec!["22222222-2222-4222-8222-222222222222".into()],
+                pos_nm: Some([20_000_000, 30_000_000]),
+                canonical_layer: Some("B.Cu".into()),
+                layer_unresolvable: false,
+                items_missing_from_board: false,
+                sheet_path: None,
+            },
+        );
+        // Even if row 0 is filtered out of a visible subset, selecting id 1 resolves row 1's UUID + pos.
+        let filtered = vec![rows[1].clone()];
+        let (idx, v, t) = super::resolve_exclusion_target(&filtered, &targets, 1).unwrap();
+        assert_eq!(idx, 0);
+        assert_eq!(v.id, 1);
+        assert_eq!(t.item_uuids, vec!["22222222-2222-4222-8222-222222222222"]);
+        assert_eq!(t.pos_nm, Some([20_000_000, 30_000_000]));
+
+        // Overlapping clearance pairs A/B and A/C at the same position/layer: excluding A/C
+        // marks ONLY A/C excluded in GetMarkers cache (`last_markers`), leaving A/B untouched.
+        let mut stored = vec![
+            serde_json::json!({
+                "id": "m-ab",
+                "type": "clearance",
+                "severity": "error",
+                "excluded": false,
+                "x_nm": 10_000_000,
+                "y_nm": 10_000_000,
+                "layer": "F.Cu",
+                "items": ["aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"]
+            }),
+            serde_json::json!({
+                "id": "m-ac",
+                "type": "clearance",
+                "severity": "error",
+                "excluded": false,
+                "x_nm": 10_000_000,
+                "y_nm": 10_000_000,
+                "layer": "F.Cu",
+                "items": ["aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "cccccccc-cccc-4ccc-8ccc-cccccccccccc"]
+            }),
+        ];
+        let target_ac = super::ExclusionTarget {
+            code: "clearance".into(),
+            message: "Clearance A/C".into(),
+            marker_id: Some("m-ac".into()),
+            item_uuids: vec![
+                "cccccccc-cccc-4ccc-8ccc-cccccccccccc".into(),
+                "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".into(),
+            ],
+            pos_nm: Some([10_000_000, 10_000_000]),
+            canonical_layer: Some("F.Cu".into()),
+            layer_unresolvable: false,
+            items_missing_from_board: false,
+            sheet_path: None,
+        };
+        assert!(super::mark_stored_marker_excluded(
+            &mut stored,
+            &target_ac,
+            [10_000_000, 10_000_000],
+            Some("F.Cu"),
+        ));
+        assert_eq!(stored[0]["excluded"], false);
+        assert_eq!(stored[0]["severity"], "error");
+        assert_eq!(stored[1]["excluded"], true);
+        assert_eq!(stored[1]["severity"], "exclusion");
+
+        // Missing or mismatched metadata is refused.
+        assert!(super::resolve_exclusion_target(&rows, &targets, 99).is_err());
+        targets.get_mut(&1).unwrap().message = "Stale message".into();
+        assert!(super::resolve_exclusion_target(&rows, &targets, 1).is_err());
+    }
+
+    #[test]
+    #[ignore = "needs libkicad_blood"]
+    fn entered_group_scopes_pick_box_pad_overlap_nested_promotion_and_refresh() {
+        use crate::editors::tools::Picker;
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("groups.kicad_pcb");
+        // Outer = { Inner = { A(at 10 10), B(at 30 10) }, D(at 20 30) }
+        // Loose C(at 20 10) sits inside Outer's & Inner's box, with a pad overlapping A at (10, 10).
+        let text = r#"(kicad_pcb
+            (version 20241229)
+            (generator "pcbnew")
+            (generator_version "9.0")
+            (general (thickness 1.6))
+            (paper "A4")
+            (layers
+                (0 "F.Cu" signal)
+                (31 "B.Cu" signal)
+                (44 "Edge.Cuts" user)
+            )
+            (setup (pad_to_mask_clearance 0))
+            (net 0 "")
+            (footprint "R" (layer "F.Cu") (uuid "11111111-1111-4111-8111-111111111111") (at 10 10)
+                (pad "1" smd rect (at 0 0) (size 2 2) (layers "F.Cu") (uuid "11111111-1111-4111-8111-111111111112"))
+            )
+            (footprint "R" (layer "F.Cu") (uuid "22222222-2222-4222-8222-222222222222") (at 30 10)
+                (pad "1" smd rect (at 0 0) (size 2 2) (layers "F.Cu") (uuid "22222222-2222-4222-8222-222222222223"))
+            )
+            (footprint "R" (layer "F.Cu") (uuid "33333333-3333-4333-8333-333333333333") (at 20 10)
+                (pad "1" smd rect (at -10 0) (size 3 3) (layers "F.Cu") (uuid "33333333-3333-4333-8333-333333333334"))
+            )
+            (footprint "R" (layer "F.Cu") (uuid "44444444-4444-4444-8444-444444444444") (at 20 30)
+                (pad "1" smd rect (at 0 0) (size 2 2) (layers "F.Cu") (uuid "44444444-4444-4444-8444-444444444445"))
+            )
+            (gr_line (start 50 50) (end 55 50) (stroke (width 0.5) (type solid)) (layer "F.Cu") (uuid "55555555-5555-4555-8555-555555555555"))
+            (group "Inner" (uuid "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+                (members "11111111-1111-4111-8111-111111111111" "22222222-2222-4222-8222-222222222222")
+            )
+            (group "Outer" (uuid "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")
+                (members "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" "44444444-4444-4444-8444-444444444444")
+            )
+        )"#;
+        std::fs::write(&board, text).unwrap();
+
+        let mut sheet = super::Sheet::new(super::Sheet::load(&board, None).unwrap());
+        let id_a = sheet.doc.find("11111111-1111-4111-8111-111111111111").unwrap();
+        let id_b = sheet.doc.find("22222222-2222-4222-8222-222222222222").unwrap();
+        let id_c = sheet.doc.find("33333333-3333-4333-8333-333333333333").unwrap();
+        let id_d = sheet.doc.find("44444444-4444-4444-8444-444444444444").unwrap();
+        let gid_inner = sheet.doc.find("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa").unwrap();
+        let gid_outer = sheet.doc.find("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb").unwrap();
+
+        let filter = crate::ui::SelectionFilterState::default();
+
+        // 0. Before Enter (entered == None): picking A promotes to Outer ({A, B, D}), and
+        //    enter_group_target selects Outer.
+        {
+            let (_, mut pick) = sheet.picking(&filter);
+            let mut promoted = pick.whole(vec![id_a]);
+            promoted.sort_unstable();
+            let mut want_outer = vec![id_a, id_b, id_d];
+            want_outer.sort_unstable();
+            assert_eq!(promoted, want_outer);
+            assert_eq!(pick.whole(vec![id_c]), vec![id_c]);
+        }
+        assert_eq!(sheet.doc.enter_group_target(&[id_a, id_b, id_d], None).unwrap(), Some(gid_outer));
+
+        // 1. Enter Inner = {A, B}: box-select covering A, B, and loose C excludes C.
+        sheet.entered_group = Some(gid_inner);
+        {
+            let (_, mut pick) = sheet.picking(&filter);
+            let mut boxed = pick.within([0.0, 0.0, 40.0, 20.0], true);
+            boxed.sort_unstable();
+            assert!(boxed.contains(&id_a) && boxed.contains(&id_b));
+            assert!(!boxed.contains(&id_c), "loose C inside G's box must be excluded while entered");
+
+            // 2. Loose C's pad overlaps A at (10, 10): Pick::hit skips C's pad and hits A (or A's pad).
+            let hit = pick.hit([10.0, 10.0]).expect("A must remain hittable underneath loose C's pad");
+            let owner = pick.doc.owner(hit).unwrap_or(hit);
+            assert_eq!(owner, id_a, "must not hit loose C or C's overlapping pad");
+        }
+
+        // 3. Enter Outer = {Inner={A, B}, D}: clicking A promotes to Inner ({A, B}), while D stays {D}.
+        sheet.entered_group = Some(gid_outer);
+        {
+            let (_, mut pick) = sheet.picking(&filter);
+            let mut promoted_a = pick.whole(vec![id_a]);
+            promoted_a.sort_unstable();
+            let mut want_inner = vec![id_a, id_b];
+            want_inner.sort_unstable();
+            assert_eq!(promoted_a, want_inner);
+            assert_eq!(pick.whole(vec![id_d]), vec![id_d]);
+        }
+        assert_eq!(sheet.doc.enter_group_target(&[id_a, id_b], Some(gid_outer)).unwrap(), Some(gid_inner));
+
+        // 4. Nested Ungroup / Add / Remove with real-engine undo round-trip.
+        let baseline = sheet.doc.text().unwrap();
+        // 4a. Outside entered mode, Ungroup on Outer's leaves deletes Outer and keeps Inner intact.
+        sheet.doc.group_op(crate::engine::GroupOp::Ungroup(vec![id_a, id_b, id_d], None)).unwrap();
+        assert!(!sheet.doc.is_group(gid_outer).unwrap());
+        assert!(sheet.doc.is_group(gid_inner).unwrap());
+        sheet.doc.undo().unwrap();
+        assert_eq!(sheet.doc.text().unwrap(), baseline);
+
+        // 4b. Outside entered mode, Add on Outer's leaves + loose C adds only C to Outer.
+        sheet.doc.group_op(crate::engine::GroupOp::Add(vec![id_a, id_b, id_d, id_c], None)).unwrap();
+        assert!(sheet.doc.is_group(gid_inner).unwrap());
+        let mut outer_after_add = sheet.doc.group_leaves(&[gid_outer]).unwrap();
+        outer_after_add.sort_unstable();
+        let mut want_all = vec![id_a, id_b, id_c, id_d];
+        want_all.sort_unstable();
+        assert_eq!(outer_after_add, want_all);
+        sheet.doc.undo().unwrap();
+        assert_eq!(sheet.doc.text().unwrap(), baseline);
+
+        // 4c. Entered in Outer, Remove on Inner's leaves removes Inner from Outer; Inner survives independently.
+        sheet.doc.group_op(crate::engine::GroupOp::Remove(vec![id_a, id_b], Some(gid_outer))).unwrap();
+        assert!(sheet.doc.is_group(gid_inner).unwrap());
+        assert_eq!(sheet.doc.group_leaves(&[gid_outer]).unwrap(), vec![id_d]);
+        sheet.doc.undo().unwrap();
+        assert_eq!(sheet.doc.text().unwrap(), baseline);
+
+        // 5. Contained marquee/lasso drops partial groups and checks concave lasso group box;
+        //    diagonal track touching lasso uses exact segment geometry (p1798295247, p1798295831).
+        {
+            sheet.entered_group = None;
+            let (_, mut pick) = sheet.picking(&filter);
+            // Marquee containing only B (at 30,10) with A & D outside must select nothing.
+            let partial_rect = [25.0, 5.0, 35.0, 15.0];
+            let in_rect = pick.within(partial_rect, false);
+            assert!(in_rect.contains(&id_b));
+            assert!(
+                pick.whole_contained_rect(in_rect, partial_rect).is_empty(),
+                "contained marquee with only B of Outer must not promote or keep partial member"
+            );
+            // CW lasso containing only B drops B as well.
+            let partial_cw = [[25.0, 5.0], [35.0, 5.0], [35.0, 15.0], [25.0, 15.0]];
+            let in_lasso = pick.within_lasso(&partial_cw, false);
+            assert!(pick.whole_contained_lasso(in_lasso, &partial_cw).is_empty());
+        }
+
+        // 6. Mode::Delete always refuses locked items/groups (both LockedItems off AND on),
+        //    and resolves pad clicks to their owning footprint ID (pcb_control.cpp:856-891).
+        {
+            use crate::editors::tools::{Edit, Mode};
+            sheet.entered_group = None;
+            sheet.doc.apply(&Edit::SetProperty { id: id_b, key: "Locked".into(), value: "yes".into() }).unwrap();
+            sheet.refresh().unwrap();
+            let mut no_locked = crate::ui::SelectionFilterState::default();
+            if no_locked.is_enabled(crate::ui::FilterCategory::LockedItems) {
+                no_locked.toggle(crate::ui::FilterCategory::LockedItems);
+            }
+            let mut with_locked = no_locked.clone();
+            with_locked.toggle(crate::ui::FilterCategory::LockedItems);
+            assert!(!no_locked.is_enabled(crate::ui::FilterCategory::LockedItems));
+            assert!(with_locked.is_enabled(crate::ui::FilterCategory::LockedItems));
+            sheet.tools.set_mode(Mode::Delete);
+            for flt in [&no_locked, &with_locked] {
+                // Unlocked member D at (20, 30) in group with locked B must be refused.
+                let edits_d = {
+                    let (tools, mut pick) = sheet.picking(flt);
+                    tools.down([20.0, 30.0], [20.0, 30.0], 1, Default::default(), &mut pick)
+                };
+                assert!(!edits_d.is_empty());
+                assert!(
+                    super::guard_delete_locked(&mut sheet, edits_d).is_err(),
+                    "Mode::Delete on unlocked D in group with locked B must refuse"
+                );
+                // Locked footprint B's pad at (30, 10) must also be refused.
+                let edits_b = {
+                    let (tools, mut pick) = sheet.picking(flt);
+                    tools.down([30.0, 10.0], [30.0, 10.0], 1, Default::default(), &mut pick)
+                };
+                assert!(!edits_b.is_empty());
+                assert!(
+                    super::guard_delete_locked(&mut sheet, edits_b).is_err(),
+                    "Mode::Delete on locked footprint pad must refuse"
+                );
+            }
+            // Locked non-pad graphic line E at (50..55, 50) is only pickable when LockedItems is ON,
+            // and guard_delete_locked must still refuse deleting it.
+            let id_e = sheet.doc.find("55555555-5555-4555-8555-555555555555").unwrap();
+            sheet.doc.apply(&Edit::SetProperty { id: id_e, key: "Locked".into(), value: "yes".into() }).unwrap();
+            sheet.refresh().unwrap();
+            let edits_e_off = {
+                let (tools, mut pick) = sheet.picking(&no_locked);
+                tools.down([52.0, 50.0], [52.0, 50.0], 1, Default::default(), &mut pick)
+            };
+            assert!(edits_e_off.is_empty(), "locked graphic must not pick with LockedItems off");
+            let edits_e_on = {
+                let (tools, mut pick) = sheet.picking(&with_locked);
+                tools.down([52.0, 50.0], [52.0, 50.0], 1, Default::default(), &mut pick)
+            };
+            assert!(!edits_e_on.is_empty(), "locked graphic should pick with LockedItems on");
+            assert!(
+                super::guard_delete_locked(&mut sheet, edits_e_on).is_err(),
+                "Mode::Delete on locked non-pad graphic must still refuse when LockedItems is on"
+            );
+            sheet.doc.undo().unwrap();
+            sheet.refresh().unwrap();
+            // Loose unlocked graphic line at (50..55, 50) is still deletable.
+            let edits_e = {
+                let (tools, mut pick) = sheet.picking(&no_locked);
+                tools.down([52.0, 50.0], [52.0, 50.0], 1, Default::default(), &mut pick)
+            };
+            let ok_e = super::guard_delete_locked(&mut sheet, edits_e).unwrap();
+            assert!(matches!(ok_e.as_slice(), [Edit::Delete { ids }] if ids == &[id_e]));
+            // Raw pad edit resolves to its owning footprint ID (never a raw pad ID).
+            let pad_c = sheet
+                .scene
+                .pieces
+                .iter()
+                .map(|p| p.1)
+                .find(|&id| crate::engine::is_pad(id) && sheet.doc.owner(id).ok() == Some(id_c))
+                .unwrap();
+            let ok_pad = super::guard_delete_locked(&mut sheet, vec![Edit::Delete { ids: vec![pad_c] }]).unwrap();
+            assert!(matches!(ok_pad.as_slice(), [Edit::Delete { ids }] if ids == &[id_c]));
+            sheet.tools.set_mode(Mode::Select);
+            sheet.doc.undo().unwrap();
+            sheet.refresh().unwrap();
+        }
+
+        // 7. Removing both members of Inner while entered in Inner clears entered_group on refresh.
+        sheet.entered_group = Some(gid_inner);
+        sheet.doc.group_op(crate::engine::GroupOp::Remove(vec![id_a, id_b], Some(gid_inner))).unwrap();
+        sheet.refresh().unwrap();
+        assert_eq!(sheet.entered_group, None, "deleted entered group must be cleared on refresh");
+        assert!(!sheet.doc.is_group(gid_inner).unwrap());
+    }
+
+    #[test]
+    fn selection_cursor_grid_takes_max_effective_spacing_without_fallthrough() {
+        use super::{EditorMode, Scene, bulk, canvas};
+        let mut scene = Scene::new(vec![
+            canvas::Item { id: 1, layer: 0, color: 0, shape: canvas::Shape::Line([0., 0.], [10., 0.], 0.25) },
+            canvas::Item { id: 2, layer: 0, color: 0, shape: canvas::Shape::Circle([5., 5.], 0.4, 0.) },
+        ]);
+        scene.classes = [canvas::class::TRACKS, canvas::class::VIAS].into();
+        let mut ov = bulk::GridOverrides::for_mode(EditorMode::Pcb);
+        ov.tracks = Some(0.2);
+        ov.vias = Some(0.4);
+        ov.graphics = Some(0.1);
+        assert_eq!(super::selection_cursor_grid(EditorMode::Pcb, &scene, &[], ov, true, 0.5), 0.5);
+        assert_eq!(super::selection_cursor_grid(EditorMode::Pcb, &scene, &[1], ov, true, 0.5), 0.2);
+        assert_eq!(super::selection_cursor_grid(EditorMode::Pcb, &scene, &[1, 2], ov, true, 0.5), 0.4);
+        assert_eq!(super::selection_cursor_grid(EditorMode::Pcb, &scene, &[2, 1], ov, true, 0.5), 0.4);
+        assert_eq!(super::selection_cursor_grid(EditorMode::Pcb, &scene, &[1, 2], ov, false, 0.5), 0.5);
+        // Reversed spacings (track 0.4, via 0.2): max is still 0.4 in both orders (`grid_helper.cpp:494-507`).
+        ov.tracks = Some(0.4);
+        ov.vias = Some(0.2);
+        assert_eq!(super::selection_cursor_grid(EditorMode::Pcb, &scene, &[1, 2], ov, true, 0.5), 0.4);
+        assert_eq!(super::selection_cursor_grid(EditorMode::Pcb, &scene, &[2, 1], ov, true, 0.5), 0.4);
+        // Blank via contributes current 0.5; lone blank track contributes current 0.5 (never falls through to graphics 0.1).
+        ov.tracks = Some(0.2);
+        ov.vias = None;
+        assert_eq!(super::selection_cursor_grid(EditorMode::Pcb, &scene, &[1, 2], ov, true, 0.5), 0.5);
+        ov.tracks = None;
+        assert_eq!(super::selection_cursor_grid(EditorMode::Pcb, &scene, &[1], ov, true, 0.5), 0.5);
+        // Schematic filed-key grid mapping (`ee_grid_helper.cpp:823-857,881`).
+        let mut sch_ov = bulk::GridOverrides::for_mode(EditorMode::Schematic);
+        sch_ov.wires = Some(0.254);
+        sch_ov.connected = Some(1.27);
+        sch_ov.text = Some(0.254);
+        sch_ov.graphics = Some(0.635);
+        assert_eq!(super::schematic_key_grid("wire", sch_ov, 0.5), 0.254);
+        assert_eq!(super::schematic_key_grid("bus_entry", sch_ov, 0.5), 0.254);
+        assert_eq!(super::schematic_key_grid("symbol", sch_ov, 0.5), 1.27);
+        assert_eq!(super::schematic_key_grid("directive_label", sch_ov, 0.5), 1.27);
+        assert_eq!(super::schematic_key_grid("rule_area", sch_ov, 0.5), 1.27);
+        assert_eq!(super::schematic_key_grid("text", sch_ov, 0.5), 0.254);
+        assert_eq!(super::schematic_key_grid("property", sch_ov, 0.5), 0.254);
+        assert_eq!(super::schematic_key_grid("text_box", sch_ov, 0.5), 0.635);
+        assert_eq!(super::schematic_key_grid("polyline", sch_ov, 0.5), 0.635);
+        assert_eq!(super::schematic_key_grid("line", sch_ov, 0.5), 0.635);
+        assert_eq!(super::schematic_key_grid("image", sch_ov, 0.5), 0.635);
+        assert_eq!(super::schematic_key_grid("table", sch_ov, 0.5), 0.5);
+    }
+
+    #[test]
+    fn erc_visibility_filters_canvas_and_hit_testing_with_exclusion_precedence() {
+        use super::{ErcVisibility, EditorMode, erc_canvas_markers, hit_drc_marker_filtered};
+        use serde_json::json;
+        let markers = vec![
+            // Hidden error nearer the click (10.1, 20.0) than visible warning (10.4, 20.0).
+            json!({"id": "e1", "severity": "error", "excluded": false, "sheet_path": "/root/a/", "x_nm": 10_100_000, "y_nm": 20_000_000}),
+            json!({"id": "w1", "severity": "warning", "excluded": false, "sheet_path": "/root/a/", "x_nm": 10_400_000, "y_nm": 20_000_000}),
+            // Excluded error: governed by exclusions, NOT errors (sch_marker.cpp:335-348).
+            json!({"id": "x1", "severity": "error", "excluded": true, "sheet_path": "/root/a/", "x_nm": 10_000_000, "y_nm": 20_000_000}),
+            // Ignored severity gets no layer.
+            json!({"id": "i1", "severity": "ignore", "excluded": false, "sheet_path": "/root/a/", "x_nm": 10_000_000, "y_nm": 20_000_000}),
+            // Shared child B instance at identical XY must only appear when /root/b/ is active.
+            json!({"id": "b1", "severity": "error", "excluded": false, "sheet_path": "/root/b/", "x_nm": 10_100_000, "y_nm": 20_000_000}),
+        ];
+        // Default: errors + warnings on, exclusions off -> canvas has e1 + w1 on /root/a/ only.
+        let def = ErcVisibility::default();
+        assert_eq!(erc_canvas_markers(&markers, "/root/a/", "root", def).len(), 2);
+        assert_eq!(erc_canvas_markers(&markers, "/root/b/", "root", def).len(), 1);
+        // Hide errors: nearer error e1 must not shadow farther warning w1 in hit testing!
+        let no_err = ErcVisibility { errors: false, warnings: true, exclusions: false };
+        assert_eq!(erc_canvas_markers(&markers, "/root/a/", "root", no_err).len(), 1);
+        let hit = hit_drc_marker_filtered(&markers, EditorMode::Schematic, "/root/a/", "root", no_err, [10.0, 20.0], 1.0).unwrap();
+        assert_eq!(hit["id"], "w1");
+        // Show exclusions alone (errors off, warnings off): excluded error x1 is both drawn and clickable!
+        let only_ex = ErcVisibility { errors: false, warnings: false, exclusions: true };
+        let ex_drawn = erc_canvas_markers(&markers, "/root/a/", "root", only_ex);
+        assert_eq!(ex_drawn.len(), 1);
+        assert_eq!(ex_drawn[0].color, 0x8e98a8cc);
+        let ex_hit = hit_drc_marker_filtered(&markers, EditorMode::Schematic, "/root/a/", "root", only_ex, [10.0, 20.0], 1.0).unwrap();
+        assert_eq!(ex_hit["id"], "x1");
+    }
+
+    #[test]
+    fn erc_canvas_stamp_skips_unchanged_clears_cache_miss_and_splits_dual_roots() {
+        use super::{ErcCanvasStamp, ErcVisibility, sync_erc_canvas_markers};
+        use crate::canvas;
+        use std::path::PathBuf;
+
+        let warn = canvas::Marker { at: [1.0, 2.0], color: 0xf2b84bff };
+        let err = canvas::Marker { at: [3.0, 4.0], color: 0xff5c5cff };
+        let custom = canvas::Marker { at: [9.0, 9.0], color: 0x00ff00ff };
+        let mut scene_markers = vec![];
+        let mut cached = None;
+        let vis = ErcVisibility::default();
+        let stamp_a = ErcCanvasStamp {
+            markers_gen: 1,
+            doc_handle: 42,
+            root_path: Some(PathBuf::from("/proj_a/root.kicad_sch")),
+            active_kicad: "/root/child/".into(),
+            root_uuid: "root".into(),
+            vis,
+        };
+        // Initial populate for Root A.
+        let mut lookups = 0usize;
+        assert!(sync_erc_canvas_markers(&mut scene_markers, false, &mut cached, stamp_a.clone(), || {
+            lookups += 1;
+            Some(vec![warn])
+        }));
+        assert_eq!(lookups, 1);
+        assert_eq!(scene_markers.len(), 1);
+        // Same stamp (pan/zoom paint): must skip lookup completely.
+        assert!(!sync_erc_canvas_markers(&mut scene_markers, false, &mut cached, stamp_a.clone(), || {
+            lookups += 1;
+            Some(vec![err])
+        }));
+        assert_eq!(lookups, 1);
+        // Copied Root B with identical UUIDs, sheet path, handle and gen: lexical root_path differs -> rebuilds!
+        let stamp_b = ErcCanvasStamp {
+            root_path: Some(PathBuf::from("/proj_b/root.kicad_sch")),
+            ..stamp_a.clone()
+        };
+        assert!(sync_erc_canvas_markers(&mut scene_markers, false, &mut cached, stamp_b.clone(), || {
+            lookups += 1;
+            Some(vec![err])
+        }));
+        assert_eq!(lookups, 2);
+        assert_eq!(scene_markers[0].color, err.color);
+        // Cache miss after Child reload forgets last_markers (gen bumped, lookup returns None): clears stale markers!
+        let stamp_miss = ErcCanvasStamp { markers_gen: 2, ..stamp_b };
+        assert!(sync_erc_canvas_markers(&mut scene_markers, false, &mut cached, stamp_miss.clone(), || {
+            lookups += 1;
+            None
+        }));
+        assert_eq!(lookups, 3);
+        assert!(scene_markers.is_empty());
+        // Custom markers survive stamp changes and cache misses untouched.
+        scene_markers.push(custom);
+        let stamp_custom = ErcCanvasStamp { markers_gen: 3, ..stamp_miss };
+        assert!(!sync_erc_canvas_markers(&mut scene_markers, true, &mut cached, stamp_custom, || {
+            lookups += 1;
+            None
+        }));
+        assert_eq!(lookups, 3);
+        assert_eq!(scene_markers.len(), 1);
+        assert_eq!(scene_markers[0].color, custom.color);
+    }
+
+    #[test]
+    fn cursor_click_preserves_keyboard_step_target_without_resnapping() {
+        use super::resolve_cursor_click_point;
+        let snap_half = |p: [f64; 2]| [(p[0] / 0.5).round() * 0.5, (p[1] / 0.5).round() * 0.5];
+        // Keyboard cursor at X=5.2 (track grid 0.2) with current grid 0.5 must NOT re-snap to 5.0!
+        let (raw, at) = resolve_cursor_click_point(Some([5.2, 0.0]), true, [10.0, 10.0], snap_half);
+        assert_eq!(raw, [5.2, 0.0]);
+        assert_eq!(at, [5.2, 0.0]);
+        // Pointer cursor (keyboard_cursor == false) still snaps through meant().
+        let (raw_p, at_p) = resolve_cursor_click_point(Some([5.2, 0.0]), false, [10.0, 10.0], snap_half);
+        assert_eq!(raw_p, [5.2, 0.0]);
+        assert_eq!(at_p, [5.0, 0.0]);
+        // Missing cursor falls back to viewport center.
+        let (raw_c, at_c) = resolve_cursor_click_point(None, false, [10.2, 4.0], snap_half);
+        assert_eq!(raw_c, [10.2, 4.0]);
+        assert_eq!(at_c, [10.0, 4.0]);
+    }
+
+    #[test]
+    fn cursor_click_dispatches_wire_move_and_paste_instead_of_dropping() {
+        use crate::editors::tools::{Edit, Mode, Mods, Picker, Tools};
+        use crate::canvas::XY;
+        struct StubPicker;
+        impl Picker for StubPicker {
+            fn hit(&mut self, _: XY) -> Option<u64> { None }
+            fn within(&mut self, _: [f64; 4], _: bool) -> Vec<u64> { vec![] }
+            fn connects(&mut self, _: XY) -> bool { false }
+        }
+        let mut pick = StubPicker;
+        let mods = Mods::default();
+        let click = |t: &mut Tools, at: XY, clicks: usize, pick: &mut dyn Picker| -> Vec<Edit> {
+            assert!(!t.routing());
+            let mut edits = t.down(at, at, clicks, mods, pick);
+            edits.extend(t.up(at, pick));
+            edits
+        };
+
+        // 1. Wire (Phase::Path): Enter places a bend instead of dropping the 1-point wire; End finishes it.
+        let mut wire = Tools::default();
+        wire.set_mode(Mode::Wire { bus: false });
+        assert!(click(&mut wire, [0.0, 0.0], 1, &mut pick).is_empty());
+        assert!(wire.busy() && !wire.routing());
+        wire.moved_to([10.0, 0.0], [10.0, 0.0], 0.1);
+        assert!(click(&mut wire, [10.0, 0.0], 1, &mut pick).is_empty());
+        assert!(wire.busy(), "Enter on Phase::Path must place a bend and continue drawing");
+        wire.moved_to([10.0, 10.0], [10.0, 10.0], 0.1);
+        let wire_edits = click(&mut wire, [10.0, 10.0], 2, &mut pick);
+        assert!(!wire.busy());
+        assert!(wire_edits.iter().any(|e| matches!(e, Edit::Wire { points, .. } if points.len() >= 2)));
+
+        // 2. Move (Phase::Carry): M -> arrow to [5.2, 0.0] -> Enter commits Edit::Move instead of dropping.
+        let mut moving = Tools::default();
+        moving.selection.insert(7);
+        moving.moved_to([0.0, 0.0], [0.0, 0.0], 0.1);
+        moving.pick_up(false, false, &mut pick);
+        assert!(moving.busy() && !moving.routing());
+        moving.moved_to([5.2, 0.0], [5.2, 0.0], 0.1);
+        let move_edits = click(&mut moving, [5.2, 0.0], 1, &mut pick);
+        assert!(!moving.busy());
+        assert!(
+            move_edits.iter().any(|e| matches!(e, Edit::Move { ids, delta } if ids == &[7] && (delta[0] - 5.2).abs() < 1e-6)),
+            "expected Edit::Move by 5.2, got {move_edits:?}"
+        );
+
+        // 3. Paste (Phase::Paste): Ctrl+V -> arrow to [5.2, 0.0] -> Enter commits Edit::Paste instead of dropping.
+        let mut pasting = Tools::default();
+        pasting.hold("(wire (pts (xy 0 0) (xy 1 0)))".into(), vec![], [0.0, 0.0]);
+        assert!(pasting.busy() && !pasting.routing());
+        pasting.moved_to([5.2, 0.0], [5.2, 0.0], 0.1);
+        let paste_edits = click(&mut pasting, [5.2, 0.0], 1, &mut pick);
+        assert!(!pasting.busy());
+        assert!(
+            paste_edits.iter().any(|e| matches!(e, Edit::Paste { to, .. } if (to[0] - 5.2).abs() < 1e-6)),
+            "expected Edit::Paste at 5.2, got {paste_edits:?}"
+        );
+
+        // 4. Route (Phase::Routing): start at (0, 0), move to (5, 0), Right (+0.5) to (5.5, 0) with guide(),
+        //    then Enter (finish_here) commits endpoint (5.5, 0) instead of stale (5.0, 0).
+        let mut route = Tools::default();
+        route.set_mode(Mode::Route);
+        assert!(route.down([0.0, 0.0], [0.0, 0.0], 1, mods, &mut pick).is_empty());
+        assert!(route.routing() && route.guided());
+        route.moved_to([5.0, 0.0], [5.0, 0.0], 0.1);
+        route.guide([5.0, 0.0], &mut pick);
+        // Simulate CursorStep Right (+0.5 mm) -> moved_to + guide:
+        route.moved_to([5.5, 0.0], [5.5, 0.0], 0.1);
+        route.guide([5.5, 0.0], &mut pick);
+        let route_edits = route.finish_here(&mut pick);
+        assert!(!route.routing());
+        let end_pt = route_edits.iter().find_map(|e| match e {
+            Edit::Route { legs, .. } => legs.last().and_then(|l| l.points.last().copied()),
+            _ => None,
+        });
+        assert_eq!(end_pt, Some([5.5, 0.0]));
+
+        // 5. Idle vs busy selection recentering (`p1798317119-8574919`):
+        //    Idle with selection recenters to selection bounds center; active drag preserves mouse y=1.0.
+        assert_eq!(
+            super::cursor_step_start_point(Some([5.0, 1.0]), false, false, Some([0.0, 0.0, 10.0, 0.0])),
+            Some([5.0, 0.0])
+        );
+        assert_eq!(
+            super::cursor_step_start_point(Some([5.0, 1.0]), false, true, Some([0.0, 0.0, 10.0, 0.0])),
+            Some([5.0, 1.0])
+        );
+    }
+
+    #[test]
+    fn dynamic_ratsnest_suppressed_holds_across_sync_and_clears_on_motion() {
+        let mut hidden = Some([2.0, 3.0]);
+        // Repeated syncs at the same carried delta stay suppressed.
+        assert!(super::dynamic_ratsnest_suppressed(&mut hidden, Some([2.0, 3.0])));
+        assert!(super::dynamic_ratsnest_suppressed(&mut hidden, Some([2.0, 3.0])));
+        assert_eq!(hidden, Some([2.0, 3.0]));
+        // Moving to a new delta clears suppression so dynamic lines resume.
+        assert!(!super::dynamic_ratsnest_suppressed(&mut hidden, Some([2.5, 3.0])));
+        assert_eq!(hidden, None);
+        // Ending the move clears suppression too, including when evaluated via the combined show_guides condition
+        // (Hide at (0,0) -> Esc (None) -> new move at (0,0) must not stay hidden).
+        let show_carried = |hidden: &mut Option<[f64; 2]>, carried: Option<[f64; 2]>| {
+            let suppressed = super::dynamic_ratsnest_suppressed(hidden, carried);
+            carried.is_some() && !suppressed
+        };
+        hidden = Some([0.0, 0.0]);
+        assert!(!show_carried(&mut hidden, Some([0.0, 0.0])));
+        assert!(!show_carried(&mut hidden, None));
+        assert_eq!(hidden, None);
+        assert!(show_carried(&mut hidden, Some([0.0, 0.0])));
+    }
+
+    #[test]
+    #[ignore = "real Blood library"]
+    fn real_engine_cursor_step_drag_track_advances_from_mouse_position() {
+        use super::cursor_step_start_point;
+        use crate::editors::tools::{Edit, Mods, Picker, Tools};
+        use crate::canvas::XY;
+        struct StubPicker;
+        impl Picker for StubPicker {
+            fn hit(&mut self, _: XY) -> Option<u64> { None }
+            fn within(&mut self, _: [f64; 4], _: bool) -> Vec<u64> { vec![] }
+            fn connects(&mut self, _: XY) -> bool { false }
+        }
+        let dir = std::env::temp_dir().join(format!("bp-cursor-drag-track-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("drag.kicad_pcb");
+        let pcb = r#"(kicad_pcb
+  (version 20261031)
+  (generator "pcbnew")
+  (general (thickness 1.6))
+  (paper "A4")
+  (layers
+    (0 "F.Cu" signal)
+    (2 "B.Cu" signal)
+    (44 "Edge.Cuts" user)
+  )
+  (setup (pad_to_mask_clearance 0))
+  (net 0 "")
+  (net 1 "SIG")
+  (segment (start 0 0) (end 10 0) (width 0.25) (layer "F.Cu") (net 1) (uuid "00000000-0000-0000-0000-000000000010"))
+)"#;
+        std::fs::write(&path, pcb).unwrap();
+        let mut doc = crate::engine::Document::open(&path).unwrap();
+        let scene = doc.scene().unwrap();
+        let seg_id = scene.items().iter().map(|i| i.id).find(|&id| id != 0).expect("segment id");
+        let sel_bounds = scene.bounds_of(&[seg_id]);
+
+        let mut pick = StubPicker;
+        let mods = Mods::default();
+        let mut tools = Tools::default();
+        tools.selection.insert(seg_id);
+        tools.moved_to([5.0, 0.0], [5.0, 0.0], 0.1);
+        tools.pick_up(true, false, &mut pick);
+        assert!(tools.busy() && tools.drags() && !tools.routing());
+
+        // Mouse moves down 1.0 mm (clearing keyboard_cursor) and drag_along holds & leads at y=1.0:
+        tools.moved_to([5.0, 1.0], [5.0, 1.0], 0.1);
+        let (ids, at, free) = tools.to_hold().expect("to_hold");
+        let held = doc.hold_track(&ids, at, free, tools.alone).unwrap();
+        assert!(held.is_some(), "real engine must hold the horizontal F.Cu track");
+        tools.take_hold(held);
+        let lead1 = doc.drag_lead(tools.has_hold().unwrap(), tools.at(), tools.way).unwrap();
+        tools.led(lead1);
+
+        // CursorStep Down (+0.5 mm) after mouse motion: busy=true must NOT jump back to y=0.0!
+        let start = cursor_step_start_point(Some([5.0, 1.0]), false, tools.busy(), sel_bounds).unwrap();
+        assert_eq!(start, [5.0, 1.0]);
+        let target = [start[0], start[1] + 0.5];
+        tools.moved_to(target, target, 0.1);
+        let lead2 = doc.drag_lead(tools.has_hold().unwrap(), tools.at(), tools.way).unwrap();
+        tools.led(lead2);
+
+        // Enter (`cursorClick`) commits Edit::DragTrack to y=1.5 (NOT y=0.5 or generic Edit::Drag):
+        let mut edits = tools.down(target, target, 1, mods, &mut pick);
+        edits.extend(tools.up(target, &mut pick));
+        assert!(!tools.busy());
+        assert!(
+            edits.iter().any(|e| matches!(e, Edit::DragTrack { to, .. } if (to[1] - 1.5).abs() < 1e-6)),
+            "expected Edit::DragTrack to y=1.5, got {edits:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The mouse goes down 0.2 mm beside a corner that lies on the grid: as in KiCad the corner comes along.
+    #[test]
+    #[ignore = "real Blood library"]
+    fn real_engine_mouse_takes_a_track_where_the_grid_does() {
+        use crate::editors::tools::{Edit, Mods};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("grab.kicad_pcb");
+        std::fs::write(&path, r#"(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.0") (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user)) (setup (pad_to_mask_clearance 0))
+            (segment (start 5 10) (end 10 10) (width 0.2) (layer "F.Cu") (net "A") (uuid "50000000-0000-4000-8000-000000000001"))
+            (segment (start 10 10) (end 14 14) (width 0.2) (layer "F.Cu") (net "A") (uuid "50000000-0000-4000-8000-000000000002")))"#).unwrap();
+        let mut sheet = super::Sheet::new(super::Sheet::load(&path, None).unwrap());
+        let filter = crate::ui::SelectionFilterState::default();
+        for (mouse, taken) in [([9.8, 10.02], [10., 10.]), ([7.6, 10.02], [7.5, 10.])] {
+            let grid = mouse.map(|v: f64| (v * 2.).round() / 2.);
+            let (tools, mut pick) = sheet.picking(&filter);
+            assert!(tools.down(mouse, grid, 1, Mods::default(), &mut pick).is_empty());
+            sheet.tools.moved_to([mouse[0], 11.], [grid[0], 11.], 0.1);
+            sheet.drag_along().unwrap();
+            let (tools, mut pick) = sheet.picking(&filter);
+            let edits = tools.up([grid[0], 11.], &mut pick);
+            assert!(matches!(&edits[..], [Edit::DragTrack { from, to, .. }] if *from == taken && *to == [grid[0], 11.]), "{edits:?}");
+        }
+    }
+
+    #[test]
+    #[ignore = "real Blood library"]
+    fn real_engine_schematic_cursor_grid_uses_filed_keys() {
+        use super::{EditorMode, bulk};
+        let dir = std::env::temp_dir().join(format!("bp-sch-cursor-grid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("top.kicad_sch");
+        let sch = r#"(kicad_sch
+  (version 20250114)
+  (generator "eeschema")
+  (uuid "00000000-0000-0000-0000-000000000001")
+  (paper "A4")
+  (lib_symbols
+    (symbol "Device:R"
+      (property "Reference" "R" (at 0 0 0) (effects (font (size 1.27 1.27))))
+      (property "Value" "R" (at 0 -2 0) (effects (font (size 1.27 1.27))))
+      (symbol "R_1_1"
+        (rectangle (start -1 -2) (end 1 2) (stroke (width 0.254) (type default)) (fill (type none)))
+        (pin passive line (at 0 3.81 270) (length 1.81) (name "~" (effects (font (size 1.27 1.27)))) (number "1" (effects (font (size 1.27 1.27)))))
+      )
+    )
+  )
+  (wire (pts (xy 10 10) (xy 20 10)) (stroke (width 0) (type default)) (uuid "00000000-0000-0000-0000-000000000010"))
+  (bus_entry (at 20 10) (size 2.54 2.54) (stroke (width 0) (type default)) (uuid "00000000-0000-0000-0000-000000000011"))
+  (symbol (lib_id "Device:R") (at 40 20 0) (unit 1) (in_bom yes) (on_board yes) (uuid "00000000-0000-0000-0000-000000000012")
+    (property "Reference" "R1" (at 42 18 0) (effects (font (size 1.27 1.27))))
+    (property "Value" "10k" (at 42 22 0) (effects (font (size 1.27 1.27))))
+  )
+  (netclass_flag "Power" (at 15 10 0) (length 2.54) (effects (font (size 1.27 1.27))) (uuid "00000000-0000-0000-0000-000000000013")
+    (property "Netclass" "Power" (at 15 8 0) (effects (font (size 1.27 1.27))))
+  )
+  (rule_area (polyline (pts (xy 5 5) (xy 25 5) (xy 25 15) (xy 5 15) (xy 5 5)) (stroke (width 0.15) (type dash)) (fill (type none)) (uuid "00000000-0000-0000-0000-000000000014")))
+  (polyline (pts (xy 60 10) (xy 70 10) (xy 70 20)) (stroke (width 0.2) (type default)) (uuid "00000000-0000-0000-0000-000000000015"))
+)"#;
+        std::fs::write(&path, sch).unwrap();
+        let mut doc = crate::engine::Document::open(&path).unwrap();
+        let scene = doc.scene().unwrap();
+        let mut ids: std::collections::BTreeSet<u64> = scene.items().iter().map(|i| i.id).filter(|&id| id != 0).collect();
+        ids.extend(scene.pieces.iter().map(|p| p.1));
+        let find_key = |doc: &mut crate::engine::Document, want: &str| {
+            ids.iter().copied().find(|&id| doc.filed(id).ok().is_some_and(|f| f.key == want))
+        };
+        let wire_id = find_key(&mut doc, "wire").expect("wire");
+        let bus_entry_id = find_key(&mut doc, "bus_entry").expect("bus_entry");
+        let sym_id = find_key(&mut doc, "symbol").expect("symbol");
+        let prop_id = find_key(&mut doc, "property").expect("property (Reference field)");
+        let dir_id = find_key(&mut doc, "netclass_flag").or_else(|| find_key(&mut doc, "directive_label")).expect("directive");
+        let area_id = find_key(&mut doc, "rule_area").expect("rule_area");
+        let poly_id = find_key(&mut doc, "polyline").expect("polyline");
+        let mut ov = bulk::GridOverrides::for_mode(EditorMode::Schematic);
+        ov.wires = Some(0.254);
+        ov.connected = Some(1.27);
+        ov.text = Some(0.254);
+        ov.graphics = Some(0.635);
+        assert_eq!(super::schematic_selection_cursor_grid(&mut doc, &[wire_id], ov, true, 1.27), 0.254);
+        assert_eq!(super::schematic_selection_cursor_grid(&mut doc, &[bus_entry_id], ov, true, 1.27), 0.254);
+        assert_eq!(super::schematic_selection_cursor_grid(&mut doc, &[sym_id], ov, true, 1.27), 1.27);
+        assert_eq!(super::schematic_selection_cursor_grid(&mut doc, &[prop_id], ov, true, 1.27), 0.254);
+        assert_eq!(super::schematic_selection_cursor_grid(&mut doc, &[dir_id], ov, true, 1.27), 1.27);
+        assert_eq!(super::schematic_selection_cursor_grid(&mut doc, &[area_id], ov, true, 1.27), 1.27);
+        assert_eq!(super::schematic_selection_cursor_grid(&mut doc, &[poly_id], ov, true, 1.27), 0.635);
+        assert_eq!(super::schematic_selection_cursor_grid(&mut doc, &[wire_id, sym_id], ov, true, 1.27), 1.27);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Map a schematic item's file key (`Document::filed(id)?.key`) to its effective grid override
+/// (`ee_grid_helper.cpp:823-857,881`).
+fn schematic_key_grid(key: &str, overrides: bulk::GridOverrides, current_mm: f64) -> f64 {
+    match key {
+        "wire" | "bus" | "bus_entry" | "junction" => overrides.wires.unwrap_or(current_mm),
+        "symbol" | "pin" | "label" | "global_label" | "hierarchical_label" | "netclass_flag"
+        | "directive_label" | "rule_area" | "sheet" | "no_connect" => {
+            overrides.connected.unwrap_or(current_mm)
+        }
+        "text" | "property" => overrides.text.unwrap_or(current_mm),
+        "text_box" | "polyline" | "line" | "rectangle" | "circle" | "arc" | "bezier" | "image" => {
+            overrides.graphics.unwrap_or(current_mm)
+        }
+        _ => current_mm,
+    }
+}
+
+/// Resolve the schematic keyboard cursor grid from real `Document::filed(id)?.key` values,
+/// taking the maximum effective spacing across selected items.
+fn schematic_selection_cursor_grid(
+    doc: &mut Document,
+    selection: &[u64],
+    overrides: bulk::GridOverrides,
+    overrides_on: bool,
+    current_mm: f64,
+) -> f64 {
+    if !overrides_on || selection.is_empty() {
+        return current_mm;
+    }
+    let mut best: f64 = 0.0;
+    for &id in selection {
+        let g = doc
+            .filed(id)
+            .ok()
+            .map(|f| schematic_key_grid(&f.key, overrides, current_mm))
+            .unwrap_or(current_mm);
+        best = best.max(g);
+    }
+    if best > 0.0 { best } else { current_mm }
+}
+
+/// Resolve the grid step for keyboard cursor control from the active selection when grid overrides
+/// are enabled (`grid_helper.cpp:494-507`), taking the maximum effective spacing across selected items
+/// (where a disabled/blank category override contributes `current_mm` and never falls through).
+fn selection_cursor_grid(
+    mode: EditorMode,
+    scene: &Scene,
+    selection: &[u64],
+    overrides: bulk::GridOverrides,
+    overrides_on: bool,
+    current_mm: f64,
+) -> f64 {
+    if !overrides_on || selection.is_empty() {
+        return current_mm;
+    }
+    let sel: HashSet<u64> = selection.iter().copied().collect();
+    let mut by_id: HashMap<u64, u16> = HashMap::new();
+    let items = scene.items();
+    for (i, item) in items.iter().enumerate() {
+        if sel.contains(&item.id) {
+            *by_id.entry(item.id).or_default() |= scene.classes.get(i).copied().unwrap_or(0);
+        }
+    }
+    for &(shape_idx, piece_id) in scene.pieces.iter() {
+        if sel.contains(&piece_id) {
+            *by_id.entry(piece_id).or_default() |= scene.classes.get(shape_idx as usize).copied().unwrap_or(0);
+        }
+    }
+    if by_id.is_empty() {
+        return current_mm;
+    }
+    let mut best: f64 = 0.0;
+    for cls in by_id.into_values() {
+        let item_grid = if mode == EditorMode::Pcb {
+            if cls & canvas::class::VIAS != 0 {
+                overrides.vias.unwrap_or(current_mm)
+            } else if cls & canvas::class::TRACKS != 0 {
+                overrides.tracks.unwrap_or(current_mm)
+            } else if cls & (canvas::class::PADS | canvas::class::FRONT | canvas::class::BACK) != 0 {
+                overrides.connected.unwrap_or(current_mm)
+            } else if cls & (canvas::class::TEXT | canvas::class::REFERENCES | canvas::class::VALUES) != 0 {
+                overrides.text.unwrap_or(current_mm)
+            } else if cls & canvas::class::ZONES != 0 {
+                current_mm
+            } else {
+                overrides.graphics.unwrap_or(current_mm)
+            }
+        } else if cls & (canvas::class::TEXT | canvas::class::REFERENCES | canvas::class::VALUES | canvas::class::DIRECTIVES) != 0 {
+            overrides.text.unwrap_or(current_mm)
+        } else if cls & canvas::class::TRACKS != 0 {
+            overrides.wires.unwrap_or(current_mm)
+        } else if cls & (canvas::class::FRONT | canvas::class::BACK | canvas::class::PADS) != 0 {
+            overrides.connected.unwrap_or(current_mm)
+        } else {
+            overrides.graphics.unwrap_or(current_mm)
+        };
+        best = best.max(item_grid);
+    }
+    if best > 0.0 { best } else { current_mm }
+}
+
+#[cfg(test)]
+mod editor_for_tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    #[test]
+    fn editor_for_matches_kicad_extensions_case_insensitively() {
+        assert_eq!(editor_for(Path::new("LM1117-3.3.KICAD_MOD")), Ok(EditorMode::Footprint));
+        assert_eq!(editor_for(Path::new("X.KiCad_Sym")), Ok(EditorMode::Symbol));
+        assert_eq!(editor_for(Path::new("board.KICAD_PCB")), Ok(EditorMode::Pcb));
+        assert_eq!(editor_for(Path::new("sheet.KiCad_Sch")), Ok(EditorMode::Schematic));
+        assert!(editor_for(Path::new("LM1117-3.3")).is_err());
+    }
+
+    #[test]
+    fn resolve_symbol_lib_id_for_sheet_handles_ancestors_shadowing_and_embedded_diff() {
+        let dir = std::env::temp_dir().join(format!("bp-add-sym-libid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub = dir.join("sub");
+        let outside = dir.join("outside");
+        let symdir = dir.join("Pack.kicad_symdir");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&symdir).unwrap();
+        let packed = dir.join("Vendor.kicad_sym");
+        let unreg = outside.join("Unregistered.kicad_sym");
+        let unpacked_leaf = symdir.join("Leaf.kicad_sym");
+        std::fs::write(&packed, "(kicad_symbol_lib)").unwrap();
+        std::fs::write(&unreg, "(kicad_symbol_lib)").unwrap();
+        std::fs::write(&unpacked_leaf, "(kicad_symbol_lib)").unwrap();
+
+        // Project sym-lib-table in ancestor dir `dir/` is found from child sheet dir `dir/sub/`.
+        std::fs::write(
+            dir.join("sym-lib-table"),
+            r#"(sym_lib_table
+                (lib (name "Local")(type "KiCad")(uri "${KIPRJMOD}/Vendor.kicad_sym")(options "")(descr ""))
+                (lib (name "TeamPack")(type "KiCad")(uri "${KIPRJMOD}/Pack.kicad_symdir")(options "")(descr ""))
+            )"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            resolve_symbol_lib_id_for_sheet(&sub, &packed, "R_Small").unwrap(),
+            "Local:R_Small"
+        );
+        assert_eq!(
+            resolve_symbol_lib_id_for_sheet(&sub, &unpacked_leaf, "Leaf").unwrap(),
+            "TeamPack:Leaf"
+        );
+        // Unregistered library must be refused (no silent stem fallback).
+        assert!(resolve_symbol_lib_id_for_sheet(&sub, &unreg, "X").is_err());
+
+        // Embedded older copy vs newer saved library -> refused; identical copy -> ok.
+        let old_sch = crate::editors::sexpr::parse(
+            r#"(kicad_sch (version 20241209) (lib_symbols
+                (symbol "Local:R_Small"
+                    (in_bom yes)
+                    (on_board yes)
+                    (property "Reference" "R" (at 0 0 0) (id 0))
+                    (property "Value" "R_Small" (at 0 0 0) (id 1))
+                    (property "Datasheet" "~" (at 0 0 0) (id 2))
+                    (property "Vendor" "~" (at 0 0 0) (id 3))
+                    (symbol "R_Small_1_1"
+                        (pin passive line (at 0 2.54 270) (length 1.27) (name "~") (number "1"))
+                    )
+                )
+            ))"#,
+        )
+        .unwrap();
+        // Equivalent modern library: "~" on every field (including custom) and pin name/number
+        // in <20250318 schematic equals "" in 20261130 library; missing default flags match.
+        let same_lib = crate::editors::sexpr::parse(
+            r#"(symbol "R_Small"
+                (in_pos_files yes)
+                (duplicate_pin_numbers_are_jumpers no)
+                (embedded_fonts no)
+                (property "Reference" "R" (at 0 0 0) (show_name no) (do_not_autoplace no) (hide no))
+                (property "Value" "R_Small" (at 0 0 0))
+                (property "Datasheet" "" (at 0 0 0))
+                (property "Vendor" "" (at 0 0 0))
+                (symbol "R_Small_1_1"
+                    (pin passive line (at 0 2.54 270) (length 1.27) (name "") (number "1"))
+                )
+            )"#,
+        )
+        .unwrap();
+        assert!(check_embedded_symbol_matches(&old_sch, "Local:R_Small", &same_lib, 20261130).is_ok());
+
+        // KiCad-saved PWR_FLAG with empty PWR_FLAG_1_1, (power global), and property-level (hide yes)
+        // must match stock (power) with effects-level hide and no empty unit.
+        let pwr_sch = crate::editors::sexpr::parse(
+            r##"(kicad_sch (version 20261130) (lib_symbols
+                (symbol "power:PWR_FLAG"
+                    (power global)
+                    (in_bom yes)
+                    (on_board yes)
+                    (in_pos_files yes)
+                    (embedded_fonts no)
+                    (property "Reference" "#FLG" (at 0 0 0) (effects (font (size 1.27 1.27))) (hide yes))
+                    (symbol "PWR_FLAG_0_1"
+                        (pin power_out line (at 0 0 90) (length 0) (name "pwr") (number "1"))
+                    )
+                    (symbol "PWR_FLAG_1_1")
+                )
+            ))"##,
+        )
+        .unwrap();
+        let pwr_lib = crate::editors::sexpr::parse(
+            r##"(symbol "PWR_FLAG"
+                (power)
+                (property "Reference" "#FLG" (at 0 0 0) (effects (font (size 1.27 1.27)) (hide yes)))
+                (symbol "PWR_FLAG_0_1"
+                    (pin power_out line (at 0 0 90) (length 0) (name "pwr") (number "1"))
+                )
+            )"##,
+        )
+        .unwrap();
+        assert!(check_embedded_symbol_matches(&pwr_sch, "power:PWR_FLAG", &pwr_lib, 20261130).is_ok());
+
+        // Empty unit 2 (`X_2_1`) changes unit count from 1 to 2 and MUST refuse against a 1-unit embedded copy.
+        let one_unit_sch = crate::editors::sexpr::parse(
+            r#"(kicad_sch (version 20261130) (lib_symbols
+                (symbol "Local:X"
+                    (symbol "X_0_1" (pin passive line (at 0 0 0) (length 1) (name "A") (number "1")))
+                )
+            ))"#,
+        )
+        .unwrap();
+        let two_unit_lib = crate::editors::sexpr::parse(
+            r#"(symbol "X"
+                (symbol "X_0_1" (pin passive line (at 0 0 0) (length 1) (name "A") (number "1")))
+                (symbol "X_2_1")
+            )"#,
+        )
+        .unwrap();
+        assert!(check_embedded_symbol_matches(&one_unit_sch, "Local:X", &two_unit_lib, 20261130).is_err());
+
+        // Every placement-relevant change must be refused:
+        // Reference R -> U, in_bom yes -> no, deleted Vendor, hidden pin 1, literal "~" in modern lib.
+        for changed in [
+            r#"(symbol "R_Small" (property "Reference" "U" (at 0 0 0)) (property "Value" "R_Small" (at 0 0 0)) (property "Datasheet" "" (at 0 0 0)) (property "Vendor" "" (at 0 0 0)) (symbol "R_Small_1_1" (pin passive line (at 0 2.54 270) (length 1.27) (name "") (number "1"))))"#,
+            r#"(symbol "R_Small" (in_bom no) (property "Reference" "R" (at 0 0 0)) (property "Value" "R_Small" (at 0 0 0)) (property "Datasheet" "" (at 0 0 0)) (property "Vendor" "" (at 0 0 0)) (symbol "R_Small_1_1" (pin passive line (at 0 2.54 270) (length 1.27) (name "") (number "1"))))"#,
+            r#"(symbol "R_Small" (property "Reference" "R" (at 0 0 0)) (property "Value" "R_Small" (at 0 0 0)) (property "Datasheet" "" (at 0 0 0)) (symbol "R_Small_1_1" (pin passive line (at 0 2.54 270) (length 1.27) (name "") (number "1"))))"#,
+            r#"(symbol "R_Small" (property "Reference" "R" (at 0 0 0)) (property "Value" "R_Small" (at 0 0 0)) (property "Datasheet" "" (at 0 0 0)) (property "Vendor" "" (at 0 0 0)) (symbol "R_Small_1_1" (pin passive line (at 0 2.54 270) (length 1.27) (hide yes) (name "") (number "1"))))"#,
+            r#"(symbol "R_Small" (property "Reference" "R" (at 0 0 0)) (property "Value" "R_Small" (at 0 0 0)) (property "Datasheet" "" (at 0 0 0)) (property "Vendor" "" (at 0 0 0)) (symbol "R_Small_1_1" (pin passive line (at 0 2.54 270) (length 1.27) (name "~") (number "1"))))"#,
+        ] {
+            let parsed = crate::editors::sexpr::parse(changed).unwrap();
+            assert!(
+                check_embedded_symbol_matches(&old_sch, "Local:R_Small", &parsed, 20261130).is_err(),
+                "expected mismatch for {changed}"
+            );
+        }
+        assert!(check_embedded_symbol_matches(&old_sch, "Local:Other", &same_lib, 20261130).is_ok());
+
+        // Footprint board-insert table lookup: registered resolves, unregistered outside table refuses.
+        let pretty = dir.join("MyFp.pretty");
+        let outside_pretty = outside.join("Unreg.pretty");
+        std::fs::create_dir_all(&pretty).unwrap();
+        std::fs::create_dir_all(&outside_pretty).unwrap();
+        let fp_reg = pretty.join("QFN8.kicad_mod");
+        let fp_unreg = outside_pretty.join("Loose.kicad_mod");
+        std::fs::write(&fp_reg, r#"(footprint "QFN8")"#).unwrap();
+        std::fs::write(&fp_unreg, r#"(footprint "Loose")"#).unwrap();
+        std::fs::write(
+            dir.join("fp-lib-table"),
+            r#"(fp_lib_table (lib (name "LocalFp")(type "KiCad")(uri "${KIPRJMOD}/MyFp.pretty")(options "")(descr "")))"#,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_footprint_lib_id_for_board(&dir, &fp_reg).unwrap(),
+            "LocalFp:QFN8"
+        );
+        assert!(resolve_footprint_lib_id_for_board(&dir, &fp_unreg).is_err());
+
+        // Active placement mode must block a second insert even before the first click,
+        // and allow insert again after Esc/cancel.
+        let mut tools = Tools::default();
+        assert!(!sheet_busy_for_insert(&tools));
+        tools.set_mode(Mode::PlaceFootprint("LocalFp:QFN8".into()));
+        assert!(sheet_busy_for_insert(&tools));
+        tools.cancel();
+        assert!(!sheet_busy_for_insert(&tools));
+        tools.set_mode(Mode::PlaceSymbol("Local:R_Small".into()));
+        assert!(sheet_busy_for_insert(&tools));
+        tools.cancel();
+        assert!(!sheet_busy_for_insert(&tools));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_library_table_and_open_targets_handles_project_global_and_unsaved() {
+        let root = std::env::temp_dir().join(format!(
+            "kb_lib_table_open_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let proj = root.join("proj");
+        let pretty = proj.join("Local.pretty");
+        let standalone = root.join("standalone");
+        std::fs::create_dir_all(&pretty).unwrap();
+        std::fs::create_dir_all(&standalone).unwrap();
+        std::fs::write(proj.join("demo.kicad_pro"), "{}").unwrap();
+        let fp = pretty.join("R.kicad_mod");
+        std::fs::write(&fp, "(footprint \"R\")").unwrap();
+        let loose = standalone.join("Parts.kicad_sym");
+        std::fs::write(&loose, "(kicad_symbol_lib)").unwrap();
+        let global_path = root.join("global").join("sym-lib-table");
+
+        let bounded_nearest = |dir: &Path| {
+            dir.ancestors()
+                .take_while(|d| d.starts_with(&root))
+                .find(|d| dir_has_kicad_pro(d))
+                .map(Path::to_path_buf)
+        };
+
+        // Sheet in subfolder of loaded project resolves to project root, NOT subfolder.
+        let sub = proj.join("sheets");
+        std::fs::create_dir_all(&sub).unwrap();
+        assert_eq!(
+            resolve_library_table_path_with(
+                "sym-lib-table",
+                Some(&sub),
+                Some(&proj),
+                None,
+                bounded_nearest,
+                || Ok(global_path.clone()),
+            )
+            .unwrap(),
+            proj.join("sym-lib-table")
+        );
+        // Sheet opened from ANOTHER project outside loaded project resolves to that project's root.
+        let other_proj = root.join("other_proj");
+        let other_sub = other_proj.join("sub");
+        std::fs::create_dir_all(&other_sub).unwrap();
+        std::fs::write(other_proj.join("other.kicad_pro"), "{}").unwrap();
+        assert_eq!(
+            resolve_library_table_path_with(
+                "sym-lib-table",
+                Some(&other_sub),
+                Some(&proj),
+                None,
+                bounded_nearest,
+                || Ok(global_path.clone()),
+            )
+            .unwrap(),
+            other_proj.join("sym-lib-table")
+        );
+        // Library inside a project folder (grandparent has .kicad_pro) picks project table.
+        assert_eq!(
+            resolve_library_table_path_with(
+                "fp-lib-table",
+                None,
+                None,
+                Some(&fp),
+                bounded_nearest,
+                || Ok(global_path.clone()),
+            )
+            .unwrap(),
+            proj.join("fp-lib-table")
+        );
+        // Standalone library with no .kicad_pro file (even if a directory ends in .kicad_pro)
+        // falls back to global table, immune to stray .kicad_pro files above `root`.
+        std::fs::create_dir_all(standalone.join("fake.kicad_pro")).unwrap();
+        assert_eq!(
+            resolve_library_table_path_with(
+                "sym-lib-table",
+                None,
+                None,
+                Some(&loose),
+                bounded_nearest,
+                || Ok(global_path.clone()),
+            )
+            .unwrap(),
+            global_path
+        );
+
+        // Text editor command resolution respects KiCad setting, $VISUAL/$EDITOR, and platform defaults.
+        use super::symbol_browser::HostPlatform;
+        assert_eq!(
+            resolve_text_editor_command(
+                Some("/usr/bin/open -e"),
+                Some("vim"),
+                None,
+                HostPlatform::Linux
+            )
+            .unwrap(),
+            ("/usr/bin/open".into(), vec!["-e".into()])
+        );
+        assert_eq!(
+            resolve_text_editor_command(
+                Some("\"/opt/My Editor/ed\" --wait"),
+                None,
+                None,
+                HostPlatform::Linux
+            )
+            .unwrap(),
+            ("/opt/My Editor/ed".into(), vec!["--wait".into()])
+        );
+        assert_eq!(
+            resolve_text_editor_command(
+                Some(r"C:\Program Files\Notepad++\notepad++.exe"),
+                None,
+                None,
+                HostPlatform::Windows
+            )
+            .unwrap(),
+            (r"C:\Program Files\Notepad++\notepad++.exe".into(), Vec::new())
+        );
+        // Existing file path with spaces stays unsplit on Linux/macOS too.
+        let spaced_ed = root.join("my editor");
+        std::fs::write(&spaced_ed, "#!/bin/sh\n").unwrap();
+        let spaced_str = spaced_ed.to_string_lossy().into_owned();
+        assert_eq!(
+            resolve_text_editor_command(Some(&spaced_str), None, None, HostPlatform::Linux)
+                .unwrap(),
+            (spaced_str, Vec::new())
+        );
+        assert_eq!(
+            resolve_text_editor_command(None, None, Some("code -w"), HostPlatform::Linux).unwrap(),
+            ("code".into(), vec!["-w".into()])
+        );
+        assert_eq!(
+            resolve_text_editor_command(None, None, None, HostPlatform::MacOs).unwrap(),
+            ("/usr/bin/open".into(), vec!["-e".into()])
+        );
+        assert_eq!(
+            resolve_text_editor_command(None, None, None, HostPlatform::Windows).unwrap(),
+            ("notepad.exe".into(), Vec::new())
+        );
+        assert!(resolve_text_editor_command(None, None, None, HostPlatform::Linux).is_err());
+
+        // Open Directory / Open With Text Editor resolve existing paths and refuse unsaved ones.
+        assert_eq!(resolve_library_open_target(&fp, true).unwrap(), pretty);
+        assert_eq!(resolve_library_open_target(&fp, false).unwrap(), fp);
+        let unsaved = root.join("missing").join("New.kicad_sym");
+        assert!(resolve_library_open_target(&unsaved, true).is_err());
+        assert!(resolve_library_open_target(&unsaved, false).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn direct_copper_layer_switch_checks_stack_and_palette_ids() {
+        let two_layer = vec![
+            LayerInfo { id: 0, name: "F.Cu".into(), color: 0, copper: true },
+            LayerInfo { id: 2, name: "B.Cu".into(), color: 0, copper: true },
+            LayerInfo { id: 32, name: "F.SilkS".into(), color: 0, copper: false },
+        ];
+        assert_eq!(direct_copper_layer_target(Command::FrontLayer, &two_layer), Ok("F.Cu".into()));
+        assert_eq!(direct_copper_layer_target(Command::BackLayer, &two_layer), Ok("B.Cu".into()));
+        assert!(direct_copper_layer_target(Command::InnerLayer(1), &two_layer).is_err());
+        assert!(direct_copper_layer_target(Command::InnerLayer(0), &two_layer).is_err());
+        assert!(direct_copper_layer_target(Command::InnerLayer(31), &two_layer).is_err());
+
+        let four_layer = vec![
+            LayerInfo { id: 0, name: "F.Cu".into(), color: 0, copper: true },
+            LayerInfo { id: 4, name: "In1.Cu".into(), color: 0, copper: true },
+            LayerInfo { id: 6, name: "In2.Cu".into(), color: 0, copper: true },
+            LayerInfo { id: 2, name: "B.Cu".into(), color: 0, copper: true },
+            // Non-copper layer with a colliding name must not match.
+            LayerInfo { id: 99, name: "In3.Cu".into(), color: 0, copper: false },
+        ];
+        assert_eq!(direct_copper_layer_target(Command::InnerLayer(1), &four_layer), Ok("In1.Cu".into()));
+        assert_eq!(direct_copper_layer_target(Command::InnerLayer(2), &four_layer), Ok("In2.Cu".into()));
+        assert!(direct_copper_layer_target(Command::InnerLayer(3), &four_layer).is_err());
+
+        // Palette IDs map to FrontLayer, BackLayer, and InnerLayer(1..=30).
+        assert!(matches!(palette("view.layer_top"), Some(Entry::Run(Command::FrontLayer))));
+        assert!(matches!(palette("view.layer_bottom"), Some(Entry::Run(Command::BackLayer))));
+        assert!(matches!(palette("view.layer_inner_1"), Some(Entry::Run(Command::InnerLayer(1)))));
+        assert!(matches!(palette("view.layer_inner_30"), Some(Entry::Run(Command::InnerLayer(30)))));
+        for bad in ["view.layer_inner_0", "view.layer_inner_01", "view.layer_inner_31", "view.layer_inner_x"] {
+            assert!(palette(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn fill_completion_warning_preserves_unruled_caution() {
+        let ov = "Filled selected zone(s). B on F.Cu now overlaps it. Select those too, or use Fill All Zones.";
+        let both = KicadBloodPane::fill_completion_warning(true, false, Some(ov));
+        assert!(both.starts_with(ov));
+        assert!(both.contains("Filled without project clearance rules. Refill in KiCad and run DRC before fabrication."));
+        assert_eq!(
+            KicadBloodPane::fill_completion_warning(true, true, Some(ov)),
+            format!("{ov} Run DRC afterwards.")
+        );
+        assert!(KicadBloodPane::fill_completion_warning(true, true, None).contains("Selected zone(s) filled."));
+        assert!(KicadBloodPane::fill_completion_warning(true, false, None).contains("without project clearance rules"));
+        assert!(KicadBloodPane::fill_completion_warning(false, true, None).contains("Zones filled."));
+        assert!(KicadBloodPane::fill_completion_warning(false, false, None).contains("without project clearance rules"));
+    }
+
+    #[test]
+    fn design_block_project_dir_finds_parent_kicad_pro_from_subfolder_sheet() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        let sub = proj.join("sheets/power");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(proj.join("demo.kicad_pro"), "{}").unwrap();
+        let child = sub.join("reg.kicad_sch");
+        std::fs::write(&child, "(kicad_sch)").unwrap();
+
+        assert_eq!(
+            resolve_design_block_project_dir(None, Some(&child)),
+            Some(proj.clone())
+        );
+        assert_eq!(
+            resolve_design_block_project_dir(Some(&proj.join("demo.kicad_pro")), Some(&child)),
+            Some(proj)
+        );
+    }
+
+    #[test]
+    #[ignore = "requires the real Blood library"]
+    fn real_engine_expand_group_selection_survives_refresh_and_keeps_only_group_leaves() {
+        let dir = tempfile::tempdir().unwrap();
+        let pcb = dir.path().join("sel_group.kicad_pcb");
+        std::fs::write(
+            &pcb,
+            r#"(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.0")
+              (general (thickness 1.6)) (paper "A4")
+              (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (5 "F.SilkS" user))
+              (setup (pad_to_mask_clearance 0))
+              (segment (start 10 10) (end 20 10) (width 0.25) (layer "F.Cu") (net 0) (uuid "11111111-0000-4000-8000-000000000001"))
+              (segment (start 10 15) (end 20 15) (width 0.25) (layer "F.Cu") (net 0) (uuid "11111111-0000-4000-8000-000000000002"))
+              (segment (start 10 25) (end 20 25) (width 0.25) (layer "F.Cu") (net 0) (uuid "11111111-0000-4000-8000-000000000003"))
+              (group "G" (uuid "11111111-0000-4000-8000-000000000099")
+                (members "11111111-0000-4000-8000-000000000001" "11111111-0000-4000-8000-000000000002")))"#,
+        )
+        .unwrap();
+        let mut sheet = super::Sheet::new(super::Sheet::load(&pcb, None).unwrap());
+        let id1 = sheet.doc.find("11111111-0000-4000-8000-000000000001").unwrap();
+        let id2 = sheet.doc.find("11111111-0000-4000-8000-000000000002").unwrap();
+        let id3 = sheet.doc.find("11111111-0000-4000-8000-000000000003").unwrap();
+        let gid = sheet.doc.find("11111111-0000-4000-8000-000000000099").unwrap();
+
+        // Group ID in `made`: expands to group's visible leaves and survives Sheet::refresh().
+        sheet.tools.selection = KicadBloodPane::expand_group_selection(&mut sheet.doc, &[gid]).into_iter().collect();
+        sheet.refresh().unwrap();
+        assert_eq!(sheet.tools.selection.len(), 2);
+        assert!(sheet.tools.selection.contains(&id1) && sheet.tools.selection.contains(&id2));
+        assert!(!sheet.tools.selection.contains(&id3) && !sheet.tools.selection.contains(&gid));
+
+        // Non-group item ID in `made`: stays unchanged.
+        sheet.tools.selection = KicadBloodPane::expand_group_selection(&mut sheet.doc, &[id3]).into_iter().collect();
+        sheet.refresh().unwrap();
+        assert_eq!(sheet.tools.selection.len(), 1);
+        assert!(sheet.tools.selection.contains(&id3));
+    }
+
+    #[test]
+    fn specctra_import_together_single_undo_and_atomic_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ses_undo.kicad_pcb");
+        let pcb = r#"(kicad_pcb
+  (version 20261031)
+  (generator "pcbnew")
+  (general (thickness 1.6))
+  (paper "A4")
+  (layers
+    (0 "F.Cu" signal)
+    (2 "B.Cu" signal)
+    (44 "Edge.Cuts" user)
+  )
+  (setup (pad_to_mask_clearance 0))
+  (net 0 "")
+  (net 1 "SIG")
+  (footprint "R_0603"
+    (layer "F.Cu")
+    (uuid "00000000-0000-0000-0000-000000000001")
+    (at 10 10)
+    (property "Reference" "R1" (at 0 0 0) (layer "F.SilkS") (uuid "00000000-0000-0000-0000-000000000002"))
+    (property "Value" "10k" (at 0 1 0) (layer "F.Fab") (uuid "00000000-0000-0000-0000-000000000003"))
+  )
+  (segment (start 0 0) (end 10 0) (width 0.25) (layer "F.Cu") (net 1) (uuid "00000000-0000-0000-0000-000000000010"))
+)"#;
+        std::fs::write(&path, pcb).unwrap();
+        let mut doc = crate::engine::Document::open(&path).unwrap();
+        let fp_id = doc.find("00000000-0000-0000-0000-000000000001").unwrap();
+        let seg_id = doc.find("00000000-0000-0000-0000-000000000010").unwrap();
+        let orig_text = doc.text().unwrap();
+        let orig_last = doc.history().last();
+
+        // 1. Delete + Move + Rotate + Paste inside steps::together -> ONE Undo restores all, ONE Redo reapplies all.
+        let paste_clip = "(kicad_pcb (version 20261031) (segment (start 1 2) (end 5 2) (width 0.25) (layer \"F.Cu\") (net \"SIG\") (uuid \"00000000-0000-0000-0000-000000000020\")))".to_string();
+        let batch = vec![
+            Edit::Delete { ids: vec![seg_id] },
+            Edit::Move { ids: vec![fp_id], delta: [2.0, 1.0] },
+            Edit::Rotate { ids: vec![fp_id], center: [12.0, 11.0], degrees: 90.0 },
+            Edit::Paste { text: paste_clip, from: [0.; 2], to: [0.; 2], numbers: None },
+        ];
+        {
+            let _turn = crate::engine::person_turn();
+            crate::engine::steps::together(|| {
+                for edit in &batch {
+                    doc.apply(edit).unwrap();
+                }
+            });
+        }
+        let after_import = doc.text().unwrap();
+        assert_ne!(after_import, orig_text);
+        assert!(after_import.contains("(start 1 2)") && after_import.contains("(end 5 2)"));
+        assert!(!after_import.contains("00000000-0000-0000-0000-000000000010"));
+
+        let step = doc.history().at(false).expect("grouped step id");
+        assert_ne!(Some(step), orig_last);
+        // Simulate pane/history.rs single Undo action (undoes all entries sharing `step`).
+        while doc.history().at(false) == Some(step) {
+            doc.undo().unwrap();
+        }
+        assert_eq!(doc.text().unwrap(), orig_text, "one Undo step must restore the entire pre-import board");
+        assert_eq!(doc.history().last(), orig_last);
+
+        // Simulate pane/history.rs single Redo action (reapplies all entries sharing `step`).
+        assert_eq!(doc.history().at(true), Some(step));
+        while doc.history().at(true) == Some(step) {
+            doc.redo().unwrap();
+        }
+        assert_eq!(doc.text().unwrap(), after_import, "one Redo step must reapply the entire import");
+
+        // Undo back to clean baseline before testing mid-batch error rollback.
+        while doc.history().at(false) == Some(step) {
+            doc.undo().unwrap();
+        }
+        assert_eq!(doc.text().unwrap(), orig_text);
+        let baseline_last = doc.history().last();
+
+        // 2. Forced error after Delete + Move -> rollback restores original text, selection,
+        //    history().last(), and leaves no Redo of the failed import.
+        let fp_id = doc.find("00000000-0000-0000-0000-000000000001").unwrap();
+        let seg_id = doc.find("00000000-0000-0000-0000-000000000010").unwrap();
+        let mut selection: std::collections::HashSet<u64> = [fp_id].into_iter().collect();
+        let saved_selection = selection.clone();
+        selection.clear();
+        let failing_batch = vec![
+            Edit::Delete { ids: vec![seg_id] },
+            Edit::Move { ids: vec![fp_id], delta: [3.0, -2.0] },
+            Edit::Move { ids: vec![999_999_999], delta: [1.0, 0.0] },
+        ];
+        let err = {
+            let _turn = crate::engine::person_turn();
+            crate::engine::steps::together(|| {
+                for edit in &failing_batch {
+                    if let Err(e) = doc.apply(edit) {
+                        rollback_together_step(&mut doc, baseline_last).unwrap();
+                        selection = saved_selection.clone();
+                        return Err(e);
+                    }
+                }
+                Ok(())
+            })
+        };
+        assert!(err.is_err(), "invalid item id must fail mid-batch");
+        assert_eq!(doc.text().unwrap(), orig_text, "failed batch must restore original board text");
+        assert_eq!(doc.history().last(), baseline_last, "failed batch must restore history().last()");
+        assert_eq!(doc.history().at(true), None, "take_back must leave no Redo of the failed import");
+        assert_eq!(selection, [fp_id].into_iter().collect(), "failed batch must restore pre-import selection");
+    }
+
+    #[test]
+    fn convert_image_to_outlines_form_maps_aliases_to_canonical_and_rejects_empty() {
+        let brd = crate::editors::sexpr::parse(
+            r#"(kicad_pcb (layers (0 "F.Cu" signal) (5 "F.SilkS" user "F.Silkscreen") (36 "B.SilkS" user)))"#,
+        )
+        .unwrap();
+        let entries = crate::engine::image_outlines::board_layer_table(&brd);
+        assert!(
+            !entries
+                .iter()
+                .any(|(c, d)| c == "Holes" || d == "Holes" || c == "Zone outlines" || d == "Zone outlines")
+        );
+        let form = bulk::Form::convert_image_to_outlines_form(
+            true,
+            PathBuf::from("demo.kicad_pcb"),
+            1,
+            "00000000-0000-0000-0000-000000000001".into(),
+            entries,
+            1,
+        );
+        let (frac, inv, layer) = form.convert_image_to_outlines_values().unwrap();
+        assert!((frac - 0.5).abs() < 1e-9);
+        assert!(!inv);
+        // Display alias is "F.Silkscreen", but serialized canonical layer MUST be "F.SilkS".
+        assert_eq!(layer.as_deref(), Some("F.SilkS"));
+
+        // Empty layer table on a board must refuse cleanly instead of falling back to an unchecked layer.
+        let empty_form = bulk::Form::convert_image_to_outlines_form(
+            true,
+            PathBuf::from("demo.kicad_pcb"),
+            1,
+            "00000000-0000-0000-0000-000000000001".into(),
+            vec![],
+            0,
+        );
+        assert!(empty_form.convert_image_to_outlines_values().is_err());
+    }
+
+    #[test]
+    fn copper_thieving_zone_builds_on_current_board_and_refuses_older_or_non_copper() {
+        let dir = tempfile::tempdir().unwrap();
+        let corners = vec![[5.0, 5.0], [25.0, 5.0], [25.0, 20.0], [5.0, 20.0]];
+        let mut spec = crate::editors::tools::ZoneSpec::default();
+        spec.thieving = true;
+        spec.net = "GND".into();
+        spec.name = "PowerPour".into();
+        spec.solid = true;
+        spec.layers = vec!["B.Cu".into()];
+        spec.priority = 7;
+
+        // 1. Current 20261031 board: creates single-layer non-electrical thieving zone, Undo/Redo exact.
+        let modern_path = dir.path().join("thieving_new.kicad_pcb");
+        std::fs::write(
+            &modern_path,
+            r#"(kicad_pcb
+  (version 20261031)
+  (generator "pcbnew")
+  (general (thickness 1.6))
+  (paper "A4")
+  (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (37 "F.SilkS" user))
+  (setup (pad_to_mask_clearance 0))
+  (net 0 "")
+  (net 1 "GND")
+)"#,
+        )
+        .unwrap();
+        let mut doc = crate::engine::Document::open(&modern_path).unwrap();
+        let before = doc.text().unwrap();
+        let made = doc
+            .apply(&Edit::Zone {
+                layer: "F.Cu".into(),
+                points: corners.clone(),
+                spec: spec.clone(),
+            })
+            .unwrap();
+        assert_eq!(made.len(), 1);
+        let after = doc.text().unwrap();
+        assert!(after.contains("(mode thieving)"));
+        assert!(after.contains("(thieving"));
+        assert!(after.contains("(connect_pads no"));
+        assert!(after.contains("(layer \"F.Cu\")"));
+        assert!(!after.contains("(layers \"F.Cu\" \"B.Cu\")"));
+        assert!(!after.contains("(net_name \"GND\")"));
+        assert!(!after.contains("(name \"PowerPour\")"));
+        assert!(!after.contains("(priority 7)"));
+
+        doc.undo().unwrap();
+        assert_eq!(doc.text().unwrap(), before);
+        doc.redo().unwrap();
+        assert_eq!(doc.text().unwrap(), after);
+
+        // Non-copper layer must be refused cleanly.
+        assert!(
+            doc.apply(&Edit::Zone {
+                layer: "F.SilkS".into(),
+                points: corners.clone(),
+                spec: spec.clone(),
+            })
+            .is_err()
+        );
+
+        // 2. Older KiCad 10 (20260206) board: refused cleanly, board unchanged.
+        let old_path = dir.path().join("thieving_old.kicad_pcb");
+        std::fs::write(
+            &old_path,
+            r#"(kicad_pcb
+  (version 20260206)
+  (generator "pcbnew")
+  (general (thickness 1.6))
+  (paper "A4")
+  (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+  (setup (pad_to_mask_clearance 0))
+  (net 0 "")
+)"#,
+        )
+        .unwrap();
+        let mut old_doc = crate::engine::Document::open(&old_path).unwrap();
+        let old_before = old_doc.text().unwrap();
+        assert!(
+            old_doc
+                .apply(&Edit::Zone {
+                    layer: "F.Cu".into(),
+                    points: corners,
+                    spec,
+                })
+                .is_err()
+        );
+        assert_eq!(old_doc.text().unwrap(), old_before);
+    }
+
+    #[test]
+    fn copper_thieving_zone_assigns_first_unused_copper_priority_per_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("thieving_priority.kicad_pcb");
+        // B.Cu pour with no priority (defaults to 0), F.Cu pour at priority 2,
+        // rule area at priority 1, and teardrop zone at priority 1.
+        // First F.Cu thieving zone must get priority 1; second draw with the same cloned spec must get 3.
+        std::fs::write(
+            &path,
+            r#"(kicad_pcb
+  (version 20261031)
+  (generator "pcbnew")
+  (general (thickness 1.6))
+  (paper "A4")
+  (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+  (setup (pad_to_mask_clearance 0))
+  (net 0 "")
+  (net 1 "GND")
+  (zone
+    (net 1)
+    (net_name "GND")
+    (layer "B.Cu")
+    (uuid "11111111-1111-1111-1111-111111111111")
+    (hatch edge 0.5)
+    (connect_pads (clearance 0.5))
+    (min_thickness 0.25)
+    (fill (thermal_gap 0.5) (thermal_bridge_width 0.5))
+    (polygon (pts (xy 0 0) (xy 40 0) (xy 40 40) (xy 0 40)))
+  )
+  (zone
+    (net 1)
+    (net_name "GND")
+    (layer "F.Cu")
+    (uuid "22222222-2222-2222-2222-222222222222")
+    (hatch edge 0.5)
+    (priority 2)
+    (connect_pads (clearance 0.5))
+    (min_thickness 0.25)
+    (fill (thermal_gap 0.5) (thermal_bridge_width 0.5))
+    (polygon (pts (xy 0 0) (xy 40 0) (xy 40 40) (xy 0 40)))
+  )
+  (zone
+    (net 0)
+    (net_name "")
+    (layer "F.Cu")
+    (uuid "33333333-3333-3333-3333-333333333333")
+    (hatch full 0.5)
+    (priority 1)
+    (connect_pads (clearance 0))
+    (min_thickness 0.25)
+    (keepout (tracks allowed) (vias allowed) (pads allowed) (copperpour not_allowed) (footprints allowed))
+    (fill (thermal_gap 0.5) (thermal_bridge_width 0.5))
+    (polygon (pts (xy 50 0) (xy 60 0) (xy 60 10) (xy 50 10)))
+  )
+  (zone
+    (net 1)
+    (net_name "GND")
+    (layer "F.Cu")
+    (uuid "44444444-4444-4444-4444-444444444444")
+    (hatch edge 0.5)
+    (priority 1)
+    (attr (teardrop (type padvia)))
+    (connect_pads (clearance 0.2))
+    (min_thickness 0.25)
+    (fill (thermal_gap 0.5) (thermal_bridge_width 0.5))
+    (polygon (pts (xy 70 0) (xy 75 0) (xy 75 5) (xy 70 5)))
+  )
+)"#,
+        )
+        .unwrap();
+
+        let mut doc = crate::engine::Document::open(&path).unwrap();
+        let mut spec = crate::editors::tools::ZoneSpec::default();
+        spec.thieving = true;
+        spec.net = "GND".into();
+        spec.name = "ShouldNotCarry".into();
+        spec.solid = true;
+        spec.layers = vec!["B.Cu".into()];
+        spec.priority = 0;
+
+        let first = doc
+            .apply(&Edit::Zone {
+                layer: "F.Cu".into(),
+                points: vec![[5.0, 5.0], [15.0, 5.0], [15.0, 15.0], [5.0, 15.0]],
+                spec: spec.clone(),
+            })
+            .unwrap();
+        assert_eq!(first.len(), 1);
+        let first_text = doc.text().unwrap();
+        let first_root = crate::editors::sexpr::parse(&first_text).unwrap();
+        let thieving_priorities = |root: &crate::editors::sexpr::Sexpr| -> Vec<u32> {
+            root.all("zone")
+                .filter(|z| z.get("fill").and_then(|f| f.get("mode")).map(|m| m.arg(0)) == Some("thieving".into()))
+                .map(|z| {
+                    z.get("priority")
+                        .and_then(|p| p.num(0))
+                        .map(|v| v.round() as u32)
+                        .unwrap_or(0)
+                })
+                .collect()
+        };
+        assert_eq!(thieving_priorities(&first_root), vec![1]);
+
+        let second = doc
+            .apply(&Edit::Zone {
+                layer: "F.Cu".into(),
+                points: vec![[20.0, 20.0], [30.0, 20.0], [30.0, 30.0], [20.0, 30.0]],
+                spec,
+            })
+            .unwrap();
+        assert_eq!(second.len(), 1);
+        let second_text = doc.text().unwrap();
+        let second_root = crate::editors::sexpr::parse(&second_text).unwrap();
+        assert_eq!(thieving_priorities(&second_root), vec![1, 3]);
+        assert!(!second_text.contains("ShouldNotCarry"));
+    }
 }

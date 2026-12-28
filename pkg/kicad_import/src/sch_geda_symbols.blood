@@ -62,23 +62,27 @@ fn gs_builtin_names() -> Vec<str> {
     ]
 }
 
+/// How many letters have to change to make one name of the other.
 fn gs_edit_distance(a: str, b: str) -> i64 {
-    let m = a.len()
-    let n = b.len()
-    if m == 0 { return n.to_i64() }
-    if n == 0 { return m.to_i64() }
+    let (one, two): (Vec<str>, Vec<str>) = (gs_letters(a), gs_letters(b))
     let prev: Vec<i64> = []
-    for j in 0..=n { prev.push(j.to_i64()) }
-    for i in 1..=m {
-        let cur: Vec<i64> = [i.to_i64()]
-        for j in 1..=n {
-            let cost: i64 = if a.byte(i - 1) == b.byte(j - 1) { 0 } else { 1 }
-            let d = std.num.min(prev[j] + 1, std.num.min(cur[j - 1] + 1, prev[j - 1] + cost))
-            cur.push(d)
+    for j in 0..=two.len() { prev.push(j.to_i64()) }
+    for i in 0..one.len() {
+        let cur: Vec<i64> = [i.to_i64() + 1]
+        for j in 0..two.len() {
+            let cost: i64 = if one[i] == two[j] { 0 } else { 1 }
+            cur.push(std.num.min(prev[j + 1] + 1, std.num.min(cur[j] + 1, prev[j] + cost)))
         }
         prev = move cur
     }
-    prev[n]
+    prev[two.len()]
+}
+
+fn gs_letters(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 1..s.len() + 1 { if i == s.len() || (s.byte(i) & 0xc0) != 0x80 { out.push(s[from..i].clone()); from = i } }
+    out
 }
 
 fn gs_path_parent(p: str) -> str {
@@ -102,28 +106,53 @@ fn gs_path_join(dir: str, leaf: str) -> str {
     if base.ends_with("/") { "$base$clean" } else { "$base/$clean" }
 }
 
+/// The folders in one, in the disk's own order when it tells: KiCad takes them so, and of two files of one name the last counts.
+fn gs_in_disk_order(dir: str, folders: Vec<str>) -> (Vec<str>, bool) needs { std.sys.Fs } {
+    let raw: Vec<std.bytes.Bytes> = []
+    if folders.len() < 2 { return (folders.clone(), true) }
+    // Asked of the system itself, since a layer above it has no answer. Files that are not on the disk are not among its names.
+    let told = provide { std.sys.SystemFs } { std.sys.pal_watch_linux_list_subdirs(std.bytes.of_str(dir), true, mut raw) }
+    if !told { return (folders.clone(), false) }
+    let names: Vec<str> = []
+    for b in raw {
+        let name = (try std.text.from_utf8_slice(b.view_of())).ok() ?? continue
+        if folders.contains(name) { names.push(name.clone()) }
+    }
+    let sorted = names.clone()
+    sorted.sort()
+    if sorted == folders { (names, true) } else { (folders.clone(), false) }
+}
+
+/// Every symbol file below a folder, by name. Two paths with a line break between them: KiCad takes one of the two, and which is up to the disk.
 fn gs_scan_sym_dir(dir: str, depth: i64, mut lib: Map<str, str>) needs { std.sys.Fs } {
     if depth > 20 || dir.is_empty() { return }
-    let entries = std.sys.Fs.list(dir) catch { _ => return }
-    let names: Vec<str> = []
-    for e in entries { names.push(e.name.clone()) }
-    names.sort()
-    for name in names {
-        let full = gs_path_join(dir, name)
+    let folders: Vec<str> = []
+    let found: Map<str, str> = Map.new()
+    for e in std.sys.Fs.list(dir) catch { _ => return } {
+        let full = gs_path_join(dir, e.name)
         if (try std.sys.Fs.stat(full)).ok() is .Some(st) {
-            if st.kind == std.sys.FileKind.Dir {
-                gs_scan_sym_dir(full, depth + 1, mut lib)
-            } else if name.ends_with(".sym") {
-                lib.insert(name.clone(), full)
-            }
+            if st.kind == std.sys.FileKind.Dir { folders.push(e.name.clone()) } else if e.name.ends_with(".sym") { found.insert(e.name.clone(), full) }
         }
     }
+    folders.sort()
+    let own = found.clone()
+    let (order, sure) = gs_in_disk_order(dir, folders)
+    for name in order {
+        let below: Map<str, str> = Map.new()
+        gs_scan_sym_dir(gs_path_join(dir, name), depth + 1, mut below)
+        for leaf in below.keys() {
+            let at = below.lookup(leaf) ?? ""
+            let had = found.lookup(leaf) ?? ""
+            found.insert(leaf.clone(), if had.is_empty() || (sure && !own.contains(leaf)) { at.clone() } else { "$had\n$at" })
+        }
+    }
+    for leaf in found.keys() { lib.insert(leaf.clone(), found.lookup(leaf) ?? "") }
 }
 
 fn gs_parse_rc(rc_path: str, base_dir: str, mut lib: Map<str, str>) needs { std.sys.Fs } {
     let raw = std.sys.Fs.read(rc_path) catch { _ => return }
-    let txt = std.text.from_utf8_slice(raw[0..raw.len()]) ?? return
-    for line in txt.replace("\r\n", "\n").split("\n") {
+    let txt = gs_text(raw) catch { _ => return }
+    for line in gs_lines(txt) {
         let l = line.trim()
         if !l.starts_with("(component-library-search ") && !l.starts_with("(component-library ") { continue }
         let q1 = (try l.find("\"")).ok() ?? continue
@@ -137,9 +166,9 @@ fn gs_parse_rc(rc_path: str, base_dir: str, mut lib: Map<str, str>) needs { std.
 
 fn gs_parse_lepton_conf(conf_path: str, base_dir: str, mut lib: Map<str, str>) needs { std.sys.Fs } {
     let raw = std.sys.Fs.read(conf_path) catch { _ => return }
-    let txt = std.text.from_utf8_slice(raw[0..raw.len()]) ?? return
+    let txt = gs_text(raw) catch { _ => return }
     let in_libs = false
-    for line in txt.replace("\r\n", "\n").split("\n") {
+    for line in gs_lines(txt) {
         let l = line.trim()
         if l.is_empty() || l.starts_with("#") || l.starts_with(";") { continue }
         if l.starts_with("[") { in_libs = lower(l) == "[libs]"; continue }
@@ -152,8 +181,29 @@ fn gs_parse_lepton_conf(conf_path: str, base_dir: str, mut lib: Map<str, str>) n
     }
 }
 
-fn gs_init_sym_lib(sch_path: str) -> Map<str, str> needs { std.sys.Fs } {
+/// The folders where gEDA and Lepton keep their symbols on this computer.
+fn gs_scan_system(mut lib: Map<str, str>) needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var("GEDADATA") is .Some(data) && !data.is_empty() { gs_scan_sym_dir("$data/sym", 0, mut lib) }
+    for dir in ["/usr/share/gEDA/sym", "/usr/share/geda-symbols", "/usr/local/share/gEDA/sym", "/usr/local/share/geda-symbols", "/usr/share/lepton-eda/sym", "/usr/local/share/lepton-eda/sym"] {
+        gs_scan_sym_dir(dir, 0, mut lib)
+    }
+    for dir in (std.sys.Env.var("XDG_DATA_DIRS") ?? "").split(":") {
+        if dir.is_empty() { continue }
+        gs_scan_sym_dir("$dir/lepton-eda/sym", 0, mut lib)
+        gs_scan_sym_dir("$dir/gEDA/sym", 0, mut lib)
+    }
+    let home = std.sys.Env.var("HOME") ?? (std.sys.Env.var("USERPROFILE") ?? "")
+    if home.is_empty() { return }
+    gs_parse_rc("$home/.gEDA/gafrc", "$home/.gEDA", mut lib)
+    gs_parse_rc("$home/.gEDA/gschemrc", "$home/.gEDA", mut lib)
+    let own = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    let lepton = if own.is_empty() { "$home/.config/lepton-eda" } else { "$own/lepton-eda" }
+    gs_parse_rc("$lepton/gafrc", lepton, mut lib)
+}
+
+fn gs_init_sym_lib(sch_path: str) -> Map<str, str> needs { std.sys.Fs, std.sys.Env } {
     let lib: Map<str, str> = Map.new()
+    gs_scan_system(mut lib)
     if sch_path.is_empty() { return lib }
     let sch_dir = gs_path_parent(sch_path)
     if sch_dir.is_empty() { return lib }

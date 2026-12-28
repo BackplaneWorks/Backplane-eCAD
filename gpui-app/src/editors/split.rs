@@ -4,7 +4,7 @@ use super::assembly_view::{AssemblyEvent, AssemblyView};
 use super::gerbview::{GerbView, GerbViewEvent, is_gerber_file};
 use super::multiboard::MbAssemblyEditor;
 use super::multiboard_view::{MultiBoardEvent, MultiBoardView, same_place};
-use super::pane::{KicadBloodPane, live_probe::ProbeEvent};
+use super::pane::{KicadBloodPane, em_sim::EmSim, live_probe::ProbeEvent};
 use super::pcb_calculator::PcbCalculatorView;
 use super::wks_editor::{WksEditorEvent, WksEditorView};
 use crate::theme::Theme;
@@ -22,6 +22,8 @@ pub trait Guest {
     fn unsaved(&self, cx: &App) -> bool;
     fn save(&self, cx: &mut App) -> Result<(), String>;
     fn set_theme(&self, theme: Theme, cx: &mut App);
+    fn set_chrome(&self, _chrome: crate::nng::chrome::Chrome, _cx: &mut App) {}
+    fn set_key_forwarder(&self, _forwarder: crate::nng::events::KeyForwarder, _cx: &mut App) {}
     fn focus(&self, window: &mut Window, cx: &mut App);
     /// It leaves the screen: a native 3D surface would stay there.
     fn hide(&self, cx: &mut App);
@@ -30,6 +32,10 @@ pub trait Guest {
     /// What it points at itself, for a design that has just come up.
     fn pointed_at(&self, _cx: &App) -> Vec<ProbeEvent> {
         vec![]
+    }
+    /// If this guest is a `GerbView`, return its entity handle.
+    fn as_gerbview(&self) -> Option<Entity<GerbView>> {
+        None
     }
 }
 impl Guest for Entity<AssemblyView> {
@@ -113,10 +119,19 @@ impl Guest for Entity<GerbView> {
     fn set_theme(&self, theme: Theme, cx: &mut App) {
         self.update(cx, |v, cx| v.set_theme(theme, cx));
     }
+    fn set_chrome(&self, chrome: crate::nng::chrome::Chrome, cx: &mut App) {
+        self.update(cx, |v, cx| v.set_chrome(chrome, cx));
+    }
+    fn set_key_forwarder(&self, forwarder: crate::nng::events::KeyForwarder, cx: &mut App) {
+        self.update(cx, |v, _| v.set_key_forwarder(forwarder));
+    }
     fn focus(&self, window: &mut Window, cx: &mut App) {
         self.focus_handle(cx).focus(window);
     }
     fn hide(&self, _: &mut App) {}
+    fn as_gerbview(&self) -> Option<Entity<GerbView>> {
+        Some(self.clone())
+    }
 }
 impl Guest for Entity<PcbCalculatorView> {
     fn id(&self) -> EntityId {
@@ -141,6 +156,33 @@ impl Guest for Entity<PcbCalculatorView> {
         self.focus_handle(cx).focus(window);
     }
     fn hide(&self, _: &mut App) {}
+}
+impl Guest for Entity<EmSim> {
+    fn id(&self) -> EntityId {
+        self.entity_id()
+    }
+    fn view(&self) -> AnyView {
+        self.clone().into()
+    }
+    fn path(&self, cx: &App) -> PathBuf {
+        self.read(cx).path()
+    }
+    fn unsaved(&self, cx: &App) -> bool {
+        self.read(cx).unsaved()
+    }
+    fn save(&self, cx: &mut App) -> Result<(), String> {
+        self.update(cx, |v, _| v.save())
+    }
+    fn set_theme(&self, theme: Theme, cx: &mut App) {
+        self.update(cx, |v, cx| v.set_theme(theme, cx));
+    }
+    fn focus(&self, window: &mut Window, cx: &mut App) {
+        self.focus_handle(cx).focus(window);
+    }
+    /// A run ends with its window.
+    fn hide(&self, cx: &mut App) {
+        self.read(cx).stop();
+    }
 }
 impl Guest for Entity<WksEditorView> {
     fn id(&self) -> EntityId {
@@ -242,7 +284,7 @@ pub(super) fn guest(path: &Path, theme: Theme, cx: &mut Context<KicadBloodPane>)
         };
         view.update(cx, |v, cx| v.set_theme(theme, cx));
         cx.subscribe(&view, move |this, _, _: &WksEditorEvent, cx| {
-            this.worksheet_saved(cx);
+            this.project_written(cx);
         })
         .detach();
         cx.observe(&view, |_, _, cx| cx.notify()).detach();
@@ -328,6 +370,20 @@ pub struct Group {
     dragged: RefCell<Option<Rc<Cut>>>,
     /// Goes up when sheets were added, renamed or taken away.
     pub sheets: Cell<u64>,
+    /// The comment key asks for a note here, as no host does.
+    pub notes: Cell<bool>,
+    /// Current `SetChrome` visibility, inherited by newly added guests.
+    pub chrome: Cell<crate::nng::chrome::Chrome>,
+    /// Reserved-key forwarder for guests (`GerbView`, etc.).
+    pub keys: RefCell<Option<crate::nng::events::KeyForwarder>>,
+    /// Hidden `GerbView`s created by `OpenGerbers{show: false}` or parked by `HideFrame(7)`.
+    parked_gerbviews: RefCell<Vec<Entity<GerbView>>>,
+    /// Hidden `EmSim` windows parked by `HideFrame(FK_EM_SIMULATOR)` without stopping runs.
+    parked_em_sims: RefCell<Vec<Entity<EmSim>>>,
+    /// Stable registration order of `GerbView` and `EmSim` guests across hide/show cycles.
+    guest_order: RefCell<Vec<EntityId>>,
+    /// Set once `Close(FK_UNKNOWN)` commits to exiting so every pane refuses queued or deferred IPC requests.
+    pub exiting: Cell<bool>,
 }
 
 impl Node {
@@ -378,7 +434,99 @@ impl Group {
             watching_main: Cell::new(false),
             dragged: RefCell::default(),
             sheets: Cell::new(0),
+            notes: Cell::new(false),
+            chrome: Cell::new(crate::nng::chrome::Chrome::default()),
+            keys: RefCell::new(None),
+            parked_gerbviews: RefCell::new(Vec::new()),
+            parked_em_sims: RefCell::new(Vec::new()),
+            guest_order: RefCell::new(Vec::new()),
+            exiting: Cell::new(false),
         })
+    }
+    fn remember_guest_order(&self, id: EntityId) {
+        let mut order = self.guest_order.borrow_mut();
+        if !order.contains(&id) {
+            order.push(id);
+        }
+    }
+    fn order_index(&self, id: EntityId) -> usize {
+        self.remember_guest_order(id);
+        self.guest_order.borrow().iter().position(|x| *x == id).unwrap_or(usize::MAX)
+    }
+    /// Returns all open `GerbView`s (shown and parked) in stable registration order.
+    pub fn gerbviews(&self) -> Vec<(Entity<GerbView>, bool)> {
+        let mut out: Vec<(Entity<GerbView>, bool)> = self
+            .guests()
+            .into_iter()
+            .filter_map(|g| g.as_gerbview().map(|v| (v, true)))
+            .collect();
+        for parked in self.parked_gerbviews.borrow().iter() {
+            if !out.iter().any(|(v, _)| v.entity_id() == parked.entity_id()) {
+                out.push((parked.clone(), false));
+            }
+        }
+        for (v, _) in &out {
+            self.remember_guest_order(v.entity_id());
+        }
+        out.sort_by_key(|(v, _)| self.order_index(v.entity_id()));
+        out
+    }
+    /// Returns the first open `GerbView` in registration order and whether it is currently shown.
+    pub fn gerbview(&self) -> Option<(Entity<GerbView>, bool)> {
+        self.gerbviews().into_iter().next()
+    }
+    pub fn parked_gerbviews(&self) -> Vec<Entity<GerbView>> {
+        self.parked_gerbviews.borrow().clone()
+    }
+    pub fn park_gerbview(&self, view: Entity<GerbView>, cx: &mut App) {
+        self.remember_guest_order(view.entity_id());
+        view.update(cx, |v, cx| {
+            v.set_chrome(self.chrome.get(), cx);
+            if let Some(forwarder) = self.keys.borrow().clone() {
+                v.set_key_forwarder(forwarder);
+            }
+        });
+        let mut parked = self.parked_gerbviews.borrow_mut();
+        if !parked.iter().any(|v| v.entity_id() == view.entity_id()) {
+            parked.push(view);
+        }
+    }
+    pub fn unpark_gerbview(&self, id: EntityId) {
+        self.parked_gerbviews.borrow_mut().retain(|v| v.entity_id() != id);
+    }
+    /// Returns all open `EmSim`s (shown and parked) in stable registration order.
+    pub(crate) fn em_sims(&self) -> Vec<(Entity<EmSim>, bool)> {
+        let mut out: Vec<(Entity<EmSim>, bool)> = self
+            .guests()
+            .into_iter()
+            .filter_map(|g| g.view().downcast::<EmSim>().ok().map(|v| (v, true)))
+            .collect();
+        for parked in self.parked_em_sims.borrow().iter() {
+            if !out.iter().any(|(v, _)| v.entity_id() == parked.entity_id()) {
+                out.push((parked.clone(), false));
+            }
+        }
+        for (v, _) in &out {
+            self.remember_guest_order(v.entity_id());
+        }
+        out.sort_by_key(|(v, _)| self.order_index(v.entity_id()));
+        out
+    }
+    pub fn parked_em_sims(&self) -> Vec<Entity<EmSim>> {
+        self.parked_em_sims.borrow().clone()
+    }
+    pub fn forget_guest_order(&self, id: EntityId) {
+        self.guest_order.borrow_mut().retain(|x| *x != id);
+    }
+    pub fn unpark_em_sim(&self, id: EntityId) {
+        self.parked_em_sims.borrow_mut().retain(|v| v.entity_id() != id);
+    }
+    pub fn park_em_sim(&self, view: Entity<EmSim>) {
+        self.remember_guest_order(view.entity_id());
+        let mut parked = self.parked_em_sims.borrow_mut();
+        if !parked.iter().any(|v| v.entity_id() == view.entity_id()) {
+            parked.push(view);
+        }
     }
     fn id(&self, leaf: &Leaf) -> EntityId {
         match leaf {
@@ -406,13 +554,55 @@ impl Group {
     pub fn guests(&self) -> Vec<Rc<dyn Guest>> {
         self.leaves().into_iter().filter_map(|l| if let Leaf::Guest(g) = l { Some(g) } else { None }).collect()
     }
+    /// Every open guest, including parked `GerbView` and `EmSim` entities (for save/unsaved/close checks).
+    pub fn all_guests(&self) -> Vec<Rc<dyn Guest>> {
+        let mut out = self.guests();
+        for g in self.parked_gerbviews.borrow().iter() {
+            if !out.iter().any(|x| x.id() == g.entity_id()) {
+                out.push(Rc::new(g.clone()));
+            }
+        }
+        for v in self.parked_em_sims.borrow().iter() {
+            if !out.iter().any(|x| x.id() == v.entity_id()) {
+                out.push(Rc::new(v.clone()));
+            }
+        }
+        out
+    }
     /// Puts a pane beside or below another, or at the far side of all.
     pub fn put(self: &Rc<Self>, at: EntityId, down: bool, new: Leaf, cx: &mut App) {
+        self.put_inner(at, down, new, true, cx);
+    }
+    /// Restores an already-registered guest entity (e.g. a parked `GerbView` or `EmSim`) by ID
+    /// without deduplicating against another guest that happens to share the same path.
+    pub fn restore_guest(self: &Rc<Self>, at: EntityId, down: bool, guest: Rc<dyn Guest>, cx: &mut App) {
+        self.put_inner(at, down, Leaf::Guest(guest), false, cx);
+    }
+    fn put_inner(self: &Rc<Self>, at: EntityId, down: bool, new: Leaf, dedup_by_path: bool, cx: &mut App) {
         // Two guests on one file would not see each other's changes. It may be written in two ways, and a new
         // one is not on the disk yet.
         if let Leaf::Guest(new) = &new {
+            new.set_chrome(self.chrome.get(), cx);
+            if let Some(forwarder) = self.keys.borrow().clone() {
+                new.set_key_forwarder(forwarder, cx);
+            }
+            if new.as_gerbview().is_some() || new.view().downcast::<EmSim>().is_ok() {
+                self.remember_guest_order(new.id());
+            }
+            let was_parked = self.parked_gerbviews.borrow().iter().any(|g| g.entity_id() == new.id())
+                || self.parked_em_sims.borrow().iter().any(|v| v.entity_id() == new.id());
+            self.parked_gerbviews.borrow_mut().retain(|g| g.entity_id() != new.id());
+            self.parked_em_sims.borrow_mut().retain(|v| v.entity_id() != new.id());
+            if self.shows(new.id()) {
+                self.active.set(new.id());
+                return cx.notify(self.main.entity_id());
+            }
             let path = new.path(cx);
-            if let Some(old) = self.guests().iter().find(|g| same_place(&g.path(cx), &path)) {
+            if dedup_by_path
+                && !was_parked
+                && !path.as_os_str().is_empty()
+                && let Some(old) = self.guests().iter().find(|g| same_place(&g.path(cx), &path))
+            {
                 self.active.set(old.id());
                 return cx.notify(self.main.entity_id());
             }

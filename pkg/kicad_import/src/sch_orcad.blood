@@ -3,7 +3,7 @@ namespace kicad_import
 // OrCAD Capture v3 schematic importer: full pages, components, library symbols,
 // title blocks, power symbols, graphics, buses, ports, and multi-page/folder hierarchy.
 
-fn ora_xy(x: i64, y: i64) -> str { "${mm(x * 254000)} ${mm(y * 254000)}" }
+fn ora_xy(x: i64, y: i64) -> str { "${ora_dbu_mm(x)} ${ora_dbu_mm(y)}" }
 
 fn SchSheet.ora_add(mut sh: SchSheet, s: str) fails { Broken } {
     let t = kicad_sexpr.tree(s) catch { _ => fail broken("") }
@@ -34,11 +34,10 @@ fn SchSheet.ora_grid(mut sh: SchSheet, vertical: bool, extent: i64, cross: i64, 
             put_letter(mut buf, 65 + index)
             buf.into_str_lossy()
         } else { "${index + 1}" }
+        if i > 0 {
+            for start in [0i64, cross - band] { sh.ora_line("(xy ${ora_axis(vertical, a, start)}) (xy ${ora_axis(vertical, a, start + band)})")? }
+        }
         for j in 0..2 {
-            let start = if j == 0 { 0i64 } else { cross - band }
-            if i > 0 {
-                sh.ora_line("(xy ${ora_axis(vertical, a, start)}) (xy ${ora_axis(vertical, a, start + band)})")?
-            }
             let y = if j == 0 { band / 2 } else { cross - band / 2 }
             let pos = ora_axis(vertical, (a + b) / 2, y)
             sh.ora_add("(text ${quoted(value)} (at $pos 0) (effects (font (face \"Arial\") (size 1.27 1.27) (color 0 0 0 1))))")?
@@ -66,81 +65,10 @@ fn SchSheet.ora_frame_settings(mut sh: SchSheet, s: OraPageSettings) fails { Bro
     sh.ora_grid(true, h, w, vb, s.vert_count, s.vert_char, s.vert_asc)?
 }
 
-struct OraWire {
-    net: u64
-    a: kicad_plot.P
-    b: kicad_plot.P
-    width: str = "0.254"
-    style: str = "default"
-    is_bus: bool = false
-    alias: str = ""
-    place: str = ""
-    anchor: kicad_plot.P = kicad_plot.P { x: 0, y: 0 }
-}
-
-fn OraWire.covers(w: OraWire, p: kicad_plot.P) -> bool {
-    (p.x - w.a.x) * (w.b.y - w.a.y) == (p.y - w.a.y) * (w.b.x - w.a.x)
-        && (p.x - w.a.x) * (p.x - w.b.x) <= 0 && (p.y - w.a.y) * (p.y - w.b.y) <= 0
-}
-
 fn ora_is_numeric_net(name: str) -> bool {
     if !name.starts_with("N") || name.len() <= 1 { return false }
     for k in 1..name.len() { if !digit(name.byte(k)) { return false } }
     true
-}
-
-fn ora_rank(source: str, i: u64, page_idx: u64 = 0) -> u64 {
-    let ns: [u8; 16] = [0x8b, 0x8b, 0x58, 0xe2, 0x3d, 0x21, 0x4a, 0x24, 0x9d, 0xcf, 0x42, 0xe0, 0xf1, 0x40, 0x01, 0xa2]
-    let buf = std.bytes.Bytes.new()
-    buf.push_bytes(ns)
-    let name = "orcad-import:${source}:page:${page_idx}:item:61:$i"
-    let raw: [u8] = name
-    buf.push_bytes(raw)
-    big_end(std.crypto.sha1(buf.view_of()), 0) & 0xffffffffffff0fff
-}
-
-fn ora_clear(wires: [OraWire], p: kicad_plot.P) -> bool {
-    let count = 0u64
-    for w in wires {
-        if w.covers(p) {
-            count += 1
-            if count > 1 { return false }
-        }
-    }
-    count == 1
-}
-
-fn ora_anchor(wires: [OraWire], island: [u64], source: str, page_idx: u64 = 0) -> kicad_plot.P fails { Broken } {
-    let best = island[0]
-    let rank = ora_rank(source, best, page_idx)
-    for i in island {
-        let key = ora_rank(source, i, page_idx)
-        if key < rank { rank = key; best = i }
-    }
-    let origin = wires[best].a
-    if ora_clear(wires, origin) { return origin }
-    let found = false
-    let answer = origin
-    let distance = 0i64
-    for i in island {
-        let w = wires[i]
-        let dx = w.b.x - w.a.x
-        let dy = w.b.y - w.a.y
-        if dx != 0 && dy != 0 { continue }
-        let extent = if dx != 0 { dx } else { dy }
-        let step = if extent < 0 { -1i64 } else { 1i64 }
-        let base = if dx != 0 { origin.x - w.a.x } else { origin.y - w.a.y }
-        for delta in [0i64, extent, extent / 2, base - 5, base + 5, base - 1, base + 1] {
-            if delta * step < 0 || delta * step > extent * step { continue }
-            let p = if dx != 0 { pt(w.a.x + delta, w.a.y) } else { pt(w.a.x, w.a.y + delta) }
-            let d = (p.x - origin.x) * (p.x - origin.x) + (p.y - origin.y) * (p.y - origin.y)
-            if d < 25 { d += 1000000000 }
-            if found && (d > distance || (d == distance && (p.x > answer.x || (p.x == answer.x && p.y >= answer.y)))) { continue }
-            if ora_clear(wires, p) { distance = d; answer = p; found = true }
-        }
-    }
-    if !found { return origin }
-    answer
 }
 
 struct OraState {
@@ -152,16 +80,42 @@ struct OraState {
     entry_order: Vec<str> = []
     pkg_to_lib: Map<str, (str, u64)> = Map.new()
     power_count: u64 = 0
-    canonical_globals: Map<str, str> = Map.new()
+    names: OraNames = OraNames {}
+    wirings: Vec<OraWiring> = []
     hier_links: Map<u64, str> = Map.new()
-    child_sheet_files: Map<str, str> = Map.new()
     warnings: Vec<str> = []
+    /// Pins of the file that the placed symbols do not have.
+    unmapped: Vec<str> = []
+    /// The part variants of the design.
+    cis: Vec<OraCis> = []
+    lost: Set<(u64, u64)> = Set.new()
+    /// The names of sheets so far, and what sheets below blocks have for buses and pins.
+    used: Set<str> = Set.new()
+    buses: Map<u64, Vec<(str, str)>> = Map.new()
+    pins: Map<u64, Vec<(str, str)>> = Map.new()
+    /// The pages that are on sheets, as they were named there, and the sheet of each.
+    done: Vec<(OraPage, OraScope, u64)> = []
     source_id: str = ""
-}
-
-fn OraState.canonical_global(st: OraState, name: str) -> str {
-    let k = ora_lower(name)
-    st.canonical_globals.lookup(k) ?? name.clone()
+    /// The units of the library symbols before any part was placed.
+    prepared: Map<str, (str, u64)> = Map.new()
+    prepared_units: Map<str, Vec<OraUnitInfo>> = Map.new()
+    /// Which of them the part being placed is, and its package.
+    origin: str = ""
+    family: str = ""
+    placed_units: Vec<OraPlacedUnit> = []
+    /// Packages with supply pins that only their names connect.
+    supplied: Set<str> = Set.new()
+    /// The symbols on sheets that `join_units` gave another library symbol, with the units of the one before.
+    joined: Map<str, Vec<OraUnitInfo>> = Map.new()
+    put_back: Vec<str> = []
+    first_unit: Map<str, str> = Map.new()
+    /// How large the pictures are, by sheet and place on it.
+    rooms: Map<str, kicad_plot.P> = Map.new()
+    /// The library symbol of each symbol on a sheet and the units it had then.
+    seen_with: Map<str, OraSeen> = Map.new()
+    keeps: Map<u64, OraKeep> = Map.new()
+    /// Whether KiCad takes circles in these drawings for degree signs.
+    signed: Map<str, bool> = Map.new()
 }
 
 fn ora_split_dot(s: str) -> (str, str) {
@@ -172,112 +126,16 @@ fn ora_split_dot(s: str) -> (str, str) {
     }
 }
 
-fn OraState.package_for(st: OraState, inst: OraPlacedInst) -> (bool, OraPackage) {
-    let empty = OraPackage { name: "", source_lib: "", ref_des: "", pcb_footprint: "", devices: [], props: Map.new() }
-    let src_pkg = inst.props.lookup("Source Package") ?? ""
-    if src_pkg.is_empty() { src_pkg = inst.source_package.clone() }
-    if src_pkg.is_empty() {
-        let (base, _) = ora_split_dot(inst.pkg_name)
-        src_pkg = move base
-    }
-    if st.pkgs.lookup(src_pkg) is .Some(p) { return (true, p) }
-    if st.pkgs.lookup(inst.pkg_name) is .Some(p) { return (true, p) }
-    (false, move empty)
-}
-
 fn OraState.unit_letter(st: OraState, inst: OraPlacedInst) -> str {
-    let (base, view) = ora_split_dot(inst.pkg_name)
-    let src_pkg = inst.props.lookup("Source Package") ?? ""
-    if src_pkg.is_empty() { src_pkg = inst.source_package.clone() }
-    let letter = ""
-    if !src_pkg.is_empty() && base.starts_with(src_pkg) && base.len() > src_pkg.len() {
-        letter = base[src_pkg.len()..base.len()].clone()
-    }
+    let from = inst.props.lookup("Source Package") ?? ""
+    if from.is_empty() { from = inst.source_package.clone() }
+    if from.is_empty() { from = ora_split_dot(inst.pkg_name).0.clone() }
+    let rest = if inst.pkg_name.starts_with(from) { inst.pkg_name[from.len()..inst.pkg_name.len()].clone() } else { inst.pkg_name.clone() }
+    let (letter, view) = ora_split_dot(rest)
     if !view.is_empty() && !ora_ieq(view, "Normal") {
         if letter.is_empty() { letter = ":$view" } else { letter = "$letter:$view" }
     }
     move letter
-}
-
-fn OraState.lib_for_instance(mut st: OraState, inst: OraPlacedInst) -> (str, u64) {
-    let (found_sym, sym_name, sym_vi) = ora_pick_variant(st.syms, inst)
-    let src_lib = inst.props.lookup("Source Library") ?? ""
-    if src_lib.is_empty() { src_lib = inst.source_library.clone() }
-    if src_lib.is_empty() && found_sym {
-        let (_, sd) = ora_get_sym_def(st.syms, sym_name, sym_vi)
-        src_lib = sd.source_lib.clone()
-    }
-    let src_pkg = inst.props.lookup("Source Package") ?? ""
-    if src_pkg.is_empty() { src_pkg = inst.source_package.clone() }
-    if src_pkg.is_empty() {
-        let (base, _) = ora_split_dot(inst.pkg_name)
-        src_pkg = move base
-    }
-    let fp_prop = inst.props.lookup("PCB Footprint") ?? ""
-    let key_base = "$src_lib\n$src_pkg\n$fp_prop"
-    let letter = st.unit_letter(inst)
-    let (has_pkg, pkg) = st.package_for(inst)
-    if letter.is_empty() && has_pkg && inst.unit_index < pkg.devices.len() {
-        letter = pkg.devices[inst.unit_index].unit_ref.clone()
-    }
-    let pkg_key = "$key_base\n${inst.pkg_name}\n$sym_vi\n$letter"
-    if st.pkg_to_lib.lookup(pkg_key) is .Some(existing) { return existing }
-
-    let pin_numbers: Vec<str> = []
-    let pin_ignore: Vec<bool> = []
-    let pin_num_vis: Vec<bool> = []
-    if has_pkg {
-        let found_dev = false
-        if inst.unit_index < pkg.devices.len() {
-            pin_numbers = pkg.devices[inst.unit_index].pin_numbers.clone()
-            pin_ignore = pkg.devices[inst.unit_index].pin_ignore.clone()
-            found_dev = true
-        }
-        if !found_dev && !pkg.devices.is_empty() {
-            pin_numbers = pkg.devices[0].pin_numbers.clone()
-            pin_ignore = pkg.devices[0].pin_ignore.clone()
-        }
-        for pn in pin_numbers { pin_num_vis.push(!trimmed(pn).is_empty()) }
-    }
-
-    let base_name = ora_symbol_id(src_pkg)
-    let libname = if sym_vi >= 0 { "${base_name}_v${sym_vi + 2}" } else { base_name.clone() }
-    // Check if an entry with this name already exists and has a different symbol/pins
-    let disc: u64 = 2
-    while st.entries.contains(libname) {
-        let ent = st.entries.lookup(libname)
-        if ent is .Some(e) {
-            if !e.units.is_empty() && e.units[0].sym_name == sym_name && e.units[0].sym_variant == sym_vi && e.units[0].pin_numbers == pin_numbers {
-                st.pkg_to_lib.insert(pkg_key, (libname.clone(), 1))
-                return (libname, 1)
-            }
-        }
-        libname = "${base_name}_v$disc"
-        disc += 1
-    }
-
-    let ref_pfx = if has_pkg && !pkg.ref_des.is_empty() { pkg.ref_des.clone() } else { "U" }
-    let fp = if has_pkg { pkg.pcb_footprint.clone() } else { "" }
-    let unit = OraUnitInfo {
-        letter: letter.clone(),
-        sym_name: if found_sym { sym_name } else { inst.pkg_name.clone() },
-        sym_variant: sym_vi,
-        pin_numbers,
-        pin_num_visible: pin_num_vis,
-        pin_ignore,
-    }
-    let entry = OraLibEntry {
-        name: libname.clone(),
-        units: [unit],
-        is_power: false,
-        power_net: "",
-        ref_prefix: ref_pfx,
-        footprint: fp,
-    }
-    st.entries.insert(libname.clone(), move entry)
-    st.entry_order.push(libname.clone())
-    st.pkg_to_lib.insert(pkg_key, (libname.clone(), 1))
-    (libname, 1)
 }
 
 fn OraState.power_lib_for(mut st: OraState, sym_name: str, net_name: str) -> str {
@@ -290,6 +148,8 @@ fn OraState.power_lib_for(mut st: OraState, sym_name: str, net_name: str) -> str
         pin_numbers: ["1"],
         pin_num_visible: [true],
         pin_ignore: [false],
+        pin_steps: [],
+        pin_netted: [],
     }
     let entry = OraLibEntry {
         name: libname.clone(),
@@ -364,20 +224,21 @@ fn ora_tb_source_val(st: OraState, page: OraPage, tb: OraGraphicInst, has_sdef: 
     ""
 }
 
-fn OraState.apply_title_block(st: OraState, page: OraPage, mut sh: SchSheet) fails { Broken } {
+fn OraState.apply_title_block(st: OraState, mut pens: OraPens, page: OraPage, mut sh: SchSheet) fails { Broken } {
     for tb in page.title_blocks {
         let (has_sdef, sdef) = ora_get_sym_def(st.syms, tb.name, -1)
         let ox = tb.bbox.x1
         let oy = tb.bbox.y1
         if has_sdef {
             for p in sdef.primitives {
-                ora_emit_page_prim(st.lib, p, 40, ox, oy, mut sh, false, 35.0 / 32.0, 6.0 / 5.0, true)?
+                ora_emit_page_prim(mut pens, st.lib, p, 40, ox, oy, mut sh, false, 35.0 / 32.0, 6.0 / 5.0, true)?
             }
         } else if tb.has_nested {
             for p in tb.nested.primitives {
-                ora_emit_page_prim(st.lib, p, 40, ox, oy, mut sh, false, 35.0 / 32.0, 6.0 / 5.0, true)?
+                ora_emit_page_prim(mut pens, st.lib, p, 40, ox, oy, mut sh, false, 35.0 / 32.0, 6.0 / 5.0, true)?
             }
         }
+        if has_sdef { pens.part_pictures(sdef, ox, oy, tb.rotation & 3 | (if tb.mirror { 4 } else { 0 }), mut sh)? } else if tb.has_nested { pens.part_pictures(tb.nested, ox, oy, tb.rotation & 3 | (if tb.mirror { 4 } else { 0 }), mut sh)? }
         // Display properties on title block
         for dp in tb.display_props {
             if !ora_display_visible(dp) { continue }
@@ -396,8 +257,8 @@ fn OraState.apply_title_block(st: OraState, page: OraPage, mut sh: SchSheet) fai
             let use_tpl = dp.font_idx == 0 && has_tpl
             let tsz = ora_text_size_iu(st.lib, fid, use_tpl)
             let base = ora_text_baseline_offset(st.lib, tsz, fid, use_tpl)
-            let px = (tb.bbox.x1 + dp.x) * ORA_IU_PER_DBU + (if (dp.rotation & 1) != 0 { base } else { 0 })
-            let py = (tb.bbox.y1 + dp.y) * ORA_IU_PER_DBU + (if (dp.rotation & 1) != 0 { 0 } else { base })
+            let px = ora_units(tb.bbox.x1 + dp.x) + (if (dp.rotation & 1) != 0 { base } else { 0 })
+            let py = ora_units(tb.bbox.y1 + dp.y) + (if (dp.rotation & 1) != 0 { 0 } else { base })
             let ang: i64 = if (dp.rotation & 1) != 0 { 90 } else { 0 }
             let font = ora_font_sexpr(st.lib, fid, use_tpl, 40)
             sh.ora_add("(text ${quoted(content)} (at ${ora_iu_mm(px)} ${ora_iu_mm(py)} $ang) (effects $font (justify left top)))")?
@@ -501,19 +362,34 @@ fn ora_norm_newlines(s: str) -> str {
     out.into_str_lossy()
 }
 
-fn ora_emit_page_prim(lib: OraLib, prim: OraPrim, color: i64, ox: i64, oy: i64, mut sh: SchSheet, is_page_width: bool = true, scale_x: f64 = 1.0, scale_y: f64 = 1.0, generic_base: bool = false, is_page_gfx: bool = false) fails { Broken } {
+/// KiCad writes a colour with hatching, here none.
+fn ora_page_fill(prim: OraPrim) -> str { "${ora_fill_str(prim.fill_style, prim.hatch_style)}${if prim.fill_style == 2 { ") (color 0 0 0 0" } else { "" }}" }
+
+fn ora_emit_page_prim(mut pens: OraPens, lib: OraLib, prim: OraPrim, color: i64, ox: i64, oy: i64, mut sh: SchSheet, is_page_width: bool = true, scale_x: f64 = 1.0, scale_y: f64 = 1.0, generic_base: bool = false, is_page_gfx: bool = false, vertical: bool = false, framed: bool = false) fails { Broken } {
     let c = if color <= 0 || color >= 47 { 40i64 } else { color }
     let stroke = ora_stroke_sexpr(prim.line_width, prim.line_style, c, is_page_width)
+    if prim.kind == 9 {
+        // Those of title blocks come later.
+        if !is_page_gfx { return }
+        let p = prim.clone()
+        let by: i64 = if framed { 10 } else { 0 }
+        p.x1 += ox + by; p.y1 += oy + by; p.x2 += ox; p.y2 += oy
+        pens.picture(p, 0, mut sh)?
+        // KiCad moves the first corner only. Around a newer metafile a frame without a colour is red.
+        let around = if pens.from_newer && (color <= 0 || color >= 47) { 8 } else { c }
+        if framed { ora_emit_page_prim(mut pens, lib, OraPrim { kind: 1, x1: p.x1, y1: p.y1, x2: p.x2, y2: p.y2 }, around, 0, 0, mut sh, is_page_width)? }
+        return
+    }
     if prim.kind == 0 {
         for ch in prim.children {
-            ora_emit_page_prim(lib, ch, c, ox + prim.x1, oy + prim.y1, mut sh, is_page_width, scale_x, scale_y, generic_base, is_page_gfx)?
+            ora_emit_page_prim(mut pens, lib, ch, color, ox + prim.x1, oy + prim.y1, mut sh, is_page_width, scale_x, scale_y, generic_base, is_page_gfx, vertical, framed)?
         }
         return
     }
     if prim.kind == 1 {
         let x1 = ora_dbu_mm(prim.x1 + ox); let y1 = ora_dbu_mm(prim.y1 + oy)
         let x2 = ora_dbu_mm(prim.x2 + ox); let y2 = ora_dbu_mm(prim.y2 + oy)
-        let fill = if prim.fill_style == 2 { "none" } else { ora_fill_str(prim.fill_style, prim.hatch_style) }
+        let fill = ora_page_fill(prim)
         sh.ora_add("(polyline (pts (xy $x1 $y1) (xy $x2 $y1) (xy $x2 $y2) (xy $x1 $y2) (xy $x1 $y1)) $stroke (fill (type $fill)))")?
         return
     }
@@ -536,7 +412,7 @@ fn ora_emit_page_prim(lib: OraLib, prim: OraPrim, color: i64, ox: i64, oy: i64, 
                 pts.push(" (xy ${ora_dbu_mm(f.x + ox)} ${ora_dbu_mm(f.y + oy)})")
             }
         }
-        let fill = if is_poly && prim.fill_style != 2 { ora_fill_str(prim.fill_style, prim.hatch_style) } else { "none" }
+        let fill = if is_poly { ora_page_fill(prim) } else { "none" }
         sh.ora_add("(polyline (pts $pts) $stroke (fill (type $fill)))")?
         return
     }
@@ -545,12 +421,12 @@ fn ora_emit_page_prim(lib: OraLib, prim: OraPrim, color: i64, ox: i64, oy: i64, 
         let cy = (prim.y1 + prim.y2).to_f64() / 2.0 + oy.to_f64()
         let rx = std.f64.abs((prim.x2 - prim.x1).to_f64()) / 2.0
         let ry = std.f64.abs((prim.y2 - prim.y1).to_f64()) / 2.0
-        let fill = if prim.fill_style == 2 { "none" } else { ora_fill_str(prim.fill_style, prim.hatch_style) }
+        let fill = ora_page_fill(prim)
         let pts = ""
         for k in 0..33u64 {
             let a = 2.0 * 3.14159265358979323846 * k.to_f64() / 32.0
-            let px = nearest((cx + rx * std.f64.cos(a)) * 2540.0)
-            let py = nearest((cy + ry * std.f64.sin(a)) * 2540.0)
+            let px = ora_near((cx + rx * std.f64.cos(a)) * 2540.0)
+            let py = ora_near((cy + ry * std.f64.sin(a)) * 2540.0)
             if !pts.is_empty() { pts.push(" ") }
             pts.push("(xy ${ora_iu_mm(px)} ${ora_iu_mm(py)})")
         }
@@ -573,8 +449,8 @@ fn ora_emit_page_prim(lib: OraLib, prim: OraPrim, color: i64, ox: i64, oy: i64, 
         let pts = ""
         for k in 0..(steps + 1) {
             let a = a0 + (a1 - a0) * k.to_f64() / steps.to_f64()
-            let px = nearest((cx + rx * std.f64.cos(a) + ox.to_f64()) * 2540.0)
-            let py = nearest((cy + ry * std.f64.sin(a) + oy.to_f64()) * 2540.0)
+            let px = ora_near((cx + rx * std.f64.cos(a) + ox.to_f64()) * 2540.0)
+            let py = ora_near((cy + ry * std.f64.sin(a) + oy.to_f64()) * 2540.0)
             if !pts.is_empty() { pts.push(" ") }
             pts.push("(xy ${ora_iu_mm(px)} ${ora_iu_mm(py)})")
         }
@@ -599,8 +475,8 @@ fn ora_emit_page_prim(lib: OraLib, prim: OraPrim, color: i64, ox: i64, oy: i64, 
         let sx = nearest(sx0.to_f64() * scale_x)
         let sy = nearest(sy0.to_f64() * scale_y)
         let base = if generic_base { nearest(sy.to_f64() * 8.0 / 21.0) } else { ora_text_baseline_offset(lib, sy, prim.font_idx.to_i64(), false) }
-        let px = (prim.x1 + ox) * ORA_IU_PER_DBU
-        let py = (prim.y1 + oy) * ORA_IU_PER_DBU + base
+        let px = ora_units(prim.x1 + ox) + (if vertical { base } else { 0 })
+        let py = ora_units(prim.y1 + oy) + (if vertical { 0 } else { base })
         let r = prim.font_idx.to_i64()
         let face = ""
         let bold = false
@@ -613,16 +489,28 @@ fn ora_emit_page_prim(lib: OraLib, prim: OraPrim, color: i64, ox: i64, oy: i64, 
             src_h = if f.height < 0 { -f.height } else { f.height }
             src_w = if f.width < 0 { -f.width } else { f.width }
         }
-        let multiline = ptext.contains("\n")
-        if is_page_gfx && prim.x2 > prim.x1 && prim.y2 > prim.y1 && !multiline {
-            let src_len_dbu = prim.x2 - prim.x1
-            let src_len = src_len_dbu * ORA_IU_PER_DBU
-            let ruler = eeschema.text_ruler.Ruler {}
-            let thick = if bold { nearest(sy.to_f64() / 5.0) } else { 1524i64 }
-            let rendered = ruler.box(ptext, eeschema.text_ruler.Look { w: sx, h: sy, thick, bold, italic, across: -1, down: -1 }, 0, 0).w
-            if src_len > 0 && rendered > 0 {
-                sx = nearest(sx.to_f64() * src_len.to_f64() / rendered.to_f64())
+        let known = ora_lower(face)
+        // KiCad moves these by where its own drawing of the letters begins.
+        if known == "elephant" { fail broken("") }
+        // Two fonts of signs: KiCad takes the sign itself, in Arial.
+        if known == "greekc" || known == "commercialpi bt" {
+            ptext = if known == "greekc" { ptext.replace("m", "µ") } else { ptext.replace("b", "®") }
+            face = "Arial"
+        }
+        let boxed = is_page_gfx && prim.x2 > prim.x1 && prim.y2 > prim.y1 && !ptext.contains("\n")
+        let wrapped = false
+        if boxed && !vertical {
+            let cell = if known == "arial narrow" && bold { std.num.max(src_w, (src_h + 1) / 2) } else { src_w }
+            let room = prim.x2 - prim.x1
+            if cell > 0 && prim.y2 - prim.y1 <= src_h && ora_letters(ptext) * cell > room {
+                if ora_wrapped(ptext, room / cell) is .Some(two) { ptext = two; wrapped = true }
             }
+        }
+        let multiline = ptext.contains("\n")
+        if boxed {
+            let source = (if vertical { prim.y2 - prim.y1 } else { prim.x2 - prim.x1 }) * ORA_IU_PER_DBU
+            let rendered = pens.wide(ptext, face, bold, italic, sx, sy)?
+            if source > 0 && rendered > 0 { sx = nearest(sx.to_f64() * source.to_f64() / rendered.to_f64()) }
         }
         let ls_s = ""
         if multiline && src_h > 0 && sy > 0 {
@@ -642,12 +530,12 @@ fn ora_emit_page_prim(lib: OraLib, prim: OraPrim, color: i64, ox: i64, oy: i64, 
         let (has_c, col_s) = ora_color_rgb(c)
         if has_c { font.push(" (color $col_s)") }
         font.push(")")
-        sh.ora_add("(text ${quoted(ptext)} (at ${ora_iu_mm(px)} ${ora_iu_mm(py)} 0) (effects $font (justify left top)))")?
+        sh.ora_add("(text ${quoted(ptext)} (at ${ora_iu_mm(px)} ${ora_iu_mm(py)} ${if vertical { "90" } else { "0" }}) (effects $font (justify left top)))")?
     }
 }
 
-fn OraState.place_instance(mut st: OraState, inst: OraPlacedInst, scope: OraOccScope, mut sh: SchSheet) fails { Broken } {
-    let (libname, unit_no) = st.lib_for_instance(inst)
+fn OraState.place_instance(mut st: OraState, mut pens: OraPens, page: str, inst: OraPlacedInst, scope: OraOccScope, implied: Set<u64>, at: u64, room: str, mut sh: SchSheet) fails { Broken } {
+    let (libname, unit_no) = st.lib_for_instance(inst, scope, implied, true)?
     let entry = st.entries.lookup(libname) ?? fail broken("")
     let uinfo = entry.units[unit_no - 1]
     let (has_def, sdef) = ora_get_sym_def(st.syms, uinfo.sym_name, uinfo.sym_variant)
@@ -656,8 +544,8 @@ fn OraState.place_instance(mut st: OraState, inst: OraPlacedInst, scope: OraOccS
     let h = bb.y2 - bb.y1
     let ori = (inst.rotation & 3) | (if inst.mirror { 4 } else { 0 })
     let off = ora_orient_offset(ori, w, h)
-    let px_iu = (inst.x + off.x) * ORA_IU_PER_DBU
-    let py_iu = (inst.y + off.y) * ORA_IU_PER_DBU
+    let px_iu = ora_units(inst.x + off.x)
+    let py_iu = ora_units(inst.y + off.y)
     let (angle, mirror) = ora_orient_angle_mirror(ori)
     let flips_xy = ora_orient_flips_xy(ori)
 
@@ -666,6 +554,11 @@ fn OraState.place_instance(mut st: OraState, inst: OraPlacedInst, scope: OraOccS
     let occ_ref = scope.part_refs.lookup(inst.db_id) ?? ""
     if !occ_ref.is_empty() && !occ_ref.ends_with("?") { ref_s = occ_ref }
     if ref_s.is_empty() { ref_s = "?" }
+    if !inst.pins.is_empty() && !sdef.made_up && !ora_sym_pins_match(sdef, inst) { st.warnings.push("Page $page: ${inst.reference} pin positions mismatch (orientation $ori); geometry may be off.") }
+    for i in st.unmapped_pins(inst, uinfo) {
+        st.unmapped.push("Cannot uniquely map OrCAD source pin ${i + 1} of '$ref_s'.")
+        st.lost.insert((inst.db_id, i))
+    }
 
     // Effective properties: library def -> package -> placed inst -> occurrence props
     // Preserve existing key casing on case-insensitive match (matching KiCad effectiveProps).
@@ -680,6 +573,8 @@ fn OraState.place_instance(mut st: OraState, inst: OraPlacedInst, scope: OraOccS
 
     let val_s = inst.value.clone()
     if val_s.is_empty() { val_s = eff.lookup("Value") ?? "" }
+    if val_s.is_empty() { val_s = libname.clone() }
+    if scope.part_props.lookup(inst.db_id) is .Some(op) { for k in op.keys() { if ora_ieq(k, "Value") { val_s = op.lookup(k) ?? "" } } }
     let fp_s = eff.lookup("PCB Footprint") ?? ""
     if fp_s.is_empty() && has_pkg { fp_s = pkg.pcb_footprint.clone() }
     let ds_s = eff.lookup("Datasheet") ?? ""
@@ -703,10 +598,13 @@ fn OraState.place_instance(mut st: OraState, inst: OraPlacedInst, scope: OraOccS
     let has_val_dp = false
     let val_dp = OraDisplayProp { name_idx: 0, name: "", x: 0, y: 0, font_idx: 0, rotation: 0, color: 0, disp_mode: 0 }
     let dp_by_name: Map<str, OraDisplayProp> = Map.new()
+    for seen_only in [true, false] {
+        for want in ["Part Reference", "Reference"] {
+            for dp in inst.display_props { if !has_ref_dp && ora_ieq(dp.name, want) && (!seen_only || ora_display_visible(dp)) { has_ref_dp = true; ref_dp = dp.clone() } }
+        }
+    }
     for dp in inst.display_props {
-        if ora_ieq(dp.name, "Part Reference") || ora_ieq(dp.name, "Reference") {
-            if !has_ref_dp || ora_display_visible(dp) { has_ref_dp = true; ref_dp = dp.clone() }
-        } else if ora_ieq(dp.name, "Value") {
+        if ora_ieq(dp.name, "Part Reference") || ora_ieq(dp.name, "Reference") {} else if ora_ieq(dp.name, "Value") {
             has_val_dp = true; val_dp = dp.clone()
         } else {
             dp_by_name.insert(ora_lower(dp.name), dp.clone())
@@ -715,9 +613,40 @@ fn OraState.place_instance(mut st: OraState, inst: OraPlacedInst, scope: OraOccS
 
     let sym_id = ora_fix_lib_id(libname)
     let mir_s = if mirror.is_empty() { "" } else { " (mirror $mirror)" }
-    let s = "(symbol (lib_id ${quoted("orcad_import:$sym_id")}) (at ${ora_iu_mm(px_iu)} ${ora_iu_mm(py_iu)} $angle)$mir_s (unit $unit_no) (body_style 0) (exclude_from_sim no) (in_bom yes) (on_board yes) (in_pos_files yes) (dnp no)"
-    s.push(" ${ora_fmt_dp_prop(st.lib, inst.x, inst.y, ori, flips_xy, "Reference", ref_s, has_ref_dp, ref_dp, cxm, bymin * ORA_IU_PER_DBU - 14000, field_ang, false)}")
-    s.push(" ${ora_fmt_dp_prop(st.lib, inst.x, inst.y, ori, flips_xy, "Value", val_s, has_val_dp, val_dp, cxm, bymax * ORA_IU_PER_DBU + 14000, field_ang, false)}")
+    let full_value = val_s.clone()
+    // Capture's mark for a part that is not fitted.
+    let fitted = true
+    for k in eff.keys() { if ora_is_fitting_prop(k) && ora_ieq(eff.lookup(k) ?? "", "NI") { fitted = false } }
+    if !fitted && has_val_dp && ora_display_visible(val_dp) && !ora_display_shows_name(val_dp) { val_s = "NI" }
+    let on_board = if has_def && sdef.pins.is_empty() && inst.pins.is_empty() { "no" } else { "yes" }
+    let s = "(symbol (lib_id ${quoted("orcad_import:$sym_id")}) (at ${ora_iu_mm(px_iu)} ${ora_iu_mm(py_iu)} $angle)$mir_s (unit $unit_no) (body_style 0) (exclude_from_sim no) (in_bom yes) (on_board $on_board) (in_pos_files yes) (dnp ${if fitted { "no" } else { "yes" }})"
+    // The reference as the page shows it can say more than the plain one.
+    let said = ""
+    let own_ref = false
+    for k in eff.keys() { if ora_ieq(k, "Part Reference") && ref_s == inst.reference { said = eff.lookup(k) ?? ""; own_ref = true } }
+    if !own_ref {
+        let unit = scope.part_unit_refs.lookup(inst.db_id) ?? ""
+        if unit.is_empty() && has_pkg && inst.unit_index < pkg.devices.len() { unit = pkg.devices[inst.unit_index].unit_ref.clone() }
+        if unit.is_empty() && (!has_pkg || pkg.devices.len() > 1) { unit = st.unit_letter(inst) }
+        unit = unit.split(":")[0].clone()
+        if !unit.is_empty() && !unit.starts_with("#") { said = "$ref_s$unit" }
+    }
+    let more = has_ref_dp && ora_display_visible(ref_dp) && !said.is_empty() && said != ref_s
+    let shown_ref = ora_fmt_dp_prop(st.lib, inst.x, inst.y, ori, flips_xy, "Part Reference", said, has_ref_dp, ref_dp, 0, 0, 0, false)
+    if has_ref_dp && ora_display_visible(ref_dp) && ora_display_shows_name(ref_dp) { shown_ref = shown_ref.replace("(show_name no)", "(show_name yes)") }
+    let ref_text = ora_fmt_dp_prop(st.lib, inst.x, inst.y, ori, flips_xy, "Reference", ref_s, has_ref_dp, ref_dp, cxm, bymin * ORA_IU_PER_DBU - 14000, field_ang, false)
+    // Beside a standing part of two pins, else above and below it.
+    let beside = !vert_sym && has_def && sdef.pins.len() == 2 && inst.pins.len() == 2
+        && ora_abs(inst.pins[0].y - inst.pins[1].y) >= ora_abs(inst.pins[0].x - inst.pins[1].x)
+    let (side_x, side_y) = (bxmax * ORA_IU_PER_DBU + 10000, if has_val_dp && ora_display_visible(val_dp) { cym - 9000 } else { cym })
+    if beside && !has_ref_dp { ref_text = ora_fmt_dp_prop(st.lib, inst.x, inst.y, ori, flips_xy, "Reference", ref_s, false, ref_dp, side_x, side_y, 0, false).replace(" (effects (font (size 1.27 1.27))))", " (effects (font (size 1.27 1.27)) (justify left)))") }
+    if more { ref_text = ref_text.replace(" (show_name no)", " (hide yes) (show_name no)") }
+    if has_ref_dp && ora_display_visible(ref_dp) && ora_display_shows_name(ref_dp) { ref_text = ref_text.replace("(show_name no)", "(show_name yes)") }
+    s.push(" $ref_text")
+    if has_val_dp { if ora_name_note(st.lib, inst, val_dp, val_s) is .Some(t) { sh.ora_add(t)?; val_dp.disp_mode = 0 } }
+    let val_text = ora_fmt_dp_prop(st.lib, inst.x, inst.y, ori, flips_xy, "Value", val_s, has_val_dp, val_dp, cxm, bymax * ORA_IU_PER_DBU + 14000, field_ang, false)
+    if beside && !has_val_dp { val_text = ora_fmt_dp_prop(st.lib, inst.x, inst.y, ori, flips_xy, "Value", val_s, false, val_dp, side_x, cym + 9000, 0, false).replace(" (effects (font (size 1.27 1.27))))", " (effects (font (size 1.27 1.27)) (justify left)))") }
+    s.push(" $val_text")
     s.push(" (property \"Footprint\" \"\" (at ${ora_iu_mm(px_iu)} ${ora_iu_mm(py_iu)} 0) (hide yes) (show_name no) (do_not_autoplace no) (effects (font (size 1.27 1.27))))")
     s.push(" (property \"Datasheet\" ${quoted(ds_s)} (at ${ora_iu_mm(px_iu)} ${ora_iu_mm(py_iu)} 0) (hide yes) (show_name no) (do_not_autoplace no) (effects (font (size 1.27 1.27))))")
     s.push(" (property \"Description\" ${quoted(desc_s)} (at ${ora_iu_mm(px_iu)} ${ora_iu_mm(py_iu)} 0) (hide yes) (show_name no) (do_not_autoplace no) (effects (font (size 1.27 1.27))))")
@@ -725,11 +654,14 @@ fn OraState.place_instance(mut st: OraState, inst: OraPlacedInst, scope: OraOccS
     if !fp_s.is_empty() {
         let fp_dp_opt = dp_by_name.lookup("pcb footprint")
         if fp_dp_opt is .Some(fdp) {
+            if ora_name_note(st.lib, inst, fdp, fp_s) is .Some(t) { sh.ora_add(t)?; fdp.disp_mode = 0 }
             s.push(" ${ora_fmt_dp_prop(st.lib, inst.x, inst.y, ori, flips_xy, "OrCAD Footprint", fp_s, true, fdp, px_iu, py_iu, 0, false)}")
         } else {
             s.push(" (property \"OrCAD Footprint\" ${quoted(fp_s)} (at ${ora_iu_mm(px_iu)} ${ora_iu_mm(py_iu)} 0) (hide yes) (show_name no) (do_not_autoplace no) (effects (font (size 1.27 1.27))))")
         }
     }
+
+    if more { s.push(" $shown_ref") }
 
     // Remaining user properties in sorted order
     let ekeys = eff.keys()
@@ -742,30 +674,45 @@ fn OraState.place_instance(mut st: OraState, inst: OraPlacedInst, scope: OraOccS
     }
     let seen_prop: Set<str> = Set.new()
     for k in ekeys {
-        if ora_is_bookkeeping_prop(k) || ora_ieq(k, "Value") || ora_ieq(k, "Datasheet")
+        if (ora_is_bookkeeping_prop(k) && !dp_by_name.contains(ora_lower(k))) || ora_ieq(k, "Part Reference") || ora_ieq(k, "Reference") || ora_ieq(k, "Value") || ora_ieq(k, "Datasheet")
             || ora_ieq(k, "Description") || ora_ieq(k, "PCB Footprint") { continue }
         let v = eff.lookup(k) ?? ""
-        if v.is_empty() { continue }
+        if v.is_empty() || v == "<$k>" { continue }
         let kl = ora_lower(k)
         if seen_prop.contains(kl) { continue }
         seen_prop.insert(kl)
         let fname = if ora_ieq(k, "Footprint") { "OrCAD Footprint Property" } else { k.clone() }
         let dp_opt = dp_by_name.lookup(ora_lower(k))
         if dp_opt is .Some(udp) {
+            if ora_name_note(st.lib, inst, udp, v) is .Some(t) { sh.ora_add(t)?; udp.disp_mode = 0 }
             s.push(" ${ora_fmt_dp_prop(st.lib, inst.x, inst.y, ori, flips_xy, fname, v, true, udp, px_iu, py_iu, 0, false)}")
         } else {
             s.push(" (property ${quoted(fname)} ${quoted(v)} (at ${ora_iu_mm(px_iu)} ${ora_iu_mm(py_iu)} 0) (hide yes) (show_name no) (do_not_autoplace no) (effects (font (size 1.27 1.27))))")
         }
     }
+    if !st.cis.is_empty() {
+        if scope.part_occ_ids.lookup(inst.db_id) is .Some(occ) { s.push(ora_cis_symbol(st.cis, occ, "$s)", full_value, "${ora_iu_mm(px_iu)} ${ora_iu_mm(py_iu)}")?) }
+    }
     s.push(")")
+    let lie = st.lie_of(mut pens, entry.units, ori, off)?
+    let shown = entry.units.clone()
+    for i in 0..shown.len() { shown[i].lie = lie.clone() }
+    st.see(at, sh.items.len(), libname, shown)
+    if !st.origin.is_empty() {
+        let (from, _) = st.prepared.lookup(st.origin) ?? ("", 0)
+        let of = st.prepared_units.lookup(from) ?? []
+        if of.len() > 1 {
+            st.placed_units.push(OraPlacedUnit { sheet: at, item: sh.items.len(), scope: room.clone(), reference: ref_s.clone(), key: st.origin.clone(), family: st.family.clone(), unit: uinfo.clone(), lie: lie.clone() })
+            if !implied.is_empty() { st.supplied.insert(st.family.clone()) }
+        }
+    }
     sh.ora_add(s)?
+    pens.part_pictures(sdef, inst.x, inst.y, ori, mut sh)?
+    for q in inst.pins { if q.is_no_connect() && q.word_a == 0 && q.word_b == 0 { sh.ora_add("(no_connect (at ${ora_xy(q.x, q.y)}))")? } }
 }
 
-fn OraState.place_power(mut st: OraState, g: OraGraphicInst, mut sh: SchSheet) fails { Broken } {
-    let raw_net = g.props.lookup("Name") ?? ""
-    if raw_net.is_empty() { raw_net = g.logical_name.clone() }
-    if raw_net.is_empty() { raw_net = g.name.clone() }
-    let net = st.canonical_global(raw_net)
+fn OraState.place_power(mut st: OraState, g: OraGraphicInst, raw_net: str, spot: kicad_plot.P, mut sh: SchSheet) fails { Broken } {
+    let net = st.names.whole(raw_net)
     if !ora_ieq(net, raw_net) { net = raw_net.clone() }
     let libname = st.power_lib_for(g.name, net)
     let (has_def, sdef) = ora_get_sym_def(st.syms, g.name, -1)
@@ -779,6 +726,12 @@ fn OraState.place_power(mut st: OraState, g: OraGraphicInst, mut sh: SchSheet) f
     let by = if has_bb { std.num.min(g.bbox.y1, g.bbox.y2) } else { g.y }
     let px_iu = (bx + off.x) * ORA_IU_PER_DBU
     let py_iu = (by + off.y) * ORA_IU_PER_DBU
+    // The symbol goes to where its pin is needed.
+    if has_def && !sdef.pins.is_empty() {
+        let pin = ora_orient_transform(ori, w, h, bx, by, sdef.pins[0].hotpt_x, sdef.pins[0].hotpt_y)
+        px_iu += ora_units(spot.x - pin.x)
+        py_iu += ora_units(spot.y - pin.y)
+    }
     let (angle, mirror) = ora_orient_angle_mirror(ori)
     let flips_xy = ora_orient_flips_xy(ori)
 
@@ -822,61 +775,18 @@ fn OraState.place_power(mut st: OraState, g: OraGraphicInst, mut sh: SchSheet) f
     sh.ora_add(s)?
 }
 
-fn OraState.convert_page(mut st: OraState, page: OraPage, page_idx: u64, scope: OraOccScope, file: str) -> SchSheet fails { Broken } {
-    let sh = SchSheet { file: file.clone(), page: "${page_idx + 1}", top: true, items: [] }
+/// What KiCad draws of a page, on sheet `at`.
+fn OraState.convert_page(mut st: OraState, mut pens: OraPens, page: OraPage, at: u64, s: OraScope) -> Vec<kicad_sexpr.Tree> fails { Broken } {
+    let scope = s.occ
+    let sh = SchSheet { file: "", items: [] }
     sh.ora_frame_settings(page.settings)?
-    st.apply_title_block(page, mut sh)?
+    st.apply_title_block(mut pens, page, mut sh)?
 
-    // Build filtered net names (skipping numeric N12345 and conflicting aliases)
-    let names: Map<u64, str> = Map.new()
-    for nid in page.net_aliases.keys() {
-        let list = page.net_aliases.lookup(nid) ?? []
-        for nm in list {
-            if ora_is_numeric_net(nm) { continue }
-            if names.contains(nid) && (names.lookup(nid) ?? "") != nm { names.insert(nid, "") }
-            else { names.insert(nid, nm.clone()) }
-        }
-    }
+    let frame = sh.items.len()
+    let nets = OraNets.of(page, st.names, s)
+    let joints = page.joints()
 
-    // Convert raw wires
-    let wires: Vec<OraWire> = []
-    let has_tpl = !st.lib.template_fonts.is_empty()
-    for rw in page.wires {
-        if rw.x1 == rw.x2 && rw.y1 == rw.y2 { continue }
-        let width = ora_line_width_str(rw.line_width.to_u64())
-        let style = ora_line_style_str(rw.line_style.to_u64())
-        let alias = ""
-        let place = ""
-        let anchor = pt(rw.x1, rw.y1)
-        if !rw.aliases.is_empty() {
-            let al = rw.aliases[0]
-            alias = trimmed(al.name)
-            anchor = pt(al.x, al.y)
-            let ang = (al.rotation & 1) * 90
-            let fid = if has_tpl && (al.font_idx <= 0 || al.font_idx.to_u64() >= st.lib.template_fonts.len()) { 5i64 } else { al.font_idx }
-            let font = ora_font_sexpr(st.lib, fid, true, al.color)
-            place = "(at ${ora_xy(al.x, al.y)} $ang) (effects $font (justify left bottom))"
-        }
-        wires.push(OraWire { net: rw.id, a: pt(rw.x1, rw.y1), b: pt(rw.x2, rw.y2), width, style, is_bus: rw.is_bus, alias, place, anchor })
-    }
-
-    // Emit wires, buses, junctions, and net labels
-    let degrees: Map<str, u64> = Map.new()
-    let seen: Vec<bool> = []
-    for w in wires {
-        seen.push(false)
-        let a = ora_xy(w.a.x, w.a.y)
-        let b = ora_xy(w.b.x, w.b.y)
-        let kind = if w.is_bus { "bus" } else { "wire" }
-        sh.ora_add("($kind (pts (xy $a) (xy $b)) (stroke (width ${w.width}) (type ${w.style})))")?
-        if !w.is_bus {
-            for pos in [a, b] {
-                let count = degrees.lookup(pos) ?? 0
-                if count == 2 { sh.ora_add("(junction (at $pos))")? }
-                degrees.insert(pos.clone(), count + 1)
-            }
-        }
-    }
+    for q in joints { sh.ora_add("(junction (at ${ora_xy(q.x, q.y)}))")? }
 
     // Bus entries
     for be in page.bus_entries {
@@ -885,137 +795,64 @@ fn OraState.convert_page(mut st: OraState, page: OraPage, page_idx: u64, scope: 
         sh.ora_add("(bus_entry (at ${ora_xy(be.x1, be.y1)}) (size $sx $sy) (stroke (width 0) (type default)))")?
     }
 
-    // Collect power symbol pin positions so wire islands touching a power symbol skip redundant labels
-    let pwr_pts: Set<str> = Set.new()
-    for gl in page.globals {
-        let has_bb = gl.bbox.x1 != 0 || gl.bbox.y1 != 0 || gl.bbox.x2 != 0 || gl.bbox.y2 != 0
-        let bx = if has_bb { std.num.min(gl.bbox.x1, gl.bbox.x2) } else { gl.x }
-        let by = if has_bb { std.num.min(gl.bbox.y1, gl.bbox.y2) } else { gl.y }
-        let (has_def, sdef) = ora_get_sym_def(st.syms, gl.name, -1)
-        if has_def && !sdef.pins.is_empty() {
-            let bb = if sdef.bbox.valid { sdef.bbox } else { OraBBox { x1: 0, y1: 0, x2: 20, y2: 10, valid: true } }
-            let ori = (gl.rotation & 3) | (if gl.mirror { 4 } else { 0 })
-            let pp = ora_orient_transform(ori, bb.x2 - bb.x1, bb.y2 - bb.y1, bx, by, sdef.pins[0].hotpt_x, sdef.pins[0].hotpt_y)
-            pwr_pts.insert("${pp.x},${pp.y}")
-        }
-        pwr_pts.insert("${gl.x},${gl.y}")
+    let wiring = nets.wire_up(page, st.lib, st.syms, joints)?
+    wiring.sheet = at
+    wiring.frame = frame
+    wiring.first_note = sh.items.len()
+    wiring.far = nets.far_labels(page, st.lib, st.syms, s.top)?
+    for w in page.wires {
+        let (some, rgb) = ora_color_rgb(w.color)
+        let color = if some { " (color $rgb)" } else { "" }
+        wiring.lines.push((w.is_bus, "(stroke (width ${ora_line_width_str(w.line_width.to_u64())}) (type ${ora_line_style_str(w.line_style.to_u64())})$color)", w.id))
     }
-
-    // Net labels per connected wire island
-    for i in 0..wires.len() {
-        if seen[i] { continue }
-        let w = wires[i]
-        let name = names.lookup(w.net) ?? ""
-        let todo: Vec<u64> = [i]
-        seen[i] = true
-        let at = 0u64
-        while at < todo.len() {
-            let u = wires[todo[at]]
-            at += 1
-            for j in 0..wires.len() {
-                if seen[j] || wires[j].net != w.net { continue }
-                let v = wires[j]
-                if u.covers(v.a) || u.covers(v.b) || v.covers(u.a) || v.covers(u.b) {
-                    seen[j] = true
-                    todo.push(j)
-                }
-            }
-        }
-        let is_pwr_island = !name.is_empty() && st.canonical_globals.contains(ora_lower(name))
-        if !is_pwr_island {
-            for j in todo {
-                let v = wires[j]
-                if pwr_pts.contains("${v.a.x},${v.a.y}") || pwr_pts.contains("${v.b.x},${v.b.y}") {
-                    is_pwr_island = true; break
-                }
-            }
-        }
-        let named = false
-        for j in todo {
-            let v = wires[j]
-            if v.alias.is_empty() { continue }
-            let note = is_pwr_island || (v.alias != name && called(v.alias, name))
-            let kind = if note { "text" } else { "label" }
-            sh.ora_add("($kind ${quoted(v.alias)} ${v.place})")?
-            if !note { named = true }
-        }
-        if is_pwr_island || named || name.is_empty() { continue }
-        let anchor = ora_anchor(wires, todo, st.source_id, page_idx)?
-        sh.ora_add("(label ${quoted(name)} (at ${ora_xy(anchor.x, anchor.y)} 0) (effects (font (size 1.27 1.27))))")?
-    }
+    for t in wiring.notes { sh.ora_add(t)? }
 
     // Page graphics
     for gfx in page.graphics {
         if !gfx.has_nested { continue }
         for p in gfx.nested.primitives {
-            ora_emit_page_prim(st.lib, p, gfx.color.to_i64(), 0, 0, mut sh, true, 1.0, 1.0, false, true)?
+            ora_emit_page_prim(mut pens, st.lib, p, gfx.color.to_i64(), 0, 0, mut sh, true, 1.0, 1.0, false, true, gfx.rotation == 1, gfx.type_id == 89)?
         }
     }
 
-    // Off-page connectors -> global_label
-    for op in page.offpage {
-        let oname = op.props.lookup("Name") ?? ""
-        if oname.is_empty() { oname = op.logical_name.clone() }
-        if oname.is_empty() { oname = op.name.clone() }
-        if oname.is_empty() { continue }
-        let ang = (op.rotation & 3) * 90
-        sh.ora_add("(global_label ${quoted(oname)} (shape input) (at ${ora_xy(op.x, op.y)} $ang) (effects (font (size 1.27 1.27))))")?
-    }
-
-    // Ports -> hierarchical_label
-    for po in page.ports {
-        let pname = po.props.lookup("Name") ?? ""
-        if pname.is_empty() { pname = po.logical_name.clone() }
-        if pname.is_empty() { pname = po.name.clone() }
-        if pname.is_empty() { continue }
-        let ang = (po.rotation & 3) * 90
-        sh.ora_add("(hierarchical_label ${quoted(pname)} (shape passive) (at ${ora_xy(po.x, po.y)} $ang) (effects (font (size 1.27 1.27))))")?
-    }
-
-    // Hierarchical blocks linked to child folders -> (sheet ...) items
-    for blk in page.blocks {
-        let cname = blk.child_name.clone()
-        if cname.is_empty() { cname = st.hier_links.lookup(blk.db_id) ?? "" }
-        let ckey = ora_lower(cname)
-        if st.child_sheet_files.lookup(ckey) is .Some(cfile) {
-            let sname = if !blk.reference.is_empty() { blk.reference.clone() } else { blk.name.clone() }
-            let bw = if blk.w > 0 { blk.w } else { 100 }
-            let bh = if blk.h > 0 { blk.h } else { 100 }
-            let sh_s = "(sheet (at ${ora_xy(blk.x1, blk.y1)}) (size ${ora_xy(bw, bh)}) (fields_autoplaced yes) (stroke (width 0.1524) (type solid)) (fill (color 0 0 0 0))"
-            sh_s.push(" (property \"Sheetname\" ${quoted(sname)} (at ${ora_xy(blk.x1, blk.y1 - 3)} 0) (effects (font (size 1.27 1.27)) (justify left bottom)))")
-            sh_s.push(" (property \"Sheetfile\" ${quoted(cfile)} (at ${ora_xy(blk.x1, blk.y1 + bh + 3)} 0) (effects (font (size 1.27 1.27)) (justify left top)))")
-            for bp in blk.pins {
-                let pdir = match bp.port_type {
-                    0 => "input",
-                    1 => "bidirectional",
-                    2 => "output",
-                    5 => "tri_state",
-                    _ => "passive",
-                }
-                let pang: i64 = if bp.x <= blk.x1 { 180 } else if bp.x >= blk.x1 + bw { 0 } else if bp.y <= blk.y1 { 270 } else { 90 }
-                sh_s.push(" (pin ${quoted(bp.name)} $pdir (at ${ora_xy(bp.x, bp.y)} $pang) (effects (font (size 1.27 1.27))))")
-            }
-            sh_s.push(")")
-            sh.ora_add(sh_s)?
-        }
-    }
+    st.hear(mut pens)
 
     // Placed instances
-    for inst in page.instances {
-        st.place_instance(inst, scope, mut sh)?
+    let room = if s.known { "room ${s.room}" } else { "sheet $at" }
+    for i in 0..page.instances.len() {
+        let implied: Set<u64> = Set.new()
+        for q in wiring.implied { if q.0 == i { implied.insert(q.1) } }
+        st.place_instance(mut pens, page.name, page.instances[i], scope, implied, at, room, mut sh)?
+        st.hear(mut pens)
     }
 
     // Power symbols (globals)
-    for gl in page.globals {
-        st.place_power(gl, mut sh)?
-    }
+    for i in 0..page.globals.len() { st.place_power(page.globals[i], wiring.power[i], page.power_spot(page.globals[i], st.syms), mut sh)? }
+    st.wirings.push(move wiring)
+    for q in pens.rooms { st.rooms.insert("$at/${q.0}", q.1) }
+    pens.rooms = []
 
-    move sh
+    sh.items
 }
 
 fn ora_tb_val(props: Map<str, str>, k: str) -> str {
     let v = props.lookup(k) ?? ""
     if v == "?" { "" } else { v }
+}
+
+/// The text that stands for a field which shows its name.
+fn ora_name_note(lib: OraLib, inst: OraPlacedInst, dp: OraDisplayProp, value: str) -> Option<str> {
+    if !ora_display_visible(dp) || !ora_display_shows_name(dp) { return .None }
+    let text = if ora_display_shows_value(dp) { "${dp.name} = $value" } else { dp.name.clone() }
+    let templates = !lib.template_fonts.is_empty()
+    let id = ora_display_font_id(dp, templates, lib)
+    let own = dp.font_idx == 0 && templates
+    let base = ora_text_baseline_offset(lib, ora_text_size_iu(lib, id, own), id, own)
+    let up = (dp.rotation & 1) != 0
+    let x = ora_units(inst.x + dp.x) + (if up { base } else { 0 })
+    let y = ora_units(inst.y + dp.y) + (if up { 0 } else { base })
+    let turn: i64 = if up { 90 } else { 0 }
+    .Some("(text ${quoted(text)} (at ${ora_iu_mm(x)} ${ora_iu_mm(y)} $turn) (effects ${ora_font_sexpr(lib, id, own, dp.color.to_i64())} (justify left top)))")
 }
 
 fn ora_fmt_dp_prop(lib: OraLib, inst_x: i64, inst_y: i64, ori: i64, flips_xy: bool, pname: str, pval: str, has_dp: bool, dp: OraDisplayProp, def_x: i64, def_y: i64, def_ang: i64, def_vis: bool) -> str {
@@ -1042,65 +879,9 @@ fn ora_fmt_dp_prop(lib: OraLib, inst_x: i64, inst_y: i64, ori: i64, flips_xy: bo
 
 fn SchSheet.ora_frame(mut sh: SchSheet, settings: [u8]) fails { Broken } {
     if settings.len() != 156 { fail broken("") }
-    let r = Reader { d: settings.to_vec() }
+    let r = ora_reader(settings.to_vec())
     let s = r.ora_page_settings()?
     sh.ora_frame_settings(s)?
-}
-
-fn Reader.ora_wire(mut r: Reader, limit: u64, lib_bytes: [u8]) -> OraWire fails { Broken } {
-    let rw = r.ora_raw_wire([], limit)?
-    if rw.x1 < -8454 || rw.x1 > 8454 || rw.y1 < -8454 || rw.y1 > 8454 || rw.x2 < -8454 || rw.x2 > 8454 || rw.y2 < -8454 || rw.y2 > 8454 { fail broken("") }
-    let width = ora_line_width_str(rw.line_width.to_u64())
-    let style = ora_line_style_str(rw.line_style.to_u64())
-    OraWire { net: rw.id, a: pt(rw.x1, rw.y1), b: pt(rw.x2, rw.y2), width, style, is_bus: rw.is_bus }
-}
-
-fn SchSheet.ora_wiring(mut sh: SchSheet, wires: [OraWire], names: Map<u64, str>, source: str = "") fails { Broken } {
-    let seen: Vec<bool> = []
-    let degrees: Map<str, u64> = Map.new()
-    for w in wires {
-        seen.push(false)
-        let a = ora_xy(w.a.x, w.a.y)
-        let b = ora_xy(w.b.x, w.b.y)
-        sh.ora_add("(wire (pts (xy $a) (xy $b)) (stroke (width ${w.width}) (type ${w.style})))")?
-        for pos in [a, b] {
-            let count = degrees.lookup(pos) ?? 0
-            if count == 2 { sh.ora_add("(junction (at $pos))")? }
-            degrees.insert(pos.clone(), count + 1)
-        }
-    }
-    for i in 0..wires.len() {
-        if seen[i] { continue }
-        let w = wires[i]
-        let name = names.lookup(w.net) ?? ""
-        let todo: Vec<u64> = [i]
-        seen[i] = true
-        let at = 0u64
-        while at < todo.len() {
-            let u = wires[todo[at]]
-            at += 1
-            for j in 0..wires.len() {
-                if seen[j] || wires[j].net != w.net { continue }
-                let v = wires[j]
-                if u.covers(v.a) || u.covers(v.b) || v.covers(u.a) || v.covers(u.b) {
-                    seen[j] = true
-                    todo.push(j)
-                }
-            }
-        }
-        let named = false
-        for j in todo {
-            let v = wires[j]
-            if v.alias.is_empty() { continue }
-            let note = v.alias != name && called(v.alias, name)
-            let kind = if note { "text" } else { "label" }
-            sh.ora_add("($kind ${quoted(v.alias)} ${v.place})")?
-            if !note { named = true }
-        }
-        if named || name.is_empty() { continue }
-        let anchor = ora_anchor(wires, todo, source, 0)?
-        sh.ora_add("(label ${quoted(name)} (at ${ora_xy(anchor.x, anchor.y)} 0) (effects (font (size 1.27 1.27))))")?
-    }
 }
 
 fn ora_page(move data: Vec<u8>, source: str, lib_bytes: [u8]) -> SchSheet fails { Broken } {
@@ -1109,9 +890,12 @@ fn ora_page(move data: Vec<u8>, source: str, lib_bytes: [u8]) -> SchSheet fails 
         fonts: [], template_fonts: [], pin_name_font: -1, pin_number_font: -1,
         part_fields: [], pin_to_pin: 100, strings: [], part_aliases: [], schematic_name: "",
     } }
-    let p = ora_parse_full_page(move data, lib.strings)?
+    let warnings: Vec<str> = []
+    let p = ora_parse_full_page(move data, lib.strings, mut warnings)?
     let st = OraState { lib, syms: Map.new(), pkgs: Map.new(), occ_root: OraOccScope {}, source_id: source.clone() }
-    st.convert_page(p, 0, OraOccScope {}, "")?
+    let pens = OraPens { font: kicad_plot.Font.new(), faces: Map.new() }
+    let items = st.convert_page(mut pens, p, 0, OraScope { known: true })?
+    SchSheet { file: "", page: "1", top: true, items }
 }
 
 fn ora_library(c: Compound) -> bool {
@@ -1131,7 +915,105 @@ fn ora_collect_occ_links(scope: OraOccScope, mut links: Map<u64, str>) {
     }
 }
 
-pub fn read_orcad(move data: Vec<u8>) -> SchDesign fails { Broken } {
+/// The pages of a folder in the order it gives, or by name when that cannot be read. A page that cannot be read is left out.
+fn Compound.ora_pages(c: Compound, folder: str, have: [(str, str)], strings: [str], mut warnings: Vec<str>) -> Vec<OraPage> {
+    let order: Vec<str> = []
+    let known = false
+    for key in c.places.keys() {
+        let parts = key.split("\\")
+        if parts.len() == 3 && called(parts[0], "Views") && ora_normalize_cfb_name(parts[1]) == folder && called(parts[2], "Schematic") {
+            if c.stream(key) is .Some(b) {
+                known = true
+                order = ora_parse_page_order(move b) catch { e => {
+                    warnings.push("The page display order for schematic folder '$folder' could not be read (${e.what}); pages are imported in name order.")
+                    known = false
+                    []
+                } }
+            }
+        }
+    }
+    let row: Vec<(str, str)> = []
+    for name in order { for h in have { if h.0 == name && !row.any({ r => r.0 == name }) { row.push(h.clone()) } } }
+    let rest: Vec<(str, str)> = []
+    for h in have { if !row.any({ r => r.0 == h.0 }) { rest.push(h.clone()) } }
+    if !known { rest.sort() }
+    for h in rest { row.push(h.clone()) }
+    let out: Vec<OraPage> = []
+    for i in 0..row.len() {
+        let p = ora_parse_full_page(c.stream(row[i].1) ?? [], strings, mut warnings) catch { e => {
+            warnings.push("Page '${row[i].0}' could not be parsed and was skipped: ${e.what}")
+            continue
+        } }
+        p.source_page_number = i + 1
+        p.source_page_count = row.len()
+        out.push(move p)
+    }
+    out
+}
+
+fn ora_blank(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+
+/// The number at the start of a page's name, or -1, and the name without `N -`.
+fn ora_page_order(name: str) -> (i64, str) {
+    let from: u64 = 0
+    let low = ora_lower(name)
+    for word in ["page", "sch", "pag"] {
+        let k = word.len()
+        if !low.starts_with(word) || (name.len() > k && !digit(name.byte(k)) && !ora_blank(name.byte(k)) && name.byte(k) != '_') { continue }
+        from = k
+        while from < name.len() && (ora_blank(name.byte(from)) || name.byte(from) == '_') { from += 1 }
+        break
+    }
+    let end = from
+    while end < name.len() && digit(name.byte(end)) { end += 1 }
+    let n = std.text.parse_u64(name[from..end]) catch { _ => return (-1, name.clone()) }
+    let at = end
+    while at < name.len() && ora_blank(name.byte(at)) { at += 1 }
+    if at < name.len() && at == end && !"-.:_".contains(name[at..at + 1]) { return (-1, name.clone()) }
+    if at < name.len() && name.byte(at) == '-' {
+        at += 1
+        while at < name.len() && ora_blank(name.byte(at)) { at += 1 }
+        return (n.to_i64(), name[at..name.len()].clone())
+    }
+    (n.to_i64(), name.clone())
+}
+
+/// The pages by number: that, which one it is and what its sheet is called.
+fn ora_page_row(pages: [OraPage]) -> Vec<(i64, u64, str)> {
+    let out: Vec<(i64, u64, str)> = []
+    for i in 0..pages.len() {
+        let (order, name) = ora_page_order(pages[i].name)
+        for tb in pages[i].title_blocks {
+            if order >= 0 { break }
+            let n = std.text.parse_u64(trimmed(tb.props.lookup("Page Number") ?? "")) ?? 0
+            if n > 0 { order = n.to_i64() }
+        }
+        if order < 0 { order = pages[i].source_page_number.to_i64() }
+        out.push((order, i, if name.is_empty() { "PAGE${i + 1}" } else { name }))
+    }
+    out.sort()
+    out
+}
+
+fn ora_page_file(number: u64, name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..name.len() { let b = name.byte(i); if b < 32 || "<>:\"/\\|?*".contains(name[i..i + 1]) { out.push_byte('_') } else { out.push_byte(b) } }
+    let s = out.into_str_lossy()
+    while s.ends_with(" ") || s.ends_with(".") { s = s[0..s.len() - 1].clone() }
+    while s.starts_with(" ") || s.starts_with(".") { s = s[1..s.len()].clone() }
+    "P${if number < 10 { "0" } else { "" }}${number}_${if s.is_empty() { "unnamed" } else { s }}.kicad_sch"
+}
+
+/// `name`, or with a number behind it when a sheet has it already.
+fn ora_sheet_name(mut used: Set<str>, name: str) -> str {
+    let out = name.clone()
+    let n: u64 = 2
+    while !used.insert(ora_lower(out)) { out = "$name ($n)"; n += 1 }
+    out
+}
+
+/// `told` gets what was said about a design that cannot be brought over in the end.
+pub fn read_orcad(move data: Vec<u8>, leaf: str, places: kicad_plot.FontPlaces, mut told: Vec<str>) -> SchDesign needs { std.sys.Fs } fails { Broken } {
     let c = open_compound(move data) catch { _ => fail broken("") }
     if !ora_library(c) { fail broken("") }
     let lib_bytes = c.stream("Library") ?? fail broken("")
@@ -1139,174 +1021,211 @@ pub fn read_orcad(move data: Vec<u8>) -> SchDesign fails { Broken } {
     let syms: Map<str, OraSymDef> = Map.new()
     let pkgs: Map<str, OraPackage> = Map.new()
     if c.stream("Cache") is .Some(cache_bytes) {
-        ora_parse_cache(move cache_bytes, lib.strings, mut syms, mut pkgs)
-    }
+        ora_parse_cache(move cache_bytes, lib.strings, mut syms, mut pkgs, mut told)
+    } else { told.push("The design has no 'Cache' stream; placeholder symbols will be synthesized for all parts.") }
     // Parse Packages/* streams
     for key in c.places.keys() {
         let parts = key.split("\\")
         if parts.len() == 2 && called(parts[0], "Packages") {
             if c.stream(key) is .Some(pb) {
-                let _ = try { ora_parse_package_stream(move pb, lib.strings, mut syms, mut pkgs)?; true } catch { _ => false }
+                ora_parse_package_stream(move pb, lib.strings, mut syms, mut pkgs) catch { e => told.push("Package stream '${ora_normalize_cfb_name(parts[1])}' could not be parsed: ${e.what}") }
             }
         }
     }
 
-    // Discover Views/<folder> and Pages
+    if !c.folders.any({ f => called(f, "Views") }) { fail broken("The file does not contain a 'Views' storage; it is not a supported OrCAD Capture design.") }
+
+    // The folders of the design, and those it shows in their order.
     let folder_pages: Map<str, Vec<(str, str)>> = Map.new()
-    let folder_names: Vec<str> = []
-    let seen_folders: Set<str> = Set.new()
+    let folders: Vec<str> = []
+    for f in c.folders { let parts = f.split("\\"); if parts.len() == 2 && called(parts[0], "Views") { ora_put(mut folders, ora_normalize_cfb_name(parts[1])) } }
     for key in c.places.keys() {
         let parts = key.split("\\")
-        if parts.len() == 4 && called(parts[0], "Views") && called(parts[2], "Pages") {
-            let fname = parts[1].clone()
-            let pname = parts[3].clone()
-            if !seen_folders.contains(fname) {
-                seen_folders.insert(fname.clone())
-                folder_names.push(fname.clone())
-            }
-            let list = folder_pages.remove(fname) ?? []
-            list.push((pname, key.clone()))
-            folder_pages.insert(fname, move list)
-        }
+        if parts.len() < 3 || !called(parts[0], "Views") { continue }
+        let name = ora_normalize_cfb_name(parts[1])
+        if parts.len() == 4 && called(parts[2], "Pages") { Map.push_entry(mut folder_pages, name, (ora_normalize_cfb_name(parts[3]), key.clone())) }
     }
-    if folder_names.is_empty() { fail broken("") }
+    let stored = folders.clone()
+    if c.stream("Views Directory") is .Some(b) {
+        let shown: Vec<str> = []
+        let listed = true
+        let none: Vec<str> = []
+        let order = ora_parse_folder_order(move b) catch { e => {
+            told.push("The schematic folder directory could not be read (${e.what}); all stored folders are imported.")
+            listed = false
+            none
+        } }
+        for f in order { if folders.contains(f) { ora_put(mut shown, f) } }
+        if listed { folders = move shown } else { folders.sort() }
+    } else { folders.sort() }
+    if folders.is_empty() { fail broken("The design contains no schematic folders.") }
 
-    // Determine root folder
     let root_folder = ""
-    let sch_low = ora_lower(lib.schematic_name)
-    if !sch_low.is_empty() {
-        for f in folder_names {
-            if ora_lower(f) == sch_low { root_folder = f.clone(); break }
-        }
+    for f in folders { if root_folder.is_empty() && !lib.schematic_name.is_empty() && ora_ieq(f, lib.schematic_name) { root_folder = f.clone() } }
+    if root_folder.is_empty() {
+        root_folder = folders[0].clone()
+        told.push(if lib.schematic_name.is_empty() { "The design does not name its root schematic; the first schematic folder is used instead." }
+            else { "The design names '${lib.schematic_name}' as its root schematic, but no such folder is present; the first schematic folder is used instead." })
     }
-    if root_folder.is_empty() { root_folder = folder_names[0].clone() }
+
+    let parsed_pages: Vec<OraPage> = c.ora_pages(root_folder, folder_pages.lookup(root_folder) ?? [], lib.strings, mut told)
 
     // Occurrence tree
     let occ_root = OraOccScope {}
     for key in c.places.keys() {
         let parts = key.split("\\")
-        if parts.len() == 4 && called(parts[0], "Views") && called(parts[1], root_folder) && called(parts[2], "Hierarchy") && called(parts[3], "Hierarchy") {
-            if c.stream(key) is .Some(hb) { occ_root = ora_parse_occ_tree(move hb, lib.strings) }
+        if parts.len() == 4 && called(parts[0], "Views") && ora_normalize_cfb_name(parts[1]) == root_folder && called(parts[2], "Hierarchy") && called(parts[3], "Hierarchy") {
+            if c.stream(key) is .Some(hb) { occ_root = ora_parse_occ_tree(move hb, lib.strings, mut told) }
         }
     }
+    if parsed_pages.is_empty() { fail broken("No schematic pages could be read from the design.") }
     let hier_links: Map<u64, str> = Map.new()
     ora_collect_occ_links(occ_root, mut hier_links)
-
-    // Page order for root folder
-    let page_order: Vec<str> = []
-    for key in c.places.keys() {
-        let parts = key.split("\\")
-        if parts.len() == 3 && called(parts[0], "Views") && called(parts[1], root_folder) && called(parts[2], "Schematic") {
-            if c.stream(key) is .Some(sb) {
-                page_order = ora_parse_page_order(move sb) catch { _ => [] }
-            }
-        }
+    let tree = OraTree { pages: parsed_pages.clone() }
+    tree.add_room(occ_root, 0, "")
+    let spare: Vec<OraPage> = []
+    // First the folders that blocks show, by the numbers of these, and then the others the design lists.
+    let root_key = ora_lower(root_folder)
+    let by_name: Map<str, str> = Map.new()
+    stored.sort()
+    for f in stored { if !by_name.contains(ora_lower(f)) { by_name.insert(ora_lower(f), f.clone()) } }
+    for id in ora_sorted_keys(hier_links.keys()) {
+        let key = ora_lower(hier_links.lookup(id) ?? "")
+        if key == root_key || tree.folders.contains(key) { continue }
+        let .Some(f) = by_name.lookup(key) else { continue }
+        tree.folders.insert(key, c.ora_pages(f, folder_pages.lookup(f) ?? [], lib.strings, mut told))
     }
-    let avail = folder_pages.lookup(root_folder) ?? []
-    let ordered: Vec<(str, str)> = []
-    for pn in page_order {
-        for av in avail {
-            if av.0 == pn { ordered.push(av.clone()); break }
-        }
+    let loose: Map<str, Vec<OraPage>> = Map.new()
+    for f in folders {
+        let key = ora_lower(f)
+        if key == root_key || tree.folders.contains(key) { continue }
+        loose.insert(key, c.ora_pages(f, folder_pages.lookup(f) ?? [], lib.strings, mut told))
     }
-    for av in avail {
-        let has = false
-        for o in ordered { if o.0 == av.0 { has = true; break } }
-        if !has { ordered.push(av.clone()) }
-    }
-
-    // Parse all root pages
-    let parsed_pages: Vec<OraPage> = []
-    for entry in ordered {
-        if c.stream(entry.1) is .Some(pb) {
-            let p = ora_parse_full_page(move pb, lib.strings)?
-            parsed_pages.push(move p)
-        }
-    }
-    if parsed_pages.is_empty() { fail broken("") }
+    for key in ora_sorted_words(loose.keys()) { for q in loose.lookup(key) ?? [] { spare.push(q.clone()) } }
 
     let source_id = pcbnew.embedded_codec.murmur128(c.data, 0x68AF835D, false)
+    let pens = OraPens.new(lib, places)
+    let drawings: Vec<Vec<u8>> = []
+    for k in syms.keys() { if syms.lookup(k) is .Some(def) { def.metafiles(mut drawings) } }
+    for q in parsed_pages { q.metafiles(mut drawings) }
+    for k in tree.folders.keys() { for q in tree.folders.lookup(k) ?? [] { q.metafiles(mut drawings) } }
+    for q in spare { q.metafiles(mut drawings) }
+    for d in drawings { pens.letters.fetch(d, places); pens.newer.fetch(d, places) }
     let st = OraState { lib, syms, pkgs, occ_root, hier_links: hier_links.clone(), source_id }
 
-    // Map folder names case-insensitively and register linked child sheet files
-    let folder_by_low: Map<str, str> = Map.new()
-    for fnm in folder_names { folder_by_low.insert(ora_lower(fnm), fnm.clone()) }
-    let child_order: Vec<(str, str)> = []
-    let seen_child: Set<str> = Set.new()
-    for p in parsed_pages {
-        for blk in p.blocks {
-            let cname = blk.child_name.clone()
-            if cname.is_empty() { cname = hier_links.lookup(blk.db_id) ?? "" }
-            let ckey = ora_lower(cname)
-            if !ckey.is_empty() && ckey != ora_lower(root_folder) && folder_by_low.contains(ckey) {
-                if !seen_child.contains(ckey) {
-                    seen_child.insert(ckey.clone())
-                    let cfile = "${ora_symbol_id(cname)}.kicad_sch"
-                    st.child_sheet_files.insert(ckey.clone(), cfile.clone())
-                    child_order.push((ckey, cfile))
-                }
-            }
-        }
-    }
+    let every = tree.every_page()
+    st.names = OraNames.of(every)
+    tree.look_over(mut st.names)
 
-    // Canonical global net names
-    for p in parsed_pages {
-        for gl in p.globals {
-            let nm = gl.props.lookup("Name") ?? ""
-            if nm.is_empty() { nm = gl.logical_name.clone() }
-            if nm.is_empty() { nm = gl.name.clone() }
-            let low = ora_lower(nm)
-            if !low.is_empty() && !st.canonical_globals.contains(low) {
-                st.canonical_globals.insert(low, nm)
-            }
-        }
-    }
-
-    // Check unlinked hierarchical blocks & emit KiCad warnings
     let design = SchDesign.new()
+    design.warnings = told.clone()
     for p in parsed_pages {
         for blk in p.blocks {
-            let cname = blk.child_name.clone()
-            if cname.is_empty() { cname = hier_links.lookup(blk.db_id) ?? "" }
-            let ckey = ora_lower(cname)
-            let linked = !ckey.is_empty() && ckey != ora_lower(root_folder) && folder_by_low.contains(ckey)
-            if !linked {
-                design.warnings.push("Hierarchical block '${blk.name}' could not be linked to an imported schematic.")
-            }
+            let below = ora_lower(if blk.child_name.is_empty() { hier_links.lookup(blk.db_id) ?? "" } else { blk.child_name.clone() })
+            if below.is_empty() || !tree.folders.contains(below) { design.warnings.push("Hierarchical block '${blk.name}' could not be linked to an imported schematic.") }
         }
     }
 
-    for pi in 0..parsed_pages.len() {
-        let p = parsed_pages[pi]
-        let file = if pi == 0 { "" } else { "page_${pi + 1}.kicad_sch" }
-        let sh = st.convert_page(p, pi, st.occ_root, file)?
-        design.sheets.push(move sh)
+    let (cis, chosen) = c.ora_variants(st.occ_root) catch { e => {
+        told = design.warnings.clone()
+        fail e
+    } }
+    if !chosen.is_empty() {
+        ora_core_design(mut parsed_pages)
+        ora_core_design(mut tree.pages)
+        for k in tree.folders.keys() { if tree.folders.lookup(k) is .Some(own) { let new = own.clone(); ora_core_design(mut new); tree.folders.insert(k.clone(), move new) } }
+        ora_core_design(mut spare)
+    }
+    for v in cis { design.project.variants.push(v.name.clone()) }
+    design.project.dashes = .Some(if st.lib.ver_major < 3 { ("67.0", "21.0") } else { ("3.0", "1.0") })
+    design.project.plain = true
+    st.cis = move cis
+
+    let all: Vec<OraPage> = every.clone()
+    for p in spare { all.push(p.clone()) }
+    st.prepare(all)?
+
+    let count = OraPowerCount {}
+    let top_file = leaf.clone()
+    let walk = OraWalk { native: false }
+    if tree.nests() {
+        walk.native = parsed_pages.len() == 1 && tree.fits(parsed_pages, 0, true)
+        walk.of = tree.pages_below(parsed_pages.len(), 0)
+        if !walk.native { tree.count_power(st.names, parsed_pages, 0, st.syms, mut count); st.names.rename_power(count) }
+        design.sheets.push(SchSheet { file: "", page: "1", top: true, items: [], way: [ora_screen_id(st.source_id, 0)] })
+        st.place_folder(mut pens, mut tree, mut design, mut walk, parsed_pages, 0, 0, "", Map.new(), Map.new())?
+        if parsed_pages.len() > 1 { top_file = ora_page_file(1, parsed_pages[0].name) }
+    } else {
+        // Every page by itself: those of the design by number, and then those of its blocks.
+        let jobs: Vec<OraJob> = []
+        for p in parsed_pages { jobs.push(OraJob { page: p.clone(), room: 0, scope: tree.scope_of(0) }) }
+        tree.spread(st.names, 0, "", every, mut jobs)
+        tree.join_faces(st.names, jobs, every)
+        for i in 0..jobs.len() {
+            let own = jobs[i].clone()
+            own.scope.faces = tree.rooms[own.room].faces.clone()
+            own.scope.by_part = tree.rooms[own.room].by_part.clone()
+            count.add(st.names, own.page, own.scope, st.syms)
+            jobs[i] = move own
+        }
+        st.names.rename_power(count)
+        let row = ora_page_row(parsed_pages)
+        for i in row.len()..jobs.len() { row.push((0x7fffffff, i, if jobs[i].page.name.is_empty() { "PAGE${i + 1}" } else { jobs[i].page.name.clone() })) }
+        walk.native = true
+        for i in 0..row.len() {
+            let job = jobs[row[i].1].clone()
+            if row.len() > 1 && jobs.len() == parsed_pages.len() { job.page.source_page_number = i + 1; job.page.source_page_count = row.len() }
+            let sh = SchSheet { file: if i == 0 { "" } else { ora_page_file(i + 1, job.page.name) }, page: "${i + 1}", top: true, items: [] }
+            if row.len() > 1 { sh.name = ora_sheet_name(mut st.used, row[i].2) }
+            design.sheets.push(move sh)
+            st.place_page(mut pens, mut design, mut walk, job.page, job.scope, i)?
+        }
+        if row.len() > 1 { top_file = ora_page_file(1, jobs[row[0].1].page.name) }
+    }
+    st.join_units(mut design)
+    // Those that nothing links to.
+    walk.native = true
+    let tops: u64 = 0
+    let files: Set<str> = Set.new()
+    for s in design.sheets { if s.top { tops += 1; st.used.insert(ora_lower(s.name)) }; files.insert(ora_lower(s.file)) }
+    let number = tops
+    for i in 0..spare.len() {
+        let at = design.sheets.len()
+        let file = ""
+        number += 1
+        file = ora_page_file(number, spare[i].name)
+        while !files.insert(ora_lower(file)) { number += 1; file = ora_page_file(number, spare[i].name) }
+        design.sheets.push(SchSheet { file, page: "${tops + i + 1}", name: ora_sheet_name(mut st.used, spare[i].name), top: true, items: [] })
+        st.place_page(mut pens, mut design, mut walk, spare[i], OraScope {}, at)?
+        for k in 0..design.sheets[at].items.len() { let t = design.sheets[at].items[k]; if t.is("symbol") { design.sheets[at].items[k] = t.with("on_board", kicad_sexpr.atoms("on_board", ["no"])) } }
     }
 
-    // Convert linked child folder pages
-    let next_pidx = parsed_pages.len()
-    for ch in child_order {
-        let real_folder = folder_by_low.lookup(ch.0) ?? continue
-        let cp_list = folder_pages.lookup(real_folder) ?? []
-        for cpi in 0..cp_list.len() {
-            if c.stream(cp_list[cpi].1) is .Some(cpb) {
-                let cp = ora_parse_full_page(move cpb, st.lib.strings)?
-                let cfile = if cpi == 0 { ch.1.clone() } else { "${ora_symbol_id(real_folder)}_${cpi + 1}.kicad_sch" }
-                let csh = st.convert_page(cp, next_pidx, OraOccScope {}, cfile)?
-                csh.top = false
-                design.sheets.push(move csh)
-                next_pidx += 1
-            }
-        }
-    }
+    st.join_units(mut design)
+
+    for t in st.warnings { design.warnings.push(t.clone()) }
+    for t in st.unmapped { design.warnings.push(t.clone()) }
 
     // Build symbol library
     for lname in st.entry_order {
         if st.entries.lookup(lname) is .Some(ent) {
-            let tree = ora_build_lib_symbol_tree(st.lib, st.syms, ent)?
+            let tree = ora_build_lib_symbol_tree(mut pens, st.lib, st.syms, ent)?
             design.looks.insert("orcad_import:${ora_fix_lib_id(lname)}", move tree)
         }
     }
 
+    st.keep_looks(mut pens, mut design)?
+
+    told = design.warnings.clone()
+    st.wirings.sort_by { a, b => if a.sheet < b.sheet { Ordering.Less } else if a.sheet > b.sheet { Ordering.Greater } else { Ordering.Equal } }
+    let names: Vec<str> = []
+    for w in st.wirings { names.push(if w.sheet > 0 { design.sheets[w.sheet].file.clone() } else { top_file.clone() }) }
+    let before: Map<str, kicad_sexpr.Tree> = Map.new()
+    for k in st.joined.keys() { if st.joined.lookup(k) is .Some(units) { before.insert(k.clone(), ora_build_lib_symbol_tree(mut pens, st.lib, st.syms, OraLibEntry { name: "X", units })?) } }
+    let ruler = SchMeasure.new()
+    ruler.font = std.mem.replace(mut pens.font, kicad_plot.Font.new())
+    let (passing, shelves) = design.ora_wire_sheets(st, names, before, move ruler)?
+    design.ora_name_items(st.source_id, before)
+    pens.strange(mut design)
+    shelves.order_symbols(mut design, passing)
     move design
 }

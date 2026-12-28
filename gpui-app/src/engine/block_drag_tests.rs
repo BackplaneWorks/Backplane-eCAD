@@ -190,7 +190,7 @@ fn grouped_tracks_are_pushed() {
         let lead = doc.drag_lead(&held, to, Way::Shove).unwrap();
         println!("note: {n} {lead:?}");
         assert!(lead.clear && !lead.round && away(lead.to, to) < 1e-6, "{n}: {lead:?}");
-        doc.apply(&Edit::DragTrack { ids: vec![one], from, to, way: Way::Shove, free: false, alone: false }).unwrap();
+        doc.apply(&Edit::DragTrack { ids: vec![one], from, to, way: Way::Shove, free: false, alone: false, trail: vec![] }).unwrap();
         let mut pieces: Vec<String> = tracks(&mut doc, "D").into_iter().map(|t| t.0).collect();
         pieces.sort();
         let tree = sexpr::parse(&doc.text().unwrap()).unwrap();
@@ -325,7 +325,7 @@ fn a_curve_goes_round_what_is_in_its_way() {
     let to = [33.1, 8.1];
     let lead = doc.drag_lead(&held, to, Way::Walk).unwrap();
     assert!(lead.clear && lead.round, "{lead:?}");
-    doc.apply(&Edit::DragTrack { ids: vec![arc], from, to, way: Way::Walk, free: false, alone: false }).unwrap();
+    doc.apply(&Edit::DragTrack { ids: vec![arc], from, to, way: Way::Walk, free: false, alone: false, trail: vec![] }).unwrap();
     let all = tracks(&mut doc, "A");
     println!("note: {all:?}");
     // From one far end to the other without a gap, and still partly a curve.

@@ -683,7 +683,7 @@ priv fn prepare_item(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx: 
                 continue
             }
             if !other.teardrop && (other.priority < z.priority ||
-                (other.priority == z.priority && it.uuid <= owner.uuid)) { continue }
+                (other.priority == z.priority && !uuid_above(it.uuid, owner.uuid))) { continue }
             // TransformShapeToPolygon(ERROR_OUTSIDE) expands the
             // clearance by the project arc error and the 0.5 um margin.
             clearance += b.setup.max_error + 500
@@ -1374,7 +1374,7 @@ priv fn walled_off(b: pcbnew.board.Board, idx: Index, id: u64, near: u64) -> boo
         if it.kind != .Zone || (it.layers & idx.layer) == 0 || it.net == b.items[id].net { continue }
         let z = b.zones[it.sub]
         if z.rule_area || z.teardrop || z.area.len == 0 { continue }
-        if z.priority < theirs.priority || (z.priority == theirs.priority && it.uuid <= b.items[near].uuid) { continue }
+        if z.priority < theirs.priority || (z.priority == theirs.priority && !uuid_above(it.uuid, b.items[near].uuid)) { continue }
         for path in outlines(z) { walls.push(path.clone()) }
     }
     if walls.is_empty() { return false }
@@ -1422,6 +1422,9 @@ priv struct RefillDone {
     stage: Option<pcbnew.polygon.Stage> = .None
 }
 
+/// ZONE::HigherPriority: of two zones with equal priority the higher UUID wins, however its letters are written.
+priv fn uuid_above(a: str, b: str) -> bool { a.lower() > b.lower() }
+
 priv struct RefillPlan {
     active_layers: Vec<u64>
     priorities: Vec<i64>
@@ -1432,6 +1435,8 @@ priv fn plan_refill(b: pcbnew.board.Board, filter: Set<str>) -> RefillPlan {
     let active_set: Set<u64> = Set.new()
     let active_layers: Vec<u64> = []
     let min_req_prio: Map<u64, i64> = Map.new()
+    // The lowest UUID that was asked for at that priority: of two equal zones the higher UUID wins.
+    let min_req_uuid: Map<u64, str> = Map.new()
     for i in 0..b.items.len() {
         let it = b.items[i]
         if it.kind != .Zone || it.uuid.is_empty() { continue }
@@ -1447,9 +1452,13 @@ priv fn plan_refill(b: pcbnew.board.Board, filter: Set<str>) -> RefillPlan {
                     active_layers.push(lid)
                 }
                 if min_req_prio.lookup(lid) is .Some(prev) {
-                    if z.priority < prev { min_req_prio.insert(lid, z.priority) }
+                    if z.priority < prev || (z.priority == prev && uuid_above(min_req_uuid.lookup(lid) ?? "", it.uuid)) {
+                        min_req_prio.insert(lid, z.priority)
+                        min_req_uuid.insert(lid, it.uuid.clone())
+                    }
                 } else {
                     min_req_prio.insert(lid, z.priority)
+                    min_req_uuid.insert(lid, it.uuid.clone())
                 }
             }
             lid += 2
@@ -1473,7 +1482,7 @@ priv fn plan_refill(b: pcbnew.board.Board, filter: Set<str>) -> RefillPlan {
         for s in 0..active_layers.len() {
             let lid = active_layers[s]
             if (it.layers & pcbnew.board.bit(lid)) == 0 { continue }
-            let needed_winner = if requested { false } else if min_req_prio.lookup(lid) is .Some(mp) { z.priority > mp } else { false }
+            let needed_winner = if requested { false } else if min_req_prio.lookup(lid) is .Some(mp) { z.priority > mp || (z.priority == mp && uuid_above(it.uuid, min_req_uuid.lookup(lid) ?? "")) } else { false }
             if !requested && !needed_winner { continue }
             if !prio_set.contains(z.priority) {
                 let _ = prio_set.insert(z.priority)
@@ -1639,7 +1648,7 @@ priv fn emptied_at_first(b: pcbnew.board.Board, done: Vec<RefillDone>, lone: Vec
 /// those that lost or regained some, the lower zones next to them, and in the
 /// `first` round the same for those that lie under a zone of their net.
 /// `winners` is left with the copper that stands.
-priv fn settle(b: pcbnew.board.Board, r: pcbnew.rules.Rules, mut done: Vec<RefillDone>, lone: Vec<Vec<bool>>, alone: Vec<bool>, first: bool, mut gone: Vec<Set<u64>>, mut winners: Vec<Vec<Option<Vec<Vec<pcbnew.polygon.Point>>>>>) -> Vec<u64> {
+priv fn settle(b: pcbnew.board.Board, r: pcbnew.rules.Rules, mut done: Vec<RefillDone>, lone: Vec<Vec<bool>>, alone: Vec<bool>, first: bool, mut gone: Vec<Set<u64>>, mut winners: Vec<Vec<Option<Vec<Vec<pcbnew.polygon.Point>>>>>) -> (Vec<u64>, bool) {
     let connected: Set<u64> = Set.new()
     for k in 0..done.len() {
         if lone[k].contains(false) { let _ = connected.insert(done[k].task.zone_sub) }
@@ -1672,7 +1681,7 @@ priv fn settle(b: pcbnew.board.Board, r: pcbnew.rules.Rules, mut done: Vec<Refil
         for k in under_their_own(b, done) { if !changed.contains(k) { changed.push(k) } }
         for k in emptied_at_first(b, done, lone, alone) { if !changed.contains(k) { changed.push(k) } }
     }
-    if changed.is_empty() { return redo }
+    if changed.is_empty() { return (redo, false) }
     let clearance = pcbnew.rules.worst(r, b, .Clearance)
     // As for `sway`: never less than 1 mm.
     let reach = std.num.max(1000000, pcbnew.rules.worst(r, b, .Clearance))
@@ -1688,7 +1697,7 @@ priv fn settle(b: pcbnew.board.Board, r: pcbnew.rules.Rules, mut done: Vec<Refil
             // With the same zones around it, it would come out the same.
             if (c == k || n >= moved) && done[k].steady { continue }
             if c != k {
-                let higher = theirs.priority > mine.priority || (theirs.priority == mine.priority && theirs.uuid > mine.uuid)
+                let higher = theirs.priority > mine.priority || (theirs.priority == mine.priority && uuid_above(theirs.uuid, mine.uuid))
                 let z = b.zones[mine.zone_sub]
                 if b.items[mine.item].net == b.items[theirs.item].net && !done[k].steady && boxes_meet(b, z, b.zones[theirs.zone_sub], clearance) {
                     redo.push(k)
@@ -1705,7 +1714,7 @@ priv fn settle(b: pcbnew.board.Board, r: pcbnew.rules.Rules, mut done: Vec<Refil
             break
         }
     }
-    redo
+    (redo, moved > 0)
 }
 
 /// The rings of a fill without some of its pieces. A piece runs through every
@@ -1724,9 +1733,12 @@ priv fn without(one: RefillDone, dropped: Set<u64>) -> Vec<Vec<pcbnew.polygon.Po
     out
 }
 
-priv fn finished(done: Vec<RefillDone>, gone: Vec<Set<u64>>) -> Vec<ZoneFillResult> {
+priv fn finished(done: Vec<RefillDone>, gone: Vec<Set<u64>>) -> Vec<ZoneFillResult> { poured_as(done, gone, true) }
+
+/// The pours that were asked for, or with `emit` false those made only because one that was asked for gives way to them.
+priv fn poured_as(done: Vec<RefillDone>, gone: Vec<Set<u64>>, emit: bool) -> Vec<ZoneFillResult> {
     let order: Vec<u64> = []
-    for k in 0..done.len() { if done[k].task.emit { order.push(k) } }
+    for k in 0..done.len() { if done[k].task.emit == emit { order.push(k) } }
     order.sort_by { a, b => done[a].task.order.cmp(done[b].task.order) }
     let out: Vec<ZoneFillResult> = []
     for k in order {
@@ -1790,7 +1802,7 @@ pub fn refill_board_serial(
         for node in search.nodes { found.push(pcbnew.drc.island_contacts(search, node)) }
         let lone = pcbnew.drc.islands_of(search, found)
         if round == 0 { for row in lone { alone.push(!row.contains(false)) } }
-        let redo = settle(b, r, mut done, lone, alone, round == 0, mut gone, mut layer_winners)
+        let (redo, _) = settle(b, r, mut done, lone, alone, round == 0, mut gone, mut layer_winners)
         if redo.is_empty() || round == MOST_ROUNDS { break }
         for k in redo {
             let t = done[k].task.clone()
@@ -1957,6 +1969,11 @@ pub fn refill_board_parallel(
 pub struct Refilled {
     pub fills: Vec<ZoneFillResult>
     pub rings: Vec<KeptRings>
+    /// Whether KiCad would warn that the pours did not come to rest.
+    pub unsettled: bool = false
+    /// With a filter, the zones outside it that were poured anew because one in it gives way to them.
+    /// They are not to be put on the board. One that differs from its saved copper is out of date.
+    pub neighbours: Vec<ZoneFillResult> = []
 }
 
 /// `refill_board_parallel` with the rings that `zone_io.write_rings` puts in the file.
@@ -1967,7 +1984,7 @@ pub fn refill_board_rings(b: pcbnew.board.Board, r: pcbnew.rules.Rules, filter: 
     // A filter that matched nothing leaves the board untouched.
     let rings = if all.decided is .Some(decided) { kept_rings(decided, fills, .None) }
         else if filter.is_empty() { kept_rings(b, fills, .None) } else { [] }
-    Refilled { fills: joined(joined(fills, old_drops(b, r, filter)), flat_fills(b, filter, build_board_clip(b))), rings: move rings }
+    Refilled { fills: joined(joined(fills, old_drops(b, r, filter)), flat_fills(b, filter, build_board_clip(b))), rings: move rings, unsettled: all.unsettled, neighbours: poured_as(all.done, all.gone, false) }
 }
 
 /// All pours of a board with the islands that go from each.
@@ -1978,6 +1995,8 @@ priv struct Poured {
     decided: Option<pcbnew.board.Board>
     /// Which were all islands when first poured.
     alone: Vec<bool> = []
+    /// Whether the last round still changed something.
+    unsettled: bool = false
 }
 
 priv fn pour_all(b: pcbnew.board.Board, r: pcbnew.rules.Rules, filter: Set<str>) -> Poured needs { std.tasks.Tasks } {
@@ -2042,12 +2061,14 @@ priv fn pour_layers(b: pcbnew.board.Board, r: pcbnew.rules.Rules, filter: Set<st
     for _ in done { gone.push(Set.new()) }
     let alone: Vec<bool> = []
     // What the last round pours loses its islands too.
+    let unsettled = false
     for round in 0..MOST_ROUNDS + 1 {
         let search = pcbnew.drc.island_search(decided, r, pourings(b, done))
         let found = std.tasks.par_map_dynamic(search.nodes, 64, |node: u64| -> Vec<u64> { pcbnew.drc.island_contacts(search, node) })
         let lone = pcbnew.drc.islands_of(search, found)
         if round == 0 { for row in lone { alone.push(!row.contains(false)) } }
-        let redo = settle(b, r, mut done, lone, alone, round == 0, mut gone, mut layer_winners)
+        let (redo, moved) = settle(b, r, mut done, lone, alone, round == 0, mut gone, mut layer_winners)
+        if round == MOST_ROUNDS { unsettled = moved }
         if redo.is_empty() || round == MOST_ROUNDS { break }
         let fresh = std.tasks.par_map_dynamic(redo, 1, |k: u64| -> RefillDone {
             let t = done[k].task.clone()
@@ -2058,7 +2079,7 @@ priv fn pour_layers(b: pcbnew.board.Board, r: pcbnew.rules.Rules, filter: Set<st
             done[redo[fresh.len()]] = move one
         }
     }
-    Poured { done: move done, gone: move gone, decided: .Some(move decided), alone: move alone }
+    Poured { done: move done, gone: move gone, decided: .Some(move decided), alone: move alone, unsettled }
 }
 
 /// Teardrops that an old version made keep their outlines, but KiCad pours them again like zones.
@@ -2103,6 +2124,8 @@ pub struct Rebuilt {
     pub fills: Vec<ZoneFillResult>
     pub drops: Vec<DropFill>
     pub rings: Vec<KeptRings>
+    /// Whether KiCad would warn that the pours did not come to rest.
+    pub unsettled: bool = false
 }
 
 /// Refills a whole board and makes its teardrops anew, as KiCad does: none for a board without any
@@ -2187,7 +2210,7 @@ pub fn refill_rebuilt(board: pcbnew.board.Board, project: str, dru: str) -> Opti
     // With no regular pours the freshly made teardrops can still keep rings.
     let rings = if all.decided is .Some(decided) { kept_rings(decided, poured, .Some(fills.clone())) }
         else { kept_rings(bare, poured, .Some(fills.clone())) }
-    .Some(Rebuilt { fills: joined(poured, flat_fills(bare, Set.new(), clip)), drops: move fills, rings: move rings })
+    .Some(Rebuilt { fills: joined(poured, flat_fills(bare, Set.new(), clip)), drops: move fills, rings: move rings, unsettled: all.unsettled })
 }
 
 /// The fills without the pieces that went.

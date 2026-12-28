@@ -7,9 +7,16 @@ fn det2(a: f64, b: f64, c: f64, d: f64) -> f64 {
 }
 
 fn apart(a: PF, b: PF) -> f64 {
-    let x = a.x - b.x
-    let y = a.y - b.y
-    std.f64.sqrt(x * x + y * y)
+    let x = std.f64.abs(a.x - b.x)
+    let y = std.f64.abs(a.y - b.y)
+    if x == y { return x * 1.41421356237309504880 }
+    if x == 0.0 { return y }
+    if y == 0.0 { return x }
+    // To the last bit, as the C library KiCad uses has it.
+    let r = std.f64.sqrt(x * x + y * y)
+    let square = Wide { hi: x, lo: 0.0 }.mul(Wide { hi: x, lo: 0.0 }).add(Wide { hi: y, lo: 0.0 }.mul(Wide { hi: y, lo: 0.0 }))
+    let off = square.add(Wide { hi: r, lo: 0.0 }.mul(Wide { hi: -r, lo: 0.0 }))
+    r + off.hi / (2.0 * r)
 }
 
 // The centre of three points too close to tell an arc by.
@@ -139,6 +146,15 @@ fn exact_sin(a: f64) -> f64 {
     s.hi
 }
 
+/// `spin` to the last bit, for where a sum near zero must fall on the same side of it.
+fn exact_spin(p: PF, a: f64) -> PF {
+    let v = turn(a)
+    if v / 45.0 == std.f64.floor(v / 45.0) { return spin(p, a) }
+    let s = exact_sin(v * RADIANS)
+    let c = exact_cos(v * RADIANS)
+    PF { x: p.y * s + p.x * c, y: p.y * c - p.x * s }
+}
+
 /// Arc cosine to the last bit.
 fn exact_acos(x: f64) -> f64 {
     if x >= 1.0 { return 0.0 }
@@ -196,6 +212,11 @@ pub fn plotted_arc(a: P, m: P, b: P) -> (P, P, P) {
 test "a quarter arc keeps its centre and radius" {
     let (c, r, _, sweep) = arc_through(PF { x: 1000.0, y: 0.0 }, PF { x: 707.0, y: 707.0 }, PF { x: 0.0, y: 1000.0 })
     assert c.x == 0.0 && c.y == 0.0 && r == 1000.0 && std.f64.abs(sweep) == 90.0
+}
+
+test "distances are right to the last bit" {
+    assert apart(PF { x: 0.0, y: 0.0 }, PF { x: 12700.0, y: 55.11961249505733 }) == 12700.119612495057
+    assert apart(PF { x: 3.0, y: 0.0 }, PF { x: 0.0, y: -4.0 }) == 5.0
 }
 
 test "angles are right to the last bit" {

@@ -3,22 +3,34 @@ namespace kicad_ipc
 // 3D exports. Meshes of STEP parts come from a helper program, which only a server may run: it takes these jobs as tasks.
 
 priv const BOARD_3D: str = "kiapi.board.jobs.RunBoardJobExport3D"
+priv const BOARD_ODB: str = "kiapi.board.jobs.RunBoardJobExportODB"
 
-pub struct MeshTask { board: str, output: str, body: Vec<u8>, folded: bool }
+pub struct MeshTask { board: str, output: str, body: Vec<u8>, folded: bool, render_job: bool, odb_job: bool = false }
 
 /// The task in a request for a mesh with parts. None for everything else, and for what the usual way refuses.
 priv fn mesh_task(s: Server, kind: str, body: [u8]) -> Option<MeshTask> needs { std.sys.Fs } {
+    // Render field 3 is quality, not the 3D file format. The standalone
+    // server must be able to start the STEP mesher for this job as well.
+    if kind == BOARD_RENDER {
+        return .Some(MeshTask { board: "", output: "", body: body.to_vec(), folded: false, render_job: true })
+    }
+    // ODB++ computes 3D component heights via backplane-step2glb when available.
+    if kind == BOARD_ODB {
+        return .Some(MeshTask { board: "", output: "", body: body.to_vec(), folded: false, render_job: false, odb_job: true })
+    }
     let build = kind == "kiapi.backplane.RunBoardStructureExport3D"
     if !build && kind != BOARD_3D { return .None }
     let job = if build { part(body, 1) } else { body }
     let form = uint(job, 3)
-    if form != 5 && form != 7 && form != 8 { return .None }
+    if form < 5 || form > 10 { return .None }
     let settings = part(job, 1)
     let board = job_doc_path(s, settings, DOC_PCB) ?? return .None
-    .Some(MeshTask { board, output: text(settings, 2), body: job.to_vec(), folded: build && uint(body, 2) != 0 })
+    .Some(MeshTask { render_job: false, board, output: text(settings, 2), body: job.to_vec(), folded: build && uint(body, 2) != 0 })
 }
 
 pub fn mesh_result(s: Server, task: MeshTask) -> Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    if task.render_job { return Answer { bytes: envelope(s, render_request(s, task.body)) } }
+    if task.odb_job { return Answer { bytes: envelope(s, provide { std.tasks.Tasks.Deterministic } { odb_request(s, task.body) }) } }
     Answer { bytes: envelope(s, export_3d(task.board, task.output, task.body, task.folded)) }
 }
 
@@ -29,12 +41,12 @@ priv fn arguments_3d(board: str, out: str, body: [u8], folded: bool) -> Vec<str>
         (9u64, "--grid-origin"), (10u64, "--drill-origin"), (15u64, "--subst-models"), (17u64, "--board-only"), (18u64, "--cut-vias-in-body"), (21u64, "--include-tracks"), (22u64, "--include-pads"),
         (23u64, "--include-zones"), (24u64, "--include-inner-copper"), (25u64, "--include-silkscreen"), (26u64, "--include-soldermask"), (27u64, "--fuse-shapes"), (28u64, "--fill-all-vias")
     ] { if uint(body, field) != 0 { argv.push(word.clone()) } }
-    // What is on unless it is said to be off.
+    // Proto3 bools default to false when omitted on the wire (matching KiCad api_handler_pcb.cpp).
     for (field, word) in [(13u64, "--no-unspecified"), (14u64, "--no-dnp"), (19u64, "--no-board-body"), (20u64, "--no-components"), (30u64, "--no-extra-pad-thickness")] {
-        if has(body, field) && uint(body, field) == 0 { argv.push(word.clone()) }
+        if uint(body, field) == 0 { argv.push(word.clone()) }
     }
     let form = uint(body, 3)
-    if (form == 0 || form == 1 || form == 2) && has(body, 29) && uint(body, 29) == 0 { argv.push("--no-optimize-step") }
+    if (form == 0 || form == 1 || form == 2) && uint(body, 29) == 0 { argv.push("--no-optimize-step") }
     for (field, word) in [(2u64, "--variant"), (4u64, "--net-filter"), (5u64, "--component-filter")] {
         let value = text(body, field)
         if !value.is_empty() { argv.push(word.clone()); argv.push(value) }
@@ -51,8 +63,8 @@ priv fn export_3d(board: str, out: str, body: [u8], folded: bool) -> Reply needs
     let form = uint(body, 3)
     if form == 6 { return export_vrml(board, out, body) }
     // No format means STEP.
-    let forms: [str; 9] = ["step", "step", "stpz", "brep", "xao", "glb", "", "ply", "stl"]
-    if form > 8 { return job_err("3D export format $form is not supported headless") }
+    let forms: [str; 11] = ["step", "step", "stpz", "brep", "xao", "glb", "", "ply", "stl", "u3d", "3dpdf"]
+    if form > 10 { return job_err("3D export format $form is not supported headless") }
     let argv = arguments_3d(board, out, body, folded)
     provide { std.sys.Stdio.Capture(), std.tasks.Tasks.Deterministic } {
         let made = kicad_cli.export3d.run(forms[form], argv.view_of())
@@ -64,21 +76,79 @@ priv fn export_3d(board: str, out: str, body: [u8], folded: bool) -> Reply needs
     }
 }
 
-priv fn export_vrml(board: str, out: str, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
-    let argv: Vec<str> = ["pcb", "export", "vrml", "-o", out.clone()]
-    if uint(body, 10) != 0 { argv.push("--drill-origin") }
-    if has(body, 14) && uint(body, 14) == 0 { argv.push("--no-dnp") }
-    if uint(body, 15) != 0 { argv.push("--subst-models") }
+priv fn vrml_arguments(board: str, out: str, body: [u8]) -> Vec<str> {
+    let argv: Vec<str> = ["pcb", "export", "vrml", "-f", "-o", out.clone()]
+    if uint(body, 13) == 0 { argv.push("--no-unspecified") }
+    if uint(body, 14) == 0 { argv.push("--no-dnp") }
+    let variant = text(body, 2)
+    if !variant.is_empty() { argv.push("--variant"); argv.push(variant) }
+    let at = part(body, 7)
+    let (x, y) = (int(at, 1), int(at, 2))
+    if x != 0 || y != 0 { argv.push("--user-origin"); argv.push(kicad_cli.export3d.origin_text(x, y)) }
     let units = uint(body, 31)
     if units == 1 { argv.push("--units"); argv.push("in") }
     else if units == 2 { argv.push("--units"); argv.push("mm") }
+    else if units == 5 { argv.push("--units"); argv.push("tenths") }
+    else { argv.push("--units"); argv.push("m") }
     let models = text(body, 32)
     if !models.is_empty() { argv.push("--models-dir"); argv.push(models) }
     if uint(body, 33) != 0 { argv.push("--models-relative") }
     argv.push(board.clone())
+    argv
+}
+
+priv fn export_vrml(board: str, out: str, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let argv = vrml_arguments(board, out, body)
     provide { std.sys.Stdio.Capture() } {
         let rc = kicad_cli.models3d_glb.run_vrml(argv.view_of())
         let said = std.sys.Stdio.Capture.stderr_text() catch { _ => "" }
         return job_from_rc(rc, out, said.trim())
+    }
+}
+
+test "mesh_job routes vrml/u3d/3dpdf to mesh_task and honors proto3 false defaults" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty, std.tasks.Tasks.Deterministic } {
+        let board = "(kicad_pcb (version 20240108) (generator \"pcbnew\") (layers (0 \"F.Cu\" signal) (44 \"Edge.Cuts\" user)) (gr_rect (start 0 0) (end 10 10) (layer \"Edge.Cuts\")))\n"
+        std.sys.Fs.write("/b.kicad_pcb", std.bytes.of_str(board)) catch { _ => assert false }
+        let s = server("test")
+        assert preload(mut s, "/b.kicad_pcb").is_none()
+
+        let spec = std.bytes.Bytes.new()
+        put_uint(mut spec, 1, DOC_PCB)
+        put_text(mut spec, 4, "b.kicad_pcb")
+        let js = std.bytes.Bytes.new()
+        put_message(mut js, 1, spec)
+        put_text(mut js, 2, "/out.u3d")
+
+        for fmt in [5u64, 6u64, 7u64, 8u64, 9u64, 10u64] {
+            let req = std.bytes.Bytes.new()
+            put_message(mut req, 1, js)
+            put_uint(mut req, 3, fmt)
+            assert mesh_task(s, BOARD_3D, req.view_of()).is_some()
+        }
+        // Omitted proto3 bools -> --no-board-body, --no-components, --no-unspecified, --no-dnp, --no-extra-pad-thickness, --no-optimize-step
+        let empty_step = std.bytes.Bytes.new()
+        put_message(mut empty_step, 1, js)
+        put_uint(mut empty_step, 3, 1) // STEP
+        let argv = arguments_3d("/b.kicad_pcb", "/out.step", empty_step.view_of(), false)
+        for flag in ["--no-unspecified", "--no-dnp", "--no-board-body", "--no-components", "--no-extra-pad-thickness", "--no-optimize-step"] {
+            assert argv.any({ a => a == flag })
+        }
+        // VRML arguments: ignores --drill-origin/--subst-models and maps U_METERS (4) / U_TENTHS (5)
+        let vrml_req = std.bytes.Bytes.new()
+        put_message(mut vrml_req, 1, js)
+        put_uint(mut vrml_req, 3, 6)
+        put_uint(mut vrml_req, 10, 1) // drill_origin (ignored by VRML)
+        put_uint(mut vrml_req, 15, 1) // subst_models (ignored by VRML)
+        put_uint(mut vrml_req, 31, 4) // U_METERS
+        let vargs = vrml_arguments("/b.kicad_pcb", "/out.wrl", vrml_req.view_of())
+        assert !vargs.any({ a => a == "--drill-origin" || a == "--subst-models" })
+        assert vargs.any({ a => a == "--no-unspecified" }) && vargs.any({ a => a == "--no-dnp" })
+        assert vargs.any({ a => a == "m" })
+        // Omitted vrml_units (0) also defaults to meters (matching api_pcb_enums.cpp:1396-1406)
+        let vrml_default = std.bytes.Bytes.new()
+        put_message(mut vrml_default, 1, js)
+        put_uint(mut vrml_default, 3, 6)
+        assert vrml_arguments("/b.kicad_pcb", "/out.wrl", vrml_default.view_of()).any({ a => a == "m" })
     }
 }

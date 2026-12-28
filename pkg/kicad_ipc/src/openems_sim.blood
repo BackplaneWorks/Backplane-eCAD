@@ -329,12 +329,23 @@ priv fn resolve_sch_doc(mut s: Server, body: [u8]) -> Option<u64> needs { std.sy
     if spec.len() == 0 { find_doc(s, DOC_SCH, "") } else { find_doc_spec(s, spec) }
 }
 
+priv fn sim_missing_doc(s: Server, kind: str, body: [u8]) -> Reply {
+    if !s.docs.any({ d => d.kind == DOC_SCH }) { return unhandled(kind) }
+    let spec = part(body, 1)
+    let proj = text(part(spec, 3), 1)
+    let file = text(spec, 4)
+    if !proj.is_empty() { return refuse(BAD, "the requested project $proj is not open") }
+    if !file.is_empty() { return refuse(BAD, "the requested document $file is not open") }
+    refuse(BAD, "the requested project  is not open")
+}
+
 priv fn handle_sim(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
-    let .Some(di) = resolve_sch_doc(mut s, body) else { return unhandled(c.kind) }
+    let .Some(di) = resolve_sch_doc(mut s, body) else { return sim_missing_doc(s, c.kind, body) }
     match c.kind {
         "kiapi.backplane.sim.GetSimulationSetup" | "kiapi.backplane.sim.GetSimulationModels" | "kiapi.backplane.sim.GetSimulationNetlist" => {
             read_simulation(s, di, cut_dots(c.kind), body) catch { _ => refuse(INTERNAL, "invalid simulation response") }
         }
+        "kiapi.backplane.sim.AssignSimulationModel" => assign_simulation_model(mut s, di, c, body)
         "kiapi.backplane.sim.SetSimulationSetup" => set_simulation_setup(s, di, body)
         _ => refuse(UNIMPLEMENTED, "no solver is connected for ${cut_dots(c.kind)}")
     }
@@ -385,5 +396,18 @@ test "project-qualified lookup isolates same-named boards and schematics in sim,
         assert dispatch_route(mut s, opt_call, p2_pcb_req.view_of()).code == BAD
         let ems_call = Call { kind: "kiapi.backplane.openems.GetOpenEmsSettings", client: "c", actor: "a", arrived: 0, now: 3 }
         assert handle_openems(s, ems_call, p2_pcb_req.view_of()).code == BAD
+
+        // Unopened schematic spec returns AS_BAD_REQUEST (matching KiCad 17.4) while a schematic is open.
+        let bad_spec = std.bytes.Bytes.new()
+        put_uint(mut bad_spec, 1, DOC_SCH)
+        put_text(mut bad_spec, 4, "not_open.kicad_sch")
+        let bad_sim_req = std.bytes.Bytes.new()
+        put_message(mut bad_sim_req, 1, bad_spec)
+        let sim_call = Call { kind: "kiapi.backplane.sim.GetSimulationModels", client: "c", actor: "a", arrived: 0, now: 4 }
+        assert handle_sim(mut s, sim_call, bad_sim_req.view_of()).code == BAD
+        let run_call = Call { kind: "kiapi.backplane.sim.RunSimulation", client: "c", actor: "a", arrived: 0, now: 5 }
+        let run_ans = schedule_simulation(mut s, run_call, bad_sim_req.view_of())
+        assert run_ans.simulation is .None
+        assert uint(part(run_ans.bytes.view_of(), 2), 1) == BAD
     }
 }

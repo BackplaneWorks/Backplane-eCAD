@@ -225,7 +225,7 @@ fn pair(name: str, p: P) -> kicad_sexpr.Tree { kicad_sexpr.atoms(name, [kicad_se
 
 /// Does to the items of a sheet what KiCad does once it has read them all; `old` when the root is of an earlier
 /// format. `dot` is how far a dot with no size of its own reaches. Says which joined wires are left.
-fn opened(mut t: SheetTree, pins: [P], old: bool, dot: i64) -> Vec<u64> fails { Unsupported } {
+fn opened(mut t: SheetTree, pins: [P], d: Drawing, old: bool, dot: i64) -> Vec<u64> fails { Unsupported } {
     let m = Meeting { runs: [], pins: [], labels: [], entries: [], dots: [] }
     for q in pins { m.pins.push(q) }
     let run_of: Map<u64, u64> = Map.new()
@@ -263,7 +263,7 @@ fn opened(mut t: SheetTree, pins: [P], old: bool, dot: i64) -> Vec<u64> fails { 
         run_of.insert(i, m.runs.len())
         m.runs.push(Run {
             bus: kind == "bus", a: pts[0], b: pts[1], locked: has_word(x, "locked"), stroke: "${s.width} $style $color"
-            look: "${s.width} $plain $color", from: i, id: i, pen: line_pen(x)
+            look: "${s.width} $plain $color", from: i, id: i, pen: line_pen(x, d)
         })
     }
     if old {

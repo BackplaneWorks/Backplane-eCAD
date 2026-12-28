@@ -1,21 +1,12 @@
 namespace kicad_cli.pos_variant;
 
-fn folded(b: u8) -> u8 {
-    if b >= 65 && b <= 90 { b + 32 } else { b }
-}
-
-fn same(a: str, b: str) -> bool {
-    if a.len() != b.len() { return false }
-    for i in 0..a.len() {
-        if folded(a.byte(i)) != folded(b.byte(i)) { return false }
-    }
-    true
-}
+// The case of letters does not count, in any alphabet.
+fn same(a: str, b: str) -> bool { a.lower() == b.lower() }
 
 // The model keeps footprints in file order. Index by occurrence because
 // alternate parts for the same reference can have opposite DNP flags.
 pub fn apply(mut board: kicad_cli.model.BoardModel, src: str, name: str) -> bool {
-    if name.is_empty() || same(name, "Default") || !src.contains("(variant") { return true }
+    if name.is_empty() || same(name, kicad_cli.board_variant.NO_VARIANT) || !src.contains("(variant") { return true }
     let nodes = kicad_cli.model.parse_sexpr(src)
     if nodes.is_empty() { return false }
     let i: u64 = 2
@@ -59,4 +50,13 @@ test "variant placement flags inherit and override per occurrence" {
     assert !board.footprints[0].dnp && board.footprints[0].exclude_from_bom
     assert board.footprints[0].value == "2k"
     assert board.footprints[1].exclude_from_pos
+}
+
+test "a variant's name is found in any alphabet, and one called Default is a variant" {
+    for (own, asked, meant) in [("été", "ÉTÉ", true), ("Проба", "ПРОБА", true), ("été", "ete", false), ("Default", "default", true), ("< Default >", "< default >", false)] {
+        let src = "(kicad_pcb (footprint \"A\" (layer \"F.Cu\") (property \"Reference\" \"R1\") (attr smd) (variant (name \"$own\") (dnp yes))))"
+        let board = kicad_cli.model.parse_board(src, "variant")
+        assert apply(mut board, src, asked)
+        assert board.footprints[0].dnp == meant
+    }
 }

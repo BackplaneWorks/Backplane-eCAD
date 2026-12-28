@@ -2,7 +2,7 @@
 use super::{
     library::{Field, FieldKind, Kind, LibDoc, Pen, Problem, Tool, Unit, effects, field, font, id, shape_nodes, spin, stroke_width, uuid},
     sexpr::{Sexpr, atom, list, num, quote},
-    symbol_editor::{OWN_FIELDS, next_number},
+    symbol_editor::OWN_FIELDS,
 };
 use crate::{
     canvas::{Item, Shape, XY},
@@ -20,6 +20,46 @@ const PAD_SHAPES: &[&str] = &["roundrect", "rect", "circle", "oval"];
 pub const LAYERS: &[&str] = &["F.SilkS", "F.Fab", "F.CrtYd", "F.Cu", "B.SilkS", "B.Fab", "B.CrtYd", "B.Cu", "Edge.Cuts", "Dwgs.User", "Cmts.User"];
 const PAD_LAYERS: &[&str] = &["*.Cu", "F.Cu", "B.Cu", "*.Mask", "F.Mask", "B.Mask", "F.Paste", "B.Paste"];
 const CONNECTION: &[(&str, &str)] = &[("", "from zone"), ("0", "none"), ("1", "thermal"), ("2", "solid"), ("3", "thermal for holes")];
+
+/// Footprint Editor canvas visibility options (`pcbnew.Control.showPadNumbers`,
+/// `pcbnew.Control.padDisplayMode`; `footprint_editor_settings.cpp:108-111`,
+/// `pcb_viewer_tools.cpp:152-180`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FootprintViewOpts {
+    pub show_pad_numbers: bool,
+    pub pad_outline: bool,
+}
+
+impl Default for FootprintViewOpts {
+    fn default() -> Self {
+        Self {
+            show_pad_numbers: true,
+            pad_outline: false,
+        }
+    }
+}
+
+/// Extract `(key_or_type, text_value)` from `fp_text` or `property`, skipping bare `locked`
+/// (`(fp_text user locked "42" ...)`) and bare `private` (`(property private "Vendor" "Acme" ...)`).
+fn fp_text_key_and_value(n: &Sexpr) -> (String, String) {
+    match n.key() {
+        "fp_text" => {
+            if matches!(n.items().get(2), Some(Sexpr::Atom(tok)) if tok == "locked") {
+                (n.arg(0), n.arg(2))
+            } else {
+                (n.arg(0), n.arg(1))
+            }
+        }
+        "property" => {
+            if matches!(n.items().get(1), Some(Sexpr::Atom(tok)) if tok == "private") {
+                (n.arg(1), n.arg(2))
+            } else {
+                (n.arg(0), n.arg(1))
+            }
+        }
+        _ => (n.arg(0), n.arg(1)),
+    }
+}
 
 pub struct FootprintKind;
 
@@ -63,11 +103,19 @@ pub(super) fn is_filled(n: &Sexpr) -> bool {
 /// The copper of a pad where it lies in the footprint, its hole left out of account.
 pub(super) fn pad_copper(n: &Sexpr) -> Vec<Shape> {
     let mut pen = Pen { items: vec![], y: 1. };
-    draw_pad(&mut pen, 1, n);
+    draw_pad(
+        &mut pen,
+        1,
+        n,
+        FootprintViewOpts {
+            show_pad_numbers: false,
+            pad_outline: false,
+        },
+    );
     pen.items.into_iter().filter(|i| i.layer == 0).map(|i| i.shape).collect()
 }
 
-fn draw_pad(pen: &mut Pen, key: u64, n: &Sexpr) {
+fn draw_pad(pen: &mut Pen, key: u64, n: &Sexpr, opts: FootprintViewOpts) {
     let Some(at) = n.xy("at") else { return };
     let angle = n.get("at").and_then(|a| a.num(2)).unwrap_or(0.);
     let size = n.xy("size").unwrap_or([0.; 2]);
@@ -118,18 +166,25 @@ fn draw_pad(pen: &mut Pen, key: u64, n: &Sexpr) {
         pen.graphic(key, &g, paint, filled.then_some(paint), stroke_width(&g).unwrap_or(0.));
     }
     let bore = pen.items.len();
+    let outline_npth = opts.pad_outline && n.arg(1) == "np_thru_hole";
+    let hole_color = if outline_npth { paint } else { HOLE };
     if let Some(d) = drill {
         if d.arg(0) == "oval" {
             let x = d.num(1).unwrap_or(0.);
             let y = d.num(2).unwrap_or(x);
-            pen.push(key, HOLE, Shape::Rect(at, [x, y], angle, x.min(y) / 2.));
+            pen.push(key, hole_color, Shape::Rect(at, [x, y], angle, x.min(y) / 2.));
         } else if let Some(d) = d.num(0) {
-            pen.push(key, HOLE, Shape::Circle(at, d / 2., 0.));
+            pen.push(key, hole_color, Shape::Circle(at, d / 2., 0.));
         }
     }
-    pen.items[bore..].iter_mut().for_each(|i| i.layer = crate::canvas::PAD_HOLE_LAYER);
+    // Plated holes stay filled with background (`PAD_HOLE_LAYER`, negative so `item_sketched` skips them),
+    // while NPTH slots/holes in outline mode sit on layer 0 (class `PADS`) so `item_sketched` outlines them
+    // (`pcb_painter.cpp:2265-2292`).
+    if !outline_npth {
+        pen.items[bore..].iter_mut().for_each(|i| i.layer = crate::canvas::PAD_HOLE_LAYER);
+    }
     let number = n.arg(0);
-    if !number.is_empty() && least > 0. {
+    if opts.show_pad_numbers && !number.is_empty() && least > 0. {
         // Fits the pad along its longer side and stays readable from the bottom or the right.
         let tall = size[1] > size[0];
         let long = size[0].max(size[1]);
@@ -141,6 +196,103 @@ fn draw_pad(pen: &mut Pen, key: u64, n: &Sexpr) {
             item.layer = crate::canvas::PAD_NUMBER_LAYER;
         }
     }
+}
+
+/// Draw a footprint with explicit canvas display options.
+pub(crate) fn draw_with_opts(
+    doc: &LibDoc,
+    cell: &Sexpr,
+    _: Unit,
+    opts: FootprintViewOpts,
+) -> Vec<Item> {
+    let mut pen = Pen { items: vec![], y: 1. };
+    let fonts = super::library::embedded_fonts(doc, cell);
+    let reference = cell
+        .all("property")
+        .find_map(|p| {
+            let (k, v) = fp_text_key_and_value(p);
+            (k == "Reference").then_some(v)
+        })
+        .unwrap_or_else(|| "REF**".into());
+    // Back to front: pads lie between the back and front drawings.
+    for pass in 0..3 {
+        for (i, n) in cell.items().iter().enumerate() {
+            let key = id(0, i);
+            let layer = n.get("layer").map(|l| l.arg(0)).unwrap_or_default();
+            if n.key() == "pad" {
+                if pass == 1 {
+                    draw_pad(&mut pen, key, n, opts);
+                }
+                continue;
+            }
+            if pass != if layer.starts_with("B.") { 0 } else { 2 } {
+                continue;
+            }
+            match n.key() {
+                "fp_text" | "property" => {
+                    let Some(at) = n.xy("at").filter(|_| !effects(n).2) else { continue };
+                    let angle = n.get("at").and_then(|a| a.num(2)).unwrap_or(0.);
+                    let (_, raw_text) = fp_text_key_and_value(n);
+                    let text = raw_text.replace("${REFERENCE}", &reference).replace("%R", &reference);
+                    pen.words_with_fonts((key, color(&layer)), at, n, &text, angle, doc.heavy(), &fonts);
+                }
+                "dimension" => {
+                    let Some(d) = Dimension::read(n) else { continue };
+                    d.shapes().into_iter().for_each(|s| pen.push(key, color(&layer), s));
+                    if let Some(t) = n.get("gr_text").filter(|_| d.kind != dimensions::Kind::Center) {
+                        pen.words_with_fonts((key, color(&layer)), d.words.at, t, &d.words.text, d.words.angle, doc.heavy(), &fonts);
+                    }
+                }
+                "zone" => {
+                    for outline in n.all("polygon") {
+                        let mut g = outline.clone();
+                        g.items_mut()[0] = atom("fp_poly");
+                        pen.graphic(key, &g, 0xc2c2c2a0, None, 0.05);
+                    }
+                }
+                k if k.starts_with("fp_") => {
+                    let filled = matches!(n.get("fill"), Some(f) if matches!(f.arg(0).as_str(), "yes" | "solid"))
+                        || n.at(&["fill", "type"]).is_some_and(|t| t.arg(0) == "solid")
+                        || (k == "fp_poly" && n.get("fill").is_none());
+                    let c = color(&layer);
+                    let first = pen.items.len();
+                    pen.graphic(key, n, c, filled.then_some(c), stroke_width(n).unwrap_or(0.12));
+                    pen.dash(first, n);
+                }
+                _ => {}
+            }
+        }
+    }
+    pen.items
+}
+
+/// Parallel `canvas::class` bitmask for each drawn footprint item so `Scene::sketch`
+/// (`padDisplayMode`, `graphicsOutlines`, `textOutlines`) applies accurately in the Footprint Editor.
+pub(crate) fn item_classes(cell: &Sexpr, items: &[Item]) -> Vec<u16> {
+    use crate::canvas::class;
+    items
+        .iter()
+        .map(|item| {
+            let Some(n) = cell.items().get(item.id as u32 as usize) else {
+                return 0;
+            };
+            match n.key() {
+                "pad" => class::PADS,
+                "zone" => class::ZONES,
+                "fp_text" => match fp_text_key_and_value(n).0.as_str() {
+                    "reference" => class::REFERENCES,
+                    "value" => class::VALUES,
+                    _ => class::TEXT,
+                },
+                "property" => match fp_text_key_and_value(n).0.as_str() {
+                    "Reference" => class::REFERENCES,
+                    "Value" => class::VALUES,
+                    _ => class::TEXT,
+                },
+                _ => 0,
+            }
+        })
+        .collect()
 }
 
 impl Kind for FootprintKind {
@@ -158,7 +310,7 @@ impl Kind for FootprintKind {
             (Tool::Polygon, "Polygon", "G"),
             (Tool::Text, "Text", "T"),
             (Tool::Dimension(dimensions::Kind::Aligned), "Dimension", "D"),
-            (Tool::Number, "Number pads in order", "U"),
+            (Tool::Number, "Renumber pads", "U"),
             (Tool::Origin, "Set origin", "O"),
         ]
     }
@@ -171,58 +323,8 @@ impl Kind for FootprintKind {
         0.1
     }
 
-    fn draw(&self, doc: &LibDoc, cell: &Sexpr, _: Unit) -> Vec<Item> {
-        let mut pen = Pen { items: vec![], y: self.y() };
-        let reference = cell.all("property").find(|p| p.arg(0) == "Reference").map_or("REF**".into(), |p| p.arg(1));
-        // Back to front: pads lie between the back and front drawings.
-        for pass in 0..3 {
-            for (i, n) in cell.items().iter().enumerate() {
-                let key = id(0, i);
-                let layer = n.get("layer").map(|l| l.arg(0)).unwrap_or_default();
-                if n.key() == "pad" {
-                    if pass == 1 {
-                        draw_pad(&mut pen, key, n);
-                    }
-                    continue;
-                }
-                if pass != if layer.starts_with("B.") { 0 } else { 2 } {
-                    continue;
-                }
-                match n.key() {
-                    "fp_text" | "property" => {
-                        let Some(at) = n.xy("at").filter(|_| !effects(n).2) else { continue };
-                        let angle = n.get("at").and_then(|a| a.num(2)).unwrap_or(0.);
-                        let text = n.arg(1).replace("${REFERENCE}", &reference).replace("%R", &reference);
-                        pen.words((key, color(&layer)), at, n, &text, angle, doc.heavy());
-                    }
-                    "dimension" => {
-                        let Some(d) = Dimension::read(n) else { continue };
-                        d.shapes().into_iter().for_each(|s| pen.push(key, color(&layer), s));
-                        if let Some(t) = n.get("gr_text").filter(|_| d.kind != dimensions::Kind::Center) {
-                            pen.words((key, color(&layer)), d.words.at, t, &d.words.text, d.words.angle, doc.heavy());
-                        }
-                    }
-                    "zone" => {
-                        for outline in n.all("polygon") {
-                            let mut g = outline.clone();
-                            g.items_mut()[0] = atom("fp_poly");
-                            pen.graphic(key, &g, 0xc2c2c2a0, None, 0.05);
-                        }
-                    }
-                    k if k.starts_with("fp_") => {
-                        let filled = matches!(n.get("fill"), Some(f) if matches!(f.arg(0).as_str(), "yes" | "solid"))
-                            || n.at(&["fill", "type"]).is_some_and(|t| t.arg(0) == "solid")
-                            || (k == "fp_poly" && n.get("fill").is_none());
-                        let c = color(&layer);
-                        let first = pen.items.len();
-                        pen.graphic(key, n, c, filled.then_some(c), stroke_width(n).unwrap_or(0.12));
-                        pen.dash(first, n);
-                    }
-                    _ => {}
-                }
-            }
-        }
-        pen.items
+    fn draw(&self, doc: &LibDoc, cell: &Sexpr, unit: Unit) -> Vec<Item> {
+        draw_with_opts(doc, cell, unit, FootprintViewOpts::default())
     }
 
     fn create(&self, cell: &mut Sexpr, tool: Tool, p: &[XY], _: Unit, layer: &str) -> Option<u64> {
@@ -244,20 +346,7 @@ impl Kind for FootprintKind {
         };
         match tool {
             Tool::Pin => {
-                let number = next_number(cell.all("pad"));
-                // Like KiCad, a new pad repeats the last one.
-                let mut pad = cell.all("pad").last().cloned().unwrap_or_else(|| {
-                    let layers = ["F.Cu", "F.Mask", "F.Paste"].map(quote);
-                    let shape = [quote("1"), atom("smd"), atom("roundrect"), at("at", a), at("size", [1., 1.])];
-                    let rest = [list("layers", layers), list("roundrect_rratio", [num(0.25)])];
-                    list("pad", shape.into_iter().chain(rest))
-                });
-                let turn = pad.get("at").and_then(|a| a.num(2)).filter(|t| *t != 0.);
-                pad.items_mut()[1] = quote(&number);
-                pad.set(list("at", a.into_iter().chain(turn).map(num)));
-                pad.items_mut().retain(|n| !matches!(n.key(), "uuid" | "tstamp" | "net"));
-                pad.set(list("uuid", [uuid()]));
-                made.push(pad);
+                made.push(super::library::place_pads::made(cell, a));
             }
             Tool::Line => {
                 made.extend(p.windows(2).map(|s| finish("fp_line", vec![at("start", s[0]), at("end", s[1])], false)))
@@ -365,13 +454,20 @@ impl Kind for FootprintKind {
         use FieldKind::*;
         let Some(at) = at else {
             let head = [field(cell, "Name", &[], 0, Text), field(cell, "Description", &["descr"], 0, Text), field(cell, "Tags", &["tags"], 0, Text)];
-            let taken = |p: &&Sexpr| p.arg(0) != "Description" || cell.get("descr").is_none();
-            let props = cell.all("property").filter(taken).map(|p| Field {
-                label: p.arg(0),
-                path: vec!["property:"],
-                index: 1,
-                kind: Text,
-                value: p.arg(1),
+            let taken = |p: &&Sexpr| {
+                let (key, _) = fp_text_key_and_value(p);
+                key != "Description" || cell.get("descr").is_none()
+            };
+            let props = cell.all("property").filter(taken).map(|p| {
+                let shifted = matches!(p.items().get(1), Some(Sexpr::Atom(a)) if a == "private");
+                let (label, value) = fp_text_key_and_value(p);
+                Field {
+                    label,
+                    path: vec!["property:"],
+                    index: if shifted { 2 } else { 1 },
+                    kind: Text,
+                    value,
+                }
             });
             const TYPES: &[&str] = &["smd", "through_hole"];
             let word = |l, w, group| field(cell, l, &["attr"], 0, Word(w, group));
@@ -434,10 +530,18 @@ impl Kind for FootprintKind {
                 out.push(f("Hidden", &["hide"], 0, Flag));
             }
             "fp_text" | "property" => {
-                if n.key() == "property" && !OWN_FIELDS.contains(&n.arg(0).as_str()) {
-                    out.push(f("Name", &[], 0, Text));
+                if n.key() == "property" {
+                    let shifted = matches!(n.items().get(1), Some(Sexpr::Atom(a)) if a == "private");
+                    let (name_idx, val_idx) = if shifted { (1, 2) } else { (0, 1) };
+                    if !OWN_FIELDS.iter().any(|k| k.eq_ignore_ascii_case(&n.arg(name_idx))) {
+                        out.push(f("Name", &[], name_idx, Text));
+                    }
+                    out.push(f("Text", &[], val_idx, Text));
+                } else {
+                    let locked_bare = matches!(n.items().get(2), Some(Sexpr::Atom(a)) if a == "locked")
+                        && matches!(n.items().get(3), Some(Sexpr::Atom(_)));
+                    out.push(f("Text", &[], if locked_bare { 2 } else { 1 }, Text));
                 }
-                out.push(f("Text", &[], 1, Text));
                 out.extend(xy);
                 out.extend([
                     f("Layer", &["layer"], 0, Choice(LAYERS)),
@@ -599,7 +703,8 @@ mod tests {
         assert!(near(now.start, [-4., 1.]) && now.bar().0[0] < -4., "{now:?}");
         let set = |label: &'static str, value: &'static str| Field { label: label.into(), path: vec![DIMENSION], index: 0, kind: FieldKind::Text, value: value.into() };
         let now = change(&|n| set_field(n, &set("Text height", ""), "2").unwrap());
-        assert_eq!(now.words.size, [2., 2.]);
+        assert_eq!(now.words.size, [1., 2.]);
+        assert_eq!(change(&|n| set_field(n, &set("Text width", ""), "3").unwrap()).words.size, [3., 2.]);
         assert_eq!(change(&|n| set_field(n, &set("Prefix", ""), "~").unwrap()).words.text, "~4");
         assert!(set_field(node_mut(&mut d.cell(0).unwrap().clone(), bar).unwrap(), &set("Net", ""), "GND").is_err());
     }
@@ -708,5 +813,97 @@ mod tests {
         let after = d.text();
         let changed: Vec<_> = before.lines().zip(after.lines()).filter(|(a, b)| a != b).collect();
         assert_eq!(changed, [("\t\t(at -1 0)", "\t\t(at -0.9 -0.1)")]);
+    }
+
+    #[test]
+    fn footprint_view_opts_toggles_pad_numbers_and_classifies_sketch_items() {
+        let src = r#"(footprint "DisplayDemo"
+            (property "Reference" "U1" (at 0 2 0) (layer "F.SilkS") (effects (font (size 1 1))))
+            (property "Value" "Demo" (at 0 -2 0) (layer "F.Fab") (effects (font (size 1 1))))
+            (fp_text user locked "42" (at 0 -4 0) (layer "F.Fab") (effects (font (size 1 1))))
+            (property private "Vendor" "Acme" (at 0 -6 0) (layer "F.Fab") (effects (font (size 1 1))))
+            (fp_line (start -2 -2) (end 2 -2) (stroke (width 0.12)) (layer "F.SilkS"))
+            (pad "1" thru_hole oval (at -1 0) (size 1.6 1.2) (drill oval 0.8 0.5) (layers "*.Cu"))
+            (pad "" np_thru_hole oval (at 1 0) (size 1.4 0.8) (drill oval 1.4 0.8) (layers "*.Cu" "*.Mask"))
+        )"#;
+        let d = LibDoc::from_text(Path::new("demo.kicad_mod"), src).unwrap();
+        let cell = d.cell(0).unwrap();
+        let shown = draw_with_opts(
+            &d,
+            cell,
+            UNIT,
+            FootprintViewOpts {
+                show_pad_numbers: true,
+                pad_outline: false,
+            },
+        );
+        let hidden = draw_with_opts(
+            &d,
+            cell,
+            UNIT,
+            FootprintViewOpts {
+                show_pad_numbers: false,
+                pad_outline: false,
+            },
+        );
+        assert!(shown.iter().any(|i| i.layer == crate::canvas::PAD_NUMBER_LAYER));
+        assert!(!hidden.iter().any(|i| i.layer == crate::canvas::PAD_NUMBER_LAYER));
+        assert_eq!(
+            shown.iter().filter(|i| i.layer != crate::canvas::PAD_NUMBER_LAYER).count(),
+            hidden.len()
+        );
+        // Locked fp_text and private property skip their bare flag token when extracting text.
+        assert_eq!(
+            fp_text_key_and_value(&crate::editors::sexpr::parse(r#"(fp_text user locked "42" (at 0 -4 0))"#).unwrap()),
+            ("user".into(), "42".into())
+        );
+        assert_eq!(
+            fp_text_key_and_value(&crate::editors::sexpr::parse(r#"(property private "Vendor" "Acme" (at 0 -6 0))"#).unwrap()),
+            ("Vendor".into(), "Acme".into())
+        );
+        assert_eq!(
+            fp_text_key_and_value(&crate::editors::sexpr::parse(r#"(property "private" "PublicVal" (at 0 -6 0))"#).unwrap()),
+            ("private".into(), "PublicVal".into())
+        );
+
+        // Outline mode keeps plated hole on PAD_HOLE_LAYER (filled background),
+        // while moving NPTH hole onto layer 0 (class PADS) so `item_sketched` outlines it.
+        let outlined = draw_with_opts(
+            &d,
+            cell,
+            UNIT,
+            FootprintViewOpts {
+                show_pad_numbers: true,
+                pad_outline: true,
+            },
+        );
+        let holes_filled = shown.iter().filter(|i| i.layer == crate::canvas::PAD_HOLE_LAYER).count();
+        let holes_outlined = outlined.iter().filter(|i| i.layer == crate::canvas::PAD_HOLE_LAYER).count();
+        assert_eq!(holes_filled, 2);
+        assert_eq!(holes_outlined, 1);
+
+        let classes = item_classes(cell, &shown);
+        assert_eq!(classes.len(), shown.len());
+        assert!(classes.contains(&crate::canvas::class::PADS));
+        assert!(classes.contains(&crate::canvas::class::REFERENCES));
+        assert!(classes.contains(&crate::canvas::class::VALUES));
+        assert!(classes.contains(&crate::canvas::class::TEXT));
+        assert!(classes.contains(&0)); // graphics (fp_line)
+
+        // FootprintKind::fields exposes shifted label/value/index for private properties.
+        let priv_fp = crate::editors::sexpr::parse(
+            r#"(footprint "Priv" (layer "F.Cu")
+                (property private "Vendor" "Acme" (at 0 -6 0))
+                (property "private" "PublicVal" (at 0 -8 0))
+            )"#,
+        )
+        .unwrap();
+        let fields = FootprintKind.fields(&priv_fp, None);
+        let vendor = fields.iter().find(|f| f.label == "Vendor").unwrap();
+        assert_eq!(vendor.value, "Acme");
+        assert_eq!(vendor.index, 2);
+        let pub_priv = fields.iter().find(|f| f.label == "private").unwrap();
+        assert_eq!(pub_priv.value, "PublicVal");
+        assert_eq!(pub_priv.index, 1);
     }
 }

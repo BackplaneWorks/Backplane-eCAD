@@ -4,6 +4,7 @@
 use super::*;
 use crate::editors::sexpr::quote;
 use board_setup::TextBox;
+use crate::nng::progress::{STOPPED, Stop, output};
 use std::ffi::OsString;
 use std::process::Command as Program;
 use ui::{Icon, icon, tooltip};
@@ -79,23 +80,143 @@ struct Colours {
     ground: String,
 }
 const GROUND: &str = "rgb(0, 16, 35)";
+const BUILT_IN_THEMES: [&str; 3] = ["_builtin_default", "_builtin_classic", "_builtin_backplane_dark"];
 
-/// Those KiCad has itself, and those in its settings folder. The first is the one it is set to.
+fn read_jsonc(path: &Path) -> Option<serde_json::Value> {
+    crate::engine::jsonc::parse(&std::fs::read(path).ok()?).ok()
+}
+
+fn shown_theme_name(theme: &serde_json::Value, key: &str, user_root: bool) -> String {
+    let raw = theme["meta"]["name"].as_str().filter(|n| !n.is_empty());
+    let base = match raw {
+        Some(n) => n,
+        None if user_root && key == "user" => "User",
+        None => key,
+    };
+    if base == "KiCad Default" || base == "KiCad Classic" {
+        format!("{base} ({key})")
+    } else {
+        base.to_owned()
+    }
+}
+
+fn theme_background(theme: &serde_json::Value) -> &str {
+    theme["board"]["background"].as_str().filter(|s| !s.trim().is_empty()).unwrap_or(GROUND)
+}
+
+fn collect_plugin_theme_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > 16 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_dir() {
+            collect_plugin_theme_files(&path, depth + 1, out);
+        } else if ft.is_file() && path.extension().is_some_and(|e| e == "json") {
+            out.push(path);
+        }
+    }
+}
+
+fn documents_folder() -> Option<PathBuf> {
+    if let Some(v) = std::env::var_os("KICAD_DOCUMENTS_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(v));
+    }
+    if cfg!(any(target_os = "windows", target_os = "macos")) {
+        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).filter(|v| !v.is_empty())?;
+        Some(PathBuf::from(home).join("Documents"))
+    } else if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        Some(PathBuf::from(xdg))
+    } else {
+        let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
+        Some(PathBuf::from(home).join(".local/share"))
+    }
+}
+
+fn kicad_plot_settings_dir_from(env: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let non_empty = |k: &str| env(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if let Some(base) = non_empty("KICAD_CONFIG_HOME") {
+        return Some(base.join("10.99"));
+    }
+    let base = non_empty("XDG_CONFIG_HOME")
+        .or_else(|| non_empty("APPDATA"))
+        .or_else(|| non_empty("HOME").or_else(|| non_empty("USERPROFILE")).map(|h| h.join(".config")))?;
+    Some(base.join("kicad").join("10.99"))
+}
+
+fn kicad_plot_settings_dir() -> Option<PathBuf> {
+    kicad_plot_settings_dir_from(|k| std::env::var_os(k))
+}
+
+fn installed_themes_root(settings: Option<&Path>) -> Option<PathBuf> {
+    if let Some(v) = std::env::var_os("KICAD10_3RD_PARTY").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(v));
+    }
+    if let Some(s) = settings
+        && let Some(common) = read_jsonc(&s.join("kicad_common.json"))
+        && let Some(v) = common["environment"]["vars"]["KICAD10_3RD_PARTY"].as_str().filter(|v| !v.is_empty())
+    {
+        return Some(PathBuf::from(v));
+    }
+    let ver = settings
+        .and_then(|s| s.file_name())
+        .and_then(|n| n.to_str())
+        .filter(|v| v.chars().next().is_some_and(|c| c.is_ascii_digit()))
+        .unwrap_or("10.99");
+    Some(documents_folder()?.join("kicad").join(ver).join("3rdparty"))
+}
+
+/// Those KiCad has itself, those in its settings folder, and installed plugin themes. The first is the one it is set to.
 fn themes(settings: Option<&Path>) -> Vec<Colours> {
+    themes_in(settings, installed_themes_root(settings).as_deref())
+}
+
+fn themes_in(settings: Option<&Path>, installed: Option<&Path>) -> Vec<Colours> {
     let one = |key: &str, name: &str, ground: &str| Colours { key: key.into(), name: name.into(), ground: ground.into() };
-    let mut all = vec![one("_builtin_default", "KiCad Default", GROUND), one("_builtin_classic", "KiCad Classic", "rgb(0, 0, 0)")];
-    let read = |p: PathBuf| serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(p).ok()?).ok();
+    let mut all = vec![
+        one("_builtin_default", "KiCad Default", GROUND),
+        one("_builtin_classic", "KiCad Classic", "rgb(0, 0, 0)"),
+        one("_builtin_backplane_dark", "KiCad Default (_builtin_backplane_dark)", "rgb(18, 18, 20)"),
+    ];
     let files = settings.and_then(|s| std::fs::read_dir(s.join("colors")).ok()).into_iter().flatten().flatten().map(|e| e.path());
     let mut own: Vec<Colours> = files.filter(|p| p.extension().is_some_and(|e| e == "json")).filter_map(|p| {
         let key = p.file_stem()?.to_str()?.to_owned();
-        let theme = read(p)?;
-        let name = if key == "user" { "User" } else { theme["meta"]["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(&key) };
-        Some(one(&key, name, theme["board"]["background"].as_str().unwrap_or(GROUND)))
+        if BUILT_IN_THEMES.contains(&key.as_str()) {
+            return None;
+        }
+        let theme = read_jsonc(&p)?;
+        let name = shown_theme_name(&theme, &key, true);
+        Some(one(&key, &name, theme_background(&theme)))
     }).collect();
     own.sort_by(|a, b| a.key.cmp(&b.key));
     all.extend(own);
-    let set = settings.and_then(|s| read(s.join("pcbnew.json"))).and_then(|c| Some(c["appearance"]["color_theme"].as_str()?.to_owned())).unwrap_or("user".into());
-    let ground = all.iter().find(|t| t.key == set).map_or(GROUND.to_owned(), |t| t.ground.clone());
+    if let Some(root) = installed {
+        let mut plugin_files = Vec::new();
+        collect_plugin_theme_files(&root.join("colors"), 0, &mut plugin_files);
+        let mut plugins: Vec<Colours> = plugin_files.into_iter().filter_map(|p| {
+            let stem = p.file_stem()?.to_str()?;
+            let theme = read_jsonc(&p)?;
+            let key = p.to_string_lossy().replace('\\', "/");
+            let name = shown_theme_name(&theme, stem, false);
+            Some(one(&key, &name, theme_background(&theme)))
+        }).collect();
+        plugins.sort_by(|a, b| a.key.cmp(&b.key));
+        all.extend(plugins);
+    }
+    all.push(one("/american-embedded-dark.json", "American Embedded Dark", "rgb(30, 30, 30)"));
+    all.push(one("/american-embedded-light.json", "American Embedded Light", "rgb(245, 245, 245)"));
+    let set = settings
+        .and_then(|s| read_jsonc(&s.join("pcbnew.json")))
+        .and_then(|c| c["appearance"]["color_theme"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| "_builtin_default".into());
+    let set_norm = set.replace('\\', "/");
+    let ground = all
+        .iter()
+        .find(|t| t.key == set || t.key == set_norm)
+        .or_else(|| all.iter().find(|t| t.name.eq_ignore_ascii_case(&set)))
+        .map_or(GROUND.to_owned(), |t| t.ground.clone());
     all.insert(0, one("", "As in KiCad", &ground));
     all
 }
@@ -355,12 +476,11 @@ fn settled(p: &Path) -> PathBuf {
     out
 }
 /// Draws the pages into `dir`.
-fn draw(cli: &Path, job: &Job, path: &Path, dir: &Path) -> Result<PathBuf, String> {
-    let shown = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
+fn draw(cli: &Path, job: &Job, path: &Path, dir: &Path, stop: &Stop) -> Result<PathBuf, String> {
     let stem = path.file_stem().unwrap_or_default();
     let from = if job.copies.is_empty() { path.to_owned() } else { copied(&job.copies, path, dir)? };
     let out = dir.join(stem).with_extension("pdf");
-    let run = program(cli).args(&job.args).arg("-o").arg(&out).arg(&from).output().map_err(|e| shown(cli, e))?;
+    let run = output(program(cli).args(&job.args).arg("-o").arg(&out).arg(&from), stop).map_err(|e| if stop.asked() { e } else { format!("{}: {e}", cli.display()) })?;
     let said = String::from_utf8_lossy(&run.stderr);
     if run.status.success() && std::fs::metadata(&out).is_ok_and(|m| m.is_file() && m.len() > 0) {
         Ok(out)
@@ -417,7 +537,7 @@ impl KicadBloodPane {
             files.push(path.clone());
         }
         let own_scale = TextBox::line("1".into());
-        let themes = themes(crate::engine::kicad_settings().as_deref());
+        let themes = themes(kicad_plot_settings_dir().as_deref());
         if !themes.iter().any(|t| t.key == self.print_choice.theme) {
             self.print_choice.theme.clear();
         }
@@ -490,6 +610,9 @@ impl KicadBloodPane {
             (None, true) => return Err("No printer was found. Preview opens the pages in your PDF viewer.".into()),
             _ => None,
         };
+        if !self.printing.as_ref().ok_or("Nothing to print")?.board {
+            self.take_in_sheets()?;
+        }
         let p = self.printing.as_ref().ok_or("Nothing to print")?;
         let mode = if p.board { EditorMode::Pcb } else { EditorMode::Schematic };
         let (board, path) = (p.board, p.path.clone());
@@ -523,8 +646,15 @@ impl KicadBloodPane {
             p.note = "Drawing the pages…".into();
         }
         let place = dir.path().to_owned();
+        let shown = self.sheets.get(&mode).map(|s| s.doc.path().to_owned());
+        let frame = shown.and_then(|p| self.frame_at(&p, cx));
+        let told = self.events.job(frame, "Print", true);
         let work = cx.background_executor().spawn(async move {
-            let pdf = draw(&cli, &job, &path, &place)?;
+            let pdf = draw(&cli, &job, &path, &place, &told.stop())?;
+            // What the printer or the viewer was given stays there.
+            if !told.keep() {
+                return Err(STOPPED.into());
+            }
             let said = args.map(|a| send(&pdf, &a)).transpose()?;
             Ok::<_, String>((pdf, said))
         });
@@ -606,7 +736,7 @@ pub(super) fn render(p: &Printing, c: &Choice, t: &Theme, cx: &mut Context<Kicad
                 let (a, b) = p.own_scale.text.split_at(p.own_scale.caret);
                 let marked = !p.own_scale.selected().is_empty();
                 d.child(div().w(px(70.)).h(px(22.)).px_2().flex().items_center().border_1().border_color(t.accent()).bg(if marked { t.active() } else { t.bg() })
-                    .child(SharedString::from(if marked { p.own_scale.text.clone() } else { format!("{a}│{b}") })))
+                    .child(crate::ui::caret::text(if marked { p.own_scale.text.clone() } else { format!("{a}│{b}") }, a.len())))
             }));
     } else {
         left = left.child(div().mt_1p5().text_color(t.dim()).child("Each sheet is made to fit the paper."));

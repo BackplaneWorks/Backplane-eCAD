@@ -44,6 +44,8 @@ pub struct Tuned {
     pub track: u64,
     pub net: String,
     pub width: f64,
+    /// The clearance of its net.
+    pub gap: f64,
     pub layer: String,
     /// The net's length now, afterwards, and what it should be.
     pub now: f64,

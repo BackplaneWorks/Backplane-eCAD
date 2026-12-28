@@ -102,6 +102,23 @@ impl Doc {
     }
     /// A box for another sheet, with the lowest page numbers that are not among `pages`.
     pub(super) fn draw_sheet(&mut self, corner: XY, size: XY, name: &str, file: &str, pages: &[String]) -> R<Batch> {
+        self.draw_sheet_from_design_block(corner, size, name, file, pages, &[], &[], None)
+    }
+
+    /// A hierarchical sheet box, optionally carrying hidden design-block user fields, auto-placed
+    /// sheet pins, and a wrapping `(group ... (lib_id ...))`, all committed in one undo step.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_sheet_from_design_block(
+        &mut self,
+        corner: XY,
+        size: XY,
+        name: &str,
+        file: &str,
+        pages: &[String],
+        fields: &[(String, String)],
+        pins: &[(String, String)],
+        group: Option<(&str, &str)>,
+    ) -> R<Batch> {
         let (name, file) = (name.trim(), file.trim());
         if name.is_empty() || file.is_empty() {
             return Err("A sheet needs a name and a file".into());
@@ -116,28 +133,70 @@ impl Doc {
             *path = list("path", [quote(&path.arg(0)), list("page", [quote(&page)])]);
             taken.insert(page);
         }
-        let words = |key: &str, value: &str| list("property", [quote(key), quote(value), list("at", [num(corner[0]), num(corner[1]), num(0.)]), list("effects", [font(self.letter())])]);
-        let mut n = list(
-            "sheet",
-            [
-                list("at", corner.map(num)),
-                list("size", [num(size[0].max(MIN[0])), num(size[1].max(MIN[1]))]),
-                list("exclude_from_sim", [atom("no")]),
-                list("in_bom", [atom("yes")]),
-                list("on_board", [atom("yes")]),
-                list("dnp", [atom("no")]),
-                list("stroke", [list("width", [num(0.1524)]), list("type", [atom("solid")])]),
-                list("fill", [list("color", [0., 0., 0., 0.].map(num))]),
-                fresh(),
-                words("Sheetname", name),
-                words("Sheetfile", file),
-                own,
-            ],
-        );
-        autoplace::labels::arrange(&mut n, &self.ratios());
+        let letter = self.letter();
+        let words = |key: &str, value: &str| {
+            list("property", [quote(key), quote(value), list("at", [num(corner[0]), num(corner[1]), num(0.)]), list("effects", [font(letter)])])
+        };
+        let hidden_words = |key: &str, value: &str| {
+            list(
+                "property",
+                [
+                    quote(key),
+                    quote(value),
+                    list("at", [num(corner[0]), num(corner[1]), num(0.)]),
+                    list("effects", [font(letter), list("hide", [atom("yes")])]),
+                ],
+            )
+        };
+        let mut items = vec![
+            list("at", corner.map(num)),
+            list("size", [num(size[0].max(MIN[0])), num(size[1].max(MIN[1]))]),
+            list("exclude_from_sim", [atom("no")]),
+            list("in_bom", [atom("yes")]),
+            list("on_board", [atom("yes")]),
+            list("dnp", [atom("no")]),
+            list("stroke", [list("width", [num(0.1524)]), list("type", [atom("solid")])]),
+            list("fill", [list("color", [0., 0., 0., 0.].map(num))]),
+            fresh(),
+            words("Sheetname", name),
+            words("Sheetfile", file),
+        ];
+        for (k, v) in fields {
+            let kt = k.trim();
+            if kt.is_empty()
+                || kt.eq_ignore_ascii_case("Sheetname")
+                || kt.eq_ignore_ascii_case("Sheetfile")
+            {
+                continue;
+            }
+            items.push(hidden_words(kt, v));
+        }
+        items.push(own);
+        let mut n = list("sheet", items);
+        let ratios = self.ratios();
+        if !pins.is_empty() {
+            line_up(&mut n, pins, letter, &ratios)?;
+        }
+        autoplace::labels::arrange(&mut n, &ratios);
         let mut one = [n];
-        clipboard::fit_pasted_sheets(&mut one, &tree, &paths, &self.folder, &HashMap::new())?;
-        Ok(Batch { put: one.into(), ..Batch::default() })
+        let dest_file = (!self.file.as_os_str().is_empty()).then_some(self.file.as_path());
+        clipboard::fit_pasted_sheets_for(&mut one, &tree, &paths, &self.folder, dest_file, &HashMap::new())?;
+        let sheet_uuid = one[0].get("uuid").map(|u| u.arg(0)).unwrap_or_default();
+        let mut put = Vec::from(one);
+        if let Some((gname, lib_id)) = group
+            && !sheet_uuid.is_empty()
+        {
+            put.push(list(
+                "group",
+                [
+                    quote(gname),
+                    fresh(),
+                    list("lib_id", [quote(lib_id)]),
+                    list("members", [quote(&sheet_uuid)]),
+                ],
+            ));
+        }
+        Ok(Batch { put, ..Batch::default() })
     }
     /// The height of new letters, in mm.
     pub(super) fn letter(&self) -> f64 {

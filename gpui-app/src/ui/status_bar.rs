@@ -118,6 +118,8 @@ pub struct StatusBarState {
     schematic: bool,
     pub grid_style: GridStyle,
     pub use_mils: bool,
+    pub use_inches: bool,
+    pub polar_coords: bool,
     pub zoom_pct: f64,
     /// Connections still to be made on the board on screen.
     pub unrouted: Option<usize>,
@@ -142,6 +144,8 @@ impl Default for StatusBarState {
             schematic: false,
             grid_style: GridStyle::Dots,
             use_mils: false,
+            use_inches: false,
+            polar_coords: false,
             zoom_pct: 100.0,
             unrouted: None,
             active_layer: "F.Cu".to_string(),
@@ -187,7 +191,14 @@ impl StatusBarState {
 
 /// Format a coordinate in mm or mils with KiCad precision.
 pub fn format_coord(mm: f64, use_mils: bool) -> String {
-    if use_mils {
+    format_coord_unit(mm, use_mils, false)
+}
+
+/// Format a coordinate in mm, mils, or inches with KiCad precision.
+pub fn format_coord_unit(mm: f64, use_mils: bool, use_inches: bool) -> String {
+    if use_inches {
+        format!("{:.4} in", mm / 25.4)
+    } else if use_mils {
         format!("{:.2} mil", mm / 0.0254)
     } else {
         format!("{:.3} mm", mm)
@@ -214,23 +225,35 @@ pub(crate) fn status_bar(
     let [x, y] = state.cursor_mm;
     let coords = if width < 600. {
         // Units are visible on the adjacent switch. Retain coordinate precision.
-        if state.use_mils {
+        if state.use_inches {
+            format!("X {:.4}  Y {:.4}", x / 25.4, y / 25.4)
+        } else if state.use_mils {
             format!("X {:.2}  Y {:.2}", x / 0.0254, y / 0.0254)
         } else {
             format!("X {x:.3}  Y {y:.3}")
         }
+    } else if state.polar_coords {
+        let ro = dx.hypot(dy);
+        let theta = (-dy).atan2(dx).to_degrees();
+        format!(
+            "X {}  Y {}   d {}  θ {:.3}°",
+            format_coord_unit(x, state.use_mils, state.use_inches),
+            format_coord_unit(y, state.use_mils, state.use_inches),
+            format_coord_unit(ro, state.use_mils, state.use_inches),
+            theta,
+        )
     } else {
         format!(
             "X {}  Y {}   dx {}  dy {}",
-            format_coord(x, state.use_mils),
-            format_coord(y, state.use_mils),
-            format_coord(dx, state.use_mils),
-            format_coord(dy, state.use_mils),
+            format_coord_unit(x, state.use_mils, state.use_inches),
+            format_coord_unit(y, state.use_mils, state.use_inches),
+            format_coord_unit(dx, state.use_mils, state.use_inches),
+            format_coord_unit(dy, state.use_mils, state.use_inches),
         )
     };
-    let grid_size = format_coord(state.grid_mm, state.use_mils);
+    let grid_size = format_coord_unit(state.grid_mm, state.use_mils, state.use_inches);
     let grid_text = if width < 420. { grid_size } else { format!("Grid: {grid_size}") };
-    let unit_text = if state.use_mils { "mil" } else { "mm" };
+    let unit_text = if state.use_inches { "in" } else if state.use_mils { "mil" } else { "mm" };
 
     let ipc_text = state.ipc.badge_text();
     let ipc_live = state.ipc.is_live();

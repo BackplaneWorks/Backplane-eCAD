@@ -2,6 +2,8 @@
 """pcb import of KiCad's boards from before version 4 against KiCad: test/parity/legacy_import.py BLOOD_CLI KICAD_CLI
 
 KiCad's own test boards, small ones for what few of those have, and copies in which words, numbers or lines are changed at random.
+Append --reopen-only to check normalized copper stacks with live KiCad DRC separately
+from exact parity (the reference importer saves invalid layer counts in these cases).
 Compared are also the ids that KiCad makes of the times in these files.
 KICAD_REF is KiCad's source, N the number of changed files (60), SEED where to begin, ONLY a pattern of names, P how many run at once.
 """
@@ -12,6 +14,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REF = os.environ.get('KICAD_REF', HERE + '/../../.ref/Backplane_KiCad')
 T = f"{os.environ.get('BP_TMP', '/tmp')}/legacy-{os.getpid()}/"
 N, SEED, ONLY = int(os.environ.get('N', '60')), int(os.environ.get('SEED', '1')), os.environ.get('ONLY', '')
+reopen_only = sys.argv[3:] == ['--reopen-only']
+if reopen_only:
+    N, SEED, ONLY = 0, 1, '^(copper0|copper3|copper17|ly_zz|ly_0FFF8003)$'
 os.makedirs(T)
 found = sorted(glob.glob(REF + '/qa/data/pcbnew/plugins/legacy_demos/**/*.brd', recursive=True)) + [REF + '/qa/data/cli/artwork_generation_regressions/ZoneFill-Legacy.brd']
 boards = {os.path.basename(f)[:-4].replace(' ', '_'): open(f, 'rb').read() for f in found if os.path.exists(f)}
@@ -85,7 +90,7 @@ if SEED == 1:
     c('classes', NC.format('Default', 111, 55, 'AddNet "N-1"\n'), NC.format('W', 222, 66, 'AddNet "GND"\nAddNet "/~RST~x"\n'), track(*vias), gen=general('LayerCount 8\n')); c('classtwice', NC.format('A', 1, 1, ''), NC.format('A', 1, 1, '')); c('classes2', track(*vias), NC.format('W', 222, 66, 'AddNet "GND"\n'), NC.format('V', 333, 77, 'AddNet "GND"\n')); c('wild', NC.format('W', 222, 66, 'AddNet "/*"\n'), track(*vias))
     c('tracks', track('Po 0 0 0 1000 0 80 -1', 'De 15 0 1 0 800000', 'Po 0 0 0 0 0 80 -1', 'De 0 0 1 12AB 0', 'Po 0 0 0 9 9 0 -1', 'De 0 0 0 G 0', 'Po 0 0 0 9 9 -7', 'De 0 5 0 1234567890 0'), '$ZONE\nPo 0 0 0 5 5 80 -1\nDe 0 0 1 0 0\n$EndZONE'); c('trackbad', track('Po 0 0 x 1000 0 80 -1', 'De 15 0 1 0 0')); c('trackhalf', '$TRACK\nPo 0 0 0 1000 0 80 -1', end='')
     # Drawings
-    c('draws', *[draw(f'{s} 1000 1000 3000 {y} 150', f'24 0 {a} 1F 0') for s in (0, 1, 2, 3) for y in (1000, 2500) for a in (0, 900, -900, 3600, 1234, -3600, 7300)], draw('0 0 0 0 0 100'), draw('3 0 0 0 0 100'), draw('0 0 0 5 5 -100'), draw('0 0 0 5 5 100', '24 0 900 0 0 1 2 3 4')); c('curve', draw('5 0 0 5 5 100')); c('poly', draw('4 0 0 5 5 100')); c('drawless', '$DRAWSEGMENT\n$EndDRAWSEGMENT')
+    c('draws', *[draw(f'{s} 1000 1000 3000 {y} 150', f'24 0 {a} 1F 0') for s in (0, 1, 2, 3) for y in (1000, 2500) for a in (0, 900, -900, 3600, 1234, -3600, 7300)], draw('0 0 0 0 0 100'), draw('3 0 0 0 0 100'), draw('0 0 0 5 5 -100'), draw('0 0 0 5 5 100', '24 0 900 0 0 1 2 3 4')); c('curve', draw('5 0 0 5000 5000 100'), draw('5 1000 2000 6000 2000 150', '21 0 0 1A 0 2000 5000 4000 -1000'), draw('5 0 0 1000 1000 100', '24 0 0 1B 0 500')); c('poly', draw('4 0 0 5 5 100')); c('drawless', '$DRAWSEGMENT\n$EndDRAWSEGMENT')
     c('texts', *[text('Te "Ein ~TEXT~ \\"q\\""', *(['Nl "zwei ~x~"', 'nl "drei"'] if i % 2 else []), f'Po {i * 1000} 0 {600 + i} 800 {i * 20} {a}', f'De {l} {m} {i:X} {tail}') for i, (l, m, a, tail) in enumerate([(24, 1, 0, 'Normal C'), (0, 0, 900, 'Italic L'), (15, 1, 1800, 'Normal R T'), (21, 1, -900, 'Italic L B'), (20, 0, 455, 'Italicx X Y'), (5, 1, 0, 'Normal'), (28, 7, 3600, 'Normal C B')])]); c('textless', text()); c('textstyle', text('Te "x"', 'Po 0 0 1 1 1 0', 'De 21 1 0')); c('textempty', text('Te ""', 'Po 0 0 600 600 100 0', 'De 21 1 0 Normal')); c('textnone', text('Po 0 0 600 600 100 0', 'De 21 1 0 Normal')); c('textlong', text('Te "' + 'ab ' * 500 + '"', 'Po 0 0 600 600 100 0', 'De 21 1 0 Normal'))
     c('targets', '$MIREPCB\nPo 0 28 76000 43500 5000 120 0\n$EndMIREPCB', '$PCB_TARGET\nPo 1 0 35000 24500 3000 0 4B\nPo 5 99 1 1 -3 7 G\n$EndPCB_TARGET')
     def dim(sb, sd, sg, te='Te "45,5"\n', po='Po 40000 41500 600 800 170 0 1', ge='Ge 1 24 0'): return f'$COTATION\n{ge}\nVa 320000\n{te}{po}\nSb 0 {sb} 170\nSd 0 {sd} 0 0\nSg 0 {sg} 0 0\nS1 0 1 2 3 4\nS2 0 1 2 3 4\nS3 0 1 2 3 4\nS4 0 1 2 3 4\n$endCOTATION'
@@ -120,6 +125,47 @@ def spoilt(d):
     return d[:r.randrange(len(d))] if r.random() < .06 else d
 for i in range(N): put(f'{names[i % len(names)]}-{SEED}-{i}', spoilt(boards[names[i % len(names)]]))
 if not files: sys.exit('nothing to compare')
+# Keep these separate from the differential count. A successful import alone
+# misses the invalid layer count that KiCad detects only when it opens the board.
+def reopen(src, count):
+    out = src + '.kicad_pcb'
+    result = subprocess.run([sys.argv[1], 'pcb', 'import', '-o', out, src],
+                            env=dict(os.environ, BLOOD_KICAD_NO_BRIDGE='1'),
+                            capture_output=True, text=True)
+    if result.returncode:
+        return f'import failed ({result.returncode}) {result.stderr.strip()}'
+    with open(out) as board_file:
+        layers = re.findall(r'^\s*\(\d+ "([^"]+\.Cu)"', board_file.read(), re.M)
+    expected = ['F.Cu'] + [f'In{i}.Cu' for i in range(1, count - 1)] + ['B.Cu']
+    if layers != expected:
+        return f'expected {expected}, got {layers}'
+    result = subprocess.run([sys.argv[2], 'pcb', 'drc', '-o', src + '.rpt', out],
+                            capture_output=True, text=True)
+    if result.returncode:
+        return f'reopen failed ({result.returncode}) {result.stderr.strip()}'
+    return 'ok'
+
+if reopen_only or (SEED == 1 and not ONLY):
+    counts = {'copper0': 2, 'ly_zz': 2, 'copper3': 4, 'ly_0FFF8003': 4, 'copper17': 18}
+    with open(T + 'copper3.brd', 'rb') as base:
+        enabled = base.read().replace(b'LayerCount 3\n', b'LayerCount 3\nEnabledLayers 1FFF8001\n')
+    if b"EnabledLayers 1FFF8001" not in enabled:
+        sys.exit("copper3 fixture missing LayerCount 3")
+    with open(T + 'enabled3.brd', 'wb') as extra:
+        extra.write(enabled)
+    counts['enabled3'] = 4
+    failures = []
+    for name, count in counts.items():
+        result = reopen(T + name + '.brd', count)
+        if result != 'ok':
+            failures.append(f'{name}: {result}')
+    print(f'reopen: {len(counts) - len(failures)} of {len(counts)} ok', *failures, sep='\n')
+    if failures:
+        sys.exit(1)
+    if reopen_only:
+        shutil.rmtree(T)
+        sys.exit(0)
+
 bad = subprocess.run([sys.executable, HERE + '/pads_import.py', *sys.argv[1:3], *files], env=dict(os.environ, ONLY='')).returncode
 
 # The ids that come of times in the file, which the comparison above leaves out.

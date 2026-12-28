@@ -112,7 +112,17 @@ priv fn rout_sheet(f: Form, board: kicad_cli.model.BoardModel, profile: kicad_pl
     let chain: u64 = 1
     // Without a closed outline only the slots are cut.
     if !open_chain && !merged {
-        for path in cut_order(profile, chains) {
+        // A full circle is a contour of one arc. One the profile lost is cut last.
+        let circles: Vec<(i64, i64, i64)> = []
+        collect_rout_circles(mut circles, board.gr_circles)
+        for fp in board.footprints { collect_rout_circles(mut circles, fp.circles) }
+        circles.sort_by_key(|c: (i64, i64, i64)| (-(c.1 + c.2), c.0))
+        let all: Vec<Vec<RoutElem>> = []
+        for c in chains { all.push(c.clone()) }
+        for c in circles {
+            all.push([RoutElem { is_arc: true, has_center: true, cx: c.0, cy: c.1, cw: false, x1: c.0 + c.2, y1: c.1, mx: c.0 - c.2, my: c.1, x2: c.0 + c.2, y2: c.1 }])
+        }
+        for path in cut_order(in_file_order(profile, board), all) {
             let m = rout_mark(chain, board.edge_plating)
             for e in path {
                 if e.is_arc && e.x1 == e.x2 && e.y1 == e.y2 && e.x1 == e.mx && e.y1 == e.my { continue }
@@ -120,16 +130,6 @@ priv fn rout_sheet(f: Form, board: kicad_cli.model.BoardModel, profile: kicad_pl
                 else if e.has_center { put_turn(mut s, e.x1, e.y1, e.x2, e.y2, e.cx, e.cy, e.cw, 0, mut m) }
                 else { put_arc(mut s, e.x1, e.y1, e.mx, e.my, e.x2, e.y2, 0, mut m) }
             }
-            chain += 1
-        }
-        let circles: Vec<(i64, i64, i64)> = []
-        collect_rout_circles(mut circles, board.gr_circles)
-        for fp in board.footprints { collect_rout_circles(mut circles, fp.circles) }
-        // Holes left by clipping are visited from the bottom of the board up.
-        circles.sort_by_key(|c: (i64, i64, i64)| (-(c.1 + c.2), c.0))
-        for c in circles {
-            let m = rout_mark(chain, board.edge_plating)
-            put_turn(mut s, c.0 + c.2, c.1, c.0 + c.2, c.1, c.0, c.1, false, 0, mut m)
             chain += 1
         }
     }
@@ -162,8 +162,42 @@ priv fn chain_turning(chain: [RoutElem]) -> f64 {
     sum
 }
 
+/// The islands in the order in which KiCad meets their edges, those in parts first. Clipping keeps no such order, and
+/// KiCad clips all islands together where no edge is an arc.
+priv fn in_file_order(profile: kicad_plot.PolySet, board: kicad_cli.model.BoardModel) -> kicad_plot.PolySet {
+    if profile.polys.len() < 2 { return profile.clone() }
+    let e = kicad_cli.ipc2581.edges_only(board)
+    if e.gr_arcs.is_empty() && e.gr_circles.is_empty() && !e.gr_rects.any({ x => x.radius_nm > 0 }) { return profile.clone() }
+    let met: Map<(i64, i64), u64> = Map.new()
+    let ends: Vec<(i64, i64, u64)> = []
+    for x in e.gr_lines { ends.push((x.x1, x.y1, x.seq)); ends.push((x.x2, x.y2, x.seq)) }
+    for x in e.gr_arcs { ends.push((x.x1, x.y1, x.seq)); ends.push((x.x2, x.y2, x.seq)) }
+    for x in e.gr_curves { for p in x.pts { ends.push((p.x, p.y, x.seq)) } }
+    for x in e.gr_polys { for p in x.pts { ends.push((p.x, p.y, x.seq)) } }
+    for x in e.gr_rects {
+        let r = x.radius_nm
+        for q in [(x.x1, x.y1), (x.x2, x.y1), (x.x2, x.y2), (x.x1, x.y2)] {
+            let (dx, dy) = (if q.0 == std.num.min(x.x1, x.x2) { r } else { -r }, if q.1 == std.num.min(x.y1, x.y2) { r } else { -r })
+            ends.push((q.0 + dx, q.1, x.seq))
+            ends.push((q.0, q.1 + dy, x.seq))
+        }
+    }
+    for x in e.gr_circles { ends.push((x.cx + round_i64(std.f64.hypot((x.ex - x.cx).to_f64(), (x.ey - x.cy).to_f64())), x.cy, x.seq)) }
+    for q in ends { if q.2 < (met.lookup((q.0, q.1)) ?? 18446744073709551615) { met.insert((q.0, q.1), q.2) } }
+    let rank: Vec<(u64, u64)> = []
+    for i in 0..profile.polys.len() {
+        let least: u64 = 18446744073709551615
+        for p in profile.polys[i][0] { least = std.num.min(least, met.lookup((p.x, p.y)) ?? least) }
+        rank.push((least, i))
+    }
+    rank.sort_by_key(|q: (u64, u64)| q)
+    let out = kicad_plot.PolySet.new()
+    for q in rank { out.polys.push(profile.polys[q.1].clone()) }
+    move out
+}
+
 /// The cuts in the order of the profile's contours, each from where that one begins. An arc is
-/// not split there: its cut begins where the arc does.
+/// not split there: its cut begins where the arc does, also when the contour begins at the arc's end.
 priv fn cut_order(profile: kicad_plot.PolySet, chains: [Vec<RoutElem>]) -> Vec<Vec<RoutElem>> {
     let place: Map<(i64, i64), (u64, u64)> = Map.new()
     for c in 0..chains.len() { for i in 0..chains[c].len() { place.insert((chains[c][i].x1, chains[c][i].y1), (c, i)) } }
@@ -180,12 +214,15 @@ priv fn cut_order(profile: kicad_plot.PolySet, chains: [Vec<RoutElem>]) -> Vec<V
                     let path = chains[at.0].view_of()
                     let n = path.len()
                     let turned: Vec<RoutElem> = []
-                    for i in 0..n { turned.push(path[(at.1 + i) % n].clone()) }
+                    let (here, before) = (path[at.1].is_arc, path[(at.1 + n - 1) % n].is_arc)
+                    let from = if k == 0 && before && !here { at.1 + n - 1 } else { at.1 }
+                    for i in 0..n { turned.push(path[(from + i) % n].clone()) }
                     // An island beside the first one was taken for a cutout, and runs the wrong way.
                     if n > 2 && turning(ring) * chain_turning(path) < 0.0 {
                         turned.clear()
+                        let from = if k == 0 && here && !before { at.1 + 1 } else { at.1 }
                         for i in 0..n {
-                            let e = path[(at.1 + n - 1 - i) % n].clone()
+                            let e = path[(from + n - 1 - i) % n].clone()
                             turned.push(RoutElem { is_arc: e.is_arc, has_center: e.has_center, cx: e.cx, cy: e.cy, cw: !e.cw, x1: e.x2, y1: e.y2, mx: e.mx, my: e.my, x2: e.x1, y2: e.y1 })
                         }
                     }

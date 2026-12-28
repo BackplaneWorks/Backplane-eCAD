@@ -104,7 +104,8 @@ fn eased_ring(ring: [P], room: i64) -> Vec<P> {
     out
 }
 
-fn PolySet.eased(s: PolySet, room: i64) -> PolySet {
+/// Without the corners that lie within `room` of the line between those kept.
+pub fn PolySet.eased(s: PolySet, room: i64) -> PolySet {
     let out = PolySet.new()
     for poly in s.polys {
         let one: Vec<Vec<P>> = []
@@ -158,10 +159,16 @@ fn BoardPlot.solid_item(mut b: BoardPlot, t: Thing, part: u64, layer: u64, mut o
     }
     if kind == "barcode" { return b.item_areas(t, part, layer, mut out)? }
     // Only graphics of the board itself have dashes and endings here.
-    if part == NOWHERE && (is_dashed(b.d.string(b.d.kid(i, "stroke"), "type")) || b.has_endings(i)) {
+    let dashed = is_dashed(b.d.string(b.d.kid(i, "stroke"), "type"))
+    if part == NOWHERE && !dashed && b.has_endings(i) && b.hatch_kind(i) is .None {
+        out.append(b.ended_ink(t, part)?)
+        return
+    }
+    if part == NOWHERE && (dashed || b.has_endings(i)) {
         let c = Canvas.new(1000000.0)
         c.dash_ratio = b.dash_ratio
         c.gap_ratio = b.gap_ratio
+        c.as_given = kind.ends_with("_curve")
         b.shape(mut c, i, t.on, part, layer)?
         b.areas(c, mut out)?
         return
@@ -177,9 +184,8 @@ fn BoardPlot.solid_item(mut b: BoardPlot, t: Thing, part: u64, layer: u64, mut o
 fn BoardPlot.pad_mask_room(b: BoardPlot, k: u64, x: u64, layer: u64) -> i64 fails { Unsupported } {
     let pad = b.parts[k].pads[x]
     if !pad.on.copper() { return 0 }
-    if b.margin_rules { fail Unsupported { what: "margin rule" } }
     let size = b.face(pad.node, layer).size
-    high(b.d.given(pad.node, "solder_mask_margin") ?? b.d.given(b.parts[k].node, "solder_mask_margin") ?? b.mask_margin, -(low(size.x, size.y) / 2))
+    high(b.pad_mask_margin(pad.node, b.parts[k].node, layer), -(low(size.x, size.y) / 2))
 }
 
 fn BoardPlot.solid_pads(mut b: BoardPlot, w: SolidWish, k: u64, mut holes: Vec<PolySet>, mut s: SolidNets, mut pads: Vec<PadSolid>) fails { Unsupported } {
@@ -201,9 +207,13 @@ fn BoardPlot.solid_pads(mut b: BoardPlot, w: SolidWish, k: u64, mut holes: Vec<P
         let at = b.parts[k].world(b.d.spot(i, "at"))
         let one = PadSolid { part: k, number: b.d.word(i, 0), net: net.clone(), at }
         for l in w.layers {
-            if !is_copper(l) || !pad.on.has(l) || !b.has_copper(k, x, l)? { continue }
+            // A pad on silkscreen, as in old libraries, is a sheet of its land there and still copper to KiCad.
+            let land = if l == F_SILK { F_CU } else if l == B_SILK { B_CU } else { l }
+            // One without plating is there even where the hole takes all of it.
+            let bare = land != l && kind == "np_thru_hole"
+            if !is_copper(land) || !pad.on.has(l) || !bare && !b.has_copper(k, x, land)? { continue }
             let area = PolySet.new()
-            b.pad_spread(k, x, l, 0, b.error, mut area)?
+            b.pad_spread(k, x, land, 0, b.error, mut area)?
             if edge { area = area.with(.Intersect, w.outline) }
             if !area.polys.is_empty() { one.lands.push((l, area.simplified())) }
         }
@@ -267,7 +277,6 @@ fn BoardPlot.solid_part(mut b: BoardPlot, w: SolidWish, k: u64, mut s: SolidNets
 }
 
 fn BoardPlot.solid_ways(mut b: BoardPlot, w: SolidWish, mut holes: Vec<PolySet>, mut s: SolidNets) fails { Unsupported } {
-    if w.mask && b.margin_rules { fail Unsupported { what: "margin rule" } }
     for t in b.tracks {
         let width = b.d.length(t.node, "width")
         let net = b.net_of(t.node)
@@ -275,7 +284,8 @@ fn BoardPlot.solid_ways(mut b: BoardPlot, w: SolidWish, mut holes: Vec<PolySet>,
             if !t.on.has(l) { continue }
             let wide = width
             if is_copper(l) { if !w.tracks || !w.takes(net) { continue } } else {
-                wide += 2 * high(b.d.given(t.node, "solder_mask_margin") ?? b.mask_margin, -(width / 2))
+                let home = if t.on.has(F_CU) { F_CU } else { B_CU }
+                wide += 2 * high(b.item_mask_margin(t.node, home), -(width / 2))
             }
             let one = PolySet.new()
             let (p, q) = (b.d.spot(t.node, "start"), b.d.spot(t.node, "end"))
@@ -417,6 +427,28 @@ pub fn BoardPlot.solid_layers(mut b: BoardPlot, w: SolidWish) -> SolidLayers fai
 test "names with wildcards" {
     assert name_fits("GND", "GND") && name_fits("/a/VCC", "*VCC") && name_fits("NET1", "NET?") && name_fits("", "*")
     assert !name_fits("GNDA", "GND") && !name_fits("NET", "NET?") && name_fits("abcabd", "*ab?") && !name_fits("gnd", "GND")
+}
+
+test "a negative mask margin shrinks the opening of a custom pad, and thin arms close" {
+    provide { std.sys.MemFs(), std.sys.Env.Empty } {
+        // A square of 2 mm with an arm 0.2 mm wide: 4 mm² and 1 mm² of pad.
+        for (margin, low_, high_) in [("0", 4.95f64, 5.05f64), ("-0.15", 2.88, 2.9), ("0.15", 7.6, 7.9)] {
+            let src = r#"(kicad_pcb (version 20260101) (generator "x") (general (thickness 1.6)) (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (1 "F.Mask" user) (25 "Edge.Cuts" user))
+              (footprint "x:a" (layer "F.Cu") (uuid "00000000-0000-4000-8000-000000000004") (at 10 10)
+                (pad "1" smd custom (at 0 0) (size 2 2) (layers "F.Cu" "F.Mask") (solder_mask_margin XX) (options (clearance outline) (anchor rect))
+                  (primitives (gr_poly (pts (xy 0 -0.1) (xy 6 -0.1) (xy 6 0.1) (xy 0 0.1)) (width 0) (fill yes)))
+                  (uuid "00000000-0000-4000-8000-000000000006"))))"#.replace("XX", margin)
+            let b = board_from(src, "/a.kicad_pcb", BoardOptions { frame: false, drill: 0 })?
+            let edge = PolySet.new()
+            edge.add([P { x: 0, y: 0 }, P { x: 20000000, y: 0 }, P { x: 20000000, y: 20000000 }, P { x: 0, y: 20000000 }])
+            let got = b.solid_layers(SolidWish { layers: [F_MASK], pads: true, mask: true, outline: edge })?
+            assert got.areas.len() == 1
+            let left = 0.0f64
+            for poly in got.areas[0].area.polys { for ring in poly { left += twice_area(ring).to_f64() / 2e12 } }
+            let open = 400.0 - left
+            assert open > low_ && open < high_
+        }
+    }
 }
 
 /// The hole of a pad: its middle line, its width, and whether its wall is plated.

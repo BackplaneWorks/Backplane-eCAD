@@ -60,12 +60,12 @@ fn epro3_line_stroke(v: std.json.Value) -> kicad_sexpr.Tree {
     epro3_stroke(w_nm, epro3_stroke_style(v), col)
 }
 
-fn epro3_font_style(v: std.json.Value, text: str, align_field: str = "align") -> EproFont {
-    let f = EproFont {}
+fn epro3_font_style(v: std.json.Value, text: str, mut heard: EsHeard, align_field: str = "align", base: Option<EproFont> = .None) -> EproFont {
+    let f = base.clone() ?? EproFont {}
     let col_str = word3(v, "color")
     if col_str.starts_with("#") { f.color = epro_color_tree(col_str) }
     let fam = word3(v, "fontFamily", "default")
-    if !fam.is_empty() && fam != "Arial" && lower(fam) != "default" { f.face = fam }
+    if !fam.is_empty() && fam != "Arial" && lower(fam) != "default" { f.face = heard.font(fam) }
     let fsz = real3(v, "fontSize", 0.0)
     if fsz > 0.0 { f.size_nm = epro_scale(fsz * EPRO3_TEXT_SCALE) }
     let align = word3(v, align_field, "LEFT_BOTTOM")
@@ -157,7 +157,7 @@ fn epro3_row_attr(r: Item3) -> EproAttr {
         has_pos,
         x: if has_pos { real3(v, "x") } else { 0.0 },
         y: if has_pos { real3(v, "y") } else { 0.0 },
-        rot: int3(v, "rotation"),
+        rot: real3(v, "rotation"),
         font_style: "",
     }
 }
@@ -170,7 +170,9 @@ fn epro3_parse_symbol(
     desc: str,
     keywords: str,
     dev_attrs: Map<str, str>,
-) -> EproSymInfo {
+    blobs: Map<str, str>,
+    mut heard: EsHeard,
+) -> EproSymInfo fails { Broken } {
     let sym_type: i64 = 2 // NORMAL
     let part_units: Map<str, i64> = Map.new()
     let total_units: i64 = 0
@@ -296,7 +298,7 @@ fn epro3_parse_symbol(
             let (tx, ty) = (epro_scale(real3(v, "x")), epro_scale(real3(v, "y")))
             let deg = int3(v, "rotation")
             let txt = epro_unescape_html(word3(v, "value"))
-            let f = epro3_font_style(v, txt)
+            let f = epro3_font_style(v, txt, mut heard)
             epro_grow(mut has_bb, mut bx0, mut by0, mut bx1, mut by1, tx, ty)
             let sh = unit_shapes.lookup(row_unit) ?? []
             sh.push(.List([
@@ -306,6 +308,42 @@ fn epro3_parse_symbol(
                 epro_effects_tree(f, false),
             ]))
             unit_shapes.insert(row_unit, move sh)
+        } else if r.kind == "OBJ" {
+            let sx_e = real3(v, "startX")
+            let sy_e = real3(v, "startY")
+            let w_e = real3(v, "width")
+            let h_e = real3(v, "height")
+            let is_mirror = flag3(v, "isMirror")
+            let content = word3(v, "content")
+            if svg_decode_url(content, blobs) is .Some(xml) {
+                let (svg_shapes, bbox_pts) = svg_to_lib_symbol_shapes(
+                    svg_drawing(xml, mut heard.letters)?,
+                    epro_in_mm(sx_e),
+                    epro_in_mm(sy_e),
+                    epro_in_mm(w_e),
+                    epro_in_mm(h_e),
+                    is_mirror,
+                )
+                for bp in bbox_pts { epro_grow(mut has_bb, mut bx0, mut by0, mut bx1, mut by1, bp.0, bp.1) }
+                if !svg_shapes.is_empty() {
+                    let sh = unit_shapes.lookup(0) ?? []
+                    for s in svg_shapes { sh.push(s.clone()) }
+                    unit_shapes.insert(0, move sh)
+                }
+            } else {
+                let o = EproObject { x: sx_e, y: -sy_e, w: w_e, h: h_e }
+                epro_content(mut o, content, blobs)
+                if o.mime.is_empty() || o.data.is_empty() { continue }
+                if o.mime == "image/svg+xml" { fail broken("") }
+                let sh = unit_shapes.lookup(0) ?? []
+                for s in epro_areas(o)? {
+                    for p in (s.find("pts") ?? fail broken("")).items() {
+                        if p.is("xy") { epro_grow(mut has_bb, mut bx0, mut by0, mut bx1, mut by1, kicad_sexpr.fixed(p.arg(0), 6) ?? 0, -(kicad_sexpr.fixed(p.arg(1), 6) ?? 0)) }
+                    }
+                    sh.push(s.clone())
+                }
+                unit_shapes.insert(0, move sh)
+            }
         } else if r.kind == "PIN" {
             let by_id = pin_rows_by_unit.lookup(row_unit) ?? Map.new()
             let ord = pin_order_by_unit.lookup(row_unit) ?? []
@@ -320,7 +358,7 @@ fn epro3_parse_symbol(
             if parent_id.is_empty() {
                 if row_unit == 1 {
                     let a = epro3_row_attr(r)
-                    unit1_attrs.insert(a.key.clone(), (a, v))
+                    if !unit1_attrs.contains(a.key) { unit1_attrs.insert(a.key.clone(), (a, v)) }
                 }
             } else {
                 let by_id = pin_rows_by_unit.lookup(row_unit) ?? Map.new()
@@ -349,14 +387,15 @@ fn epro3_parse_symbol(
                 if r.kind == "PIN" { pin_body = .Some(r.body.clone()) }
                 else if r.kind == "ATTR" {
                     let a = epro3_row_attr(r)
-                    pattrs.insert(a.key.clone(), move a)
+                    if !pattrs.contains(a.key) { pattrs.insert(a.key.clone(), move a) }
                 }
             }
             let .Some(pb) = pin_body else { continue }
             let px = epro_scale(real3(pb, "x"))
             let py = epro_scale(real3(pb, "y"))
             let plen = epro_scale(real3(pb, "length"))
-            let prot = ((int3(pb, "rotation") % 360) + 360) % 360
+            let turn = real3(pb, "rotation")
+            let prot = if turn == 90.0 { 90i64 } else if turn == 180.0 { 180 } else if turn == 270.0 { 270 } else { 0 }
             let pshape = word3(pb, "pinShape")
             let style = if pshape == "INVERTED" || pshape == "INVERTED_CLOCK" { "inverted" } else { "line" }
 
@@ -367,6 +406,8 @@ fn epro3_parse_symbol(
             let pname = ""
             let pname_sz: i64 = 1270000
             if sym_type == 18 {
+                // The library name is still empty while KiCad creates the pin.
+                // Placed copies get the resolved global net below.
                 pname = ""
             } else if pattrs.lookup("Pin Name") is .Some(a) {
                 pname = a.value.clone()
@@ -393,9 +434,7 @@ fn epro3_parse_symbol(
                 ptype = match ta.value { "IN" => "input", "OUT" => "output", "BI" => "bidirectional", _ => "unspecified" }
             }
             if pattrs.contains("NO_CONNECT") { ptype = "no_connect" }
-            if !pnum.is_empty() && pnum_sz * pnum.len().to_i64() > plen {
-                pnum_sz = ((plen / 100) / pnum.len().to_i64()) * 100
-            }
+            pnum_sz = epro_number_size(pnum_sz, pnum, plen)?
 
             pin_list.push(EproPin { x: px, y: py, length: plen, rot: prot, number: pnum.clone(), name: pname.clone(), unit: u, ptype: ptype.clone() })
 
@@ -446,7 +485,7 @@ fn epro3_parse_symbol(
             }
             val_text = pname.clone()
             val_hide = !ga.val_vis
-            val_font = epro3_font_style(gv, val_text)
+            val_font = epro3_font_style(gv, val_text, mut heard)
             if ga.has_pos { val_x = epro_scale(ga.x); val_y = -epro_scale(ga.y) }
             if !pname.is_empty() { desc_text = "Power symbol creates a global label with name '$pname'" }
         }
@@ -483,19 +522,32 @@ fn epro3_parse_symbol(
         sym_items.push(epro_prop_tree(ek, ev, 0, 0, 0, false, EproFont {}, true))
     }
 
+    if unit_shapes.lookup(0) is .Some(u0_shapes) {
+        if !u0_shapes.is_empty() {
+            let sub0: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("symbol"), kicad_sexpr.quoted("${escaped}_0_0")]
+            for sh in u0_shapes { sub0.push(sh.clone()) }
+            sym_items.push(.List(move sub0))
+        }
+    }
     for u in 1..=total_units {
         let sub: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("symbol"), kicad_sexpr.quoted("${escaped}_${u}_0")]
         for sh in unit_shapes.lookup(u) ?? [] { sub.push(sh.clone()) }
         for pt in unit_pins.lookup(u) ?? [] { sub.push(pt.clone()) }
-        sym_items.push(.List(move sub))
+        if sub.len() > 2 { sym_items.push(.List(move sub)) }
         sym_items.push(.List([kicad_sexpr.atom("symbol"), kicad_sexpr.quoted("${escaped}_${u}_1")]))
     }
 
     EproSymInfo {
         title: sym_name.clone(),
+        lib_props: Set.new(),
         sym_type,
         footprint: fp_text.clone(),
+        ref_default: ref_text,
         value_default: val_text,
+        val_x,
+        val_y,
+        val_font,
+        val_hide,
         desc_default: desc_text,
         part_units,
         pins: pin_list,
@@ -510,6 +562,25 @@ fn epro3_parse_symbol(
 
 fn epro3_spin_ccw(deg: i64) -> i64 { ((deg + 90) % 360 + 360) % 360 }
 
+fn epro3_page_file(id: i64, name: str) -> str { "${id}_${epro_escape_filename(name)}.kicad_sch" }
+
+/// The box on the root sheet for another page, the `n`th from the top.
+fn epro3_page_box(id: i64, name: str, n: i64) -> kicad_sexpr.Tree {
+    let sx: i64 = 200 * EPRO_MIL_NM
+    let sy: i64 = 200 * EPRO_MIL_NM + (150 * EPRO_MIL_NM + 200 * EPRO_MIL_NM) * n
+    .List([
+        kicad_sexpr.atom("sheet"),
+        epro_at_2(sx, sy),
+        kicad_sexpr.atoms("size", [epro_mm(500 * EPRO_MIL_NM), epro_mm(150 * EPRO_MIL_NM)]),
+        kicad_sexpr.atoms("fields_autoplaced", ["yes"]),
+        .List([kicad_sexpr.atom("stroke"), kicad_sexpr.atoms("width", ["0"]), kicad_sexpr.atoms("type", ["solid"])]),
+        .List([kicad_sexpr.atom("fill"), kicad_sexpr.atoms("color", ["0", "0", "0", "0"])]),
+        kicad_sexpr.strings("page", ["$id"]),
+        epro_prop_tree("Sheetname", name, sx, sy - 711600, 0, false, EproFont { halign: -1, valign: 1 }, false),
+        epro_prop_tree("Sheetfile", epro3_page_file(id, name), sx, sy + 150 * EPRO_MIL_NM + 584600, 0, false, EproFont { halign: -1, valign: -1 }, false),
+    ])
+}
+
 fn epro3_parse_sheet(
     paper: Paper,
     sym_map: Map<str, EproSymInfo>,
@@ -518,7 +589,11 @@ fn epro3_parse_sheet(
     fp_titles: Map<str, str>,
     mut looks: Map<str, kicad_sexpr.Tree>,
     lib_name: str,
-) -> Vec<kicad_sexpr.Tree> {
+    blobs: Map<str, str>,
+    mut heard: EsHeard,
+    last: bool,
+    below: [kicad_sexpr.Tree],
+) -> SchSheet fails { Broken } {
     let items: Vec<kicad_sexpr.Tree> = []
     let (has_bb, sbx0, sby0, sbx1, sby1) = (false, 0i64, 0i64, 0i64, 0i64)
 
@@ -619,7 +694,7 @@ fn epro3_parse_sheet(
             let (tx, ty) = (epro_scale(real3(v, "x")), epro_scale(real3(v, "y")))
             let deg = int3(v, "rotation")
             let txt = epro_unescape_html(word3(v, "value"))
-            let f = epro3_font_style(v, txt)
+            let f = epro3_font_style(v, txt, mut heard)
             epro_grow(mut has_bb, mut sbx0, mut sby0, mut sbx1, mut sby1, tx, ty)
             items.push(.List([
                 kicad_sexpr.atom("text"),
@@ -627,10 +702,21 @@ fn epro3_parse_sheet(
                 epro_at(tx, ty, deg),
                 epro_effects_tree(f, false),
             ]))
+        } else if r.kind == "OBJ" {
+            // The sheet's y runs down here, up in the older format.
+            let o = EproObject {
+                x: real3(v, "startX", real3(v, "x")), y: -real3(v, "startY", real3(v, "y")),
+                w: real3(v, "width"), h: real3(v, "height"),
+                turn: real3(v, "rotation"), flipped: flag3(v, "isMirror"),
+            }
+            epro_content(mut o, word3(v, "content"), blobs)
+            for far in [o.x, o.y, o.w, o.h] { let _ = epro_far(far)? }
+            for x in epro_sheet_picture(o, mut heard.letters)? { items.push(x.clone()) }
         }
     }
 
     // Third pass: wires & wire labels
+    wire_ids.sort()
     for wid in wire_ids {
         let lines = wire_lines.lookup(wid) ?? continue
         let (has_first, fx, fy) = (false, 0i64, 0i64)
@@ -679,6 +765,8 @@ fn epro3_parse_sheet(
     }
 
     // Fourth pass: components
+    // KiCad traverses both wire and component maps by ID.
+    parent_order.sort()
     for pid in parent_order {
         let rows = parented.lookup(pid) ?? []
         let comp_body: Option<std.json.Value> = .None
@@ -688,11 +776,12 @@ fn epro3_parse_sheet(
             if r.kind == "COMPONENT" { comp_body = .Some(r.body.clone()) }
             else if r.kind == "ATTR" {
                 let a = epro3_row_attr(r)
-                if !attrs.contains(a.key) { attr_order.push(a.key.clone()) }
-                attrs.insert(a.key.clone(), (a, r.body.clone()))
+                // KiCad keeps the first of a name, by name.
+                if !attrs.contains(a.key) { attr_order.push(a.key.clone()); attrs.insert(a.key.clone(), (a, r.body.clone())) }
             }
         }
         let .Some(cb) = comp_body else { continue }
+        attr_order.sort()
 
         let dev_id = match attrs.lookup("Device") { .Some(p) => p.0.value.clone(), _ => "" }
         let comp_attrs: Map<str, str> = if !dev_id.is_empty() { dev_attrs_map.lookup(dev_id) ?? Map.new() } else { Map.new() }
@@ -712,10 +801,23 @@ fn epro3_parse_sheet(
             if dev_lib_names.lookup(dev_id) is .Some(dn) { if !dn.is_empty() { lib_item = dn.clone() } }
         }
         let lib_id = "$lib_name:${epro_lib_id_escape(lib_item)}"
+        // KiCad constructs each placed SCH_SYMBOL from the component's own Symbol geometry (`sinfo`),
+        // even when its Device links a different default Symbol UUID. Keep `looks[lib_id]` aligned
+        // with the placed symbol's actual geometry (pins/shapes) so junction fixup & lib_symbols match.
+        let look_id = lib_id.clone()
+        if !dev_id.is_empty() {
+            let dev_sym = comp_attrs.lookup("Symbol") ?? ""
+            if !dev_sym.is_empty() && dev_sym != sym_id {
+                let parts = sinfo.tree.items()
+                if parts.len() >= 2 { parts[1] = kicad_sexpr.quoted(epro_lib_id_escape(lib_item)) }
+                look_id = "${lib_id}##$sym_id"
+                looks.insert(look_id.clone(), .List(move parts))
+            }
+        }
 
         let comp_x = epro_scale(real3(cb, "x"))
         let comp_y = epro_scale(real3(cb, "y"))
-        let rot = ((int3(cb, "rotation") % 360) + 360) % 360
+        let rot = epro_quarters(real3(cb, "rotation")) * 90
         let comp_mirror = flag3(cb, "isMirror")
 
         // NETPORT -> global_label
@@ -753,7 +855,7 @@ fn epro3_parse_sheet(
             let lvis = !net_name.is_empty()
             if attrs.lookup("Name") is .Some(np) {
                 lvis = flag3(np.1, "valueVisible", true) && !net_name.is_empty()
-                let nf = epro3_font_style(np.1, net_name)
+                let nf = epro3_font_style(np.1, net_name, mut heard)
                 lf.color = nf.color; lf.face = nf.face; lf.size_nm = nf.size_nm
             }
             epro_grow(mut has_bb, mut sbx0, mut sby0, mut sbx1, mut sby1, lx, ly)
@@ -784,12 +886,23 @@ fn epro3_parse_sheet(
             epro_grow(mut has_bb, mut sbx0, mut sby0, mut sbx1, mut sby1, comp_x, comp_y)
         }
 
+        let (emit_rot, emit_mirror) = if comp_mirror {
+            match rot {
+                0 => (0i64, "y"),
+                90 => (270i64, "x"),
+                180 => (0i64, "x"),
+                270 => (90i64, "x"),
+                _ => (rot, "y"),
+            }
+        } else {
+            (rot, "")
+        }
         let sym_items: Vec<kicad_sexpr.Tree> = [
             kicad_sexpr.atom("symbol"),
             kicad_sexpr.strings("lib_id", [lib_id.clone()]),
-            epro_at(comp_x, comp_y, rot),
+            epro_at(comp_x, comp_y, emit_rot),
         ]
-        if comp_mirror { sym_items.push(kicad_sexpr.atoms("mirror", ["y"])) }
+        if !emit_mirror.is_empty() { sym_items.push(kicad_sexpr.atoms("mirror", [emit_mirror])) }
         sym_items.push(kicad_sexpr.atoms("unit", ["$unit_id"]))
         sym_items.push(kicad_sexpr.atoms("body_style", ["0"]))
         sym_items.push(kicad_sexpr.atoms("exclude_from_sim", ["no"]))
@@ -805,6 +918,7 @@ fn epro3_parse_sheet(
         let resolved_fp = epro3_resolve_fp(raw_fp, fp_titles, lib_name)
         if !resolved_fp.is_empty() { fp_val = resolved_fp }
 
+        if sinfo.sym_type != 18 { sym_items.push(kicad_sexpr.strings("lib_name", [look_id.clone()])) }
         if sinfo.sym_type == 18 {
             // POWER_PORT
             sym_items.push(epro_prop_tree("Reference", "#PWR?", comp_x, comp_y, 0, false, EproFont {}, true))
@@ -817,8 +931,20 @@ fn epro3_parse_sheet(
             else if !(comp_attrs.lookup("Name") ?? "").is_empty() { g_net = (comp_attrs.lookup("Name") ?? "").clone() }
             else { g_net = sinfo.value_default.clone() }
             g_net = epro_resolve_vars(g_net, comp_attrs)
+            // A POWER_PORT's library pins follow the placed net, which can vary by sheet.
+            let own_id = "${lib_id}##$sym_id##$g_net"
+            if !looks.contains(own_id) { looks.insert(own_id.clone(), epro_power_pin_rename(sinfo.tree, g_net)) }
+            sym_items.push(kicad_sexpr.strings("lib_name", [own_id]))
 
-            let (vx, vy, vdeg, vf, vhide, vshow) = (comp_x, comp_y, 0i64, EproFont {}, g_net.is_empty(), false)
+            let (lx, ly) = (sinfo.val_x, -sinfo.val_y)
+            let (rx_off, ry_off) = match rot {
+                90 => (ly, -lx),
+                180 => (-lx, -ly),
+                270 => (-ly, lx),
+                _ => (lx, ly),
+            }
+            if comp_mirror { rx_off = -rx_off }
+            let (vx, vy, vdeg, vf, vhide, vshow) = (comp_x + rx_off, comp_y + ry_off, 0i64, sinfo.val_font.clone(), g_net.is_empty(), false)
             let src_pair: Option<(EproAttr, std.json.Value, bool)> = match g_pair {
                 .Some(gp) => .Some((gp.0.clone(), gp.1.clone(), false)),
                 .None => match n_pair {
@@ -834,18 +960,11 @@ fn epro3_parse_sheet(
                 if !from_name || has_explicit {
                     vshow = sa.key_vis
                     if sa.has_pos { vx = epro_scale(sa.x); vy = epro_scale(sa.y) }
-                    let fo = epro_field_orient(rot, comp_mirror, sa.rot, epro3_font_style(sv, g_net))
+                    let fo = epro_field_orient(rot, comp_mirror, sa.rot, epro3_font_style(sv, g_net, mut heard, "align", .Some(sinfo.val_font.clone())))
                     vdeg = fo.0; vf = fo.1
-                }
-                vhide = g_net.is_empty()
-            }
-            if !g_net.is_empty() {
-                let own_id = "${lib_id}##$g_net"
-                if !looks.contains(own_id) {
-                    let base_tree = looks.lookup(lib_id) ?? sinfo.tree.clone()
-                    looks.insert(own_id.clone(), epro_power_pin_rename(base_tree, g_net))
-                }
-                sym_items.push(kicad_sexpr.strings("lib_name", [own_id]))
+                    vhide = !(sa.key_vis || sa.val_vis && epro3_has_field(sv, "valueVisible"))
+                } else { vhide = sinfo.val_hide || !epro3_has_field(sv, "valueVisible") }
+                if !g_net.is_empty() { vhide = false }
             }
             sym_items.push(epro_prop_tree("Value", g_net, vx, vy, vdeg, vshow, vf, vhide))
             sym_items.push(epro_prop_tree("Footprint", fp_val, comp_x, comp_y, 0, false, EproFont {}, true))
@@ -853,14 +972,14 @@ fn epro3_parse_sheet(
             sym_items.push(epro_prop_tree("Description", sinfo.desc_default.clone(), comp_x, comp_y, 0, false, EproFont {}, true))
         } else {
             // Regular component
-            let (ref_val, rx, ry, rdeg, rf, rhide, rshow) = ("U?", comp_x, comp_y, 0i64, EproFont {}, true, false)
+            let (ref_val, rx, ry, rdeg, rf, rhide, rshow) = ("${sinfo.ref_default}?", comp_x, comp_y, 0i64, EproFont {}, true, false)
             if attrs.lookup("Designator") is .Some(dp) {
                 let (da, dv) = (dp.0.clone(), dp.1.clone())
                 ref_val = epro_resolve_vars(da.value, comp_attrs)
                 rhide = !(da.key_vis || da.val_vis) || ref_val.is_empty()
                 rshow = da.key_vis
                 if da.has_pos { rx = epro_scale(da.x); ry = epro_scale(da.y) }
-                let fo = epro_field_orient(rot, comp_mirror, da.rot, epro3_font_style(dv, ref_val))
+                let fo = epro_field_orient(rot, comp_mirror, da.rot, epro3_font_style(dv, ref_val, mut heard))
                 rdeg = fo.0; rf = fo.1
             }
             sym_items.push(epro_prop_tree("Reference", ref_val, rx, ry, rdeg, rshow, rf, rhide))
@@ -888,10 +1007,11 @@ fn epro3_parse_sheet(
                     vhide = !(sa.key_vis || sa.val_vis)
                     vshow = sa.key_vis
                     if sa.has_pos { vx = epro_scale(sa.x); vy = epro_scale(sa.y) }
-                    let fo = epro_field_orient(rot, comp_mirror, sa.rot, epro3_font_style(sv, v_out))
+                    let fo = epro_field_orient(rot, comp_mirror, sa.rot, epro3_font_style(sv, v_out, mut heard))
                     vdeg = fo.0; vf = fo.1
                 } else {
-                    vhide = false
+                    // As its library has it, where a value of the device's own is hidden.
+                    vhide = sinfo.val_hide || !(comp_attrs.lookup("Value") ?? "").is_empty()
                 }
             }
             sym_items.push(epro_prop_tree("Value", v_out, vx, vy, vdeg, vshow, vf, vhide))
@@ -902,7 +1022,7 @@ fn epro3_parse_sheet(
                 if fa.key_vis || fa.val_vis {
                     fhide = false; fshow = fa.key_vis
                     if fa.has_pos { fx = epro_scale(fa.x); fy = epro_scale(fa.y) }
-                    let fo = epro_field_orient(rot, comp_mirror, fa.rot, epro3_font_style(fv, fp_val))
+                    let fo = epro_field_orient(rot, comp_mirror, fa.rot, epro3_font_style(fv, fp_val, mut heard))
                     fdeg = fo.0; ff = fo.1
                 }
             }
@@ -916,14 +1036,24 @@ fn epro3_parse_sheet(
             if comp_attrs.lookup("Description") is .Some(dv) { if !dv.is_empty() { desc_val = tidy(epro_resolve_vars(dv, comp_attrs)) } }
             sym_items.push(epro_prop_tree("Description", desc_val, comp_x, comp_y, 0, false, EproFont {}, true))
 
-            // Device BOM fields (hidden)
+            // Device BOM fields (hidden): KiCad adds them via SCH_FIELD(schSym, USER, key) at sheet (0,0),
+            // which transforms around (comp_x, comp_y) under (rot, comp_mirror).
+            let (bdx, bdy) = (-comp_x, -comp_y)
+            let (brx, bry) = match rot {
+                90 => (bdy, -bdx),
+                180 => (-bdx, -bdy),
+                270 => (-bdy, bdx),
+                _ => (bdx, bdy),
+            }
+            if comp_mirror { brx = -brx }
+            let (bx_bom, by_bom) = (comp_x + brx, comp_y + bry)
             let emitted: Set<str> = Set.new()
             for k in EPRO3_DEVICE_FIELDS {
                 if k == "Value" || k == "Datasheet" { continue }
                 let raw = comp_attrs.lookup(k) ?? ""
                 if raw.is_empty() { continue }
                 emitted.insert(k.clone())
-                sym_items.push(epro_prop_tree(k, tidy(epro_resolve_vars(raw, comp_attrs)), comp_x, comp_y, 0, false, EproFont {}, true))
+                sym_items.push(epro_prop_tree(k, tidy(epro_resolve_vars(raw, comp_attrs)), bx_bom, by_bom, 0, false, EproFont {}, true))
             }
 
             // Other visible component attributes
@@ -935,18 +1065,18 @@ fn epro3_parse_sheet(
                 if emitted.contains(k) { continue }
                 let val = epro_resolve_vars(oa.value, comp_attrs)
                 let (ox, oy) = if oa.has_pos { (epro_scale(oa.x), epro_scale(oa.y)) } else { (comp_x, comp_y) }
-                let fo = epro_field_orient(rot, comp_mirror, oa.rot, epro3_font_style(ov, val))
+                let fo = epro_field_orient(rot, comp_mirror, oa.rot, epro3_font_style(ov, val, mut heard))
                 sym_items.push(epro_prop_tree(k, val, ox, oy, fo.0, oa.key_vis, fo.1, false))
             }
         }
         items.push(.List(move sym_items))
     }
 
-    epro_fixup_junctions(epro_adjust_page(items, looks, 200), looks)
+    epro_finished(items, looks, 200, heard.open, last, below)
 }
 
 /// Read an EasyEDA (JLCEDA) Pro v3 (.epro2 / .zip) schematic archive.
-pub fn read_sch_easyeda_pro_v3(name: str, data: [u8]) -> SchDesign fails { Broken } {
+pub fn read_sch_easyeda_pro_v3(name: str, data: [u8], mut heard: EsHeard) -> SchDesign fails { Broken } {
     let papers: Vec<Paper> = []
     for m in zip_members(data)? {
         if !lower(m.name).ends_with(".epru") { continue }
@@ -973,7 +1103,7 @@ pub fn read_sch_easyeda_pro_v3(name: str, data: [u8]) -> SchDesign fails { Broke
     }
     sch_ids.sort(); page_ids.sort(); sym_ids.sort(); fp_ids.sort(); dev_ids.sort()
 
-    let design = SchDesign { looks: Map.new() }
+    let design = SchDesign { looks: Map.new(), numbered_once: true }
     if sch_ids.is_empty() { return design }
     let sch_id = sch_ids[0].clone()
     let lib_name = pro_library(name)
@@ -1006,6 +1136,18 @@ pub fn read_sch_easyeda_pro_v3(name: str, data: [u8]) -> SchDesign fails { Broke
         dev_meta_map.insert(did.clone(), (title, desc, kw))
     }
 
+    // Collect BLOB map
+    let blobs: Map<str, str> = Map.new()
+    for i in 0..papers.len() {
+        if papers[i].kind != "BLOB" { continue }
+        for r in papers[i].rows {
+            if r.kind == "BLOB" {
+                let url = word3(r.body, "content")
+                if !r.id.is_empty() && !url.is_empty() { blobs.insert(r.id.clone(), url) }
+            }
+        }
+    }
+
     // Parse geometry-only symbols
     let sym_map: Map<str, EproSymInfo> = Map.new()
     for sid in sym_ids {
@@ -1014,7 +1156,7 @@ pub fn read_sch_easyeda_pro_v3(name: str, data: [u8]) -> SchDesign fails { Broke
         let title = word3(meta, "title", sid)
         let desc = word3(meta, "description")
         let kw = epro3_keywords(meta)
-        let info = epro3_parse_symbol(papers[idx], title, lib_name.clone(), "", desc, kw, Map.new())
+        let info = epro3_parse_symbol(papers[idx], title, lib_name.clone(), "", desc, kw, Map.new(), blobs, mut heard)?
         sym_map.insert(sid.clone(), move info)
     }
 
@@ -1029,9 +1171,9 @@ pub fn read_sch_easyeda_pro_v3(name: str, data: [u8]) -> SchDesign fails { Broke
         let item_name = dev_lib_names.lookup(did) ?? title
         let fp_text = epro3_resolve_fp(attrs.lookup("Footprint") ?? "", fp_titles, lib_name)
         let desc_eff = if !desc.is_empty() { epro_resolve_vars(desc, attrs) } else { epro_resolve_vars(attrs.lookup("Description") ?? "", attrs) }
-        let info = epro3_parse_symbol(papers[sidx], item_name.clone(), lib_name.clone(), fp_text, desc_eff, kw, attrs)
+        let info = epro3_parse_symbol(papers[sidx], item_name.clone(), lib_name.clone(), fp_text, desc_eff, kw, attrs, blobs, mut heard)?
         let geom_meta = papers[sidx].meta()
-        let geom = epro3_parse_symbol(papers[sidx], item_name.clone(), lib_name.clone(), "", word3(geom_meta, "description"), epro3_keywords(geom_meta), Map.new())
+        let geom = epro3_parse_symbol(papers[sidx], item_name.clone(), lib_name.clone(), "", word3(geom_meta, "description"), epro3_keywords(geom_meta), Map.new(), blobs, mut heard)?
         let key = "$lib_name:${epro_lib_id_escape(item_name)}"
         design.looks.insert(key, geom.tree.clone())
         design.parts.push(SchPart { library: lib_name.clone(), name: epro_lib_id_escape(item_name), tree: info.tree.clone() })
@@ -1043,7 +1185,7 @@ pub fn read_sch_easyeda_pro_v3(name: str, data: [u8]) -> SchDesign fails { Broke
         let item_name = epro3_unique_name(mut used_names, sinfo.title, sid)
         let idx = places.lookup("SYMBOL $sid") ?? continue
         let meta = papers[idx].meta()
-        let info = epro3_parse_symbol(papers[idx], item_name.clone(), lib_name.clone(), "", word3(meta, "description"), epro3_keywords(meta), Map.new())
+        let info = epro3_parse_symbol(papers[idx], item_name.clone(), lib_name.clone(), "", word3(meta, "description"), epro3_keywords(meta), Map.new(), blobs, mut heard)?
         let key = "$lib_name:${epro_lib_id_escape(item_name)}"
         design.looks.insert(key, info.tree.clone())
         design.parts.push(SchPart { library: lib_name.clone(), name: epro_lib_id_escape(item_name), tree: info.tree.clone() })
@@ -1078,6 +1220,8 @@ pub fn read_sch_easyeda_pro_v3(name: str, data: [u8]) -> SchDesign fails { Broke
     let root_items: Vec<kicad_sexpr.Tree> = [kicad_sexpr.strings("paper", ["A4"])]
     let sub_sheets: Vec<SchSheet> = []
     let root_assigned = false
+    let root_order: Vec<u64> = []
+    let root_page = ""
     let sub_idx: i64 = 0
 
     for si in 0..sch_pages.len() {
@@ -1085,31 +1229,25 @@ pub fn read_sch_easyeda_pro_v3(name: str, data: [u8]) -> SchDesign fails { Broke
         let page_uuid = sch_pages[si].2.clone()
         let page_name = sch_pages[si].3.clone()
         let pidx = places.lookup("SCH_PAGE $page_uuid") ?? continue
-        let items = epro3_parse_sheet(papers[pidx], sym_map, dev_attrs_map, dev_lib_names, fp_titles, mut design.looks, lib_name.clone())
+        // The first page is the root sheet, which gets a box for each of the others before KiCad looks at its junctions.
+        let below: Vec<kicad_sexpr.Tree> = []
+        if !root_assigned { for k in si + 1..sch_pages.len() { if places.lookup("SCH_PAGE ${sch_pages[k].2}").is_some() { below.push(epro3_page_box(k.to_i64() + 1, sch_pages[k].3, below.len().to_i64())) } } }
+        let page = epro3_parse_sheet(papers[pidx], sym_map, dev_attrs_map, dev_lib_names, fp_titles, mut design.looks, lib_name.clone(), blobs, mut heard, si + 1 == sch_pages.len(), below)?
         if !root_assigned {
-            root_items = move items
+            root_items = page.items.clone()
+            root_order = page.library_order.clone()
+            root_page = "$sheet_id"
             root_assigned = true
         } else {
-            let fname = "${sheet_id}_${epro_escape_filename(page_name)}.kicad_sch"
-            let sx: i64 = 200 * EPRO_MIL_NM
-            let sy: i64 = 200 * EPRO_MIL_NM + (150 * EPRO_MIL_NM + 200 * EPRO_MIL_NM) * sub_idx
-            root_items.push(.List([
-                kicad_sexpr.atom("sheet"),
-                epro_at_2(sx, sy),
-                kicad_sexpr.atoms("size", [epro_mm(500 * EPRO_MIL_NM), epro_mm(150 * EPRO_MIL_NM)]),
-                kicad_sexpr.atoms("fields_autoplaced", ["yes"]),
-                .List([kicad_sexpr.atom("stroke"), kicad_sexpr.atoms("width", ["0"]), kicad_sexpr.atoms("type", ["solid"])]),
-                .List([kicad_sexpr.atom("fill"), kicad_sexpr.atoms("color", ["0", "0", "0", "0"])]),
-                kicad_sexpr.strings("page", ["$sheet_id"]),
-                epro_prop_tree("Sheetname", page_name, sx, sy - 711600, 0, false, EproFont { halign: -1, valign: 1 }, false),
-                epro_prop_tree("Sheetfile", fname.clone(), sx, sy + 150 * EPRO_MIL_NM + 584600, 0, false, EproFont { halign: -1, valign: -1 }, false),
-            ]))
-            sub_sheets.push(SchSheet { file: fname, items })
+            let fname = epro3_page_file(sheet_id, page_name)
+            root_items.push(epro3_page_box(sheet_id, page_name, sub_idx))
+            page.file = fname
+            sub_sheets.push(move page)
             sub_idx += 1
         }
     }
 
-    design.sheets.push(SchSheet { file: "", top: true, items: move root_items })
+    design.sheets.push(SchSheet { file: "", top: true, page: root_page, items: move root_items, library_order: move root_order })
     for sub in move sub_sheets { design.sheets.push(move sub) }
     design
 }

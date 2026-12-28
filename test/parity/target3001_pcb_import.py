@@ -2,10 +2,10 @@
 """pcb import of TARGET 3001! (.t3001) boards against KiCad:
    python3 test/parity/target3001_pcb_import.py BLOOD_CLI KICAD_CLI
 """
-import os, shutil, struct, subprocess, sys
+import os, shutil, struct, subprocess, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-T = f"{os.environ.get('BP_TMP', '/data/bp-tmp')}/t3001-pcb-{os.getpid()}/"
+T = f"{os.environ.get('BP_TMP', tempfile.gettempdir())}/t3001-pcb-{os.getpid()}/"
 os.makedirs(T, exist_ok=True)
 
 def lstr(s: str) -> bytes:
@@ -206,6 +206,73 @@ keepout_and_text = outline + [
     make_text(10*MM, 22*MM, "REV A", int(1.5*MM), int(1.2*MM), 21),
 ]
 emit("pours_text.t3001", build_t3001(signals=[pour_sig], components=[], board_items=keepout_and_text))
+
+# Case 5: Quadratic Bezier splines (board silkscreen, copper with net, Edge.Cuts, front & back footprints)
+spline_outline = [
+    make_line(0, 0, 40*MM, 0, int(0.15*MM), 23),
+    make_line(40*MM, 0, 40*MM, 30*MM, int(0.15*MM), 23),
+    make_spline(40*MM, 30*MM, 0, 30*MM, 20*MM, 36*MM, int(0.15*MM), 23),
+    make_line(0, 30*MM, 0, 0, int(0.15*MM), 23),
+]
+sp_fp_front = make_component(1, "U", 1, "FRONT", [
+    make_package(12*MM, 12*MM, "SP_FRONT", layer=21, bottom=0, direction=90.0, comp=1),
+    make_pad(12*MM, 12*MM, int(1.0*MM), int(1.0*MM), 0, 0, 16, number=1, sig=1, comp=1),
+    make_spline(10*MM, 10*MM, 14*MM, 10*MM, 12*MM, 15*MM, int(0.15*MM), 21, comp=1),
+])
+sp_fp_back = make_component(2, "U", 2, "BACK", [
+    make_package(28*MM, 12*MM, "SP_BACK", layer=7, bottom=1, direction=45.0, comp=2),
+    make_pad(28*MM, 12*MM, int(1.0*MM), int(1.0*MM), 0, 0, 2, number=1, sig=1, comp=2),
+    make_spline(26*MM, 10*MM, 30*MM, 10*MM, 28*MM, 14*MM, int(0.12*MM), 7, comp=2),
+])
+sp_sig = make_signal(1, "SIG_SPLINE", [
+    make_spline(5*MM, 5*MM, 20*MM, 5*MM, 12*MM, 10*MM, int(0.25*MM), 16, sig=1),
+])
+sp_board = spline_outline + [
+    make_spline(4*MM, 20*MM, 18*MM, 24*MM, 10*MM, 28*MM, int(0.2*MM), 21),
+]
+emit("splines.t3001", build_t3001(signals=[sp_sig], components=[sp_fp_front, sp_fp_back], board_items=sp_board))
+
+# Case 6: Free spline without Edge.Cuts (tests ComputeBoundingBox(false) shift fallback)
+emit("no_outline_spline.t3001", build_t3001(board_items=[
+    make_spline(4*MM, 20*MM, 18*MM, 24*MM, 10*MM, 28*MM, int(0.2*MM), 21),
+]))
+
+# Case 7: No Edge.Cuts with semicircular copper arc track (apex above endpoints) and offset pad left of anchor
+arc_apex_sig = make_signal(1, "ARC_APEX", [
+    make_arc(20*MM, 10*MM, 10*MM, 10*MM, 15*MM, 10*MM, 5*MM, int(0.4*MM), 0.0, 180.0, 16, sig=1),
+])
+off_pad_fp = make_component(1, "U", 1, "OFFPAD", [
+    make_package(15*MM, 10*MM, "OFFPAD", layer=21, bottom=0, direction=0.0, comp=1),
+    make_pad(5*MM, 10*MM, int(2.0*MM), int(1.0*MM), 0, 2, 16, number=1, sig=1, comp=1),
+])
+emit("no_outline_arc_pad.t3001", build_t3001(signals=[arc_apex_sig], components=[off_pad_fp]))
+
+# Case 8: Edge.Cuts inside a footprint (tests footprint Edge.Cuts in GetBoardEdgesBoundingBox pass)
+edge_fp = make_component(1, "M", 1, "MECH", [
+    make_package(10*MM, 10*MM, "MECH", layer=21, bottom=0, direction=0.0, comp=1),
+    make_line(2*MM, 4*MM, 22*MM, 4*MM, int(0.2*MM), 23, comp=1),
+    make_line(22*MM, 4*MM, 22*MM, 14*MM, int(0.2*MM), 23, comp=1),
+    make_line(22*MM, 14*MM, 2*MM, 14*MM, int(0.2*MM), 23, comp=1),
+    make_line(2*MM, 14*MM, 2*MM, 4*MM, int(0.2*MM), 23, comp=1),
+])
+emit("fp_edge_cuts.t3001", build_t3001(components=[edge_fp]))
+
+# Case 9: Standalone visible board text without Edge.Cuts (tests b.words in ComputeBoundingBox(false))
+emit("no_outline_text.t3001", build_t3001(board_items=[
+    make_text(10*MM, 22*MM, "REV A", int(1.5*MM), int(1.2*MM), 21),
+]))
+
+# Case 10: TrueType outline fonts (regular, bold, italic, bold+italic, rotated, mirrored, right-aligned, missing fallback)
+emit("truetype_fonts.t3001", build_t3001(board_items=outline + [
+    make_text(5*MM, 24*MM, "DejaVu Regular", int(1.8*MM), int(1.2*MM), 21, weight=10, font="DejaVu Sans"),
+    make_text(5*MM, 20*MM, "DejaVu Bold", int(1.8*MM), int(1.2*MM), 21, weight=16, font="DejaVu Sans"),
+    make_text(5*MM, 16*MM, "DejaVu Italic", int(1.8*MM), int(1.2*MM), 21, weight=10, font="DejaVu Sans", props=[("ITALIC", "yes")]),
+    make_text(5*MM, 12*MM, "DejaVu BI", int(1.8*MM), int(1.2*MM), 21, weight=18, font="DejaVu Sans", props=[("ITALIC", "yes")]),
+    make_text(25*MM, 10*MM, "Rot90", int(1.5*MM), int(1.0*MM), 21, direction=90.0, weight=10, font="DejaVu Sans"),
+    make_text(30*MM, 10*MM, "MirBack", int(1.5*MM), int(1.0*MM), 7, weight=10, mirrored=1, font="DejaVu Sans"),
+    make_text(35*MM, 20*MM, "RightTTF", int(1.5*MM), int(1.0*MM), 21, weight=10, font="DejaVu Sans", props=[("TEXT_RIGHT_X", str(42*MM)), ("TEXT_RIGHT_Y", str(20*MM))]),
+    make_text(5*MM, 6*MM, "MissingFallback", int(1.5*MM), int(1.0*MM), 21, weight=10, font="NoSuchTargetFont"),
+]))
 
 bad = subprocess.run([sys.executable, HERE + '/pads_import.py', *sys.argv[1:3], *files], env=dict(os.environ, ONLY='')).returncode
 if not bad:

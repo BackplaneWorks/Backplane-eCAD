@@ -4,13 +4,13 @@
 /// `upgrade_schematic` first brings each sheet to today's form, so only one form has to be lowered.
 namespace kicad_cli.downgrade;
 
-/// One sheet file. `rel` is its place under the folder of the root sheet.
-struct Leaf { rel: str, path: str, tree: kicad_sexpr.Tree }
+/// One sheet file. `rel` is its place under the folder of the root sheet. `early` counts what `early_sheet` took out.
+struct Leaf { rel: str, path: str, tree: kicad_sexpr.Tree, early: Map<str, u64> }
 
 /// One place a sheet file is used at: the ids that lead to it, and its page number.
-struct Spot { ids: str, page: str, leaf: u64 }
+struct Spot { ids: str, page: str, leaf: u64, file: str = "" }
 
-struct Hierarchy { lost: Vec<str>, leaves: Vec<Leaf>, spots: Vec<Spot>, project: str, folder: str }
+struct Hierarchy { omit: bool, given: Map<str, kicad_sexpr.Tree>, usual: i64, varied: Map<str, bool>, lost: Vec<str>, wrong: str = "", closed: Vec<str> = [], newer: bool = false, leaves: Vec<Leaf>, spots: Vec<Spot>, project: str, folder: str, table: bool = false, fonts: bool = false, places: Option<kicad_plot.FontPlaces> = .None }
 
 /// What the lowering of one sheet file needs to know. `roots` are the ids of the root sheets. `here` is the first place of that file.
 struct Lower { v9: bool, omit: bool, roots: Vec<str>, project: str, here: str, known: Map<str, bool> }
@@ -21,20 +21,33 @@ priv fn sheet_rules() -> Vec<Rule> {
         Rule { since: "20261123", fate: .Drop, what: "Pin-stack notation", note: "The target draws every stacked pin number in full. The notation and icon settings are removed." },
         Rule { since: "20260830", fate: .Drop, what: "Custom user properties", note: "Custom user-property metadata is removed." },
         Rule { since: "20260722", fate: .Drop, what: "Alternate variant symbols", note: "Alternate-symbol choices in retained variant definitions are removed. The base symbol is unchanged." },
+        Rule { since: "20250827", fate: .Lower, what: "Selected custom body styles", note: "The selected drawing and pins are baked into a separate base-style symbol.", left_out: "Symbols selecting a custom body style are omitted, including their pins. Connectivity may change." },
+        Rule { since: "20250827", fate: .Block, what: "Unresolved custom body styles", note: "The selected drawing cannot be preserved without its library symbol." },
         Rule { since: "20260326", fate: .Lower, what: "Locked items", note: "The lock is not kept.", left_out: "Lock metadata is removed; the supported items are kept." },
+        Rule { since: "20260818", fate: .Lower, what: "Line endings", note: "Solid line bodies and endings are approximated by filled polygons.", left_out: "Line-ending embellishments are removed. The original supported body is kept." },
+        Rule { since: "20260508", fate: .Lower, what: "Ellipse graphics", note: "Approximated by a polygon.", left_out: "Ellipse graphics are omitted instead of approximated." },
         Rule { since: "20250222", fate: .Lower, what: "Hatched shape fills", note: "Converted to a solid fill.", left_out: "The hatch fill is omitted; the supported outline is kept." },
         Rule { since: "20260629", fate: .Drop, what: "Pin-to-pad maps", note: "No equivalent in the target. The map is removed." },
         Rule { since: "20250513", fate: .Lower, what: "Groups", note: "Grouping is removed; the items are kept.", left_out: "Group metadata is removed; the supported items are kept." },
         Rule { since: "20250324", fate: .Drop, what: "Jumper pin groups", note: "Jumper pin groupings are removed." },
         Rule { since: "20250827", fate: .Drop, what: "Named body styles", note: "Custom names are removed. The target can select only the base and De Morgan styles." },
         Rule { since: "20260101", fate: .Drop, what: "Position file exclusions", note: "The target cannot exclude schematic symbols from position files." },
+        Rule { since: "20250829", fate: .Lower, what: "Rounded rectangles", note: "Approximated by a polygon.", left_out: "Rounded rectangles are omitted instead of approximated." },
         Rule { since: "20250227", fate: .Block, what: "Local power symbols", note: "The target would treat it as global power and merge nets across sheets." },
+        Rule { since: "20261113", fate: .Drop, what: "Rule area variants", note: "Variant-specific DNP and exclusion flags on rule areas are removed. The base flags apply in every variant." },
         Rule { since: "20250610", fate: .Drop, what: "Rule area flags", note: "DNP and exclusion flags on rule areas are removed." },
         Rule { since: "20260622", fate: .Block, what: "Escaped stacked pin numbers", note: "The target misreads the escaping and would rename the pins." },
         Rule { since: "20250901", fate: .Block, what: "Stacked pin numbers", note: "The target reads the brackets as one literal pin number and the netlist changes." },
         Rule { since: "20261025", fate: .Block, what: "Rotated reference images", note: "The target cannot store an image rotation." },
         Rule { since: "20261025", fate: .Drop, what: "Reference image opacity", note: "The target cannot store an image opacity. Opacity will be ignored." },
     ]
+}
+
+/// Counted like a rule, but told before all of them.
+const STYLED: str = "Styled line endings"
+priv fn styled_loss(count: u64, part: bool) -> Loss {
+    let which = if part { "Dashed, filled or differently colored endings cannot be approximated faithfully." } else { "Dashed, filled, differently colored or non-graphical endings cannot be approximated faithfully." }
+    Loss { fate: .Block, what: STYLED.clone(), note: "$which Explicitly dropping approximations keeps the supported body.", count: count }
 }
 
 /// What the older versions have no word for, wherever it stands.
@@ -59,17 +72,13 @@ priv fn sheet_tally(t: kicad_sexpr.Tree, parent: str, mut n: Map<str, u64>, v9: 
     let head = t.head()
     match head {
         "data" | "pts" => return,
-        "start_shape" | "end_shape" => fail refuse("line endings in this file"),
-        "ellipse" | "ellipse_arc" => fail refuse("ellipses in this file"),
         "custom_property" => { add(mut n, "Custom user properties"); return }
         "symbol_override" => add(mut n, "Alternate variant symbols"),
         "locked" => if t.arg(0) == "yes" { add(mut n, "Locked items") },
         "group" => add(mut n, "Groups"),
         "fill" => if t.value("type", 0).ends_with("hatch") { add(mut n, "Hatched shape fills") },
-        "rectangle" => if v9 && t.find("radius") is .Some(_) { fail refuse("rounded rectangles in this file") },
         "label" | "global_label" | "hierarchical_label" => bus_tally(t.arg(0), mut n, v9)?,
         "rule_area" => {
-            if t.find("instances") is .Some(_) { fail refuse("variants of a rule area") }
             if t.value("dnp", 0) == "yes" || t.value("exclude_from_sim", 0) == "yes" || t.value("in_bom", 0) == "no" || t.value("on_board", 0) == "no" { add(mut n, "Rule area flags") }
         }
         "image" => {
@@ -85,16 +94,12 @@ priv fn sheet_tally(t: kicad_sexpr.Tree, parent: str, mut n: Map<str, u64>, v9: 
             }
         }
         "symbol" => if parent == "lib_symbols" {
-            if t.find("pin_maps") is .Some(_) || t.find("associated_footprints") is .Some(_) { fail refuse("pin maps in this file") }
             if t.find("jumper_pin_groups") is .Some(_) || t.value("duplicate_pin_numbers_are_jumpers", 0) == "yes" { add(mut n, "Jumper pin groups") }
             if t.find("body_styles") is .Some(b) { if b.arg(0) != "demorgan" || b.parts()[1].raw().starts_with("\"") { add(mut n, "Named body styles") } }
             if t.value("in_pos_files", 0) == "no" { add(mut n, "Position file exclusions") }
             if t.value("power", 0) == "local" { add(mut n, "Local power symbols") }
         } else if parent == "kicad_sch" {
-            if t.find("pin_map_override") is .Some(_) { fail refuse("pin maps in this file") }
             if t.value("in_pos_files", 0) == "no" { add(mut n, "Position file exclusions") }
-            let style = t.value("body_style", 0)
-            if v9 && style != "1" && style != "2" { fail refuse("a chosen body style in this file") }
         },
         _ => {}
     }
@@ -122,7 +127,9 @@ priv fn Lower.plain(w: Lower, t: kicad_sexpr.Tree, parent: str, part: bool) -> k
     let bold = head == "font" && t.value("bold", 0) == "yes" && (t.find("face") is .None || t.value("face", 0) == "KiCad Font")
     let text = has(TEXTS, head)
     let hidden = w.v9 && text && t.value("hide", 0) == "yes"
-    for x in items {
+    for item in items {
+        // Without a word these say yes.
+        let x = if item.parts().len() == 1 && (item.is("show_name") || item.is("do_not_autoplace")) { yes(item.head()) } else { item.clone() }
         let .List(_) = x else {
             // The field was named as people read it.
             out.push(if head == "property" && parent == "netclass_flag" && x.raw() == "\"Netclass\"" { kicad_sexpr.quoted("Net Class") } else { x.clone() })
@@ -255,6 +262,22 @@ priv fn library_part(w: Lower, t: kicad_sexpr.Tree) -> kicad_sexpr.Tree fails { 
     made
 }
 
+/// KiCad 9 writes the size of a sheet of its own with six digits in all.
+fn short_paper(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    if t.arg(0) != "User" { return t.clone() }
+    let row: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("paper"), kicad_sexpr.quoted("User")]
+    for i in 1..3 {
+        let v = std.num.parse_f64(t.arg(i)) ?? 0.0
+        let digits: u64 = 5
+        let high = 10.0
+        while v >= high && digits > 0 { digits -= 1; high *= 10.0 }
+        let scale: f64 = 1.0
+        for _ in 0..digits { scale *= 10.0 }
+        row.push(kicad_sexpr.atom(kicad_sexpr.unfixed((v * scale + 0.5).to_i64(), digits)))
+    }
+    .List(move row)
+}
+
 /// The whole sheet file. `aliases` are written into every sheet for KiCad 9, in the order of `names`.
 priv fn Lower.sheet_file(w: Lower, t: kicad_sexpr.Tree, target: Target, aliases: Map<str, Vec<str>>, names: [str], root: bool) -> str fails { kicad_cli.upgrade.NoUpgrade } {
     let out: Vec<kicad_sexpr.Tree> = []
@@ -262,10 +285,14 @@ priv fn Lower.sheet_file(w: Lower, t: kicad_sexpr.Tree, target: Target, aliases:
         match x.head() {
             "version" => out.push(node("version", target.sheet)),
             "generator_version" => out.push(kicad_sexpr.strings("generator_version", [target.id.clone()])),
-            "embedded_files" => {}
+            "embedded_files" | "embedded_fonts" => {}
+            "paper" => out.push(if w.v9 { short_paper(x) } else { w.plain(x, "kicad_sch", false) }),
             "group" => if !w.v9 { out.push(w.plain(x, "kicad_sch", false)) },
             "lib_symbols" => {
-                out.push(w.plain(x, "kicad_sch", true))
+                let all: Vec<kicad_sexpr.Tree> = []
+                let made = w.plain(x, "kicad_sch", true)
+                for y in made.parts() { all.push(if y.find("embedded_files") is .Some(f) { y.with("embedded_files", w.old_files(f, old_sums(y)?)) } else { y.clone() }) }
+                out.push(.List(move all))
                 if !w.v9 { continue }
                 for name in names { out.push(.List([kicad_sexpr.atom("bus_alias"), kicad_sexpr.quoted(name), kicad_sexpr.strings("members", aliases.lookup(name) ?? [])])) }
             }
@@ -286,16 +313,20 @@ priv fn Lower.sheet_file(w: Lower, t: kicad_sexpr.Tree, target: Target, aliases:
             _ => out.push(w.plain(x, "kicad_sch", false)),
         }
     }
-    if root { out.push(node("embedded_fonts", "no")) }
-    if t.find("embedded_files") is .Some(x) { out.push(w.old_files(x, old_sums(t)?)) }
+    if root { out.push(node("embedded_fonts", t.value("embedded_fonts", 0))) }
+    if root && t.find("embedded_files") is .Some(x) { out.push(w.old_files(x, old_sums(t)?)) }
     let done: kicad_sexpr.Tree = .List(move out)
     done.pretty()
 }
 
-/// Reads the sheet file `path` and all below it.
-priv fn Hierarchy.load(mut h: Hierarchy, path: str, up: str, page: str, aliases: Map<str, Vec<str>>, v9: bool) needs { std.sys.Fs } fails { kicad_cli.upgrade.NoUpgrade } {
+/// Reads the sheet file `path` and all below it. `above` are the files that lead to it, `file` how the last of them names it.
+priv fn Hierarchy.load(mut h: Hierarchy, path: str, up: str, page: str, aliases: Map<str, Vec<str>>, v9: bool, above: Vec<str> = [], file: str = "") needs { std.sys.Fs } fails { kicad_cli.upgrade.NoUpgrade } {
     let ids = up.clone()
-    if ids.len() > 37 * 40 { fail refuse("a sheet inside itself") }
+    for a in above {
+        if a != path { continue }
+        for said in ["Could not load sheet '$path' because it already appears as a direct ancestor in the schematic hierarchy.", "Unable to open  for reading."] { if !h.lost.contains(said) { h.lost.push(said.clone()) } }
+        return
+    }
     let at = h.leaves.len()
     for i in 0..h.leaves.len() { if h.leaves[i].path == path { at = i } }
     if at == h.leaves.len() {
@@ -304,19 +335,28 @@ priv fn Hierarchy.load(mut h: Hierarchy, path: str, up: str, page: str, aliases:
             if !h.lost.contains(said) { h.lost.push(said) }
             return
         }
-        let src = std.sys.Fs.read_text(path) catch { _ => fail refuse("a sheet file that cannot be read") }
-        if new_words(src, v9) { fail refuse("text the older version reads differently") }
-        if src.contains("(net_chain") {
-            let whole = kicad_sexpr.tree(src) catch { _ => fail refuse("a file that cannot be read") }
-            src = whole.without(["net_chain"]).pretty()
+        let opened = open_drawing(path, path)?
+        if opened.closed { h.closed.push(path.clone()); return }
+        if !opened.wrong.is_empty() {
+            if above.is_empty() { h.wrong = opened.wrong.clone() } else if !h.lost.contains(opened.wrong) { h.lost.push(opened.wrong.clone()) }
+            return
         }
-        let new = kicad_cli.upgrade.upgrade_schematic(src, h.project, aliases, false)?
+        let src = opened.text.clone()
+        if newer_text(src, v9) { h.newer = true }
+        let whole = h.given.lookup(path) ?? own_sheet(kicad_sexpr.tree(src) catch { _ => fail refuse("a file that cannot be read") })
+        for x in whole.parts() { if x.is("rule_area") { note_variants(x, mut h.varied) } }
+        // The sheet read last decides for the whole design.
+        if whole.find("embedded_fonts") is .Some(x) { h.fonts = x.arg(0) == "yes" }
+        let early: Map<str, u64> = Map.new()
+        src = early_sheet(whole.without(["net_chain", "embedded_fonts"]), v9, h.omit, h.usual, mut early)?.pretty()
+        let new = kicad_cli.upgrade.upgrade_schematic(src, h.project, aliases, false, "", h.table)?
+        if kicad_cli.upgrade.wants_fonts(new) { new = kicad_cli.upgrade.symbol_fonts(new, h.places)? }
         let now = kicad_sexpr.tree(new) catch { _ => fail refuse("a file that cannot be read") }
-        h.leaves.push(Leaf { rel: if path.starts_with(h.folder) { path[h.folder.len()..path.len()].clone() } else { "" }, path: path.clone(), tree: move now })
+        h.leaves.push(Leaf { rel: if path.starts_with(h.folder) { path[h.folder.len()..path.len()].clone() } else { "" }, path: path.clone(), tree: move now, early: move early })
     }
     // A root sheet has the id of its file unless the project gives it another.
     if ids.is_empty() { ids = "/${h.leaves[at].tree.value("uuid", 0)}" }
-    h.spots.push(Spot { ids: ids.clone(), page: page.clone(), leaf: at })
+    h.spots.push(Spot { ids: ids.clone(), page: page.clone(), leaf: at, file: file.clone() })
     let below: Vec<(str, str, str)> = []
     for x in h.leaves[at].tree.items() {
         if !is(x, "sheet") { continue }
@@ -327,12 +367,24 @@ priv fn Hierarchy.load(mut h: Hierarchy, path: str, up: str, page: str, aliases:
         }
         let number = ""
         if x.find("instances") is .Some(all) { for p in all.parts() { if is(p, "project") { for q in p.parts() { if is(q, "path") && q.arg(0) == ids { number = q.value("page", 0) } } } } }
-        if file.is_empty() || file.contains("$${") { fail refuse("a sheet without a file") }
+        if file.contains("$${") { fail refuse("a sheet file with a variable") }
         below.push((file, "$ids/${x.value("uuid", 0)}", number))
     }
     let folder = kicad_cli.paths.parent(path)
-    for b in below { h.load(kicad_cli.paths.normalize(kicad_cli.paths.join(folder, b.0)), b.1, b.2, aliases, v9)? }
+    let chain = above.clone()
+    chain.push(path.clone())
+    for b in below {
+        if b.0.is_empty() {
+            let said = "Expecting ''('' in '$folder/', line 1, offset 1."
+            if !h.lost.contains(said) { h.lost.push(said) }
+            continue
+        }
+        h.load(kicad_cli.paths.normalize(kicad_cli.paths.join(folder, b.0)), b.1, b.2, aliases, v9, chain, b.0)?
+    }
 }
+
+/// The answer when a root sheet did not open, or any sheet is closed.
+priv fn Hierarchy.unread(h: Hierarchy) -> Sheets { Sheets { code: BAD_INPUT, said: ["Error loading schematic: ${h.wrong}"], closed: h.closed.clone() } }
 
 /// A root sheet says its page number itself.
 priv fn Hierarchy.own_page(mut h: Hierarchy, spot: u64) {
@@ -406,20 +458,17 @@ priv fn words_of(v: std.json.Value) -> str { if v is .Str { value } { value.clon
 /// The parts of the project file a schematic uses.
 struct Project { json: std.json.Value, defined: bool, aliases: Map<str, Vec<str>>, tops: Vec<(str, str, str)>, variants: Map<str, bool> }
 
-priv fn read_project(path: str, stem: str) -> Project needs { std.sys.Fs } fails { kicad_cli.upgrade.NoUpgrade } {
+/// With `torn`, one that is damaged counts as empty.
+priv fn read_project(path: str, stem: str, torn: bool) -> Project needs { std.sys.Fs } fails { kicad_cli.upgrade.NoUpgrade } {
     let none: std.json.Value = std.json.Value.parse("{}") catch { _ => .Null }
     let p = Project { json: none, defined: false, aliases: Map.new(), tops: [], variants: Map.new() }
     if !(std.sys.Fs.exists(path) ?? false) { return p }
-    let text = std.sys.Fs.read_text(path) catch { _ => fail refuse("a project file that cannot be read") }
-    p.json = std.json.Value.parse(text) catch { _ => fail refuse("a project file that cannot be read") }
-    if p.json is .Object { .. } {} else { fail refuse("a project file that cannot be read") }
+    let json = std.json.Value.parse(read_loose(path) ?? "") catch { _ => .Null }
+    if json is .Object { .. } { p.json = json } else if torn { return p } else { fail refuse("a project file that cannot be read") }
     let nil = "00000000-0000-0000-0000-000000000000"
     if member(p.json, "schematic") is .Some(s) {
-        if member(s, "bus_aliases") is .Some(all) { if all is .Object { keys, values } { p.defined = true; for i in 0..keys.len() {
-            let rows: Vec<str> = []
-            if values[i] is .List { items } { for j in 0..items.len() { rows.push(words_of(items[j])) } }
-            p.aliases.insert(keys[i].clone(), rows)
-        } } }
+        p.defined = eeschema.schematic.has_bus_table(p.json)
+        for a in eeschema.schematic.project_bus_aliases(p.json) { p.aliases.insert(a.name.clone(), a.members.clone()) }
         if member(s, "variants") is .Some(all) { if all is .List { items } { for j in 0..items.len() { let x = items[j].clone(); if member(x, "name") is .Some(v) { p.variants.insert(words_of(v), true) } } } }
         if member(s, "top_level_sheets") is .Some(all) { if all is .List { items } { for j in 0..items.len() {
             let x = items[j].clone()
@@ -430,6 +479,13 @@ priv fn read_project(path: str, stem: str) -> Project needs { std.sys.Fs } fails
     let known = member(member(p.json, "meta") ?? .Null, "version") is .Some(_)
     if p.tops.is_empty() && known { p.tops.push((nil, stem.clone(), "$stem.kicad_sch")) }
     p
+}
+
+/// The width the project gives lines without one of their own.
+priv fn usual_line(json: std.json.Value) -> i64 {
+    let v = member(member(member(json, "schematic") ?? .Null, "drawing") ?? .Null, "default_line_thickness") ?? .Null
+    if v is .Number { value } { return (kicad_sexpr.fixed(value.text, 4) ?? 60000) * 254 / 10000 }
+    PLAIN_LINE
 }
 
 /// The project file for the copy: KiCad 10 keeps the bus aliases and the root sheets there.
@@ -507,8 +563,9 @@ priv fn alias_order(path: str, original: Vec<str>, aliases: Map<str, Vec<str>>) 
 }
 
 /// The files of a schematic for an older version, by their names in its folder, or a code and why there are none.
-/// `counted` once `losses` are complete. `aliases` are those KiCad reads, `project` what it would write.
-priv struct Sheets { code: u8 = 0, said: Vec<str> = [], files: Vec<(str, str)> = [], counted: bool = false, project: str = "", roots: Vec<str> = [], sheets: Vec<(str, str)> = [], realiased: bool = false }
+/// `counted` once `losses` are complete. `roots` and `sheets` are files, each with the name it is given; a sheet has the
+/// one it stands in between. `closed` are files that may not be read. `aliases` are those KiCad reads, `project` what it would write.
+priv struct Sheets { code: u8 = 0, said: Vec<str> = [], files: Vec<(str, str)> = [], counted: bool = false, project: str = "", roots: Vec<(str, str)> = [], sheets: Vec<(str, str, str)> = [], closed: Vec<str> = [], realiased: bool = false, joined: bool = false }
 
 /// The schematic `input` and all sheets below it.
 priv fn lower_sheets(a: Ask, input: str, target: Target, mut losses: Vec<Loss>) -> Sheets needs { std.sys.Fs } fails { kicad_cli.upgrade.NoUpgrade } {
@@ -519,7 +576,7 @@ priv fn lower_sheets(a: Ask, input: str, target: Target, mut losses: Vec<Loss>) 
     let folder = "${kicad_cli.paths.parent(path)}/"
     let leaf = kicad_cli.paths.leaf(path)
     let stem = leaf[0..leaf.len() - 10].clone()
-    let project = read_project("$folder$stem.kicad_pro", stem)?
+    let project = read_project("$folder$stem.kicad_pro", stem, a.torn)?
     // The file asked for comes first, then the other root sheets in the order of the project.
     let own = ""
     let listed = project.tops.is_empty()
@@ -531,7 +588,9 @@ priv fn lower_sheets(a: Ask, input: str, target: Target, mut losses: Vec<Loss>) 
             out.code = BAD_INPUT
             return out
         }
-        out.roots.push(file.clone())
+        out.roots.push((file.clone(), t.2.clone()))
+        // KiCad opens it in the folder of the project, whatever folder the name has.
+        file = "$folder${kicad_cli.paths.leaf(kicad_cli.paths.portable(t.2))}"
         let id = if t.0.starts_with("00000000-0000-0000-0000-") { "" } else { "/${t.0}" }
         if file == path { own = id; listed = true } else { others.push((file, id)) }
     }
@@ -541,6 +600,7 @@ priv fn lower_sheets(a: Ask, input: str, target: Target, mut losses: Vec<Loss>) 
     let aliases = project.aliases.clone()
     let names = aliases.keys()
     names.sort()
+    let joins: Vec<(str, std.json.Value)> = []
     let queue: Vec<str> = []
     for i in 0..others.len() { queue.push(others[others.len() - 1 - i].0.clone()) }
     queue.push(path.clone())
@@ -550,8 +610,12 @@ priv fn lower_sheets(a: Ask, input: str, target: Target, mut losses: Vec<Loss>) 
         if seen.contains(file) { continue }
         seen.insert(file.clone(), true)
         if !(std.sys.Fs.exists(file) ?? false) { continue }
-        check_companion(file)?
-        let src = std.sys.Fs.read_text(file) catch { _ => fail refuse("a sheet file that cannot be read") }
+        let beside = if a.alone { Companion {} } else { read_beside(file) }
+        if !beside.said.is_empty() { out.said.push("Error loading schematic: ${beside.said}"); out.code = BAD_INPUT; return out }
+        // One that is damaged is told of when it is opened.
+        let src = std.sys.Fs.read_text(file) catch { _ => continue }
+        if kicad_cli.kicad_text.closed_at(src) is .None { continue }
+        if !(beside.items is .Null) { joins.push((file.clone(), beside.items.clone())) }
         if !project.defined { sheet_aliases(src, mut aliases, mut names)? }
         let below: Vec<str> = []
         for word in ["(property \"Sheetfile\" \"", "(property \"Sheet file\" \""] {
@@ -566,16 +630,36 @@ priv fn lower_sheets(a: Ask, input: str, target: Target, mut losses: Vec<Loss>) 
     if v9 && !a.dry && !project.defined && names.len() > 1 && seen.len() > 1 {
         names = alias_order(path, names, aliases)?
     }
-    let h = Hierarchy { lost: [], leaves: [], spots: [], project: stem.clone(), folder: folder }
+    let conflict = ""
+    let baked = RawSheets { varied: Map.new() }
+    if !a.variant.is_empty() && v9 {
+        baked.read(path, own, 0, "")
+        for o in others { baked.read(o.0, o.1, 0, "") }
+        conflict = baked.bake(a.variant, path, a.home)?
+    }
+    let given: Map<str, kicad_sexpr.Tree> = Map.new()
+    for f in baked.files { given.insert(f.0.clone(), own_sheet(f.1)) }
+    for f in joins {
+        let t = given.lookup(f.0) ?? own_sheet(kicad_sexpr.tree(std.sys.Fs.read_text(f.0) ?? "") catch { _ => fail refuse("a file that cannot be read") })
+        let j = Join { items: f.1.clone(), board: false }
+        let new = j.sheet(t)
+        if !j.said.is_empty() { out.said.push("Error loading schematic: ${j.said}"); out.code = BAD_INPUT; return out }
+        if new is .Some(x) { out.joined = true; given.insert(f.0.clone(), x.clone()) }
+    }
+    let h = Hierarchy { omit: a.omit, given: move given, usual: usual_line(project.json), varied: baked.varied.clone(), lost: [], leaves: [], spots: [], project: stem.clone(), folder: folder }
+    h.table = project.defined
+    h.places = a.at.places.clone()
     h.load(path, "", "1", aliases, v9)?
-    if !own.is_empty() && own != h.spots[0].ids { fail refuse("a root sheet with an id of its own") }
+    if h.spots.is_empty() || !h.closed.is_empty() { return h.unread() }
     let roots: Vec<str> = [h.spots[0].ids.clone()]
     h.own_page(0)
     // Once a sheet is missing the other root sheets are not read any more.
     for o in others {
         if !h.lost.is_empty() { break }
         let at = h.spots.len()
+        if !(std.sys.Fs.exists(o.0) ?? false) { h.wrong = "Unable to open ${o.0} for reading."; return h.unread() }
         h.load(o.0, o.1, "", aliases, v9)?
+        if h.spots.len() == at || !h.closed.is_empty() { return h.unread() }
         h.own_page(at)
         roots.push(h.spots[at].ids.clone())
     }
@@ -588,18 +672,34 @@ priv fn lower_sheets(a: Ask, input: str, target: Target, mut losses: Vec<Loss>) 
     if !a.variant.is_empty() && !v9 { out.said.push(NO_FLAT.clone()); out.code = BAD_ARGS; return out }
     let variants = project.variants.clone()
     for l in h.leaves { note_variants(l.tree, mut variants) }
+    for name in h.varied.keys() { variants.insert(name.clone(), true) }
     if !a.variant.is_empty() {
         if !variants.contains(a.variant) { out.said.push("The schematic has no variant named '${a.variant}'."); out.code = BAD_ARGS; return out }
-        let conflict = bake_sheets(mut h, a.variant)?
         if !conflict.is_empty() { out.said.push(conflict); out.code = REFUSED; return out }
     }
-    let brackets = member(project.json, "text_variables") is .Some(all) && sorted_json(all, 0).contains("[")
-    for l in h.leaves { brackets = brackets || bracket_values(l.tree) }
+    let design: Option<eeschema.erc.OlderTexts> = .None
+    if h.newer || newer_text(sorted_json(project.json, 0), v9) {
+        design = older_design(path, given_texts(h.given), v9, a.at)
+    }
+    let plans: Vec<TextPlan> = []
     for l in h.leaves {
-        let n: Map<str, u64> = Map.new()
+        let plan = TextPlan { said: Map.new() }
+        if design.is_some() {
+            let raw = h.given.lookup(l.path) ?? kicad_sexpr.tree(std.sys.Fs.read_text(l.path) ?? "") catch { _ => fail refuse("a file that cannot be read") }
+            plan = plan_texts(raw, l.path, "", design, v9, a.at)?
+        }
+        plan.tell(mut losses)
+        plans.push(move plan)
+        let n = l.early.clone()
         sheet_tally(l.tree, "", mut n, v9)?
-        if brackets && n.contains(BY_NAME) { fail refuse("a label with a variable that may name a bus") }
+        if n.contains(BY_NAME) {
+            if design.is_none() { design = older_design(path, given_texts(h.given), v9, a.at) }
+            let .Some(d) = design else { fail refuse("a design whose texts cannot be read") }
+            let odd = bus_names(l.tree, l.path, d, v9)?
+            for _ in 0..odd { add(mut n, OTHER) }
+        }
         for b in bus_rules() { count_loss(mut losses, b.clone(), n.lookup(b.what) ?? 0) }
+        if n.lookup(STYLED) is .Some(count) { merge_losses(mut losses, [styled_loss(count, false)]) }
         for r in sheet_rules() {
             if target.sheet >= r.since { continue }
             let count = n.lookup(r.what) ?? continue
@@ -615,6 +715,9 @@ priv fn lower_sheets(a: Ask, input: str, target: Target, mut losses: Vec<Loss>) 
     if v9 && variants.len() > 0 { losses.push(Loss { fate: .Drop, what: "Schematic variants", note: "The variant registry is removed.", count: variants.len() }) }
     if v9 && !others.is_empty() { losses.push(Loss { fate: .Block, what: "Multiple top-level sheets", note: "The target can only open a single root sheet.", count: 1 }) }
     if !v9 && alternates > 0 { losses.push(Loss { fate: .Block, what: "Unrepresentable alternate variant symbols", note: "The target keeps variants but cannot store a variant's alternate symbol, so the variant would resolve to the base symbol.", count: alternates }) }
+    let areas: u64 = 0
+    for l in losses { if l.what == "Rule area variants" { areas = l.count } }
+    if !v9 && areas > 0 { losses.push(Loss { fate: .Block, what: "Unrepresentable rule area variants", note: "The target keeps variants but cannot store a rule area's variant flags, so the items in the area would follow its base flags in every variant.", count: areas }) }
     let odd: Map<str, u64> = Map.new()
     for name in aliases.keys() { for m in aliases.lookup(name) ?? [] {
         if padded_bus(bytes_of(m)) { add(mut odd, PADDED) }
@@ -626,7 +729,7 @@ priv fn lower_sheets(a: Ask, input: str, target: Target, mut losses: Vec<Loss>) 
     for s in h.spots {
         let up = ""
         for t in h.spots { if s.ids.len() == t.ids.len() + 37 && s.ids.starts_with(t.ids) { up = h.leaves[t.leaf].path.clone() } }
-        out.sheets.push((h.leaves[s.leaf].path.clone(), up))
+        out.sheets.push((h.leaves[s.leaf].path.clone(), up, s.file.clone()))
     }
     if a.dry || fated(losses, "block") || (lossy(losses) && !a.force) { return out }
     for l in h.leaves { if l.rel.is_empty() { out.said.push("Cannot export: sheet '${l.path}' lies outside the project folder."); out.code = REFUSED; return out } }
@@ -634,6 +737,9 @@ priv fn lower_sheets(a: Ask, input: str, target: Target, mut losses: Vec<Loss>) 
     let order: Vec<str> = []
     for i in 0..h.spots.len() { known.insert(h.spots[i].ids.clone(), true); order.push(page_key(h.spots[i].page, i)) }
     order.sort()
+    let sheets: Vec<kicad_sexpr.Tree> = []
+    for l in h.leaves { sheets.push(l.tree.clone()) }
+    h.leaves[0].tree = kicad_cli.upgrade.sheets_packed(sheets, h.fonts, h.places)?
     for i in 0..h.leaves.len() {
         let here = ""
         for k in order {
@@ -641,12 +747,21 @@ priv fn lower_sheets(a: Ask, input: str, target: Target, mut losses: Vec<Loss>) 
             if here.is_empty() && spot.leaf == i { here = spot.ids.clone() }
         }
         let w = Lower { v9: v9, omit: a.omit, roots: roots.clone(), project: stem.clone(), here: move here, known: known.clone() }
-        out.files.push((h.leaves[i].rel.clone(), w.sheet_file(h.leaves[i].tree, target, aliases, names, i == 0)?))
+        out.files.push((h.leaves[i].rel.clone(), w.sheet_file(plans[i].applied(h.leaves[i].tree), target, aliases, names, i == 0)?))
     }
     if !v9 {
         out.project = project.text(aliases)
         out.realiased = !same_aliases(project.aliases, aliases)
+        // A list that is not one, such as a null, is written anew as well.
+        if member(member(project.json, "schematic") ?? .Null, "bus_aliases") is .Some(v) { if v is .Object { .. } {} else { out.realiased = true } }
     }
+    out
+}
+
+/// The sheet files that a variant changed, as texts.
+priv fn given_texts(given: Map<str, kicad_sexpr.Tree>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for file in given.keys() { if given.lookup(file) is .Some(t) { out.insert(file.clone(), t.pretty()) } }
     out
 }
 
@@ -662,8 +777,13 @@ priv fn same_aliases(a: Map<str, Vec<str>>, b: Map<str, Vec<str>>) -> bool {
 }
 
 /// The schematic `input` and all sheets below it, written into the folder `output`.
-priv fn lower_schematic(a: Ask, input: str, output: str, target: Target, mut losses: Vec<Loss>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { kicad_cli.upgrade.NoUpgrade } {
+priv fn lower_schematic(a: Ask, input: str, output: str, target: Target, mut losses: Vec<Loss>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { kicad_cli.upgrade.NoUpgrade } {
+    let beside = LibraryCopy.of(plain_path(a.libraries), if a.dry { "" } else { from_root(output) })
+    if !beside.wrong.is_empty() { std.sys.Stdio.eprintln(beside.wrong); return BAD_ARGS }
     let done = lower_sheets(a, input, target, mut losses)?
+    if !done.closed.is_empty() { fail refuse("a sheet file that cannot be read") }
+    kicad_cli.missing_fonts.say_in(input, false, mut Set.new())
+    if done.counted { beside.lower(true, target, a, mut losses, a.at)? }
     if done.counted { say_losses(losses) }
     for s in done.said { std.sys.Stdio.eprintln(s) }
     if done.code != 0 || a.dry { return done.code }
@@ -674,13 +794,39 @@ priv fn lower_schematic(a: Ask, input: str, output: str, target: Target, mut los
         let leaf = kicad_cli.paths.leaf(input)
         files.push(("${leaf[0..leaf.len() - 10]}.kicad_pro", done.project.clone()))
     }
+    if !beside.to.is_empty() {
+        let names: Vec<str> = ["${kicad_cli.paths.leaf(input).replace(".kicad_sch", "")}.kicad_pro"]
+        for f in files { names.push(f.0.clone()) }
+        for name in names {
+            let path = real_path(kicad_cli.paths.join(from_root(output), name))
+            let copy = real_path(beside.to)
+            if path == copy || path.starts_with("$copy/") || copy.starts_with("$path/") {
+                std.sys.Stdio.eprintln("The copied library folder overlaps a schematic or project output path. Choose a different library folder.")
+                return BAD_ARGS
+            }
+        }
+    }
+    let made = Made {}
+    if !made.create(from_root(output), true) { made.undo(); std.sys.Stdio.eprintln("The output path already exists or is inaccessible. Choose a new destination."); return BAD_ARGS }
+    let wrong = beside.save(mut made)
+    if !wrong.is_empty() { made.undo(); std.sys.Stdio.eprintln(wrong); return REFUSED }
     for f in files {
         let to = kicad_cli.paths.join(output, f.0)
-        if !kicad_cli.paths.ensure_parent(to) { std.sys.Stdio.eprintln("Could not create the schematic output folder."); return REFUSED }
-        kicad_cli.paths.save_bytes(to, std.bytes.of_str(f.1)) catch { _ => { std.sys.Stdio.eprintln("Could not save '$to'."); return REFUSED } }
+        if !kicad_cli.paths.ensure_parent(to) { made.undo(); std.sys.Stdio.eprintln("Could not create the schematic output folder."); return REFUSED }
+        kicad_cli.paths.save_bytes(to, std.bytes.of_str(f.1)) catch { _ => { made.undo(); std.sys.Stdio.eprintln("Could not save '$to'."); return REFUSED } }
     }
     say("Saved downgraded schematic\n")
     0
+}
+
+test "a field that says show_name or do_not_autoplace without a word says yes" {
+    let t = kicad_sexpr.tree("(property \"A\" \"B\" (show_name) (do_not_autoplace) (do_not_autoplace no))")?
+    for (v9, part, seen) in [(true, true, "(show_name) (do_not_autoplace)"), (true, false, "(show_name yes) (do_not_autoplace yes)"), (false, true, "(show_name yes) (do_not_autoplace yes) (do_not_autoplace no)")] {
+        let w = Lower { v9: v9, omit: false, roots: [], project: "", here: "", known: Map.new() }
+        let words: Vec<str> = []
+        for x in w.plain(t, "symbol", part).parts() { if x is .List(_) { words.push(x.pretty().trim().replace("\n", "")) } }
+        assert std.text.join(words, " ") == seen
+    }
 }
 
 test "pages are listed by number" {

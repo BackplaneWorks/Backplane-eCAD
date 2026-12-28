@@ -404,6 +404,11 @@ fn clip_grown(paths: Vec<Vec<Point>>, distance: i64, error: i64, strategy: Corne
     rings_of(kicad_geom.clip.PolySet.of_rings(clip_rings(paths), .Union, []).grown(distance, corners, error))
 }
 
+/// Grown back with round corners, and what then touches joined.
+fn clip_regrown(paths: Vec<Vec<Point>>, distance: i64, error: i64) -> Vec<Vec<Point>> {
+    rings_of(kicad_geom.clip.PolySet.of_rings(clip_rings(paths), .Union, []).grown_joined(distance, .Round, error))
+}
+
 /// Rings without corners within half a nanometre of a straight side, as KiCad cleans a pour that it is about to grow
 /// (SHAPE_LINE_CHAIN::Simplify).
 pub fn straightened(rings: Vec<Vec<Point>>) -> Vec<Vec<Point>> {
@@ -598,6 +603,33 @@ fn lay_squares(g: Grid, outline: Vec<Vec<Point>>, cuts: Vec<Vec<Point>>, late: V
         } }
     }
     Loom.weave(g, .Lay { whole: boxed(outline), area: boxed(extents), cuts: cuts.clone(), late: late.clone(), mine: move mine, after: move after, stirred: move stirred, minimum, error })
+}
+
+/// ZONE_FILLER::buildTiledFill for a fill that is a single square: like `lay_squares`, but what the steps leave over
+/// each other is joined at once.
+fn lay_whole(outline: Vec<Vec<Point>>, cuts: Vec<Vec<Point>>, late: Vec<Vec<Point>>, extents: Vec<Vec<Point>>, minimum: i64, error: i64) -> Vec<Vec<Point>> {
+    let holes = kicad_geom.clip.PolySet.of_rings(clip_rings(cuts), .Union, [])
+    let copper = kicad_geom.clip.PolySet.of_rings(clip_rings(outline), .Subtract, holes.rings())
+    let full = opened_up(copper, minimum, error).with(.Intersect, kicad_geom.clip.PolySet.of_rings(clip_rings(extents), .Union, []))
+    for ring in clip_rings(late) { holes.polys.push([ring.clone()]) }
+    rings_of(full.with(.Subtract, holes))
+}
+
+/// ZONE_FILLER::finishTiledFill for a single square, up to the zones of the same net.
+fn finish_whole(copper: Vec<Vec<Point>>, pours: Vec<Obstacle>, strip: Vec<Vec<Point>>, minimum: i64, error: i64) -> Vec<Vec<Point>> {
+    let holes = kicad_geom.clip.PolySet.new()
+    let any = false
+    for o in pours {
+        if o.rings.is_empty() { continue }
+        for poly in kicad_geom.clip.PolySet.of_rings(clip_rings(o.rings), .Union, []).polys {
+            any = true
+            holes.append(kicad_geom.clip.PolySet { polys: [poly.clone()] }.grown(o.gap, .Round, error))
+        }
+    }
+    if !any || copper.is_empty() { return copper.clone() }
+    let left = kicad_geom.clip.PolySet.of_rings(clip_rings(copper), .Subtract, holes.rings())
+    let apron = if strip.is_empty() { kicad_geom.clip.PolySet.new() } else { kicad_geom.clip.PolySet.of_rings(clip_rings(strip), .Subtract, holes.rings()) }
+    rings_of(pruned(left, apron, minimum, error, true))
 }
 
 /// ZONE_FILLER::finishTiledFill, up to the zones of the same net: takes the fills of higher zones out of the squares near them.

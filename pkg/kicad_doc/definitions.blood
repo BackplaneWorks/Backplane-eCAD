@@ -54,6 +54,10 @@ pub fn is_section_id(id: str) -> bool {
         || id == section_id("sheet_instances")
         || id == section_id("teardrops")
         || id == section_id("eco_nets")
+        || id == section_id("embedded_files")
+        || id == section_id("embedded_fonts")
+        || id == section_id("net_chains")
+        || id == section_id("variants")
 }
 
 priv fn section_at(text: str, nodes: [kicad_sexpr.Node], i: u64, board: bool, sheet: bool) -> Option<str> {
@@ -64,7 +68,7 @@ priv fn section_at(text: str, nodes: [kicad_sexpr.Node], i: u64, board: bool, sh
     if (board || sheet) && (h == "paper" || h == "title_block") {
         return .Some(h.clone())
     }
-    if board && (h == "general" || h == "layers" || h == "setup" || h == "teardrops") {
+    if board && (h == "general" || h == "layers" || h == "setup" || h == "teardrops" || h == "embedded_files" || h == "embedded_fonts" || h == "net_chains" || h == "variants") {
         return .Some(h.clone())
     }
     .None

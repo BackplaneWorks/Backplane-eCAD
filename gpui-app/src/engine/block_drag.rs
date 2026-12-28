@@ -131,7 +131,7 @@ impl Held {
     pub fn block_of(moved: Vec<u64>) -> Self {
         let drawn = Drawn { revision: 0, all: Default::default(), near: RefCell::default(), named: Default::default(), bored: RefCell::default(), apart: RefCell::default() };
         let block = Block { at: [0.; 2], moved, goes: vec![], solid: vec![], lines: vec![], drawn, gaps: RefCell::default(), stays: 0, rigid: None };
-        Held { net: String::new(), runs: vec![], grip: Grip::Block(block), own: vec![], gaps: HashMap::new(), free: false, stack: false }
+        Held { net: String::new(), runs: vec![], grip: Grip::Block(block), own: vec![], gaps: HashMap::new(), free: false, stack: false, trail: vec![], pair: Pair::AsPicked }
     }
     pub fn stays(&self) -> usize {
         if let Grip::Block(b) = &self.grip { b.stays } else { 0 }
@@ -162,7 +162,7 @@ impl Web {
         }
         links.retain(|l| !selected.contains(&l.id));
         // A curve ends a run of straight tracks, but the line goes on through it.
-        stops.retain(|p| !bent.contains(p) || copper.lands.iter().any(|l| l.holds(*p)));
+        stops.retain(|p| !bent.contains(p) || copper.lands.iter().any(|l| l.on(layer) && l.holds(*p)));
         let mut on: HashMap<At, Vec<usize>> = HashMap::new();
         for (i, l) in links.iter().enumerate() {
             l.ends.iter().for_each(|e| on.entry(key(*e)).or_default().push(i));
@@ -415,7 +415,7 @@ impl Doc {
             None => None,
         };
         let block = Block { at, moved, goes, solid, lines, drawn, gaps: RefCell::default(), stays, rigid };
-        Ok(Some(Held { net, runs, grip: Grip::Block(block), own, gaps: HashMap::new(), free: false, stack: false }))
+        Ok(Some(Held { net, runs, grip: Grip::Block(block), own, gaps: HashMap::new(), free: false, stack: false, trail: vec![], pair: Pair::AsPicked }))
     }
     fn drawn(&self) -> R<Drawn> {
         let prims = read(1 << 16, |p, n, want| unsafe { api().kb_scene_prims(self.h, p, n, want) })?;

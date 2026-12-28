@@ -72,7 +72,7 @@ priv const V1: [(str, str, bool); 57] = [
 /// output (for example a STEP file) would let clients proceed on stale data.
 priv fn meta_ready(name: str) -> bool {
     match cut_dots(name) {
-        "GetBoardStructure" | "SetBoardStructure" | "ValidateBoardStructure"
+        "GetBoardStructure" | "SetBoardStructure" | "ValidateBoardStructure" | "DeriveBoardStructurePartition"
         | "GetViewerConstructionState" | "SetViewerConstructionState"
         | "GetConstructionLayerState" | "SetConstructionLayerState"
         | "RoutePlan" | "StopPlanRouting" | "VerifyPlan" | "SyncAssemblyElectrical" | "ResolveAssemblyMates" | "ExportAssemblyStep"
@@ -86,7 +86,7 @@ priv fn meta_ready(name: str) -> bool {
 priv fn simulation_doc(name: str) -> u64 {
     match cut_dots(name) {
         "GetOpenEmsSettings" | "SetOpenEmsSettings" | "ListOpenEmsDevices" | "RunOpenEmsSim" | "ExportOpenEms" | "OpenOpenEmsFrame" => DOC_PCB,
-        "GetSimulationSetup" | "SetSimulationSetup" | "GetSimulationModels" | "GetSimulationNetlist" => DOC_SCH,
+        "GetSimulationSetup" | "SetSimulationSetup" | "GetSimulationModels" | "AssignSimulationModel" | "GetSimulationNetlist" => DOC_SCH,
         _ => 0,
     }
 }
@@ -162,15 +162,20 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
         }
         let spec = part(body, 1)
         if uint(spec, 1) != DOC_PCB { return unhandled(c.kind) }
-        let .Some(i) = find_doc_spec(s, spec) else { return unhandled(c.kind) }
+        let .Some(i) = find_doc_spec(s, spec) else { return missing_pcb_doc(s, spec, c.kind) }
         let fp_home: Option<eeschema.erc.LibraryHome> = if c.kind == "kiapi.backplane.SaveFootprintToLibrary" { .Some(api_library_home(home)) } else { .None }
         if dispatch_replicate_lib(mut s.docs[i], c, body, fp_home) is .Some(reply) { return reply }
         return unhandled(c.kind)
     }
     for row in BACKPLANE_META_COMMANDS {
         if row.0 != c.kind { continue }
-        if !meta_ready(c.kind) { return refuse(UNIMPLEMENTED, "${cut_dots(c.kind)} is unavailable in this server") }
         if row.2 && uint(part(body, 1), 1) != DOC_PCB { return unhandled(c.kind) }
+        if c.kind == "kiapi.backplane.plan.SelectPlanItems" {
+            let spec = part(body, 1)
+            if find_doc_spec(s, spec).is_none() { return missing_pcb_doc(s, spec, c.kind) }
+            return refuse(UNIMPLEMENTED, "SelectPlanItems is unavailable in this server")
+        }
+        if !meta_ready(c.kind) { return refuse(UNIMPLEMENTED, "${cut_dots(c.kind)} is unavailable in this server") }
         if c.kind.starts_with("kiapi.backplane.assembly.") {
             let spec = part(body, 1)
             if uint(spec, 1) != DOC_PCB { return unhandled(c.kind) }
@@ -183,7 +188,7 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
             }
         }
         if c.kind == "kiapi.backplane.plan.RoutePlan" {
-            let .Some(index) = find_doc_spec(s, part(body, 1)) else { return unhandled(c.kind) }
+            let .Some(index) = find_doc_spec(s, part(body, 1)) else { return missing_pcb_doc(s, part(body, 1), c.kind) }
             return route_live_plan(mut s.docs[index], c, body)
         }
         if dispatch_backplane_meta(s, c, body) is .Some(reply) { return reply }
@@ -251,7 +256,10 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
     if c.kind == "kiapi.common.commands.ParseAndCreateItemsFromString" || c.kind == "kiapi.board.commands.InjectDrcError" {
         let board = part(body, 1)
         if uint(board, 1) != DOC_PCB { return unhandled(c.kind) }
-        let .Some(index) = find_doc_spec(s, board) else { return unhandled(c.kind) }
+        let .Some(index) = find_doc_spec(s, board) else {
+            if c.kind == "kiapi.board.commands.InjectDrcError" { return missing_pcb_doc(s, board, c.kind) }
+            return unhandled(c.kind)
+        }
         return board_clipboard_or_marker(mut s.docs[index], c, body)
     }
     // The document sits in the item header for item commands, else in field 1.
@@ -260,8 +268,15 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
     let at = if spec.len() == 0 && c.kind.ends_with("Commit") {
         // Older clients name no document; they mean the board.
         find_doc(s, DOC_PCB, "")
+    } else if c.kind == "kiapi.common.commands.SaveDocument" && uint(body, 100) != 0 && uint(spec, 1) == DOC_SCH && !has(spec, 3) {
+        lone_sheet(mut s, spec) catch { Failed { why } => return refuse(BAD, why) }
     } else { spec_root(mut s, spec) }
-    let .Some(root) = at else { return unhandled(c.kind) }
+    let .Some(root) = at else {
+        if (c.kind == "kiapi.board.commands.GetCustomDesignRules" || c.kind == "kiapi.board.commands.SetCustomDesignRules" || c.kind == "kiapi.backplane.coedit.EditCustomRules") && uint(spec, 1) == DOC_PCB {
+            return missing_pcb_doc(s, spec, c.kind)
+        }
+        return unhandled(c.kind)
+    }
     let i = resolve_target_doc(mut s, root, spec) catch { Failed { why } => return refuse(BAD, why) }
     match c.kind {
         "kiapi.schematic.commands.PlaceSymbolFromLibrary" => place_schematic_symbol(mut s, root, i, c, body, api_library_home(home)),
@@ -284,7 +299,7 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
             } else { let _ = s.docs.try_remove(i) }
             done()
         }
-        "kiapi.common.commands.SaveDocument" => save_schematic_target(mut s, i, spec),
+        "kiapi.common.commands.SaveDocument" => save_schematic_target(mut s, i, spec, uint(body, 100) != 0),
         "kiapi.common.commands.SaveCopyOfDocument" => save_copy(s.docs[i], body),
         "kiapi.common.commands.RevertDocument" => if s.docs[root].kind == DOC_SCH { revert_schematic(mut s, root) } else { revert(mut s, i) },
         "kiapi.common.commands.SaveDocumentToString" => {
@@ -329,7 +344,7 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
                 }
             }
             let reply = write_items(mut s.docs[i], c, body, true, sp, project, uses, mut pending, move context)
-            if reply.code == OK { attach_children(mut s, move pending) }
+            if reply.code == OK { attach_children(mut s, root, move pending) }
             move reply
         }
         "kiapi.common.commands.UpdateItems" => {
@@ -422,10 +437,10 @@ priv fn version() -> Reply {
 
 /// Capabilities a client may rely on in full. The fork's own names are given
 /// only where this server does all they stand for.
-pub const CAPABILITIES: [str; 51] = [
+pub const CAPABILITIES: [str; 52] = [
     "api-server", "api-descriptor", "api-introspection", "parent-pid", "capabilities", "idle-exit", "shutdown", "coedit", "headless-no-lock",
     "api-field-fixes", "api-handler-order", "task-gate-reads", "drc-zone-guard", "export-v10", "global-tables-seeded",
-    "symbol-from-libid", "schematic-sheets", "schematic-sheets-live", "schematic-instance-refs", "review-view", "footprint-partial-update", "headless-pcb", "headless-sch", "no-load-migration",
+    "symbol-from-libid", "schematic-sheets", "schematic-sheets-live", "schematic-instance-refs", "save-one-sheet", "review-view", "footprint-partial-update", "headless-pcb", "headless-sch", "no-load-migration",
     "rules-merge", "rules-insert-position", "sketch-route", "sketch-route-width", "sketch-route-2", "optimize-tracks",
     "routing-plan", "plan-keys", "plan-view-api", "replicate-layout",
     "footprint-library", "library-authoring", "sch-workflow", "pcb-sync-3d",
@@ -726,7 +741,7 @@ priv fn end_commit(mut s: Server, root: u64, i: u64, c: Call, body: [u8]) -> Rep
             }
             committed.push(k)
         }
-        attach_children(mut s, move pending)
+        attach_children(mut s, root, move pending)
     }
     good("kiapi.common.commands.EndCommitResponse", std.bytes.Bytes.new())
 }
@@ -1808,10 +1823,12 @@ test "IPC supports multiple open boards, multiple schematic sheets, and side-by-
         assert preload(mut s, "/second/board_a.kicad_pcb").is_none()
         assert run_v1(mut s, close_call, stale_board.view_of()).code == unhandled(close_call.kind).code
         // A stale project must not reach a newly opened PCB with the same name.
-        for kind in ["kiapi.backplane.assembly.GetMultiBoard", "kiapi.backplane.assembly.ApplyMultiBoardEco", "kiapi.backplane.ReplicateLayout"] {
+        for kind in ["kiapi.backplane.assembly.GetMultiBoard", "kiapi.backplane.assembly.ApplyMultiBoardEco"] {
             let request = Call { kind: kind.clone(), client: "c", actor: "a", arrived: 0, now: 3 }
             assert run_v1(mut s, request, stale_board.view_of()).code == unhandled(kind).code
         }
+        let repl_req = Call { kind: "kiapi.backplane.ReplicateLayout", client: "c", actor: "a", arrived: 0, now: 3 }
+        assert run_v1(mut s, repl_req, stale_board.view_of()).code == BAD
         assert find_doc(s, DOC_PCB, "/second/board_a.kicad_pcb").is_some()
         assert s.docs.len() == 3
     }

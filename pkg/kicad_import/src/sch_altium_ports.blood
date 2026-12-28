@@ -4,7 +4,7 @@ namespace kicad_import
 
 struct AltPort { name: str, harness: str, at: kicad_plot.P, wide: i64, upright: bool, shape: str }
 
-struct AltHarnessPort { at: kicad_plot.P, entry: kicad_plot.P }
+struct AltHarnessPort { name: str = "", at: kicad_plot.P, entry: kicad_plot.P }
 struct AltHarness { key: i64, name: str = "", at: kicad_plot.P, size: kicad_plot.P, ports: Vec<AltHarnessPort> = [] }
 
 fn alt_port_shape(p: Props) -> str { match p.choice("IOTYPE", 3, 0) { 1 => "output", 2 => "input", 3 => "bidirectional", _ => "passive" } }
@@ -108,6 +108,9 @@ fn AltState.join_harnesses(mut a: AltState) fails { Broken } {
     for i in a.pages[n].in_order(ALT_LINES) { if a.pages[n].lines[i].kind == 1 { buses.push(i) } }
     let all = a.harnesses.clone()
     for h in all {
+        let names: Vec<str> = []
+        for p in h.ports { names.push(p.name.clone()) }
+        a.aliases.push((h.name.clone(), names))
         a.note()?
         let room = SchBox { set: true, x0: h.at.x, y0: h.at.y, x1: h.at.x + h.size.x, y1: h.at.y + h.size.y }
         let from = pt(0, 0)

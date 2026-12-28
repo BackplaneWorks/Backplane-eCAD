@@ -74,8 +74,12 @@ fn Board.without_jogs(mut b: Board, mut edges: Vec<Edge>) {
 fn Board.add_outline(mut b: Board, r: Ring) {
     let edges = edges_of(r)
     b.without_jogs(mut edges)
+    b.put_edges(edges)
+}
+
+fn Board.put_edges(mut b: Board, edges: [Edge]) {
     for e in edges {
-        if e.round { b.drawn.push(Drawn { layer: EDGE, form: Form.Arc, a: e.a, m: e.m, b: e.b, width: 50000 }) } else { b.drawn.push(line(e.a, e.b, 50000, EDGE)) }
+        if e.round { let d = Drawn { layer: EDGE, form: Form.Arc, a: e.a, m: e.m, b: e.b, width: 50000 }; d.set_arc(e.a, e.m, e.b); b.drawn.push(d) } else { b.drawn.push(line(e.a, e.b, 50000, EDGE)) }
     }
 }
 
@@ -90,20 +94,10 @@ fn cross_or_touch(a: kicad_plot.P, b: kicad_plot.P, c: kicad_plot.P, d: kicad_pl
     side_of(a, b, c) * side_of(a, b, d) <= 0 && side_of(c, d, a) * side_of(c, d, b) <= 0
 }
 
-fn rings_cross(a: [kicad_plot.P], b: [kicad_plot.P]) -> bool {
-    for i in 0..a.len() { for j in 0..b.len() { if cross_or_touch(a[i], a[(i + 1) % a.len()], b[j], b[(j + 1) % b.len()]) { return true } } }
-    false
-}
-
-fn Board.finish_outline(mut b: Board) fails { Broken } {
-    let whole = b.outline.points()
-    for c in b.cutouts {
-        let ring = c.points()
-        // A cutout over the edge of the board reshapes the outline, which stays with KiCad.
-        if whole.len() >= 3 && ring.len() >= 3 && rings_cross(whole, ring) { fail broken("") }
-    }
-    b.add_outline(b.outline.clone())
-    for c in b.cutouts.clone() { b.add_outline(c) }
+fn Board.finish_outline(mut b: Board) {
+    let (edges, others) = reshaped(b.outline, b.cutouts)
+    if edges is .Some(all) { b.put_edges(all) } else { b.add_outline(b.outline.clone()) }
+    for c in others { b.add_outline(c) }
     if b.jogs > 0 {
         let far = kicad_sexpr.unfixed(std.f64.round(b.jog_most / 100.0).to_i64(), 4)
         b.tell(1, "${b.jogs} tiny jogs in the board outline were removed; the largest moved an outline end by $far mm.")
@@ -158,7 +152,7 @@ fn Foot.close_yard(mut f: Foot, yard: i64) {
 /// A component's own layer stack, which it needs once it draws on inner copper.
 fn Board.stack_foot(b: Board, f: Foot) -> Vec<i64> {
     let used = NO_LAYERS
-    let inner = false
+    let deep: i64 = 0
     let own: Vec<Layers> = []
     for d in f.drawn { own.push(layers_of([d.layer])) }
     for t in f.texts { own.push(layers_of([t.layer])) }
@@ -169,12 +163,15 @@ fn Board.stack_foot(b: Board, f: Foot) -> Vec<i64> {
     for s in own {
         used = used.either(s)
         let copper = s.both(ALL_COPPER).list()
-        if copper.len() == 1 && is_inner(copper[0]) { inner = true }
+        if copper.len() == 1 && is_inner(copper[0]) && copper[0] <= DEEPEST { deep = std.num.max(deep, copper[0]) }
     }
-    for p in f.pads { if p.mode == 2 { for l in p.lands { if is_inner(l.layer) && !l.parts.is_empty() { inner = true } } } }
-    if !inner { return [] }
-    let out = copper_of(b.copper)
+    for p in f.pads { if p.mode == 2 { for l in p.lands { if is_inner(l.layer) && !l.parts.is_empty() { deep = std.num.max(deep, l.layer) } } } }
+    if deep == 0 { return [] }
+    // Copper of the part may lie deeper than the board goes. KiCad lists the layers by their numbers.
+    let least = (deep - 2) / 2 + 2
+    let out = copper_of(std.num.max(b.copper, least + least % 2))
     for k in used.list() { if k >= USER_1 && !is_copper(k) { out.push(k) } }
+    out.sort_by() { x, y => x.cmp(y) }
     out
 }
 
@@ -184,19 +181,20 @@ fn Drawn.box(d: Drawn) -> (kicad_plot.P, kicad_plot.P) {
         .Line | .Box => { all.push(d.a); all.push(d.b) }
         .Circle => { let r = nearest(length(minus(d.b, d.a))); all.push(plus(d.a, pt(r, r))); all.push(minus(d.a, pt(r, r))) }
         .Poly => { if !d.rings.is_empty() { all = d.rings[0].points() } }
+        .Curve => { for q in kicad_plot.curve_points(d.a, d.m, d.c ?? d.b, d.b, 5000) { all.push(pt(nearest(q.x), nearest(q.y))) } }
         .Arc => {
             all.push(d.a); all.push(d.b)
             let c = d.middle()
-            let r = nearest(apart(d.a, c))
-            let ring: Vec<kicad_plot.P> = [d.a]
-            kicad_plot.arc_points(mut ring, d.a, d.m, d.b)
-            // The far points of the circle count when the arc passes them.
-            for q in [pt(c.x + r, c.y), pt(c.x - r, c.y), pt(c.x, c.y + r), pt(c.x, c.y - r)] {
-                let from = bearing_of(minus(d.a, c))
-                let at = turned(bearing_of(minus(q, c)) - from)
-                let mid = turned(bearing_of(minus(d.m, c)) - from)
-                let end = turned(bearing_of(minus(d.b, c)) - from)
-                if if mid <= end { at <= end } else { at >= end } { all.push(q) }
+            let (from, mid, to) = (bearing_of(minus(d.a, c)), bearing_of(minus(d.m, c)), bearing_of(minus(d.b, c)))
+            // KiCad's arcs run towards larger angles.
+            let forward = turned(mid - from) <= turned(to - from)
+            let (t1, t2) = if forward { (turned(from), turned(to)) } else { (turned(to), turned(from)) }
+            let r = std.num.max(nearest(apart(if forward { d.a } else { d.b }, c)), 1)
+            // The far points of the circle count when the arc goes on past them.
+            let far = [pt(c.x + r, c.y), pt(c.x, c.y + r), pt(c.x - r, c.y), pt(c.x, c.y - r)]
+            for i in 0..4 {
+                let at = i.to_f64() * 90.0
+                if if t2 > t1 { t1 < at && t2 > at } else { t1 < at || t2 > at } { all.push(far[i]) }
             }
         }
     }
@@ -306,7 +304,7 @@ fn Board.finish(mut b: Board) fails { Broken } {
         let i = at.to_u64()
         for k in 0..b.zones[i].fills.len() { let (l, area) = b.zones[i].fills[k].clone(); b.zones[i].fills[k] = (l, area.fractured()) }
     }
-    b.finish_outline()?
+    b.finish_outline()
     for i in 0..b.foots.len() { b.foots[i].close_yard(F_YARD); b.foots[i].close_yard(B_YARD) }
     for i in 0..b.dimensions.len() { if b.dimensions[i].kind == 1 { b.settle_radial(i) } }
     b.center()

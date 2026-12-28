@@ -223,9 +223,11 @@ fn mirrored(a: P, b: P, p: P) -> P {
 }
 
 // A shape given by its corners, clockwise, each rounded, grown by `more`. Its sides touch the rounds when `outside`.
-fn round_corners(all: [Knee], more: i64, error: i64, outside: bool = false) -> Vec<P> {
+// `within`, each arc has its corners on the curve and begins where it does.
+fn round_corners(all: [Knee], more: i64, error: i64, outside: bool = false, within: bool = false) -> Vec<P> {
     let out: Vec<P> = []
     let n = all.len()
+    if n == 0 { return out }
     let into = minus(all[0].at, all[n - 1].at)
     for i in 0..n {
         let away = minus(all[(i + 1) % n].at, all[i].at)
@@ -261,7 +263,11 @@ fn round_corners(all: [Knee], more: i64, error: i64, outside: bool = false) -> V
         let end = corner
         let before = start
         let zero = P { x: 0, y: 0 }
-        while pos < turned {
+        if within {
+            push_new(mut out, start)
+            end = mirrored(corner, middle, start)
+        }
+        while !within && pos < turned {
             let p = plus(middle, spin_about(arm, zero, -pos))
             pos += step
             if into.x * (p.y - corner.y + into.y) - into.y * (p.x - corner.x + into.x) > 0 {
@@ -301,7 +307,7 @@ fn without_twins(mut all: Vec<Knee>) {
 }
 
 /// A box, or a trapezoid when `dx` or `dy` is given, grown by `more`, which is not negative.
-pub fn PolySet.slab(mut s: PolySet, at: P, size: P, angle: f64, dx: i64, dy: i64, more: i64, error: i64) {
+pub fn PolySet.slab(mut s: PolySet, at: P, size: P, angle: f64, dx: i64, dy: i64, more: i64, error: i64, within: bool = false) {
     let hx = half_of(size.x)
     let hy = half_of(size.y)
     let all: Vec<Knee> = [
@@ -310,14 +316,14 @@ pub fn PolySet.slab(mut s: PolySet, at: P, size: P, angle: f64, dx: i64, dy: i64
     ]
     if size_of(dy) == size_of(hx) || size_of(dx) == size_of(hy) { without_twins(mut all) }
     let one = PolySet.new()
-    one.polys.push([round_corners(all, more, error)])
+    one.polys.push([round_corners(all, more, error, false, within)])
     one.place(angle, at)
     s.append(one)
 }
 
 /// A box with round corners, those in `cut` cut off instead, clockwise from the top left. `ratio`
 /// is how much of the shorter side is cut. `more` may be negative.
-pub fn PolySet.soft(mut s: PolySet, at: P, size: P, angle: f64, round: i64, ratio: f64, cut: [bool; 4], by: i64, error: i64, outside: bool = false) {
+pub fn PolySet.soft(mut s: PolySet, at: P, size: P, angle: f64, round: i64, ratio: f64, cut: [bool; 4], by: i64, error: i64, outside: bool = false, within: bool = false) {
     let radius = round
     let more = by
     let hx = half_of(size.x)
@@ -349,7 +355,7 @@ pub fn PolySet.soft(mut s: PolySet, at: P, size: P, angle: f64, round: i64, rati
     }
     if count > 1 && 2 * off >= least { without_twins(mut all) }
     let one = PolySet.new()
-    one.polys.push([round_corners(all, more, error, outside)])
+    one.polys.push([round_corners(all, more, error, outside, within)])
     one.place(angle, at)
     s.append(one)
 }

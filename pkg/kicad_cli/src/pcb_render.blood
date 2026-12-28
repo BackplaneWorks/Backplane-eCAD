@@ -97,8 +97,12 @@ pub struct RenderOptions {
     pub floor: bool = false
     pub perspective: bool = false
     pub focus: str = ""
+    pub has_focus: bool = false
     pub focus_bbox: str = ""
+    pub has_focus_bbox: bool = false
     pub margin_mm: f64 = 0.0
+    pub margin_raw: str = ""
+    pub has_margin: bool = false
     pub zoom: f64 = 1.0
     pub has_zoom: bool = false
     pub has_pan: bool = false
@@ -140,15 +144,16 @@ priv fn parse_light(s: str) -> Option<Vec3> {
     let parts = t.split(",")
     if parts.len() == 1 {
         let v = std.num.parse_f64(parts[0].trim()) catch { _ => return .None }
-        if v < 0.0 || v > 1.0 { return .None }
-        return .Some(v3(v, v, v))
+        if v != v { return .None }
+        let c = std.f64.max(0.0, std.f64.min(1.0, v))
+        return .Some(v3(c, c, c))
     }
     if parts.len() != 3 { return .None }
     let r = std.num.parse_f64(parts[0].trim()) catch { _ => return .None }
     let g = std.num.parse_f64(parts[1].trim()) catch { _ => return .None }
     let b = std.num.parse_f64(parts[2].trim()) catch { _ => return .None }
-    if r < 0.0 || r > 1.0 || g < 0.0 || g > 1.0 || b < 0.0 || b > 1.0 { return .None }
-    .Some(v3(r, g, b))
+    if r != r || g != g || b != b { return .None }
+    .Some(v3(std.f64.max(0.0, std.f64.min(1.0, r)), std.f64.max(0.0, std.f64.min(1.0, g)), std.f64.max(0.0, std.f64.min(1.0, b))))
 }
 
 priv fn parse_bbox(s: str) -> Option<(f64, f64, f64, f64)> {
@@ -159,11 +164,12 @@ priv fn parse_bbox(s: str) -> Option<(f64, f64, f64, f64)> {
     let y0 = std.num.parse_f64(parts[1].trim()) catch { _ => return .None }
     let x1 = std.num.parse_f64(parts[2].trim()) catch { _ => return .None }
     let y1 = std.num.parse_f64(parts[3].trim()) catch { _ => return .None }
-    .Some((std.f64.min(x0, x1), std.f64.min(y0, y1), std.f64.max(x0, x1), std.f64.max(y0, y1)))
+    if !(x0 < x1 && y0 < y1) { return .None }
+    .Some((x0, y0, x1, y1))
 }
 
 priv fn split_opt(arg: str) -> (str, Option<str>) {
-    if arg.starts_with("--") {
+    if arg.starts_with("--") || (arg.starts_with("-") && arg.len() >= 3 && arg.byte(2) == '=') {
         if (try arg.find("=")).ok() is .Some(eq) {
             return (arg[0..eq].clone(), .Some(arg[eq + 1..arg.len()].clone()))
         }
@@ -176,6 +182,13 @@ priv fn take_val(args: [str], flag: str, inline: Option<str>, mut i: u64) -> Res
     if i + 1 >= args.len() { return .Err("missing value for $flag") }
     i += 1
     .Ok(args[i].clone())
+}
+
+priv fn take_opt_val(args: [str], inline: Option<str>, mut i: u64) -> str {
+    if inline is .Some(v) { return v.clone() }
+    if i + 1 >= args.len() { return "" }
+    i += 1
+    args[i].clone()
 }
 
 pub fn parse_args(args: [str]) -> Result<RenderOptions, str> {
@@ -205,7 +218,7 @@ pub fn parse_args(args: [str]) -> Result<RenderOptions, str> {
         } else if flag == "--background" {
             let v = take_val(args, flag, inline, mut i)?.lower()
             if !v.is_empty() && v != "default" && v != "transparent" && v != "opaque" {
-                return .Err("Invalid background '$v'")
+                return .Err("Invalid background")
             }
             o.background = move v
         } else if flag == "--quality" {
@@ -223,55 +236,65 @@ pub fn parse_args(args: [str]) -> Result<RenderOptions, str> {
         } else if flag == "--perspective" {
             o.perspective = true
         } else if flag == "--focus" {
-            o.focus = take_val(args, flag, inline, mut i)?
+            o.has_focus = true
+            o.focus = take_opt_val(args, inline, mut i)
         } else if flag == "--focus-bbox" {
-            let v = take_val(args, flag, inline, mut i)?
-            if parse_bbox(v).is_none() { return .Err("Invalid --focus-bbox '$v'") }
-            o.focus_bbox = move v
+            o.has_focus_bbox = true
+            o.focus_bbox = take_opt_val(args, inline, mut i)
         } else if flag == "--margin-mm" {
-            let v = take_val(args, flag, inline, mut i)?
-            o.margin_mm = std.num.parse_f64(v.trim()) catch { _ => return .Err("Invalid --margin-mm '$v'") }
+            o.has_margin = true
+            o.margin_raw = take_opt_val(args, inline, mut i)
         } else if flag == "--zoom" {
             let v = take_val(args, flag, inline, mut i)?
-            let z = std.num.parse_f64(v.trim()) catch { _ => return .Err("Invalid --zoom '$v'") }
-            if z <= 0.0 { return .Err("Invalid --zoom '$v'") }
-            o.zoom = z
+            if !v.trim().is_empty() {
+                let z = std.num.parse_f64(v.trim()) catch { _ => return .Err("Invalid --zoom '$v'") }
+                o.zoom = z
+            }
             o.has_zoom = true
         } else if flag == "--pan" {
             let v = take_val(args, flag, inline, mut i)?
-            let .Some(vec) = parse_vec3(v) else { return .Err("Invalid --pan '$v'") }
+            let .Some(vec) = parse_vec3(v) else { return .Err("Invalid pan format") }
             o.pan = vec
             o.has_pan = true
         } else if flag == "--pivot" {
             let v = take_val(args, flag, inline, mut i)?
-            let .Some(vec) = parse_vec3(v) else { return .Err("Invalid --pivot '$v'") }
+            let .Some(vec) = parse_vec3(v) else { return .Err("Invalid pivot format") }
             o.pivot = vec
             o.has_pivot = true
         } else if flag == "--rotate" {
             let v = take_val(args, flag, inline, mut i)?
-            let .Some(vec) = parse_vec3(v) else { return .Err("Invalid --rotate '$v'") }
+            let .Some(vec) = parse_vec3(v) else { return .Err("Invalid rotation format") }
             o.rotate = vec
         } else if flag == "--light-top" {
             let v = take_val(args, flag, inline, mut i)?
-            let .Some(c) = parse_light(v) else { return .Err("Invalid --light-top '$v'") }
-            o.light_top = c
+            if !v.is_empty() {
+                let .Some(c) = parse_light(v) else { return .Err("Invalid light top intensity format") }
+                o.light_top = c
+            }
         } else if flag == "--light-bottom" {
             let v = take_val(args, flag, inline, mut i)?
-            let .Some(c) = parse_light(v) else { return .Err("Invalid --light-bottom '$v'") }
-            o.light_bottom = c
+            if !v.is_empty() {
+                let .Some(c) = parse_light(v) else { return .Err("Invalid light bottom intensity format") }
+                o.light_bottom = c
+            }
         } else if flag == "--light-side" {
             let v = take_val(args, flag, inline, mut i)?
-            let .Some(c) = parse_light(v) else { return .Err("Invalid --light-side '$v'") }
-            o.light_side = c
+            if !v.is_empty() {
+                let .Some(c) = parse_light(v) else { return .Err("Invalid light side intensity format") }
+                o.light_side = c
+            }
         } else if flag == "--light-camera" {
             let v = take_val(args, flag, inline, mut i)?
-            let .Some(c) = parse_light(v) else { return .Err("Invalid --light-camera '$v'") }
-            o.light_camera = c
+            if !v.is_empty() {
+                let .Some(c) = parse_light(v) else { return .Err("Invalid light camera intensity format") }
+                o.light_camera = c
+            }
         } else if flag == "--light-side-elevation" {
             let v = take_val(args, flag, inline, mut i)?
-            let deg = std.num.parse_f64(v.trim()) catch { _ => return .Err("Invalid --light-side-elevation '$v'") }
-            if deg < 0.0 || deg > 90.0 { return .Err("Invalid --light-side-elevation '$v'") }
-            o.light_side_elev = deg
+            if !v.trim().is_empty() {
+                let deg = std.num.parse_f64(v.trim()) catch { _ => return .Err("Invalid --light-side-elevation '$v'") }
+                o.light_side_elev = deg
+            }
         } else if flag == "-D" || flag == "--define-var" {
             let v = take_val(args, flag, inline, mut i)?
             let parts = v.split("=")
@@ -288,12 +311,24 @@ pub fn parse_args(args: [str]) -> Result<RenderOptions, str> {
         i += 1
     }
     if o.input.is_empty() { return .Err("Missing input file") }
-    if (!o.focus.is_empty() && !o.focus_bbox.is_empty())
-        || ((!o.focus.is_empty() || !o.focus_bbox.is_empty()) && (o.has_zoom || o.has_pan || o.has_pivot)) {
+    if (o.has_focus && o.has_focus_bbox)
+        || (!o.has_focus && !o.has_focus_bbox && o.has_margin)
+        || ((o.has_focus || o.has_focus_bbox) && (o.has_zoom || o.has_pan || o.has_pivot)) {
         return .Err("Use --focus or --focus-bbox with optional --margin-mm, without zoom, pan or pivot.")
     }
-    if o.width <= 0 || o.height <= 0 || o.width > 16384 || o.height > 16384 || o.width * o.height > 67108864 {
-        return .Err("Invalid image dimensions")
+    if o.has_margin {
+        let m = std.num.parse_f64(o.margin_raw.trim()) catch { _ => return .Err("Focus margin must be finite and non-negative.") }
+        if !(m >= 0.0) || m > 1.0e12 { return .Err("Focus margin must be finite and non-negative.") }
+        o.margin_mm = m
+    }
+    if o.has_focus {
+        if o.focus.is_empty() || o.focus.ends_with(",") { return .Err("Empty focus reference.") }
+        for tok in o.focus.split(",") {
+            if tok.trim().is_empty() { return .Err("Empty focus reference.") }
+        }
+    }
+    if o.has_focus_bbox && parse_bbox(o.focus_bbox).is_none() {
+        return .Err("Expected focus box x0,y0,x1,y1 with x0 < x1 and y0 < y1.")
     }
     .Ok(move o)
 }
@@ -499,6 +534,150 @@ priv fn raster_tri(
     }
 }
 
+priv fn grow_v3(mut bmin: Vec3, mut bmax: Vec3, p: Vec3) {
+    bmin = v3(std.f64.min(bmin.x, p.x), std.f64.min(bmin.y, p.y), std.f64.min(bmin.z, p.z))
+    bmax = v3(std.f64.max(bmax.x, p.x), std.f64.max(bmax.y, p.y), std.f64.max(bmax.z, p.z))
+}
+
+priv fn grow_2d_nm(mut bmin: Vec3, mut bmax: Vec3, x_nm: f64, y_nm: f64, pad_nm: f64, back_y: f64, front_y: f64) {
+    let x0 = (x_nm - pad_nm) * 1e-9
+    let x1 = (x_nm + pad_nm) * 1e-9
+    let z0 = (y_nm - pad_nm) * 1e-9
+    let z1 = (y_nm + pad_nm) * 1e-9
+    grow_v3(mut bmin, mut bmax, v3(x0, back_y, z0))
+    grow_v3(mut bmin, mut bmax, v3(x1, front_y, z1))
+}
+
+priv fn norm_rad(a: f64) -> f64 {
+    let two_pi = 6.283185307179586
+    let r = a - two_pi * std.f64.floor(a / two_pi)
+    if r < 0.0 { r + two_pi } else { r }
+}
+
+/// Expand bounds with a 3-point circular arc, including any cardinal (0/90/180/270 deg) extrema on the sweep.
+priv fn grow_arc_nm(mut bmin: Vec3, mut bmax: Vec3, ac: kicad_cli.model.GrArc, back_y: f64, front_y: f64) {
+    let hw = ac.width_nm.to_f64() * 0.5
+    let (x1, y1) = (ac.x1.to_f64(), ac.y1.to_f64())
+    let (mx, my) = (ac.mx.to_f64(), ac.my.to_f64())
+    let (x2, y2) = (ac.x2.to_f64(), ac.y2.to_f64())
+    grow_2d_nm(mut bmin, mut bmax, x1, y1, hw, back_y, front_y)
+    grow_2d_nm(mut bmin, mut bmax, mx, my, hw, back_y, front_y)
+    grow_2d_nm(mut bmin, mut bmax, x2, y2, hw, back_y, front_y)
+    let (cx, cy) = if ac.centre is .Some(c) {
+        (c.x.to_f64(), c.y.to_f64())
+    } else {
+        let d = 2.0 * (x1 * (my - y2) + mx * (y2 - y1) + x2 * (y1 - my))
+        if std.f64.abs(d) < 1e-6 { return }
+        let a2 = x1 * x1 + y1 * y1
+        let b2 = mx * mx + my * my
+        let c2 = x2 * x2 + y2 * y2
+        ((a2 * (my - y2) + b2 * (y2 - y1) + c2 * (y1 - my)) / d,
+         (a2 * (x2 - mx) + b2 * (x1 - x2) + c2 * (mx - x1)) / d)
+    }
+    let r = std.f64.hypot(x1 - cx, y1 - cy)
+    if r <= 0.0 { return }
+    let a1 = norm_rad(std.f64.atan2(y1 - cy, x1 - cx))
+    let am = norm_rad(std.f64.atan2(my - cy, mx - cx))
+    let a2 = norm_rad(std.f64.atan2(y2 - cy, x2 - cx))
+    let ccw_m = norm_rad(am - a1)
+    let ccw_2 = norm_rad(a2 - a1)
+    let ccw = ccw_m <= ccw_2
+    let cardinals: [(f64, f64, f64); 4] = [(0.0, cx + r, cy), (1.5707963267948966, cx, cy + r), (3.141592653589793, cx - r, cy), (4.71238898038469, cx, cy - r)]
+    for (ang, px, py) in cardinals {
+        let on_arc = if ccw { norm_rad(ang - a1) <= ccw_2 } else { norm_rad(a1 - ang) <= norm_rad(a1 - a2) }
+        if on_arc { grow_2d_nm(mut bmin, mut bmax, px, py, hw, back_y, front_y) }
+    }
+}
+
+/// World-space bounding box of one focused footprint (2D pads/graphics/zones at board surface + 3D model vertices),
+/// matching KiCad 17.4's `FOOTPRINT::GetBoundingBox(false)` + `raytrace.ExpandItemBounds`.
+priv fn footprint_focus_bounds(
+    scene: kicad_cli.models3d_glb.Scene3d,
+    fp: kicad_cli.model.Footprint,
+    back_y: f64,
+    front_y: f64,
+) -> (Vec3, Vec3) {
+    let bmin = v3(1e30, 1e30, 1e30)
+    let bmax = v3(-1e30, -1e30, -1e30)
+
+    for pad in fp.pads {
+        let rad = pad.angle_mdeg.to_f64() * 1e-3 * DEG2RAD
+        let (c, s) = (std.f64.cos(rad), std.f64.sin(rad))
+        let ox = pad.offset_x.to_f64()
+        let oy = pad.offset_y.to_f64()
+        let cx = pad.x.to_f64() + ox * c + oy * s
+        let cy = pad.y.to_f64() - ox * s + oy * c
+        let hx = std.f64.abs(c) * (pad.sx.to_f64() * 0.5) + std.f64.abs(s) * (pad.sy.to_f64() * 0.5)
+        let hy = std.f64.abs(s) * (pad.sx.to_f64() * 0.5) + std.f64.abs(c) * (pad.sy.to_f64() * 0.5)
+        grow_v3(mut bmin, mut bmax, v3((cx - hx) * 1e-9, back_y, (cy - hy) * 1e-9))
+        grow_v3(mut bmin, mut bmax, v3((cx + hx) * 1e-9, front_y, (cy + hy) * 1e-9))
+        for p in pad.custom_polys {
+            for pt in p.pts { grow_2d_nm(mut bmin, mut bmax, pt.x.to_f64(), pt.y.to_f64(), 0.0, back_y, front_y) }
+        }
+        for ci in pad.custom_circles {
+            let r = std.f64.hypot((ci.ex - ci.cx).to_f64(), (ci.ey - ci.cy).to_f64()) + ci.width_nm.to_f64() * 0.5
+            grow_2d_nm(mut bmin, mut bmax, ci.cx.to_f64(), ci.cy.to_f64(), r, back_y, front_y)
+        }
+        for ln in pad.custom_lines {
+            let hw = ln.width_nm.to_f64() * 0.5
+            grow_2d_nm(mut bmin, mut bmax, ln.x1.to_f64(), ln.y1.to_f64(), hw, back_y, front_y)
+            grow_2d_nm(mut bmin, mut bmax, ln.x2.to_f64(), ln.y2.to_f64(), hw, back_y, front_y)
+        }
+        for ac in pad.custom_arcs {
+            grow_arc_nm(mut bmin, mut bmax, ac, back_y, front_y)
+        }
+    }
+    for ln in fp.lines {
+        let hw = ln.width_nm.to_f64() * 0.5
+        grow_2d_nm(mut bmin, mut bmax, ln.x1.to_f64(), ln.y1.to_f64(), hw, back_y, front_y)
+        grow_2d_nm(mut bmin, mut bmax, ln.x2.to_f64(), ln.y2.to_f64(), hw, back_y, front_y)
+    }
+    for ac in fp.arcs {
+        grow_arc_nm(mut bmin, mut bmax, ac, back_y, front_y)
+    }
+    for cv in fp.curves {
+        let hw = cv.width_nm.to_f64() * 0.5
+        for pt in cv.pts { grow_2d_nm(mut bmin, mut bmax, pt.x.to_f64(), pt.y.to_f64(), hw, back_y, front_y) }
+    }
+    for rc in fp.rects {
+        let hw = rc.width_nm.to_f64() * 0.5
+        grow_2d_nm(mut bmin, mut bmax, rc.x1.to_f64(), rc.y1.to_f64(), hw, back_y, front_y)
+        grow_2d_nm(mut bmin, mut bmax, rc.x2.to_f64(), rc.y2.to_f64(), hw, back_y, front_y)
+    }
+    for ci in fp.circles {
+        let r = std.f64.hypot((ci.ex - ci.cx).to_f64(), (ci.ey - ci.cy).to_f64()) + ci.width_nm.to_f64() * 0.5
+        grow_2d_nm(mut bmin, mut bmax, ci.cx.to_f64(), ci.cy.to_f64(), r, back_y, front_y)
+    }
+    for py in fp.polys {
+        for pt in py.pts { grow_2d_nm(mut bmin, mut bmax, pt.x.to_f64(), pt.y.to_f64(), 0.0, back_y, front_y) }
+        for arc in py.arcs { grow_2d_nm(mut bmin, mut bmax, arc.1.x.to_f64(), arc.1.y.to_f64(), 0.0, back_y, front_y) }
+    }
+    for pt in fp.zone_corners {
+        grow_2d_nm(mut bmin, mut bmax, pt.x.to_f64(), pt.y.to_f64(), 0.0, back_y, front_y)
+    }
+    if bmin.x > bmax.x {
+        grow_2d_nm(mut bmin, mut bmax, fp.x.to_f64(), fp.y.to_f64(), 0.0, back_y, front_y)
+    }
+
+    // Expand with any 3D model meshes placed for this footprint reference.
+    if !fp.refdes.is_empty() {
+        for node in scene.nodes {
+            if node.0 != fp.refdes { continue }
+            let mid = node.1
+            if mid >= scene.meshes.len() { continue }
+            for prim in scene.meshes[mid] {
+                if prim.lines { continue }
+                let nverts = prim.positions.len() / 3
+                for vi in 0..nverts {
+                    let lp = v3(prim.positions[vi * 3].to_f64(), prim.positions[vi * 3 + 1].to_f64(), prim.positions[vi * 3 + 2].to_f64())
+                    grow_v3(mut bmin, mut bmax, m4_point(node.2.view_of(), lp))
+                }
+            }
+        }
+    }
+    (bmin, bmax)
+}
+
 /// Render a `Scene3d` into an RGBA pixel buffer (`RRGGBBAA` u32) and encode as RGBA PNG.
 pub fn render_scene_png(
     scene: kicad_cli.models3d_glb.Scene3d,
@@ -528,12 +707,15 @@ pub fn render_scene_png(
 
     let vm = view_matrix(o.side, o.rotate)
 
-    // Pass 1: compute world-space bounding box of scene (or focus region) and scene center.
+    // Pass 1: compute world-space bounding box of scene (and board substrate Y bounds) and scene center.
     let wmin = v3(1e30, 1e30, 1e30)
     let wmax = v3(-1e30, -1e30, -1e30)
+    let board_y_min = 1e30
+    let board_y_max = -1e30
     for node in scene.nodes {
         let mid = node.1
         if mid >= scene.meshes.len() { continue }
+        let is_pcb = node.0 == "PCB"
         for prim in scene.meshes[mid] {
             if prim.lines { continue }
             let nverts = prim.positions.len() / 3
@@ -542,12 +724,18 @@ pub fn render_scene_png(
                 let wp = m4_point(node.2.view_of(), lp)
                 wmin = v3(std.f64.min(wmin.x, wp.x), std.f64.min(wmin.y, wp.y), std.f64.min(wmin.z, wp.z))
                 wmax = v3(std.f64.max(wmax.x, wp.x), std.f64.max(wmax.y, wp.y), std.f64.max(wmax.z, wp.z))
+                if is_pcb {
+                    board_y_min = std.f64.min(board_y_min, wp.y)
+                    board_y_max = std.f64.max(board_y_max, wp.y)
+                }
             }
         }
     }
     if wmin.x > wmax.x {
         return encode_rgba_png(w.to_u64(), h.to_u64(), pixels.view_of())
     }
+    let back_y = if board_y_min <= board_y_max { board_y_min } else { wmin.y }
+    let front_y = if board_y_min <= board_y_max { board_y_max } else { wmax.y }
 
     let center = v3_scale(v3_add(wmin, wmax), 0.5)
     // Apply --pivot (in cm -> 0.01 m) relative to board center.
@@ -560,8 +748,8 @@ pub fn render_scene_png(
     if !o.focus_bbox.is_empty() {
         if parse_bbox(o.focus_bbox) is .Some((x0, y0, x1, y1)) {
             let m = o.margin_mm * 0.001
-            fmin = v3(x0 * 0.001 - m, wmin.y, y0 * 0.001 - m)
-            fmax = v3(x1 * 0.001 + m, wmax.y, y1 * 0.001 + m)
+            fmin = v3(x0 * 0.001 - m, back_y - m, y0 * 0.001 - m)
+            fmax = v3(x1 * 0.001 + m, front_y + m, y1 * 0.001 + m)
             has_focus = true
         }
     } else if !o.focus.is_empty() {
@@ -570,15 +758,18 @@ pub fn render_scene_png(
             let s = tok.trim()
             if !s.is_empty() { want.push(s.clone()) }
         }
-        let m = o.margin_mm * 0.001 + 0.002
         for fp in board.footprints {
             if want.contains(fp.refdes) {
-                let fx = fp.x.to_f64() * 1e-9
-                let fz = fp.y.to_f64() * 1e-9
-                fmin = v3(std.f64.min(fmin.x, fx - m), wmin.y, std.f64.min(fmin.z, fz - m))
-                fmax = v3(std.f64.max(fmax.x, fx + m), wmax.y, std.f64.max(fmax.z, fz + m))
+                let (pmin, pmax) = footprint_focus_bounds(scene, fp, back_y, front_y)
+                grow_v3(mut fmin, mut fmax, pmin)
+                grow_v3(mut fmin, mut fmax, pmax)
                 has_focus = true
             }
+        }
+        if has_focus {
+            let m = o.margin_mm * 0.001
+            fmin = v3(fmin.x - m, fmin.y - m, fmin.z - m)
+            fmax = v3(fmax.x + m, fmax.y + m, fmax.z + m)
         }
     }
     if has_focus {
@@ -853,7 +1044,10 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
         }
     }
     let stem = stem_of(o.input)
-    let out_template = if o.output.is_empty() { "${stem}.png" } else { o.output.clone() }
+    let out_template = o.output.clone()
+    for (k, v) in o.defined.entries() {
+        out_template = out_template.replace("$${$k}", v)
+    }
     let low_out = out_template.lower()
     if o.kind.is_empty() {
         if low_out.ends_with(".jpg") || low_out.ends_with(".jpeg") {
@@ -864,6 +1058,10 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
             std.sys.Stdio.eprintln("Invalid image format")
             return 1
         }
+    }
+    if o.width <= 0 || o.height <= 0 || o.width > 16384 || o.height > 16384 || o.width * o.height > 67108864 {
+        std.sys.Stdio.eprintln("Invalid image dimensions")
+        return 1
     }
     if o.variants.len() > 1 && !out_template.contains(r#"${VARIANT}"#) {
         std.sys.Stdio.eprintln(r#"When specifying multiple variants, the output path must contain ${VARIANT} to generate separate output files for each variant."#)
@@ -888,8 +1086,8 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
         }
         let board = kicad_cli.model.checked_board(board_src, stem) catch {
             kicad_sexpr.Bad { at } => {
-                std.sys.Stdio.eprintln("error: invalid board at byte $at in ${o.input}")
-                return 1
+                std.sys.Stdio.eprintln("Failed to load board")
+                return 3
             }
         }
         if !o.focus.is_empty() {
@@ -898,7 +1096,12 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
                 if want.is_empty() { continue }
                 let found = false
                 for fp in board.footprints {
-                    if fp.refdes == want { found = true; break }
+                    if fp.refdes != want { continue }
+                    if found {
+                        std.sys.Stdio.eprintln("Ambiguous focus reference '$want'.")
+                        return 1
+                    }
+                    found = true
                 }
                 if !found {
                     std.sys.Stdio.eprintln("Unknown focus reference '$want'.")
@@ -986,4 +1189,37 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
         }
     }
     0
+}
+
+test "footprint_focus_bounds includes pads, graphics, and 3D model vertices" {
+    let src = "(kicad_pcb (version 20240108) (generator \"pcbnew\")\n  (general (thickness 1.6))\n  (layers (0 \"F.Cu\" signal) (31 \"B.Cu\" signal) (44 \"Edge.Cuts\" user) (49 \"F.Fab\" user))\n  (gr_rect (start 0 0) (end 50 50) (layer \"Edge.Cuts\") (width 0.1))\n  (footprint \"Conn\" (layer \"F.Cu\") (at 20 15 0)\n    (property \"Reference\" \"J1\" (at 0 0 0) (layer \"F.SilkS\"))\n    (pad \"1\" smd rect (at -10 0 0) (size 2 4) (layers \"F.Cu\"))\n    (pad \"2\" smd rect (at 10 0 0) (size 2 4) (layers \"F.Cu\"))\n    (fp_line (start -12 -5) (end 12 5) (layer \"F.Fab\") (stroke (width 0.2)))\n  )\n)\n"
+    let board = kicad_cli.model.checked_board(src, "focus") catch { _ => { assert false; return } }
+    assert board.footprints.len() == 1
+    let empty_scene = kicad_cli.models3d_glb.Scene3d {}
+    let (bmin, bmax) = footprint_focus_bounds(empty_scene, board.footprints[0], -0.0008, 0.0008)
+    // Footprint at (20, 15) mm with line from (-12,-5) to (12,5) width 0.2 -> [7.9, 32.1] mm x [9.9, 20.1] mm
+    assert std.f64.abs(bmin.x - 0.0079) < 1e-6 && std.f64.abs(bmax.x - 0.0321) < 1e-6
+    assert std.f64.abs(bmin.z - 0.0099) < 1e-6 && std.f64.abs(bmax.z - 0.0201) < 1e-6
+    assert std.f64.abs(bmin.y - (-0.0008)) < 1e-6 && std.f64.abs(bmax.y - 0.0008) < 1e-6
+
+    // Add a 3D model mesh node for J1 extending up to y=0.015 m (15 mm tall) and x=0.040 m
+    let prim = kicad_cli.models3d_glb.GlbPrim {
+        positions: [0.005f32, 0.0f32, 0.010f32, 0.040f32, 0.015f32, 0.025f32],
+        normals: [], indices: [], r: 0.5f32, g: 0.5f32, b: 0.5f32, a: 1.0f32, metallic: 0.0f32, roughness: 0.5f32,
+    }
+    let scene = kicad_cli.models3d_glb.Scene3d {
+        meshes: [[prim]],
+        nodes: [("J1", 0u64, [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0])],
+    }
+    let (mmin, mmax) = footprint_focus_bounds(scene, board.footprints[0], -0.0008, 0.0008)
+    assert std.f64.abs(mmin.x - 0.005) < 1e-6 && std.f64.abs(mmax.x - 0.040) < 1e-6
+    assert std.f64.abs(mmax.y - 0.015) < 1e-6 && std.f64.abs(mmax.z - 0.025) < 1e-6
+
+    // Arc whose 0-deg / 90-deg cardinal extrema extend beyond start, mid, and end:
+    // circle center (0, 0), radius 10 mm, start (-6, 8) -> mid (7.071, 7.071) -> end (8, -6) sweeps past (0, 10) and (10, 0).
+    let arc_src = "(kicad_pcb (version 20240108) (generator \"pcbnew\")\n  (general (thickness 1.6))\n  (layers (0 \"F.Cu\" signal) (44 \"Edge.Cuts\" user) (49 \"F.Fab\" user))\n  (gr_rect (start -20 -20) (end 20 20) (layer \"Edge.Cuts\") (width 0.1))\n  (footprint \"ArcPart\" (layer \"F.Cu\") (at 0 0 0)\n    (property \"Reference\" \"A1\" (at 0 0 0) (layer \"F.SilkS\"))\n    (fp_arc (start -6 8) (mid 7.071068 7.071068) (end 8 -6) (layer \"F.Fab\") (stroke (width 0)))\n  )\n)\n"
+    let ab = kicad_cli.model.checked_board(arc_src, "arc") catch { _ => { assert false; return } }
+    let (amin, amax) = footprint_focus_bounds(empty_scene, ab.footprints[0], -0.0008, 0.0008)
+    assert std.f64.abs(amax.x - 0.010) < 1e-5 && std.f64.abs(amax.z - 0.010) < 1e-5
+    assert std.f64.abs(amin.x - (-0.006)) < 1e-5 && std.f64.abs(amin.z - (-0.006)) < 1e-5
 }

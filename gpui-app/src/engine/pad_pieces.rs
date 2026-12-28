@@ -24,6 +24,11 @@ impl Doc {
         }
         Ok(out)
     }
+    /// The pads of a footprint, as its file has them. None for anything else.
+    pub(super) fn own_pads(&self, id: u64) -> Vec<u64> {
+        let of = |(i, t): (usize, &Raw)| (t.kind == KB_ITEM_PAD && self.ids[i] == id).then(|| self.pieces.of.get(i).copied()).flatten();
+        self.items.iter().enumerate().filter_map(of).filter(|p| *p != 0).collect()
+    }
     /// The footprint of a pad, and which of its pads in the file it is.
     pub(super) fn pad_place(&self, id: u64) -> R<(u64, usize)> {
         let i = self.piece_at(id)?;
@@ -42,6 +47,26 @@ impl Doc {
         let named = if raw.uuid_hi | raw.uuid_lo == 0 { None } else { fp.all("pad").position(own) };
         let place = named.unwrap_or_else(|| self.items[..i].iter().filter(|r| r.kind == KB_ITEM_PAD && r.parent == raw.parent).count());
         Ok((owner, place, fp))
+    }
+    /// Shift one pad by `delta` (in board mm) inside its parent footprint without moving the footprint.
+    pub(super) fn shift_pad(&self, owner: &mut Sexpr, id: u64, delta: XY) -> R<()> {
+        let (_, place_idx) = self.pad_place(id)?;
+        let place = Place::of(owner)?;
+        let pad = owner
+            .items_mut()
+            .iter_mut()
+            .filter(|c| c.key() == "pad")
+            .nth(place_idx)
+            .ok_or("The pad is not in its footprint")?;
+        let local = pad.xy("at").unwrap_or_default();
+        let on_board = place.out(local);
+        let new_local = Place::into(&place, [on_board[0] + delta[0], on_board[1] + delta[1]]);
+        let at = pad.get_mut("at").ok_or("The pad has no place")?;
+        if at.items().len() < 3 {
+            return Err("The pad has no place".into());
+        }
+        at.items_mut()[1..3].clone_from_slice(&new_local.map(num));
+        Ok(())
     }
     /// What the panel shows.
     pub(super) fn pad_properties(&self, id: u64) -> R<Properties> {

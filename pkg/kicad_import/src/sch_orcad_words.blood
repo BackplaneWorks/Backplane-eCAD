@@ -1,0 +1,224 @@
+namespace kicad_import
+
+// The texts drawn in OrCAD symbols. KiCad centers those that have a box by the letters it draws itself, and moves the
+// others for each placed part, by how that one is turned.
+
+/// A text in a symbol, in KiCad's units with y down.
+struct OraWord {
+    unit: u64 = 0, slot: u64 = 0
+    text: str, at: kicad_plot.P, w: i64, h: i64, face: str = "", bold: bool = false, italic: bool = false
+    /// It runs upwards; it has a box, so `at` is its middle, across too with `mid`.
+    upright: bool = false, boxed: bool = false, mid: bool = false
+    spacing: f64 = 1.0, color: i64 = 0
+}
+
+/// What a circle at a text needs that KiCad takes for a degree sign.
+struct OraRound { unit: u64, slot: u64, at: kicad_plot.P, r: i64 }
+
+fn OraPens.label(mut p: OraPens, w: OraWord) -> kicad_plot.Label fails { Broken } {
+    if ora_lower(w.face) == "elephant" { fail broken("") }
+    let k: u64 = 0
+    if !w.face.is_empty() && w.face != "KiCad Font" {
+        k = p.faces.lookup(ora_face_key(w.face, w.bold, w.italic)) ?? 0
+        if k == 0 { fail broken("") }
+    }
+    kicad_plot.Label { text: w.text.clone(), at: w.at, angle: if w.upright { 90.0 } else { 0.0 }, w: w.w, h: w.h, hjust: if w.mid { 0 } else { -1 }, vjust: if w.boxed { 0 } else { -1 }, italic: w.italic, bold: w.bold, face: k, spacing: w.spacing }
+}
+
+/// The box around the letters as they are drawn (EDA_TEXT::GetEffectiveTextShape).
+fn OraPens.ink(mut p: OraPens, w: OraWord) -> OraBBox fails { Broken } {
+    let l = p.label(w)?
+    let pen = kicad_plot.text_pen(0, w.w, w.h, w.bold, 0)
+    let b = OraBBox {}
+    if l.face == 0 {
+        for s in p.font.strokes(l, pen) { b.take(s.a, (pen + 1) / 2); b.take(s.b, (pen + 1) / 2) }
+    } else {
+        for (ring, filled) in p.font.rings(l) { for q in ring { b.take(q, if filled { 0 } else { (pen + 1) / 2 }) } }
+    }
+    if !p.font.trouble.is_empty() { fail broken("") }
+    b
+}
+
+fn OraBBox.take(mut b: OraBBox, p: kicad_plot.P, by: i64) {
+    if !b.valid { b.x1 = p.x - by; b.y1 = p.y - by; b.x2 = p.x + by; b.y2 = p.y + by; b.valid = true; return }
+    b.x1 = std.num.min(b.x1, p.x - by); b.y1 = std.num.min(b.y1, p.y - by); b.x2 = std.num.max(b.x2, p.x + by); b.y2 = std.num.max(b.y2, p.y + by)
+}
+
+/// SCH_TEXT::GetBoundingBox.
+fn OraPens.room(mut p: OraPens, w: OraWord) -> OraBBox fails { Broken } {
+    let l = p.label(w)?
+    l.angle = 0.0
+    let q = p.font.text_box(l, 0, true)
+    if !p.font.trouble.is_empty() { fail broken("") }
+    let b = OraBBox {}
+    for c in [pt(q.x, q.y), pt(q.x + q.w, q.y + q.h)] { b.take(if w.upright { pt(w.at.x + c.y - w.at.y, w.at.y - (c.x - w.at.x)) } else { c }, 0) }
+    b
+}
+
+/// The text of a drawing as KiCad first puts it in the symbol.
+fn OraPens.word(mut p: OraPens, lib: OraLib, prim: OraPrim, color: i64, ox: i64, oy: i64) -> OraWord fails { Broken } {
+    let several = prim.text.contains("\n")
+    let boxed = prim.x1 != prim.x2 || prim.y1 != prim.y2
+    let (w, h) = ora_text_size_xy(lib, prim.font_idx.to_i64(), false)
+    let x = if boxed && !several { (prim.x1 + prim.x2) / 2 } else { prim.x1 }
+    let y = if boxed { (prim.y1 + prim.y2) / 2 } else { prim.y1 }
+    let out = OraWord { text: ora_norm_newlines(prim.text), at: ora_grown(pt(x + ox, y + oy)), w, h, boxed, mid: boxed && !several, color }
+    if prim.font_idx == 0 || prim.font_idx > lib.fonts.len() { return out }
+    let f = lib.fonts[prim.font_idx - 1]
+    out.face = f.face.clone()
+    out.bold = f.bold
+    out.italic = f.italic
+    out.upright = ora_abs(nearest(f.escapement.to_f64() / 900.0)) % 2 == 1
+    if several && f.height != 0 {
+        let usual = nearest(h.to_f64() * 1.68)
+        if usual > 0 { out.spacing = nearest(ora_abs(f.height).to_f64() * 25.4 / 96.0 * 10000.0).to_f64() / usual.to_f64() }
+    }
+    if boxed && f.pitch_and_family & 3 == 1 && f.width != 0 {
+        // Letters of one width fill their box.
+        let b = p.ink(out)?
+        let (wide, high) = (ora_abs(prim.x2 - prim.x1) * ORA_IU_PER_DBU, ora_abs(prim.y2 - prim.y1) * ORA_IU_PER_DBU)
+        let (to_x, to_y) = (std.num.max(ORA_IU_PER_DBU, wide - ora_abs(f.width) * ORA_IU_PER_DBU), nearest(high.to_f64() * 0.7))
+        if b.valid && b.x2 > b.x1 && b.y2 > b.y1 {
+            out.w = nearest(w.to_f64() * to_x.to_f64() / (b.x2 - b.x1).to_f64())
+            out.h = nearest(h.to_f64() * to_y.to_f64() / (b.y2 - b.y1).to_f64())
+            out.at.y += (high - to_y) / 4
+        }
+    }
+    out
+}
+
+fn OraWord.sexpr(w: OraWord) -> str {
+    let font = "(font"
+    if !w.face.is_empty() { font.push(" (face ${quoted(w.face)})") }
+    font.push(" (size ${ora_iu_mm(w.h)} ${ora_iu_mm(w.w)})")
+    if w.spacing != 1.0 { font.push(" (line_spacing ${ora_format_f64_10(w.spacing)})") }
+    if w.bold { font.push(" (bold yes)") }
+    if w.italic { font.push(" (italic yes)") }
+    let (has_c, c) = ora_color_rgb(w.color)
+    if has_c { font.push(" (color $c)") }
+    let just = if w.mid { "" } else if w.boxed { " (justify left)" } else { " (justify left top)" }
+    let turn = if w.upright { "900" } else { "0" }
+    "(text ${quoted(w.text)} (at ${ora_iu_mm(w.at.x)} ${ora_iu_mm(-w.at.y)} $turn) (effects $font)$just))"
+}
+
+/// How a part lies, as far as it moves the texts of its symbol: its turn, and where its corner goes. A turn of -1 is for
+/// symbols that are not placed.
+struct OraLie {
+    turn: i64 = -1, x: i64 = 0, y: i64 = 0
+    /// Shapes move with the texts, which makes it another look to KiCad. Texts alone do not count there.
+    signs: bool = false
+}
+
+fn OraLie.same(a: OraLie, b: OraLie) -> bool { a.turn == b.turn && a.x == b.x && a.y == b.y }
+
+fn ora_turned(ori: i64, p: kicad_plot.P) -> kicad_plot.P { ora_orient_transform(ori, 0, 0, 0, 0, p.x, p.y) }
+fn ora_turned_back(ori: i64, p: kicad_plot.P) -> kicad_plot.P {
+    let (a, b) = (ora_turned(ori, pt(1, 0)), ora_turned(ori, pt(0, 1)))
+    pt(a.x * p.x + a.y * p.y, b.x * p.x + b.y * p.y)
+}
+
+/// The circles that KiCad takes for the degree sign of a text, by the number of the text.
+fn ora_degree_signs(items: [Vec<str>], words: [OraWord]) -> Vec<(u64, OraRound)> fails { Broken } {
+    let out: Vec<(u64, OraRound)> = []
+    let rounds: Vec<OraRound> = []
+    for u in 0..items.len() { for i in 0..items[u].len() {
+        if !items[u][i].starts_with("(circle") { continue }
+        let t = kicad_sexpr.tree(items[u][i]) catch { _ => fail broken("") }
+        let r = ora_mm_iu(t.value("radius", 0))?
+        if r > 2 * ORA_IU_PER_DBU { continue }
+        rounds.push(OraRound { unit: u, slot: i, at: pt(ora_mm_iu(t.value("center", 0))?, -ora_mm_iu(t.value("center", 1))?), r })
+    } }
+    if rounds.is_empty() { return out }
+    let spots: Vec<kicad_plot.P> = []
+    for own in items { for s in own {
+        if !s.starts_with("(polyline") { continue }
+        let t = kicad_sexpr.tree(s) catch { _ => fail broken("") }
+        if t.find("pts") is .Some(l) { for q in l.items() { if q.is("xy") { spots.push(ora_iu_point(q)?) } } }
+    } }
+    for k in 0..words.len() { for c in rounds {
+        if spots.any({ q => (q.x - c.at.x) * (q.x - c.at.x) + (q.y - c.at.y) * (q.y - c.at.y) <= c.r * c.r }) { continue }
+        if ora_abs(c.at.x - words[k].at.x) <= words[k].w && ora_abs(c.at.y - words[k].at.y) <= words[k].h { out.push((k, OraRound { unit: c.unit, slot: c.slot, at: c.at, r: c.r })) }
+    } }
+    out
+}
+
+/// Puts the texts of the units into their drawings, each unit as a part that lies like `lies` says shows it.
+fn OraPens.set_words(mut p: OraPens, mut items: Vec<Vec<str>>, words: [OraWord], lies: [OraLie]) fails { Broken } {
+    if words.is_empty() { return }
+    let signs = ora_degree_signs(items, words)?
+    for n in 0..lies.len() {
+        let lie = lies[n].clone()
+        if lies[0..n].any({ l => l.same(lie) }) { continue }
+        let (ori, off_x, off_y) = (lie.turn, lie.x, lie.y)
+        let now = words.to_vec()
+        if ori >= 0 {
+            for k in 0..now.len() {
+                let at = now[k].at
+                if now[k].boxed && !signs.any({ s => s.0 == k }) {
+                    let b = p.ink(now[k])?
+                    if b.valid { now[k].at = pt(if now[k].mid { 2 * at.x - (b.x1 + (b.x2 - b.x1) / 2) } else { at.x }, 2 * at.y - (b.y1 + (b.y2 - b.y1) / 2)) }
+                    continue
+                }
+                let base = nearest(now[k].h.to_f64() * 8.0 / 21.0)
+                now[k].at = ora_turned_back(ori, pt(at.x - off_x * ORA_IU_PER_DBU, -at.y - off_y * ORA_IU_PER_DBU + base))
+                now[k].upright = now[k].upright != (ora_turned(ori, pt(0, 1)).x != 0)
+            }
+            for (k, c) in signs {
+                if !lies[c.unit].same(lie) { continue }
+                let b = p.room(now[k])?
+                let (one, two) = (ora_turned(ori, pt(b.x1, b.y1)), ora_turned(ori, pt(b.x2, b.y2)))
+                let to = ora_turned_back(ori, pt(two.x + c.r + ORA_IU_PER_DBU, one.y + (two.y - one.y) / 2))
+                let t = kicad_sexpr.tree(items[c.unit][c.slot]) catch { _ => fail broken("") }
+                items[c.unit][c.slot] = t.with("center", kicad_sexpr.atoms("center", [ora_iu_mm(to.x), ora_iu_mm(-to.y)])).pretty()
+            }
+        }
+        for w in now { if lies[w.unit].same(lie) { items[w.unit][w.slot] = w.sexpr() } }
+    }
+}
+
+/// Whether a later rectangle hides the underscores of a text, which KiCad then leaves out.
+fn ora_underlines_hidden(all: [OraPrim], i: u64) -> bool {
+    let t = all[i]
+    if t.kind != 8 || !t.text.contains("_") { return false }
+    let (l, r, u, d) = (std.num.min(t.x1, t.x2), std.num.max(t.x1, t.x2), std.num.min(t.y1, t.y2), std.num.max(t.y1, t.y2))
+    for k in i + 1..all.len() {
+        let q = all[k]
+        if q.kind != 1 { continue }
+        let half: i64 = match q.line_width { 0 | 3 => 1, 1 => 2, 2 => 3, _ => 0 }
+        let foot = std.num.max(q.y1, q.y2)
+        if l >= std.num.min(q.x1, q.x2) && r <= std.num.max(q.x1, q.x2) && u >= std.num.min(q.y1, q.y2) && d <= foot && foot - d <= half { return true }
+    }
+    false
+}
+
+/// What of how a part lies counts for the texts of its symbol.
+fn OraState.lie_of(mut st: OraState, mut pens: OraPens, units: [OraUnitInfo], ori: i64, off: kicad_plot.P) -> OraLie fails { Broken } {
+    let (some, free) = (false, false)
+    for u in units {
+        let (ok, def) = ora_get_sym_def(st.syms, u.sym_name, u.sym_variant)
+        if !ok { continue }
+        for p in def.primitives { p.look_for_words(mut some, mut free) }
+    }
+    if !some { return OraLie {} }
+    if !free { return OraLie { turn: 0 } }
+    let key = ""
+    for u in units { key.push("${u.sym_name}\n${u.sym_variant}\n") }
+    if !st.signed.contains(key) {
+        let drawn: Vec<Vec<str>> = []
+        let words: Vec<OraWord> = []
+        for u in units {
+            let items: Vec<str> = []
+            let (ok, def) = ora_get_sym_def(st.syms, u.sym_name, u.sym_variant)
+            if ok { for p in def.primitives { ora_build_sym_prim_sexprs(mut pens, st.lib, p, def.color, 0, 0, mut items, mut words)? } }
+            drawn.push(items)
+        }
+        st.signed.insert(key.clone(), !ora_degree_signs(drawn, words)?.is_empty())
+    }
+    OraLie { turn: ori, x: off.x, y: off.y, signs: st.signed.lookup(key) ?? false }
+}
+
+fn OraPrim.look_for_words(p: OraPrim, mut some: bool, mut free: bool) {
+    if p.kind == 8 && !p.text.is_empty() { some = true; if p.x1 == p.x2 && p.y1 == p.y2 { free = true } }
+    if p.kind == 4 && ora_abs(p.x2 - p.x1) <= 4 && ora_abs(p.y2 - p.y1) <= 4 { free = true }
+    for c in p.children { c.look_for_words(mut some, mut free) }
+}

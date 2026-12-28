@@ -1,0 +1,334 @@
+/// The board of a VRML file: its body, copper, paste, solder mask, plated holes and silkscreen in the colours of its
+/// stackup. EXPORTER_PCB_VRML::writeLayers.
+namespace kicad_cli.vrml_layers
+
+/// Nanometres in one unit of the file, a tenth of an inch, before the scale about everything.
+priv const UNIT: f64 = 2540000.0
+/// Half of what KiCad keeps layers apart by.
+priv const APART: f64 = 0.0125
+
+@derive(Copy)
+struct Tint { r: f64, g: f64, b: f64, a: f64 }
+
+struct Tints { silk: [Tint; 2], mask: [Tint; 2], paste: Tint, finish: Tint, body: Tint }
+
+priv fn tint(r: f64, g: f64, b: f64, a: f64) -> Tint { Tint { r: r / 255.0, g: g / 255.0, b: b / 255.0, a } }
+
+priv fn mask_tint(name: str) -> Option<Tint> {
+    let c: (f64, f64, f64) = match name {
+        "Not specified" | "Green" => (20.0, 51.0, 36.0),
+        "Light Green" => (91.0, 168.0, 12.0),
+        "Saturated Green" => (13.0, 104.0, 11.0),
+        "Red" => (181.0, 19.0, 21.0),
+        "Light Red" => (210.0, 40.0, 14.0),
+        "Red/Orange" => (239.0, 53.0, 41.0),
+        "Blue" => (2.0, 59.0, 162.0),
+        "Light Blue 1" => (54.0, 79.0, 116.0),
+        "Light Blue 2" => (61.0, 85.0, 130.0),
+        "Green/Blue" => (21.0, 70.0, 80.0),
+        "Black" => (11.0, 11.0, 11.0),
+        "White" => (245.0, 245.0, 245.0),
+        "Purple" => (32.0, 2.0, 53.0),
+        "Light Purple" => (119.0, 31.0, 91.0),
+        "Yellow" => (194.0, 195.0, 0.0),
+        _ => return .None
+    }
+    .Some(tint(c.0, c.1, c.2, 0.83))
+}
+
+priv fn silk_tint(name: str) -> Option<Tint> {
+    match name {
+        "Not specified" | "White" => .Some(tint(245.0, 245.0, 245.0, 1.0)),
+        "Green" | "Red" | "Blue" | "Black" | "Purple" | "Yellow" => .Some(Tint { a: 1.0, ..mask_tint(name)? }),
+        _ => .None
+    }
+}
+
+priv fn body_tint(name: str) -> Option<Tint> {
+    match name {
+        "FR4 natural, dark" => .Some(tint(51.0, 43.0, 22.0, 0.83)),
+        "FR4 natural" => .Some(tint(109.0, 116.0, 75.0, 0.83)),
+        "PTFE natural" => .Some(tint(252.0, 252.0, 250.0, 0.9)),
+        "Polyimide" => .Some(tint(205.0, 130.0, 0.0, 0.68)),
+        "Phenolic natural" => .Some(tint(92.0, 17.0, 6.0, 0.9)),
+        "Brown 1" | "Brown 3" => .Some(tint(146.0, 99.0, 47.0, 0.83)),
+        "Brown 2" => .Some(tint(160.0, 123.0, 54.0, 0.83)),
+        "Aluminum" => .Some(tint(213.0, 213.0, 213.0, 1.0)),
+        _ => .None
+    }
+}
+
+/// The colours a stackup gives a board. A name KiCad's exporter does not know is black.
+priv fn tints(stack: kicad_plot.Stackup) -> Tints {
+    let silk = Tint { r: 0.94, g: 0.94, b: 0.94, a: 1.0 }
+    let mask = Tint { r: 0.08, g: 0.2, b: 0.14, a: 0.83 }
+    let out = Tints {
+        silk: [silk, silk], mask: [mask, mask], paste: Tint { r: 0.5, g: 0.5, b: 0.5, a: 1.0 },
+        finish: Tint { r: 0.75, g: 0.61, b: 0.23, a: 1.0 }, body: Tint { r: 0.43, g: 0.45, b: 0.3, a: 0.9 }
+    }
+    let body: Option<Tint> = .None
+    // A stackup that leaves out a layer leaves it KiCad's usual colour. A board without one has the lines of a new board,
+    // and one without a setup section none at all.
+    let lines: Vec<kicad_plot.StackLine> = if stack.known { stack.written ?? stack.lines } else { [] }
+    for line in lines {
+        let name = if line.plies.is_empty() { "" } else { line.plies[0].color.clone() }
+        let known = if line.kind == .Silk { silk_tint(name) } else if line.kind == .Mask { mask_tint(name) } else { body_tint(name) }
+        let c = known ?? Tint { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+        if name.starts_with("#") {
+            let q = kicad_plot.color_parts(name)
+            c = tint(q.0.to_f64(), q.1.to_f64(), q.2.to_f64(), q.3.to_f64() / 255.0)
+        }
+        match line.kind {
+            .Silk => out.silk[if line.layer == .Some(kicad_plot.F_SILK) { 0u64 } else { 1u64 }] = c,
+            .Mask => out.mask[if line.layer == .Some(kicad_plot.F_MASK) { 0u64 } else { 1u64 }] = c,
+            .Dielectric => {
+                let now = if body is .Some(b) {
+                    // The one below shows as far as this one covers it.
+                    Tint { r: c.r * c.a + b.r * (1.0 - c.a), g: c.g * c.a + b.g * (1.0 - c.a), b: c.b * c.a + b.b * (1.0 - c.a), a: b.a }
+                } else { c }
+                now.a += (1.0 - now.a) * c.a / 2.0
+                body = .Some(now)
+            }
+            _ => {}
+        }
+    }
+    if body is .Some(b) { out.body = b }
+    let f = stack.finish
+    if f.ends_with("OSP") { out.finish = tint(184.0, 115.0, 50.0, 1.0) } else if f.ends_with("IG") || f.ends_with("gold") {
+        out.finish = tint(178.0, 156.0, 0.0, 1.0)
+    } else if f.starts_with("HAL") || f.starts_with("HASL") || f.ends_with("tin") || f.ends_with("nickel") {
+        out.finish = tint(160.0, 160.0, 160.0, 1.0)
+    } else if f.ends_with("silver") { out.finish = tint(213.0, 213.0, 213.0, 1.0) }
+    out
+}
+
+/// KiCad's ambient light of one brightness as the share of a colour that VRML wants.
+pub fn ambient_share(light: f64, r: f64, g: f64, b: f64) -> f64 {
+    std.f64.min(1.0, light / std.f64.max(0.004, 0.212671 * r + 0.71516 * g + 0.072169 * b))
+}
+
+/// The areas of a board ready to be written, and the middle of its edges.
+pub struct Board {
+    areas: kicad_plot.VrmlAreas
+    tints: Tints
+    thickness: f64
+    /// KiCad has the walls of plated holes only in files with links to their models.
+    linked: bool
+}
+
+struct Shape { color: Tint, shine: f64, bright: f64, light: f64, points: std.bytes.Bytes, corners: std.bytes.Bytes, count: u64 }
+
+priv fn num(v: f64) -> str { kicad_cli.models3d_glb.fmt_vrml_f(v) }
+
+priv fn Shape.of(color: Tint, bright: f64, light: f64, shine: f64) -> Shape {
+    Shape { color, shine, bright, light, points: std.bytes.Bytes.new(), corners: std.bytes.Bytes.new(), count: 0 }
+}
+
+priv fn Shape.point(mut s: Shape, p: (i64, i64), at: (i64, i64), z: f64) {
+    s.points.push_str("${num((p.0 - at.0).to_f64() / UNIT)} ${num((at.1 - p.1).to_f64() / UNIT)} ${num(z / 2.54)},\n")
+    s.count += 1
+}
+
+priv fn Shape.face(mut s: Shape, a: u64, b: u64, c: u64) { s.corners.push_str("$a,$b,$c,-1,\n") }
+
+priv fn Shape.lit(s: Shape, v: f64) -> f64 { v * (1.0 - s.bright) + s.bright }
+
+priv fn Shape.write(s: Shape, mut out: std.bytes.Bytes, linked: bool) {
+    if s.corners.len() == 0 { return }
+    let c = s.color
+    let share = if linked { s.light } else { ambient_share(s.light, c.r, c.g, c.b) }
+    out.push_str("Shape {\n appearance Appearance {\n  material Material {\n")
+    out.push_str("   ambientIntensity ${num(share)}\n   diffuseColor ${num(c.r)} ${num(c.g)} ${num(c.b)}\n   emissiveColor 0 0 0\n")
+    out.push_str("   shininess ${num(s.shine)}\n   specularColor ${num(s.lit(c.r))} ${num(s.lit(c.g))} ${num(s.lit(c.b))}\n   transparency ${num(1.0 - c.a)}\n")
+    out.push_str("  }\n }\n geometry IndexedFaceSet {\n  solid TRUE\n  coord Coordinate {\n   point [\n")
+    out.push_bytes(s.points.view_of())
+    out.push_str("   ]\n  }\n  coordIndex [\n")
+    out.push_bytes(s.corners.view_of())
+    out.push_str("  ]\n }\n}\n")
+}
+
+/// The triangles of a polygon with holes. KiCad's own cutter, made for its canvas, can leave slivers open or lay triangles
+/// over each other. The exporter's is exact, so a polygon whose triangles do not add up is halved until they do.
+priv fn exact_cut(poly: Vec<Vec<kicad_plot.P>>, depth: u64, mut out: Vec<pcbnew.triangles.Mesh>) fails { kicad_plot.Unsupported } {
+    if poly.is_empty() || poly[0].len() < 3 { return }
+    let (l, t, r, u) = (poly[0][0].x, poly[0][0].y, poly[0][0].x, poly[0][0].y)
+    for p in poly[0] {
+        l = std.num.min(l, p.x)
+        t = std.num.min(t, p.y)
+        r = std.num.max(r, p.x)
+        u = std.num.max(u, p.y)
+    }
+    // The cutter cannot square lengths of more than two metres.
+    if depth > 0 && std.num.max(r - l, u - t) > 1000000000 { return halves(poly, (l, t, r, u), depth, mut out)? }
+    let rings: Vec<Vec<pcbnew.geom.P>> = []
+    let (area, round) = (0.0f64, 0.0f64)
+    for k in 0..poly.len() {
+        let path: Vec<pcbnew.geom.P> = []
+        for i in 0..poly[k].len() {
+            let (p, q) = (poly[k][i], poly[k][(i + 1) % poly[k].len()])
+            path.push(pcbnew.geom.pt(p.x, p.y))
+            round += std.f64.hypot((q.x - p.x).to_f64(), (q.y - p.y).to_f64())
+        }
+        area += std.f64.abs(twice(poly[k])) * (if k == 0 { 1.0 } else { -1.0 })
+        rings.push(move path)
+    }
+    let cut = pcbnew.triangles.cut_set([rings])
+    let covered = 0.0
+    for mesh in cut.meshes {
+        let i: u64 = 0
+        while i + 2 < mesh.corners.len() {
+            let (p, q, r) = (mesh.spots[mesh.corners[i]], mesh.spots[mesh.corners[i + 1]], mesh.spots[mesh.corners[i + 2]])
+            covered += std.f64.abs((q.x - p.x).to_f64() * (r.y - p.y).to_f64() - (r.x - p.x).to_f64() * (q.y - p.y).to_f64())
+            i += 3
+        }
+    }
+    // Corners a nanometre off a line may be left out.
+    if cut.whole && std.f64.abs(covered - area) <= round * 4.0 + 1.0 {
+        out.append_move(cut.meshes)
+        return
+    }
+    if depth == 0 {
+        if !cut.whole { fail kicad_plot.Unsupported { what: "triangles of a VRML layer" } }
+        out.append_move(cut.meshes)
+        return
+    }
+    halves(poly, (l, t, r, u), depth, mut out)?
+}
+
+priv fn halves(poly: Vec<Vec<kicad_plot.P>>, box: (i64, i64, i64, i64), depth: u64, mut out: Vec<pcbnew.triangles.Mesh>) fails { kicad_plot.Unsupported } {
+    let (l, t, r, u) = box
+    let whole = kicad_plot.PolySet { polys: [poly.clone()] }
+    for side in 0..2 {
+        let (x0, y0, x1, y1) = (l, t, r, u)
+        if r - l > u - t { if side == 0 { x1 = (l + r) / 2 } else { x0 = (l + r) / 2 } } else if side == 0 { y1 = (t + u) / 2 } else { y0 = (t + u) / 2 }
+        let half = kicad_plot.PolySet.new()
+        half.add([kicad_plot.P { x: x0, y: y0 }, kicad_plot.P { x: x1, y: y0 }, kicad_plot.P { x: x1, y: y1 }, kicad_plot.P { x: x0, y: y1 }])
+        for part in whole.with(.Intersect, half).polys { exact_cut(part, depth - 1, mut out)? }
+    }
+}
+
+/// An area at a height, seen from above or, not `top`, from below.
+priv fn Shape.plane(mut s: Shape, area: kicad_plot.PolySet, at: (i64, i64), z: f64, top: bool) fails { kicad_plot.Unsupported } {
+    let meshes: Vec<pcbnew.triangles.Mesh> = []
+    for poly in area.polys { exact_cut(poly, 14, mut meshes)? }
+    for mesh in meshes {
+        let base = s.count
+        for p in mesh.spots { s.point((p.x, p.y), at, z) }
+        let i: u64 = 0
+        while i + 2 < mesh.corners.len() {
+            let (a, b, c) = (mesh.corners[i], mesh.corners[i + 1], mesh.corners[i + 2])
+            let (p, q, r) = (mesh.spots[a], mesh.spots[b], mesh.spots[c])
+            // Counterclockwise as seen, where the board has y down.
+            let up = (q.y - p.y).to_f64() * (r.x - p.x).to_f64() > (q.x - p.x).to_f64() * (r.y - p.y).to_f64()
+            if up == top { s.face(base + a, base + b, base + c) } else { s.face(base + a, base + c, base + b) }
+            i += 3
+        }
+    }
+}
+
+priv fn twice(ring: [kicad_plot.P]) -> f64 {
+    let sum = 0.0
+    for i in 0..ring.len() {
+        let (p, q) = (ring[i], ring[(i + 1) % ring.len()])
+        sum += (p.x - ring[0].x).to_f64() * (q.y - ring[0].y).to_f64() - (q.x - ring[0].x).to_f64() * (p.y - ring[0].y).to_f64()
+    }
+    sum
+}
+
+/// The walls round a ring, seen from outside of it or from `within`.
+priv fn Shape.walls(mut s: Shape, ring: [kicad_plot.P], at: (i64, i64), high: f64, low: f64, within: bool) {
+    let n = ring.len()
+    if n < 3 { return }
+    // With y down a positive area runs clockwise as seen from above.
+    let flip = (twice(ring) > 0.0) == within
+    for i in 0..n {
+        let (p, q) = (ring[i], ring[(i + 1) % n])
+        if p.x == q.x && p.y == q.y { continue }
+        let (a, b) = if flip { (p, q) } else { (q, p) }
+        let base = s.count
+        s.point((a.x, a.y), at, low)
+        s.point((b.x, b.y), at, low)
+        s.point((b.x, b.y), at, high)
+        s.point((a.x, a.y), at, high)
+        s.face(base, base + 1, base + 2)
+        s.face(base, base + 2, base + 3)
+    }
+}
+
+/// Reads the board `src` at `path`, and where the middle of its edges is.
+pub fn read(src: str, path: str, linked: bool, defined: [(str, str)]) -> (Board, (i64, i64)) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { kicad_plot.Unsupported } {
+    let options = kicad_plot.BoardOptions { frame: false, drill: 0 }
+    kicad_cli.plot.configure_fonts(mut options)
+    for d in defined { options.vars.insert(d.0.clone(), d.1.clone()) }
+    let plot = kicad_plot.board_from(src.clone(), path, options)?
+    let stack = plot.stackup()?
+    let area = plot.whole_area(true, true)?
+    let (edges, found) = plot.edges_or_box()?
+    if !found { kicad_cli.export3d.say_no_outline("Warning") }
+    let out = Board {
+        areas: plot.vrml_areas(edges, if linked { UNIT } else { 1000000.0 })?,
+        tints: tints(stack), thickness: stack.thickness.to_f64() / 1000000.0, linked
+    }
+    (move out, (area.x + area.w / 2, area.y + area.h / 2))
+}
+
+/// The shapes of a board about `at`, in tenths of an inch.
+pub fn Board.shapes(b: Board, at: (i64, i64)) -> std.bytes.Bytes fails { kicad_plot.Unsupported } {
+    let out = std.bytes.Bytes.with_capacity(65536)
+    let face = b.thickness / 2.0
+    let top = face - APART
+    let c = b.tints
+    // A board thinner than its layers are apart: KiCad leaves its body out of a file with links, and turns it over in others.
+    let thin = b.linked && top <= 0.0
+    top = std.f64.abs(top)
+    let flat = Shape.of(c.body, 0.1, 0.7, 0.01)
+    if !thin {
+        flat.plane(b.areas.body, at, top, true)?
+        flat.plane(b.areas.body, at, -top, false)?
+    }
+    flat.write(mut out, b.linked)
+    let sides = Shape.of(c.body, 0.1, 0.7, 0.01)
+    for poly in b.areas.body.polys {
+        for k in 0..(if thin { 0 } else { poly.len() }) {
+            // Plated holes have a wall of their own there.
+            if b.linked && k > 0 {
+                let of_wells: u64 = 0
+                for p in poly[k] { if b.areas.plated.contains((p.x, p.y)) { of_wells += 1 } }
+                if of_wells * 2 > poly[k].len() { continue }
+            }
+            sides.walls(poly[k], at, top, -top, k > 0)
+        }
+    }
+    sides.write(mut out, b.linked)
+    for (l, area) in b.areas.layers {
+        if l == kicad_plot.F_SILK && b.linked {
+            let wells = Shape.of(c.paste, 0.6, 0.7, 0.7)
+            for poly in b.areas.wells.polys { for k in 0..poly.len() { wells.walls(poly[k], at, face + APART, -face - APART, k == 0) } }
+            wells.write(mut out, true)
+        }
+        let front = l == kicad_plot.F_CU || l == kicad_plot.F_PASTE || l == kicad_plot.F_MASK || l == kicad_plot.F_SILK
+        let side: u64 = if front { 0 } else { 1 }
+        let (s, more) = if l == kicad_plot.F_CU || l == kicad_plot.B_CU { (Shape.of(c.finish, 0.6, 0.7, 0.9), 0.0f64) } else if l == kicad_plot.F_PASTE || l == kicad_plot.B_PASTE {
+            (Shape.of(c.paste, 0.6, 0.7, 0.7), APART)
+        } else if l == kicad_plot.F_MASK || l == kicad_plot.B_MASK { (Shape.of(c.mask[side], 0.3, 0.8, 0.3), APART) } else { (Shape.of(c.silk[side], 0.1, 0.7, 0.02), APART * 6.0) }
+        s.plane(area, at, if front { face + more } else { -face - more }, front)?
+        s.write(mut out, b.linked)
+    }
+    out
+}
+
+priv fn ply_line(color: str) -> kicad_plot.StackLine {
+    kicad_plot.StackLine { kind: .Dielectric, title: "", plies: [kicad_plot.Ply { color: color.clone() }] }
+}
+
+test "colours of a VRML board" {
+    let plain = tints(kicad_plot.Stackup { lines: [], thickness: 1600000 })
+    assert plain.body.a == 0.9 && plain.silk[0].r == 0.94 && plain.finish.g == 0.61
+    let told = tints(kicad_plot.Stackup { lines: [ply_line("Polyimide"), ply_line("Aluminum")], finish: "ENIG", thickness: 1600000 })
+    assert std.f64.abs(told.body.r - 213.0 / 255.0) < 0.000001 && std.f64.abs(told.finish.g - 156.0 / 255.0) < 0.000001
+    // Half of what shows through the first is covered, and then half of the rest.
+    assert std.f64.abs(told.body.a - 0.8944) < 0.000001
+    assert tints(kicad_plot.Stackup { lines: [ply_line("no such")], thickness: 1 }).body.a == 1.0
+    let bare = tints(kicad_plot.Stackup { lines: [ply_line("no such")], thickness: 1, known: false })
+    assert bare.body.r == 0.43 && bare.body.a == 0.9
+}

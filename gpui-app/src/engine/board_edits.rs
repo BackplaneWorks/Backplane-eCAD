@@ -141,10 +141,22 @@ pub(super) fn rotate_ccw(origin: XY, deg: f64) -> impl Fn(XY) -> XY {
     }
 }
 
+/// Before footprints had a `transform`, the outlines of the zones in them and their points were written in board
+/// coordinates, unlike the rest of the footprint.
+pub(super) fn zones_on_board(footprint: &Sexpr) -> bool {
+    footprint.get("transform").is_none()
+}
+/// The outlines of the zones in a footprint and its points, and nothing else.
+pub(super) fn map_zones(footprint: &mut Sexpr, f: &dyn Fn(XY) -> XY) {
+    footprint.items_mut().iter_mut().filter(|c| matches!(c.key(), "zone" | "point")).for_each(|z| map_points(z, f));
+}
+
 pub(super) fn move_to(n: &mut Sexpr, f: &dyn Fn(XY) -> XY) {
     if n.key() == "footprint" {
+        let on_board = zones_on_board(n);
         for c in n.items_mut() {
             match c.key() {
+                "zone" | "point" if on_board => map_points(c, f),
                 "at" => {
                     if let (Some(x), Some(y)) = (c.num(0), c.num(1)) {
                         let p = f([x, y]);
@@ -200,7 +212,7 @@ fn set_angle(at: &mut Sexpr, a: Sexpr) {
     v.truncate(3);
     v.push(a);
 }
-fn map_angle(n: &mut Sexpr, f: impl Fn(f64) -> f64) {
+pub(super) fn map_angle(n: &mut Sexpr, f: impl Fn(f64) -> f64) {
     if let Some(at) = n.get_mut("at") {
         let a = turned(f(at.num(2).unwrap_or(0.)));
         set_angle(at, a);
@@ -356,7 +368,7 @@ pub(super) fn flip_text(n: &mut Sexpr) {
         }
     }
 }
-fn swap_ends(n: &mut Sexpr) {
+pub(super) fn swap_ends(n: &mut Sexpr) {
     if let (Some(a), Some(b)) = (n.xy("start"), n.xy("end")) {
         n.set(list("start", b.map(num)));
         n.set(list("end", a.map(num)));
@@ -407,6 +419,10 @@ pub(super) fn flip_pad(pad: &mut Sexpr) {
 
 /// `FOOTPRINT::Flip` left to right: its frame mirrors top to bottom, then it turns half round.
 pub(super) fn flip_footprint(fp: &mut Sexpr, x: f64, copper: usize) -> R<()> {
+    flip_footprint_with(fp, x, copper, None)
+}
+pub(super) fn flip_footprint_with(fp: &mut Sexpr, x: f64, copper: usize, board_version: Option<i64>) -> R<()> {
+    let on_board = zones_on_board(fp);
     move_to(fp, &|p| [2. * x - p[0], p[1]]);
     let half = |a: f64| 180. - a;
     if let Some(t) = fp.get_mut("transform") {
@@ -464,7 +480,7 @@ pub(super) fn flip_footprint(fp: &mut Sexpr, x: f64, copper: usize) -> R<()> {
             "dimension" => flip_dimension(c, half),
             // FOOTPRINT::Flip mirrors drawings top-to-bottom and then turns the
             // footprint 180 degrees. move_to already reflected the board centre.
-            "image" => pictures::flip_in_footprint(c)?,
+            "image" => pictures::flip_in_footprint_for(c, board_version)?,
             "fp_ellipse" | "fp_ellipse_arc" => {
                 map_points(c, &up);
                 ellipses::mirror(c, Mirror::Vertical);
@@ -474,13 +490,17 @@ pub(super) fn flip_footprint(fp: &mut Sexpr, x: f64, copper: usize) -> R<()> {
                 plates::flip_footprint_table(c);
             }
             "zone" => {
-                map_points(c, &up);
+                // Those on the board were mirrored with the place.
+                if !on_board {
+                    map_points(c, &up);
+                }
                 flip_hatch(c, 0.);
             }
             "fp_arc" => {
                 map_points(c, &up);
                 swap_ends(c);
             }
+            "point" if on_board => {}
             k if k.starts_with("fp_") || k == "point" => map_points(c, &up),
             _ => {}
         }
@@ -519,7 +539,11 @@ fn flip_dimension(n: &mut Sexpr, angle: impl Fn(f64) -> f64) {
     settle_text(n);
 }
 /// Any other board item, left to right about `x`.
+#[cfg(test)]
 fn flip_item(n: &mut Sexpr, x: f64, copper: usize) -> R<()> {
+    flip_item_with(n, x, copper, None)
+}
+fn flip_item_with(n: &mut Sexpr, x: f64, copper: usize, board_version: Option<i64>) -> R<()> {
     let kind = n.key().to_string();
     if matches!(kind.as_str(), "group" | "generated") {
         return Err(format!("A {kind} cannot be flipped yet"));
@@ -536,7 +560,7 @@ fn flip_item(n: &mut Sexpr, x: f64, copper: usize) -> R<()> {
         }
         "gr_text_box" | "table" | "barcode" => plates::flip(n),
         "drill_chart" | "stackup_table" => drill_charts::flip(n),
-        "image" => pictures::mirror(n, Mirror::Horizontal)?,
+        "image" => pictures::mirror_for_board(n, Mirror::Horizontal, board_version)?,
         "gr_ellipse" | "gr_ellipse_arc" => ellipses::mirror(n, Mirror::Horizontal),
         "gr_arc" => swap_ends(n),
         "zone" => flip_hatch(n, 90.),
@@ -698,18 +722,28 @@ pub(super) fn zone(layer: &str, outline: &[XY], spec: &ZoneSpec) -> R<Sexpr> {
         return Err("A zone needs three corners".into());
     }
     let copper = layer.ends_with(".Cu");
-    if spec.keepout.is_none() && spec.layers.iter().any(|l| l.ends_with(".Cu") != copper) {
+    if spec.thieving {
+        if spec.keepout.is_some() {
+            return Err("Copper thieving cannot be a rule area".into());
+        }
+        if !copper {
+            return Err("Copper thieving needs a copper layer".into());
+        }
+    }
+    if spec.keepout.is_none() && !spec.thieving && spec.layers.iter().any(|l| l.ends_with(".Cu") != copper) {
         return Err("A zone is on copper layers or on others, not on both".into());
     }
     let mut n = vec![];
-    if !spec.net.is_empty() && spec.keepout.is_none() && copper {
+    if !spec.net.is_empty() && spec.keepout.is_none() && !spec.thieving && copper {
         n.push(list("net", [quote(&spec.net)]));
     }
     let mut layers = vec![layer.to_string()];
-    layers.extend(spec.layers.iter().filter(|l| *l != layer).cloned());
+    if !spec.thieving {
+        layers.extend(spec.layers.iter().filter(|l| *l != layer).cloned());
+    }
     n.push(list(if layers.len() > 1 { "layers" } else { "layer" }, layers.iter().map(|l| quote(l))));
     n.push(fresh());
-    if !spec.name.is_empty() {
+    if !spec.name.is_empty() && !spec.thieving {
         n.push(list("name", [quote(&spec.name)]));
     }
     n.push(list("hatch", [atom(if spec.keepout.is_some() { "full" } else { "edge" }), num(0.5)]));
@@ -717,7 +751,16 @@ pub(super) fn zone(layer: &str, outline: &[XY], spec: &ZoneSpec) -> R<Sexpr> {
         n.push(list("priority", [num(spec.priority.into())]));
     }
     let gap = list("clearance", [num(if spec.keepout.is_some() { 0. } else { spec.clearance })]);
-    n.push(list("connect_pads", if spec.solid { vec![atom("yes"), gap] } else { vec![gap] }));
+    n.push(list(
+        "connect_pads",
+        if spec.thieving {
+            vec![atom("no"), gap]
+        } else if spec.solid {
+            vec![atom("yes"), gap]
+        } else {
+            vec![gap]
+        },
+    ));
     n.push(list("min_thickness", [num(spec.min_thickness)]));
     if let Some(no) = &spec.keepout {
         let says = |key, no: bool| list(key, [atom(if no { "not_allowed" } else { "allowed" })]);
@@ -733,14 +776,39 @@ pub(super) fn zone(layer: &str, outline: &[XY], spec: &ZoneSpec) -> R<Sexpr> {
         ));
         n.push(list("placement", [list("enabled", [atom("no")]), list("sheetname", [quote("")])]));
     }
-    n.push(list(
-        "fill",
-        [
-            list("thermal_gap", [num(spec.thermal_gap)]),
-            list("thermal_bridge_width", [num(spec.thermal_bridge)]),
-            list("island_removal_mode", [num(0.)]),
-        ],
-    ));
+    if spec.thieving {
+        let thieving_width = spec.min_thickness.max(0.3);
+        let thieving = list(
+            "thieving",
+            [
+                list("type", [atom("dots")]),
+                list("size", [num(0.5)]),
+                list("gap", [num(1.)]),
+                list("width", [num(thieving_width)]),
+                list("stagger", [atom("no")]),
+                list("orientation", [num(0.)]),
+            ],
+        );
+        n.push(list(
+            "fill",
+            [
+                list("mode", [atom("thieving")]),
+                list("thermal_gap", [num(spec.thermal_gap)]),
+                list("thermal_bridge_width", [num(spec.thermal_bridge)]),
+                list("island_removal_mode", [num(0.)]),
+                thieving,
+            ],
+        ));
+    } else {
+        n.push(list(
+            "fill",
+            [
+                list("thermal_gap", [num(spec.thermal_gap)]),
+                list("thermal_bridge_width", [num(spec.thermal_bridge)]),
+                list("island_removal_mode", [num(0.)]),
+            ],
+        ));
+    }
     n.push(list("polygon", [points(outline)?]));
     Ok(list("zone", n))
 }
@@ -818,18 +886,28 @@ impl Doc {
             } else { id }
         };
         match edit {
+            Edit::Mirrored { .. } | Edit::MirroredAbout { .. } => {
+                let (ids, axis) = match edit {
+                    Edit::Mirrored { ids, center, mirror } => (ids, mirrored::Axis::through(*center, *mirror)),
+                    Edit::MirroredAbout { ids, from, to } => (ids, mirrored::Axis::between(*from, *to)?),
+                    _ => unreachable!(),
+                };
+                batch.put = self.mirrored(ids, axis)?;
+                batch.made = (0..batch.put.len()).collect();
+            }
             Edit::Flip { ids, .. } if self.are_sheet_pins(ids) => batch.put = self.staged_pieces(ids, edit)?,
             Edit::Drag { ids, delta } if self.are_sheet_pins(ids) => batch = self.drag_on_sheet(ids, *delta)?,
             Edit::Flip { ids, center, mirror } => {
                 let copper = self.copper();
+                let board_version = board.then(|| self.file_version().ok()).flatten();
                 let (pieces, whole) = self.split_pieces(ids)?;
                 let ids = &if board { self.drawn_items(&whole)? } else { whole };
                 for t in if ids.is_empty() && !pieces.is_empty() { vec![] } else { self.owners(ids)? } {
                     let mut n = self.expression(t)?;
                     match (board, n.key() == "footprint") {
-                        (true, true) => flip_footprint(&mut n, center[0], copper)?,
+                        (true, true) => flip_footprint_with(&mut n, center[0], copper, board_version)?,
                         (true, false) => {
-                            flip_item(&mut n, center[0], copper)?;
+                            flip_item_with(&mut n, center[0], copper, board_version)?;
                             // Its text keeps the angle it gets from left to right, as in KiCad: half a turn back beforehand.
                             if *mirror == Mirror::Vertical && n.key() == "dimension" && let Some(t) = n.get_mut("gr_text") {
                                 map_angle(t, |a| a + 180.);
@@ -854,6 +932,7 @@ impl Doc {
             }
             Edit::Duplicate { ids, delta, numbers } => {
                 let mut copies = HashMap::new();
+                let mut used_zones: Option<HashSet<String>> = None;
                 // Texts of footprints stay behind when there is something else to repeat, as in KiCad.
                 let text = |id: &u64| board && pieces::is_piece(*id) && !pieces::is_pad(*id);
                 let rest: Vec<u64> = ids.iter().copied().filter(|id| !text(id)).collect();
@@ -869,6 +948,13 @@ impl Doc {
                         copies.extend(identity(&n).map(|u| ((t.uuid_hi, t.uuid_lo), u.arg(0))));
                         // The copy is no longer the part the schematic knows.
                         n.items_mut().retain(|c| !matches!(c.key(), "path" | "sheetname" | "sheetfile"));
+                        if n.key() == "zone" {
+                            let used = match used_zones.as_mut() {
+                                Some(u) => u,
+                                None => used_zones.insert(self.board_zone_names()?),
+                            };
+                            super::clipboard::deduplicate_zone_name(&mut n, used);
+                        }
                     } else if n.key() == "symbol" {
                         // The number of this copy of the sheet, which the field need not repeat.
                         match (numbers, self.reference(&n)) {
@@ -921,12 +1007,22 @@ impl Doc {
             }
             Edit::Zone { layer, points, spec } if board => {
                 self.known_layer(layer)?;
-                spec.layers.iter().try_for_each(|l| self.known_layer(l))?;
-                batch.put.push(zone(layer, points, spec)?);
+                if !spec.thieving {
+                    spec.layers.iter().try_for_each(|l| self.known_layer(l))?;
+                }
+                let mut effective = spec.clone();
+                if effective.thieving {
+                    effective.priority = self.next_unique_copper_zone_priority()?;
+                }
+                let built = zone(layer, points, &effective)?;
+                zone_settings::fits(&built, self.file_version()?)?;
+                batch.put.push(built);
             }
             Edit::Graphic { layer, width, shape } if board => {
                 self.known_layer(layer)?;
-                batch.put.push(graphic(layer, *width, shape)?);
+                let built = graphic(layer, *width, shape)?;
+                footprint_format::holds(&built, "kicad_pcb", self.file_version()?)?;
+                batch.put.push(built);
             }
             Edit::Dimension { layer, shape } if board => {
                 self.known_layer(layer)?;
@@ -941,6 +1037,18 @@ impl Doc {
             Edit::Unfill { ids } if board => batch = self.unfill(ids)?,
             Edit::BreakTrack { id, at, grid } if board => batch = self.break_track(*id, *at, *grid)?,
             Edit::Sheet { at, size, name, file, pages } if !board => batch = self.draw_sheet(*at, *size, name, file, pages)?,
+            Edit::SheetFromDesignBlock { at, size, name, file, pages, fields, pins, group } if !board => {
+                batch = self.draw_sheet_from_design_block(
+                    *at,
+                    *size,
+                    name,
+                    file,
+                    pages,
+                    fields,
+                    pins,
+                    group.as_ref().map(|(g, id)| (g.as_str(), id.as_str())),
+                )?;
+            }
             Edit::SheetPin { at, name, shape } if !board => batch = self.sheet_pin(*at, name, shape)?,
             Edit::DropPins { id, names } if !board => {
                 let mut n = self.expression(self.get(*id)?)?;
@@ -957,6 +1065,9 @@ impl Doc {
             Edit::SwapLabels { rows } if !board => batch.put = self.swap_labels(rows)?,
             Edit::PutOn { spots, what } if !board => batch = self.put_on(spots, *what)?,
             Edit::SwapPlaces { ids } if !board => batch = self.swap_places(ids)?,
+            Edit::AlignToGrid { ids, grid_mm, grid_origin } if !board => {
+                batch = self.align_to_grid(ids, *grid_mm, *grid_origin)?;
+            }
             Edit::Unfold { at, size, net, label, turn, points } if !board => {
                 batch.put = vec![self.entry(*at, *size), self.new_label(crate::editors::tools::LabelKind::Local, net, *label, *turn, "")];
                 batch.put.extend(super::placement::wire(points, false)?);
@@ -964,6 +1075,7 @@ impl Doc {
             Edit::Autoplace { ids } if !board => batch = self.autoplace(ids)?,
             Edit::BreakWires { ids, at, to, more, slice } if !board => batch = self.break_wires(ids, *at, &[&[*to], &more[..]].concat(), *slice)?,
             Edit::CutCorners { ids, how } if board => batch = self.cut_corners(ids, *how)?.0,
+            Edit::Recut { id, at, how, unseen } if board => batch = self.recut_batch(*id, *at, *how, *unseen)?,
             Edit::PutTogether { ids, how } if board => batch = self.put_together(ids, *how)?,
             Edit::Convert { ids, to, layer, keep, around } if board => batch = self.convert(ids, to, layer, *keep, *around)?,
             Edit::Mend { ids, how } if board => batch = self.mend(ids, *how)?.0,
@@ -1068,7 +1180,9 @@ impl Doc {
             for (i, ends) in parts.iter().enumerate() {
                 let mut n = n.clone();
                 if i > 0 {
-                    n.set(fresh());
+                    let u = fresh();
+                    batch.born.push((u.arg(0), ids[line]));
+                    n.set(u);
                 }
                 n.set(points(ends)?);
                 batch.put.push(n);
@@ -1085,7 +1199,7 @@ impl Doc {
         }
         Ok(batch)
     }
-    fn owners(&self, ids: &[u64]) -> R<Vec<Raw>> {
+    pub(super) fn owners(&self, ids: &[u64]) -> R<Vec<Raw>> {
         if ids.is_empty() {
             return Err("No items selected".into());
         }
@@ -1096,6 +1210,8 @@ impl Doc {
     pub(super) fn commit_batch(&mut self, actor: &str, label: &str, mut batch: Batch) -> R<Vec<u64>> {
         if self.kind == KB_DOC_BOARD {
             self.settle_groups(&mut batch)?;
+        } else if self.kind == KB_DOC_SCHEMATIC && (!batch.gone.is_empty() || !batch.born.is_empty()) {
+            self.settle_schematic_groups(&mut batch)?;
         }
         let mut keys = vec![];
         for n in &batch.put {
@@ -1115,7 +1231,7 @@ impl Doc {
         status("write", unsafe { api().kb_tx_put(self.h, tx, hi, lo, text.as_ptr(), text.len()) })
     }
     /// `keys` are the ids of what is put, in the same order.
-    pub(super) fn commit_keyed(&mut self, actor: &str, label: &str, mut batch: Batch, keys: Vec<(u64, u64)>, text: fn(&Sexpr) -> String) -> R<Vec<u64>> {
+    pub(super) fn commit_keyed(&mut self, actor: &str, label: &str, mut batch: Batch, mut keys: Vec<(u64, u64)>, text: fn(&Sexpr) -> String) -> R<Vec<u64>> {
         let a = api();
         if self.kind == KB_DOC_BOARD && batch.put.iter().any(|n| n.key() == "zone") {
             self.prepare_zones(&mut batch.put)?;
@@ -1125,12 +1241,58 @@ impl Doc {
         } else {
             Default::default()
         };
+        if self.kind == KB_DOC_SCHEMATIC && !spare.is_empty() {
+            let mut gone_init = batch.gone.clone();
+            for &(hi, lo) in &spare {
+                if !gone_init.iter().any(|g| (g.uuid_hi, g.uuid_lo) == (hi, lo)) {
+                    let mut raw: Raw = unsafe { std::mem::zeroed() };
+                    raw.uuid_hi = hi;
+                    raw.uuid_lo = lo;
+                    gone_init.push(raw);
+                }
+            }
+            let init_len = gone_init.len();
+            let mut settle_batch = Batch {
+                put: std::mem::take(&mut batch.put),
+                gone: gone_init,
+                made: std::mem::take(&mut batch.made),
+                ..Default::default()
+            };
+            self.settle_schematic_groups(&mut settle_batch)?;
+            batch.put = settle_batch.put;
+            batch.made = settle_batch.made;
+            keys = batch
+                .put
+                .iter()
+                .map(|n| {
+                    uuid_words(&identity(n).ok_or("The item has no UUID")?.arg(0))
+                        .ok_or_else(|| "Invalid item UUID".to_string())
+                })
+                .collect::<R<_>>()?;
+            for g in settle_batch.gone.into_iter().skip(init_len) {
+                if !batch.gone.iter().any(|x| (x.uuid_hi, x.uuid_lo) == (g.uuid_hi, g.uuid_lo)) {
+                    batch.gone.push(g);
+                }
+            }
+        }
         let mut turns = vec![];
         if let Some((about, degrees)) = batch.turn {
+            let board_version = (self.kind == KB_DOC_BOARD)
+                .then(|| self.file_version().ok())
+                .flatten();
             for &i in &batch.made {
                 let n = &mut batch.put[i];
                 // The marks of a map are at the holes, and the engine leaves a picture's own angle alone.
-                if pictures::is(n) { pictures::turn(n, about, degrees)? } else if !drills::is_map(n) { turns.push((keys[i], units(degrees)?, units(about[0])?, units(about[1])?)) }
+                if pictures::is(n) {
+                    pictures::turn_for(n, about, degrees, board_version)?;
+                } else if n.key() == "footprint"
+                    && board_version.is_some_and(|v| v < pictures::PICTURE_TRANSFORM_SINCE)
+                    && n.all("image").next().is_some()
+                {
+                    rotate_footprint_with(n, about, degrees, board_version)?;
+                } else if !drills::is_map(n) {
+                    turns.push((keys[i], units(degrees)?, units(about[0])?, units(about[1])?));
+                }
             }
         }
         let mut tx = 0;
@@ -1264,7 +1426,9 @@ impl Doc {
                     piece.set(points(leg)?);
                 }
                 if k > 0 {
-                    piece.set(fresh());
+                    let u = fresh();
+                    batch.born.push((u.arg(0), self.ids[i]));
+                    piece.set(u);
                 }
                 batch.put.push(piece);
             }
@@ -1273,6 +1437,9 @@ impl Doc {
     }
 
     pub(super) fn set_board_property(&self, n: &mut Sexpr, key: &str, value: &str) -> R<()> {
+        if key == unused_pads::KEY {
+            return unused_pads::set(n, None, value, &self.copper_names());
+        }
         if let Some(field) = n.items_mut().iter_mut().find(|c| c.key() == "property" && c.arg(0) == key) {
             *field.items_mut().get_mut(2).ok_or("Missing property value")? = quote(value);
             field.items_mut().retain(|c| c.key() != "render_cache");
@@ -1287,15 +1454,22 @@ impl Doc {
         if new {
             self.may_name_net(value)?;
         }
-        if let Some(mut d) = dimensions::Dimension::read(n) {
+        // The letters of a dimension are set like those of any text.
+        if let Some(text) = n.get_mut("gr_text").filter(|_| kind == "dimension" && !dimensions::FIXED.contains(&key)) {
+            if plates::words::set(text, key, value, self.file_version().unwrap_or(0))? {
+                if let Some(mut d) = dimensions::Dimension::read_as(n, self.plain_pens()) {
+                    d.settle();
+                    d.write(n);
+                }
+                return Ok(());
+            }
+        }
+        if let Some(mut d) = dimensions::Dimension::read_as(n, self.plain_pens()) {
             if d.set(key, value)? {
                 for v in d.grips().concat() {
                     units(v)?;
                 }
                 d.write(n);
-                if let Some(font) = n.get_mut("gr_text").filter(|_| key == "Text height").and_then(|t| t.get_mut("effects")).and_then(|e| e.get_mut("font")) {
-                    font.set(list("size", [num(d.words.size[1]), num(d.words.size[0])]));
-                }
                 return Ok(());
             }
         }
@@ -1308,7 +1482,7 @@ impl Doc {
                 return Ok(());
             }
         }
-        if plates::words::set(n, key, value, self.file_version().unwrap_or(0))? || plates::set(n, key, value)? || pictures::set(n, key, value)? || ellipses::set(n, key, value)? || drills::set(n, key, value)? || teardrops::set(n, key, value)? || kind == "via" && padstack::set(n, key, value, &self.copper_names(), self.file_version()? >= via_spans::BURIED_SINCE)? {
+        if plates::words::set(n, key, value, self.file_version().unwrap_or(0))? || plates::set(n, key, value)? || shape_looks::set(n, key, value, self.file_version().unwrap_or(0))? || pictures::set_for(n, key, value, Some(self.file_version().unwrap_or(0)))? || ellipses::set(n, key, value)? || drills::set(n, key, value)? || teardrops::set(n, key, value)? || kind == "via" && padstack::set(n, key, value, &self.copper_names(), self.file_version()? >= via_spans::BURIED_SINCE)? {
             return Ok(());
         }
         match key {
@@ -1321,7 +1495,7 @@ impl Doc {
                 let v: f64 = value.trim().trim_end_matches('°').parse().map_err(|_| format!("{value} is not an angle"))?;
                 units(v)?;
                 if part {
-                    set_footprint_angle(n, v)?
+                    set_footprint_angle_with(n, v, Some(self.file_version().unwrap_or(0)))?
                 } else {
                     let was = n.get("at").and_then(|a| a.num(2)).unwrap_or(0.);
                     let origin = anchor(n);
@@ -1465,6 +1639,46 @@ impl Doc {
         Ok(())
     }
 
+    /// KiCad `ZONE_CREATE_HELPER::setUniquePriority` (`zone_create_helper.cpp:55-83`):
+    /// returns the smallest unused priority across all top-level board copper zones,
+    /// skipping rule areas (`(keepout ...)`) and teardrop zones.
+    pub(super) fn next_unique_copper_zone_priority(&self) -> R<u32> {
+        let mut used = std::collections::BTreeSet::new();
+        for t in &self.items {
+            if t.kind != KB_ITEM_ZONE || t.parent != KB_NONE || (t.uuid_hi | t.uuid_lo) == 0 {
+                continue;
+            }
+            let n = self.expression(*t)?;
+            if n.get("keepout").is_some() {
+                continue;
+            }
+            if n.get("attr").and_then(|a| a.get("teardrop")).is_some() {
+                continue;
+            }
+            let has_copper = |c: &Sexpr| {
+                c.items()
+                    .iter()
+                    .skip(1)
+                    .any(|arg| arg.text().ends_with(".Cu"))
+            };
+            if !n.get("layer").is_some_and(has_copper) && !n.get("layers").is_some_and(has_copper) {
+                continue;
+            }
+            let priority = n
+                .get("priority")
+                .and_then(|p| p.num(0))
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .map(|v| v.round() as u32)
+                .unwrap_or(0);
+            used.insert(priority);
+        }
+        let mut priority = 0u32;
+        while used.contains(&priority) {
+            priority = priority.saturating_add(1);
+        }
+        Ok(priority)
+    }
+
     /// What could be edited of an item after these changes, tried on a copy.
     pub(super) fn try_properties(&mut self, id: u64, changes: &[(String, String)]) -> R<Properties> {
         if pieces::is_pad(id) {
@@ -1529,10 +1743,17 @@ impl Doc {
         }
         if let Some(d) = dimensions::Dimension::read(n) {
             for (key, value) in d.properties() {
-                add(key, value);
+                if !matches!(key, "Text width" | "Text height") {
+                    add(key, value);
+                }
+            }
+            for (key, value) in n.get("gr_text").into_iter().flat_map(|t| plates::words::properties(t, self.file_version().unwrap_or(0))) {
+                if !dimensions::FIXED.contains(&key.as_str()) {
+                    add(&key, value);
+                }
             }
         }
-        for (key, value) in plates::properties(n).into_iter().chain(pictures::properties(n)).chain(ellipses::properties(n)).chain(drills::properties(n)) {
+        for (key, value) in plates::properties(n).into_iter().chain(pictures::properties_for(n, self.is_legacy_picture_dpi())).chain(ellipses::properties(n)).chain(drills::properties(n)).chain(shape_looks::properties(n)) {
             add(&key, value);
         }
         match kind {
@@ -1621,10 +1842,13 @@ fn anchor(n: &Sexpr) -> Option<XY> {
 /// Pictures, barcodes and dimensions of a footprint are written in board coordinates. Turn them `by` degrees
 /// about where it was, and take them to where it is now.
 pub(super) fn carry(fp: &mut Sexpr, was: XY, by: f64, now: XY) -> R<()> {
+    carry_with(fp, was, by, now, None)
+}
+pub(super) fn carry_with(fp: &mut Sexpr, was: XY, by: f64, now: XY, board_version: Option<i64>) -> R<()> {
     let along = [now[0] - was[0], now[1] - was[1]];
     for c in fp.items_mut() {
         match c.key() {
-            "image" => pictures::turn(c, was, by)?,
+            "image" => pictures::turn_in_footprint_for(c, was, by, board_version)?,
             "barcode" => {
                 map_points(c, &rotate_ccw(was, by));
                 map_angle(c, |a| a + by);
@@ -1656,7 +1880,32 @@ fn settle_text(n: &mut Sexpr) {
     }
 }
 /// Pads and texts store their angle on the board, so they turn with the footprint.
+pub(super) fn rotate_footprint_with(
+    fp: &mut Sexpr,
+    center: XY,
+    degrees: f64,
+    board_version: Option<i64>,
+) -> R<()> {
+    let was = fp
+        .at(&["transform", "rotate"])
+        .and_then(|r| r.num(0))
+        .or_else(|| fp.get("at")?.num(2))
+        .unwrap_or(0.);
+    let origin = anchor(fp);
+    set_footprint_angle_with(fp, was + degrees, board_version)?;
+    if let Some(origin) = origin {
+        let moved = rotate_ccw(center, degrees)(origin);
+        let delta = [moved[0] - origin[0], moved[1] - origin[1]];
+        if delta[0].abs() > 1e-12 || delta[1].abs() > 1e-12 {
+            shift(fp, delta);
+        }
+    }
+    Ok(())
+}
 pub(super) fn set_footprint_angle(fp: &mut Sexpr, angle: f64) -> R<()> {
+    set_footprint_angle_with(fp, angle, None)
+}
+pub(super) fn set_footprint_angle_with(fp: &mut Sexpr, angle: f64, board_version: Option<i64>) -> R<()> {
     let was = fp.at(&["transform", "rotate"]).and_then(|r| r.num(0)).or_else(|| fp.get("at")?.num(2)).unwrap_or(0.);
     let by = angle - was;
     let origin = anchor(fp);
@@ -1666,7 +1915,10 @@ pub(super) fn set_footprint_angle(fp: &mut Sexpr, angle: f64) -> R<()> {
         map_angle(fp, |_| angle);
     }
     if let Some(origin) = origin {
-        carry(fp, origin, by, origin)?;
+        if zones_on_board(fp) {
+            map_zones(fp, &rotate_ccw(origin, by));
+        }
+        carry_with(fp, origin, by, origin, board_version)?;
     }
     for c in fp.items_mut().iter_mut().filter(|c| matches!(c.key(), "pad" | "property" | "fp_text" | "fp_text_box")) {
         if c.key() == "fp_text_box" {

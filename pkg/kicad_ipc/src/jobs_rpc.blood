@@ -64,6 +64,13 @@ priv fn job_from_rc(rc: u8, out_path: str, err_msg: str) -> Reply {
     else { job_err("export failed with exit code $rc") }
 }
 
+/// The same for an export that writes a file a sheet: each one it says it wrote.
+priv fn job_from_files(rc: u8, said: str, out_path: str, err_msg: str) -> Reply {
+    let files = said_files(said)
+    if rc != 0 || files.is_empty() { return job_from_rc(rc, out_path, err_msg) }
+    encode_job_response(JS_SUCCESS, files, "")
+}
+
 // Older jobs omit the document type. The command still fixes the expected
 // kind, and no job may guess between two equally matching live documents.
 priv fn job_doc_index(s: Server, spec: [u8], kind: u64) -> Option<u64> needs { std.sys.Fs } {
@@ -104,7 +111,7 @@ priv fn job_doc_path(s: Server, settings: [u8], want_kind: u64) -> Option<str> n
     .Some(file)
 }
 
-priv fn append_sch_plot_args(mut argv: Vec<str>, ps: [u8], out_path: str) {
+priv fn append_sch_plot_args(mut argv: Vec<str>, ps: [u8], out_path: str, bg_on: bool) {
     if !out_path.is_empty() { argv.push("-o"); argv.push(out_path.clone()) }
     let sheet = text(ps, 1)
     if !sheet.is_empty() { argv.push("--drawing-sheet"); argv.push(sheet) }
@@ -112,7 +119,7 @@ priv fn append_sch_plot_args(mut argv: Vec<str>, ps: [u8], out_path: str) {
     if !font.is_empty() { argv.push("--default-font"); argv.push(font) }
     let variant = text(ps, 3)
     if !variant.is_empty() { argv.push("--variant"); argv.push(variant) }
-    if has(ps, 5) && uint(ps, 5) == 0 { argv.push("--exclude-drawing-sheet") }
+    if uint(ps, 5) == 0 { argv.push("--exclude-drawing-sheet") }
     let pages_f = every(ps, 6)
     if !pages_f.is_empty() {
         let pages = "".clone()
@@ -125,20 +132,24 @@ priv fn append_sch_plot_args(mut argv: Vec<str>, ps: [u8], out_path: str) {
         }
         if !pages.is_empty() { argv.push("--pages"); argv.push(pages) }
     }
-    if uint(ps, 7) != 0 { argv.push("--draw-hop-over") }
+    if uint(ps, 7) == 0 { argv.push("--no-hop-over") }
     if uint(ps, 8) != 0 { argv.push("--black-and-white") }
-    if has(ps, 10) && uint(ps, 10) == 0 { argv.push("--no-background-color") }
+    if !bg_on { argv.push("--no-background-color") }
     let theme = text(ps, 12)
     if !theme.is_empty() { argv.push("--theme"); argv.push(theme) }
 }
 
 
-priv fn run_sch_job(kind: str, sch_path: str, out_path: str, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+priv fn run_sch_job(kind: str, sch_path: str, asked: str, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let out_path = kicad_cli.board_vars.output_path(asked, std.sys.Fs.read_text(sch_path) ?? "", sch_path)
     if kind == "kiapi.schematic.jobs.RunSchematicJobExportNetlist" {
         let fmt_id = uint(body, 2)
+        if fmt_id == 0 || fmt_id > 8 {
+            return refuse(BAD, "RunSchematicJobExportNetlist requires a valid format")
+        }
         let fmt = match fmt_id {
             1 => "kicadxml", 2 => "kicadsexpr", 3 => "orcadpcb2", 4 => "cadstar",
-            5 => "spice", 6 => "spicemodel", 7 => "pads", 8 => "allegro", _ => "kicadsexpr"
+            5 => "spice", 6 => "spicemodel", 7 => "pads", _ => "allegro"
         }
         let argv: Vec<str> = ["--format", fmt, "-o", out_path.clone()]
         let variant = text(body, 3)
@@ -151,27 +162,52 @@ priv fn run_sch_job(kind: str, sch_path: str, out_path: str, body: [u8]) -> Repl
         }
     }
     if kind == "kiapi.schematic.jobs.RunSchematicJobExportBOM" {
+        let flds = part(body, 3)
+        let fld_preset = text(flds, 1)
+        let f_names: Vec<str> = []
+        let f_labels: Vec<str> = []
+        let f_groups: Vec<str> = []
+        for f in every(flds, 2) {
+            if f.wire != 2 { continue }
+            let bf = flds[f.from..f.to]
+            let nm = text(bf, 1)
+            f_names.push(nm.clone())
+            f_labels.push(text(bf, 2))
+            if uint(bf, 3) != 0 { f_groups.push(nm) }
+        }
+        if fld_preset.is_empty() && f_names.is_empty() {
+            return refuse(BAD, "A list of fields fields or a fields preset are required")
+        }
         let argv: Vec<str> = ["sch", "export", "bom", "-o", out_path.clone()]
         let fmt = part(body, 2)
-        let f_delim = text(fmt, 2)
-        if !f_delim.is_empty() { argv.push("--field-delimiter=$f_delim") }
-        let s_delim = text(fmt, 3)
-        if !s_delim.is_empty() { argv.push("--string-delimiter=$s_delim") }
-        let r_delim = text(fmt, 4)
-        if !r_delim.is_empty() { argv.push("--ref-delimiter=$r_delim") }
-        let rr_delim = text(fmt, 5)
-        if !rr_delim.is_empty() { argv.push("--ref-range-delimiter=$rr_delim") }
+        let fmt_preset = text(fmt, 1)
+        if !fmt_preset.is_empty() {
+            argv.push("--format-preset=$fmt_preset")
+        } else {
+            argv.push("--field-delimiter=${text(fmt, 2)}")
+            argv.push("--string-delimiter=${text(fmt, 3)}")
+            argv.push("--ref-delimiter=${text(fmt, 4)}")
+            argv.push("--ref-range-delimiter=${text(fmt, 5)}")
+        }
         if uint(fmt, 6) != 0 { argv.push("--keep-tabs") }
         if uint(fmt, 7) != 0 { argv.push("--keep-line-breaks") }
         if uint(fmt, 8) != 0 { argv.push("--include-byte-order-mark") }
-        let flds = part(body, 3)
+        if !fld_preset.is_empty() { argv.push("--preset=$fld_preset") }
+        if !f_names.is_empty() {
+            argv.push("--fields=${std.text.join(f_names, ",")}")
+            argv.push("--labels=${std.text.join(f_labels, ",")}")
+        }
+        if !f_groups.is_empty() { argv.push("--group-by=${std.text.join(f_groups, ",")}") }
         let sort_f = text(flds, 3)
         if !sort_f.is_empty() { argv.push("--sort-field=$sort_f") }
         if uint(flds, 4) == 2 { argv.push("--sort-descending=true") }
         let flt = text(flds, 5)
         if !flt.is_empty() { argv.push("--filter=$flt") }
+        let fscope = uint(flds, 6)
+        if fscope == 1 { argv.push("--filter-scope=visible") }
+        else if fscope == 2 { argv.push("--filter-scope=all") }
         if uint(body, 4) != 0 { argv.push("--exclude-dnp") }
-        if has(body, 5) && uint(body, 5) == 0 { argv.push("--no-group-symbols=true") }
+        if uint(body, 5) == 0 { argv.push("--no-group-symbols=true") }
         let variant = text(body, 6)
         if !variant.is_empty() { argv.push("--variant"); argv.push(variant) }
         argv.push(sch_path.clone())
@@ -185,30 +221,30 @@ priv fn run_sch_job(kind: str, sch_path: str, out_path: str, body: [u8]) -> Repl
     let argv: Vec<str> = ["sch", "export"]
     if kind == "kiapi.schematic.jobs.RunSchematicJobExportSvg" {
         argv.push("svg")
-        append_sch_plot_args(mut argv, ps, out_path)
+        append_sch_plot_args(mut argv, ps, out_path, uint(ps, 10) != 0)
         argv.push(sch_path.clone())
         provide { std.sys.Stdio.Capture(), std.sys.Process.Test } {
             let rc = kicad_cli.plot.schematic_svg(argv.view_of())
             let err = std.sys.Stdio.Capture.stderr_text() catch { _ => "" }
-            return job_from_rc(rc, out_path, err.trim())
+            return job_from_files(rc, std.sys.Stdio.Capture.stdout_text() ?? "", out_path, err.trim())
         }
     }
     if kind == "kiapi.schematic.jobs.RunSchematicJobExportDxf" {
         argv.push("dxf")
-        append_sch_plot_args(mut argv, ps, out_path)
+        append_sch_plot_args(mut argv, ps, out_path, uint(ps, 10) != 0)
         argv.push(sch_path.clone())
         provide { std.sys.Stdio.Capture(), std.sys.Process.Test } {
             let rc = kicad_cli.plot.schematic_dxf(argv.view_of())
             let err = std.sys.Stdio.Capture.stderr_text() catch { _ => "" }
-            return job_from_rc(rc, out_path, err.trim())
+            return job_from_files(rc, std.sys.Stdio.Capture.stdout_text() ?? "", out_path, err.trim())
         }
     }
     if kind == "kiapi.schematic.jobs.RunSchematicJobExportPdf" {
         argv.push("pdf")
-        append_sch_plot_args(mut argv, ps, out_path)
-        if has(body, 3) && uint(body, 3) == 0 { argv.push("--exclude-pdf-property-popups") }
-        if has(body, 4) && uint(body, 4) == 0 { argv.push("--exclude-pdf-hierarchical-links") }
-        if has(body, 5) && uint(body, 5) == 0 { argv.push("--exclude-pdf-metadata") }
+        append_sch_plot_args(mut argv, ps, out_path, uint(ps, 10) != 0)
+        if uint(body, 3) == 0 { argv.push("--exclude-pdf-property-popups") }
+        if uint(body, 4) == 0 { argv.push("--exclude-pdf-hierarchical-links") }
+        if uint(body, 5) == 0 { argv.push("--exclude-pdf-metadata") }
         argv.push(sch_path.clone())
         provide { std.sys.Stdio.Capture(), std.sys.Process.Test } {
             let rc = kicad_cli.plot.schematic_pdf(argv.view_of())
@@ -218,37 +254,120 @@ priv fn run_sch_job(kind: str, sch_path: str, out_path: str, body: [u8]) -> Repl
     }
     if kind == "kiapi.schematic.jobs.RunSchematicJobExportPs" {
         argv.push("ps")
-        append_sch_plot_args(mut argv, ps, out_path)
+        append_sch_plot_args(mut argv, ps, out_path, uint(ps, 10) != 0)
         argv.push(sch_path.clone())
         provide { std.sys.Stdio.Capture(), std.sys.Process.Test } {
             let rc = kicad_cli.plot.schematic_ps(argv.view_of())
             let err = std.sys.Stdio.Capture.stderr_text() catch { _ => "" }
-            return job_from_rc(rc, out_path, err.trim())
+            return job_from_files(rc, std.sys.Stdio.Capture.stdout_text() ?? "", out_path, err.trim())
         }
     }
     if kind == "kiapi.schematic.jobs.RunSchematicJobExportPng" {
+        if has(body, 3) {
+            let dpi = int(body, 3)
+            if dpi < 72 || dpi > 2400 { return refuse(BAD, "dpi must be between 72 and 2400") }
+        }
         argv.push("png")
-        append_sch_plot_args(mut argv, ps, out_path)
-        let dpi = uint(body, 3)
-        if dpi >= 72 && dpi <= 2400 { argv.push("--dpi"); argv.push("$dpi") }
+        append_sch_plot_args(mut argv, ps, out_path, uint(body, 5) != 0)
+        if has(body, 3) {
+            let dpi = int(body, 3)
+            argv.push("--dpi"); argv.push("$dpi")
+        }
         if uint(body, 4) == 1 { argv.push("--no-antialias") }
         argv.push(sch_path.clone())
         provide { std.sys.Stdio.Capture(), std.sys.Process.Test } {
             let rc = kicad_cli.plot.schematic_png(argv.view_of())
             let err = std.sys.Stdio.Capture.stderr_text() catch { _ => "" }
-            return job_from_rc(rc, out_path, err.trim())
+            return job_from_files(rc, std.sys.Stdio.Capture.stdout_text() ?? "", out_path, err.trim())
         }
     }
     job_err("unsupported schematic job: $kind")
 }
 
+priv fn push_render_vec3(mut argv: Vec<str>, body: [u8], field: u64, flag: str, skip_zero: bool) {
+    if !has(body, field) { return }
+    let v = part(body, field)
+    let (x, y, z) = (double(v, 1), double(v, 2), double(v, 3))
+    if skip_zero && x == 0.0 && y == 0.0 && z == 0.0 { return }
+    argv.push(flag.clone())
+    argv.push("$x,$y,$z")
+}
+
+priv const BOARD_RENDER: str = "kiapi.board.jobs.RunBoardJobExportRender"
+
+priv fn render_request(s: Server, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let settings = part(body, 1)
+    let spec = part(settings, 1)
+    if uint(spec, 1) != 0 && uint(spec, 1) != DOC_PCB { return unhandled(BOARD_RENDER) }
+    let .Some(idx) = job_doc_index(s, spec, DOC_PCB) else {
+        let file = text(spec, 4)
+        return refuse(BAD, "the requested document $file is not open")
+    }
+    let bp = s.docs[idx].path.clone()
+    let now = kicad_doc.render(s.docs[idx].src) catch { kicad_sexpr.Bad { at } => return job_err("an edit left the document malformed at byte $at") }
+    let resolved = kicad_cli.board_vars.output_path(text(settings, 2), now, bp)
+    let at = bp.clone()
+    provide { Lent(move at, move now) } { return export_render(bp, resolved, body) }
+}
+
+priv fn export_render(board_path: str, out_path: str, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let w = uint(body, 5).to_i64()
+    let h = uint(body, 6).to_i64()
+    if w <= 0 || h <= 0 { return job_err("Board export job 'render' failed with exit code 1: Invalid image dimensions\n") }
+    if out_path.ends_with("/") || out_path.ends_with("\\") { return job_err("no file name in $out_path") }
+    let fmt_id = uint(body, 2)
+    let as_kind = if fmt_id == 2 { "jpeg" } else { "png" }
+    let target = if out_path.is_empty() {
+        let leaf = kicad_cli.paths.leaf(board_path)
+        let stem = if leaf.ends_with(".kicad_pcb") { leaf[0..leaf.len() - 10].clone() } else { leaf }
+        let ext = if as_kind == "jpeg" { "jpg" } else { "png" }
+        let view: u64 = match uint(body, 9) { 2 => 1, 3 => 2, 4 => 3, 5 => 4, 6 => 5, _ => 0 }
+        "$stem-$view.$ext"
+    } else { out_path.clone() }
+    let argv: Vec<str> = ["--as", as_kind, "-o", target.clone(), "--width", "$w", "--height", "$h"]
+    let side = match uint(body, 9) {
+        1 => "top", 2 => "bottom", 3 => "left", 4 => "right", 5 => "front", 6 => "back", _ => "top"
+    }
+    argv.push("--side"); argv.push(side)
+    match uint(body, 3) {
+        1 => { argv.push("--quality"); argv.push("basic") }
+        2 => { argv.push("--quality"); argv.push("high") }
+        3 => { argv.push("--quality"); argv.push("user") }
+        _ => {}
+    }
+    match uint(body, 4) {
+        1 => { argv.push("--background"); argv.push("default") }
+        2 => { argv.push("--background"); argv.push("transparent") }
+        3 => { argv.push("--background"); argv.push("opaque") }
+        _ => {}
+    }
+    let preset = text(body, 7)
+    if !preset.is_empty() { argv.push("--preset"); argv.push(preset) }
+    if uint(body, 8) != 0 { argv.push("--use-board-stackup-colors") }
+    let z = double(body, 10)
+    if z > 0.0 && z != 1.0 { argv.push("--zoom"); argv.push("$z") }
+    if uint(body, 11) != 0 { argv.push("--perspective") }
+    push_render_vec3(mut argv, body, 12, "--rotate", true)
+    push_render_vec3(mut argv, body, 13, "--pan", true)
+    push_render_vec3(mut argv, body, 14, "--pivot", true)
+    if uint(body, 16) != 0 { argv.push("--floor") }
+    push_render_vec3(mut argv, body, 19, "--light-top", false)
+    push_render_vec3(mut argv, body, 20, "--light-bottom", false)
+    push_render_vec3(mut argv, body, 21, "--light-camera", false)
+    push_render_vec3(mut argv, body, 22, "--light-side", false)
+    if has(body, 23) {
+        argv.push("--light-side-elevation")
+        argv.push("${uint(body, 23).to_i64()}")
+    }
+    argv.push(board_path.clone())
+    provide { std.sys.Stdio.Capture() } {
+        let rc = kicad_cli.pcb_render.run(argv.view_of())
+        let err = std.sys.Stdio.Capture.stderr_text() catch { _ => "" }
+        if rc == 0 { job_ok("") } else { job_err("Board export job 'render' failed with exit code $rc: $err") }
+    }
+}
+
 priv fn run_board_fab_job(kind: str, board_path: str, out_path: str, body: [u8], folded: bool = false) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
-    if kind == "kiapi.board.jobs.RunBoardJobExportODB" {
-        return job_err("ODB++ export is unverified")
-    }
-    if kind == "kiapi.board.jobs.RunBoardJobExportRender" {
-        return job_err("3D raytracing render is not available headless")
-    }
     if kind == BOARD_3D {
         provide { std.sys.Process.Test } { return export_3d(board_path, out_path, body, folded) }
     }
@@ -263,6 +382,9 @@ priv fn dispatch_jobs_rpc(s: Server, c: Call, body: [u8]) -> Option<Reply> needs
         let out_path = text(settings, 2)
         let .Some(bp) = job_doc_path(s, settings, DOC_PCB) else { return .Some(job_err("no open board document")) }
         return .Some(run_board_fab_job(BOARD_3D, bp, out_path, inner, uint(body, 2) != 0))
+    }
+    if c.kind == BOARD_RENDER {
+        provide { std.sys.Process.Test } { return .Some(render_request(s, body)) }
     }
     if c.kind.starts_with("kiapi.board.jobs.RunBoardJobExport") {
         let settings = part(body, 1)
@@ -613,7 +735,7 @@ priv fn dispatch_jobs_tasks(mut s: Server, c: Call, body: [u8]) -> Option<Reply>
                 return .Some(good(t.result_kind, t.result_body.clone()))
             }
         }
-        return .Some(refuse(INTERNAL, "unknown task token: $tok"))
+        return .Some(refuse(BAD, "unknown task token: $tok"))
     }
     if c.kind == "kiapi.board.tasks.StartRefillZonesTask" {
         let doc = part(body, 1)
@@ -633,7 +755,7 @@ priv fn dispatch_jobs_tasks(mut s: Server, c: Call, body: [u8]) -> Option<Reply>
     }
     if c.kind == "kiapi.board.tasks.StartDrcTask" {
         let doc = part(body, 1)
-        let .Some(idx) = job_doc_index(s, doc, DOC_PCB) else { return .Some(unhandled(c.kind)) }
+        let .Some(idx) = job_doc_index(s, doc, DOC_PCB) else { return .Some(missing_pcb_doc(s, doc, c.kind)) }
         let done = run_drc_for_doc(s, idx, uint(body, 2) != 0, uint(body, 3) != 0, uint(body, 4) != 0)
         return .Some(checked_task(mut s, "drc", "kiapi.board.tasks.DrcTaskResult", done))
     }
@@ -663,4 +785,111 @@ priv fn dispatch_jobs_tasks(mut s: Server, c: Call, body: [u8]) -> Option<Reply>
         return .Some(refuse(BAD, "RunChecks requires frame kind FK_PCB (1) or FK_SCH (2)"))
     }
     .None
+}
+
+test "RunBoardJobExportRender writes PNG and JPEG and refuses invalid dimensions" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty, std.tasks.Tasks.Deterministic } {
+        let board = "(kicad_pcb (version 20240108) (generator \"pcbnew\")\n  (general (thickness 1.6))\n  (layers (0 \"F.Cu\" signal) (31 \"B.Cu\" signal) (44 \"Edge.Cuts\" user))\n  (gr_rect (start 0 0) (end 20 15) (layer \"Edge.Cuts\") (width 0.1))\n)\n"
+        std.sys.Fs.write("/sample.kicad_pcb", std.bytes.of_str(board)) catch { _ => assert false }
+        let s = server("test")
+        assert preload(mut s, "/sample.kicad_pcb").is_none()
+
+        let spec = std.bytes.Bytes.new()
+        put_uint(mut spec, 1, DOC_PCB)
+        put_text(mut spec, 4, "sample.kicad_pcb")
+
+        // 1. PNG render with options
+        let js1 = std.bytes.Bytes.new()
+        put_message(mut js1, 1, spec)
+        put_text(mut js1, 2, "/top.png")
+        let req1 = std.bytes.Bytes.new()
+        put_message(mut req1, 1, js1)
+        put_uint(mut req1, 2, 1) // RF_PNG
+        put_uint(mut req1, 3, 1) // RQ_BASIC
+        put_uint(mut req1, 4, 3) // RBS_OPAQUE
+        put_uint(mut req1, 5, 64)
+        put_uint(mut req1, 6, 48)
+        put_uint(mut req1, 9, 1) // RS_TOP
+        let r1 = dispatch_jobs_rpc(s, Call { kind: "kiapi.board.jobs.RunBoardJobExportRender", client: "", actor: "", arrived: 0, now: 0 }, req1.view_of())
+        let .Some(rep1) = r1 else { assert false; return }
+        assert rep1.code == OK
+        assert uint(rep1.body.view_of(), 1) == JS_SUCCESS
+        assert text(rep1.body.view_of(), 2) == ""
+        let png: std.Vec<u8> = std.sys.Fs.read("/top.png") catch { _ => { assert false; [] } }
+        assert png.len() > 24 && png[0] == 137 && png[1] == 80 && png[2] == 78 && png[3] == 71
+
+        // 2. JPEG render
+        let js2 = std.bytes.Bytes.new()
+        put_message(mut js2, 1, spec)
+        put_text(mut js2, 2, "/bot.jpg")
+        let req2 = std.bytes.Bytes.new()
+        put_message(mut req2, 1, js2)
+        put_uint(mut req2, 2, 2) // RF_JPEG
+        put_uint(mut req2, 5, 48)
+        put_uint(mut req2, 6, 32)
+        put_uint(mut req2, 9, 2) // RS_BOTTOM
+        let r2 = dispatch_jobs_rpc(s, Call { kind: "kiapi.board.jobs.RunBoardJobExportRender", client: "", actor: "", arrived: 0, now: 0 }, req2.view_of())
+        let .Some(rep2) = r2 else { assert false; return }
+        assert rep2.code == OK
+        assert uint(rep2.body.view_of(), 1) == JS_SUCCESS
+        assert text(rep2.body.view_of(), 2) == ""
+        let jpg: std.Vec<u8> = std.sys.Fs.read("/bot.jpg") catch { _ => { assert false; [] } }
+        assert jpg.len() > 16 && jpg[0] == 255 && jpg[1] == 216
+
+        // 3. Zero dimensions -> JS_ERROR
+        let js3 = std.bytes.Bytes.new()
+        put_message(mut js3, 1, spec)
+        put_text(mut js3, 2, "/bad.png")
+        let req3 = std.bytes.Bytes.new()
+        put_message(mut req3, 1, js3)
+        put_uint(mut req3, 2, 1)
+        put_uint(mut req3, 5, 0)
+        put_uint(mut req3, 6, 48)
+        let r3 = dispatch_jobs_rpc(s, Call { kind: "kiapi.board.jobs.RunBoardJobExportRender", client: "", actor: "", arrived: 0, now: 0 }, req3.view_of())
+        let .Some(rep3) = r3 else { assert false; return }
+        assert rep3.code == OK
+        assert uint(rep3.body.view_of(), 1) == JS_ERROR
+        assert text(rep3.body.view_of(), 3) == "Board export job 'render' failed with exit code 1: Invalid image dimensions\n"
+        let .Some(task) = mesh_task(s, BOARD_RENDER, req1.view_of()) else { assert false; return }
+        assert task.render_job
+    }
+}
+
+test "RunSchematicJobExport validates Netlist format, PNG dpi, and BOM fields" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty, std.tasks.Tasks.Deterministic } {
+        let sch = "(kicad_sch (version 20231120) (generator \"eeschema\") (uuid \"00000000-0000-0000-0000-000000000001\") (paper \"A4\") (sheet_instances (path \"/\" (page \"1\"))))\n"
+        std.sys.Fs.write("/sample.kicad_sch", std.bytes.of_str(sch)) catch { _ => assert false }
+        let s = server("test")
+        assert preload(mut s, "/sample.kicad_sch").is_none()
+
+        let spec = std.bytes.Bytes.new()
+        put_uint(mut spec, 1, DOC_SCH)
+        put_text(mut spec, 4, "sample.kicad_sch")
+
+        let js = std.bytes.Bytes.new()
+        put_message(mut js, 1, spec)
+        put_text(mut js, 2, "/out")
+
+        // 1. Netlist with SNF_UNKNOWN (0) -> AS_BAD_REQUEST
+        let req_net = std.bytes.Bytes.new()
+        put_message(mut req_net, 1, js)
+        let .Some(r_net) = dispatch_jobs_rpc(s, Call { kind: "kiapi.schematic.jobs.RunSchematicJobExportNetlist", client: "", actor: "", arrived: 0, now: 0 }, req_net.view_of()) else { assert false; return }
+        assert r_net.code == BAD
+        assert r_net.words == "RunSchematicJobExportNetlist requires a valid format"
+
+        // 2. PNG with out-of-range dpi (20) -> AS_BAD_REQUEST
+        let req_png = std.bytes.Bytes.new()
+        put_message(mut req_png, 1, js)
+        put_int(mut req_png, 3, 20)
+        let .Some(r_png) = dispatch_jobs_rpc(s, Call { kind: "kiapi.schematic.jobs.RunSchematicJobExportPng", client: "", actor: "", arrived: 0, now: 0 }, req_png.view_of()) else { assert false; return }
+        assert r_png.code == BAD
+        assert r_png.words == "dpi must be between 72 and 2400"
+
+        // 3. BOM with neither fields nor preset -> AS_BAD_REQUEST
+        let req_bom = std.bytes.Bytes.new()
+        put_message(mut req_bom, 1, js)
+        let .Some(r_bom) = dispatch_jobs_rpc(s, Call { kind: "kiapi.schematic.jobs.RunSchematicJobExportBOM", client: "", actor: "", arrived: 0, now: 0 }, req_bom.view_of()) else { assert false; return }
+        assert r_bom.code == BAD
+        assert r_bom.words == "A list of fields fields or a fields preset are required"
+    }
 }

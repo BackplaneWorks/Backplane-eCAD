@@ -58,7 +58,9 @@ pub fn run(args: [str]) -> Option<u8> needs { std.sys.Fs, std.sys.Stdio, std.sys
         std.sys.Stdio.eprintln(why)
         return .Some(BAD_INPUT)
     }
-    if flat.parts.is_empty() { return if check { .Some(0) } else { .None } }
+    if flat.parts.is_empty() {
+        return if check { .Some(0) } else { .Some(if write_empty_step(flat.name, output) { 0u8 } else { NO_OUTPUT }) }
+    }
     let steps: Vec<str> = []
     let ids: Vec<str> = []
     let places: Vec<pcbnew.assembly.Pose> = []
@@ -78,8 +80,7 @@ pub fn run(args: [str]) -> Option<u8> needs { std.sys.Fs, std.sys.Stdio, std.sys
         for k in 0..steps.len() {
             let mesh = kicad_cli.multiboard.placed_solid(steps[k], places[k])
             if mesh.tris.is_empty() {
-                let no_bridge = (std.sys.Env.var("BLOOD_KICAD_NO_BRIDGE") ?? "") == "1"
-                if !no_bridge && std.sys.Env.var("BLOOD_KICAD_BRIDGE").is_some() { return .None }
+                if kicad_cli.plot.bridge_enabled() { return .None }
                 std.sys.Stdio.eprintln("error: pcb assembly: cannot check collisions for ${ids[k]}. No mesh from backplane-step2glb. Check that it is installed or set BACKPLANE_STEP2GLB to the executable.")
                 return .Some(FAILED)
             }
@@ -91,6 +92,10 @@ pub fn run(args: [str]) -> Option<u8> needs { std.sys.Fs, std.sys.Stdio, std.sys
         for b in a + 1..solids.len() {
             let least = 0.0
             for (x, y, mm) in flat.apart { if (x == ids[a] && y == ids[b]) || (x == ids[b] && y == ids[a]) { least = std.f64.max(least, mm) } }
+            if flat.parts[a].kind == flat.parts[b].kind && flat.parts[a].source == flat.parts[b].source && same_pose(places[a], places[b]) {
+                said.push("Assembly collision: ${ids[a]} / ${ids[b]} (0.000000 mm)\n")
+                continue
+            }
             let hit = kicad_cli.step.touching(solids[a], solids[b])
             // How far they are apart is only known to be nothing or more than allowed.
             if hit == .Yes { said.push("Assembly collision: ${ids[a]} / ${ids[b]} (0.000000 mm)\n") } else if hit == .Unsure || kicad_cli.step.touching(solids[a], solids[b], least) != .No { return .None }
@@ -99,6 +104,38 @@ pub fn run(args: [str]) -> Option<u8> needs { std.sys.Fs, std.sys.Stdio, std.sys
     if said.is_empty() { return .Some(0) }
     std.sys.Stdio.eprintln(said[0..said.len() - 1].clone())
     .Some(VIOLATIONS)
+}
+
+/// Minimal valid AP214 STEP file with zero solids (matching KiCad's empty assembly export).
+fn write_empty_step(name: str, output: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let label = (if name.is_empty() { "assembly" } else { name }).replace("'", "''")
+    let text = "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('Open CASCADE Model'),'2;1');\nFILE_NAME('$label','2026-01-01T00:00:00',('Author'),('Backplane'),'kicad-blood','kicad-blood','Unknown');\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));\nENDSEC;\nDATA;\n#1 = APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#2);\n#2 = APPLICATION_CONTEXT('core data for automotive mechanical design processes');\n#3 = SHAPE_DEFINITION_REPRESENTATION(#4,#10);\n#4 = PRODUCT_DEFINITION_SHAPE('','',#5);\n#5 = PRODUCT_DEFINITION('design','',#6,#9);\n#6 = PRODUCT_DEFINITION_FORMATION('','',#7);\n#7 = PRODUCT('$label','$label','',(#8));\n#8 = PRODUCT_CONTEXT('',#2,'mechanical');\n#9 = PRODUCT_DEFINITION_CONTEXT('part definition',#2,'design');\n#10 = SHAPE_REPRESENTATION('',(#11),#15);\n#11 = AXIS2_PLACEMENT_3D('',#12,#13,#14);\n#12 = CARTESIAN_POINT('',(0.,0.,0.));\n#13 = DIRECTION('',(0.,0.,1.));\n#14 = DIRECTION('',(1.,0.,0.));\n#15 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#19)) GLOBAL_UNIT_ASSIGNED_CONTEXT((#16,#17,#18)) REPRESENTATION_CONTEXT('Context #1','3D Context with UNIT and UNCERTAINTY') );\n#16 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n#17 = ( NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.) );\n#18 = ( NAMED_UNIT(*) SI_UNIT($,.STERADIAN.) SOLID_ANGLE_UNIT() );\n#19 = UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-07),#16,'distance_accuracy_value','confusion accuracy');\n#20 = PRODUCT_RELATED_PRODUCT_CATEGORY('part',$,(#7));\nENDSEC;\nEND-ISO-10303-21;\n"
+    kicad_cli.paths.write_export(output, text)
+}
+
+fn same_pose(a: pcbnew.assembly.Pose, b: pcbnew.assembly.Pose) -> bool {
+    a.pos.x == b.pos.x && a.pos.y == b.pos.y && a.pos.z == b.pos.z &&
+    a.rot.x == b.rot.x && a.rot.y == b.rot.y && a.rot.z == b.rot.z
+}
+
+fn lexical_norm(path: str) -> str {
+    let p = kicad_cli.paths.portable(path)
+    let abs = p.starts_with("/")
+    let parts: Vec<str> = []
+    for seg in p.split("/") {
+        if seg.is_empty() || seg == "." { continue }
+        if seg == ".." {
+            if !parts.is_empty() && parts[parts.len() - 1] != ".." {
+                let _ = parts.pop() ?? ""
+            } else if !abs {
+                parts.push("..")
+            }
+        } else {
+            parts.push(seg.clone())
+        }
+    }
+    let joined = std.text.join(parts, "/")
+    if abs { "/$joined" } else { joined }
 }
 
 /// A STEP file in millimetres.
@@ -135,7 +172,8 @@ fn flatten_into(m: Manifest, prefix: str, parent: pcbnew.assembly.Pose, mut out:
     for p in parts {
         let at = pcbnew.assembly.compose_pose(parent, p.at)
         let id = if prefix.is_empty() { p.id.clone() } else { "$prefix/${p.id}" }
-        let source = std.path.resolve(if std.path.is_abs_in(std.path.host_flavor(), p.source) { p.source.clone() } else { kicad_cli.paths.join(m.base, p.source) }) catch { _ => fail Unknown {} }
+        let raw_src = if std.path.is_abs_in(std.path.host_flavor(), p.source) { p.source.clone() } else { kicad_cli.paths.join(m.base, p.source) }
+        let source = std.path.resolve(raw_src) catch { _ => lexical_norm(raw_src) }
         if p.kind != "assembly" {
             out.parts.push(Part { id, source, kind: p.kind.clone(), at })
             continue
@@ -225,7 +263,13 @@ fn aligned(from: pcbnew.assembly.Vec3, to: pcbnew.assembly.Vec3) -> pcbnew.assem
 fn load(path: str) -> Manifest needs { std.sys.Fs } fails { Thrown, Unknown } {
     if !(std.sys.Fs.exists(path) ?? false) { fail Thrown { why: "cannot open assembly manifest: $path" } }
     let raw = std.sys.Fs.read_text(path) catch { _ => fail Unknown {} }
-    let m = read(std.json.Value.parse(raw) catch { _ => fail Unknown {} })?
+    let parsed = std.json.Value.parse(raw) catch {
+        _ => {
+            if pcbnew.ems.json_error(std.bytes.of_str(raw)) is .Some(why) { fail Thrown { why } }
+            fail Unknown {}
+        }
+    }
+    let m = read(parsed)?
     m.base = kicad_cli.paths.parent(path)
     m
 }

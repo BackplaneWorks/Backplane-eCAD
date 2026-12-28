@@ -167,7 +167,7 @@ impl Style {
                 ..Self::default()
             };
             style.write(about, n, manner);
-            if let Some(mut dimension) = crate::engine::Dimension::read(n) {
+            if let Some(mut dimension) = crate::engine::Dimension::read_as(n, !manner.wide) {
                 // PCB_DIMENSION_BASE::StyleFromSettings leaves the arrow and extension alone.
                 let d = crate::engine::dimensions::Style::read(defaults);
                 dimension.units = d.units;

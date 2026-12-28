@@ -252,8 +252,16 @@ pub(crate) fn of_part(n: &Sexpr, reference: Option<String>, name: &str) -> Optio
 }
 
 fn assembly_vars(names: &mut HashMap<String, String>, schematic: bool, config: &Value, variant: &str) {
+    // Schematics match variant names exactly (`std::map`); boards ignore case (`FindVariantNameCaseInsensitive`).
     let description = config["schematic"]["variants"].as_array().into_iter().flatten()
-        .find(|v| !variant.is_empty() && v["name"] == variant)
+        .find(|v| {
+            !variant.is_empty()
+                && if schematic {
+                    v["name"] == variant
+                } else {
+                    v["name"].as_str().is_some_and(|n| super::same_variant_name(n, variant))
+                }
+        })
         .and_then(|v| v["description"].as_str()).unwrap_or_default();
     names.insert("VARIANT".into(), variant.into());
     names.insert("VARIANT_DESC".into(), description.into());

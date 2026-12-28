@@ -1,5 +1,7 @@
 //! Safe document boundary between the GPUI editor and Blood.
 
+pub(crate) use blood::{BoardSelectOp, FootprintAttr, GroupOp, GroupPropertiesInfo, HorizJustify, PadSettings, PushPadFilter, SymbolAttr, TableOp, apply_design_block, is_default_variant_name, same_variant_name, select_tools};
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LayerInfo {
     pub id: i32,
@@ -99,6 +101,22 @@ impl Stamp {
     pub(crate) fn of(path: &Path) -> Option<Self> {
         Self::from(&fs::metadata(path).ok()?)
     }
+    /// Whether the engine means this one: it counts the time in ns. Windows has it in steps of 100 ns.
+    fn is(&self, len: u64, ns: i64) -> bool {
+        let at = self.1.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as i64);
+        self.0 == len && at.abs_diff(ns) < if cfg!(windows) { 1_000_000 } else { 1 }
+    }
+    /// One that the engine knew, and that no file has now.
+    fn past(len: u64, ns: i64) -> Self {
+        Self(
+            len,
+            std::time::UNIX_EPOCH + std::time::Duration::from_nanos(ns.max(0) as u64),
+            #[cfg(unix)]
+            0,
+            #[cfg(unix)]
+            0,
+        )
+    }
 }
 
 /// An edit that came through the agent server, or the undo of one.
@@ -136,7 +154,48 @@ fn write(path: &Path, bytes: &[u8]) -> io::Result<Option<Stamp>> {
     write_checked(path, bytes, None)
 }
 
+/// Write a complete file atomically beside `path` and move it into place (never truncates a live
+/// file on failed writes).
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write(path, bytes).map(|_| ())
+}
+
 fn write_checked(path: &Path, bytes: &[u8], expected: Option<Stamp>) -> io::Result<Option<Stamp>> {
+    stage(path, bytes)?.place(path, expected)
+}
+
+/// What is to become a file, complete on the disk beside it. Dropped, it leaves nothing behind.
+struct Staged {
+    tmp: PathBuf,
+    target: PathBuf,
+    stamp: Option<Stamp>,
+    /// Of the file there was, and of this one.
+    permissions: Option<fs::Permissions>,
+}
+impl Staged {
+    /// Puts it in place of the file, unless that is no longer the expected one.
+    fn place(self, path: &Path, expected: Option<Stamp>) -> io::Result<Option<Stamp>> {
+        if expected.is_some() && (Stamp::of(path) != expected || Stamp::of(&self.target) != expected) {
+            return Err(io::Error::other(CHANGED));
+        }
+        // Writing can take long. Whoever protected the file meanwhile is not overruled.
+        if self.permissions.is_some() && fs::metadata(&self.target).ok().map(|m| m.permissions()) != self.permissions {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "The file's permissions changed meanwhile. Save again."));
+        }
+        fs::rename(&self.tmp, &self.target)?;
+        Ok(self.stamp)
+    }
+}
+impl Drop for Staged {
+    fn drop(&mut self) {
+        // Gone already when it was put in place.
+        let _ = fs::remove_file(&self.tmp);
+    }
+}
+const CHANGED: &str = "File changed on disk. Use Save As to keep your edits, or reopen the file.";
+
+/// The slow part of a save. It waits for the disk.
+fn stage(path: &Path, bytes: &[u8]) -> io::Result<Staged> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     if bytes.is_empty() {
@@ -181,26 +240,21 @@ fn write_checked(path: &Path, bytes: &[u8], expected: Option<Stamp>) -> io::Resu
     };
     let result = (|| {
         file.write_all(bytes)?;
-        if let Some(mode) = permissions {
+        if let Some(mode) = permissions.clone() {
             file.set_permissions(mode)?;
         }
         file.sync_all()?;
         drop(file);
-        // Windows finalizes the modification time at close. Check the destination
-        // after staging the bytes so a rewrite during serialization is caught too.
-        let stamp = Stamp::from(&fs::metadata(&tmp)?);
-        if expected.is_some() && (Stamp::of(path) != expected || Stamp::of(&target) != expected) {
-            return Err(io::Error::other(
-                "File changed on disk. Use Save As to keep your edits, or reopen the file.",
-            ));
-        }
-        fs::rename(&tmp, &target)?;
-        Ok(stamp)
+        // Windows finalizes the modification time at close.
+        Ok(Stamp::from(&fs::metadata(&tmp)?))
     })();
-    if result.is_err() {
-        let _ = fs::remove_file(tmp);
+    match result {
+        Ok(stamp) => Ok(Staged { tmp, target, stamp, permissions }),
+        Err(e) => {
+            let _ = fs::remove_file(tmp);
+            Err(e)
+        }
     }
-    result
 }
 
 #[test]
@@ -218,6 +272,30 @@ fn guarded_save_preserves_external_replacements_and_deletions() {
     fs::remove_file(&path).unwrap();
     assert!(write_checked(&path, b"pending", Some(saved)).is_err());
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_protected_while_it_is_written_is_kept() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.data");
+    fs::write(&path, "old").unwrap();
+    let mode = |mode| fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+    mode(0o600);
+    let stamp = Stamp::of(&path);
+    for expected in [stamp, None] {
+        mode(0o600);
+        let staged = stage(&path, b"new").unwrap();
+        mode(0o400);
+        assert!(staged.place(&path, expected).unwrap_err().to_string().contains("permissions"));
+        assert!(stage(&path, b"new").is_err());
+        assert_eq!((fs::read(&path).unwrap(), fs::metadata(&path).unwrap().permissions().mode() & 0o777), (b"old".to_vec(), 0o400));
+    }
+    mode(0o640);
+    stage(&path, b"new").unwrap().place(&path, stamp).unwrap();
+    assert_eq!((fs::read(&path).unwrap(), fs::metadata(&path).unwrap().permissions().mode() & 0o777), (b"new".to_vec(), 0o640));
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
 }
 
 #[test]
@@ -252,6 +330,7 @@ pub(crate) fn ask(name: &str, input: &serde_json::Value) -> Result<serde_json::V
 }
 pub(crate) use blood::pictures::LibraryPictures;
 use serde_json::Value;
+use crate::editors::track_corners::Bend;
 use crate::editors::via_stacks::Stack;
 
 type Properties = Vec<(String, String, bool)>;
@@ -264,13 +343,46 @@ pub struct Document {
     place: Arc<Common>,
     engine: Box<dyn Session + Send>,
     saved: SavePoint,
+    /// The save that `saved` counts from.
+    based: u64,
     /// The file as it was before it was read, or as it was written here.
     stamp: Option<Stamp>,
     /// What agents did through their server, and who lost a claim to the person, not yet told.
     news: Vec<Change>,
     displaced: Vec<String>,
+    /// What the person has to know about the file that was opened, not yet told.
+    notice: Option<String>,
     /// The person's own steps that can be undone and redone.
     steps: steps::Steps,
+}
+
+/// A file being written while its document is worked on. Dropped unfinished, the file stays as it was.
+pub struct Saving {
+    doc: u64,
+    path: PathBuf,
+    text: String,
+    /// The file it takes the place of.
+    expected: Stamp,
+    revision: u64,
+    /// The revision on disk when it was begun. Another one means a later save, or another document in its place,
+    /// whose revisions start anew.
+    based: Option<u64>,
+    staged: Option<Staged>,
+}
+impl Saving {
+    /// Whether it is a save of this open document.
+    pub fn is_of(&self, doc: &Document) -> bool {
+        self.doc == doc.engine.handle()
+    }
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+    /// Waits for the disk; never on the UI thread.
+    pub fn write(&mut self) -> Result<(), String> {
+        let text = std::mem::take(&mut self.text);
+        self.staged = Some(stage(&self.path, text.as_bytes()).map_err(|e| format!("Saving {}: {e}", self.path.display()))?);
+        Ok(())
+    }
 }
 
 /// What the views of one open document have in common.
@@ -281,6 +393,9 @@ struct Common {
     /// The revisions it was opened at and last saved at.
     opened: u64,
     saved: AtomicU64,
+    /// The file of someone else that the person keeps this document over. While that is what is on
+    /// disk, the document is unsaved, also when nothing in it was changed.
+    kept_over: Mutex<Option<Stamp>>,
 }
 /// What can give another view of an open document, for as long as it is open.
 trait Origin: Send + Sync {
@@ -288,6 +403,7 @@ trait Origin: Send + Sync {
     fn text(&self) -> Result<Vec<u8>, String>;
     fn unsaved(&self) -> Result<bool, String>;
     fn handle(&self) -> u64;
+    fn revision(&self) -> Result<u64, String>;
     /// An engine request about it as it stands.
     fn ask(&self, op: &str, input: &Value) -> Result<Value, String>;
 }
@@ -335,6 +451,23 @@ impl SavePoint {
     fn dirty(&self, revision: u64) -> bool {
         self.unreachable || self.observed != revision || !self.changed.is_empty()
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_written_again_at_once_is_another_one() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let at = std::time::UNIX_EPOCH + std::time::Duration::new(1_798_000_000, 800_000);
+    let write = |text: &str, at| {
+        fs::write(file.path(), text).unwrap();
+        file.as_file().set_modified(at).unwrap();
+        Stamp::of(file.path()).unwrap()
+    };
+    let a = write("A", at);
+    let ns = 1_798_000_000_000_800_000;
+    assert!(a.is(1, ns) && Stamp::past(1, ns).is(1, ns) && Stamp::past(1, ns) != a);
+    // As long, and half a millisecond later.
+    assert!(!write("B", at + std::time::Duration::from_micros(500)).is(1, ns));
 }
 
 #[test]
@@ -387,22 +520,39 @@ impl<'a> Actor<'a> {
     }
 }
 
+/// An item as its file has it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Filed {
+    /// "segment", "global_label", …, "line" for a sheet's polyline of two points, and the type of a dimension.
+    pub key: String,
+    pub sort: String,
+    /// Its layers as written, "*.Cu" among them. None on a sheet.
+    pub layers: Vec<String>,
+    /// Where KiCad says it is: the origin of a part, the start of a line, the centre of an arc.
+    pub at: XY,
+}
+
 trait Session {
-    fn route_start(&mut self, path: &Path, at: XY, grid: Option<XY>, layer: &str, reach: f64) -> Result<Start, String>;
+    fn route_start(&mut self, path: &Path, at: XY, grid: Option<XY>, layer: &str, reach: blood::Joining) -> Result<Start, String>;
     fn hold_track(&mut self, ids: &[u64], at: XY, free: bool, alone: bool) -> Result<Option<Held>, String>;
+    fn grab_point(&mut self, ids: &[u64], at: XY, grid: XY) -> Result<XY, String>;
     fn hold_block(&mut self, ids: &[u64], at: XY) -> Result<Option<Held>, String>;
     fn drag_lead(&mut self, held: &Held, to: XY, way: Way) -> Result<Dragged, String>;
     #[allow(clippy::too_many_arguments)]
     fn route_lead(
-        &mut self, net: &str, layer: &str, sizes: blood::Sizes, from: XY, to: XY, raw: XY, straight: bool, way: Way, reach: f64,
+        &mut self, net: &str, layer: &str, sizes: blood::Sizes, from: XY, to: XY, raw: XY, bend: Bend, way: Way, reach: blood::Joining,
     ) -> Result<Lead, String>;
     fn tune_lead(&mut self, path: &Path, at: XY, layer: &str, reach: f64, spec: &TuneSpec) -> Result<Option<Tuned>, String>;
-    fn pair_start(&mut self, path: &Path, at: XY, layer: &str, reach: f64) -> Result<PairStart, String>;
+    /// What became of the tracks that were last optimized.
+    fn optimized(&self) -> blood::OptimizedTracks;
+    fn recut_lead(&mut self, ids: &[u64], at: XY, how: crate::editors::recut::Recut, unseen: u16) -> Result<Option<crate::editors::recut::Lead>, String>;
+    fn pair_start(&mut self, path: &Path, at: XY, grid: Option<XY>, layer: &str, reach: blood::Joining) -> Result<PairStart, String>;
     #[allow(clippy::too_many_arguments)]
     fn pair_lead(
-        &mut self, nets: &Two<String>, leg: &PairLeg, sizes: PairSizes, to: XY, raw: XY, straight: bool, way: Way, reach: f64, vias: Option<&crate::editors::tools::Span>,
+        &mut self, nets: &Two<String>, leg: &PairLeg, sizes: PairSizes, to: XY, raw: XY, straight: bool, way: Way, reach: blood::Joining, vias: Option<&crate::editors::tools::Span>,
     ) -> Result<PairLead, String>;
     fn check_layer_change(&mut self, from: &str, next: &str, pair: Option<&[String; 2]>, span: Option<&crate::editors::tools::Span>, at: XY, anchor: Option<RouteTarget>) -> Result<String, String>;
+    fn sizes_on(&mut self, net: &str, mate: Option<&str>, layer: &str, at: XY) -> Result<Option<Ruled>, String>;
     fn via_fits(&mut self, net: &str, at: XY, sizes: blood::Sizes) -> Result<bool, String>;
     fn span_fits(&mut self, net: &str, at: XY, span: &crate::editors::tools::Span) -> Result<bool, String>;
     fn start_fill(&mut self) -> Result<Fill, String>;
@@ -411,7 +561,11 @@ trait Session {
     fn child(&mut self, address: &str) -> Result<Child, String>;
     fn review(&mut self, focus: &ReviewFocus) -> Result<Review, String>;
     fn uuid(&self, id: u64) -> Result<String, String>;
+    fn filed(&self, id: u64) -> Result<Filed, String>;
     fn ghost(&mut self, edits: &[Edit]) -> Result<Vec<Item>, String>;
+    fn special_clip(&mut self, clip: &str, how: References, no_nets: bool) -> Result<String, String>;
+    fn unseen(&mut self, pins: bool, icons: bool, fields: bool) -> Result<Vec<Item>, String>;
+    fn pin_icons(&self) -> Result<Vec<Item>, String>;
     fn unit_of(&self, id: u64) -> Result<Unit, String>;
     fn sheet_choices(&self, id: u64, key: &str, now: &str) -> Vec<String>;
     fn swappable(&mut self) -> Result<std::sync::Arc<Vec<Swappable>>, String>;
@@ -420,10 +574,14 @@ trait Session {
     fn owner(&self, id: u64) -> Result<u64, String>;
     fn pin_name(&self, id: u64) -> Result<String, String>;
     fn free_ends(&mut self) -> Result<Vec<LooseEnd>, String>;
+    fn mirrorable(&self, ids: &[u64], slanted: bool) -> Result<(Vec<u64>, Skipped), String>;
+    fn out_of_sheet(&self, at: XY) -> Result<Option<f64>, String>;
     fn unit_labels(&mut self, ids: &[u64]) -> Result<Vec<Vec<u64>>, String>;
     fn bus_nets(&mut self, id: u64, near: XY) -> Result<(XY, Vec<String>), String>;
     fn class_net(&mut self, id: u64) -> Result<Option<String>, String>;
+    fn bus_alias_item(&mut self, id: u64) -> Result<Option<BusAliasItem>, String>;
     fn all_nets(&mut self) -> Result<Vec<String>, String>;
+    fn pins_on(&mut self, net: &str) -> Result<Vec<(String, String)>, String>;
     fn claim(
         &mut self,
         actor: Actor<'_>,
@@ -484,6 +642,12 @@ trait Session {
     /// End the claim that refused the person. Gives its holder.
     fn take_over(&mut self) -> Result<String, String>;
     fn mark_saved(&mut self) -> Result<(), String>;
+    /// The file is as the document was at this revision.
+    fn mark_saved_at(&mut self, _revision: u64) -> Result<(), String> { Err("Not supported".into()) }
+    /// The revision that is on disk, whoever saved it. `None` from an engine that cannot tell.
+    fn saved_revision(&self) -> Result<Option<u64>, String> { Ok(None) }
+    /// Whether a document can be edited while its file is written.
+    fn saves_behind(&self) -> bool { false }
     fn zone_read(&mut self, op: &str, input: &Value) -> Result<String, String>;
     fn commit_zones(
         &mut self,
@@ -496,8 +660,17 @@ trait Session {
     fn commit_update(&mut self, actor: &str, update: BoardUpdate) -> Result<Vec<u64>, String>;
     /// Write these items over the ones with the same uuids, in one step.
     fn section(&self, name: &str) -> Result<crate::editors::sexpr::Sexpr, String>;
+    /// The version at the head of a board.
+    fn board_version(&self) -> Result<i64, String> {
+        Err("This is no board".into())
+    }
     fn put_sections(&mut self, actor: &str, label: &str, sections: &[crate::editors::sexpr::Sexpr]) -> Result<(), String>;
     fn put_items(&mut self, actor: &str, label: &str, items: Vec<crate::editors::sexpr::Sexpr>, spare: &[String]) -> Result<(), String>;
+    /// Footprints that say their place in a way the board's format does not have get it as that has it.
+    /// Says what the person has to look at.
+    fn mend_places(&mut self, _actor: &str, _path: &Path) -> Result<Option<String>, String> {
+        Ok(None)
+    }
     fn write_charts(&mut self, _actor: &str) -> Result<(), String> {
         Ok(())
     }
@@ -514,7 +687,7 @@ trait Session {
     fn unrouted(&mut self) -> Result<Vec<Unrouted>, String>;
     fn net_rows(&mut self, path: &Path) -> Result<Vec<NetRow>, String>;
     fn loose(&mut self, ids: &[u64]) -> Result<Vec<Loose>, String>;
-    fn targets(&mut self, net: &str, from: XY) -> Result<Vec<RouteTarget>, String>;
+    fn targets(&mut self, net: &str, from: XY, layer: Option<&str>) -> Result<Vec<RouteTarget>, String>;
     fn connects(&mut self, at: XY) -> Result<bool, String>;
     fn kind(&mut self, id: u64) -> Result<(String, bool), String>;
     fn nets(&mut self) -> Result<Vec<(String, usize)>, String>;
@@ -527,9 +700,179 @@ trait Session {
     fn said(&mut self, ids: &[u64]) -> Result<String, String>;
     fn group_member_at(&self, at: XY, tolerance: f64, scene: &Scene) -> Result<Option<u64>, String>;
     fn parent_group(&self, ids: &[u64], expand: bool) -> Result<Option<(u64, Vec<u64>)>, String>;
+    fn is_group(&self, _id: u64) -> bool {
+        false
+    }
+    fn group_leaves(&self, _ids: &[u64]) -> Vec<u64> {
+        vec![]
+    }
+    fn promote_in_group(&self, ids: &[u64], _entered: Option<u64>) -> Vec<u64> {
+        ids.to_vec()
+    }
+    fn promote_contained_in_group(
+        &self,
+        ids: &[u64],
+        _entered: Option<u64>,
+        _group_fits: &dyn Fn(u64, &[(u64, usize)]) -> bool,
+    ) -> Vec<u64> {
+        ids.to_vec()
+    }
+    fn enter_group_target(&self, _ids: &[u64], _entered: Option<u64>) -> Option<u64> {
+        None
+    }
+    fn group_op(&mut self, _actor: &str, _op: &GroupOp) -> Result<Vec<u64>, String> {
+        Err("Group operations are not supported by this engine".into())
+    }
+    fn selection_uuids(&self, _ids: &[u64], _entered: Option<u64>) -> Result<Vec<String>, String> {
+        Err("Selection UUID lookup is not supported by this engine".into())
+    }
+    fn inspect_group_properties(&self, _ids: &[u64], _entered: Option<u64>) -> Result<GroupPropertiesInfo, String> {
+        Err("Group properties are not supported by this engine".into())
+    }
+    fn edit_group_properties(
+        &mut self,
+        _actor: &str,
+        _target_uuid: &str,
+        _name: &str,
+        _locked: Option<bool>,
+        _lib_id: &str,
+        _keep_members: Option<&[String]>,
+    ) -> Result<Vec<u64>, String> {
+        Err("Group properties are not supported by this engine".into())
+    }
+    fn toggle_footprint_attr(
+        &mut self,
+        _actor: &str,
+        _ids: &[u64],
+        _flag: FootprintAttr,
+        _active_variant: Option<&str>,
+    ) -> Result<bool, String> {
+        Err("Footprint attribute toggle is not supported by this engine".into())
+    }
+    fn cycle_body_style(&mut self, _actor: &str, _id: u64) -> Result<Option<u32>, String> {
+        Err("Cycle body style is not supported by this engine".into())
+    }
+    fn clear_variant_symbol(
+        &mut self,
+        _actor: &str,
+        _id: u64,
+        _sheet_path: Option<&str>,
+        _active_variant: &str,
+    ) -> Result<bool, String> {
+        Err("Clear variant symbol is not supported by this engine".into())
+    }
+    fn remove_constraints(
+        &mut self,
+        _actor: &str,
+        _ids: &[u64],
+        _entered_group: Option<u64>,
+    ) -> Result<usize, String> {
+        Err("Remove geometric constraints is not supported by this engine".into())
+    }
+    fn remove_constraint_uuids(&mut self, _actor: &str, _uuids: &[String]) -> Result<usize, String> {
+        Err("Remove geometric constraints is not supported by this engine".into())
+    }
+    fn is_power_symbol(&mut self, _id: u64) -> Result<bool, String> {
+        Ok(false)
+    }
+    fn toggle_symbol_attr(
+        &mut self,
+        _actor: &str,
+        _ids: &[u64],
+        _attr: SymbolAttr,
+        _sheet_path: Option<&str>,
+        _active_variant: Option<&str>,
+    ) -> Result<bool, String> {
+        Err("Symbol attribute toggle is not supported by this engine".into())
+    }
+    fn justify_text(
+        &mut self,
+        _actor: &str,
+        _ids: &[u64],
+        _horiz: HorizJustify,
+    ) -> Result<usize, String> {
+        Err("Text justification is not supported by this engine".into())
+    }
+    fn copy_pad_settings(&mut self, _pad_id: u64) -> Result<PadSettings, String> {
+        Err("Pad settings are not supported by this engine".into())
+    }
+    fn apply_pad_settings_to(
+        &mut self,
+        _actor: &str,
+        _pad_ids: &[u64],
+        _src: &PadSettings,
+    ) -> Result<usize, String> {
+        Err("Pad settings are not supported by this engine".into())
+    }
+    fn push_pad_settings_from(
+        &mut self,
+        _actor: &str,
+        _pad_id: u64,
+        _filter: PushPadFilter,
+    ) -> Result<usize, String> {
+        Err("Pad settings are not supported by this engine".into())
+    }
+    fn inspect_swap_pad_nets(&mut self, _pad_ids: &[u64]) -> Result<Vec<String>, String> {
+        Err("Swap Pad Nets is not supported by this engine".into())
+    }
+    fn swap_pad_nets(
+        &mut self,
+        _actor: &str,
+        _pad_ids: &[u64],
+        _include_connected_pads: bool,
+    ) -> Result<usize, String> {
+        Err("Swap Pad Nets is not supported by this engine".into())
+    }
+    fn inspect_swap_gate_nets(&mut self, _pad_ids: &[u64]) -> Result<Vec<String>, String> {
+        Err("Swap Gate Nets is not supported by this engine".into())
+    }
+    fn swap_gate_nets(
+        &mut self,
+        _actor: &str,
+        _pad_ids: &[u64],
+        _include_connected_pads: bool,
+    ) -> Result<usize, String> {
+        Err("Swap Gate Nets is not supported by this engine".into())
+    }
+    fn commit_apply_design_block(
+        &mut self,
+        _actor: &str,
+        _diff: &apply_design_block::ApplyBoardDiff,
+    ) -> Result<(), String> {
+        Err("Apply Design Block Layout is not supported by this engine".into())
+    }
+    fn edit_table(
+        &mut self,
+        _actor: &str,
+        _ids: &[u64],
+        _op: TableOp,
+        _cursor: Option<XY>,
+    ) -> Result<bool, String> {
+        Err("Table editing is not supported by this engine".into())
+    }
+    fn export_table_csv(&self, _ids: &[u64], _sheet_path: Option<&str>) -> Result<String, String> {
+        Err("Table CSV export is not supported by this engine".into())
+    }
+    fn chamfer_corner(&mut self, _actor: &str, _ids: &[u64], _cursor: XY) -> Result<(), String> {
+        Err("Chamfer Corner is not supported by this engine".into())
+    }
+    fn board_sheet_paths(&mut self) -> Result<Vec<(String, String)>, String> {
+        Ok(vec![])
+    }
+    fn board_select(&mut self, _op: &BoardSelectOp) -> Result<Vec<u64>, String> {
+        Err("Board selection operations are not supported by this engine".into())
+    }
     fn connection(&mut self, ids: &[u64], reach: Option<Reach>) -> Result<Vec<u64>, String>;
     fn drawings(&mut self) -> Result<tidy_drawings::Drawings, String>;
+    fn numbered(&mut self) -> Result<Vec<reannotate::Numbered>, String>;
+    fn rings(&mut self) -> Result<Vec<unused_pads::Ring>, String>;
     fn counting(&mut self, path: &Path) -> Result<statistics::Counting, String>;
+    fn counted(&self, ids: &[u64], _entered: Option<u64>) -> Vec<u64> {
+        ids.to_vec()
+    }
+    fn question(&mut self, _path: &Path, _item: u64, _other: Option<u64>, _layer: &str, _units: &str) -> Result<resolution::Question, String> {
+        Err("This engine does not tell what limits an item".into())
+    }
     fn all_copper_pieces(&mut self) -> Result<cleanup::Copper, String>;
     fn drop_sites(&mut self) -> Result<Vec<teardrops::Site>, String>;
     fn looks(&mut self, id: u64) -> Result<(Vec<pads::Look>, bool), String>;
@@ -542,10 +885,15 @@ trait Session {
     fn pivot(&mut self, ids: &[u64], turn: bool) -> Result<Pivot, String>;
     fn orientation(&mut self, ids: &[u64]) -> Result<f64, String>;
     fn pulled(&mut self, ids: &[u64]) -> Result<Pulled, String>;
+    fn slant_wires(&mut self, free: bool);
     fn zones(&mut self) -> Result<Vec<ZoneLine>, String>;
+    fn board_zone_names_by_id(&self) -> Result<Vec<(u64, String)>, String> {
+        Ok(Vec::new())
+    }
     fn merging(&mut self, ids: &[u64]) -> Result<Merging, String>;
     fn corners(&mut self, ids: &[u64], how: crate::editors::tools::Corner) -> Result<Tally, String>;
     fn mending(&mut self, ids: &[u64], how: crate::editors::tools::Mend) -> Result<usize, String>;
+    fn own_pads(&self, id: u64) -> Vec<u64>;
     fn pad_place(&self, id: u64) -> Result<(u64, usize), String>;
     fn whole_stacks(&mut self, ids: &[u64]) -> Result<Vec<u64>, String>;
     fn stack_at(&mut self, ids: &[u64]) -> Result<Option<via_stacks::Placed>, String>;
@@ -587,12 +935,150 @@ fn opened_at<T>(path: &Path, f: impl FnOnce(&Opened) -> Option<T>) -> Option<T> 
 pub(crate) fn try_idle_turn() -> Option<agents::Turn> {
     agents::person_now()
 }
+/// Blocking turn for user/host lifecycle operations (like `Close`) that must wait for any
+/// active agent call to finish rather than failing transiently.
+pub(crate) fn person_turn() -> agents::Turn {
+    agents::person()
+}
+
+/// See `Document::mark`.
+pub type Mark = (u64, u64, Option<u64>);
 
 /// The open files with unsaved changes, those of agents too, in all panes. A file whose changes were all
 /// undone may still be among them.
 pub fn unsaved_files() -> Vec<PathBuf> {
-    let open: Vec<_> = lock_opened().iter().filter_map(|o| Some((o.origin.upgrade()?, o.place.path().clone()))).collect();
-    open.into_iter().filter(|(origin, _)| origin.unsaved().unwrap_or(true)).map(|(_, path)| path).collect()
+    let open: Vec<_> = lock_opened().iter().filter_map(|o| {
+        let origin = o.origin.upgrade()?;
+        let kept = *o.place.kept_over.lock().unwrap_or_else(|e| e.into_inner());
+        let kept = kept.is_some() && kept == agents::saved_stamp(origin.handle()).or(o.stamp);
+        Some((origin, o.place.path().clone(), kept))
+    }).collect();
+    open.into_iter().filter(|(origin, _, kept)| *kept || origin.unsaved().unwrap_or(true)).map(|(_, path, _)| path).collect()
+}
+/// Schematic sheets with unsaved changes that no view has open: agents edit the sheets of an open schematic
+/// without opening them here. An error when the engine cannot say now, which is not the same as none.
+pub(crate) fn unsaved_apart() -> Result<Vec<PathBuf>, String> {
+    Ok(unsaved_apart_at()?.into_iter().map(|(path, _)| path).collect())
+}
+/// The same with a number for each that changes when the sheet does.
+pub(crate) fn unsaved_apart_at() -> Result<Vec<(PathBuf, u64)>, String> {
+    let _turn = agents::person();
+    let docs = agents::snapshot_engine_docs()?;
+    let open: Vec<String> = lock_opened()
+        .iter()
+        .filter_map(|o| {
+            let origin = o.origin.upgrade()?;
+            // Until the engine has attached it, it knows nothing of what agents changed in that sheet before.
+            if !agents::attached(origin.handle()) {
+                return None;
+            }
+            Some(agents::attached_doc_key(origin.handle(), &o.place.path()))
+        })
+        .collect();
+    Ok(docs.modified_docs().iter()
+        .filter(|d| d.modified && d.kind == "sch" && !open.contains(&agents::exact_doc_key(&d.path)))
+        .map(|d| (d.path.clone(), d.seq))
+        .collect())
+}
+/// Refuses, before anything is written, when `save_apart` of these files would also write a changed sheet that is
+/// not among the `chosen` ones: an engine without `save-one-sheet` saves the sheets below along.
+pub(crate) fn saves_only(files: &[PathBuf], chosen: &[PathBuf]) -> Result<(), String> {
+    let _turn = agents::person();
+    if !files.iter().any(|f| f.extension().is_some_and(|e| e == "kicad_sch")) {
+        return Ok(());
+    }
+    let mut apart = unsaved_apart()?;
+    apart.retain(|f| files.contains(f));
+    if apart.is_empty() || agents::saves_one_sheet()? {
+        return Ok(());
+    }
+    let docs = agents::snapshot_engine_docs()?;
+    // By the engine's own copies, changed or not: a file can be newer, or not there yet.
+    let held: HashMap<String, (&Path, bool)> = docs.modified_docs().iter().filter(|d| d.kind == "sch").map(|d| (agents::exact_doc_key(&d.path), (d.path.as_path(), d.modified))).collect();
+    if held.len() < docs.modified_docs().iter().filter(|d| d.kind == "sch").count() {
+        return Err("Nothing was saved. The file names of two sheets differ only in / and \\".into());
+    }
+    let chosen: Vec<String> = chosen.iter().map(|f| agents::exact_doc_key(f)).collect();
+    let mut along = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    let mut left = apart;
+    for file in left.clone() {
+        left.extend(top_sheets_beside(&file)?);
+    }
+    while let Some(file) = left.pop() {
+        let key = agents::exact_doc_key(&file);
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        // The engine drops `..` before it reads, so `gone/../x` is found without a folder `gone`.
+        let file = PathBuf::from(&key);
+        let text = match held.get(&key) {
+            Some((path, changed)) => {
+                if *changed && !chosen.contains(&key) {
+                    along.insert(file.file_name().unwrap_or_default().to_string_lossy().into_owned());
+                }
+                agents::engine_text(path)?
+            }
+            None => match fs::read_to_string(&file) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                read => read.map_err(|e| format!("{}: {e}", file.display()))?,
+            },
+        };
+        let sheet = crate::editors::sexpr::parse(&text).map_err(|e| format!("{}: {e}", file.display()))?;
+        let dir = file.parent().unwrap_or(Path::new(""));
+        // An older engine takes the last of several file names, and one with spaces around it as it is.
+        let names = sheet.all("sheet").flat_map(|s| s.all("property")).filter(|p| crate::editors::sexpr::is_sheet_file(&p.arg(0)));
+        for name in names {
+            left.extend(sheet_files(dir, &name.arg(1)));
+        }
+    }
+    if along.is_empty() {
+        return Ok(());
+    }
+    Err(format!("Nothing was saved. This version of the engine would also save {}. Save the whole schematic instead", along.into_iter().collect::<Vec<_>>().join(", ")))
+}
+/// What a sheet's file name can mean in this folder: as it is written, without the spaces around it, and with `/`
+/// for a backslash, which an older engine takes for a letter of the name outside Windows.
+fn sheet_files(dir: &Path, name: &str) -> Vec<PathBuf> {
+    let slashes = name.replace('\\', "/");
+    let mut names = vec![name, name.trim(), &slashes, slashes.trim()];
+    names.sort();
+    names.dedup();
+    names.into_iter().filter(|n| !n.is_empty()).map(|n| dir.join(n)).collect()
+}
+/// The top sheets that projects in this sheet's folder list: an older engine's save of any sheet goes through them all.
+fn top_sheets_beside(sheet: &Path) -> Result<Vec<PathBuf>, String> {
+    let dir = sheet.parent().unwrap_or(Path::new("."));
+    let mut out = vec![];
+    for entry in fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+        let file = entry.map_err(|e| format!("{}: {e}", dir.display()))?.path();
+        if file.extension().is_some_and(|e| e == "kicad_pro") {
+            let bytes = fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+            // The engine takes one it cannot read for a project without any.
+            let project = jsonc::parse(&bytes).unwrap_or_default();
+            let tops = project["schematic"]["top_level_sheets"].as_array().into_iter().flatten();
+            for name in tops.filter_map(|t| t["filename"].as_str()) {
+                out.extend(sheet_files(dir, name));
+            }
+        }
+    }
+    Ok(out)
+}
+/// Saves those of these files that `unsaved_apart` still names. One that cannot be written does not keep the
+/// others from it.
+pub(crate) fn save_apart(files: &[PathBuf]) -> Result<(), String> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    let _turn = agents::person();
+    let mut failed = vec![];
+    for file in files {
+        // An older engine's save takes the sheets below along.
+        if unsaved_apart()?.contains(file) && let Err(why) = agents::save_engine_document(file, "sch") {
+            failed.push(format!("{}: {why}", file.file_name().unwrap_or_default().to_string_lossy()));
+        }
+    }
+    if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
 }
 /// What the engine says of these files as they stand, with what is unsaved in those that are open. `None`
 /// when none is. Answers are kept by `input` and the first file's revision, so `input` has to tell apart
@@ -600,13 +1086,44 @@ pub fn unsaved_files() -> Vec<PathBuf> {
 fn ask_open(files: &[PathBuf], op: &str, mut input: Value) -> Result<Option<Value>, String> {
     let open: Vec<_> = files.iter().filter_map(|f| Some((f.to_string_lossy(), opened_at(f, |o| o.origin.upgrade())?))).collect();
     let Some((first, origin)) = open.first() else { return Ok(None) };
+    for (_, o) in &open {
+        agents::hand_over(o.handle())?;
+    }
     input["path"] = first.as_ref().into();
     input["docs"] = open.iter().map(|(file, o)| (file.to_string(), Value::from(o.handle().to_string()))).collect::<serde_json::Map<_, _>>().into();
     origin.ask(op, &input).map(Some)
 }
+/// Another schematic that is open. What is unsaved in it counts for the nets of the project.
+struct OpenSheet {
+    path: PathBuf,
+    origin: Arc<dyn Origin>,
+    revision: u64,
+}
+/// The open schematics but the one at `path`, in the view found last where there are several.
+fn sheets_beside(path: &Path) -> Vec<OpenSheet> {
+    let open = schematics_beside(path).into_iter();
+    open.filter_map(|(path, origin)| origin.revision().ok().map(|revision| OpenSheet { path, origin, revision })).collect()
+}
+/// The same without their revisions, so none is missing when its cannot be read.
+fn schematics_beside(path: &Path) -> Vec<(PathBuf, Arc<dyn Origin>)> {
+    let real = |p: &Path| agents::canonical_path(p).unwrap_or_else(|_| p.to_owned());
+    let open: Vec<_> = lock_opened().iter().rev().filter_map(|o| Some((o.place.path().clone(), o.origin.upgrade()?))).collect();
+    let mut seen = vec![real(path)];
+    let mut out = vec![];
+    for (path, origin) in open {
+        let path = real(&path);
+        if path.extension().is_some_and(|e| e == "kicad_sch") && !seen.contains(&path) {
+            seen.push(path.clone());
+            out.push((path, origin));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
 /// The text of a file as it stands: with what is unsaved, when it is open somewhere.
 pub(crate) fn text_of(path: &Path) -> Result<String, String> {
     if let Some(origin) = opened_at(path, |o| o.origin.upgrade()) {
+        agents::hand_over(origin.handle())?;
         return decode_snapshot(origin.text()?);
     }
     fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
@@ -616,7 +1133,7 @@ impl Document {
     pub fn open(path: &Path) -> Result<Self, String> {
         let stamp = Stamp::of(path);
         let engine = open_session(path)?;
-        Ok(Self {
+        let mut doc = Self {
             stamp,
             path: path.to_owned(),
             place: Arc::new(Common {
@@ -624,21 +1141,50 @@ impl Document {
                 shared: AtomicBool::new(false),
                 opened: engine.revision(),
                 saved: AtomicU64::new(engine.revision()),
+                kept_over: Mutex::new(None),
             }),
             saved: SavePoint::at(engine.revision()),
+            based: engine.revision(),
             engine,
             news: vec![],
             displaced: vec![],
+            notice: None,
             steps: Default::default(),
-        })
+        };
+        // A board that cannot be mended can still be looked at.
+        doc.notice = doc.mutate(Actor::Person, Step::Edit, |engine, id| engine.mend_places(id, path)).unwrap_or_else(|e| {
+            Some(format!("KiCad 10 cannot open this board, and it could not be repaired: {e}"))
+        });
+        Ok(doc)
+    }
+    /// From now on this is what `open_shared` finds for the file, not one that was opened before. Until
+    /// then a document from `open` is known to nobody else.
+    pub fn publish(&self) {
+        if !opened_at(self.path(), |o| Some(Arc::ptr_eq(&o.place, &self.place))).unwrap_or(false) {
+            // The latest is the one that is found.
+            lock_opened().push(Opened { place: self.place.clone(), origin: self.engine.origin(), steps: self.steps.beside(), stamp: self.stamp });
+        }
+    }
+    /// Another view of this one, published or not.
+    pub fn beside(&self) -> Result<Self, String> {
+        let origin = self.engine.origin().upgrade().ok_or("The document was closed")?;
+        Self::view(origin, self.place.clone(), self.steps.beside(), self.stamp)
     }
     /// Another view of the document when it is already open: with a drawing, and a copy of the sheet, of
     /// its own. What is changed, undone or saved in one is so in all of them, once they have caught up.
     /// A file that someone else wrote is read again, unless changes would be lost.
     pub fn open_shared(path: &Path) -> Result<Self, String> {
+        Self::open_or_join(path, false)
+    }
+    /// The same for a pane, which looks at the file itself: what is open is shown as it is, so that all
+    /// its panes go over to a new file together.
+    pub fn join(path: &Path) -> Result<Self, String> {
+        Self::open_or_join(path, true)
+    }
+    fn open_or_join(path: &Path, stale: bool) -> Result<Self, String> {
         loop {
             let was = find_opened(&lock_opened(), path).map(|o| Arc::as_ptr(&o.place) as usize);
-            if let Some(view) = Self::view_of(path)? {
+            if let Some(view) = Self::view_of(path, stale)? {
                 return Ok(view);
             }
             let doc = Self::open(path)?;
@@ -649,19 +1195,28 @@ impl Document {
                 continue;
             }
             all.push(Opened { place: doc.place.clone(), origin: doc.engine.origin(), steps: doc.steps.beside(), stamp: doc.stamp });
+            drop(all);
+            // With what agents changed before it was opened. When the engine is busy now, the next one who
+            // edits, saves or reads the document tries again, and is told.
+            let mut doc = doc;
+            let _ = doc.turn();
             return Ok(doc);
         }
     }
-    fn view_of(path: &Path) -> Result<Option<Self>, String> {
+    fn view_of(path: &Path, stale: bool) -> Result<Option<Self>, String> {
         let Some((origin, place, steps, stamp)) = opened_at(path, |o| Some((o.origin.upgrade()?, o.place.clone(), o.steps.beside(), o.stamp))) else {
             return Ok(None);
         };
+        let doc = Self::view(origin, place, steps, stamp)?;
+        Ok((stale || doc.saved.dirty(doc.engine.revision()) || !doc.written_elsewhere()).then_some(doc))
+    }
+    fn view(origin: Arc<dyn Origin>, place: Arc<Common>, steps: steps::Steps, stamp: Option<Stamp>) -> Result<Self, String> {
         let _turn = agents::person();
         place.shared.store(true, Ordering::Relaxed);
         let engine = origin.view()?;
         let revision = engine.revision();
         let path = place.path().clone();
-        let mut doc = Self { path, saved: SavePoint::at(place.opened), place, engine, stamp, news: vec![], displaced: vec![], steps };
+        let mut doc = Self { path, saved: SavePoint::at(place.opened), based: place.saved.load(Ordering::Relaxed), place, engine, stamp, news: vec![], displaced: vec![], notice: None, steps };
         // The log tells what was done, and the steps know which revision was which step.
         if revision != doc.place.opened {
             let saved = doc.place.saved.load(Ordering::Relaxed);
@@ -681,8 +1236,10 @@ impl Document {
         }
         if !doc.engine.unsaved()? {
             doc.saved = SavePoint::at(revision);
+        } else if agents::handed(doc.engine.handle()) {
+            doc.saved.unreachable = true;
         }
-        Ok((doc.saved.dirty(revision) || !doc.written_elsewhere()).then_some(doc))
+        Ok(doc)
     }
     /// Whether its file was opened anew since, because someone else had written it.
     pub fn superseded(&self) -> bool {
@@ -690,8 +1247,9 @@ impl Document {
         opened_at(&path, |o| Some(!Arc::ptr_eq(&o.place, &self.place))).unwrap_or(false)
     }
     /// Changes when the document does, or is saved, in any of its views once they have caught up.
-    pub fn mark(&self) -> (u64, u64) {
-        (self.engine.revision(), self.place.saved.load(Ordering::Relaxed))
+    pub fn mark(&self) -> Mark {
+        // The revisions of a board that was replaced as a whole start again. Then the engine's save point differs.
+        (self.engine.revision(), self.place.saved.load(Ordering::Relaxed), self.engine.saved_revision().unwrap_or(None))
     }
     /// Whether no other view shows it.
     pub fn alone(&self) -> bool {
@@ -751,6 +1309,21 @@ impl Document {
         let _turn = agents::person();
         self.engine.ghost(edits)
     }
+    /// The clipboard's text as Paste Special has it pasted here.
+    pub fn special_clip(&mut self, clip: &str, how: References, no_nets: bool) -> Result<String, String> {
+        let _turn = self.turn()?;
+        self.engine.special_clip(clip, how, no_nets)
+    }
+    /// The shapes of the hidden pins and the hidden fields of a sheet.
+    pub fn unseen(&mut self, pins: bool, icons: bool, fields: bool) -> Result<Vec<Item>, String> {
+        let _turn = agents::person();
+        self.engine.unseen(pins, icons, fields)
+    }
+    /// The marks beside the names of pins that have alternates, on a sheet.
+    pub fn pin_icons(&self) -> Result<Vec<Item>, String> {
+        let _turn = agents::person();
+        self.engine.pin_icons()
+    }
     /// Which unit of which part a symbol is.
     pub fn unit_of(&self, id: u64) -> Result<Unit, String> {
         let _turn = agents::person();
@@ -761,10 +1334,20 @@ impl Document {
         let _turn = agents::person();
         self.engine.class_net(id)
     }
+    /// Exact bus/labeled/local-name classification of a schematic item for Create Bus Alias.
+    pub fn bus_alias_item(&mut self, id: u64) -> Result<Option<BusAliasItem>, String> {
+        let _turn = agents::person();
+        self.engine.bus_alias_item(id)
+    }
     /// The nets of the board, or of the whole project of a schematic.
     pub fn all_nets(&mut self) -> Result<Vec<String>, String> {
         let _turn = agents::person();
         self.engine.all_nets()
+    }
+    /// The pins on a net on every sheet of a schematic's project, by part and number.
+    pub fn pins_on(&mut self, net: &str) -> Result<Vec<(String, String)>, String> {
+        let _turn = agents::person();
+        self.engine.pins_on(net)
     }
     /// The pins of all symbols on the sheet, with the label that each has to itself.
     pub fn swappable(&mut self) -> Result<std::sync::Arc<Vec<Swappable>>, String> {
@@ -788,6 +1371,16 @@ impl Document {
     pub fn owner(&self, id: u64) -> Result<u64, String> {
         self.engine.owner(id)
     }
+    /// What a mirror takes of these, and what it leaves alone.
+    pub fn mirrorable(&mut self, ids: &[u64], slanted: bool) -> Result<(Vec<u64>, Skipped), String> {
+        let _turn = self.turn()?;
+        self.engine.mirrorable(ids, slanted)
+    }
+    /// Which way in x leads out of the sheet that has a pin here on its left or right side.
+    pub fn out_of_sheet(&mut self, at: XY) -> Result<Option<f64>, String> {
+        let _turn = self.turn()?;
+        self.engine.out_of_sheet(at)
+    }
     /// The ends on a sheet that nothing is connected to, where a click starts a wire.
     pub fn free_ends(&mut self) -> Result<Vec<LooseEnd>, String> {
         let _turn = self.turn()?;
@@ -808,6 +1401,10 @@ impl Document {
         let _turn = agents::person();
         self.engine.sheet_choices(id, key, now)
     }
+    /// What the file has an item as, for a pad, pin or text of a part too.
+    pub fn filed(&self, id: u64) -> Result<Filed, String> {
+        self.engine.filed(id)
+    }
     pub fn uuid(&self, id: u64) -> Result<String, String> {
         self.engine.uuid(id)
     }
@@ -816,6 +1413,7 @@ impl Document {
     pub fn turn(&mut self) -> Result<agents::Turn, String> {
         let turn = agents::person();
         self.follow_name();
+        agents::hand_over(self.engine.handle())?;
         if self.behind()? {
             let from = self.engine.revision();
             self.engine.refresh()?;
@@ -826,13 +1424,44 @@ impl Document {
             // An agent saved it.
             self.saved = SavePoint::at(self.engine.revision());
         }
+        self.rebase()?;
         Ok(turn)
+    }
+    /// Another view or an agent has saved it, perhaps as it was some steps ago: changes count from there now.
+    fn rebase(&mut self) -> Result<(), String> {
+        let saved = match self.engine.saved_revision()? {
+            Some(revision) => revision,
+            None => self.place.saved.load(Ordering::Relaxed),
+        };
+        if saved == self.based {
+            return Ok(());
+        }
+        let revision = self.engine.revision();
+        self.saved = SavePoint::at(revision);
+        if saved > revision {
+            // None of its revisions is on disk.
+            self.saved.unreachable = true;
+        } else if self.engine.unsaved()? {
+            let changes = self.engine.since(saved)?;
+            self.saved = SavePoint::at(saved);
+            for c in &changes {
+                self.saved.record(c.revision, c.replay_of);
+            }
+            // Taking steps back does not lead to what the file has.
+            self.saved.unreachable |= agents::handed(self.engine.handle());
+        }
+        self.based = saved;
+        Ok(())
     }
     /// Items are changed by UUID, so only an edit that looks at what is under a point needs to
     /// catch up first.
     fn turn_for(&mut self, edit: &Edit) -> Result<agents::Turn, String> {
         match edit {
-            Edit::Move { .. } | Edit::Rotate { .. } | Edit::Delete { .. } | Edit::SetProperty { .. } => Ok(agents::person()),
+            Edit::Move { .. } | Edit::Rotate { .. } | Edit::Delete { .. } | Edit::SetProperty { .. } => {
+                let turn = agents::person();
+                agents::hand_over(self.engine.handle())?;
+                Ok(turn)
+            }
             _ => self.turn(),
         }
     }
@@ -842,6 +1471,8 @@ impl Document {
     }
     /// Whether agents have changed it since it was read.
     pub fn behind(&mut self) -> Result<bool, String> {
+        // Should the engine have been too busy for it when this was opened.
+        agents::hand_over(self.engine.handle())?;
         if !self.served() {
             return Ok(false);
         }
@@ -892,6 +1523,9 @@ impl Document {
         self.track_log(&changes, revision);
         if !unsaved {
             self.saved = SavePoint::at(revision);
+        } else if agents::handed(self.engine.handle()) {
+            // Agents may have saved in between. Taking steps back does not lead to what the file has.
+            self.saved.unreachable = true;
         }
         if !self.engine.has_redo() {
             self.steps.clear_redo();
@@ -900,18 +1534,39 @@ impl Document {
     }
     /// Whether it can change other than here: agents may be editing it through the KiCad API, or it has more views.
     pub fn served(&self) -> bool {
-        self.place.shared.load(Ordering::Relaxed) || agents::attached(self.engine.handle())
+        let doc = self.engine.handle();
+        self.place.shared.load(Ordering::Relaxed) || agents::attached(doc) || agents::handed(doc)
     }
     /// Whether the file is no longer the one read or written here.
     pub fn written_elsewhere(&self) -> bool {
         Stamp::of(&self.place.path()) != self.saved_stamp()
     }
+    /// The file as someone else wrote it since it was read or written here.
+    pub(crate) fn outside(&self) -> Option<Stamp> {
+        Stamp::of(&self.place.path()).filter(|&now| Some(now) != self.saved_stamp())
+    }
+    /// The next save may replace `seen`, which someone else wrote, and until then the document is
+    /// unsaved. False when the file has been changed again.
+    pub(crate) fn keep_over(&mut self, seen: Stamp) -> bool {
+        if self.outside() != Some(seen) {
+            return false;
+        }
+        self.know(seen);
+        *self.place.kept_over.lock().unwrap_or_else(|e| e.into_inner()) = Some(seen);
+        true
+    }
+    /// `seen` was written by someone else, but says what the document does.
+    pub(crate) fn know(&mut self, seen: Stamp) {
+        self.stamp = Some(seen);
+        agents::saved(self.engine.handle(), &self.place.path().clone(), self.stamp);
+    }
+    /// Whether what is on disk is what the person keeps this document over.
+    fn keeping(&self) -> bool {
+        let kept = *self.place.kept_over.lock().unwrap_or_else(|e| e.into_inner());
+        kept.is_some() && kept == self.saved_stamp()
+    }
     fn saved_stamp(&self) -> Option<Stamp> {
         agents::saved_stamp(self.engine.handle()).or(self.stamp)
-    }
-    /// Whether agents are kept out because the file changed on disk.
-    pub fn changed_on_disk(&self) -> bool {
-        agents::changed_on_disk(self.engine.handle())
     }
     /// Stop agents from editing it, before it is closed. Not while another view shows it.
     pub fn withdraw(&mut self) {
@@ -932,6 +1587,9 @@ impl Document {
     }
     pub fn take_displaced(&mut self) -> Vec<String> {
         std::mem::take(&mut self.displaced)
+    }
+    pub fn take_notice(&mut self) -> Option<String> {
+        self.notice.take()
     }
     pub fn path(&self) -> &Path {
         &self.path
@@ -1022,6 +1680,9 @@ impl Document {
     }
 
     pub fn dirty(&mut self) -> bool {
+        if self.keeping() {
+            return true;
+        }
         if self.served() {
             let _turn = agents::person();
             if self.behind().unwrap_or(true) {
@@ -1031,14 +1692,81 @@ impl Document {
             if !self.engine.unsaved().unwrap_or(true) {
                 return false;
             }
+            if self.rebase().is_err() {
+                return true;
+            }
         }
         self.saved.dirty(self.engine.revision())
+    }
+    /// `dirty` after catching up: until then what an agent changed and saved counts as unsaved. For what asks
+    /// the person or writes the file, not for each frame.
+    pub fn unsaved_now(&mut self) -> bool {
+        let _turn = self.turn();
+        self.dirty()
+    }
+    /// Save those with changes. One that cannot be written does not keep the others from it.
+    pub fn save_each<'a>(docs: impl Iterator<Item = &'a mut Document>) -> Result<(), String> {
+        let failed: Vec<String> = docs
+            .filter_map(|doc| {
+                if !doc.unsaved_now() {
+                    return None;
+                }
+                let why = doc.save().err()?;
+                Some(format!("{}: {why}", doc.path().file_name().unwrap_or_default().to_string_lossy()))
+            })
+            .collect();
+        if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
     }
     /// Render the current in-memory revision, including unsaved edits by every
     /// actor. A snapshot never advances the save point or changes the path.
     pub fn text(&mut self) -> Result<String, String> {
         let _turn = self.turn()?;
         decode_snapshot(self.engine.render()?)
+    }
+    /// As in an embedded KiCad nothing is written when nothing changed: an agent's session would take that for another
+    /// program's save. A file that someone else wrote is still refused.
+    pub fn save_changed(&mut self) -> Result<(), String> {
+        // Caught up first: what an agent has already saved is not a change.
+        let _turn = self.turn()?;
+        if self.dirty() || self.written_elsewhere() { self.save() } else { Ok(()) }
+    }
+    /// The first part of a save that does not hold anybody up while the disk is slow: `write` what this gives on
+    /// another thread, then `finish_save` with it here. `None` when it is saved already.
+    pub fn begin_save(&mut self) -> Result<Option<Saving>, String> {
+        let _turn = self.turn()?;
+        if !self.dirty() && !self.written_elsewhere() {
+            return Ok(None);
+        }
+        if !self.engine.saves_behind() {
+            return self.save().map(|()| None);
+        }
+        let expected = self.saved_stamp().ok_or("Cannot verify the original file. Use Save As.")?;
+        if Stamp::of(&self.path) != Some(expected) {
+            return Err(format!("Saving {}: {CHANGED}", self.path.display()));
+        }
+        // An agent may hold a chart. That must not keep the rest from being saved.
+        let _ = self.mutate(Actor::Person, Step::Edit, |engine, id| engine.write_charts(id));
+        let text = self.text()?;
+        Ok(Some(Saving { doc: self.engine.handle(), path: self.path.clone(), text, expected, revision: self.engine.revision(), based: self.engine.saved_revision()?, staged: None }))
+    }
+    /// Puts the written file in place. What was edited meanwhile stays unsaved.
+    pub fn finish_save(&mut self, mut saving: Saving) -> Result<(), String> {
+        let _turn = self.turn()?;
+        if saving.doc != self.engine.handle() || saving.path != self.path {
+            return Err(format!("{} was not saved: another file is open in its place", saving.path.display()));
+        }
+        if self.saved_stamp() != Some(saving.expected) || self.engine.saved_revision()? != saving.based {
+            // Saved again or replaced as a whole meanwhile, by an agent or on the way to closing it.
+            return if self.dirty() { Err(format!("{} was saved again or replaced meanwhile. Save once more for the last changes", saving.path.display())) } else { Ok(()) };
+        }
+        let staged = saving.staged.take().ok_or("The file was not written")?;
+        let stamp = staged.place(&saving.path, Some(saving.expected)).map_err(|e| format!("Saving {}: {e}", saving.path.display()))?;
+        self.engine.mark_saved_at(saving.revision)?;
+        agents::saved(self.engine.handle(), &saving.path, stamp);
+        self.stamp = stamp;
+        self.place.saved.store(saving.revision, Ordering::Relaxed);
+        self.rebase()?;
+        Ok(())
     }
     pub fn save(&mut self) -> Result<(), String> {
         let _turn = agents::person();
@@ -1069,7 +1797,22 @@ impl Document {
         *self.place.path() = path.to_owned();
         self.place.saved.store(self.engine.revision(), Ordering::Relaxed);
         self.saved = SavePoint::at(self.engine.revision());
+        self.based = self.engine.revision();
         Ok(())
+    }
+    /// Writes it as it is here to another file, with what is unsaved. Its own file, name and changes stay. A file
+    /// that is there is replaced, but never one that is open.
+    pub fn save_copy(&mut self, path: &Path) -> Result<(), String> {
+        let _turn = self.turn()?;
+        if self.path.extension() != path.extension() {
+            return Err("A copy is of the same KiCad file type".into());
+        }
+        // Also of an agent alone, which could not save its changes any more.
+        if opened_at(path, |o| o.origin.upgrade()).is_some() || agents::snapshot_engine_docs()?.has(path) {
+            return Err(format!("{} is open. Choose another name for the copy", path.display()));
+        }
+        let text = self.text()?;
+        write_checked(path, text.as_bytes(), None).map_err(|e| format!("Saving a copy as {}: {e}", path.display())).map(drop)
     }
     /// Show a sheet as it is in this project and place: a sheet used more than once has other
     /// references in each. `path` is the full one, from the root's UUID on. True when the scene has to be read again.
@@ -1168,10 +1911,11 @@ impl Document {
         self.engine.loose(ids)
     }
     pub fn targets(&mut self, net: &str, from: XY) -> Result<Vec<XY>, String> {
-        Ok(self.route_targets(net, from)?.into_iter().map(|p| p.at).collect())
+        Ok(self.route_targets(net, from, None)?.into_iter().map(|p| p.at).collect())
     }
-    pub(crate) fn route_targets(&mut self, net: &str, from: XY) -> Result<Vec<RouteTarget>, String> {
-        self.engine.targets(net, from)
+    /// What a track of `net` that starts at `from` on `layer` can end on.
+    pub(crate) fn route_targets(&mut self, net: &str, from: XY, layer: Option<&str>) -> Result<Vec<RouteTarget>, String> {
+        self.engine.targets(net, from, layer)
     }
     /// Only electrical anchors and admissible copper terminate a route.
     pub fn connects(&mut self, at: XY) -> Result<bool, String> {
@@ -1213,6 +1957,7 @@ impl Document {
         f: impl Fn(&mut dyn Session, &str) -> Result<T, String>,
     ) -> Result<T, String> {
         let _turn = agents::person();
+        agents::hand_over(self.engine.handle())?;
         let before = self.engine.revision();
         let id = actor.blood_id();
         let mut result = f(self.engine.as_mut(), id);
@@ -1261,11 +2006,32 @@ impl Document {
         let _turn = self.turn()?;
         self.engine.drawings()
     }
+    /// The footprints of a board, to number them by where they are.
+    pub fn numbered(&mut self) -> Result<Vec<reannotate::Numbered>, String> {
+        let _turn = self.turn()?;
+        self.engine.numbered()
+    }
+    /// The vias and pads of a board that can go without copper where nothing joins them.
+    pub fn rings(&mut self) -> Result<Vec<unused_pads::Ring>, String> {
+        let _turn = self.turn()?;
+        self.engine.rings()
+    }
     /// The board, to be counted without keeping the document busy.
     pub fn counting(&mut self) -> Result<statistics::Counting, String> {
         let _turn = self.turn()?;
         let path = self.path.clone();
         self.engine.counting(&path)
+    }
+    /// These items as KiCad counts a selection: a group in the scope of `entered` is one.
+    pub fn counted(&mut self, ids: &[u64], entered: Option<u64>) -> Result<Vec<u64>, String> {
+        let _turn = self.turn()?;
+        Ok(self.engine.counted(ids, entered))
+    }
+    /// What limits `item`, or it and `other`. The answer can be worked out on another thread.
+    pub fn question(&mut self, item: u64, other: Option<u64>, layer: &str, units: &str) -> Result<resolution::Question, String> {
+        let _turn = self.turn()?;
+        let path = self.path.clone();
+        self.engine.question(&path, item, other, layer, units)
     }
     pub fn copper(&mut self) -> Result<cleanup::Copper, String> {
         let _turn = self.turn()?;
@@ -1307,6 +2073,10 @@ impl Document {
     }
     /// These with the rest of every microvia stack that one of them belongs to.
     /// The footprint of a chosen pad, and which of its pads it is.
+    /// The pads of a footprint in the order of its file, and none for anything else.
+    pub fn own_pads(&self, id: u64) -> Vec<u64> {
+        self.engine.own_pads(id)
+    }
     pub fn pad_place(&self, id: u64) -> Result<(u64, usize), String> {
         self.engine.pad_place(id)
     }
@@ -1353,10 +2123,24 @@ impl Document {
         let _turn = self.turn()?;
         self.engine.zones()
     }
+    /// `(id, name)` for every top-level board zone (excluding footprint zones).
+    pub fn board_zone_names_by_id(&mut self) -> Result<Vec<(u64, String)>, String> {
+        let _turn = self.turn()?;
+        self.engine.board_zone_names_by_id()
+    }
+    /// Match KiCad's `BOARD::MakeUniqueZoneName` (`pcbnew/board.cpp:1512`).
+    pub fn make_unique_zone_name(base: &str, used: &mut std::collections::HashSet<String>) -> String {
+        blood::clipboard::make_unique_zone_name(base, used)
+    }
     /// Take hold of a track, a via or several tracks at `at`, for `drag_lead`. `None` for anything else.
     pub fn hold_track(&mut self, ids: &[u64], at: XY, free: bool, alone: bool) -> Result<Option<Held>, String> {
         let _turn = self.turn()?;
         self.engine.hold_track(ids, at, free, alone)
+    }
+    /// Where KiCad takes hold of these tracks for the mouse at `at`, which the grid puts at `grid`.
+    pub fn grab_point(&mut self, ids: &[u64], at: XY, grid: XY) -> Result<XY, String> {
+        let _turn = self.turn()?;
+        self.engine.grab_point(ids, at, grid)
     }
     /// The same for footprints, or for vias, tracks and footprints together.
     pub fn hold_block(&mut self, ids: &[u64], at: XY) -> Result<Option<Held>, String> {
@@ -1366,6 +2150,10 @@ impl Document {
     pub fn drag_lead(&mut self, held: &Held, to: XY, way: Way) -> Result<Dragged, String> {
         let _turn = self.turn()?;
         self.engine.drag_lead(held, to, way)
+    }
+    /// Whether wires that are dragged on a sheet slant from now on instead of bending.
+    pub fn slant_wires(&mut self, free: bool) {
+        self.engine.slant_wires(free);
     }
     /// What comes along when these are dragged on a sheet.
     pub fn pulled(&mut self, ids: &[u64]) -> Result<Pulled, String> {
@@ -1413,6 +2201,253 @@ impl Document {
         let _turn = self.turn()?;
         self.engine.parent_group(ids, expand)
     }
+    pub fn is_group(&mut self, id: u64) -> Result<bool, String> {
+        let _turn = self.turn()?;
+        Ok(self.engine.is_group(id))
+    }
+    pub fn group_leaves(&mut self, ids: &[u64]) -> Result<Vec<u64>, String> {
+        let _turn = self.turn()?;
+        Ok(self.engine.group_leaves(ids))
+    }
+    pub fn promote_in_group(&mut self, ids: &[u64], entered: Option<u64>) -> Result<Vec<u64>, String> {
+        let _turn = self.turn()?;
+        Ok(self.engine.promote_in_group(ids, entered))
+    }
+    pub fn promote_contained_in_group(
+        &mut self,
+        ids: &[u64],
+        entered: Option<u64>,
+        group_fits: &dyn Fn(u64, &[(u64, usize)]) -> bool,
+    ) -> Result<Vec<u64>, String> {
+        let _turn = self.turn()?;
+        Ok(self.engine.promote_contained_in_group(ids, entered, group_fits))
+    }
+    pub fn enter_group_target(&mut self, ids: &[u64], entered: Option<u64>) -> Result<Option<u64>, String> {
+        let _turn = self.turn()?;
+        Ok(self.engine.enter_group_target(ids, entered))
+    }
+    pub fn group_op(&mut self, op: GroupOp) -> Result<Vec<u64>, String> {
+        let _turn = self.turn()?;
+        self.mutate(Actor::Person, Step::Edit, |engine, actor| {
+            engine.group_op(actor, &op)
+        })
+    }
+    pub fn selection_uuids(&mut self, ids: &[u64], entered: Option<u64>) -> Result<Vec<String>, String> {
+        let _turn = self.turn()?;
+        self.engine.selection_uuids(ids, entered)
+    }
+    pub(crate) fn inspect_group_properties(&mut self, ids: &[u64], entered: Option<u64>) -> Result<GroupPropertiesInfo, String> {
+        let _turn = self.turn()?;
+        self.engine.inspect_group_properties(ids, entered)
+    }
+    pub(crate) fn edit_group_properties(
+        &mut self,
+        target_uuid: &str,
+        name: &str,
+        locked: Option<bool>,
+        lib_id: &str,
+        keep_members: Option<&[String]>,
+    ) -> Result<Vec<u64>, String> {
+        let _turn = self.turn()?;
+        self.mutate(Actor::Person, Step::Edit, |engine, actor| {
+            engine.edit_group_properties(actor, target_uuid, name, locked, lib_id, keep_members)
+        })
+    }
+    pub(crate) fn toggle_footprint_attr(
+        &mut self,
+        ids: &[u64],
+        flag: FootprintAttr,
+        active_variant: Option<&str>,
+    ) -> Result<bool, String> {
+        let _turn = self.turn()?;
+        let engine_variant = if active_variant.is_none() {
+            agents::current_variant(self.engine.handle(), 3)?
+        } else {
+            None
+        };
+        let eff_variant = active_variant.or(engine_variant.as_deref());
+        self.mutate(Actor::Person, Step::Edit, |engine, actor| {
+            engine.toggle_footprint_attr(actor, ids, flag, eff_variant)
+        })
+    }
+    pub(crate) fn cycle_body_style(&mut self, id: u64) -> Result<Option<u32>, String> {
+        let _turn = self.turn()?;
+        self.mutate(Actor::Person, Step::Edit, |engine, actor| {
+            engine.cycle_body_style(actor, id)
+        })
+    }
+    pub(crate) fn clear_variant_symbol(
+        &mut self,
+        id: u64,
+        sheet_path: Option<&str>,
+        variant_root: Option<&Path>,
+        active_variant: Option<&str>,
+    ) -> Result<bool, String> {
+        let _turn = self.turn()?;
+        let engine_variant = if active_variant.is_none() {
+            match variant_root {
+                Some(root) => agents::current_variant_for_path(root, 1)?,
+                None => agents::current_variant(self.engine.handle(), 1)?,
+            }
+        } else {
+            None
+        };
+        let Some(vname) = active_variant
+            .or(engine_variant.as_deref())
+            .filter(|s| !s.is_empty())
+        else {
+            return Err("Clear Variant Symbol requires an active design variant.".into());
+        };
+        self.mutate(Actor::Person, Step::Edit, |engine, actor| {
+            engine.clear_variant_symbol(actor, id, sheet_path, vname)
+        })
+    }
+    pub(crate) fn remove_constraints(
+        &mut self,
+        ids: &[u64],
+        entered_group: Option<u64>,
+    ) -> Result<usize, String> {
+        let _turn = self.turn()?;
+        self.mutate(Actor::Person, Step::Edit, |engine, actor| {
+            engine.remove_constraints(actor, ids, entered_group)
+        })
+    }
+    pub(crate) fn remove_constraint_uuids(&mut self, uuids: &[String]) -> Result<usize, String> {
+        let _turn = self.turn()?;
+        self.mutate(Actor::Person, Step::Edit, |engine, actor| {
+            engine.remove_constraint_uuids(actor, uuids)
+        })
+    }
+    pub(crate) fn is_power_symbol(&mut self, id: u64) -> Result<bool, String> {
+        let _turn = self.turn()?;
+        self.engine.is_power_symbol(id)
+    }
+    pub(crate) fn toggle_symbol_attr(
+        &mut self,
+        ids: &[u64],
+        attr: SymbolAttr,
+        sheet_path: Option<&str>,
+        variant_root: Option<&Path>,
+        active_variant: Option<&str>,
+    ) -> Result<bool, String> {
+        let _turn = self.turn()?;
+        let engine_variant = if active_variant.is_none() {
+            match variant_root {
+                Some(root) => agents::current_variant_for_path(root, 1)?,
+                None => agents::current_variant(self.engine.handle(), 1)?,
+            }
+        } else {
+            None
+        };
+        let eff_variant = active_variant.or(engine_variant.as_deref());
+        self.mutate(Actor::Person, Step::Edit, |engine, actor| {
+            engine.toggle_symbol_attr(actor, ids, attr, sheet_path, eff_variant)
+        })
+    }
+    pub(crate) fn justify_text(
+        &mut self,
+        ids: &[u64],
+        horiz: HorizJustify,
+    ) -> Result<usize, String> {
+        let _turn = self.turn()?;
+        self.mutate(Actor::Person, Step::Edit, |engine, actor| {
+            engine.justify_text(actor, ids, horiz)
+        })
+    }
+    pub(crate) fn copy_pad_settings(&mut self, pad_id: u64) -> Result<PadSettings, String> {
+        let _turn = self.turn()?;
+        self.engine.copy_pad_settings(pad_id)
+    }
+    pub(crate) fn apply_pad_settings_to(
+        &mut self,
+        pad_ids: &[u64],
+        src: &PadSettings,
+    ) -> Result<usize, String> {
+        let _turn = self.turn()?;
+        self.mutate(Actor::Person, Step::Edit, |engine, actor| {
+            engine.apply_pad_settings_to(actor, pad_ids, src)
+        })
+    }
+    pub(crate) fn push_pad_settings_from(
+        &mut self,
+        pad_id: u64,
+        filter: PushPadFilter,
+    ) -> Result<usize, String> {
+        let _turn = self.turn()?;
+        self.mutate(Actor::Person, Step::Edit, |engine, actor| {
+            engine.push_pad_settings_from(actor, pad_id, filter)
+        })
+    }
+    pub(crate) fn inspect_swap_pad_nets(&mut self, pad_ids: &[u64]) -> Result<Vec<String>, String> {
+        let _turn = self.turn()?;
+        self.engine.inspect_swap_pad_nets(pad_ids)
+    }
+    pub(crate) fn swap_pad_nets(
+        &mut self,
+        pad_ids: &[u64],
+        include_connected_pads: bool,
+    ) -> Result<usize, String> {
+        let _turn = self.turn()?;
+        self.mutate(Actor::Person, Step::Edit, |engine, actor| {
+            engine.swap_pad_nets(actor, pad_ids, include_connected_pads)
+        })
+    }
+    pub(crate) fn inspect_swap_gate_nets(&mut self, pad_ids: &[u64]) -> Result<Vec<String>, String> {
+        let _turn = self.turn()?;
+        self.engine.inspect_swap_gate_nets(pad_ids)
+    }
+    pub(crate) fn swap_gate_nets(
+        &mut self,
+        pad_ids: &[u64],
+        include_connected_pads: bool,
+    ) -> Result<usize, String> {
+        let _turn = self.turn()?;
+        self.mutate(Actor::Person, Step::Edit, |engine, actor| {
+            engine.swap_gate_nets(actor, pad_ids, include_connected_pads)
+        })
+    }
+    pub(crate) fn commit_apply_design_block(
+        &mut self,
+        diff: &apply_design_block::ApplyBoardDiff,
+    ) -> Result<(), String> {
+        let _turn = self.turn()?;
+        self.mutate(Actor::Person, Step::Edit, |engine, actor| {
+            engine.commit_apply_design_block(actor, diff)
+        })
+    }
+    pub(crate) fn edit_table(
+        &mut self,
+        ids: &[u64],
+        op: TableOp,
+        cursor: Option<XY>,
+    ) -> Result<bool, String> {
+        let _turn = self.turn()?;
+        self.mutate(Actor::Person, Step::Edit, |engine, actor| {
+            engine.edit_table(actor, ids, op, cursor)
+        })
+    }
+    pub(crate) fn export_table_csv(
+        &mut self,
+        ids: &[u64],
+        sheet_path: Option<&str>,
+    ) -> Result<String, String> {
+        let _turn = self.turn()?;
+        self.engine.export_table_csv(ids, sheet_path)
+    }
+    pub(crate) fn chamfer_corner(&mut self, ids: &[u64], cursor: XY) -> Result<(), String> {
+        let _turn = self.turn()?;
+        self.mutate(Actor::Person, Step::Edit, |engine, actor| {
+            engine.chamfer_corner(actor, ids, cursor)
+        })
+    }
+    pub fn board_sheet_paths(&mut self) -> Result<Vec<(String, String)>, String> {
+        let _turn = self.turn()?;
+        self.engine.board_sheet_paths()
+    }
+    pub(crate) fn board_select(&mut self, op: BoardSelectOp) -> Result<Vec<u64>, String> {
+        let _turn = self.turn()?;
+        self.engine.board_select(&op)
+    }
     /// The tracks and vias joined to these items: up to the next junction, pad or whatever adds
     /// something, or exactly `reach` far.
     pub fn connection(&mut self, ids: &[u64], reach: Option<Reach>) -> Result<Vec<u64>, String> {
@@ -1439,6 +2474,11 @@ impl Document {
     pub fn section(&self, name: &str) -> Result<crate::editors::sexpr::Sexpr, String> {
         let _turn = agents::person();
         self.engine.section(name)
+    }
+    /// The format that this board is written in.
+    pub fn board_version(&self) -> Result<i64, String> {
+        let _turn = agents::person();
+        self.engine.board_version()
     }
     /// A clipboard with a new `drill_map`, `drill_chart` or `stackup_table`, and the layer it is for.
     pub fn new_drawing(&mut self, kind: &str, layer: &str) -> Result<(String, String), String> {
@@ -1491,29 +2531,47 @@ impl Document {
 
 pub mod agents;
 mod annotate;
+pub(crate) mod ems;
+pub(crate) mod jsonc;
 pub mod steps;
 mod blood;
+pub use blood::Joining;
+pub use blood::OptimizedTracks;
 pub use blood::{BackKind, BackLine, BackOptions, SchematicUpdate, plan_back_annotation, BoardUpdate, UpdateKind, UpdateLine, UpdateOptions, FootprintLine, FootprintPlan, Placed, Shelf, Taking, PadChanges, Child, FILL_STALE, Fill, Filled, Reader, length, Loose, NetRow, RouteTarget, Unrouted};
 mod checks;
 pub(crate) mod drawing_import;
-pub use annotate::{Annotation, Numbering};
+pub(crate) mod image_outlines;
+pub(crate) mod specctra_ses;
+pub use annotate::{Annotation, Numbering, annotate_sheet_files};
 use blood::open_session;
+pub use blood::net_tree;
+pub use blood::paste_special::{References, clear_taken_for_sheet};
+pub use blood::clipboard::append_board::{
+    AppendBoardOptions, Appended, LayerLoss, LayerMapRow, LayerPlan, appended, appended_for,
+    appended_with_layers, appended_with_options,
+    count_layer_losses, count_remap_effects, duplicate_targets, fits_on, leftover_mapped_layers,
+    parse_append_items, plan_append_layers, preview_layer_losses,
+};
+pub use blood::clipboard::import_sheet::{
+    DesignBlockPlaceOptions, design_block_anchor, imported, imported_design_block, unique_group_name,
+};
 pub use blood::clipboard::{Glimpse, counted_clip, glimpse, glimpse_after, is_symbol_clip};
 pub use blood::arrange::Spot;
 pub use blood::on_pins::{PinSpot, leads};
-pub use blood::{loose_ends::LooseEnd, pin_swaps::Swappable};
+pub use blood::{loose_ends::LooseEnd, mirrored::Skipped, pin_swaps::Swappable};
 pub(crate) use blood::renew;
-pub use blood::bulk::{Class, Line, NetSizes};
+pub use blood::bulk::{Class, DruArea, DruRule, Line, NetSizes, dru_areas_from_lines, parse_dru_rules, resolve_track_width, resolve_via_size};
 pub(crate) use blood::look::{dashes, picked, symbol_hatch};
 pub(crate) use blood::sheet_settings::{color as read_color, color_name};
 pub(crate) use blood::cleanup;
-pub use blood::{outset, pads, statistics, teardrops, via_stacks};
+pub use blood::{outset, pads, resolution, statistics, teardrops, via_stacks};
 pub(crate) use blood::look::pattern as net_pattern;
 /// The nets that a bus of this name has by itself, without aliases.
 pub(crate) fn bus_members(name: &str) -> Vec<String> {
     blood::sheet_nets::members(name, &HashMap::new())
 }
-pub(crate) use blood::tidy_drawings;
+pub(crate) use blood::{reannotate, tidy_drawings, unused_pads};
+pub use blood::Ruled;
 pub use blood::corner_cuts::Tally;
 pub(crate) use blood::pictures::clipping as picture_clip;
 pub(crate) use blood::plates::choices as plate_choices;
@@ -1534,13 +2592,15 @@ pub(crate) use blood::pivots::clip_angle;
 pub use blood::sheet_drag::{Pulled, Swing};
 pub use blood::track_drag::{Dragged, Held};
 pub(crate) use blood::new_copies;
-pub(crate) use blood::{text_vars::{Place, of_part as part_field, expand as expand_text, evaluate as evaluate_text, of_project, plain as net_shown}, clipboard::{part_units, references}, placement::{footprint_files, library_footprints, library_symbols}, back_nets::stacked as stacked_pins, sheet_nets::members, instances::reference_unit};
+pub(crate) use blood::{text_vars::{Place, of_part as part_field, expand as expand_text, evaluate as evaluate_text, of_project, plain as net_shown}, clipboard::{part_units, references}, placement::{footprint_files, library_footprints, library_symbols}, back_nets::stacked as stacked_pins, sheet_nets::{BusAliasItem, is_bus_syntax, members, project_aliases}, instances::reference_unit};
 pub(crate) use checks::root_sheet;
 /// Where KiCad keeps its settings.
 pub(crate) fn kicad_settings() -> Option<std::path::PathBuf> {
     checks::home().map(|h| h.0)
 }
-pub use checks::{Check, Report};
+pub use checks::{
+    Check, Report, add_project_exclusion_json, add_project_exclusion_value, build_exclusion_entry,
+};
 
 #[test]
 fn document_can_move_from_worker_to_ui() {
@@ -1573,6 +2633,18 @@ fn live_snapshot_preserves_utf8_and_line_endings() {
     assert_eq!(decode_snapshot(input.as_bytes().to_vec()).unwrap(), input);
     assert!(decode_snapshot(vec![]).is_err());
     assert!(decode_snapshot(vec![0xff]).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_sheet_name_is_followed_as_older_engines_read_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let names = |name: &str| sheet_files(dir, name).iter().map(|f| f.strip_prefix(dir).unwrap().to_str().unwrap().to_owned()).collect::<Vec<_>>();
+    assert_eq!(names(" a b.kicad_sch "), [" a b.kicad_sch ", "a b.kicad_sch"]);
+    assert_eq!(names("sub\\a.kicad_sch"), ["sub/a.kicad_sch", "sub\\a.kicad_sch"]);
+    assert_eq!(names("a.kicad_sch"), ["a.kicad_sch"]);
+    assert!(names("").is_empty());
 }
 
 #[cfg(test)]

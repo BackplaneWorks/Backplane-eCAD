@@ -15,7 +15,7 @@ pub struct Resolve3DRequest {
     pub substitute_step: bool = true
     pub origin_x_mm: f64 = 0.0
     pub origin_y_mm: f64 = 0.0
-    /// Include legacy modules and give UUID-less placements a board-local footprint_key.
+    /// Give UUID-less placements a board-local footprint_key.
     pub anonymous_keys: bool = false
     /// The folders of footprint libraries by nickname, for models named from there.
     pub libraries: Map<str, str> = Map.new()
@@ -301,12 +301,10 @@ priv fn companions(path: str, embedded: Set<str>) -> Vec<str> needs { std.sys.Fs
 }
 
 /// KiCad BuildDefaultStackupList truncates each dielectric to whole nm.
-/// Inner foils remain in the body, outer foils and masks do not.
+/// Inner foils remain in the body, outer foils and masks do not. Thinner boards than those give less than nothing.
 pub fn default_body_nm(total_nm: i64, copper_layers: i64, masks: i64) -> i64 {
     let cu = if copper_layers >= 2 { copper_layers } else { 2 }
-    let total = if total_nm > 0 { total_nm } else { 1600000 }
-    let dielectric = total - cu * 35000 - masks * 10000
-    if dielectric <= 0 { return total }
+    let dielectric = total_nm - cu * 35000 - masks * 10000
     dielectric / (cu - 1) * (cu - 1) + (cu - 2) * 35000
 }
 
@@ -396,10 +394,10 @@ priv fn parse_board_z_extents(src: str, nodes: [kicad_sexpr.Node]) -> (f64, f64,
         }
         j = nodes[j].after
     }
-    if has_stack && body_thick > 0.0 {
+    if has_stack {
         return (clean_f64(body_thick), clean_f64(body_thick + f_cu_thick), clean_f64(-b_cu_thick))
     }
-    let total = if general_thick > 0.0 && general_thick <= 2147.483647 {
+    let total = if std.f64.abs(general_thick) <= 2147.483647 {
         std.f64.round(general_thick * 1000000.0).to_i64()
     } else { 1600000 }
     let body = default_body_nm(total, copper, if has_layers { masks } else { 2 })
@@ -453,7 +451,7 @@ pub fn resolve_board_3d(req: Resolve3DRequest) -> Board3DAssembly needs { std.sy
     let j: u64 = 2
     while j < nodes[0].after {
         let head = node_head(req.pcb, nodes, j)
-        if head == "footprint" || (req.anonymous_keys && head == "module") {
+        if head == "footprint" || head == "module" {
             asm.footprint_count += 1
             let fpid = if j + 2 < nodes[j].after && !nodes[j + 2].list {
                 node_atom(req.pcb, nodes, j + 2)
@@ -543,6 +541,8 @@ pub fn resolve_board_3d(req: Resolve3DRequest) -> Board3DAssembly needs { std.sy
                     if nodes[c].list {
                         let ch = node_head(req.pcb, nodes, c)
                         if ch == "offset" { let t = parse_xyz(req.pcb, nodes, c, 0.0); ox = t.0; oy = t.1; oz = t.2 }
+                        // Before KiCad 5: the offset in inches.
+                        else if ch == "at" { let t = parse_xyz(req.pcb, nodes, c, 0.0); ox = t.0 * 25.4; oy = t.1 * 25.4; oz = t.2 * 25.4 }
                         else if ch == "scale" { let t = parse_xyz(req.pcb, nodes, c, 1.0); sx = t.0; sy = t.1; sz = t.2 }
                         else if ch == "rotate" { let t = parse_xyz(req.pcb, nodes, c, 0.0); rx = t.0; ry = t.1; rz = t.2 }
                         else if ch == "hide" && c + 2 < nodes[c].after && node_atom(req.pcb, nodes, c + 2) == "yes" { visible = false }

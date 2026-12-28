@@ -216,7 +216,10 @@ impl Change {
             }
             Self::Merge(ids) => {
                 let mut groups: Vec<&str> = vec![];
-                for c in plan.corridors.iter().filter(|c| ids.contains(&c.id) && !c.group.is_empty()) {
+                for id in ids {
+                    let Some(c) = plan.corridors.iter().find(|c| c.id == *id && !c.group.is_empty()) else {
+                        continue;
+                    };
                     if !groups.contains(&c.group.as_str()) {
                         groups.push(&c.group);
                     }
@@ -474,5 +477,35 @@ mod tests {
         assert!(["VPP/*", "/VPP/MCLR", "/VPP{slash}*"].iter().all(|p| matching(p, own.iter()) == own));
         assert!(matching("MCLR", own.iter()).is_empty());
         assert!(matching("**Q**9", nets.iter()).is_empty());
+    }
+
+    #[test]
+    fn merge_picks_first_selected_corridor_by_id_regardless_of_file_order() {
+        let rev_json = r#"{
+            "format": 1, "revision": 1, "board": "test.kicad_pcb",
+            "layers": [{"layer": "F.Cu", "role": "signal", "status": "proposed", "note": ""}],
+            "groups": [
+                {"id": "g-2", "name": "B", "color": "", "nets": ["/B0"], "diff_pairs": [], "netclass": "", "max_skew": 0.2, "max_length": 0, "status": "proposed", "locked": false},
+                {"id": "g-1", "name": "A", "color": "", "nets": ["/A0"], "diff_pairs": [], "netclass": "", "max_skew": 0.5, "max_length": 0, "status": "proposed", "locked": false}
+            ],
+            "corridors": [
+                {"id": "c-2", "group": "g-2", "layer": "F.Cu", "order": 1, "path": [[0,0],[5,0]], "width": 1.0, "from": [], "to": [], "vias": [], "escapes": [], "status": "proposed", "locked": false, "author": "person", "notes": []},
+                {"id": "c-2b", "group": "g-2", "layer": "F.Cu", "order": 2, "path": [[0,2],[5,2]], "width": 1.0, "from": [], "to": [], "vias": [], "escapes": [], "status": "proposed", "locked": false, "author": "person", "notes": []},
+                {"id": "c-1", "group": "g-1", "layer": "F.Cu", "order": 3, "path": [[0,4],[5,4]], "width": 1.0, "from": [], "to": [], "vias": [], "escapes": [], "status": "proposed", "locked": false, "author": "person", "notes": []}
+            ],
+            "planes": [
+                {"id": "p-1", "net": "GND", "layer": "F.Cu", "color": "", "outline": [[[0,0],[1,0],[1,1]]], "priority": 1, "reference": "", "status": "proposed", "locked": false, "edited": false, "author": "person"}
+            ],
+            "splits": [], "notes": [], "constraints": [], "history": []
+        }"#;
+        let plan = Plan::parse(rev_json).unwrap();
+        let merged = plan.decide(&Decision::Shape(Change::Merge(ids(&["c-2", "c-1", "p-1"])))).unwrap();
+        // Sorted BTreeSet visits c-1 first (skipping plane p-1), so g-1 survives even though c-2 is first in JSON.
+        assert_eq!(merged.groups.len(), 1);
+        assert_eq!(merged.groups[0].id.as_str(), "g-1");
+        assert_eq!(merged.groups[0].name.as_str(), "A");
+        assert_eq!(merged.groups[0].max_skew, 0.5);
+        assert!(merged.corridors.iter().all(|c| c.group == "g-1"));
+        assert_eq!(merged.raw["constraints"][0]["target"].as_str(), Some("g-1"));
     }
 }

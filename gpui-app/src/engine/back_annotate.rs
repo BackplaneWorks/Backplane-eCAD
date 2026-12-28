@@ -383,7 +383,7 @@ impl Shared<'_> {
             sheets.tell(BackKind::Value, &self.name(), format!("{old} → {new}"));
         }
     }
-    fn attributes(&self, sheets: &mut Sheets) {
+    fn attributes(&self, sheets: &mut Sheets, supports_exclude_from_sim: bool) {
         // The symbol's word for it, what it is when the symbol does not say, the footprint's, ours.
         for (key, usual, flag, what) in [
             ("dnp", false, "dnp", "do not populate"),
@@ -391,6 +391,11 @@ impl Shared<'_> {
             ("exclude_from_sim", false, "exclude_from_sim", "exclude from simulation"),
             ("in_pos_files", true, "exclude_from_pos_files", "exclude from position files"),
         ] {
+            // Pre-20260828 boards (e.g. KiCad 10 `20260206`) cannot store `exclude_from_sim` in
+            // footprint `(attr ...)`, so its absence on the board must never clear the schematic flag.
+            if key == "exclude_from_sim" && !supports_exclude_from_sim {
+                continue;
+            }
             let says = sheets.item(self.at).get(key).map(|v| v.arg(0) == "yes");
             // Sheets from before KiCad 10 know nothing of position files.
             if key == "in_pos_files" && says.is_none() {
@@ -663,15 +668,14 @@ struct Project {
     /// The height of new labels, in mm.
     text: f64,
 }
-fn settings(root: &Path) -> Project {
-    let read = fs::read_to_string(root.with_extension("kicad_pro")).ok();
-    let all: serde_json::Value = read.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+fn settings(root: &Path) -> R<Project> {
+    let all = reannotate::project_settings(root)?;
     let schematic = &all["schematic"];
-    Project {
+    Ok(Project {
         variables: text_vars::of_project(&all).into_iter().collect(),
-        suffixes: schematic["annotation"]["reused_sheet_suffixes"].as_bool().unwrap_or(false),
+        suffixes: reannotate::adds_suffixes(&all),
         text: schematic["drawing"]["default_text_size"].as_f64().filter(|v| *v > 0.).unwrap_or(50.) * 0.0254,
-    }
+    })
 }
 
 /// What the schematic at `root`, as it stands, would take over from `board`, the text of a board.
@@ -680,7 +684,7 @@ pub fn plan_back_annotation(root: &Path, board: &str, options: BackOptions) -> R
     let read = schematic(root)?;
     let (_, nodes) = read_netlist(&read.netlist, root.parent().unwrap_or(Path::new("")))?;
     let nodes = nodes.into_iter().map(|(pin, n)| (pin, n.net)).collect();
-    let made = plan(read.files, &read.tree, &board, &nodes, &settings(root), options);
+    let made = plan(read.files, &read.tree, &board, &nodes, &settings(root)?, options);
     Ok(SchematicUpdate { mark: read.mark, ..made })
 }
 
@@ -711,6 +715,10 @@ fn plan(files: Vec<(PathBuf, Sexpr)>, tree: &HierarchyTree, board: &Sexpr, nodes
             s.footprints.push(p.fp);
         }
     }
+    let supports_exclude_from_sim = board
+        .get("version")
+        .and_then(|v| v.arg(0).parse::<i64>().ok())
+        .is_some_and(|v| v >= 20260828);
     let mut gone: BTreeMap<String, usize> = BTreeMap::new();
     for s in shared.values_mut() {
         s.names.sort_by_cached_key(|r| natural(r));
@@ -721,7 +729,7 @@ fn plan(files: Vec<(PathBuf, Sexpr)>, tree: &HierarchyTree, board: &Sexpr, nodes
             s.value(&mut sheets);
         }
         if options.attributes {
-            s.attributes(&mut sheets);
+            s.attributes(&mut sheets, supports_exclude_from_sim);
         }
         if options.fields {
             s.fields(&mut sheets).into_iter().for_each(|n| *gone.entry(n).or_default() += 1);
@@ -758,3 +766,35 @@ pub(super) fn label(text: &str, at: XY, away: XY, size: f64) -> Sexpr {
 #[cfg(test)]
 #[path = "back_annotate_tests.rs"]
 mod tests;
+
+#[test]
+fn attributes_skips_exclude_from_sim_on_pre_20260828_boards() {
+    let sch_src = r#"(kicad_sch (version 20250114)
+        (symbol (lib_id "Device:R") (at 0 0 0) (unit 1)
+            (in_bom yes) (on_board yes) (dnp no) (exclude_from_sim yes)
+            (uuid "00000000-0000-0000-0000-000000000001")
+            (property "Reference" "R1" (at 0 0 0))
+            (property "Value" "10k" (at 0 0 0))))"#;
+    let fp = sexpr::parse(
+        r#"(footprint "R:R_0603" (layer "F.Cu") (attr smd dnp)
+            (property "Reference" "R1"))"#,
+    )
+    .unwrap();
+    for (ver, expect_sim_yes) in [(20260206, true), (20260827, true), (20260828, false), (20261031, false)] {
+        let mut sheets = Sheets {
+            files: vec![(PathBuf::from("root.kicad_sch"), sexpr::parse(sch_src).unwrap())],
+            touched: BTreeSet::new(),
+            added: vec![],
+            out: SchematicUpdate::default(),
+        };
+        let shared = Shared { at: (0, 2), names: vec!["R1".into()], footprints: vec![&fp] };
+        shared.attributes(&mut sheets, ver >= 20260828);
+        let sym = sheets.item((0, 2));
+        assert_eq!(sym.get("dnp").unwrap().arg(0), "yes", "dnp updates on {ver}");
+        assert_eq!(
+            sym.get("exclude_from_sim").unwrap().arg(0) == "yes",
+            expect_sim_yes,
+            "exclude_from_sim on board {ver}"
+        );
+    }
+}

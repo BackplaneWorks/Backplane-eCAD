@@ -1,0 +1,174 @@
+/// Sheets that KiCad stops reading before their end: what it has read until then stays on the sheet.
+namespace eeschema.erc
+
+/// The newest format of a schematic KiCad 17.4 opens.
+const NEWEST_SHEET: u64 = 20261130
+
+/// What may stand in a schematic.
+priv const SHEET_WORDS: str = " version generator generator_version host page paper uuid title_block lib_symbols symbol image sheet junction no_connect bus_entry polyline bus wire arc circle rectangle bezier ellipse ellipse_arc rule_area netclass_flag text label global_label hierarchical_label directive_label net_chain text_box table group sheet_instances symbol_instances bus_alias embedded_fonts embedded_files "
+
+/// The words of its grammar.
+priv const LEXER_WORDS: str = " all alternate anchor angles arrow arrow_open arc associated_footprints at atomic background bezier bidirectional bitmap body_style body_styles bold border bottom bus bus_alias bus_entry cells center checksum circle clock clock_low color cols column_count column_widths comment company convert cross_hatch data date default default_instance delegate demorgan diameter diamond directive_label dnp do_not_autoplace dot duplicate_pin_numbers_are_jumpers edge_clock_high edit effects ellipse ellipse_arc embedded_fonts embedded_files end end_angle end_shape entry extends external exclude_from_sim face field fields_autoplaced file fill first first_and_count first_and_icon font footprint free generator generator_version global global_label group hatch header hide hierarchical_label hint_alt_swap hint_pin_swap host href icon_only id image input input_low instances inverted identity inverted_clock in_bom in_pos_files iref italic jumper_pin_groups junction justify kicad_sch kicad_symbol_lib label left length lib_id lib_name lib_symbols line line_spacing local locked library_default major_radius map margins members mid minor_radius mirror mode name named_map net_class netclass_flag no no_connect non_logic none number number_display offset on_board open_collector open_emitter opacity outline output_low unconnected output page paper passive passthrough path pin pin_del pin_map pin_map_override pin_maps pin_names pin_numbers pin_merge pin_rename polyline portrait power power_in power_out private project custom_property property property_del pts radius rectangle reference required rev reverse_hatch right rotate rotation_angle round rows row_heights rule_area scale separators shape sheet sheet_instances show_name size from net_chain nets to span square stack_icon_on_name start start_angle start_shape stroke symbol symbol_instances symbol_override table table_cell text text_box thickness title title_block top tri_state type unit unit_name unspecified uuid value variant version width wire xy x y yes "
+
+priv const BLANK_SHEET: str = "(kicad_sch (version 20250114) (generator \"eeschema\") (paper \"A4\") (lib_symbols))"
+
+priv fn blank(c: u8) -> bool { c == ' ' || c == '\n' || c == '\r' || c == '\t' || c == 11 || c == 12 }
+
+/// The next place from `at` that is no space and no line of comment.
+priv fn next_word(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() {
+        if blank(s.byte(i)) { i += 1; continue }
+        if s.byte(i) != '#' { return i }
+        // Only a line that begins with it is a comment.
+        let k = i
+        while k > 0 && s.byte(k - 1) != '\n' { k -= 1; if !blank(s.byte(k)) { return i } }
+        while i < s.len() && s.byte(i) != '\n' { i += 1 }
+    }
+    i
+}
+
+/// Behind the text in quotes that begins at `at`; nothing when it does not end in its line.
+priv fn past_text(s: str, at: u64) -> Option<u64> {
+    let i = at + 1
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '"' { return .Some(i + 1) }
+        if c == '\n' { return .None }
+        i += if c == '\\' { 2 } else { 1 }
+    }
+    .None
+}
+
+/// Behind the list that begins at `at`; nothing when it does not end.
+priv fn past_list(s: str, at: u64) -> Option<u64> {
+    let depth: u64 = 0
+    let i = at
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '"' { i = past_text(s, i) ?? return .None; continue }
+        if c == '#' { let k = next_word(s, i); if k > i { i = k; continue } }
+        if c == '(' { depth += 1 }
+        if c == ')' { depth -= 1; if depth == 0 { return .Some(i + 1) } }
+        i += 1
+    }
+    .None
+}
+
+priv fn word_at(s: str, at: u64) -> str {
+    let from = next_word(s, at)
+    let i = from
+    while i < s.len() && !blank(s.byte(i)) && s.byte(i) != '(' && s.byte(i) != ')' && s.byte(i) != '"' { i += 1 }
+    s[from..i].clone()
+}
+
+/// Where KiCad stops reading a sheet: what it has until then, what it says and at which byte. `said` is empty where only
+/// the whole grammar of an item tells, `newer` the version it asks for instead.
+pub struct Stopped { kept: str, said: str = "", at: u64 = 0, newer: Option<(str, u64)> = .None }
+
+/// The items it may meet, in its own words.
+priv const EXPECTED: str = "Expecting arc, bezier, bitmap, bus, bus_alias, bus_entry, circle, class_label, directive_label, ellipse, ellipse_arc, embedded_fonts, embedded_files, global_label, hierarchical_label, image, junction, lib_symbols, netclass_flag, no_connect, polyline, rectangle, rule_area, sheet, sheet_instances, signal, symbol, symbol_instances, table, text, text_box, title_block, uuid, wire"
+
+/// What it calls a word that has no place where it stands: only those of its grammar by their name.
+priv fn got(word: str) -> str { if LEXER_WORDS.contains(" $word ") { word.clone() } else { "symbol" } }
+
+/// A list of a sheet without the fonts of its texts: KiCad looks for them only after a whole sheet.
+priv fn faceless(s: str) -> str {
+    let o = std.bytes.Bytes.with_capacity(s.len())
+    let kept: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '"' { i = past_text(s, i) ?? break; continue }
+        if c == '(' && word_at(s, i + 1) == "face" {
+            let next = past_list(s, i) ?? break
+            o.push_str(s[kept..i])
+            kept = next
+            i = next
+            continue
+        }
+        i += 1
+    }
+    o.push_str(s[kept..s.len()])
+    o.to_str() ?? s.clone()
+}
+
+/// Where KiCad stops in the sheet `text`, or nothing when it reads the whole. A text that is no schematic, or one of a
+/// later KiCad, is an empty page. Items are not looked into: a wrong word inside of one goes unseen.
+pub fn stopped(text: str) -> Option<Stopped> {
+    let at = next_word(text, 0)
+    if at >= text.len() || text.byte(at) != '(' { return .Some(Stopped { kept: BLANK_SHEET.clone(), said: "Expecting ''(''", at }) }
+    let first = word_at(text, at + 1)
+    if first != "kicad_sch" {
+        return .Some(Stopped { kept: BLANK_SHEET.clone(), said: if first.is_empty() { "" } else { "Expecting kicad_sch. Got ''${got(first)}''" }, at: next_word(text, at + 1) })
+    }
+    let i = next_word(text, at + 1) + 9
+    let version: u64 = 0
+    let paper = false
+    let fresh = true
+    let end = i
+    let said = ""
+    // The symbols of the sheet have their fonts already.
+    let own: (u64, u64) = (at, at)
+    while true {
+        i = next_word(text, i)
+        if i < text.len() && text.byte(i) == ')' { if version == 0 { said = ""; break }; return .None }
+        if i >= text.len() || text.byte(i) != '(' { said = "Expecting ''(''"; break }
+        let word = word_at(text, i + 1)
+        if word.is_empty() { break }
+        if !SHEET_WORDS.contains(" $word ") { said = "$EXPECTED. Got ''${got(word)}''"; i = next_word(text, i + 1); break }
+        let next = past_list(text, i) ?? break
+        if word == "version" && !fresh { said = "$EXPECTED. Got ''version''"; i = next_word(text, i + 1); break }
+        fresh = false
+        if word == "version" { version = std.num.parse_u64(word_at(text, next_word(text, i + 1) + 7)) ?? 0 }
+        if word == "generator_version" && version > NEWEST_SHEET {
+            let from = text[i..next].find("\"") ?? 0
+            let by = if from == 0 { "" } else { text[i + from + 1..(past_text(text, i + from) ?? next) - 1].clone() }
+            return .Some(Stopped { kept: BLANK_SHEET.clone(), newer: .Some((by, version)) })
+        }
+        // Early sheets call it `page`.
+        if word == "paper" || word == "page" && version <= 20200506 { paper = true }
+        if word == "lib_symbols" { own = (i, next) }
+        i = next
+        end = next
+    }
+    if version == 0 { return .Some(Stopped { kept: BLANK_SHEET.clone(), said, at: i }) }
+    let (before, symbols, after) = (text[at..own.0].clone(), text[own.0..own.1].clone(), text[own.1..end].clone())
+    let kept = "${faceless(before)}$symbols${faceless(after)}${if paper { "" } else { " (paper \"A4\")" }})"
+    .Some(Stopped { kept: kept.clone(), said: said.clone(), at: i })
+}
+
+/// The sheet `text` up to the item at which KiCad stops, or nothing when it reads the whole.
+pub fn read_until(text: str) -> Option<str> { if stopped(text) is .Some(s) { .Some(s.kept.clone()) } else { .None } }
+
+/// The text of a sheet as far as KiCad reads it.
+pub fn as_read(text: str) -> str { read_until(text) ?? text.clone() }
+
+/// The sheets of a project beside the one at `path` that stand at the top like it.
+pub fn other_tops(path: str, settings: Settings) -> Vec<str> {
+    let own = std.path.normalize(path)
+    let out: Vec<str> = []
+    for t in settings.top_level_sheets { let f = child_file(own, t.filename); if f != own && !out.contains(f) { out.push(f) } }
+    out
+}
+
+test "a sheet is read up to its first bad item" {
+    let head = "(kicad_sch (version 20260629) (generator_version \"10.99\") (paper \"A3\")"
+    let good = "$head (wire (pts (xy 1 1) (xy 2 2))) (text \"a ( \\\" b\"))"
+    assert read_until(good).is_none() && read_until("# (\n$good more (").is_none()
+    assert (read_until("$head (wire) (oops 1) (bus))") ?? "") == "$head (wire))"
+    assert (read_until("$head (wire) (text \"cut") ?? "") == "$head (wire))"
+    assert (read_until("$head (wire)\n<<<<<<< HEAD\n(bus))") ?? "") == "$head (wire))"
+    assert (read_until("(kicad_sch (version 20260629) (oops) (paper \"A3\"))") ?? "") == "(kicad_sch (version 20260629) (paper \"A4\"))"
+    // Symbols keep the fonts of their texts, the sheet's own texts lose them.
+    let own = "$head (lib_symbols (symbol \"A\" (text \"x\" (effects (font (face \"B\") (size 1 1))))))"
+    assert (read_until("$own (text \"(face \\\" y\" (effects (font (face \"B\")(size 1 1)))) hm)") ?? "") == "$own (text \"(face \\\" y\" (effects (font (size 1 1)))))"
+    let n = head.len()
+    assert (stopped("$head\n=======\n(wire))") ?? Stopped { kept: "" }).said == "Expecting ''(''" && (stopped("$head\n=======\n(wire))") ?? Stopped { kept: "" }).at == n + 1
+    assert (stopped("$head (oops))") ?? Stopped { kept: "" }).said.ends_with("wire. Got ''symbol''") && (stopped("$head (pts))") ?? Stopped { kept: "" }).said.ends_with("Got ''pts''")
+    assert stopped("$head (text \"<<<<<<< HEAD\")\n# =======\n)").is_none()
+    // Only the first item gives the version. The paper of early sheets is their page.
+    assert (stopped("$head (wire) (version 20250114) (bus))") ?? Stopped { kept: "" }).kept == "$head (wire))"
+    assert (read_until("(kicad_sch (version 20200310) (page \"A3\") oops)") ?? "") == "(kicad_sch (version 20200310) (page \"A3\"))"
+    for bad in ["", "hello", "(kicad_pcb (version 20260629))", "(kicad_sch (version 20991231) (generator_version \"99\") (paper \"A3\"))"] { assert (read_until(bad) ?? "") == BLANK_SHEET }
+}

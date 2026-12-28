@@ -1,0 +1,265 @@
+/// What every command does with its words, its file and its output folder before it starts, in KiCad's order:
+/// a file that isn't there, then a value it doesn't know, then a file it can't load, then a folder it can't make.
+namespace kicad_cli.usage
+
+/// Options that take one of a few words, looked at after the file is found: the command, the option, the words, what is said.
+const LATE: [str; 4] = [
+    "pcb export dxf|--output-units|mm,in|Invalid units specified"
+    "pcb export pos|--format|ascii,csv,gerber|Invalid format"
+    "pcb export pos|--units|mm,in|Invalid units specified"
+    "pcb export pos|--side|both,front,back|Invalid side specified"
+]
+
+/// Said by commands that don't say yet whether they want one file or many.
+const CHANGING: str = "\u{1b}[33;1mThis command has deprecated behavior as of KiCad 9.0, the default behavior of this command will change in a future release.\u{1b}[0m\n\u{1b}[33;1mThe new behavior will match --mode-multi\u{1b}[0m\n"
+
+/// Commands whose output is a folder.
+const FOLDERS: [str; 6] = ["pcb export gerbers", "pcb export png", "sch export dxf", "sch export png", "sch export ps", "sch export svg"]
+
+/// 3D exports find out that a file isn't there when they load it.
+const SOLIDS: [str; 9] = ["3dpdf", "brep", "glb", "ply", "step", "stl", "stpz", "u3d", "xao"]
+
+/// Options for which an empty value is as good as none: the command and the option.
+const BLANK: [str; 4] = ["pcb drc|--units", "sch erc|--units", "pcb export ipc2581|--data-set", "pcb export odb|--data-set"]
+
+/// Whether a command takes `s` for an option, and not for a value such as -1.
+pub fn is_named(s: str) -> bool { is_option(s) }
+
+// The command `args` begin with, and how many words it has.
+fn command_of(args: [str]) -> (str, u64) {
+    let cmd = ""
+    let n: u64 = 0
+    while n < args.len() && parser_of(cmd).commands.contains(args[n]) {
+        cmd = if cmd.is_empty() { args[n].clone() } else { "$cmd ${args[n]}" }
+        n += 1
+    }
+    (cmd, n)
+}
+
+/// `args` as our commands read them: `--name=value` as two words, and no option that was given without its value, which counts for nothing.
+/// Only for arguments that `answer` has nothing to say about.
+pub fn spelled(args: [str]) -> Vec<str> {
+    let (cmd, n) = command_of(args)
+    let out: Vec<str> = []
+    for i in 0..n { out.push(args[i].clone()) }
+    if cmd.is_empty() {
+        for i in n..args.len() { out.push(args[i].clone()) }
+        return out
+    }
+    let p = parser_of(cmd)
+    let rest = p.apart(args[n..args.len()])
+    let i: u64 = 0
+    while i < rest.len() {
+        if p.find(rest[i]) is .Some(k) && !p.options[k].flag {
+            // The value of a vector can begin with a sign, so only an option of this command ends the wait for one.
+            if i + 1 >= rest.len() || p.find(rest[i + 1]) is .Some(_) {
+                // Naming this one folds the board, all the way without a value.
+                if rest[i] == "--fold-percent" { out.push("--folded") }
+                // Render focus options stay present with an empty value when given without one.
+                if cmd == "pcb render" && (rest[i] == "--focus" || rest[i] == "--focus-bbox" || rest[i] == "--margin-mm") {
+                    out.push(rest[i].clone())
+                    out.push("")
+                }
+                i += 1
+                continue
+            }
+            if rest[i + 1].is_empty() {
+                let (blank, number) = (false, false)
+                for name in p.options[k].names {
+                    for row in BLANK { if row == "$cmd|$name" { blank = true } }
+                    for row in DECIMAL { if row.split("|")[0] == name && has_command(row, cmd) { number = true } }
+                }
+                if blank { i += 2; continue }
+                // What isn't there is no number, and reads as 0.
+                if number {
+                    out.push(rest[i].clone())
+                    out.push("0")
+                    i += 2
+                    continue
+                }
+            }
+            out.push(rest[i].clone())
+            i += 1
+        }
+        out.push(rest[i].clone())
+        i += 1
+    }
+    out
+}
+
+// The last value of option `name`, or nothing.
+fn given(p: Parser, words: [str], name: str) -> Option<str> {
+    let got: Option<str> = .None
+    let k = p.find(name) ?? return .None
+    for i in 0..words.len() { if i + 1 < words.len() && p.options[k].names.contains(words[i]) { got = .Some(words[i + 1].clone()) } }
+    got
+}
+
+// The first word that is neither an option nor the value of one.
+fn file_of(p: Parser, words: [str]) -> Option<str> {
+    let i: u64 = 0
+    while i < words.len() {
+        if p.find(words[i]) is .Some(k) { i += if p.options[k].flag { 1 } else { 2 }; continue }
+        if !is_option(words[i]) { return .Some(words[i].clone()) }
+        i += 1
+    }
+    .None
+}
+
+fn is_folder(path: str) -> bool needs { std.sys.Fs } {
+    let s = std.sys.Fs.stat(path) catch { _ => return false }
+    s.kind == .Dir
+}
+
+// The folder that keeps `folder` from being made, as KiCad names it; nothing when it is there now.
+fn unmade(folder: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if folder.is_empty() || is_folder(folder) { return .None }
+    let made = true
+    std.sys.Fs.make_dir_all(folder) catch { _ => { made = false } }
+    if made { return .None }
+    let whole = kicad_cli.paths.from_root(folder)
+    let at = whole.clone()
+    let below = whole.clone()
+    while !(std.sys.Fs.exists(at) ?? false) {
+        let up = kicad_cli.paths.parent(at)
+        if up == at || up.is_empty() { break }
+        below = at.clone()
+        at = up
+    }
+    if is_folder(at) { .Some("Error: Directory '$below' couldn't be created (error 13: Permission denied)") } else { .Some("Error: Directory '$at' couldn't be created (error 17: File exists)") }
+}
+
+const NAMELESS: [str; 6] = [
+    "fp export svg|3|Footprint library does not exist or is not accessible"
+    "sym export svg|3|Symbol file does not exist or is not accessible"
+    "fp upgrade|4|Output path must be specified to convert legacy and non-KiCad libraries"
+    "sym upgrade|3|Symbol library does not exist or is not accessible"
+    "pcb upgrade|3|Board file does not exist or is not accessible"
+    "sch upgrade|3|Schematic file does not exist or is not accessible"
+]
+
+/// Ends an export of a board or a schematic that can't start, with KiCad's message and exit code. `args` are `spelled`.
+pub fn refused(args: [str]) -> Option<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let (cmd, n) = command_of(args)
+    let pcb = cmd.starts_with("pcb export ") || cmd == "pcb drc"
+    // A file with no name is one that isn't there.
+    for row in NAMELESS {
+        let r = row.split("|")
+        if r[0] != cmd || (file_of(parser_of(cmd), args[n..args.len()]) ?? "-") != "" { continue }
+        std.sys.Stdio.eprintln(r[2])
+        return .Some(if r[1] == "4" { 4 } else { 3 })
+    }
+    if cmd == "pcb upgrade" || cmd == "sch upgrade" || cmd == "pcb structure" {
+        let file = kicad_cli.paths.portable(file_of(parser_of(cmd), args[n..args.len()]) ?? return .None)
+        let word = if cmd == "sch upgrade" { "schematic" } else { "board" }
+        if !(std.sys.Fs.exists(file) ?? false) || is_folder(file) {
+            // The check of a board's structure ends without a word here.
+            if cmd == "pcb structure" { return .None }
+            std.sys.Stdio.eprintln("${if word == "board" { "Board" } else { "Schematic" }} file does not exist or is not accessible")
+            return .Some(3)
+        }
+        let old = file.ends_with(".brd") || file.ends_with(".sch")
+        if old || file.ends_with(if word == "board" { ".kicad_pcb" } else { ".kicad_sch" }) && begins_as(file, if word == "board" { "kicad_pcb" } else { "kicad_sch" }) { return .None }
+        std.sys.Stdio.eprintln("Failed to load $word")
+        return .Some(3)
+    }
+    if !pcb && !cmd.starts_with("sch export ") && cmd != "sch erc" { return .None }
+    // These say more before they come to it, or have checks of their own.
+    if cmd == "pcb export drill" || cmd == "pcb export vrml" { return .None }
+    let p = parser_of(cmd)
+    let words = args[n..args.len()]
+    let file = kicad_cli.paths.portable(file_of(p, words) ?? return .None)
+    let ending = if pcb { ".kicad_pcb" } else { ".kicad_sch" }
+    let solid = false
+    for s in SOLIDS { if cmd == "pcb export $s" { solid = true } }
+    let cannot = "Failed to load ${if pcb { "board" } else { "schematic" }}"
+    let there = (std.sys.Fs.exists(file) ?? false) && !is_folder(file)
+    if !there && !solid && cmd != "pcb drc" && cmd != "sch erc" {
+        std.sys.Stdio.eprintln("${if cmd.ends_with(" bom") { "Input" } else if pcb { "Board" } else { "Schematic" }} file does not exist or is not accessible")
+        return .Some(3)
+    }
+    if cmd == "pcb export copper-json" && given(p, words, "--max-error-mm") is .Some(v) && (std.num.parse_f64(v) ?? 0.0) <= 0.0 {
+        std.sys.Stdio.eprintln("--max-error-mm must be greater than 0")
+        return .Some(1)
+    }
+    for row in LATE {
+        let r = row.split("|")
+        if r[0] != cmd { continue }
+        let v = given(p, words, r[1]) ?? continue
+        if !r[2].split(",").contains(v) { std.sys.Stdio.eprintln(r[3]); return .Some(1) }
+    }
+    if cmd == "pcb export svg" || cmd == "pcb export dxf" {
+        let told = false
+        for w in words { if w == "--mode-multi" || w == "--mode-single" { told = true } }
+        if !told { std.sys.Stdio.write_out(std.bytes.of_str(CHANGING)) ?? () }
+    }
+    if solid && given(p, words, "--fold-percent") is .Some(v) {
+        let f = if v.is_empty() { 0.0 } else { std.num.parse_f64(v) catch { _ => -1.0 } }
+        if !(f >= 0.0 && f <= 100.0) { std.sys.Stdio.eprintln("--fold-percent must be between 0 and 100"); return .Some(1) }
+    }
+    // Old files with other endings go on to what reads them.
+    let old = file.ends_with(".brd") || file.ends_with(".sch")
+    if !there || !old && !(file.ends_with(ending) && begins_as(file, if pcb { "kicad_pcb" } else { "kicad_sch" })) {
+        std.sys.Stdio.eprintln(cannot)
+        return .Some(3)
+    }
+    let to = given(p, words, "--output") ?? return .None
+    if to.is_empty() { return .None }
+    let out = kicad_cli.paths.portable(to)
+    let folder = false
+    for w in words { if w == "--mode-multi" { folder = true } }
+    for f in FOLDERS { if f == cmd { folder = true } }
+    if unmade(if folder { out } else { kicad_cli.paths.parent(out) }) is .Some(why) {
+        std.sys.Stdio.eprintln(why)
+        std.sys.Stdio.eprintln("Failed to create output directory")
+        return .Some(4)
+    }
+    .None
+}
+
+// Whether the first list of a file is named `head`. One that cannot be read is left to the command.
+fn begins_as(path: str, head: str) -> bool needs { std.sys.Fs } {
+    // The first list begins early; a large board isn't read for it.
+    let fd = std.sys.Fs.open(path, .Read) catch { _ => return true }
+    let first = std.bytes.Bytes.new()
+    let _ = (try std.sys.Fs.read_at(fd, 0, 65536, mut first)).ok()
+    std.sys.Fs.close(move fd) ?? ()
+    let b = first.view_of()
+    let at = kicad_cli.kicad_text.first_token(b)
+    if at >= b.len() { return b.len() == 65536 }
+    if b[at] != '(' { return false }
+    at += 1
+    while at < b.len() && (b[at] == ' ' || b[at] >= 9 && b[at] <= 13) { at += 1 }
+    for i in 0..head.len() { if at + i >= b.len() || b[at + i] != head.byte(i) { return false } }
+    true
+}
+
+test "a value after = or missing at the end reads as KiCad reads it" {
+    assert spelled(["pcb", "export", "pos", "--side=front", "a.kicad_pcb"]) == ["pcb", "export", "pos", "--side", "front", "a.kicad_pcb"]
+    assert spelled(["pcb", "export", "step", "a.kicad_pcb", "--fold-percent"]) == ["pcb", "export", "step", "a.kicad_pcb", "--folded"]
+    assert spelled(["pcb", "export", "pos", "a=b.kicad_pcb", "--smd-only", "--side"]) == ["pcb", "export", "pos", "a=b.kicad_pcb", "--smd-only"]
+    assert spelled(["pcb", "export", "pos", "--side", "--smd-only", "a"]) == ["pcb", "export", "pos", "--smd-only", "a"]
+    assert spelled(["pcb", "drc", "--units", "", "a"]) == ["pcb", "drc", "a"] && spelled(["pcb", "export", "idf", "--user-origin-x=", "a"]) == ["pcb", "export", "idf", "--user-origin-x", "0", "a"]
+    assert spelled(["pcb", "render", "--rotate", "-45,0,45", "a"]) == ["pcb", "render", "--rotate", "-45,0,45", "a"]
+    assert spelled(["pcb", "render", "a.kicad_pcb", "--focus"]) == ["pcb", "render", "a.kicad_pcb", "--focus", ""]
+    assert spelled(["pcb", "render", "a.kicad_pcb", "--focus-bbox"]) == ["pcb", "render", "a.kicad_pcb", "--focus-bbox", ""]
+    assert spelled(["pcb", "render", "a.kicad_pcb", "--margin-mm"]) == ["pcb", "render", "a.kicad_pcb", "--margin-mm", ""]
+    assert spelled(["pcb", "export", "svg", "-D", "a=b", "--define-var=c=d", "x"]) == ["pcb", "export", "svg", "-D", "a=b", "--define-var", "c=d", "x"]
+}
+
+test "what is wrong before an export starts is said in KiCad's order" {
+    provide { std.sys.MemFs(), std.sys.Env.Empty, std.sys.Stdio.Capture() } {
+        std.sys.Fs.write("/a.kicad_pcb", std.bytes.of_str("\n( kicad_pcb (version 1))")) catch { _ => assert false }
+        std.sys.Fs.write("/s.kicad_pcb", std.bytes.of_str("(kicad_sch)")) catch { _ => assert false }
+        std.sys.Fs.write("/a.txt", std.bytes.of_str("(kicad_pcb)")) catch { _ => assert false }
+        assert refused(["pcb", "export", "pos", "/a.kicad_pcb"]) is .None
+        assert refused(["pcb", "upgrade", "/a.kicad_pcb"]) is .None && refused(["pcb", "upgrade", "/a.txt"]) == .Some(3)
+        assert refused(["sch", "upgrade", "/a.kicad_pcb"]) == .Some(3) && refused(["pcb", "structure", "/s.kicad_pcb"]) == .Some(3)
+        assert refused(["pcb", "export", "pos", "--side", "zz", "/gone.kicad_pcb"]) == .Some(3)
+        assert refused(["pcb", "export", "pos", "--side", "zz", "/s.kicad_pcb"]) == .Some(1)
+        assert refused(["pcb", "export", "pos", "/s.kicad_pcb"]) == .Some(3) && refused(["pcb", "export", "pos", "/a.txt"]) == .Some(3)
+        assert refused(["pcb", "export", "step", "--fold-percent", "300", "/gone.kicad_pcb"]) == .Some(1)
+        assert refused(["fp", "export", "svg", ""]) == .Some(3) && refused(["fp", "upgrade", ""]) == .Some(4) && refused(["fp", "export", "svg"]) is .None
+        assert refused(["pcb", "render", "/gone.kicad_pcb"]) is .None && refused(["pcb", "export", "pos"]) is .None
+    }
+}

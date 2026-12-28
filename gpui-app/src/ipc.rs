@@ -15,6 +15,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::nng::events::Queue;
+
 pub(crate) mod review;
 
 type WakerSlot = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
@@ -532,9 +534,14 @@ pub struct IpcClient {
     tx: mpsc::Sender<IpcEnvelope>,
     tx_count: Arc<AtomicU64>,
     waker: WakerSlot,
+    events: Arc<Queue>,
 }
 
 impl IpcClient {
+    pub(crate) fn events(&self) -> &Queue {
+        &self.events
+    }
+
     /// Fallible equivalent of set_trusted_hub_pid for the connected desktop.
     /// All editor panes share a single document desk and trusted local hub.
     #[cfg(any(unix, windows))]
@@ -586,9 +593,10 @@ pub struct IpcBridge {
     tx_count: Arc<AtomicU64>,
     waker: WakerSlot,
     ready_ms: f64,
-    /// Closing it, as dropping the bridge does, ends the listener's wait.
+    /// What the hosts of this socket are told.
+    events: Arc<Queue>,
     #[cfg(unix)]
-    _listening: Option<std::os::unix::net::UnixStream>,
+    _listening: Vec<Listening>,
 }
 
 impl IpcBridge {
@@ -604,8 +612,9 @@ impl IpcBridge {
             tx_count: Arc::new(AtomicU64::new(0)),
             waker: Arc::new(Mutex::new(None)),
             ready_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            events: Arc::default(),
             #[cfg(unix)]
-            _listening: None,
+            _listening: vec![],
         }
     }
 
@@ -613,76 +622,45 @@ impl IpcBridge {
     /// Returns immediately without blocking the UI thread.
     #[cfg(unix)]
     pub fn start(socket_path: Option<PathBuf>) -> Result<Self, String> {
-        use std::os::unix::net::{UnixListener, UnixStream};
-
         let t0 = Instant::now();
         let (tx, rx) = mpsc::channel::<IpcEnvelope>();
         let stop = Arc::new(AtomicBool::new(false));
         let tx_count = Arc::new(AtomicU64::new(0));
         let waker: WakerSlot = Arc::new(Mutex::new(None));
+        let events: Arc<Queue> = Arc::default();
 
-        let mut listening = None;
+        let mut listening = vec![];
         if let Some(ref path) = socket_path {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("create ipc socket dir {}: {e}", parent.display()))?;
-            }
-            if path.exists() {
-                let _ = std::fs::remove_file(path);
-            }
-            let listener = UnixListener::bind(path)
-                .map_err(|e| format!("bind ipc socket {}: {e}", path.display()))?;
-            {
-                // Whoever can connect can edit and save the open documents.
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-                    .map_err(|e| format!("ipc socket permissions: {e}"))?;
-            }
-            listener
-                .set_nonblocking(true)
-                .map_err(|e| format!("nonblocking ipc socket: {e}"))?;
-            let (open, closed) =
-                UnixStream::pair().map_err(|e| format!("ipc shutdown socket: {e}"))?;
-            listening = Some(open);
+            // First, so that it is there for a host that finds the other.
+            listening.extend(told(events_listener(path, &stop, &events), path, &events));
 
             let stop_bg = Arc::clone(&stop);
             let tx_bg = tx.clone();
             let count_bg = Arc::downgrade(&tx_count);
             let waker_bg = Arc::clone(&waker);
-            thread::Builder::new()
-                .name("kicad-blood-ipc".to_string())
-                .spawn(move || {
-                    while !stop_bg.load(Ordering::Relaxed) {
-                        match listener.accept() {
-                            Ok((stream, _)) => {
-                                let peer = TRUSTED_HUB.peer(&stream);
-                                let tx_conn = tx_bg.clone();
-                                let Some(count_conn) = count_bg.upgrade() else { break };
-                                let waker_conn = Arc::clone(&waker_bg);
-                                let stop_conn = Arc::clone(&stop_bg);
-                                let _ = thread::Builder::new()
-                                    .name("kicad-blood-ipc-conn".to_string())
-                                    .spawn(move || {
-                                        handle_unix_stream(
-                                            stream,
-                                            tx_conn,
-                                            count_conn,
-                                            waker_conn,
-                                            stop_conn,
-                                            peer,
-                                        );
-                                    });
-                            }
-                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                                wait_for_client(&listener, &closed);
-                            }
-                            // A client that left before it was accepted, or
-                            // no descriptor free just now.
-                            Err(_) => thread::sleep(Duration::from_millis(50)),
-                        }
-                    }
-                })
-                .map_err(|e| format!("spawn ipc thread: {e}"))?;
+            let events_bg = Arc::clone(&events);
+            listening.push(listen(path, &stop, move |stream| {
+                let peer = TRUSTED_HUB.peer(&stream);
+                let tx_conn = tx_bg.clone();
+                let Some(count_conn) = count_bg.upgrade() else { return false };
+                let waker_conn = Arc::clone(&waker_bg);
+                let stop_conn = Arc::clone(&stop_bg);
+                let events_conn = Arc::clone(&events_bg);
+                let _ = thread::Builder::new()
+                    .name("kicad-blood-ipc-conn".to_string())
+                    .spawn(move || {
+                        handle_unix_stream(
+                            stream,
+                            tx_conn,
+                            count_conn,
+                            waker_conn,
+                            stop_conn,
+                            peer,
+                            events_conn,
+                        );
+                    });
+                true
+            })?);
         }
 
         Ok(Self {
@@ -693,120 +671,54 @@ impl IpcBridge {
             tx_count,
             waker,
             ready_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            events,
             _listening: listening,
         })
     }
 
     #[cfg(windows)]
     pub fn start(socket_path: Option<PathBuf>) -> Result<Self, String> {
-        use std::ffi::OsStr;
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Foundation::{
-            CloseHandle, ERROR_PIPE_CONNECTED, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
-        };
-        use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
-        use windows_sys::Win32::System::Pipes::{
-            ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
-            PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
-        };
-
         let t0 = Instant::now();
         let (tx, rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let tx_count = Arc::new(AtomicU64::new(0));
         let waker: WakerSlot = Arc::new(Mutex::new(None));
+        let events: Arc<Queue> = Arc::default();
 
-        if let Some(ref raw_path) = socket_path {
-            let pipe_name = normalize_windows_pipe_name(raw_path);
-            let wide: Vec<u16> = OsStr::new(&pipe_name)
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect();
+        if let Some(ref path) = socket_path {
+            // First, so that it is there for a host that finds the other.
+            told(events_listener(path, &stop, &events), path, &events);
 
-            // Verify we can create the first pipe instance synchronously so startup errors surface.
-            let make_pipe = move |w: &[u16]| -> Result<HANDLE, String> {
-                // SAFETY: `w` is a NUL-terminated UTF-16 pipe name; null security attributes uses
-                // the current process's default DACL and `PIPE_REJECT_REMOTE_CLIENTS` blocks SMB.
-                let h = unsafe {
-                    CreateNamedPipeW(
-                        w.as_ptr(),
-                        PIPE_ACCESS_DUPLEX,
-                        PIPE_TYPE_BYTE
-                            | PIPE_READMODE_BYTE
-                            | PIPE_WAIT
-                            | PIPE_REJECT_REMOTE_CLIENTS,
-                        PIPE_UNLIMITED_INSTANCES,
-                        65536,
-                        65536,
-                        0,
-                        std::ptr::null(),
-                    )
-                };
-                if h == INVALID_HANDLE_VALUE {
-                    Err(format!(
-                        "CreateNamedPipeW({pipe_name}): {}",
-                        std::io::Error::last_os_error()
-                    ))
-                } else {
-                    Ok(h)
-                }
-            };
-
-            let first = make_pipe(&wide)? as usize;
             let stop_bg = Arc::clone(&stop);
             let tx_bg = tx.clone();
             let count_bg = Arc::downgrade(&tx_count);
             let waker_bg = Arc::clone(&waker);
-            thread::Builder::new()
-                .name("kicad-blood-ipc-win".to_string())
-                .spawn(move || {
-                    let mut next_handle = Some(first as HANDLE);
-                    while !stop_bg.load(Ordering::Relaxed) {
-                        let h = match next_handle.take() {
-                            Some(h) => h,
-                            None => match make_pipe(&wide) {
-                                Ok(h) => h,
-                                Err(_) => break,
-                            },
-                        };
-                        // SAFETY: `h` is a valid named pipe server handle.
-                        let connected = unsafe { ConnectNamedPipe(h, std::ptr::null_mut()) };
-                        let ok = connected != 0
-                            || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
-                        if !ok || stop_bg.load(Ordering::Relaxed) {
-                            unsafe { CloseHandle(h) };
-                            if stop_bg.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            continue;
-                        }
-                        let pipe = Arc::new(WinPipe(h));
-                        let peer = TRUSTED_HUB.peer_pipe(h);
-                        let tx_conn = tx_bg.clone();
-                        let Some(count_conn) = count_bg.upgrade() else { break };
-                        let waker_conn = Arc::clone(&waker_bg);
-                        let stop_conn = Arc::clone(&stop_bg);
-                        let _ = thread::Builder::new()
-                            .name("kicad-blood-ipc-conn".to_string())
-                            .spawn(move || {
-                                let reader = BufReader::new(WinPipeStream(Arc::clone(&pipe)));
-                                let writer = WinPipeStream(pipe);
-                                handle_stream(
-                                    reader,
-                                    writer,
-                                    tx_conn,
-                                    count_conn,
-                                    waker_conn,
-                                    stop_conn,
-                                    peer,
-                                );
-                            });
-                    }
-                    if let Some(h) = next_handle {
-                        unsafe { CloseHandle(h) };
-                    }
-                })
-                .map_err(|e| format!("spawn windows ipc thread: {e}"))?;
+            let events_bg = Arc::clone(&events);
+            listen(path, &stop, move |pipe| {
+                let peer = TRUSTED_HUB.peer_pipe(pipe.0);
+                let tx_conn = tx_bg.clone();
+                let Some(count_conn) = count_bg.upgrade() else { return false };
+                let waker_conn = Arc::clone(&waker_bg);
+                let stop_conn = Arc::clone(&stop_bg);
+                let events_conn = Arc::clone(&events_bg);
+                let _ = thread::Builder::new()
+                    .name("kicad-blood-ipc-conn".to_string())
+                    .spawn(move || {
+                        let reader = BufReader::new(WinPipeStream(Arc::clone(&pipe)));
+                        let writer = WinPipeStream(pipe);
+                        handle_stream(
+                            reader,
+                            writer,
+                            tx_conn,
+                            count_conn,
+                            waker_conn,
+                            stop_conn,
+                            peer,
+                            events_conn,
+                        );
+                    });
+                true
+            })?;
         }
 
         Ok(Self {
@@ -817,6 +729,7 @@ impl IpcBridge {
             tx_count,
             waker,
             ready_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            events,
         })
     }
 
@@ -839,7 +752,13 @@ impl IpcBridge {
             tx: self.tx.clone(),
             tx_count: Arc::clone(&self.tx_count),
             waker: Arc::clone(&self.waker),
+            events: Arc::clone(&self.events),
         }
+    }
+
+    /// Where this socket's events go.
+    pub(crate) fn events(&self) -> Arc<Queue> {
+        Arc::clone(&self.events)
     }
 
     /// Non-blocking drain of all queued IPC requests for the current UI frame.
@@ -873,11 +792,244 @@ impl IpcBridge {
 impl Drop for IpcBridge {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        #[cfg(unix)]
-        if let Some(ref path) = self.socket_path {
-            let _ = std::fs::remove_file(path);
+        self.events.shut();
+    }
+}
+
+/// KiCad's events socket for the one at `path`.
+fn events_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".events");
+    name.into()
+}
+
+/// The editor works without the events socket, which has the longer name and may not fit.
+#[cfg(any(unix, windows))]
+fn told<T>(listening: Result<T, String>, path: &Path, events: &Queue) -> Option<T> {
+    match listening {
+        Ok(open) => {
+            let path = events_path(path).display().to_string();
+            events.at(if path.starts_with("ipc://") { path } else { format!("ipc://{path}") });
+            Some(open)
+        }
+        Err(e) => {
+            eprintln!("No KiCad events: {e}");
+            None
         }
     }
+}
+
+/// Its clients are no clients of the bridge: one that only listens does not keep the editor busy.
+#[cfg(unix)]
+fn events_listener(
+    path: &Path,
+    stop: &Arc<AtomicBool>,
+    events: &Arc<Queue>,
+) -> Result<Listening, String> {
+    let (stop_bg, events) = (Arc::clone(stop), Arc::clone(events));
+    listen(&events_path(path), stop, move |stream| {
+        let (stop, events) = (Arc::clone(&stop_bg), Arc::clone(&events));
+        let _ = thread::Builder::new().name("kicad-blood-events".to_string()).spawn(move || {
+            let ready = stream
+                .set_nonblocking(false)
+                .and_then(|()| stream.set_read_timeout(Some(Duration::from_secs(2))))
+                .and_then(|()| stream.set_write_timeout(Some(Duration::from_secs(10))));
+            // A client that left is no news.
+            let _ = ready.and_then(|()| crate::nng::events::listen(&stream, &stream, &stop, &events));
+        });
+        true
+    })
+}
+#[cfg(windows)]
+fn events_listener(path: &Path, stop: &Arc<AtomicBool>, events: &Arc<Queue>) -> Result<(), String> {
+    let (stop_bg, events) = (Arc::clone(stop), Arc::clone(events));
+    listen(&events_path(path), stop, move |pipe| {
+        let (stop, events) = (Arc::clone(&stop_bg), Arc::clone(&events));
+        let _ = thread::Builder::new().name("kicad-blood-events".to_string()).spawn(move || {
+            let from = WinPipeStream(Arc::clone(&pipe));
+            let _ = crate::nng::events::listen(from, WinPipeStream(pipe), &stop, &events);
+        });
+        true
+    })
+}
+
+/// A socket that takes clients. Dropping it ends the wait for the next one and removes its file.
+#[cfg(unix)]
+struct Listening {
+    _open: std::os::unix::net::UnixStream,
+    _file: SocketFile,
+}
+
+/// The file of a bound socket, and which one it is: another program may have put its own there since.
+#[cfg(unix)]
+struct SocketFile {
+    path: PathBuf,
+    id: Option<(u64, u64)>,
+}
+
+#[cfg(unix)]
+impl SocketFile {
+    fn id(path: &Path) -> Option<(u64, u64)> {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let file = std::fs::symlink_metadata(path).ok()?;
+        file.file_type().is_socket().then(|| (file.dev(), file.ino()))
+    }
+}
+
+#[cfg(unix)]
+impl Drop for SocketFile {
+    fn drop(&mut self) {
+        if self.id.is_some() && Self::id(&self.path) == self.id {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Take clients on the socket at `path`, each handed to `serve`, until that gives false or `stop` is
+/// set. A socket that nobody listens on, left by an earlier run, is replaced; any other file is not.
+#[cfg(unix)]
+fn listen(
+    path: &Path,
+    stop: &Arc<AtomicBool>,
+    serve: impl Fn(std::os::unix::net::UnixStream) -> bool + Send + 'static,
+) -> Result<Listening, String> {
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create ipc socket dir {}: {e}", parent.display()))?;
+    }
+    if SocketFile::id(path).is_some() {
+        match UnixStream::connect(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => drop(std::fs::remove_file(path)),
+            _ => return Err(format!("another program listens on {}", path.display())),
+        }
+    }
+    let listener =
+        UnixListener::bind(path).map_err(|e| format!("bind ipc socket {}: {e}", path.display()))?;
+    let file = SocketFile { path: path.to_owned(), id: SocketFile::id(path) };
+    {
+        // Whoever can connect can edit and save the open documents.
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("ipc socket permissions: {e}"))?;
+    }
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("nonblocking ipc socket: {e}"))?;
+    let (open, closed) = UnixStream::pair().map_err(|e| format!("ipc shutdown socket: {e}"))?;
+
+    let stop = Arc::clone(stop);
+    thread::Builder::new()
+        .name("kicad-blood-ipc".to_string())
+        .spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        if !serve(stream) {
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        wait_for_client(&listener, &closed);
+                    }
+                    // A client that left before it was accepted, or
+                    // no descriptor free just now.
+                    Err(_) => thread::sleep(Duration::from_millis(50)),
+                }
+            }
+        })
+        .map_err(|e| format!("spawn ipc thread: {e}"))?;
+    Ok(Listening { _open: open, _file: file })
+}
+
+/// Take clients on the pipe for `path`, each handed to `serve`, until that gives false or `stop` is set.
+#[cfg(windows)]
+fn listen(
+    path: &Path,
+    stop: &Arc<AtomicBool>,
+    serve: impl Fn(Arc<WinPipe>) -> bool + Send + 'static,
+) -> Result<(), String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_PIPE_CONNECTED, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
+    use windows_sys::Win32::System::Pipes::{
+        ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+        PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    };
+
+    let pipe_name = normalize_windows_pipe_name(path);
+    let wide: Vec<u16> = OsStr::new(&pipe_name)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    // Verify we can create the first pipe instance synchronously so startup errors surface.
+    let make_pipe = move |w: &[u16]| -> Result<HANDLE, String> {
+        // SAFETY: `w` is a NUL-terminated UTF-16 pipe name; null security attributes uses
+        // the current process's default DACL and `PIPE_REJECT_REMOTE_CLIENTS` blocks SMB.
+        let h = unsafe {
+            CreateNamedPipeW(
+                w.as_ptr(),
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE
+                    | PIPE_READMODE_BYTE
+                    | PIPE_WAIT
+                    | PIPE_REJECT_REMOTE_CLIENTS,
+                PIPE_UNLIMITED_INSTANCES,
+                65536,
+                65536,
+                0,
+                std::ptr::null(),
+            )
+        };
+        if h == INVALID_HANDLE_VALUE {
+            Err(format!(
+                "CreateNamedPipeW({pipe_name}): {}",
+                std::io::Error::last_os_error()
+            ))
+        } else {
+            Ok(h)
+        }
+    };
+
+    let first = make_pipe(&wide)? as usize;
+    let stop = Arc::clone(stop);
+    thread::Builder::new()
+        .name("kicad-blood-ipc-win".to_string())
+        .spawn(move || {
+            let mut next_handle = Some(first as HANDLE);
+            while !stop.load(Ordering::Relaxed) {
+                let h = match next_handle.take() {
+                    Some(h) => h,
+                    None => match make_pipe(&wide) {
+                        Ok(h) => h,
+                        Err(_) => break,
+                    },
+                };
+                // SAFETY: `h` is a valid named pipe server handle.
+                let connected = unsafe { ConnectNamedPipe(h, std::ptr::null_mut()) };
+                let ok = connected != 0 || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
+                if !ok || stop.load(Ordering::Relaxed) {
+                    unsafe { CloseHandle(h) };
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    continue;
+                }
+                if !serve(Arc::new(WinPipe(h))) {
+                    break;
+                }
+            }
+            if let Some(h) = next_handle {
+                unsafe { CloseHandle(h) };
+            }
+        })
+        .map(drop)
+        .map_err(|e| format!("spawn windows ipc thread: {e}"))
 }
 
 /// Normalize a socket path or `ipc://` URI into a Windows named pipe path (`\\.\pipe\...`).
@@ -1000,6 +1152,7 @@ fn handle_unix_stream(
     waker: WakerSlot,
     stop: Arc<AtomicBool>,
     peer: takeover::Peer,
+    events: Arc<Queue>,
 ) {
     // macOS inherits O_NONBLOCK from the listener. A pause between requests
     // would otherwise make BufRead::lines terminate on WouldBlock.
@@ -1016,7 +1169,7 @@ fn handle_unix_stream(
     if reader.fill_buf().is_ok_and(|b| b.first() == Some(&0)) {
         let _ = reader.get_ref().set_read_timeout(Some(Duration::from_secs(2)));
     }
-    handle_stream(reader, writer_stream, tx, tx_count, waker, stop, peer);
+    handle_stream(reader, writer_stream, tx, tx_count, waker, stop, peer, events);
 }
 
 #[cfg(any(unix, windows))]
@@ -1028,13 +1181,14 @@ fn handle_stream<R: std::io::Read, W: Write>(
     waker: WakerSlot,
     stop: Arc<AtomicBool>,
     peer: takeover::Peer,
+    events: Arc<Queue>,
 ) {
     if reader.fill_buf().is_ok_and(|b| b.first() == Some(&0)) {
         let changed = || {
             tx_count.fetch_add(1, Ordering::Relaxed);
             fire_waker(&waker);
         };
-        let client = IpcClient { tx, tx_count: tx_count.clone(), waker: waker.clone() };
+        let client = IpcClient { tx, tx_count: tx_count.clone(), waker: waker.clone(), events };
         if let Err(e) = crate::nng::converse(reader, writer, &stop, changed, peer, client) {
             eprintln!("KiCad API client dropped: {e}");
         }
@@ -1136,6 +1290,7 @@ mod tests {
                 Arc::new(Mutex::new(None)),
                 Arc::new(AtomicBool::new(false)),
                 peer,
+                Arc::default(),
             );
         });
         for id in 1..=2 {
@@ -1251,6 +1406,64 @@ mod tests {
         assert_eq!(bridge.tx_count(), 1);
         assert!(!bridge.has_clients());
         assert_eq!(wakes.load(Ordering::Relaxed), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_bridge_removes_only_the_sockets_it_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s");
+        let events = events_path(&path);
+        let start = || IpcBridge::start(Some(path.clone()));
+        drop(start().unwrap());
+        assert!(!path.exists() && !events.exists());
+        // Left by a run that was killed.
+        drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+        drop(std::os::unix::net::UnixListener::bind(&events).unwrap());
+        // A program that another test is starting may have them open for a moment.
+        while [&path, &events].into_iter().any(|p| std::os::unix::net::UnixStream::connect(p).is_ok()) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let bridge = start().unwrap();
+        // A later run took the name over.
+        std::fs::remove_file(&path).unwrap();
+        let later = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        drop(bridge);
+        assert!(path.exists() && !events.exists());
+        drop(later);
+        // Somebody's file: the editor starts without events.
+        std::fs::write(&events, "mine").unwrap();
+        let bridge = start().unwrap();
+        assert!(path.exists());
+        drop(bridge);
+        assert!(!path.exists());
+        assert_eq!(std::fs::read(&events).unwrap(), b"mine");
+        // Without the first socket there is no second one.
+        std::fs::remove_file(&events).unwrap();
+        std::fs::write(&path, "mine").unwrap();
+        assert!(start().is_err());
+        assert!(!events.exists());
+        assert_eq!(std::fs::read(&path).unwrap(), b"mine");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_second_bridge_leaves_the_first_one_its_sockets() {
+        use std::io::Read;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s");
+        let first = IpcBridge::start(Some(path.clone())).unwrap();
+        assert!(IpcBridge::start(Some(path.clone())).is_err());
+        for path in [path.clone(), events_path(&path)] {
+            let mut client = std::os::unix::net::UnixStream::connect(&path).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            client.write_all(b"\0SP\0\0\x30\0\0").unwrap();
+            let mut hello = [0; 8];
+            client.read_exact(&mut hello).unwrap();
+            assert_eq!(&hello, b"\0SP\0\0\x31\0\0");
+        }
+        drop(first);
+        assert!(!path.exists() && !events_path(&path).exists());
     }
 
     #[cfg(unix)]

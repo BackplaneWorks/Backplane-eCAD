@@ -155,6 +155,15 @@ priv fn grow(z: Zone, paths: Vec<Vec<Point>>, distance: i64, strategy: CornerStr
     offset_with(paths, distance, z.half_steps, strategy, normalized)
 }
 
+/// The same two as KiCad's Clipper rounds them, where there is an arc error to go by.
+priv fn combined(z: Zone, a: Vec<Vec<Point>>, b: Vec<Vec<Point>>, op: Op) -> Vec<Vec<Point>> {
+    if z.max_error > 0 { clipped(a, b, op) } else { boolean(a, b, op) }
+}
+
+priv fn resized_rings(z: Zone, paths: Vec<Vec<Point>>, distance: i64, strategy: CornerStrategy, normalized: bool) -> Vec<Vec<Point>> {
+    if z.max_error > 0 { clip_grown(paths, distance, z.max_error, strategy) } else { grow(z, paths, distance, strategy, normalized) }
+}
+
 priv fn encloses_any(hole: Vec<Point>, rings: Vec<Vec<Point>>, tree: kicad_geom.RTree) -> bool {
     let box = ring_box(hole, 0)
     for i in kicad_geom.query(tree, box) {
@@ -1063,6 +1072,12 @@ priv fn thermal_spokes(t: Thermal, reach: i64) -> Vec<Vec<Point>> {
                 ey = dy * dist_y
             }
         }
+        // KiCad builds the spoke from integer side and intersection vectors
+        // in pad coordinates before rotating the five corners.
+        sx = std.f64.round(sx)
+        sy = std.f64.round(sy)
+        ex = std.f64.round(ex)
+        ey = std.f64.round(ey)
         let ring: Vec<Point> = []
         for q in [(sx, sy), (-sx, -sy), (ex - sx, ey - sy), (ex, ey), (ex + sx, ey + sy)] {
             ring.push(point(
@@ -1160,7 +1175,7 @@ priv fn thieve(core: Vec<Vec<Point>>, z: Zone) -> Vec<Vec<Point>> {
         // The voids shrink by the minimum width when the copper grows back.
         let void = z.thieving_gap + z.minimum
         let stride = z.thieving_width + z.thieving_gap
-        let interior = grow(z, core, -z.thieving_width, .Chamfer, true)
+        let interior = resized_rings(z, core, -z.thieving_width, .Chamfer, true)
         if interior.is_empty() { return core.clone() }
         let x0 = grid_start(lo.x, stride, offset.x + stride / 2, void / 2)
         let y = grid_start(lo.y, stride, offset.y + stride / 2, void / 2)
@@ -1173,7 +1188,7 @@ priv fn thieve(core: Vec<Vec<Point>>, z: Zone) -> Vec<Vec<Point>> {
             y += stride
         }
         if turned { out = rotated(out, c, s) }
-        return boolean(core, boolean(out, interior, .Intersection), .Difference)
+        return combined(z, core, combined(z, out, interior, .Intersection), .Difference)
     }
     let square = z.thieving == 2
     let stride = z.thieving_size + z.thieving_gap
@@ -1181,7 +1196,7 @@ priv fn thieve(core: Vec<Vec<Point>>, z: Zone) -> Vec<Vec<Point>> {
     let side = std.num.max(z.thieving_size - z.minimum, 1)
     // KiCad rounds the drawn half up, but not the one it tests with.
     let half = (side + 1) / 2
-    let centres = grow(z, field, -((if square { side / 2 } else { radius }) + 1), .Chamfer, true)
+    let centres = resized_rings(z, field, -((if square { side / 2 } else { radius }) + 1), .Chamfer, true)
     let (tree, areas) = build_ring_index(centres)
     let rays = ray_index(centres)
     let x0 = grid_start(lo.x, stride, offset.x, 0)
@@ -1302,6 +1317,8 @@ pub struct Stage {
     /// A large solid fill is worked on in squares; `copper` is empty then.
     priv grid: Grid = Grid {}
     priv squares: Vec<Tile> = []
+    /// A smaller solid fill, worked on as KiCad does with a single square. `strip` keeps clear of the holes already.
+    priv one: bool = false
 }
 
 /// The gap already includes the arc error. Use the same rounded Clipper joins as
@@ -1319,7 +1336,15 @@ priv fn late_pours(z: Zone) -> Vec<Vec<Point>> {
     let pours: Vec<Vec<Point>> = []
     for item in z.obstacles {
         if !item.late { continue }
-        for path in clearance_outline(z, item) { pours.push(path.clone()) }
+        // The initial non-tiled fill uses ZONE::TransformShapeToPolygon.
+        // InflateWithLinkedHoles simplifies the outline as it unfractures it.
+        // The iterative pass inflates the snapshot directly.
+        let clearance = if !z.poured_twice && (z.hatch_width > 0 || z.thieving > 0) && z.max_error > 0 && item.gap > 0 {
+            let clean = item.clone()
+            clean.rings = straightened(item.rings)
+            clearance_outline(z, clean)
+        } else { clearance_outline(z, item) }
+        for path in clearance { pours.push(path.clone()) }
     }
     pours
 }
@@ -1442,25 +1467,28 @@ priv fn lay(z: Zone, pours: Vec<Vec<Point>>) -> Stage needs { Loom } {
                 } else if !t.ring.is_empty() {
                     let outer = t.clone()
                     outer.knockout = t.ring.clone()
-                    boolean(thermal_clearance_rings(outer, z.half_steps, z.max_error), clr, .Difference)
-                } else { boolean(grow(z, clr, t.width, .Round, false), clr, .Difference) }
+                    combined(z, thermal_clearance_rings(outer, z.half_steps, z.max_error), clr, .Difference)
+                } else { combined(z, resized_rings(z, clr, t.width, .Round, false), clr, .Difference) }
                 for path in ring { webs.push(path.clone()) }
             }
         }
         for path in clr { reliefs.push(path.clone()) }
     }
-    let uncut: Vec<Vec<Point>> = []
-    let start: Vec<Vec<Point>> = if squared { joined(copper, reliefs, .Difference, true) } else { [] }
+    // KiCad takes the reliefs out, puts the spokes in and then takes all clearances out as one. Where sides cross is
+    // rounded each time, so the order counts.
+    let exact = z.max_error > 0
+    let start: Vec<Vec<Point>> = if exact { joined(copper, reliefs, .Difference, true) } else { [] }
     if !webs.is_empty() {
         // The rings go in before the clearances come out.
-        webs = boolean(boolean(webs, [], .Union), copper, .Intersection)
-        copper = boolean(boolean(copper, reliefs, .Difference), webs, .Union)
-        if !cuts.is_empty() { copper = boolean(copper, cuts, .Difference) }
+        webs = combined(z, combined(z, webs, [], .Union), copper, .Intersection)
+        copper = combined(z, combined(z, copper, reliefs, .Difference), webs, .Union)
+        if exact { start = copper.clone() }
+        if !cuts.is_empty() { copper = combined(z, copper, cuts, .Difference) }
     } else {
         let all = cuts.clone()
         for path in reliefs { all.push(path.clone()) }
-        // Tiles take their own cuts, and only spokes ask before that where the copper is.
-        if squared && spokes.is_empty() { uncut = move all } else if !all.is_empty() { copper = joined(copper, all, .Difference, true) }
+        // Only spokes ask before that where the copper is.
+        if !(exact && spokes.is_empty()) && !all.is_empty() { copper = joined(copper, all, .Difference, true) }
     }
     // KiCad zone_filler.cpp keeps a 1 um tolerance on either side.
     let radius = z.minimum / 2 - 1000
@@ -1502,7 +1530,7 @@ priv fn lay(z: Zone, pours: Vec<Vec<Point>>) -> Stage needs { Loom } {
             copper = move merged
         }
     }
-    let grid = if refused.is_empty() && !start.is_empty() {
+    let grid = if squared && refused.is_empty() && !start.is_empty() {
         grid_over(start, std.num.clamp((points + count_points(start)) / 1500, 1, 512), 3 * z.minimum)
     } else { Grid {} }
     if grid.side > 0 {
@@ -1514,14 +1542,19 @@ priv fn lay(z: Zone, pours: Vec<Vec<Point>>) -> Stage needs { Loom } {
         return Stage { early: early_obstacles(z), thermals: z.thermals.clone(), strip: .Some(move strip), bare: move bare, spokes: move spokes, kept: move kept,
             holes: move holes, max_apron: move max_apron, max_extents: move max_extents, grid, squares: move squares }
     }
+    if exact && z.worst > 0 && radius > 1000 && !hatched && z.thieving == 0 && refused.is_empty() {
+        copper = lay_whole(start, cuts, drills, max_extents, z.minimum, z.max_error)
+        if copper.is_empty() { return Stage { early: early_obstacles(z), thermals: z.thermals.clone(), nothing: true } }
+        for path in drills { cuts.push(path.clone()) }
+        let strip = joined(max_apron, max_extents, .Difference, true)
+        if !strip.is_empty() { strip = joined(strip, cuts, .Difference, true) }
+        return Stage { early: early_obstacles(z), thermals: z.thermals.clone(), strip: .Some(move strip), bare: move bare, spokes: move spokes, kept: move kept,
+            copper: move copper, max_apron: move max_apron, max_extents: move max_extents, one: true }
+    }
     // A fill that isn't tiled has its clearances put together first: the corners in play decide where nearly parallel
     // sides cross.
     if z.max_error > 0 && cuts.len() > 1 { cuts = joined(cuts, [], .Union, true) }
-    if !uncut.is_empty() {
-        if reliefs.is_empty() { copper = joined(copper, cuts, .Difference, true) } else { copper = joined(copper, uncut, .Difference, true) }
-    }
-    // The reliefs come out before the spokes go in, and the clearances after.
-    if !start.is_empty() && !refused.is_empty() { copper = joined(start, cuts, .Difference, true) }
+    if exact { copper = joined(start, cuts, .Difference, true) }
     let solid: Vec<Vec<Point>> = if hatched { copper.clone() } else { [] }
     if radius > 1000 && z.max_error > 0 && !hatched && z.thieving == 0 {
         copper = prune_first(copper, z.minimum, z.max_error)
@@ -1530,15 +1563,16 @@ priv fn lay(z: Zone, pours: Vec<Vec<Point>>) -> Stage needs { Loom } {
         // The hatch is laid out while the fill is deflated, so its holes come
         // out at `hatch_gap`.
         if hatched {
-            solid = regrow(z, core, [], radius)
-            webs = grow(z, webs, -radius, .Chamfer, false)
+            solid = if exact { clip_regrown(core, radius, z.max_error) } else { regrow(z, core, [], radius) }
+            webs = resized_rings(z, webs, -radius, .Chamfer, false)
             core = hatch_zone(core, z, hatch_guards(webs, cuts, z, max_extents))
         }
         // Only a solid fill joins parts that nearly touch.
-        copper = if z.thieving > 0 { grow(z, thieve(core, z), radius, .Round, false) } else if hatched && z.max_error > 0 {
-            clip_grown(core, radius, z.max_error, .Round)
-        } else { regrow(z, core, if hatched { [] } else { bridges(core, z.minimum) }, radius) }
-        if !webs.is_empty() { copper = boolean(copper, webs, .Union) }
+        copper = if exact && (z.thieving > 0 || hatched) {
+            clip_regrown(if hatched { core } else { thieve(core, z) }, radius, z.max_error)
+        } else if z.thieving > 0 { grow(z, thieve(core, z), radius, .Round, false) } else { regrow(z, core, if hatched { [] } else { bridges(core, z.minimum) }, radius) }
+        // KiCad joins the rings of the reliefs even if there are none, which settles the outline once more.
+        if exact || !webs.is_empty() { copper = combined(z, copper, webs, .Union) }
     } else if hatched {
         copper = hatch_zone(copper, z, hatch_guards(webs, cuts, z, max_extents))
     } else if z.thieving > 0 {
@@ -1575,6 +1609,14 @@ priv fn pour(z: Zone, s: Stage, pours: Vec<Vec<Point>>) -> Poured needs { Loom }
         if !z.reservations.is_empty() { copper = joined(copper, z.reservations, .Difference, true) }
         return Poured { copper: without_specks(copper, z.max_error) }
     }
+    if s.one {
+        let higher: Vec<Obstacle> = []
+        for o in z.obstacles { if o.late { higher.push(o.clone()) } }
+        for o in z.beside { higher.push(o.clone()) }
+        let copper = finish_whole(s.copper, higher, s.strip ?? [], z.minimum, z.max_error)
+        if !z.reservations.is_empty() { copper = joined(copper, z.reservations, .Difference, true) }
+        return Poured { copper: finish_single(copper, z) }
+    }
     let again: Vec<Vec<Point>> = []
     let landed = landings(s.refused, s.copper, pours, z)
     if !landed.is_empty() {
@@ -1598,10 +1640,10 @@ priv fn pour(z: Zone, s: Stage, pours: Vec<Vec<Point>>) -> Poured needs { Loom }
         // The second pour closes the bars that the higher zones cut open.
         let carved = pours.clone()
         for ring in z.reservations { carved.push(ring.clone()) }
-        carved = boolean(carved, [], .Union)
-        let border = boolean(grow(z, carved, z.minimum, .Round, false), carved, .Difference)
-        border = boolean(boolean(border, s.solid, .Intersection), s.max_extents, .Intersection)
-        again = boolean(copper, boolean(border, s.cuts, .Difference), .Union)
+        carved = combined(z, carved, [], .Union)
+        let border = combined(z, resized_rings(z, carved, z.minimum, .Round, false), carved, .Difference)
+        let extent = combined(z, combined(z, s.solid, s.max_extents, .Intersection), s.cuts, .Difference)
+        again = combined(z, copper, combined(z, border, extent, .Intersection), .Union)
     }
     Poured { copper: finish_single(copper, z), again: finish_single(again, z) }
 }
@@ -1779,7 +1821,7 @@ pub fn begin(zones: Vec<Zone>, move previous: Vec<Vec<Vec<Point>>>, dirty: Vec<u
         if i < zones.len() { pending[i] = true }
     }
     order.sort_by { i, j =>
-        zones[j].priority.cmp(zones[i].priority).then(zones[j].uuid.cmp(zones[i].uuid)).then(i.cmp(j))
+        zones[j].priority.cmp(zones[i].priority).then(zones[j].uuid.lower().cmp(zones[i].uuid.lower())).then(i.cmp(j))
     }
     Refill { order: move order, pending: move pending, cursor: 0, staged: move previous }
 }
@@ -2063,6 +2105,19 @@ pub fn dispatch(op: str, input: str) -> Option<str> fails { std.json.Bad } {
     .None
 }
 
+test "initial hatch clearances straighten the higher pour before growing it, unlike a refill" {
+    let ring = [point(0, 0), point(431976, 95599), point(1000000, 221306), point(1000000, 900000), point(500000, 900002), point(0, 900000)]
+    let item = Obstacle { rings: [ring.to_vec()], gap: 205500, late: true, inscribed: true }
+    let z = Zone { outline: [], hatch_width: 600000, max_error: 5000, obstacles: [item.clone()] }
+    let initial = late_pours(z)
+    z.poured_twice = true
+    let again = late_pours(z)
+    assert again == clearance_outline(z, item)
+    assert initial != again
+    item.rings = [[ring[0], ring[2], ring[3], ring[4], ring[5]]]
+    assert initial == clearance_outline(z, item)
+}
+
 test "higher copper clearance keeps Clipper joins at a short inward step" {
     let ring: Vec<Point> = [point(0, 0), point(4000000, 0), point(4000000, 2000000),
                 point(2000000, 2000000), point(1260000, 2300000), point(0, 2200000)]
@@ -2072,4 +2127,14 @@ test "higher copper clearance keeps Clipper joins at a short inward step" {
     // along the bisector first puts the crossing at x = 2040071.
     let pours = late_pours(z)
     assert pours.len() == 1 && pours[0].contains(point(2040072, 2205500))
+}
+
+test "thermal spoke sides round in the pad frame before rotation" {
+    // A 45 degree spoke on a pad turned 41 degrees. The side vector is
+    // (176777, 0) nm. Carrying its fraction into the rotation moves two corners.
+    let t = Thermal { center: point(0, 0), radius: 0, gap: 300000, width: 250000,
+        half: point(975000, 912500), angle_rad: 0.06981317007977318, turn_rad: -0.7155849933176751 }
+    let spokes = thermal_spokes(t, 435000)
+    assert spokes[0][2] == point(1767595, 248908)
+    assert spokes[0][4] == point(2034426, 16955)
 }

@@ -79,7 +79,7 @@ pub fn commit_checked_refill(mut src: kicad_doc.Source, delta: pcbnew.coedit.Ope
         for job in jobs {
             changes.push(pcbnew.zone_delta.Replacement { uuid:job.uuid.clone(),layer:job.layer_name.clone(),pours:job.pours.clone() })
         }
-        let .Some(batch) = pcbnew.zone_delta.prepare(src.doc,delta.actor_id,delta.base_seq,changes) else {
+        let .Some(batch) = pcbnew.zone_delta.prepare(src,delta.actor_id,delta.base_seq,changes) else {
             return RouteReview { status:"INVALID_REFILL" }
         }
         let .Some(changed) = pcbnew.zone_delta.changed_edits(src.doc,batch) else {

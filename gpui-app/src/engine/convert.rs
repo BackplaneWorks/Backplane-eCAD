@@ -312,9 +312,11 @@ pub fn filled(items: &[&Sexpr], to: &Form, layer: &str, around: Option<f64>, sol
         return Err(if around.is_some() { "Nothing would be left" } else { "The lines must form a closed shape" }.into());
     }
     if let Form::Zone { spec } = to {
+        let mut spec = spec.clone();
+        spec.thieving = false;
         for area in &found {
             // Its settings first, then the outlines with their arcs.
-            let mut n = board_edits::zone(layer, &[[0., 0.], [1., 0.], [1., 1.]], spec)?;
+            let mut n = board_edits::zone(layer, &[[0., 0.], [1., 0.], [1., 1.]], &spec)?;
             n.items_mut().retain(|c| c.key() != "polygon");
             n.items_mut().extend(area.iter().map(|r| list("polygon", [pts(r)])));
             out.push(n);

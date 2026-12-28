@@ -100,6 +100,32 @@ fn arc_box_from(a: P, m: P, e: P, track: bool, held: Option<P> = .None) -> Box {
     out
 }
 
+/// The box of an arc about `o` in a pad, turned and moved with it. KiCad goes the way angles grow, and works out the
+/// middle and the end again before it turns them.
+pub fn turned_arc_box(a: P, m: P, z: P, o: P, at: P, angle: f64) -> Box {
+    let (from, mid, to) = (a, m, z)
+    if !is_straight(a, m, z, whole_center(a, m, z)) {
+        if (z.x - a.x) * (m.y - a.y) - (z.y - a.y) * (m.x - a.x) > 0 {
+            from = z
+            to = a
+        }
+        let sweep = turn(bearing((to.x - o.x).to_f64(), (to.y - o.y).to_f64()) - bearing((from.x - o.x).to_f64(), (from.y - o.y).to_f64()))
+        if sweep > 0.0 {
+            mid = spin_about(from, o, -sweep / 2.0)
+            to = spin_about(from, o, -sweep)
+        }
+    }
+    corner_arc_box(from, mid, to, at, angle)
+}
+
+/// The same for an arc whose points are KiCad's own already. One all the way round starts and ends at one point.
+pub fn corner_arc_box(a: P, m: P, z: P, at: P, angle: f64) -> Box {
+    let p = turned([a, m, z], at, angle)
+    if !is_at(a, z) { return arc_box_from(p[0], p[1], p[2], true) }
+    let o = P { x: near((p[0].x + p[1].x).to_f64() / 2.0), y: near((p[0].y + p[1].y).to_f64() / 2.0) }
+    spot_box(o).grown(near(distance(p[0], o)))
+}
+
 // Whether a drawing is filled. Old files say so with a width of nothing.
 fn BoardPlot.is_filled(b: BoardPlot, i: u64, form: str, width: i64, on_edge: bool) -> bool {
     let fill = b.d.kid(i, "fill")
@@ -116,6 +142,7 @@ fn BoardPlot.shape_box(mut b: BoardPlot, i: u64, part: u64) -> Box fails { Unsup
     let width = if stroke == NOWHERE_AT_ALL { b.d.length(i, "width") } else { b.d.length(stroke, "width") }
     form = form[3..form.len()].clone()
     if width <= 0 && !b.is_filled(i, form, width, b.d.layers(i, b.copper).has(EDGE_CUTS)) { width = 100000 }
+    if part != NOWHERE_AT_ALL { width = scaled(high(0, width), b.parts[part].scale) }
     for t in b.tips(i, form, part, high(0, width))? { out = out.join(t.box()) }
     out
 }
@@ -125,8 +152,9 @@ fn BoardPlot.bare_box(mut b: BoardPlot, i: u64, part: u64) -> Box fails { Unsupp
     let kind = b.d.name(i).to_owned()
     let form = if kind.starts_with("fp_") || kind.starts_with("gr_") { kind[3..kind.len()].clone() } else { kind.clone() }
     if kind == "dimension" { return b.dimension_box(i)? }
+    if kind == "target" { return b.point_box(i, part) }
     if kind == "barcode" { return b.barcode_box(i, part)? }
-    if kind == "table" || kind == "drill_chart" {
+    if kind == "table" || kind == "drill_chart" || kind == "stackup_table" {
         let all: Vec<P> = []
         for cell in b.table_cells(i) { for p in b.frame_of(cell, part)?.corners { all.push(p) } }
         if all.is_empty() { fail Unsupported { what: "the area of an empty table" } }
@@ -165,28 +193,32 @@ fn BoardPlot.bare_box(mut b: BoardPlot, i: u64, part: u64) -> Box fails { Unsupp
     let on_edge = b.d.layers(i, b.copper).has(EDGE_CUTS)
     // A line without a width that fills nothing gets KiCad's usual one.
     if width <= 0 && !b.is_filled(i, form, width, on_edge) { width = 100000 }
+    if part != NOWHERE_AT_ALL { width = scaled(high(0, width), b.parts[part].scale) }
     if b.tight && width > 0 { return area.grown(if form == "arc" || form == "circle" { near(width.to_f64() / 2.0) + 1 } else { (width + 1) / 2 }) }
     area.grown(high(0, width) / 2)
 }
 
-// `less` is taken off the angle a pad is written down with.
-fn BoardPlot.pad_box(b: BoardPlot, i: u64, part: u64, less: f64) -> Box fails { Unsupported } {
+// `less` is taken off the angle a pad is written down with. A pad on the back can be measured turned `over`, which can
+// tell a nanometre in the arcs of a custom one.
+fn BoardPlot.pad_box(b: BoardPlot, i: u64, part: u64, less: f64, over: bool = false) -> Box fails { Unsupported } {
     let out: Option<Box> = .None
     for entry in b.stack_entries(i) {
-        let one = b.face_box(i, part, b.face_of(i, entry), less)?
+        let one = b.face_box(i, part, b.face_of(i, entry), less, over)?
         out = .Some(if out is .Some(r) { r.join(one) } else { one })
     }
     out ?? Box { x: 0, y: 0, w: 0, h: 0 }
 }
 
-fn BoardPlot.face_box(b: BoardPlot, i: u64, part: u64, f: Land, less: f64) -> Box fails { Unsupported } {
+fn BoardPlot.face_box(b: BoardPlot, i: u64, part: u64, f: Land, less: f64, over: bool) -> Box fails { Unsupported } {
     let zero = P { x: 0, y: 0 }
     let at = b.placed(part, b.d.spot(i, "at"))
     let angle = b.d.real(b.d.kid(i, "at"), 2) - less
-    let pos = plus(at, spin_about(f.offset, zero, angle))
     let size = f.size
     let form = f.form.clone()
     let custom = form == "custom"
+    let back = over && custom
+    if back { angle = -angle }
+    let pos = plus(at, spin_about(if back { P { x: f.offset.x, y: -f.offset.y } } else { f.offset }, zero, angle))
     if custom { form = if f.anchor == "rect" { "rect" } else { "circle" } }
     let ratio = f.ratio
     let half = P { x: size.x / 2, y: size.y / 2 }
@@ -196,9 +228,9 @@ fn BoardPlot.face_box(b: BoardPlot, i: u64, part: u64, f: Land, less: f64) -> Bo
     } else if form == "roundrect" && f.chamfered {
         let least = low(size.x, size.y).to_f64()
         let length = high(0, near(f.chamfer * least))
-        area = box_around(soft_box(pos, size.x, size.y, angle, near(least * ratio), f.cut, length, b.error))
+        area = box_around(soft_box(pos, size.x, size.y, angle, near(low(f.raw_size.x, f.raw_size.y).to_f64() * ratio), f.cut, length, b.error))
     } else if form == "rect" || form == "roundrect" || form == "trapezoid" {
-        let r = if form == "roundrect" { near(low(size.x, size.y).to_f64() * ratio) } else { 0 }
+        let r = if form == "roundrect" { near(low(f.raw_size.x, f.raw_size.y).to_f64() * ratio) } else { 0 }
         let x = half.x - r
         let y = half.y - r
         if r > 0 && x < 100 && y < 100 { area = area.grown(r) } else {
@@ -226,7 +258,7 @@ fn BoardPlot.face_box(b: BoardPlot, i: u64, part: u64, f: Land, less: f64) -> Bo
                 if !b.d.n[now].list { continue }
                 let kind = b.d.name(now).to_owned()
                 if kind == "gr_bbox" || kind == "gr_vector" { continue }
-                area = area.join(b.primitive_box(now, kind, pos, angle)?)
+                area = area.join(b.primitive_box(now, kind, pos, angle, back, f.scale)?)
             }
         }
     }
@@ -243,28 +275,74 @@ fn slot_box(at: P, size: P, angle: f64) -> Box {
     box_of(minus(at, reach), plus(at, reach)).grown(r)
 }
 
-fn BoardPlot.primitive_box(b: BoardPlot, i: u64, kind: str, at: P, angle: f64) -> Box fails { Unsupported } {
+fn over_if(p: P, back: bool) -> P { if back { P { x: p.x, y: -p.y } } else { p } }
+
+fn over_all(pts: [P], back: bool) -> Vec<P> {
+    let out: Vec<P> = []
+    for p in pts { out.push(over_if(p, back)) }
+    out
+}
+
+fn BoardPlot.primitive_box(b: BoardPlot, i: u64, kind: str, at: P, angle: f64, back: bool, sc: f64 = 1.0) -> Box fails { Unsupported } {
     let width = b.d.length(i, "width")
+    // A hollow shape without a line gets one of 0.1 mm.
+    if width <= 0 && !b.is_filled(i, kind[3..kind.len()], width, false) { width = 100000 }
+    width = scaled(high(0, width), sc)
     let grow = if width > 0 { (width + 1) / 2 } else { 0 }
+    let round = if width > 0 { near(width.to_f64() / 2.0) + 1 } else { 0 }
     if kind == "gr_poly" {
-        let pts = b.d.outline(i)
+        let pts = over_all(b.d.outline(i), back)
+        if sc != 1.0 { for k in 0..pts.len() { pts[k] = scaled_pt(pts[k], sc) } }
         if pts.is_empty() { return spot_box(at) }
         return box_around(turned(pts, at, angle)).grown(grow)
     }
-    let a = b.d.spot(i, "start")
-    let e = b.d.spot(i, "end")
+    let a = over_if(scaled_pt(b.d.spot(i, "start"), sc), back)
+    let e = over_if(scaled_pt(b.d.spot(i, "end"), sc), back)
     if kind == "gr_line" { return box_around(turned([a, e], at, angle)).grown(grow) }
-    if kind == "gr_rect" && b.d.length(i, "radius") == 0 {
+    let rad = scaled(b.d.length(i, "radius"), sc)
+    if kind == "gr_rect" && rad == 0 {
         return box_around(turned([a, P { x: e.x, y: a.y }, e, P { x: a.x, y: e.y }], at, angle)).grown(grow)
     }
     if kind == "gr_circle" {
-        let o = b.d.spot(i, "center")
-        let r = high(1, near(distance(o, e)))
-        return spot_box(turned([o], at, angle)[0]).grown(r + (if width > 0 { near(width.to_f64() / 2.0) + 1 } else { 0 }))
+        let o = over_if(scaled_pt(b.d.spot(i, "center"), sc), back)
+        let whole = spot_box(turned([o], at, angle)[0]).grown(high(1, near(distance(o, e))))
+        // Its line is an arc all the way round, which finds its middle again once it is turned.
+        return if width > 0 { whole.join(corner_arc_box(e, P { x: 2 * o.x - e.x, y: 2 * o.y - e.y }, e, at, angle).grown(round)) } else { whole }
     }
-    if kind == "gr_arc" && b.d.kid(i, "mid") != NOWHERE_AT_ALL {
-        let p = turned([a, b.d.spot(i, "mid"), e], at, angle)
-        return arc_box(p[0], p[1], p[2]).grown(if width > 0 { near(width.to_f64() / 2.0) + 1 } else { 0 })
+    if kind == "gr_arc" {
+        let (from, mid, to, o) = b.arc_of(i, NOWHERE_AT_ALL)
+        return turned_arc_box(over_if(scaled_pt(from, sc), back), over_if(scaled_pt(mid, sc), back), over_if(scaled_pt(to, sc), back), over_if(scaled_pt(o, sc), back), at, angle).grown(round)
+    }
+    if kind == "gr_curve" {
+        let .Some(q) = b.curve_of(i, NOWHERE_AT_ALL) else { return spot_box(at) }
+        let (p0, p1, p2, p3) = if sc != 1.0 { (scaled_pt(q.0, sc), scaled_pt(q.1, sc), scaled_pt(q.2, sc), scaled_pt(q.3, sc)) } else { q }
+        let pts: Vec<P> = []
+        for p in curve_points(p0, p1, p2, p3, b.error) { pts.push(over_if(P { x: near(p.x), y: near(p.y) }, back)) }
+        return box_around(turned(pts, at, angle)).grown(grow)
+    }
+    if kind == "gr_ellipse" || kind == "gr_ellipse_arc" {
+        let o = b.oval_of(i, NOWHERE_AT_ALL)
+        if sc != 1.0 {
+            o.center = scaled_pt(o.center, sc)
+            o.major = scaled(o.major, sc)
+            o.minor = scaled(o.minor, sc)
+        }
+        return box_around(turned(over_all(o.points(b.error), back), at, angle)).grown(grow)
+    }
+    if kind == "gr_rect" {
+        // A solid one without a line is its corners alone. The line goes along the sides and around the corners.
+        if width <= 0 {
+            let (whole, radius) = round_of(a, e, rad)
+            let pts: Vec<P> = []
+            for p in pcbnew.parts.box_outline(whole, radius, b.error) { pts.push(from_board(p)) }
+            return box_around(turned(pts, at, angle))
+        }
+        let out: Option<Box> = .None
+        for s in sides_of(a, e, rad) {
+            let one = if s.curve { corner_arc_box(s.a, s.mid, s.b, at, angle).grown(round) } else { box_around(turned([s.a, s.b], at, angle)).grown(grow) }
+            out = .Some(if out is .Some(all) { all.join(one) } else { one })
+        }
+        return out ?? spot_box(at)
     }
     fail Unsupported { what: "$kind in a pad" }
 }
@@ -666,4 +744,33 @@ test "an arc that is one point, and one whose center the file gives" {
     // The center told is taken as it is, one off the one the points have.
     let c = arc_box_from(P { x: 1000, y: 0 }, P { x: 0, y: 1000 }, P { x: -1000, y: 0 }, false, .Some(P { x: 0, y: 1 }))
     assert c.bottom() == 1001
+}
+
+test "a fitted DXF page uses the target size without its stroke" {
+    provide { std.sys.MemFs() } {
+        let src = "(kicad_pcb (version 20260623) (layers (0 \"F.Cu\" signal) (25 \"Edge.Cuts\" user))
+            (target plus (at 10 12) (size 5) (width 0.15) (layer \"Edge.Cuts\")))"
+        let b = board_from(src, "/a.kicad_pcb", BoardOptions {})?
+        let box = b.shape_box(b.drawings[0].node, NOWHERE_AT_ALL)?
+        assert box.x == 7500000 && box.y == 9500000 && box.w == 5000000 && box.h == 5000000
+    }
+}
+
+test "a custom pad's box holds curves, round corners and the line a hollow shape gets" {
+    provide { std.sys.MemFs() } {
+        // Half the width and half the height of what lies around the pad's middle.
+        let cases: [(str, i64, i64)] = [
+            ("(gr_rect (start -3 -2) (end 3 2) (width 0) (fill no))", 3050000, 2050000)
+            ("(gr_rect (start -3 -2) (end 3 2) (width 0) (fill hatch))", 3000000, 2000000)
+            ("(gr_rect (start -3 -2) (end 3 2) (radius 1) (width 0) (fill yes))", 3000000, 2000000)
+            ("(gr_curve (pts (xy -3 0) (xy -3 0) (xy 3 0) (xy 3 0)) (width 0.2))", 3100000, 500000)
+        ]
+        for (shape, x, y) in cases {
+            let src = "(kicad_pcb (version 20260623) (layers (0 \"F.Cu\" signal)) (footprint \"x\" (layer \"F.Cu\") (at 10 10)
+                (pad \"1\" smd custom (at 0 0) (size 1 1) (layers \"F.Cu\") (options (clearance outline) (anchor circle)) (primitives $shape))))"
+            let b = board_from(src, "/a.kicad_pcb", BoardOptions {})?
+            let box = b.pad_box(b.parts[0].pads[0].node, 0, 0.0)?
+            assert box.x == 10000000 - x && box.w == 2 * x && box.y == 10000000 - y && box.h == 2 * y
+        }
+    }
 }

@@ -1,0 +1,208 @@
+namespace pcbnew.drc
+
+// The first two reports are KiCad 10.99.0-bp.17.4's own for this board, read from its dialogs.
+
+const TOLD_BOARD: str = r#"(kicad_pcb (version 20260826) (generator "pcbnew") (generator_version "10.99") (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (1 "F.Mask" user) (3 "B.Mask" user) (5 "F.SilkS" user) (7 "B.SilkS" user) (35 "F.Fab" user) (31 "F.CrtYd" user) (25 "Edge.Cuts" user)) (setup (pad_to_mask_clearance 0.05))
+(gr_rect (start 0 0) (end 60 50) (stroke (width 0.1) (type solid)) (fill no) (layer "Edge.Cuts") (uuid "i20"))
+(segment (start 5 10) (end 25 10) (width 0.5) (layer "F.Cu") (net "HV1") (uuid "i01"))
+(segment (start 5 14) (end 25 14) (width 0.5) (layer "F.Cu") (net "SIG") (uuid "i02"))
+(via (at 35 10) (size 1.6) (drill 0.8) (layers "F.Cu" "B.Cu") (net "SIG") (uuid "i03"))
+(via (at 45 10) (size 1.6) (drill 0.8) (layers "F.Cu" "B.Cu") (net "HV1") (uuid "i04"))
+(footprint "a:b" (layer "F.Cu") (uuid "i05") (at 12 25) (property "Reference" "U1" (at 0 -4 0) (layer "F.SilkS") (uuid "i06") (effects (font (size 1 1) (thickness 0.15)))) (pad "1" smd rect (at 0 0) (size 4 4) (layers "F.Cu" "F.Mask") (net "HV1") (clearance 0.4) (uuid "i07")) (pad "2" thru_hole circle (at 10 0) (size 4 4) (drill 2) (layers "*.Cu" "*.Mask") (net "GND") (uuid "i08")))
+(zone (net "GND") (layer "F.Cu") (uuid "i09") (hatch edge 0.5) (connect_pads (clearance 0.6)) (min_thickness 0.25) (fill (thermal_gap 0.5) (thermal_bridge_width 0.5)) (polygon (pts (xy 2 32) (xy 50 32) (xy 50 48) (xy 2 48))))
+(zone (layers "F.Cu") (uuid "i10") (name "quiet") (hatch edge 0.5) (connect_pads (clearance 0)) (min_thickness 0.25) (keepout (tracks not_allowed) (vias not_allowed) (pads allowed) (copperpour allowed) (footprints allowed)) (fill (thermal_gap 0.5) (thermal_bridge_width 0.5)) (polygon (pts (xy 3 8) (xy 10 8) (xy 10 12) (xy 3 12))))
+(footprint "a:c" (layer "F.Cu") (uuid "i30") (at 40 25) (property "Reference" "J1" (at 0 -4 0) (layer "F.SilkS") (uuid "i31") (effects (font (size 1 1) (thickness 0.15)))) (pad "1" thru_hole circle (at 0 0) (size 2 2) (drill 1) (layers "*.Cu" "*.Mask") (uuid "i32")) (pad "2" thru_hole circle (at 4 0) (size 2 2) (drill 1) (layers "*.Cu" "*.Mask") (uuid "i33")) (pad "3" smd rect (at 8 0) (size 1 1) (layers "F.Cu") (net "GND") (zone_connect 0) (uuid "i34")))
+)"#
+const TOLD_PROJECT: str = r#"{"net_settings": {"classes": [{"name": "Default", "clearance": 0.2, "track_width": 0.25, "via_diameter": 0.6, "via_drill": 0.3, "microvia_diameter": 0.3, "microvia_drill": 0.1, "diff_pair_gap": 0.25, "diff_pair_width": 0.2, "priority": 2147483647}, {"name": "HV", "clearance": 0.5, "track_width": 0.4, "priority": 0}], "netclass_patterns": [{"pattern": "HV*", "netclass": "HV"}], "meta": {"version": 4}}, "board": {"design_settings": {"rules": {"min_clearance": 0.15}}}, "meta": {"filename": "r.kicad_pro", "version": 3}}"#
+const TOLD_RULES: str = r#"(version 1)
+(rule "hv apart" (constraint clearance (min 1.2mm)) (condition "A.NetClass == 'HV' && B.NetClass != 'HV'"))
+(rule "back only" (layer "B.Cu") (constraint clearance (min 2mm)))
+(rule "gnd wide" (constraint clearance (min 3mm)) (condition "A.NetName == 'GND'"))
+(rule "wide hv" (constraint track_width (min 0.4mm) (opt 0.6mm) (max 2mm)) (condition "A.NetClass == 'HV'"))
+(rule "no thin" (constraint assertion "A.Width > 0.45mm") (condition "A.Type == 'Track'"))
+"#
+
+priv fn told_item(b: pcbnew.board.Board, id: str) -> u64 {
+    for i in 0..b.items.len() { if b.items[i].uuid == id { return i } }
+    NONE
+}
+priv fn told_text(lines: [TextLine]) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in lines { if l.kind != "gap" { out.push(l.text.clone()) } }
+    out
+}
+priv fn told_page(pages: [ReportPage], title: str) -> Vec<str> {
+    for p in pages { if p.title == title { return told_text(p.parts[0].lines) } }
+    []
+}
+priv fn told_says(lines: Vec<str>, what: str) -> bool {
+    for l in lines { if l.contains(what) { return true } }
+    false
+}
+priv fn told_titles(pages: [ReportPage]) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in pages { out.push(p.title.clone()) }
+    out
+}
+
+test "a clearance is told as KiCad tells it" {
+    let b = pcbnew.board.parse(TOLD_BOARD)?
+    pcbnew.board.read_project(mut b, TOLD_PROJECT)?
+    let r = pcbnew.rules.prepare(mut b, TOLD_PROJECT, TOLD_RULES)
+    let pages = clearance_pages(b, r, told_item(b, "i01"), told_item(b, "i02"), 0)
+    assert told_titles(pages) == ["F.Cu", "Physical Clearances"]
+    assert told_page(pages, "F.Cu") == [
+        "Clearance resolution for:", "Layer F.Cu"
+        "Track [HV1] on F.Cu, length 20.0000 mm [netclass HV and Default]"
+        "Track [SIG] on F.Cu, length 20.0000 mm [netclass Default]"
+        "Checking netclass 'Default' clearance: 0.2000 mm.", "Constraint applied."
+        "Checking netclass 'HV' clearance: 0.5000 mm.", "Constraint applied."
+        "Checking rule 'hv apart' clearance: 1.2000 mm."
+        "Checking rule condition 'A.NetClass == 'HV' && B.NetClass != 'HV''.", "Rule applied; overrides previous constraints."
+        "Checking rule 'back only' clearance: 2.0000 mm.", "Rule layer 'B.Cu' not matched; rule ignored."
+        "Checking rule 'gnd wide' clearance: 3.0000 mm."
+        "Checking rule condition 'A.NetName == 'GND''.", "Condition not satisfied; rule ignored."
+        "Resolved min clearance: 1.2 mm."
+    ]
+}
+
+test "constraints are told as KiCad tells them" {
+    let b = pcbnew.board.parse(TOLD_BOARD)?
+    pcbnew.board.read_project(mut b, TOLD_PROJECT)?
+    let r = pcbnew.rules.prepare(mut b, TOLD_PROJECT, TOLD_RULES)
+    let pages = constraint_pages(b, r, told_item(b, "i01"))
+    assert told_titles(pages) == ["Track Width", "Solder Mask", "Keepouts", "Assertions"]
+    assert told_page(pages, "Track Width") == [
+        "Track width resolution for:", "Track [HV1] on F.Cu, length 20.0000 mm [netclass HV and Default]"
+        "Checking board setup constraints track width: min 0.2000 mm.", "Unconditional constraint applied."
+        "Checking netclass 'HV' track width: opt 0.4000 mm.", "Constraint applied."
+        "Checking rule 'wide hv': min 0.4000 mm; opt 0.6000 mm; max 2.0000 mm."
+        "Checking rule condition 'A.NetClass == 'HV''.", "Rule applied; overrides previous constraints."
+        "Resolved width constraints: min 0.4 mm; opt 0.6 mm; max 2 mm."
+    ]
+    let barred = told_page(pages, "Keepouts")
+    assert barred.contains("Checking keepout area 'quiet'.") && barred[barred.len() - 1] == "Item disallowed at current location."
+    let free = told_page(constraint_pages(b, r, told_item(b, "i02")), "Keepouts")
+    assert free.contains("Membership not satisfied; constraint ignored.") && free[free.len() - 1] == "Item allowed at current location."
+    let checked = told_page(pages, "Assertions")
+    assert checked.contains("Checking rule assertion 'A.Width > 0.45mm'.") && checked[checked.len() - 1] == "Assertion passed."
+}
+
+test "each shared copper layer is told, the active one first" {
+    let b = pcbnew.board.parse(TOLD_BOARD)?
+    pcbnew.board.read_project(mut b, TOLD_PROJECT)?
+    let r = pcbnew.rules.prepare(mut b, TOLD_PROJECT, TOLD_RULES)
+    // Two pads without a net are not of the same net.
+    let pages = clearance_pages(b, r, told_item(b, "i32"), told_item(b, "i33"), 2)
+    let first = pages[0].parts
+    assert first.len() == 2 && first[0].name == "B.Cu" && first[1].name == "F.Cu"
+    let (back, front) = (told_text(first[0].lines), told_text(first[1].lines))
+    assert back[back.len() - 1] == "Resolved min clearance: 2 mm." && front[front.len() - 1] == "Resolved min clearance: 0.2 mm."
+    // Two vias of one net are.
+    let same = clearance_pages(b, r, told_item(b, "i01"), told_item(b, "i04"), 0)
+    let said = told_text(same[0].parts[0].lines)
+    assert said[said.len() - 1] == "Items belong to the same net. Min clearance is 0."
+}
+
+test "a zone and a pad of its net are told how they join, whichever is picked first" {
+    let b = pcbnew.board.parse(TOLD_BOARD)?
+    pcbnew.board.read_project(mut b, TOLD_PROJECT)?
+    let r = pcbnew.rules.prepare(mut b, TOLD_PROJECT, r#"(version 1) (rule far (constraint physical_clearance (min 0.9mm))) (rule farther (constraint physical_hole_clearance (min 5mm))) (rule two (constraint min_resolved_spokes 3))"#)
+    let (zone, through, apart) = (told_item(b, "i09"), told_item(b, "i08"), told_item(b, "i34"))
+    let one = told_page(clearance_pages(b, r, zone, through, 0), "Zone")
+    assert one == told_page(clearance_pages(b, r, through, zone, 0), "Zone")
+    for line in ["Resolved zone connection type: thermal reliefs.", "Resolved thermal relief gap: 0.5 mm.", "Resolved spoke width: 0.5 mm.", "Resolved min spoke count: 3."] { assert one.contains(line) }
+    // Not joined, the wider of its own clearance and the physical one counts. The pad has copper there, so its hole does not.
+    let none = told_page(clearance_pages(b, r, apart, zone, 0), "Zone")
+    assert none.contains("Local override on Pad 3 [GND] of J1 on F.Cu; zone connection: none.") && none.contains("Zone clearance: 0.6 mm.")
+    assert none[none.len() - 1] == "Resolved min clearance: 0.9 mm."
+}
+
+test "what is said to apply is what DRC goes by" {
+    let b = pcbnew.board.parse(TOLD_BOARD)?
+    pcbnew.board.read_project(mut b, TOLD_PROJECT)?
+    let r = pcbnew.rules.prepare(mut b, TOLD_PROJECT, r#"(version 1)
+        (rule a (constraint clearance (min 1mm)) (constraint hole_clearance (min 1mm)) (constraint hole_to_hole (min 1mm)) (constraint silk_clearance (min 1mm)) (constraint edge_clearance (min 1mm)) (constraint physical_clearance (min 1mm)) (condition "A.NetClass == 'HV'"))
+        (rule b (layer "B.Cu") (constraint clearance (min 2mm)) (constraint hole_clearance (min 2mm)) (constraint edge_clearance (min 2mm)) (constraint physical_clearance (min 2mm)))
+        (rule c (constraint clearance (min 3mm)) (constraint hole_to_hole (min 3mm)) (condition "A.Type == 'Pad' && B.Type == 'Via'"))
+        (rule d (constraint track_width (min 1mm)) (constraint via_diameter (min 1mm)) (constraint hole_size (min 1mm)) (constraint annular_width (min 1mm)) (constraint text_height (min 1mm)) (condition "A.Type != 'Pad'"))"#)
+    assert r.fault.is_none()
+    let kinds: [pcbnew.rules.Ct; 6] = [.Clearance, .HoleClearance, .HoleToHole, .Silk, .Edge, .Physical]
+    let single: [pcbnew.rules.Ct; 5] = [.TrackWidth, .ViaDiameter, .HoleSize, .Annular, .TextHeight]
+    let count = 0
+    for x in 0..b.items.len() {
+        for y in 0..b.items.len() {
+            if x == y { continue }
+            for k in kinds { for l in [0u64, 2, 5, 64] { count += told_agrees(b, r, k, x, y, l) } }
+        }
+        for k in single { count += told_agrees(b, r, k, x, NONE, 64) }
+    }
+    assert count > 500
+}
+
+/// 1 when a written rule applied. The last one that says so has to be the one that DRC names.
+priv fn told_agrees(b: pcbnew.board.Board, r: pcbnew.rules.Rules, k: pcbnew.rules.Ct, x: u64, y: u64, l: u64) -> u64 {
+    let out: Vec<TextLine> = []
+    let f = tell(mut out, b, r, k, x, y, l)
+    let (name, last) = ("", "")
+    for t in out {
+        if t.text.starts_with("Checking rule '") { name = t.text.split("'")[1].clone() }
+        if t.text.contains("overrides previous") { last = name.clone() }
+    }
+    assert last == (if f.rule == NONE { "" } else { r.rules[f.rule].name.clone() })
+    if f.rule == NONE { 0 } else { 1 }
+}
+
+test "a report is asked for by the ids of the items" {
+    let from = Beside { project: TOLD_PROJECT, legacy: "", rules: "", build: "" }
+    let two = explain(TOLD_BOARD, from, std.json.Value.parse("{\"a\":\"i01\",\"b\":\"i02\",\"layer\":\"F.Cu\",\"units\":\"mils\"}")?)
+    assert two.starts_with("{\"ok\":true,\"pages\":[{\"title\":") && two.contains(" mils") && !two.contains(" mm")
+    let one = explain(TOLD_BOARD, from, std.json.Value.parse("{\"a\":\"i01\"}")?)
+    assert one.starts_with("{\"ok\":true") && one.contains(" mm")
+    assert explain(TOLD_BOARD, from, std.json.Value.parse("{\"a\":\"i01\",\"b\":\"i01\"}")?) == "{\"ok\":false,\"error\":\"Select two different items for clearance resolution.\"}"
+    assert explain(TOLD_BOARD, from, std.json.Value.parse("{\"a\":\"nowhere\"}")?) == "{\"ok\":false,\"error\":\"The item is not on the board\"}"
+}
+
+// Two tracks of a pair, 0.15 mm apart. Net class and board ask for 0.2 mm, the tuning profile for 0.1 mm.
+const PROFILED_BOARD: str = r#"(kicad_pcb (version 20260826) (generator "pcbnew") (generator_version "10.99") (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (1 "F.Mask" user) (3 "B.Mask" user) (5 "F.SilkS" user) (7 "B.SilkS" user) (35 "F.Fab" user) (31 "F.CrtYd" user) (25 "Edge.Cuts" user)) (setup (pad_to_mask_clearance 0.05))
+(gr_rect (start 0 0) (end 60 50) (stroke (width 0.1) (type solid)) (fill no) (layer "Edge.Cuts") (uuid "i20"))
+(segment (start 5 10) (end 25 10) (width 0.2) (layer "F.Cu") (net "D_P") (uuid "i01"))
+(segment (start 5 10.35) (end 25 10.35) (width 0.2) (layer "F.Cu") (net "D_N") (uuid "i02"))
+)"#
+const PROFILED_PROJECT: str = r#"{"net_settings": {"classes": [{"name": "Default", "clearance": 0.2, "track_width": 0.2, "via_diameter": 0.6, "via_drill": 0.3, "microvia_diameter": 0.3, "microvia_drill": 0.1, "diff_pair_gap": 0.25, "diff_pair_width": 0.2, "priority": 2147483647, "tuning_profile": "P"}], "meta": {"version": 5}}, "tuning_profiles": {"meta": {"version": 2}, "tuning_profiles_impedance_geometric": [{"profile_name": "P", "type": 1, "target_impedance": 100.0, "frequency": 1000000000.0, "model_solder_mask": false, "net_chain_bridge_prop_delay": 0, "enable_time_domain_tuning": false, "via_prop_delay": 0, "layer_entries": [{"signal_layer": "F.Cu", "top_reference_layer": "B.Cu", "bottom_reference_layer": "B.Cu", "width": 200000, "diff_pair_gap": 100000, "delay": 0}], "via_overrides": []}]}, "board": {"design_settings": {"rules": {"min_clearance": 0.2}, "rule_severities": {"tuning_profile_track_geometries": "error"}}}}"#
+
+test "a tuning profile cannot go below the minimum of the board, a written rule can" {
+    let cases: Vec<(str, str, i64)> = [(PROFILED_PROJECT, "", 200000), (PROFILED_PROJECT.replace("\"min_clearance\": 0.2", "\"min_clearance\": 0.12"), "", 120000), (PROFILED_PROJECT, "(version 1)\n(rule close (constraint clearance (min 0.1mm)))", 100000)]
+    for (project, rules, least) in cases {
+        let b = pcbnew.board.parse(PROFILED_BOARD)?
+        pcbnew.board.read_project(mut b, project)?
+        let r = pcbnew.rules.prepare(mut b, project, rules)
+        let (x, y) = (told_item(b, "i01"), told_item(b, "i02"))
+        assert pcbnew.rules.find(r, b, .Clearance, x, y, 0).min == .Some(least)
+        let page = told_page(clearance_pages(b, r, x, y, 0), "F.Cu")
+        assert page.contains("Checking tuning profile 'P' clearance: 0.1000 mm.")
+        assert page[page.len() - 1] == "Resolved min clearance: ${exact(b, least)}."
+    }
+}
+
+const SILK_BOARD: str = r#"(kicad_pcb (version 20260826) (generator "pcbnew") (general (thickness 1.6)) (layers (0 "F.Cu" signal) (4 "In1.Cu" signal) (6 "In2.Cu" signal) (2 "B.Cu" signal) (1 "F.Mask" user) (3 "B.Mask" user) (5 "F.SilkS" user) (25 "Edge.Cuts" user)) (setup (tenting (front yes) (back yes)))
+(gr_line (start 0 0) (end 9 0) (stroke (width 0.1) (type solid)) (layer "F.SilkS") (uuid "line"))
+(gr_line (start 0 9) (end 9 9) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts") (uuid "edge"))
+(segment (start 0 2) (end 9 2) (width 0.2) (layer "F.Cu") (net "A") (uuid "covered"))
+(segment (start 0 4) (end 9 4) (width 0.2) (layers "F.Cu" "F.Mask") (net "A") (uuid "open"))
+(via (at 5 6) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "A") (uuid "through"))
+(via blind (at 7 6) (size 0.6) (drill 0.3) (layers "In2.Cu" "B.Cu") (net "A") (uuid "blind"))
+)"#
+
+test "only a via can be tented, and one that starts inside is asked there" {
+    let b = pcbnew.board.parse(SILK_BOARD)?
+    let r = pcbnew.rules.prepare(mut b, "", "")
+    let line = told_item(b, "line")
+    assert !told_titles(clearance_pages(b, r, line, told_item(b, "covered"), 0)).contains("F.Silkscreen")
+    let open = told_page(clearance_pages(b, r, line, told_item(b, "open"), 0), "F.Silkscreen")
+    assert open.len() > 0 && !told_says(open, "tented")
+    assert told_says(told_page(clearance_pages(b, r, line, told_item(b, "through"), 0), "F.Silkscreen"), "is tented; clearance will only be applied to holes.")
+    let (edge, blind) = (told_item(b, "edge"), told_item(b, "blind"))
+    assert told_page(clearance_pages(b, r, edge, blind, 0), "Edge.Cuts Clearance").contains("Layer In2.Cu")
+    assert told_page(clearance_pages(b, r, edge, blind, 2), "Edge.Cuts Clearance").contains("Layer B.Cu")
+}

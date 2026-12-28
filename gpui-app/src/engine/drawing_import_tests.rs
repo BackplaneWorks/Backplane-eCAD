@@ -66,9 +66,71 @@ fn blocks_are_put_in_place() {
     let Shape::Circle(c, _) = d.pieces[1].shape else { panic!() };
     near(c, [254., -177.8]);
     // Stretched, it is an ellipse.
-    assert!(d.pieces[2..].iter().all(|p| matches!(p.shape, Shape::Bit(Bit::Curve(_)))));
+    assert_eq!(d.pieces.len(), 3);
+    let Shape::Ellipse(o) = d.pieces[2].shape else { panic!() };
+    near(o.center, [50.8, 0.]);
+    near([o.long, o.short], [50.8, 25.4]);
     assert!(d.pieces.iter().all(|p| p.layer == "drills"));
 }
+const QUARTER: &str = "0 ELLIPSE 10 10 20 5 11 4 21 0 40 0.5 41 0 42 1.5707963267948966";
+
+#[test]
+fn dxf_ellipses_keep_world_axes_and_project_the_minor_axis() {
+    let d = dxf_of("0 ELLIPSE 10 2 20 1 11 3 21 4 40 0.4 0 ELLIPSE 11 5 40 0.5 220 0.6 230 0.8");
+    for board in [true, false] {
+        let out = made(&d, board, 0.);
+        assert_eq!(out.items.len(), 2);
+        assert_eq!(out.items[0].key(), if board { "gr_ellipse" } else { "ellipse" });
+        let o = crate::engine::ellipses::read(&out.items[0]).unwrap();
+        near(o.center, [2., -1.]);
+        near([o.long, o.short], [5., 2.]);
+        near(o.at(180.), [5., -5.]);
+        let tilted = crate::engine::ellipses::read(&out.items[1]).unwrap();
+        near([tilted.long, tilted.short], [5., 2.]);
+        assert_eq!(out.loose, 0);
+    }
+}
+
+#[test]
+fn dxf_arc_bounds_and_gap_closure_follow_the_reflected_sweep() {
+    let d = dxf_of(QUARTER);
+    let [x, y, right, bottom] = d.area(|_| true).unwrap();
+    near([x, y], [10., -7.]);
+    near([right, bottom], [14., -5.]);
+    for board in [true, false] {
+        let out = made(&d, board, 0.);
+        assert_eq!(out.loose, 2);
+        assert_eq!(out.items[0].key(), if board { "gr_ellipse_arc" } else { "ellipse_arc" });
+        let o = crate::engine::ellipses::read(&out.items[0]).unwrap();
+        let [start, end] = o.ends().unwrap();
+        near(start, [10., -7.]);
+        near(end, [14., -5.]);
+        near(o.part.unwrap(), [270., 0.]);
+    }
+    let other = dxf_of(&format!("{QUARTER} 230 -1 0 LINE 10 14.01 20 5 11 10 21 3"));
+    let out = made(&other, true, 0.02);
+    assert_eq!((out.closed, out.loose), (1, 0));
+    near(out.items[1].xy("start").unwrap(), [14., -5.]);
+    let o = crate::engine::ellipses::read(&out.items[0]).unwrap();
+    near(o.part.unwrap(), [0., 90.]);
+}
+
+#[test]
+fn stretched_block_arc_preserves_midpoint_and_interior_extrema() {
+    let text = "0 SECTION 2 BLOCKS 0 BLOCK 2 half 0 ELLIPSE 11 3 21 4 40 0.5 41 0 42 3.141592653589793 0 ENDBLK 0 ENDSEC \
+        0 SECTION 2 ENTITIES 0 INSERT 2 half 41 2 42 1 0 ENDSEC 0 EOF"
+        .split_whitespace().collect::<Vec<_>>().join("\n");
+    let d = dxf::read(text.as_bytes(), 1.).unwrap();
+    let Shape::Ellipse(o) = d.pieces[0].shape else { panic!() };
+    let [start, end] = o.ends().unwrap();
+    near(start, [-6., 4.]);
+    near(end, [6., -4.]);
+    near(o.at(o.part.unwrap()[0] + 90.), [-4., -1.5]);
+    let [x, y, right, bottom] = d.area(|_| true).unwrap();
+    near([x, y], [-52_f64.sqrt(), -18.25_f64.sqrt()]);
+    near([right, bottom], [6., 4.]);
+}
+
 #[test]
 fn letters_lose_their_codes() {
     let read = |t: &str, s| dxf::letters(t, s);
@@ -155,7 +217,7 @@ fn dimensions_use_the_saved_picture_not_the_definition_point() {
     let text = "0 SECTION 2 BLOCKS 0 BLOCK 2 arrow 0 SOLID 10 0 20 0 11 1 21 1 12 1 22 -1 13 1 23 -1 0 ENDBLK \
         0 BLOCK 2 *D1 0 POINT 8 Defpoints 10 99 20 99 0 LINE 10 2 20 4 11 14 21 4 \
         0 INSERT 2 arrow 10 2 20 4 0 MTEXT 1 12mm 10 8 20 5 40 1 0 ENDBLK 0 ENDSEC \
-        0 SECTION 2 ENTITIES 0 DIMENSION 8 dims 2 *D1 10 12 20 7 12 1 22 2 50 90 0 ENDSEC 0 EOF"
+        0 SECTION 2 ENTITIES 0 DIMENSION 8 dims 2 *D1 70 33 13 2 23 0 14 14 24 0 10 12 20 7 12 1 22 2 50 90 0 ENDSEC 0 EOF"
         .split_whitespace().collect::<Vec<_>>().join("\n");
     let d = dxf::read(text.as_bytes(), 1.).unwrap();
     assert!(d.left_out.is_empty());
@@ -170,6 +232,96 @@ fn dimensions_use_the_saved_picture_not_the_definition_point() {
     near(t.at, [9., -7.]);
     for board in [true, false] {
         assert_eq!(made(&d, board, 0.).items.len(), 3);
+    }
+}
+
+const ALIGNED: &str = "0 DIMENSION 70 33 13 1 23 2 14 4 24 6 10 0 20 9 1 L=<>";
+
+#[test]
+fn unpictured_aligned_dimension_measures_again_after_scaling_and_moving() {
+    let d = dxf_of(ALIGNED);
+    assert!(d.left_out.is_empty());
+    let out = d.items(&Manner { board: true, scale: 2., origin: [1., -2.], width: 0.2, layer: &|_| Some("F.Fab".into()), gap: 0., group: None }).unwrap();
+    assert_eq!(out.items.len(), 1);
+    let mut dim = crate::engine::Dimension::read(&out.items[0]).unwrap();
+    near(dim.start, [0., 0.]);
+    near(dim.end, [6., -8.]);
+    near(dim.bar().1, [-2., -14.]);
+    assert_eq!(dim.words.text, "L=10");
+    dim.end = [0., -8.];
+    dim.settle();
+    assert_eq!(dim.words.text, "L=8");
+    let sheet = made(&d, false, 0.);
+    assert!(sheet.items.iter().any(|n| n.key() == "polyline"));
+    assert!(sheet.items.iter().any(|n| n.key() == "text" && n.arg(0) == "L=5"));
+}
+
+#[test]
+fn unpictured_linear_dimensions_use_the_explicit_axis_even_inside_the_rectangle() {
+    for (angle, length, bar) in [(0, 3., [1., -3.]), (90, 4., [2., -2.])] {
+        let d = dxf_of(&format!("0 DIMENSION 70 32 13 1 23 2 14 4 24 6 10 2 20 3 50 {angle}"));
+        let out = made(&d, true, 0.);
+        let dim = crate::engine::Dimension::read(&out.items[0]).unwrap();
+        assert_eq!(dim.measure(), length);
+        near(dim.bar().0, bar);
+    }
+    for extra in ["50 45", "52 30", "210 1", "50 0 220 1"] {
+        let d = dxf_of(&format!("0 DIMENSION 70 32 13 1 23 2 14 4 24 6 10 2 20 3 {extra}"));
+        assert_eq!(d.left_out["dimensions without graphics"], 1);
+    }
+}
+
+#[test]
+fn unpictured_dimension_honors_override_and_checks_bar_position() {
+    let d = dxf_of(&ALIGNED.replace("L=<>", "REF"));
+    let out = made(&d, true, 0.);
+    let dim = crate::engine::Dimension::read(&out.items[0]).unwrap();
+    assert_eq!(dim.instead.as_deref(), Some("REF"));
+    let far = dxf_of("0 DIMENSION 70 32 13 0 23 0 14 5 24 0 10 5 20 2000");
+    let result = far.items(&Manner { board: true, scale: 1., origin: [0.; 2], width: 0.1, layer: &|_| Some("F.Fab".into()), gap: 0., group: None });
+    assert!(result.unwrap_err().contains("1 m"));
+}
+
+const RADIUS: &str = "0 DIMENSION 70 164 10 1 20 2 15 4 25 6 11 10 21 10 40 5";
+const DIAMETER: &str = "0 DIMENSION 70 35 10 -3 20 -4 15 3 25 4";
+
+#[test]
+fn radial_measurement_scales_leader_label_and_radius() {
+    let d = dxf_of(RADIUS);
+    let out = d.items(&Manner { board: true, scale: 2., origin: [1., -2.], width: 0.2, layer: &|_| Some("F.Fab".into()), gap: 0., group: None }).unwrap();
+    let mut dim = crate::engine::Dimension::read(&out.items[0]).unwrap();
+    assert_eq!(dim.kind, super::dimensions::Kind::Radial);
+    near(dim.start, [0., 0.]);
+    near(dim.end, [6., -8.]);
+    near(dim.knee(), [12., -16.]);
+    near(dim.words.at, [18., -16.]);
+    assert_eq!(dim.words.text, "R 10");
+    dim.end = [0., -8.];
+    dim.settle();
+    assert_eq!(dim.words.text, "R 8");
+    let flipped = dxf_of(&format!("{RADIUS} 230 -1 1 REF"));
+    let dim = crate::engine::Dimension::read(&made(&flipped, true, 0.).items[0]).unwrap();
+    near(dim.words.at, [-10., -10.]);
+    near(dim.end, [4., -6.]);
+    assert_eq!(dim.words.text, "REF");
+}
+
+#[test]
+fn diametric_measurement_uses_both_rims_and_keeps_custom_prefix() {
+    let d = dxf_of(DIAMETER);
+    let mut dim = crate::engine::Dimension::read(&made(&d, true, 0.).items[0]).unwrap();
+    assert_eq!(dim.kind, super::dimensions::Kind::Aligned);
+    assert_eq!(dim.bar(), (dim.start, dim.end));
+    assert_eq!(dim.words.text, "⌀10");
+    dim.end = [0., 0.];
+    dim.settle();
+    assert_eq!(dim.words.text, "⌀5");
+    let custom = dxf_of(&format!("{DIAMETER} 1 %%c<>mm"));
+    let sheet = made(&custom, false, 0.);
+    assert!(sheet.items.iter().any(|n| n.key() == "text" && n.arg(0) == "⌀10mm"));
+    for code in [35, 36, 37] {
+        let missing = dxf_of(&format!("0 DIMENSION 70 {code} 10 1 20 2"));
+        assert_eq!(missing.left_out["dimensions without graphics"], 1);
     }
 }
 
@@ -281,22 +433,50 @@ fn four_curves_with_ellipse_anchors_but_wrong_handles_stay_an_outline() {
 
 #[test]
 #[ignore = "requires the real Blood library"]
-fn native_svg_ellipse_reaches_board_and_sheet_clipboard_preview() {
+fn native_svg_and_dxf_ellipse_reaches_board_and_sheet_clipboard_preview() {
     use crate::editors::sexpr::{atom, list, quote};
     let d = svg::read(br#"<svg xmlns="http://www.w3.org/2000/svg" width="60" height="40">
         <ellipse cx="30" cy="20" rx="20" ry="8" fill="none" stroke="black" transform="rotate(25 30 20)"/>
     </svg>"#).unwrap();
-    for board in [true, false] {
-        let items = made(&d, board, 0.).items;
-        assert_eq!(items.len(), 1);
-        assert!(crate::engine::ellipses::read(&items[0]).is_some());
-        let text = if board {
-            let layers = list("layers", [list("44", [quote("Edge.Cuts"), atom("user")])]);
-            list("kicad_pcb", [layers].into_iter().chain(items)).to_file()
-        } else {
-            items[0].to_file()
-        };
-        let preview = crate::engine::glimpse(&text, board).unwrap();
-        assert!(!preview.shapes.is_empty(), "board={board}");
+    for drawing in [d, dxf_of(QUARTER), dxf_of("0 ELLIPSE 11 4 40 0.5")] {
+        check_preview(&drawing);
+    }
+    fn check_preview(d: &Drawing) {
+        for board in [true, false] {
+            let items = made(d, board, 0.).items;
+            assert_eq!(items.len(), 1);
+            assert!(crate::engine::ellipses::read(&items[0]).is_some());
+            let text = if board {
+                let layers = list("layers", [list("44", [quote("Edge.Cuts"), atom("user")])]);
+                list("kicad_pcb", [layers].into_iter().chain(items)).to_file()
+            } else {
+                items[0].to_file()
+            };
+            let preview = crate::engine::glimpse(&text, board).unwrap();
+            assert!(!preview.shapes.is_empty(), "board={board}");
+        }
+    }
+}
+
+#[test]
+fn opposite_handle_offsets_do_not_turn_a_distorted_svg_loop_into_a_circle() {
+    let d = svg::read(br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20">
+        <path fill="none" stroke="black" d="M15 10 C15 16.76142 12.76142 11 10 15 C7.23858 15 5 12.76142 5 10 C5 7.23858 7.23858 5 10 5 C12.76142 5 15 7.23858 15 10 Z"/>
+        <path fill="red" d="M15 10 C15 12.762 12.762 15 10 15 C7.238 15 5 12.762 5 10 C5 7.238 7.238 5 10 5 C12.762 5 15 7.238 15 10 Z"/>
+    </svg>"#).unwrap();
+    let m = made(&d, true, 0.);
+    assert_eq!(m.items.iter().map(Sexpr::key).collect::<Vec<_>>(), ["gr_poly", "gr_circle"]);
+}
+
+#[test]
+#[ignore = "requires the real Blood library"]
+fn recovered_dxf_dimension_reaches_board_preview() {
+    use crate::editors::sexpr::{atom, list, quote};
+    for source in [ALIGNED, RADIUS, DIAMETER] {
+        let items = made(&dxf_of(source), true, 0.).items;
+        let layers = list("layers", [list("44", [quote("Edge.Cuts"), atom("user")])]);
+        let text = list("kicad_pcb", [layers].into_iter().chain(items)).to_file();
+        let preview = crate::engine::glimpse(&text, true).unwrap();
+        assert!(!preview.shapes.is_empty());
     }
 }

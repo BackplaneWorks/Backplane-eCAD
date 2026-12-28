@@ -345,14 +345,18 @@ priv fn air_tree(mut nodes: Vec<AirNode>, groups: u64) -> Vec<AirEdge> {
     tree
 }
 
+priv fn sort_air_nets(b: pcbnew.board.Board, mut nets: Vec<u64>) {
+    nets.sort_by { a, z => b.nets[a].declaration.cmp(b.nets[z].declaration).then(a.cmp(z)) }
+}
+
 priv fn ratsnest(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board) {
-    if run.all_air {
-        for net in 1..s.members.len() { net_edges(mut log, s, b, net) }
-    } else {
-        let nets = run.air.keys()
-        nets.sort()
-        air_range(mut log, s, b, nets)
-    }
+    let nets: Vec<u64> = if run.all_air {
+        let all: Vec<u64> = Vec.with_capacity(if s.members.len() > 1 { s.members.len() - 1 } else { 0 })
+        for net in 1..s.members.len() { all.push(net) }
+        move all
+    } else { run.air.keys() }
+    sort_air_nets(b, mut nets)
+    air_range(mut log, s, b, nets)
 }
 
 priv fn air_range(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, nets: [u64]) {

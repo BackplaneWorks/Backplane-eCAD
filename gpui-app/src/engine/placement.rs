@@ -132,10 +132,11 @@ impl Doc {
         }
         let net = nets.pop_first().unwrap();
         let mut path = Vec::new();
-        let mut add = |a: XY, b: XY, w: f64, bits: u64| -> R<()> {
+        // The same as it is written, and which of it are arcs.
+        let (mut drawn, mut mids) = (vec![], vec![]);
+        let copper_run = |a: XY, b: XY, w: f64, bits: u64| -> R<Value> {
             let coord = |p: XY| -> R<Value> { Ok(json!({"x":units(p[0])?,"y":units(p[1])?})) };
-            path.push(json!({"a":coord(a)?,"b":coord(b)?,"trace":{"net":1,"width":units(w)?,"layers":bits}}));
-            Ok(())
+            Ok(json!({"a":coord(a)?,"b":coord(b)?,"trace":{"net":1,"width":units(w)?,"layers":bits}}))
         };
         for (i, leg) in legs.iter().enumerate() {
             let l = copper
@@ -149,9 +150,17 @@ impl Doc {
             {
                 return Err("Disconnected route legs".into());
             }
+            let width = leg.width.unwrap_or(width);
             for p in leg.points.windows(2) {
                 if units(p[0][0])? != units(p[1][0])? || units(p[0][1])? != units(p[1][1])? {
-                    add(p[0], p[1], width, 1u64 << l.id)?;
+                    let mid = leg.mid(p[0], p[1]);
+                    // Asked about in short pieces, and written as one arc.
+                    let (line, extra) = mid.map_or((p.to_vec(), 0.), |m| crate::editors::track_corners::chords([p[0], m, p[1]]));
+                    for q in line.windows(2) {
+                        path.push(copper_run(q[0], q[1], width + extra, 1u64 << l.id)?);
+                    }
+                    drawn.push(copper_run(p[0], p[1], width, 1u64 << l.id)?);
+                    mids.push(mid);
                 }
             }
         }
@@ -162,11 +171,14 @@ impl Doc {
         for (i, &v) in vias.iter().enumerate() {
             match spans.get(i).and_then(Option::as_ref) {
                 Some(span) => partial.push((v, span)),
-                None => add(v, v, size, mask)?,
+                None => {
+                    path.push(copper_run(v, v, size, mask)?);
+                    drawn.push(copper_run(v, v, size, mask)?);
+                    mids.push(None);
+                }
             }
         }
         // They stand in the route as copper on their layers. What they are is written below.
-        let whole = path.len();
         for (at, span) in &partial {
             path.push(self.span_copper(*at, span)?);
         }
@@ -189,10 +201,10 @@ impl Doc {
         {
             return Err("Blood found an obstacle on this route".into());
         }
-        let ids: Vec<_> = path[..whole].iter().map(|_| uuid().text()).collect();
+        let ids: Vec<_> = drawn.iter().map(|_| uuid().text()).collect();
         let additions = preview(
             "route.additions",
-            &json!({"world":[],"path":path[..whole],"layers":layers,"ids":ids,"names":[{"net":1,"name":net}],"drill":units(drill)?}),
+            &json!({"world":[],"path":drawn,"layers":layers,"ids":ids,"names":[{"net":1,"name":net}],"drill":units(drill)?}),
         )?;
         let records = additions
             .as_array()
@@ -201,13 +213,19 @@ impl Doc {
         let mut nodes = records
             .iter()
             .zip(ids)
-            .map(|(r, id)| {
-                let s = sexpr::parse(r["sexpr"].as_str().ok_or("Missing route item")?)
+            .zip(mids)
+            .map(|((r, id), mid)| {
+                let mut s = sexpr::parse(r["sexpr"].as_str().ok_or("Missing route item")?)
                     .map_err(|e| e.to_string())?;
                 if !matches!(s.key(), "segment" | "via")
                     || s.get("uuid").is_none_or(|u| u.arg(0) != id)
                 {
                     return Err("Mismatched route addition".into());
+                }
+                if let Some(mid) = mid {
+                    let after = s.items().iter().position(|i| i.key() == "start").ok_or("Mismatched route addition")? + 1;
+                    s.items_mut()[0] = sexpr::atom("arc");
+                    s.items_mut().insert(after, super::routing::place("mid", mid));
                 }
                 Ok(s)
             })
@@ -294,6 +312,27 @@ impl Doc {
         } else {
             Default::default()
         };
+        let mut extra_put: Vec<Sexpr> = Vec::new();
+        let mut extra_gone: Vec<Raw> = Vec::new();
+        if self.kind == KB_DOC_SCHEMATIC && !spare.is_empty() {
+            let gone_init: Vec<Raw> = spare
+                .iter()
+                .map(|&(hi, lo)| {
+                    let mut raw: Raw = unsafe { std::mem::zeroed() };
+                    raw.uuid_hi = hi;
+                    raw.uuid_lo = lo;
+                    raw
+                })
+                .collect();
+            let init_len = gone_init.len();
+            let mut settle_batch = board_edits::Batch {
+                gone: gone_init,
+                ..Default::default()
+            };
+            self.settle_schematic_groups(&mut settle_batch)?;
+            extra_put = settle_batch.put;
+            extra_gone = settle_batch.gone.into_iter().skip(init_len).collect();
+        }
         let mut tx = 0;
         status("begin insertion", unsafe {
             api().kb_tx_begin(
@@ -308,6 +347,30 @@ impl Doc {
         if let Err(e) = self.stage_joints(tx, &dots, &spare) {
             status("rollback", unsafe { api().kb_tx_rollback(self.h, tx) })?;
             return Err(e);
+        }
+        for n in &extra_put {
+            let res = (|| -> R<()> {
+                let (hi, lo) = uuid_words(
+                    &board_edits::identity(n).ok_or("The item has no UUID")?.arg(0),
+                )
+                .ok_or("Invalid item UUID")?;
+                let text = sections::as_filed(n);
+                status("write", unsafe {
+                    api().kb_tx_put(self.h, tx, hi, lo, text.as_ptr(), text.len())
+                })
+            })();
+            if let Err(e) = res {
+                status("rollback", unsafe { api().kb_tx_rollback(self.h, tx) })?;
+                return Err(e);
+            }
+        }
+        for g in &extra_gone {
+            if let Err(e) = status("delete", unsafe {
+                api().kb_tx_delete(self.h, tx, g.uuid_hi, g.uuid_lo)
+            }) {
+                status("rollback", unsafe { api().kb_tx_rollback(self.h, tx) })?;
+                return Err(e);
+            }
         }
         for (node, &(hi, lo)) in definition
             .iter()
@@ -389,6 +452,7 @@ impl Doc {
             let path = path.as_path();
             let mut n = sexpr::parse(&fs::read_to_string(path).map_err(|e| e.to_string())?)
                 .map_err(|e| e.to_string())?;
+            let version = footprint_format::version_of(&n);
             // The Backplane KiCad fork wraps the footprint in a library list.
             if n.key() == "kicad_footprint_lib" {
                 n = n.get("footprint").ok_or("The file holds no footprint")?.clone();
@@ -398,6 +462,10 @@ impl Doc {
             }
             if n.key() != "footprint" || n.items().len() < 2 {
                 return Err("Expected KiCad footprint".into());
+            }
+            if self.h != 0 {
+                // KiCad takes a board that does not say its version for one of this.
+                footprint_format::fit(&mut n, version, Some(self.file_version()?).filter(|v| *v > 0).unwrap_or(20201115))?;
             }
             if !lib.ends_with(".kicad_mod") {
                 // By the name the library has in the table, which its folder need not have.
@@ -436,7 +504,7 @@ impl Doc {
         let delta = angle - prev;
         let was = node.at(&["transform", "translate"]).or_else(|| node.get("at"));
         let was = was.map_or([0.; 2], |p| [p.num(0).unwrap_or(0.), p.num(1).unwrap_or(0.)]);
-        board_edits::carry(&mut node, was, delta, at)?;
+        board_edits::carry_with(&mut node, was, delta, at, self.file_version().ok())?;
         node.items_mut().retain(|c| {
             !matches!(
                 c.key(),
@@ -497,7 +565,50 @@ impl Doc {
         }
         let there: BTreeSet<String> = node.items().iter().filter_map(|c| Some(c.get("uuid")?.arg(0))).collect();
         name_members(&mut node, &|m| there.contains(m).then(|| m.to_owned()));
+        // KiCad 10 does not open a board that has a `transform`.
+        if self.h != 0 && self.file_version()? < footprint_format::TRANSFORMED {
+            clipboard::placed_as(&mut node, false)?;
+        }
         Ok(node)
+    }
+
+    /// Until bp.18.0 footprints got a `transform` on every board, and KiCad 10 opens none of its own that has one.
+    /// They get their place as the board's format has it, in one step that can be undone and has to be saved.
+    /// Says which parts the person has to look at.
+    pub(super) fn mend_places(&mut self, actor: &str, path: &Path) -> R<Option<String>> {
+        if self.kind != KB_DOC_BOARD || !(1..footprint_format::TRANSFORMED).contains(&self.file_version()?) {
+            return Ok(None);
+        }
+        if !fs::read_to_string(path).is_ok_and(|t| t.contains("(transform")) {
+            return Ok(None);
+        }
+        let parts: Vec<Raw> = self.items.iter().filter(|t| t.kind == KB_ITEM_FOOTPRINT).copied().collect();
+        let (mut put, mut doubtful, mut left) = (vec![], vec![], vec![]);
+        for part in parts {
+            let mut node = self.expression(part)?;
+            if node.get("transform").is_none() {
+                continue;
+            }
+            let field = update_pcb::property(&node, "Reference").or_else(|| node.all("fp_text").find(|t| t.arg(0) == "reference"));
+            // KiCad skips a bare `locked` before the words of an old text.
+            let skip = |f: &Sexpr| f.key() == "fp_text" && matches!(f.items().get(2), Some(Sexpr::Atom(a)) if a == "locked");
+            let name = [field.map(|f| f.arg(if skip(f) { 2 } else { 1 })), Some(node.arg(0))].into_iter().flatten().find(|n| !n.is_empty()).unwrap_or_default();
+            // One that is scaled stays, as this format has no word for that, and so does one with two places.
+            if node.get("at").is_none() && node.all("transform").count() == 1 && clipboard::placed_as(&mut node, false).is_ok() {
+                // Moved since it was placed, its zones went along as if they were on the board already, and where
+                // it was placed is written nowhere.
+                if node.items().iter().any(|c| matches!(c.key(), "zone" | "point")) {
+                    doubtful.push(name);
+                }
+                put.push(node);
+            } else {
+                left.push(name);
+            }
+        }
+        if !put.is_empty() {
+            self.commit_batch(actor, "Footprints in this board's format", board_edits::Batch { put, ..Default::default() })?;
+        }
+        Ok(footprint_format::to_look_at(doubtful, left))
     }
 
     /// From the project's own libraries or KiCad's. A sheet may be in a folder inside the project's.
@@ -603,9 +714,17 @@ impl Doc {
             }
         }
         node.items_mut().push(instances);
-        if let Some(numbers) = numbers {
+        let always_power = def.get("power").is_some() || reference.starts_with('#');
+        if let Some(numbers) = numbers.filter(|n| !n.power_only || always_power) {
             let (project, here) = self.copy();
-            clipboard::number(&mut [&mut node], project, here, numbers);
+            if always_power && numbers.shared {
+                // `sch_reference_list.cpp:1499-1501`: AlwaysAnnotate() symbols never share numbers across sheet copies.
+                let mut unshared = numbers.clone();
+                unshared.shared = false;
+                clipboard::number(&mut [&mut node], project, here, &unshared);
+            } else {
+                clipboard::number(&mut [&mut node], project, here, numbers);
+            }
         }
         autoplace::arrange(&mut node, def, None);
         Ok((node, import))
@@ -631,16 +750,17 @@ pub(crate) fn library_footprints(folder: &Path) -> Vec<String> {
     footprint_files(folder).into_iter().map(|f| f.0).collect()
 }
 fn registrations(folder: &Path) -> Vec<(String, Option<PathBuf>)> {
-    use crate::editors::lib_tables::{FP, globals, resolve};
+    use crate::editors::lib_tables::{FP, env_with_settings, globals, load_kicad_common_vars, resolve};
     let mut entries = Vec::new();
     let dirs = library_folders("FOOTPRINT");
     let stock = dirs.iter().find(|p| p.is_dir()).map(PathBuf::as_path);
+    let vars = load_kicad_common_vars();
     for file in std::iter::once(folder.join(FP)).chain(globals(FP)) {
         let Some(root) = fs::read_to_string(file).ok().and_then(|s| sexpr::parse(&s).ok()) else { continue };
         for lib in root.all("lib") {
             let (Some(name), Some(uri)) = (lib.get("name"), lib.get("uri")) else { continue };
             let dir = if lib.flag("disabled") { None } else {
-                resolve(&uri.arg(0), Some(folder), stock, false, &|k| std::env::var(k).ok())
+                resolve(&uri.arg(0), Some(folder), stock, false, &|k| env_with_settings(&vars, k))
             };
             entries.push((name.arg(0), dir));
         }
@@ -800,6 +920,8 @@ fn insert_and_reopen() {
         let leg = Leg {
             layer: "F.Cu".into(),
             points: vec![a, mid, b],
+            arcs: vec![],
+            width: None,
         };
         match board.apply_actor(
             "route-agent",

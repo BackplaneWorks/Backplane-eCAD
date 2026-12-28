@@ -1,0 +1,175 @@
+namespace kicad_import
+
+// The sheets of an Altium project, read one after the other as KiCad's editor does (SCH_IO_ALTIUM::LoadSchematicProject).
+
+/// A sheet that no other has in it.
+struct AltRoot { page: u64, number: str, name: str }
+
+/// KiCad keeps the sheets under the names sch0, sch1 and so on, and takes them in the order of those texts: sch10 comes before sch2.
+fn alt_told_order(docs: Vec<str>) -> Vec<str> {
+    let row: Vec<(str, u64)> = []
+    for i in 0..docs.len() { row.push(("$i", i)) }
+    row.sort()
+    let out: Vec<str> = []
+    for r in row { out.push(docs[r.1].clone()) }
+    out
+}
+
+/// Reads every sheet of the project that no other brought along before it. The first of those at the top becomes page 0.
+fn AltState.read_all(mut a: AltState) -> Vec<AltRoot> needs { std.sys.Fs } fails { Broken } {
+    let docs = a.documents.clone()
+    a.source = docs[0].clone()
+    let read: Vec<(str, AltRoot)> = []
+    let names: Set<str> = Set.new()
+    // Where KiCad puts a symbol for each on a sheet of its own; its tree gives the order.
+    let board = AltPage { file: "" }
+    let (x, y): (i64, i64) = (1, 1)
+    for f in docs {
+        if a.came_along(read, f) { continue }
+        let d = std.sys.Fs.read(f) catch { _ => fail broken("Cannot read $f") }
+        let file = a.claim(alt_name_parts(alt_leaf(f)).0)
+        let page = a.pages.len()
+        a.pages.push(AltPage { word: "page-$page", born: "/page-$page", file: file.clone() })
+        a.now = page
+        a.page = "#"
+        a.stored = []
+        a.read_file(f, d)?
+        // A sheet read later that shows this one takes it as it is.
+        if !a.loaded.contains("$f\n") { a.loaded.insert("$f\n", page) }
+        let name = alt_sheet_name(f, names)
+        names.insert(name.clone())
+        let at = pt(x * 1000 * MIL, y * 1000 * MIL)
+        let size = pt(500 * MIL, 150 * MIL)
+        board.boxes.push(AltSheetBox {
+            at, size, color: "0 0 0 0", fill: "", word: "top-$page",
+            name: AltField { name: "Sheetname", text: name.clone(), at: pt(at.x, at.y - 7116), lie: AltLie { across: -1, down: 1 }, shown: true },
+            file: AltField { name: "Sheetfile", text: file, at: pt(at.x, at.y + size.y + 5846), lie: AltLie { across: -1, down: -1 }, shown: true },
+        })
+        let k = board.boxes.len() - 1
+        let (kind, room) = board.room_of_one(ALT_BOXES, k, a.looks, mut a.ruler, false)?
+        board.steps.push(AltStep { sort: ALT_BOXES, what: k, kind, room })
+        read.push((lower(f), AltRoot { page, number: "${read.len() + 1}", name }))
+        x += 2
+        if x > 10 { x = 1; y += 2 }
+    }
+    // Those that another sheet shows leave again, in the order of their names.
+    let order: Vec<(str, u64)> = []
+    for i in 0..read.len() { if a.shown_below.contains(read[i].0) { order.push((read[i].0.clone(), i)) } }
+    order.sort()
+    for o in order { board.steps.push(AltStep { sort: ALT_BOXES, what: o.1, gone: true }) }
+    let out: Vec<AltRoot> = []
+    for k in board.in_order(ALT_BOXES) { out.push(read[k].1.clone()) }
+    if out.is_empty() { fail broken("") }
+    a.now = 0
+    a.sort_pages(mut out)?
+    a.pages[0].file = "${a.stem}.kicad_sch"
+    out
+}
+
+/// The sheets at the top come first. What no way leads to goes: a sheet read by itself of which another shows only a copy.
+fn AltState.sort_pages(mut a: AltState, mut roots: Vec<AltRoot>) fails { Broken } {
+    let ways: Vec<u64> = []
+    for _ in a.pages { ways.push(0) }
+    for r in roots { a.walk(r.page, 0, mut ways)? }
+    let order: Vec<u64> = []
+    for r in roots { order.push(r.page) }
+    for i in 0..a.pages.len() { if ways[i] > 0 && !roots.any({ r => r.page == i }) { order.push(i) } }
+    let to: Map<u64, u64> = Map.new()
+    let all: Vec<AltPage> = []
+    for k in 0..order.len() { to.insert(order[k], k); all.push(a.pages[order[k]].clone()) }
+    for s in 0..all.len() { for i in 0..all[s].boxes.len() { let b = all[s].boxes[i].to; if b != NO_ENTRY { all[s].boxes[i].to = to.lookup(b) ?? NO_ENTRY } } }
+    for k in 0..roots.len() { roots[k].page = k }
+    a.pages = all
+}
+
+/// A place of a sheet: the box that shows it on the sheet above, the way there, its number, its turn below its top sheet, whether it is the first one it
+/// had, whether it is one of several of the same file, and what the parts there have after their references.
+struct AltSpot { sheet: u64, way: str, above: u64, box: u64, page: str, first: bool, turn: u64 = 0, channel: bool = false, suffix: str = "" }
+
+/// What comes first of two places in KiCad's list: whole numbers, then other texts. Those of two top sheets can be equal; KiCad then takes any.
+fn AltSpot.before(a: AltSpot, b: AltSpot) -> bool {
+    if a.page == b.page { return a.turn < b.turn }
+    match (alt_count(a.page), alt_count(b.page)) {
+        (.Some(x), .Some(y)) => x < y,
+        (.Some(_), .None) => true,
+        (.None, .Some(_)) => false,
+        _ => a.page < b.page,
+    }
+}
+
+/// A sheet has its references and numbers by the way that it had when it was read, and by those where it is one of
+/// several. Another sheet that shows it adds none, and where the first way leads nowhere any more KiCad knows no project for it.
+fn AltState.keep_first_ways(mut a: AltState) {
+    let places: Vec<Vec<u64>> = []
+    for _ in a.pages { places.push([]) }
+    let below: Vec<Vec<u64>> = []
+    for i in 0..a.spots.len() { places[a.spots[i].sheet].push(i); below.push([]); if a.spots[i].above != NO_ENTRY { below[a.spots[i].above].push(i) } }
+    let project = kicad_sexpr.quote(a.stem)
+    for s in 0..a.pages.len() {
+        let born = kicad_sexpr.quote(a.pages[s].born)
+        let alive = places[s].any({ k => a.spots[k].first })
+        if places[s].is_empty() { continue }
+        if alive && places[s].len() < 2 && !a.spots[places[s][0]].channel {
+            let k = places[s][0]
+            for q in below[k] { a.pages[s].boxes[a.spots[q].box].page = a.spots[q].page.clone() }
+            if !a.suffixed || a.spots[k].suffix.is_empty() { continue }
+        }
+        let best = places[s][0]
+        for k in places[s] { if a.spots[k].before(a.spots[best]) { best = k } }
+        let shown = a.spots[best].first || a.spots[best].channel
+        for i in 0..a.pages[s].parts.len() {
+            let p = a.pages[s].parts[i]
+            let name = p.fields[0].text.clone()
+            let text = "(instances "
+            if !alive { text.push("(project \"\" (path $born (reference ${kicad_sexpr.quote(name)})(unit ${p.unit})))") }
+            let rows = ""
+            for k in places[s] {
+                let q = a.spots[k]
+                if !q.first && !q.channel { continue }
+                let mark = if !a.suffixed || name.starts_with("#") || name.ends_with("?") { name.clone() } else { "$name${q.suffix}" }
+                rows.push("(path ${kicad_sexpr.quote(q.way)} (reference ${kicad_sexpr.quote(mark)})(unit ${p.unit})${a.project.fitted(p.mark, mark)})")
+            }
+            if !rows.is_empty() { text.push("(project $project $rows)") }
+            a.pages[s].parts[i].ways = "$text)"
+            a.pages[s].parts[i].fits = ""
+            if !shown { a.pages[s].parts[i].fields[0].text = alt_ref_prefix(name); a.pages[s].parts[i].unit = 1 }
+        }
+        for i in 0..a.pages[s].boxes.len() {
+            let b = a.pages[s].boxes[i]
+            if b.gone { continue }
+            let text = "(instances "
+            if !alive { text.push("(project \"\" (path $born (page ${kicad_sexpr.quote(b.page)})))") }
+            let rows = ""
+            for k in places[s] { for q in below[k] {
+                if a.spots[q].box != i || a.spots[q].page.is_empty() { continue }
+                rows.push("(path ${kicad_sexpr.quote(a.spots[k].way)} (page ${kicad_sexpr.quote(a.spots[q].page)}))")
+            } }
+            if !rows.is_empty() { text.push("(project $project $rows)") }
+            a.pages[s].boxes[i].ways = "$text)"
+        }
+    }
+}
+
+/// What KiCad shows of a reference that has no entry for the sheet at hand.
+fn alt_ref_prefix(name: str) -> str {
+    let k = name.len()
+    while k > 0 && (name.byte(k - 1) == '?' || (name.byte(k - 1) >= '0' && name.byte(k - 1) <= '9')) { k -= 1 }
+    if k == 0 { "U" } else { name[0..k].clone() }
+}
+
+/// Whether the file is there already, by itself or in another, however its letters are written.
+fn AltState.came_along(a: AltState, read: [(str, AltRoot)], file: str) -> bool {
+    let f = lower(file)
+    if read.any({ r => r.0 == f }) { return true }
+    for key in a.loaded.keys() { for g in key.split("\n") { if lower(g) == f { return true } } }
+    false
+}
+
+/// A hierarchical label made global, with its list of sheets hidden where it stands.
+fn alt_global(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("global_label"), kicad_sexpr.quoted(t.arg(0))]
+    for q in t.parts() { if q.is("shape") || q.is("at") || q.is("effects") || q.is("uuid") { out.push(q.clone()) } }
+    let refs = "(property \"Intersheetrefs\" \"$${INTERSHEET_REFS}\" (at ${t.value("at", 0)} ${t.value("at", 1)} 0)(hide yes)(show_name no)(do_not_autoplace no)(effects (font (size 1.27 1.27))))"
+    if (try alt_tree(refs)).ok() is .Some(p) { out.push(p) }
+    .List(move out)
+}

@@ -15,10 +15,15 @@ pub struct Source {
     /// commit itself (zone_io.drops_after_edit). Without it a deleted track
     /// hides the anonymous teardrops beside it until the next refill.
     pub drops_settled: bool = false
+    // What the root's own (version ...) says, 0 without one.
+    version: u64 = 0
 }
 
 /// A document with nothing in it, to stand where a real one is lent out.
 pub fn vacant() -> Source { Source { doc: new(), text: "", spans: [], close: 0 } }
+
+/// The version the file says it has, 0 without one. An edit does not change it.
+pub fn file_version(src: Source) -> u64 { src.version }
 
 pub fn count(doc: Document) -> u64 {
     let n: u64 = 0
@@ -120,6 +125,10 @@ pub fn open_parsed(move text: str, nodes: [kicad_sexpr.Node]) -> Source fails { 
         }
         parent = fp
     }
+    let version: u64 = 0
+    if kicad_sexpr.child(text, nodes, 0, "version") is .Some(at) && at + 2 < nodes[at].after {
+        version = std.num.parse_u64(text[nodes[at + 2].start..nodes[at + 2].end]) ?? 0
+    }
     let i = parent + 1
     while i < nodes[parent].after {
         let n = nodes[i]
@@ -163,7 +172,7 @@ pub fn open_parsed(move text: str, nodes: [kicad_sexpr.Node]) -> Source fails { 
     if doc.ambiguous.len() > 0 {
         spans.retain { span => !doc.ambiguous.contains(span.id) }
     }
-    Source { doc: move doc, text: move text, spans: move spans, close: nodes[parent].end - 1, defs, net_end }
+    Source { doc: move doc, text: move text, spans: move spans, close: nodes[parent].end - 1, defs, net_end, version }
 }
 
 priv fn owner(text: str, nodes: [kicad_sexpr.Node], i: u64, definitions: bool, board: bool, sheet: bool) -> Option<str> {
@@ -361,6 +370,8 @@ pub fn render_for_drop_update(src: Source, before: Source) -> str fails { kicad_
         let _ = seen.insert(eco.clone())
     }
     if src.doc.sheet && src.defs is .None && !added.is_empty() { added = "\n\t(lib_symbols$added\n\t)\n" }
+    let chains = section_id("net_chains")
+    let deferred_chains: Option<str> = .None
     for span in src.spans {
         if span.start >= at && !added.is_empty() {
             result.push(src.text[cursor..at])
@@ -375,6 +386,8 @@ pub fn render_for_drop_update(src: Source, before: Source) -> str fails { kicad_
             let original = src.text[span.start..span.end]
             if v.fields.len() == 1 && v.fields.lookup("sexpr") == .Some(original.clone()) {
                 result.push(original)
+            } else if !src.doc.sheet && span.id == chains {
+                deferred_chains = .Some(checked(v, span.id, span.start, false)?)
             } else { append_edit(mut result, checked(v, span.id, span.start, src.doc.sheet)?, crlf) }
         }
         cursor = span.end
@@ -392,11 +405,20 @@ pub fn render_for_drop_update(src: Source, before: Source) -> str fails { kicad_
                     append_edit(mut result, made_drops(before, checked(v, id, src.close, false)?, src.doc.versions.get(id) ?? 0)?, crlf)
                     continue
                 }
+                if id == chains && !src.doc.sheet {
+                    deferred_chains = .Some(checked(v, id, src.close, false)?)
+                    continue
+                }
                 result.push(if crlf { "\r\n\t" } else { "\n\t" })
                 append_edit(mut result, checked(v, id, src.close, src.doc.sheet)?, crlf)
                 result.push(if crlf { "\r\n" } else { "\n" })
             }
         }
+    }
+    if deferred_chains is .Some(c) {
+        result.push(if crlf { "\r\n\t" } else { "\n\t" })
+        append_edit(mut result, c, crlf)
+        result.push(if crlf { "\r\n" } else { "\n" })
     }
     result.push(src.text[src.close..src.text.len()])
     result
@@ -509,6 +531,48 @@ test "numbered net additions are validated and undone without rewriting existing
     let good = raw(id, "(eco_nets (net 2 \"NEW\")\n\t(net 3 \"ALT\"))")
     assert atomic(mut src.doc, 0, "a", "new nets", [good]).status == "OK"
     assert render(src)? == pcb.replace("(footprint", "(net 2 \"NEW\")\r\n\t(net 3 \"ALT\")\r\n\t(footprint")
+    assert undo(mut src.doc, "a")
+    assert render(src)? == pcb
+}
+
+test "embedded_files and embedded_fonts sections are replaced and undone cleanly" {
+    let pcb = "(kicad_pcb\n\t(embedded_fonts no)\n\t(embedded_files\n\t\t(file (name \"a.txt\") (type other) (data |AAA|) (checksum \"111\"))\n\t)\n)"
+    let src = open(pcb)?
+    let ef_id = section_id("embedded_files")
+    let ff_id = section_id("embedded_fonts")
+    let merged = raw(ef_id, "(embedded_files\n\t\t(file (name \"a.txt\") (type other) (data |AAA|) (checksum \"111\"))\n\t\t(file (name \"b.txt\") (type other) (data |BBB|) (checksum \"222\"))\n\t)")
+    let fonts = raw(ff_id, "(embedded_fonts yes)")
+    assert atomic(mut src.doc, 0, "a", "append embedded", [fonts, merged]).status == "OK"
+    let rendered = render(src)?
+    assert rendered.contains("(embedded_fonts yes)")
+    assert rendered.contains("(name \"a.txt\")")
+    assert rendered.contains("(name \"b.txt\")")
+    assert undo(mut src.doc, "a")
+    assert render(src)? == pcb
+}
+
+test "net_chains section is replaced and undone cleanly" {
+    let pcb = "(kicad_pcb\n\t(net_chains\n\t\t(net_chain (name \"CH1\") (members (net \"A\")))\n\t)\n)"
+    let src = open(pcb)?
+    let id = section_id("net_chains")
+    let merged = raw(id, "(net_chains\n\t\t(net_chain (name \"CH1\") (members (net \"A\") (net \"B\")))\n\t)")
+    assert atomic(mut src.doc, 0, "a", "append chains", [merged]).status == "OK"
+    let rendered = render(src)?
+    assert rendered.contains("(net \"A\")")
+    assert rendered.contains("(net \"B\")")
+    assert undo(mut src.doc, "a")
+    assert render(src)? == pcb
+}
+
+test "variants section is replaced and undone cleanly" {
+    let pcb = "(kicad_pcb\n\t(variants\n\t\t(variant (name \"ALT\") (description \"Open\"))\n\t)\n)"
+    let src = open(pcb)?
+    let id = section_id("variants")
+    let merged = raw(id, "(variants\n\t\t(variant (name \"ALT\") (description \"Open\"))\n\t\t(variant (name \"PROD\") (description \"Prod\"))\n\t)")
+    assert atomic(mut src.doc, 0, "a", "append variants", [merged]).status == "OK"
+    let rendered = render(src)?
+    assert rendered.contains("(name \"ALT\")")
+    assert rendered.contains("(name \"PROD\")")
     assert undo(mut src.doc, "a")
     assert render(src)? == pcb
 }

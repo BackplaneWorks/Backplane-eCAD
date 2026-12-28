@@ -3,9 +3,14 @@ namespace kicad_cli.board_zones
 
 /// The board `raw` with its pours and teardrops made anew, as KiCad does for `--refill-zones` and
 /// `--check-zones`. The project and rules beside `path` are used.
-pub fn refilled(path: str, given: str, variant: str = "") -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+pub fn refilled(path: str, given: str, variant: str = "", quiet: bool = false) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let raw = without_rest(given)
-    let b = pcbnew.board.parse_variant(raw, variant) catch { _ => return .Err("failed to parse board") }
+    // An old board is filled as KiCad reads it. Its own text only gets the fills.
+    let b = pcbnew.board.parse_variant(kicad_cli.upgrade.read_anew(raw), variant) catch { pcbnew.board.Bad { why } => {
+        // An export takes a variant the board does not have for none; DRC turns it down itself.
+        if !why.starts_with("The board has no variant") { return .Err("failed to parse board") }
+        pcbnew.board.parse(kicad_cli.upgrade.read_anew(raw)) catch { _ => return .Err("failed to parse board") }
+    } }
     let base = if path.ends_with(".kicad_pcb") { path[0..path.len() - 10].clone() } else { path.clone() }
     let project = std.sys.Fs.read_text("$base.kicad_pro") ?? ""
     let dru = std.sys.Fs.read_text("$base.kicad_dru") ?? ""
@@ -16,6 +21,7 @@ pub fn refilled(path: str, given: str, variant: str = "") -> Result<str, str> ne
     kicad_plot.pour_letters(mut b, raw, kicad_cli.plot.places_here())
     // A board that uses teardrops gets them anew with its pours, as KiCad makes them.
     if pcbnew.zone_board.refill_rebuilt(b, project, dru) is .Some(made) {
+        if made.unsettled && !quiet { say_unsettled() }
         let whole = pcbnew.zone_io.rebuilt(raw, b, made) catch { _ => return .Err("failed to write refilled zones and teardrops") }
         return .Ok(move whole)
     }
@@ -24,9 +30,14 @@ pub fn refilled(path: str, given: str, variant: str = "") -> Result<str, str> ne
     let rules = pcbnew.rules.prepare(mut b, project, dru)
     let empty_filter: Set<str> = Set.new()
     let refilled = pcbnew.zone_board.refill_board_rings(b, rules, empty_filter)
+    if refilled.unsettled && !quiet { say_unsettled() }
     let out = pcbnew.zone_io.with_fills(raw, refilled.fills) catch { _ => return .Err("failed to write refilled zones") }
     let out = pcbnew.zone_io.write_rings(out, refilled.rings) catch { _ => return .Err("failed to write kept zone rings") }
     .Ok(move out)
+}
+
+priv fn say_unsettled() needs { std.sys.Clock, std.sys.Stdio } {
+    std.sys.Stdio.eprintln("${kicad_cli.drill.creation_date()[11..19]}: Warning: Zone fills may be incorrect: iterative refill did not converge after 8 passes.\n\nThis can happen with complex overlapping zones.  Consider simplifying your zones.")
 }
 
 // The text of a board without what follows its last bracket, which KiCad does not read.

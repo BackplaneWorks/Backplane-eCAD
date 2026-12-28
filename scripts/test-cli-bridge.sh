@@ -2,6 +2,7 @@
 # Integration only. Native parity is measured separately by test-parity.sh.
 set -euo pipefail
 bin=${1:?usage: test-cli-bridge.sh BLOOD_CLI KICAD_CLI BOARD SCHEMATIC}
+unset BLOOD_KICAD_NO_BRIDGE
 export BLOOD_KICAD_BRIDGE=${2:?}
 board=${3:?}
 sch=${4:?}
@@ -22,9 +23,28 @@ python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))' "$tmp/copper Î
 test -s "$tmp/board.net"
 "$bin" pcb export drill --generate-map --map-format svg -o "$tmp/" "$board"
 test -n "$(find "$tmp" -name '*.svg' -size +0c)"
-status=0
-# Any command that still goes to KiCad will do here.
-BLOOD_KICAD_BRIDGE="$bin" "$bin" pcb export u3d -o "$tmp/board.u3d" "$board" 2>"$tmp/error" || status=$?
-test "$status" = 2
+# A disabled bridge must never start the configured program.
+cat > "$tmp/probe" <<'EOF'
+#!/bin/sh
+touch "$BRIDGE_MARKER"
+exit 37
+EOF
+chmod +x "$tmp/probe"
+export BRIDGE_MARKER="$tmp/called"
+rc=0
+BLOOD_KICAD_NO_BRIDGE=1 BLOOD_KICAD_BRIDGE="$tmp/probe" "$bin" api-server --socket "$tmp/api.sock" >"$tmp/said" 2>"$tmp/error" || rc=$?
+test "$rc" = 2
+test ! -e "$BRIDGE_MARKER"
+test ! -e "$tmp/api.sock"
+test ! -s "$tmp/said"
+grep -q 'api-server: unsupported' "$tmp/error"
+rc=0
+BLOOD_KICAD_NO_BRIDGE=0 BLOOD_KICAD_BRIDGE="$tmp/probe" "$bin" api-server --socket "$tmp/api.sock" || rc=$?
+test "$rc" = 37
+test -f "$BRIDGE_MARKER"
+rc=0
+# Any command that still goes to KiCad will do here and above.
+BLOOD_KICAD_BRIDGE="$bin" "$bin" api-server --socket "$tmp/api.sock" 2>"$tmp/error" || rc=$?
+test "$rc" = 2
 grep -q 'recursive KiCad bridge' "$tmp/error"
 echo 'CLI bridge checks passed'

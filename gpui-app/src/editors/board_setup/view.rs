@@ -114,7 +114,7 @@ impl Pen {
     fn typing(&self, field: &TextBox) -> Div {
         let (t, range) = (self.t, field.selected());
         let piece = |r: std::ops::Range<usize>| SharedString::from(field.text[r].to_owned());
-        let caret = || div().w(px(1.)).h(px(13.)).flex_shrink_0().bg(t.accent());
+        let caret = || div().w(px(1.)).h(px(13.)).flex_shrink_0().relative().bg(t.accent()).child(crate::ui::caret::mark());
         div()
             .flex()
             .items_center()
@@ -379,7 +379,7 @@ impl Pen {
                         })
                         .child(div().absolute().top_0().left(px(gutter - shift)).whitespace_nowrap().text_color(color).child(SharedString::from(seen(&own))))
                         .when_some(caret.filter(|c| c.0 == n), |d, (_, x)| {
-                            d.child(div().absolute().top(px(2.)).h(px(LINE - 4.)).left(px(gutter + x - shift)).w(px(1.5)).bg(t.accent()))
+                            d.child(div().absolute().top(px(2.)).h(px(LINE - 4.)).left(px(gutter + x - shift)).w(px(1.5)).bg(t.accent()).child(crate::ui::caret::mark()))
                         })
                         .child(
                             div()

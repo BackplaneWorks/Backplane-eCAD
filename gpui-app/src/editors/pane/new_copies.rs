@@ -1,5 +1,6 @@
 //! Sheets that show a file once more: their parts get numbers in the same step, as in KiCad.
 use super::*;
+use crate::editors::sexpr;
 use crate::engine::new_copies::{Counting, Used, note, number_copy};
 use std::collections::BTreeMap;
 
@@ -7,11 +8,10 @@ use std::collections::BTreeMap;
 type Copies = HashMap<String, PathBuf>;
 
 fn may_add_copies(edit: &Edit) -> bool {
-    let sheet_file = |key: &str| matches!(key, "Sheetfile" | "Sheet file");
     match edit {
         Edit::Sheet { .. } | Edit::Paste { .. } | Edit::Duplicate { .. } => true,
-        Edit::SetProperty { key, .. } => sheet_file(key),
-        Edit::SetProperties { changes } => changes.iter().any(|(_, key, _)| sheet_file(key)),
+        Edit::SetProperty { key, .. } => sexpr::is_sheet_file(key),
+        Edit::SetProperties { changes } => changes.iter().any(|(_, key, _)| sexpr::is_sheet_file(key)),
         _ => false,
     }
 }
@@ -25,6 +25,11 @@ impl KicadBloodPane {
     /// The person's edits. What was turned, flipped or swapped in the hand is put down so in one step.
     pub(super) fn apply(&mut self, edits: &[Edit]) -> Result<Vec<u64>, String> {
         let [first, then @ ..] = edits else { return Ok(vec![]) };
+        if let [Edit::Route { .. }] = edits {
+            // Its other end may be there already.
+            let joins = self.joins();
+            return crate::engine::steps::onto(joins, || self.apply_counted(edits));
+        }
         if then.is_empty() || !then.iter().all(|e| matches!(e, Edit::Rotate { .. } | Edit::Flip { .. } | Edit::SwapPlaces { .. })) {
             return self.apply_counted(edits);
         }
@@ -97,6 +102,8 @@ impl KicadBloodPane {
             return Ok(0);
         }
         let rules = self.numbering_rules();
+        // No agent changes a sheet between this reading and the writing below.
+        let _turn = crate::engine::person_turn();
         let mut sheets = self.sheets_now()?;
         let mut used = Used::new();
         for (file, sheet) in &sheets {
@@ -133,7 +140,7 @@ mod tests {
     fn sheet_file_edits_trigger_numbering_in_both_inspectors() {
         let value = "channel.kicad_sch".to_string();
         let other = (1, "Sheetname".to_string(), "Channel".to_string());
-        for key in ["Sheetfile", "Sheet file"] {
+        for key in ["Sheetfile", "Sheet file", "SheetFile"] {
             assert!(may_add_copies(&Edit::SetProperty { id: 2, key: key.into(), value: value.clone() }));
             assert!(may_add_copies(&Edit::SetProperties {
                 changes: vec![other.clone(), (2, key.into(), value.clone())],

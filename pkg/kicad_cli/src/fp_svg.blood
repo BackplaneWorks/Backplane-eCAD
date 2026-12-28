@@ -10,24 +10,6 @@ priv fn timestamp() -> str needs { std.sys.Clock } {
     std.time.format_rfc3339(t)[0..19].clone()
 }
 
-priv fn settings_folder() -> str needs { std.sys.Env } {
-    let base = kicad_cli.paths.portable(std.sys.Env.var("KICAD_CONFIG_HOME") ?? "")
-    if base.is_empty() {
-        base = kicad_cli.paths.portable(std.sys.Env.var("XDG_CONFIG_HOME") ?? "")
-        if base.is_empty() {
-            let appdata = kicad_cli.paths.portable(std.sys.Env.var("APPDATA") ?? "")
-            if !appdata.is_empty() {
-                base = appdata
-            } else {
-                let h = kicad_cli.paths.portable(std.sys.Env.var("HOME") ?? "")
-                if !h.is_empty() { base = "$h/.config" }
-            }
-        }
-        if !base.is_empty() { base = "$base/kicad" }
-    }
-    if base.is_empty() { "" } else { "$base/10.99" }
-}
-
 /// Default plotting stackup layer IDs matching KiCad `LSET::AllLayersMask().SeqStackupForPlotting()`
 /// filtered by `PCB_PLOTTER::skipDisabledCopper` on a 2-layer empty board (`F.Cu`, `B.Cu`).
 priv fn default_fp_layer_ids() -> Vec<u64> {
@@ -156,8 +138,7 @@ pub fn plot_one_footprint(
     if layers.is_empty() {
         for layer in default_fp_layer_ids() { runs.push([layer]) }
     } else {
-        let .Some(all) = b.pick(layers) else { return .Err("unknown layer") }
-        for layer in all {
+        for layer in b.pick_all(layers).0 {
             if !b.keeps(layer) { continue }
             runs.push([layer])
         }
@@ -183,9 +164,97 @@ pub fn plot_one_footprint(
     .Ok(std.bytes.to_str(raw.view_of()) ?? "")
 }
 
+const HELP_TEXT: str = "Usage: export svg [--help] [--output OUTPUT_DIR] [--layers LAYER_LIST] [--define-var KEY=VALUE]... [--theme VAR] [--footprint FOOTPRINT_NAME] [--sketch-pads-on-fab-layers] [--sketch-pad-numbers] [--hide-DNP-footprints-on-fab-layers] [--sketch-DNP-footprints-on-fab-layers] [--crossout-DNP-footprints-on-fab-layers] [--black-and-white] INPUT_FILE_OR_DIR\n\nExports the footprint or entire footprint library to SVG\n"
+
+/// Read a `.kicad_mod` file, clearing any quoted string containing invalid UTF-8 to `""`
+/// (matching KiCad's `wxString::FromUTF8` behavior on non-UTF-8 S-expression strings).
+pub fn decode_kicad_utf8(raw: [u8]) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    let n = raw.len()
+    while i < n {
+        if raw[i] == '"' {
+            let start = i
+            i += 1
+            let bad = false
+            while i < n {
+                let b = raw[i]
+                if b == '\\' && i + 1 < n {
+                    if raw[i + 1] >= 0x80u8 { bad = true }
+                    i += 2
+                    continue
+                }
+                if b == '"' {
+                    i += 1
+                    break
+                }
+                if b < 0x80u8 {
+                    i += 1
+                } else if b >= 0xC2u8 && b <= 0xDFu8 && i + 1 < n && (raw[i + 1] & 0xC0u8) == 0x80u8 {
+                    i += 2
+                } else if b >= 0xE0u8 && b <= 0xEFu8 && i + 2 < n && (raw[i + 1] & 0xC0u8) == 0x80u8 && (raw[i + 2] & 0xC0u8) == 0x80u8
+                    && !(b == 0xE0u8 && raw[i + 1] < 0xA0u8) && !(b == 0xEDu8 && raw[i + 1] >= 0xA0u8) {
+                    i += 3
+                } else if b >= 0xF0u8 && b <= 0xF4u8 && i + 3 < n && (raw[i + 1] & 0xC0u8) == 0x80u8 && (raw[i + 2] & 0xC0u8) == 0x80u8 && (raw[i + 3] & 0xC0u8) == 0x80u8
+                    && !(b == 0xF0u8 && raw[i + 1] < 0x90u8) && !(b == 0xF4u8 && raw[i + 1] >= 0x90u8) {
+                    i += 4
+                } else {
+                    bad = true
+                    i += 1
+                }
+            }
+            if bad {
+                out.push('"')
+                out.push('"')
+            } else {
+                let k = start
+                while k < i {
+                    out.push(raw[k])
+                    k += 1
+                }
+            }
+        } else {
+            let b = raw[i]
+            if b < 0x80u8 {
+                out.push(b)
+            }
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn read_mod_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    if (try std.sys.Fs.read_text(path)).ok() is .Some(t) { return .Some(move t) }
+    let raw = std.sys.Fs.read(path) catch { _ => return .None }
+    .Some(decode_kicad_utf8(raw.view_of()))
+}
+
+/// Returns true iff `src` is a syntactically valid `.kicad_mod` footprint (or `kicad_footprint_lib` wrapper).
+pub fn is_valid_footprint(src: str) -> bool {
+    let trimmed = src.trim()
+    if trimmed.is_empty() { return false }
+    let nodes = kicad_sexpr.parse(trimmed) catch { _ => return false }
+    if nodes.len() < 3 || !nodes[0].list || nodes[0].after != nodes.len() { return false }
+    let head = trimmed[nodes[1].start..nodes[1].end]
+    if head == "footprint" || head == "module" { return true }
+    if head == "kicad_footprint_lib" {
+        let j = nodes[1].after
+        while j < nodes.len() && j < nodes[0].after {
+            let n = nodes[j]
+            if n.list && j + 1 < nodes.len() {
+                let tag = trimmed[nodes[j + 1].start..nodes[j + 1].end]
+                if tag == "footprint" || tag == "module" { return true }
+            }
+            j = n.after
+        }
+    }
+    false
+}
+
 pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     let lib_path = ""
-    let out_dir = "."
+    let out_dir = ""
     let only_fp = ""
     let layers_arg = ""
     let theme = ""
@@ -200,25 +269,53 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, 
     let i: u64 = 3
     while i < args.len() {
         let a = args[i]
-        if (a == "-o" || a == "--output") && i + 1 < args.len() {
+        if a == "-h" || a == "--help" {
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str(HELP_TEXT))
+            return 0
+        } else if a == "-o" || a == "--output" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("Missing value for ${a}")
+                return 1
+            }
             out_dir = kicad_cli.paths.portable(args[i + 1])
             i += 2
         } else if a.starts_with("--output=") {
             out_dir = kicad_cli.paths.portable(a[9..a.len()].clone())
             i += 1
-        } else if (a == "-l" || a == "--layers") && i + 1 < args.len() {
+        } else if a.starts_with("-o=") {
+            out_dir = kicad_cli.paths.portable(a[3..a.len()].clone())
+            i += 1
+        } else if a == "-l" || a == "--layers" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("Missing value for ${a}")
+                return 1
+            }
             layers_arg = args[i + 1].clone()
             i += 2
         } else if a.starts_with("--layers=") {
             layers_arg = a[9..a.len()].clone()
             i += 1
-        } else if (a == "-t" || a == "--theme") && i + 1 < args.len() {
+        } else if a.starts_with("-l=") {
+            layers_arg = a[3..a.len()].clone()
+            i += 1
+        } else if a == "-t" || a == "--theme" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("Missing value for ${a}")
+                return 1
+            }
             theme = args[i + 1].clone()
             i += 2
         } else if a.starts_with("--theme=") {
             theme = a[8..a.len()].clone()
             i += 1
-        } else if (a == "--fp" || a == "--footprint") && i + 1 < args.len() {
+        } else if a.starts_with("-t=") {
+            theme = a[3..a.len()].clone()
+            i += 1
+        } else if a == "--fp" || a == "--footprint" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("Missing value for ${a}")
+                return 1
+            }
             only_fp = args[i + 1].clone()
             i += 2
         } else if a.starts_with("--fp=") {
@@ -236,37 +333,57 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, 
         } else if a == "--spn" || a == "--sketch-pad-numbers" {
             pad_numbers = true
             i += 1
-        } else if a == "--hdnp" || a == "--hide-dnp-fps-on-fab-layers" {
+        } else if a == "--hdnp" || a == "--hide-DNP-footprints-on-fab-layers" || a == "--hide-dnp-fps-on-fab-layers" {
             hide_dnp = true
             i += 1
-        } else if a == "--sdnp" || a == "--sketch-dnp-fps-on-fab-layers" {
+        } else if a == "--sdnp" || a == "--sketch-DNP-footprints-on-fab-layers" || a == "--sketch-dnp-fps-on-fab-layers" {
             sketch_dnp = true
             i += 1
-        } else if a == "--cdnp" || a == "--crossout-dnp-fps-on-fab-layers" {
+        } else if a == "--cdnp" || a == "--crossout-DNP-footprints-on-fab-layers" || a == "--crossout-dnp-fps-on-fab-layers" {
             cross_dnp = true
             i += 1
-        } else if (a == "-D" || a == "--define-var") && i + 1 < args.len() {
-            let kv = args[i + 1]
-            if (try kv.find("=")).ok() is .Some(eq) {
-                vars.insert(kv[0..eq].clone(), kv[eq + 1..kv.len()].clone())
+        } else if a == "-D" || a == "--define-var" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("Missing value for ${a}")
+                return 1
             }
+            let kv = args[i + 1]
+            let .Some(eq) = (try kv.find("=")).ok() else { return 1 }
+            if eq == 0 { return 1 }
+            vars.insert(kv[0..eq].clone(), kv[eq + 1..kv.len()].clone())
             i += 2
         } else if a.starts_with("--define-var=") {
             let kv = a[13..a.len()]
-            if (try kv.find("=")).ok() is .Some(eq) {
-                vars.insert(kv[0..eq].clone(), kv[eq + 1..kv.len()].clone())
-            }
+            let .Some(eq) = (try kv.find("=")).ok() else { return 1 }
+            if eq == 0 { return 1 }
+            vars.insert(kv[0..eq].clone(), kv[eq + 1..kv.len()].clone())
+            i += 1
+        } else if a.starts_with("-D=") {
+            let kv = a[3..a.len()]
+            let .Some(eq) = (try kv.find("=")).ok() else { return 1 }
+            if eq == 0 { return 1 }
+            vars.insert(kv[0..eq].clone(), kv[eq + 1..kv.len()].clone())
             i += 1
         } else if a.starts_with("-") {
-            std.sys.Stdio.eprintln("Unknown option '${a}'")
-            return 2
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str("Unknown argument: ${a}\n${HELP_TEXT}"))
+            return 1
         } else {
+            if !lib_path.is_empty() {
+                let _ = try std.sys.Stdio.write_out(std.bytes.of_str("Maximum number of positional arguments exceeded\n${HELP_TEXT}"))
+                return 1
+            }
             lib_path = kicad_cli.paths.portable(a)
             i += 1
         }
     }
 
     if lib_path.is_empty() {
+        let _ = try std.sys.Stdio.write_out(std.bytes.of_str("input: 1 argument(s) expected. 0 provided.\n${HELP_TEXT}"))
+        return 1
+    }
+
+    let is_dir = (try std.sys.Fs.stat(lib_path)).ok() is .Some(st) && st.kind == std.sys.FileKind.Dir
+    if !is_dir {
         std.sys.Stdio.eprintln("Footprint library does not exist or is not accessible")
         return 3
     }
@@ -275,21 +392,42 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, 
         std.sys.Stdio.eprintln("Footprint library does not exist or is not accessible")
         return 3
     } }
-    let mods: Vec<str> = []
+    let all_mods: Vec<str> = []
     for e in entries {
         if e.name.ends_with(".kicad_mod") {
-            let name = e.name[0..e.name.len() - 10].clone()
-            if only_fp.is_empty() || name == only_fp {
-                mods.push(move name)
-            }
+            all_mods.push(e.name[0..e.name.len() - 10].clone())
         }
     }
-    mods.sort_by { a, c => a.cmp(c) }
+    all_mods.sort_by { a, c => a.cmp(c) }
+
+    // KiCad loads and validates the whole footprint library before exporting any footprint.
+    let loaded: Map<str, str> = Map.new()
+    for name in all_mods {
+        let mod_file = kicad_cli.paths.join(lib_path, "${name}.kicad_mod")
+        let .Some(fp_text) = read_mod_text(mod_file) else {
+            std.sys.Stdio.eprintln("Unable to load library")
+            return 2
+        }
+        if !is_valid_footprint(fp_text) {
+            std.sys.Stdio.eprintln("Unable to load library")
+            return 2
+        }
+        if only_fp.is_empty() || name == only_fp {
+            loaded.insert(name.clone(), move fp_text)
+        }
+    }
+
+    let mods: Vec<str> = []
+    for name in all_mods {
+        if only_fp.is_empty() || name == only_fp {
+            mods.push(name.clone())
+        }
+    }
 
     if !out_dir.is_empty() && out_dir != "." {
         std.sys.Fs.make_dir_all(out_dir) catch { _ => {
             std.sys.Stdio.eprintln("Failed to create output directory")
-            return 2
+            return 4
         } }
     }
 
@@ -299,12 +437,14 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, 
     }
 
     let layers = layers_arg.clone()
+    let places = kicad_cli.plot.theme_places()
     let opts = kicad_plot.BoardOptions {
         frame: false,
         mirror: false,
         mono: black_and_white,
         theme,
-        config: settings_folder(),
+        config: places.mine.clone(),
+        installed: places.installed.clone(),
         sketch_pads,
         pad_numbers: sketch_pads && pad_numbers,
         hide_dnp,
@@ -312,27 +452,40 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, 
         cross_dnp,
         defined: move vars,
     }
+    kicad_cli.plot.configure_fonts(mut opts)
     let font = kicad_plot.Font.new()
     let date = timestamp()
+    let lost_theme = if black_and_white { "" } else { kicad_plot.board_theme(opts.theme, places).1 }
+
+    // KiCad says which layers it doesn't know, once, and plots the others.
+    if !layers.is_empty() && !mods.is_empty() {
+        if (try kicad_plot.board_from(wrap_footprint_as_board(loaded.lookup(mods[0]) ?? ""), "x.kicad_pcb", opts.clone())).ok() is .Some(b) {
+            for wrong in b.pick_all(layers).1 { std.sys.Stdio.write_out("Invalid layer name '$wrong'\n") ?? () }
+        }
+    }
 
     for name in mods {
-        let mod_file = kicad_cli.paths.join(lib_path, "${name}.kicad_mod")
-        let fp_text = std.sys.Fs.read_text(mod_file) catch { _ => {
-            std.sys.Stdio.eprintln("Unable to load footprint '${name}'")
-            return 1
-        } }
+        let fp_text = loaded.lookup(name) ?? ""
         let out_file = kicad_cli.paths.join(out_dir, "${name}.svg")
         std.sys.Stdio.write_out("Plotting footprint '${name}' to '${out_file}'\n") ?? ()
+        if !lost_theme.is_empty() { std.sys.Stdio.write_out("Color theme '$lost_theme' not found, will use theme from PCB Editor.\n") ?? () }
+        // It is told once.
+        lost_theme = ""
         let svg = match plot_one_footprint(fp_text, name, layers, opts.clone(), date, mut font) {
             .Ok(s) => move s,
             .Err(why) => {
+                if why == "no layers to plot" || why == "unknown layer" {
+                    std.sys.Stdio.eprintln("No layers selected for plotting.")
+                    std.sys.Stdio.eprintln("Error creating svg file")
+                    return 0
+                }
                 std.sys.Stdio.eprintln("Error creating svg file: ${why}")
-                return 1
+                return 0
             },
         }
         if !kicad_cli.paths.write_export(out_file, svg) {
             std.sys.Stdio.eprintln("Error creating svg file")
-            return 1
+            return 0
         }
         std.sys.Stdio.write_out("Plotted to '${out_file}'.\nDone.\n") ?? ()
     }
@@ -352,5 +505,30 @@ test "fp export svg wraps footprint and plots valid SVG" {
         assert svg.contains("<svg")
         assert svg.contains("viewBox=")
         assert svg.contains("</svg>")
+    }
+}
+
+test "fp export svg validates footprint syntax and CLI flags" {
+    assert is_valid_footprint("(footprint \"R\" (layer \"F.Cu\"))")
+    assert is_valid_footprint("(module \"R\" (layer \"F.Cu\"))")
+    assert is_valid_footprint("(kicad_footprint_lib (version 20260101) (footprint \"R\" (layer \"F.Cu\")))")
+    assert !is_valid_footprint("")
+    assert !is_valid_footprint("not a footprint")
+    assert !is_valid_footprint("(kicad_sch (version 20240108))")
+    assert !is_valid_footprint("(footprint \"unclosed\"")
+    let bad_utf8: Vec<u8> = [0x28u8, 0x22u8, 0x63u8, 0x61u8, 0x66u8, 0xE9u8, 0x22u8, 0x20u8, 0x22u8, 0x6Fu8, 0x6Bu8, 0x22u8, 0x29u8]
+    assert decode_kicad_utf8(bad_utf8.view_of()) == "(\"\" \"ok\")"
+    let good_utf8: Vec<u8> = [0x28u8, 0x22u8, 0x63u8, 0x61u8, 0x66u8, 0xC3u8, 0xA9u8, 0x22u8, 0x29u8]
+    assert decode_kicad_utf8(good_utf8.view_of()) == "(\"café\")"
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture(), std.sys.Clock.Fixed, std.sys.Env.Empty, std.tasks.Tasks.Deterministic } {
+        assert run(["fp", "export", "svg", "--help"]) == 0
+        assert run(["fp", "export", "svg"]) == 1
+        assert run(["fp", "export", "svg", "--bogus"]) == 1
+        assert run(["fp", "export", "svg", "-D", "NOEQ", "lib.pretty"]) == 1
+        assert run(["fp", "export", "svg", "missing.pretty"]) == 3
+        std.sys.Fs.make_dir_all("/own.pretty") ?? ()
+        std.sys.Fs.write("/own.pretty/R.kicad_mod", std.bytes.of_str("(footprint \"R\" (layer \"F.Cu\"))")) ?? ()
+        std.sys.Fs.write("/file", std.bytes.of_str("x")) ?? ()
+        assert run(["fp", "export", "svg", "-o", "/file/x", "/own.pretty"]) == 4
     }
 }

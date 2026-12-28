@@ -25,33 +25,39 @@ pub fn PolySet.cut_by(s: PolySet, holes: PolySet) -> PolySet {
 
 /// The board, and the cutouts that parts bring: edges in a part that close beside its copper, or more than once.
 pub fn board_and_cutouts(b: pcbnew.board.Board) -> (PolySet, PolySet) {
+    let (whole, holes, _) = outline_parts(b)
+    (whole, holes)
+}
+
+/// The same, and whether the edges close. They do as well if all of them are cutouts, though that leaves no board.
+/// With `laid = true`, edges in parts on the back are turned over after classifying cutouts in the unflipped frame.
+pub fn outline_parts(b: pcbnew.board.Board, laid: bool = false) -> (PolySet, PolySet, bool) {
     let holes = PolySet.new()
     let spent: Set<u64> = Set.new()
+    let turned = if laid { backs_turned(b) } else { b.clone() }
     for part in 0..b.fps.len() {
         let fp = b.fps[part]
         let own: Vec<u64> = []
         for i in fp.first..fp.first + fp.count { if b.items[i].kind == .Shape && pcbnew.board.has(b.items[i].layers, pcbnew.board.EDGE) { own.push(i) } }
         if own.is_empty() { continue }
-        let .Some(rings) = pcbnew.outline.sound(b, own) else { continue }
-        let area = nested(rings)
-        let beside = false
-        if area.polys.len() < 2 { for i in fp.first..fp.first + fp.count {
-            let it = b.items[i]
-            if beside || it.kind != .Pad || (it.layers & 0x5555555555555555) == 0 { continue }
-            let pad = PolySet.new()
-            pad.add([P { x: it.bb.x0, y: it.bb.y0 }, P { x: it.bb.x1, y: it.bb.y0 }, P { x: it.bb.x1, y: it.bb.y1 }, P { x: it.bb.x0, y: it.bb.y1 }])
-            if area.with(.Intersect, pad).polys.is_empty() { beside = true }
-        } }
-        if area.polys.len() < 2 && !beside { continue }
+        let .Some(area) = cutouts(b, part, own) else { continue }
         for i in own { let _ = spent.insert(i) }
-        holes.append(area)
+        if laid && fp.back {
+            if pcbnew.outline.sound(turned, own) is .Some(rings) { holes.append(nested(rings)) }
+        } else {
+            holes.append(area)
+        }
     }
     let ids: Vec<u64> = []
     for i in 0..b.items.len() {
         if b.items[i].kind == .Shape && pcbnew.board.has(b.items[i].layers, pcbnew.board.EDGE) && !spent.contains(i) { ids.push(i) }
     }
-    if pcbnew.outline.sound(b, ids) is .Some(rings) { return (nested(rings), holes) }
-    (PolySet.new(), holes)
+    if ids.is_empty() {
+        let closed = !holes.polys.is_empty()
+        return (PolySet.new(), holes, closed)
+    }
+    if pcbnew.outline.sound(turned, ids) is .Some(rings) { return (nested(rings), holes, true) }
+    (PolySet.new(), holes, false)
 }
 
 /// The board with the edges and pads of the parts on its back turned over about each part's own place. KiCad does that
@@ -145,7 +151,7 @@ pub fn pad_frames(text: str, path: str) -> Vec<Vec<(i64, i64)>> needs { std.sys.
     for k in 0..b.parts.len() {
         let row: Vec<(i64, i64)> = []
         for t in b.parts[k].pads {
-            let r = b.pad_box(t.node, k, 0.0) catch { _ => Box { x: 0, y: 0, w: 0, h: 0 } }
+            let r = b.pad_box(t.node, k, 0.0, b.parts[k].back) catch { _ => Box { x: 0, y: 0, w: 0, h: 0 } }
             row.push((r.w, r.h))
         }
         out.push(row)
@@ -187,4 +193,17 @@ test "a cutout in a part on the back is turned over, one on the front stays" {
         assert area.polys.len() == 1 && area.polys[0].len() == 2
         for p in area.polys[0][1] { assert (p.y > 10000000) == (side == "F.Cu") }
     }
+}
+
+test "a back-side footprint outline classifies pads in the same frame before turning over" {
+    let base = r#"(kicad_pcb (version 20261031) (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+      (footprint "A" (layer "B.Cu") (at 20 15)
+        (fp_poly (pts (xy -4 -6) (xy 4 -6) (xy 4 -2) (xy -4 -2)) (stroke (width 0.1) (type solid)) (fill no) (layer "Edge.Cuts"))
+        (pad "1" smd circle (at 0 PADY) (size 1 1) (layers "B.Cu"))))"#
+    let (w_in, h_in, ok_in) = outline_parts(pcbnew.board.parse(base.replace("PADY", "-4"))?, true)
+    assert ok_in && w_in.polys.len() == 1 && h_in.polys.is_empty()
+    for p in w_in.polys[0][0] { assert p.y >= 17000000 && p.y <= 21000000 }
+    let (w_out, h_out, ok_out) = outline_parts(pcbnew.board.parse(base.replace("PADY", "4"))?, true)
+    assert ok_out && w_out.polys.is_empty() && h_out.polys.len() == 1
+    for p in h_out.polys[0][0] { assert p.y >= 17000000 && p.y <= 21000000 }
 }

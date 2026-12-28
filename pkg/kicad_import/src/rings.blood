@@ -130,14 +130,14 @@ fn Ring.points(r: Ring) -> Vec<kicad_plot.P> {
 }
 
 /// An outline from its points, with the arcs of `rounds` that are whole in it.
-fn rebent(points: [kicad_plot.P], rounds: [Node]) -> Ring {
+fn rebent(points: [kicad_plot.P], rounds: [Node], error: f64 = 5000.0) -> Ring {
     let n = points.len()
     let taken: Vec<Option<(Node, u64)>> = []
     for _ in 0..n { taken.push(.None) }
     let first: u64 = 0
     for a in rounds {
         let way: Vec<kicad_plot.P> = [a.p]
-        kicad_plot.arc_points(mut way, a.p, a.m, a.e, 5000.0)
+        kicad_plot.arc_points(mut way, a.p, a.m, a.e, error)
         if way.len() > n { continue }
         for i in 0..n {
             for back in [false, true] {
@@ -150,7 +150,7 @@ fn rebent(points: [kicad_plot.P], rounds: [Node]) -> Ring {
             }
         }
     }
-    let r = Ring { nodes: [], error: 5000.0 }
+    let r = Ring { nodes: [], error }
     let i: u64 = 0
     while i < n {
         let at = (first + i) % n

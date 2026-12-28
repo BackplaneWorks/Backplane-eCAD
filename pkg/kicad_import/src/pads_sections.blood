@@ -372,12 +372,39 @@ fn Pads.read_test_points(mut p: Pads) {
     }
 }
 
+fn Pads.read_netclasses(mut p: Pads) {
+    let cur = PadsNetClass { name: "" }
+    let in_class = false
+    while p.lines.row() is .Some(l) {
+        let s = scan(l)
+        let first = s.word()
+        if first.is_empty() { continue }
+        if first == "CLASS" || first == "NETCLASS" {
+            if in_class && !cur.name.is_empty() { p.net_classes.push(cur.clone()) }
+            cur = PadsNetClass { name: s.word() }
+            in_class = true
+        } else if in_class && first == "CLEARANCE" { cur.clearance = s.real(cur.clearance) }
+        else if in_class && first == "TRACKWIDTH" { cur.track_width = s.real(cur.track_width) }
+        else if in_class && first == "VIASIZE" { cur.via_size = s.real(cur.via_size) }
+        else if in_class && first == "VIADRILL" { cur.via_drill = s.real(cur.via_drill) }
+        else if in_class && first == "DIFFPAIRGAP" { cur.diff_pair_gap = s.real(cur.diff_pair_gap) }
+        else if in_class && first == "DIFFPAIRWIDTH" { cur.diff_pair_width = s.real(cur.diff_pair_width) }
+        else if in_class && first == "NET" { let wn = s.word(); if !wn.is_empty() { cur.nets.push(wn) } }
+        else if first.byte(0) != '#' && (!in_class || cur.name.is_empty()) {
+            if in_class && !cur.name.is_empty() { p.net_classes.push(cur.clone()) }
+            cur = PadsNetClass { name: first }
+            in_class = true
+        }
+    }
+    if in_class && !cur.name.is_empty() { p.net_classes.push(cur) }
+}
+
 fn Pads.read_pairs(mut p: Pads) {
     while p.lines.row() is .Some(l) {
         let s = scan(l)
         let first = s.word()
         if first == "DIFFPAIR" || first == "PAIR" {
-            let d = PadsPair { name: s.word(), plus: s.word(), minus: s.word(), gap: s.real() }
+            let d = PadsPair { name: s.word(), plus: s.word(), minus: s.word(), gap: s.real(), width: s.real() }
             if !d.name.is_empty() { p.pairs.push(d) }
             continue
         }
@@ -387,6 +414,7 @@ fn Pads.read_pairs(mut p: Pads) {
             "POS" => { p.pairs[n].plus = s.word() }
             "NEG" => { p.pairs[n].minus = s.word() }
             "GAP" => { p.pairs[n].gap = s.real(p.pairs[n].gap) }
+            "WIDTH" => { p.pairs[n].width = s.real(p.pairs[n].width) }
             _ => {},
         }
     }
@@ -430,10 +458,14 @@ fn Pads.read_tiers(mut p: Pads) {
     }
 }
 
-/// The rest of the file: differential pairs, what single parts say, and layers. Rules leave no mark on the board.
+/// The rest of the file: differential pairs, net classes, design rules, what single parts say, and layers.
 fn Pads.read_rest(mut p: Pads) {
     let (depth, held_class, class_at, data_at): (i64, bool, i64, i64) = (0, false, -1, -1)
     let (in_data, in_rules, in_for, in_spacing, rules_at, spacing_at): (bool, bool, bool, bool, i64, i64) = (false, false, false, false, -1, -1)
+    let (is_default_rs, found_default_rules): (bool, bool) = (false, false)
+    let (rs_def_clr, rs_edge_clr): (f64, f64) = (1e30, 1e30)
+    let cur_nc = PadsNetClass { name: "" }
+    let rule_nc = ""
     let (pair, paired) = (PadsPair { name: "" }, false)
     while p.lines.next() is .Some(l) {
         if l.byte(0) == '*' && depth == 0 { p.lines.back(); break }
@@ -442,24 +474,78 @@ fn Pads.read_rest(mut p: Pads) {
             if l.byte(i) != '}' { continue }
             depth -= 1
             if depth == 0 && paired { if !pair.name.is_empty() { p.pairs.push(pair.clone()) }; paired = false }
-            if held_class && depth <= class_at { held_class = false }
+            if held_class && depth <= class_at {
+                if !cur_nc.name.is_empty() { p.net_classes.push(cur_nc.clone()) }
+                cur_nc = PadsNetClass { name: "" }
+                held_class = false
+            }
             if in_data && depth <= data_at { in_data = false }
-            if in_spacing && depth < spacing_at { in_spacing = false }
+            if in_spacing && depth < spacing_at {
+                in_spacing = false
+                if is_default_rs {
+                    if rs_def_clr < 1e29 {
+                        p.rules.default_clearance = .Some(rs_def_clr)
+                        p.rules.min_clearance = .Some(rs_def_clr)
+                    }
+                    if rs_edge_clr < 1e29 { p.rules.copper_edge_clearance = .Some(rs_edge_clr) }
+                    found_default_rules = true
+                }
+            }
             if in_for && depth < rules_at + 1 { in_for = false }
-            if in_rules && depth < rules_at { in_rules = false }
+            if in_rules && depth < rules_at { in_rules = false; is_default_rs = false; rule_nc = "" }
         }
         let s = scan(l)
         let first = s.word()
         if first == "LAYER" { let ahead = s.clone(); if ahead.word() == "DATA" { p.read_tiers(); continue } }
         if first == "NET_CLASS" {
             let second = s.word()
-            if second == "DATA" { in_data = true; data_at = depth } else if in_data && !second.is_empty() { held_class = true; class_at = depth }
+            if second == "DATA" { in_data = true; data_at = depth }
+            else if in_data && !second.is_empty() {
+                if held_class && !cur_nc.name.is_empty() { p.net_classes.push(cur_nc.clone()) }
+                cur_nc = PadsNetClass { name: second }
+                held_class = true; class_at = depth
+            } else if in_for && !second.is_empty() {
+                rule_nc = second
+            }
         }
-        else if held_class && first == "NET" {}
-        else if first == "RULE_SET" { in_rules = true; rules_at = depth }
+        else if held_class && first == "NET" {
+            let wn = s.word()
+            if !wn.is_empty() { cur_nc.nets.push(wn) }
+        }
+        else if first == "RULE_SET" {
+            let num = s.word()
+            in_rules = true; rules_at = depth; rule_nc = ""
+            is_default_rs = num == "(1)" && !found_default_rules
+        }
         else if in_rules && !in_spacing && first == "FOR" { in_for = true }
-        else if in_rules && first == "CLEARANCE_RULE" { in_spacing = true; spacing_at = depth }
-        else if in_spacing {}
+        else if in_rules && first == "CLEARANCE_RULE" {
+            in_spacing = true; spacing_at = depth
+            if is_default_rs { rs_def_clr = 1e30; rs_edge_clr = 1e30 }
+        }
+        else if in_spacing {
+            let val = s.real(0.0)
+            if !s.bad && val > 0.0 {
+                if is_default_rs {
+                    if first == "MIN_TRACK_WIDTH" { p.rules.min_track_width = .Some(val) }
+                    else if first == "REC_TRACK_WIDTH" { p.rules.default_track_width = .Some(val) }
+                    else if first == "DRILL_TO_DRILL" { p.rules.hole_to_hole = .Some(val) }
+                    else if first == "OUTLINE_TO_TRACK" || first == "OUTLINE_TO_VIA" || first == "OUTLINE_TO_PAD" || first == "OUTLINE_TO_COPPER" || first == "OUTLINE_TO_SMD" {
+                        if val < rs_edge_clr { rs_edge_clr = val }
+                    } else if first.starts_with("SAME_NET_") || first == "BODY_TO_BODY" || first == "MAX_TRACK_WIDTH" || first.starts_with("TEXT_TO_") || first.starts_with("COPPER_TO_") {
+                    } else if first == "TRACK_TO_TRACK" || first.starts_with("VIA_TO_") || first.starts_with("PAD_TO_") || first.starts_with("SMD_TO_") || first.starts_with("DRILL_TO_") {
+                        if val < rs_def_clr { rs_def_clr = val }
+                    }
+                } else if !rule_nc.is_empty() {
+                    for i in 0..p.net_classes.len() {
+                        if p.net_classes[i].name == rule_nc {
+                            if first == "REC_TRACK_WIDTH" { p.net_classes[i].track_width = val }
+                            else if first == "TRACK_TO_TRACK" { p.net_classes[i].clearance = val }
+                            break
+                        }
+                    }
+                }
+            }
+        }
         else if first == "DIF_PAIR" {
             if paired && !pair.name.is_empty() { p.pairs.push(pair.clone()) }
             pair = PadsPair { name: s.word() }
@@ -468,6 +554,7 @@ fn Pads.read_rest(mut p: Pads) {
             let net = if first == "NET" { s.word() } else if first == "ASSOCIATED" && s.word() == "NET" { s.word() } else { "" }
             if first == "NET" || !net.is_empty() { if pair.plus.is_empty() { pair.plus = net } else if pair.minus.is_empty() { pair.minus = net } }
             if first == "GAP" { pair.gap = s.real(pair.gap) }
+            if first == "WIDTH" { pair.width = s.real(pair.width) }
         }
         if first == "PART" && !paired && !held_class {
             let name = s.word()
@@ -482,6 +569,8 @@ fn Pads.read_rest(mut p: Pads) {
             p.words.insert(name, words)
         }
     }
+    if paired && !pair.name.is_empty() { p.pairs.push(pair) }
+    if held_class && !cur_nc.name.is_empty() { p.net_classes.push(cur_nc) }
 }
 
 test "a track through a plane, round a corner and to a pad" {

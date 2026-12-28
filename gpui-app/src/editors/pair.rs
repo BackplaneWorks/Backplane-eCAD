@@ -32,12 +32,14 @@ pub struct PairStart {
     pub via_drill: Option<f64>,
     /// Size and hole of the class's micro vias.
     pub micro: Option<(f64, f64)>,
+    /// The width of the pair that it goes on from.
+    pub running: Option<f64>,
 }
 
 /// The traces of a pair on their layers, and the vias, that come before a leg.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Before {
-    pub traces: Vec<(String, Two<Vec<XY>>)>,
+    pub traces: Vec<(String, Two<Vec<XY>>, PairSizes)>,
     pub vias: Vec<(Two, super::tools::Span)>,
 }
 
@@ -45,6 +47,8 @@ pub struct Before {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PairLeg {
     pub layer: String,
+    /// What it was drawn with, once the pair went on to another layer.
+    pub sizes: Option<PairSizes>,
     /// The pads or vias it leaves, or where the traces came together on the way from them.
     pub from: Two,
     /// What was drawn before it, which is not on the board yet.
@@ -58,7 +62,7 @@ pub struct PairLeg {
 }
 impl PairLeg {
     pub fn new(layer: String, from: Two) -> Self {
-        Self { layer, from, before: Before::default(), alone: None, corners: vec![], clicks: vec![] }
+        Self { layer, sizes: None, from, before: Before::default(), alone: None, corners: vec![], clicks: vec![] }
     }
     /// Both traces of the whole leg along `corners`, to `to` once they arrive.
     pub fn traces(&self, corners: &[XY], to: Option<Two>, pitch: f64) -> Option<Two<Vec<XY>>> {

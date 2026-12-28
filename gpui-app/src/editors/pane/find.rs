@@ -11,7 +11,7 @@ use crate::editors::{
 pub(super) const GAP: &str = "   ";
 
 #[derive(Clone, Debug, PartialEq)]
-enum Place {
+pub(super) enum Place {
     /// UUIDs, and the sheet with the copy of it they are on.
     Items(Option<(PathBuf, String)>, Vec<String>),
     Net(String),
@@ -176,6 +176,13 @@ impl KicadBloodPane {
     }
     /// The one after the last, and after them all the first again.
     pub(super) fn find_next(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        self.find_step(true, cx)
+    }
+    /// The one before the last, wrapping around to the end.
+    pub(super) fn find_prev(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        self.find_step(false, cx)
+    }
+    fn find_step(&mut self, forward: bool, cx: &mut Context<Self>) -> Result<(), String> {
         if self.found.query.is_empty() {
             return self.open_find();
         }
@@ -185,7 +192,10 @@ impl KicadBloodPane {
         if found.is_empty() {
             return Err(format!("Not found: {}", self.found.query));
         }
-        let at = found.iter().position(|r| **r == self.found.row).map_or(0, |i| (i + 1) % found.len());
+        let at = found.iter().position(|r| **r == self.found.row).map_or(
+            if forward { 0 } else { found.len() - 1 },
+            |i| if forward { (i + 1) % found.len() } else { (i + found.len() - 1) % found.len() },
+        );
         let (row, note) = (found[at].clone(), format!("{} of {}: {}", at + 1, found.len(), found[at]));
         let hit = hits.into_iter().find(|h| h.row == row).ok_or("Not found")?;
         self.found.row = row;
@@ -193,7 +203,7 @@ impl KicadBloodPane {
         self.message = Some(note);
         Ok(())
     }
-    fn go_to_place(&mut self, place: Place, cx: &mut Context<Self>) -> Result<(), String> {
+    pub(super) fn go_to_place(&mut self, place: Place, cx: &mut Context<Self>) -> Result<(), String> {
         let mode = self.mode();
         match place {
             Place::Net(net) => {

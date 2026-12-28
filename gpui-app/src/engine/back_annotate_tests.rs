@@ -416,3 +416,14 @@ fn a_real_board_gives_its_names_back() {
         assert!(u.warnings.iter().any(|w| w.starts_with(&format!("{} is ", short(net)))), "nothing said of {net}");
     }
 }
+
+#[test]
+fn a_project_that_cannot_be_read_is_said() {
+    let folder = std::env::temp_dir().join(format!("kb-back-project-{}", std::process::id()));
+    fs::create_dir_all(&folder).unwrap();
+    let root = folder.join("a.kicad_sch");
+    assert!(!settings(&root).ok().unwrap().suffixes);
+    fs::write(root.with_extension("kicad_pro"), "{").unwrap();
+    assert!(settings(&root).err().unwrap().contains("cannot be read"));
+    fs::remove_dir_all(&folder).unwrap();
+}

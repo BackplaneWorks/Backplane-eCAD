@@ -210,7 +210,7 @@ priv fn is_own(s: str) -> bool {
 }
 
 /// The variables of a project from before KiCad 6: `1=NAME:what it reads` under their heading.
-priv fn old_project_vars(text: str, mut vars: Map<str, str>) {
+pub fn old_project_vars(text: str, mut vars: Map<str, str>) {
     let inside = false
     for row in text.split("\n") {
         let line = row.trim()
@@ -222,7 +222,7 @@ priv fn old_project_vars(text: str, mut vars: Map<str, str>) {
 }
 
 /// The board `src` of the file `path` with its texts filled in, or nothing when none need it.
-pub fn filled(src: str, path: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } { filled_with(src, path, [], ("", "")) }
+pub fn filled(src: str, path: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } { filled_with(src, path, [], ("", ""), false) }
 
 /// What the project of the board at `path` gives its variables, before the board's own.
 priv fn project_words(path: str, defined: [(str, str)], variant: (str, str), expressions: bool) -> Words needs { std.sys.Fs, std.sys.Clock } {
@@ -258,27 +258,19 @@ priv fn read_title(mut w: Words, src: str, nodes: [kicad_sexpr.Node], i: u64) {
     }
 }
 
-/// An output path of the board at `path` with its variables filled in: the board's, the project's, then the system's.
-pub fn output_path(out: str, src: str, path: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
-    if !out.contains("$${") { return out.clone() }
-    let w = project_words(path, [], ("", ""), false)
-    let nodes = kicad_sexpr.parse(src) catch { _ => return out.clone() }
-    let i: u64 = 2
-    while i < nodes[0].after {
-        if nodes[i].list && kicad_cli.model.list_head(src, nodes, i) == "title_block" { read_title(mut w, src, nodes, i) }
-        i = nodes[i].after
-    }
-    let s = fill(w, out, .None, "", 0)
-    for piece in s.split("$${") {
-        let end = piece.find("}") ?? continue
-        let name = piece[0..end].clone()
-        if std.sys.Env.var(name) is .Some(v) { s = s.replace("$${$name}", v) }
-    }
-    s
+/// An output path of the board or schematic `src` at `path` with its variables filled in, as for a command.
+pub fn output_path(out: str, src: str, path: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env } { kicad_cli.usage.filled_path(out, src, path, []) }
+
+/// The same, with the variables of `-D`.
+pub fn output_path_with(out: str, src: str, path: str, defined: [(str, str)]) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let defines: Vec<str> = []
+    for d in defined { defines.push("${d.0}=${d.1}") }
+    kicad_cli.usage.filled_path(out, src, path, defines)
 }
 
-/// The same, with variables that go before the project's.
-pub fn filled_with(src: str, path: str, defined: [(str, str)], variant: (str, str)) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+/// The same, with variables that go before the project's. `kept`: names the project lacks are read from the list of the board
+/// itself, what its project said when it was saved. KiCad reads that list for the BOM; elsewhere such a name stays as it is written.
+pub fn filled_with(src: str, path: str, defined: [(str, str)], variant: (str, str), kept: bool) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
     if !worth_reading(src) { return .None }
     let nodes = kicad_sexpr.parse(src) catch { _ => return .None }
     let w = project_words(path, defined, variant, src.contains("@{"))
@@ -289,8 +281,7 @@ pub fn filled_with(src: str, path: str, defined: [(str, str)], variant: (str, st
         let kind = if nodes[i].list { kicad_cli.model.list_head(src, nodes, i) } else { "" }
         if kind == "version" { old = kicad_cli.model.parse_i64_loose(kicad_cli.model.nth_arg(src, nodes, i, 0)) < 20200922 }
         if kind == "title_block" { read_title(mut w, src, nodes, i) }
-        // Boards keep what their project said when they were saved.
-        if kind == "property" && w.vars.lookup(kicad_cli.model.nth_arg(src, nodes, i, 0)).is_none() { w.vars.insert(kicad_cli.model.nth_arg(src, nodes, i, 0), kicad_cli.model.nth_arg(src, nodes, i, 1)) }
+        if kept && kind == "property" && w.vars.lookup(kicad_cli.model.nth_arg(src, nodes, i, 0)).is_none() { w.vars.insert(kicad_cli.model.nth_arg(src, nodes, i, 0), kicad_cli.model.nth_arg(src, nodes, i, 1)) }
         if kind == "layers" {
             let k = i + 2
             while k < nodes[i].after {
@@ -325,7 +316,7 @@ pub fn filled_with(src: str, path: str, defined: [(str, str)], variant: (str, st
         if !given.contains("{") { continue }
         // One after a backslash is only text, and left open if its end is not written.
         given = closed(given.replace("\\@{", "\u{1}").replace("\\$${", "\u{4}"), false)
-        let now = if kind == "fp_text" && is_own(given) { given.clone() } else { fill(w, given, part, kicad_cli.model.child_arg(src, nodes, k, "layer", 0), 0) }
+        let now = if (kind == "fp_text" || kind == "fp_text_box") && is_own(given) { given.clone() } else { fill(w, given, part, kicad_cli.model.child_arg(src, nodes, k, "layer", 0), 0) }
         if now.contains("@{") { now = reckoned(mut w, now) }
         // Boxes are read once more when their lines are broken.
         let guard = if kind.ends_with("_text_box") || kind == "table_cell" { "\\" } else { "" }
@@ -386,7 +377,14 @@ priv fn box_text(x: kicad_plot.BoxWords) -> kicad_cli.model.GrText {
     if x.italic { flags |= kicad_scene.ITALIC }
     let frame: Vec<kicad_cli.model.Pt> = []
     for p in if x.outline.is_empty() { x.corners } else { x.outline } { frame.push(kicad_cli.model.Pt { x: p.x, y: p.y }) }
+    let plate: Vec<kicad_cli.model.Pt> = []
+    for p in x.plate { plate.push(kicad_cli.model.Pt { x: p.x, y: p.y }) }
+    // One given by all its corners tells only that it is.
+    let ends = if x.outline.is_empty() && plate.len() == 4 { "${plate[0].x} ${plate[0].y} ${plate[2].x} ${plate[2].y}" } else { "free" }
+    // Without a stroke it is one of width 0, solid, when parts are compared.
+    let look = "${std.num.max(x.width, 0)} ${if x.style.is_empty() { "solid" } else { x.style.clone() }}"
     kicad_cli.model.GrText {
+        box_pen_nm: x.width, plate: move plate, box_key: "$look $ends ${x.raw}"
         seq: x.node, frame: move frame, frame_free: !x.outline.is_empty(), border_nm: x.border, border_style: if x.style == "default" || x.style == "solid" { "" } else { x.style.clone() }, family: x.family.clone(), flags,
         text: x.text.clone(), x: x.at.x, y: x.at.y, angle_mdeg: (x.angle * 1000.0 + 0.5).to_i64(),
         size_x_nm: x.size.x, size_y_nm: x.size.y, thickness_nm: x.pen, given_pen_nm: x.given, layer: x.layer.clone(), knockout: x.cut_out,
@@ -435,8 +433,8 @@ pub fn add_tables(mut board: kicad_cli.model.BoardModel, src: str, path: str) ->
 }
 
 /// Adds the text boxes of a board and its parts to their texts, with their lines broken. Says what
-/// keeps it from that, if anything.
-pub fn add_boxes(mut board: kicad_cli.model.BoardModel, src: str, path: str) -> str needs { std.sys.Fs } {
+/// keeps it from that, if anything. With `over` the packages of parts on the back are seen from there.
+pub fn add_boxes(mut board: kicad_cli.model.BoardModel, src: str, path: str, over: bool) -> str needs { std.sys.Fs } {
     if !src.contains("_text_box") { return "" }
     // KiCad leaves drill charts out of these exports; a name of no kind keeps the items' order.
     let shown = if src.contains("(drill_chart") { src.replace("(drill_chart", "(left_out") } else { src.clone() }
@@ -445,6 +443,15 @@ pub fn add_boxes(mut board: kicad_cli.model.BoardModel, src: str, path: str) -> 
     for x in all {
         let t = box_text(x)
         if x.part is .Some(k) { board.footprints[k].texts.push(move t) } else { board.gr_texts.push(move t) }
+    }
+    let own = plot.package_boxes(over) catch { kicad_plot.Unsupported { what } => return what }
+    for x in own {
+        let .Some(k) = x.part else { continue }
+        let t = box_text(x)
+        // How far it reaches goes by the corners its text is laid out in.
+        t.frame = []
+        for p in x.corners { t.frame.push(kicad_cli.model.Pt { x: p.x, y: p.y }) }
+        board.footprints[k].boxes.push(move t)
     }
     ""
 }
@@ -482,6 +489,17 @@ test "a field of another part is found in either case, and one that is missing i
     provide { std.sys.MemFs(), std.sys.Clock.Fixed } {
         let out = filled(src, "/x/b.kicad_pcb") ?? ""
         assert out.contains(r#""10k <Unresolved: r1:NOPE> <Unresolved: U9:VALUE> ${NOPE}""#)
+    }
+}
+
+test "a board's own list of variables is read only where it is asked for, and after the project" {
+    let src = r#"(kicad_pcb (version 20260206) (property "SUB" "old") (property "HAD" "old") (gr_text "${SUB} ${HAD}" (at 0 0) (layer "F.Cu")))"#
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed } {
+        assert filled(src, "/p/b.kicad_pcb") is .None
+        std.sys.Fs.make_dir_all("/p")?
+        std.sys.Fs.write("/p/b.kicad_pro", b"{\"text_variables\":{\"HAD\":\"new\"}}")?
+        assert (filled(src, "/p/b.kicad_pcb") ?? "").contains(r#""${SUB} new""#)
+        assert (filled_with(src, "/p/b.kicad_pcb", [], ("", ""), true) ?? "").contains(r#""old new""#)
     }
 }
 

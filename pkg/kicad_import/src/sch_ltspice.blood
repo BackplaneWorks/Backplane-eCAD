@@ -7,7 +7,7 @@ fn lt_tree(s: str) -> kicad_sexpr.Tree fails { Broken } {
     kicad_sexpr.tree(s) catch { _ => fail broken("") }
 }
 
-struct LtRow { w: Vec<str> }
+struct LtRow { w: Vec<str>, line: u64 = 0 }
 fn LtRow.get(r: LtRow, i: u64) -> str { if i < r.w.len() { r.w[i].clone() } else { "" } }
 fn LtRow.num(r: LtRow, i: u64) -> i64 fails { Broken } {
     let v = pcad_whole(r.get(i)) ?? fail broken("")
@@ -35,15 +35,42 @@ pub fn ltspice_text(data: [u8]) -> str {
     b.into_str_lossy()
 }
 
+fn lt_wx_split(line: str, sep: u8) -> Vec<str> {
+    let n = line.len()
+    if n == 0 { return [] }
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < n {
+        let c = line.byte(i)
+        if c == '\\' && i + 1 < n && (line.byte(i + 1) == '\\' || line.byte(i + 1) == sep) {
+            cur.push_byte(line.byte(i + 1))
+            i += 2
+        } else if c == sep {
+            out.push(cur.into_str_lossy())
+            cur = std.bytes.Bytes.new()
+            i += 1
+        } else {
+            cur.push_byte(c)
+            i += 1
+        }
+    }
+    out.push(cur.into_str_lossy())
+    out
+}
+
 fn lt_read(data: [u8]) -> Vec<LtRow> fails { Broken } {
     let s = ltspice_text(data)
     if s.contains("\0") { fail broken("") }
     let rows: Vec<LtRow> = []
-    for line in s.split("\n") {
-        let w = trax_words(line)
-        if !w.is_empty() { rows.push(LtRow { w }) }
+    let ln: u64 = 0
+    for raw_line in lt_wx_split(s, '\n') {
+        ln += 1
+        let line = if raw_line.len() > 0 && raw_line.byte(raw_line.len() - 1) == '\r' { raw_line[0..raw_line.len() - 1].clone() } else { raw_line }
+        let w = lt_wx_split(line, ' ')
+        if !w.is_empty() { rows.push(LtRow { w, line: ln }) }
     }
-    if rows.is_empty() || rows[0].get(0) != "Version" { fail broken("") }
+    if rows.is_empty() || !called(rows[0].get(0), "Version") { fail broken("") }
     move rows
 }
 fn lt_font(index: str) -> str {
@@ -82,19 +109,18 @@ fn LtPage.take(mut p: LtPage,a: kicad_plot.P) {
 fn LtPage.layout(mut p: LtPage, rows: [LtRow]) -> str fails { Broken } {
     let last = pt(0,0)
     for r in rows {
-        match r.get(0) {
+        match upper(r.get(0)) {
             "BUSTAP" => { p.take(r.pos(1)?); p.take(r.pos(3)?) },
             "WIRE" => {
                 let a = r.pos(1)?; let b = r.pos(3)?
                 p.take(a); p.take(b); p.wires.push((a,b))
             },
-            "FLAG" | "TEXT" => p.take(r.pos(1)?),
+            "FLAG" | "DATAFLAG" | "TEXT" => p.take(r.pos(1)?),
             "IOPIN" => { let a = r.pos(1)?; p.take(a) },
             "SYMBOL" => { last = r.pos(2)?; p.take(last) },
             "WINDOW" => p.take(lt_add(last,r.pos(2)?)),
             "LINE" | "RECTANGLE" | "CIRCLE" | "ARC" => { p.take(r.pos(2)?); p.take(r.pos(4)?) },
-            "Version" | "SHEET" | "SYMATTR" => {},
-            _ => fail broken(""),
+            _ => {},
         }
     }
     if p.min.x > p.max.x { p.min = pt(0,0); p.max = pt(0,0) }
@@ -135,14 +161,17 @@ fn LtPage.spin(p: LtPage, a: kicad_plot.P, fallback: i64) -> i64 {
     if up { 90 } else if down { 270 } else if left != right { if left { 180 } else { 0 } } else { fallback }
 }
 
-fn lt_graphic(r: LtRow, origin: kicad_plot.P, lib: bool) -> str fails { Broken } {
+fn lt_graphic(r: LtRow, origin: kicad_plot.P, lib: bool, bg_fill: bool = false) -> str fails { Broken } {
     let a = lt_add(origin,r.pos(2)?)
     let b = lt_add(origin,r.pos(4)?)
     if lib { a.y = -a.y; b.y = -b.y }
     let width = if r.get(1) == "Wide" { "0.3048" } else { "0.1524" }
     let kind = match r.get(if r.get(0)=="ARC" { 10 } else { 6 }) { "1" => "dash", "2" => "dot", "3" => "dash_dot", "4" => "dash_dot_dot", _ => "solid" }
     let pen = "(stroke (width $width) (type $kind))"
-    if lib || r.get(0) != "LINE" { pen.push(" (fill (type none))") }
+    if lib || r.get(0) != "LINE" {
+        let ftype = if bg_fill && r.get(0) == "RECTANGLE" { "background" } else { "none" }
+        pen.push(" (fill (type $ftype))")
+    }
     match r.get(0) {
         "ARC" => {
             let center = lt_add(origin,pt(lt_scale((r.num(2)?+r.num(4)?)/2),lt_scale((r.num(3)?+r.num(5)?)/2)))
@@ -195,17 +224,39 @@ fn lt_tran(line: str) -> str fails { Broken } {
     move out
 }
 
+fn lt_font_nm(index: str) -> i64 {
+    match index {
+        "0" => 508000, "1" => 914400, "3" => 1270000, "4" => 1524000,
+        "5" => 1828800, "6" => 2235200, "7" => 2743200, _ => 1066800,
+    }
+}
 fn lt_text(r: LtRow, origin: kicad_plot.P) -> str fails { Broken } {
     let raw = r.tail(5)
-    if raw.starts_with("!") || raw.starts_with(";") { raw = raw[1..raw.len()].clone() }
+    if raw.starts_with("!") { let rest = raw[1..raw.len()].clone(); raw = rest.replace("! ", "\n") }
+    else if raw.starts_with(";") { let rest = raw[1..raw.len()].clone(); raw = rest.replace("; ", "\n") }
     let text = ""
     for line in raw.replace("\\n","\n").split("\n") {
         if !text.is_empty() { text.push("\n") }
         text.push(lt_tran(line)?)
     }
-    let a: i64 = if r.get(3).starts_with("V") { 90 } else { 0 }
-    let e = lt_effects(lt_font(r.get(4)),lt_justify(r.get(3)))
-    "(text ${quoted(text)} (at ${mm2(lt_add(origin,r.pos(1)?))} $a) $e)"
+    let align = r.get(3)
+    let low = pcad_small(align)
+    let a: i64 = if low.starts_with("v") { 90 } else { 0 }
+    let hide = if low == "invisible" { " (hide yes)" } else { "" }
+    let pos = lt_add(origin,r.pos(1)?)
+    let just = lt_justify(align)
+    if text.contains("\n") {
+        let half = lt_font_nm(r.get(4)) / 2
+        if low == "left" || low == "center" || low == "right" {
+            pos.y -= half
+            just = if just.is_empty() { "top" } else { "$just top" }
+        } else if low == "vleft" || low == "vcenter" || low == "vright" {
+            pos.x -= half
+            just = if just.is_empty() { "top" } else { "$just top" }
+        }
+    }
+    let e = lt_effects(lt_font(r.get(4)),just)
+    "(text ${quoted(text)} (at ${mm2(pos)} $a)$hide $e)"
 }
 
 fn lt_field(name: str, value: str, pos: kicad_plot.P, size: str, align: str, hidden: bool, angle: i64) -> str {
@@ -293,24 +344,188 @@ fn lt_pin(rows: [LtRow], i: u64, number: u64, passive: bool) -> (str,str) fails 
     (pin,n)
 }
 
-fn lt_symbol(mut sh: SchSheet, mut ctx: LtContext, rows: [LtRow], index: u64, mut page: LtPage, stem: str, folder: str, mut d: SchDesign) -> str needs { std.sys.Fs } fails { Broken } {
+fn lt_find_asy(folder: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    if !name.contains("/") {
+        let local = "$folder/$name.asy"
+        if std.sys.Fs.exists(local) ?? false { return .Some(local) }
+    }
+    let in_sym = "$folder/lib/sym/$name.asy"
+    if std.sys.Fs.exists(in_sym) ?? false { return .Some(in_sym) }
+    let in_sub = "$folder/lib/sub/$name.asy"
+    if std.sys.Fs.exists(in_sub) ?? false { return .Some(in_sub) }
+    .None
+}
+
+fn lt_window_field(field: str, value: str, pos: kicad_plot.P, rot: str,
+                   window: Option<LtRow>, hidden: bool) -> str fails { Broken } {
+    let .Some(w) = window else { return lt_field(field,value,pos,"1.27","",hidden,0) }
+    let where = lt_add(pos,lt_turn(w.pos(2)?,rot))
+    let align = w.get(4)
+    return lt_field(field,value,where,lt_font(w.get(5)),lt_justify(align),
+                    hidden || called(align,"INVISIBLE"),if pcad_small(align).starts_with("v") { 90 } else { 0 })
+}
+
+fn lt_tokenize_quoted(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let tok = std.bytes.Bytes.new()
+    let in_q = false
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '"' { in_q = !in_q }
+        if !in_q && (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+            if tok.len() > 0 { out.push(tok.into_str_lossy()); tok = std.bytes.Bytes.new() }
+        } else {
+            tok.push_byte(c)
+        }
+    }
+    if tok.len() > 0 { out.push(tok.into_str_lossy()) }
+    out
+}
+
+fn lt_pwl_out_path(src: str) -> str {
+    let norm = src.replace("\\", "/")
+    let slash: i64 = -1
+    for i in 0..norm.len() { if norm.byte(i) == '/' { slash = i.to_i64() } }
+    let dir = if slash >= 0 { norm[0..(slash + 1).to_u64()].clone() } else { "" }
+    let leaf = if slash >= 0 { norm[(slash + 1).to_u64()..norm.len()].clone() } else { norm }
+    let dot: i64 = -1
+    for i in 0..leaf.len() { if leaf.byte(i) == '.' { dot = i.to_i64() } }
+    let stem = if dot > 0 { leaf[0..dot.to_u64()].clone() } else { leaf.clone() }
+    let ext = if dot > 0 { leaf[(dot + 1).to_u64()..leaf.len()].clone() } else { "" }
+    let clean = pcad_small(stem).replace(" ", "_")
+    if ext.is_empty() { "${dir}${clean}_ngspice" } else { "${dir}${clean}_ngspice.${pcad_small(ext)}" }
+}
+
+fn lt_parse_spice_val(s: str) -> f64 {
+    let t = s.trim()
+    if t.is_empty() { return 0.0 }
+    let i: u64 = 0
+    if t.byte(i) == '+' || t.byte(i) == '-' { i += 1 }
+    let has_dig = false
+    while i < t.len() && t.byte(i) >= '0' && t.byte(i) <= '9' { i += 1; has_dig = true }
+    if i < t.len() && t.byte(i) == '.' {
+        i += 1
+        while i < t.len() && t.byte(i) >= '0' && t.byte(i) <= '9' { i += 1; has_dig = true }
+    }
+    if !has_dig { return 0.0 }
+    if i < t.len() && (t.byte(i) == 'e' || t.byte(i) == 'E') {
+        let j = i + 1
+        if j < t.len() && (t.byte(j) == '+' || t.byte(j) == '-') { j += 1 }
+        let exp_dig = false
+        while j < t.len() && t.byte(j) >= '0' && t.byte(j) <= '9' { j += 1; exp_dig = true }
+        if exp_dig { i = j }
+    }
+    let num = (try std.num.parse_f64(t[0..i])).ok() ?? 0.0
+    let suf = pcad_small(t[i..t.len()])
+    let mult: f64 = if suf.starts_with("meg") { 1e6 }
+        else if suf.starts_with("f") { 1e-15 }
+        else if suf.starts_with("p") { 1e-12 }
+        else if suf.starts_with("n") { 1e-9 }
+        else if suf.starts_with("u") || suf.starts_with("μ") { 1e-6 }
+        else if suf.starts_with("m") { 1e-3 }
+        else if suf.starts_with("k") { 1e3 }
+        else if suf.starts_with("g") { 1e9 }
+        else if suf.starts_with("t") { 1e12 }
+        else { 1.0 }
+    num * mult
+}
+
+fn lt_fmt_eng(v: f64) -> str {
+    if v == 0.0 { return "0" }
+    let neg = v < 0.0
+    let av = if neg { -v } else { v }
+    let exp10 = std.f64.floor(std.f64.log10(av)).to_i64()
+    let rem = ((exp10 % 3) + 3) % 3
+    let eng = exp10 - rem
+    let m = av / std.f64.pow(10.0, eng.to_f64())
+    // Round to 9 significant digits (matching fmt "{:.9g}")
+    let int_digits: i64 = if m >= 100.0 { 3 } else if m >= 10.0 { 2 } else { 1 }
+    let frac_digits: i64 = 9 - int_digits
+    let scale = std.f64.pow(10.0, frac_digits.to_f64())
+    let scaled = std.f64.round(m * scale).to_i64()
+    let div = scale.to_i64()
+    let whole = scaled / div
+    let frac = scaled % div
+    let sign = if neg { "-" } else { "" }
+    if frac == 0 { return "$sign${whole}e$eng" }
+    let fs = "$frac"
+    while fs.len() < frac_digits.to_u64() { fs = "0$fs" }
+    let end = fs.len()
+    while end > 0 && fs.byte(end - 1) == '0' { end -= 1 }
+    if end == 0 { "$sign${whole}e$eng" } else { "$sign$whole.${fs[0..end]}e$eng" }
+}
+
+fn lt_convert_pwl_file(src: str, dst: str) -> bool needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(src) catch { _ => return false }
+    let out = std.bytes.Bytes.new()
+    let prev: f64 = 0.0
+    let lines = raw.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    for idx in 0..lines.len() {
+        let line = lines[idx].trim()
+        if line.starts_with("*") || line.starts_with(";") {
+            out.push_str("#${line[1..line.len()]}\n")
+            continue
+        }
+        let toks: Vec<str> = []
+        let cur = std.bytes.Bytes.new()
+        for k in 0..line.len() {
+            let c = line.byte(k)
+            if c == ' ' || c == '\t' {
+                if cur.len() > 0 { toks.push(cur.into_str_lossy()); cur = std.bytes.Bytes.new() }
+            } else { cur.push_byte(c) }
+        }
+        if cur.len() > 0 { toks.push(cur.into_str_lossy()) }
+        if toks.len() < 2 {
+            out.push_str("$line\n")
+            continue
+        }
+        let ttok = toks[0].clone()
+        let vtok = toks[1].clone()
+        let is_rel = ttok.starts_with("+")
+        let trest = if is_rel { ttok[1..ttok.len()].clone() } else { ttok.clone() }
+        if trest.is_empty() {
+            out.push_str("$line\n")
+            continue
+        }
+        let tv = lt_parse_spice_val(trest)
+        let abs_t = if is_rel { prev + tv } else { tv }
+        let rel_t = abs_t - prev
+        prev = abs_t
+        out.push_str("${lt_fmt_eng(rel_t)}\t$vtok\n")
+    }
+    let fd = std.sys.Fs.open(dst, .Truncate) catch { _ => return false }
+    let ok = (try std.sys.Fs.write_all(fd, out.view_of())).is_ok()
+    let _ = try std.sys.Fs.close(move fd)
+    ok
+}
+
+fn lt_symbol(mut sh: SchSheet, mut ctx: LtContext, rows: [LtRow], index: u64, mut page: LtPage, stem: str, folder: str, src_name: str, mut d: SchDesign) -> str needs { std.sys.Fs } fails { Broken } {
     let instance = rows[index]
     let name = instance.get(1).replace("\\","/")
+    while name.contains("//") { name = name.replace("//","/") }
     if name.starts_with("/") || name.contains("..") || name.contains(":") || name.is_empty() { fail broken("") }
     let rot = instance.get(4)
     let pos = lt_add(page.origin,instance.pos(2)?)
-    let file = "$folder/$name.asy"
-    if !(std.sys.Fs.exists(file) ?? false) { file = "$folder/lib/sym/$name.asy" }
-    let bytes = std.sys.Fs.read(file) catch { _ => fail broken("") }
-    let sym = lt_read(bytes)?
-    for r in sym {
-        if called(r.get(0),"symboltype") && called(r.get(1),"block") {
-            return lt_block(sym,rows,index,name,folder,stem,mut page,mut sh,mut ctx,mut d)?
+    let is_dummy = false
+    let sym: Vec<LtRow> = []
+    if lt_find_asy(folder, name) is .Some(file) {
+        let bytes = std.sys.Fs.read(file) catch { _ => fail broken("") }
+        sym = lt_read(bytes)?
+        for r in sym {
+            if called(r.get(0),"symboltype") && called(r.get(1),"block") {
+                return lt_block(sym,rows,index,name,folder,stem,mut page,mut sh,mut ctx,mut d)?
+            }
+        }
+    } else {
+        is_dummy = true
+        let mkey = pcad_small(name)
+        if ctx.missing.insert(mkey) {
+            d.warnings.push("Missing symbol file '$name.asy', referenced from '$src_name' at line ${instance.line}")
         }
     }
     let leaf = name.split("/")
-    let key = leaf[leaf.len()-1]
-    let id = "$stem-import-syms:$key"
+    let key = if is_dummy { "" } else { leaf[leaf.len()-1].clone() }
+    let id = if is_dummy { "ltspice:" } else { "$stem-import-syms:$key" }
     let attrs: Map<str,str> = Map.new()
     let windows: Map<str,LtRow> = Map.new()
     let pins: u64 = 0
@@ -327,55 +542,123 @@ fn lt_symbol(mut sh: SchSheet, mut ctx: LtContext, rows: [LtRow], index: u64, mu
     let next = index+1
     while next < rows.len() {
         let r = rows[next]
-        if r.get(0) == "WINDOW" { windows.insert(r.get(1),r.clone()) }
-        else if r.get(0) == "SYMATTR" { attrs.insert(pcad_small(r.get(1)),r.tail(2)) }
-        else { break }
+        let head = upper(r.get(0))
+        if head == "SYMBOL" { break }
+        if head == "WINDOW" { windows.insert(r.get(1),r.clone()) }
+        else if head == "SYMATTR" {
+            let v = r.tail(2)
+            attrs.insert(pcad_small(r.get(1)),if v == "\"\"" { "" } else { v })
+        }
         next += 1
     }
     let prefix = upper(attrs.lookup("prefix") ?? "")
+    let type_attr = upper(attrs.lookup("type") ?? "")
     let reference = upper(attrs.lookup("instname") ?? "")
     let value = attrs.lookup("value") ?? ""
-    let passive = pins == 2 && (key == "res" || key == "cap" || key == "ind")
+    let value2 = attrs.lookup("value2") ?? ""
+    if value.is_empty() { value = value2; value2 = "" }
+    let passive = !is_dummy && pins == 2 && (key == "res" || key == "cap" || key == "ind")
     let body = ""
     let placed = ""
-    let n: u64 = 0
-    for j in 0..sym.len() {
-        let r = sym[j]
-        match r.get(0) {
-            "PIN" => {
-                page.pins.push(lt_add(instance.pos(2)?,lt_turn(r.pos(1)?,rot)))
-                n += 1
-                let (pin,num) = lt_pin(sym,j,n,passive)?
-                body.push(pin); placed.push("(pin ${quoted(num)})")
-            },
-            "LINE" | "RECTANGLE" | "CIRCLE" | "ARC" => body.push(lt_graphic(r,pt(0,0),true)?),
-            _ => {},
+    if is_dummy {
+        let ftype = if prefix == "X" { "background" } else { "none" }
+        body = "(rectangle (start 3.9624 -3.9624) (end -3.9624 3.9624) (stroke (width 0.3048) (type dash)) (fill (type $ftype)))"
+    } else {
+        let n: u64 = 0
+        for j in 0..sym.len() {
+            let r = sym[j]
+            match r.get(0) {
+                "PIN" => {
+                    page.pins.push(lt_add(instance.pos(2)?,lt_turn(r.pos(1)?,rot)))
+                    n += 1
+                    let (pin,num) = lt_pin(sym,j,n,passive)?
+                    body.push(pin); placed.push("(pin ${quoted(num)})")
+                },
+                "LINE" | "RECTANGLE" | "CIRCLE" | "ARC" => body.push(lt_graphic(r,pt(0,0),true,prefix == "X")?),
+                _ => {},
+            }
         }
     }
     if !d.looks.contains(id) { d.looks.insert(id.clone(),lt_look(key,"(pin_numbers (hide yes))",body)?) }
-    let angle: i64 = match rot { "R90" | "M270" => 270, "R180" => 180, "R270" | "M90" => 90, "R0" | "M0" | "M180" => 0, _ => fail broken("") }
-    let mirror = if rot == "M180" || rot == "M90" || rot == "M270" { "(mirror x)" } else if rot.starts_with("M") { "(mirror y)" } else { "" }
+    let angle: i64 = match upper(rot) { "R90" | "M270" => 270, "R180" => 180, "R270" | "M90" => 90, "R0" | "M0" | "M180" => 0, _ => fail broken("") }
+    let mirror = if called(rot,"M180") || called(rot,"M90") || called(rot,"M270") { "(mirror x)" } else if upper(rot).starts_with("M") { "(mirror y)" } else { "" }
+    let sym_upper = upper(name)
+    let is_vi = prefix == "V" || sym_upper == "I"
+    if is_vi && upper(value).starts_with("PWL ") && upper(value).contains("FILE=") {
+        let pwl_args = value[4..value.len()].clone()
+        if !value2.is_empty() { pwl_args.push(" $value2") }
+        pwl_args = pwl_args.trim().clone()
+        let file_ref = ""
+        for arg in lt_tokenize_quoted(pwl_args) {
+            if (try arg.find("=")).ok() is .Some(eq) {
+                let ak = arg[0..eq].clone()
+                let av = arg[eq + 1..arg.len()].clone()
+                if av.len() >= 2 && av.starts_with("\"") && av.ends_with("\"") { av = av[1..av.len() - 1].clone() }
+                if upper(ak) == "FILE" && !av.is_empty() {
+                    let dst = lt_pwl_out_path(av)
+                    if (try std.sys.Fs.stat(av)).ok().is_some() {
+                        if !lt_convert_pwl_file(av, dst) {
+                            d.warnings.push("Failed to convert PWL data file to ngspice format: $av")
+                        }
+                    }
+                    file_ref = dst.replace("\\", "/")
+                }
+            }
+        }
+        prefix = "X"
+        value2 = ""
+        value = "pwl_file file=\\\"$file_ref\\\" timerelative=1"
+    }
+    let shown_value = if (prefix == "B" && (sym_upper.starts_with("BV") || sym_upper.starts_with("BI"))) || prefix == "T" { "$${Sim.Params}" } else { value.clone() }
     let s = "(symbol (lib_id ${quoted(id)}) (at ${mm2(pos)} $angle) $mirror (unit 1) (body_style 0)"
-    for (slot,field,v) in [("0","Reference",reference),("3","Value",value.clone())] {
-        if windows.lookup(slot) is .Some(w) {
-            let where = lt_add(pos,lt_turn(w.pos(2)?,rot))
-            let align = w.get(4)
-            s.push(lt_field(field,v,where,lt_font(w.get(5)),lt_justify(align),called(align,"NONE"),if align.starts_with("V") { 90 } else { 0 }))
-        } else { s.push(lt_field(field,v,pos,"1.27","",false,0)) }
+    for (slot,field,v) in [("0","Reference",reference),("3","Value",shown_value)] {
+        s.push(lt_window_field(field,v,pos,rot,windows.lookup(slot),false)?)
     }
     s.push(lt_properties(pos))
-    let device = "SPICE"
-    let params = "model=\"$value\""
-    match prefix {
-        "R" | "C" | "L" => { device = prefix.clone(); params = "$prefix=$${VALUE}" },
-        "E" | "F" | "G" | "H" => { device = prefix.clone(); params = "gain=$${VALUE}" },
-        "V" => { if value.contains("FILE=") { fail broken("") }; params = "type=\"V\" model=\"$${VALUE}\" " },
-        "X" | "B" | "T" => fail broken(""),
-        _ => { if attrs.lookup("spiceline") is .Some(line) { params = line.clone() } },
+    let lib_file = attrs.lookup("modelfile") ?? ""
+    let spice_line = attrs.lookup("spiceline") ?? ""
+    if prefix == "R" || prefix == "C" || prefix == "L" {
+        s.push(lt_field("Sim.Device",prefix.clone(),pos,"1.27","",true,0))
+        s.push(lt_window_field("Sim.Params","$prefix=$${VALUE}",pos,rot,windows.lookup("39"),true)?)
+    } else if prefix == "E" || prefix == "F" || prefix == "G" || prefix == "H" {
+        s.push(lt_field("Sim.Device",prefix.clone(),pos,"1.27","",true,0))
+        s.push(lt_window_field("Sim.Params","gain=$${VALUE}",pos,rot,windows.lookup("39"),true)?)
+    } else if prefix == "B" {
+        if sym_upper.starts_with("BV") {
+            s.push(lt_field("Sim.Device","V",pos,"1.27","",true,0))
+            s.push(lt_field("Sim.Type","=",pos,"1.27","",true,0))
+            s.push(lt_window_field("Sim.Params",value.clone(),pos,rot,windows.lookup("39"),true)?)
+        } else if sym_upper.starts_with("BI") {
+            s.push(lt_field("Sim.Device","I",pos,"1.27","",true,0))
+            s.push(lt_field("Sim.Type","=",pos,"1.27","",true,0))
+            s.push(lt_window_field("Sim.Params",value.clone(),pos,rot,windows.lookup("39"),true)?)
+        }
+    } else if prefix == "T" {
+        s.push(lt_field("Sim.Device","TLINE",pos,"1.27","",true,0))
+        s.push(lt_window_field("Sim.Params",value.clone(),pos,rot,windows.lookup("39"),true)?)
+    } else if is_vi {
+        s.push(lt_field("Sim.Device","SPICE",pos,"1.27","",true,0))
+        let p = if value2.is_empty() { "type=\"$prefix\" model=\"$${VALUE}\" " } else { "type=\"$prefix\" model=\"$${VALUE} $${VALUE2}\" " }
+        s.push(lt_window_field("Sim.Params",p,pos,rot,windows.lookup("39"),true)?)
+    } else {
+        if prefix == "X" { type_attr = "X" }
+        else if lib_file.is_empty() && type_attr.is_empty() { type_attr = sym_upper.clone() }
+        if !lib_file.is_empty() {
+            s.push(lt_field("Sim.Library",lib_file,pos,"1.27","",true,0))
+            s.push(lt_window_field("Sim.Name",sym_upper,pos,rot,windows.lookup("38"),true)?)
+        }
+        if type_attr == "X" {
+            s.push(lt_field("Sim.Device","SUBCKT",pos,"1.27","",true,0))
+            if !spice_line.is_empty() { s.push(lt_window_field("Sim.Params",spice_line,pos,rot,windows.lookup("39"),true)?) }
+        } else {
+            s.push(lt_field("Sim.Device","SPICE",pos,"1.27","",true,0))
+            let p = if !spice_line.is_empty() { spice_line } else { "model=\"$value\"" }
+            s.push(lt_window_field("Sim.Params",p,pos,rot,windows.lookup("39"),true)?)
+        }
     }
-    if attrs.contains("modelfile") || attrs.contains("value2") { fail broken("") }
-    s.push(lt_field("Sim.Device",device,pos,"1.27","",true,0))
-    s.push(lt_field("Sim.Params",params,pos,"1.27","",true,0))
+    if !value2.is_empty() {
+        s.push(lt_field("Value2",value2,pos,"1.27","",true,0))
+    }
     s.push("$placed)")
     move s
 }
@@ -393,23 +676,156 @@ fn lt_preamble() -> str {
 pub fn read_ltspice(data: [u8], folder: str, stem: str, output: str = "") -> SchDesign needs { std.sys.Fs } fails { Broken } {
     let d = SchDesign.new()
     d.shared = true
-    let ctx = LtContext { active:Set.new(), seen:Set.new() }
+    let ctx = LtContext { active:Set.new(), seen:Set.new(), missing:Set.new(), files:Map.new(), reserved:Set.new() }
+    ctx.reserved.insert(pcad_small(if output.is_empty() { stem } else { output }))
     ctx.active.insert(pcad_small(stem))
     if !output.is_empty() { ctx.active.insert(pcad_small(output)) }
     if !(std.sys.Fs.exists("$folder/lib") ?? false) {
         d.warnings.push("Unable to find LTspice symbols.\nInstall LTspice or put its library files into $folder/lib/")
     }
-    lt_load(data,folder,stem,"",mut ctx,mut d)?
+    lt_load(data,folder,stem,"","$stem.asc",mut ctx,mut d)?
     if d.sheets.len()>1 { lt_paths(mut d,if output.is_empty() { stem } else { output })? }
     move d
 }
 
-struct LtContext { active: Set<str>, seen: Set<str> }
+struct LtContext { active: Set<str>, seen: Set<str>, missing: Set<str>, files: Map<str,str>, reserved: Set<str> }
 
-fn lt_load(data: [u8], folder: str, stem: str, file: str, mut ctx: LtContext, mut d: SchDesign) needs { std.sys.Fs } fails { Broken } {
+fn lt_check_size(n: u64, lo: u64, hi: u64, ln: u64, path: str) -> Option<str> {
+    if n < lo { return .Some("Expected data missing on line $ln in file $path") }
+    if n > hi { return .Some("Extra data found on line $ln in file $path") }
+    .None
+}
+
+fn lt_check_int(tok: str, ln: u64, path: str) -> Option<str> {
+    if pcad_whole(tok) is .None { return .Some("Expecting integer at line $ln in file $path") }
+    .None
+}
+
+fn lt_check_style(tok: str, ln: u64, path: str) -> Option<str> {
+    let .Some(v) = pcad_whole(tok) else { return .Some("Expecting integer at line $ln in file $path") }
+    if v < 0 || v > 4 { return .Some("Expecting 0, 1, 2, 3 or 4") }
+    .None
+}
+
+fn lt_check_width(tok: str) -> Option<str> {
+    let u = upper(tok)
+    if u != "NORMAL" && u != "WIDE" { return .Some("Expecting NORMAL or WIDE") }
+    .None
+}
+
+fn lt_check_rot(tok: str) -> Option<str> {
+    match upper(tok) {
+        "R0" | "R90" | "R180" | "R270" | "M0" | "M90" | "M180" | "M270" => .None,
+        _ => .Some("Expecting R0, R90, R18, R270, M0, M90, M180 or M270"),
+    }
+}
+
+fn lt_check_just(tok: str) -> Option<str> {
+    match upper(tok) {
+        "LEFT" | "CENTER" | "RIGHT" | "TOP" | "BOTTOM" | "VLEFT" | "VRIGHT" | "VCENTER" | "VTOP" | "VBOTTOM" | "INVISIBLE" => .None,
+        _ => .Some("Expecting LEFT, CENTER, RIGHT, TOP, BOTTOM, VLEFT, VRIGHT, VCENTER, VTOP, VBOTTOM or INVISIBLE"),
+    }
+}
+
+fn lt_check_pol(tok: str) -> Option<str> {
+    match upper(tok) {
+        "I" | "O" | "B" | "IN" | "OUT" | "BIDIR" => .None,
+        _ => .Some("Expecting I, O, B, IN, OUT or BIDIR"),
+    }
+}
+
+fn lt_validate_asc(rows: [LtRow], file_path: str, src_name: str, folder: str, mut ctx: LtContext, mut d: SchDesign) -> Option<str> needs { std.sys.Fs } fails { Broken } {
+    let has_sym = false
+    for r in rows {
+        let head = upper(r.get(0))
+        let n = r.w.len()
+        let ln = r.line
+        match head {
+            "SHEET" => {
+                if lt_check_size(n, 4, 4, ln, file_path) is .Some(e) { return .Some(e) }
+                for k in [1u64, 2, 3] { if lt_check_int(r.get(k), ln, file_path) is .Some(e) { return .Some(e) } }
+            },
+            "SYMBOL" => {
+                if lt_check_size(n, 5, 5, ln, file_path) is .Some(e) { return .Some(e) }
+                let sname = r.get(1).replace("\\", "/")
+                if lt_find_asy(folder, sname) is .None {
+                    let mkey = pcad_small(sname)
+                    if ctx.missing.insert(mkey) {
+                        d.warnings.push("Missing symbol file '$sname.asy', referenced from '$src_name' at line $ln")
+                    }
+                }
+                for k in [2u64, 3] { if lt_check_int(r.get(k), ln, file_path) is .Some(e) { return .Some(e) } }
+                if lt_check_rot(r.get(4)) is .Some(e) { return .Some(e) }
+                has_sym = true
+            },
+            "WIRE" | "BUSTAP" => {
+                if lt_check_size(n, 5, 5, ln, file_path) is .Some(e) { return .Some(e) }
+                for k in [1u64, 2, 3, 4] { if lt_check_int(r.get(k), ln, file_path) is .Some(e) { return .Some(e) } }
+            },
+            "FLAG" | "DATAFLAG" => {
+                if lt_check_size(n, 4, 4, ln, file_path) is .Some(e) { return .Some(e) }
+                for k in [1u64, 2] { if lt_check_int(r.get(k), ln, file_path) is .Some(e) { return .Some(e) } }
+            },
+            "WINDOW" => {
+                if lt_check_size(n, 6, 6, ln, file_path) is .Some(e) { return .Some(e) }
+                if !has_sym { fail broken("") }
+                for k in [1u64, 2, 3] { if lt_check_int(r.get(k), ln, file_path) is .Some(e) { return .Some(e) } }
+                if lt_check_just(r.get(4)) is .Some(e) { return .Some(e) }
+                if lt_check_int(r.get(5), ln, file_path) is .Some(e) { return .Some(e) }
+            },
+            "SYMATTR" => {
+                if lt_check_size(n, 3, 1000000, ln, file_path) is .Some(e) { return .Some(e) }
+                if !has_sym { fail broken("") }
+            },
+            "LINE" | "RECTANGLE" | "CIRCLE" => {
+                if lt_check_size(n, 6, 7, ln, file_path) is .Some(e) { return .Some(e) }
+                if lt_check_width(r.get(1)) is .Some(e) { return .Some(e) }
+                for k in [2u64, 3, 4, 5] { if lt_check_int(r.get(k), ln, file_path) is .Some(e) { return .Some(e) } }
+                if n == 7 { if lt_check_style(r.get(6), ln, file_path) is .Some(e) { return .Some(e) } }
+            },
+            "ARC" => {
+                if lt_check_size(n, 10, 11, ln, file_path) is .Some(e) { return .Some(e) }
+                if lt_check_width(r.get(1)) is .Some(e) { return .Some(e) }
+                for k in [2u64, 3, 4, 5, 6, 7, 8, 9] { if lt_check_int(r.get(k), ln, file_path) is .Some(e) { return .Some(e) } }
+                if n == 11 { if lt_check_style(r.get(10), ln, file_path) is .Some(e) { return .Some(e) } }
+            },
+            "IOPIN" => {
+                if lt_check_size(n, 4, 4, ln, file_path) is .Some(e) { return .Some(e) }
+                for k in [1u64, 2] { if lt_check_int(r.get(k), ln, file_path) is .Some(e) { return .Some(e) } }
+                if lt_check_pol(r.get(3)) is .Some(e) { return .Some(e) }
+            },
+            "TEXT" => {
+                if lt_check_size(n, 6, 1000000, ln, file_path) is .Some(e) { return .Some(e) }
+                for k in [1u64, 2] { if lt_check_int(r.get(k), ln, file_path) is .Some(e) { return .Some(e) } }
+                if lt_check_just(r.get(3)) is .Some(e) { return .Some(e) }
+                if lt_check_int(r.get(4), ln, file_path) is .Some(e) { return .Some(e) }
+            },
+            "VERSION" => {
+                if n >= 2 {
+                    let v = r.get(1)
+                    if (try v.find(".")).ok() is .Some(dot) {
+                        if lt_check_int(v[0..dot], ln, file_path) is .Some(e) { return .Some(e) }
+                        if lt_check_int(v[dot + 1..v.len()], ln, file_path) is .Some(e) { return .Some(e) }
+                    } else if lt_check_int(v, ln, file_path) is .Some(e) { return .Some(e) }
+                }
+            },
+            _ => {},
+        }
+    }
+    .None
+}
+
+fn lt_load(data: [u8], folder: str, stem: str, file: str, src_name: str, mut ctx: LtContext, mut d: SchDesign) needs { std.sys.Fs } fails { Broken } {
     let slot = d.sheets.len()
     d.sheets.push(SchSheet { file:file.clone(), items:[] })
     let rows = lt_read(data)?
+    let file_path = if folder.is_empty() { src_name.clone() } else { "$folder/$src_name" }
+    if lt_validate_asc(rows, file_path, src_name, folder, mut ctx, mut d)? is .Some(err) {
+        d.errors.push(err)
+        d.looks = Map.new()
+        d.sheets = [SchSheet { file: "", page: "", items: [lt_tree("(paper \"A4\")")?] }]
+        return
+    }
     let p = LtPage { min: pt(100000000000,100000000000), max: pt(-100000000000,-100000000000), origin: pt(0,0), ports: Map.new() }
     let paper = p.layout(rows)?
     let sh = SchSheet { file:file.clone(), items:[lt_tree("(paper ${quoted(paper)})")?] }
@@ -420,7 +836,7 @@ fn lt_load(data: [u8], folder: str, stem: str, file: str, mut ctx: LtContext, mu
     let ruler = SchMeasure.new()
     for i in 0..rows.len() {
         let r = rows[i]
-        let item = match r.get(0) {
+        let item = match upper(r.get(0)) {
             "WIRE" => continue,
             "LINE" | "CIRCLE" | "RECTANGLE" | "ARC" => lt_tree(lt_graphic(r,p.origin,false)?)?,
             "TEXT" => lt_tree(lt_text(r,p.origin)?)?,
@@ -428,7 +844,7 @@ fn lt_load(data: [u8], folder: str, stem: str, file: str, mut ctx: LtContext, mu
                 flags.push((drawing.items.len(),i))
                 sh.items[0].clone() // reserve the flag's place until the pins are known
             },
-            "SYMBOL" => lt_tree(lt_symbol(mut drawing,mut ctx,rows,i,mut p,stem,folder,mut d)?)?,
+            "SYMBOL" => lt_tree(lt_symbol(mut drawing,mut ctx,rows,i,mut p,stem,folder,src_name,mut d)?)?,
             _ => continue,
         }
         if item.is("sheet") {
@@ -523,13 +939,40 @@ fn lt_edge(b: SchBox, q: kicad_plot.P) -> (kicad_plot.P,i64) {
     (pt(b.x0,q.y),180)
 }
 
+fn lt_find_asc(folder: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    if !name.contains("/") {
+        let local = "$folder/$name.asc"
+        if std.sys.Fs.exists(local) ?? false { return .Some(local) }
+    }
+    let in_sub = "$folder/lib/sub/$name.asc"
+    if std.sys.Fs.exists(in_sub) ?? false { return .Some(in_sub) }
+    let in_sym = "$folder/lib/sym/$name.asc"
+    if std.sys.Fs.exists(in_sym) ?? false { return .Some(in_sym) }
+    .None
+}
+
 // A BLOCK is both a drawing on the parent and an instance of a child ASC.
 // Load a reused file once but number each placement independently.
 fn lt_block(sym: [LtRow], rows: [LtRow], index: u64, name: str, folder: str, stem: str,
             mut page: LtPage, mut sh: SchSheet, mut ctx: LtContext, mut d: SchDesign) -> str needs { std.sys.Fs } fails { Broken } {
     let key = pcad_small(name)
-    if name.contains("/") || ctx.active.contains(key) || ctx.active.len()>=64 { fail broken("") }
-    let file = "$name.kicad_sch"
+    if ctx.active.contains(key) || ctx.active.len()>=64 { fail broken("") }
+    let leaf_parts = name.split("/")
+    let leaf_name = leaf_parts[leaf_parts.len()-1].clone()
+    // Allocate once per source, including when the flattened name is taken.
+    let file = if ctx.files.lookup(key) is .Some(prev) { prev } else {
+        let base = name.replace("/", "_")
+        let candidate = leaf_name.clone()
+        if ctx.reserved.contains(pcad_small(candidate)) { candidate = base.clone() }
+        let n:u64 = 2
+        while !ctx.reserved.insert(pcad_small(candidate)) {
+            candidate = "${base}_$n"
+            n += 1
+        }
+        let chosen = "$candidate.kicad_sch"
+        ctx.files.insert(key.clone(),chosen.clone())
+        chosen
+    }
     let inst = "_"
     for i in index+1..rows.len() {
         let r = rows[i]
@@ -587,7 +1030,7 @@ fn lt_block(sym: [LtRow], rows: [LtRow], index: u64, name: str, folder: str, ste
     let size = pt(bounds.wide(),bounds.tall())
     let text = "(sheet (at ${mm2(at)}) (size ${mm2(size)}) (fields_autoplaced yes) (stroke (width 0.0254) (type solid)) (fill (color 0 0 0 0))"
     // The fields were placed on KiCad's default sheet before resizing.
-    text.push(lt_field("Sheetname","$name:$inst",plus(at,pt(0,-711600)),"1.27","left bottom",true,0))
+    text.push(lt_field("Sheetname","${name.replace("/", "_")}:$inst",plus(at,pt(0,-711600)),"1.27","left bottom",true,0))
     text.push(lt_field("Sheetfile",file,plus(at,pt(0,4394600)),"1.27","left top",true,0))
     text.push(lt_field("LT_InstName",inst,at,"1.27","",true,0))
     for (raw,label,font) in pins {
@@ -602,8 +1045,12 @@ fn lt_block(sym: [LtRow], rows: [LtRow], index: u64, name: str, folder: str, ste
     text.push(")")
     if ctx.seen.insert(key.clone()) {
         ctx.active.insert(key.clone())
-        let data = std.sys.Fs.read("$folder/$name.asc") catch { _ => fail broken("") }
-        lt_load(data,folder,stem,file,mut ctx,mut d)?
+        if lt_find_asc(folder, name) is .Some(asc_path) {
+            let data = std.sys.Fs.read(asc_path) catch { _ => fail broken("") }
+            lt_load(data,folder,stem,file,"$leaf_name.asc",mut ctx,mut d)?
+        } else {
+            d.warnings.push("Missing '$key.asc' schematic file")
+        }
         ctx.active.remove(key)
     }
     text

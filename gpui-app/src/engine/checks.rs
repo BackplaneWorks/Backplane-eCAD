@@ -1,8 +1,10 @@
 //! Rule checks on the live document. Blood runs the ERC; KiCad 10's CLI runs the DRC, and the ERC
 //! whenever Blood could not apply every rule, on a snapshot.
+use crate::editors::schematic_hierarchy::top_sheet_file;
 use super::*;
 use crate::editors::symbol_browser::{HostPlatform, managed_cli, managed_runtimes};
 use crate::editors::{library::uuid, sexpr::parse};
+use crate::nng::progress::{self, Stop};
 use serde_json::json;
 use std::{collections::HashSet, path::Component, process::Command};
 
@@ -28,6 +30,7 @@ pub(crate) fn root_sheet(path: &Path, text: &str) -> Result<PathBuf, String> {
 pub(super) fn root_from_tree(path: &Path, tree: &crate::editors::sexpr::Sexpr, shown: Option<(String, String)>, project_dir: Option<&Path>) -> Result<PathBuf, String> {
     let id = tree.get("uuid").map(|u| u.arg(0)).unwrap_or_default();
     let mut next_best = None;
+    let mut registered = HashMap::new();
     let mut roots: HashMap<PathBuf, Option<(String, HashSet<String>)>> = HashMap::new();
     let mut seen = HashSet::new();
     let mut any = false;
@@ -46,7 +49,10 @@ pub(super) fn root_from_tree(path: &Path, tree: &crate::editors::sexpr::Sexpr, s
                 return Ok(path.to_owned());
             }
             next_best.get_or_insert_with(|| path.to_owned());
-            continue;
+            // A secondary top sheet may use its own screen UUID as well.
+            if root_id.is_empty() {
+                continue;
+            }
         }
         if project.is_empty() || project.contains(['/', '\\']) {
             continue;
@@ -63,6 +69,23 @@ pub(super) fn root_from_tree(path: &Path, tree: &crate::editors::sexpr::Sexpr, s
                 let word = |n: &crate::editors::sexpr::Sexpr| n.get("uuid").map(|u| u.arg(0));
                 roots.insert(root.clone(), parse(&raw).ok().and_then(|n| Some((word(&n)?, n.all("sheet").filter_map(word).collect()))));
             }
+            // A registered top sheet can have a different instance UUID from
+            // its screen. Verify both the full instance path and actual file,
+            // since old projects can leave their instances in the same file.
+            if roots[&root].as_ref().is_some_and(|r| r.0 != root_id || inside.is_empty()) {
+                let hierarchy = registered.entry(root.clone()).or_insert_with(|| {
+                    let settings = fs::read(root.with_extension("kicad_pro")).ok()?;
+                    let settings: serde_json::Value = super::jsonc::parse(&settings).ok()?;
+                    settings["schematic"]["top_level_sheets"].as_array()?.first()?;
+                    crate::editors::schematic_hierarchy::HierarchyTree::from_root(&root).ok()
+                });
+                if let Some(h) = hierarchy
+                    && h.nodes.iter().any(|n| h.kicad_instance_path(n) == place
+                        && (n.file == path || n.file.canonicalize().is_ok_and(|f| Some(f) == path.canonicalize().ok())))
+                {
+                    return Ok(root);
+                }
+            }
             if let Some((_, sheets)) = roots[&root].as_ref().filter(|r| r.0 == root_id) {
                 if sheets.contains(&inside) {
                     return Ok(root);
@@ -73,9 +96,76 @@ pub(super) fn root_from_tree(path: &Path, tree: &crate::editors::sexpr::Sexpr, s
         }
     }
     if !any {
-        return Ok(path.to_owned());
+        return Ok(adjacent_top_project(path).unwrap_or_else(|| path.to_owned()));
     }
     next_best.ok_or_else(|| format!("Cannot locate root schematic for {}", path.display()))
+}
+
+// A top sheet with only drawings has no symbol or sheet instances. Look
+// beside it for an explicit registration, never guessing from a project name
+// alone. A same-stem project takes precedence even if another one shares it.
+fn adjacent_top_project(sheet: &Path) -> Option<PathBuf> {
+    if sheet.with_extension("kicad_pro").is_file() {
+        return None;
+    }
+    let dir = sheet.parent()?;
+    let entries = fs::read_dir(if dir.as_os_str().is_empty() { Path::new(".") } else { dir }).ok()?;
+    let candidates = entries.flatten().filter_map(|entry| {
+        let project = dir.join(entry.file_name());
+        if project.extension()? != "kicad_pro" || !project.is_file() {
+            return None;
+        }
+        let root = project.with_extension("kicad_sch");
+        if !root.is_file() {
+            return None;
+        }
+        let settings = super::jsonc::parse(&fs::read(project).ok()?).ok()?;
+        Some((root, settings))
+    });
+    unique_top_project(sheet, candidates)
+}
+
+fn unique_top_project(
+    sheet: &Path,
+    candidates: impl IntoIterator<Item = (PathBuf, serde_json::Value)>,
+) -> Option<PathBuf> {
+    let canonical = sheet.canonicalize().ok();
+    let mut matches = candidates.into_iter().filter_map(|(root, settings)| {
+        let tops = settings["schematic"]["top_level_sheets"].as_array()?;
+        let dir = root.parent()?;
+        tops.iter().any(|top| top_sheet_file(top)
+            .is_some_and(|file| {
+                let listed = dir.join(file);
+                listed == sheet || canonical.as_ref().is_some_and(|target| {
+                    listed.canonicalize().as_ref().ok() == Some(target)
+                })
+            })).then_some(root)
+    });
+    let only = matches.next()?;
+    matches.next().is_none().then_some(only)
+}
+
+#[test]
+fn drawing_only_sheet_requires_unambiguous_registration() {
+    let sheet = Path::new("demo/cover.kicad_sch");
+    let candidate = |stem: &str, file: &str| (
+        PathBuf::from(format!("demo/{stem}.kicad_sch")),
+        json!({"schematic": {"top_level_sheets": [{"filename": file}]}}),
+    );
+    let first = candidate("first", "./cover.kicad_sch");
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    fs::create_dir(dir.join("sub")).unwrap();
+    let cover = dir.join("cover");
+    fs::File::create(&cover).unwrap();
+    let project = dir.join("first.kicad_sch");
+    let alias = (project.clone(), candidate("first", "sub/../cover").1);
+    assert_eq!(unique_top_project(&cover, [alias]), Some(project));
+    let second = candidate("second", ".\\\\cover.kicad_sch");
+    let unrelated = candidate("other", "elsewhere/cover.kicad_sch");
+    assert_eq!(unique_top_project(sheet, [unrelated.clone()]), None);
+    assert_eq!(unique_top_project(sheet, [unrelated, first.clone()]), Some(first.0.clone()));
+    assert_eq!(unique_top_project(sheet, [first, second]), None);
 }
 
 #[test]
@@ -148,10 +238,10 @@ fn sibling_snapshot_uses_the_live_copy() {
     let live = super::agents::canonical_path(&sample.join("daughter/daughter.kicad_sch")).unwrap();
     let temp = tempfile::tempdir().unwrap();
     let root = r#"(kicad_sch (sheet (property "Sheetfile" "../daughter/daughter.kicad_sch")))"#;
-    let mut seen = HashSet::new();
+    let mut state = WalkState::default();
     let text = fs::read_to_string(&live).unwrap() + "\n";
-    sheets((&live, &text), &base, temp.path(), root, &mut seen).unwrap();
-    assert!(seen.contains(&live));
+    sheets((&live, &text), &HashMap::new(), &mut state, &base, temp.path(), root).unwrap();
+    assert!(state.seen.contains(&live));
     let staged = snapshot_path(temp.path(), &live).unwrap();
     assert_eq!(fs::read_to_string(staged).unwrap(), text);
 }
@@ -167,6 +257,9 @@ fn erc_on_a_shared_project() {
         revision: 0,
         shown: Some(("project_b".into(), "/b3f257ad-640c-4beb-bc70-dea79d3e6f3f/03fd8cff-6eb0-4392-9ef3-50dc68f78e90".into())),
         project_dir: Some(sample.join("project_b")),
+        parity: false,
+        open_sheets: HashMap::new(),
+        open_stamps: HashMap::new(),
     }.run().unwrap();
     assert!(!report.root);
     let sheets = report.data["sheets"].as_array().unwrap();
@@ -174,56 +267,294 @@ fn erc_on_a_shared_project() {
     eprintln!("ERC findings by sheet: {:?}", sheets.iter().map(|s| (s["path"].as_str(), s["violations"].as_array().unwrap().len())).collect::<Vec<_>>());
 }
 
+fn lexical_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    super::agents::strip_verbatim_prefix(out)
+}
+
+fn normalize_sheet_path(path: &Path) -> PathBuf {
+    super::agents::canonical_path(path).unwrap_or_else(|_| lexical_path(path))
+}
+
+fn record_link_dep(
+    logical: &Path,
+    actual: &Path,
+    disk_stamps: &mut HashMap<PathBuf, Option<Stamp>>,
+    link_deps: &mut HashSet<PathBuf>,
+) {
+    // Keep the uncollapsed logical path (do NOT collapse `link/..` lexically) so POSIX symlink
+    // traversal through `..` follows the live symlink target on subsequent Stamp::of checks.
+    if logical != actual {
+        disk_stamps.insert(logical.to_path_buf(), Stamp::of(logical));
+        link_deps.insert(logical.to_path_buf());
+    }
+}
+
+#[derive(Default)]
+struct WalkState {
+    seen: HashSet<PathBuf>,
+    staged: HashMap<PathBuf, PathBuf>,
+    visited_logical: HashMap<PathBuf, PathBuf>,
+    stack: Vec<PathBuf>,
+    disk_stamps: HashMap<PathBuf, Option<Stamp>>,
+    link_deps: HashSet<PathBuf>,
+    alias_texts: HashMap<PathBuf, String>,
+}
+
+fn normalize_sheet_ref(raw: &str) -> String {
+    raw.trim().replace('\\', "/")
+}
+
 fn sheets(
     live: (&Path, &str),
+    open_sheets: &HashMap<PathBuf, String>,
+    state: &mut WalkState,
     src: &Path,
     scratch: &Path,
     text: &str,
-    seen: &mut HashSet<PathBuf>,
 ) -> Result<(), String> {
     let tree = parse(text).map_err(|e| e.to_string())?;
     for sheet in tree.all("sheet") {
-        let field = sheet
-            .all("property")
-            .find(|f| matches!(f.arg(0).as_str(), "Sheetfile" | "Sheet file" | "Sheet File"))
-            .ok_or("Missing sheet filename")?;
-        let name = field.arg(1);
-        let name = Path::new(&name);
+        let name = sheet.sheet_file().ok_or("Missing sheet filename")?;
+        snapshot_sheet(live, open_sheets, state, src, scratch, &name)?;
+    }
+    Ok(())
+}
+
+fn snapshot_sheet(
+    live: (&Path, &str),
+    open_sheets: &HashMap<PathBuf, String>,
+    state: &mut WalkState,
+    src: &Path,
+    scratch: &Path,
+    name: &str,
+) -> Result<(), String> {
+    let name = normalize_sheet_ref(name);
+    let name = Path::new(&name);
+    if name
+        .components()
+        .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir | Component::ParentDir))
+        || name.extension().is_none_or(|e| e != "kicad_sch")
+    {
+        return Err(format!("Cannot snapshot external sheet {}", name.display()));
+    }
+    let source = src.join(name);
+    let target = snapshot_path(scratch, &source)?;
+    // Keep the logical directory for nested links, but match live buffers
+    // by canonical (or normalized, for unsaved new sheets) path.
+    let actual = normalize_sheet_path(&source);
+    let logical_norm = lexical_path(&source);
+    record_link_dep(&source, &actual, &mut state.disk_stamps, &mut state.link_deps);
+    state.seen.insert(actual.clone());
+    if let Some(prev) = state.staged.get(&target) {
+        if *prev != actual {
+            return Err(format!(
+                "Conflicting sheet path {} collides with staged {}",
+                source.display(),
+                target.display()
+            ));
+        }
+        return Ok(());
+    }
+    if state.stack.contains(&actual) {
+        return Ok(());
+    }
+    state.staged.insert(target.clone(), actual.clone());
+    let child = if actual == live.0 {
+        state.alias_texts.insert(logical_norm, live.1.to_owned());
+        live.1.to_owned()
+    } else if let Some(open) = open_sheets.get(&actual) {
+        state.alias_texts.insert(logical_norm, open.clone());
+        open.clone()
+    } else {
+        state.disk_stamps.entry(actual.clone()).or_insert_with(|| Stamp::of(&source));
+        fs::read_to_string(&source).map_err(|e| format!("{}: {e}", source.display()))?
+    };
+    fs::create_dir_all(target.parent().unwrap()).map_err(|e| e.to_string())?;
+    persist(&target, child.as_bytes()).map_err(|e| e.to_string())?;
+    state.stack.push(actual);
+    let res = sheets(
+        live,
+        open_sheets,
+        state,
+        source.parent().unwrap(),
+        scratch,
+        &child,
+    );
+    state.stack.pop();
+    res
+}
+
+/// `(path, Some((handle, revision)), None)` for an open sheet consumed by a check, or
+/// `(path, None, pre_read_disk_stamp)` for a consumed sheet that was disk-only at check start.
+pub(crate) type SheetStamp = (PathBuf, Option<(u64, u64)>, Option<Stamp>);
+
+/// Walk referenced child sheets in memory (no scratch staging) to identify which sheets belong to
+/// a root's hierarchy, including any additional `schematic.top_level_sheets` in `.kicad_pro`.
+fn collect_hierarchy_paths(
+    root_path: &Path,
+    root_text: &str,
+    open_sheets: &HashMap<PathBuf, String>,
+    state: &mut WalkState,
+) -> Result<(), String> {
+    let Some(base) = root_path.parent() else { return Ok(()) };
+    collect_sheet_paths(base, root_text, open_sheets, state)?;
+    if let Ok(bytes) = fs::read(root_path.with_extension("kicad_pro"))
+        && let Ok(settings) = super::jsonc::parse(&bytes)
+        && let Some(tops) = settings["schematic"]["top_level_sheets"].as_array()
+    {
+        for top in tops {
+            if let Some(name) = top_sheet_file(top) {
+                let p = Path::new(&name);
+                if p.components()
+                    .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir | Component::ParentDir))
+                    || p.extension().is_none_or(|e| e != "kicad_sch")
+                {
+                    continue;
+                }
+                let source = base.join(p);
+                let actual = normalize_sheet_path(&source);
+                let logical_norm = lexical_path(&source);
+                record_link_dep(&source, &actual, &mut state.disk_stamps, &mut state.link_deps);
+                state.seen.insert(actual.clone());
+                if let Some(prev) = state.visited_logical.get(&logical_norm) {
+                    if *prev != actual {
+                        return Err(format!(
+                            "Conflicting sheet path {} collides with {}",
+                            source.display(),
+                            logical_norm.display()
+                        ));
+                    }
+                    continue;
+                }
+                if state.stack.contains(&actual) {
+                    continue;
+                }
+                state.visited_logical.insert(logical_norm.clone(), actual.clone());
+                let child = if let Some(open) = open_sheets.get(&actual) {
+                    state.alias_texts.insert(logical_norm, open.clone());
+                    Some(open.clone())
+                } else {
+                    state.disk_stamps.entry(actual.clone()).or_insert_with(|| Stamp::of(&source));
+                    fs::read_to_string(&source).ok()
+                };
+                if let Some(child) = child {
+                    state.stack.push(actual);
+                    let res = collect_sheet_paths(source.parent().unwrap_or(base), &child, open_sheets, state);
+                    state.stack.pop();
+                    res?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn collect_sheet_paths(
+    src: &Path,
+    text: &str,
+    open_sheets: &HashMap<PathBuf, String>,
+    state: &mut WalkState,
+) -> Result<(), String> {
+    let Ok(tree) = parse(text) else { return Ok(()) };
+    for sheet in tree.all("sheet") {
+        let Some(name_str) = sheet.sheet_file() else {
+            continue;
+        };
+        let name = Path::new(&name_str);
         if name
             .components()
             .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir | Component::ParentDir))
             || name.extension().is_none_or(|e| e != "kicad_sch")
         {
-            return Err(format!("Cannot snapshot external sheet {}", name.display()));
+            continue;
         }
         let source = src.join(name);
-        let target = snapshot_path(scratch, &source)?;
-        // Keep the logical directory for nested links, but match the live buffer
-        // by canonical path. Never silently omit an alias at another location.
-        let actual = super::agents::canonical_path(&source)
-            .map_err(|e| format!("{}: {e}", source.display()))?;
-        if !seen.insert(actual.clone()) {
-            if !target.is_file() {
-                return Err(format!("Cannot snapshot aliased sheet {}", source.display()));
+        let actual = normalize_sheet_path(&source);
+        let logical_norm = lexical_path(&source);
+        record_link_dep(&source, &actual, &mut state.disk_stamps, &mut state.link_deps);
+        state.seen.insert(actual.clone());
+        if let Some(prev) = state.visited_logical.get(&logical_norm) {
+            if *prev != actual {
+                return Err(format!(
+                    "Conflicting sheet path {} collides with {}",
+                    source.display(),
+                    logical_norm.display()
+                ));
             }
             continue;
         }
-        let child = if actual == live.0 {
-            live.1.to_owned()
+        if state.stack.contains(&actual) {
+            continue;
+        }
+        state.visited_logical.insert(logical_norm.clone(), actual.clone());
+        let child = if let Some(open) = open_sheets.get(&actual) {
+            state.alias_texts.insert(logical_norm, open.clone());
+            Some(open.clone())
         } else {
-            fs::read_to_string(&source).map_err(|e| format!("{}: {e}", source.display()))?
+            state.disk_stamps.entry(actual.clone()).or_insert_with(|| Stamp::of(&source));
+            fs::read_to_string(&source).ok()
         };
-        fs::create_dir_all(target.parent().unwrap()).map_err(|e| e.to_string())?;
-        persist(&target, child.as_bytes()).map_err(|e| e.to_string())?;
-        sheets(
-            live,
-            source.parent().unwrap(),
-            scratch,
-            &child,
-            seen,
-        )?;
+        if let Some(child) = child {
+            state.stack.push(actual);
+            let res = collect_sheet_paths(source.parent().unwrap_or(src), &child, open_sheets, state);
+            state.stack.pop();
+            res?;
+        }
     }
     Ok(())
+}
+
+fn consumed_sheet_stamps(
+    live: &Path,
+    open_stamps: &HashMap<PathBuf, (u64, u64)>,
+    disk_stamps: &HashMap<PathBuf, Option<Stamp>>,
+    seen: &HashSet<PathBuf>,
+) -> Vec<SheetStamp> {
+    let mut out: Vec<SheetStamp> = seen
+        .iter()
+        .filter(|p| p.as_path() != live)
+        .map(|p| {
+            if let Some(&hr) = open_stamps.get(p) {
+                (p.clone(), Some(hr), None)
+            } else {
+                let disk = disk_stamps.get(p).copied().unwrap_or_else(|| Stamp::of(p));
+                (p.clone(), None, disk)
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// Whether any consumed sheet dependency has changed, disappeared, been replaced by a new handle,
+/// or (if previously disk-only) changed on disk or been opened and edited since the check began.
+pub(crate) fn deps_outdated(deps: &[SheetStamp]) -> bool {
+    let mut open_now: HashMap<PathBuf, (u64, u64)> = HashMap::new();
+    // The project's settings are only ever read from disk.
+    if deps.iter().any(|d| d.0.extension().is_some_and(|e| e == "kicad_sch")) {
+        // The last hold on a document waits for the turn when it goes, so none may go while the list is locked.
+        let open: Vec<_> = super::lock_opened().iter().rev().filter_map(|o| Some((o.place.path().clone(), o.origin.upgrade()?))).collect();
+        for (path, origin) in open {
+            let Ok(rev) = origin.revision() else { continue };
+            open_now.entry(normalize_sheet_path(&path)).or_insert((origin.handle(), rev));
+        }
+    }
+    deps.iter().any(|(path, open_was, disk_was)| match (open_was, open_now.get(path)) {
+        (Some(was), Some(cur)) => cur != was,
+        (Some(_), None) => true,
+        (None, Some((_, cur_rev))) => *cur_rev > 0 || Stamp::of(path) != *disk_was,
+        (None, None) => Stamp::of(path) != *disk_was,
+    })
 }
 
 /// The document as it was when a check was asked for. `run` needs no document, so it belongs on
@@ -235,6 +566,11 @@ pub struct Check {
     /// The project and place of the copy that was open.
     shown: Option<(String, String)>,
     project_dir: Option<PathBuf>,
+    parity: bool,
+    /// Live text of other open `.kicad_sch` sheets captured at check start (keyed by normalized/canonical path).
+    open_sheets: HashMap<PathBuf, String>,
+    /// `(handle, revision)` of other open `.kicad_sch` sheets captured at check start, for outdatedness checks.
+    open_stamps: HashMap<PathBuf, (u64, u64)>,
 }
 
 pub struct Report {
@@ -248,6 +584,8 @@ pub struct Report {
     pub revision: u64,
     within: Option<(String, String)>,
     project_dir: Option<PathBuf>,
+    /// Dependency stamps of consumed sibling/child/top-level sheets for outdatedness checks.
+    pub(crate) consumed_deps: Vec<SheetStamp>,
 }
 
 /// The project of a copy, by its name and the UUID of its root.
@@ -258,11 +596,19 @@ fn project_of(shown: Option<(String, String)>) -> Option<(String, String)> {
 impl Report {
     /// Number of violations in this report suppressed by project DRC/ERC exclusions.
     pub fn excluded_count(&self) -> usize {
-        let count_list = |list: &Value| -> usize {
+        let layer_aliases = (!self.schematic).then(|| BoardLayerAliases::from_board_text(&self.text));
+        let count_list = |list: &Value, sheet_path: Option<&str>| -> usize {
             list.as_array()
                 .map(|arr| {
                     arr.iter()
-                        .filter(|v| self.exclusions.is_excluded(v, self.schematic))
+                        .filter(|v| {
+                            self.exclusions.is_excluded_with_aliases(
+                                v,
+                                self.schematic,
+                                sheet_path,
+                                layer_aliases.as_ref(),
+                            )
+                        })
                         .count()
                 })
                 .unwrap_or(0)
@@ -273,17 +619,23 @@ impl Report {
                 .map(|sheets| {
                     sheets
                         .iter()
-                        .map(|s| count_list(&s["violations"]))
+                        .map(|s| {
+                            let sp = s["uuid_path"]
+                                .as_str()
+                                .filter(|p| !p.is_empty())
+                                .or_else(|| s["path"].as_str());
+                            count_list(&s["violations"], sp)
+                        })
                         .sum()
                 })
                 .unwrap_or(0)
         } else {
-            count_list(&self.data["violations"])
-                + count_list(&self.data["unconnected_items"])
+            count_list(&self.data["violations"], None)
+                + count_list(&self.data["unconnected_items"], None)
                 + self
                     .data
                     .get("schematic_parity")
-                    .map(count_list)
+                    .map(|v| count_list(v, None))
                     .unwrap_or(0)
         }
     }
@@ -298,6 +650,12 @@ struct ExclusionRule {
     items: Vec<String>,
     /// Optional marker position in mm.
     pos_mm: Option<[f64; 2]>,
+    /// Optional exact marker position in nm.
+    pos_nm: Option<[i64; 2]>,
+    /// Optional DRC board layer in protobuf form (e.g. `"BL_F_Cu"`).
+    layer: Option<String>,
+    /// Optional hierarchical sheet UUID path for ERC exclusions (e.g. `"/root/sub"`).
+    sheet_path: Option<String>,
 }
 
 /// Project-level DRC and ERC exclusions loaded from `.kicad_pro`.
@@ -307,24 +665,713 @@ pub struct ProjectExclusions {
     erc: Vec<ExclusionRule>,
 }
 
+/// Bidirectional KiCad 17.4 DRC report-code ↔ `DrcErrorType` protobuf enum table
+/// (`pcbnew/drc/drc_item.cpp` + `pcbnew/api/api_pcb_enums.cpp`).
+const DRC_CODE_TO_PROTO: &[(&str, &str)] = &[
+    ("unconnected_items", "DRCET_UNCONNECTED_ITEMS"),
+    ("shorting_items", "DRCET_SHORTING_ITEMS"),
+    ("items_not_allowed", "DRCET_ALLOWED_ITEMS"),
+    ("text_on_edge_cuts", "DRCET_TEXT_ON_EDGECUTS"),
+    ("clearance", "DRCET_CLEARANCE"),
+    ("creepage", "DRCET_CREEPAGE"),
+    ("tracks_crossing", "DRCET_TRACKS_CROSSING"),
+    ("copper_edge_clearance", "DRCET_EDGE_CLEARANCE"),
+    ("copper_outside_board", "DRCET_COPPER_OUTSIDE_BOARD"),
+    ("isolated_copper", "DRCET_ISOLATED_COPPER"),
+    ("starved_thermal", "DRCET_STARVED_THERMAL"),
+    ("via_dangling", "DRCET_DANGLING_VIA"),
+    ("track_dangling", "DRCET_DANGLING_TRACK"),
+    ("hole_clearance", "DRCET_HOLE_CLEARANCE"),
+    ("hole_to_hole", "DRCET_DRILLED_HOLES_TOO_CLOSE"),
+    ("holes_co_located", "DRCET_DRILLED_HOLES_COLOCATED"),
+    ("connection_width", "DRCET_CONNECTION_WIDTH"),
+    ("track_width", "DRCET_TRACK_WIDTH"),
+    ("track_angle", "DRCET_TRACK_ANGLE"),
+    ("track_segment_length", "DRCET_TRACK_SEGMENT_LENGTH"),
+    ("annular_width", "DRCET_ANNULAR_WIDTH"),
+    ("drill_out_of_range", "DRCET_DRILL_OUT_OF_RANGE"),
+    ("via_diameter", "DRCET_VIA_DIAMETER"),
+    ("padstack", "DRCET_PADSTACK"),
+    ("padstack_invalid", "DRCET_PADSTACK_INVALID"),
+    ("microvia_drill_out_of_range", "DRCET_MICROVIA_DRILL_OUT_OF_RANGE"),
+    ("malformed_microvia_stack_span", "DRCET_MALFORMED_MICROVIA_STACK_SPAN"),
+    ("microvia_stack_not_filled", "DRCET_MICROVIA_STACK_NOT_FILLED"),
+    ("microvia_stack_depth", "DRCET_MICROVIA_STACK_DEPTH"),
+    ("hole_aspect_ratio", "DRCET_HOLE_ASPECT_RATIO"),
+    ("microvia_crosses_core", "DRCET_MICROVIA_CROSSES_CORE"),
+    ("microvia_spans_dielectrics", "DRCET_MICROVIA_SPANS_DIELECTRICS"),
+    ("courtyards_overlap", "DRCET_OVERLAPPING_FOOTPRINTS"),
+    ("missing_courtyard", "DRCET_MISSING_COURTYARD"),
+    ("malformed_courtyard", "DRCET_MALFORMED_COURTYARD"),
+    ("pth_inside_courtyard", "DRCET_PTH_IN_COURTYARD"),
+    ("npth_inside_courtyard", "DRCET_NPTH_IN_COURTYARD"),
+    ("item_on_disabled_layer", "DRCET_DISABLED_LAYER_ITEM"),
+    ("invalid_outline", "DRCET_INVALID_OUTLINE"),
+    ("duplicate_footprints", "DRCET_DUPLICATE_FOOTPRINT"),
+    ("missing_footprint", "DRCET_MISSING_FOOTPRINT"),
+    ("extra_footprint", "DRCET_EXTRA_FOOTPRINT"),
+    ("net_conflict", "DRCET_NET_CONFLICT"),
+    ("footprint_symbol_mismatch", "DRCET_SCHEMATIC_PARITY"),
+    ("footprint_filters_mismatch", "DRCET_FOOTPRINT_FILTERS"),
+    ("footprint_symbol_field_mismatch", "DRCET_SCHEMATIC_FIELDS_PARITY"),
+    ("lib_footprint_issues", "DRCET_LIB_FOOTPRINT_ISSUES"),
+    ("lib_footprint_mismatch", "DRCET_LIB_FOOTPRINT_MISMATCH"),
+    ("unresolved_variable", "DRCET_UNRESOLVED_VARIABLE"),
+    ("assertion_failure", "DRCET_ASSERTION_FAILURE"),
+    ("generic_warning", "DRCET_GENERIC_WARNING"),
+    ("generic_error", "DRCET_GENERIC_ERROR"),
+    ("copper_sliver", "DRCET_COPPER_SLIVER"),
+    ("solder_mask_bridge", "DRCET_SOLDERMASK_BRIDGE"),
+    ("silk_over_copper", "DRCET_SILK_MASK_CLEARANCE"),
+    ("silk_edge_clearance", "DRCET_SILK_EDGE_CLEARANCE"),
+    ("silk_overlap", "DRCET_SILK_CLEARANCE"),
+    ("line_width", "DRCET_LINE_WIDTH"),
+    ("text_height", "DRCET_TEXT_HEIGHT"),
+    ("length_out_of_range", "DRCET_LENGTH_OUT_OF_RANGE"),
+    ("net_chain_stub_length", "DRCET_NET_CHAIN_STUB_TOO_LONG"),
+    ("net_chain_return_path", "DRCET_NET_CHAIN_RETURN_PATH_BREAK"),
+    ("net_chain_tuning_profiles", "DRCET_NET_CHAIN_TUNING_PROFILES"),
+    ("skew_out_of_range", "DRCET_SKEW_OUT_OF_RANGE"),
+    ("too_many_vias", "DRCET_VIA_COUNT_OUT_OF_RANGE"),
+    ("diff_pair_gap_out_of_range", "DRCET_DIFF_PAIR_GAP_OUT_OF_RANGE"),
+    ("diff_pair_uncoupled_length_too_long", "DRCET_DIFF_PAIR_UNCOUPLED_LENGTH_TOO_LONG"),
+    ("footprint", "DRCET_FOOTPRINT"),
+    ("footprint_type_mismatch", "DRCET_FOOTPRINT_TYPE_MISMATCH"),
+    ("through_hole_pad_without_hole", "DRCET_PAD_TH_WITH_NO_HOLE"),
+    ("footprint_scaled_with_pads", "DRCET_FOOTPRINT_SCALED_WITH_PADS"),
+    ("mirrored_text_on_front_layer", "DRCET_MIRRORED_TEXT_ON_FRONT_LAYER"),
+    ("nonmirrored_text_on_back_layer", "DRCET_NONMIRRORED_TEXT_ON_BACK_LAYER"),
+    ("missing_tuning_profile", "DRCET_MISSING_TUNING_PROFILE"),
+    ("tuning_profile_track_geometries", "DRCET_TUNING_PROFILE_IMPLICIT_RULES"),
+    ("track_on_post_machined_layer", "DRCET_TRACK_ON_POST_MACHINED_LAYER"),
+    ("track_not_centered_on_via", "DRCET_TRACK_NOT_CENTERED_ON_VIA"),
+];
+
+/// Bidirectional KiCad 17.4 ERC report-code ↔ `ErcErrorType` protobuf enum table
+/// (`eeschema/erc/erc_item.cpp` + `eeschema/api/api_sch_enums.cpp`).
+const ERC_CODE_TO_PROTO: &[(&str, &str)] = &[
+    ("duplicate_sheet_names", "ERCET_DUPLICATE_SHEET_NAME"),
+    ("endpoint_off_grid", "ERCET_ENDPOINT_OFF_GRID"),
+    ("pin_not_connected", "ERCET_PIN_NOT_CONNECTED"),
+    ("pin_not_driven", "ERCET_PIN_NOT_DRIVEN"),
+    ("power_pin_not_driven", "ERCET_POWERPIN_NOT_DRIVEN"),
+    ("duplicate_pins", "ERCET_DUPLICATE_PIN_ERROR"),
+    ("wired_implicit_power", "ERCET_WIRED_IMPLICIT_POWER"),
+    ("pin_to_pin", "ERCET_PIN_TO_PIN_ERROR"),
+    ("pin_to_pin", "ERCET_PIN_TO_PIN_WARNING"),
+    ("generic-warning", "ERCET_GENERIC_WARNING"),
+    ("generic-error", "ERCET_GENERIC_ERROR"),
+    ("hier_label_mismatch", "ERCET_HIERARCHICAL_LABEL"),
+    ("four_way_junction", "ERCET_FOUR_WAY_JUNCTION"),
+    ("label_multiple_wires", "ERCET_LABEL_MULTIPLE_WIRES"),
+    ("no_connect_connected", "ERCET_NOCONNECT_CONNECTED"),
+    ("no_connect_dangling", "ERCET_NOCONNECT_NOT_CONNECTED"),
+    ("label_dangling", "ERCET_LABEL_NOT_CONNECTED"),
+    ("isolated_pin_label", "ERCET_LABEL_SINGLE_PIN"),
+    ("similar_labels", "ERCET_SIMILAR_LABELS"),
+    ("similar_power", "ERCET_SIMILAR_POWER"),
+    ("similar_label_and_power", "ERCET_SIMILAR_LABEL_AND_POWER"),
+    ("single_global_label", "ERCET_SINGLE_GLOBAL_LABEL"),
+    ("same_local_global_label", "ERCET_SAME_LOCAL_GLOBAL_LABEL"),
+    ("same_local_global_power", "ERCET_SAME_LOCAL_GLOBAL_POWER"),
+    ("different_unit_footprint", "ERCET_DIFFERENT_UNIT_FP"),
+    ("different_unit_net", "ERCET_DIFFERENT_UNIT_NET"),
+    ("bus_definition_conflict", "ERCET_BUS_ALIAS_CONFLICT"),
+    ("multiple_net_names", "ERCET_DRIVER_CONFLICT"),
+    ("net_not_bus_member", "ERCET_BUS_ENTRY_CONFLICT"),
+    ("bus_to_bus_conflict", "ERCET_BUS_TO_BUS_CONFLICT"),
+    ("bus_to_net_conflict", "ERCET_BUS_TO_NET_CONFLICT"),
+    ("ground_pin_not_ground", "ERCET_GROUND_PIN_NOT_GROUND"),
+    ("stacked_pin_name", "ERCET_STACKED_PIN_SYNTAX"),
+    ("field_name_whitespace", "ERCET_FIELD_NAME_WHITESPACE"),
+    ("empty_label_name", "ERCET_EMPTY_LABEL_NAME"),
+    ("empty_power_value", "ERCET_EMPTY_POWER_VALUE"),
+    ("duplicate_sheet_suffix", "ERCET_DUPLICATE_SHEET_SUFFIX"),
+    ("ref_suffix_mismatch", "ERCET_REF_SUFFIX_MISMATCH"),
+    ("pin_map_bad_pad", "ERCET_PIN_MAP_BAD_PAD"),
+    ("pin_map_unmapped_pin", "ERCET_PIN_MAP_UNMAPPED_PIN"),
+    ("pin_map_duplicate_pad", "ERCET_PIN_MAP_DUPLICATE_PAD"),
+    ("pin_map_stale_pin", "ERCET_PIN_MAP_STALE_PIN"),
+    ("unresolved_variable", "ERCET_UNRESOLVED_VARIABLE"),
+    ("undefined_netclass", "ERCET_UNDEFINED_NETCLASS"),
+    ("simulation_model_issue", "ERCET_SIMULATION_MODEL"),
+    ("wire_dangling", "ERCET_WIRE_DANGLING"),
+    ("lib_symbol_issues", "ERCET_LIB_SYMBOL_ISSUES"),
+    ("lib_symbol_mismatch", "ERCET_LIB_SYMBOL_MISMATCH"),
+    ("lib_part_not_released", "ERCET_LIB_PART_NOT_RELEASED"),
+    ("footprint_link_issues", "ERCET_FOOTPRINT_LINK_ISSUES"),
+    ("footprint_filter", "ERCET_FOOTPRINT_FILTERS"),
+    ("unannotated", "ERCET_UNANNOTATED"),
+    ("extra_units", "ERCET_EXTRA_UNITS"),
+    ("missing_unit", "ERCET_MISSING_UNIT"),
+    ("missing_input_pin", "ERCET_MISSING_INPUT_PIN"),
+    ("missing_bidi_pin", "ERCET_MISSING_BIDI_PIN"),
+    ("missing_power_pin", "ERCET_MISSING_POWER_INPUT_PIN"),
+    ("unit_value_mismatch", "ERCET_DIFFERENT_UNIT_VALUE"),
+    ("duplicate_reference", "ERCET_DUPLICATE_REFERENCE"),
+    ("bus_entry_needed", "ERCET_BUS_ENTRY_NEEDED"),
+    ("unconnected_wire_endpoint", "ERCET_UNCONNECTED_WIRE_ENDPOINT"),
+    ("variant_symbol_invalid", "ERCET_VARIANT_SYMBOL_INVALID"),
+    ("variant_symbol_incompatible", "ERCET_VARIANT_SYMBOL_INCOMPATIBLE"),
+    ("annotation_action", "ERCET_ANNOTATION_ACTION"),
+];
+
+const NIL_UUID: &str = "00000000-0000-0000-0000-000000000000";
+
 fn normalize_error_type(raw: &str) -> String {
     let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.eq_ignore_ascii_case("DRCET_TEXT_THICKNESS")
+        || trimmed.eq_ignore_ascii_case("text_thickness")
+    {
+        return "line_width".to_owned();
+    }
+    if trimmed.eq_ignore_ascii_case("generic_warning") {
+        return "generic_warning".to_owned();
+    }
+    if trimmed.eq_ignore_ascii_case("generic_error") {
+        return "generic_error".to_owned();
+    }
+    for &(code, proto) in DRC_CODE_TO_PROTO.iter().chain(ERC_CODE_TO_PROTO.iter()) {
+        if trimmed.eq_ignore_ascii_case(code) || trimmed.eq_ignore_ascii_case(proto) {
+            return code.to_owned();
+        }
+    }
+    // Legacy `ERCE_*` / `DRCE_*` prefixes (e.g. KiCad 9/hand-written fixtures).
+    if let Some(rest) = trimmed.strip_prefix("ERCE_") {
+        let candidate = format!("ERCET_{rest}");
+        if let Some(&(code, _)) = ERC_CODE_TO_PROTO
+            .iter()
+            .find(|(_, p)| p.eq_ignore_ascii_case(&candidate))
+        {
+            return code.to_owned();
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix("DRCE_") {
+        let candidate = format!("DRCET_{rest}");
+        if let Some(&(code, _)) = DRC_CODE_TO_PROTO
+            .iter()
+            .find(|(_, p)| p.eq_ignore_ascii_case(&candidate))
+        {
+            return code.to_owned();
+        }
+    }
     let stripped = trimmed
         .strip_prefix("DRCET_")
+        .or_else(|| trimmed.strip_prefix("ERCET_"))
         .or_else(|| trimmed.strip_prefix("ERCE_"))
+        .or_else(|| trimmed.strip_prefix("DRCE_"))
         .or_else(|| trimmed.strip_prefix("DRC_"))
         .or_else(|| trimmed.strip_prefix("ERC_"))
         .unwrap_or(trimmed);
     stripped.to_ascii_lowercase()
 }
 
-fn parse_nm_field(v: &Value) -> Option<f64> {
-    if let Some(n) = v.as_f64() {
-        Some(n / 1e6)
-    } else if let Some(s) = v.as_str() {
-        s.trim().parse::<f64>().ok().map(|n| n / 1e6)
+fn report_code_to_proto(
+    code: &str,
+    is_warning: bool,
+    schematic: bool,
+) -> Result<&'static str, String> {
+    let trimmed = code.trim();
+    if trimmed.is_empty() {
+        return Err("Cannot exclude violation without a KiCad error type.".into());
+    }
+    if schematic {
+        if trimmed.eq_ignore_ascii_case("pin_to_pin") {
+            return Ok(if is_warning {
+                "ERCET_PIN_TO_PIN_WARNING"
+            } else {
+                "ERCET_PIN_TO_PIN_ERROR"
+            });
+        }
+        if trimmed.eq_ignore_ascii_case("generic_warning") {
+            return Ok("ERCET_GENERIC_WARNING");
+        }
+        if trimmed.eq_ignore_ascii_case("generic_error") {
+            return Ok("ERCET_GENERIC_ERROR");
+        }
+        if let Some(&(_, proto)) = ERC_CODE_TO_PROTO
+            .iter()
+            .find(|(c, p)| trimmed.eq_ignore_ascii_case(c) || trimmed.eq_ignore_ascii_case(p))
+        {
+            return Ok(proto);
+        }
+        return Err(format!("Unsupported ERC error type for exclusion: '{trimmed}'."));
+    }
+    if trimmed.eq_ignore_ascii_case("text_thickness")
+        || trimmed.eq_ignore_ascii_case("DRCET_TEXT_THICKNESS")
+    {
+        return Ok("DRCET_LINE_WIDTH");
+    }
+    if let Some(&(_, proto)) = DRC_CODE_TO_PROTO
+        .iter()
+        .find(|(c, p)| trimmed.eq_ignore_ascii_case(c) || trimmed.eq_ignore_ascii_case(p))
+    {
+        return Ok(proto);
+    }
+    Err(format!("Unsupported DRC error type for exclusion: '{trimmed}'."))
+}
+
+fn drc_marker_type_for_proto(proto: &str) -> &'static str {
+    // Matches `PCB_MARKER::PCB_MARKER` (`pcbnew/pcb_marker.cpp:65-85`).
+    match proto {
+        "DRCET_UNCONNECTED_ITEMS" => "MT_RATSNEST",
+        "DRCET_MISSING_FOOTPRINT"
+        | "DRCET_DUPLICATE_FOOTPRINT"
+        | "DRCET_EXTRA_FOOTPRINT"
+        | "DRCET_NET_CONFLICT"
+        | "DRCET_SCHEMATIC_PARITY"
+        | "DRCET_SCHEMATIC_FIELDS_PARITY"
+        | "DRCET_FOOTPRINT_FILTERS" => "MT_PARITY",
+        _ => "MT_DRC",
+    }
+}
+
+fn drc_proto_stores_layer(proto: &str) -> bool {
+    // Matches `PCB_MARKER::ToProto` (`pcbnew/pcb_marker.cpp:124-137`).
+    matches!(
+        proto,
+        "DRCET_COPPER_SLIVER"
+            | "DRCET_GENERIC_WARNING"
+            | "DRCET_GENERIC_ERROR"
+            | "DRCET_UNCONNECTED_ITEMS"
+            | "DRCET_STARVED_THERMAL"
+    )
+}
+
+fn is_canonical_proto_board_layer(bl: &str) -> bool {
+    if matches!(
+        bl,
+        "BL_F_Cu"
+            | "BL_B_Cu"
+            | "BL_F_Adhes"
+            | "BL_B_Adhes"
+            | "BL_F_Paste"
+            | "BL_B_Paste"
+            | "BL_F_SilkS"
+            | "BL_B_SilkS"
+            | "BL_F_Mask"
+            | "BL_B_Mask"
+            | "BL_Dwgs_User"
+            | "BL_Cmts_User"
+            | "BL_Eco1_User"
+            | "BL_Eco2_User"
+            | "BL_Edge_Cuts"
+            | "BL_Margin"
+            | "BL_F_CrtYd"
+            | "BL_B_CrtYd"
+            | "BL_F_Fab"
+            | "BL_B_Fab"
+            | "BL_Rescue"
+    ) {
+        return true;
+    }
+    if let Some(rest) = bl.strip_prefix("BL_In").and_then(|s| s.strip_suffix("_Cu")) {
+        if let Ok(n) = rest.parse::<u8>() {
+            return (1..=30).contains(&n) && rest == n.to_string();
+        }
+    }
+    if let Some(rest) = bl.strip_prefix("BL_User_") {
+        if let Ok(n) = rest.parse::<u8>() {
+            return (1..=45).contains(&n) && rest == n.to_string();
+        }
+    }
+    false
+}
+
+fn proto_board_layer_name(layer: &str) -> Option<String> {
+    let trimmed = layer.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("BL_") {
+        return is_canonical_proto_board_layer(trimmed).then(|| trimmed.to_owned());
+    }
+    let normalized = match trimmed {
+        "F.Silkscreen" => "F_SilkS".to_owned(),
+        "B.Silkscreen" => "B_SilkS".to_owned(),
+        "F.Courtyard" => "F_CrtYd".to_owned(),
+        "B.Courtyard" => "B_CrtYd".to_owned(),
+        "User.Drawings" => "Dwgs_User".to_owned(),
+        "User.Comments" => "Cmts_User".to_owned(),
+        "User.Eco1" => "Eco1_User".to_owned(),
+        "User.Eco2" => "Eco2_User".to_owned(),
+        other => other.replace('.', "_"),
+    };
+    let candidate = format!("BL_{normalized}");
+    is_canonical_proto_board_layer(&candidate).then_some(candidate)
+}
+
+/// Mapping from displayed board layer names (from a board's `(layers ...)` table, where a
+/// layer may carry a user-defined display alias) to canonical KiCad layer names.
+/// Duplicate displayed names are recorded as `None` (ambiguous) so they never guess.
+#[derive(Debug, Clone, Default)]
+pub struct BoardLayerAliases {
+    by_display: HashMap<String, Option<String>>,
+}
+
+impl BoardLayerAliases {
+    pub fn from_board_text(board_text: &str) -> Self {
+        let Ok(root) = crate::editors::sexpr::parse(board_text) else {
+            return Self::default();
+        };
+        let Some(layers) = root.get("layers") else {
+            return Self::default();
+        };
+        let mut by_display: HashMap<String, Option<String>> = HashMap::new();
+        for entry in layers.items().iter().skip(1) {
+            let canonical_owned = entry.arg(0);
+            let canonical = canonical_owned.trim();
+            if canonical.is_empty() {
+                continue;
+            }
+            let user_alias_owned = entry.arg(2);
+            let user_alias = user_alias_owned.trim();
+            let display = if !user_alias.is_empty() {
+                user_alias
+            } else {
+                canonical
+            };
+            match by_display.get_mut(display) {
+                None => {
+                    by_display.insert(display.to_owned(), Some(canonical.to_owned()));
+                }
+                Some(slot) => {
+                    if slot.as_deref() != Some(canonical) {
+                        *slot = None;
+                    }
+                }
+            }
+        }
+        Self { by_display }
+    }
+
+    /// Resolve a report's displayed layer name to a canonical KiCad layer name.
+    /// Checks the board's displayed-name map first (so user aliases that collide with canonical
+    /// names resolve accurately or report ambiguity) before falling back to canonical names.
+    pub fn resolve_to_canonical(&self, raw: &str) -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(mapped) = self.by_display.get(trimmed) {
+            return mapped.clone();
+        }
+        proto_board_layer_name(trimmed).map(|_| trimmed.to_owned())
+    }
+
+    /// Resolve a report's displayed layer name to a KiCad protobuf `BL_*` enum string.
+    pub fn resolve_to_proto(&self, raw: &str) -> Option<String> {
+        self.resolve_to_canonical(raw)
+            .and_then(|c| proto_board_layer_name(&c))
+    }
+}
+
+/// Collect all stored item identity UUIDs from a `.kicad_pcb` S-expression (`uuid`, `tstamp`,
+/// `id`, including nested footprint pads/graphics/zones), excluding group `members` lists and
+/// free-text strings.
+pub fn collect_board_item_uuids(board_text: &str) -> HashSet<String> {
+    fn walk(node: &crate::editors::sexpr::Sexpr, out: &mut HashSet<String>) {
+        let key = node.key();
+        if matches!(key, "uuid" | "tstamp" | "id") {
+            let raw = node.arg(0);
+            let trimmed = raw.trim();
+            if is_valid_non_nil_uuid(trimmed) {
+                out.insert(trimmed.to_ascii_lowercase());
+            }
+            return;
+        }
+        if key == "members" {
+            return;
+        }
+        for child in node.items().iter().skip(1) {
+            if !child.items().is_empty() {
+                walk(child, out);
+            }
+        }
+    }
+    let mut out = HashSet::new();
+    if let Ok(root) = crate::editors::sexpr::parse(board_text) {
+        walk(&root, &mut out);
+    }
+    out
+}
+
+fn is_valid_non_nil_uuid(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.len() != 36 || trimmed.eq_ignore_ascii_case(NIL_UUID) {
+        return false;
+    }
+    let bytes = trimmed.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        let is_dash = matches!(i, 8 | 13 | 18 | 23);
+        if is_dash {
+            if b != b'-' {
+                return false;
+            }
+        } else if !b.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+fn parse_uuid_sheet_path(raw: &str) -> Option<Vec<String>> {
+    let segs: Vec<String> = raw
+        .trim()
+        .split('/')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if segs.is_empty() || !segs.iter().all(|s| is_valid_non_nil_uuid(s)) {
+        return None;
+    }
+    Some(segs)
+}
+
+fn canonical_sheet_path(uuids: &[String]) -> String {
+    let mut out = String::new();
+    for u in uuids {
+        out.push('/');
+        out.push_str(&u.to_ascii_lowercase());
+    }
+    out
+}
+
+fn normalize_sheet_path_str(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.to_ascii_lowercase())
+}
+
+fn parse_proto_sheet_path(sp: &Value) -> Option<String> {
+    if let Some(s) = sp.as_str() {
+        return normalize_sheet_path_str(s);
+    }
+    let path_val = sp.get("path")?;
+    if let Some(arr) = path_val.as_array() {
+        let uuids: Vec<String> = arr
+            .iter()
+            .filter_map(|elem| {
+                elem.as_str()
+                    .or_else(|| elem.get("value").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(NIL_UUID))
+                    .map(str::to_owned)
+            })
+            .collect();
+        if uuids.is_empty() {
+            return None;
+        }
+        return Some(canonical_sheet_path(&uuids));
+    }
+    path_val.as_str().and_then(normalize_sheet_path_str)
+}
+
+/// Build a KiCad 10/17.4 protobuf-JSON `DrcExclusion` or `ErcExclusion` entry for `.kicad_pro`.
+pub fn build_exclusion_entry(
+    code: &str,
+    pos_nm: [i64; 2],
+    item_uuids: &[String],
+    layer: Option<&str>,
+    sheet_path: Option<&str>,
+    is_warning: bool,
+    schematic: bool,
+) -> Result<Value, String> {
+    let error_type = report_code_to_proto(code, is_warning, schematic)?;
+    let items: Vec<Value> = item_uuids
+        .iter()
+        .map(|u| u.trim())
+        .filter(|u| !u.is_empty() && !u.eq_ignore_ascii_case(NIL_UUID))
+        .map(|u| json!({ "value": u }))
+        .collect();
+
+    // `sch_marker.cpp:125-142`: generic warning/error and unresolved variable markers on fields
+    // without persistent KIIDs require the parent KIID + `child.text_value`, which reports omit.
+    if schematic
+        && items.is_empty()
+        && matches!(
+            error_type,
+            "ERCET_GENERIC_WARNING" | "ERCET_GENERIC_ERROR" | "ERCET_UNRESOLVED_VARIABLE"
+        )
+    {
+        return Err(format!(
+            "Cannot exclude {error_type} without a stable item UUID or child text reference."
+        ));
+    }
+
+    let mut marker = serde_json::Map::new();
+    marker.insert("error_type".into(), Value::String(error_type.to_owned()));
+    marker.insert(
+        "position".into(),
+        json!({
+            "x_nm": pos_nm[0].to_string(),
+            "y_nm": pos_nm[1].to_string(),
+        }),
+    );
+    if !items.is_empty() {
+        marker.insert("items".into(), Value::Array(items));
+    }
+    if !schematic {
+        // `pcb_marker.cpp:118-146`: always emit `marker_type`, and emit `layer` ONLY for the
+        // 5 layer-sensitive error types (defaulting undefined/missing layer to `BL_F_Cu`).
+        marker.insert(
+            "marker_type".into(),
+            Value::String(drc_marker_type_for_proto(error_type).to_owned()),
+        );
+        if drc_proto_stores_layer(error_type) {
+            let bl = match layer.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(raw) => proto_board_layer_name(raw).ok_or_else(|| {
+                    format!(
+                        "Cannot exclude {error_type}: unrecognized board layer '{raw}' (custom layer names cannot be mapped without canonical layer ID)."
+                    )
+                })?,
+                None => "BL_F_Cu".to_owned(),
+            };
+            marker.insert("layer".into(), Value::String(bl));
+        }
     } else {
-        None
+        // `common/api/api_utils.cpp:328` (`PackSheetPath`): `SheetPath.path` is `repeated KIID`.
+        if let Some(raw_sp) = sheet_path
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "/")
+        {
+            let uuids = parse_uuid_sheet_path(raw_sp).ok_or_else(|| {
+                format!(
+                    "Cannot exclude ERC violation: sheet path '{raw_sp}' does not contain valid KiCad sheet UUIDs."
+                )
+            })?;
+            let packed: Vec<Value> = uuids.into_iter().map(|u| json!({ "value": u })).collect();
+            marker.insert("sheet_specific_path".into(), json!({ "path": packed }));
+        }
+    }
+    Ok(json!({ "marker": Value::Object(marker) }))
+}
+
+fn sorted_non_nil_uuids<'a>(iter: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut out: Vec<String> = iter
+        .into_iter()
+        .map(str::trim)
+        .filter(|u| !u.is_empty() && !u.eq_ignore_ascii_case(NIL_UUID))
+        .map(str::to_ascii_lowercase)
+        .collect();
+    out.sort();
+    out
+}
+
+fn exclusion_rules_match(a: &ExclusionRule, b: &ExclusionRule) -> bool {
+    if a.error_type != b.error_type {
+        return false;
+    }
+    if a.error_type != "unconnected_items" && a.layer != b.layer {
+        return false;
+    }
+    if a.sheet_path != b.sheet_path {
+        return false;
+    }
+    if sorted_non_nil_uuids(a.items.iter().map(String::as_str))
+        != sorted_non_nil_uuids(b.items.iter().map(String::as_str))
+    {
+        return false;
+    }
+    match (a.pos_nm, b.pos_nm) {
+        (Some(pa), Some(pb)) => pa == pb,
+        _ => match (a.pos_mm, b.pos_mm) {
+            (Some(pa), Some(pb)) => {
+                (pa[0] - pb[0]).abs() <= 0.001 && (pa[1] - pb[1]).abs() <= 0.001
+            }
+            (None, None) => true,
+            _ => false,
+        },
+    }
+}
+
+/// Idempotently append `entry` to `/board/design_settings/drc_exclusions` or `/erc/erc_exclusions`
+/// in a parsed `.kicad_pro` JSON `Value`, returning `Ok(true)` if inserted or `Ok(false)` if an
+/// equivalent exclusion already existed.
+pub fn add_project_exclusion_value(
+    root: &mut Value,
+    entry: &Value,
+    schematic: bool,
+) -> Result<bool, String> {
+    let new_rule = parse_exclusion_entry(entry)
+        .ok_or_else(|| "Invalid exclusion entry.".to_owned())?;
+    let root_obj = root
+        .as_object_mut()
+        .ok_or_else(|| "Project file root is not a JSON object.".to_owned())?;
+
+    let arr = if schematic {
+        let erc = root_obj
+            .entry("erc")
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        let erc_obj = erc
+            .as_object_mut()
+            .ok_or_else(|| "Project file 'erc' section is not a JSON object.".to_owned())?;
+        let list = erc_obj
+            .entry("erc_exclusions")
+            .or_insert_with(|| Value::Array(Vec::new()));
+        list.as_array_mut()
+            .ok_or_else(|| "Project file 'erc.erc_exclusions' is not a JSON array.".to_owned())?
+    } else {
+        let board = root_obj
+            .entry("board")
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        let board_obj = board
+            .as_object_mut()
+            .ok_or_else(|| "Project file 'board' section is not a JSON object.".to_owned())?;
+        let ds = board_obj
+            .entry("design_settings")
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        let ds_obj = ds
+            .as_object_mut()
+            .ok_or_else(|| "Project file 'board.design_settings' is not a JSON object.".to_owned())?;
+        let list = ds_obj
+            .entry("drc_exclusions")
+            .or_insert_with(|| Value::Array(Vec::new()));
+        list.as_array_mut().ok_or_else(|| {
+            "Project file 'board.design_settings.drc_exclusions' is not a JSON array.".to_owned()
+        })?
+    };
+
+    if arr
+        .iter()
+        .filter_map(parse_exclusion_entry)
+        .any(|existing| exclusion_rules_match(&existing, &new_rule))
+    {
+        return Ok(false);
+    }
+    arr.push(entry.clone());
+    Ok(true)
+}
+
+/// Pure JSON-to-JSON wrapper around `add_project_exclusion_value` for testing and validation.
+pub fn add_project_exclusion_json(
+    project_text: &str,
+    entry: &Value,
+    schematic: bool,
+) -> Result<(String, bool), String> {
+    let mut root: Value = super::jsonc::parse(project_text.as_bytes())
+        .map_err(|e| format!("Could not parse project file: {e}"))?;
+    let changed = add_project_exclusion_value(&mut root, entry, schematic)?;
+    if !changed {
+        return Ok((project_text.to_owned(), false));
+    }
+    let out = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
+    Ok((format!("{out}\n"), true))
+}
+
+fn parse_nm_i64(v: &Value) -> Option<i64> {
+    if let Some(n) = v.as_i64() {
+        Some(n)
+    } else if let Some(s) = v.as_str() {
+        s.trim().parse::<i64>().ok()
+    } else {
+        v.as_f64().map(|n| n.round() as i64)
     }
 }
 
@@ -351,15 +1398,35 @@ fn parse_exclusion_entry(entry: &Value) -> Option<ExclusionRule> {
                     .collect()
             })
             .unwrap_or_default();
-        let pos_mm = marker.get("position").and_then(|p| {
-            let x = p.get("x_nm").and_then(parse_nm_field)?;
-            let y = p.get("y_nm").and_then(parse_nm_field)?;
+        let pos_nm = marker.get("position").and_then(|p| {
+            let obj = p.as_object()?;
+            let x = match obj.get("x_nm") {
+                Some(v) => parse_nm_i64(v)?,
+                None => 0,
+            };
+            let y = match obj.get("y_nm") {
+                Some(v) => parse_nm_i64(v)?,
+                None => 0,
+            };
             Some([x, y])
         });
+        let pos_mm = pos_nm.map(|[x, y]| [x as f64 / 1e6, y as f64 / 1e6]);
+        let layer = marker
+            .get("layer")
+            .and_then(Value::as_str)
+            .and_then(proto_board_layer_name);
+        let sheet_path = marker
+            .get("sheet_specific_path")
+            .and_then(parse_proto_sheet_path)
+            .or_else(|| marker.get("main_item_sheet_path").and_then(parse_proto_sheet_path))
+            .or_else(|| marker.get("aux_item_sheet_path").and_then(parse_proto_sheet_path));
         return Some(ExclusionRule {
             error_type,
             items,
             pos_mm,
+            pos_nm,
+            layer,
+            sheet_path,
         });
     }
     // Legacy KiCad 8/9 pipe-delimited exclusion string: "type|x_nm|y_nm|uuid1|uuid2"
@@ -369,8 +1436,10 @@ fn parse_exclusion_entry(entry: &Value) -> Option<ExclusionRule> {
     if error_type.is_empty() {
         return None;
     }
-    let x_mm = parts.next().and_then(|p| p.trim().parse::<f64>().ok()).map(|n| n / 1e6);
-    let y_mm = parts.next().and_then(|p| p.trim().parse::<f64>().ok()).map(|n| n / 1e6);
+    let x_raw = parts.next().and_then(|p| p.trim().parse::<i64>().ok());
+    let y_raw = parts.next().and_then(|p| p.trim().parse::<i64>().ok());
+    let x_mm = x_raw.map(|n| n as f64 / 1e6);
+    let y_mm = y_raw.map(|n| n as f64 / 1e6);
     let items: Vec<String> = parts
         .map(str::trim)
         .filter(|p| !p.is_empty())
@@ -380,6 +1449,9 @@ fn parse_exclusion_entry(entry: &Value) -> Option<ExclusionRule> {
         error_type,
         items,
         pos_mm: x_mm.zip(y_mm).map(|(x, y)| [x, y]),
+        pos_nm: x_raw.zip(y_raw).map(|(x, y)| [x, y]),
+        layer: None,
+        sheet_path: None,
     })
 }
 
@@ -412,14 +1484,33 @@ impl ProjectExclusions {
         let Ok(bytes) = fs::read(&pro) else {
             return Self::default();
         };
-        let Ok(json) = serde_json::from_slice::<Value>(&bytes) else {
+        let Ok(json) = super::jsonc::parse(&bytes) else {
             return Self::default();
         };
         Self::from_project_json(&json)
     }
 
     /// Returns `true` if violation JSON `v` is explicitly marked excluded or matches a saved project exclusion.
+    #[cfg(test)]
     pub fn is_excluded(&self, v: &Value, schematic: bool) -> bool {
+        self.is_excluded_with_aliases(v, schematic, None, None)
+    }
+
+    /// Returns `true` if violation JSON `v` (optionally scoped to `sheet_path`) is excluded.
+    #[cfg(test)]
+    pub fn is_excluded_on_sheet(&self, v: &Value, schematic: bool, sheet_path: Option<&str>) -> bool {
+        self.is_excluded_with_aliases(v, schematic, sheet_path, None)
+    }
+
+    /// Returns `true` if violation JSON `v` is excluded, resolving any renamed board layers
+    /// through `layer_aliases`.
+    pub fn is_excluded_with_aliases(
+        &self,
+        v: &Value,
+        schematic: bool,
+        sheet_path: Option<&str>,
+        layer_aliases: Option<&BoardLayerAliases>,
+    ) -> bool {
         if v["excluded"] == true || v["severity"].as_str() == Some("exclusion") {
             return true;
         }
@@ -436,15 +1527,46 @@ impl ProjectExclusions {
         if v_type.is_empty() {
             return false;
         }
-        let v_items: Vec<&str> = v
-            .get("items")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|i| i.get("uuid").and_then(Value::as_str))
-                    .collect()
+        let raw_layer = v
+            .get("layer")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let v_layer = raw_layer.and_then(|raw| match layer_aliases {
+            Some(aliases) => aliases.resolve_to_proto(raw),
+            None => proto_board_layer_name(raw),
+        });
+        let v_sheet_path = sheet_path
+            .and_then(normalize_sheet_path_str)
+            .or_else(|| {
+                v.get("sheet_path")
+                    .and_then(Value::as_str)
+                    .and_then(normalize_sheet_path_str)
             })
-            .unwrap_or_default();
+            .or_else(|| {
+                v.get("items")
+                    .and_then(Value::as_array)?
+                    .first()?
+                    .get("sheet_path")
+                    .and_then(Value::as_str)
+                    .and_then(normalize_sheet_path_str)
+            });
+        let v_items_sorted = sorted_non_nil_uuids(
+            v.get("items")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|i| i.get("uuid").and_then(Value::as_str)),
+        );
+        let v_pos_exact_nm = v.get("at_nm").and_then(|a| {
+            let arr = a.as_array()?;
+            Some([arr.first()?.as_i64()?, arr.get(1)?.as_i64()?])
+        });
+        let v_pos_top_nm = v.get("pos").and_then(|p| {
+            let x = (p.get("x")?.as_f64()? * 1e6).round() as i64;
+            let y = (p.get("y")?.as_f64()? * 1e6).round() as i64;
+            Some([x, y])
+        });
         let v_pos = v
             .get("pos")
             .and_then(|p| Some([p.get("x")?.as_f64()?, p.get("y")?.as_f64()?]))
@@ -460,33 +1582,226 @@ impl ProjectExclusions {
             if rule.error_type != v_type {
                 return false;
             }
+            if !schematic && rule.error_type != "unconnected_items" {
+                if let Some(rl) = rule.layer.as_deref() {
+                    if raw_layer.is_some() && v_layer.as_deref() != Some(rl) {
+                        return false;
+                    }
+                }
+            }
+            if schematic {
+                if let (Some(rsp), Some(vsp)) = (rule.sheet_path.as_deref(), v_sheet_path.as_deref()) {
+                    if rsp != vsp {
+                        return false;
+                    }
+                }
+            }
+            let pos_matches = |require_pos: bool| -> bool {
+                if let (Some(rnm), Some(vnm)) = (rule.pos_nm, v_pos_exact_nm) {
+                    return rnm == vnm;
+                }
+                if !schematic || !rule.items.is_empty() {
+                    if let (Some(rnm), Some(vnm)) = (rule.pos_nm, v_pos_top_nm) {
+                        return rnm == vnm;
+                    }
+                }
+                match (rule.pos_mm, v_pos) {
+                    (Some(rp), Some(vp)) => (rp[0] - vp[0]).hypot(rp[1] - vp[1]) <= 0.05,
+                    _ => !require_pos,
+                }
+            };
             if !rule.items.is_empty() {
-                // Every excluded item UUID must appear in the violation's items (order-independent).
-                rule.items
-                    .iter()
-                    .all(|uid| v_items.iter().any(|vu| vu == uid))
-            } else if let (Some(rp), Some(vp)) = (rule.pos_mm, v_pos) {
-                (rp[0] - vp[0]).hypot(rp[1] - vp[1]) <= 0.05
+                // Compare non-nil item UUIDs with multiplicity preserved (order-independent),
+                // matching KiCad's `ToProto` / `GetSortKey()` for repeated-item markers like
+                // split-island `unconnected_items` or `invalid_outline`.
+                if sorted_non_nil_uuids(rule.items.iter().map(String::as_str)) != v_items_sorted {
+                    return false;
+                }
+                pos_matches(false)
             } else {
-                false
+                pos_matches(true)
             }
         })
     }
 }
 
+impl Report {
+    /// Markers for `kiapi.backplane.embed.GetMarkers`, read directly from the raw report JSON
+    /// so `type`, `severity`, `excluded`, `items` UUIDs, `sheet_path`, `rule`, `layer`, `group`,
+    /// and exclusion `comment` survive without UI-list flattening.
+    pub fn embed_markers(&self) -> Vec<Value> {
+        let layer_aliases = (!self.schematic).then(|| BoardLayerAliases::from_board_text(&self.text));
+        let board_uuids = (!self.schematic).then(|| collect_board_item_uuids(&self.text));
+        let mut out = Vec::new();
+        let mut push_one = |v: &Value, group: &str, sheet_path: &str| {
+            let excluded = v["excluded"].as_bool().unwrap_or(false)
+                || self.exclusions.is_excluded_with_aliases(
+                    v,
+                    self.schematic,
+                    self.schematic.then_some(sheet_path),
+                    layer_aliases.as_ref(),
+                );
+            let raw_layer = v["layer"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let canonical_layer = if !self.schematic {
+                raw_layer.and_then(|raw| {
+                    layer_aliases
+                        .as_ref()
+                        .and_then(|a| a.resolve_to_canonical(raw))
+                })
+            } else {
+                None
+            };
+            let layer_unresolvable =
+                !self.schematic && raw_layer.is_some() && canonical_layer.is_none();
+            let raw_sev = v["severity"].as_str().unwrap_or("error");
+            let severity = if excluded {
+                "exclusion"
+            } else if raw_sev == "warning" {
+                "warning"
+            } else {
+                "error"
+            };
+            let items = v["items"].as_array();
+            let pos_from_nm = |node: &Value| -> Option<(i64, i64)> {
+                let arr = node.get("at_nm")?.as_array()?;
+                Some((arr.first()?.as_i64()?, arr.get(1)?.as_i64()?))
+            };
+            let pos_from_mm = |node: &Value| -> Option<(i64, i64)> {
+                let p = node.get("pos")?;
+                let x = (p["x"].as_f64()? * 1e6).round() as i64;
+                let y = (p["y"].as_f64()? * 1e6).round() as i64;
+                Some((x, y))
+            };
+            let exact_pos = pos_from_nm(v).or_else(|| pos_from_mm(v));
+            let (x_nm, y_nm) = exact_pos
+                .or_else(|| items.and_then(|arr| arr.first()).and_then(|i| pos_from_nm(i).or_else(|| pos_from_mm(i))))
+                .unwrap_or((0, 0));
+            let marker_pos_nm = exact_pos.map(|(x, y)| json!([x, y]));
+            let item_uuids: Vec<String> = items
+                .into_iter()
+                .flatten()
+                .filter_map(|i| i["uuid"].as_str().filter(|u| !u.is_empty()).map(str::to_owned))
+                .collect();
+            let items_missing_from_board = board_uuids.as_ref().is_some_and(|known| {
+                item_uuids.iter().any(|u| {
+                    let trimmed = u.trim();
+                    !trimmed.is_empty()
+                        && !trimmed.eq_ignore_ascii_case(NIL_UUID)
+                        && !known.contains(&trimmed.to_ascii_lowercase())
+                })
+            });
+            let items_detail: Vec<Value> = items
+                .into_iter()
+                .flatten()
+                .map(|i| {
+                    let (ix, iy) = pos_from_nm(i).or_else(|| pos_from_mm(i)).unwrap_or((0, 0));
+                    let desc = i["description"]
+                        .as_str()
+                        .or_else(|| i["text"].as_str())
+                        .unwrap_or("");
+                    let item_sheet = i["sheet_path"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(sheet_path);
+                    json!({
+                        "uuid": i["uuid"].as_str().unwrap_or(""),
+                        "description": desc,
+                        "x_nm": ix,
+                        "y_nm": iy,
+                        "sheet_path": item_sheet,
+                    })
+                })
+                .collect();
+            out.push(json!({
+                "type": v["type"].as_str().unwrap_or(""),
+                "severity": severity,
+                "excluded": excluded,
+                "message": v["description"].as_str().unwrap_or(""),
+                "x_nm": x_nm,
+                "y_nm": y_nm,
+                "marker_pos_nm": marker_pos_nm,
+                "items": item_uuids,
+                "items_missing_from_board": items_missing_from_board,
+                "items_detail": items_detail,
+                "sheet_path": sheet_path,
+                "rule": v["rule"].as_str().unwrap_or(""),
+                "layer": v["layer"].as_str().unwrap_or(""),
+                "canonical_layer": canonical_layer,
+                "layer_unresolvable": layer_unresolvable,
+                "group": group,
+                "comment": v["comment"].as_str().unwrap_or(""),
+                "unresolved_sheet_path": v["unresolved_sheet_path"].as_str().unwrap_or(""),
+            }));
+        };
+        if self.schematic {
+            for sheet in self.data["sheets"].as_array().into_iter().flatten() {
+                let sheet_path = sheet["uuid_path"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| sheet["path"].as_str())
+                    .unwrap_or("/");
+                for v in sheet["violations"].as_array().into_iter().flatten() {
+                    push_one(v, "violation", sheet_path);
+                }
+            }
+        } else {
+            for (key, group) in [
+                ("violations", "violation"),
+                ("unconnected_items", "unconnected"),
+                ("schematic_parity", "parity"),
+            ] {
+                for v in self.data[key].as_array().into_iter().flatten() {
+                    push_one(v, group, "");
+                }
+            }
+        }
+        out
+    }
+}
+
 impl Document {
     pub fn start_check(&mut self) -> Result<Check, String> {
-        Ok(Check {
+        let mut check = Check {
             text: self.text()?,
             path: self.path().to_owned(),
             revision: self.engine.revision(),
             shown: self.shown_copy(),
             project_dir: self.engine.shown_project_dir().map(Path::to_owned),
-        })
+            parity: false,
+            open_sheets: HashMap::new(),
+            open_stamps: HashMap::new(),
+        };
+        // A board by itself needs none of them.
+        if check.path.extension().is_some_and(|e| e == "kicad_sch") {
+            check.take_open_sheets()?;
+        }
+        Ok(check)
     }
-    /// Whether the document has changed since the check began.
+    /// Whether the document or any consumed schematic sheet has changed since the check began, or may have when
+    /// the engine cannot tell.
     pub fn outdates(&self, report: &Report) -> bool {
         self.changed_since(report.revision)
+            || Self::deps_outdated(&report.consumed_deps)
+            || Self::changed_apart(&report.consumed_deps, true) != Some(false)
+    }
+    /// Whether an agent has changed one of the sheets read from disk while nobody has it open. `None` when the
+    /// engine cannot tell, or without `wait` when an agent is at work.
+    pub(crate) fn changed_apart(deps: &[SheetStamp], wait: bool) -> Option<bool> {
+        let from_disk: Vec<_> = deps.iter().filter(|d| d.1.is_none() && d.0.extension().is_some_and(|e| e == "kicad_sch")).map(|d| &d.0).collect();
+        if from_disk.is_empty() {
+            return Some(false);
+        }
+        let _turn = if wait { agents::person() } else { agents::person_now()? };
+        let apart = super::unsaved_apart().ok()?;
+        Some(apart.iter().any(|f| from_disk.contains(&&normalize_sheet_path(f))))
+    }
+    /// Whether any consumed sheet dependency has changed, disappeared, been replaced by a new
+    /// handle, or (if previously disk-only) changed on disk or been opened and edited since the check began.
+    pub(crate) fn deps_outdated(deps: &[SheetStamp]) -> bool {
+        deps_outdated(deps)
     }
     pub fn changed_since(&self, revision: u64) -> bool {
         revision != self.engine.revision()
@@ -501,8 +1816,33 @@ impl Document {
 }
 
 impl Check {
+    /// The other open schematics as they stand. An error when what an agent has in one cannot be read now.
+    fn take_open_sheets(&mut self) -> Result<(), String> {
+        let _turn = agents::person();
+        for (path, origin) in super::schematics_beside(&self.path) {
+            let key = normalize_sheet_path(&path);
+            self.open_sheets.insert(key.clone(), super::text_of(&path)?);
+            // Reading can take over what an agent has, which is a newer revision.
+            self.open_stamps.insert(key, (origin.handle(), origin.revision()?));
+        }
+        Ok(())
+    }
+    /// Compared with the schematic too. That is read as it is open or on disk, so it is refused while an agent has
+    /// changed a sheet that nobody has open.
+    pub fn with_parity(mut self, parity: bool) -> Result<Self, String> {
+        if parity {
+            super::blood::sheets_ready(&self.path)?;
+            self.take_open_sheets()?;
+        }
+        self.parity = parity;
+        Ok(self)
+    }
     pub fn run(self) -> Result<Report, String> {
-        run(self)
+        self.run_until(&Stop::default())
+    }
+    /// Ends with "Cancelled" soon after `stop` is asked. KiCad's CLI is ended with it.
+    pub fn run_until(self, stop: &Stop) -> Result<Report, String> {
+        run(self, stop)
     }
 }
 
@@ -555,14 +1895,22 @@ fn push_versioned_share_kicad(out: &mut Vec<PathBuf>, root: &Path) {
 
 /// KiCad's settings and data folders, which hold the library tables.
 pub(super) fn home() -> Option<(PathBuf, PathBuf)> {
-    home_for(HostOs::current(), &|name| {
-        std::env::var_os(name)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    })
+    home_for(
+        HostOs::current(),
+        &|name| {
+            std::env::var_os(name)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        },
+        &kicad_blood_sys::runtime_dirs(),
+    )
 }
 
-fn home_for(os: HostOs, var: &dyn Fn(&str) -> Option<PathBuf>) -> Option<(PathBuf, PathBuf)> {
+fn home_for(
+    os: HostOs,
+    var: &dyn Fn(&str) -> Option<PathBuf>,
+    runtime: &[PathBuf],
+) -> Option<(PathBuf, PathBuf)> {
     let mut settings_roots: Vec<PathBuf> = Vec::new();
     if let Some(cfg) = var("KICAD_CONFIG_HOME") {
         settings_roots.push(cfg);
@@ -623,6 +1971,10 @@ fn home_for(os: HostOs, var: &dyn Fn(&str) -> Option<PathBuf>) -> Option<(PathBu
         HostOs::MacOs => HostPlatform::MacOs,
         HostOs::Windows => HostPlatform::Windows,
     };
+    for dir in runtime {
+        data_candidates.push(dir.join("share/kicad"));
+        data_candidates.push(dir.join("../share/kicad"));
+    }
     let own = managed_runtimes(platform, &|k| Some(var(k)?.to_string_lossy().into_owned()));
     data_candidates.extend(own.into_iter().map(|r| r.join("share/kicad")));
     match os {
@@ -658,18 +2010,9 @@ fn kiprjmod_dir(dir: &Path) -> String {
         .replace('"', "\\\"")
 }
 
-/// Blood's ERC, in the shape of the CLI's report. `None` when it cannot check all the CLI would.
-fn blood_erc(root: &Path, text: &str) -> Option<Value> {
-    let (config, data) = home()?;
-    let reply = blood::dispatch(
-        "SchRunErc",
-        &json!({
-            "path": root,
-            "texts": { root.to_str()?: text },
-            "libraries": { "config": config, "data": data },
-        }),
-    )
-    .ok()?;
+/// Convert a `SchRunErc` dispatch reply into the CLI report JSON shape, preserving violation
+/// `at_nm`, item `description`/`at_nm`, and `sheet_uuid_path`.
+fn blood_erc_to_report_json(reply: &Value) -> Option<Value> {
     if reply["ok"] != true {
         return None;
     }
@@ -678,18 +2021,32 @@ fn blood_erc(root: &Path, text: &str) -> Option<Value> {
         let mut items = Vec::new();
         for i in v["items"].as_array()? {
             let mm = |axis: usize| Some(i["at_nm"][axis].as_f64()? / 1e6);
-            items.push(json!({ "uuid": i["uuid"], "pos": { "x": mm(0)?, "y": mm(1)? } }));
+            items.push(json!({
+                "uuid": i["uuid"],
+                "description": i["text"],
+                "at_nm": i["at_nm"],
+                "pos": { "x": mm(0)?, "y": mm(1)? },
+                "sheet_path": i["sheet_path"],
+            }));
         }
         let found = json!({
-            "type": v.get("type").or_else(|| v.get("rule")).cloned().unwrap_or(Value::Null),
+            "type": v.get("type").or_else(|| v.get("code")).or_else(|| v.get("rule")).cloned().unwrap_or(Value::Null),
             "severity": v["severity"],
             "description": v["message"],
             "excluded": v["excluded"],
+            "comment": v["comment"],
+            "unresolved_sheet_path": v["unresolved_sheet_path"],
+            "at_nm": v["at_nm"],
             "items": items
         });
-        let at = sheets.iter().position(|s| s["path"] == v["sheet_path"]);
+        let uuid_path = v["sheet_uuid_path"].as_str().unwrap_or("");
+        let at = if !uuid_path.is_empty() {
+            sheets.iter().position(|s| s["uuid_path"] == uuid_path)
+        } else {
+            sheets.iter().position(|s| s["path"] == v["sheet_path"])
+        };
         let at = at.unwrap_or_else(|| {
-            sheets.push(json!({ "path": v["sheet_path"], "violations": [] }));
+            sheets.push(json!({ "path": v["sheet_path"], "uuid_path": uuid_path, "violations": [] }));
             sheets.len() - 1
         });
         sheets[at]["violations"].as_array_mut()?.push(found);
@@ -697,18 +2054,46 @@ fn blood_erc(root: &Path, text: &str) -> Option<Value> {
     Some(json!({ "sheets": sheets }))
 }
 
-fn run(check: Check) -> Result<Report, String> {
+/// Blood's ERC, in the shape of the CLI's report. `None` when it cannot check all the CLI would.
+fn blood_erc(
+    root: &Path,
+    text: &str,
+    open_sheets: &HashMap<PathBuf, String>,
+    alias_texts: &HashMap<PathBuf, String>,
+) -> Option<Value> {
+    let (config, data) = home()?;
+    let mut texts = serde_json::Map::new();
+    texts.insert(root.to_str()?.to_owned(), Value::String(text.to_owned()));
+    for (p, t) in alias_texts.iter().chain(open_sheets.iter()) {
+        if let Some(key) = p.to_str() {
+            texts.entry(key.to_owned()).or_insert_with(|| Value::String(t.clone()));
+        }
+    }
+    let reply = blood::dispatch(
+        "SchRunErc",
+        &json!({
+            "path": root,
+            "texts": Value::Object(texts),
+            "libraries": { "config": config, "data": data },
+        }),
+    )
+    .ok()?;
+    blood_erc_to_report_json(&reply)
+}
+
+fn run(check: Check, stop: &Stop) -> Result<Report, String> {
     let Check {
         text,
         path,
         revision,
         shown,
         project_dir,
+        parity,
+        open_sheets,
+        open_stamps,
     } = check;
     let within = project_of(shown.clone());
-    let live = super::agents::strip_verbatim_prefix(
-        path.canonicalize().map_err(|e| e.to_string())?,
-    );
+    let live = normalize_sheet_path(&path);
     let root = if live.extension().is_some_and(|e| e == "kicad_sch") {
         root_from_tree(&live, &parse(&text).map_err(|e| e.to_string())?, shown, project_dir.as_deref())?
     } else {
@@ -717,25 +2102,50 @@ fn run(check: Check) -> Result<Report, String> {
     let path = root.as_path();
     // Unsaved text of a sub-sheet goes to the CLI, whose snapshot proves that the root uses it.
     let schematic = path.extension().is_some_and(|e| e == "kicad_sch");
-    let exclusions = ProjectExclusions::load_for(path);
-    if schematic
-        && root == live
-        && let Some(data) = blood_erc(path, &text)
-    {
-        return Ok(Report {
-            data,
-            text,
-            root: true,
-            schematic,
-            exclusions,
-            revision,
-            within,
-            project_dir,
-        });
+    let mut state = WalkState::default();
+    // Keep logical sibling paths (without resolving symlinks) so repointing a symlinked
+    // .kicad_pro or .kicad_dru to another target is detected by Stamp::of.
+    let pro_path = path.with_extension("kicad_pro");
+    state.disk_stamps.insert(pro_path.clone(), Stamp::of(&pro_path));
+    state.seen.insert(pro_path);
+    if !schematic {
+        let dru_path = path.with_extension("kicad_dru");
+        state.disk_stamps.insert(dru_path.clone(), Stamp::of(&dru_path));
+        state.seen.insert(dru_path);
     }
+    let exclusions = ProjectExclusions::load_for(path);
+    if schematic && root == live {
+        state.seen.insert(root.clone());
+        state.visited_logical.insert(lexical_path(path), root.clone());
+        state.stack.push(root.clone());
+        let walked = collect_hierarchy_paths(path, &text, &open_sheets, &mut state);
+        state.stack.pop();
+        walked?;
+        if let Some(data) = blood_erc(path, &text, &open_sheets, &state.alias_texts) {
+            state.seen.extend(state.link_deps);
+            let consumed_deps = consumed_sheet_stamps(&live, &open_stamps, &state.disk_stamps, &state.seen);
+            return Ok(Report {
+                data,
+                text,
+                root: true,
+                schematic,
+                exclusions,
+                revision,
+                within,
+                project_dir,
+                consumed_deps,
+            });
+        }
+        state.visited_logical.clear();
+        state.alias_texts.clear();
+    }
+    stop.check()?;
     let root_text = if root == live {
         None
+    } else if let Some(open) = open_sheets.get(&root) {
+        Some(open.clone())
     } else {
+        state.disk_stamps.entry(root.clone()).or_insert_with(|| Stamp::of(path));
         Some(fs::read_to_string(path).map_err(|e| e.to_string())?)
     };
     let source = root_text.as_deref().unwrap_or(&text);
@@ -754,7 +2164,8 @@ fn run(check: Check) -> Result<Report, String> {
     builder.create(&dir).map_err(|e| e.to_string())?;
     let _scratch = Scratch(dir.clone());
     let scratch = dir;
-    let dir = if schematic {
+    let mirror = schematic || (args[0] == "pcb" && parity);
+    let dir = if mirror {
         let mirrored = snapshot_path(&scratch, path.parent().ok_or("Missing project directory")?)?;
         fs::create_dir_all(&mirrored).map_err(|e| e.to_string())?;
         mirrored
@@ -770,6 +2181,39 @@ fn run(check: Check) -> Result<Report, String> {
             fs::copy(from, input.with_extension(ext)).map_err(|e| e.to_string())?;
         }
     }
+    if args[0] == "pcb" && parity {
+        let sch = path.with_extension("kicad_sch");
+        let sch_canon = normalize_sheet_path(&sch);
+        record_link_dep(&sch, &sch_canon, &mut state.disk_stamps, &mut state.link_deps);
+        if open_sheets.contains_key(&sch_canon) || sch.is_file() {
+            let sch_text = if let Some(open) = open_sheets.get(&sch_canon) {
+                open.clone()
+            } else {
+                state.disk_stamps.entry(sch_canon.clone()).or_insert_with(|| Stamp::of(&sch));
+                fs::read_to_string(&sch).map_err(|e| format!("{}: {e}", sch.display()))?
+            };
+            let staged_sch = input.with_extension("kicad_sch");
+            persist(&staged_sch, sch_text.as_bytes()).map_err(|e| e.to_string())?;
+            state.seen.insert(sch_canon.clone());
+            state.staged.insert(staged_sch, sch_canon.clone());
+            state.stack.push(sch_canon.clone());
+            sheets((&sch_canon, &sch_text), &open_sheets, &mut state, base, &scratch, &sch_text)?;
+            if let Ok(bytes) = fs::read(input.with_extension("kicad_pro"))
+                && let Ok(settings) = super::jsonc::parse(&bytes)
+                && let Some(tops) = settings["schematic"]["top_level_sheets"].as_array()
+            {
+                for top in tops {
+                    if let Some(name) = top_sheet_file(top) {
+                        snapshot_sheet((&sch_canon, &sch_text), &open_sheets, &mut state, base, &scratch, &name)?;
+                    }
+                }
+            }
+            state.stack.pop();
+        } else {
+            state.disk_stamps.insert(sch_canon.clone(), None);
+            state.seen.insert(sch_canon);
+        }
+    }
     for table in ["fp-lib-table", "sym-lib-table"] {
         let from = base.join(table);
         if from.try_exists().map_err(|e| e.to_string())? {
@@ -783,10 +2227,44 @@ fn run(check: Check) -> Result<Report, String> {
         }
     }
     if args[0] == "sch" {
-        let mut seen = HashSet::from([root.clone()]);
-        sheets((&live, &text), base, &scratch, source, &mut seen)?;
-        if !seen.contains(&live) {
+        state.seen.insert(root.clone());
+        state.staged.insert(input.clone(), root.clone());
+        state.stack.push(root.clone());
+        sheets((&live, &text), &open_sheets, &mut state, base, &scratch, source)?;
+        // Only the primary project's settings supply additional top sheets.
+        // Reuse the child walker so shared descendants and live edits survive.
+        if let Ok(bytes) = fs::read(input.with_extension("kicad_pro"))
+            && let Ok(settings) = super::jsonc::parse(&bytes)
+            && let Some(tops) = settings["schematic"]["top_level_sheets"].as_array()
+        {
+            for top in tops {
+                if let Some(name) = top_sheet_file(top) {
+                    snapshot_sheet((&live, &text), &open_sheets, &mut state, base, &scratch, &name)?;
+                }
+            }
+        }
+        state.stack.pop();
+        if !state.seen.contains(&live) {
             return Err("Root does not reference the live sheet".into());
+        }
+        if root != live {
+            let mut child_open = open_sheets.clone();
+            child_open.insert(live.clone(), text.clone());
+            if let Some(data) = blood_erc(path, source, &child_open, &state.alias_texts) {
+                state.seen.extend(state.link_deps);
+                let consumed_deps = consumed_sheet_stamps(&live, &open_stamps, &state.disk_stamps, &state.seen);
+                return Ok(Report {
+                    data,
+                    root: false,
+                    text,
+                    schematic,
+                    exclusions,
+                    revision,
+                    within,
+                    project_dir,
+                    consumed_deps,
+                });
+            }
         }
     }
     let report = dir.join("report.json");
@@ -794,6 +2272,7 @@ fn run(check: Check) -> Result<Report, String> {
         .filter(|v| !v.is_empty())
         .or_else(|| std::env::var_os("BACKPLANE_KICAD_CLI").filter(|v| !v.is_empty()))
         .or_else(|| managed_cli().map(Into::into))
+        .or_else(|| kicad_blood_sys::program("blood-kicad-cli").map(Into::into))
         .unwrap_or_else(|| "kicad-cli".into());
     let mut cmd = Command::new(cli);
     #[cfg(windows)]
@@ -801,13 +2280,15 @@ fn run(check: Check) -> Result<Report, String> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x08000000);
     }
-    let output = cmd
-        .args(args)
-        .args(["--severity-all", "--format", "json", "--units", "mm", "--output"])
+    cmd.args(args);
+    if args[0] == "pcb" && parity {
+        cmd.arg("--schematic-parity");
+    }
+    cmd.args(["--severity-all", "--format", "json", "--units", "mm", "--output"])
         .arg(&report)
-        .arg(&input)
-        .output()
-        .map_err(|e| format!("Cannot run kicad-cli (set KICAD_CLI): {e}"))?;
+        .arg(&input);
+    let output = progress::output(&mut cmd, stop)
+        .map_err(|e| if stop.asked() { e } else { format!("Cannot run kicad-cli or blood-kicad-cli (set KICAD_CLI): {e}") })?;
     if !output.status.success() {
         return Err(format!(
             "KiCad {} {}: {} {}",
@@ -822,6 +2303,8 @@ fn run(check: Check) -> Result<Report, String> {
     if data["coordinate_units"] != "mm" {
         return Err("Expected KiCad report coordinates in mm".into());
     }
+    state.seen.extend(state.link_deps);
+    let consumed_deps = consumed_sheet_stamps(&live, &open_stamps, &state.disk_stamps, &state.seen);
     Ok(Report {
         data,
         root: root == live,
@@ -831,6 +2314,7 @@ fn run(check: Check) -> Result<Report, String> {
         revision,
         within,
         project_dir,
+        consumed_deps,
     })
 }
 
@@ -861,10 +2345,16 @@ fn markers_filtered(doc: &mut Document, report: &Report, want_excluded: bool) ->
         return Err("The sheet was opened in another project during the check; run it again".into());
     }
     let data = &report.data;
+    let layer_aliases = (!report.schematic).then(|| BoardLayerAliases::from_board_text(&report.text));
     let mut markers = Vec::new();
-    let mut append = |list: &Value, group: &str| -> Result<(), String> {
+    let mut append = |list: &Value, group: &str, sheet_uuid_path: Option<&str>| -> Result<(), String> {
         for v in list.as_array().ok_or("Invalid KiCad violation list")? {
-            let is_excl = report.exclusions.is_excluded(v, report.schematic);
+            let is_excl = report.exclusions.is_excluded_with_aliases(
+                v,
+                report.schematic,
+                sheet_uuid_path,
+                layer_aliases.as_ref(),
+            );
             if is_excl != want_excluded {
                 continue;
             }
@@ -918,13 +2408,21 @@ fn markers_filtered(doc: &mut Document, report: &Report, want_excluded: bool) ->
             .filter(|a| !a.is_empty())
             .ok_or("No sheets in ERC report")?
         {
-            append(&sheet["violations"], sheet["path"].as_str().unwrap_or("/"))?;
+            let sheet_uuid_path = sheet["uuid_path"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .or_else(|| sheet["path"].as_str());
+            append(
+                &sheet["violations"],
+                sheet["path"].as_str().unwrap_or("/"),
+                sheet_uuid_path,
+            )?;
         }
     } else {
-        append(&data["violations"], "drc")?;
-        append(&data["unconnected_items"], "unconnected")?;
+        append(&data["violations"], "drc", None)?;
+        append(&data["unconnected_items"], "unconnected", None)?;
         if let Some(parity) = data.get("schematic_parity") {
-            append(parity, "parity")?;
+            append(parity, "parity", None)?;
         }
     }
     Ok(markers)
@@ -948,7 +2446,7 @@ fn blood_erc_equals_the_cli() {
     let path = PathBuf::from(std::env::var_os("KICAD_TEST_BOARD").unwrap()).with_extension("kicad_sch");
     let root = path.canonicalize().unwrap();
     let text = fs::read_to_string(&root).unwrap();
-    let ours = blood_erc(&root, &text).expect("Blood could not run the ERC");
+    let ours = blood_erc(&root, &text, &HashMap::new(), &HashMap::new()).expect("Blood could not run the ERC");
     compare_erc(&root, &ours);
 }
 
@@ -970,12 +2468,17 @@ fn editor_erc_equals_the_cli() {
     assert!(!doc.outdates(&report));
     assert_eq!(report.root, live == root);
     assert_eq!(markers.len(), compare_erc(&root, &report.data));
+    let exclusions = &report.exclusions;
     let mut rows = report.data["sheets"].as_array().unwrap().iter().flat_map(|s| {
+        let sp = s["uuid_path"]
+            .as_str()
+            .filter(|p| !p.is_empty())
+            .or_else(|| s["path"].as_str());
         s["violations"]
             .as_array()
             .unwrap()
             .iter()
-            .filter(|v| !report.exclusions.is_excluded(v, true))
+            .filter(move |v| !exclusions.is_excluded_on_sheet(v, true, sp))
             .map(move |v| (s, v))
     });
     for marker in markers {
@@ -1117,11 +2620,15 @@ fn home_for_discovers_macos_and_windows_kicad_folders() {
     fs::create_dir_all(mac_data.join("symbols")).unwrap();
     fs::create_dir_all(mac_data.join("footprints")).unwrap();
 
-    let (cfg, data) = home_for(HostOs::MacOs, &|k| match k {
-        "HOME" => Some(mac_home.clone()),
-        "KICAD_CLI" => Some(mac_cli.clone()),
-        _ => None,
-    })
+    let (cfg, data) = home_for(
+        HostOs::MacOs,
+        &|k| match k {
+            "HOME" => Some(mac_home.clone()),
+            "KICAD_CLI" => Some(mac_cli.clone()),
+            _ => None,
+        },
+        &[],
+    )
     .expect("macOS home_for should resolve Library/Preferences and SharedSupport");
     assert_eq!(cfg, mac_cfg);
     assert_eq!(data, mac_data);
@@ -1142,12 +2649,957 @@ fn home_for_discovers_macos_and_windows_kicad_folders() {
         fs::create_dir_all(d.join("footprints")).unwrap();
     }
 
-    let (cfg, data) = home_for(HostOs::Windows, &|k| match k {
-        "APPDATA" => Some(win_appdata.clone()),
-        "ProgramFiles" => Some(win_pf.clone()),
-        _ => None,
-    })
+    let (cfg, data) = home_for(
+        HostOs::Windows,
+        &|k| match k {
+            "APPDATA" => Some(win_appdata.clone()),
+            "ProgramFiles" => Some(win_pf.clone()),
+            _ => None,
+        },
+        &[],
+    )
     .expect("Windows home_for should resolve APPDATA and highest ProgramFiles KiCad");
     assert_eq!(cfg, win_cfg_new);
     assert_eq!(data, win_data_new);
+}
+
+#[test]
+#[ignore = "KICAD_TEST_FILE pointing to KiCad issue23403.kicad_sch and KiCad CLI"]
+fn secondary_top_opens_its_project() {
+    let root = PathBuf::from(std::env::var_os("KICAD_TEST_FILE").unwrap());
+    let path = root.with_file_name("top_level_sheet_1.kicad_sch");
+    let text = fs::read_to_string(&path).unwrap();
+    // Simulate a live sheet after its last instance-bearing item was removed.
+    let empty = "(kicad_sch (uuid s))";
+    assert_eq!(root_sheet(&path, empty).unwrap(), root);
+    assert_eq!(root_sheet(&root, empty).unwrap(), root);
+    let shared = root.with_file_name("shared1.kicad_sch");
+    assert_eq!(root_sheet(&shared, empty).unwrap(), shared);
+    assert_eq!(root_sheet(&path, &text).unwrap(), root);
+    // An obsolete instance from a different file must not confer membership.
+    assert!(root_sheet(&root.with_file_name("unrelated.kicad_sch"), &text).is_err());
+    let mut nav = crate::editors::schematic_hierarchy::HierarchyNavState::default();
+    nav.load_root(&root).unwrap();
+    nav.sync_open_file(&path);
+    assert_eq!(nav.tree.as_ref().unwrap().count(), 4);
+    assert_eq!(nav.active_instance().unwrap().1, "/ccc7e5dc-77b6-4792-b9b6-8eaa039374d5");
+    let report = Check { text, path, revision: 0, shown: nav.active_instance(),
+        project_dir: root.parent().map(Path::to_owned), parity: false, open_sheets: HashMap::new(), open_stamps: HashMap::new() }.run().unwrap();
+    assert!(!report.root);
+    let sheets = report.data["sheets"].as_array().unwrap();
+    let counts: Vec<_> = sheets.iter().map(|s| (
+        s["path"].as_str().unwrap(), s["violations"].as_array().unwrap().len(),
+    )).collect();
+    assert_eq!(counts, [
+        ("/Root/", 1), ("/Root/shared1/", 2),
+        ("/top_level_sheet_1/", 0), ("/top_level_sheet_1/shared1/", 0),
+    ]);
+}
+
+#[test]
+fn report_embed_markers_preserves_raw_fields_groups_and_all_sheets() {
+    let pcb_report = Report {
+        data: json!({
+            "violations": [{
+                "type": "clearance",
+                "severity": "error",
+                "description": "Clearance violation",
+                "rule": "HV_Clearance",
+                "layer": "F.Cu",
+                "excluded": false,
+                "items": [
+                    { "uuid": "u-1", "pos": { "x": -12.5, "y": 4.2 } },
+                    { "uuid": "u-2", "pos": { "x": 1.0, "y": 2.0 } }
+                ]
+            }],
+            "unconnected_items": [{
+                "type": "unconnected_items",
+                "severity": "error",
+                "description": "Unconnected items",
+                "excluded": false,
+                "items": [{ "uuid": "u-3", "pos": { "x": 3.0, "y": 4.0 } }]
+            }],
+            "schematic_parity": [{
+                "type": "extra_footprint",
+                "severity": "warning",
+                "description": "Extra footprint",
+                "excluded": true,
+                "comment": "Intentional test fiducial",
+                "items": [{ "uuid": "u-4", "pos": { "x": 5.0, "y": 6.0 } }]
+            }]
+        }),
+        text: String::new(),
+        root: true,
+        schematic: false,
+        exclusions: ProjectExclusions::default(),
+        revision: 1,
+        within: None,
+        project_dir: None,
+        consumed_deps: Vec::new(),
+    };
+    let pcb_markers = pcb_report.embed_markers();
+    assert_eq!(pcb_markers.len(), 3);
+    assert_eq!(pcb_markers[0]["type"], "clearance");
+    assert_eq!(pcb_markers[0]["severity"], "error");
+    assert_eq!(pcb_markers[0]["rule"], "HV_Clearance");
+    assert_eq!(pcb_markers[0]["layer"], "F.Cu");
+    assert_eq!(pcb_markers[0]["group"], "violation");
+    assert_eq!(pcb_markers[0]["x_nm"], -12_500_000);
+    assert_eq!(pcb_markers[0]["items"], json!(["u-1", "u-2"]));
+    assert_eq!(pcb_markers[1]["group"], "unconnected");
+    assert_eq!(pcb_markers[1]["severity"], "error");
+    assert_eq!(pcb_markers[2]["group"], "parity");
+    assert_eq!(pcb_markers[2]["severity"], "exclusion");
+    assert_eq!(pcb_markers[2]["excluded"], true);
+    assert_eq!(pcb_markers[2]["comment"], "Intentional test fiducial");
+
+    let sch_report = Report {
+        data: json!({
+            "sheets": [
+                {
+                    "path": "/",
+                    "violations": [{
+                        "type": "pin_not_connected",
+                        "severity": "error",
+                        "description": "Pin not connected",
+                        "items": [{ "uuid": "s-1", "pos": { "x": 10.0, "y": 20.0 } }]
+                    }]
+                },
+                {
+                    "path": "/Amplifier/",
+                    "uuid_path": "/abcd-1234/",
+                    "violations": [{
+                        "type": "power_pin_not_driven",
+                        "severity": "warning",
+                        "description": "Power pin not driven",
+                        "unresolved_sheet_path": "/removed/",
+                        "items": [{ "uuid": "s-2", "pos": { "x": 30.0, "y": 40.0 } }]
+                    }]
+                }
+            ]
+        }),
+        text: String::new(),
+        root: true,
+        schematic: true,
+        exclusions: ProjectExclusions::default(),
+        revision: 1,
+        within: None,
+        project_dir: None,
+        consumed_deps: Vec::new(),
+    };
+    let sch_markers = sch_report.embed_markers();
+    assert_eq!(sch_markers.len(), 2);
+    assert_eq!(sch_markers[0]["sheet_path"], "/");
+    assert_eq!(sch_markers[0]["items"], json!(["s-1"]));
+    assert_eq!(sch_markers[1]["sheet_path"], "/abcd-1234/");
+    assert_eq!(sch_markers[1]["unresolved_sheet_path"], "/removed/");
+    assert_eq!(sch_markers[1]["severity"], "warning");
+    assert_eq!(sch_markers[1]["items"], json!(["s-2"]));
+}
+
+#[test]
+fn blood_erc_keeps_violation_position_and_item_details() {
+    let reply = json!({
+        "ok": true,
+        "violations": [
+            {
+                "type": "pin_not_driven",
+                "severity": "error",
+                "message": "Input pin not driven",
+                "excluded": false,
+                "sheet_path": "/Sub/",
+                "sheet_uuid_path": "/u-sub/",
+                "at_nm": [100, 200],
+                "comment": "waived in sub",
+                "unresolved_sheet_path": "/lost/",
+                "items": [
+                    { "uuid": "i-1", "text": "Pin 1 of U1", "at_nm": [300, 400] },
+                    { "uuid": "i-2", "text": "Pin 2 of U2", "at_nm": [500, 600], "sheet_path": "/u-aux/" }
+                ]
+            },
+            {
+                "type": "sheet_file_missing",
+                "severity": "warning",
+                "message": "Orphan warning",
+                "excluded": false,
+                "sheet_path": "/",
+                "sheet_uuid_path": "/",
+                "at_nm": [100, 200],
+                "items": []
+            }
+        ]
+    });
+    let data = blood_erc_to_report_json(&reply).unwrap();
+    let report = Report {
+        data,
+        text: String::new(),
+        root: true,
+        schematic: true,
+        exclusions: ProjectExclusions::default(),
+        revision: 1,
+        within: None,
+        project_dir: None,
+        consumed_deps: Vec::new(),
+    };
+    let markers = report.embed_markers();
+    assert_eq!(markers.len(), 2);
+    // Violation at (100, 200) with item at (300, 400) keeps violation's (100, 200) for field 5
+    // and preserves item description + (300, 400) in items_detail (field 12).
+    let with_item = markers.iter().find(|m| m["type"] == "pin_not_driven").unwrap();
+    assert_eq!(with_item["x_nm"], 100);
+    assert_eq!(with_item["y_nm"], 200);
+    assert_eq!(with_item["sheet_path"], "/u-sub/");
+    assert_eq!(with_item["comment"], "waived in sub");
+    assert_eq!(with_item["unresolved_sheet_path"], "/lost/");
+    assert_eq!(with_item["items_detail"][0]["uuid"], "i-1");
+    assert_eq!(with_item["items_detail"][0]["description"], "Pin 1 of U1");
+    assert_eq!(with_item["items_detail"][0]["x_nm"], 300);
+    assert_eq!(with_item["items_detail"][0]["y_nm"], 400);
+    // Single-sheet item defaults to the marker's sheet_path; distinct item sheet_path is preserved.
+    assert_eq!(with_item["items_detail"][0]["sheet_path"], "/u-sub/");
+    assert_eq!(with_item["items_detail"][1]["uuid"], "i-2");
+    assert_eq!(with_item["items_detail"][1]["sheet_path"], "/u-aux/");
+    // Violation at (100, 200) with no items also keeps (100, 200).
+    let no_items = markers.iter().find(|m| m["type"] == "sheet_file_missing").unwrap();
+    assert_eq!(no_items["x_nm"], 100);
+    assert_eq!(no_items["y_nm"], 200);
+    assert_eq!(no_items["items_detail"], json!([]));
+}
+
+#[test]
+fn snapshot_sheet_prefers_open_sheets_including_unsaved_new_children() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().join("proj");
+    let scratch = temp.path().join("scratch");
+    fs::create_dir_all(&base).unwrap();
+    let root_path = base.join("top.kicad_sch");
+    let child_path = base.join("child.kicad_sch");
+    let new_child_path = base.join("unsaved_new.kicad_sch");
+    let root_text = r#"(kicad_sch (sheet (property "Sheetfile" "child.kicad_sch")) (sheet (property "Sheetfile" "unsaved_new.kicad_sch")))"#;
+    fs::write(&root_path, root_text).unwrap();
+    fs::write(&child_path, "(kicad_sch (disk))").unwrap();
+    // Intentionally do NOT write `unsaved_new.kicad_sch` to disk.
+
+    let mut open_sheets = HashMap::new();
+    open_sheets.insert(normalize_sheet_path(&child_path), "(kicad_sch (live_child))".into());
+    open_sheets.insert(normalize_sheet_path(&new_child_path), "(kicad_sch (live_new))".into());
+
+    let root_canon = normalize_sheet_path(&root_path);
+    let mut state = WalkState::default();
+    state.seen.insert(root_canon.clone());
+    sheets((&root_canon, root_text), &open_sheets, &mut state, &base, &scratch, root_text).unwrap();
+
+    let staged_child = snapshot_path(&scratch, &child_path).unwrap();
+    let staged_new = snapshot_path(&scratch, &new_child_path).unwrap();
+    assert_eq!(fs::read_to_string(staged_child).unwrap(), "(kicad_sch (live_child))");
+    assert_eq!(fs::read_to_string(staged_new).unwrap(), "(kicad_sch (live_new))");
+
+    // Case-insensitive property name, trimmed whitespace, and Windows backslash separator
+    // all normalize consistently across both CLI staging and direct ERC hierarchy walk.
+    let sub_dir = base.join("sub");
+    fs::create_dir_all(&sub_dir).unwrap();
+    let sub_child = sub_dir.join("win_child.kicad_sch");
+    fs::write(&sub_child, "(kicad_sch (win_disk))").unwrap();
+    let win_root_text = r#"(kicad_sch (sheet (property "SheetFile" " sub\\win_child.kicad_sch ")))"#;
+    let win_scratch = temp.path().join("win_scratch");
+    let mut win_stage = WalkState::default();
+    sheets((&root_canon, win_root_text), &HashMap::new(), &mut win_stage, &base, &win_scratch, win_root_text).unwrap();
+    assert_eq!(fs::read_to_string(snapshot_path(&win_scratch, &sub_child).unwrap()).unwrap(), "(kicad_sch (win_disk))");
+    assert!(win_stage.seen.contains(&normalize_sheet_path(&sub_child)));
+
+    let mut win_walk = WalkState::default();
+    collect_hierarchy_paths(&root_path, win_root_text, &HashMap::new(), &mut win_walk).unwrap();
+    assert!(win_walk.seen.contains(&normalize_sheet_path(&sub_child)));
+
+    // Padded property key `" Sheetfile "` is not a sheet file property (matching Sexpr::sheet_file).
+    let padded_root = r#"(kicad_sch (sheet (property " Sheetfile " "note.kicad_sch") (property "Sheetfile" "sub\\win_child.kicad_sch")))"#;
+    let mut padded_walk = WalkState::default();
+    collect_hierarchy_paths(&root_path, padded_root, &HashMap::new(), &mut padded_walk).unwrap();
+    assert!(padded_walk.seen.contains(&normalize_sheet_path(&sub_child)));
+    assert!(!padded_walk.seen.contains(&normalize_sheet_path(&base.join("note.kicad_sch"))));
+}
+
+#[test]
+fn consumed_sheet_stamps_includes_top_level_sheets_and_disk_only_children() {
+    let temp = tempfile::tempdir().unwrap();
+    let proj_a = temp.path().join("a");
+    let proj_b = temp.path().join("b");
+    fs::create_dir_all(&proj_a).unwrap();
+    fs::create_dir_all(&proj_b).unwrap();
+    let root_a = proj_a.join("top.kicad_sch");
+    let pro_a = proj_a.join("top.kicad_pro");
+    let child_a = proj_a.join("child.kicad_sch");
+    let disk_child_a = proj_a.join("disk_child.kicad_sch");
+    let top2_a = proj_a.join("top2.kicad_sch");
+    let other_b = proj_b.join("other.kicad_sch");
+    let root_text = r#"(kicad_sch (sheet (property "Sheetfile" "child.kicad_sch")) (sheet (property "Sheetfile" "disk_child.kicad_sch")))"#;
+    fs::write(&root_a, root_text).unwrap();
+    fs::write(&pro_a, r#"{"schematic":{"top_level_sheets":[{"filename":"top2.kicad_sch"}]}}"#).unwrap();
+    fs::write(&child_a, "(kicad_sch)").unwrap();
+    fs::write(&disk_child_a, "(kicad_sch)").unwrap();
+    fs::write(&top2_a, "(kicad_sch)").unwrap();
+    fs::write(&other_b, "(kicad_sch)").unwrap();
+
+    let root_key = normalize_sheet_path(&root_a);
+    let child_key = normalize_sheet_path(&child_a);
+    let disk_child_key = normalize_sheet_path(&disk_child_a);
+    let top2_key = normalize_sheet_path(&top2_a);
+    let other_key = normalize_sheet_path(&other_b);
+    let open_sheets = HashMap::from([
+        (child_key.clone(), "(kicad_sch)".into()),
+        (top2_key.clone(), "(kicad_sch)".into()),
+        (other_key.clone(), "(kicad_sch)".into()),
+    ]);
+    let open_stamps = HashMap::from([
+        (child_key.clone(), (10, 3)),
+        (top2_key.clone(), (11, 2)),
+        (other_key.clone(), (12, 7)),
+    ]);
+    let mut state = WalkState::default();
+    state.seen.insert(root_key.clone());
+    collect_hierarchy_paths(&root_a, root_text, &open_sheets, &mut state).unwrap();
+    let consumed = consumed_sheet_stamps(&root_key, &open_stamps, &state.disk_stamps, &state.seen);
+    let disk_stamp = Stamp::of(&disk_child_a);
+    assert!(disk_stamp.is_some());
+    assert!(consumed.contains(&(child_key.clone(), Some((10, 3)), None)));
+    assert!(consumed.contains(&(top2_key.clone(), Some((11, 2)), None)));
+    assert!(consumed.contains(&(disk_child_key.clone(), None, disk_stamp)));
+    assert!(!consumed.iter().any(|(p, _, _)| *p == other_key || *p == root_key));
+    // An open sheet that disappeared from opened_at is outdated; an unchanged disk-only sheet is not.
+    assert!(deps_outdated(&[(child_key, Some((10, 3)), None)]));
+    assert!(!deps_outdated(&[(disk_child_key.clone(), None, disk_stamp)]));
+    // Modifying or deleting the disk-only child marks it outdated even while closed.
+    fs::write(&disk_child_a, "(kicad_sch (edited))").unwrap();
+    assert!(deps_outdated(&[(disk_child_key.clone(), None, disk_stamp)]));
+    fs::remove_file(&disk_child_a).unwrap();
+    assert!(deps_outdated(&[(disk_child_key.clone(), None, disk_stamp)]));
+    // A missing file recorded as Some(None) in disk_stamps stays None even if created before completion.
+    let missing_key = normalize_sheet_path(&proj_a.join("late_child.kicad_sch"));
+    let late_stamps = HashMap::from([(missing_key.clone(), None)]);
+    fs::write(&missing_key, "(kicad_sch (created_late))").unwrap();
+    let late_consumed = consumed_sheet_stamps(
+        &root_key,
+        &HashMap::new(),
+        &late_stamps,
+        &HashSet::from([root_key.clone(), missing_key.clone()]),
+    );
+    assert_eq!(late_consumed, vec![(missing_key.clone(), None, None)]);
+    assert!(deps_outdated(&late_consumed));
+    // Project (.kicad_pro) edit and missing->present .kicad_dru creation also mark outdated.
+    let pro_key = normalize_sheet_path(&pro_a);
+    let dru_key = normalize_sheet_path(&proj_a.join("top.kicad_dru"));
+    let pro_stamp = Stamp::of(&pro_key);
+    let mut meta_stamps = HashMap::from([
+        (pro_key.clone(), pro_stamp),
+        (dru_key.clone(), Stamp::of(&dru_key)),
+    ]);
+    let meta_deps = consumed_sheet_stamps(
+        &root_key,
+        &HashMap::new(),
+        &meta_stamps,
+        &HashSet::from([pro_key.clone(), dru_key.clone()]),
+    );
+    assert!(!deps_outdated(&meta_deps));
+    fs::write(&pro_a, r#"{"schematic":{"top_level_sheets":[{"filename":"top2.kicad_sch"},{"filename":"top3.kicad_sch"}]}}"#).unwrap();
+    assert!(deps_outdated(&meta_deps));
+    meta_stamps.insert(pro_key.clone(), Stamp::of(&pro_key));
+    let meta_deps_fresh_pro = consumed_sheet_stamps(
+        &root_key,
+        &HashMap::new(),
+        &meta_stamps,
+        &HashSet::from([pro_key, dru_key.clone()]),
+    );
+    assert!(!deps_outdated(&meta_deps_fresh_pro));
+    fs::write(&dru_key, "(version 1)").unwrap();
+    assert!(deps_outdated(&meta_deps_fresh_pro));
+    // Parity DRC on an orphan PCB records its absent sibling schematic as None so creating it outdates parity.
+    let orphan_sch = normalize_sheet_path(&proj_a.join("orphan.kicad_sch"));
+    let parity_deps = consumed_sheet_stamps(
+        &normalize_sheet_path(&proj_a.join("orphan.kicad_pcb")),
+        &HashMap::new(),
+        &HashMap::from([(orphan_sch.clone(), None)]),
+        &HashSet::from([orphan_sch.clone()]),
+    );
+    assert!(!deps_outdated(&parity_deps));
+    fs::write(&orphan_sch, "(kicad_sch)").unwrap();
+    assert!(deps_outdated(&parity_deps));
+    #[cfg(unix)]
+    {
+        let rules_a = proj_a.join("rules-a.kicad_dru");
+        let rules_b = proj_a.join("rules-b.kicad_dru");
+        let link_dru = proj_a.join("linked.kicad_dru");
+        fs::write(&rules_a, "(version 1)").unwrap();
+        fs::write(&rules_b, "(version 1) ; b").unwrap();
+        std::os::unix::fs::symlink(&rules_a, &link_dru).unwrap();
+        let link_stamp = Stamp::of(&link_dru);
+        let link_deps = vec![(link_dru.clone(), None, link_stamp)];
+        assert!(!deps_outdated(&link_deps));
+        fs::remove_file(&link_dru).unwrap();
+        std::os::unix::fs::symlink(&rules_b, &link_dru).unwrap();
+        assert!(deps_outdated(&link_deps));
+
+        // Repointing a symlinked sibling/child .kicad_sch also outdates without touching target A.
+        let sch_a = proj_a.join("target-a.kicad_sch");
+        let sch_b = proj_a.join("target-b.kicad_sch");
+        let link_sch = proj_a.join("linked_child.kicad_sch");
+        fs::write(&sch_a, "(kicad_sch (a))").unwrap();
+        fs::write(&sch_b, "(kicad_sch (b))").unwrap();
+        std::os::unix::fs::symlink(&sch_a, &link_sch).unwrap();
+        let mut sch_stamps = HashMap::new();
+        let mut sch_links = HashSet::new();
+        let sch_actual = normalize_sheet_path(&link_sch);
+        record_link_dep(&link_sch, &sch_actual, &mut sch_stamps, &mut sch_links);
+        let mut sch_seen = HashSet::from([sch_actual]);
+        sch_seen.extend(sch_links);
+        let sch_deps = consumed_sheet_stamps(&root_key, &HashMap::new(), &sch_stamps, &sch_seen);
+        assert!(!deps_outdated(&sch_deps));
+        fs::remove_file(&link_sch).unwrap();
+        std::os::unix::fs::symlink(&sch_b, &link_sch).unwrap();
+        assert!(deps_outdated(&sch_deps));
+
+        // Repointing a directory symlink traversed via `link/../child.kicad_sch` also outdates.
+        let dir_a_sub = proj_a.join("dir_a/sub");
+        let dir_b_sub = proj_a.join("dir_b/sub");
+        fs::create_dir_all(&dir_a_sub).unwrap();
+        fs::create_dir_all(&dir_b_sub).unwrap();
+        fs::write(proj_a.join("dir_a/child.kicad_sch"), "(kicad_sch (from_a))").unwrap();
+        fs::write(proj_a.join("dir_b/child.kicad_sch"), "(kicad_sch (from_b_longer))").unwrap();
+        let dir_link = proj_a.join("dir_link");
+        std::os::unix::fs::symlink(&dir_a_sub, &dir_link).unwrap();
+        let via_parent = dir_link.join("../child.kicad_sch");
+        let mut p_stamps = HashMap::new();
+        let mut p_links = HashSet::new();
+        let p_actual = normalize_sheet_path(&via_parent);
+        record_link_dep(&via_parent, &p_actual, &mut p_stamps, &mut p_links);
+        let mut p_seen = HashSet::from([p_actual]);
+        p_seen.extend(p_links);
+        let p_deps = consumed_sheet_stamps(&root_key, &HashMap::new(), &p_stamps, &p_seen);
+        assert!(!deps_outdated(&p_deps));
+        fs::remove_file(&dir_link).unwrap();
+        std::os::unix::fs::symlink(&dir_b_sub, &dir_link).unwrap();
+        assert!(deps_outdated(&p_deps));
+
+        // Two symlinks to one shared open leaf both stage the live edit, and logical alias keys
+        // for A/Mid and B/Mid both supply live text and walk A/Leaf + B/Leaf.
+        let shared_leaf = proj_a.join("shared_leaf.kicad_sch");
+        let left_link = proj_a.join("left.kicad_sch");
+        let right_link = proj_a.join("right.kicad_sch");
+        fs::write(&shared_leaf, "(kicad_sch (disk_leaf))").unwrap();
+        std::os::unix::fs::symlink(&shared_leaf, &left_link).unwrap();
+        std::os::unix::fs::symlink(&shared_leaf, &right_link).unwrap();
+        let alias_root_text = r#"(kicad_sch (sheet (property "Sheetfile" "left.kicad_sch")) (sheet (property "Sheetfile" "right.kicad_sch")))"#;
+        let shared_canon = normalize_sheet_path(&shared_leaf);
+        let alias_open = HashMap::from([(shared_canon.clone(), "(kicad_sch (live_leaf))".into())]);
+        let alias_scratch = temp.path().join("alias_scratch");
+        let mut stage_state = WalkState::default();
+        sheets((&root_key, alias_root_text), &alias_open, &mut stage_state, &proj_a, &alias_scratch, alias_root_text).unwrap();
+        assert_eq!(fs::read_to_string(snapshot_path(&alias_scratch, &left_link).unwrap()).unwrap(), "(kicad_sch (live_leaf))");
+        assert_eq!(fs::read_to_string(snapshot_path(&alias_scratch, &right_link).unwrap()).unwrap(), "(kicad_sch (live_leaf))");
+
+        let mid_target = proj_a.join("shared_mid.kicad_sch");
+        let mid_live = r#"(kicad_sch (sheet (property "Sheetfile" "leaf.kicad_sch")))"#;
+        fs::write(&mid_target, "(kicad_sch (disk_mid))").unwrap();
+        let dir_m1 = proj_a.join("m1");
+        let dir_m2 = proj_a.join("m2");
+        fs::create_dir_all(&dir_m1).unwrap();
+        fs::create_dir_all(&dir_m2).unwrap();
+        fs::write(dir_m1.join("leaf.kicad_sch"), "(kicad_sch (leaf1))").unwrap();
+        fs::write(dir_m2.join("leaf.kicad_sch"), "(kicad_sch (leaf2))").unwrap();
+        std::os::unix::fs::symlink(&mid_target, dir_m1.join("mid.kicad_sch")).unwrap();
+        std::os::unix::fs::symlink(&mid_target, dir_m2.join("mid.kicad_sch")).unwrap();
+        let mid_root_text = r#"(kicad_sch (sheet (property "Sheetfile" "m1/mid.kicad_sch")) (sheet (property "Sheetfile" "m2/mid.kicad_sch")))"#;
+        let mid_open = HashMap::from([(normalize_sheet_path(&mid_target), mid_live.into())]);
+        let mut walk_state = WalkState::default();
+        collect_hierarchy_paths(&root_a, mid_root_text, &mid_open, &mut walk_state).unwrap();
+        assert_eq!(walk_state.alias_texts.get(&lexical_path(&dir_m1.join("mid.kicad_sch"))).map(String::as_str), Some(mid_live));
+        assert_eq!(walk_state.alias_texts.get(&lexical_path(&dir_m2.join("mid.kicad_sch"))).map(String::as_str), Some(mid_live));
+        assert!(walk_state.seen.contains(&normalize_sheet_path(&dir_m1.join("leaf.kicad_sch"))));
+        assert!(walk_state.seen.contains(&normalize_sheet_path(&dir_m2.join("leaf.kicad_sch"))));
+
+        // Conflicting scratch destination: `child.kicad_sch` and `dir_link/../child.kicad_sch`
+        // collapse to the same scratch file while resolving to two distinct canonical files.
+        let collide_root_text = r#"(kicad_sch (sheet (property "Sheetfile" "child.kicad_sch")) (sheet (property "Sheetfile" "dir_link/../child.kicad_sch")))"#;
+        let collide_scratch = temp.path().join("collide_scratch");
+        let mut collide_state = WalkState::default();
+        let err = sheets(
+            (&root_key, collide_root_text),
+            &HashMap::new(),
+            &mut collide_state,
+            &proj_a,
+            &collide_scratch,
+            collide_root_text,
+        )
+        .unwrap_err();
+        assert!(err.contains("Conflicting sheet path"), "unexpected error: {err}");
+        // Direct root ERC walk rejects the same collision in both sheet orders as well.
+        let collide_rev_text = r#"(kicad_sch (sheet (property "Sheetfile" "dir_link/../child.kicad_sch")) (sheet (property "Sheetfile" "child.kicad_sch")))"#;
+        for text in [collide_root_text, collide_rev_text] {
+            let mut direct_state = WalkState::default();
+            direct_state.visited_logical.insert(lexical_path(&root_a), root_key.clone());
+            let err = collect_hierarchy_paths(&root_a, text, &HashMap::new(), &mut direct_state).unwrap_err();
+            assert!(err.contains("Conflicting sheet path"), "unexpected direct error: {err}");
+        }
+    }
+
+    #[test]
+    fn build_and_add_project_exclusions_round_trip_for_drc_and_erc() {
+        let base_pro = r#"{
+            "meta": { "filename": "demo.kicad_pro", "version": 3 },
+            "board": { "design_settings": { "rules": { "min_track_width": 0.2 } } },
+            "erc": { "erc_exclusions": [] }
+        }"#;
+
+        // 1. Clearance omits `layer` and sets `marker_type: MT_DRC` (`pcb_marker.cpp:104-146`),
+        //    and skips nil UUIDs.
+        let drc_entry = build_exclusion_entry(
+            "clearance",
+            [12_500_000, 8_000_000],
+            &[
+                "00000000-0000-0000-0000-000000000000".into(),
+                "11111111-1111-4111-8111-111111111111".into(),
+            ],
+            Some("F.Cu"),
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(drc_entry["marker"]["error_type"], "DRCET_CLEARANCE");
+        assert_eq!(drc_entry["marker"]["marker_type"], "MT_DRC");
+        assert!(drc_entry["marker"].get("layer").is_none());
+        assert_eq!(drc_entry["marker"]["items"].as_array().unwrap().len(), 1);
+        let (pro_after_drc, changed) =
+            add_project_exclusion_json(base_pro, &drc_entry, false).unwrap();
+        assert!(changed);
+        // Idempotent repeat does not duplicate.
+        let (_, changed_again) =
+            add_project_exclusion_json(&pro_after_drc, &drc_entry, false).unwrap();
+        assert!(!changed_again);
+        let parsed: Value = serde_json::from_str(&pro_after_drc).unwrap();
+        // Preserves unrelated keys.
+        assert_eq!(
+            parsed["board"]["design_settings"]["rules"]["min_track_width"],
+            0.2
+        );
+
+        // 2. Starved thermal stores `layer` (and defaults missing layer to `BL_F_Cu`), so F.Cu
+        //    exclusion does NOT exclude B.Cu.
+        let thermal_entry = build_exclusion_entry(
+            "starved_thermal",
+            [15_000_000, 9_000_000],
+            &["11111111-1111-4111-8111-111111111111".into()],
+            Some("F.Cu"),
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(thermal_entry["marker"]["error_type"], "DRCET_STARVED_THERMAL");
+        assert_eq!(thermal_entry["marker"]["marker_type"], "MT_DRC");
+        assert_eq!(thermal_entry["marker"]["layer"], "BL_F_Cu");
+        let thermal_default = build_exclusion_entry(
+            "starved_thermal",
+            [15_000_000, 9_000_000],
+            &[],
+            None,
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(thermal_default["marker"]["layer"], "BL_F_Cu");
+        let (pro_after_thermal, _) =
+            add_project_exclusion_json(&pro_after_drc, &thermal_entry, false).unwrap();
+        let excl = ProjectExclusions::from_project_json(
+            &serde_json::from_str::<Value>(&pro_after_thermal).unwrap(),
+        );
+        let thermal_f = json!({
+            "type": "starved_thermal",
+            "severity": "error",
+            "layer": "F.Cu",
+            "pos": { "x": 15.0, "y": 9.0 },
+            "items": [{ "uuid": "11111111-1111-4111-8111-111111111111", "pos": { "x": 15.0, "y": 9.0 } }]
+        });
+        let thermal_b = json!({
+            "type": "starved_thermal",
+            "severity": "error",
+            "layer": "B.Cu",
+            "pos": { "x": 15.0, "y": 9.0 },
+            "items": [{ "uuid": "11111111-1111-4111-8111-111111111111", "pos": { "x": 15.0, "y": 9.0 } }]
+        });
+        assert!(excl.is_excluded(&thermal_f, false));
+        assert!(!excl.is_excluded(&thermal_b, false));
+
+        // 3. Report codes that differ from proto enum names map bidirectionally, and a dangling
+        //    track's far-end marker position (distinct from item pos) excludes only that end.
+        let dangling = build_exclusion_entry(
+            "track_dangling",
+            [20_000_000, 0],
+            &["33333333-3333-4333-8333-333333333333".into()],
+            Some("F.Cu"),
+            None,
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(dangling["marker"]["error_type"], "DRCET_DANGLING_TRACK");
+        assert_eq!(dangling["marker"]["marker_type"], "MT_DRC");
+        assert!(dangling["marker"].get("layer").is_none());
+        let (pro_after_dangling, _) =
+            add_project_exclusion_json(&pro_after_thermal, &dangling, false).unwrap();
+        let excl_dangling = ProjectExclusions::from_project_json(
+            &serde_json::from_str::<Value>(&pro_after_dangling).unwrap(),
+        );
+        let far_end = json!({
+            "type": "track_dangling",
+            "severity": "warning",
+            "pos": { "x": 20.0, "y": 0.0 },
+            "items": [{ "uuid": "33333333-3333-4333-8333-333333333333", "pos": { "x": 0.0, "y": 0.0 } }]
+        });
+        let near_end = json!({
+            "type": "track_dangling",
+            "severity": "warning",
+            "pos": { "x": 0.0, "y": 0.0 },
+            "items": [{ "uuid": "33333333-3333-4333-8333-333333333333", "pos": { "x": 0.0, "y": 0.0 } }]
+        });
+        assert!(excl_dangling.is_excluded(&far_end, false));
+        assert!(!excl_dangling.is_excluded(&near_end, false));
+
+        // Exact nm matching: two markers 0.04 mm (40_000 nm) apart stay distinct for both
+        // `at_nm` and CLI top-level `pos.{x,y}` (and custom layer names are refused).
+        let exact_same = json!({
+            "type": "track_dangling",
+            "severity": "warning",
+            "at_nm": [20_000_000, 0],
+            "items": [{ "uuid": "33333333-3333-4333-8333-333333333333", "pos": { "x": 0.0, "y": 0.0 } }]
+        });
+        let exact_close = json!({
+            "type": "track_dangling",
+            "severity": "warning",
+            "at_nm": [20_040_000, 0],
+            "items": [{ "uuid": "33333333-3333-4333-8333-333333333333", "pos": { "x": 0.0, "y": 0.0 } }]
+        });
+        let cli_close = json!({
+            "type": "track_dangling",
+            "severity": "warning",
+            "pos": { "x": 20.040, "y": 0.0 },
+            "items": [{ "uuid": "33333333-3333-4333-8333-333333333333", "pos": { "x": 0.0, "y": 0.0 } }]
+        });
+        assert!(excl_dangling.is_excluded(&exact_same, false));
+        assert!(!excl_dangling.is_excluded(&exact_close, false));
+        assert!(!excl_dangling.is_excluded(&cli_close, false));
+
+        // Protobuf JSON omits zero-valued scalar axes (e.g. `{"y_nm":"10000000"}` means (0, 10)
+        // and `{}` means (0, 0)): same dangling track UUID at (0, 10) must not match (20, 10).
+        let proto_zero_x = ProjectExclusions::from_project_json(&json!({
+            "board": {
+                "design_settings": {
+                    "drc_exclusions": [{
+                        "marker": {
+                            "error_type": "DRCET_DANGLING_TRACK",
+                            "position": { "y_nm": "10000000" },
+                            "items": [{ "value": "33333333-3333-4333-8333-333333333333" }],
+                            "marker_type": "MT_DRC"
+                        }
+                    }]
+                }
+            }
+        }));
+        let at_0_10 = json!({
+            "type": "track_dangling",
+            "severity": "warning",
+            "pos": { "x": 0.0, "y": 10.0 },
+            "items": [{ "uuid": "33333333-3333-4333-8333-333333333333", "pos": { "x": 0.0, "y": 10.0 } }]
+        });
+        let at_20_10 = json!({
+            "type": "track_dangling",
+            "severity": "warning",
+            "pos": { "x": 20.0, "y": 10.0 },
+            "items": [{ "uuid": "33333333-3333-4333-8333-333333333333", "pos": { "x": 0.0, "y": 10.0 } }]
+        });
+        assert!(proto_zero_x.is_excluded(&at_0_10, false));
+        assert!(!proto_zero_x.is_excluded(&at_20_10, false));
+
+        // Malformed / custom layer aliases are refused.
+        for bad_layer in ["MyCustomPowerLayer", "In01.Cu", "User.01", "In+2.Cu", "User.+3"] {
+            assert!(
+                build_exclusion_entry(
+                    "starved_thermal",
+                    [15_000_000, 9_000_000],
+                    &[],
+                    Some(bad_layer),
+                    None,
+                    false,
+                    false,
+                )
+                .is_err(),
+                "expected {bad_layer} to be refused"
+            );
+        }
+
+        // Renamed board layers (`interf_u`-style `(2 "B.Cu" signal "bottom_copper")`):
+        // 1. Without aliases, an unrecognized report layer does NOT match a `BL_F_Cu` rule.
+        let thermal_bottom_alias = json!({
+            "type": "starved_thermal",
+            "severity": "error",
+            "layer": "bottom_copper",
+            "pos": { "x": 15.0, "y": 9.0 },
+            "items": [{ "uuid": "11111111-1111-4111-8111-111111111111", "pos": { "x": 15.0, "y": 9.0 } }]
+        });
+        assert!(!excl.is_excluded(&thermal_bottom_alias, false));
+
+        // 2. With board `(layers ...)` aliases, `bottom_copper` resolves to `B.Cu` -> `BL_B_Cu`
+        //    and `F.Adhesive` resolves to `F.Adhes` -> `BL_F_Adhes`.
+        let interf_board = r#"(kicad_pcb
+            (layers
+                (0 "F.Cu" signal)
+                (2 "B.Cu" signal "bottom_copper")
+                (9 "F.Adhes" user "F.Adhesive")
+            )
+        )"#;
+        let aliases = BoardLayerAliases::from_board_text(interf_board);
+        assert_eq!(aliases.resolve_to_canonical("bottom_copper").as_deref(), Some("B.Cu"));
+        assert_eq!(aliases.resolve_to_proto("bottom_copper").as_deref(), Some("BL_B_Cu"));
+        assert_eq!(aliases.resolve_to_proto("F.Adhesive").as_deref(), Some("BL_F_Adhes"));
+        assert!(!excl.is_excluded_with_aliases(&thermal_bottom_alias, false, None, Some(&aliases)));
+        let b_cu_entry = build_exclusion_entry(
+            "starved_thermal",
+            [15_000_000, 9_000_000],
+            &["11111111-1111-4111-8111-111111111111".into()],
+            aliases.resolve_to_canonical("bottom_copper").as_deref(),
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(b_cu_entry["marker"]["layer"], "BL_B_Cu");
+        let b_cu_excl = ProjectExclusions::from_project_json(&json!({
+            "board": { "design_settings": { "drc_exclusions": [b_cu_entry] } }
+        }));
+        assert!(b_cu_excl.is_excluded_with_aliases(&thermal_bottom_alias, false, None, Some(&aliases)));
+        assert!(!b_cu_excl.is_excluded_with_aliases(&thermal_f, false, None, Some(&aliases)));
+
+        // 3. Ambiguous duplicate aliases and user aliases colliding with canonical names.
+        let tricky_board = r#"(kicad_pcb
+            (layers
+                (0 "F.Cu" signal "DupName")
+                (1 "In1.Cu" signal "DupName")
+                (2 "In2.Cu" signal "B.Cu")
+                (31 "B.Cu" signal "real_bottom")
+            )
+        )"#;
+        let tricky = BoardLayerAliases::from_board_text(tricky_board);
+        assert_eq!(tricky.resolve_to_canonical("DupName"), None);
+        // `"B.Cu"` is the displayed alias of `In2.Cu` (while `B.Cu` displays as `real_bottom`).
+        assert_eq!(tricky.resolve_to_canonical("B.Cu").as_deref(), Some("In2.Cu"));
+        assert_eq!(tricky.resolve_to_proto("B.Cu").as_deref(), Some("BL_In2_Cu"));
+        assert_eq!(tricky.resolve_to_canonical("real_bottom").as_deref(), Some("B.Cu"));
+
+        // If `In2.Cu` aliases to `"B.Cu"` AND `B.Cu` also displays as `"B.Cu"`, it is ambiguous.
+        let colliding_board = r#"(kicad_pcb
+            (layers
+                (2 "In2.Cu" signal "B.Cu")
+                (31 "B.Cu" signal)
+            )
+        )"#;
+        let colliding = BoardLayerAliases::from_board_text(colliding_board);
+        assert_eq!(colliding.resolve_to_canonical("B.Cu"), None);
+        assert_eq!(colliding.resolve_to_proto("B.Cu"), None);
+        // A clearance exclusion (which carries no layer) still matches a violation on an ambiguous alias.
+        let clr_on_ambiguous = json!({
+            "type": "clearance",
+            "severity": "error",
+            "layer": "DupName",
+            "pos": { "x": 12.5, "y": 8.0 },
+            "items": [{ "uuid": "11111111-1111-4111-8111-111111111111", "pos": { "x": 12.5, "y": 8.0 } }]
+        });
+        assert!(excl.is_excluded_with_aliases(&clr_on_ambiguous, false, None, Some(&tricky)));
+
+        // Stored-ID board walk: collects (uuid), (tstamp), (id) including nested pads,
+        // skips nil UUIDs, and ignores UUIDs appearing only in group (members ...) or text.
+        let id_seg = "11111111-1111-4111-8111-111111111111";
+        let id_fp_tstamp = "22222222-2222-4222-8222-222222222222";
+        let id_pad = "33333333-3333-4333-8333-333333333333";
+        let id_group = "44444444-4444-4444-8444-444444444444";
+        let id_member_only = "55555555-5555-4555-8555-555555555555";
+        let id_text_only = "66666666-6666-4666-8666-666666666666";
+        let id_board = format!(
+            r#"(kicad_pcb
+                (segment (start 0 0) (end 1 0) (uuid "{id_seg}"))
+                (footprint "R_0603" (tstamp "{id_fp_tstamp}")
+                    (pad "1" smd rect (uuid "{id_pad}"))
+                )
+                (group "G1" (id "{id_group}") (members "{id_member_only}"))
+                (gr_text "{id_text_only}" (at 0 0) (uuid "00000000-0000-0000-0000-000000000000"))
+            )"#
+        );
+        let stored_ids = collect_board_item_uuids(&id_board);
+        assert!(stored_ids.contains(id_seg));
+        assert!(stored_ids.contains(id_fp_tstamp));
+        assert!(stored_ids.contains(id_pad));
+        assert!(stored_ids.contains(id_group));
+        assert!(!stored_ids.contains(id_member_only));
+        assert!(!stored_ids.contains(id_text_only));
+        assert!(!stored_ids.contains(NIL_UUID));
+
+        // Repeated-item multiplicity (`[A, A]` for split-island `unconnected_items` / `invalid_outline`):
+        // stale `[A]` on disk must not hide `[A, A]` locally or block adding `[A, A]`.
+        let zone_u = "de1fc50a-1111-4111-8111-111111111111";
+        let single_a = build_exclusion_entry(
+            "unconnected_items",
+            [5_000_000, 6_000_000],
+            &[zone_u.into()],
+            None,
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+        let double_a = build_exclusion_entry(
+            "unconnected_items",
+            [5_000_000, 6_000_000],
+            &[zone_u.into(), zone_u.into()],
+            None,
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(double_a["marker"]["items"].as_array().unwrap().len(), 2);
+        let (pro_single, ch1) = add_project_exclusion_json(base_pro, &single_a, false).unwrap();
+        assert!(ch1);
+        let excl_single =
+            ProjectExclusions::from_project_json(&serde_json::from_str::<Value>(&pro_single).unwrap());
+        let unconn_aa = json!({
+            "type": "unconnected_items",
+            "severity": "error",
+            "pos": { "x": 5.0, "y": 6.0 },
+            "items": [
+                { "uuid": zone_u, "pos": { "x": 5.0, "y": 6.0 } },
+                { "uuid": zone_u, "pos": { "x": 5.0, "y": 6.0 } }
+            ]
+        });
+        assert!(!excl_single.is_excluded(&unconn_aa, false));
+        let (pro_double, ch2) = add_project_exclusion_json(&pro_single, &double_a, false).unwrap();
+        assert!(ch2);
+        let (_, ch3) = add_project_exclusion_json(&pro_double, &double_a, false).unwrap();
+        assert!(!ch3);
+        let excl_double =
+            ProjectExclusions::from_project_json(&serde_json::from_str::<Value>(&pro_double).unwrap());
+        assert!(excl_double.is_excluded(&unconn_aa, false));
+
+        assert_eq!(
+            build_exclusion_entry("via_dangling", [0, 0], &[], None, None, true, false).unwrap()
+                ["marker"]["error_type"],
+            "DRCET_DANGLING_VIA"
+        );
+        assert_eq!(
+            build_exclusion_entry(
+                "copper_edge_clearance",
+                [0, 0],
+                &[],
+                None,
+                None,
+                false,
+                false
+            )
+            .unwrap()["marker"]["error_type"],
+            "DRCET_EDGE_CLEARANCE"
+        );
+
+        // 4. DRC unconnected_items sets MT_RATSNEST + layer, and ignores layer when matching.
+        let unconn = build_exclusion_entry(
+            "unconnected_items",
+            [1_000_000, 2_000_000],
+            &[],
+            None,
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(unconn["marker"]["marker_type"], "MT_RATSNEST");
+        assert_eq!(unconn["marker"]["layer"], "BL_F_Cu");
+
+        // 5. ERC exclusion uses ERCET_ prefix + protobuf repeated KIID `sheet_specific_path`
+        //    so repeated child-sheet instances with identical UUIDs stay independent.
+        let root_u = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let child_a = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+        let child_b = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+        let erc_entry = build_exclusion_entry(
+            "pin_not_connected",
+            [10_000_000, 20_000_000],
+            &["22222222-2222-4222-8222-222222222222".into()],
+            None,
+            Some(&format!("/{root_u}/{child_a}/")),
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(erc_entry["marker"]["error_type"], "ERCET_PIN_NOT_CONNECTED");
+        assert_eq!(
+            erc_entry["marker"]["sheet_specific_path"],
+            json!({ "path": [{ "value": root_u }, { "value": child_a }] })
+        );
+        // Human-readable sheet names (non-UUIDs) are refused cleanly.
+        assert!(build_exclusion_entry(
+            "pin_not_connected",
+            [10_000_000, 20_000_000],
+            &["22222222-2222-4222-8222-222222222222".into()],
+            None,
+            Some("/Power/"),
+            false,
+            true,
+        )
+        .is_err());
+        // Generic warning/error and unresolved_variable without stable item UUID are refused
+        // (`sch_marker.cpp:125-142` requires parent KIID + `child.text_value`).
+        assert!(build_exclusion_entry("generic-warning", [0, 0], &[], None, None, true, true).is_err());
+        assert!(build_exclusion_entry("generic-error", [0, 0], &[], None, None, false, true).is_err());
+        assert!(build_exclusion_entry("unresolved_variable", [0, 0], &[], None, None, false, true).is_err());
+        assert_eq!(
+            build_exclusion_entry("power_pin_not_driven", [0, 0], &[], None, None, false, true)
+                .unwrap()["marker"]["error_type"],
+            "ERCET_POWERPIN_NOT_DRIVEN"
+        );
+        assert_eq!(
+            build_exclusion_entry("pin_to_pin", [0, 0], &[], None, None, true, true).unwrap()
+                ["marker"]["error_type"],
+            "ERCET_PIN_TO_PIN_WARNING"
+        );
+        assert_eq!(
+            build_exclusion_entry("pin_to_pin", [0, 0], &[], None, None, false, true).unwrap()
+                ["marker"]["error_type"],
+            "ERCET_PIN_TO_PIN_ERROR"
+        );
+        let (pro_after_erc, changed_erc) =
+            add_project_exclusion_json(&pro_after_drc, &erc_entry, true).unwrap();
+        assert!(changed_erc);
+        let parsed_erc: Value = serde_json::from_str(&pro_after_erc).unwrap();
+        let excl_erc = ProjectExclusions::from_project_json(&parsed_erc);
+        let erc_v_a = json!({
+            "type": "pin_not_connected",
+            "severity": "error",
+            "sheet_path": format!("/{root_u}/{child_a}/"),
+            "items": [{ "uuid": "22222222-2222-4222-8222-222222222222", "pos": { "x": 10.0, "y": 20.0 } }]
+        });
+        let erc_v_b = json!({
+            "type": "pin_not_connected",
+            "severity": "error",
+            "sheet_path": format!("/{root_u}/{child_b}/"),
+            "items": [{ "uuid": "22222222-2222-4222-8222-222222222222", "pos": { "x": 10.0, "y": 20.0 } }]
+        });
+        assert!(excl_erc.is_excluded(&erc_v_a, true));
+        assert!(!excl_erc.is_excluded(&erc_v_b, true));
+
+        // 6. Empty/unknown codes and malformed project JSON shapes are refused cleanly.
+        assert!(build_exclusion_entry("", [0, 0], &[], None, None, false, false).is_err());
+        assert!(build_exclusion_entry("totally_unknown_code", [0, 0], &[], None, None, false, false).is_err());
+        assert!(build_exclusion_entry("totally_unknown_code", [0, 0], &[], None, None, false, true).is_err());
+        assert!(
+            add_project_exclusion_json(r#"{"erc": {"erc_exclusions": "bad"}}"#, &erc_entry, true)
+                .is_err()
+        );
+        assert!(add_project_exclusion_json(r#"{"board": 42}"#, &drc_entry, false).is_err());
+    }
 }

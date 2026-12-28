@@ -622,7 +622,7 @@ priv fn br_drc_exclusion_to_json(raw: [u8], names: Map<str, u64>) -> std.json.Va
 priv fn handle_set_board_design_rules(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs } {
     let doc = part(body, 1)
     if uint(doc, 1) != DOC_PCB { return unhandled(c.kind) }
-    let .Some(idx) = find_doc_spec(s, doc) else { return unhandled(c.kind) }
+    let .Some(idx) = find_doc_spec(s, doc) else { return missing_pcb_doc(s, doc, c.kind) }
     let rules = part(body, 2)
 
     let pro_path = project_file_path(s.docs[idx].dir, s.docs[idx].project)
@@ -877,7 +877,7 @@ test "board_rules SetBoardDesignRules updates constraints, sizes, mask, via prot
         assert std.sys.Fs.read_text("/br/b.kicad_pro")? == "{}"
         assert std.sys.Fs.read_text("/other/b.kicad_pro")?.contains("min_track_width")
         let _ = s.docs.pop()?
-        assert handle_set_board_design_rules(mut s, c0, req.view_of()).code == unhandled(c0.kind).code
+        assert handle_set_board_design_rules(mut s, c0, req.view_of()).code == BAD
         assert std.sys.Fs.read_text("/br/b.kicad_pro")? == "{}"
     }
 }
@@ -902,4 +902,34 @@ test "board_rules structured exclusions retain all ids and deduplicate ratsnest 
     assert js(json_at(saved,"marker"), "layer") == "BL_F_Cu"
     let again = exclusions([saved])
     assert again[0].view_of() == msg
+}
+
+test "Rules and DRC RPCs return BAD for unopened PCB documents when another PCB is open" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty, std.tasks.Tasks.Deterministic, pcbnew.ems.Card.None } {
+        let s = server("")
+        std.sys.write_text("/open_rules.kicad_pcb", r#"(kicad_pcb (version 20261031) (generator "pcbnew") (layers (0 "F.Cu" signal) (31 "B.Cu" signal)))"#)?
+        let spec = std.bytes.Bytes.new()
+        put_uint(mut spec, 1, DOC_PCB)
+        put_text(mut spec, 4, "missing.kicad_pcb")
+        let req = std.bytes.Bytes.new()
+        put_message(mut req, 1, spec)
+        let rpcs = [
+            "kiapi.board.commands.GetCustomDesignRules",
+            "kiapi.board.commands.SetCustomDesignRules",
+            "kiapi.backplane.coedit.EditCustomRules",
+            "kiapi.board.commands.SetBoardDesignRules",
+            "kiapi.board.commands.InjectDrcError",
+        ]
+        // With no PCB open, all 5 remain unhandled.
+        for kind in rpcs {
+            let r = run_v1(mut s, Call { kind: kind.clone(), client: "c", actor: "a", arrived: 0, now: 0 }, req.view_of())
+            assert r.code == unhandled(kind).code
+        }
+        // With a PCB open, an unopened PCB returns BAD naming the requested document.
+        assert preload(mut s, "/open_rules.kicad_pcb").is_none()
+        for kind in rpcs {
+            let r = run_v1(mut s, Call { kind: kind.clone(), client: "c", actor: "a", arrived: 0, now: 0 }, req.view_of())
+            assert r.code == BAD && r.words.contains("missing.kicad_pcb")
+        }
+    }
 }

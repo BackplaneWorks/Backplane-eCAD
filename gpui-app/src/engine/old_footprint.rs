@@ -42,7 +42,7 @@ fn stroke(n: &mut Sexpr) {
 }
 
 /// An arc was its centre, its first end and an angle.
-fn arc(n: &mut Sexpr) {
+pub(super) fn arc(n: &mut Sexpr) {
     let (Some(center), Some(from), Some(angle)) = (n.xy("start"), n.xy("end"), n.get("angle").and_then(|a| a.num(0))) else { return };
     let turned = |degrees: f64| {
         let (s, c) = degrees.to_radians().sin_cos();

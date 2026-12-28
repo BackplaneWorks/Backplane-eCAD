@@ -9,11 +9,14 @@
 #include <STEPControl_Reader.hxx>
 #include <Interface_Static.hxx>
 #include <TopExp_Explorer.hxx>
+#include <TopLoc_Location.hxx>
+#include <TopoDS_TShape.hxx>
 #include <array>
 #include <cmath>
 #include <fstream>
 #include <iostream>
 #include <iomanip>
+#include <map>
 #include <sstream>
 #include <string>
 #include <stdexcept>
@@ -78,17 +81,24 @@ int main(int argc, char **argv) try {
     if (std::string(argv[1]) == "--solids") {
         const auto shape = solidsOf(argv[2]);
         std::cout << std::setprecision(15);
+        // A model placed many times is measured once: turning and moving it changes neither its volume nor whether it is valid.
+        std::map<const TopoDS_TShape *, std::pair<double, bool>> known;
         for (TopExp_Explorer it(shape, TopAbs_SOLID); it.More(); it.Next()) {
             Bnd_Box box;
             BRepBndLib::AddOptimal(it.Current(), box, false, false);
-            GProp_GProps props;
-            BRepGProp::VolumeProperties(it.Current(), props, 1.e-8);
+            auto place = known.find(it.Current().TShape().get());
+            if (place == known.end()) {
+                const auto still = it.Current().Located(TopLoc_Location());
+                GProp_GProps props;
+                BRepGProp::VolumeProperties(still, props, 1.e-8);
+                place = known.emplace(it.Current().TShape().get(), std::pair(it.Current().Orientation() == TopAbs_REVERSED ? -props.Mass() : props.Mass(), BRepCheck_Analyzer(still).IsValid())).first;
+            }
             std::array<double, 6> v;
             box.Get(v[0], v[1], v[2], v[3], v[4], v[5]);
-            std::cout << "SOLID " << props.Mass();
+            std::cout << "SOLID " << (it.Current().Orientation() == TopAbs_REVERSED ? -place->second.first : place->second.first);
             for (auto x : v) std::cout << ' ' << x;
             std::cout << '\n';
-            if (!BRepCheck_Analyzer(it.Current()).IsValid()) std::cerr << "invalid solid\n";
+            if (!place->second.second) std::cerr << "invalid solid\n";
         }
         // Areas without a height, as silkscreen and solder mask are.
         for (TopExp_Explorer it(shape, TopAbs_FACE, TopAbs_SOLID); it.More(); it.Next()) {

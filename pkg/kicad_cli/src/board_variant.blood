@@ -1,6 +1,9 @@
 /// A board as one of its variants has it: the flags and field texts of its parts as the variant changes them.
 namespace kicad_cli.board_variant
 
+/// What KiCad calls a design without a variant. "Default" alone is a name like any other.
+pub const NO_VARIANT: str = "< default >"
+
 pub struct Varied {
     pub text: str
     /// The variant as the board writes it; nothing when the board has none of that name.
@@ -43,20 +46,28 @@ fn Words.named(w: Words, list: u64, name: str) -> Option<u64> {
 }
 
 /// `src` with the changes of the variant `name`. None when a change cannot be written down as KiCad reads it. Variables
-/// in a field that it sets stay as they are; for a plot they are written with `shut` in a way only the plotter knows.
-pub fn applied(src: str, name: str, shut: bool = false) -> Option<Varied> {
+/// in a field that it sets stay as they are; for a plot they are written with `shut` in a way only the plotter knows,
+/// and for a BOM table `keep_vars` leaves them raw so `board_vars.filled_with` expands them.
+pub fn applied(src: str, name: str, shut: bool = false, keep_vars: bool = false) -> Option<Varied> {
     let plain = Varied { text: src.clone() }
-    if name.is_empty() || name.lower() == "default" || !src.contains("(variants") { return .Some(plain) }
+    if name.is_empty() || name.lower() == NO_VARIANT || !src.contains(if keep_vars { "(variant" } else { "(variants" }) { return .Some(plain) }
     let nodes = kicad_sexpr.parse(src) catch { kicad_sexpr.Bad { .. } => { return .None } }
     let w = Words { src: src.clone(), n: move nodes }
-    let .Some(list) = kicad_sexpr.child(w.src, w.n, 0, "variants") else { return .Some(plain) }
-    let .Some(own) = w.named(list, name) else { return .Some(plain) }
-    let v = Varied { text: "", name: w.value(own, "name"), about: w.value(own, "description") }
+    let v = Varied { text: "" }
+    let wanted = name.clone()
+    let listed: Option<u64> = .None
+    if kicad_sexpr.child(w.src, w.n, 0, "variants") is .Some(list) { listed = w.named(list, name) }
+    if listed is .Some(own) {
+        v.name = w.value(own, "name")
+        v.about = w.value(own, "description")
+        wanted = v.name.clone()
+    } else if !keep_vars { return .Some(plain) }
+    // A BOM table asks the parts themselves, whatever the board's list says.
     // From, to, and the text in place of it.
     let edits: Vec<(u64, u64, str)> = []
     for i in w.kids(0) {
         if !w.is(i, "footprint") { continue }
-        let .Some(change) = w.named(i, v.name) else { continue }
+        let .Some(change) = w.named(i, wanted) else { continue }
         let flags: Vec<str> = []
         let attr = kicad_sexpr.child(w.src, w.n, i, "attr")
         if attr is .Some(a) { for k in w.kids(a) { flags.push(w.raw(k).to_owned()) } }
@@ -81,8 +92,8 @@ pub fn applied(src: str, name: str, shut: bool = false) -> Option<Varied> {
             if !w.is(f, "field") { continue }
             let field = w.value(f, "name")
             let value = w.value(f, "value")
-            // KiCad fills in no variables here, and would in the text of the board.
-            if value.contains("$${") || value.contains("@{") {
+            // KiCad fills in no variables here for plots, and does for BOM tables.
+            if !keep_vars && (value.contains("$${") || value.contains("@{")) {
                 if !shut { return .None }
                 value = value.replace("$${", kicad_plot.SHUT_DOLLAR).replace("@{", kicad_plot.SHUT_AT)
             }
@@ -114,4 +125,20 @@ test "a variant changes the flags and fields of its parts" {
     assert v.text.contains(r#""Value" "1k" (at 0 0)"#) && v.text.contains("(attr smd exclude_from_bom)") && v.text.contains("(dnp yes))(attr dnp))")
     let other = applied(src, "None such") ?? Varied { text: "" }
     assert other.name.is_empty() && other.text == src
+}
+
+test "a variant called Default is one, and what KiCad calls no variant is none" {
+    for (own, asked, meant) in [("Default", "default", true), ("Été", "éTÉ", true), ("< Default >", "< default >", false)] {
+        let src = "(kicad_pcb (variants (variant (name \"$own\"))) (footprint \"C\" (variant (name \"$own\") (dnp yes))))"
+        let v = applied(src, asked) ?? Varied { text: "" }
+        assert v.text.contains("(attr dnp)") == meant && v.name == (if meant { own } else { "" })
+    }
+}
+
+test "a BOM table takes a part's variant that the board does not list" {
+    let src = r#"(kicad_pcb (variants (variant (name "Lite"))) (footprint "C" (variant (name "Other") (dnp yes))))"#
+    let table = applied(src, "other", false, true) ?? Varied { text: "" }
+    assert table.text.contains("(attr dnp)") && table.name.is_empty()
+    let plot = applied(src, "other", true) ?? Varied { text: "" }
+    assert plot.text == src
 }

@@ -6,8 +6,11 @@ namespace kicad_cli.models3d_glb
 struct MeshView { pub byteOffset: u64, pub byteLength: u64, pub target: u64 }
 @derive(std.Json)
 struct MeshColor { pub baseColorFactor: Vec<f64> }
+/// The helper marks the colours it made up for solids that have none.
 @derive(std.Json)
-struct MeshMaterial { pub pbrMetallicRoughness: MeshColor }
+struct MeshExtras { pub backplaneUncolored: bool = false }
+@derive(std.Json)
+struct MeshMaterial { pub pbrMetallicRoughness: MeshColor, pub extras: MeshExtras = MeshExtras {} }
 @derive(std.Json)
 struct MeshPrimitive { pub mode: u64 = 4 }
 @derive(std.Json)
@@ -90,9 +93,37 @@ fn step_prims(data: [u8]) -> Vec<GlbPrim> {
         // KiCad carries XCAF's linear colour into glTF and leaves the
         // metallic and roughness factors at their glTF defaults.
         result.push(GlbPrim { lines: mode == 1, positions: move positions, normals: move normals, indices: move indices,
-            r: c[0].to_f32(), g: c[1].to_f32(), b: c[2].to_f32(), a: c[3].to_f32(), metallic: 1.0, roughness: 1.0 })
+            r: c[0].to_f32(), g: c[1].to_f32(), b: c[2].to_f32(), a: c[3].to_f32(), metallic: 1.0, roughness: 1.0,
+            blend: c[3] < 1.0, unstyled: doc.materials[m].extras.backplaneUncolored })
     }
     result
+}
+
+test "STEP helper's made-up colours and see-through materials are told apart" {
+    let views = ""
+    for k in 0..3u64 {
+        if k > 0 { views.push(",") }
+        views.push("{\"byteOffset\":${48 * k},\"byteLength\":36,\"target\":34962},{\"byteOffset\":${48 * k + 36},\"byteLength\":12,\"target\":34963}")
+    }
+    let head = r#"{"meshes":[{"primitives":[{},{},{}]}],"materials":[{"pbrMetallicRoughness":{"baseColorFactor":[1,1,1,0.5]},"alphaMode":"BLEND"},{"pbrMetallicRoughness":{"baseColorFactor":[0.2,0.3,0.2,1]},"extras":{"backplaneUncolored":true}},{"pbrMetallicRoughness":{"baseColorFactor":[0.2,0.3,0.2,1]}}],"bufferViews":["#
+    let json = "$head$views]}"
+    let b = std.bytes.Bytes.new()
+    let size = ((json.len() + 3) / 4) * 4
+    b.push_u32_le(0x46546c67); b.push_u32_le(2); b.push_u32_le((size + 172).to_u32())
+    b.push_u32_le(size.to_u32()); b.push_u32_le(0x4e4f534a)
+    b.push_str(json)
+    while b.len() % 4 != 0 { b.push_byte(32) }
+    b.push_u32_le(144); b.push_u32_le(0x004e4942)
+    for _ in 0..3 {
+        let xyz: Vec<f32> = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+        for v in xyz { push_f32_le(mut b, v) }
+        for i in [0u32, 1, 2] { b.push_u32_le(i) }
+    }
+    let parts = step_prims(b.view_of())
+    assert parts.len() == 3
+    assert parts[0].blend && parts[0].a == 0.5 && !parts[0].unstyled
+    assert parts[1].unstyled && !parts[1].blend
+    assert !parts[2].unstyled && !parts[2].blend
 }
 
 fn step_helper() -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
@@ -168,10 +199,7 @@ fn unstyled_step(text: str) -> bool {
 }
 
 fn mesh_step(program: str, input: str, embedded: str, linear: str = "0.14") -> Vec<GlbPrim> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
-    let tmp = std.sys.Env.var("TMPDIR") ?? (std.sys.Env.var("TEMP") ?? "/tmp")
-    let seed = std.sys.Fs.temp_seed("step")
-    let dir = kicad_cli.paths.join(tmp, "blood-step-${seed.0}-${seed.1}")
-    std.sys.Fs.create_dir_mode(dir, 448) catch { _ => return [] }
+    let .Some(dir) = kicad_cli.paths.scratch("step") else { return [] }
     let path = input.clone()
     if input.starts_with("kicad-embed://") {
         path = "$dir/model.step"
@@ -204,7 +232,16 @@ fn mesh_step(program: str, input: str, embedded: str, linear: str = "0.14") -> V
 }
 
 /// A part as triangles. `failed` when there is a model in its file and nothing here can cut it into triangles.
-struct PartMesh { prims: Vec<GlbPrim>, failed: bool, file: Option<str> = .None }
+/// `tried` when that was a STEP file, which takes temporary files.
+struct PartMesh { prims: Vec<GlbPrim>, failed: bool, tried: bool = false, file: Option<str> = .None }
+
+/// Whether a STEP model that can be read was left without a mesh as no folder takes temporary files. Said then: the file would lack the part.
+fn unread_for_want_of_a_folder(program: str, made: PartMesh) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if program.is_empty() || !made.tried || !made.prims.is_empty() { return false }
+    let .Some(why) = kicad_cli.paths.no_scratch() else { return false }
+    std.sys.Stdio.eprintln("error: 3D models cannot be read: $why")
+    true
+}
 
 fn mesh_part(program: str, p: pcbnew.models3d.Model3DPlacement, src: str, embedded: Map<str, (u64, u64)>, mut said: Vec<str>) -> PartMesh needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
     let files = kicad_cli.step.part_files(p)
@@ -230,6 +267,7 @@ fn mesh_part(program: str, p: pcbnew.models3d.Model3DPlacement, src: str, embedd
         out.prims = if program.is_empty() { [] } else if as_it_is { mesh_step(program, path, "") } else { mesh_text(program, text) }
         if !out.prims.is_empty() { out.file = .Some(path.clone()); return out }
         out.failed = true
+        out.tried = true
     }
     if !out.failed { said.push("No model for filename '${p.resolved_path}'.") }
     out
@@ -237,10 +275,7 @@ fn mesh_part(program: str, p: pcbnew.models3d.Model3DPlacement, src: str, embedd
 
 /// STEP that is not a file of its own.
 priv fn mesh_text(program: str, text: str) -> Vec<GlbPrim> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
-    let tmp = std.sys.Env.var("TMPDIR") ?? (std.sys.Env.var("TEMP") ?? "/tmp")
-    let seed = std.sys.Fs.temp_seed("part")
-    let dir = kicad_cli.paths.join(tmp, "blood-part-${seed.0}-${seed.1}")
-    std.sys.Fs.create_dir_mode(dir, 448) catch { _ => return [] }
+    let .Some(dir) = kicad_cli.paths.scratch("part") else { return [] }
     let path = "$dir/model.step"
     let prims: Vec<GlbPrim> = if (try std.sys.Fs.write(path, std.bytes.of_str(text))).is_ok() { mesh_step(program, path, "") } else { [] }
     std.sys.Fs.remove_tree(dir) ?? ()

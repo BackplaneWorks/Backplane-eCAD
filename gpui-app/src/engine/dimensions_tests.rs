@@ -226,3 +226,72 @@ fn dimensions_in_a_footprint_are_drawn_and_picked() {
     doc.apply(&Edit::Delete { ids: vec![a] }).unwrap();
     assert_eq!((doc.hit([14., 5.], 0.05).unwrap(), look(&mut doc, 60., 0.)), (None, b));
 }
+
+/// Files of 17.4 have the plain pen of bold letters, older ones the wide one. Moving keeps either as it is.
+#[test]
+fn bold_letters_stand_off_by_the_pen_they_are_drawn_with() {
+    let mut d = from(Kind::Aligned).drawn([40., 10.], Some([15., 5.]));
+    (d.words.size, d.words.pen) = ([2., 2.], 0.1);
+    d.settle();
+    let away = |n: &Sexpr| {
+        let d = Dimension::stored(n).unwrap();
+        let (a, b) = d.bar();
+        (((d.words.at[0] - (a[0] + b[0]) / 2.).hypot(d.words.at[1] - (a[1] + b[1]) / 2.)) * 1e5).round() / 1e5
+    };
+    let mut n = d.node("Dwgs.User", list("uuid", [quote("u")]));
+    assert_eq!(away(&n), 2.1);
+    let font = |n: &mut Sexpr, more: Sexpr| n.get_mut("gr_text").unwrap().get_mut("effects").unwrap().get_mut("font").unwrap().set(more);
+    font(&mut n, list("bold", [atom("yes")]));
+    let turn = |p| crate::editors::library::spin(p, [3., -4.], 90.);
+    for (plain, outlines, wanted) in [(false, false, 2.1), (true, true, 2.1), (true, false, 2.16)] {
+        let mut n = n.clone();
+        if outlines {
+            font(&mut n, list("face", [quote("Arial")]));
+        }
+        let mut d = Dimension::read_as(&n, plain).unwrap();
+        d.settle();
+        d.write(&mut n);
+        assert_eq!(away(&n), wanted, "{plain} {outlines}");
+        carry(&mut n, &turn, 90.);
+        assert_eq!(away(&n), wanted, "turned {plain} {outlines}");
+        mirror(&mut n, [3., -4.], false);
+        assert_eq!(away(&n), wanted, "mirrored {plain} {outlines}");
+        assert_eq!(n.at(&["gr_text", "effects", "font", "thickness"]).unwrap().num(0), Some(0.1));
+    }
+}
+
+/// With thin pens the places of both are within a few nanometres. The one it was written with wins.
+#[test]
+fn a_thin_bold_pen_keeps_the_place_of_the_letters() {
+    for end in [[40., 10.], [10., 40.]] {
+        for pen in [0.000002, 0.000005, 0.00001] {
+            let mut d = from(Kind::Aligned).drawn(end, Some([15., 5.]));
+            (d.words.size, d.words.pen) = ([2., 2.], pen);
+            d.settle();
+            let mut n = d.node("Dwgs.User", list("uuid", [quote("u")]));
+            n.get_mut("gr_text").unwrap().get_mut("effects").unwrap().get_mut("font").unwrap().set(list("bold", [atom("yes")]));
+            for plain in [false, true] {
+                let mut d = Dimension::read_as(&n, plain).unwrap();
+                d.settle();
+                d.write(&mut n);
+                let at = |n: &Sexpr| n.at(&["gr_text", "at"]).unwrap().compact();
+                let before = at(&n);
+                let mut d = Dimension::read(&n).unwrap();
+                d.settle();
+                d.write(&mut n);
+                assert_eq!(at(&n), before, "{end:?} {pen} {plain}");
+            }
+        }
+    }
+}
+
+/// `EDA_TEXT::GetEffectiveTextPenWidth`: a pen of a nanometre is none, and then it goes by the size of the letters.
+#[test]
+fn a_pen_of_a_nanometre_is_none() {
+    let pen = |thickness: &str| super::pen_of(&parse(&format!("(font (size 1 1){thickness})")).unwrap());
+    for none in ["", " (thickness 0)", " (thickness 0.000001)"] {
+        assert_eq!(pen(none), None, "{none}");
+    }
+    assert_eq!(pen(" (thickness 0.000002)"), Some(0.000002));
+    assert_eq!(pen(" (thickness 0.15)"), Some(0.15));
+}

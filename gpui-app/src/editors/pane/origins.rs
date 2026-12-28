@@ -22,6 +22,24 @@ impl Origin {
     }
 }
 
+/// What the next click on the board says.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Waits {
+    Origin(Origin),
+    /// By which point the selection is moved or copied.
+    Reference(by_reference::Held),
+    /// The points of a line to mirror the selection about.
+    Axis(mirror_axis::Axis),
+    /// The start and end points of a microwave meander inductor.
+    Inductor(microwave::InductorPick),
+    /// The item, or the second one, whose limits are told.
+    Item(resolution::Wanted),
+    /// Click a schematic wire, label, junction, or pin to add a SPICE voltage/current probe.
+    SimProbe,
+    /// Click a schematic symbol to add a SPICE component tuner.
+    SimTune,
+}
+
 /// `setup` with this origin where KiCad writes it. None when it is there already.
 fn moved(setup: &Sexpr, origin: Origin, to: XY) -> Option<Sexpr> {
     let to = to.map(|v| (v * 1e6).round() / 1e6 + 0.);
@@ -52,7 +70,8 @@ impl Sheet {
     /// Where a click goes: a point of an item close by, or else the grid. Shift leaves out the
     /// items and Ctrl the grid.
     pub(super) fn aimed(&self, raw: XY, mods: Mods) -> XY {
-        let near = if mods.shift { None } else { self.scene.anchor(raw, 10. / self.view.px_per_mm()) };
+        let only_layer = if self.view.snap_all_layers { None } else { self.scene.active_layer };
+        let near = if mods.shift { None } else { self.scene.anchor_on(raw, 10. / self.view.px_per_mm(), only_layer) };
         near.unwrap_or_else(|| if mods.ctrl { raw } else { self.view.snap(raw) })
     }
 }
@@ -70,7 +89,29 @@ impl Sheet {
     }
 }
 
+/// Whether an active `Waits` interaction must be cancelled before handling a pointer event.
+fn should_drop_wait(waits: Waits, editor_mode: EditorMode, mode: &Mode, busy: bool) -> bool {
+    let right_editor = match waits {
+        Waits::SimProbe | Waits::SimTune => editor_mode == EditorMode::Schematic,
+        _ => editor_mode == EditorMode::Pcb,
+    };
+    !right_editor || *mode != Mode::Select || busy
+}
+
 impl KicadBloodPane {
+    /// Install a new `Waits` tool, always clearing any prior transient axis/inductor/highlight
+    /// overlay on the active sheet without disturbing the current selection.
+    pub(super) fn begin_wait(&mut self, next: Waits) {
+        if let Some(sheet) = self.sheets.get_mut(&EditorMode::Pcb) {
+            (sheet.view.magnet, sheet.axis, sheet.inductor_preview) = (None, None, false);
+            sheet.bright.clear();
+        }
+        if let Some(sheet) = self.sheets.get_mut(&EditorMode::Schematic) {
+            sheet.bright.clear();
+        }
+        self.placing = Some(next);
+    }
+
     /// The next click says where the origin goes.
     pub(super) fn take_origin(&mut self, origin: Origin) -> Result<(), String> {
         if self.mode() != EditorMode::Pcb {
@@ -79,7 +120,7 @@ impl KicadBloodPane {
         let sheet = self.sheet()?;
         sheet.tools.cancel();
         sheet.tools.set_mode(Mode::Select);
-        self.placing = Some(origin);
+        self.begin_wait(Waits::Origin(origin));
         self.message = Some(format!("{}: click its new place. Shift leaves out items, Ctrl the grid, Esc cancels", origin.name()));
         Ok(())
     }
@@ -104,31 +145,78 @@ impl KicadBloodPane {
         });
         Ok(())
     }
-    /// The pointer moved or clicked while an origin waits for its place. True when that was all.
-    pub(super) fn aim_origin(&mut self, raw: XY, mods: Mods, click: bool) -> bool {
-        let Some(origin) = self.placing else { return false };
-        let board = self.mode() == EditorMode::Pcb;
+    /// The pointer moved or clicked while an origin or a reference point waits for its place. True when that was all.
+    pub(super) fn aim_origin(&mut self, raw: XY, mods: Mods, click: bool, cx: &mut Context<Self>) -> bool {
+        let Some(waits) = self.placing else { return false };
+        let editor_mode = self.mode();
         let Ok(sheet) = self.sheet() else { return false };
-        // Another page or tool ends it.
-        if !board || *sheet.tools.mode() != Mode::Select {
+        // Another page, tool, or active paste/drag phase ends it.
+        if should_drop_wait(waits, editor_mode, sheet.tools.mode(), sheet.tools.busy()) {
             self.drop_origin();
             return false;
         }
+        if matches!(waits, Waits::SimProbe | Waits::SimTune) {
+            let done = match waits {
+                Waits::SimProbe => self.aim_sim_probe(raw, click),
+                Waits::SimTune => self.aim_sim_tune(raw, click),
+                _ => Ok(()),
+            };
+            self.say(done);
+            return true;
+        }
+        if let Waits::Item(wanted) = waits {
+            let done = self.aim_item(wanted, raw, click, cx);
+            self.say(done);
+            return true;
+        }
         let at = sheet.aimed(raw, mods);
         sheet.view.magnet = Some(at);
-        if click {
-            let done = self.put_origin(origin, at);
+        if let Waits::Axis(axis) = waits {
+            let done = self.aim_axis(axis, raw, at, mods, click);
+            self.say(done);
+        } else if let Waits::Inductor(pick) = waits {
+            let done = self.aim_inductor(pick, raw, at, mods, click);
+            self.say(done);
+        } else if click {
+            let done = match waits {
+                Waits::Origin(origin) => self.put_origin(origin, at),
+                Waits::Reference(held) => self.hold_by(held, at, cx),
+                Waits::Axis(_)
+                | Waits::Inductor(_)
+                | Waits::Item(_)
+                | Waits::SimProbe
+                | Waits::SimTune => Ok(()),
+            };
             self.say(done);
         }
         true
     }
     /// Stop waiting for a click. True when something waited.
     pub(super) fn drop_origin(&mut self) -> bool {
-        if self.placing.take().is_none() {
-            return false;
-        }
+        self.drop_origin_with_reopen(false)
+    }
+    /// Stop waiting for a click due to an explicit `Esc`, reopening the simulator panel when
+    /// returning from `SimProbe` or `SimTune`.
+    pub(super) fn drop_origin_on_escape(&mut self) -> bool {
+        self.drop_origin_with_reopen(true)
+    }
+    fn drop_origin_with_reopen(&mut self, reopen_sim: bool) -> bool {
+        let Some(waited) = self.placing.take() else { return false };
         if let Some(sheet) = self.sheets.get_mut(&EditorMode::Pcb) {
-            sheet.view.magnet = None;
+            (sheet.view.magnet, sheet.axis, sheet.inductor_preview) = (None, None, false);
+            sheet.bright.clear();
+            if matches!(waited, Waits::Reference(by_reference::Held { pointed: true, .. })) || matches!(waited, Waits::Axis(axis) if axis.pointed()) {
+                sheet.tools.selection.clear();
+            }
+        }
+        if let Some(sheet) = self.sheets.get_mut(&EditorMode::Schematic) {
+            sheet.bright.clear();
+        }
+        if reopen_sim
+            && matches!(waited, Waits::SimProbe | Waits::SimTune)
+            && self.mode() == EditorMode::Schematic
+        {
+            self.spice_sim.is_open = true;
         }
         self.message = None;
         true
@@ -151,6 +239,23 @@ mod tests {
         assert_eq!(moved(&none, Origin::Grid, [0., 0.]), None);
         let last = moved(&parse("(setup)").unwrap(), Origin::Grid, [1., 2.]).unwrap();
         assert_eq!(last.compact(), "(setup (grid_origin 1 2))");
+    }
+
+    #[test]
+    fn waits_drop_when_paste_or_busy_phase_is_active() {
+        let mut tools = super::Tools::default();
+        let origin = super::Waits::Origin(Origin::Drill);
+        assert!(!super::should_drop_wait(origin, super::EditorMode::Pcb, tools.mode(), tools.busy()));
+        assert!(!super::should_drop_wait(super::Waits::SimProbe, super::EditorMode::Schematic, tools.mode(), tools.busy()));
+        assert!(super::should_drop_wait(super::Waits::SimProbe, super::EditorMode::Pcb, tools.mode(), tools.busy()));
+        assert!(!super::should_drop_wait(super::Waits::SimTune, super::EditorMode::Schematic, tools.mode(), tools.busy()));
+        // Holding a clip (Gap/Stub/Polygon/Ctrl+V) keeps Mode::Select but enters Phase::Paste.
+        tools.hold("(kicad_pcb)".into(), vec![], [0.0, 0.0]);
+        assert_eq!(*tools.mode(), super::Mode::Select);
+        assert!(tools.busy());
+        assert!(super::should_drop_wait(origin, super::EditorMode::Pcb, tools.mode(), tools.busy()));
+        assert!(super::should_drop_wait(origin, super::EditorMode::Schematic, tools.mode(), false));
+        assert!(super::should_drop_wait(super::Waits::SimProbe, super::EditorMode::Schematic, tools.mode(), tools.busy()));
     }
 
     /// Both origins move on a real board and an undo gives back the same bytes.

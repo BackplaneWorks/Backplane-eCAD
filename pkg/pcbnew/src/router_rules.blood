@@ -7,6 +7,8 @@ priv struct RuleBoard {
     index: BoardIndex,
     project: str,
     rules: str,
+    /// The last via drag, for its next place of the mouse. Gone once the board changes.
+    trail: Vec<Trail> = [],
 }
 
 priv fn configure(source: pcbnew.board.Board, q: BoardQuery) -> Option<RuleBoard> {
@@ -110,7 +112,8 @@ priv fn candidate_gap_with_bore(b: pcbnew.board.Board,r: pcbnew.rules.Rules,i: u
     let gap = if waive { -1 } else { floor }
     if machined && same && (b.items[e.item].kind is .Track | .Arc) { gap = std.num.max(gap,0) }
     for layer in 0..64u64 {
-        if !pcbnew.board.has(mask,layer) { continue }
+        if (mask >> layer) == 0 { break }
+        if ((mask >> layer) & 1) == 0 { continue }
         let k = if e.kind == .Clearance && pcbnew.rules.coupled(r,b,i,e.item) &&
             pcbnew.rules.has_rules(r,.PairGap) { pcbnew.rules.Ct.PairGap } else { e.kind }
         if !waive {

@@ -1,0 +1,245 @@
+/// Texts that an older KiCad would read differently, with what they say written out: planTextDowngrade in sch_downgrade.cpp.
+namespace eeschema.erc
+
+/// What a text belongs to: a field of a sheet symbol or its pin, a field of a symbol or label, the page itself, or the title block.
+@derive(Copy, Eq)
+pub enum TextOwner { Sheet, Symbol, Label, Page, Titles }
+
+/// Answers for the texts of one design. For KiCad 9 (`v9`) expressions and escapes are new too.
+pub struct OlderTexts { world: World, v9: bool }
+
+/// The design at `root`, with `texts` in place of the files of those names. `clock` tells the time, and `words` go before
+/// the variables of the project.
+pub fn OlderTexts.open(root: str, texts: Map<str, str>, v9: bool, clock: kicad_doc.text_math.World = kicad_doc.text_math.World {}, words: Vec<(str, str)> = []) -> Option<OlderTexts> needs { std.sys.Fs } {
+    let path = std.path.normalize(root)
+    let pro = "${sheet_stem(path)}.kicad_pro"
+    let given = texts.lookup(pro)
+    if given.is_none() { given = (try std.sys.Fs.read_text(pro)).ok() }
+    let settings = Settings.new()
+    if given is .Some(t) { settings = Settings.parse(t) catch { _ => Settings.new() } }
+    settings.world = clock.clone()
+    for x in words { settings.text_vars.insert(x.0.clone(), x.1.clone()) }
+    let screens = load_screens_with_settings(path, texts, settings) catch { BadSheet { .. } => { return .None } }
+    let (_, asker) = Model.build_asked(move screens, settings, sheet_stem(leaf(path)))
+    let world = asker.world.clone()
+    // KiCad does not work out the nets here.
+    world.named = false
+    for i in 0..world.sheets.len() {
+        // Nor does it give a number to a sheet without one, or a name to the root sheet.
+        let page = ""
+        let sc = world.sheets[i].screen
+        let up = world.sheets[i].parent
+        if up == NONE {
+            for q in world.screens[sc].old_pages { if q.0 == "/" { page = q.1.clone() } }
+            if world.screens[sc].file == path {
+                world.screens[sc].root.name = ""
+                if world.screens[sc].root.file.is_empty() { world.screens[sc].root.file = leaf(path) }
+                world.sheet_names[i] = ""
+            }
+        } else {
+            for c in world.screens[world.sheets[up].screen].sheets { if c.id == world.sheets[i].id { for q in c.pages { if q.0 == world.sheets[up].uuid_path { page = q.1.clone() } } } }
+        }
+        world.sheets[i].page = move page
+    }
+    .Some(OlderTexts { world, v9 })
+}
+
+/// The files of the design, each once.
+pub fn OlderTexts.files(o: OlderTexts) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in o.world.screens { out.push(s.file.clone()) }
+    out
+}
+
+/// What the variables of the project say.
+pub fn OlderTexts.variables(o: OlderTexts) -> Vec<str> { o.world.settings.text_vars.values() }
+
+/// Whether a variable of the project has `what` in it.
+pub fn OlderTexts.mentions(o: OlderTexts, what: str) -> bool {
+    for v in o.world.settings.text_vars.values_view() { if v.contains(what) { return true } }
+    false
+}
+
+/// What a text of the sheet file `file` still asks of version control, on each sheet that shows it. An answer can lead
+/// to another question.
+pub fn OlderTexts.questions(o: OlderTexts, file: str, owner: TextOwner, id: str, text: str) -> Vec<kicad_doc.text_math.Asked> {
+    let asked: Vec<kicad_doc.text_math.Asked> = []
+    let path = std.path.normalize(file)
+    for i in 0..o.world.sheets.len() {
+        if !file.is_empty() && o.world.screens[o.world.sheets[i].screen].file != path { continue }
+        let .Some(scope) = o.scope(owner, id, i) else { continue }
+        let _ = kicad_doc.text_vars.marked_in(text, 0, o.world.settings.world, mut asked) { key, level => o.world.lookup(scope, key, level) }
+    }
+    asked
+}
+
+/// Adds what version control says, and tells whether that is new.
+pub fn OlderTexts.learn(mut o: OlderTexts, key: str, text: str) -> bool {
+    if o.world.settings.world.answers.contains(key) { return false }
+    o.world.settings.world.answers.insert(key.clone(), text.clone())
+    true
+}
+
+priv fn newer_name(token: str) -> bool {
+    let from: u64 = 0
+    for i in 0..token.len() { if token.byte(i) == ':' { from = i + 1 } }
+    let name = token[from..token.len()].clone()
+    name.starts_with("PROPERTY.") || name == "SYMBOL_IS_POWER" || name == "SYMBOL_IS_LOCAL_POWER"
+}
+
+/// The names a text asks for, and the text with its escapes marked.
+priv fn asked_names(text: str) -> (Vec<str>, str) {
+    let names: Vec<str> = []
+    let out = kicad_doc.text_vars.once(text, 0, 0) { key, _ =>
+        names.push(key.clone())
+        .None
+    }
+    (names, out)
+}
+
+priv fn newer_names(text: str) -> bool {
+    let (names, _) = asked_names(text)
+    names.any({ n => newer_name(n) })
+}
+
+priv fn escaped(text: str) -> bool { text.contains(r"\${") || text.contains("\\@{") }
+
+/// Whether a text still asks for something.
+priv fn open_still(text: str) -> bool {
+    let (_, marked) = asked_names(text)
+    marked.contains(r"${") || marked.contains("@{")
+}
+
+/// Whether `text` holds something new, by itself or by the project's variables and the title block (`sheet`) it asks for.
+fn OlderTexts.newer(o: OlderTexts, text: str, sheet: u64, inside: Vec<str>) -> bool {
+    if !text.contains(r"${") && !text.contains("@{") { return false }
+    let (names, marked) = asked_names(text)
+    if o.v9 && (marked.contains("@{") || escaped(text)) { return true }
+    for name in names {
+        if newer_name(name) { return true }
+        if inside.contains(name) || sheet == NONE { continue }
+        let deeper = inside.clone()
+        deeper.push(name.clone())
+        if o.world.settings.text_vars.lookup(name) is .Some(v) { if o.newer(v, sheet, deeper) { return true } }
+        let t = o.world.sheets[sheet].title_block
+        let said = match name { "TITLE" => t.title.clone(), "ISSUE_DATE" => t.date.clone(), "REVISION" => t.rev.clone(), "COMPANY" => t.company.clone(), _ => "" }
+        for c in t.comments { if name == "COMMENT${c.0}" { said = c.1.clone() } }
+        if o.newer(said, sheet, deeper) { return true }
+    }
+    false
+}
+
+/// What a text says in place. One that stands on the page itself is told less than elsewhere: SCHEMATIC::ResolveTextVar
+/// knows no other items and no fields of sheets.
+fn OlderTexts.kept(o: OlderTexts, text: str, scope: Scope) -> str {
+    if scope.kind != ScopeKind.Sheet || !scope.id.is_empty() { return o.world.kept(text, scope) }
+    kicad_doc.text_vars.inside_in(text, 0, o.world.settings.world) { key, level =>
+        // The project comes first, and what it says is asked for again.
+        let own = o.world.of_project(key)
+        let name = own ?? key.clone()
+        let known = name is "#" | "##" | "SHEETPATH" | "SHEETNAME" | "FILENAME" | "FILEPATH" | "PROJECTNAME" | "VARIANT" | "VARIANTNAME" | "VARIANT_DESC" | "TITLE" | "ISSUE_DATE" | "REVISION" | "COMPANY" | "CURRENT_DATE" | "CURRENT_TIME_HH_MM_SS" | "CURRENT_TIME_LOCALE" || (name.len() == 8 && name.starts_with("COMMENT"))
+        let more: Option<str> = if known { o.world.of_sheet(scope.sheet, name, level) } else { o.world.of_project(name) }
+        if more is .Some(v) { .Some(v) } else { own }
+    }
+}
+
+/// What a label, or the pin `id` of the sheet symbol `on`, names on every sheet of `file`.
+pub fn OlderTexts.names(o: OlderTexts, file: str, on: str, id: str, text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let path = std.path.normalize(file)
+    for i in 0..o.world.sheets.len() {
+        let sc = o.world.sheets[i].screen
+        if o.world.screens[sc].file != path { continue }
+        if on.is_empty() {
+            for l in o.world.screens[sc].labels { if l.id == id { out.push(o.world.shown(text, label_scope(l, i, i))); break } }
+            continue
+        }
+        for k in 0..o.world.sheets.len() {
+            if o.world.sheets[k].parent != i || o.world.sheets[k].id != on { continue }
+            for c in o.world.screens[sc].sheets { if c.id == on { for l in c.pins { if l.id == id { out.push(o.world.shown(text, label_scope(l, k, i))) } } } }
+        }
+    }
+    out
+}
+
+/// `text` as it can stand in the older file, or nothing where that is not known for sure.
+fn OlderTexts.written_out(o: OlderTexts, text: str, scope: Scope, sheet: u64) -> Option<str> {
+    let bad = false
+    let now = kicad_doc.text_vars.once(text, 0, 0) { key, _ =>
+        let asked = "$${$key}"
+        if !o.newer(asked, sheet, []) { .None } else {
+            let v = o.kept(asked, scope)
+            if v == asked || newer_names(v) || open_still(v) || v.contains("<Unresolved:") || (o.v9 && escaped(v)) { bad = true; .None } else { .Some(v) }
+        }
+    }
+    let out = kicad_doc.text_vars.opened(now, r"\${", "\\@{")
+    if o.v9 {
+        let i: u64 = 0
+        while i + 1 < out.len() {
+            if out.byte(i) == '\\' && (out.byte(i + 1) is '$' | '@') { i += 2; continue }
+            if out.byte(i) != '@' || out.byte(i + 1) != '{' { i += 1; continue }
+            let e = i + 2
+            let deep: u64 = 1
+            while e < out.len() && deep > 0 {
+                if out.byte(e) == '{' { deep += 1 } else if out.byte(e) == '}' { deep -= 1 }
+                e += 1
+            }
+            if deep > 0 { return .None }
+            let sum = out[i..e].clone()
+            let v = o.kept(sum, scope)
+            if v == sum || newer_names(v) || open_still(v) || v.contains("<Unresolved:") { return .None }
+            out = "${out[0..i]}$v${out[e..out.len()]}"
+            i += v.len()
+        }
+    }
+    if bad || newer_names(out) { .None } else { .Some(out) }
+}
+
+/// What becomes of a text in the sheet file `file`: nothing where the older KiCad reads it alike, else its new words, or
+/// no words where the uses of the sheet say different things or it cannot be told.
+pub fn OlderTexts.said(o: OlderTexts, file: str, owner: TextOwner, id: str, text: str) -> Option<Option<str>> {
+    if !text.contains(r"${") && !text.contains("@{") { return .None }
+    let path = std.path.normalize(file)
+    let out: Option<str> = .None
+    let any = false
+    for i in 0..o.world.sheets.len() {
+        if o.world.screens[o.world.sheets[i].screen].file != path { continue }
+        if !any && !o.newer(text, i, []) { return .None }
+        if owner == TextOwner.Titles || (o.v9 && escaped(text)) { return .Some(.None) }
+        any = true
+        let .Some(scope) = o.scope(owner, id, i) else { return .Some(.None) }
+        let .Some(now) = o.written_out(text, scope, i) else { return .Some(.None) }
+        if out is .Some(before) { if before != now { return .Some(.None) } }
+        out = .Some(now)
+    }
+    if any { .Some(out) } else { .None }
+}
+
+fn OlderTexts.scope(o: OlderTexts, owner: TextOwner, id: str, sheet: u64) -> Option<Scope> {
+    let sc = o.world.sheets[sheet].screen
+    if owner == TextOwner.Symbol {
+        for s in o.world.spots {
+            if s.sheet == sheet && o.world.screens[sc].symbols[s.symbol].id == id { return .Some(o.world.symbol_scope(o.world.screens[sc].symbols[s.symbol], s.symbol, s.who, sheet)) }
+        }
+        return .None
+    }
+    if owner == TextOwner.Label {
+        for l in o.world.screens[sc].labels { if l.id == id { return .Some(label_scope(l, sheet, sheet)) } }
+        return .None
+    }
+    if owner == TextOwner.Sheet {
+        for i in 0..o.world.sheets.len() { if o.world.sheets[i].parent == sheet && o.world.sheets[i].id == id { return .Some(Scope { kind: .Sheet, fields: [], sheet: i, id: id.clone() }) } }
+        return .None
+    }
+    .Some(sheet_scope(sheet))
+}
+
+/// The same for a text of the library symbol that the first symbol of the design shows.
+pub fn OlderTexts.said_in_part(o: OlderTexts, text: str) -> Option<Option<str>> {
+    if !o.newer(text, NONE, []) { return .None }
+    if (o.v9 && escaped(text)) || o.world.screens[0].symbols.is_empty() { return .Some(.None) }
+    let scope = o.world.symbol_scope(o.world.screens[0].symbols[0], 0, Placed { reference: "", with_unit: "", unit: 1, found: true }, 0).library()
+    // A library knows no clock but that of expressions.
+    let now = o.written_out(text.replace(r"${CURRENT_", r"${NOT_CURRENT_"), scope, NONE)
+    .Some(if now is .Some(v) { .Some(v.replace(r"${NOT_CURRENT_", r"${CURRENT_")) } else { .None })
+}

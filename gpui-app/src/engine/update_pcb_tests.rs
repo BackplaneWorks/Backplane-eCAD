@@ -193,7 +193,7 @@ fn a_new_part_takes_its_dimensions_along() {
     doc.update_board(plan).unwrap();
     let board = parse(&doc.text().unwrap()).unwrap();
     let fp = board.get("footprint").unwrap();
-    let to = fp.at(&["transform", "translate"]).unwrap();
+    let to = fp.get("at").unwrap();
     let to = [to.num(0).unwrap(), to.num(1).unwrap()];
     let d = fp.get("dimension").unwrap();
     let points: Vec<_> = d.get("pts").unwrap().all("xy").map(|p| [p.num(0).unwrap() - to[0], p.num(1).unwrap() - to[1]]).collect();
@@ -247,7 +247,7 @@ fn the_schematic_is_read_as_it_stands() {
     inside.rewrite("Value", &[parse(&part("2k")).unwrap()]).unwrap();
     let one = board.plan_update(&root, UpdateOptions::default()).unwrap();
     assert_ne!(one.sheets, saved.sheets);
-    let _top = Document::open_shared(&root).unwrap();
+    let mut top = Document::open_shared(&root).unwrap();
     let both = board.plan_update(&root, UpdateOptions::default()).unwrap();
     assert_eq!((said(&both), both.sheets), (said(&one), one.sheets));
     // The list stays as it was, the net does not.
@@ -270,5 +270,81 @@ fn the_schematic_is_read_as_it_stands() {
     let text = inside.text().unwrap();
     assert!(text.contains("\"3k\"") && text.contains("\"NEW\""), "{text}");
     assert_eq!([&root, &child].map(|f| fs::read(f).unwrap()), disk, "nothing was saved");
+
+    // The top sheet knows the nets inside as they stand, though it did not change itself.
+    let nets = |top: &mut Document| top.all_nets().unwrap().into_iter().filter(|n| n.starts_with("/C/")).collect::<Vec<_>>();
+    assert_eq!(nets(&mut top), ["/C/B", "/C/NEW"]);
+    inside.rewrite("Net", &[parse(&label(20, "NEWER", 94.92)).unwrap()]).unwrap();
+    assert_eq!(nets(&mut top), ["/C/B", "/C/NEWER"]);
+    drop(inside);
+    assert_eq!(nets(&mut top), ["/C/A", "/C/B"], "nothing was saved");
+    // Two documents after each other, each with one edit.
+    for name in ["ONE", "OTHER"] {
+        let mut inside = Document::open_shared(&child).unwrap();
+        inside.rewrite("Net", &[parse(&label(20, name, 94.92)).unwrap()]).unwrap();
+        assert_eq!(nets(&mut top), ["/C/B".to_owned(), format!("/C/{name}")]);
+    }
     fs::remove_dir_all(&folder).unwrap();
+}
+
+/// The open top sheet has a sheet its file does not have yet, and an agent changes that one while nobody has it open.
+#[test]
+#[ignore = "requires the real Blood library"]
+fn a_sheet_only_an_agent_has_changed_is_named() {
+    use agents::{Answer, answer, field, part};
+    let tmp = tempfile::tempdir().unwrap();
+    let write = |name: &str, text: &str| fs::write(tmp.path().join(name), text).unwrap();
+    let u = |n: u32| format!("50000000-0000-4000-8000-{n:012}");
+    let small = "(effects (font (size 1.27 1.27)))";
+    let head = |n: u32| format!(r#"(kicad_sch (version 20260306) (generator "eeschema") (generator_version "10.0") (uuid "{}") (paper "A4") (lib_symbols)"#, u(n));
+    write("x.kicad_pcb", r#"(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.99") (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user)) (setup (pad_to_mask_clearance 0)))"#);
+    write("x.kicad_pro", "{}");
+    write("x.kicad_sch", &format!(r#"{} (sheet_instances (path "/" (page "1"))) (embedded_fonts no))"#, head(1)));
+    let sheet = |id: u32, name: &str, file: &str, path: String, page: &str| format!(r#"(sheet (at 50 50) (size 20 20) (exclude_from_sim no) (in_bom yes) (on_board yes) (dnp no) (stroke (width 0) (type solid)) (fill (color 0 0 0 0)) (uuid "{}")
+        (property "Sheetname" "{name}" (at 50 49 0) {small}) (property "Sheetfile" "{file}" (at 50 71 0) {small}) (instances (project "x" (path "{path}" (page "{page}")))))"#, u(id));
+    let gone = |id: u32| format!(r#"(label "GONE" (at 50 50 0) (effects (font (size 1.27 1.27)) (justify left bottom)) (uuid "{}"))"#, u(id));
+    write("c.kicad_sch", &format!("{} {} {} (embedded_fonts no))", head(3), gone(20), sheet(4, "D", "d.kicad_sch", format!("/{}/{}", u(1), u(2)), "3")));
+    write("d.kicad_sch", &format!("{} {} (embedded_fonts no))", head(5), gone(21)));
+    let (root, child, inner) = (tmp.path().join("x.kicad_sch"), tmp.path().join("c.kicad_sch"), tmp.path().join("d.kicad_sch"));
+
+    let mut board = Document::open_shared(&tmp.path().join("x.kicad_pcb")).unwrap();
+    let mut top = Document::open_shared(&root).unwrap();
+    top.rewrite("Sheet", &[parse(&sheet(2, "C", "c.kicad_sch", format!("/{}", u(1)), "2")).unwrap()]).unwrap();
+    let before = board.plan_update(&root, UpdateOptions::default()).unwrap();
+
+    let delete = |file: &str, id: u32| {
+        let document = [vec![8, 1], field(3, &field(2, file.as_bytes()))].concat();
+        let body = [field(1, &field(1, &document)), field(2, &field(1, u(id).as_bytes()))].concat();
+        let command = [field(1, b"type.googleapis.com/kiapi.common.commands.DeleteItems"), field(2, &body)].concat();
+        let request = [field(1, &field(2, b"agent:test")), field(2, &command)].concat();
+        let Answer::Reply(reply) = answer(&request, std::time::Duration::from_secs(5)).unwrap() else { panic!("busy") };
+        assert!(part(&reply, 2).unwrap().starts_with(&[8, 1]), "{}", String::from_utf8_lossy(&reply));
+    };
+    delete("c.kicad_sch", 20);
+    let gone = || [&child, &inner].map(|f| !fs::read_to_string(f).unwrap().contains("GONE"));
+    assert_eq!(gone(), [false, false], "written without a save");
+
+    let named = "Save the schematic first. An agent changed c.kicad_sch";
+    assert_eq!(board.plan_update(&root, UpdateOptions::default()).err().as_deref(), Some(named));
+    let text = board.text().unwrap();
+    assert_eq!(plan_back_annotation(&root, &text, BackOptions::default()).err().as_deref(), Some(named));
+    let mut check = |parity| board.start_check().and_then(|c| c.with_parity(parity)).err();
+    assert_eq!((check(false), check(true).as_deref()), (None, Some(named)));
+    // A report that read the sheet from disk before the agent changed it.
+    let read = [(child.canonicalize().unwrap(), None, Stamp::of(&child))];
+    assert_eq!((Document::deps_outdated(&read), Document::changed_apart(&read, true), Document::changed_apart(&read, false)), (false, Some(true), Some(true)));
+    assert_eq!(Document::changed_apart(&[(root.canonicalize().unwrap(), None, Stamp::of(&root))], true), Some(false));
+
+    // Saving a sheet leaves the one below it unsaved.
+    let first = unsaved_apart().unwrap();
+    delete("d.kicad_sch", 21);
+    save_apart(&first).unwrap();
+    assert_eq!(gone(), [true, false]);
+    let left = unsaved_apart().unwrap();
+    assert_eq!(left.iter().map(|f| f.file_name().unwrap()).collect::<Vec<_>>(), ["d.kicad_sch"]);
+    save_apart(&left).unwrap();
+    assert_eq!((gone(), unsaved_apart().unwrap().len()), ([true, true], 0));
+    assert_eq!((Document::deps_outdated(&read), Document::changed_apart(&read, true)), (true, Some(false)));
+    assert!(board.start_check().and_then(|c| c.with_parity(true)).is_ok());
+    assert_ne!(board.plan_update(&root, UpdateOptions::default()).unwrap().sheets, before.sheets);
 }

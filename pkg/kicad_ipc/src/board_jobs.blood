@@ -74,7 +74,7 @@ priv fn board_job_of(job: str, m: [u8]) -> Result<Option<BoardJob>, str> {
         "Svg" => ("pcb_export_svg", "plot"), "Dxf" => ("pcb_export_dxf", "plot"), "Pdf" => ("pcb_export_pdf", "plot"), "Ps" => ("pcb_export_ps", "plot"), "Png" => ("pcb_export_png", "plot")
         "Gerbers" => ("pcb_export_gerbers", "gerbers"), "Drill" => ("pcb_export_drill", "drill"), "Position" => ("pcb_export_pos", "pos"), "Gencad" => ("pcb_export_gencad", "gencad")
         "SpecctraDsn" => ("pcb_export_specctra_dsn", "specctra_dsn"), "Ipc2581" => ("pcb_export_ipc2581", "ipc2581"), "IpcD356" => ("pcb_export_ipcd356", "ipcd356")
-        "Stats" => ("pcb_export_stats", "stats"), "Idf" => ("pcb_export_idf", "idf"), _ => return .Ok(.None)
+        "ODB" => ("pcb_export_odb", "odb"), "Stats" => ("pcb_export_stats", "stats"), "Idf" => ("pcb_export_idf", "idf"), _ => return .Ok(.None)
     }
     let saved = job == "Gerbers" && uint(m, 3) != 0
     if (name == "plot" || job == "Gerbers") && !saved {
@@ -151,6 +151,31 @@ priv fn board_job_of(job: str, m: [u8]) -> Result<Option<BoardJob>, str> {
         word_row(mut r, "sections", text(content, 2))
         word_row(mut r, "net_names", value_name(content, 3, ["include", "include", "anonymize"]))
         word_row(mut r, "ref_des", value_name(m, 16, ["include", "include", "omit"]))
+    } else if job == "ODB" {
+        if units_refused(m, 4, job) is .Some(why) { return .Err(why) }
+        words_of(mut r, m, [(2, "drawing_sheet"), (10, "field_bom_map.mfg_pn"), (12, "product_name")])
+        word_row(mut r, "units", value_name(m, 4, ["mm", "in", "mm"]))
+        if has(m, 5) { row(mut r, "precision", "${int(m, 5)}") }
+        word_row(mut r, "compression", value_name(m, 6, ["zip", "none", "zip", "tgz"]))
+        flags(mut r, m, [(7, "check_zones")])
+        let vnames: Vec<str> = []
+        for f in every(m, 8) {
+            if f.wire == 2 {
+                vnames.push(std.json.encode((try std.bytes.to_str(m[f.from..f.to])).ok() ?? ""))
+            }
+        }
+        if !vnames.is_empty() {
+            row(mut r, "variant_names", "[${std.text.join(vnames, ",")}]")
+        } else {
+            let v = text(m, 3)
+            if !v.is_empty() { word_row(mut r, "variant", v) }
+        }
+        word_row(mut r, "variant_packaging", value_name(m, 9, ["separate", "separate", "combined"]))
+        word_row(mut r, "origin", value_name(m, 11, ["absolute", "absolute", "aux", "grid"]))
+        let content = part(m, 13)
+        word_row(mut r, "data_set", value_name(content, 1, ["userdef", "userdef", "bom", "stackup", "fabrication", "assembly", "test", "stencil", "dfx"]))
+        word_row(mut r, "sections", text(content, 2))
+        word_row(mut r, "net_names", value_name(content, 3, ["include", "include", "anonymize"]))
     } else if job == "Stats" {
         if units_refused(m, 3, job) is .Some(why) { return .Err(why) }
         word_row(mut r, "output_format", value_name(m, 2, ["report", "report", "json"]))
@@ -186,23 +211,33 @@ priv fn said_files(said: str) -> Vec<str> {
 
 /// Runs an export of a board as it stands in the editor, saved or not. None for a job that is not one of these.
 priv fn run_board_job(d: Open, job: str, m: [u8]) -> Option<Reply> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    provide { std.sys.Process.Test } { run_board_job_live(d, job, m) }
+}
+
+priv fn run_board_job_live(d: Open, job: str, m: [u8]) -> Option<Reply> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
     let task = match board_job_of(job, m) { .Ok(.Some(t)) => move t, .Ok(.None) => return .None, .Err(why) => return .Some(refuse(BAD, why)) }
     let now = kicad_doc.render(d.src) catch { kicad_sexpr.Bad { at } => return .Some(job_err("an edit left the document malformed at byte $at")) }
     let out = kicad_cli.board_vars.output_path(text(part(m, 1), 2), now, d.path)
     let settings = std.json.Value.parse("{${std.text.join(task.rows.all, ",")}}") catch { _ => return .Some(job_err("Internal error")) }
     let runs = match kicad_cli.jobset.board_commands(task.kind, settings, out, d.path) { .Ok(list) => move list, .Err(why) => return .Some(job_failed(task.name, 1, why, [])) }
     let at = d.path.clone()
-    provide { Lent(move at, move now) } { .Some(run_commands(task.name, runs, settings)) }
+    provide { Lent(move at, move now) } { .Some(run_commands_live(task.name, runs, settings)) }
+}
+
+priv fn odb_request(s: Server, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
+    let settings = part(body, 1)
+    let .Some(idx) = job_doc_index(s, part(settings, 1), DOC_PCB) else { return job_err("no open board document") }
+    run_board_job_live(s.docs[idx], "ODB", body) ?? job_err("unsupported board export job: ODB")
 }
 
 priv fn job_failed(name: str, code: u8, why: str, made: [str]) -> Reply {
     encode_job_response(JS_ERROR, made, "Board export job '$name' failed with exit code $code: $why")
 }
 
-priv fn run_commands(name: str, runs: Vec<Vec<str>>, settings: std.json.Value) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+priv fn run_commands_live(name: str, runs: Vec<Vec<str>>, settings: std.json.Value) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
     let made: Vec<str> = []
     for argv in runs {
-        let (rc, said, trouble) = provide { std.sys.Stdio.Capture(), std.sys.Process.Test } {
+        let (rc, said, trouble) = provide { std.sys.Stdio.Capture() } {
             let code = kicad_cli.main.run_cli(argv)
             (code, std.sys.Stdio.Capture.stdout_text() ?? "", std.sys.Stdio.Capture.stderr_text() ?? "")
         }
@@ -249,4 +284,46 @@ test "a job request takes KiCad's defaults and its refusals" {
     put_uint(mut svg, 5, 2)
     assert board_job_of("Svg", svg.view_of()) is .Err(pages) && pages.contains("EACH_LAYER_OWN_PAGE")
     assert said_files("Plotted to '/a/b'c.gbr'.\nDone.\nCreated file '/d.drl'\n") == ["/a/b'c.gbr", "/d.drl"]
+}
+
+test "RunBoardJobExportODB maps proto settings and exports natively" {
+    let empty = std.bytes.Bytes.new()
+    let def = board_job_of("ODB", empty.view_of()).value()?.get()?
+    let def_rows = std.text.join(def.rows.all, ",")
+    assert def.kind == "pcb_export_odb" && def.name == "odb"
+    assert def_rows.contains("\"compression\":\"zip\"") && def_rows.contains("\"units\":\"mm\"") && def_rows.contains("\"origin\":\"absolute\"")
+    let bad_u = std.bytes.Bytes.new()
+    put_uint(mut bad_u, 4, 3)
+    assert board_job_of("ODB", bad_u.view_of()) is .Err(why) && why == "RunBoardJobExportODB supports only inch and mm units"
+
+    let req = std.bytes.Bytes.new()
+    let doc = std.bytes.Bytes.new()
+    put_uint(mut doc, 1, DOC_PCB)
+    put_text(mut doc, 2, "/sample.kicad_pcb")
+    let settings = std.bytes.Bytes.new()
+    put_message(mut settings, 1, doc)
+    put_text(mut settings, 2, "/out/odb")
+    put_message(mut req, 1, settings)
+    put_uint(mut req, 4, 2) // mm
+    put_uint(mut req, 6, 1) // ODBC_NONE
+    put_uint(mut req, 11, 2) // ODBO_AUX
+    put_text(mut req, 12, "ipc_prod")
+    let content = std.bytes.Bytes.new()
+    put_uint(mut content, 1, 4) // fabrication
+    put_text(mut content, 2, "A")
+    put_uint(mut content, 3, 2) // anonymize
+    put_message(mut req, 13, content)
+
+    let pcb = r#"(kicad_pcb (version 20260901) (generator "pcbnew") (paper "A4")
+        (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+        (gr_rect (start 0 0) (end 10 10) (stroke (width 0.1) (type solid)) (fill none) (layer "Edge.Cuts")))"#
+    provide { std.sys.MemFs(), std.sys.Env.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.write("/sample.kicad_pcb", std.bytes.of_str(pcb)) catch { _ => assert false }
+        let s = server("test")
+        let _ = preload(mut s, "/sample.kicad_pcb")
+        let call = Call { kind: "kiapi.board.jobs.RunBoardJobExportODB", client: "c", actor: "", arrived: 0, now: 0 }
+        let .Some(rep) = dispatch_jobs_rpc(s, call, req.view_of()) else { assert false; return }
+        assert rep.code == OK && uint(rep.body.view_of(), 1) == JS_SUCCESS
+        assert (std.sys.Fs.exists("/out/odb/matrix/matrix") ?? false)
+    }
 }

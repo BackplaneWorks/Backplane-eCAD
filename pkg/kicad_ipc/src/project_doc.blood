@@ -667,19 +667,10 @@ priv fn pdoc_splice_setup_child(src_text: str, child_name: str, new_block: str) 
 // Batch 2A: Variants (8 RPCs)
 // =========================================================================
 
-priv fn pdoc_ascii_lower(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32) } else { out.push_byte(b) }
-    }
-    out.into_str_lossy()
-}
-
-priv fn pdoc_eq_ci(a: str, b: str) -> bool { pdoc_ascii_lower(a) == pdoc_ascii_lower(b) }
+priv fn pdoc_eq_ci(a: str, b: str) -> bool { a.lower() == b.lower() }
 
 priv fn pdoc_valid_variant_name(name: str) -> bool {
-    !name.is_empty() && !pdoc_eq_ci(name, "default")
+    !name.is_empty() && !pdoc_eq_ci(name, "< Default >")
 }
 
 priv fn pdoc_read_variants(src_text: str) -> Vec<(str, str)> {

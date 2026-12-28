@@ -181,20 +181,33 @@ impl KicadBloodPane {
         self.ui.plan.run = Some(Running { what: Run::Route, stop: false, text: "Routing".into() });
         self.message = None;
         self.show_plan();
+        let frame = self.frame_at(&path, cx);
+        let job = self.events.job(frame, "Route Plan", true);
         cx.spawn(async move |this, cx| {
             let mut tally = Tally::default();
             loop {
                 let ask = body.clone();
                 let step = cx.background_executor().spawn(async move { agents::person_call(ROUTE, &ask) }).await;
                 let next = this.update(cx, |this, cx| {
+                    if job.stop().asked() && let Some(run) = &mut this.ui.plan.run {
+                        run.stop = true;
+                    }
                     let next = this.plan_routed(&path, step.map(|b| Step::read(&b)), &mut tally);
+                    if let (Next::Step, Some(run)) = (&next, &this.ui.plan.run) {
+                        job.update(-1., &run.text);
+                    }
                     this.sync();
                     cx.notify();
                     next
                 });
                 match next {
                     Ok(Next::Step) => {}
-                    Ok(Next::Fill(say)) => return Self::fill_after_plan(this, path, say, cx).await,
+                    Ok(Next::Fill(say)) => {
+                        // The zones have to give way to what was drawn, so this part is not cancelled.
+                        job.keep();
+                        job.update(-1., "Filling the zones");
+                        return Self::fill_after_plan(this, path, say, cx).await;
+                    }
                     Ok(Next::End) | Err(_) => return,
                 }
             }
@@ -291,9 +304,13 @@ impl KicadBloodPane {
         let body = agents::field(1, &agents::board_spec(&path));
         self.ui.plan.run = Some(Running { what: Run::Check, stop: false, text: "Checking the plan against the board".into() });
         self.message = None;
+        // It changes the states of the plan at its end, so it can't be taken back.
+        let frame = self.frame_at(&path, cx);
+        let job = self.events.job(frame, "Check Plan", false);
         let report = cx.background_executor().spawn(async move { found(&agents::person_call(VERIFY, &body)?) });
         cx.spawn(async move |this, cx| {
             let report = report.await;
+            drop(job);
             let _ = this.update(cx, |this, cx| {
                 this.ui.plan.run = None;
                 // The plan has its new states now.

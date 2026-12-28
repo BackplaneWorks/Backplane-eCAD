@@ -1,0 +1,416 @@
+namespace kicad_import
+
+// OrCAD schematics as KiCad names them: the ids it makes from the file's checksum, where wires join,
+// how wide a boxed text is, and which nets of the board change their name.
+
+// KiCad's numbers for kinds of items, which are part of their ids.
+const ORA_SHAPE: u64 = 51
+const ORA_TEXT: u64 = 53
+const ORA_JOINT: u64 = 57
+const ORA_OPEN: u64 = 58
+const ORA_ENTRY: u64 = 59
+const ORA_LINE: u64 = 61
+const ORA_LABEL: u64 = 65
+const ORA_SYMBOL: u64 = 70
+
+/// KIID::FromName: a version 5 id in KiCad's own name space.
+fn ora_named_id(name: str) -> str {
+    let space: [u8; 16] = [0x8b, 0x8b, 0x58, 0xe2, 0x3d, 0x21, 0x4a, 0x24, 0x9d, 0xcf, 0x42, 0xe0, 0xf1, 0x40, 0x01, 0xa2]
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(space)
+    let raw: [u8] = name
+    buf.push_bytes(raw)
+    let sum = std.crypto.sha1(buf.view_of())
+    let out = std.bytes.Bytes.new()
+    for i in 0..16u64 {
+        let c = sum[i]
+        if i == 6 { c = (c & 0x0f) | 0x50 }
+        if i == 8 { c = (c & 0x3f) | 0x80 }
+        if i == 4 || i == 6 || i == 8 || i == 10 { out.push_byte('-') }
+        out.push_byte("0123456789abcdef".byte((c >> 4).to_u64()))
+        out.push_byte("0123456789abcdef".byte((c & 15).to_u64()))
+    }
+    out.into_str_lossy()
+}
+
+fn ora_id(source: str, what: str) -> str { ora_named_id("orcad-import:$source:$what") }
+fn ora_screen_id(source: str, page: u64) -> str { ora_id(source, "screen:$page") }
+
+/// The fonts of this computer, and the number of each one asked for.
+/// `letters` are for metafiles, and `notes` say what could not be drawn.
+struct OraPens { font: kicad_plot.Font, faces: Map<str, u64>, letters: WmfLetters = wmf_no_letters(), newer: EmfFonts = EmfFonts.new(), from_newer: bool = false, notes: Vec<str> = [], rooms: Vec<(u64, kicad_plot.P)> = [] }
+
+fn ora_face_key(face: str, bold: bool, italic: bool) -> str { "${if bold { "b" } else { "-" }}${if italic { "i" } else { "-" }}$face" }
+
+fn OraPens.new(lib: OraLib, places: kicad_plot.FontPlaces) -> OraPens needs { std.sys.Fs } {
+    let p = OraPens { font: kicad_plot.Font.new(), faces: Map.new() }
+    for f in lib.fonts {
+        let low = ora_lower(f.face)
+        let face = if low == "greekc" || low == "commercialpi bt" { "Arial" } else { f.face.clone() }
+        let key = ora_face_key(face, f.bold, f.italic)
+        if face.is_empty() || face == "KiCad Font" || p.faces.contains(key) { continue }
+        p.faces.insert(key, p.font.letter_face(face, f.bold, f.italic, places))
+    }
+    // Page frames are lettered in this one.
+    let _ = p.font.letter_face("Arial", false, false, places)
+    move p
+}
+
+/// The width of EDA_TEXT::GetTextBox, in KiCad's 100 nm units.
+fn OraPens.wide(mut p: OraPens, text: str, face: str, bold: bool, italic: bool, w: i64, h: i64) -> i64 fails { Broken } {
+    if face.is_empty() || face == "KiCad Font" {
+        let ruler = eeschema.text_ruler.Ruler {}
+        return ruler.box(text, eeschema.text_ruler.Look { w, h, thick: if bold { nearest(h.to_f64() / 5.0) } else { 1524 }, bold, italic, across: -1, down: -1 }, 0, 0).w
+    }
+    let k = p.faces.lookup(ora_face_key(face, bold, italic)) ?? 0
+    if k == 0 { fail broken("") }
+    let out: i64 = 0
+    for line in text.split("\n") {
+        out = std.num.max(out, p.font.text_box(kicad_plot.Label { text: line.clone(), at: pt(0, 0), w, h, italic, bold, mirror: false, face: k }, 0, false).w)
+    }
+    if !p.font.trouble.is_empty() { fail broken("") }
+    out
+}
+
+fn ora_letters(s: str) -> i64 { let n: i64 = 0; for i in 0..s.len() { if s.byte(i) & 0xc0 != 0x80 { n += 1 } }; n }
+
+/// `text` in two lines of at most `most` letters, broken at the blank that makes them most alike.
+fn ora_wrapped(text: str, most: i64) -> Option<str> {
+    let n = ora_letters(text)
+    let best: i64 = -1
+    let out: Option<str> = .None
+    let at: i64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == ' ' {
+            let wide = std.num.max(at, n - at - 1)
+            if wide <= most && (best < 0 || wide < best) { best = wide; out = .Some("${text[0..i]}\n${text[i + 1..text.len()]}") }
+        }
+        if c & 0xc0 != 0x80 { at += 1 }
+    }
+    out
+}
+
+fn OraRawWire.covers(w: OraRawWire, x: i64, y: i64) -> bool {
+    (x - w.x1) * (w.y2 - w.y1) == (y - w.y1) * (w.x2 - w.x1)
+        && x >= std.num.min(w.x1, w.x2) && x <= std.num.max(w.x1, w.x2) && y >= std.num.min(w.y1, w.y2) && y <= std.num.max(w.y1, w.y2)
+}
+
+fn OraRawWire.ends_at(w: OraRawWire, x: i64, y: i64) -> bool { (w.x1 == x && w.y1 == y) || (w.x2 == x && w.y2 == y) }
+
+/// Where two wires cross or meet, when that is a whole place.
+fn OraRawWire.crossing(a: OraRawWire, b: OraRawWire) -> Option<kicad_plot.P> {
+    let (ax, ay, bx, by) = (a.x2 - a.x1, a.y2 - a.y1, b.x2 - b.x1, b.y2 - b.y1)
+    let den = ax * by - ay * bx
+    if den == 0 { return .None }
+    let first = (b.x1 - a.x1) * by - (b.y1 - a.y1) * bx
+    let second = (b.x1 - a.x1) * ay - (b.y1 - a.y1) * ax
+    if den < 0 { den = -den; first = -first; second = -second }
+    if first < 0 || first > den || second < 0 || second > den { return .None }
+    let (x, y) = (a.x1 * den + ax * first, a.y1 * den + ay * first)
+    if x % den != 0 || y % den != 0 { .None } else { .Some(pt(x / den, y / den)) }
+}
+
+/// The junctions of a page, from left to right.
+fn OraPage.joints(page: OraPage) -> Vec<kicad_plot.P> {
+    let pins: Set<(i64, i64)> = Set.new()
+    for u in page.instances { for p in u.pins { pins.insert((p.x, p.y)) } }
+    for u in page.blocks { for p in u.pins { pins.insert((p.x, p.y)) } }
+    let ends: Map<(i64, i64), i64> = Map.new()
+    let order: Vec<(i64, i64)> = []
+    for u in page.instances { for p in u.pins { order.push((p.x, p.y)) } }
+    for u in page.blocks { for p in u.pins { order.push((p.x, p.y)) } }
+    for w in page.wires { for p in [(w.x1, w.y1), (w.x2, w.y2)] { ends.insert(p, (ends.lookup(p) ?? 0) + 1); order.push(p) } }
+    let crossed: Set<(i64, i64)> = Set.new()
+    for i in 0..page.wires.len() {
+        let a = page.wires[i]
+        if a.is_bus { continue }
+        for j in i + 1..page.wires.len() {
+            let b = page.wires[j]
+            if b.is_bus || a.id != b.id { continue }
+            let .Some(q) = a.crossing(b) else { continue }
+            if a.ends_at(q.x, q.y) || b.ends_at(q.x, q.y) { continue }
+            crossed.insert((q.x, q.y))
+            order.push((q.x, q.y))
+        }
+    }
+    order.sort()
+    let out: Vec<kicad_plot.P> = []
+    for n in 0..order.len() {
+        let q = order[n]
+        if n > 0 && order[n - 1] == q { continue }
+        let end = ends.lookup(q) ?? 0
+        let through: i64 = 0
+        let nets: Set<u64> = Set.new()
+        for w in page.wires { if w.covers(q.0, q.1) && !w.ends_at(q.0, q.1) { through += 1; nets.insert(w.id) } }
+        let pin: i64 = if pins.contains(q) { 1 } else { 0 }
+        // Three that meet, of which one ends here.
+        if nets.len() <= 1 && end + 2 * through + pin >= 3 && (end + pin >= 1 || crossed.contains(q)) && end + through >= 2 { out.push(pt(q.0, q.1)) }
+    }
+    out
+}
+
+/// The number of the object that a name of the occurrence table was made from: `N123`, `N123_4` or `CLK_123`.
+fn ora_object_of(name: str) -> u64 {
+    let from: u64 = 0
+    for i in 0..name.len() { if name.byte(i) == '_' { from = i + 1 } }
+    if from == 0 || from >= name.len() || !digit(name.byte(from)) {
+        if name.len() < 2 || !name.starts_with("N") { return 0 }
+        from = 1
+    }
+    let end = from
+    while end < name.len() && digit(name.byte(end)) { end += 1 }
+    if end == from || (end < name.len() && name.byte(end) != '_') { return 0 }
+    let n = std.text.parse_u64(name[from..end]) ?? 0
+    if n > 0xffffffff { 0 } else { n }
+}
+
+/// A name of the occurrence table without the way to it.
+fn ora_base_name(name: str) -> str {
+    if !name.starts_with("/") { return name.clone() }
+    let bits = name.split("/")
+    bits[bits.len() - 1].clone()
+}
+
+/// The one name the occurrence table has for each net of the page that it knows.
+fn OraPage.occurrence_names(page: OraPage, scope: OraOccScope) -> Map<u64, str> {
+    let out: Map<u64, str> = Map.new()
+    for net in page.netmap.keys() {
+        let hits: Vec<u64> = []
+        for name in page.net_aliases.lookup(net) ?? [] {
+            let low = ora_lower(name)
+            for k in scope.net_names.keys() {
+                let other = ora_lower(scope.net_names.lookup(k) ?? "")
+                if other == low || (!ora_is_numeric_net(name) && other.starts_with("${low}_")) { if !hits.contains(k) { hits.push(k) } }
+            }
+        }
+        if hits.len() == 1 { out.insert(net, scope.net_names.lookup(hits[0]) ?? "") }
+    }
+    let by_wire: Map<u64, u64> = Map.new()
+    for w in page.wires { by_wire.insert(w.db_id, w.id) }
+    let direct: Map<u64, Vec<str>> = Map.new()
+    for k in scope.net_names.keys() {
+        let name = scope.net_names.lookup(k) ?? ""
+        if by_wire.lookup(ora_object_of(name)) is .Some(net) { Map.push_entry(mut direct, net, name) }
+    }
+    for net in direct.keys() { let l = direct.lookup(net) ?? []; if l.len() == 1 { out.insert(net, l[0].clone()) } }
+    out
+}
+
+/// The net of the page that a pin of the source is in; 0 where that is not clear.
+fn OraPage.net_of_pin(page: OraPage, p: OraPinInst) -> Vec<u64> {
+    if p.word_b != 0 && page.netmap.contains(p.word_b) { return [p.word_b] }
+    let out: Vec<u64> = []
+    if p.word_a != 0 { for w in page.wires { if !w.is_bus && w.db_id == p.word_a { ora_put_number(mut out, w.id) } } }
+    if out.is_empty() && !p.is_no_connect() {
+        for w in page.wires { if !w.is_bus && w.covers(p.x, p.y) { ora_put_number(mut out, w.id) } }
+        if out.len() > 1 { return [] }
+    }
+    out
+}
+
+/// Where KiCad has a pin of the part, whose pins at one place it moves apart.
+fn OraPlacedInst.pin_spot(u: OraPlacedInst, i: u64, step: i64) -> kicad_plot.P {
+    let ori = (u.rotation & 3) | (if u.mirror { 4 } else { 0 })
+    let (zero, one) = (ora_orient_transform(ori, 0, 0, 0, 0, 0, 0), ora_orient_transform(ori, 0, 0, 0, 0, 1, 0))
+    pt(u.pins[i].x + (one.x - zero.x) * step, u.pins[i].y + (one.y - zero.y) * step)
+}
+
+/// A net that Capture named itself: its number on the page, 0 for pins that meet without a wire, and its pins.
+struct OraNamed { name: str, net: u64, pins: Vec<kicad_plot.P> = [] }
+
+fn OraGraphicInst.names_into(g: OraGraphicInst, mut out: Set<str>) {
+    for s in [g.props.lookup("Name") ?? "", g.logical_name.clone(), g.name.clone()] { if !s.is_empty() { out.insert(ora_lower(trimmed(s))) } }
+}
+
+/// The nets of the page that Capture named itself: these have other names in KiCad.
+fn OraPage.unnamed_nets(page: OraPage, s: OraScope, lost: Set<(u64, u64)>) -> Vec<OraNamed> {
+    let scope = s.occ
+    let occ = page.occurrence_names(scope)
+    let written: Set<u64> = Set.new()
+    for w in page.wires { if !w.aliases.is_empty() { written.insert(w.id) } }
+    let taken: Set<str> = Set.new()
+    for g in page.globals { g.names_into(mut taken) }
+    for g in page.offpage { g.names_into(mut taken) }
+    let ids = page.netmap.keys()
+    for net in occ.keys() { if !page.netmap.contains(net) { ids.push(net) } }
+    let pins: Map<u64, Vec<kicad_plot.P>> = Map.new()
+    for u in page.instances {
+        let steps = u.pin_steps()
+        for i in 0..u.pins.len() {
+            if lost.contains((u.db_id, i)) { continue }
+            for net in page.net_of_pin(u.pins[i]) { Map.push_entry(mut pins, net, u.pin_spot(i, steps[i])) }
+        }
+    }
+    let out: Vec<OraNamed> = []
+    for net in ids {
+        let theirs = ora_base_name(occ.lookup(net) ?? "")
+        let own = page.netmap.lookup(net) ?? theirs
+        let base = if page.netmap.contains(net) { own.clone() } else { own.split("_")[0].clone() }
+        if !ora_is_numeric_net(base) || written.contains(net) || (page.net_aliases.lookup(net) ?? []).any({ a => !a.is_empty() && a != own }) { continue }
+        let name = if theirs.is_empty() { own } else { theirs }
+        if s.generated && ora_is_numeric_net(name) {
+            // One name for each use of the folder.
+            let id: u64 = 0
+            if !theirs.is_empty() { for k in scope.net_names.keys() { if ora_base_name(scope.net_names.lookup(k) ?? "") == theirs { id = k } } }
+            if id != 0 { name = "${name}_$id" } else if s.suffix.is_empty() { continue } else { name = "${name}_${upper(s.suffix)}" }
+        }
+        if (!ora_is_numeric_net(name) && !name.starts_with("${base}_")) || taken.contains(ora_lower(name)) { continue }
+        out.push(OraNamed { name, net, pins: pins.lookup(net) ?? [] })
+    }
+    // Pins that meet without a wire.
+    let known: Set<str> = Set.new()
+    for k in scope.net_names.keys() { known.insert(scope.net_names.lookup(k) ?? "") }
+    for u in page.instances {
+        let steps = u.pin_steps()
+        for i in 0..u.pins.len() {
+            let p = u.pins[i]
+            if (p.word_a == 0 && p.word_b == 0) || lost.contains((u.db_id, i)) || (steps[i] == 0 && page.wires.any({ w => w.covers(p.x, p.y) })) { continue }
+            let own = "${u.db_id}"
+            while own.len() < 5 { own = "0$own" }
+            let name = "N$own$i"
+            if known.contains(name) { out.push(OraNamed { name, net: 0, pins: [u.pin_spot(i, steps[i])] }) }
+        }
+    }
+    out
+}
+
+/// GetBoardNetNameMap: how many nets of the board get the schematic's name. `g` has the nets as they came out.
+fn SchDesign.ora_count_renames(mut d: SchDesign, laid: [OraLaid], g: OraGraph, done: [(OraPage, OraScope, u64)], lost: Set<(u64, u64)>) {
+    let spots: Map<(u64, i64, i64), u64> = Map.new()
+    let names: Map<u64, str> = Map.new()
+    for i in 0..g.m.facts.len() {
+        let f = g.m.facts[i]
+        if f.kind != eeschema.erc.Kind.Pin { continue }
+        let at = ora_small(f.at())
+        spots.insert((g.own[f.sheet], at.x, at.y), i)
+        if g.worn(i) is .Some(t) { if t.kind == ORA_TIE_NET && !names.contains(t.code) { names.insert(t.code, t.full()) } }
+    }
+    // What each name of the source came to be.
+    let became: Map<str, Vec<str>> = Map.new()
+    for p in done {
+        for n in p.0.unnamed_nets(p.1, lost) {
+            let on: Vec<u64> = []
+            for q in n.pins { let at = ora_grown(q); if spots.lookup((p.2, at.x, at.y)) is .Some(f) { on.push(f) } }
+            if n.net != 0 {
+                for l in laid {
+                    if l.w.sheet != p.2 { continue }
+                    for o in l.pieces { if !o.note && l.w.lines[o.wire].2 == n.net { if g.at.lookup("${p.2} ${o.id}") is .Some(f) { on.push(f) } } }
+                }
+            }
+            let codes: Vec<u64> = []
+            let called: Vec<str> = []
+            let bus = false
+            for f in on {
+                let .Some(t) = g.worn(f) else { continue }
+                if t.kind != ORA_TIE_NET { bus = true; continue }
+                ora_put_number(mut codes, t.code)
+                ora_put(mut called, names.lookup(t.code) ?? t.full())
+            }
+            if bus || codes.len() != 1 || called.len() != 1 || called[0].is_empty() { continue }
+            let l = became.remove(n.name) ?? []
+            ora_put(mut l, called[0])
+            became.insert(n.name.clone(), move l)
+        }
+    }
+    let sources = became.keys()
+    sources.sort()
+    let claims: Map<str, u64> = Map.new()
+    for s in sources {
+        let l = became.lookup(s) ?? []
+        if l.len() > 1 { d.noted.push("Ambiguous imported net name '$s'; board net rename omitted."); continue }
+        claims.insert(l[0].clone(), (claims.lookup(l[0]) ?? 0) + 1)
+    }
+    for s in sources {
+        let l = became.lookup(s) ?? []
+        if l.len() > 1 { continue }
+        if (claims.lookup(l[0]) ?? 0) > 1 { d.noted.push("Imported net name '${l[0]}' is claimed by more than one source net; board net rename omitted.") } else { d.renamed += 1 }
+    }
+}
+
+/// Gives the items the ids that KiCad gives them, and lists the pins of placed parts in the order of their ids. `joined` are
+/// the symbols ("sheet/item") that got a common library symbol after their page was done, with how they looked before: if
+/// that brought them pins, all are named anew, else they keep those they had.
+fn SchDesign.ora_name_items(mut d: SchDesign, source: str, joined: Map<str, kicad_sexpr.Tree>) {
+    for s in 0..d.sheets.len() {
+        let page = d.sheets[s].order
+        let counts: Map<u64, u64> = Map.new()
+        for i in 0..d.sheets[s].items.len() {
+            let t = d.sheets[s].items[i]
+            if t.is("symbol") {} else if t.find("uuid").is_some() { continue }
+            let kind = match t.head() {
+                "polyline" | "bezier" | "arc" | "circle" | "rectangle" => ORA_SHAPE,
+                "text" => ORA_TEXT, "junction" => ORA_JOINT, "no_connect" => ORA_OPEN, "bus_entry" => ORA_ENTRY, "image" => ORA_LINE + 1, "wire" | "bus" => ORA_LINE,
+                "global_label" => ORA_LABEL + 1, "hierarchical_label" => ORA_LABEL + 2, "symbol" => ORA_SYMBOL, _ => 0,
+            }
+            if kind == 0 { continue }
+            let k = counts.lookup(kind) ?? 0
+            counts.insert(kind, k + 1)
+            let role = "page:$page:item:$kind"
+            let items = t.items().clone()
+            if kind == ORA_SYMBOL { if d.looks.lookup(ora_look_key(t)) is .Some(look) {
+                let pins = ora_pins(t, look, source, "$role:$k")
+                if joined.lookup("$s/$i") is .Some(before) {
+                    pins = ora_kept_pins(ora_pins(t, before, source, "$role:$k"), pins) ?? ora_pins(t, look, source, "post-pin:${ora_id(source, "$role:$k")}")
+                }
+                for p in pins { items.push(p.clone()) }
+            } }
+            items.push(kicad_sexpr.strings("uuid", [ora_id(source, "$role:$k")]))
+            d.sheets[s].items[i] = .List(move items)
+        }
+        d.sheets[s].items.push(kicad_sexpr.strings("uuid", [ora_screen_id(source, s)]))
+    }
+}
+
+/// The key among the design's looks of placed symbol `t`.
+fn ora_look_key(t: kicad_sexpr.Tree) -> str {
+    let own = t.value("lib_name", 0)
+    if own.is_empty() { t.value("lib_id", 0) } else { own }
+}
+
+/// Those of the pins `had` that a symbol with the pins `now` keeps, the first of each number; none if it needs more.
+fn ora_kept_pins(had: [kicad_sexpr.Tree], now: [kicad_sexpr.Tree]) -> Option<Vec<kicad_sexpr.Tree>> {
+    let need: Map<str, u64> = Map.new()
+    for p in now { let n = p.arg(0); need.insert(n.clone(), (need.lookup(n) ?? 0) + 1) }
+    let out: Vec<kicad_sexpr.Tree> = []
+    for p in had {
+        let n = p.arg(0)
+        let left = need.lookup(n) ?? 0
+        if left == 0 { continue }
+        need.insert(n.clone(), left - 1)
+        out.push(p.clone())
+    }
+    if out.len() == now.len() { .Some(out) } else { .None }
+}
+
+/// The pins of placed symbol `t`, by id.
+fn ora_pins(t: kicad_sexpr.Tree, look: kicad_sexpr.Tree, source: str, role: str) -> Vec<kicad_sexpr.Tree> {
+    let pose = sch_pose(t)
+    let seen: Map<str, u64> = Map.new()
+    let rows: Vec<(str, str)> = []
+    for u in look.parts() {
+        if !u.is("symbol") { continue }
+        for p in u.parts() {
+            if !p.is("pin") { continue }
+            let q = pose.put(pt(sch_units(p.value("at", 0)), -sch_units(p.value("at", 1))))
+            let what = "${p.value("number", 0)}:${p.value("name", 0)}:${q.x}:${q.y}"
+            let k = seen.lookup(what) ?? 0
+            seen.insert(what.clone(), k + 1)
+            rows.push((ora_id(source, "$role:pin:$what:$k"), p.value("number", 0)))
+        }
+    }
+    rows.sort()
+    let out: Vec<kicad_sexpr.Tree> = []
+    for r in rows { out.push(.List([kicad_sexpr.atom("pin"), kicad_sexpr.quoted(r.1), kicad_sexpr.strings("uuid", [r.0.clone()])])) }
+    out
+}
+
+test "OrCAD ids are KiCad's" {
+    assert ora_screen_id("2FDC1C88426793DEC512936AFB5D3AFB", 0) == "08515ced-3e32-5f4a-884e-69a7d3a0eb62"
+}
+
+test "OrCAD occurrence names and wrapped texts" {
+    assert ora_object_of("N123") == 123 && ora_object_of("N123_4") == 4 && ora_object_of("CLK_77") == 77 && ora_object_of("CLK") == 0 && ora_object_of("N12A") == 0
+    assert ora_base_name("/A/B/N5") == "N5" && ora_base_name("N5") == "N5"
+    assert (ora_wrapped("one two three", 8) ?? "") == "one two\nthree" && ora_wrapped("one two three", 5).is_none()
+}

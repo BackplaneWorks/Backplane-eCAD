@@ -1,0 +1,184 @@
+/// The flat faces of a STEP file with everything in place. A mesh only comes near a round surface, but its triangles on a
+/// plane are on the face itself, so `step_contact.blood` can tell exactly how far such faces are apart.
+namespace kicad_cli.step
+
+/// A face on the plane `n` . p = `d` in mm, and its outlines, holes too, as short lines in no order.
+pub struct Flat { n: [f64; 3], d: f64, rim: Vec<([f64; 3], [f64; 3])>, straight: Vec<u64> = [] }
+
+/// Whether `p`, a point of the plane, is inside the outlines.
+fn Flat.covers(f: Flat, p: [f64; 3]) -> bool {
+    let (x, y, z) = (std.f64.abs(f.n[0]), std.f64.abs(f.n[1]), std.f64.abs(f.n[2]))
+    // Seen along the axis the plane faces most.
+    let (u, v): (u64, u64) = if x >= y && x >= z { (1, 2) } else if y >= z { (2, 0) } else { (0, 1) }
+    let inside = false
+    for (a, b) in f.rim {
+        if (a[v] > p[v]) != (b[v] > p[v]) && p[u] < a[u] + (b[u] - a[u]) * (p[v] - a[v]) / (b[v] - a[v]) { inside = !inside }
+    }
+    inside
+}
+
+/// How a part lies in the whole: where its origin and its three directions go.
+priv struct Lie { o: [f64; 3], x: [f64; 3], y: [f64; 3], z: [f64; 3] }
+
+priv fn Lie.way(l: Lie, v: [f64; 3]) -> [f64; 3] { plus(plus(times(l.x, v[0]), l.y, v[1]), l.z, v[2]) }
+priv fn Lie.spot(l: Lie, p: [f64; 3]) -> [f64; 3] { plus(l.o, l.way(p), 1.0) }
+priv fn Lie.then(l: Lie, of: Lie) -> Lie { Lie { o: l.spot(of.o), x: l.way(of.x), y: l.way(of.y), z: l.way(of.z) } }
+
+priv struct Whole {
+    d: Drawing, inside: Map<u64, Vec<u64>> = Map.new(), under: Map<u64, Vec<(u64, Lie)>> = Map.new(), out: Vec<Flat> = []
+}
+
+/// The planes of `text`. A face that cannot be read is not among them, which only leaves less to be sure of.
+pub fn flats(text: str) -> Vec<Flat> {
+    let w = Whole { d: Drawing { r: records(text), w: kicad_cli.brep.BrepWriter {} } }
+    let r = w.d.r.clone()
+    let of_shape: Map<u64, u64> = Map.new()
+    let uses: Map<u64, (u64, u64)> = Map.new()
+    let beside: Map<u64, Vec<u64>> = Map.new()
+    let owners: Vec<u64> = []
+    for rec in r.list {
+        let (v, a) = r.arguments(rec.id, rec.kind) ?? continue
+        if rec.kind == "PRODUCT_DEFINITION_SHAPE" && a.len() > 2 { of_shape.insert(rec.id, v[a[2]].id) }
+        if rec.kind == "NEXT_ASSEMBLY_USAGE_OCCURRENCE" && a.len() > 4 { uses.insert(rec.id, (v[a[3]].id, v[a[4]].id)) }
+        if rec.kind == "SHAPE_REPRESENTATION_RELATIONSHIP" && a.len() > 3 {
+            beside.push_entry(v[a[2]].id, v[a[3]].id)
+            beside.push_entry(v[a[3]].id, v[a[2]].id)
+        }
+    }
+    for rec in r.list {
+        if rec.kind != "SHAPE_DEFINITION_REPRESENTATION" { continue }
+        let (v, a) = r.arguments(rec.id, rec.kind) ?? continue
+        if a.len() < 2 { continue }
+        let pd = of_shape.lookup(v[a[0]].id) ?? continue
+        if r.kind_of(pd) != "PRODUCT_DEFINITION" { continue }
+        // A product can have its shape in several representations.
+        let all = w.inside.lookup(pd) ?? []
+        if all.is_empty() { owners.push(pd) }
+        if !all.contains(v[a[1]].id) { all.push(v[a[1]].id) }
+        let i: u64 = 0
+        while i < all.len() {
+            for other in beside.lookup(all[i]) ?? [] { if !all.contains(other) { all.push(other) } }
+            i += 1
+        }
+        w.inside.insert(pd, all)
+    }
+    let children: Set<u64> = Set.new()
+    for rec in r.list {
+        if rec.kind != "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION" { continue }
+        let (v, a) = r.arguments(rec.id, rec.kind) ?? continue
+        if a.len() < 2 { continue }
+        let (parent, child) = uses.lookup(of_shape.lookup(v[a[1]].id) ?? continue) ?? continue
+        let _ = children.insert(child)
+        let (s, c) = r.arguments(v[a[0]].id, "REPRESENTATION_RELATIONSHIP") ?? continue
+        let (x, k) = r.arguments(v[a[0]].id, "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION") ?? continue
+        let (t, q) = r.arguments(x[k[0]].id, "ITEM_DEFINED_TRANSFORMATION") ?? continue
+        if c.len() < 4 || q.len() < 4 { continue }
+        let (one, two, from, to) = (s[c[2]].id, s[c[3]].id, t[q[2]].id, t[q[3]].id)
+        // Some write the whole before the part.
+        let known = w.inside.lookup(child) ?? []
+        if !known.contains(one) && known.contains(two) { let was = from; from = to; to = was; let first = one; one = two; two = first }
+        let (f, g) = (r.frame(from) ?? continue, r.frame(to) ?? continue)
+        let (fx, fy, fz) = (turned_with(f, g, [1.0, 0.0, 0.0]), turned_with(f, g, [0.0, 1.0, 0.0]), turned_with(f, g, [0.0, 0.0, 1.0]))
+        let at = plus(times(g.at, w.d.units(two).0), turned_with(f, g, times(f.at, w.d.units(one).0)), -1.0)
+        w.under.push_entry(parent, (child, Lie { o: at, x: fx, y: fy, z: fz }))
+    }
+    let still = Lie { o: [0.0, 0.0, 0.0], x: [1.0, 0.0, 0.0], y: [0.0, 1.0, 0.0], z: [0.0, 0.0, 1.0] }
+    for pd in owners { if !children.contains(pd) { w.product(pd, still, 0) } }
+    w.out.clone()
+}
+
+priv fn Whole.product(mut w: Whole, pd: u64, at: Lie, depth: u64) {
+    if depth > 64 { return }
+    for rep in w.inside.lookup(pd) ?? [] {
+        let (v, a) = w.d.r.arguments(rep, w.d.r.kind_of(rep)) ?? continue
+        if a.len() < 3 { continue }
+        w.d.mm = w.d.units(rep).0
+        for i in a[1] + 1..v[a[1]].after { w.solid(v[i].id, at) }
+    }
+    for (child, lie) in w.under.lookup(pd) ?? [] { w.product(child, at.then(lie), depth + 1) }
+}
+
+priv fn Whole.solid(mut w: Whole, id: u64, at: Lie) {
+    let kind = w.d.r.kind_of(id)
+    if kind != "MANIFOLD_SOLID_BREP" && kind != "BREP_WITH_VOIDS" { return }
+    let (v, a) = w.d.r.arguments(id, kind) ?? return
+    if a.len() < 2 { return }
+    let shells: Vec<u64> = [v[a[1]].id]
+    if kind == "BREP_WITH_VOIDS" && a.len() > 2 { for i in a[2] + 1..v[a[2]].after { shells.push(v[i].id) } }
+    for s in shells {
+        let (faces, _, _) = w.d.shell_faces(s) catch { NotDrawn { .. } => continue }
+        for f in faces {
+            let (x, k) = w.d.r.arguments(f, "ADVANCED_FACE") ?? continue
+            if k.len() < 3 { continue }
+            let (y, p) = w.d.r.arguments(x[k[2]].id, "PLANE") ?? continue
+            if p.len() < 2 { continue }
+            let frame = w.d.framed(y[p[1]].id) catch { NotDrawn { .. } => continue }
+            let rim: Vec<([f64; 3], [f64; 3])> = []
+            let straight: Vec<u64> = []
+            let whole = true
+            for i in k[1] + 1..x[k[1]].after { if x[i].kind == '#' && !w.outline(x[i].id, at, mut rim, mut straight) { whole = false } }
+            if !whole { continue }
+            let n = at.way(frame.z)
+            w.out.push(Flat { n, d: dot3(n, at.spot(frame.at)), rim, straight })
+        }
+    }
+}
+
+/// The lines of a bound. False where one of its edges cannot be read.
+priv fn Whole.outline(w: Whole, bound: u64, at: Lie, mut out: Vec<([f64; 3], [f64; 3])>, mut straight: Vec<u64>) -> bool {
+    let r = w.d.r
+    let (v, a) = r.arguments(bound, r.kind_of(bound)) ?? return false
+    if a.len() < 2 { return false }
+    let (l, b) = r.arguments(v[a[1]].id, "EDGE_LOOP") ?? return false
+    if b.len() < 2 { return false }
+    for i in b[1] + 1..l[b[1]].after {
+        if l[i].kind != '#' { continue }
+        let (x, c) = r.arguments(l[i].id, "ORIENTED_EDGE") ?? return false
+        if c.len() < 4 { return false }
+        let edge = x[c[3]].id
+        let points = r.along(edge)
+        if points.len() < 2 { return false }
+        // A chord of a circle or spline is not a contact witness.
+        if r.arguments(edge, "EDGE_CURVE") is .Some((ev, ea)) && ea.len() == 5 && r.kind_of(r.curve_in_space(ev[ea[3]].id)) == "LINE" {
+            straight.push(out.len())
+            out.push((at.spot(times(points[0], w.d.mm)), at.spot(times(points[points.len() - 1], w.d.mm))))
+            continue
+        }
+        for k in 1..points.len() { out.push((at.spot(times(points[k - 1], w.d.mm)), at.spot(times(points[k], w.d.mm)))) }
+    }
+    true
+}
+
+/// The plane where `at` puts it.
+pub fn Flat.placed(f: Flat, at: pcbnew.assembly.Pose) -> Flat {
+    let n = pcbnew.assembly.rotate_vec(pcbnew.assembly.vec3(f.n[0], f.n[1], f.n[2]), at.rot)
+    let p = pcbnew.assembly.transform_point(at, pcbnew.assembly.vec3(f.n[0] * f.d, f.n[1] * f.d, f.n[2] * f.d))
+    let rim: Vec<([f64; 3], [f64; 3])> = []
+    for (a, b) in f.rim {
+        let (q, s) = (pcbnew.assembly.transform_point(at, pcbnew.assembly.vec3(a[0], a[1], a[2])), pcbnew.assembly.transform_point(at, pcbnew.assembly.vec3(b[0], b[1], b[2])))
+        rim.push(([q.x, q.y, q.z], [s.x, s.y, s.z]))
+    }
+    Flat { n: [n.x, n.y, n.z], d: n.x * p.x + n.y * p.y + n.z * p.z, rim, straight: f.straight.clone() }
+}
+
+test "the planes of a STEP file, where its parts are" {
+    // A square of 2 x 2 with a round hole, 5 up in its part, which the whole has turned about z and moved by 10.
+    let square = std.text.join(["#1=PRODUCT_DEFINITION('','',$,$);#2=PRODUCT_DEFINITION_SHAPE('','',#1);#3=SHAPE_REPRESENTATION('',(#10),$);#4=SHAPE_DEFINITION_REPRESENTATION(#2,#3);",
+        "#10=MANIFOLD_SOLID_BREP('',#11);#11=CLOSED_SHELL('',(#12));#12=ADVANCED_FACE('',(#13,#14),#15,.T.);#15=PLANE('',#16);#16=AXIS2_PLACEMENT_3D('',#17,#18,#19);#17=CARTESIAN_POINT('',(1.,1.,5.));#18=DIRECTION('',(0.,0.,1.));#19=DIRECTION('',(1.,0.,0.));",
+        "#13=FACE_OUTER_BOUND('',#20,.T.);#20=EDGE_LOOP('',(#21,#22,#23,#24));#21=ORIENTED_EDGE('',*,*,#31,.T.);#22=ORIENTED_EDGE('',*,*,#32,.T.);#23=ORIENTED_EDGE('',*,*,#33,.T.);#24=ORIENTED_EDGE('',*,*,#34,.T.);",
+        "#31=EDGE_CURVE('',#41,#42,#50,.T.);#32=EDGE_CURVE('',#42,#43,#50,.T.);#33=EDGE_CURVE('',#43,#44,#50,.T.);#34=EDGE_CURVE('',#44,#41,#50,.T.);#50=LINE('',#17,$);",
+        "#41=VERTEX_POINT('',#61);#42=VERTEX_POINT('',#62);#43=VERTEX_POINT('',#63);#44=VERTEX_POINT('',#64);#61=CARTESIAN_POINT('',(0.,0.,5.));#62=CARTESIAN_POINT('',(2.,0.,5.));#63=CARTESIAN_POINT('',(2.,2.,5.));#64=CARTESIAN_POINT('',(0.,2.,5.));",
+        "#14=FACE_BOUND('',#70,.T.);#70=EDGE_LOOP('',(#71));#71=ORIENTED_EDGE('',*,*,#72,.T.);#72=EDGE_CURVE('',#73,#73,#74,.T.);#73=VERTEX_POINT('',#75);#75=CARTESIAN_POINT('',(1.5,1.,5.));#74=CIRCLE('',#16,0.5);"], "")
+    let one = flats("DATA;${square}ENDSEC;")
+    assert one.len() == 1 && std.f64.abs(one[0].d - 5.0) < 1e-12
+    assert one[0].covers([0.1, 0.1, 5.0]) && one[0].covers([1.0, 1.6, 5.0]) && !one[0].covers([1.0, 1.4, 5.0]) && !one[0].covers([2.1, 1.0, 5.0])
+    let placed = one[0].placed(pcbnew.assembly.Pose { pos: pcbnew.assembly.vec3(10.0, 0.0, 1.0), rot: pcbnew.assembly.vec3(0.0, 0.0, 90.0) })
+    assert placed.straight.len() == 4 && placed.rim.len() > 4
+    assert std.f64.abs(placed.d - 6.0) < 1e-12 && placed.covers([8.1, 0.1, 6.0]) && !placed.covers([0.1, 0.1, 6.0])
+    // Records that are too short leave the face out.
+    for (whole, cut) in [("#12=ADVANCED_FACE('',(#13,#14),#15,.T.)", "#12=ADVANCED_FACE('')"), ("#15=PLANE('',#16)", "#15=PLANE('')"), ("#10=MANIFOLD_SOLID_BREP('',#11)", "#10=MANIFOLD_SOLID_BREP('')"),
+        ("#4=SHAPE_DEFINITION_REPRESENTATION(#2,#3)", "#4=SHAPE_DEFINITION_REPRESENTATION(#2)"), ("#70=EDGE_LOOP('',(#71))", "#70=EDGE_LOOP('')"), ("#71=ORIENTED_EDGE('',*,*,#72,.T.)", "#71=ORIENTED_EDGE('')")] {
+        assert square.contains(whole)
+        assert flats("DATA;${square.replace(whole, cut)}ENDSEC;").is_empty()
+    }
+}

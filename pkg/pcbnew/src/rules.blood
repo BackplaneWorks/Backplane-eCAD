@@ -87,6 +87,9 @@ pub struct Rule {
     pub pair: bool = false
     pub second: bool = false
     pub source: str = ""
+    /// Its layer and its assertion as written.
+    pub layer_source: str = ""
+    pub assertion: str = ""
     pub limits: Vec<Limit>
 }
 
@@ -123,6 +126,12 @@ pub struct NetRule {
     pub micro_via_from: str = "Default"
     pub micro_drill_from: str = "Default"
     pub pair_width_from: str = "Default"
+    /// What the class wants of a pair's track, a via and a micro via.
+    pub pair_track: i64 = 0
+    pub via: i64 = 0
+    pub drill: i64 = 0
+    pub micro_via: i64 = 0
+    pub micro_drill: i64 = 0
 }
 
 @derive(Copy, Eq)
@@ -427,7 +436,9 @@ priv fn assign(mut r: Rules, b: pcbnew.board.Board, root: std.json.Value) {
         for h in own { classes.push(all.classes[h].name.clone()) }
         r.nets.push(NetRule { name: all.title(own), timing, classes: move classes, clearance, track: millimetres(all.value(own, 1)), pair_gap: gap, mate, clearance_from: class_giving(all, own, 0), track_from: class_giving(all, own, 1), gap_from: class_giving(all, own, 7)
             via_from: class_giving(all, own, 2), drill_from: class_giving(all, own, 3), micro_via_from: class_giving(all, own, 4)
-            micro_drill_from: class_giving(all, own, 5), pair_width_from: class_giving(all, own, 6) })
+            micro_drill_from: class_giving(all, own, 5), pair_width_from: class_giving(all, own, 6)
+            pair_track: millimetres(all.value(own, 6)), via: millimetres(all.value(own, 2)), drill: millimetres(all.value(own, 3))
+            micro_via: millimetres(all.value(own, 4)), micro_drill: millimetres(all.value(own, 5)) })
     }
 }
 
@@ -1225,7 +1236,7 @@ pub fn coupled(r: Rules, b: pcbnew.board.Board, x: u64, y: u64) -> bool {
     n != 0 && r.nets[n].mate == b.items[y].net
 }
 
-priv fn bare_copper(b: pcbnew.board.Board, i: u64) -> bool {
+pub fn bare_copper(b: pcbnew.board.Board, i: u64) -> bool {
     let it = b.items[i]
     if it.layers & pcbnew.board.ALL_CU == 0 { return true }
     if it.kind == .Pad {
@@ -1244,7 +1255,7 @@ priv fn all_hole(form: pcbnew.board.PadShape, size: pcbnew.geom.P, drill: pcbnew
 }
 
 /// A pad's own clearance, or its footprint's.
-priv fn own_clearance(b: pcbnew.board.Board, i: u64) -> Option<i64> {
+pub fn own_clearance(b: pcbnew.board.Board, i: u64) -> Option<i64> {
     let it = b.items[i]
     if it.kind != .Pad { return .None }
     if it.clearance.is_some() { return it.clearance }
@@ -1353,10 +1364,24 @@ pub fn find_case(r: Rules, b: pcbnew.board.Board, c: Case) -> Found {
         .Spokes => { out.min = .Some(su.spokes) }
         .TrackWidth => {
             out.min = .Some(su.track)
-            if !r.nets[b.items[x].net].name.ends_with("\\") { out.opt = .Some(r.nets[b.items[x].net].track) }
+            let n = r.nets[b.items[x].net]
+            // Every track of a net that has a partner is one of a pair, drawn alone or not.
+            if !n.name.ends_with("\\") { out.opt = .Some(if n.mate != NONE && b.items[x].net != 0 { n.pair_track } else { n.track }) }
         }
-        .ViaDiameter => { out.min = .Some(if micro(b, x) { su.uvia_diameter } else { su.via }) }
-        .HoleSize => { out.min = .Some(if micro(b, x) { su.uvia_drill } else { su.hole }) }
+        .ViaDiameter => {
+            out.min = .Some(if micro(b, x) { su.uvia_diameter } else { su.via })
+            if b.items[x].kind == .Via {
+                let n = r.nets[b.items[x].net]
+                if !n.name.ends_with("\\") { out.opt = .Some(if micro(b, x) { n.micro_via } else { n.via }) }
+            }
+        }
+        .HoleSize => {
+            out.min = .Some(if micro(b, x) { su.uvia_drill } else { su.hole })
+            if b.items[x].kind == .Via {
+                let n = r.nets[b.items[x].net]
+                if !n.name.ends_with("\\") { out.opt = .Some(if micro(b, x) { n.micro_drill } else { n.drill }) }
+            }
+        }
         .TextHeight => { if silk && (c.layer is 5 | 7) { out.min = .Some(su.text_height) } }
         .LineWidth => { if silk && (c.layer is 5 | 7) { out.min = .Some(su.text_thickness) } }
         .PairGap => {
@@ -1402,21 +1427,22 @@ pub fn find_case(r: Rules, b: pcbnew.board.Board, c: Case) -> Found {
         if (out.min ?? 0) < m { out.min = .Some(m) }
         return out
     }
-    if out.rule != NONE { return out }
+    // What a tuning profile asks for is no written rule: zones and the board can still ask for more.
+    if out.rule != NONE && r.rules[out.rule].profile_class.is_empty() { return out }
     if k == .Clearance {
+        let least = out.min ?? 0
         for i in [x, y] {
             if i == NONE || b.items[i].kind != .Zone { continue }
-            if b.items[i].clearance is .Some(v) {
-                if v > (out.min ?? 0) { out.min = .Some(v) }
-            }
+            if b.items[i].clearance is .Some(v) { least = std.num.max(least, v) }
         }
-        if !dry && (out.min ?? 0) < su.clearance { out.min = .Some(su.clearance) }
+        if !dry { least = std.num.max(least, su.clearance) }
+        if least > (out.min ?? 0) { out = Found { min: .Some(least) } }
         out.any = true
     }
     out
 }
 
-priv fn micro(b: pcbnew.board.Board, i: u64) -> bool {
+pub fn micro(b: pcbnew.board.Board, i: u64) -> bool {
     b.items[i].kind == .Via && b.vias[b.items[i].sub].kind == .Micro
 }
 

@@ -33,6 +33,11 @@ def cases():
         yield [push, take, ["erc", s], push, take]
     asm = "system.kicad_mbasm"
     yield [["export-step", asm]]
+    yield [["export-step", "--check-collisions", "zero.kicad_mbasm"]]
+    for case in ["no-source", "empty-source", "missing-source", "blank", "wrong-root", "no-record", "atom"]:
+        f = f"{case}.kicad_mbasm"
+        for flags in [["--check-collisions"], ["-o", "out.step"], ["--check-collisions", "-o", "out.step"]]:
+            yield [["export-step", *flags, f]]
     for f in ["gone.kicad_mbasm", "motherboard", sheets[0], "multiboard_system.kicad_pro", "empty.kicad_mbsch", "bytes.kicad_mbsch"]:
         yield [["export-step", f]]
         yield [["export-step", "-o", "out.step", f]]
@@ -57,9 +62,22 @@ def run(cli, name, project, commands, top):
     shutil.copytree(project, root)
     (root / "empty.kicad_mbsch").write_bytes(b"")
     (root / "bytes.kicad_mbsch").write_bytes(b"\xff\x00(")
+    for case, body in {
+        "zero": "",
+        "no-source": '(board_instance "a")',
+        "empty-source": '(board_instance "a" (pcb ""))',
+        "missing-source": '(board_instance "a" (pcb "gone.kicad_pcb"))',
+    }.items():
+        (root / f"{case}.kicad_mbasm").write_text(f'(kicad_mbasm (name "test") {body})')
+    for case, board in {"blank": "", "wrong-root": "(kicad_sch)", "no-record": "(kicad_pcb\n  )", "atom": "(kicad_pcb abc)"}.items():
+        (root / f"{case}.kicad_pcb").write_text(board)
+        (root / f"{case}.kicad_mbasm").write_text(f'(kicad_mbasm (name "test") (board_instance "a" (pcb "{case}.kicad_pcb")))')
     said = []
+    # KiCad names its temporary files after the clock only, and runs started together can share a name.
+    own = Path(top, name + "-tmp")
+    own.mkdir()
     for c in commands:
-        r = subprocess.run([cli, "multiboard", *[x.replace("ABS", str(root)) for x in c]], cwd=root, capture_output=True, env=ENV, timeout=60)
+        r = subprocess.run([cli, "multiboard", *[x.replace("ABS", str(root)) for x in c]], cwd=root, capture_output=True, env=dict(ENV, TMPDIR=str(own)), timeout=60)
         said.append([x.replace(str(root).encode(), b"ROOT") for x in (r.stdout, r.stderr)] + [r.returncode])
     return said, {k: v.replace(str(root).encode(), b"ROOT") for k, v in files(root).items()}
 

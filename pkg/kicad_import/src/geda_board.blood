@@ -183,11 +183,20 @@ fn Pad.room(p: Pad) -> (kicad_plot.P, kicad_plot.P) {
 
 /// FOOTPRINT::AutoPositionFields for a part at the board's zero, whose texts KiCad takes for ones without a place.
 fn Foot.place_fields(mut f: Foot) fails { Broken } {
-    // The texts themselves take part when there is nothing else.
-    if f.drawn.is_empty() && f.pads.is_empty() { fail broken("") }
     let all: Vec<kicad_plot.P> = [pt(-250000, -250000), pt(250000, 250000)]
-    for d in f.drawn { let r = d.box(); all.push(r.0); all.push(r.1) }
-    for p in f.pads { let r = p.room(); all.push(r.0); all.push(r.1) }
+    if f.drawn.is_empty() && f.pads.is_empty() {
+        let font = kicad_plot.Font.new()
+        for w in [f.reference.clone(), f.value.clone()] {
+            if w.hidden || w.text.is_empty() { continue }
+            let pen = kicad_plot.text_pen(w.pen, w.wide, w.high, w.bold, 0)
+            let box = font.text_box(w.label(w.at), pen, true)
+            all.push(pt(box.x, box.y))
+            all.push(pt(box.x + box.w, box.y + box.h))
+        }
+    } else {
+        for d in f.drawn { let r = d.box(); all.push(r.0); all.push(r.1) }
+        for p in f.pads { let r = p.room(); all.push(r.0); all.push(r.1) }
+    }
     let (low, high) = bounds(all)
     let x = low.x - 200000 + (high.x - low.x + 400000) / 2
     f.reference.at = pt(x, low.y - 200000 - 635000)

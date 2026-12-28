@@ -141,12 +141,20 @@ impl Doc {
         ]);
         Ok(sexpr::list("via", n))
     }
+    /// The file has the pen of bold letters without what bold adds.
+    pub(super) fn plain_pens(&self) -> bool {
+        self.file_version().is_ok_and(|v| v as f64 >= crate::editors::text_style::PLAIN_PEN)
+    }
     pub(super) fn file_version(&self) -> R<i64> {
         if self.h == 0 {
             return Err("There is no board".into());
         }
+        if let Some(known) = self.version.get() {
+            return Ok(known);
+        }
         let mut info = kicad_ffi_Info::default();
         status("board version", unsafe { api().kb_doc_info(self.h, &mut info) })?;
+        self.version.set(Some(info.file_version));
         Ok(info.file_version)
     }
 }

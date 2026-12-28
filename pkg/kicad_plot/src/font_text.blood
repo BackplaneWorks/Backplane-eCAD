@@ -249,8 +249,20 @@ fn TextFont.letter(mut t: TextFont, g: u64, small: bool) -> Vec<Contour> fails {
 
 fn whole(x: f64) -> i64 { std.f64.trunc(x).to_i64() }
 
-/// A piece of drawn text: a filled ring, or a bar drawn with the pen of the text.
-struct GlyphPart { pts: Vec<P>, bar: bool }
+/// A piece of drawn text: a filled ring, or a bar drawn with the pen of the text. `row` counts the lines with letters.
+/// The first of a text also has its outline and then its openings, not joined.
+struct GlyphPart { pts: Vec<P>, bar: bool, row: u64 = 0, open: Vec<Vec<P>> = [] }
+
+/// Its outline, for a bar that of the stroke of a pen `pen` wide, whose round ends are off by at most `error`.
+fn GlyphPart.ring(g: GlyphPart, pen: i64, error: i64) -> Vec<P> {
+    if !g.bar { return g.pts.clone() }
+    let all = oval_polygon(g.pts[0], g.pts[1], pen, error)
+    // KiCad cuts the stroke to its box, which turns it round and starts it elsewhere (TransformOvalToPolygon).
+    let out: Vec<P> = []
+    let n = all.len()
+    for k in 0..n { out.push(all[(n / 2 + n - 2 - k) % n]) }
+    out
+}
 
 /// What a text is drawn into. Without `draw` only its size counts.
 struct FontRun { draw: bool, box: Limits, pieces: Vec<GlyphPart> }
@@ -308,7 +320,14 @@ fn TextFont.letters(mut t: TextFont, text: str, at: P, l: FontLabel, lift: i64, 
                 while pts.len() > 1 && same(pts[0], pts[pts.len() - 1]) { pts = pts.slice(0, pts.len() - 1) }
                 if ring.hole { holes.push(pts) } else { outer.push(pts) }
             }
+            let first = out.pieces.len()
             for r in filled(outer, holes) { out.pieces.push(GlyphPart { pts: r.clone(), bar: false }) }
+            if first == 0 && !out.pieces.is_empty() && !outer.is_empty() {
+                let round = PolySet { polys: [[outer[0].clone()]] }
+                let open: Vec<Vec<P>> = [outer[0].clone()]
+                for h in holes { if !h.is_empty() && round.inside(h[0]) { open.push(h.clone()) } }
+                out.pieces[0].open = move open
+            }
         }
         run = whole(run.to_f64() + c.wide.to_f64() * 0.0625)
     }
@@ -402,6 +421,7 @@ fn TextFont.pieces(mut t: TextFont, text: str, l: FontLabel) -> Vec<GlyphPart> f
     let down = l.h
     if l.vjust == MID { down -= height / 2 } else if l.vjust == HIGH { down -= height }
     let out = FontRun.new(true)
+    let row: u64 = 0
     for n in 0..lines.len() {
         let line: str = lines[n].clone()
         if line.is_empty() { continue }
@@ -409,7 +429,10 @@ fn TextFont.pieces(mut t: TextFont, text: str, l: FontLabel) -> Vec<GlyphPart> f
         let from = P { x: l.at.x, y: l.at.y + far }
         let long = t.reach(line, from, l.w, l.h)?.x - from.x
         let shift = if l.hjust == MID { -long / 2 } else if l.hjust == HIGH { -long } else { 0 }
+        let had = out.pieces.len()
         let _ = t.nodes(markup(line), P { x: l.at.x + shift, y: l.at.y + down + far }, l, 0, mut out)?
+        for k in had..out.pieces.len() { out.pieces[k].row = row }
+        row += 1
     }
     move out.pieces
 }
@@ -421,4 +444,14 @@ test "a curve is cut into pieces that start and end at its ends" {
     let flat: Vec<PF> = []
     parabola(PF { x: 0.0, y: 0.0 }, PF { x: 5.0, y: 5.0 }, PF { x: 9.0, y: 9.0 }, mut flat)
     assert flat.len() == 2
+}
+
+test "a bar has the outline of a stroke with round ends" {
+    let bar = GlyphPart { pts: [P { x: 0, y: 0 }, P { x: 1000000, y: 0 }], bar: true }
+    let ring = bar.ring(160000, 888)
+    let (left, right, top, bottom) = (0i64, 0i64, 0i64, 0i64)
+    for p in ring { left = std.num.min(left, p.x); right = std.num.max(right, p.x); top = std.num.min(top, p.y); bottom = std.num.max(bottom, p.y) }
+    assert ring.len() == 28 && top == -80000 && bottom == 80000 && left < -79000 && left >= -80000 && right > 1079000 && right <= 1080000
+    assert ring[0].x > 1000000 && ring[0].y < -79000 && ring[27].x == 1000000 && ring[27].y == -80000 && ring[26].x == 0
+    assert GlyphPart { pts: bar.pts.clone(), bar: false }.ring(160000, 888).len() == 2
 }

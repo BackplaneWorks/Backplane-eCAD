@@ -247,6 +247,9 @@ impl Doc {
             _ if pieces.is_empty() => Ok(vec![]),
             _ if pieces.iter().all(|id| is_sheet_field(*id)) => self.staged_fields(pieces, edit),
             _ if self.are_sheet_pins(pieces) => self.staged_pins(pieces, edit),
+            Edit::MovePad { delta, .. } => self.each_owner(pieces, &mut |owner, ids| {
+                ids.iter().try_for_each(|id| self.shift_pad(owner, *id, *delta))
+            }),
             Edit::Move { delta, .. } | Edit::Drag { delta, .. } => self.with_pieces(pieces, &mut |n| {
                 board_edits::shift(n, *delta);
                 Ok(())
@@ -258,7 +261,7 @@ impl Doc {
     }
     /// Whether this edit knows what to do with pieces.
     pub(super) fn takes_pieces(&self, edit: &Edit) -> R<()> {
-        let fine = matches!(edit, Edit::Move { .. } | Edit::Drag { .. } | Edit::Rotate { .. } | Edit::Delete { .. } | Edit::Flip { .. } | Edit::SetProperty { .. } | Edit::SetProperties { .. } | Edit::Convert { .. } | Edit::Arrange { .. });
+        let fine = matches!(edit, Edit::Move { .. } | Edit::MovePad { .. } | Edit::Drag { .. } | Edit::Rotate { .. } | Edit::Delete { .. } | Edit::Flip { .. } | Edit::Mirrored { .. } | Edit::MirroredAbout { .. } | Edit::SetProperty { .. } | Edit::SetProperties { .. } | Edit::Convert { .. } | Edit::Arrange { .. });
         let board = self.kind == KB_DOC_BOARD;
         if !board {
             let ids: Vec<u64> = crate::editors::shared::touches(edit).0.into_iter().filter(|id| is_piece(*id)).collect();

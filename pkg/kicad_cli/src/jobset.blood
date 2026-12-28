@@ -528,7 +528,12 @@ priv fn board_job(kind: str, settings: std.json.Value, p: Place, board: str) -> 
             let word = j_str(settings, x.0)
             if !word.is_empty() { push_two(mut argv, x.1, word) }
         }
-        if settings.get_view("variant_names") is .Some(all) { for i in 0..all.len() { if all.at_view(i) is .Some(v) { push_two(mut argv, "--variant", v.as_str() ?? "") } } }
+        if settings.get_view("variant_names") is .Some(all) {
+            for i in 0..all.len() { if all.at_view(i) is .Some(v) { push_two(mut argv, "--variant", v.as_str() ?? "") } }
+        } else {
+            let legacy = j_str(settings, "variant")
+            if !legacy.is_empty() { push_two(mut argv, "--variant", legacy) }
+        }
         if !j_bool(settings, "board_metadata", true) { push_two(mut argv, "--board-metadata", "no") }
         if settings.get_view("layers") is .Some(all) && all.len() > 0 {
             let lines: Vec<str> = []
@@ -655,10 +660,10 @@ priv fn solid(settings: std.json.Value, p: Place, board: str) -> Runs {
     let bare = j_bool(settings, "board_only", false) || !j_bool(settings, "export_components", true)
     let fmt = or_word(j_str(settings, "format"), "step")
     if fmt == "unknown" { return .Wrong { msg: "Unknown export format" } }
-    if fmt != "step" && fmt != "stpz" && fmt != "brep" && fmt != "xao" && fmt != "stl" && fmt != "ply" && fmt != "glb" { return .Companion }
+    if fmt != "step" && fmt != "stpz" && fmt != "brep" && fmt != "xao" && fmt != "stl" && fmt != "ply" && fmt != "glb" && fmt != "u3d" && fmt != "pdf" { return .Companion }
     // KiCad knows no usual name for a packed one.
     if fmt == "stpz" && (p.name.is_empty() || p.name.ends_with("/")) { return .Companion }
-    let argv: Vec<str> = ["pcb", "export", fmt.clone(), "--force"]
+    let argv: Vec<str> = ["pcb", "export", if fmt == "pdf" { "3dpdf" } else { fmt.clone() }, "--force"]
     if !j_bool(settings, "export_board_body", true) { argv.push("--no-board-body") }
     if bare { argv.push("--board-only") } else {
         push_on(mut argv, settings, [("subst_models", true, "--subst-models")])
@@ -743,7 +748,7 @@ priv fn schematic_job(kind: str, settings: std.json.Value, p: Place, sheet: str)
         if thinnest != 847 { push_two(mut argv, "--thinnest-line", "$thinnest") }
         if !j_bool(settings, "plot_all", true) { push_two(mut argv, "--one-sheet", j_str(settings, "sheet_path")) }
         if mono { argv.push("--black-and-white") }
-        if fmt != "dxf" && j_bool(settings, "show_hop_over", false) { argv.push("--draw-hop-over") }
+        if !j_bool(settings, "show_hop_over", true) { argv.push("--no-hop-over") }
         if !j_bool(settings, "plot_drawing_sheet", true) { argv.push("--exclude-drawing-sheet") }
         if fmt != "dxf" && !j_bool(settings, "use_background_color", true) { argv.push("--no-background-color") }
         if fmt == "png" {

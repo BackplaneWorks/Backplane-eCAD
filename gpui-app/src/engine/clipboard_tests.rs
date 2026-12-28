@@ -780,3 +780,263 @@ fn a_sheet_is_copied_in_plain_words() {
     assert!(doc.said(&all[4..6]).is_err());
     std::fs::remove_file(&file).unwrap();
 }
+
+#[test]
+fn make_unique_zone_name_matches_kicad_board_rules() {
+    let mut used: HashSet<String> = HashSet::new();
+    assert_eq!(make_unique_zone_name("", &mut used), "");
+    assert!(used.is_empty());
+
+    assert_eq!(make_unique_zone_name("GND_POUR", &mut used), "GND_POUR");
+    assert_eq!(make_unique_zone_name("GND_POUR", &mut used), "GND_POUR_1");
+    assert_eq!(make_unique_zone_name("GND_POUR", &mut used), "GND_POUR_2");
+    // Trailing _<digits> strips suffix and increments root instead of stacking _1_1.
+    assert_eq!(make_unique_zone_name("GND_POUR_1", &mut used), "GND_POUR_3");
+
+    assert_eq!(make_unique_zone_name("PWR_1", &mut used), "PWR_1");
+    assert_eq!(make_unique_zone_name("PWR_1", &mut used), "PWR_2");
+    assert_eq!(make_unique_zone_name("PWR_1", &mut used), "PWR_3");
+
+    // Non-numeric suffix after '_' is kept as part of the root.
+    assert_eq!(make_unique_zone_name("PWR_A", &mut used), "PWR_A");
+    assert_eq!(make_unique_zone_name("PWR_A", &mut used), "PWR_A_1");
+
+    // Trailing underscore with empty suffix is kept as part of the root.
+    assert_eq!(make_unique_zone_name("PWR_", &mut used), "PWR_");
+    assert_eq!(make_unique_zone_name("PWR_", &mut used), "PWR__1");
+
+    // Leading-zero numeric suffix still strips digits and starts at _1.
+    assert_eq!(make_unique_zone_name("BUS_01", &mut used), "BUS_01");
+    assert_eq!(make_unique_zone_name("BUS_01", &mut used), "BUS_1");
+
+    // Gap at _1 is filled first when only _2 is taken.
+    used.insert("GAP_2".to_owned());
+    assert_eq!(make_unique_zone_name("GAP_2", &mut used), "GAP_1");
+    assert_eq!(make_unique_zone_name("GAP_2", &mut used), "GAP_3");
+}
+
+/// Normal board paste deduplicates top-level named zones (matching KiCad's
+/// `BOARD::MakeUniqueZoneName`), leaves unnamed zones and footprint zones alone,
+/// and handles two zones with the same name in a single paste.
+#[test]
+#[ignore = "requires the real Blood library"]
+fn normal_board_paste_deduplicates_top_level_zone_names_only() {
+    let dir = std::env::temp_dir().join(format!("kb-zone-paste-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("zones.kicad_pcb");
+    let zone = |uuid: &str, name: &str, x0: f64| {
+        format!(
+            r#"(zone (net 0) (net_name "") (layer "F.Cu") (uuid "{uuid}") (name "{name}")
+              (hatch edge 0.5) (connect_pads (clearance 0.2)) (min_thickness 0.2)
+              (fill (thermal_gap 0.5) (thermal_bridge_width 0.5))
+              (polygon (pts (xy {x0} 10) (xy {x1} 10) (xy {x1} 15) (xy {x0} 15))))"#,
+            x1 = x0 + 5.0
+        )
+    };
+    let board = format!(
+        r#"(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.0")
+          (general (thickness 1.6)) (paper "A4")
+          (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (5 "F.SilkS" user))
+          (setup (pad_to_mask_clearance 0))
+          (footprint "L:FP" (layer "F.Cu") (uuid "11111111-0000-4000-8000-000000000001") (at 5 10)
+            (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (uuid "11111111-0000-4000-8000-000000000002"))
+            {fp_zone})
+          {z_gnd}
+          {z_pwr}
+          {z_empty})"#,
+        fp_zone = zone("11111111-0000-4000-8000-000000000003", "FP_ZONE", 0.0),
+        z_gnd = zone("11111111-0000-4000-8000-000000000010", "GND_POUR", 20.0),
+        z_pwr = zone("11111111-0000-4000-8000-000000000011", "PWR_1", 30.0),
+        z_empty = zone("11111111-0000-4000-8000-000000000012", "", 40.0),
+    );
+    std::fs::write(&file, board).unwrap();
+    let mut doc = Document::open(&file).unwrap();
+    let before = doc.text().unwrap();
+
+    let id = |d: &mut Document, n: usize| d.find(&format!("11111111-0000-4000-8000-0000000000{n:02}")).unwrap();
+    let ids = [id(&mut doc, 1), id(&mut doc, 10), id(&mut doc, 11), id(&mut doc, 12)];
+    let clip = doc.copy_out(&ids, [0., 0.]).unwrap();
+
+    // Paste twice on the same board.
+    doc.apply(&Edit::Paste { text: clip.clone(), from: [0., 0.], to: [0., 20.], numbers: None }).unwrap();
+    doc.apply(&Edit::Paste { text: clip.clone(), from: [0., 0.], to: [0., 40.], numbers: None }).unwrap();
+
+    let parsed = sexpr::parse(&doc.text().unwrap()).unwrap();
+    let mut top_zones: Vec<String> = parsed.all("zone").map(|z| z.get("name").map(|n| n.arg(0)).unwrap_or_default()).collect();
+    top_zones.sort();
+    assert_eq!(
+        top_zones,
+        vec!["", "", "", "GND_POUR", "GND_POUR_1", "GND_POUR_2", "PWR_1", "PWR_2", "PWR_3"]
+    );
+    let fp_zones: Vec<String> = parsed
+        .all("footprint")
+        .flat_map(|f| f.all("zone"))
+        .map(|z| z.get("name").map(|n| n.arg(0)).unwrap_or_default())
+        .collect();
+    assert_eq!(fp_zones, vec!["FP_ZONE", "FP_ZONE", "FP_ZONE"]);
+
+    // Paste into a fresh empty board: first copy keeps original names, and two same-named
+    // zones in ONE paste deduplicate against each other (DUP -> DUP, DUP_1).
+    let empty_file = dir.join("empty.kicad_pcb");
+    std::fs::write(
+        &empty_file,
+        r#"(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.0")
+          (general (thickness 1.6)) (paper "A4")
+          (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (5 "F.SilkS" user))
+          (setup (pad_to_mask_clearance 0)))"#,
+    )
+    .unwrap();
+    let mut empty_doc = Document::open(&empty_file).unwrap();
+    empty_doc.apply(&Edit::Paste { text: clip, from: [0., 0.], to: [0., 0.], numbers: None }).unwrap();
+    let empty_parsed = sexpr::parse(&empty_doc.text().unwrap()).unwrap();
+    let mut empty_top: Vec<String> = empty_parsed.all("zone").map(|z| z.get("name").map(|n| n.arg(0)).unwrap_or_default()).collect();
+    empty_top.sort();
+    assert_eq!(empty_top, vec!["", "GND_POUR", "PWR_1"]);
+
+    let two_dups_clip = format!(
+        r#"(kicad_pcb (version 20260206) (generator "kicad-blood") (layers (0 "F.Cu" signal))
+          {z1}
+          {z2})"#,
+        z1 = zone("22222222-0000-4000-8000-000000000001", "DUP", 10.0),
+        z2 = zone("22222222-0000-4000-8000-000000000002", "DUP", 20.0),
+    );
+    empty_doc.apply(&Edit::Paste { text: two_dups_clip.clone(), from: [0., 0.], to: [0., 20.], numbers: None }).unwrap();
+    let after_dups = sexpr::parse(&empty_doc.text().unwrap()).unwrap();
+    let mut dup_names: Vec<String> = after_dups
+        .all("zone")
+        .filter_map(|z| z.get("name").map(|n| n.arg(0)).filter(|s| s.starts_with("DUP")))
+        .collect();
+    dup_names.sort();
+    assert_eq!(dup_names, vec!["DUP", "DUP_1"]);
+
+    // Second paste of two DUP zones when DUP and DUP_1 already exist -> DUP_2, DUP_3.
+    empty_doc.apply(&Edit::Paste { text: two_dups_clip, from: [0., 0.], to: [0., 40.], numbers: None }).unwrap();
+    let after_dups2 = sexpr::parse(&empty_doc.text().unwrap()).unwrap();
+    let mut dup_names2: Vec<String> = after_dups2
+        .all("zone")
+        .filter_map(|z| z.get("name").map(|n| n.arg(0)).filter(|s| s.starts_with("DUP")))
+        .collect();
+    dup_names2.sort();
+    assert_eq!(dup_names2, vec!["DUP", "DUP_1", "DUP_2", "DUP_3"]);
+
+    doc.undo().unwrap();
+    doc.undo().unwrap();
+    assert_eq!(doc.text().unwrap(), before);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Duplicate, Arrange (array of 3 + second array + move-only), and CopyZone all use the
+/// shared `make_unique_zone_name` helper, keep footprint zones and empty names untouched,
+/// and undo in one step.
+#[test]
+#[ignore = "requires the real Blood library"]
+fn duplicate_arrange_and_copy_zone_deduplicate_top_level_zone_names_in_one_undo_step() {
+    use crate::editors::tools::Place;
+
+    let dir = std::env::temp_dir().join(format!("kb-zone-d2-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("zones_d2.kicad_pcb");
+    let zone = |uuid: &str, name: &str, x0: f64| {
+        format!(
+            r#"(zone (net 0) (net_name "") (layer "F.Cu") (uuid "{uuid}") (name "{name}")
+              (hatch edge 0.5) (connect_pads (clearance 0.2)) (min_thickness 0.2)
+              (fill (thermal_gap 0.5) (thermal_bridge_width 0.5))
+              (polygon (pts (xy {x0} 10) (xy {x1} 10) (xy {x1} 15) (xy {x0} 15))))"#,
+            x1 = x0 + 5.0
+        )
+    };
+    let board = format!(
+        r#"(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.0")
+          (general (thickness 1.6)) (paper "A4")
+          (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (5 "F.SilkS" user))
+          (setup (pad_to_mask_clearance 0))
+          (footprint "L:FP" (layer "F.Cu") (uuid "11111111-0000-4000-8000-000000000001") (at 5 10)
+            (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (uuid "11111111-0000-4000-8000-000000000002"))
+            {fp_zone})
+          {z_gnd}
+          {z_pwr}
+          {z_empty})"#,
+        fp_zone = zone("11111111-0000-4000-8000-000000000003", "FP_ZONE", 0.0),
+        z_gnd = zone("11111111-0000-4000-8000-000000000010", "GND_POUR", 20.0),
+        z_pwr = zone("11111111-0000-4000-8000-000000000011", "PWR_1", 30.0),
+        z_empty = zone("11111111-0000-4000-8000-000000000012", "", 40.0),
+    );
+    std::fs::write(&file, board).unwrap();
+    let mut doc = Document::open(&file).unwrap();
+    let before = doc.text().unwrap();
+
+    let top_zones = |d: &mut Document| -> Vec<String> {
+        let p = sexpr::parse(&d.text().unwrap()).unwrap();
+        let mut v: Vec<String> = p.all("zone").map(|z| z.get("name").map(|n| n.arg(0)).unwrap_or_default()).collect();
+        v.sort();
+        v
+    };
+    let fp_zones = |d: &mut Document| -> Vec<String> {
+        let p = sexpr::parse(&d.text().unwrap()).unwrap();
+        p.all("footprint")
+            .flat_map(|f| f.all("zone"))
+            .map(|z| z.get("name").map(|n| n.arg(0)).unwrap_or_default())
+            .collect()
+    };
+
+    let fp = doc.find("11111111-0000-4000-8000-000000000001").unwrap();
+    let z_gnd = doc.find("11111111-0000-4000-8000-000000000010").unwrap();
+    let z_pwr = doc.find("11111111-0000-4000-8000-000000000011").unwrap();
+    let z_empty = doc.find("11111111-0000-4000-8000-000000000012").unwrap();
+
+    // 1. Edit::Duplicate: renames top-level named zones, leaves FP_ZONE and "" untouched, 1 undo step.
+    doc.apply(&Edit::Duplicate { ids: vec![fp, z_gnd, z_pwr, z_empty], delta: [0., 15.], numbers: None }).unwrap();
+    assert_eq!(top_zones(&mut doc), vec!["", "", "GND_POUR", "GND_POUR_1", "PWR_1", "PWR_2"]);
+    assert_eq!(fp_zones(&mut doc), vec!["FP_ZONE", "FP_ZONE"]);
+    doc.undo().unwrap();
+    assert_eq!(doc.text().unwrap(), before);
+
+    // 2. Edit::Arrange: array of 3 copies (unique within one array), then a second array of 3 (continues numbering).
+    let at = |dx: f64, dy: f64| Place { delta: [dx, dy], degrees: 0., about: None };
+    let copies1 = vec![
+        (z_gnd, at(10., 0.)),
+        (z_gnd, at(20., 0.)),
+        (z_gnd, at(30., 0.)),
+        (fp, at(10., 0.)),
+        (z_empty, at(10., 0.)),
+    ];
+    doc.apply(&Edit::Arrange { moves: vec![], copies: copies1, renumber: false }).unwrap();
+    assert_eq!(
+        top_zones(&mut doc),
+        vec!["", "", "GND_POUR", "GND_POUR_1", "GND_POUR_2", "GND_POUR_3", "PWR_1"]
+    );
+    assert_eq!(fp_zones(&mut doc), vec!["FP_ZONE", "FP_ZONE"]);
+    let after_arr1 = doc.text().unwrap();
+
+    let copies2 = vec![
+        (z_gnd, at(10., 20.)),
+        (z_gnd, at(20., 20.)),
+        (z_gnd, at(30., 20.)),
+    ];
+    doc.apply(&Edit::Arrange { moves: vec![], copies: copies2, renumber: false }).unwrap();
+    assert_eq!(
+        top_zones(&mut doc),
+        vec!["", "", "GND_POUR", "GND_POUR_1", "GND_POUR_2", "GND_POUR_3", "GND_POUR_4", "GND_POUR_5", "GND_POUR_6", "PWR_1"]
+    );
+    // 1 undo removes the second array cleanly; 2nd undo restores exact initial bytes.
+    doc.undo().unwrap();
+    assert_eq!(doc.text().unwrap(), after_arr1);
+    doc.undo().unwrap();
+    assert_eq!(doc.text().unwrap(), before);
+
+    // 3. Edit::Arrange move-only keeps zone name unchanged.
+    doc.apply(&Edit::Arrange { moves: vec![(z_gnd, at(5., 5.))], copies: vec![], renumber: false }).unwrap();
+    assert_eq!(top_zones(&mut doc), vec!["", "GND_POUR", "PWR_1"]);
+    doc.undo().unwrap();
+    assert_eq!(doc.text().unwrap(), before);
+
+    // 4. Edit::CopyZone onto B.Cu deduplicates via the same shared helper and undoes in 1 step.
+    doc.apply(&Edit::CopyZone { id: z_gnd, delta: [0., 0.], points: None, layer: Some("B.Cu".into()) }).unwrap();
+    assert_eq!(top_zones(&mut doc), vec!["", "GND_POUR", "GND_POUR_1", "PWR_1"]);
+    doc.undo().unwrap();
+    assert_eq!(doc.text().unwrap(), before);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

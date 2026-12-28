@@ -5,7 +5,7 @@ use super::{corners::{Figure, Oval}, tools::Mirror};
 use super::sexpr::{self, Sexpr, atom, list, num, quote};
 use crate::{
     canvas::{self, Item, Rect, Shape, XY},
-    engine::dimensions,
+    engine::{Stamp, dimensions},
     ui::icons::Icon,
 };
 use std::{
@@ -14,8 +14,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod fp_crud;
+pub(crate) use view::flatten_symbol;
 mod view;
-pub use view::{LibraryEditor, LibraryEvent};
+pub use view::{LibraryEditor, LibraryEvent, place_pads};
 
 /// Where a node sits inside its symbol or footprint: `outer` is 0 for a direct child, else the index of the
 /// unit that holds it; `inner` is the index within that list. Neither inner index is ever 0 (the keyword).
@@ -50,6 +52,7 @@ pub enum Tool {
     EllipseArc,
     Polygon,
     Text,
+    TextBox,
     /// In a footprint: from one point to another, and for some where the line goes.
     Dimension(dimensions::Kind),
     /// Click pins or pads in turn to number them.
@@ -73,6 +76,7 @@ impl Tool {
             Self::EllipseArc => Icon::EllipseArc,
             Self::Polygon => Icon::Polygon,
             Self::Text => Icon::Text,
+            Self::TextBox => Icon::TextBox,
             Self::Dimension(_) => Icon::Dimension,
             Self::Number => Icon::Annotate,
             Self::Origin => Icon::Origin,
@@ -82,7 +86,7 @@ impl Tool {
     /// How many points make one, where that is fixed.
     pub fn points(self) -> Option<usize> {
         match self {
-            Self::Rect | Self::Circle | Self::Ellipse => Some(2),
+            Self::Rect | Self::TextBox | Self::Circle | Self::Ellipse => Some(2),
             Self::Arc => Some(3),
             Self::Dimension(kind) => Some(if kind.barred() { 3 } else { 2 }),
             Self::Curve | Self::EllipseArc => Some(4),
@@ -97,13 +101,12 @@ impl Tool {
             (Self::Pin | Self::Text, _) => "Click to place",
             (Self::Line | Self::Polygon, 0) => "Click the first point",
             (Self::Line | Self::Polygon, _) => "Click the next point, double-click or Enter to finish",
-            (Self::Rect, 0) => "Click a corner",
-            (Self::Rect, _) => "Click the opposite corner",
+            (Self::Rect | Self::TextBox, 0) => "Click a corner",
+            (Self::Rect | Self::TextBox, _) => "Click the opposite corner",
             (Self::Circle, 0) => "Click the centre",
             (Self::Circle, _) => "Click the edge",
-            (Self::Arc, 0) => "Click the start",
-            (Self::Arc, 1) => "Click the end",
-            (Self::Arc, _) => "Click a point on the arc",
+            // `Pen::hint` knows more.
+            (Self::Arc, _) => "Click the points of the arc",
             (Self::Curve, 0) => "Click the start",
             (Self::Curve, 1) => "Click the way it sets off",
             (Self::Curve, 2) => "Click the end",
@@ -390,11 +393,20 @@ enum Change {
     Swap(Vec<(usize, Sexpr)>),
     Insert(usize, Sexpr),
     Remove(usize),
+    InsertMany(usize, Vec<Sexpr>),
+    RemoveMany(usize, usize),
+    RenameFootprint { idx: usize, cell: Sexpr, path: PathBuf },
 }
 
 /// A symbol library (one cell per top-level node of the file) or a footprint (one cell: the file).
 pub struct LibDoc {
     pub path: PathBuf,
+    /// The actual file path on disk that `on_disk` and `stamp` belong to; differs from `path`
+    /// only while a loaded footprint has a deferred rename (`pcbnew.ModuleEditor.renameFootprint`).
+    origin_path: PathBuf,
+    /// Remembered Unix permission mode of `origin_path` when opened, so recreating or duplicating
+    /// after `origin_path` disappears preserves permissions instead of falling back to `0600`.
+    origin_mode: Option<u32>,
     cells: Vec<Sexpr>,
     pub symbols: bool,
     /// The file is a list of cells, as symbol libraries are and as the KiCad fork saves footprints.
@@ -405,7 +417,19 @@ pub struct LibDoc {
     saved: u64,
     next: u64,
     on_disk: u64,
+    /// The file when it held that. `None` when it has not been looked at.
+    stamp: Option<Stamp>,
+    /// Which reading of a file this is, as each begins at `state` 0.
+    reading: u64,
 }
+
+fn next_reading() -> u64 {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Never a `state`: what is here was never saved.
+const NEVER: u64 = u64::MAX;
 
 fn digest(bytes: &[u8]) -> u64 {
     let mut h = std::hash::DefaultHasher::new();
@@ -418,7 +442,11 @@ impl LibDoc {
     /// different editor has saved to the chosen path since the picker closed.
     pub fn create_footprint(mut path: PathBuf) -> Result<Self, String> {
         use std::io::Write;
-        if path.extension().and_then(|s| s.to_str()) != Some("kicad_mod") {
+        if !path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("kicad_mod"))
+        {
             path.as_mut_os_string().push(".kicad_mod");
         }
         let name = path.file_stem().and_then(|s| s.to_str()).ok_or("Invalid footprint name")?;
@@ -442,12 +470,22 @@ impl LibDoc {
         let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
         file.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
         file.persist_noclobber(&path).map_err(|e| format!("Cannot create {}: {}", path.display(), e.error))?;
-        Ok(doc)
+        let stamp = Stamp::of(&path);
+        Ok(Self { stamp, ..doc })
     }
 
     pub fn open(path: &Path) -> Result<Self, String> {
+        // From before it was read, so that a change meanwhile is noticed.
+        let stamp = Stamp::of(path);
+        #[cfg(unix)]
+        let origin_mode = {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(path).ok().map(|m| m.permissions().mode() & 0o777)
+        };
+        #[cfg(not(unix))]
+        let origin_mode = None;
         let text = std::fs::read_to_string(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
-        Self::from_text(path, &text)
+        Ok(Self { stamp, origin_mode, ..Self::from_text(path, &text)? })
     }
 
     pub fn from_text(path: &Path, text: &str) -> Result<Self, String> {
@@ -465,6 +503,8 @@ impl LibDoc {
         };
         Ok(Self {
             path: path.into(),
+            origin_path: path.into(),
+            origin_mode: None,
             cells,
             symbols,
             wrapped,
@@ -474,6 +514,8 @@ impl LibDoc {
             saved: 0,
             next: 0,
             on_disk: digest(text.as_bytes()),
+            stamp: None,
+            reading: next_reading(),
         })
     }
 
@@ -488,10 +530,37 @@ impl LibDoc {
         self.cells.get(i)
     }
 
+    pub(crate) fn cells(&self) -> &[Sexpr] {
+        &self.cells
+    }
+
+    pub(crate) fn file_version(&self) -> Option<u32> {
+        let v = if self.wrapped {
+            self.cells.iter().find(|c| c.key() == "version")
+        } else {
+            self.cells.first().and_then(|c| c.get("version"))
+        };
+        v.and_then(|n| n.arg(0).parse::<u32>().ok())
+    }
+
+    pub(crate) fn wrapper_version(&self) -> Option<u32> {
+        (self.wrapped && !self.symbols).then(|| self.file_version()).flatten()
+    }
+
     /// How much wider than written a bold text's lines are: files from 20260826 on have the width of plain ones.
     pub fn heavy(&self) -> f64 {
         let version = if self.wrapped { self.cells.iter().find(|c| c.key() == "version") } else { self.cells[0].get("version") };
         if version.and_then(|v| v.num(0)).is_some_and(|v| v >= 20260826.) { 1.6 } else { 1. }
+    }
+
+    /// Differs after every change, and is as before once that is undone.
+    pub(crate) fn state(&self) -> u64 {
+        self.state
+    }
+
+    /// `state`, and never that of the same file read at another time.
+    pub(crate) fn mark(&self) -> (u64, u64) {
+        (self.reading, self.state)
     }
 
     pub fn dirty(&self) -> bool {
@@ -508,6 +577,20 @@ impl LibDoc {
                 Change::Remove(i)
             }
             Change::Remove(i) => Change::Insert(i, self.cells.remove(i)),
+            Change::InsertMany(i, items) => {
+                let count = items.len();
+                self.cells.splice(i..i, items);
+                Change::RemoveMany(i, count)
+            }
+            Change::RemoveMany(i, count) => {
+                let removed: Vec<Sexpr> = self.cells.drain(i..i + count).collect();
+                Change::InsertMany(i, removed)
+            }
+            Change::RenameFootprint { idx, cell, path } => {
+                let old_cell = std::mem::replace(&mut self.cells[idx], cell);
+                let old_path = std::mem::replace(&mut self.path, path);
+                Change::RenameFootprint { idx, cell: old_cell, path: old_path }
+            }
         }
     }
 
@@ -553,8 +636,58 @@ impl LibDoc {
             if new.is_empty() || new.contains(['/', ':']) {
                 return Err("A symbol's name cannot be empty or contain / or :".into());
             }
-            if self.parts().iter().any(|(_, n)| *n == new) {
+            let new_lower = new.to_lowercase();
+            if self
+                .parts()
+                .iter()
+                .any(|(k, n)| *k != i && n.to_lowercase() == new_lower)
+            {
                 return Err(format!("This library already has a {new}"));
+            }
+            // In an unpacked `.kicad_symdir`, sibling files share one library namespace:
+            // - refuse renaming to a name already used (case-insensitively) by a sibling symbol
+            //   (`symbol_library_manager.cpp:720-733` `SymbolNameInUse`), and
+            // - refuse renaming a base symbol if any sibling `.kicad_sym` extends it.
+            if let Some(dir) = self.origin_path.parent()
+                && dir
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("kicad_symdir"))
+                && let Ok(entries) = std::fs::read_dir(dir)
+            {
+                let cur_canon = std::fs::canonicalize(&self.origin_path).ok();
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if !p
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("kicad_sym"))
+                    {
+                        continue;
+                    }
+                    if p == self.origin_path
+                        || (cur_canon.is_some() && std::fs::canonicalize(&p).ok() == cur_canon)
+                    {
+                        continue;
+                    }
+                    if let Ok(text) = std::fs::read_to_string(&p)
+                        && let Ok(tree) = sexpr::parse(&text)
+                    {
+                        for sym in tree.all("symbol") {
+                            let sib_name = sym.arg(0);
+                            if sib_name.to_lowercase() == new_lower {
+                                return Err(format!(
+                                    "This .kicad_symdir library already has a {sib_name}"
+                                ));
+                            }
+                            if sym.get("extends").is_some_and(|e| e.arg(0) == old) {
+                                return Err(format!(
+                                    "Cannot rename '{old}' while sibling symbol '{sib_name}' in this .kicad_symdir extends it."
+                                ));
+                            }
+                        }
+                    }
+                }
             }
             // Symbols derived from this one name it.
             for (k, c) in self.cells.iter().enumerate() {
@@ -568,6 +701,18 @@ impl LibDoc {
         swap.push((i, after));
         self.commit(Change::Swap(swap));
         Ok(out)
+    }
+
+    pub(crate) fn insert_symbols(&mut self, syms: Vec<Sexpr>) -> Result<usize, String> {
+        if !self.symbols {
+            return Err("A .kicad_mod file holds one footprint".into());
+        }
+        if syms.is_empty() {
+            return Err("No symbols to insert".into());
+        }
+        let start = self.cells.len();
+        self.commit(Change::InsertMany(start, syms));
+        Ok(start)
     }
 
     pub fn add_symbol(&mut self) -> Result<usize, String> {
@@ -599,13 +744,25 @@ impl LibDoc {
             .expect("an endless supply of names")
     }
 
+    fn free_numbered_name(&self, stem: &str) -> String {
+        let names: BTreeSet<String> = self.parts().into_iter().map(|(_, n)| n).collect();
+        (1u32..)
+            .map(|n| format!("{stem}_{n}"))
+            .find(|n| !names.contains(n))
+            .expect("an endless supply of names")
+    }
+
     /// A copy of a symbol, or one derived from it: sharing its drawing, with fields of its own.
     pub fn copy_symbol(&mut self, i: usize, derived: bool) -> Result<usize, String> {
         let Some(old) = self.cells.get(i).filter(|c| self.symbols && c.key() == "symbol") else {
             return Err("There is no symbol to copy".into());
         };
         let mut new = old.clone();
-        let name = self.free_name(&format!("{}_{}", old.arg(0), if derived { "derived" } else { "copy" }));
+        let name = if derived {
+            self.free_name(&format!("{}_derived", old.arg(0)))
+        } else {
+            self.free_numbered_name(&old.arg(0))
+        };
         new.items_mut()[1] = quote(&name);
         super::symbol_editor::SymbolKind.settle(old, &mut new);
         if derived && old.get("extends").is_none() {
@@ -614,6 +771,38 @@ impl LibDoc {
         }
         self.commit(Change::Insert(self.cells.len(), new));
         Ok(self.cells.len() - 1)
+    }
+
+    /// Insert a symbol or replace an existing one with the same name (case-insensitive),
+    /// updating any local `(extends ...)` references if an existing symbol's casing changed.
+    pub fn upsert_symbol(&mut self, cell: Sexpr) -> Result<usize, String> {
+        if !self.symbols || cell.key() != "symbol" {
+            return Err("Only symbols can be saved into a symbol library.".into());
+        }
+        let new_name = cell.arg(0);
+        let new_lower = new_name.to_lowercase();
+        if let Some((idx, old_name)) = self
+            .parts()
+            .into_iter()
+            .find(|(_, n)| n.to_lowercase() == new_lower)
+        {
+            let mut swap = vec![(idx, cell)];
+            if old_name != new_name {
+                for (k, c) in self.cells.iter().enumerate() {
+                    if k != idx && c.get("extends").is_some_and(|e| e.arg(0) == old_name) {
+                        let mut updated = c.clone();
+                        updated.set(list("extends", [quote(&new_name)]));
+                        swap.push((k, updated));
+                    }
+                }
+            }
+            self.commit(Change::Swap(swap));
+            Ok(idx)
+        } else {
+            let idx = self.cells.len();
+            self.commit(Change::Insert(idx, cell));
+            Ok(idx)
+        }
     }
 
     /// The symbol this one is derived from: in this file, or beside it in an unpacked `.kicad_symdir` library.
@@ -642,9 +831,94 @@ impl LibDoc {
         if self.wrapped { Sexpr::List(self.cells.clone()).to_file() } else { self.cells[0].to_file() }
     }
 
+    pub(crate) fn root_sexpr(&self) -> Sexpr {
+        if self.wrapped { Sexpr::List(self.cells.clone()) } else { self.cells[0].clone() }
+    }
+
+    pub(crate) fn origin_path(&self) -> &Path {
+        &self.origin_path
+    }
+
+    pub(crate) fn origin_mode(&self) -> Option<u32> {
+        self.origin_mode
+    }
+
+    /// Stage a deferred rename on the loaded footprint (`pcbnew.ModuleEditor.renameFootprint`,
+    /// `footprint_editor_control.cpp:540-553`). Updates the live footprint ID, matching `Value`,
+    /// and `self.path` as an undoable edit without touching disk until `save()`.
+    pub fn rename_footprint(
+        &mut self,
+        chosen_dest: PathBuf,
+        reserved_stems_lower: &BTreeSet<String>,
+    ) -> Result<(String, bool), String> {
+        if self.symbols {
+            return Err("Rename Footprint is only available in the Footprint Editor.".into());
+        }
+        let (final_dest, new_name, changed) = fp_crud::validate_rename_target(
+            &self.origin_path,
+            &self.path,
+            chosen_dest,
+            reserved_stems_lower,
+        )?;
+        if !changed {
+            return Ok((new_name, false));
+        }
+        let idx = self
+            .parts()
+            .first()
+            .map(|(i, _)| *i)
+            .ok_or_else(|| "No footprint loaded.".to_owned())?;
+        let old_item = {
+            let item = fp_crud::footprint_item_name(&self.cells[idx]);
+            if item.is_empty() {
+                self.path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default()
+                    .to_owned()
+            } else {
+                item
+            }
+        };
+        let new_cell = fp_crud::rewrite_single_footprint(&self.cells[idx], &old_item, &new_name)?;
+        self.commit(Change::RenameFootprint { idx, cell: new_cell, path: final_dest });
+        Ok((new_name, true))
+    }
+
     /// Whether the file no longer holds what was read or saved here.
     pub fn written_elsewhere(&self) -> bool {
-        std::fs::read(&self.path).is_ok_and(|now| digest(&now) != self.on_disk)
+        std::fs::read(&self.origin_path).is_ok_and(|now| digest(&now) != self.on_disk)
+    }
+
+    /// The file as someone else left it since it was read or written here, by its size and time.
+    pub(crate) fn outside(&self) -> Option<Stamp> {
+        Stamp::of(&self.origin_path).filter(|&now| Some(now) != self.stamp)
+    }
+    /// What the file held when it was read or written here, to compare on another thread.
+    pub(crate) fn held(&self) -> u64 {
+        self.on_disk
+    }
+    /// The file read again, or `None` when it still holds `held`.
+    pub(crate) fn reread(path: &Path, held: Option<u64>) -> Result<Option<Self>, String> {
+        let doc = Self::open(path)?;
+        Ok((Some(doc.on_disk) != held).then_some(doc))
+    }
+    /// `seen` was written by someone else, but holds the same as before.
+    pub(crate) fn know(&mut self, seen: Stamp) {
+        self.stamp = Some(seen);
+    }
+    /// The next save may replace `seen`, which someone else wrote, and until then this is unsaved, also
+    /// when every change here is undone. False when the file has been changed again.
+    pub(crate) fn keep_over(&mut self, seen: Stamp) -> bool {
+        if self.outside() != Some(seen) {
+            return false;
+        }
+        let Ok(now) = std::fs::read(&self.origin_path) else { return false };
+        if self.outside() != Some(seen) {
+            return false;
+        }
+        (self.on_disk, self.stamp, self.saved) = (digest(&now), Some(seen), NEVER);
+        true
     }
 
     /// Refuses when someone else changed the file since it was opened, and leaves in `seen` what the file
@@ -652,22 +926,146 @@ impl LibDoc {
     /// With nothing changed the file is left as it is, so its layout is not rewritten for no reason.
     pub fn save(&mut self, seen: &mut Option<u64>) -> Result<(), String> {
         let warned = seen.take();
-        if !self.dirty() && self.path.exists() {
+        if !self.dirty() && self.path == self.origin_path && self.path.exists() {
             return Ok(());
         }
-        let now = std::fs::read(&self.path).map_err(|e| format!("Cannot read {}: {e}", self.path.display()))?;
-        let now = digest(&now);
+        let now = match std::fs::read(&self.origin_path) {
+            Ok(bytes) => digest(&bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Bind recreation confirmation to the exact destination path so undoing or
+                // re-staging a different destination between Saves asks again.
+                let token = {
+                    let mut h = std::hash::DefaultHasher::new();
+                    "missing-origin".hash(&mut h);
+                    self.path.hash(&mut h);
+                    h.finish()
+                };
+                if warned == Some(token) {
+                    let text = self.text();
+                    if self.symbols {
+                        let dest = self.path.clone();
+                        let dir = dest
+                            .parent()
+                            .filter(|p| !p.as_os_str().is_empty())
+                            .unwrap_or(Path::new("."));
+                        let mut tmp = tempfile::NamedTempFile::new_in(dir)
+                            .map_err(|e| format!("Cannot save {}: {e}", dest.display()))?;
+                        std::io::Write::write_all(&mut tmp, text.as_bytes())
+                            .map_err(|e| format!("Cannot save {}: {e}", dest.display()))?;
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            let mode = self.origin_mode.unwrap_or(0o644) | 0o200;
+                            let _ = tmp
+                                .as_file()
+                                .set_permissions(std::fs::Permissions::from_mode(mode));
+                        }
+                        tmp.as_file()
+                            .sync_all()
+                            .map_err(|e| format!("Cannot save {}: {e}", dest.display()))?;
+                        tmp.persist_noclobber(&dest)
+                            .map_err(|e| format!("Cannot save {}: {}", dest.display(), e.error))?;
+                    } else {
+                        fp_crud::write_new_footprint_noclobber(&self.path, &text, self.origin_mode)?;
+                    }
+                    self.origin_path = self.path.clone();
+                    self.stamp = Stamp::of(&self.path);
+                    self.on_disk = digest(text.as_bytes());
+                    self.saved = self.state;
+                    return Ok(());
+                }
+                *seen = Some(token);
+                return Err(format!(
+                    "{} no longer exists on disk. Save again to write {} anew.",
+                    self.origin_path.display(),
+                    self.path.display()
+                ));
+            }
+            Err(e) => return Err(format!("Cannot read {}: {e}", self.origin_path.display())),
+        };
         if now != self.on_disk && warned != Some(now) {
             *seen = Some(now);
-            return Err(format!("{} changed on disk since it was opened", self.path.display()));
+            return Err(format!("{} changed on disk since it was opened", self.origin_path.display()));
+        }
+        if self.path != self.origin_path {
+            let text = self.text();
+            let warning = fp_crud::persist_renamed_footprint(
+                &self.origin_path,
+                &self.path,
+                &text,
+                self.origin_mode,
+            )?;
+            self.origin_path = self.path.clone();
+            self.stamp = Stamp::of(&self.path);
+            self.on_disk = digest(text.as_bytes());
+            self.saved = self.state;
+            if let Some(w) = warning {
+                return Err(w);
+            }
+            return Ok(());
         }
         self.save_as(&self.path.clone())
+    }
+
+    /// True when any symbol in this library has `(extends "<parent>")` whose `<parent>` is not
+    /// present in this file (e.g. a single-symbol file inside a `.kicad_symdir` unpacked library).
+    pub fn has_external_extends(&self) -> bool {
+        if !self.symbols {
+            return false;
+        }
+        let local: BTreeSet<String> = self
+            .cells
+            .iter()
+            .filter(|c| c.key() == "symbol")
+            .map(|c| c.arg(0))
+            .collect();
+        self.cells
+            .iter()
+            .filter(|c| c.key() == "symbol")
+            .filter_map(|c| c.get("extends").map(|e| e.arg(0)))
+            .any(|parent| !parent.is_empty() && !local.contains(&parent))
     }
 
     pub fn save_as(&mut self, path: &Path) -> Result<(), String> {
         let text = self.text();
         crate::engine::persist(path, text.as_bytes()).map_err(|e| format!("Cannot save {}: {e}", path.display()))?;
         self.path = path.into();
+        self.origin_path = path.into();
+        self.stamp = Stamp::of(path);
+        self.on_disk = digest(text.as_bytes());
+        self.saved = self.state;
+        Ok(())
+    }
+
+    /// Atomic no-clobber Save As (used when `.kicad_sym` was auto-appended so an existing file
+    /// cannot be silently replaced even under a concurrent race). Updates `LibDoc` state only on
+    /// success and preserves permissions instead of `NamedTempFile`'s `0600`.
+    pub fn save_as_noclobber(&mut self, path: &Path) -> Result<(), String> {
+        let text = self.text();
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)
+            .map_err(|e| format!("Cannot save {}: {e}", path.display()))?;
+        std::io::Write::write_all(&mut tmp, text.as_bytes())
+            .map_err(|e| format!("Cannot save {}: {e}", path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = self.origin_mode.unwrap_or(0o644) | 0o200;
+            let _ = tmp
+                .as_file()
+                .set_permissions(std::fs::Permissions::from_mode(mode));
+        }
+        tmp.as_file()
+            .sync_all()
+            .map_err(|e| format!("Cannot save {}: {e}", path.display()))?;
+        tmp.persist_noclobber(path)
+            .map_err(|e| format!("Cannot save {}: {}", path.display(), e.error))?;
+        self.path = path.into();
+        self.origin_path = path.into();
+        self.stamp = Stamp::of(path);
         self.on_disk = digest(text.as_bytes());
         self.saved = self.state;
         Ok(())
@@ -688,6 +1086,59 @@ pub fn transform(n: &mut Sexpr, f: &dyn Fn(XY) -> XY, degrees: f64) {
     let kind = n.key().to_string();
     if kind == "dimension" {
         return dimensions::carry(n, f, degrees);
+    }
+    if kind == "text_box" {
+        let corners = if let (Some(at), Some(sz)) = (n.xy("at"), n.xy("size")) {
+            Some((at, [at[0] + sz[0], at[1] + sz[1]]))
+        } else if let (Some(s), Some(e)) = (n.xy("start"), n.xy("end")) {
+            Some((s, e))
+        } else {
+            None
+        };
+        if let Some((c0, c1)) = corners {
+            let p0 = f(c0);
+            let p1 = f(c1);
+            let x0 = p0[0].min(p1[0]);
+            let y_top = p0[1].max(p1[1]);
+            let w = (p1[0] - p0[0]).abs();
+            let h = -(p1[1] - p0[1]).abs();
+            let old_angle = n.get("at").and_then(|a| a.num(2)).unwrap_or(0.);
+            let toggle = degrees != 0. && ((degrees / 90.).round() as i32).abs() % 2 == 1;
+            let new_angle = if toggle {
+                if (old_angle.rem_euclid(180.) - 90.).abs() < 1. { 0. } else { 90. }
+            } else {
+                old_angle
+            };
+            // Remove legacy `(start ...)` / `(end ...)` because KiCad's parser prioritizes
+            // `end` over `size` (`sch_io_kicad_sexpr_parser.cpp:2601`).
+            n.items_mut().retain(|c| !matches!(c.key(), "start" | "end"));
+            let at_node = list("at", [num(x0), num(y_top), num(new_angle)]);
+            let size_node = list("size", [num(w), num(h)]);
+            let insert_at = if matches!(n.items().get(1), Some(Sexpr::Atom(tok)) if tok == "private")
+            {
+                3
+            } else {
+                2
+            }
+            .min(n.items().len());
+            if let Some(a) = n.get_mut("at") {
+                *a = at_node;
+            } else {
+                n.items_mut().insert(insert_at, at_node);
+            }
+            if let Some(s) = n.get_mut("size") {
+                *s = size_node;
+            } else {
+                let pos = n
+                    .items()
+                    .iter()
+                    .position(|c| c.key() == "at")
+                    .map_or(insert_at, |i| i + 1)
+                    .min(n.items().len());
+                n.items_mut().insert(pos, size_node);
+            }
+            return;
+        }
     }
     // Free text in a symbol stores tenths of a degree.
     let unit = if kind == "text" { 10. } else { 1. };
@@ -749,6 +1200,24 @@ pub fn mirror(n: &mut Sexpr, c: XY, vertical: bool) {
         p
     };
     transform(n, &|p| flip(p, c), 0.);
+    if n.key() == "text_box" {
+        let angle = n.get("at").and_then(|a| a.num(2)).unwrap_or(0.);
+        let is_vertical = (angle.rem_euclid(180.) - 90.).abs() < 1.;
+        // KiCad sch_textbox.cpp:279-369: horizontal mirror swaps left/right only for
+        // horizontal text; vertical mirror swaps left/right only for vertical text.
+        if vertical == is_vertical {
+            if let Some(j) = n.get_mut("effects").and_then(|e| e.get_mut("justify")) {
+                for tok in j.items_mut().iter_mut().skip(1) {
+                    match tok.text().as_str() {
+                        "left" => *tok = atom("right"),
+                        "right" => *tok = atom("left"),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        return;
+    }
     crate::engine::ellipses::mirror(n, if vertical { Mirror::Vertical } else { Mirror::Horizontal });
     let (pad, pin) = (n.key() == "pad", n.key() == "pin");
     if let Some(at) = n.get_mut("at").filter(|_| pad || pin) {
@@ -834,6 +1303,11 @@ impl Pen {
     /// Text as the font of its item `n` has it: bold, italic, lines of another width, wide or narrow, mirrored.
     /// `heavy` is the file's `LibDoc::heavy`.
     pub fn words(&mut self, (id, color): (u64, u32), at: XY, n: &Sexpr, text: &str, angle: f64, heavy: f64) {
+        self.words_with_fonts((id, color), at, n, text, angle, heavy, "");
+    }
+
+    /// Like `words`, also supplying any `(embedded_files ...)` containing embedded fonts from the library or part.
+    pub fn words_with_fonts(&mut self, (id, color): (u64, u32), at: XY, n: &Sexpr, text: &str, angle: f64, heavy: f64, fonts: &str) {
         let (h, just, _) = effects(n);
         let just: Vec<_> = just.iter().map(String::as_str).collect();
         let font = n.at(&["effects", "font"]);
@@ -844,6 +1318,22 @@ impl Pen {
         // As KiCad: a fifth of a letter's width when bold, else an eighth, and never more than a quarter.
         let times = if on("bold") && font.is_none_or(|f| f.get("face").is_none()) { heavy } else { 1. };
         let thick = thick.map_or(wide / if on("bold") { 5. } else { 8. }, |t| t * times).min(wide.min(h) / 4.);
+        if let Some(face) = font.and_then(|f| f.get("face")).map(|f| f.arg(0)).filter(|f| !f.is_empty() && f != "KiCad Font") {
+            let hjust = if just.contains(&"left") { -1 } else if just.contains(&"right") { 1 } else { 0 };
+            let vjust = if just.contains(&"top") { -1 } else if just.contains(&"bottom") { 1 } else { 0 };
+            let spacing = font.and_then(|f| f.get("line_spacing")).and_then(|s| s.num(0)).filter(|&v| v > 0.).unwrap_or(1.);
+            if let Some((rings, bars)) = crate::engine::Reader::outline_text(
+                at, text, &face, wide, h, angle, hjust, vjust, on("bold"), on("italic"), mirror, spacing, fonts,
+            ) {
+                for ring in rings {
+                    self.push(id, color, Shape::Polygon(ring.into(), canvas::INK_FILL));
+                }
+                if !bars.is_empty() {
+                    self.push(id, color, Shape::Strokes(bars.into(), thick, h, String::new()));
+                }
+                return;
+            }
+        }
         // Letters lean by their height, however wide they are.
         let tilt = if on("italic") { h / wide / 8. } else { 0. };
         let (s, c) = angle.to_radians().sin_cos();
@@ -1055,6 +1545,43 @@ pub fn effects(n: &Sexpr) -> (f64, Vec<String>, bool) {
     (h, words.unwrap_or_default(), n.flag("hide") || e.is_some_and(|e| e.flag("hide")))
 }
 
+/// Collect `(embedded_files ...)` font entries from `cell`, its derived base (if any), and top-level library cells.
+/// Returns an empty string when no `(type font)` entry is present.
+pub fn embedded_fonts(doc: &LibDoc, cell: &Sexpr) -> String {
+    let mut seen = std::collections::HashSet::new();
+    let mut files = vec![];
+    let mut collect_ef = |ef: &Sexpr| {
+        for f in ef.all("file") {
+            let has_data = f.get("data").is_some_and(|d| d.items()[1..].iter().any(|p| !p.text().is_empty()));
+            if has_data && f.get("type").is_some_and(|t| t.arg(0) == "font") {
+                let name = f.get("name").map(|n| n.arg(0)).unwrap_or_default();
+                if seen.insert(name) {
+                    files.push(f.clone());
+                }
+            }
+        }
+    };
+    if let Some(ef) = cell.get("embedded_files") {
+        collect_ef(ef);
+    }
+    if cell.get("extends").is_some()
+        && let Some(base) = doc.base(cell)
+        && let Some(ef) = base.get("embedded_files")
+    {
+        collect_ef(ef);
+    }
+    for top in &doc.cells {
+        if top.key() == "embedded_files" {
+            collect_ef(top);
+        }
+    }
+    if files.is_empty() {
+        String::new()
+    } else {
+        list("embedded_files", files).compact()
+    }
+}
+
 pub fn font(h: f64) -> Sexpr {
     list("effects", [list("font", [list("size", [num(h), num(h)])])])
 }
@@ -1222,4 +1749,206 @@ fn letters_of_a_footprint() {
     let lines = items.iter().filter_map(|i| if let Shape::Strokes(l, w, ..) = &i.shape { Some((l, w)) } else { None });
     let text: Vec<String> = lines.flat_map(|(l, w)| l.iter().map(move |l| format!("{w} {}", l.iter().map(|p| format!("{} {}", p[0], p[1])).collect::<Vec<_>>().join(" ")))).collect();
     std::fs::write(path.with_extension("letters"), text.join("\n")).unwrap();
+}
+
+#[test]
+#[ignore = "requires the real Blood library"]
+fn outline_font_text_renders_glyph_polygons_in_library_editor() {
+    let outline_node = sexpr::parse(r#"(text "A" (at 0 0 0) (effects (font (face "DejaVu Sans") (size 2 2))))"#).unwrap();
+    let mut pen = Pen { items: vec![], y: -1. };
+    pen.words((1, 0xffffffff), [10., 20.], &outline_node, "A", 0., 1.);
+    assert!(
+        pen.items.iter().any(|i| matches!(&i.shape, Shape::Polygon(pts, w) if canvas::is_ink_fill(*w) && pts.len() >= 3)),
+        "expected outline glyph polygons, got {:?}",
+        pen.items.iter().map(|i| &i.shape).collect::<Vec<_>>()
+    );
+
+    let stroke_node = sexpr::parse(r#"(text "A" (at 0 0 0) (effects (font (face "KiCad Font") (size 2 2))))"#).unwrap();
+    let mut pen2 = Pen { items: vec![], y: -1. };
+    pen2.words((2, 0xffffffff), [10., 20.], &stroke_node, "A", 0., 1.);
+    assert!(pen2.items.iter().all(|i| matches!(&i.shape, Shape::Strokes(..))));
+}
+
+#[test]
+fn embedded_fonts_collects_font_files_from_cell_base_and_library_root() {
+    let text = r#"(kicad_symbol_lib (version 20241209)
+        (symbol "Base"
+            (embedded_files
+                (file (name "shared.ttf") (type font) (data |BASE|))
+                (file (name "base.ttf") (type font) (data |ONLYBASE|))
+                (file (name "fallback.ttf") (type font) (data |BASEFALLBACK|))
+                (file (name "pic.png") (type other) (data |PNG|))
+            )
+        )
+        (symbol "Derived" (extends "Base")
+            (embedded_files
+                (file (name "shared.ttf") (type font) (data |CHILD|))
+                (file (name "fallback.ttf") (type font))
+                (file (name "nodata.ttf") (type font) (data))
+            )
+        )
+        (embedded_files
+            (file (name "root.ttf") (type font) (data |ROOT|))
+        )
+    )"#;
+    let tree = sexpr::parse(text).unwrap();
+    let doc = LibDoc {
+        path: PathBuf::from("demo.kicad_sym"),
+        origin_path: PathBuf::from("demo.kicad_sym"),
+        origin_mode: None,
+        cells: tree.items().to_vec(),
+        symbols: true,
+        wrapped: true,
+        undo: vec![],
+        redo: vec![],
+        state: 0,
+        saved: 0,
+        next: 1,
+        on_disk: 0,
+        stamp: None,
+        reading: next_reading(),
+    };
+    let derived = doc.cells.iter().find(|c| c.key() == "symbol" && c.arg(0) == "Derived").unwrap();
+    let out = embedded_fonts(&doc, derived);
+    assert!(out.contains("shared.ttf") && out.contains("|CHILD|") && !out.contains("|BASE|"));
+    assert!(out.contains("base.ttf") && out.contains("root.ttf"));
+    assert!(out.contains("fallback.ttf") && out.contains("|BASEFALLBACK|"));
+    assert!(!out.contains("nodata.ttf"));
+    assert!(!out.contains("pic.png"));
+}
+
+#[test]
+fn copy_symbol_picks_next_numbered_suffix_and_preserves_extends_and_create_footprint_case() {
+    let text = r#"(kicad_symbol_lib (version 20241209)
+        (symbol "Base"
+            (symbol "Base_1_1" (pin input line (at 0 0 0) (length 2.54) (name "A") (number "1")))
+        )
+        (symbol "X" (extends "Base"))
+        (symbol "X_1" (extends "Base"))
+    )"#;
+    let mut doc = LibDoc::from_text(Path::new("dup.kicad_sym"), text).unwrap();
+    let x_idx = doc.parts().into_iter().find(|(_, n)| n == "X").unwrap().0;
+    let dup_idx = doc.copy_symbol(x_idx, false).unwrap();
+    let dup = doc.cell(dup_idx).unwrap();
+    assert_eq!(dup.arg(0), "X_2");
+    assert_eq!(dup.get("extends").unwrap().arg(0), "Base");
+
+    let dir = std::env::temp_dir().join(format!("kb_fp_case_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let upper = dir.join("Foo.KICAD_MOD");
+    let _ = std::fs::remove_file(&upper);
+    let fp_doc = LibDoc::create_footprint(upper.clone()).unwrap();
+    assert_eq!(fp_doc.path, upper);
+    assert!(upper.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn save_as_noclobber_and_external_extends_detection() {
+    let ext_text = r#"(kicad_symbol_lib (version 20241209)
+        (symbol "Leaf" (extends "MissingParent"))
+    )"#;
+    let ext_doc = LibDoc::from_text(Path::new("Lib.kicad_symdir/Leaf.kicad_sym"), ext_text).unwrap();
+    assert!(ext_doc.has_external_extends());
+
+    let self_contained = r#"(kicad_symbol_lib (version 20241209)
+        (symbol "Base" (property "Reference" "U"))
+        (symbol "Leaf" (extends "Base"))
+    )"#;
+    let dir = std::env::temp_dir().join(format!("kb_save_noclobber_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("Src.kicad_sym");
+    let existing = dir.join("Existing.kicad_sym");
+    let fresh = dir.join("Fresh.kicad_sym");
+    std::fs::write(&src, self_contained).unwrap();
+    std::fs::write(&existing, "external-bytes").unwrap();
+
+    let mut doc = LibDoc::open(&src).unwrap();
+    assert!(!doc.has_external_extends());
+    // Refuses to clobber existing file and keeps doc state & existing bytes untouched.
+    assert!(doc.save_as_noclobber(&existing).is_err());
+    assert_eq!(std::fs::read_to_string(&existing).unwrap(), "external-bytes");
+    assert_eq!(doc.path, src);
+    // Succeeds on fresh path and updates doc path.
+    doc.save_as_noclobber(&fresh).unwrap();
+    assert_eq!(doc.path, fresh);
+    assert!(fresh.exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777;
+        assert_ne!(mode, 0o600);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn refuses_renaming_symdir_base_extended_by_sibling_file() {
+    let dir = std::env::temp_dir().join(format!("kb_symdir_rename_{}.kicad_symdir", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let base_path = dir.join("Base.kicad_sym");
+    let leaf_path = dir.join("Leaf.kicad_sym");
+    std::fs::write(
+        &base_path,
+        r#"(kicad_symbol_lib (version 20241209) (symbol "Base" (property "Reference" "U")))"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &leaf_path,
+        r#"(kicad_symbol_lib (version 20241209) (symbol "Leaf" (extends "Base")))"#,
+    )
+    .unwrap();
+
+    let mut base_doc = LibDoc::open(&base_path).unwrap();
+    let idx = base_doc.parts()[0].0;
+    let err = base_doc
+        .edit(&crate::editors::symbol_editor::SymbolKind, idx, |c| {
+            c.items_mut()[1] = quote("BaseRenamed");
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(err.contains("Leaf") && err.contains(".kicad_symdir"), "unexpected error: {err}");
+
+    // Sibling name collision (case-insensitive) in .kicad_symdir is refused even with no extends.
+    let other_path = dir.join("Other.kicad_sym");
+    std::fs::write(
+        &other_path,
+        r#"(kicad_symbol_lib (version 20241209) (symbol "Other" (property "Reference" "U")))"#,
+    )
+    .unwrap();
+    let mut leaf_doc = LibDoc::open(&leaf_path).unwrap();
+    let leaf_idx = leaf_doc.parts()[0].0;
+    assert!(leaf_doc
+        .edit(&crate::editors::symbol_editor::SymbolKind, leaf_idx, |c| {
+            c.items_mut()[1] = quote("other");
+            Ok(())
+        })
+        .is_err());
+
+    // Packed library: A + B refuses A -> b, while allowing case-only self-rename A -> a.
+    let mut packed = LibDoc::from_text(
+        Path::new("packed.kicad_sym"),
+        r#"(kicad_symbol_lib (version 20241209)
+            (symbol "A" (property "Reference" "U"))
+            (symbol "B" (property "Reference" "U"))
+        )"#,
+    )
+    .unwrap();
+    let a_idx = packed.parts()[0].0;
+    assert!(packed
+        .edit(&crate::editors::symbol_editor::SymbolKind, a_idx, |c| {
+            c.items_mut()[1] = quote("b");
+            Ok(())
+        })
+        .is_err());
+    packed
+        .edit(&crate::editors::symbol_editor::SymbolKind, a_idx, |c| {
+            c.items_mut()[1] = quote("a");
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(packed.cell(a_idx).unwrap().arg(0), "a");
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -2,6 +2,9 @@
 /// the file, then taken out and put back whenever their boxes may have changed.
 namespace kicad_plot
 
+/// What a sheet says it was written by when it was read from a file of KiCad 5 or before.
+pub const OLD_SHEET: str = "eeschema_legacy"
+
 /// The number of a dot among KiCad's kinds.
 const DOT: i64 = 7
 
@@ -53,15 +56,32 @@ fn number_of(kind: str) -> Option<i64> {
 }
 
 /// The width of a wire or bus before KiCad knows its net.
-fn line_pen(x: kicad_sexpr.Tree) -> i64 {
+fn line_pen(x: kicad_sexpr.Tree, d: Drawing) -> i64 {
     let own = stroke_of(x).width
-    if own > 0 { own } else if x.head() == "bus" { 3048 } else { 1524 }
+    if own > 0 { own } else { d.first_pen(x.head() == "bus") }
 }
 
-fn line_room(a: P, b: P, pen: i64) -> Room {
+fn line_box(a: P, b: P, pen: i64) -> Box {
     let r = box_of(a, b)
     let half = pen / 2
-    room_of(11, Box { x: r.x - half, y: r.y - half, w: r.w + 2 * half + 1, h: r.h + 2 * half + 1 }.grown(pen))
+    Box { x: r.x - half, y: r.y - half, w: r.w + 2 * half + 1, h: r.h + 2 * half + 1 }
+}
+
+fn line_room(a: P, b: P, pen: i64) -> Room { room_of(11, line_box(a, b, pen).grown(pen)) }
+
+// The box KiCad gives what stands at the end of a line.
+fn Ending.box(e: Ending, at: P, angle: f64, line: i64) -> Option<Box> {
+    if e.kind == 'n' { return .None }
+    let pts = e.outline(at, angle, line)
+    .Some(box_around(pts).grown((if e.pen > 0 { e.pen } else if e.kind == 'o' { line } else { 0 }) / 2))
+}
+
+fn ended_room(x: kicad_sexpr.Tree, a: P, b: P, pen: i64) -> Room fails { Unsupported } {
+    let area = line_box(a, b, pen)
+    let along = bearing_of(a, b)
+    if read_ending(x, "start_shape")?.box(a, along + 180.0, pen) is .Some(e) { area = area.join(e) }
+    if read_ending(x, "end_shape")?.box(b, along, pen) is .Some(e) { area = area.join(e) }
+    room_of(11, area.grown(pen))
 }
 
 fn turned_box(b: Box, about: P, angle: f64) -> Box {
@@ -152,6 +172,7 @@ fn Plotter.label_room(mut p: Plotter, x: kicad_sexpr.Tree, kind: str, model: ees
 fn Plotter.with_fields(mut p: Plotter, x: kicad_sexpr.Tree, first: Box, by: P, model: eeschema.erc.Model) -> Box fails { Unsupported } {
     let area = first
     for f in x.items() {
+        // SCH_LABEL_BASE::GetBoundingBox leaves out an empty field, even one that is drawn with its name.
         if f is .Atom(_) || f.head() != "property" || f.arg(1).is_empty() || is_refs(f) { continue }
         let e = effects_of(f, p.version, p.font)?
         if e.hide || has_word(f, "hide") { continue }
@@ -164,7 +185,7 @@ fn Plotter.with_fields(mut p: Plotter, x: kicad_sexpr.Tree, first: Box, by: P, m
 fn Plotter.sheet_room(mut p: Plotter, x: kicad_sexpr.Tree, model: eeschema.erc.Model) -> Box fails { Unsupported } {
     let at = point(x, "at")
     let own = stroke_of(x).width
-    let pen = if own > 0 { own } else { p.d.line }
+    let pen = if own > 0 { own } else { p.d.own_line }
     let area = box_of(at, plus(at, point(x, "size"))).grown(pen / 2)
     let id = eeschema.erc.lower(x.value("uuid", 0))
     let n: u64 = 0
@@ -205,8 +226,9 @@ fn Plotter.item_room(mut p: Plotter, x: kicad_sexpr.Tree, model: eeschema.erc.Mo
     if kind == "wire" || kind == "bus" || kind == "polyline" {
         let pts = read_points(x, false)?
         if pts.len() < 2 { fail Unsupported { what: plot_problem(x, "missing endpoints") } }
+        if kind != "polyline" { return .Some(line_room(pts[0], pts[1], line_pen(x, p.d))) }
         let own = stroke_of(x).width
-        return .Some(line_room(pts[0], pts[1], if kind != "polyline" { line_pen(x) } else if own > 0 { own } else { p.d.line }))
+        return .Some(ended_room(x, pts[0], pts[1], if own > 0 { own } else { p.d.own_line })?)
     }
     .Some(room_of(n, match kind {
         "symbol" => p.symbol_room(x, model, early)?
@@ -217,13 +239,12 @@ fn Plotter.item_room(mut p: Plotter, x: kicad_sexpr.Tree, model: eeschema.erc.Mo
         }
         "junction" => spot.grown(p.dot_reach(x))
         "no_connect" => {
-            let pen = high(p.d.line, 1)
+            let pen = high(p.d.own_line, 1)
             spot.grown((pen + 12192) / 2 + pen)
         }
         "bus_entry" => {
             if x.find("at").is_none() || x.find("size").is_none() { fail Unsupported { what: plot_problem(x, "missing position or size") } }
-            let own = stroke_of(x).width
-            let pen = if own > 0 { own } else { 1524 }
+            let pen = line_pen(x, p.d)
             box_of(at, plus(at, point(x, "size"))).grown(pen / 2 + 1 + pen)
         }
         "text" => {
@@ -322,7 +343,8 @@ fn Plotter.loaded(mut p: Plotter, root: kicad_sexpr.Tree, model: eeschema.erc.Mo
         }
         if kind == "group" { groups.push(x.clone()) } else if p.item_room(p.seen(x), model, true, false)? is .Some(r) { let _ = t.put(x, r) }
     }
-    p.symbols_again(mut t, model)?
+    let legacy = root.value("generator", 0) == OLD_SHEET
+    if !legacy { p.symbols_again(mut t, model)? }
     p.bare = false
     for i in t.shelf.items() {
         if !p.faces { break }
@@ -330,11 +352,11 @@ fn Plotter.loaded(mut p: Plotter, root: kicad_sexpr.Tree, model: eeschema.erc.Mo
         if p.item_room(t.items[i].clone(), model, false, false)? is .Some(r) { t.renew(i, r) }
     }
     for x in groups { if p.item_room(x, model, true, false)? is .Some(r) { let _ = t.put(x, r) } }
-    p.symbols_again(mut t, model)?
+    if legacy { p.symbols_at_once(mut t, model)? } else { p.symbols_again(mut t, model)? }
     p.early = false
     if opening { p.loading = false; return t }
     let ends = p.pin_ends(items, model)?
-    let joined = opened(mut t, ends, p.old, high(p.dot_size() / 2, 1))?
+    let joined = opened(mut t, ends, p.d, p.old, high(p.dot_size() / 2, 1))?
     p.labels_again(mut t, model)?
     for i in joined { t.renew(i, t.rooms[i].clone()) }
     p.labels_again(mut t, model)?
@@ -418,6 +440,20 @@ fn Plotter.symbols_again(mut p: Plotter, mut t: SheetTree, model: eeschema.erc.M
     }
 }
 
+/// Takes all symbols of an old sheet out before it puts any back, when KiCad has found what they look like.
+fn Plotter.symbols_at_once(mut p: Plotter, mut t: SheetTree, model: eeschema.erc.Model) fails { Unsupported } {
+    let all: Vec<u64> = []
+    for i in t.shelf.items() { if t.items[i].head() == "symbol" { all.push(i) } }
+    for i in all { t.take_out(i) }
+    for i in all {
+        if p.item_room(t.items[i].clone(), model, false, false)? is .Some(r) {
+            t.known.insert("$i", r.clone())
+            t.rooms[i] = r
+        }
+        t.shelf.add(t.rooms[i], i)
+    }
+}
+
 /// What a file holds besides the items of its sheet.
 priv const UNDRAWN: [str; 15] = [
     "version", "generator", "generator_version", "uuid", "paper", "title_block", "lib_symbols", "sheet_instances", "symbol_instances"
@@ -429,8 +465,16 @@ priv const UNDRAWN: [str; 15] = [
 fn SheetTree.text_ids(t: SheetTree) -> Vec<str> {
     let out: Vec<str> = []
     for i in t.shelf.items() {
-        if t.items[i].head() is "text" | "text_box" { out.push(eeschema.erc.lower(t.items[i].value("uuid", 0))) }
+        if t.items[i].head() is "text" | "text_box" | "hierarchical_label" | "group" { out.push(eeschema.erc.lower(t.items[i].value("uuid", 0))) }
     }
+    out
+}
+
+/// Where the texts, hierarchical labels and groups of a schematic's files stand in KiCad's tree, by "file id".
+/// Empty where that is not known.
+pub fn held_order(path: str, texts: Map<str, str>) -> Map<str, u64> needs { std.sys.Fs } {
+    let out: Map<str, u64> = Map.new()
+    for o in spice_text_order(path, texts) { for k in 0..o.ids.len() { out.insert("${o.file} ${o.ids[k]}", k) } }
     out
 }
 
@@ -442,4 +486,14 @@ pub fn spice_text_order(path: str, texts: Map<str, str>) -> Vec<eeschema.sim.Tex
         if page.text_ids.len() > 1 { out.push(eeschema.sim.TextOrder { file: page.file.clone(), ids: page.text_ids.clone() }) }
     }
     out
+}
+
+test "an arrow makes the box of a line larger" {
+    let (a, b) = (P { x: 0, y: 0 }, P { x: 100000, y: 0 })
+    let plain = kicad_sexpr.tree("(polyline)")?
+    let e = kicad_sexpr.tree("(polyline (end_shape arrow (length 1) (width 2)))")?
+    assert ended_room(plain, a, b, 1524)?.hi == line_room(a, b, 1524).hi
+    let r = ended_room(e, a, b, 1524)?
+    let want = room_of(11, Box { x: -762, y: -10000, w: 101525, h: 20000 }.grown(1524))
+    assert r.lo == want.lo && r.hi == want.hi
 }

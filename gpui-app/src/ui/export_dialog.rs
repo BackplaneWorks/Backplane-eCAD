@@ -18,6 +18,9 @@ pub enum ExportFormat {
     Ipc2581,
     IpcD356,
     GenCad,
+    Odb,
+    Hyperlynx,
+    SpecctraDsn,
     Pdf,
     Svg,
     Dxf,
@@ -45,6 +48,9 @@ impl ExportFormat {
             Self::Ipc2581,
             Self::IpcD356,
             Self::GenCad,
+            Self::Odb,
+            Self::Hyperlynx,
+            Self::SpecctraDsn,
             Self::Pdf,
             Self::Svg,
             Self::Dxf,
@@ -69,7 +75,12 @@ impl ExportFormat {
             Self::ExcellonDrill => Icon::Via,
             Self::BomCsv | Self::Stats => Icon::Bom,
             Self::PositionCpl => Icon::PlaceFootprint,
-            Self::Ipc2581 | Self::IpcD356 | Self::GenCad => Icon::Export,
+            Self::Ipc2581
+            | Self::IpcD356
+            | Self::GenCad
+            | Self::Odb
+            | Self::Hyperlynx
+            | Self::SpecctraDsn => Icon::Export,
             Self::Pdf => Icon::Print,
             Self::Svg | Self::Dxf => Icon::Image,
             Self::Stackup => Icon::Layers,
@@ -95,6 +106,9 @@ impl ExportFormat {
             Self::Ipc2581 => "IPC-2581 Fabrication (.xml)",
             Self::IpcD356 => "IPC-D-356 Netlist Test (.d356)",
             Self::GenCad => "GenCAD Assembly (.cad)",
+            Self::Odb => "ODB++ Fabrication (.zip)",
+            Self::Hyperlynx => "HyperLynx Signal Integrity (.hyp)",
+            Self::SpecctraDsn => "Specctra DSN Router (.dsn)",
             Self::Pdf => "PDF Plot (.pdf)",
             Self::Svg => "SVG Vector (.svg)",
             Self::Dxf => "DXF CAD Drawing (.dxf)",
@@ -122,6 +136,9 @@ impl ExportFormat {
             Self::Ipc2581 => "pcb export ipc2581",
             Self::IpcD356 => "pcb export ipcd356",
             Self::GenCad => "pcb export gencad",
+            Self::Odb => "pcb export odb",
+            Self::Hyperlynx => "pcb export hyperlynx",
+            Self::SpecctraDsn => "pcb export specctra",
             Self::Pdf => "export pdf",
             Self::Svg => "export svg",
             Self::Dxf => "export dxf",
@@ -147,6 +164,9 @@ impl ExportFormat {
             Self::Ipc2581 => "mfg/ipc2581",
             Self::IpcD356 => "mfg/test",
             Self::GenCad => "mfg/gencad",
+            Self::Odb => "mfg/odb",
+            Self::Hyperlynx => "mfg/hyperlynx",
+            Self::SpecctraDsn => "mfg/specctra",
             Self::Pdf | Self::Svg | Self::Dxf | Self::Stats | Self::Stackup => "mfg/docs",
             Self::SchNetlist => "mfg/netlist",
             Self::Step3d
@@ -365,6 +385,10 @@ pub fn render_export_dialog(
     if let Some(status) = &state.last_status {
         modal = modal.child(
             div()
+                .id("export-dialog-status")
+                .min_w_0()
+                .max_h(px(120.0))
+                .overflow_y_scroll()
                 .px_3()
                 .py_2()
                 .bg(theme.bg())
@@ -382,6 +406,7 @@ pub fn render_export_dialog(
         .flex()
         .items_center()
         .justify_center()
+        .occlude()
         .bg(theme.overlay_backdrop())
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             cb_close(UiAction::CloseExportDialog, window, cx);
@@ -396,12 +421,16 @@ mod tests {
     #[test]
     fn export_formats_cover_full_kicad10_outputs() {
         let all = ExportFormat::all();
-        assert_eq!(all.len(), 22);
+        assert_eq!(all.len(), 25);
         assert_eq!(ExportFormat::Gerbers.default_subdir(), "mfg/gerbers");
         assert_eq!(ExportFormat::Step3d.cli_subcommand(), "pcb export step");
         assert_eq!(ExportFormat::Ipc2581.cli_subcommand(), "pcb export ipc2581");
         assert_eq!(ExportFormat::IpcD356.cli_subcommand(), "pcb export ipcd356");
         assert_eq!(ExportFormat::GenCad.cli_subcommand(), "pcb export gencad");
+        assert_eq!(ExportFormat::Odb.cli_subcommand(), "pcb export odb");
+        assert_eq!(ExportFormat::Odb.default_subdir(), "mfg/odb");
+        assert_eq!(ExportFormat::Hyperlynx.cli_subcommand(), "pcb export hyperlynx");
+        assert_eq!(ExportFormat::SpecctraDsn.cli_subcommand(), "pcb export specctra");
         assert_eq!(ExportFormat::Dxf.cli_subcommand(), "export dxf");
         assert_eq!(ExportFormat::Stats.cli_subcommand(), "pcb export stats");
         assert_eq!(ExportFormat::Stackup.cli_subcommand(), "pcb export stackup");

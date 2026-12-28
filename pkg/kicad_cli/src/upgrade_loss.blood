@@ -1,0 +1,139 @@
+namespace kicad_cli.upgrade;
+
+// What KiCad's own upgrade loses of a file. `upgrade` refuses such a file, also when it could hand it to KiCad,
+// unless it is told that the loss is all right.
+
+pub const ALLOW_LOSS: str = "--allow-data-loss"
+
+/// The arguments as KiCad knows them, and whether `upgrade` may lose data.
+pub fn loss_choice(args: [str]) -> (Vec<str>, bool) {
+    let out: Vec<str> = []
+    let allow = false
+    let ours = args.len() >= 2 && args[1] == "upgrade" && (args[0] == "sch" || args[0] == "pcb" || args[0] == "sym" || args[0] == "fp")
+    for a in args { if ours && a == ALLOW_LOSS { allow = true } else { out.push(a.clone()) } }
+    (move out, allow)
+}
+
+/// "2 net chains: A, B"
+priv fn counted(one: str, many: str, names: [str]) -> str {
+    let out = if names.len() == 1 { "1 $one" } else { "${names.len()} $many" }
+    let shown: Vec<str> = []
+    for n in names { if !n.is_empty() && !shown.contains(n) && shown.len() < 5 { shown.push(n.clone()) } }
+    for i in 0..shown.len() { out.push("${if i == 0 { ": " } else { ", " }}${shown[i]}") }
+    if !shown.is_empty() && names.len() > 5 { out.push(", ...") }
+    out
+}
+
+/// Texts of a library symbol that are both private and hidden. KiCad drops them with their words.
+priv fn unseen_texts(part: kicad_sexpr.Tree, mut names: Vec<str>) {
+    for u in part.parts() {
+        if !is_list(u, "symbol") { continue }
+        for y in u.parts() {
+            if !is_list(y, "text") || y.parts().len() < 3 || y.parts()[1].raw() != "private" { continue }
+            let e = y.find("effects") ?? .List([])
+            let bare = false
+            for w in e.items() { if w is .Atom(_) && w.raw() == "hide" { bare = true } }
+            for h in [y.find("hide"), e.find("hide")] { if h is .Some(h) { if h.items().len() < 2 || h.arg(0) == "yes" { bare = true } } }
+            if bare { names.push(kicad_sexpr.unquote(y.parts()[2].raw())) }
+        }
+    }
+}
+
+/// What an upgrade drops because it stands behind the first list of the file `path`, where KiCad stops reading.
+/// It is looked for in the file itself, as the text that commands get ends there already.
+pub fn behind_the_end(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read(path) catch { _ => return [] }
+    tail_losses(path, raw.view_of())
+}
+
+pub fn tail_losses(path: str, raw: [u8]) -> Vec<str> {
+    match kicad_cli.kicad_text.list_skipped(std.text.from_utf8_lossy(raw)) {
+        .Some(line) => ["everything after line $line of ${kicad_cli.paths.leaf(path)}, where its first list ends"]
+        .None => []
+    }
+}
+
+/// What a symbol library loses, one line for each kind.
+pub fn library_losses(src: str) -> Vec<str> {
+    let whole = kicad_sexpr.tree(src) catch { _ => return [] }
+    let texts: Vec<str> = []
+    for x in whole.parts() { if is_list(x, "symbol") { unseen_texts(x, mut texts) } }
+    if texts.is_empty() { [] } else { [counted("private hidden text of a library symbol", "private hidden texts of library symbols", texts)] }
+}
+
+/// What a schematic loses, one line for each kind. `aliases` and `table` as for `upgrade_schematic`.
+pub fn sheet_losses(src: str, aliases: Map<str, Vec<str>>, table: bool) -> Vec<str> {
+    let whole = kicad_sexpr.tree(src) catch { _ => return [] }
+    if whole.head() != "kicad_sch" { return [] }
+    let version = whole.value("version", 0)
+    let root = kicad_sexpr.unquote(whole.value("uuid", 0))
+    let (chains, buses, pages, names, files, units, texts): (Vec<str>, Vec<str>, Vec<str>, Vec<str>, Vec<str>, Vec<str>, Vec<str>) = ([], [], [], [], [], [], [])
+    let fonts = false
+    for x in whole.parts() {
+        if x is .Atom(_) { continue }
+        match x.head() {
+            "net_chain" => chains.push(x.arg(0)),
+            "bus_alias" => if !table && !alias_recorded(if version < ALIAS_BARS_NEW { alias_bars(x) } else { x.clone() }, aliases) { buses.push(x.arg(0)) },
+            "sheet_instances" => for p in x.parts() { if is_list(p, "path") && page_lost(p, root) { pages.push(p.value("page", 0)) } },
+            "symbol_instances" => for r in unknown_references(x, whole) { names.push(r.clone()) },
+            "embedded_files" => for f in x.parts() { if is_list(f, "file") { files.push(f.value("name", 0)) } },
+            "embedded_fonts" => if x.arg(0) == "yes" { fonts = true },
+            "symbol" => if unit_lost(x) { units.push(reference_of(x)) },
+            "lib_symbols" => for part in x.parts() { if is_list(part, "symbol") { unseen_texts(part, mut texts) } },
+            _ => {}
+        }
+    }
+    let out: Vec<str> = []
+    if !chains.is_empty() { out.push(counted("net chain", "net chains", chains)) }
+    if !buses.is_empty() { out.push(counted("bus alias that no project here holds", "bus aliases that no project here holds", buses)) }
+    if !pages.is_empty() { out.push(counted("page number of a sheet", "page numbers of sheets", pages)) }
+    if !names.is_empty() { out.push(counted("reference in the list of symbols", "references in the list of symbols", names)) }
+    if !files.is_empty() { out.push(counted("embedded file", "embedded files", files)) }
+    if fonts { out.push("the setting to embed fonts") }
+    if !units.is_empty() { out.push(counted("symbol that becomes unit 1", "symbols that become unit 1", units)) }
+    if !texts.is_empty() { out.push(counted("private hidden text of a library symbol", "private hidden texts of library symbols", texts)) }
+    out
+}
+
+/// Whether KiCad does not load the schematic because of an embedded file in it.
+pub fn damaged_files(src: str) -> bool {
+    if !src.contains("embedded_files") { return false }
+    let whole = kicad_sexpr.tree(src) catch { _ => return false }
+    let .Some(x) = whole.find("embedded_files") else { return false }
+    whole.head() == "kicad_sch" && !files_whole(x)
+}
+
+/// Whether KiCad can unpack all the files of an `embedded_files` record. It does not load a sheet otherwise.
+priv fn files_whole(x: kicad_sexpr.Tree) -> bool {
+    for f in x.parts() {
+        if !is_list(f, "file") { continue }
+        let d = f.find("data") ?? continue
+        let packed = std.bytes.Bytes.new()
+        for y in d.parts()[1..d.parts().len()] { let part: [u8] = y.raw(); for c in part { if c > ' ' && c != '|' { packed.push_byte(c) } } }
+        if packed.len() == 0 { continue }
+        let raw = std.enc.base64_decode_vec(packed.view_of(), std.enc.Base64.Standard) catch { _ => return false }
+        let plain = std.compress.zstd.decompress(raw, 268435456) catch { _ => return false }
+        if !pcbnew.embedded_codec.verified(plain, f.value("checksum", 0)) { return false }
+    }
+    true
+}
+
+priv fn page_lost(p: kicad_sexpr.Tree, root: str) -> bool {
+    let path = kicad_sexpr.unquote(p.parts()[1].raw())
+    path != "/" && (path != "/$root" || p.value("page", 0) != "1")
+}
+
+priv fn unit_lost(x: kicad_sexpr.Tree) -> bool { x.value("unit", 0) != "1" && x.find("unit") is .Some(_) && x.find("instances") is .None }
+
+priv fn reference_of(x: kicad_sexpr.Tree) -> str {
+    for p in x.parts() { if is_list(p, "property") && p.arg(0) == "Reference" { return p.arg(1) } }
+    ""
+}
+
+/// What is said of the losses: before a refusal, or after an upgrade that was told to go on.
+pub fn say_losses(command: str, file: str, lost: [str], kept: bool) needs { std.sys.Stdio } {
+    if kept { std.sys.Stdio.eprintln("error: $command: $file was not changed, because KiCad's upgrade loses some of its data:") }
+    else { std.sys.Stdio.eprintln("warning: $command: lost from $file, as in KiCad:") }
+    for l in lost { std.sys.Stdio.eprintln("  $l") }
+    if kept { std.sys.Stdio.eprintln("Add $ALLOW_LOSS to upgrade it anyway.") }
+}

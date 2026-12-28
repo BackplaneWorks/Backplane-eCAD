@@ -55,8 +55,8 @@ impl Form {
         }
         let to = match what {
             0 => Into::Polygon { line: self.index(HOW) > 0, width },
-            1 => Into::Zone { spec: ZoneSpec { keepout: None, ..c.zone.clone() } },
-            _ => Into::Zone { spec: ZoneSpec { keepout: Some(c.zone.keepout.clone().unwrap_or_default()), ..c.zone.clone() } },
+            1 => Into::Zone { spec: ZoneSpec { keepout: None, thieving: false, ..c.zone.clone() } },
+            _ => Into::Zone { spec: ZoneSpec { keepout: Some(c.zone.keepout.clone().unwrap_or_default()), thieving: false, ..c.zone.clone() } },
         };
         let gone = self.is(DELETE);
         let name = ["Polygons", "Zones", "Rule areas"][what.min(2)];
@@ -149,5 +149,79 @@ mod tests {
         set(&mut f, INTO, "polygon");
         set(&mut f, WIDTH, "-1");
         assert!(f.convert_edit().is_err());
+    }
+
+    #[test]
+    fn convert_form_clears_thieving_for_zone_and_rule_area() {
+        let zone = ZoneSpec {
+            net: "GND".into(),
+            thieving: true,
+            ..ZoneSpec::default()
+        };
+        let mut f = Form {
+            convert: Converts { ids: vec![1], layer: "F.Cu".into(), usual: 0.12, zone, inside: 0 },
+            ..blank(Kind::Convert)
+        };
+        f.lay_out_convert(&[]);
+        set(&mut f, INTO, "zone");
+        let Edit::Convert { to: Into::Zone { spec: z }, .. } = f.convert_edit().unwrap().0 else { panic!() };
+        assert!(!z.thieving);
+        assert!(z.keepout.is_none());
+        assert_eq!(z.net, "GND");
+
+        set(&mut f, INTO, "rule area");
+        let Edit::Convert { to: Into::Zone { spec: r }, .. } = f.convert_edit().unwrap().0 else { panic!() };
+        assert!(!r.thieving);
+        assert!(r.keepout.is_some());
+
+        // End-to-end engine check: even if Edit::Convert receives thieving=true directly,
+        // Convert to Zone produces a normal GND copper zone (not thieving dots), and
+        // Convert to Rule Area succeeds with a keepout zone.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("convert_after_thieving.kicad_pcb");
+        std::fs::write(
+            &path,
+            r#"(kicad_pcb
+  (version 20261031)
+  (generator "pcbnew")
+  (general (thickness 1.6))
+  (paper "A4")
+  (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+  (setup (pad_to_mask_clearance 0))
+  (net 0 "")
+  (net 1 "GND")
+  (gr_rect (start 0 0) (end 10 10) (stroke (width 0.1) (type solid)) (fill none) (layer "F.Cu") (uuid "11111111-1111-1111-1111-111111111111"))
+)"#,
+        )
+        .unwrap();
+        let mut doc = crate::engine::Document::open(&path).unwrap();
+        let rect_id = doc.find("11111111-1111-1111-1111-111111111111").unwrap();
+        let leaked = ZoneSpec { net: "GND".into(), thieving: true, ..ZoneSpec::default() };
+
+        doc.apply(&Edit::Convert {
+            ids: vec![rect_id],
+            to: Into::Zone { spec: leaked.clone() },
+            layer: "F.Cu".into(),
+            keep: true,
+            around: None,
+        })
+        .unwrap();
+        let after_zone = doc.text().unwrap();
+        assert!(after_zone.contains("(zone"));
+        assert!(after_zone.contains("(net \"GND\")") || after_zone.contains("(net_name \"GND\")"));
+        assert!(!after_zone.contains("(mode thieving)"));
+        assert!(!after_zone.contains("(connect_pads no"));
+
+        doc.apply(&Edit::Convert {
+            ids: vec![rect_id],
+            to: Into::Zone { spec: ZoneSpec { keepout: Some(Keepout::default()), ..leaked } },
+            layer: "F.Cu".into(),
+            keep: true,
+            around: None,
+        })
+        .unwrap();
+        let after_rule = doc.text().unwrap();
+        assert!(after_rule.contains("(keepout"));
+        assert!(!after_rule.contains("(mode thieving)"));
     }
 }

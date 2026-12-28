@@ -3,12 +3,18 @@
 
 import json
 import os
+import random
 import re
 import shutil
 import struct
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
 
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 KICAD_DEFAULT = shutil.which("kicad-cli") or "kicad-cli"
@@ -64,10 +70,13 @@ def compare_case(name, blood_cli, kicad_cli, args_fn):
             elif fn.endswith(".kicad_prl"):
                 if json.load(open(pb)) != json.load(open(pk)):
                     diffs.append(f"{fn} differs")
+            elif fn.endswith(".kicad_dru"):
+                if open(pb).read() != open(pk).read():
+                    diffs.append(f"{fn} differs")
         return diffs
 
 
-def make_minimal_t3001(path):
+def make_minimal_t3001(path, with_pour=False):
     """Build a minimal TARGET 3001! v31 file containing both a 2-layer board and a schematic sheet."""
     def lstr(s):
         b = s.encode("cp1252")
@@ -80,6 +89,8 @@ def make_minimal_t3001(path):
         return base(1, comp=comp, sig=sig, x=x1, y=y1, layer=layer) + struct.pack("<iiiiBB", x2, y2, w, 0, 0, 1)
     def pad(x, y, w, h, drill, shape, layer, number=1, sig=0, comp=0):
         return base(3, comp=comp, sig=sig, x=x, y=y, layer=layer) + struct.pack("<fBiiiiiH", 0.0, shape, w, h, 0, drill, 0, number)
+    def rect(x, y, w, h, layer, sig=0, comp=0):
+        return base(5, comp=comp, sig=sig, x=x, y=y, layer=layer) + struct.pack("<iif", h, w, 0.0)
     def pkg(x, y, name, layer=21, comp=1):
         return base(9, comp=comp, x=x, y=y, layer=layer) + struct.pack("<fBB", 0.0, 0, 1) + lstr(name) + lstr("") + struct.pack("<i", 0)
     def sym(x, y, name, comp=1):
@@ -106,6 +117,8 @@ def make_minimal_t3001(path):
         line(9 * MM, 7 * MM, 15 * MM, 7 * MM, 250000, 16, sig=1),
         line(35 * MM, 50 * MM, 45 * MM, 50 * MM, 150000, 1, sig=1),
     ]
+    if with_pour:
+        sig1_elems.append(rect(2 * MM, 2 * MM, 16 * MM, 11 * MM, 14, sig=1))
     sig1 = bytes([22]) + struct.pack("<H", 1) + lstr("VCC") + struct.pack("<III", 0, 0, 0) + elist(sig1_elems)
     out = bytearray(struct.pack("<HBBBBBB", 31, 0, 0, 0, 0, 0, 0))
     out += elist(outline) + struct.pack("<I", 1) + comp1 + struct.pack("<I", 1) + sig1
@@ -147,6 +160,63 @@ def compare_merge(blood_cli, kicad_cli, pcb, sch):
         return diffs
 
 
+def check_altium_roots(cli, qa):
+    """KiCad's command line refuses the second schematic; the answers are those of its editor (sch_altium_project_cases.py).
+
+    Children read before their parent leave the list of roots, and the last root takes the first one's place."""
+    data = Path(qa).resolve()
+    sch = data / "eeschema/plugins/altium"
+    ticket = sch / "ticket1303"
+    cover = sch / "issue22943/1_cover.SchDoc"
+    board = data / "pcbnew/plugins/altium/issue24847/PCB1.PcbDoc"
+    overview = ticket / "overview.SchDoc"
+    children = [ticket / "pagea.SchDoc", ticket / "pageb.SchDoc"]
+    for first, inputs in enumerate(([overview, cover], [board, *children, overview, cover], [overview, cover, *children, board])):
+        early = first == 1
+        with tempfile.TemporaryDirectory(prefix="altium_roots_") as td:
+            out = Path(td)
+            # Split the foreign source files as a PrjPcb can. The overview
+            # names both children without directories, even when listed last.
+            if board in inputs:
+                split = []
+                for src in inputs:
+                    if src not in [overview, *children]:
+                        split.append(src)
+                        continue
+                    folder = out / "source" / src.stem
+                    folder.mkdir(parents=True)
+                    split.append(shutil.copyfile(src, folder / src.name))
+                inputs = split
+            result = run_one(cli, dict(os.environ, BLOOD_KICAD_NO_BRIDGE="1"), td,
+                             ["-o", "demo", *map(str, inputs)])
+            assert result.returncode == 0, (inputs, result.stdout, result.stderr)
+            project = json.loads((out / "demo.kicad_pro").read_text())
+            roots = project["schematic"]["top_level_sheets"]
+            assert [r["filename"] for r in roots] == ["demo.kicad_sch", "overview.kicad_sch" if early else "1_cover.kicad_sch"], roots
+            assert [r["name"] for r in roots] == (["1_cover", "overview"] if early else ["overview", "1_cover"]), roots
+            sheets = dict(project["sheets"])
+            # Independent 17.4 imports write two files for overview (stacked
+            # pages A+B) and eight for cover (seven child sheet references).
+            pages = "pagea_1" if early else "pagea"
+            expected = {"demo", pages, "overview" if early else "1_cover", "2_cubesat_bus", "3_mpcie", "4_mcu",
+                        "5_rf_path", "6_power", "7_power_prot_mon", "8_ports"}
+            assert len(sheets) == len(project["sheets"]) == len(expected), sheets
+            assert {f.stem for f in out.glob("*.kicad_sch")} == expected
+            # As in 17.4, a sheet counts by the id and name of the symbol that shows it, a root by its own.
+            shown = {r["uuid"]: r["name"] for r in roots}
+            for f in out.glob("*.kicad_sch"):
+                for body in re.findall(r"\n\t\(sheet\n(.*?)\n\t\)", f.read_text(), re.S):
+                    shown[re.search(r'\n\t\t\(uuid "([^"]+)"', body)[1]] = re.search(r'"Sheetname" "([^"]*)"', body)[1]
+            assert sheets == shown, (sheets, shown)
+            for root in roots:
+                assert sheets[root["uuid"]] == root["name"]
+                assert root["uuid"] in (out / root["filename"]).read_text()
+            child = (out / f"{pages}.kicad_sch").read_text()
+            assert "ONLY_A" in child and "ONLY_B" in child
+            assert f"{pages}.kicad_sch" in (out / ("overview.kicad_sch" if early else "demo.kicad_sch")).read_text()
+            assert bool(project["boards"]) == (board in inputs) == (out / "demo.kicad_pcb").is_file()
+
+
 def main():
     if len(sys.argv) < 3:
         print("Usage: project_import_diff.py <BLOOD_KICAD_CLI> <QA_DATA_DIR> [KICAD_CLI]", file=sys.stderr)
@@ -161,6 +231,9 @@ def main():
     sch_eagle_multi = os.path.join(qa, "eeschema/io/eagle/eagle-import-testfile.sch")
     sch_pcad = os.path.join(qa, "eeschema/io/pcad/pcad_feature_test.sch")
     pcb_easy_std = os.path.join(qa, "pcbnew/plugins/easyeda/PCB_PCB_ESP32-PICO-D4 smart watch_2023-09-02.json")
+    backup = os.path.join(qa, "pcbnew/plugins/easyeda/BackupProjects_ESP32-PICO-D4_smart_watch.zip")
+    epro_multi = os.path.join(qa, "pcbnew/plugins/easyedapro/ProProject_Yuzuki Chameleon_2023-09-02.epro")
+    epro3_multi = os.path.join(qa, "pcbnew/plugins/easyedapro/ProProject_LS2K0300Core_2025-11-14.epro2")
 
     cases = [
         ("geda_sch_only", lambda d: ["-o", os.path.join(d, "demo"), sch_geda]),
@@ -170,6 +243,9 @@ def main():
         ("eagle_multi_root", lambda d: ["-o", os.path.join(d, "check"), sch_eagle_multi]),
         ("pcad_hier_names", lambda d: ["-o", os.path.join(d, "check"), sch_pcad]),
         ("easyeda_std_pcb", lambda d: ["-o", os.path.join(d, "eb"), pcb_easy_std]),
+        ("easyeda_nested_zip", lambda d: ["-o", os.path.join(d, "backup"), backup]),
+        ("epro_multi_board", lambda d: ["-o", os.path.join(d, "ep"), epro_multi]),
+        ("epro3_multi_board", lambda d: ["-o", os.path.join(d, "ep3"), epro3_multi]),
         ("dot_in_stem", lambda d: ["-o", os.path.join(d, "my.v1"), sch_geda]),
         ("pro_ext_stripped", lambda d: ["-o", os.path.join(d, "my.kicad_pro"), sch_geda]),
         ("default_cwd_stem", lambda d: [sch_geda]),
@@ -178,6 +254,8 @@ def main():
         ("err_extra_3rd", lambda d: ["-o", os.path.join(d, "x"), pcb_geda, sch_geda, sch_geda]),
     ]
 
+    check_altium_roots(blood_cli, qa)
+    print("PASS    Altium multiple roots (Blood extension, 3 cases)")
     failed = 0
     total = len(cases) + 1
     for name, fn in cases:
@@ -198,19 +276,87 @@ def main():
     else:
         print("SAME    existing_pro_merge")
 
-    # Combined single-file TARGET 3001! board + schematic project import
+    # Combined single-file TARGET 3001! board + schematic project import (plain & with copper pour + .kicad_dru)
+    for cname, with_pour in [("t3001_combined", False), ("t3001_combined_pour", True)]:
+        total += 1
+        with tempfile.TemporaryDirectory(prefix=f"proj_imp_{cname}_") as td:
+            t_path = os.path.join(td, "combo.t3001")
+            make_minimal_t3001(t_path, with_pour=with_pour)
+            tdiffs = compare_case(cname, blood_cli, kicad_cli, lambda d: ["-o", os.path.join(d, "tproj"), t_path])
+            if tdiffs:
+                failed += 1
+                print(f"DIFFERS {cname}:")
+                for df in tdiffs:
+                    print(f"  {df}")
+            else:
+                print(f"SAME    {cname}")
+
+    # SolidWorks PCB (.SWPcbDoc) project import
+    alt_pcb = os.path.join(qa, "pcbnew/plugins/altium/issue24847/PCB1.PcbDoc")
+    if os.path.isfile(alt_pcb):
+        import solidworks_pcb_import
+        total += 1
+        with tempfile.TemporaryDirectory(prefix="proj_imp_sw_") as td:
+            sw_path = os.path.join(td, "issue24847_PCB1.SWPcbDoc")
+            solidworks_pcb_import.convert_to_swpcbdoc(alt_pcb, sw_path)
+            sdiffs = compare_case("swpcbdoc_pcb", blood_cli, kicad_cli, lambda d: ["-o", os.path.join(d, "sw"), sw_path])
+            if sdiffs:
+                failed += 1
+                print("DIFFERS swpcbdoc_pcb:")
+                for df in sdiffs:
+                    print(f"  {df}")
+            else:
+                print("SAME    swpcbdoc_pcb")
+
+    # Easy-PC / DesignSpark (.pcb) project import
+    import easypc_pcb_import
     total += 1
-    with tempfile.TemporaryDirectory(prefix="proj_imp_t3001_") as td:
-        t_path = os.path.join(td, "combo.t3001")
-        make_minimal_t3001(t_path)
-        tdiffs = compare_case("t3001_combined", blood_cli, kicad_cli, lambda d: ["-o", os.path.join(d, "tproj"), t_path])
-        if tdiffs:
+    with tempfile.TemporaryDirectory(prefix="proj_imp_epc_") as td:
+        epc_path = os.path.join(td, "board.pcb")
+        raw_epc, _ = easypc_pcb_import.board(random.Random(1), "epc")
+        with open(epc_path, "wb") as f:
+            f.write(raw_epc)
+        ediffs = compare_case("easypc_pcb", blood_cli, kicad_cli, lambda d: ["-o", os.path.join(d, "epc"), epc_path])
+        if ediffs:
             failed += 1
-            print("DIFFERS t3001_combined:")
-            for df in tdiffs:
+            print("DIFFERS easypc_pcb:")
+            for df in ediffs:
                 print(f"  {df}")
         else:
-            print("SAME    t3001_combined")
+            print("SAME    easypc_pcb")
+
+        # Existing .kicad_pro merge with Easy-PC board (transfers rules, netclasses, patterns while preserving custom keys)
+        total += 1
+        mdiffs = []
+        with tempfile.TemporaryDirectory(prefix="proj_imp_epc_merge_") as mtd:
+            sch_a = os.path.join(mtd, "a.sch")
+            with open(sch_a, "w") as f:
+                f.write("v 20130925 2\nN 40000 45000 42000 45000 4\n")
+            kd = os.path.join(mtd, "k")
+            bd = os.path.join(mtd, "b")
+            os.makedirs(kd); os.makedirs(bd)
+            for tool, d in [(kicad_cli, kd), (blood_cli, bd)]:
+                env = dict(os.environ)
+                if tool == blood_cli:
+                    env["BLOOD_KICAD_NO_BRIDGE"] = "1"
+                pro = os.path.join(d, "m.kicad_pro")
+                subprocess.run([tool, "import", "-o", pro, sch_a], check=True, capture_output=True, env=env)
+                j = json.load(open(pro))
+                j["text_variables"] = {"CUSTOM": "kept"}
+                with open(pro, "w") as f:
+                    json.dump(j, f, indent=2)
+                subprocess.run([tool, "import", "-o", pro, epc_path], check=True, capture_output=True, env=env)
+            jk = norm_pro(json.load(open(os.path.join(kd, "m.kicad_pro"))))
+            jb = norm_pro(json.load(open(os.path.join(bd, "m.kicad_pro"))))
+            if jk != jb:
+                mdiffs.append(f"m.kicad_pro differs")
+        if mdiffs:
+            failed += 1
+            print("DIFFERS easypc_existing_pro_merge:")
+            for df in mdiffs:
+                print(f"  {df}")
+        else:
+            print("SAME    easypc_existing_pro_merge")
 
     print(f"{total - failed} same, {failed} differ of {total}")
     return 1 if failed else 0

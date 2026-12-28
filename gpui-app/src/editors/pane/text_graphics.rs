@@ -181,9 +181,35 @@ impl Form {
             Kind::Import => self.settle_import(),
             Kind::CleanUp => self.ink.outcome = Some(self.tidy_outcome()),
             Kind::Neaten => self.ink.outcome = Some(self.neat_outcome()),
+            Kind::Numbers => self.ink.outcome = Some(self.numbers_outcome()),
+            Kind::Unused => self.ink.outcome = Some(self.unused_outcome()),
             Kind::Pad => self.settle_pad(),
             Kind::Outset => self.ink.outcome = Some(self.outset_outcome()),
             Kind::Options => self.ink.outcome = Some(self.options_said()),
+            Kind::Matching => self.ink.outcome = Some(Ok(self.settle_matching())),
+            Kind::Grids => self.ink.outcome = Some(self.grids_said()),
+            Kind::Pairs => self.ink.outcome = Some(self.pairs_said()),
+            Kind::Special => self.ink.outcome = Some(Ok(self.special_said())),
+            Kind::PushPad => self.ink.outcome = Some(Ok(self.push_pad_said())),
+            Kind::SwapPadNets | Kind::SwapGateNets => self.ink.outcome = Some(Ok(self.swap_pad_nets_said())),
+            Kind::GroupProperties => self.ink.outcome = Some(self.group_props_said()),
+            Kind::BusAlias => self.ink.outcome = Some(self.bus_alias_said()),
+            Kind::IncrementAnnotations => self.ink.outcome = Some(self.increment_annotations_said()),
+            Kind::VariantManage(_) => {
+                self.sync_variant_manage_pick();
+                self.ink.outcome = Some(self.variant_manage_said());
+            }
+            Kind::EditVertices => self.ink.outcome = Some(self.edit_vertices_said()),
+            Kind::ZonesManager => self.ink.outcome = Some(self.zones_manager_said()),
+            Kind::DrillGroups => self.ink.outcome = Some(self.drill_groups_said()),
+            Kind::FootprintFields => {
+                self.sync_footprint_fields_selection();
+                self.ink.outcome = Some(self.footprint_fields_said());
+            }
+            Kind::ManageConstraints => self.ink.outcome = Some(self.manage_constraints_said()),
+            Kind::EditLibLinks => self.ink.outcome = Some(self.edit_lib_links_said()),
+            Kind::FindByProperties => self.ink.outcome = Some(self.find_by_props_said()),
+            Kind::SetVariantSymbol => self.ink.outcome = Some(self.set_variant_sym_said()),
             _ => {}
         }
     }

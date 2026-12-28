@@ -151,12 +151,502 @@ pub fn solve_track_width(
     })
 }
 
-// ---- 2. Transmission Line (Microstrip & Stripline)
+// ---- 2. Transmission Line (Microstrip, Stripline, CPW, CPWG, Coax & Twisted Pair)
+
+const ZF0_OHM: f64 = 376.730_313_412; // free-space wave impedance mu_0 * c_0
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TranslineKind {
     Microstrip,
     Stripline,
+    CoupledMicrostrip,
+    CoupledStripline,
+    Cpw,
+    Cpwg,
+    Coax,
+    TwistedPair,
+    RectWaveguide,
+}
+
+impl TranslineKind {
+    const ALL: [Self; 9] = [
+        Self::Microstrip,
+        Self::Stripline,
+        Self::CoupledMicrostrip,
+        Self::CoupledStripline,
+        Self::Cpw,
+        Self::Cpwg,
+        Self::Coax,
+        Self::TwistedPair,
+        Self::RectWaveguide,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Microstrip => "Microstrip",
+            Self::Stripline => "Stripline",
+            Self::CoupledMicrostrip => "Diff MS",
+            Self::CoupledStripline => "Diff SL",
+            Self::Cpw => "CPW",
+            Self::Cpwg => "CPWG",
+            Self::Coax => "Coax",
+            Self::TwistedPair => "Twisted Pair",
+            Self::RectWaveguide => "Rect WG",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CoupledLineResult {
+    pub z_diff_ohm: f64,
+    pub z_comm_ohm: f64,
+    pub z0_even_ohm: f64,
+    pub z0_odd_ohm: f64,
+    pub coupling_k: f64,
+    pub er_eff_even: f64,
+    pub er_eff_odd: f64,
+    pub delay_even_ps_per_mm: f64,
+    pub delay_odd_ps_per_mm: f64,
+    pub width_for_target_zdiff_mm: Option<f64>,
+}
+
+/// Coupled microstrip (differential pair) static even/odd impedance and effective permittivity,
+/// matching KiCad's `common/transline_calculations/coupled_microstrip.cpp` (Kirschning & Jansen,
+/// open cover).
+pub fn coupled_microstrip_z0(
+    width_mm: f64,
+    gap_mm: f64,
+    height_mm: f64,
+    thickness_mm: f64,
+    er: f64,
+) -> Option<(f64, f64, f64, f64)> {
+    if width_mm <= 0.0 || gap_mm <= 0.0 || height_mm <= 0.0 || thickness_mm < 0.0 || er < 1.0 {
+        return None;
+    }
+    let u = width_mm / height_mm;
+    let g = gap_mm / height_mm;
+    let t_h = thickness_mm / height_mm;
+
+    let (delta_u_e, delta_u_o) = if t_h > 0.0 {
+        let denom_u = 1.0 + (-100.0 * (u - 1.0 / (2.0 * PI))).exp();
+        let arg = (2.0 + (4.0 * PI * u - 2.0) / denom_u) / t_h;
+        if arg <= 0.0 {
+            return None;
+        }
+        let delta_u = (1.25 * t_h / PI) * (1.0 + arg.ln());
+        let delta_t = t_h / (g * er);
+        let du_e = delta_u * (1.0 - 0.5 * (-0.69 * delta_u / delta_t).exp());
+        (du_e, du_e + delta_t)
+    } else {
+        (0.0, 0.0)
+    };
+    let u_t_e = u + delta_u_e;
+    let u_t_o = u + delta_u_o;
+    if u_t_e <= 0.0 || u_t_o <= 0.0 {
+        return None;
+    }
+
+    let (z0_single, er_eff_single) = microstrip_z0(width_mm, height_mm, 0.0, er)?;
+
+    let v = u_t_e * (20.0 + g * g) / (10.0 + g * g) + g * (-g).exp();
+    let v3 = v * v * v;
+    let v4 = v3 * v;
+    let a_e = 1.0
+        + ((v4 + v * v / 2704.0) / (v4 + 0.432)).ln() / 49.0
+        + (1.0 + v3 / 5929.741).ln() / 18.7;
+    let b_e = 0.564 * ((er - 0.9) / (er + 3.0)).powf(0.053);
+    let q_inf_e = (1.0 + 10.0 / v).powf(-a_e * b_e);
+    let q_t_e = (2.0 * std::f64::consts::LN_2 / PI) * (t_h / u_t_e.sqrt());
+    let er_eff_e = 0.5 * (er + 1.0) + 0.5 * (er - 1.0) * (q_inf_e - q_t_e);
+
+    let b_odd = 0.747 * er / (0.15 + er);
+    let c_odd = b_odd - (b_odd - 0.207) * (-0.414 * u_t_o).exp();
+    let d_odd = 0.593 + 0.694 * (-0.562 * u_t_o).exp();
+    let q_inf_o = (-c_odd * g.powf(d_odd)).exp();
+    let q_t_o = (2.0 * std::f64::consts::LN_2 / PI) * (t_h / u_t_o.sqrt());
+    let q_o = q_inf_o - q_t_o;
+    let a_o = 0.7287 * (er_eff_single - 0.5 * (er + 1.0)) * (1.0 - (-0.179 * u_t_o).exp());
+    let er_eff_o = (0.5 * (er + 1.0) + a_o - er_eff_single) * q_o + er_eff_single;
+
+    if er_eff_e <= 0.0 || er_eff_o <= 0.0 {
+        return None;
+    }
+
+    let log_ratio_10 = |x: f64, scale: f64| -> f64 {
+        let r = x / scale;
+        if r > 1e6 {
+            10.0 * scale.ln()
+        } else {
+            10.0 * x.ln() - (1.0 + r.powi(10)).ln()
+        }
+    };
+
+    let q1 = 0.8695 * u_t_e.powf(0.194);
+    let q2 = 1.0 + 0.7519 * g + 0.189 * g.powf(2.31);
+    let q3 = 0.1975 + (16.6 + (8.4 / g).powi(6)).powf(-0.387) + log_ratio_10(g, 3.4) / 241.0;
+    let q4 = 2.0 * q1 / (q2 * ((-g).exp() * u_t_e.powf(q3) + (2.0 - (-g).exp()) * u_t_e.powf(-q3)));
+    let den_e = 1.0 - er_eff_single.sqrt() * q4 * z0_single / ZF0_OHM;
+    if den_e <= 0.0 {
+        return None;
+    }
+    let z0_e = z0_single * (er_eff_single / er_eff_e).sqrt() / den_e;
+
+    let q5 = 1.794 + 1.14 * (1.0 + 0.638 / (g + 0.517 * g.powf(2.43))).ln();
+    let q6 = 0.2305 + log_ratio_10(g, 5.8) / 281.3 + (1.0 + 0.598 * g.powf(1.154)).ln() / 5.1;
+    let q7 = (10.0 + 190.0 * g * g) / (1.0 + 82.3 * g * g * g);
+    let q8 = (-6.5 - 0.95 * g.ln() - (g / 0.15).powi(5)).exp();
+    let q9 = q7.ln() * (q8 + 1.0 / 16.5);
+    let q10 = (q2 * q4 - q5 * (u_t_o.ln() * q6 * u_t_o.powf(-q9)).exp()) / q2;
+    let den_o = 1.0 - er_eff_single.sqrt() * q10 * z0_single / ZF0_OHM;
+    if den_o <= 0.0 {
+        return None;
+    }
+    let z0_o = z0_single * (er_eff_single / er_eff_o).sqrt() / den_o;
+
+    (z0_e.is_finite() && z0_o.is_finite() && z0_e > 0.0 && z0_o > 0.0 && z0_e >= z0_o)
+        .then_some((z0_e, z0_o, er_eff_e, er_eff_o))
+}
+
+/// Centered finite-thickness symmetric stripline impedance, matching KiCad's
+/// `common/transline_calculations/stripline.cpp` (`STRIPLINE::lineImpedance`, Cohn 1954).
+fn symmetric_stripline_z0(width_mm: f64, total_height_mm: f64, thickness_mm: f64, er: f64) -> Option<f64> {
+    if width_mm <= 0.0 || total_height_mm <= thickness_mm || thickness_mm <= 0.0 || er < 1.0 {
+        return None;
+    }
+    let hmt = total_height_mm - thickness_mm;
+    let z0 = if width_mm / hmt >= 0.35 {
+        let zl = width_mm
+            + (2.0 * total_height_mm * ((2.0 * total_height_mm - thickness_mm) / hmt).ln()
+                - thickness_mm * (total_height_mm * total_height_mm / (hmt * hmt) - 1.0).ln())
+                / PI;
+        ZF0_OHM * hmt / er.sqrt() / 4.0 / zl
+    } else {
+        let ratio = thickness_mm / width_mm;
+        let tdw = if ratio > 1.0 { width_mm / thickness_mm } else { ratio };
+        let mut de = 1.0 + (tdw / PI) * (1.0 + (4.0 * PI / tdw).ln()) + 0.236 * tdw.powf(1.65);
+        de *= if ratio > 1.0 { 0.5 * thickness_mm } else { 0.5 * width_mm };
+        (ZF0_OHM / (2.0 * PI * er.sqrt())) * (4.0 * total_height_mm / PI / de).ln()
+    };
+    (z0.is_finite() && z0 > 0.0).then_some(z0)
+}
+
+/// Centered coupled stripline (differential pair) even/odd impedance (Cohn 1954/1955 with
+/// KiCad 17.4's dielectric `eta = ZF0 / sqrt(er)` scaling for `S/T < 5`).
+///
+/// Uses textbook elliptic-integral modulus `K(k)` (`b = sqrt(1 - k²)`) and centered
+/// `symmetric_stripline_z0(H)`, rather than KiCad's Qucs-derived `b = sqrt(1 - arg)`
+/// convention and `H ± T` harmonic mean.
+pub fn coupled_stripline_z0(
+    width_mm: f64,
+    gap_mm: f64,
+    total_height_mm: f64,
+    thickness_mm: f64,
+    er: f64,
+) -> Option<(f64, f64, f64, f64)> {
+    if width_mm <= 0.0 || gap_mm <= 0.0 || total_height_mm <= thickness_mm || thickness_mm < 0.0 || er < 1.0 {
+        return None;
+    }
+    let th_w = (PI * width_mm / (2.0 * total_height_mm)).tanh();
+    let th_ws = (PI * (width_mm + gap_mm) / (2.0 * total_height_mm)).tanh();
+    let k_e = th_w * th_ws;
+    let k_o = th_w / th_ws;
+    if !(k_e > 0.0 && k_e < 1.0 && k_o > 0.0 && k_o < 1.0) {
+        return None;
+    }
+    let scale = ZF0_OHM / (4.0 * er.sqrt());
+    let z0_e_0 = scale * (elliptic_k((1.0 - k_e * k_e).sqrt()) / elliptic_k(k_e));
+    let z0_o_0 = scale * (elliptic_k((1.0 - k_o * k_o).sqrt()) / elliptic_k(k_o));
+    if !z0_e_0.is_finite() || !z0_o_0.is_finite() || z0_e_0 <= 0.0 || z0_o_0 <= 0.0 {
+        return None;
+    }
+
+    let (z0_e, z0_o) = if thickness_mm == 0.0 {
+        (z0_e_0, z0_o_0)
+    } else {
+        let z0_single_t = symmetric_stripline_z0(width_mm, total_height_mm, thickness_mm, er)?;
+        let k_s = 1.0 / (PI * width_mm / (2.0 * total_height_mm)).cosh();
+        let k_sp = th_w;
+        if !(k_s > 0.0 && k_s < 1.0 && k_sp > 0.0 && k_sp < 1.0) {
+            return None;
+        }
+        let z0_single_0 = scale * (elliptic_k(k_s) / elliptic_k(k_sp));
+        let m = 1.0 / (1.0 - thickness_mm / total_height_mm);
+        let cf_t_over_e0 = (er / PI) * (2.0 * m * (m + 1.0).ln() - (m - 1.0) * (m * m - 1.0).ln());
+        let cf_0_over_e0 = (er / PI) * 2.0 * std::f64::consts::LN_2;
+        let ratio = cf_t_over_e0 / cf_0_over_e0;
+        let eta = ZF0_OHM / er.sqrt();
+        let inv_ze = (1.0 / z0_single_t) - ratio * ((1.0 / z0_single_0) - (1.0 / z0_e_0));
+        let inv_zo = if gap_mm / thickness_mm >= 5.0 {
+            (1.0 / z0_single_t) + ratio * ((1.0 / z0_o_0) - (1.0 / z0_single_0))
+        } else {
+            (1.0 / z0_o_0)
+                + ((1.0 / z0_single_t) - (1.0 / z0_single_0))
+                + (2.0 / eta) * (thickness_mm / gap_mm - (cf_t_over_e0 - cf_0_over_e0) / er)
+        };
+        if inv_ze <= 0.0 || inv_zo <= 0.0 {
+            return None;
+        }
+        (1.0 / inv_ze, 1.0 / inv_zo)
+    };
+
+    (z0_e.is_finite() && z0_o.is_finite() && z0_e > 0.0 && z0_o > 0.0 && z0_e >= z0_o)
+        .then_some((z0_e, z0_o, er, er))
+}
+
+pub fn solve_coupled_width(
+    stripline: bool,
+    target_zdiff: f64,
+    gap_mm: f64,
+    height_mm: f64,
+    thickness_mm: f64,
+    er: f64,
+) -> Option<f64> {
+    if target_zdiff <= 2.0 || gap_mm <= 0.0 || height_mm <= 0.0 || er < 1.0 {
+        return None;
+    }
+    let eval = |w: f64| {
+        if stripline {
+            coupled_stripline_z0(w, gap_mm, height_mm, thickness_mm, er).map(|(_, zo, _, _)| 2.0 * zo)
+        } else {
+            coupled_microstrip_z0(w, gap_mm, height_mm, thickness_mm, er).map(|(_, zo, _, _)| 2.0 * zo)
+        }
+    };
+    let mut lo = 0.005;
+    let mut hi = (height_mm + gap_mm) * 50.0;
+    let z_lo = eval(lo)?;
+    let z_hi = eval(hi).unwrap_or(0.0);
+    if target_zdiff > z_lo || target_zdiff < z_hi {
+        return None;
+    }
+    for _ in 0..64 {
+        let mid = 0.5 * (lo + hi);
+        match eval(mid) {
+            Some(z) if z > target_zdiff => lo = mid,
+            _ => hi = mid,
+        }
+    }
+    let w = 0.5 * (lo + hi);
+    let z = eval(w)?;
+    ((z - target_zdiff).abs() / target_zdiff <= 1e-3).then_some(w)
+}
+
+pub fn solve_coupled_line(
+    stripline: bool,
+    width_mm: f64,
+    gap_mm: f64,
+    height_mm: f64,
+    thickness_mm: f64,
+    er: f64,
+    target_zdiff: f64,
+) -> Option<CoupledLineResult> {
+    let (z0_e, z0_o, er_e, er_o) = if stripline {
+        coupled_stripline_z0(width_mm, gap_mm, height_mm, thickness_mm, er)?
+    } else {
+        coupled_microstrip_z0(width_mm, gap_mm, height_mm, thickness_mm, er)?
+    };
+    let width_for_target_zdiff_mm =
+        solve_coupled_width(stripline, target_zdiff, gap_mm, height_mm, thickness_mm, er);
+    Some(CoupledLineResult {
+        z_diff_ohm: 2.0 * z0_o,
+        z_comm_ohm: 0.5 * z0_e,
+        z0_even_ohm: z0_e,
+        z0_odd_ohm: z0_o,
+        coupling_k: (z0_e - z0_o) / (z0_e + z0_o),
+        er_eff_even: er_e,
+        er_eff_odd: er_o,
+        delay_even_ps_per_mm: er_e.sqrt() / SPEED_OF_LIGHT_MM_PER_PS,
+        delay_odd_ps_per_mm: er_o.sqrt() / SPEED_OF_LIGHT_MM_PER_PS,
+        width_for_target_zdiff_mm,
+    })
+}
+
+/// Complete elliptic integral of the first kind K(k) via arithmetic-geometric mean.
+fn elliptic_k(k: f64) -> f64 {
+    let mut a = 1.0_f64;
+    let mut b = (1.0 - k * k).max(0.0).sqrt();
+    if b == 0.0 {
+        return f64::INFINITY;
+    }
+    for _ in 0..32 {
+        let next_a = 0.5 * (a + b);
+        let next_b = (a * b).sqrt();
+        if (next_a - next_b).abs() <= 1e-15 * next_a {
+            a = next_a;
+            break;
+        }
+        a = next_a;
+        b = next_b;
+    }
+    PI / (2.0 * a)
+}
+
+/// Coplanar waveguide (air-backed `CPW` or ground-backed `CPWG`) characteristic impedance and
+/// effective permittivity (Ghione & Naldi 1983/1984 conformal mapping + Gupta finite-thickness
+/// correction, using textbook elliptic-integral modulus `K(k)` with `b = sqrt(1 - k²)` rather
+/// than KiCad's Qucs-derived `b = sqrt(1 - arg)`).
+pub fn coplanar_z0(
+    width_mm: f64,
+    gap_mm: f64,
+    height_mm: f64,
+    thickness_mm: f64,
+    er: f64,
+    back_metal: bool,
+) -> Option<(f64, f64)> {
+    if width_mm <= 0.0 || gap_mm <= 0.0 || height_mm <= 0.0 || thickness_mm < 0.0 || er < 1.0 {
+        return None;
+    }
+    let k1 = width_mm / (width_mm + 2.0 * gap_mm);
+    let q1 = elliptic_k(k1) / elliptic_k((1.0 - k1 * k1).sqrt());
+
+    let mut q3 = 0.0;
+    let mut er0;
+    let mut zl_factor;
+    if back_metal {
+        let k3 = (0.25 * PI * width_mm / height_mm).tanh()
+            / (0.25 * PI * (width_mm + 2.0 * gap_mm) / height_mm).tanh();
+        q3 = elliptic_k(k3) / elliptic_k((1.0 - k3 * k3).sqrt());
+        let qz = 1.0 / (q1 + q3);
+        er0 = 1.0 + q3 * qz * (er - 1.0);
+        zl_factor = (ZF0_OHM / 2.0) * qz;
+    } else {
+        let arg_den = 0.25 * PI * (width_mm + 2.0 * gap_mm) / height_mm;
+        let k2 = if arg_den > 300.0 {
+            (-0.5 * PI * gap_mm / height_mm).exp()
+        } else {
+            (0.25 * PI * width_mm / height_mm).sinh() / arg_den.sinh()
+        };
+        let q2 = elliptic_k(k2) / elliptic_k((1.0 - k2 * k2).sqrt());
+        er0 = 1.0 + 0.5 * (er - 1.0) * q2 / q1;
+        zl_factor = ZF0_OHM / 4.0 / q1;
+    }
+
+    if thickness_mm > 0.0 {
+        let d = (thickness_mm * 1.25 / PI) * (1.0 + (4.0 * PI * width_mm / thickness_mm).ln());
+        let se = gap_mm - d;
+        let we = width_mm + d;
+        if se <= 0.0 || we <= 0.0 {
+            return None;
+        }
+        let ke = we / (we + 2.0 * se);
+        let qe = elliptic_k(ke) / elliptic_k((1.0 - ke * ke).sqrt());
+        if back_metal {
+            let qz = 1.0 / (qe + q3);
+            er0 = 1.0 + q3 * qz * (er - 1.0);
+            zl_factor = (ZF0_OHM / 2.0) * qz;
+        } else {
+            zl_factor = ZF0_OHM / 4.0 / qe;
+        }
+        er0 -= (0.7 * (er0 - 1.0) * thickness_mm / gap_mm) / (q1 + 0.7 * thickness_mm / gap_mm);
+    }
+
+    if er0 <= 0.0 {
+        return None;
+    }
+    let z0 = zl_factor / er0.sqrt();
+    (z0.is_finite() && er0.is_finite()).then_some((z0, er0))
+}
+
+pub fn solve_coplanar_width(
+    target_z0: f64,
+    gap_mm: f64,
+    height_mm: f64,
+    thickness_mm: f64,
+    er: f64,
+    back_metal: bool,
+) -> Option<f64> {
+    if target_z0 <= 1.0 || gap_mm <= 0.0 || height_mm <= 0.0 || er < 1.0 {
+        return None;
+    }
+    let eval = |w: f64| coplanar_z0(w, gap_mm, height_mm, thickness_mm, er, back_metal).map(|(z, _)| z);
+    let mut lo = 0.005;
+    let mut hi = (height_mm + gap_mm) * 50.0;
+    let z_lo = eval(lo)?;
+    let z_hi = eval(hi).unwrap_or(0.0);
+    if target_z0 > z_lo || target_z0 < z_hi {
+        return None;
+    }
+    for _ in 0..64 {
+        let mid = 0.5 * (lo + hi);
+        match eval(mid) {
+            Some(z) if z > target_z0 => lo = mid,
+            _ => hi = mid,
+        }
+    }
+    let w = 0.5 * (lo + hi);
+    let z = eval(w)?;
+    ((z - target_z0).abs() / target_z0 <= 1e-3).then_some(w)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CoaxResult {
+    pub z0_ohm: f64,
+    pub er_eff: f64,
+    pub delay_ps_per_mm: f64,
+    pub te11_cutoff_ghz: f64,
+    pub dout_for_target_z0_mm: Option<f64>,
+}
+
+/// Coaxial cable transmission line solver, matching KiCad's `common/transline_calculations/coax.cpp`
+/// (Pozar eq. 2.32 TEM Z0 and TE11 dominant higher-order mode cutoff).
+pub fn solve_coax(din_mm: f64, dout_mm: f64, er: f64, target_z0: f64) -> Option<CoaxResult> {
+    if din_mm <= 0.0 || dout_mm <= din_mm || er < 1.0 {
+        return None;
+    }
+    let sqrt_er = er.sqrt();
+    let z0_ohm = (ZF0_OHM / (2.0 * PI * sqrt_er)) * (dout_mm / din_mm).ln();
+    let delay_ps_per_mm = sqrt_er / SPEED_OF_LIGHT_MM_PER_PS;
+    let te11_cutoff_ghz = (2.0 * SPEED_OF_LIGHT_MM_PER_PS * 1e3) / (PI * sqrt_er * (din_mm + dout_mm));
+    let dout_for_target_z0_mm = (target_z0 > 0.0)
+        .then(|| din_mm * (2.0 * PI * target_z0 * sqrt_er / ZF0_OHM).exp())
+        .filter(|v| v.is_finite() && *v > din_mm);
+    (z0_ohm.is_finite() && te11_cutoff_ghz.is_finite()).then_some(CoaxResult {
+        z0_ohm,
+        er_eff: er,
+        delay_ps_per_mm,
+        te11_cutoff_ghz,
+        dout_for_target_z0_mm,
+    })
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct TwistedPairResult {
+    pub z0_ohm: f64,
+    pub er_eff: f64,
+    pub delay_ps_per_mm: f64,
+    pub din_for_target_z0_mm: Option<f64>,
+}
+
+/// Twisted pair transmission line solver, matching KiCad's `common/transline_calculations/twistedpair.cpp`
+/// (P. Lefferson, IEEE PHP-7(4), Dec. 1971).
+pub fn solve_twisted_pair(
+    din_mm: f64,
+    dout_mm: f64,
+    twists_per_mm: f64,
+    er_insul: f64,
+    er_env: f64,
+    target_z0: f64,
+) -> Option<TwistedPairResult> {
+    if din_mm <= 0.0 || dout_mm <= din_mm || twists_per_mm < 0.0 || er_insul < 1.0 || er_env < 1.0 {
+        return None;
+    }
+    let theta_deg = (twists_per_mm * PI * dout_mm).atan().to_degrees();
+    let beta = 0.25 + 0.0007 * theta_deg * theta_deg;
+    let er_eff = er_env + beta * (er_insul - er_env);
+    if er_eff <= 0.0 {
+        return None;
+    }
+    let sqrt_eff = er_eff.sqrt();
+    let z0_ohm = (ZF0_OHM / (PI * sqrt_eff)) * (dout_mm / din_mm).acosh();
+    let delay_ps_per_mm = sqrt_eff / SPEED_OF_LIGHT_MM_PER_PS;
+    let din_for_target_z0_mm = (target_z0 > 0.0)
+        .then(|| dout_mm / (PI * target_z0 * sqrt_eff / ZF0_OHM).cosh())
+        .filter(|&v| v.is_finite() && v > 0.0 && v < dout_mm);
+    (z0_ohm.is_finite() && er_eff.is_finite()).then_some(TwistedPairResult {
+        z0_ohm,
+        er_eff,
+        delay_ps_per_mm,
+        din_for_target_z0_mm,
+    })
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -244,6 +734,7 @@ pub fn solve_transline_width(
     let eval = |w: f64| match kind {
         TranslineKind::Microstrip => microstrip_z0(w, height_mm, thickness_mm, er).map(|(z, _)| z),
         TranslineKind::Stripline => stripline_z0(w, height_mm, thickness_mm, er).map(|(z, _)| z),
+        _ => None,
     };
     let mut lo = 0.005;
     let mut hi = height_mm * 50.0;
@@ -260,7 +751,9 @@ pub fn solve_transline_width(
             None => hi = mid,
         }
     }
-    Some(0.5 * (lo + hi))
+    let w = 0.5 * (lo + hi);
+    let z = eval(w)?;
+    ((z - target_z0).abs() / target_z0 <= 1e-3).then_some(w)
 }
 
 pub fn solve_transline(
@@ -274,6 +767,7 @@ pub fn solve_transline(
     let (z0, er_eff) = match kind {
         TranslineKind::Microstrip => microstrip_z0(width_mm, height_mm, thickness_mm, er)?,
         TranslineKind::Stripline => stripline_z0(width_mm, height_mm, thickness_mm, er)?,
+        _ => return None,
     };
     let delay_ps_per_mm = er_eff.sqrt() / SPEED_OF_LIGHT_MM_PER_PS;
     let width_for_target_z0_mm = solve_transline_width(kind, target_z0, height_mm, thickness_mm, er);
@@ -282,6 +776,101 @@ pub fn solve_transline(
         er_eff,
         delay_ps_per_mm,
         width_for_target_z0_mm,
+    })
+}
+
+#[derive(Clone, Debug)]
+pub struct RectWaveguideResult {
+    pub fc10_ghz: f64,
+    pub propagating: bool,
+    pub at_cutoff: bool,
+    pub z0_ohm: Option<f64>,
+    pub lambda_g_mm: Option<f64>,
+    pub er_eff: f64,
+    pub alpha_cutoff_db_per_mm: Option<f64>,
+    pub te_modes: String,
+    pub tm_modes: String,
+    pub width_a_for_target_z0_mm: Option<f64>,
+}
+
+/// Rectangular waveguide solver, matching KiCad's `common/transline_calculations/rectwaveguide.cpp`
+/// (Pozar §3.3, eq. 3.84). `a_mm` is the broad wall, `b_mm` the narrow wall, `freq_ghz` the
+/// operating frequency in GHz, and `er` the filling dielectric permittivity.
+pub fn solve_rect_waveguide(
+    a_mm: f64,
+    b_mm: f64,
+    freq_ghz: f64,
+    er: f64,
+    target_z0: f64,
+) -> Option<RectWaveguideResult> {
+    if a_mm <= 0.0 || b_mm <= 0.0 || freq_ghz <= 0.0 || er < 1.0 {
+        return None;
+    }
+    const C_MM_GHZ: f64 = SPEED_OF_LIGHT_MM_PER_PS * 1e3; // 299.792458 mm * GHz
+    const LOG2DB: f64 = 8.685_889_638_065_035; // 20 / ln(10)
+    let sqrt_er = er.sqrt();
+    let fc = |m: i32, n: i32| -> f64 {
+        let kc_over_pi = ((m as f64 / a_mm).powi(2) + (n as f64 / b_mm).powi(2)).sqrt();
+        0.5 * C_MM_GHZ * kc_over_pi / sqrt_er
+    };
+    let fc10_ghz = fc(1, 0);
+    let is_at_cutoff = |f_c: f64| (freq_ghz - f_c).abs() <= 1e-9 * f_c;
+
+    let mut te = Vec::new();
+    let mut tm = Vec::new();
+    for m in 0..=6 {
+        for n in 0..=6 {
+            if m == 0 && n == 0 {
+                continue;
+            }
+            let f_c = fc(m, n);
+            if freq_ghz > f_c || is_at_cutoff(f_c) {
+                te.push(format!("H({m},{n})"));
+                if m >= 1 && n >= 1 {
+                    tm.push(format!("E({m},{n})"));
+                }
+            }
+        }
+    }
+    let te_modes = if te.is_empty() { "none".into() } else { te.join(" ") };
+    let tm_modes = if tm.is_empty() { "none".into() } else { tm.join(" ") };
+
+    let (propagating, at_cutoff, z0_ohm, lambda_g_mm, er_eff, alpha_cutoff_db_per_mm) =
+        if is_at_cutoff(fc10_ghz) {
+            (false, true, None, None, 0.0, None)
+        } else if freq_ghz > fc10_ghz {
+            let ratio_sq = (fc10_ghz / freq_ghz).powi(2);
+            let root = (1.0 - ratio_sq).sqrt();
+            let z0 = ZF0_OHM / sqrt_er / root;
+            let lambda_g = (C_MM_GHZ / (freq_ghz * sqrt_er)) / root;
+            (true, false, Some(z0), Some(lambda_g), 1.0 - ratio_sq, None)
+        } else {
+            let k_sq = (2.0 * PI * freq_ghz * sqrt_er / C_MM_GHZ).powi(2);
+            let kc_sq = (PI / a_mm).powi(2);
+            let alpha = LOG2DB * (kc_sq - k_sq).max(0.0).sqrt();
+            (false, false, None, None, 0.0, Some(alpha))
+        };
+
+    // Closed-form broad wall `a` synthesis for TE10 target Z0 (requires target_z0 > ZF0 / sqrt(er)).
+    let eta = ZF0_OHM / sqrt_er;
+    let width_a_for_target_z0_mm = (target_z0 > eta)
+        .then(|| {
+            let fc_req = freq_ghz * (1.0 - (eta / target_z0).powi(2)).sqrt();
+            C_MM_GHZ / (2.0 * fc_req * sqrt_er)
+        })
+        .filter(|v| v.is_finite() && *v > 0.0);
+
+    Some(RectWaveguideResult {
+        fc10_ghz,
+        propagating,
+        at_cutoff,
+        z0_ohm,
+        lambda_g_mm,
+        er_eff,
+        alpha_cutoff_db_per_mm,
+        te_modes,
+        tm_modes,
+        width_a_for_target_z0_mm,
     })
 }
 
@@ -1072,6 +1661,692 @@ pub fn solve_wavelength(freq_mhz: f64, er: f64, ur: f64) -> Option<WavelengthRes
     })
 }
 
+// ---- 9. Cable Size (KiCad panel_cable_size.cpp) & Galvanic Corrosion (panel_galvanic_corrosion.cpp)
+
+pub const VACUUM_PERMEABILITY: f64 = 1.256_637e-6;
+
+/// Exact KiCad `panel_cable_size.cpp` AWG0000..AWG30 wire table `(name, radius_m)`.
+pub const AWG_TABLE: &[(&str, f64)] = &[
+    ("AWG0000", 0.005842),
+    ("AWG000", 0.00520192),
+    ("AWG00", 0.00463296),
+    ("AWG0", 0.00412623),
+    ("AWG1", 0.00367411),
+    ("AWG2", 0.00327152),
+    ("AWG3", 0.00291338),
+    ("AWG4", 0.00259461),
+    ("AWG5", 0.00231013),
+    ("AWG6", 0.00205740),
+    ("AWG7", 0.00183261),
+    ("AWG8", 0.00163195),
+    ("AWG9", 0.00145288),
+    ("AWG10", 0.00129413),
+    ("AWG11", 0.00115189),
+    ("AWG12", 0.00102616),
+    ("AWG13", 0.0009144),
+    ("AWG14", 0.00081407),
+    ("AWG15", 0.00072517),
+    ("AWG16", 0.00064516),
+    ("AWG17", 0.00057531),
+    ("AWG18", 0.00051181),
+    ("AWG19", 0.00045593),
+    ("AWG20", 0.0004046),
+    ("AWG21", 0.00036195),
+    ("AWG22", 0.00032258),
+    ("AWG23", 0.00028702),
+    ("AWG24", 0.00025527),
+    ("AWG25", 0.00022773),
+    ("AWG26", 0.00020193),
+    ("AWG27", 0.00018034),
+    ("AWG28", 0.00016002),
+    ("AWG29", 0.00014351),
+    ("AWG30", 0.000127),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CableMaterial {
+    Copper,
+    Aluminum,
+    Silver,
+    Gold,
+}
+
+impl CableMaterial {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Copper => "Copper",
+            Self::Aluminum => "Aluminum",
+            Self::Silver => "Silver",
+            Self::Gold => "Gold",
+        }
+    }
+    /// Reference resistivity at 20 °C (Ω·m) and thermal coefficient (/°C), matching KiCad.
+    pub fn props(self) -> (f64, f64) {
+        match self {
+            Self::Copper => (1.72e-8, 3.93e-3),
+            Self::Aluminum => (2.65e-8, 4.29e-3),
+            Self::Silver => (1.59e-8, 3.80e-3),
+            Self::Gold => (2.44e-8, 3.40e-3),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CableSizeResult {
+    pub area_mm2: f64,
+    pub resistivity_ohm_m: f64,
+    pub linear_resistance_ohm_per_m: f64,
+    pub max_freq_hz: f64,
+    pub ampacity_a: f64,
+    pub dc_resistance_ohm: f64,
+    pub voltage_drop_v: f64,
+    pub power_loss_w: f64,
+}
+
+/// Exact KiCad `PANEL_CABLE_SIZE::updateAll` formulas (`panel_cable_size.cpp:544-570`).
+pub fn solve_cable_size(
+    diameter_mm: f64,
+    temp_c: f64,
+    current_a: f64,
+    length_m: f64,
+    amp_density_a_per_mm2: f64,
+    material: CableMaterial,
+) -> Option<CableSizeResult> {
+    if !diameter_mm.is_finite()
+        || !temp_c.is_finite()
+        || !current_a.is_finite()
+        || !length_m.is_finite()
+        || !amp_density_a_per_mm2.is_finite()
+        || diameter_mm <= 0.0
+        || current_a < 0.0
+        || length_m < 0.0
+        || amp_density_a_per_mm2 <= 0.0
+    {
+        return None;
+    }
+    let (rho_ref, alpha) = material.props();
+    let rho = rho_ref * (1.0 + alpha * (temp_c - 20.0));
+    if !rho.is_finite() || rho <= 0.0 {
+        return None;
+    }
+    let r_m = (diameter_mm * 1e-3) * 0.5;
+    let area_m2 = std::f64::consts::PI * r_m * r_m;
+    let area_mm2 = area_m2 * 1e6;
+    let linear_resistance_ohm_per_m = rho / area_m2;
+    let max_freq_hz = rho / (area_m2 * VACUUM_PERMEABILITY);
+    let ampacity_a = area_mm2 * amp_density_a_per_mm2;
+    let dc_resistance_ohm = linear_resistance_ohm_per_m * length_m;
+    let voltage_drop_v = dc_resistance_ohm * current_a;
+    let power_loss_w = voltage_drop_v * current_a;
+    Some(CableSizeResult {
+        area_mm2,
+        resistivity_ohm_m: rho,
+        linear_resistance_ohm_per_m,
+        max_freq_hz,
+        ampacity_a,
+        dc_resistance_ohm,
+        voltage_drop_v,
+        power_loss_w,
+    })
+}
+
+/// Exact KiCad `panel_galvanic_corrosion.cpp` 36-entry MIL-STD-889D / NASA-STD-6012 galvanic series
+/// `(name, symbol, potential_v_vs_cu)`.
+pub const GALVANIC_METALS: &[(&str, &str, f64)] = &[
+    ("Rhodium", "Rh", -0.60),
+    ("Platinum", "Pt", -0.57),
+    ("Palladium", "Pd", -0.50),
+    ("Gold", "Au", -0.44),
+    ("Stainless steel 316L", "316L", -0.35),
+    ("Inconel", "Inconel", -0.35),
+    ("Indium", "In", -0.34),
+    ("Titanium, passive", "Ti", -0.32),
+    ("Stainless steel 18-9", "18-9 SS", -0.32),
+    ("Silver", "Ag", -0.22),
+    ("Mercury", "Hg", -0.22),
+    ("ENEPIG (Ni/Pd/Au)", "ENEPIG", -0.18),
+    ("ENIG (Ni/Au)", "ENIG", -0.15),
+    ("Nickel", "Ni", -0.14),
+    ("Carbon (Graphitic)", "C", -0.10),
+    ("Copper", "Cu", 0.00),
+    ("Copper-Aluminium", "CuAl10", 0.03),
+    ("Brass", "CuZn39Pb", 0.08),
+    ("Beryllium copper", "CuBe2", 0.15),
+    ("Lead-free Solder", "SAC305", 0.15),
+    ("Phosphor bronze", "CuSnP", 0.15),
+    ("Bronze", "CuSn12", 0.20),
+    ("Tin-Nickel (Sn/Ni)", "SnNi", 0.21),
+    ("Solder 63/37 (Eutectic)", "Sn63Pb37", 0.21),
+    ("Solder 60/40 (Leaded)", "Sn60Pb40", 0.22),
+    ("Tin", "Sn", 0.23),
+    ("Lead", "Pb", 0.27),
+    ("2xxx series Al alloy", "AlCu4Mg", 0.37),
+    ("Cast iron", "Fe-C-Si", 0.38),
+    ("Carbon steel", "Fe-C", 0.43),
+    ("Aluminium, chromated", "Al-Chromate", 0.50),
+    ("Aluminium, pure, passive", "Al", 0.52),
+    ("Cadmium", "Cd", 0.53),
+    ("Iron", "Fe", 0.535),
+    ("Chrome, passive", "Cr", 0.63),
+    ("Zinc", "Zn", 0.83),
+    ("Steel, zinc-plated", "Fe-Zn", 0.83),
+    ("Manganese", "Mn", 0.90),
+    ("Magnesium", "Mg", 1.38),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GalvanicRating {
+    HarshSafe,
+    NormalSafe,
+    ControlledOnly,
+    HighRisk,
+}
+
+impl GalvanicRating {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::HarshSafe => "Safe for harsh / marine environments (<= 0.15 V)",
+            Self::NormalSafe => "Safe for normal outdoor / humid environments (<= 0.25 V)",
+            Self::ControlledOnly => "Controlled indoor environments only (<= 0.50 V)",
+            Self::HighRisk => "High galvanic corrosion risk (> 0.50 V)",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GalvanicResult {
+    pub delta_v: f64,
+    pub rating: GalvanicRating,
+    /// Index of the more anodic (corroding) metal, or `None` when potentials are equal.
+    pub anode_idx: Option<usize>,
+}
+
+pub fn solve_galvanic_corrosion(idx_a: usize, idx_b: usize) -> Option<GalvanicResult> {
+    let (_, _, pa) = *GALVANIC_METALS.get(idx_a)?;
+    let (_, _, pb) = *GALVANIC_METALS.get(idx_b)?;
+    let delta_v = (pa - pb).abs();
+    let rating = if delta_v <= 0.15 + 1e-9 {
+        GalvanicRating::HarshSafe
+    } else if delta_v <= 0.25 + 1e-9 {
+        GalvanicRating::NormalSafe
+    } else if delta_v <= 0.50 + 1e-9 {
+        GalvanicRating::ControlledOnly
+    } else {
+        GalvanicRating::HighRisk
+    };
+    // In KiCad's table, more positive values are more anodic (less noble, corrode first).
+    let anode_idx = if (pa - pb).abs() < 1e-9 {
+        None
+    } else if pa > pb {
+        Some(idx_a)
+    } else {
+        Some(idx_b)
+    };
+    Some(GalvanicResult { delta_v, rating, anode_idx })
+}
+
+// ---- 10. E-Series Standard Values & Parallel/Series Resistor Substitution (KiCad `eseries.cpp` & `resistor_substitution_utils.cpp`)
+
+const ESERIES_E24_TABLE: [u16; 24] = [
+    100, 110, 120, 130, 150, 160, 180, 200, 220, 240, 270, 300,
+    330, 360, 390, 430, 470, 510, 560, 620, 680, 750, 820, 910,
+];
+
+const ESERIES_E192_TABLE: [u16; 192] = [
+    100, 101, 102, 104, 105, 106, 107, 109, 110, 111, 113, 114, 115, 117, 118, 120, 121, 123,
+    124, 126, 127, 129, 130, 132, 133, 135, 137, 138, 140, 142, 143, 145, 147, 149, 150, 152,
+    154, 156, 158, 160, 162, 164, 165, 167, 169, 172, 174, 176, 178, 180, 182, 184, 187, 189,
+    191, 193, 196, 198, 200, 203, 205, 208, 210, 213, 215, 218, 221, 223, 226, 229, 232, 234,
+    237, 240, 243, 246, 249, 252, 255, 258, 261, 264, 267, 271, 274, 277, 280, 284, 287, 291,
+    294, 298, 301, 305, 309, 312, 316, 320, 324, 328, 332, 336, 340, 344, 348, 352, 357, 361,
+    365, 370, 374, 379, 383, 388, 392, 397, 402, 407, 412, 417, 422, 427, 432, 437, 442, 448,
+    453, 459, 464, 470, 475, 481, 487, 493, 499, 505, 511, 517, 523, 530, 536, 542, 549, 556,
+    562, 569, 576, 583, 590, 597, 604, 612, 619, 626, 634, 642, 649, 657, 665, 673, 681, 690,
+    698, 706, 715, 723, 732, 741, 750, 759, 768, 777, 787, 796, 806, 816, 825, 835, 845, 856,
+    866, 876, 887, 898, 909, 920, 931, 942, 953, 965, 976, 988,
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EseriesDisplayKind {
+    E1,
+    E3,
+    E6,
+    E12,
+    E24,
+    E48,
+    E96,
+    E192,
+}
+
+impl EseriesDisplayKind {
+    const ALL: [Self; 8] = [
+        Self::E1,
+        Self::E3,
+        Self::E6,
+        Self::E12,
+        Self::E24,
+        Self::E48,
+        Self::E96,
+        Self::E192,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::E1 => "E1",
+            Self::E3 => "E3",
+            Self::E6 => "E6",
+            Self::E12 => "E12",
+            Self::E24 => "E24",
+            Self::E48 => "E48",
+            Self::E96 => "E96",
+            Self::E192 => "E192",
+        }
+    }
+
+    pub fn tolerance_label(self) -> &'static str {
+        match self {
+            Self::E1 => "decade only",
+            Self::E3 => "±40%",
+            Self::E6 => "±20%",
+            Self::E12 => "±10%",
+            Self::E24 => "±5%",
+            Self::E48 => "±2%",
+            Self::E96 => "±1%",
+            Self::E192 => "±0.5% / ±0.25% / ±0.1%",
+        }
+    }
+}
+
+/// Standard 3-digit decade mantissas for IEC 60063 E-series (matching KiCad `ESERIES::ESERIES_VALUES`).
+pub fn eseries_values(series: EseriesDisplayKind) -> Vec<u16> {
+    let (table, step): (&[u16], usize) = match series {
+        EseriesDisplayKind::E1 => (&ESERIES_E24_TABLE, 24),
+        EseriesDisplayKind::E3 => (&ESERIES_E24_TABLE, 8),
+        EseriesDisplayKind::E6 => (&ESERIES_E24_TABLE, 4),
+        EseriesDisplayKind::E12 => (&ESERIES_E24_TABLE, 2),
+        EseriesDisplayKind::E24 => (&ESERIES_E24_TABLE, 1),
+        EseriesDisplayKind::E48 => (&ESERIES_E192_TABLE, 4),
+        EseriesDisplayKind::E96 => (&ESERIES_E192_TABLE, 2),
+        EseriesDisplayKind::E192 => (&ESERIES_E192_TABLE, 1),
+    };
+    table.iter().step_by(step).copied().collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RCalcSeries {
+    E1,
+    E3,
+    E6,
+    E12,
+    E24,
+}
+
+impl RCalcSeries {
+    const ALL: [Self; 5] = [Self::E1, Self::E3, Self::E6, Self::E12, Self::E24];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::E1 => "E1",
+            Self::E3 => "E3",
+            Self::E6 => "E6",
+            Self::E12 => "E12",
+            Self::E24 => "E24",
+        }
+    }
+
+    fn as_display(self) -> EseriesDisplayKind {
+        match self {
+            Self::E1 => EseriesDisplayKind::E1,
+            Self::E3 => EseriesDisplayKind::E3,
+            Self::E6 => EseriesDisplayKind::E6,
+            Self::E12 => EseriesDisplayKind::E12,
+            Self::E24 => EseriesDisplayKind::E24,
+        }
+    }
+}
+
+const RES_CALC_EPSILON: f64 = 1e-12;
+const RES_CALC_FIRST_OHM: f64 = 10.0;
+const RES_CALC_LAST_OHM: f64 = 1e6;
+const RES_CALC_MIN_TARGET_OHM: f64 = RES_CALC_FIRST_OHM / 4.0;
+const RES_CALC_MAX_TARGET_OHM: f64 = RES_CALC_LAST_OHM * 4.0;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResSolution {
+    pub value_ohm: f64,
+    pub formula: String,
+    pub parts: Vec<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResSubResult {
+    pub target_ohm: f64,
+    pub sol_2r: ResSolution,
+    /// `None` means an exact value was already achieved with 2 resistors ("Not worth using").
+    pub sol_3r: Option<ResSolution>,
+    /// `None` means an exact value was already achieved with 2 or 3 resistors ("Not worth using").
+    pub sol_4r: Option<ResSolution>,
+}
+
+pub fn format_res_sub_error(value_ohm: f64, target_ohm: f64) -> String {
+    let error = (value_ohm / target_ohm - 1.0) * 100.0;
+    if error.abs() < RES_CALC_EPSILON {
+        "Exact".into()
+    } else if error.abs() < 0.01 {
+        "<0.01%".into()
+    } else {
+        format!("{error:+.2}%")
+    }
+}
+
+fn str_res_value(value_ohm: f64) -> String {
+    if value_ohm < 1000.0 {
+        format!("{}R", value_ohm.round() as i64)
+    } else {
+        let (div, unit) = if value_ohm >= 1e6 { (1e6, 'M') } else { (1e3, 'K') };
+        let scaled = value_ohm / div;
+        let int_part = scaled.floor() as i64;
+        let mantissa = ((scaled - int_part as f64) * 10.0).round() as i64;
+        if mantissa >= 10 {
+            format!("{}{}", int_part + 1, unit)
+        } else if mantissa > 0 {
+            format!("{int_part}{unit}{mantissa}")
+        } else {
+            format!("{int_part}{unit}")
+        }
+    }
+}
+
+fn maybe_embrace(text: &str, required: char) -> String {
+    let mut paren = 0i32;
+    for ch in text.chars() {
+        match ch {
+            '(' => paren += 1,
+            ')' => paren -= 1,
+            c if c == required && paren == 0 => return format!("({text})"),
+            _ => {}
+        }
+    }
+    text.to_owned()
+}
+
+fn combine_serial(a: &ResSolution, b: &ResSolution) -> ResSolution {
+    let mut parts = Vec::with_capacity(a.parts.len() + b.parts.len());
+    parts.extend_from_slice(&a.parts);
+    parts.extend_from_slice(&b.parts);
+    ResSolution {
+        value_ohm: a.value_ohm + b.value_ohm,
+        formula: format!("{} + {}", maybe_embrace(&a.formula, '|'), maybe_embrace(&b.formula, '|')),
+        parts,
+    }
+}
+
+fn combine_parallel(a: &ResSolution, b: &ResSolution) -> ResSolution {
+    let mut parts = Vec::with_capacity(a.parts.len() + b.parts.len());
+    parts.extend_from_slice(&a.parts);
+    parts.extend_from_slice(&b.parts);
+    ResSolution {
+        value_ohm: a.value_ohm * b.value_ohm / (a.value_ohm + b.value_ohm),
+        formula: format!("{} | {}", maybe_embrace(&a.formula, '+'), maybe_embrace(&b.formula, '+')),
+        parts,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Pair2R {
+    value: f64,
+    i1: u16,
+    i2: u16,
+    parallel: bool,
+}
+
+impl Pair2R {
+    fn materialize(self, buf_1r: &[ResSolution]) -> ResSolution {
+        let a = &buf_1r[self.i1 as usize];
+        let b = &buf_1r[self.i2 as usize];
+        let formula = if self.parallel {
+            format!("{} | {}", a.formula, b.formula)
+        } else {
+            format!("{} + {}", a.formula, b.formula)
+        };
+        ResSolution {
+            value_ohm: self.value,
+            formula,
+            parts: vec![a.value_ohm, b.value_ohm],
+        }
+    }
+}
+
+struct ResCollector {
+    target: f64,
+    best_dev: f64,
+    best: Option<ResSolution>,
+}
+
+impl ResCollector {
+    fn new(target: f64) -> Self {
+        Self { target, best_dev: f64::INFINITY, best: None }
+    }
+
+    fn unique_count(parts: &[f64]) -> usize {
+        let mut sorted = parts.to_vec();
+        sorted.sort_by(f64::total_cmp);
+        let mut count = 0usize;
+        let mut last = 0.0;
+        for (idx, v) in sorted.into_iter().enumerate() {
+            if idx == 0 || (v - last).abs() > RES_CALC_EPSILON {
+                count += 1;
+                last = v;
+            }
+        }
+        count
+    }
+
+    fn better_candidate(cand: &ResSolution, best: &ResSolution) -> bool {
+        let cu = Self::unique_count(&cand.parts);
+        let bu = Self::unique_count(&best.parts);
+        if cu != bu {
+            return cu < bu;
+        }
+        if cand.parts.len() != best.parts.len() {
+            return cand.parts.len() < best.parts.len();
+        }
+        cand.formula < best.formula
+    }
+
+    #[inline]
+    fn consider(&mut self, value: f64, build: impl FnOnce() -> ResSolution) {
+        if !value.is_finite() {
+            return;
+        }
+        let dev = (value - self.target).abs();
+        if dev + RES_CALC_EPSILON < self.best_dev {
+            self.best_dev = dev;
+            self.best = Some(build());
+        } else if (dev - self.best_dev).abs() < RES_CALC_EPSILON {
+            let cand = build();
+            let take = self.best.as_ref().is_none_or(|b| Self::better_candidate(&cand, b));
+            if take {
+                self.best = Some(cand);
+            }
+        }
+    }
+}
+
+#[inline]
+fn find_in_2r(buf_2r: &[Pair2R], target: f64) -> (Pair2R, Pair2R) {
+    let last = buf_2r.len() - 1;
+    if target.is_nan() {
+        return (buf_2r[0], buf_2r[0]);
+    }
+    if target <= buf_2r[0].value || target >= buf_2r[last].value {
+        return (buf_2r[0], buf_2r[last]);
+    }
+    let idx = buf_2r.partition_point(|p| p.value < target);
+    if idx == 0 {
+        (buf_2r[0], buf_2r[0])
+    } else if idx >= buf_2r.len() {
+        (buf_2r[last], buf_2r[last])
+    } else {
+        (buf_2r[idx - 1], buf_2r[idx])
+    }
+}
+
+/// KiCad `RES_EQUIV_CALC` port (`resistor_substitution_utils.cpp`): finds optimal 2R, 3R, and 4R
+/// series/parallel combinations from `series` (10 Ω .. 1 MΩ) matching `target_kohm`, excluding
+/// `target_kohm` itself (if present in the series) plus up to two optional excluded values.
+pub fn solve_resistor_substitution(
+    target_kohm: f64,
+    exclude1_kohm: Option<f64>,
+    exclude2_kohm: Option<f64>,
+    series: RCalcSeries,
+) -> Option<ResSubResult> {
+    let target_ohm = target_kohm * 1000.0;
+    if !target_ohm.is_finite()
+        || target_ohm < RES_CALC_MIN_TARGET_OHM
+        || target_ohm > RES_CALC_MAX_TARGET_OHM
+    {
+        return None;
+    }
+
+    let list = eseries_values(series.as_display());
+    let base0 = list[0] as f64;
+    let mut excluded = vec![target_ohm];
+    if let Some(e) = exclude1_kohm.filter(|v| v.is_finite()) {
+        excluded.push(e * 1000.0);
+    }
+    if let Some(e) = exclude2_kohm.filter(|v| v.is_finite()) {
+        excluded.push(e * 1000.0);
+    }
+
+    let mut buf_1r = Vec::new();
+    let mut curr_decade = RES_CALC_FIRST_OHM;
+    'decades: loop {
+        let mult = curr_decade / base0;
+        for &entry in &list {
+            let value = mult * entry as f64;
+            if !excluded.iter().any(|&ex| (value - ex).abs() < RES_CALC_EPSILON) {
+                buf_1r.push(ResSolution {
+                    value_ohm: value,
+                    formula: str_res_value(value),
+                    parts: vec![value],
+                });
+            }
+            if value >= RES_CALC_LAST_OHM {
+                break 'decades;
+            }
+        }
+        curr_decade *= 10.0;
+    }
+    if buf_1r.is_empty() {
+        return None;
+    }
+
+    let n1 = buf_1r.len();
+    let mut buf_2r = Vec::with_capacity(n1 * (n1 + 1));
+    for i1 in 0..n1 {
+        let r1 = buf_1r[i1].value_ohm;
+        for i2 in i1..n1 {
+            let r2 = buf_1r[i2].value_ohm;
+            buf_2r.push(Pair2R { value: r1 + r2, i1: i1 as u16, i2: i2 as u16, parallel: false });
+            buf_2r.push(Pair2R {
+                value: r1 * r2 / (r1 + r2),
+                i1: i1 as u16,
+                i2: i2 as u16,
+                parallel: true,
+            });
+        }
+    }
+    buf_2r.sort_by(|a, b| a.value.total_cmp(&b.value));
+
+    // 2R solution
+    let sol_2r = {
+        let mut col = ResCollector::new(target_ohm);
+        let (p0, p1) = find_in_2r(&buf_2r, target_ohm);
+        col.consider(p0.value, || p0.materialize(&buf_1r));
+        col.consider(p1.value, || p1.materialize(&buf_1r));
+        col.best?
+    };
+
+    // 3R solution (only if 2R is not exact)
+    let sol_3r = if (sol_2r.value_ohm - target_ohm).abs() > RES_CALC_EPSILON {
+        let mut col = ResCollector::new(target_ohm);
+        for r in &buf_1r {
+            let (p0, p1) = find_in_2r(&buf_2r, target_ohm - r.value_ohm);
+            col.consider(p0.value + r.value_ohm, || combine_serial(&p0.materialize(&buf_1r), r));
+            col.consider(p1.value + r.value_ohm, || combine_serial(&p1.materialize(&buf_1r), r));
+
+            let (q0, q1) = find_in_2r(&buf_2r, target_ohm * r.value_ohm / (r.value_ohm - target_ohm));
+            col.consider(q0.value * r.value_ohm / (q0.value + r.value_ohm), || {
+                combine_parallel(&q0.materialize(&buf_1r), r)
+            });
+            col.consider(q1.value * r.value_ohm / (q1.value + r.value_ohm), || {
+                combine_parallel(&q1.materialize(&buf_1r), r)
+            });
+        }
+        col.best
+    } else {
+        None
+    };
+
+    // 4R solution (only if 3R exists and is not exact)
+    let sol_4r = if let Some(ref s3) = sol_3r {
+        if (s3.value_ohm - target_ohm).abs() > RES_CALC_EPSILON {
+            let mut col = ResCollector::new(target_ohm);
+            for &rr in &buf_2r {
+                let (p0, p1) = find_in_2r(&buf_2r, target_ohm - rr.value);
+                col.consider(p0.value + rr.value, || {
+                    combine_serial(&p0.materialize(&buf_1r), &rr.materialize(&buf_1r))
+                });
+                col.consider(p1.value + rr.value, || {
+                    combine_serial(&p1.materialize(&buf_1r), &rr.materialize(&buf_1r))
+                });
+
+                let (q0, q1) = find_in_2r(&buf_2r, target_ohm * rr.value / (rr.value - target_ohm));
+                col.consider(q0.value * rr.value / (q0.value + rr.value), || {
+                    combine_parallel(&q0.materialize(&buf_1r), &rr.materialize(&buf_1r))
+                });
+                col.consider(q1.value * rr.value / (q1.value + rr.value), || {
+                    combine_parallel(&q1.materialize(&buf_1r), &rr.materialize(&buf_1r))
+                });
+            }
+            for r1 in &buf_1r {
+                for r2 in &buf_1r {
+                    let t_sp = (target_ohm - r1.value_ohm) * r2.value_ohm
+                        / (r1.value_ohm + r2.value_ohm - target_ohm);
+                    let (p0, p1) = find_in_2r(&buf_2r, t_sp);
+                    let v0 = r1.value_ohm + (r2.value_ohm * p0.value / (r2.value_ohm + p0.value));
+                    col.consider(v0, || {
+                        combine_serial(r1, &combine_parallel(r2, &p0.materialize(&buf_1r)))
+                    });
+                    let v1 = r1.value_ohm + (r2.value_ohm * p1.value / (r2.value_ohm + p1.value));
+                    col.consider(v1, || {
+                        combine_serial(r1, &combine_parallel(r2, &p1.materialize(&buf_1r)))
+                    });
+
+                    let t_ps = target_ohm * r1.value_ohm / (r1.value_ohm - target_ohm) - r2.value_ohm;
+                    let (q0, q1) = find_in_2r(&buf_2r, t_ps);
+                    let s0 = r2.value_ohm + q0.value;
+                    col.consider(r1.value_ohm * s0 / (r1.value_ohm + s0), || {
+                        combine_parallel(r1, &combine_serial(r2, &q0.materialize(&buf_1r)))
+                    });
+                    let s1 = r2.value_ohm + q1.value;
+                    col.consider(r1.value_ohm * s1 / (r1.value_ohm + s1), || {
+                        combine_parallel(r1, &combine_serial(r2, &q1.materialize(&buf_1r)))
+                    });
+                }
+            }
+            col.best
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    Some(ResSubResult { target_ohm, sol_2r, sol_3r, sol_4r })
+}
+
 // ---- GPUI Interactive PCB Calculator View
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1084,10 +2359,12 @@ pub enum CalcTab {
     ColorCode,
     BoardClass,
     PthWavelength,
+    CableGalvanic,
+    EseriesRCalc,
 }
 
 impl CalcTab {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 10] = [
         Self::TrackWidth,
         Self::Transline,
         Self::ViaSize,
@@ -1096,6 +2373,8 @@ impl CalcTab {
         Self::ColorCode,
         Self::BoardClass,
         Self::PthWavelength,
+        Self::CableGalvanic,
+        Self::EseriesRCalc,
     ];
 
     fn label(self) -> &'static str {
@@ -1108,6 +2387,8 @@ impl CalcTab {
             Self::ColorCode => "Color Code",
             Self::BoardClass => "Board Class",
             Self::PthWavelength => "PTH / λ",
+            Self::CableGalvanic => "Cable / Galvanic",
+            Self::EseriesRCalc => "E-Series",
         }
     }
 }
@@ -1122,9 +2403,17 @@ enum FieldId {
     TwIntTh,
     // Transline
     TlWidth,
+    TlGap,
     TlHeight,
     TlThickness,
     TlEr,
+    TlErEnv,
+    TlDin,
+    TlDout,
+    TlTwists,
+    TlWgA,
+    TlWgB,
+    TlWgFreqGhz,
     TlTargetZ0,
     // Via size
     ViaHole,
@@ -1161,6 +2450,16 @@ enum FieldId {
     WlFreqMhz,
     WlEr,
     WlUr,
+    // Cable Size
+    CableDiam,
+    CableTemp,
+    CableCurrent,
+    CableLength,
+    CableDensity,
+    // E-Series Resistor Substitution
+    RCalcTarget,
+    RCalcExcl1,
+    RCalcExcl2,
 }
 
 pub struct PcbCalculatorView {
@@ -1186,9 +2485,17 @@ pub struct PcbCalculatorView {
     // Transline inputs
     tl_kind: TranslineKind,
     tl_width: String,
+    tl_gap: String,
     tl_height: String,
     tl_thickness: String,
     tl_er: String,
+    tl_er_env: String,
+    tl_din: String,
+    tl_dout: String,
+    tl_twists: String,
+    tl_wg_a: String,
+    tl_wg_b: String,
+    tl_wg_freq_ghz: String,
     tl_target_z0: String,
 
     // Via size inputs
@@ -1244,6 +2551,25 @@ pub struct PcbCalculatorView {
     wl_freq_mhz: String,
     wl_er: String,
     wl_ur: String,
+
+    // Cable Size & Galvanic Corrosion inputs
+    cable_awg: Option<usize>,
+    cable_mat: CableMaterial,
+    cable_diam_mm: String,
+    cable_temp_c: String,
+    cable_current_a: String,
+    cable_length_m: String,
+    cable_density: String,
+    galv_a: usize,
+    galv_b: usize,
+
+    // E-Series & Resistor Substitution inputs
+    rcalc_series: RCalcSeries,
+    rcalc_target: String,
+    rcalc_excl1: String,
+    rcalc_excl2: String,
+    rcalc_cache: Option<((RCalcSeries, String, String, String), Option<ResSubResult>)>,
+    eseries_disp: EseriesDisplayKind,
 }
 
 impl Focusable for PcbCalculatorView {
@@ -1272,9 +2598,17 @@ impl PcbCalculatorView {
 
             tl_kind: TranslineKind::Microstrip,
             tl_width: "0.35".into(),
+            tl_gap: "0.20".into(),
             tl_height: "0.20".into(),
             tl_thickness: "0.035".into(),
             tl_er: "4.5".into(),
+            tl_er_env: "1.0".into(),
+            tl_din: "0.90".into(),
+            tl_dout: "2.95".into(),
+            tl_twists: "0.05".into(),
+            tl_wg_a: "22.86".into(),
+            tl_wg_b: "10.16".into(),
+            tl_wg_freq_ghz: "10.0".into(),
             tl_target_z0: "50.0".into(),
 
             via_hole: "0.4".into(),
@@ -1324,6 +2658,23 @@ impl PcbCalculatorView {
             wl_freq_mhz: "1000.0".into(),
             wl_er: "4.5".into(),
             wl_ur: "1.0".into(),
+
+            cable_awg: Some(21), // AWG18 (1.02362 mm)
+            cable_mat: CableMaterial::Copper,
+            cable_diam_mm: format!("{:.5}", AWG_TABLE[21].1 * 2000.0),
+            cable_temp_c: "20.0".into(),
+            cable_current_a: "1.0".into(),
+            cable_length_m: "1.0".into(),
+            cable_density: "3.0".into(),
+            galv_a: 15, // Copper (0.00 V)
+            galv_b: 12, // ENIG (-0.15 V)
+
+            rcalc_series: RCalcSeries::E6,
+            rcalc_target: "3.5".into(),
+            rcalc_excl1: String::new(),
+            rcalc_excl2: String::new(),
+            rcalc_cache: None,
+            eseries_disp: EseriesDisplayKind::E24,
         }
     }
 
@@ -1340,9 +2691,17 @@ impl PcbCalculatorView {
             FieldId::TwExtTh => &mut self.tw_ext_th,
             FieldId::TwIntTh => &mut self.tw_int_th,
             FieldId::TlWidth => &mut self.tl_width,
+            FieldId::TlGap => &mut self.tl_gap,
             FieldId::TlHeight => &mut self.tl_height,
             FieldId::TlThickness => &mut self.tl_thickness,
             FieldId::TlEr => &mut self.tl_er,
+            FieldId::TlErEnv => &mut self.tl_er_env,
+            FieldId::TlDin => &mut self.tl_din,
+            FieldId::TlDout => &mut self.tl_dout,
+            FieldId::TlTwists => &mut self.tl_twists,
+            FieldId::TlWgA => &mut self.tl_wg_a,
+            FieldId::TlWgB => &mut self.tl_wg_b,
+            FieldId::TlWgFreqGhz => &mut self.tl_wg_freq_ghz,
             FieldId::TlTargetZ0 => &mut self.tl_target_z0,
             FieldId::ViaHole => &mut self.via_hole,
             FieldId::ViaPlate => &mut self.via_plate,
@@ -1373,6 +2732,14 @@ impl PcbCalculatorView {
             FieldId::WlFreqMhz => &mut self.wl_freq_mhz,
             FieldId::WlEr => &mut self.wl_er,
             FieldId::WlUr => &mut self.wl_ur,
+            FieldId::CableDiam => &mut self.cable_diam_mm,
+            FieldId::CableTemp => &mut self.cable_temp_c,
+            FieldId::CableCurrent => &mut self.cable_current_a,
+            FieldId::CableLength => &mut self.cable_length_m,
+            FieldId::CableDensity => &mut self.cable_density,
+            FieldId::RCalcTarget => &mut self.rcalc_target,
+            FieldId::RCalcExcl1 => &mut self.rcalc_excl1,
+            FieldId::RCalcExcl2 => &mut self.rcalc_excl2,
         }
     }
 
@@ -1389,6 +2756,9 @@ impl PcbCalculatorView {
     }
     fn store(&mut self) {
         if let Some(field) = self.active_field {
+            if field == FieldId::CableDiam {
+                self.cable_awg = None;
+            }
             *self.field_mut(field) = self.edit.text.clone();
         }
     }
@@ -1582,8 +2952,13 @@ impl EntityInputHandler for PcbCalculatorView {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let caret = self.drawn.borrow().as_ref().map(|(from, line)| from.x + line.x_for_index(self.edit.caret));
-        Some(Bounds::new(point(caret.unwrap_or(element_bounds.origin.x), element_bounds.origin.y), size(px(1.), px(18.))))
+        if let Some((from, line)) = self.drawn.borrow().as_ref() {
+            return Some(Bounds::new(
+                point(from.x + line.x_for_index(self.edit.caret), from.y),
+                size(px(1.), px(14.)),
+            ));
+        }
+        Some(Bounds::new(element_bounds.origin, size(px(1.), px(18.))))
     }
 
     fn character_index_for_point(&mut self, _: Point<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
@@ -1744,78 +3119,294 @@ impl Render for PcbCalculatorView {
                     })
             }
             CalcTab::Transline => {
-                let res = (|| {
-                    solve_transline(
-                        self.tl_kind,
-                        parse_f64_opt(&self.tl_width)?,
-                        parse_f64_opt(&self.tl_height)?,
-                        parse_f64_opt(&self.tl_thickness)?,
-                        parse_f64_opt(&self.tl_er)?,
-                        parse_f64_opt(&self.tl_target_z0)?,
-                    )
-                })();
-                let is_ms = self.tl_kind == TranslineKind::Microstrip;
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
+                let kind = self.tl_kind;
+                let selector = div().flex().flex_wrap().gap_1().children(TranslineKind::ALL.iter().copied().map(|k| {
+                    let sel = kind == k;
+                    div()
+                        .id(("tl-kind", k as usize))
+                        .px_2()
+                        .py(px(3.))
+                        .cursor_pointer()
+                        .bg(if sel { t.active() } else { t.raise() })
+                        .border_1()
+                        .border_color(if sel { t.accent() } else { t.line() })
+                        .text_size(px(10.))
+                        .child(k.label())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.tl_kind = k;
+                            cx.notify();
+                        }))
+                }));
+                match kind {
+                    TranslineKind::Microstrip | TranslineKind::Stripline => {
+                        let is_ms = kind == TranslineKind::Microstrip;
+                        let res = (|| {
+                            solve_transline(
+                                kind,
+                                parse_f64_opt(&self.tl_width)?,
+                                parse_f64_opt(&self.tl_height)?,
+                                parse_f64_opt(&self.tl_thickness)?,
+                                parse_f64_opt(&self.tl_er)?,
+                                parse_f64_opt(&self.tl_target_z0)?,
+                            )
+                        })();
                         div()
                             .flex()
+                            .flex_col()
                             .gap_2()
-                            .child(
-                                div()
-                                    .id("tl-ms")
-                                    .px_2()
-                                    .py(px(3.))
-                                    .cursor_pointer()
-                                    .bg(if is_ms { t.active() } else { t.raise() })
-                                    .border_1()
-                                    .border_color(if is_ms { t.accent() } else { t.line() })
-                                    .text_size(px(11.))
-                                    .child("Microstrip")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.tl_kind = TranslineKind::Microstrip;
-                                        cx.notify();
-                                    })),
+                            .child(selector)
+                            .child(input_row("tl-w", FieldId::TlWidth, "Trace width (W)", &self.tl_width, "mm", cx))
+                            .child(input_row("tl-h", FieldId::TlHeight, if is_ms { "Dielectric height (H)" } else { "Plane spacing (B)" }, &self.tl_height, "mm", cx))
+                            .child(input_row("tl-t", FieldId::TlThickness, "Copper thickness (T)", &self.tl_thickness, "mm", cx))
+                            .child(input_row("tl-er", FieldId::TlEr, "Dielectric εr", &self.tl_er, "", cx))
+                            .child(input_row("tl-z0", FieldId::TlTargetZ0, "Target Z0", &self.tl_target_z0, "Ω", cx))
+                            .child(div().h(px(6.)))
+                            .when_some(res, |d, r| {
+                                d.child(result_row("Characteristic Z0", format!("{:.2} Ω", r.z0_ohm)))
+                                    .child(result_row("Effective εr", format!("{:.3}", r.er_eff)))
+                                    .child(result_row("Propagation delay", format!("{:.2} ps/mm", r.delay_ps_per_mm)))
+                                    .child(result_row(
+                                        "Width for target Z0",
+                                        r.width_for_target_z0_mm
+                                            .map(|w| format!("{w:.4} mm ({:.2} mil)", w / MIL_IN_MM))
+                                            .unwrap_or_else(|| "Out of range".into()),
+                                    ))
+                            })
+                            .when(res.is_none(), |d| {
+                                d.child(div().text_size(px(11.)).text_color(t.warn()).child("Invalid transmission line geometry or εr < 1"))
+                            })
+                    }
+                    TranslineKind::CoupledMicrostrip | TranslineKind::CoupledStripline => {
+                        let is_sl = kind == TranslineKind::CoupledStripline;
+                        let res = (|| {
+                            solve_coupled_line(
+                                is_sl,
+                                parse_f64_opt(&self.tl_width)?,
+                                parse_f64_opt(&self.tl_gap)?,
+                                parse_f64_opt(&self.tl_height)?,
+                                parse_f64_opt(&self.tl_thickness)?,
+                                parse_f64_opt(&self.tl_er)?,
+                                parse_f64_opt(&self.tl_target_z0)?,
                             )
-                            .child(
-                                div()
-                                    .id("tl-sl")
-                                    .px_2()
-                                    .py(px(3.))
-                                    .cursor_pointer()
-                                    .bg(if !is_ms { t.active() } else { t.raise() })
-                                    .border_1()
-                                    .border_color(if !is_ms { t.accent() } else { t.line() })
-                                    .text_size(px(11.))
-                                    .child("Stripline")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.tl_kind = TranslineKind::Stripline;
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .child(input_row("tl-w", FieldId::TlWidth, "Trace width (W)", &self.tl_width, "mm", cx))
-                    .child(input_row("tl-h", FieldId::TlHeight, if is_ms { "Dielectric height (H)" } else { "Plane spacing (B)" }, &self.tl_height, "mm", cx))
-                    .child(input_row("tl-t", FieldId::TlThickness, "Copper thickness (T)", &self.tl_thickness, "mm", cx))
-                    .child(input_row("tl-er", FieldId::TlEr, "Dielectric εr", &self.tl_er, "", cx))
-                    .child(input_row("tl-z0", FieldId::TlTargetZ0, "Target Z0", &self.tl_target_z0, "Ω", cx))
-                    .child(div().h(px(6.)))
-                    .when_some(res, |d, r| {
-                        d.child(result_row("Characteristic Z0", format!("{:.2} Ω", r.z0_ohm)))
-                            .child(result_row("Effective εr", format!("{:.3}", r.er_eff)))
-                            .child(result_row("Propagation delay", format!("{:.2} ps/mm", r.delay_ps_per_mm)))
-                            .child(result_row(
-                                "Width for target Z0",
-                                r.width_for_target_z0_mm
-                                    .map(|w| format!("{w:.4} mm ({:.2} mil)", w / MIL_IN_MM))
-                                    .unwrap_or_else(|| "Out of range".into()),
+                        })();
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(selector)
+                            .child(input_row("tl-w", FieldId::TlWidth, "Trace width (W)", &self.tl_width, "mm", cx))
+                            .child(input_row("tl-gap", FieldId::TlGap, "Pair spacing (S)", &self.tl_gap, "mm", cx))
+                            .child(input_row(
+                                "tl-h",
+                                FieldId::TlHeight,
+                                if is_sl { "Plane spacing (B)" } else { "Dielectric height (H)" },
+                                &self.tl_height,
+                                "mm",
+                                cx,
                             ))
-                    })
-                    .when(res.is_none(), |d| {
-                        d.child(div().text_size(px(11.)).text_color(t.warn()).child("Invalid transmission line geometry or εr < 1"))
-                    })
+                            .child(input_row("tl-t", FieldId::TlThickness, "Copper thickness (T)", &self.tl_thickness, "mm", cx))
+                            .child(input_row("tl-er", FieldId::TlEr, "Dielectric εr", &self.tl_er, "", cx))
+                            .child(input_row("tl-z0", FieldId::TlTargetZ0, "Target Zdiff", &self.tl_target_z0, "Ω", cx))
+                            .child(div().h(px(6.)))
+                            .when_some(res, |d, r| {
+                                d.child(result_row("Differential Zdiff", format!("{:.2} Ω", r.z_diff_ohm)))
+                                    .child(result_row("Common-mode Zcomm", format!("{:.2} Ω", r.z_comm_ohm)))
+                                    .child(result_row("Even / Odd Z0", format!("{:.2} Ω / {:.2} Ω", r.z0_even_ohm, r.z0_odd_ohm)))
+                                    .child(result_row("Coupling factor k", format!("{:.4}", r.coupling_k)))
+                                    .child(result_row("Eff. εr (even / odd)", format!("{:.3} / {:.3}", r.er_eff_even, r.er_eff_odd)))
+                                    .child(result_row(
+                                        "Delay (even / odd)",
+                                        format!("{:.2} / {:.2} ps/mm", r.delay_even_ps_per_mm, r.delay_odd_ps_per_mm),
+                                    ))
+                                    .child(result_row(
+                                        "Width for target Zdiff",
+                                        r.width_for_target_zdiff_mm
+                                            .map(|w| format!("{w:.4} mm ({:.2} mil)", w / MIL_IN_MM))
+                                            .unwrap_or_else(|| "Out of range".into()),
+                                    ))
+                            })
+                            .when(res.is_none(), |d| {
+                                d.child(div().text_size(px(11.)).text_color(t.warn()).child("Invalid coupled-line geometry or εr < 1"))
+                            })
+                    }
+                    TranslineKind::Cpw | TranslineKind::Cpwg => {
+                        let back_metal = kind == TranslineKind::Cpwg;
+                        let res = (|| {
+                            let w = parse_f64_opt(&self.tl_width)?;
+                            let gap = parse_f64_opt(&self.tl_gap)?;
+                            let h = parse_f64_opt(&self.tl_height)?;
+                            let th = parse_f64_opt(&self.tl_thickness)?;
+                            let er = parse_f64_opt(&self.tl_er)?;
+                            let tz = parse_f64_opt(&self.tl_target_z0)?;
+                            let (z0, er_eff) = coplanar_z0(w, gap, h, th, er, back_metal)?;
+                            Some(TranslineResult {
+                                z0_ohm: z0,
+                                er_eff,
+                                delay_ps_per_mm: er_eff.sqrt() / SPEED_OF_LIGHT_MM_PER_PS,
+                                width_for_target_z0_mm: solve_coplanar_width(tz, gap, h, th, er, back_metal),
+                            })
+                        })();
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(selector)
+                            .child(input_row("tl-w", FieldId::TlWidth, "Center strip width (W)", &self.tl_width, "mm", cx))
+                            .child(input_row("tl-gap", FieldId::TlGap, "Ground gap (S)", &self.tl_gap, "mm", cx))
+                            .child(input_row("tl-h", FieldId::TlHeight, "Substrate height (H)", &self.tl_height, "mm", cx))
+                            .child(input_row("tl-t", FieldId::TlThickness, "Copper thickness (T)", &self.tl_thickness, "mm", cx))
+                            .child(input_row("tl-er", FieldId::TlEr, "Dielectric εr", &self.tl_er, "", cx))
+                            .child(input_row("tl-z0", FieldId::TlTargetZ0, "Target Z0", &self.tl_target_z0, "Ω", cx))
+                            .child(div().h(px(6.)))
+                            .when_some(res, |d, r| {
+                                d.child(result_row("Characteristic Z0", format!("{:.2} Ω", r.z0_ohm)))
+                                    .child(result_row("Effective εr", format!("{:.3}", r.er_eff)))
+                                    .child(result_row("Propagation delay", format!("{:.2} ps/mm", r.delay_ps_per_mm)))
+                                    .child(result_row(
+                                        "Width for target Z0",
+                                        r.width_for_target_z0_mm
+                                            .map(|w| format!("{w:.4} mm ({:.2} mil)", w / MIL_IN_MM))
+                                            .unwrap_or_else(|| "Out of range".into()),
+                                    ))
+                            })
+                            .when(res.is_none(), |d| {
+                                d.child(div().text_size(px(11.)).text_color(t.warn()).child("Invalid CPW geometry (check gap vs thickness and εr >= 1)"))
+                            })
+                    }
+                    TranslineKind::Coax => {
+                        let res = (|| {
+                            solve_coax(
+                                parse_f64_opt(&self.tl_din)?,
+                                parse_f64_opt(&self.tl_dout)?,
+                                parse_f64_opt(&self.tl_er)?,
+                                parse_f64_opt(&self.tl_target_z0)?,
+                            )
+                        })();
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(selector)
+                            .child(input_row("tl-din", FieldId::TlDin, "Inner diameter (Din)", &self.tl_din, "mm", cx))
+                            .child(input_row("tl-dout", FieldId::TlDout, "Outer shield ID (Dout)", &self.tl_dout, "mm", cx))
+                            .child(input_row("tl-er", FieldId::TlEr, "Dielectric εr", &self.tl_er, "", cx))
+                            .child(input_row("tl-z0", FieldId::TlTargetZ0, "Target Z0", &self.tl_target_z0, "Ω", cx))
+                            .child(div().h(px(6.)))
+                            .when_some(res, |d, r| {
+                                d.child(result_row("Characteristic Z0", format!("{:.2} Ω", r.z0_ohm)))
+                                    .child(result_row("Effective εr", format!("{:.3}", r.er_eff)))
+                                    .child(result_row("Propagation delay", format!("{:.2} ps/mm", r.delay_ps_per_mm)))
+                                    .child(result_row("TE11 cutoff freq", format!("{:.2} GHz", r.te11_cutoff_ghz)))
+                                    .child(result_row(
+                                        "Dout for target Z0",
+                                        r.dout_for_target_z0_mm
+                                            .map(|v| format!("{v:.4} mm"))
+                                            .unwrap_or_else(|| "Out of range".into()),
+                                    ))
+                            })
+                            .when(res.is_none(), |d| {
+                                d.child(div().text_size(px(11.)).text_color(t.warn()).child("Require Dout > Din > 0 and εr >= 1"))
+                            })
+                    }
+                    TranslineKind::TwistedPair => {
+                        let res = (|| {
+                            solve_twisted_pair(
+                                parse_f64_opt(&self.tl_din)?,
+                                parse_f64_opt(&self.tl_dout)?,
+                                parse_f64_opt(&self.tl_twists)?,
+                                parse_f64_opt(&self.tl_er)?,
+                                parse_f64_opt(&self.tl_er_env)?,
+                                parse_f64_opt(&self.tl_target_z0)?,
+                            )
+                        })();
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(selector)
+                            .child(input_row("tl-din", FieldId::TlDin, "Wire diameter (Din)", &self.tl_din, "mm", cx))
+                            .child(input_row("tl-dout", FieldId::TlDout, "Insulated OD (Dout)", &self.tl_dout, "mm", cx))
+                            .child(input_row("tl-tw", FieldId::TlTwists, "Twist density (T)", &self.tl_twists, "/mm", cx))
+                            .child(input_row("tl-er", FieldId::TlEr, "Insulation εr", &self.tl_er, "", cx))
+                            .child(input_row("tl-er-env", FieldId::TlErEnv, "Environment εr", &self.tl_er_env, "", cx))
+                            .child(input_row("tl-z0", FieldId::TlTargetZ0, "Target Z0", &self.tl_target_z0, "Ω", cx))
+                            .child(div().h(px(6.)))
+                            .when_some(res, |d, r| {
+                                d.child(result_row("Differential Z0", format!("{:.2} Ω", r.z0_ohm)))
+                                    .child(result_row("Effective εr", format!("{:.3}", r.er_eff)))
+                                    .child(result_row("Propagation delay", format!("{:.2} ps/mm", r.delay_ps_per_mm)))
+                                    .child(result_row(
+                                        "Din for target Z0",
+                                        r.din_for_target_z0_mm
+                                            .map(|v| format!("{v:.4} mm"))
+                                            .unwrap_or_else(|| "Out of range".into()),
+                                    ))
+                            })
+                            .when(res.is_none(), |d| {
+                                d.child(div().text_size(px(11.)).text_color(t.warn()).child("Require Dout > Din > 0, T >= 0, and εr >= 1"))
+                            })
+                    }
+                    TranslineKind::RectWaveguide => {
+                        let res = (|| {
+                            solve_rect_waveguide(
+                                parse_f64_opt(&self.tl_wg_a)?,
+                                parse_f64_opt(&self.tl_wg_b)?,
+                                parse_f64_opt(&self.tl_wg_freq_ghz)?,
+                                parse_f64_opt(&self.tl_er)?,
+                                parse_f64_opt(&self.tl_target_z0)?,
+                            )
+                        })();
+                        let res_none = res.is_none();
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(selector)
+                            .child(input_row("tl-wga", FieldId::TlWgA, "Broad wall (a)", &self.tl_wg_a, "mm", cx))
+                            .child(input_row("tl-wgb", FieldId::TlWgB, "Narrow wall (b)", &self.tl_wg_b, "mm", cx))
+                            .child(input_row("tl-wgf", FieldId::TlWgFreqGhz, "Frequency (f)", &self.tl_wg_freq_ghz, "GHz", cx))
+                            .child(input_row("tl-er", FieldId::TlEr, "Filling εr", &self.tl_er, "", cx))
+                            .child(input_row("tl-z0", FieldId::TlTargetZ0, "Target Z0 (TE10)", &self.tl_target_z0, "Ω", cx))
+                            .child(div().h(px(6.)))
+                            .when_some(res, |d, r| {
+                                d.child(result_row("TE10 cutoff (fc10)", format!("{:.3} GHz", r.fc10_ghz)))
+                                    .child(result_row(
+                                        "TE10 impedance Z0",
+                                        if r.at_cutoff {
+                                            "At cutoff (∞ Ω)".into()
+                                        } else {
+                                            r.z0_ohm
+                                                .map(|z| format!("{z:.2} Ω"))
+                                                .unwrap_or_else(|| "Below cutoff (evanescent)".into())
+                                        },
+                                    ))
+                                    .child(result_row(
+                                        "Guided wavelength λg",
+                                        if r.at_cutoff {
+                                            "∞".into()
+                                        } else {
+                                            r.lambda_g_mm
+                                                .map(|l| format!("{l:.3} mm"))
+                                                .unwrap_or_else(|| "—".into())
+                                        },
+                                    ))
+                                    .when_some(r.alpha_cutoff_db_per_mm, |d, a| {
+                                        d.child(result_row("Cutoff attenuation", format!("{a:.3} dB/mm")))
+                                    })
+                                    .child(result_row("TE modes", r.te_modes))
+                                    .child(result_row("TM modes", r.tm_modes))
+                                    .child(result_row(
+                                        "Broad wall a for target Z0",
+                                        r.width_a_for_target_z0_mm
+                                            .map(|v| format!("{v:.4} mm"))
+                                            .unwrap_or_else(|| "Need Z0 > η/√εr".into()),
+                                    ))
+                            })
+                            .when(res_none, |d| {
+                                d.child(div().text_size(px(11.)).text_color(t.warn()).child("Require a > 0, b > 0, f > 0, and εr >= 1"))
+                            })
+                    }
+                }
             }
             CalcTab::ViaSize => {
                 let res = (|| {
@@ -2388,6 +3979,446 @@ impl Render for PcbCalculatorView {
                             .child("Enter positive frequency, εr, and μr"),
                     })
             }
+            CalcTab::CableGalvanic => {
+                let cable = parse_f64_opt(&self.cable_diam_mm)
+                    .zip(parse_f64_opt(&self.cable_temp_c))
+                    .zip(parse_f64_opt(&self.cable_current_a))
+                    .zip(parse_f64_opt(&self.cable_length_m))
+                    .zip(parse_f64_opt(&self.cable_density))
+                    .and_then(|((((d, tc), i), l), den)| {
+                        solve_cable_size(d, tc, i, l, den, self.cable_mat)
+                    });
+                let galv = solve_galvanic_corrosion(self.galv_a, self.galv_b);
+                let awg_idx = self.cable_awg;
+                let awg_label = awg_idx.map_or("Custom", |idx| AWG_TABLE[idx].0);
+                let (ma_name, ma_sym, ma_v) = GALVANIC_METALS[self.galv_a];
+                let (mb_name, mb_sym, mb_v) = GALVANIC_METALS[self.galv_b];
+                let n_galv = GALVANIC_METALS.len();
+                let n_awg = AWG_TABLE.len();
+                let quick_metals: &[usize] = &[3, 12, 15, 19, 23, 25, 13, 31, 4, 35];
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(div().text_size(px(10.)).text_color(t.faint()).child("CABLE SIZE (AWG / SKIN DEPTH / VOLTAGE DROP)"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1()
+                            .children([
+                                CableMaterial::Copper,
+                                CableMaterial::Aluminum,
+                                CableMaterial::Silver,
+                                CableMaterial::Gold,
+                            ].into_iter().map(|mat| {
+                                let sel = self.cable_mat == mat;
+                                div()
+                                    .id(mat.label())
+                                    .px_2()
+                                    .py(px(2.))
+                                    .cursor_pointer()
+                                    .bg(if sel { t.active() } else { t.raise() })
+                                    .border_1()
+                                    .border_color(if sel { t.accent() } else { t.line() })
+                                    .text_size(px(10.))
+                                    .child(mat.label())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.cable_mat = mat;
+                                        cx.notify();
+                                    }))
+                            }))
+                            .child(
+                                div()
+                                    .id("cable-awg-prev")
+                                    .px_2()
+                                    .py(px(2.))
+                                    .cursor_pointer()
+                                    .bg(t.raise())
+                                    .border_1()
+                                    .border_color(t.line())
+                                    .text_size(px(10.))
+                                    .child("<")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let next = this.cable_awg.map_or(21, |i| i.saturating_sub(1));
+                                        this.cable_awg = Some(next);
+                                        this.cable_diam_mm = format!("{:.5}", AWG_TABLE[next].1 * 2000.0);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py(px(2.))
+                                    .bg(t.bg())
+                                    .border_1()
+                                    .border_color(t.line())
+                                    .text_size(px(10.))
+                                    .text_color(t.text())
+                                    .child(awg_label),
+                            )
+                            .child(
+                                div()
+                                    .id("cable-awg-next")
+                                    .px_2()
+                                    .py(px(2.))
+                                    .cursor_pointer()
+                                    .bg(t.raise())
+                                    .border_1()
+                                    .border_color(t.line())
+                                    .text_size(px(10.))
+                                    .child(">")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let next = this.cable_awg.map_or(21, |i| (i + 1).min(n_awg - 1));
+                                        this.cable_awg = Some(next);
+                                        this.cable_diam_mm = format!("{:.5}", AWG_TABLE[next].1 * 2000.0);
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(input_row("cable-diam", FieldId::CableDiam, "Conductor diameter", &self.cable_diam_mm, "mm", cx))
+                    .child(input_row("cable-temp", FieldId::CableTemp, "Conductor temp", &self.cable_temp_c, "°C", cx))
+                    .child(input_row("cable-curr", FieldId::CableCurrent, "Current", &self.cable_current_a, "A", cx))
+                    .child(input_row("cable-len", FieldId::CableLength, "Length", &self.cable_length_m, "m", cx))
+                    .child(input_row("cable-dens", FieldId::CableDensity, "Current density", &self.cable_density, "A/mm²", cx))
+                    .child(match cable {
+                        Some(r) => {
+                            let fmax = if r.max_freq_hz >= 1e6 {
+                                format!("{:.3} MHz", r.max_freq_hz / 1e6)
+                            } else if r.max_freq_hz >= 1e3 {
+                                format!("{:.3} kHz", r.max_freq_hz / 1e3)
+                            } else {
+                                format!("{:.2} Hz", r.max_freq_hz)
+                            };
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(result_row("Cross-section", format!("{:.4} mm²", r.area_mm2)))
+                                .child(result_row("Linear resistance", format!("{}/m", fmt_ohm(r.linear_resistance_ohm_per_m))))
+                                .child(result_row("Max freq (skin=r)", fmax))
+                                .child(result_row("Ampacity", format!("{:.2} A", r.ampacity_a)))
+                                .child(result_row("DC resistance", fmt_ohm(r.dc_resistance_ohm)))
+                                .child(result_row("Voltage drop", format!("{:.4} V ({:.2} mV)", r.voltage_drop_v, r.voltage_drop_v * 1e3)))
+                                .child(result_row("Power loss", format!("{:.4} W ({:.2} mW)", r.power_loss_w, r.power_loss_w * 1e3)))
+                        }
+                        None => div()
+                            .text_size(px(11.))
+                            .text_color(t.warn())
+                            .child("Enter positive diameter/density, non-negative current/length, and valid temperature"),
+                    })
+                    .child(div().h(px(6.)))
+                    .child(div().text_size(px(10.)).text_color(t.faint()).child("GALVANIC CORROSION (MIL-STD-889D / NASA-STD-6012)"))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(div().text_size(px(11.)).text_color(t.dim()).child("Metal A"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .id("galv-a-prev")
+                                            .px_2()
+                                            .py(px(2.))
+                                            .cursor_pointer()
+                                            .bg(t.raise())
+                                            .border_1()
+                                            .border_color(t.line())
+                                            .text_size(px(10.))
+                                            .child("<")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.galv_a = (this.galv_a + n_galv - 1) % n_galv;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py(px(2.))
+                                            .bg(t.bg())
+                                            .border_1()
+                                            .border_color(t.line())
+                                            .text_size(px(10.))
+                                            .child(format!("{ma_name} ({ma_sym}, {ma_v:+.2} V)")),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("galv-a-next")
+                                            .px_2()
+                                            .py(px(2.))
+                                            .cursor_pointer()
+                                            .bg(t.raise())
+                                            .border_1()
+                                            .border_color(t.line())
+                                            .text_size(px(10.))
+                                            .child(">")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.galv_a = (this.galv_a + 1) % n_galv;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(div().text_size(px(11.)).text_color(t.dim()).child("Metal B"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .id("galv-b-prev")
+                                            .px_2()
+                                            .py(px(2.))
+                                            .cursor_pointer()
+                                            .bg(t.raise())
+                                            .border_1()
+                                            .border_color(t.line())
+                                            .text_size(px(10.))
+                                            .child("<")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.galv_b = (this.galv_b + n_galv - 1) % n_galv;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py(px(2.))
+                                            .bg(t.bg())
+                                            .border_1()
+                                            .border_color(t.line())
+                                            .text_size(px(10.))
+                                            .child(format!("{mb_name} ({mb_sym}, {mb_v:+.2} V)")),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("galv-b-next")
+                                            .px_2()
+                                            .py(px(2.))
+                                            .cursor_pointer()
+                                            .bg(t.raise())
+                                            .border_1()
+                                            .border_color(t.line())
+                                            .text_size(px(10.))
+                                            .child(">")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.galv_b = (this.galv_b + 1) % n_galv;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_1()
+                            .children(quick_metals.iter().copied().map(|idx| {
+                                let (_, sym, _) = GALVANIC_METALS[idx];
+                                let sel = self.galv_b == idx;
+                                div()
+                                    .id(("galv-q", idx))
+                                    .px(px(5.))
+                                    .py(px(2.))
+                                    .cursor_pointer()
+                                    .bg(if sel { t.active() } else { t.raise() })
+                                    .border_1()
+                                    .border_color(if sel { t.accent() } else { t.line() })
+                                    .text_size(px(9.))
+                                    .child(sym)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.galv_b = idx;
+                                        cx.notify();
+                                    }))
+                            })),
+                    )
+                    .when_some(galv, |d, r| {
+                        let col = match r.rating {
+                            GalvanicRating::HarshSafe => t.ok(),
+                            GalvanicRating::NormalSafe => t.accent(),
+                            GalvanicRating::ControlledOnly => t.warn(),
+                            GalvanicRating::HighRisk => t.danger(),
+                        };
+                        let anode_text = match r.anode_idx {
+                            Some(i) => format!("{} ({})", GALVANIC_METALS[i].0, GALVANIC_METALS[i].1),
+                            None => "None (equal potential)".into(),
+                        };
+                        d.child(result_row("Potential ΔV", format!("{:.3} V", r.delta_v)))
+                            .child(result_row("Anode (corrodes)", anode_text))
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_1()
+                                    .bg(t.bg())
+                                    .border_1()
+                                    .border_color(col)
+                                    .text_size(px(10.))
+                                    .text_color(col)
+                                    .child(r.rating.label()),
+                            )
+                    })
+            }
+            CalcTab::EseriesRCalc => {
+                let cache_key = (
+                    self.rcalc_series,
+                    self.rcalc_target.clone(),
+                    self.rcalc_excl1.clone(),
+                    self.rcalc_excl2.clone(),
+                );
+                let res = if let Some((ref k, ref cached)) = self.rcalc_cache {
+                    if *k == cache_key {
+                        cached.clone()
+                    } else {
+                        let computed = self.rcalc_target.trim().parse::<f64>().ok().and_then(|tgt| {
+                            let e1 = self.rcalc_excl1.trim().parse::<f64>().ok();
+                            let e2 = self.rcalc_excl2.trim().parse::<f64>().ok();
+                            solve_resistor_substitution(tgt, e1, e2, self.rcalc_series)
+                        });
+                        self.rcalc_cache = Some((cache_key, computed.clone()));
+                        computed
+                    }
+                } else {
+                    let computed = self.rcalc_target.trim().parse::<f64>().ok().and_then(|tgt| {
+                        let e1 = self.rcalc_excl1.trim().parse::<f64>().ok();
+                        let e2 = self.rcalc_excl2.trim().parse::<f64>().ok();
+                        solve_resistor_substitution(tgt, e1, e2, self.rcalc_series)
+                    });
+                    self.rcalc_cache = Some((cache_key, computed.clone()));
+                    computed
+                };
+                let disp_values = eseries_values(self.eseries_disp);
+                let r_series = self.rcalc_series;
+                let e_disp = self.eseries_disp;
+
+                let fmt_sol = |sol: Option<&ResSolution>, target: f64| -> String {
+                    match sol {
+                        Some(s) => format!(
+                            "{}  ({} · {})",
+                            s.formula,
+                            fmt_ohm(s.value_ohm),
+                            format_res_sub_error(s.value_ohm, target)
+                        ),
+                        None => "Not worth using".into(),
+                    }
+                };
+                let sec_hdr = |label: &'static str| {
+                    div().pt_1().text_size(px(10.)).text_color(t.faint()).child(label)
+                };
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(sec_hdr("PARALLEL / SERIES RESISTOR SUBSTITUTION"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_1()
+                            .children(RCalcSeries::ALL.iter().copied().map(|s| {
+                                let sel = r_series == s;
+                                div()
+                                    .id(("rcalc-ser", s as usize))
+                                    .px_2()
+                                    .py(px(3.))
+                                    .cursor_pointer()
+                                    .bg(if sel { t.active() } else { t.raise() })
+                                    .border_1()
+                                    .border_color(if sel { t.accent() } else { t.line() })
+                                    .text_size(px(10.))
+                                    .child(s.label())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.rcalc_series = s;
+                                        cx.notify();
+                                    }))
+                            })),
+                    )
+                    .child(input_row("rcalc-target", FieldId::RCalcTarget, "Required R", &self.rcalc_target, "kΩ", cx))
+                    .child(input_row("rcalc-excl1", FieldId::RCalcExcl1, "Exclude 1 (opt)", &self.rcalc_excl1, "kΩ", cx))
+                    .child(input_row("rcalc-excl2", FieldId::RCalcExcl2, "Exclude 2 (opt)", &self.rcalc_excl2, "kΩ", cx))
+                    .when_some(res.as_ref(), |d, r| {
+                        d.child(sec_hdr("COMBINATIONS (10 Ω – 1 MΩ)"))
+                            .child(result_row("2 Resistors", fmt_sol(Some(&r.sol_2r), r.target_ohm)))
+                            .child(result_row("3 Resistors", fmt_sol(r.sol_3r.as_ref(), r.target_ohm)))
+                            .child(result_row("4 Resistors", fmt_sol(r.sol_4r.as_ref(), r.target_ohm)))
+                    })
+                    .when(res.is_none(), |d| {
+                        d.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(t.warn())
+                                .child("Enter a target resistance between 0.0025 kΩ (2.5 Ω) and 4000 kΩ (4 MΩ)."),
+                        )
+                    })
+                    .child(sec_hdr("E-SERIES STANDARD VALUES (IEC 60063)"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_1()
+                            .children(EseriesDisplayKind::ALL.iter().copied().map(|s| {
+                                let sel = e_disp == s;
+                                div()
+                                    .id(("eseries-disp", s as usize))
+                                    .px_2()
+                                    .py(px(3.))
+                                    .cursor_pointer()
+                                    .bg(if sel { t.active() } else { t.raise() })
+                                    .border_1()
+                                    .border_color(if sel { t.accent() } else { t.line() })
+                                    .text_size(px(10.))
+                                    .child(s.label())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.eseries_disp = s;
+                                        cx.notify();
+                                    }))
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(t.dim())
+                            .child(format!(
+                                "{} — {} values/decade ({})",
+                                e_disp.label(),
+                                disp_values.len(),
+                                e_disp.tolerance_label()
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_1()
+                            .p_2()
+                            .bg(t.bg())
+                            .border_1()
+                            .border_color(t.line())
+                            .children(disp_values.into_iter().map(|v| {
+                                div()
+                                    .w(px(34.))
+                                    .py(px(1.))
+                                    .text_size(px(10.))
+                                    .text_color(t.text())
+                                    .child(format!("{v}"))
+                            })),
+                    )
+            }
         };
         self.order = order.into_inner();
 
@@ -2752,5 +4783,205 @@ mod tests {
         assert!((wl.lambda_med_mm - 149.896_229).abs() < 1e-6);
         assert!((wl.quarter_wave_mm - 37.474_057).abs() < 1e-5);
         assert!(solve_wavelength(0.0, 4.0, 1.0).is_none());
+    }
+
+    #[test]
+    fn cable_size_and_galvanic_corrosion_match_kicad_formulas() {
+        // AWG18 Copper (r = 0.51181 mm, d = 1.02362 mm), 20 °C, 1 A, 1 m, 3 A/mm²
+        assert_eq!(AWG_TABLE.len(), 34);
+        assert_eq!(AWG_TABLE[21].0, "AWG18");
+        let d_mm = AWG_TABLE[21].1 * 2000.0;
+        let cu = solve_cable_size(d_mm, 20.0, 1.0, 1.0, 3.0, CableMaterial::Copper).unwrap();
+        let expected_area = std::f64::consts::PI * 0.51181_f64.powi(2);
+        assert!((cu.area_mm2 - expected_area).abs() < 1e-6);
+        assert!((cu.linear_resistance_ohm_per_m - 1.72e-8 / (expected_area * 1e-6)).abs() < 1e-6);
+        assert!((cu.ampacity_a - expected_area * 3.0).abs() < 1e-6);
+        assert!((cu.voltage_drop_v - cu.dc_resistance_ohm).abs() < 1e-9);
+        assert!((cu.power_loss_w - cu.dc_resistance_ohm).abs() < 1e-9);
+        // At 70 °C (+50 °C), resistivity increases by 1 + 3.93e-3 * 50 = 1.1965x
+        let hot = solve_cable_size(d_mm, 70.0, 2.0, 2.0, 3.0, CableMaterial::Copper).unwrap();
+        assert!((hot.resistivity_ohm_m / cu.resistivity_ohm_m - 1.1965).abs() < 1e-6);
+        assert!((hot.power_loss_w - hot.dc_resistance_ohm * 4.0).abs() < 1e-9);
+        // Reject invalid inputs (zero diameter or physically invalid sub-zero resistivity)
+        assert!(solve_cable_size(0.0, 20.0, 1.0, 1.0, 3.0, CableMaterial::Copper).is_none());
+        assert!(solve_cable_size(1.0, -300.0, 1.0, 1.0, 3.0, CableMaterial::Copper).is_none());
+
+        // Galvanic corrosion table (KiCad MIL-STD-889D / NASA-STD-6012)
+        assert_eq!(GALVANIC_METALS[15].0, "Copper");
+        assert_eq!(GALVANIC_METALS[12].1, "ENIG");
+        let cu_enig = solve_galvanic_corrosion(15, 12).unwrap();
+        assert!((cu_enig.delta_v - 0.15).abs() < 1e-9);
+        assert_eq!(cu_enig.rating, GalvanicRating::HarshSafe);
+        assert_eq!(cu_enig.anode_idx, Some(15)); // Copper (0.00) is anodic to ENIG (-0.15)
+
+        // Gold (-0.44 V) vs Tin (+0.23 V) -> ΔV = 0.67 V, HighRisk, Tin corrodes
+        let au_sn = solve_galvanic_corrosion(3, 25).unwrap();
+        assert!((au_sn.delta_v - 0.67).abs() < 1e-9);
+        assert_eq!(au_sn.rating, GalvanicRating::HighRisk);
+        assert_eq!(au_sn.anode_idx, Some(25));
+
+        // Identical metals -> ΔV = 0, no anode
+        let same = solve_galvanic_corrosion(15, 15).unwrap();
+        assert_eq!(same.delta_v, 0.0);
+        assert_eq!(same.anode_idx, None);
+    }
+
+    #[test]
+    fn eseries_tables_and_resistor_substitution_match_kicad() {
+        // IEC 60063 E-series value counts and endpoints
+        assert_eq!(eseries_values(EseriesDisplayKind::E1), vec![100]);
+        assert_eq!(eseries_values(EseriesDisplayKind::E3), vec![100, 220, 470]);
+        assert_eq!(eseries_values(EseriesDisplayKind::E6), vec![100, 150, 220, 330, 470, 680]);
+        assert_eq!(eseries_values(EseriesDisplayKind::E12).len(), 12);
+        assert_eq!(eseries_values(EseriesDisplayKind::E24).len(), 24);
+        assert_eq!(eseries_values(EseriesDisplayKind::E48).len(), 48);
+        assert_eq!(eseries_values(EseriesDisplayKind::E96).len(), 96);
+        assert_eq!(eseries_values(EseriesDisplayKind::E192).len(), 192);
+        assert_eq!(*eseries_values(EseriesDisplayKind::E192).last().unwrap(), 988);
+
+        // Exact 2R match: 5 kΩ in E6 -> 10K | 10K, so 3R and 4R are None ("Not worth using")
+        let exact_5k = solve_resistor_substitution(5.0, None, None, RCalcSeries::E6).unwrap();
+        assert!((exact_5k.sol_2r.value_ohm - 5000.0).abs() < 1e-9);
+        assert_eq!(exact_5k.sol_2r.formula, "10K | 10K");
+        assert_eq!(format_res_sub_error(exact_5k.sol_2r.value_ohm, exact_5k.target_ohm), "Exact");
+        assert!(exact_5k.sol_3r.is_none());
+        assert!(exact_5k.sol_4r.is_none());
+
+        // Excluding 10 kΩ forces an alternative combination (10K must not appear in parts)
+        let excl_5k = solve_resistor_substitution(5.0, Some(10.0), None, RCalcSeries::E6).unwrap();
+        assert!(!excl_5k.sol_2r.parts.iter().any(|&p| (p - 10_000.0).abs() < 1e-6));
+
+        // Self-exclusion: 10 kΩ is in E6, so KiCad excludes 10K itself when finding replacements
+        let self_10k = solve_resistor_substitution(10.0, None, None, RCalcSeries::E6).unwrap();
+        assert!(!self_10k.sol_2r.parts.iter().any(|&p| (p - 10_000.0).abs() < 1e-6));
+
+        // Non-exact 3.5 kΩ in E12 & E24: each additional resistor keeps or improves error
+        for series in [RCalcSeries::E6, RCalcSeries::E12, RCalcSeries::E24] {
+            let r = solve_resistor_substitution(3.5, None, None, series).unwrap();
+            let err2 = (r.sol_2r.value_ohm - 3500.0).abs();
+            if let Some(ref s3) = r.sol_3r {
+                let err3 = (s3.value_ohm - 3500.0).abs();
+                assert!(err3 <= err2 + 1e-9);
+                if let Some(ref s4) = r.sol_4r {
+                    let err4 = (s4.value_ohm - 3500.0).abs();
+                    assert!(err4 <= err3 + 1e-9);
+                }
+            }
+        }
+
+        // Range guards: < 2.5 Ω or > 4 MΩ or NaN refused
+        assert!(solve_resistor_substitution(0.002, None, None, RCalcSeries::E6).is_none());
+        assert!(solve_resistor_substitution(4001.0, None, None, RCalcSeries::E6).is_none());
+        assert!(solve_resistor_substitution(f64::NAN, None, None, RCalcSeries::E6).is_none());
+    }
+
+    #[test]
+    fn cpw_coax_and_twisted_pair_match_kicad_formulas() {
+        // Coax RG-58-like PTFE (Din = 0.90 mm, Dout = 2.95 mm, er = 2.1): Z0 ≈ 49.11 Ω
+        let coax = solve_coax(0.90, 2.95, 2.1, 50.0).unwrap();
+        let expected_z0 = (ZF0_OHM / (2.0 * PI * 2.1_f64.sqrt())) * (2.95_f64 / 0.90).ln();
+        assert!((coax.z0_ohm - expected_z0).abs() < 1e-9);
+        assert!((coax.z0_ohm - 49.11).abs() < 0.05);
+        // Round-trip synthesis of Dout for 50 Ω
+        let dout50 = coax.dout_for_target_z0_mm.unwrap();
+        let coax50 = solve_coax(0.90, dout50, 2.1, 50.0).unwrap();
+        assert!((coax50.z0_ohm - 50.0).abs() < 1e-6);
+        // Invalid coax geometry (Dout <= Din)
+        assert!(solve_coax(2.0, 2.0, 2.1, 50.0).is_none());
+
+        // Twisted pair (Lefferson 1971): Din = 0.5 mm, Dout = 1.0 mm, T = 0.05/mm, er = 3.0, env = 1.0
+        let tp = solve_twisted_pair(0.5, 1.0, 0.05, 3.0, 1.0, 100.0).unwrap();
+        assert!(tp.er_eff > 1.5 && tp.er_eff < 3.0);
+        assert!(tp.z0_ohm > 100.0 && tp.z0_ohm < 150.0);
+        let din100 = tp.din_for_target_z0_mm.unwrap();
+        let tp100 = solve_twisted_pair(din100, 1.0, 0.05, 3.0, 1.0, 100.0).unwrap();
+        assert!((tp100.z0_ohm - 100.0).abs() < 1e-6);
+        assert!(solve_twisted_pair(1.0, 0.9, 0.05, 3.0, 1.0, 100.0).is_none());
+
+        // CPW and CPWG (Ghione & Naldi): grounded CPW has lower Z0 and higher er_eff than air-backed CPW
+        let (z_cpw, er_cpw) = coplanar_z0(0.35, 0.20, 0.20, 0.035, 4.5, false).unwrap();
+        let (z_cpwg, er_cpwg) = coplanar_z0(0.35, 0.20, 0.20, 0.035, 4.5, true).unwrap();
+        assert!(z_cpwg < z_cpw);
+        assert!(er_cpwg > er_cpw);
+        assert!(z_cpwg > 30.0 && z_cpwg < 65.0);
+        // Width synthesis round-trip for 50 Ω CPWG
+        let w50 = solve_coplanar_width(50.0, 0.20, 0.20, 0.035, 4.5, true).unwrap();
+        let (z_check, _) = coplanar_z0(w50, 0.20, 0.20, 0.035, 4.5, true).unwrap();
+        assert!((z_check - 50.0).abs() < 1e-3);
+        // Very thin substrate / large ratio does not NaN in CPW sinh branch
+        let (z_wide, er_wide) = coplanar_z0(10.0, 2.0, 0.01, 0.0, 4.5, false).unwrap();
+        assert!(z_wide.is_finite() && er_wide.is_finite());
+        // CPWG cutoff guard: unreachable low target Z0 (5 Ω, 2 Ω) must return None rather than tanh cutoff
+        let w50_t0 = solve_coplanar_width(50.0, 0.20, 0.20, 0.0, 4.5, true).unwrap();
+        assert!((w50_t0 - 0.353597).abs() < 1e-4);
+        assert!(solve_coplanar_width(5.0, 0.20, 0.20, 0.0, 4.5, true).is_none());
+        assert!(solve_coplanar_width(2.0, 0.20, 0.20, 0.0, 4.5, true).is_none());
+    }
+
+    #[test]
+    fn coupled_microstrip_and_stripline_match_textbook_formulas() {
+        // Coupled microstrip (FR4 4.5, H = 0.20 mm, T = 0.035 mm, W = 0.25 mm, S = 0.20 mm):
+        // Z0e > Z0o, Zdiff = 2*Z0o, Zcomm = Z0e/2, 0 < k < 1, er_eff_even > er_eff_odd
+        let cms = solve_coupled_line(false, 0.25, 0.20, 0.20, 0.035, 4.5, 90.0).unwrap();
+        assert!(cms.z0_even_ohm > cms.z0_odd_ohm);
+        assert!((cms.z_diff_ohm - 2.0 * cms.z0_odd_ohm).abs() < 1e-9);
+        assert!((cms.z_comm_ohm - 0.5 * cms.z0_even_ohm).abs() < 1e-9);
+        assert!(cms.coupling_k > 0.0 && cms.coupling_k < 1.0);
+        assert!(cms.er_eff_even > cms.er_eff_odd);
+        // Round-trip width synthesis for 90 Ω USB differential pair
+        let w90 = cms.width_for_target_zdiff_mm.unwrap();
+        let cms90 = solve_coupled_line(false, w90, 0.20, 0.20, 0.035, 4.5, 90.0).unwrap();
+        assert!((cms90.z_diff_ohm - 90.0).abs() < 0.1);
+
+        // Coupled stripline (FR4 4.5, B = 0.50 mm, T = 0.035 mm, W = 0.15 mm):
+        // Cohn 1954/1955 with textbook modulus K(k) and centered lineImpedance(H)
+        // at S = 0.15 mm (S/T < 5) and S = 0.20 mm (S/T >= 5)
+        let csl = solve_coupled_line(true, 0.15, 0.15, 0.50, 0.035, 4.5, 100.0).unwrap();
+        assert!((csl.z0_even_ohm - 59.265_639_716).abs() < 1e-6);
+        assert!((csl.z0_odd_ohm - 41.134_429_306).abs() < 1e-6);
+        assert!((csl.z_diff_ohm - 2.0 * csl.z0_odd_ohm).abs() < 1e-9);
+        assert!((csl.er_eff_even - 4.5).abs() < 1e-9);
+        let csl_wide = solve_coupled_line(true, 0.15, 0.20, 0.50, 0.035, 4.5, 100.0).unwrap();
+        assert!((csl_wide.z0_even_ohm - 57.075_832_026).abs() < 1e-6);
+        assert!((csl_wide.z0_odd_ohm - 44.839_081_267).abs() < 1e-6);
+        let w100 = csl.width_for_target_zdiff_mm.unwrap();
+        let csl100 = solve_coupled_line(true, w100, 0.15, 0.50, 0.035, 4.5, 100.0).unwrap();
+        assert!((csl100.z_diff_ohm - 100.0).abs() < 0.1);
+
+        // Zero-thickness coupled stripline branch + unreachable low Zdiff guard
+        let csl0 = solve_coupled_line(true, 0.15, 0.15, 0.50, 0.0, 4.5, 5.0).unwrap();
+        assert!(csl0.z0_even_ohm > csl0.z0_odd_ohm);
+        assert!(csl0.width_for_target_zdiff_mm.is_none());
+
+        // Rectangular waveguide WR-90 (a = 22.86 mm, b = 10.16 mm, er = 1.0):
+        // fc10 = c / (2 * 22.86 mm) = 6.557140 GHz; at 10 GHz single-mode H(1,0) propagates
+        let wg = solve_rect_waveguide(22.86, 10.16, 10.0, 1.0, 500.0).unwrap();
+        assert!(wg.propagating);
+        assert!((wg.fc10_ghz - 6.557_140).abs() < 1e-4);
+        assert_eq!(wg.te_modes, "H(1,0)");
+        assert_eq!(wg.tm_modes, "none");
+        let z0 = wg.z0_ohm.unwrap();
+        assert!((z0 - 498.97).abs() < 0.1);
+        // Round-trip synthesis of broad wall a for 500 Ω
+        let a500 = wg.width_a_for_target_z0_mm.unwrap();
+        let wg500 = solve_rect_waveguide(a500, 10.16, 10.0, 1.0, 500.0).unwrap();
+        assert!((wg500.z0_ohm.unwrap() - 500.0).abs() < 1e-6);
+        // Below cutoff (5 GHz < 6.557 GHz) -> evanescent with positive cutoff attenuation
+        let ev = solve_rect_waveguide(22.86, 10.16, 5.0, 1.0, 50.0).unwrap();
+        assert!(!ev.propagating && !ev.at_cutoff);
+        assert!(ev.z0_ohm.is_none());
+        assert!(ev.alpha_cutoff_db_per_mm.unwrap() > 0.5);
+        assert!(ev.width_a_for_target_z0_mm.is_none()); // 50 Ω < 376.73 Ω
+
+        // Exact cutoff control (a = 1 mm, b = 0.5 mm, er = 1, fc10 = 149.896229 GHz)
+        let cut = solve_rect_waveguide(1.0, 0.5, 149.896_229, 1.0, 500.0).unwrap();
+        assert!(cut.at_cutoff && !cut.propagating && cut.te_modes == "H(1,0)");
+        assert!(cut.z0_ohm.is_none() && cut.lambda_g_mm.is_none() && cut.alpha_cutoff_db_per_mm.is_none());
+        let cut_lo = solve_rect_waveguide(1.0, 0.5, 149.896_228_95, 1.0, 500.0).unwrap();
+        assert!(cut_lo.at_cutoff && !cut_lo.propagating && cut_lo.te_modes == "H(1,0)");
+        let below = solve_rect_waveguide(1.0, 0.5, 149.89, 1.0, 500.0).unwrap();
+        assert!(!below.at_cutoff && !below.propagating && below.alpha_cutoff_db_per_mm.unwrap() > 0.0);
+        let above = solve_rect_waveguide(1.0, 0.5, 149.90, 1.0, 500.0).unwrap();
+        assert!(!above.at_cutoff && above.propagating && above.z0_ohm.unwrap().is_finite());
     }
 }

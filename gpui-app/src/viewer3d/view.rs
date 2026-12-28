@@ -31,6 +31,8 @@ pub struct Viewer3dView {
     ortho: bool,
     layers: [bool; 4],
     stream: stream::Panel,
+    key_forwarder: Option<crate::nng::events::KeyForwarder>,
+    parent_focus: Option<FocusHandle>,
 }
 
 impl Viewer3dView {
@@ -54,7 +56,18 @@ impl Viewer3dView {
             ortho: false,
             layers: [true, true, true, false],
             stream: Default::default(),
+            key_forwarder: None,
+            parent_focus: None,
         }
+    }
+    pub fn set_key_forwarder(&mut self, forwarder: crate::nng::events::KeyForwarder) {
+        self.key_forwarder = Some(forwarder);
+    }
+    pub fn set_parent_focus(&mut self, parent: FocusHandle) {
+        self.parent_focus = Some(parent);
+    }
+    pub fn focus_handle(&self) -> Option<FocusHandle> {
+        self.focus.clone()
     }
     pub fn sync_board_live(&mut self, board: Board3dSummary, cx: &mut Context<Self>) {
         if self.board != board || self.studio.is_none() {
@@ -292,7 +305,13 @@ impl Render for Viewer3dView {
         self.prepare(cx);
         if self.focus.is_none() {
             let focus = cx.focus_handle();
-            focus.focus(window);
+            let take_focus = self
+                .parent_focus
+                .as_ref()
+                .map_or(true, |parent| parent.is_focused(window));
+            if take_focus {
+                focus.focus(window);
+            }
             self.focus = Some(focus);
         }
         let weak = cx.weak_entity();
@@ -300,6 +319,30 @@ impl Render for Viewer3dView {
             .track_focus(self.focus.as_ref().unwrap())
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 let k = &event.keystroke;
+                if let Some(forwarder) = &this.key_forwarder {
+                    let frame = this.board.source_path.as_deref().map(|path| {
+                        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+                        crate::nng::events::Frame {
+                            kind: 5,
+                            document: path.display().to_string(),
+                            title: format!("{stem} — 3D Viewer"),
+                            modified: false,
+                            shown: true,
+                            ..Default::default()
+                        }
+                    });
+                    if forwarder.forward(
+                        frame.as_ref(),
+                        &k.key,
+                        k.modifiers.control,
+                        k.modifiers.alt,
+                        k.modifiers.shift,
+                        k.modifiers.platform,
+                    ) {
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
                 if k.modifiers.control
                     || k.modifiers.alt
                     || k.modifiers.platform

@@ -1,7 +1,7 @@
 namespace kicad_ipc
 
 /// STEP of a board in an assembly with its parts, folded when the assembly says so.
-priv fn board_leaf(leaf: AssemblyLeaf) -> str needs { std.sys.Fs, std.sys.Env } fails { Failed } {
+priv fn board_leaf(leaf: AssemblyLeaf) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Failed } {
     provide { std.sys.Process.Test } {
         kicad_cli.step.whole_board(leaf.file, leaf.id, leaf.folded) catch { pcbnew.structure.Bad { why } | kicad_cli.step.NotRead { why } => fail Failed { why } }
     }

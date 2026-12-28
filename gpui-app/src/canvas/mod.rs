@@ -8,7 +8,7 @@ mod presence;
 pub(crate) mod plan;
 mod review;
 mod text;
-pub use paint::{Prepared, capture_png, prepare};
+pub use paint::{Prepared, capture_png, capture_png_transparent, prepare};
 pub use presence::Presence;
 pub(crate) use review::REVIEW_LAYER;
 pub use review::{Review, ReviewCallout, ReviewNet};
@@ -16,7 +16,114 @@ pub use review::{Review, ReviewCallout, ReviewNet};
 pub use text::{letter_lines, text_width};
 mod view;
 use gpui::{ContentMask, IntoElement, Styled, canvas};
-pub use view::{FrameStats, Rect, Viewport, XY};
+pub use view::{CrosshairMode, FrameStats, Rect, Viewport, XY};
+
+/// Per-endpoint copper layer bitmask, owning item ID, pad piece ID (`0` if not a pad), and `net_key` for one ratsnest airwire.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AirwireMeta {
+    pub layers: [u64; 2],
+    pub owners: [u64; 2],
+    pub pads: [u64; 2],
+    pub net: u64,
+}
+
+/// Net color override mode (`pcbnew.Control.netColorMode`, matching KiCad `NET_COLOR_MODE`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NetColorMode {
+    /// Apply net/netclass colors to copper items and ratsnest airwires.
+    All,
+    /// Apply net/netclass colors to ratsnest airwires only (KiCad default).
+    #[default]
+    Ratsnest,
+    /// Disable net/netclass color overrides.
+    Off,
+}
+impl NetColorMode {
+    /// KiCad `PCB_CONTROL::NetColorModeCycle`: `All -> Ratsnest -> Off -> All`.
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::All => Self::Ratsnest,
+            Self::Ratsnest => Self::Off,
+            Self::Off => Self::All,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Ratsnest => "Ratsnest",
+            Self::Off => "Off",
+        }
+    }
+}
+
+/// Zone fill display mode (`pcbnew.Control.zoneDisplay*`, matching KiCad `ZONE_DISPLAY_MODE`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ZoneDisplayMode {
+    #[default]
+    Filled,
+    Outlines,
+    Fractured,
+    Triangulated,
+}
+impl ZoneDisplayMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Filled => "Filled",
+            Self::Outlines => "Outlines",
+            Self::Fractured => "Fracture borders",
+            Self::Triangulated => "Triangulation",
+        }
+    }
+}
+
+/// Ratsnest layer filter (`pcbnew.Control.ratsnestModeCycle`); global on/off is `class::RATSNEST` veil.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RatsnestMode {
+    #[default]
+    All,
+    Visible,
+}
+impl RatsnestMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All layers",
+            Self::Visible => "Visible layers",
+        }
+    }
+}
+
+/// High-contrast inactive-layer display mode (`common.Control.highContrastMode*`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HighContrastMode {
+    #[default]
+    Normal,
+    Dimmed,
+    Hidden,
+}
+impl HighContrastMode {
+    /// Two-state toggle (`common.Control.highContrastMode`): Normal <-> Dimmed (Hidden also returns to Normal).
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Normal => Self::Dimmed,
+            Self::Dimmed | Self::Hidden => Self::Normal,
+        }
+    }
+    /// Three-state cycle (`common.Control.highContrastModeCycle`, hotkey `H`): Normal -> Dimmed -> Hidden -> Normal.
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::Normal => Self::Dimmed,
+            Self::Dimmed => Self::Hidden,
+            Self::Hidden => Self::Normal,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "Normal",
+            Self::Dimmed => "Dimmed",
+            Self::Hidden => "Hidden",
+        }
+    }
+}
 
 pub fn render(view: &Viewport, scene: &Scene) -> impl IntoElement + use<> {
     surface(view, scene, 0x10161e, false)
@@ -24,7 +131,7 @@ pub fn render(view: &Viewport, scene: &Scene) -> impl IntoElement + use<> {
 
 /// Draw with the host's current theme, without changing document layer colours.
 pub fn render_themed(view: &Viewport, scene: &Scene, theme: &crate::theme::Theme) -> impl IntoElement + use<> {
-    surface(view, scene, theme.canvas_bg, theme.preset.is_light())
+    surface(view, scene, theme.canvas_bg, theme.canvas_is_light())
 }
 
 fn surface(view: &Viewport, scene: &Scene, background: u32, light: bool) -> impl IntoElement + use<> {
@@ -65,6 +172,25 @@ pub(crate) const PAD_NUMBER_LAYER: i32 = i32::MIN;
 pub(crate) const PAD_HOLE_LAYER: i32 = i32::MIN + 1;
 /// Its ink. On paper it is dark as well, as the white number goes over it.
 pub(crate) const PAD_HOLE: u32 = 0x0a0e15ff;
+/// Signed-zero width sentinel on `Shape::Polygon` marking a filled ink polygon (outline-font
+/// glyphs and knockout text plates). `-0.0 == 0.0` keeps every geometric/measurement consumer
+/// treating it as a normal zero-width filled polygon, while `is_ink_fill` lets Light mode and
+/// transparent RGBA export darken it via `paper_ink` instead of preserving it as a user fill.
+pub(crate) const INK_FILL: f64 = -0.0;
+
+#[inline]
+pub(crate) fn is_ink_fill(w: f64) -> bool {
+    w == 0.0 && w.is_sign_negative()
+}
+
+/// PCB outline/sketch display flags (`pcbnew.Control.{track,via,pad}DisplayMode`, `{graphic,text}Outlines`).
+pub mod sketch {
+    pub const TRACKS: u8 = 1;
+    pub const VIAS: u8 = 1 << 1;
+    pub const PADS: u8 = 1 << 2;
+    pub const GRAPHICS: u8 = 1 << 3;
+    pub const TEXT: u8 = 1 << 4;
+}
 
 /// What a shape belongs to, for showing and hiding. A pad of a part on the back is both.
 pub mod class {
@@ -82,7 +208,14 @@ pub mod class {
     pub const MARKERS: u16 = 1 << 10;
     pub const GRID: u16 = 1 << 11;
     pub const IMAGES: u16 = 1 << 12;
-    pub const OVER: u16 = RATSNEST | MARKERS | GRID;
+    /// On a sheet, which has no tracks: the marks of pins with alternates.
+    pub const PIN_ICONS: u16 = TRACKS;
+    /// On a sheet: its directive labels, and the rule areas that are there for them alone.
+    pub const DIRECTIVES: u16 = 1 << 13;
+    /// See `Scene::unseen`.
+    pub const HIDDEN_PINS: u16 = 1 << 14;
+    pub const HIDDEN_FIELDS: u16 = 1 << 15;
+    pub const OVER: u16 = RATSNEST | MARKERS | GRID | HIDDEN_PINS | HIDDEN_FIELDS;
 }
 
 /// World units are mm. Angles are in degrees, positive counter-clockwise
@@ -101,13 +234,26 @@ pub enum Shape {
     Arc(XY, f64, f64, f64, f64),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct Item {
     pub id: u64,
     pub layer: i32,
     /// RRGGBBAA
     pub color: u32,
     pub shape: Shape,
+}
+
+impl PartialEq for Item {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.layer == other.layer
+            && self.color == other.color
+            && self.shape == other.shape
+            && match (&self.shape, &other.shape) {
+                (Shape::Polygon(_, a), Shape::Polygon(_, b)) => is_ink_fill(*a) == is_ink_fill(*b),
+                _ => true,
+            }
+    }
 }
 
 fn union([x, y, r, b]: Rect, [a, c, d, e]: Rect) -> Rect {
@@ -215,6 +361,8 @@ pub struct Scene {
     pub veiled: u16,
     /// Connections still to be made.
     pub airwires: Arc<[[XY; 2]]>,
+    /// Per-endpoint copper layer bitmasks and owner IDs parallel to `airwires`.
+    pub airwire_meta: Arc<[AirwireMeta]>,
     /// Where a route or a carried part is heading.
     pub guides: Vec<[XY; 2]>,
     /// Shapes of what can be picked by itself though it is drawn as a part of something: by place, its own number.
@@ -228,13 +376,45 @@ pub struct Scene {
     // A probe comes from another view. It never changes the local selection or routing highlight.
     probe: Option<Arc<Probe>>,
     pub markers: Vec<Marker>,
+    /// Host review markers (`SetHostMarkers`): independent of DRC/ERC markers and never veiled by `class::MARKERS`.
+    pub host_markers: Vec<Marker>,
     pub presence: Vec<Presence>,
     pub overlay: Vec<Item>,
+    /// The hidden pins and fields of a sheet and the marks of its pins with alternates, while they are to be shown.
+    pub unseen: Arc<[Item]>,
     /// What someone is asked to look at. Everything else is dimmed.
     pub review: Option<Arc<Review>>,
     /// The routing plan, over the board and under what is selected.
     pub plan: Option<Arc<crate::plan::View>>,
     pub colors: HashMap<i32, u32>,
+    /// High-contrast inactive-layer display mode.
+    pub high_contrast: HighContrastMode,
+    /// Active layer ID for high-contrast dimming/hiding.
+    pub active_layer: Option<i32>,
+    /// PCB sketch/outline display bitfield (`canvas::sketch::*`).
+    pub sketch: u8,
+    /// Per-layer opacity multiplier (`51..=255`, absent = 255 / 100%), scaling each item's own alpha.
+    pub layer_alpha: HashMap<i32, u8>,
+    /// Draw PCB ratsnest airwires as curved lines (`pcbnew.Control.ratsnestLineMode`).
+    pub curved_ratsnest: bool,
+    /// Ratsnest layer filter (`All` or `Visible`); global on/off is `class::RATSNEST` veil.
+    pub ratsnest_mode: RatsnestMode,
+    /// Item IDs whose ratsnest visibility is inverted from global (`pcbnew.Control.localRatsnestTool`).
+    pub local_ratsnest_ids: HashSet<u64>,
+    /// Net color override mode (`pcbnew.Control.netColorMode`).
+    pub net_color_mode: NetColorMode,
+    /// Per-net override colors keyed by `net_key(net_name)` (RRGGBBAA).
+    pub net_colors: HashMap<u64, u32>,
+    /// Layer IDs that are copper (`LayerInfo::copper`), used to scope `NetColorMode::All`.
+    pub copper_layers: HashSet<i32>,
+    /// Zone fill display mode (`pcbnew.Control.zoneDisplay*`).
+    pub zone_display: ZoneDisplayMode,
+    /// Preserve user-chosen fill colours (rather than darkening via `paper_ink`) on Light canvas
+    /// and transparent RGBA capture. Opt-in for schematics and symbols only; false for boards,
+    /// footprints, footprint previews, and Gerber layers.
+    pub keep_fills: bool,
+    /// Debug overlay drawing visible item bounding boxes (`common.Control.toggleBoundingBoxes`).
+    pub draw_bounding_boxes: bool,
 }
 /// A text of a footprint: the place of its first shape, where it stands and where its footprint does.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -355,13 +535,38 @@ impl Scene {
     fn veils(&self, i: usize) -> bool {
         self.veiled != 0 && self.classes.get(i).is_some_and(|c| c & self.veiled != 0)
     }
+    /// The same for what is selected: a directive label stays in sight as long as it is.
+    fn veils_chosen(&self, i: usize) -> bool {
+        self.classes.get(i).is_some_and(|c| c & self.veiled & !class::DIRECTIVES != 0)
+    }
     fn stands_out(&self, i: usize) -> bool {
         self.items.get(i).is_some_and(|item| self.highlighted.contains(&item.id))
             || !self.lit_nets.is_empty() && self.nets.get(i).is_some_and(|n| *n != 0 && self.lit_nets.contains(n))
     }
+    /// Adjust a layer's opacity multiplier by KiCad's 5% step (`ALPHA_STEP = 0.05`, clamped to `[20%, 100%]`).
+    /// Leaves the layer untouched at 100% (`255`) so per-item alpha (e.g. filled zones) is preserved.
+    pub fn step_layer_alpha(&mut self, layer: i32, _default_color: u32, inc: bool) -> u8 {
+        const STEP: i32 = 13; // ~5% of 255
+        const MIN: i32 = 51;  // 20% of 255 (KiCad ALPHA_MIN = 0.2)
+        const MAX: i32 = 255;
+        let current = i32::from(self.layer_alpha.get(&layer).copied().unwrap_or(255));
+        let next = if inc { (current + STEP).min(MAX) } else { (current - STEP).max(MIN) } as u8;
+        if next == 255 {
+            self.layer_alpha.remove(&layer);
+        } else {
+            self.layer_alpha.insert(layer, next);
+        }
+        next
+    }
     /// Whether item `i` is on a visible layer and of a visible class.
     pub(crate) fn shows(&self, i: usize) -> bool {
-        !self.veils(i) && self.items.get(i).is_some_and(|item| !self.hidden.contains(&item.layer))
+        !self.veils(i)
+            && self.items.get(i).is_some_and(|item| {
+                !self.hidden.contains(&item.layer)
+                    && (self.high_contrast != HighContrastMode::Hidden
+                        || item.layer < 0
+                        || self.active_layer.is_none_or(|a| item.layer == a))
+            })
     }
     /// Merge the confirmed display list for this same document, preserving
     /// camera-independent state. Do not pass a router's speculative world.
@@ -376,6 +581,7 @@ impl Scene {
         self.pictures = next.pictures.clone();
         self.page_source = next.page_source.clone();
         self.paper = next.paper;
+        self.keep_fills = next.keep_fills;
         let classes = std::mem::replace(&mut self.classes, next.classes.clone());
         // A veiled class is not in the mesh, so items of another class are drawn anew though they look the same.
         let reclassed = |old: std::ops::Range<usize>, now: std::ops::Range<usize>| {
@@ -530,6 +736,7 @@ impl Scene {
                 pictures: self.pictures.clone(),
                 page_source: self.page_source.clone(),
                 paper: self.paper,
+                keep_fills: self.keep_fills,
                 items: items.into(),
                 boxes: boxes.into(),
                 bounds,
@@ -556,6 +763,15 @@ impl Scene {
             (Some(content), Some(page)) => union(content, page),
             (content, page) => content.or(page).unwrap_or([-50., -50., 50., 50.]),
         }
+    }
+    pub fn content_bounds(&self) -> Option<Rect> {
+        self.bounds
+    }
+    pub fn hide_paper(&mut self) {
+        self.paper = None;
+    }
+    pub fn into_items(self) -> Vec<Item> {
+        self.items.to_vec()
     }
     /// Highlight a probe from a sibling view. Two empty slices clear it.
     /// Returns whether the targets changed, so repeated pointer events need no repaint.
@@ -863,4 +1079,166 @@ fn an_item_of_another_class_is_drawn_anew() {
     next.classes = classes(3001, 0);
     shown.refresh_from(next);
     assert_eq!(keys(&old), keys(&shown));
+}
+
+/// Parse a KiCad `.kicad_pro` CSS color (`rgb(r, g, b)` or `rgba(r, g, b, a)`) into RRGGBBAA,
+/// returning `None` for unspecified/transparent colors (`a == 0`).
+fn parse_kicad_css_color(text: &str) -> Option<u32> {
+    let inside = text.split_once('(')?.1.split_once(')')?.0;
+    let parts: Vec<f64> = inside.split(',').map(|s| s.trim().parse()).collect::<Result<_, _>>().ok()?;
+    let r = parts.first()?.clamp(0., 255.).round() as u32;
+    let g = parts.get(1)?.clamp(0., 255.).round() as u32;
+    let b = parts.get(2)?.clamp(0., 255.).round() as u32;
+    let a = (parts.get(3).copied().unwrap_or(1.).clamp(0., 1.) * 255.).round() as u32;
+    (a > 0).then_some((r << 24) | (g << 16) | (b << 8) | a)
+}
+
+/// Parsed `.kicad_pro` PCB net/netclass color rules, cached across refreshes by file stamp.
+#[derive(Clone, Debug, Default)]
+pub struct PcbNetColorRules {
+    explicit: HashMap<String, u32>,
+    classes: Vec<(String, i64, Option<u32>)>,
+    assigned: HashMap<String, Vec<String>>,
+    patterns: Vec<(String, regex::Regex)>,
+}
+
+impl PcbNetColorRules {
+    pub fn parse(project_json: &str) -> Self {
+        let Ok(val) = crate::engine::jsonc::parse(project_json.as_bytes()) else {
+            return Self::default();
+        };
+        let Some(ns) = val.get("net_settings") else {
+            return Self::default();
+        };
+        let mut explicit = HashMap::new();
+        if let Some(obj) = ns.get("net_colors").and_then(|v| v.as_object()) {
+            for (name, c) in obj {
+                if let Some(rgba) = c.as_str().and_then(parse_kicad_css_color) {
+                    explicit.insert(name.clone(), rgba);
+                }
+            }
+        }
+        let mut classes = Vec::new();
+        if let Some(arr) = ns.get("classes").and_then(|v| v.as_array()) {
+            for c in arr {
+                let Some(name) = c.get("name").and_then(|v| v.as_str()) else { continue };
+                let prio = c.get("priority").and_then(|v| v.as_i64()).unwrap_or(0);
+                let color = c.get("pcb_color").and_then(|v| v.as_str()).and_then(parse_kicad_css_color);
+                classes.push((name.to_owned(), prio, color));
+            }
+        }
+        classes.sort_by(|a, b| {
+            let a_def = a.0 == "Default";
+            let b_def = b.0 == "Default";
+            a_def.cmp(&b_def).then_with(|| a.1.cmp(&b.1)).then_with(|| a.0.cmp(&b.0))
+        });
+        let mut assigned = HashMap::new();
+        if let Some(obj) = ns.get("netclass_assignments").and_then(|v| v.as_object()) {
+            for (name, list) in obj {
+                if let Some(arr) = list.as_array() {
+                    let items: Vec<String> = arr.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect();
+                    if !items.is_empty() {
+                        assigned.insert(name.clone(), items);
+                    }
+                }
+            }
+        }
+        let mut patterns = Vec::new();
+        if let Some(arr) = ns.get("netclass_patterns").and_then(|v| v.as_array()) {
+            for p in arr {
+                if let (Some(pat), Some(nc)) = (
+                    p.get("pattern").and_then(|v| v.as_str()),
+                    p.get("netclass").and_then(|v| v.as_str()),
+                ) && let Some(re) = crate::engine::net_pattern(pat)
+                {
+                    patterns.push((nc.to_owned(), re));
+                }
+            }
+        }
+        Self { explicit, classes, assigned, patterns }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.explicit.is_empty() && self.classes.iter().all(|(_, _, c)| c.is_none())
+    }
+
+    pub fn resolve_name(&self, name: &str) -> Option<u32> {
+        if name.is_empty() {
+            return None;
+        }
+        if let Some(&c) = self.explicit.get(name) {
+            return Some(c);
+        }
+        let mut member_of: HashSet<&str> = HashSet::new();
+        if let Some(list) = self.assigned.get(name) {
+            for item in list {
+                member_of.insert(item.as_str());
+            }
+        }
+        for (nc, re) in &self.patterns {
+            if re.is_match(name) {
+                member_of.insert(nc.as_str());
+            }
+        }
+        self.classes
+            .iter()
+            .find_map(|(nc, _, col)| (nc == "Default" || member_of.contains(nc.as_str())).then_some(*col).flatten())
+    }
+
+    /// Resolve only nets not yet present in `resolved`, inserting any resolved color into `out`.
+    pub fn resolve_missing(&self, names: &[String], resolved: &mut HashSet<u64>, out: &mut HashMap<u64, u32>) {
+        for name in names {
+            if name.is_empty() {
+                continue;
+            }
+            let key = net_key(name);
+            if !resolved.insert(key) {
+                continue;
+            }
+            if let Some(c) = self.resolve_name(name) {
+                out.insert(key, c);
+            }
+        }
+    }
+}
+
+/// Resolve per-net PCB colors from a `.kicad_pro` JSON document (`pcb_painter.cpp:489-508`):
+/// 1. Explicit net override in `net_settings.net_colors[net]`,
+/// 2. Effective netclass `pcb_color` (by `netclass_assignments`, `netclass_patterns`, then `Default`),
+/// 3. Absent if uncolored (so copper keeps its layer color and ratsnest keeps its default color).
+pub fn pcb_net_colors(project_json: &str, net_names: &[String]) -> HashMap<u64, u32> {
+    let rules = PcbNetColorRules::parse(project_json);
+    let mut resolved = HashSet::new();
+    let mut out = HashMap::new();
+    rules.resolve_missing(net_names, &mut resolved, &mut out);
+    out
+}
+
+#[test]
+fn pcb_net_colors_resolves_explicit_then_class_and_leaves_uncolored_absent() {
+    let pro = r#"{
+        // JSONC project comment must not disable net colors
+        "net_settings": {
+            "classes": [
+                { "name": "Default", "priority": 0, "pcb_color": "rgba(0, 0, 0, 0)" },
+                { "name": "Red", "priority": 1, "pcb_color": "rgb(255, 0, 0)" },
+                { "name": "Blue", "priority": 2, "pcb_color": "rgb(0, 0, 255)" }
+            ],
+            "net_colors": {
+                "VCC": "rgb(0, 255, 0)"
+            },
+            "netclass_assignments": {
+                "VCC": ["Red"],
+                "GND": ["Red"]
+            },
+            "netclass_patterns": [
+                { "pattern": "GND", "netclass": "Blue" }
+            ]
+        }
+    }"#;
+    let names = vec!["VCC".into(), "GND".into(), "SIG".into()];
+    let map = pcb_net_colors(pro, &names);
+    assert_eq!(map.get(&net_key("VCC")).copied(), Some(0x00ff00ff)); // explicit override beats class color
+    assert_eq!(map.get(&net_key("GND")).copied(), Some(0xff0000ff)); // priority 1 (Red) beats priority 2 (Blue)
+    assert_eq!(map.get(&net_key("SIG")).copied(), None); // uncolored stays absent
 }

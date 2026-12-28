@@ -54,7 +54,7 @@ pub fn Font.learn(mut f: Font, t: kicad_sexpr.Tree, places: FontPlaces) needs { 
 /// Opens the font KiCad draws `family` with, and says its number, or 0 when there is none to read.
 pub fn Font.face_named(mut f: Font, family: str, bold: bool, italic: bool, places: FontPlaces) -> u64 needs { std.sys.Fs } {
     let key = face_key(family, bold, italic)
-    if family == STROKE_NAME { return 0 }
+    if family.starts_with(STROKE_NAME) { return 0 }
     if f.asked.lookup(key) is .Some(k) { return k }
     f.asked.insert(key.clone(), 0)
     if f.book.is_empty() {
@@ -70,13 +70,13 @@ pub fn Font.face_named(mut f: Font, family: str, bold: bool, italic: bool, place
     let traits = font.face.traits()
     f.uses.push(FontUse { name: family.clone(), font: move font, traits })
     f.asked.insert(key, f.uses.len())
-    if !p.same { f.notes.push("font '$family' is not installed: drawn in ${p.name}, as KiCad does") }
+    if !p.same { f.missed.push("Font '$family' not found; substituting '${p.name}'.") }
     f.uses.len()
 }
 
 /// Draws the texts that name no font in `family` from here on.
 pub fn Font.prefer(mut f: Font, family: str, places: FontPlaces) needs { std.sys.Fs } fails { Unsupported } {
-    if family.is_empty() || family == STROKE_NAME { return }
+    if family.is_empty() || family.starts_with(STROKE_NAME) { return }
     let all: Vec<u64> = []
     for (bold, italic) in [(false, false), (true, false), (false, true), (true, true)] {
         let k = f.face_named(family, bold, italic, places)
@@ -93,12 +93,12 @@ fn Font.usual_face(f: Font, bold: bool, italic: bool) -> u64 {
     f.usual[k]
 }
 
-priv const STROKE_NAME: str = "KiCad Font"
+const STROKE_NAME: str = "KiCad Font"
 
 /// The number of the font named in `(font …)`, 0 for the stroke font, or nothing when it is not read.
 fn Font.face_of(f: Font, t: kicad_sexpr.Tree) -> Option<u64> {
     let family = t.value("face", 0)
-    if family.is_empty() || family == STROKE_NAME { return .Some(0) }
+    if family.is_empty() || family.starts_with(STROKE_NAME) { return .Some(0) }
     let k = f.asked.lookup(face_key(family, has_word(t, "bold"), has_word(t, "italic"))) ?? 0
     if k == 0 { .None } else { .Some(k) }
 }
@@ -125,7 +125,7 @@ fn Font.face_limits(mut f: Font, face: u64, text: str, w: i64, h: i64) -> P {
 }
 
 /// How far a text moves the cursor in outline font `face`.
-fn Font.face_advance(mut f: Font, face: u64, text: str, w: i64, h: i64, lift: i64) -> i64 {
+pub fn Font.face_advance(mut f: Font, face: u64, text: str, w: i64, h: i64, lift: i64) -> i64 {
     let skip = FontRun.new(false)
     let end = f.uses[face - 1].font.run(text, P { x: 0, y: 0 }, sized_label(w, h), lift, mut skip) catch { e => {
         f.refuse(e, text)
@@ -166,15 +166,24 @@ pub fn outline_box(family: str, l: Label, places: FontPlaces) -> Option<Box> nee
     (try font.text_box(l.text, font_label_of(l), l.italic)).ok()
 }
 
-/// The filled rings of a text in the font that KiCad draws `family` with, or nothing when no such
-/// font can be read, or when the text has a bar, which is drawn with a pen.
-pub fn outline_rings(family: str, l: Label, places: FontPlaces) -> Option<Vec<Vec<P>>> needs { std.sys.Fs } {
+/// The first letter of a text in an outline font: its outline, then its openings. Nothing if a bar comes first.
+pub fn first_letter(family: str, l: Label, places: FontPlaces) -> Vec<Vec<P>> needs { std.sys.Fs } {
+    let .Some(b) = open_font_book(places) else { return [] }
+    let .Some(p) = b.pick(family, l.bold, l.italic) else { return [] }
+    let .Some(font) = p.open() else { return [] }
+    let .Some(parts) = (try font.pieces(l.text, font_label_of(l))).ok() else { return [] }
+    if parts.is_empty() { return [] }
+    parts[0].open.clone()
+}
+
+/// The filled rings of a text in the font that KiCad draws `family` with, and the line of the text each is in, or
+/// nothing when no such font can be read. A bar over letters is a ring of two points, to be drawn with a pen.
+pub fn outline_rings(family: str, l: Label, places: FontPlaces) -> Option<Vec<(Vec<P>, u64)>> needs { std.sys.Fs } {
     let .Some(b) = open_font_book(places) else { return .None }
     let .Some(p) = b.pick(family, l.bold, l.italic) else { return .None }
     let .Some(font) = p.open() else { return .None }
-    let parts = (try font.pieces(l.text, font_label_of(l))).ok() ?? []
-    if parts.is_empty() || parts.any({ g => g.bar }) { return .None }
-    let out: Vec<Vec<P>> = []
-    for g in parts { out.push(g.pts.clone()) }
+    let .Some(parts) = (try font.pieces(l.text, font_label_of(l))).ok() else { return .None }
+    let out: Vec<(Vec<P>, u64)> = []
+    for g in parts { if g.bar || g.pts.len() > 2 { out.push((g.pts.clone(), g.row)) } }
     .Some(out)
 }

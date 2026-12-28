@@ -22,7 +22,8 @@ fn push_mm(mut out: std.bytes.Bytes, v: i64) {
 
 /// An angle as KiCad writes it, without the end of a whole number.
 fn whole_angle(deg: f64) -> str {
-    let s = "$deg"
+    // No minus before a nought.
+    let s = "${deg + 0.0}"
     if s.ends_with(".0") { s[0..s.len() - 2].clone() } else { s }
 }
 
@@ -56,20 +57,23 @@ pub fn tell_board(mut b: pcbnew.board.Board, path: str, world: kicad_doc.text_ma
 pub fn with_letters(text: str, variant: str, project: str, places: FontPlaces, path: str = "", world: Option<kicad_doc.text_math.World> = .None, defines: Vec<(str, str)> = []) -> Option<str> needs { std.sys.Fs } {
     if !text.contains("(face ") { return .None }
     let font = Font.new()
-    letters_by(mut font, text, variant, project, places, path, world, defines)
+    letters_by(mut font, text, variant, project, places, path, world, defines, false, false, "", false, false)
 }
 
-/// The same with fonts that stay open, for many texts one after the other. With `hidden`, texts nobody sees get letters too, as when KiCad saves.
-pub fn letters_by(mut font: Font, text: str, variant: str, project: str, places: FontPlaces, path: str = "", world: Option<kicad_doc.text_math.World> = .None, defines: Vec<(str, str)> = [], hidden: bool = false) -> Option<str> needs { std.sys.Fs } {
+/// The same with fonts that stay open, for many texts one after the other. Version control is asked about `asks`, or else the file. With `hidden`, texts nobody sees get letters too, as when KiCad saves;
+/// with `anew`, saved letters are drawn again where the text reads otherwise by now. Without `bars`, a text with a bar over
+/// it gets no letters: plots draw the bar with a pen, and only a saved board has its outline.
+pub fn letters_by(mut font: Font, text: str, variant: str, project: str, places: FontPlaces, path: str = "", world: Option<kicad_doc.text_math.World> = .None, defines: Vec<(str, str)> = [], hidden: bool = false, alone: bool = false, asks: str = "", anew: bool = false, bars: bool = true) -> Option<str> needs { std.sys.Fs } {
     // Most boards have no such text, and saved ones have the letters of each.
     let faces = count_of(text, "(face ")
     if faces == 0 { return .None }
-    if count_of(text, "(render_cache ") >= faces && !text.contains("_text_box ") && !text.contains("(table_cell") { return .None }
+    if !anew && count_of(text, "(render_cache ") >= faces && !text.contains("_text_box ") && !text.contains("(table_cell") { return .None }
     let b = pcbnew.board.parse_variant(text, variant) catch { _ => return .None }
     if !project.is_empty() { pcbnew.board.read_project(mut b, project) catch { _ => return .None } }
     if !path.is_empty() { pcbnew.board.name_file(mut b, path) }
+    b.boardless = alone
     for x in defines { pcbnew.board.define(mut b, x.0, x.1) }
-    if world is .Some(w) { tell_board(mut b, path, w) }
+    if world is .Some(w) { tell_board(mut b, if asks.is_empty() { path } else { asks }, w) }
     let nodes = kicad_sexpr.parse(text) catch { _ => return .None }
     if hidden { for i in 0..b.items.len() { if b.items[i].kind is .Text | .Field { let sub = b.items[i].sub; b.texts[sub].visible = true } } }
     let ready = false
@@ -77,14 +81,16 @@ pub fn letters_by(mut font: Font, text: str, variant: str, project: str, places:
     for i in 0..b.items.len() {
         let node = b.items[i].node
         if node >= nodes.len() || !nodes[node].list { continue }
+        // The words of a dimension stand in a text of its own.
+        if b.items[i].kind == .Dimension { node = kicad_sexpr.child(text, nodes, node, "gr_text") ?? continue }
         // A text box breaks its lines with the currently resolved font. KiCad
         // invalidates saved polygons when those breaks change (GetRenderCache).
         let start = nodes[node].end - 1
         let end = start
         let saved = ""
-        if b.items[i].kind == .TextBox {
+        if b.items[i].kind == .TextBox || (anew && b.items[i].kind is .Text | .Field | .Dimension) {
             let sub = b.items[i].sub
-            if b.texts[sub].column.is_some() && b.texts[sub].cache.len > 0 {
+            if (anew || b.texts[sub].column.is_some()) && b.texts[sub].cache.len > 0 {
                 let .Some(old) = saved_box(text, nodes, node) else { continue }
                 start = old.0
                 end = old.1
@@ -94,9 +100,9 @@ pub fn letters_by(mut font: Font, text: str, variant: str, project: str, places:
         }
         let .Some(q) = pcbnew.board.outline_request(b, i) else {
             // KiCad notes that an empty text has no letters.
-            if b.items[i].kind is .Text | .Field {
+            if b.items[i].kind is .Text | .Field | .Dimension | .TextBox {
                 let t = b.texts[b.items[i].sub]
-                if t.visible && !t.family.is_empty() && t.family != STROKE_NAME && pcbnew.board.shown(b, i).is_empty() && kicad_sexpr.child(text, nodes, node, "render_cache").is_none() {
+                if t.visible && !t.family.is_empty() && !t.family.starts_with(STROKE_NAME) && pcbnew.board.shown(b, i).is_empty() && kicad_sexpr.child(text, nodes, node, "render_cache").is_none() {
                     added.push((start, " (render_cache \"\" ${whole_angle(t.style.deg)})", end))
                 }
             }
@@ -120,13 +126,14 @@ pub fn letters_by(mut font: Font, text: str, variant: str, project: str, places:
         if b.texts[b.items[i].sub].column is .Some(w) { shown = font.broken(shown, w, st.width, st.height, st.thick, face) }
         if start != end && shown == saved { continue }
         let parts = (try font.uses[face - 1].font.pieces(shown, l)).ok() ?? []
-        // A bar is drawn with a pen, which letters have no place for.
-        if parts.is_empty() || parts.any({ g => g.bar }) { continue }
+        if parts.is_empty() || !bars && parts.any({ g => g.bar }) { continue }
+        // KiCad 17.4 crashes on a bar over a text without a thickness. Ours is as thick as on the screen.
+        let pen = if st.thick > 0 { st.thick } else { b.texts[b.items[i].sub].thick }
         let out = std.bytes.Bytes.new()
         out.push_str(" (render_cache ${std.json.encode(shown)} ${whole_angle(st.deg)}")
         for g in parts {
             out.push_str(" (polygon (pts")
-            for p in g.pts {
+            for p in g.ring(pen, pen / 180) {
                 out.push_str(" (xy ")
                 push_mm(mut out, p.x)
                 out.push_byte(' ')

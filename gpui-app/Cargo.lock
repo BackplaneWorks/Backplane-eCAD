@@ -2892,6 +2892,7 @@ dependencies = [
  "async-channel 2.5.0",
  "base64",
  "env_logger",
+ "flate2",
  "gpui",
  "i_overlay",
  "image",

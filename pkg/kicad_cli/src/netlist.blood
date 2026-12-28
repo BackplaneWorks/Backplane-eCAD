@@ -106,11 +106,7 @@ priv struct Loaded { model: eeschema.erc.Model, settings: eeschema.erc.Settings,
 /// model then has on those sheets. `day` is what `${CURRENT_DATE}` shows, `varied` what variants make of parts
 /// that texts ask about, and `defined` the variables of the command line.
 priv fn load(path: str, texts: Map<str, str>, variant: (str, str), asked: Map<str, Vec<str>> = Map.new(), day: str = "", varied: Map<str, eeschema.erc.InVariant> = Map.new(), defined: Vec<(str, str)> = [], drawn: Map<str, Vec<str>> = Map.new(), nets: Option<Map<str, eeschema.erc.NetSaid>> = .None) -> Loaded needs { std.sys.Fs } fails { eeschema.erc.BadSheet } {
-    let pro_path = if path.ends_with(".kicad_sch") {
-        "${path[0..path.len() - 10]}.kicad_pro"
-    } else {
-        "$path.kicad_pro"
-    }
+    let pro_path = "${eeschema.erc.sheet_stem(path)}.kicad_pro"
     let name = file_stem(path)
     let settings = eeschema.erc.Settings.new()
     let pro = ""
@@ -137,6 +133,9 @@ priv fn load(path: str, texts: Map<str, str>, variant: (str, str), asked: Map<st
     known.nets = nets.clone()
     for d in defined { known.text_vars.insert(d.0.clone(), d.1.clone()) }
     if !day.is_empty() { known.text_vars.insert("CURRENT_DATE", day.clone()) }
+    if eeschema.erc.mentions(screens, known, "VCS") {
+        kicad_cli.plot.add_world_words(mut known.text_vars, kicad_plot.World {}, path, true)
+    }
     for v in ["VARIANT", "VARIANTNAME", "VARIANT_DESC"] { known.text_vars.insert(v.clone(), if v == "VARIANT_DESC" { variant.1.clone() } else { variant.0.clone() }) }
     let model = eeschema.erc.Model.build(move screens, known.clone(), name)
     // What is not on disk cannot be drawn, so then the first unit in the file answers. KiCad turns to a variant only
@@ -196,8 +195,8 @@ priv struct Talk {
     notes: Vec<eeschema.sim.Note> = []
 }
 
-priv fn Talk.circuit(s: Talk, l: Loaded, path: str, texts: Map<str, str>) -> eeschema.sim.Circuit needs { std.sys.Fs } fails { eeschema.erc.BadSheet } {
-    let options = eeschema.sim.Options { known: .Some(l.known.clone()), spice_dir: s.vars.lookup("SPICE_LIB_DIR") ?? "" }
+priv fn Talk.circuit(s: Talk, l: Loaded, path: str, texts: Map<str, str>, commands: bool = true) -> eeschema.sim.Circuit needs { std.sys.Fs } fails { eeschema.erc.BadSheet } {
+    let options = eeschema.sim.Options { known: .Some(l.known.clone()), spice_dir: s.vars.lookup("SPICE_LIB_DIR") ?? "", commands }
     if eeschema.sim.needs_text_order(l.model) { options.text_order = kicad_plot.spice_text_order(path, texts) }
     let c = eeschema.sim.open_circuit(path, texts, s.vars, move options)?
     c.read()
@@ -211,10 +210,10 @@ priv fn cli_netlist_of(l: Loaded, path: str, format: str, texts: Map<str, str>, 
 {
     if format != "spice" && format != "spicemodel" { return netlist_of(l, path, format, texts, home, mut talk)? }
     talk.warnings = kicad_cli.bom_table.warnings_of(l.model, l.settings)
-    let c = talk.circuit(l, path, texts)?
+    let c = talk.circuit(l, path, texts, format != "spicemodel")?
     c.solve_ibis("", "", "")
     talk.notes = c.notes()
-    if format == "spicemodel" { spicemodel_text(l.model, l.name, c.text()) } else { c.text() }
+    if format == "spicemodel" { spicemodel_text(l.model, path, l.name, c.text(), texts) } else { c.text() }
 }
 
 /// `export_netlist` of the files on disk, with what is said about simulation models.
@@ -224,7 +223,7 @@ priv fn export_for(path: str, format: str, home: Option<eeschema.erc.LibraryHome
 
 /// KiCad's own netlist as an s-expression or as XML. `gone` has the symbols that are off the board where that is not
 /// what the model says.
-priv fn kicad_netlist(l: Loaded, path: str, texts: Map<str, str>, home: Option<eeschema.erc.LibraryHome>, sexpr: bool, gone: Option<Set<u64>>, wired: Option<eeschema.erc.Model>) -> str needs { std.sys.Fs, std.sys.Clock } fails { eeschema.erc.BadSheet } {
+priv fn kicad_netlist(l: Loaded, path: str, texts: Map<str, str>, home: Option<eeschema.erc.LibraryHome>, sexpr: bool, gone: Option<Set<u64>>, wired: Option<eeschema.erc.Model>, for_bom: bool = false) -> str needs { std.sys.Fs, std.sys.Clock } fails { eeschema.erc.BadSheet } {
     let model = l.model.clone()
     migrate_symbols(mut model, home, path)
     for k in 0..model.symbols.len() { kicad_cli.bom_table.settle_fields(mut model.symbols[k].fields) }
@@ -232,7 +231,7 @@ priv fn kicad_netlist(l: Loaded, path: str, texts: Map<str, str>, home: Option<e
     more.gone = gone.clone()
     more.wired = wired.clone()
     if sexpr { more.resolved = resolved_texts(model, more, path, texts, l)? }
-    let d = export_doc(model, more, path, model.root.name, timestamp(), sexpr)
+    let d = export_doc(model, more, path, model.root.name, timestamp(), sexpr, l.known.text_vars, for_bom)
     if sexpr { return doc_tree(d).pretty() }
     let o = std.bytes.Bytes.with_capacity(65536)
     o.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
@@ -242,14 +241,20 @@ priv fn kicad_netlist(l: Loaded, path: str, texts: Map<str, str>, home: Option<e
 
 priv fn netlist_of(l: Loaded, path: str, format: str, texts: Map<str, str>, home: Option<eeschema.erc.LibraryHome>, mut talk: Talk) -> str needs { std.sys.Fs, std.sys.Clock } fails { eeschema.erc.BadSheet } {
     talk.warnings = kicad_cli.bom_table.warnings_of(l.model, l.settings)
-    if format == "kicadsexpr" || format == "kicadxml" { return kicad_netlist(l, path, texts, home, format == "kicadsexpr", .None, .None)? }
-    if format == "pads" || format == "cadstar" { return legacy_text(l.model, timestamp(),format == "pads") }
-    if format == "orcadpcb2" {
-        let more = read_extras(l.model, l.settings, home, path, l.pro, texts, l.varied || texts.is_empty()) catch { _ => fail eeschema.erc.BadSheet { file: l.pro_path.clone(), at: 0 } }
-        return orcad_text(l.model, more, l.known.drawn, timestamp())
+    if format == "kicadsexpr" || format == "kicadxml" || format == "pythonbom" { return kicad_netlist(l, path, texts, home, format == "kicadsexpr", .None, .None, format == "pythonbom")? }
+    if format == "pads" || format == "cadstar" {
+        let model = l.model.clone()
+        migrate_symbols(mut model, home, path)
+        return legacy_text(model, timestamp(), format == "pads")
     }
-    if format == "spice" { return talk.circuit(l, path, texts)?.text() }
-    if format == "spicemodel" { return spicemodel_text(l.model, l.name, talk.circuit(l, path, texts)?.text()) }
+    if format == "orcadpcb2" {
+        let model = l.model.clone()
+        migrate_symbols(mut model, home, path)
+        let more = read_extras(model, l.settings, home, path, l.pro, texts, l.varied || texts.is_empty()) catch { _ => fail eeschema.erc.BadSheet { file: l.pro_path.clone(), at: 0 } }
+        return orcad_text(model, more, l.known.drawn, timestamp())
+    }
+    if format == "spice" { return talk.circuit(l, path, texts, true)?.text() }
+    if format == "spicemodel" { return spicemodel_text(l.model, path, l.name, talk.circuit(l, path, texts, false)?.text(), texts) }
     ""
 }
 
@@ -405,13 +410,13 @@ priv fn to_upper_ascii(s: str) -> str {
     o.to_str() ?? s.clone()
 }
 
-priv fn hier_label_shapes(model: eeschema.erc.Model) -> Map<str, str> needs { std.sys.Fs } {
-    let out: Map<str, str> = Map.new()
+priv fn hier_label_shapes(model: eeschema.erc.Model, texts: Map<str, str>) -> (Map<str, str>, Map<str, str>) needs { std.sys.Fs } {
+    let by_uid: Map<str, str> = Map.new()
+    let by_name: Map<str, str> = Map.new()
     let seen_files: Set<str> = Set.new()
     for sh in model.sheets {
         if sh.file.is_empty() || !seen_files.insert(sh.file.clone()) { continue }
-        let src = (try std.sys.Fs.read_text(sh.file)).ok() ?? ""
-        if src.is_empty() { continue }
+        let src = eeschema.erc.as_read(texts.lookup(sh.file) ?? ((try std.sys.Fs.read_text(sh.file)).ok() ?? ""))
         let nodes = kicad_sexpr.parse(src) ?? []
         if nodes.is_empty() { continue }
         let cur: u64 = 2
@@ -419,6 +424,10 @@ priv fn hier_label_shapes(model: eeschema.erc.Model) -> Map<str, str> needs { st
             if nodes[cur].list && cur + 1 < nodes[cur].after {
                 let h = src[nodes[cur + 1].start..nodes[cur + 1].end]
                 if h == "hierarchical_label" {
+                    let raw_name = ""
+                    if cur + 2 < nodes[cur].after && !nodes[cur + 2].list {
+                        raw_name = kicad_sexpr.unquote(src[nodes[cur + 2].start..nodes[cur + 2].end].clone())
+                    }
                     let shape = ""
                     let uid = ""
                     let c = cur + 2
@@ -435,35 +444,54 @@ priv fn hier_label_shapes(model: eeschema.erc.Model) -> Map<str, str> needs { st
                         }
                         c = nodes[c].after
                     }
-                    if !uid.is_empty() {
-                        let dir = if shape == "input" { "input" }
-                            else if shape == "output" { "output" }
-                            else if shape == "bidirectional" { "inout" }
-                            else if shape == "tri_state" { "tristate" }
-                            else { "passive" }
-                        out.insert(uid, dir)
+                    let dir = if shape == "input" { "input" }
+                        else if shape == "output" { "output" }
+                        else if shape == "bidirectional" { "inout" }
+                        else if shape == "tri_state" { "tristate" }
+                        else { "passive" }
+                    if !uid.is_empty() { by_uid.insert(uid, dir.clone()) }
+                    if !raw_name.is_empty() {
+                        let k = "${sh.file}\x00$raw_name"
+                        if by_name.lookup(k) is .None { by_name.insert(k, dir) }
                     }
                 }
             }
             cur = nodes[cur].after
         }
     }
-    move out
+    (move by_uid, move by_name)
 }
 
-priv fn spicemodel_text(model: eeschema.erc.Model, proj_name: str, deck: str) -> str needs { std.sys.Fs } {
-    let shapes = hier_label_shapes(model)
+priv fn spicemodel_text(model: eeschema.erc.Model, path: str, proj_name: str, deck: str, texts: Map<str, str>) -> str needs { std.sys.Fs } {
+    let (by_uid, by_name) = hier_label_shapes(model, texts)
     let ports: Map<str, (str, str)> = Map.new()
     let keys: Vec<str> = []
-    for f in model.facts {
+    // Of several labels on one net KiCad takes the name of the first in its tree.
+    let named: Vec<(u64, u64, u64)> = []
+    let first: Map<str, str> = Map.new()
+    let several = false
+    for i in 0..model.facts.len() {
+        let f = model.facts[i]
         if f.kind != eeschema.erc.Kind.HierLabel { continue }
+        named.push((f.sheet, i, i))
+        if f.component >= model.components.len() { continue }
+        let net = "${f.sheet} ${model.components[f.component].name}"
+        if first.lookup(net) is .Some(name) { several = several || name != f.name } else { first.insert(net, f.name.clone()) }
+    }
+    if several {
+        let held = kicad_plot.held_order(path, texts)
+        for k in 0..named.len() { named[k].1 = held.lookup("${model.sheets[named[k].0].file} ${model.facts[named[k].2].id.lower()}") ?? named[k].1 }
+        named.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else if a.1 != b.1 { a.1.cmp(b.1) } else { a.2.cmp(b.2) } }
+    }
+    for (_, _, which) in named {
+        let f = model.facts[which]
         // Sheets left out of simulation have no ports.
         if model.sheets[f.sheet].no_sim { continue }
         if f.component >= model.components.len() { continue }
         let net_key = model.components[f.component].name.clone()
         if net_key.is_empty() { continue }
         if ports.lookup(net_key) is .None {
-            let dir = shapes.lookup(f.id) ?? "passive"
+            let dir = by_uid.lookup(f.id) ?? (by_name.lookup("${model.sheets[f.sheet].file}\x00${f.raw_text}") ?? "passive")
             let label = f.name.replace("{slash}", "/")
             ports.insert(net_key.clone(), (label, dir))
             keys.push(net_key)
@@ -575,6 +603,72 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, st
     code
 }
 
+pub fn run_python_bom(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let said: Vec<str> = []
+    let told: Vec<str> = []
+    let code = export_python_bom(args, mut said, mut told)
+    for w in told { std.sys.Stdio.write_out(std.bytes.of_str("$w\n")) ?? () }
+    for w in said { std.sys.Stdio.eprintln(w) }
+    code
+}
+
+/// Writes the legacy Python-BOM XML (`sch export python-bom`, `GNL_OPT_BOM`).
+priv fn export_python_bom(args: [str], mut said: Vec<str>, mut told: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let input = ""
+    let output = ""
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            return 0
+        } else if a == "-o" || a == "--output" {
+            if i + 1 < args.len() { output = kicad_cli.paths.portable(args[i + 1]); i += 2 } else { i += 1 }
+        } else if a.starts_with("--output=") {
+            output = kicad_cli.paths.portable(a[9..a.len()].clone())
+            i += 1
+        } else if a.starts_with("-o=") {
+            output = kicad_cli.paths.portable(a[3..a.len()].clone())
+            i += 1
+        } else if a.starts_with("-") {
+            said.push("Unknown argument: $a")
+            return 1
+        } else {
+            input = kicad_cli.paths.portable(a)
+            i += 1
+        }
+    }
+    if input.is_empty() { return 1 }
+    let why = kicad_cli.plot.why_no_schematic(input, "Schematic file does not exist or is not accessible")
+    if !why.is_empty() {
+        for w in why { said.push(w.clone()) }
+        return 3
+    }
+    let name = "${file_stem(input)}-bom.xml"
+    if output.is_empty() {
+        output = name
+    } else {
+        if output.ends_with("/") { output = std.path.join(output, name) }
+        else if (try std.sys.Fs.stat(output)).ok() is .Some(st) && st.kind == std.sys.FileKind.Dir {
+            output = std.path.join(output, name)
+        }
+    }
+    if (try std.path.parent(output)).ok() is .Some(dir) && !dir.is_empty() {
+        std.sys.Fs.make_dir_all(dir) catch { _ => {
+            said.push("Failed to create output directory")
+            return 4
+        } }
+    }
+    let home: Option<eeschema.erc.LibraryHome> = .Some(kicad_cli.erc.packaged_home())
+    input = whole_path(input)
+    let talk = Talk {}
+    let text = export_for(input, "pythonbom", home, mut talk) catch { _ => return 1 }
+    let code = write_netlist(.Some(text), output, "", mut said)
+    if code != 0 { return code }
+    for w in talk.warnings { told.push(w.clone()) }
+    told.push("Wrote bill of materials to '$output'.")
+    0
+}
+
 /// Writes the netlist. `said` takes the errors the person should hear, and `told` the rest.
 priv fn export_as_asked(args: [str], mut said: Vec<str>, mut told: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
     let input = ""
@@ -672,6 +766,9 @@ priv fn write_netlist(result: Option<str>, output: str, variant: str, mut said: 
     if (try std.path.parent(output)).ok() is .Some(dir) && !dir.is_empty() {
         std.sys.Fs.make_dir_all(dir) catch { _ => return 1 }
     }
-    kicad_cli.paths.put_bytes(output, std.bytes.of_str(text)) catch { _ => return 1 }
+    kicad_cli.paths.put_bytes(output, std.bytes.of_str(text)) catch { _ => {
+        said.push("Cannot write '$output'.")
+        return 2
+    } }
     0
 }

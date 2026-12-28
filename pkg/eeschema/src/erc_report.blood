@@ -7,6 +7,8 @@ pub struct Shown {
     pub at: Point
     /// What it says under another sheet than its own, where that differs: a reference has no suffix there.
     pub away: Option<str> = .None
+    /// The file that holds it.
+    pub screen: u64 = 0
 }
 
 pub struct Row {
@@ -23,6 +25,14 @@ pub struct Row {
     from: u64 = 0
     /// For an excluded entry whose sheet is not in the schematic: that sheet's path.
     pub lost: Option<str> = .None
+}
+
+/// The embed API chooses the sheet by item id. A stale exclusion may
+/// have lost its main item, leaving the auxiliary item first in the report.
+fn Violation.item_sheet(v: Violation, id: str) -> u64 {
+    let main = !v.items.is_empty() && v.items[0] == id
+    let sheet = if main { v.main_sheet } else { v.aux_sheet }
+    if sheet == NONE { v.sheet } else { sheet }
 }
 
 /// The first sheet that shows the same file.
@@ -196,7 +206,9 @@ pub fn report(m: Model, s: Settings, given: Vec<Violation>) -> Report {
             if on != under { if hit is .Some(h) { if h.away is .Some(t) { hit = .Some(Shown { id: h.id.clone(), text: t.clone(), at: h.at }) } } }
             // An entry may name an item that is gone. KiCad leaves it out.
             if hit.is_none() && stale { continue }
-            items.push(hit ?? Shown { id: v.items[i].clone(), text: "", at: v.at })
+            let one = hit ?? Shown { id: v.items[i].clone(), text: "", at: v.at }
+            one.screen = m.sheets[on].screen
+            items.push(move one)
         }
         let severity = s.severity(v.rule)
         let excluded = i >= first || taken.comments.contains(i)
@@ -287,6 +299,16 @@ pub fn Report.entries(r: Report, m: Model, comment: str) -> str {
 
 priv fn quote(s: str) -> str { std.json.encode(s) }
 
+/// The uuid a report gives an item. Fields, and items of old files that save none, have a name of ours that begins with `~`;
+/// KiCad draws a new uuid for them at each start. Here it is the same each time. `screen` keeps apart two files' items.
+priv fn told_id(screen: u64, id: str) -> str { if id.starts_with("~") { id_from_name("$screen/$id") } else { id.clone() } }
+
+priv fn told_path(path: str) -> str {
+    let parts: Vec<str> = []
+    for p in path.split("/") { parts.push(told_id(0, p)) }
+    std.text.join(parts, "/")
+}
+
 /// What `kicad-cli sch erc --format json --severity-all` says, on few lines.
 pub fn Report.json(r: Report, m: Model, s: Settings, source: str, date: str, version: str) -> str {
     let o = std.bytes.Bytes.new()
@@ -306,7 +328,7 @@ pub fn Report.json(r: Report, m: Model, s: Settings, source: str, date: str, ver
     let at: u64 = 0
     for k in 0..m.sheets.len() {
         if k > 0 { o.push_str(",") }
-        o.push_str("\n{\"path\": ${quote(unescape(m.sheets[k].human_path))}, \"uuid_path\": ${quote(m.sheets[k].uuid_path)}, \"violations\": [")
+        o.push_str("\n{\"path\": ${quote(unescape(m.sheets[k].human_path))}, \"uuid_path\": ${quote(told_path(m.sheets[k].uuid_path))}, \"violations\": [")
         let some = false
         while at < r.rows.len() && r.rows[at].violation.sheet == k {
             let w = r.rows[at]
@@ -321,7 +343,7 @@ pub fn Report.json(r: Report, m: Model, s: Settings, source: str, date: str, ver
             for j in 0..w.items.len() {
                 let x = w.items[j]
                 if j > 0 { o.push_str(", ") }
-                o.push_str("{\"description\": ${quote(x.text)}, \"pos\": {\"x\": ${in_unit(x.at.x, s.shown_in)}, \"y\": ${in_unit(x.at.y, s.shown_in)}}, \"uuid\": ${quote(x.id)}}")
+                o.push_str("{\"description\": ${quote(x.text)}, \"pos\": {\"x\": ${in_unit(x.at.x, s.shown_in)}, \"y\": ${in_unit(x.at.y, s.shown_in)}}, \"uuid\": ${quote(told_id(x.screen, x.id))}}")
             }
             o.push_str("], \"severity\": ${quote(w.severity.text())}, \"type\": ${quote(w.violation.rule.key())}")
             if w.lost is .Some(p) { if !p.is_empty() { o.push_str(", \"unresolved_sheet_path\": ${quote(p)}") } }

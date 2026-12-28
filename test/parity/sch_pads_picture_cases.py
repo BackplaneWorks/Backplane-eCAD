@@ -5,9 +5,11 @@
 
 OLE_IMAGES.sch is KiCad's qa/data/eeschema/plugins/pads/binary/ole_images.sch: its first object, a bitmap, is large enough to hold any of these."""
 import os,random,struct,sys
-seed,count,out=int(sys.argv[1]),int(sys.argv[2]),sys.argv[3]
-R=random.Random(seed); os.makedirs(out,exist_ok=True)
-D=open(sys.argv[4],'rb').read()
+MAIN=__name__=='__main__'
+seed,count,out=(int(sys.argv[1]),int(sys.argv[2]),sys.argv[3]) if MAIN else (0,0,'')
+R=random.Random(seed)
+if MAIN: os.makedirs(out,exist_ok=True)
+D=open(sys.argv[4],'rb').read() if MAIN else b''
 AT,LONG=36999,176640          # the bitmap's compound file
 END=AT+LONG+38                # extent, box, sheet and flags follow
 
@@ -27,7 +29,7 @@ def sectors(c):
                 while p<0xfffffffa and left>0: o+=range((p+1)*512,(p+1)*512+min(512,left)); left-=512; p=fat[p]
                 return o
         s=fat[s]
-WHERE=sectors(D[AT:AT+LONG])
+WHERE=sectors(D[AT:AT+LONG]) if MAIN else []
 
 def packed(w,h,deep,n):
     "Lines of a run-length bitmap: runs, plain pieces, jumps, early line ends and an early end."

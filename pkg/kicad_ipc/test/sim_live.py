@@ -52,7 +52,7 @@ def session(binary, sheet):
                 assert {b"sim-run", b"sim-run-points-cap", b"sim-thin-minmax"} <= {
                     v for n, _, v in fields(caps) if n == 5}
                 for cmd in ("RunSimulation", "GetSimulationResult", "StopSimulation",
-                            "GetSimulationSetup", "GetSimulationModels", "GetSimulationNetlist"):
+                            "GetSimulationSetup", "GetSimulationModels", "AssignSimulationModel", "GetSimulationNetlist"):
                     assert (SIM + cmd).encode() in [v for n, _, v in fields(caps) if n == 6]
 
             def call(op, args=b"", expect="AS_OK"):
@@ -205,6 +205,51 @@ def isolation(call, project, client, sheet):
     print("Independent simulation results, cancellation and close/reopen passed")
 
 
+def lifecycle(call):
+    call("GetSimulationResult", number(2, 999), expect="AS_BAD_REQUEST")
+    args = ld(2, ".tran 1n 1m") + ld(13, DECK) + number(11, 0) + number(9, 3000) + number(12, 20)
+    _, pending = call("RunSimulation", args)
+    assert one(pending, 1) == 10
+    run_id = one(pending, 15)
+    stale = number(2, run_id + 1)
+    call("RunSimulation", args, expect="AS_BUSY")
+    call("GetSimulationResult", stale, expect="AS_BAD_REQUEST")
+    assert not one(call("StopSimulation", stale)[1], 1, 0)
+    assert one(call("StopSimulation", number(2, run_id))[1], 1) == 1
+    assert one(call("GetSimulationResult", number(2, run_id) + number(3, 5000))[1], 1) == 8
+    print("Busy simulation, stale result and stop IDs, and cancellation passed")
+
+
+def assign_models(call, project):
+    """Exercise the live sheet only, comparing each write and subsequent read."""
+    source = Path(project) / "rectifier.kicad_sch"
+    before = source.read_bytes()
+    ref = ld(2, "R1")
+    builtin = ld(3, ld(1, "R") + ld(3, ld(1, "r") + ld(2, "2k")))
+    for invalid in (b"", ref, ref + number(6, 0)):
+        call("AssignSimulationModel", invalid, expect="AS_BAD_REQUEST")
+    answers = []
+    for args in (
+        ld(2, "absent") + number(8, 1),
+        ld(2, "absent") + number(8, 1) + number(9, 1),
+        number(8, 0),
+        builtin,
+        builtin,
+        builtin + ld(7, ld(1, "99") + ld(3, "1")),
+        ld(3, ld(1, "R") + ld(3, ld(1, "bogus"))),
+        ld(4, ld(1, "absent.lib") + ld(2, "missing")),
+        ld(5, ld(1, "R") + ld(2, "3k")),
+        number(6, 1),
+    ):
+        # Compare all symbols to catch collateral changes. KiCad 17.4's filter
+        # starts returning unrelated symbols once its wanted set becomes empty.
+        for op, payload in (("AssignSimulationModel", ref + args), ("GetSimulationModels", b"")):
+            ty, data = call(op, payload)
+            answers.append(decode(ty, data).replace(project, "PROJECT"))
+        assert source.read_bytes() == before
+    return answers
+
+
 def edit_workbook(call, project):
     # Work only on the session's disposable rectifier copy.
     for invalid in (b"", ld(2, "bad"), number(7, 1), ld(8, "bad"), ld(2, ".op") + number(6, 999)):
@@ -224,6 +269,8 @@ def compare(server, sheet, run_solver):
         expected = read(*oracle[:2])
         if sheet.name == "rectifier.kicad_sch":
             saved = edit_workbook(*oracle[:2])
+            assignments = assign_models(*oracle[:2])
+            lifecycle(oracle[0])
     with session([server], sheet) as blood:
         actual = read(*blood[:2])
         for i, (a, b) in enumerate(zip(expected, actual), 1):
@@ -239,6 +286,13 @@ def compare(server, sheet, run_solver):
             for a, b in zip(saved, got):
                 assert a == b, "\n".join(difflib.unified_diff(a.splitlines(), b.splitlines()))[:1000]
             print("Simulation setup validation, tab edits and readback match kicad-cli")
+            for i, (a, b) in enumerate(zip(assignments, assign_models(*fresh[:2]), strict=True)):
+                assert a == b, f"assignment {i // 2}, readback {i % 2}\n" + "\n".join(
+                    difflib.unified_diff(a.splitlines(), b.splitlines()))[:1000]
+            lifecycle(fresh[0])
+            _, filtered = fresh[0]("GetSimulationModels", ld(2, "R1"))
+            assert [one(v, 1) for n, _, v in fields(filtered) if n == 1] == [b"R1"]
+            print("Simulation assignments and unsaved readback match kicad-cli")
 
 
 if __name__ == "__main__":

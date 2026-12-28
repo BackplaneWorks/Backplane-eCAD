@@ -118,3 +118,157 @@ test "LTspice label orientation considers the rotated block pin as well as its w
         assert a[4].is("sheet") && a[4].pretty().contains("(at 104.14 74.93 90)")
     }
 }
+
+test "LTspice imports X/B/T/Value2 sim attrs, missing asy dummy symbol, and subfolder block" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/lt/lib/sym/sub")?
+        std.sys.Fs.make_dir_all("/lt/lib/sub/sub")?
+        let opamp = "Version 4\nSymbolType CELL\nRECTANGLE Normal -32 -32 32 32\nSYMATTR Prefix X\nSYMATTR ModelFile mylib.sub\nSYMATTR SpiceLine GAIN=10\nPIN -32 0 NONE 0\nPINATTR SpiceOrder 1\n"
+        let bv = "Version 4\nSymbolType CELL\nCIRCLE Normal -16 -16 16 16\nSYMATTR Prefix B\nPIN 0 -16 NONE 0\nPINATTR SpiceOrder 1\n"
+        let tl = "Version 4\nSymbolType CELL\nRECTANGLE Normal -32 -16 32 16\nSYMATTR Prefix T\nPIN -32 -16 NONE 0\nPINATTR SpiceOrder 1\n"
+        let vs = "Version 4\nSymbolType CELL\nCIRCLE Normal -16 -16 16 16\nSYMATTR Prefix V\nPIN 0 -16 NONE 0\nPINATTR SpiceOrder 1\n"
+        let blk_asy = "Version 4\nSymbolType BLOCK\nRECTANGLE Normal -32 -32 32 32\nPIN -32 0 LEFT 8\nPINATTR PinName A\n"
+        let blk_asc = "Version 4\nSHEET 1 880 680\nWIRE 0 0 64 0\nFLAG 0 0 A\nIOPIN 0 0 In\n"
+        std.sys.Fs.write("/lt/opamp.asy", std.bytes.of_str(opamp))?
+        std.sys.Fs.write("/lt/bv.asy", std.bytes.of_str(bv))?
+        std.sys.Fs.write("/lt/tline.asy", std.bytes.of_str(tl))?
+        std.sys.Fs.write("/lt/voltage.asy", std.bytes.of_str(vs))?
+        std.sys.Fs.write("/lt/lib/sym/sub/blk.asy", std.bytes.of_str(blk_asy))?
+        std.sys.Fs.write("/lt/lib/sub/sub/blk.asc", std.bytes.of_str(blk_asc))?
+        let top = "Version 4\nSHEET 1 880 680\nSYMBOL opamp 0 0 R0\nSYMATTR InstName U1\nSYMATTR Value OP1\nSYMBOL bv 128 0 R0\nSYMATTR InstName B1\nSYMATTR Value V=2*V(in)\nSYMBOL tline 256 0 R0\nSYMATTR InstName T1\nSYMATTR Value Td=50n\nSYMBOL voltage 384 0 R0\nSYMATTR InstName V1\nSYMATTR Value SINE(0 1 1k)\nSYMATTR Value2 AC 1\nSYMBOL ghost 512 0 R0\nSYMATTR InstName U9\nSYMBOL ghost 640 0 R0\nSYMATTR InstName U10\nSYMBOL sub\\blk 768 0 R0\nSYMATTR InstName X1\n"
+        let d = read_ltspice(std.bytes.of_str(top), "/lt", "top")?
+        assert d.sheets.len() == 2 && d.sheets[1].file == "blk.kicad_sch"
+        assert d.looks.contains("ltspice:")
+        let missing_warns: u64 = 0
+        for w in d.warnings { if w.starts_with("Missing symbol file 'ghost.asy'") { missing_warns += 1 } }
+        assert missing_warns == 1
+        let (has_subckt, has_bv, has_tline, has_val2) = (false, false, false, false)
+        for it in d.sheets[0].items {
+            if !it.is("symbol") { continue }
+            if lt_prop(it, "Sim.Device") == "SUBCKT" && lt_prop(it, "Sim.Library") == "mylib.sub" && lt_prop(it, "Sim.Name") == "OPAMP" && lt_prop(it, "Sim.Params") == "GAIN=10" { has_subckt = true }
+            if lt_prop(it, "Sim.Device") == "V" && lt_prop(it, "Sim.Type") == "=" && lt_prop(it, "Sim.Params") == "V=2*V(in)" { has_bv = true }
+            if lt_prop(it, "Sim.Device") == "TLINE" && lt_prop(it, "Sim.Params") == "Td=50n" { has_tline = true }
+            if lt_prop(it, "Value2") == "AC 1" && lt_prop(it, "Sim.Params").contains("$${VALUE} $${VALUE2}") { has_val2 = true }
+        }
+        assert has_subckt && has_bv && has_tline && has_val2
+    }
+}
+
+test "LTspice reserves root and flattened block names across repeated placements" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/lib/sym/sub")?
+        std.sys.Fs.make_dir_all("/lib/sub/sub")?
+        let block = "Version 4\nSymbolType BLOCK\nRECTANGLE Normal 64 64 0 0\n"
+        let child = "Version 4\nWIRE 0 0 64 0\n"
+        std.sys.Fs.write("/lib/sym/sub/blk.asy",std.bytes.of_str(block))?
+        std.sys.Fs.write("/lib/sub/sub/blk.asc",std.bytes.of_str(child))?
+        std.sys.Fs.write("/sub_blk.asy",std.bytes.of_str(block))?
+        std.sys.Fs.write("/sub_blk.asc",std.bytes.of_str(child))?
+        let root = "Version 4\nSYMBOL sub_blk 0 0 R0\nSYMATTR InstName X1\nSYMBOL sub\\blk 128 0 R0\nSYMATTR InstName X2\nSYMBOL sub\\blk 256 0 R0\nSYMATTR InstName X3\n"
+        let d = read_ltspice(std.bytes.of_str(root),"","root","BLK")?
+        assert d.sheets.len()==3
+        assert d.sheets[1].file=="sub_blk.kicad_sch"
+        assert d.sheets[2].file=="sub_blk_2.kicad_sch"
+        let used:u64=0
+        for t in d.sheets[0].items {
+            if t.is("sheet") && lt_prop(t,"Sheetfile")==d.sheets[2].file { used+=1 }
+        }
+        assert used==2
+    }
+}
+
+test "LTspice simulation windows retain hidden field formatting and instance overrides" {
+    provide { std.sys.MemFs() } {
+        let part = "Version 4\nSymbolType CELL\nRECTANGLE Normal 32 32 0 0\nWINDOW 38 16 16 Left 4\nWINDOW 39 0 0 Left 1\nSYMATTR Prefix X\nSYMATTR ModelFile amp.sub\nSYMATTR SpiceLine gain=2\n"
+        std.sys.Fs.write("/amp.asy",std.bytes.of_str(part))?
+        let root = "Version 4\nSYMBOL amp 0 0 R0\nWINDOW 39 16 16 VRight 5\nSYMATTR InstName X1\n"
+        let d=read_ltspice(std.bytes.of_str(root),"","root")?
+        let t=d.sheets[0].items[2]
+        let found:u64=0
+        for x in t.parts() {
+            if !x.is("property") { continue }
+            if x.arg(0)=="Sim.Name" || x.arg(0)=="Sim.Params" {
+                let a=x.find("at") ?? fail broken("")
+                let b=t.find("at") ?? fail broken("")
+                assert a.arg(0)!=b.arg(0) && a.arg(1)!=b.arg(1)
+                assert x.pretty().contains("(hide yes)")
+                if x.arg(0)=="Sim.Name" { assert x.pretty().contains("(size 1.524 1.524)") && x.pretty().contains("(justify left)") }
+                else { assert a.arg(2)=="90" && x.pretty().contains("(size 1.8288 1.8288)") && x.pretty().contains("(justify right)") }
+                found+=1
+            }
+        }
+        assert found==2
+    }
+}
+
+test "LTspice V PWL FILE= converts data file to ngspice and rewrites symbol fields" {
+    provide { std.sys.MemFs() } {
+        let vsym = "Version 4\nSymbolType CELL\nPIN 0 16 NONE 0\nPINATTR PinName +\nPINATTR SpiceOrder 1\nPIN 0 96 NONE 0\nPINATTR PinName -\nPINATTR SpiceOrder 2\nSYMATTR Prefix V\n"
+        std.sys.Fs.write("/voltage.asy", std.bytes.of_str(vsym))?
+        std.sys.Fs.write("/My Data.TXT", std.bytes.of_str("* comment\n0 0\n+100n 0\n300n 1\n1.5u 5\n"))?
+        let root = "Version 4\nSYMBOL voltage 0 0 R0\nSYMATTR InstName V1\nSYMATTR Value PWL FILE=\"/My Data.TXT\"\nSYMATTR Value2 extra\n"
+        let d = read_ltspice(std.bytes.of_str(root), "", "root")?
+        let t = d.sheets[0].items[2]
+        assert lt_prop(t, "Value") == "pwl_file file=\\\"/my_data_ngspice.txt\\\" timerelative=1"
+        assert lt_prop(t, "Sim.Device") == "SPICE"
+        assert lt_prop(t, "Sim.Params") == "type=\"X\" model=\"$${VALUE}\" "
+        assert lt_prop(t, "Value2").is_empty()
+        let conv = std.sys.Fs.read_text("/my_data_ngspice.txt")?
+        assert conv == "# comment\n0\t0\n100e-9\t0\n200e-9\t1\n1.2e-6\t5\n\n"
+    }
+}
+
+test "LTspice V PWL FILE= warns when converted sidecar cannot be written" {
+    provide { std.sys.MemFs() } {
+        let vsym = "Version 4\nSymbolType CELL\nPIN 0 16 NONE 0\nPINATTR PinName +\nPINATTR SpiceOrder 1\nPIN 0 96 NONE 0\nPINATTR PinName -\nPINATTR SpiceOrder 2\nSYMATTR Prefix V\n"
+        std.sys.Fs.write("/voltage.asy", std.bytes.of_str(vsym))?
+        std.sys.Fs.write("/bad.txt", std.bytes.of_str("0 0\n"))?
+        std.sys.Fs.make_dir_all("/bad_ngspice.txt")?
+        let root = "Version 4\nSYMBOL voltage 0 0 R0\nSYMATTR InstName V1\nSYMATTR Value PWL FILE=\"/bad.txt\"\n"
+        let d = read_ltspice(std.bytes.of_str(root), "", "root")?
+        assert d.warnings.any({ w => w == "Failed to convert PWL data file to ngspice format: /bad.txt" })
+    }
+}
+
+test "LTspice multiline text, invisible windows, dummy Sim.Name/background fill, and IO_ERROR recovery" {
+    provide { std.sys.MemFs() } {
+        let src = "Version 4\nSHEET 1 880 680\nTEXT 0 0 Left 2 ;two\\\\nlines\nSYMBOL ghost 0 0 R0\nWINDOW 0 10 10 Invisible 2\nSYMATTR InstName U1\nSYMATTR Prefix X\nSYMATTR ModelFile a.lib\n"
+        let d = read_ltspice(std.bytes.of_str(src), "/lt", "demo")?
+        assert d.errors.is_empty() && d.sheets.len() == 1
+        let (has_multi, has_hidden_ref, has_sim_name) = (false, false, false)
+        for it in d.sheets[0].items {
+            if it.is("text") && it.pretty().contains("\"two\\nlines\"") && it.pretty().contains("(justify left top)") { has_multi = true }
+            if it.is("symbol") {
+                for p in it.parts() {
+                    if p.is("property") && p.arg(0) == "Reference" && p.find("hide").is_some() { has_hidden_ref = true }
+                }
+                if lt_prop(it, "Sim.Name") == "GHOST" { has_sim_name = true }
+            }
+        }
+        assert has_multi
+        assert has_hidden_ref
+        assert has_sim_name
+        assert (d.looks.lookup("ltspice:") ?? kicad_sexpr.Tree.Atom("")).pretty().contains("(type background)")
+
+        let bad = "Version 4\nSHEET 1 1200\n"
+        let db = read_ltspice(std.bytes.of_str(bad), "/lt", "bad")?
+        assert db.errors == ["Expected data missing on line 2 in file /lt/bad.asc"]
+        assert db.sheets.len() == 1 && db.sheets[0].page.is_empty() && db.looks.is_empty()
+    }
+}
+
+test "LTspice two-pass wxSplit matches wxWidgets on 1..5 backslashes and escaped LF" {
+    let cases: [(str, str); 5] = [
+        ("A\\B", "A\\B"),
+        ("A\\\\B", "A\\B"),
+        ("A\\\\\\B", "A\\B"),
+        ("A\\\\\\\\B", "A\\B"),
+        ("A\\\\\\\\\\B", "A\\\\B"),
+    ]
+    for (inp, want) in cases {
+        let rows = lt_read(std.bytes.of_str("Version 4\nTEXT 0 0 Left 2 $inp\n"))?
+        assert rows[1].get(5) == want
+    }
+    let esc_lf = lt_read(std.bytes.of_str("Version 4\nTEXT 0 0 Left 2 first\\\nsecond\n"))?
+    assert esc_lf.len() == 2 && esc_lf[1].get(5) == "first\nsecond"
+}

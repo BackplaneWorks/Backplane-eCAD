@@ -2856,9 +2856,18 @@ priv fn missing_edge_position(b: pcbnew.board.Board) -> pcbnew.geom.P {
         let it = b.items[i]
         if it.kind == .Footprint {
             bb = pcbnew.geom.box_add(bb,it.at,250000)
+            // A part has an empty reference and value of 1.27 mm at its place where its file gives none.
+            for (name, layer) in [("Reference", pcbnew.board.F_SILK), ("Value", 35)] {
+                if b.fps[it.fp].fields.contains(name) || (b.enabled & pcbnew.board.bit(layer)) == 0 { continue }
+                for q in [pcbnew.geom.pt(-238125,-278606), pcbnew.geom.pt(238125,-278606), pcbnew.geom.pt(-238125,278607), pcbnew.geom.pt(238125,278607)] {
+                    bb = pcbnew.geom.box_add(bb,pcbnew.geom.add(it.at,pcbnew.geom.rotate(q,it.deg)),0)
+                }
+            }
             continue
         }
         if it.kind == .Field && !b.texts[it.sub].visible { continue }
+        // KiCad leaves out these two on a layer the board lacks, but no other texts.
+        if it.kind == .Field && (it.layers & b.enabled) == 0 && b.texts[it.sub].name is "Reference" | "Value" { continue }
         if it.kind == .Zone {
             // Stored fills can be stale or absent. Only the zone outline counts.
             bb = pcbnew.geom.box_union(bb,pcbnew.geom.span_box(b.geo,b.zones[it.sub].area))
@@ -2904,7 +2913,24 @@ priv fn missing_edge_position(b: pcbnew.board.Board) -> pcbnew.geom.P {
             }
             continue
         }
+        if it.kind == .Pad {
+            // The chords of an arc fall short of its outermost point, and KiCad adds a nanometre to its pen.
+            for own in it.shapes { for k in own.span.first..own.span.first + own.span.len {
+                let p = b.geo.prims[k]
+                if p.bow == NONE { continue }
+                let arc = b.geo.bows[p.bow]
+                if arc.mid is .Some(mid) { bb = pcbnew.geom.box_union(bb,pcbnew.geom.box_grow(pcbnew.geom.arc_box(arc.a,mid,arc.z),p.r+1)) }
+            } }
+        }
         bb = pcbnew.geom.box_union(bb,it.bb)
+    }
+    // A drill map takes the room of the marks at all holes and, as there is no outline to join, the origin.
+    let holes = pcbnew.geom.box_empty()
+    if !b.drill_maps.is_empty() { for it in b.items { if it.hr > 0 { holes = pcbnew.geom.box_add(holes,pcbnew.geom.mid(it.ha,it.hb),0) } } }
+    for (off,reach) in b.drill_maps {
+        let own = pcbnew.geom.box_empty()
+        if holes.x0 <= holes.x1 { own = pcbnew.geom.box_add(pcbnew.geom.box_grow(holes,reach),pcbnew.geom.pt(0,0),0) }
+        if own.x0 <= own.x1 { bb = pcbnew.geom.box_union(bb,pcbnew.geom.Box2 { x0: own.x0+off.x, y0: own.y0+off.y, x1: own.x1+off.x, y1: own.y1+off.y }) }
     }
     if bb.x1 < bb.x0 { return pcbnew.geom.pt(0,0) }
     pcbnew.geom.pt(bb.x0+(bb.x1-bb.x0)/2,bb.y0+(bb.y1-bb.y0)/2)

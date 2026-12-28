@@ -41,7 +41,7 @@ fn a_field_is_hidden_the_way_its_file_does_it() {
 #[test]
 fn only_a_sheet_is_tied_to_the_file_that_a_field_names() {
     let [sheet, symbol] = ["(sheet)", "(symbol)"].map(|n| parse(n).unwrap());
-    assert!(links(&sheet, "Sheetfile") && links(&sheet, "Sheet file") && !links(&sheet, "Sheetname"));
+    assert!(links(&sheet, "Sheetfile") && links(&sheet, "SheetFile") && links(&sheet, "Sheet file") && !links(&sheet, "Sheetname"));
     assert!(!links(&symbol, "Sheetfile") && !links(&symbol, "Sheet file"));
 }
 #[test]

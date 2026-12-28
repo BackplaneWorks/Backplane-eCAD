@@ -716,3 +716,24 @@ test "a via that touches only pours takes their net, before a check and before a
         assert via_nets(bare) == ["", "S", "S"]
     }
 }
+
+test "unconnected_items follow net declaration order even when items reference nets in reverse" {
+    provide { std.tasks.PoolTasks } {
+        let b = pcbnew.board.parse(r#"(kicad_pcb (version 20240706) (layers (0 F.Cu signal) (31 B.Cu signal))
+          (net 0 "") (net 1 "P3V3") (net 2 "GND") (net 72 "5VREG")
+          (segment (start 0 0) (end 1 0) (width 0.2) (layer F.Cu) (net 72) (uuid "a1"))
+          (segment (start 5 0) (end 6 0) (width 0.2) (layer F.Cu) (net 72) (uuid "a2"))
+          (segment (start 0 5) (end 1 5) (width 0.2) (layer F.Cu) (net 2) (uuid "g1"))
+          (segment (start 5 5) (end 6 5) (width 0.2) (layer F.Cu) (net 2) (uuid "g2"))
+          (segment (start 0 10) (end 1 10) (width 0.2) (layer F.Cu) (net 1) (uuid "p1"))
+          (segment (start 5 10) (end 6 10) (width 0.2) (layer F.Cu) (net 1) (uuid "p2")))"#)?
+        let s = prepare(mut b, "", "")
+        let found = check(s, b, .None).found
+        let nets: Vec<str> = []
+        for i in report_order(b, s, found) {
+            let v = found[i]
+            if v.kind == "unconnected_items" { nets.push(b.nets[b.items[v.items[0]].net].name.clone()) }
+        }
+        assert nets == ["P3V3", "GND", "5VREG"]
+    }
+}

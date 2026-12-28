@@ -28,13 +28,10 @@ fn Leg.part(mut g: Leg) fails { Broken } {
     while g.t.next()? {
         let second = g.t.line[1]
         if small(g.t.line[0]) == 'd' && (second == 'S' || second == 'C' || second == 'A' || second == 'P' || second == 0) {
-            if !placed { fail broken("") }
             g.part_shape(mut f, second)?
         } else if g.t.is("$$PAD") {
-            if !placed { fail broken("") }
             g.part_pad(mut f)?
         } else if small(g.t.line[0]) == 't' {
-            if !placed { fail broken("") }
             let (kind, _) = g.t.int(1)?
             let w = g.part_text(f)?
             if kind == 0 { f.reference = w; named = true } else if kind == 1 { f.value = w; valued = true }
@@ -59,8 +56,8 @@ fn Leg.part(mut g: Leg) fails { Broken } {
                 f.placed = g.t.byte(k)? != 0 && g.t.byte(k + 1)? == 'P'
             }
             let layer = g.layer(n)
-            if layer != F_CU && layer != B_CU { fail broken("") }
             f.back = layer == B_CU
+            f.layer = if layer != F_CU && layer != B_CU { .Some(layer) } else { .None }
             if turn > 1000000 || turn < -1000000 { fail broken("") }
             f.at = at
             f.angle = leg_turn(turn.to_f64() / 10.0)
@@ -155,7 +152,8 @@ fn Leg.part_shape(mut g: Leg, mut f: Foot, kind: u8) fails { Broken } {
 
 fn Leg.part_text(mut g: Leg, f: Foot) -> Words fails { Broken } {
     let (_, a) = g.t.int(1)?
-    let (v, b) = g.t.sizes(a, 4)?
+    let (pos, a1) = g.t.sizes(a, 2)?
+    let (raw_sz, b) = g.t.reals(a1, 2)?
     let (angle, c) = g.t.angle(b)?
     let (pen, data) = g.t.size(c)?
     let (said, after) = g.t.quoted(data, 0)?
@@ -167,8 +165,9 @@ fn Leg.part_text(mut g: Leg, f: Foot) -> Words fails { Broken } {
     let slant = g.t.token(save, mut save)?
     let across = g.t.token(after, mut save)?
     let down = g.t.token(save, mut save)?
-    let w = plain_words(new_bars(leg_text(said).replace("%V", "$${VALUE}").replace("%R", "$${REFERENCE}")), F_SILK, f.outside(pt(v[0], v[1])), FIELD_SIZE, 0)
-    w.high = text_size(v[2]); w.wide = text_size(v[3])
+    let w = plain_words(new_bars(leg_text(said).replace("%V", "$${VALUE}").replace("%R", "$${REFERENCE}")), F_SILK, f.outside(pt(pos[0], pos[1])), FIELD_SIZE, 0)
+    w.high = nearest(std.f64.min(250000000.0, std.f64.max(1000.0, raw_sz[0] * g.t.unit)))
+    w.wide = nearest(std.f64.min(250000000.0, std.f64.max(1000.0, raw_sz[1] * g.t.unit)))
     w.angle = angle
     w.pen = std.num.max(0, pen)
     if mirror is .Some(at) { w.mirror = g.t.byte(at)? == 'M' }
@@ -219,11 +218,17 @@ fn Leg.part_pad(mut g: Leg, mut f: Foot) fails { Broken } {
         if g.t.is("Sh") {
             let (name, end) = g.t.quoted(3, 50)?
             let i = end + 1
-            // An end of a line counts for a space here, and what was behind it is read.
-            while leg_gap(g.t.byte(i)?) || g.t.byte(i)? == 0 { i += 1 }
+            // Match KiCad's `while( isSpace( *data ) ) ++data;`: NUL is not a space.
+            while leg_gap(g.t.byte(i)?) { i += 1 }
             let shape = g.t.byte(i)?
-            let (v, on) = g.t.sizes(i + 1, 4)?
+            let (raw_v, on) = g.t.reals(i + 1, 4)?
             let (angle, _) = g.t.angle(on)?
+            let v: Vec<i64> = []
+            for rv in raw_v {
+                let scaled = rv * g.t.unit
+                if std.f64.abs(scaled) > LEG_MOST { fail broken("") }
+                v.push(nearest(scaled))
+            }
             l.look = match shape { 'C' => Look.Circle, 'O' => Look.Oval, 'R' | 'T' => Look.Box, _ => {
                 if shape < 32 || shape > 126 { fail broken("") }
                 let low = "0123456789abcdef"

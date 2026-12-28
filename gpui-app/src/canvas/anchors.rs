@@ -40,9 +40,16 @@ fn points(item: &Item, class: u16) -> Vec<XY> {
 impl Scene {
     /// The nearest such point within `reach` of `at`, of what is shown.
     pub fn anchor(&self, at: XY, reach: f64) -> Option<XY> {
+        self.anchor_on(at, reach, None)
+    }
+    /// The nearest such point within `reach` of `at`, optionally restricted to `only_layer`.
+    pub fn anchor_on(&self, at: XY, reach: f64, only_layer: Option<i32>) -> Option<XY> {
         let mut best = (reach, None);
         for (i, (item, [x, y, r, b])) in self.items.iter().zip(self.boxes.iter()).enumerate() {
             if at[0] < x - reach || at[0] > r + reach || at[1] < y - reach || at[1] > b + reach {
+                continue;
+            }
+            if only_layer.is_some_and(|active| item.layer >= 0 && item.layer != active) {
                 continue;
             }
             let class = self.classes.get(i).copied().unwrap_or(0);
@@ -85,5 +92,11 @@ mod tests {
         assert_eq!([126.999999, 68.99, 1.23456].map(super::tidy), [127., 68.99, 1.23456]);
         scene.hidden.insert(0);
         assert_eq!(near(&scene, [9.8, 0.1]), None);
+        // Active-layer-only magnetic snap ignores anchors on other layers.
+        scene.hidden.clear();
+        assert_eq!(scene.anchor_on([9.8, 0.1], 0.5, Some(0)), Some([10., 0.]));
+        assert_eq!(scene.anchor_on([9.8, 0.1], 0.5, Some(1)), None);
+        assert_eq!(scene.anchor_on([20.1, -5.1], 0.5, Some(1)), Some([20., -5.]));
+        assert_eq!(scene.anchor_on([20.1, -5.1], 0.5, Some(0)), None);
     }
 }

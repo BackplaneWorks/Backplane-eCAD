@@ -52,6 +52,7 @@ impl Review {
     pub(super) fn visible(&self, scene: &Scene) -> Scene {
         let mut shown = self.scene.clone();
         shown.hidden = scene.hidden.clone();
+        shown.keep_fills = scene.keep_fills;
         shown
     }
 }

@@ -73,19 +73,19 @@ priv fn boxed_at(mut b: B, j: u64, f: Frame) -> Option<Boxed> {
     let angle = full(own + frame_angle(f))
     let tall: i64 = 1_270_000
     let wide: i64 = 1_270_000
-    let pen: i64 = 0
+    let written: Option<u64> = .None
     let bold = false
     let left = false
     let right = false
     let top = false
     let low = false
     if find(b, j, "effects") is .Some(e) {
-        if find(b, e, "font") is .Some(o) {
+        written = find(b, e, "font")
+        if written is .Some(o) {
             if find(b, o, "size") is .Some(_) {
                 tall = child_num(b, o, "size", 1)
                 wide = child_num(b, o, "size", 2)
             }
-            pen = child_num(b, o, "thickness", 1)
             bold = flag(b, o, "bold")
         }
         if find(b, e, "justify") is .Some(k) {
@@ -100,7 +100,7 @@ priv fn boxed_at(mut b: B, j: u64, f: Frame) -> Option<Boxed> {
             }
         }
     }
-    if pen == 0 { pen = if bold { wide / 5 } else { wide / 8 } }
+    let pen = pen_of(b, written, bold, wide, tall)
     let one = round(stroke(b, j).to_f64() / 2.0) + round(tall.to_f64() * 0.75)
     let edge: [i64; 4] = [one, one, one, one]
     if find(b, j, "margins") is .Some(_) { for k in 0..4 { edge[k] = child_num(b, j, "margins", k + 1) } }

@@ -269,6 +269,7 @@ pub struct GerbLayer {
     pub path: PathBuf,
     pub name: String,
     pub function: String,
+    pub is_drill: bool,
     pub color_rgb: u32,
     pub visible: bool,
     pub primitives: Vec<GerbPrimitive>,
@@ -953,6 +954,19 @@ fn flush_step_repeat(
     }
 }
 
+/// A name in an attribute, where letters with a meaning of their own and those outside ASCII are written `\u002C`.
+fn attribute_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(at) = rest.find("\\u") {
+        out.push_str(&rest[..at]);
+        let letter = rest.get(at + 2..at + 6).and_then(|h| u32::from_str_radix(h, 16).ok()).and_then(char::from_u32);
+        out.extend(letter.or(Some('\\')));
+        rest = &rest[at + if letter.is_some() { 6 } else { 1 }..];
+    }
+    out + rest
+}
+
 /// Parses an RS-274X / Gerber X2 document into a [`GerbLayer`].
 pub fn parse_gerber(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
     let mut int_digits = 4u32;
@@ -977,6 +991,7 @@ pub fn parse_gerber(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
     let mut step_repeat: Option<StepRepeat> = None;
     let mut prims: Vec<GerbPrimitive> = Vec::new();
     let mut metas: Vec<GerbMeta> = Vec::new();
+    let mut saw_gerber_cmd = false;
 
     // Split into extended commands (%...%) and normal commands (...*).
     let bytes = text.as_bytes();
@@ -995,11 +1010,15 @@ pub fn parse_gerber(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
                 i += 1;
             }
             let block = &text[start..i];
-            if i < bytes.len() {
+            let closed_pct = i < bytes.len();
+            if closed_pct {
                 i += 1;
             }
             let trimmed_block = block.trim();
             if let Some(rest) = trimmed_block.strip_prefix("AM") {
+                if closed_pct {
+                    saw_gerber_cmd = true;
+                }
                 let mut parts = rest.split('*');
                 if let Some(name) = parts.next().map(str::trim).filter(|n| !n.is_empty()) {
                     let body: Vec<String> = parts
@@ -1014,6 +1033,17 @@ pub fn parse_gerber(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
                 let cmd = raw.trim();
                 if cmd.is_empty() {
                     continue;
+                }
+                if closed_pct
+                    && matches!(
+                        cmd.get(..2),
+                        Some(
+                            "FS" | "MO" | "AD" | "LP" | "LM" | "LR" | "LS" | "SR" | "TF" | "TA"
+                                | "TD" | "AB" | "IN" | "LN" | "OF" | "SF" | "MI" | "AS" | "IP"
+                        )
+                    )
+                {
+                    saw_gerber_cmd = true;
                 }
                 if let Some(rest) = cmd.strip_prefix("FS") {
                     trailing_zeros = rest.starts_with('T');
@@ -1112,16 +1142,16 @@ pub fn parse_gerber(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
                 } else if let Some(rest) = cmd.strip_prefix("TF.FileFunction,") {
                     function = rest.trim().to_owned();
                 } else if let Some(rest) = cmd.strip_prefix("TO.N,") {
-                    let net = rest.trim();
-                    cur_net = (!net.is_empty()).then(|| net.to_owned());
+                    let net = attribute_text(rest.trim());
+                    cur_net = (!net.is_empty()).then_some(net);
                 } else if let Some(rest) = cmd.strip_prefix("TO.C,") {
-                    let comp = rest.trim();
-                    cur_comp = (!comp.is_empty()).then(|| comp.to_owned());
+                    let comp = attribute_text(rest.trim());
+                    cur_comp = (!comp.is_empty()).then_some(comp);
                 } else if let Some(rest) = cmd.strip_prefix("TO.P,") {
                     if let Some((comp, _pin)) = rest.split_once(',') {
-                        let comp = comp.trim();
+                        let comp = attribute_text(comp.trim());
                         if !comp.is_empty() {
-                            cur_comp = Some(comp.to_owned());
+                            cur_comp = Some(comp);
                         }
                     }
                 } else if let Some(rest) = cmd.strip_prefix("TD") {
@@ -1197,11 +1227,15 @@ pub fn parse_gerber(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
                 i += 1;
             }
             let cmd = text[start..i].trim();
-            if i < bytes.len() && bytes[i] == b'*' {
+            let has_star = i < bytes.len() && bytes[i] == b'*';
+            if has_star {
                 i += 1;
             }
             if cmd.is_empty() || cmd.starts_with("G04") || cmd == "M02" || cmd == "M00" {
                 if cmd == "M02" || cmd == "M00" {
+                    if has_star {
+                        saw_gerber_cmd = true;
+                    }
                     flush_step_repeat(&mut step_repeat, &mut prims, &mut metas);
                 }
                 continue;
@@ -1221,14 +1255,16 @@ pub fn parse_gerber(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
                 let gcode: u32 = after_g[..dlen].parse().unwrap_or(999);
                 rest = &after_g[dlen..];
                 match gcode {
-                    1 => interp = Interp::Linear,
-                    2 => interp = Interp::Cw,
-                    3 => interp = Interp::Ccw,
+                    1 => { if has_star { saw_gerber_cmd = true; } interp = Interp::Linear; }
+                    2 => { if has_star { saw_gerber_cmd = true; } interp = Interp::Cw; }
+                    3 => { if has_star { saw_gerber_cmd = true; } interp = Interp::Ccw; }
                     36 => {
+                        if has_star { saw_gerber_cmd = true; }
                         in_region = true;
                         region_pts.clear();
                     }
                     37 => {
+                        if has_star { saw_gerber_cmd = true; }
                         if region_pts.len() >= 3 {
                             let pts = region_pts.iter().map(|p| [p[0], -p[1]]).collect();
                             prims.push(GerbPrimitive::Polygon { pts, clear });
@@ -1237,10 +1273,11 @@ pub fn parse_gerber(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
                         region_pts.clear();
                         in_region = false;
                     }
-                    70 => unit_scale = 25.4,
-                    71 => unit_scale = 1.0,
-                    74 => multi_quad = false,
-                    75 => multi_quad = true,
+                    54 | 55 => if has_star { saw_gerber_cmd = true; },
+                    70 => { if has_star { saw_gerber_cmd = true; } unit_scale = 25.4; }
+                    71 => { if has_star { saw_gerber_cmd = true; } unit_scale = 1.0; }
+                    74 => { if has_star { saw_gerber_cmd = true; } multi_quad = false; }
+                    75 => { if has_star { saw_gerber_cmd = true; } multi_quad = true; }
                     _ => {}
                 }
             }
@@ -1367,6 +1404,9 @@ pub fn parse_gerber(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
         }
     }
     flush_step_repeat(&mut step_repeat, &mut prims, &mut metas);
+    if !saw_gerber_cmd && prims.is_empty() {
+        return Err("not a recognized Gerber file".into());
+    }
 
     let name = path
         .file_name()
@@ -1382,6 +1422,7 @@ pub fn parse_gerber(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
         path,
         name,
         function,
+        is_drill: false,
         color_rgb,
         visible: true,
         primitives: prims,
@@ -1609,16 +1650,22 @@ pub fn parse_excellon(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
     let mut tools: BTreeMap<u32, f64> = BTreeMap::new();
     let mut cur_tool: Option<u32> = None;
     let mut cur = [0.0f64, 0.0f64];
+    let mut routing = false;
+    let mut route_down = false;
     let mut prims: Vec<GerbPrimitive> = Vec::new();
     let mut metas: Vec<GerbMeta> = Vec::new();
+    let mut saw_m48 = false;
+    let mut saw_tool = false;
+    let mut saw_pct = false;
+    let mut saw_m30_after_pct = false;
 
     for raw_line in text.lines() {
         let line = raw_line.trim();
-        if line.is_empty() || line == "%" || line == "M48" || line == "M30" {
+        if line.is_empty() {
             continue;
         }
-        let upper = line.to_ascii_uppercase();
-        if let Some(rest) = upper.strip_prefix(";FILE_FORMAT=") {
+        let upper_full = line.to_ascii_uppercase();
+        if let Some(rest) = upper_full.strip_prefix(";FILE_FORMAT=") {
             if let Some((a, b)) = rest.split_once(':') {
                 if let (Ok(id), Ok(dd)) = (a.trim().parse::<u32>(), b.trim().parse::<u32>()) {
                     int_digits = id;
@@ -1628,7 +1675,39 @@ pub fn parse_excellon(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
             }
             continue;
         }
-        if upper.starts_with(';') {
+        let code = upper_full.split(';').next().unwrap_or("").trim();
+        if code.is_empty() {
+            continue;
+        }
+        let upper = code;
+        if upper == "%" {
+            saw_pct = true;
+            continue;
+        }
+        if upper == "M48" {
+            saw_m48 = true;
+            continue;
+        }
+        if upper == "M30" {
+            if saw_pct {
+                saw_m30_after_pct = true;
+            }
+            continue;
+        }
+        if upper.starts_with("M47") || upper.starts_with("M45") {
+            continue;
+        }
+        if upper == "M15" {
+            route_down = true;
+            continue;
+        }
+        if upper == "M16" {
+            route_down = false;
+            continue;
+        }
+        if upper == "G05" {
+            routing = false;
+            route_down = false;
             continue;
         }
         if upper.starts_with("METRIC") {
@@ -1659,6 +1738,7 @@ pub fn parse_excellon(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
         if let Some(after_t) = upper.strip_prefix('T') {
             let dlen = after_t.bytes().take_while(|b| b.is_ascii_digit()).count();
             if let Ok(tnum) = after_t[..dlen].parse::<u32>() {
+                saw_tool = true;
                 if let Some(cpos) = after_t.find('C') {
                     let dia_str = &after_t[cpos + 1..];
                     let dia_end = dia_str
@@ -1673,6 +1753,14 @@ pub fn parse_excellon(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
                 }
                 continue;
             }
+        }
+        let is_g00 = upper.starts_with("G00");
+        let is_g01 = upper.starts_with("G01");
+        if is_g00 {
+            routing = true;
+            route_down = false;
+        } else if is_g01 {
+            routing = true;
         }
         if upper.contains('X') || upper.contains('Y') {
             let tcode = cur_tool.unwrap_or(0);
@@ -1707,23 +1795,48 @@ pub fn parse_excellon(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
                 metas.push(meta);
                 cur = [x2, y2];
             } else {
-                let x = take_axis(&upper, 'X')
+                let x_parsed = take_axis(&upper, 'X')
                     .and_then(|s| parse_coord(&s, int_digits, dec_digits, trailing_zeros))
-                    .map(|v| v * unit_scale)
-                    .unwrap_or(cur[0]);
-                let y = take_axis(&upper, 'Y')
+                    .map(|v| v * unit_scale);
+                let y_parsed = take_axis(&upper, 'Y')
                     .and_then(|s| parse_coord(&s, int_digits, dec_digits, trailing_zeros))
-                    .map(|v| v * unit_scale)
-                    .unwrap_or(cur[1]);
-                prims.push(GerbPrimitive::Circle {
-                    center: [x, -y],
-                    radius: dia * 0.5,
-                    clear: false,
-                });
-                metas.push(meta);
-                cur = [x, y];
+                    .map(|v| v * unit_scale);
+                if x_parsed.is_none() && y_parsed.is_none() {
+                    continue;
+                }
+                let x = x_parsed.unwrap_or(cur[0]);
+                let y = y_parsed.unwrap_or(cur[1]);
+                if is_g00 {
+                    cur = [x, y];
+                } else if routing && (is_g01 || route_down) {
+                    prims.push(GerbPrimitive::Stroke {
+                        a: [cur[0], -cur[1]],
+                        b: [x, -y],
+                        width: dia,
+                        clear: false,
+                    });
+                    metas.push(meta);
+                    cur = [x, y];
+                } else if !routing {
+                    prims.push(GerbPrimitive::Circle {
+                        center: [x, -y],
+                        radius: dia * 0.5,
+                        clear: false,
+                    });
+                    metas.push(meta);
+                    cur = [x, y];
+                } else {
+                    cur = [x, y];
+                }
             }
         }
+    }
+
+    let framed = saw_m48 || (saw_pct && saw_m30_after_pct);
+    let recognized = (framed && saw_tool && !prims.is_empty())
+        || (saw_m48 && saw_pct && saw_tool && saw_m30_after_pct);
+    if !recognized {
+        return Err("not a recognized Excellon drill file".into());
     }
 
     let name = path
@@ -1735,6 +1848,7 @@ pub fn parse_excellon(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
         path,
         name,
         function: "Drill".into(),
+        is_drill: true,
         color_rgb: 0xf2f4f8,
         visible: true,
         primitives: prims,
@@ -1745,7 +1859,287 @@ pub fn parse_excellon(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
     })
 }
 
-/// Loads one Gerber, Excellon drill, or `.gbrjob` multi-layer job file from disk.
+fn looks_like_excellon(text: &str) -> bool {
+    let mut saw_m48 = false;
+    let mut saw_pct = false;
+    let mut saw_tool = false;
+    let mut saw_unit = false;
+    let mut saw_coord_after_tool = false;
+    let mut saw_m30_after_pct = false;
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with(';') {
+            continue;
+        }
+        let code = trimmed.split(';').next().unwrap_or("").trim();
+        if code.is_empty() {
+            continue;
+        }
+        let upper = code.to_ascii_uppercase();
+        if upper.starts_with("M47") || upper.starts_with("M45") {
+            continue;
+        }
+        if code.contains("%FS")
+            || code.contains("%AD")
+            || code.contains("D01*")
+            || code.contains("D02*")
+            || code.contains("D03*")
+        {
+            return false;
+        }
+        if upper == "%" {
+            saw_pct = true;
+        } else if upper == "M48" || upper.starts_with("FMAT") {
+            saw_m48 = true;
+        } else if upper == "M30" {
+            if saw_pct {
+                saw_m30_after_pct = true;
+            }
+        } else if upper.starts_with("METRIC") || upper.starts_with("INCH") {
+            saw_unit = true;
+        } else if let Some(after_t) = upper.strip_prefix('T') {
+            let dlen = after_t.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if dlen > 0 && !upper.ends_with('*') {
+                saw_tool = true;
+            }
+        } else if saw_tool && !upper.ends_with('*') && (upper.contains('X') || upper.contains('Y')) {
+            saw_coord_after_tool = true;
+        }
+    }
+    let framed = saw_m48 || (saw_pct && saw_m30_after_pct);
+    (framed && saw_tool && saw_coord_after_tool)
+        || (saw_m48 && saw_pct && saw_tool && saw_m30_after_pct)
+        || (saw_m48 && saw_tool && saw_unit)
+}
+
+fn parse_gerber_or_excellon(path: &Path, text: &str) -> Result<GerbLayer, String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if looks_like_excellon(text) {
+        match parse_excellon(path.to_path_buf(), text) {
+            Ok(layer) => Ok(layer),
+            Err(ex_err) => parse_gerber(path.to_path_buf(), text).map_err(|_| ex_err),
+        }
+    } else {
+        match parse_gerber(path.to_path_buf(), text) {
+            Ok(layer) => Ok(layer),
+            Err(gb_err) => {
+                if ext == "drl" || ext == "xln" {
+                    parse_excellon(path.to_path_buf(), text)
+                } else {
+                    Err(gb_err)
+                }
+            }
+        }
+    }
+}
+
+/// Maximum uncompressed size of a single `.zip` archive member (64 MiB).
+const MAX_ZIP_ENTRY_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum total uncompressed bytes read from one `.zip` archive (256 MiB).
+const MAX_ZIP_TOTAL_BYTES: usize = 256 * 1024 * 1024;
+
+fn read_u16_le(bytes: &[u8], off: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(bytes.get(off..off + 2)?.try_into().ok()?))
+}
+
+fn read_u32_le(bytes: &[u8], off: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(bytes.get(off..off + 4)?.try_into().ok()?))
+}
+
+/// Reads stored (method 0) and deflate-compressed (method 8) regular file members from a ZIP
+/// archive in central-directory order, verifying CRC32 and enforcing per-entry and total size caps.
+fn read_zip_entries(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
+    use std::io::Read as _;
+    if bytes.len() < 22 {
+        return Err("not a valid ZIP archive (file too small)".into());
+    }
+    let min_eocd = bytes.len().saturating_sub(22 + 65535);
+    let eocd_pos = (min_eocd..=bytes.len() - 22)
+        .rev()
+        .find(|&pos| {
+            read_u32_le(bytes, pos) == Some(0x0605_4b50)
+                && read_u16_le(bytes, pos + 20)
+                    .is_some_and(|clen| pos + 22 + clen as usize == bytes.len())
+        })
+        .ok_or_else(|| "not a valid ZIP archive (missing end of central directory)".to_string())?;
+
+    let disk_no = read_u16_le(bytes, eocd_pos + 4).unwrap_or(0);
+    let cd_disk = read_u16_le(bytes, eocd_pos + 6).unwrap_or(0);
+    if disk_no != 0 || cd_disk != 0 {
+        return Err("multi-disk ZIP archives are not supported".into());
+    }
+    let cd_entries = read_u16_le(bytes, eocd_pos + 10).unwrap_or(0);
+    let cd_size = read_u32_le(bytes, eocd_pos + 12).unwrap_or(0);
+    let cd_offset = read_u32_le(bytes, eocd_pos + 16).unwrap_or(0);
+    if cd_entries == u16::MAX || cd_size == u32::MAX || cd_offset == u32::MAX {
+        return Err("ZIP64 archives are not supported".into());
+    }
+    let cd_start = cd_offset as usize;
+    let cd_end = cd_start
+        .checked_add(cd_size as usize)
+        .ok_or_else(|| "corrupt ZIP central directory offset".to_string())?;
+    if cd_end > eocd_pos {
+        return Err("corrupt ZIP central directory bounds".into());
+    }
+
+    let mut pos = cd_start;
+    let mut total_uncomp: usize = 0;
+    let mut entries = Vec::new();
+    for _ in 0..cd_entries {
+        if pos + 46 > cd_end || read_u32_le(bytes, pos) != Some(0x0201_4b50) {
+            return Err("corrupt ZIP central directory entry".into());
+        }
+        let flags = read_u16_le(bytes, pos + 8).unwrap_or(0);
+        let method = read_u16_le(bytes, pos + 10).unwrap_or(0);
+        let expected_crc = read_u32_le(bytes, pos + 16).unwrap_or(0);
+        let comp_size = read_u32_le(bytes, pos + 20).unwrap_or(0) as usize;
+        let uncomp_size = read_u32_le(bytes, pos + 24).unwrap_or(0) as usize;
+        let name_len = read_u16_le(bytes, pos + 28).unwrap_or(0) as usize;
+        let extra_len = read_u16_le(bytes, pos + 30).unwrap_or(0) as usize;
+        let comment_len = read_u16_le(bytes, pos + 32).unwrap_or(0) as usize;
+        let local_offset = read_u32_le(bytes, pos + 42).unwrap_or(0) as usize;
+
+        let name_start = pos + 46;
+        let name_end = name_start
+            .checked_add(name_len)
+            .ok_or_else(|| "corrupt ZIP entry name length".to_string())?;
+        let next_pos = name_end
+            .checked_add(extra_len)
+            .and_then(|v| v.checked_add(comment_len))
+            .ok_or_else(|| "corrupt ZIP entry header length".to_string())?;
+        if next_pos > cd_end {
+            return Err("truncated ZIP central directory entry".into());
+        }
+        let name = String::from_utf8_lossy(&bytes[name_start..name_end]).into_owned();
+        pos = next_pos;
+
+        // Skip directory entries and macOS Finder metadata forks.
+        let normalized = name.replace('\\', "/");
+        let base = normalized.rsplit('/').next().unwrap_or("");
+        if normalized.ends_with('/')
+            || normalized.starts_with("__MACOSX/")
+            || base.is_empty()
+            || base.starts_with("._")
+        {
+            continue;
+        }
+        if flags & 1 != 0 {
+            return Err(format!("encrypted ZIP entry '{name}' is not supported"));
+        }
+        if uncomp_size > MAX_ZIP_ENTRY_BYTES {
+            return Err(format!("ZIP entry '{name}' exceeds size limit"));
+        }
+        total_uncomp = total_uncomp
+            .checked_add(uncomp_size)
+            .filter(|&t| t <= MAX_ZIP_TOTAL_BYTES)
+            .ok_or_else(|| "ZIP archive exceeds total uncompressed size limit".to_string())?;
+
+        if local_offset.checked_add(30).is_none_or(|e| e > cd_start)
+            || read_u32_le(bytes, local_offset) != Some(0x0403_4b50)
+        {
+            return Err(format!("corrupt ZIP local header for '{name}'"));
+        }
+        let local_name_len = read_u16_le(bytes, local_offset + 26).unwrap_or(0) as usize;
+        let local_extra_len = read_u16_le(bytes, local_offset + 28).unwrap_or(0) as usize;
+        let data_start = local_offset
+            .checked_add(30)
+            .and_then(|v| v.checked_add(local_name_len))
+            .and_then(|v| v.checked_add(local_extra_len))
+            .ok_or_else(|| format!("corrupt ZIP data offset for '{name}'"))?;
+        let data_end = data_start
+            .checked_add(comp_size)
+            .ok_or_else(|| format!("corrupt ZIP compressed size for '{name}'"))?;
+        if data_end > cd_start {
+            return Err(format!("truncated ZIP entry data for '{name}'"));
+        }
+        let raw = &bytes[data_start..data_end];
+        let out = match method {
+            0 => {
+                if comp_size != uncomp_size {
+                    return Err(format!("corrupt stored ZIP entry '{name}'"));
+                }
+                raw.to_vec()
+            }
+            8 => {
+                let mut decoder = flate2::read::DeflateDecoder::new(raw)
+                    .take((MAX_ZIP_ENTRY_BYTES as u64) + 1);
+                let mut buf = Vec::with_capacity(uncomp_size.min(1024 * 1024));
+                decoder
+                    .read_to_end(&mut buf)
+                    .map_err(|e| format!("failed to deflate ZIP entry '{name}': {e}"))?;
+                if buf.len() > MAX_ZIP_ENTRY_BYTES || buf.len() != uncomp_size {
+                    return Err(format!("corrupt deflate ZIP entry '{name}' (size mismatch)"));
+                }
+                buf
+            }
+            _ => {
+                return Err(format!(
+                    "unsupported ZIP compression method {method} for '{name}'"
+                ));
+            }
+        };
+        let mut crc = flate2::Crc::new();
+        crc.update(&out);
+        if crc.sum() != expected_crc {
+            return Err(format!("CRC32 mismatch for ZIP entry '{name}'"));
+        }
+        entries.push((normalized, out));
+    }
+    Ok(entries)
+}
+
+/// Loads Gerber and Excellon plot members from a `.zip` archive up to `max_layers`,
+/// skipping non-plot files (READMEs, manifests, nested archives, binary attachments) as
+/// KiCad `GERBVIEW_FRAME::unarchiveFiles` (`gerbview/files.cpp:635`) does.
+/// Returns `Ok((layers, truncated_error))` when at least one plot layer loaded, or `Err`
+/// when the archive is unreadable, corrupt, or contains no recognized plot layers.
+fn load_gerber_zip_partial(
+    path: &Path,
+    max_layers: usize,
+) -> Result<(Vec<GerbLayer>, Option<String>), String> {
+    let bytes = std::fs::read(path)
+        .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+    let entries = read_zip_entries(&bytes)?;
+    let mut layers = Vec::new();
+    let mut truncated = None;
+    for (member_name, data) in entries {
+        let member_path = Path::new(&member_name);
+        let member_ext = member_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if matches!(member_ext.as_str(), "gbrjob" | "zip") {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(&data) else {
+            continue;
+        };
+        let Ok(mut layer) = parse_gerber_or_excellon(member_path, text) else {
+            continue;
+        };
+        if layers.len() >= max_layers {
+            truncated = Some(format!("layer limit ({MAX_GERBER_LAYERS}) reached"));
+            break;
+        }
+        layer.path = path.to_path_buf();
+        layers.push(layer);
+    }
+    if layers.is_empty() {
+        return Err(
+            truncated.unwrap_or_else(|| {
+                format!("No recognized Gerber or Excellon layers in {}", path.display())
+            }),
+        );
+    }
+    Ok((layers, truncated))
+}
+
+/// Loads one Gerber, Excellon drill, `.gbrjob`, or `.zip` archive file from disk.
 /// Returns an error if any file referenced by a `.gbrjob` is missing or unreadable.
 pub fn load_gerber_path(path: &Path) -> Result<Vec<GerbLayer>, String> {
     let ext = path
@@ -1753,6 +2147,13 @@ pub fn load_gerber_path(path: &Path) -> Result<Vec<GerbLayer>, String> {
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
+    if ext == "zip" {
+        let (layers, truncated) = load_gerber_zip_partial(path, MAX_GERBER_LAYERS)?;
+        if let Some(err) = truncated {
+            return Err(err);
+        }
+        return Ok(layers);
+    }
     if ext == "gbrjob" {
         let raw = std::fs::read_to_string(path)
             .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
@@ -1783,6 +2184,23 @@ pub fn load_gerber_path(path: &Path) -> Result<Vec<GerbLayer>, String> {
                 missing.push(rel.to_owned());
                 continue;
             }
+            if child
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("gbrjob"))
+            {
+                return Err(format!("{rel}: nested .gbrjob is not a valid plot file"));
+            }
+            if child
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+            {
+                return Err(format!("{rel}: nested .zip is not a valid plot file"));
+            }
+            if layers.len() >= MAX_GERBER_LAYERS {
+                return Err(format!("layer limit ({MAX_GERBER_LAYERS}) reached"));
+            }
             let mut loaded = load_gerber_path(&child)?;
             if let Some(func) = entry.get("FileFunction").and_then(|v| v.as_str()) {
                 for l in &mut loaded {
@@ -1793,6 +2211,9 @@ pub fn load_gerber_path(path: &Path) -> Result<Vec<GerbLayer>, String> {
                 }
             }
             layers.extend(loaded);
+            if layers.len() > MAX_GERBER_LAYERS {
+                return Err(format!("layer limit ({MAX_GERBER_LAYERS}) reached"));
+            }
         }
         if !missing.is_empty() {
             return Err(format!(
@@ -1804,11 +2225,7 @@ pub fn load_gerber_path(path: &Path) -> Result<Vec<GerbLayer>, String> {
     }
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
-    if ext == "drl" || ext == "xln" {
-        Ok(vec![parse_excellon(path.to_path_buf(), &text)?])
-    } else {
-        Ok(vec![parse_gerber(path.to_path_buf(), &text)?])
-    }
+    Ok(vec![parse_gerber_or_excellon(path, &text)?])
 }
 
 /// Reloads the root file (or `.gbrjob`) and any explicitly added sibling layers from disk,
@@ -1820,27 +2237,32 @@ pub fn reload_gerber_layers(
     extra_paths: &[PathBuf],
     existing: &[GerbLayer],
 ) -> Result<Vec<GerbLayer>, String> {
-    let vis_map: BTreeMap<PathBuf, bool> = existing
-        .iter()
-        .map(|l| (l.path.clone(), l.visible))
-        .collect();
+    let mut occ_counts: BTreeMap<(PathBuf, String), usize> = BTreeMap::new();
+    let mut vis_map: BTreeMap<(PathBuf, String, usize), bool> = BTreeMap::new();
+    for l in existing {
+        let key = (l.path.clone(), l.name.clone());
+        let occ = occ_counts.entry(key).or_insert(0);
+        vis_map.insert((l.path.clone(), l.name.clone(), *occ), l.visible);
+        *occ += 1;
+    }
     let mut fresh = load_gerber_path(path)?;
-    let mut seen: BTreeSet<PathBuf> = fresh.iter().map(|l| l.path.clone()).collect();
+    if fresh.len() > MAX_GERBER_LAYERS {
+        return Err(format!("layer limit ({MAX_GERBER_LAYERS}) reached"));
+    }
     for extra in extra_paths {
-        if seen.contains(extra) {
-            continue;
-        }
-        let reloaded = load_gerber_path(extra)?;
-        for l in reloaded {
-            if seen.insert(l.path.clone()) {
-                fresh.push(l);
-            }
+        fresh.extend(load_gerber_path(extra)?);
+        if fresh.len() > MAX_GERBER_LAYERS {
+            return Err(format!("layer limit ({MAX_GERBER_LAYERS}) reached"));
         }
     }
+    let mut replay_counts: BTreeMap<(PathBuf, String), usize> = BTreeMap::new();
     for l in &mut fresh {
-        if let Some(&vis) = vis_map.get(&l.path) {
+        let key = (l.path.clone(), l.name.clone());
+        let occ = replay_counts.entry(key).or_insert(0);
+        if let Some(&vis) = vis_map.get(&(l.path.clone(), l.name.clone(), *occ)) {
             l.visible = vis;
         }
+        *occ += 1;
     }
     Ok(fresh)
 }
@@ -2203,12 +2625,7 @@ pub fn gerber_to_kicad_layer(function: &str, filename: &str) -> &'static str {
 
 /// Returns true when a [`GerbLayer`] represents an Excellon drill layer.
 pub fn is_drill_layer(layer: &GerbLayer) -> bool {
-    let f = layer.function.to_ascii_lowercase();
-    let n = layer.name.to_ascii_lowercase();
-    f.contains("plated")
-        || n.ends_with(".drl")
-        || n.ends_with(".xln")
-        || n.ends_with(".exc")
+    layer.is_drill || layer.function.to_ascii_lowercase().contains("plated")
 }
 
 /// Exports visible Gerber and Excellon drill layers to a KiCad `.kicad_pcb` S-expression document.
@@ -2477,6 +2894,8 @@ pub struct GerbView {
     scene: Scene,
     viewport: Viewport,
     theme: Theme,
+    chrome: crate::nng::chrome::Chrome,
+    key_forwarder: Option<crate::nng::events::KeyForwarder>,
     focus: FocusHandle,
     xray: bool,
     highlight: GerbHighlight,
@@ -2498,6 +2917,190 @@ impl Focusable for GerbView {
     }
 }
 
+/// KiCad 17.4 `GERBER_DRAWLAYERS_COUNT` (`PCB_LAYER_ID_COUNT`, `include/layer_ids.h:167`).
+const MAX_GERBER_LAYERS: usize = 128;
+
+/// Parses a `.gbrjob` manifest and loads its members individually without recursing into
+/// nested `.gbrjob` files (matching KiCad `job_file_reader.cpp:136–145,212–225` and
+/// `files.cpp:305–326`).
+/// Returns `Err` when the manifest itself cannot be read, parsed, or has a malformed
+/// `FilesAttributes` entry (before clearing prior layers); otherwise returns
+/// `Ok((loaded_layers, member_errors))` so callers can clear prior layers and keep valid members
+/// even when some members are missing or invalid.
+fn load_gerber_job_partial(path: &Path) -> Result<(Vec<GerbLayer>, Vec<String>), String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+    let val: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("Invalid .gbrjob JSON in {}: {e}", path.display()))?;
+    let Some(files) = val.get("FilesAttributes").and_then(|v| v.as_array()) else {
+        return Err(format!(
+            "Invalid .gbrjob in {}: missing FilesAttributes array",
+            path.display()
+        ));
+    };
+    let mut entries = Vec::with_capacity(files.len());
+    for (idx, entry) in files.iter().enumerate() {
+        let Some(rel) = entry
+            .get("Path")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(format!(
+                "Invalid .gbrjob in {}: FilesAttributes[{idx}] is missing a string Path",
+                path.display()
+            ));
+        };
+        let func = entry.get("FileFunction").and_then(|v| v.as_str());
+        entries.push((rel, func));
+    }
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let mut layers = Vec::new();
+    let mut member_errors = Vec::new();
+    for (rel, func) in entries {
+        if layers.len() >= MAX_GERBER_LAYERS {
+            member_errors.push(format!("{rel}: layer limit ({MAX_GERBER_LAYERS}) reached"));
+            continue;
+        }
+        let child = dir.join(rel);
+        if !child.is_file() {
+            member_errors.push(format!("{rel}: no such file"));
+            continue;
+        }
+        let child_ext = child
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if child_ext == "gbrjob" {
+            member_errors.push(format!("{rel}: nested .gbrjob is not a valid plot file"));
+            continue;
+        }
+        if child_ext == "zip" {
+            member_errors.push(format!("{rel}: nested .zip is not a valid plot file"));
+            continue;
+        }
+        let text = match std::fs::read_to_string(&child) {
+            Ok(t) => t,
+            Err(e) => {
+                member_errors.push(format!("{rel}: {e}"));
+                continue;
+            }
+        };
+        let parsed = parse_gerber_or_excellon(&child, &text);
+        match parsed {
+            Ok(mut layer) => {
+                if let Some(func) = func {
+                    if layer.function.is_empty() {
+                        layer.function = func.to_owned();
+                        layer.color_rgb = layer_color_rgb(func, &layer.name);
+                    }
+                }
+                layers.push(layer);
+            }
+            Err(why) => member_errors.push(format!("{rel}: {why}")),
+        }
+    }
+    Ok((layers, member_errors))
+}
+
+/// Loads a batch of Gerber/drill/job files for `OpenGerbers`, matching KiCad 17.4
+/// `GERBVIEW_FRAME::EmbedOpenFiles` (`gerbview/files.cpp:826–879`, `job_file_reader.cpp:212–225`):
+/// each input is tried in order up to `MAX_GERBER_LAYERS` (128); a syntactically valid `.gbrjob`
+/// clears prior layers and keeps every valid member even if another member fails (reporting the
+/// `.gbrjob` in `errors`), while an unreadable/invalid `.gbrjob` leaves prior layers intact.
+/// Returns `(layers, active_paths, loaded_inputs, errors)`.
+pub fn load_gerber_files_batch(
+    files: &[PathBuf],
+) -> (Vec<GerbLayer>, Vec<PathBuf>, Vec<String>, Vec<(String, String)>) {
+    let mut layers = Vec::new();
+    let mut active_paths = Vec::new();
+    let mut loaded = Vec::new();
+    let mut errors = Vec::new();
+    for path in files {
+        let raw = path.display().to_string();
+        if !path.is_file() {
+            errors.push((raw, "no such file".into()));
+            continue;
+        }
+        let is_job = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("gbrjob"));
+        if is_job {
+            match load_gerber_job_partial(path) {
+                Ok((new_layers, member_errors)) => {
+                    layers.clear();
+                    active_paths.clear();
+                    if member_errors.is_empty() {
+                        active_paths.push(path.clone());
+                        loaded.push(raw);
+                    } else {
+                        for l in &new_layers {
+                            active_paths.push(l.path.clone());
+                        }
+                        errors.push((raw, member_errors.join("; ")));
+                    }
+                    layers.extend(new_layers);
+                }
+                Err(why) => {
+                    errors.push((
+                        raw,
+                        if why.is_empty() { "could not be read".into() } else { why },
+                    ));
+                }
+            }
+            continue;
+        }
+        let is_zip = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+        if is_zip {
+            let remaining = MAX_GERBER_LAYERS.saturating_sub(layers.len());
+            if remaining == 0 {
+                errors.push((raw, format!("layer limit ({MAX_GERBER_LAYERS}) reached")));
+                continue;
+            }
+            match load_gerber_zip_partial(path, remaining) {
+                Ok((new_layers, truncated)) => {
+                    layers.extend(new_layers);
+                    active_paths.push(path.clone());
+                    if let Some(err) = truncated {
+                        errors.push((raw, err));
+                    } else {
+                        loaded.push(raw);
+                    }
+                }
+                Err(why) => {
+                    errors.push((
+                        raw,
+                        if why.is_empty() { "could not be read".into() } else { why },
+                    ));
+                }
+            }
+            continue;
+        }
+        if layers.len() >= MAX_GERBER_LAYERS {
+            errors.push((raw, format!("layer limit ({MAX_GERBER_LAYERS}) reached")));
+            continue;
+        }
+        match load_gerber_path(path) {
+            Ok(new_layers) => {
+                layers.extend(new_layers);
+                active_paths.push(path.clone());
+                loaded.push(raw);
+            }
+            Err(why) => {
+                errors.push((
+                    raw,
+                    if why.is_empty() { "could not be read".into() } else { why },
+                ));
+            }
+        }
+    }
+    (layers, active_paths, loaded, errors)
+}
+
 impl GerbView {
     /// Opens a `.gbr`, `.gbrjob`, or `.drl` file as a standalone or embedded GPUI view.
     pub fn open(path: PathBuf, cx: &mut Context<Self>) -> Result<Self, String> {
@@ -2509,6 +3112,62 @@ impl GerbView {
     pub fn open_entity(path: PathBuf, cx: &mut App) -> Result<gpui::Entity<Self>, String> {
         let layers = load_gerber_path(&path)?;
         Ok(cx.new(|cx| Self::from_layers(path, layers, cx)))
+    }
+
+    /// Opens a `GerbView` entity for `OpenGerbers` (possibly empty or with partial failures).
+    pub fn open_files_entity(
+        files: &[PathBuf],
+        cx: &mut App,
+    ) -> (gpui::Entity<Self>, Vec<String>, Vec<(String, String)>) {
+        let (layers, active_paths, loaded, errors) = load_gerber_files_batch(files);
+        let (path, extra_paths) = match active_paths.split_first() {
+            Some((first, rest)) => (first.clone(), rest.to_vec()),
+            None => (PathBuf::new(), Vec::new()),
+        };
+        let entity = cx.new(|cx| {
+            let mut view = Self::from_layers(path, layers, cx);
+            view.extra_paths = extra_paths;
+            view
+        });
+        (entity, loaded, errors)
+    }
+
+    /// Replaces all loaded layers with `files` (KiCad `OpenGerbers`), fitting the viewport.
+    pub fn replace_files(
+        &mut self,
+        files: &[PathBuf],
+        cx: &mut Context<Self>,
+    ) -> (Vec<String>, Vec<(String, String)>) {
+        let (layers, active_paths, loaded, errors) = load_gerber_files_batch(files);
+        match active_paths.split_first() {
+            Some((first, rest)) => {
+                self.path = first.clone();
+                self.extra_paths = rest.to_vec();
+            }
+            None => {
+                self.path = PathBuf::new();
+                self.extra_paths.clear();
+            }
+        }
+        self.layers = layers;
+        self.highlight = GerbHighlight::None;
+        self.highlight_query.clear();
+        self.searching_highlight = false;
+        self.measuring = false;
+        self.measure_pts = None;
+        self.measure_locked = false;
+        self.message = None;
+        self.rebuild();
+        if let Some(b) = combined_bounds(&self.layers) {
+            self.viewport.fit(b);
+        }
+        cx.notify();
+        (loaded, errors)
+    }
+
+    /// Paths of the currently loaded Gerber/drill layers in order (`FrameInfo.files`, one per layer).
+    pub fn loaded_files(&self) -> Vec<String> {
+        self.layers.iter().map(|l| l.path.display().to_string()).collect()
     }
 
     fn from_layers(path: PathBuf, layers: Vec<GerbLayer>, cx: &mut Context<Self>) -> Self {
@@ -2525,6 +3184,8 @@ impl GerbView {
             scene,
             viewport,
             theme,
+            chrome: crate::nng::chrome::Chrome::default(),
+            key_forwarder: None,
             focus: cx.focus_handle(),
             xray: true,
             highlight: GerbHighlight::None,
@@ -2562,6 +3223,15 @@ impl GerbView {
         self.theme = theme;
         self.rebuild();
         cx.notify();
+    }
+
+    pub fn set_chrome(&mut self, chrome: crate::nng::chrome::Chrome, cx: &mut Context<Self>) {
+        self.chrome = chrome;
+        cx.notify();
+    }
+
+    pub fn set_key_forwarder(&mut self, forwarder: crate::nng::events::KeyForwarder) {
+        self.key_forwarder = Some(forwarder);
     }
 
     pub fn layers(&self) -> &[GerbLayer] {
@@ -2666,11 +3336,20 @@ impl GerbView {
             .collect();
         paths.sort();
         let mut added = 0usize;
+        let mut capped = false;
         for p in paths {
             if self.layers.iter().any(|l| l.path == p) {
                 continue;
             }
+            if self.layers.len() >= MAX_GERBER_LAYERS {
+                capped = true;
+                break;
+            }
             if let Ok(loaded) = load_gerber_path(&p) {
+                if self.layers.len() + loaded.len() > MAX_GERBER_LAYERS {
+                    capped = true;
+                    break;
+                }
                 added += loaded.len();
                 if !self.extra_paths.contains(&p) {
                     self.extra_paths.push(p);
@@ -2683,7 +3362,13 @@ impl GerbView {
             if let Some(b) = combined_bounds(&self.layers) {
                 self.viewport.fit(b);
             }
-            self.message = Some(format!("Loaded {added} sibling layer(s)"));
+            self.message = Some(if capped {
+                format!("Loaded {added} sibling layer(s) (layer limit {MAX_GERBER_LAYERS} reached)")
+            } else {
+                format!("Loaded {added} sibling layer(s)")
+            });
+        } else if capped {
+            self.message = Some(format!("Layer limit ({MAX_GERBER_LAYERS}) reached"));
         } else {
             self.message = Some("All sibling Gerber/drill layers are already loaded".into());
         }
@@ -2693,6 +3378,11 @@ impl GerbView {
     /// Reloads all loaded Gerber/drill layers from disk while keeping the current viewport and
     /// per-layer visibility intact. On error, keeps the previous layers and shows the error.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
+        if self.path.as_os_str().is_empty() {
+            self.message = Some("No Gerber files loaded".into());
+            cx.notify();
+            return;
+        }
         match reload_gerber_layers(&self.path, &self.extra_paths, &self.layers) {
             Ok(fresh) => {
                 let count = fresh.len();
@@ -2754,6 +3444,21 @@ impl GerbView {
             cx.stop_propagation();
             cx.notify();
             return;
+        }
+        if let Some(forwarder) = &self.key_forwarder {
+            let frame = crate::nng::events::Frame {
+                kind: 7,
+                document: self.path.display().to_string(),
+                title: format!("{} — Gerber Viewer", self.title()),
+                modified: false,
+                shown: true,
+                files: self.loaded_files(),
+                ..Default::default()
+            };
+            if forwarder.forward(Some(&frame), &e.keystroke.key, m.control, m.alt, m.shift, m.platform) {
+                cx.stop_propagation();
+                return;
+            }
         }
         if m.control || m.alt || m.platform || m.function {
             return;
@@ -2865,10 +3570,10 @@ impl EntityInputHandler for GerbView {
         &mut self,
         _: std::ops::Range<usize>,
         element_bounds: Bounds<Pixels>,
-        _: &mut Window,
+        window: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        Some(Bounds::new(element_bounds.origin, size(px(1.), px(16.))))
+        Some(crate::ui::caret::within(window, element_bounds))
     }
 
     fn character_index_for_point(
@@ -2947,6 +3652,7 @@ impl Render for GerbView {
                     }))
                     .child(
                         div()
+                            .flex_1()
                             .flex()
                             .items_center()
                             .gap_2()
@@ -2962,6 +3668,7 @@ impl Render for GerbView {
                             )
                             .child(
                                 div()
+                                    .flex_1()
                                     .flex()
                                     .flex_col()
                                     .min_w_0()
@@ -2982,6 +3689,7 @@ impl Render for GerbView {
                     .child(
                         div()
                             .id(("gerb-solo", i))
+                            .flex_shrink_0()
                             .px(px(5.))
                             .py(px(1.))
                             .bg(t.raise())
@@ -3034,7 +3742,8 @@ impl Render for GerbView {
             .text_size(px(12.))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
-            .child(
+            .when(self.chrome.top_toolbar, |d| {
+                d.child(
                 div()
                     .px_2()
                     .py_1()
@@ -3105,7 +3814,8 @@ impl Render for GerbView {
                         tool_btn("gv-none", Icon::Close, "None", "Hide all layers")
                             .on_click(cx.listener(|this, _, _, cx| this.set_all_visible(false, cx))),
                     ),
-            )
+                )
+            })
             .child(
                 div()
                     .flex_1()
@@ -3115,6 +3825,7 @@ impl Render for GerbView {
                     .child(
                         div()
                             .id("gerb-canvas")
+                            .relative()
                             .flex_1()
                             .min_w_0()
                             .size_full()
@@ -3200,7 +3911,26 @@ impl Render for GerbView {
                                     this.dragging = None;
                                 }),
                             )
-                            .child(canvas::render_themed(&self.viewport, &self.scene, &self.theme)),
+                            .child(canvas::render_themed(&self.viewport, &self.scene, &self.theme))
+                            .when(!self.chrome.status_bar, |d| {
+                                d.when_some(self.message.as_ref(), |d, msg| {
+                                    d.child(
+                                        div()
+                                            .absolute()
+                                            .left_2()
+                                            .right_2()
+                                            .bottom_2()
+                                            .px_2()
+                                            .py_1()
+                                            .bg(t.panel())
+                                            .border_1()
+                                            .border_color(t.warn())
+                                            .text_size(px(11.))
+                                            .text_color(t.warn())
+                                            .child(SharedString::from(msg.clone())),
+                                    )
+                                })
+                            }),
                     )
                     .child(
                         div()
@@ -3313,24 +4043,12 @@ impl Render for GerbView {
                                                 } else {
                                                     t.text()
                                                 })
-                                                .child(SharedString::from(
-                                                    if self.highlight_query.is_empty() {
-                                                        if self.searching_highlight {
-                                                            "Type to filter nets, parts, D-codes…".to_owned()
-                                                        } else {
-                                                            "Filter nets, parts, D-codes (/)…".to_owned()
-                                                        }
-                                                    } else if self.searching_highlight {
-                                                        format!("{}|", self.highlight_query)
-                                                    } else {
-                                                        self.highlight_query.clone()
-                                                    },
-                                                ))
                                                 .when(self.searching_highlight, |d| {
                                                     d.child(
                                                         gpui::canvas(
                                                             |_, _, _| {},
                                                             move |bounds, _, window, cx| {
+                                                                crate::ui::caret::begin(window, bounds);
                                                                 window.handle_input(
                                                                     &ime_focus,
                                                                     ElementInputHandler::new(bounds, ime_entity.clone()),
@@ -3341,6 +4059,25 @@ impl Render for GerbView {
                                                         .absolute()
                                                         .inset_0(),
                                                     )
+                                                })
+                                                .map(|d| {
+                                                    if self.searching_highlight {
+                                                        if self.highlight_query.is_empty() {
+                                                            d.child(crate::ui::caret::text(
+                                                                "Type to filter nets, parts, D-codes…",
+                                                                0,
+                                                            ))
+                                                        } else {
+                                                            d.child(crate::ui::caret::text(
+                                                                format!("{}|", self.highlight_query),
+                                                                self.highlight_query.len(),
+                                                            ))
+                                                        }
+                                                    } else if self.highlight_query.is_empty() {
+                                                        d.child("Filter nets, parts, D-codes (/)…")
+                                                    } else {
+                                                        d.child(self.highlight_query.clone())
+                                                    }
                                                 })
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     this.focus.focus(window);
@@ -3391,32 +4128,34 @@ impl Render for GerbView {
                             }),
                     ),
             )
-            .child(
-                div()
-                    .px_3()
-                    .py_1()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .bg(t.panel())
-                    .border_t_1()
-                    .border_color(t.line())
-                    .text_size(px(11.))
-                    .text_color(t.dim())
-                    .child(SharedString::from(format!("Bounds: {dims}")))
-                    .child(SharedString::from(
-                        if let Some((a, b)) = self.measure_pts {
-                            let (dx, dy, dist, ang) = measure_delta(a, b);
-                            format!(
-                                "Measure: ΔX {dx:+.3}  ΔY {dy:+.3}  Dist {dist:.3} mm  ∠ {ang:.2}°"
-                            )
-                        } else if self.measuring {
-                            format!("Measure: click start point  {cursor_str}")
-                        } else {
-                            self.message.clone().unwrap_or(cursor_str)
-                        },
-                    )),
-            )
+            .when(self.chrome.status_bar, |d| {
+                d.child(
+                    div()
+                        .px_3()
+                        .py_1()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .bg(t.panel())
+                        .border_t_1()
+                        .border_color(t.line())
+                        .text_size(px(11.))
+                        .text_color(t.dim())
+                        .child(SharedString::from(format!("Bounds: {dims}")))
+                        .child(SharedString::from(
+                            if let Some((a, b)) = self.measure_pts {
+                                let (dx, dy, dist, ang) = measure_delta(a, b);
+                                format!(
+                                    "Measure: ΔX {dx:+.3}  ΔY {dy:+.3}  Dist {dist:.3} mm  ∠ {ang:.2}°"
+                                )
+                            } else if self.measuring {
+                                format!("Measure: click start point  {cursor_str}")
+                            } else {
+                                self.message.clone().unwrap_or(cursor_str)
+                            },
+                        )),
+                )
+            })
     }
 }
 
@@ -3503,6 +4242,7 @@ M30
                 path: PathBuf::from("a.gtl"),
                 name: "a".into(),
                 function: String::new(),
+                is_drill: false,
                 color_rgb: 0xc83434,
                 visible: true,
                 bounds: Some(want),
@@ -3580,7 +4320,7 @@ M30
 1,1,$2,-$1/2,0*
 1,1,$2,$1/2,0*%
 %ADD15ROUNDRECT,2.0X0.8*%
-%TO.N,GND*%
+%TO.N,GND\u002C\u00E9*%
 %TO.C,U1*%
 %SRX3Y2I5.0J4.0*%
 D15*
@@ -3594,7 +4334,7 @@ M02*
         assert_eq!(layer.primitives.len(), 18);
         assert_eq!(layer.meta.len(), 18);
         assert_eq!(layer.meta[0].dcode, 15);
-        assert_eq!(layer.meta[0].net.as_deref(), Some("GND"));
+        assert_eq!(layer.meta[0].net.as_deref(), Some("GND,é"));
         assert_eq!(layer.meta[0].component.as_deref(), Some("U1"));
 
         // Highlighting GND boosts all 18 items to highlight yellow; non-matching net dims them.
@@ -3602,7 +4342,7 @@ M02*
             std::slice::from_ref(&layer),
             true,
             0x10161e,
-            &GerbHighlight::Net("GND".into()),
+            &GerbHighlight::Net("GND,é".into()),
         );
         assert!(hl_hit.items().iter().all(|it| it.color == 0xfff066ff));
         let hl_miss = build_scene_highlighted(
@@ -4105,5 +4845,413 @@ M02*
     fn gerbview_ime_search_filter_strips_controls_and_preserves_unicode() {
         assert_eq!(filter_gerb_search_input("GND\r\n\t/Net_日本語"), "GND/Net_日本語");
         assert_eq!(filter_gerb_search_input("\x08\x1b"), "");
+    }
+
+    #[test]
+    fn open_gerbers_batch_handles_jobs_order_and_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = tmp.path().join("a.gbr");
+        let b = tmp.path().join("b.gbr");
+        let c = tmp.path().join("c.drl");
+        let job = tmp.path().join("board.gbrjob");
+        let bad_job = tmp.path().join("bad.gbrjob");
+        let missing = tmp.path().join("missing.gbr");
+        std::fs::write(&a, SAMPLE_GERBER).unwrap();
+        std::fs::write(&b, SAMPLE_GERBER).unwrap();
+        std::fs::write(&c, SAMPLE_EXCELLON).unwrap();
+        std::fs::write(
+            &job,
+            r#"{"FilesAttributes":[{"Path":"b.gbr","FileFunction":"Copper,L1,Top"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(&bad_job, "{not valid json").unwrap();
+
+        // Valid .gbrjob clears prior layers (a.gbr), keeping job members + subsequent c.drl.
+        let (layers, _, loaded, errors) =
+            load_gerber_files_batch(&[a.clone(), job.clone(), c.clone()]);
+        assert!(errors.is_empty());
+        assert_eq!(
+            loaded,
+            vec![a.display().to_string(), job.display().to_string(), c.display().to_string()]
+        );
+        let paths: Vec<_> = layers.iter().map(|l| l.path.clone()).collect();
+        assert_eq!(paths, vec![b.clone(), c.clone()]);
+
+        // Reversing [job, a] retains both b.gbr and a.gbr.
+        let (layers2, _, _, errors2) = load_gerber_files_batch(&[job.clone(), a.clone()]);
+        assert!(errors2.is_empty());
+        let paths2: Vec<_> = layers2.iter().map(|l| l.path.clone()).collect();
+        assert_eq!(paths2, vec![b.clone(), a.clone()]);
+
+        // Invalid .gbrjob does not clear a.gbr; missing file reports "no such file".
+        let (layers3, _, loaded3, errors3) =
+            load_gerber_files_batch(&[a.clone(), bad_job.clone(), missing.clone()]);
+        assert_eq!(loaded3, vec![a.display().to_string()]);
+        assert_eq!(layers3.len(), 1);
+        assert_eq!(layers3[0].path, a);
+        assert_eq!(errors3.len(), 2);
+        assert_eq!(errors3[0].0, bad_job.display().to_string());
+        assert!(errors3[0].1.contains("Invalid .gbrjob"));
+        assert_eq!(errors3[1], (missing.display().to_string(), "no such file".into()));
+
+        // Syntactically valid .gbrjob with one valid member and one missing member:
+        // clears a.gbr, keeps b.gbr in layers, reports a.gbr loaded and job failed.
+        let partial_job = tmp.path().join("partial.gbrjob");
+        std::fs::write(
+            &partial_job,
+            r#"{"FilesAttributes":[{"Path":"b.gbr","FileFunction":"Copper,L1,Top"},{"Path":"missing.gbr","FileFunction":"Copper,L2,Bot"}]}"#,
+        )
+        .unwrap();
+        let (layers4, _, loaded4, errors4) =
+            load_gerber_files_batch(&[a.clone(), partial_job.clone()]);
+        assert_eq!(loaded4, vec![a.display().to_string()]);
+        assert_eq!(errors4.len(), 1);
+        assert_eq!(errors4[0].0, partial_job.display().to_string());
+        assert!(errors4[0].1.contains("missing.gbr"));
+        assert_eq!(layers4.iter().map(|l| l.path.clone()).collect::<Vec<_>>(), vec![b.clone()]);
+
+        // Nested .gbrjob member is rejected as an invalid plot file instead of recursing.
+        let nested_job = tmp.path().join("nested.gbrjob");
+        std::fs::write(
+            &nested_job,
+            r#"{"FilesAttributes":[{"Path":"b.gbr","FileFunction":"Copper,L1,Top"},{"Path":"board.gbrjob","FileFunction":"Other"}]}"#,
+        )
+        .unwrap();
+        let (layers5, _, loaded5, errors5) =
+            load_gerber_files_batch(&[a.clone(), nested_job.clone()]);
+        assert_eq!(loaded5, vec![a.display().to_string()]);
+        assert_eq!(errors5.len(), 1);
+        assert_eq!(errors5[0].0, nested_job.display().to_string());
+        assert!(errors5[0].1.contains("nested .gbrjob"));
+        assert_eq!(layers5.iter().map(|l| l.path.clone()).collect::<Vec<_>>(), vec![b]);
+
+        // Malformed FilesAttributes entry ({}) fails manifest parsing BEFORE clearing a.gbr.
+        let malformed_job = tmp.path().join("malformed.gbrjob");
+        std::fs::write(&malformed_job, r#"{"FilesAttributes":[{"Path":"b.gbr"},{}]}"#).unwrap();
+        let (layers6, _, loaded6, errors6) =
+            load_gerber_files_batch(&[a.clone(), malformed_job.clone()]);
+        assert_eq!(loaded6, vec![a.display().to_string()]);
+        assert_eq!(errors6.len(), 1);
+        assert_eq!(errors6[0].0, malformed_job.display().to_string());
+        assert!(errors6[0].1.contains("missing a string Path"));
+        assert_eq!(layers6.iter().map(|l| l.path.clone()).collect::<Vec<_>>(), vec![a.clone()]);
+
+        // Duplicate inputs keep one layer per input in order, and F5 reload preserves per-occurrence visibility.
+        let (mut dup_layers, dup_paths, dup_loaded, dup_errors) =
+            load_gerber_files_batch(&[a.clone(), a.clone()]);
+        assert!(dup_errors.is_empty());
+        assert_eq!(dup_loaded.len(), 2);
+        assert_eq!(dup_layers.len(), 2);
+        dup_layers[1].visible = false;
+        let reloaded_dup = reload_gerber_layers(&dup_paths[0], &dup_paths[1..], &dup_layers).unwrap();
+        assert_eq!(reloaded_dup.len(), 2);
+        assert!(reloaded_dup[0].visible);
+        assert!(!reloaded_dup[1].visible);
+
+        // Layer limit (128): 129 copies load 128 and fail the 129th.
+        let many = vec![a.clone(); MAX_GERBER_LAYERS + 1];
+        let (many_layers, _, many_loaded, many_errors) = load_gerber_files_batch(&many);
+        assert_eq!(many_layers.len(), MAX_GERBER_LAYERS);
+        assert_eq!(many_loaded.len(), MAX_GERBER_LAYERS);
+        assert_eq!(many_errors.len(), 1);
+        assert!(many_errors[0].1.contains("layer limit"));
+
+        // Direct open / reload also rejects nested .gbrjob members.
+        let nested_err = load_gerber_path(&nested_job).unwrap_err();
+        assert!(nested_err.contains("nested .gbrjob"));
+
+        // F5 reload rejects exceeding 128 combined layers (127 job members + 1 extra -> grows to 128 + 1 = 129).
+        let cap_job = tmp.path().join("cap.gbrjob");
+        let make_job = |count: usize| {
+            let entries: Vec<_> = (0..count)
+                .map(|_| serde_json::json!({"Path": "a.gbr", "FileFunction": "Copper,L1,Top"}))
+                .collect();
+            serde_json::json!({"FilesAttributes": entries}).to_string()
+        };
+        std::fs::write(&cap_job, make_job(MAX_GERBER_LAYERS - 1)).unwrap();
+        let (mut cap_layers, cap_paths, _, cap_errors) =
+            load_gerber_files_batch(&[cap_job.clone(), c.clone()]);
+        assert!(cap_errors.is_empty());
+        assert_eq!(cap_layers.len(), MAX_GERBER_LAYERS);
+        cap_layers[1].visible = false;
+        std::fs::write(&cap_job, make_job(MAX_GERBER_LAYERS)).unwrap();
+        let reload_err = reload_gerber_layers(&cap_paths[0], &cap_paths[1..], &cap_layers).unwrap_err();
+        assert!(reload_err.contains("layer limit"));
+        assert_eq!(cap_layers.len(), MAX_GERBER_LAYERS);
+        assert!(!cap_layers[1].visible);
+
+        // Plain ASCII junk fails instead of spending slot 128, so a following drill gets slot 128;
+        // a valid empty Gerber with format headers still succeeds.
+        let junk = tmp.path().join("junk.gbr");
+        std::fs::write(&junk, "hello\n").unwrap();
+        let empty_valid = tmp.path().join("empty.gbr");
+        std::fs::write(&empty_valid, "%FSLAX46Y46*%\n%MOMM*%\nM02*\n").unwrap();
+        assert!(parse_gerber(empty_valid.clone(), "%FSLAX46Y46*%\n%MOMM*%\nM02*\n").is_ok());
+        let mut mixed = vec![a.clone(); MAX_GERBER_LAYERS - 1];
+        mixed.push(junk.clone());
+        mixed.push(c.clone());
+        let (mixed_layers, _, mixed_loaded, mixed_errors) = load_gerber_files_batch(&mixed);
+        assert_eq!(mixed_layers.len(), MAX_GERBER_LAYERS);
+        assert_eq!(mixed_loaded.len(), MAX_GERBER_LAYERS);
+        assert_eq!(mixed_layers.last().unwrap().path, c);
+        assert_eq!(mixed_errors.len(), 1);
+        assert_eq!(mixed_errors[0].0, junk.display().to_string());
+
+        // Junk .drl fails; renamed Excellon (holes.txt) autodetects as drill and survives F5 reload;
+        // valid no-hit Excellon (M48 / % / T1 / M30) still succeeds.
+        let junk_drl = tmp.path().join("junk.drl");
+        std::fs::write(&junk_drl, "hello\n").unwrap();
+        let renamed_drl = tmp.path().join("holes.txt");
+        std::fs::write(&renamed_drl, SAMPLE_EXCELLON).unwrap();
+        let empty_drl = tmp.path().join("empty.drl");
+        std::fs::write(&empty_drl, "M48\n%\nT1\nM30\n").unwrap();
+        assert!(parse_excellon(empty_drl.clone(), "M48\n%\nT1\nM30\n").is_ok());
+
+        let mut drl_mix = vec![a.clone(); MAX_GERBER_LAYERS - 1];
+        drl_mix.push(junk_drl.clone());
+        drl_mix.push(renamed_drl.clone());
+        let (drl_layers, _, drl_loaded, drl_errors) = load_gerber_files_batch(&drl_mix);
+        assert_eq!(drl_layers.len(), MAX_GERBER_LAYERS);
+        assert_eq!(drl_loaded.len(), MAX_GERBER_LAYERS);
+        let last = drl_layers.last().unwrap();
+        assert_eq!(last.path, renamed_drl);
+        assert!(is_drill_layer(last));
+        assert!(!last.primitives.is_empty());
+        assert_eq!(drl_errors.len(), 1);
+        assert_eq!(drl_errors[0].0, junk_drl.display().to_string());
+
+        // F5 reload on renamed drill keeps drill geometry.
+        let reloaded_txt = reload_gerber_layers(&renamed_drl, &[], &[last.clone()]).unwrap();
+        assert_eq!(reloaded_txt.len(), 1);
+        assert!(is_drill_layer(&reloaded_txt[0]));
+        assert!(!reloaded_txt[0].primitives.is_empty());
+
+        // Lone unterminated G01 and lone G04 comment fail parse_gerber.
+        assert!(parse_gerber(PathBuf::from("a.gbr"), "G01").is_err());
+        assert!(parse_gerber(PathBuf::from("a.gbr"), "G04 hello*\n").is_err());
+
+        // Excellon with `; example D01*` and >256 comment lines still autodetects as Excellon.
+        let mut commented = String::from("; example D01*\n");
+        for _ in 0..270 {
+            commented.push_str("; note\n");
+        }
+        commented.push_str(SAMPLE_EXCELLON);
+        let commented_path = tmp.path().join("commented.txt");
+        std::fs::write(&commented_path, &commented).unwrap();
+        let commented_layers = load_gerber_path(&commented_path).unwrap();
+        assert_eq!(commented_layers.len(), 1);
+        assert!(is_drill_layer(&commented_layers[0]));
+        assert!(!commented_layers[0].primitives.is_empty());
+
+        // Valid Gerber named copper.drl loads as Gerber, stays !is_drill_layer across F5,
+        // and exports as F.Cu artwork with no GerbView:Drill.
+        let gerber_drl = tmp.path().join("copper.drl");
+        std::fs::write(&gerber_drl, SAMPLE_GERBER).unwrap();
+        let gerber_drl_layers = load_gerber_path(&gerber_drl).unwrap();
+        assert_eq!(gerber_drl_layers.len(), 1);
+        assert!(!is_drill_layer(&gerber_drl_layers[0]));
+        let reloaded_gdrl = reload_gerber_layers(&gerber_drl, &[], &gerber_drl_layers).unwrap();
+        assert!(!is_drill_layer(&reloaded_gdrl[0]));
+        let (pcb_text, exported_n) = export_to_kicad_pcb(&reloaded_gdrl);
+        assert!(exported_n > 0);
+        assert!(pcb_text.contains("(layer \"F.Cu\")"));
+        assert!(!pcb_text.contains("GerbView:Drill"));
+
+        // M48 / % / M30 with no tool fails; % / T01 / X100Y200 / M30 without .drl suffix succeeds.
+        assert!(parse_excellon(PathBuf::from("notool.drl"), "M48\n%\nM30\n").is_err());
+        let minimal_drl = tmp.path().join("minimal.txt");
+        std::fs::write(&minimal_drl, "%\nT01\nX100Y200\nM30\n").unwrap();
+        let minimal_layers = load_gerber_path(&minimal_drl).unwrap();
+        assert_eq!(minimal_layers.len(), 1);
+        assert!(is_drill_layer(&minimal_layers[0]));
+        assert!(!minimal_layers[0].primitives.is_empty());
+
+        // Inline `;` comments and M47/M45 operator messages must not create phantom holes.
+        let inline_cmt = parse_excellon(
+            PathBuf::from("inline.drl"),
+            "M48\nMETRIC\nT01C0.6\n%\nT01\nX1.0Y2.0\nM47 CHECK X9.0Y9.0\nM45 NOTE X8.0Y8.0\nM30; X9.0Y9.0\n",
+        )
+        .unwrap();
+        assert_eq!(inline_cmt.primitives.len(), 1);
+        assert!(parse_excellon(PathBuf::from("empty_cmt.drl"), "M48\n%\nT01\nM30;end\n").is_ok());
+        let m47_empty = parse_excellon(
+            PathBuf::from("m47_empty.drl"),
+            "M48\nMETRIC\nT01C0.6\n%\nT01\nM47,INDEX\nM30\n",
+        )
+        .unwrap();
+        assert!(m47_empty.primitives.is_empty());
+        assert!(looks_like_excellon("M48\nMETRIC\nT01C0.6\n%\nT01\nX1.0Y2.0\nM47 CHECK D01*\nM45 CHECK D03*\nM30\n"));
+
+        // Truncated Excellon fragment without M48 or %..M30 framing fails detection and parsing.
+        assert!(!looks_like_excellon("T01\nX100Y200\n"));
+        assert!(parse_excellon(PathBuf::from("trunc.drl"), "T01\nX100Y200\n").is_err());
+
+        // Routed slot (G00 / M15 / G01 / M16 / G05) produces the same single Stroke as G85.
+        let g85 = parse_excellon(
+            PathBuf::from("slot_g85.drl"),
+            "M48\nMETRIC\nT01C0.6\n%\nT01\nX1.0Y2.0G85X3.0Y2.0\nM30\n",
+        )
+        .unwrap();
+        let routed = parse_excellon(
+            PathBuf::from("slot_g00.drl"),
+            "M48\nMETRIC\nT01C0.6\n%\nT01\nG00X1.0Y2.0\nM15\nG01X3.0Y2.0\nM16\nG05\nM30\n",
+        )
+        .unwrap();
+        assert_eq!(g85.primitives.len(), 1);
+        assert_eq!(routed.primitives, g85.primitives);
+
+        // .gbrjob listing copper.drl (containing SAMPLE_GERBER) succeeds via both direct load and OpenGerbers.
+        let gdrl_job = tmp.path().join("gdrl.gbrjob");
+        std::fs::write(
+            &gdrl_job,
+            r#"{"FilesAttributes":[{"Path":"copper.drl","FileFunction":"Copper,L1,Top"}]}"#,
+        )
+        .unwrap();
+        let (j_layers, _, j_loaded, j_errors) = load_gerber_files_batch(&[gdrl_job]);
+        assert!(j_errors.is_empty());
+        assert_eq!(j_loaded.len(), 1);
+        assert_eq!(j_layers.len(), 1);
+        assert!(!is_drill_layer(&j_layers[0]));
+    }
+
+    #[test]
+    fn zip_archives_load_stored_and_deflated_gerbers_and_drills_skip_junk_and_reload() {
+        use std::io::Write as _;
+
+        // Minimal ZIP writer supporting Stored (0) and Deflate (8) entries.
+        let build_zip = |entries: &[(&str, &[u8], u16)]| -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut cd = Vec::new();
+            for &(name, data, method) in entries {
+                let local_off = out.len() as u32;
+                let mut crc = flate2::Crc::new();
+                crc.update(data);
+                let crc_val = crc.sum();
+                let compressed = match method {
+                    0 => data.to_vec(),
+                    8 => {
+                        let mut enc = flate2::write::DeflateEncoder::new(
+                            Vec::new(),
+                            flate2::Compression::default(),
+                        );
+                        enc.write_all(data).unwrap();
+                        enc.finish().unwrap()
+                    }
+                    _ => unreachable!(),
+                };
+                // Local file header
+                out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+                out.extend_from_slice(&20u16.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&method.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&crc_val.to_le_bytes());
+                out.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+                out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(name.as_bytes());
+                out.extend_from_slice(&compressed);
+
+                // Central directory header
+                cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+                cd.extend_from_slice(&20u16.to_le_bytes());
+                cd.extend_from_slice(&20u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&method.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&crc_val.to_le_bytes());
+                cd.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+                cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u32.to_le_bytes());
+                cd.extend_from_slice(&local_off.to_le_bytes());
+                cd.extend_from_slice(name.as_bytes());
+            }
+            let cd_off = out.len() as u32;
+            let cd_size = cd.len() as u32;
+            out.extend_from_slice(&cd);
+            // EOCD
+            out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            out.extend_from_slice(&cd_size.to_le_bytes());
+            out.extend_from_slice(&cd_off.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let zip_path = tmp.path().join("fab.zip");
+        let zip_bytes = build_zip(&[
+            ("gerbers/", b"", 0),
+            ("__MACOSX/._board-F_Cu.gbr", SAMPLE_GERBER.as_bytes(), 0),
+            ("gerbers/README.txt", b"Send to fab house\n", 8),
+            ("gerbers/board-F_Cu.gbr", SAMPLE_GERBER.as_bytes(), 0),
+            ("gerbers/board-PTH.drl", SAMPLE_EXCELLON.as_bytes(), 8),
+        ]);
+        std::fs::write(&zip_path, &zip_bytes).unwrap();
+
+        let (mut layers, active, loaded, errors) = load_gerber_files_batch(&[zip_path.clone()]);
+        assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+        assert_eq!(loaded, vec![zip_path.display().to_string()]);
+        assert_eq!(active, vec![zip_path.clone()]);
+        assert_eq!(layers.len(), 2);
+        assert_eq!(layers[0].name, "board-F_Cu.gbr");
+        assert_eq!(layers[0].path, zip_path);
+        assert!(!is_drill_layer(&layers[0]));
+        assert_eq!(layers[1].name, "board-PTH.drl");
+        assert!(is_drill_layer(&layers[1]));
+
+        // Toggle visibility on the drill layer, update the zip with a new layer prepended, and reload (F5).
+        layers[1].visible = false;
+        let updated_zip = build_zip(&[
+            ("gerbers/board-B_Cu.gbr", SAMPLE_GERBER.as_bytes(), 8),
+            ("gerbers/board-F_Cu.gbr", SAMPLE_GERBER.as_bytes(), 0),
+            ("gerbers/board-PTH.drl", SAMPLE_EXCELLON.as_bytes(), 8),
+        ]);
+        std::fs::write(&zip_path, &updated_zip).unwrap();
+        let reloaded = reload_gerber_layers(&zip_path, &[], &layers).unwrap();
+        assert_eq!(reloaded.len(), 3);
+        assert!(reloaded[0].visible);
+        assert!(reloaded[1].visible);
+        assert!(!reloaded[2].visible);
+
+        // Corrupt and junk-only archives fail cleanly.
+        let bad_zip = tmp.path().join("corrupt.zip");
+        std::fs::write(&bad_zip, b"not a zip archive at all!").unwrap();
+        assert!(load_gerber_path(&bad_zip).is_err());
+
+        let junk_zip = tmp.path().join("junk.zip");
+        std::fs::write(&junk_zip, build_zip(&[("notes.txt", b"hello world\n", 8)])).unwrap();
+        assert!(load_gerber_path(&junk_zip).is_err());
+
+        // 128-layer cap: 127 loose files + 2-layer zip fills slot 128 and reports the cap error.
+        let single_gbr = tmp.path().join("single.gbr");
+        std::fs::write(&single_gbr, SAMPLE_GERBER).unwrap();
+        let two_zip = tmp.path().join("two.zip");
+        std::fs::write(
+            &two_zip,
+            build_zip(&[
+                ("a.gbr", SAMPLE_GERBER.as_bytes(), 0),
+                ("b.drl", SAMPLE_EXCELLON.as_bytes(), 8),
+            ]),
+        )
+        .unwrap();
+        let mut batch: Vec<PathBuf> = (0..127).map(|_| single_gbr.clone()).collect();
+        batch.push(two_zip.clone());
+        let (cap_layers, _, cap_loaded, cap_errors) = load_gerber_files_batch(&batch);
+        assert_eq!(cap_layers.len(), MAX_GERBER_LAYERS);
+        assert_eq!(cap_loaded.len(), 127);
+        assert_eq!(cap_errors.len(), 1);
+        assert!(cap_errors[0].1.contains("layer limit"));
     }
 }

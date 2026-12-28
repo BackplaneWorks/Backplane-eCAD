@@ -136,6 +136,43 @@ fn link_files_stage_all_units_together_and_reject_conflicts() {
     assert_eq!(a.past.last(), Some(&old));
     assert_eq!(a.to[&0], "R:Other");
     assert_eq!(a.to[&1], "R:Other");
+
+    // Multiple `[NoRef]` placeholders and empty references (`assign_footprints.cpp:176`) from
+    // `.cmp` exports are skipped without blocking real references, while conflicting real
+    // references still error.
+    let with_noref = "\
+BeginCmp
+Reference = R1;
+IdModule  = R:Default;
+EndCmp
+BeginCmp
+Reference = ;
+IdModule  = L:Blank;
+EndCmp
+BeginCmp
+Reference = [NoRef];
+IdModule  = L:A;
+EndCmp
+BeginCmp
+Reference = [NoRef];
+IdModule  = L:B;
+EndCmp
+";
+    let parsed = cmp_links(with_noref).unwrap();
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed["R1"], "R:Default");
+
+    let conflict = "\
+BeginCmp
+Reference = R1;
+IdModule  = L:A;
+EndCmp
+BeginCmp
+Reference = R1;
+IdModule  = L:B;
+EndCmp
+";
+    assert!(cmp_links(conflict).is_err());
 }
 
 #[test]

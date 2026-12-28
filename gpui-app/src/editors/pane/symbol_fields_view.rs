@@ -31,7 +31,7 @@ fn typed(text: &TextBox, t: &Theme) -> Div {
         let (a, b) = text.text.split_at(text.caret);
         format!("{a}│{b}")
     };
-    div().w_full().overflow_hidden().whitespace_nowrap().text_color(t.text()).when(whole, |d| d.bg(t.active())).child(SharedString::from(content))
+    div().w_full().overflow_hidden().whitespace_nowrap().text_color(t.text()).when(whole, |d| d.bg(t.active())).child(crate::ui::caret::text(content, text.caret))
 }
 
 pub(in crate::editors::pane) fn render(table: &Table, t: &Theme, cx: &mut Context<KicadBloodPane>) -> impl IntoElement + use<> {

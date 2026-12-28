@@ -30,34 +30,63 @@ struct Markup { text: str, at: u64, line: i64 = 1, counted: u64 = 0 }
 
 fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
 
+fn xml_err(msg: str, line: i64) -> Broken { broken("XML:$msg|$line") }
+
+fn Markup.cur_line(mut m: Markup) -> i64 {
+    while m.counted < m.at {
+        let c = m.text.byte(m.counted)
+        if c == '\n' { m.line += 1 }
+        else if c == '\r' && (m.counted + 1 >= m.text.len() || m.text.byte(m.counted + 1) != '\n') { m.line += 1 }
+        m.counted += 1
+    }
+    m.line
+}
+
+fn is_name_start(c: u8) -> bool {
+    (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || c == ':' || c >= 0x80
+}
+
+fn is_name_char(c: u8) -> bool {
+    is_name_start(c) || (c >= '0' && c <= '9') || c == '-' || c == '.'
+}
+
 fn Markup.byte(m: Markup) -> u8 fails { Broken } { if m.at >= m.text.len() { fail broken("") }; m.text.byte(m.at) }
 fn Markup.blanks(mut m: Markup) { while m.at < m.text.len() && is_blank(m.text.byte(m.at)) { m.at += 1 } }
-fn Markup.sees(m: Markup, s: str) -> bool { m.at + s.len() <= m.text.len() && m.text[m.at..m.at + s.len()] == s }
+fn Markup.sees(m: Markup, s: str) -> bool {
+    if m.at + s.len() > m.text.len() { return false }
+    for i in 0..s.len() { if m.text.byte(m.at + i) != s.byte(i) { return false } }
+    true
+}
 
-fn Markup.past(mut m: Markup, s: str) fails { Broken } {
-    while !m.sees(s) { if m.at >= m.text.len() { fail broken("") }; m.at += 1 }
+fn Markup.past(mut m: Markup, s: str, start_line: i64) fails { Broken } {
+    while !m.sees(s) { if m.at >= m.text.len() { fail xml_err("unclosed token", start_line) }; m.at += 1 }
     m.at += s.len()
 }
 
-fn Markup.name(mut m: Markup) -> str fails { Broken } {
+fn Markup.name(mut m: Markup, start_line: i64) -> str fails { Broken } {
+    if m.at >= m.text.len() { fail xml_err("unclosed token", start_line) }
+    let first = m.text.byte(m.at)
+    if !is_name_start(first) { fail xml_err("not well-formed (invalid token)", m.cur_line()) }
     let from = m.at
     while m.at < m.text.len() {
         let c = m.text.byte(m.at)
         if is_blank(c) || c == '>' || c == '/' || c == '=' || c == '<' { break }
+        if !is_name_char(c) { fail xml_err("not well-formed (invalid token)", m.cur_line()) }
         m.at += 1
     }
-    if m.at == from { fail broken("") }
     m.text[from..m.at].clone()
 }
 
 /// Steps over what is no element: comments, instructions and the kind of document.
 fn Markup.asides(mut m: Markup) -> bool fails { Broken } {
-    if m.sees("<!--") { m.past("-->")?; return true }
-    if m.sees("<?") { m.past("?>")?; return true }
+    if m.sees("<!--") { let sl = m.cur_line(); m.past("-->", sl)?; return true }
+    if m.sees("<?") { let sl = m.cur_line(); m.past("?>", sl)?; return true }
     if m.sees("<!DOCTYPE") {
+        let sl = m.cur_line()
         let deep: i64 = 0
         while true {
-            let c = m.byte()?
+            if m.at >= m.text.len() { fail xml_err("unclosed token", sl) }
+            let c = m.text.byte(m.at)
             m.at += 1
             if c == '[' { deep += 1 } else if c == ']' { deep -= 1 } else if c == '>' && deep <= 0 { return true }
         }
@@ -117,48 +146,75 @@ fn push_code(mut out: std.bytes.Bytes, n: u64) {
 }
 
 fn Markup.element(mut m: Markup, deep: u64) -> Tag fails { Broken } {
-    if deep > 200 || m.byte()? != '<' { fail broken("") }
-    while m.counted < m.at { if m.text.byte(m.counted) == '\n' { m.line += 1 }; m.counted += 1 }
+    if deep > 200 { fail broken("") }
+    if m.at >= m.text.len() { fail xml_err("no element found", m.cur_line()) }
+    if m.text.byte(m.at) != '<' { fail xml_err("syntax error", m.cur_line()) }
+    let start_line = m.cur_line()
     m.at += 1
-    let out = Tag { name: m.name()?, attrs: [], text: "", kids: [], line: m.line }
+    let out = Tag { name: m.name(start_line)?, attrs: [], text: "", kids: [], line: start_line }
     while true {
         m.blanks()
-        let c = m.byte()?
-        if c == '/' { m.at += 1; if m.byte()? != '>' { fail broken("") }; m.at += 1; return out }
+        if m.at >= m.text.len() { fail xml_err("unclosed token", start_line) }
+        let c = m.text.byte(m.at)
+        if c == '/' {
+            m.at += 1
+            if m.at >= m.text.len() { fail xml_err("unclosed token", start_line) }
+            if m.text.byte(m.at) != '>' { fail xml_err("not well-formed (invalid token)", m.cur_line()) }
+            m.at += 1
+            return out
+        }
         if c == '>' { m.at += 1; break }
-        let key = m.name()?
+        let key = m.name(start_line)?
         m.blanks()
-        if m.byte()? != '=' { fail broken("") }
+        if m.at >= m.text.len() { fail xml_err("unclosed token", start_line) }
+        if m.text.byte(m.at) != '=' { fail xml_err("not well-formed (invalid token)", m.cur_line()) }
         m.at += 1
         m.blanks()
-        let q = m.byte()?
-        if q != '"' && q != '\'' { fail broken("") }
+        if m.at >= m.text.len() { fail xml_err("unclosed token", start_line) }
+        let q = m.text.byte(m.at)
+        if q != '"' && q != '\'' { fail xml_err("not well-formed (invalid token)", m.cur_line()) }
         m.at += 1
         let from = m.at
-        while m.byte()? != q { m.at += 1 }
+        while m.at < m.text.len() && m.text.byte(m.at) != q {
+            let ac = m.text.byte(m.at)
+            if ac < 0x20 && ac != '\t' && ac != '\n' && ac != '\r' {
+                fail xml_err("not well-formed (invalid token)", m.cur_line())
+            }
+            m.at += 1
+        }
+        if m.at >= m.text.len() { fail xml_err("unclosed token", start_line) }
         let raw = m.text[from..m.at].clone()
+        for existing in out.attrs { if existing.0 == key { fail xml_err("duplicate attribute", start_line) } }
         out.attrs.push((move key, plain_text(raw, true)?))
         m.at += 1
     }
     while true {
         let from = m.at
-        while m.byte()? != '<' { m.at += 1 }
+        while m.at < m.text.len() && m.text.byte(m.at) != '<' { m.at += 1 }
+        if m.at >= m.text.len() { fail xml_err("no element found", m.cur_line()) }
         // Text that is only blanks does not count.
         let real = false
         for i in from..m.at { if !is_blank(m.text.byte(i)) { real = true; break } }
         if real && out.text.is_empty() { let raw = m.text[from..m.at].clone(); out.text = plain_text(raw, false)? }
         if m.sees("</") {
+            let close_line = m.cur_line()
             m.at += 2
-            if m.name()? != out.name { fail broken("") }
+            let cname = m.name(close_line)?
+            if cname != out.name { fail xml_err("mismatched tag", close_line) }
             m.blanks()
-            if m.byte()? != '>' { fail broken("") }
+            if m.at >= m.text.len() { fail xml_err("unclosed token", close_line) }
+            if m.text.byte(m.at) != '>' { fail xml_err("not well-formed (invalid token)", m.cur_line()) }
             m.at += 1
             return out
         }
         if m.sees("<![CDATA[") {
             m.at += 9
             let start = m.at
-            m.past("]]>")?
+            while !m.sees("]]>") {
+                if m.at >= m.text.len() { fail xml_err("unclosed CDATA section", m.cur_line()) }
+                m.at += 1
+            }
+            m.at += 3
             if out.text.is_empty() { out.text = m.text[start..m.at - 3].clone() }
             continue
         }
@@ -175,13 +231,36 @@ pub fn read_markup(text: str) -> Tag fails { Broken } {
         m.blanks()
         if !m.asides()? { break }
     }
-    m.element(0)?
+    let root = m.element(0)?
+    while true {
+        m.blanks()
+        if !m.asides()? { break }
+    }
+    if m.at < m.text.len() { fail xml_err("junk after document element", m.cur_line()) }
+    root
 }
 
 test "elements, attributes, entities and what stands between them" {
-    let t = read_markup("<?xml version=\"1.0\"?>\n<!DOCTYPE eagle SYSTEM \"eagle.dtd\">\n<a x='1' y=\"&quot;&#956;&#x41;\nb\"><!-- <c> --><b/>\n <b z=\"2\">5 &lt; 6</b></a>")?
+    let t = read_markup("<?xml version=\"1.0\"?>\n<!DOCTYPE eagle SYSTEM \"eagle.dtd\">\n<a x='1' y=\"&quot;&#956;&#x41;\nb\"><!-- <c> 中文 --><b/>\n <b z=\"2\">5 &lt; 6</b></a>")?
     assert t.name == "a" && t.word("x") == "1" && t.word("y") == "\"μA b" && t.text.is_empty() && t.kids.len() == 2
     assert t.kids[1].text == "5 < 6" && (t.kid("b") is .Some(b) && b.word("z") == "2")
+    let c = read_markup("<a><![CDATA[中文]]></a>")?
+    assert c.text == "中文"
     assert (try read_markup("<a><b></a>")).is_err()
     assert (try read_markup("<a>")).is_err()
+    let cases: Vec<(str, str)> = [
+        ("<a>\n<b x=\"1", "XML:unclosed token|2"),
+        ("<a>\n<b>\n", "XML:no element found|3"),
+        ("<a>\n<b>\n</a>", "XML:mismatched tag|3"),
+        ("<a>\n<b x=1/></a>", "XML:not well-formed (invalid token)|2"),
+        ("<a>\n<b x=\"1\" x=\"2\"/></a>", "XML:duplicate attribute|2"),
+        ("<a/>\n???", "XML:junk after document element|2"),
+        ("<a>\r\n<![CDATA[\n", "XML:unclosed CDATA section|3"),
+        ("<a>\r\n<b\nx=\"\u{0001}", "XML:not well-formed (invalid token)|3"),
+    ]
+    for c in cases {
+        let got = ""
+        let _ = read_markup(c.0) catch { Broken { what } => { got = what; Tag { name: "", attrs: [], text: "", kids: [] } } }
+        assert got == c.1
+    }
 }

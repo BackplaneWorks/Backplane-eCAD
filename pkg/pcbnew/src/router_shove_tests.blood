@@ -681,6 +681,37 @@ test "what a curve's tracks end on stays joined" {
     assert plan.reshaped[1].a == pt(10000000,14600000) && plan.reshaped[2].a == pt(25400000,35000000)
 }
 
+test "where no radius has room a curve is cut straight" {
+    let source = nested_fixture("B","").replace(" (layers (0 \"F.Cu\"",
+        " (via (at 40 5) (size 0.6) (drill 0.3) (layers \"F.Cu\" \"B.Cu\") (net \"A\") (uuid \"60000007-0000-4000-8000-000000000000\")) (layers (0 \"F.Cu\"")
+    let q = std.json.decode<BoardQuery>(crossing_query())?
+    q.copper = 200000
+    q.curves = true
+    q.net = "A"
+    q.margin = 4000000
+    // Past the corner on the outside, as KiCad 10.99 has it.
+    let t = Trace { net:1,width:200000,layers:1 }
+    let at = pt(20500000,19500000)
+    q.path = [Segment { a:pt(20500000,5000000),b:at,trace:t },Segment { a:at,b:pt(38000000,19500000),trace:t }]
+    let snap = snapshot(pcbnew.board.parse(source)?)
+    let plan = std.json.decode<BoardShove>(snapshot_preview(mut snap,false,std.json.encode(q))? ?? "")?
+    assert plan.reshaped.is_empty() && plan.replaced.contains("60000001-0000-4000-8000-000000000001")
+    assert highlight(q.path,plan.displaced).is_empty()
+    let ends: Vec<Point> = []
+    for s in plan.displaced { ends.push(s.a); ends.push(s.b) }
+    assert plan.replaced.len() == 1 && ends.contains(pt(20000000,14600000)) && ends.contains(pt(25400000,20000000))
+    for i in 0..plan.ids_required { q.ids.push("00000000-0000-4000-8000-0000000001${10 + i}") }
+    let .Some(delta) = plan_board_shove(mut snap,"flat",0,std.json.encode(q),pcbnew.coedit.LeaseRegistry.new()) else { assert false; return }
+    let doc = kicad_doc.open(source)?
+    assert commit_route(mut doc.doc,[],delta,1) == "OK"
+    assert !(kicad_doc.render(doc)?.contains("(arc"))
+    assert kicad_doc.undo(mut doc.doc,"flat")
+    assert kicad_doc.render(doc)? == source
+    // Nor may a caller name such a track itself.
+    let c = Curve { first:0,len:1,a:at,mid:at,b:at,width:200000,before:1,after:2 }
+    assert dispatch(std.json.encode(Request { op:"shove",world:[],flat:[c] })) == "null"
+}
+
 test "only board previews supply curve indices" {
     let p = pt(0,0)
     let c = Curve { first:0,len:1,a:p,mid:p,b:p,width:200000,before:1,after:2 }
@@ -688,4 +719,225 @@ test "only board previews supply curve indices" {
     assert !valid_request(r)
     assert dispatch(std.json.encode(r)) == "null"
     assert plan_delta("curve",0,std.json.encode(r),pcbnew.coedit.LeaseRegistry.new()).is_none()
+}
+
+// A half of a pair on F.Cu with a via at its end.
+priv fn half_of(line: [Point]) -> Vec<Segment> {
+    let out: Vec<Segment> = []
+    for i in 1..line.len() { out.push(Segment { a:line[i-1],b:line[i],trace:Trace { net:1,width:150000,layers:1 } }) }
+    let end = line[line.len()-1]
+    out.push(Segment { a:end,b:end,trace:Trace { net:1,width:500000,layers:5 } })
+    move out
+}
+
+// The +5V track and the pair /U5D of KiCad's StickHub as the 17.4 editor lays
+// it in its mode "Shove", and what it makes of the track, to the nanometre.
+test "a pair pushes a track with rounded corners as the editor does" {
+    let source = r#"(kicad_pcb (version 20250216) (layers (0 "F.Cu" signal) (2 "B.Cu" signal)) (net 0 "") (net 1 "+5V") (net 2 "P") (net 3 "N")
+        (segment (start 147.783554 107.903554) (end 145.92 106.04) (width 0.5) (layer "F.Cu") (net 1) (uuid "a0"))
+        (via (at 145.92 106.04) (size 0.6) (drill 0.4) (layers "F.Cu" "B.Cu") (net 1) (uuid "a1"))
+        (segment (start 145.92 106.04) (end 145.92 104.648528) (width 0.5) (layer "F.Cu") (net 1) (uuid "a2"))
+        (arc (start 146.095736 104.224264) (mid 145.965672 104.418918) (end 145.92 104.648528) (width 0.5) (layer "F.Cu") (net 1) (uuid "a3"))
+        (segment (start 146.095736 104.224264) (end 146.224264 104.095736) (width 0.5) (layer "F.Cu") (net 1) (uuid "a4"))
+        (arc (start 146.224264 104.095736) (mid 146.418918 103.965672) (end 146.648528 103.92) (width 0.5) (layer "F.Cu") (net 1) (uuid "a5"))
+        (segment (start 146.664496 103.92) (end 146.648528 103.92) (width 0.5) (layer "F.Cu") (net 1) (uuid "a6"))
+        (arc (start 147.08876 103.744264) (mid 146.894106 103.874328) (end 146.664496 103.92) (width 0.5) (layer "F.Cu") (net 1) (uuid "a7"))
+        (segment (start 147.583024 103.25) (end 147.08876 103.744264) (width 0.5) (layer "F.Cu") (net 1) (uuid "a8"))
+        (segment (start 148.15 103.25) (end 147.583024 103.25) (width 0.5) (layer "F.Cu") (net 1) (uuid "a9"))
+        (segment (start 149.6 105.3) (end 150.2 105.3) (width 0.15) (layer "F.Cu") (net 2) (uuid "b0"))
+        (segment (start 149.6 104.2) (end 150.2 104.2) (width 0.15) (layer "F.Cu") (net 3) (uuid "b1")))"#
+    let snap = snapshot(pcbnew.board.parse(source)?)
+    let q = std.json.decode<BoardQuery>(crossing_query())?
+    q.net = "P"
+    q.path = half_of([pt(149600000,105300000),pt(149149999,105300000),pt(148749999,104900000),pt(146986338,104900000),pt(146955402,104930936),pt(146955402,105178423)])
+    q.mate_net = "N"
+    q.mate_path = half_of([pt(149600000,104200000),pt(149149999,104200000),pt(148749999,104600000),pt(146862072,104600000),pt(146743269,104718803),pt(146495782,104718803)])
+    q.mate_gap = 0
+    q.copper = 0
+    q.edge = 0
+    q.hole = 0
+    q.project = r#"{"board":{"design_settings":{"rules":{"min_clearance":0.15,"min_hole_clearance":0.0,"min_copper_edge_clearance":0.0}}},"net_settings":{"classes":[{"name":"Default","clearance":0.15,"track_width":0.15}]}}"#
+    q.drill = 300000
+    // Only for callers that take changed curves.
+    q.curves = false
+    assert snapshot_preview(mut snap,false,std.json.encode(q))?.is_none()
+    q.curves = true
+    for _ in 0..2u64 {
+        let plan = std.json.decode<BoardShove>(snapshot_preview(mut snap,false,std.json.encode(q))? ?? "")?
+        assert plan.path.len() == 12 && plan.ids_required == 17
+        plan.replaced.sort()
+        assert plan.replaced == ["a2","a3","a4"]
+        // The other corner keeps its id and is shorter.
+        assert plan.reshaped.len() == 1
+        let c = plan.reshaped[0]
+        assert c.uuid == "a5" && ends(c.a,c.b) == "146252715,104068803 146648528,103920000" && c.mid == .Some(pt(146437062,103958280))
+        let now: Vec<str> = []
+        for x in plan.displaced { now.push(ends(x.a,x.b)) }
+        now.sort()
+        assert now == ["145845782,104449564 145845782,104988042","145845782,104449564 146226543,104068803","145845782,104988042 145920000,105062260",
+            "145920000,105062260 145920000,106040000","146226543,104068803 146252715,104068803"]
+        assert plan.names.len() == 1 && plan.names[0].name == "+5V"
+    }
+    // Fixed copper stays where it is, and then the pair does not fit.
+    let held = snapshot(pcbnew.board.parse(source.replace("(uuid \"a4\")","(locked yes) (uuid \"a4\")"))?)
+    assert snapshot_preview(mut held,false,std.json.encode(q))?.is_none()
+}
+
+// Two vias tied together behind the track that is pushed: the older search
+// has no answer to that, the port of KiCad's push has.
+test "a single track is pushed for as in the editor where the older search finds nothing" {
+    let source = r#"(kicad_pcb (version 20260206) (generator "t") (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user)) (setup (pad_to_mask_clearance 0)) (net 0 "") (net 1 "A") (net 2 "B") (net 3 "C")
+        (segment (start 14.59 15.1) (end 14.59 15.15) (width 0.15) (layer "F.Cu") (net 1) (uuid "a1"))
+        (via (at 13.7 16.68) (size 0.5) (drill 0.3) (layers "F.Cu" "B.Cu") (net 2) (uuid "b1"))
+        (via (at 13.67 15.5) (size 0.5) (drill 0.3) (layers "F.Cu" "B.Cu") (net 2) (uuid "b2"))
+        (segment (start 13.7 16.68) (end 13.7 15.53) (width 0.15) (layer "F.Cu") (net 2) (uuid "b3"))
+        (segment (start 13.7 15.53) (end 13.67 15.5) (width 0.15) (layer "F.Cu") (net 2) (uuid "b4"))
+        (segment (start 15.51501 18.49501) (end 13.7 16.68) (width 0.15) (layer "B.Cu") (net 2) (uuid "b5"))
+        (segment (start 14.24 15.2) (end 14.24 25.4) (width 0.15) (layer "F.Cu") (net 3) (uuid "c1")))"#
+    let q = std.json.decode<BoardQuery>(crossing_query())?
+    q.net = "A"
+    q.path = half_of([pt(14590000,15150000),pt(14390000,15750000),pt(14390000,24000000)])
+    let _ = try q.path.pop()
+    q.copper = 0
+    q.edge = 0
+    q.hole = 0
+    q.project = r#"{"board":{"design_settings":{"rules":{"min_clearance":0.1,"min_hole_clearance":0.0,"min_copper_edge_clearance":0.0}}},"net_settings":{"classes":[{"name":"Default","clearance":0.15,"track_width":0.15}]}}"#
+    q.drill = 300000
+    let snap = snapshot(pcbnew.board.parse(source)?)
+    q.curves = false
+    assert snapshot_preview(mut snap,false,std.json.encode(q))?.is_none()
+    q.curves = true
+    let plan = std.json.decode<BoardShove>(snapshot_preview(mut snap,false,std.json.encode(q))? ?? "")?
+    assert plan.path.len() == 2
+    plan.replaced.sort()
+    // The track on the back stays, and a new piece goes on from it to where the via is now.
+    assert plan.replaced == ["b1","b2","b3","b4","c1"]
+    let back: Vec<str> = []
+    for x in plan.displaced { if x.trace.layers == 4 && x.a != x.b { back.push(ends(x.a,x.b)) } }
+    assert back == ["13615000,16680000 13700000,16680000"]
+    // Fixed copper stays where it is, and then the track does not fit.
+    for id in ["b1","c1"] {
+        let held = snapshot(pcbnew.board.parse(source.replace("(uuid \"${id}\")","(locked yes) (uuid \"${id}\")"))?)
+        assert snapshot_preview(mut held,false,std.json.encode(q))?.is_none()
+    }
+}
+
+// The cursor is on a pad of another net. KiCad lays the track as near to it as it gets.
+test "a track that may give way ends beside what it cannot reach" {
+    let source = r#"(kicad_pcb (version 20260206) (generator "t") (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user)) (setup (pad_to_mask_clearance 0)) (net 0 "") (net 1 "A") (net 2 "B")
+        (footprint "x" (layer "F.Cu") (at 10 5) (uuid "f1") (pad "1" smd rect (at 0 0) (size 2 2) (layers "F.Cu") (net 2) (uuid "p1")))
+        (segment (start 5 4.9) (end 5 9) (width 0.15) (layer "F.Cu") (net 2) (uuid "t1"))
+        (segment (start 2 5) (end 3 5) (width 0.15) (layer "F.Cu") (net 1) (uuid "a1")))"#
+    let q = std.json.decode<BoardQuery>(crossing_query())?
+    q.net = "A"
+    q.path = half_of([pt(3000000,5000000),pt(10000000,5000000)])
+    let _ = try q.path.pop()
+    q.copper = 150000
+    q.edge = 0
+    q.hole = 0
+    q.curves = true
+    let snap = snapshot(pcbnew.board.parse(source)?)
+    assert snapshot_preview(mut snap,false,std.json.encode(q))?.is_none()
+    q.yields = true
+    let plan = std.json.decode<BoardShove>(snapshot_preview(mut snap,false,std.json.encode(q))? ?? "")?
+    let end = plan.path[plan.path.len()-1].b
+    assert plan.path[0].a == pt(3000000,5000000) && end.y == 5000000 && end.x > 8770000 && end.x <= 8775000
+    // The line that came out is laid by who asks for just that, with the same copper pushed.
+    q.path = plan.path.clone()
+    q.yields = false
+    let laid = std.json.decode<BoardShove>(snapshot_preview(mut snap,false,std.json.encode(q))? ?? "")?
+    assert laid.replaced == plan.replaced && plan.replaced == ["t1"] && laid.path.len() == plan.path.len()
+    // Only for a push.
+    q.shove = false
+    q.curves = false
+    q.yields = true
+    assert snapshot_preview(mut snap,false,std.json.encode(q))?.is_none()
+}
+
+priv fn cut_piece(net: i64,width: i64,layers: u64) -> CutArc {
+    CutArc { a:pt(2000000,1000000),mid:pt(2100000,1050000),b:pt(2200000,1100000),trace:Trace { net,width,layers } }
+}
+priv fn via_to(net: i64,id: str,x: i64) -> MovedVia { MovedVia { id:id.clone(),net,from:pt(0,0),to:pt(x,10000000) } }
+
+// The caller has only places to go by, so an answer that it could read two
+// ways is none.
+test "a pair push says which arc and which via" {
+    let b = pcbnew.board.parse(r#"(kicad_pcb (version 20250216) (layers (0 "F.Cu" signal) (2 "B.Cu" signal)) (net 0 "") (net 1 "A")
+        (arc (start 1 0) (mid 1.292893 0.707107) (end 2 1) (width 0.2) (layer "F.Cu") (net 1) (uuid "f"))
+        (arc (start 2 1) (mid 2.707107 1.292893) (end 3 2) (width 0.2) (layer "B.Cu") (net 1) (uuid "b"))
+        (arc (start 2 1) (mid 2.707107 0.707107) (end 3 0) (width 0.3) (layer "F.Cu") (net 1) (uuid "w"))
+        (via (at 10 10) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1) (uuid "small"))
+        (via (at 11 10) (size 0.8) (drill 0.4) (layers "F.Cu" "B.Cu") (net 1) (uuid "large")))"#)?
+    let net = b.items[0].net.to_i64()
+    let gone: Vec<str> = ["f","b","w"]
+    assert arc_before(b,gone,cut_piece(net,200000,1)) == .Some("f")
+    assert arc_before(b,gone,cut_piece(net,200000,4)) == .Some("b")
+    assert arc_before(b,gone,cut_piece(net,300000,1)) == .Some("w")
+    assert arc_before(b,gone,cut_piece(net,300000,4)).is_none()
+    // Two of one width on one layer that share the end.
+    let twins = pcbnew.board.parse(r#"(kicad_pcb (version 20250216) (layers (0 "F.Cu" signal) (2 "B.Cu" signal)) (net 0 "") (net 1 "A")
+        (arc (start 1 0) (mid 1.292893 0.707107) (end 2 1) (width 0.2) (layer "F.Cu") (net 1) (uuid "f"))
+        (arc (start 2 1) (mid 2.707107 1.292893) (end 3 2) (width 0.2) (layer "F.Cu") (net 1) (uuid "b")))"#)?
+    assert arc_before(twins,gone,cut_piece(net,200000,1)).is_none()
+    // Cut at both ends, only the circle tells. The other side of it is not of the arc.
+    let inside = CutArc { a:pt(1076120,382683),mid:pt(1292893,707107),b:pt(1617317,923880),trace:Trace { net,width:200000,layers:1 } }
+    assert arc_before(twins,gone,inside) == .Some("f")
+    let across = CutArc { a:pt(2923880,382683),mid:pt(2707107,707107),b:pt(2382683,923880),trace:Trace { net,width:200000,layers:1 } }
+    assert arc_before(twins,gone,across).is_none()
+    assert vias_told_apart(b,[via_to(net,"small",10100000),via_to(net,"large",11100000)])
+    assert vias_told_apart(b,[via_to(net,"small",10400000)])
+    // The small one went past the middle: the nearest place is the large one's.
+    assert !vias_told_apart(b,[via_to(net,"small",10700000),via_to(net,"large",11600000)])
+    assert !vias_told_apart(b,[via_to(net,"missing",10100000)])
+}
+
+test "two vias of one net that are pushed in one go keep their holes apart" {
+    // Both come to lie on one line beside the lane. Their holes are 0.3 mm wide and KiCad
+    // wants 0.25 mm between them where the project says nothing.
+    for c in [("5.37",false),("5.54",false),("5.56",true)] {
+        let source = crossing_fixture().replace(r#"(segment (start 5 2) (end 5 8) (width 0.25) (layer "F.Cu") (net "B") (uuid "10000000-0000-4000-8000-000000000000"))"#,
+            r#"(via (at X1 5.5) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "B") (uuid "10000000-0000-4000-8000-000000000000"))
+               (via (at 5 5.05) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "B") (uuid "10000000-0000-4000-8000-000000000001"))"#).replace("X1",c.0)
+        let snap = snapshot(pcbnew.board.parse(source)?)
+        let q = std.json.decode<BoardQuery>(crossing_query())?
+        q.drill = 300000
+        let vias: Vec<Point> = []
+        if snapshot_preview(mut snap,false,std.json.encode(q))? is .Some(text) {
+            for s in std.json.decode<BoardShove>(text)?.displaced { if s.a == s.b { vias.push(s.a) } }
+        }
+        assert "${c.0} ${vias.len() == 2}" == "${c.0} ${c.1}"
+        if c.1 { assert vias[0].y == vias[1].y }
+    }
+}
+
+test "who asks for KiCad's push gets it before the older search" {
+    let source = nested_fixture("AD","")
+    let snap = snapshot(pcbnew.board.parse(source)?)
+    let q = std.json.decode<BoardQuery>(crossing_query())?
+    q.copper = 200000
+    q.net = "A"
+    q.path = rounded_lane(8000000)
+    q.curves = true
+    let older = snapshot_preview(mut snap,false,std.json.encode(q))? ?? ""
+    q.as_kicad = true
+    let input = std.json.encode(q)
+    let reply = snapshot_preview(mut snap,false,input)? ?? ""
+    assert !older.is_empty() && !reply.is_empty() && reply != older
+    let board = pcbnew.board.parse(source)?
+    assert board_preview(mut board,false,input)? == .Some(reply)
+    // It would lay the other answer, so it refuses.
+    for i in 0..9u64 { q.ids.push("00000000-0000-4000-8000-0000000001${10+i}") }
+    assert plan_board_shove(mut snap,"push",0,std.json.encode(q),pcbnew.coedit.LeaseRegistry.new()).is_none()
+}
+
+test "a line that gave way loses the corners it does not need" {
+    let source = nested_fixture("AB","")
+    let board = pcbnew.board.parse(source)?
+    let snap = snapshot(move board)
+    let q = std.json.decode<BoardQuery>(crossing_query())?
+    q.copper = 200000
+    assert prepare_snapshot(mut snap,q)
+    let steps: Vec<Point> = [pt(50000000,50000000),pt(52000000,50000000),pt(52500000,50500000),pt(54000000,50500000),pt(54500000,51000000),pt(58000000,51000000)]
+    let now = tidy_head(mut snap.board,snap.index,steps,Trace { net:1,width:200000,layers:1 })
+    assert now.len() < steps.len() && now[0] == steps[0] && now[now.len()-1] == steps[5]
 }

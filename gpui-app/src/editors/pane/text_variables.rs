@@ -198,12 +198,18 @@ impl KicadBloodPane {
         self.variables = None;
         self.refocus = true;
         if matches!(action, Action::Save) {
-            let done = self.reread_project();
-            if done.is_ok() {
-                self.message = Some("Text variables saved to the project".into());
-            }
-            self.say(done);
+            self.message = Some("Text variables saved to the project".into());
+            self.project_written(cx);
+            self.redraw_3d(cx);
+            let peers = self.other_panes();
+            cx.defer(move |cx| peers.iter().for_each(|p| p.update(cx, |p, cx| p.redraw_3d(cx))));
             self.sync();
+        }
+    }
+    /// The board's own text is the same, so the 3D view has to be told.
+    fn redraw_3d(&self, cx: &mut Context<Self>) {
+        if let Some(viewer) = &self.viewer {
+            viewer.update(cx, |v, cx| v.refresh(cx));
         }
     }
     /// Draws again what the project file says, in all that is open.
@@ -212,7 +218,13 @@ impl KicadBloodPane {
             sheet.doc.reread_project()?;
             sheet.refresh()?;
         }
-        self.refresh(self.mode())
+        // The project page and an empty pane show no document, and the 3D view shows the board.
+        let shown = match self.mode() { EditorMode::Viewer3D => EditorMode::Pcb, mode => mode };
+        if self.sheets.contains_key(&shown) {
+            self.refresh(shown)?;
+        }
+        self.sync();
+        Ok(())
     }
 }
 
@@ -239,7 +251,7 @@ pub(super) fn render(v: &Variables, t: &Theme, cx: &mut Context<KicadBloodPane>)
                 .border_1()
                 .border_color(if active { t.accent() } else { t.line() })
                 .on_mouse_down(MouseButton::Left, click(Action::Go(i, column)))
-                .child(div().truncate().child(shown))
+                .child(div().truncate().map(|d| if active { d.child(crate::ui::caret::text(shown, v.text.caret)) } else { d.child(shown) }))
         };
         rows = rows.child(
             div()

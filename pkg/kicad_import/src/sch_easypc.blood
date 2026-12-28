@@ -1286,9 +1286,10 @@ fn Epc.room(e: Epc, k: u64, text: str) -> SchBox {
     e.text_box(text, p, p.angle, p.mirrored)
 }
 
-/// The title and the like that Windows keeps with a document.
-fn epc_title(d: [u8], day: str) -> str fails { Broken } {
-    if d.is_empty() { return "" }
+/// The title and four remarks that Windows keeps with a document.
+fn epc_about(d: [u8]) -> Vec<str> fails { Broken } {
+    let words: Vec<str> = ["", "", "", "", ""]
+    if d.is_empty() { return words }
     if d.len() < 28 || little(d, 0, 2) != 0xfffe { fail broken("") }
     let want: [u8; 16] = [0xe0, 0x85, 0x9f, 0xf2, 0xf9, 0x4f, 0x68, 0x10, 0xab, 0x91, 0x08, 0, 0x2b, 0x27, 0xb3, 0xd9]
     let section: u64 = 0
@@ -1299,9 +1300,8 @@ fn epc_title(d: [u8], day: str) -> str fails { Broken } {
         for k in 0..16u64 { if d[at + k] != want[k] { same = false } }
         if same { section = little(d, at + 16, 4); break }
     }
-    if section == 0 { return "" }
+    if section == 0 { return words }
     if section + 8 > d.len() { fail broken("") }
-    let words = ["", "", "", "", ""]
     for i in 0..little(d, section + 4, 4) {
         let at = section + 8 + i * 8
         if at + 8 > d.len() { fail broken("") }
@@ -1314,6 +1314,11 @@ fn epc_title(d: [u8], day: str) -> str fails { Broken } {
         while end < to + 8 + little(d, to + 4, 4) && d[end] != 0 { end += 1 }
         if id >= 2 && id <= 6 { words[id - 2] = epc_ansi(d[to + 8..end])? }
     }
+    words
+}
+
+fn epc_title(d: [u8], day: str) -> str fails { Broken } {
+    let words = epc_about(d)?
     let out = ""
     if !words[0].is_empty() { out.push("(title ${quoted(words[0])})") }
     if !day.is_empty() { out.push("(date ${quoted(day)})") }
@@ -1331,6 +1336,13 @@ fn epc_saved(d: [u8]) -> Option<i64> {
         if little(d, at, 4) == 13 && little(d, to, 2) == 64 && little(d, to + 4, 8) != 0 { return .Some((little(d, to + 4, 8) / 10000000).to_i64() - 11644473600) }
     }
     .None
+}
+
+/// The day a document was saved, where the computer is.
+fn epc_saved_day(d: [u8]) -> str needs { std.sys.Clock } {
+    let t = epc_saved(d) ?? return ""
+    let u = t + (std.sys.Clock.zone_offset(std.time.Timestamp { ns: t * 1000000000 }) catch { _ => 0 })
+    epc_day((u - ((u % 86400) + 86400) % 86400) / 86400)
 }
 
 /// The day `days` after the first of 1970.
@@ -1419,7 +1431,7 @@ pub fn read_easypc_sch(move data: Vec<u8>, path: str) -> SchDesign needs { std.s
         let c = open_compound(f.data.clone()) catch { _ => fail broken("") }
         if epc_file_type(c) != "Schematic Design" { fail broken("") }
         let about = c.stream("\u{5}SummaryInformation") ?? []
-        titles.push(epc_title(about, if epc_saved(about) is .Some(t) { let u = t + (std.sys.Clock.zone_offset(std.time.Timestamp { ns: t * 1000000000 }) catch { _ => 0 }); epc_day((u - ((u % 86400) + 86400) % 86400) / 86400) } else { "" })?)
+        titles.push(epc_title(about, epc_saved_day(about))?)
         j.docs.push(read_epc(c.stream("Contents") ?? fail broken(""))?)
     }
     for n in 0..j.docs.len() {

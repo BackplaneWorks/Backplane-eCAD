@@ -13,13 +13,16 @@
 ///   SchExportNetlist {root?}
 ///   QueryRatsnest {nets?: [name]}     one airwire per missing connection,
 ///                                     zone fills included, as KiCad counts them
+///   ExplainConstraint {a, b?, layer?, units?, project?, rules?}
+///                                     what limits item `a`, or the two of them,
+///                                     as Clearance and Constraints Resolution tell
 ///   QueryTraceLengthSkew {nets, board_thickness_nm?, prop_delay_ps_per_mm?}
 namespace kicad_ffi
 
 /// None when `op` is not one of ours.
 priv fn live(doc: u64, op: str, input: str, mut out: [u8], mut needed: u64) -> Option<i32> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.tasks.Tasks } {
     let name = op.replace("kiapi.backplane.v2.", "")
-    let board = name == "PcbRunDrc" || name == "StreamIncrementalDrc" || name == "QueryRatsnest" || name == "QueryTraceLengthSkew" || name == "plan.get_derived" || name == "plan.verify"
+    let board = name == "PcbRunDrc" || name == "StreamIncrementalDrc" || name == "QueryRatsnest" || name == "QueryTraceLengthSkew" || name == "plan.get_derived" || name == "plan.verify" || name == "ExplainConstraint"
     let sheet = name == "SchRunErc" || name == "StreamIncrementalErc" || name == "SchExportNetlist" || name == "SchAnnotate"
     let both = name == "PcbUpdateFromSchematic" || name == "CrossProbe"
     if !board && !sheet && !both { return .None }
@@ -29,6 +32,13 @@ priv fn live(doc: u64, op: str, input: str, mut out: [u8], mut needed: u64) -> O
     // one reply per revision even when callers use different file paths.
     let wires = name == "QueryRatsnest" && v.get_view("docs").is_none()
     let key = if wires && v.get_view("nets").is_none() { "QueryRatsnest" } else { "$name\n$input" }
+    // Nor does the revision tell when the project or the rules on disk change.
+    let from: Option<pcbnew.drc.Beside> = .None
+    if name == "ExplainConstraint" {
+        let read = pcbnew.drc.beside(v)
+        key = "$key\n${read.project}\n${read.legacy}\n${read.rules}\n${read.build}"
+        from = .Some(move read)
+    }
     // An answer also depends on the other open documents it was made from.
     if v.get_view("docs") is .Some(others) && others is .Object { values, .. } {
         for i in 0..values.len() {
@@ -61,6 +71,7 @@ priv fn live(doc: u64, op: str, input: str, mut out: [u8], mut needed: u64) -> O
     if !path.is_empty() { texts.insert(path.clone(), snap.text.clone()) }
     let reply = try {
         if !snap.boards.is_empty() { board_wires(mut snap.boards[0], v)? }
+        else if from is .Some(read) { pcbnew.drc.explain(snap.text, read, v) }
         else if name == "QueryRatsnest" { ratsnest(snap.text, v)? }
         else if name == "QueryTraceLengthSkew" { lengths(snap.text, v)? }
         else if name == "plan.get_derived" { plan_derived(snap.text, v)? }
@@ -332,10 +343,11 @@ priv fn project(v: std.json.Value, name: str, path: str, texts: Map<str, str>) -
     let parts = stem.split("/")
     let pro = "$stem.kicad_pro"
     let settings = open.lookup(pro) ?? (try std.sys.Fs.read_text(pro)).ok() ?? "{}"
+    let said = std.json.Value.parse(settings) ?? .Null
     let out = eeschema.schematic.SchematicProject {
         root_path: root, project_name: parts[parts.len() - 1].clone(), root_uuid: move id, sheets_by_file: move sheets,
         erc_settings: eeschema.schematic.load_erc_settings_from_pro(pro),
-        bus_aliases: eeschema.schematic.project_bus_aliases(std.json.Value.parse(settings) ?? .Null),
+        bus_aliases: eeschema.schematic.project_bus_aliases(said), bus_table: eeschema.schematic.has_bus_table(said),
     }
     out.settle_rule_areas(open)
     out

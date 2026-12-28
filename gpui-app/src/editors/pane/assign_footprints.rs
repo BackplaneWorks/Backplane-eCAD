@@ -578,6 +578,7 @@ fn save_links(mut path: PathBuf, text: &str) -> Result<(), String> {
 fn cmp_links(text: &str) -> Result<HashMap<&str, &str>, String> {
     let mut links = HashMap::new();
     let mut record = None;
+    let mut seen_record = false;
     for line in text.trim_start_matches('\u{feff}').lines().map(str::trim) {
         match line {
             "BeginCmp" if record.is_none() => record = Some((None, None)),
@@ -586,7 +587,14 @@ fn cmp_links(text: &str) -> Result<HashMap<&str, &str>, String> {
                 let Some((Some(reference), Some(id))) = record.take() else {
                     return Err("Incomplete footprint link".into());
                 };
-                if reference == "" || links.insert(reference, id).is_some_and(|old| old != id) {
+                seen_record = true;
+                // KiCad skips empty references (`assign_footprints.cpp:176`) and ignores `[NoRef]`
+                // placeholders emitted by `RecreateCmpFile` for unreferenced footprints; skip both
+                // after checking record completeness so they never conflict or block valid parts.
+                if reference == "" || reference == "[NoRef]" {
+                    continue;
+                }
+                if links.insert(reference, id).is_some_and(|old| old != id) {
                     return Err(format!("Missing or conflicting reference '{reference}'"));
                 }
             }
@@ -605,7 +613,7 @@ fn cmp_links(text: &str) -> Result<HashMap<&str, &str>, String> {
             }
         }
     }
-    if record.is_some() || links.is_empty() {
+    if record.is_some() || !seen_record {
         return Err("Expected complete BeginCmp and EndCmp records".into());
     }
     Ok(links)
@@ -829,6 +837,8 @@ impl KicadBloodPane {
         Ok((assign, folder))
     }
     fn write_assign(&mut self) -> Result<(), String> {
+        // No agent changes a sheet between this reading and the writing below.
+        let _turn = crate::engine::person_turn();
         let sheets = self.sheets_now()?;
         let Some(assign) = &self.assign else { return Ok(()) };
         let edits = assign.written(&sheets)?;

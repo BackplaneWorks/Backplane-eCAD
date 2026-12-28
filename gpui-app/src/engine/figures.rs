@@ -115,6 +115,9 @@ fn closed(v: &[XY], arcs: &[(Sexpr, Vec<XY>)]) -> Sexpr {
     list("pts", out)
 }
 fn figure(n: &Sexpr) -> Option<Figure> {
+    figure_with(n, false)
+}
+fn figure_with(n: &Sexpr, legacy_dpi: bool) -> Option<Figure> {
     Some(match n.key() {
         "dimension" => Figure::Dimension(Box::new(Dimension::read(n)?)),
         "gr_line" => Figure::Line(n.xy("start")?, n.xy("end")?),
@@ -128,7 +131,7 @@ fn figure(n: &Sexpr) -> Option<Figure> {
             let [a, b] = box_bounds(n.xy("start")?, n.xy("end")?, swap);
             Figure::Rect(a, b)
         }
-        "image" => Figure::Picture(Box::new(pictures::box_of(n)?)),
+        "image" => Figure::Picture(Box::new(pictures::box_of_for(n, legacy_dpi)?)),
         "table" => Figure::Table(Box::new(plates::table_box(n)?)),
         "gr_circle" => Figure::Circle(n.xy("center")?, n.xy("end")?),
         "gr_arc" => Figure::Arc(n.xy("start")?, n.xy("mid")?, n.xy("end")?),
@@ -276,6 +279,7 @@ fn allowed(new: &Figure, was: impl Fn() -> Option<Figure>) -> R<()> {
 impl Doc {
     /// By item, as those in a footprint all go by its id.
     pub(super) fn read_dimensions(&self) -> HashMap<u32, Dimension> {
+        let plain = self.plain_pens();
         let mut out = HashMap::new();
         // Those in a footprint may have no id of their own, or that of another copy, so they are counted off.
         let mut open: Option<(u32, std::vec::IntoIter<Sexpr>)> = None;
@@ -290,7 +294,7 @@ impl Doc {
                 }
                 open.as_mut().and_then(|(_, inside)| inside.next())
             };
-            out.extend(n.and_then(|n| Some((i as u32, Dimension::read(&n)?))));
+            out.extend(n.and_then(|n| Some((i as u32, Dimension::read_as(&n, plain)?))));
         }
         out
     }
@@ -342,13 +346,16 @@ impl Doc {
         let n = self.expression(self.get(id)?)?;
         let width = n.get("stroke").and_then(|s| s.get("width")).and_then(|w| w.num(0)).unwrap_or(0.);
         let layer = n.get("layer").or(n.get("layers")).map(|l| l.arg(0)).unwrap_or_default();
-        Ok(figure(&n).map(|figure| Drawn { figure, layer, width }))
+        let dimension = Dimension::read_as(&n, self.plain_pens()).map(|d| Figure::Dimension(Box::new(d)));
+        let legacy_dpi = self.is_legacy_picture_dpi();
+        Ok(dimension.or_else(|| figure_with(&n, legacy_dpi)).map(|figure| Drawn { figure, layer, width }))
     }
     /// New points for an item, and a second one like it with `also`.
     pub(super) fn redraw(&self, id: u64, figure: &Figure, also: Option<&Figure>) -> R<Batch> {
         let mut n = self.expression(self.get(id)?)?;
+        let legacy_dpi = self.is_legacy_picture_dpi();
         for new in [Some(figure), also].into_iter().flatten() {
-            allowed(new, || self::figure(&n))?;
+            allowed(new, || figure_with(&n, legacy_dpi))?;
         }
         let mut batch = Batch::default();
         if let Some(also) = also {

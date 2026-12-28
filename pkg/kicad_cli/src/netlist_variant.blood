@@ -53,8 +53,8 @@ pub fn variants_of(model: eeschema.erc.Model, project: str, path: str, home: Opt
     move v
 }
 
-/// A variant's description; nothing when the schematic has no such variant.
-pub fn Variants.about(v: Variants, name: str) -> Option<str> { if name.is_empty() { .None } else { v.listed.lookup(name) } }
+/// A variant's description; nothing when the schematic has no such variant, or KiCad's name for none is asked for.
+pub fn Variants.about(v: Variants, name: str) -> Option<str> { if name.is_empty() || name == "< Default >" { .None } else { v.listed.lookup(name) } }
 
 /// The change that a variant makes to one use of a symbol or sheet. The last one of a name counts.
 priv fn change_of(changes: [Change], name: str, path: str) -> Option<Change> {

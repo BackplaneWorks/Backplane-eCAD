@@ -1065,6 +1065,27 @@ test "a sheet goes by what its name shows, in paths, nets and reports" {
     assert told.contains("\"x\": 120")
 }
 
+priv fn sheet_of(id: str, name: str, file: str, y: str) -> str {
+    "(sheet (at 100 $y) (size 20 10) (uuid $id) ${property("Sheetname", name)} ${property("Sheetfile", file)})"
+}
+
+priv fn label_id(m: Model, sheet: u64) -> str { "\"uuid\": \"${id_from_name("${m.sheets[sheet].screen}/~l0")}\"" }
+
+test "items saved without a uuid get one in the report, the same each time" {
+    let m = Model.build([Screen.parse("a.kicad_sch", "(kicad_sch (version 20200512) (paper A4) (lib_symbols) (label \"N\" (at 0 0 0)) (label \"M\" (at 0 20 0)))")?], Settings.new(), "a")
+    let s = Settings.new()
+    let told = report(m, s, check(m, s)).json(m, s, "a.kicad_sch", "", "")
+    assert told.contains("\"uuid_path\": \"/${id_from_name("0/~root")}\"") && !told.contains("~")
+    assert told.contains("\"uuid\": \"${id_from_name("0/~l0")}\"") && told.contains("\"uuid\": \"${id_from_name("0/~l1")}\"")
+    // Items of two files differ, those of one file used twice do not.
+    let head = "(kicad_sch (version 20200512) (paper A4) (lib_symbols)"
+    let top = Screen.parse("a.kicad_sch", "$head ${sheet_of("s1", "one", "b.kicad_sch", "10")} ${sheet_of("s2", "two", "b.kicad_sch", "30")} ${sheet_of("s3", "three", "c.kicad_sch", "50")})")?
+    let deep = Model.build([move top, Screen.parse("b.kicad_sch", "$head (label \"N\" (at 0 0 0)))")?, Screen.parse("c.kicad_sch", "$head (label \"M\" (at 0 0 0)))")?], Settings.new(), "a")
+    let more = report(deep, s, check(deep, s)).json(deep, s, "a.kicad_sch", "", "")
+    assert deep.sheets[1].screen == deep.sheets[2].screen && deep.sheets[3].screen != deep.sheets[1].screen
+    assert more.contains(label_id(deep, 1)) && more.contains(label_id(deep, 3)) && label_id(deep, 1) != label_id(deep, 3) && !more.contains("~")
+}
+
 test "a library text asks its library symbol and the sheet, and is marked where it stands" {
     let lib = r#"(lib_symbols (symbol "t:P" (property "Reference" "R") (property "Value" "V") (symbol "P_1_1" (text "${VALUE} ${#}" (at 1 2 0)) (text "${UNIT}" (at 1 3 0)) (text "${UNIT}" (at 1 4 0)) (pin passive line (at 0 0 0) (length 0) (name "A") (number "1")))))"#
     let one = "(symbol (lib_id \"t:P\") (at 40 50 0) (unit 1) (uuid c1) ${property("Reference", "R1")} ${property("Value", "v")})"

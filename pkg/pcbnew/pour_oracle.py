@@ -1,5 +1,5 @@
 """Compares refilled pours with KiCad's on random boards whose zones, rule areas and copper polygons have arcs among their sides.
-pour_oracle.py KICAD_CLI PROBE BOARDS SEED. PROBE is zone_probe.rebuilt. Needs shapely. DUMP=dir keeps the boards.
+pour_oracle.py KICAD_CLI PROBE BOARDS SEED. Build PROBE with blood build zone_probe.rebuilt.main -o PROBE. Needs shapely. DUMP=dir keeps the boards.
 WITHOUT=arcs,hatch,smooth,keepout,poly,wide,inner,custom,fp,thermal leaves those things out.
 A pour differs when more than 0.0005 mm2 of it is in one program's copper only."""
 import json, math, os, random, re, subprocess, sys, tempfile, uuid

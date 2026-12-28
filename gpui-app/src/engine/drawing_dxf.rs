@@ -253,17 +253,21 @@ impl Making<'_, '_> {
                     let [a, b] = [50, 51].map(|c| number(d, c).unwrap_or(0.).to_radians());
                     Some((a, (b - a).rem_euclid(TAU))).filter(|t| t.1 > 1e-9)
                 };
-                round(c, [r, 0.], [0., r], turn, &flat).into_iter().for_each(|s| put(self.out, s, width));
+                round_entity(c, [r, 0.], [0., r], turn, &flat).into_iter().for_each(|s| put(self.out, s, width));
             }
             "ELLIPSE" => {
-                // Its places are the world's; the normal only says which way it goes round.
+                // DXF gives the major axis in world coordinates. Project the
+                // minor axis (normal × major) only after the 3D cross product.
                 let m = place(d, 11);
-                let down = if number(d, 230).unwrap_or(1.) < 0. { -1. } else { 1. };
-                let k = number(d, 40).unwrap_or(1.) * down;
+                let mz = number(d, 31).unwrap_or(0.);
+                let [nx, ny] = place(d, 210);
+                let nz = number(d, 230).filter(|&z| nx != 0. || ny != 0. || z != 0.).unwrap_or(1.);
+                let k = number(d, 40).unwrap_or(1.) / nx.hypot(ny).hypot(nz);
+                let minor = [(ny * mz - nz * m[1]) * k, (nz * m[0] - nx * mz) * k];
                 let (a, b) = (number(d, 41).unwrap_or(0.), number(d, 42).unwrap_or(TAU));
                 let turn = (b - a).rem_euclid(TAU);
                 let turn = (turn > 1e-9 && turn < TAU - 1e-9).then_some((a, turn));
-                round(place(d, 10), m, [-m[1] * k, m[0] * k], turn, &map).into_iter().for_each(|s| put(self.out, s, width));
+                round_entity(place(d, 10), m, minor, turn, &map).into_iter().for_each(|s| put(self.out, s, width));
             }
             "HATCH" => match hatch::read(d, &flat, MOST.saturating_sub(self.out.pieces.len())) {
                 Ok(shapes) => for shape in shapes {
@@ -371,6 +375,10 @@ impl Making<'_, '_> {
                     }
                 }
                 if self.out.pieces.len() == before {
+                    if e.kind == "DIMENSION" && let Some(dim) = measurement(d, &map) {
+                        put(self.out, Shape::Dimension(Box::new(dim)), width);
+                        return;
+                    }
                     *self.out.left_out.entry("dimensions without graphics".into()).or_default() += 1;
                 }
             }
@@ -433,6 +441,78 @@ impl Making<'_, '_> {
     }
 }
 
+/// Recover measured geometry from world coordinates when the picture is missing.
+/// The optional text midpoint is in the entity's own coordinate system.
+fn measurement(d: &[Pair], map: &Map) -> Option<dimensions::Dimension> {
+    use dimensions::{Kind, Style};
+    let code = number(d, 70)? as i32 & 15;
+    let kind = match code {
+        0 => Kind::Orthogonal,
+        1 | 3 => Kind::Aligned,
+        4 => Kind::Radial,
+        _ => return None,
+    };
+    // A tilted plane, oblique extension lines or a sheared block would
+    // change the measured direction. Leave these in the import report.
+    let scale = map.even()?;
+    if [210, 220, 52].iter().any(|&k| number(d, k).unwrap_or(0.) != 0.) {
+        return None;
+    }
+    let point = |k| Some(map.at([number(d, k)?, number(d, k + 10)?]));
+    // For radius and diameter, 15 is on the rim and 10 is the centre
+    // or the opposite rim respectively. Linear dimensions use 13 and 14.
+    let (a, b) = if code >= 3 { (point(10)?, point(15)?) } else { (point(13)?, point(14)?) };
+    let mut dim = Style::default().start(kind, "", a);
+    dim.end = b;
+    if code >= 3 {
+        if kind == Kind::Radial {
+            if let Some(length) = number(d, 40).filter(|v| *v >= 0.) {
+                dim.leader = length * scale;
+            }
+            dim = dim.drawn(b, None);
+        } else {
+            // A zero-height aligned dimension measures the entire diameter.
+            dim.prefix = "⌀".into();
+            dim.place = dimensions::INLINE;
+        }
+        if let (Some(x), Some(y)) = (number(d, 11), number(d, 21)) {
+            dim.place = dimensions::MANUAL;
+            dim.words.at = map.after(plane(d)).at([x, y]);
+        }
+    } else if kind == Kind::Aligned {
+        dim.reach(point(10)?);
+    } else {
+        let bar = point(10)?;
+        let (sin, cos) = number(d, 50).unwrap_or(0.).to_radians().sin_cos();
+        let [xx, xy, yx, yy, ..] = map.0;
+        let (dx, dy) = (xx * cos + yx * sin, xy * cos + yy * sin);
+        if dx.abs().min(dy.abs()) > 1e-9 * dx.hypot(dy) {
+            return None;
+        }
+        dim.upright = dy.abs() > dx.abs();
+        let axis = if dim.upright { 0 } else { 1 };
+        dim.height = bar[axis] - a[axis];
+    }
+    if dim.measure() <= 0. {
+        return None;
+    }
+    dim.units = 2;
+    dim.short = true;
+    let label = word(d, 1);
+    if !label.is_empty() && label != "<>" {
+        dim.unit_style = 0;
+        dim.prefix.clear();
+        if let Some((pre, post)) = label.split_once("<>") {
+            dim.prefix = letters(pre, false);
+            dim.suffix = letters(post, false);
+        } else {
+            dim.instead = Some(letters(label, false));
+        }
+    }
+    dim.settle();
+    Some(dim)
+}
+
 fn segment(a: XY, b: XY, bulge: f64, map: &Map, mut emit: impl FnMut(Bit)) {
     let long = far(a, b);
     // The bulge is the height of the arc over half its chord, to the right of the way.
@@ -447,6 +527,22 @@ fn segment(a: XY, b: XY, bulge: f64, map: &Map, mut emit: impl FnMut(Bit)) {
     } else {
         curves(a, top, b).iter().for_each(|c| emit(c.map(|p| map.at(p))));
     }
+}
+
+/// Keep individual ellipses editable. Hatch boundaries still need curve segments.
+fn round_entity(c: XY, x: XY, y: XY, turn: Option<(f64, f64)>, map: &Map) -> Vec<Shape> {
+    let all = map.after(Map([x[0], x[1], y[0], y[1], c[0], c[1]]));
+    let [a, b, d, e, cx, cy] = all.0;
+    if all.even().is_none() && let Some(mut oval) = ellipse_axes([cx, cy], [a, b], [d, e]) {
+        if let Some((start, sweep)) = turn {
+            // KiCad sweeps forward. A reflection exchanges the two endpoints.
+            let t = if a * e < b * d { start + sweep } else { start };
+            let from = oval.angle_to(all.at([t.cos(), t.sin()]), 0.).rem_euclid(360.);
+            oval.part = Some([from, (from + sweep.to_degrees()).rem_euclid(360.)]);
+        }
+        return vec![Shape::Ellipse(oval)];
+    }
+    round(c, x, y, turn, map)
 }
 
 /// A circle or an ellipse with these half axes, or the part of it from an angle on.

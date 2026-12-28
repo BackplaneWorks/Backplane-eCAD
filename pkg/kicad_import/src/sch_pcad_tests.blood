@@ -64,3 +64,44 @@ test "P-CAD children avoid the output root and each other after filename sanitiz
         assert links[i] == leaf && d.sheets[i+1].file == leaf
     }
 }
+
+test "P-CAD bus_entry defaults toward-Y on unknown orient and title_block omits empty fields" {
+    let source = r#"ACCEL_ASCII "test"
+(asciiHeader (fileUnits mil))
+(schematicDesign "test"
+ (schDesignHeader (workspaceSize 11000 8500)
+   (designInfo (fieldSet "F"
+     (fieldDef "Title" "")
+     (fieldDef "Company Name" "")
+     (fieldDef "Organization" "Acme")
+     (fieldDef "Author" ""))))
+ (sheet "Main"
+   (bus "B1" (pt 1900 1900) (pt 1900 1500))
+   (busEntry (busNameRef "B1") (pt 2000 2000))))"#
+    let d = read_pcad_sch(std.bytes.of_str(source),"test.sch","test")?
+    let (has_tb, has_be) = (false, false)
+    for x in d.sheets[0].items {
+        if x.is("title_block") {
+            let txt = x.pretty()
+            assert txt.contains("(company \"Acme\")") && !txt.contains("(title ") && !txt.contains("(comment ")
+            has_tb = true
+        }
+        if x.is("bus_entry") {
+            assert x.value("size",0) == "-2.54" && x.value("size",1) == "2.54"
+            has_be = true
+        }
+    }
+    assert has_tb && has_be
+
+    // designInfo directly under schematicDesign (outside schDesignHeader) is still collected,
+    // and compInst with missing compRef warns instead of falling back to symbolDef.
+    let s2 = r#"ACCEL_ASCII "test"
+(library "L" (symbolDef "S" (pin (pinNum 1) (pt 0 0) (pinLength 100))))
+(netlist "N" (compInst "U1" (originalName "S")))
+(schematicDesign "T"
+ (designInfo (fieldSet "F" (fieldDef "Title" "Direct")))
+ (sheet "Main" (symbol (symbolRef "S") (refDesRef "U1") (pt 100 100))))"#
+    let d2 = read_pcad_sch(std.bytes.of_str(s2),"test.sch","test")?
+    assert d2.sheets[0].items.any({ x => x.is("title_block") && x.pretty().contains("(title \"Direct\")") })
+    assert d2.warnings.any({ w => w == "Symbol definition 'S' for 'U1' not found." })
+}

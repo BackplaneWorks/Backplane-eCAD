@@ -7,14 +7,14 @@ namespace kicad_cli.step
 pub struct FlexBoard { name: str, layout: pcbnew.structure.Structure, input: pcbnew.fold_body.Input, solids: Vec<pcbnew.fold_body.Solid>, rigid: Option<[f64; 3]> = .None }
 
 /// The board from its text and its construction, as KiCad exports it. `fold` is the share of each bend's angle,
-/// or nothing for the flat board. The origin is the drill origin when that is asked for.
-pub fn flex_board(board: kicad_cli.model.BoardModel, src: str, s: pcbnew.structure.Structure, fold: Option<f64>, drill_origin: bool) -> FlexBoard fails { pcbnew.structure.Bad } {
+/// or nothing for the flat board. The origin is the drill origin when that is asked for. `cut_vias` drills vias through the body.
+pub fn flex_board(board: kicad_cli.model.BoardModel, src: str, s: pcbnew.structure.Structure, fold: Option<f64>, drill_origin: bool, cut_vias: bool = false) -> FlexBoard fails { pcbnew.structure.Bad } {
     let b = pcbnew.board.parse(src) catch { pcbnew.board.Bad { why } => fail pcbnew.structure.Bad { why } }
     let part = fold ?? 0.0
     let input = pcbnew.fold_body.Input {
         fold: pcbnew.rigid_flex.Fold { folded: fold.is_some(), fraction: part }
         body_mm: kicad_cli.models3d_glb.body_nm(board).to_f64() * 0.000001
-        cutouts: pcbnew.fold_body.cutouts(b)
+        cutouts: pcbnew.fold_body.cutouts(b, cut_vias)
         origin: if drill_origin { pcbnew.polygon.point(board.aux_x, board.aux_y) } else { pcbnew.polygon.point(0, 0) }
     }
     let solids = pcbnew.fold_body.solids(s, input)?

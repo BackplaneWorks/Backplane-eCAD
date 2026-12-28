@@ -155,8 +155,182 @@ impl Groups {
         out
     }
 
+    pub(super) fn is_group(&self, id: u64) -> bool {
+        self.count.contains_key(&id)
+    }
+
     pub(super) fn contains_member(&self, id: u64) -> bool {
         self.parent.contains_key(&id)
+    }
+
+    /// The highest group containing `id` strictly below `entered` (whose direct parent is
+    /// `entered`, or whose parent is `None` when `entered` is `None`), or `None` if `id` is a
+    /// direct member of `entered` or not inside any group below `entered`.
+    /// Matches KiCad's `PCB_GROUP::TopLevelGroup(item, m_enteredGroup)`.
+    pub(super) fn child_group_in(&self, id: u64, entered: Option<u64>) -> Option<u64> {
+        let mut cur = id;
+        let mut last_group = None;
+        for _ in 0..=self.count.len() {
+            let Some(&p) = self.parent.get(&cur) else {
+                return if entered.is_none() { last_group } else { None };
+            };
+            if entered == Some(p) {
+                return last_group;
+            }
+            last_group = Some(p);
+            cur = p;
+        }
+        None
+    }
+
+    /// Promote selected items to their highest group strictly below `entered` (outermost group
+    /// when `entered` is `None`), expanding each promoted group to its leaf items while leaving
+    /// direct members of `entered` (and ungrouped items) as-is.
+    /// Deduplicates candidate groups so touching selection of a large group runs in O(N).
+    pub(super) fn promote_in_group(
+        &self,
+        ids: &[u64],
+        entered: Option<u64>,
+        owner: impl Fn(u64) -> Option<u64>,
+    ) -> Vec<u64> {
+        if self.count.is_empty() {
+            return ids.to_vec();
+        }
+        let children = self.children_map();
+        let mut checked_groups: HashSet<u64> = HashSet::new();
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for &id in ids {
+            let check = owner(id).unwrap_or(id);
+            if let Some(sub) = self.child_group_in(check, entered) {
+                if !checked_groups.insert(sub) {
+                    continue;
+                }
+                for (leaf, _) in self.leaves_with_depth_from(&children, sub) {
+                    if seen.insert(leaf) {
+                        out.push(leaf);
+                    }
+                }
+            } else if seen.insert(id) {
+                out.push(id);
+            }
+        }
+        out
+    }
+
+    fn children_map(&self) -> HashMap<u64, Vec<u64>> {
+        let mut children: HashMap<u64, Vec<u64>> = HashMap::new();
+        for (&m, &p) in &self.parent {
+            children.entry(p).or_default().push(m);
+        }
+        children.values_mut().for_each(|v| v.sort_unstable());
+        children
+    }
+
+    fn leaves_with_depth_from(
+        &self,
+        children: &HashMap<u64, Vec<u64>>,
+        gid: u64,
+    ) -> Vec<(u64, usize)> {
+        let mut seen = HashSet::new();
+        let mut stack = vec![(gid, 0usize)];
+        let mut out = Vec::new();
+        while let Some((cur, d)) = stack.pop() {
+            if !seen.insert(cur) {
+                continue;
+            }
+            if self.count.contains_key(&cur) {
+                if let Some(kids) = children.get(&cur) {
+                    for &k in kids.iter().rev() {
+                        stack.push((k, d + 1));
+                    }
+                }
+            } else {
+                out.push((cur, d));
+            }
+        }
+        out
+    }
+
+    /// Each leaf under `gid` paired with its ancestor group count up to and including `gid`
+    /// (1 for a direct member of `gid`, 2 for a member of a child group of `gid`, etc.) so each
+    /// leaf's bounding box can be inflated by `0.25 mm * depth` before merging (`pcb_group.cpp:366-380`).
+    #[cfg(test)]
+    pub(super) fn leaves_with_depth(&self, gid: u64) -> Vec<(u64, usize)> {
+        let children = self.children_map();
+        self.leaves_with_depth_from(&children, gid)
+    }
+
+    /// Contained (`!touching`) marquee/lasso group filter (`pcb_selection_tool.cpp:1789-1824`):
+    /// for any item belonging to a group `G` strictly below `entered`, keep `G`'s leaves ONLY if
+    /// every leaf of `G` is present in `ids` AND `group_fits(G, &leaves_with_depth)` holds
+    /// (merging each leaf's box inflated by `0.25 mm` per ancestor level); otherwise drop the
+    /// item so neither `G` nor a partial member is selected.
+    /// Deduplicates each candidate group `G` before traversal so `group_fits` runs at most once
+    /// per distinct group (both accepted and rejected).
+    pub(super) fn promote_contained_in_group(
+        &self,
+        ids: &[u64],
+        entered: Option<u64>,
+        owner: impl Fn(u64) -> Option<u64>,
+        group_fits: impl Fn(u64, &[(u64, usize)]) -> bool,
+    ) -> Vec<u64> {
+        if self.count.is_empty() {
+            return ids.to_vec();
+        }
+        let contained: HashSet<u64> = ids
+            .iter()
+            .copied()
+            .flat_map(|id| [id, owner(id).unwrap_or(id)])
+            .collect();
+        let children = self.children_map();
+        let mut checked_groups: HashSet<u64> = HashSet::new();
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for &id in ids {
+            let check = owner(id).unwrap_or(id);
+            if let Some(sub) = self.child_group_in(check, entered) {
+                if !checked_groups.insert(sub) {
+                    continue;
+                }
+                let leaves = self.leaves_with_depth_from(&children, sub);
+                if !leaves.is_empty()
+                    && leaves.iter().all(|(l, _)| contained.contains(l))
+                    && group_fits(sub, &leaves)
+                {
+                    for (leaf, _) in leaves {
+                        if seen.insert(leaf) {
+                            out.push(leaf);
+                        }
+                    }
+                }
+            } else if seen.insert(id) {
+                out.push(id);
+            }
+        }
+        out
+    }
+
+    /// Resolve the single group strictly below `entered` to enter for `EnterGroup`.
+    /// Handles `Outer = { Inner = { A, B } }` (coincident leaf sets) by entering `Outer` first
+    /// when `entered == None`, then `Inner` when `entered == Some(Outer)`.
+    pub(super) fn enter_target(&self, ids: &[u64], entered: Option<u64>) -> Option<u64> {
+        let &first = ids.first()?;
+        let target = if self.is_group(first) && entered != Some(first) {
+            self.child_group_in(first, entered).unwrap_or(first)
+        } else {
+            self.child_group_in(first, entered)?
+        };
+        let leaves: HashSet<u64> = self.leaves(&[target]).into_iter().collect();
+        let selected: HashSet<u64> = ids.iter().copied().collect();
+        if !leaves.is_empty()
+            && selected.iter().all(|id| *id == target || leaves.contains(id))
+            && (selected.contains(&target) || leaves.iter().all(|l| selected.contains(l)))
+        {
+            Some(target)
+        } else {
+            None
+        }
     }
 
     fn locked_parent(&self, mut id: u64, locked: impl Fn(u64) -> bool) -> Option<u64> {
@@ -312,6 +486,103 @@ mod tests {
         assert_eq!(g.locked_parent(1, |_| true), Some(2));
         g.parent.insert(3, 2);
         assert_eq!(g.locked_parent(1, |_| false), None);
+    }
+
+    #[test]
+    fn nested_group_promotion_respects_entered_group_and_owner() {
+        // Outer(20) = { Inner(10) = { A(1), B(2) }, D(3) }, loose C(4)
+        let mut g = Groups {
+            parent: HashMap::from([(1, 10), (2, 10), (10, 20), (3, 20)]),
+            count: HashMap::from([(10, 2), (20, 2)]),
+            ..Default::default()
+        };
+        assert!(g.is_group(10));
+        assert!(g.is_group(20));
+        assert!(!g.is_group(1));
+        assert!(!g.is_group(99));
+
+        // Outside any entered group (None): clicking A(1) or D(3) promotes to Outer(20) -> [1, 2, 3].
+        assert_eq!(g.child_group_in(1, None), Some(20));
+        assert_eq!(g.child_group_in(3, None), Some(20));
+        assert_eq!(g.child_group_in(4, None), None);
+        let mut top_a = g.promote_in_group(&[1], None, |_| None);
+        top_a.sort_unstable();
+        assert_eq!(top_a, vec![1, 2, 3]);
+        assert_eq!(g.promote_in_group(&[4], None, |_| None), vec![4]);
+        assert_eq!(g.enter_target(&[1, 2, 3], None), Some(20));
+
+        // Inside Outer(20): clicking A(1) promotes to Inner(10) -> [1, 2]; clicking D(3) stays [3].
+        assert_eq!(g.child_group_in(1, Some(20)), Some(10));
+        assert_eq!(g.child_group_in(3, Some(20)), None);
+        assert_eq!(g.child_group_in(4, Some(20)), None);
+        assert_eq!(g.promote_in_group(&[1], Some(20), |_| None), vec![1, 2]);
+        assert_eq!(g.promote_in_group(&[3], Some(20), |_| None), vec![3]);
+        assert_eq!(g.enter_target(&[1, 2], Some(20)), Some(10));
+        // Pad 101 owned by A(1) inside Outer(20) also promotes to Inner(10) -> [1, 2].
+        assert_eq!(
+            g.promote_in_group(&[101], Some(20), |id| (id == 101).then_some(1)),
+            vec![1, 2]
+        );
+        // Inside Inner(10): clicking A(1) stays [1].
+        assert_eq!(g.child_group_in(1, Some(10)), None);
+        assert_eq!(g.promote_in_group(&[1], Some(10), |_| None), vec![1]);
+        assert_eq!(g.enter_target(&[1, 2], Some(10)), None);
+
+        // Coincident leaf sets: Outer(20) = { Inner(10) = { A(1), B(2) } }.
+        let solo = Groups {
+            parent: HashMap::from([(1, 10), (2, 10), (10, 20)]),
+            count: HashMap::from([(10, 2), (20, 1)]),
+            ..Default::default()
+        };
+        assert_eq!(solo.enter_target(&[1, 2], None), Some(20));
+        assert_eq!(solo.enter_target(&[1, 2], Some(20)), Some(10));
+        assert_eq!(solo.enter_target(&[1, 2], Some(10)), None);
+
+        // Contained marquee/lasso mode (`pcb_selection_tool.cpp:1789-1824`):
+        // Per-leaf ancestor depth: A(1), B(2) under Outer(20) have depth 2; direct D(3) has depth 1.
+        let mut depths = g.leaves_with_depth(20);
+        depths.sort_unstable();
+        assert_eq!(depths, vec![(1, 2), (2, 2), (3, 1)]);
+        assert_eq!(g.promote_contained_in_group(&[1], None, |_| None, |_, _| true), Vec::<u64>::new());
+        assert_eq!(g.promote_contained_in_group(&[1, 2], None, |_| None, |_, _| true), Vec::<u64>::new());
+        assert_eq!(g.promote_contained_in_group(&[1, 4], None, |_| None, |_, _| true), vec![4]);
+        let mut full_outer = g.promote_contained_in_group(&[1, 2, 3], None, |_| None, |_, _| true);
+        full_outer.sort_unstable();
+        assert_eq!(full_outer, vec![1, 2, 3]);
+        // Even if all leaves are inside a concave lasso, if the inflated group box crosses a notch
+        // (`group_fits` returns false), the group is excluded.
+        assert_eq!(g.promote_contained_in_group(&[1, 2, 3], None, |_| None, |_, _| false), Vec::<u64>::new());
+        // Inside Outer(20): {A, B} is full Inner -> kept; {A} alone is partial Inner -> dropped; D is direct -> kept.
+        assert_eq!(g.promote_contained_in_group(&[1], Some(20), |_| None, |_, _| true), Vec::<u64>::new());
+        assert_eq!(g.promote_contained_in_group(&[1, 2], Some(20), |_| None, |_, _| true), vec![1, 2]);
+        assert_eq!(g.promote_contained_in_group(&[3], Some(20), |_| None, |_, _| true), vec![3]);
+
+        // 500-member group invokes `group_fits` exactly once (both accepted and rejected).
+        let big_ids: Vec<u64> = (1..=500).collect();
+        let big = Groups {
+            parent: big_ids.iter().map(|&id| (id, 9000)).collect(),
+            count: HashMap::from([(9000, 500)]),
+            ..Default::default()
+        };
+        let calls_accept = std::cell::Cell::new(0usize);
+        let got_big = big.promote_contained_in_group(&big_ids, None, |_| None, |_, _| {
+            calls_accept.set(calls_accept.get() + 1);
+            true
+        });
+        assert_eq!(got_big.len(), 500);
+        assert_eq!(calls_accept.get(), 1);
+        let calls_reject = std::cell::Cell::new(0usize);
+        let got_rej = big.promote_contained_in_group(&big_ids, None, |_| None, |_, _| {
+            calls_reject.set(calls_reject.get() + 1);
+            false
+        });
+        assert!(got_rej.is_empty());
+        assert_eq!(calls_reject.get(), 1);
+
+        // Cyclic group does not hang.
+        g.parent.insert(20, 10);
+        assert_eq!(g.child_group_in(1, Some(999)), None);
+        assert_eq!(g.child_group_in(1, None), None);
     }
 
     #[test]

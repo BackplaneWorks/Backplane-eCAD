@@ -142,7 +142,15 @@ priv fn protected_delta(actor_id: str,base_seq: u64,r: Request,reg: pcbnew.coedi
                     vias.push(i)
                     continue
                 }
-                d.push_item(item_delta(r.world[i], r.world_ids[i], ""))
+                let edit = item_delta(r.world[i], r.world_ids[i], "")
+                for c in r.flat {
+                    if c.first != i { continue }
+                    edit.kind = "arc"
+                    for part in envelope(PairLeg { span:r.world[i],mid:.Some(c.mid) }) {
+                        edit.bbox = edit.bbox.union(item_delta(part,r.world_ids[i],"").bbox)
+                    }
+                }
+                d.push_item(edit)
             }
             created = r.path.clone()
             let next: u64 = 0
@@ -336,7 +344,7 @@ priv fn commit_route_with_fills(mut doc: kicad_doc.Document, prior: Vec<pcbnew.c
         } else if item.op == .Delete {
             let .Some(old) = kicad_doc.item(doc, item.uuid) else { return "MISSING_ITEM" }
             let text = old.fields.lookup("sexpr") ?? ""
-            if !text.starts_with("(segment") || text.contains("(locked") { return "INVALID_ITEM" }
+            if !text.starts_with(if item.kind == "arc" { "(arc" } else { "(segment" }) || text.contains("(locked") { return "INVALID_ITEM" }
             edits.push(kicad_doc.Edit { id: item.uuid.clone(), value: .None })
         } else {
             if kicad_doc.item(doc, item.uuid).is_some() { return "UUID_CONFLICT" }

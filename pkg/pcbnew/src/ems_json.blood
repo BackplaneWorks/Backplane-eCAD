@@ -190,7 +190,9 @@ priv fn Reading.unexpected(r: Reading, b: [u8], s: Sign, place: str, wanted: str
 }
 
 /// Checks a text and gives how many of its bytes the first value takes, with what is before it.
-fn json_end(b: [u8]) -> u64 fails { Bad } {
+fn json_end(b: [u8]) -> u64 fails { Bad } { json_read(b)?.at }
+
+priv fn json_read(b: [u8]) -> Reading fails { Bad } {
     let r = Reading {}
     // Whether each list or object that is open is a list.
     let open: Vec<bool> = []
@@ -224,7 +226,7 @@ fn json_end(b: [u8]) -> u64 fails { Bad } {
         }
         // A value has ended, and with it perhaps what it is in.
         while whole {
-            if open.is_empty() { return r.at }
+            if open.is_empty() { return r }
             let list = open[open.len() - 1]
             s = r.sign(b)
             if s is .Comma {
@@ -241,6 +243,25 @@ fn json_end(b: [u8]) -> u64 fails { Bad } {
             }
         }
     }
+}
+
+/// Returns nlohmann::json 3.x's exact parse error message if `b` fails JSON parsing
+/// (including trailing tokens after the first value), or None.
+pub fn json_error(b: [u8]) -> Option<str> {
+    let r = json_read(b) catch { Bad { why } => return .Some(why) }
+    let s = r.sign(b)
+    if !(s is .End) {
+        return .Some(r.unexpected(b, s, "value", "end of input").why)
+    }
+    .None
+}
+
+test "ems_json json_error reports trailing tokens like nlohmann::json" {
+    assert json_error(std.bytes.of_str("{}  \n\t ").view_of()) is .None
+    assert json_error(std.bytes.of_str("{}").view_of()) is .None
+    assert json_error(std.bytes.of_str("{} {}").view_of()) == .Some("[json.exception.parse_error.101] parse error at line 1, column 4: syntax error while parsing value - unexpected '{'; expected end of input")
+    assert json_error(std.bytes.of_str("{} trailing").view_of()) == .Some("[json.exception.parse_error.101] parse error at line 1, column 6: syntax error while parsing value - invalid literal; last read: '{} tra'; expected end of input")
+    assert json_error(std.bytes.of_str(r#"{"parts":[]} junk"#).view_of()) == .Some("[json.exception.parse_error.101] parse error at line 1, column 14: syntax error while parsing value - invalid literal; last read: '\"parts\":[]} j'; expected end of input")
 }
 
 priv fn key(mut r: Reading, b: [u8], s: Sign) fails { Bad } {

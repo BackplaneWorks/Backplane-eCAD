@@ -295,6 +295,7 @@ fn BoardPlot.curve_of(b: BoardPlot, i: u64, part: u64) -> Option<(P, P, P, P)> {
 fn BoardPlot.dashes(b: BoardPlot, i: u64, form: str, part: u64, style: str, cuts: (i64, i64)) -> Vec<Seg> fails { Unsupported } {
     let width = b.d.length(b.d.kid(i, "stroke"), "width")
     if width <= 0 && !b.is_filled(i, form, width, b.d.layers(i, b.copper).has(EDGE_CUTS)) { width = 100000 }
+    if part != 18446744073709551615 { width = scaled(width, b.parts[part].scale) }
     // On a filled one without a width the dashes have no length.
     if width <= 0 { return [] }
     let steps = b.dash_steps(style, width)
@@ -312,7 +313,10 @@ fn BoardPlot.dashes(b: BoardPlot, i: u64, form: str, part: u64, style: str, cuts
         dash_arc(steps, style, b.placed(part, e), o, 360.0, mut out)
     } else if form == "arc" {
         let (from, m, to, z) = b.arc_of(i, part)
-        if is_straight(from, m, to, whole_center(from, m, to)) { fail Unsupported { what: "dashed arc without a bend" } }
+        if is_straight(from, m, to, whole_center(from, m, to)) {
+            if shorter_segment(from, to, cuts.0, cuts.1) is .Some(s) { dash_line(steps, s.0, s.1, mut out) }
+            return out
+        }
         if cuts.0 + cuts.1 > 0 {
             if b.bow(i, part).shorter(cuts.0, cuts.1) is .Some(w) { dash_arc(steps, style, w.start, z, w.sweep, mut out) }
             return out

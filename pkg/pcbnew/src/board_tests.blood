@@ -607,3 +607,33 @@ test "a pad's net number and name must agree" {
     for it in b.items { nets.push(b.nets[it.net].name.clone()) }
     assert(std.text.join(nets, ",") == ",A,,,C,")
 }
+
+test "a net that an old board declares exists with nothing on it" {
+    let b = pcbnew.board.parse("(kicad_pcb (version 20241229) (net 0 \"\") (net 1 \"D_N\") (net 2 \"D_P\") (net 3 \"\") (segment (start 0 5) (end 9 5) (width 0.2) (layer \"F.Cu\") (net 2)))")?
+    let names: Vec<str> = []
+    for n in b.nets { names.push(n.name.clone()) }
+    // What is used comes first, as before.
+    assert(std.text.join(names, ",") == ",D_P,D_N")
+    assert(b.items[0].net == 1 && b.net_ids.lookup("D_N") == .Some(2))
+    assert(b.nets[2].declaration < b.nets[1].declaration)
+}
+
+test "layers of an old board are called what the file calls them" {
+    let text = "(kicad_pcb (version 20171130) (layers (0 Top signal) (31 B.Cu signal) (36 B.SilkS user hide) (37 F.SilkS user)))"
+    let old = pcbnew.board.parse(text)?
+    assert(old.names[0] == "Top" && old.names[2] == "B.Cu" && old.names[7] == "B.SilkS" && old.names[5] == "F.SilkS")
+    let new = pcbnew.board.parse("(kicad_pcb (version 20241229) (layers (0 \"F.Cu\" signal \"Top\") (2 \"B.Cu\" signal) (7 \"B.SilkS\" user hide) (5 \"F.SilkS\" user \"Ink\")))")?
+    assert(new.names[0] == "Top" && new.names[2] == "B.Cu" && new.names[7] == "B.Silkscreen" && new.names[5] == "Ink")
+}
+
+test "the zone of a numbered board is on the net that its net_name says" {
+    let b = pcbnew.board.parse("(kicad_pcb (version 20241229) (net 0 \"\") (net 1 \"A\") (net 7 \"B\") (zone (net 1) (net_name \"B\") (layer \"F.Cu\")) (zone (net 1) (net_name \"\") (layer \"F.Cu\")) (zone (net 7) (net_name \"C\") (layer \"F.Cu\")) (zone (net 7) (net_name \"B\") (layer \"F.Cu\")) (zone (layer \"F.Cu\") (net 7)) (zone (net 1) (net_name \"B\") (layer \"F.SilkS\")))")?
+    let nets: Vec<str> = []
+    for it in b.items { nets.push(b.nets[it.net].name.clone()) }
+    assert(std.text.join(nets, ",") == "B,,C,B,B,")
+    // Without net_name: a number before and after the layers, and a name that looks like one.
+    let c = pcbnew.board.parse("(kicad_pcb (version 20241229) (net 0 \"\") (net 1 \"GND\") (zone (net 1) (layers \"F.Cu\" \"B.Cu\")) (zone (layers \"F.Cu\" \"B.Cu\") (net 1)) (zone (net \"1\") (layers \"F.Cu\" \"B.Cu\")))")?
+    assert(c.items[0].net == 0 && c.nets[c.items[1].net].name == "GND" && c.nets[c.items[2].net].name == "1")
+    let now = pcbnew.board.parse("(kicad_pcb (version 20260901) (zone (net \"A\") (layer \"F.Cu\")) (zone (net \"A\") (layer \"F.SilkS\")))")?
+    assert(now.nets[now.items[0].net].name == "A" && now.items[1].net == 0)
+}

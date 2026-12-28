@@ -1,0 +1,411 @@
+/// Texts of boards and footprints with variables, expressions or escapes that the older KiCad does not know: they are
+/// written out, or stop the export. See planTextItem and planBoardText in KiCad's board_downgrade.cpp.
+namespace kicad_cli.downgrade;
+
+/// Where and when a board is read, which its texts may ask for. In a `library` each footprint stands alone.
+pub struct Reading {
+    pub path: str = ""
+    pub world: kicad_doc.text_math.World = kicad_doc.text_math.World {}
+    pub places: Option<kicad_plot.FontPlaces> = .None
+    pub library: bool = false
+    /// A file in the folder that the functions of version control ask about: the one the command runs in.
+    pub asks: str = "_"
+    /// `VCSHASH` and `VCSSHORTHASH`, which are those of the project. A library has none.
+    pub hash: Vec<(str, str)> = []
+}
+
+/// The project file beside a board or sheet, or "" where there is none.
+fn own_project(path: str) -> str needs { std.sys.Fs } {
+    let file = from_root(path)
+    let dot = file.rfind(".") catch { _ => return "" }
+    let pro = "${file[0..dot]}.kicad_pro"
+    if std.sys.Fs.exists(pro) ?? false { pro } else { "" }
+}
+
+/// Reads `path` here and now. `project` is its project file, or "" where it has none.
+fn reading_here(path: str, project: str) -> Reading needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let id = if project.is_empty() { "" } else { (try kicad_plot.vcs_answer("vcsidentifier", [], project)).ok() ?? "" }
+    let hash: Vec<(str, str)> = if id.len() == 40 { [("VCSHASH", id.clone()), ("VCSSHORTHASH", id[0..8].clone())] } else { [("VCSHASH", "no hash"), ("VCSSHORTHASH", "no hash")] }
+    Reading { path: path.clone(), world: kicad_cli.drc.world_here(), places: .Some(kicad_cli.plot.places_here()), hash }
+}
+
+/// The board with its texts written out, how many that were, and how many could not be.
+struct LoweredTexts { tree: kicad_sexpr.Tree, written: u64, stuck: u64 }
+
+struct BoardTexts {
+    b: pcbnew.board.Board
+    v9: bool
+    // The variables of the project, and those of the board that it does not have.
+    vars: Map<str, str>
+    // Without the board, as the footprint of a library is written.
+    alone: bool
+    written: u64 = 0
+    stuck: u64 = 0
+    lettered: bool = false
+    footprints: u64 = 0
+    // How the footprint lies that the walk is in.
+    frame: Option<Frame> = .None
+}
+
+/// The variables that the board itself holds.
+fn board_vars(t: kicad_sexpr.Tree) -> Vec<(str, str)> {
+    let own: Vec<(str, str)> = []
+    for x in t.parts() { if x.is("property") { own.push((x.arg(0), x.arg(1))) } }
+    own
+}
+
+/// The variables in the text of a project file.
+fn project_vars(json: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let .Some(root) = (try std.json.Value.parse(json)).ok() else { return out }
+    let .Some(v) = root.get_view("text_variables") else { return out }
+    if v is .Object { keys, values } { for i in 0..keys.len() { out.push((keys[i].clone(), values[i].as_str() ?? "")) } }
+    out
+}
+
+/// The board `t` as its texts find it here and now, with the variables `known` and those of the project. `said` is what
+/// variables say.
+priv fn board_here(t: kicad_sexpr.Tree, said: Vec<str>, known: Vec<(str, str)>, theirs: Option<Vec<(str, str)>>, alone: bool, at: Reading) -> pcbnew.board.Board needs { std.sys.Fs } fails { kicad_cli.upgrade.NoUpgrade } {
+    // Version control is only asked for what the texts of the board want to know, so those of others come along.
+    let asking = t.items()
+    let others = other_texts(t)
+    for v in said { others.push(v.clone()) }
+    for text in others { if text.contains("vcs") { asking.push(kicad_sexpr.tree("(gr_text ${kicad_sexpr.quoted(text).raw()} (at 0 0 0) (layer \"F.Fab\") (effects (font (size 1 1) (thickness 0.1))))") catch { _ => continue }) } }
+    let b = pcbnew.board.parse(kicad_sexpr.Tree.List(move asking).pretty()) catch { _ => fail refuse("a board whose texts cannot be read") }
+    if theirs is .Some(all) { pcbnew.board.stand_in(mut b, at.path, known, .Some(all), alone) } else { pcbnew.board.stand_in(mut b, at.path, known, .None, alone) }
+    kicad_plot.tell_board(mut b, at.asks, at.world)
+    b
+}
+
+/// Whether letters were saved for other words than the text has now, as they are where it asks something.
+priv fn letters_differ(t: kicad_sexpr.Tree) -> bool {
+    if t.find("render_cache") is .Some(saved) {
+        let same = false
+        for x in t.parts() { if x is .Atom(_) { if x.text() == saved.arg(0) { same = true } } }
+        if !same { return true }
+    }
+    for x in t.parts() { if x is .List(_) { if letters_differ(x) { return true } } }
+    false
+}
+
+/// The board with new letters for each text that says something else than when they were saved.
+priv fn fresh_letters(t: kicad_sexpr.Tree, project: str, at: Reading) -> kicad_sexpr.Tree needs { std.sys.Fs } fails { kicad_cli.upgrade.NoUpgrade } {
+    let .Some(places) = at.places else { return t.clone() }
+    if !letters_differ(t) { return t.clone() }
+    let known = board_vars(t)
+    for x in at.hash { known.push(x.clone()) }
+    let font = kicad_plot.Font.new()
+    let now = t.clone()
+    if kicad_plot.letters_by(mut font, t.pretty(), "", project, places, at.path, .Some(at.world.clone()), if project.is_empty() { known.clone() } else { at.hash.clone() }, true, at.library, at.asks, true) is .Some(s) {
+        now = kicad_sexpr.tree(s) catch { _ => fail refuse("new letters for a text") }
+    }
+    let theirs = project_vars(project)
+    theirs.retain(|x| x.0 != "VCSHASH" && x.0 != "VCSSHORTHASH")
+    let said: Vec<str> = []
+    for x in known { said.push(x.1.clone()) }
+    for x in theirs { said.push(x.1.clone()) }
+    let b = board_here(t, said, known, if at.library { .None } else { .Some(theirs) }, at.library, at)?
+    measured(b, now, places, mut font)
+}
+
+/// The footprints of a library are asked twice, too: on a board of their own for the report, and alone to write them.
+priv fn lower_texts(t: kicad_sexpr.Tree, project: Option<str>, v9: bool, at: Reading) -> LoweredTexts needs { std.sys.Fs } fails { kicad_cli.upgrade.NoUpgrade } {
+    let own = board_vars(t)
+    let theirs = project_vars(project ?? "")
+    // These two are KiCad's, whatever a project says. A title block does not know them.
+    theirs.retain(|x| x.0 != "VCSHASH" && x.0 != "VCSSHORTHASH")
+    let vars: Map<str, str> = Map.new()
+    for x in own { vars.insert(x.0.clone(), x.1.clone()) }
+    for x in theirs { vars.insert(x.0.clone(), x.1.clone()) }
+    let alone = at.library && project.is_some()
+    let known = own.clone()
+    for x in at.hash { known.push(x.clone()) }
+    let b = board_here(t, vars.values(), known, if project.is_some() && !at.library { .Some(theirs) } else { .None }, alone, at)?
+    let w = BoardTexts { b: move b, v9, vars: move vars, alone }
+    let tree = w.over(t, .None)
+    if !alone && tree.find("title_block") is .Some(titles) { tree = tree.with("title_block", w.titles(titles)) }
+    if w.lettered && project.is_some() {
+        // KiCad keeps the letters of these fonts beside the text.
+        let .Some(places) = at.places else { fail refuse("new letters for a text") }
+        let font = kicad_plot.Font.new()
+        if kicad_plot.letters_by(mut font, tree.pretty(), "", project ?? "", places, at.path, .Some(at.world.clone()), known, true, alone, at.asks) is .Some(s) {
+            tree = kicad_sexpr.tree(s) catch { _ => fail refuse("new letters for a text") }
+        }
+        tree = measured(w.b, tree, places, mut font)
+    }
+    LoweredTexts { tree: move tree, written: w.written, stuck: w.stuck }
+}
+
+/// The words of barcodes, dimensions and title blocks, which are no texts on the board.
+priv fn other_texts(t: kicad_sexpr.Tree) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in t.parts() {
+        match x.head() {
+            "barcode" => out.push(x.value("text", 0)),
+            "dimension" => if x.find("format") is .Some(how) { out.push(how.value("override_value", 0)) },
+            "footprint" => for s in other_texts(x) { out.push(s.clone()) },
+            "title_block" => for y in x.parts() { if y is .List(_) { out.push(y.arg(if y.is("comment") { 1 } else { 0 })) } },
+            _ => {}
+        }
+    }
+    out
+}
+
+/// `t` with its word `at` replaced.
+priv fn reworded(t: kicad_sexpr.Tree, at: u64, text: str) -> kicad_sexpr.Tree {
+    let row = t.items()
+    row[at + 1] = kicad_sexpr.quoted(text)
+    .List(move row)
+}
+
+/// Goes over what stands on the board, or in its footprint `fp`.
+fn BoardTexts.over(mut w: BoardTexts, t: kicad_sexpr.Tree, fp: Option<u64>) -> kicad_sexpr.Tree {
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in t.parts() {
+        if x is .Atom(_) { out.push(x.clone()); continue }
+        let at = pcbnew.board.Spot { fp, layer: x.value("layer", 0) }
+        match x.head() {
+            "footprint" => {
+                let n = w.footprints
+                w.footprints += 1
+                w.frame = .Some(Frame.of(x))
+                out.push(w.over(x, .Some(n)))
+                w.frame = .None
+            }
+            "gr_text" | "gr_text_box" | "fp_text_box" => out.push(w.word(x, 0, at)),
+            "fp_text" => out.push(w.word(x, 1, at)),
+            "property" => out.push(if fp.is_some() { w.word(x, 1, at) } else { x.clone() }),
+            "barcode" => {
+                let now = w.said(x.value("text", 0), at)
+                out.push(if now is .Some(s) { x.with("text", kicad_sexpr.strings("text", [s])) } else { x.clone() })
+            }
+            "dimension" => out.push(w.dimension(x, at)),
+            "table" | "drill_chart" | "stackup_table" => out.push(w.table(x, fp)),
+            _ => out.push(x.clone()),
+        }
+    }
+    .List(move out)
+}
+
+fn BoardTexts.word(mut w: BoardTexts, t: kicad_sexpr.Tree, k: u64, at: pcbnew.board.Spot) -> kicad_sexpr.Tree {
+    let .Some(s) = w.said(t.arg(k), at) else { return t.clone() }
+    if t.find("render_cache").is_some() || t.pretty().contains("(face ") { w.lettered = true }
+    reworded(t.without(["render_cache"]), k, s)
+}
+
+/// Only words that stand for the measured length are looked at.
+fn BoardTexts.dimension(mut w: BoardTexts, t: kicad_sexpr.Tree, at: pcbnew.board.Spot) -> kicad_sexpr.Tree {
+    let .Some(how) = t.find("format") else { return t.clone() }
+    if how.find("override_value").is_none() { return t.clone() }
+    let .Some(s) = w.said(how.value("override_value", 0), at) else { return t.clone() }
+    let out = t.with("format", how.with("override_value", kicad_sexpr.strings("override_value", [s])))
+    let .Some(words) = out.find("gr_text") else { return out }
+    if words.pretty().contains("(face ") { w.lettered = true }
+    let now = reworded(words.without(["render_cache"]), 0, pcbnew.dimension.saying(out, words.arg(0)))
+    // KiCad measures the whole again and puts the text where it belongs.
+    let (Some(place), Some(font)) = (now.find("at"), (now.find("effects") ?? now.clone()).find("font")) else { return out.with("gr_text", now) }
+    let deg = std.num.parse_f64(place.arg(2)) ?? 0.0
+    let (spot, turn) = pcbnew.dimension.settled(out, nm(font.value("size", 0)), nm(font.value("thickness", 0)), pcbnew.turn.point_of(now, "at"), deg)
+    let there = kicad_sexpr.atoms("at", [kicad_scene.millimetres(spot.x), kicad_scene.millimetres(spot.y), pcbnew.dimension.plain(kicad_plot.near(turn * 1000000.0), "2")])
+    // In a footprint that takes it to the board and back. Other words leave a saved place alone, which that may miss by a nanometre.
+    let slack: i64 = if w.frame.is_some() { 1 } else { 0 }
+    if w.frame is .Some(f) { there = f.moved(there, .Back) }
+    if (nm(there.arg(0)) - nm(place.arg(0))).abs() <= slack && (nm(there.arg(1)) - nm(place.arg(1))).abs() <= slack && std.f64.abs(turn - deg) < 0.000001 { return out.with("gr_text", now) }
+    out.with("gr_text", now.with("at", there))
+}
+
+/// Gives the dimensions of footprints their letters, which are no texts of the board.
+priv fn measured(b: pcbnew.board.Board, t: kicad_sexpr.Tree, places: kicad_plot.FontPlaces, mut font: kicad_plot.Font) -> kicad_sexpr.Tree needs { std.sys.Fs } {
+    let n: u64 = 0
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in t.parts() {
+        if !x.is("footprint") { out.push(x.clone()); continue }
+        let row: Vec<kicad_sexpr.Tree> = []
+        for y in x.parts() {
+            let words: Option<kicad_sexpr.Tree> = if y.is("dimension") { y.find("gr_text") } else { .None }
+            let .Some(text) = words else { row.push(y.clone()); continue }
+            if !text.pretty().contains("(face ") { row.push(y.clone()); continue }
+            let said = pcbnew.board.said_at(b, pcbnew.board.Spot { fp: .Some(n), layer: text.value("layer", 0) }, text.arg(0))
+            if text.find("render_cache") is .Some(saved) { if saved.arg(0) == said { row.push(y.clone()); continue } }
+            let old = text.clone()
+            text = text.without(["render_cache"])
+            let page = "(kicad_pcb (version 20261031) (generator \"pcbnew\") ${reworded(text, 0, said).pretty()})"
+            let now: Option<kicad_sexpr.Tree> = .None
+            if kicad_plot.letters_by(mut font, page, "", "", places, "", .None, [], true, true) is .Some(s) {
+                if (try kicad_sexpr.tree(s)).ok() is .Some(whole) { if whole.find("gr_text") is .Some(g) { now = g.find("render_cache") } }
+            }
+            // Without the font the saved ones stay.
+            if now is .None && old.find("render_cache").is_some() { row.push(y.clone()); continue }
+            let items = text.items()
+            if now is .Some(cache) { items.push(cache) }
+            row.push(y.with("gr_text", .List(move items)))
+        }
+        n += 1
+        out.push(.List(move row))
+    }
+    .List(move out)
+}
+
+fn BoardTexts.table(mut w: BoardTexts, t: kicad_sexpr.Tree, fp: Option<u64>) -> kicad_sexpr.Tree {
+    let .Some(cells) = t.find("cells") else { return t.clone() }
+    let across = std.num.max(std.num.parse_u64(t.value("column_count", 0)) ?? 1, 1)
+    let n: u64 = 0
+    let row: Vec<kicad_sexpr.Tree> = []
+    for x in cells.parts() {
+        if !x.is("table_cell") { row.push(x.clone()); continue }
+        row.push(w.word(x, 0, pcbnew.board.Spot { fp, layer: x.value("layer", 0), row: n / across + 1, column: n % across + 1 }))
+        n += 1
+    }
+    t.with("cells", .List(move row))
+}
+
+fn BoardTexts.titles(mut w: BoardTexts, t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in t.parts() {
+        if x is .Atom(_) { out.push(x.clone()); continue }
+        let k: u64 = if x.is("comment") { 1 } else { 0 }
+        let now = w.planned(x.arg(k), .None)
+        // An empty field is not written.
+        if now is .Some(s) { if !s.is_empty() { out.push(reworded(x, k, s)) } } else { out.push(x.clone()) }
+    }
+    if out.len() < 2 { return kicad_sexpr.Tree.List([kicad_sexpr.atom("title_block")]) }
+    .List(move out)
+}
+
+fn BoardTexts.said(mut w: BoardTexts, text: str, at: pcbnew.board.Spot) -> Option<str> { w.planned(text, .Some(at.clone())) }
+
+/// The new words for `text`, where it needs any and they are known. Without a place it stands in the title block.
+fn BoardTexts.planned(mut w: BoardTexts, text: str, at: Option<pcbnew.board.Spot>) -> Option<str> {
+    if !text.contains("{") || !w.newer(text) { return .None }
+    let out = ""
+    let bad = false
+    let i: u64 = 0
+    while i < text.len() {
+        let kept = opens_kept(text, i)
+        let mark = if kept { i + 1 } else { i }
+        if mark + 1 >= text.len() || !(text.byte(mark) is '$' | '@') || text.byte(mark + 1) != '{' {
+            let e = i + 1
+            while e < text.len() && !(text.byte(e) is '$' | '@' | '\\') { e += 1 }
+            out.push(text[i..e])
+            i = e
+            continue
+        }
+        let (e, open) = shut(text, mark + 2)
+        let block = text[i..e].clone()
+        i = e
+        if kept || !w.newer(block) { out.push(block); continue }
+        if open { bad = true; break }
+        let told: Option<str> = if at is .Some(spot) { .Some(pcbnew.board.said_at(w.b, spot, block)) } else { pcbnew.board.said_in_title(w.b, block) }
+        let .Some(now) = told else { bad = true; break }
+        if reckons(now) || w.newer(now) || now.contains("<Unresolved:") || now.contains("<Unknown reference:") { bad = true }
+        out.push(now)
+    }
+    if w.v9 && (out.contains(r"\${") || out.contains("\\@{")) { bad = true }
+    if bad { w.stuck += 1; return .None }
+    if out == text { return .None }
+    w.written += 1
+    .Some(out)
+}
+
+/// Whether a variable or expression behind a backslash opens at `i`.
+priv fn opens_kept(s: str, i: u64) -> bool { i + 2 < s.len() && s.byte(i) == '\\' && (s.byte(i + 1) is '$' | '@') && s.byte(i + 2) == '{' }
+
+/// Where the bracket opened before `from` has closed, and whether it never does.
+priv fn shut(s: str, from: u64) -> (u64, bool) {
+    let deep: u64 = 1
+    let i = from
+    while i < s.len() && deep > 0 {
+        if s.byte(i) == '{' { deep += 1 }
+        if s.byte(i) == '}' { deep -= 1 }
+        i += 1
+    }
+    (i, deep > 0)
+}
+
+/// Whether an expression is left in `s`.
+priv fn reckons(s: str) -> bool {
+    let i: u64 = 0
+    while i + 1 < s.len() {
+        if opens_kept(s, i) { i = shut(s, i + 3).0; continue }
+        if s.byte(i) == '@' && s.byte(i + 1) == '{' { return true }
+        i += 1
+    }
+    false
+}
+
+/// The names `s` asks for, also inside others.
+priv fn asked_in(s: str, mut out: Vec<str>) {
+    let i: u64 = 0
+    while i + 1 < s.len() {
+        if opens_kept(s, i) { i = shut(s, i + 3).0; continue }
+        if !(s.byte(i) is '$' | '@') || s.byte(i + 1) != '{' { i += 1; continue }
+        let (e, open) = shut(s, i + 2)
+        let body = s[i + 2..if open { e } else { e - 1 }].clone()
+        asked_in(body, mut out)
+        if s.byte(i) == '$' && !body.is_empty() { out.push(move body) }
+        i = e
+    }
+}
+
+priv fn after_colon(s: str) -> str { let i = s.find(":") ?? return ""; s[i + 1..s.len()].clone() }
+
+fn BoardTexts.newer(w: BoardTexts, text: str) -> bool {
+    let seen: Set<str> = Set.new()
+    w.newer_in(text, mut seen, 0)
+}
+
+/// Whether the older version reads `text` differently, by itself or by the variables it asks for.
+fn BoardTexts.newer_in(w: BoardTexts, text: str, mut seen: Set<str>, depth: u64) -> bool {
+    if depth > 32 { return true }
+    let i: u64 = 0
+    while i + 1 < text.len() {
+        if opens_kept(text, i) {
+            if w.v9 { return true }
+            i = shut(text, i + 3).0
+            continue
+        }
+        if text.byte(i + 1) == '{' {
+            if text.byte(i) == '@' && (w.v9 || text[i..text.len()].contains("mils")) { return true }
+            if text.byte(i) == '$' {
+                if after_colon(text[i + 2..text.len()].clone().split("}")[0].clone()).starts_with("PROPERTY.") { return true }
+            }
+        }
+        i += 1
+    }
+    let names: Vec<str> = []
+    asked_in(text, mut names)
+    for name in names {
+        if after_colon(name).starts_with("PROPERTY.") { return true }
+        let first = name.split(":")[0].clone()
+        if first.starts_with("PROPERTY.") || has(["DRILL_OPERATIONS", "DRILL_SITES", "DRILL_GROUPS"], first) { return true }
+        if w.alone { continue }
+        if pcbnew.board.title_said(w.b, first) is .Some(said) {
+            if seen.insert(first.clone()) && w.newer_in(said, mut seen, depth + 1) { return true }
+            continue
+        }
+        if w.vars.lookup(first) is .Some(v) { if seen.insert(first.clone()) && w.newer_in(v, mut seen, depth + 1) { return true } }
+    }
+    false
+}
+
+test "texts of a board that are new to the older version are written out, or stop the export" {
+    provide { std.sys.MemFs() } {
+        let look = "(effects (font (size 1 1) (thickness 0.15)))"
+        let src = "(kicad_pcb (version 20261031) (generator \"pcbnew\") (generator_version \"10.99\") (general (thickness 1.6)) (paper \"A4\") (title_block (title \"@{2*2}\") (rev \"${"$"}{LAYER}\")) (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal) (5 \"F.SilkS\" user) (35 \"F.Fab\" user)) (setup (pad_to_mask_clearance 0))
+            (footprint \"L:P\" (layer \"F.Cu\") (uuid \"00000000-0000-4000-8000-000000000001\") (transform (translate 50 50) (rotate 0) (scale 1 1)) (property \"Reference\" \"U1\" (at 0 0 0) (layer \"F.SilkS\") $look) (property \"Value\" \"10k\" (at 0 0 0) (layer \"F.Fab\") $look)
+                (fp_text user \"${"$"}{PROPERTY.Value} ${"$"}{REFERENCE}\" (at 0 0 0) (layer \"F.Fab\") (uuid \"00000000-0000-4000-8000-000000000002\") $look))
+            (gr_text \"${"$"}{N}\" (at 0 0 0) (layer \"F.SilkS\") (uuid \"00000000-0000-4000-8000-000000000003\") $look))"
+        let t = kicad_sexpr.tree(src)?
+        // Without the project nobody knows ${N}, so its text stays.
+        let seen = lower_texts(t, .None, true, Reading { path: "/p/b.kicad_pcb" })?
+        assert seen.written == 2 && seen.stuck == 0
+        let done = lower_texts(t, .Some("{\"text_variables\": {\"N\": \"@{3+4}\"}}"), true, Reading { path: "/p/b.kicad_pcb" })?
+        let said = done.tree.pretty()
+        assert done.written == 3 && done.stuck == 0
+        assert said.contains("(title \"4\")") && said.contains("\"10k ${"$"}{REFERENCE}\"") && said.contains("(gr_text \"7\"")
+        // KiCad 10 knows expressions.
+        assert lower_texts(t, .Some(""), false, Reading {})?.written == 1
+        // Escapes are new to KiCad 9, and nothing else can stand for them.
+        assert lower_texts(kicad_sexpr.tree(src.replace("@{2*2}", "\\\\@{2}"))?, .None, true, Reading {})?.stuck == 1
+    }
+}

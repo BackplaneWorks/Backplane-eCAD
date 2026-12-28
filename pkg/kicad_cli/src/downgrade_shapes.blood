@@ -15,8 +15,9 @@ priv fn barcode_ink(b: pcbnew.board.Board, i: u64) -> kicad_plot.PolySet {
         ink.add(pts)
     }
     // A polygon stores one outline. Join holes to it with cuts so the QR
-    // finder rings keep their unprinted centres.
-    (move ink).fractured()
+    // finder rings keep their unprinted centres. KiCad simplifies twice, which
+    // decides at which of two corners a hole is joined.
+    (move ink).simplified().fractured()
 }
 
 priv fn printed_codes(t: kicad_sexpr.Tree, b: pcbnew.board.Board, mut gone: Map<str, Vec<str>>) -> kicad_sexpr.Tree fails { kicad_cli.upgrade.NoUpgrade } {
@@ -44,6 +45,7 @@ priv fn printed_codes(t: kicad_sexpr.Tree, b: pcbnew.board.Board, mut gone: Map<
                 ids.push(uuid.arg(0))
                 let shape: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom(if fp { "fp_poly" } else { "gr_poly" })]
                 shape.push(if fp { Frame.of(t).moved(xy, .Home) } else { move xy })
+                if fp { shape.push(yes("settled")) }
                 shape.push(.List([kicad_sexpr.atom("stroke"), node("width", "0"), node("type", "default")]))
                 shape.push(yes("fill"))
                 if x.value("locked", 0) == "yes" { shape.push(yes("locked")) }
@@ -59,9 +61,13 @@ priv fn printed_codes(t: kicad_sexpr.Tree, b: pcbnew.board.Board, mut gone: Map<
     .List(move out)
 }
 
-priv fn flatten_codes(t: kicad_sexpr.Tree, project: str, mut gone: Map<str, Vec<str>>) -> kicad_sexpr.Tree fails { kicad_cli.upgrade.NoUpgrade } {
+priv fn flatten_codes(t: kicad_sexpr.Tree, project: str, at: Reading, mut gone: Map<str, Vec<str>>) -> kicad_sexpr.Tree fails { kicad_cli.upgrade.NoUpgrade } {
     let b = pcbnew.board.parse(t.pretty()) catch { _ => fail refuse("board with barcodes") }
     if !project.is_empty() { pcbnew.board.read_project(mut b, project) catch { _ => fail refuse("barcode project variables") } }
+    let known = board_vars(t)
+    for x in at.hash { known.push(x.clone()) }
+    pcbnew.board.stand_in(mut b, at.path, known, if at.library { .None } else { .Some(project_vars(project)) }, at.library)
+    if !at.library { pcbnew.board.tell(mut b, at.world) }
     printed_codes(t, b, mut gone)?
 }
 
@@ -117,10 +123,129 @@ priv fn polygon_shape(x: kicad_sexpr.Tree, error: i64) -> kicad_sexpr.Tree fails
     .List(move out)
 }
 
-priv fn lower_shapes(t: kicad_sexpr.Tree, v9: bool, omit: bool, error: i64) -> kicad_sexpr.Tree fails { kicad_cli.upgrade.NoUpgrade } {
+/// `t` with every line that has something at its ends as the polygons it covers. The first keeps the line's id;
+/// `more` gets the ids of the others.
+priv fn printed_endings(t: kicad_sexpr.Tree, ink: Map<str, kicad_plot.EndedInk>, mut more: Map<str, Vec<str>>) -> kicad_sexpr.Tree fails { kicad_cli.upgrade.NoUpgrade } {
+    let out: Vec<kicad_sexpr.Tree> = []
+    let fp = t.is("footprint")
+    for x in t.parts() {
+        if x.is("footprint") { out.push(printed_endings(x, ink, mut more)?); continue }
+        if x.find("start_shape").is_none() && x.find("end_shape").is_none() { out.push(x.clone()); continue }
+        let id = x.value("uuid", 0)
+        let covered = ink.lookup(id) ?? kicad_plot.EndedInk { rings: [], from: kicad_plot.P { x: 0, y: 0 }, to: kicad_plot.P { x: 0, y: 0 } }
+        let rings = covered.rings.clone()
+        let bare = x.without(["start_shape", "end_shape"])
+        if rings.is_empty() || !can_end(x) { out.push(move bare); continue }
+        let ids: Vec<str> = []
+        for k in 0..rings.len() {
+            let pts = polygon_points(rings[k])?
+            let one: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom(if fp { "fp_poly" } else { "gr_poly" }), if fp { Frame.of(t).moved(pts, .Home) } else { move pts }]
+            one.push(.List([kicad_sexpr.atom("stroke"), node("width", "0"), node("type", "solid")]))
+            one.push(yes("fill"))
+            if fp { one.push(yes("settled")) }
+            // KiCad still sorts it by where the line starts and ends. That goes again once all are in order.
+            if !fp { one.push(spot("start", covered.from)); one.push(spot("end", covered.to)) }
+            for part in bare.parts() {
+                if part is .Atom(_) || has(["start", "mid", "end", "pts", "center", "major_radius", "minor_radius", "rotation_angle", "start_angle", "end_angle", "stroke", "width", "fill"], part.head()) { continue }
+                if k > 0 && part.is("uuid") {
+                    let made = kicad_cli.upgrade.made_id("ending/$id/$k")
+                    ids.push(made.arg(0))
+                    one.push(move made)
+                } else { one.push(part.clone()) }
+            }
+            out.push(.List(move one))
+        }
+        if !ids.is_empty() { more.insert(id, move ids) }
+    }
+    .List(move out)
+}
+
+priv fn spot(name: str, p: kicad_plot.P) -> kicad_sexpr.Tree { kicad_sexpr.atoms(name, [kicad_scene.millimetres(p.x), kicad_scene.millimetres(p.y)]) }
+
+/// Whether a line of this kind has ends at all.
+priv fn can_end(t: kicad_sexpr.Tree) -> bool {
+    let h = t.head()
+    h.ends_with("_line") || h.ends_with("_arc") || h.ends_with("_curve") || h.ends_with("_poly")
+}
+
+/// Puts the ids `more` has for a member of a group into that group, too.
+priv fn wider_groups(t: kicad_sexpr.Tree, more: Map<str, Vec<str>>) -> kicad_sexpr.Tree {
     let out: Vec<kicad_sexpr.Tree> = []
     for x in t.parts() {
+        if x.is("footprint") || x.is("group") { out.push(wider_groups(x, more)); continue }
+        out.push(x.clone())
+        if !x.is("members") { continue }
+        let ids: Vec<str> = []
+        for i in 1..x.items().len() {
+            let id = x.arg(i - 1)
+            ids.push(id.clone())
+            for y in more.lookup(id) ?? [] { ids.push(y.clone()) }
+        }
+        out[out.len() - 1] = kicad_sexpr.strings("members", ids)
+    }
+    .List(move out)
+}
+
+priv fn flatten_endings(t: kicad_sexpr.Tree, project: str) -> kicad_sexpr.Tree needs { std.sys.Fs } fails { kicad_cli.upgrade.NoUpgrade } {
+    let ink = kicad_plot.ending_ink(t.pretty(), project) catch { kicad_plot.Unsupported { what } => fail refuse(what) }
+    let more: Map<str, Vec<str>> = Map.new()
+    let done = printed_endings(t, ink, mut more)?
+    let sorted: Vec<kicad_sexpr.Tree> = []
+    for x in kicad_cli.upgrade.in_order(done.items(), false) { sorted.push(if x.is("gr_poly") { x.without(["start", "end"]) } else { x.clone() }) }
+    let all: kicad_sexpr.Tree = .List(move sorted)
+    if more.is_empty() { all } else { wider_groups(all, more) }
+}
+
+/// Cells that came with a new row have no id yet.
+priv fn named_cells(t: kicad_sexpr.Tree, id: str) -> kicad_sexpr.Tree {
+    let out: Vec<kicad_sexpr.Tree> = []
+    let n: u64 = 0
+    for x in t.parts() {
+        n += 1
+        if x is .Atom(_) || x.find("uuid").is_some() { out.push(x.clone()); continue }
+        let one: Vec<kicad_sexpr.Tree> = []
+        for part in x.parts() {
+            one.push(part.clone())
+            if part.is("layer") { one.push(kicad_cli.upgrade.made_id("cell/$id/$n")) }
+        }
+        out.push(.List(move one))
+    }
+    .List(move out)
+}
+
+/// The stackup tables, already filled from the stackup, as plain ones.
+priv fn flatten_stack_tables(t: kicad_sexpr.Tree, mut gone: Map<str, Vec<str>>) -> kicad_sexpr.Tree {
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in t.parts() {
+        if !x.is("stackup_table") { out.push(x.clone()); continue }
+        let id = x.value("uuid", 0)
+        let made = kicad_cli.upgrade.made_id("table/$id")
+        gone.insert(id.clone(), [made.arg(0)])
+        let one: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("table"), move made]
+        for part in x.parts() { if part is .List(_) && !has(["uuid", "units", "precision", "column", "row_keys"], part.head()) { one.push(if part.is("cells") { named_cells(part, id) } else { part.clone() }) } }
+        out.push(.List(move one))
+    }
+    .List(move out)
+}
+
+/// The box `x` with round corners of a footprint that is turned by right angles only.
+priv fn Frame.box_shape(f: Frame, x: kicad_sexpr.Tree, error: i64) -> kicad_sexpr.Tree fails { kicad_cli.upgrade.NoUpgrade } {
+    let a = f.out(nm(x.value("start", 0)), nm(x.value("start", 1)))
+    let z = f.out(nm(x.value("end", 0)), nm(x.value("end", 1)))
+    let there = x.with("start", spot("start", kicad_plot.P { x: std.num.min(a.0, z.0), y: std.num.min(a.1, z.1) })).with("end", spot("end", kicad_plot.P { x: std.num.max(a.0, z.0), y: std.num.max(a.1, z.1) }))
+    let done = polygon_shape(there, error)?
+    if done.find("pts") is .Some(p) { done.with("pts", f.moved(p, .Home)) } else { done }
+}
+
+priv fn lower_shapes(t: kicad_sexpr.Tree, v9: bool, omit: bool, error: i64) -> kicad_sexpr.Tree fails { kicad_cli.upgrade.NoUpgrade } {
+    let out: Vec<kicad_sexpr.Tree> = []
+    // KiCad has a box of a footprint by its corner at the top left of the board, whatever the file says.
+    let frame: Option<Frame> = if t.is("footprint") { .Some(Frame.of(t)) } else { .None }
+    for x in t.parts() {
         let name = x.head()
+        if v9 && !omit && name == "fp_rect" && x.find("radius").is_some() {
+            if frame is .Some(f) { if f.square { out.push(f.box_shape(x, error)?); continue } }
+        }
         if has(["gr_ellipse", "gr_ellipse_arc", "fp_ellipse", "fp_ellipse_arc"], name) || (v9 && (name == "gr_rect" || name == "fp_rect") && x.find("radius").is_some()) {
             if !omit { out.push(polygon_shape(x, error)?) }
         } else if has(["footprint","pad","padstack","layer","primitives"], name) { out.push(lower_shapes(x, v9, omit, error)?) }
@@ -159,17 +284,19 @@ priv fn unsafe_endings(t: kicad_sexpr.Tree) -> bool {
 }
 
 test "downgrade keeps QR defaults in 10 and prints or omits the ink in 9" {
-    let src = r#"(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.0")
-        (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
-        (setup (pad_to_mask_clearance 0))
-        (barcode (at 125 102 0) (layer "F.Cu") (size 16 16) (text "AB") (text_height 1)
-            (type qr) (ecc_level L) (uuid "800b831e-bdad-4262-a72f-2b366ec9a516")))"#
-    let v10 = Target { name: "KiCad 10.0", id: "10.0", board: "20260206", sheet: "20260306" }
-    let v9 = Target { name: "KiCad 9.0", id: "9.0", board: "20241229", sheet: "20250114" }
-    let editable = downgrade_board(src, "", v10, false, false)?.text
-    assert editable.contains("(hide no)") && editable.contains("(knockout no)")
-    let ink = downgrade_board(src, "", v9, false, false)?.text
-    assert ink.contains("(gr_poly") && ink.contains("(fill yes)") && !ink.contains("(barcode")
-    let omitted = downgrade_board(src, "", v9, true, false)?.text
-    assert !omitted.contains("(gr_poly") && !omitted.contains("(barcode")
+    provide { std.sys.MemFs() } {
+        let src = r#"(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.0")
+            (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+            (setup (pad_to_mask_clearance 0))
+            (barcode (at 125 102 0) (layer "F.Cu") (size 16 16) (text "AB") (text_height 1)
+                (type qr) (ecc_level L) (uuid "800b831e-bdad-4262-a72f-2b366ec9a516")))"#
+        let v10 = Target { name: "KiCad 10.0", id: "10.0", board: "20260206", sheet: "20260306" }
+        let v9 = Target { name: "KiCad 9.0", id: "9.0", board: "20241229", sheet: "20250114" }
+        let editable = downgrade_board(src, "", v10, false, false)?.text
+        assert editable.contains("(hide no)") && editable.contains("(knockout no)")
+        let ink = downgrade_board(src, "", v9, false, false)?.text
+        assert ink.contains("(gr_poly") && ink.contains("(fill yes)") && !ink.contains("(barcode")
+        let omitted = downgrade_board(src, "", v9, true, false)?.text
+        assert !omitted.contains("(gr_poly") && !omitted.contains("(barcode")
+    }
 }

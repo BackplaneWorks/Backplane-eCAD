@@ -5,7 +5,7 @@ use std::{path::Path, time::Duration};
 pub(super) const SELECT: &str = "kiapi.backplane.plan.SelectPlanItems";
 pub(super) const GET: &str = "kiapi.backplane.plan.GetPlan";
 
-fn payload<'a>(reply: &'a [u8], expected: &str) -> Option<&'a [u8]> {
+pub(super) fn payload<'a>(reply: &'a [u8], expected: &str) -> Option<&'a [u8]> {
     let body = part(reply, 3)?;
     let url = std::str::from_utf8(part(body, 1)?).ok()?;
     (url.rsplit('/').next()? == expected).then(|| part(body, 2).unwrap_or_default())
@@ -45,8 +45,34 @@ pub(super) fn capabilities(request: &[u8], reply: Vec<u8>) -> Vec<u8> {
             (5, "plan-select", true),
             (5, "runaction-frame", true),
             (5, "comment-key-63", true),
+            (5, "embed-autopanels", true),
+            (5, "embed-gl-fallback", true),
+            (5, "embed-reserved-key-event", true),
+            (5, "embed-checks", true),
+            (5, "embed-host-markers", true),
+            (5, "canvas-idle", true),
+            (5, "click-marker", true),
+            (5, "embed-gerbview", true),
+            (5, "em-sim-frame", true),
             (6, SELECT, has(6, GET)),
             (6, action::RUN, true),
+            (6, comment::COMMENT, true),
+            (6, events::FRAMES, true),
+            (6, events::NEXT, true),
+            (6, reload::RELOAD, true),
+            (6, reload::RESOLVE, true),
+            (6, checks::RUN, true),
+            (6, checks::MARKERS, true),
+            (6, checks::SET_HOST_MARKERS, true),
+            (6, checks::CLICK_MARKER, true),
+            (6, theme::SET, true),
+            (6, chrome::SET, true),
+            (6, keys::SET, true),
+            (6, gerbers::OPEN, true),
+            (6, show::SHOW, true),
+            (6, show::HIDE, true),
+            (6, show::CLOSE, true),
+            (6, show::SELECT, true),
         ] {
             if wanted && !has(n, name) {
                 data.extend(field(n, name.as_bytes()));
@@ -243,7 +269,33 @@ mod tests {
                 field(5, b"plan-select"),
                 field(5, b"runaction-frame"),
                 field(5, b"comment-key-63"),
-                field(6, action::RUN.as_bytes())
+                field(5, b"embed-autopanels"),
+                field(5, b"embed-gl-fallback"),
+                field(5, b"embed-reserved-key-event"),
+                field(5, b"embed-checks"),
+                field(5, b"embed-host-markers"),
+                field(5, b"canvas-idle"),
+                field(5, b"click-marker"),
+                field(5, b"embed-gerbview"),
+                field(5, b"em-sim-frame"),
+                field(6, action::RUN.as_bytes()),
+                field(6, comment::COMMENT.as_bytes()),
+                field(6, events::FRAMES.as_bytes()),
+                field(6, events::NEXT.as_bytes()),
+                field(6, reload::RELOAD.as_bytes()),
+                field(6, reload::RESOLVE.as_bytes()),
+                field(6, checks::RUN.as_bytes()),
+                field(6, checks::MARKERS.as_bytes()),
+                field(6, checks::SET_HOST_MARKERS.as_bytes()),
+                field(6, checks::CLICK_MARKER.as_bytes()),
+                field(6, theme::SET.as_bytes()),
+                field(6, chrome::SET.as_bytes()),
+                field(6, keys::SET.as_bytes()),
+                field(6, gerbers::OPEN.as_bytes()),
+                field(6, show::SHOW.as_bytes()),
+                field(6, show::HIDE.as_bytes()),
+                field(6, show::CLOSE.as_bytes()),
+                field(6, show::SELECT.as_bytes())
             ]
             .concat()
         );

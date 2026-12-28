@@ -20,10 +20,20 @@ test "pcb_render parses CLI options and rejects invalid dimensions or sides" {
     let ok = parse_args(["--width", "640", "--height", "480", "--side", "top", "--rotate", "-45,0,45", "--perspective", "--background", "opaque", "--use-board-stackup-colors", "-o", "/out.png", "/b.kicad_pcb"])
     assert ok is .Ok(o) && o.width == 640 && o.height == 480 && o.side == "top" && o.perspective && o.background == "opaque" && o.use_stackup_colors && o.rotate.x == -45.0 && o.rotate.z == 45.0
 
-    assert parse_args(["--width", "0", "/b.kicad_pcb"]) is .Err(_)
+    // KiCad looks at the format of the picture before its size, so `run` refuses the size.
+    assert parse_args(["--width", "0", "/b.kicad_pcb"]) is .Ok(z) && z.width == 0
+    provide { std.sys.MemFs(), std.sys.Env.Empty, std.sys.Process.Test, std.sys.Stdio.Capture(), std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.write("/b.kicad_pcb", std.bytes.of_str("(kicad_pcb (version 20240108))")) ?? ()
+        assert run(["--width", "0", "-o", "/o.png", "/b.kicad_pcb"]) == 1
+    }
     assert parse_args(["--side", "invalid", "/b.kicad_pcb"]) is .Err(_)
-    assert parse_args(["--zoom", "-1", "/b.kicad_pcb"]) is .Err(_)
-    assert parse_args(["--light-side-elevation", "95", "/b.kicad_pcb"]) is .Err(_)
+    // Focus/margin validation runs before image format, matching command_pcb_render.cpp.
+    assert parse_args(["--focus", "", "/b.kicad_pcb"]) is .Err("Empty focus reference.")
+    assert parse_args(["/b.kicad_pcb", "--focus"]) is .Err("Empty focus reference.")
+    assert parse_args(["/b.kicad_pcb", "--focus-bbox"]) is .Err("Expected focus box x0,y0,x1,y1 with x0 < x1 and y0 < y1.")
+    assert parse_args(["--margin-mm=-1", "/b.kicad_pcb"]) is .Err("Use --focus or --focus-bbox with optional --margin-mm, without zoom, pan or pivot.")
+    // Empty light strings leave defaults; zoom and light elevation are not rejected before format check.
+    assert parse_args(["--light-top", "", "--zoom", "-1", "--light-side-elevation", "95", "/b.kicad_pcb"]) is .Ok(_)
 }
 
 test "pcb_render renders valid RGBA PNG for top, iso perspective, and stackup colors" {
@@ -67,5 +77,20 @@ test "pcb_render jobset plans PNG and JPEG natively, under KiCad's names" {
         assert plan_jpg is .Ready { jobs } && jobs[0].argv.contains("mini-0.jpg") && jobs[0].argv.contains("jpeg")
         let sizeless = kicad_cli.jobset.parse_and_plan(js_jpg.replace(r#","height":240"#, ""), "/p/mini.kicad_pro", "")
         assert sizeless is .Ready { jobs } && jobs[0].kind == kicad_cli.jobset.WRONG
+    }
+}
+
+test "pcb_render rejects ambiguous focus before writing the image" {
+    provide { std.sys.MemFs(), std.sys.Env.Empty, std.sys.Process.Test, std.sys.Stdio.Capture() } {
+        let src = MINI_PCB.replace("(segment", r#"
+            (footprint "A" (layer "F.Cu") (at 2 2) (property "Reference" "REF**"))
+            (footprint "B" (layer "F.Cu") (at 8 3) (property "Reference" "REF**"))
+            (segment"#)
+        std.sys.Fs.write("/mini.kicad_pcb", std.bytes.of_str(src))?
+        std.sys.Fs.write("/out.png", std.bytes.of_str("previous"))?
+        let rc = run(["--focus", "REF**", "-o", "/out.png", "/mini.kicad_pcb"])
+        assert rc == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == "Ambiguous focus reference 'REF**'.\n"
+        assert std.sys.Fs.read_text("/out.png")? == "previous"
     }
 }

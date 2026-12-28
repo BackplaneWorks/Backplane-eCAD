@@ -42,7 +42,7 @@ fn centre(a: XY, b: XY, c: XY) -> XY {
 }
 
 /// The point KiCad moves an item by.
-fn position(n: &Sexpr) -> Option<XY> {
+pub(super) fn position(n: &Sexpr) -> Option<XY> {
     let own = n.get("transform").and_then(|t| t.xy("translate")).or_else(|| n.xy("at")).or_else(|| n.xy("center"));
     let three = || Some(centre(n.xy("start")?, n.xy("mid")?, n.xy("end")?));
     // The first corner of an outline. One of arcs starts with the first arc's start.
@@ -169,6 +169,7 @@ impl Doc {
         if renumber && !copies.is_empty() {
             taken = self.spots(&[], true)?.into_iter().filter_map(|s| s.reference).collect();
         }
+        let mut used_zones: Option<HashSet<String>> = None;
         // What is written anew before it is put in place, and all places by UUID.
         let (mut batch, mut places) = (Batch::default(), vec![]);
         let (mut together, mut done) = (vec![], HashSet::new());
@@ -182,6 +183,13 @@ impl Doc {
                 let at = position(&n).ok_or("One of the items has no position")?;
                 if copy {
                     placement::renew(&mut n);
+                    if n.key() == "zone" {
+                        let used = match used_zones.as_mut() {
+                            Some(u) => u,
+                            None => used_zones.insert(self.board_zone_names()?),
+                        };
+                        super::clipboard::deduplicate_zone_name(&mut n, used);
+                    }
                     if n.key() == "footprint" {
                         // The copy is no longer the part the schematic knows.
                         n.items_mut().retain(|c| !matches!(c.key(), "path" | "sheetname" | "sheetfile"));
@@ -193,11 +201,23 @@ impl Doc {
                     }
                 }
                 let key = uuid_words(&super::board_edits::identity(&n).ok_or("The item has no UUID")?.arg(0)).ok_or("Invalid item UUID")?;
-                // The engine leaves a picture's own angle alone.
-                let pictured = pictures::is(&n) && place.degrees != 0.;
+                // The engine leaves a picture's own angle alone; on pre-20261025 boards, footprints
+                // holding images must also rotate in Rust so `kb_tx_rotate` does not emit `(rotate ...)`.
+                let board_version = (self.kind == KB_DOC_BOARD)
+                    .then(|| self.file_version().ok())
+                    .flatten();
+                let old_fp_pic = n.key() == "footprint"
+                    && place.degrees != 0.
+                    && board_version.is_some_and(|v| v < pictures::PICTURE_TRANSFORM_SINCE)
+                    && n.all("image").next().is_some();
+                let pictured = (pictures::is(&n) && place.degrees != 0.) || old_fp_pic;
                 if pictured {
                     let about = place.about.map_or(at, |c| [c[0] - place.delta[0], c[1] - place.delta[1]]);
-                    pictures::turn(&mut n, about, place.degrees)?;
+                    if old_fp_pic {
+                        super::board_edits::rotate_footprint_with(&mut n, about, place.degrees, board_version)?;
+                    } else {
+                        pictures::turn_for(&mut n, about, place.degrees, board_version)?;
+                    }
                 }
                 if copy {
                     let old = (t.uuid_hi, t.uuid_lo);

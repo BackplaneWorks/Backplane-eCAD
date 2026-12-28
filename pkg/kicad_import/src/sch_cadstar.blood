@@ -69,31 +69,7 @@ fn cad_snap90(deg: f64) -> i64 {
 }
 
 /// Convert CADSTAR overbar (`'`) to KiCad `~{...}` notation.
-fn cad_overbar(raw: str) -> str {
-    let s = raw.replace("'", "~")
-    if !s.contains("~") { return s }
-    let out = std.bytes.Bytes.new()
-    let open = false
-    let i: u64 = 0
-    while i < s.len() {
-        let c = s.byte(i)
-        if c == '~' {
-            if i + 1 < s.len() && s.byte(i + 1) == '~' {
-                out.push_byte('~')
-                i += 2
-                continue
-            }
-            if !open { out.push_str("~{"); open = true }
-            else { out.push_byte('}'); open = false }
-            i += 1
-            continue
-        }
-        out.push_byte(c)
-        i += 1
-    }
-    if open { out.push_byte('}') }
-    out.into_str_lossy()
-}
+fn cad_overbar(raw: str) -> str { eeschema.erc.new_overbars(raw.replace("'", "~")) }
 
 fn cad_escape_field(raw: str) -> str {
     raw.replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
@@ -534,24 +510,8 @@ fn cad_load_symdef(a: CadSchArchive, sd: CadSchSymDef) -> CadLibSym {
         let pos_yup = cad_lib_pt(a, tx.pos, sd.origin)
         let (h, w, bold, italic) = cad_text_metrics(a, tx.text_code)
         let txt = cad_overbar(tx.text)
-        let al = if tx.mirror { cad_mirror_x_align(tx.align) } else { tx.align.clone() }
-        let (hj0, vj0) = cad_align_hv(al)
-        let spin = cad_spin_angle(a, tx.orient, tx.mirror)
-        let look = eeschema.text_ruler.Look { h, w, bold, italic }
-        look.across = if hj0 == "left" { -1 } else if hj0 == "right" { 1 } else { 0 }
-        look.down = if vj0 == "top" { -1 } else if vj0 == "bottom" { 1 } else { 0 }
-        let ang_raw = cad_snap90(cad_angle_deg(a, tx.orient))
-        let bb = txt_meas.text_box(txt, look, pt(pos_yup.x, -pos_yup.y), ang_raw, false)
-        let off = nearest(0.15 * h.to_f64())
-        let pos_ydown = match spin {
-            270 => pt(bb.x1 - off, bb.y0),
-            90 => pt(bb.x1 - off, bb.y1),
-            180 => pt(bb.x1, bb.y1 + off),
-            _ => pt(bb.x0, bb.y1 + off),
-        }
-        let pos = pt(pos_ydown.x, -pos_ydown.y)
-        let ang: i64 = if spin == 90 || spin == 270 { 90 } else { 0 }
-        let hj = if spin == 180 || spin == 270 { "right" } else { "left" }
+        let (at, ang, hj) = cad_text_place(a, tx, txt, pt(pos_yup.x, -pos_yup.y), mut txt_meas)
+        let pos = pt(at.x, -at.y)
         sym.texts.push(CadLibText {
             text: txt, pos, angle: ang, h, w, bold, italic, hj, vj: "bottom", unit: 1,
         })
@@ -858,6 +818,8 @@ fn cad_net_elem_pos(a: CadSchArchive, net: CadSchNet, elem_id: str) -> Option<ki
     .None
 }
 
+fn cad_spot(t: kicad_sexpr.Tree, name: str) -> kicad_plot.P { pt((kicad_sexpr.fixed(t.value(name, 0), 6) ?? 0) / 100, (kicad_sexpr.fixed(t.value(name, 1), 6) ?? 0) / 100) }
+
 /// Shift all coordinates in a `.kicad_sch` item tree by `(dx, dy)` in SCH IU.
 fn cad_shift_tree(t: kicad_sexpr.Tree, dx: i64, dy: i64) -> kicad_sexpr.Tree {
     if dx == 0 && dy == 0 { return t.clone() }
@@ -877,18 +839,78 @@ fn cad_shift_tree(t: kicad_sexpr.Tree, dx: i64, dy: i64) -> kicad_sexpr.Tree {
     .List(move items)
 }
 
-/// Simple axis-aligned bounding box in SCH IU (for block figure extents).
-struct CadBox { has: bool = false, min_x: i64 = 0, min_y: i64 = 0, max_x: i64 = 0, max_y: i64 = 0 }
-
-fn CadBox.add(mut b: CadBox, x: i64, y: i64) {
-    if !b.has { b.has = true; b.min_x = x; b.max_x = x; b.min_y = y; b.max_y = y; return }
-    if x < b.min_x { b.min_x = x }
-    if x > b.max_x { b.max_x = x }
-    if y < b.min_y { b.min_y = y }
-    if y > b.max_y { b.max_y = y }
+/// Collect bounding box of a sheet's items using `SchMeasure` (exact KiCad GetBoundingBox).
+/// Where `p` of a documentation symbol is on the sheet.
+fn CadMove.of(m: CadMove, p: kicad_plot.P) -> kicad_plot.P {
+    let q = p
+    if m.scale != 1.0 { q = plus(m.about, pt(nearest((q.x - m.about.x).to_f64() * m.scale), nearest((q.y - m.about.y).to_f64() * m.scale))) }
+    if m.mirror { q = pt(2 * m.about.x - q.x, q.y) }
+    if m.angle != 0.0 { q = kicad_plot.spin_about(q, m.about, m.angle) }
+    plus(q, m.by)
 }
 
-/// Collect bounding box of a sheet's items using `SchMeasure` (exact KiCad GetBoundingBox).
+/// The lines and arcs of a figure and of the holes in it.
+fn cad_figure(a: CadSchArchive, fig: CadSchFigure, m: CadMove) -> Vec<kicad_sexpr.Tree> {
+    let out: Vec<kicad_sexpr.Tree> = []
+    let pen = nearest(cad_line_width(a, fig.line_code).to_f64() * m.scale)
+    let style = cad_line_style(a, fig.line_code)
+    // KiCad tells from where this goes whether arcs turn the other way.
+    let way = minus(m.of(cad_pt(a, pt(500, 500))), m.of(cad_pt(a, pt(0, 0))))
+    let flip = (way.x > 0 && way.y < 0) || (way.x < 0 && way.y > 0)
+    let rings: Vec<Vec<CadCorner>> = [fig.shape.vertices.clone()]
+    if fig.shape.kind != "OPENSHAPE" { for h in fig.shape.cutouts { rings.push(h.clone()) } }
+    for ring in rings {
+        for i in 1..ring.len() {
+            let v = ring[i]
+            let (p, q) = (m.of(cad_pt(a, ring[i - 1].end)), m.of(cad_pt(a, v.end)))
+            if v.way == 0 {
+                out.push(.List([kicad_sexpr.atom("polyline"), .List([kicad_sexpr.atom("pts"), cad_xy(p), cad_xy(q)]), cad_stroke(pen, style.clone())]))
+                continue
+            }
+            let c = if v.way == 2 { pt(nearest(p.x.to_f64() / 2.0) + nearest(q.x.to_f64() / 2.0), nearest(p.y.to_f64() / 2.0) + nearest(q.y.to_f64() / 2.0)) } else { m.of(cad_pt(a, v.center)) }
+            let mid = cad_arc_mid(p, q, c, v.clockwise == flip, false)
+            // A shape's arc always goes with the clock.
+            if v.clockwise != flip { let t = p; p = q; q = t }
+            out.push(.List([
+                kicad_sexpr.atom("arc"), kicad_sexpr.atoms("start", [cad_iu_mm(p.x), cad_iu_mm(p.y)]), kicad_sexpr.atoms("mid", [cad_iu_mm(mid.x), cad_iu_mm(mid.y)]),
+                kicad_sexpr.atoms("end", [cad_iu_mm(q.x), cad_iu_mm(q.y)]), cad_stroke(pen, style.clone()),
+                .List([kicad_sexpr.atom("fill"), kicad_sexpr.atoms("type", ["none"])]),
+            ]))
+        }
+    }
+    out
+}
+
+/// Where a text that CADSTAR puts at `at` starts for KiCad, which has all by their lower side: the place, `0` or `90`, and the side it starts from.
+fn cad_text_place(a: CadSchArchive, tx: CadSchText, text: str, at: kicad_plot.P, mut sizes: SchMeasure) -> (kicad_plot.P, i64, str) {
+    let (h, w, bold, italic) = cad_text_metrics(a, tx.text_code)
+    let align = if tx.mirror { cad_mirror_x_align(tx.align) } else { tx.align.clone() }
+    let (side, level) = cad_align_hv(align)
+    let look = eeschema.text_ruler.Look { h, w, bold, italic }
+    look.across = if side == "left" { -1 } else if side == "right" { 1 } else { 0 }
+    look.down = if level == "top" { -1 } else if level == "bottom" { 1 } else { 0 }
+    let b = sizes.text_box(sizes.shown(text, .List([])), look, at, cad_snap90(cad_angle_deg(a, tx.orient)), false)
+    let off = nearest(0.15 * h.to_f64())
+    match cad_spin_angle(a, tx.orient, tx.mirror) {
+        270 => (pt(b.x1 - off, b.y0), 90, "right"),
+        90 => (pt(b.x1 - off, b.y1), 90, "left"),
+        180 => (pt(b.x1, b.y1 + off), 0, "right"),
+        _ => (pt(b.x0, b.y1 + off), 0, "left"),
+    }
+}
+
+/// A text on a sheet.
+fn cad_text(a: CadSchArchive, tx: CadSchText, m: CadMove, mut sizes: SchMeasure) -> kicad_sexpr.Tree {
+    cad_written(a, tx, cad_overbar(tx.text), m, mut sizes)
+}
+
+fn cad_written(a: CadSchArchive, tx: CadSchText, text: str, m: CadMove, mut sizes: SchMeasure) -> kicad_sexpr.Tree {
+    let (h, w, bold, italic) = cad_text_metrics(a, tx.text_code)
+    let (at, angle, side) = cad_text_place(a, tx, text, cad_pt(a, tx.pos), mut sizes)
+    .List([kicad_sexpr.atom("text"), kicad_sexpr.quoted(text), cad_at(m.of(at), angle),
+        cad_effects(nearest(h.to_f64() * m.scale), nearest(w.to_f64() * m.scale), bold, italic, side, "bottom", false)])
+}
+
 fn cad_sheet_bbox(mut m: SchMeasure, items: [kicad_sexpr.Tree], looks: Map<str, kicad_sexpr.Tree>) -> SchBox {
     let b = SchBox {}
     for it in items {
@@ -899,6 +921,11 @@ fn cad_sheet_bbox(mut m: SchMeasure, items: [kicad_sexpr.Tree], looks: Map<str, 
             if key.is_empty() { key = it.value("lib_id", 0) }
             let look = looks.lookup(key) ?? .List([])
             b.merge(m.item(it, look, key))
+        } else if h == "sheet" {
+            // Its pins are measured the way their wires turned them, which the file does not tell.
+            b.merge(m.item(it.without(["pin"])))
+        } else if h == "label" {
+            b.merge(m.label(it, true))
         } else {
             b.merge(m.item(it))
         }
@@ -923,6 +950,132 @@ fn cad_orient_label(lt: kicad_sexpr.Tree, ang: i64) -> kicad_sexpr.Tree {
     out
 }
 
+/// An axis-aligned box in schematic units.
+struct CadBox { has: bool = false, min_x: i64 = 0, min_y: i64 = 0, max_x: i64 = 0, max_y: i64 = 0 }
+
+fn CadBox.add(mut b: CadBox, x: i64, y: i64) {
+    if !b.has { b.has = true; b.min_x = x; b.max_x = x; b.min_y = y; b.max_y = y; return }
+    if x < b.min_x { b.min_x = x }
+    if x > b.max_x { b.max_x = x }
+    if y < b.min_y { b.min_y = y }
+    if y > b.max_y { b.max_y = y }
+}
+
+const CAD_DOLLAR: str = "$"
+
+/// A net's name on its wire. One without a place of its own has KiCad's default look until a wire turns it.
+fn cad_net_label(a: CadSchArchive, text: str, everywhere: bool, at: kicad_plot.P, placed: bool, l: CadSchAttrLoc, bare: i64) -> kicad_sexpr.Tree {
+    let (h, w, bold, italic) = if placed { cad_text_metrics(a, l.text_code) } else { (bare, bare, false, false) }
+    let side = if placed { "left" } else { "" }
+    if everywhere { return .List([kicad_sexpr.atom("global_label"), kicad_sexpr.quoted(text), kicad_sexpr.atoms("shape", ["passive"]), cad_at(at, 0), cad_effects(h, w, bold, italic, side, "", false)]) }
+    .List([kicad_sexpr.atom("label"), kicad_sexpr.quoted(text), cad_at(at, 0), cad_effects(h, w, bold, italic, side, if placed { "bottom" } else { "" }, false)])
+}
+
+/// A terminal of a block: a label on the block's own sheet, or a pin on the edge of the box that stands for it (`rim`).
+struct CadBlockPin { sheet: u64, boxed: Option<u64> = .None, rim: Vec<Seg> = [], text: str = "YOU SHOULDN'T SEE THIS TEXT. THIS IS A BUG.", at: kicad_plot.P, spin: i64, side: i64 = 0 }
+
+/// SCH_SHEET_PIN::ConstrainOnEdge: the nearest edge, and the text along it.
+fn CadBlockPin.settle(mut q: CadBlockPin, at: kicad_plot.P) {
+    if q.rim.is_empty() { q.at = at; return }
+    let best: u64 = 0
+    let least: i64 = 9223372036854775807
+    for i in 0..4 { let d = nearest(apart(q.rim[i].nearest(at), at)); if d < least { least = d; best = i } }
+    let (low, high) = (q.rim[0].a, q.rim[1].b)
+    if best == 0 || best == 2 {
+        q.at = pt(std.num.max(low.x, std.num.min(at.x, high.x)), if best == 0 { low.y } else { high.y })
+        q.side = if best == 0 { 90 } else { 270 }
+        q.spin = if best == 0 { 270 } else { 90 }
+    } else {
+        q.at = pt(if best == 3 { low.x } else { high.x }, std.num.max(low.y, std.num.min(at.y, high.y)))
+        q.side = if best == 3 { 180 } else { 0 }
+        q.spin = if best == 3 { 0 } else { 180 }
+    }
+}
+
+fn CadBlockPin.as_label(q: CadBlockPin, look: kicad_sexpr.Tree) -> kicad_sexpr.Tree { .List([kicad_sexpr.atom("hierarchical_label"), kicad_sexpr.quoted(q.text), kicad_sexpr.atoms("shape", ["passive"]), cad_at(q.at, q.spin), look.clone()]) }
+
+/// Where a wire first meets the box, as SHAPE_LINE_CHAIN::Intersect finds it.
+fn cad_enter(way: [kicad_plot.P], rim: [Seg]) -> Option<kicad_plot.P> {
+    for i in 1..way.len() {
+        let s = Seg { a: way[i - 1], b: way[i] }
+        for k in [0u64, 2, 3, 1] {
+            let t = rim[k]
+            if s.along(t) {
+                for p in [t.a, t.b] { if s.holds(p) { return .Some(p) } }
+                for p in [s.a, s.b] { if t.holds(p) { return .Some(p) } }
+            } else if s.meets(t, false) is .Some(p) { return .Some(p) }
+        }
+    }
+    .None
+}
+
+/// Ends a connection on the edge of the box, whose pin may have been drawn inside or outside it.
+fn CadBlockPin.join(mut q: CadBlockPin, way: [kicad_plot.P], first: bool) -> Vec<kicad_plot.P> {
+    let out: Vec<kicad_plot.P> = []
+    let .Some(p) = cad_enter(way, q.rim) else {
+        if first && !(way.len() > 0 && alike(way[0], q.at)) { out.push(q.at) }
+        for w in way { out.push(w) }
+        if !first && !(way.len() > 0 && alike(way[way.len() - 1], q.at)) { out.push(q.at) }
+        return out
+    }
+    let k: u64 = 0
+    for i in 1..way.len() {
+        if nearest(apart(Seg { a: way[i - 1], b: way[i] }.nearest(p), p)) <= 1 { k = i - 1; break }
+    }
+    if first { out.push(p); for i in (k + 1)..way.len() { out.push(way[i]) } }
+    else { for i in 0..(k + 1) { out.push(way[i]) }; out.push(p) }
+    q.settle(p)
+    out
+}
+
+/// The sheets below one, depth first, each drawn as a box on it.
+fn cad_below(a: CadSchArchive, stem: str, above: str, mut d: SchDesign, mut sheet_idx: Map<str, u64>, mut boxes: Map<str, (u64, u64)>, mut names: Vec<(str, CadSchText)>) fails { Broken } {
+    let on = sheet_idx.lookup(above) ?? return
+    for bid in a.block_order {
+        let blk = a.blocks.lookup(bid) ?? continue
+        if blk.layer != above || blk.kind != "CHILD" { continue }
+        if blk.assoc_layer == "NO_LINK" {
+            if !blk.figures.is_empty() { d.errors.push("The block ID ${blk.id} (Block name: '${blk.name}') is drawn on sheet '${a.sheet_names.lookup(above) ?? ""}' but is not linked to another sheet in the design. KiCad requires all sheet symbols to be associated to a sheet, so the block was not loaded.") }
+            continue
+        }
+        if blk.figures.is_empty() { fail broken("The CADSTAR schematic might be corrupt: Block ${blk.id} references a child sheet but has no Figure defined.") }
+        if !sheet_idx.contains(blk.assoc_layer) {
+            let (low, high) = (pt(a.design_limit.x, a.design_limit.y), pt(0, 0))
+            for v in blk.figures[0].shape.vertices {
+                low = pt(std.num.min(low.x, v.end.x), std.num.min(low.y, v.end.y))
+                high = pt(std.num.max(high.x, v.end.x), std.num.max(high.y, v.end.y))
+            }
+            let (at, far) = (cad_pt(a, pt(low.x, high.y)), cad_pt(a, pt(high.x, low.y)))
+            let num: i64 = 1
+            for id in a.sheet_order { if id == blk.assoc_layer { break }; num += 1 }
+            if num > a.sheet_order.len().to_i64() { fail broken("") }
+            boxes.insert(blk.assoc_layer.clone(), (on, d.sheets[on].items.len()))
+            let file = "${stem}_${cad_pad2(num.to_u64())}.kicad_sch"
+            d.sheets[on].items.push(cad_sheet_box(at, pt(size_of(far.x - at.x), size_of(far.y - at.y)), a.sheet_names.lookup(blk.assoc_layer) ?? "", file, num.to_u64(), false))
+            sheet_idx.insert(blk.assoc_layer.clone(), d.sheets.len())
+            d.sheets.push(SchSheet { file, items: [] })
+            cad_below(a, stem, blk.assoc_layer, mut d, mut sheet_idx, mut boxes, mut names)?
+        }
+        if blk.has_label {
+            let l = blk.label
+            names.push((above.clone(), CadSchText { id: "", text: blk.name.clone(), text_code: l.text_code.clone(), layer: above.clone(), pos: l.pos, orient: l.orient, mirror: l.mirror, align: l.align.clone() }))
+        }
+    }
+}
+
+fn cad_sheet_box(at: kicad_plot.P, size: kicad_plot.P, name: str, file: str, num: u64, shown: bool) -> kicad_sexpr.Tree {
+    .List([
+        kicad_sexpr.atom("sheet"), cad_at2(at),
+        kicad_sexpr.atoms("size", [cad_iu_mm(size.x), cad_iu_mm(size.y)]),
+        kicad_sexpr.atoms("exclude_from_sim", ["no"]), kicad_sexpr.atoms("in_bom", ["yes"]), kicad_sexpr.atoms("on_board", ["yes"]), kicad_sexpr.atoms("dnp", ["no"]),
+        kicad_sexpr.atoms("fields_autoplaced", ["yes"]), cad_stroke(0, "solid"),
+        .List([kicad_sexpr.atom("fill"), kicad_sexpr.atoms("color", ["0", "0", "0", "0"])]),
+        kicad_sexpr.strings("page", ["$num"]),
+        cad_prop("Sheetname", name, pt(at.x, at.y - 7116), 0, 12700, 12700, false, false, "left", "bottom", shown),
+        cad_prop("Sheetfile", file, pt(at.x, at.y + size.y + 5846), 0, 12700, 12700, false, false, "left", "top", shown),
+    ])
+}
+
 struct CadPendingConn {
     net_name: str
     net_idx: i64
@@ -932,6 +1085,14 @@ struct CadPendingConn {
     end_node: str
     pts: Vec<kicad_plot.P>
     elem_labels: Map<str, (u64, u64)>
+    start_pin: Option<u64>
+    end_pin: Option<u64>
+}
+
+fn cad_block_pin(net: CadSchNet, id: str, pin_of: Map<(str, i64), u64>) -> Option<u64> {
+    if !id.contains("BLKT") { return .None }
+    let bt = net.block_terms.lookup(id)?
+    pin_of.lookup((bt.block_id.clone(), bt.term_id))
 }
 
 fn cad_round_grid(v: i64, grid: i64) -> i64 {
@@ -943,7 +1104,7 @@ fn cad_round_grid(v: i64, grid: i64) -> i64 {
 
 /// Main entry point: read a CADSTAR Schematic Archive (`.csa`) into `SchDesign`.
 pub fn read_cadstar_sch(data: [u8], path: str, stem: str) -> SchDesign fails { Broken } {
-    let a = parse_cadstar_scm(data)?
+    let a = parse_cadstar_scm(data, path)?
     let d = SchDesign.new()
 
     // Check design limits (2^31 - 1 SCH IU)
@@ -993,21 +1154,7 @@ pub fn read_cadstar_sch(data: [u8], path: str, stem: str) -> SchDesign fails { B
             let px = gx * cad_mils_to_iu(1000.0)
             let py = gy * cad_mils_to_iu(1000.0)
             let sz = cad_mils_to_iu(1000.0)
-            let sh_node = kicad_sexpr.Tree.List([
-                kicad_sexpr.atom("sheet"),
-                cad_at2(kicad_plot.P { x: px, y: py }),
-                kicad_sexpr.atoms("size", [cad_iu_mm(sz), cad_iu_mm(sz)]),
-                kicad_sexpr.atoms("exclude_from_sim", ["no"]),
-                kicad_sexpr.atoms("in_bom", ["yes"]),
-                kicad_sexpr.atoms("on_board", ["yes"]),
-                kicad_sexpr.atoms("dnp", ["no"]),
-                kicad_sexpr.atoms("fields_autoplaced", ["yes"]),
-                cad_stroke(0, "solid"),
-                .List([kicad_sexpr.atom("fill"), kicad_sexpr.atoms("color", ["0", "0", "0", "0"])]),
-                kicad_sexpr.strings("page", ["$num"]),
-                cad_prop("Sheetname", sname, kicad_plot.P { x: px, y: py - 7116 }, 0, 12700, 12700, false, false, "left", "bottom", true),
-                cad_prop("Sheetfile", sfile.clone(), kicad_plot.P { x: px, y: py + sz + 5846 }, 0, 12700, 12700, false, false, "left", "top", true),
-            ])
+            let sh_node = cad_sheet_box(pt(px, py), pt(sz, sz), sname, sfile.clone(), num, true)
             d.sheets[0].items.push(sh_node)
             let idx = d.sheets.len()
             d.sheets.push(SchSheet { file: sfile, items: [] })
@@ -1021,42 +1168,38 @@ pub fn read_cadstar_sch(data: [u8], path: str, stem: str) -> SchDesign fails { B
         sheet_idx.insert(root_id, 0)
     }
 
-    // Load child sheets referenced by CHILD blocks
+    let boxes: Map<str, (u64, u64)> = Map.new()
+    let block_names: Vec<(str, CadSchText)> = []
+    for id in orphans { cad_below(a, in_stem, id, mut d, mut sheet_idx, mut boxes, mut block_names)? }
+
+    // The terminals of blocks.
+    let block_pins: Vec<CadBlockPin> = []
+    let pin_of: Map<(str, i64), u64> = Map.new()
     for bid in a.block_order {
         let blk = a.blocks.lookup(bid) ?? continue
-        if blk.kind != "CHILD" || blk.assoc_layer.is_empty() || blk.assoc_layer == "NO_LINK" { continue }
-        if sheet_idx.contains(blk.assoc_layer) { continue }
-        let .Some(parent_idx) = sheet_idx.lookup(blk.layer) else { continue }
-        let num = sheet_num.lookup(blk.assoc_layer) ?? (d.sheets.len() + 1)
-        let sname = a.sheet_names.lookup(blk.assoc_layer) ?? blk.assoc_layer.clone()
-        let sfile = "${in_stem}_${cad_pad2(num)}.kicad_sch"
-        let (px, py, sx, sy) = (0i64, 0i64, cad_mils_to_iu(1000.0), cad_mils_to_iu(1000.0))
-        if !blk.figures.is_empty() {
-            let bb = CadBox {}
-            for v in blk.figures[0].shape.vertices {
-                let kp = cad_pt(a, v.end)
-                bb.add(kp.x, kp.y)
-            }
-            if bb.has { px = bb.min_x; py = bb.min_y; sx = bb.max_x - bb.min_x; sy = bb.max_y - bb.min_y }
+        let own = blk.kind == "PARENT"
+        if !own && blk.kind != "CHILD" { continue }
+        let place = sheet_idx.lookup(if own { blk.layer } else { blk.assoc_layer }) ?? continue
+        let q = CadBlockPin { sheet: place, at: pt(0, 0), spin: 0 }
+        if !own {
+            let (sheet, k) = boxes.lookup(blk.assoc_layer) ?? fail broken("")
+            q.sheet = sheet
+            q.boxed = .Some(k)
+            let t = d.sheets[sheet].items[k]
+            let (at, size) = (cad_spot(t, "at"), cad_spot(t, "size"))
+            let c = [at, pt(at.x + size.x, at.y), plus(at, size), pt(at.x, at.y + size.y)]
+            for i in 0..4 { q.rim.push(Seg { a: c[i], b: c[(i + 1) % 4] }) }
         }
-        let sh_node = kicad_sexpr.Tree.List([
-            kicad_sexpr.atom("sheet"),
-            cad_at2(kicad_plot.P { x: px, y: py }),
-            kicad_sexpr.atoms("size", [cad_iu_mm(sx), cad_iu_mm(sy)]),
-            kicad_sexpr.atoms("exclude_from_sim", ["no"]),
-            kicad_sexpr.atoms("in_bom", ["yes"]),
-            kicad_sexpr.atoms("on_board", ["yes"]),
-            kicad_sexpr.atoms("dnp", ["no"]),
-            cad_stroke(0, "solid"),
-            .List([kicad_sexpr.atom("fill"), kicad_sexpr.atoms("color", ["0", "0", "0", "0"])]),
-            kicad_sexpr.strings("page", ["$num"]),
-            cad_prop("Sheetname", sname, kicad_plot.P { x: px, y: py }, 0, 12700, 12700, false, false, "left", "bottom", false),
-            cad_prop("Sheetfile", sfile.clone(), kicad_plot.P { x: px, y: py + sy }, 0, 12700, 12700, false, false, "left", "top", false),
-        ])
-        d.sheets[parent_idx].items.push(sh_node)
-        let idx = d.sheets.len()
-        d.sheets.push(SchSheet { file: sfile, items: [] })
-        sheet_idx.insert(blk.assoc_layer.clone(), idx)
+        let ids = blk.terminal_order.clone()
+        ids.sort()
+        for id in ids {
+            let term = blk.terminals.lookup(id) ?? continue
+            let one = q.clone()
+            one.spin = cad_spin_angle(a, term.orient, false)
+            one.settle(cad_pt(a, term.pos))
+            pin_of.insert((blk.id.clone(), id), block_pins.len())
+            block_pins.push(one)
+        }
     }
 
     // Load Parts Library
@@ -1391,30 +1534,26 @@ pub fn read_cadstar_sch(data: [u8], path: str, stem: str) -> SchDesign fails { B
         }
     }
 
-    // Load Buses
+    // Buses. KiCad draws their arcs as straight lines and joins the name to the nearest point.
     for bid in a.bus_order {
         let bus = a.buses.lookup(bid) ?? continue
-        let .Some(sh_i) = sheet_idx.lookup(bus.layer) else { continue }
+        if bus.layer == "NO_SHEET" { continue }
+        let sh_i = sheet_idx.lookup(bus.layer) ?? fail broken("")
         let lw = cad_line_width(a, bus.line_code)
-        let pts = cad_flatten_chain(a, bus.shape.vertices, false, kicad_plot.P { x: 0, y: 0 })
-        for i in 1..pts.len() {
-            d.sheets[sh_i].items.push(.List([
-                kicad_sexpr.atom("bus"),
-                .List([kicad_sexpr.atom("pts"), cad_xy(pts[i - 1]), cad_xy(pts[i])]),
-                cad_stroke(lw, "default"),
-            ]))
+        let way: Vec<Seg> = []
+        let least: i64 = 2147483647
+        let from = pt(0, 0)
+        if bus.has_label { from = cad_pt(a, bus.label.pos) }
+        let at = if bus.shape.vertices.is_empty() { pt(0, 0) } else { cad_pt(a, bus.shape.vertices[0].end) }
+        for i in 1..bus.shape.vertices.len() {
+            let s = Seg { a: cad_pt(a, bus.shape.vertices[i - 1].end), b: cad_pt(a, bus.shape.vertices[i].end) }
+            d.sheets[sh_i].items.push(.List([kicad_sexpr.atom("bus"), .List([kicad_sexpr.atom("pts"), cad_xy(s.a), cad_xy(s.b)]), cad_stroke(lw, "default")]))
+            way.push(s)
         }
-        if !pts.is_empty() {
-            let bname = "{${cad_overbar(bus.name)}}"
-            let lpos = if bus.has_label { cad_pt(a, bus.label.pos) } else { pts[0] }
-            let (h, w, bold, italic) = if bus.has_label { cad_text_metrics(a, bus.label.text_code) } else { (12700i64, 12700i64, false, false) }
-            d.sheets[sh_i].items.push(.List([
-                kicad_sexpr.atom("label"),
-                kicad_sexpr.quoted(bname),
-                cad_at(lpos, 0),
-                cad_effects(h, w, bold, italic, "left", "bottom", false),
-            ]))
-        }
+        if bus.has_label { for s in way { let p = s.nearest(from); let far = nearest(apart(p, from)); if far < least { least = far; at = p } } }
+        d.sheets[sh_i].items.push(cad_net_label(a, "{${cad_overbar(bus.name)}}", false, at, bus.has_label, bus.label, 12700))
+        // The members come later than KiCad's copy of the alias.
+        d.project.aliases.push((bus.name.clone(), []))
     }
 
     // Load Nets (labels, junctions, bus entries, wires with SCH_IO_WIRE_DETOUR)
@@ -1467,7 +1606,7 @@ pub fn read_cadstar_sch(data: [u8], path: str, stem: str) -> SchDesign fails { B
     for nid in a.net_order {
         let net = a.nets.lookup(nid) ?? continue
         let ni = net_ids.lookup(nid) ?? 1
-        let raw_net_name = if net.name.is_empty() { "$${net.sig_num}" } else { net.name.clone() }
+        let raw_net_name = if net.name.is_empty() { "${CAD_DOLLAR}${net.sig_num}" } else { net.name.clone() }
         let net_name = cad_overbar(raw_net_name.clone())
         let net_sheets: Set<str> = Set.new()
         for tid in net.term_order {
@@ -1521,29 +1660,29 @@ pub fn read_cadstar_sch(data: [u8], path: str, stem: str) -> SchDesign fails { B
                 let .Some(sh_i) = sheet_idx.lookup(sym.layer) else { continue }
                 let .Some(raw_pos) = cad_net_elem_pos(a, net, tid) else { continue }
                 let pos = cad_pt(a, raw_pos)
-                let (h, w, bold, italic) = cad_text_metrics(a, t.label.text_code)
-                let lbl = if is_global {
-                    kicad_sexpr.Tree.List([
-                        kicad_sexpr.atom("global_label"), kicad_sexpr.quoted(net_name.clone()),
-                        kicad_sexpr.atoms("shape", ["passive"]), cad_at(pos, 0),
-                        cad_effects(h, w, bold, italic, "left", "", false),
-                    ])
-                } else {
-                    kicad_sexpr.Tree.List([
-                        kicad_sexpr.atom("label"), kicad_sexpr.quoted(net_name.clone()),
-                        cad_at(pos, 0), cad_effects(h, w, bold, italic, "left", "bottom", false),
-                    ])
-                }
+                let lbl = cad_net_label(a, net_name, is_global, pos, true, t.label, 12700)
                 let item_idx = d.sheets[sh_i].items.len()
                 d.sheets[sh_i].items.push(lbl)
                 elem_labels.insert(tid.clone(), (sh_i, item_idx))
             }
         }
 
+        for id in net.block_term_order {
+            let bt = net.block_terms.lookup(id) ?? continue
+            if !id.contains("BLKT") { continue }
+            let k = pin_of.lookup((bt.block_id.clone(), bt.term_id)) ?? continue
+            block_pins[k].text = net_name.clone()
+            // One that a connection ends on moves to where that meets the box.
+            if !net.conns.any({ c => c.layer != "NO_SHEET" && (c.start_node == id || c.end_node == id) }) {
+                let blk = a.blocks.lookup(bt.block_id) ?? continue
+                if sheet_idx.lookup(blk.layer) is .Some(i) { detours[i].contact(block_pins[k].at, ni) }
+            }
+        }
+
         for btid in net.bus_term_order {
             let bt = net.bus_terms.lookup(btid) ?? continue
-            let .Some(bus) = a.buses.lookup(bt.bus_id) else { continue }
-            let .Some(sh_i) = sheet_idx.lookup(bus.layer) else { continue }
+            let bus = a.buses.lookup(bt.bus_id) ?? fail broken("")
+            let sh_i = sheet_idx.lookup(bus.layer) ?? fail broken("")
             let p1 = cad_pt(a, bt.p1)
             let p2 = cad_pt(a, bt.p2)
             d.sheets[sh_i].items.push(.List([
@@ -1552,19 +1691,7 @@ pub fn read_cadstar_sch(data: [u8], path: str, stem: str) -> SchDesign fails { B
                 kicad_sexpr.atoms("size", [cad_iu_mm(p2.x - p1.x), cad_iu_mm(p2.y - p1.y)]),
                 cad_stroke(0, "default"),
             ]))
-            let (h, w, bold, italic) = if bt.has_label { cad_text_metrics(a, bt.label.text_code) } else { (CAD_SCH_SMALL_LABEL_IU, CAD_SCH_SMALL_LABEL_IU, false, false) }
-            let lbl = if is_global {
-                kicad_sexpr.Tree.List([
-                    kicad_sexpr.atom("global_label"), kicad_sexpr.quoted(net_name.clone()),
-                    kicad_sexpr.atoms("shape", ["passive"]), cad_at(p2, 0),
-                    cad_effects(h, w, bold, italic, "left", "", false),
-                ])
-            } else {
-                kicad_sexpr.Tree.List([
-                    kicad_sexpr.atom("label"), kicad_sexpr.quoted(net_name.clone()),
-                    cad_at(p2, 0), cad_effects(h, w, bold, italic, "left", "bottom", false),
-                ])
-            }
+            let lbl = cad_net_label(a, net_name, is_global, p2, bt.has_label, bt.label, CAD_SCH_SMALL_LABEL_IU)
             let item_idx = d.sheets[sh_i].items.len()
             d.sheets[sh_i].items.push(lbl)
             elem_labels.insert(btid.clone(), (sh_i, item_idx))
@@ -1573,21 +1700,9 @@ pub fn read_cadstar_sch(data: [u8], path: str, stem: str) -> SchDesign fails { B
 
         for did in net.dangler_order {
             let dg = net.danglers.lookup(did) ?? continue
-            let .Some(sh_i) = sheet_idx.lookup(dg.layer) else { continue }
+            let sh_i = sheet_idx.lookup(dg.layer) ?? fail broken("")
             let pos = cad_pt(a, dg.pos)
-            let (h, w, bold, italic) = if dg.has_label { cad_text_metrics(a, dg.label.text_code) } else { (12700i64, 12700i64, false, false) }
-            let lbl = if is_global {
-                kicad_sexpr.Tree.List([
-                    kicad_sexpr.atom("global_label"), kicad_sexpr.quoted(net_name.clone()),
-                    kicad_sexpr.atoms("shape", ["passive"]), cad_at(pos, 0),
-                    cad_effects(h, w, bold, italic, "left", "", false),
-                ])
-            } else {
-                kicad_sexpr.Tree.List([
-                    kicad_sexpr.atom("label"), kicad_sexpr.quoted(net_name.clone()),
-                    cad_at(pos, 0), cad_effects(h, w, bold, italic, "left", "bottom", false),
-                ])
-            }
+            let lbl = cad_net_label(a, net_name, is_global, pos, dg.has_label, dg.label, 12700)
             let item_idx = d.sheets[sh_i].items.len()
             d.sheets[sh_i].items.push(lbl)
             elem_labels.insert(did.clone(), (sh_i, item_idx))
@@ -1596,7 +1711,7 @@ pub fn read_cadstar_sch(data: [u8], path: str, stem: str) -> SchDesign fails { B
 
         for jid in net.jpt_order {
             let jp = net.junctions.lookup(jid) ?? continue
-            let .Some(sh_i) = sheet_idx.lookup(jp.layer) else { continue }
+            let sh_i = sheet_idx.lookup(jp.layer) ?? fail broken("")
             let pos = cad_pt(a, jp.pos)
             detours[sh_i].contact(pos, ni)
             d.sheets[sh_i].items.push(.List([
@@ -1606,26 +1721,14 @@ pub fn read_cadstar_sch(data: [u8], path: str, stem: str) -> SchDesign fails { B
                 kicad_sexpr.atoms("color", ["0", "0", "0", "0"]),
             ]))
             if jp.has_label {
-                let spin = cad_snap90(cad_angle_deg(a, jp.label.orient))
-                let lbl = if is_global {
-                    kicad_sexpr.Tree.List([
-                        kicad_sexpr.atom("global_label"), kicad_sexpr.quoted(net_name.clone()),
-                        kicad_sexpr.atoms("shape", ["passive"]), cad_at(pos, spin),
-                        cad_effects(12700, 12700, false, false, "left", "", false),
-                    ])
-                } else {
-                    kicad_sexpr.Tree.List([
-                        kicad_sexpr.atom("label"), kicad_sexpr.quoted(net_name.clone()),
-                        cad_at(pos, spin), cad_effects(12700, 12700, false, false, "left", "bottom", false),
-                    ])
-                }
+                let lbl = cad_orient_label(cad_net_label(a, net_name, is_global, pos, false, jp.label, 12700), cad_spin_angle(a, jp.label.orient, false))
                 d.sheets[sh_i].items.push(lbl)
             }
         }
 
         for conn in net.conns {
             if conn.layer == "NO_SHEET" { continue }
-            let .Some(sh_i) = sheet_idx.lookup(conn.layer) else { continue }
+            let sh_i = sheet_idx.lookup(conn.layer) ?? fail broken("")
             let .Some(start_raw) = cad_net_elem_pos(a, net, conn.start_node) else { continue }
             let .Some(end_raw) = cad_net_elem_pos(a, net, conn.end_node) else { continue }
             let verts = conn.path.clone()
@@ -1638,6 +1741,15 @@ pub fn read_cadstar_sch(data: [u8], path: str, stem: str) -> SchDesign fails { B
                 verts.push(CadCorner { way: 0, clockwise: false, center: pt(-1, -1), end: end_raw })
             }
             let pts = cad_flatten_chain(a, verts, false, kicad_plot.P { x: 0, y: 0 })
+            let ends: Vec<u64> = []
+            for (id, first) in [(conn.start_node.clone(), true), (conn.end_node.clone(), false)] {
+                if !id.contains("BLKT") { continue }
+                let bt = net.block_terms.lookup(id) ?? continue
+                let k = pin_of.lookup((bt.block_id.clone(), bt.term_id)) ?? continue
+                if block_pins[k].boxed.is_some() { pts = block_pins[k].join(pts, first) }
+                ends.push(k)
+            }
+            for k in ends { detours[sh_i].contact(block_pins[k].at, ni) }
             let lw = if conn.line_code.is_empty() { 0 } else { cad_line_width(a, conn.line_code) }
             for i in 1..pts.len() {
                 if !alike(pts[i - 1], pts[i]) {
@@ -1648,6 +1760,7 @@ pub fn read_cadstar_sch(data: [u8], path: str, stem: str) -> SchDesign fails { B
                 net_name: raw_net_name.clone(), net_idx: ni, sh_i, lw,
                 start_node: conn.start_node.clone(), end_node: conn.end_node.clone(),
                 pts, elem_labels: elem_labels.clone(),
+                start_pin: cad_block_pin(net, conn.start_node, pin_of), end_pin: cad_block_pin(net, conn.end_node, pin_of),
             })
         }
     }
@@ -1663,7 +1776,7 @@ pub fn read_cadstar_sch(data: [u8], path: str, stem: str) -> SchDesign fails { B
             if i + 1 < pend.pts.len() && detours[pend.sh_i].foreign(pend.pts[i], pend.net_idx) {
                 detour_failed = true
             }
-            for pc in res.pieces { routed.push(pc.b) }
+            for pc in res.pieces { if !alike(pc.b, routed[routed.len() - 1]) { routed.push(pc.b) } }
         }
         if detour_failed {
             d.warnings.push("A connection of net ${pend.net_name} passes over a pin or wire of another net and could not be rerouted. The nets may be joined and require manual fixing.")
@@ -1683,6 +1796,7 @@ pub fn read_cadstar_sch(data: [u8], path: str, stem: str) -> SchDesign fails { B
             if pend.elem_labels.lookup(pend.start_node) is .Some((lsh, lidx)) {
                 d.sheets[lsh].items[lidx] = cad_orient_label(d.sheets[lsh].items[lidx], sang)
             }
+            if pend.start_pin is .Some(k) { block_pins[k].spin = cad_spin_mirror_x(cad_spin_mirror_y(sang)) }
             let n = routed.len()
             let edx = routed[n - 1].x - routed[n - 2].x
             let edy = routed[n - 1].y - routed[n - 2].y
@@ -1690,67 +1804,57 @@ pub fn read_cadstar_sch(data: [u8], path: str, stem: str) -> SchDesign fails { B
             if pend.elem_labels.lookup(pend.end_node) is .Some((lsh, lidx)) {
                 d.sheets[lsh].items[lidx] = cad_orient_label(d.sheets[lsh].items[lidx], eang)
             }
+            if pend.end_pin is .Some(k) { block_pins[k].spin = cad_spin_mirror_x(cad_spin_mirror_y(eang)) }
         }
     }
 
-    // Load Figures on sheets
-    for fig in a.figures {
-        let targets: Vec<u64> = []
-        if fig.layer == "ALL_SHEETS" {
-            for sh_id in a.sheet_order { if sheet_idx.lookup(sh_id) is .Some(i) { targets.push(i) } }
-        } else if sheet_idx.lookup(fig.layer) is .Some(i) {
-            targets.push(i)
-        }
-        let lw = cad_line_width(a, fig.line_code)
-        let ls = cad_line_style(a, fig.line_code)
-        let verts = fig.shape.vertices
-        for sh_i in targets {
-            for i in 1..verts.len() {
-                let p0 = cad_pt(a, verts[i - 1].end)
-                let p1 = cad_pt(a, verts[i].end)
-                if verts[i].way == 0 {
-                    d.sheets[sh_i].items.push(.List([
-                        kicad_sexpr.atom("polyline"),
-                        .List([kicad_sexpr.atom("pts"), cad_xy(p0), cad_xy(p1)]),
-                        cad_stroke(lw, ls.clone()),
-                    ]))
-                } else {
-                    let c = if verts[i].way == 2 {
-                        kicad_plot.P { x: (p0.x + p1.x) / 2, y: (p0.y + p1.y) / 2 }
-                    } else { cad_pt(a, verts[i].center) }
-                    let mid = cad_arc_mid(p0, p1, c, verts[i].clockwise, false)
-                    d.sheets[sh_i].items.push(.List([
-                        kicad_sexpr.atom("arc"),
-                        kicad_sexpr.atoms("start", [cad_iu_mm(p0.x), cad_iu_mm(p0.y)]),
-                        kicad_sexpr.atoms("mid", [cad_iu_mm(mid.x), cad_iu_mm(mid.y)]),
-                        kicad_sexpr.atoms("end", [cad_iu_mm(p1.x), cad_iu_mm(p1.y)]),
-                        cad_stroke(lw, ls.clone()),
-                    ]))
-                }
-            }
+    for q in block_pins {
+        let look = cad_effects(12700, 12700, false, false, if q.spin == 180 || q.spin == 270 { "right" } else { "left" }, "", false)
+        if q.boxed is .Some(k) {
+            let parts = d.sheets[q.sheet].items[k].items()
+            parts.push(.List([kicad_sexpr.atom("pin"), kicad_sexpr.quoted(q.text), kicad_sexpr.atom("passive"), cad_at(q.at, q.side), look]))
+            d.sheets[q.sheet].items[k] = .List(move parts)
+        } else {
+            d.sheets[q.sheet].items.push(q.as_label(look))
         }
     }
 
-    // Load Texts on sheets
-    for tx in a.texts {
-        let targets: Vec<u64> = []
-        if tx.layer == "ALL_SHEETS" {
-            for sh_id in a.sheet_order { if sheet_idx.lookup(sh_id) is .Some(i) { targets.push(i) } }
-        } else if sheet_idx.lookup(tx.layer) is .Some(i) {
-            targets.push(i)
+    for k in a.fields.told.keys() { d.project.more_words.insert(k.clone(), a.fields.told.lookup(k) ?? "") }
+    for k in a.fields.files.keys() { d.project.more_words.insert(k.clone(), a.fields.files.lookup(k) ?? "") }
+    if a.first_variant is .Some(v) {
+        d.project.more_words.insert("VARIANT_NAME", v.1.clone())
+        d.project.more_words.insert("VARIANT_DESCRIPTION", v.2.clone())
+    }
+    d.project.more_words.insert("DESIGN_TITLE", a.job_title.clone())
+
+    // Figures, texts and documentation symbols on sheets.
+    let sizes = SchMeasure.new()
+    for k in d.project.more_words.keys() { sizes.words.insert(k.clone(), d.project.more_words.lookup(k) ?? "") }
+    let on_sheet: Vec<(str, Vec<kicad_sexpr.Tree>)> = []
+    for fig in a.figures { on_sheet.push((fig.layer.clone(), cad_figure(a, fig, cad_still()))) }
+    for n in block_names { on_sheet.push((n.0.clone(), [cad_written(a, n.1, n.1.text, cad_still(), mut sizes)])) }
+    for tx in a.texts { on_sheet.push((tx.layer.clone(), [cad_text(a, tx, cad_still(), mut sizes)])) }
+    for ds in a.doc_syms {
+        let .Some(sd) = a.symdefs.lookup(ds.symdef_id) else {
+            d.errors.push("Documentation Symbol '${ds.id}' refers to symbol definition ID '${ds.symdef_id}' which does not exist in the library. The symbol was not loaded.")
+            continue
         }
-        let pos = cad_pt(a, tx.pos)
-        let (h, w, bold, italic) = cad_text_metrics(a, tx.text_code)
-        let spin = cad_spin_angle(a, tx.orient, tx.mirror)
-        let ang: i64 = if spin == 90 || spin == 270 { 90 } else { 0 }
-        let hj = if spin == 180 || spin == 270 { "right" } else { "left" }
-        for sh_i in targets {
-            d.sheets[sh_i].items.push(.List([
-                kicad_sexpr.atom("text"),
-                kicad_sexpr.quoted(cad_overbar(tx.text)),
-                cad_at(pos, ang),
-                cad_effects(h, w, bold, italic, hj, "bottom", false),
-            ]))
+        let about = cad_pt(a, sd.origin)
+        let m = CadMove { by: minus(cad_pt(a, ds.origin), about), angle: cad_angle_deg(a, ds.orient), scale: ds.scale_num.to_f64() / ds.scale_den.to_f64(), about, mirror: ds.mirror }
+        let all: Vec<kicad_sexpr.Tree> = []
+        for fig in sd.figures { for x in cad_figure(a, fig, m) { all.push(x.clone()) } }
+        for tx in sd.texts {
+            let one = tx.clone()
+            one.mirror = tx.mirror != ds.mirror
+            one.orient = ds.orient - tx.orient
+            all.push(cad_text(a, one, m, mut sizes))
+        }
+        on_sheet.push((ds.layer.clone(), all))
+    }
+    for (layer, items) in on_sheet {
+        for sh_id in a.sheet_order {
+            if layer != sh_id && layer != "ALL_SHEETS" { continue }
+            if sheet_idx.lookup(sh_id) is .Some(i) { for x in items { d.sheets[i].items.push(x.clone()) } }
         }
     }
 
@@ -1767,12 +1871,13 @@ pub fn read_cadstar_sch(data: [u8], path: str, stem: str) -> SchDesign fails { B
     for sh_id in a.sheet_order {
         let .Some(sh_i) = sheet_idx.lookup(sh_id) else { continue }
         let bb = cad_sheet_bbox(mut meas, d.sheets[sh_i].items, d.looks)
+        for q in block_pins { if q.sheet == sh_i && q.boxed.is_some() { bb.merge(meas.label(q.as_label(cad_effects(12700, 12700, false, false, "left", "", false)))) } }
         let tw = if bb.set { bb.wide() } else { 0 }
         let th = if bb.set { bb.tall() } else { 0 }
         let longest = std.num.max(tw, th)
         let margin = cad_round_grid((longest.to_f64() * 0.03).to_i64(), grid)
-        let page_w_mils = cad_div_round(tw + margin * 2, 254)
-        let page_h_mils = cad_div_round(th + margin * 2, 254)
+        let page_w_mils = std.num.max(cad_div_round(tw + margin * 2, 254), 10)
+        let page_h_mils = std.num.max(cad_div_round(th + margin * 2, 254), 10)
         let page_w_iu = page_w_mils * 254
         let page_h_iu = page_h_mils * 254
         let mid = if bb.set { bb.middle() } else { pt(0, 0) }
@@ -1785,7 +1890,7 @@ pub fn read_cadstar_sch(data: [u8], path: str, stem: str) -> SchDesign fails { B
         for it in d.sheets[sh_i].items {
             shifted.push(cad_shift_tree(it, dx, dy))
         }
-        d.sheets[sh_i].items = move shifted
+        d.sheets[sh_i].items = epro_fixup_junctions(shifted, d.looks)
     }
 
     // Warnings

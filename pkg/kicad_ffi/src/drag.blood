@@ -8,14 +8,29 @@ priv struct DragRequest {
     project: str = "", dru: str = "", tx: u64 = 0,
     shove: bool = false, stack: bool = false,
     teardrops: bool = false,
+    // Where the mouse went before (x, y), oldest first. Without it a via goes
+    // straight from its own place, and a track stops short of what blocks it.
+    way: Vec<DragPoint> = [],
+    // Whether the caller knows `arcs` in the reply. Without it the rounded
+    // corners of a dragged via's tracks stay whole.
+    arcs: bool = false,
+    // Tracks that are dragged with the seed. Those parallel to it keep their distance.
+    also: Vec<str> = [],
+    // A track of a differential pair goes without the other half.
+    alone: bool = false,
 }
+@derive(std.Json)
+priv struct DragPoint { x: i64, y: i64 }
+const WAY_LIMIT: u64 = 1000
 
 @derive(std.Json)
 priv struct DragLine { x1: i64, y1: i64, x2: i64, y2: i64, width: i64, layer: u64, net: str }
 @derive(std.Json)
 priv struct DragVia { uuid: str, x: i64, y: i64 }
 @derive(std.Json)
-priv struct DragReply { removed: Vec<str>, segments: Vec<DragLine> = [], vias: Vec<DragVia> = [] }
+priv struct DragArc { x1: i64, y1: i64, mx: i64, my: i64, x2: i64, y2: i64, width: i64, layer: u64, net: str }
+@derive(std.Json)
+priv struct DragReply { removed: Vec<str>, segments: Vec<DragLine> = [], vias: Vec<DragVia> = [], arcs: Vec<DragArc> = [] }
 
 priv fn drag_line(a: pcbnew.router.Point, b: pcbnew.router.Point, width: i64, layers: u64, net: str) -> DragLine {
     let layer: u64 = 0
@@ -59,6 +74,7 @@ priv fn drag_command(mut s: Session, commit: bool, input: str, mut out: [u8], mu
     if code != OK { return code }
     let seed = pcbnew.board.NONE
     let via = false
+    let vias = false
     {
         let b = pcbnew.router.board_view(s.routing[0].snapshot)
         for i in 0..b.items.len() {
@@ -66,10 +82,37 @@ priv fn drag_command(mut s: Session, commit: bool, input: str, mut out: [u8], mu
         }
     }
     if seed == pcbnew.board.NONE || (!via && r.stack) { return E_INVALID }
+    let seeds: Vec<u64> = [seed]
+    if !r.also.is_empty() {
+        let b = pcbnew.router.board_view(s.routing[0].snapshot)
+        let slots: Map<str,u64> = Map.new()
+        for i in 0..b.items.len() { if b.items[i].kind == .Track { slots.insert(b.items[i].uuid.clone(),i) } }
+        if via { return E_INVALID }
+        for id in r.also {
+            let .Some(k) = slots.lookup(id) else { return E_INVALID }
+            if !seeds.contains(k) { seeds.push(k) }
+        }
+    }
     let cursor = pcbnew.router.Point { x:r.x,y:r.y }
     let plan: Vec<pcbnew.router.ViaDrag> = []
     let lines = pcbnew.router.LineChanges {}
-    if via {
+    let mouse: Vec<pcbnew.router.Point> = []
+    if r.way.len() > WAY_LIMIT { return E_INVALID }
+    for p in r.way { mouse.push(pcbnew.router.Point { x:p.x,y:p.y }) }
+    if via && !r.stack && pcbnew.router.via_follows(s.routing[0].snapshot,seed,r.arcs) {
+        if mouse.is_empty() {
+            let b = pcbnew.router.board_view(s.routing[0].snapshot)
+            mouse.push(pcbnew.router.Point { x:b.items[seed].at.x,y:b.items[seed].at.y })
+        }
+        mouse.push(cursor)
+        let .Some(p) = pcbnew.router.preview_via_follow(mut s.routing[0].snapshot,seed,mouse,r.project,r.dru,r.shove,r.arcs) else { return E_INVALID }
+        lines = p.tracks.clone()
+        if !p.vias.is_empty() {
+            let .Some(moved) = pcbnew.router.pushed_vias(s.routing[0].snapshot,p) else { return E_INVALID }
+            plan.push(move moved)
+            vias = true
+        }
+    } else if via {
         let move_plan = if r.stack {
             if r.shove { pcbnew.router.preview_stack_shove(mut s.routing[0].snapshot,seed,cursor,r.project,r.dru) }
             else { pcbnew.router.preview_stack_drag(mut s.routing[0].snapshot,seed,cursor,r.project,r.dru) }
@@ -78,14 +121,33 @@ priv fn drag_command(mut s: Session, commit: bool, input: str, mut out: [u8], mu
         let .Some(p) = move_plan else { return E_INVALID }
         lines = p.tracks.clone()
         plan.push(move p)
+        vias = true
+    } else if r.shove || seeds.len() > 1 {
+        mouse.push(cursor)
+        let shown = if seeds.len() > 1 { pcbnew.router.preview_segments_drag(mut s.routing[0].snapshot,seeds,mouse,r.project,r.dru,r.shove,r.arcs) }
+            else { pcbnew.router.preview_segment_shove(mut s.routing[0].snapshot,seed,mouse,r.project,r.dru,r.arcs,r.alone) }
+        let .Some(p) = shown else { return E_INVALID }
+        lines = p.tracks.clone()
+        if !p.vias.is_empty() {
+            let .Some(moved) = pcbnew.router.pushed_vias(s.routing[0].snapshot,p) else { return E_INVALID }
+            plan.push(move moved)
+            vias = true
+        }
     } else {
-        let .Some(p) = pcbnew.router.preview_segment_drag(mut s.routing[0].snapshot,seed,cursor,r.project,r.dru) else { return E_INVALID }
+        let shown = if mouse.is_empty() { pcbnew.router.preview_segment_drag(mut s.routing[0].snapshot,seed,cursor,r.project,r.dru) }
+        else {
+            mouse.push(cursor)
+            pcbnew.router.preview_segment_walk(mut s.routing[0].snapshot,seed,mouse,r.project,r.dru,r.arcs,r.alone)
+        }
+        let .Some(p) = shown else { return E_INVALID }
         lines = move p
     }
     // Older layer aliases are display names and may not be valid for new items.
-    if !lines.changed.is_empty() && s.scene.version < 20200922 { return E_INVALID }
+    if (!lines.changed.is_empty() || !lines.arcs.is_empty()) && s.scene.version < 20200922 { return E_INVALID }
     let reply = DragReply { removed: lines.removed.clone() }
     let board = pcbnew.router.board_view(s.routing[0].snapshot)
+    // The commit cannot put new tracks in a group, so the preview refuses too.
+    for id in lines.removed { if board.group_of.contains(id) || board.protected_members.contains(id) { return E_INVALID } }
     // Shoves can reroute several nets. Resolve each trace independently,
     // including when the source file stores numeric net codes.
     for leg in lines.changed {
@@ -93,19 +155,29 @@ priv fn drag_command(mut s: Session, commit: bool, input: str, mut out: [u8], mu
         let net = board.nets[leg.trace.net.to_u64()].name.clone()
         reply.segments.push(drag_line(leg.a,leg.b,leg.trace.width,leg.trace.layers,net))
     }
-    if via {
+    for c in lines.arcs {
+        if c.trace.net < 0 || c.trace.net.to_u64() >= board.nets.len() { return E_INVALID }
+        let l = drag_line(c.a,c.b,c.trace.width,c.trace.layers,board.nets[c.trace.net.to_u64()].name)
+        reply.arcs.push(DragArc { x1:l.x1,y1:l.y1,mx:c.mid.x,my:c.mid.y,x2:l.x2,y2:l.y2,width:l.width,layer:l.layer,net:l.net.clone() })
+    }
+    if vias {
         if !drag_target(mut reply,plan[0].via,board) { return E_INVALID }
         for e in plan[0].companions { if !drag_target(mut reply,e,board) { return E_INVALID } }
     }
     let payload = std.json.encode(reply)
     if !commit || out.len() < payload.len() { return copy_bytes(payload,mut out,mut needed) }
+    // Nothing moves: no new revision, and no step to undo.
+    if !vias && lines.changed.is_empty() && lines.arcs.is_empty() && lines.removed.is_empty() {
+        let _closed = drop_tx(mut s,r.tx)
+        return copy_bytes(payload,mut out,mut needed)
+    }
     let ids: Vec<str> = []
-    for _ in 0..lines.changed.len() {
+    for _ in 0..lines.changed.len()+lines.arcs.len() {
         let id = try { fresh_id()? } catch { _ => return E_IO }
         ids.push(move id)
     }
     let reg = pcbnew.coedit.LeaseRegistry.new()
-    let delta = if via { pcbnew.router.via_drag_delta(s.routing[0].snapshot,plan[0],actor,r.base_seq,ids,reg) }
+    let delta = if vias { pcbnew.router.via_drag_delta(s.routing[0].snapshot,plan[0],actor,r.base_seq,ids,reg) }
         else { pcbnew.router.selection_delta(pcbnew.router.board_view(s.routing[0].snapshot),lines,actor,r.base_seq,ids,reg) }
     let .Some(d) = delta else { return E_INVALID }
     if s.scene.version < 20251028 && !inherit_drag_nets(s.source.doc,mut d) { return E_INVALID }
@@ -176,16 +248,19 @@ priv fn drag_command(mut s: Session, commit: bool, input: str, mut out: [u8], mu
 priv fn inherit_drag_nets(doc: kicad_doc.Document, mut delta: pcbnew.coedit.OperationDelta) -> bool {
     let nets: Map<i64,str> = Map.new()
     for e in delta.deltas {
-        if e.op != .Delete { continue }
+        // A via that leaves a pad lays a track where there was none.
+        if e.op != .Delete && e.kind != "move_via" { continue }
         let .Some(old) = kicad_doc.item(doc,e.uuid) else { return false }
         let text = old.fields.lookup("sexpr") ?? ""
         let nodes = kicad_sexpr.parse(text) ?? return false
+        // Without a number the new track has no net, as the old one.
+        if e.net_id == 0 { continue }
         let .Some(i) = kicad_sexpr.child(text,nodes,0,"net") else { return false }
         nets.insert(e.net_id,text[nodes[i].start..nodes[i].end].clone())
     }
     for j in 0..delta.deltas.len() {
         let e = delta.deltas[j]
-        if e.op == .Delete || e.kind != "segment" { continue }
+        if e.op == .Delete || (e.kind != "segment" && e.kind != "arc") || e.net_id == 0 { continue }
         let .Some(net) = nets.lookup(e.net_id) else { return false }
         let ns = kicad_sexpr.parse(e.sexpr) ?? return false
         let .Some(i) = kicad_sexpr.child(e.sexpr,ns,0,"net") else { return false }
@@ -264,4 +339,231 @@ test "route.drag shove identifies the pushed track and its own net" {
     }
     assert front && back && reply.vias.len() == 1
     assert c_close(doc) == OK
+}
+
+test "route.drag shove of a track pushes a via with its leads, one undo step" {
+    let id = "10000000-0000-4000-8000-000000000065"
+    // From the KiCad 17.4 editor, mode "Shove", all copper of it.
+    let board = r#"(kicad_pcb (version 20261031) (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        (segment (start 8.5 5) (end 8.5 7) (width 0.25) (layer "F.Cu") (net "A") (uuid "10000000-0000-4000-8000-000000000000"))
+        (segment (start 8.5 7) (end 7.5 8) (width 0.25) (layer "F.Cu") (net "A") (uuid "10000000-0000-4000-8000-000000000001"))
+        (segment (start 7.5 8) (end 6.5 8) (width 0.25) (layer "F.Cu") (net "A") (uuid "10000000-0000-4000-8000-000000000002"))
+        (segment (start 6.414 6.9) (end 6.014 7.3) (width 0.25) (layer "F.Cu") (net "B") (uuid "10000000-0000-4000-8000-000000000064"))
+        (via (at 6.014 7.3) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "B") (uuid "10000000-0000-4000-8000-000000000065"))
+        (segment (start 6.014 7.3) (end 4.414 7.3) (width 0.25) (layer "B.Cu") (net "B") (uuid "10000000-0000-4000-8000-000000000066"))
+        (segment (start 4.414 7.3) (end 3.614 8.1) (width 0.25) (layer "B.Cu") (net "B") (uuid "10000000-0000-4000-8000-000000000067"))
+        (segment (start 7.513 6.929) (end 7.513 5.329) (width 0.25) (layer "F.Cu") (net "C") (uuid "10000000-0000-4000-8000-000000000068"))
+        (segment (start 7.513 5.329) (end 6.713 4.529) (width 0.25) (layer "F.Cu") (net "C") (uuid "10000000-0000-4000-8000-000000000069"))
+        (segment (start 6.713 4.529) (end 6.713 3.329) (width 0.25) (layer "F.Cu") (net "C") (uuid "10000000-0000-4000-8000-00000000006a")))"#
+    let doc: u64 = 0
+    let tx: u64 = 0
+    let size: u64 = 0
+    let buf = [0u8; 8192]
+    assert c_open_bytes(board,mut doc) == OK
+    let actor: [u8] = "person"
+    let label: [u8] = "Drag"
+    let preview: [u8] = "route.drag.preview"
+    let apply: [u8] = "route.drag.commit"
+    assert c_begin(doc,actor,label,mut tx) == OK
+    let request = "{\"base_seq\":0,\"tx\":$tx,\"seed\":\"10000000-0000-4000-8000-000000000000\",\"shove\":true,\"x\":7000000,\"y\":8000000,\"way\":[{\"x\":8500000,\"y\":6000000},{\"x\":8000000,\"y\":6500000},{\"x\":7500000,\"y\":7500000}]}"
+    assert c_doc_engine_dispatch(doc,preview,request,mut buf,mut size) == OK
+    let shown = utf8(buf[0..size]) ?? ""
+    let reply = std.json.decode<DragReply>(shown)?
+    assert reply.vias.len() == 1 && reply.vias[0].uuid == id
+    assert reply.vias[0].x == 5905358 && reply.vias[0].y == 7009821
+    assert c_doc_engine_dispatch(doc,apply,request,mut buf,mut size) == OK
+    assert utf8(buf[0..size]) == .Some(shown)
+    assert c_serialize(doc,mut buf,mut size) == OK
+    let after = utf8(buf[0..size]) ?? ""
+    assert after.contains(id) && after.contains("(at 5.905358 7.009821)")
+    assert after.contains("(start 5.905358 7.009821)") || after.contains("(end 5.905358 7.009821)")
+    assert c_undo(doc,actor) == OK
+    assert c_serialize(doc,mut buf,mut size) == OK
+    assert utf8(buf[0..size]) == .Some(board.clone())
+    assert c_close(doc) == OK
+}
+
+test "route.drag of a track that stays as it is shows no change" {
+    // The mouse goes along the track itself.
+    let board = r#"(kicad_pcb (version 20261031) (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        (segment (start 2 2) (end 8 8) (width 0.15) (layer "F.Cu") (net "A") (uuid "10000000-0000-4000-8000-000000000001"))
+        (via (at 2 2) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "A") (uuid "10000000-0000-4000-8000-000000000002"))
+        (via (at 8 8) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "A") (uuid "10000000-0000-4000-8000-000000000003")))"#
+    let doc: u64 = 0
+    let tx: u64 = 0
+    let size: u64 = 0
+    let buf = [0u8; 4096]
+    assert c_open_bytes(board,mut doc) == OK
+    let actor: [u8] = "person"
+    let label: [u8] = "Drag"
+    let preview: [u8] = "route.drag.preview"
+    let apply: [u8] = "route.drag.commit"
+    assert c_begin(doc,actor,label,mut tx) == OK
+    let request = "{\"base_seq\":0,\"tx\":$tx,\"seed\":\"10000000-0000-4000-8000-000000000001\",\"shove\":true,\"x\":4800000,\"y\":4800000}"
+    assert c_doc_engine_dispatch(doc,preview,request,mut buf,mut size) == OK
+    let reply = std.json.decode<DragReply>(utf8(buf[0..size]) ?? "")?
+    assert reply.removed.is_empty() && reply.segments.is_empty() && reply.vias.is_empty() && reply.arcs.is_empty()
+    // The commit has nothing to do: it ends the transaction, at the same revision and with no step to undo.
+    let small = [0u8; 1]
+    assert c_doc_engine_dispatch(doc,apply,request,mut small,mut size) == E_SMALL
+    assert c_doc_engine_dispatch(doc,apply,request,mut buf,mut size) == OK
+    assert c_doc_engine_dispatch(doc,apply,request,mut buf,mut size) == E_NO_TX
+    assert c_undo(doc,actor) != OK
+    assert c_serialize(doc,mut buf,mut size) == OK
+    assert utf8(buf[0..size]) == .Some(board.clone())
+    // The next drag works, still at the first revision.
+    assert c_begin(doc,actor,label,mut tx) == OK
+    let real = "{\"base_seq\":0,\"tx\":$tx,\"seed\":\"10000000-0000-4000-8000-000000000003\",\"x\":9000000,\"y\":8000000}"
+    assert c_doc_engine_dispatch(doc,apply,real,mut buf,mut size) == OK
+    assert c_undo(doc,actor) == OK
+    assert c_close(doc) == OK
+}
+
+test "route.drag shove previews only what it can commit" {
+    let own = "10000000-0000-4000-8000-000000000001"
+    let other = "10000000-0000-4000-8000-000000000002"
+    // The pushed track: of a net, without one, in a group, in a group without a net.
+    // A track without a net again in files of KiCad 9, with numbers for nets.
+    for mode in 0..6 {
+        let net = if mode == 5 { "(net 0)" } else if mode == 1 || mode == 4 || mode == 3 { "" } else { r#"(net "B")"# }
+        let group = if mode == 2 || mode == 3 { "(group \"g\" (uuid \"10000000-0000-4000-8000-000000000009\") (members \"$other\"))" } else { "" }
+        let board = "(kicad_pcb (version 20261031) (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal))
+        (segment (start 2 5) (end 6 5) (width 0.25) (layer \"F.Cu\") (net \"A\") (uuid \"$own\"))
+        (segment (start 1 6) (end 7 6) (width 0.25) (layer \"F.Cu\") $net (uuid \"$other\"))$group)"
+        if mode >= 4 { board = board.replace("(version 20261031)",r#"(version 20241229) (net 0 "") (net 7 "A")"#).replace(r#"(net "A")"#,"(net 7)") }
+        let doc: u64 = 0
+        let tx: u64 = 0
+        let size: u64 = 0
+        let buf = [0u8; 8192]
+        assert c_open_bytes(board,mut doc) == OK
+        let actor: [u8] = "person"
+        let label: [u8] = "Drag"
+        let preview: [u8] = "route.drag.preview"
+        let apply: [u8] = "route.drag.commit"
+        assert c_begin(doc,actor,label,mut tx) == OK
+        let request = "{\"base_seq\":0,\"tx\":$tx,\"seed\":\"$own\",\"shove\":true,\"x\":4000000,\"y\":6000000}"
+        let seen = c_doc_engine_dispatch(doc,preview,request,mut buf,mut size)
+        let shown = if seen == OK { utf8(buf[0..size]) ?? "" } else { "" }
+        assert seen == (if mode != 2 && mode != 3 { OK } else { E_INVALID })
+        assert c_doc_engine_dispatch(doc,apply,request,mut buf,mut size) == seen
+        if seen == OK {
+            assert shown.contains(other)
+            assert c_serialize(doc,mut buf,mut size) == OK
+            let after = utf8(buf[0..size]) ?? ""
+            assert !after.contains(other) && after.contains(r#"(net "B")"#) == (mode == 0)
+            // As many tracks name no net as before, and none an empty one.
+            assert after.split(r#"(net "")"#).len() == board.split(r#"(net "")"#).len()
+            assert c_undo(doc,actor) == OK
+        }
+        assert c_serialize(doc,mut buf,mut size) == OK
+        assert utf8(buf[0..size]) == .Some(board.clone())
+        assert c_close(doc) == OK
+    }
+}
+
+test "route.drag of a via that only adds a track commits with net numbers" {
+    let board = r#"(kicad_pcb (version 20241229) (net 0 "") (net 7 "A")
+        (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        (segment (start 5.03 5.03) (end 5 5) (width 0.25) (layer "F.Cu") (net 7) (uuid "10000000-0000-4000-8000-000000000001"))
+        (via (at 5 5) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 7) (uuid "10000000-0000-4000-8000-000000000002")))"#
+    for shove in [false,true] {
+        let doc: u64 = 0
+        let tx: u64 = 0
+        let size: u64 = 0
+        let buf = [0u8; 4096]
+        assert c_open_bytes(board,mut doc) == OK
+        let actor: [u8] = "person"
+        let label: [u8] = "Drag"
+        let preview: [u8] = "route.drag.preview"
+        let apply: [u8] = "route.drag.commit"
+        assert c_begin(doc,actor,label,mut tx) == OK
+        let request = "{\"base_seq\":0,\"tx\":$tx,\"seed\":\"10000000-0000-4000-8000-000000000002\",\"shove\":$shove,\"x\":4800000,\"y\":5000000}"
+        assert c_doc_engine_dispatch(doc,preview,request,mut buf,mut size) == OK
+        let shown = utf8(buf[0..size]) ?? ""
+        let reply = std.json.decode<DragReply>(shown)?
+        assert reply.removed.is_empty() && reply.segments.len() == 1
+        assert c_doc_engine_dispatch(doc,apply,request,mut buf,mut size) == OK
+        assert utf8(buf[0..size]) == .Some(shown)
+        assert c_serialize(doc,mut buf,mut size) == OK
+        // The table, the old track, the new one and the via.
+        assert (utf8(buf[0..size]) ?? "").split("(net 7").len() == 5
+        assert c_undo(doc,actor) == OK
+        assert c_serialize(doc,mut buf,mut size) == OK
+        assert utf8(buf[0..size]) == .Some(board.clone())
+        assert c_close(doc) == OK
+    }
+}
+
+test "route.drag cuts a rounded corner only for a caller that knows arcs" {
+    let arc = "10000000-0000-4000-8000-000000000003"
+    let modern = "(kicad_pcb (version 20261031) (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal))
+        (via (at 4 4.5) (size 0.6) (drill 0.3) (layers \"F.Cu\" \"B.Cu\") (net \"A\") (uuid \"10000000-0000-4000-8000-000000000001\"))
+        (segment (start 4 4.5) (end 4.71716 5.21716) (width 0.25) (layer \"B.Cu\") (net \"A\") (uuid \"10000000-0000-4000-8000-000000000002\"))
+        (arc (start 4.71716 5.21716) (mid 5.03045 5.42649) (end 5.4 5.5) (width 0.25) (layer \"B.Cu\") (net \"A\") (uuid \"$arc\"))
+        (segment (start 5.4 5.5) (end 6.8 5.5) (width 0.25) (layer \"B.Cu\") (net \"A\") (uuid \"10000000-0000-4000-8000-000000000004\")))"
+    for numbered in [false,true] {
+        let board = if numbered { modern.replace("(version 20261031)",r#"(version 20241229) (net 0 "") (net 7 "A")"#).replace(r#"(net "A")"#,"(net 7)") } else { modern.clone() }
+        for arcs in [false,true] {
+            let doc: u64 = 0
+            let tx: u64 = 0
+            let size: u64 = 0
+            let buf = [0u8; 8192]
+            assert c_open_bytes(board,mut doc) == OK
+            let actor: [u8] = "person"
+            let label: [u8] = "Drag"
+            let preview: [u8] = "route.drag.preview"
+            let apply: [u8] = "route.drag.commit"
+            assert c_begin(doc,actor,label,mut tx) == OK
+            let request = "{\"base_seq\":0,\"tx\":$tx,\"seed\":\"10000000-0000-4000-8000-000000000001\",\"arcs\":$arcs,\"x\":5000000,\"y\":4000000}"
+            assert c_doc_engine_dispatch(doc,preview,request,mut buf,mut size) == OK
+            let shown = utf8(buf[0..size]) ?? ""
+            let reply = std.json.decode<DragReply>(shown)?
+            assert reply.arcs.len() == (if arcs { 1 } else { 0 }) && reply.removed.contains(arc) == arcs
+            assert c_doc_engine_dispatch(doc,apply,request,mut buf,mut size) == OK
+            assert utf8(buf[0..size]) == .Some(shown)
+            assert c_serialize(doc,mut buf,mut size) == OK
+            let after = utf8(buf[0..size]) ?? ""
+            assert after.contains(arc) != arcs && after.split("(arc ").len() == 2
+            if arcs { assert after.contains("(mid ") && after.contains("5.030252 5.42697") }
+            if numbered { assert !after.contains(r#"(net "A")"#) }
+            assert c_undo(doc,actor) == OK
+            assert c_serialize(doc,mut buf,mut size) == OK
+            assert utf8(buf[0..size]) == .Some(board.clone())
+            assert c_close(doc) == OK
+        }
+    }
+}
+
+test "route.drag refuses to split a stack on shared copper" {
+    let other = r#"(via blind (at 5 5) (size 0.6) (drill 0.3) (layers "In1.Cu" "B.Cu") (net "A") (uuid "10000000-0000-4000-8000-000000000002"))"#
+    let board = r#"(kicad_pcb (version 20261031)
+        (layers (0 "F.Cu" signal) (4 "In1.Cu" signal) (6 "In2.Cu" signal) (2 "B.Cu" signal))
+        (via blind (at 5 5) (size 0.6) (drill 0.3) (layers "F.Cu" "In1.Cu") (net "A") (uuid "10000000-0000-4000-8000-000000000001"))
+        (segment (start 5 5) (end 3 3) (width 0.25) (layer "In1.Cu") (net "A") (uuid "10000000-0000-4000-8000-000000000003"))
+        (segment (start 5 5) (end 5 7) (width 0.25) (layer "F.Cu") (net "A") (uuid "10000000-0000-4000-8000-000000000004"))
+        (segment (start 5 7) (end 7 9) (width 0.25) (layer "F.Cu") (net "A") (uuid "10000000-0000-4000-8000-000000000005"))"#
+    let actor: [u8] = "person"
+    let label: [u8] = "Drag"
+    let preview: [u8] = "route.drag.preview"
+    let apply: [u8] = "route.drag.commit"
+    for stacked in [true,false] {
+        let source = if stacked { "$board$other)" } else { "$board)" }
+        let doc: u64 = 0
+        let tx: u64 = 0
+        let size: u64 = 0
+        let buf = [0u8; 4096]
+        assert c_open_bytes(source,mut doc) == OK
+        for shove in [false,true] {
+            for arcs in [false,true] {
+                assert c_begin(doc,actor,label,mut tx) == OK
+                let request = "{\"base_seq\":0,\"tx\":$tx,\"seed\":\"10000000-0000-4000-8000-000000000001\",\"shove\":$shove,\"arcs\":$arcs,\"x\":4000000,\"y\":6000000}"
+                assert c_doc_engine_dispatch(doc,preview,request,mut buf,mut size) == (if stacked { E_INVALID } else { OK })
+                if stacked { assert c_doc_engine_dispatch(doc,apply,request,mut buf,mut size) == E_INVALID }
+                assert c_rollback(doc,tx) == OK
+                assert c_serialize(doc,mut buf,mut size) == OK
+                assert utf8(buf[0..size]) == .Some(source.clone())
+            }
+        }
+        assert c_close(doc) == OK
+    }
 }

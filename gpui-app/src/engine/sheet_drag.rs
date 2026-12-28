@@ -117,6 +117,8 @@ pub struct Pulled {
     ride: Around,
     /// Pins of sheets, which go along the edges of theirs and not as they are pulled.
     pub pins: Option<Box<sheet_pin_slide::Sliders>>,
+    /// Wires go straight to where they are pulled, at any angle.
+    pub(super) free: bool,
 }
 
 impl Pull {
@@ -170,6 +172,9 @@ impl Pulled {
 impl Pulled {
     pub(super) fn of_pins(ids: &[u64], pins: sheet_pin_slide::Sliders) -> Self {
         Self { ids: ids.to_vec(), pins: Some(Box::new(pins)), ..Self::default() }
+    }
+    pub(super) fn slanting(self, free: bool) -> Self {
+        Self { free, ..self }
     }
     /// Everything that is changed when it is pulled, new wires aside.
     fn touched(&self) -> impl Iterator<Item = u64> + '_ {
@@ -373,7 +378,14 @@ fn tidy(legs: Vec<(bool, [XY; 2])>, lines: &[(bool, [XY; 2])]) -> Vec<(bool, [XY
         out = out.into_iter().flat_map(cut).collect();
     }
     let at = |k: usize, c: f64, v: f64| if k == 1 { [c, v] } else { [v, c] };
-    out.into_iter().map(|(bus, k, c, [a, b])| (bus, [at(k, c, a), at(k, c, b)])).collect()
+    let mut slanted: Vec<(bool, [XY; 2])> = vec![];
+    for leg in legs.iter().filter(|l| run(l).is_none() && !same(l.1[0], l.1[1])) {
+        let there = |o: &(bool, [XY; 2])| o.0 == leg.0 && (same(o.1[0], leg.1[0]) && same(o.1[1], leg.1[1]) || same(o.1[0], leg.1[1]) && same(o.1[1], leg.1[0]));
+        if !slanted.iter().chain(lines).any(there) {
+            slanted.push(*leg);
+        }
+    }
+    out.into_iter().map(|(bus, k, c, [a, b])| (bus, [at(k, c, a), at(k, c, b)])).chain(slanted).collect()
 }
 
 /// Whether a label or a pin of this name stands for a bus.
@@ -434,7 +446,7 @@ impl Doc {
         if self.are_sheet_pins(ids) {
             return self.pulled_pins(ids);
         }
-        Ok(pulled(&self.parts(&[])?, ids))
+        Ok(pulled(&self.parts(&[])?, ids).slanting(self.free_wires))
     }
     /// What is turned on the way is only shifted here. Its wires go to where it is once it is turned as well.
     pub(super) fn drag_on_sheet(&self, ids: &[u64], by: impl Into<Swing>) -> R<Batch> {
@@ -491,7 +503,9 @@ impl Doc {
                 let mut piece = n.clone();
                 piece.set(board_edits::points(leg)?);
                 if k > 0 {
-                    piece.set(board_edits::fresh());
+                    let u = board_edits::fresh();
+                    batch.born.push((u.arg(0), line.id));
+                    piece.set(u);
                 }
                 batch.put.push(piece);
             }
@@ -590,6 +604,22 @@ mod tests {
         assert_eq!(pulled(&parts, &[1, 4]).lines.len(), 2);
     }
     #[test]
+    fn slanted_new_wires_are_kept_once() {
+        let leg = (false, [[0., 0.], [3., 1.]]);
+        assert_eq!(tidy(vec![leg, (false, [[3., 1.], [0., 0.]]), (true, leg.1)], &[]), [leg, (true, leg.1)]);
+        assert!(tidy(vec![leg], &[leg]).is_empty());
+    }
+    #[test]
+    fn free_wires_slant() {
+        // A corner at [5, 0], and a pin with nothing but another one on it.
+        let parts = [(1, Part::Pin([0., 0.], false)), (2, line([0., 0.], [5., 0.])), (3, line([5., 0.], [5., 5.])), (4, Part::Pin([0., 0.], false))];
+        let p = pulled(&parts, &[1]).slanting(true);
+        assert_eq!(p.wires([-2., 3.])[0], (false, vec![[5., 0.], [-2., 3.]]));
+        assert_eq!(p.wires([-2., 3.]).iter().map(|w| w.1.len()).max(), Some(2), "none bends");
+        let alone = pulled(&[(1, Part::Pin([0., 0.], false)), (2, Part::Pin([0., 0.], false))], &[1]).slanting(true);
+        assert_eq!(alone.wires([3., 1.]), [(false, vec![[0., 0.], [3., 1.]])]);
+    }
+    #[test]
     fn things_that_touch_get_a_wire_between_them() {
         let parts = [(1, Part::Pin([0., 0.], false)), (2, Part::Pin([0., 0.], false)), (3, line([5., -5.], [5., 5.])), (4, Part::Label([5., 0.], false))];
         assert_eq!(pulled(&parts, &[1]).wires([3., 1.]), [[[0., 0.], [3., 0.]], [[3., 0.], [3., 1.]]].map(|l| (false, l.to_vec())));
@@ -668,6 +698,13 @@ mod tests {
             let mut doc = open_doc(path.as_ref()).unwrap();
             let was = doc.render().unwrap();
             let pins: Vec<u64> = doc.items.iter().zip(&doc.pieces.of).filter(|(t, p)| t.kind == KB_ITEM_SHEET_PIN && **p != 0).map(|p| *p.1).collect();
+            // Beside every pin on the left or right the way out leads out of its sheet.
+            for pin in doc.pulled(&pins).unwrap().pins.iter().flat_map(|p| &p.pins) {
+                let way = doc.out_of_sheet(pin.at).unwrap();
+                assert_eq!(way.is_none(), pin.side.flat(), "{path}: {:?}", pin.at);
+                let [x, w] = [pin.frame.at[0], pin.frame.size[0]];
+                assert!(way.is_none_or(|w2| !(x..=x + w).contains(&(pin.at[0] + w2 * 0.1))), "{path}: {:?}", pin.at);
+            }
             let parts = doc.parts(&pins).unwrap();
             let before = nets(&parts);
             let (mut done, mut refused, mut more, mut slowest, mut forced) = (0, 0, 0, 0, vec![]);
@@ -804,12 +841,13 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires KICAD_TEST_SHEETS, sheets separated by colons, and the real Blood library"]
+    #[ignore = "requires KICAD_TEST_SHEETS, sheets separated by colons, and the real Blood library; KICAD_TEST_SLANT for wires at any angle"]
     fn dragging_on_real_sheets_keeps_every_connection() {
         let most: usize = std::env::var("KICAD_TEST_DRAGS").ok().and_then(|n| n.parse().ok()).unwrap_or(40);
         let mut lost = vec![];
         for path in std::env::var("KICAD_TEST_SHEETS").unwrap().split(':') {
             let mut doc = open_doc(path.as_ref()).unwrap();
+            doc.free_wires = std::env::var_os("KICAD_TEST_SLANT").is_some();
             let was = doc.render().unwrap();
             let parts = doc.parts(&[]).unwrap();
             let before = nets(&parts);
@@ -855,7 +893,10 @@ mod tests {
                     assert!(doc.render().unwrap() == was, "undo gives the same bytes");
                 }
             }
-            lost.extend(forced.iter().map(|f| format!("{path}: {f}: a wire touches another net")));
+            // Slanted ones go straight there, as KiCad's do, whatever is in between.
+            if !doc.free_wires {
+                lost.extend(forced.iter().map(|f| format!("{path}: {f}: a wire touches another net")));
+            }
             println!("note: {done} drags, {more} also touched something else, {} by a wire, slowest path {} ms after {} ms | {path}", forced.len(), slowest.0, slowest.1);
         }
         assert!(lost.is_empty(), "{} lost or made a connection:\n{}", lost.len(), lost[..lost.len().min(12)].join("\n"));

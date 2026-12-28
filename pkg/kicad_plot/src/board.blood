@@ -24,6 +24,8 @@ pub struct BoardOptions {
     pub theme: str = ""
     /// KiCad's settings folder.
     pub config: str = ""
+    /// The folder of KiCad's plugin manager, which can hold colour themes.
+    pub installed: str = ""
     /// Folders to look for outline fonts in.
     pub fonts: Vec<str> = []
     pub places: FontPlaces = FontPlaces {}
@@ -217,6 +219,7 @@ struct Part {
     node: u64
     at: P
     angle: f64
+    scale: f64 = 1.0
     back: bool
     dnp: bool
     own: Mask
@@ -234,11 +237,14 @@ pub struct BoardPlot {
     o: BoardOptions
     font: Font
     theme: BoardTheme
+    /// The name of a colour theme asked for that there isn't.
+    pub lost_theme: str
     copper: Mask
     stack: u64
     version: u64
     drawings: Vec<Thing>
     parts: Vec<Part>
+    item_scale: Map<u64, f64> = Map.new()
     /// The board as the properties and net classes of its parts are looked up, where a text asks for one.
     known: Option<pcbnew.board.Board>
     tracks: Vec<Thing>
@@ -259,10 +265,17 @@ pub struct BoardPlot {
     paste_margin: i64
     paste_ratio: f64
     least_mask: i64
-    margin_rules: bool
+    rule_board: Option<pcbnew.board.Board> = .None
+    rule_set: Option<pcbnew.rules.Rules> = .None
+    rule_nodes: Map<u64, u64> = Map.new()
+    has_mask_rules: bool = false
+    has_paste_abs_rules: bool = false
+    has_paste_rel_rules: bool = false
     error: i64
     /// The line width of the graphic drawn last, as its endings go by it.
     last_width: i64 = 0
+    /// Whether closed shapes have endings, too: KiCad keeps them for the ink of a graphic but does not plot them.
+    closed_ends: bool = false
     fab_pen: i64
     /// The faces used by the board that are installed, and whether it brings its own.
     faces: Set<str>
@@ -275,8 +288,14 @@ pub struct BoardPlot {
     tight: bool
     /// What is drawn otherwise than KiCad draws it.
     pub notes: Vec<str>
+    /// What KiCad says when it reads a board that asks for a font this computer does not have.
+    pub missed: Vec<str>
     dash_ratio: f64
     gap_ratio: f64
+    /// Text boxes are read as they lie in a part seen from its back.
+    over: bool = false
+    /// Text boxes of parts are read as they lie in the part.
+    at_home: bool = false
     /// The layers, and among them the values and references, the project shows.
     seen: Mask
     values_seen: bool
@@ -289,6 +308,8 @@ pub struct BoardPlot {
     taken: Map<u64, str>
     /// Where the words of each dimension go and how far they turn, by their node.
     settled: Map<u64, (P, f64)>
+    /// 0-based (row, col) per `table_cell` node for `${ROW}`, `${COL}`, `${ADDR}` resolution.
+    cell_pos: Map<u64, (u64, u64)> = Map.new()
     wires: Map<str, Vec<u64>>
     posts: Map<str, Vec<u64>>
 }
@@ -324,7 +345,13 @@ fn BoardPlot.read_part(mut b: BoardPlot, i: u64) fails { Unsupported } {
         p.at = b.d.spot(t, "translate")
         p.angle = b.d.real(b.d.kid(t, "rotate"), 0)
         let s = b.d.kid(t, "scale")
-        if s != NOWHERE && (b.d.real(s, 0) != 1.0 || b.d.real(s, 1) != 1.0) { fail Unsupported { what: "scaled footprint" } }
+        if s != NOWHERE {
+            let sx = b.d.real(s, 0)
+            let sy = b.d.real(s, 1)
+            let cap = if sx > sy { sx } else { sy }
+            if sx <= 0.0 || sy <= 0.0 || std.f64.abs(sx - sy) > 0.000000001 * cap { fail Unsupported { what: "scaled footprint" } }
+            p.scale = sx
+        }
     }
     let own = b.d.kid(i, "private_layers")
     if own != NOWHERE {
@@ -345,12 +372,22 @@ fn BoardPlot.read_part(mut b: BoardPlot, i: u64) fails { Unsupported } {
         if !b.d.n[now].list { continue }
         let kind = b.d.name(now)
         if silent_in_part(kind) { continue }
+        if p.scale != 1.0 {
+            if kind == "table" || kind == "drill_chart" || kind == "stackup_table" || kind == "barcode" || kind == "dimension" {
+                fail Unsupported { what: "scaled footprint" }
+            }
+            if kind == "pad" && (b.d.word(now, 2) == "custom" || b.has_custom_stack(now)) {
+                fail Unsupported { what: "scaled footprint" }
+            }
+            if !is_text_box(kind) { b.item_scale.insert(now, p.scale) }
+        }
         let item = Thing { node: now, on: b.d.layers(now, b.copper) }
         // The words of a dimension are a text of the part, and are drawn again with its lines.
         if kind == "dimension" {
             loose.push(item)
             b.settle_words(now)
         }
+        if kind == "table" || kind == "drill_chart" || kind == "stackup_table" { b.index_table(now) }
         if kind == "pad" {
             // A plated hole goes through every layer, unless the part has layers of its own.
             if b.d.word(now, 1) == "thru_hole" && b.d.kid(i, "stackup") == NOWHERE { item.on = item.on.with(b.copper) }
@@ -439,9 +476,32 @@ fn board_as_kept(move text: str, path: str, options: BoardOptions) -> BoardPlot 
     board_as_kept_nodes(move text, move nodes, path, pro, options)?
 }
 
+/// The board without the name of KiCad's own font on its texts, which are drawn like those that name none.
+fn unfaced(text: str) -> Option<str> {
+    let own = "(face \"KiCad Font"
+    if !text.contains(own) { return .None }
+    let parts = text.split(own)
+    let out = parts[0].clone()
+    for i in 1..parts.len() {
+        let at: u64 = 0
+        while at < parts[i].len() && parts[i].byte(at) != ')' { at += 1 }
+        out.push(if at < parts[i].len() { parts[i][at + 1..parts[i].len()] } else { "" })
+    }
+    .Some(out)
+}
+
+test "a text in KiCad's own font by name is one that names no font" {
+    assert unfaced("(font (face \"KiCad Font\") (size 1 1)) (font (face \"KiCad Font Two\") (bold yes))") == .Some("(font  (size 1 1)) (font  (bold yes))")
+    assert unfaced("(font (face \"Lato\"))") is .None
+}
+
 fn board_as_kept_nodes(move text: str, move nodes: Vec<kicad_sexpr.Node>, path: str, pro: str, options: BoardOptions) -> BoardPlot needs { std.sys.Fs } fails { Unsupported } {
     let stem = if path.ends_with(".kicad_pcb") { path[0..(path.len() - 10)].clone() } else { path.clone() }
     let world = options.world.clone()
+    if unfaced(text) is .Some(plain) {
+        nodes = kicad_sexpr.parse(plain) catch { _ => fail Unsupported { what: "board file" } }
+        text = plain
+    }
     world.learn(text, path)
     world.learn(pro, path)
     let d = Source { text: move text, n: move nodes }
@@ -526,7 +586,7 @@ fn board_as_kept_nodes(move text: str, move nodes: Vec<kicad_sexpr.Node>, path: 
     let dash = d.real(d.kid(params, "dashed_line_dash_ratio"), 0)
     let gap = d.real(d.kid(params, "dashed_line_gap_ratio"), 0)
     let version = number(d.string(0, "version")).to_u64()
-    let theme = board_theme(options.theme, options.config)?
+    let (theme, lost_theme) = board_theme(options.theme, ThemePlaces { mine: options.config.clone(), installed: options.installed.clone() })
     let frame = if options.frame { frame_sheet(sheet, root, dir, options.vars)? } else { kicad_sexpr.Tree.List([]) }
     // The project's own drawing sheet can ask too.
     let on_sheet = if options.frame && !sheet.is_empty() { frame.pretty() } else { "" }
@@ -573,7 +633,7 @@ fn board_as_kept_nodes(move text: str, move nodes: Vec<kicad_sexpr.Node>, path: 
                         if p.same { faces.insert(key.clone()) }
                         if p.open() is .Some(t) {
                             let _ = type_faces.insert(key.clone(), move t)
-                            if !p.same { stand_ins.push("font '$family' is not installed: drawn in ${p.name}, as KiCad does") }
+                            if !p.same { stand_ins.push("Font '$family' not found; substituting '${p.name}'.") }
                         }
                     } else {
                         if have is .None { have = .Some(installed_faces(options.fonts)) }
@@ -587,15 +647,40 @@ fn board_as_kept_nodes(move text: str, move nodes: Vec<kicad_sexpr.Node>, path: 
         }
         i += 1
     }
+    let rule_board: Option<pcbnew.board.Board> = .None
+    let rule_set: Option<pcbnew.rules.Rules> = .None
+    let rule_nodes: Map<u64, u64> = Map.new()
+    let has_mask_rules = false
+    let has_paste_abs_rules = false
+    let has_paste_rel_rules = false
+    if rules.contains("solder_mask_expansion") || rules.contains("solder_paste") {
+        let rb = pcbnew.board.parse(d.text) catch { _ => fail Unsupported { what: "margin rule" } }
+        let rs = pcbnew.rules.prepare(mut rb, pro, rules)
+        has_mask_rules = pcbnew.rules.has_rules(rs, .MaskExpansion)
+        has_paste_abs_rules = pcbnew.rules.has_rules(rs, .PasteAbs)
+        has_paste_rel_rules = pcbnew.rules.has_rules(rs, .PasteRel)
+        if has_mask_rules || has_paste_abs_rules || has_paste_rel_rules {
+            for idx in 0..rb.items.len() {
+                let nd = rb.items[idx].node
+                if nd != pcbnew.rules.NONE { rule_nodes.insert(nd, idx) }
+            }
+            rule_board = .Some(move rb)
+            rule_set = .Some(move rs)
+        }
+    }
     let b = BoardPlot {
-        o: BoardOptions { world: move world, ..options.clone() }, font: Font.new(), theme, copper: Mask { lo: enabled.lo & 0x5555555555555555, hi: 0 }, stack: count, version, drawings: [], known
+        o: BoardOptions { world: move world, ..options.clone() }, font: Font.new(), theme, lost_theme, copper: Mask { lo: enabled.lo & 0x5555555555555555, hi: 0 }, stack: count, version, drawings: [], known
         parts: [], tracks: [], vias: [], zones: [], maps: [], titles, enabled, vars, title, paper, w, h, frame, file: path.clone()
         mask_margin: d.length(set, "pad_to_mask_clearance"), paste_margin: d.length(set, "pad_to_paste_clearance")
         paste_ratio: d.real(d.kid(set, "pad_to_paste_clearance_ratio"), 0), least_mask: d.length(set, "solder_mask_min_width")
-        margin_rules: rules.contains("solder_mask_expansion") || rules.contains("solder_paste"), error, fab_pen, faces: move faces, type_faces: move type_faces
-        embedded: d.flag(0, "embedded_fonts"), yards: [], tight: false, notes: stand_ins.clone()
+        rule_board, rule_set, rule_nodes, has_mask_rules, has_paste_abs_rules, has_paste_rel_rules, error, fab_pen, faces: move faces, type_faces: move type_faces
+        embedded: d.flag(0, "embedded_fonts"), yards: [], tight: false, notes: [], missed: stand_ins.clone()
         dash_ratio: if dash > 0.0 { dash } else { 12.0 }, gap_ratio: if gap > 0.0 { gap } else { 3.0 }, drew: [], seen, values_seen, refs_seen, d: move d
         nets: Map.new(), taken: Map.new(), settled: Map.new(), wires: Map.new(), posts: Map.new()
+    }
+    if on_sheet.contains("(face ") {
+        b.font.hold(held_fonts(root, 0))
+        b.font.learn(b.frame, options.places)
     }
     k = 2
     while k < b.d.n[0].after {
@@ -615,6 +700,7 @@ fn board_as_kept_nodes(move text: str, move nodes: Vec<kicad_sexpr.Node>, path: 
         }
         let item = Thing { node: now, on: b.d.layers(now, b.copper) }
         if kind == "dimension" { b.settle_words(now) }
+        if kind == "table" || kind == "drill_chart" || kind == "stackup_table" { b.index_table(now) }
         if kind == "drill_map" { b.maps.push(item) } else if kind == "segment" || kind == "arc" { b.tracks.push(item) } else if kind == "zone" { b.zones.push(item) } else { b.drawings.push(item) }
     }
     if options.gerber || b.sheds() { b.sort_wires() }
@@ -784,9 +870,36 @@ fn project_words(text: str, mut vars: Map<str, str>) {
 /// The text variables of the project.
 pub fn BoardPlot.variables(b: BoardPlot) -> Map<str, str> { b.vars.clone() }
 
-fn BoardPlot.variable(b: BoardPlot, key: str, part: u64, layer: u64, depth: u64) -> Option<str> fails { Unsupported } {
+fn BoardPlot.index_table(mut b: BoardPlot, i: u64) {
+    let across = b.d.size(b.d.kid(i, "column_count"), 0) / 1000000
+    if across < 1 { return }
+    let n = across.to_u64()
+    let cells = b.table_cells(i)
+    for idx in 0..cells.len() { b.cell_pos.insert(cells[idx], (idx / n, idx % n)) }
+}
+
+fn col_name(col: u64) -> str {
+    let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    let out = ""
+    let idx: i64 = col.to_i64()
+    while idx >= 0 {
+        let k = (idx % 26).to_u64()
+        out = "${letters[k..k + 1]}$out"
+        idx = idx / 26 - 1
+    }
+    out
+}
+
+fn BoardPlot.variable(b: BoardPlot, key: str, part: u64, layer: u64, depth: u64, cell: u64 = NOWHERE) -> Option<str> fails { Unsupported } {
     // Warnings and errors written on a board show in its checks alone, and are left out here.
     for told in ["ERC_WARNING", "ERC_ERROR", "DRC_WARNING", "DRC_ERROR"] { if key.starts_with(told) { return .Some("") } }
+    if cell != NOWHERE {
+        if b.cell_pos.lookup(cell) is .Some(pos) {
+            if key == "ROW" { return .Some("${pos.0 + 1}") }
+            if key == "COL" { return .Some("${pos.1 + 1}") }
+            if key == "ADDR" { return .Some("${col_name(pos.1)}${pos.0 + 1}") }
+        }
+    }
     if key == "LAYER" { return .Some(b.titles[layer].clone()) }
     if part != NOWHERE { if b.variable_of(key, part, layer, depth)? is .Some(v) { return .Some(v) } }
     if key.contains(":") { return b.other_part(key, depth)? }
@@ -838,7 +951,9 @@ fn BoardPlot.variable_of(b: BoardPlot, key: str, part: u64, layer: u64, depth: u
         while end > ask.len() && key.byte(end - 1) != ')' { end -= 1 }
         let number = if end > ask.len() { key[ask.len()..end - 1].clone() } else { "" }
         for pad in p.pads {
-            if b.d.word(pad.node, 0) != number { continue }
+            // PAD::CanHaveNumber clears aperture and NPTH pad numbers on load.
+            let numbered = pad.on.copper() && b.d.word(pad.node, 1) != "np_thru_hole"
+            if (if numbered { b.d.word(pad.node, 0) } else { "" }) != number { continue }
             if ask == "NET_CLASS(" { return b.looked_up(key, part)? }
             if ask == "PIN_NAME(" { return .Some(b.d.string(pad.node, "pinfunction")) }
             let net = b.d.kid(pad.node, "net")
@@ -907,7 +1022,7 @@ priv const ESCAPES: [(str, str); 14] = [
 ]
 
 // A text with its variables and `{slash}` escapes filled in. Unknown ones stay.
-fn BoardPlot.fill(b: BoardPlot, given: str, part: u64, layer: u64, depth: u64) -> str fails { Unsupported } {
+fn BoardPlot.fill(b: BoardPlot, given: str, part: u64, layer: u64, depth: u64, cell: u64 = NOWHERE) -> str fails { Unsupported } {
     let s = if depth == 0 { b.barred(given) } else { given.clone() }
     if !s.contains("{") || depth > 8 { return s.clone() }
     let out = std.bytes.Bytes.new()
@@ -943,12 +1058,14 @@ fn BoardPlot.fill(b: BoardPlot, given: str, part: u64, layer: u64, depth: u64) -
         let key = s[from..e].clone()
         let got: Option<str> = .None
         if dollar && key.contains("$${") {
-            key = b.fill(key, part, layer, depth + 1)?
+            key = b.fill(key, part, layer, depth + 1, cell)?
             got = .Some("$${$key}")
         }
         if dollar {
-            if b.variable(key, part, layer, depth)? is .Some(v) {
-                got = .Some(if v.contains(SHUT_DOLLAR) || v.contains(SHUT_AT) { b.fill(open_words(v), part, layer, depth + 1)? } else { v })
+            if key.is_empty() {
+                got = .Some("")
+            } else if b.variable(key, part, layer, depth, cell)? is .Some(v) {
+                got = .Some(if v.contains(SHUT_DOLLAR) || v.contains(SHUT_AT) { b.fill(open_words(v), part, layer, depth + 1, cell)? } else { v })
             }
         } else { for x in ESCAPES { if x.0 == key { got = .Some(x.1.clone()) } } }
         if got is .Some(v) { out.push_str(v) } else if dollar { out.push_str("$${$key}") } else { out.push_str(s[i..e + 1]) }
@@ -1110,8 +1227,6 @@ fn BoardPlot.glyph_rings(mut b: BoardPlot, i: u64, f: u64, shown: str, at: P, an
             "font '$face' is not installed: drawn with the letters stored in the board, where KiCad picks another font"
         })
     }
-    // KiCad stores letters only, so a bar would be missing.
-    if shown.contains("~{") { fail Unsupported { what: "stored letters without the bar over them" } }
     if saved == NOWHERE || b.d.word(saved, 0) != shown { fail Unsupported { what: "outline font" } }
     let out: Vec<GlyphPart> = []
     let k = saved + 2
@@ -1193,18 +1308,29 @@ fn BoardPlot.face_number(mut b: BoardPlot, f: u64) -> u64 {
 /// The PDF file of pages this board drew, whose texts name its fonts.
 pub fn BoardPlot.pdf(mut b: BoardPlot, pages: [PdfPage], info: PdfInfo) -> std.bytes.Bytes fails { Unsupported } { write_pdf(pages, info, mut b.font)? }
 
+/// The same for a page as SVG, PostScript and a picture.
+pub fn BoardPlot.svg(mut b: BoardPlot, c: Canvas, page: SvgPage) -> std.bytes.Bytes { write_svg(c, page, mut b.font) }
+pub fn BoardPlot.ps(mut b: BoardPlot, c: Canvas, page: PsPage) -> std.bytes.Bytes fails { Unsupported } { write_ps(c, page, mut b.font)? }
+pub fn BoardPlot.png(mut b: BoardPlot, c: Canvas, page: PngPage) -> Raster fails { Unsupported } { draw_png(c, page, mut b.font)? }
+
+/// Why a text could not be drawn after all, or nothing.
+pub fn BoardPlot.trouble(b: BoardPlot) -> str { b.font.trouble.clone() }
+
+/// What there is to say about the fonts once its pages are written.
+pub fn BoardPlot.remarks(b: BoardPlot) -> Vec<str> { b.font.notes.clone() }
+
 // A stroked text and its pen.
 fn BoardPlot.label(b: BoardPlot, i: u64, shown: str, at: P, angle: f64) -> (Label, i64) fails { Unsupported } {
     let fx = b.d.kid(i, "effects")
     let f = b.d.kid(fx, "font")
     let j = b.d.kid(fx, "justify")
-    if b.d.kid(f, "line_spacing") != NOWHERE && shown.contains("\n") { fail Unsupported { what: "line spacing" } }
+    let gap = b.d.kid(f, "line_spacing")
     let (w, h) = b.text_size(i)
     let bold = b.d.flag(f, "bold")
     let t = Label {
         text: shown.clone(), at, angle, w, h, hjust: if b.d.flag(j, "left") { LOW } else if b.d.flag(j, "right") { HIGH } else { MID }
         vjust: if b.d.flag(j, "top") { LOW } else if b.d.flag(j, "bottom") { HIGH } else { MID }, italic: b.d.flag(f, "italic"), bold
-        mirror: b.d.flag(j, "mirror")
+        mirror: b.d.flag(j, "mirror"), spacing: if gap == NOWHERE { 1.0 } else { b.d.real(gap, 0) }
     }
     (t, b.pen_of(i))
 }
@@ -1212,25 +1338,149 @@ fn BoardPlot.label(b: BoardPlot, i: u64, shown: str, at: P, angle: f64) -> (Labe
 // Width and height of a text's letters. KiCad's own size is 50 mils; a text that has effects but
 // no size there comes from a version whose size was 60.
 fn BoardPlot.text_size(b: BoardPlot, i: u64) -> (i64, i64) {
+    let s = b.scale_of(i)
     let fx = b.d.kid(i, "effects")
-    if fx == NOWHERE { return (1270000, 1270000) }
+    if fx == NOWHERE { return (scaled(1270000, s), scaled(1270000, s)) }
     let size = b.d.kid(b.d.kid(fx, "font"), "size")
-    if size == NOWHERE { return (1524000, 1524000) }
-    (b.d.size(size, 1), b.d.size(size, 0))
+    if size == NOWHERE { return (scaled_text_val(1524000, s), scaled_text_val(1524000, s)) }
+    (scaled_text_val(b.d.size(size, 1), s), scaled_text_val(b.d.size(size, 0), s))
 }
 
 // The pen a text is drawn with.
 fn BoardPlot.pen_of(b: BoardPlot, i: u64) -> i64 {
     let f = b.d.kid(b.d.kid(i, "effects"), "font")
     let (w, h) = b.text_size(i)
-    let thick = b.stored_pen(f)
+    let thick = scaled_text_val(b.stored_pen(f), b.scale_of(i))
     // Only bold text in the stroke font has its pen widened.
     text_pen(thick, w, h, b.d.flag(f, "bold") && (thick <= 1 || b.is_stroked(f)), 0)
 }
 
+// KiCad's parseText calls SetTextSize/SetTextThickness (dividing by S) then SetLibTextSize(GetTextSize())
+// (multiplying by S), rounding at each step before GetTextSize multiplies by S again on plot.
+fn scaled_text_val(v: i64, s: f64) -> i64 {
+    if s == 1.0 || v == 0 { return v }
+    scaled(scaled(near(v.to_f64() / s), s), s)
+}
+
+fn BoardPlot.scale_of(b: BoardPlot, i: u64) -> f64 {
+    if b.item_scale.is_empty() { 1.0 } else { b.item_scale.lookup(i) ?? 1.0 }
+}
+
+// Mask margin for a pad on `layer` (copper or mask), honouring local overrides and `.kicad_dru` rules.
+fn BoardPlot.pad_mask_margin(b: BoardPlot, i: u64, own: u64, layer: u64) -> i64 {
+    if b.d.given(i, "solder_mask_margin") is .Some(v) { return v }
+    if b.d.given(own, "solder_mask_margin") is .Some(v) { return v }
+    if b.has_mask_rules {
+        if b.rule_board is .Some(rb) && b.rule_set is .Some(rs) {
+            if b.rule_nodes.lookup(i) is .Some(idx) {
+                let ml = if layer == B_CU || layer == B_MASK { B_MASK } else { F_MASK }
+                return pcbnew.drc.ruled_expansion(rb, rs, idx, ml)
+            }
+        }
+    }
+    b.mask_margin
+}
+
+// Absolute paste margin for a pad on `layer`, honouring local overrides and `.kicad_dru` rules.
+fn BoardPlot.pad_paste_margin(b: BoardPlot, i: u64, own: u64, layer: u64) -> i64 {
+    if b.d.given(i, "solder_paste_margin") is .Some(v) { return v }
+    if b.d.given(own, "solder_paste_margin") is .Some(v) { return v }
+    if b.has_paste_abs_rules {
+        if b.rule_board is .Some(rb) && b.rule_set is .Some(rs) {
+            if b.rule_nodes.lookup(i) is .Some(idx) {
+                let pl = if layer == B_CU || layer == B_PASTE { B_PASTE } else { F_PASTE }
+                let f = pcbnew.rules.find(rs, rb, .PasteAbs, idx, pcbnew.rules.NONE, pl)
+                if f.rule == pcbnew.rules.NONE && rb.items[idx].fp != pcbnew.rules.NONE {
+                    f = pcbnew.rules.find(rs, rb, .PasteAbs, rb.fps[rb.items[idx].fp].item, pcbnew.rules.NONE, pl)
+                }
+                if f.opt is .Some(v) { return v }
+            }
+        }
+    }
+    b.paste_margin
+}
+
+// Relative paste margin ratio for a pad on `layer`, honouring local overrides and `.kicad_dru` rules.
+fn BoardPlot.pad_paste_ratio(b: BoardPlot, i: u64, own: u64, layer: u64) -> f64 {
+    for at in [i, own] {
+        for word in ["solder_paste_margin_ratio", "solder_paste_ratio"] {
+            let z = b.d.kid(at, word)
+            if z != NOWHERE {
+                let r = b.d.real(z, 0)
+                return if b.has_paste_rel_rules { near(r * 1000.0).to_f64() / 1000.0 } else { r }
+            }
+        }
+    }
+    if b.has_paste_rel_rules {
+        if b.rule_board is .Some(rb) && b.rule_set is .Some(rs) {
+            if b.rule_nodes.lookup(i) is .Some(idx) {
+                let pl = if layer == B_CU || layer == B_PASTE { B_PASTE } else { F_PASTE }
+                let f = pcbnew.rules.find(rs, rb, .PasteRel, idx, pcbnew.rules.NONE, pl)
+                if f.rule == pcbnew.rules.NONE && rb.items[idx].fp != pcbnew.rules.NONE {
+                    f = pcbnew.rules.find(rs, rb, .PasteRel, rb.fps[rb.items[idx].fp].item, pcbnew.rules.NONE, pl)
+                }
+                if f.opt is .Some(v) { return v.to_f64() / 1000.0 }
+            }
+        }
+        return near(b.paste_ratio * 1000.0).to_f64() / 1000.0
+    }
+    b.paste_ratio
+}
+
+// Mask margin for a track or graphic on its copper layer `cu_layer`.
+fn BoardPlot.item_mask_margin(b: BoardPlot, i: u64, cu_layer: u64) -> i64 {
+    if b.d.given(i, "solder_mask_margin") is .Some(v) { return v }
+    if b.has_mask_rules {
+        if b.rule_board is .Some(rb) && b.rule_set is .Some(rs) {
+            if b.rule_nodes.lookup(i) is .Some(idx) {
+                let f = pcbnew.rules.find(rs, rb, .MaskExpansion, idx, pcbnew.rules.NONE, cu_layer)
+                if f.opt is .Some(v) { return v }
+            }
+        }
+    }
+    b.mask_margin
+}
+
+// Mask margin for a via, using its top copper layer as KiCad's PCB_VIA::GetSolderMaskExpansion does.
+fn BoardPlot.via_mask_margin(b: BoardPlot, i: u64) -> i64 {
+    if b.has_mask_rules {
+        if b.rule_board is .Some(rb) && b.rule_set is .Some(rs) {
+            if b.rule_nodes.lookup(i) is .Some(idx) {
+                let ends = b.d.kid(i, "layers")
+                let top = if ends != NOWHERE { layer_number(b.d.word(ends, 0)) } else { F_CU }
+                let f = pcbnew.rules.find(rs, rb, .MaskExpansion, idx, pcbnew.rules.NONE, top)
+                if f.opt is .Some(v) { return v }
+            }
+        }
+    }
+    b.mask_margin
+}
+
+fn BoardPlot.has_custom_stack(b: BoardPlot, i: u64) -> bool {
+    let stack = b.d.kid(i, "padstack")
+    if stack == NOWHERE { return false }
+    let j = stack + 2
+    while j < b.d.n[stack].after {
+        if b.d.n[j].list && b.d.name(j) == "layer" && b.d.string(j, "shape") == "custom" { return true }
+        j = b.d.n[j].after
+    }
+    false
+}
+
+// The size a pad gets when it is made `size` large, and that size in its library, where KiCad keeps it in whole nanometres.
+fn resized_pad(size: P, s: f64) -> (P, P) {
+    if s == 1.0 { return (size, size) }
+    let kept = P { x: near(size.x.to_f64() * (1.0 / s)), y: near(size.y.to_f64() * (1.0 / s)) }
+    (scaled_pt(kept, s), kept)
+}
+
+fn scaled(v: i64, s: f64) -> i64 { if s == 1.0 { v } else { near(v.to_f64() * s) } }
+
+fn scaled_pt(p: P, s: f64) -> P { if s == 1.0 { p } else { P { x: near(p.x.to_f64() * s), y: near(p.y.to_f64() * s) } } }
+
 fn BoardPlot.is_stroked(b: BoardPlot, font: u64) -> bool {
     let face = b.d.string(font, "face")
-    face.is_empty() || face == "KiCad Font" || face == "Default Font"
+    face.is_empty() || face.starts_with(STROKE_NAME) || face == "Default Font"
 }
 
 // The pen a font asks for, nothing when it leaves that to the size of the text.
@@ -1241,14 +1491,14 @@ fn BoardPlot.stored_pen(b: BoardPlot, font: u64) -> i64 {
 }
 
 fn Part.world(p: Part, q: P) -> P {
-    let r = spin(real(q), p.angle)
+    let r = spin(if p.scale == 1.0 { real(q) } else { PF { x: q.x.to_f64() * p.scale, y: q.y.to_f64() * p.scale } }, p.angle)
     P { x: near(r.x + p.at.x.to_f64()), y: near(r.y + p.at.y.to_f64()) }
 }
 
 /// A point of the board as the part sees it.
 fn Part.local(p: Part, q: P) -> P {
     let r = spin(real(minus(q, p.at)), -p.angle)
-    P { x: near(r.x), y: near(r.y) }
+    if p.scale == 1.0 { P { x: near(r.x), y: near(r.y) } } else { P { x: near(r.x / p.scale), y: near(r.y / p.scale) } }
 }
 
 /// Where a text of an older board ends up: it is turned and moved by going to the part's own
@@ -1264,10 +1514,17 @@ fn BoardPlot.is_cut_out(b: BoardPlot, i: u64) -> bool { if is_text_box(b.d.name(
 fn BoardPlot.is_hidden(b: BoardPlot, i: u64) -> bool { b.d.flag(i, "hide") || b.d.flag(b.d.kid(i, "effects"), "hide") }
 
 fn BoardPlot.part_texts(mut b: BoardPlot, mut c: Canvas, k: u64, layer: u64) fails { Unsupported } {
+    let has_ref = false
+    let has_val = false
     for x in 0..b.parts[k].texts.len() {
         let t = b.parts[k].texts[x]
-        if !t.on.has(layer) { continue }
         let kind = b.d.name(t.node)
+        let role = if kind == "dimension" { "" } else { b.d.word(t.node, 0) }
+        let is_ref = role == "Reference" || role == "reference"
+        let is_value = role == "Value" || role == "value"
+        if is_ref { has_ref = true }
+        if is_value { has_val = true }
+        if !t.on.has(layer) { continue }
         if kind == "dimension" {
             let words = b.d.kid(t.node, "gr_text")
             if words == NOWHERE || layer == EDGE_CUTS || b.parts[k].own.has(layer) || b.parts[k].dnp && is_fab(layer) && b.o.hide_dnp { continue }
@@ -1275,11 +1532,8 @@ fn BoardPlot.part_texts(mut b: BoardPlot, mut c: Canvas, k: u64, layer: u64) fai
             b.draw_text(mut c, words, b.dimension_text(t.node), NOWHERE, layer)?
             continue
         }
-        let role = b.d.word(t.node, 0)
         let field = kind == "property" || role == "reference" || role == "value"
         if field && b.is_hidden(t.node) { continue }
-        let is_ref = role == "Reference" || role == "reference"
-        let is_value = role == "Value" || role == "value"
         if !is_ref && !is_value && (layer == EDGE_CUTS || b.parts[k].own.has(layer)) { continue }
         let raw = b.d.said(t.node, 1)
         let spare = b.parts[k].dnp && is_fab(layer)
@@ -1289,6 +1543,10 @@ fn BoardPlot.part_texts(mut b: BoardPlot, mut c: Canvas, k: u64, layer: u64) fai
         b.draw_text(mut c, t.node, raw, k, layer)?
         if spare && b.o.cross_dnp && (is_ref || !is_value && raw == "$${REFERENCE}") { b.strike(mut c, t.node, raw, k, layer)? }
     }
+    // Footprints saved without explicit Reference/Value properties still carry default visible
+    // Reference (silk) and Value (fab) fields in KiCad, so plotting those layers marks the part drawn.
+    if !has_ref && b.o.refs && layer == (if b.parts[k].back { B_SILK } else { F_SILK }) { b.drew[k] = true }
+    if !has_val && b.o.values && layer == (if b.parts[k].back { B_FAB } else { F_FAB }) && !(b.parts[k].dnp && b.o.hide_dnp) { b.drew[k] = true }
 }
 
 // Whether a pad is on every copper layer there could be.
@@ -1320,7 +1578,7 @@ fn BoardPlot.strike(mut b: BoardPlot, mut c: Canvas, i: u64, raw: str, part: u64
 fn BoardPlot.shape(mut b: BoardPlot, mut c: Canvas, i: u64, on: Mask, part: u64, layer: u64) fails { Unsupported } {
     b.outlined_shape(mut c, i, on, part, layer)?
     let form = b.d.name(i).to_owned()
-    if form.len() > 3 && b.has_endings(i) {
+    if form.len() > 3 && b.has_endings(i) && b.may_end(i, form[3..form.len()], part) {
         // What the graphic was drawn with stays set.
         for t in b.tips(i, form[3..form.len()], part, b.last_width)? { t.draw(mut c) }
     }
@@ -1338,7 +1596,7 @@ fn BoardPlot.outlined_shape(mut b: BoardPlot, mut c: Canvas, i: u64, on: Mask, p
         b.boxed_text(mut c, i, part, layer)?
         return
     }
-    if kind == "table" || kind == "drill_chart" {
+    if kind == "table" || kind == "drill_chart" || kind == "stackup_table" {
         b.table(mut c, i, part, layer)?
         if kind == "drill_chart" && part == NOWHERE { b.chart_marks(mut c, i)? }
         return
@@ -1370,13 +1628,14 @@ fn BoardPlot.outlined_shape(mut b: BoardPlot, mut c: Canvas, i: u64, on: Mask, p
     } else { solid = width == 0 && (form == "rect" || form == "circle") || form == "poly" && !on.has(EDGE_CUTS) }
     // A hatch is a fill, too.
     if width <= 0 && !solid && b.hatch_kind(i) is .None { width = 100000 }
+    if part != NOWHERE { width = scaled(width, b.parts[part].scale) }
     let home = layer
+    let margin = width
     if !is_copper(layer) && (on.has(F_CU) || on.has(B_CU)) {
         home = if on.has(F_CU) { F_CU } else { B_CU }
-        if b.margin_rules { fail Unsupported { what: "solder mask rule" } }
-        let more = b.d.given(i, "solder_mask_margin") ?? b.mask_margin
-        if more < 0 { fail Unsupported { what: "negative solder mask margin" } }
-        width += 2 * more
+        let more = b.item_mask_margin(i, home)
+        margin = width + 2 * more
+        width = high(0, margin)
     }
     c.pen.color = b.theme.of(home)
     if c.gerber { c.mark(b.shape_tag(i, on, part, layer)) }
@@ -1385,7 +1644,7 @@ fn BoardPlot.outlined_shape(mut b: BoardPlot, mut c: Canvas, i: u64, on: Mask, p
         solid = false
     }
     b.last_width = width
-    let (first, last) = b.endings(i, form)?
+    let (first, last) = if b.may_end(i, form, part) { b.endings(i, form)? } else { (Ending {}, Ending {}) }
     let cuts = (first.depth(width), last.depth(width))
     if is_dashed(style) {
         for s in b.dashes(i, form, part, style, cuts)? { c.segment(s.a, s.b, width) }
@@ -1448,7 +1707,10 @@ fn BoardPlot.outlined_shape(mut b: BoardPlot, mut c: Canvas, i: u64, on: Mask, p
         let o = b.d.spot(i, "center")
         if part != NOWHERE { o = b.parts[part].world(o) }
         let r = high(1, near(distance(o, e)))
-        if solid { c.circle(o, 2 * r + width, true, 0) } else { c.circle(o, 2 * r, false, width) }
+        if solid {
+            let d = 2 * r + width + (if margin < 0 { margin } else { 0 })
+            c.circle(o, high(0, d), true, 0)
+        } else { c.circle(o, 2 * r, false, width) }
     } else if form == "arc" {
         let (from_a, m, to_e, z) = b.arc_of(i, part)
         a = from_a
@@ -1473,11 +1735,29 @@ fn BoardPlot.outlined_shape(mut b: BoardPlot, mut c: Canvas, i: u64, on: Mask, p
             if b.bow(i, part).shorter(cuts.0, cuts.1) is .Some(w) { c.arc(real(z), w.radius.to_f64(), w.from, w.sweep, false, width) }
         } else { c.arc(real(z), r.to_f64(), from, to - from, false, width) }
     } else if form == "rect" && level {
-        let radius = b.d.length(i, "radius")
+        let radius = scaled(b.d.length(i, "radius"), if part == NOWHERE { 1.0 } else { b.parts[part].scale })
         let l = low(a.x, e.x)
         let t = low(a.y, e.y)
         let r = high(a.x, e.x)
         let u = high(a.y, e.y)
+        if margin < 0 {
+            if r - l < -2 * margin {
+                l = l + (r - l) / 2
+                r = l
+            } else {
+                l -= margin
+                r += margin
+            }
+            if u - t < -2 * margin {
+                t = t + (u - t) / 2
+                u = t
+            } else {
+                t -= margin
+                u += margin
+            }
+            radius += margin
+            if r <= l || u <= t { return }
+        }
         radius = low(radius, low(r - l, u - t) / 2)
         if radius <= 0 { c.chain([P { x: l, y: t }, P { x: r, y: t }, P { x: r, y: u }, P { x: l, y: u }], solid, width) } else {
             if c.gerber {
@@ -1508,7 +1788,8 @@ fn BoardPlot.outlined_shape(mut b: BoardPlot, mut c: Canvas, i: u64, on: Mask, p
             let whole = PolySet.new()
             whole.add(pts)
             whole = (move whole).fractured()
-            let curved = (b.o.pdf || c.gerber) && form == "poly" && b.d.curved(i)
+            if margin < 0 { whole = (move whole).grown(margin / 2, .Round, b.error) }
+            let curved = margin >= 0 && (b.o.pdf || c.gerber) && form == "poly" && b.d.curved(i)
             let new_ones: u64 = 0
             if curved {
                 let known: Set<(i64, i64)> = Set.new()
@@ -1817,7 +2098,8 @@ fn BoardPlot.hole(b: BoardPlot, i: u64) -> (P, bool) {
     if v.is_empty() { return (if kind == "thru_hole" { P { x: 1, y: 1 } } else { P { x: 0, y: 0 } }, false) }
     // A slot as wide as it is long is a round hole.
     let y = if v.len() > 1 { v[1] } else { v[0] }
-    (P { x: v[0], y }, slot && y != v[0])
+    let s = b.scale_of(i)
+    (P { x: scaled(v[0], s), y: scaled(y, s) }, slot && y != v[0])
 }
 
 // Whether a pad has copper on a copper layer it is on.
@@ -1868,18 +2150,10 @@ fn BoardPlot.pad(mut b: BoardPlot, mut c: Canvas, k: u64, x: u64, layer: u64) fa
     let paste = layer == F_PASTE || layer == B_PASTE
     let form = f.form.clone()
     if (mask || paste) && pad.on.copper() {
-        if b.margin_rules { fail Unsupported { what: "margin rule" } }
-        let name = if mask { "solder_mask_margin" } else { "solder_paste_margin" }
-        let m = b.d.given(i, name) ?? b.d.given(own, name) ?? (if mask { b.mask_margin } else { b.paste_margin })
+        let m = if mask { b.pad_mask_margin(i, own, layer) } else { b.pad_paste_margin(i, own, layer) }
         more = P { x: m, y: m }
         if paste {
-            let r = b.paste_ratio
-            for at in [own, i] {
-                for word in ["solder_paste_ratio", "solder_paste_margin_ratio"] {
-                    let z = b.d.kid(at, word)
-                    if z != NOWHERE { r = b.d.real(z, 0) }
-                }
-            }
+            let r = b.pad_paste_ratio(i, own, layer)
             more = P { x: m + near(size.x.to_f64() * r), y: m + near(size.y.to_f64() * r) }
         }
         let least = low(size.x, size.y)
@@ -1889,8 +2163,9 @@ fn BoardPlot.pad(mut b: BoardPlot, mut c: Canvas, k: u64, x: u64, layer: u64) fa
         }
     }
     let wider = if is_copper(layer) { b.o.wider } else { 0 }
-    let full = P { x: size.x + 2 * more.x + wider, y: size.y + 2 * more.y + wider }
-    if form != "custom" && (full.x <= 0 || full.y <= 0) { return }
+    let want = P { x: size.x + 2 * more.x + wider, y: size.y + 2 * more.y + wider }
+    if form != "custom" && (want.x <= 0 || want.y <= 0) { return }
+    let (full, kept) = resized_pad(want, f.scale)
     let at = b.parts[k].world(b.d.spot(i, "at"))
     let angle = b.d.real(b.d.kid(i, "at"), 2)
     let zero = P { x: 0, y: 0 }
@@ -1905,7 +2180,7 @@ fn BoardPlot.pad(mut b: BoardPlot, mut c: Canvas, k: u64, x: u64, layer: u64) fa
         return
     }
     b.drew[k] = true
-    let small = low(size.x, size.y).to_f64()
+    let small = low(f.raw_size.x, f.raw_size.y).to_f64()
     let ratio = f.ratio
     let none: [bool; 4] = [false, false, false, false]
     if form == "roundrect" && f.chamfered {
@@ -1917,12 +2192,13 @@ fn BoardPlot.pad(mut b: BoardPlot, mut c: Canvas, k: u64, x: u64, layer: u64) fa
             let same_way = more.x == more.y
             let s = if same_way { size } else { full }
             let short = low(s.x, s.y).to_f64()
+            let r_base = if same_way { small } else { low(kept.x, kept.y).to_f64() }
             let one = PolySet.new()
-            one.add(soft_box(zero, s.x, s.y, 0.0, near(short * ratio), cut, high(0, near(f.chamfer * short)), b.error))
+            one.add(soft_box(zero, s.x, s.y, 0.0, near(r_base * ratio), cut, high(0, near(f.chamfer * short)), b.error))
             b.flash_polys(mut c, b.dummy_pad(f, one, if same_way { more.x } else { 0 }, zero), pos, angle)
             return
         }
-        let radius = near(least * ratio)
+        let radius = near(low(kept.x, kept.y).to_f64() * ratio)
         if c.gerber {
             // Without a round corner left it is a plain polygon of up to eight corners.
             let round = radius != 0 && !(cut[0] && cut[1] && cut[2] && cut[3])
@@ -1934,7 +2210,7 @@ fn BoardPlot.pad(mut b: BoardPlot, mut c: Canvas, k: u64, x: u64, layer: u64) fa
         flash(mut c, soft_box(pos, full.x, full.y, angle, radius, cut, length, b.error))
     } else if form == "roundrect" && (ratio > 0.0 || c.gerber) || form == "rect" && more.x > 0 {
         let radius = if form == "rect" { more.x } else if more.x == more.y { high(0, near(small * ratio) + more.x + wider / 2) } else {
-            near(low(full.x, full.y).to_f64() * ratio)
+            near(low(kept.x, kept.y).to_f64() * ratio)
         }
         if c.gerber { c.stamp(pos, .Soft(full, radius, angle)) } else { flash(mut c, soft_box(pos, full.x, full.y, angle, radius, none, 0, 5080)) }
     } else if form == "rect" || form == "roundrect" {
@@ -2010,7 +2286,7 @@ fn BoardPlot.pad_sketch(mut b: BoardPlot, mut c: Canvas, k: u64, x: u64, layer: 
         one.slab(pos, size, angle, t.x / 2, t.y / 2, 0, 5080)
     } else if form == "roundrect" {
         let least = low(size.x, size.y).to_f64()
-        let radius = near(least * f.ratio)
+        let radius = near(low(f.raw_size.x, f.raw_size.y).to_f64() * f.ratio)
         let cut: [bool; 4] = [false, false, false, false]
         let length: i64 = 0
         if f.chamfered {
@@ -2038,18 +2314,18 @@ fn BoardPlot.pad_sketch(mut b: BoardPlot, mut c: Canvas, k: u64, x: u64, layer: 
 
 // The number of a pad, on top of it.
 fn BoardPlot.pad_number(mut b: BoardPlot, mut c: Canvas, k: u64, x: u64, layer: u64) fails { Unsupported } {
+    let text = kicad_doc.text_vars.unescaped(b.d.word(b.parts[k].pads[x].node, 0))
     let i = b.parts[k].pads[x].node
-    let text = b.d.word(i, 0)
     if text.is_empty() || b.d.word(i, 1) == "np_thru_hole" { return }
-    if text.contains("{") { fail Unsupported { what: "pad number with escapes" } }
     let area = b.pad_box(i, k, 0.0)?
     let at = P { x: area.x + area.w / 2, y: area.y + area.h / 2 }
     let (w, h) = (area.w, area.h)
-    let f = b.face(i, layer)
+    // PlotPadNumber uses TEMP_ALL_LAYERS (F.Cu) even on back plots.
+    let f = b.face(i, F_CU)
     if f.form == "custom" {
         let place = b.d.kid(f.drawings, "gr_bbox")
         if place != NOWHERE {
-            let (p, q) = (b.d.spot(place, "start"), b.d.spot(place, "end"))
+            let (p, q) = (scaled_pt(b.d.spot(place, "start"), f.scale), scaled_pt(b.d.spot(place, "end"), f.scale))
             let zero = P { x: 0, y: 0 }
             let turned_by = b.d.real(b.d.kid(i, "at"), 2)
             let pos = plus(b.parts[k].world(b.d.spot(i, "at")), spin_about(f.offset, zero, turned_by))
@@ -2072,11 +2348,55 @@ fn BoardPlot.pad_number(mut b: BoardPlot, mut c: Canvas, k: u64, x: u64, layer: 
         w = h
         h = t
     }
-    let count: i64 = 0
-    for ch in text.chars() { if ch != '\t' { count += 1 } }
+    let count = printable_char_count(text)
     let tall = low(low(near((w / high(count, 3)).to_f64()), h), 5000000)
     let pen = near(tall.to_f64() / 12.0)
     c.text(Label { text, at, angle, w: tall, h: tall, mirror: b.o.mirror }, b.theme.of(layer), pen)
+}
+
+// KiCad's PrintableCharCount (common/string_utils.cpp:790): drops tabs and markup delimiters.
+fn printable_char_count(text: str) -> i64 {
+    let chars: Vec<std.text.Char> = []
+    for ch in text.chars() { chars.push(ch) }
+    let count: i64 = 0
+    let overbar: i64 = -1
+    let supersub: i64 = -1
+    let nesting: i64 = 0
+    let idx: u64 = 0
+    while idx < chars.len() {
+        let ch = chars[idx]
+        if ch == '\t' {
+            idx += 1
+            continue
+        } else if (ch == '^' || ch == '_') && supersub == -1 && idx + 1 < chars.len() && chars[idx + 1] == '{' {
+            supersub = nesting
+            nesting += 1
+            idx += 2
+            continue
+        } else if ch == '~' && overbar == -1 && idx + 1 < chars.len() && chars[idx + 1] == '{' {
+            overbar = nesting
+            nesting += 1
+            idx += 2
+            continue
+        } else if ch == '{' {
+            nesting += 1
+        } else if ch == '}' {
+            if nesting > 0 { nesting -= 1 }
+            if nesting == supersub {
+                supersub = -1
+                idx += 1
+                continue
+            }
+            if nesting == overbar {
+                overbar = -1
+                idx += 1
+                continue
+            }
+        }
+        count += 1
+        idx += 1
+    }
+    count
 }
 
 // A cross over the courtyard of a part, or over all of it when it has none.
@@ -2229,7 +2549,7 @@ fn BoardPlot.track(mut b: BoardPlot, mut c: Canvas, t: Thing, layer: u64) {
     let home = layer
     if !is_copper(layer) {
         home = if t.on.has(F_CU) { F_CU } else { B_CU }
-        width += 2 * high(b.d.given(i, "solder_mask_margin") ?? b.mask_margin, -((width - b.o.wider) / 2))
+        width += 2 * high(b.item_mask_margin(i, home), -((width - b.o.wider) / 2))
     }
     c.pen.color = b.theme.of(home)
     if is_copper(layer) { c.mark(Tag { role: "Conductor", net: net_note(b.net_of(i), true) }) } else { c.unmark() }
@@ -2257,10 +2577,12 @@ fn BoardPlot.track(mut b: BoardPlot, mut c: Canvas, t: Thing, layer: u64) {
     }
 }
 
-/// Degrees in (-180, 180].
+/// Degrees in (-180, 180], matching KiCad's `EDA_ANGLE::Normalize180` without a +360/-360 round-trip.
 fn half_turn(a: f64) -> f64 {
-    let v = turn(a)
-    if v > 180.0 { v - 360.0 } else { v }
+    let v = a
+    while v <= -180.0 { v += 360.0 }
+    while v > 180.0 { v -= 360.0 }
+    v
 }
 
 /// The fill of a zone from before KiCad 6, which was drawn with a pen around it or as many lines.
@@ -2374,8 +2696,7 @@ fn BoardPlot.layer(mut b: BoardPlot, mut c: Canvas, layer: u64) fails { Unsuppor
         if !t.on.has(layer) { continue }
         let width = b.via_width(t.node, layer)
         if mask {
-            if b.margin_rules { fail Unsupported { what: "margin rule" } }
-            width += 2 * high(b.mask_margin, -(width / 2))
+            width += 2 * high(b.via_mask_margin(t.node), -(width / 2))
         } else if b.d.flag(t.node, "remove_unused_layers") {
             let ends = b.d.kid(t.node, "layers")
             let end = layer_number(b.d.word(ends, 0)) == layer || layer_number(b.d.word(ends, 1)) == layer
@@ -2547,6 +2868,20 @@ test "layers named after each other are found by the name that was asked for" {
     }
 }
 
+test "aperture and NPTH pad numbers cannot resolve text variables" {
+    provide { std.sys.MemFs() } {
+        let src = r#"(kicad_pcb (version 20260206) (generator "pcbnew") (paper "A4")
+            (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (1 "F.Mask" user))
+            (footprint "Some:Part" (layer "F.Cu") (at 10 10)
+                (property "Reference" "R1" (at 0 0) (layer "F.Cu"))
+                (pad "2" smd rect (at 2 0) (size 1 1) (layers "F.Mask") (net "Mask"))
+                (pad "3" np_thru_hole circle (at 4 0) (size 1 1) (drill 1) (layers "*.Cu") (pinfunction "Hole"))
+            ))"#
+        let b = board_from(src.clone(), "/x.kicad_pcb", BoardOptions {})?
+        assert b.fill("$${R1:NET_NAME(2)} $${R1:PIN_NAME(3)}", NOWHERE, F_CU, 0)? == "<Unresolved: R1:NET_NAME(2)> <Unresolved: R1:PIN_NAME(3)>"
+    }
+}
+
 test "variables of board texts, parts and old projects" {
     provide { std.sys.MemFs() } {
         std.sys.Fs.write("/x.pro", std.bytes.of_str("[general]\nversion=1\n[text_variables]\n1=WHERE:here: there\n[pcbnew]\n2=NOT:this\n"))?
@@ -2591,5 +2926,59 @@ test "properties of parts, net classes, and fields a variant sets" {
         assert shut.fill("$${R1:VALUE}", NOWHERE, F_CU, 0)? == "B $${DNP} 3" && shut.fill("$${R1:PROPERTY.Value}", NOWHERE, F_CU, 0)? == "B $${DNP} 3"
         let lost = board_from(src, "/x.kicad_pcb", BoardOptions { variant: "B" })?
         assert (try lost.fill("$${R1:PROPERTY.Do_not_Populate}", NOWHERE, F_CU, 0)).is_err()
+    }
+}
+
+test "uniformly scaled footprints scale pads, drills, offsets, graphics and texts, and refuse unsupported scales" {
+    provide { std.sys.MemFs() } {
+        let head = r#"(kicad_pcb (version 20261031) (generator "pcbnew") (paper "A4")
+            (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (5 "F.SilkS" user) (1 "F.Mask" user) (9 "F.Paste" user))
+            (setup (pad_to_mask_clearance 0.1))"#
+        let src = r#"HEAD
+            (footprint "L:P" (layer "F.Cu") (uuid "11111111-2222-3333-4444-555555555555")
+                (transform (translate 50 50) (rotate 0) (scale 2 2))
+                (property "Reference" "R1" (at 0 -3 0) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))
+                (fp_line (start -2 -1) (end 2 -1) (stroke (width 0.2) (type dash)) (layer "F.SilkS"))
+                (pad "1" smd rect (at -2 0) (size 1 2) (layers "F.Cu" "F.Mask" "F.Paste") (solder_paste_margin 0.05) (solder_paste_margin_ratio -0.1))
+                (pad "2" thru_hole circle (at 2 0) (size 1.5 1.5) (drill oval 0.6 0.8 (offset 0.1 0.2)) (layers "*.Cu" "*.Mask"))
+                (pad "3" smd trapezoid (at 0 2) (size 1.5 1.0) (rect_delta 0 0.2) (layers "F.Cu"))))"#.replace("HEAD", head)
+        let b = board_from(src, "/x.kicad_pcb", BoardOptions {})?
+        assert b.parts.len() == 1 && b.parts[0].scale == 2.0
+        assert is_at(b.parts[0].world(P { x: -2000000, y: 0 }), P { x: 46000000, y: 50000000 })
+        let f1 = b.face(b.parts[0].pads[0].node, F_CU)
+        assert is_at(f1.size, P { x: 2000000, y: 4000000 }) && is_at(f1.raw_size, P { x: 1000000, y: 2000000 })
+        let f2 = b.face(b.parts[0].pads[1].node, F_CU)
+        assert is_at(f2.size, P { x: 3000000, y: 3000000 }) && is_at(f2.offset, P { x: 200000, y: 400000 })
+        let (hole, slot) = b.hole(b.parts[0].pads[1].node)
+        assert slot && is_at(hole, P { x: 1200000, y: 1600000 })
+        let f3 = b.face(b.parts[0].pads[2].node, F_CU)
+        assert is_at(f3.size, P { x: 3000000, y: 2000000 }) && is_at(f3.delta, P { x: 0, y: 200000 })
+        assert b.text_size(b.parts[0].texts[0].node) == (2000000, 2000000) && b.pen_of(b.parts[0].texts[0].node) == 300000
+        // Anisotropic, non-positive, and custom-pad scaled footprints stay guarded.
+        let aniso = "$head (footprint \"L:P\" (layer \"F.Cu\") (transform (translate 0 0) (rotate 0) (scale 2 1.5))))"
+        let neg = "$head (footprint \"L:P\" (layer \"F.Cu\") (transform (translate 0 0) (rotate 0) (scale -2 -2))))"
+        let zero_y = "$head (footprint \"L:P\" (layer \"F.Cu\") (transform (translate 0 0) (rotate 0) (scale 0.0000000005 0))))"
+        let cust = "$head (footprint \"L:P\" (layer \"F.Cu\") (transform (translate 0 0) (rotate 0) (scale 2 2)) (pad \"1\" smd custom (at 0 0) (size 1 1) (layers \"F.Cu\"))))"
+        assert (try board_from(aniso, "/a.kicad_pcb", BoardOptions {})).is_err()
+        assert (try board_from(neg, "/b.kicad_pcb", BoardOptions {})).is_err()
+        assert (try board_from(zero_y, "/z.kicad_pcb", BoardOptions {})).is_err()
+        assert (try board_from(cust, "/c.kicad_pcb", BoardOptions {})).is_err()
+    }
+}
+
+test "back-side pad numbers use the front land for the size limit" {
+    provide { std.sys.MemFs() } {
+        let src = r#"(kicad_pcb (version 20261031) (generator "pcbnew")
+            (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+            (footprint "L:P" (layer "F.Cu") (at 10 10)
+                (pad "3" thru_hole rect (at 0 0) (size 0.762 0.762) (drill 0.5)
+                    (layers "*.Cu") (padstack (mode custom)
+                        (layer "F.Cu" (shape rect) (size 0.762 0.762))
+                        (layer "B.Cu" (shape rect) (size 1.524 1.524))))))"#
+        let b = board_from(src, "/x.kicad_pcb", BoardOptions {})?
+        let c = Canvas.new(1000000.0)
+        b.pad_number(mut c, 0, 0, B_FAB)?
+        // 0.762 mm × 1.1, divided across three characters and twelve pen widths.
+        assert c.pen.width == 23283
     }
 }

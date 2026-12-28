@@ -1033,10 +1033,20 @@ priv struct Request {
     // The world comes from a board, against which the path was checked.
     priv joints: Vec<Joint> = [],
     priv curves: Vec<Curve> = [],
+    // Curves of the board that a straight track stands in for, at `first`.
+    priv flat: Vec<Curve> = [],
 }
 
 priv fn displaced(r: Request) -> Option<Displacement> {
-    displace(r.path,r.world,r.joints,r.curves,r.margin,r.budget)
+    let .Some(change) = displace(r.path,r.world,r.joints,r.curves,r.margin,r.budget) else { return .None }
+    // Straight in place of a curve also where nothing pushed it further.
+    for c in r.flat {
+        let i = c.first
+        if change.removed.contains(i) { continue }
+        change.removed.push(i)
+        change.added.push(r.world[i])
+    }
+    .Some(move change)
 }
 
 // Bound JSON arithmetic before using signed differences and scaled costs.
@@ -1063,7 +1073,7 @@ pub fn dispatch(input: str) -> str {
 
 priv fn valid_request(r: Request) -> bool {
     // Curve indices belong to the local world built by shove_fanout only.
-    if !r.curves.is_empty() { return false }
+    if !r.curves.is_empty() || !r.flat.is_empty() { return false }
     if r.radius_nm < 0 || r.target_nm < 0 || r.target_nm > 1000000000000 || !valid_segments(r.reference) { return false }
     if r.skew_nm < -5000000000 || r.skew_nm > 5000000000 { return false }
     if !valid_segments(r.path) || !valid_segments(r.world) { return false }

@@ -345,7 +345,7 @@ priv fn looked_over(board: kicad_cli.model.BoardModel, a: Asked, rc: u8) -> u8 n
         if !kicad_cli.paths.write_export(a.w.report, text) { return WRONG }
     }
     if missing.is_empty() { return rc }
-    std.sys.Stdio.eprintln("Required 3D model(s) missing for reference(s): ${std.text.join(missing, ", ")}\n")
+    std.sys.Stdio.eprintln("Required 3D model(s) missing for reference(s): ${std.text.join(missing, ", ")}")
     WRONG
 }
 
@@ -356,7 +356,10 @@ priv fn grid_origin(src: str) -> (i64, i64) {
     (kicad_cli.model.mm_to_nm(kicad_cli.model.child_arg(src, nodes, setup, "grid_origin", 0)), kicad_cli.model.mm_to_nm(kicad_cli.model.child_arg(src, nodes, setup, "grid_origin", 1)))
 }
 
-const NO_OUTLINE: str = "Warning: Board outline is malformed. Run DRC for a full analysis.\n"
+/// Says that a board has no closed outline, as an `Error` or a `Warning`, with the time of day as KiCad does.
+pub fn say_no_outline(kind: str) needs { std.sys.Clock, std.sys.Stdio } {
+    std.sys.Stdio.eprintln("${kicad_cli.drill.creation_date()[11..19]}: $kind: Board outline is malformed. Run DRC for a full analysis.")
+}
 
 pub fn run(fmt: str, args: [str]) -> Result<u8, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
     let rc = exported(fmt, args) catch { Stopped { stop } => match stop { .Code(rc) => return .Ok(rc), .KiCad(why) => return .Err(why) } }
@@ -364,6 +367,7 @@ pub fn run(fmt: str, args: [str]) -> Result<u8, str> needs { std.sys.Fs, std.sys
 }
 
 priv fn exported(fmt: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Stopped } {
+    let begun = std.sys.Clock.now()
     let w = wished(fmt, args)?
     let src = std.sys.Fs.read_text(w.input) catch {
         std.sys.IoError { .. } => { std.sys.Stdio.eprintln("error: failed to read ${w.input}"); fail code(BAD_ARGS) }
@@ -375,7 +379,7 @@ priv fn exported(fmt: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, s
     }
     let leaf = kicad_cli.paths.leaf(w.input)
     let stem = if leaf.ends_with(".kicad_pcb") { leaf[0..leaf.len() - 10].clone() } else { leaf.clone() }
-    let dest = if w.out.is_empty() { "$stem.$fmt" } else { w.out.clone() }
+    let dest = if w.out.is_empty() { "$stem.${if fmt == "3dpdf" { "pdf" } else { fmt.clone() }}" } else { w.out.clone() }
     let plain = src.clone()
     for d in w.defined { src = src.replace("$${${d.0}}", d.1.replace("\\", "\\\\").replace("\"", "\\\"")) }
     if !w.variant.is_empty() { src = (kicad_cli.board_variant.applied(src, w.variant) ?? fail beyond("this variant")).text.clone() }
@@ -387,9 +391,9 @@ priv fn exported(fmt: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, s
     // KiCad reads no further than the end of the board, whatever comes after it.
     if (try kicad_cli.model.checked_root(src, "kicad_pcb")) is .Err(_) { let _ = (try kicad_plot.board_nodes(mut src)).ok() }
     let (board, nodes) = kicad_cli.model.checked_export_board(src, stem, false, .None, keep) catch {
-        kicad_sexpr.Bad { at } => {
-            std.sys.Stdio.eprintln("error: invalid board at byte $at in ${w.input}")
-            fail code(BAD_ARGS)
+        kicad_sexpr.Bad { .. } => {
+            std.sys.Stdio.eprintln("Failed to load board")
+            fail code(3)
         }
     }
     // Everything below knows the origin of the drill file. The board's own comes first, then the grid's, then the person's.
@@ -408,7 +412,13 @@ priv fn exported(fmt: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, s
     let layout = kicad_cli.gerber.load_structure(w.input) ?? pcbnew.structure.Structure {}
     let flex: Option<kicad_cli.step.FlexBoard> = .None
     if w.fold.is_some() || !pcbnew.structure.is_empty(layout) {
-        flex = .Some(kicad_cli.step.flex_board(board, src, layout, w.fold, w.drill) catch { pcbnew.structure.Bad { why } => {
+        flex = .Some(kicad_cli.step.flex_board(board, src, layout, w.fold, w.drill, w.ask.cut_vias) catch { pcbnew.structure.Bad { why } => {
+            // KiCad has looked at the models and the outline by then.
+            if pcbnew.structure.is_empty(layout) {
+                let told: Vec<Told> = []
+                if !w.bare { let _ = kicad_cli.models3d_glb.glb_told(.None, src, kicad_cli.paths.parent(kicad_cli.paths.from_root(w.input)), 0, 0, w.no_dnp, w.other_files, w.drill, selection, "glb", [], .None, true, mut told) }
+                if !w.no_body { warn_of_outline(board) }
+            }
             std.sys.Stdio.eprintln("$why\nCould not create PCB solid model.\n${kicad_cli.step.ABORTED}")
             fail code(WRONG)
         } })
@@ -419,24 +429,34 @@ priv fn exported(fmt: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, s
     w.ask.no_body = w.no_body
     if w.drill { w.ask.ox = board.aux_x; w.ask.oy = board.aux_y }
     let solid: Option<Vec<kicad_cli.solids.Product>> = .None
+    let thin: Option<i64> = if kicad_cli.models3d_glb.given_body_nm(board) < 10000 { .Some(1600000) } else { .None }
     if flex.is_some() {
         // KiCad leaves copper, silkscreen and solder mask where they are on the flat board, and bends the body alone.
         if w.ask.is_rich() && fmt != "glb" {
-            solid = .Some(kicad_cli.solids.made(board, src, w.input, kicad_cli.solids.Ask { no_body: true, ..w.ask.clone() }) catch { kicad_plot.Unsupported { what } => fail beyond(what) })
+            solid = .Some(kicad_cli.solids.made_told(board, src, w.input, kicad_cli.solids.Ask { no_body: true, ..w.ask.clone() }, mut thin) catch { kicad_plot.Unsupported { what } => fail beyond(what) })
         }
     } else {
         if !w.no_body { warn_of_outline(board) }
         if !w.no_body || w.ask.is_rich() {
-            solid = .Some(kicad_cli.solids.made(board, src, w.input, w.ask) catch { kicad_plot.Unsupported { what } => fail beyond(what) })
+            solid = .Some(kicad_cli.solids.made_told(board, src, w.input, w.ask, mut thin) catch { kicad_plot.Unsupported { what } => fail beyond(what) })
         }
     }
+    if thin is .Some(nm) { std.sys.Stdio.eprintln("Board stackup does not define a board thickness; exporting a ${kicad_plot.fixed_text(nm.to_f64() / 1000000.0, 3)} mm board body.") }
     let a = Asked { solid, dir: kicad_cli.paths.parent(kicad_cli.paths.from_root(w.input)), path: w.input.clone(), dest, told: [], plain: move plain, src: move src, w: move w }
     let rc = if fmt == "step" || fmt == "stpz" { step(fmt, board, flex, selection, mut a)? }
         else if fmt == "brep" || fmt == "xao" { shape(fmt, board, flex, selection, mut a)? }
         else if fmt == "glb" { glb(board, nodes, flex, selection, mut a)? }
+        else if fmt == "u3d" || fmt == "3dpdf" { model(fmt, board, flex, selection, mut a)? }
         else { triangles(fmt, mut board, flex, selection, mut a)? }
+    // A model that could not be read makes the code another, and the file is there all the same.
+    let name = format_name(fmt)
+    let took = kicad_plot.fixed_text((std.sys.Clock.now() - begun).to_f64() / 1000000000.0, 3)
+    std.sys.Stdio.write_out(std.bytes.of_str("$name file '${a.dest}' created.\n\nExport time $took s\n")) ?? ()
     looked_over(board, a, rc)
 }
+
+/// What KiCad calls a format in its messages.
+priv fn format_name(fmt: str) -> str { match fmt { "glb" => "Binary GLTF", "u3d" => "Universal 3D", "3dpdf" => "PDF", _ => fmt.upper() } }
 
 /// A board that bends with its rigid parts in another colour.
 priv fn painted(move flex: Option<kicad_cli.step.FlexBoard>, rigid: Option<[f64; 3]>) -> Option<kicad_cli.step.FlexBoard> {
@@ -446,18 +466,18 @@ priv fn painted(move flex: Option<kicad_cli.step.FlexBoard>, rigid: Option<[f64;
     .Some(out)
 }
 
-priv fn warn_of_outline(board: kicad_cli.model.BoardModel) needs { std.sys.Stdio } {
-    if kicad_cli.step.profiles(board, 16).is_empty() { std.sys.Stdio.write_out(std.bytes.of_str(NO_OUTLINE)) ?? () }
+priv fn warn_of_outline(board: kicad_cli.model.BoardModel) needs { std.sys.Clock, std.sys.Stdio } {
+    if kicad_cli.step.profiles(board, 16).is_empty() { say_no_outline("Warning") }
 }
 
-priv fn written(path: str, move data: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Stdio } fails { Stopped } {
+priv fn written(kind: str, path: str, move data: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Stdio } fails { Stopped } {
     if !kicad_cli.paths.ensure_parent(path) {
         std.sys.Stdio.eprintln("error: cannot create directory for $path")
         fail code(BAD_ARGS)
     }
     kicad_cli.paths.put_bytes(path, data.into_vec()) catch { std.sys.IoError { .. } => {
-        std.sys.Stdio.eprintln("error: failed to write $path")
-        fail code(BAD_ARGS)
+        std.sys.Stdio.eprintln("\n** Error writing $kind file. **")
+        fail code(WRONG)
     } }
 }
 
@@ -484,11 +504,11 @@ priv fn step(fmt: str, board: kicad_cli.model.BoardModel, flex: Option<kicad_cli
     if a.w.curves { text = kicad_cli.step.with_pcurves(text) }
     let out = std.bytes.Bytes.new()
     if fmt == "stpz" { out = kicad_cli.step.gzip_step(text) } else { out.push_str(text) }
-    written(a.dest, move out)?
+    written("STEP", a.dest, move out)?
     rc
 }
 
-priv fn shape(fmt: str, board: kicad_cli.model.BoardModel, flex: Option<kicad_cli.step.FlexBoard>, selection: kicad_cli.models3d_glb.Selection, mut a: Asked) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Stopped } {
+priv fn shape(fmt: str, board: kicad_cli.model.BoardModel, flex: Option<kicad_cli.step.FlexBoard>, selection: kicad_cli.models3d_glb.Selection, mut a: Asked) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Stopped } {
     if !a.w.bare || (flex.is_some() && a.solid.is_some()) {
         // The same as in STEP, told in the other language.
         let file = kicad_cli.step.StepFile { name: kicad_cli.paths.leaf(a.dest), dest: a.dest.clone(), format: fmt.upper() }
@@ -530,13 +550,16 @@ priv fn write_shape(fmt: str, move brep: str, groups: [(str, Vec<u64>)], dest: s
         let leaf = kicad_cli.paths.leaf(dest)
         text = kicad_cli.brep.wrap_xao(text, if leaf.ends_with(".xao") { leaf[0..leaf.len() - 4].clone() } else { leaf }, groups)
     }
-    if !kicad_cli.paths.write_export(dest, text) { fail code(BAD_ARGS) }
+    if !kicad_cli.paths.publish(dest, text) {
+        std.sys.Stdio.eprintln("\n** Error writing ${fmt.upper()} file. **")
+        fail code(WRONG)
+    }
 }
 
 /// The solids of the board as triangles.
-priv fn cut_up(a: Asked, stem: str, by_face: bool) -> Vec<(str, Vec<kicad_cli.models3d_glb.GlbPrim>)> fails { Stopped } {
+priv fn cut_up(a: Asked, stem: str) -> Vec<(str, Vec<kicad_cli.models3d_glb.GlbPrim>)> fails { Stopped } {
     let .Some(all) = a.solid else { return [] }
-    kicad_cli.solids.meshes(all, stem, by_face) ?? fail beyond("a face that cannot be cut into triangles")
+    kicad_cli.solids.meshes(all, stem) ?? fail beyond("a face that cannot be cut into triangles")
 }
 
 priv fn triangles(fmt: str, mut board: kicad_cli.model.BoardModel, flex: Option<kicad_cli.step.FlexBoard>, selection: kicad_cli.models3d_glb.Selection, mut a: Asked) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Stopped } {
@@ -550,7 +573,7 @@ priv fn triangles(fmt: str, mut board: kicad_cli.model.BoardModel, flex: Option<
     let oy = if a.w.drill { board.aux_y } else { 0 }
     let body: Option<kicad_cli.models3d_glb.GlbPrim> = if whole { kicad_cli.mesh3d.board_body_prim(board, ox, oy) } else { .None }
     if whole && body.is_none() { fail beyond("board outline") }
-    let (data, rc) = kicad_cli.models3d_glb.glb_told(body, if a.w.bare { "" } else { a.src.clone() }, a.dir, ox, oy, a.w.no_dnp, a.w.other_files, a.w.drill, selection, fmt, [], flex, !a.w.no_body, mut a.told, cut_up(a, board.name, true)?)
+    let (data, rc) = kicad_cli.models3d_glb.glb_told(body, if a.w.bare { "" } else { a.src.clone() }, a.dir, ox, oy, a.w.no_dnp, a.w.other_files, a.w.drill, selection, fmt, [], flex, !a.w.no_body, mut a.told, cut_up(a, board.name)?)
     if data.len() == 0 {
         // Of a folded board it has been said why.
         if a.w.fold.is_none() {
@@ -559,11 +582,54 @@ priv fn triangles(fmt: str, mut board: kicad_cli.model.BoardModel, flex: Option<
         }
         fail code(WRONG)
     }
-    written(a.dest, move data)?
+    written(fmt.upper(), a.dest, move data)?
     rc
 }
 
-priv fn glb(board: kicad_cli.model.BoardModel, nodes: [kicad_sexpr.Node], flex: Option<kicad_cli.step.FlexBoard>, selection: kicad_cli.models3d_glb.Selection, mut a: Asked) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Stopped } {
+/// What KiCad shows a person for a solid of the board.
+priv fn shown_name(p: kicad_cli.solids.Product) -> str {
+    let side = if !p.shape.faces.is_empty() && p.shape.faces[0].up { "Top" } else { "Bottom" }
+    match p.tail { "copper" => "Copper", "pad" => "Pads", "via" => "Via", "silkscreen" => "$side Silkscreen", "soldermask" => "$side Soldermask", _ => "Body" }
+}
+
+/// The parts of a scene as KiCad has them in a Universal 3D file: components first, then what the board is made of.
+priv fn model_parts(scene: kicad_cli.models3d_glb.Scene3d, flex: Option<kicad_cli.step.FlexBoard>, a: Asked) -> Vec<kicad_cli.u3d.Part> {
+    let names: Vec<str> = []
+    if a.solid is .Some(all) { for p in all { names.push(shown_name(p)) } }
+    if !a.w.no_body && flex is .Some(f) { for name in kicad_cli.step.flex_shown(f) { names.push(name.clone()) } }
+    let out: Vec<kicad_cli.u3d.Part> = []
+    let first = names.len()
+    for k in 0..a.told.len() {
+        // A model that could not be read is no part.
+        if a.told[k].file.is_some() { out.push(kicad_cli.u3d.Part { name: a.told[k].reference.clone(), board: false, mesh: scene.nodes[first + k].1, at: scene.nodes[first + k].2.clone() }) }
+    }
+    for k in 0..scene.nodes.len() {
+        if k >= first && k < first + a.told.len() { continue }
+        out.push(kicad_cli.u3d.Part { name: if k < first { names[k].clone() } else { scene.nodes[k].0.clone() }, board: true, mesh: scene.nodes[k].1, at: scene.nodes[k].2.clone() })
+    }
+    out
+}
+
+/// A Universal 3D file, alone or on a page.
+priv fn model(fmt: str, board: kicad_cli.model.BoardModel, flex: Option<kicad_cli.step.FlexBoard>, selection: kicad_cli.models3d_glb.Selection, mut a: Asked) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { Stopped } {
+    let ox = if a.w.drill { board.aux_x } else { 0 }
+    let oy = if a.w.drill { board.aux_y } else { 0 }
+    let (scene, rc) = kicad_cli.models3d_glb.assemble_scene_told(.None, if a.w.bare { "" } else { a.src.clone() }, a.dir, ox, oy, a.w.no_dnp, a.w.other_files, a.w.drill, selection, [], flex, !a.w.no_body, mut a.told, cut_up(a, board.name)?)
+    if scene.failed { fail code(if rc == 0 { WRONG } else { rc }) }
+    let parts = model_parts(scene, flex, a)
+    if parts.is_empty() {
+        std.sys.Stdio.eprintln(kicad_cli.step.nothing_made(a.dest, format_name(fmt)))
+        fail code(WRONG)
+    }
+    let made = kicad_cli.u3d.model(parts, scene.meshes)
+    if fmt == "u3d" { written(format_name(fmt), a.dest, std.mem.take(mut made.data))?; return rc }
+    let now = kicad_cli.plot.timestamp()
+    let info = kicad_plot.PdfInfo { creator: "KiCad 10.99.0", title: kicad_cli.paths.leaf(a.dest), date: "${now[0..4]}:${now[5..7]}:${now[8..10]}:${now[11..19]}" }
+    written(format_name(fmt), a.dest, kicad_plot.write_model_pdf(made.data.view_of(), made.low, made.high, info))?
+    rc
+}
+
+priv fn glb(board: kicad_cli.model.BoardModel, nodes: [kicad_sexpr.Node], flex: Option<kicad_cli.step.FlexBoard>, selection: kicad_cli.models3d_glb.Selection, mut a: Asked) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Stopped } {
     let k = a.w.ask
     let o = kicad_cli.mesh3d.GlbOptions { include_tracks: k.tracks, include_pads: k.pads, include_zones: k.zones, include_silkscreen: k.silk, include_soldermask: k.mask, cut_vias: k.cut_vias }
     for (on, flag) in [
@@ -578,7 +644,7 @@ priv fn glb(board: kicad_cli.model.BoardModel, nodes: [kicad_sexpr.Node], flex: 
         kicad_cli.mesh3d.glb_overlays(board, a.src, a.path, ox, oy, o) catch { kicad_plot.Unsupported { what } => fail beyond(what) }
     }
     let (data, rc) = if a.solid.is_some() {
-        kicad_cli.models3d_glb.glb_told(.None, if a.w.bare { "" } else { a.src.clone() }, a.dir, ox, oy, a.w.no_dnp, a.w.other_files, a.w.drill, selection, "glb", [], .None, false, mut a.told, cut_up(a, board.name, false)?)
+        kicad_cli.models3d_glb.glb_told(.None, if a.w.bare { "" } else { a.src.clone() }, a.dir, ox, oy, a.w.no_dnp, a.w.other_files, a.w.drill, selection, "glb", [], .None, false, mut a.told, cut_up(a, board.name)?)
     } else if flex.is_some() {
         kicad_cli.models3d_glb.glb_told(.None, if a.w.bare { "" } else { a.src.clone() }, a.dir, ox, oy, a.w.no_dnp, a.w.other_files, a.w.drill, selection, "glb", overlays, flex, !a.w.no_body, mut a.told)
     } else if a.w.no_body {
@@ -597,7 +663,7 @@ priv fn glb(board: kicad_cli.model.BoardModel, nodes: [kicad_sexpr.Node], flex: 
         if a.w.fold.is_none() { std.sys.Stdio.eprintln("error: GLB export produced empty mesh") }
         fail code(if a.w.fold.is_some() { WRONG } else { BAD_ARGS })
     }
-    written(a.dest, move data)?
+    written("Binary GLTF", a.dest, move data)?
     rc
 }
 
@@ -609,6 +675,21 @@ test "origins and lengths read as KiCad reads them" {
     assert user_origin("1x2MM").is_none() && user_origin(" x1mm").is_none()
     assert user_origin(origin_text(-1, 1234567)) == .Some((-1, 1234567))
     assert distance_reads("0.01mm") && distance_reads("3") && !distance_reads("1IN")
+}
+
+test "a board as GLB has a mesh for each of its faces" {
+    provide { std.sys.MemFs(), std.sys.Env.Empty, std.sys.Process.Test, std.sys.Stdio.Capture(), std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/p")?
+        std.sys.Fs.write("/p/a.kicad_pcb", std.bytes.of_str(r#"(kicad_pcb (version 20260101) (generator "x") (general (thickness 1.6)) (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+          (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts")))"#))?
+        assert run("glb", ["--board-only", "-o", "/p/a.glb", "/p/a.kicad_pcb"]) == .Ok(0)
+        let data = std.sys.Fs.read("/p/a.glb")?
+        let long = data[12].to_u64() + data[13].to_u64() * 256 + data[14].to_u64() * 65536
+        let head = data[20..20 + long].to_str() ?? ""
+        let (faces, at) = (0u64, 0u64)
+        while (try head.find_from("\"NORMAL\"", at)).ok() is .Some(k) { faces += 1; at = k + 1 }
+        assert faces == 6
+    }
 }
 
 test "the report says what became of every model" {
@@ -627,5 +708,24 @@ test "the report says what became of every model" {
         assert text.starts_with("{\n  \"board\": \"/p/a.kicad_pcb\",\n  \"missing_required_refs\": [\n    \"R1\",\n    \"R2\",\n    \"Q*\"\n  ],\n  \"models\": [\n    {\n      \"model_index\": 0,")
         for line in ["\"load_failed\": 1,", "\"unresolved_path\": 1\n", "\"no_model\": 1,", "\"hidden\": 1,", "\"total_footprints\": 4,", "\"resolved_path\": \"/p/junk.step\""] { assert text.contains(line) }
         assert (std.sys.Stdio.Capture.stderr_text()?).contains("Required 3D model(s) missing for reference(s): R1, R2, Q*")
+    }
+}
+
+test "a 3D PDF and a Universal 3D file have their own endings and names in messages" {
+    provide { std.sys.MemFs(), std.sys.Env.Empty, std.sys.Process.Test, std.sys.Stdio.Capture(), std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/p")?
+        std.sys.Fs.write("/p/a.kicad_pcb", std.bytes.of_str(r#"(kicad_pcb (version 20260101) (generator "x") (general (thickness 1.6)) (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+          (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts")))"#))?
+        assert run("u3d", ["--board-only", "-o", "/p/a.u3d", "/p/a.kicad_pcb"]) == .Ok(0)
+        assert run("3dpdf", ["--board-only", "-o", "/p/a.pdf", "/p/a.kicad_pcb"]) == .Ok(0)
+        assert run("u3d", ["--board-only", "--no-board-body", "-o", "/p/b.u3d", "/p/a.kicad_pcb"]) == .Ok(2)
+        assert std.sys.Fs.read("/p/a.u3d")?.len() > 1000 && !std.sys.Fs.exists("/p/b.u3d")?
+        let raw = std.bytes.Bytes.new()
+        raw.push_bytes(std.sys.Fs.read("/p/a.pdf")?.view_of())
+        let page = raw.into_str_lossy()
+        assert page.starts_with("%PDF-1.5\n") && page.contains("/Subtype /U3D") && page.ends_with("%%EOF\n")
+        let said = std.sys.Stdio.Capture.stdout_text()?
+        assert said.contains("Universal 3D file '/p/a.u3d' created.") && said.contains("PDF file '/p/a.pdf' created.")
+        assert (std.sys.Stdio.Capture.stderr_text()?).contains("** Error writing Universal 3D file. **")
     }
 }

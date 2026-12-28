@@ -1,0 +1,153 @@
+namespace pcbnew.router;
+
+// The pair part of PNS::MULTI_DRAGGER: a track of a differential pair takes
+// the other half along where the two run side by side.
+
+/// Both lines of a pair, the positive one first, as they are dragged: tracks
+/// on one straight line beside the one that was taken are a single leg.
+priv struct Half { seed: u64, whole: OwnLine, line: Vec<Point>, at: u64 }
+
+/// How far two legs may be off from parallel, squared.
+const PARALLEL: i64 = 100
+
+// SEG::mutualDistanceSquared: the ends of the shorter leg to the longer one, with their side.
+priv fn sides_off(a: Point,z: Point,p: Point,q: Point) -> Option<(i64,i64)> {
+    let (u,v) = (between(a,z),between(p,q))
+    if u.x*u.x+u.y*u.y < v.x*v.x+v.y*v.y { return sides_from(p,q,a,z) }
+    sides_from(a,z,p,q)
+}
+
+priv fn sides_from(a: Point,z: Point,p: Point,q: Point) -> Option<(i64,i64)> {
+    let (u,v) = (a.y-z.y,z.x-a.x)
+    let size = u*u+v*v
+    if size == 0 { return .None }
+    let one = u*(p.x-a.x)+v*(p.y-a.y)
+    let two = u*(q.x-a.x)+v*(q.y-a.y)
+    let (far,wide) = (kicad_geom.clip.rescale(one,one,size),kicad_geom.clip.rescale(two,two,size))
+    .Some((if one < 0 { -far } else { far },if two < 0 { -wide } else { wide }))
+}
+
+priv fn side_by_side(a: Point,z: Point,p: Point,q: Point) -> bool {
+    let .Some((one,two)) = sides_off(a,z,p,q) else { return false }
+    abs_nm(one-two) <= PARALLEL
+}
+
+priv fn on_one_line(a: (Point,Point),b: (Point,Point)) -> bool {
+    let .Some((one,two)) = sides_off(a.0,a.1,b.0,b.1) else { return false }
+    abs_nm(one) <= PARALLEL && abs_nm(two) <= PARALLEL
+}
+
+// SEG::LineProject
+priv fn onto(a: Point,z: Point,p: Point) -> Point {
+    let (d,q) = (between(a,z),between(a,p))
+    let size = d.x*d.x+d.y*d.y
+    if size == 0 { return a }
+    let t = d.x*q.x+d.y*q.y
+    shift(a,kicad_geom.clip.rescale(t,d.x,size),kicad_geom.clip.rescale(t,d.y,size))
+}
+
+/// The parts of two legs that lie beside each other, None without any. commonParallelProjection.
+priv fn common_part(a: Point,z: Point,p: Point,q: Point) -> Option<((Point,Point),(Point,Point))> {
+    let d = between(a,z)
+    let size = d.x*d.x+d.y*d.y
+    if size == 0 { return .None }
+    let along_leg: Vec<i64> = []
+    for w in [onto(a,z,p),onto(a,z,q)] { let v = between(a,w); along_leg.push(d.x*v.x+d.y*v.y) }
+    let (low,high) = (std.num.min(along_leg[0],along_leg[1]),std.num.max(along_leg[0],along_leg[1]))
+    if size <= low || high <= 0 { return .None }
+    let (from,to) = (std.num.max(low,0),std.num.min(high,size))
+    let one = shift(a,kicad_geom.clip.rescale(d.x,from,size),kicad_geom.clip.rescale(d.y,from,size))
+    let two = shift(a,kicad_geom.clip.rescale(d.x,to,size),kicad_geom.clip.rescale(d.y,to,size))
+    .Some(((one,two),(onto(p,q,one),onto(p,q,two))))
+}
+
+/// The distance of two legs that do not cross, squared.
+priv fn legs_apart(a: Point,z: Point,p: Point,q: Point) -> f64 {
+    std.num.min(std.num.min(apart_squared(p,a,z),apart_squared(q,a,z)),std.num.min(apart_squared(a,p,q),apart_squared(z,p,q)))
+}
+
+// TOPOLOGY::AssembleDiffPair, for a track: the one of the other half beside
+// it that is nearest. KiCad goes on to the tracks it is joined to, but such
+// a pair never has the one taken in it, and is turned down later.
+priv fn other_half(b: pcbnew.board.Board,seed: u64,mate: u64) -> Option<u64> {
+    let it = b.items[seed]
+    let (a,z) = (spot(it.at.x,it.at.y),spot(it.end.x,it.end.y))
+    let middle = spot((a.x+z.x)/2,(a.y+z.y)/2)
+    let layers = it.layers & pcbnew.board.ALL_CU
+    let best: Option<u64> = .None
+    let least: f64 = 0.0
+    let nearest: f64 = 0.0
+    for i in 0..b.items.len() {
+        let o = b.items[i]
+        if o.kind != .Track || o.net != mate || (o.layers & pcbnew.board.ALL_CU) != layers || o.width != it.width { continue }
+        let (p,q) = (spot(o.at.x,o.at.y),spot(o.end.x,o.end.y))
+        if !side_by_side(a,z,p,q) || common_part(a,z,p,q) is .None { continue }
+        let far = legs_apart(a,z,p,q)
+        let reach = std.num.max(apart_squared(middle,p,q).sqrt()-o.width.to_f64()/2.0,0.0)
+        if best.is_some() && (far > least || reach >= nearest) { continue }
+        best = .Some(i)
+        least = far
+        nearest = reach
+    }
+    best
+}
+
+/// Which leg of the line a track is.
+priv fn leg_of(w: OwnLine,item: u64) -> u64 {
+    for i in 0..w.chain.len() { if w.chain[i].item == item { return w.parts[i].0 } }
+    pcbnew.board.NONE
+}
+
+// MULTI_DRAGGER::reconstructOriginalDpCoupling. Of two halves that are not
+// drawn the same way round KiCad may take the leg next to the right one;
+// here it is the right one.
+priv fn halves_of(b: pcbnew.board.Board,idx: BoardIndex,seed: u64) -> Option<(Half,Half)> {
+    if idx.compiled.is_empty() { return .None }
+    let it = b.items[seed]
+    let mate = idx.compiled[0].nets[it.net].mate
+    if mate == pcbnew.rules.NONE { return .None }
+    let .Some(other) = other_half(b,seed,mate) else { return .None }
+    let .Some(mine) = own_line(b,idx,seed) else { return .None }
+    let .Some(theirs) = own_line(b,idx,other) else { return .None }
+    let first = pcbnew.parts.positive(b.nets[it.net].name)
+    let (p,n) = if first { (mine,theirs) } else { (theirs,mine) }
+    let taken = leg_of(if first { p } else { n },seed)
+    let gap = pcbnew.rules.find(idx.compiled[0],b,.PairGap,p.chain[0].item,n.chain[0].item,pcbnew.drc.low(it.layers))
+    let opt = gap.opt ?? 0
+    let (low,high) = (gap.min ?? opt-10000,gap.max ?? opt+10000)
+    let (ps,ns) = (vertices(p.old),vertices(n.old))
+    let legs: Vec<(u64,u64)> = []
+    let parts: Vec<((Point,Point),(Point,Point))> = []
+    let lead = pcbnew.board.NONE
+    for i in 0..ps.len()-1 {
+        if p.own.legs.contains(Leg { a:ps[i],b:ps[i+1] }) { continue }
+        for j in 0..ns.len()-1 {
+            if n.own.legs.contains(Leg { a:ns[j],b:ns[j+1] }) { continue }
+            if !side_by_side(ps[i],ps[i+1],ns[j],ns[j+1]) { continue }
+            let far = whole_root(legs_apart(ps[i],ps[i+1],ns[j],ns[j+1]).to_i64())-it.width
+            if far < low || far > high { continue }
+            let .Some(common) = common_part(ps[i],ps[i+1],ns[j],ns[j+1]) else { continue }
+            if (if first { i } else { j }) == taken { lead = legs.len() }
+            legs.push((i,j))
+            parts.push(common)
+        }
+    }
+    if lead == pcbnew.board.NONE { return .None }
+    let (from,to) = (lead,lead)
+    while from > 0 && on_one_line(parts[from-1].0,parts[lead].0) && on_one_line(parts[from-1].1,parts[lead].1) { from -= 1 }
+    while to+1 < parts.len() && on_one_line(parts[to+1].0,parts[lead].0) && on_one_line(parts[to+1].1,parts[lead].1) { to += 1 }
+    let (pf,pt,nf,nt) = (legs[from].0,legs[to].0,legs[from].1,legs[to].1)
+    // Drawn the other way round, the first one is not where the row begins.
+    for k in from..to+1 { nf = std.num.min(nf,legs[k].1); nt = std.num.max(nt,legs[k].1) }
+    let (pl,pa) = one_leg(ps,pf,pt)
+    let (nl,na) = one_leg(ns,nf,nt)
+    let (sp,sn) = if first { (seed,other) } else { (other,seed) }
+    .Some((Half { seed:sp,whole:p,line:pl,at:pa },Half { seed:sn,whole:n,line:nl,at:na }))
+}
+
+/// The line with the legs from one to the other as a single one, and which that is.
+priv fn one_leg(line: Vec<Point>,from: u64,to: u64) -> (Vec<Point>,u64) {
+    let out = line[0..from+1].to_vec()
+    for i in to+1..line.len() { out.push(line[i]) }
+    (move out,from)
+}

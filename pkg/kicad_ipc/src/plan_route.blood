@@ -195,10 +195,9 @@ priv fn pour_new(d: Open, project: str, zones: [(str, str, str)]) -> Vec<kicad_d
     let filled: Vec<pcbnew.zone_board.ZoneFillResult> = []
     provide { std.tasks.Tasks.Deterministic } { filled = pcbnew.zone_board.refill_board_parallel(b, rules, new) }
     for z in zones {
-        let text = z.2.clone()
-        for f in filled {
-            if f.uuid == z.0 { text = pcbnew.zone_io.patch(text, z.0, f.layer_name, f.pours) catch { _ => text.clone() } }
-        }
+        let fills: Vec<(str, Vec<pcbnew.zone_io.Pour>)> = []
+        for f in filled { if f.uuid == z.0 { fills.push((f.layer_name.clone(), f.pours.clone())) } }
+        let text = pcbnew.zone_io.refilled(z.2, z.0, fills, b.version) catch { _ => z.2.clone() }
         edits.push(edit(d, z.0.clone(), .Some(text)))
     }
     edits

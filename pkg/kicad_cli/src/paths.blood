@@ -47,8 +47,10 @@ pub fn absolute(path: str) -> bool {
 /// `path` of a file from the root on, for one from the working directory. As it is where the system does not tell what that is.
 pub fn from_root(path: str) -> str needs { std.sys.Fs, std.sys.Env } {
     if absolute(path) { return path.clone() }
-    for here in [(try std.sys.Fs.read_link("/proc/self/cwd")).ok() ?? "", std.sys.Env.var("PWD") ?? ""] {
-        let there = join(portable(here), path)
+    // Windows has neither of the other two, and PWD may be another program's.
+    for said in [(try std.sys.Fs.read_link("/proc/self/cwd")).ok() ?? "", (try std.sys.Fs.resolve(".")).ok() ?? "", std.sys.Env.var("PWD") ?? ""] {
+        let here = portable(said)
+        let there = join(here, path)
         if absolute(here) && (try std.sys.Fs.stat(there)).ok().is_some() { return normalize(there) }
     }
     path.clone()
@@ -75,6 +77,52 @@ pub fn join(dir: str, child: str) -> str {
     if file.is_empty() { return dir.clone() }
     if dir.ends_with("/") || (dir.len() == 2 && drive(dir)) { return "$dir$file" }
     "$dir/$file"
+}
+
+/// Where files go that only live as long as a command: TMPDIR when it is set, on Windows as well, else the system's own folder for them.
+/// As KiCad does, a TMPDIR that cannot be written to is passed over for the system's. With none that can be, the first is named.
+priv fn scratch_root() -> str needs { std.sys.Env, std.sys.Fs } {
+    let set = portable(std.sys.Env.var("TMPDIR") ?? "")
+    let own = portable(std.sys.temp_dir())
+    let first = if set.is_empty() { own.clone() } else { set }
+    let roots: Vec<str> = [first.clone()]
+    if own != first { roots.push(own.clone()) }
+    // The system's answer may be TMPDIR again.
+    if !drive(own) && !roots.contains("/tmp") { roots.push("/tmp") }
+    if roots.len() == 1 { return first }
+    for root in roots { if takes_folders(root) { return root.clone() } }
+    first
+}
+
+priv fn takes_folders(root: str) -> bool needs { std.sys.Fs } {
+    let seed = std.sys.Fs.temp_seed("root")
+    let dir = join(root, "blood-root-${seed.0}-${seed.1}")
+    std.sys.Fs.create_dir_mode(dir, 448) catch { _ => return false }
+    std.sys.Fs.remove_tree(dir) ?? ()
+    true
+}
+
+/// The name of something new in the folder for temporary files. `kind` says whose it is.
+pub fn scratch_name(kind: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let seed = std.sys.Fs.temp_seed(kind)
+    join(scratch_root(), "blood-$kind-${seed.0}-${seed.1}")
+}
+
+/// A new folder there that only this user can read. None where it cannot be made; `no_scratch` says why.
+pub fn scratch(kind: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let dir = scratch_name(kind)
+    std.sys.Fs.create_dir_mode(dir, 448) catch { _ => return .None }
+    .Some(dir)
+}
+
+/// What to tell the user when no temporary file can be written. None when it can.
+pub fn no_scratch() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if scratch("try") is .Some(dir) {
+        let wrote = (try std.sys.Fs.write("$dir/try", std.bytes.of_str("try"))).is_ok()
+        std.sys.Fs.remove_tree(dir) ?? ()
+        if wrote { return .None }
+    }
+    .Some("temporary files cannot be written to '${scratch_root()}'. Set TMPDIR to a folder that can be written to.")
 }
 
 pub fn ensure_parent(path: str) -> bool needs { std.sys.Fs } {

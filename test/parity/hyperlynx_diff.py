@@ -245,15 +245,103 @@ def compare_hyp(k_text: str, b_text: str):
     return diffs
 
 
+def strip_wx_ts(s: str) -> str:
+    out = []
+    for l in s.splitlines():
+        l = re.sub(r"^\d{2}:\d{2}:\d{2}(?: [AP]M)?: ", "", l)
+        if l.startswith("Error: Directory '") and "couldn't be created" in l:
+            continue
+        out.append(l)
+    return "\n".join(out).strip()
+
+
+def run_options(blood_cli: str, kicad_cli: str, board: str) -> int:
+    env = dict(os.environ, BLOOD_KICAD_NO_BRIDGE="1")
+    env.pop("BLOOD_KICAD_BRIDGE", None)
+    board = os.path.abspath(board)
+    ok = 0
+    with tempfile.TemporaryDirectory(prefix="hyp-opt-", dir=os.environ.get("BP_TMP")) as tmp:
+        blocked = os.path.join(tmp, "file_as_dir")
+        with open(blocked, "w") as f:
+            f.write("x")
+        no_outline = os.path.join(tmp, "no_outline.kicad_pcb")
+        with open(no_outline, "w") as f:
+            f.write('(kicad_pcb (version 20240108) (generator "pcbnew") (layers (0 "F.Cu" signal) (31 "B.Cu" signal)))\n')
+        cases = [
+            ("default_out", [board]),
+            ("out_dir", ["-o", "sub", board]),
+            ("out_eq", ["--output=eq.hyp", board]),
+            ("short_o_eq", ["-o=short.hyp", board]),
+            ("proj_var", ["-o", "${PROJECTNAME}.hyp", board]),
+            ("def_var", ["-D", "FOO=bar", "-o", "${FOO}.hyp", board]),
+            ("def_var_eq", ["--define-var=FOO=baz", "-o", "${FOO}.hyp", board]),
+            ("blocked_dir", ["-o", os.path.join(blocked, "a.hyp"), board]),
+            ("blocked_var_dir", ["-D", f"BLK={blocked}", "-o", "${BLK}/a.hyp", board]),
+            ("missing_board", ["-o", "m.hyp", os.path.join(tmp, "nope.kicad_pcb")]),
+            ("unknown_flag", ["--bogus", board]),
+            ("no_board", []),
+            ("no_outline_warn", ["-o", "no_out.hyp", no_outline]),
+        ]
+        for name, argv in cases:
+            res = []
+            for tag, exe in [("k", kicad_cli), ("b", blood_cli)]:
+                d = os.path.join(tmp, f"{name}_{tag}")
+                os.makedirs(d)
+                if name == "out_dir":
+                    os.makedirs(os.path.join(d, "sub"))
+                r = subprocess.run([exe, "pcb", "export", "hyperlynx", *argv], cwd=d, capture_output=True, text=True, env=env)
+                files = {}
+                for at, _, fns in os.walk(d):
+                    for fn in fns:
+                        fp = os.path.join(at, fn)
+                        files[os.path.relpath(fp, d)] = open(fp).read()
+                res.append((r.returncode, files, r.stdout.strip(), strip_wx_ts(r.stderr)))
+            (krc, kf, kout, kerr), (brc, bf, bout, berr) = res
+            why = []
+            if krc != brc:
+                why.append(f"rc k={krc} b={brc}")
+            if sorted(kf) != sorted(bf):
+                why.append(f"files k={sorted(kf)} b={sorted(bf)}")
+            elif krc == 0:
+                for fn in sorted(kf):
+                    d = compare_hyp(kf[fn], bf[fn])
+                    if d:
+                        why.append(f"{fn}: {d[:2]}")
+            if krc == 0 and kout != bout:
+                why.append(f"stdout k={kout!r} b={bout!r}")
+            if name in ("out_dir", "blocked_dir", "blocked_var_dir", "missing_board", "no_outline_warn") and kerr != berr:
+                why.append(f"stderr k={kerr!r} b={berr!r}")
+            if not why:
+                ok += 1
+                print(f"PASS opt/{name} (rc={brc})")
+            else:
+                print(f"FAIL opt/{name}: {'; '.join(why)}")
+    print(f"Options: {ok}/{len(cases)} passed")
+    return 0 if ok == len(cases) else 1
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("blood_cli")
-    ap.add_argument("boards", nargs="+")
+    ap.add_argument("boards", nargs="*")
+    ap.add_argument("--options", action="store_true", help="Run CLI option and error-code parity suite")
     ap.add_argument(
         "--kicad-cli",
         default=os.path.expanduser("~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli"),
     )
     args = ap.parse_args()
+
+    if args.options:
+        if args.boards:
+            sample = args.boards[0]
+        else:
+            p = os.path.abspath(__file__)
+            while p != os.path.dirname(p) and not os.path.isdir(os.path.join(p, ".ref/Backplane_KiCad")):
+                p = os.path.dirname(p)
+            sample = os.path.join(p, ".ref/Backplane_KiCad/demos/complex_hierarchy/complex_hierarchy.kicad_pcb")
+        return run_options(args.blood_cli, args.kicad_cli, sample)
+    if not args.boards:
+        ap.error("boards are required unless --options is set")
 
     ok = 0
     total = 0
