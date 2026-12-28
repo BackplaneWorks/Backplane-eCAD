@@ -88,6 +88,12 @@ priv fn in_order(all: [Reading], first: str) -> Vec<Wanted> {
     out
 }
 
+/// Names and literal file properties for the project copy preflight.
+pub fn sheet_files(text: str) -> Vec<(str, str)> {
+    let r = read(text) ?? return []
+    r.sheets.clone()
+}
+
 /// Every file of a schematic, a sheet before those on it.
 priv fn follow(path: str, project: str, vars: Map<str, str>, mut missing: Vec<str>, mut seen: Set<str>, mut all: Vec<Reading>, mut held: Vec<(str, Vec<u8>)>) needs { std.sys.Fs } {
     if !seen.insert(path.clone()) || seen.len() > 10000 { return }

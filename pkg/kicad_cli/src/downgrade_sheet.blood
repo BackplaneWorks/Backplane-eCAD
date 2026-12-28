@@ -10,7 +10,7 @@ struct Leaf { rel: str, path: str, tree: kicad_sexpr.Tree, early: Map<str, u64> 
 /// One place a sheet file is used at: the ids that lead to it, and its page number.
 struct Spot { ids: str, page: str, leaf: u64, file: str = "" }
 
-struct Hierarchy { omit: bool, given: Map<str, kicad_sexpr.Tree>, usual: i64, varied: Map<str, bool>, lost: Vec<str>, wrong: str = "", closed: Vec<str> = [], newer: bool = false, leaves: Vec<Leaf>, spots: Vec<Spot>, project: str, folder: str, table: bool = false, fonts: bool = false, places: Option<kicad_plot.FontPlaces> = .None }
+struct Hierarchy { vars: Map<str, str> = Map.new(), omit: bool, given: Map<str, kicad_sexpr.Tree>, usual: i64, varied: Map<str, bool>, lost: Vec<str>, wrong: str = "", closed: Vec<str> = [], newer: bool = false, leaves: Vec<Leaf>, spots: Vec<Spot>, project: str, folder: str, table: bool = false, fonts: bool = false, places: Option<kicad_plot.FontPlaces> = .None }
 
 /// What the lowering of one sheet file needs to know. `roots` are the ids of the root sheets. `here` is the first place of that file.
 struct Lower { v9: bool, omit: bool, roots: Vec<str>, project: str, here: str, known: Map<str, bool> }
@@ -365,7 +365,6 @@ priv fn Hierarchy.load(mut h: Hierarchy, path: str, up: str, page: str, aliases:
         }
         let number = ""
         if x.find("instances") is .Some(all) { for p in all.parts() { if is(p, "project") { for q in p.parts() { if is(q, "path") && q.arg(0) == ids { number = q.value("page", 0) } } } } }
-        if file.contains("$${") { fail refuse("a sheet file with a variable") }
         below.push((file, "$ids/${x.value("uuid", 0)}", number))
     }
     let folder = kicad_cli.paths.parent(path)
@@ -377,7 +376,7 @@ priv fn Hierarchy.load(mut h: Hierarchy, path: str, up: str, page: str, aliases:
             if !h.lost.contains(said) { h.lost.push(said) }
             continue
         }
-        h.load(kicad_cli.paths.normalize(kicad_cli.paths.join(folder, b.0)), b.1, b.2, aliases, v9, chain, b.0)?
+        h.load(eeschema.erc.sheet_path(path, b.0, h.project, h.vars), b.1, b.2, aliases, v9, chain, b.0)?
     }
 }
 
@@ -575,6 +574,7 @@ priv fn lower_sheets(a: Ask, input: str, target: Target, mut losses: Vec<Loss>) 
     let leaf = kicad_cli.paths.leaf(path)
     let stem = leaf[0..leaf.len() - 10].clone()
     let project = read_project("$folder$stem.kicad_pro", stem, a.torn)?
+    let vars = eeschema.erc.sheet_vars(project.json)
     // The file asked for comes first, then the other root sheets in the order of the project.
     let own = ""
     let listed = project.tops.is_empty()
@@ -620,7 +620,7 @@ priv fn lower_sheets(a: Ask, input: str, target: Target, mut losses: Vec<Loss>) 
             for part in src.split(word) {
                 let end = part.find("\"") ?? continue
                 let leaf = part[0..end].clone()
-                if leaf.ends_with(".kicad_sch") { below.push(kicad_cli.paths.normalize(kicad_cli.paths.join(kicad_cli.paths.parent(file), leaf))) }
+                if leaf.ends_with(".kicad_sch") { below.push(eeschema.erc.sheet_path(file, leaf, stem, vars)) }
             }
         }
         for i in 0..below.len() { queue.push(below[below.len() - 1 - i].clone()) }
@@ -629,7 +629,7 @@ priv fn lower_sheets(a: Ask, input: str, target: Target, mut losses: Vec<Loss>) 
         names = alias_order(path, names, aliases)?
     }
     let conflict = ""
-    let baked = RawSheets { varied: Map.new() }
+    let baked = RawSheets { vars: vars.clone(), project: stem.clone(), varied: Map.new() }
     if !a.variant.is_empty() && v9 {
         baked.read(path, own, 0, "")
         for o in others { baked.read(o.0, o.1, 0, "") }
@@ -644,7 +644,7 @@ priv fn lower_sheets(a: Ask, input: str, target: Target, mut losses: Vec<Loss>) 
         if !j.said.is_empty() { out.said.push("Error loading schematic: ${j.said}"); out.code = BAD_INPUT; return out }
         if new is .Some(x) { out.joined = true; given.insert(f.0.clone(), x.clone()) }
     }
-    let h = Hierarchy { omit: a.omit, given: move given, usual: usual_line(project.json), varied: baked.varied.clone(), lost: [], leaves: [], spots: [], project: stem.clone(), folder: folder }
+    let h = Hierarchy { vars, omit: a.omit, given: move given, usual: usual_line(project.json), varied: baked.varied.clone(), lost: [], leaves: [], spots: [], project: stem.clone(), folder: folder }
     h.table = project.defined
     h.places = a.at.places.clone()
     h.load(path, "", "1", aliases, v9)?

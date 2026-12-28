@@ -59,7 +59,7 @@ priv fn board_choice(mut src: str, name: str) -> str fails { kicad_cli.upgrade.N
 }
 
 /// The sheet files of a schematic as they are written, and where each is used.
-struct RawSheets { files: Vec<(str, kicad_sexpr.Tree)> = [], spots: Vec<RawSpot> = [], varied: Map<str, bool> }
+struct RawSheets { project: str = "", vars: Map<str, str> = Map.new(), files: Vec<(str, kicad_sexpr.Tree)> = [], spots: Vec<RawSpot> = [], varied: Map<str, bool> }
 
 /// `up` is the place of the sheet above in `spots`, or its own for a root sheet. `id` is the sheet symbol there.
 struct RawSpot { ids: str, file: u64, up: u64, id: str }
@@ -79,13 +79,12 @@ fn RawSheets.read(mut r: RawSheets, path: str, ids: str, up: u64, id: str) needs
     let here = if ids.is_empty() { "/${tree.value("uuid", 0)}" } else { ids.clone() }
     let spot = r.spots.len()
     r.spots.push(RawSpot { ids: here.clone(), file: at, up: if id.is_empty() { spot } else { up }, id: id.clone() })
-    let folder = kicad_cli.paths.parent(path)
     for x in tree.parts() {
         if !x.is("sheet") { continue }
         for f in x.parts() {
             if !f.is("property") || !has(["Sheetfile", "Sheet file"], f.arg(0)) { continue }
             let below = x.value("uuid", 0)
-            r.read(kicad_cli.paths.normalize(kicad_cli.paths.join(folder, f.arg(1))), "$here/$below", spot, below)
+            r.read(eeschema.erc.sheet_path(path, f.arg(1), r.project, r.vars), "$here/$below", spot, below)
         }
     }
 }
