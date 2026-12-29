@@ -1,5 +1,7 @@
 # KiCad Blood
 
+[![Awesome Blood](https://img.shields.io/badge/Awesome-Blood-7a1f2b)](https://ngmisl.github.io/awesome-blood/)
+
 **Experimental.** KiCad Blood is not a replacement for KiCad yet. Keep regular KiCad installed, use it
 for production boards, and check anything you send to a fab against its output.
 
