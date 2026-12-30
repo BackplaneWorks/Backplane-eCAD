@@ -1716,11 +1716,12 @@ fn resolve_exclusion_target<'a>(
     Ok((idx, v, target))
 }
 
-fn host_marker_color(severity: u8) -> u32 {
+/// Notes remain addressable through IPC, without a canvas glyph or mouse target.
+fn host_marker_color(severity: u8) -> Option<u32> {
     match severity {
-        2 => 0xed459eff, // error: magenta (0.93, 0.27, 0.62)
-        1 => 0xfaa82eff, // warning: amber (0.98, 0.66, 0.18)
-        _ => 0x40b3faff, // info: sky (0.25, 0.70, 0.98)
+        2 => Some(0xed459eff), // error: magenta (0.93, 0.27, 0.62)
+        1 => Some(0xfaa82eff), // warning: amber (0.98, 0.66, 0.18)
+        _ => None,
     }
 }
 
@@ -1895,6 +1896,9 @@ fn hit_host_marker<'a>(
     let mut best: Option<(&HostMarkerEntry, f64)> = None;
     for markers in sets.values() {
         for m in markers {
+            if host_marker_color(m.severity).is_none() {
+                continue;
+            }
             if mode == EditorMode::Schematic && !host_sheet_matches(&m.sheet_path, active_kicad_path, root_uuid) {
                 continue;
             }
@@ -5359,10 +5363,9 @@ impl KicadBloodPane {
                         {
                             continue;
                         }
-                        overlay.push(canvas::Marker {
-                            at: m.at_mm,
-                            color: host_marker_color(m.severity),
-                        });
+                        if let Some(color) = host_marker_color(m.severity) {
+                            overlay.push(canvas::Marker { at: m.at_mm, color });
+                        }
                     }
                 }
             }
@@ -16585,6 +16588,17 @@ mod run_checks_idle_tests {
         assert_eq!(hit.id, "m-child");
         // Outside radius returns None.
         assert!(hit_host_marker(&sets, EditorMode::Pcb, "", "", [50.0, 50.0], 1.0).is_none());
+
+        // A closer note must neither intercept a warning nor leave a hidden target.
+        let mut note = sets["review"][0].clone();
+        note.severity = 0;
+        note.id = "info".into();
+        assert_eq!(super::host_marker_color(note.severity), None);
+        sets.insert("notes".into(), vec![note]);
+        assert!(super::find_host_marker(&sets, "notes", "info").is_some());
+        sets.get_mut("review").unwrap().remove(0);
+        assert_eq!(hit_host_marker(&sets, EditorMode::Pcb, "", "", [10.0, 20.0], 1.0).unwrap().id, "m-child");
+        assert!(hit_host_marker(&sets, EditorMode::Schematic, &format!("/{root}"), root, [10.0, 20.0], 1.0).is_none());
 
         // Excluded DRC markers are not hit.
         let drc = vec![
