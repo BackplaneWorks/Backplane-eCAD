@@ -1242,7 +1242,7 @@ impl KicadBloodPane {
         };
         let asked = Asked { kind, mode, document: words("document"), item: words("item"), focus };
         match self.home_of(kind, mode, cx) {
-            Some(peer) => window.defer(cx, move |window, cx| peer.update(cx, |p, cx| p.show_frame(request, asked, window, cx))),
+            Some(peer) => self.group.clone().in_its_window(peer, window, cx, move |p, window, cx| p.show_frame(request, asked, window, cx)),
             None => self.show_frame(request, asked, window, cx),
         }
     }

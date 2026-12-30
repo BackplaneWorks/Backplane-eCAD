@@ -365,6 +365,10 @@ pub struct Group {
     watching_main: Cell<bool>,
     /// Every editor, the main one included.
     editors: RefCell<Vec<WeakEntity<KicadBloodPane>>>,
+    /// Editors that the host draws in windows of their own. They are no part of `layout`.
+    apart: RefCell<Vec<(Entity<KicadBloodPane>, AnyWindowHandle)>>,
+    /// Those of them that are being taken back.
+    pub(super) docking: RefCell<std::collections::HashSet<EntityId>>,
     /// The pane the person is in.
     pub active: Cell<EntityId>,
     dragged: RefCell<Option<Rc<Cut>>>,
@@ -429,6 +433,8 @@ impl Group {
         Rc::new(Self {
             active: Cell::new(main.entity_id()),
             editors: RefCell::new(vec![main.clone()]),
+            apart: RefCell::default(),
+            docking: RefCell::default(),
             main,
             layout: RefCell::new(Node::Leaf(Leaf::Main)),
             watching_main: Cell::new(false),
@@ -607,20 +613,10 @@ impl Group {
                 return cx.notify(self.main.entity_id());
             }
         }
-        if let Leaf::Editor(pane) = &new {
-            // Each split editor owns this group, and the layout owns the editor.
-            // Break that cycle only when the last owner of the host pane lets go.
-            if !self.watching_main.get() {
-                let Some(main) = self.main.upgrade() else { return };
-                let group = Rc::downgrade(self);
-                cx.observe_release(&main, move |_, _| {
-                    if let Some(group) = group.upgrade() {
-                        group.layout.replace(Node::Leaf(Leaf::Main));
-                    }
-                }).detach();
-                self.watching_main.set(true);
-            }
-            self.editors.borrow_mut().push(pane.downgrade());
+        if let Leaf::Editor(pane) = &new
+            && !self.join(pane, cx)
+        {
+            return;
         }
         self.active.set(self.id(&new));
         {
@@ -633,6 +629,72 @@ impl Group {
             }
         }
         cx.notify(self.main.entity_id());
+    }
+    /// An editor becomes one of the group. False when the main one is gone.
+    fn join(self: &Rc<Self>, pane: &Entity<KicadBloodPane>, cx: &mut App) -> bool {
+        // Each further editor owns this group, and the group owns the editor.
+        // Break that cycle only when the last owner of the host pane lets go.
+        if !self.watching_main.get() {
+            let Some(main) = self.main.upgrade() else { return false };
+            let group = Rc::downgrade(self);
+            cx.observe_release(&main, move |_, _| {
+                if let Some(group) = group.upgrade() {
+                    group.layout.replace(Node::Leaf(Leaf::Main));
+                    group.apart.take();
+                }
+            }).detach();
+            self.watching_main.set(true);
+        }
+        let mut editors = self.editors.borrow_mut();
+        if !editors.iter().any(|p| p.entity_id() == pane.entity_id()) {
+            editors.push(pane.downgrade());
+        }
+        true
+    }
+    /// An editor that the host draws in this window.
+    pub(super) fn put_apart(self: &Rc<Self>, pane: Entity<KicadBloodPane>, window: AnyWindowHandle, cx: &mut App) {
+        if self.join(&pane, cx) {
+            self.active.set(pane.entity_id());
+            self.apart.borrow_mut().push((pane, window));
+        }
+    }
+    /// It is no longer drawn in a window of its own. It leaves the group unless it is put beside another now.
+    pub(super) fn take_apart(&self, id: EntityId, cx: &mut App) -> Option<Entity<KicadBloodPane>> {
+        let at = self.apart.borrow().iter().position(|(p, _)| p.entity_id() == id)?;
+        let (pane, _) = self.apart.borrow_mut().remove(at);
+        self.editors.borrow_mut().retain(|p| p.entity_id() != id);
+        if self.active.get() == id {
+            let left = self.leaves();
+            self.active.set(self.id(&left[0]));
+        }
+        cx.notify(self.main.entity_id());
+        Some(pane)
+    }
+    /// The editors in windows of their own.
+    pub fn apart(&self) -> Vec<Entity<KicadBloodPane>> {
+        self.apart.borrow().iter().map(|(p, _)| p.clone()).collect()
+    }
+    pub fn is_apart(&self, id: EntityId) -> bool {
+        self.window_of(id).is_some()
+    }
+    /// The window of an editor that has one of its own.
+    fn window_of(&self, id: EntityId) -> Option<AnyWindowHandle> {
+        self.apart.borrow().iter().find(|(p, _)| p.entity_id() == id).map(|(_, w)| *w)
+    }
+    /// Later, something done in a pane, with the window that it is drawn in. `window` is that of whoever asks.
+    pub(super) fn in_its_window(
+        &self,
+        pane: Entity<KicadBloodPane>,
+        window: &mut Window,
+        cx: &mut App,
+        does: impl FnOnce(&mut KicadBloodPane, &mut Window, &mut Context<KicadBloodPane>) + 'static,
+    ) {
+        match self.window_of(pane.entity_id()).filter(|w| *w != window.window_handle()) {
+            Some(own) => cx.defer(move |cx| {
+                let _ = own.update(cx, |_, window, cx| pane.update(cx, |p, cx| does(p, window, cx)));
+            }),
+            None => window.defer(cx, move |window, cx| pane.update(cx, |p, cx| does(p, window, cx))),
+        }
     }
     /// Takes a pane off the screen. The main one comes back when it is the last.
     pub fn take(&self, id: EntityId, cx: &mut App) {
@@ -661,6 +723,12 @@ impl Group {
     }
     pub fn focus(&self, id: EntityId, window: &mut Window, cx: &mut App) {
         self.active.set(id);
+        if let Some(pane) = self.apart().into_iter().find(|p| p.entity_id() == id) {
+            self.in_its_window(pane, window, cx, |p, window, cx| {
+                window.activate_window();
+                p.take_focus(window, cx);
+            });
+        }
         for leaf in self.leaves().into_iter().filter(|l| self.id(l) == id) {
             match leaf {
                 Leaf::Main => _ = self.main.update(cx, |p, cx| p.take_focus(window, cx)),

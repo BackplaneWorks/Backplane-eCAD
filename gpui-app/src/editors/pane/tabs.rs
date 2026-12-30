@@ -1,6 +1,6 @@
 //! What is open in a pane, one tab for each file and each place a sheet is used in, and the panes beside it.
 use super::*;
-use crate::editors::split::{Leaf, Own, TABS};
+use crate::editors::split::{Group, Leaf, Own, TABS};
 use crate::ui::icons::{Icon, icon, icon_button};
 
 #[derive(Clone, Debug)]
@@ -72,6 +72,8 @@ pub(super) struct Wanted {
     instance: Option<String>,
     left: Option<Left>,
 }
+/// An editor, its file and which use of the sheet it is.
+type Place = (EditorMode, PathBuf, Option<String>);
 /// What the other panes were last told is chosen here.
 #[derive(Default, PartialEq)]
 pub(super) struct Shown {
@@ -136,6 +138,17 @@ pub(super) struct Apart {
     trees: Vec<HierarchyTree>,
 }
 
+/// A pane in a window of its own asks the host to put it back: its last tab closed, or the person closed the pane.
+#[derive(Clone, Debug)]
+pub struct Leaves;
+impl EventEmitter<Leaves> for KicadBloodPane {}
+/// `dock` is done.
+#[derive(Clone, Debug)]
+pub struct Docked;
+impl EventEmitter<Docked> for KicadBloodPane {}
+/// How long a pane waits for its files to open in the pane that takes it back.
+const DOCKING: Duration = Duration::from_secs(20);
+
 impl KicadBloodPane {
     /// For the embedder after the last container has left. On true, remove
     /// the cached editor in the same GPUI update. On false retain it for
@@ -185,7 +198,7 @@ impl KicadBloodPane {
     pub(crate) fn other_panes(&self) -> Vec<Entity<KicadBloodPane>> {
         self.group.editors().into_iter().filter(|p| p.entity_id() != self.id()).collect()
     }
-    fn now(&self) -> Option<(EditorMode, PathBuf, Option<String>)> {
+    fn now(&self) -> Option<Place> {
         let mode = self.mode();
         match mode {
             EditorMode::Project => None,
@@ -443,7 +456,7 @@ impl KicadBloodPane {
         let was = self.tabs.at;
         if self.tabs.all.is_empty() {
             self.tabs.at = 0;
-            if self.group.is_split() {
+            if self.in_split() || self.group.is_apart(self.id()) {
                 let id = self.id();
                 return self.close_leaf(id, window, cx);
             }
@@ -708,6 +721,10 @@ impl KicadBloodPane {
 
     /// Closes a pane of this group, whichever it is.
     pub(crate) fn close_leaf(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+        if id == self.id() && self.group.is_apart(id) {
+            // The window is the host's: it puts the pane back.
+            return cx.emit(Leaves);
+        }
         if !self.group.is_split() {
             return;
         }
@@ -778,6 +795,9 @@ impl KicadBloodPane {
     }
     /// Shows something in a new pane to the right of this one, or below it.
     pub fn show_beside(&mut self, what: Beside, down: bool, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        if self.group.is_apart(self.id()) && !matches!(what, Beside::File(..)) {
+            return Err("Split the editor in the main window".into());
+        }
         let wanted = match what {
             Beside::Same => {
                 if let Some((mode, path)) = self.library_here(cx) {
@@ -812,17 +832,27 @@ impl KicadBloodPane {
                 Wanted { path, mode, instance, left: None, part: None }
             }
         };
+        let pane = self.further(window, cx);
+        self.group.put(self.id(), down, Leaf::Editor(pane.clone()), cx);
+        self.begin(&pane, wanted, cx);
+        cx.notify();
+        Ok(())
+    }
+    /// Another pane of this group, which is in no place yet.
+    fn further(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<Self> {
         let options = Options { started: Instant::now(), path: None, socket: None, timings: false };
         let group = self.group.clone();
-        let pane = cx.new(|cx| {
+        cx.new(|cx| {
             let mut pane = Self::preloaded(options, None, window, cx);
             pane.group = group;
             pane.events = self.events.beside();
             pane
-        });
+        })
+    }
+    /// It looks as this one does, and opens what is wanted of it.
+    fn begin(&mut self, pane: &Entity<Self>, wanted: Wanted, cx: &mut Context<Self>) {
         let (theme, chrome, project) = (self.theme, self.chrome, self.project.read(cx).project().map(|p| p.file.clone()));
         let (mils, grid) = (self.ui.status_bar.use_mils, self.ui.status_bar.grid_style);
-        self.group.put(self.id(), down, Leaf::Editor(pane.clone()), cx);
         pane.update(cx, |pane, cx| {
             pane.set_theme(theme, cx);
             pane.set_chrome(chrome, cx);
@@ -835,6 +865,112 @@ impl KicadBloodPane {
             pane.wanted = Some(wanted);
             pane.open(path, None, cx);
         });
+    }
+    /// Whether another pane is beside this one in its window.
+    pub(super) fn in_split(&self) -> bool {
+        self.group.is_split() && !self.group.is_apart(self.id())
+    }
+
+    // Windows of their own
+
+    /// The schematic or the board in a pane that the host draws in `window`, one of its own. It shares its documents,
+    /// with undo and what is not saved, with this pane, and each shows what the other points at. The host asks this of
+    /// the pane it made, and gives the new one to `dock` when the window closes or the pane emits `Leaves`.
+    pub fn open_apart(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Result<Entity<Self>, String> {
+        let mode = editor_for(&path)?;
+        if !matches!(mode, EditorMode::Schematic | EditorMode::Pcb) {
+            return Err(format!("{} is no schematic or board", path.display()));
+        }
+        let wanted = match self.now() {
+            // As it is shown here.
+            Some((now, path, instance)) if now == mode => Wanted { path, mode, instance, left: self.left_here(), part: None },
+            _ => {
+                let node = self.hierarchy.active_node().filter(|_| mode == EditorMode::Schematic && self.sheets.contains_key(&mode));
+                let (path, instance) = node.map_or((path, None), |n| (n.file.clone(), Some(n.instance_path.clone())));
+                Wanted { path, mode, instance, left: None, part: None }
+            }
+        };
+        let pane = self.further(window, cx);
+        self.group.put_apart(pane.clone(), window.window_handle(), cx);
+        self.begin(&pane, wanted, cx);
+        cx.notify();
+        Ok(pane)
+    }
+    /// Takes back a pane of `open_apart`, before its window goes or after. What it shows is shown in `main`. When it
+    /// has changes that would be lost with it, it stays, beside `main`. `window` is that of `main`.
+    pub fn dock(main: &Entity<Self>, pane: &Entity<Self>, window: &mut Window, cx: &mut App) {
+        let group = main.read(cx).group.clone();
+        if !group.is_apart(pane.entity_id()) || !group.docking.borrow_mut().insert(pane.entity_id()) {
+            return;
+        }
+        let shown = pane.update(cx, |p, _| Some((p.now()?, p.left_here())));
+        main.update(cx, |main, cx| {
+            if let Some(((mode, path, instance), left)) = shown.clone() {
+                let opened = main.show_docked(mode, &path, instance.as_deref(), left, cx);
+                main.say(opened);
+            }
+        });
+        // Until its file is open in `main` too, that pane is all that holds the changes.
+        let (main, pane) = (main.downgrade(), pane.clone());
+        window
+            .spawn(cx, async move |cx| {
+                let since = Instant::now();
+                while since.elapsed() < DOCKING && main.update(cx, |p, _| p.loading.is_some()).unwrap_or(false) {
+                    cx.background_executor().timer(Duration::from_millis(15)).await;
+                }
+                let _ = cx.update(|window, cx| Self::docked(&group, main, pane, shown, window, cx));
+            })
+            .detach();
+    }
+    /// Its file is open in the main pane, or could not be opened there.
+    fn docked(group: &Rc<Group>, main: WeakEntity<Self>, pane: Entity<Self>, shown: Option<(Place, Option<Left>)>, window: &mut Window, cx: &mut App) {
+        let id = pane.entity_id();
+        group.docking.borrow_mut().remove(&id);
+        let Some(main) = main.upgrade() else { return };
+        let turn = crate::engine::person_turn();
+        let lost = pane.update(cx, |p, cx| {
+            p.clear_live_probe(cx);
+            if let Some(viewer) = &p.viewer {
+                viewer.update(cx, |v, _| v.hide());
+            }
+            let lost = !p.only_here(cx).is_empty();
+            if !lost {
+                p.leave_transactions(cx);
+            }
+            lost
+        });
+        if group.take_apart(id, cx).is_none() {
+            return;
+        }
+        if lost {
+            group.put(main.entity_id(), false, Leaf::Editor(pane.clone()), cx);
+            pane.update(cx, |p, cx| {
+                let focus = p.focus.clone();
+                Self::watch_focus(&focus, window, cx);
+                cx.notify();
+            });
+        } else if let Some(((EditorMode::Pcb, path, _), left)) = shown {
+            main.update(cx, |main, _| {
+                if let Some(board) = main.sheets.get_mut(&EditorMode::Pcb).filter(|s| is_file(s.doc.path(), &path)) {
+                    board.come_back(left);
+                }
+            });
+        }
+        drop(turn);
+        main.update(cx, |_, cx| {
+            cx.emit(Docked);
+            cx.notify();
+        });
+    }
+    /// Goes to where a pane that comes back was.
+    fn show_docked(&mut self, mode: EditorMode, path: &Path, instance: Option<&str>, left: Option<Left>, cx: &mut Context<Self>) -> Result<(), String> {
+        if mode != EditorMode::Schematic {
+            self.open(path.to_owned(), None, cx);
+            return Ok(());
+        }
+        self.activate_schematic_sync(path, instance)?;
+        self.enter(mode, cx);
+        self.sheet()?.come_back(left);
         cx.notify();
         Ok(())
     }
@@ -1037,7 +1173,8 @@ impl KicadBloodPane {
     }
     /// The item under the pointer, while nothing is being done and another pane could show it.
     pub(super) fn see_hover(&mut self, raw: XY, idle: bool) {
-        self.hover_at = (idle && self.group.is_split()).then_some(raw);
+        let seen = self.group.is_split() || !self.group.apart().is_empty();
+        self.hover_at = (idle && seen).then_some(raw);
         if self.hover_at.is_none() {
             self.hover = None;
         }
@@ -1077,7 +1214,9 @@ impl KicadBloodPane {
     pub(super) fn tab_row(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = self.theme;
         let width = self.pane_width.get();
-        let split = self.group.is_split();
+        let split = self.in_split();
+        // Panes beside each other are in the main window.
+        let splits = !self.group.is_apart(self.id());
         let ready = self.now().is_some();
         let shown = ready || self.library_here(cx).is_some();
         let tabs: Vec<_> = self.tabs.all.iter().enumerate().map(|(i, tab)| {
@@ -1150,7 +1289,7 @@ impl KicadBloodPane {
                         .on_mouse_down(MouseButton::Middle, cx.listener(move |this, _, window, cx| this.close_tab(i, window, cx)))
                 })),
             )
-            .when(shown, |d| {
+            .when(shown && splits, |d| {
                 let beside = |mode| cx.listener(move |this: &mut Self, _: &gpui::ClickEvent, window: &mut Window, cx: &mut Context<Self>| {
                     this.run(Command::Beside(mode), window, cx);
                 });
@@ -1185,6 +1324,130 @@ impl Sheet {
 mod tests {
     use super::*;
     use core::prelude::v1::test;
+
+    /// A schematic with R1 and a sheet below it, and the board with R1's footprint.
+    #[cfg(target_os = "linux")]
+    fn two_window_project(dir: &Path) {
+        let id = |n: u32| format!("70000000-0000-4000-8000-{n:012}");
+        let small = "(effects (font (size 1.27 1.27)))";
+        let symbol = format!(r#"(symbol "T:R" (in_bom yes) (on_board yes) (property "Reference" "R" (at 0 0 0) {small}) (property "Value" "R" (at 0 0 0) {small})
+            (symbol "R_1_1" (rectangle (start -1 -2) (end 1 2) (stroke (width 0.2) (type default)) (fill (type none)))
+                (pin passive line (at 0 3.81 270) (length 1.27) (name "~" {small}) (number "1" {small})) (pin passive line (at 0 -3.81 90) (length 1.27) (name "~" {small}) (number "2" {small}))))"#);
+        let part = format!(r#"(symbol (lib_id "T:R") (at 100 100 0) (unit 1) (in_bom yes) (on_board yes) (dnp no) (uuid "{}") (property "Reference" "R1" (at 103 99 0) {small}) (property "Value" "10k" (at 103 101 0) {small})
+            (pin "1" (uuid "{}")) (pin "2" (uuid "{}")) (instances (project "top" (path "/{}" (reference "R1") (unit 1)))))"#, id(10), id(11), id(12), id(1));
+        let below = format!(r#"(sheet (at 50 50) (size 10 10) (exclude_from_sim no) (in_bom yes) (on_board yes) (dnp no) (stroke (width 0) (type solid)) (fill (color 0 0 0 0)) (uuid "{}")
+            (property "Sheetname" "sub" (at 50 49 0) {small}) (property "Sheetfile" "sub.kicad_sch" (at 50 71 0) {small}) (instances (project "top" (path "/{}" (page "2")))))"#, id(20), id(1));
+        for (n, name, symbols, body) in [(1, "top", symbol, format!("{part} {below}")), (2, "sub", String::new(), String::new())] {
+            std::fs::write(dir.join(name).with_extension("kicad_sch"), format!(r#"(kicad_sch (version 20260306) (generator "eeschema") (generator_version "10.0") (uuid "{}") (paper "A4") (lib_symbols {symbols}) {body} (embedded_fonts no))"#, id(n))).unwrap();
+        }
+        std::fs::write(dir.join("top.kicad_pro"), "{}").unwrap();
+        let board = Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/multiboard_sample/carrier/carrier.kicad_pcb");
+        std::fs::copy(board, dir.join("top.kicad_pcb")).unwrap();
+    }
+
+    /// The board in the main window and the schematic in one of its own: both show the same documents, each lights up
+    /// what is chosen in the other, and nothing is lost when the second window closes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires isolated X display and Blood runtime"]
+    fn an_editor_in_a_window_of_its_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        two_window_project(&dir);
+        let done = Rc::new(std::cell::Cell::new(false));
+        let ended = done.clone();
+        Application::new().with_assets(crate::ui::icons::Assets).run(move |cx| {
+            let at = move |f: &str| dir.join(f);
+            let mut made = None;
+            struct Shows(Entity<KicadBloodPane>);
+            impl Render for Shows {
+                fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement { div().size_full().child(self.0.clone()) }
+            }
+            let first = cx.open_window(WindowOptions::default(), |window, cx| {
+                let options = Options { started: Instant::now(), path: Some(at("top.kicad_pcb")), socket: None, timings: false };
+                let host = cx.new(|cx| KicadBloodPane::new(options, window, cx));
+                made = Some(host.clone());
+                cx.new(|_| Shows(host))
+            }).unwrap();
+            let host = made.unwrap();
+            cx.spawn(async move |cx| {
+                let until = async |cx: &mut gpui::AsyncApp, what: &str, of: &Entity<KicadBloodPane>, ready: &dyn Fn(&mut KicadBloodPane) -> bool| {
+                    for _ in 0..200 {
+                        cx.background_executor().timer(Duration::from_millis(25)).await;
+                        if of.update(cx, |p, _| ready(p)).unwrap() { return }
+                    }
+                    panic!("{what}: {:?}", of.update(cx, |p, _| p.message.clone()));
+                };
+                let apart = async |cx: &mut gpui::AsyncApp| {
+                    let mut made = None;
+                    let window = cx.update(|cx| cx.open_window(WindowOptions::default(), |window, cx| {
+                        let pane = host.update(cx, |p, cx| p.open_apart(at("top.kicad_sch"), window, cx)).unwrap();
+                        made = Some(pane.clone());
+                        cx.new(|_| Shows(pane))
+                    })).unwrap().unwrap();
+                    (window, made.unwrap())
+                };
+                until(cx, "the board opens", &host, &|p| p.sheets.contains_key(&EditorMode::Pcb)).await;
+                let (window, second) = apart(cx).await;
+                until(cx, "the schematic opens", &second, &|p| p.sheets.contains_key(&EditorMode::Schematic) && p.hierarchy.tree.is_some()).await;
+                assert_eq!(host.update(cx, |p, _| (p.mode(), p.in_split(), p.group.is_split())).unwrap(), (EditorMode::Pcb, false, false), "the board stays where it is");
+
+                // Each shows what is chosen in the other.
+                let choose = |cx: &mut gpui::AsyncApp, of: &Entity<KicadBloodPane>, name: Option<&str>| of.update(cx, |p, cx| {
+                    let s = p.sheet().unwrap();
+                    let id = name.map(|n| s.doc.find(n).unwrap());
+                    s.tools.selection = id.into_iter().collect();
+                    cx.notify();
+                }).unwrap();
+                let lit = |p: &mut KicadBloodPane| p.probe_from.as_ref().is_some_and(|(_, e)| e.references == ["R1"]) && p.sheet().unwrap().scene.probe_bounds().is_some();
+                choose(cx, &second, Some("R1"));
+                until(cx, "the board shows the symbol's part", &host, &lit).await;
+                choose(cx, &second, None);
+                until(cx, "and no longer does", &host, &|p| p.probe_from.is_none()).await;
+                choose(cx, &host, Some("R1"));
+                until(cx, "the schematic shows the footprint's part", &second, &lit).await;
+                choose(cx, &host, None);
+
+                // What is changed in the second window is unsaved for both, and is not lost when it closes.
+                let text = |n: u32| format!(r#"(label "N{n}" (at 50 {n} 0) (effects (font (size 1.27 1.27)) (justify left bottom)) (uuid "71000000-0000-4000-8000-{n:012}"))"#);
+                let add = |cx: &mut gpui::AsyncApp, of: &Entity<KicadBloodPane>, n: u32| of.update(cx, |p, cx| {
+                    p.sheet().unwrap().doc.rewrite("Label", &[crate::editors::sexpr::parse(&text(n)).unwrap()]).unwrap();
+                    cx.notify();
+                }).unwrap();
+                add(cx, &second, 30);
+                until(cx, "the change is unsaved", &second, &|p| p.sheet().unwrap().doc.unsaved_now()).await;
+                assert_eq!(host.update(cx, |p, cx| p.unsaved(cx)).unwrap(), [at("top.kicad_sch")]);
+                let weak = second.downgrade();
+                window.update(cx, |_, window, _| window.remove_window()).unwrap();
+                first.update(cx, |_, window, cx| KicadBloodPane::dock(&host, &second, window, cx)).unwrap();
+                drop(second);
+                until(cx, "the schematic is here again", &host, &|p| p.group.apart().is_empty() && p.mode() == EditorMode::Schematic).await;
+                host.update(cx, |p, cx| {
+                    assert!(p.sheet().unwrap().doc.text().unwrap().contains("N30") && p.unsaved(cx) == [at("top.kicad_sch")]);
+                    assert!(p.sheets.contains_key(&EditorMode::Pcb) && !p.group.is_split() && p.other_panes().is_empty());
+                    assert!(p.tabs.all.iter().any(|t| t.mode == EditorMode::Pcb), "the board keeps its tab");
+                }).unwrap();
+                cx.background_executor().timer(Duration::from_millis(100)).await;
+                assert!(weak.upgrade().is_none(), "the second pane is held");
+
+                // Changes to a sheet that only the second window has open come back beside the first.
+                host.update(cx, |p, cx| p.enter(EditorMode::Pcb, cx)).unwrap();
+                let (window, second) = apart(cx).await;
+                until(cx, "the schematic opens again", &second, &|p| p.sheets.contains_key(&EditorMode::Schematic) && p.hierarchy.tree.is_some()).await;
+                second.update(cx, |p, _| p.activate_schematic_sync(&at("sub.kicad_sch"), None).unwrap()).unwrap();
+                add(cx, &second, 40);
+                second.update(cx, |p, _| p.activate_schematic_sync(&at("top.kicad_sch"), None).unwrap()).unwrap();
+                window.update(cx, |_, window, _| window.remove_window()).unwrap();
+                first.update(cx, |_, window, cx| KicadBloodPane::dock(&host, &second, window, cx)).unwrap();
+                until(cx, "it is beside the first", &host, &|p| p.group.apart().is_empty() && p.group.is_split()).await;
+                assert!(host.update(cx, |p, cx| p.unsaved(cx)).unwrap().contains(&at("sub.kicad_sch")));
+                assert!(second.update(cx, |p, _| p.in_split()).unwrap());
+                ended.set(true);
+                cx.update(|cx| cx.quit()).unwrap();
+            }).detach();
+        });
+        assert!(done.get(), "the check did not finish");
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

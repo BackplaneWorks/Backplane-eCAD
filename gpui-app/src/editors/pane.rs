@@ -2274,6 +2274,16 @@ impl KicadBloodPane {
         Self::preloaded(options, early, window, cx)
     }
     /// With the first document already on its way, read while the window was being made.
+    /// The person is in the pane whose drawing has the keyboard. A window tells only of its own.
+    fn watch_focus(focus: &FocusHandle, window: &mut Window, cx: &mut Context<Self>) {
+        cx.on_focus_in(focus, window, |this, _, cx| {
+            let (group, me) = (this.group.clone(), this.me.entity_id());
+            if group.active.replace(me) != me {
+                App::notify(cx, group.main.entity_id());
+            }
+        })
+        .detach();
+    }
     pub fn preloaded(
         options: Options,
         early: Option<Preload>,
@@ -2310,13 +2320,7 @@ impl KicadBloodPane {
             }
         })
         .detach();
-        cx.on_focus_in(&focus, window, |this, _, cx| {
-            let (group, me) = (this.group.clone(), this.me.entity_id());
-            if group.active.replace(me) != me {
-                App::notify(cx, group.main.entity_id());
-            }
-        })
-        .detach();
+        Self::watch_focus(&focus, window, cx);
         let me = cx.weak_entity();
         let mut pane = Self {
             group: super::split::Group::new(me.clone()),
@@ -7813,7 +7817,7 @@ impl KicadBloodPane {
             && self.target(Some(name), false).is_err()
             && let Some(pane) = self.other_panes().into_iter().find(|p| p.read(cx).target(Some(name), false).is_ok())
         {
-            return window.defer(cx, move |window, cx| pane.update(cx, |p, cx| p.handle(request, window, cx)));
+            return self.group.clone().in_its_window(pane, window, cx, move |p, window, cx| p.handle(request, window, cx));
         }
         let result = match request.command.clone() {
             IpcCommand::Open { path } => return self.open(path, Some(request), cx),
@@ -9251,7 +9255,7 @@ impl KicadBloodPane {
             let _ = weak.update(cx, |this, cx| this.act(action, window, cx));
         });
         let tab_row = self.tab_row(cx);
-        let tab_row_hidden = self.tab_count() == 0 && !self.group.is_split();
+        let tab_row_hidden = self.tab_count() == 0 && !self.in_split();
         let net_tree = (self.navigator.open && self.mode() == EditorMode::Schematic).then(|| self.net_tree_panel(cx));
         let theme = &self.theme;
         let mode = self.mode();

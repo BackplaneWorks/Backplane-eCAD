@@ -715,7 +715,7 @@ impl KicadBloodPane {
             Err(why) => return answer(request, Err(why)),
         };
         if let Some(Some(peer)) = self.pane_with(mode, cx) {
-            return window.defer(cx, move |window, cx| peer.update(cx, |p, cx| p.answer_action(request, mode, does, window, cx)));
+            return self.group.clone().in_its_window(peer, window, cx, move |p, window, cx| p.answer_action(request, mode, does, window, cx));
         }
         self.answer_action(request, mode, does, window, cx);
     }
