@@ -264,13 +264,117 @@ fn count_symbols_and_wires(root: &Sexpr) -> (usize, usize) {
 /// Sheetfile is stored verbatim. Only filesystem lookups use the root
 /// project's variables, once, even several directories below the root.
 #[derive(Default)]
-pub(crate) struct SheetPaths(HashMap<String, String>);
+pub(crate) struct SheetPaths {
+    vars: HashMap<String, String>,
+    root: PathBuf,
+}
+
+fn local_clock_hms() -> (i64, i64, i64) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    #[cfg(unix)]
+    let offset = {
+        let mut local = unsafe { std::mem::zeroed::<libc::tm>() };
+        let seconds = now as libc::time_t;
+        if unsafe { !libc::localtime_r(&seconds, &mut local).is_null() } {
+            local.tm_gmtoff as i64
+        } else {
+            0
+        }
+    };
+    #[cfg(windows)]
+    let offset = {
+        use windows_sys::Win32::{Foundation::FILETIME, Storage::FileSystem::FileTimeToLocalFileTime};
+        let ticks = (now + 11_644_473_600) * 10_000_000;
+        let utc = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+        let mut local = utc;
+        if unsafe { FileTimeToLocalFileTime(&utc, &mut local) } != 0 {
+            let here = (i64::from(local.dwHighDateTime) << 32) | i64::from(local.dwLowDateTime);
+            (here - ticks) / 10_000_000
+        } else {
+            0
+        }
+    };
+    #[cfg(not(any(unix, windows)))]
+    let offset = 0;
+    let s = (now + offset).rem_euclid(86400);
+    (s / 3600, (s / 60) % 60, s % 60)
+}
+
+fn is_git_sha(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn git_head_hash(path: &Path) -> String {
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        let dot_git = dir.join(".git");
+        let (own, common) = if dot_git.join("HEAD").is_file() {
+            (Some(dot_git.clone()), Some(dot_git))
+        } else if let Ok(ptr) = std::fs::read_to_string(&dot_git) {
+            let line = ptr.trim();
+            if let Some(rest) = line.strip_prefix("gitdir:") {
+                let target = PathBuf::from(rest.trim());
+                let own = if target.is_absolute() { target } else { dir.join(target) };
+                let common = std::fs::read_to_string(own.join("commondir"))
+                    .ok()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .map(|rel| {
+                        let p = PathBuf::from(rel);
+                        if p.is_absolute() { p } else { own.join(p) }
+                    })
+                    .unwrap_or_else(|| own.clone());
+                (Some(own), Some(common))
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+        if let (Some(own), Some(common)) = (own, common) {
+            if let Ok(head) = std::fs::read_to_string(own.join("HEAD")) {
+                let h = head.trim();
+                if is_git_sha(h) {
+                    return h.to_owned();
+                }
+                if let Some(r) = h.strip_prefix("ref:") {
+                    let r = r.trim();
+                    for base in [&own, &common] {
+                        if let Ok(t) = std::fs::read_to_string(base.join(r)) {
+                            let s = t.trim();
+                            if is_git_sha(s) {
+                                return s.to_owned();
+                            }
+                        }
+                    }
+                    if let Ok(packed) = std::fs::read_to_string(common.join("packed-refs")) {
+                        for line in packed.lines() {
+                            let s = line.trim();
+                            if s.len() > 41 && s.as_bytes()[40] == b' ' && &s[41..] == r && is_git_sha(&s[..40]) {
+                                return s[..40].to_owned();
+                            }
+                        }
+                    }
+                }
+            }
+            return "no hash".into();
+        }
+        cur = dir.parent();
+    }
+    "no hash".into()
+}
 
 impl SheetPaths {
     fn new(root: &Path, settings: &serde_json::Value) -> Self {
         let mut vars: HashMap<_, _> = crate::engine::of_project(settings).into_iter().collect();
         vars.insert("PROJECTNAME".into(), if settings.is_null() { String::new() } else { stem(root) });
-        Self(vars)
+        let (h, m, s) = local_clock_hms();
+        vars.insert("CURRENT_DATE".into(), crate::engine::today());
+        vars.insert("CURRENT_TIME_HH_MM_SS".into(), format!("{h:02}h{m:02}m{s:02}s"));
+        vars.insert("CURRENT_TIME_LOCALE".into(), format!("{h:02}:{m:02}:{s:02}"));
+        Self { vars, root: root.to_path_buf() }
     }
 
     pub(crate) fn load(root: &Path) -> Self {
@@ -286,10 +390,18 @@ impl SheetPaths {
     pub(crate) fn resolve(&self, stored: &str) -> String {
         let mut out = String::new();
         let mut rest = stored;
+        let mut vcs: Option<String> = None;
         while let Some((prefix, tail)) = rest.split_once("${") {
             out.push_str(prefix);
             let (key, after) = tail.split_once('}').unwrap_or((tail, ""));
-            if let Some(value) = self.0.get(key) {
+            if key == "VCSHASH" || key == "VCSSHORTHASH" {
+                let hash = vcs.get_or_insert_with(|| git_head_hash(&self.root));
+                if key == "VCSSHORTHASH" && hash.len() > 8 {
+                    out.push_str(&hash[..8]);
+                } else {
+                    out.push_str(hash);
+                }
+            } else if let Some(value) = self.vars.get(key) {
                 out.push_str(value);
             } else if !key.is_empty() {
                 out.push_str("${");
@@ -1407,6 +1519,33 @@ mod tests {
         assert_eq!(reads.len(), 2);
         assert_eq!(tree.nodes[1].variable_file, "${DIR}/mid.kicad_sch");
         assert_eq!(tree.nodes.iter().map(|n| n.symbol_count).sum::<usize>(), 2);
+    }
+
+    #[test]
+    fn sheet_paths_expand_clock_and_vcs_builtins_ahead_of_project_vars() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = serde_json::json!({"text_variables":{
+            "CURRENT_DATE": "wrong",
+            "CURRENT_TIME_HH_MM_SS": "wrong",
+            "CURRENT_TIME_LOCALE": "wrong",
+            "VCSHASH": "wrong",
+            "VCSSHORTHASH": "wrong",
+        }});
+        let root = dir.path().join("v.kicad_sch");
+        let lookup = SheetPaths::new(&root, &project);
+        assert_eq!(lookup.resolve("${CURRENT_DATE}.kicad_sch"), format!("{}.kicad_sch", crate::engine::today()));
+        assert_ne!(lookup.resolve("${CURRENT_TIME_HH_MM_SS}"), "wrong");
+        assert_ne!(lookup.resolve("${CURRENT_TIME_LOCALE}"), "wrong");
+        assert_eq!(lookup.resolve("${VCSHASH}"), "no hash");
+        assert_eq!(lookup.resolve("${VCSSHORTHASH}"), "no hash");
+
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        std::fs::create_dir_all(dir.path().join(".git/refs/heads")).unwrap();
+        std::fs::write(dir.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(dir.path().join(".git/refs/heads/main"), format!("{sha}\n")).unwrap();
+        let lookup_git = SheetPaths::new(&root, &project);
+        assert_eq!(lookup_git.resolve("${VCSHASH}"), sha);
+        assert_eq!(lookup_git.resolve("${VCSSHORTHASH}"), &sha[..8]);
     }
 
     #[test]

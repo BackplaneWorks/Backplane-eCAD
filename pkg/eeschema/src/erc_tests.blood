@@ -1263,3 +1263,26 @@ test "sheet paths expand project variables once without changing the stored fiel
     }
     assert sheet_path(parent, r"sub/${X.kicad_sch", "root", vars) == r"/p/inside/sub/${X.kicad_sch}"
 }
+
+test "sheet paths expand built-in clock and VCS variables ahead of project variables" {
+    provide { std.sys.MemFs() } {
+        let vars: Map<str, str> = Map.new()
+        for k in ["CURRENT_DATE", "CURRENT_TIME_HH_MM_SS", "CURRENT_TIME_LOCALE", "VCSHASH", "VCSSHORTHASH"] {
+            vars.insert(k.clone(), "from_project")
+        }
+        let w = kicad_doc.text_math.World { now: 1798149240, zone: [(0, 0)], noon: false }
+        // Outside a git repo: clock built-ins and "no hash" override project text_variables.
+        assert sheet_name_for_lookup_in(r"${CURRENT_DATE}.kicad_sch", "p", vars, "/plain/p.kicad_sch", w) == "2026-12-24.kicad_sch"
+        assert sheet_name_for_lookup_in(r"${CURRENT_TIME_HH_MM_SS}.kicad_sch", "p", vars, "/plain/p.kicad_sch", w) == "21h54m00s.kicad_sch"
+        assert sheet_name_for_lookup_in(r"${CURRENT_TIME_LOCALE}.kicad_sch", "p", vars, "/plain/p.kicad_sch", w) == "21:54:00.kicad_sch"
+        assert sheet_name_for_lookup_in(r"${VCSHASH}.kicad_sch", "p", vars, "/plain/p.kicad_sch", w) == "no hash.kicad_sch"
+        assert sheet_name_for_lookup_in(r"${VCSSHORTHASH}.kicad_sch", "p", vars, "/plain/p.kicad_sch", w) == "no hash.kicad_sch"
+        // Inside a git repo: HEAD ref hash overrides project text_variables.
+        let sha = "0123456789abcdef0123456789abcdef01234567"
+        for d in ["/repo", "/repo/.git", "/repo/.git/refs", "/repo/.git/refs/heads"] { std.sys.Fs.create_dir(d)? }
+        std.sys.write_text("/repo/.git/HEAD", "ref: refs/heads/main\n")?
+        std.sys.write_text("/repo/.git/refs/heads/main", "$sha\n")?
+        assert sheet_name_for_lookup_in(r"${VCSHASH}.kicad_sch", "p", vars, "/repo/sub/p.kicad_sch", w) == "$sha.kicad_sch"
+        assert sheet_name_for_lookup_in(r"${VCSSHORTHASH}.kicad_sch", "p", vars, "/repo/sub/p.kicad_sch", w) == "01234567.kicad_sch"
+    }
+}

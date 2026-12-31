@@ -113,9 +113,9 @@ pub fn check_design(
     }
     add_fields(mut settings, home.personal_fields)
     settings.shown_in = unit.clone()
+    settings.world = kicad_cli.drc.world_here()
     for pair in defines { settings.text_vars.insert(pair.0.clone(), pair.1.clone()) }
     let screens = eeschema.erc.load_screens_with_settings(path, texts, settings)?
-    settings.world = kicad_cli.drc.world_here()
     let here = path.clone()
     if !kicad_cli.paths.absolute(here) { if (try std.sys.Fs.resolve(".")).ok() is .Some(dir) { here = kicad_cli.paths.join(dir, here) } }
     kicad_cli.plot.add_world_words(mut settings.text_vars, kicad_cli.plot.world_here(), here, eeschema.erc.mentions(screens, settings, "VCS"))

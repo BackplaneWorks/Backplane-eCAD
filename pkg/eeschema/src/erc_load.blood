@@ -1037,12 +1037,129 @@ pub fn child_file(parent: str, file: str) -> str {
     kicad_sexpr.normalize_file(joined)
 }
 
+priv fn is_git_sha(s: str) -> bool {
+    if s.len() != 40 { return false }
+    for i in 0u64..40 {
+        let c = s.byte(i)
+        if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { return false }
+    }
+    true
+}
+
+priv fn git_dir_parent(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '/' { return path[0..i].clone() }
+    }
+    ""
+}
+
+priv fn git_resolve_ref(own: str, common: str, ref_name: str) -> str needs { std.sys.Fs } {
+    for base in [own.clone(), common.clone()] {
+        if base.is_empty() { continue }
+        if (try std.sys.Fs.read_text("$base/$ref_name")).ok() is .Some(t) {
+            let s = t.trim()
+            if is_git_sha(s) { return s }
+        }
+    }
+    if !common.is_empty() {
+        if (try std.sys.Fs.read_text("$common/packed-refs")).ok() is .Some(packed) {
+            for line in packed.split("\n") {
+                let s = line.trim()
+                if s.len() > 41 && s.byte(40) == ' ' && s[41..s.len()] == ref_name {
+                    let sha = s[0..40].clone()
+                    if is_git_sha(sha) { return sha }
+                }
+            }
+        }
+    }
+    "no hash"
+}
+
+/// Read the 40-character HEAD commit hash for the Git repository containing `path`,
+/// or `"no hash"` when outside a repository or on an unborn branch.
+pub fn git_head_hash(path: str) -> str needs { std.sys.Fs } {
+    if path.is_empty() { return "no hash" }
+    let norm = kicad_sexpr.normalize_file(path.replace("\\", "/"))
+    let dir = git_dir_parent(norm)
+    for _ in 0..64u64 {
+        if dir.is_empty() { break }
+        let dot_git = "$dir/.git"
+        let own = ""
+        let common = ""
+        if (try std.sys.Fs.read_text("$dot_git/HEAD")).ok().is_some() {
+            own = dot_git.clone()
+            common = dot_git.clone()
+        } else if (try std.sys.Fs.read_text(dot_git)).ok() is .Some(ptr) {
+            let line = ptr.trim()
+            if line.starts_with("gitdir:") {
+                let target = line[7..line.len()].trim().replace("\\", "/")
+                own = if target.starts_with("/") || (target.len() >= 2 && target.byte(1) == ':') {
+                    kicad_sexpr.normalize_file(target)
+                } else {
+                    kicad_sexpr.normalize_file(kicad_sexpr.join_file(dir, target))
+                }
+                common = own.clone()
+                if (try std.sys.Fs.read_text("$own/commondir")).ok() is .Some(cd) {
+                    let rel = cd.trim().replace("\\", "/")
+                    if !rel.is_empty() {
+                        common = if rel.starts_with("/") || (rel.len() >= 2 && rel.byte(1) == ':') {
+                            kicad_sexpr.normalize_file(rel)
+                        } else {
+                            kicad_sexpr.normalize_file(kicad_sexpr.join_file(own, rel))
+                        }
+                    }
+                }
+            }
+        }
+        if !own.is_empty() {
+            if (try std.sys.Fs.read_text("$own/HEAD")).ok() is .Some(head) {
+                let h = head.trim()
+                if is_git_sha(h) { return h }
+                if h.starts_with("ref:") {
+                    let r = h[4..h.len()].trim()
+                    return git_resolve_ref(own, common, r)
+                }
+            }
+            return "no hash"
+        }
+        let up = git_dir_parent(dir)
+        if up == dir { break }
+        dir = up
+    }
+    "no hash"
+}
+
 /// Resolve once, against the root project, never the environment or the
-/// directory of a nested sheet. Keep the property untouched for writers.
+/// directory of a nested sheet. Built-in clock and VCS variables take precedence
+/// over project text variables of the same name, as in KiCad's PROJECT::TextVarResolver.
+/// Keep the property untouched for writers.
 pub fn sheet_name_for_lookup(stored: str, project: str, vars: Map<str, str>) -> str {
     if !stored.contains(r"${") { return stored.clone() }
     kicad_doc.text_vars.once(stored.replace("\\", "/"), 0, 0) { key, _ =>
         if key == "PROJECTNAME" { .Some(project.clone()) } else { vars.lookup(key) }
+    }
+}
+
+pub fn sheet_name_for_lookup_in(stored: str, project: str, vars: Map<str, str>, root: str, world: kicad_doc.text_math.World) -> str needs { std.sys.Fs } {
+    if !stored.contains(r"${") { return stored.clone() }
+    let vcs = ""
+    let vcs_read = false
+    kicad_doc.text_vars.once(stored.replace("\\", "/"), 0, 0) { key, _ =>
+        if key == "PROJECTNAME" {
+            .Some(project.clone())
+        } else if key is "CURRENT_DATE" | "CURRENT_TIME_HH_MM_SS" | "CURRENT_TIME_LOCALE" {
+            if world.now != 0 { world.clock_named(key) } else { vars.lookup(key) }
+        } else if key == "VCSHASH" || key == "VCSSHORTHASH" {
+            if !vcs_read {
+                vcs = git_head_hash(root)
+                vcs_read = true
+            }
+            if key == "VCSSHORTHASH" && vcs.len() > 8 { .Some(vcs[0..8].clone()) } else { .Some(vcs.clone()) }
+        } else {
+            vars.lookup(key)
+        }
     }
 }
 
@@ -1073,10 +1190,10 @@ pub fn lookup_project(stem: str, project_text: str) -> str {
     if project_text.is_empty() { "" } else { stem.clone() }
 }
 
-fn Screen.resolve_children(mut s: Screen, root: str, settings: Settings) {
+fn Screen.resolve_children(mut s: Screen, root: str, settings: Settings) needs { std.sys.Fs } {
     let project = lookup_project(sheet_project(root), settings.project_text)
     for i in 0..s.sheets.len() {
-        s.sheets[i].resolved = sheet_path(s.file, s.sheets[i].file, project, settings.text_vars)
+        s.sheets[i].resolved = child_file(s.file, sheet_name_for_lookup_in(s.sheets[i].file, project, settings.text_vars, root, settings.world))
     }
 }
 

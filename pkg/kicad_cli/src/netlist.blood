@@ -97,6 +97,13 @@ priv fn timestamp() -> str needs { std.sys.Clock } {
 
 pub fn today() -> str needs { std.sys.Clock } { timestamp()[0..10].clone() }
 
+priv fn clock_world() -> kicad_doc.text_math.World needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let offset = std.sys.Clock.zone_offset(now) catch { _ => 0 }
+    let sec = now.ns / 1000000000
+    kicad_doc.text_math.World { now: sec, zone: [(0, offset)], noon: false }
+}
+
 /// A schematic with its project.
 /// `varied` says that the model differs from the files only by a variant.
 /// `known` has all the settings the model was built with.
@@ -105,7 +112,7 @@ priv struct Loaded { model: eeschema.erc.Model, settings: eeschema.erc.Settings,
 /// `variant` is the name and description of the variant that texts may name. `asked` has texts by sheet file, which the
 /// model then has on those sheets. `day` is what `${CURRENT_DATE}` shows, `varied` what variants make of parts
 /// that texts ask about, and `defined` the variables of the command line.
-priv fn load(path: str, texts: Map<str, str>, variant: (str, str), asked: Map<str, Vec<str>> = Map.new(), day: str = "", varied: Map<str, eeschema.erc.InVariant> = Map.new(), defined: Vec<(str, str)> = [], drawn: Map<str, Vec<str>> = Map.new(), nets: Option<Map<str, eeschema.erc.NetSaid>> = .None, personal: Vec<str> = []) -> Loaded needs { std.sys.Fs } fails { eeschema.erc.BadSheet } {
+priv fn load(path: str, texts: Map<str, str>, variant: (str, str), asked: Map<str, Vec<str>> = Map.new(), day: str = "", varied: Map<str, eeschema.erc.InVariant> = Map.new(), defined: Vec<(str, str)> = [], drawn: Map<str, Vec<str>> = Map.new(), nets: Option<Map<str, eeschema.erc.NetSaid>> = .None, personal: Vec<str> = [], world: kicad_doc.text_math.World = kicad_doc.text_math.World {}) -> Loaded needs { std.sys.Fs } fails { eeschema.erc.BadSheet } {
     let pro_path = "${eeschema.erc.sheet_stem(path)}.kicad_pro"
     let name = file_stem(path)
     let settings = eeschema.erc.Settings.new()
@@ -115,6 +122,7 @@ priv fn load(path: str, texts: Map<str, str>, variant: (str, str), asked: Map<st
         settings = eeschema.erc.Settings.parse(src) catch { _ => eeschema.erc.Settings.new() }
     }
     kicad_cli.erc.add_fields(mut settings, personal)
+    settings.world = world.clone()
     let screens = eeschema.erc.load_screens_with_settings(path, texts, settings)?
     if settings.top_level_sheets.len() == 1 && settings.top_level_sheets[0].uuid == "00000000-0000-0000-0000-000000000000" {
         settings.top_level_sheets[0].uuid = ""
@@ -154,9 +162,10 @@ priv fn load(path: str, texts: Map<str, str>, variant: (str, str), asked: Map<st
 
 /// A schematic without a variant, whose texts may still name one: `${R2:VALUE:B}`. The variants come from the saved files.
 priv fn load_plain(path: str, texts: Map<str, str>, home: Option<eeschema.erc.LibraryHome>) -> Loaded needs { std.sys.Fs, std.sys.Clock } fails { eeschema.erc.BadSheet } {
-    let l = load(path, texts, ("", ""), Map.new(), today(), Map.new(), [], Map.new(), .None, kicad_cli.erc.user_fields(home))?
+    let w = clock_world()
+    let l = load(path, texts, ("", ""), Map.new(), today(), Map.new(), [], Map.new(), .None, kicad_cli.erc.user_fields(home), w.clone())?
     let varied = asked_variants(l.model, texts, l.pro, path, home)
-    if varied.is_empty() { l } else { load(path, texts, ("", ""), Map.new(), today(), varied, [], Map.new(), .None, kicad_cli.erc.user_fields(home))? }
+    if varied.is_empty() { l } else { load(path, texts, ("", ""), Map.new(), today(), varied, [], Map.new(), .None, kicad_cli.erc.user_fields(home), w)? }
 }
 
 /// What symbols are in the variants that texts ask about by name.

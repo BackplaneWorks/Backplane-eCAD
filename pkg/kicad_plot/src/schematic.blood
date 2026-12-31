@@ -2097,6 +2097,7 @@ fn project_of(path: str, options: SchematicOptions) -> (str, str, eeschema.erc.S
     if !options.sheet.is_empty() { settings.drawing_sheet = options.sheet.clone() }
     for k in ["VARIANT", "VARIANTNAME"] { settings.text_vars.insert(k.clone(), options.variant.clone()) }
     settings.text_vars.insert("VARIANT_DESC", options.variant_about.clone())
+    settings.world = kicad_doc.text_math.World { now: options.world.now, zone: options.world.zone.clone(), noon: options.world.half_days ?? false }
     settings.opening = true
     (stem, pro, settings, drawing)
 }
