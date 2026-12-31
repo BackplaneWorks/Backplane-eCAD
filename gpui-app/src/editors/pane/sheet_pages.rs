@@ -755,6 +755,7 @@ fn add_top_sheet_through_prompt_updates_hierarchy_and_opens_sheet() {
     crate::window_test::on_main(add_top_sheet_in_window)
 }
 
+#[cfg(test)]
 fn add_top_sheet_in_window() {
     use gpui::{AppContext, Application, WindowOptions};
     use std::{cell::Cell, rc::Rc};
