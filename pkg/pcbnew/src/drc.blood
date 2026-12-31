@@ -89,6 +89,9 @@ pub struct State {
     turned_arcs: Vec<(u64, pcbnew.geom.Box2)> = []
     /// Largest solder mask expansion.
     swell: i64 = 0
+    /// How much further a mask opening reaches than its item's box grown by the expansion: the round anchor of a custom pad
+    /// opens as a circle where its copper is narrower, and an arc can open the other way round.
+    stray: i64 = 0
     /// Mask openings of pads, front and back, where they differ from the pad.
     mouths: Vec<(pcbnew.geom.Span, pcbnew.geom.Span)>
     pub links: Links
@@ -347,7 +350,10 @@ priv fn indexed_geometry(mut b: pcbnew.board.Board, project: str, dru: str,
         if unseen(b, i) { s.ghosts.push(i) }
         if it.kind == .Shape && it.layers & MASKS != 0 && b.shapes[it.sub].form == .Arc && b.shapes[it.sub].stored_mid is .Some(mid) {
             let open = pcbnew.geom.box_grow(pcbnew.geom.arc_box(it.at, mid, it.end), std.num.max(it.width, 0) / 2)
-            if open.x0 < it.bb.x0 || open.y0 < it.bb.y0 || open.x1 > it.bb.x1 || open.y1 > it.bb.y1 { s.turned_arcs.push((i, open)) }
+            if open.x0 < it.bb.x0 || open.y0 < it.bb.y0 || open.x1 > it.bb.x1 || open.y1 > it.bb.y1 {
+                s.turned_arcs.push((i, open))
+                s.stray = std.num.max(s.stray, overhang(open, it.bb))
+            }
         }
         if it.kind == .Footprint || (it.shapes.is_empty() && it.hr == 0) { continue }
         every.push(entry(it.bb, i))
@@ -364,6 +370,11 @@ priv fn indexed_geometry(mut b: pcbnew.board.Board, project: str, dru: str,
             let back = on_layer(b, i, 3)
             if extra != 0 { pair.0 = opened(mut b, i, front, extra) }
             if under != 0 { pair.1 = if under == extra && back.first == front.first { pair.0 } else { opened(mut b, i, back, under) } }
+            if b.pads[b.items[i].sub].shape == .Custom {
+                for sp in [pair.0, pair.1] { for k in sp.first..sp.first + sp.len {
+                    s.stray = std.num.max(s.stray, overhang(b.geo.prims[k].bb, b.items[i].bb) - std.num.max(0, std.num.min(extra, under)))
+                } }
+            }
         }
         if (b.items[i].kind is .Track | .Arc | .Via) && on_mask(b, i) != 0 {
             let extra = extra_of(s, b, i)
@@ -1164,8 +1175,8 @@ priv fn affected_items(s: State, b: pcbnew.board.Board, change: Option<Change>, 
         area = pcbnew.geom.box_union(area, b.items[i].bb)
     }
     let far = std.num.max(std.num.max(s.far.copper, s.far.hole), std.num.max(s.far.drill, s.far.edge))
-    far = std.num.max(far, std.num.max(s.far.yard, std.num.max(s.far.silk, 0) + s.swell))
-    far = std.num.max(far, s.swell * 2 + std.num.max(b.mask_min_width, b.setup.mask_to_copper))
+    far = std.num.max(far, std.num.max(s.far.yard, std.num.max(s.far.silk, 0) + s.swell + s.stray))
+    far = std.num.max(far, (s.swell + s.stray) * 2 + std.num.max(b.mask_min_width, b.setup.mask_to_copper))
     run.all_silk = run.outline_edit || silk_order_changed(s,b,c,area)
     // Items that did not change themselves but whose rules or copper may have.
     if drawing {
@@ -3160,6 +3171,11 @@ priv fn opened(mut b: pcbnew.board.Board, i: u64, sp: pcbnew.geom.Span, extra: i
     pcbnew.geom.Span { first, len: b.geo.prims.len() - first }
 }
 
+/// How far `bb` reaches out of `from`.
+priv fn overhang(bb: pcbnew.geom.Box2, from: pcbnew.geom.Box2) -> i64 {
+    std.num.max(0, std.num.max(std.num.max(from.x0 - bb.x0, from.y0 - bb.y0), std.num.max(bb.x1 - from.x1, bb.y1 - from.y1)))
+}
+
 /// Expansion still to be added to what `face` gives on a mask layer.
 /// Drawings keep their size, on copper or not: KiCad only grows them where the openings of a side are joined.
 priv fn extra_of(s: State, b: pcbnew.board.Board, i: u64) -> i64 {
@@ -3259,7 +3275,7 @@ priv fn exact_silk(b: pcbnew.board.Board, i: u64, j: u64) -> bool { !b.items[i].
 
 priv fn silk(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board, on: [u64]) {
     let single_masks = b.mask_min_width <= 0
-    let far = s.far.silk + s.swell + std.num.max(0, b.mask_min_width)
+    let far = s.far.silk + s.swell + s.stray + std.num.max(0, b.mask_min_width)
     let custom = pcbnew.rules.has_rules(s.rules, .Silk)
     for i in on {
         let it = b.items[i]
@@ -3348,7 +3364,7 @@ priv fn silk_on_mask(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.boar
     let f = pcbnew.rules.find(s.rules, b, .Silk, i, NONE, l)
     let c = f.min ?? 0
     if f.severity == .Ignore || c < 0 { return }
-    let zone = pcbnew.geom.box_grow(b.items[i].bb, c + b.mask_min_width + s.swell + EPS)
+    let zone = pcbnew.geom.box_grow(b.items[i].bb, c + b.mask_min_width + s.swell + s.stray + EPS)
     let ghosts: Vec<u64> = []
     for j in s.ghosts { if pcbnew.geom.box_hits(zone, b.items[j].bb) { ghosts.push(j) } }
     for a in s.turned_arcs { if pcbnew.geom.box_hits(zone, a.1) { ghosts.push(a.0) } }
@@ -3455,7 +3471,7 @@ struct Bare { item: u64, net: u64, at: pcbnew.geom.P }
 priv fn masks(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board, on: [u64]) {
     let web = b.mask_min_width
     let bare_gap = b.setup.mask_to_copper
-    let far = s.swell * 2 + std.num.max(web, bare_gap)
+    let far = (s.swell + s.stray) * 2 + std.num.max(web, bare_gap)
     let ignored = pcbnew.rules.has_rules(s.rules, .BridgedMask)
     for side in 0..2 {
         let mask_l: u64 = if side == 0 { 1 } else { 3 }
@@ -3484,7 +3500,9 @@ priv fn masks(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board
                 let pair = pair_order(run,b,i,j)
                 let li = if open { mask_l } else { cu_l }
                 let lj = if other_open { mask_l } else { cu_l }
-                let h = if pair.0 == i { face_gap(s,b,i,li,j,lj,c) } else { face_gap(s,b,j,lj,i,li,c) }
+                // Bare copper looks for openings and never the other way round, which decides how two arcs are measured.
+                let leads = if open == other_open { pair.0 == i } else { other_open }
+                let h = if leads { face_gap(s,b,i,li,j,lj,c) } else { face_gap(s,b,j,lj,i,li,c) }
                 if !hits(h, c) { continue }
                 if ignored && waived(s, b, i, mask_l) && waived(s, b, j, mask_l) { continue }
                 if !mask_item_ok(b, j, net_of(b, i)) || !mask_item_ok(b, i, net_of(b, j)) { continue }
@@ -3522,7 +3540,7 @@ priv fn mask_on_pour(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.boar
     let l = if side == 0 { 0 } else { b.copper - 1 }
     let net = net_of(b, i)
     let done: Vec<u64> = []
-    for f in pcbnew.boxes.query(s.pours[l], pcbnew.geom.box_grow(b.items[i].bb, std.num.max(0, extra) + c)) {
+    for f in pcbnew.boxes.query(s.pours[l], pcbnew.geom.box_grow(b.items[i].bb, std.num.max(0, extra) + s.stray + c)) {
         let z = s.fills[f].item
         if done.contains(z) || !(live(run, b, i) || live(run, b, z)) || (net != NONE && net > 0 && b.items[z].net == net) { continue }
         let h = swollen(pcbnew.geom.gap(b.geo, me.0, s.fills[f].span, std.num.max(0, c + extra)), extra)
@@ -3541,7 +3559,7 @@ priv fn opening(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Boa
     let bare: Vec<Bare> = []
     let web = b.mask_min_width
     let c = b.setup.mask_to_copper
-    let far = s.swell * 2 + std.num.max(web, c)
+    let far = (s.swell + s.stray) * 2 + std.num.max(web, c)
     for j in pcbnew.boxes.query(s.all, pcbnew.geom.box_grow(it.bb, far)) {
         let o = b.items[j]
         let net = net_of(b, j)
@@ -3550,7 +3568,7 @@ priv fn opening(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Boa
             if b.zones[o.sub].rule_area { continue }
             let (me, extra) = mouth(s, b, i, mask_l)
             let l = if cu_l == 0 { 0 } else { b.copper - 1 }
-            for f in pcbnew.boxes.query(s.pours[l], pcbnew.geom.box_grow(it.bb, std.num.max(0, extra) + c)) {
+            for f in pcbnew.boxes.query(s.pours[l], pcbnew.geom.box_grow(it.bb, std.num.max(0, extra) + s.stray + c)) {
                 if s.fills[f].item != j { continue }
                 let h = swollen(pcbnew.geom.gap(b.geo, me, s.fills[f].span, std.num.max(0, c + extra)), extra)
                 if !hits(h, c) { continue }
@@ -3564,7 +3582,8 @@ priv fn opening(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Boa
         // Bare copper looks for openings by itself, and so misses hidden ones.
         if !open && unseen(b, i) { continue }
         let lim = if open { web } else { c }
-        let h = face_gap(s, b, i, mask_l, j, if open { mask_l } else { cu_l }, lim)
+        // Bare copper is held against the opening, and the earlier of two openings against the later.
+        let h = if open && precedes(b, i, j) { face_gap(s, b, i, mask_l, j, mask_l, lim) } else { face_gap(s, b, j, if open { mask_l } else { cu_l }, i, mask_l, lim) }
         if hits(h, lim) { bare.push(Bare { item: j, net, at: h.at }) }
     }
     if bare.is_empty() { return }

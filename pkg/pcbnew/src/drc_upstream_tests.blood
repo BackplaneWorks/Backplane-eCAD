@@ -103,6 +103,35 @@ test "the round anchor of a custom pad is as wide and as high as the pad" {
     }
 }
 
+test "a round anchor opens the mask as a circle, further out than its copper" {
+    provide { std.tasks.PoolTasks } {
+        // Copper 0.4 mm high, and an opening 2 mm across that grows or shrinks by 0.05 mm.
+        let body = r#"(footprint "l:x" (layer "F.Cu") (uuid "f") (at 20 20) (pad "1" smd custom (at 0 0 TURN) (size 2 0.4) (layers "F.Cu" "F.Mask") (net "A") (solder_mask_margin GROW) (uuid "p")
+                (options (clearance outline) (anchor circle)) (primitives (gr_poly (pts (xy 0 0) (xy 0.1 0) (xy 0.1 0.1)) (width 0) (fill yes)))))
+            (segment (start 19 BELOW) (end 21 BELOW) (width 0.2) (layer "F.Cu") (net "B") (uuid "t")) (gr_line (start 19 ABOVE) (end 21 ABOVE) (stroke (width 0.2) (type solid)) (layer "F.SilkS") (uuid "s"))"#
+        for (grow, below, above, there) in [
+            ("0.05", "20.9", "19.1", true), ("0.05", "21.1", "18.9", true), ("0.05", "21.2", "18.8", false)
+            ("-0.05", "21.04", "18.96", true), ("-0.05", "21.1", "18.9", false)
+        ] {
+            for turn in ["0", "30"] {
+                let text = body.replace("GROW", grow).replace("BELOW", below).replace("ABOVE", above).replace("TURN", turn)
+                assert told_of(text, "", "solder_mask_bridge")?.len() == (if there { 1 } else { 0 })
+                assert told_of(text, "", "silk_over_copper")?.len() == (if there { 1 } else { 0 })
+            }
+        }
+    }
+}
+
+test "bare arcs are measured to an opening arc and not from it" {
+    provide { std.tasks.PoolTasks } {
+        // The opening ends on the track `a`, whose own start lies deep inside the opening's bow.
+        let body = r#"(footprint "l:x" (layer "B.Cu") (uuid "f") (at 22.594 22.951 180) (fp_arc (start -2.228482 -2.208518) (mid -1.458675 -2.469974) (end -2.446773 -0.644784) (stroke (width 0.1) (type solid)) (layer "B.Mask") (uuid "o")))
+            (arc (start 24.132101 24.227075) (mid 25.597667 22.361611) (end 24.641348 20.1906) (width 0.25) (layer "B.Cu") (net "A") (uuid "a"))
+            (segment (start 22.6 24.17) (end 22.96 24.17) (width 0.2) (layer "B.Cu") (net "B") (uuid "b"))"#
+        assert told_of(body, "", "solder_mask_bridge")? == ["o a b"]
+    }
+}
+
 test "a text box is on the board if the box around it turned reaches it, and the box as drawn or a letter does" {
     provide { std.tasks.PoolTasks } {
         // The box is 3 mm by 1 mm around (20, 20), in a cutout that ends DOWN below its middle and RIGHT to the right of it.
