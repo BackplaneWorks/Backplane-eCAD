@@ -1,0 +1,214 @@
+/// The arithmetic coding of JPEG files, as libjpeg-turbo's jdarith.c undoes it.
+namespace kicad_plot
+
+/// For each state: the odds of the less likely answer, the state after a likely one, and after an unlikely one with the
+/// sign that swaps the two.
+priv const ODDS: [i64; 114] = [
+    0x5a1d0181, 0x2586020e, 0x11140310, 0x80b0412, 0x3d80514, 0x1da0617, 0xe50719, 0x6f081c, 0x36091e, 0x1a0a21
+    0xd0b23, 0x60c09, 0x30d0a, 0x10d0c, 0x5a7f0f8f, 0x3f251024, 0x2cf21126, 0x207c1227, 0x17b91328, 0x1182142a
+    0xcef152b, 0x9a1162d, 0x72f172e, 0x55c1830, 0x4061931, 0x3031a33, 0x2401b34, 0x1b11c36, 0x1441d38, 0xf51e39
+    0xb71f3b, 0x8a203c, 0x68213e, 0x4e223f, 0x3b2320, 0x2c0921, 0x5ae125a5, 0x484c2640, 0x3a0d2741, 0x2ef12843
+    0x261f2944, 0x1f332a45, 0x19a82b46, 0x15182c48, 0x11772d49, 0xe742e4a, 0xbfb2f4b, 0x9f8304d, 0x861314e, 0x706324f
+    0x5cd3330, 0x4de3432, 0x40f3532, 0x3633633, 0x2d43734, 0x25c3835, 0x1f83936, 0x1a43a37, 0x1603b38, 0x1253c39
+    0xf63d3a, 0xcb3e3b, 0xab3f3d, 0x8f203d, 0x5b1241c1, 0x4d044250, 0x412c4351, 0x37d84452, 0x2fe84553, 0x293c4654
+    0x23794756, 0x1edf4857, 0x1aa94957, 0x174e4a48, 0x14244b48, 0x119c4c4a, 0xf6b4d4a, 0xd514e4b, 0xbb64f4d, 0xa40304d
+    0x583251d0, 0x4d1c5258, 0x438e5359, 0x3bdd545a, 0x34ee555b, 0x2eae565c, 0x299a575d, 0x25164756, 0x557059d8, 0x4ca95a5f
+    0x44d95b60, 0x3e225c61, 0x38245d63, 0x32b45e63, 0x2e17565d, 0x56a860df, 0x4f466165, 0x47e56266, 0x41cf6367, 0x3c3d6468
+    0x375e5d63, 0x52316669, 0x4c0f676a, 0x4639686b, 0x415e6367, 0x56276ae9, 0x50e76b6c, 0x4b85676d, 0x55976d6e, 0x504f6b6f
+    0x5a106fee, 0x55226d70, 0x59eb6ff0, 0x5a1d7171
+]
+
+/// The states of the averages, of the other numbers, and of what is even at all times.
+priv const OF_AVERAGES: u64 = 0
+priv const OF_NUMBERS: u64 = 256
+priv const EVEN: u64 = 1280
+
+struct Arith {
+    c: i64 = 0
+    a: i64 = 0
+    ct: i64 = -16
+    states: Vec<u8> = []
+    /// What the file sets for each table: when a step between averages is small, when large, and where the high numbers start.
+    small: Vec<i64> = [0, 0, 0, 0]
+    large: Vec<i64> = [1, 1, 1, 1]
+    high_from: Vec<u64> = [5, 5, 5, 5]
+    /// The last step between averages of each colour, as one of five kinds.
+    step: Vec<u64> = [0, 0, 0, 0]
+}
+
+/// At the start of a scan, and after a mark within one.
+fn Arith.begin(mut e: Arith) {
+    e.c = 0
+    e.a = 0
+    e.ct = -16
+    e.states = Vec.filled(EVEN + 1, 0)
+    e.states[EVEN] = 113
+    e.step = [0, 0, 0, 0]
+}
+
+fn Arith.next_byte(mut b: Bits) -> i64 {
+    if b.short { return 0 }
+    if b.at >= b.d.len() {
+        b.short = true
+        return 0
+    }
+    let v = b.d[b.at]
+    if v != 255 {
+        b.at += 1
+        return v.to_i64()
+    }
+    let i = b.at + 1
+    while i < b.d.len() && b.d[i] == 255 { i += 1 }
+    if i < b.d.len() && b.d[i] == 0 {
+        b.at = i + 1
+        return 255
+    }
+    // A mark, after which the scan goes on with zeros.
+    b.at = i - 1
+    b.short = true
+    0
+}
+
+fn Arith.yes(mut e: Arith, mut b: Bits, at: u64) -> bool {
+    while e.a < 0x8000 {
+        e.ct -= 1
+        if e.ct < 0 {
+            e.c = e.c << 8 | Arith.next_byte(mut b)
+            e.ct += 8
+            if e.ct < 0 {
+                e.ct += 1
+                if e.ct == 0 { e.a = 0x8000 }
+            }
+        }
+        e.a = e.a << 1
+    }
+    let sv = e.states[at].to_i64()
+    let row = ODDS[(sv & 127).to_u64()]
+    let (seldom, often, q) = (row & 255, row >> 8 & 255, row >> 16)
+    e.a -= q
+    let cut = e.a << e.ct
+    let side = sv & 128
+    let next = -1i64
+    if e.c >= cut {
+        e.c -= cut
+        if e.a < q { next = side ^ often } else {
+            next = side ^ seldom
+            sv = sv ^ 128
+        }
+        e.a = q
+    } else if e.a < 0x8000 {
+        if e.a < q {
+            next = side ^ seldom
+            sv = sv ^ 128
+        } else { next = side ^ often }
+    }
+    if next >= 0 { e.states[at] = next.to_u8() }
+    sv >= 128
+}
+
+/// The rest of a number whose size starts at `at`: how large it is, less one. Below nothing where the code is damaged.
+fn Arith.size(mut e: Arith, mut b: Bits, at: u64, from: u64, twice: bool) -> (i64, u64) {
+    if !e.yes(mut b, at) { return (0, at) }
+    let (m, i) = (1i64, from)
+    if twice {
+        if !e.yes(mut b, at) { return (1, at) }
+        m = 2
+    }
+    while e.yes(mut b, i) {
+        m = m * 2
+        if m == 0x8000 {
+            e.ct = -1
+            return (-1, i)
+        }
+        i += 1
+    }
+    (m, i)
+}
+
+fn Arith.value(mut e: Arith, mut b: Bits, size: i64, at: u64, below: bool) -> i64 {
+    let (v, m) = (size, size >> 1)
+    while m > 0 {
+        if e.yes(mut b, at + 14) { v = v | m }
+        m = m >> 1
+    }
+    if below { -v - 1 } else { v + 1 }
+}
+
+/// `block` for this coding; `c` is the place of the colour in the file.
+fn Arith.block(mut e: Arith, mut b: Bits, s: Scan, mut p: Plane, at: u64, c: u64) {
+    if s.from == 0 && s.high != 0 {
+        if e.yes(mut b, EVEN) { p.coef[at] = p.coef[at] | (1i64 << s.low).to_i32() }
+        return
+    }
+    if e.ct == -1 { return }
+    if s.from == 0 {
+        let base = OF_AVERAGES + p.dc * 64
+        let i = base + e.step[c]
+        if !e.yes(mut b, i) { e.step[c] = 0 } else {
+            let below = e.yes(mut b, i + 1)
+            let (m, z) = e.size(mut b, i + (if below { 3 } else { 2 }), base + 20, false)
+            if m < 0 { return }
+            let k = if below { 4u64 } else { 0u64 }
+            e.step[c] = if m < (1i64 << e.small[p.dc]) >> 1 { 0 } else if m > (1i64 << e.large[p.dc]) >> 1 { 12 + k } else { 4 + k }
+            p.last = p.last + e.value(mut b, m, z, below) & 0xffff
+        }
+        let v = p.last << s.low & 0xffff
+        p.coef[at] = (if v > 32767 { v - 65536 } else { v }).to_i32()
+    }
+    if s.to == 0 { return }
+    let base = OF_NUMBERS + p.ac * 256
+    let k = if s.from == 0 { 1u64 } else { s.from }
+    if s.high != 0 {
+        e.finer(mut b, s, mut p, at, base)
+        return
+    }
+    while k <= s.to {
+        let i = base + 3 * (k - 1)
+        if e.yes(mut b, i) { return }
+        while !e.yes(mut b, i + 1) {
+            i += 3
+            k += 1
+            if k > s.to {
+                e.ct = -1
+                return
+            }
+        }
+        let below = e.yes(mut b, EVEN)
+        let (m, z) = e.size(mut b, i + 2, base + (if k <= e.high_from[p.ac] { 189 } else { 217 }), true)
+        if m < 0 { return }
+        let v = e.value(mut b, m, z, below) * (1i64 << s.low) & 0xffff
+        p.coef[at + ZIGZAG[k].to_u64()] = (if v > 32767 { v - 65536 } else { v }).to_i32()
+        k += 1
+    }
+}
+
+// One more bit of numbers that are known already.
+fn Arith.finer(mut e: Arith, mut b: Bits, s: Scan, mut p: Plane, at: u64, base: u64) {
+    let one = (1i64 << s.low).to_i32()
+    let last = s.to
+    while last > 0 && p.coef[at + ZIGZAG[last].to_u64()] == 0 { last -= 1 }
+    let k = s.from
+    while k <= s.to {
+        let i = base + 3 * (k - 1)
+        if k > last && e.yes(mut b, i) { return }
+        loop {
+            let n = at + ZIGZAG[k].to_u64()
+            let v = p.coef[n]
+            if v != 0 {
+                if e.yes(mut b, i + 2) { p.coef[n] = if v < 0 { v - one } else { v + one } }
+                break
+            }
+            if e.yes(mut b, i + 1) {
+                p.coef[n] = if e.yes(mut b, EVEN) { -one } else { one }
+                break
+            }
+            i += 3
+            k += 1
+            if k > s.to {
+                e.ct = -1
+                return
+            }
+        }
+        k += 1
+    }
+}

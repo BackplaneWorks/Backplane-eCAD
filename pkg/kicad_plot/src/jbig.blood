@@ -1,0 +1,329 @@
+/// JBIG pictures of black and white, as JBIG-KIT 2.1 undoes them for libtiff.
+namespace kicad_plot
+
+/// What a dot of the larger picture has to be, from those around it: 0, 1, or 2 where it can be both. 32 to a number.
+priv const SURE_DOTS: [u64; 216] = [
+    0xaaaaaaa8aaaaaaa8, 0xaaaaaa88aaaaaaa8, 0xaaa8aaa0aaaaaaa8, 0xaa88aaa0aaaaaa88, 0xaaaaaa88aaaaaaaa, 0x6aaaaaaaaaaaaaaa
+    0xaaaaaaa0aaaaaaaa, 0xaaaaaaaaaaaaaaaa, 0xaaaaaa8aaaaaaaaa, 0xaa88aa82aaaaaaa8, 0xaaaaaa8aaaaaaaaa, 0xaa88aa2255aa66a8
+    0xaaa8aa02aaaaaaa8, 0xaa82aa0a22aaaa88, 0x6aaaaaaa55aa66a8, 0xaaa2aa5aa6aaaa99, 0xaaa8aa8800aa22aa, 0xaa88aa22aaaaaaa8
+    0x6aaaaa9955aa56aa, 0x6a88aa8892aaaaaa, 0x6a88aa0055aa6688, 0xaa80aa8aaaaaaa8a, 0x6a99aaaa6aaa66aa, 0xaa80aaaaa688aaaa
+    0x55aa55aaaaaaa9aa, 0x5500550099aa66a8, 0x56aa668aaaaa9a8a, 0xaa88aa2a99a866a2, 0x55aa558855aa5508, 0x5588668a99aa9a8a
+    0x658a6a222288aa82, 0x66a2aaaaaaaaaa2a, 0x55aa55aaaaaaaaaa, 0xaaaaaa88aa00aa00, 0x6688aaa255a86a8a, 0xaa8aaaaaaa88aa22
+    0xaaaa9aa8aaaa99a8, 0x55a866828aaaaa8a, 0xaa99aaa6228aaa2a, 0x6a22aaaaaaaaaaaa, 0x55aa56a8aaaaa9a8, 0x55aaa68a009aaa6a
+    0xaa82aa2a2aa8aa02, 0x66a2aaaaa68aaaaa, 0xa6aaaaa9aaaa9688, 0x9a88aa229a886622, 0x6a92aa9aaa8aaa2a, 0x6a2aaaaa6aaaaaaa
+    0xaaaa9aa8aaaa99a8, 0x55a86682aaaaaa22, 0xa68aaaaa9a88a622, 0x6600aa22aaa2aaa2, 0xa9a826aa2aaa2aaa, 0x56aaaa952288aa20
+    0x6a22aaaa6aa2aaaa, 0xaaaaaaaaaa2aaa0a, 0x55aa55aaaaaaaaaa, 0xaaaa9aa8aaaa99a8, 0x55a86a91aa88aa82, 0xa68aaaa6228aaaaa
+    0x59a2aaaa55a85508, 0x5988aaa2a9aaa68a, 0x6aa6aaaaa688aa22, 0x6a2aaaaa6aa2aaaa, 0xaaaaaaa8aaaaa9a8, 0xa9aa96aa00aa22a8
+    0xa688aa229aa866a2, 0xaaa9aaa62aa9aa08, 0xa1aa2aaaaaaa9a88, 0x99aa6a22a9aa5680, 0xa899aa66a68aaa00, 0x6a2aaaaa6aa2aa22
+    0xaaaaaaaaaaaa99a8, 0x99a8a6aa029a2aa6, 0xa6aaaa08a688aa22, 0x6a22aaaa6aa2aaaa, 0x55a2aa22a9aa6689, 0x6688aaaaaaaa6aa8
+    0x5aaaaaaaa6a2aa0a, 0xaaaaaaaaaa2aaa2a, 0x82aaaaaaaa99aaaa, 0x9a886aaaaa96aa22, 0xa6a2aaaaaaaaaa22, 0x6600aa22aa22aa22
+    0x6a88aa22aa8866aa, 0x26a2aaaaaaa6aa22, 0x6a80aa226a2a6a22, 0xaa2aaaaaaa2aaa22, 0xaaaaa9a8aaaaaaaa, 0x55005500aaaaaaaa
+    0x88992266aaaaa9a8, 0xaaaaaaaaaaaaaaaa, 0xaaaaaaaaaaaaaaaa, 0x55006622a9a89a8a, 0x9a8a6a2aaaaaaaaa, 0x6622aaaa00552a6a
+    0x5500a6a2aaaaaaaa, 0x55006622aaaaaaaa, 0x8899aaaaaaaaaaaa, 0x66226622aaaa9a8a, 0xaaaa6a2a55005602, 0x6520aaaa9a8aa6a2
+    0xa6a2aaaaa2a66a2a, 0x6a2aaaaaaaaaaaaa, 0xaaaaaaaaaaaaaaaa, 0x55005500aaaaaaaa, 0xaaaaaaaa55005500, 0x5500662255005500
+    0x02562266aaaa9682, 0x66226a2a88992266, 0x6622aaaa55006622, 0x6622aaaa5602aaaa, 0xaaaa9a8aaaaaaaaa, 0xaaaa9a8aaaaaa9a8
+    0x6520662255005602, 0x56026a2aaaaa8a9a, 0xaaaaaaaa02562a6a, 0x88992266aaaa6a2a, 0x6a2aaaaa6a2aaaaa, 0xaaaaaaaaa6a2aaaa
+    0xaaaaaaaaaaaaaaaa, 0x55005602aaaaa9a8, 0xaaaa22666520a6a2, 0x5500a6a2aaaa9a8a, 0x9286aaaa55005602, 0x6a2aaaaa02562a6a
+    0xa6a2aaaa9a8aaaaa, 0x6a2aaaaaaaaaaaaa, 0xaaaaa2a6aaaaa9a8, 0x5500256008592266, 0xaaaaaaaaa8a9aaaa, 0xaaaaaaaaa9a82662
+    0xaaaaaaaa9a8a6a2a, 0x5a0a9a8aa2a6aaaa, 0x6a2aaaaaaaaaaaaa, 0xaaaaaaaaaaaaaaaa, 0xaaaa9a8aaaaaaaaa, 0xaaaa8a9aaaaaa9a8
+    0x5500aaaa55006622, 0x56026a2aaaaa9a8a, 0xaaaaaaaaa9a86a2a, 0xa6a2aaaa9a8aaaaa, 0x6a2aaaaa6622a6a2, 0xaaaaaaaa88992266
+    0x8998a6a208592266, 0x9a8aa2a68a9a2a6a, 0xaaaaaaaa45106520, 0x55005500a8a96a2a, 0x6a2aaaaaa2a6aaaa, 0xaaaaaaaaa6a2aaaa
+    0xaaaaaaaa6a2a5a0a, 0xaaaaaaaaaaaaaaaa, 0xaaaaaaaaaaaaaaaa, 0x55005500aaaaaaaa, 0xaaaa9a8aaaaaaaaa, 0xaaaa8a9aaaaaa9a8
+    0x22662a6a55005602, 0x56025908aaaaa2a6, 0xaaaaaaaa0256aaaa, 0xa6a222669a8a6a2a, 0x0256a2a6aaaaaaaa, 0x5908aaaaa6a2aaaa
+    0xa9a8a6a2aaaa9a8a, 0x66226a2aa2a62266, 0xa6a2aaaa99886622, 0x5104aaaa9988aaaa, 0x6a2aaaaaa2a6aaaa, 0xaaaaaaaaaaaaaaaa
+    0xaaaaaaaaaaaaaaaa, 0xaaaaaaaaaaaaa9a8, 0xaaaa8a9a55005500, 0xa9a88692aaaaaaaa, 0x9a8a6a2aa8a9aaaa, 0xa6a2aaaa99886622
+    0x8491aaaa56025908, 0xa0a5a2a6a6a2aaaa, 0xaaaaaaaaaaaaa9a8, 0xa9a8a6a2a2a62266, 0xa8a96a2aaaaaa9a8, 0x9988aaaaaaaaa6a2
+    0xa6a2aaaa9a8a5500, 0x9a8a2266aaaaaaaa, 0x6a2aaaaaa6a26622, 0xaaaaaaaaaaaaaaaa, 0xaaaa9a8aaaaaaaaa, 0xaaaaa9a8aaaaa9a8
+    0xa9a8a6a220652a6a, 0x9a8aa2a6aaaaaaaa, 0xa2a6aaaa99886622, 0x9580aaaa99885908, 0x6a2aaaaaa6a2aaaa, 0xaaaaaaaaa6a2aaaa
+    0xa9a82560aaaa9a8a, 0x5908aaaaaaaa2266, 0x889922668998a5a0, 0x6622aaaa8899aaaa, 0x5a0aaaaa5a0a5a0a, 0x5908aaaaa9a8aaaa
+    0xaaaaaaaa6a2a6a2a, 0xaaaaaaaaaaaaaaaa, 0x8095aaaaa6a2aaaa, 0xa9a8aaaa8095aaaa, 0x5602aaaa6a2a6622, 0xaaaa6622a9a8a6a2
+    0xaaaaaaaaaaaa6622, 0xaaaaaaaaaaaaaaaa, 0xaaaaaaaa62266622, 0xaaaaaaaa88996622, 0xaaaa22668899aaaa, 0x6a2aaaaa89982662
+    0x6622aaaa6a2a6622, 0xaaaaaaaa6a2aaaaa, 0xaaaaaaaaaaaaa6a2, 0x6a2aaaaa80952266, 0xaaaaaaaa6a2a6622, 0xaaaaaaaa6a2aaaaa
+]
+
+/// The order of planes, layers and stripes in the file: the place of stripe, layer and plane, the outermost first.
+priv const JBIG_ORDER: [[u64; 3]; 8] = [[2, 1, 0], [9, 9, 9], [2, 0, 1], [1, 0, 2], [0, 2, 1], [1, 2, 0], [0, 1, 2], [9, 9, 9]]
+
+/// The arithmetic coding of one layer. It is that of JPEG but for how it starts and takes up bytes.
+priv struct JbigCode { c: i64 = 0, a: i64 = 1, ct: i64 = 0, begins: bool = true, d: Vec<u8> = [], at: u64 = 0, states: Vec<u8> = [] }
+
+/// Begins a stripe, whose bytes are `d`. What was learned before stays, unless it is told to go.
+priv fn JbigCode.begin(mut e: JbigCode, move d: Vec<u8>, keep: bool) {
+    if !keep || e.states.is_empty() { e.states = Vec.filled(4096, 0) }
+    e.c = 0
+    e.a = 1
+    e.ct = 0
+    e.begins = true
+    e.d = d
+    e.at = 0
+}
+
+priv fn JbigCode.dot(mut e: JbigCode, at: u64) -> u64 {
+    while e.a < 0x8000 || e.begins {
+        while e.ct <= 8 && e.ct >= 0 {
+            // Zeros stand for what an encoder leaves out at the end.
+            if e.at >= e.d.len() { e.ct = -1 } else {
+                e.c = e.c | e.d[e.at].to_i64() << 8 - e.ct
+                e.ct += 8
+                e.at += 1
+            }
+        }
+        e.c = e.c << 1
+        e.a = e.a << 1
+        if e.ct >= 0 { e.ct -= 1 }
+        if e.a == 0x10000 { e.begins = false }
+    }
+    let s = e.states[at]
+    let odds = ODDS[(s & 127).to_u64()]
+    let size = odds >> 16
+    e.a -= size
+    let v = (s >> 7).to_u64()
+    let likely = true
+    if e.c >> 16 < e.a {
+        if e.a >= 0x8000 { return v }
+        likely = e.a >= size
+    } else {
+        likely = e.a < size
+        e.c -= e.a << 16
+        e.a = size
+    }
+    if likely { e.states[at] = s & 128 | (odds >> 8 & 127).to_u8() } else {
+        e.states[at] = s & 128 ^ (odds & 255).to_u8()
+        v = 1 - v
+    }
+    v
+}
+
+/// One layer of a plane: its dots, a byte each, and what goes on from stripe to stripe.
+priv struct JbigLayer { w: u64, h: u64, d: Vec<u8>, code: JbigCode = JbigCode {}, reset: bool = false, far: u64 = 0, unlike: bool = true, fixed: Vec<u8> = [] }
+
+/// The dot at (x, y), none beyond the edges, nor above the stripe where that begins anew.
+priv fn jbig_dot(d: [u8], w: u64, x: i64, y: i64, top: i64) -> u64 {
+    if x < 0 || x >= w.to_i64() || y < top { 0 } else { d[y.to_u64() * w + x.to_u64()].to_u64() }
+}
+
+/// Undoes one stripe of the smallest picture.
+priv fn JbigLayer.lowest(mut q: JbigLayer, stripe: u64, high: u64, how: u64, moves: [(u64, u64)]) {
+    if stripe == 0 || q.reset {
+        q.far = 0
+        q.unlike = true
+    }
+    let start = stripe * high
+    let top: i64 = if q.reset { start.to_i64() } else { 0 }
+    let two = how & 64 != 0
+    for y in start..std.num.min(start + high, q.h) {
+        for m in moves { if m.0 == y - start { q.far = m.1 } }
+        if how & 8 != 0 {
+            if q.code.dot(if two { 0x195 } else { 0x0e5 }) == 0 { q.unlike = !q.unlike }
+            if !q.unlike {
+                if y.to_i64() > top { for x in 0..q.w { q.d[y * q.w + x] = q.d[(y - 1) * q.w + x] } }
+                continue
+            }
+        }
+        let iy = y.to_i64()
+        for x in 0..q.w {
+            let ix = x.to_i64()
+            let place: u64 = 0
+            if two {
+                for k in 0..6 { place = place * 2 + jbig_dot(q.d, q.w, ix - 3 + k.to_i64(), iy - 1, top) }
+                if q.far > 0 { place = place & 0x3e | jbig_dot(q.d, q.w, ix - q.far.to_i64(), iy, top) }
+                for k in 0..4 { place = place * 2 + jbig_dot(q.d, q.w, ix - 4 + k.to_i64(), iy, top) }
+            } else {
+                for k in 0..3 { place = place * 2 + jbig_dot(q.d, q.w, ix - 1 + k.to_i64(), iy - 2, top) }
+                for k in 0..5 { place = place * 2 + jbig_dot(q.d, q.w, ix - 2 + k.to_i64(), iy - 1, top) }
+                if q.far > 0 { place = place & 0xfe | jbig_dot(q.d, q.w, ix - q.far.to_i64(), iy, top) }
+                for k in 0..2 { place = place * 2 + jbig_dot(q.d, q.w, ix - 2 + k.to_i64(), iy, top) }
+            }
+            q.d[y * q.w + x] = q.code.dot(place).to_u8()
+        }
+    }
+}
+
+/// Undoes one stripe of a picture twice the size of `low`.
+priv fn JbigLayer.larger(mut q: JbigLayer, low: JbigLayer, stripe: u64, high: u64, how: u64, moves: [(u64, u64)]) {
+    if stripe == 0 || q.reset {
+        q.far = 0
+        q.unlike = true
+    }
+    let start = stripe * high
+    let top: i64 = if q.reset { start.to_i64() } else { 0 }
+    let low_top: i64 = if q.reset { start.to_i64() / 2 } else { 0 }
+    for y in start..std.num.min(start + high, q.h) {
+        for m in moves { if m.0 == y - start { q.far = m.1 } }
+        let (iy, ly) = (y.to_i64(), (y / 2).to_i64())
+        if how & 16 != 0 && (y - start) % 2 == 0 { q.unlike = q.code.dot(0xc3f) == 1 }
+        // The last line of the stripe, or of the picture, is followed by itself.
+        let below = if (y - start) / 2 + 1 >= high / 2 || y / 2 + 1 >= low.h { ly } else { ly + 1 }
+        for x in 0..q.w {
+            let (ix, lx) = (x.to_i64(), (x / 2).to_i64())
+            // The nine dots of the small picture around it, and those of the large one that are known.
+            let around: u64 = 0
+            for r in [below, ly, ly - 1] { for k in 0..3 { around = around * 2 + jbig_dot(low.d, low.w, lx - 1 + k.to_i64(), r, low_top) } }
+            if !q.unlike && (around == 0 || around == 511) {
+                q.d[y * q.w + x] = (around & 1).to_u8()
+                continue
+            }
+            let (one, two) = (jbig_dot(q.d, q.w, ix - 1, iy, top), jbig_dot(q.d, q.w, ix - 2, iy, top))
+            // Four dots of each of the two lines above, from two on the left to one on the right.
+            let (up, second) = (0u64, 0u64)
+            for k in 0..4 {
+                up = up * 2 + jbig_dot(q.d, q.w, ix - 2 + k.to_i64(), iy - 1, top)
+                second = second * 2 + jbig_dot(q.d, q.w, ix - 2 + k.to_i64(), iy - 2, top)
+            }
+            let v: u64 = 2
+            if how & 4 != 0 {
+                let near = around >> 1 & 3 | (around >> 4 & 3) << 2 | one << 4
+                let place = if x % 2 == 0 { near | (up & 7) << 5 } else { near | two << 5 | (up >> 1) << 6 }
+                if y % 2 == 1 { place = place | (if x % 2 == 0 { (second & 7) << 8 } else { (second >> 1) << 9 }) }
+                v = q.sure(place + [0u64, 256, 768, 2816][y % 2 * 2 + x % 2])
+            }
+            if v == 2 {
+                let place = one | two << 1 | (up & 3) << 2 | (second >> 1 & 1) << 5
+                place = place | (if q.far > 0 { jbig_dot(q.d, q.w, ix - q.far.to_i64(), iy, top) } else { up >> 2 & 1 }) << 4
+                // Its own dot in the small picture and the one on that side, and those below.
+                let side = 1 - x % 2
+                place = place | (around >> 3 + side & 3) << 6 | (around >> 6 + side & 3) << 8
+                v = q.code.dot(place | (x % 2) << 10 | (y % 2) << 11)
+            }
+            q.d[y * q.w + x] = v.to_u8()
+        }
+    }
+}
+
+priv fn JbigLayer.sure(q: JbigLayer, i: u64) -> u64 {
+    if q.fixed.is_empty() { SURE_DOTS[i / 32] >> i % 32 * 2 & 3 } else { q.fixed[i].to_u64() }
+}
+
+/// The list of sure dots that a file brings itself, four to a byte and with the places in another order.
+priv fn own_sure(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(6912, 0)
+    for (from, bits) in [(0u64, 8u64), (256, 9), (768, 11), (2816, 12)] {
+        for i in 0..1u64 << bits {
+            let k: u64 = 0
+            for j in 0..bits { k = k | (i >> j & 1) << (if j < 2 { 1 - j } else if j < 4 { 5 - j } else { bits + 3 - j }) }
+            out[from + k] = (d[(from + i) / 4].to_u64() >> (3 - i % 4) * 2 & 3).to_u8()
+        }
+    }
+    out
+}
+
+priv fn halved_by(v: u64, times: u64) -> u64 { v + (1u64 << times) - 1 >> times }
+
+/// The place of the end of the piece that starts at `at`: a run of dots, or one order with what belongs to it.
+priv fn after_piece(d: [u8], at: u64) -> Option<u64> {
+    if at + 2 > d.len() { return .None }
+    if d[at] == 255 && d[at + 1] != 0 {
+        let k = d[at + 1]
+        let end = at + (if k is 2 | 3 | 4 { 2 } else if k is 5 | 7 { 6 } else if k == 6 { 8 } else { return .None })
+        if end > d.len() { return .None }
+        if k == 7 { end += tiff_int(d, at + 2, 4, true) }
+        return if end > d.len() { .None } else { .Some(end) }
+    }
+    let i = at
+    while i + 1 < d.len() {
+        if d[i] == 255 {
+            if d[i + 1] != 0 { return .Some(i) }
+            i += 1
+        }
+        i += 1
+    }
+    .None
+}
+
+/// The first plane of a JBIG file, eight dots to a byte, or nothing where libtiff has none.
+fn read_jbig(d: [u8], want: u64) -> Vec<u8> {
+    if d.len() < 20 { return [] }
+    let deep = d[1].to_u64()
+    let planes = d[2].to_u64()
+    let w = tiff_int(d, 4, 4, true)
+    let h = tiff_int(d, 8, 4, true)
+    let high = tiff_int(d, 12, 4, true)
+    let how = d[19].to_u64()
+    let order = JBIG_ORDER[(d[18] & 7).to_u64()]
+    if d[0] != 0 || d[3] != 0 || d[18] > 15 || how > 127 || deep > 31 || planes == 0 || w == 0 || high == 0 || d[16] > 127 || order[0] > 2 { return [] }
+    if deep > 0 && (high >= 1u64 << 32 - deep || d[18] & 12 != 0) { return [] }
+    let at: u64 = 20
+    let fixed: Vec<u8> = []
+    if how & 7 == 6 {
+        if d.len() < 1748 { return [] }
+        fixed = own_sure(d[20..1748])
+        at = 1748
+    }
+    // The first order that changes the height counts from the start.
+    let i = at
+    loop {
+        i = after_piece(d, i) ?? break
+        if i + 6 > d.len() || d[i] == 255 && d[i + 1] == 4 { break }
+        if d[i] == 255 && d[i + 1] == 5 {
+            h = std.num.min(h, tiff_int(d, i + 2, 4, true))
+            break
+        }
+    }
+    if h == 0 || h == 0xffffffff || (w + 7) / 8 * h > want { return [] }
+    let layers: Vec<JbigLayer> = []
+    for _ in 0..planes { for n in 0..deep + 1 {
+        let (lw, lh) = (halved_by(w, deep - n), halved_by(h, deep - n))
+        layers.push(JbigLayer { w: lw, h: lh, d: Vec.filled(lw * lh, 0), fixed: fixed.clone() })
+    } }
+    let stripes = halved_by(h, deep) / high + (if halved_by(h, deep) % high != 0 { 1 } else { 0 })
+    let counts: [u64; 3] = [0; 3]
+    let ends: [u64; 3] = [stripes, deep + 1, planes]
+    let moves: Vec<(u64, u64)> = []
+    let bytes: Vec<u8> = []
+    while at + 1 < d.len() {
+        if d[at] != 255 {
+            bytes.push(d[at])
+            at += 1
+            continue
+        }
+        let k = d[at + 1]
+        if k == 0 {
+            bytes.push(255)
+            at += 2
+            continue
+        }
+        if k is 5 | 6 | 7 {
+            let size: u64 = if k == 6 { 8 } else { 6 }
+            if at + size > d.len() { return [] }
+            let v = tiff_int(d, at + 2, 4, true)
+            if k == 7 { at += v } else if k == 6 {
+                let far = d[at + 6].to_u64()
+                if far > d[16].to_u64() || d[at + 7] != 0 || moves.len() >= 64 { return [] }
+                moves.push((v, far))
+            } else {
+                if v > h || how & 32 == 0 { return [] }
+                h = v
+                ends[0] = halved_by(h, deep) / high + (if halved_by(h, deep) % high != 0 { 1 } else { 0 })
+            }
+            at += size
+            continue
+        }
+        if !(k is 2 | 3) { return [] }
+        at += 2
+        let (stripe, layer, plane) = (counts[order[0]], counts[order[1]], counts[order[2]])
+        let here = plane * (deep + 1) + layer
+        let q = layers[here].clone()
+        q.code.begin(move bytes, stripe > 0 && !q.reset)
+        if layer == 0 { q.lowest(stripe, high, how, moves) } else { q.larger(layers[here - 1], stripe, high << layer, how, moves) }
+        // More than the stripe takes is damage.
+        for i in q.code.at..q.code.d.len() { if q.code.d[i] != 255 { return [] } }
+        q.reset = k == 3
+        layers[here] = q
+        bytes = []
+        moves = []
+        let n: u64 = 3
+        let done = true
+        while n > 0 && done {
+            n -= 1
+            counts[n] += 1
+            for i in 0..3 { if order[i] == n { done = counts[n] >= ends[i] } }
+            if done { counts[n] = 0 }
+        }
+        if !done { continue }
+        let line = (w + 7) / 8
+        let out: Vec<u8> = Vec.filled(line * h, 0)
+        for y in 0..h { for x in 0..w { if layers[deep].d[y * w + x] == 1 { out[y * line + x / 8] = out[y * line + x / 8] | (128u64 >> x % 8).to_u8() } } }
+        return out
+    }
+    []
+}

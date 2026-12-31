@@ -1,0 +1,330 @@
+/// The old way of keeping a JPEG in a TIFF. The file is one JPEG in pieces, some of whose tables may stand elsewhere:
+/// it is put together here and read as a whole, as libtiff does.
+namespace kicad_plot
+
+/// Where the next byte is taken from: the pieces of the JPEG in the file, one after the other.
+struct OldFeed {
+    d: Vec<u8>
+    /// From, to, and what follows it: 0 the next piece as it is, 1 a mark and the next piece, 2 the end.
+    pieces: Vec<(u64, u64, u64)>
+    piece: u64 = 0
+    at: u64 = 0
+}
+
+fn OldFeed.peek(mut f: OldFeed) -> Option<u64> {
+    while f.piece < f.pieces.len() {
+        if f.at < f.pieces[f.piece].1 { return .Some(f.d[f.at].to_u64()) }
+        f.piece += 1
+        if f.piece < f.pieces.len() { f.at = f.pieces[f.piece].0 }
+    }
+    .None
+}
+
+fn OldFeed.byte(mut f: OldFeed) -> Option<u64> {
+    let v = f.peek()?
+    f.at += 1
+    .Some(v)
+}
+
+fn OldFeed.pair(mut f: OldFeed) -> Option<u64> {
+    let a = f.byte()?
+    let b = f.byte()?
+    .Some(a * 256 + b)
+}
+
+/// Goes on by so many bytes, but not out of a piece.
+fn OldFeed.skip(mut f: OldFeed, n: u64) {
+    if f.piece < f.pieces.len() { f.at = std.num.min(f.at + n, f.pieces[f.piece].1) }
+}
+
+struct OldPart { id: u64, hv: u64, quant: u64, scan: u64 = 0, codes: u64 = 0 }
+
+struct OldHead {
+    feed: OldFeed
+    hue: (u64, u64)
+    kind: u64
+    w: u64
+    h: u64
+    every: u64
+    quants: Vec<Vec<u8>>
+    dcs: Vec<Vec<u8>>
+    acs: Vec<Vec<u8>>
+    parts: Vec<OldPart>
+    /// How many colours one scan has.
+    one: u64
+}
+
+/// The colours of a scan, the first of which is `from`.
+fn OldHead.scan(mut o: OldHead, from: u64) -> Option<bool> {
+    let n = o.feed.pair()?
+    let count = o.feed.byte()?
+    if o.w == 0 || n != 6 + o.one * 2 || count != o.one { return .None }
+    for k in 0..o.one {
+        let id = o.feed.byte()?
+        let codes = o.feed.byte()?
+        o.parts[from + k].scan = id
+        o.parts[from + k].codes = codes
+    }
+    o.feed.skip(3)
+    .Some(true)
+}
+
+/// The places of tables that stand apart. A place given twice in a row is one table for both.
+priv fn old_places(t: Tiff, tag: u64) -> Option<Vec<u64>> {
+    let all: Vec<u64> = t.tags.lookup(tag) ?? []
+    if all.is_empty() || all.len() > 3 || all[0] == 0 { return .None }
+    let out: Vec<u64> = []
+    for k in 0..t.each {
+        let v = if k < all.len() { all[k] } else { 0 }
+        if v != 0 && k > 1 && v != all[k - 1] { for n in 0..k - 1 { if all[n] == v { return .None } } }
+        out.push(if v == 0 || k > 0 && v == all[k - 1] { 0 } else { v })
+    }
+    .Some(out)
+}
+
+priv fn old_codes(t: Tiff, at: u64, id: u64) -> Option<Vec<u8>> {
+    if at + 16 > t.d.len() { return .None }
+    let many: u64 = 0
+    for k in 0..16 { many += t.d[at + k].to_u64() }
+    if at + 16 + many > t.d.len() { return .None }
+    let out: Vec<u8> = [255, 0xC4, (19 + many >> 8).to_u8(), (19 + many & 255).to_u8(), id.to_u8()]
+    for k in 0..16 + many { out.push(t.d[at + k]) }
+    .Some(out)
+}
+
+/// What stands before the picture itself. `wide` and `tall` are the size of a strip or tile.
+fn old_head(t: Tiff, tiled: bool, wide: u64, tall: u64) -> Option<OldHead> {
+    if t.bits != 8 || !(t.each is 1 | 3) || wide == 0 || tall == 0 { return .None }
+    let size = t.d.len()
+    let pieces: Vec<(u64, u64, u64)> = []
+    let first = t.number(513, 0)
+    if first != 0 && first < size {
+        let n = t.number(514, 0)
+        pieces.push((first, if n == 0 || n > size - first { size } else { first + n }, 0))
+    }
+    let count = (t.w + wide - 1) / wide * ((t.h + tall - 1) / tall) * (if t.apart { t.each } else { 1 })
+    let from: Vec<u64> = t.tags.lookup(if tiled { 324 } else { 273 }) ?? t.tags.lookup(273) ?? []
+    let sizes: Vec<u64> = t.tags.lookup(if tiled { 325 } else { 279 }) ?? t.tags.lookup(279) ?? []
+    if from.is_empty() && (tiled || count != 1) { return .None }
+    for k in 0..std.num.min(count, from.len()) {
+        if from[k] == 0 || from[k] >= size { continue }
+        let n = if k < sizes.len() { sizes[k] } else { 0 }
+        pieces.push((from[k], if n == 0 || n > size - from[k] { size } else { from[k] + n }, if k + 1 < count { 1 } else { 2 }))
+    }
+    if pieces.is_empty() { return .None }
+    let start = pieces[0].0
+    let o = OldHead {
+        feed: OldFeed { d: t.d.clone(), pieces, at: start }, hue: (1, 1), kind: 0xC0, w: 0, h: 0, every: t.number(515, 0)
+        quants: [[], [], [], []], dcs: [[], [], [], []], acs: [[], [], [], []], parts: [], one: if t.apart { 1 } else { t.each }
+    }
+    let hued = t.kind == 6 && t.each == 3
+    if hued {
+        o.hue = (2, 2)
+        if t.tags.lookup(530) is .Some(v) { if v.len() > 1 { o.hue = (v[0], v[1]) } }
+    }
+    for k in 0..t.each { o.parts.push(OldPart { id: 0, hv: 17, quant: 0 }) }
+    let told: Option<u64> = .None
+    loop {
+        let v = o.feed.peek()?
+        if v != 255 { break }
+        while v == 255 { v = o.feed.byte()? }
+        if v == 0xD8 { continue }
+        if v == 0xDA {
+            let _ = o.scan(0)?
+            break
+        }
+        if v == 0xFE || v >= 0xE0 && v <= 0xEF {
+            let n = o.feed.pair()?
+            if n < 2 { return .None }
+            o.feed.skip(n - 2)
+        } else if v == 0xDD {
+            let n = o.feed.pair()?
+            if n != 4 { return .None }
+            told = .Some(o.feed.pair()?)
+        } else if v == 0xDB {
+            let n = o.feed.pair()?
+            if n < 67 { return .None }
+            n -= 2
+            while n > 0 {
+                if n < 65 { return .None }
+                let q: Vec<u8> = [255, 0xDB, 0, 67]
+                for _ in 0..65 { q.push(o.feed.byte()?.to_u8()) }
+                let id = (q[4] & 15).to_u64()
+                if id > 3 { return .None }
+                o.quants[id] = q
+                n -= 65
+            }
+        } else if v == 0xC4 {
+            let n = o.feed.pair()?
+            if n < 3 { return .None }
+            let q: Vec<u8> = [255, 0xC4, (n >> 8).to_u8(), (n & 255).to_u8()]
+            for _ in 0..n - 2 { q.push(o.feed.byte()?.to_u8()) }
+            let id = q[4].to_u64()
+            if id & 15 > 3 || id > 31 { return .None }
+            if id > 15 { o.acs[id - 16] = q } else { o.dcs[id] = q }
+        } else if v is 0xC0 | 0xC1 | 0xC3 {
+            let n = o.feed.pair()?
+            if o.w != 0 || n != 8 + t.each * 3 || o.feed.byte()? != 8 { return .None }
+            o.kind = v
+            o.h = o.feed.pair()?
+            o.w = o.feed.pair()?
+            if o.h < t.h || o.w != wide || o.feed.byte()? != t.each { return .None }
+            for k in 0..t.each {
+                o.parts[k].id = o.feed.byte()?
+                let hv = o.feed.byte()?
+                if k == 0 && hued { o.hue = (hv >> 4, hv & 15) } else if hv != 17 { return .None }
+                o.parts[k].hv = hv
+                o.parts[k].quant = o.feed.byte()?
+            }
+        } else { return .None }
+    }
+    let (sx, sy) = o.hue
+    if !(sx is 1 | 2 | 4) || !(sy is 1 | 2 | 4) { return .None }
+    if tall < t.h {
+        if tall % (sy * 8) != 0 { return .None }
+        o.every = (wide + sx * 8 - 1) / (sx * 8) * (tall / (sy * 8)) & 0xffff
+    }
+    if told is .Some(n) { o.every = n }
+    if o.w == 0 {
+        // The tables stand apart, and nothing tells of the picture.
+        let quants = old_places(t, 519)?
+        let dcs = old_places(t, 520)?
+        let acs = old_places(t, 521)?
+        o.w = wide
+        o.h = if tiled { (t.h + tall - 1) / tall * tall } else { t.h }
+        for k in 0..t.each {
+            o.parts[k].id = k
+            o.parts[k].scan = k
+            o.parts[k].hv = if k == 0 { sx * 16 + sy } else { 17 }
+            if quants[k] != 0 {
+                if quants[k] + 64 > size { return .None }
+                let q: Vec<u8> = [255, 0xDB, 0, 67, k.to_u8()]
+                for n in 0..64 { q.push(t.d[quants[k] + n]) }
+                o.quants[k] = q
+                o.parts[k].quant = k
+            } else { o.parts[k].quant = o.parts[k - 1].quant }
+            let (dc, ac) = (if k > 0 { o.parts[k - 1].codes >> 4 } else { 0 }, if k > 0 { o.parts[k - 1].codes & 15 } else { 0 })
+            if dcs[k] != 0 {
+                o.dcs[k] = old_codes(t, dcs[k], k)?
+                dc = k
+            }
+            if acs[k] != 0 {
+                o.acs[k] = old_codes(t, acs[k], 16 + k)?
+                ac = k
+            }
+            o.parts[k].codes = dc * 16 + ac
+        }
+    }
+    .Some(o)
+}
+
+/// The JPEG that has the scan of the colours from `from` on, and whether an end is put to it. libtiff puts none after a
+/// piece that is not the last strip, and then has nothing where more is needed.
+fn OldHead.file(o: OldHead, from: u64) -> (Vec<u8>, bool) {
+    let out: Vec<u8> = [255, 0xD8]
+    for all in [o.quants.clone(), o.dcs.clone(), o.acs.clone()] { for one in all { for v in one { out.push(v) } } }
+    if o.every != 0 { for v in [255u64, 0xDD, 0, 4, o.every >> 8 & 255, o.every & 255] { out.push(v.to_u8()) } }
+    for v in [255u64, o.kind, 0, 8 + o.one * 3, 8, o.h >> 8 & 255, o.h & 255, o.w >> 8 & 255, o.w & 255, o.one] { out.push(v.to_u8()) }
+    for k in from..from + o.one { for v in [o.parts[k].id, o.parts[k].hv, o.parts[k].quant] { out.push(v.to_u8()) } }
+    for v in [255u64, 0xDA, 0, 6 + o.one * 2, o.one] { out.push(v.to_u8()) }
+    for k in from..from + o.one { for v in [o.parts[k].scan, o.parts[k].codes] { out.push(v.to_u8()) } }
+    for v in [0u8, 63, 0] { out.push(v) }
+    let f = o.feed.clone()
+    let marks: u64 = 0
+    let next: u64 = 0
+    while f.peek() is .Some(_) {
+        // A mark stands between two strips, and goes nowhere where no strip follows.
+        if next == 1 {
+            out.push(255)
+            out.push((0xD0 + marks % 8).to_u8())
+            marks += 1
+        }
+        let (_, to, then) = f.pieces[f.piece]
+        for v in f.d[f.at..to] { out.push(v) }
+        f.at = to
+        next = then
+    }
+    if next == 1 { for v in [255u8, (0xD0 + marks % 8).to_u8()] { out.push(v) } }
+    if next != 2 { return (out, false) }
+    out.push(255)
+    out.push(0xD9)
+    (out, true)
+}
+
+/// All samples of the picture, in one or each colour in its own, as strips that are not packed would give them.
+fn old_jpeg(t: Tiff, head: OldHead, tiled: bool, wide: u64, tall: u64) -> Option<Vec<Vec<u8>>> {
+    let o = head.clone()
+    let (sx, sy) = o.hue
+    let across = (t.w + wide - 1) / wide
+    let parts = across * ((t.h + tall - 1) / tall)
+    let out: Vec<Vec<u8>> = []
+    let whole = o.one == 3
+    // The bytes of a line of one strip, for as many lines of the picture as share a hue.
+    let one = if whole { (wide + sx - 1) / sx * (sx * sy + 2) } else { wide }
+    let line = if whole { (t.w + sx - 1) / sx * (sx * sy + 2) } else { t.w }
+    let rows = if whole { (t.h + sy - 1) / sy } else { t.h }
+    let found = true
+    for c in 0..(if whole { 1u64 } else { t.each }) {
+        let plane: Vec<u8> = Vec.filled(line * rows, 0)
+        if c > 0 && found { found = o.next_scan(c) }
+        let k: Option<JpegParts> = .None
+        if found {
+            let (file, ended) = o.file(c)
+            k = .Some(jpeg_parts(file, false, if ended { .Strict } else { .Endless }, false) catch { _ => {
+                if c == 0 { return .None }
+                out.push(plane)
+                continue
+            } })
+        }
+        let .Some(j) = k else {
+            out.push(plane)
+            continue
+        }
+        let last = (j.h + 8 * j.most_v - 1) / (8 * j.most_v) - 1
+        let held: Vec<u8> = Vec.filled(one * ((tall + sy - 1) / sy), 0)
+        for n in 0..parts {
+            let high = if tiled { tall } else { std.num.min(tall, t.h - n * tall) }
+            let lines = if whole { (high + sy - 1) / sy } else { high }
+            let start = if whole { ((tall + sy - 1) / sy + 7) / 8 * 8 * n } else { n * tall }
+            // From where the JPEG breaks off there is nothing.
+            let lost = std.num.min((start + lines - 1) / 8, last) >= j.rows
+            for y in 0..lines {
+                let from = start + y
+                if lost { for x in 0..one { held[y * one + x] = 0 } } else if whole {
+                    if from / 8 > last { from = last * 8 + from % 8 }
+                    let i = y * one
+                    for x in 0..(wide + sx - 1) / sx {
+                        for v in 0..sy { for u in 0..sx {
+                            held[i] = j.planes[0].pixels[(from * sy + v) * j.planes[0].across * 8 + x * sx + u]
+                            i += 1
+                        } }
+                        held[i] = j.planes[1].pixels[from * j.planes[1].across * 8 + x]
+                        held[i + 1] = j.planes[2].pixels[from * j.planes[2].across * 8 + x]
+                        i += 2
+                    }
+                } else if from < j.h { for x in 0..wide { held[y * one + x] = j.planes[0].pixels[from * j.planes[0].across * 8 + x] } }
+            }
+            let to_x = n % across * one
+            let to_y = n / across * (if whole { (tall + sy - 1) / sy } else { tall })
+            for y in 0..lines {
+                if to_y + y >= rows { break }
+                for x in 0..std.num.min(one, line - to_x) { plane[(to_y + y) * line + to_x + x] = held[y * one + x] }
+            }
+        }
+        out.push(plane)
+    }
+    .Some(out)
+}
+
+/// Goes to the scan of the next colour, where each has its own.
+fn OldHead.next_scan(mut o: OldHead, c: u64) -> bool {
+    loop {
+        let .Some(v) = o.feed.byte() else { return false }
+        if v != 255 { continue }
+        while v == 255 {
+            let .Some(next) = o.feed.byte() else { return false }
+            v = next
+        }
+        if v == 0xDA { return o.scan(c) is .Some(_) }
+    }
+}

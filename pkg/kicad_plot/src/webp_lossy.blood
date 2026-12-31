@@ -1,0 +1,536 @@
+/// The lossy pictures of WebP: one key picture of VP8, as libwebp draws it.
+namespace kicad_plot
+
+/// The colours of a picture, light and two hues at half the size, in whole squares of 16 dots.
+struct WebpPlanes { across: u64, down: u64, light: Vec<u8>, blue: Vec<u8>, red: Vec<u8> }
+
+/// Yes and no by their odds. `short` says that it wanted more than there is.
+priv struct OddBits {
+    d: Vec<u8>
+    at: u64 = 0
+    range: i64 = 254
+    value: i64 = 0
+    bits: i64 = -8
+    short: bool = false
+}
+
+priv fn OddBits.more(mut b: OddBits) {
+    if b.at + 8 <= b.d.len() {
+        for _ in 0..7 {
+            b.value = b.value << 8 | b.d[b.at].to_i64()
+            b.at += 1
+        }
+        b.bits += 56
+    } else if b.at < b.d.len() {
+        b.value = b.value << 8 | b.d[b.at].to_i64()
+        b.at += 1
+        b.bits += 8
+    } else if !b.short {
+        b.value = b.value << 8
+        b.bits += 8
+        b.short = true
+    } else { b.bits = 0 }
+}
+
+priv fn OddBits.yes(mut b: OddBits, odds: i64) -> bool {
+    if b.bits < 0 { b.more() }
+    let split = b.range * odds >> 8
+    let is_yes = b.value >> b.bits > split
+    let range = split + 1
+    if is_yes {
+        range = b.range - split
+        b.value -= split + 1 << b.bits
+    }
+    while range < 128 {
+        range = range * 2
+        b.bits -= 1
+    }
+    b.range = range - 1
+    is_yes
+}
+
+priv fn OddBits.one(mut b: OddBits, odds: i64) -> i64 { if b.yes(odds) { 1 } else { 0 } }
+
+priv fn OddBits.number(mut b: OddBits, n: u64) -> i64 {
+    let v: i64 = 0
+    for _ in 0..n { v = v * 2 + b.one(128) }
+    v
+}
+
+/// A number with its sign, where the file has one.
+priv fn OddBits.change(mut b: OddBits, n: u64) -> i64 {
+    if !b.yes(128) { return 0 }
+    let v = b.number(n)
+    if b.yes(128) { -v } else { v }
+}
+
+priv const DOT_ORDER: [u64; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15]
+priv const NUMBER_BANDS: [u64; 17] = [0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7, 0]
+
+/// The odds of the digits of high numbers, four kinds of them.
+priv const HIGH_ODDS: [i64; 26] = [
+    173, 148, 140, 176, 155, 140, 135, 180, 157, 141, 134, 130, 254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129
+    0, 0, 0
+]
+priv const HIGH_FROM: [u64; 5] = [0, 3, 7, 12, 23]
+
+priv fn high_number(mut b: OddBits, odds: [i64], p: u64) -> i64 {
+    if !b.yes(odds[p + 3]) {
+        if !b.yes(odds[p + 4]) { return 2 }
+        return 3 + b.one(odds[p + 5])
+    }
+    if !b.yes(odds[p + 6]) {
+        if !b.yes(odds[p + 7]) { return 5 + b.one(159) }
+        let v = 7 + 2 * b.one(165)
+        return v + b.one(145)
+    }
+    let high = b.one(odds[p + 8])
+    let low = b.one(odds[p + 9 + high.to_u64()])
+    let kind = high * 2 + low
+    let v: i64 = 0
+    for i in HIGH_FROM[kind.to_u64()]..HIGH_FROM[kind.to_u64() + 1] { v = v * 2 + b.one(HIGH_ODDS[i]) }
+    v + 3 + (8 << kind)
+}
+
+priv fn as_i16(v: i64) -> i64 { (v + 32768 & 65535) - 32768 }
+
+/// The numbers of one small square from `out[at]` on, times their steps. The place after the last of them.
+priv fn small_square(mut b: OddBits, odds: [i64], kind: u64, near: u64, first: i64, rest: i64, from: u64, mut out: Vec<i64>, at: u64) -> u64 {
+    let n = from
+    let table = kind * 264
+    let p = table + NUMBER_BANDS[n] * 33 + near * 11
+    while n < 16 {
+        if !b.yes(odds[p]) { return n }
+        while !b.yes(odds[p + 1]) {
+            n += 1
+            if n == 16 { return 16 }
+            p = table + NUMBER_BANDS[n] * 33
+        }
+        let next = table + NUMBER_BANDS[n + 1] * 33
+        let v: i64 = 1
+        if b.yes(odds[p + 2]) {
+            v = high_number(mut b, odds, p)
+            p = next + 22
+        } else { p = next + 11 }
+        if b.yes(128) { v = -v }
+        out[at + DOT_ORDER[n]] = as_i16(v * (if n > 0 { rest } else { first }))
+        n += 1
+    }
+    16
+}
+
+priv fn times_far(v: i64) -> i64 { (v * 20091 >> 16) + v }
+priv fn times_near(v: i64) -> i64 { v * 35468 >> 16 }
+
+/// The averages of the 16 small squares, from the numbers they are kept as.
+priv fn spread_averages(d: [i64], mut out: Vec<i64>) {
+    let t: [i64; 16] = [0; 16]
+    for i in 0..4 {
+        let (a, b) = (d[i] + d[12 + i], d[4 + i] + d[8 + i])
+        let (c, e) = (d[4 + i] - d[8 + i], d[i] - d[12 + i])
+        t[i] = a + b
+        t[8 + i] = a - b
+        t[4 + i] = e + c
+        t[12 + i] = e - c
+    }
+    for i in 0..4 {
+        let m = t[i * 4] + 3
+        let (a, b) = (m + t[i * 4 + 3], t[i * 4 + 1] + t[i * 4 + 2])
+        let (c, e) = (t[i * 4 + 1] - t[i * 4 + 2], m - t[i * 4 + 3])
+        out[i * 64] = as_i16(a + b >> 3)
+        out[i * 64 + 16] = as_i16(e + c >> 3)
+        out[i * 64 + 32] = as_i16(a - b >> 3)
+        out[i * 64 + 48] = as_i16(e - c >> 3)
+    }
+}
+
+/// Adds the numbers of a small square to the dots there.
+priv fn add_square(n: [i64], at: u64, mut dots: Vec<u8>, line: u64, x: u64, y: u64) {
+    let any = false
+    for i in at..at + 16 { if n[i] != 0 { any = true } }
+    if !any { return }
+    let t: [i64; 16] = [0; 16]
+    for i in 0..4 {
+        let (p, q, r, s) = (n[at + i], n[at + 4 + i], n[at + 8 + i], n[at + 12 + i])
+        let (a, b) = (p + r, p - r)
+        let (c, d) = (times_near(q) - times_far(s), times_far(q) + times_near(s))
+        t[i * 4] = a + d
+        t[i * 4 + 1] = b + c
+        t[i * 4 + 2] = b - c
+        t[i * 4 + 3] = a - d
+    }
+    for i in 0..4 {
+        let m = t[i] + 4
+        let (a, b) = (m + t[8 + i], m - t[8 + i])
+        let (c, d) = (times_near(t[4 + i]) - times_far(t[12 + i]), times_far(t[4 + i]) + times_near(t[12 + i]))
+        let to = (y + i) * line + x
+        dots[to] = in_byte(dots[to].to_i64() + (a + d >> 3))
+        dots[to + 1] = in_byte(dots[to + 1].to_i64() + (b + c >> 3))
+        dots[to + 2] = in_byte(dots[to + 2].to_i64() + (b - c >> 3))
+        dots[to + 3] = in_byte(dots[to + 3].to_i64() + (a - d >> 3))
+    }
+}
+
+priv fn in_byte(v: i64) -> u8 { std.num.clamp(v, 0, 255).to_u8() }
+
+/// The dot left of and above a square. Beyond the picture they are 127 above and 129 on the left.
+priv fn corner_of(dots: [u8], line: u64, x: u64, y: u64) -> i64 {
+    if y == 0 { 127 } else if x == 0 { 129 } else { dots[(y - 1) * line + x - 1].to_i64() }
+}
+
+/// Fills a whole square from its neighbours: 0 with their average, 1 on from all, 2 from above, 3 from the left.
+priv fn fill_whole(mut dots: Vec<u8>, line: u64, x: u64, y: u64, size: u64, how: u64) {
+    let above: Vec<i64> = Vec.filled(size, 127)
+    let left: Vec<i64> = Vec.filled(size, 129)
+    if y > 0 { for i in 0..size { above[i] = dots[(y - 1) * line + x + i].to_i64() } }
+    if x > 0 { for i in 0..size { left[i] = dots[(y + i) * line + x - 1].to_i64() } }
+    let average: i64 = 128
+    if how == 0 && (x > 0 || y > 0) {
+        let (sum, count) = (0i64, 0i64)
+        for i in 0..size {
+            if y > 0 { sum += above[i] }
+            if x > 0 { sum += left[i] }
+        }
+        if y > 0 { count += size.to_i64() }
+        if x > 0 { count += size.to_i64() }
+        average = (sum + count / 2) / count
+    }
+    let corner = corner_of(dots, line, x, y)
+    for j in 0..size { for i in 0..size {
+        let v = if how == 0 { average } else if how == 1 { above[i] + left[j] - corner } else if how == 2 { above[i] } else { left[j] }
+        dots[(y + j) * line + x + i] = in_byte(v)
+    } }
+}
+
+priv fn of_two(e: [i64], i: u64) -> i64 { e[i] + e[i + 1] + 1 >> 1 }
+
+/// Around the one in the middle.
+priv fn of_three(e: [i64], i: u64) -> i64 { e[i - 1] + 2 * e[i] + e[i + 1] + 2 >> 2 }
+
+/// Fills a small square in one of ten ways. `e` are the dots around it, from the lowest on the left, by the corner
+/// at 4, to the last above on the right.
+priv fn fill_small(mut dots: Vec<u8>, line: u64, x: u64, y: u64, how: u64, e: [i64]) {
+    let average: i64 = 4
+    for i in 0..4 { average += e[i] + e[5 + i] }
+    for j in 0..4 { for i in 0..4 {
+        let v = if how == 0 { average >> 3 } else if how == 1 { e[5 + i] + e[3 - j] - e[4] } else { slanted(e, how, i, j) }
+        dots[(y + j) * line + x + i] = in_byte(v)
+    } }
+}
+
+/// A dot of a small square that goes on from the dots around it in one direction.
+priv fn slanted(e: [i64], how: u64, i: u64, j: u64) -> i64 {
+    if how == 2 { return of_three(e, 5 + i) }
+    if how == 3 { return if j == 3 { e[1] + 3 * e[0] + 2 >> 2 } else { of_three(e, 3 - j) } }
+    if how == 4 { return of_three(e, 4 + i - j) }
+    if how == 5 {
+        if i == 0 && j > 1 { return of_three(e, 5 - j) }
+        let k = i * 2 + 8 - j
+        return if k % 2 == 0 { of_two(e, k / 2) } else { of_three(e, k / 2 + 1) }
+    }
+    if how == 6 { return if i + j == 6 { e[11] + 3 * e[12] + 2 >> 2 } else { of_three(e, 6 + i + j) } }
+    if how == 7 {
+        if i == 3 && j > 1 { return of_three(e, 8 + j) }
+        return if j % 2 == 0 { of_two(e, 5 + i + j / 2) } else { of_three(e, 6 + i + j / 2) }
+    }
+    if how == 8 {
+        if i > j * 2 + 1 { return of_three(e, 3 + i) }
+        return if i % 2 == 0 { of_two(e, 3 - j + i / 2) } else { of_three(e, 4 - j + i / 2) }
+    }
+    // From the left alone.
+    let k = i + j * 2
+    if k > 5 { return e[0] }
+    if k == 5 { return e[1] + 3 * e[0] + 2 >> 2 }
+    if k % 2 == 0 { of_two(e, 2 - k / 2) } else { of_three(e, 2 - k / 2) }
+}
+
+priv fn unlike(a: i64, b: i64) -> i64 { if a > b { a - b } else { b - a } }
+
+/// Evens out the edge between two dots `step` apart, `count` times along it. `kind` 0 is the simple way, 1 for an edge
+/// within a square, 2 for one between squares.
+priv fn even_out(mut d: Vec<u8>, at: u64, step: u64, along: u64, count: u64, kind: u64, limit: i64, inner: i64, sharp: i64) {
+    let p = at
+    for _ in 0..count {
+        let (p1, p0) = (d[p - 2 * step].to_i64(), d[p - step].to_i64())
+        let (q0, q1) = (d[p].to_i64(), d[p + step].to_i64())
+        let here = p
+        p += along
+        if 4 * unlike(p0, q0) + unlike(p1, q1) > 2 * limit + 1 { continue }
+        let both = std.num.clamp(p1 - q1, -128, 127)
+        let steep = true
+        if kind > 0 {
+            let (p3, p2) = (d[here - 4 * step].to_i64(), d[here - 3 * step].to_i64())
+            let (q2, q3) = (d[here + 2 * step].to_i64(), d[here + 3 * step].to_i64())
+            if unlike(p3, p2) > inner || unlike(p2, p1) > inner || unlike(p1, p0) > inner { continue }
+            if unlike(q3, q2) > inner || unlike(q2, q1) > inner || unlike(q1, q0) > inner { continue }
+            steep = unlike(p1, p0) > sharp || unlike(q1, q0) > sharp
+            if !steep && kind == 2 {
+                let a = std.num.clamp(3 * (q0 - p0) + both, -128, 127)
+                let (a1, a2, a3) = (27 * a + 63 >> 7, 18 * a + 63 >> 7, 9 * a + 63 >> 7)
+                d[here - 3 * step] = in_byte(p2 + a3)
+                d[here - 2 * step] = in_byte(p1 + a2)
+                d[here - step] = in_byte(p0 + a1)
+                d[here] = in_byte(q0 - a1)
+                d[here + step] = in_byte(q1 - a2)
+                d[here + 2 * step] = in_byte(q2 - a3)
+                continue
+            }
+        }
+        let a = 3 * (q0 - p0) + (if steep { both } else { 0 })
+        let a1 = std.num.clamp(a + 4 >> 3, -16, 15)
+        let a2 = std.num.clamp(a + 3 >> 3, -16, 15)
+        d[here - step] = in_byte(p0 + a2)
+        d[here] = in_byte(q0 - a1)
+        if !steep {
+            let a3 = a1 + 1 >> 1
+            d[here - 2 * step] = in_byte(p1 + a3)
+            d[here + step] = in_byte(q1 - a3)
+        }
+    }
+}
+
+/// How one square is evened out.
+priv struct Evening { limit: i64 = 0, inner: i64 = 0, sharp: i64 = 0, within: bool = false }
+
+priv fn even_square(mut d: Vec<u8>, line: u64, x: u64, y: u64, size: u64, e: Evening, simple: bool) {
+    let at = y * line + x
+    let outer: u64 = if simple { 0 } else { 2 }
+    let between: u64 = if simple { 0 } else { 1 }
+    if x > 0 { even_out(mut d, at, 1, line, size, outer, e.limit + 4, e.inner, e.sharp) }
+    if e.within { for k in 1..size / 4 { even_out(mut d, at + k * 4, 1, line, size, between, e.limit, e.inner, e.sharp) } }
+    if y > 0 { even_out(mut d, at, line, 1, size, outer, e.limit + 4, e.inner, e.sharp) }
+    if e.within { for k in 1..size / 4 { even_out(mut d, at + k * 4 * line, line, 1, size, between, e.limit, e.inner, e.sharp) } }
+}
+
+priv fn quality_at(v: i64, top: i64) -> u64 { std.num.clamp(v, 0, top).to_u64() }
+
+/// One picture, from its first byte on, or nothing where it is damaged or cut off.
+fn webp_lossy(d: [u8]) -> Option<WebpPlanes> {
+    if d.len() < 10 { return .None }
+    let head = tiff_int(d, 0, 3, false)
+    let first = head >> 5
+    let across = (tiff_int(d, 6, 2, false) & 0x3fff) + 15 >> 4
+    let down = (tiff_int(d, 8, 2, false) & 0x3fff) + 15 >> 4
+    if first > d.len() - 10 || across == 0 || down == 0 { return .None }
+    let b = OddBits { d: d[10..10 + first].to_vec() }
+    b.more()
+    b.number(2)
+    // Up to four kinds of squares, each with its own quality.
+    let kinds = b.yes(128)
+    let named = false
+    let whole = true
+    let quality: [i64; 4] = [0; 4]
+    let strength: [i64; 4] = [0; 4]
+    let kind_odds: [i64; 3] = [255; 3]
+    if kinds {
+        named = b.yes(128)
+        if b.yes(128) {
+            whole = b.yes(128)
+            for i in 0..4 { quality[i] = b.change(7) }
+            for i in 0..4 { strength[i] = b.change(6) }
+        }
+        if named { for i in 0..3 { if b.yes(128) { kind_odds[i] = b.number(8) } } }
+    }
+    if b.short { return .None }
+    let simple = b.yes(128)
+    let level = b.number(6)
+    let sharpness = b.number(3)
+    let shifted = b.yes(128)
+    let (for_all, for_small) = (0i64, 0i64)
+    if shifted && b.yes(128) {
+        for i in 0..8 {
+            let v = if b.yes(128) { signed_six(mut b) } else { 0 }
+            if i == 0 { for_all = v }
+            if i == 4 { for_small = v }
+        }
+    }
+    if b.short { return .None }
+    let count = 1u64 << b.number(2).to_u64()
+    let at = 10 + first
+    if d.len() - at < 3 * (count - 1) { return .None }
+    let sizes = at
+    at += 3 * (count - 1)
+    let parts: Vec<OddBits> = []
+    for i in 0..count {
+        let left = d.len() - at
+        let size = if i + 1 < count { std.num.min(tiff_int(d, sizes + i * 3, 3, false), left) } else { left }
+        if i + 1 == count && size == 0 { return .None }
+        let part = OddBits { d: d[at..at + size].to_vec() }
+        part.more()
+        parts.push(part)
+        at += size
+    }
+    let base = b.number(7)
+    let shift: [i64; 5] = [0; 5]
+    for i in 0..5 { shift[i] = b.change(4) }
+    let steps: Vec<[i64; 6]> = []
+    for i in 0..4 {
+        let q = if !kinds { base } else if whole { quality[i] } else { quality[i] + base }
+        steps.push([
+            WEBP_AVERAGE_STEPS[quality_at(q + shift[0], 127)], WEBP_STEPS[quality_at(q, 127)], WEBP_AVERAGE_STEPS[quality_at(q + shift[1], 127)] * 2
+            std.num.max(WEBP_STEPS[quality_at(q + shift[2], 127)] * 101581 >> 16, 8), WEBP_AVERAGE_STEPS[quality_at(q + shift[3], 117)]
+            WEBP_STEPS[quality_at(q + shift[4], 127)]
+        ])
+    }
+    let evening: Vec<Evening> = []
+    for i in 0..8 {
+        let l = if !kinds { level } else if whole { strength[i / 2] } else { strength[i / 2] + level }
+        if shifted { l += for_all + (if i % 2 == 1 { for_small } else { 0 }) }
+        l = std.num.clamp(l, 0, 63)
+        let e = Evening { within: i % 2 == 1 }
+        if l > 0 {
+            let inner = l
+            if sharpness > 0 { inner = std.num.min(inner >> (if sharpness > 4 { 2 } else { 1 }), 9 - sharpness) }
+            e.inner = std.num.max(inner, 1)
+            e.limit = 2 * l + e.inner
+            e.sharp = if l >= 40 { 2 } else if l >= 15 { 1 } else { 0 }
+        }
+        evening.push(e)
+    }
+    b.yes(128)
+    let odds: Vec<i64> = Vec.with_capacity(1056)
+    for i in 0..1056 { odds.push(if b.yes(WEBP_CHANGE_ODDS[i]) { b.number(8) } else { WEBP_FIRST_ODDS[i] }) }
+    let skips = b.yes(128)
+    let skip_odds = if skips { b.number(8) } else { 0 }
+    // A first part that is used up before the squares begin is damage to libwebp.
+    if b.at >= b.d.len() { return .None }
+
+    let all = across * down
+    let k = WebpPlanes { across, down, light: Vec.filled(all * 256, 0), blue: Vec.filled(all * 64, 0), red: Vec.filled(all * 64, 0) }
+    let line = across * 16
+    let ways_above: Vec<u64> = Vec.filled(across * 4, 0)
+    // Which of the squares next to this one have numbers: four for light, two for each hue, one for the averages.
+    let above: Vec<u64> = Vec.filled(across * 9, 0)
+    let squares: Vec<Evening> = Vec.with_capacity(across * down)
+    for my in 0..down {
+        let ways_left: [u64; 4] = [0; 4]
+        let beside: [u64; 9] = [0; 9]
+        let part = my % count
+        for mx in 0..across {
+            let kind: u64 = 0
+            if named { kind = if !b.yes(kind_odds[0]) { b.one(kind_odds[1]).to_u64() } else { 2 + b.one(kind_odds[2]).to_u64() } }
+            let empty = skips && b.yes(skip_odds)
+            let small = !b.yes(145)
+            let ways: [u64; 16] = [0; 16]
+            let way: u64 = 0
+            if small {
+                for y in 0..4 { for x in 0..4 {
+                    let w = small_way(mut b, (ways_above[mx * 4 + x] * 10 + ways_left[y]) * 9)
+                    ways[y * 4 + x] = w
+                    ways_above[mx * 4 + x] = w
+                    ways_left[y] = w
+                } }
+            } else {
+                way = if b.yes(156) { if b.yes(128) { 1 } else { 3 } } else if b.yes(163) { 2 } else { 0 }
+                for i in 0..4 {
+                    ways_above[mx * 4 + i] = way
+                    ways_left[i] = way
+                }
+            }
+            let hue_way: u64 = if !b.yes(142) { 0 } else if !b.yes(114) { 2 } else if b.yes(183) { 1 } else { 3 }
+            if b.short { return .None }
+
+            let n: Vec<i64> = Vec.filled(384, 0)
+            let any = false
+            if empty {
+                for i in 0..8 {
+                    above[mx * 9 + i] = 0
+                    beside[i] = 0
+                }
+                if !small {
+                    above[mx * 9 + 8] = 0
+                    beside[8] = 0
+                }
+            } else {
+                let s = steps[kind]
+                if !small {
+                    let averages: Vec<i64> = Vec.filled(16, 0)
+                    let end = small_square(mut parts[part], odds, 1, above[mx * 9 + 8] + beside[8], s[2], s[3], 0, mut averages, 0)
+                    let has: u64 = if end > 0 { 1 } else { 0 }
+                    above[mx * 9 + 8] = has
+                    beside[8] = has
+                    if end > 1 { spread_averages(averages, mut n) } else { for i in 0..16 { n[i * 16] = averages[0] + 3 >> 3 } }
+                }
+                let from: u64 = if small { 0 } else { 1 }
+                for y in 0..4 { for x in 0..4 {
+                    let to = (y * 4 + x) * 16
+                    let end = small_square(mut parts[part], odds, if small { 3 } else { 0 }, above[mx * 9 + x] + beside[y], s[0], s[1], from, mut n, to)
+                    let has: u64 = if end > from { 1 } else { 0 }
+                    above[mx * 9 + x] = has
+                    beside[y] = has
+                    if end > 1 || n[to] != 0 { any = true }
+                } }
+                for i in 0..8 {
+                    let (hue, y, x) = (i / 4, i / 2 % 2, i % 2)
+                    let to = 256 + i * 16
+                    let end = small_square(mut parts[part], odds, 2, above[mx * 9 + 4 + hue * 2 + x] + beside[4 + hue * 2 + y], s[4], s[5], 0, mut n, to)
+                    let has: u64 = if end > 0 { 1 } else { 0 }
+                    above[mx * 9 + 4 + hue * 2 + x] = has
+                    beside[4 + hue * 2 + y] = has
+                    if end > 1 || n[to] != 0 { any = true }
+                }
+                if parts[part].short { return .None }
+            }
+            let e = evening[kind * 2 + (if small { 1 } else { 0 })].clone()
+            if any { e.within = true }
+            squares.push(e)
+
+            let (x, y) = (mx * 16, my * 16)
+            if small {
+                for i in 0..16 {
+                    let (sx, sy) = (x + i % 4 * 4, y + i / 4 * 4)
+                    let around: [i64; 13] = [127; 13]
+                    for j in 0..4 { around[3 - j] = if sx == 0 { 129 } else { k.light[(sy + j) * line + sx - 1].to_i64() } }
+                    around[4] = corner_of(k.light, line, sx, sy)
+                    if sy > 0 { for j in 0..4 { around[5 + j] = k.light[(sy - 1) * line + sx + j].to_i64() } }
+                    // On the right the lower squares see what the uppermost one does.
+                    let up = if i % 4 == 3 { y } else { sy }
+                    if up > 0 { for j in 4..8 { around[5 + j] = k.light[(up - 1) * line + std.num.min(sx + j, line - 1)].to_i64() } }
+                    fill_small(mut k.light, line, sx, sy, ways[i], around)
+                    add_square(n, i * 16, mut k.light, line, sx, sy)
+                }
+            } else {
+                fill_whole(mut k.light, line, x, y, 16, way)
+                for i in 0..16 { add_square(n, i * 16, mut k.light, line, x + i % 4 * 4, y + i / 4 * 4) }
+            }
+            fill_whole(mut k.blue, line / 2, x / 2, y / 2, 8, hue_way)
+            fill_whole(mut k.red, line / 2, x / 2, y / 2, 8, hue_way)
+            for i in 0..4 {
+                add_square(n, 256 + i * 16, mut k.blue, line / 2, x / 2 + i % 2 * 4, y / 2 + i / 2 * 4)
+                add_square(n, 320 + i * 16, mut k.red, line / 2, x / 2 + i % 2 * 4, y / 2 + i / 2 * 4)
+            }
+        }
+    }
+    if level > 0 {
+        for i in 0..squares.len() {
+            let e = squares[i].clone()
+            if e.limit == 0 { continue }
+            let (x, y) = (i % across * 16, i / across * 16)
+            even_square(mut k.light, line, x, y, 16, e, simple)
+            if !simple {
+                even_square(mut k.blue, line / 2, x / 2, y / 2, 8, e, false)
+                even_square(mut k.red, line / 2, x / 2, y / 2, 8, e, false)
+            }
+        }
+    }
+    .Some(k)
+}
+
+priv fn signed_six(mut b: OddBits) -> i64 {
+    let v = b.number(6)
+    if b.yes(128) { -v } else { v }
+}
+
+/// How a small square is filled, as `fill_small` counts the ways.
+priv fn small_way(mut b: OddBits, p: u64) -> u64 {
+    if !b.yes(WEBP_MODE_ODDS[p]) { return 0 }
+    if !b.yes(WEBP_MODE_ODDS[p + 1]) { return 1 }
+    if !b.yes(WEBP_MODE_ODDS[p + 2]) { return 2 }
+    if !b.yes(WEBP_MODE_ODDS[p + 3]) {
+        if !b.yes(WEBP_MODE_ODDS[p + 4]) { return 3 }
+        return if !b.yes(WEBP_MODE_ODDS[p + 5]) { 4 } else { 5 }
+    }
+    if !b.yes(WEBP_MODE_ODDS[p + 6]) { return 6 }
+    if !b.yes(WEBP_MODE_ODDS[p + 7]) { return 7 }
+    if !b.yes(WEBP_MODE_ODDS[p + 8]) { 8 } else { 9 }
+}

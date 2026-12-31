@@ -1,0 +1,178 @@
+/// WebP pictures as libtiff has them drawn: whole, in three or four colours, or not at all.
+namespace kicad_plot
+
+priv fn word_at(d: [u8], at: u64, word: [u8]) -> bool { at + 4 <= d.len() && d[at..at + 4] == word }
+
+/// The mask of a lossy picture.
+priv fn webp_mask(d: [u8], w: u64, h: u64) -> Option<Vec<u8>> {
+    if d.len() < 2 { return .None }
+    let head = d[0].to_u64()
+    let how = head >> 2 & 3
+    if head & 3 > 1 || head >> 4 > 1 { return .None }
+    let out: Vec<u8> = []
+    if head & 3 == 0 {
+        if d.len() - 1 < w * h { return .None }
+        out = d[1..1 + w * h].to_vec()
+    } else {
+        let dots = webp_lossless(d[1..], 0, w, h, true) ?? return .None
+        for v in dots { out.push((v >> 8 & 255).to_u8()) }
+    }
+    if how == 0 { return .Some(out) }
+    for y in 0..h { for x in 0..w {
+        let at = y * w + x
+        let near: u64 = 0
+        if y == 0 || how == 1 && x > 0 { if x > 0 { near = out[at - 1].to_u64() } } else if how == 2 || x == 0 { near = out[at - w].to_u64() } else {
+            let v = out[at - 1].to_i64() + out[at - w].to_i64() - out[at - w - 1].to_i64()
+            near = std.num.clamp(v, 0, 255).to_u64()
+        }
+        out[at] = (out[at].to_u64() + near & 255).to_u8()
+    } }
+    .Some(out)
+}
+
+priv fn webp_part(v: i64) -> u8 { if v < 0 { 0 } else if v >= 16384 { 255 } else { (v >> 6).to_u8() } }
+
+/// The hue of one dot, from the four nearest of the halved picture, or two at its edges.
+priv fn hue_at(d: [u8], line: u64, w: u64, h: u64, x: u64, y: u64) -> i64 {
+    let near = y / 2
+    let other = if y % 2 == 1 { if near + 1 < (h + 1) / 2 { near + 1 } else { near } } else if near > 0 { near - 1 } else { near }
+    let col = x / 2
+    let a = d[near * line + col].to_i64()
+    let c = d[other * line + col].to_i64()
+    if x == 0 || x % 2 == 1 && x + 1 == w { return 3 * a + c + 2 >> 2 }
+    let side = if x % 2 == 1 { col + 1 } else { col - 1 }
+    let b = d[near * line + side].to_i64()
+    let e = d[other * line + side].to_i64()
+    (a + 3 * b + 3 * c + e + 8 >> 3) + a >> 1
+}
+
+/// The dots of a WebP file that has to be `w` by `h`, `each` bytes for one, or nothing where libtiff has none.
+fn read_webp(d: [u8], w: u64, h: u64, each: u64) -> Option<Vec<u8>> {
+    if d.len() < 12 || !(each is 3 | 4) { return .None }
+    let at: u64 = 0
+    let riff: u64 = 0
+    if word_at(d, 0, ['R', 'I', 'F', 'F']) {
+        if !word_at(d, 8, ['W', 'E', 'B', 'P']) { return .None }
+        riff = tiff_int(d, 4, 4, false)
+        if riff < 12 || riff > 0xfffffff6 { return .None }
+        at = 12
+    }
+    let masked = false
+    let canvas = false
+    if word_at(d, at, ['V', 'P', '8', 'X']) {
+        if riff == 0 || at + 18 > d.len() || tiff_int(d, at + 4, 4, false) != 10 { return .None }
+        let flags = tiff_int(d, at + 8, 4, false)
+        // A picture that moves is not one to libtiff.
+        if flags & 2 != 0 || tiff_int(d, at + 12, 3, false) + 1 != w || tiff_int(d, at + 15, 3, false) + 1 != h { return .None }
+        masked = flags & 16 != 0
+        canvas = true
+        at += 18
+    }
+    let mask: Vec<u8> = []
+    let has_mask = false
+    if canvas || riff == 0 && word_at(d, at, ['A', 'L', 'P', 'H']) {
+        let total: u64 = 22
+        loop {
+            if at + 8 > d.len() { return .None }
+            let size = tiff_int(d, at + 4, 4, false)
+            if size > 0xfffffff6 { return .None }
+            let whole = (8 + size + 1) / 2 * 2
+            total += whole
+            if riff > 0 && total > riff { return .None }
+            if word_at(d, at, ['V', 'P', '8', ' ']) || word_at(d, at, ['V', 'P', '8', 'L']) { break }
+            if whole > d.len() - at { return .None }
+            if word_at(d, at, ['A', 'L', 'P', 'H']) {
+                mask = d[at + 8..at + 8 + size].to_vec()
+                has_mask = true
+            }
+            at += whole
+        }
+    }
+    if at + 8 > d.len() { return .None }
+    let lossless = word_at(d, at, ['V', 'P', '8', 'L'])
+    let size = d.len() - at
+    if lossless || word_at(d, at, ['V', 'P', '8', ' ']) {
+        size = tiff_int(d, at + 4, 4, false)
+        if riff >= 12 && size > riff - 12 || size > 0xfffffff6 { return .None }
+        at += 8
+    } else { lossless = d[at] == 0x2f && d[at + 4] >> 5 == 0 }
+    let data = d[at..]
+    let out: Vec<u8> = Vec.with_capacity(w * h * each)
+    if lossless {
+        if data.len() < 5 || data[0] != 0x2f || data[4] >> 5 != 0 { return .None }
+        let head = tiff_int(data, 1, 4, false)
+        masked = head >> 28 & 1 == 1
+        if (head & 0x3fff) + 1 != w || (head >> 14 & 0x3fff) + 1 != h || masked && each == 3 || data.len() < size / 8 { return .None }
+        let dots = webp_lossless(data, 40, w, h, false) ?? return .None
+        for v in dots {
+            out.push((v >> 16 & 255).to_u8())
+            out.push((v >> 8 & 255).to_u8())
+            out.push((v & 255).to_u8())
+            if each == 4 { out.push((v >> 24).to_u8()) }
+        }
+        return .Some(out)
+    }
+    if data.len() < 10 || data[3] != 0x9d || data[4] != 1 || data[5] != 0x2a { return .None }
+    let head = tiff_int(data, 0, 3, false)
+    // A whole picture, of a kind that is known, to be shown, and with a first part that fits.
+    if head & 1 == 1 || head >> 1 & 7 > 3 || head >> 4 & 1 == 0 || head >> 5 >= size { return .None }
+    if tiff_int(data, 6, 2, false) & 0x3fff != w || tiff_int(data, 8, 2, false) & 0x3fff != h { return .None }
+    if (masked || has_mask) && each == 3 { return .None }
+    let k = webp_lossy(data) ?? return .None
+    let through: Vec<u8> = []
+    if has_mask { through = webp_mask(mask, w, h) ?? return .None }
+    let line = k.across * 16
+    for y in 0..h { for x in 0..w {
+        let light = k.light[y * line + x].to_i64() * 19077 >> 8
+        let blue = hue_at(k.blue, line / 2, w, h, x, y)
+        let red = hue_at(k.red, line / 2, w, h, x, y)
+        out.push(webp_part(light + (red * 26149 >> 8) - 14234))
+        out.push(webp_part(light - (blue * 6419 >> 8) - (red * 13320 >> 8) + 8708))
+        out.push(webp_part(light + (blue * 33050 >> 8) - 17685))
+        if each == 4 { out.push(if has_mask { through[y * w + x] } else { 255 }) }
+    } }
+    .Some(out)
+}
+
+/// A WebP file by itself. Of one that moves, the first picture is taken, as wxWidgets does. KiCad reads these on macOS
+/// and Windows and is built without them on Linux; a sheet made there has to show here too.
+fn read_webp_file(d: [u8]) -> Option<Loaded> {
+    if !word_at(d, 0, ['R', 'I', 'F', 'F']) || !word_at(d, 8, ['W', 'E', 'B', 'P']) { return .None }
+    let riff = tiff_int(d, 4, 4, false)
+    if riff < 12 || riff > 0xfffffff6 || riff + 8 > d.len() { return .None }
+    let end = riff + 8
+    let at: u64 = 12
+    let start: Option<u64> = .None
+    while at + 8 <= end {
+        let size = tiff_int(d, at + 4, 4, false)
+        if size > end - at - 8 { return .None }
+        if word_at(d, at, ['A', 'N', 'M', 'F']) {
+            // The place and time of the picture stand before it.
+            if size < 24 { return .None }
+            end = at + 8 + size
+            at += 24
+            continue
+        }
+        if word_at(d, at, ['A', 'L', 'P', 'H']) { start = .Some(at) }
+        if word_at(d, at, ['V', 'P', '8', ' ']) || word_at(d, at, ['V', 'P', '8', 'L']) {
+            let from = start ?? at
+            let lossless = word_at(d, at, ['V', 'P', '8', 'L'])
+            if size < 10 { return .None }
+            let (w, h, see) = if lossless {
+                let head = tiff_int(d, at + 9, 4, false)
+                ((head & 0x3fff) + 1, (head >> 14 & 0x3fff) + 1, head >> 28 & 1 == 1)
+            } else { (tiff_int(d, at + 14, 2, false) & 0x3fff, tiff_int(d, at + 16, 2, false) & 0x3fff, from != at) }
+            if lossless { from = at }
+            if !fits_all(w, h) { return .None }
+            let dots = read_webp(d[from..at + 8 + size], w, h, 4) ?? return .None
+            let k = Pixels { w, h, rgb: Vec.with_capacity(w * h * 3), alpha: [] }
+            for i in 0..w * h {
+                for c in 0..3 { k.rgb.push(dots[i * 4 + c]) }
+                if see { k.alpha.push(dots[i * 4 + 3]) }
+            }
+            return .Some(Loaded { k, dots: (0.0, 0.0), unit: 0 })
+        }
+        at += (8 + size + 1) / 2 * 2
+    }
+    .None
+}

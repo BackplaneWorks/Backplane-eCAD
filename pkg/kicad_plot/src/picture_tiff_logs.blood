@@ -1,0 +1,298 @@
+/// The colours of TIFF pictures that are light rather than red, green and blue: CIE L*a*b*, SGI's LogL and LogLuv, and
+/// PixarLog. All as libtiff turns them into eight bits.
+namespace kicad_plot
+
+/// tif_color.c with the display that TIFFReadRGBAImage takes.
+struct LabTable { white: [f32; 3], shades: Vec<f32> }
+
+/// `x` and `y` are the white point of the file.
+fn lab_table(x: f64, y: f64) -> Option<LabTable> {
+    let (wx, wy) = (x.to_f32(), y.to_f32())
+    if wy == 0.0 { return .None }
+    let one: f32 = 1.0
+    let all: f32 = 100.0
+    let t = LabTable { white: [wx / wy * all, all, (one - wx - wy) / wy * all], shades: [] }
+    let gamma: f32 = 2.4
+    let full: f32 = 255.0
+    for i in 0..1501 { t.shades.push(full * std.f64.pow(i.to_f64() / 1500.0, 1.0 / gamma.to_f64()).to_f32()) }
+    .Some(t)
+}
+
+priv fn of_lab(v: f32, white: f32) -> f32 {
+    let (edge, less, by): (f32, f32, f32) = (0.2069, 0.13793, 7.787)
+    if v < edge { white * (v - less) / by } else { white * v * v * v }
+}
+
+/// Lightness from 0 to 65535, and the two hues times 256.
+fn LabTable.color(t: LabTable, l: i64, a: i64, b: i64) -> [u64; 3] {
+    let (hundred, top): (f32, f32) = (100.0, 65535.0)
+    let light = l.to_f32() * hundred / top
+    let (low, slope, by, add, all): (f32, f32, f32, f32, f32) = (8.856, 903.292, 7.787, 16.0, 116.0)
+    let (y, cby): (f32, f32) = (0.0, 0.0)
+    if light < low {
+        y = light * t.white[1] / slope
+        cby = by * (y / t.white[1]) + add / all
+    } else {
+        cby = (light + add) / all
+        y = t.white[1] * cby * cby * cby
+    }
+    let (part, five, two): (f32, f32, f32) = (256.0, 500.0, 200.0)
+    let x = of_lab(a.to_f32() / part / five + cby, t.white[0])
+    let z = of_lab(cby - b.to_f32() / part / two, t.white[2])
+    let rows: [[f32; 3]; 3] = [[3.2410, -1.5374, -0.4986], [-0.9692, 1.8760, 0.0416], [0.0556, -0.2040, 1.0570]]
+    let (dark, most, steps): (f32, f32, f32) = (1.0, 100.0, 1500.0)
+    let out: [u64; 3] = [0, 0, 0]
+    for n in 0..3 {
+        let v = rows[n][0] * x + rows[n][1] * y + rows[n][2] * z
+        if !(v > dark) { v = dark }
+        if v > most { v = most }
+        let i = ((v - dark) / ((most - dark) / steps)).to_u64()
+        out[n] = std.num.min((t.shades[if i > 1500 { 1500 } else { i }].to_f64() + 0.5).to_u64(), 255)
+    }
+    out
+}
+
+/// uvcode.h: where each row of the coded hues starts, how many squares it has and how many came before.
+priv const HUE_ROWS: [(f64, i64, i64); 163] = [
+    (0.247663, 4, 0), (0.243779, 6, 4), (0.241684, 7, 10), (0.237874, 9, 17), (0.235906, 10, 26), (0.232153, 12, 36)
+    (0.228352, 14, 48), (0.226259, 15, 62), (0.222371, 17, 77), (0.220410, 18, 94), (0.214710, 21, 112), (0.212714, 22, 133)
+    (0.210721, 23, 155), (0.204976, 26, 178), (0.202986, 27, 204), (0.199245, 29, 231), (0.195525, 31, 260), (0.193560, 32, 291)
+    (0.189878, 34, 323), (0.186216, 36, 357), (0.186216, 36, 393), (0.182592, 38, 429), (0.179003, 40, 467), (0.175466, 42, 507)
+    (0.172001, 44, 549), (0.172001, 44, 593), (0.168612, 46, 637), (0.168612, 46, 683), (0.163575, 49, 729), (0.158642, 52, 778)
+    (0.158642, 52, 830), (0.158642, 52, 882), (0.153815, 55, 934), (0.153815, 55, 989), (0.149097, 58, 1044), (0.149097, 58, 1102)
+    (0.142746, 62, 1160), (0.142746, 62, 1222), (0.142746, 62, 1284), (0.138270, 65, 1346), (0.138270, 65, 1411), (0.138270, 65, 1476)
+    (0.132166, 69, 1541), (0.132166, 69, 1610), (0.126204, 73, 1679), (0.126204, 73, 1752), (0.126204, 73, 1825), (0.120381, 77, 1898)
+    (0.120381, 77, 1975), (0.120381, 77, 2052), (0.120381, 77, 2129), (0.112962, 82, 2206), (0.112962, 82, 2288), (0.112962, 82, 2370)
+    (0.107450, 86, 2452), (0.107450, 86, 2538), (0.107450, 86, 2624), (0.107450, 86, 2710), (0.100343, 91, 2796), (0.100343, 91, 2887)
+    (0.100343, 91, 2978), (0.095126, 95, 3069), (0.095126, 95, 3164), (0.095126, 95, 3259), (0.095126, 95, 3354), (0.088276, 100, 3449)
+    (0.088276, 100, 3549), (0.088276, 100, 3649), (0.088276, 100, 3749), (0.081523, 105, 3849), (0.081523, 105, 3954), (0.081523, 105, 4059)
+    (0.081523, 105, 4164), (0.074861, 110, 4269), (0.074861, 110, 4379), (0.074861, 110, 4489), (0.074861, 110, 4599), (0.068290, 115, 4709)
+    (0.068290, 115, 4824), (0.068290, 115, 4939), (0.068290, 115, 5054), (0.063573, 119, 5169), (0.063573, 119, 5288), (0.063573, 119, 5407)
+    (0.063573, 119, 5526), (0.057219, 124, 5645), (0.057219, 124, 5769), (0.057219, 124, 5893), (0.057219, 124, 6017), (0.050985, 129, 6141)
+    (0.050985, 129, 6270), (0.050985, 129, 6399), (0.050985, 129, 6528), (0.050985, 129, 6657), (0.044859, 134, 6786), (0.044859, 134, 6920)
+    (0.044859, 134, 7054), (0.044859, 134, 7188), (0.040571, 138, 7322), (0.040571, 138, 7460), (0.040571, 138, 7598), (0.040571, 138, 7736)
+    (0.036339, 142, 7874), (0.036339, 142, 8016), (0.036339, 142, 8158), (0.036339, 142, 8300), (0.032139, 146, 8442), (0.032139, 146, 8588)
+    (0.032139, 146, 8734), (0.032139, 146, 8880), (0.027947, 150, 9026), (0.027947, 150, 9176), (0.027947, 150, 9326), (0.023739, 154, 9476)
+    (0.023739, 154, 9630), (0.023739, 154, 9784), (0.023739, 154, 9938), (0.019504, 158, 10092), (0.019504, 158, 10250), (0.019504, 158, 10408)
+    (0.016976, 161, 10566), (0.016976, 161, 10727), (0.016976, 161, 10888), (0.016976, 161, 11049), (0.012639, 165, 11210), (0.012639, 165, 11375)
+    (0.012639, 165, 11540), (0.009991, 168, 11705), (0.009991, 168, 11873), (0.009991, 168, 12041), (0.009016, 170, 12209), (0.009016, 170, 12379)
+    (0.009016, 170, 12549), (0.006217, 173, 12719), (0.006217, 173, 12892), (0.005097, 175, 13065), (0.005097, 175, 13240), (0.005097, 175, 13415)
+    (0.003909, 177, 13590), (0.003909, 177, 13767), (0.002340, 177, 13944), (0.002389, 170, 14121), (0.001068, 164, 14291), (0.001653, 157, 14455)
+    (0.000717, 150, 14612), (0.001614, 143, 14762), (0.000270, 136, 14905), (0.000484, 129, 15041), (0.001103, 123, 15170), (0.001242, 115, 15293)
+    (0.001188, 109, 15408), (0.001011, 103, 15517), (0.000709, 97, 15620), (0.000301, 89, 15717), (0.002416, 82, 15806), (0.003251, 76, 15888)
+    (0.003246, 69, 15964), (0.004141, 62, 16033), (0.005963, 55, 16095), (0.008839, 47, 16150), (0.010490, 40, 16197), (0.016994, 31, 16237)
+    (0.023659, 21, 16268)
+]
+
+priv const LN2: f64 = 0.69314718055994530942
+
+priv fn short_of(v: f64) -> f64 { v.to_f32().to_f64() }
+
+priv fn hue_of(c: i64) -> (f64, f64) {
+    if c >= 16289 { return (0.210526316, 0.473684211) }
+    let (lower, upper) = (0u64, 163u64)
+    while upper - lower > 1 {
+        let i = (lower + upper) >> 1
+        let k = c - HUE_ROWS[i].2
+        if k > 0 { lower = i } else if k < 0 { upper = i } else {
+            lower = i
+            break
+        }
+    }
+    let side = short_of(0.0035)
+    let row = HUE_ROWS[lower]
+    (short_of(row.0) + ((c - row.2).to_f64() + 0.5) * side, short_of(0.01694) + (lower.to_f64() + 0.5) * side)
+}
+
+/// Light of 16 bits, a logarithm with a sign.
+priv fn light_of(p: i64) -> f64 {
+    let e = p & 0x7fff
+    if e == 0 { return 0.0 }
+    let y = std.f64.exp(LN2 / 256.0 * (e.to_f64() + 0.5) - LN2 * 64.0)
+    if p & 0x8000 != 0 { -y } else { y }
+}
+
+priv fn root_byte(v: f64) -> u8 { if v <= 0.0 { 0 } else if v >= 1.0 { 255 } else { (256.0 * std.f64.sqrt(v)).to_i64().to_u8() } }
+
+priv fn put_luv(mut out: Vec<u8>, at: u64, l: f64, u: f64, v: f64) {
+    if l <= 0.0 { return }
+    let s = 1.0 / (6.0 * u - 16.0 * v + 12.0)
+    let (x, y) = (9.0 * u * s, 4.0 * v * s)
+    let (a, b, c) = (short_of(x / y * l), short_of(l), short_of((1.0 - x - y) / y * l))
+    out[at] = root_byte(2.690 * a + -1.276 * b + -0.414 * c)
+    out[at + 1] = root_byte(-1.022 * a + 1.978 * b + 0.044 * c)
+    out[at + 2] = root_byte(0.061 * a + -0.224 * b + 1.163 * c)
+}
+
+/// The bytes of `w` numbers of `bytes` bytes, the highest of all of them first. Nothing when they end early.
+priv fn runs_of_row(d: [u8], mut at: u64, w: u64, bytes: u64) -> Option<Vec<i64>> {
+    let row: Vec<i64> = Vec.filled(w, 0)
+    for k in 0..bytes {
+        let shift = ((bytes - 1 - k) * 8).to_i64()
+        let i: u64 = 0
+        while i < w && at < d.len() {
+            let n = d[at].to_u64()
+            if n >= 128 {
+                if at + 2 > d.len() { return .None }
+                for _ in 0..n - 126 { if i < w { row[i] = row[i] | d[at + 1].to_i64() << shift; i += 1 } }
+                at += 2
+                continue
+            }
+            at += 1
+            for _ in 0..n {
+                if i >= w || at >= d.len() { break }
+                row[i] = row[i] | d[at].to_i64() << shift
+                at += 1
+                i += 1
+            }
+        }
+        if i < w { return .None }
+    }
+    .Some(row)
+}
+
+/// Greys of SGI's LogL with one byte, or LogLuv with three; `short` for the kind with 24 bits.
+fn sgi_log(d: [u8], w: u64, h: u64, grey: bool, short: bool) -> Vec<u8> {
+    let each: u64 = if grey { 1 } else { 3 }
+    let out: Vec<u8> = Vec.filled(w * h * each, 0)
+    let at: u64 = 0
+    for y in 0..h {
+        let row: Vec<i64> = []
+        if short && !grey {
+            if at + w * 3 > d.len() { return out }
+            for x in 0..w { row.push(d[at + x * 3].to_i64() << 16 | d[at + x * 3 + 1].to_i64() << 8 | d[at + x * 3 + 2].to_i64()) }
+            at += w * 3
+        } else { row = runs_of_row(d, mut at, w, if grey { 2 } else { 4 }) ?? return out }
+        for x in 0..w {
+            let (p, to) = (row[x], (y * w + x) * each)
+            if grey { out[to] = root_byte(light_of(p)) } else if short {
+                let e = p >> 14 & 0x3ff
+                let (u, v) = hue_of(p & 0x3fff)
+                put_luv(mut out, to, if e == 0 { 0.0 } else { std.f64.exp(LN2 / 64.0 * (e.to_f64() + 0.5) - LN2 * 12.0) }, u, v)
+            } else {
+                put_luv(mut out, to, light_of(p >> 16), 1.0 / 410.0 * ((p >> 8 & 255).to_f64() + 0.5), 1.0 / 410.0 * ((p & 255).to_f64() + 0.5))
+            }
+        }
+    }
+    out
+}
+
+/// tif_pixarlog.c: steps of eleven bits, to numbers of `bits` bits with the low byte first.
+fn pixar_log(packed: [u8], w: u64, h: u64, each: u64, bits: u64, big: bool) -> Vec<u8> {
+    let count = w * h * each
+    let d = inflate_loose(packed, count * 2)
+    if d.len() < count * 2 || !(bits is 8 | 16) { return [] }
+    let c = std.f64.ln(1.004)
+    let straight = (1.0 / c).to_i64()
+    c = 1.0 / straight.to_f64()
+    let b = std.f64.exp(-c * 1250.0)
+    let step = b * c * std.f64.exp(1.0)
+    let top = if bits == 8 { 255.0 } else { 65535.0 }
+    let table: Vec<u64> = []
+    for i in 0i64..2048 {
+        let v = short_of(if i < straight { i.to_f64() * step } else { b * std.f64.exp(c * i.to_f64()) }) * top + 0.5
+        table.push(if v > top { top.to_u64() } else { v.to_u64() })
+    }
+    let steps: Vec<u64> = Vec.with_capacity(count + each)
+    for i in 0..count { steps.push(if big { d[i * 2].to_u64() * 256 + d[i * 2 + 1].to_u64() } else { d[i * 2].to_u64() + d[i * 2 + 1].to_u64() * 256 }) }
+    for _ in 0..each { steps.push(0) }
+    let line = w * each
+    // With three or four numbers a pixel each row is summed up from its start. With others libtiff leaves the first pixel
+    // out of the sums, and adds those of a row to the first pixel of the next.
+    let clean = each is 3 | 4
+    let out: Vec<u8> = Vec.with_capacity(count * bits / 8)
+    for y in 0..h {
+        for x in 0..line {
+            let i = y * line + x
+            if clean && x >= each { steps[i] += steps[i - each] }
+            if !clean && x >= each { steps[i + each] += steps[i] }
+            let q = table[steps[i] & 2047]
+            out.push((q & 255).to_u8())
+            if bits == 16 { out.push((q >> 8).to_u8()) }
+        }
+    }
+    out
+}
+
+/// Two bits a pixel, from a NeXT.
+fn next_runs(d: [u8], w: u64, line: u64, h: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(line * h, 255)
+    let at: u64 = 0
+    for y in 0..h {
+        if at >= d.len() { return out }
+        let row = y * line
+        let n = d[at].to_u64()
+        at += 1
+        if n == 0 || n == 0x40 {
+            let (off, many) = (0u64, line)
+            if n != 0 {
+                if at + 4 > d.len() { return out }
+                off = d[at].to_u64() * 256 + d[at + 1].to_u64()
+                many = d[at + 2].to_u64() * 256 + d[at + 3].to_u64()
+                at += 4
+            }
+            if at + many > d.len() || off + many > line { return out }
+            for i in 0..many { out[row + off + i] = d[at + i] }
+            at += many
+            continue
+        }
+        let x: u64 = 0
+        loop {
+            let grey = (n >> 6).to_u8()
+            for _ in 0..(n & 63) {
+                if x >= w || x / 4 >= line { break }
+                let i = row + x / 4
+                if x % 4 == 0 { out[i] = grey << 6 } else { out[i] = out[i] | grey << (6 - x % 4 * 2).to_u8() }
+                x += 1
+            }
+            if x >= w { break }
+            if x / 4 >= line || at >= d.len() { return out }
+            n = d[at].to_u64()
+            at += 1
+        }
+    }
+    out
+}
+
+/// Four bits a pixel, from ThunderScan.
+fn thunder_scan(d: [u8], w: u64, line: u64, h: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(line * h, 0)
+    let at: u64 = 0
+    let two: [i64; 4] = [0, 1, 0, -1]
+    let three: [i64; 8] = [0, 1, 2, 3, 0, -3, -2, -1]
+    for y in 0..h {
+        let (x, last) = (0u64, 0i64)
+        let row: Vec<u8> = []
+        while at < d.len() && row.len() < w {
+            let n = d[at].to_i64()
+            at += 1
+            let steps: Vec<i64> = []
+            if n < 64 {
+                // More than fit are an error, which ends the picture there.
+                if row.len() + n.to_u64() > w {
+                    // A byte that was half full has been filled by then.
+                    if row.len() % 2 == 1 { row.push(last.to_u8()) }
+                    for i in 0..row.len() { out[y * line + i / 2] = out[y * line + i / 2] | row[i] << (if i % 2 == 0 { 4u8 } else { 0u8 }) }
+                    return out
+                }
+                for _ in 0..n { row.push(last.to_u8()) }
+                continue
+            }
+            if n < 128 { for s in [n >> 4 & 3, n >> 2 & 3, n & 3] { if s != 2 { steps.push(two[s.to_u64()]) } } } else if n < 192 {
+                for s in [n >> 3 & 7, n & 7] { if s != 4 { steps.push(three[s.to_u64()]) } }
+            } else {
+                last = 0
+                steps.push(n)
+            }
+            for s in steps {
+                last = last + s & 15
+                if row.len() < w { row.push(last.to_u8()) }
+            }
+        }
+        // Where the line ends too soon a byte that is half full is lost.
+        let kept = if row.len() < w { row.len() / 2 * 2 } else { w }
+        for i in 0..kept { out[y * line + i / 2] = out[y * line + i / 2] | row[i] << (if i % 2 == 0 { 4u8 } else { 0u8 }) }
+        if row.len() < w { return out }
+    }
+    out
+}

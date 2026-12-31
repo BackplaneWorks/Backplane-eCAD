@@ -1,0 +1,343 @@
+/// The lossless pictures of WebP, and the masks that are kept the same way.
+namespace kicad_plot
+
+/// Bits, lowest first. `short` says that it wanted more than there is.
+priv struct LowBits { d: Vec<u8>, at: u64 = 0, held: u64 = 0, count: u64 = 0, used: u64 = 0, short: bool = false }
+
+priv fn LowBits.fill(mut b: LowBits) {
+    while b.count <= 48 {
+        if b.at < b.d.len() { b.held = b.held | b.d[b.at].to_u64() << b.count }
+        b.at += 1
+        b.count += 8
+    }
+}
+
+priv fn LowBits.skip(mut b: LowBits, n: u64) {
+    b.held = b.held >> n
+    b.count -= n
+    b.used += n
+    // libwebp holds eight bytes, and only misses what is beyond them.
+    if b.used > std.num.max(b.d.len(), 8) * 8 { b.short = true }
+}
+
+priv fn LowBits.number(mut b: LowBits, n: u64) -> u64 {
+    b.fill()
+    let v = b.held & (1u64 << n) - 1
+    b.skip(n)
+    v
+}
+
+/// Symbols by codes of up to 15 bits. A lone symbol takes none.
+priv struct WebpCode { lone: i64 = -1, quick: Vec<u64> = [], counts: Vec<u64> = [], order: Vec<u64> = [] }
+
+priv fn webp_code(sizes: [u64]) -> Option<WebpCode> {
+    let counts: Vec<u64> = Vec.filled(16, 0)
+    for s in sizes { counts[s] += 1 }
+    counts[0] = 0
+    let from: Vec<u64> = Vec.filled(17, 0)
+    let filled: u64 = 0
+    for i in 1..16 {
+        from[i + 1] = from[i] + counts[i]
+        filled += counts[i] << 15 - i
+    }
+    let many = from[16]
+    if many == 0 { return .None }
+    let order: Vec<u64> = Vec.filled(many, 0)
+    for i in 0..sizes.len() {
+        if sizes[i] == 0 { continue }
+        order[from[sizes[i]]] = i
+        from[sizes[i]] += 1
+    }
+    if many == 1 { return .Some(WebpCode { lone: order[0].to_i64() }) }
+    if filled != 32768 { return .None }
+    // What the next nine bits stand for, where they hold a whole code: the symbol and its size.
+    let quick: Vec<u64> = Vec.filled(512, 0)
+    let (code, at) = (0u64, 0u64)
+    for size in 1..10 {
+        for _ in 0..counts[size] {
+            let turned: u64 = 0
+            for i in 0..size { turned = turned * 2 + (code >> i & 1) }
+            while turned < 512 {
+                quick[turned] = order[at] * 16 + size
+                turned += 1u64 << size
+            }
+            code += 1
+            at += 1
+        }
+        code = code * 2
+    }
+    .Some(WebpCode { quick, counts, order })
+}
+
+priv fn WebpCode.next(q: WebpCode, mut b: LowBits) -> u64 {
+    if q.lone >= 0 { return q.lone.to_u64() }
+    b.fill()
+    let v = q.quick[b.held & 511]
+    if v != 0 {
+        b.skip(v & 15)
+        return v >> 4
+    }
+    let (code, first, at) = (0u64, 0u64, 0u64)
+    for size in 1..16 {
+        code = code * 2 + (b.held >> size - 1 & 1)
+        first = first * 2
+        let n = q.counts[size]
+        if code < first + n {
+            b.skip(size)
+            return q.order[at + code - first]
+        }
+        first += n
+        at += n
+    }
+    b.short = true
+    0
+}
+
+priv const WEBP_SIZE_ORDER: [u64; 19] = [17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+
+priv fn read_code(mut b: LowBits, symbols: u64) -> Option<WebpCode> {
+    // One of two named outright may lie beyond the last there is, and then counts for nothing.
+    let sizes: Vec<u64> = Vec.filled(std.num.max(symbols, 256), 0)
+    if b.number(1) == 1 {
+        let two = b.number(1) == 1
+        let long = b.number(1) == 1
+        sizes[b.number(if long { 8 } else { 1 })] = 1
+        if two { sizes[b.number(8)] = 1 }
+    } else {
+        let own: Vec<u64> = Vec.filled(19, 0)
+        for i in 0..b.number(4) + 4 { own[WEBP_SIZE_ORDER[i]] = b.number(3) }
+        let how = webp_code(own) ?? return .None
+        let left = symbols
+        if b.number(1) == 1 {
+            let n = 2 + 2 * b.number(3)
+            left = 2 + b.number(n)
+            if left > symbols { return .None }
+        }
+        let (i, last) = (0u64, 8u64)
+        while i < symbols && left > 0 && !b.short {
+            left -= 1
+            let v = how.next(mut b)
+            if v < 16 {
+                sizes[i] = v
+                i += 1
+                if v != 0 { last = v }
+                continue
+            }
+            let times = if v == 16 { b.number(2) + 3 } else if v == 17 { b.number(3) + 3 } else { b.number(7) + 11 }
+            if i + times > symbols { return .None }
+            for _ in 0..times {
+                sizes[i] = if v == 16 { last } else { 0 }
+                i += 1
+            }
+        }
+    }
+    if b.short { return .None }
+    webp_code(sizes[0..symbols])
+}
+
+priv fn run_or_way(mut b: LowBits, symbol: u64) -> u64 {
+    if symbol < 4 { return symbol + 1 }
+    let n = symbol - 2 >> 1
+    (2 + symbol % 2 << n) + b.number(n) + 1
+}
+
+priv fn parts_of(n: u64, bits: u64) -> u64 { n + (1u64 << bits) - 1 >> bits }
+
+/// The codes of a picture: five for each group, and which group each part of the picture uses.
+priv struct WebpCodes { recent: u64 = 0, bits: u64 = 0, across: u64 = 1, group: Vec<u64> = [], codes: Vec<WebpCode> = [] }
+
+priv fn read_codes(mut b: LowBits, w: u64, h: u64, outer: bool) -> Option<WebpCodes> {
+    let k = WebpCodes {}
+    if b.number(1) == 1 {
+        k.recent = b.number(4)
+        if k.recent == 0 || k.recent > 11 { return .None }
+    }
+    let groups: u64 = 1
+    if outer && b.number(1) == 1 {
+        k.bits = 2 + b.number(3)
+        k.across = parts_of(w, k.bits)
+        let named = inner_picture(mut b, k.across, parts_of(h, k.bits)) ?? return .None
+        for v in named {
+            let g = v >> 8 & 0xffff
+            k.group.push(g)
+            groups = std.num.max(groups, g + 1)
+        }
+    }
+    if b.short { return .None }
+    let used: Vec<bool> = Vec.filled(groups, k.group.is_empty())
+    for g in k.group { used[g] = true }
+    for g in 0..groups { for i in 0..5 {
+        let symbols: u64 = if i == 0 { 280 + (if k.recent > 0 { 1u64 << k.recent } else { 0 }) } else if i == 4 { 40 } else { 256 }
+        let c = read_code(mut b, symbols) ?? return .None
+        k.codes.push(if used[g] { c } else { WebpCode {} })
+    } }
+    .Some(k)
+}
+
+/// A small picture within the file, that says how to read the large one.
+priv fn inner_picture(mut b: LowBits, w: u64, h: u64) -> Option<Vec<u64>> {
+    let k = read_codes(mut b, w, h, false) ?? return .None
+    read_dots(mut b, k, w, h, false)
+}
+
+/// The dots, as mask, red, green and blue from the top. A mask may run short on its very last symbol.
+priv fn read_dots(mut b: LowBits, k: WebpCodes, w: u64, h: u64, mask: bool) -> Option<Vec<u64>> {
+    let end = w * h
+    let out: Vec<u64> = Vec.with_capacity(end)
+    let recent: Vec<u64> = Vec.filled(if k.recent > 0 { 1u64 << k.recent } else { 0 }, 0)
+    let (x, y, g) = (0u64, 0u64, 0u64)
+    let part = (1u64 << k.bits) - 1
+    let seen: u64 = 0
+    while out.len() < end {
+        if k.group.len() > 0 && (x & part == 0 || seen == 0) { g = k.group[(y >> k.bits) * k.across + (x >> k.bits)] * 5 }
+        seen = 1
+        let v = k.codes[g].next(mut b)
+        let count: u64 = 1
+        if v < 256 {
+            let red = k.codes[g + 1].next(mut b)
+            let blue = k.codes[g + 2].next(mut b)
+            let through = k.codes[g + 3].next(mut b)
+            if b.short && !(mask && out.len() + 1 == end) { return .None }
+            out.push(through << 24 | red << 16 | v << 8 | blue)
+        } else if v < 280 {
+            count = run_or_way(mut b, v - 256)
+            let code = run_or_way(mut b, k.codes[g + 4].next(mut b))
+            let back: u64 = 1
+            if code > 120 { back = code - 120 } else {
+                let near = WEBP_NEAR[code - 1]
+                let sum = (near >> 4) * w + 8
+                if sum > near & 15 { back = sum - (near & 15) }
+            }
+            if b.short && !(mask && out.len() + count == end) || back > out.len() || count > end - out.len() { return .None }
+            for _ in 0..count { out.push(out[out.len() - back]) }
+        } else {
+            if b.short || v - 280 >= recent.len() { return .None }
+            out.push(recent[v - 280])
+        }
+        if k.recent > 0 { for i in out.len() - count..out.len() { recent[(out[i] * 0x1e35a7bd & 0xffffffff) >> 32 - k.recent] = out[i] } }
+        x += count
+        while x >= w {
+            x -= w
+            y += 1
+        }
+        // A long run ends in another part of the picture.
+        if count > 1 { seen = 0 }
+    }
+    .Some(out)
+}
+
+/// The sum of two dots, each of the four numbers by itself.
+priv fn dot_sum(a: u64, b: u64) -> u64 {
+    ((a & 0xff00ff00) + (b & 0xff00ff00) & 0xff00ff00) | ((a & 0x00ff00ff) + (b & 0x00ff00ff) & 0x00ff00ff)
+}
+
+priv fn dot_middle(a: u64, b: u64) -> u64 { ((a ^ b) & 0xfefefefe) / 2 + (a & b) }
+
+priv fn guess(how: u64, l: u64, tl: u64, t: u64, tr: u64) -> u64 {
+    if how == 1 { return l }
+    if how == 2 { return t }
+    if how == 3 { return tr }
+    if how == 4 { return tl }
+    if how == 5 { return dot_middle(dot_middle(l, tr), t) }
+    if how == 6 { return dot_middle(l, tl) }
+    if how == 7 { return dot_middle(l, t) }
+    if how == 8 { return dot_middle(tl, t) }
+    if how == 9 { return dot_middle(t, tr) }
+    if how == 10 { return dot_middle(dot_middle(l, tl), dot_middle(t, tr)) }
+    if how < 11 || how > 13 { return 0xff000000 }
+    let (sum, v) = (0i64, 0u64)
+    let m = dot_middle(l, t)
+    for i in 0..4 {
+        let s = i * 8
+        let (a, b, c) = ((l >> s & 255).to_i64(), (t >> s & 255).to_i64(), (tl >> s & 255).to_i64())
+        if how == 11 {
+            sum += (if a > c { a - c } else { c - a }) - (if b > c { b - c } else { c - b })
+        } else {
+            let half = (m >> s & 255).to_i64()
+            // Halves go towards zero.
+            let n = if how == 12 { a + b - c } else if half >= c { half + (half - c) / 2 } else { half - (c - half) / 2 }
+            v = v | std.num.clamp(n, 0, 255).to_u64() << s
+        }
+    }
+    if how == 11 { if sum <= 0 { t } else { l } } else { v }
+}
+
+priv fn signed_byte(v: u64) -> i64 { (v + 128 & 255).to_i64() - 128 }
+
+/// What was done to a picture to make it smaller.
+priv struct WebpChange { kind: u64, w: u64, bits: u64 = 0, d: Vec<u64> = [] }
+
+priv fn WebpChange.undo(c: WebpChange, from: Vec<u64>, h: u64) -> Vec<u64> {
+    let w = c.w
+    let across = parts_of(w, c.bits)
+    let out: Vec<u64> = Vec.with_capacity(w * h)
+    let packed = if c.kind == 3 { across } else { w }
+    let step = 8u64 >> c.bits
+    for y in 0..h { for x in 0..w {
+        if c.kind == 3 {
+            let v = from[y * packed + (x >> c.bits)] >> 8 & 255
+            let i = v >> (x & (1u64 << c.bits) - 1) * step & (1u64 << step) - 1
+            out.push(if i < c.d.len() { c.d[i] } else { 0 })
+            continue
+        }
+        let v = from[y * w + x]
+        if c.kind == 0 {
+            let at = out.len()
+            // Beyond the right edge lies the start of the same line.
+            let near = if x == 0 && y == 0 { 0xff000000u64 } else if y == 0 { out[at - 1] } else if x == 0 { out[at - w] } else {
+                guess(c.d[(y >> c.bits) * across + (x >> c.bits)] >> 8 & 15, out[at - 1], out[at - w - 1], out[at - w], out[at - w + 1])
+            }
+            out.push(dot_sum(v, near))
+        } else if c.kind == 1 {
+            let how = c.d[(y >> c.bits) * across + (x >> c.bits)]
+            let green = signed_byte(v >> 8)
+            let red = (v >> 16 & 255).to_i64() + (signed_byte(how) * green >> 5) & 255
+            let blue = (v & 255).to_i64() + (signed_byte(how >> 8) * green >> 5) + (signed_byte(how >> 16) * signed_byte(red.to_u64()) >> 5) & 255
+            out.push(v & 0xff00ff00 | red.to_u64() << 16 | blue.to_u64())
+        } else {
+            let green = v >> 8 & 255
+            out.push(v & 0xff00ff00 | (v & 0x00ff00ff) + (green << 16 | green) & 0x00ff00ff)
+        }
+    } }
+    out
+}
+
+/// The dots of a lossless picture from what follows its size on, or nothing where it is damaged or cut off.
+fn webp_lossless(d: [u8], skip: u64, w: u64, h: u64, mask: bool) -> Option<Vec<u64>> {
+    let b = LowBits { d: d.to_vec() }
+    b.number(skip)
+    let changes: Vec<WebpChange> = []
+    let packed = w
+    while b.number(1) == 1 {
+        let kind = b.number(2)
+        for c in changes { if c.kind == kind { return .None } }
+        let c = WebpChange { kind, w: packed }
+        if kind == 3 {
+            let many = b.number(8) + 1
+            c.bits = if many > 16 { 0 } else if many > 4 { 1 } else if many > 2 { 2 } else { 3 }
+            packed = parts_of(packed, c.bits)
+            let last: u64 = 0
+            let list = inner_picture(mut b, many, 1) ?? return .None
+            for v in list {
+                last = dot_sum(last, v)
+                c.d.push(last)
+            }
+        } else if kind < 2 {
+            c.bits = 2 + b.number(3)
+            c.d = inner_picture(mut b, parts_of(packed, c.bits), parts_of(h, c.bits)) ?? return .None
+        }
+        changes.push(c)
+        if b.short { return .None }
+    }
+    let k = read_codes(mut b, packed, h, true) ?? return .None
+    // libwebp reads masks with nothing but a list of colours its own way.
+    let plain = mask && changes.len() == 1 && changes[0].kind == 3 && k.recent == 0
+    if plain { for g in 0..k.codes.len() / 5 { for i in 1..4 { if k.codes[g * 5 + i].lone < 0 { plain = false } } } }
+    let out = read_dots(mut b, k, packed, h, plain) ?? return .None
+    let i = changes.len()
+    while i > 0 {
+        i -= 1
+        out = changes[i].undo(out, h)
+    }
+    .Some(out)
+}

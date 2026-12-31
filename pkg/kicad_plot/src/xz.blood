@@ -1,0 +1,250 @@
+/// The .xz files that lie in TIFF pictures: LZMA2, with or without a delta before it.
+namespace kicad_plot
+
+priv const IS_MATCH: u64 = 0
+priv const IS_REP: u64 = 192
+priv const IS_REP0: u64 = 204
+priv const IS_REP1: u64 = 216
+priv const IS_REP2: u64 = 228
+priv const IS_LONG: u64 = 240
+priv const SLOTS: u64 = 432
+priv const FAR_BITS: u64 = 688
+priv const ALIGN: u64 = 816
+priv const LENGTHS: u64 = 832
+priv const REP_LENGTHS: u64 = 1346
+priv const LETTER_ODDS: u64 = 1860
+
+priv struct Lzma {
+    d: Vec<u8>
+    at: u64 = 0
+    range: u64 = 0
+    code: u64 = 0
+    odds: Vec<u64> = []
+    out: Vec<u8> = []
+    state: u64 = 0
+    reps: [u64; 4] = [0, 0, 0, 0]
+    lc: u64 = 0
+    lp: u64 = 0
+    pb: u64 = 0
+}
+
+priv fn Lzma.bit(mut z: Lzma, i: u64) -> u64 {
+    let p = z.odds[i]
+    let bound = (z.range >> 11) * p
+    let v: u64 = 0
+    if z.code < bound {
+        z.range = bound
+        z.odds[i] = p + ((2048 - p) >> 5)
+    } else {
+        v = 1
+        z.range -= bound
+        z.code -= bound
+        z.odds[i] = p - (p >> 5)
+    }
+    z.fill()
+    v
+}
+
+priv fn Lzma.fill(mut z: Lzma) {
+    if z.range >= 16777216 { return }
+    z.range = z.range << 8
+    z.code = (z.code << 8 | (if z.at < z.d.len() { z.d[z.at].to_u64() } else { 0 })) & 0xffffffff
+    z.at += 1
+}
+
+priv fn Lzma.tree(mut z: Lzma, at: u64, bits: u64) -> u64 {
+    let m: u64 = 1
+    for _ in 0..bits { m = m * 2 + z.bit(at + m) }
+    m - (1u64 << bits)
+}
+
+priv fn Lzma.tree_back(mut z: Lzma, at: u64, bits: u64) -> u64 {
+    let (m, v) = (1u64, 0u64)
+    for i in 0..bits {
+        let b = z.bit(at + m)
+        m = m * 2 + b
+        v = v | b << i
+    }
+    v
+}
+
+priv fn Lzma.length(mut z: Lzma, at: u64, place: u64) -> u64 {
+    if z.bit(at) == 0 { return z.tree(at + 2 + place * 8, 3) }
+    if z.bit(at + 1) == 0 { return 8 + z.tree(at + 130 + place * 8, 3) }
+    16 + z.tree(at + 258, 8)
+}
+
+priv fn Lzma.letter(mut z: Lzma, start: u64) {
+    let n = z.out.len()
+    let before: u64 = if n > start { z.out[n - 1].to_u64() } else { 0 }
+    let at = LETTER_ODDS + 0x300 * (((n - start & (1u64 << z.lp) - 1) << z.lc) + (before >> (8 - z.lc)))
+    let m: u64 = 1
+    if z.state >= 7 {
+        let like: u64 = if n > z.reps[0] { z.out[n - z.reps[0] - 1].to_u64() } else { 0 }
+        while m < 256 {
+            let side = like >> 7 & 1
+            like = like << 1
+            let b = z.bit(at + ((1 + side) << 8) + m)
+            m = m * 2 + b
+            if side != b { break }
+        }
+    }
+    while m < 256 { m = m * 2 + z.bit(at + m) }
+    z.out.push((m & 255).to_u8())
+    z.state = if z.state < 4 { 0 } else if z.state < 10 { z.state - 3 } else { z.state - 6 }
+}
+
+/// Goes on until there are `end` bytes; false where the file is damaged.
+priv fn Lzma.run(mut z: Lzma, end: u64, start: u64) -> bool {
+    while z.out.len() < end {
+        let place = z.out.len() - start & (1u64 << z.pb) - 1
+        let s = z.state
+        if z.bit(IS_MATCH + s * 16 + place) == 0 {
+            z.letter(start)
+            continue
+        }
+        let long: u64 = 0
+        if z.bit(IS_REP + s) == 1 {
+            if z.bit(IS_REP0 + s) == 0 {
+                if z.bit(IS_LONG + s * 16 + place) == 0 {
+                    if z.reps[0] >= z.out.len() - start { return false }
+                    z.state = if s < 7 { 9 } else { 11 }
+                    z.out.push(z.out[z.out.len() - z.reps[0] - 1])
+                    continue
+                }
+            } else {
+                let far = z.reps[1]
+                if z.bit(IS_REP1 + s) == 1 {
+                    far = z.reps[2]
+                    if z.bit(IS_REP2 + s) == 1 {
+                        far = z.reps[3]
+                        z.reps[3] = z.reps[2]
+                    }
+                    z.reps[2] = z.reps[1]
+                }
+                z.reps[1] = z.reps[0]
+                z.reps[0] = far
+            }
+            long = z.length(REP_LENGTHS, place)
+            z.state = if s < 7 { 8 } else { 11 }
+        } else {
+            for i in [3u64, 2, 1] { z.reps[i] = z.reps[i - 1] }
+            long = z.length(LENGTHS, place)
+            z.state = if s < 7 { 7 } else { 10 }
+            let slot = z.tree(SLOTS + (if long > 3 { 3 } else { long }) * 64, 6)
+            let far = slot
+            if slot >= 4 {
+                let bits = (slot >> 1) - 1
+                far = (2 | slot & 1) << bits
+                if slot < 14 { far += z.tree_back(FAR_BITS + far - slot, bits) } else {
+                    let v: u64 = 0
+                    for _ in 0..bits - 4 {
+                        z.range = z.range >> 1
+                        let b: u64 = if z.code >= z.range { 1 } else { 0 }
+                        if b == 1 { z.code -= z.range }
+                        v = v * 2 + b
+                        z.fill()
+                    }
+                    far += (v << 4) + z.tree_back(ALIGN, 4)
+                }
+            }
+            z.reps[0] = far
+        }
+        if z.reps[0] >= z.out.len() - start { return false }
+        for _ in 0..long + 2 {
+            if z.out.len() >= end { return false }
+            z.out.push(z.out[z.out.len() - z.reps[0] - 1])
+        }
+    }
+    true
+}
+
+priv fn long_number(d: [u8], mut at: u64) -> u64 {
+    let (v, shift) = (0u64, 0u64)
+    while at < d.len() && shift < 63 {
+        let b = d[at].to_u64()
+        at += 1
+        v = v | (b & 127) << shift
+        shift += 7
+        if b < 128 { break }
+    }
+    v
+}
+
+/// What an .xz file holds, up to `most` bytes or to where it is damaged.
+fn read_xz(d: [u8], most: u64) -> Vec<u8> {
+    if d.len() < 24 || png_be32(d, 0) != 0xFD377A58 || d[4] != 0x5A || d[5] != 0 { return [] }
+    let check: u64 = [0u64, 4, 4, 4, 8, 8, 8, 16, 16, 16, 32, 32, 32, 64, 64, 64][(d[7] % 16).to_u64()]
+    let at: u64 = 12
+    let all: Vec<u8> = []
+    while at < d.len() && d[at] != 0 && all.len() < most {
+        let head = at + (d[at].to_u64() + 1) * 4
+        if head > d.len() { return all }
+        let flags = d[at + 1].to_u64()
+        at += 2
+        if flags & 64 != 0 { let _ = long_number(d, mut at) }
+        if flags & 128 != 0 { let _ = long_number(d, mut at) }
+        let steps: Vec<u64> = []
+        for _ in 0..flags % 4 + 1 {
+            let (id, size) = (long_number(d, mut at), long_number(d, mut at))
+            if id == 3 && size == 1 && at < d.len() { steps.push(d[at].to_u64() + 1) } else if id != 0x21 { return all }
+            at += size
+        }
+        at = head
+        let z = Lzma { d: d.to_vec() }
+        let whole = z.two(mut at, most)
+        for step in steps { for i in step..z.out.len() { z.out[i] = (z.out[i].to_u64() + z.out[i - step].to_u64() & 255).to_u8() } }
+        for b in z.out { all.push(b) }
+        if !whole { return all }
+        while (at - 12) % 4 != 0 { at += 1 }
+        at += check
+    }
+    all
+}
+
+/// LZMA2: parts that say what they start anew.
+priv fn Lzma.two(mut z: Lzma, mut at: u64, most: u64) -> bool {
+    let start: u64 = 0
+    while at + 3 <= z.d.len() {
+        let c = z.d[at].to_u64()
+        if c == 0 {
+            at += 1
+            return true
+        }
+        let size = jpeg_pair(z.d, at + 1) + 1
+        if c < 128 {
+            if c > 2 || at + 3 + size > z.d.len() { return false }
+            if c == 1 { start = z.out.len() }
+            for i in 0..size { z.out.push(z.d[at + 3 + i]) }
+            at += 3 + size
+            continue
+        }
+        if at + 6 > z.d.len() { return false }
+        let packed = jpeg_pair(z.d, at + 3) + 1
+        let fresh = c >> 5 & 3
+        size += (c & 31) << 16
+        at += 5
+        if fresh == 3 { start = z.out.len() }
+        if fresh > 1 {
+            let p = z.d[at].to_u64()
+            at += 1
+            z.lc = p % 9
+            z.lp = p / 9 % 5
+            z.pb = p / 45
+            if z.lc + z.lp > 4 || z.pb > 4 { return false }
+        }
+        if fresh > 0 || z.odds.is_empty() {
+            z.odds = Vec.filled(LETTER_ODDS + (0x300u64 << (z.lc + z.lp)), 1024)
+            z.state = 0
+            z.reps = [0, 0, 0, 0]
+        }
+        if at + 5 > z.d.len() { return false }
+        z.range = 0xffffffff
+        z.code = png_be32(z.d, at + 1)
+        z.at = at + 5
+        if !z.run(z.out.len() + size, start) { return false }
+        at += packed
+        if z.out.len() > most { return true }
+    }
+    false
+}

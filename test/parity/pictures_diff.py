@@ -7,7 +7,7 @@ Makes small pictures of every kind that KiCad's loader takes (PNG in all its for
 damaged ones, places each on a sheet, and compares the exit code and the SVG of `sch export svg`. Needs Pillow. The
 bridge is off. KICAD_CLI names KiCad's program.
 """
-import base64, io, os, random, re, struct, subprocess, sys, tempfile, zlib
+import base64, io, os, random, re, struct, subprocess, sys, tempfile, tarfile, zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from PIL import Image
@@ -149,7 +149,11 @@ def pictures():
     out["pcx-cut"] = out["pcx"][:-200]; out["ppm-cut"] = out["ppm"][:-100]; out["tga-cut"] = out["tga"][:-100]
     for bits_ in (16, 24, 32): out[f"tga-{bits_}"] = tga(2, bits_, r); out[f"tga-down-{bits_}"] = tga(2, bits_, r, 32)
     out["tga-grey"] = saved(grey, "TGA"); out["tga-grey-see"] = saved(grey.convert("LA"), "TGA")
+    # Made with KiCad's own libtiff and with jpegtran: the rarer ways to pack a TIFF, and JPEG with arithmetic coding.
+    with tarfile.open(Path(__file__).with_name("rare_pictures.tar.xz")) as rare: out.update({f"rare-{Path(m.name).stem}": rare.extractfile(m).read() for m in rare})
     out["webp"] = saved(full, "WEBP", lossless=True); out["webp-lossy"] = saved(full, "WEBP")
+    out["webp-clear"] = saved(clear, "WEBP"); out["webp-clear-lossless"] = saved(clear, "WEBP", lossless=True, exact=True)
+    out["webp-moves"] = saved(full, "WEBP", save_all=True, append_images=[full.rotate(180)], duration=90)
     return out
 
 def tiff_other_end(im):
@@ -244,6 +248,10 @@ def main():
         shown(KICAD, "first", b"", tmp)
         for name, (a, b) in zip(all_, pool.map(lambda n: [shown(e, n, all_[n], tmp) for e in (KICAD, CLI)], all_)):
             why = differs(a, b)
+            # KiCad reads WebP on macOS and Windows only, and draws what libwebp makes of it. So does this one everywhere.
+            if name.startswith("webp") and not a[2]:
+                want, got = (d and Image.open(io.BytesIO(d)).convert("RGBA") for d in (all_[name], b[2]))
+                why = "" if got and want.size == got.size and want.tobytes() == got.tobytes() else "not as libwebp has it"
             # KiCad reads on behind the end of a file. Where that decides, it gives another picture with other memory there.
             loose = why and os.name != "nt" and any(differs(a, shown(KICAD, name, all_[name], tmp, fill)) for fill in ("85", "255"))
             bad += bool(why) and not loose

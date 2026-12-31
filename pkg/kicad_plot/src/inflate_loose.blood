@@ -1,0 +1,214 @@
+/// Unpacks zlib data for libtiff's readers, which take more or less than this data should be. One wants it whole with its
+/// sum right, but lets go what stands behind it and what is too much. Another takes what it needs and looks no further.
+namespace kicad_plot
+
+/// `lent`: how many bytes of nothing may stand for ones that are missing, and `gone` how many have.
+priv struct LooseBits { d: Vec<u8>, at: u64, held: u64 = 0, left: u64 = 0, ended: bool = false, lent: u64 = 0, gone: u64 = 0 }
+
+/// Has so many bits at hand.
+priv fn LooseBits.fill(mut b: LooseBits, n: u64) {
+    while b.left < n {
+        if b.at < b.d.len() {
+            b.held = b.held | b.d[b.at].to_u64() << b.left
+            b.at += 1
+        } else if b.gone < b.lent { b.gone += 1 } else {
+            b.ended = true
+            return
+        }
+        b.left += 8
+    }
+}
+
+priv fn LooseBits.take(mut b: LooseBits, n: u64) -> u64 {
+    b.fill(n)
+    if b.ended { return 0 }
+    let v = b.held & (1u64 << n) - 1
+    b.held = b.held >> n
+    b.left -= n
+    v
+}
+
+/// How many codes each length has, and what they stand for in order.
+priv struct LooseCodes { count: Vec<u64>, values: Vec<u64>, sound: bool }
+
+/// `alone`: a single code may leave the others out.
+priv fn loose_codes(lengths: [u64], alone: bool) -> LooseCodes {
+    let count: Vec<u64> = Vec.filled(16, 0)
+    for n in lengths { count[n] += 1 }
+    let left: i64 = 1
+    let most: u64 = 0
+    for n in 1u64..16 {
+        left = left * 2 - count[n].to_i64()
+        if left < 0 { return LooseCodes { count, values: [], sound: false } }
+        if count[n] > 0 { most = n }
+    }
+    let values: Vec<u64> = []
+    for n in 1u64..16 { for k in 0..lengths.len() { if lengths[k] == n { values.push(k) } } }
+    count[0] = 0
+    LooseCodes { count, values, sound: left == 0 || alone && most < 2 }
+}
+
+priv fn LooseBits.code(mut b: LooseBits, c: LooseCodes) -> Option<u64> {
+    let (code, first, from) = (0u64, 0u64, 0u64)
+    for n in 1u64..16 {
+        code = code | b.take(1)
+        if b.ended { return .None }
+        if code < first + c.count[n] { return .Some(c.values[from + code - first]) }
+        from += c.count[n]
+        first = (first + c.count[n]) * 2
+        code = code * 2
+    }
+    .None
+}
+
+priv const LOOSE_ORDER: [u64; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+/// `ended`: the data came to its end, and its sum stands at `at`. `over`: there was more than wanted, and so many bytes
+/// were there before what went too far.
+priv struct LooseRun { out: Vec<u8>, ended: bool = false, over: Option<u64> = .None, at: u64 = 0 }
+
+/// As much as can be read, up to what is wanted.
+fn inflate_loose(d: [u8], want: u64) -> Vec<u8> {
+    let r = loose_run(d, want, 0)
+    move r.out
+}
+
+/// All that is wanted, or nothing where the data is damaged or too short. This is as libdeflate has it: its last bits may
+/// be missing where they add nothing that is wanted.
+fn inflate_whole(d: [u8], want: u64) -> Vec<u8> {
+    if d.len() < 6 { return [] }
+    let r = loose_run(d[0..d.len() - 4], want, 8)
+    if r.over is .Some(n) {
+        let out = r.out.clone()
+        filled_up(mut out, n)
+        filled_up(mut out, want)
+        return out
+    }
+    if !r.ended || r.out.len() != want { return [] }
+    let sum: u64 = 0
+    for k in 0..4 { sum = sum * 256 + d[r.at + k].to_u64() }
+    if sum != adler(r.out) { return [] }
+    move r.out
+}
+
+priv fn loose_run(d: [u8], want: u64, lent: u64) -> LooseRun {
+    let out: LooseRun = LooseRun { out: [] }
+    if d.len() < 2 || d[0] & 15 != 8 || d[0] >> 4 > 7 || (d[0].to_u64() * 256 + d[1].to_u64()) % 31 != 0 || d[1] & 32 != 0 { return out }
+    let far_most = 256u64 << (d[0] >> 4).to_u64()
+    let b = LooseBits { d: d.to_vec(), at: 2, lent }
+    let last = false
+    while !last {
+        last = b.take(1) == 1
+        let how = b.take(2)
+        if b.ended || how == 3 { return out }
+        if how == 0 {
+            if b.gone > b.left / 8 { return out }
+            b.at = b.at + b.gone - b.left / 8
+            b.held = 0
+            b.left = 0
+            b.gone = 0
+            b.lent = 0
+            let n = b.take(16)
+            let other = b.take(16)
+            if b.ended || n + other != 0xffff { return out }
+            if out.out.len() + n > want { out.over = .Some(out.out.len()) }
+            for _ in 0..n {
+                if b.at >= b.d.len() || out.out.len() >= want { return out }
+                out.out.push(b.d[b.at])
+                b.at += 1
+            }
+            b.lent = lent
+            continue
+        }
+        let lengths: Vec<u64> = []
+        let many: u64 = 288
+        if how == 1 {
+            for k in 0u64..288 { lengths.push(if k < 144 { 8 } else if k < 256 { 9 } else if k < 280 { 7 } else { 8 }) }
+            for _ in 0..32 { lengths.push(5) }
+        } else {
+            many = b.take(5) + 257
+            let fars = b.take(5) + 1
+            let given = b.take(4) + 4
+            if b.ended || many > 286 || fars > 30 { return out }
+            let own: Vec<u64> = Vec.filled(19, 0)
+            for k in 0..given { own[LOOSE_ORDER[k]] = b.take(3) }
+            let c = loose_codes(own, false)
+            if b.ended || !c.sound { return out }
+            while lengths.len() < many + fars {
+                let v = b.code(c) ?? return out
+                if v < 16 {
+                    lengths.push(v)
+                    continue
+                }
+                if v == 16 && lengths.is_empty() { return out }
+                let same = if v == 16 { lengths[lengths.len() - 1] } else { 0 }
+                let times = if v == 16 { 3 + b.take(2) } else if v == 17 { 3 + b.take(3) } else { 11 + b.take(7) }
+                if b.ended || lengths.len() + times > many + fars { return out }
+                for _ in 0..times { lengths.push(same) }
+            }
+            if lengths[256] == 0 { return out }
+        }
+        let codes = loose_codes(lengths[0..many], true)
+        let fars = loose_codes(lengths[many..lengths.len()], true)
+        if !codes.sound || !fars.sound { return out }
+        loop {
+            // libdeflate takes this much before each code, and so runs out sooner than it has to.
+            if lent > 0 { b.fill(56) }
+            if b.ended { return out }
+            let v = b.code(codes) ?? return out
+            if v == 256 { break }
+            if v < 256 {
+                if out.out.len() >= want {
+                    out.over = .Some(want)
+                    return out
+                }
+                out.out.push(v.to_u8())
+                continue
+            }
+            if v > 285 { return out }
+            let k = v - 257
+            let extra: u64 = if k < 8 || k == 28 { 0 } else { k / 4 - 1 }
+            let length = (if k < 8 { 3 + k } else if k == 28 { 258 } else { (4 + k % 4 << extra) + 3 }) + b.take(extra)
+            let q = b.code(fars) ?? return out
+            if q > 29 { return out }
+            let more: u64 = if q < 4 { 0 } else { q / 2 - 1 }
+            let far = (if q < 4 { 1 + q } else { (2 + q % 2 << more) + 1 }) + b.take(more)
+            if b.ended || far > out.out.len() || far > far_most { return out }
+            if out.out.len() + length > want { out.over = .Some(out.out.len()) }
+            for _ in 0..length {
+                if out.out.len() >= want { return out }
+                out.out.push(out.out[out.out.len() - far])
+            }
+        }
+    }
+    if b.gone > b.left / 8 { return out }
+    out.ended = true
+    // Whole bytes that were taken too early are given back.
+    out.at = b.at + b.gone - b.left / 8
+    out
+}
+
+test "unpacks what is whole of zlib data, whatever follows or lacks" {
+    for (n, kinds) in [(0u64, 1u64), (1, 256), (700, 3), (5000, 256), (70000, 7)] {
+        let raw = noise_bytes(n, kinds)
+        let packed = zlib_pack(raw, 4096, 15, false).view_of().to_vec()
+        assert inflate_loose(packed, n) == raw
+        assert inflate_loose(packed, n + 9) == raw
+        assert inflate_loose(packed, n / 2) == raw[0..n / 2].to_vec()
+        let longer = packed.clone()
+        for v in [1u8, 2, 3] { longer.push(v) }
+        assert inflate_loose(longer, n) == raw
+        assert inflate_whole(packed, n) == raw && inflate_whole(longer, n) == raw
+        assert inflate_whole(packed, n + 1).is_empty() && (n == 0 || inflate_whole(packed[0..packed.len() - 5], n).is_empty())
+        let hurt = packed.clone()
+        hurt[packed.len() - 2] = hurt[packed.len() - 2] ^ 1
+        assert inflate_whole(hurt, n).is_empty() && inflate_loose(hurt, n) == raw
+        if kinds == 7 { assert inflate_whole(packed, n - 7)[0..n - 300] == raw[0..n - 300] }
+        // A part that is kept as it is and is too long is left out as a whole.
+        if kinds == 256 && n > 1 { assert inflate_whole(packed, n - 7) == Vec.filled(n - 7, 0) }
+        for cut in [0u64, 1, 2, packed.len() / 3, packed.len() * 2 / 3] {
+            let some = inflate_loose(packed[0..std.num.min(cut, packed.len())], n)
+            assert some.len() <= n && some == raw[0..some.len()].to_vec()
+        }
+    }
+}
