@@ -446,3 +446,7 @@ mod tests {
         assert!(super::found(b"").is_err());
     }
 }
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[path = "stop_window_tests.rs"]
+mod stop_window_tests;
