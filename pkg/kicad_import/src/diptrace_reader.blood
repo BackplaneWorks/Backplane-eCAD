@@ -56,31 +56,34 @@ fn Dip.skip(mut r: Dip, n: u64) fails { Broken } { r.need(n)?; r.at += n }
 fn Dip.int3(mut r: Dip) -> i64 fails { Broken } { r.need(3)?; let v = r.at3(r.at); r.at += 3; v }
 fn Dip.int4(mut r: Dip) -> i64 fails { Broken } { r.need(4)?; let v = r.at4(r.at); r.at += 4; v }
 
-/// What stands for a text that KiCad cannot turn into letters.
-const DIP_ODD: str = "\u{ffff}"
+/// What a text begins with that KiCad reads but cannot write: two low halves of a letter make one past the last there is.
+/// KiCad tells such texts apart, and writes every one as an empty text.
+const DIP_ODD: str = "\0\u{ffff}"
 /// A text as KiCad writes it, which is up to a letter that is none.
-fn dip_seen(s: str) -> str fails { Broken } {
-    if s == DIP_ODD { fail broken("") }
+fn dip_seen(s: str) -> str {
     for i in 0..s.len() { if s.byte(i) == 0 { return s[0..i].clone() } }
     s.clone()
 }
 
-/// Letters of two bytes.
+/// Letters of two bytes. A text with half a letter is an empty one.
 fn Dip.wide_text(r: Dip, at: u64, count: u64) -> str {
     let out = std.bytes.Bytes.new()
+    let odd = false
     let i: u64 = 0
     while i < count {
         let c = r.at2(at + 2 * i)
         i += 1
         if c >= 0xd800 && c <= 0xdfff {
             let next = if i < count { r.at2(at + 2 * i) } else { 0 }
-            if c >= 0xdc00 || next < 0xdc00 || next > 0xdfff { return DIP_ODD.clone() }
+            if next < 0xdc00 || next > 0xdfff { return "" }
             i += 1
+            if c >= 0xdc00 { odd = true; out.push_str("$c $next "); continue }
             c = 0x10000 + ((c - 0xd800) << 10) + (next - 0xdc00)
         }
         out.push_str(letter_or_nul(c))
     }
-    out.into_str_lossy()
+    let text = out.into_str_lossy()
+    if odd { "$DIP_ODD$text" } else { text }
 }
 fn letter_or_nul(c: u64) -> str { if c == 0 { "\0" } else { letter(c) } }
 
@@ -150,7 +153,7 @@ fn Dip.net_name(mut r: Dip) -> Option<str> {
     let bytes = if old { count } else { 2 * count }
     if r.at + head + bytes > r.d.len() { return .None }
     let out = if old { r.narrow_text(r.at + 3, count) } else { r.wide_text(r.at + 2, count) }
-    if out != DIP_ODD { for i in 0..out.len() { let c = out.byte(i); if c < 32 && c != 9 && c != 10 && c != 13 { return .None } } }
+    if !out.starts_with(DIP_ODD) { for i in 0..out.len() { let c = out.byte(i); if c < 32 && c != 9 && c != 10 && c != 13 { return .None } } }
     r.at += head + bytes
     .Some(out)
 }
@@ -312,11 +315,13 @@ fn Dip.read_rules(mut r: Dip) fails { Broken } {
 }
 
 test "numbers and texts of a DipTrace file" {
-    let d: Vec<u8> = [0x0f, 0x42, 0x41, 0x3b, 0x9a, 0xca, 0x00, 0, 2, 0, 65, 0, 233, 0, 1, 0xd8, 0]
+    let d: Vec<u8> = [0x0f, 0x42, 0x41, 0x3b, 0x9a, 0xca, 0x00, 0, 2, 0, 65, 0, 233, 0, 1, 0xd8, 0, 0, 2, 0xdc, 5, 0xdc, 6]
     let r = Dip { d, version: 45, low: pt(0, 0), high: pt(0, 0) }
     assert r.int3()? == 1 && r.int4()? == 0
     assert r.shown_text(7) is .Some(s) && s == "Aé"
     assert r.text()? == "Aé" && r.at == 13
-    assert r.text()? == DIP_ODD
+    assert r.text()? == ""
+    let two = r.text()?
+    assert two == "${DIP_ODD}56325 56326 " && dip_seen(two) == ""
     assert (try r.int3()).ok().is_none() && dip_hex(0x1f) == "0x00001F" && dip_hex(0x1234567) == "0x1234567"
 }

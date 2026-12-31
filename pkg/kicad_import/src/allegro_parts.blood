@@ -232,7 +232,7 @@ fn AlgBoard.pad(mut o: AlgBoard, s: AlgBlock, name: str, net: u64, back: bool) -
 /// Turns a pad over, top to bottom.
 fn Pad.flip(mut p: Pad, copper: i64) {
     let metal = p.layers.both(ALL_COPPER)
-    p.layers = p.layers.less(metal).over(copper).either(if metal.same(ALL_COPPER) { metal } else { metal.over_on(copper) })
+    p.layers = p.layers.less(metal).over(copper).either(if metal.same(ALL_COPPER) && copper <= 32 { metal } else { metal.over_on(copper) })
     for i in 0..p.lands.len() {
         p.lands[i].offset.y = -p.lands[i].offset.y
         for k in 0..p.lands[i].parts.len() { p.lands[i].parts[k] = p.lands[i].parts[k].over() }

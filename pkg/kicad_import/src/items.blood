@@ -34,7 +34,10 @@ fn is_inner(layer: i64) -> bool { layer >= IN1_CU && layer % 2 == 0 }
 pub struct Layers { low: u64, high: u64 }
 
 const NO_LAYERS: Layers = Layers { low: 0, high: 0 }
-const ALL_COPPER: Layers = Layers { low: 0x5555555555555555, high: 1 }
+/// What KiCad means by all copper: 32 layers, the inner ones down to In30.Cu.
+const ALL_COPPER: Layers = Layers { low: 0x5555555555555555, high: 0 }
+/// Every layer of copper that has a number.
+const ANY_COPPER: Layers = Layers { low: 0x5555555555555555, high: 0x5555555555555555 }
 
 fn layers_of(ids: [i64]) -> Layers {
     let out = NO_LAYERS
@@ -64,6 +67,9 @@ fn Layers.list(s: Layers) -> Vec<i64> {
 fn Layers.count(s: Layers) -> u64 { s.list().len() }
 
 /// The copper of a board of `n` layers, front to back.
+/// KiCad has numbers for this many and no more: it never ends on a board with more.
+const TOO_MANY_LAYERS: str = "The board has more than 64 copper layers, which KiCad boards cannot have."
+
 /// In30.Cu, the last inner layer in KiCad's masks of copper.
 const DEEPEST: i64 = 62
 
@@ -216,6 +222,9 @@ pub struct Dimension {
 /// A layer of copper and what lies under it: how thick each sheet is, what it is of, and how it behaves.
 pub struct Ply { copper: i64, core: bool = false, under: Vec<(i64, str, f64, f64)> = [] }
 
+/// The nearest whole number that KiCad's 32 bits hold.
+fn fit_number(v: f64) -> i64 { nearest(std.f64.max(-2147483648.0, std.f64.min(v, 2147483647.0))) }
+
 /// The footprint's own coordinates of a point on the board.
 fn Foot.inside(f: Foot, p: kicad_plot.P) -> kicad_plot.P {
     // KiCad goes by the place on the board once, where a turned point falls between two nanometres.
@@ -225,7 +234,7 @@ fn Foot.inside(f: Foot, p: kicad_plot.P) -> kicad_plot.P {
 
 fn Foot.seen_from(f: Foot, p: kicad_plot.P) -> kicad_plot.P {
     let v = kicad_plot.spin(kicad_plot.PF { x: (p.x - f.at.x).to_f64(), y: (p.y - f.at.y).to_f64() }, -f.angle)
-    pt(nearest(v.x), nearest(v.y))
+    pt(fit_number(v.x), fit_number(v.y))
 }
 
 /// Where a text box from `at` of the size `room` begins as its part sees it: its sides stay upright and only its middle turns.

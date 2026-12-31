@@ -36,13 +36,13 @@ fn dip_depth(layer: i64) -> i64 { if layer == F_CU { 0 } else if layer == B_CU {
 fn DipBoard.set_layers(mut o: DipBoard) fails { Broken } {
     let n = std.num.max(2, o.layers.len().to_i64())
     o.b.copper = n + n % 2
-    if o.b.copper > 32 { fail broken("") }
+    if o.b.copper > 64 { fail broken(TOO_MANY_LAYERS) }
     o.b.enabled = o.b.enabled.either(layers_of(copper_of(o.b.copper)))
     let on = o.b.enabled
     for l in o.layers {
         let to = o.layer(l.id)
         if to < 0 { continue }
-        if on.has(to) && !l.name.is_empty() && !l.name.contains("\"") { o.b.names.insert(to, l.name.clone()) }
+        if on.has(to) && !l.name.is_empty() && !l.name.contains("\"") { o.b.names.insert(to, dip_seen(l.name)) }
         o.b.enabled.put(to)
     }
 }
@@ -105,7 +105,7 @@ fn DipBoard.set_nets(mut o: DipBoard, nets: [DipNet]) fails { Broken } {
     let named: Map<str, u64> = Map.new()
     for n in nets {
         let name = if n.name.is_empty() { "DipTrace_Net_${n.id}" } else { n.name.clone() }
-        let seen = dip_seen(name)?
+        let seen = dip_seen(name)
         let k = named.lookup(name) ?? { let k = o.b.nets.len(); o.b.nets.push(seen.clone()); named.insert(name.clone(), k); k }
         if !o.nets.contains(n.id) { o.nets.insert(n.id, k) }
     }
@@ -210,9 +210,9 @@ fn DipPart.draw(c: DipPart, mut f: Foot) {
 }
 
 fn DipBoard.part(mut o: DipBoard, c: DipPart) fails { Broken } {
-    let f = blank_foot(dip_seen(c.pattern)?, dip_place(c.at), F_FAB)
-    f.reference.text = dip_seen(c.name)?
-    f.value.text = dip_seen(c.value)?
+    let f = blank_foot(dip_seen(c.pattern), dip_place(c.at), F_FAB)
+    f.reference.text = dip_seen(c.name)
+    f.value.text = dip_seen(c.value)
     for i in 0..c.pads.len() { f.pads.push(o.pad(c.pads[i], if i > 0 { .Some(c.pads[i - 1].clone()) } else { .None })) }
     for h in c.holes {
         let size = dip_mm(std.num.max(h.size, h.drill))
@@ -252,7 +252,7 @@ fn DipBoard.text(mut o: DipBoard, w: DipWords) fails { Broken } {
     let layer = dip_layer(w.layer)
     let at = dip_place(pt((w.a.x + w.b.x) / 2, (w.a.y + w.b.y) / 2))
     let high = size_of(dip_mm(kept_int(w.b.y - w.a.y)))
-    o.b.words.push(plain_words(dip_seen(w.text)?, if layer < 0 { F_SILK } else { layer }, at, if high > 0 { text_size(high) } else { 1000000 }, if w.line > 0 { dip_mm(w.line) } else { 150000 }))
+    o.b.words.push(plain_words(dip_seen(w.text), if layer < 0 { F_SILK } else { layer }, at, if high > 0 { text_size(high) } else { 1000000 }, if w.line > 0 { dip_mm(w.line) } else { 150000 }))
 }
 
 fn dip_via(at: kicad_plot.P, size: i64, drill: i64, kind: u64, net: u64) -> Via {
@@ -422,7 +422,6 @@ pub fn read_diptrace(move d: Vec<u8>) -> Board fails { Broken } {
     dip_join(mut parts, nets)
     let o = DipBoard { b: Board.new(), layers: r.layers.clone(), nets: Map.new() }
     o.b.pro.omit_meta_filename = true
-    for i in 0..o.layers.len() { o.layers[i].name = dip_seen(o.layers[i].name)? }
     o.b.thick = 1600000
     o.set_layers()?
     if !r.ways.is_empty() {
@@ -438,6 +437,11 @@ pub fn read_diptrace(move d: Vec<u8>) -> Board fails { Broken } {
     o.zones(zones, r)
     o.b.dru = o.rules(zones)
     o.b.name_layers()
+    // KiCad's report has all of a name that its board has only up to a letter that is none.
+    for l in o.layers {
+        if !l.name.contains("\0") || l.name.contains("\"") || l.name.starts_with(DIP_ODD) { continue }
+        for i in 0..o.b.layer_names.len() { if o.b.layer_names[i].1 == o.layer(l.id) { o.b.layer_names[i].0 = l.name.clone() } }
+    }
     o.b.clone()
 }
 

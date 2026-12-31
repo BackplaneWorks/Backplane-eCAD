@@ -34,6 +34,14 @@ own = {
     'names': H + ''.join(part(f'R{i}', n, n) for i, n in enumerate(('a:b', 'a/b', 'a b', '"q"', '\u00b5\u00e9', 'x\\y', '${REFERENCE}', '{x}'))) + item('FS', '1 2 50 0 5 7', '\u00c4 "b" ${x} \\n') + E, 'numbers': H + item('FT', '1e2 .5 3.7x abc 5. 1x') + item('FT', '-1 +2 3 4 -5 01') + item('FT', '1 2 3 4 1e3 6.9') + item('FT\t', ' \t1  2\t3 4 5 6 7') + E,
     'short': H + ''.join(item('F' + k, '1 2') for k in 'TAVPFS') + 'NETDEF', 'blank': '\n\n# x\n  \n' + H, 'late': '# x\n' * 1022 + H, 'too_late': '# x\n' * 1025 + H, 'other': 'PCB FILE 6\n', 'only': H, 'empty': '', 'twice': H + H + item('ft', '1 2 3 4 5 1') + item('FT', '1 2 3 4 5 1') + E + item('FT', '1 2 3 4 5 1'), 'deep': H + item('FT', '1 2 3 4 5 3') + part(items=[item('CT', '1 2 3 4 5 10')]) + E, 'low': H + item('FT', '-100 -200 30 -40 5 1') + E,
 }
+def spread(a, b): return (item('FT', f'{a} {b} 100 200 10 1') + item('FT', f'{a} {b} 100 200 10 7') + item('FA', f'{a} {b} 50 3 8 7') + item('FA', f'{a} {b} 50 15 8 7') + item('FA', f'{a} {b} 50 7 8 1') + item('FV', f'{a} {b} 50 28')
+    + pad(a, b, 60, 60, 1, 30, 13, 1, k='FP') + item('FF', f'{a} {b} 300 400 1') + item('FF', f'{a} {b} 300 400 7') + item('FS', f'{a} {b} 40 1 10 7', 'far') + part(at=f'{a} {b} 1 1', items=[pad(a, b, 60, 60, 2, 30, 13, 1), item('CT', f'{a} {b} 5 5 5 7')]))
+# Numbers at and beyond the edge of KiCad's 32 bits, and those that only C reads as numbers.
+for v in ('31000', '42300', '84000', '84546.5', '84700', '90000', '170000', '1e9', '1e300', '1e999'):
+    for sign in ('', '-'): own[f'far_x{sign}{v}'] = H + spread(sign + v, 100) + E; own[f'far_y{sign}{v}'] = H + spread(100, sign + v) + E
+for v in ('inf', '-inf', 'infinityx', 'INF', 'infi', 'nan', '-nan', 'nan(12)', '0x10', '0x1.8p3', '-0X1Fp-2', '0xg', '0x', '0x1p', '1e999', '-1e999', '1e-400', '1e-310', '2e308', '1e308'):
+    own[f'word_{v}'] = H + item('FT', f'{v} 100 200 300 10 1') + item('FT', f'5 {v} 200 300 10 7') + item('FV', f'100 100 {v} 28') + item('FA', f'10 10 {v} 3 5 7') + E
+own['far_sizes'] = H + item('FV', '100 100 90000 28') + item('FV', '100 100 50 90000') + item('FT', '1 2 3 4 90000 1') + item('FA', '10 10 90000 3 5 7') + item('FA', '10 10 90000 15 5 7') + item('FP', '5 5 90000 90000 1 90000 1 13', 1) + item('FS', '5 5 90000 0 90000 7', 'x') + E
 boards.update(own)
 
 files = []
@@ -42,7 +50,7 @@ def put(name, d):
 if SEED == 1:
     for k, d in boards.items(): put(k, d)
 r = random.Random(SEED)
-names = sorted(k for k in boards if len(boards[k]) < 20000)
+names = sorted(k for k in boards if len(boards[k]) < 20000 and not k.startswith(('far_', 'word_')))
 for i in range(N):
     k = names[i % len(names)]; rows = boards[k].split('\n')
     for _ in range(r.choice([1, 1, 2, 5])):

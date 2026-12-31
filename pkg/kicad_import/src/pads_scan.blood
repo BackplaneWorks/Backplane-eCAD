@@ -109,6 +109,36 @@ fn int_or(word: str, other: i64) -> i64 {
 /// The number a word starts with.
 fn start_real(word: str, other: f64) -> f64 { let v = number_at(word); if v.1 == 0 { other } else { v.0 } }
 
+/// The number that C reads at the start of a word: also without end, one that is none, or by sixteens. Nothing where there is
+/// no number, or a decimal one too large or too small for its full digits.
+fn c_real(word: str) -> Option<f64> {
+    let start: u64 = 0
+    while start < word.len() && is_gap(word.byte(start)) { start += 1 }
+    let s = word[start..word.len()].clone()
+    let minus = s.starts_with("-")
+    let from: u64 = if minus || s.starts_with("+") { 1 } else { 0 }
+    let low = all_small(s[from..s.len()].clone())
+    let sign = if minus { -1.0 } else { 1.0 }
+    let most = 1e308
+    if low.starts_with("inf") { return .Some(sign * (most * 10.0)) }
+    if low.starts_with("nan") { return .Some(most * 10.0 - most * 10.0) }
+    if low.starts_with("0x") {
+        let end = low.len()
+        while end > 2 { if easy_hex(low[0..end].clone(), 2) is .Some(v) { return .Some(sign * v) }; end -= 1 }
+        return .Some(sign * 0.0)
+    }
+    let (v, n) = number_at(s)
+    if n == 0 || !std.f64.is_finite(v) { return .None }
+    if std.f64.abs(v) < 2.2250738585072014e-308 {
+        for i in 0..n {
+            let c = s.byte(i)
+            if c == 'e' || c == 'E' { break }
+            if c >= '1' && c <= '9' { return .None }
+        }
+    }
+    .Some(v)
+}
+
 fn only_digits(s: str) -> bool {
     for i in 0..s.len() { if !is_digit(s.byte(i)) { return false } }
     !s.is_empty()

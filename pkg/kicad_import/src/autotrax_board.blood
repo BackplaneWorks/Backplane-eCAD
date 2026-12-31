@@ -20,9 +20,13 @@ fn RealBox.holds(b: RealBox, o: RealBox) -> bool {
 /// `top` is the height that becomes KiCad's zero; `keepout` the layer that keepouts of the board are drawn on.
 struct TraxBoard { b: Board, top: i64 = 0, keepout: i64 = USER_1, targets: u64 = 0, off: u64 = 0, planes: u64 = 0, lost: u64 = 0 }
 
-fn mils(v: f64) -> i64 { nearest(v * 25400.0) }
+/// KiROUND: the nearest number that 32 bits hold, and 0 for what is none.
+fn mils(v: f64) -> i64 {
+    let n = v * 25400.0
+    if n != n { 0 } else { fit_number(n) }
+}
 fn at_least(v: i64, least: i64) -> i64 { if v < least { least } else { v } }
-fn TraxBoard.spot(o: TraxBoard, x: f64, y: f64) -> kicad_plot.P { pt(mils(x), o.top - mils(y)) }
+fn TraxBoard.spot(o: TraxBoard, x: f64, y: f64) -> kicad_plot.P { wrapped(pt(mils(x), o.top - mils(y))) }
 
 fn TraxBoard.layer(o: TraxBoard, k: i64, part: bool) -> i64 {
     match k {
@@ -102,7 +106,7 @@ fn TraxBoard.put(mut o: TraxBoard, q: TraxItem, mut f: Foot, part: bool) {
         // A part has a pad in its place.
         if part { let p = q.clone(); p.kind = Trax.Pad; p.code = 1; p.layer = 13; o.pad(p, mut f, part); return }
         let drill = at_least(mils(q.drill), 1)
-        o.b.vias.push(Via { at: o.spot(q.x, q.y), size: at_least(mils(q.u), drill + 2), drill, from: F_CU, to: B_CU, kind: 0, net: 0, locked: false, tent_front: false, tent_back: false, mode: 0, sizes: [], usual_tents: true })
+        o.b.vias.push(Via { at: o.spot(q.x, q.y), size: at_least(mils(q.u), kept_int(drill + 2)), drill, from: F_CU, to: B_CU, kind: 0, net: 0, locked: false, tent_front: false, tent_back: false, mode: 0, sizes: [], usual_tents: true })
         return
     }
     if q.kind == Trax.Text {
@@ -118,7 +122,7 @@ fn TraxBoard.put(mut o: TraxBoard, q: TraxItem, mut f: Foot, part: bool) {
     if q.kind == Trax.Arc {
         let c = o.spot(q.x, q.y)
         for s in trax_spans(q.code) {
-            if s.1 >= 360.0 { out.push(Drawn { layer, form: Form.Circle, a: c, m: c, b: pt(c.x + mils(q.u), c.y), width }); continue }
+            if s.1 >= 360.0 { out.push(Drawn { layer, form: Form.Circle, a: c, m: c, b: wrapped(pt(c.x + mils(q.u), c.y)), width }); continue }
             let (a, m, b) = (q.rim(s.0), q.rim(s.0 + s.1 / 2.0), q.rim(s.0 + s.1))
             let d = Drawn { layer, form: Form.Arc, a: c, m: c, b: c, width }
             d.set_arc(o.spot(a.0, a.1), o.spot(m.0, m.1), o.spot(b.0, b.1))

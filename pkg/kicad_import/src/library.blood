@@ -37,7 +37,7 @@ fn Layers.over(s: Layers, copper: i64) -> Layers {
 fn Layers.over_on(s: Layers, copper: i64) -> Layers { s.less(s.on(copper)).either(s.on(copper).over(copper)) }
 
 /// The layers a board with that much copper has.
-fn Layers.on(s: Layers, copper: i64) -> Layers { s.less(ALL_COPPER).either(s.both(layers_of(copper_of(copper)))) }
+fn Layers.on(s: Layers, copper: i64) -> Layers { s.less(ANY_COPPER).either(s.both(layers_of(copper_of(copper)))) }
 
 fn sided(k: i64) -> bool { is_copper(k) || (k >= 1 && k <= 15) || (k >= B_YARD && k <= F_FAB) }
 

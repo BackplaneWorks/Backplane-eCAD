@@ -330,7 +330,7 @@ fn allowed(no: bool) -> str { if no { "not_allowed" } else { "allowed" } }
 
 fn Sheet.zone(mut s: Sheet, z: Zone, f: Option<Foot>, on: Layers, nets: [str], id: str = "") {
     let layers = z.layers.both(on)
-    let copper = z.layers.both(ALL_COPPER).count() > 0
+    let copper = z.layers.both(ANY_COPPER).count() > 0
     s.put("(zone")
     if copper && !z.rule && z.net > 0 { s.put("(net ${quoted(nets[z.net])})") }
     if z.locked { s.put("(locked yes)") }

@@ -35,7 +35,18 @@ own = {
     'no_page': 'PCB["a" 1 ]\n', 'page_small': 'PCB["a" 10 -5]\n', 'page_old': 'PCB("a" 6000 5000)\n', 'page_huge': 'PCB["a" 90000000 5000]\n', 'page_two': 'PCB["a" 90000 5000]\nPCB["a" 5000 70000]\n',
     'bad_via': 'Via[1 2 3]\n', 'bad_part': 'Element["" 1 2]\n(\n)\n', 'bad_number': 'Via[a 2 3 4 5 6 7 8]\n', 'bad_unit': layer(1, 'top', 'Line[mm 0 1 1 1 1 ""]'), 'open_end': 'Layer(1 "top")\n(\n Line[1 2 3 4 5 6 ""]\n', 'late': '\n' * 19, 'too_late': '\n' * 20, 'far': layer(1, 'top', 'Line[9e6 0 1e9 1 1 1 ""]') + 'Via[1e7 -1e8 3000 1 1 1 "" ""]\n',
 }
-for n in range(1, 34): own[f'copper_{n}'] = layer(n, 'x', 'Line[0 0 10000 5000 1000 2000 ""]') + part(PINS[0], PADS[0]) + 'Via[1000 2000 3000 2000 0 1500 "" ""]\n'
+# KiCad has numbers for 64 layers of copper, and never ends on a board with more.
+for n in (*range(1, 35), 40, 50, 63, 64): own[f'copper_{n}'] = layer(n, 'x', 'Line[0 0 10000 5000 1000 2000 ""]') + part(PINS[0], PADS[0]) + 'Via[1000 2000 3000 2000 0 1500 "" ""]\n'
+for n in (33, 34, 47, 64): own[f'copper_all_{n}'] = ''.join(layer(i, 'top' if i == 1 else 'bottom' if i == n else f'inner{i}', f'Line[{100 * i} 100 {100 * i} 5000 1000 2000 ""]') for i in range(1, n + 1)) + part(PINS[0], PADS[0]) + 'Via[1000 2000 3000 2000 0 1500 "" ""]\n'
+def spread(a, b, m=''): return (layer(1, 'top', f'Line[{a} {b} 9000{m} 5000{m} 1000 2000 ""]', f'Arc[{a} {b} 4000 4000 1000 2000 0 90 ""]', f'Text[{a} {b} 0 100 "far" ""]') + layer(4, 'silk', f'Line[{a} {b} 9000 5000 1000 2000 ""]', f'Arc[{a} {b} 4000 4000 1000 2000 0 90 ""]', f'Arc[{a} {b} 4000 4000 1000 2000 0 360 ""]')
+    + layer(2, 'bottom', f'Polygon("clearpoly")\n(\n x [{a} {b}]\n x [9000 200]\n x [9000 5000]\n)') + f'Via[{a} {b} 3000 2000 0 1500 "" ""]\n' + part(PINS[0], PADS[2], SHAPES[0], SHAPES[1], head=f'Element["" "d" "R1" "10k" {a} {b} 0 0 0 100 ""]')
+    + part(f'Pin[{a} {b} 6000 2000 7000 3000 "a" "1" ""]', f'Pad[{a} {b} 0 0 3000 2000 4000 "n" "2" ""]', f'ElementLine[{a} {b} 10000 5000 1000]', f'ElementArc[{a} {b} 1500 1500 0 90 1000]'))
+# Numbers at and beyond the edge of KiCad's 32 bits, and those that only C reads as numbers.
+for v in ('3900000', '4300000', '8400000', '8454650', '8470000', '9000000', '17000000', '1e9', '1e300', '999mm', '1500mm', '2147.4mm', '2200mm', '90000mil'):
+    for s in ('', '-'): own[f'far_x{s}{v}'] = spread(s + v, 100); own[f'far_y{s}{v}'] = spread(100, s + v)
+for v in ('inf', '-inf', 'infinityx', 'INFmm', 'nan', '-nan', 'nan(12)', '0x10', '0x1.8p3', '-0X1Fp-2', '0x10mil', '0xg', '0x', '0x1p', '" 5"', '"\t-7mm"', '1e999', '-1e999', '1e-400', '1e-310', '4e-324', '2e308', '1e308'):
+    own[f'word_{re.sub(chr(34) + "|[(]|[)]|.t| ", "_", v)}'] = layer(1, 'top', f'Line[{v} 100 9000 5000 1000 2000 ""]', f'Line[50 60 9000 5000 {v} 2000 ""]') + part(f'Pin[{v} 7 6000 2000 7000 3000 "a" "1" ""]')
+own['far_sizes'] = 'Via[1 2 9000000 2000 0 9000000 "" ""]\n' + part('Pin[1 2 9000000 9000000 -9000000 9000000 "a" "1" ""]', 'Pad[1 2 3 4 9000000 9000000 -9000000 "n" "2" ""]', 'Pad[-8000000 0 8000000 0 3000 2000 4000 "n" "3" ""]', 'ElementArc[5 5 9000000 9000000 0 90 1000]', 'ElementArc[5 5 9000000 9000000 0 360 1000]')
 for k, v in own.items(): boards[k] = v + H if k in ('late', 'too_late') else v if k.startswith(('page', 'no_page')) else H + v
 
 files = []
@@ -47,7 +58,7 @@ KEPT = [k for k in boards if k not in own]
 if SEED == 1:
     for k, d in boards.items(): put(k, d)
 r = random.Random(SEED)
-names = sorted(k for k in boards if len(boards[k]) < 90000 and not k.startswith('copper_'))
+names = sorted(k for k in boards if len(boards[k]) < 90000 and not k.startswith(('copper_', 'far_', 'word_')))
 for i in range(N):
     k = names[i % len(names)]; rows = boards[k].split('\n')
     for _ in range(r.choice([1, 1, 1, 3])):
