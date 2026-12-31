@@ -474,4 +474,70 @@ mod tests {
         });
         assert!(done.get());
     }
+
+    #[test]
+    #[ignore = "requires isolated X display"]
+    fn footprint_outset_other_layer_and_delete_originals_in_window() {
+        crate::window_test::on_main(footprint_outset_other_layer_and_delete_originals)
+    }
+
+    fn footprint_outset_other_layer_and_delete_originals() {
+        use gpui::{AppContext, Application, WindowOptions};
+        use std::{cell::Cell, rc::Rc};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().canonicalize().unwrap().join("outset.kicad_mod");
+        std::fs::write(
+            &path,
+            "(footprint \"outset\" (version 20241229) (generator \"pcbnew\") (layer \"F.Cu\")\n\
+             \t(fp_rect (start -1 -1) (end 1 1) (stroke (width 0.1) (type solid)) (fill no) (layer \"F.Fab\"))\n\
+             )\n",
+        )
+        .unwrap();
+
+        let done = Rc::new(Cell::new(false));
+        let ended = done.clone();
+        Application::new().with_assets(crate::ui::icons::Assets).run(move |cx| {
+            let made = Rc::new(std::cell::RefCell::new(None));
+            let (keep, fp_path) = (made.clone(), path.clone());
+            cx.open_window(WindowOptions::default(), |_window, cx| {
+                let doc = LibDoc::open(&fp_path).unwrap();
+                let ed = cx.new(|cx| LibraryEditor::new(doc, cx));
+                keep.replace(Some(ed.clone()));
+                ed
+            })
+            .unwrap();
+            let ed = made.take().unwrap();
+            cx.spawn(async move |cx| {
+                ed.update(cx, |e, cx| {
+                    let cell = e.cell().unwrap();
+                    let rect_id = cell.items().iter().position(|n| n.key() == "fp_rect").unwrap() as u64;
+                    e.selected = [rect_id].into();
+                    e.open_outset(cx);
+                    assert!(matches!(e.asked, Asked::Outset));
+                    let rows = e.outset.as_mut().expect("outset dialog open");
+                    rows[BY].value = "0.25".into();
+                    rows[LAYER].value = "F.SilkS".into();
+                    rows[GRID].value.clear();
+                    rows[DELETE].value = "yes".into();
+                    e.editing = None;
+                    e.make_outset(cx);
+                    assert!(e.outset.is_none(), "outset dialog closed: {:?}", e.message);
+                    assert!(e.save(cx), "saved outset footprint");
+                    let saved = std::fs::read_to_string(&path).unwrap();
+                    assert!(!saved.contains("F.Fab"), "original deleted: {saved}");
+                    assert!(saved.contains("F.SilkS"), "outset written on target layer: {saved}");
+                    assert!(saved.contains("(start -1.25 -1.25)") && saved.contains("(end 1.25 1.25)"), "outset bounds: {saved}");
+                    assert!(e.doc.undo(), "undo restores original and removes outset");
+                    let undone = e.doc.text();
+                    assert!(undone.contains("F.Fab") && !undone.contains("F.SilkS"));
+                })
+                .unwrap();
+                ended.set(true);
+                cx.update(crate::window_test::finish).unwrap();
+            })
+            .detach();
+        });
+        assert!(done.get());
+    }
 }
