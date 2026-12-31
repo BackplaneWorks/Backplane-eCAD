@@ -472,7 +472,7 @@ pub const CAPABILITIES: [str; 52] = [
     "v2-drc", "v2-coedit", "v2-transactions", "v2-events", "v2-query", "v2-route", "v2-export", "v2-selection",
 ]
 
-priv const SOLVER_CAPS: [str; 3] = ["sim-run", "sim-run-points-cap", "sim-thin-minmax"]
+priv const SOLVER_CAPS: [str; 4] = ["sim-safe-deck", "sim-run", "sim-run-points-cap", "sim-thin-minmax"]
 
 /// Same capability list as the wire response, without opening a listener.
 pub fn manifest(descriptor: str) -> str {

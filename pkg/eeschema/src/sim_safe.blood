@@ -1,0 +1,294 @@
+namespace eeschema.sim
+
+// The solver sees a closed snapshot. No includes remain for it to resolve,
+// and the IPC netlist returned to the client keeps the original references.
+struct DeckReader { root: str, installed: Vec<str> = [], remaining: u64 = 16777216, files: u64 = 0 }
+
+// Only process settings and installation paths qualify, never worksheet
+// variables or the path list delivered by the IPC caller.
+fn symbol_roots(stock: str) -> Vec<str> needs { std.sys.Env } {
+    let dirs: Vec<str> = ["/usr/share/kicad/symbols", "/usr/local/share/kicad/symbols", "/Applications/KiCad/KiCad.app/Contents/SharedSupport/symbols"]
+    let resolved = slashed(stock)
+    if is_abs(resolved) && !resolved.starts_with("//") { dirs.push(tidy("$resolved/symbols")) }
+    for key in ["KICAD10_SYMBOL_DIR", "KICAD9_SYMBOL_DIR", "KICAD_SYMBOL_DIR", "KICAD_RUNTIME", "KICAD_SHARE", "KICAD_STOCK_DATA_HOME", "BACKPLANE_ECAD"] {
+        let dir = tidy(slashed(env_text(key)))
+        if !is_abs(dir) || dir.starts_with("//") { continue }
+        if key == "KICAD_RUNTIME" || key == "BACKPLANE_ECAD" { dirs.push("$dir/share/kicad/symbols") }
+        else if key == "KICAD_SHARE" || key == "KICAD_STOCK_DATA_HOME" { dirs.push("$dir/symbols") }
+        else { dirs.push(dir.clone()) }
+    }
+    dirs
+}
+
+fn safe_statement(line: str) -> bool {
+    for c in ["\n", "\r", ";", "`", "\\", "$$", "&", "|", "<", ">"] { if line.contains(c) { return false } }
+    for i in 0..line.len() { if line.byte(i) < 32 && line.byte(i) != '\t' { return false } }
+    true
+}
+
+// Model declarations select implementations. Keep this list in sync with
+// the editor and accept literal types only, after folding continuations.
+fn check_model_type(card: str) fails { Trouble } {
+    let types: Vec<str> = [
+        "r", "res", "c", "cap", "l", "ind", "d", "npn", "pnp",
+        "njf", "pjf", "nmf", "pmf", "nhfet", "phfet", "nmos", "pmos", "vdmos",
+        "sw", "csw", "vswitch", "iswitch", "urc", "ltra", "cpl", "txl", "gain",
+        "summer", "mult", "divide", "pwl", "aswitch", "pswitch", "zener", "limiter", "climit",
+        "ilimit", "hyst", "int", "d_dt", "delay", "slew", "sine", "square", "triangle",
+        "oneshot", "s_xfer", "potentiometer", "capacitor", "inductor", "diode", "memristor", "cmeter", "lmeter",
+        "spice2poly", "adc_bridge", "dac_bridge", "bidir_bridge", "d_osc", "d_pwm", "d_buffer", "d_inverter", "d_and",
+        "d_nand", "d_or", "d_nor", "d_xor", "d_xnor", "d_tristate", "d_pullup", "d_pulldown", "d_dff",
+        "d_jkff", "d_tff", "d_srff", "d_dlatch", "d_srlatch", "d_lut", "d_genlut", "d_ram", "d_fdiv",
+        "d_to_real", "real_delay", "real_gain", "real_to_v"
+    ]
+    let why = "expected a literal .model name and a supported, self-contained model type"
+    let name = spaces_at(card, 6)
+    let end = word_at(card, name)
+    if name == end { fail because(why) }
+    for i in name..end {
+        let c = card.byte(i)
+        if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z')
+            && c != '_' && c != '.' && c != ':' && c != '+' && c != '-' { fail because(why) }
+    }
+    let start = spaces_at(card, end)
+    let stop = start
+    while stop < card.len() && card.byte(stop) != '(' && !is_space(card.byte(stop)) { stop += 1 }
+    if start == stop || !types.contains(eeschema.erc.lower(card[start..stop])) { fail because(why) }
+}
+
+fn data_card(card: str, word: str) fails { Trouble } {
+    if word == ".model" { check_model_type(card)? }
+    let allowed: Vec<str> = [".title", ".end", ".model", ".subckt", ".ends", ".param", ".params", ".func", ".global", ".temp",
+        ".options", ".option", ".ic", ".nodeset", ".save", ".probe", ".print", ".plot", ".meas", ".measure", ".op",
+        ".ac", ".tran", ".dc", ".noise", ".disto", ".sens", ".pz", ".tf", ".sp", ".four", ".width", ".if", ".elseif",
+        ".else", ".endif", ".protect", ".unprotect", ".tempcoeff", ".csparam", ".defmod", ".alias", ".autostop"]
+    let commands: Vec<str> = ["shell", "osdi", "codemodel", "source", "pre_osdi", "pre_codemodel"]
+    if (word.starts_with(".") && !allowed.contains(word)) || commands.contains(word) || card.contains("`") || card.contains("\\") {
+        fail because("unsafe or unsupported SPICE card $word")
+    }
+    for i in 0..card.len() { if card.byte(i) < 32 && card.byte(i) != '\t' { fail because("invalid SPICE character") } }
+}
+
+fn model_target(rest: str) -> (str, str) fails { Trouble } {
+    if rest.is_empty() { fail because("missing model path") }
+    let i = word_at(rest, 0)
+    let name = rest[0..i].clone()
+    if rest.starts_with("\"") || rest.starts_with("'") {
+        i = 1
+        while i < rest.len() && rest.byte(i) != rest.byte(0) { i += 1 }
+        if i == rest.len() { fail because("unterminated model path") }
+        name = rest[1..i].clone()
+        i += 1
+        if i < rest.len() && !is_space(rest.byte(i)) { fail because("malformed model path") }
+    }
+    let section = rest[i..rest.len()].trim().clone()
+    if name.is_empty() || name.contains("`") || name.contains("$$") || name.contains("\"") || word_at(section, 0) != section.len() {
+        fail because("malformed model reference")
+    }
+    (name.replace("\\", "/"), eeschema.erc.lower(section))
+}
+
+fn DeckReader.local_file(r: DeckReader, base: str, name: str) -> str needs { std.sys.Fs } fails { Trouble } {
+    let why = "model must be a local project file: $name"
+    if r.root.is_empty() || name.starts_with("//") || name.starts_with("~") { fail because(why) }
+    let rel = name.clone()
+    let file = base.clone()
+    if is_abs(name) {
+        file = r.root.clone()
+        if !name.starts_with("$file/") {
+            let (folder, leaf) = split_path(name)
+            if leaf != "Simulation_SPICE.sp" || !r.installed.contains(folder) { fail because(why) }
+            file = folder
+        }
+        rel = name[file.len() + 1..name.len()].clone()
+    }
+    for part in rel.split("/") {
+        if part == "." { continue }
+        let stem = eeschema.erc.upper(part.split(".")[0].trim())
+        let devices: Vec<str> = ["CON", "NUL", "AUX", "PRN", "CONIN$$", "CONOUT$$"]
+        if part.is_empty() || part.ends_with(".") || part.ends_with(" ") || part.contains(":") || devices.contains(stem)
+            || ((stem.starts_with("COM") || stem.starts_with("LPT")) && ((stem.len() == 4 && stem.byte(3) >= '0' && stem.byte(3) <= '9') || stem.ends_with("¹") && stem.len() == 5 || stem.ends_with("²") && stem.len() == 5 || stem.ends_with("³") && stem.len() == 5)) { fail because(why) }
+        file = "$file/$part"
+        let .Some(st) = (try std.sys.Fs.lstat(file)).ok() else { fail because("cannot read model $file") }
+        if st.kind != .Dir && st.kind != .File { fail because(why) }
+    }
+    let .Some(st) = (try std.sys.Fs.lstat(file)).ok() else { fail because(why) }
+    if st.kind != .File || st.len > r.remaining { fail because("invalid or oversized model $name") }
+    file
+}
+
+fn DeckReader.expand(mut r: DeckReader, text: str, base: str, section: str, stack: Vec<(str, str)>) -> str needs { std.sys.Fs } fails { Trouble } {
+    if text.len() > r.remaining { fail because("SPICE input exceeds 16 MiB") }
+    r.remaining -= text.len()
+    let lines = text.split("\n")
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    if stack.is_empty() {
+        let title = lines[0].trim()
+        if title.starts_with(".") { data_card(title, eeschema.erc.lower(title[0..word_at(title, 0)]))? }
+        out.push_str("Backplane-eCAD circuit\n")
+        i = 1
+    }
+    let inside = ""
+    let found = false
+    while i < lines.len() {
+        let card = lines[i].split(";")[0].trim().clone()
+        i += 1
+        if card.is_empty() || card.starts_with("*") || card.starts_with("$$") || card.starts_with("//") { continue }
+        if card.starts_with("+") { fail because("orphan SPICE continuation") }
+        // A comment belongs to its physical line, never to its continuations.
+        // Keep // intact on file cards so network paths cannot become comments.
+        let head = eeschema.erc.lower(card[0..word_at(card, 0)])
+        let reference = head == ".inc" || head == ".include" || head == ".lib"
+        if !reference { card = card.split(" //")[0].trim().clone() }
+        while i < lines.len() {
+            let next = lines[i].split(";")[0].trim()
+            if next.is_empty() || next.starts_with("*") { i += 1; continue }
+            if !next.starts_with("+") { break }
+            card.push(" ")
+            let more = next[1..next.len()].clone()
+            if reference { card.push(more.trim()) } else { card.push(more.split(" //")[0].trim()) }
+            i += 1
+        }
+        let at = word_at(card, 0)
+        let word = eeschema.erc.lower(card[0..at])
+        let rest = card[at..card.len()].trim()
+        let emit = section.is_empty() || section == inside
+        if word == ".endl" {
+            if inside.is_empty() || (!rest.is_empty() && eeschema.erc.lower(rest) != inside) { fail because("unexpected .endl") }
+            inside = ""
+        } else if word == ".inc" || word == ".include" || word == ".lib" {
+            let (name, select) = model_target(rest)?
+            if word != ".lib" && !select.is_empty() { fail because("unexpected include argument") }
+            if word == ".lib" && select.is_empty() && !section.is_empty() && !name.contains(".") && !name.contains("/") {
+                if !inside.is_empty() { fail because("nested library section") }
+                inside = eeschema.erc.lower(name)
+                if inside == section {
+                    if found { fail because("duplicate library section") }
+                    found = true
+                }
+                continue
+            }
+            // All cards are checked, but only selected sections open files.
+            if !emit { continue }
+            r.files += 1
+            if stack.len() >= 16 || r.files > 256 { fail because("too many or too deeply nested model files") }
+            let file = r.local_file(base, name)?
+            if stack.contains((file.clone(), select.clone())) { fail because("recursive model reference: $name") }
+            let .Some(bytes) = (try std.sys.Fs.read(file)).ok() else { fail because("cannot read model $file") }
+            if bytes.len() > r.remaining { fail because("oversized model $file") }
+            let data = decode(bytes)
+            if data.trim().is_empty() { fail because("empty model $file") }
+            let nested = stack.clone()
+            nested.push((file.clone(), select.clone()))
+            let body = r.expand(data, split_path(file).0, select, nested)?
+            out.push_str(body)
+        } else {
+            let first = card.byte(0)
+            if first != '.' && !(first >= 'A' && first <= 'Z') && !(first >= 'a' && first <= 'z') {
+                fail because("expected a device or directive")
+            }
+            data_card(card, word)?
+            if emit { out.push_str(card); out.push_str("\n") }
+        }
+    }
+    if !inside.is_empty() || (!section.is_empty() && !found) { fail because("missing or unterminated library section") }
+    out.to_str() ?? ""
+}
+
+fn closed_deck(deck: str, root: str, stock: str = "") -> str needs { std.sys.Fs, std.sys.Env } fails { Trouble } {
+    let reader = DeckReader { root: root.clone(), installed: symbol_roots(stock) }
+    reader.expand(deck, root, "", [])?
+}
+
+test "simulation compiles local models into data and refuses commands" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("/project/models")?
+        std.sys.write_text("/project/models/A B", ".lib local.lib tt\n")?
+        std.sys.write_text("/project/models/local.lib", ".lib TT\n.model good D\n.endl TT\n")?
+        let deck = "demo\n .Inc\n+ \"models/A B\" ; local\n.end"
+        assert (try closed_deck(deck, "/project")).ok() == .Some("Backplane-eCAD circuit\n.model good D\n.end\n")
+        for card in [".Control", ".endc", "shell", "osdi", "codemodel", ".inc ../other", ".lib //host/file", ".inc missing", ".inc local.lib"] {
+            std.sys.write_text("/project/models/local.lib", ".lib tt\n$card\n.endl\n")?
+            assert (try closed_deck(deck, "/project")).is_err()
+        }
+        assert (try closed_deck("demo\n.control\n.end", "/project")).is_err()
+        assert (try closed_deck("demo\n.print // note\n+ tran v(out)", "/project")).ok() == .Some("Backplane-eCAD circuit\n.print tran v(out)\n")
+        assert !safe_statement("fft v(out)\n.endc")
+    }
+}
+
+test "simulation loads stock symbols and selected sections with legacy comments" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("/project")?
+        let folder = "/usr/share/kicad/symbols"
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.write_text("$folder/Simulation_SPICE.sp", ".model installed D\n")?
+        std.sys.write_text("$folder/other", ".model other D\n")?
+        assert (try closed_deck("Source follower\n.inc $folder/Simulation_SPICE.sp", "/project")).ok() == .Some("Backplane-eCAD circuit\n.model installed D\n")
+        assert (try closed_deck("demo\n.inc $folder/other", "/project")).is_err()
+        let deck = "Source follower\n.lib comp.lib TT\n.end"
+        let text = ".lib tt\n.lib comp.lib part\n.endl\n.lib off\n.inc missing\n.endl\n.lib part\n.model good D\n.endl"
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str("* ")
+        bytes.push_byte(181)
+        bytes.push_str("\n$text")
+        std.sys.Fs.write("/project/comp.lib", std.bytes.Bytes.into_vec(move bytes))?
+        assert (try closed_deck(deck, "/project")).ok() == .Some("Backplane-eCAD circuit\n.model good D\n.end\n")
+        std.sys.write_text("/project/comp.lib", text.replace(".inc missing", ".control"))?
+        assert (try closed_deck(deck, "/project")).is_err()
+        std.sys.write_text("/project/comp.lib", text.replace(".model good D", ".lib comp.lib TT"))?
+        assert (try closed_deck(deck, "/project")).is_err()
+    }
+}
+
+test "simulation model paths and budgets" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("/project")?
+        for leaf in ["NUL", "com1.lib", "LPT2", "AUX.txt", "CON", "COM²"] {
+            std.sys.write_text("/project/$leaf", ".model x D")?
+            assert (try closed_deck("demo\n.inc $leaf", "/project")).is_err()
+        }
+        for i in 0..18 { std.sys.write_text("/project/$i", ".inc ${i + 1}")? }
+        std.sys.write_text("/project/18", ".model x D")?
+        assert (try closed_deck("demo\n.inc 0", "/project")).is_err()
+        let deck = "demo\n"
+        for _ in 0..257 { deck.push(".inc 18\n") }
+        assert (try closed_deck(deck, "/project")).is_err()
+        let reader = DeckReader { root: "/project", remaining: 15 }
+        assert (try reader.expand("demo\n.inc 18", "/project", "", [])).is_err()
+    }
+}
+
+test "simulation accepts only literal self-contained model types" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("/project")?
+        for kind in ["d_process", "d_cosim", "d_source", "d_state", "filesource", "table2d", "table3d", "{type}", "unknown"] {
+            let card = " .MoDeL m ${eeschema.erc.upper(kind)}()"
+            std.sys.write_text("/project/model.inc", card)?
+            std.sys.write_text("/project/test.lib", ".lib used\n.model x D\n.endl\n.lib other\n$card\n.endl")?
+            for line in [card.clone(), ".model m\n+ $kind", ".inc model.inc", ".lib test.lib used"] {
+                let why = try { closed_deck("test\n$line\n.end", "/project")?; "" } catch { Trouble.Because { text } => text }
+                assert why.contains("model type")
+            }
+        }
+        for bad in [".model", ".model name", ".model name (D)", ".model {name} D", ".model name D,"] {
+            assert (try closed_deck("test\n$bad", "/project")).is_err()
+        }
+        assert (try closed_deck("valid\n.model 1N4148 D(Is=1n)\n.model gate\n+ d_and (rise_delay=1n)\n.model p VDMOS Pchan\n.end", "/project")).is_ok()
+    }
+}
+
+test "simulation uses the server's normalized stock path" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("/app/SharedSupport/symbols")?
+        let file = "/app/SharedSupport/symbols/Simulation_SPICE.sp"
+        std.sys.write_text(file, ".model builtin D")?
+        let deck = "stock\n.inc $file"
+        assert (try closed_deck(deck, "/project")).is_err()
+        assert (try closed_deck(deck, "/project", "/app/SharedSupport/")).is_ok()
+        std.sys.Fs.make_dir_all("/project/O'Brien")?
+        std.sys.write_text("/project/O'Brien/part.lib", ".model builtin D")?
+        assert (try closed_deck("vendor\n.inc \"O'Brien/part.lib\"", "/project")).is_ok()
+    }
+}

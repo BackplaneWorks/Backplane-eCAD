@@ -821,6 +821,7 @@ pub fn render_update_pcb_dialog(
 // ============================================================================
 
 mod analyses;
+mod safe_deck;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SpiceAnalysis {
@@ -1512,6 +1513,9 @@ fn find_ngspice_with(
     is_windows: bool,
 ) -> Result<PathBuf, String> {
     if let Some(p) = env_override {
+        if !p.is_absolute() {
+            return Err("KICAD_NGSPICE must name an absolute executable path.".into());
+        }
         if p.is_file() {
             return Ok(std::fs::canonicalize(p)
                 .or_else(|_| std::path::absolute(p))
@@ -1565,6 +1569,7 @@ fn find_ngspice_with(
     };
     for name in names {
         for folder in &folders {
+            if !folder.is_absolute() { continue; }
             let cand = folder.join(name);
             if cand.is_file() {
                 return Ok(std::fs::canonicalize(&cand).unwrap_or(cand));
@@ -1574,14 +1579,22 @@ fn find_ngspice_with(
     Err("ngspice not found. Repair the Backplane-eCAD runtime or set KICAD_NGSPICE.".into())
 }
 
-fn ngspice_command() -> Result<Command, String> {
+fn ngspice_command(dir: &Path) -> Result<Command, String> {
     let bin = find_ngspice()?;
-    Ok(spice_command_for(&bin))
+    let mut cmd = spice_command_for(&bin);
+    cmd.current_dir(dir).env("HOME", dir).env("USERPROFILE", dir)
+        .env("SPICE_USERINIT_DIR", dir).env("NGSPICE_INPUT_DIR", dir);
+    Ok(cmd)
 }
 
 fn spice_command_for(bin: &Path) -> Command {
     let mut cmd = Command::new(bin);
-    // Only our package ships this startup file. Leave other installations alone.
+    // Keep the solver installation's spinit and its bundled code models.
+    // No inherited search paths, script overrides or dynamic loader settings.
+    cmd.env_clear();
+    for key in ["SystemRoot", "WINDIR", "TEMP", "TMP", "TMPDIR"] {
+        if let Some(value) = std::env::var_os(key) { cmd.env(key, value); }
+    }
     if let Some(root) = bin.parent().and_then(Path::parent) {
         let scripts = root.join("share/backplane/spice");
         if scripts.join("spinit").is_file() {
@@ -2758,7 +2771,7 @@ fn export_schematic_spice_deck_in(
             .map(|line| {
                 let is_inc = matches!(
                     first_spice_token(line).as_deref(),
-                    Some(".include" | ".lib")
+                    Some(".include" | ".inc" | ".lib")
                 );
                 if is_inc {
                     let mut rewritten = line.to_string();
@@ -2791,8 +2804,9 @@ impl SpiceSimState {
     }
 
     pub(super) fn check_ngspice() -> bool {
-        ngspice_command()
-            .is_ok_and(|mut cmd| cmd.arg("--version").output().is_ok_and(|out| out.status.success()))
+        let Ok(tmp) = tempfile::tempdir_in(spice_temp_base()) else { return false };
+        ngspice_command(tmp.path())
+            .is_ok_and(|mut cmd| cmd.args(["-n", "--version"]).output().is_ok_and(|out| out.status.success()))
     }
 
     pub(super) fn checked(&mut self, ready: bool) {
@@ -9074,7 +9088,7 @@ pub fn run_ngspice(deck: &str) -> Result<SpiceRunResult, String> {
 /// KiCad `NGSPICE_COMPATIBILITY_MODE` (`eeschema/sim/spice_settings.h`, `ngspice.cpp:501-515`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NgspiceCompatMode {
-    /// 0: honor user/local `.spiceinit` (pass neither `-n` nor `-D ngbehavior`).
+    /// 0: use the solver default, without startup files.
     UserConfig,
     /// 1: pure ngspice (`-n`, no compatibility mode selected).
     Ngspice,
@@ -9125,12 +9139,10 @@ impl NgspiceCompatMode {
             .unwrap_or_default()
     }
 
-    /// CLI arguments placed before `-b <deck>`. Modes 1..=5 pass `-n` so user/local `.spiceinit`
-    /// cannot override the project setting; mode 0 leaves startup config enabled.
+    /// All compatibility modes disable user and project startup files.
     pub fn cli_args(self) -> &'static [&'static str] {
         match self {
-            Self::UserConfig => &[],
-            Self::Ngspice => &["-n"],
+            Self::UserConfig | Self::Ngspice => &["-n"],
             Self::Pspice => &["-n", "-D", "ngbehavior=psa"],
             Self::Ltspice => &["-n", "-D", "ngbehavior=lta"],
             Self::LtPspice => &["-n", "-D", "ngbehavior=ltpsa"],
@@ -9139,8 +9151,7 @@ impl NgspiceCompatMode {
     }
 }
 
-/// Execute `ngspice -b` on a SPICE netlist deck using `project_dir` as the working directory
-/// when provided so relative `.include` / `.lib` model files resolve against the real project.
+/// Resolve models under `project_dir`, then run the closed deck in a private directory.
 pub fn run_ngspice_in(deck: &str, project_dir: Option<&Path>) -> Result<SpiceRunResult, String> {
     run_ngspice_cancellable(deck, project_dir, None).result
 }
@@ -9186,18 +9197,20 @@ pub fn run_ngspice_cancellable_with_compat(
         Err(e) => return fail(format!("Cannot create SPICE temp dir: {e}")),
     };
     let deck_path = tmp.path().join("circuit.cir");
-    let plots = native_plot_analysis(deck).map(|_| batch_plot_deck(deck));
-    if let Err(e) = std::fs::write(&deck_path, plots.as_deref().unwrap_or(deck)) {
+    let checked = match safe_deck::prepare(deck, project_dir) {
+        Ok(text) => text,
+        Err(e) => return fail(e),
+    };
+    // Only the editor may add the fixed control script for multi-plot analyses.
+    let plots = native_plot_analysis(deck).map(|_| batch_plot_deck(&checked));
+    if let Err(e) = std::fs::write(&deck_path, plots.as_deref().unwrap_or(&checked)) {
         return fail(format!("Cannot write SPICE deck {}: {e}", deck_path.display()));
     }
 
-    let mut cmd = match ngspice_command() {
+    let mut cmd = match ngspice_command(tmp.path()) {
         Ok(c) => c,
         Err(e) => return fail(e),
     };
-    if let Some(dir) = project_dir.filter(|d| d.is_dir()) {
-        cmd.current_dir(dir);
-    }
     cmd.args(compat.cli_args())
         .arg("-b")
         .arg(&deck_path)
@@ -12397,7 +12410,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("runtime with spaces");
         let bin = root.join("bin/ngspice");
-        assert_eq!(spice_command_for(&bin).get_envs().count(), 0);
+        assert!(!spice_command_for(&bin).get_envs().any(|(k, _)| k == "SPICE_SCRIPTS"));
         let scripts = root.join("share/backplane/spice");
         std::fs::create_dir_all(&scripts).unwrap();
         std::fs::write(scripts.join("spinit"), "* startup").unwrap();
@@ -16163,7 +16176,7 @@ R1 a 0 1k
 
         // Regression #12: KiCad `ngbehavior` compatibility mode
         // mapping from `.kicad_pro` `/schematic/ngspice/model_mode` for modes 0..=5 + missing key.
-        assert_eq!(NgspiceCompatMode::from_project_json(r#"{"schematic":{"ngspice":{"model_mode":0}}}"#).cli_args(), &[] as &[&str]);
+        assert_eq!(NgspiceCompatMode::from_project_json(r#"{"schematic":{"ngspice":{"model_mode":0}}}"#).cli_args(), &["-n"]);
         assert_eq!(NgspiceCompatMode::from_project_json(r#"{"schematic":{"ngspice":{"model_mode":1}}}"#).cli_args(), &["-n"]);
         assert_eq!(NgspiceCompatMode::from_project_json(r#"{"schematic":{"ngspice":{"model_mode":2}}}"#).cli_args(), &["-n", "-D", "ngbehavior=psa"]);
         assert_eq!(NgspiceCompatMode::from_project_json(r#"{"schematic":{"ngspice":{"model_mode":3}}}"#).cli_args(), &["-n", "-D", "ngbehavior=lta"]);

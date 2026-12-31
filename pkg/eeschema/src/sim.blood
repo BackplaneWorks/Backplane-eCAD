@@ -241,7 +241,7 @@ fn Circuit.annotation_fault(c: Circuit) -> Option<str> {
 fn refuse(why: str) -> RunReply { RunReply { refused: why.clone() } }
 
 /// Starts a run. The answer is what is known by the time `wait_ms` is over.
-pub fn Runner.run(mut r: Runner, q: Request) -> RunReply needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+pub fn Runner.run(mut r: Runner, q: Request, stock: str = "") -> RunReply needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let started = std.sys.Clock.now()
     if r.busy() && !r.wait(0) { return refuse("a simulation is running: collect it with GetSimulationResult or stop it with StopSimulation") }
     if r.busy() { r.finish() }
@@ -274,6 +274,11 @@ pub fn Runner.run(mut r: Runner, q: Request) -> RunReply needs { std.sys.Clock, 
         if eeschema.erc.lower(t).starts_with(".fft") { t = t[1..t.len()].clone() }
         let low = eeschema.erc.lower(t)
         if low.starts_with("fft") || low.starts_with("linearize") { posts.push(t) } else { lines.push(t) }
+    }
+    for m in q.measures { if !safe_statement(m) { return refuse("invalid SPICE measure") } }
+    for t in posts {
+        let word = eeschema.erc.lower(words_of(t)[0])
+        if (word != "fft" && word != "linearize") || !safe_statement(t) { return refuse("invalid SPICE analysis") }
     }
     let analysis = std.text.join(lines, "\n")
     if analysis.is_empty() || !is_run(analysis) {
@@ -343,6 +348,9 @@ pub fn Runner.run(mut r: Runner, q: Request) -> RunReply needs { std.sys.Clock, 
     for n in p.notes { if n.severity == "PS_ERROR" { return r.fail_now(p, "SIM_NETLIST_ERROR", "", "") } }
     if !raw && !any { return r.fail_now(p, "SIM_NETLIST_ERROR", "PK_NETLIST", "the schematic has nothing to simulate") }
     for t in p.topology { if t.kind == "PK_NO_GROUND" { return r.fail_now(p, "SIM_FLOATING_NODE", "", "") } }
+    let checked = closed_deck(p.deck, p.circuit.shelf.folder, stock) catch {
+        Trouble.Because { text } => { return r.fail_now(p, "SIM_NETLIST_ERROR", "PK_NETLIST", "SPICE input refused: $text") }
+    }
     let .Some(program) = find_ngspice(q.ngspice) else {
         let where = if q.ngspice.is_empty() { "it was looked for beside the app, on PATH and in the usual folders; KICAD_NGSPICE can name it" } else { "there is no '${q.ngspice}'" }
         return r.fail_now(p, "SIM_ERROR", "PK_NO_SIMULATOR", "the ngspice program was not found, so nothing can be simulated: $where")
@@ -351,7 +359,7 @@ pub fn Runner.run(mut r: Runner, q: Request) -> RunReply needs { std.sys.Clock, 
     let own = code_model_folder(p.program)
     p.code_models = if q.code_models.is_empty() { own.clone() } else { tidy(slashed(q.code_models)) }
     p.load_models = own.is_empty() && !q.code_models.is_empty()
-    if r.launch(p) is .Some(why) { return r.fail_now(p, "SIM_ERROR", "PK_NO_SIMULATOR", "ngspice could not be started: $why") }
+    if r.launch(p, checked) is .Some(why) { return r.fail_now(p, "SIM_ERROR", "PK_NO_SIMULATOR", "ngspice could not be started: $why") }
     r.collect(r.id, q.wait_ms ?? 250)
 }
 

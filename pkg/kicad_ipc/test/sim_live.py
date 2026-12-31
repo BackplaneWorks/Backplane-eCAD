@@ -36,6 +36,11 @@ def session(binary, sheet, runtime=RUNTIME):
         if not runtime:
             del env["KICAD_RUNTIME"]
         env.pop("KICAD_SHARE", None)  # the server finds it in the runtime itself
+        if len(binary) == 1:
+            for startup in (".spiceinit", "spice.rc", "spinit"):
+                (project / startup).write_text("echo UNEXPECTED_INIT_MARKER\nquit\n", encoding="ascii")
+            env.update(SPICE_SCRIPTS=str(project), SPICE_USERINIT_DIR=str(project),
+                       NGSPICE_INPUT_DIR=str(project), SPICE_EXEC_DIR=str(project))
         p = subprocess.Popen(binary + ["--socket", sock, "--parent-pid", str(os.getpid())],
                              env=env, stdout=subprocess.DEVNULL)
         try:
@@ -52,7 +57,7 @@ def session(binary, sheet, runtime=RUNTIME):
             if len(binary) == 1:
                 st, _, _, caps = client.send("kiapi.backplane.GetCapabilities")
                 assert st == "AS_OK"
-                assert {b"sim-run", b"sim-run-points-cap", b"sim-thin-minmax"} <= {
+                assert {b"sim-safe-deck", b"sim-run", b"sim-run-points-cap", b"sim-thin-minmax"} <= {
                     v for n, _, v in fields(caps) if n == 5}
                 for cmd in ("RunSimulation", "GetSimulationResult", "StopSimulation",
                             "GetSimulationSetup", "GetSimulationModels", "AssignSimulationModel", "GetSimulationNetlist"):
@@ -136,7 +141,7 @@ def read(call, project):
     return answers
 
 
-def simulate(call):
+def simulate(call, project):
     def run(cmd, args=b""):
         ty, b = call("RunSimulation", ld(2, cmd) + ld(13, DECK) + args)
         assert ty == SIM + "RunSimulationResponse"
@@ -150,11 +155,32 @@ def simulate(call):
         return b
 
     op = collect(run(".op", number(7, 1)))
+    assert b"UNEXPECTED_INIT_MARKER" not in op
     assert one(op, 1) == 1 and b"R1 in out" in one(op, 7), op[:500]
     values = {one(v, 1): struct.unpack("<d", one(v, 3, bytes(8)))[0]
               for n, _, v in fields(op) if n == 5}
     assert abs(values[b"out"] - 4) < 1e-8, values
     call("GetSimulationResult", number(2, one(op, 15) + 3), "AS_BAD_REQUEST")
+    model = Path(project) / "divider.inc"
+    model.write_text("R2 out 0 2k\n", encoding="ascii")
+    local = DECK.replace("R2 out 0 2k", ".include divider.inc")
+    def solve(deck):
+        return collect(call("RunSimulation", ld(2, ".op") + ld(13, deck))[1])
+
+    assert one(solve(local), 1) == 1
+    if os.name != "nt":
+        outside = Path(project).parent / "outside.inc"
+        outside.write_bytes(model.read_bytes())
+        model.unlink()
+        model.symlink_to(outside)
+        refused = solve(local)
+        assert one(refused, 1) == 2 and b"SPICE input refused" in refused, refused[:400]
+        model.unlink()
+    model.write_text(".control\n.endc\n", encoding="ascii")
+    for deck in (local, DECK.replace(".end", ".control\n.endc\n.end")):
+        refused = solve(deck)
+        assert one(refused, 1) == 2 and b"SPICE input refused" in refused, refused[:400]
+    print("Isolated startup, local model and input refusals passed")
     pending = run(".tran 1u 1m", number(11, 0) + number(12, 20) + number(16, 1) + ld(5, "v(out)"))
     assert one(pending, 1) == 10
     tran = collect(pending)
@@ -291,7 +317,7 @@ def compare(server, sheet, run_solver):
             assert a == b, f"{sheet.name} query {i}\n{diff[:800]}"
         print(sheet.name, "all five simulation queries match kicad-cli")
         if run_solver:
-            simulate(blood[0])
+            simulate(*blood[:2])
             isolation(*blood, sheet)
     if sheet.name == "rectifier.kicad_sch":
         with session([server], sheet) as fresh:

@@ -227,7 +227,9 @@ priv fn serve(mut s: kicad_ipc.Server, mut runner: Simulations, mut c: Conn) -> 
                             "RunSimulation" => {
                                 // run first collects a finished job. A refusal with a job still
                                 // active means busy, unlike a stale GetSimulationResult id.
-                                let result = runner.runs[index].solver.run(q)
+                                // Only the server's installation settings can add a stock root.
+                                let stock = if s.libraries is .Some(home) { home.stock.clone() } else { "" }
+                                let result = runner.runs[index].solver.run(q, stock)
                                 kicad_ipc.simulation_result(s, result, runner.runs[index].solver.busy())
                             }
                             "GetSimulationResult" => kicad_ipc.simulation_result(s, runner.runs[index].solver.collect(q.run_id, q.wait_ms ?? 250))

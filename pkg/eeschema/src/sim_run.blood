@@ -106,7 +106,7 @@ fn program_folders() -> Vec<str> needs { std.sys.Env, std.sys.Process } {
         for f in [here.clone(), "$here/ngspice", "$here/ngspice/bin", "$here/../Resources/ngspice/bin", "$here/../lib/ngspice/bin", "$here/../libexec"] { out.push(f.clone()) }
     }
     let list = env_text("PATH")
-    for f in simulator_paths(list, on_windows()) { out.push(f.clone()) }
+    for f in simulator_paths(list, on_windows()) { if is_abs(f) { out.push(f.clone()) } }
     if on_windows() {
         for v in ["ProgramFiles", "ProgramFiles(x86)", "SystemDrive"] {
             let root = slashed(env_text(v))
@@ -121,7 +121,7 @@ fn program_folders() -> Vec<str> needs { std.sys.Env, std.sys.Process } {
 
 /// The ngspice program: the one asked for, `KICAD_NGSPICE`'s, the app's, then the system's.
 pub fn find_ngspice(asked: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    for p in [slashed(asked), slashed(env_text("KICAD_NGSPICE"))] { if !p.is_empty() { return if is_file(p) { .Some(p.clone()) } else { .None } } }
+    for p in [slashed(asked), slashed(env_text("KICAD_NGSPICE"))] { if !p.is_empty() { return if is_abs(p) && is_file(p) { .Some(p.clone()) } else { .None } } }
     // On Windows the console program: `ngspice.exe` there may be the one with a window, which reads no input.
     let names: Vec<str> = if on_windows() { ["ngspice_con.exe", "ngspice.exe"] } else { ["ngspice"] }
     let folders = program_folders()
@@ -210,16 +210,24 @@ fn Runner.fail_now(mut r: Runner, p: Plan, status: str, kind: str, message: str)
     out
 }
 
-/// The environment ngspice gets: ours, with a home of its own so its history file stays out of the person's.
-fn child_env(folder: str, project: str, program: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
-    let out: Vec<str> = []
-    for e in std.os.environ_bytes() {
-        let .Some(t) = (try e.to_str()).ok() else { continue }
-        if t.starts_with("NGSPICE_INPUT_DIR=") || (!on_windows() && t.starts_with("HOME=")) || !t.contains("=") || t.starts_with("=") { continue }
-        out.push(t)
+fn solver_args(batch: bool) -> Vec<str> {
+    if batch { ["-n", "-b", "deck.cir"] } else { ["-n", "-p"] }
+}
+
+/// The solver gets a private home and only installation-controlled startup paths.
+fn child_env(folder: str, program: str, batch: bool) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<str> = ["HOME=$folder", "USERPROFILE=$folder", "SPICE_USERINIT_DIR=$folder", "NGSPICE_INPUT_DIR=$folder"]
+    for key in ["SystemRoot", "WINDIR", "TMP", "TEMP", "TMPDIR"] {
+        let value = env_text(key)
+        if !value.is_empty() { out.push("$key=$value") }
     }
-    if !on_windows() { out.push("HOME=$folder") }
-    out.push("NGSPICE_INPUT_DIR=$project")
+    // X11 builds require a display for pipe mode even without a plot window.
+    if !batch && !on_windows() {
+        for key in ["DISPLAY", "XAUTHORITY"] {
+            let value = env_text(key)
+            if !value.is_empty() { out.push("$key=$value") }
+        }
+    }
     startup_environment(out, program)
 }
 
@@ -239,16 +247,6 @@ fn startup_environment(base: [str], program: str) -> Vec<str> needs { std.sys.Fs
         if e.name.ends_with(".cm") { out.push("BP_CM_${e.name[0..e.name.len() - 3]}=$root/lib/ngspice/${e.name}") }
     }
     out
-}
-
-/// Gives the person's own ngspice start-up file to the run, as KiCad's ngspice reads it.
-fn copy_startup(folder: str) needs { std.sys.Env, std.sys.Fs } {
-    for home in [env_text("HOME"), env_text("USERPROFILE")] {
-        if home.is_empty() { continue }
-        for n in [".spiceinit", "spice.rc"] {
-            if (try std.sys.Fs.read("$home/$n")).ok() is .Some(b) { std.sys.Fs.write("$folder/$n", b) ?? (); return }
-        }
-    }
 }
 
 fn mode_command(mode: u64) -> str {
@@ -290,12 +288,12 @@ fn model_environment(base: [str], files: [str]) -> Vec<str> {
 fn spawn(p: Plan, folder: str, log: str) -> std.sys.IoChild needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     // ngspice splits raw paths on spaces and retains double quotes in codemodel.
     // Its variable expansion passes each path as a single argument.
-    let child = child_env(folder, p.circuit.shelf.folder, p.program)
+    let child = child_env(folder, p.program, false)
     if !p.model_files.is_empty() {
         child = model_environment(child, p.model_files)
     }
     let cmd = std.sys.Command {
-        program: p.program.clone(), args: ["-p"], cwd: folder.clone(), env: .Some(child),
+        program: p.program.clone(), args: solver_args(false), cwd: folder.clone(), env: .Some(child),
         stdout: .Null, stderr: .Null, timeout_ns: 0,
     }
     std.sys.spawn_io(cmd, std.sys.SpawnOptions {
@@ -327,18 +325,17 @@ fn sweep(root: str) needs { std.sys.Fs, std.sys.Process } {
     }
 }
 
-fn Runner.launch(mut r: Runner, p: Plan) -> Option<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+fn Runner.launch(mut r: Runner, p: Plan, checked: str) -> Option<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let root = if p.scratch.is_empty() { slashed(std.sys.temp_dir()) } else { slashed(p.scratch) }
     let folder = tidy("$root/kicad-sim-${std.sys.Process.pid()}-${std.sys.Clock.now()}")
     sweep(root)
     let why = try {
         if !p.scratch.is_empty() { std.sys.Fs.make_dir_all(root)? }
         std.sys.Fs.create_dir_mode(folder, 448)?
-        std.sys.write_text("$folder/deck.cir", p.deck)?
+        std.sys.write_text("$folder/deck.cir", checked)?
         ""
     } catch { std.sys.IoError { path, .. } => "cannot write '$path'" }
     if !why.is_empty() { return .Some(why) }
-    copy_startup(folder)
     let job = Job { plan: p.clone(), folder: folder.clone(), sent: Set.new(), launched: std.sys.Clock.now() }
     // Keep one list for the initial process and any restarted measurement process.
     if p.load_models {
@@ -985,5 +982,13 @@ test "the packaged ngspice is told where its start-up file and code models are" 
         assert startup_environment(base, "/My Apps/ecad/bin/ngspice") ==
             ["HOME=work", "SPICE_SCRIPTS=/My Apps/ecad/share/backplane/spice", "BP_CM_analog=/My Apps/ecad/lib/ngspice/analog.cm"]
         assert startup_environment(base, "/usr/bin/ngspice") == base
+    }
+}
+
+test "both ngspice runners exclude user startup and use the private folder" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        assert solver_args(false) == ["-n", "-p"]
+        assert solver_args(true) == ["-n", "-b", "deck.cir"]
+        assert child_env("/private", "/bin/ngspice", false) == ["HOME=/private", "USERPROFILE=/private", "SPICE_USERINIT_DIR=/private", "NGSPICE_INPUT_DIR=/private"]
     }
 }
