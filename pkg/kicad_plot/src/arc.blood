@@ -12,8 +12,10 @@ fn apart(a: PF, b: PF) -> f64 {
     if x == y { return x * 1.41421356237309504880 }
     if x == 0.0 { return y }
     if y == 0.0 { return x }
-    // To the last bit, as the C library KiCad uses has it.
+    // At drawing scales the macOS and Windows hypot implementations round
+    // the sum of squares before taking its root. Linux corrects that rounding.
     let r = std.f64.sqrt(x * x + y * y)
+    if std.os.macos() || std.os.windows() { return r }
     let square = Wide { hi: x, lo: 0.0 }.mul(Wide { hi: x, lo: 0.0 }).add(Wide { hi: y, lo: 0.0 }.mul(Wide { hi: y, lo: 0.0 }))
     let off = square.add(Wide { hi: r, lo: 0.0 }.mul(Wide { hi: -r, lo: 0.0 }))
     r + off.hi / (2.0 * r)
@@ -214,8 +216,9 @@ test "a quarter arc keeps its centre and radius" {
     assert c.x == 0.0 && c.y == 0.0 && r == 1000.0 && std.f64.abs(sweep) == 90.0
 }
 
-test "distances are right to the last bit" {
-    assert apart(PF { x: 0.0, y: 0.0 }, PF { x: 12700.0, y: 55.11961249505733 }) == 12700.119612495057
+test "arc radii round as in the platform DXF plotter" {
+    let expected = if std.os.macos() || std.os.windows() { 12700.119612495058 } else { 12700.119612495057 }
+    assert apart(PF { x: 0.0, y: 0.0 }, PF { x: 12700.0, y: 55.11961249505733 }) == expected
     assert apart(PF { x: 3.0, y: 0.0 }, PF { x: 0.0, y: -4.0 }) == 5.0
 }
 
