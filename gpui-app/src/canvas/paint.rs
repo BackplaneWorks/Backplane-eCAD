@@ -946,10 +946,11 @@ fn overlays(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width, height
     let held = scene.held(&scene.selected);
     // Draw transient probes below local selection. Skip overlaps so translucent pours
     // are only highlighted once, and leave the cached board geometry alone.
+    let lit_held = scene.held(&scene.highlighted);
     if let Some(probe) = &scene.probe {
         let items = probe.indices.iter().copied().filter_map(|i| {
             let item = scene.items.get(i)?;
-            if scene.veils(i) || held.has(i, item) || scene.stands_out(i) {
+            if scene.veils(i) || held.has(i, item) || scene.stands_out_held(i, item, &lit_held) {
                 return None;
             }
             Some((item, scene.boxes[i]))
@@ -959,7 +960,7 @@ fn overlays(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width, height
     // Selection and highlight changes must not invalidate board geometry.
     if !scene.selected.is_empty() || !scene.highlighted.is_empty() || !scene.lit_nets.is_empty() {
         for (i, (item, area)) in scene.items.iter().zip(scene.boxes.iter().copied()).enumerate() {
-            let (lit, chosen) = (scene.stands_out(i), held.has(i, item));
+            let (lit, chosen) = (scene.stands_out_held(i, item, &lit_held), held.has(i, item));
             if chosen && !scene.veils_chosen(i) || lit && !scene.veils(i) {
                 shapes(batch, scene, t, [x, y, x + width, y + height], (lit, chosen), std::iter::once((item, area)));
             }
@@ -1084,6 +1085,43 @@ fn overlays(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width, height
         for (pad_id, b) in by_pad {
             let color = if scene.selected.contains(&pad_id) { 0xff3030ff } else { 0xb0b0b0cc };
             draw_box(b, color);
+        }
+    }
+    // Highlight individually selected or highlighted table cells (fill + crisp border).
+    if !scene.cell_boxes.is_empty() && (!scene.selected.is_empty() || !scene.highlighted.is_empty()) {
+        let mut cell_items: Vec<super::Item> = Vec::new();
+        let edge_w = (2.0 / t.scale).max(0.05);
+        for &(cid, corners) in scene.cell_boxes.iter() {
+            let sel = scene.selected.contains(&cid);
+            let lit = !sel && scene.highlighted.contains(&cid);
+            if !sel && !lit {
+                continue;
+            }
+            let (fill_c, edge_c) = if sel { (0xffe26a40, 0xffe26aff) } else { (0x48fff338, 0x48fff3ff) };
+            cell_items.push(super::Item {
+                id: 0,
+                layer: -1,
+                color: fill_c,
+                shape: Shape::Polygon(corners.into(), 0.0),
+            });
+            for k in 0..4 {
+                cell_items.push(super::Item {
+                    id: 0,
+                    layer: -1,
+                    color: edge_c,
+                    shape: Shape::Line(corners[k], corners[(k + 1) % 4], edge_w),
+                });
+            }
+        }
+        if !cell_items.is_empty() {
+            geometry(
+                batch,
+                scene,
+                t,
+                [x, y, x + width, y + height],
+                false,
+                cell_items.iter().map(|i| (i, i.bounds())),
+            );
         }
     }
     geometry(
@@ -2645,7 +2683,7 @@ fn sketch_modes_and_layer_alpha_stepping() {
     }
     assert_eq!(zone.layer_alpha.get(&0).copied(), Some(51));
     assert_eq!(zone.step_layer_alpha(0, 0xc83434ff, true), 64);
-    // Regression control (p1798296718): in Dimmed mode, inactive alpha must never exceed active alpha
+    // Regression control: in Dimmed mode, inactive alpha must never exceed active alpha
     // for any multiplier in [51, 255], including 0x52 fills at 51..=73.
     zone.high_contrast = super::HighContrastMode::Dimmed;
     for mult in 51u8..=255 {
@@ -2716,7 +2754,7 @@ fn ratsnest_mode_cycle_and_local_ratsnest_filter() {
     assert_eq!(count_wires(&scene), 1); // R1.2 stays visible alone!
     scene.local_ratsnest_ids.remove(&1002);
     assert_eq!(count_wires(&scene), 0); // Both off again.
-    // Visibility gate applies after XOR (p1798298310): toggling pad 1001 with B.Cu hidden in Visible
+    // Visibility gate applies after XOR: toggling pad 1001 with B.Cu hidden in Visible
     // must NOT draw the hidden F.Cu->B.Cu edge whether global ratsnest is on or off.
     scene.ratsnest_mode = RatsnestMode::Visible;
     scene.hidden.insert(2);
@@ -3015,7 +3053,7 @@ fn toggle_bounding_boxes_draws_visible_item_boxes_only() {
     scene.selected.insert(1);
     let sel = colors_drawn(&scene);
     assert!(sel.contains(&0xff3030ff) && !sel.contains(&0xff40ffff));
-    // Per-pad piece bounding boxes (p1798305752): selecting only pad1 draws red for pad1,
+    // Per-pad piece bounding boxes: selecting only pad1 draws red for pad1,
     // grey for pad2, while keeping the magenta parent footprint union.
     let pad1 = (1u64 << 51) | (1u64 << 49) | 101;
     let pad2 = (1u64 << 51) | (1u64 << 49) | 102;

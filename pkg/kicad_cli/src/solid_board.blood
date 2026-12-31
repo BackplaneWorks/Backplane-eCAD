@@ -14,6 +14,8 @@ pub struct Product { pub tail: str, pub look: Look, pub shape: kicad_geom.stack.
 pub struct Ask {
     pub tracks: bool = false
     pub pads: bool = false
+    /// Keep the assembly tree for Universal 3D, even when drilling removes every pad face.
+    pub pad_group: bool = false
     pub zones: bool = false
     pub inner: bool = false
     pub silk: bool = false
@@ -260,20 +262,26 @@ priv fn box_of(rings: [Vec<kicad_geom.arcs.Side>]) -> (f64, f64, f64, f64) {
 /// Blocks with the drills that reach them.
 fn Work.near(w: Work, of_body: bool, blocks: [kicad_geom.stack.Block], wider: f64, clear: bool) -> Vec<kicad_geom.stack.Block> {
     let out: Vec<kicad_geom.stack.Block> = []
-    let boxes: Vec<(f64, f64, f64, f64)> = []
+    let boxes: Vec<(f64, f64, f64, f64, f64, f64)> = []
     for b in blocks {
         out.push(kicad_geom.stack.Block { rings: b.rings.clone(), low: b.low, high: b.high, spared: b.spared })
-        if !b.spared { boxes.push(box_of(b.rings)) }
+        if !b.spared {
+            let rect = box_of(b.rings)
+            boxes.push((rect.0,rect.1,rect.2,rect.3,b.low,b.high))
+        }
     }
     for t in w.tools {
         if of_body && !t.body || !of_body && !t.copper { continue }
+        // A front countersink can cross the bore without reaching a back pad.
+        let up = if t.grow > 0.0 && clear { ALONG } else { 0.0 }
         let hit = false
-        for b in boxes { if t.l <= b.2 && b.0 <= t.r && t.d <= b.3 && b.1 <= t.u { hit = true; break } }
+        for b in boxes {
+            if t.low + up >= b.5 || t.high + up <= b.4 { continue }
+            if t.l <= b.2 && b.0 <= t.r && t.d <= b.3 && b.1 <= t.u { hit = true; break }
+        }
         if !hit { continue }
         let ring: Vec<kicad_geom.arcs.Side> = []
         for s in t.ring { ring.push(widened(s, wider)) }
-        // KiCad lets cones from the front start a little deeper to cut cleanly. Beside tracks that can leave slivers, which go without it.
-        let up = if t.grow > 0.0 && clear { ALONG } else { 0.0 }
         out.push(kicad_geom.stack.Block { rings: [ring], low: t.low + up, high: t.high + up, cut: true, foot: if t.grow == 0.0 { 0.0 } else { t.foot + wider }, grow: t.grow })
     }
     out
@@ -548,7 +556,10 @@ pub fn made_told(board: kicad_cli.model.BoardModel, src: str, path: str, a: Ask,
             for name in names { w.raise(false, nets.lookup(name) ?? [], "fused copper", mut wires)? }
         }
         if !wires.solids.is_empty() || !wires.sheets.is_empty() { out.push(Product { tail: "copper", look: Look { ..copper }, shape: move wires }) }
-        if !lands.solids.is_empty() || !lands.sheets.is_empty() { out.push(Product { tail: "pad", look: if a.parts { Look { rgb: [0.5, 0.5, 0.5], metallic: 1.0, rough: 0.4 } } else { Look { ..copper } }, shape: move lands, probes }) }
+        // KiCad creates the pad assembly before cutting the bores. A narrow
+        // plated pad can disappear entirely during that cut.
+        let keep_pads = a.pad_group && !a.fuse && got.pads.any({ p => p.bore.is_some() })
+        if keep_pads || !lands.solids.is_empty() || !lands.sheets.is_empty() { out.push(Product { tail: "pad", look: if a.parts { Look { rgb: [0.5, 0.5, 0.5], metallic: 1.0, rough: 0.4 } } else { Look { ..copper } }, shape: move lands, probes }) }
         if !barrels.solids.is_empty() { out.push(Product { tail: "via", look: Look { ..copper }, shape: move barrels }) }
         for (l, tail, off) in [(kicad_plot.F_SILK, "silkscreen", SILK), (kicad_plot.B_SILK, "silkscreen", SILK), (kicad_plot.F_MASK, "soldermask", 15000), (kicad_plot.B_MASK, "soldermask", 15000)] {
             let top = l == kicad_plot.F_SILK || l == kicad_plot.F_MASK
@@ -566,6 +577,9 @@ pub fn made_told(board: kicad_cli.model.BoardModel, src: str, path: str, a: Ask,
     bends_of(board.gr_arcs, board.gr_rects, board.gr_circles, board.gr_polys, mut bends)
     for fp in board.footprints { bends_of(fp.arcs, fp.rects, fp.circles, fp.polys, mut bends) }
     let (low, high) = if apart >= 10000 { (back.top(), front.bottom()) } else { (0i64, kicad_cli.models3d_glb.body_nm(board)) }
+    // STEP_PCB_MODEL::MakeShapes simplifies the outline before naming
+    // islands. Its polygon order determines which body gets each suffix.
+    if w.edges.polys.len() > 1 { w.edges = w.edges.clone().simplified() }
     for poly in w.edges.polys {
         let rings: Vec<Vec<kicad_geom.arcs.Side>> = []
         for ring in poly {
@@ -648,5 +662,18 @@ test "a board without an outline is as large as its texts read" {
             wide.push(high - low)
         }
         assert wide[0] > 0.5 && wide[0] < 4.0 && wide[0] == wide[1]
+    }
+}
+
+test "separate board bodies follow the simplified outline order" {
+    provide { std.sys.MemFs(), std.sys.Env.Empty } {
+        let src = r#"(kicad_pcb (version 20260101) (generator "x") (general (thickness 1.6))
+            (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+            (gr_rect (start 0 0) (end 40 30) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts") (uuid "00000000-0000-4000-8000-000000000001"))
+            (gr_rect (start 50 20) (end 60 40) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts") (uuid "00000000-0000-4000-8000-000000000002")))"#
+        let all = made(kicad_cli.model.parse_board(src, "a"), src, "/a.kicad_pcb", Ask {})?
+        assert all.len() == 2
+        assert all[0].shape.spots.all({ p => p.x >= 50.0 })
+        assert all[1].shape.spots.all({ p => p.x <= 40.0 })
     }
 }

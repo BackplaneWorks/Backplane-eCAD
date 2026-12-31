@@ -10,7 +10,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
 HOME = os.path.expanduser("~")
-KICAD = os.environ.get("KICAD_CLI", HOME + "/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli")
+KICAD = os.environ.get("KICAD_CLI", HOME + "/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5/bin/kicad-cli")
 TMP = os.environ.get("BP_TMP", HOME + "/.cache/bp-tmp")
 OPTIONS = {
     "gencad": [["-f"], ["--unique-pins"], ["--unique-footprints"], ["--use-drill-origin"], ["--store-origin-coord"], ["-f", "--unique-pins", "--use-drill-origin", "--store-origin-coord"]],

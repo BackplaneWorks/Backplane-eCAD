@@ -100,3 +100,77 @@ fn a_real_board_goes_without_and_back() {
         assert_eq!(changed, [one.pad]);
     }
 }
+
+/// Compare our Remove Unused Pads (Vias + Pads, Keep outside layers) against the file saved by
+/// released KiCad 17.4's Unused Pads dialog on 4-layer `tinytapeout-demo.kicad_pcb`.
+#[test]
+#[ignore = "requires ROW68_KICAD174_DIR with unused_pads_tt.kicad_pcb and real Blood library"]
+fn matches_released_kicad174_remove_unused_pads_on_tinytapeout() {
+    let out_dir = PathBuf::from(std::env::var_os("ROW68_KICAD174_DIR").unwrap());
+    let src_path = std::env::var_os("KICAD_REF").map_or("/usr/share/kicad".into(), PathBuf::from).join("demos/tiny_tapeout/tinytapeout-demo.kicad_pcb");
+    let kicad_saved = out_dir.join("unused_pads_tt.kicad_pcb");
+
+    let mut doc = Document::open(&src_path).unwrap();
+    let rings = doc.rings().unwrap();
+    let all: BTreeSet<u64> = rings.iter().map(|r| r.item).collect();
+    let changes: Vec<(u64, String, String)> = all
+        .iter()
+        .map(|id| (*id, KEY.to_owned(), Keep::Outer.word().to_owned()))
+        .collect();
+    doc.apply(&Edit::SetProperties { changes }).unwrap();
+
+    let ours_tree = parse(&doc.text().unwrap()).unwrap();
+    let kicad_tree = parse(&std::fs::read_to_string(&kicad_saved).unwrap()).unwrap();
+
+    let collect_vias = |tree: &Sexpr| -> BTreeMap<String, Option<Keep>> {
+        tree.all("via")
+            .filter_map(|v| {
+                let u = v.get("uuid").or_else(|| v.get("tstamp"))?.arg(0);
+                Some((u, now(v)))
+            })
+            .collect()
+    };
+    let collect_pads = |tree: &Sexpr| -> BTreeMap<(String, String), Option<Keep>> {
+        let mut m = BTreeMap::new();
+        for fp in tree.all("footprint") {
+            let fpu = fp.get("uuid").or_else(|| fp.get("tstamp")).map(|u| u.arg(0)).unwrap_or_default();
+            for (idx, p) in fp.all("pad").enumerate() {
+                if p.arg(1) == "thru_hole" {
+                    let key = p.get("uuid").map(|u| u.arg(0)).unwrap_or_else(|| format!("#{idx}"));
+                    m.insert((fpu.clone(), key), now(p));
+                }
+            }
+        }
+        m
+    };
+
+    let ours_vias = collect_vias(&ours_tree);
+    let kicad_vias = collect_vias(&kicad_tree);
+    assert_eq!(ours_vias.len(), kicad_vias.len(), "via count mismatch");
+    let via_diffs: Vec<_> = ours_vias
+        .iter()
+        .filter(|(u, k)| kicad_vias.get(*u) != Some(*k))
+        .take(10)
+        .map(|(u, k)| format!("via {u}: ours={k:?} kicad={:?}", kicad_vias.get(u)))
+        .collect();
+    assert!(via_diffs.is_empty(), "via unused-pad settings differ:\n{}", via_diffs.join("\n"));
+
+    let ours_pads = collect_pads(&ours_tree);
+    let kicad_pads = collect_pads(&kicad_tree);
+    assert_eq!(ours_pads.len(), kicad_pads.len(), "thru_hole pad count mismatch");
+    let pad_diffs: Vec<_> = ours_pads
+        .iter()
+        .filter(|(k, v)| kicad_pads.get(*k) != Some(*v))
+        .take(10)
+        .map(|(k, v)| format!("pad {k:?}: ours={v:?} kicad={:?}", kicad_pads.get(k)))
+        .collect();
+    assert!(pad_diffs.is_empty(), "pad unused-pad settings differ:\n{}", pad_diffs.join("\n"));
+
+    eprintln!(
+        "Row 68 Remove Unused Pads vs released KiCad 17.4 on tinytapeout-demo.kicad_pcb: {}/{} vias and {}/{} thru_hole pads matched",
+        ours_vias.len(),
+        ours_vias.len(),
+        ours_pads.len(),
+        ours_pads.len(),
+    );
+}

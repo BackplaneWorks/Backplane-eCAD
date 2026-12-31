@@ -69,7 +69,7 @@ def clean(b,d):
     if t.startswith("$HEADER\nGENCAD"): t=parts(t)
     t=re.sub(r"\d{4}/\d\d/\d\d\.\d+:\d\d?:\d\d?","WHEN",t)
     t=re.sub(r"\d{4}[-/.]\d\d[-/.]\d\d(?:[T, ]+\d\d[:.]\d\d(?:[:.]\d\d)?)?(?:[+-]\d\d:?\d\d|Z)?","WHEN",t); t=re.sub(r"(?<![.\d])20\d\d[01]\d[0-3]\d[ .T]?[0-2]\d[0-5]\d[0-5]\d\b|D:\d{14}","WHEN",t)
-    t=re.sub(r"\b\d\d?:\d\d?:\d\d?\b(?: [AP]M)?","CLOCK",t); t=re.sub(r"GenerationSoftware,[^*]*|G04 Created by [^\n]*|Export time [^\n]*|.Vendor.: .[^\n]*|.Application.: .[^\n]*|.Version.: .(?:0\.1|10\.99)[^\n]*|<SoftwarePackage name=[^>]*>|; DRILL file [^\n]*|KiCad 10\.99[^\n\"]*|kicad-blood [^\n\"]*|Backplane[^\n\"]*kicad-blood[^\n\"]*","SOFT",t)
+    t=re.sub(r"\b\d\d?:\d\d?:\d\d?\b(?: [AP]M)?","CLOCK",t); t=re.sub(r"Export time [^\n]*|; DRILL file [^\n]*","SOFT",t)
     t=re.sub(r"The current configuration does not include the (symbol|footprint) library '([^']*)'|The (symbol|footprint) library '([^']*)' (?:was not found at '[^']*'|is not enabled in the current configuration)",lambda m:"NOLIB "+(m[2] or m[4]),t)
     t=re.sub(r"\n?warning: (?:KiCad's 3D model folder was not|the 3D model of )[^\n]*","",t); t=re.sub(r"\n([\t ]*)(?:\(libraries\)|<libraries/>|\(libraries\n.*?\n\1\)|<libraries>.*?\n\1</libraries>)","\nLIBS",t,flags=re.S)
     return re.sub(r"(Mon|Tue|Wed|Thu|Fri|Sat|Sun)\w* .*\d{4}","DAY",t)

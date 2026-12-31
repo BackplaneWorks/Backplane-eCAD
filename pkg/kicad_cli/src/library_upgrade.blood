@@ -258,6 +258,16 @@ pub fn upgrade_footprint(src: str, name: str) -> str fails { NoUpgrade } {
     all_copper(kicad_sexpr.Tree.List(move out).pretty())
 }
 
+/// Read one Allegro package drawing without writing a board or companion files.
+pub fn allegro_module(move data: Vec<u8>, name: str) -> str fails { NoUpgrade } {
+    let item = kicad_import.read_allegro_footprint(move data, name) catch { kicad_import.Broken { what } => fail NoUpgrade { what } }
+    let raw = kicad_sexpr.tree(item.text) catch { _ => fail NoUpgrade { what: "invalid Allegro footprint" } }
+    let fp = saved_footprint(raw.without(["transform"]), "footprint $name")
+    let lib: kicad_sexpr.Tree = .List([kicad_sexpr.atom("kicad_footprint_lib"), node("version", BOARD_FORMAT),
+        kicad_sexpr.strings("generator", ["kicad_footprint_editor"]), kicad_sexpr.strings("generator_version", ["10.99"]), fp])
+    lib.pretty()
+}
+
 /// `fp upgrade [-o OUTPUT] [--force] [--allow-data-loss] LIBRARY.pretty`. Every footprint is converted before the first is written.
 pub fn run_footprints(args: [str], lossy: bool = false) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { NoUpgrade } {
     let (input, output, force) = library_args(args)?
@@ -265,12 +275,25 @@ pub fn run_footprints(args: [str], lossy: bool = false) -> u8 needs { std.sys.Fs
     if output.is_empty() && !holds_footprints(input) { return needs_output() }
     if !(std.sys.Fs.exists(input) ?? false) { std.sys.Stdio.eprintln("Footprint library path does not exist or is not accessible"); return 3 }
     let names: Vec<str> = []
-    let entries = std.sys.Fs.list(input) catch { _ => fail NoUpgrade { what: "library that is not a folder" } }
+    let drawing = input.lower().ends_with(".dra")
+    if drawing {
+        if output.is_empty() { return needs_output() }
+    } else {
+        let entries = std.sys.Fs.list(input) catch { _ => fail NoUpgrade { what: "library that is not a folder" } }
+        for e in entries { names.push(e.name.clone()) }
+    }
     if !output.is_empty() && (std.sys.Fs.exists(output) ?? false) { std.sys.Stdio.eprintln("Output path must not conflict with existing path"); return 4 }
-    for e in entries { names.push(e.name.clone()) }
     names.sort()
     let made: Vec<(str, str)> = []
-    let old = force
+    let old = force || drawing
+    if drawing {
+        let file = kicad_cli.paths.leaf(input)
+        let name = file[0..file.len() - 4].clone()
+        if name.is_empty() { std.sys.Stdio.eprintln("Unable to convert library"); return 2 }
+        let data = std.sys.Fs.read(input) catch { _ => { std.sys.Stdio.eprintln("Unable to load library"); return 2 } }
+        let text = allegro_module(move data, name) catch { _ => { std.sys.Stdio.eprintln("Unable to convert library"); return 2 } }
+        made.push(("$name.kicad_mod", text))
+    }
     // First of all, as a library with one footprint that cannot be done here goes to KiCad, which cuts that off.
     let lost: Vec<str> = []
     for n in names { if n.ends_with(".kicad_mod") { for l in behind_the_end("$input/$n") { lost.push(l.clone()) } } }

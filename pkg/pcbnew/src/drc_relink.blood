@@ -27,13 +27,13 @@ priv fn same_conductor(a: pcbnew.board.Board, i: u64, b: pcbnew.board.Board, j: 
         let u = a.vias[p.sub]
         let v = b.vias[q.sub]
         if u.remove_unused != v.remove_unused || u.keep_ends != v.keep_ends || u.no_zone != v.no_zone ||
-           u.forced != v.forced || u.machined != v.machined || u.free != v.free { return false }
+           u.forced != v.forced || u.machined != v.machined || u.knocks != v.knocks || u.free != v.free { return false }
     }
     if p.kind == .Pad {
         let u = a.pads[p.sub]
         let v = b.pads[q.sub]
         if u.remove_unused != v.remove_unused || u.keep_ends != v.keep_ends || u.no_zone != v.no_zone ||
-           u.forced != v.forced || u.machined != v.machined { return false }
+           u.forced != v.forced || u.machined != v.machined || u.knocks != v.knocks { return false }
     }
     if !contact_geometry(a,p.hole,b,q.hole) { return false }
     for k in 0..p.shapes.len() {

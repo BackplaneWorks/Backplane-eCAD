@@ -15,7 +15,7 @@ from pathlib import Path
 
 ORACLE_CLI = os.environ.get(
     "KICAD_ORACLE_CLI",
-    os.path.expanduser("~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli"),
+    os.path.expanduser("~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5/bin/kicad-cli"),
 )
 
 WORK = os.environ.get("KICAD_BOARDS") or os.path.expanduser("~/Documents/kicad-boards")

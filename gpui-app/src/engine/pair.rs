@@ -1,6 +1,7 @@
 //! Differential pairs on a real board: finding the other half, leaving and reaching pads side by
 //! side, and asking the engine whether both traces clear what is there.
 use super::board_edits::Batch;
+use super::pair_gateways as gates;
 use super::routing::{Joining, Sizes};
 use super::*;
 use crate::editors::pair::*;
@@ -33,8 +34,8 @@ struct Ask<'a> {
     /// The vias that it ends on.
     span: Option<&'a Span>,
     before: &'a Before,
-    /// What the board asks for from a hole to copper and to another hole.
-    holes: [f64; 2],
+    /// What the board asks for from a hole to copper and to another hole, and the rules from one via of the pair to the other.
+    holes: [f64; 3],
 }
 
 fn sizes_of(s: PairSizes) -> Sizes {
@@ -153,6 +154,39 @@ impl Doc {
         }))
     }
 
+    /// The shortest way out of pad `i` for something round at `pos`. From its very middle it is to the left or down, as in KiCad.
+    pub(super) fn pad_way_off(&mut self, i: usize, pos: XY, layers: &[String]) -> R<Option<XY>> {
+        use super::board_edits::rotate_ccw;
+        use super::pads::{self, Look, Place};
+        let (_, n, fp) = self.pad_in_file(i)?;
+        let Some(pad) = fp.all("pad").nth(n) else { return Ok(None) };
+        let place = Place::of(&fp)?;
+        let mut look = Look::read(pad, &place, &self.copper_names());
+        look.angle += place.turn;
+        let inside = rotate_ccw([0.; 2], -look.angle);
+        for layer in layers {
+            if look.copper.ends_with(".Cu") && !look.copper.split_whitespace().any(|l| l == layer) {
+                continue;
+            }
+            let inner = !matches!(layer.as_str(), "F.Cu" | "B.Cu");
+            let index = look.layers.iter().position(|(l, _)| l == layer || inner && l == pads::INNER);
+            let face = look.face(index.map_or(0, |n| n + 1));
+            let small = face.size[0].min(face.size[1]);
+            let corner = match face.shape {
+                pads::RECT => 0.,
+                pads::ROUNDED => small * face.radius.clamp(0., 0.5),
+                pads::OVAL | pads::CIRCLE => small / 2.,
+                _ => return Ok(None),
+            };
+            let local = plus(inside(plus(pos, look.at, -1.)), face.offset, -1.);
+            let local = [0, 1].map(|k| if local[k].abs() > 1e-6 { local[k] } else { [-1e-9, 1e-9][k] });
+            // Far enough that there is a way out from anywhere.
+            let out = pad_force(local, face.size, corner, 1e3).map(rotate_ccw([0.; 2], look.angle));
+            return Ok(out.map(|f| { let l = f[0].hypot(f[1]); f.map(|v| v / l) }));
+        }
+        Ok(None)
+    }
+
     pub(super) fn pair_start(&mut self, path: &Path, at: XY, grid: Option<XY>, layer: &str, reach: Joining) -> R<PairStart> {
         let picked = self.picked(at, grid, Some(layer), false, &reach, None)?;
         let start = self.route_start(path, at, grid, layer, reach)?;
@@ -196,7 +230,7 @@ impl Doc {
             out.width = size("diff_pair_width_nm");
             out.gap = size("diff_pair_gap_nm");
         }
-        if let Some(ruled) = self.ruled_sizes(&start.net, Some(&other), &out.layer, start.at, false)? {
+        if let Some(ruled) = self.ruled_sizes(&start.net, Some(&other), &out.layer, start.at, false, None)? {
             (out.width, out.gap) = (ruled.pair_width, ruled.pair_gap);
         }
         Ok(out)
@@ -206,7 +240,7 @@ impl Doc {
     /// the board does not have that yet. Copper of its own net may touch, but no two holes.
     fn keeps_off(&self, ask: &Ask, vias: Option<Two>, traces: &Two<Vec<XY>>) -> R<bool> {
         let PairSizes { width, gap, .. } = ask.sizes;
-        let [hole, holes] = ask.holes;
+        let [hole, holes, _] = ask.holes;
         if vias.is_none() && ask.before == &Before::default() {
             return Ok(true);
         }
@@ -250,9 +284,19 @@ impl Doc {
         }
         Ok(true)
     }
+    /// `Ask::holes` for a pair that ends on two of `vias` at `at`.
+    fn via_rules(&mut self, nets: &Two<String>, layer: &str, vias: Option<&Span>, at: XY) -> R<[f64; 3]> {
+        let [copper, hole] = self.hole_rules();
+        let ruled = match vias {
+            Some(span) => self.ruled_sizes(&nets[0], Some(&nets[1]), layer, at, false, Some(span))?,
+            None => None,
+        };
+        Ok([copper, hole, ruled.and_then(|r| r.via_gap).unwrap_or(0.)])
+    }
     fn hole_rules(&self) -> [f64; 2] {
         let project: Value = serde_json::from_str(self.rules.texts().0).unwrap_or(Value::Null);
-        ["min_hole_clearance", "min_hole_to_hole"].map(|key| project.pointer(&format!("/board/design_settings/rules/{key}")).and_then(Value::as_f64).unwrap_or(0.))
+        // A quarter of a millimetre for each, as in KiCad, where the project does not say.
+        ["min_hole_clearance", "min_hole_to_hole"].map(|key| project.pointer(&format!("/board/design_settings/rules/{key}")).and_then(Value::as_f64).unwrap_or(0.25))
     }
 
     fn pair_clear(&mut self, ask: &Ask, traces: &Two<Vec<XY>>) -> R<bool> {
@@ -271,7 +315,7 @@ impl Doc {
 
     /// What gives way to both traces, and the vias they end on.
     fn pair_push(&mut self, ask: &Ask, traces: &Two<Vec<XY>>, vias: Option<Two>) -> R<Option<Vec<Pushed>>> {
-        if !self.keeps_off(ask, vias, traces)? {
+        if !self.keeps_off(ask, vias, traces)? || !self.holes_fit(ask, vias)? {
             return Ok(None);
         }
         let mask = self.mask(ask.layer)?;
@@ -337,7 +381,7 @@ impl Doc {
     ) -> R<PairLead> {
         // Vias of another kind have a size of their own.
         let sizes = vias.map_or(sizes, |s| PairSizes { via: s.size, drill: s.drill, ..sizes });
-        let holes = self.hole_rules();
+        let holes = self.via_rules(nets, &leg.layer, vias, to)?;
         let lead = self.pair_lead_to(nets, leg, sizes, to, raw, straight, way, reach, vias, holes)?;
         if lead.clear || way == Way::Free {
             return Ok(lead);
@@ -657,13 +701,155 @@ impl Doc {
         Ok(best.map(|b| b.1))
     }
 
+    /// What KiCad's router has at these two places, the positive half first.
+    fn prims(&self, ask: &Ask, at: Two) -> R<Option<gates::Ends>> {
+        let nm = |p: XY| p.map(|v| (v * 1e6).round() as i64);
+        let at = at.map(nm);
+        if let Some((_, span)) = ask.before.vias.last().filter(|v| v.0.map(nm) == at) {
+            return Ok(Some(gates::Ends { at, prims: [gates::Prim::Round((span.size * 1e6).round() as i64); 2] }));
+        }
+        let mask = self.layers.iter().find(|l| l.name == ask.layer).map(|l| l.id);
+        let mut found = [None; 2];
+        for (half, net) in ask.nets.iter().enumerate() {
+            let p = at[half];
+            // A pad or a via before a track, and the end of a track before a place along one.
+            let mut best: Option<(u8, gates::Prim)> = None;
+            for (i, t) in self.items.iter().enumerate() {
+                if p[0] < t.x0 - 2 || p[0] > t.x1 + 2 || p[1] < t.y0 - 2 || p[1] > t.y1 + 2 || !self.text_at(t.net_off, t.net_len).is_ok_and(|n| n == net) {
+                    continue;
+                }
+                let new = match t.kind {
+                    KB_ITEM_PAD => self.pad_prim(i, p, ask.layer)?.map(|s| (0, s)),
+                    KB_ITEM_VIA if [t.at_x, t.at_y] == p => Some((1, gates::Prim::Round(t.x1 - t.x0))),
+                    KB_ITEM_TRACK if Some(t.layer) == mask => self.ends_of(*t)?.map(|r| {
+                        let [a, b] = [r.a, r.b].map(nm);
+                        (if a == p || b == p { 2 } else { 3 }, gates::Prim::Track(a, b, (r.width * 1e6).round() as i64))
+                    }),
+                    _ => None,
+                };
+                best = [best, new].into_iter().flatten().min_by_key(|b| b.0);
+            }
+            found[half] = best.map(|b| b.1);
+        }
+        Ok(found[0].zip(found[1]).map(|(p, n)| gates::Ends { at, prims: [p, n] }))
+    }
+    fn pad_prim(&self, i: usize, at: [i64; 2], layer: &str) -> R<Option<gates::Prim>> {
+        use super::pads::{self, Look, Place};
+        let (_, n, fp) = self.pad_in_file(i)?;
+        let Some(pad) = fp.all("pad").nth(n) else { return Ok(None) };
+        let place = Place::of(&fp)?;
+        let mut look = Look::read(pad, &place, &self.copper_names());
+        look.angle += place.turn;
+        if look.at.map(|v| (v * 1e6).round() as i64) != at {
+            return Ok(None);
+        }
+        let inner = !matches!(layer, "F.Cu" | "B.Cu");
+        let index = look.layers.iter().position(|(l, _)| l == layer || inner && l == pads::INNER);
+        let face = look.face(index.map_or(0, |n| n + 1));
+        let nm = |v: f64| (v * 1e6).round() as i64;
+        let [w, h] = face.size;
+        Ok(Some(match face.shape {
+            pads::CIRCLE => gates::Prim::Round(nm(w)),
+            pads::OVAL if w == h => gates::Prim::Round(nm(w)),
+            pads::OVAL => gates::Prim::Oval(nm(w.min(h)), nm(w.max(h)) - nm(w.min(h))),
+            pads::RECT | pads::ROUNDED => {
+                let (s, c) = look.angle.to_radians().sin_cos();
+                gates::Prim::Box([nm(w * c.abs() + h * s.abs()), nm(w * s.abs() + h * c.abs())])
+            }
+            // Any other shape by the room it takes.
+            _ => {
+                let t = self.items[i];
+                gates::Prim::Box([t.x1 - t.x0, t.y1 - t.y0])
+            }
+        }))
+    }
+
+    /// KiCad's own way where nothing stands in it, or where what does can be pushed aside.
+    #[allow(clippy::too_many_arguments)]
+    fn straight_there(&mut self, ask: &Ask, leg: &PairLeg, to: XY, end: Option<Two>, middle: bool, diagonal: bool, way: Way) -> R<Option<PairLead>> {
+        let nm = |v: f64| (v * 1e6).round() as i64;
+        let place = |p: XY| p.map(nm);
+        let s = ask.sizes;
+        let drawn = if leg.corners.is_empty() { leg.alone.clone() } else { leg.traces(&leg.corners, None, s.pitch()) };
+        let start = match &drawn {
+            // From the last pieces of what is drawn.
+            Some(runs) => {
+                let last = runs.each_ref().map(|r| match r[..] {
+                    [.., a, b] => Some((place(b), gates::Prim::Track(place(a), place(b), nm(s.width)))),
+                    _ => None,
+                });
+                let [Some(p), Some(n)] = last else { return Ok(None) };
+                gates::Ends { at: [p.0, n.0], prims: [p.1, n.1] }
+            }
+            None if !leg.corners.is_empty() => return Ok(None),
+            None => match self.prims(ask, leg.from)? {
+                Some(start) => start,
+                None => return Ok(None),
+            },
+        };
+        let dims = gates::Dims {
+            width: nm(s.width), gap: nm(s.gap), via: nm(s.via), via_gap: nm(between_vias(&s, ask.holes)), clearance: nm(self.rules.clearance()),
+        };
+        let target = match end {
+            Some(end) => match self.prims(ask, end)? {
+                Some(there) => Some(there),
+                None => return Ok(None),
+            },
+            None => None,
+        };
+        let vias = ask.span.is_some();
+        let goal = match &target {
+            Some(there) => gates::Goal::On(there, vias),
+            None => gates::Goal::Cursor { at: place(to), vias, middle },
+        };
+        let Some(mut lines) = gates::route(dims, &start, &goal, diagonal) else { return Ok(None) };
+        // Two bends that became one can leave a corner twice, which the engine does not take.
+        let mms = |c: &gates::Chain| -> Vec<XY> {
+            let mut c = c.clone();
+            c.dedup();
+            c.iter().map(|p| p.map(|v| v as f64 / 1e6)).collect()
+        };
+        let bare = Ask { span: None, ..*ask };
+        if way != Way::Free {
+            let mut failed = None;
+            gates::smooth(&dims, &mut lines, |both| {
+                self.pair_clear(&bare, &both.each_ref().map(&mms)).unwrap_or_else(|e| {
+                    failed = Some(e);
+                    false
+                })
+            });
+            if let Some(e) = failed {
+                return Err(e);
+            }
+        }
+        let new = lines.each_ref().map(mms);
+        if new.iter().any(|r| r.len() < 2) {
+            return Ok(None);
+        }
+        let traces = match &drawn {
+            Some(runs) => [0, 1].map(|i| crate::editors::tools::simplify(&[&runs[i][..], &new[i][1..]].concat())),
+            None => new,
+        };
+        let last = traces.each_ref().map(|r| r[r.len() - 1]);
+        let there = if vias { Some(last) } else { end };
+        let lead = PairLead { corners: vec![], clear: true, end: there, gathered: there.is_none().then_some(last), pushed: vec![], traces };
+        let holes = there.filter(|_| vias);
+        if way == Way::Free || self.pair_clear(ask, &lead.traces)? && self.vias_fit(ask, holes, &lead.traces)? {
+            return Ok(Some(lead));
+        }
+        if way == Way::Shove {
+            return Ok(self.pair_push(ask, &lead.traces, holes)?.map(|pushed| PairLead { pushed, ..lead }));
+        }
+        Ok(None)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn pair_lead_to(
-        &mut self, nets: &Two<String>, leg: &PairLeg, sizes: PairSizes, to: XY, raw: XY, straight: bool, way: Way, reach: &Joining, vias: Option<&Span>, holes: [f64; 2],
+        &mut self, nets: &Two<String>, leg: &PairLeg, sizes: PairSizes, to: XY, raw: XY, straight: bool, way: Way, reach: &Joining, vias: Option<&Span>, holes: [f64; 3],
     ) -> R<PairLead> {
         let ask = Ask { nets, layer: &leg.layer, sizes, span: vias, before: &leg.before, holes };
         let pitch = sizes.pitch();
-        let (mut to, mut end) = (to, None);
+        let (mut to, mut end, mut middle_of) = (to, None, false);
         if let Some(picked) = self.pair_end(nets, &leg.layer, vias.is_some(), raw, to, sizes.gap, reach)? {
             // Tracks cannot finish on their own start. A layer change can
             // still use that pair as the centre for a new pair of vias.
@@ -677,6 +863,7 @@ impl Doc {
                 let tight = nearer(there.at[0], there.at[1], sizes.via + between_vias(&sizes, holes));
                 if vias.is_some() && (there.alike || way == Way::Shove && (tight || there.at.iter().all(at_start))) {
                     // New vias go about the middle of the two, with half a nanometre rounded away from zero as in KiCad.
+                    middle_of = true;
                     to = [0, 1].map(|k| (((there.at[0][k] + there.at[1][k]) * 1e6).round() / 2.).round() / 1e6);
                 } else {
                     end = Some(if picked.net == nets[0] { there.at } else { [there.at[1], there.at[0]] });
@@ -685,6 +872,9 @@ impl Doc {
         }
         if let Some(span) = vias.filter(|_| way == Way::Shove && end.is_none()) {
             to = self.via_head(&ask, span, to)?;
+        }
+        if let Some(lead) = self.straight_there(&ask, leg, to, end, middle_of, !straight, way)? {
+            return Ok(lead);
         }
         let stub = |f: &Fan, k: f64| {
             let mut run = vec![f.at];
@@ -901,8 +1091,37 @@ impl Doc {
         }
         Ok(None)
     }
+    /// Whether new holes keep off those that the board has on the pair's own nets. KiCad's router does not look at these, and
+    /// its rules check then finds them.
+    fn holes_fit(&self, ask: &Ask, vias: Option<Two>) -> R<bool> {
+        let (Some(at), Some(span)) = (vias, ask.span) else { return Ok(true) };
+        for (i, t) in self.items.iter().enumerate() {
+            let reach = ((span.drill + ask.holes[1]) * 1e6) as i64;
+            let near = |p: &XY| {
+                let [x, y] = p.map(|v| (v * 1e6).round() as i64);
+                x > t.x0 - reach && x < t.x1 + reach && y > t.y0 - reach && y < t.y1 + reach
+            };
+            if !matches!(t.kind, KB_ITEM_PAD | KB_ITEM_VIA) || !at.iter().any(near) || !self.text_at(t.net_off, t.net_len).is_ok_and(|n| ask.nets.iter().any(|o| o == n)) {
+                continue;
+            }
+            let there = xy(t.at_x, t.at_y);
+            let hole = |s: &crate::editors::sexpr::Sexpr| s.get("drill").and_then(|d| d.num(0).or_else(|| d.num(1)));
+            let drill = if t.kind == KB_ITEM_VIA {
+                hole(&self.expression(*t)?)
+            } else {
+                let (_, n, fp) = self.pad_in_file(i)?;
+                fp.all("pad").nth(n).and_then(hole)
+            };
+            let Some(drill) = drill.filter(|d| *d > 0.) else { continue };
+            // One in the same place is that via itself.
+            if at.iter().any(|a| far(*a, there) > 1e-6 && nearer(*a, there, (drill + span.drill) / 2. + ask.holes[1])) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
     fn vias_fit(&mut self, ask: &Ask, vias: Option<Two>, traces: &Two<Vec<XY>>) -> R<bool> {
-        if !self.keeps_off(ask, vias, traces)? {
+        if !self.keeps_off(ask, vias, traces)? || !self.holes_fit(ask, vias)? {
             return Ok(false);
         }
         for (net, at) in ask.nets.iter().zip(vias.into_iter().flatten()) {
@@ -940,15 +1159,15 @@ impl Doc {
         Ok(batch)
     }
 }
-/// From the copper of one via of a pair to that of the other: the pair's gap, or more where the holes
-/// have to be farther from each other or from copper, as KiCad's router reckons it. Each hole also keeps
+/// From the copper of one via of a pair to that of the other: the pair's gap, or more where a
+/// clearance rule wants it, or the holes have to be farther from each other or from copper, as KiCad's router reckons it. Each hole also keeps
 /// off the other trace, which comes in beside it and turns off at 45 degrees just before its own via.
-fn between_vias(sizes: &PairSizes, [off, holes]: [f64; 2]) -> f64 {
+fn between_vias(sizes: &PairSizes, [off, holes, copper]: [f64; 3]) -> f64 {
     let ring = (sizes.via - sizes.drill) / 2.;
     let (reach, beside) = (sizes.drill / 2. + off + sizes.width / 2., sizes.pitch() / 2.);
     // Up to the nanometre, so that rounding does not eat into it.
     let turned = if off > 0. { 2. * (reach * reach / 2. - beside * beside).max(0.).sqrt() - sizes.via + 4e-6 } else { 0. };
-    sizes.gap.max(holes - 2. * ring).max(off - ring).max(turned)
+    sizes.gap.max(copper).max(holes - 2. * ring).max(off - ring).max(turned)
 }
 /// Places near `at`, the nearest first.
 fn around(at: XY) -> impl Iterator<Item = XY> {

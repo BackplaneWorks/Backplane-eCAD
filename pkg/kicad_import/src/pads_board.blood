@@ -12,7 +12,7 @@ pub fn is_pads(data: [u8]) -> bool {
     false
 }
 
-/// A board from a PADS file. `asked` when a report or a map of layers is wanted. A failure without words is something only KiCad reads.
+/// A board from a PADS file. `asked` when a report or a map of layers is wanted.
 pub fn read_pads(data: [u8], map: Vec<(str, str)> = [], asked: bool = false) -> Board fails { Broken } {
     let o = PadsBoard { p: Pads.new(data), b: Board.new(), rows: [], to: Map.new(), nets: Map.new(), pins: Map.new() }
     o.p.read()?
@@ -22,7 +22,6 @@ pub fn read_pads(data: [u8], map: Vec<(str, str)> = [], asked: bool = false) -> 
     o.set_layers(tiers, asked)
     if o.p.mask is .Some(v) { o.b.mask = o.size(v) }
     o.set_origin()
-    if !o.fits() { fail broken("") }
     o.set_stack(tiers)
     o.name_nets()
     let blocks: Map<str, str> = Map.new()
@@ -134,22 +133,6 @@ fn PadsBoard.set_origin(mut o: PadsBoard) {
         x0 = std.num.min(x0, q.x); x1 = std.num.max(x1, q.x); y0 = std.num.min(y0, q.y); y1 = std.num.max(y1, q.y)
     } }
     if any && x0 < x1 && y0 < y1 { o.p.x0 = (x0 + x1) / 2.0; o.p.y0 = (y0 + y1) / 2.0 }
-}
-
-fn PadsBoard.near(o: PadsBoard, x: f64, y: f64) -> bool {
-    let most = 2000000000.0 / o.p.scale()
-    std.f64.abs(x) < most && std.f64.abs(y) < most && std.f64.abs(x - o.p.x0) < most && std.f64.abs(y - o.p.y0) < most
-}
-
-fn PadsBoard.holds(o: PadsBoard, d: PadsShape) -> bool { d.points.all({ q => o.near(q.x, q.y) }) }
-
-/// Whether the board is small enough for KiCad's coordinates; what it does with others depends on the way they overflow.
-fn PadsBoard.fits(o: PadsBoard) -> bool {
-    if o.p.parts.any({ q => !o.near(q.x, q.y) }) || o.p.texts.any({ q => !o.near(q.x, q.y) }) || o.p.points.any({ q => !o.near(q.x, q.y) }) { return false }
-    for r in o.p.routes { for t in r.runs { if t.points.any({ q => !o.near(q.x, q.y) }) { return false } } }
-    if o.p.edges.any({ d => !o.holds(d) }) || o.p.drawings.any({ d => !o.holds(d) }) || o.p.copper.any({ d => !o.holds(d) }) { return false }
-    for q in o.p.pours { if q.points.any({ c => !o.near(c.x, c.y) }) { return false } }
-    true
 }
 
 /// The tracks and vias of a cluster's nets, together. The last cluster of a net or of a number counts.
@@ -323,7 +306,8 @@ fn PadsBoard.add_copper(mut o: PadsBoard) {
         if is_copper(layer) { net = o.net(c.net) ?? 0 }
         if is_copper(layer) && c.filled {
             if c.points.len() < 3 { continue }
-            o.b.zones.push(Zone { layers: layers_of([layer]), net, rings: [ring_of(shut(o.way(c.points)))] })
+            // Narrow solid copper shapes cannot accommodate thermal spokes.
+            o.b.zones.push(Zone { layers: layers_of([layer]), net, join: 1, clear: 0, rings: [ring_of(shut(o.way(c.points)))] })
             continue
         }
         for j in 1..c.points.len() {
@@ -382,8 +366,8 @@ fn PadsBoard.add_pours(mut o: PadsBoard) {
         if q.style == 2 || q.thermal || !q.closed() { continue }
         let layer = o.layer(q.layer)
         if layer < 0 { o.b.tell(1, "Skipping pour on unmapped layer ${q.layer}"); continue }
-        let z = Zone { layers: layers_of([layer]), rings: [ring_of(o.way(q.points))] }
-        if q.cutout { z.rule = true; z.no_pour = true; z.clear = 0; z.name = "Cutout_${q.owner}" } else {
+        let z = Zone { layers: layers_of([layer]), clear: 0, rings: [ring_of(o.way(q.points))] }
+        if q.cutout { z.rule = true; z.no_pour = true; z.name = "Cutout_${q.owner}" } else {
             z.net = o.net(q.net) ?? 0
             z.priority = most - q.priority + 1
             z.thin = o.size(q.width)
@@ -497,4 +481,18 @@ test "a small PADS board" {
     let f = b.foots[0].clone()
     assert f.name == "D1" && f.at.x == 0 && f.at.y == 0 && f.pads.len() == 2 && f.pads[0].mode == 1 && f.pads[0].lands[2].look == Look.Box && f.pads[0].at.x == -50000000
     assert b.drawn.len() == 4 && b.tracks.len() == 1 && b.tracks[0].net == 1 && b.drawn[0].layer == EDGE
+}
+
+test "PADS filled copper connects pads solidly" {
+    let data = "!PADS-POWERPCB-V9.5-MILS! DESIGN\n*PCB*\nMAXIMUMLAYER 2\n*LINES*\nC1 COPPER 100 100 1 0 VCC\nCOPCLS 5 10 0 1\n0 0\n200 0\n200 10\n0 10\n0 0\n*END*\n"
+    let b = read_pads(std.bytes.of_str(data))?
+    assert b.zones.len() == 1 && b.zones[0].join == 1 && b.zones[0].clear == 0 && b.zones[0].layers.has(F_CU)
+}
+
+test "PADS large outlines clamp after centering" {
+    let data = "!PADS-POWERPCB-V9.5-MILS! DESIGN\n*PCB*\nUNITS 2\nMAXIMUMLAYER 2\n*LINES*\nEDGE BOARD 0 0 1 0\nCLOSED 5 5 0 0\n0 0\n2000 0\n2000 1500\n0 1500\n0 0\n*END*\n"
+    let b = read_pads(std.bytes.of_str(data))?
+    assert b.drawn.len() == 4
+    assert b.drawn.any({ d => d.a.x == -2147483648 && d.a.y == 2147483647 })
+    assert b.drawn.any({ d => d.a.x == 2147483647 && d.a.y == -2147483648 })
 }

@@ -10,7 +10,7 @@ import concurrent.futures as cf, itertools, os, shutil, subprocess, sys, tempfil
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-ORACLE = os.environ.get("KICAD_CLI") or str(Path.home() / ".backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli")
+ORACLE = os.environ.get("KICAD_CLI") or str(Path.home() / ".backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5/bin/kicad-cli")
 DEMO = "demos/multiboard-mezzanine"
 # No bridge: what we cannot do ourselves has to fail here.
 ENV = {**{k: v for k, v in os.environ.items() if k not in ("KICAD_CLI", "BLOOD_KICAD_BRIDGE")}, "BLOOD_KICAD_BRIDGE": "/nonexistent"}

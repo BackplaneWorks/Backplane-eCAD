@@ -9,7 +9,7 @@ import itertools, os, re, shutil, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 OURS = os.path.abspath(sys.argv[1])
-KICAD = os.environ.get("KICAD_CLI") or os.path.expanduser("~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli")
+KICAD = os.environ.get("KICAD_CLI") or os.path.expanduser("~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5/bin/kicad-cli")
 WORK = tempfile.mkdtemp(prefix="pad-openings.", dir=os.environ.get("BP_TMP"))
 ENV = dict(os.environ, BLOOD_KICAD_NO_BRIDGE="1")
 SHAPES = ("circle (at AT) (size 1 1)", "oval (at AT) (size 1 1.6)", "rect (at AT) (size 1 1)", "rect (at AT) (size 1.025 1.4)",
@@ -38,7 +38,7 @@ def clean(data):
     text = data.decode("latin1")
     text = re.sub(r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:[+-]\d\d:\d\d)?|\d{4}/\d\d/\d\d[ .]\d\d:\d\d:\d\d", "WHEN", text)
     text = re.sub(r'"(Vendor|Application|Version)": "[^"]*"', "SOFT", text)
-    return [x for x in text.splitlines() if not re.search(r"GenerationSoftware|G04 Created by|CreationDate|ProjectId|SVG Image created", x)]
+    return [re.sub(r"(?<= date )\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:[+-]\d\d:\d\d|Z)?", "DATE", x) for x in text.splitlines() if not re.search(r"CreationDate|ProjectId|SVG Image created", x)]
 
 
 def runs(exe, path, out):

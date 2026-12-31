@@ -1,5 +1,6 @@
 """Compare native Excellon, Gerber drill, tenting and report files line for line, excluding producer and timestamps."""
 import difflib
+import re
 import os
 from pathlib import Path
 import subprocess
@@ -57,9 +58,9 @@ def export(cli, board, options, dest):
         report += ["--report-path", dest/"custom.rpt"]
     subprocess.run([cli, "pcb", "export", "drill", *options, *report, "-o", str(dest) + "/", board],
                    check=True, stdout=subprocess.DEVNULL, env=env)
-    return {p.name: [line for line in p.read_bytes().splitlines(keepends=True)
+    return {p.name: [re.sub(rb"(?<= date )\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:[+-]\d\d:\d\d|Z)?", b"DATE", line) for line in p.read_bytes().splitlines(keepends=True)
                      if not line.startswith((b"; DRILL file ", b"; #@! TF.CreationDate,", b"Created on ",
-                                             b"%TF.CreationDate,", b"G04 Created by "))]
+                                             b"%TF.CreationDate,"))]
             for p in dest.iterdir()}
 
 

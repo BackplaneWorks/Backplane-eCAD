@@ -69,7 +69,7 @@ PY
 
 # Every setting of every job, against KiCad where it is installed.
 KICAD_SRC="${KICAD_SRC:-$ROOT/.ref/Backplane_KiCad}"
-KICAD_CLI="${KICAD_CLI:-$HOME/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli}"
+KICAD_CLI="${KICAD_CLI:-$HOME/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5/bin/kicad-cli}"
 if [ -x "$KICAD_CLI" ] && [ -d "$KICAD_SRC/qa/data/pcbnew/variant_test" ]; then
   KICAD_CLI="$KICAD_CLI" python3 "$ROOT/test/parity/jobset_settings.py" "$BLOOD_CLI" "$KICAD_SRC/qa/data/pcbnew/variant_test/variant_test.kicad_pro"
   # Whole jobsets: destinations, names, failures, files copied and commands run.

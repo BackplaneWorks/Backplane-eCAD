@@ -1,6 +1,7 @@
 //! What a review shows: the shapes of the wanted nets and parts, their labels, what is still
 //! unrouted, and where the notes go. Asked for again after each edit.
 use super::*;
+use super::cleanup::{Solid, meet};
 use crate::canvas::{REVIEW_LAYER, Rect, Review, ReviewCallout, ReviewNet};
 use crate::editors::schematic_review::SheetConnectivity;
 use crate::review_focus::{ReviewFocus, glob};
@@ -76,10 +77,11 @@ pub(super) fn sheet_now(doc: &mut dyn Session, file: PathBuf) -> R<(PathBuf, sex
     Ok((file, tree, root))
 }
 
-/// The netlist of the whole project, with the open sheets as they stand.
+/// The sheets and nets of the whole project, with the open sheets as they stand. A library from before `nets_only`
+/// sends the rest of the netlist too.
 pub(super) fn project_netlist(doc: &mut dyn Session, file: &Path, root: &Path, beside: &[OpenSheet]) -> Option<sexpr::Sexpr> {
-    let docs: serde_json::Map<_, _> = beside.iter().map(|s| (s.path.to_string_lossy().into_owned(), s.origin.handle().to_string().into())).collect();
-    let input = serde_json::json!({"path":file, "root":root, "docs":docs});
+    let docs: serde_json::Map<_, _> = beside.iter().map(|s| (s.path.to_string_lossy().into_owned(), s.read_as.unwrap_or_else(|| s.origin.handle()).to_string().into())).collect();
+    let input = serde_json::json!({"path":file, "root":root, "docs":docs, "nets_only":true});
     let netlist = doc.zone_read("SchExportNetlist", &input)
         .and_then(|raw| serde_json::from_str::<Value>(&raw).map_err(|e|e.to_string()))
         .and_then(|v| sexpr::parse(v["netlist"].as_str().ok_or("No project netlist")?).map_err(|e| e.to_string()));
@@ -170,6 +172,7 @@ impl Doc {
             (l.id, match l.name.as_str() { "F.Cu" => 1., "B.Cu" => 0.62, _ => 0.8 })
         }).collect();
         let courtyards: HashSet<i32> = self.layers.iter().filter(|l| l.name.ends_with(".CrtYd") || l.name.ends_with(".Courtyard")).map(|l| l.id).collect();
+        let jumpers = self.jumpers()?;
         let (mut items, mut copper, mut bounds) = (vec![], vec![vec![]; names.len()], None);
         let mut plain: HashMap<u64, Rect> = HashMap::new();
         for (item, &owner) in scene.items().iter().zip(&self.owners) {
@@ -194,7 +197,7 @@ impl Doc {
                     items.push(item.clone());
                 }
                 if board && bright.contains_key(&item.layer) {
-                    copper[net as usize].push(Copper::new(&item, owner, t.kind));
+                    copper[net as usize].push(Copper::new(&item, owner, t.kind).joined(&jumpers));
                 }
                 continue;
             }
@@ -216,7 +219,7 @@ impl Doc {
                 plain.entry(item.id).and_modify(|a| *a = merged(Some(*a), b).unwrap()).or_insert(b);
             }
             if board && !outline && bright.contains_key(&item.layer) {
-                copper[net as usize].push(Copper::new(&item, owner, t.kind));
+                copper[net as usize].push(Copper::new(&item, owner, t.kind).joined(&jumpers));
             }
             items.push(item);
         }
@@ -381,10 +384,52 @@ impl Doc {
     }
 }
 
+/// By pad, the first of the pads that its footprint joins it to.
+pub(super) type Jumpers = HashMap<u32, u32>;
+
+/// `updateJumperPads`: the pads of one number when `same`, and those of the numbers in a group.
+fn joined_pads(pads: &[(u32, &str)], same: bool, groups: &[Vec<String>]) -> Jumpers {
+    let mut sets: Vec<Vec<u32>> = groups.iter().map(|g| pads.iter().filter(|p| g.iter().any(|n| n == p.1)).map(|p| p.0).collect()).collect();
+    if same {
+        let mut by: HashMap<&str, Vec<u32>> = HashMap::new();
+        pads.iter().for_each(|p| by.entry(p.1).or_default().push(p.0));
+        sets.extend(by.into_values());
+    }
+    let mut out: Jumpers = pads.iter().map(|p| (p.0, p.0)).collect();
+    for set in sets {
+        let old: HashSet<u32> = set.iter().map(|p| out[p]).collect();
+        let Some(first) = old.iter().min().copied() else { continue };
+        out.values_mut().filter(|n| old.contains(n)).for_each(|n| *n = first);
+    }
+    out.retain(|pad, node| pad != node);
+    out
+}
+
+impl Doc {
+    pub(super) fn jumpers(&self) -> R<Jumpers> {
+        let mut out = Jumpers::new();
+        if self.kind != KB_DOC_BOARD {
+            return Ok(out);
+        }
+        for (i, t) in self.items.iter().enumerate().filter(|(_, t)| t.kind == KB_ITEM_FOOTPRINT && t.flags & KB_FLAG_JUMPERS != 0) {
+            let part = self.expression(*t)?;
+            let same = part.get("duplicate_pad_numbers_are_jumpers").is_some_and(|n| n.arg(0) != "no");
+            let groups: Vec<Vec<String>> = part.get("jumper_pad_groups").into_iter().flat_map(|n| n.items().iter().skip(1))
+                .map(|g| g.items().iter().map(|n| n.text().to_owned()).filter(|n| !n.is_empty()).collect()).collect();
+            let pads = self.items.iter().enumerate().filter(|(_, p)| p.kind == KB_ITEM_PAD && p.parent == i as u32)
+                .map(|(k, p)| Ok((k as u32, self.text_at(p.name_off, p.name_len)?))).collect::<R<Vec<_>>>()?;
+            out.extend(joined_pads(&pads, same, &groups));
+        }
+        Ok(out)
+    }
+}
+
 /// One piece of copper of a net.
 #[derive(Clone)]
 pub(super) struct Copper {
     owner: u32,
+    /// What it is one conductor with: its owner, or the first of the pads that a footprint joins itself.
+    node: u32,
     pub(super) layer: i32,
     kind: u32,
     shape: Shape,
@@ -400,7 +445,12 @@ fn arc_ends(center: XY, radius: f64, start: f64, sweep: f64) -> [XY; 2] {
 
 impl Copper {
     pub(super) fn new(item: &Item, owner: u32, kind: u32) -> Self {
-        Self { owner, layer: item.layer, kind, shape: item.shape.clone(), area: item.bounds() }
+        Self { owner, node: owner, layer: item.layer, kind, shape: item.shape.clone(), area: item.bounds() }
+    }
+    /// The same with what its footprint joins it to.
+    pub(super) fn joined(mut self, jumpers: &Jumpers) -> Self {
+        self.node = jumpers.get(&self.owner).copied().unwrap_or(self.owner);
+        self
     }
     /// Where something else may start.
     pub(super) fn ends(&self) -> Vec<XY> {
@@ -550,7 +600,7 @@ pub(super) fn pieces(copper: &[Copper]) -> Vec<(Vec<usize>, Vec<XY>)> {
     let mut nodes: Vec<usize> = Vec::with_capacity(copper.len());
     let mut first: HashMap<u32, usize> = HashMap::new();
     for (i, c) in copper.iter().enumerate() {
-        nodes.push(if c.kind == KB_ITEM_ZONE { i } else { *first.entry(c.owner).or_insert(i) });
+        nodes.push(if c.kind == KB_ITEM_ZONE { i } else { *first.entry(c.node).or_insert(i) });
     }
     fn root(up: &mut [usize], mut i: usize) -> usize {
         while up[i] != i {
@@ -635,6 +685,7 @@ pub(super) fn pieces(copper: &[Copper]) -> Vec<(Vec<usize>, Vec<XY>)> {
             }
         }
     }
+    join_by_shape(copper, &nodes, &grid, &pours, &rows, &mut up, root);
     let mut groups: HashMap<usize, (Vec<usize>, Vec<XY>)> = HashMap::new();
     for (i, c) in copper.iter().enumerate().filter(|(_, c)| c.kind != KB_ITEM_ZONE) {
         let group = groups.entry(root(&mut up, nodes[i])).or_default();
@@ -642,6 +693,61 @@ pub(super) fn pieces(copper: &[Copper]) -> Vec<(Vec<usize>, Vec<XY>)> {
         group.1.extend(c.ends());
     }
     groups.into_values().collect()
+}
+
+/// `ItemsTouchOnLayer`: what is still apart may also touch elsewhere than at an end, as a track that
+/// crosses a corner of a pad, two pads that overlap, or two pours.
+fn join_by_shape(
+    copper: &[Copper], nodes: &[usize], grid: &HashMap<(i32, [i64; 2]), Vec<usize>>, pours: &HashMap<i32, Vec<usize>>,
+    rows: &[Option<Rows>], up: &mut [usize], root: fn(&mut [usize], usize) -> usize,
+) {
+    let mut last = None;
+    if (0..copper.len()).filter(|&i| copper[i].kind != KB_ITEM_ZONE).all(|i| {
+        let r = root(up, nodes[i]);
+        *last.get_or_insert(r) == r
+    }) {
+        return;
+    }
+    let solids: Vec<Option<Solid>> = copper.iter().map(|c| if c.kind == KB_ITEM_ZONE { None } else { Solid::of(&c.shape) }).collect();
+    for near in grid.values() {
+        for (k, &i) in near.iter().enumerate() {
+            let Some(one) = &solids[i] else { continue };
+            for &j in &near[k + 1..] {
+                let (a, b) = (root(up, nodes[i]), root(up, nodes[j]));
+                if a != b && solids[j].as_ref().is_some_and(|other| one.touches(other)) {
+                    up[a] = b;
+                }
+            }
+        }
+    }
+    let outline = |i: usize| match &copper[i].shape {
+        Shape::Polygon(v, _) if v.len() > 2 => Some(v),
+        _ => None,
+    };
+    for (layer, pours) in pours {
+        for (k, &i) in pours.iter().enumerate() {
+            let Some(v) = outline(i) else { continue };
+            for &j in &pours[k + 1..] {
+                let (a, b) = (root(up, nodes[i]), root(up, nodes[j]));
+                let (Some(w), true) = (outline(j), a != b && meet(copper[i].area, copper[j].area)) else { continue };
+                if v.iter().any(|p| copper[j].holds(*p, 0., rows[j].as_ref())) || w.iter().any(|p| copper[i].holds(*p, 0., rows[i].as_ref())) {
+                    up[a] = b;
+                }
+            }
+            for (j, c) in copper.iter().enumerate().filter(|(_, c)| c.kind != KB_ITEM_ZONE && c.layer == *layer) {
+                let (a, b) = (root(up, nodes[i]), root(up, nodes[j]));
+                let (Some(solid), true) = (&solids[j], a != b && meet(copper[i].area, c.area)) else { continue };
+                let edge = |k: usize| [v[k], v[(k + 1) % v.len()]];
+                let touches = match &rows[i] {
+                    Some(rows) => solid.reached(rows.across(c.area[1], c.area[3]).map(edge)),
+                    None => solid.reached((0..v.len()).map(edge)),
+                };
+                if touches {
+                    up[a] = b;
+                }
+            }
+        }
+    }
 }
 
 pub(super) fn join(left: Vec<Vec<XY>>) -> Vec<[XY; 2]> {
@@ -884,6 +990,46 @@ mod tests {
     }
 
     #[test]
+    fn a_footprint_joins_its_own_pads() {
+        let pads = [(3, "1"), (4, "2"), (5, "1"), (6, "3"), (7, "4")];
+        let sorted = |same, groups: &[&[&str]]| {
+            let groups: Vec<Vec<String>> = groups.iter().map(|g| g.iter().map(|n| n.to_string()).collect()).collect();
+            let mut all: Vec<_> = joined_pads(&pads, same, &groups).into_iter().collect();
+            all.sort_unstable();
+            all
+        };
+        assert_eq!(sorted(false, &[]), []);
+        assert_eq!(sorted(true, &[]), [(5, 3)]);
+        assert_eq!(sorted(false, &[&["1", "2"]]), [(4, 3), (5, 3)]);
+        assert_eq!(sorted(true, &[&["2", "3"], &["3", "1"]]), [(4, 3), (5, 3), (6, 3)]);
+        let pad = |owner, x: f64| piece(owner, KB_ITEM_PAD, 0, Shape::Rect([x, 0.], [1., 1.], 0., 0.));
+        let jumpers = joined_pads(&pads, true, &[]);
+        assert_eq!(unrouted(&[pad(3, 0.), pad(5, 9.)]).len(), 1);
+        assert!(unrouted(&[pad(3, 0.).joined(&jumpers), pad(5, 9.).joined(&jumpers)]).is_empty());
+    }
+
+    /// None of these touches the other with an end or its middle.
+    #[test]
+    fn pieces_join_where_their_shapes_overlap() {
+        let pad = |owner, x: f64, y: f64| piece(owner, KB_ITEM_PAD, 0, Shape::Rect([x, y], [1.5, 2.35], 0., 0.25));
+        let track = |y: f64| piece(9, KB_ITEM_TRACK, 0, Shape::Line([-5., y], [5., y], 0.2));
+        // A track over the top of a pad, and one that passes just above it.
+        assert!(unrouted(&[pad(0, 0., 0.), track(-1.016)]).is_empty());
+        assert!(unrouted(&[pad(0, 0., 0.), track(-1.27)]).is_empty());
+        assert_eq!(unrouted(&[pad(0, 0., 0.), track(-1.28)]).len(), 1);
+        // Two pads that share a corner, and a rounded one that does not reach the other.
+        assert!(unrouted(&[pad(0, 0., 0.), pad(1, 1.3, 2.1)]).is_empty());
+        assert_eq!(unrouted(&[pad(0, 0., 0.), pad(1, 1.45, 2.3)]).len(), 1);
+        // A track across a narrow pour, and one whose round end only reaches into it.
+        let pour = |x: f64, y: f64, r: f64, b: f64| piece(8, KB_ITEM_ZONE, 0, Shape::Polygon(vec![[x, y], [r, y], [r, b], [x, b]].into(), 0.));
+        assert!(unrouted(&[track(0.), pour(-0.5, -3., 0.5, 3.), pad(1, 0., 3.5)]).is_empty());
+        assert!(unrouted(&[track(0.), pour(5.05, -3., 7., 3.), pad(1, 6., 2.)]).is_empty());
+        assert_eq!(unrouted(&[track(0.), pour(5.15, -3., 7., 3.), pad(1, 6., 2.)]).len(), 1);
+        // From pour to pour.
+        let far = pad(1, 9., 0.);
+        assert!(unrouted(&[pad(0, 0., 0.), pour(-1., -1., 5., 1.), pour(4., -2., 9., 2.), far]).is_empty());
+    }
+    #[test]
     fn names_resolve_or_are_reported() {
         let names = ["/a/VBUS", "/b/VBUS", "GND", "/USB_DP", "/USB_DN"];
         let ask = |w: &str| pick(&[w.to_owned()], &names);
@@ -915,6 +1061,9 @@ mod tests {
             let focus = ReviewFocus { nets: some.iter().map(|n| n.0.clone()).collect(), ..Default::default() };
             let review = doc.review(&focus).unwrap();
             assert!(review.missing.is_empty(), "{:?}", review.missing);
+            if review.nets.iter().any(|n| n.unrouted > 0) {
+                eprintln!("open: {:?}", doc.unrouted().unwrap());
+            }
             open.extend(review.nets.into_iter().filter(|n| n.unrouted > 0).map(|n| (n.name, n.unrouted)));
         }
         eprintln!("{} nets in {:?}", nets.len(), start.elapsed());

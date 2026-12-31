@@ -14,6 +14,8 @@ pub struct PdfPage {
     pub line: i64
     /// Where what is fixed on the page is seen from.
     pub head: Option<View> = .None
+    /// The colour is said wherever the canvas has it (`inks`), also when it is the same, as in a drill map.
+    pub repeats: bool = false
 }
 
 pub struct PdfInfo {
@@ -208,12 +210,12 @@ fn Pdf.stream(mut p: Pdf, data: [u8]) -> u64 {
     let handle = p.alloc()
     let length = p.alloc()
     let packed = std.compress.deflate.deflate_zlib(data)
-    p.object(length, "${p.stream_len(packed.len())}\n")
     p.open(handle)
     p.out.push_str("<< /Length $length 0 R /Filter ${p.stream_filter()} >>\nstream\n")
     p.stream_data(packed)
     p.out.push_str("\nendstream\n")
     p.close()
+    p.object(length, "${p.stream_len(packed.len())}\n")
     handle
 }
 
@@ -258,14 +260,23 @@ fn Pdf.pen(mut p: Pdf, pen: i64) {
     p.nums([p.long(w.to_f64())], "w")
 }
 
+fn Pdf.ink(mut p: Pdf, k: Color) {
+    for op in [" rg ", " RG\n"] {
+        for i in 0..3 {
+            if i > 0 { p.page.push_byte(' ') }
+            p.num([k.r, k.g, k.b][i])
+        }
+        p.page.push_str(op)
+    }
+    p.color = .Some(k)
+}
+
 fn Pdf.style(mut p: Pdf, pen: Pen, c: Canvas) {
     let k = pen.color
     let same = false
     if p.color is .Some(o) { same = o.r == k.r && o.g == k.g && o.b == k.b }
     if !same {
-        p.nums([k.r, k.g, k.b], "rg")
-        p.nums([k.r, k.g, k.b], "RG")
-        p.color = .Some(k)
+        p.ink(k)
     }
     if k.a != p.alpha {
         p.alpha = k.a
@@ -671,9 +682,10 @@ fn Pdf.write_pixels(mut p: Pdf, handle: u64, kind: str, w: u64, h: u64, data: [u
     p.close()
 }
 
-fn Pdf.draw(mut p: Pdf, c: Canvas, mut font: Font) fails { Unsupported } {
+fn Pdf.draw(mut p: Pdf, c: Canvas, repeats: bool, mut font: Font) fails { Unsupported } {
     if c.mono { p.mono = true }
     let touch: u64 = 0
+    let ink: u64 = 0
     for i in 0..c.ops.len() {
         while touch < c.touches.len() && c.touches[touch].0 <= i {
             p.pen(c.touches[touch].1)
@@ -681,6 +693,12 @@ fn Pdf.draw(mut p: Pdf, c: Canvas, mut font: Font) fails { Unsupported } {
         }
         let op = c.ops[i]
         if i == c.fixed { p.view = c.view }
+        let said = false
+        while repeats && ink < c.inks.len() && c.inks[ink] <= i {
+            said = true
+            ink += 1
+        }
+        if said { p.ink(op.pen.color) }
         p.style(op.pen, c)
         let w = op.pen.width
         match op.shape {
@@ -1063,7 +1081,7 @@ pub fn write_pdf(pages: [PdfPage], info: PdfInfo, mut font: Font) -> std.bytes.B
         p.page.clear()
         p.page.push_str("0.0072 0 0 0.0072 0 0 cm 1 J 1 j 0 0 0 rg 0 0 0 RG ")
         p.nums([p.long(page.line.to_f64())], "w")
-        p.draw(page.canvas, mut font)?
+        p.draw(page.canvas, page.repeats, mut font)?
         let data = std.mem.replace(mut p.page, std.bytes.Bytes.new())
         let body = p.stream(data.view_of())
         p.page = data

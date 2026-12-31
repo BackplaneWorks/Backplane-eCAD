@@ -38,7 +38,7 @@ pub fn BoardPlot.dxf_outlines(mut b: BoardPlot, runs: [Vec<u64>], contours: bool
             b.drew = []
             for _ in 0..b.parts.len() { b.drew.push(false) }
             layers.push(layer)
-            sets.push(b.everything(layer)?)
+            sets.push(b.everything(layer, true)?)
             let own: Vec<u64> = []
             for k in 0..b.parts.len() { if b.drew[k] { own.push(k) } }
             drew.push(own)
@@ -59,12 +59,13 @@ fn BoardPlot.clips(b: BoardPlot, layer: u64) -> bool { b.o.clip_silk && (layer =
 // Whether a layer is solder mask with a least width.
 fn BoardPlot.is_webbed(b: BoardPlot, layer: u64) -> bool { (layer == F_MASK || layer == B_MASK) && b.least_mask > 0 }
 
-// The areas of a layer, not joined yet. Outlines are of everything: KiCad heeds no wish to leave
-// out or mark parts and their texts here.
-fn BoardPlot.everything(mut b: BoardPlot, layer: u64) -> PolySet fails { Unsupported } {
+// DXF honors the selected fields. The 3D exporter requests the complete layer.
+fn BoardPlot.everything(mut b: BoardPlot, layer: u64, filter_text: bool = false) -> PolySet fails { Unsupported } {
     let (refs, values, hide, sketch, cross) = (b.o.refs, b.o.values, b.o.hide_dnp, b.o.sketch_dnp, b.o.cross_dnp)
-    b.o.refs = true
-    b.o.values = true
+    if !filter_text {
+        b.o.refs = true
+        b.o.values = true
+    }
     b.o.hide_dnp = false
     b.o.sketch_dnp = false
     b.o.cross_dnp = false
@@ -124,7 +125,7 @@ pub fn BoardPlot.dxf(mut b: BoardPlot, run: [u64], contours: bool, from_drill_or
                 for k in known.drew { b.drew[k] = true }
                 c.outlines(known.set)
             } else {
-                let set = b.everything(layer)?
+                let set = b.everything(layer, true)?
                 c.outlines(if b.is_webbed(layer) { set.fractured() } else { set.simplified() })
             }
             // Paste and glue have the drill marks of the page alone, and so has a mask with a least width.
@@ -574,7 +575,7 @@ fn BoardPlot.item_areas(mut b: BoardPlot, t: Thing, part: u64, layer: u64, mut o
     out.drawn(s, 0, b.error, true)?
 }
 
-// The texts of a part, those left out or marked elsewhere too.
+// Apply the same field exclusions to explicit properties and text variables.
 fn BoardPlot.part_words(mut b: BoardPlot, k: u64, layer: u64, mut out: PolySet) fails { Unsupported } {
     for x in 0..b.parts[k].texts.len() {
         let t = b.parts[k].texts[x]
@@ -586,8 +587,12 @@ fn BoardPlot.part_words(mut b: BoardPlot, k: u64, layer: u64, mut out: PolySet) 
         let (is_ref, is_value) = (role == "Reference" || role == "reference", role == "Value" || role == "value")
         if (kind == "property" || role == "reference" || role == "value") && b.is_hidden(t.node) { continue }
         if !is_ref && !is_value && shut { continue }
+        let raw = b.d.said(t.node, 1)
+        if is_ref { if !b.o.refs { continue } }
+        else if is_value { if !b.o.values { continue } }
+        else if !b.o.refs && raw == "$${REFERENCE}" || !b.o.values && raw == "$${VALUE}" { continue }
         b.drew[k] = true
-        b.text_areas(t.node, b.d.said(t.node, 1), k, layer, mut out)?
+        b.text_areas(t.node, raw, k, layer, mut out)?
     }
 }
 
@@ -900,5 +905,21 @@ test "DXF contours omit targets and use pad sized arcs for unequal drill dimensi
             }
         }
         assert arcs == 2
+    }
+}
+
+test "DXF contours honor excluded footprint fields and their text variables" {
+    provide { std.sys.MemFs() } {
+        let src = r#"(kicad_pcb (version 20260623) (layers (0 "F.Cu" signal) (5 "F.SilkS" user))
+            (footprint "Test" (layer "F.Cu") (at 0 0)
+                (property "Reference" "R1" (at 0 0) (layer "F.SilkS") (effects (font (size 1 1))))
+                (property "Value" "10k" (at 0 3) (layer "F.SilkS") (effects (font (size 1 1))))
+                (fp_text user "${REFERENCE}" (at 0 6) (layer "F.SilkS") (effects (font (size 1 1))))
+                (fp_text user "${VALUE}" (at 0 9) (layer "F.SilkS") (effects (font (size 1 1))))))"#
+        let b = board_from(src, "/a.kicad_pcb", BoardOptions { refs: false, values: false })?
+        for _ in 0..b.parts.len() { b.drew.push(false) }
+        assert b.everything(F_SILK, true)?.polys.is_empty()
+        assert !b.everything(F_SILK)?.polys.is_empty()
+        assert b.everything(F_SILK, true)?.polys.is_empty()
     }
 }

@@ -1,7 +1,9 @@
 namespace router_probe.live_drag;
 
 @derive(std.Json)
-priv struct Move { seed: str, x: i64, y: i64, mouse: Vec<Vec<i64>> = [], shove: bool = false, also: Vec<str> = [] }
+priv struct Move { seed: str, x: i64, y: i64, mouse: Vec<Vec<i64>> = [], shove: bool = false, also: Vec<str> = [],
+    /// Spread `also` around the seed, at this distance, from the first place of the mouse to the last.
+    spread: i64 = -1 }
 
 priv fn layer_of(mask: u64) -> str {
     for i in 0..64u64 { if pcbnew.board.has(mask,i) { return pcbnew.board.layer_name(i) } }
@@ -60,6 +62,19 @@ pub fn main() -> u8 {
         for m in moves {
             let .Some(seed) = slots.lookup(m.seed) else { return 4 }
             let via = pcbnew.router.board_view(snap).items[seed].kind == .Via
+            if m.spread >= 0 {
+                let seeds: Vec<u64> = []
+                for id in m.also { let .Some(i) = slots.lookup(id) else { return 4 }; seeds.push(i) }
+                let (a,z) = (m.mouse[0].clone(),m.mouse[m.mouse.len()-1].clone())
+                if pcbnew.router.preview_tracks_spread(mut snap,seed,seeds,pcbnew.router.Point { x:a[0],y:a[1] },pcbnew.router.Point { x:z[0],y:z[1] },m.spread,pro,"",true) is .Some(p) {
+                    say("$k moved")
+                    for id in p.removed { say("$k - $id") }
+                    for s in p.changed { say("$k + ${s.a.x} ${s.a.y} ${s.b.x} ${s.b.y} ${s.trace.width} ${nets[s.trace.net.to_u64()]} ${layer_of(s.trace.layers)}") }
+                    for c in p.arcs { say("$k a ${c.a.x} ${c.a.y} ${c.mid.x} ${c.mid.y} ${c.b.x} ${c.b.y} ${c.trace.width} ${nets[c.trace.net.to_u64()]} ${layer_of(c.trace.layers)}") }
+                } else { say("$k same") }
+                k += 1
+                continue
+            }
             if m.shove || via || !m.also.is_empty() {
                 let way: Vec<pcbnew.router.Point> = []
                 for p in m.mouse { way.push(pcbnew.router.Point { x:p[0],y:p[1] }) }

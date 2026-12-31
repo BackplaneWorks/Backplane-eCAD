@@ -54,7 +54,7 @@ impl KicadBloodPane {
         if closing.is_none() && !matches!(request.command, TxBegin { .. } | EditApply { .. } | Undo | Redo | UndoActor { .. } | RedoActor { .. }) {
             return Some((request, false));
         }
-        let give = |to: Entity<Self>, request, cx: &mut Context<Self>| window.defer(cx, move |window, cx| to.update(cx, |p, cx| p.handle(request, window, cx)));
+        let give = |to: Entity<Self>, request, cx: &mut Context<Self>| self.group.clone().in_window_of(to.entity_id(), window, cx, move |window, cx| to.update(cx, |p, cx| p.handle(request, window, cx)));
         let Some(id) = closing.or(request.tx_id) else {
             // Without a number: the document may have one all the same, begun here or in another pane. It is
             // not sent there, since that pane may show something else by now.

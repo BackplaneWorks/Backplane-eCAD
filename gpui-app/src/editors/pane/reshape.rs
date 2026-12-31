@@ -70,7 +70,7 @@ impl KicadBloodPane {
         if self.mode() != EditorMode::Pcb {
             return Err("This works on a board".into());
         }
-        let mils = self.ui.status_bar.use_mils;
+        let unit = self.ui.status_bar.unit();
         let last = self.corners;
         if act == Act::Keep {
             self.corners.keep = !last.keep;
@@ -99,7 +99,7 @@ impl KicadBloodPane {
                     Mend::Simplify { .. } => last.simplify,
                     Mend::Heal { .. } => last.heal,
                 };
-                self.ask(Ask::Mend(how), tool_options::shown(mm, mils));
+                self.ask(Ask::Mend(how), tool_options::shown(mm, unit));
             }
             Act::Convert(to) => return self.convert(to),
             Act::Corner(Corner::Extend) => return self.cut_corners(Corner::Extend),
@@ -109,14 +109,14 @@ impl KicadBloodPane {
                     Corner::Chamfer { .. } => last.chamfer,
                     _ => last.dogbone,
                 };
-                self.ask(Ask::Corner(corner), tool_options::shown(mm, mils));
+                self.ask(Ask::Corner(corner), tool_options::shown(mm, unit));
             }
             Act::Together(how) => {
-                let ids: Vec<u64> = sheet.tools.selection.iter().copied().collect();
+                let ids: Vec<u64> = sheet.tools.ordered();
                 self.apply(&[Edit::PutTogether { ids, how }])?;
                 self.message = Some(match how {
                     Together::Merge => "Outlines merged",
-                    Together::Subtract => "The others were taken out of the largest",
+                    Together::Subtract => "The others were taken out of the first selected",
                     Together::Intersect => "What they had in common is left",
                 }.into());
             }
@@ -125,14 +125,17 @@ impl KicadBloodPane {
     }
     /// What a click has just cut is no longer what was shown.
     pub(super) fn point_again(&mut self) {
-        if self.sheet().is_ok_and(|s| matches!(s.tools.mode(), Mode::Recut(_) | Mode::Match(_))) && let Err(why) = self.guide_on() {
+        if self.sheet().is_ok_and(|s| matches!(s.tools.mode(), Mode::Recut(_) | Mode::Match(_) | Mode::Spread(_))) && let Err(why) = self.guide_on() {
             self.message = Some(why);
         }
     }
     /// The selection as something else, on the active layer.
     fn convert(&mut self, to: To) -> Result<(), String> {
         let keep = self.corners.keep;
-        let tools = &mut self.sheet()?.tools;
+        let sheet = self.sheet()?;
+        let style = crate::engine::dimensions::Style::of(sheet.doc.path());
+        let tools = &mut sheet.tools;
+        tools.follow_board(style);
         let (layer, ids) = (tools.layer.clone(), tools.selection.iter().copied().collect());
         let form = convert_form(to, &tools.zone);
         let net = tools.zone.net.clone();
@@ -152,12 +155,8 @@ impl KicadBloodPane {
         Ok(())
     }
     /// A length as typed, in mm. A bare number is in the units shown.
-    fn typed(&self, value: &str) -> Result<f64, String> {
-        match value.trim().parse::<f64>() {
-            Ok(n) if self.ui.status_bar.use_mils => Ok(n * 0.0254),
-            Ok(n) => Ok(n),
-            _ => crate::engine::length(value),
-        }
+    pub(super) fn typed(&self, value: &str) -> Result<f64, String> {
+        crate::engine::length_in(value, self.ui.status_bar.unit())
     }
     /// The length typed for fewer corners, or ends that meet.
     pub(super) fn mend_answer(&mut self, how: Mend, value: &str) -> Result<(), String> {

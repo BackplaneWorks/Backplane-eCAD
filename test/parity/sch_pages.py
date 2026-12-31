@@ -18,7 +18,7 @@ import tempfile
 import zlib
 
 KICAD = os.path.expanduser(os.environ.get(
-    'KICAD_CLI', '~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli'))
+    'KICAD_CLI', '~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5/bin/kicad-cli'))
 TITLE = re.compile(r'<title>.*?</title>', re.S)
 IMAGE = re.compile(r'base64,([^"]*)"', re.S)
 TOKEN = re.compile(rb'\((?:\\.|[^\\()])*\)|<[0-9A-Fa-f\s]*>|\[[^\]]*\]|/[^\s/<>\[\]()]+|[^\s/<>\[\]()]+')

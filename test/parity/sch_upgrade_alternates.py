@@ -11,7 +11,7 @@ from pathlib import Path
 
 OURS, SOURCE = os.path.abspath(sys.argv[1]), Path(sys.argv[2])
 COUNT = int(sys.argv[3]) if len(sys.argv) > 3 else 300
-K = Path(os.environ.get("KICAD", os.path.expanduser("~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4")))
+K = Path(os.environ.get("KICAD", os.path.expanduser("~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5")))
 STOCK = K / "share/kicad/symbols"
 QA = SOURCE / "qa/data/eeschema/issue25869"
 SHEET, LIB = (QA / "issue25869.kicad_sch").read_text(), (QA / "issue25869_lib.kicad_sym").read_text()

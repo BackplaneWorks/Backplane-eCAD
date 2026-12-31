@@ -146,7 +146,7 @@ pub fn as_read(text: str) -> str { read_until(text) ?? text.clone() }
 
 /// The sheets of a project beside the one at `path` that stand at the top like it.
 pub fn other_tops(path: str, settings: Settings) -> Vec<str> {
-    let own = std.path.normalize(path)
+    let own = kicad_sexpr.normalize_file(path)
     let out: Vec<str> = []
     for t in settings.top_level_sheets { let f = child_file(own, t.filename); if f != own && !out.contains(f) { out.push(f) } }
     out

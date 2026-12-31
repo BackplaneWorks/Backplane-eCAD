@@ -1,0 +1,93 @@
+namespace pcbnew.router;
+
+// A root and three lines close beside its straight part.
+const FAN: str = r#"(kicad_pcb (version 20261031)
+    (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+    (segment (start 2 10) (end 18 10) (width 0.2) (layer "F.Cu") (net "R") (uuid "r"))
+    (segment (start 2 9.7) (end 18 9.7) (width 0.2) (layer "F.Cu") (net "A") (uuid "a"))
+    (segment (start 2 9.4) (end 18 9.4) (width 0.2) (layer "F.Cu") (net "B") (uuid "b"))
+    (segment (start 2 9.1) (end 18 9.1) (width 0.2) (layer "F.Cu") (net "C") (uuid "c")))"#
+
+priv fn way_of(c: LineChanges,net: i64) -> Vec<Point> {
+    let mine: Vec<Segment> = []
+    for s in c.changed { if s.trace.net == net { mine.push(s) } }
+    vertices(mine)
+}
+
+// How near the ways come to a height, between two places.
+priv fn height_at(line: Vec<Point>,x: i64) -> Option<i64> {
+    for i in 1..line.len() {
+        let (a,z) = (line[i-1],line[i])
+        if a.y == z.y && std.num.min(a.x,z.x) <= x && std.num.max(a.x,z.x) >= x { return .Some(a.y) }
+    }
+    .None
+}
+
+test "tracks spread from the root at the asked distance and keep their ends" {
+    let b = pcbnew.board.parse(FAN)?
+    let idx = board_index(b,BoardLimits { copper:90000,edge:90000,hole:90000 })
+    let sizes = sizes_of(b)
+    let .Some(c) = spread_tracks(mut b,mut idx,0,[3,1,2],spot(6000000,10000000),spot(14000000,10000000),300000) else { assert false; return }
+    assert sizes_of(b) == sizes && idx.shadowed.is_empty()
+    assert !c.removed.contains("r") && c.removed.len() == 3
+    let expected = 10000000i64
+    for k in 1..4u64 {
+        let way = way_of(c,b.items[k].net.to_i64())
+        assert way.len() > 3
+        assert way[0] == spot(b.items[k].at.x,b.items[k].at.y) && way[way.len()-1] == spot(b.items[k].end.x,b.items[k].end.y)
+        // 0.2 mm of copper and 0.3 mm of room, but for what a walk rounds off.
+        expected -= 500000
+        let .Some(y) = height_at(way,10000000) else { assert false; return }
+        assert abs_nm(y-expected) <= 5
+    }
+}
+
+test "with nothing to spread or no way through all stays" {
+    let b = pcbnew.board.parse(FAN)?
+    let idx = board_index(b,BoardLimits { copper:90000,edge:90000,hole:90000 })
+    let at = spot(6000000,10000000)
+    // The cursor is where it began, and the root alone is selected.
+    for q in [spread_tracks(mut b,mut idx,0,[1],at,at,300000),spread_tracks(mut b,mut idx,0,[0],at,spot(14000000,10000000),300000)] {
+        let .Some(c) = q else { assert false; return }
+        assert c.removed.is_empty() && c.changed.is_empty()
+    }
+    // Far enough apart already.
+    let .Some(c) = spread_tracks(mut b,mut idx,0,[1],at,spot(14000000,10000000),50000) else { assert false; return }
+    assert c.removed.is_empty() && c.changed.is_empty() && c.arcs.is_empty() && c.optimized == 1
+    // A closed ring of copper about the root leaves no way out.
+    let walls = ""
+    for w in ["3 8.6 17 8.6","17 8.6 17 11","17 11 3 11","3 11 3 8.6"] {
+        let v = w.split(" ")
+        walls.push("(gr_line (start ${v[0]} ${v[1]}) (end ${v[2]} ${v[3]}) (stroke (width 0.1) (type solid)) (layer \"Edge.Cuts\"))")
+    }
+    let tight = FAN.replace("(segment (start 2 10)","$walls (segment (start 2 10)").replace("start 2 ","start 4 ").replace("end 18 ","end 16 ")
+    let k = pcbnew.board.parse(tight)?
+    let near = board_index(k,BoardLimits { copper:90000,edge:90000,hole:90000 })
+    let ids: Vec<u64> = []
+    for i in 0..k.items.len() { if k.items[i].kind == .Track { ids.push(i) } }
+    let .Some(none) = spread_tracks(mut k,mut near,ids[0],[ids[1],ids[2],ids[3]],at,spot(14000000,10000000),500000) else { assert false; return }
+    assert none.removed.is_empty() && none.changed.is_empty() && none.optimized == 0
+}
+
+test "a locked track is not spread" {
+    let b = pcbnew.board.parse(FAN.replace("(uuid \"a\")","(locked yes) (uuid \"a\")"))?
+    let idx = board_index(b,BoardLimits { copper:90000,edge:90000,hole:90000 })
+    assert spread_tracks(mut b,mut idx,0,[1],spot(6000000,10000000),spot(14000000,10000000),300000).is_none()
+}
+
+// KiCad 17.4, recorded with `live_spread.py`. The second track is laid with a leg of 1 nm in it, and the third
+// still finds the short way past.
+test "a leg of one nanometre does not send the next track the long way round" {
+    let b = pcbnew.board.parse(r#"(kicad_pcb (version 20261031)
+        (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        (segment (start 3.5 3.5) (end 7 7) (width 0.25) (layer "F.Cu") (net "R") (uuid "r"))
+        (segment (start 3.818198 3.181802) (end 7.318198 6.681802) (width 0.25) (layer "F.Cu") (net "A") (uuid "a"))
+        (segment (start 4.136396 2.863604) (end 7.636396 6.363604) (width 0.25) (layer "F.Cu") (net "B") (uuid "b"))
+        (segment (start 4.454594 2.545406) (end 7.954594 6.045406) (width 0.25) (layer "F.Cu") (net "C") (uuid "c")))"#)?
+    let idx = board_index(b,BoardLimits { copper:200000,edge:200000,hole:200000 })
+    let .Some(c) = spread_tracks(mut b,mut idx,0,[1,2,3],spot(5500000,5500000),spot(4500000,4500000),300000) else { assert false; return }
+    let way = way_of(c,b.items[3].net.to_i64())
+    let kicad = [spot(4454594,2545406),spot(4878860,2545406),spot(7954594,5621140),spot(7954594,6045406)]
+    assert way.len() == kicad.len()
+    for i in 0..way.len() { assert abs_nm(way[i].x-kicad[i].x) <= 10 && abs_nm(way[i].y-kicad[i].y) <= 10 }
+}

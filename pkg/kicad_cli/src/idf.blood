@@ -234,7 +234,7 @@ pub fn export_idf(b: pcbnew.board.Board, board_name: str, bodies: Map<u64, kicad
 
     let emn = std.bytes.Bytes.with_capacity(8192)
     emn.push_str(".HEADER\n")
-    emn.push_str("BOARD_FILE 3.0 \"Created by KiCad 10.99.0-bp.17.4\" ${opts.date} 1\n")
+    emn.push_str("BOARD_FILE 3.0 \"Created by KiCad ${kicad_cli.release.VERSION}\" ${opts.date} 1\n")
     emn.push_str("${quote_idf(board_name)} $unit_str\n")
     emn.push_str(".END_HEADER\n\n")
 
@@ -314,7 +314,7 @@ pub fn export_idf(b: pcbnew.board.Board, board_name: str, bodies: Map<u64, kicad
     // Placements & unique library entries (courtyard outlines in local coords).
     let emp = std.bytes.Bytes.with_capacity(8192)
     emp.push_str(".HEADER\n")
-    emp.push_str("LIBRARY_FILE 3.0 \"Created by KiCad 10.99.0-bp.17.4\" ${opts.date} 1\n")
+    emp.push_str("LIBRARY_FILE 3.0 \"Created by KiCad ${kicad_cli.release.VERSION}\" ${opts.date} 1\n")
     emp.push_str(".END_HEADER\n\n")
 
     // Footprints that share a name and a part number share the outline of the first of them in the file.
@@ -609,10 +609,10 @@ test "idf splits output and defines without splitting their values" {
     assert idf_args(["--define-var=A=B", "--output=foo=bar", "--units=mils", "a=b"]) == ["--define-var", "A=B", "--output", "foo=bar", "--units", "mils", "a=b"]
 }
 
-test "idf keeps later bodies after an unmeasurable footprint" {
+test "idf keeps every body beside one drawn with an elliptical arc" {
     let src = r#"(kicad_pcb (version 20261031)
       (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (7 "F.SilkS" user))
-      (footprint "Bad" (layer "F.Cu") (at 1 1) (height 1)
+      (footprint "Oval" (layer "F.Cu") (at 1 1) (height 1)
         (property "Reference" "R1")
         (fp_ellipse_arc (center 0 0) (major_radius 2) (minor_radius 1) (rotation_angle 0) (start_angle 0) (end_angle 90) (stroke (width 0.1) (type default)) (layer "F.SilkS"))
         (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu")))
@@ -622,6 +622,5 @@ test "idf keeps later bodies after an unmeasurable footprint" {
     let b = pcbnew.board.parse(src)?
     let missing: Vec<u64> = []
     let bodies = provide { std.sys.MemFs(), std.sys.Env.Empty } { kicad_cli.step.flat_bodies(b, src, "/demo.kicad_pcb", explicit_heights(src), mut missing) }
-    assert missing.len() == 1 && missing[0] == 0
-    assert bodies.contains(1) && !bodies.contains(0)
+    assert missing.is_empty() && bodies.contains(0) && bodies.contains(1)
 }

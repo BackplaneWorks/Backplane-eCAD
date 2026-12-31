@@ -663,20 +663,22 @@ mod tests {
         assert!(execute_new_or_add_library(&no_proj_form, "MyParts.kicad_sym", "RelFail", true).is_err());
 
         // Global variable URIs:
-        // - Independent absolute settings variable (`ABS=/opt/libs`) is preserved.
+        // - Independent absolute settings variable (`ABS=<abs_libs>`) is preserved.
         // - Relative settings variable (`PARTS=local` -> `${PARTS}/Parts.pretty`) and variable
         //   suffix (`SERIES=local` -> `libs/$(SERIES)/Parts.pretty`) are stored as absolute paths
         //   in Global so switching projects never redirects them.
         // - With no project open, relative variable expansion returns `None` (refused before fs).
+        let abs_libs = proj.parent().unwrap().join("opt_libs");
+        let abs_libs_str = abs_libs.to_string_lossy().into_owned();
         let env_map = |k: &str| match k {
-            "ABS" => Some("/opt/libs".to_string()),
+            "ABS" => Some(abs_libs_str.clone()),
             "PARTS" | "SERIES" => Some("local".to_string()),
             _ => None,
         };
         assert_eq!(
             format_library_uri_with(
                 "${ABS}/Shared.kicad_sym",
-                Path::new("/opt/libs/Shared.kicad_sym"),
+                &abs_libs.join("Shared.kicad_sym"),
                 true,
                 true,
                 Some(&proj),
@@ -718,7 +720,7 @@ mod tests {
         );
         assert_eq!(
             resolve_var_uri_with("${ABS}/Shared.kicad_sym", None, true, &env_map),
-            Some(PathBuf::from("/opt/libs/Shared.kicad_sym"))
+            Some(PathBuf::from(format!("{abs_libs_str}/Shared.kicad_sym")))
         );
 
         // 4. Create new footprint .pretty library in Project table.

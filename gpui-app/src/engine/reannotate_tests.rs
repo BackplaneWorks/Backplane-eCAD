@@ -48,7 +48,34 @@ fn places_that_round_to_the_same_are_one_row() {
     assert_eq!(after(&Renumber { grid: 100_000, ..how() }, &parts, &[]), "C1 C2 C3");
     parts[2].text = [-9 * MM, 0];
     assert_eq!(after(&Renumber { by_text: true, ..how() }, &parts, &[]), "C3 C2 C1");
-    assert_eq!([-900, -600, -500, 500, 501, 1600].map(|v| rounded(v, 1000)), [-1000, -1000, 0, 0, 1000, 2000]);
+    assert_eq!(
+        [-1600, -1500, -900, -600, -500, 500, 501, 1600].map(|v| rounded(v, 1000)),
+        [-2000, -1000, 1000, 1000, 0, 0, 1000, 2000]
+    );
+}
+
+#[test]
+fn negative_coordinates_match_kicad_round_to_grid() {
+    // KiCad 17.4 `DIALOG_BOARD_REANNOTATE::RoundToGrid` checks `aCoord < 0` after subtracting
+    // `aCoord % aGrid`, so `(-grid, -grid/2)` rounds to `+grid` rather than `-grid`.
+    assert_eq!(rounded(-254_000, 254_000), -254_000);
+    assert_eq!(rounded(-253_999, 254_000), 254_000);
+    assert_eq!(rounded(-200_000, 254_000), 254_000);
+    assert_eq!(rounded(-127_001, 254_000), 254_000);
+    assert_eq!(rounded(-127_000, 254_000), 0);
+    assert_eq!(rounded(-1_750_000, MM), -2 * MM);
+
+    // Grid 1 mm: Y = -0.75 mm rounds to +1 mm, so ascending rows puts Y = 0 first.
+    let mut at_neg = part(1, "R9", 0, 0);
+    at_neg.at[1] = -750_000;
+    let at_zero = part(2, "R8", 0, 0);
+    assert_eq!(after(&how(), &[at_neg, at_zero], &[]), "R2 R1");
+
+    // Grid 0.254 mm: Y = -0.2 mm rounds to +0.254 mm, so ascending rows puts Y = 0 first.
+    let mut at_neg_mil = part(1, "R9", 0, 0);
+    at_neg_mil.at[1] = -200_000;
+    let at_zero_mil = part(2, "R8", 0, 0);
+    assert_eq!(after(&Renumber { grid: 254_000, ..how() }, &[at_neg_mil, at_zero_mil], &[]), "R2 R1");
 }
 
 #[test]
@@ -122,4 +149,75 @@ fn a_project_that_is_away_is_not_one_without_suffixes() {
         assert_eq!(adds_suffixes(&project_settings(&board).unwrap()), on);
     }
     std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// Compare our Geographical Reannotate plan against the file saved by released KiCad 17.4's
+/// Reannotate dialog on `pic_programmer.kicad_pcb` with default settings (order 0, 0.5 mm grid,
+/// Scope::All, front start 1).
+#[test]
+#[ignore = "requires ROW68_KICAD174_DIR with reannotate_pic.kicad_pcb and real Blood library"]
+fn matches_released_kicad174_geographical_reannotate_on_pic_programmer() {
+    let out_dir = PathBuf::from(std::env::var_os("ROW68_KICAD174_DIR").unwrap());
+    let src_path = std::env::var_os("KICAD_REF").map_or("/usr/share/kicad".into(), PathBuf::from).join("demos/pic_programmer/pic_programmer.kicad_pcb");
+    let kicad_saved = out_dir.join("reannotate_pic.kicad_pcb");
+
+    let mut doc = Document::open(&src_path).unwrap();
+    let parts = doc.numbered().unwrap();
+    let how = Renumber {
+        order: 0,
+        by_text: false,
+        grid: 500_000, // 0.5000 mm default in KiCad 17.4's dialog
+        scope: Scope::All,
+        keep_locked: false,
+        keep: Vec::new(),
+        sides: [
+            Side { start: Some(1), prefix: String::new(), remove: false },
+            Side { start: None, prefix: String::new(), remove: false },
+        ],
+        suffixes: false,
+    };
+    let plan = how.plan(&parts, &Default::default()).unwrap();
+    let mut ours_by_id: HashMap<u64, String> = parts.iter().map(|p| (p.id, p.reference.clone())).collect();
+    for (id, _, new_ref) in &plan.changes {
+        ours_by_id.insert(*id, new_ref.clone());
+    }
+    let mut ours_by_uuid: BTreeMap<String, String> = BTreeMap::new();
+    for p in &parts {
+        let u = doc.uuid(p.id).unwrap();
+        ours_by_uuid.insert(u, ours_by_id[&p.id].clone());
+    }
+
+    let kicad_tree = crate::editors::sexpr::parse(&std::fs::read_to_string(&kicad_saved).unwrap()).unwrap();
+    let mut kicad_by_uuid: BTreeMap<String, String> = BTreeMap::new();
+    for fp in kicad_tree.all("footprint") {
+        let u = fp.get("uuid").or_else(|| fp.get("tstamp")).map(|n| n.arg(0)).unwrap_or_default();
+        let r = fp
+            .all("property")
+            .find(|p| p.arg(0) == "Reference")
+            .map(|p| p.arg(1))
+            .unwrap_or_default();
+        if !u.is_empty() {
+            kicad_by_uuid.insert(u, r);
+        }
+    }
+
+    assert_eq!(ours_by_uuid.len(), kicad_by_uuid.len(), "footprint count mismatch");
+    let diffs: Vec<_> = ours_by_uuid
+        .iter()
+        .filter(|(u, r)| kicad_by_uuid.get(*u) != Some(*r))
+        .map(|(u, r)| format!("{u}: ours={r} kicad={:?}", kicad_by_uuid.get(u)))
+        .collect();
+    assert!(
+        diffs.is_empty(),
+        "Geographical Reannotate differs from KiCad 17.4 on {} of {} footprints:\n{}",
+        diffs.len(),
+        ours_by_uuid.len(),
+        diffs.join("\n")
+    );
+    eprintln!(
+        "Row 68 Reannotate vs released KiCad 17.4: {}/{} footprints matched ({} changed)",
+        ours_by_uuid.len(),
+        ours_by_uuid.len(),
+        plan.changes.len()
+    );
 }

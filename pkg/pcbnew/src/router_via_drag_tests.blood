@@ -1292,3 +1292,125 @@ test "stack previews respect unknown generators on vias bridges and stack owners
     let ok = snapshot(pcbnew.board.parse(stack_pair(other))?)
     assert preview_stack_drag(mut ok,0,target,"","").is_some()
 }
+
+// Three vias on top of one another, none of them a micro via.
+priv fn mixed_stack(extra: str) -> str {
+    let mid = r#"(via buried (at 1 1) (size 0.6) (drill 0.3) (layers "In1.Cu" "In2.Cu") (net "A") (uuid "10000000-0000-4000-8000-000000000002"))"#
+    let low = mid.replace("buried","blind").replace(r#""In1.Cu" "In2.Cu""#,r#""In2.Cu" "B.Cu""#).replace("000000000002","000000000003")
+    partial_via("blind","$mid $low $extra")
+}
+
+test "a stack of blind and buried vias moves as one, from each of them" {
+    let lead = r#"(segment (start 1 1) (end 1 5) (width 0.2) (layer "B.Cu") (net "A") (uuid "10000000-0000-4000-8000-000000000005"))"#
+    let src = mixed_stack(lead)
+    let snap = snapshot(pcbnew.board.parse(src)?)
+    let p = pt(2000000,1000000)
+    for seed in 0..3u64 {
+        assert preview_via_drag(mut snap,seed,p,"","",true).is_none()
+        let .Some(plan) = preview_stack_drag(mut snap,seed,p,"","") else { assert false; return }
+        assert plan.companions.len() == 2 && plan.tracks.removed.len() == 1
+        let ids: Vec<str> = []
+        for i in 0..plan.tracks.changed.len() { ids.push("20000000-0000-4000-8000-00000000000${i}") }
+        let .Some(delta) = via_drag_delta(snap,plan,"bot",0,ids,pcbnew.coedit.LeaseRegistry.new()) else { assert false; return }
+        let doc = kicad_doc.open(src)?
+        assert commit_route(mut doc.doc,[],delta,0) == "OK"
+        let after = pcbnew.board.parse(kicad_doc.render(doc)?)?
+        for it in after.items { if it.kind == .Via { assert it.at == plane(p) } }
+        assert kicad_doc.undo(mut doc.doc,"bot")
+        assert kicad_doc.render(doc)? == src
+    }
+    // One of another net, or one that shares no copper, is not of the stack.
+    let apart = snapshot(pcbnew.board.parse(mixed_stack("").replace("(via buried (at 1 1)","(via buried (at 9 9)"))?)
+    assert preview_stack_drag(mut apart,0,p,"","").is_none()
+    assert preview_via_drag(mut apart,0,p,"","",true).is_some()
+}
+
+test "a stack in a plain group moves and stays in it, but not in a locked one" {
+    let group = r#"(group "g" (uuid "30000000-0000-4000-8000-000000000001") (members "10000000-0000-4000-8000-000000000001" "10000000-0000-4000-8000-000000000002"))"#
+    let p = pt(2000000,2000000)
+    let src = stack_pair(group)
+    let snap = snapshot(pcbnew.board.parse(src)?)
+    let .Some(plan) = preview_stack_drag(mut snap,1,p,"","") else { assert false; return }
+    let .Some(delta) = via_drag_delta(snap,plan,"bot",0,[],pcbnew.coedit.LeaseRegistry.new()) else { assert false; return }
+    let doc = kicad_doc.open(src)?
+    assert commit_route(mut doc.doc,[],delta,0) == "OK"
+    assert kicad_doc.render(doc)?.contains(group)
+    let locked = snapshot(pcbnew.board.parse(src.replace(r#"(group "g""#,r#"(group "g" (locked yes)"#))?)
+    assert preview_stack_drag(mut locked,1,p,"","").is_none()
+    // A made stack inside a group takes its origin along.
+    let made = generated_column()
+    let outer = r#"(group "o" (uuid "50000000-0000-4000-8000-000000000001") (members "10000000-0000-4000-8000-000000000003"))"#
+    let nested = made.replace("(generated","$outer (generated")
+    let inside = snapshot(pcbnew.board.parse(nested)?)
+    let .Some(moved) = preview_stack_drag(mut inside,0,pt(2000000,3000000),"","") else { assert false; return }
+    assert moved.generator.is_some()
+    let shut = snapshot(pcbnew.board.parse(nested.replace(r#"(group "o""#,r#"(group "o" (locked yes)"#))?)
+    assert preview_stack_drag(mut shut,0,pt(2000000,3000000),"","").is_none()
+}
+
+test "a mixed stack pushes a track, and another mixed stack" {
+    let p = pt(4000000,1000000)
+    let cross = r#"(segment (start 4 -4) (end 4 8) (width 0.2) (layer "In2.Cu") (net "B") (uuid "10000000-0000-4000-8000-000000000007"))"#
+    let snap = snapshot(pcbnew.board.parse(mixed_stack(cross))?)
+    assert preview_stack_drag(mut snap,1,p,"","").is_none()
+    let .Some(plan) = preview_stack_shove(mut snap,1,p,"","") else { assert false; return }
+    assert plan.tracks.removed.len() == 1 && plan.companions.len() == 2
+    let other = r#"(via blind (at 4 1) (size 0.6) (drill 0.3) (layers "F.Cu" "In1.Cu") (net "B") (uuid "10000000-0000-4000-8000-000000000008"))
+        (via buried (at 4 1) (size 0.6) (drill 0.3) (layers "In1.Cu" "In2.Cu") (net "B") (uuid "10000000-0000-4000-8000-000000000009"))"#
+    let q = pt(3800000,1000000)
+    let two = snapshot(pcbnew.board.parse(mixed_stack(other))?)
+    assert preview_stack_drag(mut two,0,q,"","").is_none()
+    let .Some(both) = preview_stack_shove(mut two,0,q,"","") else { assert false; return }
+    // Its own two others, and both vias of the one that gave way, to one place.
+    assert both.companions.len() == 4
+    let places: Set<str> = Set.new()
+    for e in both.companions { if e.uuid.ends_with("8") || e.uuid.ends_with("9") { let _ = places.insert(e.sexpr.clone()) } }
+    assert places.len() == 1
+    assert two.configured[0].index.moving.is_empty()
+}
+
+test "vias that do not go through push tracks and each other on the layers they share" {
+    let p = pt(4000000,1000000)
+    for kind in ["blind","buried","micro"] {
+        let layer = if kind == "buried" { "In2.Cu" } else { "F.Cu" }
+        let cross = r#"(segment (start 4 -4) (end 4 8) (width 0.2) (layer "LAYER") (net "B") (uuid "10000000-0000-4000-8000-000000000007"))"#.replace("LAYER",layer)
+        let snap = snapshot(pcbnew.board.parse(partial_via(kind,cross))?)
+        let .Some(plan) = preview_via_shove(mut snap,0,p,"","") else { assert false; return }
+        assert plan.tracks.removed.len() == 1
+        // A via of the same kind beside its new place gives way too.
+        let span = if kind == "buried" { r#""In1.Cu" "In2.Cu""# } else { r#""F.Cu" "In1.Cu""# }
+        let other = r#"(via KIND (at 4 1.4) (size 0.6) (drill 0.3) (layers SPAN) (net "B") (uuid "10000000-0000-4000-8000-000000000008"))"#
+            .replace("KIND",kind).replace("SPAN",span)
+        let two = snapshot(pcbnew.board.parse(partial_via(kind,other))?)
+        let .Some(pushed) = preview_via_shove(mut two,0,p,"","") else { assert false; return }
+        assert pushed.companions.len() == 1 && pushed.companions[0].layer_mask == two.board.items[1].layers
+        // One on other layers is not in the way.
+        let far = other.replace(span,r#""In2.Cu" "B.Cu""#)
+        if kind == "buried" { continue }
+        let free = snapshot(pcbnew.board.parse(partial_via(kind,far))?)
+        let .Some(alone) = preview_via_shove(mut free,0,p,"","") else { assert false; return }
+        assert alone.companions.is_empty() && alone.tracks.removed.is_empty()
+    }
+}
+
+test "a route that ends in a via of any kind pushes what is on its layers" {
+    let copper: u64 = 1
+    let body = r#"(segment (start 4 -4) (end 4 8) (width 0.2) (layer "In1.Cu") (net "B") (uuid "10000000-0000-4000-8000-000000000007"))
+        (segment (start 4 -4) (end 4 8) (width 0.2) (layer "B.Cu") (net "B") (uuid "10000000-0000-4000-8000-000000000009"))"#
+    for kind in ["blind","micro"] {
+        for kicads in [false,true] {
+            let snap = snapshot(pcbnew.board.parse(partial_via(kind,body))?)
+            let track = Trace { net:0,layers:copper,width:200000 }
+            let end = Trace { net:0,layers:copper | 16,width:600000 }
+            let a = pt(1000000,1000000)
+            let z = pt(4000000,1000000)
+            let q = BoardQuery { net:"A",path:[Segment { a,b:z,trace:track },Segment { a:z,b:z,trace:end }],
+                drill:300000,shove:true,curves:kicads,as_kicad:kicads,via_kind:kind.clone(),margin:4000000,budget:64,copper:200000,edge:0,hole:0 }
+            let .Some(text) = snapshot_preview(mut snap,false,std.json.encode(q))? else { assert false; return }
+            assert text.contains("10000000-0000-4000-8000-000000000007")
+            assert !text.contains("10000000-0000-4000-8000-000000000009")
+            q.via_kind = "through"
+            assert snapshot_preview(mut snap,false,std.json.encode(q))?.is_none()
+        }
+    }
+}

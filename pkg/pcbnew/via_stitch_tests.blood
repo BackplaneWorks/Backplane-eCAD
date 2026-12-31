@@ -1,0 +1,66 @@
+namespace pcbnew.zone_board
+
+priv fn stitched_board() -> str {
+    r#"(kicad_pcb (version 20260531) (generator "pcbnew") (general (thickness 1.6))
+(layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+(segment (start 4 10) (end 16 10) (width 0.25) (layer "F.Cu") (net "SIG") (uuid "00000000-0000-4000-8000-00000000000a"))
+(segment (start 24 10) (end 36 10) (width 0.25) (layer "F.Cu") (net "SIG") (uuid "00000000-0000-4000-8000-00000000000b"))
+(segment (start 44 10) (end 56 10) (width 0.25) (layer "F.Cu") (net "SIG") (uuid "00000000-0000-4000-8000-00000000000c"))
+(zone (net "GND") (layer "F.Cu") (uuid "00000000-0000-4000-8000-000000000002") (hatch edge 0.5) (connect_pads (clearance 0.2)) (min_thickness 0.2) (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.3) (island_removal_mode 0)) (polygon (pts (xy 1 1) (xy 59 1) (xy 59 19) (xy 1 19))) (filled_polygon (layer "F.Cu") (pts (xy 58.959191 1.018907) (xy 58.995155 1.068407) (xy 59 1.099) (xy 59 18.901) (xy 58.981093 18.959191) (xy 58.931593 18.995155) 
+(xy 58.901 19) (xy 1.099 19) (xy 1.040809 18.981093) (xy 1.004845 18.931593) (xy 1 18.901) (xy 1 9.957147) 
+(xy 3.6745 9.957147) (xy 3.6745 10.042853) (xy 3.696682 10.125638) (xy 3.739535 10.199862) (xy 3.800138 10.260465) (xy 3.874362 10.303318) 
+(xy 3.957147 10.3255) (xy 3.957149 10.3255) (xy 16.042851 10.3255) (xy 16.042853 10.3255) (xy 16.125638 10.303318) (xy 16.199862 10.260465) 
+(xy 16.260465 10.199862) (xy 16.303318 10.125638) (xy 16.3255 10.042853) (xy 16.3255 9.957147) (xy 23.6745 9.957147) (xy 23.6745 10.042853) 
+(xy 23.696682 10.125638) (xy 23.739535 10.199862) (xy 23.800138 10.260465) (xy 23.874362 10.303318) (xy 23.957147 10.3255) (xy 23.957149 10.3255) 
+(xy 36.042851 10.3255) (xy 36.042853 10.3255) (xy 36.125638 10.303318) (xy 36.199862 10.260465) (xy 36.260465 10.199862) (xy 36.303318 10.125638) 
+(xy 36.3255 10.042853) (xy 36.3255 9.957147) (xy 43.6745 9.957147) (xy 43.6745 10.042853) (xy 43.696682 10.125638) (xy 43.739535 10.199862) 
+(xy 43.800138 10.260465) (xy 43.874362 10.303318) (xy 43.957147 10.3255) (xy 43.957149 10.3255) (xy 56.042851 10.3255) (xy 56.042853 10.3255) 
+(xy 56.125638 10.303318) (xy 56.199862 10.260465) (xy 56.260465 10.199862) (xy 56.303318 10.125638) (xy 56.3255 10.042853) (xy 56.3255 9.957147) 
+(xy 56.303318 9.874362) (xy 56.260465 9.800138) (xy 56.199862 9.739535) (xy 56.125638 9.696682) (xy 56.042853 9.6745) (xy 43.957147 9.6745) 
+(xy 43.874362 9.696682) (xy 43.800138 9.739535) (xy 43.739535 9.800138) (xy 43.696682 9.874362) (xy 43.6745 9.957147) (xy 36.3255 9.957147) 
+(xy 36.303318 9.874362) (xy 36.260465 9.800138) (xy 36.199862 9.739535) (xy 36.125638 9.696682) (xy 36.042853 9.6745) (xy 23.957147 9.6745) 
+(xy 23.874362 9.696682) (xy 23.800138 9.739535) (xy 23.739535 9.800138) (xy 23.696682 9.874362) (xy 23.6745 9.957147) (xy 16.3255 9.957147) 
+(xy 16.303318 9.874362) (xy 16.260465 9.800138) (xy 16.199862 9.739535) (xy 16.125638 9.696682) (xy 16.042853 9.6745) (xy 3.957147 9.6745) 
+(xy 3.874362 9.696682) (xy 3.800138 9.739535) (xy 3.739535 9.800138) (xy 3.696682 9.874362) (xy 3.6745 9.957147) (xy 1 9.957147) 
+(xy 1 1.099) (xy 1.018907 1.040809) (xy 1.068407 1.004845) (xy 1.099 1) (xy 58.901 1))))
+(zone (net "GND") (layer "B.Cu") (uuid "00000000-0000-4000-8000-000000000003") (hatch edge 0.5) (connect_pads (clearance 0.2)) (min_thickness 0.2) (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.3) (island_removal_mode 0)) (polygon (pts (xy 1 1) (xy 59 1) (xy 59 19) (xy 1 19))) (filled_polygon (layer "B.Cu") (pts (xy 58.959191 1.018907) (xy 58.995155 1.068407) (xy 59 1.099) (xy 59 18.901) (xy 58.981093 18.959191) (xy 58.931593 18.995155) 
+(xy 58.901 19) (xy 1.099 19) (xy 1.040809 18.981093) (xy 1.004845 18.931593) (xy 1 18.901) (xy 1 1.099) 
+(xy 1.018907 1.040809) (xy 1.068407 1.004845) (xy 1.099 1) (xy 58.901 1)))))"#
+}
+
+priv fn stitched(layout: i64, guard: bool, x: i64) -> Vec<(i64, i64)> {
+    let b = pcbnew.board.parse(stitched_board()) catch { _ => return [] }
+    let ask = Stitching { net: "GND", guarded: if guard { "SIG" } else { "" }, guard, layout, pitch: 3000000, seed: 1234, size: 600000, drill: 300000,
+        outline: [pcbnew.polygon.point((x + 2) * 1000000, 2000000), pcbnew.polygon.point((x + 18) * 1000000, 2000000), pcbnew.polygon.point((x + 18) * 1000000, 18000000), pcbnew.polygon.point((x + 2) * 1000000, 18000000)] }
+    let out: Vec<(i64, i64)> = []
+    for s in stitch_spots(b, "", "", ask) { out.push((s.at.x, s.at.y)) }
+    out.sort_by { p, q => p.0.cmp(q.0).then(p.1.cmp(q.1)) }
+    out
+}
+
+// The places below are those of KiCad 17.4's Rebuild All Generators for the same board, see live_stitch.py.
+test "a staggered grid of stitching vias stands where KiCad's does" {
+    assert stitched(1, false, 0) == [(3000000, 6000000), (3000000, 12000000), (4500000, 3000000), (4500000, 9000000), (4500000, 15000000), (6000000, 6000000), (6000000, 12000000), (7500000, 3000000), (7500000, 9000000), (7500000, 15000000), (9000000, 6000000), (9000000, 12000000), (10500000, 3000000), (10500000, 9000000), (10500000, 15000000), (12000000, 6000000), (12000000, 12000000), (13500000, 3000000), (13500000, 9000000), (13500000, 15000000), (15000000, 6000000), (15000000, 12000000), (16500000, 3000000), (16500000, 9000000), (16500000, 15000000)]
+}
+
+test "stitching vias in Poisson discs stand where KiCad's do" {
+    assert stitched(2, false, 20) == [(24089593, 16907967), (24593544, 9269650), (24637598, 5642766), (24999911, 2521838), (27084825, 15163840), (27501000, 10782902), (27623490, 6158517), (30520218, 4873412), (31880126, 9228859), (32050210, 16607366), (32624973, 12798744), (35089253, 6469208), (35128239, 16691109), (35770480, 12857163), (36000767, 3224594)]
+    assert poisson_tile(0.125, TILE_SEED).len() == 42
+}
+
+test "vias that guard a net stand where KiCad's do" {
+    assert stitched(0, true, 40) == [(44305150, 10632000), (44702959, 9368000), (47305150, 10632000), (47702959, 9368000), (50305150, 10632000), (50702959, 9368000), (53305150, 10632000), (53702959, 9368000), (56293745, 10562399)]
+}
+
+test "no vias without the net, without pours on two layers, or in a keepout" {
+    let b = pcbnew.board.parse(stitched_board())?
+    let ask = Stitching { net: "NONE", pitch: 3000000, size: 600000, drill: 300000, outline: [pcbnew.polygon.point(2000000, 2000000), pcbnew.polygon.point(18000000, 2000000), pcbnew.polygon.point(18000000, 8000000)] }
+    assert stitch_spots(b, "", "", ask).is_empty()
+    ask.net = "GND"
+    assert !stitch_spots(b, "", "", ask).is_empty()
+    ask.layers = ["F.Cu", "In1.Cu"]
+    assert stitch_spots(b, "", "", ask).is_empty()
+    ask.layers = []
+    let barred = pcbnew.board.parse(stitched_board().replace("(segment (start 4 10)", "(zone (net 0) (net_name \"\") (layers \"F.Cu\") (uuid \"00000000-0000-4000-8000-0000000000aa\") (hatch edge 0.5) (connect_pads (clearance 0)) (min_thickness 0.2) (keepout (tracks allowed) (vias not_allowed) (pads allowed) (copperpour allowed) (footprints allowed)) (fill) (polygon (pts (xy 0 0) (xy 20 0) (xy 20 9) (xy 0 9)))) (segment (start 4 10)"))?
+    assert stitch_spots(barred, "", "", ask).is_empty()
+}

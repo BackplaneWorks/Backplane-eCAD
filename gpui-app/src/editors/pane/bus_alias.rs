@@ -303,7 +303,7 @@ impl Form {
 impl KicadBloodPane {
     /// Gather live legacy sheet `(bus_alias ...)` definitions across the open/parked/agent
     /// schematic hierarchy. Only invoked when `project_aliases(project)` is `None`.
-    fn live_legacy_aliases(
+    pub(in crate::editors::pane) fn live_legacy_aliases(
         &mut self,
         root: &Path,
         project: &Value,
@@ -337,6 +337,9 @@ impl KicadBloodPane {
     pub(in crate::editors::pane) fn open_bus_alias(&mut self) -> Result<(), String> {
         if self.mode() != EditorMode::Schematic {
             return Err("Create Bus Alias is only available in schematics.".into());
+        }
+        if self.after_names(live_probe::Later::BusAlias) {
+            return Ok(());
         }
         let root = self
             .hierarchy

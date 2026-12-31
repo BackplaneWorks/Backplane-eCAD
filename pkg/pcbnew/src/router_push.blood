@@ -71,6 +71,8 @@ priv struct Push {
     /// The nets of a pair that is laid. Nothing that is pushed takes notice of
     /// them (the collision filter of DIFF_PAIR_PLACER::rhShoveOnly).
     pair: Vec<u64> = [],
+    /// How many of the tail are the board's own, less what `put_forks` added.
+    plain: u64 = pcbnew.board.NONE,
 }
 
 const ANY_NET: u64 = pcbnew.board.NONE-1
@@ -231,18 +233,62 @@ priv fn joint_via(b: pcbnew.board.Board,idx: BoardIndex,at: Point,net: u64,layer
     pcbnew.board.NONE
 }
 
-// Whether the end of a line is held by a via, or by the virtual one that
-// KiCad has at a locked track and where the width changes.
+// Whether the end of a line is held by a via, virtual ones included.
 priv fn end_held(b: pcbnew.board.Board,idx: BoardIndex,at: Point,r: Rope) -> bool {
-    let width: i64 = -1
-    for k in joint(b,idx,at,r.trace.net.to_u64(),r.trace.layers) {
-        let it = b.items[k]
-        if it.kind == .Via { return true }
-        if it.kind != .Track { continue }
-        if it.locked || (width >= 0 && it.width != width) { return true }
-        width = it.width
+    joint_via(b,idx,at,r.trace.net.to_u64(),r.trace.layers) != pcbnew.board.NONE
+}
+
+priv struct Forked { at: Point, net: u64, layers: u64, first: u64, count: u64 = 0, most: i64 = 0, needed: bool = false }
+
+priv fn forked_at(mut at: Map<(u64,u64,Point),u64>,mut all: Vec<Forked>,it: pcbnew.board.Item,i: u64,p: Point) -> u64 {
+    let layers = it.layers & pcbnew.board.ALL_CU
+    let key = (it.net,layers,p)
+    if at.lookup(key) is .Some(k) { return k }
+    all.push(Forked { at:p,net:it.net,layers,first:i })
+    at.insert(key,all.len()-1)
+    all.len()-1
+}
+
+// NODE::FixupVirtualVias: a via for a while where three tracks meet, or two that differ,
+// and at both ends of a locked one. It is pushed as vias are and takes the tracks along.
+priv fn put_forks(mut p: Push,mut b: pcbnew.board.Board,idx: BoardIndex) {
+    p.plain = p.tail.len()
+    let at: Map<(u64,u64,Point),u64> = Map.new()
+    let all: Vec<Forked> = []
+    for i in 0..b.items.len() {
+        let it = b.items[i]
+        if !(it.kind is .Track | .Arc) || idx.shadowed.contains(i) || it.at == it.end { continue }
+        for end in [it.at,it.end] {
+            let k = forked_at(mut at,mut all,it,i,spot(end.x,end.y))
+            let first = b.items[all[k].first]
+            if all[k].count > 0 && it.kind == .Track {
+                if first.kind != .Track { all[k].first = i }
+                else if first.width != it.width || !same_mask(first,it) { all[k].needed = true }
+            }
+            all[k].count += 1
+            all[k].most = std.num.max(all[k].most,it.width)
+            if it.locked || all[k].count > 2 { all[k].needed = true }
+        }
     }
-    false
+    for f in all {
+        if !f.needed || (f.layers & (f.layers-1)) != 0 { continue }
+        let taken = false
+        for j in live_entries(idx,rect_of(pcbnew.geom.Box2 { x0:f.at.x,y0:f.at.y,x1:f.at.x,y1:f.at.y },0)) {
+            let e = idx.entries[j]
+            let it = b.items[e.item]
+            if it.kind is .Pad | .Via && (e.layers & f.layers) != 0 && it.net == f.net && it.at == plane(f.at) { taken = true; break }
+        }
+        if taken { continue }
+        // PNS_HULL_MARGIN to either side.
+        let size = f.most+20
+        let id = b.geo.seg(plane(f.at),plane(f.at),size/2)
+        b.vias.push(pcbnew.board.Via { kind:.Through,drill:size/2,fork:.Still })
+        b.items.push(pcbnew.board.Item { kind:.Via,uuid:"",net:f.net,layers:f.layers,at:plane(f.at),end:plane(f.at),mid:plane(f.at),width:size,bb:b.geo.prims[id].bb,
+            shapes:[pcbnew.board.LayerShape { mask:f.layers,span:pcbnew.geom.Span { first:id,len:1 },size }],
+            ha:plane(f.at),hb:plane(f.at),hole:pcbnew.geom.Span {},sub:b.vias.len()-1 })
+        obstacles_for(mut p.tail,b,b.items.len()-1,idx.limits)
+    }
+    p.first = b.items.len()
 }
 
 priv fn before_arc(b: pcbnew.board.Board,links: Vec<Link>) -> Vec<Link> {
@@ -389,15 +435,22 @@ priv fn required(b: pcbnew.board.Board,idx: BoardIndex,kind: pcbnew.rules.Ct,i: 
         return std.num.max(0,std.num.max(b.items[i].clearance ?? idx.limits.copper,b.items[j].clearance ?? idx.limits.copper))
     }
     let r = idx.compiled[0]
-    let k = if kind == .Clearance && pcbnew.rules.coupled(r,b,i,j) && pcbnew.rules.has_rules(r,.PairGap) { pcbnew.rules.Ct.PairGap } else { kind }
     let gap: i64 = 0
     let mask = b.items[i].layers & b.items[j].layers & pcbnew.board.ALL_CU
-    for layer in 0..64u64 { if pcbnew.board.has(mask,layer) { gap = std.num.max(gap,minimum(pcbnew.rules.find(r,b,k,i,j,layer))) } }
+    for layer in 0..64u64 { if pcbnew.board.has(mask,layer) { gap = std.num.max(gap,minimum(pcbnew.rules.find(r,b,kind,i,j,layer))) } }
     gap
 }
 
+priv fn fork_of(b: pcbnew.board.Board,i: u64) -> pcbnew.board.Fork { if b.items[i].kind == .Via { b.vias[b.items[i].sub].fork } else { .None } }
+
 // SHOVE::getClearance
 priv fn room_between(b: pcbnew.board.Board,idx: BoardIndex,i: u64,j: u64) -> i64 {
+    let (one,two) = (fork_of(b,i),fork_of(b,j))
+    if one != .None || two != .None {
+        // The copper of a virtual via asks for no room. Its pushed copy has a hole, and that does.
+        if one == .Still || two == .Still || one == two { return 0 }
+        return std.num.max(0,required(b,idx,.HoleClearance,i,j))
+    }
     let gap = required(b,idx,.Clearance,i,j)
     if b.items[i].hr > 0 || b.items[j].hr > 0 { gap = std.num.max(gap,required(b,idx,.HoleClearance,i,j)) }
     gap
@@ -415,7 +468,7 @@ priv fn via_hull(b: pcbnew.board.Board,idx: BoardIndex,via: u64,other: Rope) -> 
     let gap = room_between(b,idx,via,other.like)
     let size = via_size(b,via,other.trace.layers)
     let r = size/2
-    if b.items[via].hr > 0 {
+    if b.items[via].hr > 0 || fork_of(b,via) != .None {
         let bore = required(b,idx,.HoleClearance,via,other.like)
         let drill = b.vias[b.items[via].sub].drill
         if bore+drill/2 > gap+r { gap = bore+drill/2-r }
@@ -485,6 +538,13 @@ priv fn disc_near(c: Point,r: i64,line: Vec<Point>) -> bool {
 priv fn via_near_line(b: pcbnew.board.Board,idx: BoardIndex,via: u64,r: Rope,slack: i64 = 0) -> bool {
     if (b.items[via].layers & r.trace.layers) == 0 || b.items[via].net.to_i64() == r.trace.net { return false }
     let size = via_size(b,via,r.trace.layers)/2+r.trace.width/2-1
+    let fork = fork_of(b,via)
+    if fork != .None {
+        // See `room_between`. The hole is half as wide as the copper.
+        if disc_near(center(b,via),size,r.line) { return true }
+        if fork == .Still { return false }
+        return disc_near(center(b,via),via_size(b,via,r.trace.layers)/4+r.trace.width/2-1+std.num.max(0,required(b,idx,.HoleClearance,via,r.like)-slack),r.line)
+    }
     if disc_near(center(b,via),size+std.num.max(0,required(b,idx,.Clearance,via,r.like)-slack),r.line) { return true }
     if b.items[via].hr == 0 { return false }
     disc_near(center(b,via),b.vias[b.items[via].sub].drill/2+r.trace.width/2-1+std.num.max(0,required(b,idx,.HoleClearance,via,r.like)-slack),r.line)
@@ -885,6 +945,14 @@ priv fn push_via(mut p: Push,mut b: pcbnew.board.Board,mut idx: BoardIndex,via: 
     }
     if !dragged { unwind(mut p,b,via) }
     let now = put_via(mut p,mut b,via,to)
+    if fork_of(b,now) == .Still {
+        // KiCad's copy of a virtual via is a plain one, with a hole.
+        let sub = b.items[now].sub
+        b.vias[sub].fork = .Pushed
+        let r = b.vias[sub].drill/2
+        b.items[now].hole = pcbnew.geom.Span { first:b.geo.seg(plane(to),plane(to),r),len:1 }
+        b.items[now].hr = r
+    }
     let root = p.roots.lookup(via) ?? false
     p.roots.insert(via,root)
     p.roots.insert(now,root)
@@ -1457,6 +1525,12 @@ priv fn go_to(mut p: Push,mut idx: BoardIndex,b: pcbnew.board.Board,gone: Vec<u6
     reindex(p,mut idx,b)
 }
 
+// The index as it was before the push, without the virtual vias.
+priv fn put_back(mut p: Push,mut idx: BoardIndex,b: pcbnew.board.Board) {
+    if p.plain < p.tail.len() { p.tail.truncate(p.plain) }
+    go_to(mut p,mut idx,b,[],[])
+}
+
 // SHOVE::Run. Leaves the board as it is with everything pushed but without
 // the dragged line, and returns that. On failure the board is as before,
 // less the steps that are no longer needed.
@@ -1564,6 +1638,7 @@ priv fn all_or_nothing(p: Push,mut b: pcbnew.board.Board,idx: BoardIndex,line: O
     for k in p.added {
         let it = b.items[k]
         if it.kind == .Via {
+            if fork_of(b,k) != .None { continue }
             let work = taken_off(mut b,k)
             let fits = bore_fits(mut b,idx,k,work)
             put_on(mut b,k,work)
@@ -1643,13 +1718,13 @@ priv fn all_or_nothing(p: Push,mut b: pcbnew.board.Board,idx: BoardIndex,line: O
 
 /// One half of a pair that is about to be laid: a line on one layer, and the
 /// via at its end if it has one.
-priv struct PairHalf { net: u64, line: Vec<Point>, trace: Trace, via: i64 = 0, drill: i64 = 0 }
+priv struct PairHalf { net: u64, line: Vec<Point>, trace: Trace, via: i64 = 0, drill: i64 = 0, via_layers: u64 = 0, kind: pcbnew.board.ViaType = .Through }
 
 // The path of a query as the line of a lane. None where it changes layers
 // on the way, or its width.
-priv fn lane_of(net: u64,path: Vec<Segment>,drill: i64) -> Option<PairHalf> {
+priv fn lane_of(net: u64,path: Vec<Segment>,drill: i64,kind: pcbnew.board.ViaType) -> Option<PairHalf> {
     if path.is_empty() || path[0].a == path[0].b { return .None }
-    let out = PairHalf { net,line:[path[0].a],trace:path[0].trace,drill }
+    let out = PairHalf { net,line:[path[0].a],trace:path[0].trace,drill,kind }
     out.trace.net = net.to_i64()
     for i in 0..path.len() {
         let s = path[i]
@@ -1657,6 +1732,7 @@ priv fn lane_of(net: u64,path: Vec<Segment>,drill: i64) -> Option<PairHalf> {
         if s.a == s.b {
             if i+1 != path.len() || drill <= 0 { return .None }
             out.via = s.trace.width
+            out.via_layers = s.trace.layers
             continue
         }
         if s.trace.width != out.trace.width || s.trace.layers != out.trace.layers { return .None }
@@ -1674,13 +1750,13 @@ priv fn sample(mut b: pcbnew.board.Board,l: PairHalf) -> u64 {
     b.items.len()-1
 }
 
-// The via at the end of a lane, through the whole board.
+// The via at the end of a lane, on the layers it was asked for.
 priv fn put_end_via(mut p: Push,mut b: pcbnew.board.Board,l: PairHalf) -> u64 {
     let at = plane(l.line[l.line.len()-1])
     let id = b.geo.seg(at,at,l.via/2)
     let bore = b.geo.seg(at,at,l.drill/2)
-    let layers = b.enabled & pcbnew.board.ALL_CU
-    b.vias.push(pcbnew.board.Via { kind:.Through,drill:l.drill })
+    let layers = l.via_layers
+    b.vias.push(pcbnew.board.Via { kind:l.kind,drill:l.drill })
     b.items.push(pcbnew.board.Item { kind:.Via,uuid:"",net:l.net,layers,at,end:at,mid:at,width:l.via,bb:b.geo.prims[id].bb,
         shapes:[pcbnew.board.LayerShape { mask:layers,span:pcbnew.geom.Span { first:id,len:1 },size:l.via }],
         ha:at,hb:at,hr:l.drill/2,hole:pcbnew.geom.Span { first:bore,len:1 },sub:b.vias.len()-1 })
@@ -1699,8 +1775,9 @@ priv fn push_for_pair(mut b: pcbnew.board.Board,mut idx: BoardIndex,lanes: Vec<P
     for i in idx.base..idx.entries.len() { tail.push(idx.entries[i]) }
     let p = Push { first:b.items.len(),base:idx.base,tail:move tail,shadowed:idx.shadowed.clone(),bent:ANY_NET }
     for l in lanes { p.pair.push(l.net) }
+    put_forks(mut p,mut b,idx)
     let out = pushing_pair(mut p,mut b,mut idx,lanes)
-    go_to(mut p,mut idx,b,[],[])
+    put_back(mut p,mut idx,b)
     b.geo.prims.truncate(sizes[0])
     b.geo.pts.truncate(sizes[1])
     b.geo.grids.truncate(sizes[2])
@@ -1713,15 +1790,17 @@ priv fn push_for_pair(mut b: pcbnew.board.Board,mut idx: BoardIndex,lanes: Vec<P
 // LINE_PLACER::rhShoveOnly: a track that first goes around what cannot move
 // and then pushes the rest aside, or gives way itself. With the line it ends
 // up as. It starts where it did, and ends as near to the cursor as it gets.
-// With `around` it goes around everything where the push finds no end.
-priv fn push_and_yield(mut b: pcbnew.board.Board,mut idx: BoardIndex,l: PairHalf,around: bool) -> Option<(ShoveChanges,Vec<Point>)> {
+// With `around` it goes around everything where the push finds no end, and
+// with `still` too at once, which is the mode "Walk around".
+priv fn push_and_yield(mut b: pcbnew.board.Board,mut idx: BoardIndex,l: PairHalf,around: bool,still: bool = false) -> Option<(ShoveChanges,Vec<Point>)> {
     let sizes = sizes_of(b)
     let bows = b.geo.bows.len()
     let tail: Vec<Obstacle> = []
     for i in idx.base..idx.entries.len() { tail.push(idx.entries[i]) }
     let p = Push { first:b.items.len(),base:idx.base,tail:move tail,shadowed:idx.shadowed.clone(),bent:ANY_NET }
-    let out = yielding(mut p,mut b,mut idx,l,around)
-    go_to(mut p,mut idx,b,[],[])
+    put_forks(mut p,mut b,idx)
+    let out = yielding(mut p,mut b,mut idx,l,around,still)
+    put_back(mut p,mut idx,b)
     b.geo.prims.truncate(sizes[0])
     b.geo.pts.truncate(sizes[1])
     b.geo.grids.truncate(sizes[2])
@@ -1731,13 +1810,14 @@ priv fn push_and_yield(mut b: pcbnew.board.Board,mut idx: BoardIndex,l: PairHalf
     move out
 }
 
-priv fn yielding(mut p: Push,mut b: pcbnew.board.Board,mut idx: BoardIndex,l: PairHalf,around: bool) -> Option<(ShoveChanges,Vec<Point>)> {
+priv fn yielding(mut p: Push,mut b: pcbnew.board.Board,mut idx: BoardIndex,l: PairHalf,around: bool,still: bool) -> Option<(ShoveChanges,Vec<Point>)> {
     let cursor = l.line[l.line.len()-1]
     let soft: Set<u64> = Set.new()
     for k in 0..p.first { if gives_way(b,k) { let _ = soft.insert(k) } }
     let none = OwnLine { chain:[],was:[],parts:[],old:[],own:Bends {},holds:Holds {},at:0 }
     let clear = Clearing { occupied:[],gone:Set.new(),any_width:true }
-    if walk_toward(mut b,idx,l.line,l.trace,soft,cursor) is .Some(line) {
+    let first: Option<Vec<Point>> = if still { .None } else { walk_toward(mut b,idx,l.line,l.trace,soft,cursor) }
+    if first is .Some(line) {
         let like = sample(mut b,l)
         if push_for(mut p,mut b,mut idx,line,l.trace,like) is .Some(pushed) {
             let now = tidy_head(mut b,idx,pushed,l.trace)

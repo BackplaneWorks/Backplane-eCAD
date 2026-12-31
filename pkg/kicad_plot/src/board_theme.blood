@@ -100,6 +100,29 @@ pub fn BoardTheme.of(t: BoardTheme, layer: u64) -> Color {
     if c.r == 1.0 && c.g == 1.0 && c.b == 1.0 && c.a == 1.0 { rgb(194, 194, 194) } else { c }
 }
 
+// The Gerber job starts its SVG plotter without a color theme.
+fn unspecified_theme() -> BoardTheme {
+    let ink = Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+    let layers: Vec<Color> = []
+    for _ in 0..128 { layers.push(ink) }
+    BoardTheme { layers: move layers, frame: ink, dnp: ink, ground: ink }
+}
+
+// PlotStandardLayer substitutes light gray for unspecified via ink only.
+fn BoardTheme.via_ink(t: BoardTheme, layer: u64) -> Color {
+    let c = t.of(layer)
+    if c.r == 0.0 && c.g == 0.0 && c.b == 0.0 && c.a == 0.0 { rgb(194, 194, 194) } else { c }
+}
+
+test "unspecified layer color plots vias in light gray" {
+    let t = unspecified_theme()
+    assert t.of(F_CU).a == 0.0
+    let via = t.via_ink(F_CU)
+    assert via.a == 1.0 && via.r == rgb(194, 194, 194).r && via.r == via.g && via.g == via.b
+    let regular = default_theme()
+    assert regular.via_ink(F_CU).r == regular.of(F_CU).r
+}
+
 fn css(v: [f64; 4]) -> Color { Color { r: v[0] / 255.0, g: v[1] / 255.0, b: v[2] / 255.0, a: v[3] } }
 
 fn default_theme() -> BoardTheme {

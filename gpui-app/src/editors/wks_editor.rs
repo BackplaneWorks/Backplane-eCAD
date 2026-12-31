@@ -412,13 +412,74 @@ impl WksDocument {
         true
     }
 
-    /// Updates `(linewidth ...)` on an item.
+    /// Updates a single axis (`is_y = false` for X, `true` for Y) of `(start ...)`, `(pos ...)`,
+    /// or `(end ...)` without touching the opposite axis's literal atom or corner token, and
+    /// without checkpointing (or clearing Redo) when the new atom matches the existing one.
+    pub fn set_item_axis(&mut self, root_idx: usize, is_end: bool, is_y: bool, value: f64) -> bool {
+        if !value.is_finite() {
+            return false;
+        }
+        let kind = match self.root.items().get(root_idx) {
+            Some(n) => n.key().to_owned(),
+            None => return false,
+        };
+        let tag = if is_end {
+            "end"
+        } else if kind == "tbtext" || kind == "polygon" || kind == "bitmap" {
+            "pos"
+        } else {
+            "start"
+        };
+        let slot = if is_y { 2 } else { 1 };
+        let new_atom = num(value);
+        let has_slot = self
+            .root
+            .items()
+            .get(root_idx)
+            .and_then(|n| n.get(tag))
+            .is_some_and(|n| n.items().len() > slot);
+        if has_slot {
+            let tag_node = self.root.items()[root_idx].get(tag);
+            let same_atom = tag_node.and_then(|n| n.items().get(slot)) == Some(&new_atom);
+            let same_val = tag_node
+                .and_then(|n| n.num(slot - 1))
+                .is_some_and(|o| (o - value).abs() <= 1e-9);
+            if same_atom || same_val {
+                return false;
+            }
+            self.checkpoint();
+            let Sexpr::List(children) = &mut self.root else {
+                return false;
+            };
+            let Sexpr::List(item) = &mut children[root_idx] else {
+                return false;
+            };
+            if let Some(existing) = item.iter_mut().find(|n| n.key() == tag) {
+                existing.items_mut()[slot] = new_atom;
+                return true;
+            }
+            return false;
+        }
+        let (x, y) = if is_y { (0.0, value) } else { (value, 0.0) };
+        self.set_item_xy(root_idx, is_end, x, y, None)
+    }
+
+    /// Updates `(linewidth ...)` on an item. Skips checkpointing when the formatted atom is unchanged.
     pub fn set_item_linewidth(&mut self, root_idx: usize, width: f64) -> bool {
         if !width.is_finite() || width < 0.0 {
             return false;
         }
-        if self.root.items().get(root_idx).is_none() {
-            return false;
+        let new_node = list("linewidth", vec![num(width)]);
+        match self.root.items().get(root_idx) {
+            None => return false,
+            Some(it)
+                if it.get("linewidth").is_some_and(|lw| {
+                    lw == &new_node || lw.num(0).is_some_and(|o| (o - width).abs() <= 1e-9)
+                }) =>
+            {
+                return false;
+            }
+            Some(_) => {}
         }
         self.checkpoint();
         let Sexpr::List(children) = &mut self.root else {
@@ -427,7 +488,6 @@ impl WksDocument {
         let Sexpr::List(item) = &mut children[root_idx] else {
             return false;
         };
-        let new_node = list("linewidth", vec![num(width)]);
         if let Some(existing) = item.iter_mut().find(|n| n.key() == "linewidth") {
             *existing = new_node;
         } else {
@@ -583,14 +643,19 @@ impl Grip {
     // Deltas preserve independent corner anchors and the original click offset.
     fn moved(self, item: &Sexpr, [dx, dy]: Point) -> Sexpr {
         let mut next = item.clone();
+        let tol = 1e-9_f64.max(dx.hypot(dy) * 1e-12);
         let mut shift = |idx: usize, axis: usize, amount: f64| {
             let p = &mut next.items_mut()[idx];
             let sign = match (axis, p.arg(2).as_str()) {
                 (0, "ltcorner" | "lbcorner") | (1, "ltcorner" | "rtcorner") => 1.,
                 _ => -1.,
             };
-            if amount != 0. {
-                p.items_mut()[axis + 1] = num(p.num(axis).unwrap() + sign * amount);
+            if amount.abs() > tol {
+                let old = p.num(axis).unwrap();
+                let target = (old + sign * amount).clamp(WKS_MIN_COORD_MM, WKS_MAX_COORD_MM);
+                if (target - old).abs() > tol {
+                    p.items_mut()[axis + 1] = num(target);
+                }
             }
         };
         match self {
@@ -605,13 +670,20 @@ impl Grip {
                     .unwrap_or_default();
                 let [u, v] = rotate([dx, dy], angle);
                 let point = &mut next.items_mut()[i].items_mut()[j];
-                *point = list(
-                    "xy",
-                    vec![
-                        num(point.num(0).unwrap() + u),
-                        num(point.num(1).unwrap() + v),
-                    ],
-                );
+                let old_x = point.num(0).unwrap();
+                let old_y = point.num(1).unwrap();
+                if u.abs() > tol {
+                    let new_x = (old_x + u).clamp(WKS_MIN_COORD_MM, WKS_MAX_COORD_MM);
+                    if (new_x - old_x).abs() > tol {
+                        point.items_mut()[1] = num(new_x);
+                    }
+                }
+                if v.abs() > tol {
+                    let new_y = (old_y + v).clamp(WKS_MIN_COORD_MM, WKS_MAX_COORD_MM);
+                    if (new_y - old_y).abs() > tol {
+                        point.items_mut()[2] = num(new_y);
+                    }
+                }
             }
         }
         next
@@ -623,6 +695,7 @@ const PREVIEW_PAPERS: [&str; 4] = ["A4", "A3", "USLetter", "A5"];
 pub struct WksEditorView {
     doc: WksDocument,
     paper: &'static str,
+    unit: crate::engine::LengthUnit,
     scene: Scene,
     bounds: [f64; 4],
     viewport: Viewport,
@@ -670,6 +743,7 @@ impl WksEditorView {
         Self {
             doc,
             paper,
+            unit: crate::engine::LengthUnit::Mm,
             scene,
             bounds,
             viewport,
@@ -688,6 +762,33 @@ impl WksEditorView {
 
     pub fn path(&self) -> &Path {
         &self.doc.path
+    }
+
+    pub fn unit(&self) -> crate::engine::LengthUnit {
+        self.unit
+    }
+
+    pub fn set_unit(&mut self, unit: crate::engine::LengthUnit, cx: &mut Context<Self>) {
+        if self.unit == unit {
+            return;
+        }
+        if self.commit_edit().is_err() {
+            cx.notify();
+            return;
+        }
+        self.unit = unit;
+        self.viewport.mil = unit == crate::engine::LengthUnit::Mil;
+        self.viewport.use_inches = unit == crate::engine::LengthUnit::In;
+        cx.notify();
+    }
+
+    pub fn cycle_unit(&mut self, cx: &mut Context<Self>) {
+        let next = match self.unit {
+            crate::engine::LengthUnit::Mm => crate::engine::LengthUnit::Mil,
+            crate::engine::LengthUnit::Mil => crate::engine::LengthUnit::In,
+            crate::engine::LengthUnit::In => crate::engine::LengthUnit::Mm,
+        };
+        self.set_unit(next, cx);
     }
 
     pub fn title(&self) -> String {
@@ -843,102 +944,86 @@ impl WksEditorView {
             self.refresh_scene();
             return Ok(());
         }
-        if orig == raw {
+        if wks_prop_unchanged(field, &orig, &raw, self.unit) {
             self.editing = None;
+            self.message = None;
             return Ok(());
         }
         let Some(idx) = self.selected else {
             self.editing = None;
             return Ok(());
         };
-        let Some(item) = self.doc.items().into_iter().find(|it| it.root_idx == idx) else {
+        let Some(_item) = self.doc.items().into_iter().find(|it| it.root_idx == idx) else {
             self.editing = None;
             return Ok(());
         };
+        let unit = self.unit;
         let changed = match field {
             PropField::Variables => unreachable!(),
             PropField::Text => self.doc.set_item_text(idx, &raw),
             PropField::Scale | PropField::Rotation => {
-                let value = match parse_wks_prop_f64(field, &raw) {
+                let value = match parse_wks_prop_f64_in(field, &raw, unit) {
                     Ok(v) => v,
                     Err(msg) => {
                         self.message = Some(msg.clone());
                         return Err(msg);
                     }
                 };
-                self.doc.checkpoint();
-                self.doc.root.items_mut()[idx].set(list(
-                    if field == PropField::Scale { "scale" } else { "rotate" },
-                    vec![num(value)],
-                ));
-                true
+                let key = if field == PropField::Scale { "scale" } else { "rotate" };
+                let new_node = list(key, vec![num(value)]);
+                let unchanged = self.doc.root.items().get(idx).and_then(|it| it.get(key)).is_some_and(
+                    |n| n == &new_node || n.num(0).is_some_and(|o| (o - value).abs() <= 1e-9),
+                );
+                if unchanged {
+                    false
+                } else {
+                    self.doc.checkpoint();
+                    self.doc.root.items_mut()[idx].set(new_node);
+                    true
+                }
             }
             PropField::PosX => {
-                let x = match parse_wks_prop_f64(field, &raw) {
+                let x = match parse_wks_prop_f64_in(field, &raw, unit) {
                     Ok(v) => v,
                     Err(msg) => {
                         self.message = Some(msg.clone());
                         return Err(msg);
                     }
                 };
-                self.doc.set_item_xy(
-                    idx,
-                    false,
-                    x,
-                    item.pos_y.unwrap_or(0.0),
-                    item.pos_corner.as_deref(),
-                )
+                self.doc.set_item_axis(idx, false, false, x)
             }
             PropField::PosY => {
-                let y = match parse_wks_prop_f64(field, &raw) {
+                let y = match parse_wks_prop_f64_in(field, &raw, unit) {
                     Ok(v) => v,
                     Err(msg) => {
                         self.message = Some(msg.clone());
                         return Err(msg);
                     }
                 };
-                self.doc.set_item_xy(
-                    idx,
-                    false,
-                    item.pos_x.unwrap_or(0.0),
-                    y,
-                    item.pos_corner.as_deref(),
-                )
+                self.doc.set_item_axis(idx, false, true, y)
             }
             PropField::EndX => {
-                let x = match parse_wks_prop_f64(field, &raw) {
+                let x = match parse_wks_prop_f64_in(field, &raw, unit) {
                     Ok(v) => v,
                     Err(msg) => {
                         self.message = Some(msg.clone());
                         return Err(msg);
                     }
                 };
-                self.doc.set_item_xy(
-                    idx,
-                    true,
-                    x,
-                    item.end_y.unwrap_or(0.0),
-                    item.end_corner.as_deref(),
-                )
+                self.doc.set_item_axis(idx, true, false, x)
             }
             PropField::EndY => {
-                let y = match parse_wks_prop_f64(field, &raw) {
+                let y = match parse_wks_prop_f64_in(field, &raw, unit) {
                     Ok(v) => v,
                     Err(msg) => {
                         self.message = Some(msg.clone());
                         return Err(msg);
                     }
                 };
-                self.doc.set_item_xy(
-                    idx,
-                    true,
-                    item.end_x.unwrap_or(0.0),
-                    y,
-                    item.end_corner.as_deref(),
-                )
+                self.doc.set_item_axis(idx, true, true, y)
             }
             PropField::LineWidth => {
-                let w = match parse_wks_prop_f64(field, &raw) {
+                let w = match parse_wks_prop_f64_in(field, &raw, unit) {
                     Ok(v) => v,
                     Err(msg) => {
                         self.message = Some(msg.clone());
@@ -1064,18 +1149,79 @@ impl WksEditorView {
     }
 }
 
+#[cfg(test)]
 fn parse_wks_prop_f64(field: PropField, raw: &str) -> Result<f64, String> {
-    let value = raw
-        .trim()
-        .parse::<f64>()
-        .ok()
-        .filter(|v| v.is_finite())
-        .ok_or_else(|| format!("Invalid numeric value: {}", raw.trim()))?;
+    parse_wks_prop_f64_in(field, raw, crate::engine::LengthUnit::Mm)
+}
+
+fn wks_prop_unchanged(
+    field: PropField,
+    orig: &str,
+    raw: &str,
+    unit: crate::engine::LengthUnit,
+) -> bool {
+    if orig == raw {
+        return true;
+    }
+    if matches!(field, PropField::Text | PropField::Variables) {
+        return false;
+    }
+    let Ok(new_v) = parse_wks_prop_f64_in(field, raw, unit) else {
+        return false;
+    };
+    let Ok(orig_v) = parse_wks_prop_f64_in(field, orig, unit) else {
+        return false;
+    };
+    (new_v - orig_v).abs() <= 1e-9
+}
+
+/// KiCad 17.4 Page Layout Editor (`PL_IU_PER_MM = 1000`, signed 32-bit int in `pl_properties.h`
+/// and `base_units.h:69`, plus item line width cap 10 mm in `pl_properties.cpp:209-217`).
+const WKS_MIN_COORD_MM: f64 = -2_147_483.648;
+const WKS_MAX_COORD_MM: f64 = 2_147_483.647;
+const WKS_MAX_LINEWIDTH_MM: f64 = 10.0;
+
+fn parse_wks_prop_f64_in(
+    field: PropField,
+    raw: &str,
+    unit: crate::engine::LengthUnit,
+) -> Result<f64, String> {
+    let cleaned = raw.trim().replace('−', "-");
+    let trimmed = cleaned.as_str();
+    let value = if matches!(
+        field,
+        PropField::PosX | PropField::PosY | PropField::EndX | PropField::EndY | PropField::LineWidth
+    ) {
+        crate::engine::length_in(trimmed, unit)
+            .ok()
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| format!("Invalid length value: {}", raw.trim()))?
+    } else {
+        trimmed
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| format!("Invalid numeric value: {}", raw.trim()))?
+    };
+    let rounded_nm = (value * 1_000_000.0).round() / 1_000_000.0;
     match field {
         PropField::Scale if !(0.000001..=1000.0).contains(&value) => {
             Err("Enter a scale between 0.000001 and 1000".into())
         }
-        PropField::LineWidth if value < 0.0 => Err("Line width must be non-negative".into()),
+        PropField::PosX | PropField::PosY | PropField::EndX | PropField::EndY
+            if !(WKS_MIN_COORD_MM..=WKS_MAX_COORD_MM).contains(&rounded_nm) =>
+        {
+            Err(format!(
+                "Enter a position between {} and {}",
+                crate::editors::pane::shown_length(WKS_MIN_COORD_MM, unit),
+                crate::editors::pane::shown_length(WKS_MAX_COORD_MM, unit),
+            ))
+        }
+        PropField::LineWidth if !(0.0..=WKS_MAX_LINEWIDTH_MM).contains(&rounded_nm) => Err(format!(
+            "Enter a line width between {} and {}",
+            crate::editors::pane::shown_length(0.0, unit),
+            crate::editors::pane::shown_length(WKS_MAX_LINEWIDTH_MM, unit),
+        )),
         _ => Ok(value),
     }
 }
@@ -1489,6 +1635,19 @@ impl Render for WksEditorView {
                     )
                     .child(
                         tool_btn(
+                            "wks-units",
+                            Icon::Grid,
+                            match self.unit {
+                                crate::engine::LengthUnit::Mm => "Units: mm",
+                                crate::engine::LengthUnit::Mil => "Units: mil",
+                                crate::engine::LengthUnit::In => "Units: in",
+                            },
+                            "Cycle display units (mm / mil / in)",
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.cycle_unit(cx))),
+                    )
+                    .child(
+                        tool_btn(
                             "wks-save",
                             Icon::Save,
                             "Save",
@@ -1735,12 +1894,13 @@ impl Render for WksEditorView {
                                         cx,
                                     ));
                                 }
+                                let unit = self.unit;
                                 if let Some(x) = it.pos_x {
                                     props = props.child(prop_row(
                                         "wks-p-px",
                                         PropField::PosX,
                                         "Start/Pos X",
-                                        x.to_string(),
+                                        crate::editors::pane::shown_length(x, unit),
                                         cx,
                                     ));
                                 }
@@ -1749,7 +1909,7 @@ impl Render for WksEditorView {
                                         "wks-p-py",
                                         PropField::PosY,
                                         "Start/Pos Y",
-                                        y.to_string(),
+                                        crate::editors::pane::shown_length(y, unit),
                                         cx,
                                     ));
                                 }
@@ -1758,7 +1918,7 @@ impl Render for WksEditorView {
                                         "wks-p-ex",
                                         PropField::EndX,
                                         "End X",
-                                        x.to_string(),
+                                        crate::editors::pane::shown_length(x, unit),
                                         cx,
                                     ));
                                 }
@@ -1767,7 +1927,7 @@ impl Render for WksEditorView {
                                         "wks-p-ey",
                                         PropField::EndY,
                                         "End Y",
-                                        y.to_string(),
+                                        crate::editors::pane::shown_length(y, unit),
                                         cx,
                                     ));
                                 }
@@ -1776,7 +1936,7 @@ impl Render for WksEditorView {
                                         "wks-p-lw",
                                         PropField::LineWidth,
                                         "Line width",
-                                        w.to_string(),
+                                        crate::editors::pane::shown_length(w, unit),
                                         cx,
                                     ));
                                 }
@@ -1957,7 +2117,134 @@ mod tests {
         assert!(parse_wks_prop_f64(PropField::Scale, "0").is_err());
         assert!(parse_wks_prop_f64(PropField::Scale, "2000").is_err());
         assert!(parse_wks_prop_f64(PropField::LineWidth, "-0.1").is_err());
+        assert!(parse_wks_prop_f64(PropField::PosX, "10000000000").is_err());
+        assert!(parse_wks_prop_f64(PropField::EndY, "-2147483.648001").is_err());
+        assert!(parse_wks_prop_f64(PropField::PosX, "2147483.647001").is_err());
+        assert!(parse_wks_prop_f64(PropField::LineWidth, "11").is_err());
+        assert!(parse_wks_prop_f64(PropField::LineWidth, "10.000001").is_err());
+        assert_eq!(parse_wks_prop_f64(PropField::PosX, "20000").unwrap(), 20_000.0);
+        // Displayed limits in mm/mil/in round-trip cleanly and are accepted.
+        for unit in [
+            crate::engine::LengthUnit::Mm,
+            crate::engine::LengthUnit::Mil,
+            crate::engine::LengthUnit::In,
+        ] {
+            let max_pos = crate::editors::pane::shown_length(WKS_MAX_COORD_MM, unit);
+            let min_pos = crate::editors::pane::shown_length(WKS_MIN_COORD_MM, unit);
+            let max_w = crate::editors::pane::shown_length(WKS_MAX_LINEWIDTH_MM, unit);
+            assert!(parse_wks_prop_f64_in(PropField::PosX, &max_pos, unit).is_ok());
+            assert!(parse_wks_prop_f64_in(PropField::PosY, &min_pos, unit).is_ok());
+            assert!(parse_wks_prop_f64_in(PropField::LineWidth, &max_w, unit).is_ok());
+        }
         assert_eq!(parse_wks_prop_f64(PropField::PosX, "12.5").unwrap(), 12.5);
         assert_eq!(parse_wks_prop_f64(PropField::Scale, "1.5").unwrap(), 1.5);
+    }
+
+    #[test]
+    fn wks_length_fields_honor_mm_mil_in_and_keep_scale_rotation_dimensionless() {
+        use crate::engine::LengthUnit;
+        assert!((parse_wks_prop_f64_in(PropField::PosX, "100", LengthUnit::Mil).unwrap() - 2.54).abs() < 1e-9);
+        assert!((parse_wks_prop_f64_in(PropField::PosY, "0.5", LengthUnit::In).unwrap() - 12.7).abs() < 1e-9);
+        assert!((parse_wks_prop_f64_in(PropField::EndX, "100 + 1mm", LengthUnit::Mil).unwrap() - 3.54).abs() < 1e-9);
+        assert!((parse_wks_prop_f64_in(PropField::LineWidth, "10", LengthUnit::Mil).unwrap() - 0.254).abs() < 1e-9);
+        assert!(parse_wks_prop_f64_in(PropField::LineWidth, "-1", LengthUnit::Mil).is_err());
+        assert!(parse_wks_prop_f64_in(PropField::PosX, "junk", LengthUnit::In).is_err());
+        // Scale and Rotation stay dimensionless regardless of active length unit.
+        assert_eq!(parse_wks_prop_f64_in(PropField::Scale, "2.5", LengthUnit::Mil).unwrap(), 2.5);
+        assert_eq!(parse_wks_prop_f64_in(PropField::Rotation, "90", LengthUnit::In).unwrap(), 90.0);
+        assert!(parse_wks_prop_f64_in(PropField::Scale, "2mm", LengthUnit::Mm).is_err());
+
+        // Single-axis edit preserves untouched axis literal atom (2.9456784) and corner token.
+        let src = r#"(kicad_wks (version 20220228) (generator "test")
+            (rect (name "R") (start 0.508 2.9456784 ltcorner) (end 10 20 rbcorner) (linewidth 0.508)))"#;
+        let root = sexpr::parse(src).unwrap();
+        let mut doc = WksDocument {
+            path: PathBuf::from("test.kicad_wks"),
+            saved_root: root.clone(),
+            root,
+            disk_bytes: Some(src.as_bytes().to_vec()),
+            undo: Vec::new(),
+            redo: Vec::new(),
+        };
+        let idx = doc.items()[0].root_idx;
+        let x_mm = parse_wks_prop_f64_in(PropField::PosX, "0.508", LengthUnit::Mil).unwrap();
+        assert!(doc.set_item_axis(idx, false, false, x_mm));
+        let start = doc.root.items()[idx].get("start").unwrap();
+        assert_eq!(start.arg(0), "0.012903");
+        assert_eq!(start.arg(1), "2.9456784");
+        assert_eq!(start.arg(2), "ltcorner");
+
+        // No-op linewidth / axis edit (e.g. retyping bare 20 over "20 mil") preserves Redo stack.
+        assert!(doc.set_item_linewidth(idx, 0.762));
+        assert!(doc.undo());
+        assert_eq!(doc.root.items()[idx].get("linewidth").unwrap().num(0), Some(0.508));
+        let same_w = parse_wks_prop_f64_in(PropField::LineWidth, "20", LengthUnit::Mil).unwrap();
+        assert!(!doc.set_item_linewidth(idx, same_w));
+        assert!(doc.redo());
+        assert_eq!(doc.root.items()[idx].get("linewidth").unwrap().num(0), Some(0.762));
+
+        // Typographic minus (U+2212) is accepted in all three units and for Rotation.
+        assert!((parse_wks_prop_f64_in(PropField::PosX, "−3", LengthUnit::Mm).unwrap() + 3.0).abs() < 1e-9);
+        assert!((parse_wks_prop_f64_in(PropField::PosX, "−3", LengthUnit::Mil).unwrap() + 0.0762).abs() < 1e-9);
+        assert!((parse_wks_prop_f64_in(PropField::PosX, "−3", LengthUnit::In).unwrap() + 76.2).abs() < 1e-9);
+        assert_eq!(parse_wks_prop_f64_in(PropField::Rotation, "−90", LengthUnit::Mil).unwrap(), -90.0);
+
+        // Seed-compared no-op detection covers rounding pairs, double-rounding, and equivalent spellings.
+        assert!(wks_prop_unchanged(PropField::PosY, "2.945678 mm", "2.945678mm", LengthUnit::Mm));
+        assert!(wks_prop_unchanged(PropField::PosX, "0.507813 mm", "0.507813mm", LengthUnit::Mm));
+        assert!(!wks_prop_unchanged(PropField::PosX, "0.507813 mm", "0.507812", LengthUnit::Mm));
+        assert!(wks_prop_unchanged(PropField::PosX, "115.94494 mil", "115.94494mil", LengthUnit::Mil));
+        assert!(wks_prop_unchanged(PropField::LineWidth, "20 mil", "20", LengthUnit::Mil));
+        assert!(wks_prop_unchanged(PropField::Rotation, "90", "90.0", LengthUnit::In));
+        assert!(!wks_prop_unchanged(PropField::PosX, "20 mil", "junk", LengthUnit::Mil));
+
+        // Non-canonical spellings (0.5080, 0.508000, 5.08e-1) also preserve Redo on no-op retype.
+        for spelling in ["0.5080", "0.508000", "5.08e-1"] {
+            let s = format!(
+                r#"(kicad_wks (version 20220228) (generator "test")
+                    (rect (name "R") (start {spelling} 2.9456784 ltcorner) (end 10 20 rbcorner) (linewidth {spelling})))"#
+            );
+            let r = sexpr::parse(&s).unwrap();
+            let mut d = WksDocument {
+                path: PathBuf::from("test.kicad_wks"),
+                saved_root: r.clone(),
+                root: r,
+                disk_bytes: Some(s.as_bytes().to_vec()),
+                undo: Vec::new(),
+                redo: Vec::new(),
+            };
+            let i = d.items()[0].root_idx;
+            assert!(d.set_item_axis(i, false, false, 0.762));
+            assert!(d.undo());
+            assert!(!d.set_item_axis(i, false, false, 0.508));
+            assert!(d.redo());
+            assert!(d.set_item_linewidth(i, 0.762));
+            assert!(d.undo());
+            assert!(!d.set_item_linewidth(i, 0.508));
+            assert!(d.redo());
+        }
+    }
+
+    #[test]
+    fn grip_moved_clamps_to_kicad_pl_iu_limits_and_preserves_untouched_atoms() {
+        // Rect Corner(1, 2) at both limits across all four anchors stays clamped and untouched when dragged outward.
+        for anchor in ["ltcorner", "lbcorner", "rtcorner", "rbcorner"] {
+            let sx = if matches!(anchor, "ltcorner" | "lbcorner") { 1.0 } else { -1.0 };
+            let sy = if matches!(anchor, "ltcorner" | "rtcorner") { 1.0 } else { -1.0 };
+            for (limit, dir) in [(WKS_MAX_COORD_MM, 1.0), (WKS_MIN_COORD_MM, -1.0)] {
+                let src = format!("(rect (start {limit:.3} 10 {anchor}) (end 20 {limit:.3} {anchor}))");
+                let item = sexpr::parse(&src).unwrap();
+                let dragged = Grip::Corner(1, 2).moved(&item, [sx * dir, sy * dir]);
+                assert_eq!(dragged, item, "outward drag at {anchor} limit {limit} should leave item untouched");
+            }
+        }
+        // Rotated polygon vertex preserves original atoms on outward clamp, zero drag, and orthogonal axis.
+        let poly = sexpr::parse("(polygon (rotate 90) (pts (xy 2147483.6470 2.9456784)))").unwrap();
+        assert_eq!(Grip::Vertex(2, 1).moved(&poly, [0.0, -1.0]), poly);
+        assert_eq!(Grip::Vertex(2, 1).moved(&poly, [0.0, 0.0]), poly);
+        let inward = Grip::Vertex(2, 1).moved(&poly, [0.0, 1.0]);
+        let xy = &inward.items()[2].items()[1];
+        assert_eq!(xy.arg(0), "2147482.647");
+        assert_eq!(xy.arg(1), "2.9456784");
     }
 }

@@ -1,0 +1,298 @@
+namespace pcbnew.zone_board
+
+/// What a via stitching area writes when it is worked out again.
+@derive(std.Json)
+pub struct StitchChange {
+    /// The area itself. Empty where it stays as it is.
+    pub area: str = ""
+    /// Vias that are new or that go somewhere else.
+    pub put: Vec<str> = []
+    pub gone: Vec<str> = []
+    /// Zones of other nets that the vias cut into, to be poured again.
+    pub refill: Vec<str> = []
+}
+
+/// How an area is worked out again.
+@derive(std.Json)
+pub struct StitchHow {
+    /// Vias of the area whose places it leaves free from now on.
+    pub exclude: Vec<str> = []
+    /// All places are free to take again.
+    pub clear: bool = false
+    /// Only what the area says changes: the vias are written or deleted by the caller.
+    pub alone: bool = false
+}
+
+priv fn in_nm(t: kicad_sexpr.Tree, name: str) -> i64 { kicad_sexpr.fixed(t.value(name, 0), 6) ?? 0 }
+
+priv fn whole(t: kicad_sexpr.Tree, name: str) -> i64 { kicad_sexpr.fixed(t.value(name, 0), 0) ?? 0 }
+
+priv fn listed_points(t: kicad_sexpr.Tree, name: str, of: str, each: str, digits: u64) -> Vec<pcbnew.polygon.Point> {
+    let out: Vec<pcbnew.polygon.Point> = []
+    let .Some(all) = t.find(name) else { return out }
+    let .Some(points) = all.find(of) else { return out }
+    for p in points.parts() {
+        if !p.is(each) { continue }
+        let .Some(x) = kicad_sexpr.fixed(p.arg(0), digits) else { continue }
+        let .Some(y) = kicad_sexpr.fixed(p.arg(1), digits) else { continue }
+        out.push(pcbnew.polygon.point(x, y))
+    }
+    out
+}
+
+/// The via that an area makes copies of.
+pub fn stitch_template(area: kicad_sexpr.Tree) -> Option<kicad_sexpr.Tree> {
+    let .Some(all) = area.find("templates") else { return .None }
+    for t in all.parts() {
+        if t.is("template") && t.value("name", 0) == "via" { return t.find("via") }
+    }
+    .None
+}
+
+/// What a `generated` item of KiCad's asks for. Nothing for one of another sort.
+pub fn stitching_of(area: kicad_sexpr.Tree) -> Option<Stitching> {
+    if !area.is("generated") || area.value("type", 0) != "via_stitch" { return .None }
+    let .Some(via) = stitch_template(area) else { return .None }
+    let layers: Vec<str> = []
+    let micro = false
+    let deep = false
+    for p in via.parts() {
+        let word = p.raw()
+        if word == "micro" { micro = true }
+        if word == "micro" || word == "blind" || word == "buried" { deep = true }
+    }
+    if deep && via.find("layers") is .Some(l) { layers = [l.arg(0), l.arg(1)] }
+    .Some(Stitching {
+        uuid: area.value("uuid", 0), net: area.value("net_name", 0), guarded: area.value("guarded_net_name", 0),
+        guard: whole(area, "mode") == 1, layout: whole(area, "layout"), pitch: in_nm(area, "pitch"), seed: whole(area, "seed") & 0xffffffff,
+        off: pcbnew.polygon.point(in_nm(area, "origin_offset_x"), in_nm(area, "origin_offset_y")),
+        size: in_nm(via, "size"), drill: in_nm(via, "drill"), layers: move layers, micro,
+        outline: listed_points(area, "outline", "pts", "xy", 6),
+    })
+}
+
+fn Stitching.in_grid(a: Stitching) -> bool { a.layout != 2 && !a.guard }
+
+priv fn odd_row(a: Stitching, row: i64) -> i64 { if a.layout == 1 && ((row % 2) + 2) % 2 != 0 { a.pitch / 2 } else { 0 } }
+
+/// The cell that a place counts for.
+pub fn Stitching.cell(a: Stitching, p: pcbnew.polygon.Point) -> pcbnew.polygon.Point {
+    if !a.in_grid() || a.pitch <= 0 { return p }
+    let row = near_ratio(p.y - a.off.y, a.pitch)
+    pcbnew.polygon.point(near_ratio(p.x - a.off.x - odd_row(a, row), a.pitch), row)
+}
+
+pub fn Stitching.place(a: Stitching, cell: pcbnew.polygon.Point) -> pcbnew.polygon.Point {
+    if !a.in_grid() { return cell }
+    pcbnew.polygon.point(cell.x * a.pitch + a.off.x + odd_row(a, cell.y), cell.y * a.pitch + a.off.y)
+}
+
+/// The grid with `p` on it, which is where a via was moved to.
+priv fn origin_from(a: Stitching, p: pcbnew.polygon.Point) -> pcbnew.polygon.Point {
+    let y = ((p.y % a.pitch) + a.pitch) % a.pitch
+    let x = p.x - odd_row(a, (p.y - y) / a.pitch)
+    pcbnew.polygon.point(((x % a.pitch) + a.pitch) % a.pitch, y)
+}
+
+/// The child `name` with this value, in KiCad's order when it is new.
+pub fn with_child(t: kicad_sexpr.Tree, name: str, move value: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    if t.find(name) is .Some(_) { return t.with(name, move value) }
+    let out: Vec<kicad_sexpr.Tree> = []
+    let done = false
+    let props = false
+    for x in t.parts() {
+        let h = x.head()
+        // Sorted by name after these, and before what the area holds.
+        let own = props && (h == "templates" || h == "members" || h > name)
+        if !done && own {
+            out.push(value.clone())
+            done = true
+        }
+        if h == "layer" || h == "locked" { props = true }
+        out.push(x.clone())
+    }
+    if !done { out.push(move value) }
+    .List(move out)
+}
+
+priv fn length_text(v: i64) -> kicad_sexpr.Tree { kicad_sexpr.atom(kicad_sexpr.unfixed(v, 6)) }
+
+priv fn listing(name: str, of: str, each: str, all: [pcbnew.polygon.Point], digits: u64) -> kicad_sexpr.Tree {
+    let sorted: Vec<pcbnew.polygon.Point> = all.to_vec()
+    sorted.sort_by { p, q => p.x.cmp(q.x).then(p.y.cmp(q.y)) }
+    let items: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom(of)]
+    for i in 0..sorted.len() {
+        if i > 0 && sorted[i] == sorted[i - 1] { continue }
+        items.push(kicad_sexpr.atoms(each, [kicad_sexpr.unfixed(sorted[i].x, digits), kicad_sexpr.unfixed(sorted[i].y, digits)]))
+    }
+    .List([kicad_sexpr.atom(name), .List(move items)])
+}
+
+/// What makes two vias the same but for where they are, on what net, and which they are.
+priv fn via_make(via: kicad_sexpr.Tree) -> str {
+    let t = via.without(["at", "net", "uuid", "tstamp", "locked", "free", "zone_layer_connections", "layers"])
+    let ends: Vec<str> = []
+    if via.find("layers") is .Some(l) { ends = [l.arg(0), l.arg(1)] }
+    ends.sort_by { p, q => p.cmp(q) }
+    let out = t.pretty()
+    for e in ends {
+        out.push(" ")
+        out.push(e)
+    }
+    out
+}
+
+priv fn child_text(raw: str, nodes: [kicad_sexpr.Node], j: u64, name: str) -> str {
+    let .Some(c) = kicad_sexpr.child(raw, nodes, j, name) else { return "" }
+    if nodes[c].after <= c + 2 { return "" }
+    let word: str = raw[nodes[c + 2].start..nodes[c + 2].end].clone()
+    kicad_sexpr.unquote(word)
+}
+
+priv fn place_of(v: kicad_sexpr.Tree) -> pcbnew.polygon.Point {
+    pcbnew.polygon.point(kicad_sexpr.fixed(v.value("at", 0), 6) ?? 0, kicad_sexpr.fixed(v.value("at", 1), 6) ?? 0)
+}
+
+/// PCB_VIA_STITCH::Update: which vias an area has, given how it is to be. `text` is the area as it is to be; the board
+/// has it as it was. Vias that stay where they are keep their identity.
+pub fn stitch_update(b: pcbnew.board.Board, raw: str, project: str, dru: str, text: str, how: StitchHow)
+    -> Option<StitchChange> needs { std.sys.Random, std.tasks.Tasks } {
+    let area = kicad_sexpr.tree(text) catch { kicad_sexpr.Bad { .. } => { return .None } }
+    let .Some(ask) = stitching_of(area) else { return .None }
+    let nodes = kicad_sexpr.parse(raw) catch { kicad_sexpr.Bad { .. } => { return .None } }
+    let own: Set<str> = Set.new()
+    let members: Vec<str> = []
+    if area.find("members") is .Some(m) {
+        for i in 1..m.parts().len() {
+            let id = m.arg(i - 1)
+            own.insert(id.lower())
+            members.push(move id)
+        }
+    }
+    let was: Option<Stitching> = .None
+    let vias: Vec<(str, kicad_sexpr.Tree)> = []
+    let zones: Vec<(str, str, pcbnew.geom.Box2)> = []
+    let j: u64 = 2
+    while j < nodes[0].after {
+        if nodes[j].list {
+            let h = raw[nodes[j + 1].start..nodes[j + 1].end]
+            if h == "via" {
+                let id = child_text(raw, nodes, j, "uuid")
+                if own.contains(id.lower()) { vias.push((id, kicad_sexpr.build(raw, nodes, j))) }
+            } else if h == "generated" {
+                if child_text(raw, nodes, j, "uuid").lower() == ask.uuid.lower() { was = stitching_of(kicad_sexpr.build(raw, nodes, j)) }
+            } else if h == "zone" && kicad_sexpr.child(raw, nodes, j, "keepout").is_none() {
+                let z = kicad_sexpr.build(raw, nodes, j)
+                let q = pcbnew.geom.box_empty()
+                for p in listed_points(z, "polygon", "pts", "xy", 6) { q = pcbnew.geom.box_add(q, pcbnew.geom.pt(p.x, p.y), 0) }
+                zones.push((z.value("uuid", 0), z.value("net", 0), q))
+            }
+        }
+        j = nodes[j].after
+    }
+    // KiCad takes them in this order, so that the same one stays each time.
+    vias.sort_by { p, q => p.0.lower().cmp(q.0.lower()) }
+
+    let cells = listed_points(area, "excluded_grid_cells", "cells", "ij", 0)
+    let spots = listed_points(area, "excluded_positions", "pts", "xy", 6)
+    let turned = was is .Some(w) && (w.layout != ask.layout || w.guard != ask.guard)
+    if how.clear || turned {
+        cells = []
+        spots = []
+    }
+    let same_grid = if was is .Some(w) { !turned && w.pitch == ask.pitch } else { true }
+    if !how.exclude.is_empty() {
+        let leave: Set<str> = Set.new()
+        for id in how.exclude { leave.insert(id.lower()) }
+        for v in vias {
+            if !leave.contains(v.0.lower()) { continue }
+            let p = place_of(v.1)
+            if ask.in_grid() { cells.push(ask.cell(p)) } else { spots.push(p) }
+        }
+    } else if ask.in_grid() && same_grid && !how.alone {
+        for v in vias {
+            let p = place_of(v.1)
+            if ask.place(ask.cell(p)) == p { continue }
+            ask.off = origin_from(ask, p)
+            break
+        }
+    }
+
+    let out = StitchChange {}
+    let next = area.clone()
+    next = next.with("origin_offset_x", .List([kicad_sexpr.atom("origin_offset_x"), length_text(ask.off.x)]))
+    next = next.with("origin_offset_y", .List([kicad_sexpr.atom("origin_offset_y"), length_text(ask.off.y)]))
+    next = if cells.is_empty() { next.without(["excluded_grid_cells"]) } else { with_child(next, "excluded_grid_cells", listing("excluded_grid_cells", "cells", "ij", cells, 0)) }
+    next = if spots.is_empty() { next.without(["excluded_positions"]) } else { with_child(next, "excluded_positions", listing("excluded_positions", "pts", "xy", spots, 6)) }
+
+    let stays: Vec<str> = []
+    for id in members {
+        let via = false
+        for v in vias { if v.0 == id { via = true } }
+        // What is no via, and what is gone already, is not for this to keep or to drop.
+        if !via && how.alone { stays.push(id.clone()) }
+    }
+    if how.alone {
+        for v in vias {
+            if how.exclude.contains(v.0) { continue }
+            stays.push(v.0.clone())
+        }
+    } else {
+        let .Some(template) = stitch_template(area) else { return .None }
+        let make = via_make(template)
+        let free: Map<(i64, i64), pcbnew.polygon.Point> = Map.new()
+        let order: Vec<(i64, i64)> = []
+        let near = (ask.pitch / 4) * (ask.pitch / 4)
+        for s in stitch_spots(b, project, dru, ask) {
+            let left = false
+            if ask.guard {
+                for e in spots {
+                    let dx = e.x - s.cell.x
+                    let dy = e.y - s.cell.y
+                    if dx * dx + dy * dy < near { left = true }
+                }
+            } else if ask.in_grid() { left = cells.contains(s.cell) } else { left = spots.contains(s.cell) }
+            if left || free.contains((s.cell.x, s.cell.y)) { continue }
+            free.insert((s.cell.x, s.cell.y), s.at)
+            order.push((s.cell.x, s.cell.y))
+        }
+        order.sort_by { p, q => p.0.cmp(q.0).then(p.1.cmp(q.1)) }
+        let taken: Set<(i64, i64)> = Set.new()
+        for v in vias {
+            let p = place_of(v.1)
+            let c = ask.cell(p)
+            let key = (c.x, c.y)
+            let .Some(at) = free.lookup(key) else {
+                out.gone.push(v.0.clone())
+                continue
+            }
+            if taken.contains(key) || via_make(v.1) != make || v.1.value("net", 0) != ask.net {
+                out.gone.push(v.0.clone())
+                continue
+            }
+            taken.insert(key)
+            stays.push(v.0.clone())
+            if at != p { out.put.push(v.1.with("at", .List([kicad_sexpr.atom("at"), length_text(at.x), length_text(at.y)])).pretty_at(1).trim().clone()) }
+        }
+        for key in order {
+            if taken.contains(key) { continue }
+            let .Some(at) = free.lookup(key) else { continue }
+            let id = std.Uuid.v4() catch { _ => { return .None } }
+            let v = template.with("at", .List([kicad_sexpr.atom("at"), length_text(at.x), length_text(at.y)])).without(["locked"])
+            v = v.with("net", kicad_sexpr.strings("net", [ask.net.clone()])).with("uuid", kicad_sexpr.strings("uuid", [id.text()]))
+            stays.push(id.text())
+            out.put.push(v.pretty_at(1).trim().clone())
+        }
+        if !out.put.is_empty() || !out.gone.is_empty() {
+            let q = pcbnew.geom.box_empty()
+            for p in ask.outline { q = pcbnew.geom.box_add(q, pcbnew.geom.pt(p.x, p.y), 0) }
+            for z in zones { if z.1 != ask.net && meets(z.2, q) { out.refill.push(z.0.clone()) } }
+        }
+    }
+    stays.sort_by { p, q => p.cmp(q) }
+    next = with_child(next, "members", kicad_sexpr.strings("members", stays))
+    let old = area.pretty_at(1).trim().clone()
+    let new = next.pretty_at(1).trim().clone()
+    if was.is_none() || old != new || text.trim() != old || !how.exclude.is_empty() || how.clear { out.area = move new }
+    .Some(move out)
+}

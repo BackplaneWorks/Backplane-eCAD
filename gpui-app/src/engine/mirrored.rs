@@ -240,7 +240,8 @@ impl Doc {
         if self.kind != KB_DOC_BOARD {
             return Err("This works on a board".into());
         }
-        let (pieces, whole) = self.split_pieces(ids)?;
+        let promoted = self.promote_table_cells(ids)?;
+        let (pieces, whole) = self.split_pieces(&promoted)?;
         let ids = self.drawn_items(&whole)?;
         let chosen: BTreeSet<u64> = ids.iter().copied().collect();
         let mut kinds = HashMap::new();

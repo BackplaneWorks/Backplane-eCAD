@@ -1,12 +1,160 @@
 //! KiCad's Import Sheet: what is on another schematic's file is put on the open sheet.
 use super::*;
 
+/// Build a non-design-block `DesignBlockEntry` (`lib_name = ""`) for `drawSheetFromFile`,
+/// validating that `file` exists, is a readable file, and parses as a `(kicad_sch ...)` document.
+pub(super) fn sheet_file_entry(
+    file: &Path,
+) -> Result<crate::editors::design_block_io::DesignBlockEntry, String> {
+    if file.as_os_str().is_empty() {
+        return Err("Enter the path to a KiCad schematic (.kicad_sch) file.".into());
+    }
+    if !file.exists() {
+        return Err(format!("File '{}' does not exist.", file.display()));
+    }
+    if !file.is_file() {
+        return Err(format!("'{}' is not a schematic file.", file.display()));
+    }
+    let text = std::fs::read_to_string(file)
+        .map_err(|e| format!("{}: {e}", file.display()))?;
+    let parsed = crate::editors::sexpr::parse(&text)
+        .map_err(|e| format!("{}: invalid schematic ({e:?})", file.display()))?;
+    if parsed.key() != "kicad_sch" {
+        return Err(format!(
+            "'{}' is not a KiCad schematic (.kicad_sch) file.",
+            file.display()
+        ));
+    }
+    let name = file
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Sheet")
+        .to_owned();
+    let dir = file.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+    Ok(crate::editors::design_block_io::DesignBlockEntry {
+        lib_name: String::new(),
+        name,
+        dir,
+        symlinked: false,
+        schematic: Some(file.to_path_buf()),
+        board: None,
+        metadata_path: PathBuf::new(),
+        description: String::new(),
+        keywords: String::new(),
+        fields: vec![],
+        raw_fields: serde_json::Map::new(),
+        raw_description: None,
+        raw_keywords: None,
+        extra_json: serde_json::Map::new(),
+        metadata_error: None,
+    })
+}
+
+#[cfg(test)]
+mod draw_sheet_from_file_tests {
+    use super::sheet_file_entry;
+
+    #[test]
+    fn sheet_file_entry_validates_schematic_files_and_leaves_lib_name_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(sheet_file_entry(std::path::Path::new("")).is_err());
+        assert!(sheet_file_entry(&dir.path().join("missing.kicad_sch")).is_err());
+        assert!(sheet_file_entry(dir.path()).is_err());
+
+        let bad = dir.path().join("not_a_sch.kicad_pcb");
+        std::fs::write(&bad, "(kicad_pcb (version 20261031))").unwrap();
+        assert!(sheet_file_entry(&bad).is_err());
+
+        let good = dir.path().join("PowerStage.kicad_sch");
+        std::fs::write(
+            &good,
+            r#"(kicad_sch (version 20250114) (generator "eeschema") (uuid "00000000-0000-4000-8000-000000000001") (paper "A4") (lib_symbols) (hierarchical_label "VIN" (shape input) (at 10 10 0) (uuid "00000000-0000-4000-8000-000000000002")))"#,
+        )
+        .unwrap();
+        let entry = sheet_file_entry(&good).unwrap();
+        assert!(entry.lib_name.is_empty());
+        assert_eq!(entry.name, "PowerStage");
+        assert_eq!(entry.schematic.as_deref(), Some(good.as_path()));
+        assert_eq!(
+            crate::editors::design_block_sheet::default_sheet_file(&entry),
+            "PowerStage.kicad_sch"
+        );
+
+        // Even with a sibling PowerStage.json carrying block fields, plain-file preparation
+        // must NOT reload sibling JSON or emit a non-empty lib_id, for both Copy and Link.
+        std::fs::write(
+            dir.path().join("PowerStage.json"),
+            r#"{"description":"Block","fields":{"CustomField":"Secret"}}"#,
+        )
+        .unwrap();
+        let proj = tempfile::tempdir().unwrap();
+        let root_sch = proj.path().join("top.kicad_sch");
+        std::fs::write(&root_sch, "(kicad_sch (version 20250114))").unwrap();
+        let copy_prep = crate::editors::design_block_sheet::prepare_block_sheet_file(
+            &entry,
+            &root_sch,
+            std::slice::from_ref(&root_sch),
+            &std::collections::HashMap::new(),
+            "PowerStage.kicad_sch",
+            false,
+        )
+        .unwrap();
+        assert!(copy_prep.fields.is_empty(), "must not import sibling JSON fields");
+        assert!(copy_prep.lib_id.is_empty(), "must keep empty lib_id for plain file");
+        assert_eq!(copy_prep.pins.len(), 1);
+        assert_eq!(copy_prep.pins[0].0, "VIN");
+        let link_prep = crate::editors::design_block_sheet::prepare_block_sheet_file(
+            &entry,
+            &root_sch,
+            std::slice::from_ref(&root_sch),
+            &std::collections::HashMap::new(),
+            "PowerStage.kicad_sch",
+            true,
+        )
+        .unwrap();
+        assert!(link_prep.fields.is_empty());
+        assert!(link_prep.lib_id.is_empty());
+        assert_eq!(link_prep.pins.len(), 1);
+
+        // Uppercase .KICAD_SCH extension must also work end-to-end without failing on extension case.
+        let upper = dir.path().join("Upper.KICAD_SCH");
+        std::fs::write(
+            &upper,
+            r#"(kicad_sch (version 20250114) (generator "eeschema") (uuid "00000000-0000-4000-8000-000000000010") (paper "A4") (lib_symbols) (hierarchical_label "OUT" (shape output) (at 10 10 0) (uuid "00000000-0000-4000-8000-000000000011")))"#,
+        )
+        .unwrap();
+        let upper_entry = sheet_file_entry(&upper).unwrap();
+        let upper_prep = crate::editors::design_block_sheet::prepare_block_sheet_file(
+            &upper_entry,
+            &root_sch,
+            std::slice::from_ref(&root_sch),
+            &std::collections::HashMap::new(),
+            "Upper.kicad_sch",
+            false,
+        )
+        .unwrap();
+        assert_eq!(upper_prep.pins, vec![("OUT".to_string(), "output".to_string())]);
+    }
+}
+
 /// What is said while it hangs on the pointer.
 fn hint(name: &str, sheets: usize, left: &[String]) -> String {
-    let below = match sheets {
-        0 => "",
-        1 => ". One child sheet stays linked. Review annotation before saving changes to its source",
-        _ => ". Child sheets stay linked. Review annotation before saving changes to their sources",
+    hint_with_missing(name, sheets, 0, left)
+}
+
+/// What is said while a block hangs on the pointer, distinguishing resolved child sheets from
+/// missing ones so a missing sheet is never described as staying linked.
+fn hint_with_missing(name: &str, linked_sheets: usize, missing_sheets: usize, left: &[String]) -> String {
+    let below = match (linked_sheets, missing_sheets) {
+        (0, 0) => String::new(),
+        (1, 0) => ". One child sheet stays linked. Review annotation before saving changes to its source".into(),
+        (_, 0) => ". Child sheets stay linked. Review annotation before saving changes to their sources".into(),
+        (0, 1) => ". Partial schematic: 1 missing child sheet".into(),
+        (0, m) => format!(". Partial schematic: {m} missing child sheets"),
+        (1, 1) => ". Partial schematic: 1 child sheet stays linked, 1 missing".into(),
+        (1, m) => format!(". Partial schematic: 1 child sheet stays linked, {m} missing"),
+        (l, m) => format!(". Partial schematic: {l} child sheets stay linked, {m} missing"),
     };
     let left = if left.is_empty() { String::new() } else { format!(". Import skips {}", left.join(", ")) };
     format!("Click where {name} goes{below}{left}")
@@ -63,6 +211,7 @@ impl KicadBloodPane {
             let onto = path.clone();
             let read = cx.background_executor().spawn(async move {
                 let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+                let text = crate::editors::board_format::sheet_fitted(text, version)?;
                 crate::engine::imported(&text, &file, &onto, version, clear)
             }).await;
             let _ = this.update(cx, |this, cx| {
@@ -316,6 +465,99 @@ impl KicadBloodPane {
             }
         }
 
+        self.start_apply_design_block_layout_worker(
+            board_text,
+            board_version,
+            initial_rev,
+            board_path,
+            linked_groups,
+            skipped_no_link,
+            false,
+            false,
+            cx,
+        );
+        Ok(())
+    }
+
+    /// Step 5c Part B: after Update PCB from Schematic commits, apply saved design-block layouts
+    /// to newly added linked groups in creation order (preserving nested inner linked groups,
+    /// reading the fresh updated board text, per-group lock checks from the editor's Override
+    /// locks setting, one combined `"Apply Design Block Layout"` undo step if any succeed, and
+    /// no empty undo step if none have links or all fail).
+    pub(super) fn apply_design_block_layouts_to_added_groups(
+        &mut self,
+        added_groups: &[String],
+        cx: &mut Context<Self>,
+    ) {
+        if added_groups.is_empty() {
+            return;
+        }
+        let Some(sheet) = self.sheets.get_mut(&EditorMode::Pcb) else {
+            self.message = Some(
+                "The board was updated, but the block layouts could not be applied because the board is not open."
+                    .into(),
+            );
+            return;
+        };
+        let board_text = match sheet.doc.text() {
+            Ok(text) => text,
+            Err(e) => {
+                self.message = Some(format!(
+                    "The board was updated, but the block layouts could not be applied: {e}"
+                ));
+                return;
+            }
+        };
+        let board_version = sheet.doc.board_version().unwrap_or(20260206);
+        let initial_rev = sheet.doc.revision();
+        let board_path = sheet.doc.path().to_owned();
+        let linked_groups = match crate::engine::apply_design_block::collect_added_groups_for_apply(
+            &board_text,
+            added_groups,
+        ) {
+            Ok(g) => g,
+            Err(e) => {
+                self.message = Some(format!(
+                    "The board was updated, but the block layouts could not be applied: {e}"
+                ));
+                return;
+            }
+        };
+        if linked_groups.is_empty() {
+            return;
+        }
+        // Clear selection (matches `dialog_update_pcb.cpp:128`: `selectionClear` + `m_runDragCommand = false`).
+        sheet.tools.selection.clear();
+        let override_locks = self
+            .ui
+            .selection_filter
+            .is_enabled(crate::ui::selection_filter::FilterCategory::LockedItems);
+        self.start_apply_design_block_layout_worker(
+            board_text,
+            board_version,
+            initial_rev,
+            board_path,
+            linked_groups,
+            0,
+            !override_locks,
+            true,
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_apply_design_block_layout_worker(
+        &mut self,
+        board_text: String,
+        board_version: i64,
+        initial_rev: u64,
+        board_path: PathBuf,
+        linked_groups: Vec<crate::engine::apply_design_block::ApplyGroupTarget>,
+        skipped_no_link: usize,
+        check_locks_per_group: bool,
+        after_update_pcb: bool,
+        cx: &mut Context<Self>,
+    ) {
         // Ensure the catalog has been loaded if any linked lib_id is not yet cached.
         let need_reload = linked_groups.iter().any(|g| {
             crate::editors::design_block_write::find_entry_by_lib_id(
@@ -380,10 +622,11 @@ impl KicadBloodPane {
             let bg = cx
                 .background_executor()
                 .spawn(async move {
-                    crate::engine::apply_design_block::apply_design_blocks_to_board_text(
+                    crate::engine::apply_design_block::apply_design_blocks_to_board_text_with_locks(
                         &board_text,
                         board_version,
                         &linked_groups,
+                        check_locks_per_group,
                         |lib_id| {
                             crate::editors::design_block_write::find_entry_by_lib_id(
                                 &catalog, lib_id,
@@ -413,7 +656,7 @@ impl KicadBloodPane {
                         return;
                     }
                     Some(false) => {
-                        this.message = Some("Apply design block layout cancelled.".into());
+                        this.message = Some(apply_layout_cancelled_message(after_update_pcb).into());
                         cx.notify();
                         return;
                     }
@@ -437,15 +680,12 @@ impl KicadBloodPane {
                             s.doc.path() == board_path && s.doc.revision() == initial_rev
                         });
                 if !still_same {
-                    this.message = Some(
-                        "Board changed or closed while applying design block layout; nothing was committed."
-                            .into(),
-                    );
+                    this.message = Some(apply_layout_board_changed_message(after_update_pcb).into());
                     cx.notify();
                     return;
                 }
 
-                if outcome.applied > 0 {
+                if outcome.applied > 0 && !outcome.diff.is_empty() {
                     let commit_res = this
                         .sheet()
                         .and_then(|s| s.doc.commit_apply_design_block(&outcome.diff));
@@ -481,8 +721,6 @@ impl KicadBloodPane {
             });
         })
         .detach();
-
-        Ok(())
     }
 
     /// Place the currently selected schematic design block's contents onto the open schematic (Step 2a).
@@ -507,11 +745,22 @@ impl KicadBloodPane {
         entry: crate::editors::design_block_io::DesignBlockEntry,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        self.design_blocks.repeat_allow_partial = false;
+        self.place_design_block_with_partial(entry, false, cx)
+    }
+
+    pub(super) fn place_design_block_with_partial(
+        &mut self,
+        entry: crate::editors::design_block_io::DesignBlockEntry,
+        allow_partial: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
         if self.mode() == EditorMode::Pcb {
             return self.place_board_design_block(entry, cx);
         }
         let path = self.sheet_for_import()?;
         self.design_blocks.panel_error = None;
+        self.design_blocks.content_missing_dialog = None;
         if self.design_blocks.place_as_sheet {
             return self.begin_place_design_block_as_sheet(entry);
         }
@@ -563,6 +812,7 @@ impl KicadBloodPane {
                         .ok_or_else(|| "Design block has no schematic to place.".to_string())?;
                     let text = std::fs::read_to_string(sch_path)
                         .map_err(|e| format!("{}: {e}", sch_path.display()))?;
+                    let text = crate::editors::board_format::sheet_fitted(text, version)?;
                     crate::engine::imported_design_block(&text, sch_path, &onto, version, &opts)
                 })
                 .await;
@@ -574,26 +824,71 @@ impl KicadBloodPane {
                     && this
                         .sheet()
                         .is_ok_and(|s| s.doc.path() == path && !sheet_busy_for_insert(&s.tools));
-                let held = match read {
-                    Ok(_) if !same => Err(format!(
-                        "{name} was not placed, as something else was begun"
-                    )),
-                    Ok(got) => {
-                        let clip_text = got.clip.clone();
-                        this.hold_clip_with_anchor(got.clip, Some(got.anchor))
-                            .map(|()| (clip_text, got.sheets, got.left, got.group_skipped_old_format))
+                match read {
+                    Ok(_) if !same => {
+                        let e = format!("{name} was not placed, as something else was begun");
+                        this.design_blocks.placing_block = None;
+                        this.design_blocks.rearm_repeat = None;
+                        this.design_blocks.panel_error = Some(e.clone());
+                        this.message = Some(e);
                     }
-                    Err(e) => Err(e),
-                };
-                match held {
-                    Ok((clip_text, sheets, left, group_skipped)) => {
-                        this.design_blocks.placing_block = Some((entry_for_repeat, clip_text));
-                        this.design_blocks.panel_error = None;
-                        let mut msg = hint(&name, sheets, &left);
-                        if group_skipped {
-                            msg.push_str(". It will be placed without a group, because this sheet was saved in a format older than KiCad 9.");
+                    Ok(got) => {
+                        let ancestors = this.current_sheet_ancestors();
+                        let open_texts = this.open_schematic_texts();
+                        let clip_tree = crate::editors::sexpr::parse(&got.clip).ok();
+                        let (missing, linked_sheets, missing_direct_sheets) =
+                            if let Some(ref tree) = clip_tree {
+                                let m = crate::editors::design_block_sheet::find_missing_subsheets(
+                                    &path,
+                                    &ancestors,
+                                    &open_texts,
+                                    Some(tree),
+                                );
+                                let (linked, miss_direct) =
+                                    crate::editors::design_block_sheet::count_direct_linked_and_missing_sheets(
+                                        &path,
+                                        &ancestors,
+                                        &open_texts,
+                                        tree,
+                                    );
+                                (m, linked, miss_direct)
+                            } else {
+                                (vec![], got.sheets, 0)
+                            };
+                        if !allow_partial && !missing.is_empty() {
+                            this.design_blocks.placing_block = None;
+                            this.design_blocks.rearm_repeat = None;
+                            this.design_blocks.panel_error = None;
+                            this.design_blocks.content_missing_dialog = Some(
+                                crate::editors::design_block_panel::PendingContentMissingDialog {
+                                    entry: entry_for_repeat,
+                                    name,
+                                    path,
+                                    clip: got.clip,
+                                    anchor: got.anchor,
+                                    linked_sheets,
+                                    missing_direct_sheets,
+                                    left: got.left,
+                                    group_skipped_old_format: got.group_skipped_old_format,
+                                    missing_files: missing,
+                                },
+                            );
+                            this.message = Some(
+                                "The entire schematic could not be loaded. Missing or unreadable sub-sheets."
+                                    .into(),
+                            );
+                        } else {
+                            this.finish_hold_design_block_content(
+                                entry_for_repeat,
+                                &name,
+                                got.clip,
+                                got.anchor,
+                                linked_sheets,
+                                missing_direct_sheets,
+                                &got.left,
+                                got.group_skipped_old_format,
+                            );
                         }
-                        this.message = Some(msg);
                     }
                     Err(e) => {
                         this.design_blocks.placing_block = None;
@@ -607,6 +902,91 @@ impl KicadBloodPane {
         })
         .detach();
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_hold_design_block_content(
+        &mut self,
+        entry_for_repeat: crate::editors::design_block_io::DesignBlockEntry,
+        name: &str,
+        clip: String,
+        anchor: XY,
+        linked_sheets: usize,
+        missing_direct_sheets: usize,
+        left: &[String],
+        group_skipped: bool,
+    ) {
+        let clip_text = clip.clone();
+        match self.hold_clip_with_anchor(clip, Some(anchor)) {
+            Ok(()) => {
+                self.design_blocks.placing_block = Some((entry_for_repeat, clip_text));
+                self.design_blocks.panel_error = None;
+                let mut msg = hint_with_missing(name, linked_sheets, missing_direct_sheets, left);
+                if group_skipped {
+                    msg.push_str(". It will be placed without a group, because this sheet was saved in a format older than KiCad 9.");
+                }
+                self.message = Some(msg);
+            }
+            Err(e) => {
+                self.design_blocks.placing_block = None;
+                self.design_blocks.rearm_repeat = None;
+                self.design_blocks.panel_error = Some(e.clone());
+                self.message = Some(e);
+            }
+        }
+    }
+
+    /// Proceed with hanging a content-mode design block on the cursor after the user chooses
+    /// "Use partial schematic" on the missing-subsheets warning dialog.
+    pub(super) fn confirm_content_missing_subsheets(&mut self) {
+        let Some(pending) = self.design_blocks.content_missing_dialog.take() else {
+            return;
+        };
+        let same = self.mode() == EditorMode::Schematic
+            && self
+                .sheet()
+                .is_ok_and(|s| s.doc.path() == pending.path && !sheet_busy_for_insert(&s.tools));
+        if !same {
+            let e = format!(
+                "{} was not placed, as something else was begun",
+                pending.name
+            );
+            self.design_blocks.placing_block = None;
+            self.design_blocks.rearm_repeat = None;
+            self.design_blocks.repeat_allow_partial = false;
+            self.design_blocks.panel_error = Some(e.clone());
+            self.message = Some(e);
+            return;
+        }
+        self.design_blocks.repeat_allow_partial = true;
+        self.finish_hold_design_block_content(
+            pending.entry,
+            &pending.name,
+            pending.clip,
+            pending.anchor,
+            pending.linked_sheets,
+            pending.missing_direct_sheets,
+            &pending.left,
+            pending.group_skipped_old_format,
+        );
+    }
+
+    /// Cancel a content-mode design-block placement at the missing-subsheets warning dialog.
+    /// Places nothing, creates no file, and adds no undo step.
+    pub(super) fn cancel_content_missing_subsheets(&mut self) {
+        let name = self
+            .design_blocks
+            .content_missing_dialog
+            .take()
+            .map(|p| p.name);
+        self.design_blocks.placing_block = None;
+        self.design_blocks.rearm_repeat = None;
+        self.design_blocks.repeat_allow_partial = false;
+        self.design_blocks.place_gen = self.design_blocks.place_gen.wrapping_add(1);
+        if let Some(name) = name {
+            self.message = Some(format!("Cancelled placing {name}."));
+        }
+        self.refocus = true;
     }
 
     /// Place the currently selected design block as a hierarchical sheet (`drawSheetFromDesignBlock`, Step 2b).
@@ -646,6 +1026,50 @@ impl KicadBloodPane {
         Ok(())
     }
 
+    /// KiCad's `eeschema.InteractiveDrawing.drawSheetFromFile` (`sch_drawing_tools.cpp:2811-2930`):
+    /// prompts for a `.kicad_sch` file (falling back to `Ask::DrawSheetFromFile`) and enters
+    /// `Mode::BlockSheet` to draw a hierarchical sheet symbol backed by a copy of that file.
+    pub(super) fn draw_sheet_from_file(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        let path = self.sheet_for_import()?;
+        let options = PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Draw Sheet from File".into()),
+        };
+        let answer = cx.prompt_for_paths(options);
+        cx.spawn(async move |this, cx| {
+            let file = match answer.await {
+                Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                Ok(Ok(None)) => return,
+                _ => None,
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.mode() == EditorMode::Schematic
+                    && this.sheet().is_ok_and(|s| s.doc.path() == path)
+                {
+                    match file {
+                        Some(file) => {
+                            let res = this.begin_draw_sheet_from_file(file);
+                            this.say(res);
+                        }
+                        None => this.ask(Ask::DrawSheetFromFile, ""),
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        Ok(())
+    }
+
+    /// Validate a chosen `.kicad_sch` file and enter `Mode::BlockSheet` to place it as a sheet.
+    pub(super) fn begin_draw_sheet_from_file(&mut self, file: PathBuf) -> Result<(), String> {
+        let _path = self.sheet_for_import()?;
+        let entry = sheet_file_entry(&file)?;
+        self.begin_place_design_block_as_sheet(entry)
+    }
+
     /// Called after `Mode::BlockSheet` captures the drawn box `(corner, size)`:
     /// opens the Sheet Properties dialog pre-filled with KiCad's `UniqueSheetName` and `<Block>.kicad_sch`.
     pub(super) fn open_block_sheet_dialog(&mut self, corner: XY, size: XY) {
@@ -663,8 +1087,11 @@ impl KicadBloodPane {
                     .collect()
             })
             .unwrap_or_default();
-        let sheet_name =
-            crate::editors::design_block_sheet::unique_sheet_name(&existing_names, &entry.name);
+        let sheet_name = if entry.lib_name.is_empty() {
+            entry.name.clone()
+        } else {
+            crate::editors::design_block_sheet::unique_sheet_name(&existing_names, &entry.name)
+        };
         let sheet_file = crate::editors::design_block_sheet::default_sheet_file(&entry);
         self.design_blocks.sheet_dialog = Some(crate::editors::design_block_panel::BlockSheetDialog {
             entry,
@@ -674,6 +1101,7 @@ impl KicadBloodPane {
             sheet_file,
             focus: crate::editors::design_block_panel::BlockSheetFocus::Name,
             existing_prompt: None,
+            missing_subsheets_prompt: None,
             error: None,
         });
     }
@@ -704,9 +1132,10 @@ impl KicadBloodPane {
                     p = parent.to_string();
                 }
             }
-            if !ancestors.iter().any(|a| is_file(a, &tree.root_file)) {
-                ancestors.push(tree.root_file.clone());
-            }
+            // A repeated sheet can add ancestors after the first visit to the root.
+            // Keep the owning project last for SheetPaths::for_ancestors.
+            ancestors.retain(|a| !is_file(a, &tree.root_file));
+            ancestors.push(tree.root_file.clone());
         }
         ancestors
     }
@@ -748,18 +1177,35 @@ impl KicadBloodPane {
         let Ok(cur_path) = self.sheet().map(|s| s.doc.path().to_owned()) else {
             return;
         };
-        let target_path =
-            crate::editors::design_block_sheet::resolve_sheet_path(&cur_path, &rel_file);
         let ancestors = self.current_sheet_ancestors();
-        let open_texts = self.open_schematic_texts();
-        if let Err(e) = crate::editors::design_block_sheet::check_sheet_recursion(
-            &target_path,
+        let target_path = match crate::editors::design_block_sheet::resolve_sheet_path_with_vars(
+            &cur_path,
             &ancestors,
-            &open_texts,
-            None,
+            &rel_file,
         ) {
+            Ok(p) => p,
+            Err(e) => {
+                if let Some(d) = &mut self.design_blocks.sheet_dialog {
+                    d.error = Some(e);
+                }
+                return;
+            }
+        };
+        // Refuse an ancestor (including the current sheet itself) immediately; defer full
+        // descendant recursion checks to `commit_block_sheet_dialog_inner` so an existing
+        // non-ancestor cyclic file still reaches the 3-choice Link / Use new file prompt.
+        if ancestors
+            .iter()
+            .any(|a| crate::editors::design_block_sheet::same_path(a, &target_path))
+        {
+            let target_name = target_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("this file");
             if let Some(d) = &mut self.design_blocks.sheet_dialog {
-                d.error = Some(e);
+                d.error = Some(format!(
+                    "Cannot link '{target_name}' here: it would create a recursive sheet hierarchy."
+                ));
             }
             return;
         }
@@ -779,10 +1225,16 @@ impl KicadBloodPane {
                 &cur_path,
                 &existing_path,
             );
-            let suggested = crate::editors::design_block_sheet::suggest_free_sheet_file(
+            let suggest_base = if rel_file.contains("${") {
+                rel_file.as_str()
+            } else {
+                real_spelling.as_str()
+            };
+            let suggested = crate::editors::design_block_sheet::suggest_free_sheet_file_with_vars(
                 &cur_path,
+                &ancestors,
                 &hierarchy_files,
-                &real_spelling,
+                suggest_base,
             );
             if let Some(d) = &mut self.design_blocks.sheet_dialog {
                 d.sheet_file = rel_file;
@@ -808,6 +1260,14 @@ impl KicadBloodPane {
     /// - Annotates symbols in the newly placed sheet ONLY when `auto_annotate && !keep_annotations`,
     ///   using all-or-none file writes with put-back and reloading any clean open tabs.
     pub(super) fn commit_block_sheet_dialog(&mut self, link_existing: bool) {
+        self.commit_block_sheet_dialog_inner(link_existing, false);
+    }
+
+    pub(super) fn commit_block_sheet_dialog_inner(
+        &mut self,
+        link_existing: bool,
+        allow_partial: bool,
+    ) {
         let _turn = crate::engine::person_turn();
         let Some(dlg) = self.design_blocks.sheet_dialog.clone() else {
             return;
@@ -819,24 +1279,105 @@ impl KicadBloodPane {
         let ancestors = self.current_sheet_ancestors();
         let open_texts = self.open_schematic_texts();
 
+        // Validate target path, recursion (including self/descendant cycles), and missing
+        // descendant sub-sheets BEFORE touching disk or mutating the schematic.
+        let rel_check = match crate::editors::design_block_sheet::normalize_sheet_file(&dlg.sheet_file) {
+            Ok(f) => f,
+            Err(e) => {
+                if let Some(d) = &mut self.design_blocks.sheet_dialog {
+                    d.existing_prompt = None;
+                    d.missing_subsheets_prompt = None;
+                    d.error = Some(e);
+                }
+                return;
+            }
+        };
+        let target_path = match crate::editors::design_block_sheet::resolve_sheet_path_with_vars(
+            &cur_path,
+            &ancestors,
+            &rel_check,
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                if let Some(d) = &mut self.design_blocks.sheet_dialog {
+                    d.existing_prompt = None;
+                    d.missing_subsheets_prompt = None;
+                    d.error = Some(e);
+                }
+                return;
+            }
+        };
+        let root_tree_opt: Option<crate::editors::sexpr::Sexpr> = if link_existing {
+            open_texts
+                .iter()
+                .find(|(p, _)| crate::editors::design_block_sheet::same_path(p, &target_path))
+                .map(|(_, t)| t.clone())
+                .or_else(|| std::fs::read_to_string(&target_path).ok())
+                .and_then(|t| crate::editors::sexpr::parse(&t).ok())
+                .filter(|t| t.key() == "kicad_sch")
+        } else {
+            dlg.entry
+                .schematic
+                .as_ref()
+                .and_then(|src| std::fs::read_to_string(src).ok())
+                .and_then(|t| crate::editors::sexpr::parse(&t).ok())
+                .filter(|t| t.key() == "kicad_sch")
+        };
+        if let Some(ref root_tree) = root_tree_opt {
+            if let Err(e) = crate::editors::design_block_sheet::check_sheet_recursion(
+                &target_path,
+                &ancestors,
+                &open_texts,
+                Some(root_tree),
+            ) {
+                if let Some(d) = &mut self.design_blocks.sheet_dialog {
+                    d.existing_prompt = None;
+                    d.missing_subsheets_prompt = None;
+                    d.error = Some(e);
+                }
+                return;
+            }
+            if !allow_partial {
+                if !link_existing
+                    && let Some(parent) = target_path.parent()
+                    && !parent.as_os_str().is_empty()
+                    && !parent.exists()
+                {
+                    if let Some(d) = &mut self.design_blocks.sheet_dialog {
+                        d.existing_prompt = None;
+                        d.missing_subsheets_prompt = None;
+                        d.error = Some(format!("Folder '{}' does not exist.", parent.display()));
+                    }
+                    return;
+                }
+                let missing = crate::editors::design_block_sheet::find_missing_subsheets(
+                    &target_path,
+                    &ancestors,
+                    &open_texts,
+                    Some(root_tree),
+                );
+                if !missing.is_empty() {
+                    if let Some(d) = &mut self.design_blocks.sheet_dialog {
+                        d.existing_prompt = None;
+                        d.error = None;
+                        d.missing_subsheets_prompt =
+                            Some(crate::editors::design_block_panel::MissingSubsheetsPrompt {
+                                link_existing,
+                                missing_files: missing,
+                            });
+                    }
+                    return;
+                }
+            }
+        }
+
         let will_annotate = self.auto_annotate && !self.design_blocks.keep_annotations;
         let mut allowed_write_set: std::collections::HashSet<PathBuf> =
             std::collections::HashSet::new();
         if will_annotate {
-            let rel_check = match crate::editors::design_block_sheet::normalize_sheet_file(&dlg.sheet_file) {
-                Ok(f) => f,
-                Err(e) => {
-                    if let Some(d) = &mut self.design_blocks.sheet_dialog {
-                        d.existing_prompt = None;
-                        d.error = Some(e);
-                    }
-                    return;
-                }
-            };
-            let target_path =
-                crate::editors::design_block_sheet::resolve_sheet_path(&cur_path, &rel_check);
             let mut affected = if link_existing {
                 crate::editors::design_block_sheet::collect_sheet_subtree_files(
+                    &ancestors,
                     &target_path,
                     &open_texts,
                     None,
@@ -844,14 +1385,12 @@ impl KicadBloodPane {
             } else {
                 // Newly created child file + any existing sub-sheets referenced by the block.
                 let mut sub = std::collections::HashSet::new();
-                if let Some(src_sch) = dlg.entry.schematic.as_ref()
-                    && let Ok(src_text) = std::fs::read_to_string(src_sch)
-                    && let Ok(tree) = crate::editors::sexpr::parse(&src_text)
-                {
+                if let Some(ref tree) = root_tree_opt {
                     sub = crate::editors::design_block_sheet::collect_sheet_subtree_files(
+                        &ancestors,
                         &target_path,
                         &open_texts,
-                        Some(&tree),
+                        Some(tree),
                     );
                 } else {
                     sub.insert(
@@ -967,7 +1506,7 @@ impl KicadBloodPane {
 
         const GROUPED_SINCE: i64 = 20250101;
         let mut group_skipped_old_format = false;
-        let group = if self.design_blocks.place_as_group {
+        let group = if self.design_blocks.place_as_group && !dlg.entry.lib_name.is_empty() {
             if version >= GROUPED_SINCE {
                 let gname = crate::engine::unique_group_name(&prepared.block_name, &existing_groups);
                 Some((gname, prepared.lib_id.clone()))
@@ -986,7 +1525,11 @@ impl KicadBloodPane {
             file: prepared.rel_file.clone(),
             pages: self.pages(),
             fields: prepared.fields.clone(),
-            pins: prepared.pins.clone(),
+            pins: if self.editing.auto_place_sheet_pins {
+                prepared.pins.clone()
+            } else {
+                Vec::new()
+            },
             group: group.clone(),
         };
 
@@ -1005,17 +1548,24 @@ impl KicadBloodPane {
             }
         };
 
-        // Find the newly added sheet's UUID so we can annotate only this sheet instance.
-        let new_sheet_uuid: Option<String> = self
+        // Find the newly added sheet's UUID and actual (possibly uniquified) Sheetname so we
+        // annotate only this sheet instance and report the real placed name in the status bar.
+        let added_sheet: Option<(String, Option<String>)> = self
             .sheet()
             .ok()
             .and_then(|s| s.doc.text().ok())
             .and_then(|t| crate::editors::sexpr::parse(&t).ok())
             .and_then(|root| {
-                root.all("sheet")
-                    .filter_map(|s| s.get("uuid").map(|u| u.arg(0)))
-                    .find(|u| !before_sheet_uuids.contains(u))
+                root.all("sheet").find_map(|s| {
+                    let u = s.get("uuid").map(|u| u.arg(0))?;
+                    (!before_sheet_uuids.contains(&u)).then(|| (u, s.sheet_name()))
+                })
             });
+        let new_sheet_uuid = added_sheet.as_ref().map(|(u, _)| u.clone());
+        let placed_sheet_name = added_sheet
+            .and_then(|(_, n)| n)
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| sheet_name.clone());
 
         self.follow_sheets();
 
@@ -1064,7 +1614,7 @@ impl KicadBloodPane {
         let action_verb = if link_existing { "Linked" } else { "Placed" };
         let mut msg = format!(
             "{action_verb} sheet '{}' ({}){ann_note}",
-            sheet_name, prepared.rel_file
+            placed_sheet_name, prepared.rel_file
         );
         if group_skipped_old_format {
             msg.push_str(
@@ -1384,6 +1934,8 @@ impl KicadBloodPane {
                 replace_damaged: false,
                 external_conflict: false,
                 busy: false,
+                missing_subsheets: None,
+                accepted_missing_subsheets: std::collections::BTreeSet::new(),
                 warnings: Vec::new(),
                 error: None,
             });
@@ -1439,6 +1991,8 @@ impl KicadBloodPane {
                 replace_damaged: false,
                 external_conflict: false,
                 busy: false,
+                missing_subsheets: None,
+                accepted_missing_subsheets: std::collections::BTreeSet::new(),
                 warnings: Vec::new(),
                 error: None,
             });
@@ -1504,6 +2058,8 @@ impl KicadBloodPane {
                 replace_damaged: false,
                 external_conflict: false,
                 busy: false,
+                missing_subsheets: None,
+                accepted_missing_subsheets: std::collections::BTreeSet::new(),
                 warnings: Vec::new(),
                 error: None,
             });
@@ -1635,6 +2191,8 @@ impl KicadBloodPane {
                 replace_damaged: false,
                 external_conflict: false,
                 busy: false,
+                missing_subsheets: None,
+                accepted_missing_subsheets: std::collections::BTreeSet::new(),
                 warnings: prepared.warnings,
                 error: None,
             });
@@ -1710,6 +2268,8 @@ impl KicadBloodPane {
                 replace_damaged: false,
                 external_conflict: false,
                 busy: false,
+                missing_subsheets: None,
+                accepted_missing_subsheets: std::collections::BTreeSet::new(),
                 warnings: prepared.warnings,
                 error: None,
             });
@@ -1784,6 +2344,8 @@ impl KicadBloodPane {
                 replace_damaged: false,
                 external_conflict: false,
                 busy: false,
+                missing_subsheets: None,
+                accepted_missing_subsheets: std::collections::BTreeSet::new(),
                 warnings: Vec::new(),
                 error: None,
             });
@@ -1922,6 +2484,8 @@ impl KicadBloodPane {
                         replace_damaged: false,
                         external_conflict: false,
                         busy: false,
+                        missing_subsheets: None,
+                        accepted_missing_subsheets: std::collections::BTreeSet::new(),
                         warnings: Vec::new(),
                         error: None,
                     });
@@ -1952,6 +2516,8 @@ impl KicadBloodPane {
                         replace_damaged: false,
                         external_conflict: false,
                         busy: false,
+                        missing_subsheets: None,
+                        accepted_missing_subsheets: std::collections::BTreeSet::new(),
                         warnings: Vec::new(),
                         error: None,
                     });
@@ -2061,6 +2627,8 @@ impl KicadBloodPane {
                         replace_damaged: false,
                         external_conflict: false,
                         busy: false,
+                        missing_subsheets: None,
+                        accepted_missing_subsheets: std::collections::BTreeSet::new(),
                         warnings: Vec::new(),
                         error: None,
                     });
@@ -2098,6 +2666,8 @@ impl KicadBloodPane {
                         replace_damaged: false,
                         external_conflict: false,
                         busy: false,
+                        missing_subsheets: None,
+                        accepted_missing_subsheets: std::collections::BTreeSet::new(),
                         warnings: Vec::new(),
                         error: None,
                     });
@@ -2350,17 +2920,19 @@ impl KicadBloodPane {
         }
     }
 
-    fn execute_save_sheet_dialog(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn execute_save_sheet_dialog(&mut self, cx: &mut Context<Self>) {
         use crate::editors::design_block_panel::SaveBlockSource;
         // Re-read the live schematic text right before writing, verifying the exact same sheet and
-        // hierarchy copy are still active and still have no nested sheets (matches KiCad 17.4).
-        let (source, is_update, lib_name, block_name_now) =
+        // hierarchy copy are still active (matches KiCad 17.4).
+        let (source, is_update, lib_dir_now, lib_name, block_name_now, accepted_missing) =
             match self.design_blocks.save_sheet_dialog.as_ref() {
                 Some(dlg) if !dlg.busy => (
                     dlg.source.clone(),
                     dlg.is_update,
+                    dlg.lib_dir.clone(),
                     dlg.lib_name.clone(),
                     dlg.name.trim().to_string(),
+                    dlg.accepted_missing_subsheets.clone(),
                 ),
                 _ => return,
             };
@@ -2406,9 +2978,16 @@ impl KicadBloodPane {
             Extend { group_uuid: String, extra_uuids: Vec<String> },
         }
 
-        let (fresh_schematic_text, post_group) = match &source {
+        let (
+            fresh_schematic_text,
+            post_group,
+            allow_nested_sheets,
+            expected_subsheet_targets,
+            ancestor_files,
+            subsheet_note,
+        ) = match &source {
             SaveBlockSource::ActiveSheet { .. } => match self.live_sheet_text_for_design_block() {
-                Ok(t) => (t, PostWriteGroup::None),
+                Ok(t) => (t, PostWriteGroup::None, false, Vec::new(), Vec::new(), None),
                 Err(e) => {
                     if let Some(dlg) = self.design_blocks.save_sheet_dialog.as_mut() {
                         dlg.error = Some(e);
@@ -2441,7 +3020,7 @@ impl KicadBloodPane {
                     return;
                 }
                 match self.read_child_sheet_text_for_design_block(&cur_child) {
-                    Ok(t) => (t, PostWriteGroup::None),
+                    Ok(t) => (t, PostWriteGroup::None, false, Vec::new(), Vec::new(), None),
                     Err(e) => {
                         if let Some(dlg) = self.design_blocks.save_sheet_dialog.as_mut() {
                             dlg.error = Some(e);
@@ -2477,6 +3056,43 @@ impl KicadBloodPane {
                         member_uuids,
                         ..
                     }) => {
+                        let ancestors = self.current_sheet_ancestors();
+                        let open_texts = self.open_schematic_texts();
+                        let target_block_dir =
+                            crate::editors::design_block_write::find_existing_block_dir(
+                                &lib_dir_now,
+                                &block_name_now,
+                            )
+                            .map(|(_, d)| d)
+                            .unwrap_or_else(|| {
+                                lib_dir_now.join(format!("{block_name_now}.kicad_block"))
+                            });
+                        let plan = match crate::editors::design_block_write::rewrite_block_subsheet_paths(
+                            &schematic_text,
+                            &expected_path,
+                            &ancestors,
+                            &open_texts,
+                            &target_block_dir,
+                        ) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                if let Some(dlg) = self.design_blocks.save_sheet_dialog.as_mut() {
+                                    dlg.error = Some(e);
+                                }
+                                return;
+                            }
+                        };
+                        if plan.missing_files.iter().any(|m| !accepted_missing.contains(m)) {
+                            if let Some(dlg) = self.design_blocks.save_sheet_dialog.as_mut() {
+                                dlg.missing_subsheets = Some(plan.missing_files);
+                                dlg.error = None;
+                            }
+                            return;
+                        }
+                        let note = crate::editors::design_block_write::subsheet_save_status_note(
+                            plan.direct_sheet_count,
+                            &plan.external_children,
+                        );
                         let pg = match (is_update, outer_group_uuid) {
                             (false, None) => PostWriteGroup::Create { member_uuids },
                             (false, Some(g)) if !outer_group_has_link => {
@@ -2492,7 +3108,14 @@ impl KicadBloodPane {
                             }
                             (true, Some(_)) => PostWriteGroup::None,
                         };
-                        (schematic_text, pg)
+                        (
+                            plan.schematic_text,
+                            pg,
+                            true,
+                            plan.expected_targets,
+                            ancestors,
+                            note,
+                        )
                     }
                     Ok(crate::editors::design_block_write::PreparedSelection::SingleSheet { .. }) => {
                         if let Some(dlg) = self.design_blocks.save_sheet_dialog.as_mut() {
@@ -2533,6 +3156,9 @@ impl KicadBloodPane {
             allow_overwrite: dlg.allow_overwrite,
             replace_damaged: dlg.replace_damaged,
             expected_stamp: dlg.expected_stamp.clone(),
+            allow_nested_sheets,
+            expected_subsheet_targets,
+            ancestor_files,
         };
         self.design_blocks.drop_preview();
 
@@ -2624,6 +3250,10 @@ impl KicadBloodPane {
                         let mut msg = format!(
                             "{verb} design block '{final_lib_id}' in library{group_note}."
                         );
+                        if let Some(note) = &subsheet_note {
+                            msg.push(' ');
+                            msg.push_str(note);
+                        }
                         if let Some(bak) = &outcome.backup_path {
                             msg.push_str(&format!(
                                 " Previous unreadable metadata backed up to '{}'.",
@@ -2978,6 +3608,22 @@ impl KicadBloodPane {
     }
 }
 
+fn apply_layout_cancelled_message(after_update_pcb: bool) -> &'static str {
+    if after_update_pcb {
+        "The board was updated. Applying the block layouts was cancelled."
+    } else {
+        "Apply design block layout cancelled."
+    }
+}
+
+fn apply_layout_board_changed_message(after_update_pcb: bool) -> &'static str {
+    if after_update_pcb {
+        "The board was updated, but the block layouts were not applied because the board changed."
+    } else {
+        "Board changed or closed while applying design block layout; nothing was committed."
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2988,5 +3634,148 @@ mod tests {
         assert_eq!(hint("psu", 0, &[]), "Click where psu goes");
         let told = hint("psu", 2, &["bus alias D".into()]);
         assert!(told.contains("Child sheets stay linked") && told.ends_with("Import skips bus alias D"));
+        let partial_only = hint_with_missing("VarBlk", 0, 1, &[]);
+        assert!(
+            !partial_only.contains("stays linked") && !partial_only.contains("stay linked"),
+            "missing sheet must never be described as staying linked: {partial_only}"
+        );
+        assert!(partial_only.contains("1 missing child sheet"));
+        let mixed = hint_with_missing("VarBlk", 1, 1, &[]);
+        assert!(mixed.contains("1 child sheet stays linked, 1 missing"));
+    }
+
+    #[test]
+    fn apply_layout_post_update_messages_preserve_board_update_truth() {
+        assert_eq!(
+            apply_layout_cancelled_message(false),
+            "Apply design block layout cancelled."
+        );
+        assert_eq!(
+            apply_layout_cancelled_message(true),
+            "The board was updated. Applying the block layouts was cancelled."
+        );
+        assert_eq!(
+            apply_layout_board_changed_message(false),
+            "Board changed or closed while applying design block layout; nothing was committed."
+        );
+        assert_eq!(
+            apply_layout_board_changed_message(true),
+            "The board was updated, but the block layouts were not applied because the board changed."
+        );
+    }
+
+    fn make_missing_subsheet_block_fixture(
+    ) -> (tempfile::TempDir, PathBuf, String, [f64; 2], Vec<String>) {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path();
+        std::fs::write(
+            proj.join("demo.kicad_pro"),
+            r#"{"meta":{"filename":"demo.kicad_pro","version":1},"text_variables":{}}"#,
+        )
+        .unwrap();
+        let dest_sch = proj.join("demo.kicad_sch");
+        let initial_sch = r#"(kicad_sch
+	(version 20260306)
+	(generator "eeschema")
+	(generator_version "10.99")
+	(uuid "5b000000-0000-4000-8000-000000000000")
+	(paper "A4")
+	(lib_symbols)
+	(sheet_instances (path "/" (page "1")))
+	(embedded_fonts no)
+)
+"#;
+        std::fs::write(&dest_sch, initial_sch).unwrap();
+
+        let blk_dir = proj.join("TestLib.kicad_blocks/VarBlk.kicad_block");
+        std::fs::create_dir_all(&blk_dir).unwrap();
+        let blk_sch = blk_dir.join("VarBlk.kicad_sch");
+        let blk_text = r#"(kicad_sch
+	(version 20260306)
+	(generator "eeschema")
+	(generator_version "10.99")
+	(uuid "5d000000-0000-4000-8000-000000000000")
+	(paper "A4")
+	(lib_symbols)
+	(wire (pts (xy 101.6 96.52) (xy 101.6 91.44)) (stroke (width 0) (type default)) (uuid "5d000000-0000-4000-8000-000000000002"))
+	(sheet (at 114.3 91.44) (size 15.24 12.7) (exclude_from_sim no) (in_bom yes) (on_board yes) (dnp no)
+		(stroke (width 0.1524) (type solid)) (fill (color 0 0 0 0.0000))
+		(uuid "5d000000-0000-4000-8000-000000000020")
+		(property "Sheetname" "Child" (at 114.3 90.7284 0) (effects (font (size 1.27 1.27))))
+		(property "Sheetfile" "${BLOCKS}/sub.kicad_sch" (at 114.3 104.7246 0) (effects (font (size 1.27 1.27))))
+	)
+	(sheet_instances (path "/" (page "1")))
+	(embedded_fonts no)
+)
+"#;
+        std::fs::write(&blk_sch, blk_text).unwrap();
+
+        let opts = crate::engine::DesignBlockPlaceOptions {
+            lib_id: "TestLib:VarBlk".into(),
+            block_name: "VarBlk".into(),
+            place_as_group: true,
+            keep_annotations: false,
+            auto_annotate: true,
+            existing_groups: std::collections::HashSet::new(),
+        };
+        let got = crate::engine::imported_design_block(blk_text, &blk_sch, &dest_sch, 20260306, &opts)
+            .expect("imported_design_block");
+        (tmp, dest_sch, got.clip, got.anchor, got.left)
+    }
+
+    #[test]
+    fn content_block_missing_subsheet_detects_before_paste() {
+        let (_tmp, dest_sch, clip, _anchor, left) = make_missing_subsheet_block_fixture();
+        let clip_tree = crate::editors::sexpr::parse(&clip).unwrap();
+        let ancestors = vec![dest_sch.clone()];
+        let open_texts = HashMap::new();
+        let missing = crate::editors::design_block_sheet::find_missing_subsheets(
+            &dest_sch,
+            &ancestors,
+            &open_texts,
+            Some(&clip_tree),
+        );
+        assert_eq!(missing, vec!["${BLOCKS}/sub.kicad_sch".to_string()]);
+        let (linked, miss_direct) =
+            crate::editors::design_block_sheet::count_direct_linked_and_missing_sheets(
+                &dest_sch,
+                &ancestors,
+                &open_texts,
+                &clip_tree,
+            );
+        assert_eq!((linked, miss_direct), (0, 1));
+        let partial_hint = hint_with_missing("VarBlk", linked, miss_direct, &left);
+        assert!(
+            !partial_hint.contains("stays linked"),
+            "hint must not say stays linked for missing sheet: {partial_hint}"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires the real Blood library"]
+    fn content_block_missing_subsheet_partial_paste_and_undo_restores() {
+        let (_tmp, dest_sch, clip, anchor, _left) = make_missing_subsheet_block_fixture();
+        let mut doc = crate::engine::Document::open(&dest_sch)
+            .expect("open schematic with real Blood library");
+        let before = doc.text().unwrap();
+        let edit = Edit::Paste {
+            text: clip,
+            from: anchor,
+            to: [140.0, 100.0],
+            numbers: None,
+        };
+        doc.apply(&edit).expect("partial paste");
+        let after = doc.text().unwrap();
+        assert!(
+            after.contains("${BLOCKS}/sub.kicad_sch"),
+            "partial placement preserves variable Sheetfile"
+        );
+        assert!(after.contains("TestLib:VarBlk"));
+        doc.undo().expect("undo partial paste");
+        assert_eq!(
+            doc.text().unwrap(),
+            before,
+            "1-step undo restores exact schematic"
+        );
     }
 }

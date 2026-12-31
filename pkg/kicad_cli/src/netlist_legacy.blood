@@ -17,7 +17,7 @@ priv fn by_uuid(model: eeschema.erc.Model) -> Vec<u64> {
 priv fn legacy_text(model: eeschema.erc.Model, date: str, pads: bool) -> str {
     let out = std.bytes.Bytes.new()
     if pads { out.push_str("*PADS-PCB*\n*PART*\n") }
-    else { out.push_str(".HEA\n.TIM $date\n.APP \"Eeschema 10.99.0-bp.17.4\"\n.TYP FULL\n\n") }
+    else { out.push_str(".HEA\n.TIM $date\n.APP \"Eeschema ${kicad_cli.release.VERSION}\"\n.TYP FULL\n\n") }
     let seen: Set<str> = Set.new()
     let away: Set<u64> = Set.new()
     for i in 0..model.symbols.len() { if !model.symbols[i].on_board { let _ = away.insert(i) } }

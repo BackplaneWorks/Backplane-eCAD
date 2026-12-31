@@ -14,11 +14,28 @@ fn at_path<'a>(symbol: &'a Sexpr, project: &str, path: &str) -> Option<&'a Sexpr
 /// Adds what the parts of this copy of the sheet are called.
 pub(crate) fn note(sheet: &Sexpr, project: &str, path: &str, used: &mut Used) {
     for symbol in sheet.all("symbol") {
-        let name = at_path(symbol, project, path).and_then(|p| p.get("reference")).map(|r| r.arg(0)).or_else(|| reference_of(symbol));
+        let name = instances::nearest_reference_unit(symbol, project, Some(path)).map(|r| r.0).or_else(|| reference_of(symbol));
         if let Some((prefix, Some(n))) = name.as_deref().map(split) {
             used.insert((prefix.to_owned(), n));
         }
     }
+}
+
+/// Gives the copies that are there already entries of their own for what they show, before others are numbered: a symbol
+/// without one would show that of a new copy then. Answers the places of the symbols it changed.
+pub(crate) fn keep_shown(sheet: &mut Sexpr, project: &str, copies: &[&str]) -> Result<Vec<usize>, String> {
+    let mut changed = vec![];
+    if copies.is_empty() {
+        return Ok(changed);
+    }
+    for (i, symbol) in sheet.items_mut().iter_mut().enumerate().filter(|(_, n)| n.key() == "symbol") {
+        let before = symbol.clone();
+        instances::settle_among(symbol, project, copies, true)?;
+        if *symbol != before {
+            changed.push(i);
+        }
+    }
+    Ok(changed)
 }
 
 /// How the parts of a new copy get their numbers.
@@ -127,6 +144,22 @@ mod tests {
         let alike = Counting { project: "p", path: "/r/d", after: None, like: Some("/r/a") };
         number_copy(&mut s, &alike, &mut used);
         assert_eq!(names(&s, "/r/d"), ["U1", "U1", "R7", "#PWR05", "R2"]);
+    }
+    #[test]
+    fn the_copies_that_are_there_keep_what_they_show() {
+        // One has only an old project's entry, and one has none.
+        let part = |id: &str, own: &str, entries: &str| format!(r#"(symbol (unit 1) (uuid "{id}") (property "Reference" "{own}") {entries})"#);
+        let old = r#"(instances (project "old" (path "/x/y" (reference "U1") (unit 1))))"#;
+        let mut s = parse(&format!("(kicad_sch {} {})", part("a", "U9", old), part("b", "U2", ""))).unwrap();
+        let mut used = Used::new();
+        note(&s, "p", "/r/a", &mut used);
+        assert_eq!(used, Used::from([("U".to_owned(), 1), ("U".to_owned(), 2)]));
+        assert_eq!(keep_shown(&mut s, "p", &["/r/a"]).unwrap(), [1, 2]);
+        let how = Counting { project: "p", path: "/r/b", after: None, like: None };
+        assert_eq!(number_copy(&mut s, &how, &mut used), [2, 1]);
+        assert_eq!(names(&s, "/r/a"), ["U1", "U2"]);
+        assert_eq!(names(&s, "/r/b"), ["U9", "U3"]);
+        assert!(keep_shown(&mut s, "p", &["/r/a", "/r/b"]).unwrap().is_empty());
     }
     #[test]
     fn a_number_that_is_taken_by_now_is_not_kept() {

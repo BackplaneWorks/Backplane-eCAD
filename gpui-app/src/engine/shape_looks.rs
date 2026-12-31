@@ -106,7 +106,7 @@ pub(super) fn set(n: &mut Sexpr, key: &str, value: &str, version: i64) -> R<bool
         FILL => {
             let word = word(&FILLS, value)?;
             if version < HATCHED_SINCE && !matches!(word, "yes" | "no") {
-                return Err("This board's file is from before hatched shapes. Save it in the newest KiCad first".into());
+                return Err("This board's file is from before hatched shapes. Use Upgrade File Format first".into());
             }
             // An older reader knows only its own words for these.
             let word = match (word, n.get("fill").map(|f| f.arg(0)).as_deref()) {

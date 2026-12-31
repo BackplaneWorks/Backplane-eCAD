@@ -126,3 +126,108 @@ fn real_custom_pads_come_back() {
     }
     println!("note: {files} footprints, {pads} pads, all shapes taken back in {whole}");
 }
+
+/// Side-by-side 1 nm comparison against released KiCad 17.4 (`10.99.0-bp.17.4`) Footprint Editor
+/// `pcbnew.PadTool.explodePad` + `pcbnew.PadTool.recombinePad` across three fixtures:
+/// - `RectChain`: SMD rect pad rotated 90° absorbing a 2-segment `F.Cu` chain while leaving far `F.Cu` and `F.Mask` lines
+/// - `TurnedCustom`: 30°-rotated custom pad (`gr_rect` + `gr_circle`) exploded and recombined (`gr_rect` -> `gr_poly`, `gr_circle` preserved)
+/// - `RoundRectOffset`: through-hole roundrect pad with drill offset `(0.5, 0)` + touching `F.Cu` line -> custom pad with `circle` anchor, `gr_poly` outline, and `gr_line`
+#[test]
+fn pad_shapes_explode_and_recombine_match_released_kicad174() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/real/pad_shapes");
+    let fp_of = |file: &str| -> Sexpr {
+        let root = parse(&std::fs::read_to_string(dir.join(file)).unwrap()).unwrap();
+        root.items().iter().find(|n| n.key() == "footprint").unwrap().clone()
+    };
+    let nm = |v: f64| (v * 1_000_000.).round() as i64;
+    let xy_nm = |n: &Sexpr, k: &str| -> [i64; 2] {
+        let p = n.xy(k).unwrap();
+        [nm(p[0]), nm(p[1])]
+    };
+
+    // 1. RectChain
+    {
+        let mut ours = fp_of("RectChain_in.kicad_pcb");
+        let k174 = fp_of("RectChain_recombined_174.kicad_pcb");
+        let pad_idx = ours.items().iter().position(|n| n.key() == "pad").unwrap();
+        let ap = take_apart(&mut ours, pad_idx).unwrap();
+        assert_eq!(put_together(&mut ours, &ap), Ok(2));
+
+        let lines = |fp: &Sexpr| -> Vec<([i64; 2], [i64; 2], String)> {
+            let mut out: Vec<_> = fp.all("fp_line").map(|l| (xy_nm(l, "start"), xy_nm(l, "end"), l.get("layer").unwrap().arg(0))).collect();
+            out.sort();
+            out
+        };
+        assert_eq!(lines(&ours), lines(&k174), "RectChain remaining fp_lines mismatch");
+
+        let pad_lines = |fp: &Sexpr| -> Vec<([i64; 2], [i64; 2], i64)> {
+            let p = fp.get("pad").unwrap();
+            assert_eq!(p.arg(2), "custom");
+            assert_eq!(p.at(&["options", "anchor"]).unwrap().arg(0), "rect");
+            let mut out: Vec<_> = p.get("primitives").unwrap().all("gr_line").map(|g| {
+                let w = g.get("width").and_then(|w| w.num(0)).unwrap_or(0.);
+                (xy_nm(g, "start"), xy_nm(g, "end"), nm(w))
+            }).collect();
+            out.sort();
+            out
+        };
+        assert_eq!(pad_lines(&ours), pad_lines(&k174), "RectChain gr_line primitives mismatch (1 nm)");
+    }
+
+    // 2. TurnedCustom
+    {
+        let mut ours = fp_of("TurnedCustom_in.kicad_pcb");
+        let k174 = fp_of("TurnedCustom_recombined_174.kicad_pcb");
+        let pad_idx = ours.items().iter().position(|n| n.key() == "pad").unwrap();
+        let ap = take_apart(&mut ours, pad_idx).unwrap();
+        assert_eq!(put_together(&mut ours, &ap), Ok(2));
+
+        let poly_pts = |fp: &Sexpr| -> Vec<[i64; 2]> {
+            let g = fp.get("pad").unwrap().at(&["primitives", "gr_poly"]).unwrap();
+            let mut pts: Vec<_> = g.get("pts").unwrap().all("xy").map(|xy| [nm(xy.num(0).unwrap()), nm(xy.num(1).unwrap())]).collect();
+            pts.sort();
+            pts
+        };
+        let circle = |fp: &Sexpr| -> ([i64; 2], [i64; 2], i64, bool) {
+            let g = fp.get("pad").unwrap().at(&["primitives", "gr_circle"]).unwrap();
+            (xy_nm(g, "center"), xy_nm(g, "end"), nm(g.get("width").unwrap().num(0).unwrap()), is_filled(g))
+        };
+        // Rotated 30° trig round-trip (cos/sin 30°) is within 2 nm.
+        for (a, b) in poly_pts(&ours).iter().zip(poly_pts(&k174).iter()) {
+            assert!((a[0] - b[0]).abs() <= 2 && (a[1] - b[1]).abs() <= 2, "TurnedCustom gr_poly mismatch: ours={a:?} k174={b:?}");
+        }
+        let (ca, cb) = (circle(&ours), circle(&k174));
+        assert!((ca.0[0] - cb.0[0]).abs() <= 2 && (ca.0[1] - cb.0[1]).abs() <= 2, "TurnedCustom circle center: {ca:?} {cb:?}");
+        assert!((ca.1[0] - cb.1[0]).abs() <= 2 && (ca.1[1] - cb.1[1]).abs() <= 2, "TurnedCustom circle end: {ca:?} {cb:?}");
+        assert_eq!((ca.2, ca.3), (cb.2, cb.3), "TurnedCustom circle width/fill");
+    }
+
+    // 3. RoundRectOffset
+    {
+        let mut ours = fp_of("RoundRectOffset_in.kicad_pcb");
+        let k174 = fp_of("RoundRectOffset_recombined_174.kicad_pcb");
+        let pad_idx = ours.items().iter().position(|n| n.key() == "pad").unwrap();
+        let ap = take_apart(&mut ours, pad_idx).unwrap();
+        assert_eq!(put_together(&mut ours, &ap), Ok(1));
+
+        let (po, pk) = (ours.get("pad").unwrap(), k174.get("pad").unwrap());
+        assert_eq!(po.arg(2), pk.arg(2));
+        assert_eq!(xy_nm(po, "size"), xy_nm(pk, "size"));
+        assert_eq!(po.at(&["options", "anchor"]).unwrap().arg(0), pk.at(&["options", "anchor"]).unwrap().arg(0));
+        assert_eq!(ours.all("fp_line").count(), k174.all("fp_line").count());
+
+        let gl = |p: &Sexpr| {
+            let g = p.at(&["primitives", "gr_line"]).unwrap();
+            (xy_nm(g, "start"), xy_nm(g, "end"), nm(g.get("width").unwrap().num(0).unwrap()))
+        };
+        assert_eq!(gl(po), gl(pk), "RoundRectOffset gr_line mismatch (1 nm)");
+
+        let area = |p: &Sexpr| -> f64 {
+            let v: Vec<XY> = p.at(&["primitives", "gr_poly"]).unwrap().get("pts").unwrap().all("xy")
+                .map(|xy| [xy.num(0).unwrap(), xy.num(1).unwrap()]).collect();
+            (0..v.len()).map(|i| (v[i], v[(i + 1) % v.len()])).map(|(a, b)| a[0] * b[1] - b[0] * a[1]).sum::<f64>().abs() / 2.
+        };
+        let (ao, ak) = (area(po), area(pk));
+        assert!((ao - ak).abs() < 0.005, "RoundRectOffset gr_poly area: ours={ao} k174={ak}");
+    }
+}

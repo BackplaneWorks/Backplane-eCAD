@@ -114,6 +114,8 @@ fn Plotter.loose_box(mut p: Plotter, d: DrawnField, by: P) -> Box {
 // What a text says while a file is read, or what it says later where that is not known.
 fn Plotter.first_words(p: Plotter, x: kicad_sexpr.Tree) -> str fails { Unsupported } {
     let raw = x.arg(0)
+    // The root is still current when KiCad inserts the child sheet's texts.
+    if raw == "$${SHEETNAME}" && p.sheet != 0 { return "" }
     let shown = eeschema.erc.unescape(raw)
     if raw.contains("$${") {
         let id = eeschema.erc.lower(x.value("uuid", 0))
@@ -275,7 +277,7 @@ fn Plotter.item_room(mut p: Plotter, x: kicad_sexpr.Tree, model: eeschema.erc.Mo
                 w = near(u * a + v * b)
                 h = near(u * b + v * a)
             }
-            Box { x: at.x - w / 2, y: at.y - h / 2, w, h }
+            bitmap_bounds(at, w, h)
         }
         "shape" | "rule_area" => {
             let own = if kind == "shape" { x.clone() } else { x.find("polyline") ?? x.clone() }
@@ -286,6 +288,11 @@ fn Plotter.item_room(mut p: Plotter, x: kicad_sexpr.Tree, model: eeschema.erc.Mo
         // A group has no members yet when it comes in, and stays where it was.
         _ => Box { x: 0, y: 0, w: 0, h: 0 }.grown(2540),
     }))
+}
+
+// SCH_BITMAP rounds a half unit away from the centre on the low side.
+fn bitmap_bounds(at: P, w: i64, h: i64) -> Box {
+    Box { x: at.x - (w + 1) / 2, y: at.y - (h + 1) / 2, w, h }
 }
 
 fn box_frame(x: kicad_sexpr.Tree) -> Box {
@@ -371,6 +378,13 @@ fn Plotter.loaded(mut p: Plotter, root: kicad_sexpr.Tree, model: eeschema.erc.Mo
     p.no_letter = false
     p.loading = false
     p.sheet = own
+    // ResolveERCExclusionsPostUpdate appends markers after updating references.
+    // They participate in the spatial index and sort, but have no plotted ink.
+    for marker in p.markers {
+        if marker.0 != p.file { continue }
+        let b = Box { x: marker.1.x, y: marker.1.y, w: 19500, h: 19500 }
+        let _ = t.put(.List([]), room_of(6, b))
+    }
     t
 }
 

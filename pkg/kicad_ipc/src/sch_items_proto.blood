@@ -494,6 +494,20 @@ pub fn sch_to_proto(item_text: str, id: str, sheet_id: str) -> Option<(str, std.
         }
         put_pos(mut o, 2, Pos { x, y })
         put_pos(mut o, 3, Pos { x: sx, y: sy })
+        let sheet = kicad_sexpr.build(item_text, nodes, 0)
+        let line = sheet.find("stroke")
+        let width = if line is .Some(v) { kicad_scene.nano(v.value("width", 0)) } else { 0 }
+        put_message(mut o, 4, stroke_message(line, width, "solid"))
+        let fill = std.bytes.Bytes.new()
+        if kicad_sexpr.child(item_text, nodes, 0, "fill") is .Some(n) {
+            put_sch_color(mut fill, 2, item_text, nodes, n)
+        }
+        let filled = fill.len() > 0
+        put_uint(mut fill, 1, if filled { 3 } else { 1 })
+        put_message(mut o, 5, fill)
+        put_uint(mut o, 6, if sheet.value("locked", 0) == "yes" { 2 } else { 1 })
+        put_bool(mut o, 17, sheet.value("fields_autoplaced", 0) == "yes")
+        put_customs(mut o, 18, sheet)
         let entry = symbol_use(item_text, nodes, use_path(sheet_id))
         if entry.path != 0 { put_text(mut o, 16, shape_field(item_text, nodes, entry.path, "page")) }
         put_bool(mut o, 11, shape_field(item_text, nodes, 0, "exclude_from_sim") == "yes")
@@ -769,7 +783,7 @@ priv fn apply_field(src: str, name: str, fb: [u8]) -> Result<str, str> {
     // References belong to a specific use of a shared sheet (set_symbol_use).
     let out = if name == "Reference" || !has(t, 5) && !a.is_empty() { src.clone() } else { upsert_sch_property(src, name, text(t, 5)) }
     if a.is_empty() { return .Ok(move out) }
-    if !only(a, [4, 7, 8, 14]) { return .Err("unsupported text attributes for field $name") }
+    if !only(a, [2, 3, 4, 7, 8, 14]) { return .Err("unsupported text attributes for field $name") }
     let size = part(a, 14)
     let width = int(size, 1)
     let height = int(size, 2)
@@ -797,6 +811,20 @@ priv fn apply_field(src: str, name: str, fb: [u8]) -> Result<str, str> {
                 if (has(a, num) || has(a, 14)) && uint(a, num) != uint(old.view_of(), num) {
                     let key = if num == 7 { "italic" } else { "bold" }
                     font = net_set(font, key, kicad_sexpr.atoms(key, [if uint(a, num) != 0 { "yes" } else { "no" }]))
+                    changed = true
+                }
+            }
+            if has(a, 2) || has(a, 3) {
+                let (h, v) = sch_alignment(effects)
+                let ha = if uint(a, 2) == 0 { h } else { uint(a, 2) }
+                let va = if uint(a, 3) == 0 { v } else { uint(a, 3) }
+                if ha > 3 || va > 3 { return .Err("invalid alignment for field $name") }
+                if ha != h || va != v {
+                    let words: Vec<str> = []
+                    if ha != 2 { words.push(if ha == 1 { "left" } else { "right" }) }
+                    if va != 2 { words.push(if va == 1 { "top" } else { "bottom" }) }
+                    if words.is_empty() { effects = effects.without(["justify"]) }
+                    else { effects = net_set(effects, "justify", kicad_sexpr.atoms("justify", words)) }
                     changed = true
                 }
             }
@@ -923,7 +951,7 @@ pub fn sch_apply_proto(existing_text: str, url: str, proto_bytes: [u8], sheet_id
         if pb.len() > 0 { out = replace_child_at(out, int(pb, 1), int(pb, 2), false, 0) }
         if has(proto_bytes, 7) { out = apply_field(out, "Sheetname", part(proto_bytes, 7))? }
         if has(proto_bytes, 8) { out = apply_field(out, "Sheetfile", part(proto_bytes, 8))? }
-        return .Ok(out)
+        return sheet_attributes(out, proto_bytes)
     }
 
     if kind == KOT_SCH_SYMBOL {
@@ -986,6 +1014,45 @@ priv fn sheet_font(t: [u8], name: str) -> Result<str, str> {
     .Ok("(font (size ${sch_mm(int(size, 2))} ${sch_mm(int(size, 1))}))")
 }
 
+/// The border of a sheet is always solid. A missing color means no fill.
+priv fn sheet_attributes(src: str, b: [u8]) -> Result<str, str> {
+    let sheet = kicad_sexpr.tree(src) catch { _ => return .Err("invalid sheet") }
+    let before = sheet.pretty()
+    if has(b, 3) {
+        let size = spot_in(b, 3)
+        if size.x <= 0 || size.y <= 0 { return .Err("invalid SheetSymbol size") }
+        sheet = net_set(sheet, "size", pair_tree("size", size))
+    }
+    if has(b, 4) {
+        let line = stroke_tree(part(b, 4)).with("type", kicad_sexpr.atoms("type", ["solid"]))
+        sheet = net_set(sheet, "stroke", move line)
+    }
+    if has(b, 5) {
+        let fill = part(b, 5)
+        let color = kicad_sexpr.atoms("color", ["0", "0", "0", "0"])
+        if uint(fill, 1) != 1 && has(fill, 2) {
+            let c = part(fill, 2)
+            let values: Vec<str> = []
+            for k in 1u64..4 { values.push("${std.f64.round(double(c, k) * 255.0).to_i64()}") }
+            values.push(ratio_text(double(c, 4)))
+            color = kicad_sexpr.atoms("color", values)
+        }
+        sheet = net_set(sheet, "fill", .List([kicad_sexpr.atom("fill"), color]))
+    }
+    if has(b, 6) {
+        if uint(b, 6) == 2 { sheet = net_set(sheet, "locked", yes_no("locked", true)) }
+        else { sheet = sheet.without(["locked"]) }
+    }
+    // A full SheetSymbol replaces the property list. A position-only patch keeps it.
+    if has(b, 18) || has(b, 7) && has(b, 8) && has(b, 3) {
+        let items = sheet.without(["custom_property"]).items()
+        put_customs_back(mut items, b, 18)
+        sheet = .List(move items)
+    }
+    if sheet.pretty() == before { return .Ok(src.clone()) }
+    .Ok(sheet.pretty().trim().clone())
+}
+
 priv fn new_sheet_symbol(b: [u8], id: str, sheet_id: str, project: str, uses: Vec<str>) -> Result<str, str> {
     let p = part(b, 2)
     let size = part(b, 3)
@@ -994,10 +1061,6 @@ priv fn new_sheet_symbol(b: [u8], id: str, sheet_id: str, project: str, uses: Ve
     let w = int(size, 1)
     let h = int(size, 2)
     if w <= 0 || h <= 0 { return .Err("invalid SheetSymbol size") }
-    if has(b, 4) { return .Err("unsupported SheetSymbol border_stroke") }
-    if has(b, 5) { return .Err("unsupported SheetSymbol fill") }
-    if uint(b, 6) == 2 { return .Err("unsupported SheetSymbol locked") }
-    if has(b, 18) { return .Err("unsupported SheetSymbol custom_properties") }
     let out = "(sheet (at ${sch_mm(x)} ${sch_mm(y)}) (size ${sch_mm(w)} ${sch_mm(h)})"
     if uint(b, 17) != 0 { out.push(" (fields_autoplaced yes)") }
     out.push(" (stroke (width 0) (type solid)) (fill (color 0 0 0 0)) (uuid ${sch_quote(id)})")
@@ -1050,7 +1113,7 @@ priv fn new_sheet_symbol(b: [u8], id: str, sheet_id: str, project: str, uses: Ve
     out = upsert_yes_no(out, "exclude_from_sim", uint(b, 11) != 0)
     out = upsert_yes_no(out, "in_bom", uint(b, 12) == 0)
     out = upsert_yes_no(out, "on_board", uint(b, 13) == 0)
-    .Ok(upsert_yes_no(out, "dnp", uint(b, 14) != 0))
+    sheet_attributes(upsert_yes_no(out, "dnp", uint(b, 14) != 0), b)
 }
 
 /// Create a new schematic item S-expression from a `kiapi.schematic.types.*` protobuf message.
@@ -1108,4 +1171,18 @@ pub fn sch_create_proto(url: str, proto_bytes: [u8], new_id: str, sheet_id: str,
         return .Ok(out)
     }
     .Err("unsupported schematic create type: $url")
+}
+
+test "sheet border, fill, lock and custom properties survive wire edits" {
+    let src = r#"(sheet (at 1 2) (size 30 20) (locked yes) (stroke (width 0.25) (type solid) (color 51 0 255 0.5)) (fill (color 102 0 255 0.5)) (custom_property "part" "A"))"#
+    let .Some((_, m)) = sch_to_proto(src, "00000000-0000-4000-8000-000000000001", "") else { assert false; return }
+    let b = m.view_of()
+    assert int(part(part(b, 4), 1), 1) == 250000 && uint(part(b, 4), 2) == 2
+    assert double(part(part(b, 4), 3), 1) == 0.2 && double(part(part(b, 5), 2), 1) == 0.4
+    assert uint(b, 6) == 2 && text(part(b, 18), 2) == "A"
+    let .Ok(saved) = sheet_attributes("(sheet (at 1 2))", b) else { assert false; return }
+    let .Some((_, again)) = sch_to_proto(saved, "00000000-0000-4000-8000-000000000001", "") else { assert false; return }
+    assert again.view_of() == b
+    let .Ok(clear) = sheet_attributes(saved, [42, 2, 8, 1, 48, 1]) else { assert false; return }
+    assert !clear.contains("locked") && clear.contains("custom_property")
 }

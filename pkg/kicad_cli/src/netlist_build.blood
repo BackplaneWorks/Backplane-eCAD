@@ -168,7 +168,7 @@ priv fn sorted_as_kicad(at: [u64], ranked: [u64], same: [bool]) -> Vec<u64> {
     let keys: Vec<u64> = []
     for i in at { keys.push(rank.lookup(i) ?? 0) }
     let out: Vec<u64> = []
-    for k in kicad_geom.order.library(keys) { out.push(at[k]) }
+    for k in kicad_geom.order.drawing(keys) { out.push(at[k]) }
     out
 }
 
@@ -194,9 +194,11 @@ priv fn property_doc(name: str, value: str) -> Doc { doc("property", [("name", n
 
 priv fn design_doc(model: eeschema.erc.Model, more: Extras, path: str, now: str, known: Map<str, str>) -> Doc {
     let d = doc("design", [])
-    d.kids.push(text_doc("source", [], path))
+    // Keep portable paths for sheet lookup. KiCad prints the host spelling in design/source.
+    let filename = if std.os.windows() { path.replace("/", "\\") } else { path }
+    d.kids.push(text_doc("source", [], filename))
     d.kids.push(text_doc("date", [], now))
-    d.kids.push(text_doc("tool", [], "Eeschema 10.99.0-bp.17.4"))
+    d.kids.push(text_doc("tool", [], "Eeschema ${kicad_cli.release.VERSION}"))
     for v in more.text_vars { d.kids.push(text_doc("textvar", [("name", v.0.clone())], v.1)) }
     let vars: Map<str, str> = Map.new()
     for v in more.text_vars { vars.insert(v.0.clone(), v.1.clone()) }
@@ -359,7 +361,7 @@ priv fn resolved_texts(model: eeschema.erc.Model, more: Extras, path: str, texts
         }
     }
     if asked.is_empty() { return out }
-    let again = load(path, texts, l.named, asked, today(), l.known.varied, [], Map.new(), l.known.nets)?.model
+    let again = load(path, texts, l.named, asked, today(), l.known.varied, [], Map.new(), l.known.nets, l.known.template_fields)?.model
     let shown: Map<str, str> = Map.new()
     for t in again.sheet_texts { if t.id.starts_with(ASKED) { shown.insert("${t.sheet} ${t.id}", t.shown.clone()) } }
     for w in whose {
@@ -651,13 +653,49 @@ priv fn off_the_bom(model: eeschema.erc.Model, more: Extras) -> Set<u64> {
     out
 }
 
+/// The nets as the board has them, by name.
+priv fn board_rows(model: eeschema.erc.Model, more: Extras) -> Vec<NetRow> {
+    let rows = pad_rows(model, more, collect_rows(more.wired.clone() ?? model.clone(), board_leaves_out(model, more), true))
+    rows.sort_by { a, b => str_num_cmp(a.name, b.name) }
+    rows
+}
+
+/// The sheets and nets of the s-expression netlist, with nothing but their names, places and pins. A pin that its
+/// part's reference and its own number would not lead to its net by, as with two parts of one name or a pin map, is in
+/// an `on` too, with its symbol's path from the top sheet's id on.
+priv fn nets_only_text(model: eeschema.erc.Model, more: Extras) -> str {
+    let o = std.bytes.Bytes.with_capacity(65536)
+    o.push_str("(export (version \"E\") (design")
+    for sh in model.sheets { o.push_str(" (sheet (name ${kicad_sexpr.quote(shown_path(sh))}) (tstamps ${kicad_sexpr.quote(sheet_tstamps(sh.uuid_path))}))") }
+    o.push_str(")\n(nets")
+    let rows = board_rows(model, more)
+    let found: Map<str, str> = Map.new()
+    for r in rows { for p in r.nodes { found.insert("${p.ref_des}\u{0}${p.pin}", r.name.clone()) } }
+    let wired = more.wired.clone() ?? model.clone()
+    for r in rows {
+        if r.nodes.is_empty() { continue }
+        o.push_str("\n(net (name ${kicad_sexpr.quote(r.name)})")
+        for p in r.nodes { o.push_str(" (node (ref ${kicad_sexpr.quote(p.ref_des)}) (pin ${kicad_sexpr.quote(p.pin)}))") }
+        for k in wired.components[r.component].islands {
+            for i in wired.islands[k].items {
+                let f = wired.facts[i]
+                if f.kind != .Pin || f.reference.is_empty() || f.reference.starts_with("#") { continue }
+                let .Some(pin) = f.pin else { continue }
+                if (found.lookup("${f.reference}\u{0}${pin.number}") ?? "") == r.name { continue }
+                o.push_str(" (on ${kicad_sexpr.quote("${wired.sheets[f.sheet].uuid_path}/${f.owner}")} ${kicad_sexpr.quote(pin.number)})")
+            }
+        }
+        o.push_byte(')')
+    }
+    o.push_str("))\n")
+    o.to_str() ?? ""
+}
+
 priv fn nets_doc(model: eeschema.erc.Model, more: Extras, sexpr: bool, for_bom: bool = false) -> Doc {
     let d = doc("nets", [])
-    let left = if sexpr { board_leaves_out(model, more) } else if for_bom { bom_leaves_out(model, more) } else { Set.new() }
-    let rows = pad_rows(model, more, collect_rows(more.wired.clone() ?? model.clone(), left, true))
     // Each format sorts by the name it writes.
-    if sexpr { rows.sort_by { a, b => str_num_cmp(a.name, b.name) } }
-    else { rows.sort_by { a, b => str_num_cmp(a.name.replace("{slash}", "/"), b.name.replace("{slash}", "/")) } }
+    let rows = if sexpr { board_rows(model, more) } else { pad_rows(model, more, collect_rows(more.wired.clone() ?? model.clone(), if for_bom { bom_leaves_out(model, more) } else { Set.new() }, true)) }
+    if !sexpr { rows.sort_by { a, b => str_num_cmp(a.name.replace("{slash}", "/"), b.name.replace("{slash}", "/")) } }
     let classes = more.classes.clone()
     let names = published_names(model, rows)
     for c in model.net_chains { if !c.class.is_empty() { for n in c.nets { classes.chain(names.lookup(n) ?? n, c.class) } } }
@@ -712,10 +750,14 @@ priv fn chains_doc(model: eeschema.erc.Model, more: Extras) -> Doc {
     d
 }
 
-/// The members of a group as KiCad comes by them. It holds them in a hash set, which puts a new one in front and
+/// MSVC appends new buckets. The libstdc++ hash set puts a new one in front and
 /// turns the row round each time it grows. Two that share a place in it may come otherwise.
 priv fn as_held(members: [str]) -> Vec<str> {
     let row: Vec<str> = []
+    if std.os.windows() {
+        for m in members { row.push(m.clone()) }
+        return row
+    }
     let room: u64 = 13
     for m in members {
         if row.len() == room {
@@ -851,6 +893,58 @@ priv fn footprint_pads(mod_text: str) -> Set<str> {
     out
 }
 
+/// What each sheet file says beyond the model.
+priv fn read_sheet_facts(model: eeschema.erc.Model, texts: Map<str, str>, mut out: Map<str, FileFacts>) needs { std.sys.Fs } {
+    for sh in model.sheets {
+        let own = eeschema.erc.use_key(sh.file, sh.uuid_path)
+        if texts.lookup(own) is .Some(src) { out.insert(own, read_facts(src)) }
+        if out.contains(sh.file) { continue }
+        let src = texts.lookup(sh.file) ?? ((try std.sys.Fs.read_text(sh.file)).ok() ?? "")
+        out.insert(sh.file.clone(), read_facts(eeschema.erc.as_read(src)))
+    }
+}
+
+/// The numbered pads of the footprints that the symbols name, as far as the libraries have them.
+priv fn read_footprint_pads(model: eeschema.erc.Model, pro: str, folder: str, h: eeschema.erc.LibraryHome, mut out: Map<str, Set<str>>) needs { std.sys.Fs } {
+    let fp_libs: Map<str, str> = Map.new()
+    if !pro.is_empty() { read_locations("$folder/fp-lib-table", h, folder, 0, mut fp_libs) }
+    if !h.config.is_empty() { read_locations(kicad_cli.erc.global_table(h, "fp-lib-table"), h, folder, 0, mut fp_libs) }
+    if !fp_libs.is_empty() {
+        let vars = h.vars.clone()
+        vars.insert("KIPRJMOD", folder.clone())
+        let checked: Set<str> = Set.new()
+        for sym in model.symbols {
+            if sym.reference.is_empty() || sym.reference.starts_with("#") || sym.footprint.is_empty() { continue }
+            if checked.insert(sym.footprint.clone()) {
+                let (lib, fp_name) = split_lib_id(sym.footprint)
+                if !lib.is_empty() && !fp_name.is_empty() {
+                    if fp_libs.lookup(lib) is .Some(raw_uri) {
+                        let dir = kicad_cli.paths.portable(kicad_sexpr.expand(raw_uri, vars))
+                        let mod_path = if dir.ends_with("/") { "$dir$fp_name.kicad_mod" } else { "$dir/$fp_name.kicad_mod" }
+                        if (try std.sys.Fs.read_text(mod_path)).ok() is .Some(src) {
+                            let pads = footprint_pads(src)
+                            if !pads.is_empty() { out.insert(sym.footprint.clone(), move pads) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// What `read_extras` has that decides which nets there are and what pads they go to.
+priv fn read_net_extras(model: eeschema.erc.Model, home: eeschema.erc.LibraryHome, path: str, pro: str, texts: Map<str, str>) -> Extras needs { std.sys.Fs } {
+    let more = Extras {
+        facts: Map.new(), libraries: Map.new(), text_vars: [], variants: [], chain_classes: Map.new(), project: file_stem(path), others: Map.new(),
+        fp_pads: Map.new(), classes: kicad_doc.netclass.read(std.json.Value.Null),
+    }
+    read_sheet_facts(model, texts, mut more.facts)
+    let folder = kicad_cli.paths.parent(path)
+    if folder.is_empty() { folder = "." }
+    read_footprint_pads(model, pro, folder, home, mut more.fp_pads)
+    more
+}
+
 /// `as_drawn` says that the files have the symbols where the model has them.
 priv fn read_extras(model: eeschema.erc.Model, settings: eeschema.erc.Settings, home: Option<eeschema.erc.LibraryHome>, path: str, pro: str, texts: Map<str, str>, as_drawn: bool) -> Extras
     needs { std.sys.Fs } fails { kicad_plot.Unsupported }
@@ -861,13 +955,7 @@ priv fn read_extras(model: eeschema.erc.Model, settings: eeschema.erc.Settings, 
         classes: kicad_doc.netclass.read(std.json.Value.parse(pro) ?? std.json.Value.Null),
     }
     more.classes.forget_labels()
-    for sh in model.sheets {
-        let own = eeschema.erc.use_key(sh.file, sh.uuid_path)
-        if texts.lookup(own) is .Some(src) { more.facts.insert(own, read_facts(src)) }
-        if more.facts.contains(sh.file) { continue }
-        let src = texts.lookup(sh.file) ?? ((try std.sys.Fs.read_text(sh.file)).ok() ?? "")
-        more.facts.insert(sh.file.clone(), read_facts(eeschema.erc.as_read(src)))
-    }
+    read_sheet_facts(model, texts, mut more.facts)
     // Two units come out the same whichever is drawn first.
     let wanted: Set<str> = Set.new()
     for p in parts_of(model) {
@@ -928,30 +1016,7 @@ priv fn read_extras(model: eeschema.erc.Model, settings: eeschema.erc.Settings, 
     }
     read_locations("$folder/sym-lib-table", h, folder, 0, mut more.libraries)
     if !h.config.is_empty() { read_locations(kicad_cli.erc.global_table(h, "sym-lib-table"), h, folder, 0, mut more.libraries) }
-    let fp_libs: Map<str, str> = Map.new()
-    if !pro.is_empty() { read_locations("$folder/fp-lib-table", h, folder, 0, mut fp_libs) }
-    if !h.config.is_empty() { read_locations(kicad_cli.erc.global_table(h, "fp-lib-table"), h, folder, 0, mut fp_libs) }
-    if !fp_libs.is_empty() {
-        let vars = h.vars.clone()
-        vars.insert("KIPRJMOD", folder.clone())
-        let checked: Set<str> = Set.new()
-        for sym in model.symbols {
-            if sym.reference.is_empty() || sym.reference.starts_with("#") || sym.footprint.is_empty() { continue }
-            if checked.insert(sym.footprint.clone()) {
-                let (lib, fp_name) = split_lib_id(sym.footprint)
-                if !lib.is_empty() && !fp_name.is_empty() {
-                    if fp_libs.lookup(lib) is .Some(raw_uri) {
-                        let dir = kicad_cli.paths.portable(kicad_sexpr.expand(raw_uri, vars))
-                        let mod_path = if dir.ends_with("/") { "$dir$fp_name.kicad_mod" } else { "$dir/$fp_name.kicad_mod" }
-                        if (try std.sys.Fs.read_text(mod_path)).ok() is .Some(src) {
-                            let pads = footprint_pads(src)
-                            if !pads.is_empty() { more.fp_pads.insert(sym.footprint.clone(), move pads) }
-                        }
-                    }
-                }
-            }
-        }
-    }
+    read_footprint_pads(model, pro, folder, h, mut more.fp_pads)
     more
 }
 
@@ -1081,4 +1146,21 @@ test "the last change of a name counts, and only for its own use" {
     let none: [bool; 5] = [false; 5]
     assert !with_change(none, last_change(all, "A", "/x"))[4] && with_change(none, last_change(all, "A", "/y"))[4]
     assert last_change(all, "B", "/x").is_none()
+}
+
+test "coincident unit pins retain insertion order on small Windows and Mac symbols" {
+    let at: Vec<u64> = []
+    let same: Vec<bool> = []
+    for i in 0..17u64 { at.push(i); same.push(true) }
+    let pins = sorted_as_kicad(at, at, same)
+    if std.os.windows() || std.os.macos() { assert pins == at }
+    else { assert pins[0] == 8 && pins[16] == 1 }
+}
+
+test "group members follow platform hash table iteration" {
+    let members: Vec<str> = ["first", "second"]
+    let ordered = as_held(members)
+    assert ordered.len() == 2
+    if std.os.windows() { assert ordered[0] == "first" && ordered[1] == "second" }
+    else { assert ordered[0] == "second" && ordered[1] == "first" }
 }

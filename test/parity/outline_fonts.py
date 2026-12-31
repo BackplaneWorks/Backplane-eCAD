@@ -4,7 +4,7 @@ KiCad 17.4 and by CLI from designs made here. The files must be the same but for
 import atexit, os, re, shutil, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 O = os.path.abspath(sys.argv[1])
-K = os.environ.get("KICAD_CLI") or os.path.expanduser("~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli")
+K = os.environ.get("KICAD_CLI") or os.path.expanduser("~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5/bin/kicad-cli")
 W = tempfile.mkdtemp(prefix="outline-fonts.", dir=os.environ.get("BP_TMP"))
 atexit.register(shutil.rmtree, W, True)
 os.chdir(W)
@@ -43,10 +43,10 @@ C = {"fp": ("fp export svg -o @/fp fp.pretty", "fp"), "sheet-svg": ("pcb export 
      "sheet-gerber": ("pcb export gerbers --include-border-title -l Edge.Cuts --drawing-sheet sheet.kicad_wks -o @/g/ b.kicad_pcb", "g")}
 for fn in FONTS:
     for ln in LOOKS: C[f"sym-{fn}-{ln}"] = (f"sym export svg -o @/s-{fn}-{ln} {fn}-{ln}.kicad_sym", f"s-{fn}-{ln}")
-# Times, and the lines that name the program that wrote the file.
+# Ignore timestamps only.
 def plain(t):
     t = re.sub(r"\d{4}[-/]\d\d[-/]\d\d[T ]\d\d:\d\d:\d\d(-?\d\d:\d\d|Z)?|\d\d:\d\d:\d\d( [AP]M)?: ", "", t)
-    return re.sub(r'%TF\.GenerationSoftware[^\n]*|G04 Created by[^\n]*|"(Vendor|Application|Version)": *"[^"]*"', "", t)
+    return t
 def run(item):
     n, (a, made) = item
     got = []

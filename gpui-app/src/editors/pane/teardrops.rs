@@ -1,7 +1,7 @@
 //! Edit Teardrops: which pads, vias and tracks have them, and how they look. The settings go into
 //! the board and its project, and a refill then makes the copper anew.
 use super::*;
-use crate::engine::{length, teardrops::{self, Change, Site, Style, Values, share}};
+use crate::engine::{length_in, teardrops::{self, Change, Site, Style, Values, share}};
 
 #[derive(Default)]
 pub(super) struct Drops {
@@ -56,7 +56,12 @@ impl Form {
         self.tick(ROUND, false);
         self.tick(HAVE, false);
         let from = self.fields.len();
-        self.head("Values, in % of the pad or via. Empty ones stay as they are");
+        let unit_name = match self.unit {
+            LengthUnit::Mm => "mm",
+            LengthUnit::Mil => "mil",
+            LengthUnit::In => "inches",
+        };
+        self.head(&format!("Values, in % of the pad or via; maximums in {unit_name}. Empty ones stay as they are"));
         for name in FIGURES {
             self.fields.push(Field::new(name, Value::Text(TextBox::line(String::new()))));
         }
@@ -84,18 +89,30 @@ impl Form {
         }).collect()
     }
     fn values(&self) -> Result<Values, String> {
-        let of = |i: usize, read: fn(&str) -> Result<f64, String>| {
+        let unit = self.unit;
+        let of_share = |i: usize| {
             let text = self.typed(FIGURES[i])?;
-            if text.is_empty() { Ok(None) } else { read(text).map(Some).map_err(|e| format!("{}: {e}", FIGURES[i])) }
+            if text.trim().is_empty() { Ok(None) } else { share(text).map(Some).map_err(|e| format!("{}: {e}", FIGURES[i])) }
+        };
+        let of_len = |i: usize| -> Result<Option<f64>, String> {
+            let text = self.typed(FIGURES[i])?;
+            if text.trim().is_empty() {
+                return Ok(None);
+            }
+            let v = length_in(text, unit).map_err(|e| format!("{}: {e}", FIGURES[i]))?;
+            if !(0. ..=1000.).contains(&v) {
+                return Err(format!("{}: must be from 0 to {}", FIGURES[i], tool_options::shown(1000., unit)));
+            }
+            Ok(Some(v))
         };
         let flag = |i: usize| self.chosen(FLAGS[i]).map(|c| c == "yes");
         let v = Values {
             on: !self.is(HAVE),
-            length: of(0, share)?,
-            longest: of(1, length)?,
-            width: of(2, share)?,
-            widest: of(3, length)?,
-            limit: of(4, share)?,
+            length: of_share(0)?,
+            longest: of_len(1)?,
+            width: of_share(2)?,
+            widest: of_len(3)?,
+            limit: of_share(4)?,
             curved: flag(0),
             two_tracks: flag(1),
             prefer_zone: flag(2),
@@ -202,5 +219,44 @@ mod tests {
         set(&mut f, FLAGS[0], KEEP);
         set(&mut f, HAVE, "yes");
         assert!(f.edit().is_err());
+    }
+
+    #[test]
+    fn teardrop_max_lengths_honor_mm_mil_and_in() {
+        use crate::engine::LengthUnit;
+        for (unit, len_in, wid_in, want_len, want_wid) in [
+            (LengthUnit::Mm, "1.5", "0.5", 1.5, 0.5),
+            (LengthUnit::Mil, "20", "10 + 1mm", 0.508, 1.254),
+            (LengthUnit::In, ".05", "0.02", 1.27, 0.508),
+        ] {
+            let mut f = form();
+            f.unit = unit;
+            set(&mut f, DO, WHAT[1]);
+            set(&mut f, FIGURES[0], "50");
+            set(&mut f, FIGURES[1], len_in);
+            set(&mut f, FIGURES[3], wid_in);
+            let Edit::Teardrops { change: Change::Some(v), .. } = f.edit().unwrap().0 else { panic!() };
+            assert_eq!(v.length, Some(0.5), "unit={unit:?}");
+            assert_eq!(v.longest, Some(want_len), "unit={unit:?}");
+            assert_eq!(v.widest, Some(want_wid), "unit={unit:?}");
+        }
+        let mut f = form();
+        f.unit = LengthUnit::Mil;
+        f.lay_out(&[("F.Cu".into(), true), ("B.Cu".into(), true)]);
+        assert!(f.fields.iter().any(|x| x.name.contains("maximums in mil")));
+        set(&mut f, DO, WHAT[1]);
+        set(&mut f, FIGURES[1], "-10");
+        assert!(f.edit().is_err());
+
+        // Upper bound (1000 mm) rejected in values() before Apply / keep_drops runs.
+        let mut f = form();
+        f.unit = LengthUnit::In;
+        f.lay_out(&[("F.Cu".into(), true), ("B.Cu".into(), true)]);
+        assert!(f.fields.iter().any(|x| x.name.contains("maximums in inches")));
+        set(&mut f, DO, WHAT[1]);
+        set(&mut f, FIGURES[1], "40"); // 1016 mm > 1000 mm
+        assert!(f.edit().is_err());
+        set(&mut f, FIGURES[1], "1000 mm"); // exact upper bound accepted
+        assert!(f.edit().is_ok());
     }
 }

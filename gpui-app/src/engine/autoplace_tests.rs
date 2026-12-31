@@ -7,7 +7,7 @@ use crate::editors::sexpr;
 #[ignore = "requires KICAD_TEST_SHEETS, sheets separated by colons"]
 fn fields_go_where_kicad_put_them() {
     let (mut all, mut placed, mut asked, mut since) = (0, 0, 0, 0);
-    for path in std::env::var("KICAD_TEST_SHEETS").unwrap().split(':') {
+    for path in crate::test_files::listed("KICAD_TEST_SHEETS").iter().map(String::as_str) {
         let tree = sexpr::parse(&String::from_utf8_lossy(&fs::read(path).unwrap())).unwrap();
         let symbols = library(&tree);
         let page = crate::editors::page_settings::parse_page_settings(&String::from_utf8_lossy(&fs::read(path).unwrap())).map(|p| p.dimensions_mm()).unwrap_or((297., 210.));
@@ -125,7 +125,7 @@ fn a_placed_symbol_keeps_its_fields_in_order() {
 #[ignore = "requires KICAD_TEST_SHEETS, sheets separated by colons"]
 fn labels_and_sheets_are_arranged_as_kicad_does() {
     let mut count = std::collections::BTreeMap::<String, [usize; 2]>::new();
-    for path in std::env::var("KICAD_TEST_SHEETS").unwrap().split(':') {
+    for path in crate::test_files::listed("KICAD_TEST_SHEETS").iter().map(String::as_str) {
         let text = String::from_utf8_lossy(&fs::read(path).unwrap()).into_owned();
         let tree = sexpr::parse(&text).unwrap();
         let own = fs::read(Path::new(path).with_extension("kicad_pro")).ok().and_then(|v| serde_json::from_slice(&v).ok());
@@ -204,7 +204,7 @@ fn labels_flags_and_sheets_turn_with_their_fields() {
 #[ignore = "requires the real Blood library and KICAD_TEST_SHEETS, sheets separated by colons"]
 fn turned_labels_and_sheets_come_back() {
     use crate::editors::tools::Mirror::*;
-    for path in std::env::var("KICAD_TEST_SHEETS").unwrap().split(':') {
+    for path in crate::test_files::listed("KICAD_TEST_SHEETS").iter().map(String::as_str) {
         let mut doc = Document::open(Path::new(path)).unwrap();
         let was = doc.text().unwrap();
         let ids: Vec<u64> = {

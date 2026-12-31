@@ -16,8 +16,8 @@ from review import Actor
 
 
 def artwork(data):
-    return [line for line in data.splitlines()
-            if not re.search(r'TF\.(GenerationSoftware|CreationDate)|G04 Created by', line)]
+    return [re.sub(r"(?<= date )\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:[+-]\d\d:\d\d|Z)?", "DATE", line) for line in data.splitlines()
+            if not re.search(r'TF\.CreationDate', line)]
 
 
 def check(server, oracle, board, decline, selected, blood_cli, substitute):

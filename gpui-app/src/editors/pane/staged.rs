@@ -10,6 +10,9 @@ pub(super) fn real(to: &Path) -> io::Result<PathBuf> {
 
 /// Moves a file over `to` in one step, also when a link led to another disk.
 pub(super) fn put(from: &Path, to: &Path) -> io::Result<()> {
+    if from.is_dir() && to.is_file() {
+        return Err(io::Error::other("cannot replace a file with a folder"));
+    }
     match fs::rename(from, to) {
         Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
             let near = tempfile::Builder::new().prefix(".kb-export-").tempfile_in(to.parent().unwrap_or(Path::new(".")))?.into_temp_path();

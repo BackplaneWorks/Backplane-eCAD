@@ -7,10 +7,19 @@ fn title(name: &str, unsaved: bool, editor: &str) -> String {
     format!("{}{name} — {editor}", if unsaved { "*" } else { "" })
 }
 
+/// The sheet, which copy of it and for which root, for what a host was told is chosen there.
+pub(super) fn told_on(mode: EditorMode, sheet: &Sheet, sheets: &HierarchyNavState) -> String {
+    if mode != EditorMode::Schematic {
+        return String::new();
+    }
+    let root = sheets.tree.as_ref().map_or(Path::new(""), |t| &t.root_file);
+    format!("{}\n{}\n{}", root.display(), sheet.doc.path().display(), sheets.active_path)
+}
+
 /// The names in what is chosen, each once.
-fn names(sheet: &mut Sheet) -> Names {
-    let key = comment::collect(sheet);
-    Names { references: key.references, nets: key.nets, pins: key.pins }
+fn names(sheet: &mut Sheet, known: bool) -> (Names, bool) {
+    let (key, left_out) = comment::collect(sheet, known);
+    (Names { references: key.references, nets: key.nets, pins: key.pins }, left_out)
 }
 
 impl KicadBloodPane {
@@ -83,7 +92,7 @@ impl KicadBloodPane {
     }
 
     /// Before each drawing.
-    pub(super) fn tell_events(&mut self, cx: &App) {
+    pub(super) fn tell_events(&mut self, cx: &mut Context<Self>) {
         let frames = self.frames(cx);
         self.events.frames(frames.clone());
         for (kind, mode) in [(1u8, EditorMode::Pcb), (2u8, EditorMode::Schematic)] {
@@ -94,18 +103,37 @@ impl KicadBloodPane {
             }
         }
         self.tell_edits();
+        self.end_hosted();
         let mode = self.mode();
         let kind = match mode { EditorMode::Pcb => 1, EditorMode::Schematic => 2, _ => return };
         let Some(sheet) = self.sheets.get_mut(&mode) else { return };
         let chosen = sheet.tools.ordered();
-        let had = self.chosen.get(&mode).map_or(&[][..], |c| c);
-        if had == chosen {
+        // The same wire has another net on another copy of its sheet.
+        let place = told_on(mode, sheet, &self.hierarchy);
+        let same = self.chosen.get(&mode).map_or(chosen.is_empty(), |(was, had)| *had == chosen && (had.is_empty() || *was == place));
+        if same {
             return;
         }
         // The names of a whole board take a while to look up.
         if self.events.heard() && let Some(frame) = frames.iter().find(|f| f.kind == kind) {
-            self.events.chosen(frame, &names(sheet));
+            let known = sheet.doc.nets_wanted().is_none();
+            let (names, left_out) = names(sheet, known);
+            // It is told once its nets are known, or without them when they cannot be.
+            if left_out && !self.sheet_names_known(cx) && self.looking_up() {
+                self.names.untold = true;
+                return;
+            }
+            self.events.chosen(frame, &names);
         }
-        self.chosen.insert(mode, chosen);
+        self.names.untold = false;
+        self.chosen.insert(mode, (place, chosen));
+    }
+
+    /// What is chosen now is no news for a host.
+    pub(super) fn told(&mut self, mode: EditorMode) {
+        if let Some(sheet) = self.sheets.get(&mode) {
+            self.names.untold = false;
+            self.chosen.insert(mode, (told_on(mode, sheet, &self.hierarchy), sheet.tools.ordered()));
+        }
     }
 }

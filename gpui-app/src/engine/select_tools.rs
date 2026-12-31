@@ -496,43 +496,43 @@ pub(crate) enum BoardSelectOp {
     SameSheet(Vec<u64>),
     OnSheet(String),
     NetChain(Vec<u64>),
-    Filter {
-        selected: Vec<u64>,
-        kinds: HashSet<String>,
-        keep_locked: bool,
-        keep_unlocked: bool,
-    },
+    Filter(Vec<u64>, Picks),
 }
 
-/// Filter criteria for `pcbnew.InteractiveSelection.FilterSelection`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct SelectionFilter {
-    pub kinds: HashSet<String>,
-    pub keep_locked: bool,
-    pub keep_unlocked: bool,
+/// What Filter Selected Items leaves selected: `DIALOG_FILTER_SELECTION::OPTIONS`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Picks {
+    pub footprints: bool,
+    pub locked_footprints: bool,
+    pub tracks: bool,
+    pub vias: bool,
+    pub zones: bool,
+    pub drawings: bool,
+    pub outline: bool,
+    pub texts: bool,
 }
-
-pub(crate) fn filter_selection(
-    all_items: &[(u64, Sexpr)],
-    selected: &[u64],
-    filter: &SelectionFilter,
-) -> Vec<u64> {
-    let by_id: HashMap<u64, &Sexpr> = all_items.iter().map(|(id, n)| (*id, n)).collect();
-    selected
-        .iter()
-        .copied()
-        .filter(|id| {
-            let Some(&node) = by_id.get(id) else { return false };
-            let locked = node.get("locked").is_some_and(|l| l.arg(0) != "no");
-            if locked && !filter.keep_locked {
-                return false;
+impl Default for Picks {
+    fn default() -> Self {
+        Self { footprints: true, locked_footprints: true, tracks: true, vias: true, zones: true, drawings: true, outline: true, texts: true }
+    }
+}
+impl Picks {
+    /// `itemIsIncludedByFilter`. What it does not name, as pads, groups, pictures and barcodes, does not stay.
+    pub(crate) fn keep(self, n: &Sexpr) -> bool {
+        match n.key() {
+            "footprint" => self.footprints && (self.locked_footprints || !n.flag("locked")),
+            "segment" | "arc" => self.tracks,
+            "via" => self.vias,
+            "zone" => self.zones,
+            "gr_text" | "gr_text_box" | "fp_text" | "fp_text_box" | "property" | "table" | "table_cell" | "drill_chart" | "drill_map" | "stackup_table" => self.texts,
+            "target" | "dimension" if n.get("layer").is_some_and(|l| l.arg(0) == "Edge.Cuts") => self.outline,
+            "target" | "dimension" | "grid" => self.drawings,
+            k if k.starts_with("gr_") || k.starts_with("fp_") => {
+                if n.get("layer").is_some_and(|l| l.arg(0) == "Edge.Cuts") { self.outline } else { self.drawings }
             }
-            if !locked && !filter.keep_unlocked {
-                return false;
-            }
-            filter.kinds.contains(node.key())
-        })
-        .collect()
+            _ => false,
+        }
+    }
 }
 
 /// Ray-casting point-in-polygon test for `common.Interactive.selectSetLasso`.
@@ -881,17 +881,17 @@ mod tests {
 
     #[test]
     fn filter_selection_and_lasso_hit_tests() {
-        let items = vec![
-            (1, parse(r#"(segment (start 0 0) (end 1 0))"#).unwrap()),
-            (2, parse(r#"(via (at 1 0) (locked yes))"#).unwrap()),
-            (3, parse(r#"(footprint "R")"#).unwrap()),
-        ];
-        let f = SelectionFilter {
-            kinds: HashSet::from(["segment".into(), "via".into()]),
-            keep_locked: false,
-            keep_unlocked: true,
-        };
-        assert_eq!(filter_selection(&items, &[1, 2, 3], &f), vec![1]);
+        let keeps = |p: Picks, text: &str| p.keep(&parse(text).unwrap());
+        let all = Picks::default();
+        for text in ["(segment)", "(arc)", "(via)", "(zone)", "(dimension)", "(target)", "(gr_ellipse (layer F.SilkS))", "(gr_line (layer Edge.Cuts))", "(table)", "(gr_text x)", "(footprint R (locked yes))"] {
+            assert!(keeps(all, text), "{text}");
+        }
+        for text in ["(pad 1)", "(group g)", "(image)", "(barcode)", "(generated)"] {
+            assert!(!keeps(all, text), "{text}");
+        }
+        assert!(!keeps(Picks { locked_footprints: false, ..all }, "(footprint R (locked yes))") && keeps(Picks { locked_footprints: false, ..all }, "(footprint R)"));
+        assert!(!keeps(Picks { outline: false, ..all }, "(gr_line (layer Edge.Cuts))") && keeps(Picks { drawings: false, ..all }, "(gr_line (layer Edge.Cuts))"));
+        assert!(!keeps(Picks { drawings: false, ..all }, "(gr_ellipse (layer F.SilkS))") && !keeps(Picks { texts: false, ..all }, "(gr_text x)"));
 
         let tri = [[0.0, 0.0], [10.0, 0.0], [5.0, 10.0]];
         assert!(point_in_polygon([5.0, 3.0], &tri));

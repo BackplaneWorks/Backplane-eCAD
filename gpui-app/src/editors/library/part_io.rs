@@ -280,6 +280,33 @@ pub(super) fn export_footprint_text(
     Ok(cell.to_file())
 }
 
+/// Convert in a private directory before the user chooses a destination.
+pub(super) fn read_footprint_source(source: &Path) -> Result<String, String> {
+    if !source.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("dra")) {
+        return std::fs::read_to_string(source).map_err(|e| e.to_string());
+    }
+    let cli = crate::editors::multiboard::find_blood_cli()
+        .ok_or("The Backplane-eCAD CLI is required to import Allegro drawings.")?;
+    let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let library = scratch.path().join("drawing.pretty");
+    let mut command = std::process::Command::new(cli);
+    command.args(["fp", "upgrade", "-o"]).arg(&library).arg(source)
+        .env("BLOOD_KICAD_NO_BRIDGE", "1");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    let result = command.output().map_err(|e| e.to_string())?;
+    if !result.status.success() {
+        let reason = String::from_utf8_lossy(&result.stderr);
+        return Err(format!("Allegro conversion failed ({}). {}", result.status, reason.trim()));
+    }
+    let name = source.file_name().ok_or("Missing drawing filename")?;
+    std::fs::read_to_string(library.join(name).with_extension("kicad_mod"))
+        .map_err(|e| e.to_string())
+}
+
 /// Validate a `.kicad_mod` file (`(footprint ...)`, legacy `(module ...)`, or
 /// `(kicad_footprint_lib ... (footprint ...))`).
 pub(super) fn validate_imported_footprint(src_text: &str) -> Result<String, String> {
@@ -404,6 +431,18 @@ pub(super) fn paste_symbols_from_clipboard(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires KICAD_BLOOD_CLI and KiCad 11 KICAD_QA"]
+    fn import_allegro_package_with_native_cli() {
+        let src = PathBuf::from(std::env::var_os("KICAD_QA").unwrap())
+            .join("pcbnew/plugins/allegro/footprints/0805.dra");
+        let before = std::fs::read(&src).unwrap();
+        let text = read_footprint_source(&src).unwrap();
+        assert_eq!(validate_imported_footprint(&text).unwrap(), "0805");
+        assert_eq!(std::fs::read(src).unwrap(), before);
+        assert_eq!(text.matches("(pad ").count(), 2);
+    }
 
     #[test]
     fn export_symbol_preserves_source_version_and_refuses_cross_bucket_merge() {

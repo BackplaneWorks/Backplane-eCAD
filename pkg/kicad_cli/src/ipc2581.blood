@@ -4062,7 +4062,7 @@ pub fn export_ipc2581_told(input: kicad_cli.model.BoardModel, opts: Ipc2581Confi
     out.push_str("  </LogisticHeader>\n")
     out.push_str("  <HistoryRecord number=\"1\" origination=\"${opts.when}\" software=\"KiCad EDA\" lastChange=\"${opts.when}\">\n")
     out.push_str("    <FileRevision fileRevisionId=\"1\" comment=\"NO COMMENT\" label=\"NO LABEL\">\n")
-    out.push_str("      <SoftwarePackage name=\"kicad-blood\" revision=\"10.99.0\" vendor=\"Backplane\"><Certification certificationStatus=\"SELFTEST\"/></SoftwarePackage>\n")
+    out.push_str("      <SoftwarePackage name=\"KiCad\" revision=\"10.99.0\" vendor=\"KiCad EDA\">\n        <Certification certificationStatus=\"SELFTEST\"/>\n      </SoftwarePackage>\n")
     out.push_str("    </FileRevision>\n")
     out.push_str("  </HistoryRecord>\n")
 
@@ -4378,7 +4378,32 @@ pub fn export_ipc2581_told(input: kicad_cli.model.BoardModel, opts: Ipc2581Confi
     let whole = out.to_str() ?? ""
     // Without decimals a nought has none either.
     if opts.precision == 0 { whole = whole.replace("<Location x=\"0.0\" y=\"0.0\"/>", "<Location x=\"0\" y=\"0\"/>") }
-    set_in(whole)
+    set_in(xml_characters(whole))
+}
+
+// Scan UTF-8 once, including text emitted by the layer and BOM writers.
+// XML 1.0 allows tab, LF and CR, and excludes U+FFFE and U+FFFF.
+priv fn xml_characters(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        let control = c < 32 && c != 9 && c != 10 && c != 13
+        let forbidden = c == 239 && i + 2 < s.len() && s.byte(i + 1) == 191 && s.byte(i + 2) >= 190
+        if !control && !forbidden { i += 1; continue }
+        out.push_str(s[start..i])
+        i += if forbidden { 3 } else { 1 }
+        start = i
+    }
+    if start == 0 { return s.clone() }
+    out.push_str(s[start..s.len()])
+    out.to_str() ?? ""
+}
+
+test "IPC2581 removes XML-invalid characters and preserves Unicode and whitespace" {
+    let text = "<a v=\"A\u{1}B\u{1f}\">\u{fffe}Ω\u{ffff}\t\r\n\u{fffd}\u{10000}</a>"
+    assert xml_characters(text) == "<a v=\"AB\">Ω\t\r\n\u{fffd}\u{10000}</a>"
 }
 
 test "ipc2581 emits PadStackDefs, rotation Xform, SlotCavity, and real Edge.Cuts polygon" {

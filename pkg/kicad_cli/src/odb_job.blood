@@ -429,7 +429,7 @@ priv fn write_job(board_in: kicad_cli.model.BoardModel, out_dir: str, layers_dir
     mkdir_p(eda)
     let uid = rows.len() + 1
     let data = std.bytes.Bytes.with_capacity(65536)
-    data.push_str("# $now\nHDR KiCad EDA 10.99.0-bp.17.4\nUNITS=${unit_word(form)}\nLYR")
+    data.push_str("# $now\nHDR KiCad EDA ${kicad_cli.release.VERSION}\nUNITS=${unit_word(form)}\nLYR")
     for name in l.layers { data.push_byte(32); data.push_str(name) }
     data.push_byte(10)
     push_attributes(mut data, sym_new(), sym_new())
@@ -469,7 +469,7 @@ priv fn write_job(board_in: kicad_cli.model.BoardModel, out_dir: str, layers_dir
     if shows(want, "S") && !write_file(std.path.join(table, "stackup.xml"), build_stackup_xml(form, board, rows)) || !write_file(std.path.join(table, "matrix"), matrix_text(rows)) { return false }
     let day = now.replace("-", "").replace(":", "").replace("T", ".")
     write_file(std.path.join(std.path.join(out_dir, "misc"), "info"),
-        "JOB_NAME=job\nUNITS=${unit_word(form)}\nODB_VERSION_MAJOR=8\nODB_VERSION_MINOR=1\nODB_SOURCE=KiCad EDA\nCREATION_DATE=$day\nSAVE_DATE=$day\nSAVE_APP=KiCad EDA 10.99.0-bp.17.4\n${if want.model.is_empty() { "" } else { "PRODUCT_MODEL_NAME=${want.model}\n" }}MAX_UID=$uid\n")
+        "JOB_NAME=job\nUNITS=${unit_word(form)}\nODB_VERSION_MAJOR=8\nODB_VERSION_MINOR=1\nODB_SOURCE=KiCad EDA\nCREATION_DATE=$day\nSAVE_DATE=$day\nSAVE_APP=KiCad EDA ${kicad_cli.release.VERSION}\n${if want.model.is_empty() { "" } else { "PRODUCT_MODEL_NAME=${want.model}\n" }}MAX_UID=$uid\n")
 }
 
 priv const NO_NET: str = r#"$NONE$"#
@@ -658,10 +658,13 @@ priv fn build_components_file(form: Form, want: OdbOptions, board: kicad_cli.mod
         b.push_str(" $mirror $name "); b.push_str(part_number(want, fp)); b.push_str(tag(mut s, mut m)); b.push_byte(10)
         for x in part_fields(fp) { b.push_str("PRP "); b.push_str(x.0); b.push_str(" '"); b.push_str(x.1); b.push_str("'\n") }
         let pins = board.footprints[firsts[package]].pads.view_of()
+        let pin: u64 = 0
         for i in 0..fp.pads.len() {
             let pad = fp.pads[i]
-            b.push_str("TOP $i "); push_at(mut b, form, pad.x, pad.y); b.push_byte(32); push_turn(mut b, form, norm_mdeg(-pad.angle_mdeg))
+            if aperture_only(pad) { continue }
+            b.push_str("TOP $pin "); push_at(mut b, form, pad.x, pad.y); b.push_byte(32); push_turn(mut b, form, norm_mdeg(-pad.angle_mdeg))
             b.push_str(" $mirror ${pad_net(o, pad)} ${l.turns[f][i]} "); b.push_str(pin_label(if i < pins.len() { pins[i] } else { pad }, i)); b.push_byte(10)
+            pin += 1
         }
         b.push_str("#\n")
         count += 1

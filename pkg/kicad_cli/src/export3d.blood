@@ -427,6 +427,7 @@ priv fn exported(fmt: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, s
     if w.ask.mask && flex.is_some() { rigid = .Some((kicad_cli.solids.body_look(src, w.input, w.ask) catch { kicad_plot.Unsupported { what } => fail beyond(what) }).rgb) }
     flex = painted(move flex, rigid)
     w.ask.no_body = w.no_body
+    w.ask.pad_group = fmt == "u3d" || fmt == "3dpdf"
     if w.drill { w.ask.ox = board.aux_x; w.ask.oy = board.aux_y }
     let solid: Option<Vec<kicad_cli.solids.Product>> = .None
     let thin: Option<i64> = if kicad_cli.models3d_glb.given_body_nm(board) < 10000 { .Some(1600000) } else { .None }
@@ -617,7 +618,7 @@ priv fn model(fmt: str, board: kicad_cli.model.BoardModel, flex: Option<kicad_cl
     let (scene, rc) = kicad_cli.models3d_glb.assemble_scene_told(.None, if a.w.bare { "" } else { a.src.clone() }, a.dir, ox, oy, a.w.no_dnp, a.w.other_files, a.w.drill, selection, [], flex, !a.w.no_body, mut a.told, cut_up(a, board.name)?)
     if scene.failed { fail code(if rc == 0 { WRONG } else { rc }) }
     let parts = model_parts(scene, flex, a)
-    if parts.is_empty() {
+    if parts.is_empty() || !parts.any({ p => !scene.meshes[p.mesh].is_empty() }) {
         std.sys.Stdio.eprintln(kicad_cli.step.nothing_made(a.dest, format_name(fmt)))
         fail code(WRONG)
     }
@@ -727,5 +728,25 @@ test "a 3D PDF and a Universal 3D file have their own endings and names in messa
         let said = std.sys.Stdio.Capture.stdout_text()?
         assert said.contains("Universal 3D file '/p/a.u3d' created.") && said.contains("PDF file '/p/a.pdf' created.")
         assert (std.sys.Stdio.Capture.stderr_text()?).contains("** Error writing Universal 3D file. **")
+    }
+}
+
+test "U3D retains the pad group after drilling away the last land" {
+    provide { std.sys.MemFs(), std.sys.Env.Empty, std.sys.Process.Test, std.sys.Stdio.Capture(), std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/p")?
+        std.sys.Fs.write("/p/a.kicad_pcb", std.bytes.of_str(r#"(kicad_pcb (version 20260101) (generator "x") (general (thickness 1.6))
+          (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+          (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+          (footprint "L:P" (layer "F.Cu") (at 10 5)
+            (pad "1" thru_hole circle (at 0 0) (size 0.6 -0.6) (layers "*.Cu") (net "A"))))"#))?
+        for net in ["A", "B"] {
+            let dest = "/p/$net.u3d"
+            assert run("u3d", ["--no-components", "--include-pads", "--net-filter", net.clone(), "-o", dest.clone(), "/p/a.kicad_pcb"]) == .Ok(0)
+            let raw = std.bytes.Bytes.new()
+            raw.push_bytes(std.sys.Fs.read(dest)?.view_of())
+            let tree = raw.into_str_lossy()
+            assert tree.contains("Pads") == (net == "A")
+            assert !tree.contains("Pads_0")
+        }
     }
 }

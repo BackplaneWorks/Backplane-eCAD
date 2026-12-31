@@ -909,7 +909,7 @@ mod tests {
         .unwrap();
         assert_eq!(read_public_fp_prop(&updated, "Vendor", None), "PublicVendor");
 
-        // Pre-20260828 `exclude_from_sim` recovery vs refusal (`p1798477224`, `p1798477657`):
+        // Pre-20260828 `exclude_from_sim` recovery vs refusal:
         // 1. Base ON -> OFF allowed (removes key).
         let fp_base_on = sexpr::parse(
             r#"(footprint "R:R_0603" (uuid "00000000-0000-0000-0000-000000000002") (attr smd exclude_from_sim))"#,

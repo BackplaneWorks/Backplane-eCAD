@@ -169,7 +169,7 @@ fn BoardPlot.bare_box(mut b: BoardPlot, i: u64, part: u64) -> Box fails { Unsupp
     let width = if stroke == NOWHERE_AT_ALL { b.d.length(i, "width") } else { b.d.length(stroke, "width") }
     let a = b.d.spot(i, "start")
     let e = b.d.spot(i, "end")
-    let area = if form == "line" { box_of(b.placed(part, a), b.placed(part, e)) } else if form == "rect" {
+    let area = if b.becomes_oval(i, part, form) { b.oval_of(i, part).box() } else if form == "line" { box_of(b.placed(part, a), b.placed(part, e)) } else if form == "rect" {
         box_around([b.placed(part, a), b.placed(part, P { x: e.x, y: a.y }), b.placed(part, e), b.placed(part, P { x: a.x, y: e.y })])
     } else if form == "circle" {
         let o = b.placed(part, b.d.spot(i, "center"))
@@ -283,23 +283,23 @@ fn over_all(pts: [P], back: bool) -> Vec<P> {
     out
 }
 
-fn BoardPlot.primitive_box(b: BoardPlot, i: u64, kind: str, at: P, angle: f64, back: bool, sc: f64 = 1.0) -> Box fails { Unsupported } {
+fn BoardPlot.primitive_box(b: BoardPlot, i: u64, kind: str, at: P, angle: f64, back: bool, sc: PlotAxes = PlotAxes {}) -> Box fails { Unsupported } {
     let width = b.d.length(i, "width")
     // A hollow shape without a line gets one of 0.1 mm.
     if width <= 0 && !b.is_filled(i, kind[3..kind.len()], width, false) { width = 100000 }
-    width = scaled(high(0, width), sc)
+    width = scaled(high(0, width), sc.mean())
     let grow = if width > 0 { (width + 1) / 2 } else { 0 }
     let round = if width > 0 { near(width.to_f64() / 2.0) + 1 } else { 0 }
     if kind == "gr_poly" {
         let pts = over_all(b.d.outline(i), back)
-        if sc != 1.0 { for k in 0..pts.len() { pts[k] = scaled_pt(pts[k], sc) } }
+        if !sc.unit() { for k in 0..pts.len() { pts[k] = scaled_pt(pts[k], sc) } }
         if pts.is_empty() { return spot_box(at) }
         return box_around(turned(pts, at, angle)).grown(grow)
     }
     let a = over_if(scaled_pt(b.d.spot(i, "start"), sc), back)
     let e = over_if(scaled_pt(b.d.spot(i, "end"), sc), back)
     if kind == "gr_line" { return box_around(turned([a, e], at, angle)).grown(grow) }
-    let rad = scaled(b.d.length(i, "radius"), sc)
+    let rad = scaled(b.d.length(i, "radius"), sc.mean())
     if kind == "gr_rect" && rad == 0 {
         return box_around(turned([a, P { x: e.x, y: a.y }, e, P { x: a.x, y: e.y }], at, angle)).grown(grow)
     }
@@ -315,17 +315,16 @@ fn BoardPlot.primitive_box(b: BoardPlot, i: u64, kind: str, at: P, angle: f64, b
     }
     if kind == "gr_curve" {
         let .Some(q) = b.curve_of(i, NOWHERE_AT_ALL) else { return spot_box(at) }
-        let (p0, p1, p2, p3) = if sc != 1.0 { (scaled_pt(q.0, sc), scaled_pt(q.1, sc), scaled_pt(q.2, sc), scaled_pt(q.3, sc)) } else { q }
+        let (p0, p1, p2, p3) = if !sc.unit() { (scaled_pt(q.0, sc), scaled_pt(q.1, sc), scaled_pt(q.2, sc), scaled_pt(q.3, sc)) } else { q }
         let pts: Vec<P> = []
         for p in curve_points(p0, p1, p2, p3, b.error) { pts.push(over_if(P { x: near(p.x), y: near(p.y) }, back)) }
         return box_around(turned(pts, at, angle)).grown(grow)
     }
     if kind == "gr_ellipse" || kind == "gr_ellipse_arc" {
         let o = b.oval_of(i, NOWHERE_AT_ALL)
-        if sc != 1.0 {
+        if !sc.unit() {
             o.center = scaled_pt(o.center, sc)
-            o.major = scaled(o.major, sc)
-            o.minor = scaled(o.minor, sc)
+            o = o.stretched(sc)
         }
         return box_around(turned(over_all(o.points(b.error), back), at, angle)).grown(grow)
     }

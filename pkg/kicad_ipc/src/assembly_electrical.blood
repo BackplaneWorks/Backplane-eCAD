@@ -34,7 +34,7 @@ priv fn pin_field(r: Reader, i: u64, key: str) -> str {
 priv fn assembly_board(s: Server, file: str) -> Reader needs { std.sys.Fs } fails { Failed } {
     let raw = ""
     for d in s.docs {
-        if d.path == file { raw = kicad_doc.render(d.src) catch { _ => fail Failed { why: "cannot render board" } } }
+        if normalize_path(d.path) == normalize_path(file) { raw = kicad_doc.render(d.src) catch { _ => fail Failed { why: "cannot render board" } } }
     }
     if raw.is_empty() { raw = std.sys.Fs.read_text(file) catch { _ => fail Failed { why: "could not read board $file" } } }
     let nodes = kicad_sexpr.parse(raw) catch { _ => fail Failed { why: "malformed board $file" } }

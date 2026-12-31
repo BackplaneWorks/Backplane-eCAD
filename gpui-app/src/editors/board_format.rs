@@ -1,7 +1,7 @@
 //! What is taken from one board to another, in the format of the board it goes on. KiCad reads some things by the
 //! number at the head of the file, such as how thick bold letters are, so the text alone does not say what they are.
 //! `blood-kicad-cli` changes the format, as KiCad does when it saves a board.
-use super::multiboard::find_blood_cli;
+use super::multiboard::require_blood_cli;
 use super::sexpr::{self, Sexpr, atom, list, quote};
 use std::{path::Path, process::Command};
 
@@ -10,7 +10,15 @@ const TURNS: [i64; 16] = [
     20200826, 20210606, 20211015, 20220427, 20230517, 20230620, 20230825, 20240202, 20240706, 20250210, 20250228, 20250927,
     20260513, 20260616, 20260623, 20260826,
 ];
-const NOW: i64 = 20261031;
+pub const NOW: i64 = 20261031;
+/// The same for schematics.
+pub const SHEET_NOW: i64 = 20261130;
+/// What the releases write into schematics, from the newest.
+const SHEETS: [(&str, i64); 2] = [("10.0", 20260306), ("9.0", 20250114)];
+/// A sheet of an older one is changed before it goes on another.
+const SHEET_READ: i64 = 20231120;
+#[cfg(test)]
+const NINE_SHEET: i64 = SHEETS[1].1;
 const TEN: i64 = 20260206;
 const NINE: i64 = 20241229;
 /// Geometric constraints are written from here on.
@@ -19,7 +27,7 @@ const CONSTRAINED: i64 = 20260624;
 fn era(version: i64) -> usize {
     TURNS.iter().filter(|t| **t <= version).count()
 }
-/// The version of a board, or of a footprint that KiCad copied alone. It is near the start, so that not all is read.
+/// The version of a board, of a schematic, or of a footprint that KiCad copied alone. It is near the start, so that not all is read.
 pub fn version_of(text: &str) -> Option<i64> {
     let b = text.trim_start().as_bytes();
     /// The word that a list starts with, and where it ends.
@@ -40,7 +48,7 @@ pub fn version_of(text: &str) -> Option<i64> {
             b'(' => {
                 depth += 1;
                 let (key, end) = word(b, i + 1);
-                if depth == 1 && !matches!(key, b"kicad_pcb" | b"footprint") {
+                if depth == 1 && !matches!(key, b"kicad_pcb" | b"footprint" | b"kicad_sch") {
                     return None;
                 }
                 if depth == 2 && key == b"version" {
@@ -106,22 +114,58 @@ pub fn fitted(text: String, to: i64) -> Result<(String, bool), String> {
     };
     let tree = sexpr::parse(&text).map_err(|e| e.to_string())?;
     if target.is_some() && to < CONSTRAINED && constrained(&tree) {
-        return Err("There are geometric constraints in it, which this board's older format cannot hold. Save this board once in the newest KiCad".into());
+        return Err("There are geometric constraints in it, which this board's older format cannot hold. Use Upgrade File Format on this board first".into());
     }
     let text = if tree.key() == "footprint" { on_a_board(tree).to_file() } else { text };
-    let cli = find_blood_cli().ok_or("The two boards are in different formats, and blood-kicad-cli, which changes them, is not beside the editor (or set KICAD_BLOOD_CLI)")?;
-    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
-    let (file, made) = (dir.path().join("board.kicad_pcb"), dir.path().join("made.kicad_pcb"));
-    std::fs::write(&file, &text).map_err(|e| e.to_string())?;
-    let done = match target {
-        None => run(&cli, &["pcb".as_ref(), "upgrade".as_ref(), "--force".as_ref(), file.as_os_str()]).map(|_| &file),
-        Some(target) => run(&cli, &["pcb".as_ref(), "downgrade".as_ref(), file.as_os_str(), "--target".as_ref(), target.as_ref(), "--force".as_ref(), "-o".as_ref(), made.as_os_str()]).map(|_| &made),
-    }?;
-    let text = std::fs::read_to_string(done).map_err(|e| format!("The changed board cannot be read: {e}"))?;
+    let text = changed(&text, target)?;
     match version_of(&text) {
         Some(got) if era(got) == era(to) => Ok((text, target.is_some_and(|_| from > to))),
         _ => Err("The board could not be changed to the format of this one".into()),
     }
+}
+/// The sheet in `text`, for a schematic of version `to`: one from before KiCad 8, or newer than `to`.
+pub fn sheet_fitted(text: String, to: i64) -> Result<String, String> {
+    let Some(from) = version_of(&text) else { return Ok(text) };
+    if (SHEET_READ..=to).contains(&from) {
+        return Ok(text);
+    }
+    if to >= SHEET_NOW {
+        return if from < to { changed(&text, None) } else { Err("This sheet is from a KiCad newer than this program knows".into()) };
+    }
+    match SHEETS.iter().find(|s| s.1 <= to) {
+        Some((release, _)) => changed(&text, Some(release)),
+        None => Err("The sheets are in different formats. Use Upgrade File Format on this one first".into()),
+    }
+}
+/// The newest format of what is in `text`.
+fn newest(text: &str) -> i64 {
+    if is_sheet(text) { SHEET_NOW } else { NOW }
+}
+fn is_sheet(text: &str) -> bool {
+    text.trim_start().starts_with("(kicad_sch")
+}
+/// The board or the sheet as the newest KiCad saves it.
+pub fn upgraded(text: &str) -> Result<String, String> {
+    let made = changed(text, None)?;
+    if version_of(&made) == Some(newest(text)) { Ok(made) } else { Err("The file could not be changed to the newest format".into()) }
+}
+/// The board or the sheet in the format of a release, or in the newest one.
+fn changed(text: &str, target: Option<&str>) -> Result<String, String> {
+    let (what, end) = if is_sheet(text) { ("sch", "kicad_sch") } else { ("pcb", "kicad_pcb") };
+    let cli = require_blood_cli().map_err(|e| format!("The format of the file cannot be changed: {e}"))?;
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let (file, mut made) = (dir.path().join(format!("file.{end}")), dir.path().join(format!("made.{end}")));
+    std::fs::write(&file, text).map_err(|e| e.to_string())?;
+    let done = match target {
+        None => run(&cli, &[what.as_ref(), "upgrade".as_ref(), "--force".as_ref(), file.as_os_str()]).map(|_| &file),
+        Some(target) => {
+            run(&cli, &[what.as_ref(), "downgrade".as_ref(), file.as_os_str(), "--target".as_ref(), target.as_ref(), "--force".as_ref(), "-o".as_ref(), made.as_os_str()])?;
+            // A schematic comes with its sheets, in a folder.
+            if made.is_dir() { made.push(format!("file.{end}")) }
+            Ok(&made)
+        }
+    }?;
+    std::fs::read_to_string(done).map_err(|e| format!("The changed file cannot be read: {e}"))
 }
 fn run(cli: &Path, args: &[&std::ffi::OsStr]) -> Result<(), String> {
     let mut run = Command::new(cli);
@@ -173,7 +217,7 @@ mod tests {
         assert_eq!(version_of(r#"(footprint "X (version 20260206) \" (" (version 20261031))"#), Some(NOW));
         assert_eq!(version_of(r#"(kicad_pcb (title_block (version 3)) (version 8))"#), Some(8));
         assert_eq!(version_of("\n( kicad_pcb\t(\r\n version\n 20261031 ) )"), Some(NOW));
-        for none in ["", "(kicad_pcb", "(kicad_pcb)", "(kicad_pcb (version x))", "(kicad_pcb (version", "(kicad_pcb \"a\\", "(kicad_sch (version 5))", "kicad_pcb (version 5)"] {
+        for none in ["", "(kicad_pcb", "(kicad_pcb)", "(kicad_pcb (version x))", "(kicad_pcb (version", "(kicad_pcb \"a\\", "(kicad_sym (version 5))", "kicad_pcb (version 5)"] {
             assert_eq!(version_of(none), None, "{none}");
         }
     }
@@ -193,6 +237,31 @@ mod tests {
         assert!(!fitted(said, TEN).is_err_and(|e| e.contains("geometric constraints")));
     }
     /// The stroke of bold letters is 1.6 times the number from 20260826 on, and the number itself before.
+    #[test]
+    #[ignore = "requires KICAD_BLOOD_CLI"]
+    fn sheets_are_changed_for_one_another() {
+        let sheet = |version: i64| format!(r#"(kicad_sch (version {version}) (generator "eeschema") (uuid "00000000-0000-4000-8000-000000000001") (paper "A4") (lib_symbols) (label "NET" (at 50 50 0) (effects (font (size 1.27 1.27)) (justify left bottom)) (uuid "00000000-0000-4000-8000-000000000002")) (sheet_instances (path "/" (page "1"))))"#);
+        for (from, to, got) in [(20230121, NINE_SHEET, NINE_SHEET), (20211123, 20260306, 20260306), (20230121, SHEET_NOW, SHEET_NOW), (SHEET_NOW, 20260306, 20260306), (SHEET_NOW, NINE_SHEET, NINE_SHEET), (20260306, 20260306, 20260306), (NINE_SHEET, SHEET_NOW, NINE_SHEET)] {
+            let text = sheet_fitted(sheet(from), to).unwrap_or_else(|e| panic!("{from} for {to}: {e}"));
+            assert!(version_of(&text) == Some(got) && text.contains("\"NET\""), "{from} for {to}: {text}");
+        }
+        assert!(sheet_fitted(sheet(SHEET_NOW), 20231120).unwrap_err().contains("Upgrade File Format"));
+        assert!(sheet_fitted(sheet(SHEET_NOW + 1), SHEET_NOW).is_err());
+        assert_eq!(version_of(&upgraded(&sheet(20230121)).unwrap()), Some(SHEET_NOW));
+        assert_eq!(version_of(&upgraded(&bold(NINE, "0.3")).unwrap()), Some(NOW));
+    }
+    /// From KiCad 5 on: what is appended to a board needs no visit to an old KiCad.
+    #[test]
+    #[ignore = "requires KICAD_BLOOD_CLI"]
+    fn very_old_boards_are_changed_too() {
+        let old = r#"(kicad_pcb (version 20171130) (host pcbnew "5.1") (general (thickness 1.6)) (page A4) (layers (0 F.Cu signal) (31 B.Cu signal) (44 Edge.Cuts user)) (net 0 "") (net 1 GND)
+            (module R (layer F.Cu) (tedit 0) (tstamp 0) (at 5 5) (pad 1 smd rect (at 0 0) (size 1 1) (layers F.Cu) (net 1 GND))) (segment (start 0 0) (end 9 0) (width 0.2) (layer F.Cu) (net 1)))"#;
+        for to in [NOW, TEN, NINE] {
+            let (text, _) = fitted(old.into(), to).unwrap_or_else(|e| panic!("{to}: {e}"));
+            let tree = sexpr::parse(&text).unwrap();
+            assert!(era(version_of(&text).unwrap()) == era(to) && tree.all("footprint").count() == 1 && tree.all("segment").count() == 1, "{to}: {text}");
+        }
+    }
     #[test]
     #[ignore = "requires KICAD_BLOOD_CLI"]
     fn bold_letters_stay_as_thick() {

@@ -12,14 +12,22 @@ priv const ALIKE: f64 = 0.000002
 
 /// An area between two heights: a ring around it, then its holes. One that cuts takes away from all that are not `spared`.
 /// Where `grow` is told it cuts a cone around its one circle: `foot` wide at its low end, and wider by `grow` a millimetre upwards.
-pub struct Block { pub rings: Vec<Vec<kicad_geom.arcs.Side>>, pub low: f64, pub high: f64, pub cut: bool = false, pub spared: bool = false, pub foot: f64 = 0.0, pub grow: f64 = 0.0 }
+pub struct Block { pub rings: Vec<Vec<kicad_geom.arcs.Side>>, pub low: f64, pub high: f64, pub cut: bool = false, pub spared: bool = false, pub mouth: bool = false, pub foot: f64 = 0.0, pub grow: f64 = 0.0 }
 
 @derive(Copy)
 pub struct Spot { pub x: f64, pub y: f64, pub z: f64 }
 
+/// A point on a countersink where it crosses an extruded wall.
+@derive(Copy)
+pub struct Trim { pub x: f64, pub y: f64, pub apex: f64, pub grow: f64 }
+
+pub fn Trim.height(c: Trim, x: f64, y: f64) -> f64 {
+    c.apex + std.f64.hypot(x - c.x, y - c.y) / c.grow
+}
+
 /// Level edges run along `side`, upright ones go from the first spot up to the second.
 @derive(Copy)
-pub struct Edge { pub a: u64, pub b: u64, pub side: kicad_geom.arcs.Side, pub upright: bool = false }
+pub struct Edge { pub a: u64, pub b: u64, pub side: kicad_geom.arcs.Side, pub upright: bool = false, pub trim: Option<Trim> = .None }
 
 /// `flat` faces look up or down, the others are walls along `side` that look to its right.
 /// Seen from outside the first loop runs against the clock and holes with it.
@@ -695,7 +703,7 @@ fn coned(blocks: [Block]) -> (Vec<Block>, Vec<Cone>) fails { Tangled } {
     let out: Vec<Block> = []
     let whole: Vec<Cone> = []
     for b in blocks {
-        if b.grow == 0.0 { out.push(Block { rings: b.rings.clone(), low: b.low, high: b.high, cut: b.cut, spared: b.spared }); continue }
+        if b.grow == 0.0 { out.push(Block { rings: b.rings.clone(), low: b.low, high: b.high, cut: b.cut, spared: b.spared, mouth: b.mouth }); continue }
         let c = b.rings[0][0]
         whole.push(Cone { x: c.cx, y: c.cy, low: b.low, high: b.high, foot: std.f64.max(b.foot, 0.0), head: std.f64.max(b.foot + b.grow * (b.high - b.low), 0.0), flat: 0.0 })
     }
@@ -823,8 +831,215 @@ fn coned(blocks: [Block]) -> (Vec<Block>, Vec<Cone>) fails { Tangled } {
     (out, cones)
 }
 
+// A cone crossing a slot leaves a patch on each side. Arrange the footprint
+// of its mouth first, then lift the two patches onto the conical surface.
+@derive(Copy)
+struct Mouth { cone: Trim, rim: f64, base: f64, radius: f64, inner: f64, floor: f64, clipped: bool = false }
+
+priv fn slotted(blocks: [Block], tool: Block) -> Option<Mouth> {
+    let axis = tool.rings[0][0]
+    let c = Trim { x: axis.cx, y: axis.cy, apex: tool.low - tool.foot / tool.grow, grow: tool.grow }
+    let top = tool.grow > 0.0
+    let rim = if top { -1e300f64 } else { 1e300f64 }
+    let floor = -rim
+    for b in blocks {
+        if b.cut || b.spared { continue }
+        floor = if top { std.f64.min(floor, b.low) } else { std.f64.max(floor, b.high) }
+        rim = if top { std.f64.max(rim, b.high) } else { std.f64.min(rim, b.low) }
+    }
+    if rim < tool.low || rim > tool.high { return .None }
+    let radius = (rim - c.apex) * c.grow
+    for b in blocks {
+        if !b.cut || b.grow != 0.0 || b.low > rim || b.high < rim { continue }
+        for ring in b.rings {
+            if ring.len() != 4 { continue }
+            let arcs: Vec<kicad_geom.arcs.Side> = []
+            for side in ring { if side.turn != 0 { arcs.push(side) } }
+            if arcs.len() != 2 { continue }
+            let (a, d) = (arcs[0], arcs[1])
+            if std.f64.abs(a.r - d.r) > SNAP || std.f64.hypot((a.cx + d.cx) / 2.0 - c.x, (a.cy + d.cy) / 2.0 - c.y) > SNAP { continue }
+            let end = a.r + std.f64.hypot(a.cx - c.x, a.cy - c.y)
+            if radius <= a.r + SNAP || radius >= end - SNAP { continue }
+            let base = c.apex + a.r / c.grow
+            if base <= b.low || base >= b.high || base < tool.low || base > tool.high { continue }
+            // A thin copper layer has two different openings. Lay out
+            // their difference halfway through it, then lift both rims.
+            let inner = (floor - c.apex) * c.grow
+            if inner > a.r + SNAP {
+                return .Some(Mouth { cone: c, rim, base: (rim + floor) / 2.0, radius, inner, floor })
+            }
+            return .Some(Mouth { cone: c, rim, base, radius, inner: 0.0, floor })
+        }
+    }
+    // A board edge or the outline of a land can interrupt a circular
+    // opening without interrupting the drilled hole underneath it.
+    let bore = 0.0
+    let crosses = false
+    for b in blocks {
+        if b.grow != 0.0 || b.spared || b.low > rim || b.high < rim { continue }
+        for ring in b.rings { for side in ring {
+            if is_whole(side) && std.f64.hypot(side.cx-c.x,side.cy-c.y) < SNAP {
+                if b.cut { bore = std.f64.max(bore,side.r) }
+                continue
+            }
+            let (near,far) = reach(side,c.x,c.y)
+            if near < radius - SNAP && far > radius + SNAP { crosses = true }
+        } }
+    }
+    if crosses && bore < radius - SNAP {
+        let inner = (floor-c.apex)*c.grow
+        if inner > bore + SNAP {
+            return .Some(Mouth { cone: c, rim, base: (rim+floor)/2.0, radius, inner, floor, clipped: true })
+        }
+        let base = c.apex + bore/c.grow
+        if bore > SNAP && base >= tool.low && base <= tool.high {
+            return .Some(Mouth { cone: c, rim, base, radius, inner: 0.0, floor, clipped: true })
+        }
+    }
+    .None
+}
+
+fn Mouth.on_rim(m: Mouth, side: kicad_geom.arcs.Side, radius: f64) -> bool {
+    radius > 0.0 && side.turn != 0 && std.f64.abs(side.r - radius) < SNAP && std.f64.hypot(side.cx - m.cone.x, side.cy - m.cone.y) < SNAP
+}
+
+// Put the angular origin of a trimmed cone on an actual vertex of
+// both boundaries. Split the neighbouring planar wall at the same point.
+priv fn split_ray(m: Mouth, mut bits: Vec<Bit>, mut spots: Places) {
+    let c = m.cone
+    let ray = kicad_geom.arcs.Side { ax: c.x, ay: c.y, bx: c.x+m.radius, by: c.y }
+    for i in 0..bits.len() {
+        let b = bits[i]
+        if !b.live { continue }
+        let hits: Vec<(f64,f64)> = []
+        meeting(b.side,ray,mut hits)
+        for (x,y) in hits {
+            if x <= c.x || x > c.x+m.radius+SNAP || where_on(b.side,x,y) is .None { continue }
+            let v = spots.id(x,y)
+            if v == b.a || v == b.b { continue }
+            bits[i].b = v
+            bits[i].side.bx = x
+            bits[i].side.by = y
+            bits.push(Bit { a: v, side: kicad_geom.arcs.Side { ax: x, ay: y, ..b.side }, ..b })
+            break
+        }
+    }
+}
+
+priv fn from_ray(ring: [(u64,bool)], m: Mouth, out: Shape) -> (u64,u64) fails { Tangled } {
+    for i in 0..ring.len() {
+        let (k,fwd) = ring[i]
+        let v = if fwd { out.edges[k].a } else { out.edges[k].b }
+        let p = out.spots[v]
+        if p.x > m.cone.x && std.f64.abs(p.y-m.cone.y) < SNAP { return (i,v) }
+    }
+    fail Tangled { why: "no common seam on the countersink" }
+}
+
+priv fn lift_mouth(m: Mouth, first: u64, mut own: Vec<Face>, mut keep: Vec<bool>, mut gone: Vec<bool>, mut stands: Vec<u64>, mut one: Map<u64,u64>, mut out: Shape) fails { Tangled } {
+    let top = m.cone.grow > 0.0
+    let count = 0u64
+    let z: Vec<f64> = []
+    for v in out.spots { z.push(v.z) }
+    for i in 0..own.len() {
+        if !keep[i] || own[i].grow != 0.0 || (own[i].loops.len() != 1 && !(m.clipped && own[i].flat && own[i].loops.len() == 2)) { continue }
+        let ring = own[i].loops[0].clone()
+        let h = z[out.edges[ring[0].0].a]
+        if !own[i].flat {
+            let inside = m.on_rim(own[i].side,m.inner)
+            let level = if inside { m.floor } else { m.rim }
+            if !inside && !m.on_rim(own[i].side,m.radius) || std.f64.abs(h - std.f64.min(level,m.base)) > SNAP { continue }
+            // A fused wall can have intermediate vertices along either
+            // upright. Find the circular edges by height, not position.
+            let rim = first
+            let base = first
+            let levels = 0u64
+            for (e,_) in ring {
+                let edge = out.edges[e]
+                if edge.upright { continue }
+                if std.f64.abs(z[edge.a] - m.base) <= SNAP { base = e }
+                else if std.f64.abs(z[edge.a] - level) <= SNAP { rim = e }
+                else { fail Tangled { why: "countersink from ${m.base} to $level meets a wall at ${z[edge.a]} (radius ${edge.side.r})" } }
+                levels += 1
+            }
+            if levels != 2 || rim == base { fail Tangled { why: "another cut splits the countersink wall" } }
+            stands[base - first] = rim - first
+            // The upright edges of the temporary cylinder shrink to points.
+            for (e, _) in ring {
+                let edge = out.edges[e]
+                if !edge.upright { continue }
+                let p = out.spots[edge.a]
+                let arc = out.edges[rim]
+                let q = out.spots[arc.a]
+                let target = if std.f64.hypot(p.x-q.x,p.y-q.y) < SNAP { arc.a } else { arc.b }
+                gone[e - first] = true
+                for v in [edge.a,edge.b] { if v != target { one.insert(v,target) } }
+            }
+            keep[i] = false
+            continue
+        }
+        if own[i].up != top || std.f64.abs(h - m.base) > SNAP { continue }
+        let crown: Option<kicad_geom.arcs.Side> = .None
+        for (e,_) in ring {
+            let side = out.edges[e].side
+            if m.on_rim(side,m.radius) { crown = .Some(side) }
+        }
+        let .Some(arc) = crown else { continue }
+        let annulus = own[i].loops.len() == 2
+        if annulus {
+            let hole = own[i].loops[1]
+            let (a,v) = from_ray(ring,m,out)?
+            let (b,w) = from_ray(hole,m,out)?
+            let (lo,hi) = if top { (w,v) } else { (v,w) }
+            let (p,q) = (out.spots[lo],out.spots[hi])
+            let seam = out.edges.len()
+            out.edges.push(Edge { a: lo, b: hi, upright: true, side: kicad_geom.arcs.Side { ax: p.x, ay: p.y, bx: q.x, by: q.y } })
+            stands.push(seam-first)
+            gone.push(false)
+            let joined: Vec<(u64,bool)> = []
+            for j in 0..ring.len() { joined.push(ring[(a+j)%ring.len()]) }
+            joined.push((seam,!top))
+            for j in 0..hole.len() { joined.push(hole[(b+j)%hole.len()]) }
+            joined.push((seam,top))
+            own[i].loops = [joined]
+        }
+        for (e,_) in ring {
+            let edge = out.edges[e]
+            for v in [edge.a, edge.b] {
+                let p = out.spots[v]
+                out.spots[v].z = m.cone.height(p.x,p.y)
+            }
+            if !m.on_rim(edge.side,m.radius) && !m.on_rim(edge.side,m.inner) { out.edges[e].trim = .Some(m.cone) }
+        }
+        own[i].flat = false
+        // On a plated bore the outer slot splits the rim into two arcs.
+        // Use one angular interval covering the whole patch, including
+        // the intervening trimmed edge on the outside of the plating.
+        let span = if arc.turn < 0 { arc } else { back(arc) }
+        let start = std.f64.atan2(span.by-m.cone.y, span.bx-m.cone.x)
+        let (left,right) = (start,start + std.f64.abs(sweep(span)))
+        for (e,_) in ring { for v in [out.edges[e].a,out.edges[e].b] {
+            let p = out.spots[v]
+            let angle = std.f64.atan2(p.y-m.cone.y,p.x-m.cone.x)
+            while angle < start - TURN/2.0 { angle += TURN }
+            while angle > start + TURN/2.0 { angle -= TURN }
+            left = std.f64.min(left,angle)
+            right = std.f64.max(right,angle)
+        } }
+        span.ax = m.cone.x + m.radius * std.f64.cos(right)
+        span.ay = m.cone.y + m.radius * std.f64.sin(right)
+        span.bx = m.cone.x + m.radius * std.f64.cos(left)
+        span.by = m.cone.y + m.radius * std.f64.sin(left)
+        own[i].side = if annulus { back(kicad_geom.arcs.hoop(m.cone.x,m.cone.y,m.radius)) } else { span }
+        own[i].z = m.rim
+        own[i].grow = m.cone.grow
+        count += 1
+    }
+    if !m.clipped && count != 2 { fail Tangled { why: "the slot does not divide the countersink in two" } }
+}
+
 /// Takes out what a cone leaves without a width: rings where it passes another circle, and its tip.
-priv fn folded(first_spot: u64, first_edge: u64, first_face: u64, mut lift: Vec<f64>, mut out: Shape) {
+priv fn folded(first_spot: u64, first_edge: u64, first_face: u64, mut lift: Vec<f64>, mouths: [Mouth], mut out: Shape) fails { Tangled } {
     let own: Vec<Face> = []
     for f in first_face..out.faces.len() { own.push(Face { ..out.faces[f] }) }
     out.faces.truncate(first_face)
@@ -846,6 +1061,8 @@ priv fn folded(first_spot: u64, first_edge: u64, first_face: u64, mut lift: Vec<
         let (a, b) = (root(mut stands, rings[0] - first_edge), root(mut stands, rings[1] - first_edge))
         stands[b] = a
     }
+    let one: Map<u64, u64> = Map.new()
+    for m in mouths { lift_mouth(m, first_edge, mut own, mut keep, mut gone, mut stands, mut one, mut out)? }
     let spots: Map<u64, u64> = Map.new()
     let named: Map<u64, u64> = Map.new()
     let old_spots: Vec<Spot> = []
@@ -855,7 +1072,6 @@ priv fn folded(first_spot: u64, first_edge: u64, first_face: u64, mut lift: Vec<
     out.spots.truncate(first_spot)
     out.edges.truncate(first_edge)
     // The two ends of what was folded are one spot.
-    let one: Map<u64, u64> = Map.new()
     for k in 0..edges { let r = root(mut stands, k); if r != k { one.insert(old_edges[k].a, old_edges[r].a) } }
     let left: Vec<f64> = []
     for f in 0..own.len() {
@@ -876,7 +1092,7 @@ priv fn folded(first_spot: u64, first_edge: u64, first_face: u64, mut lift: Vec<
                         if now == out.spots.len() { spots.insert(was, now); out.spots.push(old_spots[was - first_spot]) }
                         ends[i] = now
                     }
-                    out.edges.push(Edge { a: ends[0], b: ends[1], side: old_edges[k].side, upright: old_edges[k].upright })
+                    out.edges.push(Edge { a: ends[0], b: ends[1], ..old_edges[k] })
                 }
                 path.push((id, ahead))
             }
@@ -940,13 +1156,50 @@ priv fn wedge(bits: [Bit], fans: [Vec<(u64, bool)>], v: u64, n: u64, from_a: boo
 pub fn raised(blocks: [Block], mut out: Shape) fails { Tangled } {
     for b in blocks {
         if b.grow == 0.0 { continue }
-        let (all, cones) = coned(blocks)?
-        return raised_with(all, cones, mut out)?
+        let mouths: Vec<Mouth> = []
+        let cuts: Vec<Block> = []
+        for t in blocks {
+            if t.grow == 0.0 { cuts.push(t.clone()); continue }
+            if slotted(blocks, t) is .Some(m) {
+                // A fused pad and its plated bore change section at the
+                // underside of the land. The adjacent patches share a rim.
+                let stops: Vec<f64> = []
+                let top = t.grow > 0.0
+                for stock in blocks {
+                    if stock.cut || stock.spared { continue }
+                    let z = if top { stock.low } else { stock.high }
+                    if z <= std.f64.min(m.rim,m.base) + SNAP || z >= std.f64.max(m.rim,m.base) - SNAP { continue }
+                    if area_of(stock.rings).holds(m.cone.x,m.cone.y) { stops.push(z) }
+                }
+                std.slice.sort_f64(mut stops)
+                if !top { stops.reverse() }
+                stops.push(m.rim)
+                let part = m
+                for z in stops {
+                    let radius = (z - m.cone.apex) * m.cone.grow
+                    if radius <= part.inner + SNAP { continue }
+                    part.rim = z
+                    part.radius = radius
+                    if part.inner > 0.0 {
+                        part.base = (part.floor + z)/2.0
+                        cuts.push(Block { rings: [[kicad_geom.arcs.hoop(m.cone.x, m.cone.y, part.inner)]],
+                            low: if top { part.floor } else { part.base }, high: if top { part.base } else { part.floor }, cut: true, mouth: true })
+                    }
+                    mouths.push(part)
+                    cuts.push(Block { rings: [[kicad_geom.arcs.hoop(m.cone.x, m.cone.y, radius)]],
+                        low: if top { part.base } else { z }, high: if top { z } else { part.base }, cut: true, mouth: true })
+                    part.floor = z
+                    part.inner = radius
+                }
+            } else { cuts.push(t.clone()) }
+        }
+        let (all, cones) = coned(cuts)?
+        return raised_with(all, cones, mouths, mut out)?
     }
-    raised_with(blocks, [], mut out)?
+    raised_with(blocks, [], [], mut out)?
 }
 
-priv fn raised_with(blocks: [Block], cones: [Cone], mut out: Shape) fails { Tangled } {
+priv fn raised_with(blocks: [Block], cones: [Cone], mouths: [Mouth], mut out: Shape) fails { Tangled } {
     if blocks.is_empty() { return }
     let zs: Vec<f64> = []
     for b in blocks { zs.push(b.low); zs.push(b.high) }
@@ -979,20 +1232,34 @@ priv fn raised_with(blocks: [Block], cones: [Cone], mut out: Shape) fails { Tang
         // Solid that is spared, that is not, and what cuts, on the left and on the right.
         let (keep_l, add_l, cut_l) = (0u64, 0u64, 0u64)
         let (keep_r, add_r, cut_r) = (0u64, 0u64, 0u64)
+        let (mouth_l,mouth_r) = (0u64,0u64)
         // A piece that several blocks share is where one of them has it, which may be just beside the others.
         for k in grid.near(Frame { l: x - ALIKE, d: y - ALIKE, r: x + ALIKE, u: y + ALIKE }, frames, mut seen, n + 1) {
             let way = turns.lookup(k)
             let (l, r) = if way is .Some(w) && w != 0 { (w > 0, w < 0) } else if way is .Some(_) { continue } else { let h = areas[k].has(bits[n].side); (h, h) }
             let s = spans[k]
-            if blocks[k].cut { if l { cut_l |= s }; if r { cut_r |= s } }
+            if blocks[k].cut {
+                if l { cut_l |= s }
+                if r { cut_r |= s }
+                if blocks[k].mouth {
+                    if l { mouth_l |= s }
+                    if r { mouth_r |= s }
+                }
+            }
             else if blocks[k].spared { if l { keep_l |= s }; if r { keep_r |= s } }
             else { if l { add_l |= s }; if r { add_r |= s } }
         }
+        // Tracks are already clear of the true cone but can overlap its
+        // temporary cylindrical rim. Within the plated land the two pieces
+        // are one solid and must follow the same cut until the rim is lifted.
+        keep_l &= ~(mouth_l & add_l)
+        keep_r &= ~(mouth_r & add_r)
         bits[n].left = keep_l | add_l & ~cut_l
         bits[n].right = keep_r | add_r & ~cut_r
         if bits[n].left == bits[n].right { bits[n].live = false }
     }
     mend(mut bits, spots.at.len())
+    for m in mouths { if m.clipped { split_ray(m, mut bits, mut spots) } }
     let fans: Vec<Vec<(u64, bool)>> = []
     // The heights at which something level ends at a point.
     let used: Vec<u64> = Vec.filled(spots.at.len(), 0u64)
@@ -1004,6 +1271,22 @@ priv fn raised_with(blocks: [Block], cones: [Cone], mut out: Shape) fails { Tang
         let changes = (bits[n].left ^ bits[n].left << 1) | (bits[n].right ^ bits[n].right << 1)
         used[bits[n].a] |= changes
         used[bits[n].b] |= changes
+    }
+    // Keep a shared circular seam even where both sides of it have
+    // the same temporary radius. The two cylinders collapse onto it.
+    let seams: Map<u64,u64> = Map.new()
+    for m in mouths {
+        if m.inner == 0.0 { continue }
+        for n in 0..bits.len() {
+            if !bits[n].live || !m.on_rim(bits[n].side,m.inner) { continue }
+            for l in 1..layers {
+                if std.f64.abs(levels[l] - m.floor) > SNAP { continue }
+                let mask = 1u64 << l
+                used[bits[n].a] |= mask
+                used[bits[n].b] |= mask
+                seams.insert(n,(seams.lookup(n) ?? 0u64) | mask)
+            }
+        }
     }
     for v in 0..fans.len() { if fans[v].len() > 2 { fan(bits, mut fans[v]) } }
     let cone_of: Map<u64, u64> = Map.new()
@@ -1054,7 +1337,8 @@ priv fn raised_with(blocks: [Block], cones: [Cone], mut out: Shape) fails { Tang
             if bit(l, k) == bit(r, k) { k += 1; continue }
             let solid_left = bit(l, k)
             let top = k + 1
-            while top < layers && bit(l, top) == solid_left && bit(r, top) == !solid_left { top += 1 }
+            let seam = if seams.is_empty() { 0u64 } else { seams.lookup(n) ?? 0u64 }
+            while top < layers && bit(l, top) == solid_left && bit(r, top) == !solid_left && !bit(seam,top) { top += 1 }
             // Seen from outside the solid lies behind, so the wall runs to the right along its own direction.
             let (from, to) = if solid_left { (bits[n].a, bits[n].b) } else { (bits[n].b, bits[n].a) }
             let path: Vec<(u64, bool)> = [(build.along(bits, spots.at, n, k, mut out), solid_left)]
@@ -1074,7 +1358,7 @@ priv fn raised_with(blocks: [Block], cones: [Cone], mut out: Shape) fails { Tang
             k = top
         }
     }
-    if !cones.is_empty() { folded(first_spot, build.first_edge, build.first_face, mut lift, mut out) }
+    if !cones.is_empty() || !mouths.is_empty() { folded(first_spot, build.first_edge, build.first_face, mut lift, mouths, mut out)? }
     gather(build.first_edge, build.first_face, lift, mut out)?
 }
 
@@ -1184,7 +1468,30 @@ pub fn sheet(rings: [Vec<kicad_geom.arcs.Side>], z: f64, mut out: Shape, up: boo
 }
 
 /// What stands over or under the wall of a cone, which always looks to its middle.
+// Green's theorem for z = apex + r/g over the projected trimmed face.
+// Integrate (apex/2 + r/(3g)) (x dy - y dx) along its oriented boundary.
+priv fn patch_volume(shape: Shape, face: Face) -> f64 {
+    let whole = 0.0
+    let apex = face.z - face.side.r / face.grow
+    for ring in face.loops { for (e,ahead) in ring {
+        let s = shape.edges[e].side
+        let angle = sweep(s)
+        let sum = 0.0
+        for k in 0..65 {
+            let (x,y) = along(s,k.to_f64()/64.0)
+            let (dx,dy) = if s.turn == 0 { (s.bx-s.ax,s.by-s.ay) } else { (angle*(s.cy-y),angle*(x-s.cx)) }
+            let (u,v) = (x-face.side.cx,y-face.side.cy)
+            let weight = if k == 0 || k == 64 { 1.0 } else if k % 2 == 0 { 2.0 } else { 4.0 }
+            sum += weight * (apex/2.0 + std.f64.hypot(u,v)/(3.0*face.grow)) * (u*dy-v*dx)
+        }
+        whole += if ahead { sum/192.0 } else { -sum/192.0 }
+    } }
+    whole
+}
+
 priv fn under_cone(shape: Shape, face: Face) -> f64 {
+    if !is_whole(face.side) { return patch_volume(shape, face) }
+    for ring in face.loops { for (e,_) in ring { if shape.edges[e].trim is .Some(_) { return patch_volume(shape,face) } } }
     let top = face.z
     for ring in face.loops { for (e, _) in ring { top = std.f64.max(top, std.f64.max(shape.spots[shape.edges[e].a].z, shape.spots[shape.edges[e].b].z)) } }
     let (h, r, g) = (top - face.z, face.side.r, face.grow)
@@ -1350,4 +1657,86 @@ test "a cone over a track that crosses under it" {
     let s = Shape {}
     raised([Block { rings: [square(-2.0, -2.0, 4.0, 4.0)], low: 0.0, high: 1.0 }, Block { rings: [square(-3.0, -0.1, 6.0, 0.2)], low: 0.0, high: 0.2, spared: true }, cone(0.0, 0.0, 0.4, 1.0, 0.3, 0.9)], mut s)?
     assert s.solids.len() == 1 && near(volume(s, s.solids[0]), 16.0 + 0.4 * 0.2 - stump(0.6, 0.3, 0.9))
+}
+
+test "a countersink crosses both straight sides and both ends of a slot" {
+    let body = Block { rings: [square(-2.0,-2.0,4.0,4.0)], low: 0.0, high: 1.0 }
+    let slot = Block { rings: [[
+        kicad_geom.arcs.Side { ax: -0.4, ay: -0.4, bx: 0.4, by: -0.4 },
+        kicad_geom.arcs.Side { ax: 0.4, ay: -0.4, bx: 0.4, by: 0.4, cx: 0.4, cy: 0.0, r: 0.4, turn: 1 },
+        kicad_geom.arcs.Side { ax: 0.4, ay: 0.4, bx: -0.4, by: 0.4 },
+        kicad_geom.arcs.Side { ax: -0.4, ay: 0.4, bx: -0.4, by: -0.4, cx: -0.4, cy: 0.0, r: 0.4, turn: 1 }
+    ]], low: -1.0, high: 2.0, cut: true }
+    for tool in [cone(0.0,0.0,0.4,1.4,0.0,1.0), cone(0.0,0.0,-0.4,0.6,1.0,0.0)] {
+        let s = Shape {}
+        raised([body.clone(),slot.clone(),tool.clone()], mut s)?
+        assert s.solids.len() == 1
+        assert s.edges.filter({ e => e.trim is .Some(_) }).len() == 6
+        let v = volume(s,s.solids[0])
+        assert v < 16.0 - 0.64 - TURN*0.08 && v > 14.7
+        let thin = Shape {}
+        let low = if tool.grow > 0.0 { 0.98f64 } else { 0.0 }
+        raised([Block { low, high: low + 0.02, ..body.clone() },slot.clone(),tool.clone()], mut thin)?
+        assert thin.solids.len() == 1
+        assert thin.edges.filter({ e => e.trim is .Some(_) }).len() == 4
+        assert volume(thin,thin.solids[0]) > 0.28 && volume(thin,thin.solids[0]) < 0.30
+    }
+}
+
+/// Interpolate a trimmed edge in cubic spans. The solid writers use the
+/// same parameter for the space curve and its traces on the two surfaces.
+/// Each span passes through both ends and the two points at thirds.
+pub fn trim_poles(side: kicad_geom.arcs.Side, c: Trim, wall: Option<(f64,f64,f64,f64,f64)> = .None) -> Vec<Spot> {
+    let poles: Vec<Spot> = []
+    let spans = 64u64
+    for i in 0..spans {
+        let row: Vec<Spot> = []
+        for j in 0..4 {
+            let t = (i * 3 + j).to_f64() / (3 * spans).to_f64()
+            let (x,y) = along(side, if side.turn < 0 { 1.0 - t } else { t })
+            let z = c.height(x,y)
+            if wall is .Some(w) {
+                let angle = std.f64.atan2(y - w.1, x - w.0)
+                // On the periodic seam the endpoint belongs to the same
+                // branch as the interior of this trimmed edge.
+                let mid = along(side,0.5)
+                if std.f64.abs(angle) < 1e-12 && std.f64.abs(w.2-TURN/2.0) < 1e-12 {
+                    angle = if mid.1 < w.1 { TURN } else { 0.0 }
+                }
+                while angle < w.2 - TURN/2.0 { angle += TURN }
+                while angle > w.2 + TURN/2.0 { angle -= TURN }
+                row.push(Spot { x: angle, y: (z - w.3)*w.4, z: 0.0 })
+            } else { row.push(Spot { x,y,z }) }
+        }
+        if i == 0 { poles.push(row[0]) }
+        for j in 0..2 {
+            let (a,b,d,e) = (row[3*j],row[1+j],row[2-j],row[3-3*j])
+            poles.push(Spot {
+                x: (-5.0*a.x+18.0*b.x-9.0*d.x+2.0*e.x)/6.0
+                y: (-5.0*a.y+18.0*b.y-9.0*d.y+2.0*e.y)/6.0
+                z: (-5.0*a.z+18.0*b.z-9.0*d.z+2.0*e.z)/6.0
+            })
+        }
+        poles.push(row[3])
+    }
+    poles
+}
+
+test "a countersink clipped by a board edge or a rectangular pad" {
+    for tool in [cone(0.0,0.0,0.4,1.4,0.0,1.0), cone(0.0,0.0,-0.4,0.6,1.0,0.0)] {
+        let bore = Block { rings: [[kicad_geom.arcs.hoop(0.0,0.0,0.2)]], low: -1.0, high: 2.0, cut: true }
+        for x in [-2.0f64,-0.5] {
+            let body = Block { rings: [square(x,-2.0,2.5,4.0)], low: 0.0, high: 1.0 }
+            let s = Shape {}
+            raised([body,bore.clone(),tool.clone()],mut s)?
+            assert s.solids.len() == 1
+            let v = volume(s,s.solids[0])
+            assert std.f64.abs(v - 9.70855332) < 0.000001
+        }
+        let low = if tool.grow > 0.0 { 0.98f64 } else { 0.0 }
+        let pad = Block { rings: [square(-0.4,-1.0,0.8,2.0)], low, high: low+0.02 }
+        let s = Shape {}
+        raised([pad,bore.clone(),tool.clone()],mut s)?
+        assert s.solids.len() == 2
+    }
 }

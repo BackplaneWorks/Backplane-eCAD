@@ -10,6 +10,7 @@ const DIALOG: &str = "KiCad is showing a dialog; a new frame cannot be opened un
 const PATIENCE: Duration = Duration::from_secs(60);
 
 type Refused = (u8, String);
+const SUPERSEDED: &str = "Something else was selected meanwhile";
 
 fn refuse(request: IpcEnvelope, (status, why): Refused) {
     request.reply_ok(json!({"status": status, "error": why}));
@@ -40,16 +41,25 @@ struct Asked {
 
 /// The unit of a placed symbol has a pin of that number, as KiCad's `GetPin`.
 fn has_pin(sheet: &Sexpr, symbol: &Sexpr, unit: &str, number: &str) -> bool {
+    pins_of(sheet, symbol, unit).iter().any(|n| n == number)
+}
+
+/// The numbers of the pins that the unit of a placed symbol has.
+fn pins_of(sheet: &Sexpr, symbol: &Sexpr, unit: &str) -> Vec<String> {
     let name = symbol.get("lib_name").or(symbol.get("lib_id")).map(|n| n.arg(0)).unwrap_or_default();
     let drawn = sheet.get("lib_symbols").and_then(|l| l.all("symbol").find(|s| s.arg(0) == name));
     let Some(drawn) = drawn else {
-        return symbol.all("pin").any(|p| p.arg(0) == number);
+        return symbol.all("pin").map(|p| p.arg(0)).collect();
     };
-    drawn.all("symbol").any(|part| {
+    let of_unit = drawn.all("symbol").filter(|part| {
         let name = part.arg(0);
         let of = name.rsplitn(3, '_').nth(1).unwrap_or_default();
-        (of == "0" || of == unit) && part.all("pin").any(|p| p.get("number").is_some_and(|n| n.arg(0) == number))
-    })
+        of == "0" || of == unit
+    });
+    let mut out: Vec<String> = of_unit.flat_map(|part| part.all("pin")).filter_map(|p| Some(p.get("number")?.arg(0))).collect();
+    let mut seen = HashSet::new();
+    out.retain(|n| seen.insert(n.clone()));
+    out
 }
 
 /// A net as people write it: "GND" is also the local "/GND", and the other way round.
@@ -57,48 +67,30 @@ fn alike(net: &str, name: &str) -> bool {
     net == name || net.strip_prefix('/') == Some(name) || name.strip_prefix('/') == Some(net)
 }
 
-/// What gives a net its name can be on this sheet: a label, a power symbol or the part it is called after.
-fn may_name(sheet: &Sexpr, copy: &str, net: &str) -> bool {
-    let plain = find::plain(net);
-    let last = plain.rsplit('/').next().unwrap_or_default();
-    let says = |text: String| {
-        let text = find::plain(&text);
-        !text.is_empty() && (text == last || alike(&plain, &text) || plain.ends_with(&format!("/{text}")))
-    };
-    let after = plain.split_once("-(").map(|(_, part)| part);
-    sheet.items().iter().any(|item| match item.key() {
-        "label" | "global_label" | "hierarchical_label" => says(item.arg(0)),
-        "symbol" => {
-            let (reference, _) = placed(item, copy);
-            if reference.starts_with('#') {
-                item.all("property").any(|p| p.arg(0) == "Value" && says(p.arg(1)))
-            } else {
-                after.is_some_and(|a| a.strip_prefix(reference.as_str()).is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit())))
-            }
-        }
-        _ => false,
-    })
+/// The pins on this copy of a sheet that are on a net, as `on_net` says by symbol, reference and number:
+/// `<the symbol's UUID>.<number>`.
+/// Those of the power symbols among `on`, which have no reference of their own, are with them.
+fn pins_named(sheet: &Sexpr, project: &str, copy: &str, on_net: &dyn Fn(&str, &str, &str) -> bool, on: &[String]) -> Vec<String> {
+    let mut out = vec![];
+    for symbol in sheet.all("symbol") {
+        let (reference, unit) = placed(symbol, project, copy);
+        let Some(uuid) = symbol.get("uuid") else { continue };
+        let uuid = uuid.arg(0);
+        let power = reference.starts_with('#') && on.contains(&uuid);
+        let own = pins_of(sheet, symbol, &unit).into_iter().filter(|n| power || on_net(&uuid, &reference, n));
+        out.extend(own.map(|n| format!("{uuid}.{n}")));
+    }
+    out
 }
 
-/// The net can be on this sheet: by its name, by a pin on it, or by way of the sheets below, whose pins can have
-/// any other name than the net.
-fn may_have(sheet: &Sexpr, copy: &str, net: &str, pins: &[(String, String)]) -> bool {
-    may_name(sheet, copy, net)
-        || sheet.all("sheet").any(|below| below.get("pin").is_some())
-        || sheet.all("symbol").any(|symbol| {
-            let (reference, unit) = placed(symbol, copy);
-            pins.iter().any(|(part, number)| *part == reference && has_pin(sheet, symbol, &unit, number))
-        })
-}
-
-/// The reference and the unit of a symbol on one copy of its sheet.
-fn placed(symbol: &Sexpr, copy: &str) -> (String, String) {
-    let mut paths = symbol.get("instances").into_iter().flat_map(|i| i.all("project")).flat_map(|p| p.all("path"));
-    let own = paths.find(|p| p.arg(0) == copy);
-    let of = |key: &str| own.and_then(|p| p.get(key)).or(symbol.get(key)).map(|v| v.arg(0));
-    let reference = own.and_then(|p| p.get("reference")).map(|r| r.arg(0));
+/// The reference and the unit of a symbol on one copy of its sheet, as the editor shows them: where the symbol has no
+/// entry for that copy, those of the nearest one.
+fn placed(symbol: &Sexpr, project: &str, copy: &str) -> (String, String) {
+    let entry = crate::engine::reference_unit(symbol, project, Some(copy));
+    let (reference, unit) = entry.map_or((None, None), |(reference, unit)| (Some(reference), unit));
     let reference = reference.or_else(|| symbol.all("property").find(|p| p.arg(0) == "Reference").map(|p| p.arg(1)));
-    (reference.unwrap_or_default(), of("unit").unwrap_or_else(|| "1".into()))
+    let unit = unit.map(|u| u.to_string()).or_else(|| symbol.get("unit").map(|u| u.arg(0)));
+    (reference.unwrap_or_default(), unit.unwrap_or_else(|| "1".into()))
 }
 
 /// What a host names in `SelectItems`.
@@ -122,6 +114,40 @@ impl Answer {
     }
 }
 
+impl Named {
+    fn is_empty(&self) -> bool {
+        [&self.references, &self.nets, &self.pins, &self.ids].iter().all(|n| n.is_empty())
+    }
+}
+/// What stands out on a sheet: the items in their order, the pins or pads, and what is lit.
+pub(super) type Hosted = (Vec<u64>, String, super::LitFor);
+/// For which request, the file and the copy that were on show before, and what is chosen where it is now.
+pub(super) type Went = (u64, (PathBuf, String), Chosen);
+
+/// A request to select on its way through the panes.
+struct Turn {
+    /// Only the newest one in a schematic goes on.
+    number: u64,
+    /// The panes to ask when this one has nothing of it, and the first of all again in the end. Until then a pane
+    /// without it stays as it is.
+    after: Vec<Entity<KicadBloodPane>>,
+    /// What was chosen in the schematic of each pane when the request came: a person's choice since then stays.
+    seen: Vec<(EntityId, Chosen)>,
+}
+/// The schematic, the copy of its sheet, the items in their order, the pins, and what is lit.
+pub(super) type Chosen = (Option<PathBuf>, String, Vec<u64>, String, super::LitFor);
+
+/// Where the parts, pins and items that a host names are, by the places of the copies of sheets in the tree's order.
+struct Found {
+    places: Vec<(PathBuf, String)>,
+    hits: Vec<(usize, String)>,
+    by_id: Vec<(usize, String)>,
+    answer: Answer,
+    /// The sheet to show, and the one to show when no net says another.
+    asked: Option<usize>,
+    last: Option<usize>,
+}
+
 /// The copy that a host calls `path`: KiCad's path of it, or `/` for the first sheet.
 fn copy_named(places: &[(PathBuf, String)], copies: &[(String, &Sexpr)], path: &str) -> Option<usize> {
     let path = if path.len() > 1 { path.trim_end_matches('/') } else { path };
@@ -130,13 +156,13 @@ fn copy_named(places: &[(PathBuf, String)], copies: &[(String, &Sexpr)], path: &
 
 /// The parts and pins named on each copy of the sheets, by the place of the copy in `copies`, and the items named
 /// by their ids. KiCad has the nets between them.
-fn look_up(copies: &[(String, &Sexpr)], named: &Named, answer: &mut Answer) -> [Vec<(usize, String)>; 2] {
+fn look_up(project: &str, copies: &[(String, &Sexpr)], named: &Named, answer: &mut Answer) -> [Vec<(usize, String)>; 2] {
     let (mut hits, mut by_id) = (vec![], vec![]);
     let parts = |reference: &str| -> Vec<(usize, &Sexpr, String, String)> {
         let mut out = vec![];
         for (at, (copy, sheet)) in copies.iter().enumerate() {
             for symbol in sheet.all("symbol") {
-                let (own, unit) = placed(symbol, copy);
+                let (own, unit) = placed(symbol, project, copy);
                 if own == reference && let Some(uuid) = symbol.get("uuid") {
                     out.push((at, symbol, unit, uuid.arg(0)));
                 }
@@ -187,7 +213,7 @@ struct Look {
 
 impl Sheet {
     /// The footprint of that reference, the first when several have it.
-    fn footprint(&mut self, reference: &str) -> Option<u64> {
+    pub(super) fn footprint(&mut self, reference: &str) -> Option<u64> {
         let is = |s: &mut Self, id: u64| s.doc.kind(id).is_ok_and(|k| k.0 == "footprint")
             && s.doc.properties(id).is_ok_and(|p| p.iter().any(|f| f.0 == "Reference" && f.1 == reference));
         if let Ok(id) = self.doc.find(reference) && is(self, id) {
@@ -198,12 +224,22 @@ impl Sheet {
         ids.dedup();
         ids.into_iter().find(|&id| is(self, id))
     }
+    /// The pins or pads that are chosen without their part.
+    fn pins_chosen(&self) -> String {
+        self.children.iter().map(|c| format!("{:?} ", c.address)).collect()
+    }
+    fn standing_out(&self) -> Hosted {
+        (self.tools.ordered(), self.pins_chosen(), self.lit_for.clone())
+    }
     /// Selects these and has the nets stand out, both instead of what was, and returns where they are.
-    fn point_out(&mut self, items: Vec<Address>, nets: &[String]) -> Result<Option<Rect>, String> {
+    pub(super) fn point_out(&mut self, items: Vec<Address>, nets: &[String]) -> Result<Option<Rect>, String> {
         self.select(items)?;
         self.scene.selected = self.tools.selection.iter().copied().collect();
         let lit = self.lit_by(nets)?;
         self.light(lit);
+        // Also instead of what still waited for the names.
+        self.lit_later = None;
+        self.lit_for = (nets.iter().cloned().collect(), Default::default());
         let pins = self.children.iter().map(|c| c.bounds).reduce(shared::union);
         let lit = if nets.is_empty() { None } else { self.scene.lit_bounds() };
         Ok([self.scene.selection_bounds(), pins, lit].into_iter().flatten().reduce(shared::union))
@@ -250,8 +286,8 @@ impl KicadBloodPane {
         self.spice_sim.is_open = simulator;
         over
     }
-    fn at_work(&self, mode: EditorMode) -> bool {
-        self.plan_hand.is_some() && mode == EditorMode::Pcb || self.sheets.get(&mode).is_some_and(|s| s.tools.busy() || s.tools.turning().is_some())
+    pub(super) fn at_work(&self, mode: EditorMode) -> bool {
+        self.plan_hand.is_some() && mode == EditorMode::Pcb || self.sheets.get(&mode).is_some_and(|s| s.tools.busy() || s.tools.turning().is_some() || s.sketching())
     }
     /// The one Gerber view to be shown: the first there is (shown or parked).
     fn gerbers(&self, cx: &App) -> Option<(Entity<GerbView>, bool, Frame)> {
@@ -259,6 +295,33 @@ impl KicadBloodPane {
             let frame = gerber_frame(view.read(cx), view.entity_id(), shown);
             (view, shown, frame)
         })
+    }
+
+    /// A Gerber viewer that is not on the screen yet, with these files or empty.
+    fn new_gerbers(&mut self, files: &[PathBuf], cx: &mut Context<Self>) -> (Entity<GerbView>, Vec<String>, Vec<(String, String)>) {
+        let (view, loaded, errors) = GerbView::open_files_entity(files, cx);
+        let (theme, unit) = (self.theme, self.ui.status_bar.unit());
+        view.update(cx, |v, cx| {
+            v.set_theme(theme, cx);
+            v.set_unit(unit, cx);
+        });
+        let id = view.entity_id();
+        cx.subscribe(&view, move |this, _, GerbViewEvent::Open { path, beside }: &GerbViewEvent, cx| {
+            this.open_from(id, path.clone(), *beside, cx);
+        })
+        .detach();
+        cx.observe(&view, |_, _, cx| cx.notify()).detach();
+        (view, loaded, errors)
+    }
+    fn bring_up(&self, view: &Entity<GerbView>, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let (group, at, id) = (self.group.clone(), self.group.active.get(), view.entity_id());
+        let leaf = Leaf::Guest(Rc::new(view.clone()));
+        window.defer(cx, move |window, cx| {
+            group.put(at, false, leaf, cx);
+            if focus {
+                group.focus(id, window, cx);
+            }
+        });
     }
 
     pub(super) fn route_open_gerbers(&mut self, request: IpcEnvelope, window: &mut Window, cx: &mut Context<Self>) {
@@ -295,23 +358,9 @@ impl KicadBloodPane {
                 (gerber_frame(view.read(cx), view.entity_id(), now_shown), loaded, errors)
             }
             None => {
-                let (view, loaded, errors) = GerbView::open_files_entity(&files, cx);
-                let theme = self.theme;
-                view.update(cx, |v, cx| v.set_theme(theme, cx));
-                let id = view.entity_id();
-                cx.subscribe(&view, move |this, _, GerbViewEvent::Open { path, beside }: &GerbViewEvent, cx| {
-                    this.open_from(id, path.clone(), *beside, cx);
-                })
-                .detach();
-                cx.observe(&view, |_, _, cx| cx.notify()).detach();
+                let (view, loaded, errors) = self.new_gerbers(&files, cx);
                 if show {
-                    let group = self.group.clone();
-                    let at = group.active.get();
-                    let leaf = Leaf::Guest(Rc::new(view.clone()));
-                    window.defer(cx, move |window, cx| {
-                        group.put(at, false, leaf, cx);
-                        group.focus(id, window, cx);
-                    });
+                    self.bring_up(&view, true, window, cx);
                 } else {
                     self.group.park_gerbview(view.clone(), cx);
                 }
@@ -1220,7 +1269,15 @@ impl KicadBloodPane {
         }
         let Some(mode) = page(kind) else {
             let Some((view, shown, mut frame)) = self.gerbers(cx) else {
-                return refuse(request, (9, "KiCad did not open the frame: open a Gerber file first".into()));
+                // As in KiCad it comes up empty.
+                if self.modal() {
+                    return refuse(request, (7, DIALOG.into()));
+                }
+                let (view, ..) = self.new_gerbers(&[], cx);
+                self.bring_up(&view, focus, window, cx);
+                let frame = gerber_frame(view.read(cx), view.entity_id(), true);
+                cx.notify();
+                return request.reply_ok(json!({"status": 0, "frame": frame}));
             };
             if !shown && self.modal() {
                 return refuse(request, (7, DIALOG.into()));
@@ -1244,7 +1301,7 @@ impl KicadBloodPane {
         };
         let asked = Asked { kind, mode, document: words("document"), item: words("item"), focus };
         match self.home_of(kind, mode, cx) {
-            Some(peer) => window.defer(cx, move |window, cx| peer.update(cx, |p, cx| p.show_frame(request, asked, window, cx))),
+            Some(peer) => self.group.in_window_of(peer.entity_id(), window, cx, move |window, cx| peer.update(cx, |p, cx| p.show_frame(request, asked, window, cx))),
             None => self.show_frame(request, asked, window, cx),
         }
     }
@@ -1371,7 +1428,7 @@ impl KicadBloodPane {
             return Ok(());
         }
         let named = Named { references: vec![item.to_owned()], ..Default::default() };
-        let answer = self.select_on_sheets(&named, "", &Look { zoom: false, at: None, within: None })?;
+        let answer = self.select_on_sheets(&named, "", &Look { zoom: false, at: None, within: None }, false)?.ok_or(LOST)?;
         if !answer.lost.references.is_empty() {
             return Err(format!("Not in the schematic: {item}"));
         }
@@ -1398,15 +1455,56 @@ impl KicadBloodPane {
     pub(super) fn route_select(&mut self, request: IpcEnvelope, window: &mut Window, cx: &mut Context<Self>) {
         let IpcCommand::Raw { params, .. } = &request.command else { unreachable!() };
         let kind = params["kind"].as_u64().unwrap_or(0);
-        let place = page(kind).and_then(|mode| self.pane_with(mode, cx));
-        match place {
-            Some(Some(peer)) => window.defer(cx, move |_, cx| peer.update(cx, |p, cx| p.select_items(request, kind, cx))),
-            Some(None) => self.select_items(request, kind, cx),
+        let mut panes = page(kind).map_or(vec![], |mode| self.panes_with(mode, cx));
+        if panes.is_empty() {
             // KiCad's answer when no editor takes the request.
-            None => refuse(request, (5, "no such editor is open".into())),
+            return refuse(request, (5, "no such editor is open".into()));
         }
+        // What was asked for before and still waits for its nets does not come after this, in no pane.
+        if kind != 1 {
+            self.group.asked.set(self.group.asked.get() + 1);
+            // A pane that it has taken to another sheet goes back first.
+            self.back_from_search(None, cx);
+            for other in self.other_panes() {
+                other.update(cx, |p, cx| p.back_from_search(None, cx));
+            }
+        }
+        let first = panes.remove(0);
+        // With no names nothing can be missing.
+        let nameless = ["references", "nets", "pins", "ids"].iter().all(|key| params[*key].as_array().is_none_or(|n| n.is_empty()));
+        if nameless {
+            panes.clear();
+        } else if !panes.is_empty() {
+            panes.push(first.clone());
+        }
+        let seen = panes.iter().map(|p| (p.entity_id(), if p.entity_id() == self.id() { self.chosen_on_sheet() } else { p.read(cx).chosen_on_sheet() })).collect();
+        let turn = Turn { number: self.group.asked.get(), after: panes, seen };
+        if first.entity_id() == self.id() {
+            return self.select_items(request, kind, turn, cx);
+        }
+        window.defer(cx, move |_, cx| first.update(cx, |p, cx| p.select_items(request, kind, turn, cx)));
     }
-    fn select_items(&mut self, request: IpcEnvelope, kind: u64, cx: &mut Context<Self>) {
+    /// The panes that have this editor in the order of `pane_with`: those that show it first, and among them the one
+    /// the person is in.
+    fn panes_with(&self, mode: EditorMode, cx: &mut Context<Self>) -> Vec<Entity<Self>> {
+        let active = self.group.active.get();
+        let rank = |pane: &Self, id| (pane.sheets.contains_key(&mode) || pane.libraries.contains_key(&mode)).then(|| (pane.mode() == mode, id == active));
+        let own = rank(self, self.id()).map(|r| (r, cx.entity()));
+        let mut all: Vec<_> = own.into_iter().chain(self.other_panes().into_iter().rev().filter_map(|p| Some((rank(p.read(cx), p.entity_id())?, p)))).collect();
+        all.sort_by_key(|p| std::cmp::Reverse(p.0));
+        all.into_iter().map(|p| p.1).collect()
+    }
+    /// The next pane that is still there takes the request.
+    fn hand_on(&self, request: IpcEnvelope, kind: u64, mut turn: Turn, cx: &mut Context<Self>) {
+        let open = self.group.editors();
+        turn.after.retain(|p| open.contains(p));
+        if turn.after.is_empty() {
+            return refuse(request, (5, "the editor was closed".into()));
+        }
+        let next = turn.after.remove(0);
+        cx.defer(move |cx| next.update(cx, |p, cx| p.select_items(request, kind, turn, cx)));
+    }
+    fn select_items(&mut self, request: IpcEnvelope, kind: u64, turn: Turn, cx: &mut Context<Self>) {
         let IpcCommand::Raw { params, .. } = &request.command else { unreachable!() };
         let mode = if kind == 1 { EditorMode::Pcb } else { EditorMode::Schematic };
         if self.modal() || self.at_work(mode) {
@@ -1419,21 +1517,243 @@ impl KicadBloodPane {
             at: serde_json::from_value(params["at"].clone()).ok(),
             within: serde_json::from_value(params["within"].clone()).ok(),
         };
-        let done = if kind == 1 { self.select_on_board(&named, &look) } else { self.select_on_sheets(&named, params["sheet"].as_str().unwrap_or_default(), &look) };
-        // The host is not told of what it selected itself.
-        if let Some(sheet) = self.sheets.get(&mode) {
-            self.chosen.insert(mode, sheet.tools.ordered());
+        let wanted = params["sheet"].as_str().unwrap_or_default().to_owned();
+        if kind != 1 {
+            let now = self.chosen_on_sheet();
+            if self.group.asked.get() != turn.number || turn.seen.iter().any(|(pane, was)| *pane == self.id() && *was != now) {
+                return refuse(request, (9, SUPERSEDED.into()));
+            }
+            if !named.nets.is_empty() {
+                return self.select_later(request, kind, named, wanted, look, turn, cx);
+            }
         }
+        let only_if = !turn.after.is_empty();
+        let done = if kind == 1 { self.select_on_board(&named, &look, only_if) } else { self.select_on_sheets(&named, &wanted, &look, only_if) };
+        self.done(request, kind, done.map_err(|why| (9, why)), turn, cx);
+    }
+    /// Answers, or lets the next pane look when there was nothing here or it could not be looked up.
+    fn done(&mut self, request: IpcEnvelope, kind: u64, done: Result<Option<Answer>, Refused>, turn: Turn, cx: &mut Context<Self>) {
+        match done {
+            Ok(Some(answer)) => self.selected(request, kind, Ok(answer), cx),
+            Ok(None) => self.hand_on(request, kind, turn, cx),
+            Err((9, why)) if !turn.after.is_empty() && why != SUPERSEDED => self.hand_on(request, kind, turn, cx),
+            Err(why) => refuse(request, why),
+        }
+    }
+    /// Back to the sheet that was on show before a host's search, unless something was chosen since or another request
+    /// than this one went on.
+    fn back_from_search(&mut self, number: Option<u64>, cx: &mut Context<Self>) {
+        const MODE: EditorMode = EditorMode::Schematic;
+        let Some((_, from, chosen)) = self.names.went.take_if(|w| number.is_none_or(|n| n == w.0)) else { return };
+        if self.modal() || self.at_work(MODE) || self.chosen_on_sheet() != chosen {
+            return;
+        }
+        let now = self.hierarchy.active_path.clone();
+        let back = self.show_copy_at(&from, &now);
+        self.say(back);
+        self.told(MODE);
+        if self.mode() == MODE {
+            self.sync();
+        }
+        cx.notify();
+    }
+    /// What a host selected before goes, also from sheets that are not on show, unless it was changed there since.
+    /// Whether that was so on the one on show.
+    fn drop_hosted(&mut self, mode: EditorMode, shown: bool) -> bool {
+        let hosted = &mut self.names.hosted;
+        let mut drop = |sheet: &mut Sheet| {
+            let Some((_, was)) = hosted.remove(sheet.doc.path()) else { return false };
+            if sheet.standing_out() != was || sheet.point_out(vec![], &[]).is_err() {
+                return false;
+            }
+            if mode == EditorMode::Pcb {
+                sheet.highlight_mem.highlight_explicit_many(&[]);
+            }
+            true
+        };
+        if mode == EditorMode::Schematic {
+            self.parked_schematics.values_mut().for_each(|s| _ = drop(s));
+        }
+        shown && self.sheets.get_mut(&mode).is_some_and(drop)
+    }
+    /// Before each drawing: what a host selected goes when another copy of its sheet is on show, before a person can
+    /// choose something there, and when it could not go before for the tool in hand.
+    pub(super) fn end_hosted(&mut self) {
+        for mode in [EditorMode::Pcb, EditorMode::Schematic] {
+            let over = self.names.over.contains(&mode);
+            let Some(sheet) = self.sheets.get(&mode) else { continue };
+            let moved = self.names.hosted.get(sheet.doc.path()).is_some_and(|h| h.0 != events::told_on(mode, sheet, &self.hierarchy));
+            if !over && !moved || self.modal() || self.at_work(mode) {
+                continue;
+            }
+            self.names.over.retain(|m| *m != mode);
+            if self.drop_hosted(mode, true) {
+                self.ui.layers.highlighted_net = None;
+                if over {
+                    self.told(mode);
+                }
+                if self.mode() == mode {
+                    self.sync();
+                }
+            }
+        }
+    }
+    /// The host's selection is in another pane now.
+    fn give_up_hosted(&mut self, mode: EditorMode, cx: &mut Context<Self>) {
+        let free = !self.modal() && !self.at_work(mode);
+        if !free && !self.names.over.contains(&mode) {
+            self.names.over.push(mode);
+        }
+        if !self.drop_hosted(mode, free) {
+            return;
+        }
+        self.ui.layers.highlighted_net = None;
+        self.told(mode);
+        if self.mode() == mode {
+            self.sync();
+        }
+        cx.notify();
+    }
+    fn selected(&mut self, request: IpcEnvelope, kind: u64, done: Result<Answer, Refused>, cx: &mut Context<Self>) {
+        let mode = if kind == 1 { EditorMode::Pcb } else { EditorMode::Schematic };
+        // The host is not told of what it selected itself.
+        self.told(mode);
         if self.mode() == mode {
             self.sync();
         }
         match done {
-            Ok(answer) => request.reply_ok(answer.say(kind)),
-            Err(why) => refuse(request, (9, why)),
+            Ok(answer) => {
+                self.names.over.retain(|m| *m != mode);
+                // With only the plan shown a board keeps what the person has chosen on it, but not what the host had.
+                let planning = mode == EditorMode::Pcb && self.ui.plan.is_open && self.ui.plan.alone;
+                if self.drop_hosted(mode, planning) {
+                    self.ui.layers.highlighted_net = None;
+                    self.told(mode);
+                    if self.mode() == mode {
+                        self.sync();
+                    }
+                }
+                if let Some(sheet) = self.sheets.get(&mode).filter(|_| !planning) {
+                    let on = events::told_on(mode, sheet, &self.hierarchy);
+                    self.names.hosted.insert(sheet.doc.path().to_path_buf(), (on, sheet.standing_out()));
+                }
+                for other in self.other_panes() {
+                    cx.defer(move |cx| other.update(cx, |p, cx| p.give_up_hosted(mode, cx)));
+                }
+                request.reply_ok(answer.say(kind));
+            }
+            Err(why) => refuse(request, why),
         }
         cx.notify();
     }
-    fn select_on_board(&mut self, named: &Named, look: &Look) -> Result<Answer, String> {
+    /// On which sheets nets are is read on another thread, and so are the names on the sheet that is shown for them.
+    /// The host gets its answer after that, also when something else has been selected by then.
+    fn select_later(&mut self, request: IpcEnvelope, kind: u64, named: Named, wanted: String, look: Look, turn: Turn, cx: &mut Context<Self>) {
+        let (number, only_if) = (turn.number, !turn.after.is_empty());
+        cx.spawn(async move |this, cx| {
+            let done = Self::select_nets(&this, number, request.until(), &named, &wanted, &look, only_if, cx).await;
+            let mut request = Some((request, turn));
+            let _ = this.update(cx, |p, cx| {
+                p.leave_net_list();
+                if matches!(done, Ok(Some(_))) {
+                    p.names.went.take_if(|w| w.0 == number);
+                } else {
+                    p.back_from_search(Some(number), cx);
+                }
+                let (request, turn) = request.take().unwrap();
+                p.done(request, kind, done, turn, cx);
+            });
+            if let Some((request, _)) = request {
+                refuse(request, (5, "the editor was closed".into()));
+            }
+        })
+        .detach();
+    }
+    async fn select_nets(this: &WeakEntity<Self>, number: u64, until: Instant, named: &Named, wanted: &str, look: &Look, only_if: bool, cx: &mut gpui::AsyncApp) -> Result<Option<Answer>, Refused> {
+        let failed = |why: String| (9, why);
+        let gone = |_| (5, "the editor was closed".to_owned());
+        let mut seen = this.update(cx, |p, _| p.show_active_copy().map(|()| p.chosen_on_sheet())).map_err(gone)?.map_err(failed)?;
+        for search in 0..5 {
+            let mut again = search == 0;
+            while !this.update(cx, |p, cx| p.still(number, until, &seen).and_then(|()| p.net_list_read(again, cx).map_err(failed))).map_err(gone)?? {
+                again = false;
+                cx.background_executor().timer(Duration::from_millis(15)).await;
+            }
+            let (found, nets, tries, read) = this.update(cx, |p, _| p.sheets_for(named, wanted)).map_err(gone)?.map_err(failed)?;
+            if only_if && found.answer.found.is_empty() {
+                return Ok(None);
+            }
+            // The list has more than can stand out on a sheet: a pin that nothing is connected to.
+            for (at, net) in tries {
+                seen = this.update(cx, |p, _| {
+                    p.still(number, until, &seen)?;
+                    let now = p.hierarchy.active_path.clone();
+                    let from = p.sheets.get(&EditorMode::Schematic).map(|s| (s.doc.path().to_path_buf(), now.clone()));
+                    // What the host selected there before does not come back.
+                    p.drop_hosted(EditorMode::Schematic, true);
+                    p.show_copy_at(&found.places[at], &now).map_err(failed)?;
+                    // The window can be drawn before the rest is done, and that would tell the host of this sheet.
+                    p.told(EditorMode::Schematic);
+                    let chosen = p.chosen_on_sheet();
+                    let from = p.names.went.take().filter(|w| w.0 == number).map(|w| w.1).or(from);
+                    p.names.went = from.map(|from| (number, from, chosen.clone()));
+                    Ok(chosen)
+                }).map_err(gone)??;
+                let mut again = true;
+                while !this.update(cx, |p, cx| p.still(number, until, &seen).and_then(|()| p.sheet_names_read(again, cx).map_err(failed))).map_err(gone)?? {
+                    again = false;
+                    cx.background_executor().timer(Duration::from_millis(15)).await;
+                }
+                let on = net.is_none_or(|net| this.update(cx, |p, _| {
+                    p.sheets.get_mut(&EditorMode::Schematic).is_some_and(|s| nets[net].iter().any(|n| s.doc.net_items(n).is_ok_and(|i| !i.is_empty())))
+                }).unwrap_or(false));
+                if on {
+                    break;
+                }
+            }
+            // A sheet may have been changed since the list was read, also in another pane: then it is all looked up again.
+            let mut found = Some((found, nets));
+            loop {
+                let done = this.update(cx, |p, cx| {
+                    p.still(number, until, &seen)?;
+                    let known = p.net_list_read(false, cx).map_err(failed)? && p.sheet_names_read(false, cx).map_err(failed)?;
+                    if !known {
+                        return Ok(None);
+                    }
+                    let same = p.net_list_marks() == read;
+                    let (found, nets) = found.take().unwrap();
+                    Ok(Some(if same { Some(p.stand_out(found, nets, look).map_err(failed)?) } else { None }))
+                }).map_err(gone)??;
+                match done {
+                    None => cx.background_executor().timer(Duration::from_millis(15)).await,
+                    Some(None) => break,
+                    Some(Some(answer)) => return Ok(Some(answer)),
+                }
+            }
+        }
+        Err((9, "The schematic was changed again and again meanwhile".into()))
+    }
+    /// What is shown and chosen in the schematic.
+    fn chosen_on_sheet(&self) -> Chosen {
+        let (items, pins, lit) = self.sheets.get(&EditorMode::Schematic).map(|s| (s.tools.ordered(), s.pins_chosen(), s.lit_for.clone())).unwrap_or_default();
+        (self.hierarchy.tree.as_ref().map(|t| t.root_file.clone()), self.hierarchy.active_path.clone(), items, pins, lit)
+    }
+    /// Whether what a host asked for as the `number`th can go on.
+    fn still(&mut self, number: u64, until: Instant, seen: &Chosen) -> Result<(), Refused> {
+        if self.modal() || self.at_work(EditorMode::Schematic) {
+            return Err((7, actions::OCCUPIED.into()));
+        }
+        if self.group.asked.get() != number || self.chosen_on_sheet() != *seen {
+            return Err((9, SUPERSEDED.into()));
+        }
+        // The host does not wait for ever, and nothing is selected for it after that.
+        if Instant::now() > until {
+            return Err((9, "The nets could not be looked up in time".into()));
+        }
+        Ok(())
+    }
+    /// `None` when nothing of it is there and it is only to be selected if something is.
+    fn select_on_board(&mut self, named: &Named, look: &Look, only_if: bool) -> Result<Option<Answer>, String> {
         // The plan has the selection while only it is shown.
         let planning = self.ui.plan.is_open && self.ui.plan.alone;
         let sheet = self.sheets.get_mut(&EditorMode::Pcb).ok_or(LOST)?;
@@ -1448,18 +1768,13 @@ impl KicadBloodPane {
             }
         }
         for name in &named.pins {
-            let pad = name.rsplit_once('.').and_then(|(part, number)| {
+            let pads = name.rsplit_once('.').and_then(|(part, number)| {
                 let part = sheet.footprint(part)?;
-                let address = format!("{}.{number}", sheet.doc.uuid(part).ok()?);
-                sheet.doc.child(&address).is_ok().then_some(address)
+                sheet.doc.with_number(part, number).ok()
             });
-            match pad {
-                Some(pad) => {
-                    items.push(Address::Name(pad));
-                    answer.found.pins.push(name.clone());
-                }
-                None => answer.lost.pins.push(name.clone()),
-            }
+            let pads = pads.unwrap_or_default();
+            if pads.is_empty() { &mut answer.lost.pins } else { &mut answer.found.pins }.push(name.clone());
+            items.extend(pads.into_iter().map(Address::Id));
         }
         for name in &named.nets {
             let on = !name.is_empty() && !sheet.doc.net_items(name)?.is_empty();
@@ -1474,92 +1789,131 @@ impl KicadBloodPane {
             }
             if there { &mut answer.found.ids } else { &mut answer.lost.ids }.push(id.clone());
         }
+        if only_if && answer.found.is_empty() {
+            return Ok(None);
+        }
         let nets = &answer.found.nets;
         if planning {
             let order = sheet.tools.ordered();
-            let was = (sheet.scene.selected.clone(), sheet.children.clone(), sheet.scene.highlighted.clone(), sheet.scene.lit_nets.clone());
+            let was = (sheet.scene.selected.clone(), sheet.children.clone(), sheet.scene.highlighted.clone(), sheet.scene.lit_nets.clone(), sheet.lit_for.clone());
             let bounds = sheet.point_out(items, nets);
-            (sheet.scene.selected, sheet.children, sheet.scene.highlighted, sheet.scene.lit_nets) = was;
+            (sheet.scene.selected, sheet.children, sheet.scene.highlighted, sheet.scene.lit_nets, sheet.lit_for) = was;
             // With its order: pack, align and swap go by what was selected first.
             sheet.tools.choose(&order);
             sheet.look_at(look, bounds?, 1.);
-            return Ok(answer);
+            return Ok(Some(answer));
         }
         let bounds = sheet.point_out(items, nets)?;
         sheet.highlight_mem.highlight_explicit_many(nets);
         sheet.look_at(look, bounds, 1.);
         self.ui.layers.highlighted_net = nets.first().cloned();
-        Ok(answer)
+        Ok(Some(answer))
     }
 
     /// One sheet is shown: the one asked for, or else the one of the first item found. Only what is on it is selected.
-    fn select_on_sheets(&mut self, named: &Named, wanted: &str, look: &Look) -> Result<Answer, String> {
-        let sheets = self.sheets_now()?;
+    fn select_on_sheets(&mut self, named: &Named, wanted: &str, look: &Look, only_if: bool) -> Result<Option<Answer>, String> {
+        let found = self.find_on_sheets(named, wanted)?;
+        if only_if && found.answer.found.is_empty() {
+            return Ok(None);
+        }
+        self.show_active_copy()?;
+        if let Some(at) = found.asked.or(found.last) {
+            let now = self.hierarchy.active_path.clone();
+            self.show_copy_at(&found.places[at], &now)?;
+        }
+        self.stand_out(found, vec![], look).map(Some)
+    }
+    fn find_on_sheets(&mut self, named: &Named, wanted: &str) -> Result<Found, String> {
+        // Nets are not looked for in the files.
+        let files = !(named.references.is_empty() && named.pins.is_empty() && named.ids.is_empty());
+        let sheets = if files { self.sheets_now()? } else { vec![] };
+        let none = Sexpr::List(vec![]);
         let tree = self.hierarchy.tree.as_ref().ok_or(LOST)?;
-        let nodes: Vec<(&SheetNode, &Sexpr)> = tree.nodes.iter().filter_map(|n| Some((n, &sheets.iter().find(|s| s.0 == n.file)?.1))).collect();
+        let sheet = |n: &SheetNode| if files { Some(&sheets.iter().find(|s| s.0 == n.file)?.1) } else { Some(&none) };
+        let nodes: Vec<(&SheetNode, &Sexpr)> = tree.nodes.iter().filter_map(|n| Some((n, sheet(n)?))).collect();
         let copies: Vec<(String, &Sexpr)> = nodes.iter().map(|(n, sheet)| (tree.kicad_instance_path(n), *sheet)).collect();
         let places: Vec<(PathBuf, String)> = nodes.iter().map(|(n, _)| (n.file.clone(), n.instance_path.clone())).collect();
         let mut answer = Answer::default();
-        let [hits, by_id] = look_up(&copies, named, &mut answer);
-
-        self.show_active_copy()?;
-        let all = if named.nets.is_empty() { vec![] } else { self.sheets.get_mut(&EditorMode::Schematic).ok_or(LOST)?.doc.all_nets()? };
-        // What each name asked for means here, in the order asked.
+        let [hits, by_id] = look_up(&tree.project(), &copies, named, &mut answer);
+        let asked = copy_named(&places, &copies, wanted).or(hits.first().map(|h| h.0));
+        let last = by_id.first().map(|h| h.0).or_else(|| places.iter().position(|p| p.1 == self.hierarchy.active_path));
+        Ok(Found { places, hits, by_id, answer, asked, last })
+    }
+    /// What each net asked for is called here, the sheets to try, each with the net that is to be on it, and what the
+    /// list was read from.
+    fn sheets_for(&mut self, named: &Named, wanted: &str) -> Result<(Found, Vec<Vec<String>>, Vec<(usize, Option<usize>)>, crate::engine::net_tree::SheetMarks), String> {
+        let mut found = self.find_on_sheets(named, wanted)?;
+        let list = &self.navigator.nets;
         let mut nets: Vec<Vec<String>> = vec![];
         for name in &named.nets {
-            let on: Vec<&String> = all.iter().filter(|n| !name.is_empty() && alike(n, name)).collect();
-            if on.is_empty() { &mut answer.lost.nets } else { &mut answer.found.nets }.push(name.clone());
-            nets.extend((!on.is_empty()).then(|| on.into_iter().cloned().collect()));
+            let on: Vec<String> = list.keys().filter(|n| !name.is_empty() && alike(n, name)).cloned().collect();
+            if on.is_empty() { &mut found.answer.lost.nets } else { &mut found.answer.found.nets }.push(name.clone());
+            nets.extend((!on.is_empty()).then_some(on));
         }
-
-        let asked = copy_named(&places, &copies, wanted).or(hits.first().map(|h| h.0));
-        let before = self.hierarchy.active_path.clone();
-        let here = places.iter().position(|p| p.1 == before);
-        let last = by_id.first().map(|h| h.0).or(here);
-        if let Some(at) = asked {
-            self.show_copy_at(&places[at], &before)?;
-        } else if nets.is_empty() {
-            if let Some(at) = last {
-                self.show_copy_at(&places[at], &before)?;
-            }
-        } else {
-            // Which sheets have a net is only known of the one shown, so those that can have it are looked at in
-            // their order. As in KiCad a net asked for earlier goes before a sheet that comes earlier.
-            let mut done = false;
-            'nets: for net in &nets {
-                let doc = &mut self.sheets.get_mut(&EditorMode::Schematic).ok_or(LOST)?.doc;
-                let pins = net.iter().map(|n| Ok((n, doc.pins_on(n)?))).collect::<Result<Vec<_>, String>>()?;
-                let mut may: Vec<usize> = (0..copies.len()).filter(|&at| pins.iter().any(|(n, on)| may_have(copies[at].1, &copies[at].0, n, on))).collect();
-                may.extend(here.filter(|h| !may.contains(h)));
-                for at in may {
-                    let now = self.hierarchy.active_path.clone();
-                    self.show_copy_at(&places[at], &now)?;
-                    let sheet = self.sheets.get_mut(&EditorMode::Schematic).ok_or(LOST)?;
-                    if net.iter().any(|n| sheet.doc.net_items(n).is_ok_and(|i| !i.is_empty())) {
-                        done = true;
-                        break 'nets;
-                    }
-                }
-            }
-            if !done && let Some(at) = last {
-                let now = self.hierarchy.active_path.clone();
-                self.show_copy_at(&places[at], &now)?;
-            }
-        }
+        // As in KiCad a net asked for earlier goes before a sheet that comes earlier.
+        let with = |net: &[String]| -> Vec<usize> {
+            let copies: HashSet<&str> = net.iter().filter_map(|n| list.get(n)).flatten().map(|s| s.copy.as_str()).collect();
+            (0..found.places.len()).filter(|&at| copies.contains(found.places[at].1.as_str())).collect()
+        };
+        let tries = match found.asked {
+            Some(at) => vec![(at, None)],
+            None => nets.iter().enumerate().flat_map(|(i, net)| with(net).into_iter().map(move |at| (at, Some(i)))).chain(found.last.map(|at| (at, None))).collect(),
+        };
+        Ok((found, nets, tries, self.net_list_marks()))
+    }
+    /// Selects what is on the sheet that is shown now, and lights the nets there.
+    fn stand_out(&mut self, found: Found, nets: Vec<Vec<String>>, look: &Look) -> Result<Answer, String> {
+        let Found { places, hits, by_id, answer, .. } = found;
         let shown = places.iter().position(|p| p.1 == self.hierarchy.active_path);
+        let project = self.hierarchy.tree.as_ref().map(|t| t.project()).unwrap_or_default();
         let sheet = self.sheets.get_mut(&EditorMode::Schematic).ok_or(LOST)?;
         let mut items: Vec<Address> = hits.into_iter().chain(by_id).filter(|h| Some(h.0) == shown).map(|h| Address::Name(h.1)).collect();
-        // One that the engine does not know would leave all of them out.
-        items.retain(|i| matches!(i, Address::Name(name) if sheet.doc.find(name).is_ok() || sheet.doc.child(name).is_ok()));
-        let mut on = vec![];
+        let mut on: Vec<String> = vec![];
+        let mut pins = None;
         for net in nets.into_iter().flatten() {
             let of = sheet.doc.net_items(&net)?;
-            if !of.is_empty() {
-                on.push(net);
+            if of.is_empty() {
+                continue;
             }
-            // A part is on many nets. Its pin stands out, and the part is not selected for it.
+            on.push(net);
+            // A part is on many nets, so of a part only the pins on this one are selected, as in KiCad.
+            if pins.is_none() {
+                let tree = crate::editors::sexpr::parse(&sheet.doc.text()?).map_err(|e| e.to_string())?;
+                pins = Some((tree, sheet.doc.nets_of_pins()?));
+            }
+            let (tree, (copy, of_pins)) = pins.as_ref().expect("just read");
+            let mut symbols = vec![];
+            for &id in &of {
+                if sheet.doc.kind(id).is_ok_and(|k| k.0 == "symbol") {
+                    symbols.extend(sheet.doc.uuid(id));
+                }
+            }
+            for name in pins_named(tree, &project, copy, &|symbol, part, number| of_pins.get(Some(copy), symbol, part, number) == on.last(), &symbols) {
+                if !items.iter().any(|i| matches!(i, Address::Name(n) if *n == name)) {
+                    items.push(Address::Name(name));
+                }
+            }
             items.extend(of.into_iter().filter(|&id| sheet.doc.kind(id).is_ok_and(|k| k.0 != "symbol" && k.0 != "sheet")).map(Address::Id));
         }
+        // A pin is selected on its own, as by a click.
+        items = items.into_iter().flat_map(|i| {
+            let pins = match &i {
+                Address::Name(name) => name.split_once('.').and_then(|(part, number)| {
+                    let part = sheet.doc.find(part).ok()?;
+                    sheet.doc.with_number(part, number).ok()
+                }),
+                Address::Id(_) => None,
+            };
+            match pins.filter(|p| !p.is_empty()) {
+                Some(pins) => pins.into_iter().map(Address::Id).collect(),
+                None => vec![i],
+            }
+        }).collect();
+        // One that the engine does not know would leave all of them out.
+        items.retain(|i| match i {
+            Address::Name(name) => sheet.doc.find(name).is_ok() || sheet.doc.child(name).is_ok(),
+            Address::Id(_) => true,
+        });
         let bounds = sheet.point_out(items, &on)?;
         sheet.look_at(look, bounds, 2.54);
         self.ui.layers.highlighted_net = on.into_iter().next();
@@ -1610,7 +1964,7 @@ mod tests {
         let list = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
         let look = |references: &[&str], pins: &[&str], ids: &[&str]| {
             let mut answer = Answer::default();
-            let hits = look_up(&copies, &Named { references: list(references), nets: vec![], pins: list(pins), ids: list(ids) }, &mut answer);
+            let hits = look_up("p", &copies, &Named { references: list(references), nets: vec![], pins: list(pins), ids: list(ids) }, &mut answer);
             (hits, answer)
         };
         let (hits, answer) = look(&["U1", "U9"], &[], &["W", "none"]);
@@ -1620,6 +1974,19 @@ mod tests {
         // Pin 5 is on the second unit, and pin 8 on both.
         let (hits, answer) = look(&[], &["U1.5", "U1.8", "U1.77", "U1"], &[]);
         assert_eq!(hits[0], [(1, "s2.5".into()), (0, "s1.8".into()), (1, "s2.8".into())]);
+        // The pins of a net are those of the part as it is called on that copy, and on the unit that has them.
+        let pins = |_: &str, part: &str, number: &str| matches!((part, number), ("U1", "5" | "8") | ("U3", "1"));
+        assert_eq!(pins_named(&sub, "p", "/r/a", &pins, &[]), ["s1.8"]);
+        assert_eq!(pins_named(&sub, "p", "/r/b", &pins, &[]), ["s2.8", "s2.5"]);
+        // On a copy that a part has no entry for it is called as on the nearest one, not as the file says.
+        let named = Named { references: list(&["U1", "U3", "U9"]), ..Named::default() };
+        let hits = look_up("p", &[("/r/c".to_owned(), &sub)], &named, &mut Answer::default());
+        assert_eq!(hits[0], [(0, "s1".into()), (0, "s2".into())]);
+        assert_eq!(pins_named(&sub, "p", "/r/c", &pins, &[]), ["s1.8"]);
+        let power = sexpr::parse(r##"(kicad_sch (lib_symbols (symbol "power:GND" (symbol "GND_0_1" (pin power_in line (number "1")))))
+            (symbol (lib_id "power:GND") (unit 1) (uuid "g1") (property "Reference" "#PWR01") (pin "1" (uuid "p1")))
+            (symbol (lib_id "power:GND") (unit 1) (uuid "g2") (property "Reference" "#PWR02") (pin "1" (uuid "p2"))))"##).unwrap();
+        assert_eq!(pins_named(&power, "p", "/", &pins, &["g2".into()]), ["g2.1"]);
         let places = [(PathBuf::new(), "/".to_owned()), (PathBuf::new(), "/b".into())];
         let at = |path: &str| copy_named(&places, &copies, path);
         assert_eq!([at("/"), at("/r/a"), at("/r/b/"), at(""), at("/b"), at("/x")], [Some(0), Some(0), Some(1), None, None, None]);
@@ -1630,28 +1997,6 @@ mod tests {
     fn a_net_is_named_as_people_write_it() {
         assert!(alike("GND", "GND") && alike("/GND", "GND") && alike("GND", "/GND"));
         assert!(!alike("/a/GND", "GND") && !alike("GND", "GNDA") && !alike("//GND", "GND"));
-        let sheet = sexpr::parse(r##"(kicad_sch (label "SDA") (global_label "A{slash}B")
-            (symbol (property "Reference" "#PWR01") (property "Value" "+5V")) (symbol (property "Reference" "R1") (property "Value" "10k")))"##).unwrap();
-        for net in ["/x/SDA", "SDA", "/SDA", "A{slash}B", "+5V", "Net-(R1-Pad1)", "unconnected-(R1-Pad2)"] {
-            assert!(may_name(&sheet, "/r", net), "{net}");
-        }
-        for net in ["10k", "/SCL", "Net-(R12-Pad1)", "Net-(U1-Pad1)", ""] {
-            assert!(!may_name(&sheet, "/r", net), "{net}");
-        }
-    }
-
-    #[test]
-    fn a_sheet_can_have_a_net_that_it_does_not_name() {
-        let r1 = r#"(lib_symbols (symbol "D:R" (symbol "R_1_1" (pin passive line (number "1")) (pin passive line (number "2")))))
-            (symbol (lib_id "D:R") (unit 1) (property "Reference" "R1"))"#;
-        let on = [("R1".to_owned(), "1".to_owned())];
-        let may = |body: &str, net: &str| may_have(&sexpr::parse(&format!("(kicad_sch {body} (wire (uuid \"w\")))")).unwrap(), "/r", net, &on);
-        // The only label is on the child: the parent has the part, or just a wire between two of its sheets' pins.
-        assert!(may(r1, "/child/OUT"));
-        assert!(may(r#"(sheet (pin "IN" input)) (sheet (pin "Q" output))"#, "/child/OUT"));
-        assert!(!may(r#"(sheet (property "Sheetname" "child"))"#, "/child/OUT"));
-        assert!(!may(&r1.replace("R1", "R2"), "/child/OUT"));
-        assert!(!may(&r1.replace(r#"(number "1")"#, r#"(number "3")"#), "/child/OUT"));
     }
 
     #[test]

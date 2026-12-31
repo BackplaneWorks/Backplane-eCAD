@@ -142,11 +142,17 @@ fn AlgBoard.rect_ring(o: AlgBoard, k: AlgBlock) -> Ring {
     r
 }
 
+// Filled manufacturing chart shapes would obscure the overlapping cross sections.
+fn alg_outline(on: u64, layer: i64) -> bool {
+    layer == EDGE || layer == F_YARD || layer == B_YARD || on == 0x07f0
+}
+
 fn AlgBoard.rect(mut o: AlgBoard, k: AlgBlock) -> Drawn {
     let layer = o.layer(o.g.on(k))
     let i = o.corners_at(k)
     let a = o.at(k, i)
-    let d = Drawn { layer, form: Form.Box, a, m: a, b: o.at(k, i + 2), pen: 1 }
+    let filled = k.kind == 0x0e && !alg_outline(o.g.on(k), layer)
+    let d = Drawn { layer, form: Form.Box, a, m: a, b: o.at(k, i + 2), pen: 1, filled, width: if filled { 0 } else { o.width(0, layer) } }
     let angle = milli(o.g.w(k, i + 7))
     if angle != 0.0 { d.turn(a, angle) }
     d
@@ -174,7 +180,7 @@ fn AlgBoard.shape(mut o: AlgBoard, k: AlgBlock) -> Option<Drawn> fails { Broken 
     let layer = o.layer(o.g.on(k))
     let rings = o.rings(k)
     if rings.is_empty() || rings[0].points().len() < 3 { return .None }
-    let filled = o.g.w(k, if o.g.a == 1 { 5 } else { 10 }) & 1 != 0 && layer != EDGE && layer != F_YARD && layer != B_YARD
+    let filled = o.g.w(k, if o.g.a == 1 { 5 } else { 10 }) & 1 != 0 && !alg_outline(o.g.on(k), layer)
     let wide: i64 = 0
     for s in o.g.walk(o.g.w(k, 8 + 2 * o.g.a), o.g.key(k))? { if is_line(s) || s.kind == 0x01 { wide = o.g.s(s, 5 + o.g.a) }; break }
     if rings.len() > 1 { rings = fractured_rings(rings)? }
@@ -300,19 +306,26 @@ fn AlgBoard.read_tracks(mut o: AlgBoard) fails { Broken } {
     for n in o.g.list(L_NETS)? {
         if n.kind != 0x1b { o.g.stray(n, 0x1b, "Net"); continue }
         let net = o.nets.lookup(o.g.key(n)) ?? continue
-        for s in o.g.walk(o.g.w(n, 6 + o.g.a), o.g.key(n))? {
-            if s.kind != 0x04 { o.g.stray(s, 0x04, "Net assignment"); continue }
-            for k in o.g.walk(o.g.w(s, 4), o.g.key(s))? {
-                match k.kind {
-                    0x05 => o.read_track(k, net)?,
-                    0x33 => o.read_via(k, net),
-                    0x28 => {
-                        let key = o.g.key(k)
-                        let one = AlgFill { key, shape: k, net, layer: o.layer(o.g.on(k)) }
-                        if o.fill_at.lookup(key) is .Some(i) { o.fills[i] = one } else { o.fill_at.insert(key, o.fills.len()); o.fills.push(one) }
-                    }
-                    _ => {}
+        let assignments = o.g.walk(o.g.w(n, 6 + o.g.a), o.g.key(n))?
+        o.read_assignments(assignments, net)?
+    }
+    let loose = o.g.list(L_UNASSIGNED)?
+    o.read_assignments(loose, 0)?
+}
+
+fn AlgBoard.read_assignments(mut o: AlgBoard, assignments: [AlgBlock], net: u64) fails { Broken } {
+    for s in assignments {
+        if s.kind != 0x04 { o.g.stray(s, 0x04, "Net assignment"); continue }
+        for k in o.g.walk(o.g.w(s, 4), o.g.key(s))? {
+            match k.kind {
+                0x05 => o.read_track(k, net)?,
+                0x33 => o.read_via(k, net),
+                0x28 => {
+                    let key = o.g.key(k)
+                    let one = AlgFill { key, shape: k, net, layer: o.layer(o.g.on(k)) }
+                    if o.fill_at.lookup(key) is .Some(i) { o.fills[i] = one } else { o.fill_at.insert(key, o.fills.len()); o.fills.push(one) }
                 }
+                _ => {}
             }
         }
     }
@@ -695,14 +708,7 @@ fn AlgBoard.read_constraints(mut o: AlgBoard) fails { Broken } {
 
 /// A board of Allegro's. `map` says where layers are to go.
 pub fn read_allegro(move data: Vec<u8>, map: Vec<(str, str)>) -> Board fails { Broken } {
-    let g = read_alg(move data)?
-    let base = match g.unit { 1 => 25400.0, 2 => 25400000.0, 3 => 1000000.0, 4 => 10000000.0, _ => 1000.0 }
-    let scale = base / g.divisor.to_f64()
-    let o = AlgBoard { g: move g, b: Board.new(), l: AlgLayers.new(), scale, nets: Map.new(), fill_at: Map.new(), used: Set.new(), seen: AlgSeen.new(), voids: Map.new() }
-    o.b.thick = 1600000
-    for m in map { o.b.given.insert(m.0.clone(), m.1.clone()) }
-    o.read_fonts()?
-    o.read_layers()?
+    let o = allegro_base(move data, map)?
     o.read_nets()?
     o.read_tracks()?
     o.read_shapes()?
@@ -730,4 +736,44 @@ pub fn Board.wide_zones(b: Board) -> Set<str> {
     let out: Set<str> = Set.new()
     for z in b.zones { if z.rule && z.stamp != 0 && z.layers.both(ALL_COPPER).less(b.enabled).count() > 0 { let _ = out.insert(stamp_id(z.stamp)) } }
     out
+}
+
+test "Allegro header assignments retain unconnected tracks and rectangle styles" {
+    let data: Vec<u8> = []
+    for _ in 0..256u64 { data.push(0) }
+    // Assignment 1 points to track 2, which starts with line segment 3.
+    data[4] = 1
+    data[16] = 2
+    data[36] = 2
+    data[80] = 3
+    data[100] = 3
+    data[116] = 5
+    data[128] = 40
+    let g = Alg { d: move data, age: 0, a: 0, b: 0, blocks: Map.new(), words: Map.new(), lists: [], layer_lists: [] }
+    for _ in 0..6u64 { g.lists.push((0, 0)) }
+    g.lists[0] = (1, 1)
+    g.blocks.insert(1, AlgBlock { kind: 0x04, at: 0 })
+    g.blocks.insert(2, AlgBlock { kind: 0x05, at: 32 })
+    g.blocks.insert(3, AlgBlock { kind: 0x15, at: 96 })
+    let o = AlgBoard { g: move g, b: Board.new(), l: AlgLayers.new(), scale: 1.0, nets: Map.new(), fill_at: Map.new(), used: Set.new(), seen: AlgSeen.new(), voids: Map.new() }
+    o.l.to.insert(0, F_CU)
+    o.read_tracks()?
+    assert o.b.tracks.len() == 1 && o.b.tracks[0].net == 0 && o.b.tracks[0].b.x == 40
+    let box = AlgBlock { kind: 0x0e, at: 160 }
+    assert o.rect(box).filled && o.rect(box).width == 0
+    let outline = o.rect(AlgBlock { kind: 0x24, at: 160 })
+    assert !outline.filled && outline.width == usual_width(F_CU)
+    assert alg_outline(0x07f0, F_SILK) && alg_outline(0, EDGE) && alg_outline(0, B_YARD)
+}
+
+fn allegro_base(move data: Vec<u8>, map: [(str, str)]) -> AlgBoard fails { Broken } {
+    let g = read_alg(move data)?
+    let base = match g.unit { 1 => 25400.0, 2 => 25400000.0, 3 => 1000000.0, 4 => 10000000.0, _ => 1000.0 }
+    let scale = base / g.divisor.to_f64()
+    let o = AlgBoard { g: move g, b: Board.new(), l: AlgLayers.new(), scale, nets: Map.new(), fill_at: Map.new(), used: Set.new(), seen: AlgSeen.new(), voids: Map.new() }
+    o.b.thick = 1600000
+    for m in map { o.b.given.insert(m.0.clone(), m.1.clone()) }
+    o.read_fonts()?
+    o.read_layers()?
+    o
 }

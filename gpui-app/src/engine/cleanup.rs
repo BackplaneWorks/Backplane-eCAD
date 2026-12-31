@@ -77,7 +77,7 @@ fn between([a, b]: [XY; 2], [c, d]: [XY; 2]) -> f64 {
     }
     from_line(a, c, d).min(from_line(b, c, d)).min(from_line(c, a, b)).min(from_line(d, a, b))
 }
-fn meet(a: Rect, b: Rect) -> bool {
+pub(super) fn meet(a: Rect, b: Rect) -> bool {
     a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3]
 }
 
@@ -146,6 +146,14 @@ impl Solid {
         let near = self.r + o.r - MEET;
         self.edges().any(|a| o.edges().any(|b| between(a, b) < near))
     }
+    /// Whether one of these lines comes to it.
+    pub(super) fn reached(&self, mut lines: impl Iterator<Item = [XY; 2]>) -> bool {
+        let (r, near) = (self.r, self.r - MEET);
+        lines.any(|[a, b]| {
+            let edge = [a[0].min(b[0]) - r, a[1].min(b[1]) - r, a[0].max(b[0]) + r, a[1].max(b[1]) + r];
+            meet(edge, self.area) && self.edges().any(|c| between([a, b], c) < near)
+        })
+    }
     /// Whether all of a line from `a` to `b`, `w` wide, is in it.
     fn covers(&self, a: XY, b: XY, w: f64) -> bool {
         let edge = |p: XY| self.edges().map(|[c, d]| from_line(p, c, d)).fold(f64::MAX, f64::min);
@@ -195,11 +203,7 @@ impl Pour {
         if self.holds(o.pts[0]) || o.holds(self.solid.pts[0]) {
             return true;
         }
-        let near = o.r - MEET;
-        self.between(o.area[1], o.area[3]).any(|[a, b]| {
-            let edge = [a[0].min(b[0]) - o.r, a[1].min(b[1]) - o.r, a[0].max(b[0]) + o.r, a[1].max(b[1]) + o.r];
-            meet(edge, o.area) && o.edges().any(|c| between([a, b], c) < near)
-        })
+        o.reached(self.between(o.area[1], o.area[3]))
     }
 }
 
@@ -595,7 +599,7 @@ impl Doc {
                 KB_ITEM_VIA => Kind::Via,
                 KB_ITEM_PAD => Kind::Pad,
                 KB_ITEM_ZONE => Kind::Zone,
-                KB_ITEM_FOOTPRINT | KB_ITEM_FIELD | KB_ITEM_TEXT | KB_ITEM_DIMENSION | KB_ITEM_GROUP => continue,
+                KB_ITEM_FOOTPRINT | KB_ITEM_FIELD | KB_ITEM_TEXT | KB_ITEM_DIMENSION | KB_ITEM_GROUP | KB_ITEM_STITCHING => continue,
                 _ if own => Kind::Drawing,
                 _ => continue,
             };

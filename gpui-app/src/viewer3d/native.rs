@@ -214,7 +214,7 @@ impl Studio {
                 self.dock = Some(platform::Dock::adopt(self.child.id(), window)?);
             }
             let scale = window.scale_factor();
-            if self.dock.as_mut().unwrap().place(b, scale, !self.visible)? {
+            if self.dock.as_mut().unwrap().place(b, window, !self.visible)? {
                 let config = serde_json::json!({"scale":scale,"drag":["rotate","pan","pan","pan","rotate","rotate"],"wheel":["zoom","zoom","zoom","zoom"]});
                 self.commands.send(format!("bindings {config}\n"))?;
             }
@@ -259,6 +259,7 @@ fn physical_rect(b: Bounds<Pixels>, scale: f32) -> Result<[i32; 4]> {
 mod platform {
     use super::*;
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use std::sync::{Arc, atomic::{AtomicU32, Ordering}};
     use x11rb::{
         connection::Connection,
         protocol::xproto::{AtomEnum, ConfigureWindowAux, ConnectionExt},
@@ -267,13 +268,16 @@ mod platform {
     pub struct Dock {
         conn: RustConnection,
         id: u32,
+        root: u32,
+        /// The window it is in, which hears its shortcuts.
+        parent: Arc<AtomicU32>,
         last: Option<[i32; 4]>,
         scale: f32,
     }
     // While the pointer is above SDL the X server routes keys there, even
     // with the GPUI parent focused. SDL ignores modified keys in embedded
     // mode. Relay those to the editor without grabbing desktop shortcuts.
-    fn forward_shortcuts(child: u32, parent: u32) -> Result<()> {
+    fn forward_shortcuts(child: u32, parent: Arc<AtomicU32>) -> Result<()> {
         use x11rb::protocol::{
             Event,
             xproto::{ChangeWindowAttributesAux, EventMask, KeyButMask},
@@ -301,6 +305,7 @@ mod platform {
                 {
                     continue;
                 }
+                let parent = parent.load(Ordering::Relaxed);
                 key.event = parent;
                 key.child = child;
                 if conn.send_event(false, parent, mask, key).is_err() || conn.flush().is_err() {
@@ -310,16 +315,16 @@ mod platform {
         });
         Ok(())
     }
+    fn parent(window: &gpui::Window) -> Result<u32> {
+        Ok(match HasWindowHandle::window_handle(window).map_err(|e| anyhow::anyhow!("{e}"))?.as_raw() {
+            RawWindowHandle::Xlib(w) => w.window as u32,
+            RawWindowHandle::Xcb(w) => w.window.get(),
+            _ => anyhow::bail!("SexyRendr docking requires X11"),
+        })
+    }
     impl Dock {
         pub fn adopt(pid: u32, window: &gpui::Window) -> Result<Self> {
-            let parent = match HasWindowHandle::window_handle(window)
-                .map_err(|e| anyhow::anyhow!("{e}"))?
-                .as_raw()
-            {
-                RawWindowHandle::Xlib(w) => w.window as u32,
-                RawWindowHandle::Xcb(w) => w.window.get(),
-                _ => anyhow::bail!("SexyRendr docking requires X11"),
-            };
+            let parent = parent(window)?;
             let (conn, screen) = x11rb::connect(None)?;
             let root = conn.setup().roots[screen].root;
             let atom = conn.intern_atom(false, b"_NET_WM_PID")?.reply()?.atom;
@@ -336,19 +341,30 @@ mod platform {
                 })
                 .context("SexyRendr window unavailable")?;
             conn.reparent_window(id, parent, 0, 0)?.check()?;
-            forward_shortcuts(id, parent)?;
+            let parent = Arc::new(AtomicU32::new(parent));
+            forward_shortcuts(id, parent.clone())?;
             Ok(Self {
                 conn,
                 id,
+                root,
+                parent,
                 last: None,
                 scale: 0.,
             })
         }
         pub fn hide(&self) {
             let _ = self.conn.unmap_window(self.id);
+            // Its view may go to another window, and this one would take it along when it closes.
+            let _ = self.conn.reparent_window(self.id, self.root, 0, 0);
             let _ = self.conn.flush();
         }
-        pub fn place(&mut self, b: Bounds<Pixels>, s: f32, show: bool) -> Result<bool> {
+        pub fn place(&mut self, b: Bounds<Pixels>, window: &gpui::Window, show: bool) -> Result<bool> {
+            let s = window.scale_factor();
+            if show {
+                let parent = parent(window)?;
+                self.conn.reparent_window(self.id, parent, 0, 0)?.check()?;
+                self.parent.store(parent, Ordering::Relaxed);
+            }
             let rect = physical_rect(b, s)?;
             let [x, y, width, height] = rect;
             if self.last != Some(rect) || show {

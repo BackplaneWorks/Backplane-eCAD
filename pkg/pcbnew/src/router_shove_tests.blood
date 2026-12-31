@@ -443,9 +443,23 @@ test "tracks moved side by side do not run into where they were" {
             assert plan.path.len() == 3*count && highlight(plan.path,plan.displaced).is_empty()
             let board = pcbnew.board.parse(source)?
             assert board_preview(mut board,false,input)?.is_some()
-            // The engine's own commit would leave the old copper there.
+            // The engine's own commit takes the old copper away in the same step, and undo brings it back.
             for i in 0..plan.ids_required { q.ids.push("00000000-0000-4000-8000-0000000000${10 + i}") }
-            assert plan_board_shove(mut snap,"bus",0,std.json.encode(q),pcbnew.coedit.LeaseRegistry.new()).is_none()
+            let .Some(d) = plan_board_shove(mut snap,"bus",0,std.json.encode(q),pcbnew.coedit.LeaseRegistry.new()) else { assert false; return }
+            let doc = kicad_doc.open(source)?
+            assert commit_route(mut doc.doc,[],d,0) == "OK"
+            let after = kicad_doc.render(doc)?
+            for id in q.moving { assert !after.contains(id) }
+            let laid = pcbnew.board.parse(after)?
+            assert laid.items.len() == 4 - count - 1 + plan.ids_required
+            assert kicad_doc.undo_actor(mut doc.doc,"bus").status == "OK" && kicad_doc.render(doc)? == source
+            // Not while someone else holds one of them, nor when one is locked.
+            let held = pcbnew.coedit.LeaseRegistry.new()
+            assert held.acquire(pcbnew.coedit.RegionLease { lease_id:"other",actor_id:"other",kind:.ItemHold,
+                bbox:pcbnew.coedit.BBoxNm.from_rect(-20,-20,30,30),held_uuids:[q.moving[0].clone()] })
+            assert plan_board_shove(mut snap,"bus",0,std.json.encode(q),held).is_none()
+            let fixed = snapshot(pcbnew.board.parse(source.replace("(uuid \"50000002-","(locked yes) (uuid \"50000002-"))?)
+            assert plan_board_shove(mut fixed,"bus",0,std.json.encode(q),pcbnew.coedit.LeaseRegistry.new()).is_none()
             // Forgotten after each question; what is not on the board is refused.
             q.ids.clear()
             q.moving.push("50000009-0000-4000-8000-000000000000")

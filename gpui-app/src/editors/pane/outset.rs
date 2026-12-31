@@ -32,20 +32,37 @@ pub(super) struct Outsets {
 /// As `KiCad` has it where the board says nothing.
 pub(super) fn usual(defaults: &serde_json::Value, layer: &str) -> f64 {
     let class = crate::editors::text_style::class_of(layer);
-    let plain = match class {
-        "silk" | "fab" | "other" => 0.1,
-        "copper" => 0.2,
-        _ => 0.05,
-    };
-    defaults[format!("{class}_line_width")].as_f64().filter(|w| *w > 0.).unwrap_or(plain)
+    defaults[format!("{class}_line_width")].as_f64().filter(|w| *w > 0.).unwrap_or(crate::editors::board_setup::defaults::usual_style(class, "line_width"))
 }
 
 impl Form {
     /// What was last drawn with it, but for the pads.
+    /// Length fields are normalized with explicit units (`mm`) so switching the board between
+    /// mils and mm never changes previously saved bare numbers or expressions.
     fn keep_outset(&self) -> Vec<(String, String)> {
-        let mut all = self.settings();
+        let mut all = self.keep(&[BY, WIDTH, GRID]);
         all.retain(|f| f.0 != PADS);
         all
+    }
+    /// The settings for the next time, whatever unit is shown then: `lengths` are kept in mm.
+    pub(super) fn keep(&self, lengths: &[&str]) -> Vec<(String, String)> {
+        let mut all = self.settings();
+        for (name, val) in &mut all {
+            if lengths.contains(&name.as_str()) && let Ok(v) = self.long(name) {
+                *val = mm(v);
+            }
+        }
+        all
+    }
+    /// `kept` back in the rows, with `lengths` in the unit that is shown.
+    pub(super) fn bring_back(&mut self, kept: &[(String, String)], lengths: &[&str]) {
+        self.set_again(kept);
+        let unit = self.unit;
+        for f in self.fields.iter_mut().filter(|f| lengths.contains(&f.name.as_str())) {
+            if let Value::Text(t) = &mut f.value && let Ok(v) = crate::engine::length_in(&t.text, unit) {
+                *t = TextBox::line(tool_options::shown(v, unit));
+            }
+        }
     }
     /// What every row says, by its name.
     pub(super) fn settings(&self) -> Vec<(String, String)> {
@@ -67,17 +84,17 @@ impl Form {
             }
         }
         // As KiCad has it at first on a board.
-        self.text(BY, "1 mm");
+        self.text(BY, self.fmt_len(1.0));
         self.tick(ROUND, true);
         self.one(LAYER, OWN, layers.iter().cloned());
         self.one(LINE, OWN, [USUAL, TYPED].map(String::from));
-        self.text(WIDTH, "0.1 mm");
+        self.text(WIDTH, self.fmt_len(0.1));
         self.when(LINE, 2);
         self.tick(SNAP, false);
-        self.text(GRID, "0.01 mm");
+        self.text(GRID, self.fmt_len(0.01));
         self.head("Afterwards");
         self.tick(DELETE, false);
-        self.set_again(kept);
+        self.bring_back(kept, &[BY, WIDTH, GRID]);
         self.active = self.fields.iter().position(|f| f.name == BY).unwrap_or(0);
     }
     /// The rows as `settings` had them.
@@ -206,7 +223,9 @@ impl KicadBloodPane {
         let project = std::fs::read(path.with_extension("kicad_pro")).unwrap_or_default();
         let project: serde_json::Value = serde_json::from_slice(&project).unwrap_or_default();
         let defaults = project["board"]["design_settings"]["defaults"].clone();
-        let mut form = Form { outset: Outsets { things, defaults, edit: None }, ..Form::new(Kind::Outset, path, sheet.doc.revision()) };
+        let revision = sheet.doc.revision();
+        let unit = self.ui.status_bar.unit();
+        let mut form = Form { unit, outset: Outsets { things, defaults, edit: None }, ..Form::new(Kind::Outset, path, revision) };
         form.lay_out_outset(&layers, numbers, number.as_deref(), &kept);
         form.settle();
         self.bulk = Some(form);
@@ -272,5 +291,20 @@ mod tests {
         assert_eq!(g.keep_outset(), kept);
         set(&mut g, BY, "-1 mm");
         assert_eq!(g.outset_outcome().unwrap_err(), "Nothing would be left inside");
+
+        // Switching mils -> mm preserves bare numbers and expressions saved in keep_outset.
+        let mut fm = form(&[("", LINE_, false)]);
+        fm.unit = LengthUnit::Mil;
+        fm.lay_out_outset(&layers, vec![], None, &[]);
+        set(&mut fm, BY, "100");
+        set(&mut fm, WIDTH, "50 + 1mm");
+        set(&mut fm, GRID, "2.54 mm");
+        let kept_mils = fm.keep_outset();
+        let mut fmm = form(&[("", LINE_, false)]);
+        fmm.unit = LengthUnit::Mm;
+        fmm.lay_out_outset(&layers, vec![], None, &kept_mils);
+        assert!((fmm.long(BY).unwrap() - 2.54).abs() < 1e-6);
+        assert!((fmm.long(WIDTH).unwrap() - 2.27).abs() < 1e-6);
+        assert!((fmm.long(GRID).unwrap() - 2.54).abs() < 1e-6);
     }
 }

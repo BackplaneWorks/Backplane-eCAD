@@ -53,11 +53,32 @@ fn GerberMap.spot(mut w:GerberMap,p:kicad_plot.P,end:str) {
     w.data.push_str("X${device(p.x-w.off.x,5)}Y${device(w.off.y-p.y,5)}$end")
 }
 
+fn on_circle(o:kicad_plot.P,r:f64,a:f64) -> kicad_plot.P {
+    let q = kicad_plot.spin(kicad_plot.PF { x:r,y:0.0 },-a)
+    mp(kicad_plot.near(o.x.to_f64()+q.x),kicad_plot.near(o.y.to_f64()+q.y))
+}
+
+/// An arc as lines, always the way of the clock.
+fn GerberMap.stepped(mut w:GerberMap,p:kicad_plot.P,r:f64,from:f64,sweep:f64) {
+    let a = if sweep < 0.0 { from+sweep } else { from }
+    let end = if sweep < 0.0 { from } else { from+sweep }
+    w.spot(on_circle(p,r,a),"D02*\n")
+    let d = a+5.0
+    while d < end {
+        w.spot(on_circle(p,r,d),"D01*\n")
+        d += 5.0
+    }
+    w.spot(on_circle(p,r,end),"D01*\n")
+}
+
 fn GerberMap.arc(mut w:GerberMap,p:kicad_plot.P,r:f64,a:f64,sweep:f64,joined:bool) {
     let full = sweep == 360.0
-    let steps:u64 = if full { 2 } else { 1 }
+    let steps:u64 = if full && !joined { 2 } else { 1 }
     let da = sweep/steps.to_f64()
+    // One too short to be told from a full circle goes in steps of 5 degrees.
+    let short = !joined && (std.f64.abs(r*da*0.017453292519943295) < 100.0 || std.f64.abs(da) < 0.1)
     for i in 0..steps {
+        if short { w.stepped(p,r,a+da*i.to_f64(),da); continue }
         let v = kicad_plot.PF { x:r,y:0.0 }
         let q = kicad_plot.spin(v,-a-da*i.to_f64())
         let t = kicad_plot.spin(v,-a-da*(i+1).to_f64())

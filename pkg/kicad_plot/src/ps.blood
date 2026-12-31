@@ -18,6 +18,8 @@ pub struct PsPage {
     pub stretch: PF
     /// How the frame lies on the page.
     pub head: Option<View> = .None
+    /// Pens and colours are said where the canvas has them (`touches`, `inks`), as in a drill map; not where they change.
+    pub repeats: bool = false
 }
 
 struct Ps {
@@ -33,6 +35,7 @@ struct Ps {
     dash_ratio: f64
     gap_ratio: f64
     mono: bool
+    repeats: bool
 }
 
 fn general(v: f64) -> str {
@@ -116,18 +119,22 @@ fn Ps.pen(mut p: Ps, pen: i64) {
     p.nums([p.long(w.to_f64())], "setlinewidth")
 }
 
+fn Ps.ink(mut p: Ps, k: Color) {
+    // Ink is never see-through, so that is mixed with white paper.
+    for v in [k.r, k.g, k.b] {
+        push_share(mut p.out, if k.a < 1.0 { v * k.a + (1.0 - k.a) } else { v })
+        p.out.push_byte(' ')
+    }
+    p.out.push_str("setrgbcolor\n")
+}
+
 fn Ps.style(mut p: Ps, pen: Pen) {
     let k = pen.color
     let same = false
     if p.color is .Some(o) { same = o.r == k.r && o.g == k.g && o.b == k.b && o.a == k.a }
-    if !same {
+    if !same && !p.repeats {
         p.color = .Some(k)
-        // Ink is never see-through, so that is mixed with white paper.
-        for v in [k.r, k.g, k.b] {
-            push_share(mut p.out, if k.a < 1.0 { v * k.a + (1.0 - k.a) } else { v })
-            p.out.push_byte(' ')
-        }
-        p.out.push_str("setrgbcolor\n")
+        p.ink(k)
     }
     let own = if pen.dash_width > 0 { pen.dash_width } else { pen.width }
     if pen.dash == p.dash && (pen.dash == SOLID || own == p.dash_width) { return }
@@ -243,7 +250,7 @@ pub fn write_ps(c: Canvas, page: PsPage, mut font: Font) -> std.bytes.Bytes fail
     let mil = near(c.per_mm * 0.0254)
     let p = Ps {
         out: std.bytes.Bytes.with_capacity(1048576), unit: 1.0 / (mil.to_f64() / 10.0), tall: page.h.to_i64() * mil, across: page.w.to_i64() * mil
-        view: c.view, dash_ratio: c.dash_ratio, gap_ratio: c.gap_ratio, mono: c.mono
+        view: c.view, dash_ratio: c.dash_ratio, gap_ratio: c.gap_ratio, mono: c.mono, repeats: page.repeats
     }
     let upright = page.h > page.w
     let (w, h) = if upright { (page.w, page.h) } else { (page.h, page.w) }
@@ -264,9 +271,23 @@ pub fn write_ps(c: Canvas, page: PsPage, mut font: Font) -> std.bytes.Bytes fail
     if page.stretch.x != 1.0 || page.stretch.y != 1.0 { p.nums([page.stretch.x, page.stretch.y], "scale") }
     p.nums([p.long(page.line.to_f64())], "setlinewidth")
     p.out.push_str("%%EndPageSetup\n")
+    let touch: u64 = 0
+    let ink: u64 = 0
     for i in 0..c.ops.len() {
         if i == c.fixed { p.view = own }
         let op = c.ops[i]
+        if page.repeats {
+            while touch < c.touches.len() && c.touches[touch].0 <= i {
+                p.pen(c.touches[touch].1)
+                touch += 1
+            }
+            // A text has its pen first.
+            if op.shape is .Text(_) { p.pen(op.pen.width) }
+            while ink < c.inks.len() && c.inks[ink] <= i {
+                p.ink(op.pen.color)
+                ink += 1
+            }
+        }
         p.style(op.pen)
         let w = op.pen.width
         match op.shape {

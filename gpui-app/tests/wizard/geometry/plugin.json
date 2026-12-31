@@ -1,0 +1,13 @@
+{
+    "identifier": "org.example.geometry",
+    "name": "Geometry fixture",
+    "description": "Footprint wizard interoperability checks",
+    "runtime": {"type": "python", "min_version": "3.9"},
+    "actions": [{
+        "identifier": "generate",
+        "entrypoint": "geometry.py",
+        "name": "Geometry",
+        "description": "Generate a footprint with mixed geometry",
+        "scopes": ["footprint_wizard"]
+    }]
+}

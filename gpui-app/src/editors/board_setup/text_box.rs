@@ -132,6 +132,12 @@ impl TextBox {
         let new = if self.lines { new } else { new.replace('\n', " ") };
         self.put(&new, true);
     }
+    /// Other text there instead, as one step to undo.
+    pub fn splice(&mut self, range: std::ops::Range<usize>, new: &str) {
+        self.go(range.start, false);
+        self.go(range.end, true);
+        self.put(new, false);
+    }
     fn put(&mut self, new: &str, typed: bool) {
         let range = self.selected();
         if range.is_empty() && new.is_empty() {

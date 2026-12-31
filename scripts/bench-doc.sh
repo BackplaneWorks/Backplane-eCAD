@@ -41,7 +41,7 @@ probe = ".blood/doc-probe"
 bench("probe startup", [probe, "--ready"])
 # Version is only a CLI startup control, not an IPC or board-open comparison.
 oracle = os.environ.get("KICAD_CLI", os.path.expanduser(
-    "~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli"))
+    "~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5/bin/kicad-cli"))
 if os.path.isfile(oracle):
     bench("oracle version", [oracle, "version"])
 else:

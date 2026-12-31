@@ -259,18 +259,22 @@ priv fn layer_outline(b: pcbnew.board.Board, f: u64, layer: u64) -> Option<Vec<V
     .Some(nested(area.simplified()))
 }
 
-/// Lines that do not close: what their strokes surround, without the holes. None for parts of ellipses.
+/// Lines that do not close: what their strokes surround, without the holes.
 priv fn stroked(b: pcbnew.board.Board, ids: [u64]) -> Option<kicad_geom.clip.PolySet> {
     let pens = kicad_plot.PolySet.new()
     for id in ids {
         let it = b.items[id]
         let sh = b.shapes[it.sub]
-        if sh.oval != pcbnew.geom.NONE { return .None }
         if it.width <= 0 { continue }
         if sh.form is .Arc { pens.arc(spot(it.at), spot(sh.stored_mid ?? it.mid), spot(it.end), it.width, FINE_ERROR, true) } else if sh.form is .Curve {
-            if sh.bezier == pcbnew.geom.NONE { return .None }
-            let q = b.beziers[sh.bezier]
-            let path = pcbnew.bezier.points(q[0], q[1], q[2], q[3], b.setup.max_error.to_f64())
+            let path = if sh.oval != pcbnew.geom.NONE {
+                // EDA_SHAPE::TransformShapeToPolygon strokes each ellipse chord.
+                b.ovals[sh.oval].points(FINE_ERROR.to_f64())
+            } else {
+                if sh.bezier == pcbnew.geom.NONE { return .None }
+                let q = b.beziers[sh.bezier]
+                pcbnew.bezier.points(q[0], q[1], q[2], q[3], b.setup.max_error.to_f64())
+            }
             for k in 1..path.len() { pens.oval(spot(path[k - 1]), spot(path[k]), it.width, FINE_ERROR, 0) }
         } else { pens.oval(spot(it.at), spot(it.end), it.width, FINE_ERROR, 0) }
     }
@@ -558,5 +562,23 @@ test "extruded bodies stand off the board on pins, and hang under it from the ba
         for p in list[0].body[0].loops[0] { left = std.num.min(left, p.x) }
         assert left == 8500000
         assert body_meshes(list, 0, 0)[0].1.len() == 2
+    }
+}
+
+test "extruded bodies follow the stroke of an open elliptical arc" {
+    let src = r#"(kicad_pcb (version 20261031) (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (35 "F.Fab" user))
+        (footprint "Arc" (layer "F.Cu") (at 10 20)
+            (fp_ellipse_arc (center 0 0) (major_radius 4) (minor_radius 2) (rotation_angle 0)
+                (start_angle 0) (end_angle 90) (stroke (width 0.2) (type solid)) (layer "F.Fab"))))"#
+    let b = pcbnew.board.parse(src)?
+    let loops = layer_outline(b, 0, 35) ?? []
+    assert loops.len() == 1 && loops[0].len() == 1
+    let ring = loops[0][0]
+    assert ring.len() > 20
+    // Both sides of the stroke stay near the ellipse, with no chord through the interior.
+    for p in ring {
+        let x = (p.x - 10000000).to_f64() / 4000000.0
+        let y = (p.y - 20000000).to_f64() / 2000000.0
+        assert std.f64.abs(x * x + y * y - 1.0) < 0.12
     }
 }

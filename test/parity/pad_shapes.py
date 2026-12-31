@@ -18,7 +18,7 @@ FILLS = ["yes", "no", "hatch", "reverse_hatch", "cross_hatch", ""]
 FORMATS = {"svg": ["--mode-single"], "pdf": ["--mode-single"], "dxf": [], "gerber": []}
 WHOLE = {"ipc2581": [], "odb": ["--compression", "none"], "specctra": [], "hyperlynx": []}
 # What says when, where and with what a file was made.
-MADE = re.compile(r"^\{BOARD |HistoryRecord|SoftwarePackage|<Avl|(CREATION|SAVE)_(DATE|APP|USER)|SAVE_|SOURCE|^\(pcb |host_|^\* |^# \d{4}-|\{VERSION|created", re.I)
+MADE = re.compile(r"^\{BOARD |HistoryRecord|<Avl|(CREATION|SAVE)_(DATE|APP|USER)|SAVE_|SOURCE|^\(pcb |host_|^\* |^# \d{4}-|\{VERSION|created", re.I)
 
 
 def shape(kind, fill, width, dx=0, dy=0):
@@ -50,7 +50,7 @@ def drawn(path, form):
     if form == "pdf": return plot_diff.pdf_shapes(pathlib.Path(path))
     text = open(path, encoding="utf-8", errors="replace").read()
     if form == "svg": return re.sub(r"<title>.*?</title>", "", text, flags=re.S)
-    if form == "gerber": return re.sub(r"^(%TF\.(GenerationSoftware|CreationDate|ProjectId).*|G04 Created.*)\n", "", text, flags=re.M)
+    if form == "gerber": return re.sub(r"^%TF\.(CreationDate|ProjectId).*\n|(?<= date )\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:[+-]\d\d:\d\d|Z)?", "", text, flags=re.M)
     return text
 
 

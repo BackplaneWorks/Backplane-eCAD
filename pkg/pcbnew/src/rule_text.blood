@@ -436,14 +436,10 @@ priv fn read_constraint(mut r: Rules, mut rule: Rule, mut q: Scan) fails { Fault
             rule.assertion = q.text.clone()
             let m = whole(mut r, q.text)
             if m.pair { fail q.wrong("Item 'B' is not available in assertion expressions.", 0) }
-            // KiCad keeps an assertion it finds fault with. Every item fails one that it cannot read.
-            if !m.bad.is_empty() {
-                r.notes.push("assertion of rule '${rule.name}' never holds: ${m.bad}")
-                l.check = plain(mut r, 0.0)
-            } else {
-                if !m.odd.is_empty() { r.notes.push("assertion of rule '${rule.name}': ${linked(m.odd)}") }
-                l.check = m.root
-            }
+            if !m.bad.is_empty() { fail q.wrong("Could not parse expression '${q.text}'.", 0) }
+            // KiCad keeps an assertion that only lacks a unit.
+            if !m.odd.is_empty() { r.notes.push("assertion of rule '${rule.name}': ${linked(m.odd)}") }
+            l.check = m.root
             q.close()?
         }
         _ => read_limits(mut r, mut l, mut q)?

@@ -128,7 +128,7 @@ impl SelectionFilterState {
             "pin" | "sheet_pin" => FilterCategory::Pins,
             "wire" | "bus" | "junction" => FilterCategory::Wires,
             "label" | "global_label" | "hierarchical_label" => FilterCategory::Labels,
-            "text" | "fp_text" => FilterCategory::Text,
+            "text" | "fp_text" | "table_cell" => FilterCategory::Text,
             _ => FilterCategory::Graphics,
         };
         self.is_enabled(cat)

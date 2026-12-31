@@ -1,0 +1,20 @@
+/// KiCad release used for exported files, CLI version reports and IPC replies.
+namespace kicad_cli.release
+
+pub const VERSION: str = "10.99.0-bp.17.5"
+pub const COMMIT: str = "3102a069071c8e28482510e14fec4b8648441ec5"
+
+/// Title blocks print git describe, including each builder's abbreviated hash.
+/// The release archives use different tag histories for the same commit.
+pub fn plot_tag() -> str {
+    if std.os.windows() || std.os.macos() { "backplane-kicad-v10.99.0-bp.13.7-172-g${COMMIT[0..10]}" }
+    else { "backplane-kicad-v10.99.0-bp.17.4-7-g${COMMIT[0..11]}" }
+}
+
+test "plot title uses the packaged KiCad build tag" {
+    if std.os.windows() || std.os.macos() {
+        assert plot_tag() == "backplane-kicad-v10.99.0-bp.13.7-172-g3102a06907"
+    } else {
+        assert plot_tag() == "backplane-kicad-v10.99.0-bp.17.4-7-g3102a069071"
+    }
+}

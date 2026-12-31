@@ -48,7 +48,7 @@ priv fn read_rules(pcb_path: str) -> DesignRules needs { std.sys.Fs } {
     r
 }
 
-/// Full-precision micrometer formatting matching KiCad's `FormatDouble2Str(nm / 1000.0)` (used by `PLACE`).
+/// Full-precision micrometer formatting matching KiCad's `FormatDouble2Str(nm / 1000.0)`.
 priv fn fmt_um(nm: i64) -> str {
     let neg = nm < 0
     let a = nm.abs()
@@ -61,51 +61,6 @@ priv fn fmt_um(nm: i64) -> str {
     let end: u64 = 4
     while end > 1 && frac.byte(end - 1) == '0' { end -= 1 }
     "${if neg { "-" } else { "" }}$whole.${frac[1..end]}"
-}
-
-/// Exact C `%.6g` formatting on `nm / 1000.0` (used by Specctra `PATH`, `POLYGON`, `RECTANGLE`, `CIRCLE`, `RULE`, `VIA`).
-priv fn fmt_g6(nm: i64) -> str {
-    if nm == 0 { return "0" }
-    let neg = nm < 0
-    let a = nm.abs()
-    let d: i64 = 0
-    let t = a
-    while t > 0 { t /= 10; d += 1 }
-    let val_nm = a
-    if d > 6 {
-        let scale: i64 = 1
-        let k = d - 6
-        while k > 0 { scale *= 10; k -= 1 }
-        let q = a / scale
-        let r = a % scale
-        let half = scale / 2
-        if r > half {
-            q += 1
-        } else if r == half {
-            // Match C `printf("%.6g", a / 1000.0)` IEEE-754 tie-breaking via exact Veltkamp split of `x * 1000.0 - a`.
-            let af = a.to_f64()
-            let x = af / 1000.0
-            let p = x * 1000.0
-            let c = 134217729.0 * x
-            let x_hi = c - (c - x)
-            let x_lo = x - x_hi
-            let err = (x_hi * 1000.0 - p) + x_lo * 1000.0
-            let diff = (p - af) + err
-            if diff > 0.0 || (diff == 0.0 && (q % 2) != 0) { q += 1 }
-        }
-        val_nm = q * scale
-    }
-    // From a million on C writes 1.5e+06.
-    if val_nm >= 1_000_000_000 {
-        let power: u64 = 5
-        let unit: i64 = 100_000_000
-        while val_nm / unit >= 10 { unit *= 10; power += 1 }
-        let rest = "${1_000_000 + val_nm % unit / (unit / 100_000) * 10}"
-        let end: u64 = 6
-        while end > 1 && rest.byte(end - 1) == '0' { end -= 1 }
-        return "${if neg { "-" } else { "" }}${val_nm / unit}${if end > 1 { ".${rest[1..end]}" } else { "" }}e+${if power < 10 { "0" } else { "" }}$power"
-    }
-    fmt_um(if neg { -val_nm } else { val_nm })
 }
 
 priv fn fmt_um_fixed6(nm: i64) -> str {
@@ -209,7 +164,7 @@ priv fn via_span_indices(cu: [u64], mask: u64) -> (u64, u64) {
 }
 
 priv fn via_name(s_idx: u64, e_idx: u64, size_nm: i64, drill_nm: i64) -> str {
-    "Via[$s_idx-$e_idx]_${fmt_g6(size_nm)}:${fmt_g6(drill_nm)}_um"
+    "Via[$s_idx-$e_idx]_${fmt_um(size_nm)}:${fmt_um(drill_nm)}_um"
 }
 
 /// A via as wide on every layer as on any other, or named by its width on each.
@@ -589,7 +544,7 @@ priv fn push_dsn_pts(mut o: std.bytes.Bytes, start_col: u64, pts: [(i64, i64)], 
     let total = if close && n > 0 { n + 1 } else { n }
     for idx in 0..total {
         let pt = if idx < n { pts[idx] } else { pts[0] }
-        let s = "${fmt_g6(pt.0)} ${fmt_g6(pt.1)}"
+        let s = "${fmt_um(pt.0)} ${fmt_um(pt.1)}"
         if col > 70 {
             o.push_str("\n            $s")
             col = 12 + s.len()
@@ -627,21 +582,21 @@ priv fn push_pad_shape(mut o: std.bytes.Bytes, layer_name: str, p: pcbnew.board.
     match p.shape {
         .Circle => {
             if ox != 0 || oy != 0 {
-                o.push_str("      (shape (circle $ql ${fmt_g6(p.size.x)} ${fmt_g6(ox)} ${fmt_g6(oy)}))\n")
+                o.push_str("      (shape (circle $ql ${fmt_um(p.size.x)} ${fmt_um(ox)} ${fmt_um(oy)}))\n")
             } else {
-                o.push_str("      (shape (circle $ql ${fmt_g6(p.size.x)}))\n")
+                o.push_str("      (shape (circle $ql ${fmt_um(p.size.x)}))\n")
             }
         },
         .Rect => {
-            o.push_str("      (shape (rect $ql ${fmt_g6(-hx + ox)} ${fmt_g6(-hy + oy)} ${fmt_g6(hx + ox)} ${fmt_g6(hy + oy)}))\n")
+            o.push_str("      (shape (rect $ql ${fmt_um(-hx + ox)} ${fmt_um(-hy + oy)} ${fmt_um(hx + ox)} ${fmt_um(hy + oy)}))\n")
         },
         .Oval => {
             let dr = hx - hy
             if dr >= 0 {
-                o.push_str("      (shape (path $ql ${fmt_g6(p.size.y)}  ${fmt_g6(-dr + ox)} ${fmt_g6(oy)}  ${fmt_g6(dr + ox)} ${fmt_g6(oy)}))\n")
+                o.push_str("      (shape (path $ql ${fmt_um(p.size.y)}  ${fmt_um(-dr + ox)} ${fmt_um(oy)}  ${fmt_um(dr + ox)} ${fmt_um(oy)}))\n")
             } else {
                 let d = -dr
-                o.push_str("      (shape (path $ql ${fmt_g6(p.size.x)}  ${fmt_g6(ox)} ${fmt_g6(-d + oy)}  ${fmt_g6(ox)} ${fmt_g6(d + oy)}))\n")
+                o.push_str("      (shape (path $ql ${fmt_um(p.size.x)}  ${fmt_um(ox)} ${fmt_um(-d + oy)}  ${fmt_um(ox)} ${fmt_um(d + oy)}))\n")
             }
         },
         .Trapezoid => {
@@ -911,7 +866,7 @@ pub fn export_dsn(b: pcbnew.board.Board, raw: str, dsn_path: str, rules: DesignR
     o.push_str("    (string_quote \")\n")
     o.push_str("    (space_in_quoted_tokens on)\n")
     o.push_str("    (host_cad \"KiCad's Pcbnew\")\n")
-    o.push_str("    (host_version \"10.99.0-bp.17.4\")\n")
+    o.push_str("    (host_version \"${kicad_cli.release.VERSION}\")\n")
     o.push_str("  )\n")
     o.push_str("  (resolution um 10)\n")
     o.push_str("  (unit um)\n")
@@ -1012,10 +967,33 @@ pub fn export_dsn(b: pcbnew.board.Board, raw: str, dsn_path: str, rules: DesignR
             o.push_str("))\n")
         }
     }
+    // KiCad 11 uses an outside approximation on each edge, including cutouts.
+    let setup = b.setup.clone()
+    pcbnew.board.apply_project_setup(mut setup, rules.pro_root)
+    if setup.edge > 10000 {
+        for poly in area.polys {
+            for ring in poly {
+                if ring.len() < 2 { continue }
+                let last = ring[ring.len() - 1]
+                for point in ring {
+                    if last.x == point.x && last.y == point.y { continue }
+                    let buffer = kicad_plot.PolySet.new()
+                    buffer.oval(last, point, setup.edge * 2, 20000, 4, true)
+                    for shape in buffer.polys {
+                        emit_ring(mut o, "    (keepout \"\" (polygon signal 0", shape[0])
+                        o.push_str("))\n")
+                    }
+                    last = point
+                }
+            }
+        }
+    }
     // Board-level rule-area keepouts (tracks/vias).
+    let no_pours: Vec<(u64, u64)> = []
     for it in b.items {
         if it.kind != .Zone || it.fp != pcbnew.board.NONE { continue }
         let z = b.zones[it.sub]
+        if z.rule_area && z.no_pour && !z.outline.is_empty() { no_pours.push((it.layers, it.sub)) }
         if !z.rule_area || (!z.no_vias && !z.no_tracks) { continue }
         for lid in by_id { if (it.layers & pcbnew.board.bit(lid)) != 0 { push_keepout(mut o, "    ", z, quote_dsn(layer_str(b, lid)), .None) } }
     }
@@ -1031,9 +1009,9 @@ pub fn export_dsn(b: pcbnew.board.Board, raw: str, dsn_path: str, rules: DesignR
     }
     let smd_clr = if def_clr >= 4 { def_clr / 4 } else { 50_000 }
     o.push_str("    (rule\n")
-    o.push_str("      (width ${fmt_g6(def_tw)})\n")
-    o.push_str("      (clearance ${fmt_g6(def_clr)})\n")
-    o.push_str("      (clearance ${fmt_g6(smd_clr)} (type smd_smd))\n")
+    o.push_str("      (width ${fmt_um(def_tw)})\n")
+    o.push_str("      (clearance ${fmt_um(def_clr)})\n")
+    o.push_str("      (clearance ${fmt_um(smd_clr)} (type smd_smd))\n")
     o.push_str("    )\n")
     o.push_str("  )\n")
 
@@ -1102,12 +1080,12 @@ pub fn export_dsn(b: pcbnew.board.Board, raw: str, dsn_path: str, rules: DesignR
         for si in fp_shapes[fi] {
             let sit = b.items[si]
             let sh = b.shapes[sit.sub]
-            let w_um = fmt_g6(sit.width)
+            let w_um = fmt_um(sit.width)
             match sh.form {
                 .Line => {
                     let (lx0, ly0) = to_local_dsn(sit.at.x, sit.at.y, f_it.at.x, f_it.at.y, ca, sa, fp.back)
                     let (lx1, ly1) = to_local_dsn(sit.end.x, sit.end.y, f_it.at.x, f_it.at.y, ca, sa, fp.back)
-                    body.push_str("      (outline (path signal $w_um  ${fmt_g6(lx0)} ${fmt_g6(ly0)}  ${fmt_g6(lx1)} ${fmt_g6(ly1)}))\n")
+                    body.push_str("      (outline (path signal $w_um  ${fmt_um(lx0)} ${fmt_um(ly0)}  ${fmt_um(lx1)} ${fmt_um(ly1)}))\n")
                 },
                 .Circle => { push_outline(mut body, "      (outline (path signal $w_um", kicad_plot.circle_line(spot.laid(sit.at), sh.radius), spot) },
                 .Rect => {
@@ -1137,8 +1115,8 @@ pub fn export_dsn(b: pcbnew.board.Board, raw: str, dsn_path: str, rules: DesignR
             if p.shape == .Circle && !p.oblong && (hole || !has_cu) {
                 let diam = p.drill.x + rules.hole_clearance_nm * 2
                 for lid in cu {
-                    let spot = if lx == 0 && ly == 0 { "" } else { " ${fmt_g6(lx)} ${fmt_g6(ly)}" }
-                    keepouts.push_str("      (keepout \"\" (circle ${quote_dsn(layer_str(b, lid))} ${fmt_g6(diam)}$spot))\n")
+                    let spot = if lx == 0 && ly == 0 { "" } else { " ${fmt_um(lx)} ${fmt_um(ly)}" }
+                    keepouts.push_str("      (keepout \"\" (circle ${quote_dsn(layer_str(b, lid))} ${fmt_um(diam)}$spot))\n")
                 }
                 continue
             }
@@ -1160,9 +1138,9 @@ pub fn export_dsn(b: pcbnew.board.Board, raw: str, dsn_path: str, rules: DesignR
             fp_pin_names[fi].push((pi, pin_id.clone()))
             let rel = norm_deg_360(if fp.back { -(pit.deg - f_it.deg) } else { pit.deg - f_it.deg })
             if std.f64.abs(rel) > 0.0005 {
-                body.push_str("      (pin ${quote_dsn(psn)} (rotate ${fmt_deg_360(rel)}) ${quote_dsn(pin_id)} ${fmt_g6(lx)} ${fmt_g6(ly)})\n")
+                body.push_str("      (pin ${quote_dsn(psn)} (rotate ${fmt_deg_360(rel)}) ${quote_dsn(pin_id)} ${fmt_um(lx)} ${fmt_um(ly)})\n")
             } else {
-                body.push_str("      (pin ${quote_dsn(psn)} ${quote_dsn(pin_id)} ${fmt_g6(lx)} ${fmt_g6(ly)})\n")
+                body.push_str("      (pin ${quote_dsn(psn)} ${quote_dsn(pin_id)} ${fmt_um(lx)} ${fmt_um(ly)})\n")
             }
         }
         for i in fp.first..fp.first + fp.count {
@@ -1242,7 +1220,7 @@ pub fn export_dsn(b: pcbnew.board.Board, raw: str, dsn_path: str, rules: DesignR
         o.push_str("    (padstack \"$vn\"\n")
         let l = si
         while l <= ei && l < cu.len() {
-            o.push_str("      (shape (circle ${quote_dsn(layer_str(b, cu[l]))} ${fmt_g6(sizes[std.num.min(l - si, sizes.len() - 1)])}))\n")
+            o.push_str("      (shape (circle ${quote_dsn(layer_str(b, cu[l]))} ${fmt_um(sizes[std.num.min(l - si, sizes.len() - 1)])}))\n")
             l += 1
         }
         o.push_str("      (attach off)\n    )\n")
@@ -1294,7 +1272,7 @@ pub fn export_dsn(b: pcbnew.board.Board, raw: str, dsn_path: str, rules: DesignR
         }
     }
     o.push_str("\n      (circuit\n        (use_via \"$def_vname\")\n      )\n")
-    o.push_str("      (rule\n        (width ${fmt_g6(def_tw)})\n        (clearance ${fmt_g6(def_clr)})\n      )\n")
+    o.push_str("      (rule\n        (width ${fmt_um(def_tw)})\n        (clearance ${fmt_um(def_clr)})\n      )\n")
     o.push_str("    )\n")
     for cls in eff_classes {
         let cnets = if class_nets.get_view(cls.name) is .Some(v) { v.to_owned() } else { [] }
@@ -1315,15 +1293,15 @@ pub fn export_dsn(b: pcbnew.board.Board, raw: str, dsn_path: str, rules: DesignR
         let cvn = via_name(0, bot_idx, cls.via_size_nm, cls.via_drill_nm)
         o.push_str("\n      (circuit\n        (use_via \"$cvn\")\n      )\n")
         o.push_str("      (rule\n")
-        if cls.has_width { o.push_str("        (width ${fmt_g6(cls.track_width_nm)})\n") }
-        if cls.has_clearance { o.push_str("        (clearance ${fmt_g6(cls.clearance_nm)})\n") }
+        if cls.has_width { o.push_str("        (width ${fmt_um(cls.track_width_nm)})\n") }
+        if cls.has_clearance { o.push_str("        (clearance ${fmt_um(cls.clearance_nm)})\n") }
         o.push_str("      )\n    )\n")
     }
     o.push_str("  )\n")
 
     // (wiring ...)
     o.push_str("  (wiring\n")
-    // Copper zones: fractured outline + cutouts (outline - fill) as windows.
+    // Windows are rule areas that disallow pours, independent of cached fills.
     bare = 0
     for it in b.items {
         if !is_pour(b, it, cu_mask) { continue }
@@ -1341,25 +1319,6 @@ pub fn export_dsn(b: pcbnew.board.Board, raw: str, dsn_path: str, rules: DesignR
         for lid in by_id {
             if (it.layers & pcbnew.board.bit(lid)) == 0 { continue }
             let lname = quote_dsn(layer_str(b, lid))
-            // Gather filled polygons on this layer (normalize outer rings to positive area).
-            let fill_ps = kicad_plot.PolySet.new()
-            for ls in it.shapes {
-                if (ls.mask & pcbnew.board.bit(lid)) == 0 { continue }
-                for pi in ls.span.first..ls.span.first + ls.span.len {
-                    let q = b.geo.prims[pi]
-                    if q.len < 3 { continue }
-                    let gpts: Vec<pcbnew.geom.P> = []
-                    for m in 0..q.len { gpts.push(b.geo.pts[q.first + m]) }
-                    let ring: Vec<kicad_plot.P> = []
-                    if pcbnew.outline.area2(gpts) < 0.0 {
-                        let k = gpts.len()
-                        while k > 0 { k -= 1; ring.push(kicad_plot.P { x: gpts[k].x, y: gpts[k].y }) }
-                    } else {
-                        for pt in gpts { ring.push(kicad_plot.P { x: pt.x, y: pt.y }) }
-                    }
-                    fill_ps.add(ring)
-                }
-            }
             let frac = outline_ps.clone().fractured()
             if frac.polys.len() != 1 || frac.polys[0].is_empty() { continue }
             let main_ring = frac.polys[0][0]
@@ -1373,18 +1332,17 @@ pub fn export_dsn(b: pcbnew.board.Board, raw: str, dsn_path: str, rules: DesignR
             o.push_str("(net ${if nname.starts_with("@:no_net_") { nname.clone() } else { quote_dsn(nname) }})")
             o.push_str("(type protect)")
             let opened = false
-            if !fill_ps.polys.is_empty() {
-                let cutouts = outline_ps.with(.Subtract, fill_ps.reopened())
-                for poly in cutouts.polys {
-                    if poly.is_empty() || poly[0].len() < 3 { continue }
-                    let hpairs: Vec<(i64, i64)> = []
-                    for p in poly[0] { hpairs.push((p.x, -p.y)) }
-                    let whdr = "\n      (window (polygon $lname 0"
-                    o.push_str(whdr)
-                    push_dsn_pts(mut o, lead(whdr), hpairs, true)
-                    o.push_str("))")
-                    opened = true
-                }
+            for rule in no_pours {
+                if (rule.0 & it.layers) == 0 { continue }
+                let ring = b.zones[rule.1].outline[0]
+                if ring.len() < 3 { continue }
+                let hpairs: Vec<(i64, i64)> = []
+                for p in ring { hpairs.push((p.x, -p.y)) }
+                let whdr = "\n      (window (polygon $lname 0"
+                o.push_str(whdr)
+                push_dsn_pts(mut o, lead(whdr), hpairs, true)
+                o.push_str("))")
+                opened = true
             }
             o.push_str(if opened { "\n    )\n" } else { ")\n" })
         }
@@ -1396,7 +1354,7 @@ pub fn export_dsn(b: pcbnew.board.Board, raw: str, dsn_path: str, rules: DesignR
         let wtype = if it.locked { "fix" } else { "protect" }
         for lid in cu {
             if (it.layers & pcbnew.board.bit(lid)) != 0 {
-                o.push_str("    (wire (path ${quote_dsn(layer_str(b, lid))} ${fmt_g6(it.width)}  ${fmt_g6(it.at.x)} ${fmt_g6(-it.at.y)}  ${fmt_g6(it.end.x)} ${fmt_g6(-it.end.y)})")
+                o.push_str("    (wire (path ${quote_dsn(layer_str(b, lid))} ${fmt_um(it.width)}  ${fmt_um(it.at.x)} ${fmt_um(-it.at.y)}  ${fmt_um(it.end.x)} ${fmt_um(-it.end.y)})")
                 if !nname.is_empty() { o.push_str("(net ${quote_dsn(nname)})") }
                 o.push_str("(type $wtype))\n")
             }
@@ -1409,7 +1367,7 @@ pub fn export_dsn(b: pcbnew.board.Board, raw: str, dsn_path: str, rules: DesignR
         let nname = if it.net < b.nets.len() { b.nets[it.net].name } else { "" }
         let row = "    (via \"$vn\""
         let col = row.len()
-        let spot = "${fmt_g6(it.at.x)} ${fmt_g6(-it.at.y)}"
+        let spot = "${fmt_um(it.at.x)} ${fmt_um(-it.at.y)}"
         if col > 80 { row = "$row\n      $spot "; col = 6 + spot.len() } else { row = "$row  $spot "; col += 2 + spot.len() }
         if !nname.is_empty() {
             let named = "(net ${quote_dsn(nname)})"
@@ -1554,11 +1512,11 @@ test "pcb export specctra writes valid DSN structure, placement, library, networ
     // The track is drawn as GND but starts on R1's /VCC pad: KiCad gives it, and the via on it, that net.
     assert dsn.contains("(wire (path F.Cu 250  10000 -4200  15000 -4200)(net /VCC)(type protect))")
     assert dsn.contains("(via \"Via[0-3]_800:400_um\"  15000 -4200 (net /VCC)(type protect))")
-    assert fmt_g6(16_915_949) == "16915.9"
-    assert fmt_g6(-2_922_369) == "-2922.37"
-    assert fmt_g6(2_579_999) == "2580"
-    assert fmt_g6(145_770_600) == "145771"
-    assert fmt_g6(93_707_050) == "93707.1"
+    assert fmt_um(16_915_949) == "16915.949"
+    assert fmt_um(-2_922_369) == "-2922.369"
+    assert fmt_um(2_579_999) == "2579.999"
+    assert fmt_um(145_770_600) == "145770.6"
+    assert fmt_um(93_707_050) == "93707.05"
 }
 
 test "pcb export specctra deduplicates custom pads, applies isRoundKeepout, and resolves composite netclasses" {
@@ -1610,4 +1568,26 @@ test "pcb export specctra expands -D and PROJECTNAME in -o, warns on malformed o
         std.sys.Fs.write("/blocked", std.bytes.of_str("x"))?
         assert run(["-o", "/blocked/a.dsn", "/p/demo.kicad_pcb"]) == 4
     }
+}
+
+test "Specctra preserves track and via precision and emits edge and no-pour keepouts" {
+    let src = r#"(kicad_pcb (version 20261031)
+      (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+      (net 1 "TEST")
+      (gr_rect (start 160 90) (end 180 110) (stroke (width 0.1) (type solid)) (fill none) (layer "Edge.Cuts"))
+      (segment (start 165.647545 100.123456) (end 167.647545 100.123456) (width 0.15) (layer "F.Cu") (net 1))
+      (via (at 167.647545 100.123456) (size 1.123456) (drill 0.4) (layers "F.Cu" "B.Cu") (net 1))
+      (zone (net 1) (layer "F.Cu") (polygon (pts (xy 162 92) (xy 178 92) (xy 178 108) (xy 162 108))))
+      (zone (net 0) (layer "F.Cu") (keepout (tracks allowed) (vias allowed) (copperpour not_allowed))
+        (polygon (pts (xy 163 93) (xy 164 93) (xy 164 94) (xy 163 94)))))"#
+    let b = pcbnew.board.parse(src)?
+    let area = kicad_plot.board_area(b)
+    let dsn = export_dsn(b, src, "test.dsn", DesignRules {}, area)
+    assert dsn.contains("(path F.Cu 150  165647.545 -100123.456  167647.545 -100123.456)")
+    assert dsn.contains("Via[0-1]_1123.456:400_um") && dsn.contains("167647.545 -100123.456 (net TEST)")
+    assert dsn.contains("(window (polygon F.Cu 0  163000 -93000")
+    assert dsn.split("(keepout \"\" (polygon signal 0").len() == 5
+    let pro = std.json.Value.parse(r#"{"board":{"design_settings":{"rules":{"min_copper_edge_clearance":0.01}}}}"#)?
+    let thin = export_dsn(b, src, "test.dsn", DesignRules { pro_root: pro }, area)
+    assert !thin.contains("(keepout \"\" (polygon signal 0")
 }

@@ -53,16 +53,21 @@ pub struct PairLeg {
     pub from: Two,
     /// What was drawn before it, which is not on the board yet.
     pub before: Before,
-    /// The way each trace took alone from pads too far apart, up to `from`.
+    /// The way each trace took up to `from`, to the last click or alone from pads too far apart.
     pub alone: Option<Two<Vec<XY>>>,
     /// Fixed corners of the line between the traces.
     pub corners: Vec<XY>,
-    /// The corners there were before each click.
-    pub clicks: Vec<Vec<XY>>,
+    /// `from`, `alone` and `corners` as they were before each click.
+    pub clicks: Vec<(Two, Option<Two<Vec<XY>>>, Vec<XY>)>,
 }
 impl PairLeg {
     pub fn new(layer: String, from: Two) -> Self {
         Self { layer, sizes: None, from, before: Before::default(), alone: None, corners: vec![], clicks: vec![] }
+    }
+    /// A click: both traces stay as they are so far, and go on from their ends.
+    pub fn fix(&mut self, at: Two, traces: Two<Vec<XY>>) {
+        let was = (std::mem::replace(&mut self.from, at), self.alone.replace(traces), std::mem::take(&mut self.corners));
+        self.clicks.push(was);
     }
     /// Both traces of the whole leg along `corners`, to `to` once they arrive.
     pub fn traces(&self, corners: &[XY], to: Option<Two>, pitch: f64) -> Option<Two<Vec<XY>>> {
@@ -84,7 +89,7 @@ pub struct PairLead {
     pub clear: bool,
     /// Where it ended on both nets, or the vias asked for.
     pub end: Option<Two>,
-    /// Each trace went alone to here, where the pair starts.
+    /// The traces come to here, side by side, and go on from here after a click.
     pub gathered: Option<Two>,
     /// Where other tracks go to make room.
     pub pushed: Vec<Pushed>,

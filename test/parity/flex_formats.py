@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
-RUNTIME = os.environ.get("KICAD_RUNTIME", os.path.expanduser("~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4"))
+RUNTIME = os.environ.get("KICAD_RUNTIME", os.path.expanduser("~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5"))
 KICAD = RUNTIME + "/bin/kicad-cli"
 MODEL = RUNTIME + "/share/kicad/3dmodels/Resistor_SMD.3dshapes/R_0603_1608Metric.step"
 

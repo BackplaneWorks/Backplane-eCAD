@@ -82,7 +82,7 @@ priv fn job_doc_index(s: Server, spec: [u8], kind: u64) -> Option<u64> needs { s
     let found: Vec<u64> = []
     for i in 0..s.docs.len() {
         if s.docs[i].kind != kind { continue }
-        if !file.is_empty() && file != s.docs[i].file && file != s.docs[i].path { continue }
+        if !file.is_empty() && !goes_by(s.docs[i], file) { continue }
         if !name.is_empty() && name != s.docs[i].project { continue }
         if !dir_matches(s.docs[i].dir, dir) { continue }
         found.push(i)
@@ -111,6 +111,14 @@ priv fn job_doc_path(s: Server, settings: [u8], want_kind: u64) -> Option<str> n
     .Some(file)
 }
 
+test "schematic export opts into wire hops through field seven" {
+    let flags: Vec<str> = []
+    append_sch_plot_args(mut flags, [40u8, 1], "", true)
+    assert flags.is_empty()
+    append_sch_plot_args(mut flags, [40u8, 1, 56, 1], "", true)
+    assert flags.len() == 1 && flags[0] == "--draw-hop-over"
+}
+
 priv fn append_sch_plot_args(mut argv: Vec<str>, ps: [u8], out_path: str, bg_on: bool) {
     if !out_path.is_empty() { argv.push("-o"); argv.push(out_path.clone()) }
     let sheet = text(ps, 1)
@@ -132,7 +140,7 @@ priv fn append_sch_plot_args(mut argv: Vec<str>, ps: [u8], out_path: str, bg_on:
         }
         if !pages.is_empty() { argv.push("--pages"); argv.push(pages) }
     }
-    if uint(ps, 7) == 0 { argv.push("--no-hop-over") }
+    if uint(ps, 7) != 0 { argv.push("--draw-hop-over") }
     if uint(ps, 8) != 0 { argv.push("--black-and-white") }
     if !bg_on { argv.push("--no-background-color") }
     let theme = text(ps, 12)
@@ -662,6 +670,9 @@ priv fn design_root(d: Open, texts: Map<str, str>) -> str needs { std.sys.Fs } {
 priv fn sheet_under(root: str, own: str, texts: Map<str, str>) -> bool needs { std.sys.Fs } {
     let seen: Set<str> = Set.new()
     let queue: Vec<str> = [root.clone()]
+    let cfg = eeschema.erc.hierarchy_settings(root, texts)
+    let lookup_name = eeschema.erc.lookup_project(eeschema.erc.sheet_project(root), cfg.project_text)
+    let vars = cfg.text_vars
     if (try std.sys.Fs.read_text("${root[0..root.len() - 10]}.kicad_pro")).ok() is .Some(project) {
         if (try eeschema.erc.Settings.parse(project)).ok() is .Some(set) {
             for t in set.top_level_sheets { queue.push(normalize_path(eeschema.erc.child_file(root, t.filename))) }
@@ -672,7 +683,7 @@ priv fn sheet_under(root: str, own: str, texts: Map<str, str>) -> bool needs { s
         if !seen.insert(file.clone()) { continue }
         let text = texts.lookup(file) ?? std.sys.Fs.read_text(file) ?? ""
         let screen = eeschema.erc.Screen.parse(file, text) catch { _ => continue }
-        for c in screen.sheets { queue.push(normalize_path(eeschema.erc.child_file(file, c.file))) }
+        for c in screen.sheets { queue.push(file_from(cut(file).0, eeschema.erc.sheet_name_for_lookup(c.file, lookup_name, vars))) }
     }
     false
 }

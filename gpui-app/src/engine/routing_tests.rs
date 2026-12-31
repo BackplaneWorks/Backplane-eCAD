@@ -1,5 +1,6 @@
 //! Routes drawn on real boards. Each test writes a board for KiCad's own rules check to judge.
 use super::*;
+use crate::editors::pair::{PairLeg, PairSizes};
 use crate::editors::tools::Half;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -30,7 +31,7 @@ fn routes(way: Way, name: &str) {
             }
         }
     }
-    let (mut tried, mut clear, mut pushed, mut slow) = (0, 0, 0, vec![]);
+    let (mut tried, mut clear, mut arrived, mut pushed, mut slow) = (0, 0, 0, 0, vec![]);
     'nets: for ends in pads.values().filter(|p| p.len() > 1) {
         for pair in ends.windows(2).take(3) {
             let (a, b) = (pair[0], pair[1]);
@@ -58,7 +59,10 @@ fn routes(way: Way, name: &str) {
             if !lead.clear {
                 continue;
             }
-            assert!(lead.joined);
+            // Where there is no way to the pad, a track ends short of it, as in KiCad.
+            let there = lead.points.last().is_some_and(|p| away(*p, b) < 0.01);
+            assert!(lead.joined == there, "{} from {a:?} to {b:?}: {:?}", s.net, lead.points);
+            arrived += usize::from(there);
             clear += 1;
             pushed += usize::from(!lead.pushed.is_empty());
             let mut points = vec![s.at];
@@ -82,10 +86,11 @@ fn routes(way: Way, name: &str) {
         v.sort_by(f64::total_cmp);
         (v[v.len() / 2], v[v.len() - 1])
     };
-    println!("fill: {name}: {clear} of {tried} clear, {pushed} pushing; first ms {:.1?}, again ms {:.1?}", mid(cold), mid(warm));
+    println!("fill: {name}: {clear} of {tried} clear, {arrived} arrived, {pushed} pushing; first ms {:.1?}, again ms {:.1?}", mid(cold), mid(warm));
     if let Some(out) = std::env::var_os("KICAD_TEST_OUT") {
         std::fs::write(PathBuf::from(out).join(format!("{name}.kicad_pcb")), doc.text().unwrap()).unwrap();
     }
+    assert!(arrived * 10 >= clear * 9, "{arrived} of {clear} arrived");
     for _ in 0..clear {
         doc.undo().unwrap();
     }
@@ -340,7 +345,7 @@ fn a_round_corner_keeps_its_distance_and_is_written_as_an_arc() {
                 doc.route_start([20., 20.], "F.Cu", 0.01).unwrap();
                 let lead = doc.route_lead("A", "F.Cu", [0.2, 0.6, 0.3], [20., 20.], to, to, bend, Way::Free, 0.01).unwrap();
                 // It turns the other way when that is what fits.
-                let first = lead.arc.is_some_and(|a| (a[1][1] - 20.).abs() < 1.);
+                let first = lead.arcs.first().is_some_and(|a| (a[1][1] - 20.).abs() < 1.);
                 assert_eq!(lead.clear && first, fits, "{far} {deg} {down} {lead:?}");
             }
         }
@@ -386,6 +391,36 @@ fn a_track_pushes_a_via_where_nets_are_numbered() {
     assert!(ground.iter().any(|n| [n.xy("start"), n.xy("end")].contains(&Some(at))), "its track comes along");
     doc.undo().unwrap();
     assert!(doc.text().unwrap() == was, "one step takes it back");
+}
+
+/// KiCad 11 (0d3d45d68d5): what starts on a track has the solder mask open as that has, what starts on a pad or via not.
+#[test]
+#[ignore = "requires the real Blood library"]
+fn a_route_takes_the_mask_of_the_track_it_starts_on() {
+    let path = std::env::temp_dir().join(format!("mask-{}.kicad_pcb", std::process::id()));
+    std::fs::write(&path, r#"(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.99") (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (4 "In1.Cu" signal) (2 "B.Cu" signal) (1 "F.Mask" user) (3 "B.Mask" user) (25 "Edge.Cuts" user)) (setup (pad_to_mask_clearance 0))
+        (segment (start 10 10) (end 20 10) (width 0.2) (layers "F.Cu" "F.Mask") (solder_mask_margin 0.07) (net "A") (uuid "22222222-2222-4222-8222-222222222201"))
+        (segment (start 10 20) (end 20 20) (width 0.2) (layer "F.Cu") (net "B") (uuid "22222222-2222-4222-8222-222222222202"))
+        (segment (start 10 30) (end 20 30) (width 0.2) (layers "F.Cu" "F.Mask") (net "C") (uuid "22222222-2222-4222-8222-222222222203"))
+        (via (at 20 30) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "C") (uuid "22222222-2222-4222-8222-222222222204")))"#).unwrap();
+    let mut doc = Document::open(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let leg = |layer: &str, points: Vec<XY>| Leg { layer: layer.into(), points, arcs: vec![], width: None };
+    for (shove, y, bare) in [(false, 10., [Some(Some(0.07)), None, Some(Some(0.07))]), (true, 10., [Some(Some(0.07)), None, Some(Some(0.07))]), (false, 20., [None; 3]), (false, 30., [None; 3])] {
+        let was = sexpr::parse(&doc.text().unwrap()).unwrap();
+        let old: Vec<String> = was.all("segment").map(|n| n.get("uuid").unwrap().arg(0)).collect();
+        let legs = vec![leg("F.Cu", vec![[20., y], [25., y]]), leg("In1.Cu", vec![[25., y], [30., y]]), leg("B.Cu", vec![[30., y], [35., y]])];
+        doc.apply(&Edit::Route { legs, vias: vec![[25., y], [30., y]], spans: vec![], width: 0.2, via_size: 0.6, via_drill: 0.3, keep_loops: false, shove }).unwrap();
+        let now = sexpr::parse(&doc.text().unwrap()).unwrap();
+        for (layer, bare) in ["F.Cu", "In1.Cu", "B.Cu"].into_iter().zip(bare) {
+            let made: Vec<_> = now.all("segment").filter(|n| !old.contains(&n.get("uuid").unwrap().arg(0)) && exposed::copper(n).as_deref() == Some(layer)).collect();
+            assert!(!made.is_empty(), "{y} {layer}");
+            for n in made {
+                assert_eq!(exposed::is_open(n).then(|| exposed::margin(n)), bare, "{y} {layer} shove {shove}");
+            }
+        }
+        doc.undo().unwrap();
+    }
 }
 
 /// A pushed via gets a short track from where it was, and the one that this goes on from stays.
@@ -466,6 +501,34 @@ fn a_route_takes_the_sizes_of_each_layer() {
     assert!(doc.text().unwrap() == before);
 }
 
+/// KiCad 11 asks for the size of a via by its kind, and has a clearance rule hold between the two vias of a pair.
+#[test]
+#[ignore = "requires the real Blood library; KICAD_TEST_OUT is a folder for the board"]
+fn new_vias_keep_to_the_rules_of_their_kind() {
+    let path = PathBuf::from(std::env::var_os("KICAD_TEST_OUT").unwrap()).join("via-kinds.kicad_pcb");
+    std::fs::write(&path, r#"(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.0") (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (4 "In1.Cu" signal) (6 "In2.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user)) (setup (pad_to_mask_clearance 0))
+(gr_rect (start 0 0) (end 60 60) (stroke (width 0.1) (type default)) (fill no) (layer "Edge.Cuts") (uuid "40000000-0000-4000-8000-000000000099"))
+(segment (start 5 30) (end 8 30) (width 0.2) (layer "F.Cu") (net "D+") (uuid "40000000-0000-4000-8000-000000000001"))
+(segment (start 5 30.4) (end 8 30.4) (width 0.2) (layer "F.Cu") (net "D-") (uuid "40000000-0000-4000-8000-000000000002")))"#).unwrap();
+    std::fs::write(path.with_extension("kicad_pro"), r#"{"board":{"design_settings":{"rules":{"min_track_width":0.1,"min_clearance":0.1}}},"net_settings":{"classes":[{"name":"Default","clearance":0.1,"track_width":0.2,"via_diameter":0.6,"via_drill":0.3,"microvia_diameter":0.3,"microvia_drill":0.1,"diff_pair_width":0.2,"diff_pair_gap":0.2}]},"meta":{"version":3}}"#).unwrap();
+    let mut far_apart = vec![];
+    for rule in ["", r#"(rule "vias" (condition "A.Type == 'Via' && B.Type == 'Via' && AB.isCoupledDiffPair()") (constraint clearance (min 0.7mm)))"#] {
+        let micro = r#"(rule "micro" (condition "A.isMicroVia()") (constraint via_diameter (opt 0.35mm)) (constraint hole_size (opt 0.12mm)))"#;
+        std::fs::write(path.with_extension("kicad_dru"), format!("(version 1)\n{micro}\n{rule}")).unwrap();
+        let mut doc = Document::open(&path).unwrap();
+        let s = doc.pair_start([8., 30.], "F.Cu", 0.05).unwrap();
+        let span = |b: &str, micro, size, drill| Span { ends: ["F.Cu".into(), b.into()], micro, size, drill, stack: None };
+        assert_eq!(doc.via_sizes("D+", "F.Cu", [20., 30.], &span("In1.Cu", true, 0.3, 0.1)).unwrap(), Some([0.35, 0.12]));
+        assert_eq!(doc.via_sizes("D+", "F.Cu", [20., 30.], &span("In1.Cu", false, 0.6, 0.3)).unwrap(), Some([0.6, 0.3]));
+        let sizes = PairSizes { width: 0.2, gap: 0.2, via: 0.6, drill: 0.3 };
+        let lead = doc.pair_lead(&s.nets, &PairLeg::new(s.layer.clone(), s.at), sizes, [25., 30.2], [25., 30.2], true, Way::Walk, 0.05, Some(&span("B.Cu", false, 0.6, 0.3))).unwrap();
+        assert!(lead.clear);
+        let [a, b] = lead.end.unwrap();
+        far_apart.push((a[0] - b[0]).hypot(a[1] - b[1]));
+    }
+    assert!((far_apart[0] - 0.8).abs() < 2e-6 && (far_apart[1] - 1.3).abs() < 2e-6, "{far_apart:?}");
+}
+
 #[test]
 fn a_click_takes_what_kicads_takes() {
     let seg = |a: XY, b: XY, width: f64, layer: &str, net: &str, id: u32| {
@@ -508,7 +571,8 @@ fn a_click_takes_what_kicads_takes() {
     // Of two as near it is the one on the layer in hand.
     assert_eq!(at([13.9, 30.15], [14., 30.], "F.Cu").unwrap().0, "A");
     assert_eq!(at([13.9, 30.15], [14., 30.], "B.Cu").unwrap().0, "B");
-    assert_eq!(at([13.9, 12.], [14., 12.], "F.Cu"), None);
+    // Out of nowhere it has no net.
+    assert_eq!(at([13.9, 12.], [14., 12.], "F.Cu"), took("", [14., 12.]));
     // The round cap at the end of an arc is not the arc to KiCad, but its body is.
     assert_eq!(at([145.705021, 97.889294], [145.505, 97.6603], "F.Cu"), took("C", [145.52, 98.24]));
     assert_eq!(at([145.7046, 97.9], [145.505, 97.6603], "F.Cu"), took("C", [145.705021, 97.889294]));
@@ -525,7 +589,7 @@ fn a_click_takes_what_kicads_takes() {
         (false, vec![], true, grid),
         (true, vec![], true, grid),
     ] {
-        let reach = Joining { step: 0.5, to_via, hidden, dimmed };
+        let reach = Joining { step: 0.5, to_via, hidden, dimmed, ..Joining::default() };
         let mut end = |raw: XY, grid: XY| doc.route_lead("D", "F.Cu", [0.2, 0.6, 0.3], [5., 55.], grid, raw, true, Way::Free, reach.clone()).unwrap().points.last().copied();
         assert_eq!(end([15.1, 50.3], grid), Some(to), "via {to_via}, dimmed {dimmed}");
         assert_eq!(end([15.1, 60.05], [15., 60.]), Some([15., 60.]));
@@ -533,39 +597,59 @@ fn a_click_takes_what_kicads_takes() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// Where KiCad 17.4 starts a track for a click, and where the cursor then snaps to, on KICAD_TEST_BOARD.
-/// KICAD_TEST_CLICKS has [layer, pointer, the grid point nearest to it, start], and maybe the last three again
-/// for the end, for each, with a grid of 0.5 mm.
+/// KiCad's orthogonal pad entry, from one pad to another, in every router mode and with all four sorts of corners.
 #[test]
-#[ignore = "requires KICAD_TEST_BOARD, KICAD_TEST_CLICKS and the real Blood library"]
-fn clicks_join_what_kicads_do() {
-    let mut doc = Document::open(&PathBuf::from(std::env::var_os("KICAD_TEST_BOARD").unwrap())).unwrap();
-    let clicks = std::fs::read_to_string(std::env::var_os("KICAD_TEST_CLICKS").unwrap()).unwrap();
-    let clicks: Vec<Vec<serde_json::Value>> = serde_json::from_str(&clicks).unwrap();
-    let (mut starts, mut ends, mut tried) = (0, 0, 0);
-    let mut told = |what: &str, spots: &[XY], ours: XY| {
-        let same = away(ours, spots[2]) < 1.5e-6;
-        if !same {
-            println!("note: {what} {:?} grid {:?}: KiCad {:?}, ours {ours:?}", spots[0], spots[1], spots[2]);
+#[ignore = "requires the real Blood library"]
+fn tracks_leave_and_enter_pads_straight() {
+    use crate::editors::track_corners::{Bend, Corners};
+    let file = std::env::temp_dir().join(format!("square-pads-{}.kicad_pcb", std::process::id()));
+    let pad = |n: u8, at: &str| format!(r#"(footprint "L:P" (layer "F.Cu") (uuid "33333333-3333-4333-8333-33333333330{n}") (at {at}) (pad "1" smd rect (at 0 0) (size 2 1) (layers "F.Cu") (net "A") (uuid "33333333-3333-4333-8333-33333333331{n}")))"#);
+    let wall = r#"(segment (start 24 9) (end 24 12.5) (width 0.2) (layer "F.Cu") (net "B") (uuid "33333333-3333-4333-8333-333333333320"))"#;
+    std::fs::write(&file, format!(r#"(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.99") (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user)) (setup (pad_to_mask_clearance 0)) {}{}{wall})"#, pad(1, "20 10"), pad(2, "30 16"))).unwrap();
+    let (from, to) = ([20., 10.], [30., 16.]);
+    let step = |line: &[XY]| [line[1][0] - line[0][0], line[1][1] - line[0][1]];
+    // Along the pad for 1.2 mm at least, or across it for 0.7 mm.
+    let straight = |d: [f64; 2]| (d[1].abs() < 1e-6 && d[0].abs() > 1.2 - 1e-5) || (d[0].abs() < 1e-6 && d[1].abs() > 0.7 - 1e-5);
+    let (mut changed, mut straight_in) = (0, 0);
+    for way in [Way::Free, Way::Walk, Way::Shove] {
+        for corners in [Corners::Sharp45, Corners::Round45, Corners::Sharp90, Corners::Round90] {
+            for ahead in [true, false] {
+                let bend = Bend { straight: ahead, corners };
+                let mut doc = Document::open(&file).unwrap();
+                let reach = |square_pads, at_start| Joining { step: 0.2, square_pads, at_start, ..Joining::default() };
+                let run = |lead: &Lead, from: XY| -> Vec<XY> { std::iter::once(from).chain(lead.points.iter().copied()).collect() };
+                let said = format!("{way:?} {corners:?} {ahead}");
+                let plain = doc.route_lead("A", "F.Cu", [0.2, 0.6, 0.3], from, to, to, bend, way, reach(false, true)).unwrap();
+                let lead = doc.route_lead("A", "F.Cu", [0.2, 0.6, 0.3], from, to, to, bend, way, reach(true, true)).unwrap();
+                let mut line = run(&lead, from);
+                assert!(lead.joined && line.last() == Some(&to), "{said}: {line:?}");
+                // As in KiCad a bend that begins or ends right in the pad stays: nothing is joined inside an arc.
+                let bent_out = lead.arcs.iter().any(|arc| arc[0] == from);
+                assert!(bent_out || straight(step(&line)), "{said}: leaves by {line:?}");
+                assert!(way == Way::Free || lead.clear, "{said}");
+                for arc in &lead.arcs {
+                    assert!(line.windows(2).any(|w| w == [arc[0], arc[2]]), "{said}: {arc:?} is not in {line:?}");
+                }
+                line.reverse();
+                let bent_in = lead.arcs.iter().any(|arc| arc[2] == to);
+                assert!(!(bent_in || bent_out) || matches!(corners, Corners::Round45 | Corners::Round90), "{said}: {line:?}");
+                assert!(bent_in || straight(step(&line)), "{said}: enters by {line:?}");
+                straight_in += usize::from(!bent_in && !bent_out);
+                changed += usize::from(lead.points != plain.points);
+                // Going on from a corner there is nothing to leave, and a via at the end enters nothing.
+                let on = doc.route_lead("A", "F.Cu", [0.2, 0.6, 0.3], from, to, to, bend, way, Joining { to_via: true, ..reach(true, false) }).unwrap();
+                let was = doc.route_lead("A", "F.Cu", [0.2, 0.6, 0.3], from, to, to, bend, way, Joining { to_via: true, ..reach(false, false) }).unwrap();
+                assert_eq!(on.points, was.points, "{said}");
+                // What is shown can be laid.
+                if way != Way::Free {
+                    let mut leg = Leg::new("F.Cu", vec![from]);
+                    leg.follow(lead);
+                    doc.apply(&Edit::Route { legs: vec![leg], vias: vec![], spans: vec![], width: 0.2, via_size: 0.6, via_drill: 0.3, keep_loops: false, shove: way == Way::Shove }).unwrap_or_else(|e| panic!("{said}: {e}"));
+                }
+            }
         }
-        same as usize
-    };
-    for click in &clicks {
-        let layer = click[0].as_str().unwrap();
-        let spots: Vec<XY> = click[1..].iter().map(|p| [p[0].as_f64().unwrap(), p[1].as_f64().unwrap()]).collect();
-        let start = doc.route_start_on(spots[0], Some(spots[1]), layer, 0.5);
-        // Without copper there KiCad starts on the grid.
-        starts += told(&format!("start {layer}"), &spots, start.as_ref().map_or(spots[1], |s| s.at));
-        let (Ok(start), Some(end)) = (start, spots.get(3..6)) else { continue };
-        tried += 1;
-        let sizes = [start.width.unwrap_or(0.2), 0.6, 0.3];
-        // With a via in hand, which joins copper of any layer.
-        let set = |name: &str| std::env::var_os(name).is_some();
-        // With the layer that the track is not on hidden, or dimmed.
-        let hidden = if set("KICAD_TEST_HIDE") { vec![if layer == "F.Cu" { 2 } else { 0 }] } else { vec![] };
-        let reach = Joining { step: 0.5, to_via: set("KICAD_TEST_VIA"), hidden, dimmed: set("KICAD_TEST_DIM") };
-        let lead = doc.route_lead(&start.net, &start.layer, sizes, spots[2], end[1], end[0], true, Way::Free, reach).unwrap();
-        ends += told(&format!("end {} from {:?}", start.layer, spots[2]), end, lead.points.last().copied().unwrap_or(spots[2]));
     }
-    println!("fill: clicks: {starts} of {} starts and {ends} of {tried} ends as in KiCad", clicks.len());
+    std::fs::remove_file(&file).unwrap();
+    assert!(changed > 6, "{changed}");
+    assert!(straight_in >= 12, "{straight_in}");
 }

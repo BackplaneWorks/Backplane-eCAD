@@ -68,7 +68,7 @@ fn a_hatch_can_start_elsewhere_on_each_layer() {
 #[test]
 fn thieving_has_no_net_and_one_layer() {
     let mut n = zone("");
-    assert!(set(&mut n, "Fill mode", "copper thieving", &board_layers(), 20260206).unwrap_err().contains("newest KiCad"));
+    assert!(set(&mut n, "Fill mode", "copper thieving", &board_layers(), 20260206).unwrap_err().contains("Upgrade File Format"));
     done(&mut n, &[("Fill mode", "copper thieving"), ("Thieving pattern", "hatch"), ("Thieving line width", "0.4"), ("Thieving stagger", "yes")]).unwrap();
     assert!(n.get("net").is_none() && !has_net(&n) && says(&n, "Layers").is_none() && says(&n, "Thieving size").is_none());
     assert_eq!((n.get("layer").unwrap().arg(0), n.all("filled_polygon").count()), ("In1.Cu".into(), 1));
@@ -141,7 +141,7 @@ fn every_way_to_fill_is_filled() {
     let old = folder.join("old.kicad_pcb");
     std::fs::write(&old, before.replacen("20260826", "20260206", 1)).unwrap();
     let mut older = Document::open(&old).unwrap();
-    assert!(older.apply(&paste).unwrap_err().contains("newest KiCad"));
+    assert!(older.apply(&paste).unwrap_err().contains("Upgrade File Format"));
     doc.apply(&paste).unwrap();
     doc.undo().unwrap();
     doc.apply(&Edit::FillZones).unwrap();

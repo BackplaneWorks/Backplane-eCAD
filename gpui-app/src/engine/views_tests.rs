@@ -82,7 +82,8 @@ fn a_save_without_changes_writes_nothing() {
     moved(&mut doc, [51., 59.5], [0., 10.]);
     doc.save().unwrap();
     let third = Stamp::of(&file);
-    assert!(third != second && late.behind().unwrap());
+    assert!(third != second, "{third:?} after a save");
+    assert!(late.behind().unwrap());
     late.save_changed().unwrap();
     assert!(Stamp::of(&file) == third, "a saved file was written again");
     moved(&mut doc, [51., 69.5], [0., 10.]);
@@ -245,8 +246,8 @@ fn a_sheet_changed_before_it_is_opened_is_drawn_with_the_change() {
     let command = [field(1, b"type.googleapis.com/kiapi.common.commands.DeleteItems"), field(2, &body)].concat();
     let request = [field(1, &field(2, b"agent:test")), field(2, &command)].concat();
     let Answer::Reply(_) = answer(&request, std::time::Duration::from_secs(5)).unwrap() else { panic!("busy") };
-    let name = child.canonicalize().unwrap();
-    assert_eq!(unsaved_apart().unwrap(), [name]);
+    let apart: Vec<_> = unsaved_apart().unwrap().iter().map(|f| f.canonicalize().unwrap()).collect();
+    assert_eq!(apart, [child.canonicalize().unwrap()]);
     let mut opened = Document::open_shared(&child).unwrap();
     let drawn = left(&mut opened);
     assert!(!opened.text().unwrap().contains("two") && opened.dirty());

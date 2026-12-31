@@ -41,6 +41,24 @@ priv fn compiled_index(b: pcbnew.board.Board,q: BoardQuery,move r: pcbnew.rules.
     move idx
 }
 
+/// What the shapes of length tuning keep clear of: the board under these rules, without `gone`.
+fn tuning_world(b: pcbnew.board.Board,move r: pcbnew.rules.Rules,gone: Vec<u64>) -> BoardIndex {
+    let idx = compiled_index(b,BoardQuery { net:"",path:[],copper:0,edge:0,hole:0,cached_pours:.Some(false) },move r)
+    let _ = update_slots(mut idx,b,[],gone)
+    move idx
+}
+
+/// NODE::CheckColliding for a line, with the nanometres that KiCad's router allows.
+fn runs_free(mut b: pcbnew.board.Board,idx: BoardIndex,line: Vec<pcbnew.geom.P>,t: Trace) -> bool {
+    for i in 1..line.len() {
+        if line[i-1] == line[i] { continue }
+        let s = leg(spot(line[i-1].x,line[i-1].y),spot(line[i].x,line[i].y),t)
+        let .Some(found) = query_blockers(mut b,idx,s,false,500,false) else { return false }
+        if !found.is_empty() { return false }
+    }
+    true
+}
+
 priv fn configured_preview(mut state: RuleBoard, walk_mode: bool, move q: BoardQuery) -> Option<str> {
     set_candidate_via(mut state.index,q)
     query_shape(mut state.board,mut state.index,walk_mode,move q)
@@ -96,6 +114,18 @@ priv fn physical_enabled(r: pcbnew.rules.Rules) -> bool {
     pcbnew.rules.has_rules(r,.Physical) || pcbnew.rules.has_rules(r,.PhysicalHole)
 }
 
+// Copper without a net is one net too, in KiCad's router and in its DRC. A hole that has
+// no copper around it stays in the way.
+priv fn same_net(b: pcbnew.board.Board,e: Obstacle,net: i64) -> bool {
+    if e.net != net || net > 0 { return e.net == net }
+    if e.kind == .HoleClearance {
+        let item = b.items[e.item]
+        if item.machined_hole != pcbnew.board.NONE { return false }
+        if item.kind == .Pad && b.pads[item.sub].kind == .Unplated { return false }
+    }
+    has_net(b,e)
+}
+
 priv fn candidate_gap(b: pcbnew.board.Board,r: pcbnew.rules.Rules,i: u64,e: Obstacle,floor: i64) -> i64 {
     candidate_gap_with_bore(b,r,i,e,floor,0)
 }
@@ -105,7 +135,7 @@ priv fn candidate_gap_with_bore(b: pcbnew.board.Board,r: pcbnew.rules.Rules,i: u
     if e.exact { return 0 }
     if e.kind == .Disallow { return floor }
     let mask = e.layers & b.items[i].layers & pcbnew.board.ALL_CU
-    let same = e.net > 0 && e.net == b.items[i].net.to_i64()
+    let same = same_net(b,e,b.items[i].net.to_i64())
     let machined = b.items[i].kind == .Via && (b.vias[b.items[i].sub].machined & mask) != 0
     let waive = same || e.free_pad
     if e.free_pad && !physical_enabled(r) { return -1 }
@@ -114,10 +144,9 @@ priv fn candidate_gap_with_bore(b: pcbnew.board.Board,r: pcbnew.rules.Rules,i: u
     for layer in 0..64u64 {
         if (mask >> layer) == 0 { break }
         if ((mask >> layer) & 1) == 0 { continue }
-        let k = if e.kind == .Clearance && pcbnew.rules.coupled(r,b,i,e.item) &&
-            pcbnew.rules.has_rules(r,.PairGap) { pcbnew.rules.Ct.PairGap } else { e.kind }
+        // Also between the two of a pair, whose smaller gap is a clearance rule of its own.
         if !waive {
-            gap = std.num.max(gap,minimum(pcbnew.rules.find(r,b,k,i,e.item,layer)))
+            gap = std.num.max(gap,minimum(pcbnew.rules.find(r,b,e.kind,i,e.item,layer)))
         }
         let bore_gap: i64 = -1
         if b.items[i].hr > 0 && (e.kind == .HoleClearance || (e.kind == .Clearance && (!same || machined))) {

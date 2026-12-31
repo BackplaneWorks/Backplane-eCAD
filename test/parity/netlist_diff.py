@@ -21,7 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-ORACLE = os.environ.get("KICAD_CLI") or str(Path.home() / ".backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli")
+ORACLE = os.environ.get("KICAD_CLI") or str(Path.home() / ".backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5/bin/kicad-cli")
 SHARE = Path(ORACLE).resolve().parent.parent / "share/kicad"
 ENV = {k: v for k, v in os.environ.items() if k != "BLOOD_KICAD_BRIDGE"}
 # What the oracle's start script sets for itself.

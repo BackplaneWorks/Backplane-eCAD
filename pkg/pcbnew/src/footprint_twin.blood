@@ -154,6 +154,10 @@ struct Area {
     hatch_value: f64 = 0.1
     hatch_hole: f64 = 0.15
     rings: Vec<Ring> = []
+    /// Whether parts are to be placed in it, and those of what: a sheet, a component class or a group, and its name.
+    placing: bool = false
+    source_kind: str = "sheetname"
+    source: str = ""
     uuid: str = ""
 }
 
@@ -746,7 +750,12 @@ priv fn read_area(d: Doc, i: u64, s: Stand, flip: bool, absolute: bool, copper: 
             if flag(d, j, "thru_hole_only") { a.connect = 3 }
             if maybe_length(d, j, "clearance") is .Some(v) { a.clearance = v }
         } else if h == "min_thickness" { a.thickness = len_at(d, arg(d, j, 0))
-        } else if h == "placement" { a.rule = true
+        } else if h == "placement" {
+            a.rule = true
+            a.placing = flag(d, j, "enabled")
+            for word in ["sheetname", "component_class", "group"] {
+                if kid(d, j, word) != NONE { a.source_kind = word.clone(); a.source = string(d, j, word) }
+            }
         } else if h == "keepout" {
             a.rule = true
             a.bans[1] = false
@@ -862,34 +871,6 @@ priv fn by_layers(a: u64, b: u64) -> std.Ordering {
     if x != 0 { .Greater } else if y != 0 { .Less } else { .Equal }
 }
 
-priv fn by_ring(a: Vec<Corner>, b: Vec<Corner>) -> std.Ordering {
-    if a.len() != b.len() { return a.len().cmp(b.len()) }
-    for k in 0..a.len() {
-        let c = by_point(a[k].p, b[k].p)
-        if c != .Equal { return c }
-    }
-    .Equal
-}
-
-priv fn tenths(a: f64) -> i64 { pcbnew.geom.round(a * 10.0) }
-
-priv fn by_drawn(a: Drawn, b: Drawn) -> std.Ordering {
-    let c = a.layer.cmp(b.layer).then(a.form.cmp(b.form))
-    if c != .Equal { return c }
-    if a.form == POLYGON { c = by_ring(a.ring.at, b.ring.at)
-    } else if a.form >= OVAL {
-        c = by_point(a.p, b.p).then(by_point(a.q, b.q)).then(by_point(a.mid, b.mid)).then(a.major.cmp(b.major)).then(a.minor.cmp(b.minor))
-            .then(tenths(a.turn).cmp(tenths(b.turn)))
-        if a.form == OVAL_ARC { c = c.then(tenths(a.from).cmp(tenths(b.from))).then(tenths(a.to).cmp(tenths(b.to))) }
-    } else {
-        c = by_point(a.p, b.p).then(by_point(a.q, b.q))
-        if a.form == BOW { c = c.then(by_point(a.mid, b.mid)) }
-        if a.form == BEZIER { c = c.then(by_point(a.c1, b.c1)).then(by_point(a.c2, b.c2)) }
-    }
-    c.then(a.width.cmp(b.width)).then(a.uuid.cmp(b.uuid))
-}
-
-/// Pad numbers in KiCad's order, where a run of digits counts as a number.
 priv fn by_number(a: str, b: str) -> std.Ordering {
     let i: u64 = 0
     let j: u64 = 0
@@ -946,16 +927,6 @@ priv fn by_land(a: Land, b: Land, s: Stand) -> std.Ordering {
     }
     if c != .Equal { return c }
     by_layers(a.layers, b.layers).then(a.uuid.cmp(b.uuid))
-}
-
-priv fn by_area(a: Area, b: Area) -> std.Ordering {
-    let c = a.priority.cmp(b.priority).then(by_layers(a.layers, b.layers))
-    if c != .Equal { return c }
-    let x: Vec<Corner> = []
-    let y: Vec<Corner> = []
-    for r in a.rings { for p in r.at { x.push(p) } }
-    for r in b.rings { for p in r.at { y.push(p) } }
-    by_ring(x, y).then(a.uuid.cmp(b.uuid))
 }
 
 // ---- KiCad's tests ----
@@ -1038,19 +1009,22 @@ priv fn around(mut ring: Vec<pcbnew.geom.P>) {
 }
 
 /// `stroke` says whether the pen counts, which it only does on copper.
-priv fn drawn_differs(a: Drawn, b: Drawn, stroke: bool, corner: bool) -> bool {
+priv fn drawn_differs(a: Drawn, b: Drawn, stroke: bool) -> bool {
     if a.form != b.form { return true }
     if a.form == BOX {
         let p = pcbnew.geom.pt(std.num.min(a.p.x, a.q.x), std.num.min(a.p.y, a.q.y))
         let q = pcbnew.geom.pt(std.num.max(a.p.x, a.q.x), std.num.max(a.p.y, a.q.y))
         if apart(p, pcbnew.geom.pt(std.num.min(b.p.x, b.q.x), std.num.min(b.p.y, b.q.y))) { return true }
         if apart(q, pcbnew.geom.pt(std.num.max(b.p.x, b.q.x), std.num.max(b.p.y, b.q.y))) { return true }
-        if corner && a.radius != b.radius { return true }
+        if a.radius != b.radius { return true }
     } else if a.form == POLYGON {
         if a.ring.at.len() != b.ring.at.len() || a.ring.at.is_empty() || rings_differ(a.ring.at, b.ring.at) { return true }
     } else if a.form >= OVAL {
         if apart(a.mid, b.mid) || a.major != b.major || a.minor != b.minor || a.turn != b.turn { return true }
         if a.form == OVAL_ARC && (a.from != b.from || a.to != b.to) { return true }
+    } else if a.form == SEGMENT {
+        // Either end can come first, whichever way they were sorted.
+        if (apart(a.p, b.p) || apart(a.q, b.q)) && (apart(a.p, b.q) || apart(a.q, b.p)) { return true }
     } else {
         if apart(a.p, b.p) || apart(a.q, b.q) { return true }
         if a.form == BOW && pcbnew.geom.norm(a.mid, b.mid) > 500.0 { return true }
@@ -1101,7 +1075,7 @@ priv fn lands_differ(b: Board, x: Land, y: Land, s: Stand, t: Stand, spread: boo
         if f.shape == 5 && (std.f64.abs(f.cut - g.cut) > 0.00001 || f.corners != g.corners) { return true }
         if apart(pcbnew.geom.pt(grown(f.offset.x, gx.0), grown(f.offset.y, gx.1)), pcbnew.geom.pt(grown(g.offset.x, gy.0), grown(g.offset.y, gy.1))) { return true }
         if f.prims.len() != g.prims.len() { return true }
-        for k in 0..f.prims.len() { if drawn_differs(f.prims[k], g.prims[k], true, false) { return true } }
+        for k in 0..f.prims.len() { if drawn_differs(f.prims[k], g.prims[k], true) { return true } }
     }
     x.slot != y.slot || hole_of(x, s, gx) != hole_of(y, t, gy)
 }
@@ -1111,7 +1085,59 @@ priv fn hole_of(l: Land, s: Stand, g: (f64, f64)) -> pcbnew.geom.P {
     if l.slot { pcbnew.geom.pt(grown(l.drill.x, g.0), grown(l.drill.y, g.1)) } else { pcbnew.geom.pt(grown(l.drill.x, even), grown(l.drill.y, even)) }
 }
 
+/// Pairs every area with one of the library's that matches it, whatever their order. As KiCad 11, by augmenting paths.
+priv fn areas_unpaired(b: Board, x: Vec<Area>, y: Vec<Area>) -> bool {
+    let n = x.len()
+    let owner: Vec<u64> = []
+    for _ in 0..n { owner.push(NONE) }
+    for i in 0..n {
+        let seen: Vec<bool> = []
+        for _ in 0..n { seen.push(false) }
+        if !paired(b, x, y, i, mut seen, mut owner) { return true }
+    }
+    false
+}
+
+priv fn paired(b: Board, x: Vec<Area>, y: Vec<Area>, i: u64, mut seen: Vec<bool>, mut owner: Vec<u64>) -> bool {
+    for step in 0..y.len() {
+        // The one in the same place first: mostly it is that.
+        let k = (i + step) % y.len()
+        if seen[k] || areas_differ(b, x[i], y[k]) { continue }
+        seen[k] = true
+        let held = owner[k]
+        if held == NONE || paired(b, x, y, held, mut seen, mut owner) {
+            owner[k] = i
+            return true
+        }
+    }
+    false
+}
+
+/// An outline of four sides that are level and upright but for the tolerance counts as the rectangle around it.
+priv fn squared_up(mut x: Drawn) {
+    if x.form != POLYGON || x.ring.at.len() != 4 { return }
+    let level: Vec<bool> = []
+    let upright: Vec<bool> = []
+    let p = x.ring.at[0].p
+    let q = p
+    for k in 0u64..4 {
+        if x.ring.at[k].arc != NONE { return }
+        let a = x.ring.at[k].p
+        let c = x.ring.at[(k + 1) % 4].p
+        level.push(abs(a.y - c.y) <= 10)
+        upright.push(abs(a.x - c.x) <= 10)
+        p = pcbnew.geom.pt(std.num.min(p.x, a.x), std.num.min(p.y, a.y))
+        q = pcbnew.geom.pt(std.num.max(q.x, a.x), std.num.max(q.y, a.y))
+    }
+    if !(level[0] && upright[1] && level[2] && upright[3]) && !(upright[0] && level[1] && upright[2] && level[3]) { return }
+    x.form = BOX
+    x.p = p
+    x.q = q
+    x.radius = 0
+}
+
 priv fn areas_differ(b: Board, x: Area, y: Area) -> bool {
+    if x.placing != y.placing || (x.placing && (x.source_kind != y.source_kind || x.source != y.source)) { return true }
     if x.smoothing != y.smoothing || x.radius != y.radius || x.name != y.name || x.priority != y.priority || x.rule != y.rule { return true }
     for k in 0u64..5 { if x.bans[k] != y.bans[k] { return true } }
     if layers_differ(x.layers, y.layers & b.enabled, has(y.layers, 4)) { return true }
@@ -1130,10 +1156,19 @@ priv fn twins_differ(b: Board, move x: Twin, move y: Twin) -> bool {
     if x.drawn.len() != y.drawn.len() || x.codes.len() != y.codes.len() || x.lands.len() != y.lands.len() || x.areas.len() != y.areas.len() { return true }
     let s = x.stand
     let t = y.stand
-    x.drawn.sort_by { p, q => by_drawn(p, q) }
-    y.drawn.sort_by { p, q => by_drawn(p, q) }
-    for k in 0..x.drawn.len() {
-        if x.drawn[k].layer != y.drawn[k].layer || drawn_differs(x.drawn[k], y.drawn[k], is_copper(x.drawn[k].layer), true) { return true }
+    // As KiCad 11: each takes the first of the library's that it matches and that is still free. A point off by a nanometre
+    // changes the order of a sort, and with it who is compared with whom.
+    for k in 0..x.drawn.len() { squared_up(mut x.drawn[k]) }
+    for k in 0..y.drawn.len() { squared_up(mut y.drawn[k]) }
+    let free: Vec<bool> = []
+    for _ in y.drawn { free.push(true) }
+    let first: u64 = 0
+    for p in x.drawn {
+        while first < free.len() && !free[first] { first += 1 }
+        let k = first
+        while k < free.len() && (!free[k] || p.layer != y.drawn[k].layer || drawn_differs(p, y.drawn[k], is_copper(p.layer))) { k += 1 }
+        if k >= free.len() { return true }
+        free[k] = false
     }
     x.codes.sort_by { p, q => p.layer.cmp(q.layer).then(p.uuid.cmp(q.uuid)) }
     y.codes.sort_by { p, q => p.layer.cmp(q.layer).then(p.uuid.cmp(q.uuid)) }
@@ -1145,10 +1180,7 @@ priv fn twins_differ(b: Board, move x: Twin, move y: Twin) -> bool {
     x.lands.sort_by { p, q => by_land(p, q, s) }
     y.lands.sort_by { p, q => by_land(p, q, t) }
     for k in 0..x.lands.len() { if lands_differ(b, x.lands[k], y.lands[k], s, t, !x.custom_stack) { return true } }
-    x.areas.sort_by { p, q => by_area(p, q) }
-    y.areas.sort_by { p, q => by_area(p, q) }
-    for k in 0..x.areas.len() { if areas_differ(b, x.areas[k], y.areas[k]) { return true } }
-    false
+    areas_unpaired(b, x.areas, y.areas)
 }
 
 /// Embedded tables have no separate board item. Include their cell frames

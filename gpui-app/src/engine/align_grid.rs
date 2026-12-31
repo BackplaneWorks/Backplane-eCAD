@@ -362,6 +362,16 @@ pub(crate) fn plan_schematic_align(
                     put.push(n);
                 }
             }
+            "table" => {
+                let Some(at) = n.get("cells").and_then(|c| c.all("table_cell").next()).and_then(|c| c.xy("at")) else {
+                    continue;
+                };
+                let to = snap_xy(at, grid_mm, grid_origin);
+                if moved_by(at, to) {
+                    shift(&mut n, [to[0] - at[0], to[1] - at[1]]);
+                    put.push(n);
+                }
+            }
             key => {
                 let Some(at) = n.xy("at").or_else(|| n.xy("start")).or_else(|| n.xy("center")) else {
                     continue;

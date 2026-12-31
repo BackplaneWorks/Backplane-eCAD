@@ -6,7 +6,7 @@ usage: unreadable_exports.py CLI BOARD
 import os, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 
-KICAD = os.environ.get("KICAD_CLI", os.path.expanduser("~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli"))
+KICAD = os.environ.get("KICAD_CLI", os.path.expanduser("~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5/bin/kicad-cli"))
 KINDS = {"vrml": [], "copper-json": [], "svg": ["--layers", "F.Cu"], "pdf": ["--layers", "F.Cu"], "dxf": ["--layers", "F.Cu"], "ps": ["--layers", "F.Cu"], "png": ["--layers", "F.Cu"]}
 KINDS = {("pcb", k): a for k, a in KINDS.items()} | {("sch", k): [] for k in ("svg", "pdf", "dxf", "ps")}
 SAID = ("Failed to load board", "Failed to load schematic", "Schematic file does not exist or is not accessible", "Board file does not exist or is not accessible")

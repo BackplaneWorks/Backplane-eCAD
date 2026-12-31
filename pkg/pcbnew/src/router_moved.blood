@@ -201,7 +201,6 @@ priv fn moved_gap(b: pcbnew.board.Board,r: pcbnew.rules.Rules,a: Obstacle,e: Obs
     let ct = if e.kind == .Edge { pcbnew.rules.Ct.Edge }
         else if both { pcbnew.rules.Ct.HoleToHole }
         else if hole { pcbnew.rules.Ct.HoleClearance }
-        else if pcbnew.rules.has_rules(r,.PairGap) && pcbnew.rules.coupled(r,b,i,j) { pcbnew.rules.Ct.PairGap }
         else { pcbnew.rules.Ct.Clearance }
     let gap = if waive { -1 } else if ct == .Edge { limits.edge }
         else if hole { limits.hole } else { limits.copper }

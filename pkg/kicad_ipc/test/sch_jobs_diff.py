@@ -60,7 +60,13 @@ JOBS = [
 if os.environ.get("ONLY"):
     JOBS = [j for j in JOBS if j[0] in os.environ["ONLY"].split(",")]
 
-OWN = re.compile(rb"Generat|GENERAT|Creat|CREAT|<date>|\(date |\"(Vendor|Application|Version)\"|SoftwarePackage|%%CreationDate|\d{4}[-/]\d\d[-/]\d\d")
+OWN = re.compile(rb"Generat|GENERAT|Creat|CREAT|<date>|\(date |%%CreationDate|\d{4}[-/]\d\d[-/]\d\d")
+
+def metadata(line):
+    if b"GenerationSoftware" in line or b"SoftwarePackage" in line or line.startswith(b"G04 Created by "):
+        return False
+    return OWN.search(line)
+
 
 
 def normalize_file(path, top):
@@ -89,7 +95,8 @@ def normalize_file(path, top):
     if path.endswith(".svg"):
         b = re.sub(rb"<title>.*?</title>|<desc>.*?</desc>", b"", b, flags=re.S)
         b = re.sub(rb">\s*<", b">\n<", b)
-    lines = [s.strip() for s in b.splitlines() if s.strip() and not OWN.search(s)]
+    b = re.sub(rb"(?<= date )\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:[+-]\d\d:\d\d|Z)?", b"TIME", b)
+    lines = [s.strip() for s in b.splitlines() if s.strip() and not metadata(s)]
     return ("lines", lines)
 
 

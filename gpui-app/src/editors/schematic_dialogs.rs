@@ -427,6 +427,8 @@ pub struct UpdatePcbDialogState {
     /// rather than syncing from the live schematic.
     pub netlist_path: Option<PathBuf>,
     pub options: UpdateOptions,
+    /// True when the current preview plan creates at least one new board group with a design-block link.
+    pub has_new_linked_groups: bool,
     /// What the engine would do with these choices.
     pub lines: Vec<UpdateLine>,
     pub warnings: Vec<String>,
@@ -437,7 +439,15 @@ pub struct UpdatePcbDialogState {
 impl Default for UpdatePcbDialogState {
     fn default() -> Self {
         let options = UpdateOptions { replace: true, ..Default::default() };
-        Self { is_open: false, netlist_path: None, options, lines: vec![], warnings: vec![], status: None }
+        Self {
+            is_open: false,
+            netlist_path: None,
+            options,
+            has_new_linked_groups: false,
+            lines: vec![],
+            warnings: vec![],
+            status: None,
+        }
     }
 }
 
@@ -457,7 +467,18 @@ impl UpdatePcbDialogState {
         .filter(|c| c.0 > 0)
         .map(|(n, word)| format!("{n} {word}"))
         .collect();
-        if said.is_empty() { "Nothing to change.".into() } else { format!("{}. One step to undo.", said.join(", ")) }
+        if said.is_empty() {
+            return "Nothing to change.".into();
+        }
+        let will_apply_blocks = self.netlist_path.is_none()
+            && self.options.transfer_groups
+            && self.options.apply_design_block_layouts
+            && self.has_new_linked_groups;
+        if will_apply_blocks {
+            format!("{}. One step to undo, block layouts are a second step.", said.join(", "))
+        } else {
+            format!("{}. One step to undo.", said.join(", "))
+        }
     }
 }
 
@@ -477,6 +498,8 @@ pub enum UpdatePcbAction {
     ToggleRelinkByRef,
     ToggleDeleteExtra,
     ToggleReplaceFootprints,
+    ToggleTransferGroups,
+    ToggleApplyDesignBlockLayouts,
     RunUpdatePcb,
 }
 
@@ -708,6 +731,51 @@ pub fn render_update_pcb_dialog(
                             state.options.replace,
                             UpdatePcbAction::ToggleReplaceFootprints,
                         ))
+                        .child(toggle(
+                            "Group footprints based on symbol group",
+                            state.options.transfer_groups,
+                            UpdatePcbAction::ToggleTransferGroups,
+                        ))
+                        .when(!is_netlist, |d| {
+                            let enabled = state.options.transfer_groups;
+                            let checked = enabled && state.options.apply_design_block_layouts;
+                            let cb = on_action.clone();
+                            d.child(
+                                div()
+                                    .id("update-pcb-apply-db-layouts")
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .pl_4()
+                                    .when(enabled, |el| el.cursor_pointer())
+                                    .text_size(px(11.0))
+                                    .text_color(if enabled { theme.text() } else { theme.dim() })
+                                    .tooltip(crate::ui::tooltip(
+                                        "For each new group created from a design block, apply the block's saved footprint placement and routing automatically.",
+                                        None,
+                                        *theme,
+                                    ))
+                                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                        if enabled {
+                                            cb(
+                                                UpdatePcbAction::ToggleApplyDesignBlockLayouts,
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    })
+                                    .child(
+                                        div()
+                                            .w(px(12.0))
+                                            .h(px(12.0))
+                                            .bg(if checked { theme.accent() } else { theme.bg() })
+                                            .border_1()
+                                            .border_color(theme.line()),
+                                    )
+                                    .child("Apply design block layouts to new groups"),
+                            )
+                        })
                         .child(list),
                 )
                 .child(
@@ -752,8 +820,11 @@ pub fn render_update_pcb_dialog(
 // 4. SPICE Simulation Runner & GPUI Waveform Viewer (ngspice)
 // ============================================================================
 
+mod analyses;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SpiceAnalysis {
+    Batch(analyses::Kind),
     OperatingPoint,
     #[default]
     Transient,
@@ -768,6 +839,7 @@ impl SpiceAnalysis {
             Self::Transient => "TRAN",
             Self::AcSweep => "AC (Bode)",
             Self::DcSweep => "DC Sweep",
+            Self::Batch(kind) => kind.names().2,
         }
     }
 }
@@ -811,6 +883,15 @@ fn to_view(frac: f64, x0: f64, x1: f64) -> Option<f64> {
     (-1e-9..=1.0 + 1e-9).contains(&at).then(|| at.clamp(0.0, 1.0))
 }
 
+/// Stashed transmission trace record preserved across Smith Chart toggles and `.wbk` reloads
+/// (`simulator_frame_ui.cpp:4270-4283, 4678-4688`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SmithStashedTrace {
+    vector: String,
+    name: String,
+    base_type: i64,
+}
+
 #[derive(Debug, Clone)]
 struct SpicePlotUi {
     cursors_enabled: bool,
@@ -829,7 +910,14 @@ struct SpicePlotUi {
     show_console: bool,
     show_side_panel: bool,
     tuner_overrides: Vec<(String, f64)>,
+    /// Component refs explicitly picked via `eeschema.Simulation.tune` (focused/highlighted in the
+    /// Tuner panel without modifying `tuner_overrides` until the user adjusts a value).
+    selected_tuners: Vec<String>,
     custom_probes: Vec<String>,
+    /// Pre-Run picked single current probes (`I(<ref>)`) awaiting resolution against the first
+    /// exported deck. Scoped to picker entries so loaded workbook currents like `I(Q1:c)` or
+    /// `I(V1)` beside `RV1` are never dropped or prefix-retargeted.
+    pending_current_probes: Vec<String>,
     plot_x_range: Option<(f64, f64)>,
     plot_y_range: Option<(f64, f64)>,
     /// Normalized display-X zoom window `[0.0, 1.0]` (linear for TRAN/DC, log10 for AC Bode).
@@ -851,6 +939,14 @@ struct SpicePlotUi {
     last_scroll_zoom_y: bool,
     /// Last CSV export status `(is_ok, message)`.
     export_notice: Option<(bool, String)>,
+    /// Smith chart mode for S-parameter (`.sp`) runs (`eeschema.Simulator.toggleSmithChart`,
+    /// KiCad 17.4 `simulator_frame_ui.cpp:4911-5025`).
+    smith_mode: bool,
+    smith_zoom: f64,
+    smith_pan: (f64, f64),
+    /// Transmission traces (`S_i_j`, `i != j`) hidden while in Smith mode so leaving Smith mode
+    /// restores them cleanly.
+    smith_stashed_traces: Vec<SmithStashedTrace>,
 }
 
 const MAX_ZOOM_HISTORY: usize = 64;
@@ -889,6 +985,87 @@ impl SpicePlotUi {
 
     fn apply_fit(&mut self) -> bool {
         self.apply_zoom_xy(0.0, 1.0, 0.0, 1.0)
+    }
+
+    /// Toggle Smith chart mode, stashing transmission traces (`S_i_j`, `i != j`) on enter and
+    /// restoring them on exit (including when leaving Smith mode before Run after loading a
+    /// workbook saved in Smith mode). Shared by the toolbar button and `SpiceSimState::toggle_smith_chart`.
+    fn toggle_smith_mode(&mut self, mut waveforms: Option<&mut [SpiceWaveform]>) -> bool {
+        if !self.smith_mode {
+            self.smith_stashed_traces.clear();
+            let mut stashed_names: Vec<String> = Vec::new();
+            if let Some(wfs) = waveforms.as_deref_mut() {
+                for wf in wfs.iter_mut() {
+                    if wf.visible && !is_smith_reflection_trace(&wf.name) {
+                        stashed_names.push(wf.name.clone());
+                        self.smith_stashed_traces.push(SmithStashedTrace {
+                            vector: wf.name.clone(),
+                            name: wf.name.clone(),
+                            base_type: 0,
+                        });
+                        wf.visible = false;
+                    }
+                }
+            }
+            // Also stash any transmission probes in `custom_probes` not already stashed from waveforms,
+            // skipping any probe whose plotted waveform was already explicitly hidden (`!wf.visible`)
+            // so unticked transmission traces stay hidden across Smith on -> off.
+            let mut kept_probes = Vec::with_capacity(self.custom_probes.len());
+            for p in &self.custom_probes {
+                if !is_smith_reflection_trace(p) {
+                    let plotted_hidden = waveforms.as_deref().is_some_and(|wfs| {
+                        wfs.iter()
+                            .any(|w| !w.visible && w.name.eq_ignore_ascii_case(p))
+                    });
+                    if !plotted_hidden
+                        && !self
+                            .smith_stashed_traces
+                            .iter()
+                            .any(|s| s.vector.eq_ignore_ascii_case(p))
+                    {
+                        self.smith_stashed_traces.push(SmithStashedTrace {
+                            vector: p.clone(),
+                            name: p.clone(),
+                            base_type: 0,
+                        });
+                    }
+                    if !plotted_hidden {
+                        stashed_names.push(p.clone());
+                    } else {
+                        kept_probes.push(p.clone());
+                    }
+                } else {
+                    kept_probes.push(p.clone());
+                }
+            }
+            if !stashed_names.is_empty() && !self.custom_probes.is_empty() {
+                self.custom_probes = kept_probes;
+            }
+            self.smith_mode = true;
+            true
+        } else {
+            let stashed = std::mem::take(&mut self.smith_stashed_traces);
+            if let Some(wfs) = waveforms.as_deref_mut() {
+                for wf in wfs.iter_mut() {
+                    if stashed.iter().any(|s| s.vector.eq_ignore_ascii_case(&wf.name)) {
+                        wf.visible = true;
+                    }
+                }
+            }
+            if !self.custom_probes.is_empty() || waveforms.as_deref().is_none_or(|w| w.is_empty()) {
+                for s in &stashed {
+                    if !self
+                        .custom_probes
+                        .iter()
+                        .any(|p| p.eq_ignore_ascii_case(&s.vector))
+                    {
+                        self.custom_probes.push(s.vector.clone());
+                    }
+                }
+            }
+            self.smith_mode = false;
+            false
+        }
     }
 
     /// Proportional scroll-wheel / trackpad zoom (`factor = 0.75^(clamp(dy, -72, 72) / 24)`):
@@ -1052,7 +1229,9 @@ impl Default for SpicePlotUi {
             show_console: false,
             show_side_panel: true,
             tuner_overrides: Vec::new(),
+            selected_tuners: Vec::new(),
             custom_probes: Vec::new(),
+            pending_current_probes: Vec::new(),
             plot_x_range: None,
             plot_y_range: None,
             view_x0: 0.0,
@@ -1066,6 +1245,10 @@ impl Default for SpicePlotUi {
             last_scroll_zoom_at: None,
             last_scroll_zoom_y: false,
             export_notice: None,
+            smith_mode: false,
+            smith_zoom: 1.0,
+            smith_pan: (0.0, 0.0),
+            smith_stashed_traces: Vec::new(),
         }
     }
 }
@@ -1123,6 +1306,9 @@ pub struct SpiceSimState {
     /// Non-fatal warning when `ngspice` exits 0 but returns no plot traces (e.g. missing vector
     /// on a requested sweep while `.op` or `.meas` still produced values).
     pub warning: Option<String>,
+    /// Warning recorded when a pre-Run picked current probe (e.g. `I(D1)` for a subcircuit `XD1`)
+    /// could not be resolved against the freshly exported deck, preserved across `set_run_outcome`.
+    probe_warning: Option<String>,
     pub error: Option<String>,
     probe: SpiceProbe,
     ui: Rc<RefCell<SpicePlotUi>>,
@@ -1332,7 +1518,7 @@ fn find_ngspice_with(
                 .unwrap_or_else(|_| p.to_path_buf()));
         }
         return Err(format!(
-            "KICAD_NGSPICE points to a missing file: {}. Install ngspice or update KICAD_NGSPICE.",
+            "KICAD_NGSPICE points to a missing file: {}. Clear or update KICAD_NGSPICE.",
             p.display()
         ));
     }
@@ -1385,14 +1571,29 @@ fn find_ngspice_with(
             }
         }
     }
-    Err("ngspice not found. Install ngspice or set KICAD_NGSPICE to the ngspice executable path.".into())
+    Err("ngspice not found. Repair the Backplane-eCAD runtime or set KICAD_NGSPICE.".into())
 }
 
 fn ngspice_command() -> Result<Command, String> {
     let bin = find_ngspice()?;
+    Ok(spice_command_for(&bin))
+}
+
+fn spice_command_for(bin: &Path) -> Command {
     let mut cmd = Command::new(bin);
+    // Only our package ships this startup file. Leave other installations alone.
+    if let Some(root) = bin.parent().and_then(Path::parent) {
+        let scripts = root.join("share/backplane/spice");
+        if scripts.join("spinit").is_file() {
+            cmd.env("SPICE_SCRIPTS", scripts);
+            for name in ["analog", "digital", "spice2poly", "table", "tlines", "xtradev", "xtraevt"] {
+                let model = root.join("lib/ngspice").join(format!("{name}.cm"));
+                cmd.env(format!("BP_CM_{name}"), model);
+            }
+        }
+    }
     no_console(&mut cmd);
-    Ok(cmd)
+    cmd
 }
 
 fn spice_temp_base() -> PathBuf {
@@ -1424,6 +1625,7 @@ impl Default for SpiceSimState {
             result_deck: None,
             last_log: String::new(),
             warning: None,
+            probe_warning: None,
             error: None,
             probe: SpiceProbe::Idle,
             ui: Rc::new(RefCell::new(SpicePlotUi::default())),
@@ -1432,7 +1634,7 @@ impl Default for SpiceSimState {
 }
 
 pub fn default_rc_demo_deck() -> String {
-    r#"* KiCad Blood SPICE Deck
+    r#"* Backplane-eCAD SPICE Deck
 V1 in 0 PULSE(0 3.3 0 1u 1u 500u 1m)
 R1 in out 1k
 C1 out 0 100n
@@ -1453,11 +1655,11 @@ fn first_spice_token(line: &str) -> Option<String> {
 }
 
 fn is_other_analysis_token(tok: &str) -> bool {
-    matches!(tok, ".noise" | ".sens" | ".disto" | ".sp")
+    analyses::Kind::from_token(tok).is_some()
 }
 
 fn is_analysis_or_end_token(tok: &str) -> bool {
-    matches!(tok, ".op" | ".tran" | ".ac" | ".dc" | ".print" | ".end")
+    matches!(tok, ".op" | ".tran" | ".ac" | ".dc" | ".sp" | ".print" | ".end")
         || is_other_analysis_token(tok)
 }
 
@@ -1500,8 +1702,9 @@ pub fn detect_deck_analysis(deck: &str) -> Option<SpiceAnalysis> {
         match tok.as_str() {
             ".op" => return Some(SpiceAnalysis::OperatingPoint),
             ".tran" => return Some(SpiceAnalysis::Transient),
-            ".ac" => return Some(SpiceAnalysis::AcSweep),
+            ".ac" | ".sp" => return Some(SpiceAnalysis::AcSweep),
             ".dc" => return Some(SpiceAnalysis::DcSweep),
+            other if is_other_analysis_token(other) => return spice_analysis_from_line(line),
             _ => {}
         }
     }
@@ -1677,6 +1880,7 @@ fn collect_matching_print_cards(deck: &str, analysis: SpiceAnalysis) -> Vec<Stri
         SpiceAnalysis::Transient => "tran",
         SpiceAnalysis::AcSweep => "ac",
         SpiceAnalysis::DcSweep => "dc",
+        SpiceAnalysis::Batch(kind) => kind.names().0,
     };
     let lines: Vec<&str> = deck.lines().collect();
     let mut subckt_depth = 0usize;
@@ -1748,6 +1952,7 @@ pub fn apply_analysis_to_deck(deck: &str, analysis: SpiceAnalysis) -> String {
         SpiceAnalysis::Transient => "tran",
         SpiceAnalysis::AcSweep => "ac",
         SpiceAnalysis::DcSweep => "dc",
+        SpiceAnalysis::Batch(kind) => kind.names().0,
     };
     let raw_lines: Vec<&str> = deck.lines().collect();
     let mut lines: Vec<String> = Vec::new();
@@ -1891,6 +2096,7 @@ pub fn apply_analysis_to_deck(deck: &str, analysis: SpiceAnalysis) -> String {
                 lines.push(format!(".print ac {print_exprs}"));
             }
         }
+        SpiceAnalysis::Batch(kind) => push_cmd(&mut lines, existing_cmd.as_deref().unwrap_or(kind.example())),
         SpiceAnalysis::DcSweep => {
             if let Some(cmd) = existing_cmd.as_deref() {
                 push_cmd(&mut lines, cmd);
@@ -1918,40 +2124,68 @@ pub fn apply_analysis_to_deck(deck: &str, analysis: SpiceAnalysis) -> String {
     out
 }
 
-fn detect_unsupported_only_analysis(deck: &str) -> Option<&'static str> {
-    if detect_deck_analysis(deck).is_some() {
-        return None;
+// A noise sweep creates separate spectrum and integrated plots. Distortion
+// produces one plot per harmonic. Capture every plot under its own name.
+fn batch_plot_deck(deck: &str) -> String {
+    let mut lines: Vec<_> = deck.lines().collect();
+    let end = lines.iter().position(|l| first_spice_token(l).as_deref() == Some(".end"));
+    if let Some(end) = end {
+        lines.truncate(end);
     }
-    let mut subckt_depth = 0usize;
-    let mut control_depth = 0usize;
-    for line in deck.lines() {
-        let Some(tok) = first_spice_token(line) else {
+    lines.extend([
+        ".control", "set noaskquit", "set nomoremode", "run", "foreach p $plots",
+        "setplot $p", "echo @@ecad-plot $p", "display", "print all", "end", "quit", ".endc", ".end", "",
+    ]);
+    lines.join("\n")
+}
+
+fn parse_batch_plots(stdout: &str) -> SpiceRunResult {
+    let mut result = SpiceRunResult { raw_log: stdout.to_owned(), ..Default::default() };
+    for section in stdout.split("@@ecad-plot ").skip(1) {
+        let Some((name, data)) = section.split_once('\n') else { continue };
+        let name = name.trim();
+        if name == "const" {
             continue;
-        };
-        match tok.as_str() {
-            ".subckt" => subckt_depth += 1,
-            ".ends" => subckt_depth = subckt_depth.saturating_sub(1),
-            ".control" => control_depth += 1,
-            ".endc" => control_depth = control_depth.saturating_sub(1),
-            ".noise" if subckt_depth == 0 && control_depth == 0 => return Some("Noise"),
-            ".sens" if subckt_depth == 0 && control_depth == 0 => return Some("Sensitivity"),
-            ".disto" if subckt_depth == 0 && control_depth == 0 => return Some("Distortion"),
-            ".sp" if subckt_depth == 0 && control_depth == 0 => return Some("S-parameter"),
-            _ => {}
+        }
+        if name.starts_with("pz") {
+            for (signal, value) in analyses::roots(data) {
+                result.op_values.push((format!("{name}: {signal}"), value));
+            }
+            continue;
+        }
+        let plot = parse_ngspice_output(data);
+        for mut wave in plot.waveforms {
+            wave.name = format!("{name}: {}", wave.name);
+            result.waveforms.push(wave);
+        }
+        for (signal, value) in plot.op_values {
+            result.op_values.push((format!("{name}: {signal}"), value));
         }
     }
-    None
+    result
+}
+
+fn native_plot_analysis(deck: &str) -> Option<&'static str> {
+    match detect_deck_analysis(deck) {
+        Some(SpiceAnalysis::Batch(kind)) => Some(kind.names().2),
+        _ => None,
+    }
 }
 
 /// Drop top-level `.meas`/`.measure` cards whose analysis type does not match `analysis` and
 /// `.four` cards when `analysis != Transient` (along with their `+` continuations), so ngspice
 /// never exits 1 or drops tables on single-analysis or workbook-replaced decks.
 fn strip_mismatched_meas_and_four(deck: &str, analysis: SpiceAnalysis) -> String {
-    let want_mode = match analysis {
-        SpiceAnalysis::OperatingPoint => "op",
-        SpiceAnalysis::Transient => "tran",
-        SpiceAnalysis::AcSweep => "ac",
-        SpiceAnalysis::DcSweep => "dc",
+    let want_mode = if deck_has_sparam_directive(deck) {
+        "sp"
+    } else {
+        match analysis {
+            SpiceAnalysis::OperatingPoint => "op",
+            SpiceAnalysis::Transient => "tran",
+            SpiceAnalysis::AcSweep => "ac",
+            SpiceAnalysis::DcSweep => "dc",
+            SpiceAnalysis::Batch(kind) => kind.names().0,
+        }
     };
     let raw_lines: Vec<&str> = deck.lines().collect();
     let mut out: Vec<String> = Vec::with_capacity(raw_lines.len());
@@ -2045,6 +2279,76 @@ fn strip_mismatched_meas_and_four(deck: &str, analysis: SpiceAnalysis) -> String
     joined
 }
 
+/// Strip top-level `.print <kind> ...` cards whose analysis kind does not match `want_kind`
+/// (e.g. strip `.print ac`/`tran`/`dc`/`op` when substituting a `.sp` workbook directive, or
+/// strip `.print sp` when substituting `.ac`), peeking past `+` continuation spacers when the
+/// kind sits on a continuation line, and preserving `.subckt`/`.control` blocks
+/// and intermediate comment lines verbatim.
+fn strip_mismatched_prints(deck: &str, want_kind: &str) -> String {
+    let lines: Vec<&str> = deck.lines().collect();
+    let mut subckt_depth = 0usize;
+    let mut control_depth = 0usize;
+    let mut skip_cont = false;
+    let mut out: Vec<&str> = Vec::new();
+    let mut changed = false;
+    for (idx, &line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if skip_cont {
+            if trimmed.starts_with('+') {
+                continue;
+            }
+            if is_spice_continuation_spacer(trimmed) {
+                out.push(line);
+                continue;
+            }
+            skip_cont = false;
+        }
+        if let Some(tok) = first_spice_token(line) {
+            match tok.as_str() {
+                ".subckt" => subckt_depth += 1,
+                ".ends" => subckt_depth = subckt_depth.saturating_sub(1),
+                ".control" => control_depth += 1,
+                ".endc" => control_depth = control_depth.saturating_sub(1),
+                ".print" if subckt_depth == 0 && control_depth == 0 => {
+                    let cleaned = strip_spice_inline_comment(line);
+                    let kind_opt = cleaned.split_whitespace().nth(1).map(str::to_string).or_else(|| {
+                        for &next in &lines[idx + 1..] {
+                            let nt = next.trim();
+                            if is_spice_continuation_spacer(nt) {
+                                continue;
+                            }
+                            if let Some(rest) = nt.strip_prefix('+') {
+                                let nc = strip_spice_inline_comment(rest);
+                                if let Some(k) = nc.split_whitespace().next() {
+                                    return Some(k.to_string());
+                                }
+                                continue;
+                            }
+                            break;
+                        }
+                        None
+                    });
+                    if let Some(k) = kind_opt
+                        && !k.eq_ignore_ascii_case(want_kind)
+                    {
+                        skip_cont = true;
+                        changed = true;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.push(line);
+    }
+    if !changed {
+        return deck.to_string();
+    }
+    let mut joined = out.join("\n");
+    joined.push('\n');
+    joined
+}
+
 /// Prepare a schematic SPICE deck for simulation, applying any active workbook directive
 /// (including multi-line solver `.option` lines) and extra workbook SPICE directives (`.save ...`)
 /// over the freshly prepared deck.
@@ -2055,24 +2359,41 @@ pub fn prepare_run_deck(
     workbook_directive: Option<&str>,
     extra_directives: &[String],
 ) -> (SpiceAnalysis, String) {
-    if mode_override.is_none()
-        && workbook_directive.is_none()
-        && let Some(kind_name) = detect_unsupported_only_analysis(raw_deck)
-    {
-        return (
-            fallback_analysis,
-            format!(
-                "* Unsupported analysis: {kind_name} analysis isn't supported here yet. Pick TRAN, AC, DC or OP to run one of those.\n"
-            ),
-        );
+    let specified = workbook_directive.and_then(spice_analysis_from_command);
+    if let Some(mode @ SpiceAnalysis::Batch(kind)) = specified.or(mode_override).or_else(|| detect_deck_analysis(raw_deck)) {
+        let mut deck = match workbook_directive {
+            Some(cmd) if specified.is_some() => replace_analysis_directive_in_deck(raw_deck, cmd),
+            _ if detect_deck_analysis(raw_deck) == Some(mode) => raw_deck.to_owned(),
+            _ => apply_analysis_to_deck(raw_deck, mode),
+        };
+        deck = strip_mismatched_prints(&deck, kind.names().0);
+        deck = strip_mismatched_meas_and_four(&deck, mode);
+        return (mode, inject_extra_spice_directives(&deck, extra_directives));
     }
-    let (analysis, mut deck) =
-        prepare_schematic_deck(raw_deck, mode_override, fallback_analysis);
-    if let Some(dir_cmd) = workbook_directive
+    // When a workbook / command-editor directive overrides the schematic's analysis, substitute
+    // it and drop mismatched `.print` lines FIRST so `prepare_schematic_deck` injects the right
+    // `.save all` and `.print <final_kind>` defaults for the final analysis.
+    let (analysis, mut deck) = if let Some(dir_cmd) = workbook_directive
         && is_spice_analysis_directive(dir_cmd)
     {
-        deck = replace_analysis_directive_in_deck(&deck, dir_cmd);
-    }
+        let substituted = replace_analysis_directive_in_deck(raw_deck, dir_cmd);
+        let target_mode = spice_analysis_from_command(dir_cmd).unwrap_or(fallback_analysis);
+        let want_print = if deck_has_sparam_directive(dir_cmd) {
+            "sp"
+        } else {
+            match target_mode {
+                SpiceAnalysis::OperatingPoint => "op",
+                SpiceAnalysis::Transient => "tran",
+                SpiceAnalysis::AcSweep => "ac",
+                SpiceAnalysis::DcSweep => "dc",
+                SpiceAnalysis::Batch(kind) => kind.names().0,
+            }
+        };
+        let cleaned = strip_mismatched_prints(&substituted, want_print);
+        prepare_schematic_deck(&cleaned, None, target_mode)
+    } else {
+        prepare_schematic_deck(raw_deck, mode_override, fallback_analysis)
+    };
     deck = strip_mismatched_meas_and_four(&deck, analysis);
     if !extra_directives.is_empty() {
         deck = inject_extra_spice_directives(&deck, extra_directives);
@@ -2102,61 +2423,122 @@ pub fn prepare_schematic_deck(
         return (first, apply_analysis_to_deck(raw_deck, first));
     }
     if let Some(detected) = detected {
-        let mut subckt_depth = 0usize;
-        let mut control_depth = 0usize;
+        let is_sp = detected == SpiceAnalysis::AcSweep && deck_has_sparam_directive(raw_deck);
+        let want_print = if is_sp {
+            "sp"
+        } else {
+            match detected {
+                SpiceAnalysis::OperatingPoint => "op",
+                SpiceAnalysis::Transient => "tran",
+                SpiceAnalysis::AcSweep => "ac",
+                SpiceAnalysis::DcSweep => "dc",
+                SpiceAnalysis::Batch(kind) => kind.names().0,
+            }
+        };
+        let cleaned_deck = strip_mismatched_prints(raw_deck, want_print);
+        let raw_deck = cleaned_deck.as_str();
         let mut has_print = false;
-        for line in raw_deck.lines() {
-            if let Some(tok) = first_spice_token(line) {
+        let mut has_print_sp = false;
+        let mut has_save_all = false;
+        for card in fold_top_level_spice_cards(raw_deck) {
+            if let Some(tok) = first_spice_token(&card) {
                 match tok.as_str() {
-                    ".subckt" => subckt_depth += 1,
-                    ".ends" => subckt_depth = subckt_depth.saturating_sub(1),
-                    ".control" => control_depth += 1,
-                    ".endc" => control_depth = control_depth.saturating_sub(1),
-                    ".print" if subckt_depth == 0 && control_depth == 0 => has_print = true,
+                    ".print" => {
+                        has_print = true;
+                        if card
+                            .split_whitespace()
+                            .nth(1)
+                            .is_some_and(|k| k.eq_ignore_ascii_case("sp"))
+                        {
+                            has_print_sp = true;
+                        }
+                    }
+                    ".save" => {
+                        if card
+                            .split_whitespace()
+                            .skip(1)
+                            .any(|t| t.eq_ignore_ascii_case("all"))
+                        {
+                            has_save_all = true;
+                        }
+                    }
                     _ => {}
                 }
             }
         }
-        if has_print {
+        let print_satisfied = if is_sp { has_print_sp } else { has_print };
+        if print_satisfied && (!is_sp || has_save_all) {
             return (detected, raw_deck.to_string());
         }
-        // Keep the schematic's original analysis card verbatim; only insert a `.print` line
-        // before the top-level `.end`.
-        let (nodes, v_sources) = extract_spice_signals_and_sources(raw_deck);
-        let print_nodes: Vec<&str> = match detected {
-            SpiceAnalysis::AcSweep => {
-                let driven = voltage_source_positive_nodes(raw_deck);
-                let non_driven: Vec<&str> = nodes
-                    .iter()
-                    .filter(|n| !driven.iter().any(|d| d == &n.to_ascii_lowercase()))
-                    .take(6)
-                    .map(String::as_str)
-                    .collect();
-                if !non_driven.is_empty() {
-                    non_driven
+        let mut subckt_depth = 0usize;
+        let mut control_depth = 0usize;
+        // Keep the schematic's original analysis card verbatim; only insert a missing `.save all`
+        // (required by batch ngspice `.sp`) and/or `.print` line before the top-level `.end`.
+        let mut injected_lines: Vec<String> = Vec::new();
+        if is_sp && !has_save_all {
+            injected_lines.push(".save all".to_string());
+        }
+        if !print_satisfied {
+            if is_sp {
+                let mut ports: Vec<u32> = parse_smith_port_impedances_opt(raw_deck).into_keys().collect();
+                ports.sort_unstable();
+                let mut sp_exprs: Vec<String> = Vec::new();
+                if ports.len() >= 2 {
+                    for &p in &ports {
+                        sp_exprs.push(format!("s_{p}_{p}"));
+                    }
+                    for &r in &ports {
+                        for &d in &ports {
+                            if r != d && sp_exprs.len() < 8 {
+                                sp_exprs.push(format!("s_{r}_{d}"));
+                            }
+                        }
+                    }
                 } else {
-                    nodes.iter().take(6).map(String::as_str).collect()
+                    sp_exprs.extend(["s_1_1", "s_2_2", "s_2_1"].into_iter().map(str::to_string));
+                }
+                injected_lines.push(format!(".print sp {}", sp_exprs.join(" ")));
+            } else {
+                let (nodes, v_sources) = extract_spice_signals_and_sources(raw_deck);
+                let print_nodes: Vec<&str> = match detected {
+                    SpiceAnalysis::AcSweep => {
+                        let driven = voltage_source_positive_nodes(raw_deck);
+                        let non_driven: Vec<&str> = nodes
+                            .iter()
+                            .filter(|n| !driven.iter().any(|d| d == &n.to_ascii_lowercase()))
+                            .take(6)
+                            .map(String::as_str)
+                            .collect();
+                        if !non_driven.is_empty() {
+                            non_driven
+                        } else {
+                            nodes.iter().take(6).map(String::as_str).collect()
+                        }
+                    }
+                    _ => nodes.iter().take(6).map(String::as_str).collect(),
+                };
+                let mut print_exprs: Vec<String> =
+                    print_nodes.iter().map(|n| format!("v({n})")).collect();
+                if detected == SpiceAnalysis::OperatingPoint {
+                    for src in v_sources.iter().take(6) {
+                        print_exprs.push(format!("i({src})"));
+                    }
+                }
+                if !print_exprs.is_empty() {
+                    let mode_kw = match detected {
+                        SpiceAnalysis::OperatingPoint => "op",
+                        SpiceAnalysis::Transient => "tran",
+                        SpiceAnalysis::AcSweep => "ac",
+                        SpiceAnalysis::DcSweep => "dc",
+                        SpiceAnalysis::Batch(kind) => kind.names().0,
+                    };
+                    injected_lines.push(format!(".print {mode_kw} {}", print_exprs.join(" ")));
                 }
             }
-            _ => nodes.iter().take(6).map(String::as_str).collect(),
-        };
-        let mut print_exprs: Vec<String> =
-            print_nodes.iter().map(|n| format!("v({n})")).collect();
-        if detected == SpiceAnalysis::OperatingPoint {
-            for src in v_sources.iter().take(6) {
-                print_exprs.push(format!("i({src})"));
-            }
         }
-        if print_exprs.is_empty() {
+        if injected_lines.is_empty() {
             return (detected, raw_deck.to_string());
         }
-        let mode_kw = match detected {
-            SpiceAnalysis::OperatingPoint => "op",
-            SpiceAnalysis::Transient => "tran",
-            SpiceAnalysis::AcSweep => "ac",
-            SpiceAnalysis::DcSweep => "dc",
-        };
-        let print_line = format!(".print {mode_kw} {}", print_exprs.join(" "));
         let mut out_lines: Vec<String> = Vec::new();
         let mut inserted = false;
         subckt_depth = 0;
@@ -2169,7 +2551,7 @@ pub fn prepare_schematic_deck(
                     ".control" => control_depth += 1,
                     ".endc" => control_depth = control_depth.saturating_sub(1),
                     ".end" if subckt_depth == 0 && control_depth == 0 && !inserted => {
-                        out_lines.push(print_line.clone());
+                        out_lines.extend(injected_lines.iter().cloned());
                         inserted = true;
                     }
                     _ => {}
@@ -2178,7 +2560,7 @@ pub fn prepare_schematic_deck(
             out_lines.push(line.to_string());
         }
         if !inserted {
-            out_lines.push(print_line);
+            out_lines.extend(injected_lines);
             out_lines.push(".end".to_string());
         }
         let mut out = out_lines.join("\n");
@@ -2191,48 +2573,13 @@ pub fn prepare_schematic_deck(
 /// Discover `blood-kicad-cli` (or `kicad-cli`) for SPICE netlist export.
 pub fn find_spice_cli(cli_override: Option<&Path>) -> Result<PathBuf, String> {
     if let Some(p) = cli_override {
-        if p.is_file() {
-            return Ok(p.to_path_buf());
-        }
-        return Err(format!("Configured KiCad CLI not found: {}", p.display()));
-    }
-    if let Some(p) = std::env::var_os("KICAD_BLOOD_CLI").map(PathBuf::from) {
+        let p = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
         if p.is_file() {
             return Ok(p);
         }
-        return Err(format!("KICAD_BLOOD_CLI not found: {}", p.display()));
+        return Err(format!("Configured KiCad CLI not found: {}", p.display()));
     }
-    let exe_name = format!("blood-kicad-cli{}", std::env::consts::EXE_SUFFIX);
-    if let Ok(exe) = std::env::current_exe() {
-        let sibling = exe.with_file_name(&exe_name);
-        if sibling.is_file() {
-            return Ok(sibling);
-        }
-    }
-    if let Some(root) = std::env::var_os("BACKPLANE_KICAD_BLOOD").map(PathBuf::from) {
-        for cand in [
-            root.join(&exe_name),
-            root.join("bin").join(&exe_name),
-            root.join("target/release").join(&exe_name),
-            root.join("target/debug").join(&exe_name),
-        ] {
-            if cand.is_file() {
-                return Ok(cand);
-            }
-        }
-    }
-    if let Some(cli) = kicad_blood_sys::program("blood-kicad-cli") {
-        return Ok(cli);
-    }
-    if let Some(paths) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&paths) {
-            let cand = dir.join(&exe_name);
-            if cand.is_file() {
-                return Ok(cand);
-            }
-        }
-    }
-    Err("blood-kicad-cli not found; set KICAD_BLOOD_CLI or place it beside the app.".into())
+    crate::editors::multiboard::require_blood_cli()
 }
 
 fn copy_schematic_support_tree(
@@ -2472,20 +2819,106 @@ impl SpiceSimState {
         );
         self.analysis = mode;
         self.deck = deck;
+        self.canonicalize_probes_against_deck();
+    }
+
+    /// Resolve any pre-Run picked single current probes (e.g. `I(LED1)` -> `I(DLED1)`) against
+    /// `self.deck`, deduplicating after remapping and surfacing a warning for any probe that
+    /// resolves to a subcircuit or missing device. Scoped to `pending_current_probes` so loaded workbook currents such as
+    /// `I(Q1:c)` are preserved intact.
+    pub fn canonicalize_probes_against_deck(&mut self) {
+        if self.deck.trim().is_empty() {
+            return;
+        }
+        let mut warnings: Vec<String> = Vec::new();
+        {
+            let mut st = self.ui.borrow_mut();
+            let pending = std::mem::take(&mut st.pending_current_probes);
+            if pending.is_empty() {
+                return;
+            }
+            let mut next: Vec<String> = Vec::with_capacity(st.custom_probes.len());
+            for probe in std::mem::take(&mut st.custom_probes) {
+                let is_pending = pending.iter().any(|p| p.eq_ignore_ascii_case(&probe));
+                let resolved = if is_pending
+                    && !is_registered_user_signal(&probe, &self.user_defined_signals)
+                {
+                    let compact: String = probe.split_whitespace().collect();
+                    if is_single_wrapped_call(&compact, "i(") {
+                        let inner = &compact[2..compact.len() - 1];
+                        match resolve_current_probe_in_deck(&self.deck, inner) {
+                            Ok(r) => r,
+                            Err(msg) => {
+                                warnings.push(msg);
+                                continue;
+                            }
+                        }
+                    } else {
+                        probe
+                    }
+                } else {
+                    probe
+                };
+                if !next
+                    .iter()
+                    .any(|e| probe_matches_signal(e, &resolved, &self.user_defined_signals))
+                {
+                    next.push(resolved);
+                }
+            }
+            st.custom_probes = next;
+        }
+        self.probe_warning = if warnings.is_empty() {
+            None
+        } else {
+            Some(warnings.join(" | "))
+        };
+        if self.probe_warning.is_some() {
+            self.warning = self.probe_warning.clone();
+        }
+    }
+
+    fn merge_run_warning(&mut self, run_warning: Option<String>) -> Option<String> {
+        match (self.probe_warning.take(), run_warning) {
+            (Some(pw), Some(rw)) if !rw.contains(pw.as_str()) => Some(format!("{pw} | {rw}")),
+            (Some(pw), _) => Some(pw),
+            (None, rw) => rw,
+        }
     }
 
     pub fn set_run_result(&mut self, res: Result<SpiceRunResult, String>) {
         self.running = false;
         match res {
-            Ok(ok) => {
+            Ok(mut ok) => {
+                self.canonicalize_probes_against_deck();
+                {
+                    let st = self.ui.borrow();
+                    if st.smith_mode {
+                        for wf in &mut ok.waveforms {
+                            if !is_smith_reflection_trace(&wf.name)
+                                || st
+                                    .smith_stashed_traces
+                                    .iter()
+                                    .any(|s| s.vector.eq_ignore_ascii_case(&wf.name))
+                            {
+                                wf.visible = false;
+                            }
+                        }
+                    }
+                }
                 self.last_log = ok.raw_log.clone();
-                self.warning = empty_run_warning(&self.deck, &ok, "");
+                self.warning = self.merge_run_warning(empty_run_warning(&self.deck, &ok, ""));
                 self.result = Some(ok);
                 self.result_analysis = Some(self.analysis);
                 self.result_deck = Some(self.effective_deck());
                 self.error = None;
             }
             Err(err) => {
+                self.canonicalize_probes_against_deck();
+                let err = match self.probe_warning.take() {
+                    Some(pw) if !err.contains(pw.as_str()) => format!("{pw} ({err})"),
+                    _ => err,
+                };
                 self.result = None;
                 self.result_analysis = None;
                 self.result_deck = None;
@@ -2499,14 +2932,35 @@ impl SpiceSimState {
         self.running = false;
         self.last_log = outcome.combined_log;
         match outcome.result {
-            Ok(ok) => {
+            Ok(mut ok) => {
+                self.canonicalize_probes_against_deck();
+                {
+                    let st = self.ui.borrow();
+                    if st.smith_mode {
+                        for wf in &mut ok.waveforms {
+                            if !is_smith_reflection_trace(&wf.name)
+                                || st
+                                    .smith_stashed_traces
+                                    .iter()
+                                    .any(|s| s.vector.eq_ignore_ascii_case(&wf.name))
+                            {
+                                wf.visible = false;
+                            }
+                        }
+                    }
+                }
                 self.result = Some(ok);
                 self.result_analysis = Some(self.analysis);
                 self.result_deck = Some(self.effective_deck());
-                self.warning = outcome.warning;
+                self.warning = self.merge_run_warning(outcome.warning);
                 self.error = None;
             }
             Err(err) => {
+                self.canonicalize_probes_against_deck();
+                let err = match self.probe_warning.take() {
+                    Some(pw) if !err.contains(pw.as_str()) => format!("{pw} ({err})"),
+                    _ => err,
+                };
                 self.result = None;
                 self.result_analysis = None;
                 self.result_deck = None;
@@ -2540,6 +2994,22 @@ impl SpiceSimState {
         None
     }
 
+    /// Return the probe list to pass to ngspice on Run: `custom_probes`, plus any stashed
+    /// transmission traces (`S_i_j`, `i != j`) while in Smith mode so toggling Smith off shows
+    /// them immediately without requiring a second Run.
+    pub fn run_probes(&self) -> Vec<String> {
+        let mut probes = self.custom_probes();
+        let st = self.ui.borrow();
+        if st.smith_mode && !probes.is_empty() {
+            for s in &st.smith_stashed_traces {
+                if !probes.iter().any(|p| p.eq_ignore_ascii_case(&s.vector)) {
+                    probes.push(s.vector.clone());
+                }
+            }
+        }
+        probes
+    }
+
     /// Return the live SPICE deck reflecting current tuner overrides, custom probes, and
     /// user-defined signal expressions (while keeping `self.deck` nominal for tuner extraction).
     pub fn effective_deck(&self) -> String {
@@ -2547,14 +3017,20 @@ impl SpiceSimState {
             return String::new();
         }
         let overrides = self.tuner_overrides();
-        let probes = self.custom_probes();
-        apply_tuner_and_probes_with_user_signals(
+        let probes = self.run_probes();
+        let pending = self.pending_current_probes();
+        apply_tuner_and_probes_with_pending(
             &self.deck,
             self.analysis,
             &overrides,
             &probes,
             &self.user_defined_signals,
+            &pending,
         )
+    }
+
+    pub fn pending_current_probes(&self) -> Vec<String> {
+        self.ui.borrow().pending_current_probes.clone()
     }
 
     pub fn set_load_error(&mut self, root: Option<PathBuf>, err: String) {
@@ -2567,13 +3043,14 @@ impl SpiceSimState {
         self.last_log.clear();
         self.running = false;
         self.warning = None;
+        self.probe_warning = None;
         self.error = Some(err);
     }
 
     pub fn set_analysis(&mut self, analysis: SpiceAnalysis) {
         self.analysis_overridden = true;
         if analysis == self.analysis
-            && !self.deck.trim().starts_with("* Unsupported analysis: ")
+            && native_plot_analysis(&self.deck).is_none()
         {
             return;
         }
@@ -2698,17 +3175,31 @@ impl SpiceSimState {
             return Ok(false);
         }
         st.custom_probes.push(sig.to_string());
+        if self.deck.trim().is_empty() {
+            let compact: String = sig.split_whitespace().collect();
+            if is_single_wrapped_call(&compact, "i(")
+                && !st
+                    .pending_current_probes
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case(sig))
+            {
+                st.pending_current_probes.push(sig.to_string());
+            }
+        }
         Ok(true)
     }
 
+    pub fn selected_tuners(&self) -> Vec<String> {
+        self.ui.borrow().selected_tuners.clone()
+    }
+
     /// Add a schematic symbol to the live component tuner (`eeschema.Simulation.tune`).
-    /// When `self.deck` is loaded, resolves the exact exported SPICE nominal from
-    /// `extract_tunable_components(&self.deck)` so schematic shorthand like `"1M"` (`1Meg`),
-    /// `"4k7"` (`4.7k`), or `"100µF"` (`100u`) is never misparsed into a different value.
-    /// Returns `Ok(true)` if added, `Ok(false)` if already in the tuner.
-    pub fn add_tuner_for_symbol(&mut self, refdes: &str, raw_value: &str) -> Result<bool, String> {
+    /// Records the ref in `selected_tuners` without writing to `tuner_overrides` so clicking
+    /// a component never alters its nominal value before an explicit adjustment (both before
+    /// the first Run and across subsequent schematic nominal edits).
+    /// Returns `Ok(true)` if added, `Ok(false)` if already selected in the tuner.
+    pub fn add_tuner_for_symbol(&mut self, refdes: &str, _raw_value: &str) -> Result<bool, String> {
         let r = refdes.trim();
-        let val = raw_value.trim();
         if r.is_empty() || r.ends_with('?') || r.starts_with('#') {
             return Err(format!("Cannot tune '{r}': symbol is not an annotated component."));
         }
@@ -2718,31 +3209,25 @@ impl SpiceSimState {
                 "Cannot tune {r}: only passive R, C, and L components with numeric values can be tuned."
             ));
         }
-        let nominal = if !self.deck.is_empty() {
-            extract_tunable_components(&self.deck)
-                .into_iter()
-                .find(|c| c.refdes.eq_ignore_ascii_case(r))
-                .map(|c| c.nominal)
-                .ok_or_else(|| {
-                    format!("Cannot tune {r}: not a tunable passive R, C, or L in the exported SPICE netlist.")
-                })?
-        } else {
-            parse_spice_value(val)
-                .filter(|&v| v > 0.0)
-                .ok_or_else(|| {
-                    format!("Cannot tune {r} ('{val}'): value is not a positive numeric SPICE value.")
-                })?
-        };
+        if !self.deck.is_empty()
+            && !extract_tunable_components(&self.deck)
+                .iter()
+                .any(|c| c.refdes.eq_ignore_ascii_case(r))
+        {
+            return Err(format!(
+                "Cannot tune {r}: not a tunable passive R, C, or L in the exported SPICE netlist (run the simulation again if this part was just added)."
+            ));
+        }
         self.set_tuner(true);
         let mut st = self.ui.borrow_mut();
         if st
-            .tuner_overrides
+            .selected_tuners
             .iter()
-            .any(|(existing, _)| existing.eq_ignore_ascii_case(r))
+            .any(|existing| existing.eq_ignore_ascii_case(r))
         {
             return Ok(false);
         }
-        st.tuner_overrides.push((r.to_string(), nominal));
+        st.selected_tuners.push(r.to_string());
         Ok(true)
     }
 
@@ -2781,6 +3266,58 @@ impl SpiceSimState {
             st.hover_x_frac = None;
         }
         st.track_cursor
+    }
+
+    /// True when the active simulation deck or latest results represent an S-parameter (`.sp`) run.
+    pub fn is_sparam_run(&self) -> bool {
+        self.result
+            .as_ref()
+            .is_some_and(|r| is_sparam_waveforms(&r.waveforms))
+            || self
+                .result_deck
+                .as_deref()
+                .is_some_and(deck_has_sparam_directive)
+            || deck_has_sparam_directive(&self.deck)
+    }
+
+    pub fn is_smith_mode(&self) -> bool {
+        self.ui.borrow().smith_mode
+    }
+
+    pub fn smith_view_params(&self) -> (f64, f64, f64) {
+        let st = self.ui.borrow();
+        (st.smith_zoom, st.smith_pan.0, st.smith_pan.1)
+    }
+
+    pub fn set_smith_view(&self, zoom: f64, pan_x: f64, pan_y: f64) {
+        let mut st = self.ui.borrow_mut();
+        st.smith_zoom = if zoom.is_finite() {
+            zoom.clamp(1.0, 50.0)
+        } else {
+            1.0
+        };
+        if st.smith_zoom <= 1.0 + 1e-6 {
+            st.smith_pan = (0.0, 0.0);
+        } else {
+            st.smith_pan = (
+                if pan_x.is_finite() { pan_x.clamp(-10.0, 10.0) } else { 0.0 },
+                if pan_y.is_finite() { pan_y.clamp(-10.0, 10.0) } else { 0.0 },
+            );
+        }
+    }
+
+    /// Toggle Smith chart view for S-parameter (`.sp`) results (`eeschema.Simulator.toggleSmithChart`,
+    /// KiCad 17.4 `simulator_frame_ui.cpp:4911-5025`). Entering Smith mode stashes visible
+    /// transmission traces (`S_i_j`, `i != j`) and hides them; leaving Smith mode restores them
+    /// (including before Run after loading a workbook saved in Smith mode).
+    pub fn toggle_smith_chart(&mut self) -> Result<bool, String> {
+        let currently_on = self.ui.borrow().smith_mode;
+        if !currently_on && !self.is_sparam_run() {
+            return Err("Smith chart is only available for S-parameter (.sp) simulations.".into());
+        }
+        let mut st = self.ui.borrow_mut();
+        let next = st.toggle_smith_mode(self.result.as_mut().map(|r| r.waveforms.as_mut_slice()));
+        Ok(next)
     }
 
     pub fn undo_zoom(&self) -> bool {
@@ -2975,18 +3512,22 @@ impl SpiceSimState {
     /// fields on `tabs[0]` so extra tabs, measurements, cursors, dual AC gain/phase entries,
     /// `.kicad` options, and `user_defined_signals` are preserved losslessly.
     pub fn save_workbook_json(&self) -> String {
-        let analysis_name = match self.analysis {
-            SpiceAnalysis::Transient => "TRAN",
-            SpiceAnalysis::AcSweep => "AC",
-            SpiceAnalysis::DcSweep => "DC",
-            SpiceAnalysis::OperatingPoint => "OP",
-        };
         let deck = self.effective_deck();
         let active_cmd = self
             .workbook_directive
             .clone()
             .unwrap_or_else(|| extract_active_analysis_command(&deck, self.analysis));
+        let active_is_sp = deck_has_sparam_directive(&active_cmd);
+        let analysis_name = match self.analysis {
+            SpiceAnalysis::Transient => "TRAN",
+            SpiceAnalysis::AcSweep if active_is_sp => "SP",
+            SpiceAnalysis::AcSweep => "AC",
+            SpiceAnalysis::DcSweep => "DC",
+            SpiceAnalysis::Batch(kind) => kind.names().1,
+            SpiceAnalysis::OperatingPoint => "OP",
+        };
         let st = self.ui.borrow();
+        let save_smith_mode = st.smith_mode && active_is_sp;
         let desired_signals: Vec<(String, u32)> = {
             let mut out: Vec<(String, u32)> = Vec::new();
             if let Some(res) = self.result.as_ref() {
@@ -3001,9 +3542,19 @@ impl SpiceSimState {
                         .find(|p| probe_matches_signal(p, base_name, &self.user_defined_signals));
                     // Never write an unmatched truncated/ambiguous fallback header into a workbook
                     // when explicit `custom_probes` are active (those are preserved directly below)
-                    // or when the header has unbalanced parentheses (`p1798468488`, `p1798472536`).
+                    // or when the header has unbalanced parentheses.
                     if matched_probe.is_none()
                         && (!st.custom_probes.is_empty() || has_unbalanced_parens(base_name))
+                    {
+                        continue;
+                    }
+                    let is_sp = self.is_sparam_run();
+                    if st.smith_mode
+                        && (!is_smith_reflection_trace(base_name)
+                            || st
+                                .smith_stashed_traces
+                                .iter()
+                                .any(|s| s.vector.eq_ignore_ascii_case(base_name)))
                     {
                         continue;
                     }
@@ -3012,6 +3563,7 @@ impl SpiceSimState {
                             let t = p.trim();
                             if !t.contains('(')
                                 && !t.starts_with('@')
+                                && !(is_sp && parse_sparam_ports(t).is_some())
                                 && !is_registered_user_signal(t, &self.user_defined_signals)
                             {
                                 format!("V({t})")
@@ -3030,9 +3582,17 @@ impl SpiceSimState {
                 // Preserve any workbook/custom probes that ngspice did not plot (e.g. KiCad-only
                 // `P(R15)` or `abs(v1:power)`) unless the user explicitly removed them or hid a
                 // matching plotted waveform.
+                let is_sp = self.is_sparam_run();
                 for (i, probe) in st.custom_probes.iter().enumerate() {
+                    if st.smith_mode && !is_smith_reflection_trace(probe) {
+                        continue;
+                    }
                     let is_user_expr = is_registered_user_signal(probe, &self.user_defined_signals);
-                    let sig = if probe.contains('(') || probe.starts_with('@') || is_user_expr {
+                    let sig = if probe.contains('(')
+                        || probe.starts_with('@')
+                        || is_user_expr
+                        || (is_sp && parse_sparam_ports(probe.trim()).is_some())
+                    {
                         probe.trim().to_string()
                     } else {
                         format!("V({})", probe.trim())
@@ -3051,9 +3611,17 @@ impl SpiceSimState {
                     }
                 }
             } else {
+                let is_sp = self.is_sparam_run();
                 for (i, probe) in st.custom_probes.iter().enumerate() {
+                    if st.smith_mode && !is_smith_reflection_trace(probe) {
+                        continue;
+                    }
                     let is_user_expr = is_registered_user_signal(probe, &self.user_defined_signals);
-                    let sig = if probe.contains('(') || probe.starts_with('@') || is_user_expr {
+                    let sig = if probe.contains('(')
+                        || probe.starts_with('@')
+                        || is_user_expr
+                        || (is_sp && parse_sparam_ports(probe.trim()).is_some())
+                    {
                         probe.trim().to_string()
                     } else {
                         format!("V({})", probe.trim())
@@ -3115,7 +3683,7 @@ impl SpiceSimState {
                         "signal": sig,
                         "color": color,
                     })],
-                    SpiceAnalysis::OperatingPoint => vec![serde_json::json!({
+                    SpiceAnalysis::OperatingPoint | SpiceAnalysis::Batch(_) => vec![serde_json::json!({
                         "trace_type": if y_base == 0 { 0x0001 } else { y_base },
                         "signal": sig,
                         "color": color,
@@ -3255,6 +3823,38 @@ impl SpiceSimState {
                 if st.track_cursor || tab.contains_key("showTrackCursor") {
                     tab.insert("showTrackCursor".into(), serde_json::json!(st.track_cursor));
                 }
+                if save_smith_mode || tab.contains_key("smithMode") {
+                    tab.insert("smithMode".into(), serde_json::json!(save_smith_mode));
+                    if save_smith_mode {
+                        tab.insert("smithZoom".into(), serde_json::json!(st.smith_zoom));
+                        tab.insert("smithPanX".into(), serde_json::json!(st.smith_pan.0));
+                        tab.insert("smithPanY".into(), serde_json::json!(st.smith_pan.1));
+                        if !st.smith_stashed_traces.is_empty() {
+                            let stashed: Vec<serde_json::Value> = st
+                                .smith_stashed_traces
+                                .iter()
+                                .map(|s| {
+                                    serde_json::json!({
+                                        "vector": s.vector,
+                                        "name": s.name,
+                                        "base_type": s.base_type,
+                                    })
+                                })
+                                .collect();
+                            tab.insert(
+                                "smithStashedTraces".into(),
+                                serde_json::Value::Array(stashed),
+                            );
+                        } else {
+                            tab.remove("smithStashedTraces");
+                        }
+                    } else {
+                        tab.remove("smithZoom");
+                        tab.remove("smithPanX");
+                        tab.remove("smithPanY");
+                        tab.remove("smithStashedTraces");
+                    }
+                }
                 if st.show_legend {
                     if !tab.get("legend").is_some_and(|v| v.is_object()) {
                         tab.insert("legend".into(), serde_json::json!({ "x": 0.0, "y": 0.0 }));
@@ -3280,6 +3880,26 @@ impl SpiceSimState {
             });
             if st.track_cursor {
                 tab["showTrackCursor"] = serde_json::json!(true);
+            }
+            if save_smith_mode {
+                tab["smithMode"] = serde_json::json!(true);
+                tab["smithZoom"] = serde_json::json!(st.smith_zoom);
+                tab["smithPanX"] = serde_json::json!(st.smith_pan.0);
+                tab["smithPanY"] = serde_json::json!(st.smith_pan.1);
+                if !st.smith_stashed_traces.is_empty() {
+                    tab["smithStashedTraces"] = serde_json::Value::Array(
+                        st.smith_stashed_traces
+                            .iter()
+                            .map(|s| {
+                                serde_json::json!({
+                                    "vector": s.vector,
+                                    "name": s.name,
+                                    "base_type": s.base_type,
+                                })
+                            })
+                            .collect(),
+                    );
+                }
             }
             if st.show_legend {
                 tab["legend"] = serde_json::json!({ "x": 0.0, "y": 0.0 });
@@ -3350,7 +3970,7 @@ impl SpiceSimState {
             &commands,
             first_tab.get("analysis").and_then(|v| v.as_str()),
         )
-        .ok_or("SPICE workbook tab does not specify a supported analysis (TRAN, AC, DC, OP).")?;
+        .ok_or("SPICE workbook tab does not specify a supported analysis.")?;
 
         let mut probes: Vec<String> = Vec::new();
         if let Some(traces) = first_tab.get("traces").and_then(|v| v.as_array()) {
@@ -3414,6 +4034,7 @@ impl SpiceSimState {
         {
             let mut st = self.ui.borrow_mut();
             st.custom_probes = probes.clone();
+            st.pending_current_probes.clear();
             if let Some(dotted) = first_tab.get("dottedSecondary").and_then(|v| v.as_bool()) {
                 st.dotted_secondary = dotted;
             }
@@ -3422,6 +4043,72 @@ impl SpiceSimState {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             st.hover_x_frac = None;
+            st.smith_mode = first_tab
+                .get("smithMode")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if st.smith_mode {
+                st.smith_zoom = first_tab
+                    .get("smithZoom")
+                    .and_then(|v| v.as_f64())
+                    .filter(|z| z.is_finite() && *z > 0.0)
+                    .map(|z| z.clamp(1.0, 50.0))
+                    .unwrap_or(1.0);
+                st.smith_pan = if st.smith_zoom <= 1.0 + 1e-6 {
+                    (0.0, 0.0)
+                } else {
+                    (
+                        first_tab
+                            .get("smithPanX")
+                            .and_then(|v| v.as_f64())
+                            .filter(|v| v.is_finite())
+                            .unwrap_or(0.0),
+                        first_tab
+                            .get("smithPanY")
+                            .and_then(|v| v.as_f64())
+                            .filter(|v| v.is_finite())
+                            .unwrap_or(0.0),
+                    )
+                };
+                st.smith_stashed_traces = first_tab
+                    .get("smithStashedTraces")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|item| {
+                                let vector = item
+                                    .get("vector")
+                                    .and_then(|v| v.as_str())
+                                    .or_else(|| item.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())?
+                                    .to_string();
+                                let name = item
+                                    .get("name")
+                                    .or_else(|| item.get("display"))
+                                    .and_then(|v| v.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string)
+                                    .unwrap_or_else(|| vector.clone());
+                                let base_type = item
+                                    .get("base_type")
+                                    .and_then(|v| v.as_i64())
+                                    .unwrap_or(0);
+                                Some(SmithStashedTrace {
+                                    vector,
+                                    name,
+                                    base_type,
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+            } else {
+                st.smith_zoom = 1.0;
+                st.smith_pan = (0.0, 0.0);
+                st.smith_stashed_traces.clear();
+            }
             if let Some(leg) = first_tab.get("legend") {
                 st.show_legend = !matches!(leg, serde_json::Value::Bool(false) | serde_json::Value::Null);
             } else {
@@ -3444,6 +4131,7 @@ impl SpiceSimState {
             SpiceAnalysis::Transient => "TRAN",
             SpiceAnalysis::AcSweep => "AC",
             SpiceAnalysis::DcSweep => "DC",
+            SpiceAnalysis::Batch(kind) => kind.names().1,
             SpiceAnalysis::OperatingPoint => "OP",
         };
         let msg = if probes.is_empty() {
@@ -3497,7 +4185,20 @@ impl SpiceSimState {
             self.ui.borrow_mut().export_notice = Some((false, msg.clone()));
             return Err(msg);
         };
-        let (show_phase, show_legend, dotted_secondary, dark_mode, view_x0, view_x1, view_y0, view_y1, cursors) = {
+        let (
+            show_phase,
+            show_legend,
+            dotted_secondary,
+            dark_mode,
+            view_x0,
+            view_x1,
+            view_y0,
+            view_y1,
+            cursors,
+            smith_mode,
+            smith_zoom,
+            smith_pan,
+        ) = {
             let st = self.ui.borrow();
             (
                 st.show_phase,
@@ -3509,22 +4210,44 @@ impl SpiceSimState {
                 st.view_y0,
                 st.view_y1,
                 st.cursors_enabled.then_some((st.c1_frac, st.c2_frac)),
+                st.smith_mode,
+                st.smith_zoom,
+                st.smith_pan,
             )
         };
-        match render_spice_plot_png_xy(
-            &res.waveforms,
-            show_phase,
-            show_legend,
-            dotted_secondary,
-            dark_mode,
-            view_x0,
-            view_x1,
-            view_y0,
-            view_y1,
-            cursors,
-            1200,
-            600,
-        ) {
+        let rendered = if smith_mode && is_sparam_waveforms(&res.waveforms) {
+            let deck_src = self.result_deck.as_deref().unwrap_or(&self.deck);
+            let port_z0s = parse_smith_port_impedances_opt(deck_src);
+            let z0 = parse_smith_reference_impedance(deck_src);
+            render_smith_plot_png_opt(
+                &res.waveforms,
+                &port_z0s,
+                z0,
+                show_legend,
+                dark_mode,
+                smith_zoom,
+                smith_pan,
+                cursors,
+                1200,
+                600,
+            )
+        } else {
+            render_spice_plot_png_xy(
+                &res.waveforms,
+                show_phase,
+                show_legend,
+                dotted_secondary,
+                dark_mode,
+                view_x0,
+                view_x1,
+                view_y0,
+                view_y1,
+                cursors,
+                1200,
+                600,
+            )
+        };
+        match rendered {
             Ok(bytes) => Ok(bytes),
             Err(e) => {
                 self.ui.borrow_mut().export_notice = Some((false, e.clone()));
@@ -3555,7 +4278,9 @@ impl SpiceSimState {
             .and_then(|s| s.to_str())
             .unwrap_or("spice");
         let export_analysis = self.result_analysis.unwrap_or(self.analysis);
-        match write_spice_csv(&dir, stem, export_analysis, res) {
+        let smith_mode = self.ui.borrow().smith_mode;
+        let filtered = smith_filtered_result(res, smith_mode);
+        match write_spice_csv(&dir, stem, export_analysis, &filtered) {
             Ok(path) => {
                 self.ui.borrow_mut().export_notice =
                     Some((true, format!("Exported {}", path.display())));
@@ -3602,7 +4327,9 @@ impl SpiceSimState {
     pub fn clear_tuning(&mut self) {
         let mut st = self.ui.borrow_mut();
         st.tuner_overrides.clear();
+        st.selected_tuners.clear();
         st.custom_probes.clear();
+        st.pending_current_probes.clear();
     }
 
     /// Reset per-schematic simulation state (deck, results, console log, tuner overrides, and
@@ -3626,6 +4353,7 @@ impl SpiceSimState {
         self.result_deck = None;
         self.last_log.clear();
         self.warning = None;
+        self.probe_warning = None;
         self.error = None;
         self.running = false;
         self.clear_tuning();
@@ -3857,7 +4585,7 @@ fn is_plain_spice_ident(s: &str) -> bool {
 }
 
 /// Quote unquoted non-identifier node arguments (e.g. `/in`, `+5V`, `3V3`, `Net-_R1-Pad1_`) inside
-/// `v(...)` / `V(...)` calls in compound `.print` expressions (`p1798469983`, `p1798472623`).
+/// `v(...)` / `V(...)` calls in compound `.print` expressions.
 /// ngspice's `.print` parser rewrites only the first argument of multi-argument functions like
 /// `max(v(/in),v(/out))` or `max(v(vcc),v(+5V))`, causing `PPerror` unless quoted.
 fn quote_hierarchical_v_args(expr: &str) -> String {
@@ -4008,7 +4736,7 @@ fn unquote_hierarchical_v_args(expr: &str) -> String {
     out
 }
 
-fn format_probe_for_print(raw: &str, is_user_signal: bool) -> Option<(String, bool)> {
+fn format_probe_for_print(raw: &str, is_user_signal: bool, is_sp: bool) -> Option<(String, bool)> {
     let t = raw.trim();
     if t.is_empty() {
         return None;
@@ -4018,6 +4746,11 @@ fn format_probe_for_print(raw: &str, is_user_signal: bool) -> Option<(String, bo
     // misinterpreted as arithmetic. User-defined signals (even paren-free ones like `out*2`,
     // `time*2`, `in-out`, or `"/out"-"in"`) take the expression path directly.
     if !is_user_signal && !t.contains('(') && !t.starts_with('@') {
+        // S-parameter vectors (`S_1_1`, `s_2_1`) in `.sp` decks are raw ngspice vectors, not node
+        // voltages; preserve them bare and request `.save all` only when the deck is `.sp`.
+        if is_sp && parse_sparam_ports(t).is_some() {
+            return Some((t.to_string(), true));
+        }
         return Some((format!("v({t})"), false));
     }
     let compact: String = t.split_whitespace().collect();
@@ -4064,27 +4797,75 @@ pub fn apply_tuner_and_probes_with_user_signals(
     custom_probes: &[String],
     user_defined_signals: &[String],
 ) -> String {
+    apply_tuner_and_probes_with_pending(
+        deck,
+        analysis,
+        overrides,
+        custom_probes,
+        user_defined_signals,
+        &[],
+    )
+}
+
+pub fn apply_tuner_and_probes_with_pending(
+    deck: &str,
+    analysis: SpiceAnalysis,
+    overrides: &[(String, f64)],
+    custom_probes: &[String],
+    user_defined_signals: &[String],
+    pending_current_probes: &[String],
+) -> String {
     if overrides.is_empty() && custom_probes.is_empty() {
         return deck.to_string();
     }
-    let print_kind = match analysis {
-        SpiceAnalysis::Transient => Some("tran"),
-        SpiceAnalysis::AcSweep => Some("ac"),
-        SpiceAnalysis::DcSweep => Some("dc"),
-        SpiceAnalysis::OperatingPoint => None,
+    let is_sp = deck_has_sparam_directive(deck);
+    let print_kind = if is_sp {
+        Some("sp")
+    } else {
+        match analysis {
+            SpiceAnalysis::Transient => Some("tran"),
+            SpiceAnalysis::AcSweep => Some("ac"),
+            SpiceAnalysis::DcSweep => Some("dc"),
+            SpiceAnalysis::OperatingPoint | SpiceAnalysis::Batch(_) => None,
+        }
     };
     // Emit one `.print` card per probe so an unsupported KiCad signal (e.g. `P(R15)` or
     // `abs(v1:power)`) only drops itself instead of blanking valid sibling probes on the same line.
-    let mut needs_save_all = false;
+    // Prefix inference (`I(LED1)` -> `I(DLED1)`) runs ONLY for `pending_current_probes` picked
+    // before the first Run so existing workbook `I(V1)` is never retargeted to an unrelated `RV1`
+    //.
+    let mut needs_save_all = is_sp && !custom_probes.is_empty();
+    let mut resolved_probes: Vec<String> = Vec::with_capacity(custom_probes.len());
     let mut custom_print_lines: Vec<String> = match print_kind {
         Some(kind) if !custom_probes.is_empty() => custom_probes
             .iter()
             .filter_map(|n| {
                 let is_user = is_registered_user_signal(n, user_defined_signals);
-                let (expr, calc) = format_probe_for_print(n, is_user)?;
+                let is_pending = pending_current_probes
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case(n));
+                let effective_probe = if !is_user && is_pending {
+                    let compact: String = n.split_whitespace().collect();
+                    if is_single_wrapped_call(&compact, "i(") {
+                        let inner = &compact[2..compact.len() - 1];
+                        resolve_current_probe_in_deck(deck, inner).ok()?
+                    } else {
+                        n.clone()
+                    }
+                } else {
+                    n.clone()
+                };
+                if resolved_probes
+                    .iter()
+                    .any(|e| e.eq_ignore_ascii_case(&effective_probe))
+                {
+                    return None;
+                }
+                let (expr, calc) = format_probe_for_print(&effective_probe, is_user, is_sp)?;
                 if calc {
                     needs_save_all = true;
                 }
+                resolved_probes.push(effective_probe);
                 Some(format!(".print {kind} {expr}"))
             })
             .collect(),
@@ -4098,7 +4879,7 @@ pub fn apply_tuner_and_probes_with_user_signals(
     if needs_save_all && !has_save_all {
         custom_print_lines.insert(0, ".save all".to_string());
     }
-    let needs_probe_alli = custom_probes
+    let needs_probe_alli = resolved_probes
         .iter()
         .any(|p| probe_needs_current_directive(p));
     let has_probe_alli = deck.lines().any(|l| {
@@ -4569,6 +5350,7 @@ pub fn write_spice_csv(
         SpiceAnalysis::Transient => "tran",
         SpiceAnalysis::AcSweep => "ac",
         SpiceAnalysis::DcSweep => "dc",
+        SpiceAnalysis::Batch(kind) => kind.names().0,
     };
     let clean_stem: String = stem
         .chars()
@@ -4606,8 +5388,12 @@ struct PlotFrame {
     max_x: f64,
     min_y: f64,
     max_y: f64,
+    min_i: f64,
+    max_i: f64,
     span_x: f64,
     span_y: f64,
+    span_i: f64,
+    has_current_axis: bool,
     log_min: f64,
     log_span: f64,
     bode: bool,
@@ -4617,6 +5403,34 @@ struct PlotFrame {
     ph: f64,
     view_y0: f64,
     view_y1: f64,
+}
+
+fn widen_and_zoom_y(mut min_y: f64, mut max_y: f64, bode: bool, vy0: f64, vy1: f64) -> (f64, f64, f64) {
+    let raw_span_y = max_y - min_y;
+    let scale_y = min_y.abs().max(max_y.abs());
+    if bode && raw_span_y < 10.0 {
+        let mid = 0.5 * (min_y + max_y);
+        min_y = mid - 5.0;
+        max_y = mid + 5.0;
+    } else if raw_span_y <= 0.0 || raw_span_y <= 1e-12 * scale_y {
+        let pad = if scale_y == 0.0 || scale_y >= 1.0 {
+            1.0
+        } else {
+            0.1 * scale_y
+        };
+        let mid = 0.5 * (min_y + max_y);
+        min_y = mid - pad;
+        max_y = mid + pad;
+    }
+    if vy0 > 1e-9 || vy1 < 1.0 - 1e-9 {
+        let base_span = (max_y - min_y).max(0.0);
+        let zmin = min_y + vy0 * base_span;
+        let zmax = min_y + vy1 * base_span;
+        min_y = zmin;
+        max_y = zmax;
+    }
+    let span_y = (max_y - min_y).max(0.0);
+    (min_y, max_y, span_y)
 }
 
 impl PlotFrame {
@@ -4647,43 +5461,58 @@ impl PlotFrame {
     ) -> Option<Self> {
         let zoomed = view_x0 > 1e-6 || view_x1 < 1.0 - 1e-6;
         let (min_x, max_x, bode) = visible_x_bounds(waveforms, view_x0, view_x1)?;
-        let (mut min_y, mut max_y) = visible_y_bounds(waveforms, min_x, max_x, bode, zoomed)?;
-        let raw_span_y = max_y - min_y;
-        let scale_y = min_y.abs().max(max_y.abs());
-        if bode && raw_span_y < 10.0 {
-            let mid = 0.5 * (min_y + max_y);
-            min_y = mid - 5.0;
-            max_y = mid + 5.0;
-        } else if raw_span_y <= 0.0 || raw_span_y <= 1e-12 * scale_y {
-            let pad = if scale_y == 0.0 || scale_y >= 1.0 {
-                1.0
-            } else {
-                0.1 * scale_y
-            };
-            let mid = 0.5 * (min_y + max_y);
-            min_y = mid - pad;
-            max_y = mid + pad;
-        }
         let vy0 = view_y0.clamp(0.0, 1.0 - 1e-6);
         let vy1 = view_y1.clamp(vy0 + 1e-6, 1.0);
-        if vy0 > 1e-9 || vy1 < 1.0 - 1e-9 {
-            let base_span = (max_y - min_y).max(0.0);
-            let zmin = min_y + vy0 * base_span;
-            let zmax = min_y + vy1 * base_span;
-            min_y = zmin;
-            max_y = zmax;
-        }
+
+        // KiCad `SIM_VIEW::GetAxisSlot` (`sim_plot_tab.cpp:1740-1756`): for non-AC analyses,
+        // scale current traces on a dedicated right-hand Y axis whenever both current and
+        // non-current traces are visible. AC Bode always shares the dB axis.
+        let has_current = !bode
+            && waveforms
+                .iter()
+                .any(|w| w.visible && !w.x.is_empty() && is_current_trace(&w.name));
+        let has_non_current = !bode
+            && waveforms
+                .iter()
+                .any(|w| w.visible && !w.x.is_empty() && !is_current_trace(&w.name));
+        let (min_y, max_y, span_y, min_i, max_i, span_i, has_current_axis) =
+            if has_current && has_non_current {
+                if let (Some((p0, p1)), Some((c0, c1))) = (
+                    visible_y_bounds_filtered(waveforms, min_x, max_x, false, zoomed, |w| {
+                        !is_current_trace(&w.name)
+                    }),
+                    visible_y_bounds_filtered(waveforms, min_x, max_x, false, zoomed, |w| {
+                        is_current_trace(&w.name)
+                    }),
+                ) {
+                    let (my0, my1, sy) = widen_and_zoom_y(p0, p1, false, vy0, vy1);
+                    let (mi0, mi1, si) = widen_and_zoom_y(c0, c1, false, vy0, vy1);
+                    (my0, my1, sy, mi0, mi1, si, true)
+                } else {
+                    let (y0_raw, y1_raw) = visible_y_bounds(waveforms, min_x, max_x, bode, zoomed)?;
+                    let (my0, my1, sy) = widen_and_zoom_y(y0_raw, y1_raw, bode, vy0, vy1);
+                    (my0, my1, sy, my0, my1, sy, false)
+                }
+            } else {
+                let (y0_raw, y1_raw) = visible_y_bounds(waveforms, min_x, max_x, bode, zoomed)?;
+                let (my0, my1, sy) = widen_and_zoom_y(y0_raw, y1_raw, bode, vy0, vy1);
+                (my0, my1, sy, my0, my1, sy, false)
+            };
+
         let span_x = (max_x - min_x).max(0.0);
         let log_min = if bode { min_x.log10() } else { 0.0 };
         let log_span = if bode { (max_x.log10() - log_min).max(0.0) } else { 1.0 };
-        let span_y = (max_y - min_y).max(0.0);
         Some(Self {
             min_x,
             max_x,
             min_y,
             max_y,
+            min_i,
+            max_i,
             span_x,
             span_y,
+            span_i,
+            has_current_axis,
             log_min,
             log_span,
             bode,
@@ -4718,6 +5547,19 @@ impl PlotFrame {
             (yv - self.min_y) / self.span_y
         };
         self.y0 + (1.0 - u) * self.ph
+    }
+
+    fn y_to_px_for(&self, yv: f64, is_current: bool) -> f64 {
+        if is_current && self.has_current_axis {
+            let u = if self.span_i <= 0.0 || !self.span_i.is_finite() {
+                0.5
+            } else {
+                (yv - self.min_i) / self.span_i
+            };
+            self.y0 + (1.0 - u) * self.ph
+        } else {
+            self.y_to_px(yv)
+        }
     }
 
     fn phase_to_px(&self, deg: f64) -> f64 {
@@ -4964,11 +5806,20 @@ pub fn render_spice_plot_png_xy(
         .iter()
         .filter(|w| w.visible && !w.x.is_empty())
         .collect();
+    let left_wfs: Vec<&SpiceWaveform> = if preview_frame.has_current_axis {
+        visible_wfs
+            .iter()
+            .copied()
+            .filter(|w| !is_current_trace(&w.name))
+            .collect()
+    } else {
+        visible_wfs.clone()
+    };
     let y_unit = if preview_frame.bode {
         " dB"
-    } else if !visible_wfs.is_empty() && visible_wfs.iter().all(|w| track_signal_unit(&w.name) == "A") {
+    } else if !left_wfs.is_empty() && left_wfs.iter().all(|w| track_signal_unit(&w.name) == "A") {
         "A"
-    } else if !visible_wfs.is_empty() && visible_wfs.iter().all(|w| track_signal_unit(&w.name) == "V") {
+    } else if !left_wfs.is_empty() && left_wfs.iter().all(|w| track_signal_unit(&w.name) == "V") {
         "V"
     } else {
         ""
@@ -5001,6 +5852,18 @@ pub fn render_spice_plot_png_xy(
     } else {
         Vec::new()
     };
+    let current_labels: Vec<String> = if preview_frame.has_current_axis {
+        let i_step = preview_frame.span_i / 4.0;
+        (0..=4)
+            .map(|i| {
+                let frac = i as f64 / 4.0;
+                let iv = snap_linear_grid_tick(preview_frame.max_i - frac * preview_frame.span_i, i_step);
+                format!("{}A", fmt_eng_to(iv, i_step))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let max_left_w = y_labels
         .iter()
         .map(|s| crate::canvas::text_width(s) * label_h)
@@ -5014,6 +5877,13 @@ pub fn render_spice_plot_png_xy(
             .map(|s| crate::canvas::text_width(s) * label_h)
             .fold(0.0_f64, f64::max);
         (phase_w + 18.0).clamp(74.0, (width as f64) * 0.25)
+    } else if preview_frame.has_current_axis {
+        let cur_w = current_labels
+            .iter()
+            .map(String::as_str)
+            .map(|s| crate::canvas::text_width(s) * label_h)
+            .fold(0.0_f64, f64::max);
+        (cur_w + 18.0).clamp(64.0, (width as f64) * 0.25)
     } else {
         28.0
     };
@@ -5093,6 +5963,9 @@ pub fn render_spice_plot_png_xy(
         if frame.bode && show_phase {
             let p_lbl = &phase_labels[i];
             draw_png_text(&mut img, p_lbl, pad_l + pw + 8.0, gy, label_h, full_clip, fg);
+        } else if frame.has_current_axis {
+            let c_lbl = &current_labels[i];
+            draw_png_text(&mut img, c_lbl, pad_l + pw + 8.0, gy, label_h, full_clip, fg);
         }
 
         if !frame.bode {
@@ -5214,10 +6087,11 @@ pub fn render_spice_plot_png_xy(
     );
     for wf in waveforms.iter().filter(|w| w.visible && !w.x.is_empty()) {
         let col = rgba_from_hex(wf.color, 255);
+        let is_cur = is_current_trace(&wf.name);
         if wf.x.len() == 1 {
             let val = if frame.bode && wf.is_complex() { SpiceWaveform::mag_db(wf.y[0]) } else { wf.y[0] };
             let sx = frame.x_to_px(wf.x[0]).round() as i32;
-            let sy = frame.y_to_px(val).round() as i32;
+            let sy = frame.y_to_px_for(val, is_cur).round() as i32;
             for yy in (sy - 3)..=(sy + 3) {
                 for xx in (sx - 3)..=(sx + 3) {
                     blend_px(&mut img, xx, yy, plot_clip, col);
@@ -5238,13 +6112,13 @@ pub fn render_spice_plot_png_xy(
             }
             continue;
         }
-        let dot_primary = dotted_secondary && is_current_trace(&wf.name);
+        let dot_primary = dotted_secondary && is_cur;
         let mut prev: Option<(f64, f64)> = None;
         let mut dash_phase = 0.0;
         for (&xv, &yv) in wf.x.iter().zip(wf.y.iter()) {
             let val = if frame.bode && wf.is_complex() { SpiceWaveform::mag_db(yv) } else { yv };
             let sx = frame.x_to_px(xv);
-            let sy = frame.y_to_px(val);
+            let sy = frame.y_to_px_for(val, is_cur);
             if let Some((px0, py0)) = prev {
                 if dot_primary {
                     if let Some((cx0, cy0, cx1, cy1)) =
@@ -5340,11 +6214,1044 @@ pub fn render_spice_plot_png_xy(
     Ok(out)
 }
 
+// ---------------------------------------------------------------------------
+// Smith Chart math, cursor readout & PNG export (KiCad 17.4 `smith_math.h`)
+// ---------------------------------------------------------------------------
+
+/// True when `deck` has an active top-level `.sp` S-parameter analysis directive.
+pub fn deck_has_sparam_directive(deck: &str) -> bool {
+    let mut subckt_depth = 0usize;
+    let mut control_depth = 0usize;
+    for line in deck.lines() {
+        let Some(tok) = first_spice_token(line) else {
+            continue;
+        };
+        match tok.as_str() {
+            ".subckt" => subckt_depth += 1,
+            ".ends" => subckt_depth = subckt_depth.saturating_sub(1),
+            ".control" => control_depth += 1,
+            ".endc" => control_depth = control_depth.saturating_sub(1),
+            ".sp" if subckt_depth == 0 && control_depth == 0 => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Parse S-parameter port indices from a vector name `S_<response>_<drive>` (case-insensitive,
+/// matching KiCad 17.4 `SMITH_MATH::ParseSParamPorts`).
+pub fn parse_sparam_ports(name: &str) -> Option<(u32, u32)> {
+    let trimmed = name.trim();
+    let rest = trimmed
+        .strip_prefix("S_")
+        .or_else(|| trimmed.strip_prefix("s_"))?;
+    let (resp, drive) = rest.split_once('_')?;
+    if drive.contains('_') {
+        return None;
+    }
+    let r = resp.parse::<u32>().ok()?;
+    let d = drive.parse::<u32>().ok()?;
+    (r > 0 && d > 0).then_some((r, d))
+}
+
+/// True when a signal can be plotted on a Smith chart: reflection parameters `S_i_i` and
+/// non-S-parameter complex traces pass; transmission parameters `S_i_j` (`i != j`) return false
+/// (matching KiCad 17.4 `simulator_frame_ui.cpp:4966-4974`).
+pub fn is_smith_reflection_trace(name: &str) -> bool {
+    match parse_sparam_ports(name) {
+        Some((response, drive)) => response == drive,
+        None => true,
+    }
+}
+
+/// True when `waveforms` contains complex S-parameter traces (`S_<i>_<j>`).
+pub fn is_sparam_waveforms(waveforms: &[SpiceWaveform]) -> bool {
+    waveforms
+        .iter()
+        .any(|w| w.is_complex() && parse_sparam_ports(&w.name).is_some())
+}
+
+/// Filter out non-reflection transmission traces (`S_i_j`, `i != j`) from a `SpiceRunResult`
+/// when Smith chart mode is active (used by CSV export so toolbar-button Smith toggles and
+/// `toggle_smith_chart()` always agree).
+fn smith_filtered_result<'a>(
+    res: &'a SpiceRunResult,
+    smith_mode: bool,
+) -> std::borrow::Cow<'a, SpiceRunResult> {
+    if !smith_mode {
+        return std::borrow::Cow::Borrowed(res);
+    }
+    let mut cloned = res.clone();
+    for wf in &mut cloned.waveforms {
+        if !is_smith_reflection_trace(&wf.name) {
+            wf.visible = false;
+        }
+    }
+    std::borrow::Cow::Owned(cloned)
+}
+
+/// Fold top-level SPICE logical cards (merging `+` continuations and skipping `.subckt`/`.control`).
+fn fold_top_level_spice_cards(deck: &str) -> Vec<String> {
+    let mut logical_cards: Vec<String> = Vec::new();
+    let mut subckt_depth = 0usize;
+    let mut control_depth = 0usize;
+    for raw in deck.lines() {
+        let trimmed = raw.trim();
+        if is_spice_continuation_spacer(trimmed) || trimmed.starts_with(';') {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix('+') {
+            if subckt_depth == 0
+                && control_depth == 0
+                && let Some(last) = logical_cards.last_mut()
+            {
+                let clean = strip_spice_inline_comment(rest).trim();
+                if !clean.is_empty() {
+                    last.push(' ');
+                    last.push_str(clean);
+                }
+            }
+            continue;
+        }
+        if let Some(tok) = first_spice_token(trimmed) {
+            match tok.as_str() {
+                ".subckt" => {
+                    subckt_depth += 1;
+                    continue;
+                }
+                ".ends" => {
+                    subckt_depth = subckt_depth.saturating_sub(1);
+                    continue;
+                }
+                ".control" => {
+                    control_depth += 1;
+                    continue;
+                }
+                ".endc" => {
+                    control_depth = control_depth.saturating_sub(1);
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if subckt_depth == 0 && control_depth == 0 {
+            let clean = strip_spice_inline_comment(trimmed).trim();
+            if !clean.is_empty() {
+                logical_cards.push(clean.to_string());
+            }
+        }
+    }
+    logical_cards
+}
+
+/// Evaluate a simple SPICE parameter expression (`+ - * /`, unary `+/-`, parentheses, `{...}`,
+/// SPICE suffixes, and `.param` identifiers) to a finite `f64`.
+fn eval_spice_param_expr(
+    raw: &str,
+    params: &std::collections::HashMap<String, f64>,
+) -> Option<f64> {
+    let mut s = raw.trim();
+    loop {
+        if s.len() >= 2
+            && ((s.starts_with('{') && s.ends_with('}'))
+                || (s.starts_with('\'') && s.ends_with('\'')))
+        {
+            s = s[1..s.len() - 1].trim();
+        } else {
+            break;
+        }
+    }
+    if s.is_empty() {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut pos = 0usize;
+
+    fn skip_ws(b: &[u8], p: &mut usize) {
+        while *p < b.len() && b[*p].is_ascii_whitespace() {
+            *p += 1;
+        }
+    }
+    fn parse_expr(
+        b: &[u8],
+        p: &mut usize,
+        params: &std::collections::HashMap<String, f64>,
+    ) -> Option<f64> {
+        let mut lhs = parse_term(b, p, params)?;
+        loop {
+            skip_ws(b, p);
+            if *p >= b.len() {
+                break;
+            }
+            match b[*p] {
+                b'+' => {
+                    *p += 1;
+                    lhs += parse_term(b, p, params)?;
+                }
+                b'-' => {
+                    *p += 1;
+                    lhs -= parse_term(b, p, params)?;
+                }
+                _ => break,
+            }
+        }
+        lhs.is_finite().then_some(lhs)
+    }
+    fn parse_term(
+        b: &[u8],
+        p: &mut usize,
+        params: &std::collections::HashMap<String, f64>,
+    ) -> Option<f64> {
+        let mut lhs = parse_unary(b, p, params)?;
+        loop {
+            skip_ws(b, p);
+            if *p >= b.len() {
+                break;
+            }
+            match b[*p] {
+                b'*' => {
+                    *p += 1;
+                    lhs *= parse_unary(b, p, params)?;
+                }
+                b'/' => {
+                    *p += 1;
+                    let rhs = parse_unary(b, p, params)?;
+                    if rhs == 0.0 {
+                        return None;
+                    }
+                    lhs /= rhs;
+                }
+                _ => break,
+            }
+        }
+        lhs.is_finite().then_some(lhs)
+    }
+    fn parse_unary(
+        b: &[u8],
+        p: &mut usize,
+        params: &std::collections::HashMap<String, f64>,
+    ) -> Option<f64> {
+        skip_ws(b, p);
+        if *p >= b.len() {
+            return None;
+        }
+        match b[*p] {
+            b'+' => {
+                *p += 1;
+                parse_unary(b, p, params)
+            }
+            b'-' => {
+                *p += 1;
+                Some(-parse_unary(b, p, params)?)
+            }
+            _ => parse_primary(b, p, params),
+        }
+    }
+    fn parse_primary(
+        b: &[u8],
+        p: &mut usize,
+        params: &std::collections::HashMap<String, f64>,
+    ) -> Option<f64> {
+        skip_ws(b, p);
+        if *p >= b.len() {
+            return None;
+        }
+        if b[*p] == b'(' {
+            *p += 1;
+            let v = parse_expr(b, p, params)?;
+            skip_ws(b, p);
+            if *p >= b.len() || b[*p] != b')' {
+                return None;
+            }
+            *p += 1;
+            return Some(v);
+        }
+        let start = *p;
+        if b[*p].is_ascii_digit() || b[*p] == b'.' {
+            while *p < b.len()
+                && (b[*p].is_ascii_alphanumeric() || b[*p] == b'.' || b[*p] == b'_')
+            {
+                if (*p > start)
+                    && (b[*p] == b'e' || b[*p] == b'E')
+                    && b.get(*p + 1).is_some_and(|&c| c == b'+' || c == b'-')
+                {
+                    *p += 2;
+                    continue;
+                }
+                *p += 1;
+            }
+            let tok = std::str::from_utf8(&b[start..*p]).ok()?;
+            return parse_spice_value(tok);
+        }
+        if b[*p].is_ascii_alphabetic() || b[*p] == b'_' {
+            while *p < b.len() && (b[*p].is_ascii_alphanumeric() || b[*p] == b'_') {
+                *p += 1;
+            }
+            let ident = std::str::from_utf8(&b[start..*p]).ok()?.to_ascii_lowercase();
+            return params.get(&ident).copied();
+        }
+        None
+    }
+
+    let val = parse_expr(bytes, &mut pos, params)?;
+    skip_ws(bytes, &mut pos);
+    (pos == bytes.len() && val.is_finite()).then_some(val)
+}
+
+/// Extract top-level `.param name = expr` bindings from logical cards:
+/// - Splits assignments only at `,` or the next `ident =` assignment so spaced expressions like
+///   `.param zz = 25 + 50` or `.param zz = 25 * 3` stay intact.
+/// - Keeps only the LAST definition per parameter name (matching ngspice's last-definition-wins
+///   semantics for `.param b=30 / a={b*2} / b=40`).
+fn parse_spice_params(cards: &[String]) -> std::collections::HashMap<String, f64> {
+    let mut last_defs: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for card in cards {
+        let mut toks = card.split_whitespace();
+        let Some(head) = toks.next() else { continue };
+        if !head.eq_ignore_ascii_case(".param") {
+            continue;
+        }
+        let rest = card[head.len()..].trim();
+        let bytes = rest.as_bytes();
+        let mut i = 0usize;
+        let mut card_defs: Vec<(String, String)> = Vec::new();
+        while i < bytes.len() {
+            while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
+                i += 1;
+            }
+            let name_start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let name = rest[name_start..i].to_ascii_lowercase();
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if name.is_empty() || i >= bytes.len() || bytes[i] != b'=' {
+                break;
+            }
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let expr_start = i;
+            let mut brace = 0usize;
+            let mut paren = 0usize;
+            let mut in_sq = false;
+            while i < bytes.len() {
+                let c = bytes[i];
+                if in_sq {
+                    if c == b'\'' {
+                        in_sq = false;
+                    }
+                    i += 1;
+                    continue;
+                }
+                match c {
+                    b'\'' => in_sq = true,
+                    b'{' => brace += 1,
+                    b'}' => brace = brace.saturating_sub(1),
+                    b'(' => paren += 1,
+                    b')' => paren = paren.saturating_sub(1),
+                    b',' if brace == 0 && paren == 0 => break,
+                    b' ' | b'\t' if brace == 0 && paren == 0 => {
+                        // Look ahead: break only if another `ident =` assignment starts here.
+                        let mut j = i;
+                        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                            j += 1;
+                        }
+                        if j < bytes.len() && (bytes[j].is_ascii_alphabetic() || bytes[j] == b'_') {
+                            let mut k = j;
+                            while k < bytes.len()
+                                && (bytes[k].is_ascii_alphanumeric() || bytes[k] == b'_')
+                            {
+                                k += 1;
+                            }
+                            while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                                k += 1;
+                            }
+                            if k < bytes.len() && bytes[k] == b'=' {
+                                break;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            let expr = rest[expr_start..i].trim();
+            if !expr.is_empty() {
+                card_defs.push((name, expr.to_string()));
+            }
+        }
+        let multi = card_defs.len() > 1;
+        for (name, expr) in card_defs {
+            let unbraced_spaced = multi
+                && !((expr.starts_with('{') && expr.ends_with('}'))
+                    || (expr.starts_with('\'') && expr.ends_with('\'')))
+                && expr.bytes().any(|b| b.is_ascii_whitespace());
+            if unbraced_spaced {
+                // On a multi-assignment `.param` card, ngspice splits unbraced spaced arithmetic
+                // unpredictably; mark unresolved instead of guessing.
+                last_defs.insert(name, String::new());
+            } else {
+                last_defs.insert(name, expr);
+            }
+        }
+    }
+    let mut resolved = std::collections::HashMap::new();
+    for _ in 0..8 {
+        let mut progressed = false;
+        for (name, expr) in &last_defs {
+            if let Some(v) = eval_spice_param_expr(expr, &resolved)
+                && resolved.insert(name.clone(), v) != Some(v)
+            {
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    resolved
+}
+
+/// Extract per-port reference impedances `portnum -> Option<z0>` (ohms) from top-level port sources
+/// in an ngspice `.sp` deck, folding `+` continuations, supporting spaces around `=` and `{expr}`
+/// `.param` expressions (`z0 {zz}`, `z0 {2*zz}`), defaulting omitted `z0` to `Some(50.0)`, and
+/// returning `None` for an explicitly specified `z0` expression that cannot be statically resolved
+/// (never silently guessing `50 Ω` for a parameterized port).
+pub fn parse_smith_port_impedances_opt(deck: &str) -> std::collections::HashMap<u32, Option<f64>> {
+    let cards = fold_top_level_spice_cards(deck);
+    let params = parse_spice_params(&cards);
+    let mut out = std::collections::HashMap::new();
+
+    for card in &cards {
+        let mut flat: Vec<String> = Vec::new();
+        let bytes = card.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            if bytes[i] == b'=' {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            let mut brace = 0usize;
+            let mut paren = 0usize;
+            let mut in_sq = false;
+            while i < bytes.len() {
+                let c = bytes[i];
+                if in_sq {
+                    if c == b'\'' {
+                        in_sq = false;
+                    }
+                    i += 1;
+                    continue;
+                }
+                match c {
+                    b'\'' => in_sq = true,
+                    b'{' => brace += 1,
+                    b'}' => brace = brace.saturating_sub(1),
+                    b'(' => paren += 1,
+                    b')' => paren = paren.saturating_sub(1),
+                    b' ' | b'\t' if brace == 0 && paren == 0 => break,
+                    b'=' if brace == 0 && paren == 0 => break,
+                    _ => {}
+                }
+                i += 1;
+            }
+            let tok = card[start..i].trim();
+            if !tok.is_empty() {
+                flat.push(tok.to_string());
+            }
+        }
+        let mut port_num: Option<u32> = None;
+        let mut saw_z0 = false;
+        let mut port_z0: Option<f64> = None;
+        for (idx, tok) in flat.iter().enumerate() {
+            if tok.eq_ignore_ascii_case("portnum")
+                && let Some(next) = flat.get(idx + 1)
+            {
+                port_num = next.parse::<u32>().ok().filter(|&p| p > 0);
+            } else if tok.eq_ignore_ascii_case("z0")
+                && let Some(next) = flat.get(idx + 1)
+            {
+                saw_z0 = true;
+                port_z0 = eval_spice_param_expr(next, &params).filter(|z| z.is_finite() && *z > 0.0);
+            }
+        }
+        if let Some(p) = port_num {
+            out.insert(p, if saw_z0 { port_z0 } else { Some(50.0) });
+        }
+    }
+    out
+}
+
+/// Extract resolved per-port reference impedances `portnum -> z0` (ohms) from top-level port
+/// sources in an ngspice `.sp` deck (omitting ports whose parameterized `z0` could not be resolved).
+pub fn parse_smith_port_impedances(deck: &str) -> std::collections::HashMap<u32, f64> {
+    parse_smith_port_impedances_opt(deck)
+        .into_iter()
+        .filter_map(|(p, z)| z.map(|v| (p, v)))
+        .collect()
+}
+
+/// Resolve the reference impedance `Z0` (ohms) for a specific Smith trace (`S_<port>_<port>`):
+/// returns `None` when the port explicitly declared an unresolvable parameterized `z0`, `Some(z0)`
+/// when resolved, or `Some(default_z0)` for ports not listed in `port_z0s`.
+pub fn smith_z0_for_trace_opt(
+    name: &str,
+    port_z0s: &std::collections::HashMap<u32, Option<f64>>,
+    default_z0: f64,
+) -> Option<f64> {
+    if let Some((resp, _)) = parse_sparam_ports(name)
+        && let Some(&entry) = port_z0s.get(&resp)
+    {
+        return entry.filter(|z| z.is_finite() && *z > 0.0);
+    }
+    Some(if default_z0.is_finite() && default_z0 > 0.0 {
+        default_z0
+    } else {
+        50.0
+    })
+}
+
+/// Resolve the reference impedance `Z0` (ohms) for a specific Smith trace (`S_<port>_<port>`),
+/// using its port's `z0` from `port_z0s` when present and falling back to `default_z0` (`50.0` Ω).
+pub fn smith_z0_for_trace(
+    name: &str,
+    port_z0s: &std::collections::HashMap<u32, f64>,
+    default_z0: f64,
+) -> f64 {
+    if let Some((resp, _)) = parse_sparam_ports(name)
+        && let Some(&z0) = port_z0s.get(&resp)
+        && z0.is_finite()
+        && z0 > 0.0
+    {
+        return z0;
+    }
+    if default_z0.is_finite() && default_z0 > 0.0 {
+        default_z0
+    } else {
+        50.0
+    }
+}
+
+/// Default fallback reference impedance `Z0` (ohms) for Smith traces whose port is not explicitly
+/// declared in the deck (KiCad / ngspice standard `50.0` Ω; per-port values come from
+/// `parse_smith_port_impedances`).
+pub fn parse_smith_reference_impedance(_deck: &str) -> f64 {
+    50.0
+}
+
+/// Convert polar `(mag, phase_deg)` to rectangular reflection coefficient `(Re(Γ), Im(Γ))`.
+pub fn polar_to_gamma(mag: f64, phase_deg: f64) -> (f64, f64) {
+    let rad = phase_deg.to_radians();
+    (mag * rad.cos(), mag * rad.sin())
+}
+
+/// Impedance of a reflection coefficient `Z = Z0 * (1 + Γ) / (1 - Γ)` (KiCad `SMITH_MATH::GammaToImpedance`).
+/// Returns `None` at the `Γ = 1` open-circuit singularity.
+pub fn gamma_to_impedance(re: f64, im: f64, z0: f64) -> Option<(f64, f64)> {
+    let denom = (1.0 - re) * (1.0 - re) + im * im;
+    if !denom.is_finite() || denom < 1e-12 {
+        return None;
+    }
+    let r = (1.0 - re * re - im * im) / denom * z0;
+    let x = 2.0 * im / denom * z0;
+    (r.is_finite() && x.is_finite()).then_some((r, x))
+}
+
+/// Voltage Standing Wave Ratio `(1 + |Γ|) / (1 - |Γ|)` (KiCad `SMITH_MATH::VSWR`).
+pub fn smith_vswr(gamma_mag: f64) -> f64 {
+    if !gamma_mag.is_finite() || gamma_mag >= 1.0 {
+        f64::INFINITY
+    } else if gamma_mag <= 0.0 {
+        1.0
+    } else {
+        (1.0 + gamma_mag) / (1.0 - gamma_mag)
+    }
+}
+
+/// Return Loss `-20 * log10(|Γ|)` in dB (KiCad `SMITH_MATH::ReturnLoss`).
+pub fn smith_return_loss_db(gamma_mag: f64) -> f64 {
+    if !gamma_mag.is_finite() || gamma_mag <= 0.0 {
+        f64::INFINITY
+    } else {
+        -20.0 * gamma_mag.log10()
+    }
+}
+
+/// Series equivalent inductance `L = X / (2πf)` in henries for inductive reactance `X > 0`.
+pub fn smith_series_inductance(reactance: f64, freq_hz: f64) -> Option<f64> {
+    if reactance > 0.0 && freq_hz > 0.0 && reactance.is_finite() && freq_hz.is_finite() {
+        Some(reactance / (2.0 * std::f64::consts::PI * freq_hz))
+    } else {
+        None
+    }
+}
+
+/// Series equivalent capacitance `C = 1 / (2πf * (-X))` in farads for capacitive reactance `X < 0`.
+pub fn smith_series_capacitance(reactance: f64, freq_hz: f64) -> Option<f64> {
+    if reactance < 0.0 && freq_hz > 0.0 && reactance.is_finite() && freq_hz.is_finite() {
+        Some(1.0 / (2.0 * std::f64::consts::PI * freq_hz * -reactance))
+    } else {
+        None
+    }
+}
+
+/// Smith chart placement + pan/zoom mapping `Γ <-> screen` (KiCad `SMITH_VIEW`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SmithView {
+    pub center_x: f64,
+    pub center_y: f64,
+    pub radius: f64,
+    pub zoom: f64,
+    pub pan_x: f64,
+    pub pan_y: f64,
+}
+
+impl SmithView {
+    pub fn fit(x: f64, y: f64, w: f64, h: f64, zoom: f64, pan_x: f64, pan_y: f64) -> Self {
+        let base_r = (w.min(h) * 0.5 - 12.0).max(16.0);
+        let z = if zoom.is_finite() {
+            zoom.clamp(1.0, 50.0)
+        } else {
+            1.0
+        };
+        let (px, py) = if z <= 1.0 + 1e-6 {
+            (0.0, 0.0)
+        } else {
+            (
+                if pan_x.is_finite() { pan_x } else { 0.0 },
+                if pan_y.is_finite() { pan_y } else { 0.0 },
+            )
+        };
+        Self {
+            center_x: x + w * 0.5,
+            center_y: y + h * 0.5,
+            radius: base_r * z,
+            zoom: z,
+            pan_x: px,
+            pan_y: py,
+        }
+    }
+
+    pub fn to_screen(&self, re: f64, im: f64) -> (f64, f64) {
+        const LIMIT: f64 = 1e7;
+        let dx = (re - self.pan_x) * self.radius;
+        let dy = (im - self.pan_y) * self.radius;
+        let cx = if dx.is_finite() { dx.clamp(-LIMIT, LIMIT) } else { 0.0 };
+        let cy = if dy.is_finite() { dy.clamp(-LIMIT, LIMIT) } else { 0.0 };
+        (self.center_x + cx, self.center_y - cy)
+    }
+
+    pub fn to_gamma(&self, sx: f64, sy: f64) -> (f64, f64) {
+        (
+            self.pan_x + (sx - self.center_x) / self.radius,
+            self.pan_y - (sy - self.center_y) / self.radius,
+        )
+    }
+
+    /// Pan that keeps the `Γ` point under `(sx, sy)` fixed when zooming to `new_zoom`
+    /// (KiCad `SMITH_MATH::ZoomAboutPoint`), recentering to `(0, 0)` at `zoom == 1.0`.
+    pub fn zoom_about_point(&self, sx: f64, sy: f64, new_zoom: f64) -> (f64, f64) {
+        let nz = new_zoom.clamp(1.0, 50.0);
+        if nz <= 1.0 + 1e-6 {
+            return (0.0, 0.0);
+        }
+        let (gx, gy) = self.to_gamma(sx, sy);
+        let new_r = self.radius / self.zoom * nz;
+        (
+            gx - (sx - self.center_x) / new_r,
+            gy + (sy - self.center_y) / new_r,
+        )
+    }
+}
+
+/// Sample a constant-resistance circle `r >= 0` in the Γ plane: center `(r/(r+1), 0)`, radius `1/(r+1)`.
+fn smith_resistance_circle_points(r: f64, steps: usize) -> Vec<(f64, f64)> {
+    let cx = r / (r + 1.0);
+    let rad = 1.0 / (r + 1.0);
+    (0..=steps)
+        .map(|i| {
+            let a = (i as f64 / steps as f64) * std::f64::consts::TAU;
+            (cx + rad * a.cos(), rad * a.sin())
+        })
+        .collect()
+}
+
+/// Sample a constant-reactance arc `x != 0` inside the unit circle `|Γ| <= 1`:
+/// circle center `(1, 1/x)`, radius `1/|x|`, from `(1, 0)` to `((x^2-1)/(x^2+1), 2x/(x^2+1))`.
+fn smith_reactance_arc_points(x: f64, steps: usize) -> Vec<(f64, f64)> {
+    let cy = 1.0 / x;
+    let rad = cy.abs();
+    let a0 = (-cy).atan2(0.0); // angle at (1, 0): -pi/2 for x > 0, +pi/2 for x < 0
+    let ix = (x * x - 1.0) / (x * x + 1.0);
+    let iy = 2.0 * x / (x * x + 1.0);
+    let mut a1 = (iy - cy).atan2(ix - 1.0);
+    // Walk the shorter arc inside the unit circle (toward Re < 1).
+    let mut delta = a1 - a0;
+    while delta > std::f64::consts::PI {
+        delta -= std::f64::consts::TAU;
+    }
+    while delta < -std::f64::consts::PI {
+        delta += std::f64::consts::TAU;
+    }
+    a1 = a0 + delta;
+    (0..=steps)
+        .map(|i| {
+            let t = i as f64 / steps as f64;
+            let a = a0 + t * (a1 - a0);
+            (1.0 + rad * a.cos(), cy + rad * a.sin())
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SmithCursorSignal {
+    pub name: String,
+    pub color: u32,
+    /// Resolved port `Z0` (ohms), or `None` when the port's `z0` expression could not be resolved.
+    pub z0: Option<f64>,
+    pub mag: f64,
+    pub phase_deg: f64,
+    pub re: f64,
+    pub im: f64,
+    pub impedance: Option<(f64, f64)>,
+    pub vswr: f64,
+    pub return_loss_db: f64,
+    pub series_l: Option<f64>,
+    pub series_c: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SmithCursorReadout {
+    pub freq_hz: f64,
+    pub z0: f64,
+    pub signals: Vec<SmithCursorSignal>,
+}
+
+/// Sample every visible reflection trace at normalized frequency position `frac` in `[0, 1]`
+/// (using log-frequency interpolation when `f_min > 0`), resolving each trace's port `Z0` from
+/// `port_z0s` (`None` keeps impedance unknown rather than guessing `50 Ω`).
+pub fn compute_smith_cursor_readout_opt(
+    waveforms: &[SpiceWaveform],
+    frac: f64,
+    port_z0s: &std::collections::HashMap<u32, Option<f64>>,
+    default_z0: f64,
+) -> Option<SmithCursorReadout> {
+    let vis: Vec<&SpiceWaveform> = waveforms
+        .iter()
+        .filter(|w| w.visible && w.is_complex() && !w.x.is_empty() && is_smith_reflection_trace(&w.name))
+        .collect();
+    if vis.is_empty() {
+        return None;
+    }
+    let mut min_f = f64::INFINITY;
+    let mut max_f = f64::NEG_INFINITY;
+    for w in &vis {
+        for &f in &w.x {
+            if f.is_finite() {
+                min_f = min_f.min(f);
+                max_f = max_f.max(f);
+            }
+        }
+    }
+    if !min_f.is_finite() || !max_f.is_finite() {
+        return None;
+    }
+    let f_clamped = frac.clamp(0.0, 1.0);
+    let freq_hz = if min_f > 0.0 && max_f > min_f {
+        10.0_f64.powf(min_f.log10() + f_clamped * (max_f.log10() - min_f.log10()))
+    } else {
+        min_f + f_clamped * (max_f - min_f)
+    };
+    let mut signals = Vec::with_capacity(vis.len());
+    for w in vis {
+        let mag = sample_linear_at(&w.x, &w.y, freq_hz)?;
+        let phase_deg = sample_bode_phase_at(&w.x, &w.phase_deg, freq_hz)?;
+        let (re, im) = polar_to_gamma(mag, phase_deg);
+        let z0 = smith_z0_for_trace_opt(&w.name, port_z0s, default_z0);
+        let impedance = z0.and_then(|z| gamma_to_impedance(re, im, z));
+        let (series_l, series_c) = match (z0, impedance) {
+            (Some(z), Some((_, x))) if x.abs() >= 1e-6 * z.max(1.0) => (
+                smith_series_inductance(x, freq_hz),
+                smith_series_capacitance(x, freq_hz),
+            ),
+            _ => (None, None),
+        };
+        signals.push(SmithCursorSignal {
+            name: w.name.clone(),
+            color: w.color,
+            z0,
+            mag,
+            phase_deg,
+            re,
+            im,
+            impedance,
+            vswr: smith_vswr(mag),
+            return_loss_db: smith_return_loss_db(mag),
+            series_l,
+            series_c,
+        });
+    }
+    Some(SmithCursorReadout { freq_hz, z0: default_z0, signals })
+}
+
+/// Sample every visible reflection trace at normalized frequency position `frac` in `[0, 1]`.
+pub fn compute_smith_cursor_readout(
+    waveforms: &[SpiceWaveform],
+    frac: f64,
+    port_z0s: &std::collections::HashMap<u32, f64>,
+    default_z0: f64,
+) -> Option<SmithCursorReadout> {
+    let opt: std::collections::HashMap<u32, Option<f64>> =
+        port_z0s.iter().map(|(&k, &v)| (k, Some(v))).collect();
+    compute_smith_cursor_readout_opt(waveforms, frac, &opt, default_z0)
+}
+
+fn sample_linear_at(x: &[f64], y: &[f64], target_x: f64) -> Option<f64> {
+    if x.is_empty() || y.len() != x.len() {
+        return None;
+    }
+    if target_x <= x[0] {
+        return Some(y[0]);
+    }
+    let last = x.len() - 1;
+    if target_x >= x[last] {
+        return Some(y[last]);
+    }
+    let idx = x.partition_point(|&v| v < target_x);
+    if idx == 0 {
+        return Some(y[0]);
+    }
+    let x0 = x[idx - 1];
+    let x1 = x[idx];
+    let span = x1 - x0;
+    let t = if span.abs() > 1e-30 {
+        ((target_x - x0) / span).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    Some(y[idx - 1] + t * (y[idx] - y[idx - 1]))
+}
+
+/// Format one Smith chart cursor signal line (`|Γ|`, `∠Γ`, `Z = R ± jX`, `VSWR`, `RL`, `L`/`C`).
+pub fn format_smith_cursor_signal(sig: &SmithCursorSignal) -> String {
+    let clean_2dp = |v: f64| if v.abs() < 0.005 { 0.0 } else { v };
+    let clean_1dp = |v: f64| if v.abs() < 0.05 { 0.0 } else { v };
+    let z_str = match (sig.z0, sig.impedance) {
+        (None, _) => "? (Z0 unresolved)".to_string(),
+        (Some(z0), Some((r, x))) => {
+            let r = clean_2dp(r);
+            let x = clean_2dp(x);
+            let sign = if x < 0.0 { "-" } else { "+" };
+            format!("{:.2} {sign} j{:.2} Ω (Z0={}Ω)", r, x.abs(), fmt_eng(z0))
+        }
+        (Some(_), None) => "∞ (open)".to_string(),
+    };
+    let vswr_str = if sig.vswr.is_finite() {
+        format!("{:.2}", sig.vswr)
+    } else {
+        "∞".to_string()
+    };
+    let rl_str = if sig.return_loss_db.is_finite() {
+        format!("{:.2} dB", clean_2dp(sig.return_loss_db))
+    } else {
+        "∞ dB".to_string()
+    };
+    let react_str = if let Some(l) = sig.series_l {
+        format!("  |  L {}", fmt_eng(l)) + "H"
+    } else if let Some(c) = sig.series_c {
+        format!("  |  C {}", fmt_eng(c)) + "F"
+    } else {
+        String::new()
+    };
+    format!(
+        "{}: |Γ| {:.3} ∠ {:.1}°  |  Z {z_str}  |  VSWR {vswr_str}  |  RL {rl_str}{react_str}",
+        sig.name,
+        sig.mag,
+        clean_1dp(sig.phase_deg)
+    )
+}
+
+/// Render a Smith chart PNG for visible reflection S-parameter waveforms.
+#[allow(clippy::too_many_arguments)]
+pub fn render_smith_plot_png(
+    waveforms: &[SpiceWaveform],
+    port_z0s: &std::collections::HashMap<u32, f64>,
+    default_z0: f64,
+    show_legend: bool,
+    dark_mode: bool,
+    zoom: f64,
+    pan: (f64, f64),
+    cursors: Option<(f64, f64)>,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, String> {
+    let opt: std::collections::HashMap<u32, Option<f64>> =
+        port_z0s.iter().map(|(&k, &v)| (k, Some(v))).collect();
+    render_smith_plot_png_opt(
+        waveforms,
+        &opt,
+        default_z0,
+        show_legend,
+        dark_mode,
+        zoom,
+        pan,
+        cursors,
+        width,
+        height,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_smith_plot_png_opt(
+    waveforms: &[SpiceWaveform],
+    port_z0s: &std::collections::HashMap<u32, Option<f64>>,
+    default_z0: f64,
+    show_legend: bool,
+    dark_mode: bool,
+    zoom: f64,
+    pan: (f64, f64),
+    cursors: Option<(f64, f64)>,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, String> {
+    if width < 160 || height < 120 {
+        return Err("PNG plot dimensions must be at least 160x120.".into());
+    }
+    let vis: Vec<&SpiceWaveform> = waveforms
+        .iter()
+        .filter(|w| w.visible && w.is_complex() && !w.x.is_empty() && is_smith_reflection_trace(&w.name))
+        .collect();
+    if vis.is_empty() {
+        return Err("No visible reflection S-parameter waveforms to export as Smith chart PNG.".into());
+    }
+
+    let bg = if dark_mode {
+        rgba_from_hex(0x14171C, 255)
+    } else {
+        rgba_from_hex(0xFFFFFF, 255)
+    };
+    let grid = if dark_mode {
+        rgba_from_hex(0x2F3744, 255)
+    } else {
+        rgba_from_hex(0xD0D4DC, 255)
+    };
+    let axis_col = if dark_mode {
+        rgba_from_hex(0x4B5565, 255)
+    } else {
+        rgba_from_hex(0x9AA3B2, 255)
+    };
+    let fg = if dark_mode {
+        rgba_from_hex(0xE6EAF0, 255)
+    } else {
+        rgba_from_hex(0x1E232A, 255)
+    };
+
+    let mut img = image::RgbaImage::from_pixel(width, height, image::Rgba(bg));
+    let pad = 20.0;
+    let clip = (
+        pad as i32,
+        pad as i32,
+        (width as f64 - pad) as i32,
+        (height as f64 - pad) as i32,
+    );
+    let full_clip = (0i32, 0i32, width as i32 - 1, height as i32 - 1);
+    let view = SmithView::fit(pad, pad, width as f64 - 2.0 * pad, height as f64 - 2.0 * pad, zoom, pan.0, pan.1);
+
+    // Constant-resistance circles (r = 0 is the outer unit circle).
+    for &r in &[0.0, 0.2, 0.5, 1.0, 2.0, 5.0] {
+        let pts = smith_resistance_circle_points(r, 96);
+        let col = if r == 0.0 { axis_col } else { grid };
+        for pair in pts.windows(2) {
+            let (x0, y0) = view.to_screen(pair[0].0, pair[0].1);
+            let (x1, y1) = view.to_screen(pair[1].0, pair[1].1);
+            draw_line_clipped(&mut img, x0, y0, x1, y1, clip, col, false);
+        }
+    }
+    // Constant-reactance arcs clipped to unit circle.
+    for &x in &[-5.0, -2.0, -1.0, -0.5, -0.2, 0.2, 0.5, 1.0, 2.0, 5.0] {
+        let pts = smith_reactance_arc_points(x, 48);
+        for pair in pts.windows(2) {
+            let (x0, y0) = view.to_screen(pair[0].0, pair[0].1);
+            let (x1, y1) = view.to_screen(pair[1].0, pair[1].1);
+            draw_line_clipped(&mut img, x0, y0, x1, y1, clip, grid, false);
+        }
+    }
+    // Real axis (-1, 0) -> (1, 0).
+    let (ax0, ay0) = view.to_screen(-1.0, 0.0);
+    let (ax1, ay1) = view.to_screen(1.0, 0.0);
+    draw_line_clipped(&mut img, ax0, ay0, ax1, ay1, clip, axis_col, false);
+
+    // Reflection traces.
+    let thick = height >= 360;
+    for wf in &vis {
+        let col = rgba_from_hex(wf.color, 255);
+        for idx in 1..wf.x.len() {
+            let (re0, im0) = polar_to_gamma(wf.y[idx - 1], wf.phase_deg[idx - 1]);
+            let (re1, im1) = polar_to_gamma(wf.y[idx], wf.phase_deg[idx]);
+            let (sx0, sy0) = view.to_screen(re0, im0);
+            let (sx1, sy1) = view.to_screen(re1, im1);
+            draw_line_clipped(&mut img, sx0, sy0, sx1, sy1, clip, col, thick);
+        }
+    }
+
+    // Optional C1 / C2 frequency cursor markers.
+    if let Some((c1_frac, c2_frac)) = cursors {
+        for (frac, hex) in [(c1_frac, 0x3B82F6), (c2_frac, 0xF59E0B)] {
+            if let Some(ro) = compute_smith_cursor_readout_opt(waveforms, frac, port_z0s, default_z0) {
+                let col = rgba_from_hex(hex, 255);
+                for sig in &ro.signals {
+                    let (sx, sy) = view.to_screen(sig.re, sig.im);
+                    draw_line_clipped(&mut img, sx - 5.0, sy, sx + 5.0, sy, clip, col, thick);
+                    draw_line_clipped(&mut img, sx, sy - 5.0, sx, sy + 5.0, clip, col, thick);
+                }
+            }
+        }
+    }
+
+    let label_h = (height as f64 / 52.0).clamp(8.0, 12.0);
+    let title = format!("Smith Chart (Z0 = {} Ω)", fmt_eng(default_z0));
+    draw_png_text(&mut img, &title, 10.0, 10.0, label_h, full_clip, fg);
+
+    if show_legend {
+        let mut ly = 28.0;
+        for wf in &vis {
+            let col = rgba_from_hex(wf.color, 255);
+            draw_line_clipped(&mut img, 10.0, ly + 4.0, 24.0, ly + 4.0, full_clip, col, true);
+            draw_png_text(&mut img, &wf.name, 28.0, ly, label_h * 0.9, full_clip, fg);
+            ly += label_h + 6.0;
+        }
+    }
+
+    let mut out = Vec::new();
+    let encoder = image::codecs::png::PngEncoder::new(&mut out);
+    image::ImageEncoder::write_image(
+        encoder,
+        img.as_raw(),
+        width,
+        height,
+        image::ExtendedColorType::Rgba8,
+    )
+    .map_err(|e| format!("Failed encoding Smith chart PNG: {e}"))?;
+    Ok(out)
+}
+
 fn spice_analysis_from_line(line: &str) -> Option<SpiceAnalysis> {
     match first_spice_token(line)?.as_str() {
         ".tran" => Some(SpiceAnalysis::Transient),
-        ".ac" => Some(SpiceAnalysis::AcSweep),
+        ".ac" | ".sp" => Some(SpiceAnalysis::AcSweep),
         ".dc" => Some(SpiceAnalysis::DcSweep),
+        other if is_other_analysis_token(other) => analyses::Kind::from_token(other).map(SpiceAnalysis::Batch),
         ".op" => Some(SpiceAnalysis::OperatingPoint),
         _ => None,
     }
@@ -5575,6 +7482,7 @@ fn extract_active_analysis_command(deck: &str, analysis: SpiceAnalysis) -> Strin
         SpiceAnalysis::AcSweep => ".ac dec 20 1 1Meg".to_string(),
         SpiceAnalysis::DcSweep => ".dc V1 0 5 0.1".to_string(),
         SpiceAnalysis::OperatingPoint => ".op".to_string(),
+        SpiceAnalysis::Batch(kind) => kind.example().into(),
     })
 }
 
@@ -5587,10 +7495,10 @@ fn parse_workbook_analysis(commands: &[String], raw: Option<&str>) -> Option<Spi
     if let Some(a) = raw.map(|s| s.trim().to_ascii_uppercase()) {
         match a.as_str() {
             "TRAN" | "TRANSIENT" => return Some(SpiceAnalysis::Transient),
-            "AC" => return Some(SpiceAnalysis::AcSweep),
+            "AC" | "SP" => return Some(SpiceAnalysis::AcSweep),
             "DC" => return Some(SpiceAnalysis::DcSweep),
             "OP" => return Some(SpiceAnalysis::OperatingPoint),
-            _ => {}
+            other => return analyses::Kind::from_token(&format!(".{}", other.to_ascii_lowercase())).map(SpiceAnalysis::Batch),
         }
     }
     None
@@ -5727,6 +7635,7 @@ pub fn write_spice_png(
         SpiceAnalysis::Transient => "tran",
         SpiceAnalysis::AcSweep => "ac",
         SpiceAnalysis::DcSweep => "dc",
+        SpiceAnalysis::Batch(kind) => kind.names().0,
     };
     let clean_stem: String = stem
         .chars()
@@ -5841,9 +7750,20 @@ fn visible_y_bounds(
     bode: bool,
     zoomed: bool,
 ) -> Option<(f64, f64)> {
+    visible_y_bounds_filtered(waveforms, min_x, max_x, bode, zoomed, |_| true)
+}
+
+fn visible_y_bounds_filtered(
+    waveforms: &[SpiceWaveform],
+    min_x: f64,
+    max_x: f64,
+    bode: bool,
+    zoomed: bool,
+    keep: impl Fn(&SpiceWaveform) -> bool,
+) -> Option<(f64, f64)> {
     let mut min_y = f64::INFINITY;
     let mut max_y = f64::NEG_INFINITY;
-    for wf in waveforms.iter().filter(|w| w.visible && !w.x.is_empty()) {
+    for wf in waveforms.iter().filter(|w| w.visible && !w.x.is_empty() && keep(w)) {
         for (&xv, &yv) in wf.x.iter().zip(wf.y.iter()) {
             if !zoomed || (xv >= min_x && xv <= max_x) {
                 let val = if bode && wf.is_complex() { SpiceWaveform::mag_db(yv) } else { yv };
@@ -5870,7 +7790,7 @@ fn visible_y_bounds(
         }
     }
     if !min_y.is_finite() || !max_y.is_finite() {
-        for wf in waveforms.iter().filter(|w| w.visible) {
+        for wf in waveforms.iter().filter(|w| w.visible && keep(w)) {
             for &yv in &wf.y {
                 let val = if bode && wf.is_complex() { SpiceWaveform::mag_db(yv) } else { yv };
                 min_y = min_y.min(val);
@@ -5879,6 +7799,27 @@ fn visible_y_bounds(
         }
     }
     (min_y.is_finite() && max_y.is_finite()).then_some((min_y, max_y))
+}
+
+/// Emit continuous pixel subpaths across dashed (or solid-with-breaks) segments, coalescing
+/// consecutive fragments that share their GPUI `f32` endpoint so densely sampled traces (e.g.
+/// 10,008 samples across 700 px) emit one subpath per dash instead of thousands of sub-pixel
+/// `move_to`+`line_to` strokes that GPUI drops.
+fn emit_continuous_dash_segment(
+    ax: f64,
+    ay: f64,
+    bx: f64,
+    by: f64,
+    last_end: &mut Option<(f32, f32)>,
+    mut emit: impl FnMut(bool, f32, f32),
+) {
+    let (axf, ayf) = (ax as f32, ay as f32);
+    let (bxf, byf) = (bx as f32, by as f32);
+    if *last_end != Some((axf, ayf)) {
+        emit(true, axf, ayf);
+    }
+    emit(false, bxf, byf);
+    *last_end = Some((bxf, byf));
 }
 
 fn waveform_range_summary(
@@ -5926,13 +7867,21 @@ fn waveform_range_summary_xy(
         }
         return Some(s);
     }
-    Some(format!(
+    let mut s = format!(
         "{x_label}{ztag}: [{} .. {}]   Y: [{} .. {}]",
         fmt_eng_to(frame.min_x, (frame.max_x - frame.min_x) / 100.0),
         fmt_eng_to(frame.max_x, (frame.max_x - frame.min_x) / 100.0),
         fmt_eng_to(frame.min_y, (frame.max_y - frame.min_y) / 100.0),
         fmt_eng_to(frame.max_y, (frame.max_y - frame.min_y) / 100.0),
-    ))
+    );
+    if frame.has_current_axis {
+        s.push_str(&format!(
+            "   I (right): [{}A .. {}A]",
+            fmt_eng_to(frame.min_i, (frame.max_i - frame.min_i) / 100.0),
+            fmt_eng_to(frame.max_i, (frame.max_i - frame.min_i) / 100.0),
+        ));
+    }
+    Some(s)
 }
 
 fn is_sweep_axis_name(raw: &str) -> bool {
@@ -6003,7 +7952,7 @@ fn extract_missing_vectors(stderr: &str) -> Vec<String> {
             }
         }
         // ngspice reports missing branch currents as:
-        // `Error: no such function as i, or i(nosuch) is not available.` (`p1798469784`).
+        // `Error: no such function as i, or i(nosuch) is not available.`.
         if let Some(pos) = lower.find("or i(") {
             let rest = &lower[pos + "or i(".len()..];
             if let Some(end) = rest.find(") is not available") {
@@ -6052,7 +8001,7 @@ fn probe_references_missing(probe: &str, missing: &[String]) -> bool {
     }
     // Extract exact `v(...)` / `i(...)` operands and quoted/bare tokens inside compound
     // expressions without substring false positives, matching `v(...)` to node vectors and
-    // `i(...)` to `<src>#branch` separately (`p1798468454`, `p1798469784`).
+    // `i(...)` to `<src>#branch` separately.
     let bytes = p.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
@@ -6210,7 +8159,7 @@ impl PrintSpecs {
             let target = match kind_tok.to_ascii_lowercase().as_str() {
                 "op" => &mut op_lines,
                 "tran" => &mut tran_lines,
-                "ac" => &mut ac_lines,
+                "ac" | "sp" => &mut ac_lines,
                 "dc" => &mut dc_lines,
                 _ => continue,
             };
@@ -6304,7 +8253,7 @@ fn collect_emitted_print_headers(stdout: &str, op_probes: &[String]) -> (usize, 
 
 /// Match emitted sweep column headers against `.print` probes in order using two greedy passes
 /// (left-to-right earliest match and right-to-left latest match). Returns `Some(probe)` only for
-/// columns where both passes agree on the exact same probe index (`p1798472536`, `p1798472546`).
+/// columns where both passes agree on the exact same probe index.
 fn match_ordered_sweep_headers<'a>(
     probes: &'a [String],
     headers: &[String],
@@ -6938,7 +8887,7 @@ fn requested_print_sweeps(deck: &str) -> [bool; 3] {
                 if let Some(kind) = toks.next() {
                     match kind.to_ascii_lowercase().as_str() {
                         "tran" => out[0] = true,
-                        "ac" => out[1] = true,
+                        "ac" | "sp" => out[1] = true,
                         "dc" => out[2] = true,
                         _ => {}
                     }
@@ -7223,11 +9172,6 @@ pub fn run_ngspice_cancellable_with_compat(
     if deck.trim().is_empty() {
         return fail("No SPICE netlist loaded for this schematic.".into());
     }
-    if let Some(msg) = deck.trim().strip_prefix("* Unsupported analysis: ")
-        && !msg.contains('\n')
-    {
-        return fail(msg.to_string());
-    }
     if deck
         .lines()
         .any(|l| l.trim() == "* No voltage source found for DC sweep")
@@ -7242,7 +9186,8 @@ pub fn run_ngspice_cancellable_with_compat(
         Err(e) => return fail(format!("Cannot create SPICE temp dir: {e}")),
     };
     let deck_path = tmp.path().join("circuit.cir");
-    if let Err(e) = std::fs::write(&deck_path, deck) {
+    let plots = native_plot_analysis(deck).map(|_| batch_plot_deck(deck));
+    if let Err(e) = std::fs::write(&deck_path, plots.as_deref().unwrap_or(deck)) {
         return fail(format!("Cannot write SPICE deck {}: {e}", deck_path.display()));
     }
 
@@ -7356,7 +9301,11 @@ pub fn run_ngspice_cancellable_with_compat(
             cancelled: false,
         };
     }
-    let parsed = parse_ngspice_output_with_context(&stdout, Some(deck), Some(&stderr));
+    let parsed = if plots.is_some() {
+        parse_batch_plots(&stdout)
+    } else {
+        parse_ngspice_output_with_context(&stdout, Some(deck), Some(&stderr))
+    };
     let warning = empty_run_warning(deck, &parsed, &stderr);
     SpiceRunOutcome {
         result: Ok(parsed),
@@ -7377,17 +9326,23 @@ pub enum SpiceSimAction {
     RunSimulation,
     StopSimulation,
     ToggleTrace(usize),
+    ToggleSmithChart,
 }
 
 /// Convert a KiCad schematic net name to a SPICE node name matching KiCad 17.4
 /// `NETLIST_EXPORTER_SPICE::ConvertToSpiceMarkup` (`netlist_exporter_spice.cpp:264-325`):
+/// - Unescapes `{slash}` etc. via `crate::engine::net_shown` while recording `literal_slash`
+///   from the final path segment (so `/A{slash}GND` and `/GND{slash}GND` are not collapsed).
 /// - Strips KiCad markup (`~{...}` -> `~...`, `_{...}`/`^{...}` -> `...`).
 /// - Replaces ngspice-disallowed chars (`%`, `(`, `)`, `,`, `[`, `]`, `<`, `>`, `~`, whitespace) with `_`.
-/// - Collapses subsheet ground (`/CH/GND` -> `GND`, `/CH/0` -> `0`) unless escaped as `//GND`.
+/// - Collapses subsheet ground (`/CH/GND` -> `GND`, `/CH/0` -> `0`) unless `literal_slash` or `//GND`.
 /// - Replaces leading `//` with `/root/` so ngspice does not treat it as an inline comment.
 pub fn convert_to_spice_markup(net_name: &str) -> String {
-    let mut flat = String::with_capacity(net_name.len());
-    let chars: Vec<char> = net_name.chars().collect();
+    let literal_slash = crate::engine::net_shown(net_name.rsplit('/').next().unwrap_or(net_name))
+        .contains('/');
+    let unescaped = crate::engine::net_shown(net_name);
+    let mut flat = String::with_capacity(unescaped.len());
+    let chars: Vec<char> = unescaped.chars().collect();
     let mut i = 0;
     let mut markup_depth = 0usize;
     while i < chars.len() {
@@ -7419,7 +9374,8 @@ pub fn convert_to_spice_markup(net_name: &str) -> String {
         })
         .collect();
     let local = out.rsplit('/').next().unwrap_or(&out).to_string();
-    if (local == "0" || local.eq_ignore_ascii_case("gnd"))
+    if !literal_slash
+        && (local == "0" || local.eq_ignore_ascii_case("gnd"))
         && !out.ends_with(&format!("//{local}"))
     {
         out = local;
@@ -7431,30 +9387,164 @@ pub fn convert_to_spice_markup(net_name: &str) -> String {
 }
 
 /// Format a schematic net name as a SPICE voltage probe (`V(<node>)`), matching KiCad
-/// `NETLIST_EXPORTER_SPICE::ConvertToSpiceMarkup`.
+/// `NETLIST_EXPORTER_SPICE::ConvertToSpiceMarkup` and refusing ground reference nodes (`0`/`GND`).
 pub fn format_spice_voltage_probe(net_name: &str) -> Result<String, String> {
     let trimmed = net_name.trim();
     if trimmed.is_empty() {
         return Err("Clicked item has no net name to probe.".into());
     }
-    Ok(format!("V({})", convert_to_spice_markup(trimmed)))
+    let node = convert_to_spice_markup(trimmed);
+    if node == "0" || node.eq_ignore_ascii_case("gnd") {
+        return Err("Cannot probe ground reference node (0 / GND).".into());
+    }
+    Ok(format!("V({node})"))
 }
 
-/// Format a schematic symbol reference designator as a SPICE current probe (`I(<ref>)`),
-/// supporting 2-terminal SPICE primitives (`R`, `C`, `L`, `V`, `I`, `D`) and rejecting power
-/// symbols (`#...`), unannotated references (`...?`), and multi-pin devices (`Q`, `M`, `U`, `X`).
+/// Branch-only callers have no terminal to disambiguate a transistor.
 pub fn format_spice_current_probe(refdes: &str) -> Result<String, String> {
-    let trimmed = refdes.trim();
+    current_branch(refdes.trim(), None)
+}
+
+fn current_branch(device: &str, pin: Option<&str>) -> Result<String, String> {
+    if device.is_empty() || device.ends_with('?') || device.starts_with('#')
+        || device.contains(['(', ')', ',', ';', ':']) || device.chars().any(char::is_whitespace)
+    {
+        return Err(format!("Cannot probe current on '{device}'."));
+    }
+    let kind = device.as_bytes()[0].to_ascii_lowercase();
+    if matches!(kind, b'r' | b'c' | b'l' | b'v' | b'i' | b'd' | b'b') {
+        return Ok(format!("I({device})"));
+    }
+    let pin = pin.ok_or_else(|| format!("Select a model pin on {device} to measure current."))?;
+    if pin.is_empty() || !pin.chars().all(|c| c.is_ascii_alphanumeric() || "_+-./".contains(c)) {
+        return Err(format!("Invalid SPICE terminal '{pin}' on {device}."));
+    }
+    let terminal = pin.to_ascii_lowercase();
+    let suffix = match (kind, terminal.as_str()) {
+        (b'q', "1" | "c") => "c",
+        (b'q', "2" | "b") => "b",
+        (b'q', "3" | "e") => "e",
+        (b'm' | b'j' | b'z', "1" | "d") => "d",
+        (b'm' | b'j' | b'z', "2" | "g") => "g",
+        (b'm' | b'j' | b'z', "3" | "s") => "s",
+        (b'm', "4" | "b" | "b_tj") => "b_tj",
+        _ => &terminal,
+    };
+    Ok(format!("I({device}:{suffix})"))
+}
+
+/// Map the physical pin to the model terminal before ngspice exposes its branch
+/// via .probe alli. The schematic pin order can differ from the model order.
+pub fn current_probe_for_pin(deck: &str, reference: &str, number: &str, mapping: &str) -> Result<String, String> {
+    let mut terminals = mapping.split_whitespace().filter_map(|pair| {
+        let (pin, terminal) = pair.split_once('=')?;
+        (pin == number).then_some(terminal)
+    });
+    let pin = match terminals.next() {
+        Some(first) if terminals.any(|other| !other.eq_ignore_ascii_case(first)) =>
+            return Err(format!("Pin {number} on {reference} connects to multiple model terminals.")),
+        Some(first) => first,
+        None if mapping.trim().is_empty() => number,
+        None => return Err(format!("Pin {number} on {reference} has no simulation connection.")),
+    };
+    if deck.trim().is_empty() {
+        // Keep the schematic reference until the first deck determines its prefix.
+        if mapping.split_whitespace().count() > 2 || format_spice_current_probe(reference).is_err() {
+            current_branch("X", Some(pin))?;
+            return Ok(format!("I({reference}:{pin})"));
+        }
+        return format_spice_current_probe(reference);
+    }
+    resolve_current_probe_in_deck(deck, &format!("{reference}:{pin}"))
+}
+
+/// Resolve a schematic symbol reference against top-level devices in an exported SPICE deck
+/// (skipping `.subckt ... .ends` and `.control ... .endc`) per `SPICE_GENERATOR::ItemName`
+/// (`spice_generator.cpp:138-144`). Checks all SPICE device prefixes (including `X`/`Q`/`M`/`U`)
+/// so a subcircuit `XD1` is never misprobed as `I(D1)` and ambiguous matches like `XD1` + `RD1`
+/// are refused cleanly.
+pub fn resolve_current_probe_in_deck(deck: &str, refdes: &str) -> Result<String, String> {
+    let (trimmed, pin) = refdes.trim().split_once(':')
+        .map_or((refdes.trim(), None), |(r, p)| (r, Some(p)));
     if trimmed.is_empty() || trimmed.ends_with('?') || trimmed.starts_with('#') {
         return Err(format!("Cannot probe current on '{trimmed}'."));
     }
-    let prefix = trimmed.chars().next().unwrap_or_default().to_ascii_lowercase();
-    if !matches!(prefix, 'r' | 'c' | 'l' | 'v' | 'i' | 'd') {
-        return Err(format!(
-            "Current probe on multi-pin device {trimmed} is not supported yet; click a connected wire/label or add @dev[pin] in User-Defined Signals."
-        ));
+    if deck.trim().is_empty() {
+        return current_branch(trimmed, pin);
     }
-    Ok(format!("I({trimmed})"))
+    let mut subckt_depth = 0usize;
+    let mut control_depth = 0usize;
+    let mut two_terminal = Vec::new();
+    let mut exact: Vec<String> = Vec::new();
+    let mut prefixed: Vec<String> = Vec::new();
+    for (line_idx, raw_line) in deck.lines().enumerate() {
+        let line = raw_line.trim();
+        if line_idx == 0 && !line.starts_with('*') && !line.starts_with('.') {
+            continue;
+        }
+        if line.is_empty() || line.starts_with('*') || line.starts_with(';') || line.starts_with('+') {
+            continue;
+        }
+        if line.starts_with('.') {
+            if let Some(tok) = first_spice_token(line) {
+                match tok.as_str() {
+                    ".subckt" => subckt_depth += 1,
+                    ".ends" => subckt_depth = subckt_depth.saturating_sub(1),
+                    ".control" => control_depth += 1,
+                    ".endc" => control_depth = control_depth.saturating_sub(1),
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        if subckt_depth > 0 || control_depth > 0 {
+            continue;
+        }
+        let Some(tok0) = line.split_whitespace().next() else {
+            continue;
+        };
+        if tok0.starts_with(['X', 'x']) && strip_spice_inline_comment(line).split_whitespace()
+            .take_while(|word| !word.contains('=') && !word.eq_ignore_ascii_case("params:")).count() == 4
+        {
+            two_terminal.push(tok0);
+        }
+        if tok0.eq_ignore_ascii_case(trimmed) {
+            if !exact.iter().any(|e| e.eq_ignore_ascii_case(tok0)) {
+                exact.push(tok0.to_string());
+            }
+        } else if tok0.len() == trimmed.len() + 1
+            && tok0.as_bytes()[0].is_ascii_alphabetic()
+            && tok0[1..].eq_ignore_ascii_case(trimmed)
+        {
+            if !prefixed.iter().any(|e| e.eq_ignore_ascii_case(tok0)) {
+                prefixed.push(tok0.to_string());
+            }
+        }
+    }
+    let resolved = if exact.len() == 1 {
+        exact.remove(0)
+    } else if exact.len() > 1 {
+        return Err(format!(
+            "Ambiguous SPICE devices for {trimmed} ({}); add the exact signal in User-Defined Signals.",
+            exact.join(", ")
+        ));
+    } else if prefixed.len() == 1 {
+        prefixed.remove(0)
+    } else if prefixed.len() > 1 {
+        return Err(format!(
+            "Ambiguous SPICE devices for {trimmed} ({}); add the exact signal in User-Defined Signals.",
+            prefixed.join(", ")
+        ));
+    } else {
+        return Err(format!(
+            "No SPICE device found for {trimmed} in the exported netlist (run the simulation again if this part was just added)."
+        ));
+    };
+    // Two-terminal subcircuits have a single branch even when their pins are named.
+    if two_terminal.iter().any(|name| name.eq_ignore_ascii_case(&resolved)) {
+        return Ok(format!("I({resolved})"));
+    }
+    current_branch(&resolved, pin)
 }
 
 /// Parse and validate a `;`-separated (or newline-separated) list of SPICE user-defined signal
@@ -7774,14 +9864,52 @@ pub fn parse_sim_analysis_command(
             parts.extend(tokens[1..].iter().cloned());
             (SpiceAnalysis::DcSweep, parts.join(" "))
         }
-        ".noise" | ".sens" | ".disto" | ".sp" | ".pz" | ".tf" => {
-            return Err(format!(
-                "Analysis '{}' is not supported in the plot viewer yet (use .op, .tran, .ac, or .dc).",
-                tokens[0]
-            ));
+        ".sp" => {
+            if tokens.len() != 5
+                && !(tokens.len() == 6 && matches!(tokens[5].as_str(), "0" | "1"))
+            {
+                return Err("Expected: .sp <dec|oct|lin> <points> <fstart> <fstop> [0|1]".into());
+            }
+            let scale = tokens[1].to_ascii_lowercase();
+            if !matches!(scale.as_str(), "dec" | "oct" | "lin") {
+                return Err(format!("Invalid S-parameter scale '{}': use dec, oct, or lin.", tokens[1]));
+            }
+            if !is_spice_expr_token(&tokens[2]) {
+                let pts: Option<u64> = tokens[2].parse().ok().filter(|&n| n >= 1);
+                if pts.is_none() {
+                    return Err(format!(
+                        "Invalid S-parameter point count '{}': must be a positive integer.",
+                        tokens[2]
+                    ));
+                }
+            }
+            let fstart = parse_spice_arg_or_expr(&tokens[3])
+                .map_err(|_| format!("Invalid S-parameter start frequency '{}': must be > 0.", tokens[3]))?;
+            if fstart.is_some_and(|v| v <= 0.0) {
+                return Err(format!("Invalid S-parameter start frequency '{}': must be > 0.", tokens[3]));
+            }
+            let fstop = parse_spice_arg_or_expr(&tokens[4])
+                .map_err(|_| format!("Invalid S-parameter stop frequency '{}': must be > 0.", tokens[4]))?;
+            if fstop.is_some_and(|v| v <= 0.0) {
+                return Err(format!("Invalid S-parameter stop frequency '{}': must be > 0.", tokens[4]));
+            }
+            if let (Some(fs), Some(fe)) = (fstart, fstop)
+                && fs >= fe
+            {
+                return Err("S-parameter start frequency must be less than stop frequency.".into());
+            }
+            let mut norm = format!(".sp {scale} {} {} {}", tokens[2], tokens[3], tokens[4]);
+            if tokens.len() == 6 {
+                norm.push(' ');
+                norm.push_str(&tokens[5]);
+            }
+            (SpiceAnalysis::AcSweep, norm)
         }
-        _ => {
-            return Err("Command must start with .op, .tran, .ac, or .dc.".into());
+        other => {
+            let kind = analyses::Kind::from_token(other)
+                .ok_or("Choose .op, .tran, .ac, .dc, .sp, .noise, .sens, .disto, .pz or .tf.")?;
+            kind.validate(&tokens[1..])?;
+            (SpiceAnalysis::Batch(kind), raw_cmd.to_owned())
         }
     };
 
@@ -8042,6 +10170,21 @@ fn render_waveform_plot(
             if dy.abs() < 1e-6 {
                 return;
             }
+            if st.smith_mode {
+                if let (Some((x0, pw)), Some((y0, ph))) = (st.plot_x_range, st.plot_y_range) {
+                    let view = SmithView::fit(x0, y0, pw, ph, st.smith_zoom, st.smith_pan.0, st.smith_pan.1);
+                    let factor = if dy > 0.0 { 1.15 } else { 1.0 / 1.15 };
+                    let new_zoom = (st.smith_zoom * factor).clamp(1.0, 50.0);
+                    if (new_zoom - st.smith_zoom).abs() > 1e-6 || (new_zoom <= 1.0 + 1e-6 && st.smith_pan != (0.0, 0.0)) {
+                        let mx = f32::from(ev.position.x) as f64;
+                        let my = f32::from(ev.position.y) as f64;
+                        st.smith_pan = view.zoom_about_point(mx, my, new_zoom);
+                        st.smith_zoom = new_zoom;
+                        window.refresh();
+                    }
+                }
+                return;
+            }
             let changed = if ev.modifiers.shift {
                 let anchor_y = st
                     .plot_y_range
@@ -8151,6 +10294,9 @@ fn render_waveform_plot(
                             view_y1,
                             track_cursor,
                             hover_x_frac,
+                            smith_mode,
+                            smith_zoom,
+                            smith_pan,
                         ) = {
                             let mut st = ui_paint.borrow_mut();
                             st.plot_x_range = Some((bx + pad_l, pw));
@@ -8168,6 +10314,9 @@ fn render_waveform_plot(
                                 st.view_y1,
                                 st.track_cursor,
                                 st.hover_x_frac,
+                                st.smith_mode,
+                                st.smith_zoom,
+                                st.smith_pan,
                             )
                         };
                         let (bg, grid) = if dark_mode_plots {
@@ -8176,6 +10325,105 @@ fn render_waveform_plot(
                             (rgb(0xFFFFFF), rgb(0xD0D4DC))
                         };
                         w.paint_quad(gpui::fill(bounds, bg));
+
+                        if smith_mode && is_sparam_waveforms(&waveforms) {
+                            let plot_bounds = Bounds::new(
+                                point(px((bx + pad_l) as f32), px((by + pad_t) as f32)),
+                                gpui::size(px(pw as f32), px(ph as f32)),
+                            );
+                            let view = SmithView::fit(
+                                bx + pad_l,
+                                by + pad_t,
+                                pw,
+                                ph,
+                                smith_zoom,
+                                smith_pan.0,
+                                smith_pan.1,
+                            );
+                            w.with_content_mask(Some(ContentMask { bounds: plot_bounds }), |w| {
+                                let mut gpath = PathBuilder::stroke(px(1.0));
+                                for &r in &[0.0, 0.2, 0.5, 1.0, 2.0, 5.0] {
+                                    let pts = smith_resistance_circle_points(r, 72);
+                                    for (i, &(re, im)) in pts.iter().enumerate() {
+                                        let (sx, sy) = view.to_screen(re, im);
+                                        let p = point(px(sx as f32), px(sy as f32));
+                                        if i == 0 {
+                                            gpath.move_to(p);
+                                        } else {
+                                            gpath.line_to(p);
+                                        }
+                                    }
+                                }
+                                for &x in &[-5.0, -2.0, -1.0, -0.5, -0.2, 0.2, 0.5, 1.0, 2.0, 5.0] {
+                                    let pts = smith_reactance_arc_points(x, 48);
+                                    for (i, &(re, im)) in pts.iter().enumerate() {
+                                        let (sx, sy) = view.to_screen(re, im);
+                                        let p = point(px(sx as f32), px(sy as f32));
+                                        if i == 0 {
+                                            gpath.move_to(p);
+                                        } else {
+                                            gpath.line_to(p);
+                                        }
+                                    }
+                                }
+                                let (ax0, ay0) = view.to_screen(-1.0, 0.0);
+                                let (ax1, ay1) = view.to_screen(1.0, 0.0);
+                                gpath.move_to(point(px(ax0 as f32), px(ay0 as f32)));
+                                gpath.line_to(point(px(ax1 as f32), px(ay1 as f32)));
+                                if let Ok(path) = gpath.build() {
+                                    w.paint_path(path, grid);
+                                }
+
+                                for wf in waveforms.iter().filter(|w| {
+                                    w.visible
+                                        && w.is_complex()
+                                        && !w.x.is_empty()
+                                        && is_smith_reflection_trace(&w.name)
+                                }) {
+                                    if wf.x.len() == 1 {
+                                        let (re, im) = polar_to_gamma(wf.y[0], wf.phase_deg[0]);
+                                        let (sx, sy) = view.to_screen(re, im);
+                                        let dot = Bounds {
+                                            origin: point(px((sx - 3.0) as f32), px((sy - 3.0) as f32)),
+                                            size: gpui::size(px(6.0), px(6.0)),
+                                        };
+                                        w.paint_quad(gpui::fill(dot, rgb(wf.color)));
+                                        continue;
+                                    }
+                                    let mut trace = PathBuilder::stroke(px(1.8));
+                                    for idx in 0..wf.x.len() {
+                                        let (re, im) = polar_to_gamma(wf.y[idx], wf.phase_deg[idx]);
+                                        let (sx, sy) = view.to_screen(re, im);
+                                        let pt = point(px(sx as f32), px(sy as f32));
+                                        if idx == 0 {
+                                            trace.move_to(pt);
+                                        } else {
+                                            trace.line_to(pt);
+                                        }
+                                    }
+                                    if let Ok(path) = trace.build() {
+                                        w.paint_path(path, rgb(wf.color));
+                                    }
+                                }
+
+                                if cursors_enabled {
+                                    let empty_ports = std::collections::HashMap::new();
+                                    for (frac, col) in [(c1_frac, c1_color), (c2_frac, c2_color)] {
+                                        if let Some(ro) = compute_smith_cursor_readout(&waveforms, frac, &empty_ports, 50.0) {
+                                            for sig in &ro.signals {
+                                                let (sx, sy) = view.to_screen(sig.re, sig.im);
+                                                let dot = Bounds {
+                                                    origin: point(px((sx - 3.5) as f32), px((sy - 3.5) as f32)),
+                                                    size: gpui::size(px(7.0), px(7.0)),
+                                                };
+                                                w.paint_quad(gpui::fill(dot, col));
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+                            return;
+                        }
 
                         let frame = PlotFrame::compute_xy(
                             &waveforms,
@@ -8232,6 +10480,7 @@ fn render_waveform_plot(
                         let clip_f = (bx + pad_l, by + pad_t, bx + pad_l + pw, by + pad_t + ph);
                         w.with_content_mask(Some(ContentMask { bounds: plot_bounds }), |w| {
                             for wf in waveforms.iter().filter(|w| w.visible && !w.x.is_empty()) {
+                                let is_cur = is_current_trace(&wf.name);
                                 if wf.x.len() == 1 {
                                     let val = if bode && wf.is_complex() {
                                         SpiceWaveform::mag_db(wf.y[0])
@@ -8239,7 +10488,7 @@ fn render_waveform_plot(
                                         wf.y[0]
                                     };
                                     let sx = frame.x_to_px(wf.x[0]);
-                                    let sy = frame.y_to_px(val);
+                                    let sy = frame.y_to_px_for(val, is_cur);
                                     let dot = Bounds {
                                         origin: point(px((sx - 3.0) as f32), px((sy - 3.0) as f32)),
                                         size: gpui::size(px(6.0), px(6.0)),
@@ -8263,33 +10512,49 @@ fn render_waveform_plot(
                                 // Primary trace: linear Y (TRAN/DC) or Magnitude dB (AC Bode, left axis).
                                 // Current traces (`i(...)` / `#branch`) clip first and dash in
                                 // pixel lengths when `dotted_secondary` is enabled.
-                                let dot_primary = dotted_secondary && is_current_trace(&wf.name);
+                                let dot_primary = dotted_secondary && is_cur;
                                 let mut trace = PathBuilder::stroke(px(1.8));
                                 let mut prev_pt: Option<(f64, f64)> = None;
                                 let mut dash_phase = 0.0;
+                                let mut last_dash_end: Option<(f32, f32)> = None;
                                 for (idx, (&xv, &yv)) in wf.x.iter().zip(wf.y.iter()).enumerate() {
                                     let val = if bode && wf.is_complex() { SpiceWaveform::mag_db(yv) } else { yv };
                                     let sx = frame.x_to_px(xv);
-                                    let sy = frame.y_to_px(val);
+                                    let sy = frame.y_to_px_for(val, is_cur);
                                     if dot_primary {
-                                        if let Some((px0, py0)) = prev_pt
-                                            && let Some((cx0, cy0, cx1, cy1)) = clip_segment(
+                                        if let Some((px0, py0)) = prev_pt {
+                                            if let Some((cx0, cy0, cx1, cy1)) = clip_segment(
                                                 px0, py0, sx, sy, clip_f.0, clip_f.1, clip_f.2, clip_f.3,
-                                            )
-                                        {
-                                            dash_segment_pixels(
-                                                cx0,
-                                                cy0,
-                                                cx1,
-                                                cy1,
-                                                6.0,
-                                                4.0,
-                                                &mut dash_phase,
-                                                |ax, ay, bx, by| {
-                                                    trace.move_to(point(px(ax as f32), px(ay as f32)));
-                                                    trace.line_to(point(px(bx as f32), px(by as f32)));
-                                                },
-                                            );
+                                            ) {
+                                                dash_segment_pixels(
+                                                    cx0,
+                                                    cy0,
+                                                    cx1,
+                                                    cy1,
+                                                    6.0,
+                                                    4.0,
+                                                    &mut dash_phase,
+                                                    |ax, ay, bx, by| {
+                                                        emit_continuous_dash_segment(
+                                                            ax,
+                                                            ay,
+                                                            bx,
+                                                            by,
+                                                            &mut last_dash_end,
+                                                            |is_move, x, y| {
+                                                                let p = point(px(x), px(y));
+                                                                if is_move {
+                                                                    trace.move_to(p);
+                                                                } else {
+                                                                    trace.line_to(p);
+                                                                }
+                                                            },
+                                                        );
+                                                    },
+                                                );
+                                            } else {
+                                                last_dash_end = None;
+                                            }
                                         }
                                         prev_pt = Some((sx, sy));
                                     } else {
@@ -8310,6 +10575,7 @@ fn render_waveform_plot(
                                     let mut ptrace = PathBuilder::stroke(px(1.2));
                                     let mut prev: Option<(f64, f64, f64)> = None;
                                     let mut phase_dash = 0.0;
+                                    let mut last_phase_end: Option<(f32, f32)> = None;
                                     for (&xv, &deg) in wf.x.iter().zip(wf.phase_deg.iter()) {
                                         let sx = frame.x_to_px(xv);
                                         let sy = frame.phase_to_px(deg);
@@ -8329,15 +10595,45 @@ fn render_waveform_plot(
                                                             4.0,
                                                             &mut phase_dash,
                                                             |ax, ay, bx, by| {
-                                                                ptrace.move_to(point(px(ax as f32), px(ay as f32)));
-                                                                ptrace.line_to(point(px(bx as f32), px(by as f32)));
+                                                                emit_continuous_dash_segment(
+                                                                    ax,
+                                                                    ay,
+                                                                    bx,
+                                                                    by,
+                                                                    &mut last_phase_end,
+                                                                    |is_move, x, y| {
+                                                                        let p = point(px(x), px(y));
+                                                                        if is_move {
+                                                                            ptrace.move_to(p);
+                                                                        } else {
+                                                                            ptrace.line_to(p);
+                                                                        }
+                                                                    },
+                                                                );
                                                             },
                                                         );
+                                                    } else {
+                                                        last_phase_end = None;
                                                     }
                                                 } else {
-                                                    ptrace.move_to(point(px(px0 as f32), px(py0 as f32)));
-                                                    ptrace.line_to(point(px(sx as f32), px(sy as f32)));
+                                                    emit_continuous_dash_segment(
+                                                        px0,
+                                                        py0,
+                                                        sx,
+                                                        sy,
+                                                        &mut last_phase_end,
+                                                        |is_move, x, y| {
+                                                            let p = point(px(x), px(y));
+                                                            if is_move {
+                                                                ptrace.move_to(p);
+                                                            } else {
+                                                                ptrace.line_to(p);
+                                                            }
+                                                        },
+                                                    );
                                                 }
+                                            } else {
+                                                last_phase_end = None;
                                             }
                                         }
                                         prev = Some((sx, sy, deg));
@@ -8379,7 +10675,7 @@ fn render_waveform_plot(
                             }
                             if let Some(ro) = compute_cursor_readout(&waveforms, hf, hf) {
                                 for sig in &ro.signals {
-                                    let sy = frame.y_to_px(sig.y1);
+                                    let sy = frame.y_to_px_for(sig.y1, is_current_trace(&sig.name));
                                     if sy >= by + pad_t && sy <= by + pad_t + ph {
                                         let dot = Bounds {
                                             origin: point(px((hx_px - 3.0) as f32), px((sy - 3.0) as f32)),
@@ -8434,13 +10730,19 @@ pub fn render_spice_sim_dialog(
     let cb_run = on_action.clone();
 
     let mut analysis_bar = div().flex().flex_row().gap_1();
+    let plot_mode = native_plot_analysis(&state.deck);
+    if let Some(label) = plot_mode {
+        analysis_bar = analysis_bar.child(
+            div().px_2().py(px(2.0)).bg(theme.active()).text_size(px(10.0)).child(label),
+        );
+    }
     for mode in [
         SpiceAnalysis::OperatingPoint,
         SpiceAnalysis::Transient,
         SpiceAnalysis::AcSweep,
         SpiceAnalysis::DcSweep,
     ] {
-        let active = state.analysis == mode;
+        let active = plot_mode.is_none() && state.analysis == mode;
         let cb = on_action.clone();
         analysis_bar = analysis_bar.child(
             div()
@@ -8518,6 +10820,7 @@ pub fn render_spice_sim_dialog(
         show_console,
         show_side_panel,
         tuner_overrides,
+        selected_tuners,
         custom_probes,
         view_x0,
         view_x1,
@@ -8528,6 +10831,7 @@ pub fn render_spice_sim_dialog(
         can_undo_zoom,
         can_redo_zoom,
         export_notice,
+        smith_mode,
     ) = {
         let st = state.ui.borrow();
         (
@@ -8545,6 +10849,7 @@ pub fn render_spice_sim_dialog(
             st.show_console,
             st.show_side_panel,
             st.tuner_overrides.clone(),
+            st.selected_tuners.clone(),
             st.custom_probes.clone(),
             st.view_x0,
             st.view_x1,
@@ -8555,15 +10860,38 @@ pub fn render_spice_sim_dialog(
             !st.zoom_undo_stack.is_empty(),
             !st.zoom_redo_stack.is_empty(),
             st.export_notice.clone(),
+            st.smith_mode,
         )
     };
     let is_zoomed = view_x0 > 1e-6 || view_x1 < 1.0 - 1e-6 || view_y0 > 1e-6 || view_y1 < 1.0 - 1e-6;
-    let tunables = extract_tunable_components(&state.deck);
+    let mut tunables = extract_tunable_components(&state.deck);
+    if !selected_tuners.is_empty() {
+        // Show components explicitly picked via `eeschema.Simulation.tune` at the top
+        // (most recently picked first) so they are immediately visible without scrolling.
+        tunables.sort_by_key(|c| {
+            selected_tuners
+                .iter()
+                .rposition(|r| r.eq_ignore_ascii_case(&c.refdes))
+                .map(|rev_idx| (0usize, selected_tuners.len() - 1 - rev_idx))
+                .unwrap_or((1usize, 0))
+        });
+    }
     let (all_nodes, _) = extract_spice_signals_and_sources(&state.deck);
     let bode = is_bode_plot(&waveforms);
+    let is_sparam = is_sparam_waveforms(&waveforms) || state.is_sparam_run();
+    let smith_active = smith_mode && is_sparam_waveforms(&waveforms);
+    let deck_for_smith = state.result_deck.as_deref().unwrap_or(&state.deck);
+    let smith_port_z0s = parse_smith_port_impedances_opt(deck_for_smith);
+    let smith_z0 = parse_smith_reference_impedance(deck_for_smith);
+    let smith_cursor_readout = if smith_active && cursors_enabled {
+        compute_smith_cursor_readout_opt(&waveforms, c1_frac, &smith_port_z0s, smith_z0)
+    } else {
+        None
+    };
     let has_secondary_traces =
-        (bode && show_phase) || waveforms.iter().any(|w| w.visible && is_current_trace(&w.name));
-    let cursor_readout = if cursors_enabled {
+        (!smith_active && bode && show_phase)
+            || waveforms.iter().any(|w| w.visible && is_current_trace(&w.name));
+    let cursor_readout = if cursors_enabled && !smith_active {
         compute_cursor_readout(&waveforms, c1_frac, c2_frac)
     } else {
         None
@@ -8714,7 +11042,25 @@ pub fn render_spice_sim_dialog(
                             .child(">"),
                     )
                 })
-                .when(bode, |d| {
+                .when(is_sparam || smith_mode, |d| {
+                    let cb_smith = on_action.clone();
+                    d.child(
+                        div()
+                            .px_2()
+                            .py(px(2.0))
+                            .cursor_pointer()
+                            .bg(if smith_mode { theme.active() } else { theme.raise() })
+                            .border_1()
+                            .border_color(if smith_mode { theme.accent() } else { theme.line() })
+                            .text_size(px(10.0))
+                            .text_color(if smith_mode { theme.text() } else { theme.dim() })
+                            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                cb_smith(SpiceSimAction::ToggleSmithChart, window, cx);
+                            })
+                            .child(if smith_mode { "Smith: On" } else { "Smith" }),
+                    )
+                })
+                .when(bode && !smith_active, |d| {
                     d.child(
                         div()
                             .px_2()
@@ -9105,7 +11451,9 @@ pub fn render_spice_sim_dialog(
                                         .and_then(|p| p.file_stem())
                                         .and_then(|s| s.to_str())
                                         .unwrap_or("spice");
-                                    let notice = match write_spice_csv(&dir, stem, export_analysis, res) {
+                                    let smith_on = ui_csv.borrow().smith_mode;
+                                    let filtered = smith_filtered_result(res, smith_on);
+                                    let notice = match write_spice_csv(&dir, stem, export_analysis, &filtered) {
                                         Ok(path) => (true, format!("Exported {}", path.display())),
                                         Err(e) => (false, e),
                                     };
@@ -9208,22 +11556,26 @@ pub fn render_spice_sim_dialog(
             .border_1()
             .border_color(theme.line());
         for comp in &tunables {
+            let is_picked = selected_tuners
+                .iter()
+                .any(|r| r.eq_ignore_ascii_case(&comp.refdes));
             let cur = tuner_overrides
                 .iter()
                 .find(|(r, _)| r.eq_ignore_ascii_case(&comp.refdes))
                 .map(|(_, v)| *v)
                 .unwrap_or(comp.nominal);
             let is_tuned = (cur - comp.nominal).abs() / comp.nominal.max(1e-18) > 1e-4;
+            let pick_prefix = if is_picked { "▸ " } else { "" };
             let val_lbl = if is_tuned {
                 format!(
-                    "{}: {} {} (×{:.2})",
+                    "{pick_prefix}{}: {} {} (×{:.2})",
                     comp.refdes,
                     fmt_eng(cur),
                     comp.unit,
                     cur / comp.nominal
                 )
             } else {
-                format!("{}: {} {}", comp.refdes, fmt_eng(cur), comp.unit)
+                format!("{pick_prefix}{}: {} {}", comp.refdes, fmt_eng(cur), comp.unit)
             };
             let mut row = div()
                 .flex()
@@ -9234,7 +11586,7 @@ pub fn render_spice_sim_dialog(
                 .child(
                     div()
                         .text_size(px(10.0))
-                        .text_color(if is_tuned { theme.accent() } else { theme.text() })
+                        .text_color(if is_tuned || is_picked { theme.accent() } else { theme.text() })
                         .child(SharedString::from(val_lbl)),
                 );
             let mut btns = div().flex().flex_row().gap_1();
@@ -9297,8 +11649,12 @@ pub fn render_spice_sim_dialog(
         None
     };
 
-    // Interactive Schematic Node & User-Defined Signal Probe Picker panel
-    let probes_panel = if show_probes && (!all_nodes.is_empty() || !state.user_defined_signals.is_empty()) {
+    // Interactive Schematic Node, User-Defined Signal & Picked Current Probe Picker panel
+    let probes_panel = if show_probes
+        && (!all_nodes.is_empty()
+            || !state.user_defined_signals.is_empty()
+            || !custom_probes.is_empty())
+    {
         let active_set: Vec<String> = if !custom_probes.is_empty() {
             custom_probes.clone()
         } else {
@@ -9411,22 +11767,85 @@ pub fn render_spice_sim_dialog(
                 );
             }
         }
+        // Any remaining custom probes (e.g. picked currents like `I(R1)`, `I(V1)`, `I(D1)`)
+        // that are not covered by `NODES:` or `USER:` chips, clickable to remove.
+        let extra_probes: Vec<String> = active_set
+            .iter()
+            .filter(|sig| {
+                let in_nodes = all_nodes.iter().any(|n| {
+                    let np = format!("v({n})");
+                    probe_matches_signal(sig, &np, &state.user_defined_signals)
+                });
+                let in_user = state
+                    .user_defined_signals
+                    .iter()
+                    .any(|u| probe_matches_signal(sig, u, &state.user_defined_signals));
+                !in_nodes && !in_user
+            })
+            .cloned()
+            .collect();
+        if !extra_probes.is_empty() {
+            strip = strip.child(
+                div()
+                    .ml_1()
+                    .text_size(px(9.0))
+                    .text_color(theme.faint())
+                    .child("PROBED:"),
+            );
+            for sig in &extra_probes {
+                let ui_p = state.ui.clone();
+                let cb_p = on_action.clone();
+                let sig_name = sig.clone();
+                let seed_active = active_set.clone();
+                let uds_for_click = state.user_defined_signals.clone();
+                strip = strip.child(
+                    div()
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .cursor_pointer()
+                        .bg(theme.active())
+                        .border_1()
+                        .border_color(theme.accent())
+                        .text_size(px(9.0))
+                        .text_color(theme.accent())
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            {
+                                let mut st = ui_p.borrow_mut();
+                                if st.custom_probes.is_empty() {
+                                    st.custom_probes = seed_active.clone();
+                                }
+                                st.custom_probes.retain(|p| {
+                                    !probe_matches_signal(p, &sig_name, &uds_for_click)
+                                });
+                                st.pending_current_probes.retain(|p| {
+                                    !probe_matches_signal(p, &sig_name, &uds_for_click)
+                                });
+                            }
+                            cb_p(SpiceSimAction::RunSimulation, window, cx);
+                        })
+                        .child(SharedString::from(format!("{sig} ×"))),
+                );
+            }
+        }
         Some(strip)
     } else {
         None
     };
 
     let mut legend = div().flex().flex_row().flex_wrap().items_center().gap_2();
-    if waveforms.len() > 1 {
-        let hidden_indices: Vec<usize> = waveforms
+    let eligible_waveforms: Vec<(usize, &SpiceWaveform)> = waveforms
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| !smith_active || is_smith_reflection_trace(&w.name))
+        .collect();
+    if eligible_waveforms.len() > 1 {
+        let hidden_indices: Vec<usize> = eligible_waveforms
             .iter()
-            .enumerate()
-            .filter_map(|(i, w)| (!w.visible).then_some(i))
+            .filter_map(|&(i, w)| (!w.visible).then_some(i))
             .collect();
-        let visible_indices: Vec<usize> = waveforms
+        let visible_indices: Vec<usize> = eligible_waveforms
             .iter()
-            .enumerate()
-            .filter_map(|(i, w)| w.visible.then_some(i))
+            .filter_map(|&(i, w)| w.visible.then_some(i))
             .collect();
         let cb_all = on_action.clone();
         let cb_none = on_action.clone();
@@ -9466,7 +11885,7 @@ pub fn render_spice_sim_dialog(
                     .child("None"),
             );
     }
-    for (idx, wf) in waveforms.iter().enumerate() {
+    for (idx, wf) in eligible_waveforms {
         let cb = on_action.clone();
         let mark = if wf.visible { "✓" } else { "○" };
         legend = legend.child(
@@ -9496,7 +11915,39 @@ pub fn render_spice_sim_dialog(
     }
 
     let step = visible_x_bounds(&waveforms, view_x0, view_x1).map_or(f64::INFINITY, |(a, b, _)| (b - a) / 500.0);
-    let axis_summary = waveform_range_summary_xy(&waveforms, show_phase, view_x0, view_x1, view_y0, view_y1);
+    let has_any_waveforms = !waveforms.is_empty();
+    let axis_summary = if smith_active {
+        let mut min_f = f64::INFINITY;
+        let mut max_f = f64::NEG_INFINITY;
+        for w in waveforms
+            .iter()
+            .filter(|w| w.is_complex() && is_smith_reflection_trace(&w.name))
+        {
+            for &f in &w.x {
+                if f.is_finite() {
+                    min_f = min_f.min(f);
+                    max_f = max_f.max(f);
+                }
+            }
+        }
+        let any_vis = waveforms
+            .iter()
+            .any(|w| w.visible && w.is_complex() && is_smith_reflection_trace(&w.name));
+        if !any_vis {
+            Some("No traces selected".to_string())
+        } else if min_f.is_finite() && max_f.is_finite() {
+            Some(format!(
+                "Smith Chart   |   Freq: {}Hz .. {}Hz",
+                fmt_eng(min_f),
+                fmt_eng(max_f)
+            ))
+        } else {
+            Some("Smith Chart".to_string())
+        }
+    } else {
+        waveform_range_summary_xy(&waveforms, show_phase, view_x0, view_x1, view_y0, view_y1)
+            .or_else(|| has_any_waveforms.then(|| "No traces selected".to_string()))
+    };
     let op_values = state
         .result
         .as_ref()
@@ -9715,6 +12166,33 @@ pub fn render_spice_sim_dialog(
                             }
                             el.child(strip)
                         })
+                        .when_some(smith_cursor_readout, |el, sro| {
+                            let header = format!("Smith C1: {} Hz", fmt_eng(sro.freq_hz));
+                            let mut box_el = div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .px_2()
+                                .py_1()
+                                .bg(theme.bg())
+                                .border_1()
+                                .border_color(theme.line())
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(theme.text())
+                                        .child(SharedString::from(header)),
+                                );
+                            for sig in &sro.signals {
+                                box_el = box_el.child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(rgb(sig.color))
+                                        .child(SharedString::from(format_smith_cursor_signal(sig))),
+                                );
+                            }
+                            el.child(box_el)
+                        })
                         .when_some(cursor_readout, |el, cr| {
                             let inv_str = match cr.inv_dx {
                                 Some(inv) if cr.is_bode => format!("   1/|Δf|: {} s", fmt_eng(inv)),
@@ -9866,7 +12344,7 @@ pub fn render_spice_sim_dialog(
                                 .child(match state.probe {
                                     SpiceProbe::Ready => "ngspice ready",
                                     SpiceProbe::Unavailable => {
-                                        "ngspice not found — install ngspice or set KICAD_NGSPICE"
+                                        "Repair the Backplane-eCAD runtime to restore ngspice"
                                     }
                                     _ => "Checking ngspice…",
                                 }),
@@ -9912,6 +12390,22 @@ mod tests {
         assert_eq!(d.numbering(page()), Numbering { sheet: page(), by_y: true, reset: true, by_page: true, algo: None, recursive: false, start: 1 });
         d.elsewhere = vec!["power.kicad_sch".into()];
         assert!(d.summary().contains("Undo does not cover: power.kicad_sch"));
+    }
+
+    #[test]
+    fn ngspice_models_follow_the_selected_runtime() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("runtime with spaces");
+        let bin = root.join("bin/ngspice");
+        assert_eq!(spice_command_for(&bin).get_envs().count(), 0);
+        let scripts = root.join("share/backplane/spice");
+        std::fs::create_dir_all(&scripts).unwrap();
+        std::fs::write(scripts.join("spinit"), "* startup").unwrap();
+        let cmd = spice_command_for(&bin);
+        let env = |key: &str| cmd.get_envs().find(|(k, _)| *k == key)
+            .and_then(|(_, v)| v).map(PathBuf::from).unwrap();
+        assert_eq!(env("SPICE_SCRIPTS"), scripts);
+        assert_eq!(env("BP_CM_analog"), root.join("lib/ngspice/analog.cm"));
     }
 
     #[test]
@@ -10439,7 +12933,7 @@ printf '* %s\nV1 in 0 1\nR1 in 0 1k\n.end\n' "$(cat "$in_file")" > "$out"
         assert_eq!(
             find_ngspice_with(Some(&custom_ngspice), Some(&fake_exe), &[path_dir.clone()], &[], false)
                 .unwrap(),
-            custom_ngspice
+            custom_ngspice.canonicalize().unwrap()
         );
 
         // 2. Missing KICAD_NGSPICE refuses fallback instead of silently picking another binary
@@ -10451,7 +12945,7 @@ printf '* %s\nV1 in 0 1\nR1 in 0 1k\n.end\n' "$(cat "$in_file")" > "$out"
         // 3. macOS app-relative ../Resources/ngspice/bin/ngspice beats PATH
         assert_eq!(
             find_ngspice_with(None, Some(&fake_exe), &[path_dir.clone()], &[], false).unwrap(),
-            mac_ngspice
+            mac_ngspice.canonicalize().unwrap()
         );
 
         // 4. Windows prefers ngspice_con.exe over ngspice.exe
@@ -10460,11 +12954,16 @@ printf '* %s\nV1 in 0 1\nR1 in 0 1k\n.end\n' "$(cat "$in_file")" > "$out"
         let win_exe = tmp.path().join("winapp/kicad-blood.exe");
         let win_gui = win_bin.join("ngspice.exe");
         let win_con = win_bin.join("ngspice_con.exe");
+        std::fs::write(path_dir.join("ngspice.exe"), "").unwrap();
         std::fs::write(&win_gui, "").unwrap();
+        assert_eq!(
+            find_ngspice_with(None, Some(&win_exe), &[path_dir], &[], true).unwrap(),
+            win_gui.canonicalize().unwrap()
+        );
         std::fs::write(&win_con, "").unwrap();
         assert_eq!(
             find_ngspice_with(None, Some(&win_exe), &[], &[], true).unwrap(),
-            win_con
+            win_con.canonicalize().unwrap()
         );
     }
 
@@ -11027,7 +13526,9 @@ R2 out 0 1k
         );
 
         // 2. Cooperative cancellation kills and reaps a long transient run promptly.
-        let slow_deck = "Slow Tran\nV1 in 0 SIN(0 5 1k)\nR1 in out 1k\nC1 out 0 1u\n.tran 1n 10s\n.print tran v(out)\n.end\n";
+        // One million steps keeps the solver busy past the 60 ms stop without
+        // overflowing its output allocation on macOS before the run begins.
+        let slow_deck = "Slow Tran\nV1 in 0 SIN(0 5 1k)\nR1 in out 1k\nC1 out 0 1u\n.tran 1n 1m\n.print tran v(out)\n.end\n";
         let cancel = SpiceCancel::new();
         let cancel_bg = cancel.clone();
         let stopper = std::thread::spawn(move || {
@@ -12050,14 +14551,14 @@ R1 a 0 1k
         assert_eq!(saved_val["tabs"][0]["measurements"][0]["expr"], "v_peak");
         assert!(saved_val["tabs"][0]["commands"].as_array().unwrap().iter().any(|v| v == ".kicad adjustpaths"));
 
-        // Regression #3 (`p1798383670`): `.options` before `.op` must never be mistaken for `.op`.
+        // Regression #3: `.options` before `.op` must never be mistaken for `.op`.
         let mut op_sim = SpiceSimState::default();
         op_sim.analysis = SpiceAnalysis::OperatingPoint;
         op_sim.deck = "OpTest\nV1 in 0 5\nR1 in 0 1k\n.options reltol=1e-4\n.op\n.end\n".into();
         let op_saved: serde_json::Value = serde_json::from_str(&op_sim.save_workbook_json()).unwrap();
         assert_eq!(op_saved["tabs"][0]["commands"], serde_json::json!([".op"]));
 
-        // Regression #4 (`p1798383651`): multi-line command (`.tran ...\n.option ...`) and
+        // Regression #4: multi-line command (`.tran ...\n.option ...`) and
         // trailing newline are preserved verbatim on Open -> Save (empty deck, loaded deck, and
         // after Run) and all lines are emitted into the run deck via `prepare_run_deck`.
         let multiline_wbk = r#"{
@@ -12097,7 +14598,7 @@ R1 a 0 1k
             serde_json::from_str(&ml_sim.save_workbook_json()).unwrap();
         assert_eq!(saved_ml_loaded, orig_ml_val, "Open -> Save with loaded deck must be lossless");
 
-        // Regression #6 (`p1798385546` + `p1798385587`): switching analysis (TRAN -> AC and
+        // Regression #6: switching analysis (TRAN -> AC and
         // AC -> TRAN) recomputes `trace_type` flags with cursor radio-button semantics (cursor1
         // only on gain when expanding TRAN -> AC; merging distinct cursor1 on phase 517 +
         // cursor2 on gain 521 while preferring gain color/view when collapsing AC -> TRAN).
@@ -12122,7 +14623,7 @@ R1 a 0 1k
 }"#;
         let mut switch_sim = SpiceSimState::default();
         switch_sim.load_workbook_json(tran_wbk).unwrap();
-        // Regression #7 (`p1798385576` #1): same-mode click and TRAN -> AC -> TRAN round-trip
+        // Regression #7: same-mode click and TRAN -> AC -> TRAN round-trip
         // both keep the workbook's original `.tran 1n 2u` command.
         switch_sim.set_analysis(SpiceAnalysis::Transient);
         let same_mode_saved: serde_json::Value =
@@ -12180,7 +14681,7 @@ R1 a 0 1k
         assert!(tran_traces[0].get("cursor1").is_some(), "cursor1 from phase must survive");
         assert!(tran_traces[0].get("cursor2").is_some(), "cursor2 from gain must survive");
 
-        // Regression #9 (`p1798389232` #1 & #2): clicking the already-selected analysis sets
+        // Regression #9: clicking the already-selected analysis sets
         // `analysis_overridden = true` while keeping any workbook directive; power/untyped traces
         // (`P(R15)` 272, `abs(v1:power)` 256) preserve their `tt & 0x0013` bits across TRAN -> AC -> Save -> TRAN.
         let mut click_sim = SpiceSimState::default();
@@ -12218,7 +14719,7 @@ R1 a 0 1k
         assert_eq!(pwr_traces[1]["signal"], "abs(v1:power)");
         assert_eq!(pwr_traces[1]["trace_type"], 256);
 
-        // Regression #11 (`p1798392611` #1 & #2): clicking the highlighted analysis button or
+        // Regression #11: clicking the highlighted analysis button or
         // round-tripping TRAN -> AC -> TRAN without a workbook preserves the schematic's own
         // `.tran 1n 2u` / `.ac dec 50 1k 2Meg` card, and non-ASCII probe names never panic.
         let sch_tran = "SchTran\nV1 in 0 5\nR1 in 0 1k\n.tran 1n 2u\n.end\n";
@@ -12243,7 +14744,7 @@ R1 a 0 1k
         rt_sch.set_analysis(SpiceAnalysis::Transient);
         assert!(rt_sch.deck.contains(".tran 1n 2u"), "TRAN -> AC -> TRAN lost schematic .tran");
 
-        // Regression #14 (`p1798392647`): SPICE `+` continuation lines on an analysis directive
+        // Regression #14: SPICE `+` continuation lines on an analysis directive
         // are included by `extract_active_analysis_command` and stripped when replaced by a
         // workbook directive so `.tran 1n 2u` never inherits a stale `+ 10u` TSTART.
         let cont_tran = "ContTran\nV1 in 0 5\nR1 in 0 1k\n.tran 1u 100u\n+ 10u\n.print tran v(in)\n.end\n";
@@ -12267,7 +14768,7 @@ R1 a 0 1k
             assert!((max_t - 2e-6).abs() < 1e-7, "expected ~2 us stop time, got {max_t}");
         }
 
-        // Regression #15 (`p1798419355` #1 & #2): switching analysis on a split `.tran 1u 100u\n+ 10u`
+        // Regression #15: switching analysis on a split `.tran 1u 100u\n+ 10u`
         // deck strips `+ 10u` so it never attaches to `R2 out 0 1k` (leaving V(out) == 0.5 at 1 kHz),
         // and multi-analysis schematics keep the clicked mode's own card (e.g. `.ac dec 50 1k 2Meg`).
         let split_div = "SplitDiv\nV1 in 0 AC 1\nR1 in out 1k\nR2 out 0 1k\n.tran 1u 100u\n+ 10u\n.end\n";
@@ -12306,7 +14807,7 @@ R1 a 0 1k
         assert!(dual_ac.contains(".ac dec 50 1k 2Meg"), "clicked AC lost schematic's .ac card: {dual_ac}");
         assert!(!dual_ac.contains(".tran 1n 2u"), "clicked AC should drop .tran card: {dual_ac}");
 
-        // Regression #17 (`p1798424859`, `p1798424904`, `p1798424949`, `p1798424964`): whenever a
+        // Regression #17: whenever a
         // schematic declares multiple distinct top-level analyses, both explicit overrides AND
         // unforced (`None`) runs select a single analysis via `apply_analysis_to_deck` (preserving
         // matching custom `.print` cards and keeping `raw_deck` intact for later mode switches).
@@ -12358,7 +14859,7 @@ R1 a 0 1k
             assert_eq!(ac_res.waveforms.len(), 1);
             assert_eq!(ac_res.waveforms[0].x.len(), 3);
 
-            // Regression #18 (`p1798427283`): split `.print\n+ tran v(in,out)` on a mixed deck
+            // Regression #18: split `.print\n+ tran v(in,out)` on a mixed deck
             // determines the mode from the joined logical card and retains the differential trace.
             let split_print = "SplitPrint\nV1 in 0 1 AC 1\nR1 in out 1k\nR2 out 0 1k\n.tran 1u 100u\n.ac lin 3 1k 2k\n.print\n+ tran v(in,out)\n.end\n";
             let (_, split_tran) = prepare_run_deck(
@@ -12373,7 +14874,7 @@ R1 a 0 1k
             assert_eq!(sp_res.waveforms.len(), 1, "expected 1 differential v(in,out) trace");
             assert!((sp_res.waveforms[0].y[0] - 0.5).abs() < 1e-3);
 
-            // Regression #19 (`p1798427311` #1, #2, #3): mismatched `.meas tran`, leftover
+            // Regression #19: mismatched `.meas tran`, leftover
             // `.noise`, and duplicate `.tran` cards are stripped cleanly so ngspice runs one
             // analysis cleanly without exiting 1.
             let meas_deck = "MeasMix\nV1 in 0 1 AC 1\nR1 in out 1k\nR2 out 0 1k\n.tran 1n 2u\n.ac dec 50 1k 2Meg\n.meas tran m max v(out)\n.end\n";
@@ -12396,7 +14897,7 @@ R1 a 0 1k
             let max_t = *dup_res.waveforms[0].x.last().unwrap();
             assert!((max_t - 3e-6).abs() < 1e-7, "expected ~3 us stop time, got {max_t}");
 
-            // Regression #20 (`p1798434690`): inline `;` or `//` comments on the first line of
+            // Regression #20: inline `;` or `//` comments on the first line of
             // a split `.print` or `.meas` card are stripped before token detection while
             // preserving the original physical lines.
             for cmt in ["; note", "// note"] {
@@ -12433,11 +14934,11 @@ R1 a 0 1k
                 assert!(!ac_ok.waveforms.is_empty());
             }
 
-            // Regression #21 (`p1798434750` #1 & #2, `p1798434758`):
+            // Regression #21:
             // - Single-analysis deck with mismatched `.meas tran` + `.ac` (or `.meas dc` + `.tran`
             //   with workbook replacement) drops mismatched `.meas` cleanly.
             // - `.four` is kept only for Transient (dropped on AC/DC).
-            // - `.noise`-only deck with no override/workbook refuses cleanly instead of running
+            // - `.noise`-only deck runs its spectrum and integrated plots instead of
             //   default `.tran`, while clicking TRAN runs transient cleanly.
             let single_mismatch = "SingleMeas\nV1 in 0 1 AC 1\nR1 in out 1k\nR2 out 0 1k\n.meas tran m max v(out)\n.ac dec 50 1k 2Meg\n.end\n";
             let (_, single_ac) = prepare_run_deck(single_mismatch, None, SpiceAnalysis::Transient, None, &[]);
@@ -12454,14 +14955,21 @@ R1 a 0 1k
             assert!(four_tran.contains(".four 1Meg v(out)"), ".four must be kept on TRAN: {four_tran}");
 
             let noise_only = "NoiseOnly\nV1 in 0 1 AC 1\nR1 in out 1k\nR2 out 0 1k\n.noise v(out) V1 dec 10 1 1k\n.end\n";
-            let (_, noise_err_deck) = prepare_run_deck(noise_only, None, SpiceAnalysis::Transient, None, &[]);
-            let noise_err = run_ngspice(&noise_err_deck).expect_err("noise-only without override must refuse");
-            assert!(noise_err.contains("Noise analysis isn't supported"), "unexpected msg: {noise_err}");
+            let (_, noise_deck) = prepare_run_deck(noise_only, None, SpiceAnalysis::Transient, None, &[]);
+            let noise = run_ngspice(&noise_deck).unwrap();
+            assert!(noise.waveforms.iter().any(|w| w.name.ends_with("onoise_spectrum") && w.x.len() == 31));
+            assert!(noise.op_values.iter().any(|(k, v)| k.ends_with("onoise_total") && *v > 0.0));
+            for (card, plot) in [(".sens v(out) ac dec 3 1 1k", "sens1"), (".disto dec 3 1 1k", "disto2")] {
+                let input = noise_only.replace(".noise v(out) V1 dec 10 1 1k", card)
+                    .replace("AC 1", "AC 1 DISTOF1 1");
+                let result = run_ngspice(&input).unwrap();
+                assert!(result.waveforms.iter().any(|w| w.name.starts_with(plot) && w.x.len() == 10));
+            }
             let (_, noise_forced_tran) = prepare_run_deck(noise_only, Some(SpiceAnalysis::Transient), SpiceAnalysis::Transient, None, &[]);
             let noise_tran_res = run_ngspice(&noise_forced_tran).expect("noise-only with TRAN click must run");
             assert!(!noise_tran_res.waveforms.is_empty());
 
-            // Regression #22 (`p1798439008`): user comment starting `* Unsupported analysis: `
+            // Regression #22: user comment starting `* Unsupported analysis: `
             // in a valid multi-line deck must NOT trigger the single-line refusal check.
             let user_cmt_deck = "UserCmt\n* Unsupported analysis: user note\nV1 in 0 5\nR1 in 0 1k\n.tran 1u 2u\n.print tran v(in)\n.end\n";
             let user_cmt_res = run_ngspice(user_cmt_deck).expect("valid deck with user comment must run");
@@ -12501,7 +15009,7 @@ R1 a 0 1k
         assert!(!vz.toggle_track_cursor());
         assert!(vz.ui.borrow().hover_x_frac.is_none());
 
-        // Regression #25 (`p1798442924` + `p1798442928`):
+        // Regression #25:
         // 1. Track Cursor must stay responsive at 40× centered wheel zoom (`0.49995..0.50005`,
         //    1000 px plot width) instead of freezing behind a 1e-4 full-fraction threshold, and
         //    must hide (`Some(None)`) when leaving the plot rather than clamping to either edge.
@@ -12604,7 +15112,7 @@ R1 a 0 1k
         assert!(axis_ui.undo_zoom());
         assert!((axis_ui.view_x0 - 0.0).abs() < 1e-9, "second undo reverts X");
 
-        // 3. Adaptive Bode decimal precision (`p1798443219` + `p1798443246`): high Y zoom
+        // 3. Adaptive Bode decimal precision: high Y zoom
         //    (`0.49..0.51` and `0.49995..0.50005`) keeps dB and phase labels distinct.
         assert_eq!(fixed_decimals_for_step(90.0, 0, 6), 0);
         assert_eq!(fixed_decimals_for_step(1.8, 0, 6), 1);
@@ -12703,10 +15211,10 @@ R1 a 0 1k
             parse_sim_analysis_command(".dc V1 0 5 0.1 V1 5 0 -1", "").is_err(),
             "two-source DC sweep must reject identical sources"
         );
-        assert!(parse_sim_analysis_command(".noise v(out) V1 dec 10 1 1k", "").is_err());
+        assert!(parse_sim_analysis_command(".noise v(out) V1 dec 10 1 1k", "").is_ok());
         assert!(parse_sim_analysis_command(".tran 1n 2u", ".end").is_err(), "non-option rejected");
 
-        // Regression #27 (`p1798451566` + `p1798449827`):
+        // Regression #27:
         // 1. SPICE `{...}` / `'...'` expressions (including spaces inside quotes) are accepted.
         assert_eq!(
             parse_sim_analysis_command(".tran {ts} {tstop}", ""),
@@ -12753,7 +15261,7 @@ R1 a 0 1k
             .expect("single-point AC PNG export");
         assert!(single_png.starts_with(b"\x89PNG\r\n\x1a\n"));
 
-        // Regression #28 (`p1798456749`): picosecond / sub-ps spans (`.tran 10f 1p` and
+        // Regression #28: picosecond / sub-ps spans (`.tran 10f 1p` and
         // `.tran 1p 1n` zoomed `[0, 0.0001]`) must map across the full plot width rather than
         // collapsing to the center line.
         let ps_wf = SpiceWaveform {
@@ -12782,7 +15290,7 @@ R1 a 0 1k
         assert!((ns_zoom.x_to_px(0.0) - 10.0).abs() < 1e-6);
         assert!((ns_zoom.x_to_px(1.0e-13) - 110.0).abs() < 1e-6);
 
-        // Regression #29 (`p1798456922` + `p1798457008`):
+        // Regression #29:
         // 1. Bare `1A` must be refused (in SPICE `a` is atto = 1e-18) with an explicit hint, while
         //    `1mA` / `500uA` still parse as milli/micro.
         assert!(parse_spice_value("1A").is_none());
@@ -12807,7 +15315,7 @@ R1 a 0 1k
             "editing .tran 1u 1m -> 5m must flag outdated plot"
         );
 
-        // Regression #30 (`p1798460287`): sub-nA / pA / fA currents must use 100% of plot height
+        // Regression #30: sub-nA / pA / fA currents must use 100% of plot height
         // instead of flattening behind a 1e-9 span floor, while constant 5 V stays widened ±1 V.
         for peak in [1e-9_f64, 500e-12, 100e-12, 10e-12, 0.5e-12, 50e-15] {
             let pa_wf = SpiceWaveform {
@@ -12858,7 +15366,7 @@ R1 a 0 1k
         let flat_f = PlotFrame::compute_xy(&[flat_5v], 0.0, 1.0, 0.0, 1.0, 0.0, 10.0, 100.0, 100.0).unwrap();
         assert!((flat_f.min_y - 4.0).abs() < 1e-6 && (flat_f.max_y - 6.0).abs() < 1e-6);
 
-        // Zoomed pA / fA / sub-aA tick labels stay distinct (`p1798460322`):
+        // Zoomed pA / fA / sub-aA tick labels stay distinct:
         for peak in [0.5e-12_f64, 1.0e-15, 1.0e-20] {
             let zmin = 0.49995 * peak;
             let zmax = 0.50005 * peak;
@@ -12869,7 +15377,7 @@ R1 a 0 1k
             assert_eq!(labels.len(), 5, "all 5 zoomed ticks must be distinct for peak={peak}: {labels:?}");
         }
 
-        // Regression #31 (`p1798461843` + `p1798461847` + `p1798461915` + `editUserDefinedSignals`):
+        // Regression #31 (`editUserDefinedSignals`):
         // 1. Linear grid tick zero-snapping turns `-0.6..1.8 V` residual (`2.22e-16`) AND
         //    simulated `±2.5 pA` sine asymmetry (`-2.4999e-12..2.499903e-12`, middle `1.5e-18`)
         //    into `"0"`, while `1 Hz..1 GHz` Bode summary keeps `"1.000 Hz"` untouched.
@@ -12945,7 +15453,7 @@ R1 a 0 1k
             assert!((res.waveforms[3].y[0] - (-12.5e-3)).abs() < 1e-4);
             assert!((res.waveforms[4].y[0] - 2.5).abs() < 1e-3);
 
-            // Regression #32 (`p1798463516`): bare node names with `/` or `-` (`out-1`, `/out`)
+            // Regression #32: bare node names with `/` or `-` (`out-1`, `/out`)
             // stay wrapped as `v(...)`, and a partial `.save v(in)` still inserts `.save all` for
             // calculated expressions so `v(in) - v(out)` plots 2.5 V.
             let partial_save = "PartialSave\nV1 in 0 5\nR1 in out 1k\nR2 out 0 1k\nR3 out /out 1k\nR4 out out-1 1k\n.save v(in)\n.tran 1u 10u\n.end\n";
@@ -12960,7 +15468,7 @@ R1 a 0 1k
                 assert!((wf.y[0] - 2.5).abs() < 1e-3, "expected 2.5 V for {}, got {}", wf.name, wf.y[0]);
             }
 
-            // Regression #33 (`p1798464283` + `p1798464293`):
+            // Regression #33:
             // 1. Paren-free USER expressions (`out*2`, `time*2`, `in-out`) plot via expression path
             //    when listed in `user_defined_signals`.
             let pf_user = vec!["out*2".to_string(), "time*2".to_string(), "in-out".to_string()];
@@ -13006,7 +15514,7 @@ R1 a 0 1k
             );
 
             // 4. `USER out-1` (`out - 1` = 1.5 V) vs `NODES v(out-1)` (node `out-1` = 2.5 V)
-            //    stay completely distinct across chip toggling, Run, Save, and Open (`p1798464315`).
+            //    stay completely distinct across chip toggling, Run, Save, and Open.
             let mut col_sim = SpiceSimState::default();
             col_sim.load_schematic_deck(PathBuf::from("/tmp/col_uds.kicad_sch"), partial_save.into());
             col_sim.apply_user_defined_signals("out-1").unwrap();
@@ -13081,7 +15589,7 @@ R1 a 0 1k
             );
             assert_eq!(reopen_col.custom_probes(), vec!["out-1".to_string()]);
             // Spaced definition (`out - 1`) with compact trace (`out-1`) still routes as USER
-            // expression and prunes cleanly when deleted (`p1798465164`).
+            // expression and prunes cleanly when deleted.
             let mut spaced_def = SpiceSimState::default();
             spaced_def.load_schematic_deck(PathBuf::from("/tmp/sp_def.kicad_sch"), partial_save.into());
             spaced_def.apply_user_defined_signals("out - 1").unwrap();
@@ -13095,7 +15603,7 @@ R1 a 0 1k
 
             // 5. Compound `I(...)` and `V(...)` expressions (including two-node `V(a,b)` and
             //    literal `0+I(V1)*2` beside `I(V1)*2`) evaluate accurately across TRAN/AC/DC
-            //    and round-trip cleanly through Save -> Open (`p1798467246`, `p1798467315`).
+            //    and round-trip cleanly through Save -> Open.
             let cmp_tran = "CmpDiv\nV1 /in 0 5 AC 5\nR1 /in /out 1k\nR2 /out 0 1k\n.tran 1u 10u\n.end\n";
             let cmp_ac = "CmpDivAc\nV1 /in 0 5 AC 5\nR1 /in /out 1k\nR2 /out 0 1k\n.ac lin 3 1k 2k\n.end\n";
             let cmp_dc = "CmpDivDc\nV1 /in 0 5\nR1 /in /out 1k\nR2 /out 0 1k\n.dc V1 5 5 1\n.end\n";
@@ -13174,7 +15682,7 @@ R1 a 0 1k
             );
 
             // 6. Lone `V(/in,/out)` and quoted `"/out"-V(/in,/out)` restore exact requested
-            //    names, save once, and reopen cleanly without crashing ngspice (`p1798468488`).
+            //    names, save once, and reopen cleanly without crashing ngspice.
             for sig in ["V(/in,/out)", "\"/out\"-V(/in,/out)"] {
                 let mut ns_sim = SpiceSimState::default();
                 ns_sim.load_schematic_deck(PathBuf::from("/tmp/ns_uds.kicad_sch"), cmp_tran.into());
@@ -13213,7 +15721,7 @@ R1 a 0 1k
 
             // 7. Missing vector inside compound `v(nosuch)*2` drops cleanly without breaking
             //    full-name restoration on sibling `V(/in,/out)-V(/out)` and `V(/in,/out)-V(/in)`
-            //    (`p1798468454`).
+            //   .
             let sib_probes = vec![
                 "V(/in,/out)-V(/out)".to_string(),
                 "V(/in,/out)-V(/in)".to_string(),
@@ -13241,7 +15749,7 @@ R1 a 0 1k
                 assert!((sib_res.waveforms[1].y[0] - (-2.5)).abs() < 1e-3);
             }
 
-            // 8. Missing-current disambiguation (`p1798469784`):
+            // 8. Missing-current disambiguation:
             //    (a) Valid `I(V1)*2` + invalid `V(V1)*2` keeps `I(V1)*2` and sibling full names.
             //    (b) Invalid `I(nosuch)*2` ("or i(nosuch) is not available") drops cleanly.
             for (deck_src, mode) in [
@@ -13300,7 +15808,7 @@ R1 a 0 1k
                 assert_eq!(in_res.waveforms[1].name, "V(/in,/out)-V(/in)");
             }
 
-            // 9. `min`/`max` with hierarchical `/` nets (`p1798469983`, `p1798470000`):
+            // 9. `min`/`max` with hierarchical `/` nets:
             //    quotes hierarchical `v(...)` args for ngspice, restores typed names, and
             //    round-trips cleanly through Save -> Open without garbling siblings.
             let mm_cases: &[(&str, f64)] = &[
@@ -13358,8 +15866,8 @@ R1 a 0 1k
             }
 
             // 10. Non-identifier net names (`+5V`, `3V3`, `Net-_R1-Pad1_`) inside `min`/`max`
-            //     (`p1798472623`) and two-pass ordered header recovery beside unparseable formulas
-            //     (`foo(V(/in))`, `V(/in)*/2`, `V(/in)>2`, `pow(V(/in),2)`) (`p1798472536`, `p1798472546`).
+            //     and two-pass ordered header recovery beside unparseable formulas
+            //     (`foo(V(/in))`, `V(/in)*/2`, `V(/in)>2`, `pow(V(/in),2)`).
             let special_nets_deck = "SpecNets\nV1 vcc 0 1.5\nV2 +5V 0 2.0\nV3 3V3 0 3.3\nR1 +5V Net-_R1-Pad1_ 1k\nR2 Net-_R1-Pad1_ 0 1k\n.tran 1u 10u\n.end\n";
             let special_cases: &[(&str, f64)] = &[
                 ("max(V(vcc),V(+5V))", 2.0),
@@ -13493,7 +16001,7 @@ R1 a 0 1k
         }
 
         // 3. Option `+` continuations with inline `;` / `//` comments, extra lines (`.ic`), and
-        //    no-op Edit -> Apply (`p1798448270` + `p1798449877`):
+        //    no-op Edit -> Apply:
         for cmt in ["; note", "// note"] {
             let mut opt_cont_sim = SpiceSimState::default();
             let orig_directive = format!(".tran 1u 100u\n.option method=gear {cmt}\n+ temp=127\n.ic v(out)=1");
@@ -13560,7 +16068,7 @@ R1 a 0 1k
             .expect("Y-zoomed PNG export");
         assert!(png_vy.starts_with(b"\x89PNG\r\n\x1a\n"));
 
-        // Regression #24 (`p1798439078` + `p1798439060`):
+        // Regression #24:
         // 1. Bode 1..10000 Hz zoomed [0.25, 0.75], pointer at u=0.25 -> 31.62 Hz (not 10 Hz),
         //    and right-hand phase axis reflects vertical zoom [-90..+90 deg].
         // 2. `tabs[0].showTrackCursor` Open/Save round-trip without adding spurious `false` to old workbooks.
@@ -13606,11 +16114,11 @@ R1 a 0 1k
             PathBuf::from("/tmp/noise_click.kicad_sch"),
             "Noise\nV1 in 0 1 AC 1\nR1 in out 1k\nR2 out 0 1k\n.noise v(out) V1 dec 10 1 1k\n.end\n".into(),
         );
-        assert!(noise_click.deck.trim().starts_with("* Unsupported analysis: "));
+        assert_eq!(native_plot_analysis(&noise_click.deck), Some("Noise"));
         noise_click.set_analysis(SpiceAnalysis::Transient);
         assert!(noise_click.deck.contains(".tran 10u 1m"), "same-mode click on noise-only deck must rebuild preview: {}", noise_click.deck);
 
-        // Regression #16 (`p1798419378`): full-line `$ ...`, `$comment`, and `// ...` comments
+        // Regression #16: full-line `$ ...`, `$comment`, and `// ...` comments
         // between `.tran 1u 100u` and `+ 10u` are transparent continuation spacers in ngspice
         // (while `; note` breaks continuation and must not promote a following `+` line).
         for spacer in ["$ note", "$comment", "// note"] {
@@ -13653,7 +16161,7 @@ R1 a 0 1k
         assert_eq!(utf8_traces[1]["signal"], "€(x)");
         assert_eq!(utf8_traces[2]["trace_type"], 272);
 
-        // Regression #12 (`p1798385839` + `p1798385864`): KiCad `ngbehavior` compatibility mode
+        // Regression #12: KiCad `ngbehavior` compatibility mode
         // mapping from `.kicad_pro` `/schematic/ngspice/model_mode` for modes 0..=5 + missing key.
         assert_eq!(NgspiceCompatMode::from_project_json(r#"{"schematic":{"ngspice":{"model_mode":0}}}"#).cli_args(), &[] as &[&str]);
         assert_eq!(NgspiceCompatMode::from_project_json(r#"{"schematic":{"ngspice":{"model_mode":1}}}"#).cli_args(), &["-n"]);
@@ -13677,7 +16185,7 @@ R1 a 0 1k
             assert_eq!(ltpsa_res.waveforms.len(), 1);
             assert!((ltpsa_res.waveforms[0].y[0] - 2.0).abs() < 1e-3);
 
-            // Regression #13 (`p1798392612`): rebuilding previews from unmodified `raw_deck`
+            // Regression #13: rebuilding previews from unmodified `raw_deck`
             // prevents `.option temp=127` in workbook A from leaking into workbook B (2.5 V vs
             // 1.666667 V) or duplicating on `A -> AC -> TRAN`.
             let raw_temp = "TempDiv\nV1 in 0 5 AC 1\nR1 in out 1k tc=0.01\nR2 out 0 1k\n.end\n";
@@ -13721,7 +16229,7 @@ R1 a 0 1k
         }
 
         if find_ngspice().is_ok() {
-            // Regression #10 (`p1798389218`): Show Netlist (`effective_deck()`) after
+            // Regression #10: Show Netlist (`effective_deck()`) after
             // Open TRAN -> Run -> AC -> TRAN must NOT retain stale `.print ac` cards.
             let mut nl_preview_sim = SpiceSimState::default();
             nl_preview_sim.load_workbook_json(tran_wbk).unwrap();
@@ -13766,7 +16274,7 @@ R1 a 0 1k
         );
 
         if find_ngspice().is_ok() {
-            // Regression #1 (`p1798383586` + `p1798383651`): Open `.tran 1n 2u` on a fresh
+            // Regression #1: Open `.tran 1n 2u` on a fresh
             // simulator (empty deck) -> immediate Save keeps `.tran 1n 2u` -> Run via
             // `prepare_run_deck` (the exact helper `run_spice_simulation` calls) -> Rerun both
             // keep 2 us stop time throughout.
@@ -13797,7 +16305,7 @@ R1 a 0 1k
                 assert!((max_t - 2e-6).abs() < 1e-7, "expected ~2 us stop time, got {max_t}");
                 fresh_sim.set_run_result(Ok(run_res));
             }
-            // Regression #5 (`p1798383651` + `p1798383670`): unsupported KiCad trace `P(R1)`
+            // Regression #5: unsupported KiCad trace `P(R1)`
             // alongside valid `V(in)` does not blank `V(in)` (separate `.print` lines), and
             // Save after Run preserves both `V(in)` and unplotted `P(R1)` verbatim.
             let ml_outcome = run_ngspice_cancellable(&ml_sim.effective_deck(), None, None);
@@ -13824,7 +16332,7 @@ R1 a 0 1k
             assert_eq!(hidden_traces.len(), 1);
             assert_eq!(hidden_traces[0]["signal"], "P(R1)");
 
-            // Regression #8 (`p1798385576` #2): `.save all` from workbook `commands` reaches
+            // Regression #8: `.save all` from workbook `commands` reaches
             // the ngspice run deck so calculated traces like `V(/q1)+2*V(/q2)+12` plot cleanly.
             let calc_wbk = r#"{
   "version": 8,
@@ -13861,7 +16369,7 @@ R1 a 0 1k
                 serde_json::from_str::<serde_json::Value>(calc_wbk).unwrap()
             );
 
-            // Regression #2 (`p1798383586`): Run A -> Open B with different traces -> immediate
+            // Regression #2: Run A -> Open B with different traces -> immediate
             // Save preserves B's traces instead of A's stale waveforms.
             let wbk_b = r#"{
   "version": 8,
@@ -13886,6 +16394,36 @@ R1 a 0 1k
     }
 
     #[test]
+    fn spice_multipin_currents_follow_model_terminals() {
+        let deck = "Multi\nV1 v 0 5\nV2 b 0 .6\nQ1 v b 0 N\n.model N NPN\nM1 v b 0 0 MOS\n.model MOS NMOS\n.subckt divider in out g\nR1 in out 1k\nR2 out g 1k\n.ends\nXU1 v a 0 divider\n.dc V1 4 5 1\n.end\n";
+        let mut sim = SpiceSimState::default();
+        for (reference, number, map, expected) in [
+            ("Q1", "3", "1=E 2=B 3=C", "I(Q1:c)"),
+            ("M1", "2", "1=G 2=D 3=S", "I(M1:d)"),
+            ("U1", "5", "5=in 6=out 7=g", "I(XU1:in)"),
+        ] {
+            assert_eq!(current_probe_for_pin(deck, reference, number, map).unwrap(), expected);
+            let pending = current_probe_for_pin("", reference, number, map).unwrap();
+            assert!(sim.add_probe_signal(&pending).unwrap());
+        }
+        assert!(current_probe_for_pin(deck, "U1", "2", "1=in 3=g").is_err());
+        assert!(current_probe_for_pin(deck, "Q1", "1", "1=C 1=B").is_err());
+        let printed = apply_tuner_and_probes_with_pending(deck, SpiceAnalysis::DcSweep, &[],
+            &sim.custom_probes(), &[], &sim.pending_current_probes());
+        sim.deck = deck.into();
+        sim.canonicalize_probes_against_deck();
+        assert_eq!(sim.custom_probes(), ["I(Q1:c)", "I(M1:d)", "I(XU1:in)"]);
+        assert_eq!(printed.matches(".probe alli").count(), 1);
+        if find_ngspice().is_ok() {
+            let result = run_ngspice(&printed).unwrap();
+            assert_eq!(result.waveforms.len(), 3, "{printed}");
+            let input = result.waveforms.iter().find(|w| w.name.eq_ignore_ascii_case("I(XU1:in)")).unwrap();
+            assert!((input.y[0] - 0.002).abs() < 1e-8);
+            assert!((input.y[1] - 0.0025).abs() < 1e-8);
+        }
+    }
+
+    #[test]
     fn spice_probe_and_tune_helpers_format_validate_and_deduplicate() {
         assert_eq!(format_spice_voltage_probe("/out").unwrap(), "V(/out)");
         assert_eq!(format_spice_voltage_probe("  Net 1 ").unwrap(), "V(Net_1)");
@@ -13893,36 +16431,49 @@ R1 a 0 1k
         assert_eq!(format_spice_voltage_probe("/V_{OUT}").unwrap(), "V(/VOUT)");
         assert_eq!(format_spice_voltage_probe("/~{RST}").unwrap(), "V(/_RST)");
         assert_eq!(format_spice_voltage_probe("//foo").unwrap(), "V(/root/foo)");
-        assert_eq!(format_spice_voltage_probe("/CH/GND").unwrap(), "V(GND)");
+        assert_eq!(convert_to_spice_markup("/CH/GND"), "GND");
+        assert!(format_spice_voltage_probe("/CH/GND").is_err(), "ground reference refused");
+        assert!(format_spice_voltage_probe("0").is_err(), "ground 0 refused");
         assert_eq!(format_spice_voltage_probe("//GND").unwrap(), "V(/root/GND)");
+        assert_eq!(format_spice_voltage_probe("/VPP{slash}MCLR").unwrap(), "V(/VPP/MCLR)");
+        assert_eq!(format_spice_voltage_probe("/A{slash}GND").unwrap(), "V(/A/GND)");
+        assert_eq!(format_spice_voltage_probe("/GND{slash}GND").unwrap(), "V(/GND/GND)");
+        assert_eq!(format_spice_voltage_probe("/{slash}foo").unwrap(), "V(/root/foo)");
+        assert_eq!(format_spice_voltage_probe("Net-(U1-+)").unwrap(), "V(Net-_U1-+_)");
+        assert_eq!(format_spice_voltage_probe("Net-(U1--)").unwrap(), "V(Net-_U1--_)");
         assert!(format_spice_voltage_probe("   ").is_err());
 
-        // Clicking R1 with schematic Value "1M" (deck "1Meg"), "4k7" (deck "4.7k"), or
-        // "100µF" (deck "100u") must keep the exported deck nominal unchanged before adjustment.
+        // Clicking R1/R3/C1 in Tune mode records them in `selected_tuners` without touching
+        // `tuner_overrides`, both before first Run (including `${SIM.PARAMS}` / `R` values)
+        // and after deck load (so subsequent schematic nominal edits are never overwritten).
+        let mut pre_run = SpiceSimState::default();
+        assert!(pre_run.add_tuner_for_symbol("R101", "${SIM.PARAMS}").unwrap());
+        assert!(pre_run.add_tuner_for_symbol("R1", "1M").unwrap());
+        assert!(pre_run.tuner_overrides().is_empty());
+        assert_eq!(pre_run.selected_tuners(), vec!["R101".to_string(), "R1".to_string()]);
+
         let mut deck_sim = SpiceSimState::default();
         deck_sim.deck = "Div\nV1 in 0 10\nR1 in out 1Meg\nR2 out 0 1Meg\nR3 out 0 4.7k\nC1 out 0 100u\n.dc V1 10 10 1\n.end\n".into();
         assert!(deck_sim.add_tuner_for_symbol("R1", "1M").unwrap());
+        assert!(!deck_sim.add_tuner_for_symbol("r1", "1M").unwrap());
         assert!(deck_sim.add_tuner_for_symbol("R3", "4k7").unwrap());
         assert!(deck_sim.add_tuner_for_symbol("C1", "100µF").unwrap());
-        let ov = deck_sim.tuner_overrides();
-        assert!((ov[0].1 - 1_000_000.0).abs() < 1e-6);
-        assert!((ov[1].1 - 4_700.0).abs() < 1e-6);
-        assert!((ov[2].1 - 100e-6).abs() < 1e-12);
-        let eff_div = apply_tuner_and_probes(
-            "Div\nV1 in 0 10\nR1 in out 1Meg\nR2 out 0 1Meg\n.dc V1 10 10 1\n.print dc v(out)\n.end\n",
-            SpiceAnalysis::DcSweep,
-            &ov[..1],
-            &[],
-        );
-        if find_ngspice().is_ok() {
-            let res_div = run_ngspice(&eff_div).expect("1Meg/1Meg divider unchanged");
-            assert!((res_div.waveforms[0].y[0] - 5.0).abs() < 1e-3);
-        }
+        assert!(deck_sim.add_tuner_for_symbol("R99", "1k").is_err(), "missing from deck refused");
+        assert!(deck_sim.tuner_overrides().is_empty(), "clicking never mutates tuner_overrides");
+
+        // Deck-aware current probe resolution: LED1 -> I(DLED1), D1 -> XD1 needs a terminal,
+        // ambiguous XD1 + RD1 refused instead of probing RD1, and .subckt internals ignored.
+        let bridge_deck = "Pwr\n.subckt bridge a b c d\nR1 a b 1k\n.ends\nXD1 in 0 out 0 bridge\nDLED1 out 0 DMOD\n.end\n";
+        assert_eq!(resolve_current_probe_in_deck(bridge_deck, "LED1").unwrap(), "I(DLED1)");
+        assert!(resolve_current_probe_in_deck(bridge_deck, "D1").is_err(), "XD1 requires a pin");
+        assert!(resolve_current_probe_in_deck(bridge_deck, "R1").is_err(), ".subckt R1 ignored");
+        let ambig_deck = "Ambig\nXD1 in 0 out 0 bridge\nRD1 in 0 10k\n.end\n";
+        assert!(resolve_current_probe_in_deck(ambig_deck, "D1").is_err(), "XD1 + RD1 ambiguous");
 
         assert_eq!(format_spice_current_probe("R1").unwrap(), "I(R1)");
         assert_eq!(format_spice_current_probe("V1").unwrap(), "I(V1)");
-        assert!(format_spice_current_probe("Q1").is_err(), "multi-pin device refused");
-        assert!(format_spice_current_probe("M1").is_err(), "multi-pin device refused");
+        assert!(format_spice_current_probe("Q1").is_err(), "a transistor requires a pin");
+        assert!(format_spice_current_probe("M1").is_err(), "a transistor requires a pin");
         assert!(format_spice_current_probe("R?").is_err());
         assert!(format_spice_current_probe("#PWR01").is_err());
         assert!(format_spice_current_probe("").is_err());
@@ -13955,10 +16506,722 @@ R1 a 0 1k
         assert!(sim.add_tuner_for_symbol("C2", "100n").unwrap());
         assert!(sim.add_tuner_for_symbol("L1", "4.7u").unwrap());
         assert!(sim.add_tuner_for_symbol("U1", "LM358").is_err());
-        assert!(sim.add_tuner_for_symbol("R2", "DNP").is_err());
         assert!(sim.add_tuner_for_symbol("R?", "10k").is_err());
         assert!(sim.add_tuner_for_symbol("#PWR01", "GND").is_err());
-        assert_eq!(sim.tuner_overrides().len(), 3);
+        assert_eq!(sim.selected_tuners().len(), 3);
+        assert!(sim.tuner_overrides().is_empty());
         assert!(sim.ui.borrow().show_tuner);
+    }
+
+    #[test]
+    fn spice_dual_axis_and_deferred_probe_canonicalization() {
+        // 1. Mixed V + A plot: 0..5 V ramp + 200..0 uA descending
+        //    ramp must activate the secondary right-hand current axis so current is not crushed
+        //    against the 0 V line, and both axes must scale together under Y zoom.
+        let v_wf = SpiceWaveform {
+            name: "v(out)".into(),
+            x_label: "time".into(),
+            x: vec![0.0, 0.25, 0.5, 0.75, 1.0],
+            y: vec![0.0, 1.25, 2.5, 3.75, 5.0],
+            phase_deg: Vec::new(),
+            visible: true,
+            color: 0x76e0c3,
+        };
+        let i_wf = SpiceWaveform {
+            name: "i(r1)".into(),
+            x_label: "time".into(),
+            x: vec![0.0, 0.25, 0.5, 0.75, 1.0],
+            y: vec![200e-6, 150e-6, 100e-6, 50e-6, 0.0],
+            phase_deg: Vec::new(),
+            visible: true,
+            color: 0x60a5fa,
+        };
+        let mixed = vec![v_wf.clone(), i_wf.clone()];
+        let frame = PlotFrame::compute_xy(&mixed, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 100.0, 100.0)
+            .expect("mixed V+A frame");
+        assert!(frame.has_current_axis, "mixed V+A must enable secondary current axis");
+        // At x = 25%: v(out) = 1.25 V -> 75% down (y_px = 75); i(r1) = 150 uA -> 25% down (y_px = 25).
+        assert!((frame.y_to_px_for(1.25, false) - 75.0).abs() < 1e-6);
+        assert!((frame.y_to_px_for(150e-6, true) - 25.0).abs() < 1e-6);
+
+        // Y zoom [0.25, 0.75] zooms both left voltage and right current ranges around their midpoints.
+        let zoomed = PlotFrame::compute_xy(&mixed, 0.0, 1.0, 0.25, 0.75, 0.0, 0.0, 100.0, 100.0)
+            .expect("zoomed mixed frame");
+        assert!(zoomed.has_current_axis);
+        assert!((zoomed.min_y - 1.25).abs() < 1e-6 && (zoomed.max_y - 3.75).abs() < 1e-6);
+        assert!((zoomed.min_i - 50e-6).abs() < 1e-9 && (zoomed.max_i - 150e-6).abs() < 1e-9);
+
+        // Range summary includes right-hand current range, and PNG export succeeds cleanly.
+        let summary = waveform_range_summary_xy(&mixed, true, 0.0, 1.0, 0.0, 1.0)
+            .expect("mixed V+A summary");
+        assert!(summary.contains("I (right):"), "summary should note right current axis: {summary}");
+        let png = render_spice_plot_png(&mixed, true, true, false, true, 0.0, 1.0, None, 640, 320)
+            .expect("mixed V+A PNG");
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        // Pure current plot uses the primary left axis (no duplicate right axis).
+        let i_only = PlotFrame::compute_xy(&[i_wf.clone()], 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 100.0, 100.0)
+            .expect("current-only frame");
+        assert!(!i_only.has_current_axis);
+
+        // AC Bode plot (even with phase hidden) shares the dB magnitude axis.
+        let ac_v = SpiceWaveform {
+            name: "v(out)".into(),
+            x_label: "frequency".into(),
+            x: vec![10.0, 100.0, 1000.0],
+            y: vec![0.0, -3.0, -20.0],
+            phase_deg: vec![0.0, -45.0, -84.0],
+            visible: true,
+            color: 0x76e0c3,
+        };
+        let ac_i = SpiceWaveform {
+            name: "i(r1)".into(),
+            x_label: "frequency".into(),
+            x: vec![10.0, 100.0, 1000.0],
+            y: vec![-60.0, -63.0, -80.0],
+            phase_deg: vec![0.0, -45.0, -84.0],
+            visible: true,
+            color: 0x60a5fa,
+        };
+        let ac_frame = PlotFrame::compute_xy(&[ac_v, ac_i], 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 100.0, 100.0)
+            .expect("AC Bode frame");
+        assert!(!ac_frame.has_current_axis, "AC Bode shares dB axis");
+
+        // 2. Deferred pre-Run current probe canonicalization:
+        //    Shift+P LED1 before Run -> load_schematic_deck -> canonicalizes to I(DLED1) ->
+        //    picking LED1 again dedups -> hiding i(dled1) -> Save -> Open has 0 stale I(LED1).
+        let mut sim = SpiceSimState::default();
+        assert!(sim.add_probe_signal("I(LED1)").unwrap());
+        assert_eq!(sim.custom_probes(), vec!["I(LED1)".to_string()]);
+        let led_deck = "Led\nV1 in 0 5\nR1 in a 1k\nDLED1 a 0 DMOD\n.model DMOD D\n.dc V1 0 5 1\n.end\n";
+        sim.load_schematic_deck(PathBuf::from("led.kicad_sch"), led_deck.into());
+        assert_eq!(
+            sim.custom_probes(),
+            vec!["I(DLED1)".to_string()],
+            "load_schematic_deck must canonicalize pre-Run I(LED1) to I(DLED1)"
+        );
+        let resolved_second = resolve_current_probe_in_deck(&sim.deck, "LED1").unwrap();
+        assert_eq!(resolved_second, "I(DLED1)");
+        assert!(
+            !sim.add_probe_signal(&resolved_second).unwrap(),
+            "second click on LED1 after Run must deduplicate against canonical I(DLED1)"
+        );
+        // Simulate Run returning i(dled1), then hide it and save workbook: no stale I(LED1) saved.
+        sim.set_run_result(Ok(SpiceRunResult {
+            waveforms: vec![SpiceWaveform {
+                name: "i(dled1)".into(),
+                x_label: "v-sweep".into(),
+                x: vec![0.0, 5.0],
+                y: vec![0.0, 4e-3],
+                phase_deg: Vec::new(),
+                visible: false,
+                color: 0x76e0c3,
+            }],
+            op_values: Vec::new(),
+            raw_log: String::new(),
+        }));
+        let saved_wbk = sim.save_workbook_json();
+        assert!(
+            !saved_wbk.contains("LED1"),
+            "hidden canonicalized probe must not re-save as stale I(LED1): {saved_wbk}"
+        );
+
+        // 3. Pre-Run subcircuit current probe `I(D1)` against `XD1` is dropped and its refusal
+        //    warning is surfaced even after ngspice finishes running default curves.
+        let mut sub_sim = SpiceSimState::default();
+        assert!(sub_sim.add_probe_signal("I(D1)").unwrap());
+        let sub_deck = "Sub\n.subckt bridge a b c d\nR1 a b 1k\n.ends\nV1 in 0 5\nXD1 in 0 out 0 bridge\n.dc V1 0 5 1\n.end\n";
+        sub_sim.load_schematic_deck(PathBuf::from("sub.kicad_sch"), sub_deck.into());
+        assert!(sub_sim.custom_probes().is_empty(), "invalid XD1 probe dropped");
+        assert!(
+            sub_sim.warning.as_deref().is_some_and(|w| w.contains("XD1")),
+            "refusal warning must be set on load: {:?}",
+            sub_sim.warning
+        );
+        sub_sim.set_run_outcome(SpiceRunOutcome {
+            result: Ok(SpiceRunResult {
+                waveforms: vec![v_wf.clone()],
+                op_values: Vec::new(),
+                raw_log: String::new(),
+            }),
+            combined_log: String::new(),
+            warning: None,
+            cancelled: false,
+        });
+        assert!(
+            sub_sim.warning.as_deref().is_some_and(|w| w.contains("XD1")),
+            "refusal warning must survive set_run_outcome: {:?}",
+            sub_sim.warning
+        );
+
+        // 4. Removing sole pre-Run probe leaves custom_probes empty and workbook with no signals.
+        let mut rm_sim = SpiceSimState::default();
+        assert!(rm_sim.add_probe_signal("I(R1)").unwrap());
+        rm_sim.ui.borrow_mut().custom_probes.retain(|p| !p.eq_ignore_ascii_case("I(R1)"));
+        assert!(rm_sim.custom_probes().is_empty());
+        let empty_wbk = rm_sim.save_workbook_json();
+        assert!(!empty_wbk.contains("I(R1)"), "removed sole probe must not remain in workbook");
+
+        // 5. Real `pane.rs` Run completion path: assigns
+        //    `raw_deck` + `deck` directly and calls `set_run_outcome` WITHOUT calling
+        //    `load_schematic_deck`. Pre-Run `I(LED1)` canonicalizes to `I(DLED1)` before
+        //    `effective_deck()`, pre-Run `I(D1)` against `XD1` drops with a refusal warning
+        //    (cleared on the next Run), and loaded workbook `I(Q1:c)` is never dropped.
+        let mut run_led = SpiceSimState::default();
+        assert!(run_led.add_probe_signal("I(LED1)").unwrap());
+        run_led.raw_deck = led_deck.into();
+        run_led.deck = led_deck.into();
+        run_led.set_run_outcome(SpiceRunOutcome {
+            result: Ok(SpiceRunResult {
+                waveforms: vec![SpiceWaveform {
+                    name: "i(dled1)".into(),
+                    x_label: "v-sweep".into(),
+                    x: vec![0.0, 5.0],
+                    y: vec![0.0, 4e-3],
+                    phase_deg: Vec::new(),
+                    visible: false,
+                    color: 0x76e0c3,
+                }],
+                op_values: Vec::new(),
+                raw_log: String::new(),
+            }),
+            combined_log: String::new(),
+            warning: None,
+            cancelled: false,
+        });
+        assert_eq!(run_led.custom_probes(), vec!["I(DLED1)".to_string()]);
+        assert!(!run_led.add_probe_signal("I(DLED1)").unwrap(), "second click deduplicates");
+        assert!(!run_led.save_workbook_json().contains("LED1"), "hidden LED1 not re-saved");
+
+        let mut run_xd = SpiceSimState::default();
+        assert!(run_xd.add_probe_signal("I(D1)").unwrap());
+        run_xd.raw_deck = sub_deck.into();
+        run_xd.deck = sub_deck.into();
+        run_xd.set_run_outcome(SpiceRunOutcome {
+            result: Ok(SpiceRunResult {
+                waveforms: vec![v_wf.clone()],
+                op_values: Vec::new(),
+                raw_log: String::new(),
+            }),
+            combined_log: String::new(),
+            warning: None,
+            cancelled: false,
+        });
+        assert!(run_xd.custom_probes().is_empty(), "XD1 dropped in set_run_outcome");
+        assert!(
+            run_xd.warning.as_deref().is_some_and(|w| w.contains("XD1")),
+            "XD1 refusal warning surfaced in set_run_outcome: {:?}",
+            run_xd.warning
+        );
+        // Subsequent Run clears the one-shot probe warning.
+        run_xd.set_run_outcome(SpiceRunOutcome {
+            result: Ok(SpiceRunResult {
+                waveforms: vec![v_wf.clone()],
+                op_values: Vec::new(),
+                raw_log: String::new(),
+            }),
+            combined_log: String::new(),
+            warning: None,
+            cancelled: false,
+        });
+        assert!(run_xd.warning.is_none(), "next Run clears stale probe_warning");
+
+        // Loaded workbook current `I(Q1:c)` (not picked pre-Run) is preserved untouched.
+        let mut wbk_sim = SpiceSimState::default();
+        wbk_sim.ui.borrow_mut().custom_probes.push("I(Q1:c)".into());
+        wbk_sim.raw_deck = led_deck.into();
+        wbk_sim.deck = led_deck.into();
+        wbk_sim.set_run_outcome(SpiceRunOutcome {
+            result: Ok(SpiceRunResult {
+                waveforms: vec![v_wf],
+                op_values: Vec::new(),
+                raw_log: String::new(),
+            }),
+            combined_log: String::new(),
+            warning: None,
+            cancelled: false,
+        });
+        assert_eq!(wbk_sim.custom_probes(), vec!["I(Q1:c)".to_string()]);
+        assert!(wbk_sim.save_workbook_json().contains("I(Q1:c)"));
+
+        // 6. Missing workbook `I(V1)` beside unrelated `RV1` is never prefix-retargeted
+        //   , while pending pre-Run `I(LED1)` remaps to `I(DLED1)`.
+        let rv_deck = "Pot\nV2 in 0 5\nRV1 in 0 10k\n.dc V2 0 5 1\n.end\n";
+        let wbk_deck = apply_tuner_and_probes_with_user_signals(
+            rv_deck,
+            SpiceAnalysis::DcSweep,
+            &[],
+            &["I(V1)".into()],
+            &[],
+        );
+        assert!(wbk_deck.contains("I(V1)") && !wbk_deck.contains("RV1)\n") && !wbk_deck.contains("I(RV1)"));
+        let pending_deck = apply_tuner_and_probes_with_pending(
+            led_deck,
+            SpiceAnalysis::DcSweep,
+            &[],
+            &["I(LED1)".into()],
+            &[],
+            &["I(LED1)".into()],
+        );
+        assert!(pending_deck.contains(".print dc I(DLED1)"));
+
+        // 7. Sole pre-Run `I(D1)` -> `XD1` on a deck with no default `.print`: `set_run_outcome`
+        //    `Err` surfaces the XD1 refusal inside `self.error`.
+        let mut err_xd = SpiceSimState::default();
+        assert!(err_xd.add_probe_signal("I(D1)").unwrap());
+        err_xd.raw_deck = sub_deck.into();
+        err_xd.deck = sub_deck.into();
+        err_xd.set_run_outcome(SpiceRunOutcome {
+            result: Err("no simulations run!".into()),
+            combined_log: String::new(),
+            warning: None,
+            cancelled: false,
+        });
+        assert!(
+            err_xd.error.as_deref().is_some_and(|e| e.contains("XD1") && e.contains("no simulations run!")),
+            "Err outcome must include dropped pending probe refusal: {:?}",
+            err_xd.error
+        );
+
+        // 8. Densely sampled flat dashed trace: 10,008 samples
+        //    over 700 px with 6 on / 4 off emits exactly 70 continuous dash subpaths (not 6,074).
+        let n_samples = 10_008usize;
+        let mut dash_phase = 0.0;
+        let mut last_end: Option<(f32, f32)> = None;
+        let mut moves = 0usize;
+        let mut ink_px = 0.0f64;
+        for i in 1..n_samples {
+            let x0 = (i - 1) as f64 / (n_samples - 1) as f64 * 700.0;
+            let x1 = i as f64 / (n_samples - 1) as f64 * 700.0;
+            dash_segment_pixels(x0, 50.0, x1, 50.0, 6.0, 4.0, &mut dash_phase, |ax, ay, bx, by| {
+                ink_px += ((bx - ax).powi(2) + (by - ay).powi(2)).sqrt();
+                emit_continuous_dash_segment(
+                    ax,
+                    ay,
+                    bx,
+                    by,
+                    &mut last_end,
+                    |is_move, _, _| {
+                        if is_move {
+                            moves += 1;
+                        }
+                    },
+                );
+            });
+        }
+        assert_eq!(moves, 70, "700 px at 6+4 dash pitch must emit 70 subpaths, not per-sample moves");
+        assert!((ink_px - 420.0).abs() < 1e-6, "ink length must remain 420 px: {ink_px}");
+
+        // 9. Stale pending probe cleared by `load_workbook_json`: picking D1
+        //    before Run then opening a workbook with `I(D1)` preserves `I(D1)` across Run on XD1.
+        let mut stale_sim = SpiceSimState::default();
+        assert!(stale_sim.add_probe_signal("I(D1)").unwrap());
+        assert_eq!(stale_sim.pending_current_probes(), vec!["I(D1)".to_string()]);
+        let wbk_with_d1 = r##"{
+            "version": 1,
+            "tabs": [{
+                "analysis": "dc",
+                "commands": [".dc V1 0 5 1"],
+                "traces": [{"signal": "I(D1)", "color": "#76e0c3"}]
+            }]
+        }"##;
+        stale_sim.load_workbook_json(wbk_with_d1).expect("load workbook");
+        assert!(stale_sim.pending_current_probes().is_empty(), "workbook load clears pending picks");
+        stale_sim.raw_deck = sub_deck.into();
+        stale_sim.deck = sub_deck.into();
+        stale_sim.set_run_outcome(SpiceRunOutcome {
+            result: Ok(SpiceRunResult {
+                waveforms: Vec::new(),
+                op_values: Vec::new(),
+                raw_log: String::new(),
+            }),
+            combined_log: String::new(),
+            warning: None,
+            cancelled: false,
+        });
+        assert_eq!(stale_sim.custom_probes(), vec!["I(D1)".to_string()]);
+        assert!(stale_sim.save_workbook_json().contains("I(D1)"));
+    }
+
+    #[test]
+    fn update_pcb_dialog_summary_notes_second_undo_step_only_when_block_layouts_will_apply() {
+        let mut dlg = UpdatePcbDialogState::default();
+        dlg.lines.push(UpdateLine {
+            kind: UpdateKind::Change,
+            reference: "R1".into(),
+            value: "10k".into(),
+            footprint: String::new(),
+            detail: "updated".into(),
+        });
+
+        // Box off (default): single undo step.
+        dlg.options.transfer_groups = true;
+        dlg.options.apply_design_block_layouts = false;
+        dlg.has_new_linked_groups = true;
+        assert_eq!(dlg.summary(), "1 changed. One step to undo.");
+
+        // Box on + new linked groups present: mentions second undo step.
+        dlg.options.apply_design_block_layouts = true;
+        assert_eq!(
+            dlg.summary(),
+            "1 changed. One step to undo, block layouts are a second step."
+        );
+
+        // Box on, but transfer_groups off: single undo step.
+        dlg.options.transfer_groups = false;
+        assert_eq!(dlg.summary(), "1 changed. One step to undo.");
+
+        // Box on + transfer_groups on, but plan has no new linked groups: single undo step.
+        dlg.options.transfer_groups = true;
+        dlg.has_new_linked_groups = false;
+        assert_eq!(dlg.summary(), "1 changed. One step to undo.");
+
+        // Import Netlist mode: single undo step even when flags and has_new_linked_groups are set.
+        dlg.has_new_linked_groups = true;
+        dlg.netlist_path = Some(PathBuf::from("demo.net"));
+        assert_eq!(dlg.summary(), "1 changed. One step to undo.");
+    }
+
+    #[test]
+    fn smith_math_matches_kicad_174_formulas_and_singularities() {
+        // Port parsing & reflection vs transmission filter
+        assert_eq!(parse_sparam_ports("S_1_1"), Some((1, 1)));
+        assert_eq!(parse_sparam_ports("s_2_1"), Some((2, 1)));
+        assert_eq!(parse_sparam_ports("S_1_2_3"), None);
+        assert_eq!(parse_sparam_ports("V(out)"), None);
+        assert!(is_smith_reflection_trace("S_1_1"));
+        assert!(is_smith_reflection_trace("s_2_2"));
+        assert!(!is_smith_reflection_trace("S_2_1"));
+        assert!(!is_smith_reflection_trace("S_1_2"));
+        assert!(is_smith_reflection_trace("V(out)"));
+
+        // Gamma -> Impedance (50 Ohm)
+        let (r0, x0) = gamma_to_impedance(0.0, 0.0, 50.0).unwrap();
+        assert!((r0 - 50.0).abs() < 1e-9 && x0.abs() < 1e-9);
+        let (rs, xs) = gamma_to_impedance(-1.0, 0.0, 50.0).unwrap();
+        assert!(rs.abs() < 1e-9 && xs.abs() < 1e-9);
+        assert_eq!(gamma_to_impedance(1.0, 0.0, 50.0), None); // open-circuit singularity
+        let (ri, xi) = gamma_to_impedance(0.0, 1.0, 50.0).unwrap();
+        assert!(ri.abs() < 1e-9 && (xi - 50.0).abs() < 1e-9); // Z = +j50
+
+        // VSWR & Return Loss
+        assert!((smith_vswr(0.0) - 1.0).abs() < 1e-9);
+        assert!((smith_vswr(0.5) - 3.0).abs() < 1e-9);
+        assert!(smith_vswr(1.0).is_infinite());
+        assert!(smith_vswr(1.2).is_infinite());
+        assert!(smith_return_loss_db(0.0).is_infinite());
+        assert!((smith_return_loss_db(0.1) - 20.0).abs() < 1e-9);
+        assert!(smith_return_loss_db(1.0).abs() < 1e-9);
+
+        // Series L / C at 1 MHz
+        let l = smith_series_inductance(2.0 * std::f64::consts::PI * 1e6 * 1e-6, 1e6).unwrap();
+        assert!((l - 1e-6).abs() < 1e-12);
+        assert_eq!(smith_series_inductance(-10.0, 1e6), None);
+        let c = smith_series_capacitance(-1.0 / (2.0 * std::f64::consts::PI * 1e6 * 1e-9), 1e6).unwrap();
+        assert!((c - 1e-9).abs() < 1e-15);
+        assert_eq!(smith_series_capacitance(10.0, 1e6), None);
+
+        // SmithView screen <-> gamma round-trip and zoom_about_point invariance
+        let view = SmithView::fit(20.0, 20.0, 400.0, 300.0, 1.5, 0.1, -0.2);
+        let (sx, sy) = view.to_screen(0.3, -0.4);
+        let (gx, gy) = view.to_gamma(sx, sy);
+        assert!((gx - 0.3).abs() < 1e-9 && (gy - (-0.4)).abs() < 1e-9);
+        let (nx, ny) = view.zoom_about_point(sx, sy, 3.0);
+        let zoomed = SmithView::fit(20.0, 20.0, 400.0, 300.0, 3.0, nx, ny);
+        let (sx2, sy2) = zoomed.to_screen(0.3, -0.4);
+        assert!((sx2 - sx).abs() < 1e-6 && (sy2 - sy).abs() < 1e-6);
+
+        // Per-port Z0 parsing: omitted z0 defaults to 50 Ohm (never borrows port 1's z0),
+        // spaces around `=` and `+` continuation lines are supported.
+        assert!((parse_smith_reference_impedance("* empty") - 50.0).abs() < 1e-9);
+        let p_omit = parse_smith_port_impedances(
+            "V1 in 0 dc 0 ac 1 portnum 1 z0 75\nV2 out 0 dc 0 ac 1 portnum 2\n.sp lin 3 1k 3k\n",
+        );
+        assert_eq!(p_omit.get(&1).copied(), Some(75.0));
+        assert_eq!(p_omit.get(&2).copied(), Some(50.0));
+        assert_eq!(smith_z0_for_trace("s_2_2", &p_omit, 50.0), 50.0);
+
+        let p_eq = parse_smith_port_impedances(
+            "V1 in 0 dc 0 ac 1 portnum = 1 z0 = 100\nV2 out 0 dc 0 ac 1 portnum 2\n+ z0 75\n",
+        );
+        assert_eq!(p_eq.get(&1).copied(), Some(100.0));
+        assert_eq!(p_eq.get(&2).copied(), Some(75.0));
+
+        // Parameterized z0 (`{zz}`, `{2*zz}`, spaced `.param zz = 25 + 50`, last-def-wins
+        // `.param b=30 / a={b*2} / b=40`), and unresolvable `{missing}` stays `None`.
+        let p_param = parse_smith_port_impedances_opt(
+            ".param zz=37.5\n.param b=30\n.param a={b*2}\n.param b=40\n.param spc = 25 + 50\nV1 in 0 ac 1 portnum 1 z0 {2*zz}\nV2 out 0 ac 1 portnum 2 z0 {missing}\nV3 p3 0 ac 1 portnum 3 z0 {a}\nV4 p4 0 ac 1 portnum 4 z0 {spc}\n",
+        );
+        assert_eq!(p_param.get(&1).copied(), Some(Some(75.0)));
+        assert_eq!(p_param.get(&2).copied(), Some(None));
+        assert_eq!(p_param.get(&3).copied(), Some(Some(80.0)), "last-def-wins b=40 -> a=80");
+        assert_eq!(p_param.get(&4).copied(), Some(Some(75.0)), "spaced 25 + 50 -> 75");
+        assert_eq!(smith_z0_for_trace_opt("s_1_1", &p_param, 50.0), Some(75.0));
+        assert_eq!(smith_z0_for_trace_opt("s_2_2", &p_param, 50.0), None);
+
+        // Single-schematic `.sp` with continuation-wrapped mismatched `.print ac` + unresolved
+        // port 3 `z0 {sqrt(5625)}` still strips `.print ac` (keeping comment) and plots s_3_3.
+        let cont_sp = "test\nV1 in 0 ac 1 portnum 1 z0 50\nV2 out 0 ac 1 portnum 2 z0 75\nV3 m 0 ac 1 portnum 3 z0 {sqrt(5625)}\n.sp lin 3 1k 3k\n.print\n* keep\n+ ac v(in)\n.end\n";
+        let (_, d_cont) = prepare_run_deck(cont_sp, None, SpiceAnalysis::Transient, None, &[]);
+        assert!(d_cont.contains("* keep"), "{d_cont}");
+        assert!(!d_cont.contains("+ ac v(in)"), "{d_cont}");
+        assert!(d_cont.contains("s_3_3"), "unresolved-Z0 port 3 must still plot s_3_3: {d_cont}");
+
+        // Suffix-prefixed arithmetic expressions (`{1k/10-25}`, `{1k*0.075}`, `{0.05k+25}`,
+        // `{100m*750}`, `{75u*1Meg}`) must evaluate full arithmetic rather than stopping at the first suffix.
+        for expr in ["{1k/10-25}", "{1k*0.075}", "{0.05k+25}", "{100m*750}", "{75u*1Meg}"] {
+            let p_suf = parse_smith_port_impedances_opt(&format!("V2 out 0 ac 1 portnum 2 z0 {expr}\n"));
+            let got = p_suf.get(&2).copied().flatten().unwrap();
+            assert!((got - 75.0).abs() < 1e-6, "{expr} -> {got}");
+        }
+        // Multi-assignment `.param` card with unbraced spaced arithmetic stays unresolved;
+        // braced or unspaced forms on multi-assignment cards still resolve to 75.
+        let p_multi_ambig = parse_smith_port_impedances_opt(
+            ".param b=4 zz=25 + 50\nV1 in 0 ac 1 portnum 1 z0 {zz}\n.param c=4 z2={25 + 50} z3=25+50\nV2 o2 0 ac 1 portnum 2 z0 {z2}\nV3 o3 0 ac 1 portnum 3 z0 {z3}\n",
+        );
+        assert_eq!(p_multi_ambig.get(&1).copied(), Some(None));
+        assert_eq!(p_multi_ambig.get(&2).copied(), Some(Some(75.0)));
+        assert_eq!(p_multi_ambig.get(&3).copied(), Some(Some(75.0)));
+
+        // Continuation-wrapped `.save / * keep / + all` and `.print / * keep / + sp s_1_1`
+        // must be recognized as satisfied without appending duplicate default `.print sp` or `.save all`.
+        let cont_ok = "test\nV1 in 0 ac 1 portnum 1 z0 50\nV2 out 0 ac 1 portnum 2 z0 75\n.sp lin 3 1k 3k\n.save\n* keep\n+ all\n.print\n* keep2\n+ sp s_1_1\n.end\n";
+        let (_, d_cont_ok) = prepare_run_deck(cont_ok, None, SpiceAnalysis::Transient, None, &[]);
+        assert!(!d_cont_ok.contains(".save all"), "folded .save + all already satisfies save: {d_cont_ok}");
+        assert!(!d_cont_ok.contains(".print sp "), "folded .print + sp already satisfies print: {d_cont_ok}");
+
+        // Malformed lone quote in z0 must return unresolved (`None`), never panic.
+        let p_bad_quote = parse_smith_port_impedances_opt("test\nV1 in 0 portnum 1 z0 '\n.end\n");
+        assert_eq!(p_bad_quote.get(&1).copied(), Some(None));
+
+        // Smith zoom clamps to 1.0..=50.0 and recenters pan at 1.0.
+        let z40 = SmithView::fit(0.0, 0.0, 400.0, 400.0, 40.0, 0.2, -0.3);
+        assert_eq!(z40.zoom, 40.0);
+        assert_eq!(z40.zoom_about_point(100.0, 100.0, 0.5), (0.0, 0.0));
+
+        // Cross-analysis workbook substitution (`none`/`.tran`/`.ac` + workbook `.sp`, and
+        // `.sp` + workbook `.ac`) must inject matching `.save all` / `.print` and drop stale prints.
+        let bare_netlist = "test\nV1 in 0 dc 0 ac 1 portnum 1 z0 50\nR1 in out 100\nV2 out 0 dc 0 ac 1 portnum 2 z0 75\n.end\n";
+        let (m1, d1) = prepare_run_deck(
+            bare_netlist,
+            Some(SpiceAnalysis::AcSweep),
+            SpiceAnalysis::AcSweep,
+            Some(".sp lin 3 1k 3k"),
+            &[],
+        );
+        assert_eq!(m1, SpiceAnalysis::AcSweep);
+        assert!(d1.contains(".save all") && d1.contains(".print sp "), "{d1}");
+        assert!(!d1.contains(".print ac "), "{d1}");
+
+        let tran_netlist = "test\nV1 in 0 dc 0 ac 1 portnum 1 z0 50\nR1 in out 100\nV2 out 0 dc 0 ac 1 portnum 2 z0 75\n.tran 1u 1m\n.print tran v(in)\n.end\n";
+        let (_, d2) = prepare_run_deck(
+            tran_netlist,
+            Some(SpiceAnalysis::AcSweep),
+            SpiceAnalysis::AcSweep,
+            Some(".sp lin 3 1k 3k"),
+            &[],
+        );
+        assert!(d2.contains(".save all") && d2.contains(".print sp "), "{d2}");
+        assert!(!d2.contains(".print tran ") && !d2.contains(".print ac "), "{d2}");
+
+        let sp_netlist = "test\nV1 in 0 dc 0 ac 1 portnum 1 z0 50\nR1 in out 100\nV2 out 0 dc 0 ac 1 portnum 2 z0 75\n.sp lin 3 1k 3k\n.save all\n.print sp s_1_1 s_2_2\n.end\n";
+        let (_, d3) = prepare_run_deck(
+            sp_netlist,
+            Some(SpiceAnalysis::AcSweep),
+            SpiceAnalysis::AcSweep,
+            Some(".ac dec 10 1k 1meg"),
+            &[],
+        );
+        assert!(d3.contains(".ac dec 10 1k 1meg") && d3.contains(".print ac "), "{d3}");
+        assert!(!d3.contains(".print sp "), "{d3}");
+
+        // Pure resistor readout suppresses sub-1e-6*Z0 L/C noise and `-0.00` formatting.
+        let res_sig = SmithCursorSignal {
+            name: "s_1_1".into(),
+            color: 0x3B82F6,
+            z0: Some(50.0),
+            mag: 0.5,
+            phase_deg: -0.0,
+            re: 0.5,
+            im: 0.0,
+            impedance: Some((150.0, -1e-12)),
+            vswr: 3.0,
+            return_loss_db: -0.0,
+            series_l: None,
+            series_c: None,
+        };
+        let res_line = format_smith_cursor_signal(&res_sig);
+        assert!(!res_line.contains("-0.00") && !res_line.contains("  |  L "), "{res_line}");
+
+        // `.sp` command editor validation: numeric noise flag `0` / `1`, rejecting literal `donoise`
+        let (sp_mode, sp_cmd) = parse_sim_analysis_command(".sp lin 3 1k 3k", "").unwrap();
+        assert_eq!(sp_mode, SpiceAnalysis::AcSweep);
+        assert_eq!(sp_cmd, ".sp lin 3 1k 3k");
+        let (_, sp_noise) = parse_sim_analysis_command(".sp dec 10 1meg 1g 1", "").unwrap();
+        assert_eq!(sp_noise, ".sp dec 10 1meg 1g 1");
+        let (_, sp_no_noise) = parse_sim_analysis_command(".sp dec 10 1meg 1g 0", "").unwrap();
+        assert_eq!(sp_no_noise, ".sp dec 10 1meg 1g 0");
+        assert!(parse_sim_analysis_command(".sp dec 10 1meg 1g donoise", "").is_err());
+    }
+
+    #[test]
+    fn smith_chart_toggle_stashes_transmission_roundtrips_workbook_and_exports_png() {
+        let mut sim = SpiceSimState::default();
+        // Non-SP run must refuse entering Smith mode.
+        assert!(sim.toggle_smith_chart().is_err());
+
+        // Raw `.sp` deck with `.save v(in)` (NOT `.save all`) and `.print sp` must still inject
+        // `.save all` so batch ngspice saves S-parameter vectors, and a deck with `.print ac`
+        // must still inject `.print sp`.
+        let partial_save_sp = "test\nV1 in 0 dc 0 ac 1 portnum 1 z0 50\nR1 in out 100\nV2 out 0 dc 0 ac 1 portnum 2 z0 75\n.sp lin 3 1k 3k\n.save v(in)\n.print sp s_1_1 s_2_2\n.end\n";
+        let (_, partial_prep) =
+            prepare_run_deck(partial_save_sp, None, SpiceAnalysis::Transient, None, &[]);
+        assert!(partial_prep.contains(".save all"), "must inject .save all beside .save v(in): {partial_prep}");
+        assert!(partial_prep.contains(".save v(in)"), "must preserve existing .save v(in): {partial_prep}");
+
+        // Raw `.sp` deck passes through `prepare_run_deck` without "Unsupported analysis"
+        // and auto-injects `.save all` + `.print sp ...`.
+        let raw_sp = "test\nV1 in 0 dc 0 ac 1 portnum 1 z0 75\nR1 in 0 150\nV2 out 0 dc 0 ac 1 portnum 2\nR2 out 0 25\n.sp lin 3 1k 3k\n.end\n";
+        let (prep_mode, prep_deck) =
+            prepare_run_deck(raw_sp, None, SpiceAnalysis::Transient, None, &[]);
+        assert_eq!(prep_mode, SpiceAnalysis::AcSweep);
+        assert!(!prep_deck.contains("Unsupported analysis"), "{prep_deck}");
+        assert!(prep_deck.contains(".save all"), "{prep_deck}");
+        assert!(prep_deck.contains(".print sp "), "{prep_deck}");
+
+        // Bare S_i_j probe preservation is strictly scoped to `.sp` decks.
+        assert_eq!(format_probe_for_print("S_1_1", false, true), Some(("S_1_1".to_string(), true)));
+        assert_eq!(format_probe_for_print("S_1_1", false, false), Some(("v(S_1_1)".to_string(), false)));
+        let probed_sp = apply_tuner_and_probes(
+            &prep_deck,
+            SpiceAnalysis::AcSweep,
+            &[],
+            &["S_1_1".into(), "S_2_2".into(), "S_2_1".into()],
+        );
+        assert!(probed_sp.contains(".print sp S_1_1"), "{probed_sp}");
+        assert!(!probed_sp.contains(".print ac "), "{probed_sp}");
+
+        // Populate an S-parameter run with S_1_1 (reflection) and S_2_1 (transmission).
+        sim.deck = prep_deck.clone();
+        sim.analysis = SpiceAnalysis::AcSweep;
+        sim.result = Some(SpiceRunResult {
+            waveforms: vec![
+                SpiceWaveform {
+                    name: "S_1_1".into(),
+                    x_label: "frequency".into(),
+                    x: vec![1e6, 1e7, 1e8],
+                    y: vec![0.2, 0.5, 0.8],
+                    phase_deg: vec![0.0, 45.0, -90.0],
+                    color: 0x3B82F6,
+                    visible: true,
+                },
+                SpiceWaveform {
+                    name: "S_2_1".into(),
+                    x_label: "frequency".into(),
+                    x: vec![1e6, 1e7, 1e8],
+                    y: vec![0.9, 0.7, 0.4],
+                    phase_deg: vec![-10.0, -30.0, -60.0],
+                    color: 0xF59E0B,
+                    visible: true,
+                },
+            ],
+            op_values: vec![],
+            raw_log: String::new(),
+        });
+
+        // Toggle ON: stashes and hides S_2_1, keeps S_1_1 visible.
+        assert_eq!(sim.toggle_smith_chart().unwrap(), true);
+        assert!(sim.is_smith_mode());
+        let wfs = &sim.result.as_ref().unwrap().waveforms;
+        assert!(wfs[0].visible, "reflection S_1_1 stays visible");
+        assert!(!wfs[1].visible, "transmission S_2_1 is stashed and hidden");
+
+        // Smith cursor readout & PNG export work in Smith mode.
+        let port_z0s = parse_smith_port_impedances(&sim.deck);
+        let sro = compute_smith_cursor_readout(wfs, 0.5, &port_z0s, 50.0).unwrap();
+        assert_eq!(sro.signals.len(), 1);
+        assert_eq!(sro.signals[0].name, "S_1_1");
+        let line = format_smith_cursor_signal(&sro.signals[0]);
+        assert!(line.contains("S_1_1") && line.contains("VSWR") && line.contains("RL"));
+
+        // Per-port Z0 control (port 1 = 50 Ohm with S11 = +0.5 -> 150 Ohm; port 2 = 75 Ohm with
+        // S22 = -0.5 -> 25 Ohm; plus capacitive S11 at 1 kHz -> Z ~ -j159.155 Ohm, C ~ 1 uF).
+        let multi_deck = "V1 in 0 dc 0 ac 1 portnum 1 z0 50\nR1 in 0 150\nV2 out 0 dc 0 ac 1 portnum 2 z0 75\nR2 out 0 25\n.sp lin 3 1k 3k\n.save all\n.print sp s_1_1 s_2_2 s_2_1\n.end\n";
+        let multi_z0 = parse_smith_port_impedances(multi_deck);
+        assert_eq!(multi_z0.get(&1).copied(), Some(50.0));
+        assert_eq!(multi_z0.get(&2).copied(), Some(75.0));
+        assert!(requested_print_sweeps(multi_deck)[1], ".print sp must register as frequency sweep");
+        let multi_wfs = vec![
+            SpiceWaveform {
+                name: "s_1_1".into(),
+                x_label: "frequency".into(),
+                x: vec![1e3, 2e3, 3e3],
+                y: vec![0.5, 0.5, 0.5],
+                phase_deg: vec![0.0, 0.0, 0.0],
+                color: 0x3B82F6,
+                visible: true,
+            },
+            SpiceWaveform {
+                name: "s_2_2".into(),
+                x_label: "frequency".into(),
+                x: vec![1e3, 2e3, 3e3],
+                y: vec![0.5, 0.5, 0.5],
+                phase_deg: vec![180.0, 180.0, 180.0],
+                color: 0x10B981,
+                visible: true,
+            },
+        ];
+        let mro = compute_smith_cursor_readout(&multi_wfs, 0.0, &multi_z0, 50.0).unwrap();
+        let (r1, x1) = mro.signals[0].impedance.unwrap();
+        let (r2, x2) = mro.signals[1].impedance.unwrap();
+        assert!((r1 - 150.0).abs() < 1e-6 && x1.abs() < 1e-6, "port 1 Z0=50 -> 150 Ohm, got ({r1}, {x1})");
+        assert!((r2 - 25.0).abs() < 1e-6 && x2.abs() < 1e-6, "port 2 Z0=75 -> 25 Ohm, got ({r2}, {x2})");
+
+        // Capacitive control: C1 = 1 uF at 1 kHz, Z0 = 50 -> S11 = 0.8203397 - j0.571877
+        let (re_c, im_c) = (0.8203397_f64, -0.571877_f64);
+        let (rc, xc) = gamma_to_impedance(re_c, im_c, 50.0).unwrap();
+        assert!(rc.abs() < 1e-3 && (xc - (-159.155)).abs() < 0.05, "got ({rc}, {xc})");
+        let cap = smith_series_capacitance(xc, 1e3).unwrap();
+        assert!((cap - 1e-6).abs() < 1e-9, "got C={cap}");
+
+        sim.set_smith_view(2.0, 0.25, -0.15);
+        let png = sim.render_plot_png_bytes().unwrap();
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        // Workbook JSON persists smithMode, smithZoom, smithPanX/Y, and KiCad-format
+        // smithStashedTraces ({vector, name, base_type}) without wrapping S_1_1 as V(S_1_1).
+        let wbk = sim.save_workbook_json();
+        assert!(wbk.contains("\"smithMode\": true"), "{wbk}");
+        assert!(wbk.contains("\"smithZoom\": 2.0"), "{wbk}");
+        assert!(wbk.contains("\"vector\": \"S_2_1\""), "{wbk}");
+        assert!(wbk.contains("\"name\": \"S_2_1\""), "{wbk}");
+        assert!(wbk.contains("\"base_type\": 0"), "{wbk}");
+        assert!(!wbk.contains("V(S_1_1)"), "must not wrap S_1_1 as V(S_1_1): {wbk}");
+
+        // Save in Smith mode -> load into fresh state -> toggle OFF BEFORE Run -> Save:
+        // both raw S_1_1 and S_2_1 must be restored in `traces` with no V(...) wrapping.
+        let mut loaded = SpiceSimState::default();
+        loaded.deck = prep_deck.clone();
+        loaded.load_workbook_json(&wbk).unwrap();
+        assert!(loaded.is_smith_mode());
+        assert_eq!(loaded.smith_view_params(), (2.0, 0.25, -0.15));
+        // `run_probes()` includes stashed S_2_1 so Run in Smith mode fetches it too.
+        let rp = loaded.run_probes();
+        assert!(rp.iter().any(|p| p.eq_ignore_ascii_case("S_1_1")), "{rp:?}");
+        assert!(rp.iter().any(|p| p.eq_ignore_ascii_case("S_2_1")), "{rp:?}");
+        assert_eq!(loaded.toggle_smith_chart().unwrap(), false);
+        assert!(!loaded.is_smith_mode());
+        let wbk_restored = loaded.save_workbook_json();
+        assert!(wbk_restored.contains("\"signal\": \"S_1_1\""), "{wbk_restored}");
+        assert!(wbk_restored.contains("\"signal\": \"S_2_1\""), "{wbk_restored}");
+        assert!(!wbk_restored.contains("V(S_1_1)"), "{wbk_restored}");
+        assert!(!wbk_restored.contains("V(S_2_1)"), "{wbk_restored}");
+
+        // Toggle OFF on original sim: restores S_2_1 visibility.
+        assert_eq!(sim.toggle_smith_chart().unwrap(), false);
+        assert!(!sim.is_smith_mode());
+        let wfs_after = &sim.result.as_ref().unwrap().waveforms;
+        assert!(wfs_after[0].visible);
+        assert!(wfs_after[1].visible, "transmission S_2_1 restored on exit");
     }
 }

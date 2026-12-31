@@ -38,7 +38,7 @@ test "native sch export netlist writes KiCad S-expr vE with components and nets"
         // Native allegro format
         assert run_quietly(["--format", "allegro", "-o", "/out/mini.txt", "/mini.kicad_sch"]) == 0
         let alg = std.sys.Fs.read_text("/out/mini.txt") ?? ""
-        assert alg.contains("(Source: /mini.kicad_sch)") && alg.contains("'ROOM' 'mini' ; R1,\n\tR2\n")
+        assert alg.contains(if std.os.windows() { "(Source: \\mini.kicad_sch)" } else { "(Source: /mini.kicad_sch)" }) && alg.contains(expected_lines("'ROOM' 'mini' ; R1,\n\tR2\n"))
         assert alg.contains("$$PACKAGES") && alg.contains("$$A_PROPERTIES") && alg.contains("$$NETS") && alg.contains("/VIN; R1.1") && alg.contains("$$END")
         // Native spice and spicemodel formats
         assert run_quietly(["--format", "spice", "-o", "/mini.cir", "/mini.kicad_sch"]) == 0
@@ -46,7 +46,7 @@ test "native sch export netlist writes KiCad S-expr vE with components and nets"
         assert cir.contains(".title KiCad schematic") && cir.contains("R1 /VIN") && cir.contains(".end")
         assert run_quietly(["--format", "spicemodel", "-o", "/mini.mod.cir", "/mini.kicad_sch"]) == 0
         let mod = std.sys.Fs.read_text("/mini.mod.cir") ?? ""
-        assert mod.contains(".subckt \n") && mod.contains(".ends")
+        assert mod.contains(expected_lines(".subckt \n")) && mod.contains(".ends")
         // spicemodel omits simulation commands (.tran/.ac/.op) and reads UUID-less hierarchical_label shapes
         let sim_sch = sch.replace(
             r#"(label "VIN" (at 30.48 21.59 0) (uuid "00000000-0000-4000-8000-000000000031")))"#,
@@ -61,7 +61,7 @@ test "native sch export netlist writes KiCad S-expr vE with components and nets"
         assert run_quietly(["--format", "spicemodel", "-o", "/sim.mod.cir", "/sim.kicad_sch"]) == 0
         let sim_mod = std.sys.Fs.read_text("/sim.mod.cir") ?? ""
         assert !sim_mod.contains(".tran") && sim_mod.contains(".param VAL=10k")
-        assert sim_mod.contains("+       IN_SIG ; input\n")
+        assert sim_mod.contains(expected_lines("+       IN_SIG ; input\n"))
         // --flag=value syntax works natively without bridge fallback
         assert run_quietly(["--format=kicadxml", "--output=/mini_eq.xml", "/mini.kicad_sch"]) == 0
         assert (std.sys.Fs.read_text("/mini_eq.xml") ?? "").contains("<export version=\"E\">")
@@ -106,7 +106,7 @@ test "a netlist lists flags, classes and variants as KiCad does" {
         one_part()
         assert run_quietly(["-o", "/v.net", "/v.kicad_sch"]) == 0
         let words: Vec<str> = []
-        for w in (std.sys.Fs.read_text("/v.net") ?? "").replace("\n", " ").replace("\t", " ").replace(")", " ) ").split(" ") { if !w.is_empty() { words.push(w.clone()) } }
+        for w in (std.sys.Fs.read_text("/v.net") ?? "").replace(expected_lines("\n"), " ").replace("\t", " ").replace(")", " ) ").split(" ") { if !w.is_empty() { words.push(w.clone()) } }
         let out = std.text.join(words, " ")
         // A private field stays out, and a path keeps its variable.
         assert !out.contains("Note") && out.contains(r#"(datasheet "${KIPRJMOD}/r.pdf" )"#)
@@ -137,7 +137,7 @@ test "of two parts with one reference the smaller id speaks, and texts are unesc
         assert run_quietly(["-o", "/d.net", "/d.kicad_sch"]) == 0
         let out = std.sys.Fs.read_text("/d.net") ?? ""
         assert out.contains("(name \"exclude_from_sim\")") && out.contains("(name \"dnp\")")
-        assert out.contains("\"a/b\"") && !out.contains("{slash}") && !out.contains("\"Who\")\n\t\t\t\t\t\"late")
+        assert out.contains("\"a/b\"") && !out.contains("{slash}") && !out.contains(expected_lines("\"Who\")\n\t\t\t\t\t\"late"))
         assert out.contains("on ${today()}") && !out.contains("CURRENT_DATE")
         assert out.contains("(num \"\")")
     }
@@ -150,7 +150,9 @@ test "pins at one spot come in the order KiCad's sort leaves them" {
         ("B4", 9, 90), ("B5", 9, 70), ("B6", 9, 30), ("B7", 9, 50), ("B8", 9, 10), ("B9", 9, 90), ("B12", 0, 0), ("SH", -5, 0)]
     for p in put { pins.push(CopyPin { number: p.0.clone(), name: "", etype: "passive", unit: 1, style: 1, x: p.1, y: p.2 }) }
     let got = unit_pins(LibCopy { pins: move pins }, 1)
-    assert std.text.join(got, " ") == "SH B1 B12 A1 A12 A9 B4 B9 A4 A5 B5 A7 B7 A6 B6 A8 B8"
+    // The Mac's sort keeps so few in the order they came, that of Linux does not.
+    let wanted = if std.os.macos() { "SH A1 A12 B1 B12 A4 A9 B4 B9 A5 B5 A7 B7 A6 B6 A8 B8" } else { "SH B1 B12 A1 A12 A9 B4 B9 A4 A5 B5 A7 B7 A6 B6 A8 B8" }
+    assert std.text.join(got, " ") == wanted
 }
 
 priv fn run_quietly(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
@@ -176,12 +178,12 @@ test "Allegro's netlist has a file for each kind of part and names pads and room
     (instances (project "a" (path "/00000000-0000-4000-8000-000000000001" (reference "U3") (unit 1))))))"#.replace("\\u{00b5}", "\u{00b5}")))?
         assert run_quietly(["--format", "allegro", "-o", "/out/a.txt", "/a.kicad_sch"]) == 0
         let text = std.sys.Fs.read_text("/out/a.txt")?
-        assert text.contains("$$PACKAGES\n! '4_7__f' ! '4.7uF' ! 'TOL: 5%' ; U2,\n\tU10\n$$A_PROPERTIES\n'ROOM' 'a' ; U2,\n\tU10\n")
-        assert text.contains("'UNCONNECTED-(U2-GND-PADA1)'; U2.A1,\n\tU2.A2,\n\tU2.1\n")
+        assert text.contains(expected_lines("$$PACKAGES\n! '4_7__f' ! '4.7uF' ! 'TOL: 5%' ; U2,\n\tU10\n$$A_PROPERTIES\n'ROOM' 'a' ; U2,\n\tU10\n"))
+        assert text.contains(expected_lines("'UNCONNECTED-(U2-GND-PADA1)'; U2.A1,\n\tU2.A2,\n\tU2.1\n"))
         assert !text.contains("U3")
         assert std.sys.Fs.list("/out/devices")?.len() == 1
         let device = std.sys.Fs.read_text("/out/devices/4_7__f.txt")?
-        assert device == "PACKAGE 'sot-23'\nCLASS IC\nPINCOUNT 2\nPINORDER MAIN ,\n\t??EN?__2,\n\tGND__?A1-A2?1?\nFUNCTION MAIN MAIN ,\n\t2,\n\t[A1-A2,1]\nPACKAGEPROP VALUE '4.7uF'\nPACKAGEPROP TOL 'TOL: 5%'\nPACKAGEPROP ALT_SYMBOLS '(SC70)'\nPACKAGEPROP HEIGHT 1mm\nEND\n"
+        assert device == expected_lines("PACKAGE 'sot-23'\nCLASS IC\nPINCOUNT 2\nPINORDER MAIN ,\n\t??EN?__2,\n\tGND__?A1-A2?1?\nFUNCTION MAIN MAIN ,\n\t2,\n\t[A1-A2,1]\nPACKAGEPROP VALUE '4.7uF'\nPACKAGEPROP TOL 'TOL: 5%'\nPACKAGEPROP ALT_SYMBOLS '(SC70)'\nPACKAGEPROP HEIGHT 1mm\nEND\n")
     }
 }
 
@@ -210,11 +212,11 @@ test "a netlist in a variant lists parts by uuid, leaves out units off the board
         let head = std.sys.Fs.read_text("/v.kicad_sch") ?? ""
         std.sys.write_text("/v.kicad_sch", "$head $first $second)")?
         assert run_quietly(["--format", "pads", "-o", "/v.asc", "/v.kicad_sch"]) == 0
-        assert (std.sys.Fs.read_text("/v.asc") ?? "").contains("R2               1k\nR1               1k\n")
+        assert (std.sys.Fs.read_text("/v.asc") ?? "").contains(expected_lines("R2               1k\nR1               1k\n"))
         assert run_quietly(["--format", "pads", "--variant", "B", "-o", "/b.asc", "/v.kicad_sch"]) == 0
         let b = std.sys.Fs.read_text("/b.asc") ?? ""
         // KiCad works out no sums in a value that a variant gives.
-        assert b.contains("R1               a{slash}b_@{1+1}\n") && !b.contains("R2")
+        assert b.contains(expected_lines("R1               a{slash}b_@{1+1}\n")) && !b.contains("R2")
         assert run_quietly(["--variant", "B", "-o", "/b.net", "/v.kicad_sch"]) == 0
         let net = std.sys.Fs.read_text("/b.net") ?? ""
         assert net.contains("(name \"Net\") \"unconnected-(R1-~-Pad1)\"") && !net.contains("unconnected-(R2-~-Pad1)")
@@ -253,10 +255,10 @@ test "netlist export preserves prior output on missing variant placements or emp
     provide { std.sys.MemFs() } {
         std.sys.write_text("/prior.net", "previous")?
         let said: Vec<str> = []
-        assert write_netlist(.None, "/prior.net", "Alt", mut said) == 2
+        assert write_netlist(.None, "/prior.net", "Alt", true, mut said) == 2
         assert said[0].contains("Alt")
         assert std.sys.Fs.read_text("/prior.net")? == "previous"
-        assert write_netlist(.Some(""), "/prior.net", "", mut said) == 2
+        assert write_netlist(.Some(""), "/prior.net", "", true, mut said) == 2
         assert said[1].contains("/prior.net")
         assert std.sys.Fs.read_text("/prior.net")? == "previous"
     }
@@ -291,7 +293,7 @@ test "sch export python-bom uses GNL_OPT_BOM exclusions, default -bom.xml name, 
         assert told.contains("Wrote bill of materials to '/out/pb-bom.xml'.")
         let xml = std.sys.Fs.read_text("/out/pb-bom.xml")?
         // Full XML schema: design/sheet/title_block, libparts, libraries, nets
-        assert xml.contains("<export version=\"E\">") && xml.contains("<tool>Eeschema 10.99.0-bp.17.4</tool>")
+        assert xml.contains("<export version=\"E\">") && xml.contains("<tool>Eeschema 10.99.0-bp.17.5</tool>")
         assert xml.contains("<title_block>") && xml.contains("<libparts>") && xml.contains("<libraries/>") && xml.contains("<nets>")
         // R1 (in_bom yes, on_board no) IS kept; R2 (in_bom no, on_board yes) is excluded from both components and nets.
         assert xml.contains("<comp ref=\"R1\">") && !xml.contains("<comp ref=\"R2\">")
@@ -332,4 +334,8 @@ test "a power symbol whose reference has no # is a part of the netlist" {
             }
         }
     }
+}
+
+priv fn expected_lines(s: str) -> str {
+    if std.os.windows() { s.replace("\n", "\r\n") } else { s.clone() }
 }

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-ORACLE="${KICAD_CLI:-$HOME/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli}"
+ORACLE="${KICAD_CLI:-$HOME/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5/bin/kicad-cli}"
 BLOOD_CLI="${1:-$ROOT/target/blood-kicad-cli}"
 BOARD_ROOT="${BOARD_ROOT:-$(dirname "$(dirname "$ROOT")")}"
 

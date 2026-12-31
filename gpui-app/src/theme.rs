@@ -279,6 +279,7 @@ pub fn layer_color_u32(layer: &str) -> u32 {
         "B.Adhes" | "B.Adhesive" => 0x2e8b57,
         "Edge.Cuts" => 0xd0d2cd,
         "Margin" => 0xd864ff,
+        "Via stitching" => 0x4dccb2,
         "Dwgs.User" | "User.Drawings" => 0xc2c2c2,
         "Cmts.User" | "User.Comments" => 0x4a88b8,
         "Eco1.User" | "User.Eco1" => 0x5cb85c,

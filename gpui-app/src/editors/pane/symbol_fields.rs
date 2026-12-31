@@ -34,28 +34,36 @@ const NUMBER: &str = "${ITEM_NUMBER}";
 
 /// A mark that a symbol has or has not: KiCad's name of the column, its heading, what the list says of
 /// a part that has it, and how a sheet spells it.
-struct Mark {
-    column: &'static str,
-    label: &'static str,
-    says: &'static str,
-    key: &'static str,
-    on: &'static str,
-    off: &'static str,
+pub(super) struct Mark {
+    pub(super) column: &'static str,
+    pub(super) label: &'static str,
+    pub(super) says: &'static str,
+    pub(super) key: &'static str,
+    pub(super) on: &'static str,
+    pub(super) off: &'static str,
 }
 const fn mark(column: &'static str, label: &'static str, says: &'static str, key: &'static str, on: &'static str, off: &'static str) -> Mark {
     Mark { column, label, says, key, on, off }
 }
 const BOM: &str = "${EXCLUDE_FROM_BOM}";
 const DNP: &str = "${DNP}";
-const MARKS: [Mark; 5] = [
+pub(super) const MARKS: [Mark; 5] = [
     mark(DNP, "DNP", "DNP", "dnp", "yes", "no"),
     mark(BOM, "Exclude from BOM", "Excluded from BOM", "in_bom", "no", "yes"),
     mark("${EXCLUDE_FROM_BOARD}", "Exclude from Board", "Excluded from board", "on_board", "no", "yes"),
     mark("${EXCLUDE_FROM_SIM}", "Exclude from Simulation", "Excluded from simulation", "exclude_from_sim", "yes", "no"),
     mark("${EXCLUDE_FROM_POS_FILES}", "Exclude from Position Files", "Excluded from position files", "in_pos_files", "no", "yes"),
 ];
-fn mark_of(column: &str) -> Option<&'static Mark> {
+pub(super) fn mark_of(column: &str) -> Option<&'static Mark> {
     MARKS.iter().find(|m| m.column == column)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Source {
+    Schematic,
+    Board { board_path: PathBuf },
+    SymbolLibrary { lib_path: PathBuf, related_to: Option<String> },
+    FootprintLibrary { lib_dir: PathBuf },
 }
 
 /// One symbol in a sheet's file. On a sheet that is used more than once it is more than one part.
@@ -99,7 +107,7 @@ impl Column {
     }
     /// Neither the reference nor what is counted here can be changed here.
     fn fixed(&self) -> bool {
-        matches!(self.name.as_str(), REFERENCE | QUANTITY | NUMBER)
+        matches!(self.name.as_str(), REFERENCE | QUANTITY | NUMBER | "Extends")
     }
     fn filed(&self) -> &str {
         self.was.as_deref().unwrap_or(&self.name)
@@ -129,6 +137,7 @@ enum Typing {
 type Changed = BTreeMap<(usize, usize), String>;
 
 pub(super) struct Table {
+    source: Source,
     root: PathBuf,
     symbols: Vec<Symbol>,
     parts: Vec<Part>,
@@ -258,6 +267,46 @@ fn collect_project(sheets: &[(PathBuf, Sexpr)], copies: impl Fn(&Path) -> Vec<St
     collect_variant(sheets, copies, project, settings, "")
 }
 
+/// What the Search panel shows of a symbol on one copy of its sheet, as the variant has it.
+pub(super) struct Seen {
+    pub values: HashMap<String, String>,
+    /// DNP, and left out of the BOM, the board, the simulation and the position files.
+    pub marks: [bool; 5],
+    pub reference: String,
+    /// With the letter of its unit, when the part has several.
+    pub full: String,
+}
+/// What the sheets above and the rule areas around symbols say of them.
+pub(super) struct Marks<'a> {
+    paths: HashMap<String, variants::Inherited>,
+    areas: HashMap<&'a Path, (variants::Areas<'a>, presets::UnitNames)>,
+    project: String,
+    variant: String,
+    settings: serde_json::Value,
+}
+impl<'a> Marks<'a> {
+    pub(super) fn read(sheets: &'a [(PathBuf, Sexpr)], copies: impl Fn(&Path) -> Vec<String>, project: &str, settings: &serde_json::Value, variant: &str) -> Self {
+        Self {
+            paths: variants::sheet_flags(sheets, &copies, project, variant),
+            areas: sheets.iter().map(|(f, s)| (f.as_path(), (variants::Areas::read(s), presets::UnitNames::from_sheet(s)))).collect(),
+            project: project.into(),
+            variant: variant.into(),
+            settings: settings.clone(),
+        }
+    }
+    pub(super) fn seen(&self, file: &Path, sheet: &Sexpr, node: &Sexpr, here: &str) -> Seen {
+        let symbol = variants::read(file, sheet, node, &self.project, here, &self.variant);
+        let own = symbol.values.get(REFERENCE).cloned().unwrap_or_default();
+        let (reference, instance) = crate::engine::reference_unit(node, &self.project, Some(here)).unwrap_or((own, None));
+        let unit = instance.or_else(|| node.get("unit")?.arg(0).parse().ok()).unwrap_or(1);
+        let id = node.get("lib_name").or_else(|| node.get("lib_id")).map(|n| n.arg(0)).unwrap_or_default();
+        let above = self.paths.get(here).copied().unwrap_or_default();
+        let (inherited, full) = self.areas.get(file).map_or((above, None), |(areas, names)| (areas.symbol(node, &id, unit, above), names.full(&id, &reference, unit, &self.settings)));
+        let marks = std::array::from_fn(|i| symbol.values.contains_key(MARKS[i].column) || inherited.value(MARKS[i].column).is_some());
+        Seen { values: symbol.values, marks, full: full.unwrap_or_else(|| reference.clone()), reference }
+    }
+}
+
 fn collect_variant(sheets: &[(PathBuf, Sexpr)], copies: impl Fn(&Path) -> Vec<String>, project: &str, settings: &serde_json::Value, variant: &str) -> (Vec<Symbol>, Vec<Part>) {
     let (mut symbols, mut parts) = (vec![], BTreeMap::<String, Vec<(u32, usize, Option<String>, variants::Inherited, String)>>::new());
     let paths = variants::sheet_flags(sheets, &copies, project, variant);
@@ -333,6 +382,7 @@ impl Table {
         let sort = settings["sort_field"].as_str().unwrap_or(REFERENCE);
         let sort = columns.iter().position(|c| c.name == sort || c.label == sort).or_else(|| columns.iter().position(|c| c.name == REFERENCE)).unwrap_or(0);
         let mut table = Self {
+            source: Source::Schematic,
             root,
             symbols,
             parts,
@@ -363,6 +413,23 @@ impl Table {
         table.at.1 = first;
         table.arrange();
         table
+    }
+    pub(super) fn title(&self) -> &'static str {
+        match &self.source {
+            Source::Schematic => "Symbol Fields Table",
+            Source::Board { .. } => "Footprint Fields Table",
+            Source::SymbolLibrary { related_to: Some(_), .. } => "Related Symbol Fields",
+            Source::SymbolLibrary { related_to: None, .. } => "Library Symbol Fields",
+            Source::FootprintLibrary { .. } => "Library Footprint Fields",
+        }
+    }
+    /// The fields that every symbol is offered have columns too, hidden as in KiCad until someone wants them.
+    fn offer(&mut self, templates: Vec<(String, bool)>) {
+        for (name, _) in templates {
+            if !self.columns.iter().any(|c| c.name == name) {
+                self.columns.push(Column { show: false, ..Column::new(&name) });
+            }
+        }
     }
     fn shown(&self) -> impl DoubleEndedIterator<Item = usize> + '_ {
         (0..self.columns.len()).filter(|&c| self.columns[c].show)
@@ -480,6 +547,50 @@ impl Table {
         self.rows = rows;
         self.at.0 = self.at.0.min(self.rows.len().saturating_sub(1));
     }
+    pub(super) fn expand_all(&mut self) -> usize {
+        for r in &self.rows {
+            if !r.inner && r.parts.len() > 1 {
+                self.open.insert(self.parts[r.parts[0]].reference.clone());
+            }
+        }
+        self.arrange();
+        self.rows.len()
+    }
+    pub(super) fn collapse_all(&mut self) -> usize {
+        self.open.clear();
+        self.arrange();
+        self.rows.len()
+    }
+    pub(super) fn column_visibility(&self) -> Vec<(String, bool)> {
+        self.columns
+            .iter()
+            .filter(|c| c.name != REFERENCE)
+            .map(|c| (c.label.clone(), c.show))
+            .collect()
+    }
+    pub(super) fn set_columns_shown(&mut self, ticks: &[(String, bool)]) -> usize {
+        for (label, show) in ticks {
+            if let Some(col) = self
+                .columns
+                .iter_mut()
+                .find(|c| c.name != REFERENCE && (c.label == *label || c.name == *label))
+            {
+                col.show = *show;
+            }
+        }
+        self.arrange();
+        self.shown().count()
+    }
+    #[cfg(test)]
+    pub(super) fn from_file_for_test(root: &Path) -> Result<Self, String> {
+        let text = std::fs::read_to_string(root).map_err(|e| e.to_string())?;
+        let parsed = sexpr::parse(&text).map_err(|e| e.to_string())?;
+        let sheets = vec![(root.to_path_buf(), parsed)];
+        let project = root.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        let settings = serde_json::Value::Null;
+        let (symbols, parts) = collect_project(&sheets, |_| vec!["/r".into()], &project, &settings);
+        Ok(Table::new(root.to_path_buf(), symbols, parts, &settings))
+    }
     fn put(&mut self, row: usize, c: usize, text: &str) {
         let Some(r) = self.rows.get(row).filter(|_| !self.columns[c].fixed()) else { return };
         let text = match mark_of(&self.columns[c].name) {
@@ -505,6 +616,9 @@ impl Table {
         if self.changed != before {
             self.past.push(before);
             self.note.clear();
+            if !self.filter.is_empty() {
+                self.arrange();
+            }
         }
     }
     fn go(&mut self, rows: isize, columns: isize) {
@@ -756,6 +870,277 @@ impl KicadBloodPane {
         self.fields = Some(self.read_fields("")?);
         Ok(())
     }
+    /// Open the PCB Footprint Fields Table (`pcbnew.EditorControl.editFootprintFields` on Edit,
+    /// `pcbnew.EditorControl.generateBOM` on Export).
+    pub(super) fn open_board_fields(&mut self, export_tab: bool) -> Result<(), String> {
+        if self.mode() != EditorMode::Pcb {
+            return Err("The Footprint Fields Table works on boards".into());
+        }
+        let mut table = self.read_board_fields("")?;
+        table.formats.open = export_tab;
+        if export_tab {
+            table.note = format!("Export to {}", table.export_path().display());
+        }
+        self.fields = Some(table);
+        Ok(())
+    }
+    fn read_board_fields(&mut self, variant: &str) -> Result<Table, String> {
+        let (board_path, board_text) = {
+            let sheet = self.sheet()?;
+            (sheet.doc.path().to_owned(), sheet.doc.text()?)
+        };
+        let board = sexpr::parse(&board_text).map_err(|e| e.to_string())?;
+        let pro_path = board_path.with_extension("kicad_pro");
+        let file = std::fs::read(&pro_path).unwrap_or_default();
+        let settings: serde_json::Value = serde_json::from_slice(&file).unwrap_or_default();
+        let bom_parent = if settings["board"]["bom_settings"].is_object() {
+            &settings["board"]
+        } else {
+            &settings["schematic"]
+        };
+        let variants = manager::available(&settings["schematic"], &[], "");
+        let mut symbols = Vec::new();
+        let mut parts = Vec::new();
+        for fp in board.all("footprint") {
+            let reference = board_bom_fields::fp_prop(fp, "Reference");
+            let uuid = fp
+                .get("uuid")
+                .or_else(|| fp.get("tstamp"))
+                .map(|u| u.arg(0))
+                .unwrap_or_default();
+            let mut values: HashMap<String, String> = HashMap::new();
+            values.insert("Reference".into(), reference.clone());
+            values.insert("Value".into(), board_bom_fields::fp_prop(fp, "Value"));
+            values.insert("Footprint".into(), fp.arg(0));
+            let ds = board_bom_fields::fp_prop(fp, "Datasheet");
+            if !ds.is_empty() {
+                values.insert("Datasheet".into(), ds);
+            }
+            let descr = board_bom_fields::fp_prop(fp, "Description");
+            if !descr.is_empty() {
+                values.insert("Description".into(), descr);
+            }
+            for p in fp.all("property") {
+                if matches!(p.items().get(1), Some(Sexpr::Atom(tok)) if tok == "private") {
+                    continue;
+                }
+                let k = p.arg(0);
+                if !k.starts_with("ki_") && !matches!(k.as_str(), "Reference" | "Value" | "Footprint" | "Datasheet" | "Description") {
+                    values.insert(k, p.arg(1));
+                }
+            }
+            for m in &MARKS {
+                if let Some(flag) = board_bom_fields::fp_attr_for_mark(m.column) {
+                    if board_bom_fields::fp_has_attr(fp, flag) {
+                        values.insert(m.column.into(), m.says.into());
+                    }
+                }
+            }
+            let idx = symbols.len();
+            symbols.push(Symbol {
+                target: None,
+                file: board_path.clone(),
+                uuid,
+                values,
+            });
+            parts.push(Part {
+                instances: vec!["/".into()],
+                inherited: variants::Inherited::default(),
+                reference,
+                unit_refs: Vec::new(),
+                symbols: vec![idx],
+            });
+        }
+        if parts.is_empty() {
+            return Err("There are no footprints on this board yet".into());
+        }
+        parts.sort_by(|a, b| order(&a.reference, &b.reference));
+        let mut table = Table::new(board_path.clone(), symbols, parts, &bom_parent["bom_settings"]);
+        table.source = Source::Board { board_path };
+        table.offer(crate::engine::field_templates(&settings));
+        table.manager = manager::Editor::load(&settings["schematic"], variant);
+        table.variants = variants;
+        table.variant = variant.into();
+        table.formats = formats::Formats::load(bom_parent);
+        table.views.load(file, bom_parent);
+        table.arrange();
+        Ok(table)
+    }
+    pub(super) fn open_symbol_library_fields(
+        &mut self,
+        lib_path: PathBuf,
+        symbols_sexpr: &[Sexpr],
+        related_to: Option<String>,
+    ) -> Result<(), String> {
+        let rows = library_fields_table::collect_symbol_fields_rows(symbols_sexpr, related_to.as_deref());
+        if rows.is_empty() {
+            return Err("No symbols in this library.".into());
+        }
+        let mut symbols = Vec::new();
+        let mut parts = Vec::new();
+        let by_name: HashMap<String, &Sexpr> = symbols_sexpr
+            .iter()
+            .filter(|s| s.key() == "symbol")
+            .map(|s| (s.arg(0), s))
+            .collect();
+        for row in rows {
+            let mut values = HashMap::new();
+            values.insert("Reference".into(), row.name.clone());
+            if let Some(ext) = &row.extends {
+                values.insert("Extends".into(), ext.clone());
+            }
+            values.insert("Ref Prefix".into(), row.reference);
+            values.insert("Value".into(), row.value);
+            values.insert("Footprint".into(), row.footprint);
+            values.insert("Datasheet".into(), row.datasheet);
+            values.insert("Description".into(), row.description);
+            if !row.keywords_or_tags.is_empty() {
+                values.insert("Keywords".into(), row.keywords_or_tags);
+            }
+            if !row.fp_filters_or_attr.is_empty() {
+                values.insert("Footprint Filters".into(), row.fp_filters_or_attr);
+            }
+            if let Some(node) = by_name.get(&row.name) {
+                for m in &MARKS {
+                    if node.get(m.key).is_some_and(|n| n.arg(0) == m.on) {
+                        values.insert(m.column.into(), m.says.into());
+                    }
+                }
+            }
+            for (k, v) in row.extra {
+                values.insert(k, v);
+            }
+            let idx = symbols.len();
+            symbols.push(Symbol {
+                target: None,
+                file: lib_path.clone(),
+                uuid: row.name.clone(),
+                values,
+            });
+            parts.push(Part {
+                instances: vec!["/".into()],
+                inherited: variants::Inherited::default(),
+                reference: row.name,
+                unit_refs: Vec::new(),
+                symbols: vec![idx],
+            });
+        }
+        let mut table = Table::new(lib_path.clone(), symbols, parts, &serde_json::Value::Null);
+        table.source = Source::SymbolLibrary { lib_path, related_to };
+        table.grouped = false;
+        if let Some(c) = table.columns.iter_mut().find(|c| c.name == REFERENCE) {
+            c.label = "Symbol Name".into();
+        }
+        for c in table.columns.iter_mut() {
+            c.group = false;
+            if matches!(c.name.as_str(), "Extends" | "Ref Prefix" | "Value" | "Footprint" | "Datasheet" | "Description" | "Keywords" | "Footprint Filters") {
+                c.show = true;
+            }
+        }
+        table.arrange();
+        self.fields = Some(table);
+        Ok(())
+    }
+    pub(super) fn open_footprint_library_fields(
+        &mut self,
+        lib_dir: PathBuf,
+        live_origin: Option<&Path>,
+        live_path: Option<&Path>,
+        live_cell: Option<&Sexpr>,
+    ) -> Result<(), String> {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(&lib_dir)
+            .map_err(|e| format!("Cannot read {}: {e}", lib_dir.display()))?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("kicad_mod"))
+            .collect();
+        entries.sort();
+        if entries.is_empty() {
+            return Err("No footprints in this library.".into());
+        }
+        let mut symbols = Vec::new();
+        let mut parts = Vec::new();
+        for path in entries {
+            let use_live = live_cell.is_some()
+                && (live_origin.is_some_and(|o| is_file(o, &path))
+                    || live_path.is_some_and(|p| is_file(p, &path)));
+            let parsed_owned;
+            let fp = if use_live {
+                live_cell.unwrap()
+            } else {
+                let Ok(text) = std::fs::read_to_string(&path) else { continue };
+                let Ok(sexp) = sexpr::parse(&text) else { continue };
+                parsed_owned = sexp;
+                &parsed_owned
+            };
+            let name = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_owned();
+            let mut values = HashMap::new();
+            values.insert("Reference".into(), name.clone());
+            values.insert("Value".into(), board_bom_fields::fp_prop(fp, "Value"));
+            values.insert("Footprint".into(), fp.arg(0));
+            let ds = board_bom_fields::fp_prop(fp, "Datasheet");
+            if !ds.is_empty() {
+                values.insert("Datasheet".into(), ds);
+            }
+            let descr = board_bom_fields::fp_prop(fp, "Description");
+            if !descr.is_empty() {
+                values.insert("Description".into(), descr);
+            }
+            if let Some(tags) = fp.get("tags") {
+                values.insert("Keywords".into(), tags.arg(0));
+            }
+            for p in fp.all("property") {
+                if matches!(p.items().get(1), Some(Sexpr::Atom(tok)) if tok == "private") {
+                    continue;
+                }
+                let k = p.arg(0);
+                if !k.starts_with("ki_") && !matches!(k.as_str(), "Reference" | "Value" | "Footprint" | "Datasheet" | "Description") {
+                    values.insert(k, p.arg(1));
+                }
+            }
+            for m in &MARKS {
+                if let Some(flag) = board_bom_fields::fp_attr_for_mark(m.column) {
+                    if board_bom_fields::fp_has_attr(fp, flag) {
+                        values.insert(m.column.into(), m.says.into());
+                    }
+                }
+            }
+            let idx = symbols.len();
+            symbols.push(Symbol {
+                target: None,
+                file: path,
+                uuid: name.clone(),
+                values,
+            });
+            parts.push(Part {
+                instances: vec!["/".into()],
+                inherited: variants::Inherited::default(),
+                reference: name,
+                unit_refs: Vec::new(),
+                symbols: vec![idx],
+            });
+        }
+        parts.sort_by(|a, b| order(&a.reference, &b.reference));
+        let mut table = Table::new(lib_dir.clone(), symbols, parts, &serde_json::Value::Null);
+        table.source = Source::FootprintLibrary { lib_dir };
+        table.grouped = false;
+        if let Some(c) = table.columns.iter_mut().find(|c| c.name == REFERENCE) {
+            c.label = "Footprint Name".into();
+        }
+        for c in table.columns.iter_mut() {
+            c.group = false;
+            if matches!(c.name.as_str(), "Value" | "Footprint" | "Datasheet" | "Description" | "Keywords") {
+                c.show = true;
+            }
+        }
+        table.arrange();
+        self.fields = Some(table);
+        Ok(())
+    }
     fn read_fields(&mut self, variant: &str) -> Result<Table, String> {
         let sheets = self.sheets_now()?;
         let tree = self.hierarchy.tree.as_ref().ok_or("Open a schematic first")?;
@@ -779,6 +1164,7 @@ impl KicadBloodPane {
             return Err("There are no parts in this schematic yet".into());
         }
         let mut table = Table::new(tree.root_file.clone(), symbols, parts, &settings["schematic"]["bom_settings"]);
+        table.offer(crate::engine::field_templates(&settings));
         table.manager = manager::Editor::load(&settings["schematic"], variant);
         table.variants = variants;
         table.variant = variant.into();
@@ -789,27 +1175,207 @@ impl KicadBloodPane {
         table.views.load(file, &settings["schematic"]);
         Ok(table)
     }
-    fn write_fields(&mut self) -> Result<(), String> {
-        // No agent changes a sheet between this reading and the writing below.
-        let _turn = crate::engine::person_turn();
-        let sheets = self.sheets_now()?;
-        let Some(table) = &self.fields else { return Ok(()) };
-        let edits = table.written(&sheets)?;
-        if edits.is_empty() {
-            return Err("Nothing was changed yet".into());
+    fn write_fields(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        let source = match self.fields.as_ref() {
+            Some(t) => t.source.clone(),
+            None => return Ok(()),
+        };
+        match source {
+            Source::Schematic => {
+                // No agent changes a sheet between this reading and the writing below.
+                let _turn = crate::engine::person_turn();
+                let sheets = self.sheets_now()?;
+                let Some(table) = &self.fields else { return Ok(()) };
+                let edits = table.written(&sheets)?;
+                if edits.is_empty() {
+                    return Err("Nothing was changed yet".into());
+                }
+                let (symbols, sheets) = (table.pending(), edits.len());
+                let mut files: Vec<PathBuf> = edits.keys().cloned().collect();
+                files.sort();
+                self.on_sheets(&files, |file, doc| doc.rewrite("Edit symbol fields", &edits[file]))?;
+                let variant = self.fields.as_ref().unwrap().variant.clone();
+                self.reload_fields(&variant)?;
+                let s = |n: usize| if n == 1 { "" } else { "s" };
+                self.fields.as_mut().unwrap().note = format!("Changed {symbols} symbol{} on {sheets} sheet{}. Not saved yet", s(symbols), s(sheets));
+                Ok(())
+            }
+            Source::Board { board_path } => {
+                let _turn = crate::engine::person_turn();
+                let board_text = self.sheet()?.doc.text()?;
+                let board = sexpr::parse(&board_text).map_err(|e| e.to_string())?;
+                let Some(table) = &self.fields else { return Ok(()) };
+                let plan = table.plan();
+                if plan.is_empty() {
+                    return Err("Nothing was changed yet".into());
+                }
+                let mut changed = Vec::new();
+                for (s, (renamed, texts)) in plan {
+                    let known = &table.symbols[s];
+                    let Some(fp) = board.all("footprint").find(|fp| {
+                        fp.get("uuid")
+                            .or_else(|| fp.get("tstamp"))
+                            .is_some_and(|u| u.arg(0) == known.uuid)
+                    }) else {
+                        return Err("The board changed meanwhile. Close the table and open it again".into());
+                    };
+                    let mut fp = fp.clone();
+                    for (was, name) in renamed {
+                        board_bom_fields::rename_footprint_field(&mut fp, was, name);
+                    }
+                    for (name, text) in texts {
+                        board_bom_fields::write_footprint_field(&mut fp, name, text);
+                    }
+                    changed.push(fp);
+                }
+                let count = changed.len();
+                let sheet = self
+                    .sheets
+                    .values_mut()
+                    .find(|s| is_file(s.doc.path(), &board_path))
+                    .ok_or("No board currently open.")?;
+                sheet.doc.rewrite("Edit footprint fields", &changed)?;
+                sheet.refresh()?;
+                let variant = self.fields.as_ref().unwrap().variant.clone();
+                self.reload_fields(&variant)?;
+                self.fields.as_mut().unwrap().note = format!(
+                    "Changed {count} footprint{}. Not saved yet",
+                    if count == 1 { "" } else { "s" }
+                );
+                Ok(())
+            }
+            Source::SymbolLibrary { .. } => {
+                let lib = self
+                    .libraries
+                    .get(&EditorMode::Symbol)
+                    .cloned()
+                    .ok_or("No symbol library is open.")?;
+                let cells = lib.read(cx).doc.cells().to_vec();
+                let Some(table) = &self.fields else { return Ok(()) };
+                let plan = table.plan();
+                if plan.is_empty() {
+                    return Err("Nothing was changed yet".into());
+                }
+                let mut swaps = Vec::new();
+                for (s, (renamed, texts)) in plan {
+                    let known = &table.symbols[s];
+                    let Some((idx, cell)) = cells
+                        .iter()
+                        .enumerate()
+                        .find(|(_, c)| c.key() == "symbol" && c.arg(0) == known.uuid)
+                    else {
+                        return Err("The symbol library changed meanwhile. Reopen the table.".into());
+                    };
+                    let mut updated = cell.clone();
+                    for (was, name) in renamed {
+                        board_bom_fields::rename_lib_symbol_field(&mut updated, was, name);
+                    }
+                    for (name, text) in texts {
+                        board_bom_fields::write_lib_symbol_field(&mut updated, name, text);
+                    }
+                    swaps.push((idx, updated));
+                }
+                let count = lib.update(cx, |ed, cx| ed.apply_cell_swaps(swaps, cx));
+                self.reload_fields_with_cx("", cx)?;
+                self.fields.as_mut().unwrap().note = format!(
+                    "Updated {count} symbol{} in library. Save with Ctrl+S.",
+                    if count == 1 { "" } else { "s" }
+                );
+                Ok(())
+            }
+            Source::FootprintLibrary { .. } => {
+                let lib = self
+                    .libraries
+                    .get(&EditorMode::Footprint)
+                    .cloned()
+                    .ok_or("No footprint library is open.")?;
+                let (live_origin, live_path, live_cells) = {
+                    let ed = lib.read(cx);
+                    (ed.doc.origin_path().to_path_buf(), ed.doc.path.clone(), ed.doc.cells().to_vec())
+                };
+                let Some(table) = &self.fields else { return Ok(()) };
+                let plan = table.plan();
+                if plan.is_empty() {
+                    return Err("Nothing was changed yet".into());
+                }
+                let mut count = 0usize;
+                let mut live_swaps = Vec::new();
+                for (s, (renamed, texts)) in plan {
+                    let known = &table.symbols[s];
+                    let is_live = is_file(&live_origin, &known.file) || is_file(&live_path, &known.file);
+                    let mut fp = if is_live && !live_cells.is_empty() {
+                        live_cells[0].clone()
+                    } else {
+                        let raw = std::fs::read_to_string(&known.file)
+                            .map_err(|e| format!("{}: {e}", known.file.display()))?;
+                        sexpr::parse(&raw).map_err(|e| e.to_string())?
+                    };
+                    for (was, name) in renamed {
+                        board_bom_fields::rename_footprint_field(&mut fp, was, name);
+                    }
+                    for (name, text) in texts {
+                        board_bom_fields::write_footprint_field(&mut fp, name, text);
+                    }
+                    std::fs::write(&known.file, fp.to_file())
+                        .map_err(|e| format!("{}: {e}", known.file.display()))?;
+                    if is_live && !live_cells.is_empty() {
+                        live_swaps.push((0, fp));
+                    }
+                    count += 1;
+                }
+                if !live_swaps.is_empty() {
+                    lib.update(cx, |ed, cx| ed.apply_cell_swaps(live_swaps, cx));
+                }
+                self.reload_fields_with_cx("", cx)?;
+                self.fields.as_mut().unwrap().note = format!(
+                    "Saved {count} footprint{} in library.",
+                    if count == 1 { "" } else { "s" }
+                );
+                Ok(())
+            }
         }
-        let (symbols, sheets) = (table.pending(), edits.len());
-        let mut files: Vec<PathBuf> = edits.keys().cloned().collect();
-        files.sort();
-        self.on_sheets(&files, |file, doc| doc.rewrite("Edit symbol fields", &edits[file]))?;
-        let variant = self.fields.as_ref().unwrap().variant.clone();
-        self.reload_fields(&variant)?;
-        let s = |n: usize| if n == 1 { "" } else { "s" };
-        self.fields.as_mut().unwrap().note = format!("Changed {symbols} symbol{} on {sheets} sheet{}. Not saved yet", s(symbols), s(sheets));
-        Ok(())
     }
     fn reload_fields(&mut self, variant: &str) -> Result<(), String> {
-        let mut new = self.read_fields(variant)?;
+        let source = self.fields.as_ref().map(|f| f.source.clone()).unwrap_or(Source::Schematic);
+        let new = match source {
+            Source::Schematic => self.read_fields(variant)?,
+            Source::Board { .. } => self.read_board_fields(variant)?,
+            Source::SymbolLibrary { .. } | Source::FootprintLibrary { .. } => return Ok(()),
+        };
+        self.apply_reloaded_fields(new);
+        Ok(())
+    }
+    fn reload_fields_with_cx(&mut self, variant: &str, cx: &mut Context<Self>) -> Result<(), String> {
+        let source = self.fields.as_ref().map(|f| f.source.clone()).unwrap_or(Source::Schematic);
+        let new = match source {
+            Source::Schematic => self.read_fields(variant)?,
+            Source::Board { .. } => self.read_board_fields(variant)?,
+            Source::SymbolLibrary { lib_path, related_to } => {
+                let lib = self.libraries.get(&EditorMode::Symbol).ok_or("No symbol library is open.")?;
+                let cells = lib.read(cx).doc.cells().to_vec();
+                let old = self.fields.take();
+                self.open_symbol_library_fields(lib_path, &cells, related_to)?;
+                let t = self.fields.take().unwrap();
+                self.fields = old;
+                t
+            }
+            Source::FootprintLibrary { lib_dir } => {
+                let lib = self.libraries.get(&EditorMode::Footprint).ok_or("No footprint library is open.")?;
+                let (origin, path, cell) = {
+                    let ed = lib.read(cx);
+                    (ed.doc.origin_path().to_path_buf(), ed.doc.path.clone(), ed.current_symbol_for_check().map(|(c, _)| c))
+                };
+                let old = self.fields.take();
+                self.open_footprint_library_fields(lib_dir, Some(&origin), Some(&path), cell.as_ref())?;
+                let t = self.fields.take().unwrap();
+                self.fields = old;
+                t
+            }
+        };
+        self.apply_reloaded_fields(new);
+        Ok(())
+    }
+    fn apply_reloaded_fields(&mut self, mut new: Table) {
         if let Some(old) = self.fields.take() {
             // The same view of it as before.
             for c in new.columns.iter_mut() {
@@ -830,7 +1396,6 @@ impl KicadBloodPane {
             new.arrange();
         }
         self.fields = Some(new);
-        Ok(())
     }
     pub(super) fn fields_key(&mut self, key: &str, cmd: bool, shift: bool, typed: Option<&str>, cx: &mut Context<Self>) {
         let Some(table) = self.fields.as_mut() else { return };
@@ -940,9 +1505,12 @@ impl KicadBloodPane {
             },
             Action::Undo => if let Some(before) = table.past.pop() {
                 table.changed = before;
+                if !table.filter.is_empty() {
+                    table.arrange();
+                }
             },
             Action::Apply => {
-                if let Err(e) = self.write_fields() {
+                if let Err(e) = self.write_fields(cx) {
                     if let Some(table) = self.fields.as_mut() {
                         table.error = e;
                     }
@@ -975,7 +1543,7 @@ impl KicadBloodPane {
                 }
                 let next = table.variants.iter().position(|name| name == &table.variant).map_or(0, |i| i + 1);
                 let name = table.variants.get(next).cloned().unwrap_or_default();
-                if let Err(e) = self.reload_fields(&name) {
+                if let Err(e) = self.reload_fields_with_cx(&name, cx) {
                     self.fields.as_mut().unwrap().error = e;
                 }
             }

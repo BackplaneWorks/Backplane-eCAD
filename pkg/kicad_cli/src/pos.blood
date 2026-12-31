@@ -22,6 +22,15 @@ pub struct PosRow {
     pub side: str
 }
 
+priv fn one_line(field: str) -> str {
+    field.replace("\r\n", " ").replace("\r", " ").replace("\n", " ").replace("\t", " ")
+}
+
+priv fn quoted_field(field: str) -> str {
+    let escaped = field.replace("\"", "\"\"")
+    "\"$escaped\""
+}
+
 priv fn strip_lib_prefix(lib_id: str) -> str {
     let n = lib_id.len()
     let i: u64 = 0
@@ -151,9 +160,9 @@ pub fn collect_pos_rows(board: kicad_cli.model.BoardModel, opts: PosOptions) -> 
         if keep {
             let x = if opts.pos_origin { fp.x - board.aux_x } else { fp.x }
             rows.push(PosRow {
-                refdes: fp.refdes.clone(),
-                value: fp.value.clone(),
-                package: strip_lib_prefix(fp.lib_id),
+                refdes: one_line(fp.refdes),
+                value: one_line(fp.value),
+                package: one_line(strip_lib_prefix(fp.lib_id)),
                 x_nm: if opts.negate_bottom && side == "bottom" { -x } else { x },
                 y_nm: if opts.pos_origin { board.aux_y - fp.y } else { -fp.y },
                 rot: half_turns(fp.angle),
@@ -170,15 +179,15 @@ pub fn collect_pos_rows(board: kicad_cli.model.BoardModel, opts: PosOptions) -> 
         let c = compare_rows(rows[a], rows[b])
         if c != 0 { c.cmp(0) } else { a.cmp(b) }
     }
-    let ranks: Vec<[i64; 3]> = []
-    for k in 0..rows.len() { ranks.push([0, 0, 0]) }
-    let rank: i64 = 0
+    let ranks: Vec<u64> = []
+    for k in 0..rows.len() { ranks.push(0) }
+    let rank: u64 = 0
     for k in 0..order.len() {
         if k > 0 && compare_rows(rows[order[k - 1]], rows[order[k]]) != 0 { rank += 1 }
-        ranks[order[k]] = [rank, 0, 0]
+        ranks[order[k]] = rank
     }
     let sorted: Vec<PosRow> = []
-    for k in kicad_plot.std_sorted(rows.len(), .Rows { rows: ranks.clone() }) { sorted.push(rows[k].clone()) }
+    for k in kicad_geom.order.drawing(ranks) { sorted.push(rows[k].clone()) }
     sorted
 }
 
@@ -188,7 +197,7 @@ pub fn export_pos(board: kicad_cli.model.BoardModel, opts: PosOptions) -> str ne
 
     if opts.ascii {
         out.push_str("### Footprint positions - created on ${kicad_cli.date_words.iso_now()} ###\n")
-        out.push_str("### Printed by KiCad version 10.99.0-bp.17.4\n")
+        out.push_str("### Printed by KiCad version ${kicad_cli.release.VERSION}\n")
         if opts.inches {
             out.push_str("## Unit = inches, Angle = deg.\n")
         } else {
@@ -236,8 +245,7 @@ pub fn export_pos(board: kicad_cli.model.BoardModel, opts: PosOptions) -> str ne
         let i: u64 = 0
         while i < rows.len() {
             let r = rows[i]
-            // KiCad writes quotes within names as they are.
-            out.push_str("\"${r.refdes}\",\"${r.value}\",\"${r.package}\",")
+            out.push_str("${quoted_field(r.refdes)},${quoted_field(r.value)},${quoted_field(r.package)},")
             out.push_str("${fixed(in_unit(r.x_nm, opts.inches), 6)},${fixed(in_unit(r.y_nm, opts.inches), 6)},${fixed(r.rot, 6)},")
             out.push_str(r.side)
             out.push_byte(10)
@@ -283,7 +291,7 @@ test "pos csv and ascii parity formatting" {
         assert csv.contains("\"C206\",\"100nF\",\"C_0603_1608Metric\",90.200000,-60.650000,-90.000000,top\n")
         let lines = [l.clone() for l in export_pos_ascii(board).split("\n")]
         assert lines[0].starts_with("### Footprint positions - created on ") && lines[0].ends_with(" ###")
-        assert lines[1] == "### Printed by KiCad version 10.99.0-bp.17.4"
+        assert lines[1] == "### Printed by KiCad version 10.99.0-bp.17.5"
         assert lines[2] == "## Unit = mm, Angle = deg."
         assert lines[5] == "C201      10uF      C_1206_3216Metric    48.0000   -59.0000   90.0000  bottom"
     }
@@ -296,4 +304,19 @@ test "position numbers are written as printf writes them" {
     assert fixed(0.125, 2) == "0.12" && fixed(0.375, 2) == "0.38"
     assert fixed(half_turns(225.0), 4) == "-135.0000" && fixed(half_turns(-180.0), 4) == "180.0000"
     assert compare_names("C2", "C10") < 0 && compare_names("C02", "C2") == 0 && compare_names("C2A", "C2") > 0
+}
+
+test "placement fields stay on one line and CSV quotes are doubled" {
+    let board = kicad_cli.model.parse_board(r#"(kicad_pcb (version 20261031)
+        (footprint "Lib:Part" (layer "F.Cu") (at 1 2) (property "Reference" "R1")))"#, "placement")
+    board.footprints[0].refdes = "R\t1"
+    board.footprints[0].value = "A\r\nB\rC\nD,\"E\""
+    board.footprints[0].lib_id = "Lib:Q\"2"
+    provide { std.sys.Clock.Fixed } {
+        let csv = export_pos_csv(board)
+        assert csv.split("\n").len() == 3
+        assert csv.contains("\"R 1\",\"A B C D,\"\"E\"\"\",\"Q\"\"2\",")
+        let ascii = export_pos_ascii(board)
+        assert ascii.contains("R_1") && ascii.contains("A_B_C_D,\"E\"")
+    }
 }

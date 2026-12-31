@@ -99,4 +99,77 @@ mod tests {
         // Nothing more to do, and nothing asked for.
         assert!(clean(&mut c, all, true).is_err() && clean(&mut cell.clone(), Tidying::default(), false).is_err());
     }
+
+    #[test]
+    fn cleanup_graphics_in_footprint_editor_matches_kicad_174() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/real/dialogs");
+        let in_tree = parse(&std::fs::read_to_string(dir.join("fp_cleanup_in.kicad_pcb")).unwrap()).unwrap();
+        let want_tree = parse(&std::fs::read_to_string(dir.join("fp_cleanup_174.kicad_pcb")).unwrap()).unwrap();
+        let mut got_fp = in_tree.get("footprint").expect("input footprint").clone();
+        let want_fp = want_tree.get("footprint").expect("174 footprint");
+
+        let all = Tidying { redundant: true, rectangles: true, outline: None };
+        let summary = clean(&mut got_fp, all, true).expect("cleanup succeeded");
+        assert!(summary.contains("1 empty drawing deleted"), "summary={summary}");
+        assert!(summary.contains("1 double drawing deleted"), "summary={summary}");
+        assert!(summary.contains("4 lines turned into 1 rectangle"), "summary={summary}");
+        assert!(summary.contains("1 drawing merged into 1 pad"), "summary={summary}");
+
+        let nm = |v: f64| (v * 1e6).round() as i64;
+        let layer_of = |n: &Sexpr| n.get("layer").map(|l| l.arg(0)).unwrap_or_default();
+        let rects = |fp: &Sexpr| -> Vec<(String, [i64; 4])> {
+            let mut v: Vec<_> = fp.all("fp_rect").map(|r| {
+                let a = r.xy("start").unwrap();
+                let b = r.xy("end").unwrap();
+                (layer_of(r), [nm(a[0].min(b[0])), nm(a[1].min(b[1])), nm(a[0].max(b[0])), nm(a[1].max(b[1]))])
+            }).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(rects(&got_fp), rects(want_fp));
+
+        // Silkscreen lines: 0 remaining (4 merged into fp_rect, 1 duplicate and 1 zero-length deleted).
+        let silk_lines = |fp: &Sexpr| fp.all("fp_line").filter(|l| layer_of(l) == "F.SilkS").count();
+        assert_eq!(silk_lines(&got_fp), 0);
+        assert_eq!(silk_lines(want_fp), 0);
+
+        // Pad "1": converted to custom pad with identical options and merged gr_line primitive to 1 nm.
+        let pad_summary = |fp: &Sexpr| {
+            let p = fp.all("pad").find(|p| p.arg(0) == "1").expect("pad 1");
+            let kind = (p.arg(1), p.arg(2));
+            let at = p.xy("at").unwrap();
+            let sz = p.xy("size").unwrap();
+            let clr = p.at(&["options", "clearance"]).map(|n| n.arg(0)).unwrap_or_default();
+            let anc = p.at(&["options", "anchor"]).map(|n| n.arg(0)).unwrap_or_default();
+            let mut prims: Vec<_> = p.get("primitives").into_iter().flat_map(|pr| pr.all("gr_line")).map(|g| {
+                let mut a = g.xy("start").unwrap();
+                let mut b = g.xy("end").unwrap();
+                if (b[0], b[1]) < (a[0], a[1]) { std::mem::swap(&mut a, &mut b); }
+                let w = g.get("width").and_then(|c| c.num(0))
+                    .or_else(|| g.at(&["stroke", "width"]).and_then(|c| c.num(0)))
+                    .unwrap_or(0.0);
+                ([nm(a[0]), nm(a[1]), nm(b[0]), nm(b[1])], nm(w))
+            }).collect();
+            prims.sort();
+            (kind, [nm(at[0]), nm(at[1])], [nm(sz[0]), nm(sz[1])], clr, anc, prims)
+        };
+        assert_eq!(pad_summary(&got_fp), pad_summary(want_fp));
+
+        // Documented departure: KiCad 17.4 leaves the merged F.Cu fp_line (0,0)-(1.5,0) behind in the
+        // footprint, whereas ours removes it; the untouched F.Cu line (-2,2)-(2,2) matches to 1 nm.
+        let cu_lines = |fp: &Sexpr| -> Vec<[i64; 4]> {
+            let mut v: Vec<_> = fp.all("fp_line").filter(|l| layer_of(l) == "F.Cu").map(|l| {
+                let mut a = l.xy("start").unwrap();
+                let mut b = l.xy("end").unwrap();
+                if (b[0], b[1]) < (a[0], a[1]) { std::mem::swap(&mut a, &mut b); }
+                [nm(a[0]), nm(a[1]), nm(b[0]), nm(b[1])]
+            }).collect();
+            v.sort();
+            v
+        };
+        let got_cu = cu_lines(&got_fp);
+        let want_cu = cu_lines(want_fp);
+        assert_eq!(got_cu, vec![[-2_000_000, 2_000_000, 2_000_000, 2_000_000]]);
+        assert_eq!(want_cu, vec![[-2_000_000, 2_000_000, 2_000_000, 2_000_000], [0, 0, 1_500_000, 0]]);
+    }
 }

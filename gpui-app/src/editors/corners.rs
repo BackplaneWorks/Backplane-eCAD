@@ -29,6 +29,8 @@ pub enum Figure {
     Picture(Box<PictureBox>),
     /// A table resized by dragging its column and row divider handles.
     Table(Box<TableBox>),
+    /// A length tuning pattern, by its ends and by how high and how far apart its meanders are.
+    Tuning(Box<super::tune::TuningBox>),
 }
 
 /// A table's top-left origin, rotation in degrees, column widths and row heights in mm.
@@ -401,6 +403,7 @@ impl Figure {
                 all
             }
             Self::Table(t) => t.grips(),
+            Self::Tuning(t) => point(&t.grips()),
             Self::Oval(o) => point(&[o.center, o.at(0.), o.at(90.)].into_iter().chain(o.ends().into_iter().flatten()).collect::<Vec<_>>()),
             Self::Path(v) => {
                 let mut all = ring(0, v);
@@ -444,6 +447,7 @@ impl Figure {
             }
             (Self::Circle(_, e), Grip::Point(_)) => *e = to,
             (Self::Dimension(d), Grip::Point(i)) => **d = d.moved(i, to),
+            (Self::Tuning(t), Grip::Point(i)) => t.moved(i, to),
             (Self::Rect(a, b), Grip::Corner(_, i)) => {
                 let across = square(*a, *b)[(i + 2) % 4];
                 let v = square(across, to);
@@ -584,6 +588,7 @@ impl Figure {
             Self::Rect(a, b) | Self::RoundedRect(a, b, _) => (a[0] - b[0]).abs() < LEAST || (a[1] - b[1]).abs() < LEAST,
             Self::Picture(p) => p.scale <= 0. || p.base_mm[0] * p.scale < 1e-3 || p.base_mm[1] * p.scale < 1e-3,
             Self::Table(t) => t.flat(),
+            Self::Tuning(_) => false,
             Self::Arc(a, m, b) => circle(*a, *m, *b).is_none(),
             Self::Curve(v) => v.iter().all(|p| dist(*p, v[0]) < LEAST),
             Self::Oval(o) => o.long < LEAST || o.short < LEAST,
@@ -603,6 +608,8 @@ impl Figure {
             Self::RoundedRect(a, b, r) => vec![rounded_outline(*a, *b, *r)],
             Self::Picture(p) => vec![closed(&p.corners())],
             Self::Table(t) => t.lines(),
+            // What comes of it is worked out by Blood.
+            Self::Tuning(_) => vec![],
             Self::Circle(c, e) => bent(&|t| [c[0] + dist(*c, *e) * (t * TAU).cos(), c[1] + dist(*c, *e) * (t * TAU).sin()]),
             Self::Arc(a, m, b) => match circle(*a, *m, *b) {
                 Some((c, r, from, turn)) => bent(&|t| [c[0] + r * (from + turn * t).cos(), c[1] + r * (from + turn * t).sin()]),

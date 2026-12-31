@@ -307,7 +307,7 @@ priv fn draw_dxf(c: kicad_plot.Canvas, mut font: kicad_plot.Font, inks: [Ink], b
     // The table has every colour KiCad knows a name for.
     let rows: Vec<Row> = []
     for ink in inks { if !bw || rows.is_empty() { rows.push(Row { name: ink.name.clone(), aci: ink.aci }) } }
-    let d = begun(rows, false, 1.0 / c.per_mm)
+    let d = begun(rows, false, 1.0 / c.per_mm, !std.os.macos())
     d.layer = "BLACK"
     d.enter(d.layer.clone(), kicad_plot.as_drawn())
     let styles: Vec<str> = ["CONTINUOUS","DASHED","DOTTED","DASHDOT","DIVIDE"]
@@ -381,7 +381,7 @@ pub fn schematic_dxf(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
             if op.pen.dash > kicad_plot.DASHDOTDOT { return give_up("DXF dash style") }
         }
         let .Some(dxf) = draw_dxf(page.canvas, mut font, inks, bw) else { return give_up("a shape in DXF") }
-        done.push((kicad_cli.paths.join(dir, "${page.root}${sheet_tail(page.below)}.dxf"), dxf))
+        done.push((kicad_cli.paths.join(dir, "${page.root}${sheet_tail(page.below)}.dxf"), kicad_cli.paths.text_plot(move dxf)))
     }
     if !font.trouble.is_empty() { return give_up(font.trouble) }
     if !save_sheets(dir, move done) { return 2 }

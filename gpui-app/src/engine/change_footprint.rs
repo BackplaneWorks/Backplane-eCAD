@@ -516,6 +516,43 @@ struct Updated {
 fn updated(old: &Sexpr, new: &Sexpr, how: &Taking) -> R<Updated> {
     updated_for(old, new, how, None)
 }
+
+/// Apply an edited front-side 0° library `.kicad_mod` back onto an existing board footprint,
+/// preserving board placement (`at`/`transform`), rotation, back-side mirroring, `uuid`, `path`,
+/// Reference/Value, and pad nets.
+pub fn apply_mod_to_board_footprint(
+    old: &Sexpr,
+    lib_mod: &Sexpr,
+    board_version: Option<i64>,
+    copper: usize,
+) -> R<Sexpr> {
+    let (angle, back) = (turn(old), on_back(old));
+    let start = if back { 180. - angle } else { angle };
+    let mut placed = lib_mod.clone();
+    if placed.get("at").is_none() && placed.get("transform").is_none() {
+        placed.items_mut().insert(2, list("at", [num(0.), num(0.)]));
+    }
+    if start != 0. {
+        board_edits::set_footprint_angle_with(&mut placed, start, board_version)?;
+    }
+    if back {
+        board_edits::flip_footprint_with(&mut placed, 0., copper.max(2), board_version)?;
+    }
+    let taking = Taking {
+        in_place: false,
+        extra: true,
+        layers: true,
+        looks: true,
+        places: true,
+        words: true,
+        attributes: true,
+        clearances: true,
+        models: true,
+        scale: true,
+    };
+    let done = updated_for(old, &placed, &taking, board_version)?;
+    Ok(done.part.unwrap_or_else(|| old.clone()))
+}
 fn updated_for(old: &Sexpr, new: &Sexpr, how: &Taking, board_version: Option<i64>) -> R<Updated> {
     // The zones and points of older boards are in board coordinates, so those are compared as newer ones have them.
     if old.get("transform").is_none() && [old, new].iter().any(|f| f.get("zone").is_some() || f.get("point").is_some()) {

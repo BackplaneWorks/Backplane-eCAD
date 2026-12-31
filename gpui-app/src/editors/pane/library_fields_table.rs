@@ -425,44 +425,23 @@ impl KicadBloodPane {
             .libraries
             .get(&EditorMode::Symbol)
             .ok_or("No symbol library is open.")?;
-        let (lib_name, symbols, active_name) = {
+        let (lib_path, symbols, active_name) = {
             let ed = lib.read(cx);
-            let lname = ed
-                .doc
-                .path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("Symbol Library")
-                .to_owned();
             let active = ed
                 .current_symbol_for_check()
                 .map(|(s, _)| s.arg(0))
                 .filter(|s| !s.is_empty());
-            (lname, ed.doc.cells().to_vec(), active)
+            (ed.doc.path.clone(), ed.doc.cells().to_vec(), active)
         };
         let related_to = if related_only {
             Some(
                 active_name
-                    .as_deref()
                     .ok_or("No symbol is selected in the Symbol Editor.")?,
             )
         } else {
             None
         };
-        let rows = collect_symbol_fields_rows(&symbols, related_to);
-        let title = if let Some(sym) = related_to {
-            format!("Related Symbol Fields (Read-Only) — {lib_name}:{sym}")
-        } else {
-            format!("Library Symbol Fields (Read-Only) — {lib_name}")
-        };
-        let pages = build_library_fields_pages(&title, true, &rows);
-        let report_title = if related_only {
-            "Related Symbol Fields (Read-Only)"
-        } else {
-            "Library Symbol Fields (Read-Only)"
-        };
-        self.resolution = Some(resolution::Report::static_report(report_title, pages));
-        Ok(())
+        self.open_symbol_library_fields(lib_path, &symbols, related_to)
     }
 
     pub(super) fn show_footprint_fields_table(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
@@ -485,23 +464,12 @@ impl KicadBloodPane {
             let cell = ed.current_symbol_for_check().map(|(c, _)| c);
             (parent, origin, path, cell)
         };
-        let rows = collect_footprint_fields_rows(
-            &pretty_dir,
+        self.open_footprint_library_fields(
+            pretty_dir,
             Some(&live_origin),
             Some(&live_path),
             live_cell.as_ref(),
-        )?;
-        let lib_name = pretty_dir
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("Footprint Library");
-        let title = format!("Library Footprint Fields (Read-Only) — {lib_name}");
-        let pages = build_library_fields_pages(&title, false, &rows);
-        self.resolution = Some(resolution::Report::static_report(
-            "Library Footprint Fields (Read-Only)",
-            pages,
-        ));
-        Ok(())
+        )
     }
 }
 

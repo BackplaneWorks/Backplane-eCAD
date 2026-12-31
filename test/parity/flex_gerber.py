@@ -21,7 +21,9 @@ def geometry(path):
             widths[m[1]] = Decimal(m[2])
         elif m := re.fullmatch(r"D(\d+)\*", line):
             width = widths[m[1]]
-        elif line.startswith(("%TF.GenerationSoftware", "%TF.CreationDate", "G04 ")):
+        elif line.startswith(("%TF.GenerationSoftware", "G04 Created by ", "G04 #@! TF.GenerationSoftware")):
+            out[line.partition(" date ")[0]] += 1
+        elif line.startswith(("%TF.CreationDate", "G04 ")):
             continue
         elif line.startswith("%TF"):
             out[line] += 1

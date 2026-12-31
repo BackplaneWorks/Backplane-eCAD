@@ -20,8 +20,8 @@ impl Form {
         let Some((_, _, grip, at)) = &self.point.of else { return };
         let (title, at) = (if matches!(grip, Grip::Side(..)) { "Midpoint" } else { "Corner" }, *at);
         self.head(&format!("{title} goes to"));
-        self.text(X, &mm(at[0]));
-        self.text(Y, &mm(at[1]));
+        self.text(X, self.fmt_len(at[0]));
+        self.text(Y, self.fmt_len(at[1]));
         self.active = 1;
     }
     /// The change, and what it does in words.
@@ -46,7 +46,7 @@ impl Form {
         if figure.crosses() || figure.flat() {
             return Err("Its outline would cross itself or have no area".into());
         }
-        Ok((Edit::Redraw { id: *id, figure, also: None }, format!("Moves the point to {}, {}{}", mm(now[0]), mm(now[1]), if now == to { "" } else { ", the nearest it can go" })))
+        Ok((Edit::Redraw { id: *id, figure, also: None }, format!("Moves the point to {}, {}{}", self.fmt_len(now[0]), self.fmt_len(now[1]), if now == to { "" } else { ", the nearest it can go" })))
     }
 }
 
@@ -56,6 +56,7 @@ impl KicadBloodPane {
         if self.mode() != EditorMode::Pcb {
             return Err("This works on a board".into());
         }
+        let unit = self.ui.status_bar.unit();
         let sheet = self.sheet()?;
         if sheet.tools.busy() {
             return Err("Finish or cancel the drawing first".into());
@@ -63,7 +64,7 @@ impl KicadBloodPane {
         let (id, grip, at) = sheet.tools.held_point(5. / sheet.view.px_per_mm()).ok_or(NONE)?;
         let figure = sheet.doc.figure(id)?.ok_or(NONE)?.figure;
         let held = Held { of: Some((id, figure, grip, at)), arcs: sheet.tools.arcs, mark: Some(sheet.doc.mark()) };
-        let mut form = Form { point: held, ..Form::new(Kind::Point, sheet.doc.path().to_owned(), sheet.doc.revision()) };
+        let mut form = Form { unit, point: held, ..Form::new(Kind::Point, sheet.doc.path().to_owned(), sheet.doc.revision()) };
         form.lay_out_point();
         form.settle();
         self.bulk = Some(form);

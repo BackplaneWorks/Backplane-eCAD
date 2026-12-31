@@ -39,6 +39,9 @@ pub struct Thermal {
     /// The pad's own spokes, in place of the four of `width`: bars like those of
     /// `thermal_spokes`.
     pub own_spokes: Vec<Vec<Point>> = []
+    /// The outline of the relief grown by the greatest error. The spokes end just outside it, as in KiCad 11. Without it
+    /// they reach to a box around the pad.
+    pub edge: Vec<Point> = []
     /// Optional drilled hole knockout (re-subtracted after adding spokes).
     pub hole: Vec<Vec<Point>> = []
 }
@@ -51,6 +54,8 @@ pub struct Zone {
     pub net: i64 = 0
     pub clearance: i64 = 0
     pub minimum: i64 = 0
+    /// The least width of copper that a rule or the board asks for.
+    pub neck: i64 = 0
     pub max_error: i64 = 0
     pub half_steps: u64 = 8
     pub board_clip: Vec<Vec<Point>> = []
@@ -979,7 +984,7 @@ pub fn drawn_spokes(lines: Vec<(Point, Point)>, pad: Vec<Obstacle>, relief: Vec<
     out
 }
 
-priv fn main_outline(o: Vec<Obstacle>, half_steps: u64, max_error: i64) -> Vec<Point> {
+pub fn main_outline(o: Vec<Obstacle>, half_steps: u64, max_error: i64) -> Vec<Point> {
     let t = Thermal { center: point(0, 0), radius: 0, gap: 0, width: 0, knockout: o.clone() }
     let best: Vec<Point> = []
     let most: i64 = 0
@@ -1023,6 +1028,34 @@ priv fn first_crossing(a: Point, b: Point, ring: Vec<Point>) -> Option<Point> {
     }
     if best > 1.0 { return .None }
     .Some(point(a.x + std.f64.round(dx * best).to_i64(), a.y + std.f64.round(dy * best).to_i64()))
+}
+
+/// The spokes of KiCad 11: each runs `more` past where it leaves the relief itself, and is square to its own way.
+priv fn edge_spokes(t: Thermal, more: i64) -> Vec<Vec<Point>> {
+    if !t.own_spokes.is_empty() { return t.own_spokes.clone() }
+    let cos_t = std.f64.cos(t.turn_rad)
+    let sin_t = std.f64.sin(t.turn_rad)
+    let out: Vec<Vec<Point>> = []
+    for k in 0..4 {
+        let angle = t.angle_rad + k.to_f64() * 1.5707963267948966
+        let length = ray_exit_dist(t.center, std.f64.cos(angle), std.f64.sin(angle), [t.edge.clone()], 0)
+        if length == 0 { continue }
+        // Rounded in the frame of the pad, before it is turned.
+        let own = angle - t.turn_rad
+        let ex = std.f64.round((length + more).to_f64() * std.f64.cos(own))
+        let ey = std.f64.round((length + more).to_f64() * std.f64.sin(own))
+        let side = resized(point(0, 0), point(-ey.to_i64(), ex.to_i64()), (t.width / 2).to_f64())
+        let (sx, sy) = (side.x.to_f64(), side.y.to_f64())
+        let ring: Vec<Point> = []
+        for q in [(sx, sy), (-sx, -sy), (ex - sx, ey - sy), (ex, ey), (ex + sx, ey + sy)] {
+            ring.push(point(
+                t.center.x + std.f64.round(q.0 * cos_t - q.1 * sin_t).to_i64(),
+                t.center.y + std.f64.round(q.0 * sin_t + q.1 * cos_t).to_i64()
+            ))
+        }
+        out.push(move ring)
+    }
+    out
 }
 
 /// The four thermal spokes of KiCad's ZONE_FILLER::buildThermalSpokes. Each
@@ -1458,7 +1491,7 @@ priv fn lay(z: Zone, pours: Vec<Vec<Point>>) -> Stage needs { Loom } {
         let clr = thermal_clearance_rings(t, z.half_steps, z.max_error)
         for path in t.hole { drills.push(path.clone()) }
         if t.width > 0 {
-            for s in thermal_spokes(t, t.gap + reach_extra) { spokes.push(s.clone()) }
+            for s in if t.edge.is_empty() { thermal_spokes(t, t.gap + reach_extra) } else { edge_spokes(t, (if hatched { z.hatch_width } else { z.minimum }) / 2) } { spokes.push(s.clone()) }
             if hatched {
                 // A hatch leads its bars to a ring around the relief.
                 // Round a round pad it is drawn as one, and covers the little that the relief is cut too wide.
@@ -1534,16 +1567,19 @@ priv fn lay(z: Zone, pours: Vec<Vec<Point>>) -> Stage needs { Loom } {
         grid_over(start, std.num.clamp((points + count_points(start)) / 1500, 1, 512), 3 * z.minimum)
     } else { Grid {} }
     if grid.side > 0 {
+        let margin = z.worst + 500 + z.max_error + 3 * z.minimum
+        let (squares, discs) = lay_squares(grid, start, cuts, drills, max_extents, z.higher, margin, z.minimum, z.neck, z.max_error)
         let holes = cuts.clone()
         for path in drills { holes.push(path.clone()) }
-        let margin = z.worst + 500 + z.max_error + 3 * z.minimum
-        let squares = lay_squares(grid, start, cuts, drills, max_extents, z.higher, margin, z.minimum, z.max_error)
+        for path in discs { holes.push(path.clone()) }
         let strip = joined(boolean(max_apron, max_extents, .Difference), holes, .Difference, false)
         return Stage { early: early_obstacles(z), thermals: z.thermals.clone(), strip: .Some(move strip), bare: move bare, spokes: move spokes, kept: move kept,
             holes: move holes, max_apron: move max_apron, max_extents: move max_extents, grid, squares: move squares }
     }
     if exact && z.worst > 0 && radius > 1000 && !hatched && z.thieving == 0 && refused.is_empty() {
-        copper = lay_whole(start, cuts, drills, max_extents, z.minimum, z.max_error)
+        let (laid, discs) = lay_whole(start, cuts, drills, max_extents, z.minimum, z.neck, z.max_error)
+        copper = move laid
+        for path in discs { cuts.push(path.clone()) }
         if copper.is_empty() { return Stage { early: early_obstacles(z), thermals: z.thermals.clone(), nothing: true } }
         for path in drills { cuts.push(path.clone()) }
         let strip = joined(max_apron, max_extents, .Difference, true)
@@ -1557,7 +1593,9 @@ priv fn lay(z: Zone, pours: Vec<Vec<Point>>) -> Stage needs { Loom } {
     if exact { copper = joined(start, cuts, .Difference, true) }
     let solid: Vec<Vec<Point>> = if hatched { copper.clone() } else { [] }
     if radius > 1000 && z.max_error > 0 && !hatched && z.thieving == 0 {
-        copper = prune_first(copper, z.minimum, z.max_error)
+        let (open, discs) = prune_first(copper, cuts, z.minimum, z.neck, z.max_error)
+        copper = move open
+        for path in discs { cuts.push(path.clone()) }
     } else if radius > 1000 {
         let core = drop_small_polygons(if z.max_error > 0 { clip_grown(copper, -radius, z.max_error, .Chamfer) } else { grow(z, copper, -radius, .Chamfer, true) }, z.minimum)
         // The hatch is laid out while the fill is deflated, so its holes come

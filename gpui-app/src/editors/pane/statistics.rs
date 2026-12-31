@@ -30,9 +30,14 @@ pub(super) enum Command {
     Close,
 }
 
-fn unit(mils: bool, chosen: Option<Unit>, json: bool) -> Unit {
+fn unit(shown: LengthUnit, chosen: Option<Unit>, json: bool) -> Unit {
     // KiCad's CLI offers inches and mm for JSON reports.
-    match chosen.unwrap_or(if mils { Unit::Mils } else { Unit::Mm }) {
+    let default = match shown {
+        LengthUnit::Mm => Unit::Mm,
+        LengthUnit::Mil => Unit::Mils,
+        LengthUnit::In => Unit::Inch,
+    };
+    match chosen.unwrap_or(default) {
         Unit::Mils if json => Unit::Inch,
         u => u,
     }
@@ -76,7 +81,7 @@ impl KicadBloodPane {
         let path = self.sheet()?.doc.path().to_owned();
         let state = self.statistics.as_ref().ok_or("Report closed")?;
         let found = state.found.as_ref().ok_or("Still counting")?.as_ref().map_err(String::clone)?;
-        let unit = unit(self.ui.status_bar.use_mils, state.chosen, state.json);
+        let unit = unit(self.ui.status_bar.unit(), state.chosen, state.json);
         let title = name(&path);
         let report = if state.json { found.json_report(unit, &title, &title) } else { found.report(unit, &title, &title) };
         Ok((path, report))
@@ -173,9 +178,9 @@ impl Counted {
     }
 }
 
-pub(super) fn render(s: &Counted, options: Options, mils: bool, t: &Theme, cx: &mut Context<KicadBloodPane>) -> impl IntoElement + use<> {
+pub(super) fn render(s: &Counted, options: Options, shown: LengthUnit, t: &Theme, cx: &mut Context<KicadBloodPane>) -> impl IntoElement + use<> {
     let t = *t;
-    let unit = unit(mils, s.chosen, s.json);
+    let unit = unit(shown, s.chosen, s.json);
     let click = |command| cx.listener(move |this, _: &MouseDownEvent, _, cx| this.statistics_command(command, cx));
     let switch = |id: &'static str, label: &'static str, on: bool, command| {
         div().id(id).flex().flex_shrink_0().items_center().gap_1().whitespace_nowrap().cursor_pointer().text_color(if on { t.text() } else { t.dim() })
@@ -278,10 +283,12 @@ pub(super) fn render(s: &Counted, options: Options, mils: bool, t: &Theme, cx: &
 
 #[core::prelude::v1::test]
 fn report_units_follow_the_editor_until_chosen() {
-    assert_eq!(unit(false, None, false), Unit::Mm);
-    assert_eq!(unit(true, None, false), Unit::Mils);
-    assert_eq!(unit(true, None, true), Unit::Inch);
-    assert_eq!(unit(false, Some(Unit::Inch), false), Unit::Inch);
-    assert_eq!(unit(true, Some(Unit::Mm), true), Unit::Mm);
-    assert_eq!(unit(false, Some(Unit::Mils), true), Unit::Inch);
+    assert_eq!(unit(LengthUnit::Mm, None, false), Unit::Mm);
+    assert_eq!(unit(LengthUnit::In, None, false), Unit::Inch);
+    assert_eq!(unit(LengthUnit::In, None, true), Unit::Inch);
+    assert_eq!(unit(LengthUnit::Mil, None, false), Unit::Mils);
+    assert_eq!(unit(LengthUnit::Mil, None, true), Unit::Inch);
+    assert_eq!(unit(LengthUnit::Mm, Some(Unit::Inch), false), Unit::Inch);
+    assert_eq!(unit(LengthUnit::Mil, Some(Unit::Mm), true), Unit::Mm);
+    assert_eq!(unit(LengthUnit::Mm, Some(Unit::Mils), true), Unit::Inch);
 }

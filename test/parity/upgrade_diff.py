@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """pcb/sch upgrade against kicad-cli: same exit status, output and file, and
 no change at all when KiCad's writer is needed but not available, or when
-KiCad would lose data and --allow-data-loss is not given."""
+KiCad would lose data and --allow-data-loss is not given.
+Set KICAD_11_CLI to check the newer zone order and empty attachment omission
+with a second oracle. Without it all comparisons remain against 17.4."""
 import concurrent.futures, json, os, re, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
 BIN = os.path.abspath(sys.argv[1])
 HOME = Path.home()
-ORACLE = os.environ.get("KICAD_ORACLE_CLI", str(HOME / ".backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli"))
+ORACLE = os.environ.get("KICAD_ORACLE_CLI", str(HOME / ".backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5/bin/kicad-cli"))
 ROOT = Path(__file__).resolve().parents[2]
 QA = Path(os.environ.get("KICAD_QA", ROOT / ".ref/Backplane_KiCad/qa/data"))
 WORK = Path(os.environ.get("KICAD_BOARDS") or Path.home() / "Documents/kicad-boards")
@@ -90,6 +92,41 @@ def check_loss(src, folder, env, want, linked, alone):
     return src, True, bad, lossy[4] != was
 
 
+ZONE = re.compile(rb"(?ms)^\t\(zone\n.*?^\t\)$")
+EMPTY_FILES = re.compile(rb"(?m)^\t+\(embedded_files\)\n")
+UUID = re.compile(rb"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+
+
+def follows_11(reference, actual, folder, *, random_ids=False):
+    """Keep 17.4's entire zone records. Only 11 decides their order."""
+    cli = os.environ.get("KICAD_11_CLI")
+    if not cli or reference.suffix != ".kicad_pcb":
+        return False
+    expected = reference.read_bytes()
+    if random_ids:
+        expected, actual = (UUID.sub(b"UUID", data) for data in (expected, actual))
+    if sorted(ZONE.findall(expected)) != sorted(ZONE.findall(actual)):
+        return False
+    if ZONE.sub(b"ZONE", EMPTY_FILES.sub(b"", expected)) != ZONE.sub(b"ZONE", actual):
+        return False
+    folder.mkdir()
+    copy = folder / reference.name
+    shutil.copyfile(reference, copy)
+    subprocess.run([cli, "pcb", "upgrade", "--force", copy], capture_output=True, check=True)
+    latest = copy.read_bytes()
+    if EMPTY_FILES.search(latest):
+        return False
+    if random_ids:
+        latest = UUID.sub(b"UUID", latest)
+    # KiCad 11 omits fill settings on keepouts. Identify zones by their
+    # layer, net, UUID when present, and complete outline coordinates.
+    def keys(board):
+        return [tuple(re.findall(rb"(?m)^\t+\((?:net|layers?|name|priority|uuid|xy) .*?$", z))
+                for z in ZONE.findall(board)]
+    order = keys(latest)
+    return len(set(order)) == len(order) and keys(actual) == order
+
+
 def check(args):
     i, src, tmp = args
     base = {k: v for k, v in os.environ.items() if not k.startswith("BLOOD_KICAD")}
@@ -98,6 +135,10 @@ def check(args):
     alone = run(BIN, src, tmp / f"{i}n", base | {"BLOOD_KICAD_NO_BRIDGE": "1"})
     if LOSS in alone[2]: return check_loss(src, tmp / f"{i}l", base, want, linked, alone)
     bad = [n for n, a, b in zip(("status", "stdout", "stderr", "file"), want, linked) if a != b]
+    if bad == ["file"] and not want[0] and alone[:4] == linked[:4]:
+        if follows_11(tmp / f"{i}o" / src.name, alone[4], tmp / f"{i}latest", random_ids=True):
+            print(f"{src.name}: KiCad 11 serialization verified")
+            return src, True, [], alone[4] != src.read_bytes()
     untouched = alone[4] == src.read_bytes()
     if not untouched and alone[0]: bad.append("failed upgrade changed the input")
     # Exit 2 is what we leave to KiCad. Anything else, a refusal too, is our own answer and must be the same.
@@ -137,6 +178,10 @@ def check_force(args):
         def drops(data):
             return [z for z in re.findall(rb"(?ms)^\t\(zone\n.*?^\t\)$", data) if b"(teardrop\n" in z]
         if drops(after[0]) != drops(after[1]): bad.append("--force teardrops differ")
+    if bad in (["--force writes another file"], ["--force teardrops differ"]):
+        if follows_11(out[0], after[1], tmp / f"{i}flatest"):
+            print(f"{src.name}: KiCad 11 forced zone order verified")
+            bad.clear()
     return src, True, bad, False
 
 

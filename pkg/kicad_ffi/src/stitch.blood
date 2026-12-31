@@ -1,0 +1,70 @@
+namespace kicad_ffi
+
+/// stitch.update: an area worked out again, as KiCad does on Rebuild, after a fill and after a change: the vias to
+/// write and to delete, the area with its new members, and the zones to pour again. Reads only.
+@derive(std.Json)
+priv struct RestitchRequest {
+    project: str = ""
+    dru: str = ""
+    base_seq: u64
+    /// The area as it is to be. The board has it as it was, or not at all.
+    area: str
+    how: pcbnew.zone_board.StitchHow
+}
+
+@derive(std.Json)
+priv struct RestitchReply {
+    base_seq: u64
+    change: pcbnew.zone_board.StitchChange
+}
+
+priv fn stage_restitch(mut s: Session, input: str, mut board_out: Vec<pcbnew.board.Board>, mut raw_out: Vec<str>,
+                       mut out: [u8], mut needed: u64) -> i32 needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    let req = std.json.decode<RestitchRequest>(input) catch { std.json.Bad { .. } => return E_PARSE }
+    if req.base_seq != kicad_doc.sequence(s.source.doc) { return E_STALE }
+    let area = kicad_sexpr.tree(req.area) catch { kicad_sexpr.Bad { .. } => { return E_PARSE } }
+    let .Some(ask) = pcbnew.zone_board.stitching_of(area) else { return E_INVALID }
+    if ask.pitch <= 0 || ask.size <= 0 || ask.drill <= 0 || ask.drill >= ask.size { return E_INVALID }
+    let code = ensure_board(mut s, false)
+    if code != OK { return code }
+    if s.routing[0].refill_key == "restitch:${input}" {
+        return copy_bytes(s.routing[0].refill_payload, mut out, mut needed)
+    }
+    let status = configure_refill(mut s.routing[0], RefillRequest { project: move req.project, dru: move req.dru,
+        base_seq: req.base_seq, layer: "F.Cu", uuids: [] })
+    if status != OK { return status }
+    let board = s.routing[0].refill_rules[0].board.clone()
+    let raw = kicad_doc.render(s.source) catch { _ => return E_PARSE }
+    kicad_plot.pour_letters(mut board, raw, kicad_cli.plot.places_here())
+    board_out.push(move board)
+    raw_out.push(move raw)
+    OK
+}
+
+/// New vias get new identities, so what is worked out is kept until the caller has it.
+priv fn finish_restitch(doc: u64, input: str, board: pcbnew.board.Board, raw: str, mut out: [u8], mut needed: u64) -> i32
+    needs { std.sys.Random, std.tasks.Tasks } {
+    let req = std.json.decode<RestitchRequest>(input) catch { std.json.Bad { .. } => return E_PARSE }
+    let .Some(change) = pcbnew.zone_board.stitch_update(board, raw, req.project, req.dru, req.area, req.how) else { return E_INVALID }
+    keep_answer(doc, req.base_seq, "restitch:${input}", std.json.encode(RestitchReply { base_seq: req.base_seq, change: move change }), mut out, mut needed)
+}
+
+/// Hands out an answer if the document is still the one it is about, and keeps it where it did not fit.
+priv fn keep_answer(doc: u64, seq: u64, key: str, move payload: str, mut out: [u8], mut needed: u64) -> i32 {
+    let held = match std.hot.try_box_lease<Session>(doc, KEY) {
+        .Claimed(p) => move p,
+        .Invalid => return E_HANDLE,
+        .Busy => return E_BUSY,
+    }
+    let (lease, s) = move held
+    let code = if seq != kicad_doc.sequence(s.source.doc) { E_STALE } else {
+        let rc = copy_bytes(payload, mut out, mut needed)
+        if rc == E_SMALL && !s.routing.is_empty() && s.routing[0].seq == seq {
+            s.routing[0].refill_payload = move payload
+            s.routing[0].refill_key = key.clone()
+        }
+        rc
+    }
+    std.hot.box_restore(move lease, move s)
+    code
+}

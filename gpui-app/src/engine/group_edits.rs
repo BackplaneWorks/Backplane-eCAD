@@ -13,6 +13,12 @@ pub(crate) enum GroupOp {
     Group(Vec<u64>, Option<u64>),
     Ungroup(Vec<u64>, Option<u64>),
     Add(Vec<u64>, Option<u64>),
+    /// Explicit target+member add for `common.Groups.selectNewGroupMember`, permitting nesting
+    /// another group into `group_id` while refusing ancestor cycles.
+    AddMember {
+        group_id: u64,
+        member_id: u64,
+    },
     Remove(Vec<u64>, Option<u64>),
     /// Step 3b: Create a new linked design block group (`"Group Items"`).
     DesignBlockCreate {
@@ -406,7 +412,7 @@ pub(crate) fn plan_remove_from_group(
 }
 
 impl Doc {
-    fn existing_group_map(&self) -> R<(HashMap<String, Sexpr>, HashMap<String, Raw>)> {
+    pub(super) fn existing_group_map(&self) -> R<(HashMap<String, Sexpr>, HashMap<String, Raw>)> {
         let mut exprs = HashMap::new();
         let mut raws = HashMap::new();
         for &raw in &self.items {
@@ -463,15 +469,22 @@ impl Doc {
     fn top_level_uuids(&self, ids: &[u64]) -> (Vec<String>, bool) {
         let mut uuids = Vec::new();
         let mut any_locked = false;
-        for &id in ids {
-            let Ok(raw) = self.get(id) else { continue };
-            if raw.parent != KB_NONE || (raw.uuid_hi, raw.uuid_lo) == (0, 0) {
-                continue;
+        let ids = self.promote_table_cells(ids).unwrap_or_else(|_| ids.to_vec());
+        for id in ids {
+            if let Ok(raw) = self.get(id) {
+                if raw.parent != KB_NONE || (raw.uuid_hi, raw.uuid_lo) == (0, 0) {
+                    continue;
+                }
+                if raw.flags & KB_FLAG_LOCKED != 0 {
+                    any_locked = true;
+                }
+                uuids.push(uuid_text(raw.uuid_hi, raw.uuid_lo));
+            } else if let Some((hi, lo)) = self.groups.sch_uuid(id) {
+                if self.groups.sch_locked(id).unwrap_or(false) {
+                    any_locked = true;
+                }
+                uuids.push(uuid_text(hi, lo));
             }
-            if raw.flags & KB_FLAG_LOCKED != 0 {
-                any_locked = true;
-            }
-            uuids.push(uuid_text(raw.uuid_hi, raw.uuid_lo));
         }
         (uuids, any_locked)
     }
@@ -499,7 +512,7 @@ impl Doc {
             entered_uuid.as_deref(),
             any_locked,
             self.kind == KB_DOC_BOARD,
-            uuid().arg(0),
+            uuid().text(),
         )?;
         Ok(Self::plan_to_batch(plan, &raws))
     }
@@ -517,6 +530,14 @@ impl Doc {
         let (uuids, _) = self.top_level_uuids(ids);
         let entered_uuid = entered.and_then(|id| self.uuid(id).ok());
         let plan = plan_add_to_group(&exprs, &uuids, entered_uuid.as_deref())?;
+        Ok(Self::plan_to_batch(plan, &raws))
+    }
+
+    pub(super) fn add_group_member(&self, group_id: u64, member_id: u64) -> R<Batch> {
+        let (exprs, raws) = self.existing_group_map()?;
+        let target_uuid = self.uuid(group_id)?;
+        let member_uuid = self.uuid(member_id)?;
+        let plan = plan_add_group_member(&exprs, &target_uuid, &member_uuid)?;
         Ok(Self::plan_to_batch(plan, &raws))
     }
 
@@ -925,6 +946,61 @@ pub(crate) fn plan_design_block_extend_group(
     }
     plan.put.push(updated);
     Ok(plan)
+}
+
+/// Explicit target+member add for `common.Groups.selectNewGroupMember`
+/// (`common/dialogs/dialog_group_properties.cpp:154`):
+/// - Permits adding a loose item or nesting another group `member_uuid` into `target_uuid`.
+/// - Refuses if `member_uuid` is `target_uuid` or already directly/transitively inside `target_uuid`.
+/// - Refuses if `member_uuid` is an ancestor group of `target_uuid` with KiCad's message
+///   `"Cannot add this group because it already contains the current group."`.
+/// - Detaches `member_uuid` from any previous parent group (preserving its leaves if it is a
+///   group, and dissolving an emptied old parent) while preserving `target_uuid`'s metadata.
+pub(crate) fn plan_add_group_member(
+    existing_groups: &HashMap<String, Sexpr>,
+    target_uuid: &str,
+    member_uuid: &str,
+) -> Result<GroupPlan, String> {
+    if !existing_groups.contains_key(target_uuid) {
+        return Err("Target group no longer exists.".into());
+    }
+    if member_uuid.is_empty() {
+        return Err("Selected item has no UUID.".into());
+    }
+    if member_uuid == target_uuid {
+        return Err("Item is already in the group.".into());
+    }
+    let mut parent_of: HashMap<String, String> = HashMap::new();
+    for (g_uuid, g_node) in existing_groups {
+        for m in member_uuids(g_node) {
+            parent_of.insert(m, g_uuid.clone());
+        }
+    }
+    // Ancestor cycle check: walk upward from target_uuid.
+    let mut cur = parent_of.get(target_uuid).map(String::as_str);
+    let mut seen = HashSet::new();
+    while let Some(p) = cur {
+        if p == member_uuid {
+            return Err("Cannot add this group because it already contains the current group.".into());
+        }
+        if !seen.insert(p) {
+            break;
+        }
+        cur = parent_of.get(p).map(String::as_str);
+    }
+    // Already-contained check: walk upward from member_uuid.
+    let mut cur = parent_of.get(member_uuid).map(String::as_str);
+    let mut seen = HashSet::new();
+    while let Some(p) = cur {
+        if p == target_uuid {
+            return Err("Item is already in the group.".into());
+        }
+        if !seen.insert(p) {
+            break;
+        }
+        cur = parent_of.get(p).map(String::as_str);
+    }
+    plan_design_block_extend_group(existing_groups, target_uuid, "", &[member_uuid.to_owned()])
 }
 
 /// Snapshot of a single group's editable properties (`common/dialogs/dialog_group_properties.cpp`).
@@ -1934,5 +2010,166 @@ mod tests {
         let mut ms = member_uuids(g_rest);
         ms.sort();
         assert_eq!(ms, vec![u_wa.to_string(), u_ja.to_string()]);
+    }
+
+    #[test]
+    fn group_op_group_creates_valid_uuid_group_and_undoes_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("group_create.kicad_pcb");
+        let u1 = "11111111-1111-4111-8111-111111111101";
+        let u2 = "11111111-1111-4111-8111-111111111102";
+        let src = format!(
+            r#"(kicad_pcb
+  (version 20261031)
+  (generator "pcbnew")
+  (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (37 "F.SilkS" user))
+  (net 0 "")
+  (gr_line (start 0 0) (end 10 0) (stroke (width 0.2) (type solid)) (layer "F.SilkS") (uuid "{u1}"))
+  (gr_line (start 0 5) (end 10 5) (stroke (width 0.2) (type solid)) (layer "F.SilkS") (uuid "{u2}"))
+)
+"#
+        );
+        std::fs::write(&path, &src).unwrap();
+        let mut doc = crate::engine::Document::open(&path).unwrap();
+        let before = doc.text().unwrap();
+        let id1 = doc.find(u1).unwrap();
+        let id2 = doc.find(u2).unwrap();
+        let created = doc.group_op(GroupOp::Group(vec![id1, id2], None)).unwrap();
+        assert!(!created.is_empty());
+        let after = doc.text().unwrap();
+        let parsed = crate::editors::sexpr::parse(&after).unwrap();
+        let grp = parsed.all("group").next().expect("expected new group");
+        let gu = group_uuid(grp).expect("expected non-empty group UUID");
+        assert_eq!(gu.len(), 36, "expected standard UUID, got {gu:?}");
+        let mut ms = member_uuids(grp);
+        ms.sort();
+        assert_eq!(ms, vec![u1.to_string(), u2.to_string()]);
+
+        doc.undo().unwrap();
+        assert_eq!(doc.text().unwrap(), before);
+    }
+
+    #[test]
+    fn plan_add_group_member_nests_sibling_group_refuses_ancestor_and_existing() {
+        let mut groups = HashMap::new();
+        groups.insert(
+            "P".into(),
+            crate::editors::sexpr::parse(r#"(group "P" (uuid "P") (members "G" "H"))"#).unwrap(),
+        );
+        groups.insert(
+            "G".into(),
+            crate::editors::sexpr::parse(
+                r#"(group "G" (uuid "G") (locked yes) (lib_id "Lib:Blk") (members "a1" "a2"))"#,
+            )
+            .unwrap(),
+        );
+        groups.insert(
+            "H".into(),
+            crate::editors::sexpr::parse(r#"(group "H" (uuid "H") (members "b1" "b2"))"#).unwrap(),
+        );
+
+        // Nest sibling H into G: P becomes {G}, G gains H (preserving metadata), H keeps b1,b2.
+        let plan = plan_add_group_member(&groups, "G", "H").unwrap();
+        assert!(plan.gone_uuids.is_empty());
+        let p_out = plan
+            .put
+            .iter()
+            .find(|n| group_uuid(n).as_deref() == Some("P"))
+            .expect("P must be updated");
+        assert_eq!(member_uuids(p_out), vec!["G".to_string()]);
+        let g_out = plan
+            .put
+            .iter()
+            .find(|n| group_uuid(n).as_deref() == Some("G"))
+            .expect("G must be updated");
+        let mut g_mem = member_uuids(g_out);
+        g_mem.sort();
+        assert_eq!(g_mem, vec!["H".to_string(), "a1".to_string(), "a2".to_string()]);
+        assert_eq!(g_out.arg(0), "G");
+        assert!(g_out.flag("locked"));
+        assert_eq!(g_out.get("lib_id").map(|n| n.arg(0)).as_deref(), Some("Lib:Blk"));
+        // H itself is not rewritten or stripped of its leaves.
+        assert!(plan.put.iter().all(|n| group_uuid(n).as_deref() != Some("H")));
+
+        // Ancestor cycle: adding P into G must fail with KiCad's exact message.
+        let err = plan_add_group_member(&groups, "G", "P").unwrap_err();
+        assert_eq!(
+            err,
+            "Cannot add this group because it already contains the current group."
+        );
+
+        // Already-contained direct member and self must fail.
+        assert!(plan_add_group_member(&groups, "G", "a1").unwrap_err().contains("already in the group"));
+        assert!(plan_add_group_member(&groups, "G", "G").unwrap_err().contains("already in the group"));
+        // Indirect descendant (b1 inside H inside P) is already in P.
+        assert!(plan_add_group_member(&groups, "P", "b1").unwrap_err().contains("already in the group"));
+    }
+
+    #[test]
+    fn schematic_groups_are_read_promoted_and_accept_add_member_with_undo() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sch_groups.kicad_sch");
+        let u_w1 = "22222222-2222-4222-8222-222222222201";
+        let u_w2 = "22222222-2222-4222-8222-222222222202";
+        let u_w3 = "22222222-2222-4222-8222-222222222203";
+        let u_g1 = "22222222-2222-4222-8222-222222222210";
+        let src = format!(
+            r#"(kicad_sch
+  (version 20250114)
+  (generator "eeschema")
+  (generator_version "10.0")
+  (uuid "00000000-0000-4000-8000-000000000009")
+  (paper "A4")
+  (lib_symbols)
+  (wire (pts (xy 10 10) (xy 20 10)) (stroke (width 0) (type default)) (uuid "{u_w1}"))
+  (wire (pts (xy 10 20) (xy 20 20)) (stroke (width 0) (type default)) (uuid "{u_w2}"))
+  (wire (pts (xy 10 30) (xy 20 30)) (stroke (width 0) (type default)) (uuid "{u_w3}"))
+  (group "G1" (uuid "{u_g1}") (members "{u_w1}" "{u_w2}"))
+)
+"#
+        );
+        std::fs::write(&path, &src).unwrap();
+        let mut doc = crate::engine::Document::open(&path).unwrap();
+        let before = doc.text().unwrap();
+        let w1 = doc.find(u_w1).unwrap();
+        let w2 = doc.find(u_w2).unwrap();
+        let w3 = doc.find(u_w3).unwrap();
+
+        // Clicking a single member promotes to the whole schematic group.
+        let mut promoted = doc.promote_in_group(&[w1], None).unwrap();
+        promoted.sort_unstable();
+        let mut expected = vec![w1, w2];
+        expected.sort_unstable();
+        assert_eq!(promoted, expected, "schematic group click must promote to all members");
+
+        // Enter Group / Pick New Group Member resolves the schematic group ID, and `find(uuid)`
+        // round-trips it while live.
+        let gid = doc.enter_group_target(&[w1, w2], None).unwrap().expect("must find G1");
+        assert_eq!(doc.find(u_g1).unwrap(), gid);
+        assert_eq!(doc.uuid(gid).unwrap(), u_g1);
+        assert!(doc.is_group(gid).unwrap());
+        assert_eq!(doc.direct_parent_group(gid).unwrap(), None);
+        assert_eq!(doc.child_group_in(w1, None).unwrap(), Some(gid));
+
+        // Add loose wire w3 into schematic group G1 via AddMember.
+        doc.group_op(GroupOp::AddMember { group_id: gid, member_id: w3 }).unwrap();
+        assert_eq!(doc.find(u_g1).unwrap(), gid);
+        let mut leaves = doc.group_leaves(&[gid]).unwrap();
+        leaves.sort_unstable();
+        let mut expected3 = vec![w1, w2, w3];
+        expected3.sort_unstable();
+        assert_eq!(leaves, expected3, "G1 must now include w3");
+
+        // Ungrouping removes G1 so `find(u_g1)` must refuse it even though `stable` retains keys;
+        // Undo restores G1 with the same `gid`.
+        doc.group_op(GroupOp::Ungroup(vec![w1, w2, w3], None)).unwrap();
+        assert!(doc.find(u_g1).is_err(), "ungrouped schematic group must not be found");
+        doc.undo().unwrap();
+        assert_eq!(doc.find(u_g1).unwrap(), gid);
+
+        // Second Undo restores exact original schematic text.
+        doc.undo().unwrap();
+        assert_eq!(doc.text().unwrap(), before);
+        assert_eq!(doc.find(u_g1).unwrap(), gid);
     }
 }

@@ -34,6 +34,8 @@ pub(super) struct Pin {
     pub(super) length: f64,
     pub(super) hidden: bool,
     pub(super) at: XY,
+    /// Its symbol-local position in nanometres (for aligning corresponding pins across units).
+    pub(super) local: [i64; 2],
     /// Which way a wire leaves it.
     pub(super) away: XY,
     /// Part of every unit.
@@ -99,7 +101,7 @@ pub(super) fn pins(library: &Sexpr, symbol: &Sexpr, unit: u32) -> Vec<Pin> {
             let chosen = symbol.all("pin").find(|p| p.arg(0) == number).map(|p| word(p, "alternate")).filter(|a| !a.is_empty());
             let other = chosen.and_then(|c| pin.all("alternate").find(|a| a.arg(0) == c));
             let shown = other.map_or_else(|| word(pin, "name"), |a| a.arg(0));
-            out.push(Pin { numbers: stacked(&word(pin, "number")), number: word(pin, "number"), name: word(pin, "name"), kind: other.map_or(pin.arg(0), |a| a.arg(1)), shown: if shown == "~" { String::new() } else { shown }, length: word(pin, "length").parse().unwrap_or(0.), hidden: pin.flag("hide"), at: transform_pin(at, angle, mx, my, p), away, common: its_unit == 0, names });
+            out.push(Pin { numbers: stacked(&word(pin, "number")), number: word(pin, "number"), name: word(pin, "name"), kind: other.map_or(pin.arg(0), |a| a.arg(1)), shown: if shown == "~" { String::new() } else { shown }, length: word(pin, "length").parse().unwrap_or(0.), hidden: pin.flag("hide"), at: transform_pin(at, angle, mx, my, p), local: [(p[0] * 1e6).round() as i64, (p[1] * 1e6).round() as i64], away, common: its_unit == 0, names });
         }
     }
     out
@@ -155,6 +157,8 @@ struct Name {
 struct Wire {
     names: Vec<Name>,
     bus: bool,
+    /// Non-bus connected component (wires + labels + sheet pins, before netlist bus merging).
+    non_bus: usize,
     /// The symbol copy, its pin and the pin's number.
     pins: Vec<(usize, usize, String)>,
 }
@@ -278,6 +282,10 @@ fn read(sheets: &Sheets, tree: &HierarchyTree, copies: &[Copy], nodes: &Nets) ->
     for (a, b) in same {
         nets.join(a, b);
     }
+    let mut without_bus = nets.clone();
+    for (&i, wire) in &mut out.wires {
+        wire.non_bus = without_bus.of(i);
+    }
     // The netlist knows of buses and whatever else joins them.
     let mut listed: BTreeMap<&str, usize> = BTreeMap::new();
     for (&i, wire) in &out.wires {
@@ -318,14 +326,18 @@ impl Wire {
 /// How these wires of one net come to be called `new`, or why they do not.
 fn rename(wires: &[&Wire], whole: bool, old: &str, new: &str, copies: &[Copy]) -> Result<Rename, String> {
     let names = || wires.iter().flat_map(|w| &w.names);
-    if wires.iter().any(|w| w.bus) {
-        return Err("it is part of a bus. Change the bus by hand".into());
-    }
     if names().any(|n| n.kind == Kind::Power && (n.text == old || !whole)) {
         return Err("a power symbol names it. Change the symbol by hand".into());
     }
     if !whole && names().any(|n| n.kind == Kind::Way) {
         return Err("only a part of it changes, and that part runs through sheets. Change it by hand".into());
+    }
+    // Never split a net that is only held together across wires/sheets by a bus (e.g. a
+    // hierarchical bus like TVRAM[0..7] or DQ[0..31]): renaming its labels would take it out of
+    // the bus and disconnect the circuit.
+    let non_bus_components: BTreeSet<usize> = wires.iter().filter(|w| !w.pins.is_empty()).map(|w| w.non_bus).collect();
+    if non_bus_components.len() > 1 {
+        return Err("it is part of a bus. Change the bus by hand".into());
     }
     let mut out = Rename { old: old.into(), new: new.into(), places: vec![], fresh: None };
     for n in names().filter(|n| n.text == old) {
@@ -333,6 +345,9 @@ fn rename(wires: &[&Wire], whole: bool, old: &str, new: &str, copies: &[Copy]) -
     }
     if !out.places.is_empty() {
         return Ok(out);
+    }
+    if wires.iter().any(|w| w.bus) {
+        return Err("it is part of a bus. Change the bus by hand".into());
     }
     if names().any(|n| n.text.contains("${")) {
         return Err("a text variable names it".into());

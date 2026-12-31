@@ -1,0 +1,138 @@
+namespace pcbnew.drc
+
+// What KiCad 11.0.0-rc1 changed after 10.99.0-bp.17.4. Expected answers are KiCad 11's; test/parity/upstream_cases.py compares boards.
+
+const UPSTREAM: str = r#"(kicad_pcb (version 20261031) (general (thickness 1.6)) (paper "A4")
+    (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (1 "F.Mask" user) (3 "B.Mask" user) (5 "F.SilkS" user) (7 "B.SilkS" user) (35 "F.Fab" user) (25 "Edge.Cuts" user)) (setup (pad_to_mask_clearance 0))
+    (gr_rect (start 0 0) (end 40 40) (stroke (width 0.05) (type solid)) (fill no) (layer "Edge.Cuts") (uuid "edge"))
+    BODY)"#
+
+const PLAIN: str = r#"{"net_settings":{"meta":{"version":5},"classes":[{"name":"Default","clearance":0.2}]},"board":{"design_settings":{"defaults":{},"rules":{"min_text_height":0.8,"min_text_thickness":0.08}}}}"#
+
+priv fn told_of(body: str, dru: str, kind: str, project: str = "") -> Vec<str> needs { std.tasks.Tasks } fails { pcbnew.board.Bad, std.json.Bad } {
+    let b = pcbnew.board.parse(UPSTREAM.replace("BODY", body))?
+    let settings = if project.is_empty() { PLAIN } else { project }
+    pcbnew.board.read_project(mut b, settings)?
+    let s = prepare(mut b, settings, dru)
+    let out: Vec<str> = []
+    let report = check(s, b, .None)
+    for v in report.found {
+        if v.kind != kind { continue }
+        let text = ""
+        for i in v.items { text = if text.is_empty() { b.items[i].uuid.clone() } else { "$text ${b.items[i].uuid}" } }
+        out.push(text)
+    }
+    out.sort()
+    out
+}
+
+const FREE_PAD: str = r#"(footprint "l:x" (layer "F.Cu") (uuid "f") (at 20 20)
+        (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask") (net "unconnected-(U1-Pad1)") (pintype "free") (uuid "p")))
+    (footprint "l:x" (layer "F.Cu") (uuid "g") (at 15 20) (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask") (net "A") (uuid "pa")))
+    (footprint "l:x" (layer "F.Cu") (uuid "h") (at 25 20) (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask") (net "B") (uuid "pb")))
+    (segment (start 15 20) (end 20 20) (width 0.2) (layer "F.Cu") (net "A") (uuid "t1"))"#
+
+test "a free pad is on the net of the first track that touches it, and shorts with others" {
+    provide { std.tasks.PoolTasks } {
+        // Past the pad on the net it has taken, without touching it.
+        let near = r#"(segment (start 19 20.7) (end 21 20.7) (width 0.2) (layer "F.Cu") (net "NET") (uuid "t2"))"#
+        assert told_of("$FREE_PAD ${near.replace("NET", "A")}", "", "clearance")?.is_empty()
+        assert told_of("$FREE_PAD ${near.replace("NET", "B")}", "", "clearance")?.len() == 1
+        let far = r#"(segment (start 20.3 20) (end 25 20) (width 0.2) (layer "F.Cu") (net "B") (uuid "t3"))"#
+        assert told_of(FREE_PAD, "", "shorting_items")?.is_empty()
+        assert told_of("$FREE_PAD $far", "", "shorting_items")?.len() == 1
+    }
+}
+
+test "a track moved off a free pad and back checks as the whole board does" {
+    // Two more of net A pass the pad without touching it, and one of net B touches it.
+    let rest = r#"(segment (start 20.3 20) (end 25 20) (width 0.2) (layer "F.Cu") (net "B") (uuid "t3"))
+        (segment (start 19 20.7) (end 21 20.7) (width 0.2) (layer "F.Cu") (net "A") (uuid "t4"))"#
+    let on = UPSTREAM.replace("BODY", "$FREE_PAD $rest")
+    let off = on.replace("(end 20 20) (width", "(end 18 20) (width")
+    assert on != off
+    provide { std.tasks.PoolTasks } {
+        assert edit_agrees(on, off, "t1", false)
+        assert edit_agrees(off, on, "t1", false)
+    }
+}
+
+test "lettering and silkscreen beside the board go unchecked, and all of what reaches onto it is" {
+    provide { std.tasks.PoolTasks } {
+        let text = r#"(gr_text "Ab" (at X 20 0) (layer "F.SilkS") (uuid "s") (effects (font (size 0.3 0.3) (thickness 0.02)) (justify mirror)))"#
+        for (x, there) in [("20", true), ("40", true), ("60", false)] {
+            for kind in ["line_width", "text_height", "mirrored_text_on_front_layer"] {
+                assert told_of(text.replace("X", x), "", kind)?.is_empty() == !there
+            }
+        }
+        let pads = r#"(gr_line (start 20 10) (end 60 10) (stroke (width 0.2) (type solid)) (layer "F.SilkS") (uuid "on"))
+            (gr_line (start 45 20) (end 60 20) (stroke (width 0.2) (type solid)) (layer "F.SilkS") (uuid "off"))
+            (footprint "l:x" (layer "F.Cu") (uuid "f") (at 50 10) (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask") (net "A") (uuid "p1")) (pad "2" smd rect (at 0 10) (size 1 1) (layers "F.Cu" "F.Mask") (net "A") (uuid "p2")))"#
+        assert told_of(pads, "", "silk_over_copper")? == ["on p1"]
+    }
+}
+
+test "a creepage path goes round a slot that is an ellipse" {
+    provide { std.tasks.PoolTasks } {
+        let body = r#"SLOT (segment (start 17 18) (end 17 22) (width 0.2) (layer "F.Cu") (net "A") (uuid "a")) (segment (start 23 18) (end 23 22) (width 0.2) (layer "F.Cu") (net "B") (uuid "b"))"#
+        let slot = r#"(gr_ellipse (center 20 20) (major_radius R) (minor_radius 0.6) (rotation_angle 90) (stroke (width 0.05) (type solid)) (fill no) (layer "Edge.Cuts") (uuid "e"))"#
+        let dru = "(version 1) (rule c (constraint creepage (min MINmm)))"
+        // 5.8 mm straight across, 5.883 mm round the end of the slot, and too far round a long one.
+        assert told_of(body.replace("SLOT", slot.replace("R", "2.5")), dru.replace("MIN", "5.9"), "creepage")?.len() == 1
+        assert told_of(body.replace("SLOT", slot.replace("R", "2.5")), dru.replace("MIN", "5.85"), "creepage")?.is_empty()
+        assert told_of(body.replace("SLOT", slot.replace("R", "9")), dru.replace("MIN", "8"), "creepage")?.is_empty()
+    }
+}
+
+test "a fill with no net is not isolated copper" {
+    provide { std.tasks.PoolTasks } {
+        let zone = r#"(zone NET (layer "F.Cu") (uuid "z") (connect_pads (clearance 0.3)) (min_thickness 0.2) (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.3))
+            (polygon (pts (xy 1 1) (xy 39 1) (xy 39 39) (xy 1 39))) (filled_polygon (layer "F.Cu") (pts (xy 1 1) (xy 39 1) (xy 39 39) (xy 1 39))))"#
+        assert told_of(zone.replace("NET", ""), "", "isolated_copper")?.is_empty()
+        assert told_of(zone.replace("NET", "(net \"A\")"), "", "isolated_copper")? == ["z"]
+    }
+}
+
+test "a via of a net class whose drill is 0 has no hole to speak of" {
+    provide { std.tasks.PoolTasks } {
+        let via = r#"(via (at 20 20) (size 0) (drill 0) (layers "F.Cu" "B.Cu") (net "A") (uuid "v"))"#
+        let project = r#"{"net_settings":{"meta":{"version":5},"classes":[{"name":"Default","via_drill":DRILL}]},"board":{"design_settings":{"rules":{"min_through_hole_diameter":0.1}}}}"#
+        assert told_of(via, "", "drill_out_of_range", project.replace("DRILL", "0.0"))? == ["v"]
+        assert told_of(via, "", "drill_out_of_range", project.replace("DRILL", "0.3"))?.is_empty()
+    }
+}
+
+/// Four layers with a through via `v`, a through pad `p`, a via `b` from the front to In1 and one `d` drilled off from the back.
+priv fn told_on_layers(dru: str, kind: str) -> Vec<str> needs { std.tasks.Tasks } fails { pcbnew.board.Bad, std.json.Bad } {
+    let text = UPSTREAM.replace("(2 \"B.Cu\" signal)", "(4 \"In1.Cu\" signal) (6 \"In2.Cu\" signal) (2 \"B.Cu\" signal)").replace("BODY", r#"
+        (via (at 10 10) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "A") (uuid "v"))
+        (via blind (at 14 10) (size 0.6) (drill 0.3) (layers "F.Cu" "In1.Cu") (net "A") (uuid "b"))
+        (via (at 18 10) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (backdrill (size 0.5) (layers "B.Cu" "In2.Cu")) (net "A") (uuid "d"))
+        (footprint "l:x" (layer "F.Cu") (uuid "f") (at 10 20) (pad "1" thru_hole circle (at 0 0) (size 0.6 0.6) (drill 0.3) (layers "*.Cu" "*.Mask") (net "A") (uuid "p")))"#)
+    let b = pcbnew.board.parse(text)?
+    pcbnew.board.read_project(mut b, PLAIN)?
+    let s = prepare(mut b, PLAIN, "(version 1) $dru")
+    let out: Vec<str> = []
+    let report = check(s, b, .None)
+    for v in report.found { if v.kind == kind { out.push("${b.items[v.items[0]].uuid} ${v.layer} ${v.severity}") } }
+    out.sort()
+    out
+}
+
+test "a rule for one layer holds for through vias and pads that have copper there" {
+    provide { std.tasks.PoolTasks } {
+        assert told_on_layers("(rule r (layer \"B.Cu\") (constraint via_diameter (min 0.7mm)))", "via_diameter")? == ["v 2 error"]
+        assert told_on_layers("(rule r (layer inner) (constraint via_diameter (min 0.7mm)))", "via_diameter")? == ["b 4 error", "d 4 error", "v 4 error"]
+        assert told_on_layers("(rule r (layer \"In2.Cu\") (constraint annular_width (min 0.2mm)))", "annular_width")? == ["p 6 error", "v 6 error"]
+        assert told_on_layers("(rule r (layer \"B.Cu\") (constraint assertion \"A.Type == 'Text'\"))", "assertion_failure")? == ["d 2 error", "p 2 error", "v 2 error"]
+    }
+}
+
+test "of the rules of several layers the gravest breach is told, once" {
+    provide { std.tasks.PoolTasks } {
+        let rules = r#"(rule f (layer "F.Cu") (constraint via_diameter (min 0.9mm)) FRONT) (rule b (layer "B.Cu") (constraint via_diameter (min 0.8mm)) BACK)"#
+        assert told_on_layers(rules.replace("FRONT", "(severity warning)").replace("BACK", ""), "via_diameter")? == ["b 0 warning", "d 0 warning", "v 2 error"]
+        assert told_on_layers(rules.replace("FRONT", "").replace("BACK", "(severity warning)"), "via_diameter")? == ["b 0 error", "d 0 error", "v 0 error"]
+        assert told_on_layers(rules.replace("FRONT", "(severity ignore)").replace("BACK", ""), "via_diameter")? == ["v 2 error"]
+    }
+}

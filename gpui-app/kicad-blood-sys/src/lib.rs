@@ -67,14 +67,22 @@ pub fn use_installed(dir: PathBuf) -> Result<(), String> {
 /// the environment's, beside this program, then the installed one. Never the
 /// user's PATH or a design's folder.
 pub fn runtime_dirs() -> Vec<PathBuf> {
-    let absolute = |name| {
-        std::env::var_os(name)
-            .map(PathBuf::from)
-            .filter(|path: &PathBuf| path.is_absolute())
+    let env_path = |name| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let absolute = |name| env_path(name).filter(|path| path.is_absolute());
+    let resolved_lib = |name| {
+        env_path(name).and_then(|path| {
+            std::fs::canonicalize(&path)
+                .ok()
+                .or_else(|| std::path::absolute(&path).ok())
+        })
     };
     dirs(
-        absolute("BACKPLANE_KICAD_BLOOD").as_deref(),
-        absolute("KICAD_BLOOD_LIB").as_deref(),
+        absolute("BACKPLANE_ECAD")
+            .or_else(|| absolute("BACKPLANE_KICAD_BLOOD"))
+            .as_deref(),
+        resolved_lib("BACKPLANE_ECAD_LIB")
+            .or_else(|| resolved_lib("KICAD_BLOOD_LIB"))
+            .as_deref(),
         std::env::current_exe().ok().as_deref(),
         INSTALLED.read().unwrap_or_else(|e| e.into_inner()).as_deref(),
     )
@@ -87,10 +95,10 @@ fn dirs(
     installed: Option<&Path>,
 ) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
+    dirs.extend(lib.and_then(Path::parent).map(Path::to_owned));
     if let Some(root) = root {
         dirs.extend(["build", "bin", "lib", ""].map(|dir| root.join(dir)));
     }
-    dirs.extend(lib.and_then(Path::parent).map(Path::to_owned));
     if let Some(dir) = exe.and_then(Path::parent) {
         dirs.extend([dir.join("kicad-blood"), dir.to_owned()]);
     }
@@ -107,10 +115,18 @@ pub fn program(name: &str) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
-/// KICAD_BLOOD_LIB overrides both packaged and development locations.
+/// BACKPLANE_ECAD_LIB (or legacy KICAD_BLOOD_LIB) overrides both packaged and development locations.
 fn library_path() -> Result<PathBuf, String> {
-    if let Some(path) = std::env::var_os("KICAD_BLOOD_LIB") {
-        return std::fs::canonicalize(&path).map_err(|e| format!("KICAD_BLOOD_LIB {path:?}: {e}"));
+    if let Some((var, path)) = std::env::var_os("BACKPLANE_ECAD_LIB")
+        .filter(|v| !v.is_empty())
+        .map(|p| ("BACKPLANE_ECAD_LIB", p))
+        .or_else(|| {
+            std::env::var_os("KICAD_BLOOD_LIB")
+                .filter(|v| !v.is_empty())
+                .map(|p| ("KICAD_BLOOD_LIB", p))
+        })
+    {
+        return std::fs::canonicalize(&path).map_err(|e| format!("{var} {path:?}: {e}"));
     }
     let name = libloading::library_filename("kicad_blood");
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -139,7 +155,7 @@ fn library_path() -> Result<PathBuf, String> {
         }
     }
     Err(format!(
-        "Missing {}. Set KICAD_BLOOD_LIB to the Blood shared library.",
+        "Missing {}. Set BACKPLANE_ECAD_LIB to the Backplane-eCAD shared library.",
         adjacent.display()
     ))
 }
@@ -194,7 +210,7 @@ mod tests {
             Some(Path::new("/kicad/1/bin")),
         );
         let want = [
-            "/dev/blood/build", "/dev/blood/bin", "/dev/blood/lib", "/dev/blood/", "/lib",
+            "/lib", "/dev/blood/build", "/dev/blood/bin", "/dev/blood/lib", "/dev/blood/",
             "/app/kicad-blood", "/app", "/kicad/1/bin",
         ];
         assert_eq!(got, want.map(PathBuf::from));
@@ -212,7 +228,11 @@ mod tests {
         use_installed(dir.clone()).unwrap();
         assert_eq!(runtime_dirs().last(), Some(&dir));
         // named, but no library: an error with its path, never a crash
-        if std::env::var_os("KICAD_BLOOD_LIB").is_none() && std::env::var_os("BACKPLANE_KICAD_BLOOD").is_none() {
+        if std::env::var_os("BACKPLANE_ECAD_LIB").is_none()
+            && std::env::var_os("KICAD_BLOOD_LIB").is_none()
+            && std::env::var_os("BACKPLANE_ECAD").is_none()
+            && std::env::var_os("BACKPLANE_KICAD_BLOOD").is_none()
+        {
             assert!(unsafe { load() }.err().unwrap().contains(file.to_str().unwrap()));
         }
         std::fs::remove_dir_all(&dir).unwrap();

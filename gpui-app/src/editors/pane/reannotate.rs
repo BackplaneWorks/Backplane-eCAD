@@ -47,7 +47,7 @@ impl Form {
         self.head("Order, as seen from the side the parts are on");
         self.one(ORDER, ORDERS[0], ORDERS[1..].iter().map(|o| o.to_string()));
         self.one(BY, "the part", ["its reference text".to_owned()]);
-        self.text(GRID, mm(grid));
+        self.text(GRID, tool_options::shown(grid, self.unit));
         self.head("Which parts");
         let chosen = self.numbers.parts.iter().any(|p| self.selected.contains(&p.id));
         let some = ["on the front", "on the back"].into_iter().chain(chosen.then_some("selected now"));
@@ -76,7 +76,11 @@ impl Form {
     fn how(&self) -> Result<Renumber, String> {
         let grid = self.long(GRID)?;
         if !(0. ..=1000.).contains(&grid) {
-            return Err(format!("{GRID}: type a length from 0 to 1000 mm"));
+            return Err(format!(
+                "{GRID}: type a length from {} to {}",
+                tool_options::shown(0., self.unit),
+                tool_options::shown(1000., self.unit),
+            ));
         }
         let side = |[start, prefix, remove]: [&str; 3]| -> Result<Side, String> {
             let from = self.typed(start)?;
@@ -228,5 +232,28 @@ mod tests {
         set(&mut f, KEEP, "MH\r\nR");
         f.settle();
         assert_eq!(f.edit().unwrap_err(), "No part is meant");
+    }
+
+    #[test]
+    fn reannotate_grid_formats_and_validates_in_mm_mil_and_in() {
+        use super::tool_options;
+        use crate::engine::LengthUnit;
+        for (unit, want_shown, too_big) in [
+            (LengthUnit::Mm, "0.254 mm", "1001"),
+            (LengthUnit::Mil, "10 mil", "40000"),
+            (LengthUnit::In, "0.01 in", "40"),
+        ] {
+            let mut f = blank(Kind::Numbers);
+            f.unit = unit;
+            f.numbers = Numbers { parts: vec![part(1, "R2", 0, true), part(2, "R1", 5, true)], ..Default::default() };
+            f.lay_out_numbers(0.254);
+            assert_eq!(f.typed(GRID).unwrap(), want_shown, "unit={unit:?}");
+            assert_eq!(f.how().unwrap().grid, 254_000, "unit={unit:?}");
+            set(&mut f, GRID, &tool_options::shown(1000.0, unit));
+            assert_eq!(f.how().unwrap().grid, 1_000_000_000, "unit={unit:?}");
+            set(&mut f, GRID, too_big);
+            let err = f.how().unwrap_err();
+            assert!(err.contains(&tool_options::shown(1000.0, unit)), "unit={unit:?}: {err}");
+        }
     }
 }

@@ -245,7 +245,7 @@ priv fn via_walk(mut p: Push,mut b: pcbnew.board.Board,mut idx: BoardIndex,v: Vi
         let line = lead_to(r,v.from,to)
         let around = Clearing { occupied:[],gone:Set.new(),any_width:true }
         if line.len() > 1 && !points_clear(mut b,idx,line,r.trace,mut around) {
-            let walks = Walks { held:r.bends.points.clone() }
+            let walks = Walks { held:r.bends.points.clone(),kin:true }
             let .Some(way) = walk_past(mut walks,mut b,idx,line,r.trace,mut around) else { return false }
             line = vertices(tidied(mut b,idx,way,r.line,as_line(r.line,r.trace),at,r.trace,r.bends,mut around))
         }
@@ -485,7 +485,7 @@ priv fn follow_plain(mut b: pcbnew.board.Board,mut idx: BoardIndex,mut trail: Ve
     let sizes = sizes_of(b)
     if !trail.is_empty() && !goes_on(trail[0],sizes,seed,mouse,shove,bend) { trail.clear() }
     if trail.is_empty() {
-        let .Some(t) = trail_of(b,idx,seed,mouse,shove,bend) else { return .None }
+        let .Some(t) = trail_of(mut b,idx,seed,mouse,shove,bend) else { return .None }
         trail.push(move t)
     }
     let out = following(mut trail[0],mut b,mut idx,mouse,work)
@@ -499,7 +499,7 @@ priv fn goes_on(t: Trail,sizes: [u64; 5],seed: u64,mouse: [Point],shove: bool,be
     true
 }
 
-priv fn trail_of(b: pcbnew.board.Board,idx: BoardIndex,seed: u64,mouse: [Point],shove: bool,bend: bool) -> Option<Trail> {
+priv fn trail_of(mut b: pcbnew.board.Board,idx: BoardIndex,seed: u64,mouse: [Point],shove: bool,bend: bool) -> Option<Trail> {
     if seed >= b.items.len() || mouse.is_empty() { return .None }
     let it = b.items[seed].clone()
     if it.kind != .Via || it.locked || it.uuid.is_empty() || !route_member_allowed(b,it.uuid) { return .None }
@@ -509,7 +509,9 @@ priv fn trail_of(b: pcbnew.board.Board,idx: BoardIndex,seed: u64,mouse: [Point],
     for i in 0..64u64 { if pcbnew.board.has(it.layers & pcbnew.board.ALL_CU,i) { v.boxes.push((i,layer_box(b,idx,i))) } }
     let p = pushes(b,idx)
     if bend { p.bent = it.net }
-    .Some(Trail { seed,shove,bend,mouse:[],last:mouse[0],v:move v,p:move p,sizes:sizes_of(b) })
+    let sizes = sizes_of(b)
+    if shove { put_forks(mut p,mut b,idx) }
+    .Some(Trail { seed,shove,bend,mouse:[],last:mouse[0],v:move v,p:move p,sizes })
 }
 
 // Leaves the index as it was, but not what was added to the board.
@@ -528,7 +530,7 @@ priv fn following(mut t: Trail,mut b: pcbnew.board.Board,mut idx: BoardIndex,mou
     let left: Set<u64> = Set.new()
     for k in joint(b,idx,t.v.from,b.items[t.seed].net,b.items[t.seed].layers & pcbnew.board.ALL_CU) { if b.items[k].kind == .Via { let _ = left.insert(k) } }
     let out: Option<ShoveChanges> = if good { all_or_nothing(p,mut b,idx,OwnLine { chain:[],was:[],parts:[],old:[],own:Bends {},holds:Holds {},at:0 },[],left,t.seed) } else { .None }
-    go_to(mut p,mut idx,b,[],[])
+    put_back(mut p,mut idx,b)
     move out
 }
 

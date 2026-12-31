@@ -18,6 +18,9 @@ priv struct DragRequest {
     also: Vec<str> = [],
     // A track of a differential pair goes without the other half.
     alone: bool = false,
+    // The tracks `also` are spread around the seed, from the first place in
+    // `way` to the cursor, at least this far apart.
+    spread: i64 = -1,
 }
 @derive(std.Json)
 priv struct DragPoint { x: i64, y: i64 }
@@ -81,12 +84,14 @@ priv fn drag_command(mut s: Session, commit: bool, input: str, mut out: [u8], mu
             if b.items[i].uuid == r.seed { seed = i; via = b.items[i].kind == .Via; break }
         }
     }
+    let spread = r.spread >= 0
     if seed == pcbnew.board.NONE || (!via && r.stack) { return E_INVALID }
-    let seeds: Vec<u64> = [seed]
+    if spread && (via || r.also.is_empty() || r.way.is_empty()) { return E_INVALID }
+    let seeds: Vec<u64> = if spread { [] } else { [seed] }
     if !r.also.is_empty() {
         let b = pcbnew.router.board_view(s.routing[0].snapshot)
         let slots: Map<str,u64> = Map.new()
-        for i in 0..b.items.len() { if b.items[i].kind == .Track { slots.insert(b.items[i].uuid.clone(),i) } }
+        for i in 0..b.items.len() { if b.items[i].kind == .Track || (spread && b.items[i].kind == .Arc) { slots.insert(b.items[i].uuid.clone(),i) } }
         if via { return E_INVALID }
         for id in r.also {
             let .Some(k) = slots.lookup(id) else { return E_INVALID }
@@ -99,7 +104,12 @@ priv fn drag_command(mut s: Session, commit: bool, input: str, mut out: [u8], mu
     let mouse: Vec<pcbnew.router.Point> = []
     if r.way.len() > WAY_LIMIT { return E_INVALID }
     for p in r.way { mouse.push(pcbnew.router.Point { x:p.x,y:p.y }) }
-    if via && !r.stack && pcbnew.router.via_follows(s.routing[0].snapshot,seed,r.arcs) {
+    if spread {
+        let .Some(p) = pcbnew.router.preview_tracks_spread(mut s.routing[0].snapshot,seed,seeds,mouse[0],cursor,r.spread,r.project,r.dru,r.arcs) else { return E_INVALID }
+        // One of them finds no way.
+        if p.considered > 0 && p.optimized == 0 { return E_INVALID }
+        lines = move p
+    } else if via && !r.stack && pcbnew.router.via_follows(s.routing[0].snapshot,seed,r.arcs) {
         if mouse.is_empty() {
             let b = pcbnew.router.board_view(s.routing[0].snapshot)
             mouse.push(pcbnew.router.Point { x:b.items[seed].at.x,y:b.items[seed].at.y })
@@ -146,8 +156,8 @@ priv fn drag_command(mut s: Session, commit: bool, input: str, mut out: [u8], mu
     if (!lines.changed.is_empty() || !lines.arcs.is_empty()) && s.scene.version < 20200922 { return E_INVALID }
     let reply = DragReply { removed: lines.removed.clone() }
     let board = pcbnew.router.board_view(s.routing[0].snapshot)
-    // The commit cannot put new tracks in a group, so the preview refuses too.
-    for id in lines.removed { if board.group_of.contains(id) || board.protected_members.contains(id) { return E_INVALID } }
+    // What belongs to something generated or to a locked group stays as it is.
+    for id in lines.removed { if board.protected_members.contains(id) { return E_INVALID } }
     // Shoves can reroute several nets. Resolve each trace independently,
     // including when the source file stores numeric net codes.
     for leg in lines.changed {
@@ -177,8 +187,8 @@ priv fn drag_command(mut s: Session, commit: bool, input: str, mut out: [u8], mu
         ids.push(move id)
     }
     let reg = pcbnew.coedit.LeaseRegistry.new()
-    let delta = if vias { pcbnew.router.via_drag_delta(s.routing[0].snapshot,plan[0],actor,r.base_seq,ids,reg) }
-        else { pcbnew.router.selection_delta(pcbnew.router.board_view(s.routing[0].snapshot),lines,actor,r.base_seq,ids,reg) }
+    let delta = if vias { pcbnew.router.via_drag_delta(s.routing[0].snapshot,plan[0],actor,r.base_seq,ids,reg,true) }
+        else { pcbnew.router.selection_delta(pcbnew.router.board_view(s.routing[0].snapshot),lines,actor,r.base_seq,ids,reg,true) }
     let .Some(d) = delta else { return E_INVALID }
     if s.scene.version < 20251028 && !inherit_drag_nets(s.source.doc,mut d) { return E_INVALID }
     d.description = s.txs[find_tx(s,r.tx) ?? return E_NO_TX].label.clone()
@@ -249,7 +259,7 @@ priv fn inherit_drag_nets(doc: kicad_doc.Document, mut delta: pcbnew.coedit.Oper
     let nets: Map<i64,str> = Map.new()
     for e in delta.deltas {
         // A via that leaves a pad lays a track where there was none.
-        if e.op != .Delete && e.kind != "move_via" { continue }
+        if (e.op != .Delete && e.kind != "move_via") || e.kind == "group" { continue }
         let .Some(old) = kicad_doc.item(doc,e.uuid) else { return false }
         let text = old.fields.lookup("sexpr") ?? ""
         let nodes = kicad_sexpr.parse(text) ?? return false
@@ -313,6 +323,49 @@ test "route.drag preview and sizing are inert, commit is one undo step" {
         assert utf8(buf[0..size]) == .Some(source.clone())
         assert c_close(doc) == OK
     }
+}
+
+test "route.drag spreads tracks around the seed in one undo step" {
+    let board = "(kicad_pcb (version 20261031) (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal))"
+    for row in ["10 R 1","9.6 A 2","9.2 B 3"] {
+        let v = row.split(" ")
+        board.push(" (segment (start 2 ${v[0]}) (end 18 ${v[0]}) (width 0.2) (layer \"F.Cu\") (net \"${v[1]}\") (uuid \"10000000-0000-4000-8000-00000000000${v[2]}\"))")
+    }
+    board.push(")")
+    let doc: u64 = 0
+    let tx: u64 = 0
+    let size: u64 = 0
+    let buf = [0u8; 8192]
+    assert c_open_bytes(board,mut doc) == OK
+    let actor: [u8] = "person"
+    let label: [u8] = "Spread tracks"
+    let preview: [u8] = "route.drag.preview"
+    let apply: [u8] = "route.drag.commit"
+    assert c_begin(doc,actor,label,mut tx) == OK
+    let ask = DragRequest { base_seq:0,seed:"10000000-0000-4000-8000-000000000001",x:14000000,y:10000000,tx,spread:300000,
+        way:[DragPoint { x:6000000,y:10000000 }],also:["10000000-0000-4000-8000-000000000003","10000000-0000-4000-8000-000000000002"] }
+    let request = std.json.encode(ask)
+    assert c_doc_engine_dispatch(doc,preview,request,mut buf,mut size) == OK
+    let .Ok(shown) = try std.json.decode<DragReply>(utf8(buf[0..size]) ?? "") else { assert false; return }
+    assert shown.removed.len() == 2 && !shown.removed.contains(ask.seed) && shown.vias.is_empty()
+    let (near,far) = (false,false)
+    for s in shown.segments {
+        if s.net == "A" && s.y1 == s.y2 && s.y1 <= 9500000 { near = true }
+        if s.net == "B" && s.y1 == s.y2 && s.y1 <= 9000005 { far = true }
+        assert s.net != "R"
+    }
+    assert near && far
+    // Nothing to spread, no place to start from, and no such track.
+    for wrong in [DragRequest { also:[],..ask.clone() },DragRequest { way:[],..ask.clone() },DragRequest { seed:"10000000-0000-4000-8000-000000000009",..ask.clone() }] {
+        assert c_doc_engine_dispatch(doc,preview,std.json.encode(wrong),mut buf,mut size) == E_INVALID
+    }
+    assert c_doc_engine_dispatch(doc,apply,request,mut buf,mut size) == OK
+    assert c_serialize(doc,mut buf,mut size) == OK
+    assert utf8(buf[0..size]) != .Some(board.clone())
+    assert c_undo(doc,actor) == OK
+    assert c_serialize(doc,mut buf,mut size) == OK
+    assert utf8(buf[0..size]) == .Some(board.clone())
+    assert c_close(doc) == OK
 }
 
 test "route.drag shove identifies the pushed track and its own net" {
@@ -444,13 +497,15 @@ test "route.drag shove previews only what it can commit" {
         let request = "{\"base_seq\":0,\"tx\":$tx,\"seed\":\"$own\",\"shove\":true,\"x\":4000000,\"y\":6000000}"
         let seen = c_doc_engine_dispatch(doc,preview,request,mut buf,mut size)
         let shown = if seen == OK { utf8(buf[0..size]) ?? "" } else { "" }
-        assert seen == (if mode != 2 && mode != 3 { OK } else { E_INVALID })
+        assert seen == OK
         assert c_doc_engine_dispatch(doc,apply,request,mut buf,mut size) == seen
         if seen == OK {
             assert shown.contains(other)
             assert c_serialize(doc,mut buf,mut size) == OK
             let after = utf8(buf[0..size]) ?? ""
-            assert !after.contains(other) && after.contains(r#"(net "B")"#) == (mode == 0)
+            assert !after.contains(other) && after.contains(r#"(net "B")"#) == (mode == 0 || mode == 2)
+            // The pieces take its place in the group.
+            if !group.is_empty() { assert after.contains("(group \"g\"") && !after.contains("(members)") }
             // As many tracks name no net as before, and none an empty one.
             assert after.split(r#"(net "")"#).len() == board.split(r#"(net "")"#).len()
             assert c_undo(doc,actor) == OK

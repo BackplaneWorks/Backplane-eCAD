@@ -5,6 +5,7 @@ use crate::canvas::Item;
 use crate::editors::sexpr::{Sexpr, atom, list, num, quote};
 use crate::editors::{text_style, tools::Numbers};
 use super::board_edits::identity;
+use crate::editors::stitching;
 use std::collections::{HashMap, HashSet};
 
 #[path = "append_board.rs"]
@@ -512,6 +513,7 @@ fn unique_sheet_name(name: &str, used: &HashSet<String>) -> String {
 /// Check that pasting a `(sheet ...)` referencing `sheetfile` into a schematic with UUID `dest_uuid`
 /// in `dest_folder` will not create a direct or indirect recursive sheet hierarchy (A -> A or A -> B -> A).
 fn check_sheet_cycle(
+    lookup: &crate::editors::schematic_hierarchy::SheetPaths,
     sheetfile: &str,
     dest_folder: &std::path::Path,
     dest_uuid: &str,
@@ -527,7 +529,7 @@ fn check_sheet_cycle(
     if dest_canon.is_none() && dest_uuid.is_empty() {
         return Ok(());
     }
-    let mut stack = vec![canon(&dest_folder.join(sheetfile))];
+    let mut stack = vec![canon(&dest_folder.join(lookup.resolve(sheetfile)))];
     let mut visited = HashSet::new();
     while let Some(cur) = stack.pop() {
         if !visited.insert(cur.clone()) {
@@ -550,7 +552,7 @@ fn check_sheet_cycle(
         let base = cur.parent().unwrap_or_else(|| std::path::Path::new("."));
         for child in parsed.all("sheet") {
             if let Some(sf) = child.sheet_file() {
-                stack.push(canon(&base.join(&sf)));
+                stack.push(canon(&base.join(lookup.resolve(&sf))));
             }
         }
     }
@@ -568,7 +570,7 @@ pub(super) fn fit_pasted_sheets(
     dest_folder: &std::path::Path,
     original_sheets: &HashMap<usize, Sexpr>,
 ) -> R<()> {
-    fit_pasted_sheets_for(items, target, paths, dest_folder, None, original_sheets)
+    fit_pasted_sheets_for(items, target, paths, dest_folder, None, &Default::default(), original_sheets, None)
 }
 
 pub(super) fn fit_pasted_sheets_for(
@@ -577,7 +579,9 @@ pub(super) fn fit_pasted_sheets_for(
     paths: &Sexpr,
     dest_folder: &std::path::Path,
     dest_file: Option<&std::path::Path>,
+    lookup: &crate::editors::schematic_hierarchy::SheetPaths,
     original_sheets: &HashMap<usize, Sexpr>,
+    suffixes: Option<&ref_suffix::Suffixes>,
 ) -> R<()> {
     let dest_uuid = target.get("uuid").map(|u| u.arg(0)).unwrap_or_default();
     let mut existing_uuids: HashSet<String> = target
@@ -605,9 +609,16 @@ pub(super) fn fit_pasted_sheets_for(
         .collect();
     used_pages.insert("1".into());
 
-    for (idx, n) in items.iter_mut().enumerate().filter(|(_, n)| n.key() == "sheet") {
+    let mut suffixes = suffixes.cloned();
+    let mut order: Vec<(String, usize)> = items.iter().enumerate().filter(|(_, n)| n.key() == "sheet").map(|(i, n)| (n.sheet_name().unwrap_or_default(), i)).collect();
+    order.sort_by(|a, b| ref_suffix::by_name(&a.0, &b.0));
+    for (_, idx) in order {
+        let n = &mut items[idx];
+        if let Some(all) = &mut suffixes {
+            all.settle(n, dest_folder, lookup);
+        }
         if let Some(sf) = n.sheet_file() {
-            check_sheet_cycle(&sf, dest_folder, &dest_uuid, dest_file)?;
+            check_sheet_cycle(lookup, &sf, dest_folder, &dest_uuid, dest_file)?;
         }
         // An unused UUID alone does not establish a move: the clipboard may
         // have come from an entirely different parent or project.
@@ -689,6 +700,7 @@ pub(super) fn renamed(def: &Sexpr, name: &str) -> Sexpr {
 
 /// Include descendants of selected groups and the metadata of every completely
 /// selected group or tuning pattern. A partial selection never pulls in an unselected sibling.
+/// The vias of a stitching area are chosen one by one, so all of them are still not the area.
 fn include_groups(board: &Sexpr, items: &mut Vec<Sexpr>) -> R<()> {
     let uuid = |n: &Sexpr| identity(n).map(|u| u.arg(0));
     let groups: Vec<_> = board.all("group").chain(board.all("generated")).filter_map(|g| {
@@ -711,7 +723,7 @@ fn include_groups(board: &Sexpr, items: &mut Vec<Sexpr>) -> R<()> {
                         items.push((*node).clone());
                     }
                 }
-            } else if !members.is_empty() && members.iter().all(|m| selected.contains(m)) {
+            } else if !members.is_empty() && !stitching::is(group) && members.iter().all(|m| selected.contains(m)) {
                 selected.insert(id.clone());
                 items.push((*group).clone());
             }
@@ -726,11 +738,19 @@ impl crate::engine::Document {
     pub(crate) fn cut_ids(&mut self, text: &str, ids: &[u64]) -> R<Vec<u64>> {
         if !text.trim_start().starts_with("(kicad_pcb") { return Ok(ids.to_vec()); }
         let _turn = self.turn()?;
+        let (cells, others): (Vec<u64>, Vec<u64>) = ids.iter().copied().partition(|id| pieces::is_table_cell(*id));
+        if others.is_empty() {
+            return Ok(cells);
+        }
+        let cell_owners: HashSet<u64> = cells.iter().filter_map(|&id| self.owner(id).ok()).collect();
         let clip = Clip::parse(text)?;
-        let mut cut = vec![];
+        let mut cut = cells;
         for n in &clip.items {
             let name = n.get("uuid").ok_or("Missing clipboard UUID")?.arg(0);
-            cut.push(self.find(&name)?);
+            let found = self.find(&name)?;
+            if !cell_owners.contains(&found) || others.contains(&found) {
+                cut.push(found);
+            }
         }
         Ok(cut)
     }
@@ -851,10 +871,18 @@ impl Doc {
         let vars = std::cell::OnceCell::new();
         // What is drawn has these filled in, and lines broken where a box ends.
         let mut prims = vec![];
+        let turn = self.shown_scene();
         read_into(&mut prims, 1, |p, n, r| unsafe { api().kb_scene_prims(self.h, p, n, r) })?;
+        drop(turn);
         prims.retain(|p: &kicad_scene_Prim| p.kind == KB_PRIM_TEXT);
         let mut out = vec![];
+        let mut cell_rows: BTreeMap<(u64, usize), Vec<(usize, String)>> = BTreeMap::new();
         for &id in ids {
+            if let Some(c) = self.table_cell(id) {
+                let spelled = self.spelled(&text_vars::plain(&c.text), "", None, &vars);
+                cell_rows.entry((c.owner, c.row)).or_default().push((c.col, spelled.trim().to_owned()));
+                continue;
+            }
             let t = self.raw(id)?;
             if t.kind == KB_ITEM_PAD {
                 continue;
@@ -880,6 +908,13 @@ impl Doc {
             };
             out.push(text.trim().to_owned());
         }
+        for (_, mut cols) in cell_rows {
+            cols.sort_by_key(|(c, _)| *c);
+            let line = cols.into_iter().map(|(_, s)| s).collect::<Vec<_>>().join("\t");
+            if !line.trim().is_empty() {
+                out.push(line);
+            }
+        }
         out.retain(|t| !t.is_empty());
         if out.is_empty() { Err("Nothing selected has a text to copy".into()) } else { Ok(out.join("\n")) }
     }
@@ -888,7 +923,7 @@ impl Doc {
         let mut lines: Vec<String> = vec![];
         for p in prims.iter().filter(|p| Some(p.item as usize) == at) {
             let text = text_vars::plain(self.text_at(p.first, p.count)?);
-            let text = self.spelled(&text, self.layer_name(p.layer), self.sheet_symbol(p.item).as_deref(), vars);
+            let text = self.spelled_on(&text, p.layer, p.item, vars);
             // One on several layers is drawn once on each.
             if !lines.contains(&text) {
                 lines.push(text);
@@ -901,14 +936,38 @@ impl Doc {
         if ids.is_empty() {
             return Err("No items selected".into());
         }
+        // Group selected table cells by their parent table; Copy trims regular tables to the
+        // selected cells' row/col bounding box and copies generated tables whole (KiCad 17.4).
+        let mut cell_groups: Vec<(u64, Vec<u64>)> = Vec::new();
+        let mut non_cells: Vec<u64> = Vec::new();
+        for &id in ids {
+            if pieces::is_table_cell(id) {
+                let owner = self.owner(id)?;
+                if let Some((_, list)) = cell_groups.iter_mut().find(|(o, _)| *o == owner) {
+                    list.push(id);
+                } else {
+                    cell_groups.push((owner, vec![id]));
+                }
+            } else {
+                non_cells.push(id);
+            }
+        }
         // A text goes with its footprint when that is chosen too.
-        let (alone, whole) = if self.kind == KB_DOC_BOARD { self.split_pieces(ids)? } else { (vec![], ids.to_vec()) };
+        let (alone, whole) = if self.kind == KB_DOC_BOARD { self.split_pieces(&non_cells)? } else { (vec![], non_cells) };
         let mut items = alone.into_iter().map(|id| self.copied_piece(id)).collect::<R<Vec<_>>>()?;
+        for (owner, cids) in &cell_groups {
+            if !whole.contains(owner) {
+                items.push(self.trim_table_for_cells(*owner, cids)?);
+            }
+        }
         for id in whole {
             let mut n = self.expression(self.get(id)?)?;
             match n.key() {
                 "group" if self.kind != KB_DOC_BOARD => return Err("Only board groups can be copied".into()),
                 _ => {}
+            }
+            if n.key() == "symbol" {
+                self.show_unit(&mut n);
             }
             if let Some(name) = self.reference(&n) {
                 if let Some(p) = n.items_mut().iter_mut().find(|p| p.key() == "property" && p.arg(0) == "Reference") {
@@ -946,6 +1005,195 @@ impl Doc {
         let mut out = list("lib_symbols", own.cloned()).to_file();
         items.iter().for_each(|n| out.push_str(&n.to_file()));
         Ok(out)
+    }
+
+    /// Paste a clipboard `(table ...)` into selected table cells starting at the top-left
+    /// selected cell `(min_row, min_col)` in one undo step `"Paste Cells"` (matching KiCad 17.4
+    /// `include/tool/edit_table_tool_base.h`: `validatePasteIntoSelection` & `pasteCellsIntoSelection`).
+    ///
+    /// - Copies the text, its look and the fill. New cells take margins and knockout from the clipboard too.
+    /// - Expands rows and columns with the clipboard's `row_heights`/`column_widths` when the pasted
+    ///   block extends past the target table's bounds.
+    /// - Refuses non-cell items, mixed tables, generated tables, merged cells, and non-contiguous selections.
+    /// - On boards, only a plain `(table ...)` on the clipboard counts (not `drill_chart`/`stackup_table`).
+    /// - Returns `Ok(false)` if no table cells are selected or the clipboard holds no compatible table.
+    pub(super) fn paste_into_table_cells(&mut self, actor: &str, cell_ids: &[u64], clip_text: &str) -> R<bool> {
+        if !cell_ids.iter().any(|id| pieces::is_table_cell(*id)) {
+            return Ok(false);
+        }
+        let Ok(clip) = Clip::parse(clip_text) else {
+            return Ok(false);
+        };
+        let board = self.kind == KB_DOC_BOARD;
+        if clip.board != board {
+            return Ok(false);
+        }
+        let Some(src_table) = clip.items.iter().find(|n| n.key() == "table") else {
+            return Ok(false);
+        };
+        // Validate selection matching KiCad `validatePasteIntoSelection`.
+        if cell_ids.iter().any(|id| !pieces::is_table_cell(*id)) {
+            return Err("Selection contains non-cell items".into());
+        }
+        let mut cells = Vec::with_capacity(cell_ids.len());
+        for &id in cell_ids {
+            cells.push(self.table_cell(id).ok_or_else(|| format!("Unknown table cell {id}"))?);
+        }
+        let owner = cells[0].owner;
+        if cells[0].generated {
+            return Err("Cannot paste into a table whose cells are generated".into());
+        }
+        if cells.iter().any(|c| c.owner != owner) {
+            return Err("Selected cells are from different tables".into());
+        }
+        let mut dst_node = self.expression(self.get(owner)?)?;
+        let dst_cols_init = dst_node
+            .get("column_count")
+            .and_then(|c| c.num(0))
+            .map(|v| (v.round() as usize).max(1))
+            .unwrap_or(1);
+        let dst_cell_nodes: Vec<&Sexpr> = dst_node
+            .get("cells")
+            .into_iter()
+            .flat_map(|c| c.all("table_cell"))
+            .collect();
+        for c in &cells {
+            if let Some(node) = dst_cell_nodes.get(c.cell_idx)
+                && let Some(span) = node.get("span")
+            {
+                let cs = span.num(0).map(|v| v.round() as i64).unwrap_or(1);
+                let rs = span.num(1).map(|v| v.round() as i64).unwrap_or(1);
+                if cs > 1 || rs > 1 {
+                    return Err("Cannot paste into merged cells".into());
+                }
+            }
+        }
+        let mut coords: HashSet<(usize, usize)> = HashSet::with_capacity(cells.len());
+        let (mut min_r, mut max_r, mut min_c, mut max_c) = (usize::MAX, 0usize, usize::MAX, 0usize);
+        for c in &cells {
+            min_r = min_r.min(c.row);
+            max_r = max_r.max(c.row);
+            min_c = min_c.min(c.col);
+            max_c = max_c.max(c.col);
+            coords.insert((c.row, c.col));
+        }
+        if (max_r - min_r + 1) * (max_c - min_c + 1) != coords.len() {
+            return Err("Selected cells must form a contiguous block".into());
+        }
+        let src_cols = src_table
+            .get("column_count")
+            .and_then(|c| c.num(0))
+            .map(|v| (v.round() as usize).max(1))
+            .unwrap_or(1);
+        let src_cells: Vec<&Sexpr> = src_table
+            .get("cells")
+            .into_iter()
+            .flat_map(|c| c.all("table_cell"))
+            .collect();
+        if src_cells.is_empty() {
+            return Ok(false);
+        }
+        let src_rows = (src_cells.len() + src_cols - 1) / src_cols;
+        let src_widths: Vec<f64> = src_table
+            .get("column_widths")
+            .map(|n| n.items().iter().skip(1).filter_map(|v| v.text().parse::<f64>().ok()).collect())
+            .unwrap_or_default();
+        let src_heights: Vec<f64> = src_table
+            .get("row_heights")
+            .map(|n| n.items().iter().skip(1).filter_map(|v| v.text().parse::<f64>().ok()).collect())
+            .unwrap_or_default();
+
+        // Expand target table rows/columns when the pasted block extends past current bounds.
+        let mut dst_rows = dst_cell_nodes.len() / dst_cols_init;
+        let mut dst_cols = dst_cols_init;
+        let need_rows = (min_r + src_rows).saturating_sub(dst_rows);
+        let need_cols = (min_c + src_cols).saturating_sub(dst_cols);
+        if need_rows > 0 || need_cols > 0 {
+            for _ in 0..need_rows {
+                if let super::table_edits::TableEditOutcome::Updated(next) =
+                    super::table_edits::plan_table_edit(&dst_node, super::TableOp::AddRowBelow, None)?
+                {
+                    dst_node = next;
+                    dst_rows += 1;
+                }
+            }
+            for _ in 0..need_cols {
+                if let super::table_edits::TableEditOutcome::Updated(next) =
+                    super::table_edits::plan_table_edit(&dst_node, super::TableOp::AddColAfter, None)?
+                {
+                    dst_node = next;
+                    dst_cols += 1;
+                }
+            }
+            // Apply clipboard column widths / row heights for newly added columns / rows and relayout.
+            let mut widths: Vec<f64> = dst_node
+                .get("column_widths")
+                .map(|n| n.items().iter().skip(1).filter_map(|v| v.text().parse::<f64>().ok()).collect())
+                .unwrap_or_default();
+            let mut heights: Vec<f64> = dst_node
+                .get("row_heights")
+                .map(|n| n.items().iter().skip(1).filter_map(|v| v.text().parse::<f64>().ok()).collect())
+                .unwrap_or_default();
+            for i in 0..need_cols {
+                let dst_c = dst_cols - need_cols + i;
+                let src_c = dst_c.saturating_sub(min_c);
+                if let (Some(slot), Some(&w)) = (widths.get_mut(dst_c), src_widths.get(src_c))
+                    && w > 0.0
+                {
+                    *slot = w;
+                }
+            }
+            for i in 0..need_rows {
+                let dst_r = dst_rows - need_rows + i;
+                let src_r = dst_r.saturating_sub(min_r);
+                if let (Some(slot), Some(&h)) = (heights.get_mut(dst_r), src_heights.get(src_r))
+                    && h > 0.0
+                {
+                    *slot = h;
+                }
+            }
+            if widths.len() == dst_cols
+                && heights.len() == dst_rows
+                && let Some((laid, _, _, _)) = super::table_edits::plan_edit_table(&dst_node, board, &[], &widths, &heights)?
+            {
+                dst_node = laid;
+            }
+        }
+
+        // A new cell is a copy of one on the clipboard, and what is pasted into a cell is its text, the look of the text
+        // and the fill. Margins and knockout of a cell that was there stay.
+        let dst_cells = dst_node.get_mut("cells").ok_or("Target table has no cells")?;
+        let take = |to: &mut Sexpr, from: &Sexpr, keys: &[&str]| {
+            for key in keys {
+                match from.get(key) {
+                    Some(n) => to.set(n.clone()),
+                    None => to.items_mut().retain(|n| n.key() != *key),
+                }
+            }
+        };
+        let (old_rows, old_cols) = (dst_rows - need_rows, dst_cols - need_cols);
+        for (i, cell) in dst_cells.items_mut().iter_mut().filter(|n| n.key() == "table_cell").enumerate() {
+            let (row, col) = (i / dst_cols, i % dst_cols);
+            let from = if col >= old_cols {
+                Some((if row < src_rows { row } else { 0 }, col - min_c))
+            } else if row >= old_rows {
+                // KiCad puts each cell of a new row before the one it put last.
+                let turned = old_cols - 1 - col;
+                Some((row - min_r, if turned < src_cols { turned } else { 0 }))
+            } else {
+                None
+            };
+            if let Some(model) = from.and_then(|(r, c)| src_cells.get(r * src_cols + c)) {
+                take(cell, model, &["margins", "effects", "fill", "knockout"]);
+            }
+            let Some(source) = row.checked_sub(min_r).zip(col.checked_sub(min_c)).filter(|(r, c)| *r < src_rows && *c < src_cols).and_then(|(r, c)| src_cells.get(r * src_cols + c)) else { continue };
+            let words = quote(&source.arg(0));
+            if cell.items().len() > 1 { cell.items_mut()[1] = words } else { cell.items_mut().push(words) }
+            take(cell, source, &["effects", "fill"]);
+        }
+        let batch = Batch { put: vec![dst_node], ..Batch::default() };
+        self.commit_batch(actor, "Paste Cells", batch)?;
+        Ok(true)
     }
 
     /// Bring in what `copy_out` or KiCad copied, moved by `delta`. `numbers` tells what the
@@ -1022,6 +1270,9 @@ impl Doc {
             .as_deref()
             .and_then(|old| renewed.get(&old.to_lowercase()))
             .map(|u| u.arg(0));
+        // An area comes with vias of its own, which are worked out anew where it lands.
+        let stitched: HashSet<String> = clip.items.iter().filter(|n| stitching::is(n)).filter_map(|n| n.get("members"))
+            .flat_map(|m| (1..m.items().len()).map(|i| m.arg(i - 1).to_lowercase())).collect();
         for n in clip.items {
             let item_uuid = n.get("uuid").ok_or("The item has no UUID")?.arg(0);
             keys.push(uuid_words(&item_uuid).ok_or("Invalid item UUID")?);
@@ -1029,7 +1280,7 @@ impl Doc {
                 if n.key() == "group" && item_uuid.eq_ignore_ascii_case(want) {
                     batch.made.push(batch.put.len());
                 }
-            } else if !matches!(n.key(), "group" | "generated" | "constraint") {
+            } else if stitching::is(&n) || !matches!(n.key(), "group" | "generated" | "constraint") && !stitched.contains(&item_uuid.to_lowercase()) {
                 // A non-drawing group must not be moved a second time with its members.
                 batch.made.push(batch.put.len());
             }
@@ -1161,10 +1412,15 @@ impl Doc {
         if let Some(numbers) = numbers {
             self.renumber_clip(clip, numbers, &sheet, &added)?;
         }
-        let dest_folder = self.folder.clone();
-        let dest_file = (!self.file.as_os_str().is_empty()).then_some(self.file.as_path());
-        fit_pasted_sheets_for(&mut clip.items, &sheet, &paths, &dest_folder, dest_file, original_sheets)?;
+        self.fit_sheets(&mut clip.items, &sheet, original_sheets, numbers)?;
         Ok(added)
+    }
+    /// Names, pages and suffixes for the new sheets among `items`, which come to `sheet`.
+    pub(super) fn fit_sheets(&self, items: &mut [Sexpr], sheet: &Sexpr, original_sheets: &HashMap<usize, Sexpr>, numbers: Option<&Numbers>) -> R<()> {
+        let paths = self.copies(sheet)?;
+        let dest_file = (!self.file.as_os_str().is_empty()).then_some(self.file.as_path());
+        let lookup = crate::editors::schematic_hierarchy::SheetPaths::load(&self.project_file());
+        fit_pasted_sheets_for(items, sheet, &paths, &self.folder, dest_file, &lookup, original_sheets, numbers.and_then(|n| n.suffixes.as_ref()))
     }
     /// Number what is new on `sheet`, beside what the project and the sheet have.
     pub(super) fn renumber(&self, items: &mut [Sexpr], numbers: &Numbers, sheet: &Sexpr) -> R<()> {
@@ -1353,6 +1609,7 @@ mod power_only_duplicate_tests {
             shared: false,
             power_only: true,
             sort_by_y: false,
+            suffixes: None,
         };
         let mut to_number = partition_duplicate_symbols(&mut items, &defs, numbers.power_only);
         assert_eq!(to_number.len(), 2, "only #PWR01 and derived PWR1 should be numbered");
@@ -1362,7 +1619,7 @@ mod power_only_duplicate_tests {
         assert_eq!(reference_of(&items[1]).as_deref(), Some("#PWR02"));
         assert_eq!(reference_of(&items[2]).as_deref(), Some("PWR2"));
 
-        // Shared sheet copies (`/A`, `/B`) with `shared = true` (`p1798320449`, `p1798320455`):
+        // Shared sheet copies (`/A`, `/B`) with `shared = true`:
         // Mixed `R17` + derived custom `PWR1` must exempt `PWR1` per-symbol whether `power_only` is
         // `false` (auto-on Duplicate & Paste Unique: `R18`/`R18`, `PWR2`/`PWR3`) OR `true` (`R?`/`R?`, `PWR2`/`PWR3`).
         for power_only in [false, true] {
@@ -1384,6 +1641,7 @@ mod power_only_duplicate_tests {
                 shared: true,
                 power_only,
                 sort_by_y: false,
+            suffixes: None,
             };
             let mut to_num = partition_duplicate_symbols(&mut shared_items, &defs, shared_numbers.power_only);
             number_with_defs(&mut to_num, "p", Some("/A"), &shared_numbers, &defs, false);
@@ -1398,7 +1656,7 @@ mod power_only_duplicate_tests {
             assert_eq!(instances::reference(&shared_items[1], "p", Some("/B")).as_deref(), Some("PWR3"));
         }
 
-        // Cross-project Paste alias case (`p1798321225-8598860`): destination already has non-power `power:MY`,
+        // Cross-project Paste alias case: destination already has non-power `power:MY`,
         // `fit_definition` stores incoming power def as `power:MY_1` in `added` and sets `(lib_name "power:MY_1")`.
         let dest_sheet = sexpr::parse(r#"(kicad_sch (lib_symbols (symbol "power:MY")))"#).unwrap();
         let clip_defs = vec![sexpr::parse(r#"(symbol "power:MY" (power))"#).unwrap()];
@@ -1419,6 +1677,7 @@ mod power_only_duplicate_tests {
             shared: true,
             power_only: false,
             sort_by_y: false,
+            suffixes: None,
         };
         let mut to_num: Vec<&mut Sexpr> = aliased.iter_mut().collect();
         number_with_defs(&mut to_num, "p", Some("/A"), &paste_numbers, &all_defs, false);

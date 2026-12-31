@@ -71,3 +71,32 @@ fn a_symbol_shows_its_own_colours() {
     assert_eq!(colors[..2], [0xc8c800ff, 0x00c800ff]);
     assert!(colors[2] != colors[1]);
 }
+
+#[test]
+fn import_honors_mil_and_inch_units_and_unit_switching() {
+    use crate::engine::LengthUnit;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.svg");
+    std::fs::write(&file, SVG).unwrap();
+
+    let mut form = Import::new_in(false, "F.Fab", LengthUnit::Mil);
+    form.set(0, &file.display().to_string());
+    let at = |form: &Import, label: &str| form.rows().iter().position(|f| f.label == label).unwrap();
+    let (wide, x) = (at(&form, "Or this wide"), at(&form, "X"));
+    form.set(wide, "1000"); // 25.4 mm
+    form.set(x, "100"); // 2.54 mm
+    let (nodes_mil, say_mil) = form.nodes().unwrap();
+    assert!(say_mil.contains("1000 × 400 mil"), "{say_mil}");
+    let line_mil = nodes_mil.iter().find(|n| n.key() == "fp_line").unwrap();
+
+    form.set_length_unit(LengthUnit::In);
+    let (nodes_in, say_in) = form.nodes().unwrap();
+    assert!(say_in.contains("1 × 0.4 in"), "{say_in}");
+    let line_in = nodes_in.iter().find(|n| n.key() == "fp_line").unwrap();
+    assert_eq!(line_in.xy("start"), line_mil.xy("start"));
+    assert_eq!(line_in.xy("end"), line_mil.xy("end"));
+
+    form.set(wide, "40"); // 40 in > 1000 mm -> rejected with inch limit
+    let err = form.nodes().unwrap_err();
+    assert!(err.contains("in"), "expected inch range error, got: {err}");
+}

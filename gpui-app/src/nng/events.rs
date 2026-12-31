@@ -3,7 +3,7 @@
 use super::*;
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, atomic::AtomicU64};
-use std::time::Duration;
+use std::{path::{Path, PathBuf}, time::{Duration, SystemTime}};
 
 pub(super) const NEXT: &str = "kiapi.backplane.embed.NextEvents";
 pub(super) const FRAMES: &str = "kiapi.backplane.embed.GetFrames";
@@ -27,6 +27,10 @@ pub enum Kind {
     Hidden = 4,
     Title = 5,
     Modified = 6,
+    FocusIn = 7,
+    FocusOut = 8,
+    DialogOpened = 10,
+    DialogClosed = 11,
     Document = 13,
     Selection = 14,
     Reloaded = 15,
@@ -34,11 +38,16 @@ pub enum Kind {
     ThemeChanged = 17,
     Comment = 19,
     Edited = 20,
+    AgentNotice = 21,
+    PlanChanged = 22,
     Progress = 24,
     MarkerClicked = 26,
     ChecksDone = 27,
+    /// The first picture of an editor since it was shown.
+    Drawn = 28,
     Notice = 29,
     ReservedKey = 30,
+    QuitRequested = 31,
 }
 
 /// Outcome of a `RunChecks` run, KiCad's `Checks` (`ET_CHECKS_DONE`, field 9).
@@ -151,6 +160,16 @@ pub(super) struct State {
     frame_input: std::collections::HashMap<(u64, u8), Instant>,
     /// Per-(pane, frame kind) interactive tool state (`FrameInfo.tool_busy`, `tool_name`).
     tools: std::collections::HashMap<(u64, u8), Activity>,
+    /// The editors that have the keyboard, one of a pane at most: pane, kind and guest.
+    keyboard: Vec<(u64, u8, u64)>,
+    /// Editors that came up and have not been drawn since, by pane, kind and guest.
+    undrawn: Vec<(u64, u8, u64, Instant)>,
+    /// Dialogs of the editor and of the system that are open, by pane.
+    dialogs: Vec<(u64, String)>,
+    /// What was told of each open document's agents, by the engine's number.
+    notices: Vec<(u64, Vec<Value>)>,
+    /// The routing plans that were looked at: the board, the time of the file and the last revision that was told.
+    plans: Vec<(PathBuf, Option<SystemTime>, u64)>,
     /// The open documents by the engine's number, and the last revision of each that was looked at.
     seen: Vec<(u64, u64)>,
     polled: Option<Instant>,
@@ -176,6 +195,11 @@ impl Default for State {
             frames: Vec::new(),
             frame_input: std::collections::HashMap::new(),
             tools: std::collections::HashMap::new(),
+            keyboard: Vec::new(),
+            undrawn: Vec::new(),
+            dialogs: Vec::new(),
+            notices: Vec::new(),
+            plans: Vec::new(),
             seen: Vec::new(),
             polled: None,
             shut: false,
@@ -202,6 +226,7 @@ impl State {
             None => self.frames.iter().find(|(_, open)| open.kind == f.kind && has(open)).map(|(p, _)| *p),
         };
         let mut bytes = f.encode();
+        bytes.extend(count(9, pane.is_some_and(|p| self.keyboard.contains(&(p, f.kind, f.guest_id))).into()));
         let ago = pane
             .and_then(|p| self.frame_input.get(&(p, f.kind)))
             .map_or(u64::MAX, |at| now.saturating_duration_since(*at).as_millis() as u64);
@@ -472,9 +497,6 @@ impl Teller {
         let mut state = self.queue.state();
         let first = state.last;
         let had: Vec<Frame> = state.frames.iter().filter(|(pane, _)| *pane == self.pane).map(|(_, f)| f.clone()).collect();
-        if had == now {
-            return;
-        }
         let same = |a: &Frame, b: &Frame| {
             a.kind == b.kind
                 && if a.guest_id != 0 || b.guest_id != 0 {
@@ -483,6 +505,9 @@ impl Teller {
                     a.kind != GERBVIEW || a.document == b.document
                 }
         };
+        if had == now {
+            return;
+        }
         // Update existing frames in place, drop closed ones, and append only newly opened frames
         // so registration order matches KiCad's `backplane_embed.cpp:803`.
         state.frames.retain(|(pane, f)| *pane != self.pane || now.iter().any(|n| same(n, f)));
@@ -495,6 +520,8 @@ impl Teller {
         }
         for old in had.iter().filter(|old| !now.iter().any(|f| same(f, old))) {
             state.push_for(Some(self.pane), Kind::Closed, Some(old), "", &[]);
+            state.keyboard.retain(|k| *k != (self.pane, old.kind, old.guest_id));
+            state.undrawn.retain(|u| (u.0, u.1, u.2) != (self.pane, old.kind, old.guest_id));
             state.frame_input.remove(&(self.pane, old.kind));
             state.tools.remove(&(self.pane, old.kind));
         }
@@ -520,8 +547,129 @@ impl Teller {
             ] {
                 if changed { state.push_for(Some(self.pane), kind, Some(frame), "", &[]) }
             }
+            if old.shown != frame.shown {
+                let of = (self.pane, frame.kind, frame.guest_id);
+                state.undrawn.retain(|u| (u.0, u.1, u.2) != of);
+                if !frame.shown && let Some(i) = state.keyboard.iter().position(|k| *k == of) {
+                    state.keyboard.remove(i);
+                    state.push_for(Some(self.pane), Kind::FocusOut, Some(frame), "", &[]);
+                }
+                if frame.shown {
+                    state.undrawn.push((of.0, of.1, of.2, Instant::now()));
+                }
+            }
         }
         if state.last != first { self.queue.rang.notify_all() }
+    }
+    /// The editor of this pane that has the keyboard, by its kind and guest.
+    pub fn keyboard(&self, has: Option<(u8, u64)>) {
+        let mut state = self.queue.state();
+        let had = state.keyboard.iter().find(|k| k.0 == self.pane).map(|k| (k.1, k.2));
+        let frame = |state: &State, of: (u8, u64)| state.frames.iter().find(|(pane, f)| *pane == self.pane && (f.kind, f.guest_id) == of).map(|(_, f)| f.clone());
+        let now = has.filter(|of| frame(&state, *of).is_some_and(|f| f.shown));
+        if had == now { return }
+        state.keyboard.retain(|k| k.0 != self.pane);
+        if let Some(f) = had.and_then(|of| frame(&state, of)) {
+            state.push_for(Some(self.pane), Kind::FocusOut, Some(&f), "", &[]);
+        }
+        if let Some((of, f)) = now.and_then(|of| Some((of, frame(&state, of)?))) {
+            state.keyboard.push((self.pane, of.0, of.1));
+            state.push_for(Some(self.pane), Kind::FocusIn, Some(&f), "", &[]);
+        }
+        self.queue.rang.notify_all();
+    }
+    /// The editors of this pane are on the screen now. `canvas` is the size of its drawing.
+    pub fn drawn(&self, canvas: [i64; 2]) {
+        let mut state = self.queue.state();
+        let (now, others): (Vec<_>, Vec<_>) = std::mem::take(&mut state.undrawn).into_iter().partition(|u| u.0 == self.pane);
+        state.undrawn = others;
+        for (_, kind, guest, since) in &now {
+            // The 3D view and the simulator have no canvas of ours, and KiCad does not tell of them either.
+            if matches!(kind, 5 | 8) { continue }
+            let Some(frame) = state.frames.iter().find(|(pane, f)| *pane == self.pane && f.kind == *kind && f.guest_id == *guest).map(|(_, f)| f.clone()) else { continue };
+            let detail = json!({"ms": (since.elapsed().as_secs_f64() * 1e4).round() / 10., "canvas": canvas}).to_string();
+            state.push_for(Some(self.pane), Kind::Drawn, Some(&frame), &detail, &[]);
+        }
+        if !now.is_empty() { self.queue.rang.notify_all() }
+    }
+    /// The dialog that is open over this pane now, by its title.
+    pub fn dialog(&self, title: Option<&str>) {
+        let mut state = self.queue.state();
+        let at = state.dialogs.iter().position(|d| d.0 == self.pane);
+        let old = at.map(|i| state.dialogs[i].1.clone());
+        if old.as_deref() == title { return }
+        if let (Some(i), Some(old)) = (at, old) {
+            state.dialogs.remove(i);
+            state.push(Kind::DialogClosed, None, &old, &[]);
+        }
+        if let Some(title) = title {
+            state.dialogs.push((self.pane, title.to_owned()));
+            state.push(Kind::DialogOpened, None, title, &[]);
+        }
+        self.queue.rang.notify_all();
+    }
+    /// Tells of the file choosers and questions of the system, for as long as the socket is there.
+    pub fn system_dialogs(&self) -> impl Fn(&str, bool) + 'static {
+        let queue = Arc::downgrade(&self.queue);
+        move |title, open| {
+            if let Some(queue) = queue.upgrade() {
+                queue.state().push(if open { Kind::DialogOpened } else { Kind::DialogClosed }, None, title, &[]);
+                queue.rang.notify_all();
+            }
+        }
+    }
+    /// What became of agents' edits of a document, all that is known of it now. Several panes may show it.
+    /// `kind` is "pcb" or "sch".
+    pub fn noticed(&self, document: u64, kind: &str, all: Vec<Value>) {
+        let mut state = self.queue.state();
+        let had = match state.notices.iter().position(|n| n.0 == document) {
+            Some(i) => state.notices.remove(i).1,
+            None if all.is_empty() => return,
+            None => vec![],
+        };
+        for n in all.iter().filter(|n| !had.contains(n)) {
+            let details = json!({"item": n["item"], "outcome": n["kind"], "seq": n["revision"]});
+            let detail = json!({"kind": n["kind"], "actor": n["actor"], "doc": kind, "details": details});
+            state.push(Kind::AgentNotice, None, &detail.to_string(), &[]);
+            self.queue.rang.notify_all();
+        }
+        state.notices.push((document, all));
+        if state.notices.len() > 256 { state.notices.remove(0); }
+    }
+    /// Tells what changed in the routing plan of `board` since it was last looked at.
+    pub fn plan(&self, board: &Path) {
+        let file = board.with_extension("kicad_plan");
+        let time = std::fs::metadata(&file).and_then(|m| m.modified()).ok();
+        let mut state = self.queue.state();
+        let at = state.plans.iter().position(|p| p.0 == board);
+        if at.is_some_and(|i| state.plans[i].1 == time) { return }
+        let read = || serde_json::from_slice::<Value>(&std::fs::read(&file).ok()?).ok();
+        let plan = if time.is_some() { read() } else { Some(json!({})) };
+        // One that is being written is looked at again.
+        let Some(plan) = plan else { return };
+        let revision = plan["revision"].as_u64().unwrap_or(0);
+        let Some(i) = at else {
+            // As it was when the board was opened.
+            state.plans.push((board.to_owned(), time, revision));
+            if state.plans.len() > 256 { state.plans.remove(0); }
+            return;
+        };
+        let since = std::mem::replace(&mut state.plans[i], (board.to_owned(), time, revision)).2;
+        let news = plan["history"].as_array().into_iter().flatten().filter(|h| h["revision"].as_u64().is_some_and(|r| r > since));
+        let mut told: Vec<Value> = news.map(|h| json!({"board": board.display().to_string(), "revision": h["revision"], "actor": h["actor"], "op": h["op"], "items": h["items"]})).collect();
+        if told.is_empty() && revision != since {
+            // Another plan took its place, or it went.
+            told.push(json!({"board": board.display().to_string(), "revision": revision, "actor": "", "op": "", "items": []}));
+        }
+        for detail in &told {
+            state.push(Kind::PlanChanged, None, &detail.to_string(), &[]);
+            self.queue.rang.notify_all();
+        }
+    }
+    /// The program is ending. `host` when a host asked for it.
+    pub fn quits(&self, host: bool) {
+        self.queue.state().push(Kind::QuitRequested, None, if host { "host" } else { "" }, &[]);
+        self.queue.rang.notify_all();
     }
     pub fn chosen(&self, frame: &Frame, names: &Names) {
         self.chosen_at(frame, names, Instant::now());
@@ -573,8 +721,10 @@ impl Teller {
 
 impl Drop for Teller {
     fn drop(&mut self) {
+        self.dialog(None);
         self.frames(vec![]);
         let mut state = self.queue.state();
+        state.undrawn.retain(|u| u.0 != self.pane);
         state.frame_input.retain(|(pane, _), _| *pane != self.pane);
         state.tools.retain(|(pane, _), _| *pane != self.pane);
     }
@@ -681,6 +831,118 @@ mod tests {
         queue.at("ipc:///s.events".into());
         assert_eq!(part(&queue.frames(), 7), Some(&b"ipc:///s.events"[..]));
         assert_eq!(part(part(&queue.frames(), 1).unwrap(), 3), Some(&b"b"[..]));
+    }
+
+    #[test]
+    fn the_keyboard_the_first_picture_dialogs_and_the_end_are_told() {
+        let queue = Arc::new(Queue::default());
+        let pane = Teller::new(queue.clone());
+        let told = |since: u64| -> Vec<(u64, String)> { read(&queue.next(since, Duration::ZERO, 256)).0.into_iter().map(|e| (e.1, e.2)).collect() };
+        let is = |all: &[(u64, &str)]| all.iter().map(|(n, s)| (*n, s.to_string())).collect::<Vec<_>>();
+        pane.frames(vec![frame(1, "a", true), frame(2, "s", false)]);
+        let mut at = queue.state().last;
+        pane.keyboard(Some((1, 0)));
+        pane.keyboard(Some((1, 0)));
+        // What is told of an editor again leaves the keyboard with it.
+        pane.frames(vec![frame(1, "a", true), frame(2, "s", false)]);
+        assert_eq!(told(at), is(&[(7, "a")]));
+        let mut focused = vec![];
+        plan::fields(&queue.frames(), |key, _, f| if key == 10 { plan::fields(f, |key, value, _| if key == 9 << 3 { focused.push(value) }).unwrap() }).unwrap();
+        assert_eq!(focused, [1], "the board's, and no other");
+
+        // One picture for each time it comes up.
+        let canvas = [800, 600];
+        pane.drawn(canvas);
+        pane.drawn(canvas);
+        assert_eq!(told(at), is(&[(7, "a"), (28, "a")]));
+        let body = queue.next(at + 1, Duration::ZERO, 9);
+        let said: Value = serde_json::from_slice(part(part(&body, 1).unwrap(), 4).unwrap()).unwrap();
+        assert_eq!(said["canvas"], json!([800, 600]));
+        assert!(said["ms"].is_number());
+
+        // An editor that is hidden has no keyboard, and the one that lost it goes first.
+        at = queue.state().last;
+        pane.frames(vec![frame(1, "a", false), frame(2, "s", true)]);
+        pane.keyboard(Some((2, 0)));
+        assert_eq!(told(at), is(&[(4, "a"), (8, "a"), (3, "s"), (7, "s")]));
+        at = queue.state().last;
+        pane.keyboard(None);
+        assert_eq!(told(at), is(&[(8, "s")]));
+
+        // These are of no editor, so their words are looked at.
+        let told = |since: u64| {
+            let (body, mut out) = (queue.next(since, Duration::ZERO, 256), vec![]);
+            plan::fields(&body, |key, _, e| if key == 10 {
+                let mut kind = 0;
+                plan::fields(e, |key, value, _| if key == 16 { kind = value }).unwrap();
+                out.push((kind, String::from_utf8(part(e, 4).unwrap_or_default().to_vec()).unwrap()));
+            }).unwrap();
+            out
+        };
+        at = queue.state().last;
+        for title in [Some("Board Setup"), Some("Board Setup"), Some("Export"), None, None] { pane.dialog(title) }
+        let of_system = pane.system_dialogs();
+        of_system("Open", true);
+        of_system("Open", false);
+        pane.quits(true);
+        assert_eq!(told(at), is(&[(10, "Board Setup"), (11, "Board Setup"), (10, "Export"), (11, "Export"), (10, "Open"), (11, "Open"), (31, "host")]));
+        // A pane that goes takes its dialog with it.
+        pane.dialog(Some("Print"));
+        at = queue.state().last;
+        drop(pane);
+        assert_eq!(told(at)[0], (11, "Print".into()));
+        drop(queue);
+        of_system("Open", true);
+    }
+
+    #[test]
+    fn agents_hear_of_their_edits_and_the_plan_once() {
+        let queue = Arc::new(Queue::default());
+        let one = Teller::new(queue.clone());
+        let two = one.beside();
+        let told = |since: u64| -> Vec<(u64, Value)> {
+            let (body, mut out) = (queue.next(since, Duration::ZERO, 256), vec![]);
+            plan::fields(&body, |key, _, e| if key == 10 {
+                let mut kind = 0;
+                plan::fields(e, |key, value, _| if key == 16 { kind = value }).unwrap();
+                out.push((kind, serde_json::from_slice(part(e, 4).unwrap()).unwrap()));
+            }).unwrap();
+            out
+        };
+        let notice = |item: &str| json!({"actor": "agent:a", "kind": "deferred", "item": item, "revision": 4});
+        one.noticed(7, "pcb", vec![]);
+        one.noticed(7, "pcb", vec![notice("u")]);
+        two.noticed(7, "pcb", vec![notice("u")]);
+        two.noticed(7, "pcb", vec![notice("u"), notice("v")]);
+        let is = |item: &str| (21, json!({"kind": "deferred", "actor": "agent:a", "doc": "pcb", "details": {"item": item, "outcome": "deferred", "seq": 4}}));
+        assert_eq!(told(0), [is("u"), is("v")]);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let board = tmp.path().join("b.kicad_pcb");
+        let at = queue.state().last;
+        let mut time = SystemTime::now();
+        let mut write = |text: &str| {
+            let file = board.with_extension("kicad_plan");
+            std::fs::write(&file, text).unwrap();
+            time += Duration::from_secs(2);
+            std::fs::File::options().write(true).open(&file).unwrap().set_modified(time).unwrap();
+        };
+        let entry = |n: u64| json!({"revision": n, "actor": "agent:p", "op": "add", "items": ["c1"], "at": "now"});
+        one.plan(&board);
+        write(&json!({"revision": 2, "history": [entry(1), entry(2)]}).to_string());
+        one.plan(&board);
+        two.plan(&board);
+        let of = |n: u64| (22, json!({"board": board.display().to_string(), "revision": n, "actor": "agent:p", "op": "add", "items": ["c1"]}));
+        assert_eq!(told(at), [of(1), of(2)]);
+        // Half written, then whole.
+        write("{");
+        one.plan(&board);
+        write(&json!({"revision": 3, "history": [entry(2), entry(3)]}).to_string());
+        one.plan(&board);
+        assert_eq!(told(at + 2), [of(3)]);
+        std::fs::remove_file(board.with_extension("kicad_plan")).unwrap();
+        one.plan(&board);
+        assert_eq!((told(at + 3).len(), &told(at + 3)[0].1["revision"]), (1, &json!(0)));
     }
 
     #[test]

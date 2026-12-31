@@ -16,6 +16,8 @@ use std::collections::{HashMap, HashSet};
 mod loops;
 #[path = "block_drag.rs"]
 mod block;
+#[path = "spread_tracks.rs"]
+mod spread;
 #[path = "optimize_tracks.rs"]
 pub(super) mod optimize;
 
@@ -217,6 +219,8 @@ enum Grip {
     Joint { at: XY, size: f64 },
     /// Footprints, vias and tracks together.
     Block(block::Block),
+    /// Other tracks are spread this far apart, in nm, around the one that was taken hold of.
+    Spread(i64),
 }
 /// Whether a half of a differential pair takes the other one along.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -446,7 +450,7 @@ impl Held {
     }
     /// The places for the router: where the via was, or a track was taken hold of, then those of the cursor.
     pub(super) fn way(&self) -> Vec<XY> {
-        if matches!(self.grip, Grip::Segment(_) | Grip::Corner(_) | Grip::Many(_) | Grip::Ends) {
+        if matches!(self.grip, Grip::Segment(_) | Grip::Corner(_) | Grip::Many(_) | Grip::Ends | Grip::Spread(_)) {
             return self.trail.clone();
         }
         let Grip::Via { at, .. } = self.grip else { return vec![] };
@@ -471,6 +475,9 @@ impl Held {
     }
     /// The tracks that were taken hold of with that one, the nearest first.
     pub(super) fn others(&self) -> Vec<&String> {
+        if matches!(self.grip, Grip::Spread(_)) {
+            return self.own.iter().rev().skip(1).collect();
+        }
         // The router finds the other half of a pair by itself.
         if self.pair == Pair::Taken || !matches!(self.grip, Grip::Many(_) | Grip::Ends) {
             return vec![];
@@ -579,7 +586,7 @@ impl Held {
     }
     fn laid_later(&self, to: XY, waits: &[[f64; 2]]) -> Vec<Vec<XY>> {
         let lay = |(k, r): (usize, &Run)| match &self.grip {
-            Grip::Ends => r.points.clone(),
+            Grip::Ends | Grip::Spread(_) => r.points.clone(),
             Grip::Many(at) => drag_shapes::segment_later(&r.points, at[k], self.target(k, to), 0., waits[k]),
             Grip::Free(i) => drag_shapes::free(&r.points, *i, to),
             Grip::Block(b) => b.lay(k, r, to, |r, end| self.led(r, end)),
@@ -634,7 +641,7 @@ impl Doc {
         if of.len() == all.len() { vec![] } else { of.iter().map(|l| (*l).to_owned()).collect() }
     }
     /// The layers a via is on, none for all.
-    fn via_layers(&self, t: Raw) -> R<Vec<String>> {
+    pub(super) fn via_layers(&self, t: Raw) -> R<Vec<String>> {
         // With two there is nothing to ask.
         if self.layers.iter().filter(|l| l.copper).count() < 3 { Ok(vec![]) } else { Ok(self.layers_of_via(&self.expression(t)?)) }
     }
@@ -793,7 +800,10 @@ impl Doc {
         if !self.whole_tunings(ids)?.is_empty() {
             return Ok(None);
         }
-        let [id] = ids[..] else { return if free { Ok(None) } else { self.hold_tracks(ids, at) } };
+        let [id] = ids[..] else {
+            // Several keep their direction, also where one alone would go at any angle.
+            return self.hold_tracks(ids, at);
+        };
         let t = self.get(id)?;
         let n = self.expression(t)?;
         let net = self.text_at(t.net_off, t.net_len)?.to_owned();

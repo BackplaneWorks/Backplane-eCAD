@@ -67,7 +67,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     let text = try {
         let b = kicad_cli.plot.gerber_board_nodes(src.clone(), move nodes, input, project, extra_vars, "", "")?
         b.settle_nets(project)
-        b.gencad(input, "10.99.0-bp.17.4", opts)?
+        b.gencad(input, kicad_cli.release.VERSION, opts)?
     } catch { kicad_plot.Unsupported { what } => {
         if !kicad_cli.plot.bridge_enabled() { std.sys.Stdio.eprintln("not written natively: $what") }
         return kicad_cli.plot.BRIDGE

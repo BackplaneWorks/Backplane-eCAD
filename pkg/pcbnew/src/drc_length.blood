@@ -92,17 +92,26 @@ pub fn away(a: pcbnew.geom.P, b: pcbnew.geom.P, p: pcbnew.geom.P) -> i64 {
     pcbnew.geom.round(c * c / f.to_f64())
 }
 
+/// Is one of the two a point that the other does not pass? KiCad 10.99 let those meet when their boxes did.
+pub fn off_point(a: pcbnew.geom.P, b: pcbnew.geom.P, c: pcbnew.geom.P, d: pcbnew.geom.P) -> bool {
+    if a == b && c == d { return a != c }
+    (c == d && away(a, b, c) > 3) || (a == b && away(c, d, a) > 3)
+}
+
 /// SEG::Intersect of `a`-`b` with `c`-`d`, worked out along the second.
 fn meet(a: pcbnew.geom.P, b: pcbnew.geom.P, c: pcbnew.geom.P, d: pcbnew.geom.P) -> Option<pcbnew.geom.P> {
     if std.num.max(a.x, b.x) < std.num.min(c.x, d.x) || std.num.max(c.x, d.x) < std.num.min(a.x, b.x)
         || std.num.max(a.y, b.y) < std.num.min(c.y, d.y) || std.num.max(c.y, d.y) < std.num.min(a.y, b.y) { return .None }
+    if off_point(a, b, c, d) { return .None }
     let e = pcbnew.geom.sub(b, a)
     let f = pcbnew.geom.sub(d, c)
     let o = pcbnew.geom.sub(c, a)
     let det = across(f, e)
     if det == 0 {
         if across(e, o) != 0 { return .None }
-        let level = e.x.abs() >= e.y.abs()
+        // A point has no direction, the other one does.
+        let way = if a == b { f } else { e }
+        let level = way.x.abs() >= way.y.abs()
         let (s0, s1, t0, t1) = if level { (a.x, b.x, c.x, d.x) } else { (a.y, b.y, c.y, d.y) }
         let lo = std.num.max(std.num.min(s0, s1), std.num.min(t0, t1))
         let hi = std.num.min(std.num.max(s0, s1), std.num.max(t0, t1))
@@ -277,27 +286,27 @@ fn Curve.points(q: Curve, error: i64 = ARC_ERROR) -> Vec<pcbnew.geom.P> {
 }
 
 /// SHAPE_LINE_CHAIN: points, the one or two arcs each lies on, and the arcs.
-priv struct Path {
+struct Path {
     pts: Vec<pcbnew.geom.P> = []
     on: Vec<(u64, u64)> = []
     arcs: Vec<Curve> = []
 }
 
-priv fn Path.first(p: Path) -> pcbnew.geom.P { p.pts[0] }
-priv fn Path.last(p: Path) -> pcbnew.geom.P { p.pts[p.pts.len() - 1] }
-priv fn Path.shared(p: Path, i: u64) -> bool { p.on[i].0 != NONE && p.on[i].1 != NONE }
-priv fn Path.arc_at(p: Path, i: u64) -> u64 { if p.shared(i) { p.on[i].1 } else { p.on[i].0 } }
+fn Path.first(p: Path) -> pcbnew.geom.P { p.pts[0] }
+fn Path.last(p: Path) -> pcbnew.geom.P { p.pts[p.pts.len() - 1] }
+fn Path.shared(p: Path, i: u64) -> bool { p.on[i].0 != NONE && p.on[i].1 != NONE }
+fn Path.arc_at(p: Path, i: u64) -> u64 { if p.shared(i) { p.on[i].1 } else { p.on[i].0 } }
 
 /// Whether the part after point `i` belongs to an arc.
-priv fn Path.curved(p: Path, i: u64) -> bool {
+fn Path.curved(p: Path, i: u64) -> bool {
     i + 1 < p.pts.len() && p.arc_at(i) != NONE && p.arc_at(i) == p.on[i + 1].0
 }
 
-priv fn Path.begins(p: Path, i: u64) -> bool {
+fn Path.begins(p: Path, i: u64) -> bool {
     p.curved(i) && (p.shared(i) || p.arcs[p.arc_at(i)].a == p.pts[i])
 }
 
-priv fn Path.put(mut p: Path, q: pcbnew.geom.P) {
+fn Path.put(mut p: Path, q: pcbnew.geom.P) {
     if !p.pts.is_empty() && p.last() == q { return }
     p.pts.push(q)
     p.on.push((NONE, NONE))
@@ -305,7 +314,7 @@ priv fn Path.put(mut p: Path, q: pcbnew.geom.P) {
 
 priv fn moved(k: u64, by: u64) -> u64 { if k == NONE { NONE } else { k + by } }
 
-priv fn Path.join(mut p: Path, q: Path) {
+fn Path.join(mut p: Path, q: Path) {
     if q.pts.is_empty() { return }
     let n = p.arcs.len()
     for a in q.arcs { p.arcs.push(a) }
@@ -328,7 +337,7 @@ priv fn Path.join(mut p: Path, q: Path) {
     }
 }
 
-priv fn Path.bend(mut p: Path, q: Curve) {
+fn Path.bend(mut p: Path, q: Curve) {
     let pts = q.points()
     if pts.len() < 3 {
         let on: Vec<(u64, u64)> = []
@@ -343,7 +352,7 @@ priv fn Path.bend(mut p: Path, q: Curve) {
     p.join(Path { pts, on, arcs: [bare] })
 }
 
-priv fn Path.reversed(p: Path) -> Path {
+fn Path.reversed(p: Path) -> Path {
     let out = Path {}
     let n = p.arcs.len()
     for i in 0..p.pts.len() {
@@ -366,7 +375,7 @@ priv fn Path.reversed(p: Path) -> Path {
 }
 
 /// Where the straight part or the arc at point `i` ends, or none after the last.
-priv fn Path.next(p: Path, i: u64) -> u64 {
+fn Path.next(p: Path, i: u64) -> u64 {
     let last = p.pts.len() - 1
     if i >= last { return NONE }
     if p.on[i].0 == NONE { return if i + 1 == last { NONE } else { i + 1 } }
@@ -378,7 +387,7 @@ priv fn Path.next(p: Path, i: u64) -> u64 {
 }
 
 /// SHAPE_LINE_CHAIN::Slice from point `from` through point `to`.
-priv fn Path.slice(p: Path, from: u64, to: u64) -> Path {
+fn Path.slice(p: Path, from: u64, to: u64) -> Path {
     let out = Path {}
     let i = from
     if p.curved(i) && !p.begins(i) {
@@ -425,7 +434,7 @@ priv fn Path.slice(p: Path, from: u64, to: u64) -> Path {
 }
 
 /// SHAPE_LINE_CHAIN::Length, which drops the fraction of every arc.
-priv fn Path.length(p: Path) -> i64 {
+fn Path.length(p: Path) -> i64 {
     let total: i64 = 0
     for i in 1..p.pts.len() { if !p.curved(i - 1) { total += whole_length(p.pts[i - 1], p.pts[i]) } }
     for q in p.arcs { total = (total.to_f64() + q.length()).to_i64() }
@@ -433,7 +442,7 @@ priv fn Path.length(p: Path) -> i64 {
 }
 
 /// The path with everything before point `out` (after it when `!forward`) replaced by the way over `hit` to `centre`.
-priv fn Path.cut(p: Path, centre: pcbnew.geom.P, hit: Option<pcbnew.geom.P>, out: u64, forward: bool) -> Path {
+fn Path.cut(p: Path, centre: pcbnew.geom.P, hit: Option<pcbnew.geom.P>, out: u64, forward: bool) -> Path {
     let q = Path {}
     if forward {
         q.put(centre)

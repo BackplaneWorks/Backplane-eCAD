@@ -28,6 +28,8 @@ pub fn swapped(mut s: Scene, swaps: [Swap]) -> bool {
     }
     doc.push(")")
     let one = try { build(move doc)? } catch { _ => return false }
+    // The first stitching area brings a layer of its own.
+    if stitched_in(one) && !stitched_in(s) { return false }
     let .Some(old) = roots(s, which, ids, false) else { return false }
     let .Some(new) = roots(one, which, ids, true) else { return false }
     let same = true
@@ -97,6 +99,11 @@ pub fn swapped(mut s: Scene, swaps: [Swap]) -> bool {
     s.prims = move prims
     s.drawn = move drawn
     true
+}
+
+priv fn stitched_in(s: Scene) -> bool {
+    for l in s.layers { if l.id == L_STITCHING { return true } }
+    false
 }
 
 priv struct Pile { items: Vec<Item>, prims: Vec<Prim>, drawn: Vec<bool> }

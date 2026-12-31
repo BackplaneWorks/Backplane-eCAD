@@ -16,6 +16,9 @@ pub struct Editing {
     pub flip: Mirror,
     /// A click on a free end on a sheet starts a wire: KiCad's `drawing.auto_start_wires`.
     pub start_wires: bool,
+    /// Automatically place sheet pins for hierarchical labels when placing a sheet from file:
+    /// KiCad's `drawing.auto_place_sheet_pins` (default `true`).
+    pub auto_place_sheet_pins: bool,
     /// At what angles lines run on a sheet, `drawing.line_mode`, and on a board.
     pub sheet_lines: Lines,
     pub board_lines: Lines,
@@ -41,6 +44,7 @@ impl Default for Editing {
             step: 90.,
             flip: Mirror::Horizontal,
             start_wires: true,
+            auto_place_sheet_pins: true,
             sheet_lines: Lines::Right,
             board_lines: Lines::Free,
             sheet_arcs: ArcEdit::Center,

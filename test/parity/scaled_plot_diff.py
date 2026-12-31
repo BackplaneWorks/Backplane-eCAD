@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare `pcb export` (gerbers, svg, pdf, ps, dxf, stats, copper-json) on uniformly scaled footprints against KiCad 17.4.
+"""Compare `pcb export` (gerbers, svg, pdf, ps, dxf, stats, copper-json) on scaled footprints against KiCad 17.4.
 
 Usage: scaled_plot_diff.py BLOOD_CLI
 """
@@ -13,7 +13,7 @@ from pathlib import Path
 
 KICAD = os.environ.get(
     "KICAD_CLI",
-    str(Path.home() / ".backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli"),
+    str(Path.home() / ".backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5/bin/kicad-cli"),
 )
 
 
@@ -119,23 +119,16 @@ CASES = [
             rot=0,
         ),
     ),
-]
-
-REFUSED = [
-    ("anisotropic", make_board('    (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (uuid "00000000-0000-4000-8000-000000000501"))', scale="2 1.5")),
-    ("negative", make_board('    (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (uuid "00000000-0000-4000-8000-000000000502"))', scale="-2 -2")),
-    ("table_in_scaled", make_board('    (table (column_count 1) (border (external yes) (header no) (stroke (width 0.1) (type solid))) (separators (rows no) (cols no) (stroke (width 0.1) (type solid))) (column_widths 5) (row_heights 3) (cells (table_cell "a" (start 0 0) (end 5 3) (margins 0.2 0.2 0.2 0.2) (stroke (width 0.1) (type solid)) (layer "F.SilkS") (uuid "00000000-0000-4000-8000-000000000503") (effects (font (size 1 1))))))', scale="2 2")),
     ("custom_pad_in_scaled", make_board('    (pad "1" smd custom (at 0 0) (size 0.5 0.5) (layers "F.Cu") (options (clearance outline) (anchor circle)) (primitives (gr_line (start 0 0) (end 1 0) (width 0.2))) (uuid "00000000-0000-4000-8000-000000000504"))', scale="2 2")),
+    ("negative", make_board('    (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (uuid "00000000-0000-4000-8000-000000000502"))', scale="-2 -2")),
+    ("zero_y", make_board('    (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (uuid "00000000-0000-4000-8000-000000000502"))', scale="1 0")),
+    ("anisotropic", make_board('    (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (uuid "00000000-0000-4000-8000-000000000501"))', scale="2 1.5")),
+    ("table_in_scaled", make_board('    (table (column_count 1) (border (external yes) (header no) (stroke (width 0.1) (type solid))) (separators (rows no) (cols no) (stroke (width 0.1) (type solid))) (column_widths 5) (row_heights 3) (cells (table_cell "a" (start 0 0) (end 5 3) (margins 0.2 0.2 0.2 0.2) (stroke (width 0.1) (type solid)) (layer "F.SilkS") (uuid "00000000-0000-4000-8000-000000000503") (effects (font (size 1 1))))))', scale="2 2")),
 ]
 
 
 def norm_gerber(b: bytes) -> bytes:
-    out = []
-    for line in b.splitlines():
-        if line.startswith((b"G04 Created by", b"%TF.CreationDate", b"%TF.GenerationSoftware")):
-            continue
-        out.append(line)
-    return b"\n".join(out)
+    return re.sub(rb"(?:(?<=TF\.CreationDate,)|(?<= date ))\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:[+-]\d\d:\d\d|Z)?", b"DATE", b)
 
 
 def norm_svg(b: bytes) -> bytes:
@@ -218,16 +211,6 @@ def main() -> int:
                 else:
                     print(f"SAME {name} {fmt} ({len(kf)} files)")
 
-        for name, text in REFUSED:
-            total += 1
-            board = tmp / f"{name}.kicad_pcb"
-            board.write_text(text)
-            brc, _, berr = run_export(cli, "svg", board, tmp / f"b_{name}.svg")
-            if brc != 2:
-                bad += 1
-                print(f"FAIL refused {name}: expected rc=2, got {brc} ({berr!r})")
-            else:
-                print(f"REFUSED {name} (rc=2 as expected)")
     finally:
         shutil.rmtree(tmp)
     print(f"{total - bad} of {total} passed")

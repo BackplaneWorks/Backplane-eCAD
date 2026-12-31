@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Compares a board imported by kicad-blood with the one KiCad makes of the same file.
+"""Compares a board imported by Backplane-eCAD with the one KiCad makes of the same file.
 
   import_diff.py OURS.kicad_pcb KICAD.kicad_pcb [--order] [--show N]
 
+Set KICAD_IMPORT_COMPARE_11=1 for the 20261217 KiCad 11 oracle. It checks both file headers separately.
 Ids are new on every import, so they do not count, nor does the packing of the files kept in the board (their checksums do).
 Items are matched as sets; --order also wants the same order. Beside each board, the footprint library made with it and its
 table are compared too. Exit code 0 when all is the same, 1 when not.
@@ -41,7 +42,7 @@ def plain(t):
     if t and t[0] in ("uuid", "tstamp"):
         return None
     if t and t[0] == "members":
-        # Ids are new each time: what a pattern or group holds is told by how many.
+        # Compare member counts because imports assign fresh IDs.
         return f"(members {len(t) - 1})"
     if t and t[0] == "path" and len(t) == 2:
         # The sheet's part of the path is a new id each time.
@@ -58,8 +59,16 @@ def label(t):
     return name
 
 
-def compare(ours, theirs, where, show, order):
+def compare(ours, theirs, where, show, order, root=True):
     """Prints what differs and returns how many items do."""
+    if os.environ.get("KICAD_IMPORT_COMPARE_11") == "1" and root:
+        for tree, version, generator in ((ours, "20261031", '"10.99"'), (theirs, "20261217", '"11.0"')):
+            metadata = [x for x in tree if isinstance(x, list) and x and x[0] in ("version", "generator_version")]
+            if metadata != [["version", version], ["generator_version", generator]]:
+                print(f"{where}: unexpected file header {metadata!r}")
+                return 1
+        ours = [x for x in ours if not isinstance(x, list) or x[0] not in ("version", "generator_version")]
+        theirs = [x for x in theirs if not isinstance(x, list) or x[0] not in ("version", "generator_version")]
     a = [x for x in ours if isinstance(x, list) and plain(x)]
     b = [x for x in theirs if isinstance(x, list) and plain(x)]
     wrong = 0
@@ -83,7 +92,7 @@ def compare(ours, theirs, where, show, order):
                 if x[0] == y[0] and x[0] in ("footprint", "setup", "general", "layers", "embedded_files") and label(x) == label(y) and spot(x) == spot(y):
                     mine.remove((x, p))
                     his.remove((y, q))
-                    wrong += compare(x, y, f"{where}/{label(x)}", show, order)
+                    wrong += compare(x, y, f"{where}/{label(x)}", show, order, root=False)
                     break
     kinds = Counter((x[0], "ours") for x, _ in mine) + Counter((y[0], "KiCad") for y, _ in his)
     if kinds:

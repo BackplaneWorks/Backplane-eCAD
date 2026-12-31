@@ -1,6 +1,7 @@
 //! KiCad's default hotkeys. Which command a key means depends on the editor (`B` draws a bus in a
 //! schematic and fills zones on a board).
-//! One departure: Ctrl+Shift+Z is redo in both editors, so a board's zone tool is on Shift+Z.
+//! Ctrl+Shift+Z is redo in both editors, so a board's zone tool is on Shift+Z.
+//! Both editors also accept Backplane's comment shortcut when the host hasn't reserved it.
 use crate::ui::EditorMode;
 use super::pane::finish_route::Taking;
 
@@ -45,6 +46,16 @@ pub enum Command {
     MirrorAbout,
     /// Tracks take the width of the one they start on, or do not.
     StartingWidth,
+    /// The key of a tool starts at the cursor, or only takes the tool up.
+    FirstKey,
+    /// Tracks leave and enter pads straight along the pad's axes, or do not.
+    SquarePads,
+    /// Which via a change of layer makes while routing. None: the next of the three.
+    ViaSpan(Option<super::tools::ViaSpans>),
+    /// The selected tracks move aside from one that is clicked.
+    SpreadTracks,
+    /// How far apart they move: asked for, or a grid step more or less.
+    SpreadDistance(Option<bool>),
     Properties,
     Place,
     Wire,
@@ -125,6 +136,7 @@ pub enum Command {
     EditValue,
     EditFootprint,
     ShowDatasheet,
+    EditInEditor,
     EditInLibrary,
     ClearLocalRatsnest,
     ChangeSymbol,
@@ -140,6 +152,7 @@ pub enum Command {
     SaveAs,
     SaveCopy,
     Revert,
+    UpgradeFormat,
     Fit,
     FitSelection,
     ZoomIn,
@@ -197,12 +210,15 @@ pub enum Command {
     CustomSizes,
     /// How tracks bend: this way, or the next one there is.
     TrackCorners(Option<super::track_corners::Corners>),
-    /// Of the bumps that make a track longer.
+    /// Of the meanders that make a track longer.
     BumpStep { spacing: bool, up: bool },
     /// Of the track being drawn: on to the nearest open end, or go on from there.
     AttemptFinish,
     RouteFromEnd,
     RouteSelected(super::pane::finish_route::Taking),
+    /// Pick connections and draw the way they take, or just route what is selected.
+    SketchRoute,
+    SketchSelected,
     BlindVia,
     MicroVia,
     ViaTo(super::pane::ViaSort),
@@ -210,6 +226,15 @@ pub enum Command {
     StackHere,
     StackPlace,
     StackFrom,
+    /// Via stitching areas, and all that is generated.
+    StitchArea,
+    StitchExclude,
+    StitchClear,
+    RebuildAll,
+    RebuildTuning,
+    /// Makes the selected pad the first end of its net chain, or the second.
+    TerminalPad { second: bool },
+    RebuildSelected,
     MoveExactly,
     PositionRelative,
     CreateArray,
@@ -243,6 +268,9 @@ pub enum Command {
     MagneticSnapAllLayers,
     MagneticSnapToggle,
     ToggleGridOverrides,
+    /// Everything of a sort in a list below the drawing.
+    Search,
+    ToggleSmartGuides,
     GridFast1,
     GridFast2,
     GridFastCycle,
@@ -283,6 +311,10 @@ pub enum Command {
     SplitDown,
     /// The schematic, the board or the 3D view in a new pane.
     Beside(EditorMode),
+    /// The same document again in another window of the system.
+    NewWindow,
+    /// The schematic, the board or the 3D view in another window.
+    InWindow(EditorMode),
     ClosePane,
     NextPane,
     NextTab,
@@ -295,7 +327,7 @@ impl Command {
     /// These work on every page.
     pub fn of_panes(self) -> bool {
         use Command::*;
-        matches!(self, Open | ListHotkeys | SplitRight | SplitDown | Beside(_) | ClosePane | NextPane | NextTab | PreviousTab | CloseTab)
+        matches!(self, Open | ListHotkeys | SplitRight | SplitDown | Beside(_) | NewWindow | InWindow(_) | ClosePane | NextPane | NextTab | PreviousTab | CloseTab)
     }
 }
 
@@ -338,6 +370,7 @@ pub fn command(kind: Kind, key: &str, cmd: bool, shift: bool, alt: bool) -> Opti
         (false, false, false, "f") if kind == Pcb => Flip,
         (false, false, false, "f") if kind == Schematic => EditFootprint,
         (false, false, false, "e") => Properties,
+        (true, false, false, "e") if matches!(kind, Schematic | Pcb) => EditInEditor,
         (true, true, false, "e") if matches!(kind, Schematic | Pcb) => EditInLibrary,
         (false, false, false, "a") => Place,
         (false, false, false, "w") if kind == Schematic => Wire,
@@ -369,8 +402,11 @@ pub fn command(kind: Kind, key: &str, cmd: bool, shift: bool, alt: bool) -> Opti
         (false, true, false, "x") if kind == Pcb => RouteSelected(Taking::Near),
         (false, true, false, "e") if kind == Pcb => RouteSelected(Taking::Far),
         (false, true, false, "f") if kind == Pcb => RouteSelected(Taking::Alone),
+        (false, true, false, "k") if kind == Pcb => SketchRoute,
+        (false, true, false, "j") if kind == Pcb => SketchSelected,
         (false, false, false, "v") if kind == Schematic => EditValue,
         (false, true, true, "v") if kind == Pcb => BlindVia,
+        (true, false, true, "v") if kind == Pcb => ViaSpan(None),
         (false, true, false, ",") | (false, _, false, "<") if kind == Pcb => ViaTo(super::pane::ViaSort::Through),
         (false, true, true, ",") | (false, _, true, "<") if kind == Pcb => ViaTo(super::pane::ViaSort::Blind),
         (true, true, false, "x") if kind == Pcb => Via,
@@ -386,7 +422,7 @@ pub fn command(kind: Kind, key: &str, cmd: bool, shift: bool, alt: bool) -> Opti
         (false, false, true, "`") if kind == Pcb => ToggleNetHighlight,
         (false, false, false, "~") | (false, true, false, "`") => ClearHighlight,
         // Shift is how some keyboards type it.
-        (false, _, false, ";") => Comment,
+        (false, _, false, ";") | (true, false, false, ";") => Comment,
         (true, false, false, "f") => Find,
         (false, false, false, "f3") => FindNext,
         (false, false, true, "f3") => FindPrevious,
@@ -420,6 +456,8 @@ pub fn command(kind: Kind, key: &str, cmd: bool, shift: bool, alt: bool) -> Opti
         (false, false, false, "n") => GridNext,
         (false, true, false, "n") => GridPrevious,
         (true, true, false, "g") => ToggleGridOverrides,
+        (true, false, false, "g") if matches!(kind, Schematic | Pcb) => Search,
+        (false, true, false, "g") if kind == Pcb => ToggleSmartGuides,
         (false, true, false, "s") if kind == Pcb => MagneticSnapToggle,
         (true, false, false, "u") => Units,
         (false, false, false, "space") => ResetOrigin,
@@ -473,6 +511,7 @@ pub fn command(kind: Kind, key: &str, cmd: bool, shift: bool, alt: bool) -> Opti
         (true, false, false, "e") => Export,
         (true, false, false, "\\") => SplitRight,
         (true, true, false, "\\" | "|") | (true, _, false, "|") => SplitDown,
+        (true, false, true, "n") => NewWindow,
         (true, true, false, "w") => ClosePane,
         (true, false, false, "w") => CloseTab,
         (false, false, false, "f6") => NextPane,
@@ -488,6 +527,10 @@ mod tests {
     #[test]
     fn keys_follow_the_editor() {
         let at = |kind, key| command(kind, key, false, false, false);
+        for kind in [Kind::Schematic, Kind::Pcb] {
+            assert_eq!(at(kind, ";"), Some(Command::Comment));
+            assert_eq!(command(kind, ";", true, false, false), Some(Command::Comment));
+        }
         assert_eq!(at(Kind::Schematic, "b"), Some(Command::Bus));
         assert_eq!(at(Kind::Pcb, "b"), Some(Command::FillZones));
         assert_eq!(at(Kind::Schematic, "x"), Some(Command::Flip));
@@ -506,6 +549,8 @@ mod tests {
         assert_eq!(command(Kind::Schematic, "s", false, true, false), None);
         assert_eq!(command(Kind::Pcb, "g", true, true, false), Some(Command::ToggleGridOverrides));
         assert_eq!(command(Kind::Schematic, "g", true, true, false), Some(Command::ToggleGridOverrides));
+        assert_eq!(command(Kind::Pcb, "g", false, true, false), Some(Command::ToggleSmartGuides));
+        assert_eq!(command(Kind::Schematic, "g", false, true, false), None);
         assert_eq!(at(Kind::Pcb, "f4"), Some(Command::ZoomCenter));
         assert_eq!(at(Kind::Schematic, "f4"), Some(Command::ZoomCenter));
         assert_eq!(at(Kind::Pcb, "enter"), Some(Command::CursorClick));
@@ -519,6 +564,8 @@ mod tests {
         assert_eq!(at(Kind::Schematic, "f"), Some(Command::EditFootprint));
         assert_eq!(at(Kind::Schematic, "d"), Some(Command::ShowDatasheet));
         assert_eq!(at(Kind::Pcb, "d"), Some(Command::Drag));
+        assert_eq!(command(Kind::Schematic, "e", true, false, false), Some(Command::EditInEditor));
+        assert_eq!(command(Kind::Pcb, "e", true, false, false), Some(Command::EditInEditor));
         assert_eq!(command(Kind::Schematic, "e", true, true, false), Some(Command::EditInLibrary));
         assert_eq!(command(Kind::Pcb, "e", true, true, false), Some(Command::EditInLibrary));
         // One zooms, the other changes the layer.

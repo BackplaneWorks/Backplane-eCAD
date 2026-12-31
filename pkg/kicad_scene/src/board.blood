@@ -21,11 +21,22 @@ pub fn build(move src: str) -> Scene fails { kicad_sexpr.Bad, Unsupported } {
     scene
 }
 
+/// `build` for one copy of a schematic sheet, where each symbol shows the unit it has there.
+pub fn build_copy(move src: str, project: str, path: str) -> Scene fails { kicad_sexpr.Bad, Unsupported } {
+    let nodes = kicad_sexpr.parse(src)?
+    let Built { scene, .. } = built(move src, move nodes, project, path)?
+    scene
+}
+
 /// A scene with the text and nodes it came from, handed back for reuse.
 pub struct Built { pub scene: Scene, pub src: str, pub nodes: Vec<kicad_sexpr.Node> }
 
 /// `build` for text whose nodes the caller already has from kicad_sexpr.parse(src).
 pub fn build_parsed(move src: str, move nodes: Vec<kicad_sexpr.Node>) -> Built fails { Unsupported } {
+    built(move src, move nodes, "", "")?
+}
+
+priv fn built(move src: str, move nodes: Vec<kicad_sexpr.Node>, project: str, path: str) -> Built fails { Unsupported } {
     if nodes.len() < 2 { fail Unsupported { at: 0 } }
     let h = nodes[1]
     let head = src[h.start..h.end].clone()
@@ -33,6 +44,8 @@ pub fn build_parsed(move src: str, move nodes: Vec<kicad_sexpr.Node>) -> Built f
         else if head == "kicad_mbsch" { MBSCH } else if head == "kicad_mbasm" { MBASM }
         else if head == "kicad_sch" { SCHEMATIC } else if head == "kicad_symbol_lib" { SYMBOL_LIB } else { fail Unsupported { at: h.start } }
     let b = blank(move src, move nodes, kind)
+    b.copy_project = project.clone()
+    b.copy_path = path.clone()
     if find(b, 0, "version") is .Some(v) {
         let n = b.nodes[v + 2]
         b.out.version = std.num.parse_i64(b.src[n.start..n.end]) ?? 0
@@ -118,6 +131,7 @@ priv fn board_item(mut b: B, j: u64) {
         }
         return finish(mut b, it)
     }
+    if tag(b, j, "generated") { return stitching(mut b, j) }
     // A drawing on the board has no fields of its own, nor those of the footprint before it.
     b.vars.clear()
     art(mut b, j, NONE, HERE)
@@ -257,10 +271,60 @@ priv fn zone(mut b: B, j: u64, parent: u32, f: Frame) {
     finish(mut b, it)
 }
 
+/// The outline of a via stitching area with the marks KiCad draws inside of it. Nothing else that is generated is drawn.
+priv fn stitching(mut b: B, j: u64) {
+    let .Some(t) = find(b, j, "type") else { return }
+    if string(b, t + 2) != "via_stitch" { return }
+    if !b.specs.contains("Via stitching") { declare(mut b, L_STITCHING, 5, "Via stitching") }
+    let l = layer_of(mut b, j)
+    let it = begin(mut b, j, STITCHING, NONE, l)
+    if find(b, j, "name") is .Some(n) { named(mut b, it, string(b, n + 2)) }
+    if find(b, j, "net_name") is .Some(n) {
+        let s = intern(mut b, string(b, n + 2))
+        b.out.items[it.to_u64()].net_off = s.off
+        b.out.items[it.to_u64()].net_len = s.len
+    }
+    let .Some(o) = find(b, j, "outline") else { return finish(mut b, it) }
+    let first = points(mut b, o, HERE)
+    let n = b.out.points.len() - first
+    if n == 0 { return finish(mut b, it) }
+    located(mut b, it, b.out.points[first], 0)
+    run(mut b, POLYGON, L_STITCHING, first, 100_000, OUTLINE)
+    // KiCad takes the side of the middle of the corners for inside.
+    let mx = 0.0
+    let my = 0.0
+    for k in 0..n {
+        mx += b.out.points[first + k].x.to_f64() / n.to_f64()
+        my += b.out.points[first + k].y.to_f64() / n.to_f64()
+    }
+    for k in 0..n {
+        let p = b.out.points[first + k]
+        let q = b.out.points[first + (k + 1) % n]
+        let dx = (q.x - p.x).to_f64()
+        let dy = (q.y - p.y).to_f64()
+        let long = std.f64.sqrt(dx * dx + dy * dy)
+        if long < 1.0 { continue }
+        let toward = 0.0 - dy * (mx - (p.x + q.x).to_f64() / 2.0) + dx * (my - (p.y + q.y).to_f64() / 2.0)
+        let side = if toward >= 0.0 { 500_000.0 } else { -500_000.0 }
+        let at = 2_000_000.0
+        while at < long {
+            let x = p.x.to_f64() + dx * at / long
+            let y = p.y.to_f64() + dy * at / long
+            line(mut b, L_STITCHING, Pt { x: std.f64.round(x).to_i64(), y: std.f64.round(y).to_i64() },
+                Pt { x: std.f64.round(x - dy / long * side).to_i64(), y: std.f64.round(y + dx / long * side).to_i64() }, 0, OUTLINE)
+            at += 2_000_000.0
+        }
+    }
+    finish(mut b, it)
+}
+
 priv fn footprint(mut b: B, j: u64) {
     let l = layer_of(mut b, j)
     let it = begin(mut b, j, FOOTPRINT, NONE, l)
     if !b.nodes[j + 2].list { named(mut b, it, string(b, j + 2)) }
+    if flag(b, j, "duplicate_pad_numbers_are_jumpers") || find(b, j, "jumper_pad_groups") is .Some(_) {
+        b.out.items[it.to_u64()].flags |= JUMPERS
+    }
     let f = HERE
     let angle: i64 = 0
     if find(b, j, "transform") is .Some(t) {

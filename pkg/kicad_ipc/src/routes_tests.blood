@@ -242,3 +242,36 @@ test "v1 routing distinguishes absent board, incomplete specifier and empty sele
         assert dispatch_route(mut s, optimize, doc.view_of()).words == "item 00000000-0000-4000-8000-999999999999 is not on the board"
     }
 }
+
+test "a sketched route is shown without changing the board, and says what has no way" {
+    provide { std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let link = r#"{"net":"SIG1","from":{"id":"00000000-0000-4000-8000-000000000102"},"to":{"x":20000000,"y":10000000}}"#
+        let none = r#"{"net":"SIG1","from":{"id":"00000000-0000-4000-8000-000000000102"},"to":{"id":"","x":1,"y":1}}"#
+        let input = "{\"text\":${std.json.encode(MINI_ROUTE_BOARD)},\"links\":[$none,$link],\"layer\":\"B.Cu\"}"
+        let r = std.json.decode<SketchReply>(sketch_preview(input))?
+        assert r.error.is_empty() && r.routed == 1 && r.failed.len() == 1 && r.failed[0] == 0
+        assert r.length_nm >= 10000000 && !r.items.is_empty() && !r.timed_out
+        // The board counts its nets, so the tracks do.
+        for t in r.items { assert t.contains("(net 1)") }
+        // A guide leads round.
+        let led = std.json.decode<SketchReply>(sketch_preview(input.replace("\"layer\":\"B.Cu\"", "\"guide\":[[10000000,5000000],[20000000,5000000]]")))?
+        assert led.routed == 1 && led.length_nm > r.length_nm + 3000000
+    }
+}
+
+test "a row of the grid is shut wherever an edge is within reach" {
+    let edges: Vec<(i64, i64, i64, i64)> = [(2507, -428, 2507, 1169), (-1900, 700, 2300, 700), (-2100, -1300, 1700, 2200), (2600, -900, -1400, 1500), (800, 800, 800, 800)]
+    for e in edges {
+        let (u, v) = (pcbnew.geom.pt(e.0, e.1), pcbnew.geom.pt(e.2, e.3))
+        for reach in [60.0f64, 450.0, 897.0] {
+            for n in -40i64..41 {
+                let y = n * 100
+                let (lo, hi) = row_near(u, v, reach, y)
+                for m in -50i64..51 {
+                    let x = m * 100
+                    if pcbnew.geom.point_seg(pcbnew.geom.pt(x, y), u, v).d <= reach * reach { assert lo - 1 <= x && x <= hi + 1 }
+                }
+            }
+        }
+    }
+}

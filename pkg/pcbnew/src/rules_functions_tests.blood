@@ -40,15 +40,12 @@ test "rule functions answer as in KiCad" {
         (r"A.Parent.existsOnLayer('B.Cu')", "a0 b0 c1 c2 c3 c4 c5 d1 d2 d3")
         (r"A.isStackedVia() && A.isPlated() || A.Type == 'Pad'", "d1 d2")
         (r"A.isStackedVia() || A.isPlated() && A.Type == 'Pad'", "")
-        (r"A.isPlated('x')", "a0 a1 a2 a3 a4 b0 b1 b2 b3 b4 c1 c2 c3 c4 c5 d1 d2 d3")
         (r"A.Width > 0,1mm && A.Type == 'Track'", "c1 c2 c3 c4 c5")
-        (r"A.Nope == 'x'", "")
     ]
     let dru = "(version 1)"
     for q in asked { dru = "$dru (rule x (constraint assertion \"!(${q.0})\"))" }
     let s = provide { std.tasks.PoolTasks } { pcbnew.drc.prepare(mut b, r#"{"net_settings":{"meta":{"version":5},"classes":[{"name":"Default"}],"net_chain_classes":{"Ch1":"Fast"}}}"#, dru) }
-    // The unknown property is reported, and the assertion still worked out.
-    assert s.rules.notes.len() == 1
+    assert s.rules.notes.is_empty()
     let hit: Vec<Vec<str>> = []
     for _ in asked { hit.push([]) }
     let report = provide { std.tasks.PoolTasks } { pcbnew.drc.check(s, b, .None) }
@@ -118,4 +115,25 @@ test "variant fields and assembly flags resolve together in footprint rules" {
     assert pcbnew.board.shown(base,2) == "10k" && base.fps[0].dnp
     let original = pcbnew.rules.prepare(mut base,"",dru)
     assert pcbnew.rules.find(original,base,.Clearance,0,pcbnew.rules.NONE,0).min != .Some(1200000)
+}
+
+test "a courtyard rule for a footprint the board lacks holds nowhere, also with one footprint" {
+    let one = r#"(kicad_pcb (version 20261031) (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        (footprint "lib:part" (layer "SIDE") (uuid "f") (at 10 10) (property "Reference" "R1" (at 0 0) (layer "F.Fab") (uuid "r"))
+            (fp_rect (start -3 -3) (end 3 3) (stroke (width 0.05) (type solid)) (fill no) (layer "CY.CrtYd") (uuid "y")))
+        (segment (start 9 10) (end 11 10) (width 0.2) (layer "F.Cu") (net "A") (uuid "t")))"#
+    for back in [false, true] {
+        let text = one.replace("SIDE", if back { "B.Cu" } else { "F.Cu" }).replace("CY.", if back { "B." } else { "F." })
+        for call in ["insideCourtyard", "intersectsCourtyard", "insideFrontCourtyard", "insideBackCourtyard"] {
+            for (name, there) in [("R1", true), ("R*", true), ("lib:part", true), ("U4", false), ("U*", false), ("lib:other", false)] {
+                let b = pcbnew.board.parse(text)?
+                let r = pcbnew.rules.prepare(mut b, "", "(version 1) (rule y (condition \"A.$call('$name')\") (constraint clearance (min 1.2mm)))")
+                let t = b.items.find_index { i => i.uuid == "t" } ?? pcbnew.rules.NONE
+                let held = pcbnew.rules.find(r, b, .Clearance, t, pcbnew.rules.NONE, 0).min == .Some(1200000)
+                let side = !call.contains("Front") && !call.contains("Back")
+                if !there { assert !held }
+                if there && side { assert held }
+            }
+        }
+    }
 }

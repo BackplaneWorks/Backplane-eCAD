@@ -57,6 +57,7 @@ struct Sense {
 struct Meaning {
     root: u64 = NONE
     bad: str = ""
+    /// Only a number without a unit. KiCad says so and still works the expression out.
     odd: str = ""
     pair: bool = false
     second: bool = false
@@ -409,23 +410,25 @@ priv fn lower_call(mut r: Rules, mut x: Sense, t: Vec<Twig>, chain: str, m: Twig
     }
     args.reverse()
     let .Some(it) = found else {
-        if args.len() > (arity(f) ?? 1) { r.crowded = true }
         return put(mut r, Node { op: .Call, text: if arity(f).is_none() { "?" } else { "lost $f" }, args })
     }
     if arity(f).is_none() {
-        if args.len() > 1 { r.crowded = true }
         return put(mut r, Node { op: .Call, text: "?", args })
     }
-    let why = refused(r, f, args)
+    let want = arity(f) ?? 0
+    let why = if args.len() != want { "Function '${m.text}' takes $want argument${if want == 1 { "" } else { "s" }}" } else { refused(r, f, args) }
     if !why.is_empty() { odd(mut x, why) }
-    if args.len() > (arity(f) ?? 0) { r.crowded = true }
     put(mut r, Node { op: .Call, who: if it.0 == 4 { 0 } else { it.0 }, up: it.1, text: f, args })
 }
 
 priv fn settle(mut r: Rules, mut x: Sense, t: Vec<Twig>, root: u64) -> u64 {
     let id = lower(mut r, mut x, t, root)
-    if x.numbers == 1 && !x.missing.is_empty() { odd(mut x, "Missing units for '${x.missing}'| (must be mm, in, mil, deg, fs, or ps)") }
+    unitless(mut x)
     id
+}
+
+priv fn unitless(mut x: Sense) {
+    if x.numbers == 1 && !x.missing.is_empty() { odd(mut x, "Missing units for '${x.missing}'| (must be mm, in, mil, deg, fs, or ps)") }
 }
 
 /// Reads a condition or an assertion.
@@ -434,7 +437,10 @@ priv fn whole(mut r: Rules, text: str) -> Meaning {
     let root = q.all() catch { Wrong { why } => { return Meaning { bad: why } } }
     if root == NONE { return Meaning { root: plain(mut r, 1.0) } }
     let x = Sense {}
-    let id = settle(mut r, mut x, q.tree, root)
+    let id = lower(mut r, mut x, q.tree, root)
+    // As KiCad 11: whatever else is wrong with it, a rule that cannot be read as written does not run.
+    if !x.odd.is_empty() { return Meaning { bad: x.odd, pair: x.pair } }
+    unitless(mut x)
     Meaning { root: id, odd: x.odd, pair: x.pair, second: x.second }
 }
 

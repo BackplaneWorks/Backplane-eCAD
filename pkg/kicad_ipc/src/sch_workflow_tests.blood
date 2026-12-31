@@ -205,7 +205,7 @@ test "commands on a design start from its root sheet when only a sub-sheet is op
 }
 
 test "changes to a sheet that isn't open wait for a save" {
-    provide { std.sys.MemFs(), std.sys.Env.Empty, std.sys.Random.Fixed } {
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs(), std.sys.Env.Empty, std.sys.Random.Fixed } {
         sw_test_design()?
         let s = server("human")
         s.docs.push(open_doc(DOC_SCH, "/d/p.kicad_sch")?)
@@ -223,7 +223,7 @@ test "changes to a sheet that isn't open wait for a save" {
 }
 
 test "with reused sheet suffixes both uses of a sheet get one number" {
-    provide { std.sys.MemFs(), std.sys.Env.Empty, std.sys.Random.Fixed } {
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs(), std.sys.Env.Empty, std.sys.Random.Fixed } {
         sw_test_design()?
         std.sys.Fs.write("/d/p.kicad_pro", std.bytes.of_str("{\"schematic\": {\"annotation\": {\"reused_sheet_suffixes\": true}}}\n"))?
         let root = std.sys.Fs.read_text("/d/p.kicad_sch")?

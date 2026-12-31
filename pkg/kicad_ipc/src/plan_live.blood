@@ -10,7 +10,7 @@ priv fn derived_of(s: Server, p: Plan, bpath: str) -> std.json.Value needs { std
     let source = std.sys.Fs.read_text(bpath) ?? ""
     let project = std.sys.Fs.read_text("${stem(bpath)}.kicad_pro") ?? ""
     for d in s.docs {
-        if d.path != bpath { continue }
+        if normalize_path(d.path) != normalize_path(bpath) { continue }
         source = kicad_doc.render(d.src) ?? source
         project = std.sys.Fs.read_text("${d.dir}${d.project}.kicad_pro") ?? project
     }
@@ -267,7 +267,7 @@ priv fn handle_plan(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs,
             plan_reply(p, bpath, std.json.Value.Null, "")
         }
         "kiapi.backplane.plan.VerifyPlan" => {
-            for d in s.docs { if d.path == bpath { return verify_live_plan(d, c) } }
+            for d in s.docs { if normalize_path(d.path) == normalize_path(bpath) { return verify_live_plan(d, c) } }
             unhandled(c.kind)
         }
         "kiapi.backplane.plan.SelectPlanItems" => {

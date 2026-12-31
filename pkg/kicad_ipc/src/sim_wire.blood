@@ -41,6 +41,9 @@ priv fn sim_param(x: eeschema.sim.ParamText) -> std.bytes.Bytes {
     o
 }
 
+/// A file's path as KiCad gives it on this system: with backslashes on Windows.
+priv fn file_name_here(path: str) -> str { if std.os.windows() { path.replace("/", "\\") } else { path.clone() } }
+
 priv fn sim_symbol_model(x: eeschema.sim.SymbolModel) -> std.bytes.Bytes {
     let o = std.bytes.Bytes.new()
     put_text(mut o, 1, x.reference)
@@ -57,7 +60,7 @@ priv fn sim_symbol_model(x: eeschema.sim.SymbolModel) -> std.bytes.Bytes {
     put_text(mut o, 12, x.spice_primitive)
     put_text(mut o, 13, x.model_name)
     put_text(mut o, 14, x.library)
-    put_text(mut o, 15, x.library_path)
+    put_text(mut o, 15, file_name_here(x.library_path))
     for v in x.pins { put_message(mut o, 16, sim_pin_map(v)) }
     for v in x.params { put_message(mut o, 17, sim_param(v)) }
     put_text(mut o, 18, x.netlist_line)
@@ -240,7 +243,7 @@ priv fn sim_setup(x: eeschema.sim.Setup) -> std.bytes.Bytes {
     let o = std.bytes.Bytes.new()
     for v in x.tabs { put_message(mut o, 1, sim_analysis(v)) }
     put_text(mut o, 2, x.workbook)
-    put_text(mut o, 3, x.workbook_path)
+    put_text(mut o, 3, file_name_here(x.workbook_path))
     for v in x.user_defined_signals { put_part(mut o, 4, std.bytes.of_str(v)) }
     put_text(mut o, 5, x.schematic_command)
     for v in x.schematic_directives { put_part(mut o, 6, std.bytes.of_str(v)) }
@@ -352,8 +355,8 @@ priv fn simulation_request(s: Server, i: u64, op: str, body: [u8]) -> eeschema.s
     q.share = std.sys.Env.var("KICAD_SHARE") ?? ""
     if q.share.is_empty() {
         if std.sys.Env.var("KICAD_RUNTIME") is .Some(root) {
-            if !root.is_empty() { q.share = std.path.join(root, "share/kicad").replace("\\", "/") }
-        }
+            if !root.is_empty() { q.share = kicad_cli.erc.share_of(root).replace("\\", "/") }
+        } else if s.libraries is .Some(home) { q.share = home.stock.clone() }
     }
     if op == "GetSimulationModels" {
         q.references = sim_strings(body, 2)

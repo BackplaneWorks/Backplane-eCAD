@@ -49,7 +49,6 @@ priv fn fails_alone(text: str, project: str) -> bool needs { std.sys.Fs } {
 priv fn planned(kind: str, settings: str) -> str needs { std.sys.Fs } {
     let text = "{\"jobs\":[{\"id\":\"j\",\"type\":\"$kind\",\"settings\":$settings}],\"outputs\":[{\"id\":\"o\",\"type\":\"folder\",\"settings\":{\"output_path\":\"out\"}}]}"
     match parse_and_plan(text, "/proj/demo.kicad_pro", "") {
-        .NeedBridge => "bridge",
         .Error { msg } => "error",
         .Ready { jobs } => {
             if jobs.len() == 1 && jobs[0].kind == WRONG { return "error" }
@@ -65,6 +64,11 @@ test "a jobset value that is no word of its setting is the first of them, and ID
         std.sys.Fs.make_dir_all("/proj") ?? ()
         std.sys.Fs.write("/proj/demo.kicad_pcb", std.bytes.of_str("(kicad_pcb)")) ?? ()
         std.sys.Fs.write("/proj/demo.kicad_sch", std.bytes.of_str("(kicad_sch)")) ?? ()
+        assert planned("pcb_drc", r#"{"severity":-1}"#).contains("--severity-error --severity-warning --severity-exclusions")
+        assert planned("sch_erc", r#"{"severity":-32}"#).contains("--severity-error --units")
+        assert planned("pcb_export_3d", r#"{"format":"stpz"}"#) == "error"
+        assert planned("pcb_export_3d", r#"{"format":"stpz","output_filename":"dir/"}"#) == "error"
+        assert planned("sch_export_bom", r#"{"fields_labels":["A,B",""]}"#).contains(r#"--job-labels=["A,B",""]"#)
         assert planned("pcb_export_idf", r#"{"units":1,"origin":3}"#).contains(" --units mils --origin user ")
         assert planned("pcb_export_idf", r#"{"units":0,"origin":0}"#).contains(" --units mm --origin drill ")
         assert planned("pcb_export_idf", r#"{"units":7,"origin":7}"#).contains(" --units mm --origin center ")
@@ -96,12 +100,12 @@ test "jobset settings have KiCad's names and defaults, and none is dropped" {
         assert planned("pcb_export_pos", r#"{"format":"csv"}"#).contains("--side front -o demo-top-pos.csv") && planned("pcb_export_pos", r#"{"format":"csv"}"#).contains("--side back -o demo-bottom-pos.csv")
         assert planned("pcb_export_pos", r#"{"output_filename":"${PROJECTNAME}.x/p.txt","single_file":true}"#).contains("--side both -o demo.x/p-all.txt")
         assert planned("sch_export_plot_svg", r#"{"format":"svg","output_dir":"plots"}"#) == "sch export svg -o plots /proj/demo.kicad_sch"
-        assert planned("sch_export_plot_svg", r#"{"format":"svg","show_hop_over":true}"#) == "sch export svg -o  /proj/demo.kicad_sch"
-        assert planned("sch_export_plot_svg", r#"{"format":"svg","show_hop_over":false}"#) == "sch export svg --no-hop-over -o  /proj/demo.kicad_sch"
-        assert planned("sch_export_plot_pdf", r#"{"format":"pdf","show_hop_over":false}"#) == "sch export pdf --no-hop-over -o demo.pdf /proj/demo.kicad_sch"
-        assert planned("sch_export_plot_ps", r#"{"format":"post","show_hop_over":false}"#) == "sch export ps --no-hop-over -o  /proj/demo.kicad_sch"
-        assert planned("sch_export_plot_png", r#"{"output_dir":"pngs","dpi":150,"antialias":false,"show_hop_over":true,"use_background_color":false}"#) == "sch export png --no-background-color --dpi 150 --no-antialias -o pngs /proj/demo.kicad_sch"
-        assert planned("sch_export_plot_png", r#"{"output_dir":"pngs","dpi":150,"antialias":false,"show_hop_over":false,"use_background_color":false}"#) == "sch export png --no-hop-over --no-background-color --dpi 150 --no-antialias -o pngs /proj/demo.kicad_sch"
+        assert planned("sch_export_plot_svg", r#"{"format":"svg","show_hop_over":true}"#) == "sch export svg --draw-hop-over -o  /proj/demo.kicad_sch"
+        assert planned("sch_export_plot_svg", r#"{"format":"svg","show_hop_over":false}"#) == "sch export svg -o  /proj/demo.kicad_sch"
+        assert planned("sch_export_plot_pdf", r#"{"format":"pdf","show_hop_over":false}"#) == "sch export pdf -o demo.pdf /proj/demo.kicad_sch"
+        assert planned("sch_export_plot_ps", r#"{"format":"post","show_hop_over":false}"#) == "sch export ps -o  /proj/demo.kicad_sch"
+        assert planned("sch_export_plot_png", r#"{"output_dir":"pngs","dpi":150,"antialias":false,"show_hop_over":true,"use_background_color":false}"#) == "sch export png --draw-hop-over --no-background-color --dpi 150 --no-antialias -o pngs /proj/demo.kicad_sch"
+        assert planned("sch_export_plot_png", r#"{"output_dir":"pngs","dpi":150,"antialias":false,"show_hop_over":false,"use_background_color":false}"#) == "sch export png --no-background-color --dpi 150 --no-antialias -o pngs /proj/demo.kicad_sch"
         let bpng = planned("pcb_export_png", r#"{"layers":["F.Cu"],"gen_mode":"multi","dpi":150,"antialias":false,"use_background_color":true,"black_and_white":true}"#)
         assert bpng.contains("pcb export png ") && bpng.contains(" --dpi 150 --no-antialias --use-theme-background ") && bpng.contains(" --black-and-white ")
         assert planned("pcb_export_png", r#"{"layers":["F.Cu"],"gen_mode":"single","plot_ref_des":false}"#).contains(" --mode-single -o demo.png ") && !bpng.contains("--exclude")
@@ -119,6 +123,13 @@ test "jobset settings have KiCad's names and defaults, and none is dropped" {
         for kind in ["gerbers", "svg", "pdf", "dxf", "copper_json", "ipc2581"] {
             assert planned("pcb_export_$kind", r#"{"layers":["F.Cu"],"plot_drawing_sheet":false,"check_zones":true}"#).contains(" --check-zones ")
         }
+        let pos = planned("pcb_export_pos", r#"{"variant":"A","output_filename":"file-${VARIANT}.pos"}"#)
+        assert pos.contains("file-A-top.pos") && pos.contains("file-A-bottom.pos")
+        assert planned("pcb_render", r#"{"width":640,"height":480,"variant":"A","output_filename":"image-${VARIANT}.png"}"#).contains("image-A.png")
+        for kind in ["pcb_export_3d", "pcb_drc"] {
+            assert planned(kind, r#"{"variant":"A","output_filename":"file-${VARIANT}.out"}"#).contains("file-A.out")
+        }
+        assert planned("pcb_export_ipc2581", r#"{"variant_names":["A","B"],"output_filename":"fab-${VARIANT}.xml"}"#).contains("fab-A.xml")
         let fab = planned("pcb_export_ipc2581", r#"{"data_set":"fabrication","version":"B","net_names":"anonymize","sections":"KG","field_bom_map.mfg_pn":"MPN","variant_names":["A","B"]}"#)
         assert fab.contains(" --version B --net-names anonymize --sections KG --bom-col-mfg-pn MPN --data-set fabrication --variant A ")
         assert planned("pcb_export_ipc2581", r#"{"mode":"stackup","sections":"","custom_sections":true}"#).contains(" --data-set stackup --no-optional-sections ")
@@ -129,8 +140,8 @@ test "jobset settings have KiCad's names and defaults, and none is dropped" {
         assert planned("special_execute", r#"{"command":"echo ${PROJECTNAME} ${KICAD_PROJECT_PCB}"}"#) == "special_execute --command echo demo /proj/demo.kicad_pcb -o j.log"
         assert planned("special_execute", r#"{"command":"false","ignore_exit_code":true,"record_output":false}"#) == "special_execute --command false --ignore-exit-code"
         assert planned("special_execute", r#"{"command":"echo ${UNKNOWN_VAR}"}"#) == r"special_execute --command echo ${UNKNOWN_VAR} -o j.log"
-        // What the native commands cannot do is KiCad's to do.
-        assert planned("pcb_export_ipcd356", r#"{"output_filename":"${KICAD10_SYMBOL_DIR}.d356"}"#) == "bridge"
+        // A name that is unset remains literal.
+        assert planned("pcb_export_ipcd356", r#"{"output_filename":"${KICAD10_SYMBOL_DIR}.d356"}"#).contains(r"${KICAD10_SYMBOL_DIR}.d356")
         let fitted = planned("sch_export_plot_dxf", r#"{"format":"dxf","page_size":"A4","min_pen_width":0,"plot_all":false,"sheet_path":"/a/b","color_theme":"user"}"#)
         for words in [" --theme user ", " --on-paper A4 ", " --thinnest-line 0 ", " --one-sheet /a/b "] { assert fitted.contains(words) }
         assert planned("sch_export_plot_svg", r#"{"format":"pdf","plot_all":false}"#).contains(" -o ./ ")

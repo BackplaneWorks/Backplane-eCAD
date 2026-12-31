@@ -7,7 +7,7 @@ import atexit, json, os, random, re, shutil, subprocess, sys, tempfile, zlib
 from concurrent.futures import ThreadPoolExecutor
 O = os.path.abspath(sys.argv[1])
 ONLY = sys.argv[2] if len(sys.argv) > 2 else ""
-K = os.environ.get("KICAD_CLI") or os.path.expanduser("~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli")
+K = os.environ.get("KICAD_CLI") or os.path.expanduser("~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5/bin/kicad-cli")
 HERE = os.path.dirname(os.path.abspath(__file__))
 W = os.environ.get("KEEP") or tempfile.mkdtemp(prefix="color-themes.", dir=os.environ.get("BP_TMP"))
 if not os.environ.get("KEEP"): atexit.register(shutil.rmtree, W, True)

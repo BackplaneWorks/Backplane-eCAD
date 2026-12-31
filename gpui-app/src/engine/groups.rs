@@ -6,6 +6,14 @@ use super::board_edits::{Batch, identity};
 use std::collections::HashSet;
 use crate::editors::sexpr::{Sexpr, list, quote};
 
+#[derive(Clone, Debug)]
+pub(super) struct SchGroupMeta {
+    pub(super) hi: u64,
+    pub(super) lo: u64,
+    pub(super) name: String,
+    pub(super) locked: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Groups {
     parent: HashMap<u64, u64>,
@@ -13,11 +21,62 @@ pub(super) struct Groups {
     /// The groups that have a tuning pattern or via stack in them, by its UUID. As those are not drawn,
     /// their tracks and vias count as members of the group.
     made: HashMap<(u64, u64), u64>,
+    /// Schematic `(group ...)` metadata synthesized from serialized text (since `kicad_scene`
+    /// only emits `KB_ITEM_GROUP` for boards, not schematics).
+    sch_meta: HashMap<u64, SchGroupMeta>,
 }
 
 impl Groups {
-    pub(super) fn read(doc: &Doc) -> R<Self> {
+    pub(super) fn read(doc: &mut Doc) -> R<Self> {
         let mut groups = Self::default();
+        if doc.kind == KB_DOC_SCHEMATIC {
+            // Fast check: skip S-expression parse when the schematic has no `(group ...)` nodes.
+            let has_group = read(0, |p, n, r| unsafe {
+                api().kb_doc_serialize(doc.h, p, n, r)
+            })
+            .ok()
+            .and_then(|b| String::from_utf8(b).ok())
+            .is_some_and(|s| s.contains("(group"));
+            if !has_group {
+                return Ok(groups);
+            }
+            let (exprs, _) = doc.existing_group_map()?;
+            // Pass 1: assign stable IDs and record metadata for every schematic group.
+            let mut sch_ids: HashMap<String, u64> = HashMap::new();
+            for (u, node) in &exprs {
+                let Some((hi, lo)) = uuid_words(u) else { continue };
+                let next = doc.stable.len() as u64 + 1;
+                let id = *doc.stable.entry((hi, lo)).or_insert(next);
+                sch_ids.insert(u.clone(), id);
+                groups.sch_meta.insert(
+                    id,
+                    SchGroupMeta {
+                        hi,
+                        lo,
+                        name: node.arg(0),
+                        locked: node.flag("locked"),
+                    },
+                );
+            }
+            // Pass 2: link live member IDs (drawn items in `doc.index` or nested schematic groups).
+            for (u, node) in &exprs {
+                let Some(&id) = sch_ids.get(u) else { continue };
+                let Some(members) = node.get("members") else { continue };
+                let mut all = HashSet::new();
+                for j in 1..members.items().len() {
+                    let Some(key) = uuid_words(&members.arg(j - 1)) else { continue };
+                    if let Some(&m) = doc.stable.get(&key)
+                        && m != id
+                        && (doc.index.contains_key(&m) || groups.sch_meta.contains_key(&m))
+                    {
+                        all.insert(key);
+                        groups.parent.insert(m, id);
+                    }
+                }
+                groups.count.insert(id, all.len());
+            }
+            return Ok(groups);
+        }
         for (i, &raw) in doc.items.iter().enumerate() {
             if raw.kind != KB_ITEM_GROUP
                 || raw.parent != KB_NONE
@@ -40,6 +99,11 @@ impl Groups {
                     all.extend(within.iter().copied());
                     groups.parent.extend(within.iter().filter_map(drawn).map(|m| (m, id)));
                     groups.made.insert(key, id);
+                    if crate::editors::stitching::is(&n) {
+                        // It is drawn itself, beside its vias.
+                        all.insert(key);
+                        groups.parent.extend(drawn(&key).map(|m| (m, id)));
+                    }
                 } else {
                     all.insert(key);
                     groups.parent.extend(drawn(&key).map(|m| (m, id)));
@@ -48,6 +112,34 @@ impl Groups {
             groups.count.insert(id, all.len());
         }
         Ok(groups)
+    }
+
+    /// Strict direct parent group of `id` (never returning `id` itself even when `id` is a group).
+    pub(super) fn direct_parent(&self, id: u64) -> Option<u64> {
+        self.parent.get(&id).copied()
+    }
+
+    /// True if `ancestor` is a strict ancestor group of `descendant`.
+    pub(super) fn is_ancestor(&self, ancestor: u64, descendant: u64) -> bool {
+        let mut cur = descendant;
+        for _ in 0..=self.count.len() {
+            let Some(&p) = self.parent.get(&cur) else {
+                return false;
+            };
+            if p == ancestor {
+                return true;
+            }
+            cur = p;
+        }
+        false
+    }
+
+    pub(super) fn sch_uuid(&self, id: u64) -> Option<(u64, u64)> {
+        self.sch_meta.get(&id).map(|m| (m.hi, m.lo))
+    }
+
+    pub(super) fn sch_locked(&self, id: u64) -> Option<bool> {
+        self.sch_meta.get(&id).map(|m| m.locked)
     }
 
     /// Find the nearest group containing the entire selection. When expanding
@@ -409,10 +501,18 @@ impl Doc {
     pub(super) fn inherited_lock(&self, id: u64) -> Option<u64> {
         self.groups.locked_parent(id, |owner| {
             self.get(owner).is_ok_and(|t| t.flags & KB_FLAG_LOCKED != 0)
+                || self.groups.sch_locked(owner).unwrap_or(false)
         })
     }
 
     fn group_label(&self, id: u64) -> R<String> {
+        if let Some(meta) = self.groups.sch_meta.get(&id) {
+            return Ok(if meta.name.is_empty() {
+                format!("Unnamed · {:08x}", meta.hi >> 32)
+            } else {
+                meta.name.clone()
+            });
+        }
         let raw = self.get(id)?;
         let name = self.text_at(raw.name_off, raw.name_len)?;
         Ok(if name.is_empty() {
@@ -656,5 +756,58 @@ mod tests {
         assert!(doc.kind(owner).unwrap().1);
         doc.undo().unwrap();
         assert!(doc.text().unwrap() == before);
+    }
+
+    #[test]
+    fn direct_parent_returns_strict_enclosing_group_for_top_and_nested_groups() {
+        let mut g = Groups::default();
+        // Top-level P=20 containing nested G=10 and sibling C=3; G=10 contains A=1, B=2.
+        g.count.insert(10, 2);
+        g.count.insert(20, 2);
+        g.parent.insert(1, 10);
+        g.parent.insert(2, 10);
+        g.parent.insert(10, 20);
+        g.parent.insert(3, 20);
+        assert_eq!(g.direct_parent(20), None, "top-level group has no direct parent");
+        assert_eq!(g.direct_parent(10), Some(20), "nested group G returns strict parent P, not G");
+        assert_eq!(g.direct_parent(1), Some(10));
+        assert_eq!(g.direct_parent(3), Some(20));
+
+        // Verify `plan_add_to_group` succeeds with `direct_parent` scope for both top-level and
+        // nested entered groups (adding sibling C=3 into nested G=10 without promoting to P=20).
+        let mut exprs = HashMap::new();
+        exprs.insert(
+            "g-uuid".to_string(),
+            crate::editors::sexpr::parse(r#"(group "G" (uuid "g-uuid") (members "a" "b"))"#).unwrap(),
+        );
+        let top_plan = group_edits::plan_add_to_group(
+            &exprs,
+            &["g-uuid".into(), "c".into()],
+            None,
+        )
+        .expect("top-level entered G adds loose C");
+        assert_eq!(top_plan.put.len(), 1);
+        assert!(top_plan.put[0].compact().contains("\"c\""));
+
+        exprs.insert(
+            "p-uuid".to_string(),
+            crate::editors::sexpr::parse(r#"(group "P" (uuid "p-uuid") (members "g-uuid" "c"))"#)
+                .unwrap(),
+        );
+        let nested_plan = group_edits::plan_add_to_group(
+            &exprs,
+            &["g-uuid".into(), "c".into()],
+            Some("p-uuid"),
+        )
+        .expect("nested entered G inside P adds sibling C without promoting to P");
+        assert!(
+            nested_plan
+                .put
+                .iter()
+                .any(|n| n.get("uuid").is_some_and(|u| u.arg(0) == "g-uuid")
+                    && n.compact().contains("\"c\"")),
+            "nested G must gain C: {:?}",
+            nested_plan.put
+        );
     }
 }

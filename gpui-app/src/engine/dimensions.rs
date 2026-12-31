@@ -709,6 +709,10 @@ pub struct Style {
     pub turns: bool,
     pub arrow: f64,
     pub gap: f64,
+    /// For new zones: clearance, least width, and gap and spokes of thermal reliefs.
+    pub zone: [f64; 4],
+    /// Whether they join pads without spokes.
+    pub solid: bool,
     /// Line width, text height and width and pen: silk, copper, edges, courtyard, fab, others.
     classes: [[f64; 4]; 6],
 }
@@ -742,6 +746,8 @@ impl Style {
             turns: d["keep_text_aligned"].as_bool().unwrap_or(true),
             arrow: mm(&d["arrow_length"], 1.27),
             gap: mm(&d["extension_offset"], 0.5),
+            zone: [("min_clearance", 0.5), ("min_thickness", 0.25), ("thermal_relief_gap", 0.5), ("thermal_relief_spoke_width", 0.5)].map(|(k, none)| v["zones"][k].as_f64().filter(|n| *n >= 0.).unwrap_or(none)),
+            solid: v["zones"]["pad_connection"].as_u64() == Some(2),
             classes: [
                 class("silk", "silk", [0.1, 1., 0.1]),
                 class("copper", "copper", [0.2, 1.5, 0.3]),

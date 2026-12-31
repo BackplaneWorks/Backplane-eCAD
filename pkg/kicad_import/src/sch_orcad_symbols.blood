@@ -124,31 +124,29 @@ fn ora_fix_lib_id(name: str) -> str {
     out.into_str_lossy()
 }
 
+// Capture uses prefix markers when a name opens with a backslash and suffix markers otherwise.
 fn ora_pin_name_markup(name: str) -> str {
+    let prefix = name.starts_with("\\")
     let out = std.bytes.Bytes.new()
-    let over = std.bytes.Bytes.new()
-    let marked = false
-    for i in 0..name.len() {
-        let c = name.byte(i)
-        if c == '\\' { marked = true; continue }
-        if marked && c != ' ' && c != '\t' && c != '\r' && c != '\n' {
-            over.push_byte(c)
-        } else {
-            if over.len() > 0 {
-                out.push_bytes("~{")
-                out.push_bytes(over.view_of())
-                out.push_bytes("}")
-                over = std.bytes.Bytes.new()
-            }
-            out.push_byte(c)
+    let over = false
+    let i: u64 = 0
+    while i < name.len() {
+        let marked = false
+        if prefix {
+            while i < name.len() && name.byte(i) == '\\' { marked = true; i += 1 }
+            if i == name.len() { break }
         }
-        marked = false
+        let c = name.byte(i)
+        let start = i
+        i += 1
+        while i < name.len() && (name.byte(i) & 192) == 128 { i += 1 }
+        let end = i
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\\' { marked = false }
+        else if !prefix && i < name.len() && name.byte(i) == '\\' { marked = true; i += 1 }
+        if marked != over { out.push_str(if marked { "~{" } else { "}" }); over = marked }
+        out.push_str(name[start..end])
     }
-    if over.len() > 0 {
-        out.push_bytes("~{")
-        out.push_bytes(over.view_of())
-        out.push_bytes("}")
-    }
+    if over { out.push_byte('}') }
     out.into_str_lossy()
 }
 

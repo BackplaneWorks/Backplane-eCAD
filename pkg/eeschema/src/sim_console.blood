@@ -170,6 +170,8 @@ fn clean_lines(text: str, sent: Set<str>) -> Vec<str> {
             l = l[e + 3..l.len()].trim_start().clone()
             prompted = true
         }
+        // Without an X server ngspice says at its start that it cannot draw, which nobody asks of it.
+        if has_any(l, ["no graphics interface", "please check if X-server is running", "or ngspice is compiled properly"]) { continue }
         if l.is_empty() || (sent.contains(l) && (prompted || out.is_empty())) { continue }
         out.push(l)
     }
@@ -192,4 +194,5 @@ test "console problems" {
     let sent: Set<str> = Set.new()
     sent.insert("run out.raw")
     assert clean_lines("run out.raw\nngspice 3 -> run out.raw\r\n\nngspice 4 -> Note: x\n", sent) == ["Note: x"]
+    assert clean_lines("ERROR: (external)  no graphics interface;\n please check if X-server is running,\n or ngspice is compiled properly (see INSTALL)\n\nNote: x\n", sent) == ["Note: x"]
 }

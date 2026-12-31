@@ -247,7 +247,7 @@ pub fn export_sch_bom_xml(sch: kicad_cli.model.SchModel, source_path: str) -> st
     out.push_str("    <source>")
     push_xml_escaped(mut out, source_path)
     out.push_str("</source>\n")
-    out.push_str("    <tool>Eeschema 10.99.0-bp.17.4 (blood-kicad-cli)</tool>\n")
+    out.push_str("    <tool>Eeschema ${kicad_cli.release.VERSION}</tool>\n")
     out.push_str("  </design>\n")
     out.push_str("  <components>\n")
 

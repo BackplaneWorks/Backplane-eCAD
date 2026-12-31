@@ -6,7 +6,7 @@ import itertools, math, os, re, shutil, subprocess, sys, tempfile, zipfile
 from concurrent.futures import ThreadPoolExecutor
 
 OURS = os.path.abspath(sys.argv[1])
-KICAD = os.environ.get("KICAD_CLI") or os.path.expanduser("~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli")
+KICAD = os.environ.get("KICAD_CLI") or os.path.expanduser("~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5/bin/kicad-cli")
 WORK = tempfile.mkdtemp(prefix="outline-gaps.", dir=os.environ.get("BP_TMP"))
 ENV = dict(os.environ, BLOOD_KICAD_NO_BRIDGE="1")
 STROKE = '(stroke (width 0.05) (type default)) (layer "Edge.Cuts")'

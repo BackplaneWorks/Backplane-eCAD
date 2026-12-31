@@ -32,7 +32,8 @@ def session(binary, sheet):
         shutil.copytree(sheet.parent, project)
         sock = root + "/s"
         cache = Path(root) / "cache"
-        env = dict(os.environ, XDG_CACHE_HOME=str(cache), KICAD_SHARE=str(Path(RUNTIME) / "share/kicad"))
+        env = dict(os.environ, XDG_CACHE_HOME=str(cache), KICAD_RUNTIME=RUNTIME)
+        env.pop("KICAD_SHARE", None)  # the server finds it in the runtime itself
         p = subprocess.Popen(binary + ["--socket", sock, "--parent-pid", str(os.getpid())],
                              env=env, stdout=subprocess.DEVNULL)
         try:
@@ -84,7 +85,9 @@ def expand_ibis_cache(data, cache):
         match = re.fullmatch(rb'\.include "([^"]+/ibis/[^"/]+\.cache)"', line.strip())
         if match:
             source = Path(os.fsdecode(match[1])).resolve()
-            assert source.is_relative_to(cache.resolve()), source
+            # Only on Linux does KiCad read XDG_CACHE_HOME.
+            homes = [cache.resolve(), Path.home() / "Library/Caches/KiCad", Path.home() / "AppData/Local/KiCad"]
+            assert any(source.is_relative_to(home) for home in homes), source
             line = source.read_bytes()
         expanded.append(line)
         line_count += line.count(b"\n")
@@ -110,6 +113,14 @@ def expand_ibis_cache(data, cache):
     return pack(data, rewrite)
 
 
+def placed(ty, reply, project):
+    """The reply as text, with PROJECT for the folder. Windows paths come with either slash, and text doubles backslashes."""
+    said = decode(ty, reply)
+    for form in {project, project.replace("\\", "\\\\"), project.replace("\\", "/")}:
+        said = said.replace(form, "PROJECT")
+    return said
+
+
 def read(call, project):
     answers = []
     for op, args in (("GetSimulationModels", b""),
@@ -119,7 +130,7 @@ def read(call, project):
                      ("GetSimulationNetlist", ld(2, ".op") + ld(3, number(3, 0)))):
         ty, reply = call(op, args)
         assert reply
-        answers.append(decode(ty, reply).replace(project, "PROJECT"))
+        answers.append(placed(ty, reply, project))
     return answers
 
 
@@ -245,7 +256,7 @@ def assign_models(call, project):
         # starts returning unrelated symbols once its wanted set becomes empty.
         for op, payload in (("AssignSimulationModel", ref + args), ("GetSimulationModels", b"")):
             ty, data = call(op, payload)
-            answers.append(decode(ty, data).replace(project, "PROJECT"))
+            answers.append(placed(ty, data, project))
         assert source.read_bytes() == before
     return answers
 
@@ -259,7 +270,7 @@ def edit_workbook(call, project):
     replies = []
     for args in (edit, edit, ld(8, "pspice"), number(6, 0) + number(7, 1)):
         ty, data = call("SetSimulationSetup", args)
-        replies.append(decode(ty, data).replace(project, "PROJECT"))
+        replies.append(placed(ty, data, project))
         assert one(data, 1) == one(call("GetSimulationSetup")[1], 1)
     return replies
 

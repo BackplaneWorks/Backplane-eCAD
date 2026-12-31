@@ -20,7 +20,7 @@ test "default track query stops on its first clearance violation but full report
     }
 }
 
-test "pad hole checks survive a via clearance stopping the track search" {
+test "a pad beside a via is reported for its copper, and for the hole only when all is" {
     let .Ok(b) = try pcbnew.board.parse(r#"(kicad_pcb (version 20260901)
       (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
       (footprint "T" (layer "F.Cu") (at 5 5)
@@ -31,17 +31,37 @@ test "pad hole checks survive a via clearance stopping the track search" {
     }
     provide { std.tasks.PoolTasks } {
         let s = prepare(mut b, "", "(version 1) (rule spacing (constraint clearance (min 0.25mm)) (constraint hole_clearance (min 0.3mm)))")
-        let holes: u64 = 0
-        let copper: u64 = 0
-        for v in check_default(s,b).found {
-            if v.kind == "hole_clearance" { holes += 1 }
-            if v.kind == "clearance" { copper += 1 }
+        assert kinds_of(check_default(s,b).found) == (1, 0)
+        assert kinds_of(check(s,b,.None).found) == (1, 1)
+    }
+}
+
+/// How many clearances and hole clearances.
+priv fn kinds_of(found: [Violation]) -> (u64, u64) {
+    let copper: u64 = 0
+    let holes: u64 = 0
+    for v in found {
+        if v.kind == "clearance" { copper += 1 }
+        if v.kind == "hole_clearance" { holes += 1 }
+    }
+    (copper, holes)
+}
+
+// Checked with the KiCad 11 nightly 3186da1fc1 by copper_drc_oracle.py; the last pair is one that it does not look at.
+test "pairs of vias and pads are looked at on one layer where all are alike" {
+    let stack = "(padstack (mode front_inner_back) (layer \"Inner\" (shape circle) (size 1.4 1.4)) (layer \"B.Cu\" (shape circle) (size 0.9 0.9)))"
+    // F.Cu, the first inner layer and B.Cu.
+    for (more, want) in [("", 1u64), (stack, 3u64)] {
+        let b = pcbnew.board.parse("(kicad_pcb (version 20260901)
+          (layers (0 F.Cu signal) (4 In1.Cu signal) (6 In2.Cu signal) (2 B.Cu signal))
+          (footprint T (layer F.Cu) (at 5 5)
+            (pad 1 thru_hole circle (at 0 0) (size 0.9 0.9) (drill 0.5) (layers \"*.Cu\") $more (net A) (uuid a)))
+          (footprint T (layer F.Cu) (at 6.5 5)
+            (pad 1 thru_hole circle (at 0 0) (size 0.9 0.9) (drill 0.5) (layers \"*.Cu\") $more (net B) (uuid b))))")?
+        provide { std.tasks.PoolTasks } {
+            let s = prepare(mut b, "", "(version 1) (rule spacing (constraint clearance (min 0.7mm)))")
+            assert kinds_of(check(s,b,.None).found) == (want, 0)
         }
-        assert holes == 1
-        assert copper == 1
-        holes = 0
-        for v in check(s,b,.None).found { if v.kind == "hole_clearance" { holes += 1 } }
-        assert holes == 2
     }
 }
 

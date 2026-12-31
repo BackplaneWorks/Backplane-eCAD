@@ -1,0 +1,39 @@
+/// Documents named by a path, as the clients of each system write it.
+namespace kicad_ipc
+
+priv fn board_spec(file: str, dir: str) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.new()
+    put_uint(mut o, 1, DOC_PCB)
+    put_text(mut o, 4, file)
+    if !dir.is_empty() {
+        let project = std.bytes.Bytes.new()
+        put_text(mut project, 1, "a")
+        put_text(mut project, 2, dir)
+        put_message(mut o, 5, project)
+    }
+    o
+}
+
+test "a document is found by its path however a Windows client writes it" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let pcb = r#"(kicad_pcb (version 20261031) (general (thickness 1.6)) (layers (0 "F.Cu" signal) (2 "B.Cu" signal)))"#
+        std.sys.Fs.make_dir_all("C:/dev/my board") ?? ()
+        std.sys.Fs.write("C:/dev/my board/a.kicad_pcb", std.bytes.of_str(pcb)) ?? ()
+        let s = server("")
+        assert preload(mut s, "C:/dev/my board/a.kicad_pcb").is_none()
+        for name in ["a.kicad_pcb", "C:/dev/my board/a.kicad_pcb", r#"C:\dev\my board\a.kicad_pcb"#, r#"\\?\C:\dev\my board\a.kicad_pcb"#, "C:/dev/other/../my board/a.kicad_pcb"] {
+            assert pick_doc(s, name, 0) == .Some(0)
+            assert find_doc(s, DOC_PCB, name) == .Some(0)
+            for dir in ["", "C:/dev/my board", r#"C:\dev\my board"#, r#"\\?\C:\dev\my board\"#] {
+                let named = board_spec(name, dir)
+                assert find_doc_spec(s, named.view_of()) == .Some(0)
+                assert job_doc_index(s, named.view_of(), DOC_PCB) == .Some(0)
+            }
+            assert find_doc_spec(s, board_spec(name, r#"C:\dev\other"#).view_of()).is_none()
+        }
+        // The same name in another folder is another document.
+        for name in ["C:/dev/other/a.kicad_pcb", r#"C:\dev\other\a.kicad_pcb"#, r#"other\a.kicad_pcb"#] {
+            assert pick_doc(s, name, 0).is_none() && find_doc(s, DOC_PCB, name).is_none()
+        }
+    }
+}

@@ -16,7 +16,7 @@ fn open(name: &str, items: &str) -> Document {
         id(50), id(51), pad(52, "1", -3., "A"), pad(53, "2", -1., "B"), pad(54, "3", 1., "C"), pad(55, "4", 3., "C")
     );
     let edge = r#"(gr_rect (start 0 0) (end 60 40) (stroke (width 0.05) (type default)) (fill no) (layer "Edge.Cuts") (uuid "33333333-3333-4333-8333-333333333333"))"#;
-    let path = std::env::temp_dir().join(format!("{name}-{}.kicad_pcb", std::process::id()));
+    let path = std::env::temp_dir().join(format!("block-{name}-{}.kicad_pcb", std::process::id()));
     std::fs::write(&path, format!(r#"(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.99") (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (5 "F.SilkS" user) (1 "F.Mask" user) (13 "F.Paste" user) (25 "Edge.Cuts" user)) (setup (pad_to_mask_clearance 0)) {edge} {part} {items})"#)).unwrap();
     let doc = Document::open(&path).unwrap();
     std::fs::remove_file(&path).unwrap();
@@ -60,7 +60,7 @@ fn a_part_takes_its_tracks_along() {
     let mut doc = open("part", &items);
     let was = doc.text().unwrap();
     let part = doc.find(&id(50)).unwrap();
-    let held = doc.hold_block(&[part], [20., 20.]).unwrap().unwrap();
+    let held = doc.hold_block(&[part], [20., 20.], false).unwrap().unwrap();
     assert_eq!((held.runs.len(), held.block().unwrap().len(), held.stays()), (2, 1 + 3, 0), "{held:?}");
     let lead = doc.drag_lead(&held, [21., 21.], Way::Walk).unwrap();
     assert!(lead.clear, "{lead:?}");
@@ -98,7 +98,7 @@ fn a_block_of_vias_and_tracks() {
         track(8, "A", [12., 5.], [12., 12.])].concat();
     let mut doc = open("chain", &items);
     let ids: Vec<u64> = [3, 4, 5].map(|n| doc.find(&id(n)).unwrap()).to_vec();
-    let held = doc.hold_block(&ids, [10., 5.]).unwrap().unwrap();
+    let held = doc.hold_block(&ids, [10., 5.], false).unwrap().unwrap();
     assert_eq!((held.block().unwrap().len(), held.runs.len()), (3, 3), "{held:?}");
     let was = doc.text().unwrap();
     doc.apply(&Edit::Drag { ids: ids.clone(), delta: [0., 2.] }).unwrap();
@@ -109,12 +109,57 @@ fn a_block_of_vias_and_tracks() {
     assert!(doc.text().unwrap() == was);
     // A selected track that fixed vias hold goes sideways, beside a via that moves.
     let ids = [doc.find(&id(3)).unwrap(), doc.find(&id(6)).unwrap()];
-    let held = doc.hold_block(&ids, [10., 5.]).unwrap().unwrap();
+    let held = doc.hold_block(&ids, [10., 5.], false).unwrap().unwrap();
     let Grip::Block(b) = &held.grip else { panic!() };
     assert_eq!(b.goes.iter().filter(|g| **g == Goes::Side).count(), 1, "{held:?}");
     // Drawings are not dragged this way.
     let edge = doc.find("33333333-3333-4333-8333-333333333333").unwrap();
-    assert!(doc.hold_block(&[edge, ids[0]], [0., 0.]).unwrap().is_none());
+    assert!(doc.hold_block(&[edge, ids[0]], [0., 0.], false).unwrap().is_none());
+}
+
+/// What is dragged at a free angle, as KiCad 11 does with G: tracks that follow stay one straight piece.
+#[test]
+#[ignore = "requires the real Blood library"]
+fn free_angles_leave_the_tracks_straight() {
+    let via = |n: u32, net: &str, x: f64, y: f64| format!(r#"(via (at {x} {y}) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "{net}") (uuid "{}"))"#, id(n));
+    let same = |all: Vec<(String, Vec<XY>)>, want: &[(u32, [XY; 2])]| {
+        assert_eq!(all.len(), want.len(), "{all:?}");
+        for (n, ends) in want {
+            let t = &all.iter().find(|t| t.0 == id(*n)).unwrap_or_else(|| panic!("no {n}: {all:?}")).1;
+            assert!((away(t[0], ends[0]) < 1e-6 && away(t[1], ends[1]) < 1e-6) || (away(t[0], ends[1]) < 1e-6 && away(t[1], ends[0]) < 1e-6), "{n}: {t:?}");
+        }
+    };
+    // A part.
+    let items = [track(1, "A", [17., 20.], [12., 20.]), track(2, "A", [12., 20.], [10., 22.]), via(3, "A", 10., 22.), track(4, "B", [19., 20.], [19., 30.])].concat();
+    let mut doc = open("free-part", &items);
+    let was = doc.text().unwrap();
+    let part = doc.find(&id(50)).unwrap();
+    let held = doc.hold_block(&[part], [20., 20.], true).unwrap().unwrap();
+    assert!(held.free && doc.drag_lead(&held, [21., 20.5], Way::Walk).unwrap().clear);
+    assert_eq!(doc.apply(&Edit::DragFree { ids: vec![part], delta: [1., 0.5] }).unwrap(), [part]);
+    same(tracks(&mut doc, "A"), &[(1, [[18., 20.5], [12., 20.]]), (2, [[12., 20.], [10., 22.]])]);
+    same(tracks(&mut doc, "B"), &[(4, [[20., 20.5], [19., 30.]])]);
+    doc.undo().unwrap();
+    assert!(doc.text().unwrap() == was);
+    // Vias with the track between them.
+    let items = [via(1, "A", 5., 5.), track(2, "A", [5., 5.], [10., 5.]), via(3, "A", 10., 5.), track(4, "A", [10., 5.], [15., 5.]), via(5, "A", 15., 5.), track(6, "A", [15., 5.], [20., 5.]), via(7, "A", 20., 5.)].concat();
+    let mut doc = open("free-chain", &items);
+    let ids: Vec<u64> = [3, 4, 5].map(|n| doc.find(&id(n)).unwrap()).to_vec();
+    doc.apply(&Edit::DragFree { ids, delta: [0., 2.] }).unwrap();
+    same(tracks(&mut doc, "A"), &[(2, [[5., 5.], [10., 7.]]), (4, [[10., 7.], [15., 7.]]), (6, [[15., 7.], [20., 5.]])]);
+    // Several tracks alone keep their direction either way.
+    let mut doc = open("free-tracks", &[track(1, "A", [5., 5.], [15., 5.]), track(2, "B", [5., 6.], [15., 6.])].concat());
+    let ids: Vec<u64> = [1, 2].map(|n| doc.find(&id(n)).unwrap()).to_vec();
+    let [free, bent] = [true, false].map(|f| {
+        let mut held = doc.hold_track(&ids, [10., 5.], f, false).unwrap().unwrap();
+        // A map prints in any order.
+        let gaps = std::mem::take(&mut held.gaps);
+        (format!("{held:?}"), gaps)
+    });
+    assert_eq!(free, bent);
+    // A drawing has no tracks to take along.
+    let edge = doc.find("33333333-3333-4333-8333-333333333333").unwrap();
+    assert!(doc.apply(&Edit::DragFree { ids: vec![edge], delta: [1., 0.] }).is_err());
 }
 
 #[test]
@@ -264,7 +309,7 @@ fn pads_keep_to_custom_rules_and_keepouts() {
         std::fs::write(at.with_extension("kicad_dru"), format!("(version 1)\n{rule}")).unwrap();
         let mut doc = Document::open(&at).unwrap();
         let part = doc.find(&id(50)).unwrap();
-        let held = doc.hold_block(&[part], [20., 20.]).unwrap().unwrap();
+        let held = doc.hold_block(&[part], [20., 20.], false).unwrap().unwrap();
         let Grip::Block(b) = &held.grip else { panic!() };
         let before = b.rigid.as_ref().expect("the engine was not asked").before.contains(&(id(52), id(8)));
         let clear = doc.drag_lead(&held, to, Way::Walk).unwrap().clear;
@@ -297,7 +342,7 @@ fn plated_bores_come_no_closer() {
     std::fs::write(at.with_extension("kicad_pro"), r#"{"board":{"design_settings":{"rules":{"min_hole_to_hole":0.25}}},"meta":{"filename":"bores.kicad_pro","version":3},"net_settings":{"classes":[{"name":"Default","clearance":0.2,"track_width":0.2,"via_diameter":0.6,"via_drill":0.3}]}}"#).unwrap();
     let mut doc = Document::open(&at).unwrap();
     let part = doc.find(&id(50)).unwrap();
-    let held = doc.hold_block(&[part], [20., 20.]).unwrap().unwrap();
+    let held = doc.hold_block(&[part], [20., 20.], false).unwrap().unwrap();
     let Grip::Block(b) = &held.grip else { panic!() };
     let before = b.rigid.as_ref().expect("the engine was not asked").before.contains(&(id(52), id(9)));
     // Away with its copper but closer with its bore, then away with both.
@@ -387,7 +432,7 @@ fn largest_parts_take_so_long() {
         let part = doc.find(uuid).unwrap();
         let ms = |c: std::time::Instant| c.elapsed().as_secs_f64() * 1e3;
         let clock = std::time::Instant::now();
-        let held = doc.hold_block(&[part], [0.; 2]).unwrap().unwrap();
+        let held = doc.hold_block(&[part], [0.; 2], false).unwrap().unwrap();
         let hold = ms(clock);
         let before = held_before(&held);
         let mut all: Vec<(f64, bool)> = (0..24).map(|i| {
@@ -432,7 +477,7 @@ fn parts_on_a_real_board() {
     for (i, (pads, uuid, name)) in some.iter().enumerate() {
         let part = doc.find(uuid).unwrap();
         let clock = std::time::Instant::now();
-        let held = doc.hold_block(&[part], [0.; 2]).unwrap().unwrap();
+        let held = doc.hold_block(&[part], [0.; 2], false).unwrap().unwrap();
         let hold = clock.elapsed().as_secs_f64() * 1e3;
         let d = [[0.05, 0.05], [-0.1, 0.05], [0.05, -0.2], [-0.05, -0.05]][i % 4];
         let clock = std::time::Instant::now();

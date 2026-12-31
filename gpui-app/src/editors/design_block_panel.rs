@@ -240,6 +240,41 @@ pub struct ExistingSheetPrompt {
     pub suggested_new_file: String,
 }
 
+/// Confirmation prompt shown inside `BlockSheetDialog` when placing or linking a sheet whose
+/// descendant `Sheetfile`s cannot be found or parsed at the destination (KiCad 17.4
+/// "The entire schematic could not be loaded..." warning: Cancel is default, or Use partial schematic).
+#[derive(Clone, Debug)]
+pub struct MissingSubsheetsPrompt {
+    pub link_existing: bool,
+    pub missing_files: Vec<String>,
+}
+
+/// Pending content-mode design-block placement paused on the shared missing-subsheets warning
+/// (before hanging the clip on the pointer). Cancel is default (Escape / Enter); "Use partial
+/// schematic" proceeds to carry the block on the cursor.
+#[derive(Clone, Debug)]
+pub struct PendingContentMissingDialog {
+    pub entry: DesignBlockEntry,
+    pub name: String,
+    pub path: PathBuf,
+    pub clip: String,
+    pub anchor: [f64; 2],
+    pub linked_sheets: usize,
+    pub missing_direct_sheets: usize,
+    pub left: Vec<String>,
+    pub group_skipped_old_format: bool,
+    pub missing_files: Vec<String>,
+}
+
+impl PendingContentMissingDialog {
+    pub fn key(&self, key: &str) -> Option<DesignBlockPanelAction> {
+        match key {
+            "escape" | "enter" => Some(DesignBlockPanelAction::ContentMissingCancel),
+            _ => None,
+        }
+    }
+}
+
 /// Sheet Properties dialog opened after drawing the sheet box for a Design Block (Step 2b).
 /// Nothing is written to disk or the schematic until the user confirms.
 #[derive(Clone, Debug)]
@@ -251,6 +286,7 @@ pub struct BlockSheetDialog {
     pub sheet_file: String,
     pub focus: BlockSheetFocus,
     pub existing_prompt: Option<ExistingSheetPrompt>,
+    pub missing_subsheets_prompt: Option<MissingSubsheetsPrompt>,
     pub error: Option<String>,
 }
 
@@ -270,6 +306,12 @@ impl BlockSheetDialog {
         typed: Option<&str>,
         shift: bool,
     ) -> Option<DesignBlockPanelAction> {
+        if self.missing_subsheets_prompt.is_some() {
+            return match key {
+                "escape" | "enter" => Some(DesignBlockPanelAction::SheetMissingCancel),
+                _ => None,
+            };
+        }
         if self.existing_prompt.is_some() {
             return match key {
                 "escape" => Some(DesignBlockPanelAction::SheetExistingBack),
@@ -386,11 +428,23 @@ pub struct BlockSaveSheetDialog {
     pub replace_damaged: bool,
     pub external_conflict: bool,
     pub busy: bool,
+    /// C1d: missing or unreadable sub-sheets detected before saving a selection block.
+    /// Shown with the shared `render_missing_subsheets_box` (Cancel as default).
+    pub missing_subsheets: Option<Vec<String>>,
+    /// C1d: missing sub-sheet names explicitly accepted via "Use partial schematic" on this dialog.
+    /// A newly missing name not in this set asks again.
+    pub accepted_missing_subsheets: std::collections::BTreeSet<String>,
     pub warnings: Vec<String>,
     pub error: Option<String>,
 }
 
 impl BlockSaveSheetDialog {
+    pub fn has_unaccepted_missing(&self, missing: &[String]) -> bool {
+        missing
+            .iter()
+            .any(|m| !self.accepted_missing_subsheets.contains(m))
+    }
+
     fn focused_string_mut(&mut self) -> Option<&mut String> {
         match self.focus {
             BlockPropFocus::Name if !self.is_update => Some(&mut self.name),
@@ -438,6 +492,12 @@ impl BlockSaveSheetDialog {
     ) -> Option<DesignBlockPanelAction> {
         if self.busy {
             return None;
+        }
+        if self.missing_subsheets.is_some() {
+            return match key {
+                "escape" | "enter" => Some(DesignBlockPanelAction::SaveSheetCancelMissing),
+                _ => None,
+            };
         }
         if self.overwrite_prompt.is_some() {
             return match key {
@@ -511,6 +571,10 @@ pub enum DesignBlockPanelAction {
     SheetLinkExisting,
     SheetUseNewFile,
     SheetExistingBack,
+    SheetMissingProceed,
+    SheetMissingCancel,
+    ContentMissingProceed,
+    ContentMissingCancel,
     SaveSheet,
     UpdateFromSheet,
     SaveSelection,
@@ -521,6 +585,8 @@ pub enum DesignBlockPanelAction {
     SaveSheetToggleReplaceDamaged,
     SaveSheetReload,
     SaveSheetConfirmOverwrite,
+    SaveSheetCancelMissing,
+    SaveSheetProceedMissing,
     SaveSheetSubmit,
     SaveSheetCancel,
     PlaceSelected,
@@ -590,6 +656,10 @@ pub struct DesignBlockPanelState {
     pub delete_dialog: Option<BlockDeleteDialog>,
     /// Active Step 2b sheet-placement dialog (opened after drawing the sheet box).
     pub sheet_dialog: Option<BlockSheetDialog>,
+    /// Active content-mode missing-subsheets warning dialog (before hanging a block on the cursor).
+    pub content_missing_dialog: Option<PendingContentMissingDialog>,
+    /// True while repeating a block whose missing sub-sheets were already accepted via "Use partial schematic".
+    pub repeat_allow_partial: bool,
     /// Active Step 3a Save Sheet / Update from Sheet dialog.
     pub save_sheet_dialog: Option<BlockSaveSheetDialog>,
     /// Active Step 5b multi-group Apply Design Block Layout progress modal.
@@ -638,6 +708,8 @@ impl Default for DesignBlockPanelState {
             properties_dialog: None,
             delete_dialog: None,
             sheet_dialog: None,
+            content_missing_dialog: None,
+            repeat_allow_partial: false,
             save_sheet_dialog: None,
             apply_progress: None,
             apply_summary: None,
@@ -2353,8 +2425,9 @@ pub fn render_block_sheet_dialog(
     let cb_new = on_action.clone();
     let cb_back = on_action.clone();
 
-    let name_focused = dlg.existing_prompt.is_none() && dlg.focus == BlockSheetFocus::Name;
-    let file_focused = dlg.existing_prompt.is_none() && dlg.focus == BlockSheetFocus::File;
+    let has_prompt = dlg.existing_prompt.is_some() || dlg.missing_subsheets_prompt.is_some();
+    let name_focused = !has_prompt && dlg.focus == BlockSheetFocus::Name;
+    let file_focused = !has_prompt && dlg.focus == BlockSheetFocus::File;
 
     div()
         .id("design-block-sheet-modal")
@@ -2595,6 +2668,15 @@ pub fn render_block_sheet_dialog(
                                     ),
                             )
                         })
+                        .when_some(dlg.missing_subsheets_prompt.as_ref(), |d, prompt| {
+                            d.child(render_missing_subsheets_box(
+                                &prompt.missing_files,
+                                DesignBlockPanelAction::SheetMissingCancel,
+                                DesignBlockPanelAction::SheetMissingProceed,
+                                theme,
+                                on_action,
+                            ))
+                        })
                         .when_some(dlg.error.as_ref(), |d, err| {
                             d.child(
                                 div()
@@ -2609,7 +2691,7 @@ pub fn render_block_sheet_dialog(
                             )
                         }),
                 )
-                .when(dlg.existing_prompt.is_none(), |d| {
+                .when(!has_prompt, |d| {
                     d.child(
                         div()
                             .px_3()
@@ -2655,6 +2737,138 @@ pub fn render_block_sheet_dialog(
                             ),
                     )
                 }),
+        )
+}
+
+fn render_missing_subsheets_box(
+    missing_files: &[String],
+    cancel_action: DesignBlockPanelAction,
+    proceed_action: DesignBlockPanelAction,
+    theme: &Theme,
+    on_action: &DesignBlockPanelCallback,
+) -> impl IntoElement {
+    let cb_cancel = on_action.clone();
+    let cb_proceed = on_action.clone();
+    let list = missing_files.join(", ");
+    div()
+        .p_2()
+        .border_1()
+        .border_color(rgb(0xe0a040))
+        .bg(rgba(0xe0a04018))
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .text_size(px(11.))
+                .text_color(theme.text())
+                .child("The entire schematic could not be loaded. Missing or unreadable sub-sheets:"),
+        )
+        .child(
+            div()
+                .text_size(px(10.))
+                .text_color(theme.dim())
+                .child(list),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .id("db-sheet-missing-cancel")
+                        .px_2()
+                        .py_1()
+                        .cursor_pointer()
+                        .border_1()
+                        .border_color(theme.accent())
+                        .bg(theme.hover())
+                        .text_size(px(11.))
+                        .text_color(theme.text())
+                        .hover(|s| s.bg(theme.panel()))
+                        .on_click(move |_, w, cx| cb_cancel(cancel_action.clone(), w, cx))
+                        .child("Cancel"),
+                )
+                .child(
+                    div()
+                        .id("db-sheet-missing-proceed")
+                        .px_2()
+                        .py_1()
+                        .cursor_pointer()
+                        .border_1()
+                        .border_color(theme.line())
+                        .text_size(px(11.))
+                        .text_color(theme.text())
+                        .hover(|s| s.bg(theme.hover()))
+                        .on_click(move |_, w, cx| cb_proceed(proceed_action.clone(), w, cx))
+                        .child("Use partial schematic"),
+                ),
+        )
+}
+
+/// Centered modal reusing `render_missing_subsheets_box` for content-mode design-block placement
+/// (linked or unlinked) when any referenced sub-sheet is missing or unreadable.
+pub fn render_content_missing_subsheets_dialog(
+    dlg: &PendingContentMissingDialog,
+    theme: &Theme,
+    on_action: &DesignBlockPanelCallback,
+) -> impl IntoElement {
+    let cb_close = on_action.clone();
+    div()
+        .id("design-block-content-missing-modal")
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(rgba(0x00000088))
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
+            div()
+                .w(px(460.))
+                .bg(theme.panel())
+                .border_1()
+                .border_color(theme.line())
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(theme.line())
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.text())
+                                .child(format!("Place Design Block: {}", dlg.name)),
+                        )
+                        .child(
+                            div()
+                                .id("db-content-missing-close")
+                                .px_1()
+                                .cursor_pointer()
+                                .text_size(px(11.))
+                                .text_color(theme.dim())
+                                .hover(|s| s.text_color(theme.text()))
+                                .on_click(move |_, w, cx| {
+                                    cb_close(DesignBlockPanelAction::ContentMissingCancel, w, cx)
+                                })
+                                .child("×"),
+                        ),
+                )
+                .child(div().p_3().child(render_missing_subsheets_box(
+                    &dlg.missing_files,
+                    DesignBlockPanelAction::ContentMissingCancel,
+                    DesignBlockPanelAction::ContentMissingProceed,
+                    theme,
+                    on_action,
+                ))),
         )
 }
 
@@ -2742,6 +2956,67 @@ pub fn render_save_sheet_dialog(
     let cb_reload = cb.clone();
 
     let is_board = dlg.source.is_board();
+    if let Some(missing) = &dlg.missing_subsheets {
+        let title = if dlg.is_update {
+            format!("Update Design Block: {}", dlg.name)
+        } else {
+            format!("Save Design Block: {}", dlg.name)
+        };
+        return div()
+            .id("db-save-sheet-missing-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x00000088))
+            .flex()
+            .items_center()
+            .justify_center()
+            .occlude()
+            .child(
+                div()
+                    .w(px(460.))
+                    .bg(theme.panel())
+                    .border_1()
+                    .border_color(theme.line())
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .px_3()
+                            .py_2()
+                            .border_b_1()
+                            .border_color(theme.line())
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(div().text_size(px(12.)).text_color(theme.text()).child(title))
+                            .child(
+                                div()
+                                    .id("db-save-missing-x")
+                                    .cursor_pointer()
+                                    .px_1()
+                                    .text_size(px(12.))
+                                    .text_color(theme.dim())
+                                    .hover(|s| s.text_color(theme.text()))
+                                    .on_click(move |_, w, cx| {
+                                        cb_close(
+                                            DesignBlockPanelAction::SaveSheetCancelMissing,
+                                            w,
+                                            cx,
+                                        )
+                                    })
+                                    .child("×"),
+                            ),
+                    )
+                    .child(div().p_3().child(render_missing_subsheets_box(
+                        missing,
+                        DesignBlockPanelAction::SaveSheetCancelMissing,
+                        DesignBlockPanelAction::SaveSheetProceedMissing,
+                        theme,
+                        cb,
+                    ))),
+            )
+            .into_any_element();
+    }
     if let Some(prompt) = &dlg.overwrite_prompt {
         let title = if dlg.is_update {
             if is_board {
@@ -3567,6 +3842,8 @@ mod tests {
             replace_damaged: false,
             external_conflict: false,
             busy: false,
+            missing_subsheets: None,
+            accepted_missing_subsheets: std::collections::BTreeSet::new(),
             warnings: Vec::new(),
             error: None,
         };
@@ -3591,6 +3868,23 @@ mod tests {
             dlg.key("escape", None, false),
             Some(DesignBlockPanelAction::SaveSheetCancel)
         ));
+
+        // Missing sub-sheet warning defaults to Cancel on both Enter and Escape, and
+        // accepted_missing_subsheets only accepts the exact names that were shown.
+        dlg.missing_subsheets = Some(vec!["a.kicad_sch".into()]);
+        assert!(matches!(
+            dlg.key("enter", None, false),
+            Some(DesignBlockPanelAction::SaveSheetCancelMissing)
+        ));
+        assert!(matches!(
+            dlg.key("escape", None, false),
+            Some(DesignBlockPanelAction::SaveSheetCancelMissing)
+        ));
+        for m in dlg.missing_subsheets.take().unwrap() {
+            dlg.accepted_missing_subsheets.insert(m);
+        }
+        assert!(dlg.has_unaccepted_missing(&["a.kicad_sch".into()]) == false);
+        assert!(dlg.has_unaccepted_missing(&["a.kicad_sch".into(), "b.kicad_sch".into()]));
 
         // In Update mode, Name is read-only and skipped by Tab.
         dlg.overwrite_prompt = None;
@@ -3676,5 +3970,47 @@ mod tests {
             preview_placeholder_label(false),
             "Empty block (no schematic or board file)"
         );
+    }
+
+    #[test]
+    fn content_missing_subsheets_dialog_defaults_to_cancel_on_escape_and_enter() {
+        let entry = DesignBlockEntry {
+            lib_name: "TestLib".into(),
+            name: "VarBlk".into(),
+            dir: PathBuf::from("TestLib.kicad_blocks/VarBlk.kicad_block"),
+            symlinked: false,
+            schematic: Some(PathBuf::from("VarBlk.kicad_sch")),
+            board: None,
+            metadata_path: PathBuf::from("VarBlk.json"),
+            description: String::new(),
+            keywords: String::new(),
+            fields: vec![],
+            raw_fields: serde_json::Map::new(),
+            raw_description: None,
+            raw_keywords: None,
+            extra_json: serde_json::Map::new(),
+            metadata_error: None,
+        };
+        let dlg = PendingContentMissingDialog {
+            entry,
+            name: "VarBlk".into(),
+            path: PathBuf::from("demo.kicad_sch"),
+            clip: String::new(),
+            anchor: [0.0, 0.0],
+            linked_sheets: 0,
+            missing_direct_sheets: 1,
+            left: vec![],
+            group_skipped_old_format: false,
+            missing_files: vec!["${BLOCKS}/sub.kicad_sch".into()],
+        };
+        assert!(matches!(
+            dlg.key("escape"),
+            Some(DesignBlockPanelAction::ContentMissingCancel)
+        ));
+        assert!(matches!(
+            dlg.key("enter"),
+            Some(DesignBlockPanelAction::ContentMissingCancel)
+        ));
+        assert!(dlg.key("a").is_none());
     }
 }

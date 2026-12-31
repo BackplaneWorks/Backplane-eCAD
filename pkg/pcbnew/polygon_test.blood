@@ -483,3 +483,26 @@ test "an arc that is all but straight gets KiCad's outline" {
     assert same_points(arc_drawn(point(332535, 5300916), point(2619847, 4658284), point(4037436, 4260002), 244021, 5000),
         [point(4027798, 4135975), point(4075995, 4141728), point(4118322, 4165488), point(4148334, 4203636), point(4161463, 4250365), point(4155710, 4298561), point(4131950, 4340889), point(4093802, 4370901), point(342173, 5424943), point(293976, 5419190), point(251649, 5395430), point(221636, 5357282), point(208508, 5310554), point(214261, 5262357), point(238021, 5220030), point(276169, 5190017)])
 }
+
+test "shrinking with round corners takes the arcs the right way round" {
+    // An L: the arc stands at its inner corner, 1 mm off it all the way.
+    let ell: Vec<Point> = [point(0, 0), point(10000000, 0), point(10000000, 4000000), point(4000000, 4000000), point(4000000, 10000000), point(0, 10000000)]
+    let got = inflate([ell], -1000000, 5000, .Round, false)
+    assert got.len() == 1
+    let arc: u64 = 0
+    for p in got[0] {
+        assert p.x >= 1000000 && p.y >= 1000000 && p.x <= 9000000 && p.y <= 9000000
+        let dx = (4000000 - p.x).to_f64()
+        let dy = (4000000 - p.y).to_f64()
+        if dx < 0.0 || dy < 0.0 { continue }
+        if dx > 1000001.0 || dy > 1000001.0 { continue }
+        arc += 1
+        assert std.f64.abs(std.f64.hypot(dx, dy) - 1000000.0) < 2.0
+    }
+    assert arc > 4
+    // A square hole in a square grows and keeps its corners round.
+    let holed: Vec<Vec<Point>> = [rectangle(0, 0, 10000000, 10000000), [point(4000000, 4000000), point(4000000, 6000000), point(6000000, 6000000), point(6000000, 4000000)]]
+    let left = inflate(holed, -1000000, 5000, .Round, false)
+    assert left.len() == 2
+    assert !contains(left, point(3100000, 5000000)) && contains(left, point(3200000, 3200000))
+}

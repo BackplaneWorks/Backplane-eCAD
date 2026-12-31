@@ -74,12 +74,20 @@ pub(super) fn format_nm(nm: i32) -> String {
     }
 }
 
+fn ends_with_ascii_mm(s: &str) -> bool {
+    s.len() >= 2 && s.as_bytes()[s.len() - 2..].eq_ignore_ascii_case(b"mm")
+}
+
 /// Parse a decimal mm coordinate string directly into exact `i32` nanometres (`-2147.483648` to
 /// `+2147.483647` mm inclusive), rejecting blank, non-numeric, or out-of-range inputs with zero
 /// `f64` precision loss.
 pub(super) fn parse_mm_to_nm(raw: &str) -> Result<i32, String> {
     let s = raw.trim();
-    let s = s.strip_suffix("mm").map(str::trim).unwrap_or(s);
+    let s = if ends_with_ascii_mm(s) {
+        s[..s.len() - 2].trim()
+    } else {
+        s
+    };
     if s.is_empty() {
         return Err("Coordinate cannot be empty.".into());
     }
@@ -96,7 +104,12 @@ pub(super) fn parse_mm_to_nm(raw: &str) -> Result<i32, String> {
 
     // Scientific notation fallback (rare in S-exprs, e.g. `1e-6`).
     if rest.contains(['e', 'E']) {
-        let v: f64 = s.parse().map_err(|_| format!("Invalid coordinate '{raw}'."))?;
+        let norm = if s.contains(',') && !s.contains('.') {
+            std::borrow::Cow::Owned(s.replacen(',', ".", 1))
+        } else {
+            std::borrow::Cow::Borrowed(s)
+        };
+        let v: f64 = norm.parse().map_err(|_| format!("Invalid coordinate '{raw}'."))?;
         if !v.is_finite() {
             return Err(format!("Invalid coordinate '{raw}'."));
         }
@@ -109,7 +122,7 @@ pub(super) fn parse_mm_to_nm(raw: &str) -> Result<i32, String> {
         return Ok(nm as i32);
     }
 
-    let mut parts = rest.split('.');
+    let mut parts = rest.split(['.', ',']);
     let int_part = parts.next().unwrap_or("");
     let frac_part = parts.next();
     if parts.next().is_some() {
@@ -157,22 +170,89 @@ pub(super) fn parse_mm_to_nm(raw: &str) -> Result<i32, String> {
     Ok(signed as i32)
 }
 
-/// Parse an `"x, y"` (or `"x y"`) mm coordinate pair into exact `(i32, i32)` nanometres
-/// (`vertex_editor_pane.cpp:219-252`).
-pub(super) fn parse_xy_pair(raw: &str) -> Result<(i32, i32), String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("Coordinate cannot be empty (expected 'x, y' in mm).".into());
+fn unit_word(unit: LengthUnit) -> &'static str {
+    match unit {
+        LengthUnit::Mm => "mm",
+        LengthUnit::Mil => "mil",
+        LengthUnit::In => "inches",
     }
-    let parts: Vec<&str> = if trimmed.contains(',') {
+}
+
+/// Format a coordinate in nanometres for display in `unit`.
+/// Keeps exact 1 nm decimal formatting in `mm` mode and uses `tool_options::shown` in `mil`/`in`.
+pub(super) fn format_coord_in(nm: i32, unit: LengthUnit) -> String {
+    match unit {
+        LengthUnit::Mm => format_nm(nm),
+        LengthUnit::Mil | LengthUnit::In => tool_options::shown(nm as f64 / 1_000_000.0, unit),
+    }
+}
+
+/// Parse one coordinate in `unit` into exact `i32` nanometres (`-2147.483648` to `+2147.483647` mm
+/// inclusive). Uses exact decimal parsing for plain `mm` values (bare in `mm` mode, or explicit
+/// `mm` suffix in any unit), and KiCad's shared `engine::length_in` parser for `mil`/`in`,
+/// other unit suffixes, decimal commas, and expressions.
+pub(super) fn parse_coord_to_nm_in(raw: &str, unit: LengthUnit) -> Result<i32, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err("Coordinate cannot be empty.".into());
+    }
+    if unit == LengthUnit::Mm || ends_with_ascii_mm(s) {
+        match parse_mm_to_nm(s) {
+            Ok(nm) => return Ok(nm),
+            Err(e) if e.contains("out of range") => return Err(e),
+            Err(_) => {}
+        }
+    }
+    let mm = crate::engine::length_in(s, unit)
+        .map_err(|_| format!("Invalid coordinate '{raw}'."))?;
+    if !mm.is_finite() || mm.abs() > 2148.0 {
+        return Err(format!(
+            "Coordinate '{raw}' is out of range (-2147.483648..=2147.483647 mm)."
+        ));
+    }
+    let nm = (mm * 1_000_000.0).round() as i128;
+    if !(i32::MIN as i128..=i32::MAX as i128).contains(&nm) {
+        return Err(format!(
+            "Coordinate '{raw}' is out of range (-2147.483648..=2147.483647 mm)."
+        ));
+    }
+    Ok(nm as i32)
+}
+
+fn split_xy_pair(raw: &str, unit: LengthUnit) -> Result<(&str, &str), String> {
+    let trimmed = raw.trim();
+    let uw = unit_word(unit);
+    if trimmed.is_empty() {
+        return Err(format!("Coordinate cannot be empty (expected 'x, y' in {uw})."));
+    }
+    let parts: Vec<&str> = if trimmed.contains(';') {
+        trimmed.split(';').map(str::trim).collect()
+    } else if trimmed.contains(',') {
         trimmed.split(',').map(str::trim).collect()
     } else {
         trimmed.split_whitespace().collect()
     };
     if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() {
-        return Err(format!("Expected 'x, y' in mm, got '{trimmed}'."));
+        return Err(format!("Expected 'x, y' in {uw}, got '{trimmed}'."));
     }
-    Ok((parse_mm_to_nm(parts[0])?, parse_mm_to_nm(parts[1])?))
+    Ok((parts[0], parts[1]))
+}
+
+/// Parse an `"x, y"`, `"x; y"`, or `"x y"` coordinate pair in `unit` into exact `(i32, i32)`
+/// nanometres (`vertex_editor_pane.cpp:219-252`). When `;` is present, split only on `;` so
+/// decimal commas (`1,5mm; -0,5mm`) are preserved.
+pub(super) fn parse_xy_pair_in(raw: &str, unit: LengthUnit) -> Result<(i32, i32), String> {
+    let (px, py) = split_xy_pair(raw, unit)?;
+    Ok((
+        parse_coord_to_nm_in(px, unit)?,
+        parse_coord_to_nm_in(py, unit)?,
+    ))
+}
+
+/// Parse an `"x, y"` (or `"x y"`) mm coordinate pair into exact `(i32, i32)` nanometres
+/// (`vertex_editor_pane.cpp:219-252`).
+pub(super) fn parse_xy_pair(raw: &str) -> Result<(i32, i32), String> {
+    parse_xy_pair_in(raw, LengthUnit::Mm)
 }
 
 fn xy_nm_of(pt: &Sexpr) -> Option<(i32, i32)> {
@@ -318,21 +398,29 @@ pub(super) struct EditVerticesForm {
     pub is_zone: bool,
     pub mark: Option<crate::engine::Mark>,
     pub entries: Vec<VertexEntry>,
+    /// Initial formatted `(x, y)` strings for each vertex row, so untouched rows (and untouched
+    /// individual axes when only X or Y is edited) preserve exact original `i32` nanometres even
+    /// when rounded for `mil`/`in` display.
+    pub initial_xy: Vec<(String, String)>,
 }
 
 impl Form {
-    pub(super) fn lay_out_edit_vertices(&mut self, data: EditVerticesForm) {
+    pub(super) fn lay_out_edit_vertices(&mut self, mut data: EditVerticesForm) {
         let multi_contour = data.entries.iter().any(|e| e.contour > 0);
         let kind_word = if data.is_zone { "Zone" } else { "Polygon" };
         self.head(&format!(
-            "{kind_word} vertices (x, y in mm — {} total)",
+            "{kind_word} vertices (x, y in {} — {} total)",
+            unit_word(self.unit),
             data.entries.len()
         ));
+        data.initial_xy.clear();
+        data.initial_xy.reserve(data.entries.len());
         for entry in &data.entries {
-            self.text(
-                &entry.field_name(multi_contour),
-                format!("{}, {}", format_nm(entry.x_nm), format_nm(entry.y_nm)),
-            );
+            let sx = format_coord_in(entry.x_nm, self.unit);
+            let sy = format_coord_in(entry.y_nm, self.unit);
+            let shown = format!("{sx}, {sy}");
+            data.initial_xy.push((sx, sy));
+            self.text(&entry.field_name(multi_contour), shown);
         }
         self.edit_vertices = data;
         self.active = 1;
@@ -342,7 +430,7 @@ impl Form {
         // Vertex fields are laid out contiguously at `self.fields[1..=entries.len()]` in exact
         // `entries` order — index directly in O(N) instead of O(N^2) `self.typed(&name)` scans.
         let mut coords = Vec::with_capacity(self.edit_vertices.entries.len());
-        for (i, _entry) in self.edit_vertices.entries.iter().enumerate() {
+        for (i, entry) in self.edit_vertices.entries.iter().enumerate() {
             let field = self
                 .fields
                 .get(i + 1)
@@ -350,8 +438,22 @@ impl Form {
             let Value::Text(tb) = &field.value else {
                 return Err(format!("{}: expected coordinate text field.", field.name));
             };
-            let xy = parse_xy_pair(&tb.text).map_err(|e| format!("{}: {e}", field.name))?;
-            coords.push(xy);
+            let (px, py) = split_xy_pair(&tb.text, self.unit)
+                .map_err(|e| format!("{}: {e}", field.name))?;
+            let init = self.edit_vertices.initial_xy.get(i);
+            let nx = if init.is_some_and(|(ix, _)| px == ix.as_str()) {
+                entry.x_nm
+            } else {
+                parse_coord_to_nm_in(px, self.unit)
+                    .map_err(|e| format!("{}: {e}", field.name))?
+            };
+            let ny = if init.is_some_and(|(_, iy)| py == iy.as_str()) {
+                entry.y_nm
+            } else {
+                parse_coord_to_nm_in(py, self.unit)
+                    .map_err(|e| format!("{}: {e}", field.name))?
+            };
+            coords.push((nx, ny));
         }
         Ok(coords)
     }
@@ -422,11 +524,13 @@ impl KicadBloodPane {
         let revision = sheet.doc.revision();
 
         let mut form = Form::new(Kind::EditVertices, doc_path, revision);
+        form.unit = self.ui.status_bar.unit();
         form.lay_out_edit_vertices(EditVerticesForm {
             uuid,
             is_zone,
             mark,
             entries,
+            initial_xy: Vec::new(),
         });
         form.settle();
         self.bulk = Some(form);
@@ -560,5 +664,98 @@ mod tests {
 
         let rect = sexpr::parse(r#"(gr_rect (start 0 0) (end 10 10))"#).unwrap();
         assert!(extract_editable_vertices(&rect).is_err());
+    }
+
+    #[test]
+    fn edit_vertices_honors_mm_mil_in_and_preserves_untouched_awkward_coords() {
+        // Bare numbers in mil and inches convert to exact nm; explicit units, expressions, and
+        // semicolon-separated decimal commas work across all three units.
+        assert_eq!(
+            parse_xy_pair_in("10, -20", LengthUnit::Mil).unwrap(),
+            (254_000, -508_000)
+        );
+        assert_eq!(
+            parse_xy_pair_in("0.01, -0.02", LengthUnit::In).unwrap(),
+            (254_000, -508_000)
+        );
+        assert_eq!(
+            parse_xy_pair_in("1mm + 10mil, 0.5in", LengthUnit::Mm).unwrap(),
+            (1_254_000, 12_700_000)
+        );
+        assert_eq!(
+            parse_xy_pair_in("1,5mm; -0,5mm", LengthUnit::Mil).unwrap(),
+            (1_500_000, -500_000)
+        );
+        assert!(parse_xy_pair_in("100000000, 0", LengthUnit::Mil).is_err());
+
+        // Exact decimal mm fast path in all three units (both `.` and `,` decimals):
+        // ±1.0000025mm rounds half-up to ±1_000_003 nm, half-nm past i32 bounds is rejected,
+        // and multi-byte UTF-8 inputs (valid `5µm` or invalid `−1` / `1€`) never panic.
+        for unit in [LengthUnit::Mm, LengthUnit::Mil, LengthUnit::In] {
+            assert_eq!(
+                parse_xy_pair_in("1.0000025mm; -1.0000025mm", unit).unwrap(),
+                (1_000_003, -1_000_003)
+            );
+            assert_eq!(
+                parse_xy_pair_in("1,0000025mm; -1,0000025mm", unit).unwrap(),
+                (1_000_003, -1_000_003)
+            );
+            assert_eq!(parse_xy_pair_in("5\u{00b5}m, 0", unit).unwrap(), (5_000, 0));
+            assert!(parse_xy_pair_in("\u{2212}1, 2", unit).is_err());
+            assert!(parse_xy_pair_in("1\u{20ac}, 0", unit).is_err());
+            assert!(parse_coord_to_nm_in("2147.4836475mm", unit).is_err());
+            assert!(parse_coord_to_nm_in("-2147.4836485mm", unit).is_err());
+        }
+
+        // Awkward 1 nm and i32::MIN/MAX coordinates opened in mil/in stay untouched when not
+        // edited, and editing only Y preserves X to the exact nanometre.
+        for unit in [LengthUnit::Mm, LengthUnit::Mil, LengthUnit::In] {
+            let mut form = Form::new(Kind::EditVertices, PathBuf::from("b.kicad_pcb"), 1);
+            form.unit = unit;
+            form.lay_out_edit_vertices(EditVerticesForm {
+                uuid: "p1".into(),
+                is_zone: false,
+                mark: None,
+                entries: vec![
+                    VertexEntry {
+                        contour: 0,
+                        pts_child_idx: 1,
+                        number: 1,
+                        x_nm: i32::MIN,
+                        y_nm: i32::MAX,
+                    },
+                    VertexEntry {
+                        contour: 0,
+                        pts_child_idx: 2,
+                        number: 2,
+                        x_nm: 1_834_567,
+                        y_nm: 2_945_678,
+                    },
+                ],
+                initial_xy: Vec::new(),
+            });
+            assert_eq!(form.edit_vertices_said().unwrap(), "No vertices changed");
+            let untouched = form.parsed_vertex_coords().unwrap();
+            assert_eq!(untouched[0], (i32::MIN, i32::MAX));
+            assert_eq!(untouched[1], (1_834_567, 2_945_678));
+
+            // Edit ONLY Y on vertex 1 -> X stays exact i32::MIN!
+            let init_x0 = form.edit_vertices.initial_xy[0].0.clone();
+            if let Value::Text(tb) = &mut form.fields[1].value {
+                tb.text = format!("{init_x0}, 0");
+            }
+            // Edit both axes of vertex 2.
+            if let Value::Text(tb) = &mut form.fields[2].value {
+                tb.text = match unit {
+                    LengthUnit::Mm => "2.54, 5.08".into(),
+                    LengthUnit::Mil => "100, 200".into(),
+                    LengthUnit::In => "0.1, 0.2".into(),
+                };
+            }
+            assert_eq!(form.edit_vertices_said().unwrap(), "Update 2 vertexes");
+            let edited = form.parsed_vertex_coords().unwrap();
+            assert_eq!(edited[0], (i32::MIN, 0));
+            assert_eq!(edited[1], (2_540_000, 5_080_000));
+        }
     }
 }

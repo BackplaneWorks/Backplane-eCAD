@@ -4,7 +4,8 @@
 use super::*;
 use super::routing::{at_nm, place};
 use crate::editors::sexpr::{self, Sexpr, atom, num, quote};
-use crate::editors::tools::Span;
+use crate::editors::tools::{Span, ViaSpans};
+use crate::editors::via_stacks::Stack;
 use serde_json::json;
 
 /// KiCad tells buried from blind in files since this version.
@@ -20,7 +21,50 @@ impl crate::engine::Document {
     }
 }
 
+impl crate::engine::Document {
+    /// The via for a change of layer at `at` in this mode; nothing for one that goes through. A stack comes without
+    /// the sizes it takes from the class. `sizes`: size and hole, and those of a micro via.
+    pub(crate) fn layer_span(&mut self, from: &str, next: &str, at: XY, mode: ViaSpans, sizes: [(f64, f64); 2]) -> R<Option<Span>> {
+        let presets = if mode == ViaSpans::Board { Stack::presets(self.path()) } else { vec![] };
+        let _turn = self.turn()?;
+        self.engine.layer_span(from, next, at, mode, sizes, presets)
+    }
+}
+
 impl Doc {
+    pub(super) fn layer_span(&mut self, from: &str, next: &str, at: XY, mode: ViaSpans, sizes: [(f64, f64); 2], presets: Vec<Stack>) -> R<Option<Span>> {
+        let spans = match mode {
+            ViaSpans::Through => return Ok(None),
+            ViaSpans::Board => "board",
+            ViaSpans::Smallest => "smallest",
+        };
+        let id = |name: &str| self.stack().into_iter().find(|l| l.1 == name).map(|l| l.0).ok_or_else(|| format!("{name} is not a copper layer here"));
+        let mut input = json!({ "from": id(from)?, "to": id(next)?, "at": at_nm(at)?, "spans": spans });
+        if mode == ViaSpans::Board {
+            // From the file, as the presets are: the rules may not have been read yet.
+            input["project"] = json!(std::fs::read_to_string(self.board_file().with_extension("kicad_pro")).unwrap_or_default());
+        }
+        let op = "route.layer_change";
+        let bytes = serde_json::to_vec(&input).map_err(|e| e.to_string())?;
+        let reply = read(512, |p, n, r| unsafe { api().kb_doc_engine_dispatch(self.h, op.as_ptr(), op.len(), bytes.as_ptr(), bytes.len(), p, n, r) })?;
+        let got: Value = serde_json::from_slice(&reply).map_err(|e| e.to_string())?;
+        // Why the layer is not to be had comes when the change is checked.
+        if got["ok"] != true || got["via_kind"] == "through" {
+            return Ok(None);
+        }
+        let name = |key: &str| self.stack().into_iter().find(|l| got[key] == l.0).map(|l| l.1.to_owned()).ok_or("The router named a layer that is not here");
+        let ends = [name("start")?, name("end")?];
+        let micro = got["via_kind"] == "micro";
+        let (size, drill) = sizes[usize::from(micro)];
+        let stack = match got["stack"]["name"].as_str() {
+            Some(preset) => {
+                let stack = presets.into_iter().find(|s| s.preset == preset).ok_or(format!("The microvia stack {preset} is not in Board Setup"))?;
+                Some(Box::new(Stack { ends: ends.clone(), ..stack }))
+            }
+            None => None,
+        };
+        Ok(Some(Span { ends, micro, size, drill, stack }))
+    }
     pub(super) fn check_layer_change(&mut self, from: &str, next: &str, pair: Option<&[String; 2]>, span: Option<&Span>, at: XY, anchor: Option<RouteTarget>) -> R<String> {
         let id = |name: &str| self.layers.iter()
             .find(|l| l.copper && l.name == name && (0..64).contains(&l.id))

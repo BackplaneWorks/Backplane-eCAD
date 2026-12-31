@@ -46,13 +46,20 @@ fn constraint_type_label(ty: &str) -> String {
     }
 }
 
-/// Mirror `ConstraintValueIsLength` (`pcb_constraint.cpp:81-92`): `fixed_length` and
-/// `fixed_radius` are lengths (mm); `angular_dimension` and `arc_angle` are angles (°).
-fn constraint_value_unit(ty: &str) -> &'static str {
+/// Format a constraint value according to `ConstraintValueIsLength` (`pcb_constraint.cpp:81-92`):
+/// `fixed_length` and `fixed_radius` are lengths in the active `unit`; `angular_dimension` and
+/// `arc_angle` are angles (°).
+fn format_constraint_value(ty: &str, raw: &str, unit: LengthUnit) -> String {
     match ty {
-        "fixed_length" | "fixed_radius" => " mm",
-        "angular_dimension" | "arc_angle" => "°",
-        _ => "",
+        "fixed_length" | "fixed_radius" => raw
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map(|mm| tool_options::shown(mm, unit))
+            .unwrap_or_else(|| format!("{raw} mm")),
+        "angular_dimension" | "arc_angle" => format!("{raw}°"),
+        _ => raw.to_owned(),
     }
 }
 
@@ -189,6 +196,11 @@ fn collect_member_candidates(board: &Sexpr) -> HashMap<String, MemberCandidate> 
 
 /// Collect all top-level board `(constraint ...)` nodes for `ManageConstraints`.
 pub(super) fn collect_managed_constraints(board: &Sexpr) -> Vec<ManagedConstraint> {
+    collect_managed_constraints_in(board, LengthUnit::Mm)
+}
+
+/// Collect all top-level board `(constraint ...)` nodes, formatting length values in `unit`.
+pub(super) fn collect_managed_constraints_in(board: &Sexpr, unit: LengthUnit) -> Vec<ManagedConstraint> {
     let candidates = collect_member_candidates(board);
     let mut out = Vec::new();
     for node in board.all("constraint") {
@@ -198,7 +210,7 @@ pub(super) fn collect_managed_constraints(board: &Sexpr) -> Vec<ManagedConstrain
         let ty = node.get("type").map(|t| t.arg(0)).unwrap_or_default();
         let mut label = constraint_type_label(&ty);
         if let Some(val) = node.get("value").map(|v| v.arg(0)).filter(|s| !s.is_empty()) {
-            label.push_str(&format!(" ({val}{})", constraint_value_unit(&ty)));
+            label.push_str(&format!(" ({})", format_constraint_value(&ty, &val, unit)));
         }
         let mut member_labels = Vec::new();
         let mut missing_items = 0usize;
@@ -326,11 +338,12 @@ impl KicadBloodPane {
         if self.mode() != EditorMode::Pcb {
             return Err("Manage Geometric Constraints is only available on boards.".into());
         }
+        let unit = self.ui.status_bar.unit();
         let sheet = self.board()?.0;
         let text = sheet.doc.text()?;
         let tree = sexpr::parse(&text)
             .map_err(|e| format!("{}: {e:?}", sheet.doc.path().display()))?;
-        let constraints = collect_managed_constraints(&tree);
+        let constraints = collect_managed_constraints_in(&tree, unit);
         if constraints.is_empty() {
             return Err("This board has no geometric constraints.".into());
         }
@@ -504,5 +517,32 @@ mod tests {
         assert_eq!(rows[4].members_summary, "Poly (F.SilkS) (vertex 2)");
         assert_eq!(rows[5].members_summary, "Poly (F.SilkS) (vertex 3)");
         assert_eq!(rows[6].members_summary, "Poly (F.SilkS) (vertex 2147483648)");
+    }
+
+    #[test]
+    fn length_constraints_format_in_mm_mil_and_in_while_angles_stay_degrees() {
+        let board = sexpr::parse(
+            r#"(kicad_pcb
+                (gr_line (start 0 0) (end 10 0) (layer "F.SilkS") (uuid "11111111-0000-0000-0000-000000000001"))
+                (constraint (type fixed_length) (value 2.54) (uuid "c1") (members (member "11111111-0000-0000-0000-000000000001")))
+                (constraint (type fixed_radius) (value 0.254) (uuid "c2") (members (member "11111111-0000-0000-0000-000000000001")))
+                (constraint (type angular_dimension) (value 45) (uuid "c3") (members (member "11111111-0000-0000-0000-000000000001")))
+            )"#,
+        )
+        .unwrap();
+        let mm_rows = collect_managed_constraints_in(&board, LengthUnit::Mm);
+        assert_eq!(mm_rows[0].label, "Fixed Length (2.54 mm)");
+        assert_eq!(mm_rows[1].label, "Fixed Radius (0.254 mm)");
+        assert_eq!(mm_rows[2].label, "Angular Dimension (45°)");
+
+        let mil_rows = collect_managed_constraints_in(&board, LengthUnit::Mil);
+        assert_eq!(mil_rows[0].label, "Fixed Length (100 mil)");
+        assert_eq!(mil_rows[1].label, "Fixed Radius (10 mil)");
+        assert_eq!(mil_rows[2].label, "Angular Dimension (45°)");
+
+        let in_rows = collect_managed_constraints_in(&board, LengthUnit::In);
+        assert_eq!(in_rows[0].label, "Fixed Length (0.1 in)");
+        assert_eq!(in_rows[1].label, "Fixed Radius (0.01 in)");
+        assert_eq!(in_rows[2].label, "Angular Dimension (45°)");
     }
 }

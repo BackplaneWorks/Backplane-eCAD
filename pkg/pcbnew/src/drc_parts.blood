@@ -489,7 +489,7 @@ priv fn line_delay(t: pcbnew.rules.Timing, layer: u64, distance: f64) -> i64 {
 /// The copper of a board without a stackup.
 pub const COPPER: i64 = 35000
 
-priv fn copper_depth(b: pcbnew.board.Board, k: u64, core: i64) -> i64 {
+pub fn copper_depth(b: pcbnew.board.Board, k: u64, core: i64) -> i64 {
     k.to_i64() * (COPPER + core) + (if k == 0 { 0 } else if k + 1 == b.copper { COPPER } else { COPPER / 2 })
 }
 

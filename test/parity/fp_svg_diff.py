@@ -22,7 +22,7 @@ def main():
     ap.add_argument("--extra", nargs="*", default=[])
     ap.add_argument(
         "--kicad-cli",
-        default=os.path.expanduser("~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli"),
+        default=os.path.expanduser("~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5/bin/kicad-cli"),
     )
     args = ap.parse_args()
 

@@ -173,9 +173,6 @@ pub fn made(cell: &Sexpr, to: XY) -> Sexpr {
 
 /// The pad on the other side of the board, turned over top to bottom (`PAD::Flip`).
 fn flipped(pad: &Sexpr) -> Result<Sexpr, String> {
-    if pad.get("padstack").is_some() {
-        return Err("A pad with a shape of its own on each layer cannot be flipped here yet".into());
-    }
     let mut pad = pad.clone();
     mirror(&mut pad, [0.; 2], true);
     let swap = |name: &str, a: &str, b: &str| match (name.strip_prefix(a), name.strip_prefix(b)) {
@@ -190,6 +187,38 @@ fn flipped(pad: &Sexpr) -> Result<Sexpr, String> {
             }
         }
     };
+    let mirror_stack_layer = |layer: &mut Sexpr| {
+        if let Some(name) = layer.items().get(1).map(Sexpr::text)
+            && let Some(new) = swap(&name, "F.", "B.")
+        {
+            layer.items_mut()[1] = quote(&new);
+        }
+        for child in layer.items_mut().iter_mut().skip(2) {
+            match child.key() {
+                "offset" | "rect_delta" => {
+                    if let Some(v) = child.num(1).filter(|v| *v != 0.) {
+                        child.items_mut()[2] = num(-v);
+                    }
+                }
+                "chamfer" => {
+                    for corner in child.items_mut().iter_mut().skip(1) {
+                        if let Some(new) = swap(&corner.text(), "top_", "bottom_") {
+                            *corner = atom(&new);
+                        }
+                    }
+                }
+                "primitives" => {
+                    mirror(child, [0.; 2], true);
+                    child
+                        .items_mut()
+                        .iter_mut()
+                        .filter(|g| g.key() == "gr_ellipse" || g.key() == "gr_ellipse_arc")
+                        .for_each(|g| crate::engine::ellipses::mirror(g, Mirror::Vertical));
+                }
+                _ => {}
+            }
+        }
+    };
     for n in pad.items_mut().iter_mut().filter(|n| !n.items().is_empty()) {
         match n.key() {
             "layers" => layers(n),
@@ -200,6 +229,11 @@ fn flipped(pad: &Sexpr) -> Result<Sexpr, String> {
                 }
             }
             "primitives" => n.items_mut().iter_mut().filter(|g| g.key() == "gr_ellipse" || g.key() == "gr_ellipse_arc").for_each(|g| crate::engine::ellipses::mirror(g, Mirror::Vertical)),
+            "padstack" => {
+                for l in n.items_mut().iter_mut().skip(1).filter(|c| c.key() == "layer") {
+                    mirror_stack_layer(l);
+                }
+            }
             "front_post_machining" => n.items_mut()[0] = atom("back_post_machining"),
             "back_post_machining" => n.items_mut()[0] = atom("front_post_machining"),
             "tenting" | "covering" | "plugging" => {
@@ -215,6 +249,9 @@ fn flipped(pad: &Sexpr) -> Result<Sexpr, String> {
             }
             _ => {}
         }
+    }
+    if pad.get("padstack").is_some() {
+        crate::engine::padstack::turn_over(&mut pad);
     }
     Ok(pad)
 }
@@ -401,6 +438,39 @@ mod tests {
         let over = flipped(&pad).unwrap();
         assert_eq!(over.compact(), r#"(pad "1" smd roundrect (at 0 0 330) (size 2 1) (drill (offset 0.5 -0.2)) (layers "B.Cu" "B.Mask" "B.Paste") (roundrect_rratio 0) (chamfer_ratio 0.2) (chamfer bottom_left) (tenting (back yes) (front no)))"#);
         assert_eq!(flipped(&over).unwrap().compact(), text);
-        assert!(flipped(&sexpr::parse(r#"(pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (padstack (mode custom)))"#).unwrap()).is_err());
+
+        // Pad with per-layer padstack shapes (front_inner_back and custom) flips front <-> back
+        // while mirroring per-layer offsets/chamfers and round-trips on a second flip.
+        let stacked = sexpr::parse(
+            r#"(pad "1" thru_hole rect (at 0 0 30) (size 2 1) (drill 0.8 (offset 0.5 0.2)) (layers "*.Cu" "*.Mask") (padstack (mode front_inner_back) (layer "Inner" (shape circle) (size 1.6 1.6)) (layer "B.Cu" (shape roundrect) (size 3 1.5) (offset 0.1 0.3) (roundrect_rratio 0.25) (chamfer_ratio 0.2) (chamfer top_left))))"#,
+        )
+        .unwrap();
+        let stacked_over = flipped(&stacked).unwrap();
+        assert_eq!(stacked_over.arg(2), "roundrect", "back layer shape must become front");
+        assert_eq!(stacked_over.xy("size"), Some([3.0, 1.5]));
+        assert_eq!(stacked_over.at(&["drill", "offset"]).and_then(|o| Some([o.num(0)?, o.num(1)?])), Some([0.1, -0.3]));
+        assert_eq!(stacked_over.get("chamfer").map(|c| c.arg(0)).as_deref(), Some("bottom_left"));
+        let back_layer = stacked_over
+            .get("padstack")
+            .unwrap()
+            .all("layer")
+            .find(|l| l.arg(0) == "B.Cu")
+            .expect("old front must move to B.Cu");
+        assert_eq!(back_layer.get("shape").map(|s| s.arg(0)).as_deref(), Some("rect"));
+        assert_eq!(back_layer.xy("size"), Some([2.0, 1.0]));
+        assert_eq!(back_layer.xy("offset"), Some([0.5, -0.2]));
+        let back_again = flipped(&stacked_over).unwrap();
+        assert_eq!(back_again.arg(2), "rect");
+        assert_eq!(back_again.xy("size"), Some([2.0, 1.0]));
+        assert_eq!(back_again.at(&["drill", "offset"]).and_then(|o| Some([o.num(0)?, o.num(1)?])), Some([0.5, 0.2]));
+        let restored_back = back_again
+            .get("padstack")
+            .unwrap()
+            .all("layer")
+            .find(|l| l.arg(0) == "B.Cu")
+            .unwrap();
+        assert_eq!(restored_back.get("shape").map(|s| s.arg(0)).as_deref(), Some("roundrect"));
+        assert_eq!(restored_back.xy("offset"), Some([0.1, 0.3]));
+        assert_eq!(restored_back.get("chamfer").map(|c| c.arg(0)).as_deref(), Some("top_left"));
     }
 }

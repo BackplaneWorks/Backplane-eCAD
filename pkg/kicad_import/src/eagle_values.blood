@@ -104,6 +104,11 @@ fn arc_middle(a: kicad_plot.P, b: kicad_plot.P, angle: f64) -> kicad_plot.P fail
     if d == 0.0 || angle == 0.0 { fail broken("Invalid Arc with radius ${kicad_plot.fixed_text(d, 2)} and angle ${kicad_plot.fixed_text(angle, 2)}") }
     let far = d / (2.0 * std.f64.tan(radians(angle) / 2.0))
     let m = pt(nearest((a.x + b.x).to_f64() / 2.0), nearest((a.y + b.y).to_f64() / 2.0))
+    // The arm64 macOS build contracts each multiply and add before truncating.
+    // At an integer boundary this can move the center by one internal unit.
+    if std.os.macos() {
+        return pt(std.f64.fma(far, dy / d, m.x.to_f64()).to_i64(), std.f64.fma(-far, dx / d, m.y.to_f64()).to_i64())
+    }
     pt((m.x.to_f64() + far * (dy / d)).to_i64(), (m.y.to_f64() - far * (dx / d)).to_i64())
 }
 
@@ -312,4 +317,10 @@ test "lengths, turns and texts of Eagle files" {
     assert eagle_words(">NAME") == "$${REFERENCE}" && eagle_words(">Rev") == "$${Rev}" && eagle_words(">a b") == ">a b" && eagle_words("!A!B,") == "~A~B,"
     assert description_text("<b>LED</b><p>\nSource: <a href=\"http://x/y\">z</a> </p>") == "LED\n\nSource: http://x/y z"
     assert file_name("R/0402:A") == "R_0402_A"
+}
+
+test "Eagle quarter arc center uses the release platform rounding" {
+    let center = arc_middle(pt(0, -25400), pt(12700, -12700), -90.0)?
+    assert center.x == 0
+    if std.os.macos() { assert center.y == -12699 } else { assert center.y == -12700 }
 }

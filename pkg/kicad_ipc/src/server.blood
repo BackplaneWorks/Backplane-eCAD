@@ -20,7 +20,7 @@ priv const JOURNAL: u64 = 4096
 
 /// One client's open commit. Its edits are seen by that client alone until
 /// EndCommit applies them all or none.
-priv struct Tx { markers: Vec<InjectedMarker> = [], actor: str, id: str, base: u64, edits: Vec<kicad_doc.Edit> }
+priv struct Tx { sheet_root: str = "", markers: Vec<InjectedMarker> = [], actor: str, id: str, base: u64, edits: Vec<kicad_doc.Edit> }
 
 /// A claim granted to a client here, to notice when it is taken over. What
 /// is claimed stands in the document's lease book alone.
@@ -325,7 +325,7 @@ priv fn last_at(s: str, sep: str) -> Option<u64> { (try s.rfind(sep)).ok() }
 /// path gets forward slashes (with verbatim prefixes stripped), which Windows
 /// also takes; any other path stays as it came, for a backslash is an ordinary
 /// letter in a Unix file name.
-priv fn file_path(path: str) -> str {
+pub fn file_path(path: str) -> str {
     let p = kicad_cli.paths.portable(path)
     if path.starts_with("\\\\") || p.starts_with("//") || (!p.starts_with("/") && kicad_cli.paths.absolute(p)) { p } else { path.clone() }
 }
@@ -334,11 +334,7 @@ priv fn file_path(path: str) -> str {
 /// preserving UNC `//server/share` roots.
 pub fn normalize_path(path: str) -> str {
     let p = file_path(path)
-    if p.starts_with("//") {
-        let tail = std.path.normalize(p[1..p.len()].clone())
-        return "/$tail"
-    }
-    std.path.normalize(p)
+    kicad_sexpr.normalize_file(p)
 }
 
 /// True for POSIX `/...`, Windows `C:\...` and `C:/...`, verbatim `\\?\...`, and shares `\\...`.
@@ -606,8 +602,27 @@ priv fn open_text(kind: u64, path: str, mark: (u64, i64), move body: str) -> Ope
     }
 }
 
-priv fn save_text(d: Open) -> (str, str) fails { Failed } {
+/// The file `out` with loose tracks and vias on the net of the copper they touch, as KiCad has them from opening the
+/// board on. Nothing else in it changes, and the document in memory keeps what was edited: undo is not touched.
+priv fn with_settled_nets(d: Open, move out: str) -> str {
+    if d.settled_nets.is_empty() { return out }
+    let codes: Map<str, str> = Map.new()
+    for k in d.numbered.keys_view() { if d.numbered.get_view(k) is .Some(name) { codes.insert(name.to_owned(), k.clone()) } }
+    // A copy of its own: nobody's hold on an item keeps it from being written.
+    let copy = kicad_doc.open(out) catch { _ => return out }
+    let edits: Vec<kicad_doc.Edit> = []
+    for id in kicad_doc.ids(copy.doc) {
+        let .Some(net) = d.settled_nets.lookup(id.lower()) else { continue }
+        edits.push(kicad_doc.route_net_edit(copy.doc, id, net, codes) catch { _ => continue })
+    }
+    if edits.is_empty() || kicad_doc.atomic(mut copy.doc, kicad_doc.sequence(copy.doc), "", "", edits).status != "OK" { return out }
+    kicad_doc.render(copy) catch { _ => out }
+}
+
+priv fn save_text(mut d: Open) -> (str, str) needs { std.sys.Fs, std.tasks.Tasks } fails { Failed } {
+    ensure_settled_nets(mut d)
     let out = kicad_doc.render(d.src) catch { kicad_sexpr.Bad { at } => fail Failed { why: "an edit left the document malformed at byte $at; nothing was saved" } }
+    out = with_settled_nets(d, move out)
     if !d.numbered.is_empty() && (sexpr(d, kicad_doc.section_id("eco_nets")) ?? "").starts_with("(eco_nets named_save") {
         let upgraded = kicad_cli.upgrade.upgrade_board(out) catch {
             kicad_cli.upgrade.NoUpgrade { what } => return (move out, "Keeping numbered nets for ${d.file}: cannot convert $what")
@@ -618,8 +633,8 @@ priv fn save_text(d: Open) -> (str, str) fails { Failed } {
 }
 
 /// Write the document over `path`, whole or not at all.
-priv fn save_to(d: Open, path: str) -> str needs { std.sys.Fs } fails { Failed } {
-    let (out, warning) = save_text(d)?
+priv fn save_to(mut d: Open, path: str) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { Failed } {
+    let (out, warning) = save_text(mut d)?
     kicad_cli.paths.save_bytes(path, std.bytes.of_str(out)) catch { _ => fail Failed { why: "could not write $path" } }
     warning
 }

@@ -23,7 +23,7 @@ fn a_part_placed_unit_by_unit() {
     let mut doc = Document::open(&file).unwrap();
     let was = doc.text().unwrap();
     let numbers = crate::editors::tools::Numbers { copies: vec![("/11111111-1111-4111-8111-111111111111".into(), 0)], ..Default::default() };
-    let part = crate::editors::tools::Part { unit: 1, footprint: "Package_SO:SOIC-8_3.9x4.9mm_P1.27mm".into() };
+    let part = crate::editors::tools::Part { unit: 1, style: 0, footprint: "Package_SO:SOIC-8_3.9x4.9mm_P1.27mm".into() };
     let first = Edit::PlaceSymbol { lib_id: "Amplifier_Operational:LM358".into(), at: [101.6, 76.2], angle: 0., numbers: Some(numbers), part };
     let ghost = doc.ghost(std::slice::from_ref(&first)).unwrap();
     assert!(ghost.len() > 5);
@@ -139,4 +139,69 @@ fn a_part_turned_over_is_drawn_as_it_is_placed() {
         }
     }
     fs::write(&file, doc.text().unwrap()).unwrap();
+}
+
+#[test]
+fn a_symbol_takes_the_unit_of_the_copy_shown() {
+    let was = sexpr::parse(r#"(symbol (lib_id "a:X") (unit 1) (instances (project "p" (path "/a" (reference "U1") (unit 1)) (path "/b" (reference "U2") (unit 2)))))"#).unwrap();
+    let mut doc = Doc::default();
+    for (path, unit) in [("/a", "1"), ("/b", "2"), ("/c", "1")] {
+        doc.here = Some(("p".into(), path.into()));
+        let mut n = was.clone();
+        assert_eq!(doc.show_unit(&mut n).is_some(), unit == "2");
+        assert_eq!(n.get("unit").unwrap().arg(0), unit);
+    }
+}
+
+/// Two views of one file, each with another copy of the sheet.
+#[test]
+#[ignore = "requires the real Blood library"]
+fn each_view_draws_the_units_of_its_copy() {
+    let dir = std::env::temp_dir().join(format!("kb-shown-units-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("c.kicad_sch");
+    let id = |n: u32| format!("00000000-0000-4000-8000-{n:012}");
+    let pin = |n: u32, x: f64| format!(r#"(pin passive line (at {x} 0 0) (length 2.54) (name "{n}" (effects (font (size 1.27 1.27)))) (number "{n}" (effects (font (size 1.27 1.27)))))"#);
+    let wires: String = [50.8, 76.2, 101.6].iter().enumerate().map(|(i, x)| format!(r#"(wire (pts (xy {x} 50.8) (xy {x} 63.5)) (stroke (width 0) (type default)) (uuid "{}"))"#, id(i as u32 + 2))).collect();
+    let text = format!(
+        r#"(kicad_sch (version 20250114) (generator "eeschema") (generator_version "9.0") (uuid "{}") (paper "A4")
+        (lib_symbols (symbol "T:U" (property "Reference" "U" (at 0 0 0)) (symbol "U_1_1" {} {}) (symbol "U_2_1" {} {}))) {wires}
+        (symbol (lib_id "T:U") (at 50.8 50.8 0) (unit 1) (uuid "{}") (property "Reference" "U1" (at 50.8 40 0) (effects (font (size 1.27 1.27))))
+          (instances (project "top" (path "/r/a" (reference "U1") (unit 1)) (path "/r/b" (reference "U2") (unit 2))))))"#,
+        id(1), pin(1, 0.), pin(2, 25.4), pin(3, 25.4), pin(4, 50.8), id(9)
+    );
+    fs::write(&file, text).unwrap();
+    let mut left = open_doc(&file).unwrap();
+    let mut right = Doc::default();
+    right.h = left.h;
+    right.show(left.open.as_ref().unwrap().open.clone()).unwrap();
+    assert!(Session::show_copy(&mut left, "top", "/r/a").unwrap());
+    assert!(Session::show_copy(&mut right, "top", "/r/b").unwrap());
+    let pins = |d: &Doc| {
+        let mut all: Vec<f64> = d.items.iter().filter(|t| t.kind == KB_ITEM_PIN).map(|t| mm(t.at_x) as f64).map(|x| (x * 10.).round() / 10.).collect();
+        all.sort_by(f64::total_cmp);
+        all
+    };
+    let on = |d: &Doc, x: f64| d.hits([x, 50.8], 0.1).unwrap().iter().any(|&i| d.items[i as usize].kind == KB_ITEM_PIN);
+    for _ in 0..2 {
+        assert_eq!((pins(&left), pins(&right)), (vec![50.8, 76.2], vec![76.2, 101.6]));
+        assert_eq!([50.8, 76.2, 101.6].map(|x| on(&left, x)), [true, true, false]);
+        assert_eq!([50.8, 76.2, 101.6].map(|x| on(&right, x)), [false, true, true]);
+        Doc::refresh(&mut left).unwrap();
+        Doc::refresh(&mut right).unwrap();
+    }
+    // Another unit in one copy leaves the other alone.
+    let part = Session::find(&mut right, &id(9)).unwrap();
+    assert_eq!((right.unit_of(part).unwrap().unit, right.unit_of(part).unwrap().count), (2, 2));
+    right.apply("", &Edit::SetProperty { id: part, key: "Unit".into(), value: "A".into() }).unwrap();
+    Doc::refresh(&mut left).unwrap();
+    assert_eq!((pins(&left), pins(&right)), (vec![50.8, 76.2], vec![50.8, 76.2]));
+    right.undo("").unwrap();
+    Doc::refresh(&mut left).unwrap();
+    assert_eq!((pins(&left), pins(&right)), (vec![50.8, 76.2], vec![76.2, 101.6]));
+    // What is copied is what is seen.
+    let clip = right.copy_out(&[part], [0.; 2]).unwrap();
+    let clip = sexpr::parse(&format!("(clip {clip})")).unwrap();
+    assert_eq!(clip.items().iter().find(|n| n.get("lib_id").is_some()).unwrap().get("unit").unwrap().arg(0), "2");
+    let _ = fs::remove_dir_all(&dir);
 }

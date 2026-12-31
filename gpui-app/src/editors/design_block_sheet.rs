@@ -89,10 +89,18 @@ pub fn normalize_sheet_file(raw: &str) -> Result<String, String> {
         return Err("A sheet must have a valid file name.".into());
     }
     if trimmed.contains("${") {
-        return Err(
-            "Sheet file names with text variables (${...}) are not yet supported here. Enter a direct file path instead."
-                .into(),
-        );
+        // Ensure every `${` has a matching `}` with a non-empty variable name.
+        let mut rest = trimmed.as_str();
+        while let Some(idx) = rest.find("${") {
+            let after = &rest[idx + 2..];
+            let Some(close) = after.find('}') else {
+                return Err("Sheet file name has an unclosed text variable (${...}).".into());
+            };
+            if after[..close].trim().is_empty() {
+                return Err("Sheet file name has an empty text variable (${}).".into());
+            }
+            rest = &after[close + 1..];
+        }
     }
     let with_ext = if trimmed.to_ascii_lowercase().ends_with(".kicad_sch") {
         trimmed
@@ -127,6 +135,31 @@ pub fn resolve_sheet_path(current_sheet: &Path, rel_or_abs: &str) -> PathBuf {
         let dir = current_sheet.parent().unwrap_or_else(|| Path::new(""));
         lexical_normalize(&dir.join(p))
     }
+}
+
+/// Resolve `rel_or_abs` against `current_sheet`'s parent directory after expanding KiCad text
+/// variables (`${KIPRJMOD}`, project `text_variables`, environment variables) using
+/// `ancestor_files`. Returns an error if any `${...}` variable remains unresolved.
+pub fn resolve_sheet_path_with_vars(
+    current_sheet: &Path,
+    ancestor_files: &[PathBuf],
+    rel_or_abs: &str,
+) -> Result<PathBuf, String> {
+    if !rel_or_abs.contains("${") {
+        return Ok(resolve_sheet_path(current_sheet, rel_or_abs));
+    }
+    let paths = super::schematic_hierarchy::SheetPaths::for_ancestors(ancestor_files);
+    let expanded = paths.resolve(rel_or_abs).replace('\\', "/");
+    if expanded.contains("${") {
+        return Err(format!(
+            "Unresolved text variable in sheet file name '{rel_or_abs}'. Define it in Project Text Variables first."
+        ));
+    }
+    let trimmed = expanded.trim();
+    if trimmed.is_empty() || trimmed.ends_with('/') {
+        return Err("A sheet must have a valid file name.".into());
+    }
+    Ok(resolve_sheet_path(current_sheet, trimmed))
 }
 
 /// Return the actual existing path on disk or in `hierarchy_files` that matches `target_path`
@@ -239,10 +272,12 @@ pub fn relative_sheet_spelling(current_sheet: &Path, actual_path: &Path) -> Stri
 /// Collect `target_path` and every descendant sheet file reachable from it (canonicalized where
 /// possible), used to check `unsaved_names` before committing/annotating.
 pub fn collect_sheet_subtree_files(
+    ancestor_files: &[PathBuf],
     target_path: &Path,
     open_texts: &HashMap<PathBuf, String>,
     initial_tree: Option<&Sexpr>,
 ) -> HashSet<PathBuf> {
+    let paths = super::schematic_hierarchy::SheetPaths::for_ancestors(ancestor_files);
     let mut visited: Vec<PathBuf> = Vec::new();
     let mut out: HashSet<PathBuf> = HashSet::new();
     let mut stack: Vec<(PathBuf, Option<Sexpr>)> =
@@ -274,7 +309,7 @@ pub fn collect_sheet_subtree_files(
         let dir = file.parent().unwrap_or_else(|| Path::new(""));
         for sh in tree.all("sheet") {
             let Some(sf) = sh.sheet_file() else { continue };
-            let sf = sf.trim().replace('\\', "/");
+            let sf = paths.resolve(&sf);
             if sf.is_empty() {
                 continue;
             }
@@ -340,6 +375,17 @@ pub fn suggest_free_sheet_file(
     hierarchy_files: &[PathBuf],
     requested: &str,
 ) -> String {
+    suggest_free_sheet_file_with_vars(current_sheet, &[current_sheet.to_path_buf()], hierarchy_files, requested)
+}
+
+/// Suggest the first free filename `<stem>_1.kicad_sch`, `<stem>_2.kicad_sch`, ... preserving any
+/// `${...}` text-variable prefix in `requested` while expanding variables to check disk existence.
+pub fn suggest_free_sheet_file_with_vars(
+    current_sheet: &Path,
+    ancestor_files: &[PathBuf],
+    hierarchy_files: &[PathBuf],
+    requested: &str,
+) -> String {
     let norm = normalize_sheet_file(requested).unwrap_or_else(|_| requested.to_string());
     let (prefix, fname) = match norm.rsplit_once('/') {
         Some((dir, f)) => (format!("{dir}/"), f),
@@ -353,7 +399,8 @@ pub fn suggest_free_sheet_file(
         .unwrap_or(fname);
     for n in 1..u32::MAX {
         let candidate = format!("{prefix}{stem}_{n}.kicad_sch");
-        let resolved = resolve_sheet_path(current_sheet, &candidate);
+        let resolved = resolve_sheet_path_with_vars(current_sheet, ancestor_files, &candidate)
+            .unwrap_or_else(|_| resolve_sheet_path(current_sheet, &candidate));
         if !sheet_file_exists(&resolved, hierarchy_files) {
             return candidate;
         }
@@ -363,52 +410,142 @@ pub fn suggest_free_sheet_file(
 
 /// Check that placing/linking `target_path` (with optional parsed `root_sexpr`) on the current
 /// sheet will not create a recursive sheet hierarchy with `ancestor_files` (which MUST include
-/// the current sheet itself and all of its ancestors up to the root schematic).
+/// the current sheet itself and all of its ancestors up to the root schematic) or within the
+/// placed subtree itself (`A -> A`, `A -> B -> A`, `A -> B -> B`), while still allowing repeated
+/// sibling instances of a valid child (`A -> [B, B]`).
 pub fn check_sheet_recursion(
     target_path: &Path,
     ancestor_files: &[PathBuf],
     open_texts: &HashMap<PathBuf, String>,
     initial_tree: Option<&Sexpr>,
 ) -> Result<(), String> {
+    let target_name = target_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("this file");
     if ancestor_files.iter().any(|a| same_path(a, target_path)) {
         return Err(format!(
-            "Cannot link '{}' here: it would create a recursive sheet hierarchy.",
-            target_path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("this file")
+            "Cannot link '{target_name}' here: it would create a recursive sheet hierarchy."
         ));
     }
-    let mut visited: Vec<PathBuf> = Vec::new();
-    let mut stack: Vec<(PathBuf, Option<Sexpr>)> =
-        vec![(lexical_normalize(target_path), initial_tree.cloned())];
+    let paths = super::schematic_hierarchy::SheetPaths::for_ancestors(ancestor_files);
+    let mut active: Vec<PathBuf> = ancestor_files.iter().map(|p| lexical_normalize(p)).collect();
+    let mut completed: Vec<PathBuf> = Vec::new();
 
-    while let Some((file, pre_parsed)) = stack.pop() {
+    #[allow(clippy::too_many_arguments)]
+    fn visit(
+        file: PathBuf,
+        pre_parsed: Option<Sexpr>,
+        target_name: &str,
+        paths: &super::schematic_hierarchy::SheetPaths,
+        open_texts: &HashMap<PathBuf, String>,
+        active: &mut Vec<PathBuf>,
+        completed: &mut Vec<PathBuf>,
+    ) -> Result<(), String> {
+        if completed.iter().any(|v| same_path(v, &file)) {
+            return Ok(());
+        }
+        active.push(file.clone());
+
+        let tree = match pre_parsed {
+            Some(t) => Some(t),
+            None => open_texts
+                .iter()
+                .find(|(p, _)| same_path(p, &file))
+                .map(|(_, t)| t.clone())
+                .or_else(|| std::fs::read_to_string(&file).ok())
+                .and_then(|text| sexpr::parse(&text).ok()),
+        };
+
+        if let Some(tree) = tree {
+            let dir = file.parent().unwrap_or_else(|| Path::new(""));
+            for sh in tree.all("sheet") {
+                let Some(sf) = sh.sheet_file() else { continue };
+                let sf = paths.resolve(&sf);
+                if sf.is_empty() {
+                    continue;
+                }
+                let child = if Path::new(&sf).is_absolute() {
+                    lexical_normalize(Path::new(&sf))
+                } else {
+                    lexical_normalize(&dir.join(&sf))
+                };
+                if active.iter().any(|a| same_path(a, &child)) {
+                    active.pop();
+                    return Err(format!(
+                        "Cannot link '{target_name}' here: child sheet '{sf}' creates a recursive sheet hierarchy."
+                    ));
+                }
+                visit(child, None, target_name, paths, open_texts, active, completed)?;
+            }
+        }
+
+        active.pop();
+        completed.push(file);
+        Ok(())
+    }
+
+    visit(
+        lexical_normalize(target_path),
+        initial_tree.cloned(),
+        target_name,
+        &paths,
+        open_texts,
+        &mut active,
+        &mut completed,
+    )
+}
+
+/// Inspect `target_path` (using `initial_tree` when provided, e.g. before writing a copied file)
+/// and its reachable descendant sub-sheets, returning any child `Sheetfile` entries that cannot be
+/// found or parsed as valid `(kicad_sch ...)` documents from the destination folder.
+/// Matches KiCad 17.4's `SCH_IO_KICAD_SEXPR::loadHierarchy` partial-load warning without rewriting
+/// sub-sheet paths.
+pub fn find_missing_subsheets(
+    target_path: &Path,
+    ancestor_files: &[PathBuf],
+    open_texts: &HashMap<PathBuf, String>,
+    initial_tree: Option<&Sexpr>,
+) -> Vec<String> {
+    let paths = super::schematic_hierarchy::SheetPaths::for_ancestors(ancestor_files);
+    let mut visited: Vec<PathBuf> = Vec::new();
+    let mut missing_paths: Vec<PathBuf> = Vec::new();
+    let mut missing: Vec<String> = Vec::new();
+
+    let root_tree = match initial_tree {
+        Some(t) => t.clone(),
+        None => {
+            let norm = lexical_normalize(target_path);
+            let Some(text) = open_texts
+                .iter()
+                .find(|(p, _)| same_path(p, &norm))
+                .map(|(_, t)| t.clone())
+                .or_else(|| std::fs::read_to_string(&norm).ok())
+            else {
+                return missing;
+            };
+            let Ok(t) = sexpr::parse(&text) else {
+                return missing;
+            };
+            t
+        }
+    };
+
+    let mut queue: std::collections::VecDeque<(PathBuf, Sexpr)> =
+        std::collections::VecDeque::from([(lexical_normalize(target_path), root_tree)]);
+
+    while let Some((file, tree)) = queue.pop_front() {
         if visited.iter().any(|v| same_path(v, &file)) {
             continue;
         }
         visited.push(file.clone());
 
-        let tree = match pre_parsed {
-            Some(t) => t,
-            None => {
-                let text = open_texts
-                    .iter()
-                    .find(|(p, _)| same_path(p, &file))
-                    .map(|(_, t)| t.clone())
-                    .or_else(|| std::fs::read_to_string(&file).ok());
-                let Some(text) = text else { continue };
-                match sexpr::parse(&text) {
-                    Ok(t) => t,
-                    Err(_) => continue,
-                }
-            }
-        };
-
         let dir = file.parent().unwrap_or_else(|| Path::new(""));
         for sh in tree.all("sheet") {
-            let Some(sf) = sh.sheet_file() else { continue };
-            let sf = sf.trim().replace('\\', "/");
+            let Some(sf_raw) = sh.sheet_file() else {
+                continue;
+            };
+            let sf = paths.resolve(&sf_raw);
             if sf.is_empty() {
                 continue;
             }
@@ -417,20 +554,79 @@ pub fn check_sheet_recursion(
             } else {
                 lexical_normalize(&dir.join(&sf))
             };
-            if ancestor_files.iter().any(|a| same_path(a, &child)) {
-                return Err(format!(
-                    "Cannot link '{}' here: child sheet '{}' creates a recursive sheet hierarchy.",
-                    target_path
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("this file"),
-                    sf
-                ));
+            if visited.iter().any(|v| same_path(v, &child)) {
+                continue;
             }
-            stack.push((child, None));
+            let text = open_texts
+                .iter()
+                .find(|(p, _)| same_path(p, &child))
+                .map(|(_, t)| t.clone())
+                .or_else(|| std::fs::read_to_string(&child).ok());
+            match text {
+                None => {
+                    if !missing_paths.iter().any(|m| same_path(m, &child)) {
+                        let shown = relative_sheet_spelling(target_path, &child);
+                        missing_paths.push(child);
+                        missing.push(shown);
+                    }
+                }
+                Some(t) => match sexpr::parse(&t) {
+                    Ok(child_tree) if child_tree.key() == "kicad_sch" => {
+                        queue.push_back((child, child_tree));
+                    }
+                    _ => {
+                        if !missing_paths.iter().any(|m| same_path(m, &child)) {
+                            let shown = relative_sheet_spelling(target_path, &child);
+                            missing_paths.push(child);
+                            missing.push(format!("{shown} (invalid schematic)"));
+                        }
+                    }
+                },
+            }
         }
     }
-    Ok(())
+    missing
+}
+
+/// Count how many direct `(sheet ...)` children of `root_tree` resolve to a readable, valid
+/// `(kicad_sch ...)` at `target_path` (`linked`) vs are missing or unreadable (`missing`).
+/// Used so status hints never claim a missing child sheet "stays linked".
+pub fn count_direct_linked_and_missing_sheets(
+    target_path: &Path,
+    ancestor_files: &[PathBuf],
+    open_texts: &HashMap<PathBuf, String>,
+    root_tree: &Sexpr,
+) -> (usize, usize) {
+    let paths = super::schematic_hierarchy::SheetPaths::for_ancestors(ancestor_files);
+    let dir = target_path.parent().unwrap_or_else(|| Path::new(""));
+    let mut linked = 0usize;
+    let mut missing = 0usize;
+    for sh in root_tree.all("sheet") {
+        let Some(sf_raw) = sh.sheet_file() else {
+            missing += 1;
+            continue;
+        };
+        let sf = paths.resolve(&sf_raw);
+        if sf.is_empty() {
+            missing += 1;
+            continue;
+        }
+        let child = if Path::new(&sf).is_absolute() {
+            lexical_normalize(Path::new(&sf))
+        } else {
+            lexical_normalize(&dir.join(&sf))
+        };
+        let text = open_texts
+            .iter()
+            .find(|(p, _)| same_path(p, &child))
+            .map(|(_, t)| t.clone())
+            .or_else(|| std::fs::read_to_string(&child).ok());
+        match text.and_then(|t| sexpr::parse(&t).ok()) {
+            Some(tree) if tree.key() == "kicad_sch" => linked += 1,
+            _ => missing += 1,
+        }
+    }
+    (linked, missing)
 }
 
 /// Extract unique `(name, shape)` pairs for every `hierarchical_label` in `tree`, sorted by name.
@@ -490,21 +686,34 @@ pub fn prepare_block_sheet_file(
     link_existing: bool,
 ) -> Result<PreparedBlockSheet, String> {
     let rel_file = normalize_sheet_file(raw_file)?;
-    let target_path = resolve_sheet_path(current_sheet, &rel_file);
+    let target_path = resolve_sheet_path_with_vars(current_sheet, ancestor_files, &rel_file)?;
 
-    // Always read the block fresh from disk so fields and schematic path are never stale.
-    let (fresh, _stamp) = load_fresh_with_stamp(entry)?;
-    let fields: Vec<(String, String)> = fresh
-        .fields
-        .iter()
-        .filter(|(k, _)| {
-            let kt = k.trim();
-            !kt.is_empty()
-                && !kt.eq_ignore_ascii_case("Sheetname")
-                && !kt.eq_ignore_ascii_case("Sheetfile")
-        })
-        .cloned()
-        .collect();
+    let is_plain_file = entry.lib_name.is_empty();
+    let (block_name, lib_id, src_sch_opt, fields) = if is_plain_file {
+        // Plain `drawSheetFromFile`: read the exact selected file directly with empty fields
+        // and empty `lib_id` (never reloading a sibling `<stem>.json` as design-block metadata).
+        (
+            entry.name.clone(),
+            String::new(),
+            entry.schematic.clone(),
+            Vec::new(),
+        )
+    } else {
+        // Always read the block fresh from disk so fields and schematic path are never stale.
+        let (fresh, _stamp) = load_fresh_with_stamp(entry)?;
+        let fields: Vec<(String, String)> = fresh
+            .fields
+            .iter()
+            .filter(|(k, _)| {
+                let kt = k.trim();
+                !kt.is_empty()
+                    && !kt.eq_ignore_ascii_case("Sheetname")
+                    && !kt.eq_ignore_ascii_case("Sheetfile")
+            })
+            .cloned()
+            .collect();
+        (fresh.name.clone(), fresh.lib_id(), fresh.schematic, fields)
+    };
 
     if link_existing {
         let text = open_texts
@@ -532,14 +741,13 @@ pub fn prepare_block_sheet_file(
             fields,
             pins,
             rel_file,
-            block_name: fresh.name.clone(),
-            lib_id: fresh.lib_id(),
+            block_name,
+            lib_id,
         });
     }
 
-    // Creating a new child schematic file from the design block's .kicad_sch.
-    let src_sch = fresh
-        .schematic
+    // Creating a new child schematic file from the source .kicad_sch.
+    let src_sch = src_sch_opt
         .as_ref()
         .ok_or_else(|| "Design block has no schematic to place.".to_string())?;
     let src_bytes =
@@ -584,8 +792,8 @@ pub fn prepare_block_sheet_file(
         fields,
         pins,
         rel_file,
-        block_name: fresh.name.clone(),
-        lib_id: fresh.lib_id(),
+        block_name,
+        lib_id,
     })
 }
 
@@ -647,9 +855,14 @@ mod tests {
         std::fs::write(tmp.path().join("amp_1.kicad_sch"), "(kicad_sch)").unwrap();
 
         assert_eq!(normalize_sheet_file("sub\\Amp").unwrap(), "sub/Amp.kicad_sch");
+        assert_eq!(
+            normalize_sheet_file("${SUB}\\Amp").unwrap(),
+            "${SUB}/Amp.kicad_sch"
+        );
         assert!(normalize_sheet_file("").is_err());
         assert!(normalize_sheet_file(".kicad_sch").is_err());
-        assert!(normalize_sheet_file("${SUB}/Amp.kicad_sch").is_err());
+        assert!(normalize_sheet_file("${UNCLOSED/Amp.kicad_sch").is_err());
+        assert!(normalize_sheet_file("${}/Amp.kicad_sch").is_err());
 
         let target = resolve_sheet_path(&root, "amp.kicad_sch");
         let found = find_existing_sheet_file(&target, &[]).expect("case-insensitive match");
@@ -659,6 +872,73 @@ mod tests {
             suggest_free_sheet_file(&root, &[], "Amp.kicad_sch"),
             "Amp_2.kicad_sch"
         );
+    }
+
+    #[test]
+    fn text_variable_sheet_file_resolves_and_preserves_spelling() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("demo.kicad_sch");
+        std::fs::write(&root, "(kicad_sch (version 20260306))").unwrap();
+        std::fs::write(
+            tmp.path().join("demo.kicad_pro"),
+            r#"{"meta":{"filename":"demo.kicad_pro","version":1},"text_variables":{"BLOCKS":"blocks"}}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(tmp.path().join("blocks")).unwrap();
+        let block = sample_block(
+            tmp.path(),
+            "Amp",
+            "(kicad_sch (version 20260306) (hierarchical_label \"OUT\" (shape output) (at 0 0 0)))",
+            "{}",
+        );
+
+        // Unresolved variable is rejected clearly.
+        let err = resolve_sheet_path_with_vars(
+            &root,
+            std::slice::from_ref(&root),
+            "${MISSING}/Amp.kicad_sch",
+        )
+        .unwrap_err();
+        assert!(err.contains("Unresolved text variable"), "{err}");
+
+        // Defined variable expands to disk path while preserving `${BLOCKS}/Amp.kicad_sch` in Sheetfile.
+        let prep = prepare_block_sheet_file(
+            &block,
+            &root,
+            std::slice::from_ref(&root),
+            &HashMap::new(),
+            "${BLOCKS}/Amp",
+            false,
+        )
+        .unwrap();
+        assert_eq!(prep.rel_file, "${BLOCKS}/Amp.kicad_sch");
+        assert_eq!(prep.target_path, tmp.path().join("blocks/Amp.kicad_sch"));
+        assert!(prep.target_path.is_file());
+        assert_eq!(prep.pins, vec![("OUT".into(), "output".into())]);
+
+        // Suggesting a free sibling preserves `${BLOCKS}/`.
+        assert_eq!(
+            suggest_free_sheet_file_with_vars(
+                &root,
+                std::slice::from_ref(&root),
+                &[],
+                "${BLOCKS}/Amp.kicad_sch"
+            ),
+            "${BLOCKS}/Amp_1.kicad_sch"
+        );
+
+        // Linking the existing file via `${BLOCKS}/Amp.kicad_sch` succeeds without overwriting.
+        let linked = prepare_block_sheet_file(
+            &block,
+            &root,
+            std::slice::from_ref(&root),
+            &HashMap::new(),
+            "${BLOCKS}/Amp.kicad_sch",
+            true,
+        )
+        .unwrap();
+        assert_eq!(linked.rel_file, "${BLOCKS}/Amp.kicad_sch");
+        assert!(linked.created_file.is_none());
     }
 
     #[test]
@@ -727,6 +1007,257 @@ mod tests {
         let safe = tmp.path().join("safe.kicad_sch");
         std::fs::write(&safe, "(kicad_sch (version 20261130))").unwrap();
         assert!(check_sheet_recursion(&safe, &ancestors, &open, None).is_ok());
+    }
+
+    #[test]
+    fn recursion_check_rejects_self_and_descendant_cycles_but_allows_sibling_reuse() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root.kicad_sch");
+        std::fs::write(&root, "(kicad_sch (version 20261130))").unwrap();
+        let ancestors = vec![root];
+
+        let target_a = tmp.path().join("A.kicad_sch");
+        let child_b = tmp.path().join("B.kicad_sch");
+
+        // 1. A -> A (self-cycle, even before A exists on disk)
+        let self_tree = sexpr::parse(
+            r#"(kicad_sch (version 20261130)
+                (sheet (at 0 0) (size 10 10)
+                    (property "Sheetname" "Self")
+                    (property "Sheetfile" "A.kicad_sch")))"#,
+        )
+        .unwrap();
+        assert!(
+            check_sheet_recursion(&target_a, &ancestors, &HashMap::new(), Some(&self_tree))
+                .is_err(),
+            "A -> A self-cycle must be refused"
+        );
+
+        // 2. A -> B -> A
+        let a_to_b = sexpr::parse(
+            r#"(kicad_sch (version 20261130)
+                (sheet (at 0 0) (size 10 10)
+                    (property "Sheetname" "B")
+                    (property "Sheetfile" "B.kicad_sch")))"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &child_b,
+            r#"(kicad_sch (version 20261130)
+                (sheet (at 0 0) (size 10 10)
+                    (property "Sheetname" "BackToA")
+                    (property "Sheetfile" "A.kicad_sch")))"#,
+        )
+        .unwrap();
+        assert!(
+            check_sheet_recursion(&target_a, &ancestors, &HashMap::new(), Some(&a_to_b)).is_err(),
+            "A -> B -> A descendant cycle must be refused"
+        );
+
+        // 3. A -> B -> B
+        std::fs::write(
+            &child_b,
+            r#"(kicad_sch (version 20261130)
+                (sheet (at 0 0) (size 10 10)
+                    (property "Sheetname" "SelfB")
+                    (property "Sheetfile" "B.kicad_sch")))"#,
+        )
+        .unwrap();
+        assert!(
+            check_sheet_recursion(&target_a, &ancestors, &HashMap::new(), Some(&a_to_b)).is_err(),
+            "A -> B -> B descendant self-cycle must be refused"
+        );
+
+        // 4. A -> [B, B] (repeated sibling instances of a valid child must pass)
+        std::fs::write(&child_b, "(kicad_sch (version 20261130))").unwrap();
+        let a_to_two_b = sexpr::parse(
+            r#"(kicad_sch (version 20261130)
+                (sheet (at 0 0) (size 10 10)
+                    (property "Sheetname" "B1")
+                    (property "Sheetfile" "B.kicad_sch"))
+                (sheet (at 20 0) (size 10 10)
+                    (property "Sheetname" "B2")
+                    (property "Sheetfile" "B.kicad_sch")))"#,
+        )
+        .unwrap();
+        assert!(
+            check_sheet_recursion(&target_a, &ancestors, &HashMap::new(), Some(&a_to_two_b))
+                .is_ok(),
+            "A -> [B, B] repeated sibling instances must be allowed"
+        );
+    }
+
+    #[test]
+    fn find_missing_subsheets_detects_missing_nested_and_invalid_children() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root.kicad_sch");
+        std::fs::write(&root, "(kicad_sch (version 20261130))").unwrap();
+        let target = tmp.path().join("Deep.kicad_sch");
+
+        let deep_tree = sexpr::parse(
+            r#"(kicad_sch (version 20261130)
+                (sheet (at 0 0) (size 10 10)
+                    (property "Sheetname" "Sub1")
+                    (property "Sheetfile" "Sub.kicad_sch"))
+                (sheet (at 20 0) (size 10 10)
+                    (property "Sheetname" "Sub2")
+                    (property "Sheetfile" "Sub.kicad_sch")))"#,
+        )
+        .unwrap();
+
+        // Missing Sub.kicad_sch at destination -> reported once (deduplicated).
+        let missing = find_missing_subsheets(
+            &target,
+            std::slice::from_ref(&root),
+            &HashMap::new(),
+            Some(&deep_tree),
+        );
+        assert_eq!(missing, vec!["Sub.kicad_sch".to_string()]);
+
+        // Unreadable / non-schematic Sub.kicad_sch -> reported as invalid schematic.
+        std::fs::write(tmp.path().join("Sub.kicad_sch"), "(kicad_pcb (version 20261031))").unwrap();
+        let invalid = find_missing_subsheets(
+            &target,
+            std::slice::from_ref(&root),
+            &HashMap::new(),
+            Some(&deep_tree),
+        );
+        assert_eq!(invalid, vec!["Sub.kicad_sch (invalid schematic)".to_string()]);
+
+        // Valid Sub.kicad_sch referencing missing GrandChild.kicad_sch -> reports GrandChild.
+        std::fs::write(
+            tmp.path().join("Sub.kicad_sch"),
+            r#"(kicad_sch (version 20261130)
+                (sheet (at 0 0) (size 10 10)
+                    (property "Sheetname" "Grand")
+                    (property "Sheetfile" "GrandChild.kicad_sch")))"#,
+        )
+        .unwrap();
+        let nested_missing = find_missing_subsheets(
+            &target,
+            std::slice::from_ref(&root),
+            &HashMap::new(),
+            Some(&deep_tree),
+        );
+        assert_eq!(nested_missing, vec!["GrandChild.kicad_sch".to_string()]);
+
+        // Once GrandChild.kicad_sch exists and is valid, nothing is missing.
+        std::fs::write(
+            tmp.path().join("GrandChild.kicad_sch"),
+            "(kicad_sch (version 20261130))",
+        )
+        .unwrap();
+        let ok = find_missing_subsheets(
+            &target,
+            std::slice::from_ref(&root),
+            &HashMap::new(),
+            Some(&deep_tree),
+        );
+        assert!(ok.is_empty());
+
+        // Distinct subfolders each missing their own Sub.kicad_sch must be disambiguated
+        // relative to the destination directory: left/Sub.kicad_sch, right/Sub.kicad_sch.
+        std::fs::create_dir_all(tmp.path().join("left")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("right")).unwrap();
+        let b_with_missing_sub = r#"(kicad_sch (version 20261130)
+            (sheet (at 0 0) (size 10 10)
+                (property "Sheetname" "Sub")
+                (property "Sheetfile" "Sub.kicad_sch")))"#;
+        std::fs::write(tmp.path().join("left/B.kicad_sch"), b_with_missing_sub).unwrap();
+        std::fs::write(tmp.path().join("right/B.kicad_sch"), b_with_missing_sub).unwrap();
+        let split_tree = sexpr::parse(
+            r#"(kicad_sch (version 20261130)
+                (sheet (at 0 0) (size 10 10)
+                    (property "Sheetname" "Left")
+                    (property "Sheetfile" "left/B.kicad_sch"))
+                (sheet (at 20 0) (size 10 10)
+                    (property "Sheetname" "Right")
+                    (property "Sheetfile" "right/B.kicad_sch")))"#,
+        )
+        .unwrap();
+        let disambiguated = find_missing_subsheets(
+            &target,
+            std::slice::from_ref(&root),
+            &HashMap::new(),
+            Some(&split_tree),
+        );
+        assert_eq!(
+            disambiguated,
+            vec![
+                "left/Sub.kicad_sch".to_string(),
+                "right/Sub.kicad_sch".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn find_missing_subsheets_handles_text_variables_and_nested_children_for_content_blocks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("demo.kicad_sch");
+        std::fs::write(&root, "(kicad_sch (version 20260306))").unwrap();
+        let clip_var = sexpr::parse(
+            r#"(kicad_sch (version 20260306)
+                (sheet (at 0 0) (size 10 10)
+                    (property "Sheetname" "Child")
+                    (property "Sheetfile" "${BLOCKS}/sub.kicad_sch")))"#,
+        )
+        .unwrap();
+
+        // 1. Variable missing (no demo.kicad_pro / BLOCKS unset): warns with unexpanded path.
+        std::fs::write(
+            tmp.path().join("demo.kicad_pro"),
+            r#"{"meta":{"filename":"demo.kicad_pro","version":1},"text_variables":{}}"#,
+        )
+        .unwrap();
+        let m1 = find_missing_subsheets(&root, std::slice::from_ref(&root), &HashMap::new(), Some(&clip_var));
+        assert_eq!(m1, vec!["${BLOCKS}/sub.kicad_sch".to_string()]);
+        assert_eq!(
+            count_direct_linked_and_missing_sheets(&root, std::slice::from_ref(&root), &HashMap::new(), &clip_var),
+            (0, 1)
+        );
+
+        // 2. Variable set to relative "blocks", but blocks/sub.kicad_sch does not exist yet.
+        std::fs::write(
+            tmp.path().join("demo.kicad_pro"),
+            r#"{"meta":{"filename":"demo.kicad_pro","version":1},"text_variables":{"BLOCKS":"blocks"}}"#,
+        )
+        .unwrap();
+        let m2 = find_missing_subsheets(&root, std::slice::from_ref(&root), &HashMap::new(), Some(&clip_var));
+        assert_eq!(m2, vec!["blocks/sub.kicad_sch".to_string()]);
+        assert_eq!(
+            count_direct_linked_and_missing_sheets(&root, std::slice::from_ref(&root), &HashMap::new(), &clip_var),
+            (0, 1)
+        );
+
+        // 3. Relative variable resolves and blocks/sub.kicad_sch exists, but its nested child is missing.
+        std::fs::create_dir_all(tmp.path().join("blocks")).unwrap();
+        std::fs::write(
+            tmp.path().join("blocks/sub.kicad_sch"),
+            r#"(kicad_sch (version 20260306)
+                (sheet (at 0 0) (size 10 10)
+                    (property "Sheetname" "Grand")
+                    (property "Sheetfile" "grand_missing.kicad_sch")))"#,
+        )
+        .unwrap();
+        let m3 = find_missing_subsheets(&root, std::slice::from_ref(&root), &HashMap::new(), Some(&clip_var));
+        assert_eq!(m3, vec!["blocks/grand_missing.kicad_sch".to_string()]);
+        assert_eq!(
+            count_direct_linked_and_missing_sheets(&root, std::slice::from_ref(&root), &HashMap::new(), &clip_var),
+            (1, 0)
+        );
+
+        // 4. Relative variable resolves and all nested children exist: no warning!
+        std::fs::write(
+            tmp.path().join("blocks/grand_missing.kicad_sch"),
+            "(kicad_sch (version 20260306))",
+        )
+        .unwrap();
+        let m4 = find_missing_subsheets(&root, std::slice::from_ref(&root), &HashMap::new(), Some(&clip_var));
+        assert!(m4.is_empty(), "resolved relative variable should give no warning: {m4:?}");
+        assert_eq!(
+            count_direct_linked_and_missing_sheets(&root, std::slice::from_ref(&root), &HashMap::new(), &clip_var),
+            (1, 0)
+        );
     }
 
     #[test]

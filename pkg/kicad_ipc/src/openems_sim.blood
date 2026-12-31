@@ -324,9 +324,14 @@ pub fn thin_minmax(xs: [f64], ys: [f64], max_points: u64) -> (Vec<f64>, Vec<f64>
 /// The root sheet of the design to simulate, whichever of its sheets are open.
 priv fn resolve_sch_doc(mut s: Server, body: [u8]) -> Option<u64> needs { std.sys.Fs, std.sys.Random } {
     let spec = part(body, 1)
-    if spec.len() > 0 && uint(spec, 1) != DOC_SCH { return .None }
+    // A sheet opened on its own carries its own document specifier. Only
+    // promote it to the parent when the request addresses the design.
+    if spec.len() > 0 {
+        if uint(spec, 1) != DOC_SCH { return .None }
+        return spec_root(mut s, spec)
+    }
     if design_doc(mut s, spec) is .Some(found) { return .Some(found.1) }
-    if spec.len() == 0 { find_doc(s, DOC_SCH, "") } else { find_doc_spec(s, spec) }
+    find_doc(s, DOC_SCH, "")
 }
 
 priv fn sim_missing_doc(s: Server, kind: str, body: [u8]) -> Reply {

@@ -250,6 +250,20 @@ pub(super) fn write_table_box(table: &mut Sexpr, box_: &crate::editors::corners:
     }
     layout_table(table, None)
 }
+/// The furthest that KiCad reads a length or a coordinate of a table, in nm. It cuts off what is beyond
+/// (`parseBoardUnits`, and `parseInternalUnits` of schematics).
+const FURTHEST: [i64; 2] = [i32::MAX as i64 - 10, 151_848_568_700];
+fn within(v: f64, sheet: bool) -> R<()> {
+    let most = FURTHEST[usize::from(sheet)];
+    if units(v)?.abs() <= most {
+        return Ok(());
+    }
+    Err(if sheet {
+        format!("A table on a schematic cannot reach beyond {} mm", mm(most))
+    } else {
+        format!("A table on a board cannot reach beyond {} mm. KiCad would cut it off there", mm(most))
+    })
+}
 pub(super) fn layout_table(table: &mut Sexpr, resize: Option<(usize, usize, i64)>) -> R<()> {
     let mut grid = [vec![0.], vec![0.]];
     for (dim, line) in grid.iter_mut().enumerate() {
@@ -272,6 +286,11 @@ pub(super) fn layout_table(table: &mut Sexpr, resize: Option<(usize, usize, i64)
         return Err("Table dimensions do not match its cells".into());
     }
     let sheet = all[0].get("at").is_some();
+    for line in &grid {
+        // KiCad adds them all up before it adds where the table is (`PCB_TABLE::GetEnd`).
+        within(line[line.len() - 1], sheet)?;
+        line.windows(2).try_for_each(|w| within(w[1] - w[0], sheet))?;
+    }
     let (mut anchor, angle) = if sheet {
         (all[0].xy("at").ok_or("Missing cell position")?, all[0].get("at").and_then(|a| a.num(2)).unwrap_or(0.))
     } else {
@@ -314,10 +333,18 @@ pub(super) fn layout_table(table: &mut Sexpr, resize: Option<(usize, usize, i64)
         };
         for item in &pair {
             for i in 0..2 {
-                units(item.num(i).ok_or("Invalid cell coordinate")?)?;
+                within(item.num(i).ok_or("Invalid cell coordinate")?, sheet)?;
             }
         }
         layout.push(pair);
+    }
+    if !sheet {
+        // And it turns a table back before it lays out the cells again (`PCB_TABLE::Normalize`).
+        for d in 0..2 {
+            let start = anchor[d] - offset[d];
+            within(start, sheet)?;
+            within(start + grid[d][grid[d].len() - 1], sheet)?;
+        }
     }
     if let Some((axis, index, length)) = resize {
         table.get_mut(SIZES[axis]).unwrap().items_mut()[index + 1] = num(mm(length));

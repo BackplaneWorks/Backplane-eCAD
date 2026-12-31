@@ -62,3 +62,15 @@ test "TARGET 3001 PCB parser validates settings tail and unknown tags" {
     let err_tail = (try t3001_parse_settings_tail(mut r2, 0x2320, 0))
     assert err_tail.is_err()
 }
+
+test "TARGET 3001 grid and auxiliary origins follow the translated project zero" {
+    provide { std.sys.MemFs() } {
+        let b = Board.new()
+        b.drawn.push(Drawn { layer: EDGE, form: Form.Box, a: pt(30000000, -5000000), b: pt(40000000, 10000000), m: pt(0, 0), width: 0 })
+        let font = kicad_plot.Font.new()
+        t3001_shift_board(mut b, mut font, kicad_plot.FontPlaces {})
+        assert b.drawn[0].a.x == 20000000 && b.drawn[0].a.y == 20000000
+        let text = b.text("", [])
+        assert text.contains("(aux_axis_origin -10 25)") && text.contains("(grid_origin -10 25)")
+    }
+}

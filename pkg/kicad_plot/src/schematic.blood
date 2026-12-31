@@ -47,7 +47,7 @@ pub struct SchematicOptions {
     pub library_hidden_fields: bool = false
     /// Hidden pins are drawn too. They count towards the size either way, without their labels.
     pub library_hidden_pins: bool = false
-    pub default_hop: u64 = 2
+    pub default_hop: u64 = 0
     /// Whether wire/bus hop-overs are drawn; false disables them even when the project enables them (jobsets/API `show_hop_over: false`).
     pub show_hop_over: bool = true
     pub background: bool = true
@@ -222,6 +222,8 @@ struct Placed {
 }
 
 struct Plotter {
+    markers: Vec<(str, P)> = []
+    before_models: Map<str, kicad_sexpr.Tree> = Map.new()
     library_unit: bool = false
     library_hidden_fields: bool = false
     library_hidden_pins: bool = false
@@ -552,11 +554,16 @@ fn Plotter.placed(mut p: Plotter, x: kicad_sexpr.Tree, k: u64, model: eeschema.e
     let info = model.symbols[k]
     let state: u64 = if p.early { if says_the_same(x, info) { 0 } else { 1 } } else if p.no_letter && info.with_unit != info.reference { 2 } else { 0 }
     // The boxes of the fields stay as they were first measured until the first page is drawn.
+    if p.early && !p.before_models.is_empty() { state += 8 }
     if p.loading && !info.opening.is_empty() { state += 4 }
     // While the fonts are not known yet, `x` comes without their names.
     let key = "$k|$state|${p.bare && p.faces}"
     if p.ready.lookup(key) is .Some(s) { return s.clone() }
-    let s = p.place(x, model.symbols[k])?
+    // The first three passes measure fields before simulation model migration.
+    let s = if p.early && !p.before_models.is_empty() {
+        let old = p.before_models.lookup("${p.file}|${info.id}")
+        if old is .Some(original) { p.place(original, info, true)? } else { p.place(x, info)? }
+    } else { p.place(x, info)? }
     p.ready.insert(key, s.clone())
     s
 }
@@ -582,7 +589,7 @@ fn says_the_same(x: kicad_sexpr.Tree, info: eeschema.erc.SymbolInfo) -> bool {
     true
 }
 
-fn Plotter.place(mut p: Plotter, x: kicad_sexpr.Tree, info: eeschema.erc.SymbolInfo) -> Placed fails { Unsupported } {
+fn Plotter.place(mut p: Plotter, x: kicad_sexpr.Tree, info: eeschema.erc.SymbolInfo, original: bool = false) -> Placed fails { Unsupported } {
     let lib = x.value("lib_name", 0)
     if lib.is_empty() { lib = x.value("lib_id", 0) }
     let body = p.body_at.lookup(lib)
@@ -604,6 +611,12 @@ fn Plotter.place(mut p: Plotter, x: kicad_sexpr.Tree, info: eeschema.erc.SymbolI
         if f.head() != "property" { continue }
         // Old switches for simulation are no fields any more.
         if f.arg(0) == "Sim.Enable" || f.arg(0) == "Spice_Netlist_Enabled" { continue }
+        if original && f.arg(0) != "Reference" {
+            if f.arg(0) == "Description" { described = true }
+            if p.read_field(f, eeschema.erc.unescape(f.arg(1)), p.t.field)? is .Some(d) { s.fields.push(d) }
+            n += 1
+            continue
+        }
         if n >= info.fields.len() { fail Unsupported { what: "symbol fields" } }
         let name = info.fields[n].name.clone()
         if eeschema.erc.lower(name) == "description" { described = true }
@@ -1690,6 +1703,12 @@ fn Plotter.draw_page(mut p: Plotter, items: [kicad_sexpr.Tree], ids: [u64], mode
     let keys: Vec<u64> = []
     let last: Vec<(u64, u64)> = []
     for i in ids {
+        // An empty tree is an ERC marker, sorted between no-connect and text box.
+        if items[i].head().is_empty() {
+            order.push((19, i))
+            keys.push(25)
+            continue
+        }
         let r = rank(sort_of(items[i])?)
         if r > 18 { fail Unsupported { what: plot_problem(items[i], "no drawing order") } }
         if r == 12 || r == 16 { last.push((r, i)) } else {
@@ -1698,7 +1717,7 @@ fn Plotter.draw_page(mut p: Plotter, items: [kicad_sexpr.Tree], ids: [u64], mode
         }
     }
     let sorted: Vec<(u64, u64)> = []
-    for k in kicad_geom.order.library(keys) { sorted.push(order[k]) }
+    for k in kicad_geom.order.drawing(keys) { if order[k].0 != 19 { sorted.push(order[k]) } }
     order = sorted
     order.append_move(last)
 
@@ -2021,7 +2040,7 @@ fn count_pages(screens: Vec<eeschema.erc.Screen>, at: u64, path: str, above: Vec
         if p.at.x != q.at.x { p.at.x.cmp(q.at.x) } else if p.at.y != q.at.y { p.at.y.cmp(q.at.y) } else { p.id.cmp(q.id) }
     }
     for i in order {
-        let file = eeschema.erc.child_file(screens[at].file, screens[at].sheets[i].file)
+        let file = screens[at].sheets[i].path(screens[at].file)
         for k in 0..screens.len() {
             if screens[k].file != file || !screens[k].use.is_empty() || above.contains(k) { continue }
             let line = above.clone()
@@ -2088,6 +2107,7 @@ pub fn plot_schematic_in(path: str, options: SchematicOptions, mut font: Font) -
     let screens = eeschema.erc.load_screens_with_settings(path, options.texts.clone(), settings) catch { _ => fail Unsupported { what: "schematic file" } }
     // A sheet whose file is missing still has a page, an empty one.
     let made: Map<str, str> = Map.new()
+    let before_models: Map<str, kicad_sexpr.Tree> = Map.new()
     let modelled: Vec<(str, str)> = []
     let world = options.world.clone()
     world.learn(pro, path)
@@ -2100,7 +2120,7 @@ pub fn plot_schematic_in(path: str, options: SchematicOptions, mut font: Font) -
     for k in 0..screens.len() {
         let key = screens[k].key()
         for c in screens[k].sheets {
-            let file = eeschema.erc.child_file(screens[k].file, c.file)
+            let file = c.path(screens[k].file)
             if !(std.sys.Fs.exists(file) ?? true) { made.insert(file, EMPTY_SHEET.clone()) }
         }
         let kept = (try std.sys.Fs.read_text(screens[k].file)).ok() ?? ""
@@ -2125,7 +2145,17 @@ pub fn plot_schematic_in(path: str, options: SchematicOptions, mut font: Font) -
         let values: Map<str, str> = Map.new()
         for (file, text) in modelled {
             let now = with_new_models(text, file.split("\n")[0], folder, options.vars, known, mut values, mut font)?
-            if now != text { made.insert(file.clone(), now) }
+            if now != text {
+                let original = kicad_sexpr.tree(text) catch { _ => fail Unsupported { what: "sheet file" } }
+                for symbol in original.parts() {
+                    if symbol.is("symbol") {
+                        let file_name = file.split("\n")[0].clone()
+                        let id = eeschema.erc.lower(symbol.value("uuid", 0))
+                        before_models.insert("$file_name|$id", symbol.clone())
+                    }
+                }
+                made.insert(file.clone(), now)
+            }
         }
         if !values.is_empty() {
             let top = screens[0].file.clone()
@@ -2147,7 +2177,7 @@ pub fn plot_schematic_in(path: str, options: SchematicOptions, mut font: Font) -
         settings.drawn = symbol_order_of(path, options, model, asks)?
         if !settings.drawn.is_empty() { model = model_again(path, stem, made, settings, cells)? }
     }
-    plot_model(path, stem, pro, options, settings, drawing, made, mut world, model, Set.new(), asks, cells, mut font)?
+    plot_model(path, stem, pro, options, settings, drawing, made, mut world, model, Set.new(), asks, cells, mut font, move before_models)?
 }
 
 /// What the model is made of.
@@ -2188,7 +2218,7 @@ fn text_of(made: Map<str, str>, sheet: eeschema.erc.Sheet) -> str needs { std.sy
 fn plot_model(
     path: str, stem: str, pro: str, options: SchematicOptions, move settings: eeschema.erc.Settings, move drawing: Drawing, made: Map<str, str>
     mut world: World, model: eeschema.erc.Model, only: Set<str>, asks: Set<str>
-    cells: Map<str, Vec<(str, str)>>, mut font: Font
+    cells: Map<str, Vec<(str, str)>>, mut font: Font, move before_models: Map<str, kicad_sexpr.Tree> = Map.new()
 ) -> Vec<Plotted> needs { std.sys.Fs } fails { Unsupported } {
     let theme_now = options.theme ?? theme()
     let look = Look {
@@ -2224,7 +2254,7 @@ fn plot_model(
     let gap_ratio = drawing.gap_ratio
     let drawing_line = drawing.line
     let p = Plotter {
-        library_unit: options.library_unit,
+        before_models, library_unit: options.library_unit,
         library_hidden_pins: options.library_hidden_pins,
         library_hidden_fields: options.library_unit && options.library_hidden_fields,
         c: Canvas.new(10000.0), font: std.mem.replace(mut font, Font.new()), d: drawing, t: theme_now, look, sheet: 0, old: false, version: 0, facts: Map.new(), spots: Map.new(), ready: Map.new(), texts: Map.new()
@@ -2233,6 +2263,14 @@ fn plot_model(
     if options.places is .Some(places) { p.font.prefer(options.family, places)? }
     for i in 0..model.facts.len() { p.facts.insert("${model.facts[i].sheet}|${model.facts[i].id}", i) }
     p.find_spots(model)
+    for x in settings.exclusions {
+        if x.kind.is_empty() && eeschema.erc.Rule.from_key(x.rule).is_none() { continue }
+        let owner: u64 = 0
+        if !x.items.is_empty() {
+            for f in model.facts { if f.id == x.items[0] { owner = f.sheet; break } }
+        }
+        p.markers.push((model.sheets[owner].file.clone(), at_of(x.at)))
+    }
     p.learn_texts(model)
     let turned: Option<eeschema.erc.Model> = .None
     let out: Vec<Plotted> = []
@@ -2363,7 +2401,7 @@ fn plot_model(
                     if item.head() != "sheet" { continue }
                     for field in item.parts() {
                         if field.is("property") && (field.arg(0) == "Sheetfile" || field.arg(0) == "Sheet file") {
-                            child_files.push(eeschema.erc.child_file(p.file, field.arg(1)))
+                            child_files.push(eeschema.erc.sheet_path(p.file, field.arg(1), eeschema.erc.lookup_project(base_name(stem), settings.project_text), settings.text_vars))
                         }
                     }
                 }

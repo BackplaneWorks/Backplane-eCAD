@@ -30,6 +30,18 @@ fn own_schematic(root: &Path, board: &Path) -> bool {
     is_file(root, &board.with_extension("kicad_sch"))
 }
 
+/// The sheet of a schematic that was open beside the board, the first sheet of that, and which copy it was.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Before {
+    file: Option<PathBuf>,
+    root: Option<PathBuf>,
+    copy: String,
+}
+
+fn gone(net: &str) -> String {
+    format!("The schematic has no net {}: the board is not up to date with it", crate::engine::net_shown(net))
+}
+
 impl Sheet {
     /// The references of the parts selected, also of those with only a pad or pin selected.
     fn chosen_parts(&mut self) -> Vec<String> {
@@ -42,7 +54,7 @@ impl Sheet {
             if !self.doc.kind(id).is_ok_and(|k| k.0 == "footprint" || k.0 == "symbol") {
                 continue;
             }
-            let name = self.doc.properties(id).ok().and_then(|p| p.into_iter().find(|f| f.0 == "Reference")).map(|f| f.1);
+            let name = self.doc.properties_now(id, false).ok().and_then(|p| p.into_iter().find(|f| f.0 == "Reference")).map(|f| f.1);
             if let Some(name) = name.filter(|n| !n.is_empty() && !n.starts_with('#') && !out.contains(n)) {
                 out.push(name);
             }
@@ -78,12 +90,18 @@ impl Sheet {
 
 impl KicadBloodPane {
     pub(super) fn cross_probe(&mut self, cx: &mut Context<Self>) {
+        self.forget_waiting();
+        self.cross_probe_on(cx);
+    }
+    /// The same, also after it had to wait.
+    pub(super) fn cross_probe_on(&mut self, cx: &mut Context<Self>) {
         let done = match self.mode() {
             EditorMode::Pcb => self.probe_schematic().map(|note| (EditorMode::Schematic, note)),
             EditorMode::Schematic => self.probe_board().map(|note| (EditorMode::Pcb, note)),
             _ => Err("Select a part on the board or in the schematic first".into()),
         };
         match done {
+            Ok(_) if self.awaits_names() => {}
             Ok((mode, note)) => {
                 self.enter(mode, cx);
                 self.message = note;
@@ -123,6 +141,10 @@ impl KicadBloodPane {
         net.map(Target::Net).ok_or_else(|| "Select a part or a wire first".into())
     }
     fn probe_board(&mut self) -> Result<Option<String>, String> {
+        let sheet = self.sheets.get_mut(&EditorMode::Schematic).ok_or("Open a board or schematic first")?;
+        if !sheet.tools.selection.is_empty() && sheet.chosen_parts().is_empty() && self.after_names(live_probe::Later::CrossProbe) {
+            return Ok(None);
+        }
         let target = self.chosen(EditorMode::Schematic)?;
         self.bring_board()?;
         self.same_project()?;
@@ -150,23 +172,50 @@ impl KicadBloodPane {
         if !root.is_file() {
             return Err("This board has no schematic beside it".into());
         }
-        let shown = |pane: &Self| pane.sheets.get(&EditorMode::Schematic).map(|s| s.doc.path().to_owned());
-        let before = (shown(self), self.hierarchy.tree.as_ref().map(|t| t.root_file.clone()));
-        let done = self.show_project(&root).and_then(|()| self.probe_parts_or_net(target));
+        let (went, before) = self.names.probed_from.take().unwrap_or_else(|| (false, self.before()));
+        let done = self.show_project(&root).and_then(|()| self.probe_parts_or_net(target, went, &before));
         if done.is_err() {
-            // The tree is that of the schematic on screen, also when two schematics share the sheet.
-            let now = shown(self);
-            match before {
-                (was, Some(tree)) if was == now => _ = self.show_project(&tree).and_then(|()| self.show_active_copy()),
-                _ => if let Some(now) = now { self.follow_schematic(&now, None) },
-            }
+            self.go_back(before);
         }
         done
     }
-    fn probe_parts_or_net(&mut self, target: Target) -> Result<Option<String>, String> {
+    fn before(&self) -> Before {
+        Before {
+            file: self.sheets.get(&EditorMode::Schematic).map(|s| s.doc.path().to_owned()),
+            root: self.hierarchy.tree.as_ref().map(|t| t.root_file.clone()),
+            copy: self.hierarchy.active_path.clone(),
+        }
+    }
+    /// What was open beside the board is so again, as the same copy. The tree is that of the schematic on screen, also
+    /// when two schematics share the sheet.
+    fn go_back(&mut self, before: Before) {
+        if let Some(file) = before.file.as_ref().filter(|f| self.before().file.as_ref() != Some(f)) {
+            let back = self.activate_schematic_sync(file, Some(&before.copy));
+            self.say(back);
+        }
+        match (before.root, self.before().file) {
+            (Some(root), _) => _ = self.show_project(&root).and_then(|()| {
+                if self.hierarchy.active_path != before.copy {
+                    self.hierarchy.enter_sheet(&before.copy);
+                }
+                self.show_active_copy()
+            }),
+            (None, Some(now)) => self.follow_schematic(&now, None),
+            (None, None) => {}
+        }
+    }
+    /// A net of the board is not waited for any more. Someone who went to the schematic meanwhile stays where they are.
+    pub(super) fn end_probe(&mut self) {
+        if let Some((_, before)) = self.names.probed_from.take()
+            && self.mode() == EditorMode::Pcb
+        {
+            self.go_back(before);
+        }
+    }
+    fn probe_parts_or_net(&mut self, target: Target, went: bool, before: &Before) -> Result<Option<String>, String> {
         let parts = match target {
             Target::Parts(parts) => parts,
-            Target::Net(net) => return self.probe_net(net).map(|()| None),
+            Target::Net(net) => return self.probe_net(net, went, before).map(|()| None),
         };
         let tree = self.hierarchy.tree.as_ref().ok_or("This board has no schematic beside it")?;
         let found: Vec<_> = parts.iter().map(|p| (p, tree.resolve_reference(p))).collect();
@@ -189,38 +238,67 @@ impl KicadBloodPane {
         sheet.go_to(symbols.into_iter().map(Address::Name).collect())?;
         Ok((!notes.is_empty()).then(|| notes.join(". ")))
     }
-    /// A copy of the sheet that was on screen has the same items, with other nets.
+    /// A copy of the sheet that was on screen has the same items, with other nets. Another project can have the same
+    /// sheet with the same ids, which only its place tells.
     pub(super) fn show_active_copy(&mut self) -> Result<(), String> {
         let copy = self.hierarchy.active_node().map(|n| n.file.clone()).zip(self.hierarchy.active_instance());
+        let place = self.hierarchy.tree.as_ref().and_then(|t| super::sheet_pages::place(t, &self.hierarchy.active_path));
         if let (Some(sheet), Some((file, (project, path)))) = (self.sheets.get_mut(&EditorMode::Schematic), copy)
             && is_file(&file, sheet.doc.path())
-            && sheet.doc.show_copy(&project, &path)?
         {
-            sheet.refresh()?;
+            let other = sheet.doc.show_copy(&project, &path)?;
+            if place.map(|p| sheet.doc.show_place(p)).transpose()?.unwrap_or(false) || other {
+                sheet.refresh()?;
+            }
         }
         Ok(())
     }
-    /// The sheet on screen if the net is on it, or else that of the first part on the net.
-    fn probe_net(&mut self, net: String) -> Result<(), String> {
+    /// The sheet on screen if the net is on it, or else the one with most of it. Nothing is opened before it is known
+    /// which. `went` when that is open already and only its names were waited for.
+    fn probe_net(&mut self, net: String, went: bool, before: &Before) -> Result<(), String> {
+        use live_probe::Later::CrossProbe;
         self.show_active_copy()?;
         // Another schematic may have a net of that name, too.
         let tree = self.hierarchy.tree.as_ref();
-        let own = self.sheets.get_mut(&EditorMode::Schematic).filter(|s| tree.is_some_and(|t| !t.find_by_file(s.doc.path()).is_empty()));
+        let ours = self.sheets.get(&EditorMode::Schematic).is_some_and(|s| tree.is_some_and(|t| !t.find_by_file(s.doc.path()).is_empty()));
+        if ours && self.after_names(CrossProbe) {
+            self.names.probed_from = Some((went, before.clone()));
+            return Ok(());
+        }
+        let own = self.sheets.get_mut(&EditorMode::Schematic).filter(|_| ours);
         let here = own.map(|s| s.go_to_net(&net)).transpose()?;
         if here != Some(true) {
-            let board = self.sheets.get_mut(&EditorMode::Pcb).ok_or("Open the board first")?;
-            let on = board.doc.net_items(&net)?;
-            let parts = board.references(on);
-            let tree = self.hierarchy.tree.as_ref().ok_or("This board has no schematic beside it")?;
-            let place = parts.iter().find_map(|p| tree.resolve_reference(p).into_iter().next());
-            let place = place.ok_or_else(|| format!("No part on {net} is in the saved schematic"))?;
-            self.activate_schematic_sync(&place.sheet_file, Some(&place.instance_path))?;
+            if went {
+                return self.go_to_listed(net);
+            }
+            if self.after_net_list(CrossProbe) {
+                self.names.probed_from = Some((false, before.clone()));
+                return Ok(());
+            }
+            let (file, copy) = self.sheet_with(&net).ok_or_else(|| gone(&net))?;
+            self.activate_schematic_sync(&file, Some(&copy))?;
             self.show_active_copy()?;
+            if self.after_names(CrossProbe) {
+                self.names.probed_from = Some((true, before.clone()));
+                return Ok(());
+            }
             let sheet = self.sheets.get_mut(&EditorMode::Schematic).ok_or("Open the schematic first")?;
             if !sheet.go_to_net(&net)? {
-                return Err(format!("{} has no net {net}: the board is not up to date with the schematic", place.sheet_name));
+                return self.go_to_listed(net);
             }
         }
+        self.ui.layers.highlighted_net = Some(net);
+        Ok(())
+    }
+    /// A pin that nothing is connected to has a net, too, and no wire that could stand out.
+    fn go_to_listed(&mut self, net: String) -> Result<(), String> {
+        let on = self.listed_on(&net, &self.hierarchy.active_path);
+        if on.is_empty() {
+            return Err(gone(&net));
+        }
+        let sheet = self.sheets.get_mut(&EditorMode::Schematic).ok_or("Open the schematic first")?;
+        sheet.highlight(None)?;
+        sheet.go_to(on.into_iter().map(Address::Name).collect())?;
         self.ui.layers.highlighted_net = Some(net);
         Ok(())
     }

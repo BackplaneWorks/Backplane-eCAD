@@ -10,7 +10,7 @@ import sys,os,re,json,subprocess,tempfile,shutil,random,collections
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 R=Path(os.environ.get('KICAD_REF') or Path(__file__).resolve().parents[2]/'.ref/Backplane_KiCad')
-K=os.environ.get('KICAD_CLI') or os.path.expanduser('~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli'); C=os.path.abspath(sys.argv[1])
+K=os.environ.get('KICAD_CLI') or os.path.expanduser('~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5/bin/kicad-cli'); C=os.path.abspath(sys.argv[1])
 ID=re.compile(r'[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}')
 bs=[p for d in('demos','qa/data') for p in sorted((R/d).rglob('*.kicad_pcb')) if p.stat().st_size<1500000]
 old=[p for p in bs if re.search(r'\((net_class|trace_min|edge_clearance|user_\w+) ',p.read_text(errors='replace'))]

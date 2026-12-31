@@ -1066,7 +1066,7 @@ priv fn handle_set_board_origin(mut s: Server, body: [u8]) -> Reply needs { std.
     good("google.protobuf.Empty", std.bytes.Bytes.new())
 }
 
-priv fn handle_save_document_as(mut s: Server, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Random } {
+priv fn handle_save_document_as(mut s: Server, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
     let idx = match pdoc_find_doc_idx(mut s, part(body, 1), false) {
         .Ok(i) => i,
         .Err(r) => return r,
@@ -1074,7 +1074,7 @@ priv fn handle_save_document_as(mut s: Server, body: [u8]) -> Reply needs { std.
     let path = file_path(text(body, 2))
     if path.is_empty() { return refuse(BAD, "path is required") }
     if !is_abs_path(path) { return refuse(BAD, "path must be absolute: $path") }
-    let warning = save_to(s.docs[idx], path) catch { Failed { why } => return refuse(BAD, "failed to save document to '$path': $why") }
+    let warning = save_to(mut s.docs[idx], path) catch { Failed { why } => return refuse(BAD, "failed to save document to '$path': $why") }
     let (dir, file) = cut(path)
     let proj = stem(file)
     let pro_path = "${dir}${proj}.kicad_pro"
@@ -1515,7 +1515,7 @@ priv fn handle_set_board_plot_settings(mut s: Server, body: [u8]) -> Reply needs
 }
 
 /// Unified dispatcher for all 28 project, document, variant, embedded-file, and plot-settings RPCs.
-pub fn dispatch_project_doc(mut s: Server, c: Call, body: [u8]) -> Option<Reply> needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
+pub fn dispatch_project_doc(mut s: Server, c: Call, body: [u8]) -> Option<Reply> needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.tasks.Tasks } {
     match c.kind {
         "kiapi.common.commands.GetPaths" => .Some(handle_get_paths(s)),
         "kiapi.common.commands.GetKiCadBinaryPath" => .Some(handle_get_binary_path(body)),

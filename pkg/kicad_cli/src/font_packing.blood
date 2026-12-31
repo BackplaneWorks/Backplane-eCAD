@@ -200,7 +200,7 @@ fn board_packed(t: kicad_sexpr.Tree, places: Option<kicad_plot.FontPlaces>) -> k
             if contents(f).is_some() { lifted.push(f.clone()) }
             bare.push(f.without(["data"]))
         }
-        rows.push(x.with("embedded_files", .List(move bare)))
+        if bare.len() == 1 { rows.push(x.without(["embedded_files"])) } else { rows.push(x.with("embedded_files", .List(move bare))) }
     }
     let files = files_of(t)
     let on = t.value("embedded_fonts", 0) == "yes"
@@ -209,8 +209,6 @@ fn board_packed(t: kicad_sexpr.Tree, places: Option<kicad_plot.FontPlaces>) -> k
     if on { p.add(mut files, board_texts(t))? }
     for f in lifted { files.push(f.clone()) }
     let whole: kicad_sexpr.Tree = .List(move rows)
-    // Of files that are only named there is an empty record.
-    if files.is_empty() && (files_of(t).is_empty() || !named.keys().is_empty()) { return if files_of(t).is_empty() { whole } else { whole.with("embedded_files", .List([kicad_sexpr.atom("embedded_files")])) } }
     with_files(whole, files)
 }
 

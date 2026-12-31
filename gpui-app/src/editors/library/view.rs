@@ -105,6 +105,8 @@ enum Target {
 struct Editing {
     target: Target,
     field: Field,
+    /// Display unit active when editing began, so a unit switch from another tab never misreads the draft.
+    unit: LengthUnit,
     text: Vec<char>,
     caret: usize,
     /// All of it is selected, so typing replaces it.
@@ -148,6 +150,8 @@ pub enum LibraryEvent {
     Renamed { from: std::path::PathBuf, to: std::path::PathBuf },
     /// The open footprint file was deleted from disk and its tab should close.
     Deleted(std::path::PathBuf),
+    /// The datasheet of the part on screen is wanted.
+    Datasheet,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -171,6 +175,7 @@ pub struct LibraryEditor {
     pictures: crate::engine::LibraryPictures,
     current: usize,
     unit: Unit,
+    length_unit: LengthUnit,
     selected: BTreeSet<u64>,
     tool: Tool,
     /// What an arc keeps when one of its points is pulled.
@@ -185,6 +190,7 @@ pub struct LibraryEditor {
     next: String,
     points: Vec<XY>,
     drag: Option<Drag>,
+    last_grip: Option<(usize, u64, Grip)>,
     editing: Option<Editing>,
     menu: Option<Menu>,
     array: Option<Vec<Field>>,
@@ -263,6 +269,7 @@ impl LibraryEditor {
             pictures: Default::default(),
             current,
             unit: Unit { number: 1, style: 1 },
+            length_unit: LengthUnit::Mm,
             selected: BTreeSet::new(),
             tool: Tool::Select,
             arcs: if symbols { settled.symbol_arcs } else { settled.footprint_arcs },
@@ -273,6 +280,7 @@ impl LibraryEditor {
             last_pad: "1".into(),
             points: vec![],
             drag: None,
+            last_grip: None,
             editing: None,
             menu: None,
             array: None,
@@ -326,6 +334,44 @@ impl LibraryEditor {
         self.unit
     }
 
+    pub fn length_unit(&self) -> LengthUnit {
+        self.length_unit
+    }
+
+    pub fn set_length_unit(&mut self, unit: LengthUnit, cx: &mut Context<Self>) {
+        if self.length_unit == unit {
+            return;
+        }
+        let prev = self.length_unit;
+        self.length_unit = unit;
+        self.view.mil = unit == LengthUnit::Mil;
+        self.view.use_inches = unit == LengthUnit::In;
+        let convert = |rows: &mut [Field]| {
+            for f in rows {
+                if matches!(f.kind, FieldKind::Length | FieldKind::OptionalLength) {
+                    let text = f.value.trim();
+                    if !text.is_empty()
+                        && let Ok(mm) = crate::engine::length_in(text, prev)
+                        && mm.is_finite()
+                    {
+                        f.value = shown_length(mm, unit);
+                    }
+                }
+            }
+        };
+        if let Some(rows) = &mut self.array {
+            convert(rows);
+        }
+        if let Some(rows) = &mut self.outset {
+            convert(rows);
+        }
+        if let Some(import) = &mut self.import {
+            import.set_length_unit(unit);
+            self.scene.overlay = self.overlay();
+        }
+        cx.notify();
+    }
+
     pub fn title(&self) -> String {
         let name = self.doc.path.file_name().unwrap_or_default().to_string_lossy();
         format!("{name}{}", if self.dirty() { " *" } else { "" })
@@ -333,6 +379,11 @@ impl LibraryEditor {
 
     fn cell(&self) -> Option<&Sexpr> {
         self.doc.cell(self.current)
+    }
+
+    /// The part on screen, as the file has it.
+    pub(crate) fn current_cell(&self) -> Option<&Sexpr> {
+        self.cell()
     }
 
     /// Flattened current symbol and active grid (mm) for `eeschema.InspectionTool.checkSymbol`.
@@ -1355,7 +1406,7 @@ impl LibraryEditor {
         Ok(())
     }
 
-    /// Import a `.kicad_mod` footprint (`pcbnew.ModuleEditor.importFootprint`,
+    /// Import a `.kicad_mod` footprint or an Allegro `.dra` drawing (`pcbnew.ModuleEditor.importFootprint`,
     /// `footprint_libraries_utils.cpp:84`). Refuses if the active footprint has unsaved changes,
     /// validates the chosen source file, prompts for a new destination `.kicad_mod` (refusing the
     /// source file itself so stock libraries are never edited in place), writes a copy there, and
@@ -1377,7 +1428,7 @@ impl LibraryEditor {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Import Footprint (.kicad_mod)".into()),
+            prompt: Some("Import Footprint (.kicad_mod, .dra)".into()),
         });
         cx.spawn(async move |this, cx| {
             let answer = answer.await;
@@ -1388,7 +1439,11 @@ impl LibraryEditor {
                 },
                 _ => return,
             };
-            let src_text = match std::fs::read_to_string(&src_path) {
+            let source = src_path.clone();
+            let read = cx.background_executor().spawn(async move {
+                part_io::read_footprint_source(&source)
+            });
+            let src_text = match read.await {
                 Ok(t) => t,
                 Err(e) => {
                     let _ = this.update(cx, |this, cx| {
@@ -1582,6 +1637,7 @@ impl LibraryEditor {
         self.editing = Some(Editing {
             target: Target::Search,
             field,
+            unit: self.length_unit,
             text,
             caret,
             all: true,
@@ -2497,7 +2553,7 @@ impl LibraryEditor {
     /// Paste copied items with the first one's anchor at the pointer.
     fn paste(&mut self, cx: &mut Context<Self>) {
         let text = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
-        let Some(root) = sexpr::parse(&text).ok().filter(|r| r.key() == self.clip_key()) else {
+        let Some(mut nodes) = clipboard_items_for_editor(&text, self.doc.symbols) else {
             let what = if self.doc.symbols { "symbol" } else { "footprint" };
             self.message = Some(format!("There are no copied {what} items on the clipboard"));
             return cx.notify();
@@ -2506,7 +2562,6 @@ impl LibraryEditor {
             self.message = Some("A derived symbol has no drawing of its own".into());
             return cx.notify();
         }
-        let mut nodes: Vec<Sexpr> = root.items()[1..].iter().filter(|n| !n.items().is_empty()).cloned().collect();
         let [x, y] = self.view.snap(self.view.cursor.unwrap_or_default());
         let y = y * self.kind.y();
         if let Some([ax, ay]) = nodes.first().and_then(anchor) {
@@ -2538,24 +2593,36 @@ impl LibraryEditor {
         if self.picked().is_empty() {
             self.message = Some("Select what to repeat first".into());
         } else {
-            let pitch = if self.doc.symbols { "2.54" } else { "1" };
-            let row = |label: &str, value: &str| Field {
+            let pitch = shown_length(if self.doc.symbols { 2.54 } else { 1. }, self.length_unit);
+            let row = |label: &str, kind: FieldKind, value: String| Field {
                 label: label.into(),
                 path: vec![],
                 index: 0,
-                kind: FieldKind::Number,
-                value: value.into(),
+                kind,
+                value,
             };
-            self.array = Some(vec![row("Columns", "2"), row("Rows", "1"), row("Column pitch", pitch), row("Row pitch", pitch)]);
+            self.array = Some(vec![
+                row("Columns", FieldKind::Number, "2".into()),
+                row("Rows", FieldKind::Number, "1".into()),
+                row("Column pitch", FieldKind::Length, pitch.clone()),
+                row("Row pitch", FieldKind::Length, pitch),
+            ]);
         }
         cx.notify();
     }
 
     fn make_array(&mut self, cx: &mut Context<Self>) {
-        self.commit_field(cx);
+        if !self.commit_field(cx) {
+            return cx.notify();
+        }
         let Some(rows) = &self.array else { return };
-        let v: Vec<f64> = rows.iter().map(|f| f.value.parse().unwrap_or(0.)).collect();
-        let (columns, lines) = (v[0].round(), v[1].round());
+        let (columns, lines, dx, dy) = match parse_array_rows(rows, self.length_unit) {
+            Ok(v) => v,
+            Err(msg) => {
+                self.message = Some(msg);
+                return cx.notify();
+            }
+        };
         let nodes = self.picked();
         if columns < 1. || lines < 1. || columns * lines < 2. || columns * lines * nodes.len() as f64 > 5000. {
             self.message = Some("An array needs 2 or more places, and at most 5000 items".into());
@@ -2568,7 +2635,7 @@ impl LibraryEditor {
             let (c, r) = ((place % columns as usize) as f64, (place / columns as usize) as f64);
             for (outer, n) in &nodes {
                 let mut n = n.clone();
-                transform(&mut n, &|[x, y]| [x + c * v[2], y + r * v[3] * self.kind.y()], 0.);
+                transform(&mut n, &|[x, y]| [x + c * dx, y + r * dy * self.kind.y()], 0.);
                 if number(&n).is_some_and(|n| !n.is_empty()) {
                     last = following(&last);
                     set_number(&mut n, &last);
@@ -2690,6 +2757,17 @@ impl LibraryEditor {
         self.doc.undo();
         self.hand = hand;
         self.still_there(cx);
+    }
+
+    /// Apply bulk cell replacements (e.g. from the Library Fields Table) in one atomic undo step.
+    pub(crate) fn apply_cell_swaps(&mut self, swaps: Vec<(usize, Sexpr)>, cx: &mut Context<Self>) -> usize {
+        let count = self.doc.swap_cells(swaps);
+        if count > 0 {
+            self.still_there(cx);
+            cx.emit(LibraryEvent::Changed);
+            cx.notify();
+        }
+        count
     }
 
     pub fn redo(&mut self, cx: &mut Context<Self>) {
@@ -3044,6 +3122,7 @@ impl LibraryEditor {
             Tool::Select => {
                 let add = e.modifiers.shift || e.modifiers.control;
                 let grip = nearest_grip(&self.grips(), raw, self.reach()).filter(|_| !e.modifiers.modified());
+                self.last_grip = grip.and_then(|g| Some((self.current, self.held()?.0, g)));
                 match under {
                     _ if grip.is_some() => self.drag = grip.map(|grip| Drag::Grip { grip, to: None }),
                     Some(id) => {
@@ -3228,7 +3307,11 @@ impl LibraryEditor {
     fn status(&self) -> String {
         let [x, y] = self.view.snap(self.view.cursor.unwrap_or_default());
         // Adding zero turns -0 into 0.
-        let at = format!("X {:.3}   Y {:.3}   Grid {} mm (N)", x + 0., y * self.kind.y() + 0., self.view.grid_mm);
+        let (mils, inches) = (self.length_unit == LengthUnit::Mil, self.length_unit == LengthUnit::In);
+        let sx = crate::ui::status_bar::format_coord_unit(x + 0., mils, inches);
+        let sy = crate::ui::status_bar::format_coord_unit(y * self.kind.y() + 0., mils, inches);
+        let sg = shown_length(self.view.grid_mm, self.length_unit);
+        let at = format!("X {sx}   Y {sy}   Grid {sg} (N)");
         let hint = if self.tool == Tool::Arc { self.pen.hint(&self.points) } else { self.tool.hint(self.points.len()) };
         if let Some(h) = &self.hand {
             let number = h.number();
@@ -3250,31 +3333,21 @@ impl LibraryEditor {
         if hint.is_empty() { at } else { format!("{at}   {hint}{next}") }
     }
 
-    /// The fields of these items. For several, only what they all have.
+    /// The fields of these items, or of the whole part without any. For several, only what they all have.
     fn fields_of(&self, ids: &BTreeSet<u64>) -> Vec<Field> {
-        let Some(cell) = self.cell() else { return vec![] };
-        let mut each = ids.iter().map(|id| self.kind.fields(cell, Some(*id)));
-        let Some(mut out) = each.next() else { return self.kind.fields(cell, None) };
-        for other in each {
-            out.retain_mut(|f| {
-                let same = |o: &&Field| o.label == f.label && o.path == f.path && o.index == f.index && o.kind == f.kind;
-                let Some(o) = other.iter().find(same) else { return false };
-                if o.value != f.value {
-                    f.value = MIXED.into();
-                }
-                // Giving many pins one number is never meant.
-                f.label != "Number"
-            });
-        }
-        out
+        self.cell().map(|cell| fields_in(&*self.kind, cell, ids, self.length_unit)).unwrap_or_default()
     }
 
     fn set(&mut self, ids: &BTreeSet<u64>, f: &Field, value: &str, cx: &mut Context<Self>) {
+        self.set_in(ids, f, value, self.length_unit, cx);
+    }
+
+    fn set_in(&mut self, ids: &BTreeSet<u64>, f: &Field, value: &str, unit: LengthUnit, cx: &mut Context<Self>) {
         let sync_pins = self.doc.symbols && self.sync_pins_mode;
         self.edit(cx, |cell| {
             let ids = sync_pins_mode::expanded_synced_property_targets(cell, ids, &f.label, sync_pins);
             for id in &ids {
-                set_field(node_mut(cell, *id).ok_or("The item is gone")?, f, value)?;
+                set_field_in(node_mut(cell, *id).ok_or("The item is gone")?, f, value, unit)?;
             }
             if !ids.is_empty() {
                 return Ok(());
@@ -3296,7 +3369,7 @@ impl LibraryEditor {
                 }
                 return Ok(());
             }
-            set_field(cell, f, value)
+            set_field_in(cell, f, value, unit)
         });
     }
 
@@ -3314,38 +3387,82 @@ impl LibraryEditor {
     fn begin(&mut self, target: Target, label: &str) {
         if let Some(field) = self.fields_at(&target).into_iter().find(|f| f.label == label) {
             let text: Vec<char> = if field.value == MIXED { vec![] } else { field.value.chars().collect() };
-            self.editing = Some(Editing { target, field, caret: text.len(), all: !text.is_empty(), text });
+            self.editing = Some(Editing { target, field, unit: self.length_unit, caret: text.len(), all: !text.is_empty(), text });
         }
     }
 
-    fn commit_field(&mut self, cx: &mut Context<Self>) {
-        let Some(e) = self.editing.take() else { return };
+    fn commit_field(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(e) = self.editing.take() else { return true };
         let value: String = e.text.iter().collect();
         if e.field.value == value || (e.field.value == MIXED && value.is_empty()) {
-            return;
+            return true;
         }
-        match e.target {
-            Target::Items(ids) => self.set(&ids, &e.field, &value, cx),
-            Target::Row(pins) => self.set_row(pins, &e.field, &value, cx),
-            Target::Array(i) => match (value.trim().parse::<f64>(), &mut self.array) {
-                (Ok(v), Some(rows)) if v.is_finite() && v.abs() <= 1000. => rows[i].value = value.trim().into(),
-                _ => self.message = Some(format!("{} must be a number up to 1000", e.field.label)),
-            },
-            Target::Outset(i) => self.set_outset(i, &value),
+        match e.target.clone() {
+            Target::Items(ids) => self.set_in(&ids, &e.field, &value, e.unit, cx),
+            Target::Row(pins) => {
+                if e.field.label != "Number" || pins.len() < 2 {
+                    self.set_in(&pins.into_iter().collect(), &e.field, &value, e.unit, cx);
+                } else {
+                    self.set_row(pins, &e.field, &value, cx);
+                }
+            }
+            Target::Array(i) => {
+                if e.field.kind == FieldKind::Length {
+                    match (crate::engine::length_in(value.trim(), e.unit), &mut self.array) {
+                        (Ok(v), Some(rows)) if v.is_finite() && v.abs() <= 1000. => {
+                            rows[i].value = if e.unit == self.length_unit {
+                                value.trim().into()
+                            } else {
+                                shown_length(v, self.length_unit)
+                            };
+                        }
+                        _ => {
+                            self.message = Some(format!("{} must be at most {}", e.field.label, shown_length(1000., e.unit)));
+                            self.editing = Some(e);
+                            return false;
+                        }
+                    }
+                } else {
+                    match (value.trim().parse::<f64>(), &mut self.array) {
+                        (Ok(v), Some(rows)) if v.is_finite() && v.abs() <= 1000. => rows[i].value = value.trim().into(),
+                        _ => {
+                            self.message = Some(format!("{} must be a number up to 1000", e.field.label));
+                            self.editing = Some(e);
+                            return false;
+                        }
+                    }
+                }
+            }
+            Target::Outset(i) => {
+                if !self.set_outset(i, &value, e.unit) {
+                    self.editing = Some(e);
+                    return false;
+                }
+            }
             Target::Import(i) => {
                 if let Some(import) = &mut self.import {
-                    import.set(i, &value);
+                    match convert_import_draft(&e.field.kind, &value, e.unit, self.length_unit) {
+                        Ok(value) => import.set(i, &value),
+                        Err(why) => {
+                            self.message = Some(format!("{}: {why}", e.field.label));
+                            self.editing = Some(e);
+                            return false;
+                        }
+                    }
                     self.scene.overlay = self.overlay();
                 }
             }
             Target::Search => self.search = value,
         }
+        true
     }
 
     /// Clicking a value: flags change at once, choices open a menu, the rest is typed.
     fn activate(&mut self, target: Target, f: &Field, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         self.focus.focus(window);
-        self.commit_field(cx);
+        if !self.commit_field(cx) {
+            return cx.notify();
+        }
         if let (Target::Import(row), FieldKind::Choice(options)) = (&target, &f.kind) {
             let (row, options) = (*row, *options);
             self.menu = Some(Menu {
@@ -3426,7 +3543,7 @@ impl LibraryEditor {
                 let next = (k.key == "tab").then(|| {
                     let fields = self.fields_at(&target);
                     let from = fields.iter().position(|f| f.label == label).map_or(0, |i| i + 1);
-                    let typed = |f: &&Field| matches!(f.kind, FieldKind::Text | FieldKind::Number | FieldKind::Optional | FieldKind::Color);
+                    let typed = |f: &&Field| matches!(f.kind, FieldKind::Text | FieldKind::Number | FieldKind::Length | FieldKind::Optional | FieldKind::OptionalLength | FieldKind::Color);
                     let i = from + fields[from.min(fields.len())..].iter().position(|f| typed(&f))?;
                     let target = match target {
                         Target::Array(_) => Target::Array(i),
@@ -3442,8 +3559,9 @@ impl LibraryEditor {
                 if k.key == "enter" && matches!(target, Target::Outset(_)) {
                     return self.make_outset(cx);
                 }
-                self.commit_field(cx);
-                if let Some(Some((target, label))) = next {
+                if self.commit_field(cx)
+                    && let Some(Some((target, label))) = next
+                {
                     self.begin(target, &label);
                 }
             }
@@ -3661,6 +3779,7 @@ impl LibraryEditor {
             (false, "x") => self.mirror_selected(false, cx),
             (false, "y") => self.mirror_selected(true, cx),
             (false, "home" | "f") => self.fit(cx),
+            (false, "d") if !shift => cx.emit(LibraryEvent::Datasheet),
             (false, "n") => {
                 let steps = self.grids();
                 let i = steps.iter().position(|s| *s == g).map_or(0, |i| (i + 1) % steps.len());
@@ -4162,18 +4281,46 @@ impl LibraryEditor {
             .child(gap())
             .child(button("fit", Icon::ZoomFit, "Zoom to fit", "Home", true, |e, _, cx| e.fit(cx)))
             .child(
-                labelled("grid", format!("{} mm", self.view.grid_mm), "Grid", "N").on_click(cx.listener(
+                labelled("grid", shown_length(self.view.grid_mm, self.length_unit), "Grid", "N").on_click(cx.listener(
                     |this, e: &gpui::ClickEvent, _, cx| {
                         let steps = this.grids();
+                        let unit = this.length_unit;
                         this.menu = Some(Menu {
                             at: e.position(),
-                            options: steps.iter().map(|s| (format!("{s} mm").into(), None)).collect(),
+                            options: steps.iter().map(|s| (shown_length(*s, unit).into(), None)).collect(),
                             current: steps.iter().position(|s| *s == this.view.grid_mm),
                             pick: Rc::new(|this, i, _| this.view.grid_mm = this.grids()[i]),
                         });
                         cx.notify();
                     },
                 )),
+            )
+            .child(
+                labelled(
+                    "units",
+                    match self.length_unit {
+                        LengthUnit::Mm => "mm",
+                        LengthUnit::Mil => "mil",
+                        LengthUnit::In => "in",
+                    }
+                    .into(),
+                    "Display units",
+                    "",
+                )
+                .on_click(cx.listener(|this, e: &gpui::ClickEvent, _, cx| {
+                    const ALL: [(&str, LengthUnit); 3] = [
+                        ("Millimetres (mm)", LengthUnit::Mm),
+                        ("Mils (mil)", LengthUnit::Mil),
+                        ("Inches (in)", LengthUnit::In),
+                    ];
+                    this.menu = Some(Menu {
+                        at: e.position(),
+                        options: ALL.iter().map(|(l, _)| ((*l).into(), None)).collect(),
+                        current: ALL.iter().position(|(_, u)| *u == this.length_unit),
+                        pick: Rc::new(|this, i, cx| this.set_length_unit(ALL[i].1, cx)),
+                    });
+                    cx.notify();
+                })),
             )
             .when(!symbols, |d| {
                 d.child(
@@ -4714,7 +4861,7 @@ mod peer_sync_tests {
     fn the_same_text_for_another_value_is_another_draft() {
         let field = |label: &str, index| Field { label: label.into(), path: vec!["name"], index, kind: FieldKind::Text, value: "A".into() };
         let typed = |target: Target, field: Field, text: &str| {
-            Editing { target, field, text: text.chars().collect(), caret: 0, all: false }
+            Editing { target, field, unit: LengthUnit::Mm, text: text.chars().collect(), caret: 0, all: false }
         };
         let one = typed(Target::Row(vec![1]), field("Name", 0), "NEW");
         let again = Editing { caret: 3, all: true, ..one.clone() };
@@ -5006,6 +5153,119 @@ mod anchor_tests {
         assert_eq!(classify_confirm_pin_key(false, false, false, "p"), ConfirmPinKey::Consume);
         assert_eq!(classify_confirm_pin_key(false, false, false, "delete"), ConfirmPinKey::Consume);
     }
+
+    #[test]
+    fn lengths_of_the_whole_part_and_of_its_items_are_in_the_unit() {
+        use crate::editors::{footprint_editor::FootprintKind, sexpr::parse, symbol_editor::SymbolKind};
+        let shown = |kind: &dyn Kind, cell: &Sexpr, ids: &[u64], label: &str| {
+            [LengthUnit::Mm, LengthUnit::Mil, LengthUnit::In].map(|unit| {
+                fields_in(kind, cell, &ids.iter().copied().collect(), unit).into_iter().find(|f| f.label == label).unwrap().value
+            })
+        };
+        let symbol = parse(r#"(symbol "U" (pin_names (offset 0.508)) (symbol "U_1_1"))"#).unwrap();
+        assert_eq!(shown(&SymbolKind, &symbol, &[], "Name offset"), ["0.508 mm", "20 mil", "0.02 in"]);
+        let part = parse(
+            r#"(footprint "R" (layer "F.Cu") (clearance 0.254)
+                (pad "1" smd rect (at 0 0) (size 1.27 1) (layers "F.Cu")) (pad "2" smd rect (at 2 0) (size 1.27 2) (layers "F.Cu")))"#,
+        )
+        .unwrap();
+        assert_eq!(shown(&FootprintKind, &part, &[], "Clearance"), ["0.254 mm", "10 mil", "0.01 in"]);
+        // One that is not set stays empty.
+        assert_eq!(shown(&FootprintKind, &part, &[], "Mask margin"), ["", "", ""]);
+        let pads: Vec<u64> = (0..part.items().len()).filter(|&i| part.items()[i].key() == "pad").map(|i| id(0, i)).collect();
+        assert_eq!(shown(&FootprintKind, &part, &pads, "Width"), ["1.27 mm", "50 mil", "0.05 in"]);
+        assert_eq!(shown(&FootprintKind, &part, &pads, "Height"), [MIXED; 3]);
+    }
+
+    #[test]
+    fn array_rows_parse_in_mm_mil_in_and_reject_invalid_or_over_limit() {
+        let make_rows = |cols: &str, rows_n: &str, dx: &str, dy: &str| {
+            vec![
+                Field { label: "Columns".into(), path: vec![], index: 0, kind: FieldKind::Number, value: cols.into() },
+                Field { label: "Rows".into(), path: vec![], index: 0, kind: FieldKind::Number, value: rows_n.into() },
+                Field { label: "Column pitch".into(), path: vec![], index: 0, kind: FieldKind::Length, value: dx.into() },
+                Field { label: "Row pitch".into(), path: vec![], index: 0, kind: FieldKind::Length, value: dy.into() },
+            ]
+        };
+        // Untouched symbol default 100 mil -> 2.54 mm.
+        let (c, r, dx, dy) = parse_array_rows(&make_rows("2", "1", "100 mil", "100 mil"), LengthUnit::Mil).unwrap();
+        assert_eq!((c, r), (2., 1.));
+        assert!((dx - 2.54).abs() < 1e-9 && (dy - 2.54).abs() < 1e-9);
+        // Bare inch pitch 0.1 in -> 2.54 mm.
+        let (_, _, dx_in, _) = parse_array_rows(&make_rows("2", "1", "0.1", "0.1"), LengthUnit::In).unwrap();
+        assert!((dx_in - 2.54).abs() < 1e-9);
+        // Junk and > 1000 mm rejected cleanly instead of falling back to 0 or stale values.
+        assert!(parse_array_rows(&make_rows("2", "1", "junk", "100"), LengthUnit::Mil).is_err());
+        assert!(parse_array_rows(&make_rows("2", "1", "40 in", "100"), LengthUnit::Mil).is_err());
+        assert!(parse_array_rows(&make_rows("2", "1", "40", "1"), LengthUnit::In).is_err());
+
+        // Import draft conversion preserves draft unit on unit switch, blanks, and invalid input.
+        assert_eq!(convert_import_draft(&FieldKind::Length, "10", LengthUnit::Mil, LengthUnit::Mm).as_deref(), Ok("0.254 mm"));
+        assert_eq!(convert_import_draft(&FieldKind::Length, "10", LengthUnit::Mil, LengthUnit::In).as_deref(), Ok("0.01 in"));
+        assert_eq!(convert_import_draft(&FieldKind::OptionalLength, "", LengthUnit::Mil, LengthUnit::In).as_deref(), Ok(""));
+        assert!(convert_import_draft(&FieldKind::Length, "junk", LengthUnit::Mil, LengthUnit::In).is_err());
+        // It is refused before a switch as well, as the next one would make a length of it.
+        for to in [LengthUnit::Mm, LengthUnit::In] {
+            assert!(convert_import_draft(&FieldKind::Length, "1/(1-1mm)", LengthUnit::Mm, to).is_err());
+        }
+        assert_eq!(convert_import_draft(&FieldKind::Number, "2", LengthUnit::Mil, LengthUnit::In).as_deref(), Ok("2"));
+    }
+}
+
+/// What `LibraryEditor::fields_of` shows, with lengths in `unit`.
+fn fields_in(kind: &dyn Kind, cell: &Sexpr, ids: &BTreeSet<u64>, unit: LengthUnit) -> Vec<Field> {
+    let mut each = ids.iter().map(|id| kind.fields(cell, Some(*id)));
+    let mut out = each.next().unwrap_or_else(|| kind.fields(cell, None));
+    for other in each {
+        out.retain_mut(|f| {
+            let same = |o: &&Field| o.label == f.label && o.path == f.path && o.index == f.index && o.kind == f.kind;
+            let Some(o) = other.iter().find(same) else { return false };
+            if o.value != f.value {
+                f.value = MIXED.into();
+            }
+            // Giving many pins one number is never meant.
+            f.label != "Number"
+        });
+    }
+    for f in out.iter_mut().filter(|f| f.value != MIXED) {
+        f.value = format_field_value(f, unit);
+    }
+    out
+}
+
+/// What was typed as the form has it in `active_unit`. A length that is none in the unit it was
+/// typed in is refused, as `1/(1-1mm)` would be one in another.
+fn convert_import_draft(kind: &FieldKind, value: &str, draft_unit: LengthUnit, active_unit: LengthUnit) -> Result<String, String> {
+    if matches!(kind, FieldKind::Length | FieldKind::OptionalLength) && !value.trim().is_empty() {
+        let mm = crate::engine::length_in(value, draft_unit)?;
+        if draft_unit != active_unit {
+            return Ok(shown_length(mm, active_unit));
+        }
+    }
+    Ok(value.to_owned())
+}
+
+fn parse_array_rows(rows: &[Field], unit: LengthUnit) -> Result<(f64, f64, f64, f64), String> {
+    if rows.len() < 4 {
+        return Err("Array settings are incomplete".into());
+    }
+    let count = |i: usize| -> Result<f64, String> {
+        rows[i]
+            .value
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && v.abs() <= 1000.)
+            .map(f64::round)
+            .ok_or_else(|| format!("{} must be a number up to 1000", rows[i].label))
+    };
+    let pitch = |i: usize| -> Result<f64, String> {
+        crate::engine::length_in(rows[i].value.trim(), unit)
+            .ok()
+            .filter(|v| v.is_finite() && v.abs() <= 1000.)
+            .ok_or_else(|| format!("{} must be at most {}", rows[i].label, shown_length(1000., unit)))
+    };
+    Ok((count(0)?, count(1)?, pitch(2)?, pitch(3)?))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5029,4 +5289,79 @@ fn classify_confirm_pin_key(ctrl: bool, alt: bool, shift: bool, key: &str) -> Co
 
 fn confirm_pin_blocks_canvas_click(confirm_open: bool, button: MouseButton) -> bool {
     confirm_open && button == MouseButton::Left
+}
+
+/// Extract pasteable items from clipboard S-expression text.
+/// In the footprint editor, also accepts PCB clipboard `(kicad_pcb ...)` payloads including
+/// graphic shapes (`gr_*` -> `fp_*`), rule areas (`zone`, KiCad 11.0.0-rc1 `ed2b15a0ee1`),
+/// reference images (`image`, `dabbd9378fa`), and points (`gr_point`/`point`, `bd337262de7`).
+fn clipboard_items_for_editor(text: &str, symbols: bool) -> Option<Vec<Sexpr>> {
+    let root = sexpr::parse(text).ok()?;
+    let clip_key = if symbols { "kicad_blood_symbol_items" } else { "kicad_blood_footprint_items" };
+    if root.key() == clip_key {
+        let items: Vec<Sexpr> = root.items()[1..].iter().filter(|n| !n.items().is_empty()).cloned().collect();
+        return (!items.is_empty()).then_some(items);
+    }
+    if symbols || root.key() != "kicad_pcb" {
+        return None;
+    }
+    let mut out = Vec::new();
+    for item in &root.items()[1..] {
+        let key = item.key();
+        let converted = match key {
+            "gr_line" | "gr_arc" | "gr_rect" | "gr_circle" | "gr_poly" | "gr_curve" | "gr_text" | "gr_text_box" => {
+                let mut n = item.clone();
+                if let Some(first) = n.items_mut().first_mut() {
+                    *first = Sexpr::Atom(format!("fp_{}", &key[3..]));
+                }
+                Some(n)
+            }
+            "gr_point" | "point" => {
+                let mut n = item.clone();
+                if let Some(first) = n.items_mut().first_mut() {
+                    *first = Sexpr::Atom("point".into());
+                }
+                Some(n)
+            }
+            "zone" => {
+                let mut n = item.clone();
+                n.items_mut().retain(|c| !matches!(c.key(), "net" | "net_name" | "filled_polygon"));
+                Some(n)
+            }
+            "image" | "pad" | "dimension" | "barcode" | "table"
+            | "fp_line" | "fp_arc" | "fp_rect" | "fp_circle" | "fp_poly" | "fp_curve" | "fp_text" | "fp_text_box" => {
+                Some(item.clone())
+            }
+            _ => None,
+        };
+        if let Some(n) = converted {
+            out.push(n);
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+#[cfg(test)]
+mod rc1_paste_tests {
+    use super::clipboard_items_for_editor;
+
+    #[test]
+    fn footprint_editor_pastes_pcb_rule_area_image_point_and_graphics() {
+        let clip = r#"(kicad_pcb
+            (zone (net 1) (net_name "GND") (layer "F.Cu") (keepout (tracks not_allowed)) (polygon (pts (xy 0 0) (xy 5 0) (xy 5 5))) (filled_polygon (layer "F.Cu") (pts (xy 0 0))))
+            (image (at 10 20) (scale 1) (data "AAAA"))
+            (gr_point (at 3 4) (layer "F.SilkS"))
+            (gr_line (start 0 0) (end 1 1) (layer "F.SilkS"))
+        )"#;
+        let items = clipboard_items_for_editor(clip, false).expect("pasteable PCB items");
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[0].key(), "zone");
+        assert!(items[0].get("net").is_none() && items[0].get("filled_polygon").is_none());
+        assert!(items[0].get("keepout").is_some());
+        assert_eq!(items[1].key(), "image");
+        assert_eq!(items[2].key(), "point");
+        assert_eq!(items[3].key(), "fp_line");
+        // Symbol editor still refuses PCB clipboard payloads.
+        assert!(clipboard_items_for_editor(clip, true).is_none());
+    }
 }

@@ -321,7 +321,7 @@ pub fn plan_append_layers(text: &str, name: &str, layers: &Sexpr) -> R<LayerPlan
     }
     let clip = Clip::parse(text).map_err(|_| format!("There is nothing on {name} that can be appended"))?;
     if !clip.version.as_ref().and_then(|v| v.num(0)).is_some_and(|v| v >= READ_SINCE) {
-        return Err(format!("{name} is from before KiCad 6. Save it once in KiCad to append it"));
+        return Err(format!("{name} is from before KiCad 6. Open it and use Upgrade File Format first"));
     }
     let theirs = clip.layers.ok_or_else(|| format!("{name} has no layers"))?;
     Ok(plan_layers(layers, &theirs))
@@ -397,7 +397,7 @@ pub fn appended_with_options(
     let omitted = omitted_sections(text);
     let mut clip = Clip::parse(text).map_err(|_| format!("There is nothing on {name} that can be appended"))?;
     if !clip.version.as_ref().and_then(|v| v.num(0)).is_some_and(|v| v >= READ_SINCE) {
-        return Err(format!("{name} is from before KiCad 6. Save it once in KiCad to append it"));
+        return Err(format!("{name} is from before KiCad 6. Open it and use Upgrade File Format first"));
     }
     let orig_theirs = clip.layers.clone().ok_or_else(|| format!("{name} has no layers"))?;
     let layer_plan = plan_layers(layers, &orig_theirs);
@@ -554,7 +554,7 @@ pub fn appended_with_options(
 /// Whether a board of this version can take in another one. Older ones number their nets.
 pub fn fits_on(version: i64) -> R<()> {
     if version < fill::NAMED_NETS_SINCE {
-        return Err("This board is in an older format. Save it once in KiCad 10 to append another one".into());
+        return Err("This board is in an older format. Use Upgrade File Format before you append another one".into());
     }
     Ok(())
 }
@@ -566,7 +566,7 @@ impl Doc {
         let version = self.file_version()?;
         fits_on(version)?;
         if version < CONSTRAINED_SINCE && clip.items.iter().any(|n| n.key() == "constraint") {
-            return Err("That board has geometric constraints, which this board's older format cannot hold. Save this one once in KiCad 10.99".into());
+            return Err("That board has geometric constraints, which this board's older format cannot hold. Use Upgrade File Format on this board first".into());
         }
         let own = [self.section("general")?, self.section("layers")?, self.section("setup")?];
         let mut out: Vec<Sexpr> = grown::grown_with_names(own.clone(), theirs, clip.take_layer_names)?
@@ -675,7 +675,7 @@ impl Doc {
             if changed {
                 if self.file_version()? < 20260512 {
                     return Err(
-                        "Net chains cannot be added to a board of an older format. Save the board once in the newest KiCad"
+                        "Net chains cannot be added to a board of an older format. Use Upgrade File Format first"
                             .into(),
                     );
                 }
@@ -687,7 +687,7 @@ impl Doc {
         if !inc_vars.is_empty() {
             if self.file_version()? < 20260101 {
                 return Err(
-                    "Design variants cannot be added to a board of an older format. Save the board once in the newest KiCad"
+                    "Design variants cannot be added to a board of an older format. Use Upgrade File Format first"
                         .into(),
                 );
             }

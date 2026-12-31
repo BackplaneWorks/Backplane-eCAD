@@ -3,7 +3,7 @@ use super::*;
 use crate::editors::tools::{Edit, Leg};
 use crate::engine::Document;
 
-const BOARD: &str = r#"(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.0")
+const BOARD: &str = r#"(kicad_pcb (version 20261031) (generator "pcbnew") (generator_version "10.0")
 	(general (thickness 1.6)) (paper "A4")
 	(layers (0 "F.Cu" signal) (4 "In1.Cu" signal) (6 "In2.Cu" signal) (8 "In3.Cu" signal) (10 "In4.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
 	(setup (pad_to_mask_clearance 0))

@@ -4,7 +4,7 @@ kind of label, a symbol and a sheet. `sch export svg` against KiCad 17.4: the fi
 import atexit, os, re, shutil, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 O = os.path.abspath(sys.argv[1])
-K = os.environ.get("KICAD_CLI") or os.path.expanduser("~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli")
+K = os.environ.get("KICAD_CLI") or os.path.expanduser("~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5/bin/kicad-cli")
 W = tempfile.mkdtemp(prefix="named-fields.", dir=os.environ.get("BP_TMP"))
 atexit.register(shutil.rmtree, W, True)
 E = dict(os.environ, BLOOD_KICAD_NO_BRIDGE="1")

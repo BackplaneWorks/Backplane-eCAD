@@ -59,7 +59,10 @@ impl Corners {
             Self::Round90 => "Track corners: 90°, rounded",
         }
     }
-    fn round(self) -> bool {
+    pub fn right(self) -> bool {
+        matches!(self, Self::Sharp90 | Self::Round90)
+    }
+    pub fn round(self) -> bool {
         matches!(self, Self::Round45 | Self::Round90)
     }
 }
@@ -70,7 +73,7 @@ impl Bend {
     }
     /// What a track goes through after `a` to reach `b`, as KiCad's `BuildInitialTrace`, and the
     /// arc in it. A rounded corner takes up all of its shorter side.
-    pub fn trace(self, a: XY, b: XY) -> (Vec<XY>, Option<Curve>) {
+    pub fn trace(self, a: XY, b: XY) -> (Vec<XY>, Vec<Curve>) {
         let points = match self.corners {
             Corners::Sharp45 | Corners::Round45 => elbow45(a, b, self.straight),
             _ => {
@@ -78,9 +81,9 @@ impl Bend {
                 elbow90(a, b, (w > h) == self.straight)
             }
         };
-        let [knee, end] = points[..] else { return (points, None) };
+        let [knee, end] = points[..] else { return (points, vec![]) };
         if !self.corners.round() {
-            return (points, None);
+            return (points, vec![]);
         }
         let t = far(a, knee).min(far(knee, end));
         let toward = |p: XY| {
@@ -92,7 +95,7 @@ impl Bend {
         let chord = [(from[0] + to[0]) / 2., (from[1] + to[1]) / 2.];
         let deep = far(knee, chord);
         if deep < 1e-6 || half < 1e-6 {
-            return (points, None);
+            return (points, vec![]);
         }
         // The middle of the arc is as far from the corner as its centre less its radius.
         let (radius, centre) = (t * half / deep, t * t / deep);
@@ -104,7 +107,7 @@ impl Bend {
                 out.push(p);
             }
         }
-        (out, Some([from, mid, to]))
+        (out, vec![[from, mid, to]])
     }
 }
 
@@ -149,7 +152,7 @@ impl Leg {
     pub fn follow(&mut self, lead: Lead) {
         self.prune();
         self.points.extend(lead.points);
-        self.arcs.extend(lead.arc);
+        self.arcs.extend(lead.arcs);
     }
     /// The middle of the arc between two points that follow each other.
     pub fn mid(&self, a: XY, b: XY) -> Option<XY> {
@@ -183,7 +186,8 @@ mod tests {
     use crate::canvas::XY;
 
     fn trace(corners: super::Corners, straight: bool, b: XY) -> (Vec<XY>, Option<super::Curve>) {
-        Bend { straight, corners }.trace([0., 0.], b)
+        let (points, arcs) = Bend { straight, corners }.trace([0., 0.], b);
+        (points, arcs.first().copied())
     }
     #[test]
     fn they_follow_one_another_as_in_kicad() {
@@ -248,8 +252,8 @@ mod tests {
         let mut leg = Leg::new("F.Cu", vec![[0., 0.]]);
         let bend = Bend { straight: true, corners: Round90 };
         for to in [[10., 4.], [20., 8.]] {
-            let (points, arc) = bend.trace(*leg.points.last().unwrap(), to);
-            leg.follow(Lead { points, arc, ..Lead::default() });
+            let (points, arcs) = bend.trace(*leg.points.last().unwrap(), to);
+            leg.follow(Lead { points, arcs, ..Lead::default() });
         }
         leg.tidy();
         assert_eq!((leg.points.len(), leg.arcs.len()), (5, 2));

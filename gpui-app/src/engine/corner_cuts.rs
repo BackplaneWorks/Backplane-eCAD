@@ -463,8 +463,8 @@ impl Doc {
         Ok(Batch { put: two.into(), born, ..Batch::default() })
     }
 
-    /// Drawn outlines, rectangles and circles as one: together, the largest without the others, or
-    /// what they have in common.
+    /// Drawn outlines, rectangles and circles as one: together, the first selected without the
+    /// others (matching KiCad), or what they have in common.
     pub(super) fn put_together(&self, ids: &[u64], how: Together) -> R<Batch> {
         let mut all: Vec<(u64, Sexpr, Vec<Area>)> = vec![];
         for &id in ids {
@@ -483,11 +483,6 @@ impl Doc {
         }
         if all.len() < 2 {
             return Err("Select two or more outlines, rectangles or circles".into());
-        }
-        let total = |a: &Vec<Area>| a.iter().map(size).sum::<f64>();
-        if how == Together::Subtract {
-            let most = (0..all.len()).max_by(|&i, &j| total(&all[i].2).total_cmp(&total(&all[j].2)).then(j.cmp(&i))).unwrap_or(0);
-            all.swap(0, most);
         }
         let mut area = all[0].2.clone();
         for (_, _, other) in &all[1..] {

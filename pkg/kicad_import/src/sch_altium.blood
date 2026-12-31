@@ -30,6 +30,7 @@ struct AltState {
     /// Parameters of the sheets read so far, and whether the first has its title.
     told: Map<str, str>, titled: bool = false
     project: AltProject = AltProject {}
+    has_ports_or_entries: bool = false
     /// Every place of every sheet, and whether the parts there take the sheets' suffixes.
     spots: Vec<AltSpot> = [], suffixed: bool = false
 }
@@ -96,6 +97,11 @@ pub fn read_altium_roots(d: Vec<u8>, path: str, stem: str, others: [str]) -> Sch
         boxes.push(under)
     }
     a.keep_first_ways()
+    if a.project.joins_labels(a.has_ports_or_entries) {
+        let power: Set<str> = Set.new()
+        for look in a.looks { if look.power { power.insert(look.value.clone()) } }
+        alt_join_labels(mut a.pages, a.spots, power)
+    }
     let out = SchDesign.new()
     out.shared = true
     out.numbered_once = true
@@ -359,9 +365,9 @@ fn AltState.record(mut a: AltState, index: i64, p: Props, section: str) needs { 
         }
         14 => a.shape(p, AltShape { form: AltForm.Box, at: [corner, c] }, -1, 11599871),
         15 => a.sheet_box(index, p),
-        16 => a.sheet_pin(p),
+        16 => { a.has_ports_or_entries = true; a.sheet_pin(p) },
         17 => a.power(p),
-        18 => a.ports.push(alt_port(p)),
+        18 => { a.has_ports_or_entries = true; a.ports.push(alt_port(p)) },
         22 => if p.yes("ISACTIVE", true) && p.yes("SUPPRESSALL", true) { a.pages[now].crosses.push(plus(c, a.offset)) },
         25 => {
             let l = alt_lie(p)

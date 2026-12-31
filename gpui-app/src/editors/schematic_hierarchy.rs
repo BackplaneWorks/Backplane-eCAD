@@ -8,6 +8,7 @@ use std::rc::Rc;
 use gpui::{App, MouseButton, SharedString, Window, div, prelude::*, px};
 
 use super::sexpr::{self, Sexpr};
+use crate::engine::{Stamp, TextMark};
 use crate::theme::Theme;
 use crate::ui::icons::{Icon, icon};
 
@@ -28,6 +29,9 @@ pub struct SheetNode {
     pub instance_path: String,
     /// Sheet UUID from the parent `(sheet (uuid ...))` block, or root schematic UUID.
     pub sheet_uuid: String,
+    /// Netlist tstamps omit the top and keep an empty segment for a missing
+    /// UUID. The navigation path instead synthesizes a unique sheet-N key.
+    pub(crate) netlist_path: String,
     /// Display name (Sheetname property, or file stem for root).
     pub name: String,
     /// Text variables can differ from navigation names and resolved paths.
@@ -110,6 +114,46 @@ fn parse_sch_file(path: &Path) -> Result<Sexpr, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
     sexpr::parse(&text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// What the tree of sheets needs of a file: its sheets, and how many symbols and wires there are.
+fn stub(tree: &Sexpr) -> Sexpr {
+    let of = |n: &Sexpr| match n.key() {
+        "uuid" | "sheet_instances" | "sheet" => Some(n.clone()),
+        key @ ("symbol" | "wire") => Some(Sexpr::List(vec![sexpr::atom(key)])),
+        _ => None,
+    };
+    Sexpr::List(std::iter::once(sexpr::atom("kicad_sch")).chain(tree.items().iter().filter_map(of)).collect())
+}
+
+thread_local! {
+    /// The stubs of the files that were read last. A large project takes a tenth of a second to read, and
+    /// every pane reads its tree again when a sheet symbol is changed in one of them.
+    pub(super) static STUBS: std::cell::RefCell<HashMap<PathBuf, (TextMark, Sexpr)>> = Default::default();
+    /// How many files were read for trees.
+    #[cfg(test)]
+    pub(super) static READ: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// The stub of a file, from the text that `text` gives unless it is as `mark` says it was then.
+pub(super) fn stub_of(id: PathBuf, mark: Option<TextMark>, text: impl FnOnce() -> Result<String, String>) -> Result<Sexpr, String> {
+    if let Some(mark) = &mark
+        && let Some(kept) = STUBS.with_borrow(|all| all.get(&id).filter(|k| k.0 == *mark).map(|k| k.1.clone()))
+    {
+        return Ok(kept);
+    }
+    #[cfg(test)]
+    READ.set(READ.get() + 1);
+    let read = stub(&sexpr::parse(&text()?).map_err(|e| format!("{}: {e}", id.display()))?);
+    STUBS.with_borrow_mut(|all| {
+        // Enough for the largest projects, and nothing is lost but time.
+        if all.len() > 2000 { all.clear(); }
+        match mark {
+            Some(mark) => _ = all.insert(id, (mark, read.clone())),
+            None => _ = all.remove(&id),
+        }
+    });
+    Ok(read)
 }
 
 fn sheet_prop(sheet: &Sexpr, a: &str, b: &str) -> String {
@@ -217,8 +261,51 @@ fn count_symbols_and_wires(root: &Sexpr) -> (usize, usize) {
     (symbols, wires)
 }
 
+/// Sheetfile is stored verbatim. Only filesystem lookups use the root
+/// project's variables, once, even several directories below the root.
+#[derive(Default)]
+pub(crate) struct SheetPaths(HashMap<String, String>);
+
+impl SheetPaths {
+    fn new(root: &Path, settings: &serde_json::Value) -> Self {
+        let mut vars: HashMap<_, _> = crate::engine::of_project(settings).into_iter().collect();
+        vars.insert("PROJECTNAME".into(), if settings.is_null() { String::new() } else { stem(root) });
+        Self(vars)
+    }
+
+    pub(crate) fn load(root: &Path) -> Self {
+        let settings = std::fs::read(root.with_extension("kicad_pro")).ok()
+            .and_then(|bytes| crate::engine::jsonc::parse(&bytes).ok()).unwrap_or_default();
+        Self::new(root, &settings)
+    }
+
+    pub(crate) fn for_ancestors(ancestors: &[PathBuf]) -> Self {
+        ancestors.last().map(|file| Self::load(file)).unwrap_or_default()
+    }
+
+    pub(crate) fn resolve(&self, stored: &str) -> String {
+        let mut out = String::new();
+        let mut rest = stored;
+        while let Some((prefix, tail)) = rest.split_once("${") {
+            out.push_str(prefix);
+            let (key, after) = tail.split_once('}').unwrap_or((tail, ""));
+            if let Some(value) = self.0.get(key) {
+                out.push_str(value);
+            } else if !key.is_empty() {
+                out.push_str("${");
+                out.push_str(key);
+                out.push('}');
+            }
+            rest = after;
+        }
+        out.push_str(rest);
+        out.replace('\\', "/")
+    }
+}
+
 /// What a walk down the sheets needs: each file once, and what the root says of all.
 struct Walk<'a> {
+    paths: SheetPaths,
     read: &'a mut dyn FnMut(&Path) -> Result<Sexpr, String>,
     files: HashMap<PathBuf, Option<Rc<Sexpr>>>,
     root_uuid: String,
@@ -236,7 +323,7 @@ impl Walk<'_> {
         }
         self.files[file].clone()
     }
-    fn children(&mut self, file: &Path, parent_path: &str, depth: usize, trail: &mut Vec<PathBuf>) {
+    fn children(&mut self, file: &Path, parent_path: &str, stamps: &str, depth: usize, trail: &mut Vec<PathBuf>) {
         let Some(root) = self.file(file) else { return };
         let dir = file.parent().unwrap_or(Path::new("."));
         let mut children: Vec<&Sexpr> = root.all("sheet").collect();
@@ -250,7 +337,8 @@ impl Walk<'_> {
         for (idx, sheet) in children.into_iter().enumerate() {
             let name = sheet.sheet_name().unwrap_or_else(|| format!("Sheet {}", idx + 1));
             let variable_file = sheet.sheet_file().unwrap_or_default();
-            let child_file = dir.join(&variable_file);
+            let child_file = dir.join(self.paths.resolve(&variable_file));
+            let netlist_path = format!("{stamps}{}/", uuid(sheet));
             let uuid = Some(uuid(sheet)).filter(|u| !u.is_empty()).unwrap_or_else(|| format!("sheet-{}", idx + 1));
             let instance_path = format!("{parent_path}/{uuid}");
             let looped = trail.contains(&child_file);
@@ -262,7 +350,7 @@ impl Walk<'_> {
             let canonical_file = std::fs::canonicalize(&child_file).unwrap_or_else(|_| child_file.clone());
             self.out.push(SheetNode {
                 instance_path: instance_path.clone(),
-                sheet_uuid: uuid,
+                sheet_uuid: uuid, netlist_path: netlist_path.clone(),
                 variable_name: name.clone(),
                 variable_file,
                 name,
@@ -278,7 +366,7 @@ impl Walk<'_> {
             });
             if known && depth < 32 {
                 trail.push(child_file.clone());
-                self.children(&child_file, &instance_path, depth + 1, trail);
+                self.children(&child_file, &instance_path, &netlist_path, depth + 1, trail);
                 trail.pop();
             }
         }
@@ -295,7 +383,13 @@ pub(crate) fn top_sheet_file(entry: &serde_json::Value) -> Option<String> {
 impl HierarchyTree {
     /// Parse a root `.kicad_sch` file and build its complete multi-sheet hierarchy tree.
     pub fn from_root(root_sch: &Path) -> Result<Self, String> {
-        Self::read(root_sch, &mut |file| parse_sch_file(file))
+        // The stamp is taken before the text, so that what changes meanwhile is read again.
+        Self::read(root_sch, &mut |file| {
+            let open = STUBS.with_borrow(|all| matches!(all.get(file), Some((TextMark::Open(..), _))));
+            // Where an editor has the sheet, what is kept is the text in there.
+            if open { return parse_sch_file(file) }
+            stub_of(file.to_owned(), Stamp::of(file).map(TextMark::Disk), || std::fs::read_to_string(file).map_err(|e| format!("Cannot read {}: {e}", file.display())))
+        })
     }
 
     /// The tree of files as `read` has them, which can be newer than on disk.
@@ -330,7 +424,7 @@ impl HierarchyTree {
             }
         }
         let files = HashMap::from([(root_sch.to_path_buf(), Some(root))]);
-        let mut walk = Walk { read, files, root_uuid: String::new(), old: HashMap::new(), out: vec![] };
+        let mut walk = Walk { paths: SheetPaths::new(root_sch, settings), read, files, root_uuid: String::new(), old: HashMap::new(), out: vec![] };
         let mut seen = BTreeSet::new();
         for (file, entry) in std::iter::once((root_sch.to_owned(), main)).chain(extra) {
             let root = walk.file(&file);
@@ -364,10 +458,10 @@ impl HierarchyTree {
             let start = walk.out.len();
             let canonical_file = std::fs::canonicalize(&file).unwrap_or_else(|_| file.clone());
             walk.out.push(SheetNode {
-                instance_path: "/".into(), sheet_uuid: uuid.clone(), name, variable_name, variable_file, file: file.clone(), canonical_file, page, depth: 0,
+                instance_path: "/".into(), netlist_path: "/".into(), sheet_uuid: uuid.clone(), name, variable_name, variable_file, file: file.clone(), canonical_file, page, depth: 0,
                 symbol_count, wire_count, pins: vec![], missing: root.is_none(), looped: false,
             });
-            walk.children(&file, "/", 1, &mut vec![file.clone()]);
+            walk.children(&file, "/", "/", 1, &mut vec![file.clone()]);
             // Keep primary paths compatible. A separate prefix distinguishes another root
             // from a sheet block of the same UUID, without adding a synthetic parent.
             if !first {
@@ -404,6 +498,12 @@ impl HierarchyTree {
         }
         let Ok(target) = file.canonicalize() else { return exact };
         self.nodes.iter().filter(|n| n.canonical_file == target).collect()
+    }
+
+    /// KiCad's path of every copy of the sheet that `node` is one of, however its file is written there.
+    pub fn copies_of(&self, node: &SheetNode) -> Vec<String> {
+        let same = |n: &&SheetNode| !n.looped && (n.file == node.file || n.canonical_file == node.canonical_file);
+        self.nodes.iter().filter(same).map(|n| self.kicad_instance_path(n)).collect()
     }
 
     /// Update live in-memory symbol and wire counts for every sheet instance referencing `file`.
@@ -486,6 +586,11 @@ impl HierarchyTree {
             }
         }
         chain
+    }
+
+    /// The project's name, as the entries of its symbols have it.
+    pub fn project(&self) -> String {
+        self.root_file.file_stem().unwrap_or_default().to_string_lossy().into_owned()
     }
 
     /// Return the full KiCad `(instances (project ... (path ...)))` string for a `SheetNode`.
@@ -1234,6 +1339,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reused_child_project_does_not_shadow_root_sheet_variables() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("top.kicad_sch");
+        let child = dir.path().join("child.kicad_sch");
+        for (file, value) in [(&root, "root_blocks"), (&child, "unrelated")] {
+            std::fs::write(file.with_extension("kicad_pro"), serde_json::json!({"text_variables":{"BLOCKS":value}}).to_string()).unwrap();
+        }
+        let paths = SheetPaths::for_ancestors(&[child, root]);
+        assert_eq!(paths.resolve("${BLOCKS}/${PROJECTNAME}"), "root_blocks/top");
+    }
+
+    #[test]
+    fn sheet_paths_use_root_variables_once_without_changing_stored_names() {
+        let parse = |text| crate::editors::sexpr::parse(text).unwrap();
+        let project = serde_json::json!({"text_variables":{"DIR":"sub","NEXT":"${DIR}"}});
+        let lookup = SheetPaths::new(Path::new("v.kicad_sch"), &project);
+        assert_eq!(lookup.resolve("${NEXT}/leaf"), "${DIR}/leaf");
+        assert_eq!(lookup.resolve("${dir}/leaf"), "${dir}/leaf");
+        assert_eq!(lookup.resolve("${KIPRJMOD}/leaf"), "${KIPRJMOD}/leaf");
+        assert_eq!(lookup.resolve("sub/${X.kicad_sch"), "sub/${X.kicad_sch}");
+        let root = parse(r#"(kicad_sch (uuid r)
+            (sheet (uuid a) (property "Sheetfile" "${DIR}/mid.kicad_sch"))
+            (sheet (uuid b) (property "Sheetfile" "${DIR}/mid.kicad_sch")))"#);
+        let mut reads = vec![];
+        let tree = HierarchyTree::read_tops(Path::new("v.kicad_sch"), Rc::new(root), Some(&project), &mut |file| {
+            reads.push(file.to_owned());
+            match file.to_string_lossy().replace('\\', "/").as_str() {
+                "sub/mid.kicad_sch" => Ok(parse(r#"(kicad_sch (uuid m) (sheet (uuid c) (property "Sheetfile" "${PROJECTNAME}.kicad_sch")))"#)),
+                "sub/v.kicad_sch" => Ok(parse("(kicad_sch (uuid l) (symbol (uuid s)))")),
+                _ => Err("unknown file".into()),
+            }
+        }).unwrap();
+        assert_eq!(tree.nodes.len(), 5);
+        assert_eq!(reads.len(), 2);
+        assert_eq!(tree.nodes[1].variable_file, "${DIR}/mid.kicad_sch");
+        assert_eq!(tree.nodes.iter().map(|n| n.symbol_count).sum::<usize>(), 2);
+    }
+
+    #[test]
     fn a_sheet_without_a_file_is_followed_when_it_can_be_read() {
         let tmp = tempfile::tempdir().unwrap();
         let sheet = |id: &str, file: &str| format!(r#"(kicad_sch (uuid "{id}") (sheet (uuid "s{id}") (property "Sheetname" "S") (property "Sheetfile" "{file}")))"#);
@@ -1246,6 +1390,31 @@ mod tests {
         assert_eq!(files(&tree), [(root.clone(), false), (mid.clone(), true), (leaf, true)]);
         // Nothing but the file to go by.
         assert_eq!(files(&HierarchyTree::from_root(&root).unwrap()), [(root, false), (mid, true)]);
+    }
+    /// Reading a project fills the store that trees are read from later.
+    #[test]
+    fn a_file_is_read_again_only_when_it_has_changed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sheet = |id: &str, below: &str| format!(r#"(kicad_sch (uuid "{id}") (wire (uuid "w{id}")) {below})"#);
+        let child = |file: &str| format!(r#"(sheet (uuid "s{file}") (property "Sheetname" "{file}") (property "Sheetfile" "{file}.kicad_sch"))"#);
+        let at = |name: &str| tmp.path().join(name).with_extension("kicad_sch");
+        std::fs::write(at("top"), sheet("t", &(child("a") + &child("b")))).unwrap();
+        std::fs::write(at("a"), sheet("a", "")).unwrap();
+        std::fs::write(at("b"), sheet("b", "")).unwrap();
+        let read = || {
+            let before = READ.get();
+            let tree = HierarchyTree::from_root(&at("top")).unwrap();
+            assert_eq!(tree.nodes, HierarchyTree::read(&at("top"), &mut |f| parse_sch_file(f)).unwrap().nodes);
+            (READ.get() - before, tree.nodes.iter().map(|n| n.wire_count).sum::<usize>())
+        };
+        assert_eq!(read(), (3, 3));
+        assert_eq!(read(), (0, 3));
+        std::fs::write(at("b"), sheet("b", r#"(wire (uuid "new"))"#)).unwrap();
+        assert_eq!(read(), (1, 4));
+        // What is kept of an open sheet stays as it is.
+        STUBS.with_borrow_mut(|all| all.get_mut(&at("a")).unwrap().0 = TextMark::Open(1, 1));
+        assert_eq!(read(), (0, 4));
+        assert!(STUBS.with_borrow(|all| matches!(all[&at("a")].0, TextMark::Open(1, 1))));
     }
     #[test]
     fn a_sheet_written_with_backslashes_is_found() {

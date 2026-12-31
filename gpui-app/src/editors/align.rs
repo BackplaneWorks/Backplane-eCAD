@@ -77,6 +77,152 @@ impl AlignOp {
     }
 }
 
+/// Axis constraint for KiCad's `pcbnew.AlignAndDistribute.centerBetween*` actions
+/// (`align_distribute_tool.cpp:52-75`, `pcb_midpoint.h:11-16`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CenterAxis {
+    X,
+    Y,
+    XY,
+}
+
+impl CenterAxis {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::XY => "Center Between Two Items (XY)",
+            Self::X => "Center Between Two Items (X)",
+            Self::Y => "Center Between Two Items (Y)",
+        }
+    }
+
+    pub fn from_palette_id(id: &str) -> Option<Self> {
+        match id {
+            "align.center_between_xy" => Some(Self::XY),
+            "align.center_between_x" => Some(Self::X),
+            "align.center_between_y" => Some(Self::Y),
+            _ => None,
+        }
+    }
+}
+
+/// Convert millimeters to integer nanometers (KiCad's PCB internal unit).
+pub fn mm_to_nm_i64(mm: f64) -> i64 {
+    (mm * 1_000_000.0).round() as i64
+}
+
+/// Exact KiCad `PCB_MIDPOINT::Center` (`pcb_midpoint.h:19-23`): midpoint of two nm points,
+/// rounding half-IU ties toward zero independent of acquisition order.
+pub fn midpoint_center_nm(first: [i64; 2], second: [i64; 2]) -> [i64; 2] {
+    [(first[0] + second[0]) / 2, (first[1] + second[1]) / 2]
+}
+
+/// Exact KiCad `BOX2I::Centre` (`box2.h:100`): `low + (high - low) / 2` in integer nm.
+/// Differs from `midpoint_center_nm` on negative odd-width spans (e.g. `[-4, -1]` -> `-3`).
+pub fn box_center_nm(b: [i64; 4]) -> [i64; 2] {
+    [b[0] + (b[2] - b[0]) / 2, b[1] + (b[3] - b[1]) / 2]
+}
+
+/// Center of a millimeter bounding box `[x1, y1, x2, y2]` in integer nm (`BOX2I::Centre`).
+pub fn rect_center_nm(r: Rect) -> [i64; 2] {
+    box_center_nm([
+        mm_to_nm_i64(r[0]),
+        mm_to_nm_i64(r[1]),
+        mm_to_nm_i64(r[2]),
+        mm_to_nm_i64(r[3]),
+    ])
+}
+
+/// Exact circle center of a 3-point arc (`gr_arc` / `arc`, `common/eda_shape.cpp:1400`) in nm.
+/// Returns `None` if the three points are collinear.
+pub fn arc_center_nm(a: XY, m: XY, b: XY) -> Option<[i64; 2]> {
+    let d = 2.0 * (a[0] * (m[1] - b[1]) + m[0] * (b[1] - a[1]) + b[0] * (a[1] - m[1]));
+    if d.abs() < 1e-12 {
+        return None;
+    }
+    let a2 = a[0] * a[0] + a[1] * a[1];
+    let m2 = m[0] * m[0] + m[1] * m[1];
+    let b2 = b[0] * b[0] + b[1] * b[1];
+    let cx = (a2 * (m[1] - b[1]) + m2 * (b[1] - a[1]) + b2 * (a[1] - m[1])) / d;
+    let cy = (a2 * (b[0] - m[0]) + m2 * (a[0] - b[0]) + b2 * (m[0] - a[0])) / d;
+    (cx.is_finite() && cy.is_finite()).then(|| [mm_to_nm_i64(cx), mm_to_nm_i64(cy)])
+}
+
+/// Union bounding box of `rects` in integer nm `[min_x, min_y, max_x, max_y]`.
+pub fn union_bounds_nm(rects: &[Rect]) -> Option<[i64; 4]> {
+    let mut b = [i64::MAX, i64::MAX, i64::MIN, i64::MIN];
+    for r in rects {
+        if !r.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        b[0] = b[0].min(mm_to_nm_i64(r[0]));
+        b[1] = b[1].min(mm_to_nm_i64(r[1]));
+        b[2] = b[2].max(mm_to_nm_i64(r[2]));
+        b[3] = b[3].max(mm_to_nm_i64(r[3]));
+    }
+    (b[0] <= b[2] && b[1] <= b[3]).then_some(b)
+}
+
+/// Exact KiCad `midpointMove` (`align_distribute_tool.cpp:277-299` + `pcb_midpoint.h:26-44`):
+/// returns the integer-nm translation delta `[dx, dy]`, refusing deltas or resulting
+/// `moving_bounds` edges that exceed signed 32-bit nm range.
+pub fn midpoint_delta_nm(
+    origin: [i64; 2],
+    first: [i64; 2],
+    second: [i64; 2],
+    axis: CenterAxis,
+    moving_bounds: [i64; 4],
+) -> Result<[i64; 2], String> {
+    let target = midpoint_center_nm(first, second);
+    let dx = match axis {
+        CenterAxis::X | CenterAxis::XY => target[0].checked_sub(origin[0]),
+        CenterAxis::Y => Some(0),
+    }
+    .ok_or_else(|| "The move exceeds the coordinate range.".to_string())?;
+    let dy = match axis {
+        CenterAxis::Y | CenterAxis::XY => target[1].checked_sub(origin[1]),
+        CenterAxis::X => Some(0),
+    }
+    .ok_or_else(|| "The move exceeds the coordinate range.".to_string())?;
+    let lo = i32::MIN as i64;
+    let hi = i32::MAX as i64;
+    if dx < lo
+        || dx > hi
+        || dy < lo
+        || dy > hi
+        || moving_bounds[0].saturating_add(dx) < lo
+        || moving_bounds[2].saturating_add(dx) > hi
+        || moving_bounds[1].saturating_add(dy) < lo
+        || moving_bounds[3].saturating_add(dy) > hi
+    {
+        return Err("The move exceeds the coordinate range.".into());
+    }
+    Ok([dx, dy])
+}
+
+/// Plan one atomic `Edit::Move` centering `target_ids` (anchored at `origin_nm` with combined
+/// `moving_bounds_nm`) between `first_nm` and `second_nm` along `axis`. Returns empty `Vec`
+/// when the required delta is zero.
+pub fn plan_center_between(
+    target_ids: &[u64],
+    origin_nm: [i64; 2],
+    moving_bounds_nm: [i64; 4],
+    first_nm: [i64; 2],
+    second_nm: [i64; 2],
+    axis: CenterAxis,
+) -> Result<Vec<Edit>, String> {
+    if target_ids.is_empty() {
+        return Err(format!("{} requires at least 1 selected item", axis.label()));
+    }
+    let [dx, dy] = midpoint_delta_nm(origin_nm, first_nm, second_nm, axis, moving_bounds_nm)?;
+    if dx == 0 && dy == 0 {
+        return Ok(Vec::new());
+    }
+    Ok(vec![Edit::Move {
+        ids: target_ids.to_vec(),
+        delta: [dx as f64 / 1_000_000.0, dy as f64 / 1_000_000.0],
+    }])
+}
+
 /// Compute combined bounding box `[min_x, min_y, max_x, max_y]` per selected item ID from `scene`.
 pub fn item_bounds(scene: &Scene, ids: &[u64]) -> Vec<(u64, Rect)> {
     let mut map: HashMap<u64, Rect> = HashMap::with_capacity(ids.len());
@@ -479,5 +625,81 @@ mod tests {
         assert!(plan_align_to_grid(&[], &spots, 1.0, [0.0, 0.0], is_pad_id).is_err());
         assert!(plan_align_to_grid(&[1], &spots, 0.0, [0.0, 0.0], is_pad_id).is_err());
         assert_eq!(AlignOp::from_palette_id("align.grid"), Some(AlignOp::ToGrid));
+    }
+
+    #[test]
+    fn center_between_matches_kicad_midpoint_rounding_axes_and_overflow_guards() {
+        assert_eq!(CenterAxis::from_palette_id("align.center_between_xy"), Some(CenterAxis::XY));
+        assert_eq!(CenterAxis::from_palette_id("align.center_between_x"), Some(CenterAxis::X));
+        assert_eq!(CenterAxis::from_palette_id("align.center_between_y"), Some(CenterAxis::Y));
+
+        // Half-IU ties round toward zero, independent of reference order (`pcb_midpoint.h:18-23`).
+        assert_eq!(midpoint_center_nm([0, 0], [1, -1]), [0, 0]);
+        assert_eq!(midpoint_center_nm([1, -1], [0, 0]), [0, 0]);
+        assert_eq!(midpoint_center_nm([-3, 3], [0, 0]), [-1, 1]);
+        assert_eq!(midpoint_center_nm([0, 0], [-3, 3]), [-1, 1]);
+        assert_eq!(midpoint_center_nm([-4, 0], [-1, 0]), [-2, 0]);
+
+        // `BOX2I::Centre` (`box2.h:100`) uses `low + (high - low) / 2`, so `[-4, -1]` -> `-3`
+        // (distinct from `PCB_MIDPOINT::Center` which gives `-2`).
+        assert_eq!(box_center_nm([-4, -4, -1, -1]), [-3, -3]);
+        assert_eq!(box_center_nm([1, 1, 4, 4]), [2, 2]);
+        assert_eq!(rect_center_nm([-4e-6, 0.0, -1e-6, 0.0]), [-3, 0]);
+
+        // `gr_arc` circle center (`common/eda_shape.cpp:1400`): (5,0) via (3,4) to (0,5) -> (0,0),
+        // centered with (10,10) -> target (5,5) mm.
+        let arc_c = arc_center_nm([5.0, 0.0], [3.0, 4.0], [0.0, 5.0]).expect("arc center");
+        assert_eq!(arc_c, [0, 0]);
+        assert_eq!(midpoint_center_nm(arc_c, [10_000_000, 10_000_000]), [5_000_000, 5_000_000]);
+
+        let origin = [2_000_000, 3_000_000]; // (2 mm, 3 mm)
+        let bounds = [1_000_000, 2_000_000, 3_000_000, 4_000_000];
+        let a = [10_000_000, 20_000_000];
+        let b = [20_000_000, 40_000_000]; // midpoint (15 mm, 30 mm) -> delta (13 mm, 27 mm)
+
+        let xy = plan_center_between(&[7, 8], origin, bounds, a, b, CenterAxis::XY).unwrap();
+        assert_eq!(xy.len(), 1);
+        let Edit::Move { ids, delta } = &xy[0] else { panic!("expected Move") };
+        assert_eq!(ids, &[7, 8]);
+        assert!((delta[0] - 13.0).abs() < 1e-9 && (delta[1] - 27.0).abs() < 1e-9);
+
+        let x_only = plan_center_between(&[7], origin, bounds, a, b, CenterAxis::X).unwrap();
+        let Edit::Move { delta, .. } = &x_only[0] else { panic!("expected Move") };
+        assert!((delta[0] - 13.0).abs() < 1e-9 && delta[1] == 0.0);
+
+        let y_only = plan_center_between(&[7], origin, bounds, a, b, CenterAxis::Y).unwrap();
+        let Edit::Move { delta, .. } = &y_only[0] else { panic!("expected Move") };
+        assert!(delta[0] == 0.0 && (delta[1] - 27.0).abs() < 1e-9);
+
+        // Already centered -> no-op (empty edits, no empty undo step).
+        let noop = plan_center_between(&[7], [15_000_000, 30_000_000], bounds, a, b, CenterAxis::XY).unwrap();
+        assert!(noop.is_empty());
+
+        // Overflow guard: body right 2147.0 mm accepts +0.2 mm, full-with-text right 2147.4 mm refuses.
+        let body_bounds = [2_145_000_000, 0, 2_147_000_000, 100];
+        let full_bounds = [2_145_000_000, 0, 2_147_400_000, 100];
+        assert!(
+            midpoint_delta_nm(
+                [2_146_000_000, 0],
+                [2_146_100_000, 0],
+                [2_146_300_000, 0],
+                CenterAxis::X,
+                body_bounds,
+            )
+            .is_ok()
+        );
+        assert!(
+            midpoint_delta_nm(
+                [2_146_000_000, 0],
+                [2_146_100_000, 0],
+                [2_146_300_000, 0],
+                CenterAxis::X,
+                full_bounds,
+            )
+            .is_err()
+        );
+
+        // Empty selection refused.
+        assert!(plan_center_between(&[], origin, bounds, a, b, CenterAxis::XY).is_err());
     }
 }

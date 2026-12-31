@@ -507,16 +507,28 @@ impl IpcCommand {
     }
 }
 
+/// How long a host waits for a reply.
+const HOST_PATIENCE: Duration = Duration::from_secs(30);
+
 /// An incoming IPC request waiting to be executed on the UI/editor thread.
 pub struct IpcEnvelope {
     pub command: IpcCommand,
     pub actor: Option<String>,
     pub document: Option<String>,
     pub tx_id: Option<u64>,
+    /// When it was sent, and how long the sender waits for the reply.
+    sent: Instant,
+    patience: Duration,
     reply_tx: mpsc::SyncSender<Result<Value, String>>,
 }
 
 impl IpcEnvelope {
+    /// The latest that work for it may go on. A host waits for half a minute itself, however long the socket does, and
+    /// what is done after that comes as a surprise.
+    pub fn until(&self) -> Instant {
+        self.sent + self.patience.min(HOST_PATIENCE) * 5 / 6
+    }
+
     /// Reply with a JSON result (`ok: true`).
     pub fn reply_ok(self, value: Value) {
         let _ = self.reply_tx.send(Ok(value));
@@ -574,6 +586,8 @@ impl IpcClient {
                 actor: ctx.actor,
                 document: ctx.document,
                 tx_id: ctx.tx_id,
+                sent: Instant::now(),
+                patience: timeout,
                 reply_tx,
             })
             .map_err(|_| "IPC bridge closed".to_string())?;
@@ -1216,6 +1230,8 @@ fn handle_stream<R: std::io::Read, W: Write>(
                                 actor: ctx.actor,
                                 document: ctx.document,
                                 tx_id: ctx.tx_id,
+                                sent: Instant::now(),
+                                patience: HOST_PATIENCE,
                                 reply_tx,
                             })
                             .is_err()
@@ -1223,7 +1239,7 @@ fn handle_stream<R: std::io::Read, W: Write>(
                             json!({"id": req.id, "ok": false, "error": "editor shutting down"})
                         } else {
                             fire_waker(&waker);
-                            match reply_rx.recv_timeout(Duration::from_secs(30)) {
+                            match reply_rx.recv_timeout(HOST_PATIENCE) {
                                 Ok(Ok(result)) => {
                                     json!({"id": req.id, "ok": true, "result": result})
                                 }
@@ -1879,4 +1895,22 @@ fn takeover_authority_follows_one_registered_peer() {
     assert_eq!(slot.peer(&stream).active_pid(), Some(pid));
     assert!(slot.set(Some(0)).is_err());
     assert_eq!(slot.peer(&stream).active_pid(), None);
+}
+
+/// Work for a request ends before its sender gives up, and before a host does.
+#[cfg(test)]
+#[test]
+fn work_for_a_request_ends_before_its_sender_gives_up() {
+    for (waits, ends) in [(65, 25), (30, 25), (12, 10)] {
+        let request = IpcEnvelope {
+            command: IpcCommand::Raw { cmd: String::new(), params: Value::Null },
+            actor: None,
+            document: None,
+            tx_id: None,
+            sent: Instant::now(),
+            patience: Duration::from_secs(waits),
+            reply_tx: mpsc::sync_channel(1).0,
+        };
+        assert_eq!(request.until() - request.sent, Duration::from_secs(ends));
+    }
 }

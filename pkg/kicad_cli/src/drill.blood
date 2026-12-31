@@ -344,14 +344,14 @@ fn excellon(holes: Holes, function: str, opts: DrillOptions, tagged: bool = fals
     out.push_str("M48\n")
     if !opts.minimal {
         let (date, zone) = stamps()
-        out.push_str("; DRILL file KiCad 10.99.0-bp.17.4 date $date\n; FORMAT={")
+        out.push_str("; DRILL file KiCad ${kicad_cli.release.VERSION} date $date\n; FORMAT={")
         out.push_str(if opts.zeros == 0 { "-:-" } else if opts.inches { "2:4" } else { "3:3" })
         out.push_str(if opts.inches { "/ absolute / inch / " } else { "/ absolute / metric / " })
         out.push_str(match opts.zeros { 1 => "suppress leading zeros", 2 => "suppress trailing zeros", 3 => "keep zeros", _ => "decimal" })
         out.push_str("}\n")
         if opts.x2 {
             out.push_str("; #@! TF.CreationDate,$date$zone\n")
-            out.push_str("; #@! TF.GenerationSoftware,Kicad,Pcbnew,10.99.0-bp.17.4\n; #@! TF.FileFunction,$function\n")
+            out.push_str("; #@! TF.GenerationSoftware,Kicad,Pcbnew,${kicad_cli.release.VERSION}\n; #@! TF.FileFunction,$function\n")
         }
         out.push_str("FMAT,2\n")
     }
@@ -596,11 +596,11 @@ fn gerber_head(board: kicad_cli.model.BoardModel, function: str, precision: u64)
     let rev = if board.revision.is_empty() { "rev?" } else { kicad_cli.gerber.project_field(board.revision) }
     let same = if board.plot_aux_origin && board.aux_x != 0 && board.aux_y != 0 { "PX${origin_key(board.aux_x)}PY${origin_key(board.aux_y)}" } else { "Original" }
     let out = std.bytes.Bytes.new()
-    out.push_str("%TF.GenerationSoftware,KiCad,Pcbnew,10.99.0-bp.17.4*%\n%TF.CreationDate,$now$ahead*%\n")
+    out.push_str("%TF.GenerationSoftware,KiCad,Pcbnew,${kicad_cli.release.VERSION}*%\n%TF.CreationDate,$now$ahead*%\n")
     out.push_str("%TF.ProjectId,${kicad_cli.gerber.project_field(board.name)},${kicad_cli.gerber.project_guid(board.name)},$rev*%\n")
     out.push_str("%TF.SameCoordinates,$same*%\n$function%TF.FilePolarity,Positive*%\n%FSLAX4${precision}Y4${precision}*%\n")
     out.push_str("G04 Gerber Fmt 4.$precision, Leading zero omitted, Abs format (unit mm)*\n")
-    out.push_str("G04 Created by KiCad (PCBNEW 10.99.0-bp.17.4) date ${now[0..10]} ${now[11..19]}*\n")
+    out.push_str("G04 Created by KiCad (PCBNEW ${kicad_cli.release.VERSION}) date ${now[0..10]} ${now[11..19]}*\n")
     out.push_str("%MOMM*%\n%LPD*%\nG01*\nG04 APERTURE LIST*\n")
     out.into_str_lossy()
 }
@@ -678,12 +678,13 @@ pub fn run(board: kicad_cli.model.BoardModel, opts: DrillOptions, dir: str, map_
     let texts: Vec<(str, str)> = if opts.gerber { gerbers(board, opts) } else { [(f.0.clone(), f.1.clone()) for f in excellon_files(board, opts)] }
     for f in texts {
         let path = if dir.is_empty() { f.0.clone() } else { kicad_cli.paths.join(dir, f.0) }
-        if !kicad_cli.paths.write_export(path, f.1) { return 4 }
+        if !kicad_cli.paths.write_export(path, kicad_cli.paths.text_mode(f.1)) { return 4 }
         let _ = try std.sys.Stdio.write_out("Created file '$path'${if opts.gerber { "." } else { "" }}\n")
     }
     for f in shown {
         let path = if dir.is_empty() { f.0.clone() } else { kicad_cli.paths.join(dir, f.0) }
-        kicad_cli.paths.put_bytes(path, f.1.clone().into_vec()) catch { _ => { std.sys.Stdio.eprintln("Failed to create file '$path'."); return 4 } }
+        let data = if map_format == "pdf" { f.1.clone() } else { kicad_cli.paths.text_plot(f.1.clone()) }
+        kicad_cli.paths.put_bytes(path, data.view_of()) catch { _ => { std.sys.Stdio.eprintln("Failed to create file '$path'."); return 4 } }
         let _ = try std.sys.Stdio.write_out("Created file '$path'.\n")
     }
     let _ = try std.sys.Stdio.write_out("Done.\n")

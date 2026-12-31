@@ -1,0 +1,287 @@
+/// A drawn guide as lanes, after KiCad's sketch router: the guide is brought to 45 degree steps and round what is
+/// in its way, each connection gets a lane of its own beside it, and is kept in that lane where there is room.
+namespace kicad_ipc
+
+/// Where a search may go: along `line`, `half` to either side, and freely as near as `room` to its ends.
+/// `cost` is what the edge costs, in lengths of track.
+priv struct Lane { line: Vec<pcbnew.geom.P>, half: i64, room: i64, cost: f64, no_vias: bool }
+
+/// A guide shared by a bundle.
+priv struct Bundle {
+    guide: Vec<pcbnew.geom.P>
+    pitch: i64
+    offsets: Vec<f64>
+    order: Vec<u64>
+}
+
+priv fn vec_between(a: pcbnew.geom.P, z: pcbnew.geom.P) -> (f64, f64) { ((z.x - a.x).to_f64(), (z.y - a.y).to_f64()) }
+priv fn cross_of(a: (f64, f64), b: (f64, f64)) -> f64 { a.0 * b.1 - a.1 * b.0 }
+priv fn dot_of(a: (f64, f64), b: (f64, f64)) -> f64 { a.0 * b.0 + a.1 * b.1 }
+priv fn unit_of(a: (f64, f64)) -> (f64, f64) {
+    let n = std.f64.sqrt(a.0 * a.0 + a.1 * a.1)
+    if n == 0.0 { (0.0, 0.0) } else { (a.0 / n, a.1 / n) }
+}
+priv fn rounded(v: f64) -> i64 { if v < 0.0 { (v - 0.5).to_i64() } else { (v + 0.5).to_i64() } }
+
+/// The distance from the line, and none for a line without a length.
+priv fn off_line(line: [pcbnew.geom.P], p: pcbnew.geom.P) -> f64 {
+    let best = pcbnew.geom.FAR
+    for i in 1..line.len() { best = std.f64.min(best, pcbnew.geom.point_seg(p, line[i - 1], line[i]).d) }
+    best.sqrt()
+}
+
+/// Without points that lie on the way between their neighbours, and without repeated ones.
+priv fn straightened(line: [pcbnew.geom.P]) -> Vec<pcbnew.geom.P> {
+    let out: Vec<pcbnew.geom.P> = []
+    for p in line {
+        if !out.is_empty() && out[out.len() - 1] == p { continue }
+        if out.len() >= 2 {
+            let (u, v) = (vec_between(out[out.len() - 2], out[out.len() - 1]), vec_between(out[out.len() - 1], p))
+            if cross_of(u, v) == 0.0 && dot_of(u, v) > 0.0 { out[out.len() - 1] = p; continue }
+        }
+        out.push(p)
+    }
+    out
+}
+
+/// The main corners of a line drawn by hand (Douglas-Peucker).
+priv fn main_corners(line: [pcbnew.geom.P], tolerance: i64) -> Vec<pcbnew.geom.P> {
+    if line.len() < 3 { return line.to_vec() }
+    let keep: Vec<bool> = Vec.filled(line.len(), false)
+    keep[0] = true
+    keep[line.len() - 1] = true
+    let spans: Vec<(u64, u64)> = [(0, line.len() - 1)]
+    while !spans.is_empty() {
+        let s = spans[spans.len() - 1]
+        let _ = try spans.pop()
+        let (far, at) = (tolerance.to_f64(), pcbnew.board.NONE)
+        for i in s.0 + 1..s.1 {
+            let d = std.f64.sqrt(pcbnew.geom.point_seg(line[i], line[s.0], line[s.1]).d)
+            if d > far { far = d; at = i }
+        }
+        if at == pcbnew.board.NONE { continue }
+        keep[at] = true
+        spans.push((s.0, at))
+        spans.push((at, s.1))
+    }
+    let out: Vec<pcbnew.geom.P> = []
+    for i in 0..line.len() { if keep[i] { out.push(line[i]) } }
+    out
+}
+
+/// The guide in 45 degree steps. Where there is a choice it goes on in the direction it had.
+priv fn stepped(guide: [pcbnew.geom.P], tolerance: i64) -> Vec<pcbnew.geom.P> {
+    let main = main_corners(guide, tolerance)
+    if main.len() < 2 { return main }
+    let out: Vec<pcbnew.geom.P> = [main[0]]
+    for i in 1..main.len() {
+        let (a, z) = (out[out.len() - 1], main[i])
+        if a == z { continue }
+        let pick: Option<Vec<pcbnew.geom.P>> = .None
+        let least = 9.0
+        for mids in bends(a, z) {
+            let first = if mids.is_empty() { z } else { mids[0] }
+            let away = if out.len() < 2 { 0.0 } else { 1.0 - dot_of(unit_of(vec_between(out[out.len() - 2], a)), unit_of(vec_between(a, first))) }
+            if away < least - 0.0001 { least = away; pick = Option.Some(mids.clone()) }
+        }
+        for p in pick ?? [] { out.push(p) }
+        out.push(z)
+    }
+    straightened(out)
+}
+
+/// The line moved sideways, positive towards (-dy, dx), with mitred corners.
+priv fn beside(line: [pcbnew.geom.P], by: f64) -> Vec<pcbnew.geom.P> {
+    if by == 0.0 || line.len() < 2 { return line.to_vec() }
+    let normals: Vec<(f64, f64)> = []
+    for i in 1..line.len() { let d = unit_of(vec_between(line[i - 1], line[i])); normals.push((-d.1, d.0)) }
+    let out: Vec<pcbnew.geom.P> = []
+    for i in 0..line.len() {
+        let a = normals[if i == 0 { 0 } else { i - 1 }]
+        let b = normals[std.num.min(i, normals.len() - 1)]
+        // A very sharp corner would reach far out.
+        let k = by / std.f64.max(1.0 + dot_of(a, b), 0.25)
+        out.push(pcbnew.geom.pt(line[i].x + rounded((a.0 + b.0) * k), line[i].y + rounded((a.1 + b.1) * k)))
+    }
+    out
+}
+
+/// Whether the connection runs against the guide.
+priv fn runs_back(guide: [pcbnew.geom.P], g: Gap) -> bool {
+    let (a, z) = (guide[0], guide[guide.len() - 1])
+    pcbnew.geom.norm(a, g.from) + pcbnew.geom.norm(z, g.to) > pcbnew.geom.norm(a, g.to) + pcbnew.geom.norm(z, g.from)
+}
+
+/// Where a pad joins a lane that ends at `end` and comes from `next`: the lane goes on towards the pad, so that one
+/// turn of 45 degrees is enough where there is room for it.
+priv fn pad_joint(pad: pcbnew.geom.P, end: pcbnew.geom.P, next: pcbnew.geom.P) -> pcbnew.geom.P {
+    let d = unit_of(vec_between(next, end))
+    let v = vec_between(end, pad)
+    let on = dot_of(v, d) - cross_of(v, d).abs()
+    if on <= 0.0 { end } else { pcbnew.geom.pt(end.x + rounded(d.0 * on), end.y + rounded(d.1 * on)) }
+}
+
+priv fn sharp(a: pcbnew.geom.P, b: pcbnew.geom.P, c: pcbnew.geom.P) -> bool {
+    dot_of(unit_of(vec_between(a, b)), unit_of(vec_between(b, c))) < -0.6
+}
+
+/// The connection's own way along the guide, `by` beside it.
+priv fn lane_of(guide: [pcbnew.geom.P], g: Gap, by: f64) -> Vec<pcbnew.geom.P> {
+    let body = beside(guide, by)
+    if runs_back(guide, g) { body.reverse() }
+    // Beside the inside of a corner a short end piece runs backwards.
+    while body.len() >= 3 && sharp(body[0], body[1], body[2]) { let _ = body.try_remove(0) }
+    while body.len() >= 3 && sharp(body[body.len() - 3], body[body.len() - 2], body[body.len() - 1]) { let _ = try body.pop() }
+    let n = body.len()
+    let (first, last) = (pad_joint(g.from, body[0], body[1]), pad_joint(g.to, body[n - 1], body[n - 2]))
+    let core: Vec<pcbnew.geom.P> = [first]
+    for p in body { core.push(p) }
+    core.push(last)
+    core = straightened(core)
+    let out: Vec<pcbnew.geom.P> = [g.from]
+    for p in lead(g.from, core[0], if core.len() > 1 { core[1] } else { core[0] }) { out.push(p) }
+    for p in core { out.push(p) }
+    let k = core.len()
+    let tail = lead(g.to, core[k - 1], if k > 1 { core[k - 2] } else { core[k - 1] })
+    tail.reverse()
+    for p in tail { out.push(p) }
+    out.push(g.to)
+    straightened(out)
+}
+
+/// The corner between a pad and the lane's end, the one that turns least onto the lane.
+priv fn lead(pad: pcbnew.geom.P, end: pcbnew.geom.P, next: pcbnew.geom.P) -> Vec<pcbnew.geom.P> {
+    if pad == end { return [] }
+    let pick: Vec<pcbnew.geom.P> = []
+    let least = 9.0
+    for mids in bends(pad, end) {
+        let was = if mids.is_empty() { pad } else { mids[mids.len() - 1] }
+        let away = 1.0 - dot_of(unit_of(vec_between(was, end)), unit_of(vec_between(end, next)))
+        if away < least - 0.0001 { least = away; pick = mids.clone() }
+    }
+    pick
+}
+
+/// How far the ends of a connection sit to the side the guide turns to; 0 for a guide that hardly turns.
+priv fn inside_of_bend(guide: [pcbnew.geom.P], g: Gap) -> f64 {
+    let line = guide.to_vec()
+    if runs_back(guide, g) { line.reverse() }
+    let dirs: Vec<(f64, f64)> = []
+    for i in 1..line.len() { dirs.push(unit_of(vec_between(line[i - 1], line[i]))) }
+    let turned = 0.0
+    for i in 1..dirs.len() { turned += std.f64.atan2(cross_of(dirs[i - 1], dirs[i]), dot_of(dirs[i - 1], dirs[i])) }
+    if turned.abs() < 0.5235987755982988 { return 0.0 }
+    let side = cross_of(dirs[0], vec_between(line[0], g.from)) + cross_of(dirs[dirs.len() - 1], vec_between(line[line.len() - 1], g.to))
+    if turned > 0.0 { side } else { -side }
+}
+
+/// Lanes across the bundle in the order of the pads round the guide's ends, so that tracks need not cross, and which
+/// to lay first: from the inside of a bend outwards, then the short ones.
+priv fn bundle_of(guide: Vec<pcbnew.geom.P>, gaps: Vec<Gap>, pitch: i64) -> Bundle {
+    let offsets: Vec<f64> = Vec.filled(gaps.len(), 0.0)
+    let n = guide.len()
+    let (d0, dn) = (unit_of(vec_between(guide[0], guide[1])), unit_of(vec_between(guide[n - 2], guide[n - 1])))
+    let rank: Vec<(u64, f64, f64)> = []
+    let inner: Vec<f64> = []
+    for i in 0..gaps.len() {
+        let g = gaps[i]
+        let back = runs_back(guide, g)
+        let a = vec_between(guide[0], if back { g.to } else { g.from })
+        let b = vec_between(guide[n - 1], if back { g.from } else { g.to })
+        // A pad that the guide runs past counts as one just outside it.
+        let near = pitch.to_f64()
+        let (la, lb) = (cross_of(d0, a), cross_of(dn, b))
+        rank.push((i, std.f64.atan2(la, std.f64.max(near, -dot_of(d0, a))) + std.f64.atan2(lb, std.f64.max(near, dot_of(dn, b))), la + lb))
+        inner.push(inside_of_bend(guide, g))
+    }
+    rank.sort_by { p, q => if p.1 != q.1 { (p.1 * 1e12).to_i64().cmp((q.1 * 1e12).to_i64()) } else { p.2.to_i64().cmp(q.2.to_i64()) } }
+    let middle = (gaps.len().to_f64() - 1.0) / 2.0
+    for r in 0..rank.len() { offsets[rank[r].0] = (r.to_f64() - middle) * pitch.to_f64() }
+    let order: Vec<u64> = []
+    for i in 0..gaps.len() { order.push(i) }
+    order.sort_by { p, q => if inner[p] != inner[q] { inner[q].to_i64().cmp(inner[p].to_i64()) }
+        else { pcbnew.geom.norm(gaps[p].from, gaps[p].to).to_i64().cmp(pcbnew.geom.norm(gaps[q].from, gaps[q].to).to_i64()) } }
+    Bundle { guide: guide.clone(), pitch, offsets, order }
+}
+
+priv fn lies_at(bb: pcbnew.geom.Box2, p: pcbnew.geom.P, by: i64) -> bool {
+    bb.x0 > p.x - by && bb.x1 < p.x + by && bb.y0 > p.y - by && bb.y1 < p.y + by
+}
+
+priv fn mm_at(x: i64, y: i64) -> pcbnew.geom.P { pcbnew.geom.pt(x * 1000000, y * 1000000) }
+
+/// The guide led round what the whole bundle would run into, as near to it as that goes. As it was where there is no
+/// such way, or nothing in it.
+priv fn fitted(first: Bench, gaps: Vec<Gap>, guide: Vec<pcbnew.geom.P>, pitch: i64, until: u64) -> Vec<pcbnew.geom.P> needs { std.sys.Clock } {
+    let w = first.clone()
+    let width = (gaps.len().to_i64() + 1) * pitch
+    let ends = width / 2 + 2 * pitch
+    let layer = if w.preferred != pcbnew.board.NO_LAYER { w.preferred } else {
+        let on = w.b.items[gaps[0].a].layers
+        let pick = w.layers[0]
+        for l in w.layers { if pcbnew.board.has(on, l) { pick = l; break } }
+        pick
+    }
+    w.layers = [layer]
+    w.guide = []
+    // What the bundle joins is not in its way.
+    let net = w.b.items[gaps[0].a].net
+    let own: Set<u64> = Set.new()
+    for g in gaps { let _ = own.insert(w.b.items[g.a].net) }
+    for i in 0..w.b.items.len() { if own.contains(w.b.items[i].net) { w.b.items[i].net = net } }
+    let (a, z) = (guide[0], guide[guide.len() - 1])
+    let bit = pcbnew.board.bit(layer)
+    for (half, cost) in [(width / 2 + 2 * pitch, 4.0f64), (std.num.max(3000000, 2 * width), 2.0f64)] {
+        let area = pcbnew.geom.box_empty()
+        for p in guide { area = pcbnew.geom.box_add(area, p, half + width) }
+        w.lane = Option.Some(Lane { line: guide.clone(), half, room: 0, cost, no_vias: true })
+        let near: Vec<Wall> = []
+        for q in walls(mut w, net, width, [], area) {
+            // The tracks fan out at the ends, where each finds its own way.
+            let bb = w.b.geo.prims[q.prim].bb
+            if !lies_at(bb, a, ends + width) && !lies_at(bb, z, ends + width) { near.push(q.clone()) }
+        }
+        let m = maze(w, near)
+        let clear_way = true
+        for i in 1..guide.len() { if !clear(mut w, m, guide[i - 1], guide[i], layer) { clear_way = false; break } }
+        if clear_way { return guide.clone() }
+        let n = w.b.items.len()
+        let from = lay(mut w, net, a, a, 1, bit, .None)
+        let to = lay(mut w, net, z, z, 1, bit, .None)
+        let step = std.num.max(pitch / 2, width / 8)
+        while (area.x1 - area.x0) / step * ((area.y1 - area.y0) / step) > 1000000 { step += step / 2 }
+        let way = grid_search(mut w, net, Gap { a: from, z: to, from: a, to: z }, width, [], area, step, until, m)
+        let run: Vec<pcbnew.geom.P> = []
+        if way is .Some(c) { for k in c.points { run.push(k.at) } }
+        if run.len() > 1 {
+            let line = pulled(mut w, m, run, layer)
+            unlay(mut w, n)
+            if line.len() > 1 { return straightened(line) }
+        }
+        unlay(mut w, n)
+        if route_millis() > until { break }
+    }
+    guide.clone()
+}
+
+test "a guide drawn by hand becomes 45 degree steps with lanes beside it" {
+    let guide = stepped([mm_at(0, 0), pcbnew.geom.pt(5000000, 100000), mm_at(10, 0), mm_at(10, 10)], 300000)
+    assert guide.len() == 3 && guide[1] == mm_at(10, 0)
+    // Right angled ends: one track each side of the middle, 1 mm apart.
+    let gaps: Vec<Gap> = [Gap { a: 0, z: 0, from: mm_at(-3, -2), to: mm_at(12, 13) }, Gap { a: 0, z: 0, from: mm_at(-3, 2), to: mm_at(8, 13) }]
+    let b = bundle_of(guide, gaps, 1000000)
+    assert b.offsets[0] == -500000.0 && b.offsets[1] == 500000.0
+    // The one on the inside of the bend is laid first.
+    assert b.order[0] == 1
+    let lane = lane_of(guide, gaps[1], b.offsets[1])
+    assert lane[0] == mm_at(-3, 2) && lane[lane.len() - 1] == mm_at(8, 13)
+    for i in 1..lane.len() {
+        let (x, y) = ((lane[i].x - lane[i - 1].x).abs(), (lane[i].y - lane[i - 1].y).abs())
+        assert x == 0 || y == 0 || (x - y).abs() <= 2
+    }
+    assert off_line(lane, pcbnew.geom.pt(5000000, 500000)) < 2.0
+    // The other way round it is the same lane.
+    let turned = lane_of(guide, Gap { a: 0, z: 0, from: gaps[1].to, to: gaps[1].from }, b.offsets[1])
+    turned.reverse()
+    assert turned == lane
+}

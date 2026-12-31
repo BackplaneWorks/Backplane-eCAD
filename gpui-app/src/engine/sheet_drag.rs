@@ -694,7 +694,7 @@ mod tests {
     #[ignore = "needs the engine and real sheets"]
     fn pins_of_real_sheets_slide_with_every_connection() {
         let mut lost = vec![];
-        for path in std::env::var("KICAD_TEST_SHEETS").unwrap().split(':') {
+        for path in crate::test_files::listed("KICAD_TEST_SHEETS").iter().map(String::as_str) {
             let mut doc = open_doc(path.as_ref()).unwrap();
             let was = doc.render().unwrap();
             let pins: Vec<u64> = doc.items.iter().zip(&doc.pieces.of).filter(|(t, p)| t.kind == KB_ITEM_SHEET_PIN && **p != 0).map(|p| *p.1).collect();
@@ -778,7 +778,7 @@ mod tests {
     #[ignore = "needs the engine and real sheets"]
     fn turning_on_the_way_keeps_every_connection() {
         let mut lost = vec![];
-        for path in std::env::var("KICAD_TEST_SHEETS").unwrap().split(':') {
+        for path in crate::test_files::listed("KICAD_TEST_SHEETS").iter().map(String::as_str) {
             let mut doc = open_doc(path.as_ref()).unwrap();
             let was = doc.render().unwrap();
             let parts = doc.parts(&[]).unwrap();
@@ -845,7 +845,7 @@ mod tests {
     fn dragging_on_real_sheets_keeps_every_connection() {
         let most: usize = std::env::var("KICAD_TEST_DRAGS").ok().and_then(|n| n.parse().ok()).unwrap_or(40);
         let mut lost = vec![];
-        for path in std::env::var("KICAD_TEST_SHEETS").unwrap().split(':') {
+        for path in crate::test_files::listed("KICAD_TEST_SHEETS").iter().map(String::as_str) {
             let mut doc = open_doc(path.as_ref()).unwrap();
             doc.free_wires = std::env::var_os("KICAD_TEST_SLANT").is_some();
             let was = doc.render().unwrap();

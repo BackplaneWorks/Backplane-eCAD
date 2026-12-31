@@ -14,6 +14,8 @@ pub struct AltProject {
     variants: Vec<AltVariant> = []
     /// Whether a power port names its net ahead of a label on it.
     ports_first: bool = true
+    // A standalone SchDoc has no project scope.
+    hierarchy: Option<i64> = .None
 }
 
 /// Names that KiCad gives a value itself.
@@ -61,7 +63,7 @@ pub fn read_altium_project(d: [u8]) -> AltProject {
         all.insert(lower(trimmed(s[0..at])), trimmed_start(s[at + 1..s.len()]))
         groups.insert(now.clone(), (name, all))
     }
-    let p = AltProject { ports_first: false }
+    let p = AltProject { ports_first: false, hierarchy: .Some(0) }
     let names = groups.keys()
     names.sort()
     for n in names {
@@ -75,7 +77,11 @@ pub fn read_altium_project(d: [u8]) -> AltProject {
             let count = std.text.parse_i64(all.lookup("variationcount") ?? "") ?? 0
             for k in 1..(count + 1) { if all.lookup("variation$k") is .Some(s) { let f = alt_fit(s); if !f.mark.is_empty() { v.fits.push(move f) } } }
             if !v.fits.is_empty() { p.variants.push(move v) }
-        } else if n == "design" { p.ports_first = (std.text.parse_i64(all.lookup("powerportnamestakepriority") ?? "") ?? 0) != 0 }
+        } else if n == "design" {
+            p.ports_first = (std.text.parse_i64(all.lookup("powerportnamestakepriority") ?? "") ?? 0) != 0
+            let mode = std.text.parse_i64((all.lookup("hierarchymode") ?? "").trim()) ?? 0
+            p.hierarchy = .Some(if mode >= 0 && mode <= 4 { mode } else { 0 })
+        }
     }
     p
 }
@@ -116,4 +122,8 @@ fn AltProject.fitted(p: AltProject, id: str, mark: str) -> str {
     let all = ""
     for n in names { all.push(out.lookup(n) ?? "") }
     all
+}
+
+fn AltProject.joins_labels(p: AltProject, has_ports_or_entries: bool) -> bool {
+    p.hierarchy == .Some(3) || p.hierarchy == .Some(0) && !has_ports_or_entries
 }

@@ -1,0 +1,1215 @@
+namespace pcbnew.parts
+
+// PCB_TUNING_PATTERN of KiCad 10.99.0-bp.17.4: the tracks go back to the line they were tuned from, then the meanders are
+// made again (pcb_tuning_pattern.cpp, pns_meander_placer.cpp, pns_dp_meander_placer.cpp, pns_meander_skew_placer.cpp).
+
+/// What a tuning pattern writes when it is worked out again.
+@derive(std.Json)
+pub struct TuningChange {
+    /// The pattern itself. Empty where it stays as it is, and where it goes.
+    pub pattern: str = ""
+    pub put: Vec<str> = []
+    pub gone: Vec<str> = []
+    /// Why nothing was done.
+    pub why: str = ""
+    /// How many meanders there are, and how long the way is with them. By delay `goal` is a length too.
+    pub bends: u64 = 0
+    pub status: str = ""
+    pub reached: i64 = 0
+    /// How long that way is without the meanders. What branches off it is in neither.
+    pub was: i64 = 0
+    pub goal: i64 = 0
+    /// The best delay that was asked for, in the units of the board. Zero where a length was.
+    pub late: i64 = 0
+    /// The custom rule that the goal comes from.
+    pub rule: str = ""
+}
+
+const LOOSE: i64 = 100000
+const ANY_LENGTH: i64 = 1000000000000
+const ANY_SKEW: i64 = 2147483647
+/// A board that branches this often is walked no further.
+const MOST_WAYS: u64 = 20000
+
+@derive(Copy)
+priv struct Goal { least: i64, best: i64, most: i64 }
+
+priv fn goal(v: i64, any: i64) -> Goal {
+    if v == any { Goal { least: 0, best: v, most: v } } else { Goal { least: v - LOOSE, best: v, most: v + LOOSE } }
+}
+
+/// What a rule asks for. Without a best value KiCad goes for the least.
+priv fn ruled(f: pcbnew.rules.Found, any: i64) -> Goal {
+    let g = goal(f.opt ?? (f.min ?? 0), any)
+    if f.min is .Some(v) { g.least = v }
+    if f.max is .Some(v) { g.most = v }
+    g
+}
+
+priv fn goal_in(t: kicad_sexpr.Tree, name: str, any: i64) -> Goal {
+    let g = goal(nm(t, name) ?? any, any)
+    if nm(t, "${name}_min") is .Some(v) { g.least = v }
+    if nm(t, "${name}_max") is .Some(v) { g.most = v }
+    g
+}
+
+priv fn nm(t: kicad_sexpr.Tree, name: str) -> Option<i64> { if t.find(name) is .Some(_) { kicad_sexpr.fixed(t.value(name, 0), 6) } else { .None } }
+
+priv fn place(t: kicad_sexpr.Tree) -> pcbnew.geom.P { pcbnew.geom.pt(kicad_sexpr.fixed(t.arg(0), 6) ?? 0, kicad_sexpr.fixed(t.arg(1), 6) ?? 0) }
+
+priv fn place_in(t: kicad_sexpr.Tree, name: str) -> pcbnew.geom.P {
+    let .Some(q) = t.find(name) else { return pcbnew.geom.pt(0, 0) }
+    if q.find("xy") is .Some(p) { place(p) } else { place(q) }
+}
+
+priv fn line_in(t: kicad_sexpr.Tree, name: str) -> Path {
+    let out = Path {}
+    let .Some(all) = t.find(name) else { return out }
+    let .Some(pts) = all.find("pts") else { return out }
+    for p in pts.parts() {
+        if p.is("xy") { out.put(place(p)) }
+        if p.is("arc") { out.bend(hoop(place_in(p, "start"), place_in(p, "mid"), place_in(p, "end"))) }
+    }
+    out
+}
+
+priv fn spot_text(name: str, p: pcbnew.geom.P) -> kicad_sexpr.Tree { kicad_sexpr.atoms(name, [kicad_sexpr.unfixed(p.x, 6), kicad_sexpr.unfixed(p.y, 6)]) }
+
+priv fn line_text(name: str, p: Path) -> kicad_sexpr.Tree {
+    let pts: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("pts")]
+    let i: u64 = 0
+    while i < p.pts.len() {
+        let arc = p.arc_at(i)
+        if arc == NONE {
+            pts.push(spot_text("xy", p.pts[i]))
+            i += 1
+            continue
+        }
+        let q = p.arcs[arc]
+        pts.push(.List([kicad_sexpr.atom("arc"), spot_text("start", q.a), spot_text("mid", q.m), spot_text("end", q.z)]))
+        while i < p.pts.len() && p.arc_at(i) == arc { i += 1 }
+    }
+    .List([kicad_sexpr.atom(name), .List(move pts)])
+}
+
+// ---- the tracks of a net ----
+
+/// A track as the board has it, or one that is to be.
+priv struct Strand { path: Path, width: i64, layer: u64, item: u64 = NONE, held: bool = false, gone: bool = false, member: bool = false }
+
+/// The tracks, vias and pads of one net and where they meet.
+priv struct Web {
+    net: u64
+    strands: Vec<Strand> = []
+    at: Map<(i64, i64), u64> = Map.new()
+    ends: Vec<Vec<u64>> = []
+    vias: Vec<u64> = []
+    pads: Vec<u64> = []
+}
+
+/// A line of tracks: LINE.
+priv struct Rope { path: Path = Path {}, of: Vec<u64> = [], width: i64 = 0, layer: u64 = 0 }
+
+fn Web.tie(mut w: Web, move s: Strand) -> u64 {
+    let k = w.strands.len()
+    let ends = [s.path.first(), s.path.last()]
+    w.strands.push(move s)
+    for p in ends {
+        let slot = w.ends.len()
+        if w.at.get_view((p.x, p.y)) is .Some(id) { slot = id.to_owned() } else {
+            w.at.insert((p.x, p.y), slot)
+            w.ends.push([])
+        }
+        if w.ends[slot].is_empty() || w.ends[slot][w.ends[slot].len() - 1] != k { w.ends[slot].push(k) }
+    }
+    k
+}
+
+priv fn web_of(b: pcbnew.board.Board, net: u64, own: Map<str, bool>) -> Web {
+    let w = Web { net }
+    for i in 0..b.items.len() {
+        let it = b.items[i]
+        if it.net != net { continue }
+        if it.kind == .Via { w.vias.push(i) }
+        if it.kind == .Pad && it.layers & pcbnew.board.ALL_CU != 0 { w.pads.push(i) }
+        if !(it.kind is .Track | .Arc) || it.at == it.end { continue }
+        let path = Path {}
+        if it.kind == .Arc { path.bend(hoop(it.at, it.mid, it.end)) } else {
+            path.put(it.at)
+            path.put(it.end)
+        }
+        // A pattern gives its own tracks up while it is worked on, however it is locked.
+        let _ = w.tie(Strand { path: move path, width: it.width, layer: pcbnew.drc.low(it.layers), item: i, held: it.locked && !own.contains(it.uuid) })
+    }
+    w
+}
+
+/// JOINT::NextSegment: the one other track that ends here, where nothing else does.
+fn Web.next(w: Web, b: pcbnew.board.Board, k: u64, p: pcbnew.geom.P, through: bool) -> u64 {
+    let .Some(id) = w.at.get_view((p.x, p.y)) else { return NONE }
+    let slot = id.to_owned()
+    let bit = pcbnew.board.bit(w.strands[k].layer)
+    for i in w.vias { if b.items[i].at == p && b.items[i].layers & bit != 0 { return NONE } }
+    for i in w.pads { if b.items[i].at == p && b.items[i].layers & bit != 0 { return NONE } }
+    let other = NONE
+    for j in w.ends[slot] {
+        if j == k || w.strands[j].gone || w.strands[j].layer != w.strands[k].layer { continue }
+        if other != NONE { return NONE }
+        other = j
+    }
+    if other == NONE || through { return other }
+    // KiCad's router puts a virtual via where a track is locked or changes its width.
+    if w.strands[other].width != w.strands[k].width || w.strands[other].held || w.strands[k].held { return NONE }
+    other
+}
+
+/// NODE::AssembleLine.
+fn Web.rope(w: Web, b: pcbnew.board.Board, k: u64, through: bool) -> Rope {
+    let out = Rope { path: w.strands[k].path.clone(), of: [k], width: w.strands[k].width, layer: w.strands[k].layer }
+    for back in [true, false] {
+        let at = k
+        loop {
+            let p = if back { out.path.first() } else { out.path.last() }
+            let next = w.next(b, at, p, through)
+            if next == NONE || out.of.contains(next) { break }
+            let part = w.strands[next].path.clone()
+            if back {
+                if part.last() != p { part = part.reversed() }
+                part.join(out.path)
+                out.path = move part
+                let of: Vec<u64> = [next]
+                for j in out.of { of.push(j) }
+                out.of = move of
+            } else {
+                if part.first() != p { part = part.reversed() }
+                out.path.join(part)
+                out.of.push(next)
+            }
+            at = next
+        }
+    }
+    out
+}
+
+fn Web.drop(mut w: Web, r: Rope) { for k in r.of { w.strands[k].gone = true } }
+
+/// Lays a line as tracks.
+fn Web.lay(mut w: Web, p: Path, width: i64, layer: u64, member: bool) -> u64 {
+    let first = NONE
+    let i: u64 = 0
+    while p.legs() > 0 && i != NONE && i + 1 < p.pts.len() {
+        let part = Path {}
+        if p.curved(i) { part.bend(p.arcs[p.arc_at(i)]) } else {
+            part.put(p.pts[i])
+            part.put(p.pts[i + 1])
+        }
+        if part.legs() > 0 {
+            let k = w.tie(Strand { path: move part, width, layer, member })
+            if first == NONE { first = k }
+        }
+        i = p.next(i)
+    }
+    first
+}
+
+/// The place on the line of a track that is nearest, and how far off it is.
+priv fn off_track(s: Strand, p: pcbnew.geom.P) -> i64 {
+    let best = std.i64.MAX
+    for i in 0..s.path.legs() { best = std.num.min(best, away(s.path.pts[i], s.path.pts[i + 1], p)) }
+    best
+}
+
+priv fn covered(s: Strand, p: pcbnew.geom.P) -> bool { off_track(s, p) <= (s.width / 2) * (s.width / 2) }
+
+priv fn over_pad(b: pcbnew.board.Board, j: u64, p: pcbnew.geom.P) -> bool { pad_hit(b, j, pcbnew.drc.low(b.items[j].layers & pcbnew.board.ALL_CU), p) }
+
+// ---- how long the whole way is ----
+
+priv struct Stage { via: u64 = NONE, rope: Rope = Rope {} }
+
+priv struct Walk { at: pcbnew.geom.P, hops: Vec<Stage> = [], long: i64 = 0, strands: Set<u64>, items: Set<u64> = Set.new() }
+
+priv struct Reached { hops: Vec<Stage> = [], long: i64 = -1, pad: u64 = NONE }
+
+/// TOPOLOGY::walkTuningPath: the longest way on from one end of a line.
+fn Web.walk(w: Web, b: pcbnew.board.Board, r: Rope, back: bool) -> Reached {
+    let best = Reached {}
+    let seen: Set<u64> = Set.new()
+    for k in r.of { seen.insert(k) }
+    let open: Vec<Walk> = [Walk { at: if back { r.path.last() } else { r.path.first() }, strands: move seen }]
+    let ways: u64 = 0
+    while !open.is_empty() && ways < MOST_WAYS {
+        ways += 1
+        let c = open.pop() catch { _ => { break } }
+        let pad = NONE
+        for j in w.pads { if !c.items.contains(j) && over_pad(b, j, c.at) { pad = j; break } }
+        if pad != NONE {
+            if c.long > best.long { best = Reached { hops: c.hops.clone(), long: c.long, pad } }
+            c.items.insert(pad)
+            for k in 0..w.strands.len() {
+                if w.strands[k].gone || c.strands.contains(k) || !covered(w.strands[k], c.at) { continue }
+                let on = w.rope(b, k, true)
+                let far = if whole_length(on.path.first(), c.at) <= whole_length(on.path.last(), c.at) { on.path.last() } else { on.path.first() }
+                let next = c.clone()
+                next.at = far
+                next.long += on.path.length()
+                for j in on.of { next.strands.insert(j) }
+                next.hops.push(Stage { rope: move on })
+                open.push(move next)
+            }
+            continue
+        }
+        let via = NONE
+        for j in w.vias { if !c.items.contains(j) && in_circle(b.items[j].at, b.items[j].width / 2, c.at) { via = j; break } }
+        if via == NONE {
+            if c.long > best.long { best = Reached { hops: c.hops.clone(), long: c.long } }
+            continue
+        }
+        c.items.insert(via)
+        let it = b.items[via]
+        let joined: Set<u64> = Set.new()
+        let any = false
+        for k in 0..w.strands.len() {
+            let s = w.strands[k]
+            if s.gone || c.strands.contains(k) || joined.contains(k) || it.layers & pcbnew.board.bit(s.layer) == 0 { continue }
+            let r = via_radius(it, s.layer)
+            if !in_circle(it.at, r, s.path.first()) && !in_circle(it.at, r, s.path.last()) { continue }
+            any = true
+            let on = w.rope(b, k, true)
+            for j in on.of { joined.insert(j) }
+            let far = if whole_length(on.path.first(), c.at) <= whole_length(on.path.last(), c.at) { on.path.last() } else { on.path.first() }
+            let long = if clip_at_via(on.path, it.at, r) is .Some(q) { q.length() } else { on.path.length() }
+            let next = c.clone()
+            next.at = far
+            next.long += long
+            for j in on.of { next.strands.insert(j) }
+            next.hops.push(Stage { via })
+            next.hops.push(Stage { rope: move on })
+            open.push(move next)
+        }
+        if !any && c.long > best.long {
+            best = Reached { hops: c.hops.clone(), long: c.long }
+            best.hops.push(Stage { via })
+        }
+    }
+    best
+}
+
+@derive(Copy)
+priv struct Took { long: i64 = 0, late: i64 = 0 }
+
+priv fn passage(b: pcbnew.board.Board, via: u64, from: u64, to: u64, timing: Option<pcbnew.rules.Timing>) -> Took {
+    let x = pcbnew.board.stack_order(b, from)
+    let y = pcbnew.board.stack_order(b, to)
+    let first = std.num.min(x, y)
+    let last = std.num.max(x, y)
+    let long = barrel_height(b, first, last)
+    let late: i64 = 0
+    if timing is .Some(t) {
+        if via != NONE { late = barrel_delay(b, via, first, last, long, t) } else {
+            late = (t.via.to_f64() * (long.to_f64() / 1000000.0)).to_i64()
+            for o in t.overrides {
+                if o.0 == pcbnew.board.stack_layer(b, first) && o.1 == pcbnew.board.stack_layer(b, last)
+                    && o.2 == pcbnew.board.stack_layer(b, 0) && o.3 == pcbnew.board.stack_layer(b, b.copper - 1) { late = o.4 }
+            }
+        }
+    }
+    Took { long, late }
+}
+
+/// TOPOLOGY::AssembleTuningPath and what it adds up to: the way through track `k` from pad to pad.
+fn Web.span(w: Web, b: pcbnew.board.Board, s: pcbnew.drc.State, k: u64, timing: Option<pcbnew.rules.Timing>) -> Took {
+    let r = w.rope(b, k, true)
+    let left = w.walk(b, r, false)
+    let right = w.walk(b, r, true)
+    let hops: Vec<Stage> = []
+    for i in 0..left.hops.len() { hops.push(left.hops[left.hops.len() - 1 - i].clone()) }
+    hops.push(Stage { rope: r.clone() })
+    for h in right.hops { hops.push(h.clone()) }
+
+    if left.pad != NONE || right.pad != NONE {
+        let pads: Vec<u64> = []
+        for p in [left.pad, right.pad] { if p != NONE && !pads.contains(p) { pads.push(p) } }
+        for h in hops {
+            if h.via != NONE { continue }
+            for p in [h.rope.path.first(), h.rope.path.last()] {
+                for j in w.pads {
+                    if !over_pad(b, j, p) { continue }
+                    if !pads.contains(j) { pads.push(j) }
+                    break
+                }
+            }
+        }
+        for j in pads {
+            let c = b.items[j].at
+            for h in mut hops {
+                if h.via != NONE || (h.rope.path.first() != c && h.rope.path.last() != c) { continue }
+                if s.flash[j] & pcbnew.board.bit(h.rope.layer) == 0 { continue }
+                if clip_at_pad(h.rope.path, c, pcbnew.teardrops.pad_outline(b, j, h.rope.layer)) is .Some(q) { h.rope.path = move q }
+            }
+        }
+        for i in 0..hops.len() {
+            if hops[i].via == NONE { continue }
+            let it = b.items[hops[i].via]
+            for ahead in [false, true] {
+                if !ahead && i == 0 { continue }
+                let near = if ahead { i + 1 } else { i - 1 }
+                if near >= hops.len() || hops[near].via != NONE { continue }
+                if clip_at_via(hops[near].rope.path, it.at, via_radius(it, hops[near].rope.layer)) is .Some(q) { hops[near].rope.path = move q }
+            }
+        }
+    }
+
+    let out = Took {}
+    for i in 0..hops.len() {
+        if hops[i].via == NONE {
+            let long = hops[i].rope.path.length()
+            out.long += long
+            if timing is .Some(t) { out.late += line_delay(t, hops[i].rope.layer, long.to_f64()) }
+        } else if b.use_height && i > 0 && i + 1 < hops.len() && hops[i - 1].rope.layer != hops[i + 1].rope.layer {
+            let v = passage(b, hops[i].via, hops[i - 1].rope.layer, hops[i + 1].rope.layer, timing)
+            out.long += v.long
+            out.late += v.late
+        }
+    }
+    let tips: Vec<(u64, u64)> = [(left.pad, 0), (right.pad, hops.len() - 1)]
+    for e in tips {
+        if e.0 == NONE { continue }
+        let it = b.items[e.0]
+        out.long += b.pads[it.sub].die_length
+        out.late += b.pads[it.sub].die_delay
+        // A pad that the line only reaches through a via within it.
+        if b.use_height && hops[e.1].via == NONE && !pcbnew.board.has(it.layers, hops[e.1].rope.layer) {
+            let v = passage(b, NONE, hops[e.1].rope.layer, if pcbnew.board.has(it.layers, pcbnew.board.F_CU) { pcbnew.board.F_CU } else { pcbnew.board.B_CU }, timing)
+            out.long += v.long
+            out.late += v.late
+        }
+    }
+    out
+}
+
+// ---- the pattern ----
+
+/// How a pattern is worked on, and what it has come to.
+priv struct Tuner {
+    s: pcbnew.drc.State
+    w: Weave
+    layer: u64
+    from: pcbnew.geom.P
+    to: pcbnew.geom.P
+    timing: Option<pcbnew.rules.Timing>
+    rate: f64
+    timed: bool
+    length: Goal
+    length_time: Goal
+    skew: Goal
+    skew_time: Goal
+    status: str = "tuned"
+    reached: i64 = 0
+    was: i64 = 0
+    bends: u64 = 0
+    width: i64
+    gap: i64
+}
+
+priv fn bends_of(made: Vec<Bump>) -> u64 {
+    let n: u64 = 0
+    for m in made { if m.turn != .Corner && m.turn != .Empty { n += 1 } }
+    n
+}
+
+fn Tuner.judge(mut t: Tuner, g: Goal) { t.status = if t.reached > g.most { "too_long" } else if t.reached < g.least { "too_short" } else { "tuned" } }
+
+/// GetTrackLengthForPropagationDelay.
+fn Tuner.reach(t: Tuner, late: i64) -> i64 { if t.rate <= 0.0 { 0 } else { (late.to_f64() / t.rate * 1000000.0).to_i64() } }
+
+/// calculateTimeDomainTargets.
+fn Tuner.aim(mut t: Tuner, now: Took) {
+    if !t.timed { return }
+    let g = t.length_time
+    let more = g.best - now.late
+    let best = now.long + (if more > 0 { t.reach(more) } else { -t.reach(-more) })
+    t.length = Goal { least: best - t.reach(g.best - g.least), best, most: best + t.reach(g.most - g.best) }
+}
+
+/// The line `of` with its middle part replaced, as tracks.
+fn Web.replace(mut w: Web, of: Rope, p: Parted, middle: Path) {
+    w.drop(of)
+    let _ = w.lay(p.pre.simple(), of.width, of.layer, false)
+    let _ = w.lay(middle.simple(), of.width, of.layer, true)
+    let _ = w.lay(p.post.simple(), of.width, of.layer, false)
+}
+
+priv fn turned_back(a: pcbnew.geom.P, z: pcbnew.geom.P, p: pcbnew.geom.P) -> bool { across(pcbnew.geom.sub(z, a), pcbnew.geom.sub(p, a)) < 0 }
+
+priv fn one_arc(q: Curve) -> Path {
+    let p = Path {}
+    p.bend(q)
+    p
+}
+
+/// MEANDER_PLACER::doMove. `now` is how long the straight line makes the whole way.
+fn Tuner.single(mut t: Tuner, mut b: pcbnew.board.Board, mut w: Web, k: u64, now: i64, g: Goal, gone: Vec<u64>, trace: pcbnew.router.Trace) {
+    let r = w.rope(b, k, false)
+    let .Some(p) = r.path.parted(t.from, t.to) else { return }
+    let v = Weaver { w: t.w, around: pcbnew.router.tuning_world(b, t.s.rules.clone(), gone), one: trace.clone(), two: trace }
+    let i: u64 = 0
+    while i != NONE && i < p.mid.legs() {
+        if p.mid.curved(i) {
+            v.corner(one_arc(p.mid.arcs[p.mid.arc_at(i)]), Path {})
+            i = p.mid.next(i)
+            // KiCad leaves the part after an arc as it is.
+            if i != NONE { i += 1 }
+            continue
+        }
+        let a = p.mid.pts[i]
+        let z = p.mid.pts[i + 1]
+        v.weave(mut b, a, z, if v.w.side == 0 { turned_back(a, z, t.to) } else { v.w.side < 0 })
+        i += 1
+    }
+    t.w.side = v.w.side
+    t.reached = now
+    t.was = now
+    if now > g.most {
+        t.status = "too_long"
+        w.replace(r, p, p.mid)
+        return
+    }
+    v.tune(g.best - now)
+    t.bends = bends_of(v.made)
+    let mid = Path {}
+    for m in v.made { if m.turn != .Empty { mid.join(m.one) } }
+    // KiCad leaves the last part out after an arc here, and out of the length too, though the board gets it.
+    mid.put(p.mid.last())
+    t.reached += mid.length() - p.mid.length()
+    t.judge(g)
+    w.replace(r, p, mid)
+}
+
+/// Two parts of a pair that run side by side.
+@derive(Copy)
+priv struct Abreast { p: (pcbnew.geom.P, pcbnew.geom.P), n: (pcbnew.geom.P, pcbnew.geom.P), i: u64, k: u64 }
+
+/// commonParallelProjection.
+priv fn shared_run(p: (pcbnew.geom.P, pcbnew.geom.P), n: (pcbnew.geom.P, pcbnew.geom.P)) -> Option<((pcbnew.geom.P, pcbnew.geom.P), (pcbnew.geom.P, pcbnew.geom.P))> {
+    let d = pcbnew.geom.sub(p.1, p.0)
+    let l = times(d, d)
+    if l == 0 { return .None }
+    let u = times(d, pcbnew.geom.sub(foot(p.0, p.1, n.0, true), p.0))
+    let v = times(d, pcbnew.geom.sub(foot(p.0, p.1, n.1, true), p.0))
+    if l <= std.num.min(u, v) || 0 >= std.num.max(u, v) { return .None }
+    let all: Vec<i64> = [0, l, u, v]
+    all.sort_by { a, c => a.cmp(c) }
+    let a = pcbnew.geom.pt(p.0.x + rescale(d.x, all[1], l), p.0.y + rescale(d.y, all[1], l))
+    let z = pcbnew.geom.pt(p.0.x + rescale(d.x, all[2], l), p.0.y + rescale(d.y, all[2], l))
+    .Some(((a, z), (foot(n.0, n.1, a, true), foot(n.0, n.1, z, true))))
+}
+
+/// Do two parts run level? KiCad compares the squares of their distances here, which at most angles tells a pair that is
+/// off by a nanometre from one that is not.
+priv fn in_step(p: (pcbnew.geom.P, pcbnew.geom.P), n: (pcbnew.geom.P, pcbnew.geom.P)) -> bool {
+    let d = pcbnew.geom.sub(p.1, p.0)
+    let l = long(d)
+    if l == 0.0 { return false }
+    ((across(d, pcbnew.geom.sub(n.0, p.0)) - across(d, pcbnew.geom.sub(n.1, p.0))).to_f64() / l).abs() <= LEVEL_SLACK.to_f64()
+}
+
+/// How far apart KiCad's router takes two lines for a pair of this gap.
+const PAIR_SLACK: i64 = 10000
+const LEVEL_SLACK: i64 = 10
+
+/// DIFF_PAIR::CoupledSegmentPairs. KiCad 10.99.0-bp.17.4 forgets the gap here and finds no pair, which takes a pattern's
+/// meanders away; this looks for the gap that the pair has.
+priv fn abreast_of(p: Path, n: Path, width: i64, gap: i64) -> Vec<Abreast> {
+    let out: Vec<Abreast> = []
+    for i in 0..p.legs() {
+        if p.curved(i) { continue }
+        for k in 0..n.legs() {
+            if n.curved(k) { continue }
+            let a = (p.pts[i], p.pts[i + 1])
+            let c = (n.pts[k], n.pts[k + 1])
+            if !in_step(a, c) { continue }
+            let apart = pcbnew.geom.round(nearest(a.0, a.1, c.0, c.1).0.to_f64().sqrt()) - width
+            if (apart - gap).abs() > PAIR_SLACK { continue }
+            if shared_run(a, c) is .Some(q) { out.push(Abreast { p: q.0, n: q.1, i, k }) }
+        }
+    }
+    out
+}
+
+/// The part of a line at `i`: where it starts, and its arc. Past the end it is the last part, as in KiCad.
+priv fn part_at(p: Path, i: u64) -> (pcbnew.geom.P, u64) {
+    let k = if i == NONE || i >= p.legs() { p.legs() - 1 } else { i }
+    if p.curved(k) { (p.arcs[p.arc_at(k)].a, p.arc_at(k)) } else { (p.pts[k], NONE) }
+}
+
+priv fn onward(p: Path, i: u64) -> u64 { if i == NONE || i >= p.legs() { NONE } else { p.next(i) } }
+
+/// Corners and arcs of both lines up to here, in step.
+fn Weaver.follow(mut v: Weaver, p: Path, n: Path, mut at: (u64, u64), to: (u64, u64)) {
+    loop {
+        let p_ok = at.0 != NONE && at.0 <= to.0
+        let n_ok = at.1 != NONE && at.1 <= to.1
+        if !p_ok && !n_ok { break }
+        let x = part_at(p, at.0)
+        let y = part_at(n, at.1)
+        if x.1 != NONE && y.1 != NONE { v.corner(one_arc(p.arcs[x.1]), one_arc(n.arcs[y.1])) } else {
+            v.corner(plain([x.0]), plain([y.0]))
+            if x.1 != NONE {
+                while at.1 != NONE && at.1 <= to.1 {
+                    at.1 = onward(n, at.1)
+                    y = part_at(n, at.1)
+                    if y.1 != NONE {
+                        v.corner(one_arc(p.arcs[x.1]), one_arc(n.arcs[y.1]))
+                        break
+                    }
+                    v.corner(plain([x.0]), plain([y.0]))
+                }
+            } else if y.1 != NONE {
+                while at.0 != NONE && at.0 <= to.0 {
+                    at.0 = onward(p, at.0)
+                    x = part_at(p, at.0)
+                    if x.1 != NONE {
+                        v.corner(one_arc(p.arcs[x.1]), one_arc(n.arcs[y.1]))
+                        break
+                    }
+                    v.corner(plain([x.0]), plain([y.0]))
+                }
+            }
+        }
+        if p_ok { at.0 = onward(p, at.0) }
+        if n_ok { at.1 = onward(n, at.1) }
+    }
+}
+
+/// DP_MEANDER_PLACER::Move. False where the two lines do not run side by side.
+fn Tuner.pair(mut t: Tuner, mut b: pcbnew.board.Board, mut pw: Web, mut nw: Web, p_at: u64, n_at: u64, gap: i64, gone: Vec<u64>, one: pcbnew.router.Trace, two: pcbnew.router.Trace) -> bool {
+    let pr = pw.rope(b, p_at, false)
+    let nr = nw.rope(b, n_at, false)
+    let time = t.timing.clone()
+    let x = pw.span(b, t.s, p_at, time)
+    let y = nw.span(b, t.s, n_at, time)
+    let now = Took { long: std.num.max(x.long, y.long), late: std.num.max(x.late, y.late) }
+    t.aim(now)
+    let .Some(p) = pr.path.parted(t.from, t.to) else { return false }
+    let .Some(n) = nr.path.parted(t.from, t.to) else { return false }
+    let pm = p.mid.simple()
+    let nm = n.mid.simple()
+    if pm.legs() == 0 || nm.legs() == 0 { return false }
+    let runs = abreast_of(pm, nm, pr.width, gap)
+    if runs.is_empty() { return false }
+    let off = (gap + pr.width) / 2
+    let first = runs[0]
+    if across(pcbnew.geom.sub(first.p.1, first.p.0), pcbnew.geom.sub(middle_of(first.p.0, first.n.0), first.p.0)) > 0 { off = -off }
+    let set = t.w
+    set.width = pr.width
+    set.dual = true
+    set.off = off
+    let v = Weaver { w: set, around: pcbnew.router.tuning_world(b, t.s.rules.clone(), gone), one, two }
+    let at: (u64, u64) = (0, 0)
+    for r in runs {
+        let a = middle_of(r.p.0, r.n.0)
+        let z = middle_of(r.p.1, r.n.1)
+        v.follow(pm, nm, mut at, (r.i, r.k))
+        v.weave(mut b, a, z, if v.w.side == 0 { turned_back(a, z, t.to) } else { v.w.side < 0 })
+    }
+    v.follow(pm, nm, mut at, (pm.legs(), nm.legs()))
+    v.corner(plain([pm.last()]), plain([nm.last()]))
+    t.w.side = v.w.side
+    t.reached = now.long
+    t.was = now.long
+    if now.long > t.length.most {
+        t.status = "too_long"
+        pw.replace(pr, p, pm)
+        nw.replace(nr, n, nm)
+        return true
+    }
+    v.tune(t.length.best - now.long)
+    t.bends = bends_of(v.made)
+    let q = Path {}
+    let m = Path {}
+    for u in v.made {
+        if u.turn == .Empty { continue }
+        q.join(u.one)
+        m.join(u.two)
+    }
+    t.reached += std.num.max(q.length(), m.length()) - std.num.max(pm.length(), nm.length())
+    t.judge(t.length)
+    pw.replace(pr, p, q)
+    nw.replace(nr, n, m)
+    true
+}
+
+/// Halfway between two places, as KiCad halves a vector.
+priv fn middle_of(a: pcbnew.geom.P, z: pcbnew.geom.P) -> pcbnew.geom.P { middle(a, z) }
+
+/// The track of `w` that runs beside track `k` of the other net nearest to it, and how far apart they are: AssembleDiffPair.
+priv fn beside(b: pcbnew.board.Board, o: Web, k: u64, w: Web) -> Option<(u64, i64)> {
+    let best: Option<(u64, i64)> = .None
+    let least = std.i64.MAX
+    let near = std.i64.MAX
+    let tried: Vec<u64> = [k]
+    for round in 0..2 {
+        for i in tried {
+            let s = o.strands[i]
+            let mark = middle(o.strands[k].path.first(), o.strands[k].path.last())
+            for j in 0..w.strands.len() {
+                let q = w.strands[j]
+                if q.gone || q.layer != s.layer || q.width != s.width || q.path.arcs.len() != s.path.arcs.len() { continue }
+                let apart: i64 = 0
+                let gap: i64 = 0
+                if s.path.arcs.is_empty() {
+                    let a = (s.path.first(), s.path.last())
+                    let c = (q.path.first(), q.path.last())
+                    if !in_step(a, c) || shared_run(a, c).is_none() { continue }
+                    apart = nearest(a.0, a.1, c.0, c.1).0
+                    let d = pcbnew.geom.sub(a.1, a.0)
+                    gap = (across(d, pcbnew.geom.sub(a.1, c.1)).to_f64() / long(d)).abs().to_i64() - s.width
+                } else {
+                    let a = s.path.arcs[0]
+                    let c = q.path.arcs[0]
+                    if square(pcbnew.geom.sub(a.c, c.c)) > LEVEL_SLACK * LEVEL_SLACK { continue }
+                    let d = (a.r - c.r).abs()
+                    apart = (d * d).to_i64()
+                    gap = d.to_i64() - s.width
+                }
+                let off = off_track(q, mark)
+                if apart <= least && off < near {
+                    near = off
+                    least = apart
+                    best = .Some((j, gap))
+                }
+            }
+        }
+        if best.is_some() || round == 1 { break }
+        // Next to it, then.
+        tried = []
+        for p in [o.strands[k].path.first(), o.strands[k].path.last()] {
+            if o.at.get_view((p.x, p.y)) is .Some(id) {
+                for j in o.ends[id.to_owned()] { if j != k && !o.strands[j].gone && !tried.contains(j) { tried.push(j) } }
+            }
+        }
+    }
+    best
+}
+
+/// All copper that hangs together with track `i`, as long as the net inspector says it is.
+priv fn whole_way(s: pcbnew.drc.State, b: pcbnew.board.Board, i: u64) -> i64 {
+    let seen: Set<u64> = Set.new()
+    seen.insert(i)
+    let open: Vec<u64> = [i]
+    let all: Vec<u64> = []
+    while !open.is_empty() {
+        let k = open.pop() catch { _ => { break } }
+        all.push(k)
+        for j in s.links.near[k] {
+            if j >= b.items.len() || !(b.items[j].kind is .Track | .Arc | .Via | .Pad) || !seen.insert(j) { continue }
+            open.push(j)
+        }
+    }
+    all.sort_by { p, q => b.items[p].uuid.cmp(b.items[q].uuid) }
+    measure(s, b, all, NONE).route
+}
+
+/// The line that joins the two ends of `base`: getPNSLine.
+priv fn holding(b: pcbnew.board.Board, w: Web, base: Path, layer: u64, own: Map<str, bool>) -> Option<Rope> {
+    for p in [base.first(), base.last()] {
+        let best = NONE
+        let least = std.i64.MAX
+        for k in 0..w.strands.len() {
+            let s = w.strands[k]
+            if s.gone || s.layer != layer { continue }
+            let d = off_track(s, p)
+            let mine = s.item != NONE && own.contains(b.items[s.item].uuid)
+            if d < least || (d == least && mine) {
+                least = d
+                best = k
+            }
+        }
+        if best == NONE { continue }
+        let r = w.rope(b, best, false)
+        if r.path.passes(base.first(), 1) && r.path.passes(base.last(), 1) { return .Some(r) }
+    }
+    .None
+}
+
+/// Puts the line a pattern was made from back in place of its meanders, with the new ends. The first new track of the
+/// middle, and how the line runs there.
+priv fn straighten(mut w: Web, r: Rope, base: Path, from: pcbnew.geom.P, to: pcbnew.geom.P, width: i64) -> Option<(u64, Path)> {
+    let .Some(p) = r.path.parted(base.first(), base.last()) else { return .None }
+    let all = p.pre.clone()
+    all.join(base)
+    all.join(p.post)
+    let line = all.simple()
+    let .Some(q) = line.parted(from, to) else { return .None }
+    if q.mid.legs() == 0 { return .None }
+    w.drop(r)
+    let _ = w.lay(q.pre, r.width, r.layer, false)
+    let first = w.lay(q.mid, if width > 0 { width } else { r.width }, r.layer, false)
+    let _ = w.lay(q.post, r.width, r.layer, false)
+    if first == NONE { return .None }
+    .Some((first, q.mid))
+}
+
+priv fn trace_of(b: pcbnew.board.Board, i: u64, width: i64) -> pcbnew.router.Trace {
+    pcbnew.router.Trace { net: b.items[i].net.to_i64(), width, layers: b.items[i].layers }
+}
+
+priv fn nearest_item(w: Web, r: Rope, p: pcbnew.geom.P) -> u64 {
+    let best = NONE
+    let least = std.i64.MAX
+    for k in r.of {
+        let d = off_track(w.strands[k], p)
+        if w.strands[k].item != NONE && d < least {
+            least = d
+            best = w.strands[k].item
+        }
+    }
+    best
+}
+
+priv fn same_track(a: Strand, c: Strand) -> bool {
+    if a.width != c.width || a.layer != c.layer || a.path.arcs.len() != c.path.arcs.len() { return false }
+    let ends = (a.path.first() == c.path.first() && a.path.last() == c.path.last()) || (a.path.first() == c.path.last() && a.path.last() == c.path.first())
+    if !ends || a.path.arcs.is_empty() { return ends }
+    let m = pcbnew.geom.sub(a.path.arcs[0].m, c.path.arcs[0].m)
+    m.x.abs() <= 1 && m.y.abs() <= 1
+}
+
+/// What has changed on a net, with the tracks of the pattern's own among it.
+priv fn settle_web(b: pcbnew.board.Board, w: Web, trees: Map<str, kicad_sexpr.Tree>, mut out: TuningChange, mut members: Vec<str>) -> bool needs { std.sys.Random } {
+    let kept: Set<u64> = Set.new()
+    for k in 0..w.strands.len() {
+        let s = w.strands[k]
+        if s.gone || s.item != NONE { continue }
+        let same = NONE
+        for j in 0..w.strands.len() {
+            if w.strands[j].item == NONE || !w.strands[j].gone || kept.contains(j) || !same_track(s, w.strands[j]) { continue }
+            same = j
+            break
+        }
+        if same != NONE {
+            kept.insert(same)
+            if s.member { members.push(b.items[w.strands[same].item].uuid.clone()) }
+            continue
+        }
+        let like: Option<kicad_sexpr.Tree> = .None
+        for j in 0..w.strands.len() {
+            if w.strands[j].item == NONE || !w.strands[j].gone { continue }
+            like = trees.lookup(b.items[w.strands[j].item].uuid)
+            if like.is_some() { break }
+        }
+        let .Some(t) = like else { return false }
+        let id = std.Uuid.v4() catch { _ => { return false } }
+        let bent = !s.path.arcs.is_empty()
+        let parts: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom(if bent { "arc" } else { "segment" }), spot_text("start", s.path.first())]
+        if bent { parts.push(spot_text("mid", s.path.arcs[0].m)) }
+        parts.push(spot_text("end", s.path.last()))
+        parts.push(kicad_sexpr.atoms("width", [kicad_sexpr.unfixed(s.width, 6)]))
+        let rest = t.without(["start", "mid", "end", "width", "locked", "uuid", "tstamp"])
+        for i in 1..rest.parts().len() { parts.push(rest.parts()[i].clone()) }
+        parts.push(kicad_sexpr.strings("uuid", [id.text()]))
+        let made: kicad_sexpr.Tree = .List(move parts)
+        if s.member { members.push(id.text()) }
+        out.put.push(made.pretty_at(1).trim().clone())
+    }
+    for j in 0..w.strands.len() {
+        if w.strands[j].item != NONE && w.strands[j].gone && !kept.contains(j) { out.gone.push(b.items[w.strands[j].item].uuid.clone()) }
+    }
+    true
+}
+
+priv fn track_trees(raw: str) -> Map<str, kicad_sexpr.Tree> {
+    let out: Map<str, kicad_sexpr.Tree> = Map.new()
+    let nodes = kicad_sexpr.parse(raw) catch { kicad_sexpr.Bad { .. } => { return out } }
+    let j: u64 = 2
+    while j < nodes[0].after {
+        if nodes[j].list {
+            let h = raw[nodes[j + 1].start..nodes[j + 1].end]
+            if h == "segment" || h == "arc" {
+                let t = kicad_sexpr.build(raw, nodes, j)
+                out.insert(t.value("uuid", 0), t)
+            }
+        }
+        j = nodes[j].after
+    }
+    out
+}
+
+priv fn refused(why: str) -> Option<TuningChange> { .Some(TuningChange { why: why.clone() }) }
+
+const LOST: str = "The tracks no longer join the two ends of this tuning pattern, so it stays as it is. Delete the pattern and tune the track again."
+
+/// PCB_TUNING_PATTERN::Update, and ::Remove where `away` is set. `text` is the pattern as it is to be; the board has it
+/// as it was. Tracks that come out as they were keep their identity.
+pub fn tuning_update(mut b: pcbnew.board.Board, raw: str, project: str, dru: str, text: str, away: bool) -> Option<TuningChange> needs { std.sys.Random, std.tasks.Tasks } {
+    let t = kicad_sexpr.tree(text) catch { kicad_sexpr.Bad { .. } => { return .None } }
+    if !t.is("generated") || t.value("type", 0) != "tuning_pattern" { return .None }
+    let layer = pcbnew.board.layer_id(t.value("layer", 0))
+    let base = line_in(t, "base_line")
+    let mate_base = line_in(t, "base_line_coupled")
+    let mode = t.value("tuning_mode", 0)
+    let two = mode == "diff_pair"
+    if base.legs() == 0 || (two && mate_base.legs() == 0) { return refused("This tuning pattern does not say which line it was made from. Delete it and tune the track again.") }
+    let own: Map<str, bool> = Map.new()
+    let nets: Vec<u64> = []
+    if t.find("members") is .Some(m) { for i in 1..m.parts().len() { own.insert(m.arg(i - 1), true) } }
+    let last = t.value("last_netname", 0)
+    // The net that the pattern names comes first, then those of its tracks.
+    for i in 0..b.items.len() {
+        let it = b.items[i]
+        if !(it.kind is .Track | .Arc) || !own.contains(it.uuid) || nets.contains(it.net) { continue }
+        nets.push(it.net)
+    }
+    nets.sort_by { p, q => (b.nets[q].name == last).cmp(b.nets[p].name == last).then(p.cmp(q)) }
+    if nets.is_empty() { for i in 0..b.nets.len() { if b.nets[i].name == last { nets.push(i) } } }
+    let found: Option<(Web, Rope)> = .None
+    for net in nets {
+        let w = web_of(b, net, own)
+        if holding(b, w, base, layer, own) is .Some(r) {
+            found = .Some((move w, move r))
+            break
+        }
+    }
+    let trees = track_trees(raw)
+    let out = TuningChange {}
+    let members: Vec<str> = []
+
+    let .Some(got) = found else { return if away { recovered(b, trees, own, layer, base, mate_base, two, last) } else { refused(LOST) } }
+    let (w, r) = move got
+    let mate = NONE
+    if pcbnew.rules.mate_name(b.nets[w.net].name) is .Some(name) { for i in 0..b.nets.len() { if b.nets[i].name == name { mate = i } } }
+    let other = Web { net: NONE }
+    let other_rope = Rope {}
+    if mate != NONE && mode != "single" { other = web_of(b, mate, own) }
+    if two {
+        let .Some(q) = holding(b, other, mate_base, layer, own) else { return if away { recovered(b, trees, own, layer, base, mate_base, two, last) } else { refused(LOST) } }
+        other_rope = move q
+    }
+
+    if away {
+        for side in [false, true] {
+            if side && !two { continue }
+            let rope = if side { other_rope.clone() } else { r.clone() }
+            let line = if side { mate_base.clone() } else { base.clone() }
+            let .Some(p) = rope.path.parted(line.first(), line.last()) else { return refused(LOST) }
+            let all = p.pre.clone()
+            all.join(line)
+            all.join(p.post)
+            if side {
+                other.drop(rope)
+                let _ = other.lay(all.simple(), rope.width, rope.layer, false)
+            } else {
+                w.drop(rope)
+                let _ = w.lay(all.simple(), rope.width, rope.layer, false)
+            }
+        }
+        if !settle_web(b, w, trees, mut out, mut members) || !settle_web(b, other, trees, mut out, mut members) { return .None }
+        return .Some(move out)
+    }
+
+    let s = pcbnew.drc.prepare(mut b, project, dru)
+    let from = place_in(t, "origin")
+    let to = place_in(t, "end")
+    let x = nearest_item(w, r, from)
+    let y = if two { nearest_item(other, other_rope, from) } else { NONE }
+    if mode == "diff_pair_skew" {
+        let least = std.i64.MAX
+        for q in other.strands {
+            let d = off_track(q, from)
+            if d < least {
+                least = d
+                y = q.item
+            }
+        }
+    }
+    if x == NONE { return refused(LOST) }
+
+    let timing: Option<pcbnew.rules.Timing> = .None
+    let slot = if b.items[x].net < s.rules.nets.len() { s.rules.nets[b.items[x].net].timing } else { NONE }
+    if slot != NONE { timing = .Some(s.rules.timings[slot].clone()) }
+    let u = Tuner {
+        w: Weave {
+            least: nm(t, "min_amplitude") ?? 200000, most: nm(t, "max_amplitude") ?? 1000000, space: nm(t, "min_spacing") ?? 600000
+            round: t.value("rounded", 0) == "yes", radius: kicad_sexpr.fixed(t.value("corner_radius_percent", 0), 0) ?? 80
+            one_side: t.value("single_sided", 0) == "yes"
+            side: if t.value("initial_side", 0) == "left" { -1 } else if t.value("initial_side", 0) == "right" { 1 } else { 0 }
+            width: r.width, clearance: pcbnew.rules.find(s.rules, b, .Clearance, x, NONE, layer).min ?? r.width
+        }
+        layer, from, to, timing: .None, rate: 0.0, timed: t.value("is_time_domain", 0) == "yes"
+        length: goal_in(t, "target_length", ANY_LENGTH), length_time: goal_in(t, "target_delay", ANY_LENGTH)
+        skew: goal_in(t, "target_skew", ANY_SKEW), skew_time: goal(0, ANY_SKEW)
+        width: nm(t, "last_track_width") ?? 0, gap: nm(t, "last_diff_pair_gap") ?? 0
+        s: move s
+    }
+    if t.value("override_custom_rules", 0) != "yes" {
+        let kind: pcbnew.rules.Ct = if mode == "diff_pair_skew" { .Skew } else { .Length }
+        let f = pcbnew.rules.find(u.s.rules, b, kind, x, y, layer)
+        if f.any && f.severity != .Ignore {
+            u.timed = f.flags & 2 != 0
+            if f.rule != NONE && f.rule < u.s.rules.rules.len() { out.rule = u.s.rules.rules[f.rule].name.clone() }
+            let none = Goal { least: -LOOSE, best: 0, most: LOOSE }
+            if kind == .Skew {
+                if u.timed { u.skew_time = ruled(f, ANY_SKEW); u.skew = none } else { u.skew = ruled(f, ANY_SKEW); u.skew_time = none }
+            } else if u.timed { u.length_time = ruled(f, ANY_LENGTH); u.length = none } else { u.length = ruled(f, ANY_LENGTH); u.length_time = none }
+        } else if kind == .Length { if timing is .Some(q) { u.timed = q.timed } }
+    }
+    if u.timed {
+        if timing is .Some(q) { for e in q.rates { if e.0 == layer { u.rate = e.1.to_f64() } } }
+        // Without one KiCad leaves the pattern as it is too.
+        if u.rate <= 0.0 { return refused("This tuning pattern is tuned by delay, but the tuning profile of its net class has no delay for ${t.value("layer", 0)}. Enter one in Board Setup, or choose a length.") }
+        u.timing = move timing
+    }
+
+    // Ends too near to each other go back to where they were.
+    let line = r.path.parted(base.first(), base.last())
+    if line is .Some(p) {
+        let all = p.pre.clone()
+        all.join(base)
+        all.join(p.post)
+        let flat = all.simple()
+        u.from = flat.near(from)
+        u.to = flat.near(to)
+        if long(pcbnew.geom.sub(u.to, u.from)) < 100000.0 {
+            u.from = base.first()
+            u.to = base.last()
+        }
+    }
+    let gone: Vec<u64> = []
+    for k in r.of { gone.push(w.strands[k].item) }
+    for k in other_rope.of { gone.push(other.strands[k].item) }
+    let .Some(laid) = straighten(mut w, r, base, u.from, u.to, u.width) else { return refused(LOST) }
+    let (k, new_base) = move laid
+    u.from = new_base.first()
+    u.to = new_base.last()
+    let new_mate = Path {}
+    let j = NONE
+    if two {
+        let .Some(q) = straighten(mut other, other_rope, mate_base, u.from, u.to, u.width) else { return refused(LOST) }
+        j = q.0
+        new_mate = q.1.clone()
+    }
+    let trace = trace_of(b, x, w.strands[k].width)
+
+    if mode == "single" {
+        let now = w.span(b, u.s, k, u.timing.clone())
+        u.aim(now)
+        let g = u.length
+        u.single(mut b, mut w, k, now.long, g, gone, trace)
+        if u.width == 0 { u.width = trace.width }
+    } else {
+        let .Some(q) = beside(b, w, k, other) else { return refused("There is no track of the other net beside this one to tune with. The two nets of a pair end in +/- or P/N.") }
+        let gap = if q.1 < 0 { u.gap } else { q.1 }
+        if two {
+            let plus = pcbnew.parts.positive(b.nets[w.net].name)
+            let peer = trace_of(b, y, trace.width)
+            let done = if plus { u.pair(mut b, mut w, mut other, k, q.0, gap, gone, trace, peer) } else { u.pair(mut b, mut other, mut w, q.0, k, gap, gone, peer, trace) }
+            if !done { return refused("The two tracks of this pair do not run side by side here, so the tuning pattern stays as it is.") }
+            if u.width == 0 {
+                u.width = trace.width
+                u.gap = gap
+            }
+        } else {
+            let mine = w.span(b, u.s, k, u.timing.clone())
+            let theirs = other.span(b, u.s, q.0, u.timing.clone())
+            if u.timed {
+                let g = u.skew_time
+                let is_now = mine.long - theirs.long
+                let late = mine.late - theirs.late
+                let ask = [g.least, g.best, g.most]
+                let to_be: Vec<i64> = []
+                for v in ask { to_be.push(is_now + (if v > late { u.reach(v - late) } else { -u.reach(late - v) })) }
+                u.skew = Goal { least: to_be[0], best: to_be[1], most: to_be[2] }
+            }
+            // What hangs off the way counts for the net too. KiCad 10.99.0-bp.17.4 also takes the meanders for that.
+            let loose = std.num.max(0, whole_way(u.s, b, x) - (r.path.length() - straight_length(w, r)) - mine.long)
+            let g = Goal { least: theirs.long + u.skew.least - loose, best: theirs.long + u.skew.best - loose, most: theirs.long + u.skew.most - loose }
+            u.single(mut b, mut w, k, mine.long, g, gone, trace)
+            u.reached -= theirs.long
+            u.was -= theirs.long
+            if u.width == 0 { u.width = trace.width }
+        }
+    }
+    if !settle_web(b, w, trees, mut out, mut members) { return .None }
+    if two && !settle_web(b, other, trees, mut out, mut members) { return .None }
+
+    let next = t.clone()
+    let words: Vec<(str, str)> = [
+        ("initial_side", if u.w.side < 0 { "left" } else if u.w.side > 0 { "right" } else { "default" }), ("is_time_domain", if u.timed { "yes" } else { "no" })
+    ]
+    for v in words {
+        let quote = v.0 == "initial_side"
+        next = pcbnew.zone_board.with_child(next, v.0, if quote { kicad_sexpr.strings(v.0, [v.1.clone()]) } else { kicad_sexpr.atoms(v.0, [v.1.clone()]) })
+    }
+    for v in [("last_status", u.status.clone()), ("last_netname", b.nets[w.net].name.clone())] { next = pcbnew.zone_board.with_child(next, v.0, kicad_sexpr.strings(v.0, [v.1.clone()])) }
+    let sizes: Vec<(str, i64)> = [
+        ("last_track_width", u.width), ("last_diff_pair_gap", u.gap), ("last_tuning_length", u.reached)
+        ("target_length", u.length.best), ("target_length_min", u.length.least), ("target_length_max", u.length.most)
+        ("target_delay", u.length_time.best), ("target_delay_min", u.length_time.least), ("target_delay_max", u.length_time.most)
+        ("target_skew", u.skew.best), ("target_skew_min", u.skew.least), ("target_skew_max", u.skew.most)
+    ]
+    for v in sizes { next = pcbnew.zone_board.with_child(next, v.0, kicad_sexpr.atoms(v.0, [kicad_sexpr.unfixed(v.1, 6)])) }
+    next = pcbnew.zone_board.with_child(next, "origin", .List([kicad_sexpr.atom("origin"), spot_text("xy", u.from)]))
+    next = pcbnew.zone_board.with_child(next, "end", .List([kicad_sexpr.atom("end"), spot_text("xy", u.to)]))
+    next = pcbnew.zone_board.with_child(next, "base_line", line_text("base_line", new_base))
+    if two { next = pcbnew.zone_board.with_child(next, "base_line_coupled", line_text("base_line_coupled", new_mate)) }
+    members.sort_by { p, q => p.cmp(q) }
+    next = pcbnew.zone_board.with_child(next, "members", kicad_sexpr.strings("members", members))
+    let made = next.pretty_at(1).trim().clone()
+    out.bends = u.bends
+    out.status = u.status.clone()
+    out.reached = u.reached
+    out.was = u.was
+    out.goal = if mode == "diff_pair_skew" { u.skew.best } else { u.length.best }
+    if u.timed { out.late = if mode == "diff_pair_skew" { u.skew_time.best } else { u.length_time.best } }
+    if made != text.trim() || !out.put.is_empty() || !out.gone.is_empty() { out.pattern = move made }
+    .Some(move out)
+}
+
+/// How long the line is that the meanders were taken out of.
+priv fn straight_length(w: Web, r: Rope) -> i64 {
+    let sum: i64 = 0
+    // What was laid in its place comes after everything the board has.
+    for s in w.strands { if s.item == NONE { sum += s.path.length() } }
+    if sum == 0 { r.path.length() } else { sum }
+}
+
+/// PCB_TUNING_PATTERN::recoverBaseline: the pattern's own tracks go, and the line it was made from is laid.
+priv fn recovered(b: pcbnew.board.Board, trees: Map<str, kicad_sexpr.Tree>, own: Map<str, bool>, layer: u64, base: Path, mate_base: Path, two: bool, last: str) -> Option<TuningChange> needs { std.sys.Random } {
+    let out = TuningChange {}
+    let members: Vec<str> = []
+    let nets: Vec<u64> = []
+    for i in 0..b.nets.len() { if b.nets[i].name == last { nets.push(i) } }
+    if two { if pcbnew.rules.mate_name(last) is .Some(name) { for i in 0..b.nets.len() { if b.nets[i].name == name { nets.push(i) } } } }
+    for i in 0..nets.len() {
+        let w = web_of(b, nets[i], own)
+        let width: i64 = 0
+        for s in mut w.strands {
+            if !own.contains(b.items[s.item].uuid) || s.layer != layer { continue }
+            s.gone = true
+            if width == 0 || s.width < width { width = s.width }
+        }
+        if width == 0 { continue }
+        let _ = w.lay(if i == 0 { base.clone() } else { mate_base.clone() }, width, layer, false)
+        if !settle_web(b, w, trees, mut out, mut members) { return .None }
+    }
+    .Some(move out)
+}
+
+/// PCB_TUNING_PATTERN::CreateNew and initBaseLines: a pattern that is not on the board yet. `text` has its settings, the
+/// place on `track` where it starts and in `end` where the pointer is. Nothing is written yet; `pattern` comes back also
+/// where no meanders fit.
+pub fn tuning_begin(mut b: pcbnew.board.Board, raw: str, project: str, dru: str, text: str, track: str) -> Option<TuningChange> needs { std.sys.Random, std.tasks.Tasks } {
+    let t = kicad_sexpr.tree(text) catch { kicad_sexpr.Bad { .. } => { return .None } }
+    if !t.is("generated") || t.value("type", 0) != "tuning_pattern" { return .None }
+    let mode = t.value("tuning_mode", 0)
+    let x = NONE
+    for i in 0..b.items.len() { if b.items[i].uuid == track && b.items[i].kind is .Track | .Arc { x = i } }
+    if x == NONE { return refused("Click a track.") }
+    let taken: Map<str, bool> = Map.new()
+    for g in generated_in(raw) {
+        if g.value("type", 0) != "tuning_pattern" { continue }
+        if g.find("members") is .Some(m) { for i in 1..m.parts().len() { taken.insert(m.arg(i - 1), true) } }
+    }
+    let layer = pcbnew.drc.low(b.items[x].layers)
+    let net = b.items[x].net
+    let none: Map<str, bool> = Map.new()
+    let w = web_of(b, net, none)
+    let k = NONE
+    for i in 0..w.strands.len() { if w.strands[i].item == x { k = i } }
+    if k == NONE || b.nets[net].name.is_empty() { return refused("This track has no net, so it has no length to tune.") }
+    let r = w.rope(b, k, false)
+    if w.strands[k].held { return refused("This track is locked. Unlock it to tune it.") }
+    let pointer = place_in(t, "end")
+    let from = r.path.near(place_in(t, "origin"))
+    let to = r.path.near(pointer)
+    if from == to { return way_now(mut b, project, dru, w, k, mode, from) }
+    if taken.contains(track) { return refused("This track is part of a tuning pattern already. Change that pattern, or delete it first.") }
+    let .Some(line) = r.path.parted(from, to) else { return refused("Click a track.") }
+    if crosses(b, w, r, line.mid, taken) { return refused("There is another tuning pattern on the way. Stop before it.") }
+    let next = pcbnew.zone_board.with_child(t, "base_line", line_text("base_line", line.mid))
+    let i = line.mid.pts.len() - 1
+    let a = line.mid.pts[i - 1]
+    let z = line.mid.pts[i]
+    if mode != "single" {
+        let mate = mate_of(b, net)
+        if mate == NONE { return refused("${b.nets[net].name} is not one half of a differential pair. The two nets of a pair end in +/- or P/N.") }
+        let o = web_of(b, mate, none)
+        let j = strand_near(o, layer, from)
+        if j == NONE { return refused("${b.nets[mate].name} has no track on this layer to tune with.") }
+        if mode == "diff_pair" {
+            let q = o.rope(b, j, false)
+            if o.strands[j].held { return refused("The other track of this pair is locked. Unlock it to tune the pair.") }
+            let .Some(beside) = q.path.parted(q.path.near(from), q.path.near(to)) else { return refused("The two tracks of this pair do not run side by side here.") }
+            if beside.mid.legs() == 0 { return .Some(TuningChange {}) }
+            if crosses(b, o, q, beside.mid, taken) { return refused("There is another tuning pattern on the way. Stop before it.") }
+            next = pcbnew.zone_board.with_child(next, "base_line_coupled", line_text("base_line_coupled", beside.mid))
+            let off = pcbnew.geom.sub(beside.mid.last(), z)
+            a = pcbnew.geom.pt(a.x + off.x / 2, a.y + off.y / 2)
+            z = pcbnew.geom.pt(z.x + off.x / 2, z.y + off.y / 2)
+        }
+    }
+    let words: Vec<(str, str)> = [("layer", pcbnew.board.layer_name(layer)), ("initial_side", if turned_back(a, z, pointer) { "left" } else { "right" }), ("last_netname", b.nets[net].name.clone())]
+    for v in words { next = pcbnew.zone_board.with_child(next, v.0, kicad_sexpr.strings(v.0, [v.1.clone()])) }
+    let ends: Vec<(str, pcbnew.geom.P)> = [("origin", from), ("end", to)]
+    for v in ends { next = pcbnew.zone_board.with_child(next, v.0, .List([kicad_sexpr.atom(v.0), spot_text("xy", v.1)])) }
+    tuning_update(mut b, raw, project, dru, next.pretty_at(1).trim(), false)
+}
+
+/// The net that is the other half of a pair.
+priv fn mate_of(b: pcbnew.board.Board, net: u64) -> u64 {
+    if pcbnew.rules.mate_name(b.nets[net].name) is .Some(name) { for i in 0..b.nets.len() { if b.nets[i].name == name { return i } } }
+    NONE
+}
+priv fn strand_near(o: Web, layer: u64, from: pcbnew.geom.P) -> u64 {
+    let j = NONE
+    let least = std.i64.MAX
+    for i in 0..o.strands.len() {
+        if o.strands[i].layer != layer { continue }
+        let d = off_track(o.strands[i], from)
+        if d < least {
+            least = d
+            j = i
+        }
+    }
+    j
+}
+
+/// How long the way over a track is now, as it is measured to tune it, before any end is chosen: in `was`.
+priv fn way_now(mut b: pcbnew.board.Board, project: str, dru: str, w: Web, k: u64, mode: str, from: pcbnew.geom.P) -> Option<TuningChange> needs { std.tasks.Tasks } {
+    let s = pcbnew.drc.prepare(mut b, project, dru)
+    let out = TuningChange {}
+    out.was = w.span(b, s, k, .None).long
+    if mode == "single" { return .Some(move out) }
+    let net = b.items[w.strands[k].item].net
+    let mate = mate_of(b, net)
+    if mate == NONE { return refused("${b.nets[net].name} is not one half of a differential pair. The two nets of a pair end in +/- or P/N.") }
+    let none: Map<str, bool> = Map.new()
+    let o = web_of(b, mate, none)
+    let j = strand_near(o, w.strands[k].layer, from)
+    if j == NONE { return refused("${b.nets[mate].name} has no track on this layer to tune with.") }
+    let theirs = o.span(b, s, j, .None).long
+    out.was = if mode == "diff_pair" { std.num.max(out.was, theirs) } else { out.was - theirs }
+    .Some(move out)
+}
+
+/// Whether part of a line is a track of another pattern.
+priv fn crosses(b: pcbnew.board.Board, w: Web, r: Rope, mid: Path, taken: Map<str, bool>) -> bool {
+    for k in r.of {
+        let s = w.strands[k]
+        if s.item == NONE || !taken.contains(b.items[s.item].uuid) { continue }
+        if mid.passes(middle(s.path.first(), s.path.last()), 1) || mid.passes(s.path.first(), 1) && mid.passes(s.path.last(), 1) { return true }
+    }
+    false
+}
+
+priv fn generated_in(raw: str) -> Vec<kicad_sexpr.Tree> {
+    let out: Vec<kicad_sexpr.Tree> = []
+    let nodes = kicad_sexpr.parse(raw) catch { kicad_sexpr.Bad { .. } => { return out } }
+    let j: u64 = 2
+    while j < nodes[0].after {
+        if nodes[j].list && raw[nodes[j + 1].start..nodes[j + 1].end] == "generated" { out.push(kicad_sexpr.build(raw, nodes, j)) }
+        j = nodes[j].after
+    }
+    out
+}

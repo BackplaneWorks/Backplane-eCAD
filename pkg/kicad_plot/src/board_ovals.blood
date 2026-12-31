@@ -3,19 +3,81 @@ namespace kicad_plot
 
 fn is_oval_form(form: str) -> bool { form == "ellipse" || form == "ellipse_arc" }
 
+fn BoardPlot.becomes_oval(b: BoardPlot, i: u64, part: u64, form: str) -> bool {
+    if part >= b.parts.len() || (form != "circle" && form != "arc") { return false }
+    let axes = b.parts[part].axes
+    if axes.x == axes.y { return false }
+    if form == "circle" { return true }
+    let (a, m, e, _) = b.arc_of(i, 18446744073709551615)
+    !is_straight(a, m, e, whole_center(a, m, e))
+}
+
 /// The ellipse of a graphic where it lies on the board.
 fn BoardPlot.oval_of(b: BoardPlot, i: u64, part: u64) -> Oval {
     let open = b.d.name(i).ends_with("_arc")
     let angle = b.d.real(b.d.kid(i, "rotation_angle"), 0)
-    let s = 1.0
-    if part < b.parts.len() {
-        angle -= b.parts[part].angle
-        s = b.parts[part].scale
-    }
-    Oval {
-        center: b.placed(part, b.d.spot(i, "center")), major: scaled(b.d.length(i, "major_radius"), s), minor: scaled(b.d.length(i, "minor_radius"), s), turn: angle
+    let oval = Oval {
+        center: b.placed(part, b.d.spot(i, "center")), major: b.d.length(i, "major_radius"), minor: b.d.length(i, "minor_radius"), turn: angle
         from: b.d.real(b.d.kid(i, "start_angle"), 0), to: b.d.real(b.d.kid(i, "end_angle"), 0), open
     }
+    if part < b.parts.len() {
+        if b.d.name(i) == "fp_circle" {
+            let center = b.d.spot(i, "center")
+            let r = near(distance(center, b.d.spot(i, "end")))
+            oval = Oval { center: b.placed(part, center), major: r, minor: r, turn: 0.0 }
+        } else if b.d.name(i) == "fp_arc" {
+            let (a, m, e, center) = b.arc_of(i, 18446744073709551615)
+            let r = near(distance(center, a))
+            let (start, finish) = (bearing_of(center, a), bearing_of(center, e))
+            if turn(bearing_of(center, m) - start) > turn(finish - start) {
+                let swap = start
+                start = finish
+                finish = swap
+            }
+            // KiCad unwraps the end before exchanging the two axes.
+            if finish < start { finish += 360.0 }
+            oval = Oval { center: b.placed(part, center), major: r, minor: r, turn: 0.0,
+                from: start, to: finish, open: true }
+        }
+        oval = oval.stretched(b.parts[part].axes)
+        oval.turn -= b.parts[part].angle
+    }
+    oval
+}
+
+// Rotate the parameter axes until the two scaled radius vectors are
+// perpendicular. Shift both arc parameters to keep their endpoints fixed.
+fn Oval.stretched(o: Oval, axes: PlotAxes) -> Oval {
+    if axes.unit() { return o }
+    let e = o
+    let quarter = o.turn / 90.0
+    if axes.x == axes.y || quarter == std.f64.floor(quarter) {
+        let local = axes.rotated(o.turn)
+        e.major = scaled(o.major, local.x)
+        e.minor = scaled(o.minor, local.y)
+        return e
+    }
+    let (s, c) = std.f64.sin_cos(o.turn * RADIANS)
+    let (ux, uy) = (o.major.to_f64() * c * axes.x, o.major.to_f64() * s * axes.y)
+    let (vx, vy) = (-o.minor.to_f64() * s * axes.x, o.minor.to_f64() * c * axes.y)
+    let shift = 0.5 * std.f64.atan2(2.0 * (ux * vx + uy * vy), ux * ux + uy * uy - vx * vx - vy * vy)
+    let (sn, cs) = std.f64.sin_cos(shift)
+    let (x, y) = (cs * ux + sn * vx, cs * uy + sn * vy)
+    let (dx, dy) = (cs * vx - sn * ux, cs * vy - sn * uy)
+    e.major = near(std.f64.sqrt(x * x + y * y))
+    e.minor = near(std.f64.sqrt(dx * dx + dy * dy))
+    e.turn = std.f64.atan2(y, x) / RADIANS
+    e.from -= shift / RADIANS
+    e.to -= shift / RADIANS
+    e
+}
+
+test "an unequal stretch preserves the two ends of a tilted ellipse arc" {
+    let o = Oval { center: P { x: 0, y: 0 }, major: 3000000, minor: 1000000, turn: 32.0, open: true, from: 17.0, to: 155.0 }
+    let e = o.stretched(PlotAxes { x: 2.0, y: 0.5 })
+    let (a, b) = e.ends()
+    assert distance(a, scaled_pt(o.ends().0, PlotAxes { x: 2.0, y: 0.5 })) <= 2.0
+    assert distance(b, scaled_pt(o.ends().1, PlotAxes { x: 2.0, y: 0.5 })) <= 2.0
 }
 
 /// The lines around it.
@@ -118,4 +180,33 @@ test "dashes go around an ellipse once" {
     for s in out { long += distance(s.a, s.b) }
     // Two thirds of the 25,527 around it.
     assert long > 16900.0 && long < 17600.0
+}
+
+test "a footprint circle and reversed half arc become ellipses before rotation" {
+    provide { std.sys.MemFs() } {
+        let src = r#"(kicad_pcb (version 20261031) (layers (0 "F.Cu" signal) (5 "F.SilkS" user))
+            (footprint "ring" (layer "F.Cu") (transform (translate 10 20) (rotate 90) (scale 2 3))
+                (fp_circle (center 0 0) (end 1 0) (stroke (width 0.1) (type solid)) (layer "F.SilkS"))
+                (fp_arc (start -1 0) (mid 0 1) (end 1 0) (stroke (width 0.1) (type solid)) (layer "F.SilkS"))))"#
+        let b = board_from(src, "/ring.kicad_pcb", BoardOptions {})?
+        let i = b.parts[0].shapes[0].node
+        let j = b.parts[0].shapes[1].node
+        assert b.becomes_oval(i, 0, "circle") && b.becomes_oval(j, 0, "arc")
+        let ring = b.oval_of(i, 0).box()
+        assert ring.w == 6000000 && ring.h == 4000000
+        let half = b.oval_of(j, 0)
+        let (first, last) = half.ends()
+        assert is_at(first, P { x: 10000000, y: 18000000 })
+        assert is_at(last, P { x: 10000000, y: 22000000 })
+        let arc = box_around(half.points(b.error))
+        assert arc.x == 10000000 && arc.y == 18000000 && arc.w == 3000000 && arc.h == 4000000
+        // Oval.box rounds floating extrema outwards, unlike the plotted vertices.
+        let bounds = half.box()
+        assert bounds.x <= arc.x && bounds.x >= arc.x - 1
+        assert bounds.y <= arc.y && bounds.y >= arc.y - 1
+        assert bounds.right() >= arc.right() && bounds.right() <= arc.right() + 1
+        assert bounds.bottom() >= arc.bottom() && bounds.bottom() <= arc.bottom() + 1
+        let page = b.page([[F_SILK]], "F.SilkS", 1, 1)?
+        assert !page.ops.is_empty()
+    }
 }

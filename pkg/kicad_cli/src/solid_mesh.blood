@@ -23,7 +23,14 @@ priv fn walked(s: kicad_geom.stack.Shape, k: u64, off: f64) -> Vec<Dot> {
     let e = s.edges[k]
     let (a, b) = (s.spots[e.a], s.spots[e.b])
     let out = [Dot { x: a.x, y: a.y, z: a.z }]
-    if e.side.turn != 0 {
+    if e.trim is .Some(c) {
+        // Share the same samples between the bore and the conical patch.
+        let n = if e.side.turn == 0 { 24u64 } else { pieces_of(kicad_geom.stack.sweep(e.side),e.side.r,off) }
+        for i in 1..n {
+            let (x,y) = kicad_geom.stack.along(e.side, i.to_f64()/n.to_f64())
+            out.push(Dot { x,y,z: c.height(x,y) })
+        }
+    } else if e.side.turn != 0 {
         let n = pieces_of(kicad_geom.stack.sweep(e.side), e.side.r, off)
         for i in 1..n {
             let (x, y) = kicad_geom.stack.along(e.side, i.to_f64() / n.to_f64())
@@ -168,9 +175,30 @@ priv fn Drawing.strip(mut d: Drawing, s: kicad_geom.stack.Shape, f: kicad_geom.s
     for ring in f.loops { for (k, _ahead) in ring { if !s.edges[k].upright || f.grow != 0.0 { for p in walks[k] { low = std.f64.min(low, p.z); high = std.f64.max(high, p.z) } } } }
     let foot: Vec<Dot> = []
     let head: Vec<Dot> = []
-    for ring in f.loops { for (k, _ahead) in ring {
+    for ring in f.loops { for (k, ahead) in ring {
         let e = s.edges[k]
         if e.upright { continue }
+        if e.trim is .Some(c) {
+            // Around the cone and around the slot end the very same edge
+            // has different angular coordinates and lies on opposite rows.
+            let side = e.side
+            let cross = (side.ax-c.x)*(side.by-c.y) - (side.ay-c.y)*(side.bx-c.x)
+            let below = if f.grow != 0.0 { (cross < 0.0) == ahead } else { c.grow < 0.0 }
+            for q in walks[k] {
+                let angle = std.f64.atan2(q.y - f.side.cy, q.x - f.side.cx)
+                while angle < from - 0.0000001 { angle += ROUND }
+                while angle > to + 0.0000001 { angle -= ROUND }
+                // A trimmed outer edge may end exactly at the periodic seam.
+                // Use the same branch as the interior of that segment.
+                if f.grow != 0.0 && kicad_geom.stack.is_whole(f.side) && std.f64.abs(angle-from) < 1e-7 {
+                    let middle = walks[k][walks[k].len()/2]
+                    if middle.y < f.side.cy { angle = to }
+                }
+                let dot = Dot { t: angle, ..q }
+                if below { foot.push(dot) } else { head.push(dot) }
+            }
+            continue
+        }
         let z = walks[k][0].z
         if z != low && z != high { return false }
         let (p, q) = around(e.side)
@@ -204,6 +232,14 @@ priv fn Drawing.strip(mut d: Drawing, s: kicad_geom.stack.Shape, f: kicad_geom.s
         let (p, q, r) = if below { (left[i], left[i + 1], right[j]) } else { (left[i], right[j + 1], right[j]) }
         if below { i += 1 } else { j += 1 }
         if f.grow != 0.0 && (below && a[0].x == f.side.cx && a[0].y == f.side.cy || !below && b[0].x == f.side.cx && b[0].y == f.side.cy) { continue }
+        if f.grow != 0.0 && !kicad_geom.stack.is_whole(f.side) {
+            let same = false
+            for (u,v) in [(p,q),(p,r),(q,r)] {
+                let (a,b) = (u.to_u64()*3,v.to_u64()*3)
+                if d.spots[a] == d.spots[b] && d.spots[a+1] == d.spots[b+1] && d.spots[a+2] == d.spots[b+2] { same = true }
+            }
+            if same { continue }
+        }
         d.corners.push(p)
         d.corners.push(if out > 0.0 { q } else { r })
         d.corners.push(if out > 0.0 { r } else { q })
@@ -216,6 +252,68 @@ priv fn around(s: kicad_geom.arcs.Side) -> (f64, f64) {
     let (x, y) = if s.turn > 0 { (s.ax, s.ay) } else { (s.bx, s.by) }
     let from = std.f64.atan2(y - s.cy, x - s.cx)
     (from, from + std.f64.abs(kicad_geom.stack.sweep(s)))
+}
+
+priv fn vertex_key(x: f32, y: f32, z: f32) -> (u32,u32,u32) {
+    (std.f32.to_bits(x), std.f32.to_bits(y), std.f32.to_bits(z))
+}
+
+// Polygon simplification can omit a short arc at the mouth of a slot or
+// intermediate heights on a vertical edge. Split the triangle on its
+// boundary so that its neighbor uses exactly the same segments.
+priv fn Drawing.split_edge(mut d: Drawing, a: u32, b: u32, point: Dot) -> Option<u32> {
+    for i in 0..d.corners.len()/3 {
+        for j in 0..3 {
+            let k = i*3+j
+            let next = i*3+(j+1)%3
+            let (u,v) = (d.corners[k],d.corners[next])
+            if !(u == a && v == b || u == b && v == a) { continue }
+            let third = d.corners[i*3+(j+2)%3]
+            let m = u.to_u64()*3
+            let normal = [d.turns[m].to_f64(),-d.turns[m+2].to_f64(),d.turns[m+1].to_f64()]
+            let id = d.dot(point.x,point.y,point.z,normal)
+            d.corners[next] = id
+            d.corners.push(id)
+            d.corners.push(v)
+            d.corners.push(third)
+            return .Some(id)
+        }
+    }
+    .None
+}
+
+priv fn Drawing.share_boundary(mut d: Drawing, f: kicad_geom.stack.Face, walks: [Vec<Dot>]) {
+    if d.corners.is_empty() { return }
+    let used: Map<(u32,u32,u32),u32> = Map.new()
+    for n in d.corners {
+        let i = n.to_u64()*3
+        used.insert(vertex_key(d.spots[i],d.spots[i+1],d.spots[i+2]),n)
+    }
+    for ring in f.loops {
+        let start: Option<u32> = .None
+        let previous = 0u32
+        let pending: Vec<Dot> = []
+        let prefix: Vec<Dot> = []
+        for (k,ahead) in ring {
+            let last = walks[k].len()-1
+            for i in 0..last {
+                let p = walks[k][if ahead { i } else { last-i }]
+                let key = vertex_key((p.x*0.001).to_f32(),(p.z*0.001).to_f32(),(-p.y*0.001).to_f32())
+                let .Some(id) = used.lookup(key) else {
+                    if start is .None { prefix.push(p) } else { pending.push(p) }
+                    continue
+                }
+                if start is .None { start = .Some(id) }
+                for q in pending { previous = d.split_edge(previous,id,q) ?? previous }
+                pending.truncate(0)
+                previous = id
+            }
+        }
+        if start is .Some(id) {
+            pending.append_move(prefix)
+            for q in pending { previous = d.split_edge(previous,id,q) ?? previous }
+        }
+    }
 }
 
 priv fn prim(move d: Drawing, l: Look) -> kicad_cli.models3d_glb.GlbPrim {
@@ -232,6 +330,7 @@ pub fn meshes(all: [Product], stem: str) -> Option<Vec<(str, Vec<kicad_cli.model
     for p in all {
         let s = p.shape
         let walks = all_walks(s)
+        let trimmed = s.edges.any({ e => e.trim is .Some(_) })
         let prims: Vec<kicad_cli.models3d_glb.GlbPrim> = []
         for f in s.faces {
             let d = Drawing {}
@@ -258,6 +357,7 @@ pub fn meshes(all: [Product], stem: str) -> Option<Vec<(str, Vec<kicad_cli.model
                 let z = walks[f.loops[0][0].0][0].z
                 if !d.flat(move rings, as_is, if f.flat { Plane.Level(z, f.up) } else { Plane.Wall(f.side.ax, f.side.ay, dx, dy) }) { return .None }
             }
+            if trimmed { d.share_boundary(f,walks) }
             prims.push(prim(move d, p.look))
         }
         out.push(("${stem}_${p.tail}", move prims))

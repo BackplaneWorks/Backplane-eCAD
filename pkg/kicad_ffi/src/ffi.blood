@@ -82,6 +82,9 @@ priv struct Session {
     may_have_drops: bool = false
     /// The revision `scene` shows.
     shown: u64 = 0
+    /// The project and path of the copy of the sheet that `scene` shows.
+    copy_project: str = ""
+    copy_path: str = ""
 }
 
 /// One open transaction. Any number may be open at once, one or more per
@@ -234,7 +237,7 @@ priv fn refresh(mut s: Session) -> bool {
         return false
     }
     if s.scene.kind == kicad_scene.BOARD && s.scene.version < 20200922 { t = kicad_cli.plot.known_layers(t) }
-    let next = try { kicad_scene.build(move t)? } catch {
+    let next = try { kicad_scene.build_copy(move t, s.copy_project, s.copy_path)? } catch {
         kicad_sexpr.Bad { at } => {
             s.error = "edited document fails to parse at byte $at"
             return false
@@ -245,6 +248,26 @@ priv fn refresh(mut s: Session) -> bool {
     s.shown = seq
     s.fresh = true
     true
+}
+
+@derive(std.Json)
+priv struct ShowCopyRequest {
+    project: str
+    sheet_path: str
+}
+
+/// Show this copy of a schematic sheet. The document stays as it is; the scene is built again only
+/// when some symbol has another unit in some copy.
+priv fn show_copy(mut s: Session, input: str, mut out: [u8], mut needed: u64) -> i32 {
+    if s.scene.kind != kicad_scene.SCHEMATIC { return E_INVALID }
+    let ask = std.json.decode<ShowCopyRequest>(input) catch { _ => return E_PARSE }
+    let code = copy_bytes(r#"{"ok":true}"#, mut out, mut needed)
+    if code == OK && (ask.project != s.copy_project || ask.sheet_path != s.copy_path) {
+        s.copy_project = ask.project.clone()
+        s.copy_path = ask.sheet_path.clone()
+        if s.scene.by_copy { s.fresh = false }
+    }
+    code
 }
 
 priv fn copy_bytes(src: [u8], mut out: [u8], mut needed: u64) -> i32 {

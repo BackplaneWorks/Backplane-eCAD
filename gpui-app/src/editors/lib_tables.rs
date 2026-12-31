@@ -72,12 +72,16 @@ fn global(file: &str) -> Result<PathBuf, String> {
     if let Some(p) = globals(file).into_iter().next() {
         return Ok(p);
     }
+    Ok(settings_folder()?.join("10.0").join(file))
+}
+/// Where KiCad keeps its settings, with a folder for each version.
+pub(super) fn settings_folder() -> Result<PathBuf, String> {
     let var = |k: &str| {
         std::env::var_os(k)
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
     };
-    let base = var("KICAD_CONFIG_HOME")
+    var("KICAD_CONFIG_HOME")
         .or_else(|| match HostPlatform::current() {
             HostPlatform::Linux => var("XDG_CONFIG_HOME")
                 .or_else(|| Some(var("HOME")?.join(".config")))
@@ -87,8 +91,7 @@ fn global(file: &str) -> Result<PathBuf, String> {
                 .map(|d| d.join("kicad")),
             HostPlatform::MacOs => Some(var("HOME")?.join("Library/Preferences/kicad")),
         })
-        .ok_or("Cannot find the KiCad settings folder")?;
-    Ok(base.join("10.0").join(file))
+        .ok_or_else(|| "Cannot find the KiCad settings folder".into())
 }
 
 // Keep variable references intact in the file. Expand only for discovery and the preview.

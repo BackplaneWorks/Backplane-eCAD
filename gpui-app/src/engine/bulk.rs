@@ -117,6 +117,7 @@ pub struct NetSizes {
     /// Size and drill.
     pub via: Option<(f64, f64)>,
     pub micro: Option<(f64, f64)>,
+    pub clearance: Option<f64>,
 }
 
 /// Custom `.kicad_dru` rule subset relevant to `Edit Tracks & Vias` ("as the net class has it").
@@ -1044,7 +1045,7 @@ impl Doc {
         let project = path.with_extension("kicad_pro");
         let Ok(text) = std::fs::read(&project) else {
             // A board on its own has KiCad's built-in class.
-            let class = NetSizes { class: "Default".into(), width: Some(0.2), via: Some((0.6, 0.3)), micro: Some((0.3, 0.1)) };
+            let class = NetSizes { class: "Default".into(), width: Some(0.2), via: Some((0.6, 0.3)), micro: Some((0.3, 0.1)), clearance: Some(0.2) };
             return Ok(nets.into_iter().map(|net| (net, class.clone())).collect());
         };
         let text: Value = serde_json::from_slice(&text).map_err(|e| format!("The project file is damaged: {e}"))?;
@@ -1060,7 +1061,7 @@ impl Doc {
             let size = |k: &str| found[k].as_i64().filter(|v| *v > 0).map(mm);
             let class = found["primary"].as_str().unwrap_or("Default").to_owned();
             let via = size("via_diameter_nm").zip(size("via_drill_nm"));
-            out.insert(net, NetSizes { width: size("track_width_nm"), via, micro: micro(&class), class });
+            out.insert(net, NetSizes { width: size("track_width_nm"), via, micro: micro(&class), clearance: size("clearance_nm"), class });
         }
         Ok(out)
     }

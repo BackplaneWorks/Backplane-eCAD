@@ -1,18 +1,17 @@
 //! Pin / Unpin Library (`common.Control.pinLibrary`, `common.Control.unpinLibrary`,
 //! `library_editor_control.cpp:190-240`, `project.cpp:340-400`).
 //!
-//! Persists pinned symbol/footprint library nicknames in KiCad's settings files:
+//! Persists and reads pinned symbol/footprint library nicknames in KiCad's settings files:
 //! - Active `.kicad_pro` (`libraries.pinned_symbol_libs` / `libraries.pinned_footprint_libs`),
 //!   only when a project is open
 //! - `kicad_common.json` (`session.pinned_symbol_libs` / `session.pinned_fp_libs`)
 //!
-//! Note: this updates KiCad's pinned-library settings on disk; GPUI does not yet re-sort its
-//! library tree by `pinned_*`.
+//! `SymbolBrowserState` reads these pinned lists to sort pinned libraries first.
 
 use super::*;
 use crate::editors::lib_tables;
 use crate::editors::sexpr::{self, Sexpr};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -513,14 +512,19 @@ impl KicadBloodPane {
         };
         let symbols = mode == EditorMode::Symbol;
         let table_name = if symbols { "sym-lib-table" } else { "fp-lib-table" };
-        // Only write to the actively opened project (never climb ancestor folders to an
-        // unrelated `.kicad_pro`, matching KiCad's `PROJECT::PinLibrary`).
-        let project_file = self
-            .project
-            .read(cx)
-            .project()
-            .map(|p| p.file.clone())
-            .filter(|p| p.is_file());
+        // Prefer the project file captured when the library editor was opened from a design
+        // (`Edit in Library`, including `None` for a standalone schematic/board) so switching
+        // between projects never writes to a stale `self.project`.
+        let active_lib_id = self.libraries.get(&mode).map(Entity::entity_id);
+        let project_file = match active_lib_id.and_then(|id| self.library_project.get(&id)) {
+            Some(p) => p.as_ref().filter(|p| p.is_file()).cloned(),
+            None => self
+                .project
+                .read(cx)
+                .project()
+                .map(|p| p.file.clone())
+                .filter(|p| p.is_file()),
+        };
         let project_dir = project_file
             .as_deref()
             .and_then(Path::parent)
@@ -561,6 +565,16 @@ impl KicadBloodPane {
             common_path.as_deref(),
         ) {
             Ok(outcome) => {
+                if symbols {
+                    let browser_pro = self.schematic_project_file();
+                    self.symbol_browser.set_pinned(
+                        crate::editors::symbol_browser::read_pinned_libraries(
+                            browser_pro.as_deref(),
+                            common_path.as_deref(),
+                            true,
+                        ),
+                    );
+                }
                 if outcome.pro_changed {
                     self.project_written(cx);
                 }
@@ -594,6 +608,11 @@ mod tests {
     use core::prelude::v1::test;
     use super::*;
 
+    /// A path as KiCad writes it into a library table: a quoted backslash is doubled.
+    fn uri(path: &Path) -> String {
+        path.display().to_string().replace('\\', "\\\\")
+    }
+
     #[test]
     fn resolves_nickname_and_blocks_shadowed_global_or_stem() {
         let dir = tempfile::tempdir().unwrap();
@@ -620,7 +639,7 @@ mod tests {
             &proj_fp_table,
             format!(
                 "(fp_lib_table (version 7)\n  (lib (name \"Local\") (type \"KiCad\") (uri \"{}\") (options \"\") (descr \"\"))\n)\n",
-                a_dir.join("Local.pretty").display()
+                uri(&a_dir.join("Local.pretty"))
             ),
         )
         .unwrap();
@@ -629,8 +648,8 @@ mod tests {
             &global_fp_with_alias,
             format!(
                 "(fp_lib_table (version 7)\n  (lib (name \"Local\") (type \"KiCad\") (uri \"{}\") (options \"\") (descr \"\"))\n  (lib (name \"Visible\") (type \"KiCad\") (uri \"{}\") (options \"\") (descr \"\"))\n)\n",
-                b_dir.join("Local.pretty").display(),
-                b_dir.join("Local.pretty").display()
+                uri(&b_dir.join("Local.pretty")),
+                uri(&b_dir.join("Local.pretty"))
             ),
         )
         .unwrap();
@@ -652,7 +671,7 @@ mod tests {
             &global_fp_shadowed_only,
             format!(
                 "(fp_lib_table (version 7)\n  (lib (name \"Local\") (type \"KiCad\") (uri \"{}\") (options \"\") (descr \"\"))\n)\n",
-                b_dir.join("Local.pretty").display()
+                uri(&b_dir.join("Local.pretty"))
             ),
         )
         .unwrap();
@@ -678,7 +697,7 @@ mod tests {
             &proj_sym_disabled,
             format!(
                 "(sym_lib_table (version 7)\n  (lib (name \"Local\") (type \"KiCad\") (uri \"{}\") (options \"\") (descr \"\") (disabled))\n)\n",
-                sym_a.display()
+                uri(&sym_a)
             ),
         )
         .unwrap();
@@ -687,8 +706,8 @@ mod tests {
             &global_sym_alias,
             format!(
                 "(sym_lib_table (version 7)\n  (lib (name \"Local\") (type \"KiCad\") (uri \"{}\") (options \"\") (descr \"\"))\n  (lib (name \"Visible\") (type \"KiCad\") (uri \"{}\") (options \"\") (descr \"\"))\n)\n",
-                sym_b.display(),
-                sym_b.display()
+                uri(&sym_b),
+                uri(&sym_b)
             ),
         )
         .unwrap();
@@ -838,6 +857,29 @@ mod tests {
         assert!(
             update_pinned_list_json(bad, "libraries", "pinned_symbol_libs", "Device", true).is_err()
         );
+
+        // read_pinned_libraries unions project + common settings for symbols and footprints.
+        let pro_read = dir.path().join("read.kicad_pro");
+        let common_read = dir.path().join("read_common.json");
+        std::fs::write(
+            &pro_read,
+            r#"{"libraries": {"pinned_symbol_libs": ["ProjSym"], "pinned_footprint_libs": ["ProjFp"]}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &common_read,
+            r#"{"session": {"pinned_symbol_libs": ["GlobalSym", "ProjSym"], "pinned_fp_libs": ["GlobalFp"]}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            crate::editors::symbol_browser::read_pinned_libraries(Some(&pro_read), Some(&common_read), true),
+            BTreeSet::from(["GlobalSym".into(), "ProjSym".into()])
+        );
+        assert_eq!(
+            crate::editors::symbol_browser::read_pinned_libraries(Some(&pro_read), Some(&common_read), false),
+            BTreeSet::from(["GlobalFp".into(), "ProjFp".into()])
+        );
+        assert!(crate::editors::symbol_browser::read_pinned_libraries(Some(&dir.path().join("missing.kicad_pro")), None, true).is_empty());
     }
 
     #[test]
@@ -859,7 +901,7 @@ mod tests {
             &nested_table,
             format!(
                 "(sym_lib_table (version 7)\n  (lib (name \"Device\") (type \"KiCad\") (uri \"{}\") (options \"\") (descr \"\"))\n)\n",
-                stock_dev.display()
+                uri(&stock_dev)
             ),
         )
         .unwrap();
@@ -868,7 +910,7 @@ mod tests {
             &global_table,
             format!(
                 "(sym_lib_table (version 7)\n  (lib (name \"KiCad\") (type \"Table\") (uri \"{}\") (options \"\") (descr \"\"))\n)\n",
-                nested_table.display()
+                uri(&nested_table)
             ),
         )
         .unwrap();
@@ -895,7 +937,7 @@ mod tests {
             &cyclic,
             format!(
                 "(sym_lib_table (version 7)\n  (lib (name \"Loop\") (type \"Table\") (uri \"{}\") (options \"\") (descr \"\"))\n)\n",
-                cyclic.display()
+                uri(&cyclic)
             ),
         )
         .unwrap();
@@ -919,8 +961,8 @@ mod tests {
             &global_override,
             format!(
                 "(sym_lib_table (version 7)\n  (lib (name \"KiCad\") (type \"Table\") (uri \"{}\") (options \"\") (descr \"\"))\n  (lib (name \"Device\") (type \"KiCad\") (uri \"{}\") (options \"\") (descr \"\"))\n)\n",
-                nested_table.display(),
-                other_dev.display()
+                uri(&nested_table),
+                uri(&other_dev)
             ),
         )
         .unwrap();
@@ -947,7 +989,7 @@ mod tests {
             sub.join("two"),
             format!(
                 "(sym_lib_table (version 7)\n  (lib (name \"DeepNick\") (type \"KiCad\") (uri \"{}\") (options \"\") (descr \"\"))\n)\n",
-                deep_sym.display()
+                uri(&deep_sym)
             ),
         )
         .unwrap();
@@ -960,7 +1002,7 @@ mod tests {
             proj.join("extra-table"),
             format!(
                 "(sym_lib_table (version 7)\n  (lib (name \"ProjNick\") (type \"KiCad\") (uri \"{}\") (options \"\") (descr \"\"))\n)\n",
-                proj_sym.display()
+                uri(&proj_sym)
             ),
         )
         .unwrap();
@@ -986,7 +1028,7 @@ mod tests {
             &shared_inc,
             format!(
                 "(sym_lib_table (version 7)\n  (lib (name \"Device\") (type \"KiCad\") (uri \"{}\") (options \"\") (descr \"\"))\n)\n",
-                stock_dev.display()
+                uri(&stock_dev)
             ),
         )
         .unwrap();
@@ -995,8 +1037,8 @@ mod tests {
             &global_reinc,
             format!(
                 "(sym_lib_table (version 7)\n  (lib (name \"Stock\") (type \"Table\") (uri \"{}\") (options \"\") (descr \"\"))\n  (lib (name \"Device\") (type \"KiCad\") (uri \"{}\") (options \"\") (descr \"\"))\n)\n",
-                shared_inc.display(),
-                other_dev.display()
+                uri(&shared_inc),
+                uri(&other_dev)
             ),
         )
         .unwrap();
@@ -1005,7 +1047,7 @@ mod tests {
             &proj_reinc,
             format!(
                 "(sym_lib_table (version 7)\n  (lib (name \"Stock\") (type \"Table\") (uri \"{}\") (options \"\") (descr \"\"))\n)\n",
-                shared_inc.display()
+                uri(&shared_inc)
             ),
         )
         .unwrap();
@@ -1037,7 +1079,7 @@ mod tests {
             &wrong_kind,
             format!(
                 "(fp_lib_table (version 7)\n  (lib (name \"Device\") (type \"KiCad\") (uri \"{}\") (options \"\") (descr \"\"))\n)\n",
-                stock_dev.display()
+                uri(&stock_dev)
             ),
         )
         .unwrap();

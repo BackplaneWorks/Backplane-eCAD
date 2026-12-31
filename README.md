@@ -1,9 +1,9 @@
-# KiCad Blood
+# Backplane-eCAD
 
-**Experimental.** KiCad Blood is not a replacement for KiCad yet. Keep regular KiCad installed, use it
+**Experimental.** Backplane-eCAD is not a replacement for KiCad yet. Keep regular KiCad installed, use it
 for production boards, and check anything you send to a fab against its output.
 
-KiCad Blood is a port of KiCad's board and schematic engine from C++ to the Blood programming
+Backplane-eCAD is a port of KiCad's board and schematic engine from C++ to the Blood programming
 language, with a desktop editor written in Rust on GPUI. It opens and saves KiCad 10 files, runs ERC and DRC,
 exports fabrication files and answers KiCad's IPC API. [Backplane](https://github.com/BackplaneWorks/Backplane)
 uses it as an experimental KiCad engine.
@@ -53,7 +53,7 @@ build/blood-kicad-cli pcb export gerbers -o gerbers/ board.kicad_pcb
 To build and start the editor, from the top of the checkout:
 
 ```sh
-export BACKPLANE_KICAD_BLOOD="$PWD"      # where the editor finds build/blood-kicad-cli
+export BACKPLANE_ECAD="$PWD"             # where the editor finds build/blood-kicad-cli
 cargo run --release --manifest-path gpui-app/Cargo.toml -- board.kicad_pcb
 ```
 
@@ -82,4 +82,4 @@ A save replaces only the items you edited and leaves the rest of the file's text
 ## License
 
 GPL-3.0-or-later. See [LICENSE](LICENSE), and [LICENSE.README](LICENSE.README) for the code and data that come
-from KiCad and other projects. KiCad Blood is not part of KiCad and is not endorsed by the KiCad project.
+from KiCad and other projects. Backplane-eCAD is not part of KiCad and is not endorsed by the KiCad project.

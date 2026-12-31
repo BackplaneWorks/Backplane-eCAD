@@ -75,10 +75,13 @@ pub(super) fn default_kicad10_3dmodel_dir_for(
     crate::editors::symbol_browser::library_folders_for("3DMODEL", platform, &filtered, runtimes)
         .into_iter()
         .find(|p| p.is_dir())
-        .map(|p| p.to_string_lossy().into_owned())
+        .map(|p| {
+            let normalized: PathBuf = p.components().collect();
+            normalized.to_string_lossy().into_owned()
+        })
 }
 
-pub(super) fn default_kicad10_3dmodel_dir() -> Option<String> {
+pub(crate) fn default_kicad10_3dmodel_dir() -> Option<String> {
     default_kicad10_3dmodel_dir_for(
         crate::editors::symbol_browser::HostPlatform::current(),
         &|k| std::env::var(k).ok(),
@@ -88,7 +91,7 @@ pub(super) fn default_kicad10_3dmodel_dir() -> Option<String> {
 
 /// Resolve a 3D model environment variable with KiCad's built-in `KICAD10_3DMODEL_DIR` default
 /// and legacy `KICAD6..9_3DMODEL_DIR` / `KISYS3DMOD` fallback (`common.cpp:596`).
-pub(super) fn resolve_3d_env_var(
+pub(crate) fn resolve_3d_env_var(
     var: &str,
     default_3d_dir: Option<&str>,
     base_lookup: &dyn Fn(&str) -> Option<String>,
@@ -309,7 +312,7 @@ pub(super) fn collect_3d_search_dirs(
 }
 
 /// Expand `${VAR}` and `$(VAR)` tokens using `project_dir` (for `KIPRJMOD`) and `env_lookup`.
-fn expand_env_str(
+pub(crate) fn expand_env_str(
     raw: &str,
     project_dir: Option<&Path>,
     env_lookup: &dyn Fn(&str) -> Option<String>,

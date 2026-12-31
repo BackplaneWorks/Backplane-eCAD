@@ -240,9 +240,9 @@ fn cut_ending(name: str) -> str {
 
 /// Reads the project of a root sheet. `texts` are unsaved files by path.
 fn open(root: str, texts: Map<str, str>) -> Book needs { std.sys.Fs } fails { Refused } {
-    let top = std.path.normalize(root)
+    let top = kicad_sexpr.normalize_file(root)
     let dir = std.path.parent(top) catch { _ => "." }
-    let pro = "$dir/${stem(top)}.kicad_pro"
+    let pro = kicad_sexpr.join_file(dir, "${stem(top)}.kicad_pro")
     let settings = eeschema.erc.Settings.new()
     if text_of(pro, texts) is .Some(text) {
         settings = eeschema.erc.Settings.parse(text) catch { std.json.Bad { .. } => { fail no("'$pro' is not valid JSON") } }
@@ -391,7 +391,7 @@ fn Book.reach(mut b: Book, at: u64, path: str, page: str, human: str, above: Vec
         if p.0 != q.0 { p.0.cmp(q.0) } else if p.1 != q.1 { p.1.cmp(q.1) } else { p.2.cmp(q.2) }
     }
     for s in sheets {
-        let file = eeschema.erc.child_file(f.path, sheet_file(f, s.3))
+        let file = eeschema.erc.sheet_path(f.path, sheet_file(f, s.3), eeschema.erc.lookup_project(b.project, b.settings.project_text), b.settings.text_vars)
         let to = b.add_file(file, texts, mut known) catch { Refused.Because { .. } => { continue } }
         if above.contains(to) { continue }
         let number = ""
@@ -613,4 +613,19 @@ fn Book.variable(b: Book, token: str, s: Symbol, place: u64, depth: u64) -> Opti
         if token == w.0 { return .Some(if title is .Some(t) { b.expand(f.value(t, w.1), s, place, depth + 1) } else { "" }) }
     }
     b.settings.text_vars.lookup(token)
+}
+
+test "UNC workflow uses an unsaved child on the share" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.create_dir_mode("//server", 448)?
+        std.sys.Fs.create_dir_mode("//server/share", 448)?
+        let root = "//server/share/r.kicad_sch"
+        let sub = "//server/share/c.kicad_sch"
+        std.sys.write_text(root, r#"(kicad_sch (version 20260306) (uuid top) (sheet (at 1 1) (uuid s) (property "Sheetfile" "c.kicad_sch")))"#)?
+        let texts: Map<str, str> = Map.new()
+        texts.insert(sub.clone(), "(kicad_sch (version 20260306) (uuid child))")
+        let b = open(root, texts)?
+        assert b.root == root && b.files.len() == 2
+        assert b.files[1].path == sub
+    }
 }

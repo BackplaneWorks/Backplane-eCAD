@@ -1,4 +1,4 @@
-# Architecture
+# Backplane-eCAD architecture
 
 ```
 .kicad_* bytes

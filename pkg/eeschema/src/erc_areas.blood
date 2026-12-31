@@ -5,7 +5,7 @@ namespace eeschema.erc
 /// out of the BOM, the board and simulation, by itself or by an area around it.
 pub fn flags_in_areas(root: str, texts: Map<str, str>) -> Map<str, [bool; 4]> needs { std.sys.Fs } {
     let out: Map<str, [bool; 4]> = Map.new()
-    let path = std.path.normalize(root)
+    let path = kicad_sexpr.normalize_file(root)
     let pro = "${sheet_stem(path)}.kicad_pro"
     let given = texts.lookup(pro)
     if given.is_none() { given = (try std.sys.Fs.read_text(pro)).ok() }

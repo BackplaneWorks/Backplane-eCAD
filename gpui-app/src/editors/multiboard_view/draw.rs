@@ -182,6 +182,24 @@ impl MultiBoardView {
             .child(gap())
             .child(icon_button("mb-assembly", Icon::View3d, "Open 3D assembly", "3", false, &t).on_click(cx.listener(|this, _, _, cx| this.open_assembly(cx))))
             .child(icon_button("mb-fit", Icon::ZoomFit, "Fit", "F", false, &t).on_click(cx.listener(|this, _, _, cx| this.fit(cx))))
+            .child(gap())
+            .child(
+                div()
+                    .id("mb-unit")
+                    .h(px(26.))
+                    .px_2()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .border_1()
+                    .border_color(t.line())
+                    .bg(t.raise())
+                    .text_color(t.text())
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(t.hover()))
+                    .on_click(cx.listener(|this, _, _, cx| this.cycle_unit(cx)))
+                    .child(unit_suffix(self.unit)),
+            )
             .child(div().flex_1())
             .child(div().truncate().text_color(t.dim()).child(self.s.title.clone()))
     }
@@ -200,6 +218,11 @@ impl MultiBoardView {
         let name = if m.title.is_empty() { &m.id } else { &m.title };
         let file = Path::new(&m.pcb.replace('\\', "/")).file_name().unwrap_or_default().to_string_lossy().into_owned();
         let head = TITLE * z;
+        let fmt_card = |v: f64| match self.unit {
+            engine::LengthUnit::Mm => format!("{v:.0}"),
+            engine::LengthUnit::Mil => format!("{:.0}", v / 0.0254),
+            engine::LengthUnit::In => format!("{:.2}", v / 25.4),
+        };
         let title = div()
             .w_full()
             .h(px(head as f32))
@@ -208,7 +231,17 @@ impl MultiBoardView {
             .overflow_hidden()
             .bg(if on { t.accent() } else { t.raise() })
             .children(line(head, format!("{}{name}", if stale { "[Stale] " } else { "" }), false, ink).map(|d| d.font_weight(FontWeight::BOLD)))
-            .children(line(head - 18., format!("{file}  |  {:.0}×{:.0} mm", m.board[0], m.board[1]), true, if on { ink } else { t.dim() }));
+            .children(line(
+                head - 18.,
+                format!(
+                    "{file}  |  {}×{} {}",
+                    fmt_card(m.board[0]),
+                    fmt_card(m.board[1]),
+                    unit_suffix(self.unit)
+                ),
+                true,
+                if on { ink } else { t.dim() },
+            ));
         let rows = m.entries.iter().enumerate().map(|(k, e)| {
             let high = ROW * z;
             let what = if e.value.is_empty() { &e.footprint } else { &e.value };
@@ -419,18 +452,38 @@ impl MultiBoardView {
                     });
                     div().flex_none().pt_2().border_t_1().border_color(t.line())
                         .child(div().font_weight(FontWeight::BOLD).child(format!("{}  {what}", e.reference)))
-                        .child(div().text_color(t.dim()).child(format!("{} pins, {}, at {:.2}, {:.2} mm", e.pins.len(), e.side, e.x, e.y)))
+                        .child(div().text_color(t.dim()).child(format!(
+                            "{} pins, {}, at {}, {} {}",
+                            e.pins.len(),
+                            e.side,
+                            fmt_display_num(e.x, self.unit),
+                            fmt_display_num(e.y, self.unit),
+                            unit_suffix(self.unit)
+                        )))
                         .children(pins)
                 });
                 side.child(head(m.id.clone()))
                     .child(self.line("Title", self.field("mb-title", Field::ModuleTitle(id.clone()), "none", cx)))
                     .child(self.line("Project", said(m.project.clone())))
                     .child(self.line("Board", said(m.pcb.clone())))
-                    .child(self.line("Size", said(format!("{} × {} × {} mm", trim(m.board[0]), trim(m.board[1]), trim(m.board[2])))))
+                    .child(self.line(
+                        "Size",
+                        said(format!(
+                            "{} × {} × {} {}",
+                            fmt_display_num(m.board[0], self.unit),
+                            fmt_display_num(m.board[1], self.unit),
+                            fmt_display_num(m.board[2], self.unit),
+                            unit_suffix(self.unit)
+                        )),
+                    ))
                     .child(div().flex().flex_none().flex_wrap().gap_2()
                         .child(open("mb-open-sch", Icon::Schematic, "Open schematic", m.schematic.clone(), "schematic", cx))
                         .child(open("mb-open-pcb", Icon::Pcb, "Open board", m.pcb.clone(), "board", cx)))
-                    .child(div().flex_none().text_color(t.dim()).child(format!("{} connectors", m.entries.len())))
+                    .child(div().flex_none().text_color(t.dim()).child(if m.entries.len() == 1 {
+                        "1 connector".to_owned()
+                    } else {
+                        format!("{} connectors", m.entries.len())
+                    }))
                     .children(entries)
             }
             Picked::Link(id) => {
@@ -451,7 +504,14 @@ impl MultiBoardView {
                     .child(self.line("Type", kinds))
                     .child(self.line("From", said(format!("{}, {}", c.from_module, c.from_entry))))
                     .child(self.line("To", said(format!("{}, {}", c.to_module, c.to_entry))))
-                    .child(self.line("Length (mm)", self.field("mb-length", Field::Length(id.clone()), "not given", cx)))
+                    .child(self.line(
+                        match self.unit {
+                            engine::LengthUnit::Mm => "Length (mm)",
+                            engine::LengthUnit::Mil => "Length (mil)",
+                            engine::LengthUnit::In => "Length (in)",
+                        },
+                        self.field("mb-length", Field::Length(id.clone()), "not given", cx),
+                    ))
                     .child(self.line("Wire gauge", self.field("mb-gauge", Field::Gauge(id.clone()), "not given", cx)))
                     .child(self.line("Pins", said(format!("{} joined", c.pins.len()))))
                     .child(div().flex().flex_none().child(self.button("mb-link-pins", Icon::Table, "Edit pins", false, true)

@@ -33,7 +33,10 @@ priv fn ring_of_pad(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board
         // Same-number pads only add copper: a pad that passes on its own passes, and a round one keeps its own ring.
         let settled = !cut && !covered && f.max.is_none() && (match f.min { .Some(m) => p.shape == .Circle || ring >= m, .None => false })
         if ring < 0 || (!near.is_empty() && !settled) { ring = united_ring(b, i, twins, e.0) }
-        range(mut log, run, s, b, "annular_width", i, f, ring, ring, it.at, e.0)
+        // With other pads of its number, KiCad trusts the shape on its own layer only.
+        if twins.is_empty() { range_on(mut log, run, s, b, "annular_width", i, .Annular, ring, rule_layers(s, b, i, e.0)) } else {
+            range(mut log, run, s, b, "annular_width", i, f, ring, ring, it.at, e.0)
+        }
     }
 }
 

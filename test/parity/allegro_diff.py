@@ -5,7 +5,7 @@ exit code and the warnings about references.
 """
 import concurrent.futures, difflib, hashlib, json, os, subprocess, sys, tempfile
 
-KICAD = os.environ.get("KICAD_CLI", os.path.expanduser("~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli"))
+KICAD = os.environ.get("KICAD_CLI", os.path.expanduser("~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5/bin/kicad-cli"))
 CACHE = os.path.join(os.environ.get("BP_TMP", tempfile.gettempdir()), "allegro")
 
 

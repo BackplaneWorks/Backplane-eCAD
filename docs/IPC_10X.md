@@ -1,4 +1,4 @@
-# KiCad Blood — 10× Extended IPC Protocol (`v2`) & C-ABI Contract
+# Backplane-eCAD 10x extended IPC protocol (`v2`) and C-ABI contract
 
 This is the target wire contract for Backplane and the native editor. The tables describe requested behavior. A Blood function in a backing column establishes a potential integration point only. Check the running server's capabilities and exercise the RPC before depending on it. Full v1 parity, v2 dispatch and end-to-end latency remain unverified.
 
@@ -26,7 +26,7 @@ All v2 RPCs travel inside the same `ApiRequest` / `ApiResponse` `google.protobuf
 
 ### 2.0 Live Human + Multi-Agent Concurrent Co-Editing (First-Class Pillar)
 
-`kicad-blood` replaces single-writer whole-document lockouts with **fine-grained multi-actor concurrent editing**: 1+ humans and N simultaneous agents edit different regions or UUIDs of the same schematic or PCB at the same time, without blocking saves or edits in disjoint areas.
+Backplane-eCAD replaces single-writer whole-document lockouts with **fine-grained multi-actor concurrent editing**: 1+ humans and N simultaneous agents edit different regions or UUIDs of the same schematic or PCB at the same time, without blocking saves or edits in disjoint areas.
 
 #### Core Invariants
 1. **No whole-document exclusive lockout:** Editing or saving by one actor never blocks another actor working on disjoint UUIDs/regions. Whole-document locks are replaced by scoped item/region leases and optimistic concurrency.
@@ -97,7 +97,7 @@ Programmatic read/write schematic engine with strict hierarchical discipline (**
 | `SchUpsertLocalLabel` | Create/update local net labels and hierarchical labels (rejects `global_label` unless explicitly overridden) |
 | `SchUpsertSymbol` | Place/update schematic symbols from library IDs with exact pin coordinates, unit selection, and BOM properties (`MPN`, `Value`, `Footprint`, `DNP`) |
 | `SchAnnotate` | Deterministic reference designator annotation across sheet hierarchy (`keep_existing`, `sheet_order`, `xy_order`) |
-| `SchRunErc` | In-process ERC returning structured diagnostics (`code`, `severity`, `message`, `sheet_path`, `uuids`, `at_nm`, `fix_hint`) |
+| `SchRunErc` | In-process ERC returning `code`, `severity`, `message`, human `sheet_path`, `sheet_uuid_path`, `uuids`, `at_nm`, `fix_hint` and `items`. Each item carries its own UUID path in `sheet_path`. Excluded findings include `comment` and, for a missing sheet, `unresolved_sheet_path`. The same fields appear in streamed changes. |
 | `SchExportNetlist` | In-process KiCad S-expr / SPICE netlist extraction (no subprocess) |
 | `SchRunSpiceSim` | Run schematic SPICE deck (`op`, `dc`, `ac`, `tran`) with bounded point-cap & min-max thinning (`sim-run`, `sim-thin-minmax`) |
 
@@ -117,6 +117,7 @@ Spatial queries use `pkg/kicad_geom`'s packed immutable `RTree` with exact **129
 | `QueryTraceLengthSkew` | `doc_id`, `net_ids: [i64]` | Exact routed length (nm), via barrel length, intra/inter-pair skew (nm & ps) | `pkg/pcbnew` |
 | `PcbRunDrc` | `path`, `text`, `project`, `rules` (unsaved board, `.kicad_pro` and `.kicad_dru` text), `dirty_bbox_nm: {min_x, min_y, max_x, max_y}` (all but `path` optional) | `violations` (`key`, `rev`, `code`, `severity`, `message`, `layer`, `uuids`, `at_nm`, `actual_nm`, `required_nm`, `fix_hint`), `errors`, `warnings`, `not_checked` | `pkg/pcbnew` (`drc_dispatch.blood`) |
 | `StreamIncrementalDrc` | as `PcbRunDrc`, and `known: {key: rev}` | `changed` violations, `removed` keys, `total`, `not_checked` | `pkg/pcbnew` (`drc_dispatch.blood`) |
+| `ExplainConstraint` | open document only: `path`, `rule` (its name, for the ids of the items it is about; empty to check the rules), or `a` (item id), `b` (second item, for a clearance), `layer` (the active one), `units` (`mm`, `mils`, `in`), `project`, `rules`, `variant` (all but `a` and `path` optional) | `pages` (`title`, `parts`: `name`, `lines` of `[kind, text]`; `kind` is `head`, `item`, `text`, `result` or `gap`) | `pkg/pcbnew` (`explain.blood`) |
 | `StreamIncrementalErc` | `path`, `texts` (unsaved text by file path), `libraries: {config, data}`, `known: {key: rev}`, `sheet_path` (all but `path` optional) | `changed` violations with `key`, `rev` and `fix_hint`, `removed` keys, `total` | `pkg/eeschema` (`erc_dispatch.blood`) |
 
 ### 2.4 Placement, Routing & Copper Automation RPCs (`pkg/pcbnew`)

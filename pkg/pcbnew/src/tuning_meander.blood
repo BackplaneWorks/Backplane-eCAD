@@ -1,0 +1,612 @@
+namespace pcbnew.parts
+
+// The shapes length tuning is made of: MEANDER_SHAPE and MEANDERED_LINE of KiCad 10.99.0-bp.17.4 (pns_meander.cpp).
+
+const ROOT2: f64 = 1.4142135623730951
+const HALF_ROOT2: f64 = 0.7071067811865476
+/// tan( 22.5 degrees )
+const EIGHTH: f64 = 0.41421356237309503
+
+@derive(Copy)
+priv struct Arrow { x: f64, y: f64 }
+
+priv fn arrow(p: pcbnew.geom.P) -> Arrow { Arrow { x: p.x.to_f64(), y: p.y.to_f64() } }
+priv fn Arrow.plus(v: Arrow, w: Arrow) -> Arrow { Arrow { x: v.x + w.x, y: v.y + w.y } }
+priv fn Arrow.minus(v: Arrow, w: Arrow) -> Arrow { Arrow { x: v.x - w.x, y: v.y - w.y } }
+priv fn Arrow.by(v: Arrow, k: f64) -> Arrow { Arrow { x: v.x * k, y: v.y * k } }
+/// A place, whose fractions KiCad drops.
+priv fn Arrow.spot(v: Arrow) -> pcbnew.geom.P { pcbnew.geom.pt(v.x.to_i64(), v.y.to_i64()) }
+/// RotatePoint by 90 degrees, and by -90.
+priv fn Arrow.left(v: Arrow) -> Arrow { Arrow { x: v.y, y: 0.0 - v.x } }
+priv fn Arrow.right(v: Arrow) -> Arrow { Arrow { x: 0.0 - v.y, y: v.x } }
+priv fn Arrow.long(v: Arrow) -> f64 {
+    let x = v.x.abs()
+    let y = v.y.abs()
+    if x == y { x * ROOT2 } else { std.f64.hypot(x, y) }
+}
+/// VECTOR2D::Resize.
+priv fn Arrow.sized(v: Arrow, to: f64) -> Arrow {
+    if (v.x == 0.0 && v.y == 0.0) || to == 0.0 { return Arrow { x: 0.0, y: 0.0 } }
+    let x = to.abs() * HALF_ROOT2
+    let y = x
+    if v.x.abs() != v.y.abs() {
+        let xx = v.x * v.x
+        let yy = v.y * v.y
+        x = (to * to * xx / (xx + yy)).sqrt()
+        y = (to * to * yy / (xx + yy)).sqrt()
+    }
+    if (v.x < 0.0) != (to < 0.0) { x = 0.0 - x }
+    if (v.y < 0.0) != (to < 0.0) { y = 0.0 - y }
+    Arrow { x, y }
+}
+
+/// SHAPE_ARC::ConstructFromStartEndAngle for a quarter turn.
+priv fn quarter(a: pcbnew.geom.P, z: pcbnew.geom.P, side: bool) -> Curve {
+    let from = if side { arrow(z) } else { arrow(a) }
+    let to = if side { arrow(a) } else { arrow(z) }
+    let chord = from.minus(to).long()
+    let way = to.minus(from)
+    let c = from.plus(way.sized(chord / 2.0)).plus(way.sized(chord / 2.0).right()).spot()
+    hoop(a, spun(a, c, if side { 45.0 } else { -45.0 }, true), z)
+}
+
+// ---- what SHAPE_LINE_CHAIN does further ----
+
+priv fn plain(pts: Vec<pcbnew.geom.P>) -> Path {
+    let out = Path {}
+    for p in pts { out.put(p) }
+    out
+}
+
+fn Path.legs(p: Path) -> u64 { if p.pts.len() < 2 { 0 } else { p.pts.len() - 1 } }
+
+/// SEG::ReflectPoint.
+priv fn over(a: pcbnew.geom.P, b: pcbnew.geom.P, q: pcbnew.geom.P) -> pcbnew.geom.P {
+    let f = foot(a, b, q, true)
+    pcbnew.geom.pt(2 * f.x - q.x, 2 * f.y - q.y)
+}
+
+fn Path.mirrored(p: Path, a: pcbnew.geom.P, b: pcbnew.geom.P) -> Path {
+    let out = Path { on: p.on.clone() }
+    for q in p.pts { out.pts.push(over(a, b, q)) }
+    for q in p.arcs { out.arcs.push(hoop(over(a, b, q.a), over(a, b, q.m), over(a, b, q.z))) }
+    out
+}
+
+/// TestSegmentHit without a tolerance.
+priv fn on_line(p: pcbnew.geom.P, a: pcbnew.geom.P, b: pcbnew.geom.P) -> bool {
+    if p.x < std.num.min(a.x, b.x) || p.x > std.num.max(a.x, b.x) || p.y < std.num.min(a.y, b.y) || p.y > std.num.max(a.y, b.y) { return false }
+    away(a, b, p) < 1
+}
+
+/// SHAPE_LINE_CHAIN::Simplify: corners that turn nowhere go, arcs stay.
+fn Path.simple(p: Path) -> Path {
+    let n = p.pts.len()
+    if n < 3 { return p.clone() }
+    let out = Path { arcs: p.arcs.clone() }
+    let i: u64 = 0
+    while i < n {
+        out.pts.push(p.pts[i])
+        out.on.push(p.on[i])
+        if i + 1 >= n { break }
+        let next = i + 1
+        while next + 1 < n {
+            let straight = true
+            for k in i + 1..next + 1 {
+                if p.on[k].0 != NONE || !on_line(p.pts[k], p.pts[i], p.pts[next + 1]) {
+                    straight = false
+                    break
+                }
+            }
+            if !straight { break }
+            next += 1
+        }
+        i = next
+    }
+    out
+}
+
+/// SHAPE_LINE_CHAIN::NearestPoint, which gives the end of an arc rather than a place on it.
+fn Path.near(p: Path, q: pcbnew.geom.P) -> pcbnew.geom.P {
+    if p.pts.len() == 1 { return p.pts[0] }
+    let best = std.i64.MAX
+    let at: u64 = 0
+    for i in 0..p.legs() {
+        let d = pcbnew.geom.round(away(p.pts[i], p.pts[i + 1], q).to_f64().sqrt())
+        if d < best {
+            best = d
+            at = i
+        }
+    }
+    if p.curved(at) {
+        let arc = p.arcs[p.arc_at(at)]
+        return if whole_length(arc.a, q) > whole_length(arc.z, q) { arc.z } else { arc.a }
+    }
+    foot(p.pts[at], p.pts[at + 1], q, false)
+}
+
+/// Makes `q`, which lies on the line, one of its points. True when it is one.
+fn Path.break_at(mut p: Path, q: pcbnew.geom.P) -> bool {
+    for r in p.pts { if r == q { return true } }
+    let best: i64 = 2
+    let at = NONE
+    for i in 0..p.legs() {
+        if p.curved(i) { continue }
+        let d = pcbnew.geom.round(away(p.pts[i], p.pts[i + 1], q).to_f64().sqrt())
+        if d < best {
+            best = d
+            at = i
+        }
+    }
+    if at == NONE { return false }
+    let pts: Vec<pcbnew.geom.P> = []
+    let on: Vec<(u64, u64)> = []
+    for i in 0..p.pts.len() {
+        pts.push(p.pts[i])
+        on.push(p.on[i])
+        if i == at {
+            pts.push(q)
+            on.push((NONE, NONE))
+        }
+    }
+    p.pts = move pts
+    p.on = move on
+    true
+}
+
+fn Path.index_of(p: Path, q: pcbnew.geom.P) -> u64 {
+    for i in 0..p.pts.len() { if p.pts[i] == q { return i } }
+    NONE
+}
+
+priv struct Parted { pre: Path, mid: Path, post: Path }
+
+/// SHAPE_LINE_CHAIN::Split in three, turned round where `from` lies behind `to`.
+fn Path.parted(p: Path, from: pcbnew.geom.P, to: pcbnew.geom.P) -> Option<Parted> {
+    let n = p.near(to)
+    let m = p.near(from)
+    let l = p.clone()
+    if !l.break_at(n) || !l.break_at(m) { return .None }
+    let i = l.index_of(m)
+    let j = l.index_of(n)
+    if i > j {
+        l = l.reversed()
+        i = l.index_of(m)
+        j = l.index_of(n)
+    }
+    .Some(Parted { pre: l.slice(0, i), mid: l.slice(i, j), post: l.slice(j, l.pts.len() - 1) })
+}
+
+/// PointOnEdge.
+fn Path.passes(p: Path, q: pcbnew.geom.P, slack: i64) -> bool {
+    for i in 0..p.legs() { if away(p.pts[i], p.pts[i + 1], q) <= (slack + 1) * (slack + 1) { return true } }
+    false
+}
+
+/// SEG::ApproxParallel.
+priv fn level_with(a: pcbnew.geom.P, b: pcbnew.geom.P, c: pcbnew.geom.P, d: pcbnew.geom.P, slack: i64) -> bool {
+    let u = (a, b)
+    let v = (c, d)
+    if square(pcbnew.geom.sub(b, a)) < square(pcbnew.geom.sub(d, c)) {
+        u = (c, d)
+        v = (a, b)
+    }
+    let way = pcbnew.geom.sub(u.1, u.0)
+    let l = square(way)
+    if l == 0 { return false }
+    let x = across(way, pcbnew.geom.sub(v.0, u.0))
+    let y = across(way, pcbnew.geom.sub(v.1, u.0))
+    let dx = rescale(x, x, l)
+    let dy = rescale(y, y, l)
+    if x < 0 { dx = -dx }
+    if y < 0 { dy = -dy }
+    (dx - dy).abs() <= slack * slack
+}
+
+// ---- one meander ----
+
+@derive(Copy, Eq)
+enum Turn { Single, Start, Finish, Turn, CheckStart, CheckFinish, Corner, Empty }
+
+/// What a pattern asks for, and what its placer needs to know besides.
+@derive(Copy)
+struct Weave {
+    least: i64, most: i64, step: i64 = 50000, space: i64, round: bool, radius: i64, one_side: bool, side: i64
+    width: i64, clearance: i64, dual: bool = false, off: i64 = 0
+}
+
+struct Bump {
+    turn: Turn = .Empty
+    from: pcbnew.geom.P = pcbnew.geom.P { x: 0, y: 0 }
+    /// The line it stands on.
+    a: pcbnew.geom.P = pcbnew.geom.P { x: 0, y: 0 }
+    b: pcbnew.geom.P = pcbnew.geom.P { x: 0, y: 0 }
+    /// The part of it that it takes up.
+    x: pcbnew.geom.P = pcbnew.geom.P { x: 0, y: 0 }
+    z: pcbnew.geom.P = pcbnew.geom.P { x: 0, y: 0 }
+    side: bool = false
+    high: i64 = 0
+    wide: i64 = 0
+    bend: i64 = 0
+    one: Path = Path {}
+    two: Path = Path {}
+}
+
+priv fn Weave.least_high(w: Weave) -> i64 {
+    if w.round { return std.num.max(w.least, w.off.abs() + w.width) }
+    std.num.max(w.least, w.off.abs() + (w.width.to_f64() * (1.0 - EIGHTH).tan()).to_i64())
+}
+
+priv fn Weave.spacing(w: Weave) -> i64 { std.num.max(w.width + w.clearance + (if w.dual { 2 * w.off.abs() } else { 0 }), w.space) }
+
+priv fn Weave.corner(w: Weave, high: i64) -> i64 {
+    if high == 0 { return 0 }
+    let least = if w.round { w.off.abs() + w.width / 2 } else { (w.off.abs().to_f64() + (w.width / 2).to_f64() * (1.0 - EIGHTH)).to_i64() }
+    let most = std.num.min((high + w.off.abs()) / 2, w.spacing() / 2)
+    if most < least { return most }
+    std.num.max(least, std.num.min(most, w.spacing() * w.radius / 200))
+}
+
+/// The pen MEANDER_SHAPE draws with.
+priv struct Pen { at: Arrow, way: Arrow, line: Path = Path {}, bend: i64, w: Weave }
+
+priv fn pen(at: Arrow, way: Arrow, bend: i64, w: Weave) -> Pen {
+    let out = Pen { at, way, bend, w }
+    out.line.put(at.spot())
+    out
+}
+
+priv fn Pen.ahead(mut p: Pen, by: i64) {
+    // KiCad leaves very short parts out.
+    if by < 5 { return }
+    p.at = p.at.plus(p.way.sized(by.to_f64()))
+    p.line.put(p.at.spot())
+}
+
+priv fn Pen.bend_by(mut p: Pen, radius: i64, side: bool) {
+    if radius > 0 {
+        let u = p.way.sized(radius.to_f64())
+        let v = u.right()
+        let sign = if side { -1.0 } else { 1.0 }
+        let lc = Path {}
+        let end = p.at.plus(u).plus(v.by(sign))
+        if u.long() == 0.0 { lc.put(p.at.spot()) } else {
+            lc.put(p.at.spot())
+            if p.w.round { lc.bend(quarter(p.at.spot(), end.spot(), side)) } else {
+                let less = if p.w.dual && u.long() > p.bend.to_f64() { (-2 * p.w.off.abs()).to_f64() * EIGHTH } else { 0.0 }
+                lc.put(p.at.minus(u.sized(less)).spot())
+                lc.put(p.at.plus(u).plus(v.plus(v.sized(less)).by(sign)).spot())
+                lc.put(end.spot())
+            }
+        }
+        p.at = arrow(lc.last())
+        p.line.join(lc)
+    }
+    p.way = if side { p.way.left() } else { p.way.right() }
+}
+
+priv fn Pen.hump(mut p: Pen, sides: i64, corner: i64, top: i64) {
+    p.ahead(sides)
+    p.bend_by(corner, true)
+    p.ahead(top)
+    p.bend_by(corner, true)
+    p.ahead(sides)
+}
+
+/// MEANDER_SHAPE::genMeanderShape.
+priv fn Bump.drawn(mut m: Bump, w: Weave, way: pcbnew.geom.P, by: i64) -> Path {
+    let from = arrow(m.from)
+    let dir = arrow(way)
+    let off = if m.side { -by } else { by }
+    let spc = w.spacing()
+    let cr = w.corner(m.high)
+    let u = dir.sized(off.to_f64())
+    let v = u.right()
+    if 2 * cr > m.high + off.abs() { cr = (m.high + off.abs()) / 2 }
+    if 2 * cr > spc { cr = spc / 2 }
+    if cr - off < 0 { cr = off }
+    m.bend = cr
+    let small = cr - off
+    let large = cr + off
+    let rise = m.high - 2 * cr + off.abs()
+    let top = spc - 2 * cr
+    let wide = m.wide
+    let p = pen(from.plus(v), dir, cr, w)
+    match m.turn {
+        .Empty => { p.line.put(from.plus(v).plus(dir).spot()) }
+        .Start => {
+            if wide != 0 { top = std.num.max(top, wide - small - large * 2 + off) }
+            p.bend_by(small, false)
+            p.hump(rise, large, top)
+            p.ahead(std.num.min(small, large))
+            p.ahead(off.abs())
+        }
+        .Finish => {
+            if wide != 0 { top = std.num.max(top, wide - cr - spc) }
+            p = pen(from.minus(u), dir.right(), cr, w)
+            p.ahead(std.num.min(small, large))
+            p.ahead(off.abs())
+            p.hump(rise, large, top)
+            p.bend_by(small, false)
+            p.line.put(from.plus(v).plus(dir.sized((if wide >= spc + cr { wide } else { 2 * spc - cr }).to_f64())).spot())
+        }
+        .Turn => {
+            if wide != 0 { top = std.num.max(top, wide - large * 2 + off * 2) }
+            p = pen(from.minus(u), dir.right(), cr, w)
+            p.ahead(off.abs())
+            p.hump(m.high - cr, large, top)
+            p.ahead(off.abs())
+        }
+        .Single => {
+            if wide != 0 { top = std.num.max(top, (wide - small * 2 - large * 2) / 2) }
+            p.bend_by(small, false)
+            p.hump(rise, large, top)
+            p.bend_by(small, false)
+            p.line.put(from.plus(v).plus(dir.sized((2 * spc).to_f64())).spot())
+        }
+        _ => {}
+    }
+    if m.side { p.line.mirrored(m.from, from.plus(dir).spot()) } else { p.line.clone() }
+}
+
+priv fn Bump.draw(mut m: Bump, w: Weave, way: pcbnew.geom.P) {
+    m.one = m.drawn(w, way, if w.dual { w.off } else { 0 })
+    if w.dual { m.two = m.drawn(w, way, -w.off) }
+}
+
+priv fn middle(a: pcbnew.geom.P, b: pcbnew.geom.P) -> pcbnew.geom.P { pcbnew.geom.pt(halved(a.x + b.x), halved(a.y + b.y)) }
+
+priv fn Bump.settle(mut m: Bump, w: Weave) {
+    let a = if w.dual { middle(m.one.first(), m.two.first()) } else { m.one.first() }
+    let b = if w.dual { middle(m.one.last(), m.two.last()) } else { m.one.last() }
+    m.x = foot(m.a, m.b, a, true)
+    m.z = foot(m.a, m.b, b, true)
+}
+
+priv fn Bump.again(mut m: Bump, w: Weave) {
+    m.draw(w, pcbnew.geom.sub(m.b, m.a))
+    m.settle(w)
+}
+
+priv fn Bump.resize(mut m: Bump, w: Weave, high: i64) {
+    if high < 0 { return }
+    m.high = std.num.max(high, w.least_high())
+    m.again(w)
+}
+
+priv fn Bump.flatten(mut m: Bump, w: Weave) {
+    m.settle(w)
+    m.turn = .Empty
+    m.high = 0
+    m.draw(w, pcbnew.geom.sub(m.z, m.x))
+}
+
+priv fn Bump.under(m: Bump) -> i64 { whole_length(m.x, m.z) }
+priv fn Bump.long(m: Bump) -> i64 { m.one.length() }
+
+priv fn Bump.shortest(m: Bump, w: Weave) -> i64 {
+    let c = m.clone()
+    c.wide = m.under()
+    c.resize(w, w.least_high())
+    c.long()
+}
+
+// ---- a line of them ----
+
+/// The placer: what lies around it, and what it has made so far.
+struct Weaver {
+    w: Weave
+    around: pcbnew.router.BoardIndex
+    one: pcbnew.router.Trace
+    two: pcbnew.router.Trace
+    made: Vec<Bump> = []
+    last: pcbnew.geom.P = pcbnew.geom.P { x: 0, y: 0 }
+}
+
+/// CheckFit: away from everything else, and from the meanders over other parts of the line.
+fn Weaver.fits(t: Weaver, mut b: pcbnew.board.Board, m: Bump) -> bool {
+    if !pcbnew.router.runs_free(mut b, t.around, m.one.pts, t.one) { return false }
+    if t.w.dual && !pcbnew.router.runs_free(mut b, t.around, m.two.pts, t.two) { return false }
+    let gap = if t.w.dual { 4 * t.w.width } else { t.w.width + t.w.space }
+    for o in t.made {
+        if o.turn == .Empty || o.turn == .Corner || level_with(m.x, m.z, o.x, o.z, 1) { continue }
+        for i in 0..o.one.legs() {
+            for k in 0..m.one.legs() {
+                let d = nearest(m.one.pts[k], m.one.pts[k + 1], o.one.pts[i], o.one.pts[i + 1]).0
+                if d == 0 || d < gap * gap { return false }
+            }
+        }
+    }
+    true
+}
+
+/// MEANDER_SHAPE::Fit: the highest that has room.
+fn Weaver.fit(t: Weaver, mut b: pcbnew.board.Board, mut m: Bump, turn: Turn, a: pcbnew.geom.P, z: pcbnew.geom.P, from: pcbnew.geom.P, side: bool) -> bool {
+    if turn == .CheckStart || turn == .CheckFinish {
+        let one = Bump {}
+        let two = Bump {}
+        if !t.fit(mut b, mut one, if turn == .CheckStart { .Start } else { .Turn }, a, z, from, side) { return false }
+        if !t.fit(mut b, mut two, if turn == .CheckStart { .Turn } else { .Finish }, a, z, one.z, !side) { return false }
+        m = move one
+        return true
+    }
+    let least = t.w.least_high()
+    let high = std.num.max(t.w.most, least)
+    while high >= least {
+        m.high = high
+        m.turn = turn
+        m.from = from
+        m.a = a
+        m.b = z
+        m.side = side
+        m.again(t.w)
+        if m.bend >= t.w.width / 2 && t.fits(mut b, m) { return true }
+        high -= t.w.step
+    }
+    false
+}
+
+fn Weaver.corner(mut t: Weaver, move one: Path, move two: Path) {
+    t.last = one.first()
+    t.made.push(Bump { turn: .Corner, x: one.first(), z: one.first(), one: move one, two: move two })
+}
+
+fn Weaver.add(mut t: Weaver, m: Bump) {
+    t.last = m.z
+    t.made.push(m.clone())
+}
+
+/// MEANDERED_LINE::MeanderSegment.
+fn Weaver.weave(mut t: Weaver, mut b: pcbnew.board.Board, a: pcbnew.geom.P, z: pcbnew.geom.P, first: bool) {
+    let side = first
+    let whole = whole_length(a, z)
+    let way = arrow(pcbnew.geom.sub(z, a))
+    if !t.w.dual { t.corner(plain([a]), Path {}) }
+    let turning = false
+    let started = false
+    t.last = a
+    loop {
+        let m = Bump {}
+        let space = t.w.spacing()
+        let left = whole - whole_length(a, t.last)
+        let stuck = false
+        if left < t.w.step { break }
+        let single = false
+        if !t.w.one_side && left > 3 * space {
+            if !turning {
+                for other in [false, true] {
+                    let check = side != other
+                    if !t.fit(mut b, mut m, .CheckStart, a, z, t.last, check) { continue }
+                    if !started && other { t.w.side = -t.w.side }
+                    turning = true
+                    t.add(m)
+                    side = !check
+                    started = true
+                    break
+                }
+                single = !turning
+            } else if t.fit(mut b, mut m, .CheckFinish, a, z, t.last, side) {
+                let _ = t.fit(mut b, mut m, .Turn, a, z, t.last, side)
+                t.add(m)
+                side = !side
+                started = true
+            } else {
+                let _ = t.fit(mut b, mut m, .Finish, a, z, t.last, side)
+                started = false
+                t.add(m)
+                turning = false
+            }
+        } else if !t.w.one_side && started {
+            if t.fit(mut b, mut m, .Finish, a, z, t.last, side) { t.add(m) }
+            break
+        } else if !turning && left > 2 * space { single = true } else { stuck = true }
+        if single {
+            stuck = true
+            if t.fit(mut b, mut m, .Single, a, z, t.last, side) {
+                t.add(m)
+                stuck = false
+                started = false
+            } else if !t.w.one_side && t.fit(mut b, mut m, .Single, a, z, t.last, !side) {
+                if !started { t.w.side = -t.w.side }
+                t.add(m)
+                stuck = false
+                started = false
+                side = !side
+            }
+        }
+        if whole - whole_length(a, t.last) < t.w.step { break }
+        if stuck {
+            let next = arrow(t.last).plus(way.sized((space + t.w.step).to_f64())).spot()
+            if t.w.dual || away(a, z, next) > 3 { break }
+            t.corner(plain([next]), Path {})
+        }
+    }
+    if !t.w.dual { t.corner(plain([z]), Path {}) }
+}
+
+const TUNED_WITHIN: i64 = 20
+
+priv fn Bump.search(mut m: Bump, w: Weave, target: i64, least: i64, most: i64) -> i64 {
+    if least == most { return most }
+    m.resize(w, least)
+    let low = m.long() - target
+    m.resize(w, most)
+    let high = m.long() - target
+    if low > 0 || high < 0 { return 0 }
+    if low.abs() < TUNED_WITHIN || high.abs() < TUNED_WITHIN { return if low.abs() < high.abs() { least } else { most } }
+    let left = m.search(w, target, least, (least + most) / 2)
+    if left != 0 { return left }
+    // Where there is nothing between the two there is nothing to find.
+    if (least + most) / 2 == least { return 0 }
+    m.search(w, target, (least + most) / 2, most)
+}
+
+priv fn Bump.high_for(m: Bump, w: Weave, target: i64, least: i64, most: i64) -> i64 {
+    let c = m.clone()
+    c.wide = m.under()
+    let guess = m.high - (m.long() - target) / 2
+    if guess >= least && guess <= most {
+        c.resize(w, least)
+        if (c.long() - target).abs() < TUNED_WITHIN { return guess }
+    }
+    c.search(w, target, least, most)
+}
+
+/// MEANDER_PLACER_BASE::tuneLineLength: takes out what is too many, and lowers the rest until the line is `extra` longer.
+fn Weaver.tune(mut t: Weaver, extra: i64) {
+    let w = t.w
+    let most: i64 = 0
+    let least: i64 = 0
+    let done = false
+    for m in mut t.made {
+        if m.turn == .Corner { continue }
+        let kind: Turn = if m.turn == .Start || m.turn == .Single { .Single } else { .Finish }
+        let end = m.clone()
+        end.turn = kind
+        end.again(w)
+        if most + end.long() - end.under() > extra {
+            if done { m.flatten(w) } else {
+                m.turn = kind
+                m.again(w)
+                if kind == .Single && least + m.shortest(w) - m.under() >= extra { m.flatten(w) }
+                done = true
+            }
+        }
+        most += m.long() - m.under()
+        least += m.shortest(w) - m.under()
+    }
+    let less = -extra
+    let left: i64 = 0
+    for m in t.made {
+        if m.turn == .Corner || m.turn == .Empty { continue }
+        less += m.long() - m.under()
+        left += 1
+    }
+    if less < 0 || left == 0 { return }
+    for m in mut t.made {
+        if m.turn == .Corner || m.turn == .Empty { continue }
+        let long = m.long()
+        let low = w.least_high()
+        let high = std.num.max(m.high_for(w, long - less / left, low, m.high), low)
+        m.wide = m.under()
+        m.resize(w, high)
+        less -= long - m.long()
+        left -= 1
+        if left == 0 { break }
+    }
+}
+
+test "meanders are drawn as KiCad draws them" {
+    let w = Weave { least: 200000, most: 1000000, space: 600000, round: true, radius: 80, one_side: false, side: 1, width: 200000, clearance: 200000 }
+    let m = Bump { turn: .Single, high: 1000000, b: pcbnew.geom.pt(10000000, 0) }
+    m.again(w)
+    assert m.one.first() == pcbnew.geom.pt(0, 0) && m.one.last() == pcbnew.geom.pt(1200000, 0)
+    assert m.one.arcs.len() == 4 && m.bend == 240000 && m.under() == 1200000
+    // Two sides of a millimetre and four quarter turns instead of their corners.
+    let want = 1200000.0 + 2.0 * 1000000.0 - 8.0 * 240000.0 + 4.0 * 240000.0 * PI / 2.0
+    assert (m.long().to_f64() - want).abs() < 10.0
+    m.resize(w, 500000)
+    assert m.high == 500000
+    m.flatten(w)
+    assert m.long() == m.under()
+}

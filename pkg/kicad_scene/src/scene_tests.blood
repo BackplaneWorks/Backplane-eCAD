@@ -601,3 +601,22 @@ test "bold letters are drawn as thick by either way of writing them, and never a
         assert sheet.prims[0].width == pen
     }
 }
+
+test "a stitching area is its outline with marks inside, and other generated items are not drawn" {
+    let area = "(generated (uuid \"00000000-0000-4000-8000-0000000000f0\") (type via_stitch) (name \"Via Stitching\") (layer \"F.Cu\") (net_name \"GND\") (outline (pts (xy 0 0) (xy 5 0) (xy 5 3) (xy 0 3))) (members))"
+    let s = build(page(area))?
+    assert s.items.len() == 1 && s.items[0].kind == STITCHING && s.items[0].at_x == 0
+    assert s.items[0].x1 >= 5_000_000 && s.items[0].y1 >= 3_000_000
+    let marks: u64 = 0
+    let ring: u64 = 0
+    for p in s.prims {
+        assert p.layer == L_STITCHING
+        if p.kind == POLYGON { ring += 1 } else { marks += 1 }
+    }
+    // Every 2 mm along a side: two on each long one, one on each short one.
+    assert ring == 1 && marks == 6
+    assert pick(s, 2_500_000, 0, 1000, []) == [0]
+    assert pick(s, 2_500_000, 1_500_000, 1000, []).is_empty()
+    assert s.layers.len() == build(page(FP))?.layers.len() + 1
+    assert build(page("(generated (uuid \"00000000-0000-4000-8000-0000000000f0\") (type tuning_pattern) (members))"))?.items.is_empty()
+}

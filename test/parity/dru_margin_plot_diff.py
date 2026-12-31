@@ -13,7 +13,7 @@ from pathlib import Path
 
 KICAD = os.environ.get(
     "KICAD_CLI",
-    str(Path.home() / ".backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli"),
+    str(Path.home() / ".backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5/bin/kicad-cli"),
 )
 
 BOARD = """(kicad_pcb (version 20261031) (generator "pcbnew") (generator_version "10.99")
@@ -96,10 +96,7 @@ CASES = [
 
 
 def norm_gerber(b: bytes) -> bytes:
-    return b"\n".join(
-        l for l in b.splitlines()
-        if not l.startswith((b"G04 Created by", b"%TF.CreationDate", b"%TF.GenerationSoftware"))
-    )
+    return re.sub(rb"(?:(?<=TF\.CreationDate,)|(?<= date ))\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:[+-]\d\d:\d\d|Z)?", b"DATE", b)
 
 
 def norm_svg(b: bytes) -> bytes:

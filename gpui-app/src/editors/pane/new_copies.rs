@@ -1,7 +1,7 @@
 //! Sheets that show a file once more: their parts get numbers in the same step, as in KiCad.
 use super::*;
 use crate::editors::sexpr;
-use crate::engine::new_copies::{Counting, Used, note, number_copy};
+use crate::engine::new_copies::{Counting, Used, keep_shown, note, number_copy};
 use std::collections::BTreeMap;
 
 /// The sheets of the project by KiCad's paths, with their files.
@@ -117,6 +117,10 @@ impl KicadBloodPane {
             let Some((_, sheet)) = sheets.iter_mut().find(|(f, _)| f == file) else { continue };
             let other = all.iter().find(|(_, p, f)| f == file && p != path).map(|(_, p, _)| p.as_str());
             let how = Counting { project: &project, path, after: rules.after(*i), like: other.filter(|_| rules.shared) };
+            if !changed.contains_key(file) {
+                let there: Vec<&str> = all.iter().filter(|(_, p, f)| f == file && !new(p, f)).map(|(_, p, _)| p.as_str()).collect();
+                changed.insert(file.clone(), keep_shown(sheet, &project, &there)?.into_iter().collect());
+            }
             let made = number_copy(sheet, &how, &mut used);
             count += made.len();
             changed.entry(file.clone()).or_default().extend(made);

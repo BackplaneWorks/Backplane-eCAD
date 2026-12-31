@@ -10,7 +10,7 @@ import base64, concurrent.futures, json, os, re, subprocess, sys, tempfile
 from collections import Counter
 from pathlib import Path
 
-ORACLE = os.environ.get("KICAD_ORACLE_CLI", str(Path.home() / ".backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli"))
+ORACLE = os.environ.get("KICAD_ORACLE_CLI", str(Path.home() / ".backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5/bin/kicad-cli"))
 ENDINGS = {".sch", ".schdoc", ".csa", ".dch", ".dsn", ".json", ".zip", ".epro", ".epro2", ".asc", ".txt", ".prj", ".t3001"}
 TOKEN = re.compile(r'\(|\)|"(?:[^"\\]|\\.)*"|[^\s()"]+')
 
@@ -118,13 +118,15 @@ def run(cli, source, word, folder):
     env = dict(os.environ, BLOOD_KICAD_NO_BRIDGE="1", KICAD_RUNTIME=str(Path(ORACLE).parent.parent))
     args = [cli, "sch", "import", "--format", word, "--report-format", "json", "--report-file", str(folder / "report.json"), "-o", str(folder / "out.kicad_sch"), str(source)]
     r = subprocess.run(args, capture_output=True, text=True, errors="replace", env=env, timeout=120)
-    clean = lambda s: sorted(re.sub(r"^\d\d:\d\d:\d\d(?: [AP]M)?: ", "", l) for l in s.replace(str(folder), "OUT").splitlines())
+    clean = lambda s: sorted(re.sub(r"^\d\d:\d\d:\d\d(?:\s[AP]M)?: ", "", l) for l in s.replace(str(folder), "OUT").splitlines())
     return r.returncode, clean(r.stdout), clean(r.stderr)
 
 
 def told(path):
     """A file next to the sheets, without an order that means nothing."""
     raw = path.read_bytes()
+    if path.suffix == ".kicad_sym" or path.name == "sym-lib-table":
+        raw = raw.replace(b"\r\n", b"\n")
     if path.name == "report.json" and b'"source_format": "PADS Logic"' in raw:
         report = json.loads(raw)
         report["warnings"].sort()

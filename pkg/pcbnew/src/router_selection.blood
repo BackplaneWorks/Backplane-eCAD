@@ -310,8 +310,9 @@ priv fn only_obtuse(line: Vec<Point>,n: u64,after: u64,way: Vec<Point>,t: Trace)
 
 // A drag only tidies up where it changed the line, and leaves the point
 // under the cursor on it.
-@derive(Copy)
-priv struct Hold { area: Bounds, keep: Option<Point> = .None }
+priv struct Hold { area: Bounds, keep: Option<Point> = .None,
+    /// PRESERVE_SEGMENTS_CONSTRAINT: legs that must stay as they are.
+    legs: Vec<(Point,Point)> = [] }
 
 priv fn within(r: Bounds,p: Point) -> bool { p.x >= r.left && p.x <= r.right && p.y >= r.top && p.y <= r.bottom }
 
@@ -327,6 +328,7 @@ priv fn hold_allows(hold: Hold,line: Vec<Point>,n: u64,after: u64,way: Vec<Point
             else { false }
         if !ok { return false }
     }
+    for l in hold.legs { for i in n..after { if rides(l.0,l.1,line[i],line[i+1]) { return false } } }
     let .Some(keep) = hold.keep else { return true }
     for i in n..after {
         if apart_squared(keep,line[i],line[i+1]) <= 1.0 { return passes(way,keep) }
@@ -732,12 +734,12 @@ priv fn bend_delta(mut e: pcbnew.coedit.ItemDelta,t: Trace,mid: Point) {
 }
 
 pub fn selection_delta(b: pcbnew.board.Board,changes: LineChanges,actor: str,seq: u64,
-                       ids: Vec<str>,reg: pcbnew.coedit.LeaseRegistry) -> Option<pcbnew.coedit.OperationDelta> {
+                       ids: Vec<str>,reg: pcbnew.coedit.LeaseRegistry,regroup: bool = false) -> Option<pcbnew.coedit.OperationDelta> {
     let (n,m) = (changes.changed.len(),changes.arcs.len())
     if (n == 0 && m == 0 && changes.removed.is_empty()) || ids.len() != n+m || changes.removed.len() != changes.original.len() { return .None }
-    // A standalone delta has no group edits to transfer membership.
+    // Only with `regroup` do the new pieces take the place of the old ones in their groups.
     for id in changes.removed {
-        if b.group_of.contains(id) || b.protected_members.contains(id) { return .None }
+        if (b.group_of.contains(id) && !regroup) || b.protected_members.contains(id) { return .None }
     }
     let layers: Vec<Layer> = []
     for i in 0..b.copper {
@@ -770,6 +772,90 @@ pub fn selection_delta(b: pcbnew.board.Board,changes: LineChanges,actor: str,seq
         bend_delta(mut e,c.trace,c.mid)
         d.push_item(e)
     }
+    if regroup {
+        for e in group_edits(b,changes,ids) { d.push_item(e) }
+    }
     if d.deltas.len() != d.touched_uuids.len() || !pcbnew.coedit.check_delta_conflicts(d,reg).is_empty() { return .None }
     .Some(move d)
+}
+
+// How far the middle of a piece lies from a track that went.
+priv fn off_track(at: Point,s: Segment) -> f64 {
+    let (dx,dy) = ((s.b.x-s.a.x).to_f64(),(s.b.y-s.a.y).to_f64())
+    let (px,py) = ((at.x-s.a.x).to_f64(),(at.y-s.a.y).to_f64())
+    let size = dx*dx+dy*dy
+    let t = if size > 0.0 { std.f64.max(0.0,std.f64.min(1.0,(px*dx+py*dy)/size)) } else { 0.0 }
+    let (ex,ey) = (px-t*dx,py-t*dy)
+    ex*ex+ey*ey
+}
+
+/// What the groups of removed tracks hold afterwards: each new piece is in the group of the nearest
+/// track of its net and layer that it replaces. A group with nothing left goes, and the one around it hears of that.
+pub fn group_edits(b: pcbnew.board.Board,changes: LineChanges,ids: Vec<str>) -> Vec<pcbnew.coedit.ItemDelta> {
+    let out: Vec<pcbnew.coedit.ItemDelta> = []
+    // Group, member that goes, and the piece that comes.
+    let less: Map<u64,Vec<str>> = Map.new()
+    let more: Map<u64,Vec<str>> = Map.new()
+    let like: Map<u64,Segment> = Map.new()
+    let order: Vec<u64> = []
+    for i in 0..changes.removed.len() {
+        let .Some(g) = b.group_of.lookup(changes.removed[i]) else { continue }
+        if !order.contains(g) { order.push(g); less.insert(g,[]); more.insert(g,[]); like.insert(g,changes.original[i]) }
+        let gone = less.lookup(g) ?? []
+        gone.push(changes.removed[i].clone())
+        less.insert(g,gone)
+    }
+    if order.is_empty() { return out }
+    for k in 0..ids.len() {
+        let straight = k < changes.changed.len()
+        let trace = if straight { changes.changed[k].trace } else { changes.arcs[k-changes.changed.len()].trace }
+        let at = if straight {
+            let s = changes.changed[k]
+            Point { x:(s.a.x+s.b.x)/2,y:(s.a.y+s.b.y)/2 }
+        } else { changes.arcs[k-changes.changed.len()].mid }
+        let best = std.f64.INFINITY
+        let from = pcbnew.board.NONE
+        for i in 0..changes.original.len() {
+            let o = changes.original[i]
+            if o.trace.net != trace.net || o.trace.layers != trace.layers { continue }
+            let d = off_track(at,o)
+            if d < best { best = d; from = i }
+        }
+        if from == pcbnew.board.NONE { continue }
+        let .Some(g) = b.group_of.lookup(changes.removed[from]) else { continue }
+        let come = more.lookup(g) ?? []
+        come.push(ids[k].clone())
+        more.insert(g,come)
+    }
+    let next: u64 = 0
+    while next < order.len() {
+        let g = order[next]
+        next += 1
+        let gone = less.lookup(g) ?? []
+        let left: Vec<str> = []
+        for id in b.groups[g].members { if !gone.contains(id) { left.push(id.clone()) } }
+        for id in more.lookup(g) ?? [] { left.push(id.clone()) }
+        // As KiCad files them.
+        left.sort_by { x,y => x.cmp(y) }
+        let .Some(near) = like.lookup(g) else { continue }
+        let e = item_delta(near,b.groups[g].uuid,"")
+        e.kind = "group"
+        e.net_id = 0
+        if left.is_empty() {
+            if b.group_of.lookup(b.groups[g].uuid) is .Some(outer) {
+                if !order.contains(outer) { order.push(outer); less.insert(outer,[]); more.insert(outer,[]); like.insert(outer,near) }
+                let also = less.lookup(outer) ?? []
+                also.push(b.groups[g].uuid.clone())
+                less.insert(outer,also)
+            }
+        } else {
+            e.op = .Upsert
+            let text = "(members"
+            for id in left { text.push(" \"$id\"") }
+            text.push(")")
+            e.sexpr = move text
+        }
+        out.push(move e)
+    }
+    out
 }

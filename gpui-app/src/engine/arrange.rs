@@ -22,7 +22,7 @@ pub struct Spot {
 
 /// Where a point goes with an item that is put in this place. Without a point to turn about, each
 /// item turns about its own.
-fn moved(place: &Place) -> impl Fn(XY) -> XY + use<> {
+pub(super) fn moved(place: &Place) -> impl Fn(XY) -> XY + use<> {
     let (delta, turn) = (place.delta, place.about.map(|c| super::board_edits::rotate_ccw(c, place.degrees)));
     move |p| {
         let p = [p[0] + delta[0], p[1] + delta[1]];

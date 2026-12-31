@@ -1,9 +1,12 @@
-"""ps_diff.py OURS KICAD: compares two folders of PostScript plots by what each file draws, in order.
+"""ps_diff.py OURS KICAD: compares two folders of PostScript plots by what each file draws.
+Adjacent opaque polygons painted in the same solid ink may trade places.
 
-Every painted thing is compared with the state that shows in it: colour, line width, dash and place. Numbers may
+Every painted thing is compared with the state that shows in it: colour, line width, dash and place. Closed solid fills can start at another corner and split straight edges at print precision. Numbers may
 differ by one in the sixth digit. The header must be the same but for the date. KiCad picks colours again that are
 already picked; that draws nothing and is not counted.
 """
+from difflib import SequenceMatcher
+import math
 import os
 import re
 import sys
@@ -41,6 +44,55 @@ def drawn(text):
     return head, out
 
 
+def same_filled_path(a, b):
+    """Check the same directed outline, including hole bridges, at PS precision."""
+    if a[0] != 'poly1' or a[:2] != b[:2] or a[3] != b[3] or a[3][-1] != 'solidline':
+        return False
+
+    def vertices(lines):
+        points = []
+        for i, line in enumerate(lines):
+            x, y, op = line.split()
+            if op != ('lineto' if i else 'moveto'):
+                return []
+            point = float(x), float(y)
+            if not points or points[-1] != point:
+                points.append(point)
+        if len(points) < 4 or points[0] != points[-1]:
+            return []
+        points.pop()
+        start = min(range(len(points)), key=points.__getitem__)
+        return points[start:] + points[:start + 1]
+
+    x, y = vertices(a[2]), vertices(b[2])
+    if not x or not y or x[0] != y[0]:
+        return False
+    if x == y:
+        return True
+    # Each unmatched run must follow the chord between its exact shared
+    # endpoints, without doubling back. KiCad prints six significant figures.
+    for op, l, r, u, v in SequenceMatcher(None, x, y, autojunk=False).get_opcodes():
+        if op == 'equal':
+            continue
+        x0, y0 = x[l - 1]
+        dx, dy = x[r][0] - x0, x[r][1] - y0
+        length = math.hypot(dx, dy)
+        if not length:
+            return False
+        for run in (x[l:r], y[u:v]):
+            last = 0
+            for px, py in run:
+                along = (px - x0) * dx + (py - y0) * dy
+                if not last <= along <= dx * dx + dy * dy:
+                    return False
+                last = along
+                scale = max(abs(px), abs(py), 1)
+                step = 10 ** (math.floor(math.log10(scale)) - 5)
+                if abs((px - x0) * dy - (py - y0) * dx) > step * length:
+                    return False
+    return True
+
+
 def near(a, b):
     if a == b: return True
     x, y = re.split(r'[ \n]', flat(a)), re.split(r'[ \n]', flat(b))
@@ -57,15 +109,35 @@ def flat(item):
     return ' '.join(str(p) if isinstance(p, str) else flat(p) for p in item if p is not None)
 
 
+def first_difference(a, b):
+    i = 0
+    while i < min(len(a), len(b)):
+        p, q = a[i], b[i]
+        if near(p, q) or same_filled_path(p, q):
+            i += 1
+            continue
+        # Windows KiCad can visit the two ends of a track in reverse order.
+        # Require an exact transposition, including the entire paint state.
+        if (p[0] == q[0] == 'poly1' and p[3] == q[3] and p[3][-1] == 'solidline'
+                and i + 1 < min(len(a), len(b)) and a[i + 1] == q and b[i + 1] == p):
+            i += 2
+            continue
+        return i
+    return i if len(a) != len(b) else None
+
+
 def compare(ours, kicad):
     """'' when both files draw the same, else what differs first."""
     a, b = (drawn(open(f, encoding='latin-1').read()) for f in (ours, kicad))
     if a[0] != b[0]:
         x, y = a[0].split('\n'), b[0].split('\n')
         return 'header: ' + next((f'{p!r} / {q!r}' for p, q in zip(x, y) if p != q), 'length')
-    for i, (p, q) in enumerate(zip(a[1], b[1])):
-        if not near(p, q): return f'item {i} of {len(a[1])}/{len(b[1])}: {str(p)[:170]} / {str(q)[:170]}'
-    return '' if len(a[1]) == len(b[1]) else f'{len(a[1])} items / {len(b[1])}'
+    i = first_difference(a[1], b[1])
+    if i is None:
+        return ''
+    if i == min(len(a[1]), len(b[1])):
+        return f'{len(a[1])} items / {len(b[1])}'
+    return f'item {i} of {len(a[1])}/{len(b[1])}: {str(a[1][i])[:170]} / {str(b[1][i])[:170]}'
 
 
 if __name__ == '__main__':

@@ -228,13 +228,16 @@ impl Project {
             }
         }
 
+        // A project of multi-board files alone has no schematic or board of its own, and misses none.
+        let has = |e: &str| file.with_extension(e).is_file();
+        let only_mb = !(mbsch_files.is_empty() && mbasm_files.is_empty()) && !has("kicad_sch") && !has("kicad_pcb");
         let mut seen = BTreeSet::new();
-        if !standalone {
+        if !standalone && !only_mb {
             section(&mut entries, "Schematic");
             let root = file.with_extension("kicad_sch");
             entries.push(entry(FileKind::Schematic, stem(&root), file_name(&root), root.clone(), 1));
             seen.insert(root.clone());
-            sheets(&root, 2, &mut vec![root.clone()], &mut seen, &mut entries);
+            sheets(&super::schematic_hierarchy::SheetPaths::load(&root), &root, 2, &mut vec![root.clone()], &mut seen, &mut entries);
 
             section(&mut entries, "Boards");
             let main = file.with_extension("kicad_pcb");
@@ -376,7 +379,7 @@ impl Project {
 }
 
 /// Adds the sheets inside `file`. `trail` is the chain of files above, so a sheet that contains itself ends.
-fn sheets(file: &Path, depth: usize, trail: &mut Vec<PathBuf>, seen: &mut BTreeSet<PathBuf>, out: &mut Vec<Entry>) {
+fn sheets(paths: &super::schematic_hierarchy::SheetPaths, file: &Path, depth: usize, trail: &mut Vec<PathBuf>, seen: &mut BTreeSet<PathBuf>, out: &mut Vec<Entry>) {
     let Ok(root) = read(file) else { return };
     let dir = file.parent().unwrap_or(Path::new("."));
     // In page order, as KiCad lists them; the file keeps the order they were drawn in.
@@ -387,7 +390,7 @@ fn sheets(file: &Path, depth: usize, trail: &mut Vec<PathBuf>, seen: &mut BTreeS
     let mut inside: Vec<&Sexpr> = root.all("sheet").collect();
     inside.sort_by_key(|s| page(s));
     for sheet in inside {
-        let path = dir.join(sheet.sheet_file().unwrap_or_default());
+        let path = dir.join(paths.resolve(&sheet.sheet_file().unwrap_or_default()));
         let looped = trail.contains(&path);
         out.push(Entry {
             kind: FileKind::Schematic,
@@ -400,7 +403,7 @@ fn sheets(file: &Path, depth: usize, trail: &mut Vec<PathBuf>, seen: &mut BTreeS
         seen.insert(path.clone());
         if !looped && depth < 32 {
             trail.push(path.clone());
-            sheets(&path, depth + 1, trail, seen, out);
+            sheets(paths, &path, depth + 1, trail, seen, out);
             trail.pop();
         }
     }
@@ -1291,6 +1294,25 @@ mod tests {
         assert_eq!((p.file.clone(), p.name()), (file, "amp".into()));
         assert!(p.entries.iter().all(|e| !e.missing || e.kind == FileKind::Section));
         assert!(Project::create(&d).unwrap_err().contains("already exists"));
+        std::fs::remove_dir_all(d.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_project_of_multi_board_files_alone_misses_nothing() {
+        let d = dir("only-mb").join("s");
+        let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/multiboard_sample");
+        for f in ["sample_system.kicad_pro", "system.kicad_mbsch", "system.kicad_mbasm", "carrier/carrier.kicad_pcb", "carrier/carrier.kicad_sch", "daughter/daughter.kicad_pcb", "daughter/daughter.kicad_sch"] {
+            std::fs::create_dir_all(d.join(f).parent().unwrap()).unwrap();
+            std::fs::copy(from.join(f), d.join(f)).unwrap();
+        }
+        let file = d.join("sample_system.kicad_pro");
+        let missing = |p: &Project| p.entries.iter().filter(|e| e.missing && e.kind != FileKind::Section).map(|e| e.note.clone()).collect::<Vec<_>>();
+        let p = Project::load(&file).unwrap();
+        assert_eq!(missing(&p), Vec::<String>::new());
+        assert_eq!(p.entries.iter().filter(|e| matches!(e.kind, FileKind::Board | FileKind::Schematic)).count(), 4, "the boards of the system stay");
+        // With one of the two there the other is missed, as in any project.
+        std::fs::write(d.join("sample_system.kicad_sch"), "").unwrap();
+        assert_eq!(missing(&Project::load(&file).unwrap()), ["sample_system.kicad_pcb"]);
         std::fs::remove_dir_all(d.parent().unwrap()).unwrap();
     }
 

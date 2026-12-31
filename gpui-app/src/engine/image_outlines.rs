@@ -490,7 +490,7 @@ fn ring_area_abs(ring: &[XY]) -> f64 {
 }
 
 /// Extract `(canonical_name, display_name)` entries from a board's `(layers ...)` S-expression,
-/// excluding display-only synthetic layers (`Holes`, `Zone outlines`).
+/// excluding display-only synthetic layers (`Holes`, `Zone outlines`, `Via stitching`).
 #[allow(dead_code)]
 pub(crate) fn board_layer_table(root: &Sexpr) -> Vec<(String, String)> {
     let Some(layers) = root.get("layers") else {

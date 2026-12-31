@@ -194,3 +194,32 @@ test "creepage hugs round, slotted and crossing cutouts and goes round a foreign
     ]
     for w in wrong { assert w == .None }
 }
+
+test "a point meets only a line that it lies on" {
+    let a = pcbnew.geom.pt(0, 0)
+    let z = pcbnew.geom.pt(1000, 1000)
+    let on = pcbnew.geom.pt(400, 400)
+    let beside = pcbnew.geom.pt(400, 600)
+    // KiCad 10.99 took the second for a crossing, and so for a wall across the path.
+    assert pcbnew.parts.meet(a, z, on, on) is .Some(_) && pcbnew.parts.meet(on, on, a, z) is .Some(_)
+    assert pcbnew.parts.meet(a, z, beside, beside) is .None && pcbnew.parts.meet(beside, beside, a, z) is .None
+    assert pcbnew.parts.meet(on, on, on, on) is .Some(_) && pcbnew.parts.meet(on, on, beside, beside) is .None
+    // On an upright line too, whose direction the point has not.
+    let low = pcbnew.geom.pt(5, 0)
+    let high = pcbnew.geom.pt(5, 900)
+    let mid = pcbnew.geom.pt(5, 300)
+    assert pcbnew.parts.meet(mid, mid, low, high) == .Some(mid)
+}
+
+test "only copper that is bored away whole is gone for creepage" {
+    let b = pcbnew.board.parse(r#"(kicad_pcb (version 20261031) (general (thickness 1.6)) (layers (0 "F.Cu" signal) (4 "In1.Cu" signal) (6 "In2.Cu" signal) (2 "B.Cu" signal)) (setup)
+      (via (at 1 1) (size 0.8) (drill 0.4) (backdrill (size 0.8) (layers "B.Cu" "In2.Cu")) (front_post_machining counterbore (size 0.7) (depth 0.3)) (layers "F.Cu" "B.Cu") (net "A"))
+      (footprint "T" (layer "F.Cu") (at 5 5) (pad "1" thru_hole rect (at 0 0) (size 1 1) (drill 0.5) (backdrill (size 1.2) (layers "B.Cu" "B.Cu")) (front_post_machining countersink (size 2) (angle 90)) (layers "*.Cu") (net "B"))))"#)?
+    let gone = Vec.new()
+    for i in 0..b.items.len() {
+        if !(b.items[i].kind is .Via | .Pad) { continue }
+        for l in [0u64, 4, 6, 2] { gone.push(pcbnew.board.stripped(b, i, l)) }
+    }
+    // The via keeps a rim in front. The corners of the pad reach past 1.2 mm, not past what is left of 2 mm on F.Cu.
+    assert gone == [false, false, true, true, true, false, false, false]
+}

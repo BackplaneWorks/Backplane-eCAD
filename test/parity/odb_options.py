@@ -1,12 +1,11 @@
 """Compare every option of `pcb export odb` with KiCad 17.4: the answer, the messages and the files.
 
-    odb_options.py CLI [board ...]       KICAD_INTERCHANGE_JOBS=8 runs that many cases at once
+    odb_options.py CLI [board ...]       KICAD_INTERCHANGE_JOBS=8 runs that many boards at once
 
 Files are compared byte for byte, apart from dates and the program's name. A case whose files differ
 says whether interchange_diff.py, which allows 2 nm and any order, still finds the same content.
 """
 import collections
-import concurrent.futures
 import os
 from pathlib import Path
 import re
@@ -17,9 +16,9 @@ import tarfile
 import tempfile
 import zipfile
 
-from interchange_diff import BOARDS, ORACLE, leftovers, odb
+from interchange_diff import BOARDS, ORACLE, drawing_sheet, option_results, leftovers, odb
 
-SHEET = Path(ORACLE).parents[1] / "share/kicad/template/pagelayout_logo.kicad_wks"
+SHEET = drawing_sheet()
 NONE = ["--compression", "none"]
 CASES = {
     "plain": NONE,
@@ -132,7 +131,11 @@ STEP_MODEL = r'\(model "\$\{KICAD[^"]*\.(step|stp)"'
 def without_tools(cli, board):
     """What is said when the 3D models or the program that reads them are missing: heights are left out, so never nothing."""
     bad = []
-    cases = [("no models", {"KICAD10_3DMODEL_DIR": "/missing/3dmodels"}, "KICAD10_3DMODEL_DIR"),
+    # A configured older library still resolves its own footprints even if
+    # the current library is missing. Hide all of them for this case.
+    missing = {f"KICAD{v}_3DMODEL_DIR": "/missing/3dmodels" for v in range(6, 12)}
+    missing["KISYS3DMOD"] = missing["KICAD_3DMODEL_DIR"] = "/missing/3dmodels"
+    cases = [("no models", missing, "KICAD10_3DMODEL_DIR"),
              ("no helper", {"BACKPLANE_STEP2GLB": "/missing/step2glb"}, "BACKPLANE_STEP2GLB"), ("all there", {}, "")]
     # IDF reads only the very file named, and KiCad ships no VRML.
     steps = re.search(STEP_MODEL, board.read_text(errors="replace"))
@@ -160,12 +163,11 @@ def main():
             jobs += [(cli, "variants zip", both, b), (cli, "variants tgz", ["--compression", "tgz"] + both, b)]
             jobs += [(cli, "variants", NONE + both, b), (cli, "variants together", NONE + both + ["--variant-packaging", "combined"], b)]
     tally = collections.Counter()
-    with concurrent.futures.ThreadPoolExecutor(int(os.environ.get("KICAD_INTERCHANGE_JOBS", "4"))) as pool:
-        for name, board, bad, bytes_off, notes in pool.map(compare, jobs):
-            # Zones are filled anew before any exporter sees them, so that is counted by itself.
-            word = "ZONES" if name == "zones" and bytes_off else "FAIL" if bad else "near" if bytes_off else "said" if notes else "ok"
-            tally[word] += 1
-            if notes: print(f"{word} {board}, {name}", *("    " + n for n in notes), sep="\n", flush=True)
+    for name, board, bad, bytes_off, notes in option_results(compare, jobs):
+        # Zones are filled anew before any exporter sees them, so that is counted by itself.
+        word = "ZONES" if name == "zones" and bytes_off else "FAIL" if bad else "near" if bytes_off else "said" if notes else "ok"
+        tally[word] += 1
+        if notes: print(f"{word} {board}, {name}", *("    " + n for n in notes), sep="\n", flush=True)
     print(f"{len(jobs)} cases: {tally['ok']} the same, {tally['said']} with other messages only, {tally['near']} the same content in other bytes, {tally['FAIL']} different, {tally['ZONES']} with zones refilled another way")
     named = [next((b for b in boards if re.search(p, b.read_text(errors="replace"))), None) for p in (r'\(model "\$\{KICAD[^"]*\.wrl"', STEP_MODEL)]
     told = all([without_tools(cli, b) for b in dict.fromkeys(named) if b])

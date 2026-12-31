@@ -1,0 +1,31 @@
+namespace kicad_sexpr;
+
+/// For filesystem keys with portable separators. A UNC share is not a local absolute path.
+pub fn normalize_file(p: str) -> str {
+    if p.starts_with("//") && !p.starts_with("///") {
+        return "/${std.path.normalize(p[1..p.len()].clone())}"
+    }
+    std.path.normalize(p)
+}
+
+test "UNC normalization preserves the share prefix only" {
+    assert normalize_file("//server/share/sub/../a") == "//server/share/a"
+    for p in ["a/../b", "/tmp/./a", "C:/dir/../a", "///a", ""] {
+        assert normalize_file(p) == std.path.normalize(p)
+    }
+}
+
+/// Join a folder and a relative entry without inventing a UNC prefix at root.
+pub fn join_file(dir: str, name: str) -> str {
+    if name.starts_with("/") { return name.clone() }
+    std.path.join(dir, name)
+}
+
+test "a filesystem root does not create a share" {
+    let vars: Map<str, str> = Map.new()
+    vars.insert("KIPRJMOD", "/")
+    assert expand(r"${KIPRJMOD}/lib.pretty", vars) == "/lib.pretty"
+    assert join_file("/", "gone.lib") == "/gone.lib"
+    assert join_file("/", "/dir/a.lib") == "/dir/a.lib"
+    assert join_file("//server/share", "a.lib") == "//server/share/a.lib"
+}

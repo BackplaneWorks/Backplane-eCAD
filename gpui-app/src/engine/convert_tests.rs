@@ -126,8 +126,9 @@ fn letters_codes_and_ellipses_become_shapes() {
     let plate = all(&doc(&text(" knockout")), &zone, None);
     let whole: f64 = plate.put.iter().map(|n| { let mut n = n.clone(); let first = n.get("polygon").unwrap().clone(); n.items_mut().retain(|c| c.key() != "polygon"); n.items_mut().push(first); covers(&[n]) }).fold(0., f64::max);
     near(covers(&plate.put) + covers(&z.put), whole, 1e-3);
-    // The plate goes a ninth of the letters' height beyond them, or half the line where that is more.
-    for (pen, more) in [(0.4, 3. / 9.), (0.8, 0.4)] {
+    // The plate goes a ninth of the letters' height beyond them, or half the line where that is more. The line is
+    // at most a quarter of the letters (`EDA_TEXT::GetEffectiveTextPenWidth`).
+    for (pen, more) in [(0.4, 3. / 9.), (0.8, 0.375)] {
         let flat = |cut: &str| boxed(&all(&doc(&text(cut).replace("50 50 30", "50 50 0").replace("0.4", &pen.to_string())), &poly, None).put);
         let (inside, plate) = (flat(""), flat(" knockout"));
         (0..4).for_each(|i| near((plate[i] - inside[i]).abs(), more, 1e-5));
@@ -244,4 +245,173 @@ fn letters_of_a_footprint_become_a_part_of_it() {
         assert!(doc.text().unwrap() == before);
     }
     std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// Compare Convert to Rule Area, Bezier Curve+Lines to Polygon (corner-by-corner to the nanometre
+/// via KiCad's BEZIER_POLY), and Subtract Polygons against released KiCad 17.4 saved files.
+#[test]
+#[ignore = "requires ROW68_KICAD174_DIR with shape_*.kicad_pcb and real Blood library"]
+fn matches_released_kicad174_bezier_and_shape_tools() {
+    let out_dir = PathBuf::from(std::env::var_os("ROW68_KICAD174_DIR").unwrap());
+
+    // 1. Convert rect to Rule Area (keepout)
+    {
+        let mut doc = Document::open(&out_dir.join("shape_rule_area_in.kicad_pcb")).unwrap();
+        let ids: Vec<u64> = doc
+            .scene()
+            .unwrap()
+            .items()
+            .iter()
+            .map(|i| i.id)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let spec = crate::editors::tools::ZoneSpec {
+            keepout: Some(Default::default()),
+            ..Default::default()
+        };
+        doc.apply(&crate::editors::tools::Edit::Convert {
+            ids,
+            to: Form::Zone { spec },
+            layer: "F.Cu".into(),
+            keep: false,
+            around: None,
+        })
+        .unwrap();
+        let ours = parsed(&doc.text().unwrap());
+        let kicad = parsed(&std::fs::read_to_string(out_dir.join("shape_rule_area.kicad_pcb")).unwrap());
+        let oz = ours.all("zone").next().expect("our rule area zone");
+        let kz = kicad.all("zone").next().expect("kicad rule area zone");
+        let o_pts: Vec<[f64; 2]> = oz.get("polygon").unwrap().get("pts").unwrap().all("xy").map(|p| [p.num(0).unwrap(), p.num(1).unwrap()]).collect();
+        let k_pts: Vec<[f64; 2]> = kz.get("polygon").unwrap().get("pts").unwrap().all("xy").map(|p| [p.num(0).unwrap(), p.num(1).unwrap()]).collect();
+        assert_eq!(o_pts.len(), k_pts.len());
+        for op in &o_pts {
+            assert!(k_pts.iter().any(|kp| (kp[0] - op[0]).hypot(kp[1] - op[1]) < 1e-6));
+        }
+        eprintln!("Row 68 Convert to Rule Area: {}/{} corners exact (0 nm)", o_pts.len(), k_pts.len());
+    }
+
+    // 2. Convert closed lines + Bezier curve to Polygon — corner-by-corner nanometre parity!
+    {
+        let mut doc = Document::open(&out_dir.join("shape_curve_poly_in.kicad_pcb")).unwrap();
+        let ids: Vec<u64> = doc
+            .scene()
+            .unwrap()
+            .items()
+            .iter()
+            .map(|i| i.id)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        doc.apply(&crate::editors::tools::Edit::Convert {
+            ids,
+            to: Form::Polygon { line: false, width: Some(0.0) },
+            layer: "F.Cu".into(),
+            keep: false,
+            around: None,
+        })
+        .unwrap();
+        let ours = parsed(&doc.text().unwrap());
+        let kicad = parsed(&std::fs::read_to_string(out_dir.join("shape_curve_poly.kicad_pcb")).unwrap());
+        let op = ours.all("gr_poly").next().expect("our curve poly");
+        let kp = kicad.all("gr_poly").next().expect("kicad curve poly");
+        let pts_of = |p: &Sexpr| -> Vec<[f64; 2]> {
+            p.get("pts").unwrap().all("xy").map(|xy| [xy.num(0).unwrap(), xy.num(1).unwrap()]).collect()
+        };
+        let o_pts = pts_of(op);
+        let k_pts = pts_of(kp);
+        assert_eq!(
+            o_pts.len(),
+            k_pts.len(),
+            "Bezier polygon vertex count differs: ours={} kicad={}",
+            o_pts.len(),
+            k_pts.len()
+        );
+        let max_err_nm = o_pts
+            .iter()
+            .map(|op| {
+                k_pts
+                    .iter()
+                    .map(|kp| ((kp[0] - op[0]).hypot(kp[1] - op[1]) * 1e6).round())
+                    .fold(f64::INFINITY, f64::min)
+            })
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_err_nm <= 1.0,
+            "Bezier polygon corners differ from KiCad 17.4 by {max_err_nm} nm (expected <= 1 nm)"
+        );
+        eprintln!(
+            "Row 68 Curve+Lines to Polygon (BEZIER_POLY): {}/{} corners matched within {max_err_nm} nm!",
+            o_pts.len(),
+            k_pts.len()
+        );
+    }
+
+    // 3. Subtract Polygons — keeps the FIRST selected outline (matching KiCad 17.4!)
+    {
+        let pts_of = |p: &Sexpr| -> Vec<[f64; 2]> {
+            p.get("pts").unwrap().all("xy").map(|xy| [xy.num(0).unwrap(), xy.num(1).unwrap()]).collect()
+        };
+        let max_err = |a: &[[f64; 2]], b: &[[f64; 2]]| -> f64 {
+            a.iter()
+                .map(|ap| b.iter().map(|bp| ((bp[0] - ap[0]).hypot(bp[1] - ap[1]) * 1e6).round()).fold(f64::INFINITY, f64::min))
+                .fold(0.0_f64, f64::max)
+        };
+        let mut doc = Document::open(&out_dir.join("shape_subtract_in.kicad_pcb")).unwrap();
+        let mut ids: Vec<u64> = doc
+            .scene()
+            .unwrap()
+            .items()
+            .iter()
+            .map(|i| i.id)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        assert_eq!(ids.len(), 2);
+
+        // Order A: [poly1 (larger), poly2 (smaller)] -> C-shaped 8-corner polygon
+        doc.apply(&crate::editors::tools::Edit::PutTogether {
+            ids: ids.clone(),
+            how: crate::editors::tools::Together::Subtract,
+        })
+        .unwrap();
+        let ours_a = parsed(&doc.text().unwrap());
+        let o_pts_a = pts_of(ours_a.all("gr_poly").next().expect("our subtracted poly A"));
+        let expected_a = [
+            [10.0, 10.0],
+            [30.0, 10.0],
+            [30.0, 15.0],
+            [20.0, 15.0],
+            [20.0, 25.0],
+            [30.0, 25.0],
+            [30.0, 30.0],
+            [10.0, 30.0],
+        ];
+        assert_eq!(o_pts_a.len(), expected_a.len());
+        let err_a = max_err(&o_pts_a, &expected_a);
+        assert!(err_a <= 1.0, "Subtract [poly1, poly2] differs by {err_a} nm");
+        doc.undo().unwrap();
+
+        // Order B: [poly2 (smaller), poly1 (larger)] -> matches KiCad 17.4 shape_subtract.kicad_pcb!
+        ids.reverse();
+        doc.apply(&crate::editors::tools::Edit::PutTogether {
+            ids,
+            how: crate::editors::tools::Together::Subtract,
+        })
+        .unwrap();
+        let ours_b = parsed(&doc.text().unwrap());
+        let kicad = parsed(&std::fs::read_to_string(out_dir.join("shape_subtract.kicad_pcb")).unwrap());
+        let o_pts_b = pts_of(ours_b.all("gr_poly").next().expect("our subtracted poly B"));
+        let k_pts_b = pts_of(kicad.all("gr_poly").next().expect("kicad subtracted poly"));
+        assert_eq!(o_pts_b.len(), k_pts_b.len());
+        let err_b = max_err(&o_pts_b, &k_pts_b);
+        assert!(err_b <= 1.0, "Subtract [poly2, poly1] vs KiCad 17.4 differs by {err_b} nm");
+        eprintln!(
+            "Row 68 Subtract Polygons (first-selected): [poly2,poly1] {}/{} vs 17.4 ({err_b} nm), [poly1,poly2] {}/{} ({err_a} nm)",
+            o_pts_b.len(),
+            k_pts_b.len(),
+            o_pts_a.len(),
+            expected_a.len(),
+        );
+    }
 }

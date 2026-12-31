@@ -8,16 +8,27 @@ priv fn with_owner(src: str,owner: str) -> str {
     src.replace("(layers (0","$owner (layers (0")
 }
 
-test "plain group shove previews pieces but cannot orphan the original member" {
+test "the pieces of a shoved track of a plain group come into the group in the same step" {
     let id = "10000000-0000-4000-8000-000000000000"
     let owner = group_owner(id)
-    let snap = snapshot(pcbnew.board.parse(with_owner(crossing_fixture(),owner))?)
+    let src = with_owner(crossing_fixture(),owner)
+    let snap = snapshot(pcbnew.board.parse(src)?)
     let .Some(out) = snapshot_preview(mut snap,false,crossing_query())? else { assert false; return }
     let plan = std.json.decode<BoardShove>(out)?
     assert plan.replaced.contains(id) && plan.displaced.len() > 1
     let q = std.json.decode<BoardQuery>(crossing_query())?
     for i in 0..plan.ids_required { q.ids.push("00000000-0000-4000-8000-00000000000$i") }
-    assert plan_board_shove(mut snap,"agent",0,std.json.encode(q),pcbnew.coedit.LeaseRegistry.new()).is_none()
+    let .Some(d) = plan_board_shove(mut snap,"agent",0,std.json.encode(q),pcbnew.coedit.LeaseRegistry.new()) else { assert false; return }
+    let doc = kicad_doc.open(src)?
+    assert commit_route(mut doc.doc,[],d,0) == "OK"
+    let after = pcbnew.board.parse(kicad_doc.render(doc)?)?
+    assert after.groups.len() == 1 && !after.groups[0].members.contains(id)
+    // The pieces of the pushed track, and none of the new line.
+    assert after.groups[0].members.len() == plan.displaced.len()
+    for m in after.groups[0].members {
+        for it in after.items { if it.uuid == m { assert after.nets[it.net].name != q.net } }
+    }
+    assert kicad_doc.undo(mut doc.doc,"agent") && kicad_doc.render(doc)? == src
 }
 
 test "plain group drag respects nested locks generators and ambiguous ownership" {
@@ -62,4 +73,33 @@ test "plain group via drag permits spokes and same UUID via commits" {
     assert b.group_of.contains(b.items[0].uuid)
     assert kicad_doc.undo(mut doc.doc,"bot")
     assert kicad_doc.render(doc)? == src
+}
+
+test "pieces of a grouped track take its place in the group, and an empty group goes" {
+    let track = "10000000-0000-4000-8000-000000000002"
+    let inner = "30000000-0000-4000-8000-000000000001"
+    let outer = "40000000-0000-4000-8000-000000000001"
+    let owner = group_owner(track)
+    let around = group_owner(inner).replace("(uuid \"3","(uuid \"4")
+    let src = with_owner(chain_board(),"$owner $around")
+    let b = pcbnew.board.parse(src)?
+    let idx = board_index(b,clearance())
+    let .Some(p) = drag_segment(mut b,idx,1,pt(9000000,4400000)) else { assert false; return }
+    let reg = pcbnew.coedit.LeaseRegistry.new()
+    let .Some(d) = selection_delta(b,p,"agent",0,fresh_ids(3),reg,true) else { assert false; return }
+    let doc = kicad_doc.open(src)?
+    assert commit_route(mut doc.doc,[],d,0) == "OK"
+    let .Some(now) = kicad_doc.item(doc.doc,inner) else { assert false; return }
+    let text = now.fields.lookup("sexpr") ?? ""
+    assert !text.contains(track)
+    let held: u64 = 0
+    for id in fresh_ids(3) { if text.contains(id) { held += 1 } }
+    assert held > 0 && kicad_doc.item(doc.doc,outer).is_some()
+    // Nothing comes in the place of the track: both groups go, the outer one as it held only the inner.
+    let bare = p.clone()
+    bare.changed = []
+    bare.arcs = []
+    let edits = group_edits(b,bare,[])
+    assert edits.len() == 2 && edits[0].uuid == inner && edits[1].uuid == outer
+    assert edits[0].op == .Delete && edits[1].op == .Delete
 }

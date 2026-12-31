@@ -11,8 +11,7 @@ pub(super) struct RepairBoardResult {
     pub board: Sexpr,
     pub duplicates: usize,
     /// Number of duplicate UUIDs on top-level board items (footprints, tracks/arcs/vias,
-    /// board graphics/zones/groups). `Document::rewrite` (`kb_tx_put`) keys by UUID, so
-    /// top-level UUID changes cannot be applied in-place without index-based replacement.
+    /// board graphics/zones/groups). Edits go by UUID, so these are repaired in the file.
     pub top_level_duplicates: usize,
     pub modified_items: Vec<Sexpr>,
 }
@@ -287,7 +286,7 @@ pub(super) fn repair_board_sexpr(board: &Sexpr) -> Result<RepairBoardResult, Str
 }
 
 impl KicadBloodPane {
-    pub(super) fn repair_board(&mut self) -> Result<(), String> {
+    pub(super) fn repair_board(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
         if self.mode() != EditorMode::Pcb {
             return Err("Repair Board is only available on boards.".into());
         }
@@ -307,15 +306,19 @@ impl KicadBloodPane {
             return Ok(());
         }
 
+        let said = format!(
+            "{} potential problem{} repaired ({} duplicate ID{} replaced)",
+            repaired.duplicates,
+            if repaired.duplicates == 1 { "" } else { "s" },
+            repaired.duplicates,
+            if repaired.duplicates == 1 { "" } else { "s" },
+        );
         if repaired.top_level_duplicates > 0 {
-            let n = repaired.top_level_duplicates;
-            return Err(if n == 1 {
-                "1 track or other board item shares an ID. Repair Board can't fix this yet; nothing was changed.".into()
-            } else {
-                format!(
-                    "{n} tracks or other board items share an ID. Repair Board can't fix these yet; nothing was changed."
-                )
-            });
+            // The engine leaves things that share an ID alone, so the file is what is repaired.
+            return self.rework_file(move |text| {
+                let board = sexpr::parse(&text).map_err(|e| e.to_string())?;
+                Ok((repair_board_sexpr(&board)?.board.to_file(), format!("{said}, and the board is saved")))
+            }, cx);
         }
 
         if !repaired.modified_items.is_empty() {
@@ -323,13 +326,7 @@ impl KicadBloodPane {
             sheet.refresh()?;
         }
 
-        self.message = Some(format!(
-            "{} potential problem{} repaired ({} duplicate ID{} replaced).",
-            repaired.duplicates,
-            if repaired.duplicates == 1 { "" } else { "s" },
-            repaired.duplicates,
-            if repaired.duplicates == 1 { "" } else { "s" },
-        ));
+        self.message = Some(format!("{said}."));
         Ok(())
     }
 }

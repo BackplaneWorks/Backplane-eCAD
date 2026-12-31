@@ -75,6 +75,7 @@ fn Eagle.read_layers(mut e: Eagle, t: Tag) fails { Broken } {
         if !e.names.contains(n) { e.names.insert(n, name.clone()); all.push((n, name)) }
         if n >= 1 && n <= 16 && active { copper.push(n) }
     }
+    copper.sort()
     for i in 0..copper.len() {
         let k = if i == 0 { F_CU } else if i + 1 == copper.len() { B_CU } else { 2 * i.to_i64() + 2 }
         e.copper.insert(copper[i], k)
@@ -225,4 +226,20 @@ fn Words.settle_turn(mut w: Words, own: Turn, on: Turn) {
     w.angle = turned(angle)
     w.mirror = own.mirror != on.mirror
     w.free = true
+}
+
+test "Eagle copper order follows layer numbers even when Bottom comes first" {
+    let xml = "<eagle><drawing><layers>
+        <layer number='16' name='Bottom' color='1' fill='1'/>
+        <layer number='2' name='Route2' color='2' fill='1'/>
+        <layer number='1' name='Top' color='4' fill='1'/>
+        <layer number='15' name='Route15' color='3' fill='1'/>
+        </layers><board><signals><signal name='N'>
+        <wire x1='0' y1='0' x2='1' y2='0' width='0.2' layer='16'/>
+        <wire x1='0' y1='0' x2='1' y2='0' width='0.2' layer='1'/>
+        </signal></signals></board></drawing></eagle>"
+    let b = read_eagle(read_markup(xml)?)?
+    assert b.copper == 4 && b.tracks.len() == 2
+    assert b.tracks[0].layer == B_CU && b.tracks[1].layer == F_CU
+    assert b.layer_names[1].1 == 4 && b.layer_names[2].1 == 6
 }

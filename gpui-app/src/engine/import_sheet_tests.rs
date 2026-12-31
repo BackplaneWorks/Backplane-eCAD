@@ -668,7 +668,7 @@ fn compare_live_174_placed_cases() {
         let blood_sch = cdir.join("proj/blood_demo.kicad_sch");
         std::fs::write(&blood_sch, base_template).unwrap();
         let mut doc = Document::open(&blood_sch).unwrap();
-        let points = [[137.16, 137.16], [214.63, 138.43]];
+        let points = [[134.62, 104.14], [201.93, 104.14]];
         let mut existing_groups = HashSet::new();
         for copy_idx in 0..copies {
             let opts = DesignBlockPlaceOptions {
@@ -722,4 +722,165 @@ fn compare_live_174_placed_cases() {
         }
         println!("{case_name}: groups={gbl:?} syms_count={} ok", sbl.len());
     }
+}
+
+/// Side-by-side comparison against released KiCad 17.4 `eeschema` for `placeLinkedDesignBlock`
+/// and `saveToLinkedDesignBlock` on a linked `CmpLib:Both174` group.
+#[test]
+#[ignore = "requires the real Blood library"]
+fn linked_design_block_place_and_save_match_released_kicad174() {
+    use crate::editors::design_block_write::{
+        find_single_selected_linked_group, prepare_selection_schematic, save_schematic_design_block,
+        BlockStamp, SaveSchBlockRequest,
+    };
+    use crate::editors::design_block_io::load_block_entry;
+
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/real/sch_dialogs/linked_block");
+    let k174_placed = std::fs::read_to_string(dir.join("kicad174_placed.kicad_sch")).unwrap();
+    let k174_saved = std::fs::read_to_string(dir.join("kicad174_saved_block.kicad_sch")).unwrap();
+    let in_txt = std::fs::read_to_string(dir.join("in.kicad_sch")).unwrap();
+    let in_blk = std::fs::read_to_string(dir.join("in_block.kicad_sch")).unwrap();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let lib_dir = tmp.path().join("CmpLib.kicad_blocks");
+    let blk_dir = lib_dir.join("Both174.kicad_block");
+    std::fs::create_dir_all(&blk_dir).unwrap();
+    let blk_sch = blk_dir.join("Both174.kicad_sch");
+    std::fs::write(&blk_sch, &in_blk).unwrap();
+    std::fs::write(blk_dir.join("Both174.json"), "{\n\"description\": \"Both174\",\n\"keywords\": \"\",\n\"fields\": {}\n}\n").unwrap();
+
+    let work_sch = tmp.path().join("demo.kicad_sch");
+    std::fs::write(&work_sch, &in_txt).unwrap();
+    std::fs::write(tmp.path().join("demo.kicad_pro"), "{}\n").unwrap();
+
+    // 1. Resolve the selected linked group (`Both174` -> `CmpLib:Both174`).
+    let mut doc = Document::open(&work_sch).unwrap();
+    let cur = doc.text().unwrap();
+    let linked = find_single_selected_linked_group(
+        &cur,
+        &["b54cabb7-2039-4ca6-a164-faeb5e8504ab".to_string()],
+        None,
+    )
+    .unwrap();
+    assert_eq!(linked.name, "Both174");
+    assert_eq!(linked.lib_id, "CmpLib:Both174");
+
+    // 2. Place Linked Design Block at KiCad 17.4's recorded anchor (190.5, 109.22).
+    let cur_root = sexpr::parse(&cur).unwrap();
+    let existing_groups: HashSet<String> = cur_root
+        .items()
+        .iter()
+        .filter(|n| n.key() == "group")
+        .map(|n| n.arg(0))
+        .collect();
+    let opts = DesignBlockPlaceOptions {
+        lib_id: linked.lib_id.clone(),
+        block_name: "Both174".into(),
+        place_as_group: true,
+        keep_annotations: false,
+        auto_annotate: true,
+        existing_groups,
+    };
+    let got = imported_design_block(&in_blk, &blk_sch, &work_sch, 20261130, &opts).unwrap();
+    let taken = references(&cur_root);
+    let numbers = Numbers {
+        copies: vec![("/aaaaaaaa-0000-0000-0000-000000000001".into(), 0)],
+        taken,
+        ..Default::default()
+    };
+    doc.apply(&Edit::Paste {
+        text: got.clip,
+        from: got.anchor,
+        to: [190.5, 109.22],
+        numbers: Some(numbers),
+    })
+    .unwrap();
+    doc.save().unwrap();
+    let ours_placed = std::fs::read_to_string(&work_sch).unwrap();
+
+    // Compare groups and symbol positions/references against released KiCad 17.4.
+    let extract_groups = |txt: &str| -> Vec<(String, String, usize)> {
+        let root = sexpr::parse(txt).unwrap();
+        let mut out: Vec<_> = root.items().iter().filter(|n| n.key() == "group").map(|g| {
+            let name = g.arg(0);
+            let lib_id = g.get("lib_id").map(|l| l.arg(0)).unwrap_or_default();
+            let members = g.get("members").map(|m| m.items().len().saturating_sub(1)).unwrap_or(0);
+            (name, lib_id, members)
+        }).collect();
+        out.sort();
+        out
+    };
+    let extract_syms = |txt: &str| -> Vec<(String, String, i64, i64, String)> {
+        let root = sexpr::parse(txt).unwrap();
+        let mut out: Vec<_> = root.items().iter().filter(|n| n.key() == "symbol").map(|s| {
+            let lib = s.get("lib_id").map(|n| n.arg(0)).unwrap_or_default();
+            let xy = s.xy("at").unwrap_or([0., 0.]);
+            let prop = |k: &str| s.items().iter().find(|c| c.key() == "property" && c.arg(0) == k).map(|c| c.arg(1)).unwrap_or_default();
+            (lib, prop("Reference"), (xy[0] * 1_000_000.).round() as i64, (xy[1] * 1_000_000.).round() as i64, prop("Value"))
+        }).collect();
+        out.sort();
+        out
+    };
+    assert_eq!(extract_groups(&ours_placed), extract_groups(&k174_placed), "placed groups mismatch");
+    assert_eq!(extract_syms(&ours_placed), extract_syms(&k174_placed), "placed symbols mismatch");
+
+    // 3. Save to Linked Design Block from the modified `Both174` group (R2 Value = "4k7").
+    let member_uuids = vec![
+        "22222222-0000-4000-8000-000000000002".to_string(),
+        "22222222-0000-4000-8000-000000000003".to_string(),
+    ];
+    let crate::editors::design_block_write::PreparedSelection::Items { schematic_text, .. } =
+        prepare_selection_schematic(&ours_placed, &member_uuids, Some("CmpLib:Both174")).unwrap()
+    else {
+        panic!("expected PreparedSelection::Items");
+    };
+    let entry = load_block_entry("CmpLib", "Both174", blk_dir.clone(), false);
+    let stamp = BlockStamp::capture(&entry);
+    save_schematic_design_block(&SaveSchBlockRequest {
+        lib_dir: lib_dir.clone(),
+        lib_name: "CmpLib".into(),
+        name: "Both174".into(),
+        description: entry.description.clone(),
+        keywords: entry.keywords.clone(),
+        fields: entry.fields.clone(),
+        schematic_text,
+        is_update: true,
+        allow_overwrite: true,
+        replace_damaged: false,
+        expected_stamp: Some(stamp),
+        allow_nested_sheets: true,
+        expected_subsheet_targets: vec![],
+        ancestor_files: vec![],
+    })
+    .unwrap();
+
+    let ours_saved = std::fs::read_to_string(&blk_sch).unwrap();
+    let saved_info = |txt: &str| -> (Vec<([i64; 2], [i64; 2])>, Vec<(String, i64, i64, String)>) {
+        let root = sexpr::parse(txt).unwrap();
+        let mut wires: Vec<_> = root.items().iter().filter(|n| n.key() == "wire").map(|w| {
+            let pts = w.get("pts").unwrap();
+            let a = [(pts.items()[1].num(0).unwrap() * 1_000_000.).round() as i64, (pts.items()[1].num(1).unwrap() * 1_000_000.).round() as i64];
+            let b = [(pts.items()[2].num(0).unwrap() * 1_000_000.).round() as i64, (pts.items()[2].num(1).unwrap() * 1_000_000.).round() as i64];
+            if a <= b { (a, b) } else { (b, a) }
+        }).collect();
+        wires.sort();
+        let mut syms: Vec<_> = root.items().iter().filter(|n| n.key() == "symbol").map(|s| {
+            let lib = s.get("lib_id").map(|n| n.arg(0)).unwrap_or_default();
+            let xy = s.xy("at").unwrap_or([0., 0.]);
+            let val = s.items().iter().find(|c| c.key() == "property" && c.arg(0) == "Value").map(|c| c.arg(1)).unwrap_or_default();
+            (lib, (xy[0] * 1_000_000.).round() as i64, (xy[1] * 1_000_000.).round() as i64, val)
+        }).collect();
+        syms.sort();
+        (wires, syms)
+    };
+    assert_eq!(saved_info(&ours_saved), saved_info(&k174_saved), "saved linked block mismatch");
+    assert_eq!(extract_syms(&ours_saved), extract_syms(&k174_saved), "references of the saved block");
+    // Nothing is left out or added.
+    let kinds = |txt: &str| {
+        let mut n = std::collections::BTreeMap::<String, usize>::new();
+        sexpr::parse(txt).unwrap().items().iter().for_each(|c| *n.entry(c.key().to_owned()).or_default() += 1);
+        n
+    };
+    assert_eq!(kinds(&ours_saved), kinds(&k174_saved), "what the saved block has");
 }

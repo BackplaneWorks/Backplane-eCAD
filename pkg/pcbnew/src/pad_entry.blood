@@ -1,0 +1,417 @@
+namespace pcbnew.router;
+
+// Tracks that leave and enter pads straight along the pad's own axes and bend only once clear of
+// it: PAD_ENTRY of KiCad 10.99.0-bp.17.4 (pns_pad_entry.cpp).
+
+/// What is asked for along with a path in route.board_hits. The answer is then the path to lay.
+@derive(std.Json)
+priv struct PadEnds {
+    /// The path starts where the whole track does.
+    priv leaves: bool = false,
+    /// It ends as a track, not in a via.
+    priv enters: bool = false,
+    /// Where nothing else is free the best of the exits is taken all the same.
+    priv colliding: bool = false,
+    priv right: bool = false,
+    priv round: bool = false,
+    /// Those of the path's legs that are arcs, by their ends.
+    priv arcs: Vec<CutArc> = [],
+}
+
+@derive(std.Json)
+priv struct PadEntered { priv path: Vec<Segment>, priv arcs: Vec<CutArc> }
+
+// A SHAPE_LINE_CHAIN: arcs run through chords, and `bow` names the arc of the chord after each point.
+priv struct Chain { points: Vec<Point>, bow: Vec<i64>, arcs: Vec<CutArc> }
+
+priv fn chain_of(p: Point) -> Chain { Chain { points: [p], bow: [], arcs: [] } }
+
+priv fn Chain.last(c: Chain) -> Point { c.points[c.points.len()-1] }
+
+priv fn Chain.legs(c: Chain) -> u64 { c.bow.len() }
+
+priv fn Chain.leg(c: Chain,i: u64,t: Trace) -> Segment { Segment { a:c.points[i],b:c.points[i+1],trace:t } }
+
+priv fn Chain.line_to(mut c: Chain,p: Point) {
+    if c.last() == p { return }
+    c.points.push(p)
+    c.bow.push(-1)
+}
+
+// SHAPE_ARC::ConvertToPolyline with the micrometre of getArcPolygonizationMaxError.
+priv fn Chain.arc_to(mut c: Chain,arc: CutArc) {
+    c.line_to(arc.a)
+    let .Some(found) = pcbnew.geom.arc_center(plane(arc.a),plane(arc.mid),plane(arc.b)) else {
+        c.line_to(arc.b)
+        return
+    }
+    let r = found.1
+    let flat = std.f64.sqrt(pcbnew.geom.point_seg(plane(arc.mid),plane(arc.a),plane(arc.b)).d)
+    if r < 500.0 || flat < 500.0 {
+        c.line_to(arc.b)
+        return
+    }
+    let sweep = pcbnew.geom.arc_sweep(plane(arc.a),plane(arc.mid),plane(arc.b),found.0)
+    let wide = if sweep < 0.0 { -sweep } else { sweep }
+    let full = 6.28318530717958647692
+    let step = std.num.min(full/8.0,2.0*std.f64.acos(1.0-std.num.min(1.0,1000.0/r)))
+    let n = std.num.max(2,pcbnew.geom.round(wide/step))
+    // The error is split on either side of the arc.
+    let around = (n.to_f64()*full/wide).to_i64()
+    let out = r+r*(1.0-(full/2.0/around.to_f64()).cos())/2.0
+    let from = pcbnew.geom.angle_of(found.0,plane(arc.a))
+    let id = c.arcs.len().to_i64()
+    c.arcs.push(arc)
+    for i in 0..n {
+        let turn = from+sweep*(2*i+1).to_f64()/(2*n).to_f64()
+        c.points.push(Point {
+            x: pcbnew.geom.round(found.0.x.to_f64()+out*turn.cos()),
+            y: pcbnew.geom.round(found.0.y.to_f64()+out*turn.sin()),
+        })
+        c.bow.push(id)
+    }
+    c.points.push(arc.b)
+    c.bow.push(id)
+}
+
+// The legs `from`..`to` of another chain, which goes on where this one ends.
+priv fn Chain.follow(mut c: Chain,o: Chain,from: u64,to: u64) {
+    if from >= to { return }
+    c.line_to(o.points[from])
+    let shift_by = c.arcs.len().to_i64()
+    for arc in o.arcs { c.arcs.push(arc) }
+    for i in from..to {
+        if o.points[i+1] == c.last() { continue }
+        c.points.push(o.points[i+1])
+        c.bow.push(if o.bow[i] < 0 { -1 } else { o.bow[i]+shift_by })
+    }
+}
+
+priv fn Chain.reversed(c: Chain) -> Chain {
+    let out = chain_of(c.last())
+    for arc in c.arcs { out.arcs.push(CutArc { a:arc.b,mid:arc.mid,b:arc.a,trace:arc.trace }) }
+    let i = c.legs()
+    while i > 0 {
+        i -= 1
+        out.points.push(c.points[i])
+        out.bow.push(c.bow[i])
+    }
+    move out
+}
+
+priv fn Chain.on_arc(c: Chain,i: u64) -> bool {
+    (i > 0 && c.bow[i-1] >= 0) || (i < c.legs() && c.bow[i] >= 0)
+}
+
+// Nothing joins an arc between its ends.
+priv fn Chain.joinable(c: Chain,i: u64) -> bool {
+    i == 0 || i == c.legs() || c.bow[i-1] < 0 || c.bow[i-1] != c.bow[i]
+}
+
+// TestSegmentHit without a tolerance.
+priv fn on_leg(p: Point,a: Point,b: Point) -> bool {
+    if p.x < std.num.min(a.x,b.x) || p.x > std.num.max(a.x,b.x) { return false }
+    if p.y < std.num.min(a.y,b.y) || p.y > std.num.max(a.y,b.y) { return false }
+    pcbnew.geom.point_seg(plane(p),plane(a),plane(b)).d < 0.5
+}
+
+// SHAPE_LINE_CHAIN::Simplify: straight corners go, the ends of arcs stay.
+priv fn Chain.simplified(c: Chain) -> Chain {
+    let n = c.points.len()
+    let out = chain_of(c.points[0])
+    for arc in c.arcs { out.arcs.push(arc) }
+    let i: u64 = 0
+    while i+1 < n {
+        let next = i+1
+        while next+1 < n {
+            let straight = true
+            for k in i+1..next+1 {
+                if c.on_arc(k) || !on_leg(c.points[k],c.points[i],c.points[next+1]) {
+                    straight = false
+                    break
+                }
+            }
+            if !straight { break }
+            next += 1
+        }
+        out.points.push(c.points[next])
+        out.bow.push(if next == i+1 { c.bow[i] } else { -1 })
+        i = next
+    }
+    move out
+}
+
+priv fn Chain.long(c: Chain,from: u64) -> f64 {
+    let sum = 0.0
+    for i in from..c.legs() { sum += pcbnew.geom.norm(plane(c.points[i]),plane(c.points[i+1])) }
+    sum
+}
+
+priv fn nearest(x: f64,y: f64) -> Point { Point { x:pcbnew.geom.round(x),y:pcbnew.geom.round(y) } }
+
+// DIRECTION_45::BuildInitialTrace in all four corner modes. A round corner takes up the whole of
+// the shorter leg.
+priv fn drawn_way(a: Point,z: Point,diagonal: bool,right: bool,round: bool,t: Trace) -> Chain {
+    let out = chain_of(a)
+    let w = abs_nm(z.x-a.x)
+    let h = abs_nm(z.y-a.y)
+    if w == 0 || h == 0 || (!right && w == h) {
+        out.line_to(z)
+        return move out
+    }
+    let knee = if right {
+        if diagonal == (h >= w) { Point { x:z.x,y:a.y } } else { Point { x:a.x,y:z.y } }
+    } else { initial_trace(a,z,diagonal)[1] }
+    if round {
+        let u = pcbnew.geom.norm(plane(a),plane(knee))
+        let v = pcbnew.geom.norm(plane(knee),plane(z))
+        let cut = std.num.min(u,v)
+        let kx = knee.x.to_f64()
+        let ky = knee.y.to_f64()
+        let from = if u <= v { a } else {
+            nearest(kx+(a.x-knee.x).to_f64()*cut/u,ky+(a.y-knee.y).to_f64()*cut/u) }
+        let to = if v <= u { z } else {
+            nearest(kx+(z.x-knee.x).to_f64()*cut/v,ky+(z.y-knee.y).to_f64()*cut/v) }
+        let mx = (from.x+to.x).to_f64()/2.0-kx
+        let my = (from.y+to.y).to_f64()/2.0-ky
+        let deep = std.f64.sqrt(mx*mx+my*my)
+        let half = pcbnew.geom.norm(plane(from),plane(to))/2.0
+        if deep >= 1.0 && half >= 1.0 {
+            // The middle of the arc is as far from the corner as its centre less its radius.
+            let by = (cut*cut/deep-cut*half/deep)/deep
+            out.arc_to(CutArc { a:from,mid:nearest(kx+mx*by,ky+my*by),b:to,trace:t })
+            out.line_to(z)
+            return move out
+        }
+    }
+    out.line_to(knee)
+    out.line_to(z)
+    move out
+}
+
+@derive(Copy)
+priv struct Axis { x: f64, y: f64 }
+
+priv fn size_of(x: f64) -> f64 { if x < 0.0 { -x } else { x } }
+
+// PadAxes. Quarter turns are exact, so what leaves along them stays on the grid.
+priv fn pad_axes(deg: f64) -> [Axis; 4] {
+    let whole = pcbnew.geom.round(deg/90.0).to_f64()*90.0
+    let turn = pcbnew.geom.sin_cos(if size_of(deg-whole) < 1e-6 { whole } else { deg })
+    let u = Axis { x:turn.1,y:-turn.0 }
+    let v = Axis { x:-u.y,y:u.x }
+    [u,v,Axis { x:-u.x,y:-u.y },Axis { x:-v.x,y:-v.y }]
+}
+
+priv fn ahead(a: Point,d: Axis,length: f64) -> Point {
+    if size_of(d.x) >= 1e-9 && size_of(d.y) >= 1e-9 && size_of(size_of(d.x)-size_of(d.y)) < 1e-9 {
+        // Rounded up, so that the diagonal still gets there.
+        let exact = length/1.41421356237309504880
+        let leg = exact.to_i64()
+        if leg.to_f64() < exact { leg += 1 }
+        return shift(a,if d.x > 0.0 { leg } else { -leg },if d.y > 0.0 { leg } else { -leg })
+    }
+    shift(a,pcbnew.geom.round(d.x*length),pcbnew.geom.round(d.y*length))
+}
+
+// One pad's copper on the layer of the track.
+@derive(Copy)
+priv struct Mouth { item: u64, span: pcbnew.geom.Span, axes: [Axis; 4] }
+
+priv fn Mouth.holds(m: Mouth,b: pcbnew.board.Board,p: Point) -> bool { pcbnew.drc.near_point(b,m.span,plane(p),0) }
+
+// DistanceToPadEdge.
+priv fn Mouth.edge(m: Mouth,b: pcbnew.board.Board,a: Point,d: Axis) -> f64 {
+    if !m.holds(b,a) { return 0.0 }
+    let bb = pcbnew.geom.span_box(b.geo,m.span)
+    let hi = (bb.x1-bb.x0+bb.y1-bb.y0+2).to_f64()
+    let lo = 0.0
+    while hi-lo > 1.0 {
+        let mid = (lo+hi)/2.0
+        if m.holds(b,ahead(a,d,mid)) { lo = mid } else { hi = mid }
+    }
+    let up = hi.to_i64().to_f64()
+    if up < hi { up+1.0 } else { up }
+}
+
+// The pad of the track's net that has the point on its copper. A via on the same spot is met first.
+priv fn mouth_at(b: pcbnew.board.Board,idx: BoardIndex,a: Point,t: Trace) -> Option<Mouth> {
+    if t.net <= 0 { return .None }
+    let found: Option<Mouth> = .None
+    let nearest_yet = 0.0
+    let box = pcbnew.geom.Box2 { x0:a.x,x1:a.x,y0:a.y,y1:a.y }
+    for j in live_entries(idx,rect_of(box,0)) {
+        let e = idx.entries[j]
+        if e.kind != .Clearance || e.net != t.net || (e.layers & t.layers) == 0 { continue }
+        let item = b.items[e.item]
+        if item.kind == .Via && item.at == plane(a) { return .None }
+        if item.kind != .Pad { continue }
+        let m = Mouth { item:e.item,span:pcbnew.drc.copper(b,e.item,t.layers),axes:pad_axes(item.deg) }
+        if !m.holds(b,a) { continue }
+        let far = pcbnew.geom.norm(item.at,plane(a))
+        if found is .Some(old) { if old.item == m.item || far >= nearest_yet { continue } }
+        found = .Some(m)
+        nearest_yet = far
+    }
+    found
+}
+
+// Folds back on itself, or nearly.
+priv fn sharp_turn(a: Segment,b: Segment) -> bool { corner_score(a,b) >= 50 }
+
+// IsCleanExit.
+priv fn leaves_cleanly(c: Chain,m: Mouth,b: pcbnew.board.Board,t: Trace) -> bool {
+    if c.legs() < 1 || c.bow[0] >= 0 { return false }
+    let a = c.points[0]
+    let dx = (c.points[1].x-a.x).to_f64()
+    let dy = (c.points[1].y-a.y).to_f64()
+    let len = std.f64.sqrt(dx*dx+dy*dy)
+    if len <= 0.0 { return false }
+    for d in m.axes {
+        // Within a few hundredths of a degree, for rounding on the way.
+        if (dx*d.x+dy*d.y)/len <= 0.0 || size_of(dx*d.y-dy*d.x)/len > 5e-4 { continue }
+        if c.legs() == 1 { return true }
+        if len+2.0 < m.edge(b,a,d)+(t.width/2).to_f64() { return false }
+        return !sharp_turn(c.leg(0,t),c.leg(1,t))
+    }
+    false
+}
+
+priv struct WayOut { score: f64, way: Chain, join: u64 }
+
+priv enum Exit { NoPad, Clean, Stuck, Fixed(Chain) }
+
+// FixExit: straight out of the pad for a track's width past its edge, and from there back onto one
+// of the first corners of the line, by the way that is shortest and turns least.
+priv fn fix_exit(mut b: pcbnew.board.Board,idx: BoardIndex,c: Chain,m: Mouth,t: Trace,ends: PadEnds,most: u64) -> Exit {
+    if c.legs() < 1 || !m.holds(b,c.points[0]) { return .NoPad }
+    if leaves_cleanly(c,m,b,t) { return .Clean }
+    let a = c.points[0]
+    let n = c.points.len()
+    let ways: Vec<WayOut> = []
+    for d in m.axes {
+        let stub = ahead(a,d,m.edge(b,a,d)+std.num.max(t.width,1).to_f64())
+        for k in 1..std.num.min(most,n-1)+1 {
+            if !c.joinable(k) { continue }
+            let to = c.points[k]
+            // Joined inside the pad the stub would hang out of it.
+            if m.holds(b,to) { continue }
+            let tries: Vec<Chain> = []
+            if to == stub { tries.push(chain_of(stub)) } else {
+                for diagonal in [false,true] { tries.push(drawn_way(stub,to,diagonal,ends.right,ends.round,t)) }
+                // Through the middle, where two legs do not line up with both the stub and the rest.
+                let half = Point { x:(stub.x+to.x)/2,y:(stub.y+to.y)/2 }
+                for first in [false,true] {
+                    for second in [false,true] {
+                        let way = drawn_way(stub,half,first,ends.right,ends.round,t)
+                        let rest = drawn_way(half,to,second,ends.right,ends.round,t)
+                        way.follow(rest,0,rest.legs())
+                        tries.push(move way)
+                    }
+                }
+            }
+            for part in tries {
+                let long_way = chain_of(a)
+                long_way.line_to(stub)
+                long_way.follow(part,0,part.legs())
+                let way = long_way.simplified()
+                if way.legs() < 1 || way.last() != to { continue }
+                // With the leg it joins, it may fold back nowhere.
+                let near_by = way.clone()
+                if k+1 < n { near_by.line_to(c.points[k+1]) }
+                let turns: i64 = 0
+                let folds = false
+                for i in 1..near_by.legs() {
+                    let v = corner_score(near_by.leg(i-1,t),near_by.leg(i,t))
+                    if v >= 50 { folds = true }
+                    turns += v
+                }
+                if folds || !leaves_cleanly(near_by,m,b,t) { continue }
+                let score = way.long(0)+c.long(k)+(turns*std.num.max(t.width,1)).to_f64()/5.0
+                // In order of score, and of finding for the same.
+                let at = ways.len()
+                while at > 0 && ways[at-1].score > score { at -= 1 }
+                ways.insert(at,WayOut { score,way:move way,join:k }) ?? ()
+            }
+        }
+    }
+    if ways.is_empty() { return .Stuck }
+    let picked: Option<u64> = .None
+    for i in 0..ways.len() {
+        let legs: Vec<Segment> = []
+        for k in 0..ways[i].way.legs() { legs.push(ways[i].way.leg(k,t)) }
+        if checked_hits(mut b,idx,legs,500) is .Some(hits) { if hits.is_empty() {
+            picked = .Some(i)
+            break
+        } }
+    }
+    if picked is .None && ends.colliding { picked = .Some(0) }
+    let .Some(i) = picked else { return .Stuck }
+    let out = ways[i].way.clone()
+    out.follow(c,ways[i].join,c.legs())
+    .Fixed(move out)
+}
+
+// Enforce. None leaves the line as it is.
+priv fn enter_pads(mut b: pcbnew.board.Board,idx: BoardIndex,path: Vec<Segment>,ends: PadEnds) -> Option<PadEntered> {
+    if path.is_empty() { return .None }
+    let t = path[0].trace
+    let line = chain_of(path[0].a)
+    for s in path {
+        if s.a != line.last() { return .None }
+        let bent = false
+        for arc in ends.arcs {
+            if arc.a == s.a && arc.b == s.b {
+                line.arc_to(CutArc { a:arc.a,mid:arc.mid,b:arc.b,trace:t })
+                bent = true
+                break
+            }
+        }
+        if !bent { line.line_to(s.b) }
+    }
+    if line.legs() < 1 { return .None }
+    let start: Option<Mouth> = .None
+    let end: Option<Mouth> = .None
+    if ends.leaves { start = mouth_at(b,idx,line.points[0],t) }
+    if ends.enters { end = mouth_at(b,idx,line.last(),t) }
+    let changed = false
+    let clean = false
+    if start is .Some(m) {
+        match fix_exit(mut b,idx,line,m,t,ends,3) {
+            .Fixed(now) => {
+                line = now.clone()
+                changed = true
+                clean = true
+            }
+            .Clean => { clean = true }
+            _ => {}
+        }
+    }
+    if end is .Some(m) {
+        // Back into the pad it came from there is no entry to put right.
+        let same = if start is .Some(s) { s.item == m.item } else { false }
+        // Joins no further back than the end of a clean exit.
+        let most: u64 = if clean { std.num.min(3,line.points.len()-2) } else { 3 }
+        if !same && most > 0 {
+            if fix_exit(mut b,idx,line.reversed(),m,t,ends,most) is .Fixed(now) {
+                line = now.reversed()
+                changed = true
+            }
+        }
+    }
+    if !changed { return .None }
+    let out = PadEntered { path:[],arcs:[] }
+    let i: u64 = 0
+    while i < line.legs() {
+        let from = i
+        i += 1
+        if line.bow[from] < 0 {
+            append(mut out.path,line.points[from],line.points[i],t)
+            continue
+        }
+        while i < line.legs() && line.bow[i] == line.bow[from] { i += 1 }
+        append(mut out.path,line.points[from],line.points[i],t)
+        out.arcs.push(line.arcs[line.bow[from].to_u64()])
+    }
+    .Some(move out)
+}

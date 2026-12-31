@@ -194,6 +194,9 @@ pub(super) fn move_to(n: &mut Sexpr, f: &dyn Fn(XY) -> XY) {
     map_points(n, f);
 }
 pub(super) fn shift(n: &mut Sexpr, [dx, dy]: XY) {
+    if crate::editors::stitching::is(n) {
+        return crate::editors::stitching::moved(n, &|p| [p[0] + dx, p[1] + dy]);
+    }
     move_to(n, &|p| [p[0] + dx, p[1] + dy]);
 }
 
@@ -545,8 +548,18 @@ fn flip_item(n: &mut Sexpr, x: f64, copper: usize) -> R<()> {
 }
 fn flip_item_with(n: &mut Sexpr, x: f64, copper: usize, board_version: Option<i64>) -> R<()> {
     let kind = n.key().to_string();
-    if matches!(kind.as_str(), "group" | "generated") {
-        return Err(format!("A {kind} cannot be flipped yet"));
+    if kind == "group" {
+        return Ok(());
+    }
+    if crate::editors::stitching::is(n) {
+        crate::editors::stitching::moved(n, &|p| [2. * x - p[0], p[1]]);
+        flip_layers(n, copper);
+        return Ok(());
+    }
+    if kind == "generated" {
+        move_to(n, &|p| [2. * x - p[0], p[1]]);
+        flip_layers(n, copper);
+        return Ok(());
     }
     move_to(n, &|p| [2. * x - p[0], p[1]]);
     flip_layers(n, copper);
@@ -637,11 +650,14 @@ fn mirror_symbolic(n: &mut Sexpr, at: XY, how: Mirror) -> R<()> {
                 return Err("Missing position".into());
             }
         }
+        "group" => {}
+        "polygon" => map_points(n, &flip(at)),
+        "barcode" => move_to(n, &flip(at)),
         "image" => {
             move_to(n, &flip(at));
             pictures::mirror(n, how)?;
         }
-        k => return Err(format!("A {k} cannot be mirrored yet")),
+        k => return Err(format!("Cannot mirror {k}")),
     }
     Ok(())
 }
@@ -813,20 +829,319 @@ pub(super) fn zone(layer: &str, outline: &[XY], spec: &ZoneSpec) -> R<Sexpr> {
     Ok(list("zone", n))
 }
 
-/// A number the person typed, in mm unless it says otherwise.
+/// Maximum nesting depth for `ExprParser` (parentheses and chained unary signs).
+const EXPR_MAX_DEPTH: usize = 128;
+
+/// A number or KiCad `grammar.lemon` arithmetic expression the person typed, in mm unless it says otherwise.
 pub fn length(value: &str) -> R<f64> {
-    let v = value.trim();
-    let (n, unit) = v.split_at(v.find(|c: char| c.is_ascii_alphabetic() || c == '"').unwrap_or(v.len()));
-    let n: f64 = n.trim().parse().map_err(|_| format!("{value} is not a length"))?;
-    let mm = match unit.trim() {
-        "" | "mm" => n,
-        "mil" | "mils" => n * 0.0254,
-        "in" | "\"" => n * 25.4,
-        "um" => n / 1e3,
-        u => return Err(format!("{u} is not a unit of length")),
-    };
+    length_in(value, LengthUnit::Mm)
+}
+
+/// The unit the person works in: a bare number is in it, and lengths are shown in it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LengthUnit {
+    #[default]
+    Mm,
+    Mil,
+    In,
+}
+
+impl LengthUnit {
+    pub fn mm(self) -> f64 {
+        match self {
+            Self::Mm => 1.0,
+            Self::Mil => 0.0254,
+            Self::In => 25.4,
+        }
+    }
+}
+
+/// Evaluate a KiCad `grammar.lemon` length expression (`%left PLUS MINUS < %right UNIT < %left DIVIDE MULT`)
+/// in the active user `unit`, returning mm. Empty input is rejected; finite & board-range checked.
+pub fn length_in(value: &str, unit: LengthUnit) -> R<f64> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{value} is not a length"));
+    }
+    let active_to_mm = unit.mm();
+    let mut p = ExprParser::new(trimmed, active_to_mm, true);
+    let active_val = p.parse_expr().map_err(|e| match e {
+        ExprErr::DivZero => "Division by zero".to_owned(),
+        ExprErr::Range => "Coordinate or angle out of range".to_owned(),
+        ExprErr::Syntax => format!("{value} is not a length"),
+    })?;
+    p.skip_ws();
+    if !p.is_eof() {
+        return Err(format!("{value} is not a length"));
+    }
+    let mm = active_val * active_to_mm;
     units(mm)?;
-    Ok(mm)
+    // To the nanometre, as KiCad keeps it: what is shown in mils or inches reads back as it was.
+    Ok((mm * 1e6).round() / 1e6)
+}
+
+/// Evaluate a KiCad `grammar.lemon` angle expression in degrees. Empty input (including bare `"°"`) is rejected.
+pub fn angle_expr(value: &str) -> R<f64> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{value} is not an angle"));
+    }
+    let mut p = ExprParser::new(trimmed, 1.0, false);
+    let deg = p.parse_expr().map_err(|e| match e {
+        ExprErr::DivZero => "Division by zero".to_owned(),
+        ExprErr::Range => "Coordinate or angle out of range".to_owned(),
+        ExprErr::Syntax => format!("{value} is not an angle"),
+    })?;
+    p.skip_ws();
+    if !p.is_eof() || !deg.is_finite() {
+        return Err(format!("{value} is not an angle"));
+    }
+    Ok(deg)
+}
+
+enum ExprErr {
+    Syntax,
+    DivZero,
+    Range,
+}
+
+struct ExprParser<'a> {
+    bytes: &'a [u8],
+    src: &'a str,
+    pos: usize,
+    active_to_mm: f64,
+    allow_length_units: bool,
+    depth: usize,
+}
+
+impl<'a> ExprParser<'a> {
+    fn new(src: &'a str, active_to_mm: f64, allow_length_units: bool) -> Self {
+        Self { bytes: src.as_bytes(), src, pos: 0, active_to_mm, allow_length_units, depth: 0 }
+    }
+    fn is_eof(&self) -> bool {
+        self.pos >= self.bytes.len()
+    }
+    /// Skip Unicode whitespace (preserving pasted NBSP like `"100\u{a0}mil"`).
+    fn skip_ws(&mut self) {
+        while let Some(ch) = self.src[self.pos..].chars().next() {
+            if ch.is_whitespace() {
+                self.pos += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+    }
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+    fn enter(&mut self) -> Result<(), ExprErr> {
+        if self.depth >= EXPR_MAX_DEPTH {
+            return Err(ExprErr::Syntax);
+        }
+        self.depth += 1;
+        Ok(())
+    }
+    fn leave(&mut self) {
+        self.depth -= 1;
+    }
+    fn checked(v: f64) -> Result<f64, ExprErr> {
+        if v.is_finite() { Ok(v) } else { Err(ExprErr::Range) }
+    }
+    fn parse_expr(&mut self) -> Result<f64, ExprErr> {
+        self.enter()?;
+        let res = (|| {
+            let mut val = self.parse_term()?;
+            loop {
+                self.skip_ws();
+                match self.peek() {
+                    Some(b'+') => {
+                        self.pos += 1;
+                        val = Self::checked(val + self.parse_term()?)?;
+                    }
+                    Some(b'-') => {
+                        self.pos += 1;
+                        val = Self::checked(val - self.parse_term()?)?;
+                    }
+                    _ => break,
+                }
+            }
+            Ok(val)
+        })();
+        self.leave();
+        res
+    }
+    /// Matches KiCad `grammar.lemon` precedence: `%left PLUS MINUS < %right UNIT < %left DIVIDE MULT`.
+    /// `3/2in` -> `(3/2)in`, `1in/2` -> `(1in)/2`, `(1+2)in` -> `3in`.
+    fn parse_term(&mut self) -> Result<f64, ExprErr> {
+        self.enter()?;
+        let res = (|| {
+            let mut val = self.parse_unary()?;
+            loop {
+                self.skip_ws();
+                match self.peek() {
+                    Some(b'*') => {
+                        self.pos += 1;
+                        val = Self::checked(val * self.parse_unary()?)?;
+                    }
+                    Some(b'/') => {
+                        self.pos += 1;
+                        let rhs = self.parse_unary()?;
+                        if rhs == 0.0 {
+                            return Err(ExprErr::DivZero);
+                        }
+                        val = Self::checked(val / rhs)?;
+                    }
+                    _ => {
+                        if self.allow_length_units {
+                            if let Some(unit_mm) = self.take_length_unit() {
+                                val = Self::checked(val * (unit_mm / self.active_to_mm))?;
+                                continue;
+                            }
+                        } else if self.take_angle_unit() {
+                            continue;
+                        }
+                        break;
+                    }
+                }
+            }
+            Ok(val)
+        })();
+        self.leave();
+        res
+    }
+    /// Prefix `+/-` has `MINUS` precedence in KiCad `grammar.lemon` (below `UNIT` and `*`/`/`),
+    /// so it consumes the following multiplicative/unit chain (`3/-2in` = `3/-(2in)`, `8/-2*2` = `8/-(2*2)`).
+    fn parse_unary(&mut self) -> Result<f64, ExprErr> {
+        self.skip_ws();
+        match self.peek() {
+            Some(b'+') => {
+                self.pos += 1;
+                self.parse_term()
+            }
+            Some(b'-') => {
+                self.pos += 1;
+                Self::checked(-self.parse_term()?)
+            }
+            _ => self.parse_primary(),
+        }
+    }
+    fn parse_primary(&mut self) -> Result<f64, ExprErr> {
+        self.skip_ws();
+        if self.peek() == Some(b'(') {
+            self.pos += 1;
+            let val = self.parse_expr()?;
+            self.skip_ws();
+            if self.peek() != Some(b')') {
+                return Err(ExprErr::Syntax);
+            }
+            self.pos += 1;
+            return Ok(val);
+        }
+        let start = self.pos;
+        let mut saw_digit = false;
+        let mut saw_comma = false;
+        while let Some(b) = self.peek() {
+            if b.is_ascii_digit() {
+                saw_digit = true;
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        if matches!(self.peek(), Some(b'.' | b',')) {
+            saw_comma = self.peek() == Some(b',');
+            self.pos += 1;
+            while let Some(b) = self.peek() {
+                if b.is_ascii_digit() {
+                    saw_digit = true;
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        if !saw_digit {
+            return Err(ExprErr::Syntax);
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            let save = self.pos;
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            let exp_start = self.pos;
+            while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                self.pos += 1;
+            }
+            if self.pos == exp_start {
+                self.pos = save;
+            }
+        }
+        let token = &self.src[start..self.pos];
+        let num: f64 = if saw_comma {
+            token.replace(',', ".").parse()
+        } else {
+            token.parse()
+        }
+        .map_err(|_| ExprErr::Syntax)?;
+        Self::checked(num)
+    }
+    fn take_angle_unit(&mut self) -> bool {
+        let rest = &self.src[self.pos..];
+        if rest.starts_with('°') {
+            self.pos += '°'.len_utf8();
+            return true;
+        }
+        if rest.get(..3).is_some_and(|s| s.eq_ignore_ascii_case("deg"))
+            && !rest.as_bytes().get(3).is_some_and(|b| b.is_ascii_alphanumeric())
+        {
+            self.pos += 3;
+            return true;
+        }
+        false
+    }
+    fn take_length_unit(&mut self) -> Option<f64> {
+        let rest = &self.src[self.pos..];
+        if rest.starts_with('"') {
+            self.pos += 1;
+            return Some(25.4);
+        }
+        for (sym, factor) in [("µm", 0.001), ("µM", 0.001), ("μm", 0.001), ("μM", 0.001)] {
+            if rest.starts_with(sym) {
+                let after = &rest[sym.len()..];
+                if !after.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric()) {
+                    self.pos += sym.len();
+                    return Some(factor);
+                }
+            }
+        }
+        let ident_len = rest.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
+        if ident_len == 0 {
+            return None;
+        }
+        let unit = &rest[..ident_len];
+        let factor = if unit.eq_ignore_ascii_case("mm") {
+            1.0
+        } else if unit.eq_ignore_ascii_case("mil")
+            || unit.eq_ignore_ascii_case("mils")
+            || unit.eq_ignore_ascii_case("th")
+            || unit.eq_ignore_ascii_case("thou")
+        {
+            0.0254
+        } else if unit.eq_ignore_ascii_case("in") || unit.eq_ignore_ascii_case("inch") || unit.eq_ignore_ascii_case("inches") {
+            25.4
+        } else if unit.eq_ignore_ascii_case("um") {
+            0.001
+        } else if unit.eq_ignore_ascii_case("cm") {
+            10.0
+        } else if unit.eq_ignore_ascii_case("m") {
+            1000.0
+        } else {
+            return None;
+        };
+        self.pos += ident_len;
+        Some(factor)
+    }
 }
 pub(super) fn positive(value: &str) -> R<f64> {
     length(value).and_then(|v| if v > 0. { Ok(v) } else { Err("It must be more than zero".into()) })
@@ -858,7 +1173,7 @@ impl Doc {
             return Err("A new net needs a name".into());
         }
         if !self.has_net(name) && self.file_version()? < super::fill::NAMED_NETS_SINCE {
-            return Err("This board is in an older format. Save it once in KiCad 10 to add nets here".into());
+            return Err("This board is in an older format. Use Upgrade File Format before you add nets".into());
         }
         Ok(())
     }
@@ -870,7 +1185,7 @@ impl Doc {
         };
         match self.expression(*t)?.get("net").and_then(|n| n.items().get(1)) {
             Some(Sexpr::Atom(a)) if !a.starts_with('"') => {
-                Err("This board is in an older format. Save it once in KiCad 10 to add nets here".into())
+                Err("This board is in an older format. Use Upgrade File Format before you add nets".into())
             }
             _ => Ok(()),
         }
@@ -901,7 +1216,7 @@ impl Doc {
                 let copper = self.copper();
                 let board_version = board.then(|| self.file_version().ok()).flatten();
                 let (pieces, whole) = self.split_pieces(ids)?;
-                let ids = &if board { self.drawn_items(&whole)? } else { whole };
+                let ids = &if board { self.drawn_items(&whole)? } else { self.groups.leaves(&whole) };
                 for t in if ids.is_empty() && !pieces.is_empty() { vec![] } else { self.owners(ids)? } {
                     let mut n = self.expression(t)?;
                     match (board, n.key() == "footprint") {
@@ -933,11 +1248,45 @@ impl Doc {
             Edit::Duplicate { ids, delta, numbers } => {
                 let mut copies = HashMap::new();
                 let mut used_zones: Option<HashSet<String>> = None;
+                // Group selected table cells by owner table: generated tables cannot be duplicated on
+                // a board (KiCad edit_tool.cpp), and regular tables duplicate trimmed to selected cells.
+                let mut cell_groups: Vec<(u64, Vec<u64>)> = Vec::new();
+                let mut non_cells: Vec<u64> = Vec::new();
+                for &id in ids {
+                    if pieces::is_table_cell(id) {
+                        let owner = self.owner(id)?;
+                        if board && self.table_cell(id).is_some_and(|c| c.generated) {
+                            return Err("Generated tables cannot be duplicated".into());
+                        }
+                        if let Some((_, list)) = cell_groups.iter_mut().find(|(o, _)| *o == owner) {
+                            list.push(id);
+                        } else {
+                            cell_groups.push((owner, vec![id]));
+                        }
+                    } else {
+                        non_cells.push(id);
+                    }
+                }
+                for (owner, cids) in &cell_groups {
+                    if non_cells.contains(owner) {
+                        continue;
+                    }
+                    // On a board, KiCad `EDIT_TOOL::Duplicate` (`FilterCollectorForTableCells`) duplicates
+                    // the whole table; on a sheet, Duplicate is Copy+Paste so it trims to selected cells.
+                    let mut n = if board {
+                        self.expression(self.get(*owner)?)?
+                    } else {
+                        self.trim_table_for_cells(*owner, cids)?
+                    };
+                    shift(&mut n, *delta);
+                    super::placement::renew(&mut n);
+                    batch.put.push(n);
+                }
                 // Texts of footprints stay behind when there is something else to repeat, as in KiCad.
-                let text = |id: &u64| board && pieces::is_piece(*id) && !pieces::is_pad(*id);
-                let rest: Vec<u64> = ids.iter().copied().filter(|id| !text(id)).collect();
-                let ids = if rest.is_empty() { ids } else { &rest };
-                for t in self.owners(ids)? {
+                let text = |id: &u64| board && pieces::is_piece(*id) && !pieces::is_pad(*id) && !pieces::is_table_cell(*id);
+                let rest: Vec<u64> = non_cells.iter().copied().filter(|id| !text(id)).collect();
+                let ids = if rest.is_empty() { non_cells } else if board { self.in_place_of_pads(&rest)? } else { rest };
+                for t in if ids.is_empty() && !cell_groups.is_empty() { vec![] } else { self.owners(&ids)? } {
                     let mut n = self.expression(t)?;
                     if n.key() == "group" {
                         return Err("Duplicate the group's items, not the group".into());
@@ -967,11 +1316,16 @@ impl Doc {
                 }
                 if board {
                     batch.made = (0..batch.put.len()).collect();
-                    batch.put.extend(self.stacks_copied(ids, &copies, &|p| [p[0] + delta[0], p[1] + delta[1]])?);
+                    batch.put.extend(self.stacks_copied(&ids, &copies, &|p| [p[0] + delta[0], p[1] + delta[1]])?);
                 }
                 if let Some(numbers) = numbers.as_ref().filter(|_| !board) {
                     let sheet = sexpr::parse(&decode_snapshot(self.render()?)?).map_err(|e| e.to_string())?;
                     self.renumber(&mut batch.put, numbers, &sheet)?;
+                }
+                // As pasted ones they get names, pages and suffixes of their own.
+                if !board && batch.put.iter().any(|n| n.key() == "sheet") {
+                    let sheet = sexpr::parse(&decode_snapshot(self.render()?)?).map_err(|e| e.to_string())?;
+                    self.fit_sheets(&mut batch.put, &sheet, &Default::default(), numbers.as_ref())?;
                 }
             }
             Edit::DragTurned { ids, delta, about, over, turn } => {
@@ -989,11 +1343,13 @@ impl Doc {
                     batch.put.push(n);
                 }
             }
-            Edit::Drag { ids, delta } => {
+            Edit::Drag { ids, delta } | Edit::DragFree { ids, delta } => {
+                let free = matches!(edit, Edit::DragFree { .. });
                 let (pieces, whole) = self.split_pieces(ids)?;
                 if !whole.is_empty() || pieces.is_empty() {
-                    batch = match self.drag_block(&whole, *delta)? {
+                    batch = match self.drag_block(&whole, *delta, free)? {
                         Some(block) => block,
+                        None if free => return Err("Only footprints, vias and tracks are dragged at a free angle".into()),
                         None => self.drag(&whole, *delta)?,
                     };
                 }
@@ -1014,7 +1370,8 @@ impl Doc {
                 if effective.thieving {
                     effective.priority = self.next_unique_copper_zone_priority()?;
                 }
-                let built = zone(layer, points, &effective)?;
+                let mut built = zone(layer, points, &effective)?;
+                zone_settings::follow(&mut built, &self.board_defaults(), effective.solid, self.file_version()?);
                 zone_settings::fits(&built, self.file_version()?)?;
                 batch.put.push(built);
             }
@@ -1082,6 +1439,7 @@ impl Doc {
             Edit::Outset { made, gone, .. } if board => batch = self.draw_outset(made, gone)?,
             Edit::Stack { stack, net, was, .. } if board => batch = self.put_stack(stack, net, was.as_deref())?,
             Edit::StackFrom { ids } if board => batch = self.stack_from(ids)?,
+            Edit::Rebuild { ids } if board => batch = self.stacks_again(ids)?,
             Edit::MergeZones { ids } if board => batch = self.merge_zones(ids)?,
             Edit::CutZone { id, points } if board => batch = self.cut_zone(*id, points)?,
             Edit::CopyZone { id, delta, points, layer } if board => batch = self.copy_zone(*id, *delta, points.as_deref(), layer.as_deref())?,
@@ -1091,11 +1449,15 @@ impl Doc {
             Edit::Redraw { id, figure, also } => batch = self.redraw_on_sheet(*id, figure, also.as_ref())?,
             Edit::Text { layer, at, text: words, height, pen } if board => {
                 self.known_layer(layer)?;
-                batch.put.push(text(layer, *at, words, *height, *pen)?);
+                let mut n = text(layer, *at, words, *height, *pen)?;
+                crate::editors::text_style::follow(&mut n, &self.board_defaults());
+                batch.put.push(n);
             }
             Edit::Plate { layer, what, ends, text, height, pen, width, cells } if board => {
                 self.known_layer(layer)?;
-                batch.put.push(plates::make(layer, *what, *ends, text, *height, *pen, *width, *cells)?);
+                let mut n = plates::make(layer, *what, *ends, text, *height, *pen, *width, *cells)?;
+                crate::editors::text_style::follow(&mut n, &self.board_defaults());
+                batch.put.push(n);
             }
             Edit::Plate { what, ends, text, height, width, cells, .. } if self.kind == KB_DOC_SCHEMATIC => {
                 batch.put.push(plates::sheet_plate(*what, *ends, text, *height, *width, *cells)?);
@@ -1136,7 +1498,9 @@ impl Doc {
                             *place.entry(owner).or_insert(batch.put.len() - 1)
                         }
                     };
-                    if pieces::is_pad(*id) {
+                    if pieces::is_table_cell(*id) {
+                        self.set_table_cell_property(&mut batch.put[at], *id, key, value)?;
+                    } else if pieces::is_pad(*id) {
                         self.set_pad_row(&mut batch.put[at], self.pad_place(*id)?.1, key, value)?;
                     } else if pieces::is_piece(*id) {
                         self.change_piece(&mut batch.put[at], *id, &mut |n| self.set_board_property(n, key, value))?;
@@ -1285,6 +1649,10 @@ impl Doc {
                 // The marks of a map are at the holes, and the engine leaves a picture's own angle alone.
                 if pictures::is(n) {
                     pictures::turn_for(n, about, degrees, board_version)?;
+                } else if crate::editors::stitching::is(n) {
+                    crate::editors::stitching::moved(n, &rotate_ccw(about, degrees));
+                } else if n.key() == "group" {
+                    // Groups have no geometry of their own.
                 } else if n.key() == "footprint"
                     && board_version.is_some_and(|v| v < pictures::PICTURE_TRANSFORM_SINCE)
                     && n.all("image").next().is_some()
@@ -1437,6 +1805,9 @@ impl Doc {
     }
 
     pub(super) fn set_board_property(&self, n: &mut Sexpr, key: &str, value: &str) -> R<()> {
+        if crate::editors::stitching::is(n) {
+            return self.set_area(n, key, value);
+        }
         if key == unused_pads::KEY {
             return unused_pads::set(n, None, value, &self.copper_names());
         }
@@ -1711,6 +2082,9 @@ impl Doc {
     }
     /// What a board item offers for editing beyond its fields, in the order a person reads it.
     pub(super) fn board_properties(&self, n: &Sexpr) -> Vec<(String, String, bool)> {
+        if crate::editors::stitching::is(n) {
+            return self.area_properties(n);
+        }
         let kind = n.key();
         let mut out: Vec<(String, String, bool)> = vec![];
         let mut add = |k: &str, v: String| out.push((k.into(), v, true));
@@ -2331,4 +2705,67 @@ fn item_form_previews_pad_rows_without_changing_the_board() {
         assert_eq!(doc.tried(id, &[]).unwrap(), own);
     }
     assert!(doc.text().unwrap() == before);
+}
+
+#[test]
+fn shared_length_and_angle_expr_parser_matches_kicad_grammar() {
+    assert!((length("3+2").unwrap() - 5.0).abs() < 1e-9);
+    assert!((length("100mil + 1mm").unwrap() - 3.54).abs() < 1e-9);
+    assert!((length("3/2in").unwrap() - 38.1).abs() < 1e-9);
+    assert!((length("3/-2in").unwrap() - (-3.0 / 50.8)).abs() < 1e-6);
+    assert!((length("1,5").unwrap() - 1.5).abs() < 1e-9);
+    assert!((length("100\u{a0}mil").unwrap() - 2.54).abs() < 1e-9);
+    assert!((length("100thou").unwrap() - 2.54).abs() < 1e-9);
+    assert!((length("5µm").unwrap() - 0.005).abs() < 1e-9);
+    assert!((length("1e-3").unwrap() - 0.001).abs() < 1e-9);
+    assert!((length_in("100 + 1mm", LengthUnit::Mil).unwrap() - 3.54).abs() < 1e-9);
+    assert_eq!(length("far").unwrap_err(), "far is not a length");
+    assert!(length("").is_err());
+    assert!(length("1 / 0").is_err());
+    assert!(length("1/1e999").is_err());
+    assert!(length("1/(1e200*1e200)").is_err());
+    assert!(length(&format!("{}1{}", "(".repeat(200), ")".repeat(200))).is_err());
+    assert!(length(&format!("{}1", "-".repeat(200))).is_err());
+    assert!((angle_expr("360/8").unwrap() - 45.0).abs() < 1e-9);
+    assert!(angle_expr("").is_err());
+    assert!(angle_expr("°").is_err());
+    assert!(angle_expr("90´´").is_err());
+}
+
+#[test]
+fn flip_item_handles_group_and_generated_via_stitch() {
+    let mut grp = sexpr::parse(r#"(group "G1" (uuid "11111111-0000-4000-8000-000000000001") (members))"#).unwrap();
+    let before = grp.to_file();
+    flip_item(&mut grp, 10.0, 2).unwrap();
+    assert_eq!(grp.to_file(), before);
+
+    let mut stitch = sexpr::parse(
+        r#"(generated (uuid "22222222-0000-4000-8000-000000000001") (type via_stitch) (name "Via Stitching")
+            (layer "F.Cu") (origin (xy 2 4)) (outline (pts (xy 0 0) (xy 6 0) (xy 6 5)))
+            (templates (template (name "via") (via (at 0 0) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu"))))
+            (members))"#,
+    )
+    .unwrap();
+    flip_item(&mut stitch, 10.0, 2).unwrap();
+    assert_eq!(stitch.get("layer").unwrap().arg(0), "B.Cu");
+    assert_eq!(stitch.at(&["origin", "xy"]).unwrap().compact(), "(xy 18 4)");
+    let pts: Vec<String> = stitch.at(&["outline", "pts"]).unwrap().all("xy").map(|p| p.compact()).collect();
+    assert_eq!(pts, vec!["(xy 20 0)", "(xy 14 0)", "(xy 14 5)"]);
+}
+
+#[test]
+fn mirror_symbolic_handles_group_polygon_and_barcode() {
+    let mut grp = sexpr::parse(r#"(group "SG" (uuid "33333333-0000-4000-8000-000000000001") (members))"#).unwrap();
+    let before = grp.to_file();
+    mirror_symbolic(&mut grp, [5.0, 5.0], Mirror::Horizontal).unwrap();
+    assert_eq!(grp.to_file(), before);
+
+    let mut poly = sexpr::parse(r#"(polygon (pts (xy 1 2) (xy 4 2) (xy 4 6)) (uuid "44444444-0000-4000-8000-000000000001"))"#).unwrap();
+    mirror_symbolic(&mut poly, [5.0, 5.0], Mirror::Horizontal).unwrap();
+    let pts: Vec<String> = poly.get("pts").unwrap().all("xy").map(|p| p.compact()).collect();
+    assert_eq!(pts, vec!["(xy 9 2)", "(xy 6 2)", "(xy 6 6)"]);
+
+    let mut code = sexpr::parse(r#"(barcode (at 2 3 0) (size 4 4) (uuid "55555555-0000-4000-8000-000000000001"))"#).unwrap();
+    mirror_symbolic(&mut code, [5.0, 5.0], Mirror::Vertical).unwrap();
+    assert_eq!(code.xy("at"), Some([2.0, 7.0]));
 }

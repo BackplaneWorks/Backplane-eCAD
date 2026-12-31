@@ -24,6 +24,8 @@ pub struct Renewal {
     pub maps: bool,
     /// Also the value of a power symbol, which names its net.
     pub power: bool,
+    /// Pin names and numbers visibility (`pin_names` / `pin_numbers` `(hide yes)`).
+    pub pin_visibility: bool,
 }
 /// The numbers taken in the whole project, and what became of those that changed.
 #[derive(Clone, Debug, Default)]
@@ -417,6 +419,43 @@ fn renew_pins(out: &mut Sexpr, def: &Sexpr, how: &Renewal, what: &mut BTreeSet<&
 }
 
 const MAPS: [&str; 2] = ["pin_maps", "associated_footprints"];
+const PIN_VIS_KEYS: [&str; 2] = ["pin_numbers", "pin_names"];
+
+fn pin_vis_hidden(def: &Sexpr, key: &str) -> bool {
+    def.get(key).is_some_and(|n| n.flag("hide"))
+}
+
+fn pin_vis_differs(a: &Sexpr, b: &Sexpr) -> bool {
+    PIN_VIS_KEYS.iter().any(|k| pin_vis_hidden(a, k) != pin_vis_hidden(b, k))
+}
+
+/// Keep the sheet definition's `pin_numbers` and `pin_names` hide flags on `def` when
+/// "Pin names and numbers visibility" is unchecked in Update Symbols from Library.
+fn preserve_pin_visibility(def: &mut Sexpr, old: &Sexpr) {
+    let is_hide = |n: &Sexpr| n.key() == "hide" || matches!(n, Sexpr::Atom(a) if a == "hide");
+    for key in PIN_VIS_KEYS {
+        let want_hide = pin_vis_hidden(old, key);
+        if pin_vis_hidden(def, key) == want_hide {
+            continue;
+        }
+        if let Some(node) = def.get_mut(key) {
+            node.items_mut().retain(|n| !is_hide(n));
+            if want_hide {
+                node.items_mut().push(list("hide", [atom("yes")]));
+            }
+            if node.items().len() == 1 {
+                def.items_mut().retain(|n| n.key() != key);
+            }
+        } else if want_hide {
+            let before: &[&str] = if key == "pin_numbers" {
+                &["pin_names", "exclude_from_sim", "in_bom", "on_board", "property", "symbol", "embedded_fonts"]
+            } else {
+                &["exclude_from_sim", "in_bom", "on_board", "property", "symbol", "embedded_fonts"]
+            };
+            put(def, list(key, [list("hide", [atom("yes")])]), before);
+        }
+    }
+}
 /// A sheet's own definition says the same, whatever version wrote it.
 fn alike(a: &Sexpr, b: &Sexpr) -> bool {
     let texts = |d: &Sexpr| d.items().iter().filter(|p| p.key() == "property").map(|p| (name_of(p), text_of(p))).filter(|p| !blank(&p.1)).collect::<BTreeSet<_>>();
@@ -473,8 +512,12 @@ pub fn renew(tree: &Sexpr, meant: &dyn Fn(&Sexpr) -> bool, to: Option<&str>, lib
                 }
             }
         }
+        if !how.pin_visibility && let Some(old) = old {
+            preserve_pin_visibility(&mut def, old);
+        }
         match old {
             Some(old) if drawing(old) != drawing(&def) => drop(what.insert("drawing")),
+            Some(old) if pin_vis_differs(old, &def) => drop(what.insert("pin visibility")),
             Some(old) if !alike(old, &def) => drop(what.insert("library data")),
             None => drop(what.insert("drawing")),
             _ => {}

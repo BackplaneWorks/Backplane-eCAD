@@ -135,10 +135,18 @@ impl ReviewBannerState {
     }
 }
 
+pub fn format_callout_coord(x_mm: f64, y_mm: f64, unit: crate::engine::LengthUnit) -> String {
+    match unit {
+        crate::engine::LengthUnit::Mm => format!("({:.2}, {:.2}) mm", x_mm, y_mm),
+        crate::engine::LengthUnit::Mil => format!("({:.1}, {:.1}) mil", x_mm / 0.0254, y_mm / 0.0254),
+        crate::engine::LengthUnit::In => format!("({:.4}, {:.4}) in", x_mm / 25.4, y_mm / 25.4),
+    }
+}
+
 /// Render the compact Review Focus legend banner when active.
 pub fn render_review_banner(
     state: &ReviewBannerState,
-    use_mils: bool,
+    unit: crate::engine::LengthUnit,
     theme: &Theme,
     on_action: &UiCallback,
 ) -> impl IntoElement {
@@ -477,11 +485,7 @@ pub fn render_review_banner(
             let x_mm = c.x_mm;
             let y_mm = c.y_mm;
             let cb = on_action.clone();
-            let coord = if use_mils {
-                format!("({:.1}, {:.1}) mil", x_mm / 0.0254, y_mm / 0.0254)
-            } else {
-                format!("({:.2}, {:.2}) mm", x_mm, y_mm)
-            };
+            let coord = format_callout_coord(x_mm, y_mm, unit);
             list = list.child(
                 div()
                     .flex()
@@ -600,5 +604,9 @@ mod tests {
         assert!(!state.active);
         assert!(state.nets.is_empty());
         assert!(state.callouts.is_empty());
+
+        assert_eq!(format_callout_coord(2.54, 5.08, crate::engine::LengthUnit::Mm), "(2.54, 5.08) mm");
+        assert_eq!(format_callout_coord(2.54, 5.08, crate::engine::LengthUnit::Mil), "(100.0, 200.0) mil");
+        assert_eq!(format_callout_coord(2.54, 5.08, crate::engine::LengthUnit::In), "(0.1000, 0.2000) in");
     }
 }

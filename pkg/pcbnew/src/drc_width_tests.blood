@@ -342,3 +342,41 @@ test "connection width splits long fill bridges before joining a via to a knocko
     assert hits[0].actual == 72804
     assert hits[0].at == pcbnew.geom.pt(211971602, 121317993)
 }
+
+test "thin copper of a zone names the pads beside it before the zone" {
+    let b = pcbnew.board.parse(r#"(kicad_pcb (version 20250926)
+      (layers (0 F.Cu signal) (2 B.Cu signal))
+      (zone (net "A") (layer F.Cu) (uuid "00000000-0000-4000-8000-000000000001") (polygon (pts (xy 0 0) (xy 10 0) (xy 10 6) (xy 0 6)))
+        (filled_polygon (layer F.Cu) (pts (xy 0 0) (xy 4 0) (xy 5 2.9) (xy 6 0) (xy 10 0) (xy 10 6) (xy 6 6) (xy 5 3.05) (xy 4 6) (xy 0 6))))
+      (footprint "x" (layer F.Cu) (at 5 2.6) (uuid "00000000-0000-4000-8000-000000000002") (pad "1" smd rect (at 0 0) (size 0.2 0.4) (layers F.Cu) (net "B") (uuid "00000000-0000-4000-8000-000000000003")))
+      (footprint "x" (layer F.Cu) (at 5 3.35) (uuid "00000000-0000-4000-8000-000000000004") (pad "1" smd rect (at 0 0) (size 0.2 0.4) (layers F.Cu) (net "B") (uuid "00000000-0000-4000-8000-000000000005"))))"#)?
+    let s = geometry_state(mut b, "", "(version 1) (rule neck (constraint connection_width (min 0.4mm)))")
+    let plan = schedule(s, b, .None)
+    let count: u64 = 0
+    for j in plan.jobs {
+        if j.part != WIDTHS { continue }
+        for hit in execute(plan, s, b, j) {
+            count += 1
+            assert hit.items.len() == 3
+            assert b.items[hit.items[0]].kind == .Pad && b.items[hit.items[1]].kind == .Pad && b.items[hit.items[2]].kind == .Zone
+        }
+    }
+    assert count == 1
+}
+
+test "a round pad is near thin copper only where the polygon KiCad draws for it is" {
+    let b = pcbnew.board.parse(r#"(kicad_pcb (version 20250926)
+      (layers (0 F.Cu signal) (2 B.Cu signal))
+      (footprint "x" (layer F.Cu) (at 25.5 8) (pad "1" smd circle (at 0 0) (size 1 1) (layers F.Cu) (net "A")))
+      (footprint "x" (layer F.Cu) (at 25.5 9.839) (pad "1" smd circle (at 0 0) (size 1 1) (layers F.Cu) (net "A"))))"#)?
+    let neck = pcbnew.geom.pt(25193663, 8949669)
+    let near: Vec<bool> = []
+    for i in 0..b.items.len() {
+        if b.items[i].kind != .Pad { continue }
+        // Both true circles are within reach; the chord of the first ends 2 µm short of it.
+        assert near_point(b, on_layer(b, i, 0), neck, 500000)
+        near.push(pad_near(b, i, neck, 500000))
+        assert pad_near(b, i, b.items[i].at, 0)
+    }
+    assert near == [false, true].to_vec()
+}

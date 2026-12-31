@@ -198,7 +198,7 @@ priv fn pick_doc(s: Server, id: str, kind: u64) -> Option<u64> {
         if kind != 0 && s.docs[i].kind != kind { continue }
         if id.is_empty() {
             if kind != 0 || s.docs.len() == 1 { return .Some(i) }
-        } else if id == s.docs[i].path || id == s.docs[i].file || id == doc_word(s.docs[i].kind) { return .Some(i) }
+        } else if goes_by(s.docs[i], id) || id == doc_word(s.docs[i].kind) { return .Some(i) }
     }
     .None
 }
@@ -288,7 +288,7 @@ priv fn sch_undo_redo(mut s: Server, root: u64, c: Call, redo: bool) -> Reply ne
 priv fn describe_v2(c: Call) -> Reply {
     let w = std.json.Writer.new()
     w.begin_object()
-    w.field_str("version", VERSION)
+    w.field_str("version", server_version())
     w.field_str("message", "string json = 1")
     w.key("commands")
     w.begin_array()

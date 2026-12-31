@@ -2,12 +2,12 @@
 Package {
     name: "kicad_ffi"
     version: "0.1.0"
-    caps: [.Clock, .Fs, .Random, .Scheduler, .Env]
+    caps: [.Clock, .Fs, .Random, .Scheduler, .Env, .Process]
     deps: [
         Dep { name: "kicad_ipc", caps: [.Clock, .Fs, .Random, .Env] }
         Dep { name: "kicad_doc" }
         Dep { name: "kicad_plot", caps: [.Fs] }
-        Dep { name: "kicad_cli", caps: [.Clock, .Fs, .Env] }
+        Dep { name: "kicad_cli", caps: [.Clock, .Fs, .Env, .Process] }
         Dep { name: "kicad_scene" }, Dep { name: "kicad_sexpr" }
         Dep { name: "eeschema", caps: [.Clock, .Fs] }
         Dep { name: "pcbnew", caps: [.Clock, .Fs] }

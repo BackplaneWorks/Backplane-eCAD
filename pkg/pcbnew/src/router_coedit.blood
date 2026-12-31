@@ -341,6 +341,16 @@ priv fn commit_route_with_fills(mut doc: kicad_doc.Document, prior: Vec<pcbnew.c
             let offset = Point { x:target.x-prev.x,y:target.y-prev.y }
             let .Some(next) = shift_stack_points(text,nodes,move points,offset) else { return "INVALID_ITEM" }
             edits.push(kicad_doc.raw(item.uuid,next))
+        } else if item.kind == "group" {
+            let .Some(old) = kicad_doc.item(doc,item.uuid) else { return "MISSING_ITEM" }
+            let text = old.fields.lookup("sexpr") ?? ""
+            let nodes = kicad_sexpr.parse(text) ?? []
+            if nodes.len() < 3 || token(text,nodes[1]) != "group" { return "INVALID_ITEM" }
+            if item.op == .Delete { edits.push(kicad_doc.Edit { id: item.uuid.clone(), value: .None }) }
+            else {
+                let .Some(m) = kicad_sexpr.child(text,nodes,0,"members") else { return "INVALID_ITEM" }
+                edits.push(kicad_doc.raw(item.uuid,kicad_sexpr.replace(text,nodes[m],item.sexpr)))
+            }
         } else if item.op == .Delete {
             let .Some(old) = kicad_doc.item(doc, item.uuid) else { return "MISSING_ITEM" }
             let text = old.fields.lookup("sexpr") ?? ""

@@ -13,6 +13,8 @@ pub(super) struct Rules {
     pub(super) by: Option<u64>,
     pub(super) shared: bool,
     pub(super) sort_by_y: bool,
+    /// New sheets take the next free reference suffix.
+    pub(super) next_suffix: bool,
 }
 impl Rules {
     /// On the sheet in this place of the page order, numbers by the page come after this.
@@ -89,8 +91,21 @@ impl KicadBloodPane {
         Ok(())
     }
     /// What is on the clipboard follows the cursor until a click.
+    /// When table cells are selected and the clipboard holds a table, paste directly into the cells
+    /// (matching KiCad 17.4 `pcb_control.cpp:1130` and `sch_editor_control.cpp:2589`).
     pub(super) fn paste(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
         let text = cx.read_from_clipboard().and_then(|c| c.text()).ok_or("The clipboard is empty")?;
+        if let Ok(sheet) = self.sheet() {
+            let sel: Vec<u64> = sheet.tools.selection.iter().copied().collect();
+            if sel.iter().any(|id| crate::engine::is_table_cell(*id)) {
+                if sheet.doc.paste_into_table_cells(&sel, &text)? {
+                    let mode = self.mode();
+                    self.refresh(mode)?;
+                    self.message = Some("Pasted into table cells".into());
+                    return Ok(());
+                }
+            }
+        }
         self.hold_clip(text)
     }
     /// A new table made from the board, of the kind `kind`, hangs on the pointer until it is put down.
@@ -176,7 +191,7 @@ impl KicadBloodPane {
         self.hold_clip_prepared(text)
     }
     /// Active project's live instance references across the active hierarchy tree, ignoring stale
-    /// base `(property "Reference" ...)` values on shared sheets and foreign projects (`p1798319158-8586535`).
+    /// base `(property "Reference" ...)` values on shared sheets and foreign projects.
     fn active_project_references(&mut self) -> Result<std::collections::HashSet<String>, String> {
         let sheets = self.sheets_now()?;
         if let Some(tree) = self.hierarchy.tree.as_ref() {
@@ -262,6 +277,9 @@ impl KicadBloodPane {
         let sheets = self.sheets_now()?;
         let all: Vec<String> = sheets.iter().flat_map(|(_, sheet)| crate::engine::references(sheet)).collect();
         let parts: Vec<(String, String, String, u32)> = sheets.iter().flat_map(|(_, sheet)| crate::engine::part_units(sheet)).collect();
+        let rules = self.numbering_rules();
+        let file = self.sheet()?.doc.path().to_owned();
+        let suffixes = self.hierarchy.tree.as_ref().filter(|_| rules.next_suffix).map(|tree| crate::engine::Suffixes::read(&sheets, tree, &file, rules.shared));
         let mut edits = edits.to_vec();
         for e in &mut edits {
             match e {
@@ -278,6 +296,9 @@ impl KicadBloodPane {
                 }
                 Edit::Sheet { pages, .. } | Edit::SheetFromDesignBlock { pages, .. } if pages.is_empty() => *pages = self.pages(),
                 _ => {}
+            }
+            if let Edit::Paste { numbers: Some(n), .. } | Edit::Duplicate { numbers: Some(n), .. } = e {
+                n.suffixes.clone_from(&suffixes);
             }
         }
         Ok(edits.into())
@@ -301,6 +322,7 @@ impl KicadBloodPane {
             shared: rules.shared,
             power_only,
             sort_by_y: rules.sort_by_y,
+            suffixes: None,
         })
     }
     pub(super) fn numbering_rules(&self) -> Rules {
@@ -316,6 +338,7 @@ impl KicadBloodPane {
             },
             shared: how["annotation"]["reused_sheet_suffixes"].as_bool() == Some(true),
             sort_by_y: how["annotation"]["sort_order"].as_u64() == Some(1),
+            next_suffix: how["annotation"]["increment_pasted_suffix"].as_bool() != Some(false),
         }
     }
 }
@@ -394,7 +417,7 @@ mod auto_annotate_clipboard_tests {
         assert!(pasted.contains(r#"(property "Reference" "R17""#));
         assert!(pasted.contains(r#"(reference "R17")"#));
 
-        // Save As case (`p1798320220-8592663`): only `(project "cur" ...)` stored, queried as `"renamed"`.
+        // Save As case: only `(project "cur" ...)` stored, queried as `"renamed"`.
         let renamed_child = sexpr::parse(
             r#"(kicad_sch
   (symbol (lib_id "Device:R") (at 10 10 0) (unit 1) (uuid "00000000-0000-0000-0000-000000000010")

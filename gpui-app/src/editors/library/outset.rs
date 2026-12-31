@@ -24,20 +24,25 @@ const DELETE: usize = 6;
 pub(super) fn rows() -> Vec<Field> {
     let row = |label: &str, kind, value: &str| Field { label: label.into(), path: vec![], index: 0, kind, value: value.into() };
     vec![
-        row("Distance, mm", FieldKind::Number, "0.25"),
+        row("Distance", FieldKind::Length, "0.25"),
         row("Round corners", FieldKind::Flag, "no"),
         row("Layer", FieldKind::Choice(&LAYERS), "F.CrtYd"),
         row("Keep line widths", FieldKind::Flag, "yes"),
-        row("Else line width", FieldKind::Number, "0.05"),
-        row("Out to a grid of", FieldKind::Optional, "0.01"),
+        row("Else line width", FieldKind::Length, "0.05"),
+        row("Out to a grid of", FieldKind::OptionalLength, "0.01"),
         row("Delete drawings", FieldKind::Flag, "no"),
     ]
 }
 
 /// What these rows draw around `nodes`, and which of them are done.
+#[cfg(test)]
 fn drawn(rows: &[Field], nodes: &[&Sexpr]) -> Result<(Vec<Sexpr>, Vec<bool>), String> {
+    drawn_in(rows, nodes, LengthUnit::Mm)
+}
+
+fn drawn_in(rows: &[Field], nodes: &[&Sexpr], unit: LengthUnit) -> Result<(Vec<Sexpr>, Vec<bool>), String> {
     let yes = |i: usize| rows[i].value == "yes";
-    let size = |i: usize| rows[i].value.trim().parse::<f64>().map_err(|_| format!("{} must be a number", rows[i].label));
+    let size = |i: usize| crate::engine::length_in(rows[i].value.trim(), unit).map_err(|_| format!("{} must be a number", rows[i].label));
     let wide = size(WIDTH)?;
     let how = How {
         by: size(BY)?,
@@ -72,19 +77,89 @@ pub(super) enum Asked {
     Cleanup,
     Create,
     Renumber,
+    Point { cell: usize, id: u64, grip: Grip, mark: (u64, u64) },
+}
+
+impl Asked {
+    fn preset(self) -> Option<usize> {
+        Some(match self {
+            Self::Outset => 0,
+            Self::Cleanup => 1,
+            Self::Create => 2,
+            Self::Renumber => 3,
+            Self::Point { .. } => return None,
+        })
+    }
+}
+
+fn point_rows(at: XY, unit: LengthUnit) -> Vec<Field> {
+    ["X", "Y"].into_iter().zip(at).map(|(label, v)| Field {
+        label: label.into(), path: vec![], index: 0, kind: FieldKind::Length,
+        value: shown_length(v, unit),
+    }).collect()
+}
+
+fn moved_point(n: &Sexpr, grip: Grip, rows: &[Field], unit: LengthUnit, arcs: ArcEdit) -> Result<Sexpr, String> {
+    let coordinate = |f: &Field| crate::engine::length_in(f.value.trim(), unit)
+        .ok().filter(|v| v.is_finite() && v.abs() <= 2147.)
+        .map(|v| (v * 1e6).round() / 1e6)
+        .ok_or_else(|| format!("{} is outside the drawing range", f.label));
+    let [x, y] = rows else { return Err("Enter both coordinates".into()) };
+    let to = [coordinate(x)?, coordinate(y)?];
+    let old = crate::engine::figures::drawing(n).ok_or("Select a drawing or a zone")?;
+    let here = old.grips().into_iter().find(|g| g.0 == grip).ok_or("The point is gone")?.1;
+    if here == to { return Err("The point is already there".into()); }
+    let new = old.moved_as(grip, to, arcs);
+    if new.flat() || new.crosses() || new == old {
+        return Err("The point cannot go there".into());
+    }
+    crate::engine::figures::drawing_with(n, &new)
 }
 
 impl LibraryEditor {
     pub(super) fn ask_rows(&mut self, what: Asked) {
         self.cancel();
         self.asked = what;
-        self.outset = Some(self.outset_kept[what as usize].clone());
+        let unit = self.length_unit;
+        let mut rows = self.outset_kept[what.preset().expect("saved form")].clone();
+        for f in &mut rows {
+            f.value = format_field_value(f, unit);
+        }
+        self.outset = Some(rows);
     }
     /// Done with them: they come back the next time.
-    pub(super) fn keep_rows(&mut self, rows: Vec<Field>) {
-        self.outset_kept[self.asked as usize] = rows;
+    pub(super) fn keep_rows(&mut self, mut rows: Vec<Field>) {
+        let unit = self.length_unit;
+        for f in &mut rows {
+            if matches!(f.kind, FieldKind::Length | FieldKind::OptionalLength) {
+                let text = f.value.trim();
+                if text.is_empty() {
+                    f.value.clear();
+                } else if let Ok(mm) = crate::engine::length_in(text, unit)
+                    && mm.is_finite()
+                {
+                    f.value = num(mm).text();
+                }
+            }
+        }
+        if let Some(index) = self.asked.preset() { self.outset_kept[index] = rows; }
         self.outset = None;
     }
+    pub(crate) fn open_move_point(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        if self.busy() { return Err("Finish the current edit first".into()); }
+        let (id, n) = self.held().ok_or("Select a drawing or zone first")?;
+        if self.doc.symbols || n.key() == "pad" { return Err("Select a footprint drawing or zone".into()); }
+        let grips = self.grips();
+        let grip = self.view.cursor.and_then(|p| nearest_grip(&grips, p, self.reach()))
+            .or_else(|| self.last_grip.filter(|g| (g.0, g.1) == (self.current, id)).map(|g| g.2));
+        let (grip, at) = grips.into_iter().find(|g| Some(g.0) == grip).ok_or("Point at a corner or midpoint first")?;
+        self.asked = Asked::Point { cell: self.current, id, grip, mark: self.doc.mark() };
+        self.outset = Some(point_rows(at, self.length_unit));
+        self.begin(Target::Outset(0), "X");
+        cx.notify();
+        Ok(())
+    }
+
     pub(super) fn open_outset(&mut self, cx: &mut Context<Self>) {
         if self.picked().is_empty() {
             self.message = Some("Select drawings or pads first".into());
@@ -93,17 +168,40 @@ impl LibraryEditor {
         }
         cx.notify();
     }
-    pub(super) fn set_outset(&mut self, row: usize, value: &str) {
-        let Some(f) = self.outset.as_mut().and_then(|r| r.get_mut(row)) else { return };
+    pub(super) fn set_outset(&mut self, row: usize, value: &str, unit: LengthUnit) -> bool {
+        let limit = if matches!(self.asked, Asked::Point { .. }) { 2147. } else { 1000. };
+        let Some(f) = self.outset.as_mut().and_then(|r| r.get_mut(row)) else { return true };
         if f.kind == FieldKind::Text {
             f.value = value.trim().into();
-            return;
+            return true;
+        }
+        if matches!(f.kind, FieldKind::Length | FieldKind::OptionalLength) {
+            let blank = f.kind == FieldKind::OptionalLength && value.trim().is_empty();
+            if blank {
+                f.value.clear();
+                return true;
+            }
+            if let Ok(v) = crate::engine::length_in(value.trim(), unit)
+                && v.is_finite()
+                && v.abs() <= limit
+            {
+                f.value = if unit == self.length_unit {
+                    value.trim().into()
+                } else {
+                    shown_length(v, self.length_unit)
+                };
+                return true;
+            }
+            self.message = Some(format!("{} must be at most {}", f.label, shown_length(limit, unit)));
+            return false;
         }
         let blank = f.kind == FieldKind::Optional && value.trim().is_empty();
         if blank || value.trim().parse::<f64>().is_ok_and(|v| v.is_finite() && v.abs() <= 1000.) {
             f.value = value.trim().into();
+            true
         } else {
             self.message = Some(format!("{} must be a number up to 1000", f.label));
+            false
         }
     }
     /// Ticks change at once and choices open a menu. False for what is typed.
@@ -124,8 +222,26 @@ impl LibraryEditor {
         true
     }
     pub(super) fn make_outset(&mut self, cx: &mut Context<Self>) {
-        self.commit_field(cx);
+        if !self.commit_field(cx) {
+            return cx.notify();
+        }
         match self.asked {
+            Asked::Point { cell, id, grip, mark } => {
+                let Some((_, n)) = self.held().filter(|(i, _)| *i == id && self.current == cell && self.doc.mark() == mark) else {
+                    self.message = Some("The selection changed. Choose the point again".into());
+                    return cx.notify();
+                };
+                let changed = moved_point(n, grip, self.outset.as_deref().unwrap_or_default(), self.length_unit, self.arcs);
+                if self.edit(cx, |part| {
+                    *node_mut(part, id).ok_or("The drawing is gone")? = changed?;
+                    Ok(())
+                }).is_some() {
+                    self.outset = None;
+                    self.last_grip = Some((cell, id, grip));
+                    self.sync(cx);
+                }
+                return cx.notify();
+            }
             Asked::Outset => {}
             Asked::Cleanup => return self.make_cleanup(cx),
             Asked::Create => return self.make_convert(cx),
@@ -134,7 +250,7 @@ impl LibraryEditor {
         let (Some(rows), Some(cell)) = (&self.outset, self.cell()) else { return };
         let picked: Vec<(u64, &Sexpr)> = self.selected.iter().filter_map(|&i| Some((i, node(cell, i)?))).filter(|n| n.1.key() != "property").collect();
         let nodes: Vec<&Sexpr> = picked.iter().map(|p| p.1).collect();
-        let (made, done) = match drawn(rows, &nodes) {
+        let (made, done) = match drawn_in(rows, &nodes, self.length_unit) {
             Ok(made) => made,
             Err(e) => {
                 self.message = Some(e);
@@ -168,6 +284,8 @@ impl LibraryEditor {
     pub(super) fn render_outset(&self, rows: &[Field], cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let fields = rows.iter().enumerate().map(|(i, f)| self.render_field(1100 + i, Target::Outset(i), f.clone(), cx)).collect();
         let (title, verb) = match self.asked {
+            Asked::Point { grip: Grip::Side(..), .. } => ("Move Midpoint To", "Move"),
+            Asked::Point { .. } => ("Move Corner To", "Move"),
             Asked::Outset => ("Outset: draw around the selection", "Draw"),
             Asked::Cleanup => ("Clean up the drawings", "Clean Up"),
             Asked::Create => ("Create from the selection", "Create"),
@@ -179,8 +297,22 @@ impl LibraryEditor {
 
 #[cfg(test)]
 mod tests {
-    use super::{BY, DELETE, GRID, LAYER, LAYERS, ORIGINAL, OWN, drawn, rows};
-    use crate::editors::sexpr::parse;
+    use super::{BY, DELETE, GRID, LAYER, LAYERS, ORIGINAL, OWN, WIDTH, drawn, drawn_in, rows};
+    use crate::{editors::sexpr::parse, engine::LengthUnit};
+
+    #[test]
+    fn footprint_move_corner_and_midpoint_to() {
+        use super::{ArcEdit, Grip, moved_point, point_rows};
+        let n = parse("(fp_poly (pts (xy 0 0) (xy 10 0) (xy 10 10) (xy 0 10)) (layer F.Fab))").unwrap();
+        let moved = |g, at| moved_point(&n, g, &point_rows(at, LengthUnit::Mm), LengthUnit::Mm, ArcEdit::Ends);
+        for (grip, at) in [(Grip::Corner(0, 0), [-1., -2.]), (Grip::Side(0, 0), [5., -3.])] {
+            let result = moved(grip, at).unwrap();
+            assert_eq!(result.get("layer"), n.get("layer"));
+            assert!(crate::engine::figures::drawing(&result).unwrap().grips().contains(&(grip, at)));
+        }
+        assert!(moved(Grip::Corner(0, 0), [20., 5.]).is_err());
+        assert!(moved(Grip::Corner(0, 0), [0., 0.]).is_err());
+    }
 
     #[test]
     fn a_courtyard_goes_around_pads_and_drawings() {
@@ -202,5 +334,23 @@ mod tests {
         assert!(drawn(&r, &[&body]).unwrap_err().contains("inside"));
         assert!(drawn(&rows(), &[&text]).is_err());
         assert_eq!((LAYERS[0], LAYERS[3], rows().len()), (ORIGINAL, "F.CrtYd", DELETE + 1));
+
+        // Mil & inch inputs produce identical geometry to 0.254 mm outset, 0.0508 mm line width, no grid.
+        let mut r_mil = rows();
+        r_mil[BY].value = "10".into();
+        r_mil[OWN].value = "no".into();
+        r_mil[WIDTH].value = "2".into();
+        r_mil[GRID].value.clear();
+        let (made_mil, _) = drawn_in(&r_mil, &[&body], LengthUnit::Mil).unwrap();
+        let mut r_in = rows();
+        r_in[BY].value = "0.01".into();
+        r_in[OWN].value = "no".into();
+        r_in[WIDTH].value = "0.002".into();
+        r_in[GRID].value.clear();
+        let (made_in, _) = drawn_in(&r_in, &[&body], LengthUnit::In).unwrap();
+        assert_eq!(made_mil[0].xy("start"), Some([-1.857, -1.054]));
+        assert_eq!(made_in[0].xy("start"), made_mil[0].xy("start"));
+        assert_eq!(made_mil[0].at(&["stroke", "width"]).unwrap().num(0), Some(0.0508));
+        assert_eq!(made_in[0].at(&["stroke", "width"]).unwrap().num(0), Some(0.0508));
     }
 }

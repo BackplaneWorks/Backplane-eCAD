@@ -153,14 +153,24 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let hidden = dir.join("hidden.kicad_sch");
         fs::write(&hidden, whole.to_file()).unwrap();
-        let mut before = Document::open(&file).unwrap();
-        let mut doc = Document::open(&hidden).unwrap();
-        before.scene().unwrap();
-        doc.scene().unwrap();
-        assert!(doc.pin_icons().unwrap().is_empty());
-        let (plain, marked) = (doc.unseen(true, false, false).unwrap().len(), doc.unseen(true, true, false).unwrap().len());
-        assert_eq!(marked - plain, before.pin_icons().unwrap().len());
-        assert!(marked > plain && doc.unseen(false, true, false).unwrap().is_empty());
+        // The file says unit 2 for one part. The sheet by itself, which is a project of its own, has unit 1 there.
+        for (alone, icons) in [(false, 25), (true, 36)] {
+            let mut before = Document::open(&file).unwrap();
+            let mut doc = Document::open(&hidden).unwrap();
+            for d in [&mut before, &mut doc] {
+                if alone {
+                    assert!(d.show_copy("usb_debug_pd", &format!("/{}", whole.get("uuid").unwrap().arg(0))).unwrap());
+                }
+                d.scene().unwrap();
+            }
+            assert_eq!(before.pin_icons().unwrap().len(), icons * 12);
+            assert!(doc.pin_icons().unwrap().is_empty());
+            let (plain, marked) = (doc.unseen(true, false, false).unwrap().len(), doc.unseen(true, true, false).unwrap().len());
+            // Those that are shown at first, and those that this sheet hides already.
+            let hid = before.unseen(true, true, false).unwrap().len() - before.unseen(true, false, false).unwrap().len();
+            assert_eq!(marked - plain, before.pin_icons().unwrap().len() + hid);
+            assert!(marked > plain && doc.unseen(false, true, false).unwrap().is_empty());
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -18,6 +18,7 @@ const SHOWN: usize = 5000;
 
 pub(super) struct Import {
     symbols: bool,
+    length_unit: LengthUnit,
     fields: Vec<Field>,
     /// The file and the length of its unit that `drawing` is of.
     of: (String, f64),
@@ -60,24 +61,48 @@ impl Import {
     pub(super) fn fields(&self) -> &[Field] {
         &self.fields
     }
+    #[cfg(test)]
     pub(super) fn new(symbols: bool, layer: &str) -> Self {
+        Self::new_in(symbols, layer, LengthUnit::Mm)
+    }
+    pub(super) fn new_in(symbols: bool, layer: &str, length_unit: LengthUnit) -> Self {
         let row = |label: &str, kind, value: &str| Field { label: label.into(), path: vec![], index: 0, kind, value: value.into() };
+        let shown = |mm: f64| shown_length(mm, length_unit);
         let mut fields = vec![
             row(FILE, FieldKind::Text, ""),
             row(SCALE, FieldKind::Number, "1"),
-            row(WIDE, FieldKind::Optional, ""),
+            row(WIDE, FieldKind::OptionalLength, ""),
             row(LAYER, FieldKind::Choice(footprint_editor::LAYERS), layer),
             // On a symbol 0 is a line of the usual width.
-            row(WIDTH, FieldKind::Number, if symbols { "0" } else { "0.12" }),
-            row(GAP, FieldKind::Optional, ""),
+            row(WIDTH, FieldKind::Length, &shown(if symbols { 0. } else { 0.12 })),
+            row(GAP, FieldKind::OptionalLength, ""),
             row(HOLD, FieldKind::Choice(HOLDS), HOLDS[0]),
-            row("X", FieldKind::Number, "0"),
-            row("Y", FieldKind::Number, "0"),
+            row("X", FieldKind::Length, &shown(0.)),
+            row("Y", FieldKind::Length, &shown(0.)),
         ];
         if symbols {
             fields.retain(|f| f.label != LAYER);
         }
-        Self { symbols, fields, of: Default::default(), drawing: None, ghost: vec![], outcome: Err("Choose a file, or type its name".into()) }
+        Self { symbols, length_unit, fields, of: Default::default(), drawing: None, ghost: vec![], outcome: Err("Choose a file, or type its name".into()) }
+    }
+    pub(super) fn set_length_unit(&mut self, unit: LengthUnit) {
+        if self.length_unit == unit {
+            return;
+        }
+        let prev = self.length_unit;
+        for f in &mut self.fields {
+            if matches!(f.kind, FieldKind::Length | FieldKind::OptionalLength) {
+                let text = f.value.trim();
+                if !text.is_empty()
+                    && let Ok(mm) = crate::engine::length_in(text, prev)
+                    && mm.is_finite()
+                {
+                    f.value = shown_length(mm, unit);
+                }
+            }
+        }
+        self.length_unit = unit;
+        self.settle();
     }
     pub(super) fn rows(&self) -> &[Field] {
         &self.fields
@@ -116,12 +141,20 @@ impl Import {
             say
         });
     }
-    fn number(&self, label: &str, from: f64, to: f64) -> Result<f64, String> {
+    fn length(&self, label: &str, from: f64, to: f64) -> Result<f64, String> {
         let text = self.value(label);
         if text.is_empty() {
             return Ok(0.);
         }
-        text.parse().ok().filter(|v| (from..=to).contains(v)).ok_or_else(|| format!("{label} is a number from {from} to {to}"))
+        let unit = self.length_unit;
+        crate::engine::length_in(text, unit)
+            .ok()
+            .filter(|v| v.is_finite() && (from..=to).contains(v))
+            .ok_or_else(|| format!(
+                "{label} is from {} to {}",
+                shown_length(from, unit),
+                shown_length(to, unit),
+            ))
     }
     /// The items as the symbol or footprint gets them, and what they are in words.
     pub(super) fn nodes(&self) -> Result<(Vec<Sexpr>, String), String> {
@@ -131,30 +164,39 @@ impl Import {
             None => return Err("There is no such file".into()),
         };
         let area = drawing.area(|_| true).ok_or("The file has no drawing in it")?;
-        let wide = self.number(WIDE, 0., 1000.)?;
+        let wide = self.length(WIDE, 0., 1000.)?;
         let scale = match wide {
             0. => self.value(SCALE).parse().ok().filter(|v: &f64| v.is_finite() && *v > 0.).ok_or("The scale is a number above 0")?,
             _ if area[2] > area[0] => wide / (area[2] - area[0]),
             _ => return Err("It cannot be made that wide".into()),
         };
         let origin = if self.value(HOLD) == HOLDS[0] { [(area[0] + area[2]) / 2., (area[1] + area[3]) / 2.] } else { [0.; 2] };
-        let place = [self.number("X", -500., 500.)?, self.number("Y", -500., 500.)?];
+        let place = [self.length("X", -500., 500.)?, self.length("Y", -500., 500.)?];
         let layer = self.value(LAYER).to_owned();
         let made = drawing.items(&Manner {
             board: !self.symbols,
             scale,
             origin,
-            width: self.number(WIDTH, 0., 100.)?,
+            width: self.length(WIDTH, 0., 100.)?,
             layer: &|_| Some(layer.clone()),
-            gap: self.number(GAP, 0., 100.)?,
+            gap: self.length(GAP, 0., 100.)?,
             group: None,
         })?;
         if made.items.is_empty() {
             return Err("At this scale nothing is left of it".into());
         }
-        let long = |v: f64| (v * scale * 1e3).round() / 1e3;
+        let unit = self.length_unit;
+        let unit_tag = match unit {
+            LengthUnit::Mm => "mm",
+            LengthUnit::Mil => "mil",
+            LengthUnit::In => "in",
+        };
+        let mag = |v: f64| {
+            let s = shown_length(v * scale, unit);
+            s.strip_suffix(&format!(" {unit_tag}")).unwrap_or(&s).to_owned()
+        };
         let n = made.items.len();
-        let mut say = format!("{n} item{}, {} × {} mm", if n == 1 { "" } else { "s" }, long(area[2] - area[0]), long(area[3] - area[1]));
+        let mut say = format!("{n} item{}, {} × {} {unit_tag}", if n == 1 { "" } else { "s" }, mag(area[2] - area[0]), mag(area[3] - area[1]));
         if made.closed > 0 {
             say.push_str(&format!(". {} gaps closed", made.closed));
         }
@@ -207,7 +249,7 @@ impl LibraryEditor {
         } else if self.cell().is_some_and(|c| c.get("extends").is_some()) {
             self.message = Some("A derived symbol has no drawing of its own".into());
         } else {
-            self.import = Some(Import::new(self.doc.symbols, self.layer));
+            self.import = Some(Import::new_in(self.doc.symbols, self.layer, self.length_unit));
             self.begin(Target::Import(0), FILE);
         }
         self.sync(cx);
@@ -234,7 +276,9 @@ impl LibraryEditor {
         }).detach();
     }
     pub(super) fn make_import(&mut self, cx: &mut Context<Self>) {
-        self.commit_field(cx);
+        if !self.commit_field(cx) {
+            return cx.notify();
+        }
         let Some(import) = &self.import else { return };
         let (nodes, say) = match import.nodes() {
             Ok(made) => made,
@@ -269,7 +313,11 @@ impl LibraryEditor {
             .bg(t.raise())
             .border_1()
             .border_color(t.rule())
-            .child(div().px_2().py_1().text_color(t.dim()).child("Import graphics (DXF or SVG), in millimetres"))
+            .child(div().px_2().py_1().text_color(t.dim()).child(match import.length_unit {
+                LengthUnit::Mm => "Import graphics (DXF or SVG), in millimetres",
+                LengthUnit::Mil => "Import graphics (DXF or SVG), in mils",
+                LengthUnit::In => "Import graphics (DXF or SVG), in inches",
+            }))
             .children(rows)
             .child(div().px_2().py_1().text_color(color).child(say))
             .child(

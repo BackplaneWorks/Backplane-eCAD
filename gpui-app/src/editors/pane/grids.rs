@@ -2,19 +2,19 @@
 use super::*;
 use crate::editors::tools::Mode;
 
-const GRID: &str = "Grid spacing (mm)";
-const FAST1: &str = "Fast grid 1 (mm)";
-const FAST2: &str = "Fast grid 2 (mm)";
+const GRID: &str = "Grid spacing";
+const FAST1: &str = "Fast grid 1";
+const FAST2: &str = "Fast grid 2";
 const OVERRIDES: &str = "Enable grid overrides";
-const TRACKS: &str = "Tracks override (mm)";
-const VIAS: &str = "Vias override (mm)";
-const CONNECTED: &str = "Connected override (mm)";
-const TEXT: &str = "Text override (mm)";
-const GRAPHICS: &str = "Graphics override (mm)";
-const WIRES: &str = "Wires override (mm)";
+const TRACKS: &str = "Tracks override";
+const VIAS: &str = "Vias override";
+const CONNECTED: &str = "Connected override";
+const TEXT: &str = "Text override";
+const GRAPHICS: &str = "Graphics override";
+const WIRES: &str = "Wires override";
 
 /// Per-tool grid override spacings in mm (`None` = override disabled / `GRID_CURRENT` for that tool).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(in crate::editors::pane) struct GridOverrides {
     pub tracks: Option<f64>,
     pub vias: Option<f64>,
@@ -51,7 +51,7 @@ impl GridOverrides {
         match (mode, tool) {
             (_, Mode::Select) => None,
             // KiCad `pcb_grid_helper.cpp:1650-1702`: zones use GRID_CURRENT (`None`), footprints use GRID_CONNECTABLE.
-            (EditorMode::Pcb, Mode::Route | Mode::Pair | Mode::Tune) => self.tracks,
+            (EditorMode::Pcb, Mode::Route | Mode::Pair | Mode::Tune | Mode::Spread(_)) => self.tracks,
             (EditorMode::Pcb, Mode::Via | Mode::Stack(_)) => self.vias,
             (EditorMode::Pcb, Mode::PlaceFootprint(_)) => self.connected,
             (EditorMode::Pcb, Mode::Text(_)) => self.text,
@@ -91,66 +91,73 @@ pub(super) struct GridSettings {
     pub overrides: GridOverrides,
 }
 
-fn valid_grid_mm(raw: &str, label: &str) -> Result<f64, String> {
-    let v: f64 = raw.trim().parse().map_err(|_| format!("{label} must be a number"))?;
+fn valid_grid_mm(raw: &str, label: &str, unit: LengthUnit) -> Result<f64, String> {
+    let v = crate::engine::length_in(raw, unit).map_err(|e| format!("{label}: {e}"))?;
     if !v.is_finite() || !(0.001..=1000.0).contains(&v) {
-        return Err(format!("{label} must be between 0.001 and 1000 mm"));
+        return Err(format!(
+            "{label} must be between {} and {}",
+            tool_options::shown(0.001, unit),
+            tool_options::shown(1000.0, unit)
+        ));
     }
     Ok(v)
 }
 
-fn optional_grid_mm(raw: &str, label: &str) -> Result<Option<f64>, String> {
+fn optional_grid_mm(raw: &str, label: &str, unit: LengthUnit) -> Result<Option<f64>, String> {
     let s = raw.trim();
     if s.is_empty() {
         Ok(None)
     } else {
-        valid_grid_mm(s, label).map(Some)
+        valid_grid_mm(s, label, unit).map(Some)
     }
 }
 
-fn fmt_opt(v: Option<f64>) -> String {
-    v.map(|x| x.to_string()).unwrap_or_default()
+fn fmt_opt(v: Option<f64>, unit: LengthUnit) -> String {
+    v.map(|x| tool_options::shown(x, unit)).unwrap_or_default()
 }
 
 impl Form {
     pub(super) fn lay_out_grids(&mut self, now: GridSettings) {
-        self.head("Grid spacing");
-        self.text(GRID, &now.grid_mm.to_string());
-        self.text(FAST1, &now.fast_grid_1.to_string());
-        self.text(FAST2, &now.fast_grid_2.to_string());
+        let unit = self.unit;
+        self.head("Grids");
+        self.text(GRID, &tool_options::shown(now.grid_mm, unit));
+        self.text(FAST1, &tool_options::shown(now.fast_grid_1, unit));
+        self.text(FAST2, &tool_options::shown(now.fast_grid_2, unit));
         self.head("Grid overrides (blank = disabled)");
         self.tick(OVERRIDES, now.grid_overrides);
         if now.mode == EditorMode::Schematic {
-            self.text(WIRES, &fmt_opt(now.overrides.wires));
+            self.text(WIRES, &fmt_opt(now.overrides.wires, unit));
         } else {
-            self.text(TRACKS, &fmt_opt(now.overrides.tracks));
-            self.text(VIAS, &fmt_opt(now.overrides.vias));
+            self.text(TRACKS, &fmt_opt(now.overrides.tracks, unit));
+            self.text(VIAS, &fmt_opt(now.overrides.vias, unit));
         }
-        self.text(CONNECTED, &fmt_opt(now.overrides.connected));
-        self.text(TEXT, &fmt_opt(now.overrides.text));
-        self.text(GRAPHICS, &fmt_opt(now.overrides.graphics));
+        self.text(CONNECTED, &fmt_opt(now.overrides.connected, unit));
+        self.text(TEXT, &fmt_opt(now.overrides.text, unit));
+        self.text(GRAPHICS, &fmt_opt(now.overrides.graphics, unit));
         self.active = 1;
     }
 
     pub(super) fn grids(&self, base: GridSettings) -> Result<GridSettings, String> {
-        let grid_mm = valid_grid_mm(self.typed(GRID)?, GRID)?;
-        let fast_grid_1 = valid_grid_mm(self.typed(FAST1)?, FAST1)?;
-        let fast_grid_2 = valid_grid_mm(self.typed(FAST2)?, FAST2)?;
+        let unit = self.unit;
+        let grid_mm = valid_grid_mm(self.typed(GRID)?, GRID, unit)?;
+        let fast_grid_1 = valid_grid_mm(self.typed(FAST1)?, FAST1, unit)?;
+        let fast_grid_2 = valid_grid_mm(self.typed(FAST2)?, FAST2, unit)?;
         let grid_overrides = self.is(OVERRIDES);
         let mut overrides = base.overrides;
         if base.mode == EditorMode::Schematic {
-            overrides.wires = optional_grid_mm(self.typed(WIRES)?, WIRES)?;
+            overrides.wires = optional_grid_mm(self.typed(WIRES)?, WIRES, unit)?;
         } else {
-            overrides.tracks = optional_grid_mm(self.typed(TRACKS)?, TRACKS)?;
-            overrides.vias = optional_grid_mm(self.typed(VIAS)?, VIAS)?;
+            overrides.tracks = optional_grid_mm(self.typed(TRACKS)?, TRACKS, unit)?;
+            overrides.vias = optional_grid_mm(self.typed(VIAS)?, VIAS, unit)?;
         }
-        overrides.connected = optional_grid_mm(self.typed(CONNECTED)?, CONNECTED)?;
-        overrides.text = optional_grid_mm(self.typed(TEXT)?, TEXT)?;
-        overrides.graphics = optional_grid_mm(self.typed(GRAPHICS)?, GRAPHICS)?;
+        overrides.connected = optional_grid_mm(self.typed(CONNECTED)?, CONNECTED, unit)?;
+        overrides.text = optional_grid_mm(self.typed(TEXT)?, TEXT, unit)?;
+        overrides.graphics = optional_grid_mm(self.typed(GRAPHICS)?, GRAPHICS, unit)?;
         Ok(GridSettings { mode: base.mode, grid_mm, fast_grid_1, fast_grid_2, grid_overrides, overrides })
     }
 
     pub(super) fn grids_said(&self) -> Result<String, String> {
+        let unit = self.unit;
         let mode = if self.typed(WIRES).is_ok() { EditorMode::Schematic } else { EditorMode::Pcb };
         let base = GridSettings {
             mode,
@@ -162,7 +169,12 @@ impl Form {
         };
         let g = self.grids(base)?;
         let ov = if g.grid_overrides { ", overrides on" } else { "" };
-        Ok(format!("Grid {} mm (fast 1: {}, fast 2: {}{ov})", g.grid_mm, g.fast_grid_1, g.fast_grid_2))
+        Ok(format!(
+            "Grid {} (fast 1: {}, fast 2: {}{ov})",
+            tool_options::shown(g.grid_mm, unit),
+            tool_options::shown(g.fast_grid_1, unit),
+            tool_options::shown(g.fast_grid_2, unit),
+        ))
     }
 }
 
@@ -170,6 +182,7 @@ impl KicadBloodPane {
     pub(super) fn open_grids(&mut self) -> Result<(), String> {
         let mode = self.mode();
         let grid_mm = self.ui.status_bar.grid_mm;
+        let unit = self.ui.status_bar.unit();
         let sheet = self.sheet()?;
         let now = GridSettings {
             mode,
@@ -180,6 +193,7 @@ impl KicadBloodPane {
             overrides: sheet.grid_overrides,
         };
         let mut form = Form::new(Kind::Grids, PathBuf::new(), 0);
+        form.unit = unit;
         form.lay_out_grids(now);
         form.settle();
         self.bulk = Some(form);
@@ -212,7 +226,17 @@ impl KicadBloodPane {
         sheet.view.grid_override_mm = sheet.grid_overrides.for_tool(mode, sheet.tools.mode());
         sheet.tools.grid = sheet.view.active_grid_mm();
         self.ui.status_bar.grid_mm = new.grid_mm;
-        self.message = Some(said);
+        let kept = self.remember_grids();
+        self.message = Some(crate::editors::editing::said(&said, kept));
+        Ok(())
+    }
+    /// What the sheet on screen has now is for all of its kind that are shown here.
+    pub(in crate::editors::pane) fn remember_grids(&mut self) -> Result<(), String> {
+        let mode = self.mode();
+        let base_grid_mm = self.ui.status_bar.grid_mm;
+        if let Some(sheet) = self.sheets.get(&mode) {
+            self.kept_grids.take_from(sheet, mode, base_grid_mm)?;
+        }
         Ok(())
     }
 }
@@ -314,5 +338,61 @@ mod tests {
             applied.overrides.for_tool(EditorMode::Schematic, &Mode::SheetPin { left: vec![] }),
             Some(1.27)
         );
+    }
+
+    #[test]
+    fn grids_form_honors_mm_mil_and_in_including_endpoints() {
+        let base = GridSettings {
+            mode: EditorMode::Pcb,
+            grid_mm: 0.254,
+            fast_grid_1: 1.27,
+            fast_grid_2: 0.635,
+            grid_overrides: true,
+            overrides: GridOverrides {
+                tracks: Some(0.127),
+                vias: Some(0.254),
+                connected: None,
+                text: Some(0.1),
+                graphics: Some(0.2),
+                wires: None,
+            },
+        };
+        // Untouched round-trip preserves exact nm values across mm, mil, and in.
+        for unit in [LengthUnit::Mm, LengthUnit::Mil, LengthUnit::In] {
+            let mut f = blank(Kind::Grids);
+            f.unit = unit;
+            f.lay_out_grids(base);
+            assert_eq!(f.grids(base), Ok(base), "untouched round-trip unit={unit:?}");
+            // Displayed lower/upper endpoints (0.001 mm and 1000 mm) are accepted.
+            let lo = tool_options::shown(0.001, unit);
+            let hi = tool_options::shown(1000.0, unit);
+            set(&mut f, GRID, &lo);
+            set(&mut f, FAST1, &hi);
+            let parsed = f.grids(base).unwrap();
+            assert_eq!(parsed.grid_mm, 0.001, "lo unit={unit:?}");
+            assert_eq!(parsed.fast_grid_1, 1000.0, "hi unit={unit:?}");
+        }
+        // Mil mode: display, bare input, expression, and unit-aware summary.
+        let mut f = blank(Kind::Grids);
+        f.unit = LengthUnit::Mil;
+        f.lay_out_grids(base);
+        assert_eq!(f.typed(GRID).unwrap(), "10 mil");
+        assert_eq!(f.typed(FAST1).unwrap(), "50 mil");
+        set(&mut f, GRID, "25");
+        set(&mut f, TRACKS, "10 + 1mm");
+        let parsed = f.grids(base).unwrap();
+        assert_eq!(parsed.grid_mm, 0.635);
+        assert_eq!(parsed.overrides.tracks, Some(1.254));
+        assert!(f.grids_said().unwrap().contains("25 mil"));
+
+        // Inch mode: display, bare input, and out-of-range refusal (> 1000 mm).
+        let mut f = blank(Kind::Grids);
+        f.unit = LengthUnit::In;
+        f.lay_out_grids(base);
+        assert_eq!(f.typed(GRID).unwrap(), "0.01 in");
+        set(&mut f, GRID, ".05");
+        assert_eq!(f.grids(base).unwrap().grid_mm, 1.27);
+        set(&mut f, GRID, "40"); // 1016 mm > 1000 mm
+        assert!(f.grids(base).is_err());
     }
 }

@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Compares creepage findings, places and distances, with KiCad.
-creepage_oracle.py KICAD_CLI PROBE BOARDS SEED. PROBE is drc_probe.check. Every board has a creepage rule and pairs of nets on pads, vias, tracks and drawings with slots of lines, arcs, circles and rectangles between them. DUMP=dir keeps the boards."""
+creepage_oracle.py KICAD_CLI PROBE BOARDS SEED. PROBE is drc_probe.check. Every board has a creepage rule and pairs of nets on pads, vias, tracks and drawings with slots of lines, arcs, circles and rectangles between them. DUMP=dir keeps the boards. WITH=machined bores out most vias and plated pads from either side."""
 import collections,json,math,os,random,re,subprocess,sys,tempfile,uuid
 from concurrent.futures import ThreadPoolExecutor
 K,P,N,S=sys.argv[1],sys.argv[2],int(sys.argv[3]),int(sys.argv[4]); ROOT=os.environ.get('DUMP') or tempfile.mkdtemp()
 HEAD='(kicad_pcb (version 20261031) (generator "pcbnew") (general (thickness 1.6)) (paper "A2") (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (1 "F.Mask" user) (3 "B.Mask" user) (25 "Edge.Cuts" user)) (setup) (net 0 "")'+''.join(f' (net {i+1} "{n}{k}")' for i,(n,k) in enumerate((n,k) for k in range(6) for n in 'AB'))+'\n'
+def machining(r):
+    if os.environ.get('WITH')!='machined' or r.random()<.2: return ''
+    return ''.join(' '+r.choice(v) for v in (['','(backdrill (size .8) (layers "B.Cu" "B.Cu"))','(backdrill (size 1.7) (layers "B.Cu" "B.Cu"))'],['','(front_post_machining counterbore (size .8) (depth .3))','(front_post_machining counterbore (size 1.7) (depth .3))','(front_post_machining countersink (size 1.7) (angle 90))','(front_post_machining countersink (size 4) (angle 90))'],['','','(back_post_machining countersink (size 1.7) (angle 90))','(back_post_machining countersink (size 4) (angle 90))']))
 def board(r):
     ids={}; out=[]
     def U(k): u=str(uuid.UUID(int=r.getrandbits(128),version=4)); ids[u]=k; return u
@@ -13,12 +16,12 @@ def board(r):
     arc=lambda *v:out.append('(gr_arc (start %.4f %.4f) (mid %.4f %.4f) (end %.4f %.4f) (stroke (width .05) (type solid)) (layer "Edge.Cuts") (uuid "%s"))'%(*v,U('edge arc')))
     def copper(net,x,y):
         k=r.choice(['circle','rect','oval','roundrect','via','track','thru','arc'])
-        if k=='via': out.append(f'(via (at {x} {y}) (size {r.choice([.6,1])}) (drill .3) (layers "F.Cu" "B.Cu") (net "{net}") (uuid "{U("via")}"))')
+        if k=='via': out.append(f'(via (at {x} {y}) (size {r.choice([.6,1])}) (drill .3){machining(r)} (layers "F.Cu" "B.Cu") (net "{net}") (uuid "{U("via")}"))')
         elif k=='track': out.append(f'(segment (start {x} {y}) (end {x+n(-.8,.8):.4f} {y+n(-1.5,1.5):.4f}) (width {r.choice([.2,.5])}) (layer "F.Cu") (net "{net}") (uuid "{U("track")}"))')
         elif k=='arc': out.append(f'(arc (start {x} {y-1:.4f}) (mid {x+r.choice([-.5,.5]):.4f} {y}) (end {x} {y+1:.4f}) (width .3) (layer "F.Cu") (net "{net}") (uuid "{U("arc")}"))')
         else:
             t='thru_hole' if k=='thru' else 'smd'; f='circle' if k=='thru' else k; w=n(.5,1.6); h=w if f=='circle' else n(.5,2); a=r.choice([0,0,90,45,30])
-            out.append(f'(footprint "t:X" (layer "F.Cu") (uuid "{U("footprint")}") (at {x} {y} {a}) (attr board_only exclude_from_pos_files exclude_from_bom allow_missing_courtyard) (pad "1" {t} {f} (at 0 0 {a}) (size {w} {h}) {"(roundrect_rratio .25)" if f=="roundrect" else ""} {"(drill .4)" if k=="thru" else ""} (layers {chr(34)+"*.Cu"+chr(34) if k=="thru" else chr(34)+"F.Cu"+chr(34)}) (net "{net}") (uuid "{U("pad "+k)}")))')
+            out.append(f'(footprint "t:X" (layer "F.Cu") (uuid "{U("footprint")}") (at {x} {y} {a}) (attr board_only exclude_from_pos_files exclude_from_bom allow_missing_courtyard) (pad "1" {t} {f} (at 0 0 {a}) (size {w} {h}) {"(roundrect_rratio .25)" if f=="roundrect" else ""} {"(drill .4)"+machining(r) if k=="thru" else ""} (layers {chr(34)+"*.Cu"+chr(34) if k=="thru" else chr(34)+"F.Cu"+chr(34)}) (net "{net}") (uuid "{U("pad "+k)}")))')
     out.append(f'(gr_rect (start 0 0) (end 90 60) (stroke (width .05) (type solid)) (fill no) (layer "Edge.Cuts") (uuid "{U("frame")}"))')
     for i in range(6):
         x,y=15+i%3*30,15+i//3*30

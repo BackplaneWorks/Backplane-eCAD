@@ -18,7 +18,7 @@ from orcad_design import compound, streams
 
 ROOT = HERE.parents[1]
 SRC = next(p for p in (Path(os.environ.get("KICAD_SRC", "/nonexistent")), ROOT / ".ref/Backplane_KiCad", ROOT.parents[1] / ".ref/Backplane_KiCad") if p.is_dir())
-KICAD = os.environ.get("KICAD_CLI") or str(Path.home() / ".backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli")
+KICAD = os.environ.get("KICAD_CLI") or str(Path.home() / ".backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5/bin/kicad-cli")
 BASE = streams((SRC / "qa/data/pcbnew/plugins/altium/issue24847/PCB1.PcbDoc").read_bytes())
 unit = lambda mil: round(mil * 10000)
 

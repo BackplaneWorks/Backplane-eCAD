@@ -1080,6 +1080,7 @@ priv struct Request {
     /// Board outline in nm, or the text of the board file to take it from.
     outline: Vec<pcbnew.shapes.Poly> = []
     board: str = ""
+    default_stack: str = ""
 }
 
 @derive(std.Json)
@@ -1103,6 +1104,12 @@ pub fn dispatch(op: str, input: str) -> Option<str> fails { std.json.Bad } {
             }
             if board.is_empty() { fail Bad { why: "A closed valid Edge.Cuts outline is required" } }
             let next = derive(s, board)?
+            if !r.default_stack.is_empty() {
+                for part in mut next.regions {
+                    if part.stack.is_empty() { part.stack = r.default_stack.clone() }
+                    if part.name.is_empty() { part.name = part.id.clone() }
+                }
+            }
             let out = answer(next)
             if !out.valid { fail Bad { why: out.errors[0].clone() } }
             out
@@ -1112,4 +1119,16 @@ pub fn dispatch(op: str, input: str) -> Option<str> fails { std.json.Bad } {
         pcbnew.board.Bad { why } => Reply { error: why.clone() }
     }
     .Some(std.json.encode(reply))
+}
+
+test "the editor assigns the selected stack to both halves of a new partition" {
+    let input = std.json.decode<std.json.Value>(r#"{"schema_version":1,"stacks":[{"id":"rigid","kind":"rigid","copper_layers":[0,2]}],"boundaries":[{"id":"cut","polyline":[[5000000,0],[5000000,10000000]]}]}"#)?
+    let outline = pcbnew.shapes.Poly { outline: [pcbnew.polygon.point(0,0), pcbnew.polygon.point(10000000,0), pcbnew.polygon.point(10000000,10000000), pcbnew.polygon.point(0,10000000)] }
+    let request = Request { json: input, outline: [outline], default_stack: "rigid" }
+    let .Some(output) = dispatch("structure.derive", std.json.encode(request))? else { assert false; return }
+    let reply = std.json.decode<Reply>(output)?
+    assert reply.valid
+    let made = parse(reply.json)?
+    assert made.regions.len() == 2
+    for part in made.regions { assert part.stack == "rigid" && part.name == part.id }
 }

@@ -35,28 +35,44 @@ fn main() {
         let bounds = Bounds::centered(None, size(px(1500.), px(950.)), cx);
         let window = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(TitlebarOptions { title: Some("KiCad".into()), ..Default::default() }),
+            titlebar: Some(TitlebarOptions { title: Some("Backplane-eCAD".into()), ..Default::default() }),
             ..Default::default()
         };
-        cx.on_window_closed(|cx| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
         let opened = cx.open_window(window, |window, cx| {
             let pane = cx.new(|cx| KicadBloodPane::preloaded(options, early, window, cx));
             pane.read(cx).ask_for_notes();
             pane.update(cx, |p, _| p.enable_standalone_exit());
+            KicadBloodPane::tell_of_the_program(&pane, cx);
             let editor = pane.downgrade();
             window.on_window_should_close(cx, move |window, cx| {
                 editor.upgrade().is_none_or(|pane| may_close(&pane, window, cx))
             });
+            let mut shown = String::new();
+            window
+                .observe(&pane, cx, move |pane, window, cx| {
+                    let title = pane.read(cx).window_title();
+                    if title != shown {
+                        window.set_window_title(&title);
+                        shown = title;
+                    }
+                })
+                .detach();
             pane
         });
-        if let Err(e) = opened {
-            eprintln!("Could not open a window: {e}");
-            cx.quit();
+        match opened {
+            // The other windows show panes of this one, and it asked about their changes too.
+            Ok(main) => cx
+                .on_window_closed(move |cx| {
+                    if !cx.windows().contains(&main.into()) {
+                        cx.quit();
+                    }
+                })
+                .detach(),
+            Err(e) => {
+                eprintln!("Could not open a window: {e:#}");
+                // Nothing is open that could be lost, and a script must not take this for a run that went well.
+                std::process::exit(1);
+            }
         }
         cx.activate(true);
         if let Some(seconds) = exit_after {

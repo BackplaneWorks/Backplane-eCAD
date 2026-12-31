@@ -11,7 +11,7 @@ there is, with the models of the parts (BACKPLANE_STEP2GLB and KICAD10_3DMODEL_D
 import argparse, concurrent.futures as cf, os, re, shutil, subprocess, sys, tempfile
 import numpy as np
 
-KICAD = os.path.expanduser("~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli")
+KICAD = os.path.expanduser("~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5/bin/kicad-cli")
 TOKEN = re.compile(r'"[^"]*"|\[[\s0-9eE.,+\-]*\]|[{}\[\]]|[^\s,{}\[\]"]+')
 
 

@@ -244,6 +244,7 @@ pub struct RawSheet {
     pub size: Point = Point { x: 0, y: 0 }
     pub name: str
     pub file: str
+    pub resolved: str = ""
     pub no_sim: bool = false
     pub in_bom: bool = true
     pub on_board: bool = true
@@ -1031,7 +1032,56 @@ priv fn name_missing(mut s: Screen) {
 /// The path of a child sheet file, relative to the file that names it.
 pub fn child_file(parent: str, file: str) -> str {
     let dir = std.path.parent(parent) catch { _ => "." }
-    std.path.normalize(std.path.join(dir, file.replace("\\", "/")))
+    let name = file.replace("\\", "/")
+    let joined = kicad_sexpr.join_file(dir, name)
+    kicad_sexpr.normalize_file(joined)
+}
+
+/// Resolve once, against the root project, never the environment or the
+/// directory of a nested sheet. Keep the property untouched for writers.
+pub fn sheet_name_for_lookup(stored: str, project: str, vars: Map<str, str>) -> str {
+    if !stored.contains(r"${") { return stored.clone() }
+    kicad_doc.text_vars.once(stored.replace("\\", "/"), 0, 0) { key, _ =>
+        if key == "PROJECTNAME" { .Some(project.clone()) } else { vars.lookup(key) }
+    }
+}
+
+pub fn sheet_path(parent: str, stored: str, project: str, vars: Map<str, str>) -> str {
+    child_file(parent, sheet_name_for_lookup(stored, project, vars))
+}
+
+pub fn sheet_vars(json: std.json.Value) -> Map<str, str> {
+    let vars: Map<str, str> = Map.new()
+    if json.get_view("text_variables") is .Some(v) {
+        if v is .Object { keys, values } {
+            for i in 0..keys.len() { if values[i].as_str() is .Some(text) { vars.insert(keys[i].clone(), text) } }
+        }
+    }
+    vars
+}
+
+pub fn hierarchy_settings(root: str, texts: Map<str, str>) -> Settings needs { std.sys.Fs } {
+    let pro = project_file(root)
+    let text = texts.lookup(pro) ?? (try std.sys.Fs.read_text(pro)).ok() ?? ""
+    Settings.parse(text) catch { _ => Settings.new() }
+}
+
+pub fn sheet_project(root: str) -> str { sheet_stem(leaf(root)) }
+
+/// A standalone schematic has a file stem but no PROJECTNAME.
+pub fn lookup_project(stem: str, project_text: str) -> str {
+    if project_text.is_empty() { "" } else { stem.clone() }
+}
+
+fn Screen.resolve_children(mut s: Screen, root: str, settings: Settings) {
+    let project = lookup_project(sheet_project(root), settings.project_text)
+    for i in 0..s.sheets.len() {
+        s.sheets[i].resolved = sheet_path(s.file, s.sheets[i].file, project, settings.text_vars)
+    }
+}
+
+pub fn RawSheet.path(c: RawSheet, parent: str) -> str {
+    if c.resolved.is_empty() { child_file(parent, c.file) } else { c.resolved.clone() }
 }
 
 /// Files before 2022-10-02 keep each symbol's value and footprint in a table in the root sheet.
@@ -1066,7 +1116,7 @@ pub fn implies_junctions(before: Vec<Screen>, s: Screen) -> bool {
 
 /// Reads a root sheet and every sheet under it.
 pub fn load_screens(root: str) -> Vec<Screen> needs { std.sys.Fs } fails { BadSheet } {
-    load_screens_with_settings(root, Map.new(), Settings.new())?
+    load_screens_with_settings(root, Map.new(), hierarchy_settings(root, Map.new()))?
 }
 
 /// Names the text of a file for one of the sheets that show it, by the path of that sheet. A text by the name of the
@@ -1078,7 +1128,7 @@ pub fn Screen.key(s: Screen) -> str { if s.use.is_empty() { s.file.clone() } els
 
 /// The same, with unsaved texts by path that win over the files.
 pub fn load_screens_with(root: str, texts: Map<str, str>) -> Vec<Screen> needs { std.sys.Fs } fails { BadSheet } {
-    load_screens_with_settings(root, texts, Settings.new())?
+    load_screens_with_settings(root, texts, hierarchy_settings(root, texts))?
 }
 
 /// What `${SHEETNAME}` and `${SHEETFILE}` say on the only root sheet, and whether there is a project file at all.
@@ -1101,7 +1151,7 @@ fn root_sheet(path: str, settings: Settings) -> RootSheet needs { std.sys.Fs } {
     if file.ends_with(".sch") {
         // KiCad keeps the whole path of such a root.
         let here = (try std.sys.Fs.read_link("/proc/self/cwd")).ok() ?? ""
-        return RootSheet { name: "Root", file: if path.starts_with("/") || here.is_empty() { path.clone() } else { std.path.normalize("$here/$path") } }
+        return RootSheet { name: "Root", file: if path.starts_with("/") || here.is_empty() { path.clone() } else { kicad_sexpr.normalize_file(kicad_sexpr.join_file(here, path)) } }
     }
     let stem = sheet_stem(file)
     let text = (try std.sys.Fs.read_text("${sheet_stem(path)}.kicad_pro")).ok()
@@ -1138,7 +1188,7 @@ fn by_file(texts: Map<str, str>) -> Map<str, str> {
     let out: Map<str, str> = Map.new()
     for k in texts.keys() {
         let end = std.text.find(k, "\n") ?? k.len()
-        let file: str = std.path.normalize(k[0..end].clone())
+        let file: str = kicad_sexpr.normalize_file(k[0..end].clone())
         let part: str = k[end..k.len()].clone()
         out.insert("$file$part", texts.lookup(k) ?? "")
     }
@@ -1150,7 +1200,7 @@ pub fn load_screens_with_settings(root: str, texts: Map<str, str>, settings: Set
     needs { std.sys.Fs } fails { BadSheet }
 {
     let out: Vec<Screen> = []
-    let norm_root = std.path.normalize(root)
+    let norm_root = kicad_sexpr.normalize_file(root)
     let queue: Vec<str> = [norm_root.clone()]
     for tls in settings.top_level_sheets {
         let f = child_file(norm_root, tls.filename)
@@ -1173,7 +1223,8 @@ pub fn load_screens_with_settings(root: str, texts: Map<str, str>, settings: Set
         if i > tops { text = as_read(text) }
         let s = Screen.parse(file, text)?
         s.repair(implies_junctions(out, s))
-        for c in s.sheets { queue.push(child_file(file, c.file)) }
+        s.resolve_children(norm_root, settings)
+        for c in s.sheets { queue.push(c.path(file)) }
         out.push(move s)
     }
     let uses: Vec<str> = []
@@ -1185,6 +1236,7 @@ pub fn load_screens_with_settings(root: str, texts: Map<str, str>, settings: Set
         if !seen.contains(file) { continue }
         let s = Screen.parse(file, texts.lookup(k) ?? "")?
         s.repair(implies_junctions(out, s))
+        s.resolve_children(norm_root, settings)
         s.use = k[at + 1..k.len()].clone()
         out.push(move s)
     }

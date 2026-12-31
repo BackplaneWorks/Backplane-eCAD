@@ -18,7 +18,7 @@ import tempfile
 HOME = os.path.expanduser("~")
 ORACLE = os.environ.get(
     "KICAD_CLI",
-    os.path.join(HOME, ".backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli"),
+    os.path.join(HOME, ".backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5/bin/kicad-cli"),
 )
 def _default_ref() -> Path:
     here = Path(__file__).resolve()
@@ -29,7 +29,7 @@ def _default_ref() -> Path:
     return here.parents[2] / ".ref/Backplane_KiCad"
 
 REF = Path(os.environ.get("KICAD_SRC", str(_default_ref())))
-TMP = os.environ.get("BP_TMP")
+TMP = (os.environ.get("BP_TMP") or tempfile.gettempdir())
 
 HDR_SKIP = re.compile(rb"^(C  IPC-D-356|P  JOB|C  File created|C  Created by)")
 

@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BLOOD="${BLOOD:-$HOME/.blood/bin/blood}"
-KICAD_CLI="${KICAD_CLI:-$HOME/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli}"
+KICAD_CLI="${KICAD_CLI:-$HOME/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5/bin/kicad-cli}"
 TMP="$(mktemp -d "${BP_TMP:-$HOME/.cache/bp-tmp}/bp-cli-drc.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 

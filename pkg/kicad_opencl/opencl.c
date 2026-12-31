@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "fdtd_kernels.h"
 
@@ -199,6 +200,8 @@ typedef struct {
     Ref context, queue, kernel[KERNEL_COUNT], held[MOST];
     int holds, broken, mur;
     int32_t shape[3], ports;
+    /* Steps that the card gets before it is waited for. */
+    int32_t pace;
     Ref volts, amps, slice, sums;
     float *wave;
     size_t waves;
@@ -314,6 +317,7 @@ int64_t kb_cl_open(int64_t at, const int32_t *shape, size_t shapes, const float 
     memcpy(r->shape, shape, sizeof r->shape);
     r->mur = shape[4];
     r->ports = (int32_t)ports;
+    r->pace = 1;
     r->queue = cl.CreateCommandQueue(r->context, d->id, 0, &err);
     if (!r->queue || err) {
         snprintf(why, room, "Failed to create OpenCL command queue (error %d).", err);
@@ -415,6 +419,11 @@ fail:
     return 0;
 }
 
+static double seconds(void) {
+    struct timespec t;
+    return timespec_get(&t, TIME_UTC) ? t.tv_sec + t.tv_nsec * 1e-9 : 0;
+}
+
 static size_t up_to(size_t v, size_t of) { return (v + of - 1) / of * of; }
 
 /* Does `steps` steps from number `from` on, watching the field every eighth step if asked, then adds up
@@ -427,6 +436,11 @@ int32_t kb_cl_steps(int64_t run, int32_t from, int32_t steps, int32_t watch, flo
     const size_t flat[2] = { up_to(nx, tile[0]), up_to(ny, tile[1]) };
     const size_t faces[2] = { up_to(nx > ny ? nx : ny, tile[0]), up_to(ny > nz ? ny : nz, tile[1]) };
     if (room < GROUPS || !wheres) return -30;
+    /* A card must not be busy for long with what it gets at once: the system takes one for stuck after
+     * about two seconds, and the driver may end the program. So it is waited for every tenth of a second
+     * or so, whatever its speed. */
+    int32_t sent = 0;
+    double began = seconds();
     for (int32_t step = from; step < from + steps; step++) {
         int32_t bad = cl.EnqueueNDRangeKernel(r->queue, r->kernel[H], 3, NULL, all, box, 0, NULL, NULL);
         if (r->mur) bad |= cl.EnqueueNDRangeKernel(r->queue, r->kernel[SAVE], 2, NULL, faces, tile, 0, NULL, NULL);
@@ -440,6 +454,18 @@ int32_t kb_cl_steps(int64_t run, int32_t from, int32_t steps, int32_t watch, flo
         if (bad) {
             where[0] = step;
             return bad;
+        }
+        if (++sent >= r->pace) {
+            bad = cl.Finish(r->queue);
+            if (bad) {
+                where[0] = step;
+                return bad;
+            }
+            double now = seconds(), took = now - began;
+            if (took < 0.05 && r->pace < 4096) r->pace *= 2;
+            else if (took > 0.15 && r->pace > 1) r->pace /= 2;
+            sent = 0;
+            began = now;
         }
     }
     const size_t many = GROUPS * LOCAL, group = LOCAL;

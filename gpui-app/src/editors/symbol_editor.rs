@@ -857,12 +857,12 @@ pub fn pin_fields(n: &Sexpr) -> Vec<Field> {
         f("Name", &["name"], 0, Text),
         f("Type", &[], 0, Choice(PIN_TYPES)),
         f("Shape", &[], 1, Choice(PIN_SHAPES)),
-        f("X", &["at"], 0, Number),
-        f("Y", &["at"], 1, Number),
+        f("X", &["at"], 0, Length),
+        f("Y", &["at"], 1, Length),
         f("Angle", &["at"], 2, Choice(&["0", "90", "180", "270"])),
-        f("Length", &["length"], 0, Number),
-        f("Number size", &["number", "effects", "font", "size"], 0, Number),
-        f("Name size", &["name", "effects", "font", "size"], 0, Number),
+        f("Length", &["length"], 0, Length),
+        f("Number size", &["number", "effects", "font", "size"], 0, Length),
+        f("Name size", &["name", "effects", "font", "size"], 0, Length),
         f("Hidden", &["hide"], 0, Flag),
     ].into_iter().flatten().collect()
 }
@@ -1083,14 +1083,14 @@ impl Kind for SymbolKind {
                     field(cell, "Power symbol", &["power"], 0, Named(&[("", "no"), ("global", "global"), ("local", "local")])),
                     field(cell, "Hide pin names", &["pin_names", "hide"], 0, Flag),
                     field(cell, "Hide numbers", &["pin_numbers", "hide"], 0, Flag),
-                    field(cell, "Name offset", &["pin_names", "offset"], 0, Optional),
+                    field(cell, "Name offset", &["pin_names", "offset"], 0, OptionalLength),
                 ]);
             }
             return name.into_iter().chain(props).chain(settings.into_iter().flatten()).collect();
         };
         let Some(n) = super::library::node(cell, at) else { return vec![] };
         let f = |l: &str, p: &[&'static str], i, k| field(n, l, p, i, k);
-        let xy = [f("X", &["at"], 0, Number), f("Y", &["at"], 1, Number)];
+        let xy = [f("X", &["at"], 0, Length), f("Y", &["at"], 1, Length)];
         let mut out: Vec<Option<Field>> = Vec::new();
         match n.key() {
             "pin" => return pin_fields(n),
@@ -1104,8 +1104,8 @@ impl Kind for SymbolKind {
                 out.extend(xy);
                 out.extend([
                     f("Angle", &["at"], 2, Number),
-                    f("Text height", &["effects", "font", "size"], 0, Number),
-                    f("Text width", &["effects", "font", "size"], 1, Number),
+                    f("Text height", &["effects", "font", "size"], 0, Length),
+                    f("Text width", &["effects", "font", "size"], 1, Length),
                     f("Text color", &["effects", "font", "color"], 0, Color),
                     f("Bold", &["effects", "font", "bold"], 0, Flag),
                     f("Italic", &["effects", "font", "italic"], 0, Flag),
@@ -1115,8 +1115,8 @@ impl Kind for SymbolKind {
             "text" => {
                 out.push(f("Text", &[], 0, Text));
                 out.extend(xy);
-                out.push(f("Text height", &["effects", "font", "size"], 0, Number));
-                out.push(f("Text width", &["effects", "font", "size"], 1, Number));
+                out.push(f("Text height", &["effects", "font", "size"], 0, Length));
+                out.push(f("Text width", &["effects", "font", "size"], 1, Length));
                 out.push(f("Text color", &["effects", "font", "color"], 0, Color));
                 out.push(f("Bold", &["effects", "font", "bold"], 0, Flag));
                 out.push(f("Italic", &["effects", "font", "italic"], 0, Flag));
@@ -1126,25 +1126,31 @@ impl Kind for SymbolKind {
                 out.push(f("Text", &[], text_idx, Text));
                 out.extend(xy);
                 out.push(f("Angle", &["at"], 2, Number));
-                out.push(f("Width", &["size"], 0, Number));
-                out.push(f("Height", &["size"], 1, Number));
-                out.push(f("Line width", &["stroke", "width"], 0, Number));
-                out.push(f("Text height", &["effects", "font", "size"], 0, Number));
-                out.push(f("Text width", &["effects", "font", "size"], 1, Number));
+                out.push(f("Width", &["size"], 0, Length));
+                out.push(f("Height", &["size"], 1, Length));
+                out.push(f("Line width", &["stroke", "width"], 0, Length));
+                out.push(f("Text height", &["effects", "font", "size"], 0, Length));
+                out.push(f("Text width", &["effects", "font", "size"], 1, Length));
                 out.push(f("Text color", &["effects", "font", "color"], 0, Color));
                 out.push(f("Bold", &["effects", "font", "bold"], 0, Flag));
                 out.push(f("Italic", &["effects", "font", "italic"], 0, Flag));
             }
             _ => {
                 for (l, k) in [("Start", "start"), ("Mid", "mid"), ("End", "end"), ("Centre", "center")] {
-                    out.push(f(&format!("{l} X"), &[k], 0, Number));
-                    out.push(f(&format!("{l} Y"), &[k], 1, Number));
+                    out.push(f(&format!("{l} X"), &[k], 0, Length));
+                    out.push(f(&format!("{l} Y"), &[k], 1, Length));
                 }
-                out.push(f("Radius", &["radius"], 0, Number));
-                for (l, k) in [("Major radius", "major_radius"), ("Minor radius", "minor_radius"), ("Rotation", "rotation_angle"), ("Start angle", "start_angle"), ("End angle", "end_angle")] {
-                    out.push(f(l, &[k], 0, Number));
+                out.push(f("Radius", &["radius"], 0, Length));
+                for (l, k, kind) in [
+                    ("Major radius", "major_radius", Length),
+                    ("Minor radius", "minor_radius", Length),
+                    ("Rotation", "rotation_angle", Number),
+                    ("Start angle", "start_angle", Number),
+                    ("End angle", "end_angle", Number),
+                ] {
+                    out.push(f(l, &[k], 0, kind));
                 }
-                out.push(f("Line width", &["stroke", "width"], 0, Number));
+                out.push(f("Line width", &["stroke", "width"], 0, Length));
                 if n.get("stroke").is_some() {
                     out.push(f("Line style", &["stroke", "type"], 0, super::library::LINES));
                     out.push(f("Line color", &["stroke", "color"], 0, Color));

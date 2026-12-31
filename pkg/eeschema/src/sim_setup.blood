@@ -178,7 +178,7 @@ fn Circuit.sheet_command(c: Circuit) -> str {
 /// The project's workbook, or the one KiCad would make.
 fn Circuit.workbook_path(c: Circuit) -> str {
     let file = if c.settings.workbook.is_empty() { "${c.stem}.wbk" } else { c.settings.workbook.replace("\\", "/") }
-    if is_abs(file) { file } else { tidy("${c.shelf.folder}/$file") }
+    if is_abs(file) { file } else { tidy(kicad_sexpr.join_file(c.shelf.folder, file)) }
 }
 
 /// The set-up saved with a project. The circuit has been read.

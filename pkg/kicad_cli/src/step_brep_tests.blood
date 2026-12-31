@@ -146,3 +146,35 @@ test "two corners with no edge between them become one midway, and outlines that
     assert touch.split("\n-2.0 0 0 \n").len() == 2
     assert touch.split("\nVe\n").len() == 5
 }
+
+test "BREP projection samples cover long ruled strips in either direction" {
+    assert projection_samples(1000, 2) >= 1000
+    assert projection_samples(2, 1000) == 6
+    assert projection_samples(1000, 1000) == 40
+    assert projection_samples(100000, 2) * 6 <= 16000
+}
+
+test "BREP seam avoids a hole even when its outline wraps across the period" {
+    let gap = free_interval([(0.8, 1.2), (0.3, 0.4)], 0.0, 1.0)
+    assert std.f64.abs(to_turn(gap, 0.6, 1.0) - 0.6) < 1e-9
+    assert free_interval([(-0.1, 1.1)], 0.0, 1.0) == 0.0
+    assert !clear_seam([(0.8, 1.2)], 0.0, 1.0)
+    assert !clear_seam([(-0.2, 0.2)], 1.0, 1.0)
+    assert clear_seam([(-0.2, 0.2), (0.8, 1.2)], 0.5, 1.0)
+}
+
+priv fn cusp_rib(y: f64, slope: f64) -> Rib {
+    let frame = Frame { at: [0.0,0.0,0.0], x: [1.0,0.0,0.0], y: [0.0,1.0,0.0], z: [0.0,0.0,1.0] }
+    let c = Spline { degree: 1, points: [[0.0,y,0.0],[1.0,slope,0.0]], weights: [1.0,1.0], mults: [2,2], knots: [0.0,1.0] }
+    let line = Stroke { kind: 7, f: frame, knots: c.flat_knots(), c }
+    Rib { line, from: 0.0, to: 1.0, a: 0, b: 1, ahead: true, off: 1e-7 }
+}
+
+test "BREP tangential spline traces use the shared corner only within tolerance" {
+    let a = cusp_rib(0.0,0.0)
+    let v = [0.0f64,0.0,0.0]
+    assert cusp(a,true,cusp_rib(1.6e-8,-0.0006),true,v)
+    assert !cusp(a,true,cusp_rib(1.6e-6,-0.0006),true,v)
+    assert !cusp(a,true,cusp_rib(1.6e-8,0.5),true,v)
+    assert !cusp(a,true,a,true,v)
+}

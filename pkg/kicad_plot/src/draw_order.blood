@@ -69,7 +69,7 @@ fn sorted_slots(slots: [Slot], axis: u64, upper: bool, both: bool) -> Vec<Slot> 
         keys.push(below)
     }
     let out: Vec<Slot> = []
-    for k in kicad_geom.order.library(keys) { out.push(slots[k]) }
+    for k in kicad_geom.order.drawing(keys) { out.push(slots[k]) }
     out
 }
 
@@ -198,7 +198,7 @@ fn Shelf.insert(mut s: Shelf, e: Slot, mut tried: bool) {
     }
     let keys: Vec<u64> = []
     for a in far { keys.push((FARTHEST - a).to_u64()) }
-    let order = kicad_geom.order.library(keys)
+    let order = kicad_geom.order.drawing(keys)
     s.nodes[leaf].slots = []
     for k in AGAIN..order.len() { s.nodes[leaf].slots.push(slots[order[k]]) }
     s.adjust(path, leaf)
@@ -352,7 +352,9 @@ fn Shelf.check_sum(s: Shelf) -> u64 {
 }
 
 test "items come out in the order of KiCad's own tree" {
-    // The sums are those of dynamic_rtree.h given the same boxes.
+    // Checksums from dynamic_rtree.h. The largest split has 17 entries,
+    // within the insertion sort threshold on macOS and Windows.
+    let stable = std.os.macos() || std.os.windows()
     let x: u64 = 12345
     let s = Shelf.new()
     let at: Vec<Room> = []
@@ -360,21 +362,21 @@ test "items come out in the order of KiCad's own tree" {
         at.push(drawn_room(mut x))
         s.add(at[i], i)
     }
-    assert s.check_sum() == 2412369130
+    assert s.check_sum() == (if stable { 1687730306u64 } else { 2412369130u64 })
     for i in 0..3000u64 {
         if i % 3 != 0 { continue }
         assert s.remove(at[i], i)
         at[i] = drawn_room(mut x)
         s.add(at[i], i)
     }
-    assert s.check_sum() == 3262504284
+    assert s.check_sum() == (if stable { 3789801354u64 } else { 3262504284u64 })
     for i in 0..3000u64 {
         if i % 7 == 0 { continue }
         // Some have moved since they were put in.
         let r = if i % 5 == 0 { drawn_room(mut x) } else { at[i] }
         assert s.remove(r, i)
     }
-    assert s.check_sum() == 3407422296 && s.items().len() == 429
+    assert s.check_sum() == (if stable { 646976952u64 } else { 3407422296u64 }) && s.items().len() == 429
     for i in 0..3000u64 { if i % 7 == 0 { assert s.remove(at[i], i) } }
     assert s.items().is_empty()
 }

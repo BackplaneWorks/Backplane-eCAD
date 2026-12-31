@@ -180,7 +180,7 @@ impl Doc {
         autoplace::labels::arrange(&mut n, &ratios);
         let mut one = [n];
         let dest_file = (!self.file.as_os_str().is_empty()).then_some(self.file.as_path());
-        clipboard::fit_pasted_sheets_for(&mut one, &tree, &paths, &self.folder, dest_file, &HashMap::new())?;
+        clipboard::fit_pasted_sheets_for(&mut one, &tree, &paths, &self.folder, dest_file, &crate::editors::schematic_hierarchy::SheetPaths::load(&self.project_file()), &HashMap::new(), None)?;
         let sheet_uuid = one[0].get("uuid").map(|u| u.arg(0)).unwrap_or_default();
         let mut put = Vec::from(one);
         if let Some((gname, lib_id)) = group

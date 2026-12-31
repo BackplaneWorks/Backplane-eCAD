@@ -1382,6 +1382,8 @@ fn t3001_shift_board(mut b: Board, mut font: kicad_plot.Font, places: kicad_plot
     if !r.any { return }
     let dx = 20000000 - r.x0
     let dy = 20000000 - r.y0
+    b.origin = pt(dx, dy)
+    b.grid_too = true
     if dx == 0 && dy == 0 { return }
     for i in 0..b.drawn.len() { t3001_shift_drawn(mut b.drawn[i], dx, dy) }
     for i in 0..b.tracks.len() {

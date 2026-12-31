@@ -81,8 +81,8 @@ struct LibSymbolPins {
     is_power: bool,
     /// Only a power input gives its symbol's value to the net. PWR_FLAG has an output.
     power_in: bool,
-    /// `(unit, pin_number, [x, y])` in symbol-local Y-up mm.
-    pins: Vec<(u32, String, XY)>,
+    /// `([unit, body_style], pin_number, [x, y])` in symbol-local Y-up mm. A unit or style of 0 is in all of them.
+    pins: Vec<([u32; 2], String, XY)>,
 }
 
 fn parse_lib_symbols(root: &Sexpr) -> HashMap<String, LibSymbolPins> {
@@ -101,16 +101,13 @@ fn parse_lib_symbols(root: &Sexpr) -> HashMap<String, LibSymbolPins> {
         for sub in sym.all("symbol") {
             let sub_name = sub.arg(0);
             let mut parts = sub_name.rsplitn(3, '_');
-            let _style = parts.next();
-            let unit = parts
-                .next()
-                .and_then(|s| s.parse::<u32>().ok())
-                .unwrap_or(0);
+            let mut next = || parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+            let (style, unit) = (next(), next());
             for pin in sub.all("pin") {
                 if let Some(at) = pin.xy("at") {
                     let num = pin.get("number").map(|n| n.arg(0)).unwrap_or_default();
                     info.power_in |= pin.arg(0) == "power_in";
-                    info.pins.push((unit, num, at));
+                    info.pins.push(([unit, style], num, at));
                 }
             }
         }
@@ -203,6 +200,40 @@ struct SheetBlock {
     pins: Vec<(String, String, XY)>,
 }
 
+/// The net of each pin of a project, by what the netlist says of it.
+#[derive(Clone, Debug, Default)]
+pub struct PinNets {
+    /// By the part's reference and the pin's number.
+    by_part: HashMap<(String, String), String>,
+    /// By the symbol's path and the pin's number, where the part would lead to another net.
+    by_symbol: HashMap<(String, String), String>,
+}
+impl PinNets {
+    /// Read once, so multi-sheet walks can reuse it across every sheet copy via [`SheetConnectivity::with_pin_nets`].
+    pub fn of(netlist: &Sexpr) -> Self {
+        let mut out = Self::default();
+        for net in netlist.get("nets").into_iter().flat_map(|n| n.all("net")) {
+            let Some(name) = net.get("name").map(|n| n.arg(0)) else { continue };
+            let nodes = net.all("node").filter_map(|p| Some((p.get("ref")?.arg(0), p.get("pin")?.arg(0))));
+            out.by_part.extend(nodes.map(|key| (key, name.clone())));
+            out.by_symbol.extend(net.all("on").map(|p| ((p.arg(0), p.arg(1)), name.clone())));
+        }
+        out
+    }
+    /// The net of each pin by the part's reference and the pin's number.
+    pub fn by_part(self) -> HashMap<(String, String), String> {
+        self.by_part
+    }
+    /// `at` is the path of the sheet's copy from the root's UUID on.
+    pub fn get(&self, at: Option<&str>, uuid: &str, reference: &str, number: &str) -> Option<&String> {
+        let by_symbol = || self.by_symbol.get(&(format!("{}/{uuid}", at?.trim_end_matches('/')), number.to_owned()));
+        (!self.by_symbol.is_empty()).then(by_symbol).flatten().or_else(|| self.by_part.get(&(reference.to_owned(), number.to_owned())))
+    }
+}
+
+/// Comes before the net of a component's pin where nets are named, as a label's text can be the name of another net.
+pub(crate) const PIN_NET: char = '\u{1}';
+
 /// Parsed connectivity index for a single `.kicad_sch` file.
 #[derive(Debug, Clone)]
 pub struct SheetConnectivity {
@@ -259,6 +290,30 @@ impl SheetConnectivity {
     }
 
     pub(crate) fn with_netlist(file: PathBuf, name: String, root: &Sexpr, netlist: Option<&Sexpr>) -> Result<Self, String> {
+        let by_pin = netlist.map(PinNets::of);
+        Self::read(file, name, root, None, by_pin.as_ref(), None)
+    }
+
+    /// The same for naming the nets: those that the netlist has for pins come after [`PIN_NET`], apart from what is
+    /// written on the sheet. The sheet is as its copy `at` has it.
+    pub(crate) fn with_pin_nets(
+        file: PathBuf,
+        name: String,
+        root: &Sexpr,
+        at: Option<&str>,
+        by_pin: Option<&PinNets>,
+    ) -> Result<Self, String> {
+        Self::read(file, name, root, at, by_pin, Some(PIN_NET))
+    }
+
+    fn read(
+        file: PathBuf,
+        name: String,
+        root: &Sexpr,
+        at: Option<&str>,
+        by_pin: Option<&PinNets>,
+        mark: Option<char>,
+    ) -> Result<Self, String> {
         let lib_pins = parse_lib_symbols(root);
 
         let mut wires = Vec::new();
@@ -325,10 +380,9 @@ impl SheetConnectivity {
             let mirror = sym.get("mirror").map(|m| m.arg(0)).unwrap_or_default();
             let mirror_x = mirror == "x";
             let mirror_y = mirror == "y";
-            let unit = sym
-                .get("unit")
-                .and_then(|u| u.arg(0).parse::<u32>().ok())
-                .unwrap_or(1);
+            let one = |key: &str| sym.get(key).and_then(|n| n.arg(0).parse::<u32>().ok());
+            let unit = one("unit").unwrap_or(1);
+            let style = one("body_style").or_else(|| one("convert")).unwrap_or(1);
             // A symbol changed on its sheet has its own copy in the sheet's library, under `lib_name`.
             let lib_id = sym.get("lib_name").or_else(|| sym.get("lib_id")).map(|l| l.arg(0)).unwrap_or_default();
             let reference = sym_prop(sym, "Reference");
@@ -341,8 +395,8 @@ impl SheetConnectivity {
             let mut pin_positions = Vec::new();
             let mut bounds = [at[0] - 2.54, at[1] - 2.54, at[0] + 2.54, at[1] + 2.54];
             if let Some(info) = lib_info {
-                for (u, num, pxy) in &info.pins {
-                    if *u == 0 || *u == unit {
+                for ([u, s], num, pxy) in &info.pins {
+                    if [0, unit].contains(u) && [0, style].contains(s) {
                         let pt = transform_pin(at, angle, mirror_x, mirror_y, *pxy);
                         bounds[0] = bounds[0].min(pt[0]);
                         bounds[1] = bounds[1].min(pt[1]);
@@ -494,34 +548,22 @@ impl SheetConnectivity {
         // path segment. A child named EN can connect to e.g. /USB_EN2.
         // The local geometry remains authoritative for wire and label UUIDs.
         let mut project_names = BTreeMap::<String, BTreeSet<String>>::new();
-        if let Some(nets) = netlist.and_then(|n| n.get("nets")) {
-            let mut by_pin = HashMap::new();
-            for net in nets.all("net") {
-                let Some(name) = net.get("name").map(|n| n.arg(0)) else { continue };
-                for pin in net.all("node") {
-                    if let (Some(r), Some(p)) = (pin.get("ref"), pin.get("pin")) {
-                        by_pin.insert((r.arg(0), p.arg(0)), name.clone());
-                    }
-                }
-            }
-            let mut instance_refs = HashMap::new();
+        if let Some(by_pin) = by_pin {
+            // By the copy and the reference there; a sheet of one copy has them in the symbols themselves.
+            let mut instance_refs = HashMap::<String, BTreeSet<(Option<String>, String)>>::new();
             for sym in root.all("symbol") {
-                let Some(instances) = sym.get("instances") else { continue };
-                let refs: BTreeSet<_> = instances.all("project")
-                    .flat_map(|project| project.all("path"))
-                    .filter_map(|p| p.get("reference").map(|r| r.arg(0)))
-                    .collect();
-                instance_refs.insert(node_uuid(sym), refs);
+                let paths = sym.all("instances").flat_map(|i| i.all("project")).flat_map(|p| p.all("path"));
+                instance_refs.entry(node_uuid(sym)).or_default().extend(paths.filter_map(|p| Some((Some(p.arg(0)), p.get("reference")?.arg(0)))));
             }
             let mut resolved = HashMap::<usize, BTreeSet<String>>::new();
             for s in symbols.iter().filter(|s| !s.is_power) {
                 for (number, p) in &s.pin_positions {
                     let r = dsu.find(pt_id[&bucket(*p)]);
                     let local = canonical_nets.get(&r);
-                    for reference in std::iter::once(&s.reference)
-                        .chain(instance_refs.get(&s.uuid).into_iter().flatten())
-                    {
-                        if let Some(net) = by_pin.get(&(reference.clone(), number.clone())) {
+                    let own = (at.map(str::to_owned), s.reference.clone());
+                    let copies = instance_refs.get(&s.uuid).filter(|c| !c.is_empty());
+                    for (copy, reference) in std::iter::once(&own).filter(|_| copies.is_none()).chain(copies.into_iter().flatten()) {
+                        if let Some(net) = by_pin.get(copy.as_deref(), &s.uuid, reference, number) {
                             resolved.entry(r).or_default().insert(net.clone());
                             // Without a label it is under the project's name alone.
                             for alias in local.into_iter().flatten() {
@@ -532,7 +574,7 @@ impl SheetConnectivity {
                 }
             }
             for (point, names) in resolved {
-                canonical_nets.entry(point).or_default().extend(names);
+                canonical_nets.entry(point).or_default().extend(names.into_iter().map(|net| mark.into_iter().chain(net.chars()).collect::<String>()));
             }
         }
 
@@ -996,6 +1038,26 @@ mod tests {
         assert_eq!(conn.net_uuids["A"], ["a", "f1", "p1", "s1"]);
         assert_eq!(conn.net_uuids["/Two/D+"], ["b", "f2", "p2", "s2"]);
         assert!(!conn.net_uuids.contains_key("PWR_FLAG"));
+    }
+
+    /// In the other body style, pin 2 is where pin 1 is in this one.
+    #[test]
+    fn only_the_pins_of_a_symbols_own_body_style_connect() {
+        let text = r##"(kicad_sch
+  (lib_symbols (symbol "T:J"
+    (symbol "J_0_1" (pin passive line (at 0 0 0) (length 0) (name "") (number "1")) (pin passive line (at 10 0 0) (length 0) (name "") (number "2")))
+    (symbol "J_0_2" (pin passive line (at 10 0 0) (length 0) (name "") (number "1")) (pin passive line (at 0 0 0) (length 0) (name "") (number "2")))
+    (symbol "J_1_0" (pin passive line (at 20 0 0) (length 0) (name "") (number "3")))))
+  (label "A" (at 0 0 0) (uuid "a")) (label "B" (at 10 0 0) (uuid "b")) (label "C" (at 20 0 0) (uuid "c"))
+  (symbol (lib_id "T:J") (at 0 0 0) (unit 1) STYLE (uuid "j1") (property "Reference" "J1") (property "Value" "J")))"##;
+        let list = sexpr::parse(r#"(export (nets (net (name "N1") (node (ref "J1") (pin "1"))) (net (name "N2") (node (ref "J1") (pin "2"))) (net (name "N3") (node (ref "J1") (pin "3")))))"#).unwrap();
+        for (style, first, second) in [("", "a", "b"), ("(body_style 1)", "a", "b"), ("(body_style 2)", "b", "a"), ("(convert 2)", "b", "a")] {
+            let root = sexpr::parse(&text.replace("STYLE", style)).unwrap();
+            let conn = SheetConnectivity::with_netlist(PathBuf::new(), String::new(), &root, Some(&list)).unwrap();
+            for (net, label) in [("N1", first), ("N2", second), ("N3", "c")] {
+                assert_eq!(conn.net_uuids[net], [label], "{style} {net}");
+            }
+        }
     }
 
     #[test]

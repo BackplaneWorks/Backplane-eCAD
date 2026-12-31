@@ -50,6 +50,12 @@ pub struct ApplyBoardDiff {
     pub put_items: Vec<(String, Sexpr)>,
 }
 
+impl ApplyBoardDiff {
+    pub fn is_empty(&self) -> bool {
+        self.put_sections.is_empty() && self.delete_ids.is_empty() && self.put_items.is_empty()
+    }
+}
+
 /// Result of applying design block layouts to one or more target groups.
 #[derive(Clone, Debug)]
 pub struct ApplyDesignBlockOutcome {
@@ -177,12 +183,56 @@ pub fn collect_selected_groups_for_apply(
     Ok((linked, skipped_no_link))
 }
 
+/// Collect newly added linked board groups from the freshly updated board text in
+/// `added_group_uuids` creation order (Step 5c Part B, `dialog_update_pcb.cpp:119-129`).
+/// Unlike Step 5b's selection collector, nested inner linked groups are NOT dropped: every
+/// newly added group with a non-empty `lib_id` is applied in creation order.
+pub fn collect_added_groups_for_apply(
+    board_text: &str,
+    added_group_uuids: &[String],
+) -> R<Vec<ApplyGroupTarget>> {
+    let root = sexpr::parse(board_text)
+        .map_err(|e| format!("Cannot parse board S-expression: {e}"))?;
+    let mut by_uuid: HashMap<String, (String, String)> = HashMap::new();
+    for node in root.items().iter().skip(1) {
+        if node.key() == "group"
+            && let Some(u) = item_uuid(node)
+        {
+            let name = node.arg(0);
+            let lib_id = node.get("lib_id").map(|n| n.arg(0)).unwrap_or_default();
+            by_uuid.insert(u, (name, lib_id));
+        }
+    }
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw_u in added_group_uuids {
+        let u = raw_u.to_lowercase();
+        if !seen.insert(u.clone()) {
+            continue;
+        }
+        if let Some((name, lib_id)) = by_uuid.get(&u)
+            && !lib_id.trim().is_empty()
+        {
+            out.push(ApplyGroupTarget {
+                group_uuid: u,
+                group_name: name.clone(),
+                lib_id: lib_id.clone(),
+            });
+        }
+    }
+    Ok(out)
+}
+
 /// True if any group in `group_uuids` or any recursive member inside it has `(locked yes)`.
 /// Matches KiCad 17.4 `ApplyDesignBlockLayout` (`pcb_control.cpp:1545-1575`), which checks ALL
 /// selected linked groups before doing any work.
 pub fn any_group_has_locked_item(board_text: &str, group_uuids: &[String]) -> R<bool> {
     let root = sexpr::parse(board_text)
         .map_err(|e| format!("Cannot parse board S-expression: {e}"))?;
+    Ok(any_group_has_locked_item_in_root(&root, group_uuids))
+}
+
+fn any_group_has_locked_item_in_root(root: &Sexpr, group_uuids: &[String]) -> bool {
     let mut by_uuid: HashMap<String, &Sexpr> = HashMap::new();
     for node in root.items().iter().skip(1) {
         if let Some(u) = item_uuid(node) {
@@ -199,7 +249,7 @@ pub fn any_group_has_locked_item(board_text: &str, group_uuids: &[String]) -> R<
             continue;
         };
         if node.flag("locked") {
-            return Ok(true);
+            return true;
         }
         if matches!(node.key(), "group" | "generated")
             && let Some(members) = node.get("members")
@@ -212,7 +262,7 @@ pub fn any_group_has_locked_item(board_text: &str, group_uuids: &[String]) -> R<
             }
         }
     }
-    Ok(false)
+    false
 }
 
 /// Collect all net names referenced anywhere in `root` (both `(net N "name")` headers and item nets).
@@ -597,7 +647,7 @@ fn check_and_prepare_block_for_version(
     if board_version < append_board::CONSTRAINED_SINCE
         && items.iter().any(|n| n.key() == "constraint")
     {
-        return Err("That board has geometric constraints, which this board's older format cannot hold. Save this one once in KiCad 10.99".into());
+        return Err("That board has geometric constraints, which this board's older format cannot hold. Use Upgrade File Format on this board first".into());
     }
     if clip_ver.is_some_and(|v| v >= fill::UNSTROKED_SINCE as f64)
         && board_version < fill::UNSTROKED_SINCE
@@ -648,6 +698,33 @@ where
     F: Fn(&str) -> R<DesignBlockEntry>,
     P: Fn(usize, usize),
 {
+    apply_design_blocks_to_board_text_with_locks(
+        initial_board_text,
+        board_version,
+        targets,
+        false,
+        resolve_block,
+        cancelled,
+        on_progress,
+    )
+}
+
+/// Variant with optional per-group lock refusal (`check_locks_per_group = true` for Step 5c Part B
+/// when `Override locks` is OFF: a locked group fails with a summary line while remaining groups
+/// still apply, matching 17.4's per-group loop in `dialog_update_pcb.cpp:119-129`).
+pub fn apply_design_blocks_to_board_text_with_locks<F, P>(
+    initial_board_text: &str,
+    board_version: i64,
+    targets: &[ApplyGroupTarget],
+    check_locks_per_group: bool,
+    resolve_block: F,
+    cancelled: &AtomicBool,
+    on_progress: P,
+) -> R<ApplyDesignBlockOutcome>
+where
+    F: Fn(&str) -> R<DesignBlockEntry>,
+    P: Fn(usize, usize),
+{
     let initial_root = sexpr::parse(initial_board_text)
         .map_err(|e| format!("Cannot parse open board: {e}"))?;
     let mut working_root = initial_root.clone();
@@ -668,6 +745,18 @@ where
                 reason,
             });
         };
+
+        // 0. Per-group lock check (Step 5c Part B when Override locks is OFF).
+        if check_locks_per_group
+            && any_group_has_locked_item_in_root(&working_root, &[target.group_uuid.clone()])
+        {
+            record_fail(
+                &mut failures,
+                "Selection contains locked items. Enable 'Override locks' to operate on them."
+                    .into(),
+            );
+            continue;
+        }
 
         // 1. Resolve block from catalog (exact match, catalog's own error).
         let entry = match resolve_block(&target.lib_id) {
@@ -695,6 +784,14 @@ where
                     &mut failures,
                     "the design block's board file could not be read".into(),
                 );
+                continue;
+            }
+        };
+        // An older or a newer one means the same in this board's format.
+        let block_text = match crate::editors::board_format::fitted(block_text, board_version) {
+            Ok((text, _)) => text,
+            Err(why) => {
+                record_fail(&mut failures, why);
                 continue;
             }
         };
@@ -1203,5 +1300,199 @@ mod tests {
         // Redo must restore the exact applied state!
         doc.redo().unwrap();
         assert_eq!(doc.text().unwrap(), applied_bytes);
+    }
+
+    #[test]
+    fn collect_added_groups_for_apply_preserves_order_and_nested_inner_linked_groups() {
+        let board = r#"(kicad_pcb (version 20260206)
+          (group "Inner" (uuid "aaaaaaaa-0000-4000-8000-000000000001") (lib_id "Lib:In") (members "11111111-0000-4000-8000-000000000001"))
+          (group "Unlinked" (uuid "aaaaaaaa-0000-4000-8000-000000000002") (members "11111111-0000-4000-8000-000000000002"))
+          (group "Outer" (uuid "aaaaaaaa-0000-4000-8000-000000000003") (lib_id "Lib:Out") (members "aaaaaaaa-0000-4000-8000-000000000001"))
+        )"#;
+        let added = vec![
+            "aaaaaaaa-0000-4000-8000-000000000001".to_string(),
+            "aaaaaaaa-0000-4000-8000-000000000002".to_string(),
+            "aaaaaaaa-0000-4000-8000-000000000003".to_string(),
+        ];
+        let targets = collect_added_groups_for_apply(board, &added).unwrap();
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0].group_name, "Inner");
+        assert_eq!(targets[0].lib_id, "Lib:In");
+        assert_eq!(targets[1].group_name, "Outer");
+        assert_eq!(targets[1].lib_id, "Lib:Out");
+    }
+
+    #[test]
+    #[ignore = "requires the real Blood library"]
+    fn real_engine_step5c_part_b_summary_per_group_locks_no_empty_undo_and_two_step_undo() {
+        use crate::engine::{Document, UpdateOptions};
+        let dir = tempfile::tempdir().unwrap();
+
+        // Block with R1 at (10,10) + silkscreen line.
+        let blk_pcb = r#"(kicad_pcb (version 20260206) (generator "pcbnew") (general (thickness 1.6)) (paper "A4")
+          (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (5 "F.SilkS" user) (9 "F.Fab" user))
+          (setup (pad_to_mask_clearance 0)) (net 0 "") (net 1 "A1") (net 2 "A2")
+          (footprint "R:R" (layer "F.Cu") (uuid "11000000-0000-4000-8000-000000000001") (at 10 10)
+            (property "Reference" "R1" (at 0 -1.5 0) (layer "F.SilkS") (uuid "11000000-0000-4000-8000-0000000000a1") (effects (font (size 1 1) (thickness 0.15))))
+            (property "Value" "1k" (at 0 1.5 0) (layer "F.Fab") (uuid "11000000-0000-4000-8000-0000000000a2") (effects (font (size 1 1) (thickness 0.15))))
+            (path "/s1/00000000-0000-4000-8000-0000000000aa")
+            (pad "1" smd rect (at -1 0) (size 0.5 0.5) (layers "F.Cu") (net 1 "A1") (uuid "11000000-0000-4000-8000-0000000000b1"))
+            (pad "2" smd rect (at 1 0) (size 0.5 0.5) (layers "F.Cu") (net 2 "A2") (uuid "11000000-0000-4000-8000-0000000000b2"))
+          )
+          (gr_line (start 8 8) (end 12 8) (stroke (width 0.15) (type solid)) (layer "F.SilkS") (uuid "11000000-0000-4000-8000-000000000002"))
+        )"#;
+        let blk_path = dir.path().join("B1.kicad_pcb");
+        std::fs::write(&blk_path, blk_pcb).unwrap();
+        let entry = DesignBlockEntry {
+            lib_name: "TestLib".into(),
+            name: "B1".into(),
+            dir: dir.path().to_path_buf(),
+            schematic: None,
+            board: Some(blk_path),
+            metadata_path: dir.path().join("B1.json"),
+            description: String::new(),
+            keywords: String::new(),
+            fields: vec![],
+            raw_fields: Default::default(),
+            raw_description: None,
+            raw_keywords: None,
+            extra_json: Default::default(),
+            symlinked: false,
+            metadata_error: None,
+        };
+
+        let r1_s = "11111111-0000-4000-8000-000000000001";
+        let r2_s = "11111111-0000-4000-8000-000000000002";
+        let r3_s = "11111111-0000-4000-8000-000000000003";
+        let r1_f = "33333333-0000-4000-8000-000000000001";
+        let r2_f = "33333333-0000-4000-8000-000000000002";
+        let r3_f = "33333333-0000-4000-8000-000000000003";
+        let g_ok = "22222222-0000-4000-8000-000000000001";
+        let g_miss = "22222222-0000-4000-8000-000000000002";
+        let g_lock = "22222222-0000-4000-8000-000000000003";
+
+        let pcb = format!(
+            r#"(kicad_pcb (version 20260206) (generator "pcbnew") (general (thickness 1.6)) (paper "A4")
+              (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (5 "F.SilkS" user) (9 "F.Fab" user))
+              (setup (pad_to_mask_clearance 0)) (net 0 "") (net 1 "B1") (net 2 "B2")
+              (footprint "R:R" (layer "F.Cu") (uuid "{r1_f}") (at 40 10)
+                (property "Reference" "R1" (at 0 -1.5 0) (layer "F.SilkS") (uuid "33333333-0000-4000-8000-0000000000a1") (effects (font (size 1 1) (thickness 0.15))))
+                (property "Value" "1k" (at 0 1.5 0) (layer "F.Fab") (uuid "33333333-0000-4000-8000-0000000000a2") (effects (font (size 1 1) (thickness 0.15))))
+                (path "/{r1_s}")
+                (pad "1" smd rect (at -1 0) (size 0.5 0.5) (layers "F.Cu") (net 1 "B1") (uuid "33333333-0000-4000-8000-0000000000b1"))
+                (pad "2" smd rect (at 1 0) (size 0.5 0.5) (layers "F.Cu") (net 2 "B2") (uuid "33333333-0000-4000-8000-0000000000b2"))
+              )
+              (footprint "R:R" (layer "F.Cu") (uuid "{r2_f}") (at 60 10)
+                (property "Reference" "R2" (at 0 -1.5 0) (layer "F.SilkS") (uuid "33333333-0000-4000-8000-0000000000a3") (effects (font (size 1 1) (thickness 0.15))))
+                (property "Value" "1k" (at 0 1.5 0) (layer "F.Fab") (uuid "33333333-0000-4000-8000-0000000000a4") (effects (font (size 1 1) (thickness 0.15))))
+                (path "/{r2_s}")
+                (pad "1" smd rect (at -1 0) (size 0.5 0.5) (layers "F.Cu") (net 1 "B1") (uuid "33333333-0000-4000-8000-0000000000b3"))
+                (pad "2" smd rect (at 1 0) (size 0.5 0.5) (layers "F.Cu") (net 2 "B2") (uuid "33333333-0000-4000-8000-0000000000b4"))
+              )
+              (footprint "R:R" (layer "F.Cu") (locked yes) (uuid "{r3_f}") (at 80 10)
+                (property "Reference" "R3" (at 0 -1.5 0) (layer "F.SilkS") (uuid "33333333-0000-4000-8000-0000000000a5") (effects (font (size 1 1) (thickness 0.15))))
+                (property "Value" "1k" (at 0 1.5 0) (layer "F.Fab") (uuid "33333333-0000-4000-8000-0000000000a6") (effects (font (size 1 1) (thickness 0.15))))
+                (path "/{r3_s}")
+                (pad "1" smd rect (at -1 0) (size 0.5 0.5) (layers "F.Cu") (net 1 "B1") (uuid "33333333-0000-4000-8000-0000000000b5"))
+                (pad "2" smd rect (at 1 0) (size 0.5 0.5) (layers "F.Cu") (net 2 "B2") (uuid "33333333-0000-4000-8000-0000000000b6"))
+              )
+            )"#
+        );
+        let net = format!(
+            r#"(export (version "E")
+              (components
+                (comp (ref "R1") (value "1k") (footprint "R:R") (tstamps "/{r1_s}"))
+                (comp (ref "R2") (value "1k") (footprint "R:R") (tstamps "/{r2_s}"))
+                (comp (ref "R3") (value "1k") (footprint "R:R") (tstamps "/{r3_s}"))
+              )
+              (groups
+                (group (name "OkG") (uuid "/{g_ok}") (lib_id "TestLib:B1") (members (member (uuid "/{r1_s}"))))
+                (group (name "MissG") (uuid "/{g_miss}") (lib_id "TestLib:Missing") (members (member (uuid "/{r2_s}"))))
+                (group (name "LockG") (uuid "/{g_lock}") (lib_id "TestLib:B1") (members (member (uuid "/{r3_s}"))))
+              )
+              (nets
+                (net (code "1") (name "B1") (node (ref "R1") (pin "1")) (node (ref "R2") (pin "1")) (node (ref "R3") (pin "1")))
+                (net (code "2") (name "B2") (node (ref "R1") (pin "2")) (node (ref "R2") (pin "2")) (node (ref "R3") (pin "2")))
+              )
+            )"#
+        );
+        let pcb_path = dir.path().join("demo.kicad_pcb");
+        let net_path = dir.path().join("demo.net");
+        std::fs::write(&pcb_path, &pcb).unwrap();
+        std::fs::write(&net_path, &net).unwrap();
+
+        let mut doc = Document::open(&pcb_path).unwrap();
+        let initial_bytes = doc.text().unwrap();
+
+        // Step 1: Update PCB commits the 3 newly added linked groups.
+        let plan = doc
+            .plan_netlist_import(
+                &net_path,
+                UpdateOptions {
+                    replace: true,
+                    transfer_groups: true,
+                    apply_design_block_layouts: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(plan.added_groups.len(), 3);
+        let added = plan.added_groups.clone();
+        doc.update_board(plan).unwrap();
+        let after_update_bytes = doc.text().unwrap();
+
+        // Step 2: Apply design block layouts with per-group lock checks (Override locks OFF).
+        let targets = collect_added_groups_for_apply(&after_update_bytes, &added).unwrap();
+        assert_eq!(targets.len(), 3);
+        let cancel = AtomicBool::new(false);
+        let outcome = apply_design_blocks_to_board_text_with_locks(
+            &after_update_bytes,
+            20260206,
+            &targets,
+            true,
+            |lib_id| {
+                if lib_id == "TestLib:B1" {
+                    Ok(entry.clone())
+                } else {
+                    Err(format!("Design block '{lib_id}' not found in design block libraries."))
+                }
+            },
+            &cancel,
+            |_, _| {},
+        )
+        .unwrap();
+        // 1 applied (OkG), 2 failed (MissG + LockG)!
+        assert_eq!(outcome.applied, 1);
+        assert_eq!(outcome.total, 3);
+        assert_eq!(outcome.failures.len(), 2);
+        assert!(outcome.failures.iter().any(|f| f.group_name == "MissG" && f.reason.contains("not found")));
+        assert!(outcome.failures.iter().any(|f| f.group_name == "LockG" && f.reason.contains("locked")));
+        assert!(!outcome.diff.is_empty());
+
+        doc.commit_apply_design_block(&outcome.diff).unwrap();
+        let after_apply_bytes = doc.text().unwrap();
+        assert!(after_apply_bytes.contains("(gr_line"));
+
+        // 1st Undo brings back the EXACT post-Update-PCB board text!
+        doc.undo().unwrap();
+        assert_eq!(doc.text().unwrap(), after_update_bytes);
+
+        // 2nd Undo brings back the EXACT initial board text!
+        doc.undo().unwrap();
+        assert_eq!(doc.text().unwrap(), initial_bytes);
+
+        // Point 2: All failing -> applied == 0 and diff is empty (no empty Undo step committed).
+        let all_fail = apply_design_blocks_to_board_text_with_locks(
+            &after_update_bytes,
+            20260206,
+            &targets[1..], // MissG + LockG only
+            true,
+            |_| Err("missing".into()),
+            &cancel,
+            |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(all_fail.applied, 0);
+        assert!(all_fail.diff.is_empty());
     }
 }

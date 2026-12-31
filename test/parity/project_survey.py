@@ -13,7 +13,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from project_import_diff import norm_pro
 
-KICAD = os.environ.get("KICAD_CLI", str(Path.home() / ".backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli"))
+KICAD = os.environ.get("KICAD_CLI", "kicad-cli")
 SCH = {".schdoc", ".csa", ".dsn", ".dch", ".sch", ".txt", ".dchx"}
 PCB = {".fab", ".pcbdoc", ".cspcbdoc", ".cmpcbdoc", ".swpcbdoc", ".cpa", ".dip", ".brd", ".pcb", ".pdc", ".fpc", ".dipb", ".dipx", ".lay6", ".lay"}
 BOTH = {".epro", ".epro2", ".t3001", ".asc", ".json", ".zip"}

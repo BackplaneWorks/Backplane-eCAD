@@ -27,11 +27,7 @@ pub fn portable(path: str) -> str {
 /// otherwise collapse to `/server/share`).
 pub fn normalize(path: str) -> str {
     let p = portable(path)
-    if p.starts_with("//") {
-        let tail = std.path.normalize(p[1..p.len()].clone())
-        return "/$tail"
-    }
-    std.path.normalize(p)
+    kicad_sexpr.normalize_file(p)
 }
 
 fn drive(path: str) -> bool {

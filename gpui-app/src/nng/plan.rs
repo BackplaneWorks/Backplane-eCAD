@@ -48,11 +48,14 @@ pub(super) fn capabilities(request: &[u8], reply: Vec<u8>) -> Vec<u8> {
             (5, "embed-autopanels", true),
             (5, "embed-gl-fallback", true),
             (5, "embed-reserved-key-event", true),
+            (5, "embed-frame-drawn", true),
+            (5, "embed-quit-requested", true),
             (5, "embed-checks", true),
             (5, "embed-host-markers", true),
             (5, "canvas-idle", true),
             (5, "click-marker", true),
             (5, "embed-gerbview", true),
+            (5, "sim-frame", true),
             (5, "em-sim-frame", true),
             (6, SELECT, has(6, GET)),
             (6, action::RUN, true),
@@ -170,7 +173,7 @@ fn pane(request: &[u8], list: &[u8], client: &IpcClient, select: bool) -> Result
                 && (dir.is_empty() || path.parent() == Some(Path::new(dir)))
                 && (name.is_empty() || path.file_stem().is_some_and(|f| f == name))
         });
-    let board = paths.next().ok_or("No matching open board")?;
+    let board = paths.next().ok_or_else(|| format!("the requested document {file} is not open"))?;
     if paths.next().is_some() {
         return Err("Name one open board".into());
     }
@@ -272,11 +275,14 @@ mod tests {
                 field(5, b"embed-autopanels"),
                 field(5, b"embed-gl-fallback"),
                 field(5, b"embed-reserved-key-event"),
+                field(5, b"embed-frame-drawn"),
+                field(5, b"embed-quit-requested"),
                 field(5, b"embed-checks"),
                 field(5, b"embed-host-markers"),
                 field(5, b"canvas-idle"),
                 field(5, b"click-marker"),
                 field(5, b"embed-gerbview"),
+                field(5, b"sim-frame"),
                 field(5, b"em-sim-frame"),
                 field(6, action::RUN.as_bytes()),
                 field(6, comment::COMMENT.as_bytes()),

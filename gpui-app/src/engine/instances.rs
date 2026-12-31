@@ -2,7 +2,7 @@
 //!
 //! KiCad keeps it in `(instances (project "name" (path "/root/sheet" (reference "R1") (unit 1))))`;
 //! the `Reference` property only repeats that of the copy seen last.
-use crate::editors::sexpr::{Sexpr, list, quote};
+use crate::editors::sexpr::{Sexpr, atom, list, quote};
 
 fn trimmed(path: &str) -> &str {
     path.trim_end_matches('/')
@@ -47,14 +47,77 @@ pub(crate) fn reference(symbol: &Sexpr, project: &str, here: Option<&str>) -> Op
 
 /// The unit belongs to the same instance as the reference, including on reused sheets.
 pub(crate) fn reference_unit(symbol: &Sexpr, project: &str, here: Option<&str>) -> Option<(String, Option<u32>)> {
+    if here.is_some() {
+        return nearest_reference_unit(symbol, project, here);
+    }
     let at = place(symbol, project, here).ok()??;
     let path = at[..3].iter().try_fold(symbol, |n, &i| n.items().get(i))?;
     let unit = path.get("unit").and_then(|u| u.arg(0).parse().ok());
     Some((path.items().get(at[3])?.arg(0), unit))
 }
 
+/// The entry of a symbol that counts for this copy: its own, or else the one that KiCad takes, as in a file that no
+/// sheet of a project refers to any more: the first with this path below the root, then of this project, then of any
+/// (SCH_SHEET_PATH::CheckForMissingSymbolInstances). `None` without any, when the symbol's own fields count.
+fn nearest<'a>(symbol: &'a Sexpr, project: &str, here: Option<&str>) -> Option<&'a Sexpr> {
+    let below = |path: &str| trimmed(path).trim_start_matches('/').split_once('/').map(|p| p.1.to_owned());
+    let tail = here.and_then(below);
+    let all = symbol.all("instances").flat_map(|i| i.all("project")).flat_map(|p| p.all("path").map(move |path| (p.arg(0) == project, path)));
+    let named = all.filter(|(_, path)| path.get("reference").is_some_and(|r| r.items().len() > 1));
+    let rank = |ours: bool, path: &Sexpr| match (here.is_some_and(|h| trimmed(h) == trimmed(&path.arg(0))), below(&path.arg(0)) == tail) {
+        (true, _) => 0,
+        (_, true) => 1,
+        _ => 2,
+    } * 2 + u8::from(!ours);
+    named.min_by_key(|n| rank(n.0, n.1)).map(|n| n.1)
+}
+pub(super) fn nearest_reference_unit(symbol: &Sexpr, project: &str, here: Option<&str>) -> Option<(String, Option<u32>)> {
+    let path = nearest(symbol, project, here)?;
+    Some((path.get("reference")?.arg(0), path.get("unit").and_then(|u| u.arg(0).parse().ok())))
+}
+/// Gives a symbol an own entry for each of these copies that it has none for, as KiCad does when it opens the sheet: the
+/// nearest one, or what the symbol itself says. All of them at once: what one becomes later is not what the next one
+/// starts with. A sheet with one copy needs none where the symbol has none at all.
+pub(super) fn settle<'a>(symbol: &mut Sexpr, project: &str, copies: impl IntoIterator<Item = &'a str>) -> Result<(), String> {
+    let copies: Vec<&str> = copies.into_iter().collect();
+    settle_among(symbol, project, &copies, copies.len() > 1)
+}
+/// The same, and with `more` copies to come also where a sheet with one copy would need none.
+pub(super) fn settle_among(symbol: &mut Sexpr, project: &str, copies: &[&str], more: bool) -> Result<(), String> {
+    let mut new = vec![];
+    for &here in copies {
+        if place(symbol, project, Some(here))?.is_some() {
+            continue;
+        }
+        let mut own = match nearest(symbol, project, Some(here)) {
+            Some(path) => path.clone(),
+            None if more => {
+                let Some(name) = symbol.all("property").find(|p| p.arg(0) == "Reference").map(|p| p.arg(1)) else { return Ok(()) };
+                let unit = symbol.get("unit").cloned().unwrap_or_else(|| list("unit", [atom("1")]));
+                list("path", [quote(here), list("reference", [quote(&name)]), unit])
+            }
+            None => continue,
+        };
+        own.items_mut()[1] = quote(here);
+        new.push(own);
+    }
+    if new.is_empty() {
+        return Ok(());
+    }
+    if symbol.get("instances").is_none() {
+        symbol.items_mut().push(list("instances", []));
+    }
+    let instances = symbol.items_mut().iter_mut().find(|n| n.key() == "instances").ok_or("The symbol's instances changed")?;
+    match instances.items_mut().iter_mut().find(|n| n.key() == "project" && n.arg(0) == project) {
+        Some(ours) => ours.items_mut().extend(new),
+        None => instances.items_mut().push(list("project", std::iter::once(quote(project)).chain(new))),
+    }
+    Ok(())
+}
+
 /// Show another unit in this copy, where `reference_unit` reads it.
 pub(super) fn set_unit(symbol: &mut Sexpr, project: &str, here: Option<&str>, unit: &Sexpr) -> Result<(), String> {
+    settle(symbol, project, here)?;
     let Some(at) = place(symbol, project, here)? else { return Ok(()) };
     let path = at[..3].iter().try_fold(symbol, |n, &i| n.items_mut().get_mut(i)).ok_or("The symbol's instances changed")?;
     path.set(unit.clone());
@@ -63,11 +126,8 @@ pub(super) fn set_unit(symbol: &mut Sexpr, project: &str, here: Option<&str>, un
 
 /// Give the symbol another reference in this copy only, and in the property that repeats it.
 pub(super) fn rename(symbol: &mut Sexpr, project: &str, here: Option<&str>, value: &str) -> Result<(), String> {
+    settle(symbol, project, here)?;
     let at = place(symbol, project, here)?;
-    let has_instances = symbol.get("instances").is_some();
-    if at.is_none() && has_instances && here.is_some() {
-        return Err("The symbol has no entry for this copy of the sheet".into());
-    }
     let property = symbol
         .items_mut()
         .iter_mut()
@@ -113,7 +173,16 @@ mod tests {
         assert_eq!(reference(&s, "other", None).as_deref(), Some("D9"));
         // Opened by itself, a sheet's file name can be that of another project in it.
         assert_eq!(reference(&s, "other", Some("/r/c4")).as_deref(), Some("D514"));
-        assert_eq!(reference(&s, "qpp", Some("/r/c9")), None);
+        // KiCad gives a new copy what the first one of the project has.
+        assert_eq!(reference(&s, "qpp", Some("/r/c9")).as_deref(), Some("D214"));
+    }
+    #[test]
+    fn without_an_entry_it_is_the_nearest() {
+        let s = symbol(&[("old", &[("/a/c1", "R1"), ("/a", "R2")]), ("new", &[("/b/c9", "R3"), ("/b/c1", "R4")])]);
+        let of = |project: &str, here| nearest_reference_unit(&s, project, here).unwrap().0;
+        assert_eq!([of("old", Some("/a/c1")), of("new", Some("/z/c1")), of("old", Some("/z/c1"))], ["R1", "R4", "R1"]);
+        assert_eq!([of("x", Some("/z")), of("new", None), of("new", Some("/z/c5")), of("x", Some("/z/c5"))], ["R2", "R2", "R3", "R1"]);
+        assert_eq!(nearest_reference_unit(&symbol(&[]), "x", Some("/z")), None);
     }
     #[test]
     fn our_project_wins_where_two_share_a_path() {
@@ -132,8 +201,30 @@ mod tests {
     fn a_doubtful_rename_changes_nothing() {
         let mut s = four();
         assert!(rename(&mut s, "qpp", None, "D1").unwrap_err().contains("2 copies"));
-        assert!(rename(&mut s, "qpp", Some("/r/c9"), "D1").is_err());
         assert_eq!(s.compact(), four().compact());
+    }
+    #[test]
+    fn a_copy_without_an_entry_gets_its_own() {
+        for project in ["qpp", "new"] {
+            let mut s = four();
+            settle(&mut s, project, ["/r/c4", "/r/c8", "/r/c9"]).unwrap();
+            rename(&mut s, project, Some("/r/c9"), "D1").unwrap();
+            set_unit(&mut s, project, Some("/r/c8"), &parse("(unit 2)").unwrap()).unwrap();
+            let of = |copy| reference_unit(&s, project, Some(copy)).unwrap();
+            assert_eq!([of("/r/c9"), of("/r/c8"), of("/r/c4")], [("D1".into(), Some(1)), ("D214".into(), Some(2)), ("D514".into(), Some(1))]);
+            assert_eq!(s.compact().matches("(project ").count(), if project == "new" { 3 } else { 2 });
+        }
+    }
+    #[test]
+    fn a_symbol_without_entries_gets_them_for_all_copies() {
+        let bare = parse(r#"(symbol (unit 2) (property "Reference" "U1"))"#).unwrap();
+        let mut s = bare.clone();
+        settle(&mut s, "p", ["/r/a", "/r/b"]).unwrap();
+        rename(&mut s, "p", Some("/r/a"), "U7").unwrap();
+        assert_eq!(["/r/a", "/r/b"].map(|c| reference_unit(&s, "p", Some(c)).unwrap()), [("U7".into(), Some(2)), ("U1".into(), Some(2))]);
+        let mut s = bare.clone();
+        settle(&mut s, "p", ["/r/a"]).unwrap();
+        assert_eq!(s.compact(), bare.compact());
     }
     #[test]
     fn a_single_copy_needs_no_path() {

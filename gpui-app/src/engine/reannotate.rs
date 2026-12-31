@@ -108,13 +108,17 @@ enum Fate {
     Suffixed,
 }
 
+/// Match KiCad 17.4 `DIALOG_BOARD_REANNOTATE::RoundToGrid` (`dialog_board_reannotate.cpp:249-261`):
+/// KiCad subtracts the remainder first and then checks `aCoord < 0`, so values in
+/// `(-grid, -grid / 2)` have `v == 0` and round to `+grid` rather than `-grid`.
+/// Keep this exact rule so negative-coordinate reannotation assigns the same references as KiCad.
 fn rounded(v: i64, grid: i64) -> i64 {
     let grid = if grid == 0 { 1000 } else { grid };
     let rest = v % grid;
     let v = v - rest;
     if rest.abs() <= grid / 2 {
         v
-    } else if v < 0 || v == 0 && rest < 0 {
+    } else if v < 0 {
         v - grid
     } else {
         v + grid

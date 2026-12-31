@@ -69,7 +69,12 @@ test "OrCAD symbol helpers, calendar date, and orientation transforms" {
     assert ora_symbol_id("  RES:0402/A ") == "RES_0402_A"
     assert ora_symbol_id(":::") == "SYM"
     assert ora_fix_lib_id("A:B/C\\D") == "A_B_C_D"
-    assert ora_pin_name_markup("R\\E\\S\\E\\T") == "R~{ESET}"
+    assert ora_pin_name_markup("R\\E\\S\\E\\T") == "~{RESE}T"
+    assert ora_pin_name_markup("L\\E\\/HYST") == "~{LE}/HYST"
+    assert ora_pin_name_markup("\\M\\C\\L\\R/Vpp") == "~{MCLR}/Vpp"
+    assert ora_pin_name_markup("S\\H\\D\\N\\") == "~{SHDN}"
+    assert ora_pin_name_markup("Ω\\Σ\\ A\\") == "~{ΩΣ} ~{A}"
+    assert ora_pin_name_markup("\\Ω\\Σ A") == "~{ΩΣ} A"
     assert ora_calendar_date(1458144000) == "Wednesday, March 16, 2016"
     let p0 = ora_orient_transform(0, 10, 20, 100, 200, 3, 4)
     assert p0.x == 103 && p0.y == 204

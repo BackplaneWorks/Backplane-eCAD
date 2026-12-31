@@ -1,0 +1,1085 @@
+namespace pcbnew.drc
+
+// A board with every kind of item, and rules about them. The counts are those that KiCad 11.0.0-rc1 gave for Show Matching
+// Items on its Custom Rules page. KiCad 10.99.0-bp.17.4 gave the same for all without a layer.
+const MANY: str = r#"(kicad_pcb
+	(version 20261031)
+	(generator "pcbnew")
+	(generator_version "10.99")
+	(general
+		(thickness 1.6)
+		(legacy_teardrops no)
+	)
+	(paper "A4")
+	(layers
+		(0 "F.Cu" signal)
+		(4 "In1.Cu" signal)
+		(6 "In2.Cu" signal)
+		(2 "B.Cu" signal)
+		(9 "F.Adhes" user "F.Adhesive")
+		(11 "B.Adhes" user "B.Adhesive")
+		(13 "F.Paste" user)
+		(15 "B.Paste" user)
+		(5 "F.SilkS" user "F.Silkscreen")
+		(7 "B.SilkS" user "B.Silkscreen")
+		(1 "F.Mask" user)
+		(3 "B.Mask" user)
+		(17 "Dwgs.User" user "User.Drawings")
+		(19 "Cmts.User" user "User.Comments")
+		(25 "Edge.Cuts" user)
+		(27 "Margin" user)
+		(31 "F.CrtYd" user "F.Courtyard")
+		(29 "B.CrtYd" user "B.Courtyard")
+		(35 "F.Fab" user)
+		(33 "B.Fab" user)
+	)
+	(setup
+		(pad_to_mask_clearance 0)
+		(allow_soldermask_bridges_in_footprints no)
+		(tenting
+			(front yes)
+			(back yes)
+		)
+		(covering
+			(front no)
+			(back no)
+		)
+		(plugging
+			(front no)
+			(back no)
+		)
+		(capping no)
+		(filling no)
+		(pcbplotparams
+			(layerselection 0x00000000_00000000_55555555_5755f5ff)
+			(plot_on_all_layers_selection 0x00000000_00000000_00000000_00000000)
+			(disableapertmacros no)
+			(usegerberextensions no)
+			(usegerberattributes yes)
+			(usegerberadvancedattributes yes)
+			(creategerberjobfile yes)
+			(dashed_line_dash_ratio 12)
+			(dashed_line_gap_ratio 3)
+			(svgprecision 4)
+			(pngdpi 300)
+			(pngantialias yes)
+			(plotframeref no)
+			(mode 1)
+			(useauxorigin no)
+			(pdf_front_fp_property_popups yes)
+			(pdf_back_fp_property_popups yes)
+			(pdf_metadata yes)
+			(pdf_single_document no)
+			(dxfpolygonmode yes)
+			(dxfimperialunits yes)
+			(dxfusepcbnewfont yes)
+			(psnegative no)
+			(psa4output no)
+			(plot_black_and_white yes)
+			(sketchpadsonfab no)
+			(plotpadnumbers no)
+			(hidednponfab no)
+			(sketchdnponfab yes)
+			(crossoutdnponfab yes)
+			(subtractmaskfromsilk no)
+			(outputformat 1)
+			(mirror no)
+			(drillshape 1)
+			(scaleselection 1)
+			(outputdirectory "")
+		)
+	)
+	(footprint "a:b"
+		(layer "F.Cu")
+		(uuid "00000000-0000-4000-8000-000000000028")
+		(transform
+			(translate 60 35)
+			(rotate 0)
+			(scale 1 1)
+		)
+		(property "Reference" "U1"
+			(at 0 -3 0)
+			(layer "F.SilkS")
+			(uuid "00000000-0000-4000-8000-000000000029")
+			(effects
+				(font
+					(size 1 1)
+					(thickness 0.15)
+				)
+			)
+		)
+		(property "Value" "V"
+			(at 0 3 0)
+			(layer "F.Fab")
+			(uuid "00000000-0000-4000-8000-00000000002a")
+			(effects
+				(font
+					(size 1 1)
+					(thickness 0.15)
+				)
+			)
+		)
+		(property "Datasheet" ""
+			(at 0 0 0)
+			(layer "F.Fab")
+			(hide yes)
+			(uuid "6f3ad879-ead0-40ce-8cec-3f29fd52acc8")
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Description" ""
+			(at 0 0 0)
+			(layer "F.Fab")
+			(hide yes)
+			(uuid "aec43531-cea1-4910-b9bb-29eedca795b1")
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "MPN" "X1"
+			(at 0 4 0)
+			(layer "F.Fab")
+			(hide yes)
+			(uuid "00000000-0000-4000-8000-00000000002b")
+			(effects
+				(font
+					(size 1 1)
+					(thickness 0.15)
+				)
+			)
+		)
+		(attr smd)
+		(duplicate_pad_numbers_are_jumpers no)
+		(fp_line
+			(start -3 -2)
+			(end 3 -2)
+			(stroke
+				(width 0.12)
+				(type solid)
+			)
+			(layer "F.SilkS")
+			(uuid "00000000-0000-4000-8000-00000000002d")
+		)
+		(fp_rect
+			(start -4 -3)
+			(end 4 3)
+			(stroke
+				(width 0.05)
+				(type solid)
+			)
+			(fill no)
+			(layer "F.CrtYd")
+			(uuid "00000000-0000-4000-8000-00000000002e")
+		)
+		(fp_text user "t"
+			(at 0 0 0)
+			(layer "F.Fab")
+			(uuid "00000000-0000-4000-8000-00000000002c")
+			(effects
+				(font
+					(size 1 1)
+					(thickness 0.15)
+				)
+			)
+		)
+		(pad "" smd rect
+			(at -2 1.5)
+			(size 0.5 0.5)
+			(layers "F.Paste")
+			(uuid "00000000-0000-4000-8000-000000000032")
+		)
+		(pad "" np_thru_hole circle
+			(at 2 0)
+			(size 1 1)
+			(drill 1)
+			(layers "*.Cu" "*.Mask")
+			(uuid "00000000-0000-4000-8000-000000000031")
+		)
+		(pad "" smd rect
+			(at 2 1.5)
+			(size 0.5 0.5)
+			(layers "F.Mask")
+			(uuid "00000000-0000-4000-8000-000000000033")
+		)
+		(pad "1" smd rect
+			(at -2 0)
+			(size 1 1)
+			(layers "F.Cu" "F.Mask" "F.Paste")
+			(net "GND")
+			(uuid "00000000-0000-4000-8000-00000000002f")
+		)
+		(pad "2" thru_hole circle
+			(at 0 0)
+			(size 1.6 1.6)
+			(drill 0.8)
+			(layers "*.Cu" "*.Mask")
+			(remove_unused_layers no)
+			(net "A")
+			(uuid "00000000-0000-4000-8000-000000000030")
+		)
+		(embedded_fonts no)
+	)
+	(footprint "a:b"
+		(layer "B.Cu")
+		(uuid "00000000-0000-4000-8000-000000000034")
+		(transform
+			(translate 60 48)
+			(rotate 0)
+			(scale 1 1)
+		)
+		(property "Reference" "J2"
+			(at 0 -3 0)
+			(layer "B.SilkS")
+			(uuid "00000000-0000-4000-8000-000000000035")
+			(effects
+				(font
+					(size 1 1)
+					(thickness 0.15)
+				)
+			)
+		)
+		(property "Value" "V"
+			(at 0 3 0)
+			(layer "B.Fab")
+			(uuid "00000000-0000-4000-8000-000000000036")
+			(effects
+				(font
+					(size 1 1)
+					(thickness 0.15)
+				)
+			)
+		)
+		(property "Datasheet" ""
+			(at 0 0 0)
+			(layer "F.Fab")
+			(hide yes)
+			(uuid "f2431eb4-cf12-4938-bf2a-64df9bc5b915")
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Description" ""
+			(at 0 0 0)
+			(layer "F.Fab")
+			(hide yes)
+			(uuid "8bbf7f3c-dfc8-4cd9-afcc-381627d9b40f")
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "MPN" "X1"
+			(at 0 4 0)
+			(layer "B.Fab")
+			(hide yes)
+			(uuid "00000000-0000-4000-8000-000000000037")
+			(effects
+				(font
+					(size 1 1)
+					(thickness 0.15)
+				)
+			)
+		)
+		(attr smd)
+		(duplicate_pad_numbers_are_jumpers no)
+		(fp_line
+			(start -3 -2)
+			(end 3 -2)
+			(stroke
+				(width 0.12)
+				(type solid)
+			)
+			(layer "B.SilkS")
+			(uuid "00000000-0000-4000-8000-000000000039")
+		)
+		(fp_rect
+			(start -4 -3)
+			(end 4 3)
+			(stroke
+				(width 0.05)
+				(type solid)
+			)
+			(fill no)
+			(layer "B.CrtYd")
+			(uuid "00000000-0000-4000-8000-00000000003a")
+		)
+		(fp_text user "t"
+			(at 0 0 0)
+			(layer "B.Fab")
+			(uuid "00000000-0000-4000-8000-000000000038")
+			(effects
+				(font
+					(size 1 1)
+					(thickness 0.15)
+				)
+			)
+		)
+		(pad "" smd rect
+			(at -2 1.5)
+			(size 0.5 0.5)
+			(layers "B.Paste")
+			(uuid "00000000-0000-4000-8000-00000000003e")
+		)
+		(pad "" np_thru_hole circle
+			(at 2 0)
+			(size 1 1)
+			(drill 1)
+			(layers "*.Cu" "*.Mask")
+			(uuid "00000000-0000-4000-8000-00000000003d")
+		)
+		(pad "" smd rect
+			(at 2 1.5)
+			(size 0.5 0.5)
+			(layers "B.Mask")
+			(uuid "00000000-0000-4000-8000-00000000003f")
+		)
+		(pad "1" smd rect
+			(at -2 0)
+			(size 1 1)
+			(layers "B.Cu" "B.Mask" "B.Paste")
+			(net "GND")
+			(uuid "00000000-0000-4000-8000-00000000003b")
+		)
+		(pad "2" thru_hole circle
+			(at 0 0)
+			(size 1.6 1.6)
+			(drill 0.8)
+			(layers "*.Cu" "*.Mask")
+			(remove_unused_layers no)
+			(net "A")
+			(uuid "00000000-0000-4000-8000-00000000003c")
+		)
+		(embedded_fonts no)
+	)
+	(gr_circle
+		(center 17 25)
+		(end 18 25)
+		(stroke
+			(width 0.2)
+			(type solid)
+		)
+		(fill yes)
+		(layer "F.Cu")
+		(uuid "00000000-0000-4000-8000-000000000013")
+	)
+	(gr_circle
+		(center 25 25)
+		(end 26 25)
+		(stroke
+			(width 0.2)
+			(type solid)
+		)
+		(fill yes)
+		(layer "F.Mask")
+		(uuid "00000000-0000-4000-8000-000000000015")
+	)
+	(gr_circle
+		(center 21 25)
+		(end 22 25)
+		(stroke
+			(width 0.2)
+			(type solid)
+		)
+		(fill no)
+		(layer "B.Cu")
+		(uuid "00000000-0000-4000-8000-000000000014")
+	)
+	(gr_poly
+		(pts
+			(xy 40 5) (xy 44 5) (xy 42 8)
+		)
+		(stroke
+			(width 0.2)
+			(type solid)
+		)
+		(fill yes)
+		(layer "F.SilkS")
+		(uuid "00000000-0000-4000-8000-000000000018")
+	)
+	(gr_circle
+		(center 5 25)
+		(end 6 25)
+		(stroke
+			(width 0.2)
+			(type solid)
+		)
+		(fill yes)
+		(layer "F.SilkS")
+		(uuid "00000000-0000-4000-8000-000000000010")
+	)
+	(gr_circle
+		(center 9 25)
+		(end 10 25)
+		(stroke
+			(width 0.2)
+			(type solid)
+		)
+		(fill no)
+		(layer "F.SilkS")
+		(uuid "00000000-0000-4000-8000-000000000011")
+	)
+	(gr_circle
+		(center 13 25)
+		(end 14 25)
+		(stroke
+			(width 0.2)
+			(type solid)
+		)
+		(fill no)
+		(layer "B.SilkS")
+		(uuid "00000000-0000-4000-8000-000000000012")
+	)
+	(gr_circle
+		(center 33 25)
+		(end 34 25)
+		(stroke
+			(width 0.2)
+			(type solid)
+		)
+		(fill yes)
+		(layer "F.Paste")
+		(uuid "00000000-0000-4000-8000-000000000017")
+	)
+	(gr_circle
+		(center 29 25)
+		(end 30 25)
+		(stroke
+			(width 0.2)
+			(type solid)
+		)
+		(fill hatch)
+		(layer "Dwgs.User")
+		(uuid "00000000-0000-4000-8000-000000000016")
+	)
+	(gr_rect
+		(start 0 0)
+		(end 80 60)
+		(stroke
+			(width 0.1)
+			(type solid)
+		)
+		(fill no)
+		(layer "Edge.Cuts")
+		(uuid "00000000-0000-4000-8000-000000000001")
+	)
+	(gr_line
+		(start 1 1)
+		(end 79 1)
+		(stroke
+			(width 0.1)
+			(type solid)
+		)
+		(layer "Margin")
+		(uuid "00000000-0000-4000-8000-000000000002")
+	)
+	(image
+		(at 72 30)
+		(layer "F.SilkS")
+		(data "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9"
+			"awAAAABJRU5ErkJggg=="
+		)
+		(uuid "00000000-0000-4000-8000-000000000024")
+	)
+	(gr_text "COPPER"
+		(at 42 15 0)
+		(layer "B.Cu")
+		(uuid "00000000-0000-4000-8000-00000000001a")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.15)
+			)
+		)
+	)
+	(gr_text "BOARD"
+		(at 42 12 0)
+		(layer "F.SilkS")
+		(uuid "00000000-0000-4000-8000-000000000019")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.15)
+			)
+		)
+	)
+	(gr_text_box "box"
+		(start 40 18)
+		(end 48 22)
+		(margins 0.5 0.5 0.5 0.5)
+		(layer "F.Fab")
+		(uuid "00000000-0000-4000-8000-00000000001b")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.15)
+			)
+		)
+		(border yes)
+		(stroke
+			(width 0.1)
+			(type solid)
+		)
+		(knockout no)
+	)
+	(table
+		(uuid "00000000-0000-4000-8000-00000000001e")
+		(layer "Cmts.User")
+		(column_count 2)
+		(border
+			(external yes)
+			(header yes)
+			(stroke
+				(width 0.1)
+				(type solid)
+			)
+		)
+		(separators
+			(rows yes)
+			(cols yes)
+			(stroke
+				(width 0.1)
+				(type solid)
+			)
+		)
+		(column_widths 8 8)
+		(row_heights 4 4)
+		(cells
+			(table_cell "a"
+				(start 55 5)
+				(end 63 9)
+				(margins 0.5 0.5 0.5 0.5)
+				(span 1 1)
+				(layer "Cmts.User")
+				(uuid "00000000-0000-4000-8000-00000000001f")
+				(effects
+					(font
+						(size 1 1)
+						(thickness 0.15)
+					)
+				)
+				(knockout no)
+			)
+			(table_cell "b"
+				(start 63 5)
+				(end 71 9)
+				(margins 0.5 0.5 0.5 0.5)
+				(span 1 1)
+				(layer "Cmts.User")
+				(uuid "00000000-0000-4000-8000-000000000020")
+				(effects
+					(font
+						(size 1 1)
+						(thickness 0.15)
+					)
+				)
+				(knockout no)
+			)
+			(table_cell "c"
+				(start 55 9)
+				(end 63 13)
+				(margins 0.5 0.5 0.5 0.5)
+				(span 1 1)
+				(layer "Cmts.User")
+				(uuid "00000000-0000-4000-8000-000000000021")
+				(effects
+					(font
+						(size 1 1)
+						(thickness 0.15)
+					)
+				)
+				(knockout no)
+			)
+			(table_cell "d"
+				(start 63 9)
+				(end 71 13)
+				(margins 0.5 0.5 0.5 0.5)
+				(span 1 1)
+				(layer "Cmts.User")
+				(uuid "00000000-0000-4000-8000-000000000022")
+				(effects
+					(font
+						(size 1 1)
+						(thickness 0.15)
+					)
+				)
+				(knockout no)
+			)
+		)
+	)
+	(dimension
+		(type aligned)
+		(layer "Dwgs.User")
+		(uuid "00000000-0000-4000-8000-00000000001d")
+		(pts
+			(xy 5 40) (xy 15 40)
+		)
+		(height 3)
+		(format
+			(prefix "")
+			(suffix "")
+			(units 3)
+			(units_format 1)
+			(precision 4)
+		)
+		(style
+			(thickness 0.1)
+			(arrow_length 1)
+			(text_position_mode 0)
+			(arrow_direction outward)
+			(extension_height 0.5)
+			(extension_offset 0.5)
+			(keep_text_aligned yes)
+		)
+		(gr_text "10.0000 mm"
+			(at 10 41.85 0)
+			(layer "Dwgs.User")
+			(uuid "00000000-0000-4000-8000-00000000001d")
+			(effects
+				(font
+					(size 1 1)
+					(thickness 0.15)
+				)
+			)
+		)
+	)
+	(target plus
+		(at 70 20)
+		(size 3)
+		(width 0.1)
+		(layer "Edge.Cuts")
+		(uuid "00000000-0000-4000-8000-000000000023")
+	)
+	(segment
+		(start 5 11)
+		(end 20 11)
+		(width 0.5)
+		(layer "B.Cu")
+		(net "")
+		(uuid "00000000-0000-4000-8000-000000000009")
+	)
+	(segment
+		(start 5 5)
+		(end 20 5)
+		(width 0.2)
+		(layer "F.Cu")
+		(net "GND")
+		(uuid "00000000-0000-4000-8000-000000000003")
+	)
+	(via
+		(at 5 20)
+		(size 0.8)
+		(drill 0.4)
+		(layers "F.Cu" "B.Cu")
+		(capping no)
+		(covering
+			(front no)
+			(back no)
+		)
+		(plugging
+			(front no)
+			(back no)
+		)
+		(filling no)
+		(net "GND")
+		(uuid "00000000-0000-4000-8000-00000000000b")
+	)
+	(via blind
+		(at 11 20)
+		(size 0.6)
+		(drill 0.3)
+		(layers "F.Cu" "In2.Cu")
+		(capping no)
+		(covering
+			(front no)
+			(back no)
+		)
+		(plugging
+			(front no)
+			(back no)
+		)
+		(filling no)
+		(net "GND")
+		(uuid "00000000-0000-4000-8000-00000000000d")
+	)
+	(via micro
+		(at 17 20)
+		(size 0.4)
+		(drill 0.1)
+		(layers "F.Cu" "In1.Cu")
+		(capping no)
+		(covering
+			(front no)
+			(back no)
+		)
+		(plugging
+			(front no)
+			(back no)
+		)
+		(filling no)
+		(net "GND")
+		(uuid "00000000-0000-4000-8000-00000000000f")
+	)
+	(segment
+		(start 5 6)
+		(end 20 6)
+		(width 0.25)
+		(layer "B.Cu")
+		(net "GND")
+		(uuid "00000000-0000-4000-8000-000000000004")
+	)
+	(segment
+		(start 5 8)
+		(end 20 8)
+		(width 0.35)
+		(layer "F.Cu")
+		(net "A")
+		(uuid "00000000-0000-4000-8000-000000000006")
+	)
+	(via
+		(at 8 20)
+		(size 0.6)
+		(drill 0.3)
+		(layers "F.Cu" "B.Cu")
+		(capping no)
+		(covering
+			(front no)
+			(back no)
+		)
+		(plugging
+			(front no)
+			(back no)
+		)
+		(filling no)
+		(net "A")
+		(uuid "00000000-0000-4000-8000-00000000000c")
+	)
+	(arc
+		(start 5 15)
+		(mid 8 17)
+		(end 11 15)
+		(width 0.25)
+		(layer "B.Cu")
+		(net "A")
+		(uuid "00000000-0000-4000-8000-00000000000a")
+	)
+	(segment
+		(start 5 7)
+		(end 20 7)
+		(width 0.3)
+		(layer "In1.Cu")
+		(net "A")
+		(uuid "00000000-0000-4000-8000-000000000005")
+	)
+	(via blind
+		(at 14 20)
+		(size 0.6)
+		(drill 0.3)
+		(layers "In1.Cu" "In2.Cu")
+		(capping no)
+		(covering
+			(front no)
+			(back no)
+		)
+		(plugging
+			(front no)
+			(back no)
+		)
+		(filling no)
+		(net "A")
+		(uuid "00000000-0000-4000-8000-00000000000e")
+	)
+	(segment
+		(start 5 9)
+		(end 20 9)
+		(width 0.4)
+		(layer "F.Cu")
+		(net "D_P")
+		(uuid "00000000-0000-4000-8000-000000000007")
+	)
+	(segment
+		(start 5 10)
+		(end 20 10)
+		(width 0.45)
+		(layer "F.Cu")
+		(net "D_N")
+		(uuid "00000000-0000-4000-8000-000000000008")
+	)
+	(zone
+		(net "GND")
+		(layers "F.Cu" "B.Cu")
+		(uuid "00000000-0000-4000-8000-000000000025")
+		(name "pour")
+		(hatch edge 0.5)
+		(connect_pads
+			(clearance 0.3)
+		)
+		(min_thickness 0.25)
+		(fill
+			(thermal_gap 0.3)
+			(thermal_bridge_width 0.3)
+			(island_removal_mode 0)
+		)
+		(polygon
+			(pts
+				(xy 5 45) (xy 11 45) (xy 11 51) (xy 5 51)
+			)
+		)
+	)
+	(zone
+		(layer "In1.Cu")
+		(uuid "00000000-0000-4000-8000-000000000026")
+		(name "keep")
+		(hatch edge 0.5)
+		(connect_pads
+			(clearance 0)
+		)
+		(min_thickness 0.25)
+		(keepout
+			(tracks not_allowed)
+			(vias allowed)
+			(pads allowed)
+			(copperpour allowed)
+			(footprints allowed)
+		)
+		(placement
+			(enabled no)
+			(sheetname "")
+		)
+		(fill
+			(thermal_gap 0.3)
+			(thermal_bridge_width 0.3)
+			(island_removal_mode 0)
+		)
+		(polygon
+			(pts
+				(xy 15 45) (xy 21 45) (xy 21 51) (xy 15 51)
+			)
+		)
+	)
+	(zone
+		(layer "F.SilkS")
+		(uuid "00000000-0000-4000-8000-000000000027")
+		(hatch edge 0.5)
+		(connect_pads
+			(clearance 0)
+		)
+		(min_thickness 0.25)
+		(fill
+			(thermal_gap 0.3)
+			(thermal_bridge_width 0.3)
+			(island_removal_mode 0)
+		)
+		(polygon
+			(pts
+				(xy 25 45) (xy 31 45) (xy 31 51) (xy 25 51)
+			)
+		)
+	)
+	(group "g"
+		(uuid "00000000-0000-4000-8000-000000000040")
+		(members "00000000-0000-4000-8000-000000000003" "00000000-0000-4000-8000-000000000004")
+	)
+	(embedded_fonts no)
+)"#
+
+const ABOUT: str = r#"(version 2)
+(rule r000 (constraint clearance (min 0.2mm)))
+(rule r001 (constraint edge_clearance (min 0.2mm)))
+(rule r002 (constraint hole_clearance (min 0.2mm)))
+(rule r003 (constraint hole_to_hole (min 0.2mm)))
+(rule r004 (constraint courtyard_clearance (min 0.2mm)))
+(rule r005 (constraint physical_clearance (min 0.2mm)))
+(rule r006 (constraint physical_hole_clearance (min 0.2mm)))
+(rule r007 (constraint creepage (min 0.2mm)))
+(rule r008 (constraint silk_clearance (min 0.2mm)))
+(rule r009 (constraint track_width (min 0.2mm)))
+(rule r010 (constraint track_angle (min 90deg)))
+(rule r011 (constraint track_segment_length (min 0.2mm)))
+(rule r012 (constraint connection_width (min 0.2mm)))
+(rule r013 (constraint diff_pair_gap (min 0.2mm)))
+(rule r014 (constraint diff_pair_uncoupled (max 5mm)))
+(rule r015 (constraint length (min 0.2mm)))
+(rule r016 (constraint skew (min 0.2mm)))
+(rule r017 (constraint via_diameter (min 0.2mm)))
+(rule r018 (constraint via_count (max 3)))
+(rule r019 (constraint hole_size (min 0.2mm)))
+(rule r020 (constraint annular_width (min 0.2mm)))
+(rule r021 (constraint min_resolved_spokes 1))
+(rule r022 (constraint text_height (min 0.2mm)))
+(rule r023 (constraint text_thickness (min 0.2mm)))
+(rule r024 (constraint solder_mask_expansion (opt 0.1mm)))
+(rule r025 (constraint solder_mask_sliver (min 0.2mm)))
+(rule r026 (constraint solder_paste_abs_margin (opt 0.1mm)))
+(rule r027 (constraint solder_paste_rel_margin (opt -0.1)))
+(rule r028 (constraint zone_connection solid))
+(rule r029 (constraint thermal_relief_gap (min 0.2mm)))
+(rule r030 (constraint via_dangling))
+(rule r031 (constraint assertion "A.NetName == 'x'"))
+(rule r032 (constraint disallow track))
+(rule r033 (layer B.Cu) (constraint annular_width (min 0.2mm)))
+(rule r034 (layer inner) (constraint annular_width (min 0.2mm)))
+(rule r035 (layer outer) (constraint annular_width (min 0.2mm)))
+(rule r036 (layer "F.Paste") (constraint annular_width (min 0.2mm)))
+(rule r037 (layer "In1.Cu") (constraint annular_width (min 0.2mm)))
+(rule r038 (layer B.Cu) (constraint via_diameter (min 0.2mm)))
+(rule r039 (layer inner) (constraint via_diameter (min 0.2mm)))
+(rule r040 (layer outer) (constraint via_diameter (min 0.2mm)))
+(rule r041 (layer "F.Paste") (constraint via_diameter (min 0.2mm)))
+(rule r042 (layer "In1.Cu") (constraint via_diameter (min 0.2mm)))
+(rule r043 (layer B.Cu) (constraint clearance (min 0.2mm)))
+(rule r044 (layer inner) (constraint clearance (min 0.2mm)))
+(rule r045 (layer outer) (constraint clearance (min 0.2mm)))
+(rule r046 (layer "F.Paste") (constraint clearance (min 0.2mm)))
+(rule r047 (layer "In1.Cu") (constraint clearance (min 0.2mm)))
+(rule r048 (layer B.Cu) (constraint assertion "A.NetName == 'x'"))
+(rule r049 (layer inner) (constraint assertion "A.NetName == 'x'"))
+(rule r050 (layer outer) (constraint assertion "A.NetName == 'x'"))
+(rule r051 (layer "F.Paste") (constraint assertion "A.NetName == 'x'"))
+(rule r052 (layer "In1.Cu") (constraint assertion "A.NetName == 'x'"))
+(rule r053 (layer B.Cu) (constraint hole_size (min 0.2mm)))
+(rule r054 (layer inner) (constraint hole_size (min 0.2mm)))
+(rule r055 (layer outer) (constraint hole_size (min 0.2mm)))
+(rule r056 (layer "F.Paste") (constraint hole_size (min 0.2mm)))
+(rule r057 (layer "In1.Cu") (constraint hole_size (min 0.2mm)))
+(rule r058 (layer B.Cu) (constraint disallow track))
+(rule r059 (layer inner) (constraint disallow track))
+(rule r060 (layer outer) (constraint disallow track))
+(rule r061 (layer "F.Paste") (constraint disallow track))
+(rule r062 (layer "In1.Cu") (constraint disallow track))
+(rule r063 (layer B.Cu) (constraint track_width (min 0.2mm)))
+(rule r064 (layer inner) (constraint track_width (min 0.2mm)))
+(rule r065 (layer outer) (constraint track_width (min 0.2mm)))
+(rule r066 (layer "F.Paste") (constraint track_width (min 0.2mm)))
+(rule r067 (layer "In1.Cu") (constraint track_width (min 0.2mm)))
+(rule r068 (condition "A.Type == 'Track'") (constraint disallow track))
+(rule r069 (condition "A.Type == 'Via'") (constraint disallow track))
+(rule r070 (condition "A.Type == 'Pad'") (constraint disallow track))
+(rule r071 (condition "A.Type == 'Zone'") (constraint disallow track))
+(rule r072 (condition "A.Type == 'Text'") (constraint disallow track))
+(rule r073 (condition "A.Type == 'Text Box'") (constraint disallow track))
+(rule r074 (condition "A.Type == 'Table'") (constraint disallow track))
+(rule r075 (condition "A.Type == 'Table Cell'") (constraint disallow track))
+(rule r076 (condition "A.Type == 'Graphic'") (constraint disallow track))
+(rule r077 (condition "A.Type == 'Footprint'") (constraint disallow track))
+(rule r078 (condition "A.Type == 'Dimension'") (constraint disallow track))
+(rule r079 (condition "A.Type == 'Rule Area'") (constraint disallow track))
+(rule r080 (condition "A.Type == 'Barcode'") (constraint disallow track))
+(rule r081 (condition "A.Type == 'Reference Image'") (constraint disallow track))
+(rule r082 (condition "A.Type == 'Target'") (constraint disallow track))
+(rule r083 (condition "A.Type == 'Field'") (constraint disallow track))
+(rule r084 (condition "A.Type == 'Group'") (constraint disallow track))
+(rule r085 (condition "L == 'B.Cu'") (constraint assertion "A.NetName == 'x'"))
+(rule r086 (condition "L == 'B.Cu'") (constraint disallow track))
+(rule r087 (condition "L == 'B.Cu'") (constraint annular_width (min 0.2mm)))
+(rule r088 (condition "A.Layer == 'B.Cu'") (constraint assertion "A.NetName == 'x'"))
+(rule r089 (condition "A.Layer == 'B.Cu'") (constraint disallow track))
+(rule r090 (condition "A.Layer == 'B.Cu'") (constraint annular_width (min 0.2mm)))
+(rule r091 (condition "A.existsOnLayer('B.Cu')") (constraint assertion "A.NetName == 'x'"))
+(rule r092 (condition "A.existsOnLayer('B.Cu')") (constraint disallow track))
+(rule r093 (condition "A.existsOnLayer('B.Cu')") (constraint annular_width (min 0.2mm)))
+(rule r094 (condition "A.NetName == 'GND'") (constraint assertion "A.NetName == 'x'"))
+(rule r095 (condition "A.NetName == 'GND'") (constraint disallow track))
+(rule r096 (condition "A.NetName == 'GND'") (constraint annular_width (min 0.2mm)))
+(rule r097 (condition "A.memberOfFootprint('U1')") (constraint assertion "A.NetName == 'x'"))
+(rule r098 (condition "A.memberOfFootprint('U1')") (constraint disallow track))
+(rule r099 (condition "A.memberOfFootprint('U1')") (constraint annular_width (min 0.2mm)))
+(rule r100 (condition "A.intersectsArea('keep')") (constraint assertion "A.NetName == 'x'"))
+(rule r101 (condition "A.intersectsArea('keep')") (constraint disallow track))
+(rule r102 (condition "A.intersectsArea('keep')") (constraint annular_width (min 0.2mm)))
+(rule r103 (condition "A.isPlated()") (constraint assertion "A.NetName == 'x'"))
+(rule r104 (condition "A.isPlated()") (constraint disallow track))
+(rule r105 (condition "A.isPlated()") (constraint annular_width (min 0.2mm)))
+(rule r106 (condition "A.NetName == 'GND' && B.NetName == 'A'") (constraint clearance (min 0.2mm)))
+(rule r107 (condition "A.NetName == 'GND' && B.NetName == 'A'") (constraint hole_clearance (min 0.2mm)))
+(rule r108 (condition "A.NetName == 'GND' && B.NetName == 'A'") (constraint edge_clearance (min 0.2mm)))
+(rule r109 (condition "A.NetName == 'GND' && B.NetName == 'A'") (constraint courtyard_clearance (min 0.2mm)))
+(rule r110 (condition "A.NetName == 'GND' && B.NetName == 'A'") (constraint silk_clearance (min 0.2mm)))
+(rule r111 (condition "A.NetName == 'GND' && B.NetName == 'A'") (constraint physical_clearance (min 0.2mm)))
+(rule r112 (condition "A.Type == 'Via' && B.Type == 'Pad' && L == 'B.Cu'") (constraint clearance (min 0.2mm)))
+(rule r113 (condition "A.Type == 'Via' && B.Type == 'Pad' && L == 'B.Cu'") (constraint hole_clearance (min 0.2mm)))
+(rule r114 (condition "A.Type == 'Via' && B.Type == 'Pad' && L == 'B.Cu'") (constraint edge_clearance (min 0.2mm)))
+(rule r115 (condition "A.Type == 'Via' && B.Type == 'Pad' && L == 'B.Cu'") (constraint courtyard_clearance (min 0.2mm)))
+(rule r116 (condition "A.Type == 'Via' && B.Type == 'Pad' && L == 'B.Cu'") (constraint silk_clearance (min 0.2mm)))
+(rule r117 (condition "A.Type == 'Via' && B.Type == 'Pad' && L == 'B.Cu'") (constraint physical_clearance (min 0.2mm)))
+(rule r118 (condition "AB.isCoupledDiffPair()") (constraint clearance (min 0.2mm)))
+(rule r119 (condition "AB.isCoupledDiffPair()") (constraint hole_clearance (min 0.2mm)))
+(rule r120 (condition "AB.isCoupledDiffPair()") (constraint edge_clearance (min 0.2mm)))
+(rule r121 (condition "AB.isCoupledDiffPair()") (constraint courtyard_clearance (min 0.2mm)))
+(rule r122 (condition "AB.isCoupledDiffPair()") (constraint silk_clearance (min 0.2mm)))
+(rule r123 (condition "AB.isCoupledDiffPair()") (constraint physical_clearance (min 0.2mm)))
+(rule r124 (condition "A.Type == 'Pad' && B.Type == 'Text'") (constraint clearance (min 0.2mm)))
+(rule r125 (condition "A.Type == 'Pad' && B.Type == 'Text'") (constraint hole_clearance (min 0.2mm)))
+(rule r126 (condition "A.Type == 'Pad' && B.Type == 'Text'") (constraint edge_clearance (min 0.2mm)))
+(rule r127 (condition "A.Type == 'Pad' && B.Type == 'Text'") (constraint courtyard_clearance (min 0.2mm)))
+(rule r128 (condition "A.Type == 'Pad' && B.Type == 'Text'") (constraint silk_clearance (min 0.2mm)))
+(rule r129 (condition "A.Type == 'Pad' && B.Type == 'Text'") (constraint physical_clearance (min 0.2mm)))
+(rule r130 (layer B.Cu) (condition "A.Type == 'Via' && B.Type == 'Track'") (constraint clearance (min 0.2mm)))
+(rule r131 (layer B.Cu) (condition "A.Type == 'Pad' && B.Type != 'Pad'") (constraint edge_clearance (min 0.2mm)))
+(rule r132 (layer inner) (condition "A.Type == 'Via' && B.Type == 'Track'") (constraint clearance (min 0.2mm)))
+(rule r133 (layer inner) (condition "A.Type == 'Pad' && B.Type != 'Pad'") (constraint edge_clearance (min 0.2mm)))"#
+
+const COUNTS: [u64; 134] = [
+    24, 29, 9, 9, 2, 66, 66, 66, 13, 23, 23, 23, 23, 23, 23, 23, 23, 9, 9, 9
+    15, 10, 20, 30, 41, 11, 7, 7, 66, 66, 66, 66, 66, 7, 9, 14, 0, 9, 6, 9
+    8, 0, 9, 12, 9, 21, 0, 9, 14, 11, 23, 3, 11, 6, 9, 8, 0, 9, 14, 11
+    27, 1, 11, 10, 10, 21, 0, 10, 8, 5, 10, 3, 14, 1, 1, 4, 15, 2, 1, 0
+    0, 1, 1, 0, 0, 7, 14, 7, 11, 11, 5, 15, 15, 7, 8, 8, 5, 13, 13, 5
+    0, 0, 0, 7, 7, 7, 15, 15, 0, 0, 0, 15, 9, 15, 4, 0, 0, 15, 2, 0
+    0, 0, 0, 2, 5, 18, 3, 0, 13, 24, 13, 29, 13, 29
+]
+
+test "a rule is about as many items as in KiCad 11" {
+    let b = pcbnew.board.parse(MANY)?
+    pcbnew.board.add_pictures(mut b)
+    let r = pcbnew.rules.prepare(mut b, "{}", ABOUT)
+    let wrong: Vec<str> = []
+    for n in 0..COUNTS.len() {
+        let got = matching(b, r, n).len()
+        if got != COUNTS[n] { wrong.push("${r.rules[n].name}: $got, KiCad ${COUNTS[n]}") }
+    }
+    assert wrong == []
+}
+
+test "Show Matching Items answers with ids and names a rule that is not there" {
+    let from = Beside { project: "{}", legacy: "", rules: ABOUT, build: "" }
+    assert explain(MANY, from, std.json.Value.parse("{\"rule\":\"r078\"}")?) == "{\"ok\":true,\"items\":[\"00000000-0000-4000-8000-00000000001d\"]}"
+    assert explain(MANY, from, std.json.Value.parse("{\"rule\":\"none\"}")?) == "{\"ok\":false,\"error\":\"Rule 'none' could not be located after parsing.\"}"
+}
+
+priv fn said(rules: str) -> str {
+    explain(MANY, Beside { project: "{}", legacy: "", rules: rules.clone(), build: "" }, std.json.Value.parse("{\"rule\":\"\"}") catch { _ => return "" })
+}
+
+test "looking over rules names the line that is wrong, as KiCad's dialog does" {
+    assert said(ABOUT) == "{\"ok\":true,\"items\":[]}"
+    assert said("(version 1)\n(rule a (condition \"A.Nope == 1\") (constraint clearance (min 1mm)))\n") == "{\"ok\":false,\"error\":\"Line 2: Could not parse expression 'A.Nope == 1'.\"}"
+    assert said("(version 1)\n\n(rule a\n(condition \"A.Nope == 1\") (constraint clearance (min 1mm)))\n") == "{\"ok\":false,\"error\":\"Line 4: Could not parse expression 'A.Nope == 1'.\"}"
+}
+
+const BY_LAYER: str = r#"(version 2)
+(rule one (condition "L == 'B.Cu'") (constraint track_width (min 5mm)))
+(rule two (condition "L == 'F.Cu' && A.Type == 'Via'") (constraint clearance (min 3mm)))
+(rule tri (condition "L == 'B.Cu'") (constraint annular_width (min 4mm)))
+(rule four (condition "A.existsOnLayer('B.Cu') && A.Type == 'Footprint'") (constraint assertion "A.Reference == 'x'"))"#
+
+// As many as KiCad 11 finds. KiCad 10.99.0-bp.17.4 has none of the annular widths and one assertion fewer, as it asks through vias and pads on F.Cu alone.
+test "rules can go by the layer under test" {
+    provide { std.tasks.PoolTasks } {
+        let b = pcbnew.board.parse(MANY)?
+        let s = prepare(mut b, "{}", BY_LAYER)
+        let report = check(s, b, .None)
+        let count: [u64; 4] = [0, 0, 0, 0]
+        for v in report.found {
+            if v.rule < 4 && (v.kind is "track_width" | "clearance" | "annular_width" | "assertion_failure") { count[v.rule] = count[v.rule] + 1 }
+        }
+        assert count == [3, 2, 4, 2]
+    }
+}

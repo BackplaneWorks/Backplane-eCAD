@@ -402,3 +402,32 @@ test "an arc cut twice is cut in the order in which the hull met it" {
     let other = first_piece([1,2])
     assert other.len() == 5 && other != kicad
 }
+
+// Recorded with the KiCad 11 nightly 3186da1fc1. How often KiCad is told of a mouse that rests is not known, and each time it may push further.
+test "shove moves a place where tracks fork, change their width or are locked as KiCad 11 does" {
+    // Two tracks end on one another. One step further KiCad 11 gives up and stays here, KiCad 10.99 goes on as ours does.
+    let fork = r#"(segment (start 3.5 8) (end 3.5 5) (width 0.25) (layer "F.Cu") (net 1) (uuid "0"))
+        (segment (start 3.5 5) (end 4.5 4) (width 0.25) (layer "F.Cu") (net 1) (uuid "1"))
+        (segment (start 4.5 4) (end 7 1.5) (width 0.25) (layer "F.Cu") (net 1) (uuid "2"))
+        (segment (start 2.756 7.266) (end 2.756 5.266) (width 0.25) (layer "F.Cu") (net 2) (uuid "64"))
+        (segment (start 2.756 7.266) (end 2.756 8.866) (width 0.25) (layer "F.Cu") (net 2) (uuid "65"))
+        (segment (start 2.756 7.266) (end 1.956 7.266) (width 0.25) (layer "F.Cu") (net 2) (uuid "66"))
+        (segment (start 1.956 7.266) (end 1.156 6.466) (width 0.25) (layer "F.Cu") (net 2) (uuid "67"))"#
+    assert pushed_as(fork,"0",[spot(3500000,6500000),spot(3000000,7000000),spot(3000000,7000000)],
+        "1156000,6466000 1956000,7266000; 1956000,7266000 2392311,7266000; 2392311,7266000 2499990,7158321; 2499990,5360786 2499990,7158321; 2499990,5360786 2675388,5185387; 2499990,7158321 2499990,7636386; 2499990,7636386 2756000,7892396; 2756000,7892396 2756000,8866000; 3000000,5500000 3000000,7500000; 3000000,5500000 7000000,1500000; 3000000,7500000 3500000,8000000")
+    // 0.25 mm on one side and 0.4 mm on the other.
+    let wider = r#"(segment (start 3 5.5) (end 6.5 2) (width 0.25) (layer "F.Cu") (net 1) (uuid "0"))
+        (segment (start 3.742 3.108) (end 2.942 3.908) (width 0.25) (layer "F.Cu") (net 2) (uuid "64"))
+        (segment (start 3.742 3.108) (end 3.742 2.308) (width 0.4) (layer "F.Cu") (net 2) (uuid "65"))"#
+    assert pushed_as(wider,"0",[spot(4750000,3750000),spot(4500000,3500000),spot(4000000,3000000)],
+        "2942000,3908000 3587183,3262817; 3000000,4486396 3000000,5500000; 3000000,4486396 4037183,3449213; 3410406,2776406 3587183,2953183; 3410406,2776406 3742000,2444812; 3587183,2953183 3587183,3262817; 3742000,2308000 3742000,2444812; 4037183,2962817 4037183,3449213; 4037183,2962817 5000000,2000000; 5000000,2000000 6500000,2000000")
+    // The ends of a locked track stay, and the line goes round them.
+    let held = r#"(segment (start 9 3) (end 8 4) (width 0.25) (layer "F.Cu") (net 1) (uuid "0"))
+        (via (at 9 3) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1) (uuid "64"))
+        (via (at 8 4) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1) (uuid "65"))
+        (segment (start 7.524 2.829) (end 6.324 4.029) (width 0.25) (layer "F.Cu") (net 2) (uuid "66"))
+        (segment (start 6.324 4.029) (end 4.324 4.029) (width 0.25) (layer "F.Cu") (net 2) (uuid "67"))
+        (segment (start 7.524 2.829) (end 8.324 2.829) (width 0.25) (locked yes) (layer "F.Cu") (net 2) (uuid "68"))"#
+    assert pushed_as(held,"0",[spot(8500000,3500000),spot(8000000,3500000),spot(7500000,3500000)],
+        "4324000,4029000 6324000,4029000; 6324000,4029000 7524000,2829000; 7524000,2829000 8324000,2829000; 8000000,3279000 8000000,4000000; 8000000,3279000 8721000,3279000; 8721000,3279000 9000000,3000000; via 8000000,4000000; via 9000000,3000000")
+}

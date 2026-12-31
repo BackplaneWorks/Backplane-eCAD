@@ -1098,8 +1098,10 @@ priv fn parallel_ring(clean: Vec<Point>, distance: i64, steps: u64, strategy: Co
                         // Clipper2 rotates by a full step until the final
                         // chord, which alone spans the residual angle.
                         let n = std.f64.ceil(std.f64.abs(sweep) / fixed_step).to_u64()
+                        // A shrinking area turns the other way.
+                        let turned = if sweep < 0.0 { -fixed_step } else { fixed_step }
                         for j in 1..n {
-                            result.push(radial(p, distance, from_angle + j.to_f64() * fixed_step))
+                            result.push(radial(p, distance, from_angle + j.to_f64() * turned))
                         }
                     } else if outside && distance > 0 {
                         let da = sweep / count.to_f64()

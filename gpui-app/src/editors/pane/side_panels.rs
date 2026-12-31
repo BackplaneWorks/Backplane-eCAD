@@ -47,7 +47,7 @@ pub(super) fn docked(width: f32, open: Sides, own: Sides, split: bool, rail: boo
 impl KicadBloodPane {
     pub(super) fn docked_sides(&self, schematic: bool, editing: bool) -> Sides {
         let open = Sides { tree: schematic && self.hierarchy.sidebar_open, inspector: editing };
-        docked(self.pane_width.get(), open, self.own_sides, self.group.is_split(), editing && self.chrome.side_toolbars)
+        docked(self.pane_width.get(), open, self.own_sides, self.in_split(), editing && self.chrome.side_toolbars)
     }
     /// The hierarchy, in its place or over the drawing.
     pub(super) fn toggle_tree(&mut self) {

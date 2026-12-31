@@ -12,6 +12,8 @@ priv struct Obstacle {
     exact: bool = false,
     // What its line adds to each side where KiCad's router gives it no width: on Edge.Cuts.
     line: i64 = 0,
+    // A virtual via: it is in the way only where it is touched.
+    fork: bool = false,
 }
 
 // The shape of an obstacle as KiCad's router has it.
@@ -78,6 +80,7 @@ priv fn obstacles_for(mut entries: Vec<Obstacle>, b: pcbnew.board.Board, i: u64,
     let copper = item.layers & pcbnew.board.ALL_CU
     let gap = std.num.max(0, item.clearance ?? limits.copper)
     let base = Obstacle { item: i, prim: 0, layers: copper, net: item.net.to_i64(), gap, tracks: true, vias: true }
+    if item.kind == .Via && b.vias[item.sub].fork != .None { base.fork = true }
     // PAD::IsFreePad uses only the short net name. A routed free pin
     // with an assigned net is a normal pad again.
     if item.kind == .Pad && b.pads[item.sub].pin_type == "free" {
@@ -143,6 +146,7 @@ priv fn obstacles_for(mut entries: Vec<Obstacle>, b: pcbnew.board.Board, i: u64,
     }
     if item.hr > 0 {
         base.free_pad = false
+        base.fork = false
         base.kind = .HoleClearance
         base.gap = limits.hole
         if item.kind == .Pad {
@@ -269,9 +273,9 @@ priv fn query_blockers_for(mut b: pcbnew.board.Board,idx: BoardIndex,s: Segment,
     for i in live_entries(idx,target) {
         let e = idx.entries[i]
         if e.item == source || (e.layers & s.trace.layers) == 0 { continue }
-        if idx.compiled.is_empty() && (e.free_pad || (e.net > 0 && e.net == s.trace.net)) { continue }
+        if idx.compiled.is_empty() && (e.free_pad || same_net(b,e,s.trace.net)) { continue }
         if (via && !e.vias) || (!via && !e.tracks) { continue }
-        let gap = if e.exact { 0i64 }
+        let gap = if e.exact || e.fork { 0i64 }
                   else if idx.compiled.is_empty() { std.num.max(s.trace.clearance,e.gap) }
                   else { candidate_gap_with_bore(b,idx.compiled[0],slot,e,s.trace.clearance,max_radius) }
         if gap < 0 { continue }
@@ -332,10 +336,10 @@ priv fn checked_hits(mut b: pcbnew.board.Board, idx: BoardIndex, path: Vec<Segme
     .Some(move hits)
 }
 
-// PNS lowers every clearance by 1 nm so that exact contact passes. With a
-// rule area's clearance of 0 the stroke itself becomes that much thinner.
+// PNS lowers every clearance by 1 nm so that exact contact passes. With the clearance of 0
+// of a rule area or a virtual via the stroke itself becomes that much thinner.
 priv fn strikes(b: pcbnew.board.Board,test_prim: pcbnew.geom.Prim,e: Obstacle,gap: i64) -> bool {
-    if e.exact {
+    if e.exact || e.fork {
         let thin = test_prim
         thin.r = std.num.max(0,thin.r-2)
         return pcbnew.geom.prim_gap(b.geo,thin,b.geo.prims[e.prim],0).d <= 0.0
@@ -507,16 +511,19 @@ priv struct BoardQuery {
     /// KiCad's router allows its DRC epsilon, 500.
     priv slack: i64 = 0,
     /// UUIDs of tracks and vias that the caller takes away along with this
-    /// shove: their old copper is no obstacle. For previews only.
+    /// shove: their old copper is no obstacle. `plan_board_shove` takes them away in the same step.
     priv moving: Vec<str> = [],
     /// Also move curved tracks aside. Preview callers must apply `reshaped` in place.
     priv curves: bool = false,
     /// The path itself may give way too: a single track, from end to end. The
     /// caller lays the `path` of the answer instead of its own.
     priv yields: bool = false,
+    priv still: bool = false,
     /// Pushes as KiCad does first, and only then looks with the older search. For
     /// who lays the answer itself: plan_board_shove knows the older search only.
     priv as_kicad: bool = false,
+    /// Puts the ends of the path right where they are on pads, and answers the path to lay.
+    priv pads: Option<PadEnds> = .None,
 }
 
 @derive(std.Json)
@@ -652,7 +659,11 @@ pub fn board_preview(mut b: pcbnew.board.Board, walk_mode: bool, input: str) -> 
 // the packed obstacles, project defaults or compiled rule expressions.
 priv fn set_candidate_via(mut idx: BoardIndex,q: BoardQuery) {
     idx.drill = q.drill
-    idx.via_kind = match q.via_kind {
+    idx.via_kind = via_kind_of(q)
+}
+
+priv fn via_kind_of(q: BoardQuery) -> pcbnew.board.ViaType {
+    match q.via_kind {
         "micro" => .Micro
         "blind" => .Blind
         "buried" => .Buried
@@ -678,7 +689,11 @@ priv fn valid_query(q: BoardQuery) -> bool {
         if n < 0 || n > 1000000000 { return false }
     }
     if q.budget > 512 { return false }
-    (q.moving.is_empty() && !q.curves && !q.yields && !q.as_kicad) || q.shove
+    if q.pads is .Some(ends) {
+        if q.shove { return false }
+        for arc in ends.arcs { if !valid_segments([Segment { a:arc.a,b:arc.mid,trace:arc.trace },Segment { a:arc.mid,b:arc.b,trace:arc.trace }]) { return false } }
+    }
+    ((q.moving.is_empty() && !q.curves && !q.yields && !q.as_kicad) || q.shove) && (!q.still || q.yields)
 }
 
 priv fn query_shape(mut b: pcbnew.board.Board, mut idx: BoardIndex, walk_mode: bool, move q: BoardQuery) -> Option<str> {
@@ -697,6 +712,10 @@ priv fn query_shape(mut b: pcbnew.board.Board, mut idx: BoardIndex, walk_mode: b
     for s in mut q.path {
         if (s.trace.layers & b.enabled & pcbnew.board.ALL_CU) != s.trace.layers { return .None }
         s.trace.net = net.to_i64()
+    }
+    if q.pads is .Some(ends) {
+        if walk_mode { return .None }
+        return .Some(std.json.encode(enter_pads(mut b,idx,q.path,ends)))
     }
     if walk_mode {
         if q.path.len() != 1 { return .None }

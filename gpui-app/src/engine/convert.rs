@@ -209,6 +209,220 @@ pub(super) enum Made {
     /// A line, an arc or a curve from one end to the other.
     Open(Vec<Side>),
 }
+/// KiCad's `BEZIER_POLY` (`libs/kimath/src/bezier_curves.cpp`), flattening a cubic Bezier in nm
+/// with `max_error` (KiCad's `ARC_HIGH_DEF` = 5000 nm = 0.005 mm by default).
+mod bezier_poly {
+    use super::XY;
+
+    #[derive(Clone, Copy)]
+    struct Cubic([XY; 4]);
+
+    fn sub(a: XY, b: XY) -> XY {
+        [a[0] - b[0], a[1] - b[1]]
+    }
+    fn add(a: XY, b: XY) -> XY {
+        [a[0] + b[0], a[1] + b[1]]
+    }
+    fn scale(a: XY, s: f64) -> XY {
+        [a[0] * s, a[1] * s]
+    }
+    fn cross(a: XY, b: XY) -> f64 {
+        a[0] * b[1] - a[1] * b[0]
+    }
+    fn dot(a: XY, b: XY) -> f64 {
+        a[0] * b[0] + a[1] * b[1]
+    }
+    fn sq_norm(a: XY) -> f64 {
+        a[0] * a[0] + a[1] * a[1]
+    }
+
+    impl Cubic {
+        fn is_nan(&self) -> bool {
+            self.0.iter().any(|p| p[0].is_nan() || p[1].is_nan())
+        }
+
+        fn is_flat(&self, max_error: f64) -> bool {
+            let delta = sub(self.0[3], self.0[0]);
+            let d21 = sub(self.0[1], self.0[0]);
+            let d31 = sub(self.0[2], self.0[0]);
+            let cross1 = cross(delta, d21);
+            let cross2 = cross(delta, d31);
+            let inv_delta_sq = 1.0 / sq_norm(delta);
+            let d1 = (cross1 * cross1) * inv_delta_sq;
+            let d2 = (cross2 * cross2) * inv_delta_sq;
+            let factor = if cross1 * cross2 > 0.0 { 3.0 / 4.0 } else { 4.0 / 9.0 };
+            let f2 = factor * factor;
+            let tol = max_error * max_error;
+            d1 * f2 <= tol && d2 * f2 <= tol
+        }
+
+        fn number_of_inflection_points(&self) -> i32 {
+            let d21 = sub(self.0[1], self.0[0]);
+            let d32 = sub(self.0[2], self.0[1]);
+            let d43 = sub(self.0[3], self.0[2]);
+            let cross1 = cross(d21, d32) * cross(d32, d43);
+            let cross2 = cross(d21, d32) * cross(d21, d43);
+            if cross1 < 0.0 {
+                return 1;
+            } else if cross2 > 0.0 {
+                return 0;
+            }
+            let b1 = dot(d21, d32) > 0.0;
+            let b2 = dot(d32, d43) > 0.0;
+            if b1 ^ b2 {
+                return 0;
+            }
+            -1
+        }
+
+        fn third_control_point_deviation(&self) -> f64 {
+            let delta = sub(self.0[1], self.0[0]);
+            let len_sq = sq_norm(delta);
+            if len_sq < 1e-6 {
+                return 0.0;
+            }
+            let len = len_sq.sqrt();
+            let r = (self.0[1][1] - self.0[0][1]) / len;
+            let s = (self.0[0][0] - self.0[1][0]) / len;
+            let u = (self.0[1][0] * self.0[0][1] - self.0[0][0] * self.0[1][1]) / len;
+            (r * self.0[2][0] + s * self.0[2][1] + u).abs()
+        }
+
+        fn subdivide(&self, t: f64) -> (Self, Self) {
+            let left_ctrl1 = add(self.0[0], scale(sub(self.0[1], self.0[0]), t));
+            let tmp = add(self.0[1], scale(sub(self.0[2], self.0[1]), t));
+            let left_ctrl2 = add(left_ctrl1, scale(sub(tmp, left_ctrl1), t));
+            let right_ctrl2 = add(self.0[2], scale(sub(self.0[3], self.0[2]), t));
+            let right_ctrl1 = add(tmp, scale(sub(right_ctrl2, tmp), t));
+            let shared = add(left_ctrl2, scale(sub(right_ctrl1, left_ctrl2), t));
+            (
+                Cubic([self.0[0], left_ctrl1, left_ctrl2, shared]),
+                Cubic([shared, right_ctrl1, right_ctrl2, self.0[3]]),
+            )
+        }
+
+        fn recursive_segmentation(&self, out: &mut Vec<XY>, threshold: f64) {
+            let mut stack = vec![*self];
+            while let Some(bezier) = stack.pop() {
+                if bezier.0[3] == bezier.0[0] {
+                    continue;
+                } else if bezier.is_flat(threshold) {
+                    out.push(bezier.0[3]);
+                } else {
+                    let (left, right) = bezier.subdivide(0.5);
+                    stack.push(right);
+                    stack.push(left);
+                }
+            }
+        }
+
+        fn find_inflection_points(&self) -> (i32, f64, f64) {
+            let a_v = [
+                -self.0[0][0] + 3.0 * self.0[1][0] - 3.0 * self.0[2][0] + self.0[3][0],
+                -self.0[0][1] + 3.0 * self.0[1][1] - 3.0 * self.0[2][1] + self.0[3][1],
+            ];
+            let b_v = [
+                3.0 * self.0[0][0] - 6.0 * self.0[1][0] + 3.0 * self.0[2][0],
+                3.0 * self.0[0][1] - 6.0 * self.0[1][1] + 3.0 * self.0[2][1],
+            ];
+            let c_v = [
+                -3.0 * self.0[0][0] + 3.0 * self.0[1][0],
+                -3.0 * self.0[0][1] + 3.0 * self.0[1][1],
+            ];
+            let a = 3.0 * cross(a_v, b_v);
+            let b = 3.0 * cross(a_v, c_v);
+            let c = cross(b_v, c_v);
+            let r2 = b * b - 4.0 * a * c;
+            if r2 >= 0.0 && a != 0.0 {
+                let r = r2.sqrt();
+                let mut t1 = (-b + r) / (2.0 * a);
+                let mut t2 = (-b - r) / (2.0 * a);
+                if (t1 > 0.0 && t1 < 1.0) && (t2 > 0.0 && t2 < 1.0) {
+                    if t1 > t2 {
+                        std::mem::swap(&mut t1, &mut t2);
+                    }
+                    if t2 - t1 > 0.00001 {
+                        return (2, t1, t2);
+                    } else {
+                        return (1, t1, t2);
+                    }
+                } else if t1 > 0.0 && t1 < 1.0 {
+                    return (1, t1, 0.0);
+                } else if t2 > 0.0 && t2 < 1.0 {
+                    return (1, t2, 0.0);
+                }
+            }
+            (0, 0.0, 0.0)
+        }
+
+        fn cubic_parabolic_approx(&self, out: &mut Vec<XY>, max_error: f64) {
+            let mut c = *self;
+            loop {
+                if c.is_nan() {
+                    break;
+                }
+                if c.is_flat(max_error) {
+                    out.push(c.0[3]);
+                    break;
+                }
+                let d = c.third_control_point_deviation();
+                if d == 0.0 {
+                    c.recursive_segmentation(out, max_error);
+                    break;
+                }
+                let t = 2.0 * (max_error / (3.0 * d)).sqrt();
+                if t > 1.0 {
+                    c.recursive_segmentation(out, max_error);
+                    break;
+                }
+                let (b1, b2) = c.subdivide(t);
+                if b1.is_flat(max_error) {
+                    out.push(b1.0[3]);
+                } else {
+                    b1.recursive_segmentation(out, max_error);
+                }
+                c = b2;
+            }
+        }
+
+        fn get_poly(&self, max_error: f64) -> Vec<XY> {
+            let max_error = if max_error <= 0.0 { 10.0 } else { max_error };
+            let mut out = vec![self.0[0]];
+            if self.number_of_inflection_points() == 0 {
+                self.cubic_parabolic_approx(&mut out, max_error);
+            } else {
+                let (n, t1, _) = self.find_inflection_points();
+                if n == 2 {
+                    let (sub1, tmp1) = self.subdivide(t1);
+                    sub1.cubic_parabolic_approx(&mut out, max_error);
+                    let (n2, t2, _) = tmp1.find_inflection_points();
+                    if n2 == 2 || n2 == 1 {
+                        let (sub2, sub3) = tmp1.subdivide(t2);
+                        sub2.recursive_segmentation(&mut out, max_error);
+                        sub3.cubic_parabolic_approx(&mut out, max_error);
+                    } else {
+                        out.push(tmp1.0[3]);
+                    }
+                } else if n == 1 {
+                    let (sub1, sub2) = self.subdivide(t1);
+                    sub1.cubic_parabolic_approx(&mut out, max_error);
+                    sub2.cubic_parabolic_approx(&mut out, max_error);
+                } else {
+                    self.cubic_parabolic_approx(&mut out, max_error);
+                }
+            }
+            out.into_iter().map(|p| [p[0].round(), p[1].round()]).collect()
+        }
+    }
+
+    pub(super) fn flatten_cubic(pts: [XY; 4], max_error_nm: f64) -> Vec<XY> {
+        Cubic(pts).get_poly(max_error_nm)
+    }
+}
+
+/// KiCad's `ARC_HIGH_DEF`: 0.005 mm = 5000 nm.
+const ARC_HIGH_DEF_NM: f64 = 5000.0;
+
 pub(super) fn made_of(n: &Sexpr) -> R<Option<Made>> {
     let xy = |k: &str| n.xy(k).map(nm);
     Ok(match n.key() {
@@ -224,9 +438,7 @@ pub(super) fn made_of(n: &Sexpr) -> R<Option<Made>> {
         "gr_curve" => {
             let v = n.get("pts").map(|p| p.items()[1..].iter().filter_map(|p| Some(nm([p.num(0)?, p.num(1)?]))).collect::<Vec<_>>()).unwrap_or_default();
             let [a, b, c, d] = v[..] else { return Ok(None) };
-            let p = |p: XY| lyon::geom::point(p[0], p[1]);
-            let mut out = vec![a];
-            lyon::geom::CubicBezierSegment { from: p(a), ctrl1: p(b), ctrl2: p(c), to: p(d) }.for_each_flattened(2500., &mut |l| out.push([l.to.x, l.to.y].map(f64::round)));
+            let mut out = bezier_poly::flatten_cubic([a, b, c, d], ARC_HIGH_DEF_NM);
             out.dedup();
             Some(Made::Open(out.windows(2).map(|w| Side { a: w[0], mid: None, b: w[1] }).collect()))
         }
@@ -430,6 +642,10 @@ impl Doc {
                 let nodes: Vec<&Sexpr> = items.iter().map(|i| &i.1).collect();
                 let (made, used) = filled(&nodes, to, layer, around, &|i| self.solid(items[i].0))?;
                 batch.put = made;
+                if let Form::Zone { spec } = to {
+                    let (defaults, version) = (self.board_defaults(), self.file_version()?);
+                    batch.put.iter_mut().for_each(|n| zone_settings::follow(n, &defaults, spec.solid, version));
+                }
                 gone.extend(used.into_iter().map(|i| items[i].0));
             }
         }

@@ -150,13 +150,13 @@ test "shared pins prefer first explicit net and otherwise retain the first fallb
 test "footprint attribute messages use the KiCad parity title" {
     let pcb = r#"(kicad_pcb (version 20261031)
       (footprint "IC" (property "Reference" "U1") (property "Value" "IC")
-        (attr smd dnp exclude_from_sim exclude_from_bom)))"#
+        (attr smd dnp exclude_from_sim exclude_from_bom exclude_from_pos_files)))"#
     let net = r#"(export (components (comp (ref "U1") (value "IC") (footprint "IC"))))"#
     let findings = check(pcb, net, Map.new())
-    assert findings.len() == 3
+    assert findings.len() == 4
     let messages: Set<str> = Set.new()
     for f in findings { let _ = messages.insert(f.message.clone()) }
-    for label in ["Do not populate", "Exclude from bill of materials", "Exclude from simulation"] {
+    for label in ["Do not populate", "Exclude from bill of materials", "Exclude from simulation", "Exclude from position files"] {
         assert messages.contains("Footprint attributes don't match symbol: '$label' settings differ")
     }
 }

@@ -174,13 +174,18 @@ impl KicadBloodPane {
             self.message = None;
         }
         let mut failed = run.failed;
+        let mut saved = vec![];
         while let Ok(result) = run.written.recv_blocking() {
             let ended = result.and_then(|save| {
+                let file = save.path().to_owned();
                 let doc = self.sheets.values_mut().chain(self.parked_schematics.values_mut()).map(|s| &mut s.doc).find(|d| save.is_of(d));
-                doc.ok_or_else(|| format!("{} was not saved: it is not open any more", save.path().display()))?.finish_save(save)
+                doc.ok_or_else(|| format!("{} was not saved: it is not open any more", save.path().display()))?.finish_save(save)?;
+                saved.push(file);
+                Ok(())
             });
             failed.extend(ended.err());
         }
+        self.keep_saves(saved, false);
         // As the engine has them now: unlike in an open sheet, what an agent changed in one of these during the write
         // is saved too.
         failed.extend(run.apart.iter().filter_map(|apart| self.save_apart(apart).err()));

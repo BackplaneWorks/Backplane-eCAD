@@ -472,10 +472,12 @@ mod tests {
     #[ignore = "requires the Blood shared library with footprint image transforms"]
     fn footprint_image_owner_moves_without_painting_on_board() {
         library().unwrap();
+        // A board of an older format has no angle for it: the picture itself is turned instead.
+        for (version, angle) in [(20260306, 0.), (PICTURE_TRANSFORM_SINCE, 180.)] {
         let mut png = vec![];
-        image::RgbaImage::new(30, 10).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        image::RgbaImage::from_fn(30, 10, |x, y| image::Rgba([x as u8 * 8, y as u8 * 20, 0, 255])).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
         let payload = data(&png).compact();
-        let board = format!(r#"(kicad_pcb (version 20260306) (generator "test")
+        let board = format!(r#"(kicad_pcb (version {version}) (generator "test")
             (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (37 "F.SilkS" user))
             (footprint "Trace" (layer "F.Cu") (uuid "11111111-1111-4111-8111-111111111111")
                 (at 10 20)
@@ -498,16 +500,19 @@ mod tests {
         let fp = doc.expression(doc.get(id).unwrap()).unwrap();
         let pic = fp.get("image").unwrap();
         assert_eq!(pic.xy("at"), Some([16., 16.]));
-        assert_eq!(setting(pic, "rotate", 0.), 180.);
+        assert_eq!(setting(pic, "rotate", 0.), angle);
+        let was = sexpr::parse(&original).unwrap();
+        assert_eq!(pic.get("data") == was.get("image").unwrap().get("data"), angle != 0.);
         doc.undo("").unwrap();
         doc.undo("").unwrap();
         assert_eq!(doc.source(doc.get(id).unwrap()).unwrap(), original);
+        }
     }
 
     #[test]
     fn tracing_picture_is_only_in_the_footprint_editor() {
         let mut png = vec![];
-        image::RgbaImage::new(30, 10).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        image::RgbaImage::from_fn(30, 10, |x, y| image::Rgba([x as u8 * 8, y as u8 * 20, 0, 255])).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
         let mut fp = sexpr::parse("(footprint A (image (at 2 3) (rotate 90) (scale 2)))").unwrap();
         fp.get_mut("image").unwrap().set(data(&png));
         let mut cache = LibraryPictures::default();

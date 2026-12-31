@@ -65,10 +65,10 @@ priv fn section_at(text: str, nodes: [kicad_sexpr.Node], i: u64, board: bool, sh
     let head = nodes[i + 1]
     let h = text[head.start..head.end]
     if sheet && h == "sheet_instances" { return .Some(h.clone()) }
-    if (board || sheet) && (h == "paper" || h == "title_block") {
+    if (board || sheet) && (h == "paper" || h == "title_block" || h == "embedded_files" || h == "embedded_fonts") {
         return .Some(h.clone())
     }
-    if board && (h == "general" || h == "layers" || h == "setup" || h == "teardrops" || h == "embedded_files" || h == "embedded_fonts" || h == "net_chains" || h == "variants") {
+    if board && (h == "general" || h == "layers" || h == "setup" || h == "teardrops" || h == "net_chains" || h == "variants") {
         return .Some(h.clone())
     }
     .None

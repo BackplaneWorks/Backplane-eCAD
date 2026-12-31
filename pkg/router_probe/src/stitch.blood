@@ -1,0 +1,26 @@
+namespace router_probe.stitch;
+
+/// stitch BOARD PROJECT RULES ASKS.json: the places of the vias of each area asked for, as {area: [[x, y]]}. See live_stitch.py.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() != 4 { return 1 }
+        let .Ok(asks) = try std.json.decode<Vec<pcbnew.zone_board.Stitching>>(std.sys.Fs.read_text(args[3]) ?? "") else { return 2 }
+        let .Ok(b) = try pcbnew.board.parse(std.sys.Fs.read_text(args[0]) ?? "") else { return 3 }
+        let project = std.sys.Fs.read_text(args[1]) ?? ""
+        let dru = std.sys.Fs.read_text(args[2]) ?? ""
+        let .Ok(_) = try pcbnew.board.read_project(mut b, project) else { return 4 }
+        let was: Vec<u64> = []
+        for it in b.items { was.push(it.net) }
+        let _ = pcbnew.drc.settle_nets(mut b, project, dru)
+        for i in 0..was.len() { if b.items[i].net != was[i] { std.sys.Stdio.eprintln("${b.items[i].uuid} ${b.nets[was[i]].name} ${b.nets[b.items[i].net].name}") } }
+        let out: Map<str, Vec<Vec<i64>>> = Map.new()
+        for ask in asks {
+            let at: Vec<Vec<i64>> = []
+            for s in pcbnew.zone_board.stitch_spots(b, project, dru, ask) { at.push([s.at.x, s.at.y]) }
+            out.insert(ask.uuid.clone(), move at)
+        }
+        let _ = try std.sys.Stdio.write_out(std.json.encode(out))
+        0
+    }
+}

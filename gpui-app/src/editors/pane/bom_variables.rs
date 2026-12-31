@@ -12,6 +12,8 @@ pub(super) struct Variables {
     descriptions: HashMap<String, String>,
     places: HashMap<String, crate::engine::Place>,
     titles: HashMap<PathBuf, HashMap<String, String>>,
+    /// The fields that every symbol is offered.
+    templates: Vec<(String, bool)>,
 }
 impl Variables {
     pub(super) fn set_places(&mut self, tree: &crate::editors::schematic_hierarchy::HierarchyTree) {
@@ -75,6 +77,7 @@ impl Variables {
             addresses: Default::default(),
             places: HashMap::new(),
             titles,
+            templates: crate::engine::field_templates(project),
         }
     }
 }
@@ -164,9 +167,7 @@ impl Table {
                     .cloned()
                     .unwrap_or_default(),
             ),
-            "SIM.DEVICE" | "SIM.TYPE" | "SIM.PINS" | "SIM.PARAMS" | "SIM.LIBRARY" | "SIM.NAME" => {
-                Some(String::new())
-            }
+            _ if crate::engine::is_unset(name, &self.variables.templates) => Some(String::new()),
             "FOOTPRINT_LIBRARY" | "FOOTPRINT_NAME" => {
                 let footprint = field("Footprint")?;
                 let (lib, item) = footprint.split_once(':').unwrap_or((footprint, ""));

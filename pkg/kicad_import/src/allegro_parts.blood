@@ -42,16 +42,8 @@ fn outline_land(move r: Ring, share: i64) -> Land {
     l
 }
 
-/// The copper of a stack on one of its layers; .None when there is none. `gap` is the room of the first thermal.
-fn AlgBoard.land(mut o: AlgBoard, s: AlgBlock, i: u64, mut gap: Option<i64>) -> Option<Land> {
-    let first = o.g.fixed_parts() + i * (3 + o.g.a)
-    let (anti, warm, p) = (o.g.pad_part(s, first), o.g.pad_part(s, first + 1), o.g.pad_part(s, first + 2))
-    let name = o.g.word(o.g.w(s, 3))
-    if p.kind == 0 {
-        if anti.kind != 0 { o.g.warn("Padstack $name: Copper layer $i has no pad component, but has antipad") }
-        if warm.kind != 0 { o.g.warn("Copper layer $i has no pad component, but has thermal relief") }
-        return .None
-    }
+/// Copper and technical openings use the same Allegro shape records.
+fn AlgBoard.component(mut o: AlgBoard, p: AlgPart, name: str, i: u64) -> Land {
     let l = blank_land(F_CU)
     let size = pt(o.long(size_of(p.wide)), o.long(size_of(p.high)))
     let short = std.num.min(size_of(p.wide), size_of(p.high))
@@ -80,9 +72,23 @@ fn AlgBoard.land(mut o: AlgBoard, s: AlgBlock, i: u64, mut gap: Option<i64>) -> 
             r.shift(o.spot(p.x, p.y))
             l = outline_land(r, 7)
         }
-        _ => { known = false; o.g.warn("Padstack $name: unhandled copper pad shape type ${p.kind} on layer $i") }
+        _ => { known = false; o.g.warn("Padstack $name: unhandled pad shape type ${p.kind} on layer $i") }
     }
     if known { l.size = size; l.offset = o.spot(p.x, p.y) }
+    l
+}
+
+/// The copper of a stack on one of its layers; .None when there is none. `gap` is the room of the first thermal.
+fn AlgBoard.land(mut o: AlgBoard, s: AlgBlock, i: u64, mut gap: Option<i64>) -> Option<Land> {
+    let first = o.g.fixed_parts() + i * (3 + o.g.a)
+    let (anti, warm, p) = (o.g.pad_part(s, first), o.g.pad_part(s, first + 1), o.g.pad_part(s, first + 2))
+    let name = o.g.word(o.g.w(s, 3))
+    if p.kind == 0 {
+        if anti.kind != 0 { o.g.warn("Padstack $name: Copper layer $i has no pad component, but has antipad") }
+        if warm.kind != 0 { o.g.warn("Copper layer $i has no pad component, but has thermal relief") }
+        return .None
+    }
+    let l = o.component(p, name, i)
     if anti.kind != 0 { l.clear = .Some(o.long((anti.wide - p.wide) / 2)) }
     if warm.kind != 0 && gap.is_none() && anti.kind != 0 && p.wide > 0 { let v = o.long((anti.wide - p.wide) / 2); if v > 0 { gap = .Some(v) } }
     .Some(l)
@@ -121,8 +127,45 @@ fn level_stack(all: [Option<Land>], back: bool, copper: i64, blank: Land) -> (u6
 
 fn at_layer(all: [Land], layer: i64) -> Option<u64> { for i in 0..all.len() { if all[i].layer == layer { return .Some(i) } }; .None }
 
-/// The pad of a stack, its place in the part's own coordinates; .None when nothing is there.
-fn AlgBoard.pad(mut o: AlgBoard, s: AlgBlock, name: str, net: u64, back: bool) -> Option<Pad> {
+/// A single margin expands both axes equally, within one micron of rounding.
+fn alg_margin(p: Pad, layer: i64, opening: Land) -> Option<i64> {
+    // KiCad always preserves custom aperture primitives on a separate pad.
+    if opening.look == Look.Custom { return .None }
+    let cu = if layer == F_MASK || layer == F_PASTE { F_CU } else { B_CU }
+    if !p.layers.has(cu) { return .None }
+    // As in the pad writer, an omitted custom layer inherits the default land.
+    let metal = p.lands[p.land_on(cu)]
+    let shape = opening.clone()
+    shape.size = metal.size
+    shape.clear = metal.clear
+    if !same_land(metal, shape) || metal.cuts != shape.cuts { return .None }
+    let dx = opening.size.x - metal.size.x
+    let dy = opening.size.y - metal.size.y
+    if size_of(dx - dy) > 1000 || 2 * (dx / 2) <= -std.num.min(metal.size.x, metal.size.y) { return .None }
+    .Some(dx / 2)
+}
+
+/// Each family shares one margin across both faces. Keep incompatible shapes as separate pads.
+fn alg_openings(mut p: Pad, mut extra: Vec<Pad>, openings: [Land], mask: bool) {
+    let shared: Option<i64> = .None
+    for l in openings {
+        if alg_margin(p, l.layer, l) is .Some(v) {
+            if shared is .Some(old) { if old != v { shared = .None; break } }
+            shared = .Some(v)
+        }
+    }
+    if (shared ?? 0) != 0 { if mask { p.mask = shared } else { p.paste = shared } }
+    for l in openings {
+        if shared.is_some() && alg_margin(p, l.layer, l) == shared { continue }
+        p.layers.cut(l.layer)
+        let land = l.clone()
+        land.layer = F_CU
+        extra.push(Pad { name: "", net: 0, at: pt(0, 0), angle: 0.0, mount: Mount.Smd, drill: pt(0, 0), slot: false, layers: layers_of([l.layer]), mode: 0, lands: [land] })
+    }
+}
+
+/// Separate apertures precede the copper pad in footprint coordinates.
+fn AlgBoard.pad(mut o: AlgBoard, s: AlgBlock, name: str, net: u64, back: bool) -> Vec<Pad> {
     let layers = o.g.pad_layers(s)
     let gap: Option<i64> = .None
     let lands: Vec<Option<Land>> = []
@@ -140,7 +183,7 @@ fn AlgBoard.pad(mut o: AlgBoard, s: AlgBlock, name: str, net: u64, back: bool) -
     }
     let smd = drill.x == 0 || layers == 1
     let plated = if o.g.a == 1 { o.g.d[s.at + 4 * 7 + 2] & 0x20 != 0 } else { o.g.d[s.at + 4 * 10 + 1] & 0x01 != 0 }
-    if smd && !lands.any({ l => l.is_some() }) { return .None }
+    if smd && !lands.any({ l => l.is_some() }) { return [] }
     if !smd && !plated { for i in 0..all.len() { if all[i].size.x <= 0 || all[i].size.y <= 0 { all[i].look = if drill.x == drill.y { Look.Circle } else { Look.Oval }; all[i].size = drill } } }
     if gap.is_some() { for i in 0..all.len() { all[i].gap = gap } }
     let on = layers_of([F_CU, B_CU, F_MASK, B_MASK])
@@ -153,19 +196,37 @@ fn AlgBoard.pad(mut o: AlgBoard, s: AlgBlock, name: str, net: u64, back: bool) -
         }
         on = layers_of([layer])
         if layer == F_CU { on.put(F_PASTE); on.put(F_MASK) }
-        if layer == B_CU { on.put(B_MASK); if o.g.a == 1 { on.put(B_PASTE) } }
+        if layer == B_CU { on.put(B_MASK); on.put(B_PASTE) }
     } else if plated { on = ALL_COPPER.either(layers_of([F_MASK, B_MASK])) }
-    let masks: Vec<(u64, i64)> = if o.g.a == 1 { [(14, F_MASK), (15, B_MASK), (16, F_PASTE), (17, B_PASTE)] } else { [(1, F_MASK), (5, B_MASK), (6, F_PASTE)] }
-    for m in masks { if m.0 < o.g.fixed_parts() && o.g.pad_part(s, m.0).kind == 0 { on.cut(m.1) } }
     let p = Pad {
         name: name.clone(), net, at: pt(0, 0), angle: 0.0, mount: if smd { Mount.Smd } else if plated { Mount.Plated } else { Mount.Bare }, drill: if smd { pt(0, 0) } else { drill }
         slot: !smd && drill.x != drill.y, layers: on, mode, lands: all
     }
     // A hole without copper has neither number nor net.
     if p.mount == Mount.Bare { p.name = ""; p.net = 0 }
-    if back { p.flip(o.b.copper) }
+    let pads: Vec<Pad> = []
+    for mask in [true, false] {
+        let slots: Vec<(u64, i64)> = if mask {
+            if o.g.a == 1 { [(14, F_MASK), (15, B_MASK)] } else { [(1, F_MASK), (5, B_MASK)] }
+        } else {
+            if o.g.a == 1 { [(16, F_PASTE), (17, B_PASTE)] } else { [(6, F_PASTE), (7, B_PASTE)] }
+        }
+        let openings: Vec<Land> = []
+        for slot in slots {
+            if !p.layers.has(slot.1) { continue }
+            let part = o.g.pad_part(s, slot.0)
+            if part.kind == 0 { p.layers.cut(slot.1); continue }
+            let l = o.component(part, name, slot.0)
+            if l.size.x <= 0 || l.size.y <= 0 { continue }
+            l.layer = slot.1
+            openings.push(l)
+        }
+        alg_openings(mut p, mut pads, openings, mask)
+    }
     p.clear = p.lands[0].clear
-    .Some(p)
+    pads.push(p)
+    if back { for i in 0..pads.len() { pads[i].flip(o.b.copper) } }
+    pads
 }
 
 /// Turns a pad over, top to bottom.
@@ -204,7 +265,10 @@ fn stem_name(s: str) -> str {
 
 /// The 3D body of a kind of part.
 fn AlgBoard.model(o: AlgBoard, k: AlgBlock) -> Option<Shape3> fails { Broken } {
-    let (head, tail) = (o.g.w(k, 13), o.g.key(k))
+    o.field_model(o.g.w(k, 13), o.g.key(k))?
+}
+
+fn AlgBoard.field_model(o: AlgBoard, head: u64, tail: u64) -> Option<Shape3> fails { Broken } {
     let .Some(.Text(said)) = o.g.field(head, tail, 0x345)? else { return .None }
     let file = blanks_off(said.split(",")[0])
     if file.is_empty() { return .None }
@@ -291,11 +355,14 @@ fn AlgBoard.part(mut o: AlgBoard, k: AlgBlock) -> Foot fails { Broken } {
         let .Some(s) = o.g.want(o.g.w(p, 6 + o.g.b), 0x1c) else { continue }
         let net: u64 = 0
         if link is .Some(l) { net = o.nets.lookup(o.g.w(l, 3)) ?? 0 }
-        let .Some(pad) = o.pad(s, o.g.word(o.g.w(p, 2)), net, back) else { continue }
+        let pads = o.pad(s, o.g.word(o.g.w(p, 2)), net, back)
         let own = turned(milli(o.g.w(p, 9 + a + o.g.b)))
-        pad.at = m.foot.outside(mirrored(o.at(p, 4 + o.g.b), back))
-        pad.angle = turned(turned(if back { -own } else { own }) + angle)
-        m.foot.pads.push(pad)
+        let at = m.foot.outside(mirrored(o.at(p, 4 + o.g.b), back))
+        for i in 0..pads.len() {
+            pads[i].at = at
+            pads[i].angle = turned(turned(if back { -own } else { own }) + angle)
+            m.foot.pads.push(pads[i].clone())
+        }
     }
     for q in o.g.walk(o.g.w(k, 9 + 2 * a), key)? {
         if q.kind != 0x14 { o.g.warn("Unexpected type in graphics list: ${kind_text(q.kind)}"); continue }
@@ -304,16 +371,7 @@ fn AlgBoard.part(mut o: AlgBoard, k: AlgBlock) -> Foot fails { Broken } {
     }
     let texts: Vec<AlgBlock> = []
     for q in o.g.walk(o.g.w(k, 11 + 2 * a), key)? { if q.kind == 0x30 { texts.push(q) } }
-    let (ref_key, ref_rank, value_key, value_rank) = (0u64, -1i64, 0u64, -1i64)
-    for q in texts {
-        let (class, sub) = (o.g.on(q) >> 8, o.g.on(q) & 0xff)
-        if class == C_VALUE { let r = text_rank(sub, back, 0xfc); if r > value_rank { value_key = o.g.key(q); value_rank = r } }
-        if class == C_REF { let r = text_rank(sub, back, 0xfa); if r > ref_rank { ref_key = o.g.key(q); ref_rank = r } }
-    }
-    for q in texts {
-        let w = o.words(q) ?? continue
-        m.name(w, o.g.key(q), o.g.on(q), ref_key, value_key)
-    }
+    o.part_texts(mut m, texts, back)
     for q in o.g.walk(o.g.w(k, 12 + 2 * a), key)? { let all = o.items(q)?; m.put(all) }
     for q in o.g.walk(o.g.w(k, 13 + 2 * a), key)? {
         if (q.kind == 0x0e || q.kind == 0x14 || q.kind == 0x24 || q.kind == 0x28) && alg_zone(o.g.on(q)) {
@@ -339,6 +397,7 @@ fn AlgBoard.part(mut o: AlgBoard, k: AlgBlock) -> Foot fails { Broken } {
             }
         }
     }
+    m.foot.finish_allegro()
     // The drawings are numbered in the order they were made.
     let n: u64 = 0
     for i in m.order { n += 1; if i.0 == 0 { m.foot.drawn[i.1].stamp = n } else { m.foot.texts[i.1].stamp = n } }
@@ -381,4 +440,89 @@ fn Foot.number(mut f: Foot, key: u64) {
     n += f.drawn.len() + f.texts.len()
     for i in 0..f.drawn.len() { f.drawn[i].stamp = alg_stamp(key, n - f.drawn[i].stamp) }
     for i in 0..f.texts.len() { f.texts[i].stamp = alg_stamp(key, n - f.texts[i].stamp) }
+}
+
+test "Allegro scalar margins and independent aperture pads" {
+    let l = blank_land(F_CU)
+    l.size = pt(635000, 508000)
+    let p = Pad { name: "1", net: 1, at: pt(0, 0), angle: 0.0, mount: Mount.Smd, drill: pt(0, 0), slot: false, layers: layers_of([F_CU, B_CU, F_MASK, B_MASK, F_PASTE]), mode: 0, lands: [l.clone()] }
+    let extra: Vec<Pad> = []
+    l.layer = F_PASTE
+    l.size = pt(508000, 381000)
+    alg_openings(mut p, mut extra, [l.clone()], false)
+    assert p.paste == .Some(-63500) && extra.is_empty()
+    l.layer = F_MASK
+    let other = l.clone()
+    other.layer = B_MASK
+    other.size = pt(635000, 508000)
+    alg_openings(mut p, mut extra, [l.clone(), other], true)
+    assert extra.len() == 2 && p.mask.is_none() && !p.layers.has(F_MASK) && !p.layers.has(B_MASK)
+    assert extra[0].layers.has(F_MASK) && extra[1].layers.has(B_MASK) && extra[0].net == 0
+    l.offset = pt(1, 0)
+    assert alg_margin(p, F_MASK, l).is_none()
+    l.offset = pt(0, 0)
+    l.look = Look.Custom
+    p.lands[0].look = Look.Custom
+    assert alg_margin(p, F_PASTE, l).is_none()
+}
+
+/// Resolve the mounting style from copper pads and order rectangle corners in local coordinates.
+fn Foot.finish_allegro(mut f: Foot) {
+    f.through = f.pads.any({ p => p.mount == Mount.Plated })
+    f.smd = !f.through && f.pads.any({ p => p.mount == Mount.Smd && p.layers.both(ALL_COPPER).count() > 0 })
+    for i in 0..f.drawn.len() {
+        if f.drawn[i].form != Form.Box { continue }
+        let (a, b) = (f.inside(f.drawn[i].a), f.inside(f.drawn[i].b))
+        if a.x <= b.x && a.y <= b.y { continue }
+        let low = f.outside(pt(std.num.min(a.x, b.x), std.num.min(a.y, b.y)))
+        let high = f.outside(pt(std.num.max(a.x, b.x), std.num.max(a.y, b.y)))
+        f.drawn[i].a = low
+        f.drawn[i].b = high
+    }
+}
+
+test "Allegro part type ignores mask openings and prefers plated pads" {
+    let at = pt(100, 200)
+    let field = hold_words("", F_FAB, at)
+    let f = Foot { lib: "", name: "", back: false, at, angle: 90.0, reference: field.clone(), value: field.clone() }
+    let a = f.outside(pt(30, -40))
+    let b = f.outside(pt(-10, 50))
+    f.drawn.push(Drawn { layer: F_YARD, form: Form.Box, a, m: a, b, width: 0 })
+    let p = Pad { name: "", net: 0, at, angle: 0.0, mount: Mount.Smd, drill: pt(0, 0), slot: false, layers: layers_of([F_MASK]), mode: 0, lands: [blank_land(F_CU)] }
+    f.pads.push(p.clone())
+    f.finish_allegro()
+    assert !f.smd && !f.through
+    assert alike(f.inside(f.drawn[0].a), pt(-10, -40)) && alike(f.inside(f.drawn[0].b), pt(30, 50))
+    p.layers.put(F_CU)
+    f.pads.push(p.clone())
+    f.finish_allegro()
+    assert f.smd && !f.through
+    p.mount = Mount.Plated
+    f.pads.push(p.clone())
+    f.finish_allegro()
+    assert !f.smd && f.through
+}
+
+test "Allegro custom hole inherits the default land for the back mask" {
+    let l = blank_land(F_CU)
+    l.size = pt(1549400, 1549400)
+    let p = Pad { name: "", net: 0, at: pt(0, 0), angle: 0.0, mount: Mount.Bare, drill: l.size, slot: false, layers: layers_of([F_CU, B_CU, F_MASK, B_MASK]), mode: 2, lands: [l.clone()] }
+    l.size = pt(1651000, 1651000)
+    assert alg_margin(p, B_MASK, l) == .Some(50800)
+    l.layer = B_CU
+    p.lands.push(l.clone())
+    assert alg_margin(p, B_MASK, l) == .Some(0)
+}
+
+fn AlgBoard.part_texts(mut o: AlgBoard, mut m: AlgMade, texts: [AlgBlock], back: bool) {
+    let (ref_key, ref_rank, value_key, value_rank) = (0u64, -1i64, 0u64, -1i64)
+    for q in texts {
+        let (class, sub) = (o.g.on(q) >> 8, o.g.on(q) & 0xff)
+        if class == C_VALUE { let r = text_rank(sub, back, 0xfc); if r > value_rank { value_key = o.g.key(q); value_rank = r } }
+        if class == C_REF { let r = text_rank(sub, back, 0xfa); if r > ref_rank { ref_key = o.g.key(q); ref_rank = r } }
+    }
+    for q in texts {
+        let w = o.words(q) ?? continue
+        m.name(w, o.g.key(q), o.g.on(q), ref_key, value_key)
+    }
 }

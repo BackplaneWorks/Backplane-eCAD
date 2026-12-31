@@ -126,31 +126,43 @@ pub fn finish(dir: str, dest: str, success: bool, directories: bool = false, emp
 
 /// Moves what the jobs of a folder destination wrote to that folder, over files of the same name, except
 /// for the files of `kept`. Nothing is moved where a report would take the place of a design.
-pub fn deliver(dir: str, dest: str, kept: [str] = []) -> bool needs { std.sys.Fs } {
-    let ok = clash(dir, dest, kept).is_none() && move_all(dir, dest, kept)
+pub fn deliver(dir: str, dest: str, kept: [str] = [], separator: str = "") -> bool needs { std.sys.Fs } {
+    let ok = clash(dir, dest, kept, separator).is_none() && move_all(dir, dest, kept, separator)
     std.sys.Fs.remove_tree(dir) catch { _ => return false }
     ok
 }
 
+// Decode only destination components. The source and overwrite exclusions use
+// the spelling in the staging directory, including in nested folders.
+priv fn delivered_name(name: str, separator: str) -> str {
+    if separator.is_empty() { name.clone() } else { name.replace(separator, "\\") }
+}
+
+test "literal job filenames are restored only for a POSIX folder destination" {
+    assert delivered_name("a_bs37_b", "_bs37_") == "a\\b"
+    assert delivered_name("a_bs37_b", "") == "a_bs37_b"
+    assert delivered_name("a_bs37_b", "_bs38_") == "a_bs37_b"
+}
+
 /// A design in `to` whose place something else in `from` would take.
-fn clash(from: str, to: str, kept: [str]) -> Option<str> needs { std.sys.Fs } {
+fn clash(from: str, to: str, kept: [str], separator: str) -> Option<str> needs { std.sys.Fs } {
     for entry in std.sys.Fs.list(from) catch { _ => return .None } {
         if entry.name == "." || entry.name == ".." { continue }
-        let (a, b) = (within(from, entry.name), within(to, entry.name))
-        if entry.kind == .Dir { if clash(a, b, kept) is .Some(c) { return .Some(c) } }
+        let (a, b) = (within(from, entry.name), within(to, delivered_name(entry.name, separator)))
+        if entry.kind == .Dir { if clash(a, b, kept, separator) is .Some(c) { return .Some(c) } }
         else if !kept.any({ k => k == a }) && kicad_cli.paths.move_destroys_design(a, b) { return .Some(b) }
     }
     .None
 }
 
-fn move_all(from: str, to: str, kept: [str]) -> bool needs { std.sys.Fs } {
+fn move_all(from: str, to: str, kept: [str], separator: str) -> bool needs { std.sys.Fs } {
     std.sys.Fs.make_dir_all(to) catch { _ => return false }
     let entries = std.sys.Fs.list(from) catch { _ => return false }
     for entry in entries {
         if entry.name == "." || entry.name == ".." { continue }
         let a = within(from, entry.name)
-        let b = within(to, entry.name)
-        if entry.kind == .Dir { if !move_all(a, b, kept) { return false } } else {
+        let b = within(to, delivered_name(entry.name, separator))
+        if entry.kind == .Dir { if !move_all(a, b, kept, separator) { return false } } else {
             if kept.any({ k => k == a }) && (try std.sys.Fs.stat(b)).ok().is_some() { continue }
             std.sys.Fs.rename(a, b) catch { _ => return false }
         }

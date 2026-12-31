@@ -102,47 +102,42 @@ impl SexcrandrBridge {
 // Match the host's packaged runtime layouts. Do not let the Python helper
 // discover a classic kicad-cli from a project directory or the user's PATH.
 fn blood_exporter(renderer: &Path) -> Result<PathBuf> {
-    if let Some(path) = env::var_os("KICAD_BLOOD_CLI") {
-        let path = std::path::absolute(path)?;
-        ensure!(path.is_file(), "Missing Blood exporter {}", path.display());
-        return Ok(path);
-    }
-    let root = env::var_os("BACKPLANE_KICAD_BLOOD").map(PathBuf::from);
-    let lib = env::var_os("KICAD_BLOOD_LIB").and_then(|p| std::path::absolute(p).ok());
-    let mut dirs = runtime_dirs(
-        root.as_deref(),
-        lib.as_deref(),
-        &env::current_exe()?,
-        renderer,
-    );
-    dirs.extend(kicad_blood_sys::runtime_dirs());
-    if let Some(path) = env::var_os("PATH") {
-        dirs.extend(env::split_paths(&path).filter(|p| p.is_absolute()));
-    }
-    find_exporter(dirs).context(
-        "Install blood-kicad-cli beside the editor or set KICAD_BLOOD_CLI to its absolute path.",
-    )
+    let extra: Vec<PathBuf> = renderer
+        .parent()
+        .map(|dir| vec![dir.join("kicad-blood"), dir.to_owned()])
+        .unwrap_or_default();
+    crate::editors::multiboard::require_blood_cli_with_extra(&extra)
+        .map_err(|e| anyhow::anyhow!("{e}"))
 }
 
+#[cfg(test)]
 fn runtime_dirs(
     root: Option<&Path>,
     lib: Option<&Path>,
     exe: &Path,
+    installed: Option<&Path>,
     renderer: &Path,
 ) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Some(root) = root.filter(|r| r.is_absolute()) {
-        dirs.extend(["build", "bin", "lib", ""].map(|d| root.join(d)));
-    }
     if let Some(dir) = lib.and_then(Path::parent) {
         dirs.push(dir.to_owned());
     }
-    for dir in [exe, renderer].into_iter().filter_map(Path::parent) {
+    if let Some(root) = root.filter(|r| r.is_absolute()) {
+        dirs.extend(["build", "bin", "lib", ""].map(|d| root.join(d)));
+    }
+    if let Some(dir) = exe.parent() {
+        dirs.extend([dir.join("kicad-blood"), dir.to_owned()]);
+    }
+    if let Some(dir) = installed {
+        dirs.push(dir.to_owned());
+    }
+    if let Some(dir) = renderer.parent() {
         dirs.extend([dir.join("kicad-blood"), dir.to_owned()]);
     }
     dirs
 }
 
+#[cfg(test)]
 fn find_exporter(dirs: Vec<PathBuf>) -> Option<PathBuf> {
     let name = format!("blood-kicad-cli{}", env::consts::EXE_SUFFIX);
     dirs.into_iter()
@@ -1380,16 +1375,30 @@ mod tests {
         assert_eq!(patched2["nodes"].as_array().unwrap().len(), 2);
     }
 
+    /// Writes a program from a child process. A file this process has open for writing can be handed on to
+    /// a program that another test starts at that moment, and then it cannot be run ("Text file busy").
+    #[cfg(unix)]
+    fn script(path: &Path, text: &str) -> std::io::Result<()> {
+        use std::io::Write;
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "cat > \"$0\" && chmod 755 \"$0\""])
+            .arg(path)
+            .stdin(std::process::Stdio::piped())
+            .spawn()?;
+        child.stdin.take().unwrap().write_all(text.as_bytes())?;
+        assert!(child.wait()?.success());
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn multiboard_scene_prepare_and_collision_check_with_standin_tools() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let exporter = dir.path().join("blood-kicad-cli");
         let mesher = dir.path().join("backplane-step2glb");
         let renderer = dir.path().join("backplane-sexcrandr");
-        fs::write(&renderer, "#!/bin/sh\nexit 0\n").unwrap();
-        fs::write(
+        script(&renderer, "#!/bin/sh\nexit 0\n").unwrap();
+        script(
             &exporter,
             r#"#!/bin/sh
 if [ "$1" = "multiboard" ] && [ "$2" = "export-step" ]; then
@@ -1408,7 +1417,7 @@ exit 2
 "#,
         )
         .unwrap();
-        fs::write(
+        script(
             &mesher,
             r#"#!/bin/sh
 python3 - "$2" <<'PY'
@@ -1420,9 +1429,6 @@ PY
 "#,
         )
         .unwrap();
-        for p in [&exporter, &mesher, &renderer] {
-            fs::set_permissions(p, fs::Permissions::from_mode(0o755)).unwrap();
-        }
         let mbasm = dir.path().join("stack.kicad_mbasm");
         let text = r#"(kicad_mbasm (version 20261208) (name "stack") (board_instance "main" (pcb "sub/main.kicad_pcb")))"#;
         let summary = Board3dSummary::from_text_named("stack", text, Some(mbasm)).unwrap();
@@ -1455,8 +1461,7 @@ PY
 
         // Truncated GLB from a mesher that exits 0 must fail before creating scene.json.
         let bad_mesher = dir.path().join("bad-step2glb");
-        fs::write(&bad_mesher, "#!/bin/sh\nprintf 'glTF\\x02\\x00\\x00\\x00\\x99\\x00\\x00\\x00' > \"$2\"\nexit 0\n").unwrap();
-        fs::set_permissions(&bad_mesher, fs::Permissions::from_mode(0o755)).unwrap();
+        script(&bad_mesher, "#!/bin/sh\nprintf 'glTF\\x02\\x00\\x00\\x00\\x99\\x00\\x00\\x00' > \"$2\"\nexit 0\n").unwrap();
         let bad_bridge = SexcrandrBridge { binary: Some(dir.path().join("backplane-sexcrandr")) };
         let err = Scene::prepare_multiboard_assembly_with(
             &summary,
@@ -1510,7 +1515,7 @@ PY
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let exe = root.join("app");
-        let dirs = || runtime_dirs(Some(root), None, &exe, &exe);
+        let dirs = || runtime_dirs(Some(root), None, &exe, None, &exe);
         fs::write(
             root.join(format!("kicad-cli{}", env::consts::EXE_SUFFIX)),
             [],
@@ -1524,6 +1529,31 @@ PY
             fs::write(&cli, []).unwrap();
             assert_eq!(find_exporter(dirs()), Some(cli));
         }
+        // Explicit library parent takes precedence over root override.
+        let lib_dir = root.join("explicit-lib");
+        fs::create_dir(&lib_dir).unwrap();
+        let lib_cli = lib_dir.join(format!("blood-kicad-cli{}", env::consts::EXE_SUFFIX));
+        fs::write(&lib_cli, []).unwrap();
+        let lib_file = lib_dir.join("libkicad_blood.so");
+        assert_eq!(
+            find_exporter(runtime_dirs(Some(root), Some(&lib_file), &exe, None, &exe)),
+            Some(lib_cli)
+        );
+        // Installed runtime takes precedence over renderer folder when no override or adjacent CLI exists.
+        let inst_dir = root.join("installed");
+        let rend_dir = root.join("renderer");
+        fs::create_dir(&inst_dir).unwrap();
+        fs::create_dir(&rend_dir).unwrap();
+        let inst_cli = inst_dir.join(format!("blood-kicad-cli{}", env::consts::EXE_SUFFIX));
+        let rend_cli = rend_dir.join(format!("blood-kicad-cli{}", env::consts::EXE_SUFFIX));
+        fs::write(&inst_cli, []).unwrap();
+        fs::write(&rend_cli, []).unwrap();
+        let empty_exe = root.join("empty/app");
+        let rend_exe = rend_dir.join("sexcrandr");
+        assert_eq!(
+            find_exporter(runtime_dirs(None, None, &empty_exe, Some(&inst_dir), &rend_exe)),
+            Some(inst_cli)
+        );
     }
 
     #[test]

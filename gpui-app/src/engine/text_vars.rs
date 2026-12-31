@@ -71,7 +71,7 @@ pub(crate) fn plain(text: &str) -> String {
         };
         let token = &rest[i + 1..end];
         let known = match token {
-            _ if rest[..i].ends_with(['$', '@', '~', '^', '_']) => None,
+            _ if rest[..i].ends_with(['$', '~', '^', '_']) => None,
             "dblquote" => Some("\""),
             "quote" => Some("'"),
             "lt" => Some("<"),
@@ -110,6 +110,8 @@ pub struct Place {
     pub project_file: Option<PathBuf>,
     /// The sheets drawn on it: id, page, name and file.
     pub inner: Vec<(String, String, String, String)>,
+    /// KiCad's path of every copy of the sheet, also of those that are not saved yet.
+    pub copies: Vec<String>,
 }
 impl Place {
     /// What `name` says here, or for a text of the sheet symbol `inner`.
@@ -129,10 +131,51 @@ impl Place {
     }
 }
 
+/// The fields that every symbol is offered, and whether each is shown: the project's, then those of the person
+/// that the project does not have.
+pub(crate) fn field_templates(project: &Value) -> Vec<(String, bool)> {
+    let own = |file: &str| crate::engine::kicad_settings().and_then(|dir| fs::read(dir.join(file)).ok()).and_then(|b| crate::engine::jsonc::parse(&b).ok());
+    let common = own("kicad_common.json");
+    // Before 10.99 they were with the settings of the schematic editor, from where KiCad takes them once.
+    let place = "/fields/template_field_names";
+    let mine = match common.as_ref().and_then(|c| c.pointer(place)) {
+        Some(v) => Some(v.clone()),
+        None => own("eeschema.json").and_then(|c| c.pointer("/drawing/field_names").cloned()),
+    };
+    templates_of(project, mine.as_ref())
+}
+fn templates_of(project: &Value, mine: Option<&Value>) -> Vec<(String, bool)> {
+    use crate::editors::board_setup::sheets::{MANDATORY, field_names};
+    let read = |there: Option<&Value>| {
+        let mut out: Vec<(String, bool)> = vec![];
+        for f in field_names(there) {
+            let Some(name) = f["name"].as_str().filter(|n| !n.is_empty() && !MANDATORY.iter().any(|m| m.eq_ignore_ascii_case(n))) else { continue };
+            let shown = f["visible"].as_bool() == Some(true);
+            // The last of two with one name counts, in the place of the first.
+            match out.iter_mut().find(|o| o.0 == name) {
+                Some(old) => old.1 = shown,
+                None => out.push((name.to_owned(), shown)),
+            }
+        }
+        out
+    };
+    let mut all = read(project.pointer("/schematic/drawing/field_names"));
+    let more: Vec<_> = read(mine.filter(|m| m.is_string())).into_iter().filter(|m| !all.iter().any(|a| a.0 == m.0)).collect();
+    all.extend(more);
+    all
+}
+/// Whether `name` in a text of a symbol is a field that it could have, so that it says nothing where it has not.
+pub(crate) fn is_unset(name: &str, templates: &[(String, bool)]) -> bool {
+    matches!(name, "SIM.DEVICE" | "SIM.TYPE" | "SIM.PINS" | "SIM.PARAMS" | "SIM.LIBRARY" | "SIM.NAME")
+        || templates.iter().any(|(t, _)| name == t || name == t.to_uppercase())
+}
+
 /// What the names mean in one file.
 #[derive(Default)]
 pub(super) struct Vars {
     names: HashMap<String, String>,
+    /// On a schematic, the fields that symbols are offered.
+    templates: Vec<(String, bool)>,
     /// The parts by their id, listed when a text first asks for one.
     parts: std::cell::OnceCell<HashMap<String, u32>>,
 }
@@ -200,7 +243,7 @@ pub(super) fn iso_now() -> String {
     format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
 }
 /// Today where the computer is, as KiCad writes it.
-fn today() -> String {
+pub(crate) fn today() -> String {
     let [y, m, d] = date(local_time().div_euclid(86400));
     format!("{y:04}-{m:02}-{d:02}")
 }
@@ -310,7 +353,8 @@ impl Doc {
         let path = self.folder.join(format!("{}.{}", self.project, if self.kind == KB_DOC_BOARD { "kicad_pcb" } else { "kicad_sch" }));
         names.insert("FILENAME".into(), path.file_name().unwrap_or_default().to_string_lossy().into_owned());
         names.insert("FILEPATH".into(), path.display().to_string());
-        Vars { names, parts: Default::default() }
+        let templates = if self.kind == KB_DOC_SCHEMATIC { field_templates(&config) } else { vec![] };
+        Vars { names, templates, parts: Default::default() }
     }
     fn parts_by_id(&self) -> HashMap<String, u32> {
         let parts = self.items.iter().enumerate().filter(|(_, t)| matches!(t.kind, KB_ITEM_FOOTPRINT | KB_ITEM_SYMBOL));
@@ -323,9 +367,22 @@ impl Doc {
         let up = if t.kind == KB_ITEM_SHEET { t } else { *self.items.get(t.parent as usize)? };
         (up.kind == KB_ITEM_SHEET).then(|| uuid_text(up.uuid_hi, up.uuid_lo))
     }
+    /// The text of an item as it is shown.
+    pub(super) fn spelled_on(&self, text: &str, layer: i32, item: u32, vars: &std::cell::OnceCell<Vars>) -> String {
+        let t = self.items[item as usize];
+        let up = self.items.get(t.parent as usize).filter(|_| t.kind != KB_ITEM_SYMBOL).unwrap_or(&t);
+        self.spelled_by(text, self.layer_name(layer), self.sheet_symbol(item).as_deref(), up.kind == KB_ITEM_SYMBOL, vars)
+    }
     /// A text as it is shown. `layer` is the board's layer it is on, `sheet` the sheet symbol.
     pub(super) fn spelled(&self, text: &str, layer: &str, sheet: Option<&str>, vars: &std::cell::OnceCell<Vars>) -> String {
+        self.spelled_by(text, layer, sheet, false, vars)
+    }
+    fn spelled_by(&self, text: &str, layer: &str, sheet: Option<&str>, symbol: bool, vars: &std::cell::OnceCell<Vars>) -> String {
         let expanded = expand(text, &|name| {
+            // The engine has filled in the fields that the symbol has.
+            if symbol && self.kind == KB_DOC_SCHEMATIC && is_unset(name, &vars.get_or_init(|| self.vars()).templates) {
+                return Some(String::new());
+            }
             if name == "LAYER" && self.kind == KB_DOC_BOARD {
                 return Some(layer.to_owned());
             }
@@ -353,7 +410,7 @@ impl Doc {
                 None => parts.values().filter_map(|&i| of(i)).find(|(_, r)| r.as_ref().is_some_and(|r| r.eq_ignore_ascii_case(part))),
             };
             match found {
-                Some((n, r)) => Some(of_part(&n, r.clone(), field).unwrap_or_else(|| format!("<Unresolved: {}:{field}>", r.unwrap_or_default()))),
+                Some((n, r)) => Some(of_part(&n, r.clone(), field).or_else(|| is_unset(field, &vars.templates).then(String::new)).unwrap_or_else(|| format!("<Unresolved: {}:{field}>", r.unwrap_or_default()))),
                 None if self.kind == KB_DOC_BOARD => Some(format!("<Unresolved: {name}>")),
                 // Only ask the hierarchy for names this scene actually uses.
                 None => {
@@ -387,7 +444,7 @@ mod tests {
         doc.place.page = "4".into();
         assert_eq!(doc.spelled(label, "", None, &vars), "Out17");
         assert_eq!(doc.spelled(r"\@{1+2}", "", None, &vars), "@{1+2}");
-        let vars = std::cell::OnceCell::from(super::Vars { names: Default::default(), parts: Default::default() });
+        let vars = std::cell::OnceCell::from(super::Vars::default());
         let expr = "@{2*${R12:VALUE}}";
         assert_eq!(doc.spelled(expr, "", None, &vars), expr);
         assert!(doc.remote_keys.borrow().contains("R12:VALUE"));
@@ -413,7 +470,19 @@ mod tests {
         assert!(says("${LOOP}").len() < 30);
     }
     #[test]
+    fn the_fields_that_symbols_are_offered() {
+        let mine = serde_json::json!("(templatefields (field (name \"MPN\") visible) (field (name \"Mine\") visible url) (field (name \"value\")))");
+        let project = serde_json::json!({ "schematic": { "drawing": { "field_names": [{ "name": "Stock", "visible": true }, { "name": "MPN" }, { "name": "Stock", "visible": false }, { "name": "" }] } } });
+        let all = super::templates_of(&project, Some(&mine));
+        assert_eq!(all, [("Stock".into(), false), ("MPN".into(), false), ("Mine".into(), true)]);
+        assert!(super::is_unset("Stock", &all) && super::is_unset("STOCK", &all) && !super::is_unset("stock", &all));
+        assert!(super::is_unset("SIM.PINS", &[]) && !super::is_unset("Stock", &[]));
+        assert!(super::templates_of(&serde_json::Value::Null, Some(&serde_json::json!(""))).is_empty());
+    }
+    #[test]
     fn marks_are_written_out() {
+        // KiCad knows no `@{}` here, and a formula is no escape word.
+        assert_eq!(super::plain("/A@{slash}B @{1+2} @{{slash}}"), "/A@/B @{1+2} @{/}");
         assert_eq!(super::plain("1{dblquote} a{slash}b ~{RST{slash}X} ${A} {odd} {open"), "1\" a/b ~{RST/X} ${A} {odd} {open");
         let old = parse(r#"(module "A:B" (fp_text reference "U1") (fp_text value "V"))"#).unwrap();
         assert_eq!(of_part(&old, None, "REFERENCE").unwrap(), "U1");
@@ -424,7 +493,7 @@ mod tests {
         doc.kind = super::KB_DOC_SCHEMATIC;
         let vars = std::cell::OnceCell::from(super::Vars {
             names: [("PROJECTNAME".into(), "demo".into())].into(),
-            parts: Default::default(),
+            ..Default::default()
         });
         doc.place.name = "Power".into();
         doc.place.file = "demo.kicad_sch".into();
@@ -437,7 +506,7 @@ mod tests {
 
     #[test]
     fn sheets_say_where_they_are() {
-        let place = super::Place { page: "3".into(), count: "5".into(), name: "In".into(), path: "/Power/In/".into(), file: "in.kicad_sch".into(), projectless: false, project_file: None, inner: vec![("x".into(), "4".into(), "Fuse".into(), "sub/fuse.kicad_sch".into())] };
+        let place = super::Place { page: "3".into(), count: "5".into(), name: "In".into(), path: "/Power/In/".into(), file: "in.kicad_sch".into(), projectless: false, project_file: None, inner: vec![("x".into(), "4".into(), "Fuse".into(), "sub/fuse.kicad_sch".into())], ..Default::default() };
         assert_eq!(place.says("SHEETFILE", None).unwrap(), "in.kicad_sch");
         assert_eq!(place.says("SHEETFILE", Some("x")).unwrap(), "sub/fuse.kicad_sch");
         let says = |inner| ["#", "##", "SHEETNAME", "SHEETPATH"].map(|n| place.says(n, inner).unwrap());
@@ -522,6 +591,7 @@ mod tests {
             projectless: false,
             project_file: Some(pro),
             inner: vec![],
+            copies: vec![],
         };
         assert!(doc.show_place(child_place.clone()).unwrap());
         let layout = doc.layout.as_ref().unwrap();

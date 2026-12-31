@@ -251,6 +251,10 @@ priv fn no_wider(pad: kicad_cli.model.Pad) -> bool {
     pad.shape == "circle" && pad.sx <= pad.drill_nm || pad.shape == "oval" && pad.sx <= pad.drill_nm && pad.sy <= dy
 }
 
+priv fn aperture_only(pad: kicad_cli.model.Pad) -> bool {
+    pad.kind == "smd" && !on_copper(pad)
+}
+
 priv fn on_copper(pad: kicad_cli.model.Pad) -> bool {
     for l in pad.layers { if l.ends_with(".Cu") || l == "F.*" || l == "B.*" { return true } }
     false
@@ -1920,11 +1924,13 @@ priv fn emit_eda_packages(mut b: std.bytes.Bytes, form: Form, board: kicad_cli.m
 
         let fp = part
         let extra: Vec<kicad_cli.model.Pt> = []
-        // Compute pitch (min Euclidean distance between any 2 pads; 1 mm if < 2 pads)
-        let pitch: i64 = if fp.pads.len() < 2 { 1000000 } else { 9223372036854775807 }
+        // Pitch is the shortest distance between pins. Mask and paste apertures have no pin.
+        let pitch: i64 = 9223372036854775807
         for i in 0..fp.pads.len() {
+            if aperture_only(fp.pads[i]) { continue }
             let p1 = fp_local_pt(fp, fp.pads[i].x, fp.pads[i].y)
             for j in (i + 1)..fp.pads.len() {
+                if aperture_only(fp.pads[j]) { continue }
                 let p2 = fp_local_pt(fp, fp.pads[j].x, fp.pads[j].y)
                 let dx = (p1.x - p2.x).to_f64()
                 let dy = (p1.y - p2.y).to_f64()
@@ -2113,6 +2119,7 @@ priv fn emit_eda_packages(mut b: std.bytes.Bytes, form: Form, board: kicad_cli.m
         }
         for pi in 0..fp.pads.len() {
             let pad = fp.pads[pi]
+            if aperture_only(pad) { continue }
             let pin_name = pin_label(pad,pi)
             let ptype = if pad.drill_nm > 0 { "T" } else { "S" }
             let copper = false
@@ -3923,4 +3930,27 @@ test "a text of a part on the back changes sides in its package when it stands a
     let loose = turned_text(33000, kicad_scene.LEFT)
     loose.unlocked = true
     assert package_flags(fp, loose) == kicad_scene.LEFT
+}
+
+test "ODB apertures keep artwork without adding pins or changing pitch" {
+    let src = r#"(kicad_pcb (version 20260410)
+        (layers (0 "F.Cu" signal) (1 "F.Mask" user) (13 "F.Paste" user))
+        (footprint "Part" (layer "F.Cu") (at 5 5)
+          (pad "1" smd circle (at 0 0) (size 1 1) (layers "F.Cu"))
+          (pad "" smd circle (at 0.1 0) (size 0.4 0.4) (layers "F.Paste"))
+          (pad "" smd circle (at 0.2 0) (size 0.5 0.5) (layers "F.Mask"))
+          (pad "2" smd circle (at 2 0) (size 1 1) (layers "F.Cu"))))"#
+    let b = kicad_cli.model.parse_board(src, "test")
+    let o = order_of(b)
+    let l = links_of(b, o)
+    let told: Vec<str> = []
+    let comps = build_components_file(Form {}, OdbOptions {}, b, o, l, "F.Cu", Map.new(), mut told)
+    assert comps.contains("TOP 1 ") && !comps.contains("TOP 2 ")
+    assert l.pads[0][1] == NO_ROW && l.pads[0][2] == NO_ROW
+    assert (l.rows[l.pads[0][3]].to_str() ?? "") == "SNT TOP T 0 1\n"
+    let pkg = test_packages(src)
+    assert pkg.contains("PIN 2 ") && !pkg.contains("PIN PAD")
+    assert pkg.contains("PKG Part 2.0 ")
+    assert test_layer(b, "F.Paste").contains("r400.0")
+    assert test_layer(b, "F.Mask").contains("r500.0")
 }

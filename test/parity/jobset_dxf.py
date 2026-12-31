@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Board DXF jobs whose layers are drawn as outlines or keep their texts, by this CLI and by KiCad's.
 
+    jobset_dxf.py CLI --fields issue5830.kicad_pcb    compare field exclusions with KiCad 11
     jobset_dxf.py CLI BOARD.kicad_pcb...      every layer but copper, each way of drawing, entity by entity
 """
 import json, os, re, shutil, subprocess, sys, tempfile
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
-KICAD = os.environ.get("KICAD_CLI", os.path.expanduser("~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli"))
+KICAD = os.environ.get("KICAD_CLI", os.path.expanduser("~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5/bin/kicad-cli"))
 WAYS = {"outlines": {"polygon_mode": False}, "outlines, texts": {"polygon_mode": False, "use_kicad_font": False},
         "lines, texts": {"polygon_mode": False, "plot_graphic_items_using_contours": False, "use_kicad_font": False},
         "polygons, texts": {"use_kicad_font": False}}
@@ -62,11 +63,40 @@ def one(job):
                    + "".join(f"\n    KiCad {e[0][1]} {[v for c, v in e[5:]]}" for e in lost[:2]) + "".join(f"\n    ours  {e[0][1]} {[v for c, v in e[5:]]}" for e in more[:2]))
     return ("DIFF", name, "\n  ".join(bad)) if bad else ("SAME", name, f"{sum(map(len, a[1].values()))} entities")
 
+def field_cases(cli, source):
+    from pathlib import Path
+
+    def draw(binary, mode, options):
+        with tempfile.TemporaryDirectory(dir=os.environ.get("BP_TMP")) as tmp:
+            board = Path(shutil.copy(source, tmp))
+            out = Path(tmp) / "out"
+            subprocess.run([binary, "pcb", "export", "dxf", "--layers", "F.Fab",
+                            *mode, *options, "-o", out, board], check=True,
+                           env=dict(os.environ, BLOOD_KICAD_NO_BRIDGE="1"),
+                           stdout=subprocess.DEVNULL, timeout=120)
+            drawing, = out.glob("*.dxf")
+            return entities(drawing.read_text(encoding="latin-1"))
+
+    for mode in ([], ["--use-contours"]):
+        counts = []
+        for options in ([], ["--exclude-value"], ["--exclude-refdes"],
+                        ["--exclude-value", "--exclude-refdes"]):
+            expected = draw(KICAD, mode, options)
+            actual = draw(cli, mode, options)
+            assert actual == expected, (mode, options, len(expected), len(actual))
+            counts.append(len(actual))
+        assert counts[0] > max(counts[1:3]) and counts[3] < min(counts[1:3]), counts
+        print("contours" if mode else "standard", counts)
+
+
 def main():
     cli, boards = os.path.abspath(sys.argv[1]), sys.argv[2:]
+    if boards[:1] == ["--fields"]:
+        return field_cases(cli, boards[1])
     with ThreadPoolExecutor(int(os.environ.get("P", "4"))) as pool: got = list(pool.map(one, [(cli, b, w) for b in boards for w in WAYS if "clock" not in b or "lines, t" in w or "outlines, t" in w]))
     for kind, name, why in got: print(kind, name + ":", why)
     print(dict(Counter(k for k, _, _ in got)))
     sys.exit(any(k == "DIFF" for k, _, _ in got))
 
-main()
+if __name__ == "__main__":
+    main()

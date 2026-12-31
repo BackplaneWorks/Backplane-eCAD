@@ -1,0 +1,157 @@
+/// The items a rule is about, as KiCad's Show Matching Items finds them (DRC_ENGINE::GetItemsMatchingRule).
+namespace pcbnew.drc
+
+/// Which items a limit can be about.
+@derive(Copy, Eq)
+priv enum Domain { All, Copper, Edge, Footprints, Holes, Lines, MaskMargin, Mask, Pads, PadsAndVias, Paste, Routing, Silk, SilkTargets, Texts }
+
+priv fn mask_named(names: [str]) -> u64 {
+    let m: u64 = 0
+    for n in names { m = m | pcbnew.board.bit(pcbnew.board.layer_id(n)) }
+    m
+}
+
+/// The items a limit is about, those it holds them against, and whether these are asked on their own as well.
+priv fn domains(k: pcbnew.rules.Ct) -> (Domain, Option<Domain>, bool) {
+    match k {
+        .Clearance => (.Copper, .None, false)
+        .Edge => (.Copper, .Some(.Edge), true)
+        .HoleClearance => (.Holes, .Some(.All), false)
+        .HoleToHole | .ViaDiameter | .ViaCount | .StackDepth | .AspectRatio | .HoleSize => (.Holes, .None, false)
+        .Courtyard => (.Footprints, .None, false)
+        .Silk => (.Silk, .Some(.SilkTargets), false)
+        .MaskSliver => (.Mask, .None, false)
+        .TrackWidth | .TrackAngle | .TrackLength | .Connection | .PairGap | .Uncoupled | .Length | .Skew => (.Routing, .None, false)
+        .Annular => (.PadsAndVias, .None, false)
+        .Spokes => (.Pads, .None, false)
+        .TextHeight => (.Texts, .None, false)
+        .LineWidth => (.Lines, .None, false)
+        .MaskExpansion => (.MaskMargin, .None, false)
+        .PasteAbs | .PasteRel => (.Paste, .None, false)
+        _ => (.All, .None, false)
+    }
+}
+
+priv fn in_domain(b: pcbnew.board.Board, i: u64, d: Domain) -> bool {
+    let it = b.items[i]
+    let on = pcbnew.board.layers_met(b, i)
+    match d {
+        .All => true
+        .Copper => it.layers & pcbnew.board.ALL_CU != 0 && !(it.kind == .Pad && pcbnew.rules.bare_copper(b, i))
+        .Edge => on & mask_named(["Edge.Cuts", "Margin"]) != 0 || (it.kind == .Pad && it.hr > 0 && b.pads[it.sub].kind == .Unplated)
+        .Footprints => it.kind == .Footprint
+        .Holes => it.kind is .Pad | .Via && it.hr > 0
+        .Lines => if it.kind == .Shape { !b.shapes[it.sub].filled || b.shapes[it.sub].hatched } else { in_domain(b, i, .Texts) }
+        .MaskMargin => it.kind is .Pad | .Track | .Arc | .Via | .Shape | .Zone
+        .Mask => on & mask_named(["F.Mask", "B.Mask"]) != 0
+        .Pads => it.kind == .Pad
+        .PadsAndVias => it.kind is .Pad | .Via
+        .Paste => on & mask_named(["F.Paste", "B.Paste"]) != 0
+        .Routing => it.kind is .Track | .Arc | .Via | .Pad
+        .Silk => on & mask_named(["F.SilkS", "B.SilkS"]) != 0
+        .SilkTargets => on & (pcbnew.board.ALL_CU | mask_named(["F.SilkS", "B.SilkS", "F.Mask", "B.Mask", "F.Adhes", "B.Adhes", "F.Paste", "B.Paste", "F.CrtYd", "B.CrtYd", "F.Fab", "B.Fab", "Edge.Cuts", "Margin"])) != 0
+        .Texts => it.kind is .Field | .Text | .TextBox | .Dimension
+    }
+}
+
+/// The layers a condition is asked on. A pad or a via counts on its copper, a pad without any by its padstack.
+/// No layer at all is told as layer 64.
+priv fn asked_on(b: pcbnew.board.Board, i: u64) -> u64 {
+    let it = b.items[i]
+    if !(it.kind is .Pad | .Via) { return it.layers }
+    let copper = it.layers & pcbnew.board.ALL_CU & pcbnew.board.copper_mask(b.copper)
+    if copper != 0 || it.kind == .Via { return copper }
+    let m: u64 = 0
+    for s in stacks(b, i) { m = m | pcbnew.board.bit(s.0) }
+    if m == 0 { 1 } else { m }
+}
+
+priv fn met_alone(b: pcbnew.board.Board, r: pcbnew.rules.Rules, rule: pcbnew.rules.Rule, k: pcbnew.rules.Ct, i: u64) -> bool {
+    if k == .Assertion {
+        let layer = pcbnew.rules.assertion_layer(b, i, rule.layers) ?? return false
+        return rule.when == NONE || pcbnew.rules.holds(r, b, rule.when, pcbnew.rules.Case { kind: k, a: i, b: NONE, layer })
+    }
+    let on = asked_on(b, i)
+    if on == 0 { return rule.when == NONE || pcbnew.rules.holds(r, b, rule.when, pcbnew.rules.Case { kind: k, a: i, b: NONE, layer: 64 }) }
+    for layer in 0..64 {
+        if !pcbnew.board.has(on & rule.layers, layer) { continue }
+        if rule.when == NONE || pcbnew.rules.holds(r, b, rule.when, pcbnew.rules.Case { kind: k, a: i, b: NONE, layer }) { return true }
+    }
+    false
+}
+
+priv fn met_together(b: pcbnew.board.Board, r: pcbnew.rules.Rules, rule: pcbnew.rules.Rule, k: pcbnew.rules.Ct, x: u64, y: u64) -> bool {
+    let on = match k {
+        .Courtyard => 0
+        .Edge => asked_on(b, x)
+        _ => asked_on(b, x) | asked_on(b, y)
+    }
+    on = on & rule.layers
+    if on == 0 { return pcbnew.rules.holds(r, b, rule.when, pcbnew.rules.Case { kind: k, a: x, b: y, layer: 64 }) }
+    for layer in 0..64 {
+        if pcbnew.board.has(on, layer) && pcbnew.rules.holds(r, b, rule.when, pcbnew.rules.Case { kind: k, a: x, b: y, layer }) { return true }
+    }
+    false
+}
+
+/// Items of the board that the rule at `n` is about, in the board's order.
+pub fn matching(b: pcbnew.board.Board, r: pcbnew.rules.Rules, n: u64) -> Vec<u64> {
+    let rule = r.rules[n]
+    let met: Vec<bool> = []
+    let known: Vec<bool> = []
+    for i in 0..b.items.len() { met.push(false); known.push(true) }
+    // KiCad has groups and generators apart from the items.
+    for g in b.groups {
+        if g.stack_item != NONE { known[g.stack_item] = false }
+        if g.stitch_item != NONE { known[g.stitch_item] = false }
+    }
+    let done: Vec<pcbnew.rules.Ct> = []
+    for l in rule.limits {
+        if done.contains(l.kind) { continue }
+        done.push(l.kind)
+        let (first, other, alone) = domains(l.kind)
+        let on: Vec<u64> = []
+        let against: Vec<u64> = []
+        for i in 0..b.items.len() {
+            if !known[i] { continue }
+            if in_domain(b, i, first) { on.push(i) }
+            if other is .Some(d) { if in_domain(b, i, d) { against.push(i) } }
+        }
+        if !rule.pair {
+            for i in on { if !met[i] && met_alone(b, r, rule, l.kind, i) { met[i] = true } }
+            if alone { for i in against { if !met[i] && met_alone(b, r, rule, l.kind, i) { met[i] = true } } }
+            continue
+        }
+        for p in 0..on.len() {
+            let x = on[p]
+            // Each two of them once, or each with each of the others.
+            let each = against.is_empty()
+            let from: u64 = if each { p + 1 } else { 0 }
+            for q in from..(if each { on.len() } else { against.len() }) {
+                let y = if each { on[q] } else { against[q] }
+                if x == y || (met[x] && met[y]) { continue }
+                if met_together(b, r, rule, l.kind, x, y) { met[x] = true; met[y] = true }
+            }
+        }
+    }
+    let out: Vec<u64> = []
+    for i in 0..met.len() { if met[i] { out.push(i) } }
+    out
+}
+
+/// The ids of the items that the first rule with this name is about.
+priv fn matches_told(b: pcbnew.board.Board, r: pcbnew.rules.Rules, name: str) -> str {
+    for n in 0..r.rules.len() {
+        if r.rules[n].name != name { continue }
+        let o = std.bytes.Bytes.new()
+        o.push_str("{\"ok\":true,\"items\":[")
+        let first = true
+        for i in matching(b, r, n) {
+            o.push_str("${if first { "" } else { "," }}${std.json.encode(b.items[i].uuid)}")
+            first = false
+        }
+        o.push_str("]}")
+        return o.to_str() ?? refused_report("The report is not text")
+    }
+    refused_report("Rule '$name' could not be located after parsing.")
+}

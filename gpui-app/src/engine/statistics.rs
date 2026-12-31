@@ -277,6 +277,36 @@ fn square(areas: &[Area]) -> f64 {
     areas.iter().map(size).fold(0., |a, b| a + b) / 1e12
 }
 
+/// KiCad 17.4 `PAD::GetCoverageArea` (`pad.cpp:3019-3073`) union area in mm² for a pad's drawn
+/// shapes: uses `i_overlay` (`joined` + `square`) so custom multi-primitive pads (e.g. plus
+/// shapes) and coincident multi-layer copies are unioned cleanly, with 16-segment minimum
+/// circumscribed discs/ovals (`ERROR_OUTSIDE`).
+pub(super) fn pad_union_area_mm2<'a>(shapes: impl IntoIterator<Item = &'a Shape>) -> f64 {
+    let mut contours: Vec<Contour> = Vec::new();
+    for shape in shapes {
+        match shape {
+            Shape::Circle(c, r, 0.) if *r > 0. => {
+                contours.push(disc(*c, *r, 16., true, ROUGH));
+            }
+            Shape::Line(a, b, w) if *w > 0. => {
+                let r = *w * 0.5;
+                let n = eighths(sides(r, ROUGH).max(16.));
+                let r_out = r / (PI / n).cos();
+                if (b[0] - a[0]).hypot(b[1] - a[1]) <= 1e-9 {
+                    contours.push(disc(*a, r, 16., true, ROUGH));
+                } else {
+                    contours.push(ended(*a, *b, r_out, n, false));
+                }
+            }
+            other => contours.extend(covers(other, 0.)),
+        }
+    }
+    if contours.is_empty() {
+        return 0.0;
+    }
+    square(&joined(contours))
+}
+
 /// A pad as its own text has it, where it is on the board.
 struct Pad<'a> {
     n: &'a Sexpr,
@@ -621,7 +651,7 @@ impl Statistics {
         }).collect();
         let report = json!({
             "metadata": {
-                "date": text_vars::iso_now(), "generator": concat!("KiCad Blood ", env!("CARGO_PKG_VERSION")),
+                "date": text_vars::iso_now(), "generator": concat!("Backplane-eCAD ", env!("CARGO_PKG_VERSION")),
                 "project": project, "board_name": board,
             },
             "board": {

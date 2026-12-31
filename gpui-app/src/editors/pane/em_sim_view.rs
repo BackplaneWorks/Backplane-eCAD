@@ -1,6 +1,8 @@
 //! How the EM Simulator looks: its tools, the setup at the side, the curves and the map, and the two forms.
 use super::em_plot::{self, Chart, Map, S11, S12, S21, S22, Shown, copper_name};
 use super::em_sim::{About, BACKENDS, Command, EmSim, Field, Form, Page, SCOPES, SIGNALS, SOLVER_FIELDS, Side, backend, device};
+use super::tool_options;
+use crate::engine::LengthUnit;
 use crate::theme::Theme;
 use crate::ui::icons::{Icon, icon, icon_button, tooltip};
 use gpui::{prelude::*, *};
@@ -99,16 +101,17 @@ impl EmSim {
         let tabs = [(Side::Setup, "Setup & Ports"), (Side::Signals, "Signals"), (Side::Stackup, "Stackup")].map(|(side, name)| {
             tab(name, name, self.side == side, Command::Side(side), t, cx)
         });
+        let unit = self.unit(cx);
         let (at, body) = match self.side {
-            Side::Setup => (0, self.setup_side(t, cx).into_any_element()),
+            Side::Setup => (0, self.setup_side(unit, t, cx).into_any_element()),
             Side::Signals => (1, self.signal_side(t, cx).into_any_element()),
-            Side::Stackup => (2, self.stackup_side(t).into_any_element()),
+            Side::Stackup => (2, self.stackup_side(unit, t).into_any_element()),
         };
-        div().flex().flex_col().flex_none().w(px(316.)).h_full().bg(t.panel()).border_r_1().border_color(t.line())
+        div().flex().flex_col().flex_none().w(px(348.)).h_full().bg(t.panel()).border_r_1().border_color(t.line())
             .child(div().flex().flex_none().border_b_1().border_color(t.line()).children(tabs))
             .child(div().id(("em-side-body", at)).flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.scrolls[at]).px_2().pb_2().child(body))
     }
-    fn setup_side(&self, t: &Theme, cx: &mut Cx) -> impl IntoElement {
+    fn setup_side(&self, unit: LengthUnit, t: &Theme, cx: &mut Cx) -> impl IntoElement {
         let (busy, scope) = (self.is_running(), self.scope());
         let about = match &self.model {
             Some(m) => {
@@ -120,6 +123,16 @@ impl EmSim {
         };
         let ports = self.ports();
         let small = |id: &'static str, label: &'static str, dead: bool, command: Command, cx: &mut Cx| chip(id, label, false, dead, command, t, cx);
+        let pos_hdr = match unit {
+            LengthUnit::Mm => "Pos (mm)",
+            LengthUnit::Mil => "Pos (mil)",
+            LengthUnit::In => "Pos (in)",
+        };
+        let fmt_pos = |v: f64| match unit {
+            LengthUnit::Mm => format!("{v:.2}"),
+            LengthUnit::Mil => format!("{:.1}", v / 0.0254),
+            LengthUnit::In => format!("{:.3}", v / 25.4),
+        };
         div().flex().flex_col()
             .child(head("Simulation scope", t))
             .child(div().flex().flex_wrap().gap_1().children(SCOPES.iter().enumerate().map(|(i, name)| {
@@ -127,7 +140,7 @@ impl EmSim {
             }).collect::<Vec<_>>()))
             .children(about.map(|line| div().pt_1().text_size(px(11.)).text_color(t.dim()).child(line)))
             .child(head("EM ports", t))
-            .child(titles(&[("Port", None, false), ("Role", Some(38.), false), ("Layer", Some(48.), false), ("Pos (mm)", Some(92.), false), ("Z0", Some(34.), true)], t))
+            .child(titles(&[("Port", None, false), ("Role", Some(38.), false), ("Layer", Some(48.), false), (pos_hdr, Some(126.), false), ("Z0", Some(34.), true)], t))
             .children(ports.iter().enumerate().map(|(i, p)| {
                 let (on, hover) = (self.picked == Some(i), t.hover());
                 row(t).id(("em-port", i)).cursor_pointer().border_l_2().border_color(if on { t.accent() } else { rgba(0) })
@@ -135,7 +148,7 @@ impl EmSim {
                     .child(cell(p.name.clone(), None, false))
                     .child(cell(if p.active { "TX" } else { "Load" }, Some(38.), false))
                     .child(cell(copper_name(p.signal), Some(48.), false))
-                    .child(cell(format!("{:.2}, {:.2}", p.x, p.y), Some(92.), false))
+                    .child(cell(format!("{}, {}", fmt_pos(p.x), fmt_pos(p.y)), Some(126.), false))
                     .child(cell(format!("{:.0}", p.ohm), Some(34.), true))
                     .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
                         this.command(if e.click_count() > 1 { Command::EditPort(i) } else { Command::Pick(i) }, window, cx);
@@ -184,14 +197,24 @@ impl EmSim {
             .child(head("Simulation telemetry", t))
             .children(telemetry.into_iter().map(|line| div().py(px(1.)).text_size(px(11.)).text_color(t.text()).child(line)))
     }
-    fn stackup_side(&self, t: &Theme) -> impl IntoElement {
+    fn stackup_side(&self, unit: LengthUnit, t: &Theme) -> impl IntoElement {
+        let thick_hdr = match unit {
+            LengthUnit::Mm => "Thick (mm)",
+            LengthUnit::Mil => "Thick (mil)",
+            LengthUnit::In => "Thick (in)",
+        };
         div().flex().flex_col()
             .child(head("Stackup", t))
-            .child(titles(&[("Layer", Some(56.), false), ("Material", None, false), ("Thick", Some(48.), true), ("εr", Some(40.), true), ("tanδ", Some(52.), true)], t))
+            .child(titles(&[("Layer", Some(56.), false), ("Material", None, false), (thick_hdr, Some(62.), true), ("εr", Some(38.), true), ("tanδ", Some(48.), true)], t))
             .children(self.model.iter().flat_map(|m| &m.sheets).map(|s| {
                 let of = |text: String| if s.copper { "-".to_owned() } else { text };
+                let thick = match unit {
+                    LengthUnit::Mm => format!("{:.3}", s.thickness),
+                    LengthUnit::Mil => format!("{:.2}", s.thickness / 0.0254),
+                    LengthUnit::In => format!("{:.4}", s.thickness / 25.4),
+                };
                 row(t).child(cell(if s.copper { s.name.clone() } else { "Dielectric".into() }, Some(56.), false)).child(cell(s.material.clone(), None, false))
-                    .child(cell(format!("{:.3}", s.thickness), Some(48.), true)).child(cell(of(format!("{:.2}", s.epsilon)), Some(40.), true)).child(cell(of(format!("{:.4}", s.loss)), Some(52.), true))
+                    .child(cell(thick, Some(62.), true)).child(cell(of(format!("{:.2}", s.epsilon)), Some(38.), true)).child(cell(of(format!("{:.4}", s.loss)), Some(48.), true))
             }))
     }
 
@@ -251,7 +274,10 @@ impl EmSim {
                         .child(if s.log { "-40 dB" } else { "0" })
                         .child(div().flex().children((0..48).map(|i| div().w(px(4.)).h(px(8.)).bg(rgb(em_plot::heat(i as f32 / 47.))))))
                         .child(if s.log { "0 dB" } else { "peak" })
-                        .child(format!("|E| at z = {:.3} mm, port 1 driven", self.result.as_ref().map_or(0., |r| r.field_z)))))
+                        .child(format!(
+                            "|E| at z = {}, port 1 driven",
+                            tool_options::shown(self.result.as_ref().map_or(0., |r| r.field_z), self.unit(cx))
+                        ))))
                     .into_any_element()
             }
             Page::Xml => {
@@ -273,7 +299,8 @@ impl EmSim {
     fn form(&self, form: &Form, t: &Theme, cx: &mut Cx) -> impl IntoElement {
         let entry = |field: Field, cx: &mut Cx| {
             let on = form.active == Some(field);
-            let (_, name, unit, ..) = field.about();
+            let (_, name, ..) = field.about();
+            let unit = field.unit_label(form.unit);
             let (edit, drawn, theme, focus, view) = (form.edit.clone(), form.drawn.clone(), *t, self.focus.clone(), cx.entity());
             let place = form.drawn.clone();
             div().flex().items_center().justify_between().gap_2().py(px(2.))

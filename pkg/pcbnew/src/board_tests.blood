@@ -637,3 +637,11 @@ test "the zone of a numbered board is on the net that its net_name says" {
     let now = pcbnew.board.parse("(kicad_pcb (version 20260901) (zone (net \"A\") (layer \"F.Cu\")) (zone (net \"A\") (layer \"F.SilkS\")))")?
     assert(now.nets[now.items[0].net].name == "A" && now.items[1].net == 0)
 }
+
+test "an annular width that is missing or outside the limits is KiCad's" {
+    for k in [("", 100000i64), ("\"min_via_annular_width\":0.07", 70000), ("\"min_via_annular_width\":-1", 500000), ("\"min_via_annular_width\":26", 500000)] {
+        let b = pcbnew.board.parse("(kicad_pcb (version 20260206))")?
+        pcbnew.board.read_project(mut b,"{\"board\":{\"design_settings\":{\"rules\":{${k.0}}}}}")?
+        assert b.setup.ring == k.1
+    }
+}

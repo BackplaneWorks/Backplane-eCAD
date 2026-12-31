@@ -15,17 +15,18 @@ them, from 1100 on with rounded corners in its own tracks, from 1200 on
 in those of the other nets instead, from 1300 on a track dragged onto such (for `shoves` in every MODE),
 from 1400 on tracks of all these kinds taken by a corner or an end (for `shoves` in every MODE),
 from 1500 on several side by side at once, from 1550 on right onto other copper,
-from 1800 on onto drawn shapes on Edge.Cuts, Margin and copper. MODE is KiCad's: 0 marks, 1 shoves, 2 walks around.
+from 1800 on onto drawn shapes on Edge.Cuts, Margin and copper,
+from 1900 on onto places where tracks of another net fork, change their width or are locked. MODE is KiCad's: 0 marks, 1 shoves, 2 walks around.
 A case is {pts: [[x,y]..], seg: i, to: [x,y], extra: [KiCad text with %X,Y% points]}, in mm inside a cell of 12 x 10.
 For MODE 1 the places the mouse went through are saved as way, as the result depends on them.
-record needs Xvfb, libX11 and libXtst and writes in DIR only, which must not exist: a new KiCad with its own settings and
+record needs Xvfb, libX11 and libXtst (for a KiCad in a folder of its own also LD_LIBRARY_PATH and KICAD_STOCK_DATA_HOME) and writes in DIR only, which must not exist: a new KiCad with its own settings and
 home, never the one that runs. 70 cases take about a minute; use another SCREEN for each run beside it.
 """
 import ctypes as C, json, math, os, random, re, signal, struct, subprocess, sys, tempfile, time, zlib
 from collections import Counter
 
 W, H = 1920, 1200
-KEYS = {'esc': 0xff1b, 'enter': 0xff0d, 'ctrl': 0xffe3, 'shift': 0xffe1, 'home': 0xff50}
+KEYS = {'esc': 0xff1b, 'enter': 0xff0d, 'ctrl': 0xffe3, 'shift': 0xffe1, 'alt': 0xffe9, 'home': 0xff50, 'end': 0xff57, 'f9': 0xffc6}
 
 
 class XImage(C.Structure):
@@ -125,7 +126,11 @@ class Screen:
 
 
 def config(d, router, grid='0.5 mm'):
-    c = d + '/config/10.99'
+    # KiCad reads the folder of its own version only.
+    for version in ('10.99', '11.0'): config_in(d + '/config/' + version, router, grid)
+
+
+def config_in(c, router, grid):
     os.makedirs(c, exist_ok=True)
     json.dump({'do_not_show_again': {k: True for k in ('zone_fill_warning', 'env_var_overwrite_warning', 'scaled_3d_models_warning',
                'data_collection_prompt', 'update_check_prompt', 'migrate_wrl_prompt')}, 'system': {'local_history_debounce': 0},
@@ -135,6 +140,10 @@ def config(d, router, grid='0.5 mm'):
                'editing': {'magnetic_graphics': False, 'magnetic_pads': 0, 'magnetic_tracks': 0}, 'magnetic_items': {}, 'tools': {'pns': router}},
               open(c + '/pcbnew.json', 'w'))
     json.dump({}, open(c + '/kicad.json', 'w'))
+    # Spread Tracks has no key of its own. For live_spread.py.
+    open(c + '/user.hotkeys', 'w').write('pcbnew.InteractiveRouter.SpreadTracks\tF9\n')
+    # Without tables of libraries KiCad 11 starts with its setup wizard.
+    for t in ('fp', 'sym', 'design_block'): open('%s/%s-lib-table' % (c, t.replace('_', '-')), 'w').write('(%s_lib_table\n  (version 7)\n)\n' % t)
 
 
 def start(kicad, d, board, screen):
@@ -272,6 +281,13 @@ def run(kicad, d, cases, router, screen):
                 # All vias at one place: what lies whole in a box from left to right.
                 if 'box' in c: s.box(*(at((m[0] + x, m[1] + y)) for x, y in (c['box'][:2], c['box'][2:]))); time.sleep(0.35); settled(p)
                 if 'box' in c and i == 0: s.png(d + '/box.png')
+                if 'spread' in c:
+                    # It asks for the track to spread around in a message over the canvas, which goes away with the click on that.
+                    s.key('f9', wait=0.3); settled(p); now = bar()
+                    if now not in spots: spots[now] = find(s)
+                    ox, oy, k = spots[now]; s.move(*(v + 4 for v in at(m)), wait=0.05); s.move(*at(m), wait=0.05); settled(p); s.click(); time.sleep(0.3); settled(p); now = bar()
+                    if now not in spots: spots[now] = find(s)
+                    ox, oy, k = spots[now]; break
                 s.move(*at(m), wait=0.05); settled(p); s.key('d', wait=0.05); settled(p)
                 if bar() == now: break
             way = [place(i, q) for q in c['way']] if 'way' in c else [(m[0] + (e[0] - m[0]) * t, m[1] + (e[1] - m[1]) * t) for t in (0.3, 0.7, 1, 1)]
@@ -285,7 +301,7 @@ def run(kicad, d, cases, router, screen):
             if go: s.key('ctrl', 'z'); settled(p); s.key('ctrl', 'y'); settled(p)
         s.move(900, 700); s.key('esc'); s.png(d + '/end.png')
         s.key('ctrl', 's', wait=1)
-        for _ in range(40):
+        for _ in range(160):
             if os.stat(f).st_mtime_ns != before: break
             time.sleep(0.25)
         else: raise SystemExit('not saved, see %s/end.png and kicad.log' % d)
@@ -494,6 +510,30 @@ def joined(seed):
         if len(out) == 70: break
         obs = crowd(r, c['to'], [((0, 1), a, b, 0.6) for a, b in zip(c['pts'], c['pts'][1:])], seed >= 1300)
         if obs is not None: c['extra'] += obs; out.append(c)
+    return out
+
+
+def forked(seed):
+    """dragged onto places where KiCad has a virtual via: three or four tracks of a net meet, their width changes, or one is locked"""
+    D = [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1)]; r = random.Random(seed); out = []
+    for c in make(seed + 9000, 3000):
+        if len(out) == 70: break
+        own = [(a, b, 0.25) for a, b in zip(c['pts'], c['pts'][1:])]; obs = []; copper = []
+        for net in ('OTHER', 'THIRD')[:r.randint(1, 2)]:
+            for _ in range(40):
+                at = tuple(round(v + r.uniform(-0.9, 0.9), 3) for v in c['to']); kind = r.choice(['fork', 'fork', 'width', 'locked']); arms = []; h0 = r.randrange(8)
+                turns = [0, r.choice([3, 4, 5])] if kind != 'fork' else r.choice([[0, 2, 4], [0, 3, 5], [0, 2, 5], [0, 4, 6], [0, 2, 4, 6]])
+                for k, t in enumerate(turns):
+                    p, h, w = at, (h0 + t) % 8, [0.25, 0.4][k == 1 and kind == 'width']
+                    for _ in range(r.randint(1, 2)):
+                        l = r.randint(2, 5) * 0.4; q = (round(p[0] + D[h][0] * l, 3), round(p[1] + D[h][1] * l, 3))
+                        arms.append((p, q, w, kind == 'locked' and k == 1 and p == at)); p = q; h = (h + r.choice([-1, 1])) % 8
+                if not all(1 <= v[0] <= 11 and 1 <= v[1] <= 9 for a in arms for v in a[:2]): continue
+                if any(gap(*a[:2], *b[:2]) < (a[2] + b[2]) / 2 + 0.21 for a in arms for b in own + copper): continue
+                copper += arms
+                for p, q, w, fixed in arms: obs.append('(segment (start %%%.3f,%.3f%%) (end %%%.3f,%.3f%%) (width %g)%s (layer "F.Cu") (net %s) (uuid "UUID"))' % (*p, *q, w, ' (locked yes)' if fixed else '', net))
+                break
+        if obs: c['extra'] += obs; out.append(c)
     return out
 
 
@@ -827,18 +867,20 @@ def shoves(probe, files):
         old = cells(was_t.values(), was_v.values()); kept = {name(k): v for k, v in tracks(text, True).items()}
         # Arcs that KiCad cut in pieces are whole again, as in `drags`.
         theirs, strict = (cells([(tuple(a), tuple(b), tuple(m), w, k, (saved.get(u) or at.get((tuple(a), tuple(b)))) if saved else '') for k, v in d['tracks'].items() for a, b, m, w, u in whole(v, kept.get(k, []))], [(*v[:3], drills[v[3]] if drills else '') for v in d['vias']], e) for e in (False, True))
+        # Where the way on is blocked KiCad stays at the last place that worked. Backplane's KiCad, and ours, halve the way back to it
+        # and so get nearer: there ours is asked for the way without its last places.
         # As in `drags`: halfway places of the grid either way, and places KiCad passed over; the first is the way as recorded.
         with tempfile.TemporaryDirectory() as t:
-            open(t + '/b.kicad_pcb', 'w').write(text); runs = []
+            open(t + '/b.kicad_pcb', 'w').write(text); runs = []; stay = []
             # KiCad starts with a drag to the place of the grab. Without the places kept (`way`) ties of the grid could go either way.
-            for down, stops in [(0, None), (1, None)] + ([(2, None)] if 'grab' in cases[0] else []) + ([(u, None) for u in ((0, 1), (1, 0), (1, 1))] if 'pair' in cases[0] else []) + [(d, s) for s in ((0.3, 0.7, 1), (0.3, 1), (0.7, 1), (1,), (0.3, 1, 1), (0.7, 1, 1), (1, 1)) for d in (0, 1)]:
-                mv = []
+            for down, stops in [(0, None), (1, None)] + ([(2, None)] if 'grab' in cases[0] else []) + ([(u, None) for u in ((0, 1), (1, 0), (1, 1))] if 'pair' in cases[0] else []) + [(d, s) for s in ((0.3, 0.7, 1), (0.3, 1), (0.7, 1), (1,), (0.3, 1, 1), (0.7, 1, 1), (1, 1)) for d in (0, 1)] + [(d, s) for s in (-2, -3, (0.3, 0.7), (0.3,)) for d in (0, 1)]:
+                stay.append(isinstance(stops, int) or stops is not None and stops[-1] != 1); mv = []
                 for i, c in enumerate(cases):
                     m = start_of(c) if 'pair' not in c else held(c, down) if isinstance(down, tuple) else held(c); nm = lambda p: [round(1e6 * v) for v in place(i, p)]
                     grid = lambda p: nm([(math.ceil(2 * v - 0.5 - 1e-9) if down == 1 else math.floor(2 * v + 0.5 + 1e-9)) / 2 for v in p])
                     # The lines straight from the place of the grab are part of KiCad's grid.
                     if down == 2: grid = lambda p: nm([m[k] if abs(v - m[k]) < 0.25 else v for k, v in enumerate(p)])
-                    way = [grid(p) for p in c['way']] if 'way' in c and stops is None else [grid([m[k] + (c['to'][k] - m[k]) * s for k in (0, 1)]) for s in stops or (0.3, 0.7, 1)]
+                    way = [grid(p) for p in c['way']][:stops] if 'way' in c and isinstance(stops, (int, type(None))) else [grid([m[k] + (c['to'][k] - m[k]) * s for k in (0, 1)]) for s in ((0.3, 0.7, 1, 1)[:stops] if isinstance(stops, int) else stops or (0.3, 0.7, 1))]
                     mv.append({'seed': uid(i, 100 + c['drag'] if 'drag' in c else c['seg']), 'x': 0, 'y': 0, 'shove': d['mode'] == 1, 'also': [uid(i, 100 + k) for k in c.get('also', [])], 'mouse': [nm(m)] + way})
                 json.dump(mv, open(t + '/m.json', 'w')); r = subprocess.run([probe, t + '/b.kicad_pcb', t + '/m.json'], capture_output=True, text=True)
                 if r.returncode: print(f, 'exit', r.returncode, r.stderr[-500:]); return
@@ -858,7 +900,7 @@ def shoves(probe, files):
         for i, c in enumerate(cases):
             how = 'other copper moved' if [x for x in theirs[i] if x[-1] != 'n%d' % i] != [x for x in old[i] if x[-1] != 'n%d' % i] else 'only the line moved' if theirs[i] != old[i] else 'KiCad left it'
             hit = next((k for k, r in enumerate(runs) if r[i][0] == theirs[i]), None)
-            seen[how, 'same' if hit == 0 else 'same with halves of the grid the other way' if hit == 1 else 'same by the way of the mouse' if hit is not None else 'ours refused' if runs[0][i][1] == 'same' else 'different'] += 1
+            seen[how, 'same' if hit == 0 else 'same with halves of the grid the other way' if hit == 1 else 'same, KiCad stayed at an earlier place' if hit is not None and stay[hit] else 'same by the way of the mouse' if hit is not None else 'ours refused' if runs[0][i][1] == 'same' else 'different'] += 1
             if hit is not None:
                 exact = runs[hit][i][2] == strict[i]; seen['exact' + ('' if saved and drills else ', no layers recorded'), ('same' if hit == 0 else 'same, mouse not as recorded') if exact else 'different'] += 1
                 if not exact: print('   not exact', i, 'kicad', [x for x in strict[i] if x not in runs[hit][i][2]], 'ours', [x for x in runs[hit][i][2] if x not in strict[i]])
@@ -917,7 +959,7 @@ if __name__ == '__main__':
     what, *a = sys.argv[1:] or ['']
     if what == 'record' and len(a) > 3:
         n = int(a[2]) if a[2].isdigit() else -1
-        cases = json.load(open(a[2])) if n < 0 else (make if n < 100 else odd if n < 200 else blocked if n < 300 else corners if n < 400 else walled if n < 500 else bent if n < 700 else rounded if n < 800 else crowded if n < 900 else joined if n < 1000 or 1300 <= n < 1400 else drawn if n >= 1800 else twin if n >= 1700 else bus if n >= 1500 else ended if n >= 1400 else landing)(n)
+        cases = json.load(open(a[2])) if n < 0 else (make if n < 100 else odd if n < 200 else blocked if n < 300 else corners if n < 400 else walled if n < 500 else bent if n < 700 else rounded if n < 800 else crowded if n < 900 else joined if n < 1000 or 1300 <= n < 1400 else forked if n >= 1900 else drawn if n >= 1800 else twin if n >= 1700 else bus if n >= 1500 else ended if n >= 1400 else landing)(n)
         if a[4:] and a[4] == '1' or 'drag' in cases[0] or 'grab' in cases[0]: cases = [stepped(c) for c in cases]
         text = run(os.path.abspath(a[0]), os.path.abspath(a[1]), cases, {'mode': int(a[4]) if len(a) > 4 else 2}, int(a[5]) if len(a) > 5 else 77)
         json.dump({'cases': cases, 'after': tracks(text), 'mode': int(a[4]) if len(a) > 4 else 2, 'tracks': tracks(text, True), 'vias': vias(text), 'layers': layers(text), 'barrels': barrels(text)}, open(a[3], 'w'))

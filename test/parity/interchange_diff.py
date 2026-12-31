@@ -12,12 +12,31 @@ import collections, concurrent.futures, os, re, subprocess, sys, tempfile, time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-ORACLE = os.environ.get("KICAD_ORACLE_CLI", str(Path.home() / ".backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli"))
+ORACLE = os.environ.get("KICAD_ORACLE_CLI", str(Path.home() / ".backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5/bin/kicad-cli"))
 WORK = Path(os.environ.get("KICAD_BOARDS") or Path.home() / "Documents/kicad-boards")
 BOARDS = [WORK / "Quad_Power_Profiler/boards/quad_power_profiler/quad_power_profiler.kicad_pcb",
           WORK / "usb-test-board/usb-test-board.kicad_pcb",
           WORK / "MVAVE_FM1/boards/fm1_main/fm1_main.kicad_pcb"]
 NUMBER = re.compile(r"^[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?$")
+
+
+def drawing_sheet():
+    base = Path(ORACLE).resolve().parents[1]
+    share = base / "share/kicad"
+    if sys.platform == "darwin":
+        share = (base if base.name == "Contents" else base / "KiCad.app/Contents") / "SharedSupport"
+    return share / "template/pagelayout_logo.kicad_wks"
+
+
+def option_results(compare, jobs):
+    """Each KiCad process owns its project lock until exit. Parallelize across boards."""
+    groups = collections.defaultdict(list)
+    for job in jobs:
+        groups[job[3].resolve()].append(job)
+    workers = int(os.environ.get("KICAD_INTERCHANGE_JOBS", "4"))
+    with concurrent.futures.ThreadPoolExecutor(workers) as pool:
+        for results in pool.map(lambda group: list(map(compare, group)), groups.values()):
+            yield from results
 
 
 class Num(float):
@@ -114,7 +133,7 @@ def ipc2581(path):
 def odb(folder):
     folder = Path(folder)
     out = collections.defaultdict(list)
-    files = {str(f.relative_to(folder)): f for f in folder.rglob("*") if f.is_file()}
+    files = {f.relative_to(folder).as_posix(): f for f in folder.rglob("*") if f.is_file()}
     for name, f in files.items():
         out["files"].append(name)
         text = f.read_text(errors="replace")

@@ -13,7 +13,7 @@ import json, os, re, shutil, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-ORACLE = os.environ.get("KICAD_ORACLE_CLI", str(Path.home() / ".backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli"))
+ORACLE = os.environ.get("KICAD_ORACLE_CLI", str(Path.home() / ".backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5/bin/kicad-cli"))
 # in the list, on the part, asked for
 NAMES = {
     "alike": ("Qxq", "Qxq", "Qxq"), "case": ("Proto", "proto", "PROTO"), "accents": ("Été", "été", "ÉTÉ"), "accent asked": ("Été", "Été", "été"), "accent on part": ("Été", "été", "Été"),

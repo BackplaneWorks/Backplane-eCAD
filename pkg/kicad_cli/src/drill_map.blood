@@ -42,8 +42,7 @@ fn slot_outline(mut c:kicad_plot.Canvas,h:DrillHit) {
     c.arc(kicad_plot.real(pts[5]),r.to_f64(),-turn,-180.0,false,100000)
 }
 
-// KiCad approximates each quarter with half-length end segments.
-// Split the maximum radial error between the chords and their vertices.
+// A box of the outline, with round corners or without.
 fn rounded_box(mut c:kicad_plot.Canvas,s:kicad_cli.model.GrRect,pdf:bool) {
     let l = kicad_plot.low(s.x1,s.x2)
     let t = kicad_plot.low(s.y1,s.y2)
@@ -55,47 +54,14 @@ fn rounded_box(mut c:kicad_plot.Canvas,s:kicad_cli.model.GrRect,pdf:bool) {
         if pdf { c.chain([k,m,n,o],false,s.width_nm) } else { c.poly([k,m,n,o,k],false,s.width_nm) }
         return
     }
-    let rad = radius.to_f64()
-    let pi = 3.141592653589793
-    let cos = std.f64.max(0.0,1.0-1000.0/rad)
-    let step = std.f64.atan2(std.f64.sqrt(1.0-cos*cos),cos)
-    let n = kicad_plot.high(2,kicad_plot.near(pi/(4.0*step))).to_u64()
-    let half = pi/(4.0*n.to_f64())
-    let projected = rad+kicad_plot.near(rad*(1.0/std.f64.cos(half)-1.0)).to_f64()*0.5
-    let centers = [mp(l+radius,t+radius),mp(r-radius,t+radius),mp(r-radius,b-radius),mp(l+radius,b-radius)]
-    let pts:Vec<kicad_plot.P> = []
-    for i in 0..4 {
-        let origin = centers[i]
-        // PDF draws a continuous path with an explicit straight edge
-        // between each pair of five-degree arc sequences.
-        if pdf {
-            for j in 0..19 {
-                let angle = pi+pi*0.5*i.to_f64()+pi*j.to_f64()/36.0
-                let p = mp(origin.x+kicad_plot.near(rad*std.f64.cos(angle)),
-                           origin.y+kicad_plot.near(rad*std.f64.sin(angle)))
-                if j == 18 || j == 0 && i > 0 { pts.push(p) }
-                pts.push(p)
-            }
-            continue
-        }
-        for j in 0..n+2 {
-            let end = j == 0 || j == n+1
-            let angle = pi+pi*0.5*i.to_f64()+half*(if j == 0 { 0 } else if end { 2*n } else { 2*j-1 }).to_f64()
-            let distance = if end { rad } else { projected }
-            pts.push(mp(origin.x+kicad_plot.near(distance*std.f64.cos(angle)),
-                        origin.y+kicad_plot.near(distance*std.f64.sin(angle))))
-        }
-    }
-    pts.push(pts[0])
+    let pts = kicad_plot.graphic_box(l,t,r,b,radius,pdf)
     if pdf {
         c.pen.width = s.width_nm
         c.ops.push(kicad_plot.Op { pen:c.pen,fill:false,shape:kicad_plot.Shape.Trace(pts) })
         return
     }
-    // Without a straight side between them, two corners share a point.
-    let own:Vec<kicad_plot.P> = [pts[0]]
-    for i in 1..pts.len() { if pts[i].x != pts[i-1].x || pts[i].y != pts[i-1].y { own.push(pts[i]) } }
-    c.poly(move own,false,s.width_nm)
+    if pts[0].x != pts[pts.len()-1].x || pts[0].y != pts[pts.len()-1].y { pts.push(pts[0]) }
+    c.poly(move pts,false,s.width_nm)
 }
 
 // Centre, radius, first angle and sweep of an arc as KiCad keeps it: clockwise, whichever way it was drawn.
@@ -106,15 +72,27 @@ fn arc_of(drawn:kicad_cli.model.GrArc) -> (kicad_plot.P,i64,f64,f64) {
     let center = kicad_plot.arc_center(kicad_plot.real(mp(a.x1,a.y1)),
         kicad_plot.real(mp(a.mx,a.my)),kicad_plot.real(mp(a.x2,a.y2)))
     let o = mp(kicad_plot.near(center.x),kicad_plot.near(center.y))
+    // An arc written by its centre keeps it.
+    if a.centre is .Some(given) { o = mp(given.x,given.y) }
     let dx = (a.x1-o.x).to_f64()
     let dy = (a.y1-o.y).to_f64()
     let from = kicad_plot.bearing(dx,dy)
-    let sweep = kicad_plot.turn(kicad_plot.bearing((a.x2-o.x).to_f64(),(a.y2-o.y).to_f64())-from)
+    // The end is taken round first, then the start off it: the last bit of the sweep hangs on that. One that ends
+    // where it starts goes all the way round.
+    let to = kicad_plot.bearing((a.x2-o.x).to_f64(),(a.y2-o.y).to_f64())
+    if to == from { to = from+360.0 }
+    while to < from { to += 360.0 }
+    let sweep = to-from
     (o,kicad_plot.near(std.f64.sqrt(dx*dx+dy*dy)),from,sweep)
 }
 
 fn edge_arc(mut c:kicad_plot.Canvas,a:kicad_cli.model.GrArc) {
-    let (o,r,from,sweep) = arc_of(a)
+    let (o,long,from,sweep) = arc_of(a)
+    let r = kicad_plot.high(1,long)
+    if sweep == 360.0 {
+        c.circle(o,2*r,false,a.width_nm)
+        return
+    }
     c.arc(kicad_plot.real(o),r.to_f64(),from,sweep,false,a.width_nm)
 }
 
@@ -128,15 +106,32 @@ fn edge_rect(mut c:kicad_plot.Canvas,s:kicad_cli.model.GrRect,pdf:bool,gerber:bo
         let r = kicad_plot.high(s.x1,s.x2)
         let btm = kicad_plot.high(s.y1,s.y2)
         let d = kicad_plot.low(s.radius_nm,kicad_plot.low(r-l,btm-t)/2)
-        let centers = [mp(l+d,t+d),mp(r-d,t+d),mp(r-d,btm-d),mp(l+d,btm-d)]
-        let vertices = [mp(l+d,t),mp(r-d,t),mp(r,t+d),mp(r,btm-d),
-                        mp(r-d,btm),mp(l+d,btm),mp(l,btm-d),mp(l,t+d)]
+        let lying = btm-t == 2*d
+        let one = mp(l+d,t+d)
+        let two = mp(r-d,btm-d)
+        // Two corners with no side between them are one arc, and a box that is a circle has only one. Each arc has
+        // where the side after it ends.
+        let turns:Vec<(kicad_plot.P,f64,f64,kicad_plot.P)> = []
+        if lying && r-l == 2*d { turns.push((one,180.0,360.0,mp(l,t+d))) } else if lying {
+            turns.push((one,90.0,180.0,mp(r-d,t)))
+            turns.push((two,270.0,180.0,mp(l+d,btm)))
+        } else if r-l == 2*d {
+            turns.push((one,180.0,180.0,mp(r,btm-d)))
+            turns.push((two,0.0,180.0,mp(l,t+d)))
+        } else {
+            turns.push((one,180.0,90.0,mp(r-d,t)))
+            turns.push((mp(r-d,t+d),270.0,90.0,mp(r,btm-d)))
+            turns.push((two,0.0,90.0,mp(l+d,btm)))
+            turns.push((mp(l+d,btm-d),90.0,90.0,mp(l,t+d)))
+        }
         c.pen.width = s.width_nm
-        c.line(vertices[7],vertices[7])
+        let start = turns[turns.len()-1].3
+        c.line(start,start)
         let first = c.ops.len()
-        for i in 0..4 {
-            c.arc(kicad_plot.real(centers[i]),d.to_f64(),180.0+90.0*i.to_f64(),90.0,false,s.width_nm)
-            c.line(vertices[i*2],vertices[i*2+1])
+        for q in turns {
+            c.arc(kicad_plot.real(q.0),d.to_f64(),q.1,q.2,false,s.width_nm)
+            // Only the end of the side is written: the arc left the pen at its start.
+            c.line(q.3,q.3)
         }
         // One run of the pen.
         for i in first..c.ops.len() { c.ops[i].tag = JOINED }
@@ -145,16 +140,31 @@ fn edge_rect(mut c:kicad_plot.Canvas,s:kicad_cli.model.GrRect,pdf:bool,gerber:bo
 
 fn edge_poly(mut c:kicad_plot.Canvas,p:kicad_cli.model.GrPoly,pdf:bool) {
     if p.pts.is_empty() { return }
-    let pts = [mp(t.x,t.y) for t in p.pts]
+    // A point is not repeated, nor is the first one at the end.
+    let pts:Vec<kicad_plot.P> = []
+    for t in p.pts { if pts.is_empty() || t.x != pts[pts.len()-1].x || t.y != pts[pts.len()-1].y { pts.push(mp(t.x,t.y)) } }
+    let twice = pts.len() > 1 && pts[0].x == pts[pts.len()-1].x && pts[0].y == pts[pts.len()-1].y
+    if pdf && twice {
+        // A PDF has the side of no length from the repeated point to the first one as well.
+        let sides:Vec<kicad_plot.P> = []
+        for k in 0..pts.len() {
+            sides.push(pts[k])
+            sides.push(pts[(k+1)%pts.len()])
+        }
+        c.trace(move sides,false,p.width_nm)
+        return
+    }
+    if twice { let _ = (try pts.pop()).ok() }
     if pdf { c.chain(move pts,false,p.width_nm); return }
-    pts.push(mp(p.pts[0].x,p.pts[0].y))
+    pts.push(pts[0])
     c.poly(move pts,false,p.width_nm)
 }
 
 fn edge_circle(mut c:kicad_plot.Canvas,o:kicad_cli.model.GrCircle) {
     let dx = (o.ex-o.cx).to_f64()
     let dy = (o.ey-o.cy).to_f64()
-    c.circle(mp(o.cx,o.cy),2*kicad_plot.near(std.f64.sqrt(dx*dx+dy*dy)),false,o.width_nm)
+    // One without a size has a radius of one unit.
+    c.circle(mp(o.cx,o.cy),2*kicad_plot.high(1,kicad_plot.near(std.f64.sqrt(dx*dx+dy*dy))),false,o.width_nm)
 }
 
 fn edge_curve(mut c:kicad_plot.Canvas,q:kicad_cli.model.GrCurve,whole:bool) {
@@ -182,6 +192,7 @@ fn outline(mut c:kicad_plot.Canvas,e:kicad_cli.ipc2581.Edges,own:u64,ext:str) {
     order.sort_by { a, b => a.0.cmp(b.0) }
     for t in order {
         let i = t.2
+        c.ink()
         if t.1 == 0 {
             let l = e.gr_lines[i]
             c.pen.width = l.width_nm
@@ -279,6 +290,8 @@ fn map_page(b:kicad_cli.model.BoardModel,holes:Holes,name:str,ext:str,date:str,o
     let black = kicad_plot.rgb(0,0,0)
     // The usual line is taken up again after marks.
     c.touch(200000)
+    // KiCad says the colour of a text twice.
+    for _ in 0..2 { c.ink() }
     c.text(kicad_plot.Label { text:"Drill Map:", at:mp(tx,ty),w:size,h:size,hjust:-1 },black,thick)
     for i in 0..holes.tools.len() {
         let tool = holes.tools[i]
@@ -293,6 +306,7 @@ fn map_page(b:kicad_cli.model.BoardModel,holes:Holes,name:str,ext:str,date:str,o
         marker(mut c,kicad_plot.near(tx.to_f64()-tall-d.to_f64()/2.0),row,d,i)
         c.touch(200000)
         let said = caption(tool)
+        for _ in 0..2 { c.ink() }
         c.text(kicad_plot.Label { text:said.clone(), at:mp(tx,row),w:size,h:size,hjust:-1 },black,thick)
         step = kicad_plot.near((tall+thick.to_f64())*1.2)
         let least = d.to_f64()+1000000.0/scale+thick.to_f64()
@@ -301,7 +315,7 @@ fn map_page(b:kicad_cli.model.BoardModel,holes:Holes,name:str,ext:str,date:str,o
     }
     if !actual { c.view = kicad_plot.View { off,scale,mirror:false } }
     if ext == "ps" {
-        let sheet = kicad_plot.PsPage { creator:"PCBNEW",date:kicad_cli.plot.today_in_words(),number:"1",paper:"A4",w:11693.0,h:8268.0,line:200000,stretch:kicad_plot.PF { x:1.0,y:1.0 } }
+        let sheet = kicad_plot.PsPage { creator:"PCBNEW",date:kicad_cli.plot.today_in_words(),number:"1",paper:"A4",w:11693.0,h:8268.0,line:200000,stretch:kicad_plot.PF { x:1.0,y:1.0 },repeats:true }
         let font = kicad_plot.Font.new()
         return kicad_plot.write_ps(c,sheet,mut font) catch { _ => std.bytes.Bytes.new() }
     }
@@ -312,7 +326,7 @@ fn map_page(b:kicad_cli.model.BoardModel,holes:Holes,name:str,ext:str,date:str,o
     if pdf {
         let info = kicad_plot.PdfInfo { creator:"PCBNEW",title:name.clone(),
             date:"${date[0..4]}:${date[5..7]}:${date[8..10]}:${date[11..19]}" }
-        let sheet = kicad_plot.PdfPage { canvas:move c,w:11693.0,h:8268.0,number:"1",name:"",line:200000 }
+        let sheet = kicad_plot.PdfPage { canvas:move c,w:11693.0,h:8268.0,number:"1",name:"",line:200000,repeats:true }
         return kicad_plot.write_pdf([sheet],info,mut font) catch { _ => std.bytes.Bytes.new() }
     }
     let page = kicad_plot.SvgPage { name:name.clone(),creator:"PCBNEW",date:date.clone(),
@@ -333,4 +347,30 @@ pub fn maps(b:kicad_cli.model.BoardModel,split:bool,format:str,options:DrillOpti
         files.push((name,data))
     }
     move files
+}
+
+// A lying oval, a circle drawn as a box, a circle without a size, and a ring that repeats two of its points.
+test "drill maps draw round boxes, dots and repeated points as KiCad does" {
+    let b = kicad_cli.model.parse_board(r#"(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.0")
+      (general (thickness 1.6)) (paper "A4")
+      (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+      (gr_rect (start 100 100) (end 120 104) (radius 2) (stroke (width 0.05) (type solid)) (fill no) (layer "Edge.Cuts"))
+      (gr_rect (start 100 110) (end 110 120) (radius 5) (stroke (width 0.05) (type solid)) (fill no) (layer "Edge.Cuts"))
+      (gr_circle (center 115 115) (end 115 115) (stroke (width 0.05) (type solid)) (fill no) (layer "Edge.Cuts"))
+      (gr_poly (pts (xy 100 125) (xy 104 125) (xy 104 128) (xy 104 128) (xy 100 125)) (stroke (width 0.05) (type solid)) (fill no) (layer "Edge.Cuts"))
+      (via (at 110 102) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu")))"#, "m")
+    provide { std.sys.Clock.Fixed } {
+        // What follows is KiCad 17.5's own.
+        let gerber = maps(b,false,"gerberx2",DrillOptions {})[0].1.clone().into_str_lossy()
+        assert gerber.contains("D10*\nX10200000Y-10400000D02*\nX10200000Y-10400000D01*\nG75*\nG02*\nX10200000Y-10000000I0J200000D01*\nG01*\nX11800000Y-10000000D01*\nG75*\nG02*\nX11800000Y-10400000I0J-200000D01*\nG01*\nX10200000Y-10400000D01*\n")
+        assert gerber.contains("X10000000Y-11500000D02*\nX10000000Y-11500000D01*\nG75*\nG02*\nX10000000Y-11500000I500000J0D01*\nG01*\nX10000000Y-11500000D01*\n")
+        assert gerber.split("X11500000Y-11500000D02*\n").len() == 3
+        assert gerber.split("X11500000Y-11500000D01*\n").len() == 73
+        assert gerber.contains("X10000000Y-12500000D02*\nX10400000Y-12500000D01*\nX10400000Y-12800000D01*\nX10000000Y-12500000D01*\n")
+        let ps = maps(b,false,"ps",DrillOptions {})[0].1.clone().into_str_lossy()
+        assert ps.contains("%%EndPageSetup\n0 0 0 setrgbcolor\n59.0551 setlinewidth\nnewpath\n49016.2 69687 moveto\n48942 69687.6 lineto\n")
+        assert ps.contains("64370.5 56694.9 0.0011811 cir0\n")
+        assert ps.split(" setrgbcolor\n").len() == 9
+        assert ps.split(" setlinewidth\n").len() == 10
+    }
 }

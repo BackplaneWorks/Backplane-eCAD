@@ -1,6 +1,6 @@
 //! A copy for people with an older KiCad: which version and where to, then what would change in it,
 //! then the copy. `blood-kicad-cli ... downgrade` compares and writes; it reads the saved files.
-use super::{board_setup::{Clip, TextBox}, multiboard::find_blood_cli, multiboard_view::typed};
+use super::{board_setup::{Clip, TextBox}, multiboard::require_blood_cli, multiboard_view::typed};
 use crate::{theme::Theme, ui::icons::{Icon, icon, icon_button}};
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Div, EventEmitter, FocusHandle, Focusable, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, PathPromptOptions, Render, Rgba,
@@ -282,7 +282,7 @@ impl OlderVersion {
             });
         })
         .detach();
-        this.message = find_blood_cli().is_none().then(|| (true, "blood-kicad-cli is not beside the editor (or set KICAD_BLOOD_CLI)".into()));
+        this.message = require_blood_cli().err().map(|e| (true, e));
         this
     }
     pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
@@ -314,7 +314,7 @@ impl OlderVersion {
             return;
         }
         cx.notify();
-        let ready = find_blood_cli().ok_or("blood-kicad-cli is not beside the editor (or set KICAD_BLOOD_CLI)".to_owned());
+        let ready = require_blood_cli();
         let (cli, pass, agreed) = match (&self.step, ready.and_then(|c| Ok((c, self.pass()?)))) {
             (Step::Done(_), _) => return cx.emit(Close),
             (_, Err(e)) => return self.message = Some((true, e)),

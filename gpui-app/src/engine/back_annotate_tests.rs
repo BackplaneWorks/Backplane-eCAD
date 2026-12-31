@@ -252,10 +252,62 @@ fn what_a_label_cannot_rename_is_said() {
     let power = symbol("G", "20 10 0", "A", "g", &[("/top", "#PWR1", 1)], "");
     let u = pair(&power, ["/B", "/B"]).all();
     assert!(u.lines.is_empty() && u.warnings[0].contains("power symbol"), "{:?}", u.warnings);
+    // Like KiCad 17.4 (processNetNameChange), a labelled wire tapping a bus renames its label.
     let u = pair("(bus_entry (at 20 10) (size 2 2) (uuid \"e\"))", ["/B", "/B"]).all();
+    assert_eq!(told(&u), ["A → B, on 2 labels"], "{:?}", u.warnings);
+    assert!(text(&u).contains(r#"(label "B" (at 17 10 0)"#), "{}", text(&u));
+    // An unlabelled bus wire still refuses rather than adding a stray label.
+    let unlabelled = Case {
+        sheets: vec![("p.kicad_sch", symbol("R", "10 10 0", "1k", "a", &[("/top", "R1", 1)], "") + "(bus_entry (at 4.92 10) (size 2 2) (uuid \"e\"))")],
+        board: footprint("R1", "1k", "/a", &(pad("1", "/B") + &pad("2", "Net-(R1-Pad2)"))),
+        nets: vec![("R1", "1", "Net-(R1-Pad1)"), ("R1", "2", "Net-(R1-Pad2)")],
+    };
+    let u = unlabelled.all();
     assert!(u.lines.is_empty() && u.warnings[0].contains("part of a bus"), "{:?}", u.warnings);
     let u = pair("", ["Net-(R9-Pad1)", "/A"]).all();
     assert!(u.lines.is_empty() && u.warnings[0].contains("made-up"), "{:?}", u.warnings);
+}
+
+#[test]
+fn suffixed_reference_project_renames_per_instance_like_kicad() {
+    let block = |id: &str, y: u32| {
+        format!(r#"(sheet (at 50 {y}) (size 10 10) (uuid "{id}") (property "Sheetname" "{id}") (property "Sheetfile" "c.kicad_sch"))"#)
+    };
+    let inside = symbol("R", "10 10 0", "1k", "a", &[("/top/s", "R1_A", 1), ("/top/t", "R1_B", 1)], "");
+    let folder = std::env::temp_dir().join(format!("kb-back-suffix-{}", std::process::id()));
+    fs::create_dir_all(&folder).unwrap();
+    let sheets_src = [
+        ("p.kicad_sch", format!(r#"(kicad_sch (uuid "top") {} {})"#, block("s", 10), block("t", 30))),
+        ("c.kicad_sch", format!(r#"(kicad_sch (uuid "c") {LIBRARY} {inside})"#)),
+    ];
+    let files: Vec<(PathBuf, Sexpr)> = sheets_src
+        .iter()
+        .map(|(n, body)| {
+            let file = folder.join(n);
+            fs::write(&file, body).unwrap();
+            (file, sexpr::parse(body).unwrap())
+        })
+        .collect();
+    let tree = HierarchyTree::from_root(&folder.join("p.kicad_sch")).unwrap();
+    fs::remove_dir_all(&folder).unwrap();
+    let board_src = format!(
+        "(kicad_pcb {} {})",
+        footprint("R10_A", "1k", "/s/a", &pad("1", "/N1")),
+        footprint("R20_B", "1k", "/t/a", &pad("1", "/N2")),
+    );
+    let board = sexpr::parse(&board_src).unwrap();
+    let u = plan(
+        files,
+        &tree,
+        &board,
+        &BTreeMap::new(),
+        &Project { variables: BTreeMap::new(), suffixes: true, text: 1.27 },
+        BackOptions { nets: false, ..Default::default() },
+    );
+    assert!(u.warnings.is_empty(), "{:?}", u.warnings);
+    assert_eq!(told(&u), ["R1_A becomes R10_A", "R1_B becomes R20_B"]);
+    let out = text(&u);
+    assert!(out.contains(r#"(reference "R10_A")"#) && out.contains(r#"(reference "R20_B")"#), "{out}");
 }
 
 #[test]
@@ -426,4 +478,100 @@ fn a_project_that_cannot_be_read_is_said() {
     fs::write(root.with_extension("kicad_pro"), "{").unwrap();
     assert!(settings(&root).err().unwrap().contains("cannot be read"));
     fs::remove_dir_all(&folder).unwrap();
+}
+
+/// Side-by-side comparison against released KiCad 17.4 on `complex_hierarchy` (reused sheet
+/// suffixes, multi-unit U201/U301 unit exchange, C105 pin swap) and `video` (bus-tapped `/DQ7`).
+#[test]
+#[ignore = "requires ROW68_BACKANN_DIR from drive_backann_174.py and the real Blood library"]
+fn matches_released_kicad174_complex_hierarchy_and_video() {
+    let base = PathBuf::from(std::env::var_os("ROW68_BACKANN_DIR").unwrap());
+
+    // 1. complex_hierarchy: suffixed references + multi-unit U201/U301 unit exchange + C105 pin swap
+    {
+        let root = base.join("complex_hierarchy_in/complex_hierarchy.kicad_sch");
+        let pcb = fs::read_to_string(base.join("complex_hierarchy_in/complex_hierarchy.kicad_pcb")).unwrap();
+        assert!(settings(&root).unwrap().suffixes, "reused_sheet_suffixes should be enabled");
+        let opts = BackOptions { pins: true, ..Default::default() };
+        let plan = plan_back_annotation(&root, &pcb, opts).unwrap();
+        let lines = told(&plan);
+        eprintln!("Row 68 complex_hierarchy lines: {lines:?}");
+        eprintln!("Row 68 complex_hierarchy warnings: {:?}", plan.warnings);
+        assert!(lines.iter().any(|l| l == "R202 becomes R202_V"), "{lines:?}");
+        assert!(lines.iter().any(|l| l == "R302 becomes R302_H"), "{lines:?}");
+        assert!(lines.iter().any(|l| l == "U201 unit A becomes unit B"), "{lines:?}");
+        assert!(lines.iter().any(|l| l == "U201 unit B becomes unit A"), "{lines:?}");
+        assert!(lines.iter().any(|l| l == "U301 unit A becomes unit B"), "{lines:?}");
+        assert!(lines.iter().any(|l| l == "U301 unit B becomes unit A"), "{lines:?}");
+        assert!(lines.iter().any(|l| l == "C105 pins 1 and 2 change places"), "{lines:?}");
+        assert!(
+            plan.warnings.iter().all(|w| w.contains("made-up names")),
+            "unexpected warnings: {:?}",
+            plan.warnings
+        );
+
+        // Compare applied schematics directly against the real KiCad 17.4 saved files!
+        let tree = HierarchyTree::from_root(&root).unwrap();
+        let tmp_ch = base.join("complex_hierarchy_ours");
+        let _ = fs::remove_dir_all(&tmp_ch);
+        let _ = copy_of(&root, &tree, &plan, &tmp_ch);
+
+        // 1a. Verify U201/U301 unit assignments in ampli_ht.kicad_sch match released KiCad 17.4 by UUID.
+        let unit_map = |path: &Path| -> BTreeMap<(String, String), String> {
+            let doc = sexpr::parse(&fs::read_to_string(path).unwrap()).unwrap();
+            let mut m = BTreeMap::new();
+            for sym in doc.all("symbol") {
+                let uuid = word(sym, "uuid");
+                for inst in sym.all("instances").flat_map(|i| i.all("project")).flat_map(|p| p.all("path")) {
+                    let r = word(inst, "reference");
+                    if r == "U201" || r == "U301" {
+                        m.insert((uuid.clone(), r), word(inst, "unit"));
+                    }
+                }
+            }
+            m
+        };
+        let k174_units = unit_map(&base.join("complex_hierarchy/ampli_ht.kicad_sch"));
+        let our_units = unit_map(&tmp_ch.join("ampli_ht.kicad_sch"));
+        assert!(!k174_units.is_empty(), "expected U201/U301 instances in KiCad 17.4 ampli_ht.kicad_sch");
+        assert_eq!(our_units, k174_units, "U201/U301 unit assignments differ from released KiCad 17.4");
+
+        // 1b. Verify C105 pin swap (lib_name "CP_1") in complex_hierarchy.kicad_sch matches released KiCad 17.4.
+        let c105_lib = |path: &Path| -> String {
+            let doc = sexpr::parse(&fs::read_to_string(path).unwrap()).unwrap();
+            doc.all("symbol")
+                .find(|s| said(s, "Reference") == "C105")
+                .map(|s| word(s, "lib_name"))
+                .unwrap_or_default()
+        };
+        let k174_c105 = c105_lib(&base.join("complex_hierarchy/complex_hierarchy.kicad_sch"));
+        let our_c105 = c105_lib(&tmp_ch.join("complex_hierarchy.kicad_sch"));
+        assert_eq!(k174_c105, "CP_1", "expected KiCad 17.4 C105 lib_name CP_1");
+        assert_eq!(our_c105, k174_c105, "C105 pin-swapped lib_name differs from released KiCad 17.4");
+    }
+
+    // 2. video (bus-heavy, 69 bus_entry): /DQ7 is joined across sheets by hierarchical bus DQ[0..31],
+    //    so renaming its labels to DQ7_Z would disconnect the circuit (as KiCad 17.4 silently does).
+    //    Verify we deliberately refuse with "part of a bus" and preserve pin-by-pin connectivity!
+    {
+        let root = base.join("video_in/video.kicad_sch");
+        let pcb = fs::read_to_string(base.join("video_in/video.kicad_pcb")).unwrap();
+        let before = nets_of(&root);
+        let opts = BackOptions { references: false, footprints: false, values: false, attributes: false, fields: false, ..Default::default() };
+        let plan = plan_back_annotation(&root, &pcb, opts).unwrap();
+        let lines = told(&plan);
+        eprintln!("Row 68 video bus lines: {lines:?}");
+        eprintln!("Row 68 video bus warnings: {:?}", plan.warnings);
+        assert!(lines.is_empty(), "should not split bus-joined /DQ7: {lines:?}");
+        assert!(
+            plan.warnings.iter().any(|w| w.contains("DQ7") && w.contains("part of a bus")),
+            "expected part-of-a-bus warning for /DQ7: {:?}",
+            plan.warnings
+        );
+        let tree = HierarchyTree::from_root(&root).unwrap();
+        let tmp = base.join("video_ours");
+        let _ = fs::remove_dir_all(&tmp);
+        let after = nets_of(&copy_of(&root, &tree, &plan, &tmp));
+        assert_eq!(before, after, "pin-by-pin netlist must stay intact when /DQ7 is refused");
+    }
 }

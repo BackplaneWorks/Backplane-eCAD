@@ -1,8 +1,8 @@
 """Raw KiCad IPC client: nng REQ0 framing over a unix socket (or Windows named pipe), messages in protobuf text format through protoc."""
-import os, socket, struct, subprocess, sys, time
+import os, shutil, socket, struct, subprocess, sys, time
 
 RUNTIME = os.environ.get("KICAD_RUNTIME", os.path.expanduser(
-    "~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4"))
+    "~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5"))
 DESC = RUNTIME + "/share/backplane/api.desc"
 STATUS = ["AS_UNKNOWN", "AS_OK", "AS_TIMEOUT", "AS_BAD_REQUEST", "AS_NOT_READY", "AS_UNHANDLED",
           "AS_TOKEN_MISMATCH", "AS_BUSY", "AS_UNIMPLEMENTED", "AS_INTERNAL_ERROR"]
@@ -63,7 +63,30 @@ def one(b, number, default=b""):
     return r
 
 
+POOL = None
+
+
+def by_python(mode, name, data):
+    """What protoc does here, with Python's protobuf package."""
+    global POOL
+    from google.protobuf import descriptor_pb2, descriptor_pool, message_factory, text_format
+    if POOL is None:
+        POOL = descriptor_pool.DescriptorPool()
+        files = descriptor_pb2.FileDescriptorSet()
+        with open(DESC, "rb") as f:
+            files.ParseFromString(f.read())
+        for one_file in files.file:
+            POOL.Add(one_file)
+    m = message_factory.GetMessageClass(POOL.FindMessageTypeByName(name))()
+    if mode == "encode":
+        return text_format.Parse(data.decode(), m, descriptor_pool=POOL).SerializeToString()
+    m.ParseFromString(data)
+    return text_format.MessageToString(m, descriptor_pool=POOL).encode()
+
+
 def protoc(mode, name, data):
+    if not shutil.which("protoc"):
+        return by_python(mode, name, data)
     r = subprocess.run(["protoc", "--descriptor_set_in=" + DESC, "--%s=%s" % (mode, name)],
                        input=data, capture_output=True)
     if r.returncode:

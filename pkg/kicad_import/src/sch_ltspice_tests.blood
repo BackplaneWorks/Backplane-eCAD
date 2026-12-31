@@ -272,3 +272,27 @@ test "LTspice two-pass wxSplit matches wxWidgets on 1..5 backslashes and escaped
     let esc_lf = lt_read(std.bytes.of_str("Version 4\nTEXT 0 0 Left 2 first\\\nsecond\n"))?
     assert esc_lf.len() == 2 && esc_lf[1].get(5) == "first\nsecond"
 }
+
+test "LTspice PWL relative files follow the owning ASC in a project and a library block" {
+    provide { std.sys.MemFs() } {
+        let vsym = "Version 4\nSymbolType CELL\nPIN 0 16 NONE 0\nPINATTR PinName +\nPINATTR SpiceOrder 1\nPIN 0 96 NONE 0\nPINATTR PinName -\nPINATTR SpiceOrder 2\nSYMATTR Prefix V\n"
+        let block = "Version 4\nSymbolType BLOCK\nRECTANGLE Normal 64 64 0 0\nPIN 0 32 LEFT 8\nPINATTR PinName IN\n"
+        let wave = "Version 4\nSYMBOL voltage 0 0 R0\nSYMATTR InstName V1\nSYMATTR Value PWL FILE=\"My Data.TXT\"\n"
+        std.sys.Fs.make_dir_all("/project/lib/sub")?
+        std.sys.Fs.write("/project/voltage.asy", std.bytes.of_str(vsym))?
+        std.sys.Fs.write("/project/block.asy", std.bytes.of_str(block))?
+        std.sys.Fs.write("/project/lib/sub/block.asc", std.bytes.of_str(wave))?
+        std.sys.Fs.write("/project/My Data.TXT", std.bytes.of_str("0 0\n1 3\n"))?
+        std.sys.Fs.write("/project/lib/sub/My Data.TXT", std.bytes.of_str("0 0\n1 5\n"))?
+        let top = read_ltspice(std.bytes.of_str(wave), "/project", "top")?
+        assert lt_prop(top.sheets[0].items[2], "Value").contains("/project/my_data_ngspice.txt")
+        let root = "Version 4\nSYMBOL block 0 0 R0\nSYMATTR InstName A\n"
+        let tree = read_ltspice(std.bytes.of_str(root), "/project", "root")?
+        assert tree.sheets.len() == 2
+        assert tree.sheets[1].items.any({ t => lt_prop(t, "Value").contains("/project/lib/sub/my_data_ngspice.txt") })
+        assert std.sys.Fs.read_text("/project/my_data_ngspice.txt")?.contains("1e0\t3")
+        assert std.sys.Fs.read_text("/project/lib/sub/my_data_ngspice.txt")?.contains("1e0\t5")
+        assert lt_pwl_source("/project", "D:\\data\\in.txt") == "D:/data/in.txt"
+        assert lt_pwl_source("/project", "/elsewhere/in.txt") == "/elsewhere/in.txt"
+    }
+}

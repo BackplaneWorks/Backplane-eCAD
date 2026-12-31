@@ -967,43 +967,188 @@ pub struct SymbolBrowserState {
     pub selected_unit: u32,
     pub libraries: Vec<SymbolLibrarySource>,
     pub symbols: Vec<SymbolSummary>,
+    /// Pinned library nicknames (union of active `.kicad_pro` and `kicad_common.json`).
+    pub pinned: BTreeSet<String>,
     pub preview: Option<SymbolPreviewGeometry>,
     pub preview_lib_id: Option<String>,
+    pub preview_unit: u32,
     /// Libraries are still being read in the background.
     pub reading: bool,
+    /// `(path, nickname)` pairs currently scheduled for background scanning, mapped to the
+    /// scan generation that owns them.
+    pending: std::collections::BTreeMap<(PathBuf, String), u64>,
+    scan_seq: u64,
     /// The parts to give another symbol, as they are called, instead of placing a new one.
     pub change: Option<String>,
     /// Place only the unit chosen, not the others after it.
     pub one_unit: bool,
 }
 
+/// Read the union of pinned library nicknames from an optional `.kicad_pro` and optional
+/// `kicad_common.json`. Missing or malformed files are ignored cleanly.
+pub(crate) fn read_pinned_libraries(
+    project_file: Option<&Path>,
+    common_settings_path: Option<&Path>,
+    symbols: bool,
+) -> BTreeSet<String> {
+    let pro_key = if symbols {
+        "pinned_symbol_libs"
+    } else {
+        "pinned_footprint_libs"
+    };
+    let common_key = if symbols {
+        "pinned_symbol_libs"
+    } else {
+        "pinned_fp_libs"
+    };
+    let mut out = BTreeSet::new();
+    let collect = |path: &Path, section: &str, key: &str, dst: &mut BTreeSet<String>| {
+        let Ok(bytes) = std::fs::read(path) else { return };
+        let Ok(val) = crate::engine::jsonc::parse(&bytes) else { return };
+        if let Some(arr) = val
+            .get(section)
+            .and_then(|s| s.get(key))
+            .and_then(|v| v.as_array())
+        {
+            for item in arr {
+                if let Some(name) = item.as_str().filter(|s| !s.is_empty()) {
+                    dst.insert(name.to_owned());
+                }
+            }
+        }
+    };
+    if let Some(pro) = project_file {
+        collect(pro, "libraries", pro_key, &mut out);
+    }
+    if let Some(common) = common_settings_path {
+        collect(common, "session", common_key, &mut out);
+    }
+    out
+}
+
+/// Maximum rows rendered and navigable in the symbol browser list.
+pub(crate) const SYMBOL_BROWSER_VISIBLE_LIMIT: usize = 80;
+
 impl SymbolBrowserState {
     /// Index the project's own libraries anew, as they may have been edited, and the commonest of
     /// KiCad's. Gives the rest, for `scan` to read in the background and `add` to add.
-    pub fn load_libraries(&mut self, project_dir: Option<&Path>) -> Vec<SymbolLibrarySource> {
-        self.libraries = discover_libraries(project_dir);
+    /// Pass the exact active `.kicad_pro` file when a project is open (`None` for standalone) so
+    /// pinned libraries are never read from an unrelated `.kicad_pro` in the same folder.
+    pub fn load_libraries_for(
+        &mut self,
+        project_dir: Option<&Path>,
+        project_file: Option<&Path>,
+    ) -> (u64, Vec<SymbolLibrarySource>) {
+        let libraries = discover_libraries(project_dir);
+        let common_path = crate::engine::kicad_settings().map(|d| d.join("kicad_common.json"));
+        let pinned = read_pinned_libraries(project_file, common_path.as_deref(), true);
+        self.load_discovered(libraries, pinned)
+    }
+
+    pub(crate) fn load_discovered(
+        &mut self,
+        libraries: Vec<SymbolLibrarySource>,
+        pinned: BTreeSet<String>,
+    ) -> (u64, Vec<SymbolLibrarySource>) {
+        self.libraries = libraries;
+        self.pinned = pinned;
         let known: BTreeSet<_> = self.symbols.iter().map(|s| (s.source_file.clone(), s.lib_nickname.clone())).collect();
-        let (now, rest): (Vec<_>, Vec<_>) = self.libraries.iter().cloned().partition(|l| l.is_project || matches!(l.nickname.as_str(), "Device" | "power"));
+        let (now, rest): (Vec<_>, Vec<_>) = self.libraries.iter().cloned().partition(|l| {
+            l.is_project || self.pinned.contains(&l.nickname) || matches!(l.nickname.as_str(), "Device" | "power")
+        });
         let now: Vec<_> = now.into_iter().filter(|l| l.is_project || !known.contains(&(l.path.clone(), l.nickname.clone()))).collect();
         // Also those of another project that was open before.
         let listed: BTreeSet<_> = self.libraries.iter().filter(|l| !l.is_project).map(|l| (&l.path, &l.nickname)).collect();
         self.symbols.retain(|s| listed.contains(&(&s.source_file, &s.lib_nickname)));
-        self.add(scan(&now));
-        if std::mem::replace(&mut self.reading, true) {
-            return vec![];
+        self.pending.retain(|(p, n), _| listed.contains(&(p, n)));
+        for l in &now {
+            self.pending.remove(&(l.path.clone(), l.nickname.clone()));
         }
-        let rest: Vec<_> = rest.into_iter().filter(|l| !known.contains(&(l.path.clone(), l.nickname.clone()))).collect();
-        self.reading = !rest.is_empty();
-        rest
+        self.add(scan(&now));
+        let rest: Vec<_> = rest
+            .into_iter()
+            .filter(|l| {
+                let key = (l.path.clone(), l.nickname.clone());
+                !known.contains(&key) && !self.pending.contains_key(&key)
+            })
+            .collect();
+        let scan_id = if rest.is_empty() {
+            0
+        } else {
+            self.scan_seq = self.scan_seq.wrapping_add(1).max(1);
+            for l in &rest {
+                self.pending.insert((l.path.clone(), l.nickname.clone()), self.scan_seq);
+            }
+            self.scan_seq
+        };
+        self.reading = !self.pending.is_empty();
+        (scan_id, rest)
     }
+
+    /// Record completion of a background `scan(&scanned)` batch launched with `scan_id`,
+    /// ignoring libraries whose pending entry was superseded or removed by a later open.
+    pub fn finish_scan(&mut self, scan_id: u64, scanned: &[SymbolLibrarySource], symbols: Vec<SymbolSummary>) {
+        let mut accepted: BTreeSet<(PathBuf, String)> = BTreeSet::new();
+        for l in scanned {
+            let key = (l.path.clone(), l.nickname.clone());
+            if self.pending.get(&key) == Some(&scan_id) {
+                self.pending.remove(&key);
+                accepted.insert(key);
+            }
+        }
+        let filtered: Vec<SymbolSummary> = symbols
+            .into_iter()
+            .filter(|s| accepted.contains(&(s.source_file.clone(), s.lib_nickname.clone())))
+            .collect();
+        self.add(filtered);
+    }
+
+    pub fn load_libraries(&mut self, project_dir: Option<&Path>) -> Vec<SymbolLibrarySource> {
+        self.load_libraries_for(project_dir, None).1
+    }
+
+    /// Update pinned library nicknames while keeping the currently selected symbol and preview
+    /// aligned with the re-sorted visible list.
+    pub fn set_pinned(&mut self, pinned: BTreeSet<String>) {
+        let chosen = self.selected_symbol().map(|s| s.lib_id.clone());
+        self.pinned = pinned;
+        self.restore_selection(chosen.as_deref());
+    }
+
     pub fn add(&mut self, symbols: Vec<SymbolSummary>) {
         // What is chosen stays chosen while the list grows.
         let chosen = self.selected_symbol().map(|s| s.lib_id.clone());
-        // A background scan can finish after a table was changed and reopened.
+        // A background scan can finish after a table was changed and reopened, or after a
+        // newly pinned library was already scanned synchronously. Skip libraries already loaded.
+        let already: BTreeSet<(PathBuf, String)> = self
+            .symbols
+            .iter()
+            .map(|s| (s.source_file.clone(), s.lib_nickname.clone()))
+            .collect();
         let allowed: BTreeSet<_> = self.libraries.iter().map(|l| (&l.path, &l.nickname)).collect();
-        self.symbols.extend(symbols.into_iter().filter(|s| allowed.contains(&(&s.source_file, &s.lib_nickname))));
-        let again = chosen.and_then(|id| self.filtered(200).iter().position(|s| s.lib_id == id));
-        self.selected_idx = again.unwrap_or(0);
+        for s in &symbols {
+            self.pending.remove(&(s.source_file.clone(), s.lib_nickname.clone()));
+        }
+        self.symbols.extend(symbols.into_iter().filter(|s| {
+            allowed.contains(&(&s.source_file, &s.lib_nickname))
+                && !already.contains(&(s.source_file.clone(), s.lib_nickname.clone()))
+        }));
+        self.reading = !self.pending.is_empty();
+        self.restore_selection(chosen.as_deref());
+    }
+
+    fn restore_selection(&mut self, chosen: Option<&str>) {
+        if let Some(idx) = chosen.and_then(|id| {
+            self.filtered(SYMBOL_BROWSER_VISIBLE_LIMIT)
+                .iter()
+                .position(|s| s.lib_id == id)
+        }) {
+            self.selected_idx = idx;
+        } else {
+            self.selected_idx = 0;
+            self.selected_unit = 1;
+            self.preview_lib_id = None;
+        }
         self.refresh_preview();
     }
 
@@ -1057,12 +1202,16 @@ impl SymbolBrowserState {
             })
             .collect();
 
-        scored.sort_by(|(ra, a), (rb, b)| ra.cmp(rb).then_with(|| a.lib_id.cmp(&b.lib_id)));
+        scored.sort_by(|(ra, a), (rb, b)| {
+            ra.cmp(rb)
+                .then_with(|| self.pinned.contains(&b.lib_nickname).cmp(&self.pinned.contains(&a.lib_nickname)))
+                .then_with(|| a.lib_id.cmp(&b.lib_id))
+        });
         scored.into_iter().take(limit).map(|(_, s)| s).collect()
     }
 
     pub fn selected_symbol(&self) -> Option<&SymbolSummary> {
-        let matches = self.filtered(200);
+        let matches = self.filtered(SYMBOL_BROWSER_VISIBLE_LIMIT);
         matches.get(self.selected_idx).copied()
     }
 
@@ -1082,13 +1231,18 @@ impl SymbolBrowserState {
         let Some(sym) = self.selected_symbol().cloned() else {
             self.preview = None;
             self.preview_lib_id = None;
+            self.preview_unit = 0;
             return;
         };
-        if self.preview_lib_id.as_deref() == Some(sym.lib_id.as_str()) && self.preview.is_some() {
+        if self.preview_lib_id.as_deref() == Some(sym.lib_id.as_str())
+            && self.preview_unit == self.selected_unit
+            && self.preview.is_some()
+        {
             return;
         }
         self.preview = extract_preview_geometry(&sym.source_file, &sym.name, self.selected_unit).ok();
         self.preview_lib_id = Some(sym.lib_id);
+        self.preview_unit = self.selected_unit;
     }
 }
 
@@ -1222,7 +1376,7 @@ pub fn render_symbol_browser(
     theme: &Theme,
     on_action: &SymbolBrowserCallback,
 ) -> impl IntoElement {
-    let matches = state.filtered(80);
+    let matches = state.filtered(SYMBOL_BROWSER_VISIBLE_LIMIT);
     let selected = state.selected_symbol();
     let cb_close = on_action.clone();
     let cb_power_toggle = on_action.clone();
@@ -1270,9 +1424,28 @@ pub fn render_symbol_browser(
                             .justify_between()
                             .child(
                                 div()
-                                    .text_size(px(11.0))
-                                    .text_color(if is_sel { theme.text() } else { theme.dim() })
-                                    .child(SharedString::from(sym.lib_id.clone())),
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .when(state.pinned.contains(&sym.lib_nickname), |el| {
+                                        el.child(
+                                            div()
+                                                .px(px(3.0))
+                                                .bg(theme.raise())
+                                                .border_1()
+                                                .border_color(theme.accent())
+                                                .text_size(px(8.0))
+                                                .text_color(theme.accent())
+                                                .child("PIN"),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(if is_sel { theme.text() } else { theme.dim() })
+                                            .child(SharedString::from(sym.lib_id.clone())),
+                                    ),
                             )
                             .child(
                                 div()
@@ -1921,5 +2094,303 @@ mod tests {
         assert_eq!(read_library(&lib, "TOP").unwrap().all("symbol").map(|s| s.arg(0)).collect::<Vec<_>>(), ["TOP", "Mid", "Base"]);
         assert!(read_library(&lib, "Loop").is_ok() && read_library(&lib, "None").is_err() && read_library(&lib, "../symbols/x").is_err());
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn symbol_browser_sorts_pinned_libraries_first_within_match_tier() {
+        let make = |lib: &str, name: &str| SymbolSummary {
+            lib_nickname: lib.into(),
+            name: name.into(),
+            lib_id: format!("{lib}:{name}"),
+            reference: "U".into(),
+            value: name.into(),
+            footprint: String::new(),
+            description: String::new(),
+            keywords: String::new(),
+            datasheet: String::new(),
+            pin_count: 2,
+            unit_count: 1,
+            filters: vec![],
+            associated: vec![],
+            extends: String::new(),
+            is_power: false,
+            source_file: PathBuf::from(format!("{lib}.kicad_sym")),
+        };
+        let mut state = SymbolBrowserState::default();
+        state.symbols = vec![
+            make("Alpha", "Res"),
+            make("Zeta", "Res"),
+            make("Zeta", "Res_Exact"),
+            make("Alpha", "Res_Small"),
+        ];
+        state.pinned.insert("Zeta".into());
+
+        // Empty query: pinned library Zeta sorts ahead of Alpha.
+        let all: Vec<&str> = state.filtered(10).into_iter().map(|s| s.lib_id.as_str()).collect();
+        assert_eq!(all, ["Zeta:Res", "Zeta:Res_Exact", "Alpha:Res", "Alpha:Res_Small"]);
+
+        // Exact match on Alpha:Res (rank 0) beats prefix match on Zeta:Res_Exact (rank 1),
+        // while within rank 0 Zeta:Res beats Alpha:Res.
+        state.set_query("Res".into());
+        let q: Vec<&str> = state.filtered(10).into_iter().map(|s| s.lib_id.as_str()).collect();
+        assert_eq!(q, ["Zeta:Res", "Alpha:Res", "Zeta:Res_Exact", "Alpha:Res_Small"]);
+
+        // Updating pinned set preserves the selected symbol and its preview id across re-sort.
+        state.set_query(String::new());
+        state.set_pinned(BTreeSet::new());
+        state.select_index(0);
+        assert_eq!(state.selected_symbol().map(|s| s.lib_id.as_str()), Some("Alpha:Res"));
+        assert_eq!(state.preview_lib_id.as_deref(), Some("Alpha:Res"));
+        state.set_pinned(BTreeSet::from(["Zeta".to_owned()]));
+        assert_eq!(state.selected_idx, 2);
+        assert_eq!(state.selected_symbol().map(|s| s.lib_id.as_str()), Some("Alpha:Res"));
+        assert_eq!(state.preview_lib_id.as_deref(), Some("Alpha:Res"));
+
+        // Pinning a library with 90 matches pushes Alpha:Res past the visible 80-row cap:
+        // selection falls back to row 0 and resets `selected_unit` to 1.
+        let mut big = SymbolBrowserState::default();
+        let mut alpha = make("Alpha", "Dual");
+        alpha.unit_count = 2;
+        big.symbols.push(alpha);
+        for i in 0..90 {
+            big.symbols.push(make("Zeta", &format!("Part_{i:02}")));
+        }
+        big.select_index(0);
+        big.next_unit();
+        assert_eq!(big.selected_unit, 2);
+        big.set_pinned(BTreeSet::from(["Zeta".to_owned()]));
+        assert_eq!(big.selected_idx, 0);
+        assert_eq!(big.selected_unit, 1);
+        assert_eq!(big.selected_symbol().map(|s| s.lib_id.as_str()), Some("Zeta:Part_00"));
+        assert_eq!(big.preview_lib_id.as_deref(), Some("Zeta:Part_00"));
+    }
+
+    #[test]
+    fn read_pinned_libraries_uses_exact_project_file_or_standalone() {
+        let dir = tempfile::tempdir().unwrap();
+        let pro_a = dir.path().join("A.kicad_pro");
+        let pro_b = dir.path().join("B.kicad_pro");
+        let common = dir.path().join("kicad_common.json");
+        std::fs::write(&pro_a, r#"{"libraries":{"pinned_symbol_libs":["LibA"]}}"#).unwrap();
+        std::fs::write(&pro_b, r#"{"libraries":{"pinned_symbol_libs":["LibB"]}}"#).unwrap();
+        std::fs::write(&common, r#"{"session":{"pinned_symbol_libs":["LibCommon"]}}"#).unwrap();
+
+        assert_eq!(
+            read_pinned_libraries(Some(&pro_a), Some(&common), true),
+            BTreeSet::from(["LibA".to_owned(), "LibCommon".to_owned()])
+        );
+        assert_eq!(
+            read_pinned_libraries(Some(&pro_b), Some(&common), true),
+            BTreeSet::from(["LibB".to_owned(), "LibCommon".to_owned()])
+        );
+        // Standalone (`project_file: None`) must not pick up sibling `.kicad_pro` files.
+        assert_eq!(
+            read_pinned_libraries(None, Some(&common), true),
+            BTreeSet::from(["LibCommon".to_owned()])
+        );
+        // Partial unpin: after project removes `LibCommon`, the union still keeps it if
+        // `kicad_common.json` still pins it.
+        std::fs::write(&pro_a, r#"{"libraries":{"pinned_symbol_libs":[]}}"#).unwrap();
+        assert_eq!(
+            read_pinned_libraries(Some(&pro_a), Some(&common), true),
+            BTreeSet::from(["LibCommon".to_owned()])
+        );
+    }
+
+    #[test]
+    fn symbol_browser_refreshes_preview_when_unit_resets_on_same_symbol() {
+        let dir = tempfile::tempdir().unwrap();
+        let sym_file = dir.path().join("Dual.kicad_sym");
+        std::fs::write(
+            &sym_file,
+            concat!(
+                "(kicad_symbol_lib (version 20241209) (generator \"kicad_symbol_editor\")\n",
+                "  (symbol \"Dual\"\n",
+                "    (symbol \"Dual_1_1\"\n",
+                "      (rectangle (start -1 1) (end 1 -1) (stroke (width 0) (type default)) (fill (type none)))\n",
+                "    )\n",
+                "    (symbol \"Dual_2_1\"\n",
+                "      (rectangle (start -5 5) (end 5 -5) (stroke (width 0) (type default)) (fill (type none)))\n",
+                "    )\n",
+                "  )\n",
+                ")\n",
+            ),
+        )
+        .unwrap();
+        let mut state = SymbolBrowserState::default();
+        state.symbols.push(SymbolSummary {
+            lib_nickname: "Dual".into(),
+            name: "Dual".into(),
+            lib_id: "Dual:Dual".into(),
+            reference: "U".into(),
+            value: "Dual".into(),
+            footprint: String::new(),
+            description: String::new(),
+            keywords: String::new(),
+            datasheet: String::new(),
+            pin_count: 0,
+            unit_count: 2,
+            filters: vec![],
+            associated: vec![],
+            extends: String::new(),
+            is_power: false,
+            source_file: sym_file,
+        });
+        state.select_index(0);
+        assert_eq!(state.selected_unit, 1);
+        assert_eq!(state.preview_unit, 1);
+        let unit1_max_x = state.preview.as_ref().unwrap().bounds[2];
+
+        state.next_unit();
+        assert_eq!(state.selected_unit, 2);
+        assert_eq!(state.preview_unit, 2);
+        let unit2_max_x = state.preview.as_ref().unwrap().bounds[2];
+        assert!(unit2_max_x > unit1_max_x);
+
+        // Re-selecting row 0 resets `selected_unit` to 1 and must refresh the preview back to unit 1.
+        state.select_index(0);
+        assert_eq!(state.selected_unit, 1);
+        assert_eq!(state.preview_unit, 1);
+        assert_eq!(state.preview.as_ref().unwrap().bounds[2], unit1_max_x);
+    }
+
+    #[test]
+    fn symbol_browser_add_skips_libraries_already_loaded() {
+        let make = |lib: &str, name: &str| SymbolSummary {
+            lib_nickname: lib.into(),
+            name: name.into(),
+            lib_id: format!("{lib}:{name}"),
+            reference: "U".into(),
+            value: name.into(),
+            footprint: String::new(),
+            description: String::new(),
+            keywords: String::new(),
+            datasheet: String::new(),
+            pin_count: 2,
+            unit_count: 1,
+            filters: vec![],
+            associated: vec![],
+            extends: String::new(),
+            is_power: false,
+            source_file: PathBuf::from(format!("{lib}.kicad_sym")),
+        };
+        let mut state = SymbolBrowserState::default();
+        state.libraries = vec![
+            SymbolLibrarySource {
+                nickname: "Pinned".into(),
+                path: PathBuf::from("Pinned.kicad_sym"),
+                is_project: false,
+            },
+            SymbolLibrarySource {
+                nickname: "Other".into(),
+                path: PathBuf::from("Other.kicad_sym"),
+                is_project: false,
+            },
+        ];
+        // Pinned was already scanned synchronously; a late background batch contains both
+        // Pinned (duplicate) and Other (two symbols, both kept).
+        state.add(vec![make("Pinned", "A")]);
+        state.add(vec![
+            make("Pinned", "A"),
+            make("Other", "B1"),
+            make("Other", "B2"),
+        ]);
+        let ids: Vec<&str> = state.filtered(10).into_iter().map(|s| s.lib_id.as_str()).collect();
+        assert_eq!(ids, ["Other:B1", "Other:B2", "Pinned:A"]);
+    }
+
+    #[test]
+    fn symbol_browser_queues_uncovered_libraries_while_scan_is_in_flight() {
+        let dir = tempfile::tempdir().unwrap();
+        let write_sym = |file: &Path, name: &str| {
+            std::fs::write(
+                file,
+                format!(
+                    "(kicad_symbol_lib (version 20241209) (generator \"kicad_symbol_editor\")\n  (symbol \"{name}\"\n    (property \"Reference\" \"U\" (at 0 0 0))\n    (property \"Value\" \"{name}\" (at 0 0 0))\n  )\n)\n"
+                ),
+            )
+            .unwrap();
+        };
+        let proj_foo = dir.path().join("proj_foo.kicad_sym");
+        let global_foo = dir.path().join("global_foo.kicad_sym");
+        let global_other = dir.path().join("global_other.kicad_sym");
+        let global_empty = dir.path().join("global_empty.kicad_sym");
+        write_sym(&proj_foo, "ProjPart");
+        write_sym(&global_foo, "GlobalFooPart");
+        write_sym(&global_other, "OtherPart");
+        std::fs::write(&global_empty, "(kicad_symbol_lib (version 20241209))\n").unwrap();
+
+        let mut state = SymbolBrowserState::default();
+        // Open with Project A shadowing global `Foo`, leaving `Other` and `Empty` for background scan.
+        let (id1, batch1) = state.load_discovered(
+            vec![
+                SymbolLibrarySource { nickname: "Foo".into(), path: proj_foo.clone(), is_project: true },
+                SymbolLibrarySource { nickname: "Other".into(), path: global_other.clone(), is_project: false },
+                SymbolLibrarySource { nickname: "Empty".into(), path: global_empty.clone(), is_project: false },
+            ],
+            BTreeSet::new(),
+        );
+        assert!(state.reading);
+        assert_eq!(
+            batch1.iter().map(|l| l.nickname.as_str()).collect::<Vec<_>>(),
+            ["Other", "Empty"]
+        );
+
+        // Before batch1 finishes, reopen without the project `Foo` override: global `Foo` is
+        // uncovered and must be returned for scanning while `Other`/`Empty` stay deduplicated.
+        let (id2, batch2) = state.load_discovered(
+            vec![
+                SymbolLibrarySource { nickname: "Foo".into(), path: global_foo.clone(), is_project: false },
+                SymbolLibrarySource { nickname: "Other".into(), path: global_other.clone(), is_project: false },
+                SymbolLibrarySource { nickname: "Empty".into(), path: global_empty.clone(), is_project: false },
+            ],
+            BTreeSet::new(),
+        );
+        assert!(state.reading);
+        assert_eq!(
+            batch2.iter().map(|l| l.nickname.as_str()).collect::<Vec<_>>(),
+            ["Foo"]
+        );
+
+        // batch1 completes (including empty library): `Foo` is still pending so `reading` stays true.
+        let syms1 = scan(&batch1);
+        state.finish_scan(id1, &batch1, syms1);
+        assert!(state.reading);
+
+        // batch2 completes: all pending scans are done, both global `Foo` and `Other` are visible once.
+        let syms2 = scan(&batch2);
+        state.finish_scan(id2, &batch2, syms2);
+        assert!(!state.reading);
+        let ids: Vec<&str> = state.filtered(10).into_iter().map(|s| s.lib_id.as_str()).collect();
+        assert_eq!(ids, ["Foo:GlobalFooPart", "Other:OtherPart"]);
+
+        // Three-open stale-batch control: start global Foo (old), switch to project Foo, then
+        // reopen global Foo (new) before the first batch arrives. Delivering the stale batch
+        // first must keep `reading == true` and must not replace `Foo:NewPart`.
+        let mut stale = SymbolBrowserState::default();
+        write_sym(&global_foo, "OldPart");
+        let (s1, b1) = stale.load_discovered(
+            vec![SymbolLibrarySource { nickname: "Foo".into(), path: global_foo.clone(), is_project: false }],
+            BTreeSet::new(),
+        );
+        let old_syms = scan(&b1);
+        let _ = stale.load_discovered(
+            vec![SymbolLibrarySource { nickname: "Foo".into(), path: proj_foo.clone(), is_project: true }],
+            BTreeSet::new(),
+        );
+        write_sym(&global_foo, "NewPart");
+        let (s2, b2) = stale.load_discovered(
+            vec![SymbolLibrarySource { nickname: "Foo".into(), path: global_foo.clone(), is_project: false }],
+            BTreeSet::new(),
+        );
+        assert_ne!(s1, s2);
+        let new_syms = scan(&b2);
+        stale.finish_scan(s1, &b1, old_syms);
+        assert!(stale.reading);
+        assert!(stale.filtered(10).is_empty());
+        stale.finish_scan(s2, &b2, new_syms);
+        assert!(!stale.reading);
+        let ids: Vec<&str> = stale.filtered(10).into_iter().map(|s| s.lib_id.as_str()).collect();
+        assert_eq!(ids, ["Foo:NewPart"]);
     }
 }

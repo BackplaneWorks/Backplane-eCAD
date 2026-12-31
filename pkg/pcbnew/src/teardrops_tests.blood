@@ -201,3 +201,34 @@ test "priority ranking keeps teardrops in creation order across layers and area 
     assert drops[2].uuid=="c" && drops[2].priority==30000
     assert drops[3].uuid=="a" && drops[3].priority==30002
 }
+
+test "the flanks follow the round ends of a turned pad, as in KiCad 11" {
+    let drops = "(teardrops (best_length_ratio 0.5) (max_length 1) (best_width_ratio 1) (max_width 2) (curved_edges yes) (filter_ratio 0.9) (enabled yes) (allow_two_segments yes) (prefer_zone_connections no))"
+    let copper = r#"(footprint "x" (layer "F.Cu") (at 8 8) (pad "1" smd oval (at 0 0 30) (size 3 1.4) (layers "F.Cu") (net "A") DROPS))
+        (segment (start 8 8) (end 13 10) (width 0.3) (layer "F.Cu") (net "A"))
+        (footprint "x" (layer "F.Cu") (at 20 8) (pad "1" smd roundrect (at 0 0 30) (size 3 1.4) (layers "F.Cu") (roundrect_rratio 0.4) (net "A") DROPS))
+        (segment (start 20 8) (end 25 10) (width 0.3) (layer "F.Cu") (net "A"))"#.replace("DROPS", drops)
+    // Saved by the KiCad 11 nightly 3186da1fc1.
+    assert same(copper, [
+        "F.Cu 19999071,7999629 20055627,8776174 20223347,8701117 20436351,8647997 20693234,8623062 20979286,8632716 21123917,8651688 21256654,8678674 21421247,8730053 21532664,8451510 21463675,8403083 21409774,8316083 21377165,8185311 21376966,8012227 21417819,7813204",
+        "F.Cu 7999071,7999629 8055627,8776174 8223347,8701117 8436351,8647997 8693234,8623062 8979286,8632716 9123917,8651688 9256654,8678674 9421247,8730053 9532664,8451510 9454101,8399044 9386681,8305135 9340767,8169890 9329683,8088981 9328190,8001290 9337024,7909198 9357001,7812376 9362793,7791194",
+    ])
+}
+
+test "teardrops of items with counted-up ids each have a name and a mask name of their own" {
+    let copper = ""
+    // 10 with 11, 12 with 13 and 14 with 15 all come to the same name.
+    for k in 0..3 {
+        let x = 10 + k * 10
+        let pad = "00000000-0000-4000-8000-0000000000${10 + 2 * k}"
+        let track = "00000000-0000-4000-8000-0000000000${11 + 2 * k}"
+        copper = "$copper (via (at $x 10) (size 1.6) (drill 0.6) (layers \"F.Cu\" \"B.Cu\") (net \"N\") (uuid \"$pad\") (teardrops (best_length_ratio 0.5) (max_length 1) (best_width_ratio 1) (max_width 2) (filter_ratio 0.9) (enabled yes))) (segment (start $x 10) (end ${x + 5} 10) (width 0.3) (layer \"F.Cu\") (net \"N\") (uuid \"$track\"))"
+    }
+    let b = pcbnew.board.parse("(kicad_pcb (version 20260513) (general (thickness 1.6)) (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal)) (setup) $copper)")?
+    let rules = pcbnew.rules.prepare(mut b, "", "")
+    let drops = pcbnew.teardrops.make(b, rules)
+    assert drops.len() == 3
+    let names: Set<str> = Set.new()
+    for d in drops { names.insert(d.uuid.clone()); names.insert(pcbnew.teardrops.mask_name(d.uuid)) }
+    assert names.len() == 6
+}

@@ -22,6 +22,7 @@ pub struct BoardOptions {
     pub back_popups: bool = true
     pub version: str = ""
     pub theme: str = ""
+    pub unspecified_colors: bool = false
     /// KiCad's settings folder.
     pub config: str = ""
     /// The folder of KiCad's plugin manager, which can hold colour themes.
@@ -215,11 +216,26 @@ struct Thing {
     on: Mask
 }
 
+@derive(Copy)
+struct PlotAxes { x: f64 = 1.0, y: f64 = 1.0 }
+
+fn PlotAxes.mean(s: PlotAxes) -> f64 { (s.x + s.y) * 0.5 }
+fn PlotAxes.unit(s: PlotAxes) -> bool { s.x == 1.0 && s.y == 1.0 }
+
+// KiCad projects the footprint scale onto the two pad axes.
+fn PlotAxes.rotated(s: PlotAxes, angle: f64) -> PlotAxes {
+    if s.x == s.y { return s }
+    let v = spin(PF { x: 1.0, y: 0.0 }, angle)
+    let (xx, yy) = (v.x * v.x, v.y * v.y)
+    PlotAxes { x: s.x * xx + s.y * yy, y: s.x * yy + s.y * xx }
+}
+
 struct Part {
     node: u64
     at: P
     angle: f64
     scale: f64 = 1.0
+    axes: PlotAxes = PlotAxes {}
     back: bool
     dnp: bool
     own: Mask
@@ -244,7 +260,7 @@ pub struct BoardPlot {
     version: u64
     drawings: Vec<Thing>
     parts: Vec<Part>
-    item_scale: Map<u64, f64> = Map.new()
+    item_scale: Map<u64, PlotAxes> = Map.new()
     /// The board as the properties and net classes of its parts are looked up, where a text asks for one.
     known: Option<pcbnew.board.Board>
     tracks: Vec<Thing>
@@ -348,9 +364,11 @@ fn BoardPlot.read_part(mut b: BoardPlot, i: u64) fails { Unsupported } {
         if s != NOWHERE {
             let sx = b.d.real(s, 0)
             let sy = b.d.real(s, 1)
-            let cap = if sx > sy { sx } else { sy }
-            if sx <= 0.0 || sy <= 0.0 || std.f64.abs(sx - sy) > 0.000000001 * cap { fail Unsupported { what: "scaled footprint" } }
-            p.scale = sx
+            // KiCad repairs each invalid transform axis separately when loading a footprint.
+            if !std.f64.is_finite(sx) || sx <= 0.0 { sx = 1.0 }
+            if !std.f64.is_finite(sy) || sy <= 0.0 { sy = 1.0 }
+            p.axes = PlotAxes { x: sx, y: sy }
+            p.scale = p.axes.mean()
         }
     }
     let own = b.d.kid(i, "private_layers")
@@ -372,14 +390,11 @@ fn BoardPlot.read_part(mut b: BoardPlot, i: u64) fails { Unsupported } {
         if !b.d.n[now].list { continue }
         let kind = b.d.name(now)
         if silent_in_part(kind) { continue }
-        if p.scale != 1.0 {
-            if kind == "table" || kind == "drill_chart" || kind == "stackup_table" || kind == "barcode" || kind == "dimension" {
-                fail Unsupported { what: "scaled footprint" }
-            }
-            if kind == "pad" && (b.d.word(now, 2) == "custom" || b.has_custom_stack(now)) {
-                fail Unsupported { what: "scaled footprint" }
-            }
-            if !is_text_box(kind) { b.item_scale.insert(now, p.scale) }
+        // Barcodes and dimensions are stored in board coordinates. Table cells
+        // and text boxes get their transformed frame from frame_of.
+        if !p.axes.unit() && (kind == "property" || kind == "fp_text" || kind == "pad") {
+            let axes = if kind == "pad" { p.axes.rotated(b.d.real(b.d.kid(now, "at"), 2) - p.angle) } else { p.axes }
+            b.item_scale.insert(now, axes)
         }
         let item = Thing { node: now, on: b.d.layers(now, b.copper) }
         // The words of a dimension are a text of the part, and are drawn again with its lines.
@@ -586,7 +601,9 @@ fn board_as_kept_nodes(move text: str, move nodes: Vec<kicad_sexpr.Node>, path: 
     let dash = d.real(d.kid(params, "dashed_line_dash_ratio"), 0)
     let gap = d.real(d.kid(params, "dashed_line_gap_ratio"), 0)
     let version = number(d.string(0, "version")).to_u64()
-    let (theme, lost_theme) = board_theme(options.theme, ThemePlaces { mine: options.config.clone(), installed: options.installed.clone() })
+    let (theme, lost_theme) = if options.unspecified_colors { (unspecified_theme(), "") } else {
+        board_theme(options.theme, ThemePlaces { mine: options.config.clone(), installed: options.installed.clone() })
+    }
     let frame = if options.frame { frame_sheet(sheet, root, dir, options.vars)? } else { kicad_sexpr.Tree.List([]) }
     // The project's own drawing sheet can ask too.
     let on_sheet = if options.frame && !sheet.is_empty() { frame.pretty() } else { "" }
@@ -1338,19 +1355,19 @@ fn BoardPlot.label(b: BoardPlot, i: u64, shown: str, at: P, angle: f64) -> (Labe
 // Width and height of a text's letters. KiCad's own size is 50 mils; a text that has effects but
 // no size there comes from a version whose size was 60.
 fn BoardPlot.text_size(b: BoardPlot, i: u64) -> (i64, i64) {
-    let s = b.scale_of(i)
+    let s = b.axes_of(i)
     let fx = b.d.kid(i, "effects")
-    if fx == NOWHERE { return (scaled(1270000, s), scaled(1270000, s)) }
+    if fx == NOWHERE { return (scaled(1270000, s.x), scaled(1270000, s.y)) }
     let size = b.d.kid(b.d.kid(fx, "font"), "size")
-    if size == NOWHERE { return (scaled_text_val(1524000, s), scaled_text_val(1524000, s)) }
-    (scaled_text_val(b.d.size(size, 1), s), scaled_text_val(b.d.size(size, 0), s))
+    if size == NOWHERE { return (scaled_text_val(1524000, s.x), scaled_text_val(1524000, s.y)) }
+    (scaled_text_val(b.d.size(size, 1), s.x), scaled_text_val(b.d.size(size, 0), s.y))
 }
 
 // The pen a text is drawn with.
 fn BoardPlot.pen_of(b: BoardPlot, i: u64) -> i64 {
     let f = b.d.kid(b.d.kid(i, "effects"), "font")
     let (w, h) = b.text_size(i)
-    let thick = scaled_text_val(b.stored_pen(f), b.scale_of(i))
+    let thick = scaled_text_val(b.stored_pen(f), b.axes_of(i).mean())
     // Only bold text in the stroke font has its pen widened.
     text_pen(thick, w, h, b.d.flag(f, "bold") && (thick <= 1 || b.is_stroked(f)), 0)
 }
@@ -1362,8 +1379,8 @@ fn scaled_text_val(v: i64, s: f64) -> i64 {
     scaled(scaled(near(v.to_f64() / s), s), s)
 }
 
-fn BoardPlot.scale_of(b: BoardPlot, i: u64) -> f64 {
-    if b.item_scale.is_empty() { 1.0 } else { b.item_scale.lookup(i) ?? 1.0 }
+fn BoardPlot.axes_of(b: BoardPlot, i: u64) -> PlotAxes {
+    if b.item_scale.is_empty() { PlotAxes {} } else { b.item_scale.lookup(i) ?? PlotAxes {} }
 }
 
 // Mask margin for a pad on `layer` (copper or mask), honouring local overrides and `.kicad_dru` rules.
@@ -1456,27 +1473,16 @@ fn BoardPlot.via_mask_margin(b: BoardPlot, i: u64) -> i64 {
     b.mask_margin
 }
 
-fn BoardPlot.has_custom_stack(b: BoardPlot, i: u64) -> bool {
-    let stack = b.d.kid(i, "padstack")
-    if stack == NOWHERE { return false }
-    let j = stack + 2
-    while j < b.d.n[stack].after {
-        if b.d.n[j].list && b.d.name(j) == "layer" && b.d.string(j, "shape") == "custom" { return true }
-        j = b.d.n[j].after
-    }
-    false
-}
-
 // The size a pad gets when it is made `size` large, and that size in its library, where KiCad keeps it in whole nanometres.
-fn resized_pad(size: P, s: f64) -> (P, P) {
-    if s == 1.0 { return (size, size) }
-    let kept = P { x: near(size.x.to_f64() * (1.0 / s)), y: near(size.y.to_f64() * (1.0 / s)) }
+fn resized_pad(size: P, s: PlotAxes) -> (P, P) {
+    if s.unit() { return (size, size) }
+    let kept = P { x: near(size.x.to_f64() * (1.0 / s.x)), y: near(size.y.to_f64() * (1.0 / s.y)) }
     (scaled_pt(kept, s), kept)
 }
 
 fn scaled(v: i64, s: f64) -> i64 { if s == 1.0 { v } else { near(v.to_f64() * s) } }
 
-fn scaled_pt(p: P, s: f64) -> P { if s == 1.0 { p } else { P { x: near(p.x.to_f64() * s), y: near(p.y.to_f64() * s) } } }
+fn scaled_pt(p: P, s: PlotAxes) -> P { P { x: scaled(p.x, s.x), y: scaled(p.y, s.y) } }
 
 fn BoardPlot.is_stroked(b: BoardPlot, font: u64) -> bool {
     let face = b.d.string(font, "face")
@@ -1491,14 +1497,14 @@ fn BoardPlot.stored_pen(b: BoardPlot, font: u64) -> i64 {
 }
 
 fn Part.world(p: Part, q: P) -> P {
-    let r = spin(if p.scale == 1.0 { real(q) } else { PF { x: q.x.to_f64() * p.scale, y: q.y.to_f64() * p.scale } }, p.angle)
+    let r = spin(if p.axes.unit() { real(q) } else { PF { x: q.x.to_f64() * p.axes.x, y: q.y.to_f64() * p.axes.y } }, p.angle)
     P { x: near(r.x + p.at.x.to_f64()), y: near(r.y + p.at.y.to_f64()) }
 }
 
 /// A point of the board as the part sees it.
 fn Part.local(p: Part, q: P) -> P {
     let r = spin(real(minus(q, p.at)), -p.angle)
-    if p.scale == 1.0 { P { x: near(r.x), y: near(r.y) } } else { P { x: near(r.x / p.scale), y: near(r.y / p.scale) } }
+    if p.axes.unit() { P { x: near(r.x), y: near(r.y) } } else { P { x: near(r.x / p.axes.x), y: near(r.y / p.axes.y) } }
 }
 
 /// Where a text of an older board ends up: it is turned and moved by going to the part's own
@@ -1644,6 +1650,7 @@ fn BoardPlot.outlined_shape(mut b: BoardPlot, mut c: Canvas, i: u64, on: Mask, p
         solid = false
     }
     b.last_width = width
+    if b.becomes_oval(i, part, form) { form = if form == "circle" { "ellipse" } else { "ellipse_arc" } }
     let (first, last) = if b.may_end(i, form, part) { b.endings(i, form)? } else { (Ending {}, Ending {}) }
     let cuts = (first.depth(width), last.depth(width))
     if is_dashed(style) {
@@ -2098,8 +2105,12 @@ fn BoardPlot.hole(b: BoardPlot, i: u64) -> (P, bool) {
     if v.is_empty() { return (if kind == "thru_hole" { P { x: 1, y: 1 } } else { P { x: 0, y: 0 } }, false) }
     // A slot as wide as it is long is a round hole.
     let y = if v.len() > 1 { v[1] } else { v[0] }
-    let s = b.scale_of(i)
-    (P { x: scaled(v[0], s), y: scaled(y, s) }, slot && y != v[0])
+    let s = b.axes_of(i)
+    let size = if slot { scaled_pt(P { x: v[0], y }, s) } else {
+        // A round drill can still be written with two sizes, which the hole marks of a DXF look at.
+        P { x: scaled(v[0], s.mean()), y: scaled(y, s.mean()) }
+    }
+    (size, slot && size.x != size.y)
 }
 
 // Whether a pad has copper on a copper layer it is on.
@@ -2707,7 +2718,7 @@ fn BoardPlot.layer(mut b: BoardPlot, mut c: Canvas, layer: u64) fails { Unsuppor
         }
         if is_copper(layer) { width += b.o.wider }
         if width <= 0 { continue }
-        c.pen.color = b.theme.of(layer)
+        c.pen.color = b.theme.via_ink(layer)
         if c.gerber {
             if mask { c.unmark() } else { c.mark(Tag { role: "ViaPad", net: net_note(b.net_of(t.node), true) }) }
             c.stamp(b.d.spot(t.node, "at"), .Round(width))
@@ -2929,7 +2940,7 @@ test "properties of parts, net classes, and fields a variant sets" {
     }
 }
 
-test "uniformly scaled footprints scale pads, drills, offsets, graphics and texts, and refuse unsupported scales" {
+test "uniformly scaled footprints scale pads, drills, offsets, graphics and texts, and repair invalid axes" {
     provide { std.sys.MemFs() } {
         let head = r#"(kicad_pcb (version 20261031) (generator "pcbnew") (paper "A4")
             (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (5 "F.SilkS" user) (1 "F.Mask" user) (9 "F.Paste" user))
@@ -2942,7 +2953,7 @@ test "uniformly scaled footprints scale pads, drills, offsets, graphics and text
                 (pad "1" smd rect (at -2 0) (size 1 2) (layers "F.Cu" "F.Mask" "F.Paste") (solder_paste_margin 0.05) (solder_paste_margin_ratio -0.1))
                 (pad "2" thru_hole circle (at 2 0) (size 1.5 1.5) (drill oval 0.6 0.8 (offset 0.1 0.2)) (layers "*.Cu" "*.Mask"))
                 (pad "3" smd trapezoid (at 0 2) (size 1.5 1.0) (rect_delta 0 0.2) (layers "F.Cu"))))"#.replace("HEAD", head)
-        let b = board_from(src, "/x.kicad_pcb", BoardOptions {})?
+        let b = board_from(src.clone(), "/x.kicad_pcb", BoardOptions {})?
         assert b.parts.len() == 1 && b.parts[0].scale == 2.0
         assert is_at(b.parts[0].world(P { x: -2000000, y: 0 }), P { x: 46000000, y: 50000000 })
         let f1 = b.face(b.parts[0].pads[0].node, F_CU)
@@ -2954,15 +2965,25 @@ test "uniformly scaled footprints scale pads, drills, offsets, graphics and text
         let f3 = b.face(b.parts[0].pads[2].node, F_CU)
         assert is_at(f3.size, P { x: 3000000, y: 2000000 }) && is_at(f3.delta, P { x: 0, y: 200000 })
         assert b.text_size(b.parts[0].texts[0].node) == (2000000, 2000000) && b.pen_of(b.parts[0].texts[0].node) == 300000
-        // Anisotropic, non-positive, and custom-pad scaled footprints stay guarded.
-        let aniso = "$head (footprint \"L:P\" (layer \"F.Cu\") (transform (translate 0 0) (rotate 0) (scale 2 1.5))))"
-        let neg = "$head (footprint \"L:P\" (layer \"F.Cu\") (transform (translate 0 0) (rotate 0) (scale -2 -2))))"
-        let zero_y = "$head (footprint \"L:P\" (layer \"F.Cu\") (transform (translate 0 0) (rotate 0) (scale 0.0000000005 0))))"
-        let cust = "$head (footprint \"L:P\" (layer \"F.Cu\") (transform (translate 0 0) (rotate 0) (scale 2 2)) (pad \"1\" smd custom (at 0 0) (size 1 1) (layers \"F.Cu\"))))"
-        assert (try board_from(aniso, "/a.kicad_pcb", BoardOptions {})).is_err()
-        assert (try board_from(neg, "/b.kicad_pcb", BoardOptions {})).is_err()
-        assert (try board_from(zero_y, "/z.kicad_pcb", BoardOptions {})).is_err()
-        assert (try board_from(cust, "/c.kicad_pcb", BoardOptions {})).is_err()
+        // Invalid axes revert to 1. A valid unequal axis must not silently disappear.
+        for axes in ["-2 -2", "1 0", "0 1", "0 -2"] {
+            let repaired = board_from(src.replace("(scale 2 2)", "(scale $axes)"), "/fixed.kicad_pcb", BoardOptions {})?
+            assert repaired.parts[0].scale == 1.0
+            let id = repaired.parts[0].pads[1].node
+            assert repaired.face(id, F_CU).size.x == 1500000
+            assert repaired.hole(id).0.x == 600000
+        }
+        let a = board_from(src.replace("(scale 2 2)", "(scale 2 0)"), "/a.kicad_pcb", BoardOptions {})?
+        assert is_at(a.face(a.parts[0].pads[0].node, F_CU).size, P { x: 2000000, y: 2000000 })
+        let round = a.parts[0].pads[1].node
+        assert is_at(a.face(round, F_CU).size, P { x: 2250000, y: 2250000 })
+        assert is_at(a.face(round, F_CU).offset, P { x: 200000, y: 200000 })
+        assert is_at(a.hole(round).0, P { x: 1200000, y: 800000 })
+        let turned = src.replace("(scale 2 2)", "(scale 2 1)").replace("(at -2 0)", "(at -2 0 90)")
+            .replace("drill oval 0.6 0.8", "drill 0.6")
+        let t = board_from(turned, "/turned.kicad_pcb", BoardOptions {})?
+        assert is_at(t.face(t.parts[0].pads[0].node, F_CU).size, P { x: 1000000, y: 4000000 })
+        assert is_at(t.hole(t.parts[0].pads[1].node).0, P { x: 900000, y: 900000 })
     }
 }
 
@@ -2980,5 +3001,72 @@ test "back-side pad numbers use the front land for the size limit" {
         b.pad_number(mut c, 0, 0, B_FAB)?
         // 0.762 mm × 1.1, divided across three characters and twelve pen widths.
         assert c.pen.width == 23283
+    }
+}
+
+test "custom pad anchors and primitives scale once on each copper layer" {
+    provide { std.sys.MemFs() } {
+        let src = r#"(kicad_pcb (version 20261031) (generator "pcbnew")
+            (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+            (footprint "L:P" (layer "F.Cu") (transform (translate 10 10) (rotate 0) (scale 2 2))
+                (pad "1" thru_hole custom (at 1 0) (size 1 1) (drill 0.3) (layers "*.Cu")
+                    (options (clearance outline) (anchor rect))
+                    (primitives (gr_poly (pts (xy 0 0) (xy 2 0) (xy 2 0.25) (xy 0 0.25)) (width 0) (fill yes)))
+                    (padstack (mode custom) (layer "B.Cu" (shape custom) (size 1 1)
+                        (options (clearance outline) (anchor rect))
+                        (primitives (gr_poly (pts (xy 0 0) (xy 3 0) (xy 3 0.25) (xy 0 0.25)) (width 0) (fill yes))))))))"#
+        let full = src.replace("(scale 2 2)", "(scale 1 1)").replace("(at 1 0)", "(at 2 0)")
+            .replace("(size 1 1)", "(size 2 2)").replace("(drill 0.3)", "(drill 0.6)")
+            .replace("(xy 2 ", "(xy 4 ").replace("(xy 3 ", "(xy 6 ").replace(" 0.25)", " 0.5)")
+        let b = board_from(src, "/custom.kicad_pcb", BoardOptions {})?
+        let plain = board_from(full, "/plain.kicad_pcb", BoardOptions {})?
+        for layer in [F_CU, B_CU] {
+            let area = PolySet.new()
+            b.pad_polys(0, 0, layer, 0, mut area)?
+            assert area.polys.len() == 1
+            let bounds = box_around(area.polys[0][0])
+            // pad_grown expands custom copper by the polygon approximation error on each edge.
+            assert bounds.x == 11000000 - b.error && bounds.y == 9000000 - b.error
+            assert bounds.h == 2000000 + 2 * b.error
+            assert bounds.w == (if layer == F_CU { 5000000i64 } else { 7000000i64 }) + 2 * b.error
+            let expected = PolySet.new()
+            plain.pad_polys(0, 0, layer, 0, mut expected)?
+            assert expected.polys.len() == 1 && expected.polys[0].len() == 1 && area.polys[0].len() == 1
+            assert area.polys[0][0].len() == expected.polys[0][0].len()
+            for j in 0..area.polys[0][0].len() {
+                assert is_at(area.polys[0][0][j], expected.polys[0][0][j])
+            }
+        }
+        assert b.hole(b.parts[0].pads[0].node).0.x == 600000
+    }
+}
+
+test "scaled table frames follow footprint axes while barcode and dimension use board positions" {
+    provide { std.sys.MemFs() } {
+        let src = r#"(kicad_pcb (version 20261031) (generator "pcbnew")
+            (layers (0 "F.Cu" signal) (5 "F.SilkS" user))
+            (footprint "label" (layer "F.Cu") (transform (translate 10 20) (rotate 0) (scale 2 3))
+                (table (layer "F.SilkS") (column_count 1) (border (external yes) (header no) (stroke (width 0.1) (type solid)))
+                    (column_widths 5) (row_heights 3) (cells (table_cell "a" (start 0 0) (end 5 3)
+                    (margins 0.2 0.2 0.2 0.2) (layer "F.SilkS") (effects (font (size 1 1))))))
+                (barcode (at 40 50 0) (layer "F.SilkS") (size 6 6) (text "ABC") (type qr) (hide yes))
+                (dimension (type aligned) (layer "F.SilkS") (pts (xy 1 2) (xy 9 2)) (height 1)
+                    (format (units 2) (units_format 1) (precision 2))
+                    (style (thickness 0.1) (arrow_length 1) (text_position_mode 0) (extension_height 0.5) (extension_offset 0)))))"#
+        let b = board_from(src, "/labels.kicad_pcb", BoardOptions {})?
+        let table = b.parts[0].shapes[0].node
+        let lines = b.table_lines(table, 0)?
+        assert lines.len() == 4
+        let corners: Vec<P> = []
+        for line in lines { corners.push(line.0); corners.push(line.1) }
+        let frame = box_around(corners)
+        assert frame.x == 10000000 && frame.y == 20000000
+        assert frame.w == 10000000 && frame.h == 9000000
+        let code = b.barcode_box(b.parts[0].shapes[1].node, 0)?
+        assert code.x + code.w / 2 == 40000000 && code.y + code.h / 2 == 50000000
+        let dim = b.parts[0].shapes[2].node
+        assert b.dimension_text(dim).contains("8.00")
+        let page = b.page([[F_SILK]], "F.SilkS", 1, 1)?
+        assert !page.ops.is_empty()
     }
 }

@@ -32,6 +32,7 @@ priv struct SchComp {
     dnp: bool
     exclude_from_bom: bool
     exclude_from_sim: bool
+    exclude_from_pos: bool
     exclude_from_board: bool
     fp_filters: Vec<str>
     fields: Vec<(str, str)>
@@ -62,6 +63,7 @@ priv struct PcbFp {
     dnp: bool
     exclude_from_bom: bool
     exclude_from_sim: bool
+    exclude_from_pos: bool
     fields: Map<str, str>
     pads: Vec<PcbPad>
     // Numbers of all pads, those that take part in nets or not.
@@ -167,7 +169,7 @@ priv fn parse_netlist(src: str, variant: str) -> Vec<SchComp> {
                     if nodes[c].list && node_head(src, nodes, c) == "comp" {
                         let sc = SchComp {
                             ref_des: "", value: "", fpid: "",
-                            dnp: false, exclude_from_bom: false, exclude_from_sim: false, exclude_from_board: false,
+                            dnp: false, exclude_from_bom: false, exclude_from_sim: false, exclude_from_pos: false, exclude_from_board: false,
                             fp_filters: [], fields: [], pins: Map.new(), nets: [], stacked: false,
                         }
                         let varied: Option<u64> = .None
@@ -203,6 +205,7 @@ priv fn parse_netlist(src: str, variant: str) -> Vec<SchComp> {
                                     if pname == "dnp" { sc.dnp = true }
                                     else if pname == "exclude_from_bom" { sc.exclude_from_bom = true }
                                     else if pname == "exclude_from_sim" { sc.exclude_from_sim = true }
+                                    else if pname == "exclude_from_pos_files" { sc.exclude_from_pos = true }
                                     else if pname == "exclude_from_board" { sc.exclude_from_board = true }
                                     else if pname == "ki_fp_filters" { sc.fp_filters = split_filters(pval) }
                                     // Other properties may come from the sheet. Only
@@ -318,6 +321,7 @@ priv fn vary(mut sc: SchComp, src: str, nodes: [kicad_sexpr.Node], v: u64) {
             if name == "dnp" { sc.dnp = on }
             else if name == "exclude_from_bom" { sc.exclude_from_bom = on }
             else if name == "exclude_from_sim" { sc.exclude_from_sim = on }
+            else if name == "exclude_from_pos_files" { sc.exclude_from_pos = on }
         } else if head == "fields" {
             let f = k + 2
             while f < nodes[k].after {
@@ -358,7 +362,7 @@ priv fn parse_pcb_footprints(src: str) -> Vec<PcbFp> {
                 node: j,
                 ref_des: "", value: "", fpid: move fpid, uuid: "",
                 x_mm: 0.0, y_mm: 0.0,
-                board_only: false, dnp: false, exclude_from_bom: false, exclude_from_sim: false,
+                board_only: false, dnp: false, exclude_from_bom: false, exclude_from_sim: false, exclude_from_pos: false,
                 fields: Map.new(), pads: [], numbers: Set.new(),
             }
             // KiCad creates both mandatory fields even in legacy footprints.
@@ -391,6 +395,7 @@ priv fn parse_pcb_footprints(src: str) -> Vec<PcbFp> {
                                 else if flag == "dnp" { fp.dnp = true }
                                 else if flag == "exclude_from_bom" { fp.exclude_from_bom = true }
                                 else if flag == "exclude_from_sim" { fp.exclude_from_sim = true }
+                                else if flag == "exclude_from_pos_files" { fp.exclude_from_pos = true }
                             }
                             a = nodes[a].after
                         }
@@ -564,6 +569,7 @@ priv fn read_out(mut fps: Vec<PcbFp>, b: pcbnew.board.Board) {
         fps[i].dnp = own.dnp
         fps[i].exclude_from_bom = own.variant_bom ?? own.no_bom
         fps[i].exclude_from_sim = own.variant_sim ?? own.no_sim
+        fps[i].exclude_from_pos = own.variant_pos ?? own.no_pos
         // KiCad compares these as written, escapes and all.
         for o in own.overrides { fps[i].fields.insert(o.0.clone(), o.1.clone()) }
     }
@@ -748,6 +754,16 @@ priv fn compare(fps: Vec<PcbFp>, netlist_text: str, severities: Map<str, str>, v
                     items: [fp.uuid.clone()],
                 })
             }
+            // Compared from KiCad 11 on.
+            if comp.exclude_from_pos != fp.exclude_from_pos {
+                findings.push(Finding {
+                    code: "footprint_symbol_mismatch",
+                    severity: par_sev.clone(),
+                    message: "Footprint attributes don't match symbol: 'Exclude from position files' settings differ",
+                    x_mm: fp.x_mm, y_mm: fp.y_mm,
+                    items: [fp.uuid.clone()],
+                })
+            }
         }
 
         // 2b. Footprint filter parity
@@ -911,6 +927,8 @@ test "parity preserves tstamp participants and the first net of a repeated refer
       (nets (net (name "A") (node (ref "R1") (pin "1")))
             (net (name "A_1") (node (ref "R1") (pin "1")))))"#
     let found = check(pcb, net, Map.new())
-    assert found.len() == 1
-    assert found[0].code == "net_conflict" && found[0].items[0] == "pad"
+    // The first of the two symbols counts, which is left out of the position files as the part is not.
+    assert found.len() == 2
+    assert found[0].message.contains("'Exclude from position files'") && found[0].items[0] == "part"
+    assert found[1].code == "net_conflict" && found[1].items[0] == "pad"
 }

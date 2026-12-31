@@ -196,7 +196,7 @@ pub(super) fn fits(n: &Sexpr, version: i64) -> R<()> {
     let thieving = n.key() == "zone" && (mode(n) == THIEVING || n.at(&["fill", "thieving"]).is_some());
     if thieving && version < THIEVING_SINCE { Err(OLDER.into()) } else { Ok(()) }
 }
-const OLDER: &str = "This board's file is from before copper thieving. Save it in the newest KiCad first";
+const OLDER: &str = "This board's file is from before copper thieving. Use Upgrade File Format first";
 
 /// Puts the zone on these layers. `all` are those of the board, in the order in which KiCad lists them.
 pub(super) fn lay(n: &mut Sexpr, mut on: Vec<String>, all: &[String]) -> R<()> {
@@ -405,6 +405,41 @@ pub(super) fn set(n: &mut Sexpr, key: &str, value: &str, all: &[String], version
         }
     }
     Ok(true)
+}
+
+/// What Board Setup has for new zones beside the four figures of the tool, which are in the zone already.
+/// `solid` is the person's own choice for the pads. What the zone or the file cannot have is left out.
+pub(super) fn follow(n: &mut Sexpr, defaults: &serde_json::Value, solid: bool, version: i64) {
+    let usual = &defaults["zones"];
+    let figure = |key: &str| usual[key].as_f64().map(|v| v.to_string());
+    let word = |key: &str, words: &[&str]| usual[key].as_u64().and_then(|i| words.get(i as usize)).map(|w| (*w).to_owned());
+    // KiCad's file has no word for a hidden outline either.
+    let shown = word("border_display_style", &["line", "fully hatched", "hatched edge", "line"]);
+    let mut all = vec![("Outline display", shown), ("Outline hatch pitch", figure("border_hatch_pitch"))];
+    if n.get("keepout").is_none() {
+        all.push(("Corner smoothing", word("corner_smoothing", &["none", "chamfer", "fillet"])));
+        all.push(("Corner radius", figure("corner_radius")));
+        all.push(("Remove islands", word("remove_islands", &["always", "never", "below area limit"])));
+        all.push(("Minimum island area", figure("min_island_area")));
+        if mode(n) != THIEVING {
+            let pads = usual["pad_connection"].as_u64().filter(|_| !solid).and_then(|i| [Some("no"), None, None, Some("thru_hole_only")].get(i as usize).copied().flatten());
+            if let (Some(pads), Some(c)) = (pads, n.get_mut("connect_pads")) {
+                c.items_mut().insert(1, atom(pads));
+            }
+            all.push(("Fill mode", word("fill_mode", &[SOLID, HATCH, THIEVING])));
+            all.push(("Hatch width", figure("hatch_thickness")));
+            all.push(("Hatch gap", figure("hatch_gap")));
+            all.push(("Hatch orientation", figure("hatch_orientation")));
+            all.push(("Hatch smoothing effort", figure("hatch_smoothing_level")));
+            all.push(("Hatch smoothing amount", figure("hatch_smoothing_value")));
+        }
+    }
+    let on = layers(n);
+    for (key, value) in all {
+        if let Some(value) = value {
+            _ = set(n, key, &value, &on, version);
+        }
+    }
 }
 
 #[cfg(test)]

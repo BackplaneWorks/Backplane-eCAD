@@ -175,7 +175,7 @@ fn flat_arcs_become_curves_that_follow_them() {
 #[test]
 #[ignore = "KB_DRAWING with a DXF or SVG file"]
 fn a_real_drawing_opens() {
-    for path in std::env::var("KB_DRAWING").expect("KB_DRAWING").split(':') {
+    for path in crate::test_files::listed("KB_DRAWING").iter().map(String::as_str) {
         let from = std::time::Instant::now();
         match Drawing::open(path.as_ref(), 1.) {
             Ok(d) => {

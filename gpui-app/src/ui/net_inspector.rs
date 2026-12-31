@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use gpui::{MouseButton, SharedString, div, prelude::*, px, uniform_list};
 
-use crate::engine::{NetRow, net_shown};
+use crate::engine::{LengthUnit, NetRow, net_shown};
 use crate::theme::Theme;
 use crate::ui::{Icon, PanelId, UiAction, UiCallback, format_coord, icon, tooltip};
 
@@ -144,10 +144,18 @@ fn by_name(a: &str, b: &str) -> std::cmp::Ordering {
     x.len().cmp(&y.len()).then_with(|| a.cmp(b))
 }
 
+pub fn format_net_length(v: f64, unit: LengthUnit) -> String {
+    if v > 0. {
+        format_coord(v, unit)
+    } else {
+        "-".into()
+    }
+}
+
 pub fn render_net_inspector(
     state: &NetInspectorState,
     highlighted: Option<&str>,
-    mils: bool,
+    unit: LengthUnit,
     theme: &Theme,
     on_action: &UiCallback,
 ) -> impl IntoElement + use<> {
@@ -233,7 +241,7 @@ pub fn render_net_inspector(
                     .hover(move |s| s.bg(t.hover()))
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| on(action.clone(), window, cx))
                     .children(NetColumn::ALL.map(|c| {
-                        let mm = |v: f64| if v > 0. { format_coord(v, mils) } else { "-".into() };
+                        let mm = |v: f64| format_net_length(v, unit);
                         let (text, color) = match c {
                             Name => (net_shown(&r.name), t.text()),
                             Class => (r.class.clone(), t.dim()),
@@ -367,5 +375,14 @@ mod tests {
         assert!(s.typing && s.filter.is_empty() && names(&s).len() == 4);
         s.key("escape", None);
         assert!(!s.typing);
+    }
+
+    #[test]
+    fn net_length_formats_mm_mil_and_in() {
+        assert_eq!(format_net_length(0.0, LengthUnit::Mm), "-");
+        assert_eq!(format_net_length(0.0, LengthUnit::In), "-");
+        assert_eq!(format_net_length(25.4, LengthUnit::Mm), "25.400 mm");
+        assert_eq!(format_net_length(25.4, LengthUnit::Mil), "1000.00 mil");
+        assert_eq!(format_net_length(25.4, LengthUnit::In), "1.0000 in");
     }
 }

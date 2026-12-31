@@ -15,7 +15,7 @@ import sys
 import tempfile
 
 KICAD = os.path.expanduser(os.environ.get(
-    'KICAD_CLI', '~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli'))
+    'KICAD_CLI', '~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5/bin/kicad-cli'))
 DEMOS = os.path.join(os.path.dirname(os.path.dirname(KICAD)), 'share/kicad/demos')
 LAYERS = 'F.Cu,F.SilkS,F.Mask,F.Fab,F.CrtYd,Edge.Cuts,B.Cu,B.SilkS,Dwgs.User'
 MOST = 20_000_000

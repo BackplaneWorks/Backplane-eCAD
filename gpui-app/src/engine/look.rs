@@ -89,6 +89,8 @@ pub(super) struct Looks {
     pub(super) redrawn: bool,
     dash: f64,
     gap: f64,
+    /// How wide a dot is that has no size of its own. `None` if such dots are not drawn.
+    dot: Option<f64>,
 }
 
 /// A net class pattern as KiCad reads it: `*` and `?` for the whole name, or else an expression.
@@ -494,17 +496,22 @@ impl Looks {
         let word = |v: &Value| v.as_str().unwrap_or_default().to_owned();
         let mut classes = vec![];
         for c in net["classes"].as_array().into_iter().flatten() {
+            let name = word(&c["name"]);
             let class = Class {
-                color: c["schematic_color"].as_str().and_then(css),
+                // KiCad keeps a colour that `Default` has from an old version, but does not use it.
+                color: c["schematic_color"].as_str().and_then(css).filter(|_| name != "Default"),
                 style: c["line_style"].as_u64().map(|s| s as u8),
                 wire: mils(c, "wire_width"),
                 bus: mils(c, "bus_width"),
             };
-            let name = word(&c["name"]);
             classes.push(((name == "Default", c["priority"].as_i64().unwrap_or(i64::MAX), name), class));
         }
         classes.sort_by(|a, b| a.0.cmp(&b.0));
         self.classes = classes.into_iter().map(|((_, _, name), class)| (name, class)).collect();
+        // The choices in Schematic Setup. This goes by `Default`, whatever class the wires are in.
+        let choice = root["schematic"]["drawing"]["junction_size_choice"].as_u64().unwrap_or(3);
+        let times = [0., 1.7, 4., 6., 9., 12.][choice.min(5) as usize];
+        self.dot = (times > 0.).then(|| self.default_class().wire.unwrap_or(LINE) * times);
         let patterns = net["netclass_patterns"].as_array().into_iter().flatten();
         self.patterns = patterns.filter_map(|p| Some((word(&p["netclass"]), pattern(p["pattern"].as_str()?)?))).collect();
         let assigned = net["netclass_assignments"].as_object().into_iter().flatten();
@@ -518,6 +525,17 @@ impl Looks {
         let by_label = self.flags.iter().filter(|(n, _)| n == net).map(|(_, class)| class);
         let of: Vec<&String> = self.assigned.get(net).into_iter().flatten().chain(by_name).chain(by_label).collect();
         self.classes.iter().filter(move |(name, _)| name == "Default" || of.contains(&name))
+    }
+    /// What there is to say of a wire without a net of its own.
+    fn default_class(&self) -> Class {
+        self.classes.iter().find(|c| c.0 == "Default").map(|c| c.1).unwrap_or_default()
+    }
+    /// How wide a dot is on the wire or junction `id`, which may have a size of its own.
+    pub(super) fn dot(&self, id: u64, own: Option<f64>) -> f64 {
+        // A dot of one unit is one that is not to be drawn, also where the file says so.
+        let Some(size) = own.filter(|size| *size >= 0.5e-4).or(self.dot).filter(|size| *size >= 1.5e-4) else { return 1e-4 };
+        let class = self.nets.get(&id).copied().unwrap_or_else(|| self.default_class());
+        size.max(class.wire.unwrap_or(LINE) * 1.7)
     }
     /// What all the classes of a net together say.
     fn class_of(&self, net: &str) -> Class {
@@ -549,7 +567,9 @@ impl Look {
             hatch: hatch::Pattern::read(&kind),
             under: kind == "color",
             words: n.at(&["effects", "font"]).and_then(picked),
-            width: stroke.and_then(|s| s.get("width")?.num(0)).filter(|&w| w > 0.),
+            // That of a junction is its diameter.
+            width: stroke.and_then(|s| s.get("width")).or_else(|| n.get("diameter").filter(|_| n.key() == "junction"))
+                .and_then(|w| w.num(0)).filter(|&w| w > 0.),
             style: style.and_then(|s| ["solid", "dash", "dot", "dash_dot", "dash_dot_dot"].iter().position(|k| *k == s)).map(|k| k as u8),
             raised: n.key() == "text",
         }
@@ -639,13 +659,27 @@ impl Doc {
 
     /// Reads what the sheet gives its own items, and once what its project gives the classes.
     pub(super) fn read_looks(&mut self) -> R<()> {
+        if self.kind == KB_DOC_BOARD {
+            let setup = self.section("setup").ok();
+            let ratio = |key: &str, usual| setup.as_ref().and_then(|s| s.at(&["pcbplotparams", key])?.num(0)).unwrap_or(usual);
+            let now = (ratio("dashed_line_dash_ratio", 12.), ratio("dashed_line_gap_ratio", 3.));
+            if now != (self.looks.dash, self.looks.gap) {
+                (self.looks.dash, self.looks.gap) = now;
+                self.looks.redrawn = true;
+            }
+            return Ok(());
+        }
         if self.kind != KB_DOC_SCHEMATIC {
             return Ok(());
         }
         if self.looks.read.is_none() {
             self.looks.read_project(&self.root_project());
         }
-        let tree = sexpr::parse(&String::from_utf8_lossy(&self.render()?)).map_err(|e| e.to_string())?;
+        let mut tree = sexpr::parse(&String::from_utf8_lossy(&self.render()?)).map_err(|e| e.to_string())?;
+        // Without a copy the units are drawn as the file has them.
+        if self.here.is_some() {
+            self.show_units(&mut tree);
+        }
         let known = |n: &&Sexpr| !matches!(n.key(), "symbol" | "lib_symbols" | "sheet_instances");
         self.looks.areas = tree.all("rule_area").filter_map(|n| uuid_words(&n.at(&["polyline", "uuid"])?.arg(0))).collect();
         self.looks.own = tree.items().iter().filter(known).filter_map(|n| {
@@ -711,16 +745,23 @@ impl Doc {
     }
 
     /// The project file of the schematic that this sheet belongs to.
-    fn root_project(&self) -> Value {
+    pub(super) fn root_project_file(&self) -> Option<PathBuf> {
+        // Two projects may have the same sheet: the one that it is shown in counts. A schematic that has no
+        // project goes by the usual settings, as in KiCad, not by those of a project beside it.
+        if let Some(shown) = &self.place.project_file {
+            return Some(shown.clone()).filter(|p| p.is_file());
+        }
         let own = self.folder.join(format!("{}.kicad_pro", self.project));
-        let read = |p: &Path| serde_json::from_slice(&fs::read(p).ok()?).ok();
-        read(&own).or_else(|| {
+        Some(own).filter(|p| p.is_file()).or_else(|| {
             // A sheet inside: the project beside it, or in the folder above.
             [Some(self.folder.as_path()), self.folder.parent()].into_iter().flatten().find_map(|dir| {
                 let files = dir.read_dir().ok()?.flatten().map(|f| f.path());
-                files.filter(|p| p.extension().is_some_and(|e| e == "kicad_pro")).min().and_then(|p| read(&p))
+                files.filter(|p| p.extension().is_some_and(|e| e == "kicad_pro")).min()
             })
-        }).unwrap_or_default()
+        })
+    }
+    fn root_project(&self) -> Value {
+        self.root_project_file().and_then(|p| serde_json::from_slice(&fs::read(p).ok()?).ok()).unwrap_or_default()
     }
 
     /// Whether any class of the project changes how a wire or bus looks.
@@ -737,6 +778,11 @@ impl Doc {
     /// Whether the wires may be on other nets, or the classes other ones, than they are drawn for.
     pub(super) fn classes_stale(&self) -> bool {
         self.kind == KB_DOC_SCHEMATIC && self.classes_show() && self.looks.read != Some((self.rev, self.here.clone()))
+    }
+
+    /// Keeps the colours there are, so that a sheet whose nets cannot be read is not tried over and over.
+    pub(super) fn give_up_classes(&mut self) {
+        self.looks.read = Some((self.rev, self.here.clone()));
     }
 
     /// Works out again which class each wire has, and draws it so. It takes longer than an edit may,
@@ -812,7 +858,7 @@ impl Doc {
         if self.kind == KB_DOC_BOARD {
             return if p.flags & KB_FLAG_DASHED == 0 { vec![(shape, layer)] } else {
                 let own = self.expression(t).map(|n| Look::read(&n)).unwrap_or_default();
-                dashed(shape, own.style.unwrap_or(1), 12., 3.).into_iter().map(|s| (s, layer)).collect()
+                dashed(shape, own.style.unwrap_or(1), self.looks.dash, self.looks.gap).into_iter().map(|s| (s, layer)).collect()
             };
         }
         if self.kind != KB_DOC_SCHEMATIC {
@@ -877,7 +923,7 @@ impl Doc {
             return items;
         }
         let wired = matches!(t.kind, KB_ITEM_WIRE | KB_ITEM_BUS | KB_ITEM_JUNCTION | KB_ITEM_LABEL);
-        let class = if wired { self.looks.nets.get(&id).copied().unwrap_or_default() } else { Class::default() };
+        let class = if wired { self.looks.nets.get(&id).copied().unwrap_or_else(|| self.looks.default_class()) } else { Class::default() };
         if shape.is_text() {
             let shape = match shape {
                 Shape::Strokes(mut lines, pen, height, words) if own.raised => {
@@ -893,7 +939,13 @@ impl Doc {
         match t.kind {
             // The box around a label keeps the colour of its kind.
             KB_ITEM_LABEL => return vec![(shape, own.words.unwrap_or(layer))],
-            KB_ITEM_JUNCTION => return vec![(shape, own.color.or(class.color).unwrap_or(layer))],
+            KB_ITEM_JUNCTION => {
+                let shape = match shape {
+                    Shape::Circle(at, _, pen) => Shape::Circle(at, self.looks.dot(id, own.width) / 2., pen),
+                    shape => shape,
+                };
+                return vec![(shape, own.color.or(class.color).unwrap_or(layer))];
+            }
             _ => {}
         }
         if p.flags & KB_FLAG_FILLED != 0 {

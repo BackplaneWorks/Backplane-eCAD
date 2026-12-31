@@ -15,8 +15,6 @@ pub struct Violation {
     pub detail: str = ""
     /// Silkscreen that crosses the outline itself and not a drawing of it.
     pub at_outline: bool = false
-    /// Found when the pads were gone through, not the tracks: KiCad reports a pad beside the hole of a via both times.
-    pub by_pad: bool = false
     /// The line in question is the one letters are drawn with.
     pub lettering: bool = false
     /// KiCad's key, such as `clearance`.
@@ -102,6 +100,8 @@ pub struct State {
     yards: pcbnew.boxes.Tree
     /// Castellated pads.
     teeth: Vec<u64>
+    /// Pads on pins marked free, which take the net of a track that touches them.
+    loose_pads: Vec<u64> = []
     pub micro: Vec<u64>
     /// Tracks and vias on nets that are half of a differential pair.
     pub paired: Vec<u64>
@@ -394,6 +394,7 @@ priv fn tables(mut s: State, b: pcbnew.board.Board, old_whole: pcbnew.boxes.Tree
         whole.push(entry(it.bb, i))
         if holed(b, i) { drills.push(entry(b.geo.prims[drill_span(it).first].bb, i)) }
         if it.kind == .Pad && b.pads[it.sub].prop == "pad_prop_castellated" { s.teeth.push(i) }
+        if free_pad(b, i) { s.loose_pads.push(i) }
         if it.kind == .Via && b.vias[it.sub].kind == .Micro { s.micro.push(i) }
         if (it.kind is .Track | .Arc | .Via) && it.net != 0 {
             let mate = s.rules.nets[it.net].mate
@@ -799,13 +800,13 @@ priv fn fill_on(b: pcbnew.board.Board, z: Slot, layer: u64) -> bool {
 }
 
 /// Drops copper from the layers where an unused pad or via ring is removed.
-// A conditional ring cannot prove its own connection. When checking
-// stacked pads/vias, only unconditional copper and drilled holes count.
+/// A ring that may be left out proves no connection, even where a pour keeps it: there the hole alone
+/// tells what touches the item, as in KiCad's flashingFor.
 priv fn contact_span(b: pcbnew.board.Board, i: u64, layer: u64) -> pcbnew.geom.Span {
     let it = b.items[i]
     if it.kind == .Via {
         let v = b.vias[it.sub]
-        if v.remove_unused && !pcbnew.board.has(v.forced,layer) {
+        if v.remove_unused {
             let l = pcbnew.board.stack_order(b,layer)
             if !v.keep_ends || (l > 0 && l+1 < b.copper &&
                 pcbnew.board.has(it.layers,pcbnew.board.stack_layer(b,l-1)) &&
@@ -813,8 +814,7 @@ priv fn contact_span(b: pcbnew.board.Board, i: u64, layer: u64) -> pcbnew.geom.S
         }
     } else if it.kind == .Pad {
         let p = b.pads[it.sub]
-        if p.remove_unused && !pcbnew.board.has(p.forced,layer) &&
-           (!p.keep_ends || (layer != 0 && layer != 2)) { return it.hole }
+        if p.remove_unused && (!p.keep_ends || (layer != 0 && layer != 2)) { return it.hole }
     }
     on_layer(b,i,layer)
 }
@@ -1150,6 +1150,12 @@ priv fn affected_items(s: State, b: pcbnew.board.Board, change: Option<Change>, 
             if b.items[k].net != 0 { run.air.insert(b.items[k].net, true) }
             area = pcbnew.geom.box_union(area, b.items[k].bb)
         }
+    }
+    // A track that comes to or leaves a free pad settles what all copper near the pad is held against.
+    for i in s.loose_pads {
+        if is_hot(run, i) || !pcbnew.geom.box_hits(b.items[i].bb, area) { continue }
+        mark_hot(mut run, i)
+        area = pcbnew.geom.box_union(area, b.items[i].bb)
     }
     let far = std.num.max(std.num.max(s.far.copper, s.far.hole), std.num.max(s.far.drill, s.far.edge))
     far = std.num.max(far, std.num.max(s.far.yard, std.num.max(s.far.silk, 0) + s.swell))
@@ -1668,6 +1674,39 @@ pub fn range(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board,
     }
 }
 
+/// The copper layers whose rules hold for the copper that an item has alike on all its layers: those where it has any
+/// that no wider drill takes away, by their numbers as KiCad 11 goes through them. `first` is where that copper is kept.
+priv fn rule_layers(s: State, b: pcbnew.board.Board, i: u64, first: u64) -> Vec<u64> {
+    let it = b.items[i]
+    let (normal, machined) = if it.kind == .Via { (b.vias[it.sub].normal, b.vias[it.sub].machined) } else { (b.pads[it.sub].normal, b.pads[it.sub].machined) }
+    let out: Vec<u64> = []
+    if normal {
+        let on = it.layers & s.flash[i] & b.enabled & pcbnew.board.ALL_CU
+        for l in 0..64 { if pcbnew.board.has(on, l) && (l == first || !pcbnew.board.has(machined, l)) { out.push(l) } }
+    }
+    if out.is_empty() { out.push(first) }
+    out
+}
+
+/// Holds one size against the rules of several layers and reports the gravest breach, the first of those alike.
+priv fn range_on(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board, kind: str, i: u64, k: pcbnew.rules.Ct, size: i64, layers: [u64]) {
+    let worst: Option<(pcbnew.rules.Found, u64)> = .None
+    let most: u64 = 0
+    for l in layers {
+        let f = pcbnew.rules.find(s.rules, b, k, i, NONE, l)
+        if f.severity == .Ignore || (size >= (f.min ?? size) && size <= (f.max ?? size)) { continue }
+        let grave: u64 = match f.severity {
+            .Error => 3
+            .Warning => 2
+            .Unset => { let g = severity(b, kind); if g == "error" { 3 } else if g == "warning" { 2 } else { 1 } }
+            _ => 1
+        }
+        if grave > most { most = grave; worst = .Some((f, l)) }
+        if most == 3 { break }
+    }
+    if worst is .Some(w) { range(mut log, run, s, b, kind, i, w.0, size, size, b.items[i].at, w.1) }
+}
+
 pub fn low(m: u64) -> u64 {
     for i in 0..64 { if pcbnew.board.has(m, i) { return i } }
     64
@@ -1698,12 +1737,11 @@ priv fn sizes(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board
         }
         if it.kind == .Via {
             for e in stacks(b, i) {
-                let f = pcbnew.rules.find(r, b, .ViaDiameter, i, NONE, e.0)
-                range(mut log, run, s, b, "via_diameter", i, f, e.1, e.1, it.at, e.0)
-                let g = pcbnew.rules.find(r, b, .Annular, i, NONE, e.0)
+                let layers = rule_layers(s, b, i, e.0)
+                range_on(mut log, run, s, b, "via_diameter", i, .ViaDiameter, e.1, layers)
                 let ring = e.1 / 2 - b.vias[it.sub].drill / 2
                 let distance = if ring < 0 { -ring } else { ring }
-                range(mut log, run, s, b, "annular_width", i, g, distance, distance, it.at, e.0)
+                range_on(mut log, run, s, b, "annular_width", i, .Annular, distance, layers)
             }
             let kind = if b.vias[it.sub].kind == .Micro { "microvia_drill_out_of_range" } else { "drill_out_of_range" }
             let d = b.vias[it.sub].drill
@@ -1751,7 +1789,7 @@ priv fn texts(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board
         let at = drawing_anchor(b,i)
         let f = pcbnew.rules.find(r, b, .LineWidth, i, NONE, l)
         if t.border is .Some(pen) { range(mut log, run, s, b, "line_width", i, f, pen, pen, at, l) }
-        if !t.visible { continue }
+        if !t.visible || !on_board(s, b, i) { continue }
         if t.outline_font {
             let minimum = f.min ?? 0
             if f.severity != .Ignore && (s.font_strokes.lookup(i) ?? collapsed(b.geo, t.cache, minimum)) {
@@ -1890,6 +1928,23 @@ priv fn free_pad(b: pcbnew.board.Board, i: u64) -> bool {
     b.nets[it.net].name.contains("unconnected-(")
 }
 
+/// The net a free pad has taken: that of the first track by uuid, of those that touch it and are not on its own net.
+/// It needs no clearance to any copper of that net (KiCad 11), and all others still short with it.
+priv fn taken_by(s: State, b: pcbnew.board.Board, i: u64) -> u64 {
+    let it = b.items[i]
+    let best = NONE
+    for l in 0..s.copper.len() {
+        let layer = pcbnew.board.stack_layer(b, l)
+        for j in pcbnew.boxes.query(s.copper[l], it.bb) {
+            let o = b.items[j]
+            if !(o.kind is .Track | .Arc | .Via) || o.net == it.net || o.layers & pcbnew.board.bit(layer) == 0 { continue }
+            if best != NONE && !precedes(b, j, best) { continue }
+            if pcbnew.geom.gap(b.geo, shape(s, b, j, layer), shape(s, b, i, layer), 0).d == 0.0 { best = j }
+        }
+    }
+    if best == NONE { NONE } else { b.items[best].net }
+}
+
 /// A drawing whose file says nothing of a net. KiCad then takes it for something other than copper of no net.
 priv fn orphan(b: pcbnew.board.Board, i: u64) -> bool {
     match b.items[i].kind {
@@ -2016,7 +2071,8 @@ priv fn meet(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board,
         let f = pcbnew.rules.find(r, b, .Clearance, i, j, layer)
         let c = f.min ?? 0
         if f.severity != .Ignore && c > 0 {
-            if x.kind == .Track && y.kind == .Track && !(off(b, "clearance") && (off(b, "shorting_items") || off(b, "hole_clearance"))) {
+            // Tracks without length meet others, but cross none.
+            if x.kind == .Track && y.kind == .Track && x.at != x.end && y.at != y.end && !(off(b, "clearance") && (off(b, "shorting_items") || off(b, "hole_clearance"))) {
                 if pcbnew.geom.seg_cross(x.at, x.end, y.at, y.end) is .Some(at) {
                     let v = both("tracks_crossing", i, j, at, layer)
                     v.rule = f.rule
@@ -2037,7 +2093,7 @@ priv fn meet(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board,
                     v.limit = c
                     if !short { v.rule = f.rule }
                     add(mut log, b, s, move v)
-                    if run.first_track_error && (b.items[from].kind is .Track | .Via | .Arc) { return }
+                    if run.first_track_error { return }
                     hurt = true
                 }
             }
@@ -2063,9 +2119,33 @@ priv fn meet(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board,
             v.limit = c
             v.rule = f.rule
             add(mut log, b, s, move v)
-            return
         }
     }
+}
+
+/// Is the padstack of a via or pad the same on all layers, or on the inner ones; are its rings all kept, or all gone where
+/// nothing connects?
+priv fn stack_of(b: pcbnew.board.Board, k: u64) -> (bool, bool, bool, bool) {
+    let it = b.items[k]
+    if it.kind == .Via {
+        let v = b.vias[it.sub]
+        return (v.normal, v.one_inner, !v.remove_unused, v.remove_unused && !v.keep_ends)
+    }
+    let p = b.pads[it.sub]
+    (p.normal, p.one_inner, !p.remove_unused, p.remove_unused && !p.keep_ends)
+}
+
+/// KiCad 11 looks at a pair of vias or pads on one layer alone where the others say the same.
+priv fn told_elsewhere(b: pcbnew.board.Board, i: u64, j: u64, layer: u64) -> bool {
+    let x = stack_of(b, i)
+    let y = stack_of(b, j)
+    let shared = b.items[i].layers & b.items[j].layers & pcbnew.board.copper_mask(b.copper)
+    // KiCad 11 finds no layer for a hole without copper of its own, and so misses one through the other's copper.
+    if shared == 0 { return layer != low(b.items[i].layers & pcbnew.board.copper_mask(b.copper)) }
+    if x.0 && y.0 && x.2 && y.2 { return layer != low(shared) }
+    if layer == 0 || layer == 2 || !(x.0 || x.1) || !(y.0 || y.1) || x.3 || y.3 { return false }
+    // For two pads KiCad asks for the first of all shared layers here, and so never looks at the inner ones.
+    layer != low(shared & ~(pcbnew.board.bit(0) | pcbnew.board.bit(2)))
 }
 
 priv fn group_of(b: pcbnew.board.Board, i: u64) -> u64 {
@@ -2109,7 +2189,8 @@ priv fn pad_meet(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Bo
         gaps = false
         drills = false
     }
-    if x.hr == 0 && !(pads && y.hr > 0) && !(y.kind == .Via && y.hr > 0) { drills = false }
+    // The holes of vias are looked at with the vias.
+    if x.hr == 0 && !(pads && y.hr > 0) { drills = false }
     if !gaps && !drills { return }
     if pads && same_pad(b, i, j) {
         if gaps && x.net != 0 && x.net != y.net {
@@ -2151,13 +2232,11 @@ priv fn pad_meet(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Bo
         a = pcbnew.geom.hole_gap(b.geo, sy, physical_bore(b,i,layer), c)
         first = false
     }
-    if y.kind == .Via && y.hr > 0 && pcbnew.board.has(y.layers, layer) { a = pcbnew.geom.hole_gap(b.geo, sx, physical_bore(b,j,layer), c) }
     if a.d < pcbnew.geom.FAR && hit(a, c) {
         let near = std.num.max(0i64, c - EPS)
         a = (if first { pcbnew.parts.touching(b, i, sx, j, physical_bore(b,j,layer), near, true) } else { pcbnew.parts.touching(b, j, sy, i, physical_bore(b,i,layer), near, true) }) ?? a
         // The copper first, then what the hole belongs to.
         let v = if first { both("hole_clearance", i, j, a.at, layer) } else { both("hole_clearance", j, i, a.at, layer) }
-        v.by_pad = true
         v.actual = a.d.to_i64()
         v.limit = c
         v.rule = f.rule
@@ -2269,16 +2348,16 @@ priv fn copper_pair(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board
     if wire {
         if pcbnew.rules.connected(b, j) && o.net == it.net { return }
         if other_wire && !precedes(b, i, j) { return }
-        if it.kind == .Via && o.kind == .Via && layer != low(it.layers & o.layers & pcbnew.board.copper_mask(b.copper)) { return }
-        if free_pad(b, j) && pcbnew.geom.gap(b.geo, shape(s, b, i, layer), shape(s, b, j, layer), 0).d == 0.0 { return }
+        if it.kind == .Via && (o.kind is .Via | .Pad) && told_elsewhere(b, i, j, layer) { return }
+        if free_pad(b, j) && taken_by(s, b, j) == it.net { return }
         let before = log.len()
         meet(mut log, run, s, b, i, j, layer)
-        if run.first_track_error && log.len() > before { log[before].track_query = i }
+        if run.first_track_error { for k in before..log.len() { log[k].track_query = i } }
     } else if it.kind == .Pad {
         // copper_gaps visits both directions even when only one pad
         // moved. Use the full check's owner, including mask-only holes
         // which cannot lead a check on a copper layer.
-        if o.kind == .Pad && !precedes(b, i, j) { return }
+        if o.kind == .Pad && (!precedes(b, i, j) || told_elsewhere(b, i, j, layer)) { return }
         pad_meet(mut log, run, s, b, i, j, layer)
     } else {
         if other_wire || (it.kind == .Shape && o.kind == .Shape && it.fp != NONE && it.fp == o.fp) { return }
@@ -2743,12 +2822,11 @@ priv fn asserts(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Boa
             let rule = s.rules.rules[k]
             for l in rule.limits {
                 if l.kind != .Assertion || l.check == NONE { continue }
-                let it = b.items[i]
-                if it.layers != 0 && it.layers & rule.layers == 0 { continue }
-                let c = pcbnew.rules.Case { kind: .Assertion, a: i, b: NONE, layer: low(it.layers) }
+                let layer = pcbnew.rules.assertion_layer(b, i, rule.layers) ?? continue
+                let c = pcbnew.rules.Case { kind: .Assertion, a: i, b: NONE, layer }
                 if rule.when != NONE && !pcbnew.rules.holds(s.rules, b, rule.when, c) { continue }
                 if pcbnew.rules.holds(s.rules, b, l.check, c) { continue }
-                let v = single("assertion_failure", i, drawing_anchor(b,i), low(it.layers))
+                let v = single("assertion_failure", i, drawing_anchor(b,i), layer)
                 v.rule = k
                 add(mut log, b, s, move v)
             }
@@ -2818,7 +2896,8 @@ priv fn isolated_fills(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board)
     for f in 0..s.fills.len() {
         let z = s.fills[f]
         let k = b.zones[b.items[z.item].sub]
-        if k.teardrop || k.thieving || b.items[z.item].layers & pcbnew.board.ALL_CU == 0 { continue }
+        // One without a net is meant to be on its own, to balance copper say.
+        if k.teardrop || k.thieving || b.items[z.item].net == 0 || b.items[z.item].layers & pcbnew.board.ALL_CU == 0 { continue }
         if !s.rooted[root[n + f]] { add(mut log, b, s, single("isolated_copper", z.item, b.geo.pts[b.geo.prims[z.span.first].first], fill_layer(b, z))) }
     }
 }
@@ -3143,6 +3222,16 @@ priv fn hits(h: pcbnew.geom.Hit, limit: i64) -> bool {
     h.d < pcbnew.geom.FAR && (h.sure || (h.d == 0.0 && !h.rim) || h.d < limit.to_f64())
 }
 
+/// Does any of an item lie on the board? KiCad 11 asks this of whole items: silkscreen and lettering beside
+/// the board is of no concern, and all of what reaches onto it is.
+priv fn on_board(s: State, b: pcbnew.board.Board, i: u64) -> bool {
+    if pcbnew.outline.is_empty(s.outline) { return true }
+    let it = b.items[i]
+    if !pcbnew.geom.box_hits(it.bb, s.outline.bb) { return false }
+    for q in it.shapes { if pcbnew.outline.gap(b.geo, s.outline, q.span, 0).d == 0.0 { return true } }
+    it.hole.len > 0 && pcbnew.outline.gap(b.geo, s.outline, it.hole, 0).d == 0.0
+}
+
 const FRONT_SIDE: [u64; 9] = [5, 1, 9, 13, 31, 35, 0, 25, 27]
 const BACK_SIDE: [u64; 9] = [7, 3, 11, 15, 29, 33, 2, 25, 27]
 
@@ -3168,6 +3257,7 @@ priv fn silk(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board,
         if it.layers & 160 == 0 || it.shapes.is_empty() || hidden_text(b, i) || pcbnew.board.is_cell(b, i) { continue }
         if it.kind == .Zone && b.zones[it.sub].rule_area { continue }
         // The silk side of a pair leads, so look from every silk item near the change.
+        if !on_board(s, b, i) { continue }
         let mine_on = run.all_silk || live(run, b, i)
         let near = pcbnew.boxes.query(s.all, pcbnew.geom.box_grow(it.bb, far))
         for side in 0..2 {
@@ -3187,11 +3277,7 @@ priv fn silk(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board,
                     if !custom && !(l is 5 | 7) && !(is_mask && single_masks) { continue }
                     let sh = face(s, b, j, l)
                     if o.kind == .Via && !pcbnew.board.has(b.vias[o.sub].open, if side == 0 { 1 } else { 3 }) { sh = o.hole }
-                    if !pcbnew.outline.is_empty(s.outline) {
-                        // Two silk items are tried both ways round.
-                        if pcbnew.outline.gap(b.geo, s.outline, sh, 0).d != 0.0
-                            && (l != first || pcbnew.outline.gap(b.geo, s.outline, face(s, b, i, first), 0).d != 0.0) { continue }
-                    }
+                    if l == first && !on_board(s, b, j) { continue }
                     let f = pcbnew.rules.find(s.rules, b, .Silk, i, j, l)
                     let c: i64 = if f.severity == .Ignore { -1 } else { f.min ?? -1 }
                     if is_mask && single_masks && f.severity != .Ignore { c = std.num.max(c, 0) }
@@ -3632,7 +3718,7 @@ priv fn thermals(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Bo
                         v.actual = spokes.to_i64()
                         v.limit = p.spokes.to_i64()
                         v.rule = need.rule
-                        v.detail = if lone > 0 { "(layer ${layer_title(b, layer)}; $lone spokes connected to isolated island)" } else { "(layer ${layer_title(b, layer)}; ${rule_title(s, need.rule, "zone")} custom spoke count ${p.spokes}; actual $spokes)" }
+                        v.detail = if lone > 0 { "(layer ${layer_title(b, layer)}; $lone spokes connected to isolated island)" } else { "(layer ${layer_title(b, layer)}; ${rule_title(s, need.rule, "board setup constraints zone fill strategy")} custom spoke count ${p.spokes}; actual $spokes)" }
                         add(mut log, b, s, move v)
                     }
                     continue
@@ -3657,7 +3743,7 @@ priv fn thermals(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Bo
                 v.actual = spokes.to_i64()
                 v.limit = least
                 v.rule = need.rule
-                v.detail = if lone > 0 { "(layer ${layer_title(b, layer)}; $lone spokes connected to isolated island)" } else { "(layer ${layer_title(b, layer)}; ${rule_title(s, need.rule, "zone")} min spoke count $least; actual $spokes)" }
+                v.detail = if lone > 0 { "(layer ${layer_title(b, layer)}; $lone spokes connected to isolated island)" } else { "(layer ${layer_title(b, layer)}; ${rule_title(s, need.rule, "board setup constraints zone fill strategy")} min spoke count $least; actual $spokes)" }
                 add(mut log, b, s, move v)
             }
         }

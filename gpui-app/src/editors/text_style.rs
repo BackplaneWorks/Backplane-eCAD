@@ -57,6 +57,66 @@ pub(crate) fn layer_of(n: &Sexpr) -> String {
     n.get("layer").or_else(|| n.get("layers")).map(|l| l.arg(0)).unwrap_or_default()
 }
 
+/// New text on a board is as wide for its height, and as slanted, as Board Setup has it for its layer.
+pub(crate) fn follow(n: &mut Sexpr, defaults: &serde_json::Value) {
+    let class = class_of(&layer_of(n));
+    let size = |key: &str| defaults[format!("{class}_{key}")].as_f64().filter(|v| *v > 0.).unwrap_or(crate::editors::board_setup::defaults::usual_style(class, key));
+    let wide = size("text_size_h") / size("text_size_v");
+    let slanted = defaults[format!("{class}_text_italic")].as_bool() == Some(true);
+    fn each(n: &mut Sexpr, wide: f64, slanted: bool) {
+        if let Some(font) = n.get_mut("effects").and_then(|e| e.get_mut("font")) {
+            if let Some([h, _]) = font.xy("size").filter(|_| !close(wide, 1.)) {
+                put(font, list("size", [num(h), num((h * wide * 1e6).round() / 1e6)]), &IN_FONT);
+            }
+            if slanted {
+                mark(font, "italic", true, &IN_FONT);
+            }
+        }
+        n.items_mut().iter_mut().filter(|c| matches!(c.key(), "cells" | "table_cell")).for_each(|c| each(c, wide, slanted));
+    }
+    each(n, wide, slanted);
+}
+/// `FOOTPRINT::ApplyDefaultSettings`: what of a part from a library looks as Board Setup has it. `wide` as in `Manner`.
+pub(crate) fn follow_in_part(part: &mut Sexpr, defaults: &serde_json::Value, wide: bool) {
+    let asked = |what: &str| defaults[format!("apply_defaults_to_fp_{what}")].as_bool() == Some(true);
+    let [fields, text, shapes, dimensions, barcodes] = ["fields", "text", "shapes", "dimensions", "barcodes"].map(asked);
+    if !(fields || text || shapes || dimensions || barcodes) {
+        return;
+    }
+    let about = About { reference: Some(String::new()), ..About::default() };
+    let manner = Manner { board: true, wide, outside: false };
+    let all = Style { layers: Some(defaults.clone()), ..Style::default() };
+    for n in part.items_mut() {
+        let layer = layer_of(n);
+        let field = n.key() == "property" || n.key() == "fp_text" && matches!(n.arg(0).as_str(), "reference" | "value");
+        match n.key() {
+            "property" | "fp_text" | "fp_text_box" if if field { fields } else { text } => {
+                if n.get("effects").is_none() {
+                    continue;
+                }
+                all.write(&about, n, manner);
+                Style { mirror: Some(layer.starts_with("B.")), ..Style::default() }.align(n);
+            }
+            "dimension" if dimensions => {
+                all.write(&about, n, manner);
+                if let Some(t) = n.get_mut("gr_text") {
+                    Style { mirror: Some(layer.starts_with("B.")), ..Style::default() }.align(t);
+                }
+            }
+            "barcode" if barcodes => {
+                let class = class_of(&layer);
+                let high = defaults[format!("{class}_text_size_v")].as_f64().unwrap_or(crate::editors::board_setup::defaults::usual_style(class, "text_size_v"));
+                n.set(list("text_height", [num(high)]));
+            }
+            key if shapes && key.starts_with("fp_") && !key.starts_with("fp_text") && !on_copper(n) => all.write(&about, n, manner),
+            _ => {}
+        }
+    }
+}
+fn on_copper(n: &Sexpr) -> bool {
+    n.get("layer").or_else(|| n.get("layers")).is_some_and(|l| l.items()[1..].iter().any(|l| l.text().ends_with(".Cu")))
+}
+
 /// What is to be written; what is `None` stays.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Style {
@@ -156,14 +216,14 @@ impl Style {
     pub(crate) fn write(&self, about: &About, n: &mut Sexpr, manner: Manner) {
         if let Some(defaults) = &self.layers {
             let class = class_of(&layer_of(n));
-            let size = |key: &str, usual: f64| defaults[format!("{class}_{key}")].as_f64().unwrap_or(usual);
+            let size = |key: &str| defaults[format!("{class}_{key}")].as_f64().unwrap_or(crate::editors::board_setup::defaults::usual_style(class, key));
             let style = Self {
-                width: Some(size("text_size_h", 1.)),
-                height: Some(size("text_size_v", 1.)),
-                pen: Some(size("text_thickness", 0.15)),
+                width: Some(size("text_size_h")),
+                height: Some(size("text_size_v")),
+                pen: Some(size("text_thickness")),
                 italic: Some(defaults[format!("{class}_text_italic")].as_bool().unwrap_or(false)),
                 upright: Some(defaults[format!("{class}_text_upright")].as_bool().unwrap_or(false)),
-                line: Some(size("line_width", 0.1)),
+                line: Some(size("line_width")),
                 ..Self::default()
             };
             style.write(about, n, manner);

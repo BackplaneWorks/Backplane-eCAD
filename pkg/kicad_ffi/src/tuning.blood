@@ -1,0 +1,51 @@
+namespace kicad_ffi
+
+/// tuning.update: a length tuning pattern worked out again, or the line that it was made from: the tracks to write and
+/// to delete, and the pattern with its new members. Reads only.
+@derive(std.Json)
+priv struct RetuneRequest {
+    project: str = ""
+    dru: str = ""
+    base_seq: u64
+    /// The pattern as it is to be. The board has it as it was, or not at all.
+    pattern: str
+    /// It is to go, and to leave its line.
+    away: bool = false
+    /// The track that a new pattern starts on. The pattern has only its settings, `origin` and `end` then.
+    track: str = ""
+}
+
+@derive(std.Json)
+priv struct RetuneReply {
+    base_seq: u64
+    change: pcbnew.parts.TuningChange
+}
+
+priv fn stage_retune(mut s: Session, input: str, mut board_out: Vec<pcbnew.board.Board>, mut raw_out: Vec<str>,
+                     mut out: [u8], mut needed: u64) -> i32 needs { std.tasks.Tasks } {
+    let req = std.json.decode<RetuneRequest>(input) catch { std.json.Bad { .. } => return E_PARSE }
+    if req.base_seq != kicad_doc.sequence(s.source.doc) { return E_STALE }
+    let code = ensure_board(mut s, false)
+    if code != OK { return code }
+    if s.routing[0].refill_key == "retune:${input}" {
+        return copy_bytes(s.routing[0].refill_payload, mut out, mut needed)
+    }
+    let status = configure_refill(mut s.routing[0], RefillRequest { project: move req.project, dru: move req.dru,
+        base_seq: req.base_seq, layer: "F.Cu", uuids: [] })
+    if status != OK { return status }
+    let raw = kicad_doc.render(s.source) catch { _ => return E_PARSE }
+    board_out.push(s.routing[0].refill_rules[0].board.clone())
+    raw_out.push(move raw)
+    OK
+}
+
+/// New tracks get new identities, so what is worked out is kept until the caller has it.
+priv fn finish_retune(doc: u64, input: str, mut board: pcbnew.board.Board, raw: str, mut out: [u8], mut needed: u64) -> i32
+    needs { std.sys.Random, std.tasks.Tasks } {
+    let req = std.json.decode<RetuneRequest>(input) catch { std.json.Bad { .. } => return E_PARSE }
+    let worked = if req.track.is_empty() { pcbnew.parts.tuning_update(mut board, raw, req.project, req.dru, req.pattern, req.away) } else {
+        pcbnew.parts.tuning_begin(mut board, raw, req.project, req.dru, req.pattern, req.track)
+    }
+    let .Some(change) = worked else { return E_INVALID }
+    keep_answer(doc, req.base_seq, "retune:${input}", std.json.encode(RetuneReply { base_seq: req.base_seq, change: move change }), mut out, mut needed)
+}

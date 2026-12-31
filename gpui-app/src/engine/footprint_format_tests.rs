@@ -64,7 +64,7 @@ fn what_older_boards_do_not_know() {
         (r#"(model (type extruded) (height 2))"#, V10),
         (r#"(fp_rect (start 0 0) (end 1 1) (radius 0.2) (layer "F.Cu"))"#, 20241229),
     ] {
-        assert!(made(t, NOW, to).is_err_and(|e| e.contains("Save the board once")), "{t}");
+        assert!(made(t, NOW, to).is_err_and(|e| e.contains("Upgrade File Format")), "{t}");
         same(t, NOW, NOW);
     }
     let t = r#"(height 3) (duplicate_pad_numbers_are_jumpers no) (custom_property "a" "b") (fp_rect (start 0 0) (end 1 1) (radius 0) (layer "F.Cu"))"#;

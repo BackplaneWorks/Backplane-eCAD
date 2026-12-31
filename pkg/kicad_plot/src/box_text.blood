@@ -142,11 +142,11 @@ fn BoardPlot.frame_of(b: BoardPlot, i: u64, part: u64) -> TextFrame fails { Unsu
     } else {
         let r = box_of(b.d.spot(i, "start"), b.d.spot(i, "end"))
         if part != NO_BOX {
-            let s = b.parts[part].scale
+            let s = b.parts[part].axes
             let (p, q2) = (b.d.spot(i, "start"), b.d.spot(i, "end"))
             let o = b.parts[part].world(P { x: (p.x + q2.x) / 2, y: (if b.over { -(p.y + q2.y) } else { p.y + q2.y }) / 2 })
-            let rw = scaled(r.w, s)
-            let rh = scaled(r.h, s)
+            let rw = scaled(r.w, s.x)
+            let rh = scaled(r.h, s.y)
             r = Box { x: o.x - rw / 2, y: o.y - rh / 2, w: rw / 2 * 2, h: rh / 2 * 2 }
         }
         upright = Box { x: r.x, y: r.y, w: r.w, h: r.h }

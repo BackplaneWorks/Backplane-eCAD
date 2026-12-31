@@ -40,6 +40,25 @@ unsafe extern "system" fn locate(hwnd: HWND, param: LPARAM) -> i32 {
     1
 }
 
+fn editor_window(window: &Window) -> Result<HWND> {
+    let raw = HasWindowHandle::window_handle(window).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let RawWindowHandle::Win32(handle) = raw.as_raw() else {
+        anyhow::bail!("Expected a Win32 editor window")
+    };
+    Ok(handle.hwnd.get() as HWND)
+}
+/// # Safety
+/// Both are windows of ours or of the renderer that we started.
+unsafe fn dock(child: HWND, parent: HWND) -> Result<()> {
+    unsafe {
+        SetParent(child, parent);
+        ensure!(GetAncestor(child, GA_PARENT) == parent, "Could not dock the SexyRendr window");
+        let flags = GetWindowLongW(parent, GWL_STYLE) as u32;
+        SetWindowLongW(parent, GWL_STYLE, (flags | WS_CLIPCHILDREN) as i32);
+    }
+    Ok(())
+}
+
 pub(super) struct Dock {
     child: HWND,
     parent: HWND,
@@ -49,11 +68,7 @@ pub(super) struct Dock {
 }
 impl Dock {
     pub(super) fn adopt(pid: u32, window: &Window) -> Result<Self> {
-        let raw = HasWindowHandle::window_handle(window).map_err(|e| anyhow::anyhow!("{e}"))?;
-        let RawWindowHandle::Win32(handle) = raw.as_raw() else {
-            anyhow::bail!("Expected a Win32 editor window")
-        };
-        let parent = handle.hwnd.get() as HWND;
+        let parent = editor_window(window)?;
         let mut search = Search {
             pid,
             found: null_mut(),
@@ -87,13 +102,7 @@ impl Dock {
                 GWL_EXSTYLE,
                 (ext & !(WS_EX_APPWINDOW | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE)) as i32,
             );
-            SetParent(child, parent);
-            ensure!(
-                GetAncestor(child, GA_PARENT) == parent,
-                "Could not dock the SexyRendr window"
-            );
-            let flags = GetWindowLongW(parent, GWL_STYLE) as u32;
-            SetWindowLongW(parent, GWL_STYLE, (flags | WS_CLIPCHILDREN) as i32);
+            dock(child, parent)?;
         }
         Ok(Self {
             pid,
@@ -111,10 +120,21 @@ impl Dock {
         if self.attached() {
             unsafe {
                 ShowWindowAsync(self.child, SW_HIDE);
+                // Its view may go to another window, and this one would take it along when it closes.
+                SetParent(self.child, null_mut());
             }
         }
     }
-    pub(super) fn place(&mut self, b: Bounds<Pixels>, scale: f32, show: bool) -> Result<bool> {
+    pub(super) fn place(&mut self, b: Bounds<Pixels>, window: &Window, show: bool) -> Result<bool> {
+        let scale = window.scale_factor();
+        if show {
+            let parent = editor_window(window)?;
+            if !self.attached() || parent != self.parent {
+                ensure!(owner_pid(self.child) == self.pid, "SexyRendr window disconnected");
+                unsafe { dock(self.child, parent)? };
+                self.parent = parent;
+            }
+        }
         let rect = physical_rect(b, scale)?;
         if self.last != Some(rect) || show {
             ensure!(self.attached(), "SexyRendr window disconnected");

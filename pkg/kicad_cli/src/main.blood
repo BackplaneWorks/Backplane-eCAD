@@ -61,39 +61,6 @@ fn dir_of(path: str) -> str {
     kicad_cli.paths.parent(path)
 }
 
-fn collect_hierarchy(
-    file_path: str,
-    sheet_path: str,
-    depth: u64,
-    mut all_syms: Vec<kicad_cli.model.SchSymbol>,
-) needs { std.sys.Fs } {
-    if depth > 16 { return }
-    let text = try { std.sys.Fs.read_text(file_path)? } catch {
-        std.sys.IoError { .. } => return,
-        std.Malformed { .. } => return,
-    }
-    let sub = kicad_cli.model.parse_schematic(text, basename_stem(file_path))
-    let cur_path = if sheet_path.is_empty() {
-        if sub.uuid.is_empty() { "/" } else { "/${sub.uuid}" }
-    } else {
-        sheet_path.clone()
-    }
-    let i: u64 = 0
-    while i < sub.symbols.len() {
-        all_syms.push(kicad_cli.model.resolve_symbol_for_path(sub.symbols[i], cur_path))
-        i = i + 1
-    }
-    let base_dir = dir_of(file_path)
-    i = 0
-    while i < sub.sheets.len() {
-        let sh = sub.sheets[i]
-        let child_file = kicad_cli.paths.join(base_dir, sh.file)
-        let child_path = if sh.uuid.is_empty() { cur_path.clone() } else { "${cur_path}/${sh.uuid}" }
-        collect_hierarchy(child_file, child_path, depth + 1, mut all_syms)
-        i = i + 1
-    }
-}
-
 fn write_or_err(path: str, content: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
     if !kicad_cli.paths.ensure_parent(path) {
         std.sys.Stdio.eprintln("error: cannot create directory for $path")
@@ -134,6 +101,28 @@ fn write_bytes_or_err(path: str, move content: std.bytes.Bytes) -> bool needs { 
         std.sys.Stdio.eprintln("error: failed to write ${path}")
     }
     ok
+}
+
+// The IPC server links this CLI for export jobs. Run its packaged executable
+// beside this one so the CLI does not depend on the server package in turn.
+priv fn api_server(args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    let exe = kicad_cli.paths.portable(std.sys.Process.self_path() ?? "")
+    let dir = kicad_cli.paths.parent(exe)
+    if dir.is_empty() { std.sys.Stdio.eprintln("Cannot locate the Backplane-eCAD runtime."); return 127 }
+    let name = if std.os.target() is .Windows { "kicad-blood-ipc.exe" } else { "kicad-blood-ipc" }
+    let cmd = std.sys.command(kicad_cli.paths.join(dir, name))
+    for arg in args { cmd.args.push(arg.clone()) }
+    cmd.stdout = std.sys.Stream.Inherit
+    cmd.stderr = std.sys.Stream.Inherit
+    let result = std.sys.Process.run_status(cmd) catch { _ => {
+        std.sys.Stdio.eprintln("Cannot start the Backplane-eCAD IPC server in $dir.")
+        return 127
+    } }
+    match result.status {
+        .Code { code } => code,
+        .Signal { number } => 128 + number,
+        .Unknown => 1,
+    }
 }
 
 // Only explicitly configured installations launch a companion CLI. Pass
@@ -191,10 +180,34 @@ const RULE_VIOLATIONS: u8 = 5
 const JOBS_FAILED: u8 = 6
 
 pub fn run_cli(args: [str], lossy: bool = false) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    if !args.is_empty() && args[0] == "api-server" { return api_server(args[1..args.len()]) }
     let fonts: Set<str> = Set.new()
     let rc = run_one(args, mut fonts, lossy)
     if rc != 0 { if kicad_cli.paths.design_in_the_way(args) is .Some(to) { std.sys.Stdio.eprintln("note: ${kicad_cli.paths.kept_because(to)}") } }
     rc
+}
+
+priv fn save_upgrade(file: str, board: str, lost: [str], warning: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    kicad_cli.paths.save_bytes(kicad_cli.paths.portable(file), std.bytes.of_str(board)) catch { _ => {
+        std.sys.Stdio.eprintln("Failed to save board file")
+        return 1
+    } }
+    if !lost.is_empty() { kicad_cli.upgrade.say_losses("pcb upgrade", file, lost, false) }
+    kicad_cli.upgrade.say_fills(warning, 1)
+    std.sys.Stdio.write_out(std.bytes.of_str("Successfully saved board file using the latest format\n")) catch { _ => return 1 }
+    0
+}
+
+// Legacy boards may contain single-byte text. Read the bytes before trying UTF-8.
+// An upgrade keeps the original filename and does not create an import library.
+priv fn legacy_upgrade(path: str) -> Option<str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let data = (try std.sys.Fs.read(path)).ok() ?? return .None
+    let b = (try kicad_import.read_legacy(move data, path)).ok() ?? return .None
+    let raw = (try kicad_sexpr.tree(b.text(kicad_cli.upgrade.plot_settings(), []))).ok() ?? return .None
+    let board = kicad_cli.upgrade.saved_board(raw, b.nets, "upgrade $path", b.wide_zones()).pretty()
+    let stem = path[0..path.len() - 4]
+    let project = std.sys.Fs.read_text("$stem.kicad_pro") ?? ""
+    .Some(kicad_cli.upgrade.with_touched_nets(board, project))
 }
 
 /// Runs a command. `lossy` lets `upgrade` lose what KiCad loses. `fonts` are the missing ones named so far, which KiCad names once in a run.
@@ -263,34 +276,36 @@ priv fn run_one(args: [str], mut fonts: Set<str>, lossy: bool = false) -> u8 nee
             if ja == "--stop-on-error" { stop_on_error = true; ji += 1 }
             else if (ja == "-f" || ja == "--file") && ji + 1 < jargs.len() { job_file = jargs[ji + 1].clone(); ji += 2 }
             else if ja == "--output" && ji + 1 < jargs.len() { output_filter = jargs[ji + 1].clone(); ji += 2 }
-            else if ja.starts_with("-") { return bridge(args) }
+            else if ja.starts_with("-") { return 1 }
             else { proj_file = ja.clone(); ji += 1 }
         }
-        if job_file.is_empty() || proj_file.is_empty() {
-            std.sys.Stdio.eprintln("jobset run: --file <jobset> and <project.kicad_pro> are required")
-            return 1
-        }
-        let jtext = std.sys.Fs.read_text(kicad_cli.paths.portable(job_file)) catch {
-            _ => {
-                std.sys.Stdio.eprintln("jobset run: cannot read $job_file")
-                return 1
-            }
-        }
-        let project = kicad_cli.paths.from_root(kicad_cli.paths.portable(proj_file))
+        // Load the project before touching any job destination. A job file is optional.
+        let project = kicad_cli.paths.from_root(kicad_cli.jobset.project_key(proj_file))
+        let settings = std.sys.Fs.read_text(project) catch { _ => {
+            let legacy = project[0..project.len() - ".kicad_pro".len()].clone()
+            if (std.sys.Fs.exists(project) ?? false) || !(std.sys.Fs.exists("$legacy.pro") ?? false) { return 3 }
+            "{}"
+        } }
+        let root = std.json.Value.parse(settings) catch { _ => return 3 }
+        if !root.is_object() { return 3 }
+        let jtext = std.sys.Fs.read_text(kicad_cli.paths.portable(job_file)) catch { _ => "{}" }
         let around = kicad_cli.job_paths.Names { home: kicad_cli.paths.portable(std.sys.Env.var("HOME") ?? (std.sys.Env.var("USERPROFILE") ?? "")) }
         for entry in std.sys.Env.vars_bytes() {
             let key = entry.key.to_str() catch { std.Malformed { .. } => continue }
             around.env.insert(key, entry.value.to_str() catch { std.Malformed { .. } => continue })
         }
+        around.env = kicad_cli.plot.with_folders(around.env, kicad_cli.erc.packaged_home().stock)
         // Asking version control takes a while, so only when a name does.
-        let hash = jtext.contains("VCS") || (std.sys.Fs.read_text(project) catch { _ => "" }).contains("VCS")
+        let hash = jtext.contains("VCS") || settings.contains("VCS")
         kicad_cli.plot.add_world_words(mut around.project, kicad_cli.plot.world_here(), project, hash)
-        match kicad_cli.jobset.parse_and_plan(jtext, project, output_filter, around) {
-            .NeedBridge => return bridge(args),
-            .Error { msg } => {
-                std.sys.Stdio.eprintln("jobset run: $msg")
-                return JOBS_FAILED
-            }
+        // Export commands accept Windows separators on every host. Protect literal POSIX
+        // backslashes in job filenames until the staged files reach the destination.
+        let separator = if std.os.windows() { "" } else {
+            let seed = std.sys.Fs.temp_seed(project)
+            "_bs${seed.1}_"
+        }
+        match kicad_cli.jobset.parse_and_plan(jtext, project, output_filter, around, separator) {
+            .Error { .. } => return JOBS_FAILED,
             .Ready { jobs } => {
                 let failed = false
                 let i: u64 = 0
@@ -349,8 +364,8 @@ priv fn run_one(args: [str], mut fonts: Set<str>, lossy: bool = false) -> u8 nee
                         i += 1
                         if status && stop_on_error { break }
                     }
-                    if !archive && !broken { if kicad_cli.job_archive.clash(dir, dest, kept) is .Some(to) { std.sys.Stdio.eprintln("jobset run: ${kicad_cli.paths.kept_because(to)}") } }
-                    let done = if archive { kicad_cli.job_archive.finish(dir, dest, !broken, true, true) } else if !broken { kicad_cli.job_archive.deliver(dir, dest, kept) } else {
+                    if !archive && !broken { if kicad_cli.job_archive.clash(dir, dest, kept, separator) is .Some(to) { std.sys.Stdio.eprintln("jobset run: ${kicad_cli.paths.kept_because(to)}") } }
+                    let done = if archive { kicad_cli.job_archive.finish(dir, dest, !broken, true, true) } else if !broken { kicad_cli.job_archive.deliver(dir, dest, kept, separator) } else {
                         std.sys.Fs.remove_tree(dir) catch { _ => () }
                         false
                     }
@@ -388,9 +403,9 @@ priv fn run_one(args: [str], mut fonts: Set<str>, lossy: bool = false) -> u8 nee
             }
         }
         let msg = if fmt == "plain" {
-            "10.99.0-bp.17.4\n"
+            "${kicad_cli.release.VERSION}\n"
         } else if fmt == "commit" {
-            "aa7c2c720311628da5550a2bf1cfc3572de5303f\n"
+            "${kicad_cli.release.COMMIT}\n"
         } else if fmt == "about" {
             let (os_name, arch) = match std.os.target() {
                 .Linux => ("Linux", "x86_64"),
@@ -398,7 +413,7 @@ priv fn run_one(args: [str], mut fonts: Set<str>, lossy: bool = false) -> u8 nee
                 .Windows => ("Windows", "x86_64"),
                 _ => ("Unknown", "unknown"),
             }
-            "Application: kicad-cli $arch on $arch\n\nVersion: 10.99.0-bp.17.4, release build\n\nLibraries:\n\tBlood 0.0.20 (native)\n\nPlatform: $os_name, 64 bit, Little endian, native\n\nBuild Info:\n\tCompiler: Blood 0.0.20\n\nLocale:\n\tLang: en_US\n\tEnc: UTF-8\n\nBackplane capabilities: api-server headless-pcb headless-sch export-v10 parent-pid capabilities sketch-route board-structure assembly openems rigid-flex multiboard idle-exit shutdown api-descriptor api-introspection symbol-from-libid footprint-partial-update coedit rules-merge routing-plan comment-key-63 drc-zone-guard rules-insert-position plan-keys runaction-frame api-handler-order task-gate-reads no-load-migration api-field-fixes sketch-route-width plan-view-api plan-select global-tables-seeded sketch-route-2 optimize-tracks footprint-library sch-workflow replicate-layout library-authoring sim-run sim-run-points-cap sim-thin-minmax headless-no-lock pcb-sync-3d\n"
+            "Application: kicad-cli $arch on $arch\n\nVersion: ${kicad_cli.release.VERSION}, release build\n\nLibraries:\n\tBlood 0.0.20 (native)\n\nPlatform: $os_name, 64 bit, Little endian, native\n\nBuild Info:\n\tCompiler: Blood 0.0.20\n\nLocale:\n\tLang: en_US\n\tEnc: UTF-8\n\nBackplane capabilities: api-server headless-pcb headless-sch export-v10 parent-pid capabilities sketch-route board-structure assembly openems rigid-flex multiboard idle-exit shutdown api-descriptor api-introspection symbol-from-libid footprint-partial-update coedit rules-merge routing-plan comment-key-63 drc-zone-guard rules-insert-position plan-keys runaction-frame api-handler-order task-gate-reads no-load-migration api-field-fixes sketch-route-width plan-view-api plan-select global-tables-seeded sketch-route-2 optimize-tracks footprint-library sch-workflow replicate-layout library-authoring sim-run sim-run-points-cap sim-thin-minmax headless-no-lock pcb-sync-3d\n"
         } else {
             std.sys.Stdio.eprintln("Invalid format")
             return 1
@@ -412,11 +427,16 @@ priv fn run_one(args: [str], mut fonts: Set<str>, lossy: bool = false) -> u8 nee
     if !file.is_empty() && (args[0] == "pcb" || args[0] == "sch") && args[1] == "upgrade" && !file.starts_with("-") {
         let pcb = args[0] == "pcb"
         let path = kicad_cli.paths.portable(file)
+        if pcb && path.lower().ends_with(".brd") {
+            if legacy_upgrade(path) is .Some(board) { return save_upgrade(file, board, [], .None) }
+            std.sys.Stdio.eprintln("Failed to load board")
+            return 3
+        }
         let text = std.sys.Fs.read_text(path) catch { _ => return bridge(args) }
         if force || !kicad_cli.upgrade.is_current(text, pcb) {
             let lost = kicad_cli.upgrade.behind_the_end(path)
             if !pcb {
-                if !file.ends_with(".kicad_sch") { return bridge(args) }
+                if !file.lower().ends_with(".kicad_sch") { return bridge(args) }
                 if kicad_cli.upgrade.damaged_files(text) {
                     std.sys.Stdio.eprintln("Failed to load schematic")
                     return 3
@@ -438,22 +458,15 @@ priv fn run_one(args: [str], mut fonts: Set<str>, lossy: bool = false) -> u8 nee
                 std.sys.Stdio.write_out(std.bytes.of_str("Successfully saved schematic file using the latest format\n")) catch { _ => return 1 }
                 return 0
             }
-            if !file.ends_with(".kicad_pcb") { return bridge(args) }
+            if !file.lower().ends_with(".kicad_pcb") { return bridge(args) }
             if !lost.is_empty() && !lossy { kicad_cli.upgrade.say_losses("pcb upgrade", file, lost, true); return 2 }
             let board = ""
             if kicad_cli.upgrade.upgrade_empty_board(text) is .Some(b) { board = move b }
             else { board = kicad_cli.upgrade.upgrade_board_at(text, kicad_cli.paths.portable(file)) catch { kicad_cli.upgrade.NoUpgrade { what } => return bridge_reason(args, what) } }
-            kicad_cli.paths.save_bytes(kicad_cli.paths.portable(file), std.bytes.of_str(board)) catch { _ => {
-                std.sys.Stdio.eprintln("Failed to save board file")
-                return 1
-            } }
-            if !lost.is_empty() { kicad_cli.upgrade.say_losses("pcb upgrade", file, lost, false) }
-            kicad_cli.upgrade.say_fills(kicad_cli.upgrade.read_warning(text, file), 1)
-            std.sys.Stdio.write_out(std.bytes.of_str("Successfully saved board file using the latest format\n")) catch { _ => return 1 }
-            return 0
+            return save_upgrade(file, board, lost, kicad_cli.upgrade.read_warning(text, file))
         }
         // JobUpgrade loads the sheet before deciding whether to save it.
-        if !pcb && file.ends_with(".kicad_sch") && kicad_cli.upgrade.unknown_sheet_record(text) {
+        if !pcb && file.lower().ends_with(".kicad_sch") && kicad_cli.upgrade.unknown_sheet_record(text) {
             std.sys.Stdio.eprintln("Failed to load schematic")
             return 3
         }
@@ -883,10 +896,7 @@ priv fn run_one(args: [str], mut fonts: Set<str>, lossy: bool = false) -> u8 nee
             std.sys.Stdio.eprintln("Invalid side specified")
             return 1
         }
-        if format_arg == "gerber" && side_arg == "both" {
-            std.sys.Stdio.eprintln("\"both\" not supported for Gerber format")
-            return 1
-        }
+        if kicad_cli.usage.bad_gerber_side(format_arg, side_arg) { return 1 }
     }
 
     let stem = basename_stem(input_path)
@@ -1013,17 +1023,20 @@ priv fn run_one(args: [str], mut fonts: Set<str>, lossy: bool = false) -> u8 nee
             }
             if all_copper { for l in board.layers { if l.name.ends_with(".Cu") && !layers.contains(l.name) { layers.push(l.name.clone()) } } }
             let common: Vec<str> = []
-            let pdf: Vec<str> = []
+            let alternate: Vec<str> = []
             if board_params {
                 let .Some(saved) = kicad_cli.gerber.selected_plot(src, board) else { return bridge_reason(args, "saved settings for --board-plot-params") }
                 opts = saved.0
                 layers = saved.1
                 common = saved.2
                 subtract = saved.3
-                pdf = saved.4
+                alternate = saved.4
                 gerber_frame = kicad_cli.gerber.saved_frame(src)
-                if !pdf.is_empty() {
-                    std.sys.Stdio.eprintln("warning: saved plot settings select PDF output with Gerber filenames")
+                if !alternate.is_empty() {
+                    if alternate[2] == "svg" && !alternate.contains("--black-and-white") {
+                        std.sys.Stdio.eprintln("warning: saved color SVG plots have transparent artwork in Gerber jobs. Use pcb export svg for visible colors.")
+                    }
+                    std.sys.Stdio.eprintln("warning: saved plot settings select ${alternate[2].upper()} output with Gerber filenames")
                 }
             } else if !common_arg.is_empty() {
                 for name in parse_layers_arg(common_arg, board) {
@@ -1041,7 +1054,7 @@ priv fn run_one(args: [str], mut fonts: Set<str>, lossy: bool = false) -> u8 nee
             let project = if normalized_pcb { pro_text.clone() } else { std.sys.Fs.read_text(kicad_cli.paths.join(dir_of(input_path), "$stem.kicad_pro")) ?? "" }
             // Every file is drawn before any is written, so a board we cannot draw leaves none.
             let drawn: Vec<str> = []
-            if pdf.is_empty() {
+            if alternate.is_empty() {
                 let trouble = ""
                 try {
                     let plot = if normalized_pcb { kicad_cli.plot.gerber_board_nodes(src.clone(), move board_nodes, input_path, project, defined, varied.name, varied.about, if gerber_frame { .Some(gerber_sheet.clone()) } else { .None }, if varied.name.is_empty() { "" } else { unvaried })? } else { kicad_cli.plot.gerber_board(input_path)? }
@@ -1058,19 +1071,23 @@ priv fn run_one(args: [str], mut fonts: Set<str>, lossy: bool = false) -> u8 nee
             while li < layers.len() {
                 let lay = layers[li]
                 let full = if out_path.is_empty() { files[li].clone() } else { kicad_cli.paths.join(dir, files[li]) }
-                if pdf.is_empty() {
-                    if !kicad_cli.paths.publish(full, drawn[li]) {
+                if alternate.is_empty() {
+                    if !kicad_cli.paths.publish(full, kicad_cli.paths.text_mode(drawn[li])) {
                         std.sys.Stdio.eprintln("Failed to plot to '$full'.")
                         return 4
                     }
                 } else {
                     let selection = lay.clone()
                     for name in common { if name != lay { selection = "$selection,$name" } }
-                    let request = pdf.clone()
+                    let request = alternate.clone()
                     if check_zones { request.push("--check-zones") }
                     for item in ["-l",selection,"-o",full.clone(),input_path.clone()] { request.push(item.clone()) }
-                    let rc = kicad_cli.plot.board_pdf_for_gerber(request)
-                    if rc == kicad_cli.plot.BRIDGE { return bridge_reason(args, "saved PDF plot options") }
+                    let rc = match request[2] {
+                        "svg" => kicad_cli.plot.board_svg(request, true),
+                        "dxf" => kicad_cli.plot.board_dxf(request, true),
+                        _ => kicad_cli.plot.board_pdf_for_gerber(request),
+                    }
+                    if rc == kicad_cli.plot.BRIDGE { return bridge_reason(args, "saved ${alternate[2]} plot options") }
                     if rc != 0 { return rc }
                     // It has said that it plotted the file.
                     li = li + 1
@@ -1087,7 +1104,11 @@ priv fn run_one(args: [str], mut fonts: Set<str>, lossy: bool = false) -> u8 nee
             let job_path = kicad_cli.paths.join(dir, "${board.name}-job.gbrjob")
             let dru_path = if input_path.ends_with(".kicad_pcb") { "${input_path[0..input_path.len() - 10]}.kicad_dru" } else { "" }
             let dru = if dru_path.is_empty() { "" } else { std.sys.Fs.read_text(dru_path) ?? "" }
-            if gerber_job && !kicad_cli.paths.write_export(job_path, kicad_cli.gerber.layer_job(src, board, layers, opts.protel_ext, project, built, dru)) { return 1 }
+            if gerber_job {
+                let job = kicad_cli.gerber.layer_job(src, board, layers, opts.protel_ext, project, built, dru)
+                // KiCad rewrites the job in binary mode when it adds construction layers.
+                if !kicad_cli.paths.write_export(job_path, if built.is_empty() { kicad_cli.paths.text_mode(job) } else { job }) { return 1 }
+            }
             return 0
         }
 
@@ -1127,7 +1148,7 @@ priv fn run_one(args: [str], mut fonts: Set<str>, lossy: bool = false) -> u8 nee
                     content = kicad_cli.pos_gerber.export_positions(mut plot, board, side_arg == "back", exclude_dnp, exclude_bom, pos_edge)?
                 } catch { kicad_plot.Unsupported { what } => { trouble = what } }
                 if !trouble.is_empty() { return bridge_reason(args, "$trouble in a placement file") }
-                if !wrote(dest, content, "Wrote $side_arg position data to '$dest'.") { return 4 }
+                if !wrote(dest, kicad_cli.paths.text_mode(content), "Wrote $side_arg position data to '$dest'.") { return 4 }
                 return 0
             }
             let dest = if !out_path.is_empty() { out_path.clone() } else if format_arg == "csv" { "$stem.csv" } else { "$stem.pos" }
@@ -1139,7 +1160,7 @@ priv fn run_one(args: [str], mut fonts: Set<str>, lossy: bool = false) -> u8 nee
                 smd_only: smd_only,
             }
             let content = kicad_cli.pos.export_pos(board, opts)
-            if !wrote(dest, content, "Wrote position data to '$dest'.") { return 4 }
+            if !wrote(dest, kicad_cli.paths.text_mode(content), "Wrote position data to '$dest'.") { return 4 }
             return 0
         }
 

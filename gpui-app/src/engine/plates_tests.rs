@@ -161,3 +161,41 @@ fn merge_and_split_keep_cell_ids_and_all_words_in_reading_order() {
         assert_eq!(ids(&table), original);
     }
 }
+
+#[test]
+fn a_table_ends_where_kicad_still_reads_it() {
+    let board = |x: f64, w: [f64; 2]| {
+        let cell = |s: &str, a: f64, b: f64| format!(r#"(table_cell "{s}" (start {a} 0) (end {b} 4) (layer "F.Cu") (effects (font (size 1 1))))"#);
+        sexpr::parse(&format!(
+            r#"(table (column_count 2) (layer "F.Cu") (column_widths {} {}) (row_heights 4) (cells {} {}))"#,
+            w[0], w[1], cell("a", x, x + w[0]), cell("b", x + w[0], x + w[0] + w[1]))).unwrap()
+    };
+    // Both of its ends could be read, but not its width.
+    assert!(layout(&mut board(-1500., [3000., 1.])).is_err());
+    // Both widths could be, but not where the second ends, nor both together further left.
+    assert!(layout(&mut board(5., [1100., 1100.])).unwrap_err().contains("2147.483637"));
+    assert!(layout(&mut board(-1100., [1100., 1100.])).is_err());
+    layout(&mut board(-1050., [1050., 1050.])).unwrap();
+    // Turned by 90 degrees all corners could be read, but it reaches to 2200 before it is turned.
+    let turned = |x: f64| sexpr::parse(&format!(
+        r#"(table (column_count 2) (layer "F.Cu") (column_widths 100 200) (row_heights 10) (cells
+        (table_cell "a" (start {x} 0) (end {} 10) (angle 90) (layer "F.Cu") (effects (font (size 1 1))))
+        (table_cell "b" (start {} -150) (end {} -140) (angle 90) (layer "F.Cu") (effects (font (size 1 1))))))"#, x + 100., x - 50., x + 150.)).unwrap();
+    assert!(layout(&mut turned(1900.)).is_err());
+    layout(&mut turned(1800.)).unwrap();
+    // From the sidebar the first cell keeps its centre, so that both ends fit and only the width does not.
+    assert!(set(&mut board(-1., [2., 1.]), "Width A", "3000").is_err());
+    // To the nanometre, by any way to change it, and nothing is changed by a refusal.
+    layout(&mut board(0., [2147.483637, 1.])).unwrap_err();
+    let mut t = board(0., [2000., 1.]);
+    let was = t.clone();
+    assert!(set(&mut t, "Width B", "147.483638").is_err() && t == was);
+    assert!(set(&mut t, "Width B", "147.483637").unwrap());
+    assert_eq!(cells(&t)[1].xy("end"), Some([2147.483637, 4.]));
+    // A schematic goes further.
+    let sheet = |w: f64| sexpr::parse(&format!(
+        r#"(table (column_count 1) (column_widths {w}) (row_heights 4) (cells (table_cell "a" (at 0 0 0) (size {w} 4) (effects (font (size 1 1))))))"#)).unwrap();
+    layout(&mut sheet(3000.)).unwrap();
+    layout(&mut sheet(151848.5687)).unwrap();
+    assert!(layout(&mut sheet(151848.5688)).is_err());
+}

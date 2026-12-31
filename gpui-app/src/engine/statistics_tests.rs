@@ -107,7 +107,7 @@ fn json_statistics_preserve_types_units_and_unknowns() {
 #[ignore = "KICAD_TEST_BOARDS separated by colons, KICAD_TEST_OUT for the reports"]
 fn reports_of_boards() {
     let out = PathBuf::from(std::env::var_os("KICAD_TEST_OUT").unwrap());
-    for (i, path) in std::env::var("KICAD_TEST_BOARDS").unwrap().split(':').enumerate() {
+    for (i, path) in crate::test_files::listed("KICAD_TEST_BOARDS").iter().map(String::as_str).enumerate() {
         let path = Path::new(path);
         let name = path.file_stem().unwrap().to_string_lossy().into_owned();
         let mut doc = Document::open(path).unwrap();

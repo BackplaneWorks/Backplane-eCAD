@@ -192,6 +192,16 @@ test "two labels on one wire" {
     assert(got.contains("multiple_net_names Label 'A' Label 'B'"))
 }
 
+// KiCad 11: the outer prefix of a group may differ, as it does across a sheet pin.
+test "buses that share members but for the outer group prefix do not conflict" {
+    let bus = r#"(bus (pts (xy 50.8 50.8) (xy 76.2 50.8)) (uuid w))"#
+    let label = r#"(label "TEXT" (at AT 50.8 0) (effects (font (size 1.27 1.27))) (uuid AT))"#
+    for c in [("RES{A B}", "R{A B}", 0u64), ("RES{A B}", "R{B C}", 0), ("RES{A B}", "R{C D}", 1), ("{A B}", "R{A C}", 0), ("{A B}", "{C D}", 1), ("D[0..3]", "D[2..5]", 0), ("D[0..3]", "E[0..3]", 1)] {
+        let body = "$bus ${label.replace("TEXT", c.0).replace("AT", "50.8")} ${label.replace("TEXT", c.1).replace("AT", "63.5")}"
+        assert having(findings(body)?, "bus_to_bus_conflict").len() == c.2
+    }
+}
+
 test "a scan of the same file gives the same keys" {
     let body = "(wire (pts (xy 0 0) (xy 12.7 0)) (uuid a1))"
     assert(findings(body)? == findings(body)?)
@@ -1236,4 +1246,20 @@ test "a simulation model that can't be loaded is told as KiCad tells it" {
         let odd = model_told("good.lib", "OK", "nope=3")?
         assert odd[0] == "c1: Error reading simulation model from symbol '':\nUnknown simulation model parameter 'nope'" && odd.len() == 2
     }
+}
+
+test "sheet paths expand project variables once without changing the stored field" {
+    let vars: Map<str, str> = Map.new()
+    vars.insert("BLOCKS", "sub")
+    vars.insert("CHAIN", r"${BLOCKS}")
+    assert lookup_project("root", "") == ""
+    assert lookup_project("root", "{}") == "root"
+    let parent = "/p/inside/a.kicad_sch"
+    assert sheet_path(parent, r"${BLOCKS}/${PROJECTNAME}.kicad_sch", "root", vars) == "/p/inside/sub/root.kicad_sch"
+    assert sheet_path("//server/share/a.kicad_sch", r"${BLOCKS}/b", "root", vars) == "//server/share/sub/b"
+    assert sheet_path(parent, r"${CHAIN}/b", "root", vars) == r"/p/inside/${BLOCKS}/b"
+    for token in [r"${blocks}", r"${HOME}", r"${KIPRJMOD}", r"${UNKNOWN}"] {
+        assert sheet_path(parent, token, "root", vars) == child_file(parent, token)
+    }
+    assert sheet_path(parent, r"sub/${X.kicad_sch", "root", vars) == r"/p/inside/sub/${X.kicad_sch}"
 }

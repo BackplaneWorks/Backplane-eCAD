@@ -347,28 +347,31 @@ fn Sheet.zone(mut s: Sheet, z: Zone, f: Option<Foot>, on: Layers, nets: [str], i
     s.put_id(id, z.stamp)
     if !z.name.is_empty() { s.put("(name ${quoted(z.name)})") }
     s.put("(hatch ${if z.all_lines { "full" } else if z.edge { "edge" } else { "none" }} 0.5)")
-    if z.priority != 0 { s.put("(priority ${z.priority})") }
-    if z.tear { s.put("(attr (teardrop (type ${if z.at_pad { "padvia" } else { "track_end" }})))") }
-    s.put("(connect_pads ${match z.join { 1 => "yes", 2 => "no", 3 => "thru_hole_only", _ => "" }} (clearance ${mm(z.clear)}))(min_thickness ${mm(z.thin)})")
     if z.rule {
         s.put("(keepout (tracks ${allowed(z.no_tracks)}) (vias ${allowed(z.no_vias)}) (pads ${allowed(z.no_pads)}) (copperpour ${allowed(z.no_pour)}) (footprints ${allowed(z.no_parts)}))(placement (enabled no) (sheetname \"\"))")
+    } else {
+        if z.priority != 0 { s.put("(priority ${z.priority})") }
+        if z.tear { s.put("(attr (teardrop (type ${if z.at_pad { "padvia" } else { "track_end" }})))") }
+        s.put("(connect_pads ${match z.join { 1 => "yes", 2 => "no", 3 => "thru_hole_only", _ => "" }} (clearance ${mm(z.clear)}))(min_thickness ${mm(z.thin)})")
+        s.put("(fill${if z.filled { " yes" } else { "" }}${if z.hatched { "(mode hatch)" } else { "" }}")
+        if !z.tear { s.put("(thermal_gap ${mm(z.gap)}) (thermal_bridge_width ${mm(z.spoke)})") }
+        if z.ease != 0 { s.put("(smoothing ${if z.ease == 1 { "chamfer" } else { "fillet" }})${if z.ease_by != 0 { "(radius ${mm(z.ease_by)})" } else { "" }}") }
+        s.put("(island_removal_mode ${z.islands})")
+        if z.islands == 2 { s.put("(island_area_min ${mm(z.least)})") }
+        if z.hatched { s.put("(hatch_thickness ${mm(z.hatch)}) (hatch_gap ${mm(z.hatch_gap)}) (hatch_orientation ${real_text(z.hatch_turn)})(hatch_border_algorithm hatch_thickness) (hatch_min_hole_area ${real_text(z.hatch_least)})") }
+        s.put(")")
     }
-    s.put("(fill${if z.filled { " yes" } else { "" }}${if z.hatched { "(mode hatch)" } else { "" }}")
-    if !z.tear { s.put("(thermal_gap ${mm(z.gap)}) (thermal_bridge_width ${mm(z.spoke)})") }
-    if z.ease != 0 { s.put("(smoothing ${if z.ease == 1 { "chamfer" } else { "fillet" }})${if z.ease_by != 0 { "(radius ${mm(z.ease_by)})" } else { "" }}") }
-    s.put("(island_removal_mode ${z.islands})")
-    if z.islands == 2 { s.put("(island_area_min ${mm(z.least)})") }
-    if z.hatched { s.put("(hatch_thickness ${mm(z.hatch)}) (hatch_gap ${mm(z.hatch_gap)}) (hatch_orientation ${real_text(z.hatch_turn)})(hatch_border_algorithm hatch_thickness) (hatch_min_hole_area ${real_text(z.hatch_least)})") }
-    s.put(")")
     for r in z.rings {
         s.put("(polygon")
         if f.is_some() { let bent = !z.bent && r.nodes.any({ n => n.round }); s.points(if bent { ring_of(r.points()) } else { r.clone() }, f) } else { s.points(r, .None) }
         s.put(")")
     }
-    if z.as_drawn && !z.rings.is_empty() { for k in list { s.put("(filled_polygon (layer ${quoted(layer_text(k))})${if z.net == 0 { "(island yes)" } else { "" }}"); s.points(z.rings[0], .None); s.put(")") } }
-    for k in layers.list() {
-        if z.fill_at(k) is .Some(n) {
-            for p in z.fills[n].1.polys { if !p.is_empty() { s.put("(filled_polygon (layer ${quoted(layer_text(k))})${if z.net == 0 { "(island yes)" } else { "" }}"); s.points(rebent(p[0], z.rounds), .None); s.put(")") } }
+    if !z.rule {
+        if z.as_drawn && !z.rings.is_empty() { for k in list { s.put("(filled_polygon (layer ${quoted(layer_text(k))})${if z.net == 0 { "(island yes)" } else { "" }}"); s.points(z.rings[0], .None); s.put(")") } }
+        for k in layers.list() {
+            if z.fill_at(k) is .Some(n) {
+                for p in z.fills[n].1.polys { if !p.is_empty() { s.put("(filled_polygon (layer ${quoted(layer_text(k))})${if z.net == 0 { "(island yes)" } else { "" }}"); s.points(rebent(p[0], z.rounds), .None); s.put(")") } }
+            }
         }
     }
     for cp in z.custom_props { s.put("(custom_property ${quoted(cp.0)} ${quoted(cp.1)})") }
@@ -690,4 +693,20 @@ fn files_text(kept: [Kept]) -> str {
     }
     out.push_str(")")
     out.into_str_lossy()
+}
+
+test "Imported rule areas keep their restrictions without copper fill settings" {
+    let on = layers_of([F_CU])
+    let z = Zone { layers: on, rings: [], rule: true, no_tracks: true, priority: 3 }
+    let s = Sheet { out: std.bytes.Bytes.new() }
+    s.zone(z, .None, on, [])
+    let rule = s.out.to_str() ?? ""
+    assert rule.contains("(tracks not_allowed)") && rule.contains("(placement")
+    assert !rule.contains("(priority") && !rule.contains("(connect_pads") && !rule.contains("(min_thickness") && !rule.contains("(fill")
+    z.rule = false
+    let t = Sheet { out: std.bytes.Bytes.new() }
+    t.zone(z, .None, on, [])
+    let copper = t.out.to_str() ?? ""
+    assert copper.contains("(priority 3)") && copper.contains("(connect_pads") && copper.contains("(min_thickness") && copper.contains("(fill")
+    assert !copper.contains("(keepout")
 }

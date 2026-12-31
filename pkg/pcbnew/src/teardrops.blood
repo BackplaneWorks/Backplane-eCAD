@@ -105,6 +105,7 @@ priv fn middle(a: pcbnew.geom.P, b: pcbnew.geom.P) -> pcbnew.geom.P { pcbnew.geo
 priv fn meet(a: pcbnew.geom.P, b: pcbnew.geom.P, c: pcbnew.geom.P, d: pcbnew.geom.P, lines: bool) -> Option<pcbnew.geom.P> {
     if !lines && (std.num.max(a.x, b.x) < std.num.min(c.x, d.x) || std.num.max(c.x, d.x) < std.num.min(a.x, b.x) ||
         std.num.max(a.y, b.y) < std.num.min(c.y, d.y) || std.num.max(c.y, d.y) < std.num.min(a.y, b.y)) { return .None }
+    if !lines && pcbnew.parts.off_point(a, b, c, d) { return .None }
     let e = pcbnew.geom.sub(b, a)
     let f = pcbnew.geom.sub(d, c)
     let o = pcbnew.geom.sub(c, a)
@@ -112,7 +113,8 @@ priv fn meet(a: pcbnew.geom.P, b: pcbnew.geom.P, c: pcbnew.geom.P, d: pcbnew.geo
     if det == 0 {
         if e.x * o.y - e.y * o.x != 0 { return .None }
         if lines { return .Some(if c == d { c } else if a == b { a } else { middle(a, c) }) }
-        let level = std.num.max(e.x, -e.x) >= std.num.max(e.y, -e.y)
+        let way = if a == b { f } else { e }
+        let level = std.num.max(way.x, -way.x) >= std.num.max(way.y, -way.y)
         let (s0, s1, t0, t1) = if level { (a.x, b.x, c.x, d.x) } else { (a.y, b.y, c.y, d.y) }
         let lo = std.num.max(std.num.min(s0, s1), std.num.min(t0, t1))
         let hi = std.num.min(std.num.max(s0, s1), std.num.max(t0, t1))
@@ -585,6 +587,20 @@ priv fn named(a: str, b: str, slot: u64) -> str {
     spelled(x)
 }
 
+/// Gives every teardrop a name of its own. Pairs of items whose ids were counted up, as scripts do, can come to the same
+/// name, and to that of something on the board. The name after each is for its opening in the mask.
+priv fn set_apart(mut drops: Vec<Drop>, b: pcbnew.board.Board) {
+    let used: Set<str> = Set.new()
+    for it in b.items { if !it.uuid.is_empty() && !(it.kind == .Zone && b.zones[it.sub].teardrop) { used.insert(it.uuid.lower()) } }
+    for i in 0..drops.len() {
+        let v = bytes_of(drops[i].uuid)
+        while used.contains(spelled(v)) || used.contains(mask_name(spelled(v))) { stepped(mut v); stepped(mut v) }
+        drops[i].uuid = spelled(v)
+        used.insert(spelled(v))
+        used.insert(mask_name(spelled(v)))
+    }
+}
+
 /// The name of the mask opening over a teardrop.
 pub fn mask_name(id: str) -> str {
     let v = bytes_of(id)
@@ -852,8 +868,8 @@ priv fn bend(b: pcbnew.board.Board, o: Anchor, p: pcbnew.geom.P) -> Option<pcbne
     let size = pcbnew.geom.pt(0, 0)
     let r: i64 = 0
     for q in it.shapes { if (q.mask & pcbnew.board.bit(o.layer)) != 0 { form = q.form; size = q.box; r = q.corner; break } }
-    // KiCad turns the point with the pad instead of back, so on a slanted pad it can miss the corner. Same copper matters more.
-    let hub = pcbnew.geom.rotate(pcbnew.geom.sub(p, o.at), it.deg)
+    // As KiCad 11. KiCad 10 turned the point the wrong way, and missed the corners of slanted pads.
+    let hub = pcbnew.geom.rotate(pcbnew.geom.sub(p, o.at), -it.deg)
     let ax = std.num.max(hub.x, -hub.x)
     let ay = std.num.max(hub.y, -hub.y)
     let hx = size.x / 2
@@ -872,7 +888,7 @@ priv fn bend(b: pcbnew.board.Board, o: Anchor, p: pcbnew.geom.P) -> Option<pcbne
             c = pcbnew.geom.pt(0, if hub.y > 0 { hy - r } else { r - hy })
         }
     } else { return .None }
-    .Some(pcbnew.geom.add(o.at, pcbnew.geom.rotate(c, -it.deg)))
+    .Some(pcbnew.geom.add(o.at, pcbnew.geom.rotate(c, it.deg)))
 }
 
 /// The control point at the pad's end of a flank.
@@ -1543,6 +1559,7 @@ pub fn make_some(b: pcbnew.board.Board, r: pcbnew.rules.Rules, move only: Option
     }
     if b.setup.track_drops.enabled { at_ends(mut m) }
     if b.setup.junction_drops.enabled { at_junctions(mut m) }
+    set_apart(mut m.drops, m.b)
     if !some { rank(mut m.drops) }
     m.drops.clone()
 }

@@ -99,17 +99,17 @@ priv fn lies_on(c: CutArc,a: Point,m: Point,z: Point) -> bool {
 
 priv fn describe_push(mut b: pcbnew.board.Board,mut idx: BoardIndex,q: BoardQuery) -> Option<BoardShove> {
     let r = Request { op:"shove",path:[],world:[],margin:q.margin,budget:q.budget,drill:q.drill }
-    if q.net == q.mate_net || !append_lane(mut r,mut b,idx,q.net,q.path,q.drill) { return .None }
+    if (!q.mate_path.is_empty() && q.net == q.mate_net) || !append_lane(mut r,mut b,idx,q.net,q.path,q.drill,via_kind_of(q)) { return .None }
     let halves: Vec<(str,Vec<Segment>)> = [(q.net.clone(),q.path.clone())]
     if !q.mate_path.is_empty() {
-        if !append_lane(mut r,mut b,idx,q.mate_net,q.mate_path,q.drill) { return .None }
+        if !append_lane(mut r,mut b,idx,q.mate_net,q.mate_path,q.drill,via_kind_of(q)) { return .None }
         if !lane_fits(mut b,idx,r.path,q.path.len(),[q.mate_gap],[q.path.len()]) { return .None }
         halves.push((q.mate_net.clone(),q.mate_path.clone()))
     }
     let lanes: Vec<PairHalf> = []
     for one in halves {
-        let .Some(net) = b.net_ids.lookup(one.0) else { return .None }
-        let .Some(l) = lane_of(net,one.1,q.drill) else { return .None }
+        let .Some(net) = lane_net(b,one.0) else { return .None }
+        let .Some(l) = lane_of(net,one.1,q.drill,via_kind_of(q)) else { return .None }
         lanes.push(l)
     }
     // Who lets it give way has asked before without that, and got nothing.
@@ -117,7 +117,7 @@ priv fn describe_push(mut b: pcbnew.board.Board,mut idx: BoardIndex,q: BoardQuer
     let found: Option<ShoveChanges> = if single && q.yields { .None } else { push_for_pair(mut b,mut idx,lanes) }
     if found.is_none() && single {
         // It may give way for a while and come back. Only who asks for it gets another line.
-        let .Some(way) = push_and_yield(mut b,mut idx,lanes[0],q.yields) else { return .None }
+        let .Some(way) = push_and_yield(mut b,mut idx,lanes[0],q.yields,q.still) else { return .None }
         if q.yields { let trace = r.path[0].trace; r.path = as_line(way.1,trace) } else if way.1 != lanes[0].line { return .None }
         found = .Some(way.0)
     }
@@ -144,7 +144,7 @@ priv fn describe_push(mut b: pcbnew.board.Board,mut idx: BoardIndex,q: BoardQuer
 }
 
 priv fn may_push(q: BoardQuery) -> bool {
-    q.curves && q.mates.is_empty() && q.moving.is_empty() && q.keepouts.is_empty() && q.via_kind == "through"
+    q.curves && q.mates.is_empty() && q.moving.is_empty() && q.keepouts.is_empty()
 }
 
 priv fn snapshot_push(mut snap: Snapshot,q: BoardQuery) -> Option<BoardShove> {
@@ -324,15 +324,34 @@ priv fn moved_vias_fit(b: pcbnew.board.Board,idx: BoardIndex,moved: Vec<(u64,Poi
     true
 }
 
+// Whether a via of this kind can have these layers: all of them, or a run of two or more.
+priv fn via_reaches(b: pcbnew.board.Board,layers: u64,kind: pcbnew.board.ViaType) -> bool {
+    if layers == b.enabled & pcbnew.board.ALL_CU { return true }
+    if kind == .Through { return false }
+    let count: u64 = 0
+    let ended = false
+    for order in 0..b.copper {
+        if !pcbnew.board.has(layers,pcbnew.board.stack_layer(b,order)) { ended = count > 0; continue }
+        if ended { return false }
+        count += 1
+    }
+    count == 2 || (count > 2 && kind != .Micro)
+}
+
 // A lane is continuous on its own. Its net always comes from the board.
-priv fn append_lane(mut r: Request,mut b: pcbnew.board.Board,idx: BoardIndex,name: str,path: [Segment],drill: i64) -> bool {
-    let .Some(net) = b.net_ids.lookup(name) else { return false }
-    if net == 0 { return false }
+// The number of a net. A new track that has none is of net 0, as copper without a net.
+priv fn lane_net(b: pcbnew.board.Board,name: str) -> Option<u64> {
+    if name.is_empty() { .Some(0) } else { b.net_ids.lookup(name) }
+}
+
+priv fn append_lane(mut r: Request,mut b: pcbnew.board.Board,idx: BoardIndex,name: str,path: [Segment],drill: i64,
+                      kind: pcbnew.board.ViaType) -> bool {
+    let .Some(net) = lane_net(b,name) else { return false }
     let copper = b.enabled & pcbnew.board.ALL_CU
     let first = r.path.len()
     for i in 0..path.len() {
         let s = path[i]
-        if s.a == s.b && (drill <= 0 || drill >= s.trace.width || s.trace.layers != copper) { return false }
+        if s.a == s.b && (drill <= 0 || drill >= s.trace.width || !via_reaches(b,s.trace.layers,kind)) { return false }
         if i > 0 && (path[i-1].b != s.a || (path[i-1].trace.layers & s.trace.layers) == 0) { return false }
         if s.trace.layers & copper != s.trace.layers { return false }
         if s.a != s.b && s.trace.layers & (s.trace.layers-1) != 0 { return false }
@@ -482,9 +501,9 @@ priv fn shove_fanout(mut b: pcbnew.board.Board,idx: BoardIndex,q: BoardQuery,
                      leads: Vec<(Segment,u64)>) -> Option<Request> {
     let r = Request { op:"shove",path:[],world:[],margin:q.margin,budget:q.budget,
                       ids:q.ids.clone(),drill:q.drill }
-    if !append_lane(mut r,mut b,idx,q.net,q.path,q.drill) { return .None }
+    if !append_lane(mut r,mut b,idx,q.net,q.path,q.drill,via_kind_of(q)) { return .None }
     if !q.mate_path.is_empty() {
-        if q.mate_net == q.net || !append_lane(mut r,mut b,idx,q.mate_net,q.mate_path,q.drill) { return .None }
+        if q.mate_net == q.net || !append_lane(mut r,mut b,idx,q.mate_net,q.mate_path,q.drill,via_kind_of(q)) { return .None }
         if !lane_fits(mut b,idx,r.path,q.path.len(),[q.mate_gap],[q.path.len()]) { return .None }
     }
     // Where each lane ends, and the distance it asks for.
@@ -496,7 +515,7 @@ priv fn shove_fanout(mut b: pcbnew.board.Board,idx: BoardIndex,q: BoardQuery,
     }
     for m in q.mates {
         let first = r.path.len()
-        if !append_lane(mut r,mut b,idx,m.net,m.path,q.drill) { return .None }
+        if !append_lane(mut r,mut b,idx,m.net,m.path,q.drill,via_kind_of(q)) { return .None }
         let apart: Vec<i64> = []
         for g in gaps { apart.push(std.num.max(m.gap,g)) }
         if !lane_fits(mut b,idx,r.path,first,apart,ends) { return .None }
@@ -642,19 +661,69 @@ priv fn configured_shove(mut state: RuleBoard,q: BoardQuery) -> Option<Request> 
     shove_past(mut state.board,mut state.index,q)
 }
 
+// The copper that the path was allowed to cross goes away in the step that
+// lays it. `shove_past` has made sure that each UUID names one item.
+priv fn take_moving(mut d: pcbnew.coedit.OperationDelta,b: pcbnew.board.Board,moving: [str]) -> bool {
+    for id in moving {
+        let taken = false
+        for it in b.items {
+            if !(it.kind is .Track | .Via) || it.uuid != id { continue }
+            // Locked copper stays, and what the shove itself moved cannot go too.
+            if it.locked || d.touched_uuids.contains(id) { return false }
+            let a = Point { x:it.at.x,y:it.at.y }
+            let z = if it.kind == .Via { a } else { Point { x:it.end.x,y:it.end.y } }
+            let trace = Trace { net:it.net.to_i64(),layers:it.layers & pcbnew.board.ALL_CU,width:it.width }
+            d.push_item(item_delta(Segment { a,b:z,trace },id,""))
+            taken = true
+        }
+        if !taken { return false }
+    }
+    true
+}
+
 // Recompute using the snapshot matching base_seq. A foreign hold rejects
 // the plan in protected_delta. Never trust a client's obstacle or net IDs.
 pub fn plan_board_shove(mut snap: Snapshot,actor: str,base_seq: u64,input: str,
         reg: pcbnew.coedit.LeaseRegistry) -> Option<pcbnew.coedit.OperationDelta> {
     let q = std.json.decode<BoardQuery>(input) catch { std.json.Bad { .. } => { return .None } }
-    // This plan does not take the old copper away, so it cannot look past it.
-    if !q.shove || q.as_kicad || !q.moving.is_empty() || !valid_query(q) { return .None }
+    if !q.shove || q.as_kicad || !valid_query(q) { return .None }
     let .Some(r) = snapshot_shove(mut snap,q) else { return .None }
     let .Some(d) = protected_delta(actor,base_seq,r,reg,true) else { return .None }
-    // In-place via and curve changes preserve membership. Standalone
-    // deletes cannot replace group members without a matching group edit.
-    for item in d.deltas {
-        if item.op == .Delete && snap.board.group_of.contains(item.uuid) { return .None }
-    }
+    if !take_moving(mut d,snap.board,q.moving) { return .None }
+    if !regroup_shove(mut d,snap.board,r) { return .None }
+    let conflicts = pcbnew.coedit.check_delta_conflicts(d,reg)
+    if pcbnew.coedit.has_hard_conflict(conflicts) || (!r.allow_soft && !conflicts.is_empty()) { return .None }
     .Some(move d)
+}
+
+// In-place via and curve changes preserve membership. The pieces of a
+// track that goes take its place in its group, in the same step.
+priv fn regroup_shove(mut d: pcbnew.coedit.OperationDelta,b: pcbnew.board.Board,r: Request) -> bool {
+    let lines = LineChanges {}
+    for item in d.deltas {
+        if item.op != .Delete || !b.group_of.contains(item.uuid) { continue }
+        if !route_member_allowed(b,item.uuid) { return false }
+        for it in b.items {
+            if it.uuid != item.uuid { continue }
+            lines.removed.push(it.uuid.clone())
+            lines.original.push(Segment { a:Point { x:it.at.x,y:it.at.y },b:Point { x:it.end.x,y:it.end.y },trace:track_trace(it) })
+        }
+    }
+    if lines.removed.is_empty() { return true }
+    let .Some(change) = displaced(r) else { return false }
+    let kept: Set<u64> = Set.new()
+    let chords: Set<u64> = Set.new()
+    let _ = split_bends(r,change,mut kept,mut chords)
+    let ids: Vec<str> = []
+    let next = r.path.len()
+    for n in 0..change.added.len() {
+        let s = change.added[n]
+        if chords.contains(n) || s.a == s.b { continue }
+        if next >= r.ids.len() { return false }
+        lines.changed.push(s)
+        ids.push(r.ids[next].clone())
+        next += 1
+    }
+    for edit in group_edits(b,lines,ids) { d.push_item(edit) }
+    true
 }

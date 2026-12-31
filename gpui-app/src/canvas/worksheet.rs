@@ -30,6 +30,7 @@ impl Template {
                     && let Some(prev) = old.root.items().get(i)
                     && let Some(image) = old.images.get(&i)
                     && prev.get("data") == n.get("data")
+                    && prev.get("pngdata") == n.get("pngdata")
                     && prev.get("scale") == n.get("scale")
                 {
                     return Some((i, image.clone()));
@@ -43,8 +44,15 @@ impl Template {
 
 /// A logo of the title block, which no layer hides.
 fn logo(node: &Sexpr) -> Option<Print> {
-    let data: String = node.get("data")?.items().iter().skip(1).map(Sexpr::text).collect();
-    let bytes = base64::engine::general_purpose::STANDARD.decode(data).ok()?;
+    let words = |n: &Sexpr| n.items().iter().skip(1).map(Sexpr::text).collect::<String>();
+    let bytes = match (node.get("data"), node.get("pngdata")) {
+        (Some(data), _) => base64::engine::general_purpose::STANDARD.decode(words(data)).ok()?,
+        // Before KiCad 8: lines of bytes in hexadecimal, apart by blanks.
+        (None, old) => {
+            let hex: String = old?.all("data").map(|n| words(n) + " ").collect();
+            hex.split_whitespace().map(|b| u8::from_str_radix(b, 16)).collect::<Result<_, _>>().ok()?
+        }
+    };
     let scale = node.get("scale").and_then(|v| v.num(0)).unwrap_or(1.);
     if !scale.is_finite() || scale <= 0. || scale > 1000. {
         return None;
@@ -229,7 +237,7 @@ impl Drawing {
             (14.3, 1.5, "File: ${FILENAME}"),
             (10.7, 2., "Title: ${TITLE}"),
             (6.9, 1.5, "Size: ${PAPER}"),
-            (4.1, 1.5, "KiCad Blood"),
+            (4.1, 1.5, "Backplane-eCAD"),
         ] {
             self.label(
                 [a + 1., b - dy],
@@ -306,9 +314,9 @@ impl Layout {
             out = out.replace(&format!("%C{i}"), c);
         }
         // Sheet names and paths can themselves refer to project variables.
-        crate::engine::expand_text(&out.replace("%K", "KiCad Blood"), &|key| {
+        crate::engine::expand_text(&out.replace("%K", "Backplane-eCAD"), &|key| {
             if key == "KICAD_VERSION" {
-                return Some("KiCad Blood".into());
+                return Some("Backplane-eCAD".into());
             }
             if let Some((_, _, value)) = fields.iter().find(|f| f.0 == key) {
                 return Some((*value).clone());
@@ -556,6 +564,18 @@ mod tests {
         let pixels = image::load_from_memory(&png).unwrap().into_rgb8();
         assert_eq!(pixels.get_pixel(16, 10).0, [255, 0, 0]);
         assert_eq!(pixels.get_pixel(24, 10).0, [16, 22, 30]);
+    }
+
+    #[test]
+    fn a_logo_of_an_old_drawing_sheet_is_read() {
+        let mut png = vec![];
+        image::RgbaImage::from_pixel(30, 10, image::Rgba([255, 0, 0, 255])).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let lines: String = png.chunks(32).map(|c| format!("(data \"{} \")", c.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" "))).collect();
+        let new = base64::engine::general_purpose::STANDARD.encode(&png);
+        let read = |data: &str| logo(&parse(&format!("(bitmap (name \"\") (pos 20 20) (scale 1) {data})")).unwrap()).map(|p| p.mm);
+        assert!(read(&format!("(pngdata {lines})")).is_some());
+        assert_eq!(read(&format!("(pngdata {lines})")), read(&format!("(data \"{new}\")")));
+        assert!(read("(pngdata (data \"89 ZZ\"))").is_none() && read("").is_none());
     }
 
     #[test]

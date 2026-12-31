@@ -83,3 +83,17 @@ fn a_drawing_goes_onto_a_real_board() {
     doc.undo().unwrap();
     assert!(doc.text().unwrap() == before, "undo");
 }
+
+#[test]
+fn bare_lengths_are_in_the_unit_shown() {
+    use crate::engine::LengthUnit;
+    for (unit, typed, line) in [(LengthUnit::Mm, "25.4", "0.1 mm"), (LengthUnit::Mil, "1000", "3.93701 mil"), (LengthUnit::In, "1", "0.00393701 in")] {
+        let mut f = Form::new(Kind::Import, PathBuf::from("a.kicad_pcb"), 1);
+        f.unit = unit;
+        f.lay_out_import(vec!["F.SilkS".into()], true, "F.SilkS");
+        // What it starts with is the same line in every unit.
+        assert_eq!((f.typed("Line width").unwrap(), f.long("Line width").unwrap()), (line, 0.1));
+        set(&mut f, "X", typed);
+        assert_eq!(f.long("X").unwrap(), 25.4);
+    }
+}

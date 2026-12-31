@@ -47,8 +47,9 @@ test "copper-json has the outline, stackup, nets and vias as KiCad writes them" 
     provide { std.sys.MemFs(), std.tasks.Tasks.Deterministic } {
         let options = kicad_plot.BoardOptions { frame: false, drill: 0, gerber: true }
         let b = kicad_plot.board_from(SAMPLE_PCB.clone(), "sample.kicad_pcb", options)?
-        let out = kicad_cli.copper_json.write_board(kicad_cli.copper_json.Request { input: "sample.kicad_pcb" }, SAMPLE_PCB, mut b, "")?
+        let out = kicad_cli.copper_json.write_board(kicad_cli.copper_json.Request { input: r#"C:\Boards\sample.kicad_pcb"# }, SAMPLE_PCB, mut b, "")?
         let text = out.to_str() ?? ""
+        assert text.contains("\"board_file\": \"sample.kicad_pcb\"")
         for want in [
             "{\n  \"board_bbox_mm\": {\n    \"max_x\": 40.0,\n    \"max_y\": 30.0,", "\"canonical_name\": \"B.Cu\"", "\"net\": \"GND\",\n          \"net_code\": 1,"
             "\"name\": \"Dielectric 1\"", "\"schema_version\": 1", "\"z_center_mm\": ", "\"start_layer\": \"F.Cu\""

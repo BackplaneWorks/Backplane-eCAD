@@ -1087,6 +1087,20 @@ test "a zone keeps out of machined holes on the layers they are bored through" {
 )"#, 21018197208425148, 10000000000)?
 }
 
+// Poured by the KiCad 11 nightly 3186da1fc1. Settings without a stackup give the layers KiCad's default depths, and a hatch
+// takes the bore out with the zone's own clearance, but not the ring of a pad beside it.
+test "a bore ends at its depth and keeps its clearance in a hatch" {
+    pours_match(r#"(kicad_pcb (version 20261031) (generator "pcbnew") (generator_version "10.99") (general (thickness 1.6)) (paper "A4")
+ (layers (0 "F.Cu" signal) (4 "In1.Cu" signal) (6 "In2.Cu" signal) (2 "B.Cu" signal) (1 "F.Mask" user) (25 "Edge.Cuts" user)) (setup)
+ (via (at 10 10) (size 0.8) (drill 0.4) (front_post_machining counterbore (size 1.6) (depth 0.3)) (layers "F.Cu" "B.Cu") (net "A") (uuid "00000000-0000-4000-8000-000000000109"))
+ (via (at 30 10) (size 0.8) (drill 0.4) (backdrill (size 2) (layers "B.Cu" "In1.Cu")) (layers "F.Cu" "B.Cu") (net "A") (uuid "00000000-0000-4000-8000-000000000209"))
+ (footprint "T" (layer "F.Cu") (uuid "00000000-0000-4000-8000-000000000320") (at 32 10) (pad "1" thru_hole rect (at 0 0) (size 1.6 1.6) (drill 0.8) (layers "*.Cu") (net "A") (uuid "00000000-0000-4000-8000-000000000331")))
+ (via (at 10 30) (size 0.8) (drill 0.4) (back_post_machining countersink (size 1.6) (angle 90)) (layers "F.Cu" "B.Cu") (net "B") (uuid "00000000-0000-4000-8000-000000000409"))
+ (zone (net "A") (layers "F.Cu" "In1.Cu" "B.Cu") (uuid "00000000-0000-4000-8000-000000000001") (hatch edge 0.5) (connect_pads (clearance 0.25)) (min_thickness 0.2) (fill yes (mode hatch) (thermal_gap 0.3) (thermal_bridge_width 0.4) (hatch_thickness 0.6) (hatch_gap 0.9) (hatch_orientation 0)) (polygon (pts (xy 1 1) (xy 40 1) (xy 40 20) (xy 1 20))))
+ (zone (net "A") (layers "F.Cu" "In1.Cu" "B.Cu") (uuid "00000000-0000-4000-8000-000000000011") (hatch edge 0.5) (connect_pads (clearance 0.2)) (min_thickness 0.25) (fill yes (thermal_gap 0.4) (thermal_bridge_width 0.4) (island_removal_mode 1)) (polygon (pts (xy 1 22) (xy 40 22) (xy 40 40) (xy 1 40))))
+)"#, 3581233321246404, 10000000000)?
+}
+
 test "a custom pad's own spokes replace the four of the zone" {
     pours_match(r#"(kicad_pcb (version 20261031) (generator "pcbnew") (generator_version "10.99") (general (thickness 1.6)) (paper "A4")
  (layers (0 "F.Cu" signal) (4 "In1.Cu" signal) (6 "In2.Cu" signal) (2 "B.Cu" signal) (1 "F.Mask" user) (31 "F.CrtYd" user) (29 "B.CrtYd" user) (25 "Edge.Cuts" user) (27 "Margin" user))
@@ -1125,7 +1139,7 @@ test "a single 45 degree spoke on a square pad starts as KiCad's does" {
  (footprint "T" (layer "F.Cu") (uuid "00000000-0000-4000-8000-000000000504") (at 157.31 84.4) (pad "1" smd roundrect (at 0 0 90) (size 0.8 0.8) (layers "F.Cu") (net "A") (roundrect_rratio 0.25) (thermal_bridge_angle 45) (uuid "00000000-0000-4000-8000-000000000503")))
  (footprint "T" (layer "F.Cu") (uuid "00000000-0000-4000-8000-000000000506") (at 157.31 94.4) (pad "1" smd roundrect (at 0 0 90) (size 0.8 0.8) (layers "F.Cu") (net "A") (roundrect_rratio 0.25) (thermal_bridge_angle 45) (uuid "00000000-0000-4000-8000-000000000505")))
  (zone (net "A") (layers "F.Cu" "In1.Cu" "B.Cu") (uuid "00000000-0000-4000-8000-000000000001") (hatch edge 0.5) (connect_pads (clearance 0.2)) (min_thickness 0.25) (fill yes (thermal_gap 0.5) (thermal_bridge_width 0.5) (island_removal_mode 1)) (polygon (pts (xy 157.06 80) (xy 165 80) (xy 165 94.65) (xy 157.06 94.65) (xy 157.06 90) (xy 160 90) (xy 160 84.65) (xy 157.06 84.65))))
-)"#, 300188340873157, 3000000000)?
+)"#, 300213915516053, 3000000000)?
 }
 
 test "a spoke that sticks out of the zone goes with what its neighbours leave of it" {
@@ -1798,7 +1812,7 @@ test "a track outside the zone still sets scan lines at a slotted pad" {
     assert false
 }
 
-test "only foreign teardrops extend tile margins and they stay first-pass obstacles" {
+test "teardrops do not extend tile margins and stay first-pass obstacles, as since KiCad 17.4" {
     let b = pcbnew.board.parse(r#"(kicad_pcb (version 20261031)
         (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
         (zone (net "A") (layer "F.Cu") (uuid "plane") (connect_pads yes (clearance 0.2))
@@ -1811,7 +1825,7 @@ test "only foreign teardrops extend tile margins and they stay first-pass obstac
     let idx = index(b, pcbnew.board.F_CU)
     let .Some(job) = prepare_with_rules(b, rules, idx, "plane") else { assert false
         return }
-    assert job.higher.len() == 1 && job.higher[0][0].x <= 2000000
+    assert job.higher.is_empty()
     assert !job.pruned_twice && job.beside.is_empty()
     assert job.obstacles.len() == 1 && !job.obstacles[0].late
 }
@@ -1869,5 +1883,44 @@ test "a refill of some zones keeps the rings that saved copper of the rest needs
     provide { std.tasks.Tasks.Deterministic } {
         let some = refill_board_rings(b, rules, only)
         assert some.rings.len() == 1 && some.rings[0].layers == ["In1.Cu", "In2.Cu"]
+    }
+}
+
+test "spokes at an angle end at the pad's own relief and turn with a round pad, as in KiCad 11" {
+    let text = r#"(kicad_pcb (version 20261031)
+      (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+      (segment (start 7 11.4) (end 13 11.4) (width 0.3) (layer "F.Cu") (net "B") (uuid "low"))
+      (segment (start 7 8.6) (end 13 8.6) (width 0.3) (layer "F.Cu") (net "B") (uuid "high"))
+      (footprint "x" (layer "F.Cu") (at 10 10) (uuid "f1")
+        (pad "1" smd rect (at 0 0) (size 3 1.5) (layers "F.Cu") (net "A") (thermal_bridge_angle 30) (uuid "p1")))
+      (footprint "x" (layer "F.Cu") (at 25 10) (uuid "f2")
+        (pad "1" smd circle (at 0 0 20) (size 2 2) (layers "F.Cu") (net "A") (thermal_bridge_angle 30) (uuid "p2")))
+      (zone (net "A") (layer "F.Cu") (uuid "z") (connect_pads (clearance 0.2)) (min_thickness 0.2)
+        (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.4))
+        (polygon (pts (xy 2 2) (xy 38 2) (xy 38 20) (xy 2 20)))))"#
+    let b = pcbnew.board.parse(text)?
+    let rules = pcbnew.rules.prepare(mut b, "", "")
+    let .Some(job) = prepare_with_rules(b, rules, index(b, pcbnew.board.F_CU), "z") else { assert false
+        return }
+    let copper = pcbnew.polygon.fill(job)
+    // The nightly 3186da1fc1 keeps the side spokes; measured to a box around the pad they end in the clearance of the tracks.
+    assert pcbnew.polygon.contains(copper, pcbnew.polygon.point(11650000, 10953000))
+    assert pcbnew.polygon.contains(copper, pcbnew.polygon.point(8350000, 9047000))
+    assert !pcbnew.polygon.contains(copper, pcbnew.polygon.point(9480000, 10900000))
+    // 10 degrees one way and not the other.
+    assert pcbnew.polygon.contains(copper, pcbnew.polygon.point(26132500, 10199700))
+    assert !pcbnew.polygon.contains(copper, pcbnew.polygon.point(26132500, 9800300))
+}
+
+test "copper pinched from both sides is cut instead of joined, as in KiCad 11" {
+    // 0.227 mm of copper is left between the pads where the zone asks for 0.25. The areas are those of 3186da1fc1.
+    let cases: Vec<(str, i64)> = [("11.838", 1291823210000000), ("11.841", 1291945270000000), ("11.835", 1291931540000000)]
+    for (far, area) in cases {
+        pours_match(r#"(kicad_pcb (version 20260513) (generator "x") (general (thickness 1.6)) (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+  (gr_rect (start 0 0) (end 40 40) (stroke (width 0.1) (type solid)) (fill no) (layer "Edge.Cuts") (uuid "00000000-0000-4000-8000-000000000999"))
+  (zone (net "A") (layer "F.Cu") (uuid "00000000-0000-4000-8000-000000000001") (hatch edge 0.5) (connect_pads (clearance 0.3)) (min_thickness 0.25) (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.4) (island_removal_mode 1)) (polygon (pts (xy 2 2) (xy 38 2) (xy 38 38) (xy 2 38))))
+  (footprint "x" (layer "F.Cu") (at 10 10) (uuid "00000000-0000-4000-8000-000000000102") (pad "1" smd circle (at 0 0 0) (size 1 1) (layers "F.Cu") (net "B") (uuid "00000000-0000-4000-8000-000000000202")))
+  (footprint "x" (layer "F.Cu") (at 10 FAR) (uuid "00000000-0000-4000-8000-000000000103") (pad "1" smd circle (at 0 0 0) (size 1 1) (layers "F.Cu") (net "B") (uuid "00000000-0000-4000-8000-000000000203")))
+)"#.replace("FAR", far), area, 20000000000)?
     }
 }

@@ -1,18 +1,30 @@
 //! Board Setup: the stackup in the board, the limits, net classes, sizes and severities in the
-//! project, and the custom rules beside them. Nothing is written before Save.
+//! project, and the custom rules beside them. Nothing is written before Save. Schematic Setup is the same dialog
+//! over the project's schematic settings, see `sheets`.
+use std::borrow::Cow;
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use serde_json::{Value, json};
 
 use super::sexpr::{self, Sexpr, atom, list, quote};
-use crate::engine::{Document, dimensions, persist, teardrops};
+use line_calc::Wanted;
+use crate::engine::{Document, LengthUnit, dimensions, persist, teardrops};
 
-pub(crate) mod offsets;
+pub(crate) mod defaults;
 pub(crate) mod grown;
+mod import;
+mod line_calc;
+mod severities;
+pub(crate) mod sheets;
+pub(crate) mod offsets;
+pub(crate) mod rule_pages;
 mod text_box;
 mod view;
 pub use text_box::{Clip, TextBox};
 pub use view::{SetupCallback, render};
+use rule_pages::{PAGES, Rules};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Tab {
@@ -28,11 +40,58 @@ pub enum Tab {
     Zones,
     Severity,
     Rules,
+    /// What new text and drawings look like.
+    Text,
+    Format,
+    Mask,
+    Meanders,
+    Profiles,
+    Components,
+    /// The constraint rules of one of KiCad's pages.
+    Rule(usize),
+    /// Settings from another board or project.
+    Import,
+    /// The pages of Schematic Setup.
+    SheetFormat,
+    Annotation,
+    FieldNames,
+    BomPresets,
+    Compare,
+    PinMap,
+    Aliases,
+    Chains,
 }
 impl Tab {
-    pub const ALL: [Self; 11] = [Self::Stackup, Self::Layers, Self::Limits, Self::Classes, Self::Sizes, Self::Stacks, Self::Dimensions, Self::Teardrops, Self::Zones, Self::Severity, Self::Rules];
     pub fn label(self) -> &'static str {
-        ["Stackup", "Layers", "Constraints", "Net Classes", "Tracks & Vias", "Microvia Stacks", "Dimensions", "Teardrops", "Zones", "Violation Severity", "Custom Rules"][self as usize]
+        match self {
+            Self::Stackup => "Physical Stackup",
+            Self::Layers => "Layers",
+            Self::Limits => "Constraints",
+            Self::Classes => "Net Classes",
+            Self::Sizes => "Pre-defined Sizes",
+            Self::Stacks => "Microvia Stacks",
+            Self::Dimensions => "Dimensions",
+            Self::Teardrops => "Teardrops",
+            Self::Zones => "Zones",
+            Self::Severity => "Violation Severity",
+            Self::Rules => "Custom Rules",
+            Self::Text => "Text & Line Defaults",
+            Self::Format => "Formatting",
+            Self::Mask => "Solder Mask/Paste",
+            Self::Meanders => "Length-tuning Patterns",
+            Self::Profiles => "Tuning Profiles",
+            Self::Components => "Component Classes",
+            Self::Rule(page) => PAGES[page].title,
+            Self::Import => "Import Settings",
+            Self::SheetFormat => "Formatting",
+            Self::Annotation => "Annotation",
+            Self::FieldNames => "Field Name Templates",
+            Self::BomPresets => "BOM Presets",
+            Self::Compare => "Compare Symbol with Library",
+            Self::PinMap => "Pin Conflicts Map",
+            Self::Aliases => "Bus Alias Definitions",
+            Self::Chains => "Net Chains",
+        }
     }
 }
 
@@ -57,6 +116,39 @@ pub enum Table {
     Drop,
     /// Where the pattern of a fill starts on each copper layer.
     Offset,
+    TextDefault,
+    Format,
+    Mask,
+    Meander,
+    /// What new zones start with.
+    Zone,
+    Profile,
+    /// The layers of a tuning profile.
+    Lane(usize),
+    /// The delays of single vias of a tuning profile.
+    Hop(usize),
+    SheetClass,
+    /// Which footprints get a component class.
+    Assign,
+    /// The conditions of one of those.
+    When(usize),
+    /// The rules on one of the constraint pages, by their place in the file.
+    Rule(usize),
+    SheetFormat,
+    Annotation,
+    FieldName,
+    BomPreset,
+    BomFormat,
+    Compare,
+    /// What two kinds of pins on one net are.
+    PinMap,
+    /// How wires of a net class look.
+    Wire,
+    Alias,
+    /// The nets of a bus alias.
+    Member(usize),
+    Chain,
+    ChainClass,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -73,11 +165,40 @@ pub enum Action {
     /// Towards the first, which wins.
     Raise(usize),
     Lower(usize),
+    /// The rule above or below on its page changes places with this one.
+    Shift { page: usize, rule: usize, up: bool },
+    /// The row above or below changes places with this one.
+    Move(Table, usize, bool),
+    /// The same rule once more.
+    Copy(usize),
+    /// Show what belongs to this row.
+    Choose(Table, usize),
+    /// Work out a size of a tuning profile's layer from its impedance, and the delay.
+    WorkOut { profile: usize, row: usize, wanted: Wanted },
     /// Two more inner layers, or two fewer.
     Copper(bool),
     MakeStackup,
+    /// Ask for the board to import from. The window around the dialog does that.
+    PickBoard,
+    /// What KiCad has in this dialog and this editor elsewhere, by its name in the command palette.
+    Elsewhere(&'static str),
+    Tick(usize),
+    TickAll,
+    Import,
     /// Put the caret here; `keep` the other end of the selection.
     Caret { at: usize, keep: bool, word: bool },
+    /// Show on the board what a rule is about: this one, or the one the caret is in.
+    Matches(Option<usize>),
+    /// Look the rules over as DRC reads them.
+    CheckRules,
+    /// Back from the board to the dialog.
+    Return,
+    /// The menu of the rules at this place of the window, or none.
+    Menu(Option<[f32; 2]>),
+    /// A key of the menu, with Ctrl or Cmd.
+    Press(&'static str),
+    /// Larger letters in the rules, or smaller ones.
+    Letters(bool),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -90,6 +211,8 @@ pub enum Kind {
     Shift,
     Count,
     Number,
+    /// A number to either side of zero.
+    Signed,
     /// A share, stored as a part of one.
     Percent,
     Text,
@@ -133,6 +256,8 @@ const CLASS: &[Column] = &[
     col("microvia_drill", "uVia hole", Size),
     col("diff_pair_width", "Pair width", Size),
     col("diff_pair_gap", "Pair gap", Size),
+    col("tuning_profile", "Profile", Text),
+    col("pcb_color", "Color", Text),
 ];
 const DROP: &[Column] = &[
     col("", "For", Text),
@@ -236,14 +361,44 @@ impl Table {
             Self::Drop => DROP,
             Self::Offset => OFFSET,
             Self::Drc | Self::Erc => &[],
+            Self::TextDefault => defaults::TEXTS,
+            Self::Format => defaults::FORMAT,
+            Self::Mask => defaults::MASK,
+            Self::Meander => defaults::MEANDER,
+            Self::Zone => defaults::ZONE,
+            Self::Profile => defaults::PROFILE,
+            Self::Lane(_) => defaults::LANE,
+            Self::Hop(_) => defaults::HOP,
+            Self::SheetClass => defaults::SHEET_CLASS,
+            Self::Assign => defaults::ASSIGN,
+            Self::When(_) => defaults::WHEN,
+            Self::Rule(page) => defaults::rule_columns(page),
+            Self::SheetFormat => sheets::FORMATTING,
+            Self::Annotation => sheets::ANNOTATION,
+            Self::FieldName => sheets::FIELD_NAME,
+            Self::BomPreset | Self::BomFormat => sheets::PRESET,
+            Self::Compare => sheets::COMPARE,
+            Self::PinMap => sheets::PINS,
+            Self::Wire => sheets::WIRE,
+            Self::Alias => sheets::ALIAS,
+            Self::Member(_) => sheets::MEMBER,
+            Self::Chain => sheets::CHAIN,
+            Self::ChainClass => sheets::CHAIN_CLASS,
         }
     }
     pub fn is_list(self) -> bool {
-        matches!(self, Self::Board | Self::Limit | Self::Dimension)
+        matches!(self, Self::Board | Self::Limit | Self::Dimension | Self::Format | Self::Mask | Self::Zone | Self::SheetClass | Self::SheetFormat | Self::Annotation | Self::Compare)
     }
-    fn path(self) -> &'static str {
-        match self {
-            Self::Class => "/net_settings/classes",
+    fn path(self) -> Cow<'static, str> {
+        Cow::Borrowed(match self {
+            Self::Lane(p) => return format!("{}/{p}/layer_entries", defaults::PROFILES).into(),
+            Self::Hop(p) => return format!("{}/{p}/via_overrides", defaults::PROFILES).into(),
+            Self::Profile => defaults::PROFILES,
+            Self::Assign => defaults::ASSIGNMENTS,
+            Self::Class | Self::Wire => "/net_settings/classes",
+            Self::FieldName => sheets::FIELD_NAMES,
+            Self::BomPreset => "/schematic/bom_presets",
+            Self::BomFormat => "/schematic/bom_fmt_presets",
             Self::Pattern => "/net_settings/netclass_patterns",
             Self::Track => "/board/design_settings/track_widths",
             Self::Via => "/board/design_settings/via_dimensions",
@@ -253,8 +408,13 @@ impl Table {
             Self::Erc => "/erc/rule_severities",
             Self::Dimension => "/board/design_settings/defaults",
             Self::Limit => "/board/design_settings/rules",
-            Self::Layer | Self::Board | Self::Name | Self::Drop | Self::Offset => "",
-        }
+            _ => "",
+        })
+    }
+    /// Whether its cells are single values of the project, each with a default of its own.
+    fn has_defaults(self) -> bool {
+        use Table::*;
+        matches!(self, TextDefault | Format | Mask | Meander | Zone | Profile | Lane(_) | Hop(_) | SheetClass | Assign | When(_) | SheetFormat | Annotation | FieldName | BomPreset | BomFormat | Compare | Wire)
     }
     /// The first entry of the size lists stands for "from the net class" and is not shown.
     fn skip(self) -> usize {
@@ -263,6 +423,7 @@ impl Table {
 }
 fn kind_of(cell: Cell) -> Kind {
     match cell.0 {
+        t @ (Table::Drc | Table::Erc) if severities::is_pins(t, cell.1) => Choice(&["error", "ignore"]),
         Table::Drc | Table::Erc => LEVEL,
         t if t.is_list() => t.columns()[cell.1].kind,
         t => t.columns()[cell.2].kind,
@@ -295,7 +456,7 @@ impl Source {
         if !self.moved()? {
             return Ok(());
         }
-        Err(format!("{} was changed by another program. Close Board Setup and open it again", name(&self.path)))
+        Err(format!("{} was changed by another program. Close this and open it again", name(&self.path)))
     }
     fn write(&mut self, text: String) -> Result<(), String> {
         persist(&self.path, text.as_bytes()).map_err(|e| format!("{}: {e}", name(&self.path)))?;
@@ -311,7 +472,8 @@ fn name(path: &Path) -> String {
 pub struct BoardSetup {
     pub is_open: bool,
     pub tab: Tab,
-    pub mils: bool,
+    /// What lengths are shown in, and what a bare figure is read in.
+    pub unit: LengthUnit,
     pub field: Option<(Cell, TextBox)>,
     pub rules: TextBox,
     pub error: Option<String>,
@@ -327,15 +489,31 @@ pub struct BoardSetup {
     /// `general`, `layers` and `setup`.
     board: Vec<Sexpr>,
     board_was: Vec<Sexpr>,
-    /// The severities by name, in the file's order.
+    /// The rules, read from the text they were last asked for.
+    read: RefCell<Rc<Rules>>,
+    /// The tuning profile, component class, bus alias and net chain whose rows are shown.
+    pub chosen: [usize; 4],
+    /// The board to import settings from, and which.
+    pub import_from: Option<PathBuf>,
+    pub ticks: [bool; import::PARTS.len()],
+    /// What was just done, to be told.
+    pub said: Option<String>,
+    /// The checks with a severity, by name.
     checks: [Vec<String>; 2],
+    /// In Schematic Setup, what there is besides the project.
+    sheets: Option<sheets::Sheets>,
     sight: view::Sight,
+    /// The dialog is out of the way, so that the board can be seen.
+    pub aside: bool,
+    menu: Option<[f32; 2]>,
+    /// The size of the letters in the rules, over the usual one.
+    larger: f32,
 }
 
 const SECTIONS: [&str; 3] = ["general", "layers", "setup"];
 
 impl BoardSetup {
-    pub fn open(doc: &Document, mils: bool) -> Result<Self, String> {
+    pub fn open(doc: &Document, unit: LengthUnit) -> Result<Self, String> {
         let project_file = Source::open(doc.path().with_extension("kicad_pro"))?;
         let project = project_file.json()?;
         let rules_file = Source::open(doc.path().with_extension("kicad_dru"))?;
@@ -346,7 +524,7 @@ impl BoardSetup {
         let board = SECTIONS.iter().map(|s| doc.section(s)).collect::<Result<Vec<_>, _>>()?;
         let mut setup = Self {
             is_open: true,
-            mils,
+            unit,
             project_was: project.clone(),
             project,
             project_file,
@@ -358,23 +536,27 @@ impl BoardSetup {
             board,
             ..Self::default()
         };
-        setup.checks = [Table::Drc, Table::Erc].map(|t| {
-            let all = setup.project.pointer(t.path()).and_then(Value::as_object);
-            let mut names: Vec<String> = all.map_or(vec![], |m| m.keys().cloned().collect());
-            if let (Table::Drc, Some((new, old))) = (t, RENAMED.iter().find(|r| names.iter().any(|n| n == r.1))) {
-                // By its new name, once. From version 4 on, KiCad does not read the old one.
-                if setup.before_version_4() && !names.iter().any(|n| n == new) {
-                    names.iter_mut().filter(|n| n == old).for_each(|n| *n = new.to_string());
-                }
-                names.retain(|n| n != old);
-            }
-            names
-        });
+        setup.name_checks();
         Ok(setup)
+    }
+    fn rule_list(&self) -> Rc<Rules> {
+        let mut read = self.read.borrow_mut();
+        if !read.is_of(&self.rules.text) || !read.readable {
+            *read = Rc::new(Rules::read(&self.rules.text));
+        }
+        read.clone()
+    }
+    /// The rows of a table as they are shown. A rule goes by its place in the file.
+    pub fn row_ids(&self, table: Table) -> Vec<usize> {
+        match table {
+            Table::Class | Table::Wire => self.class_rows(),
+            Table::Rule(page) => self.rule_list().on(page),
+            _ => (0..self.rows(table)).collect(),
+        }
     }
 
     pub fn changed(&self) -> bool {
-        self.project != self.project_was || self.rules.text != self.rules_was || self.board != self.board_was
+        self.project != self.project_was || self.rules.text != self.rules_was || self.board != self.board_was || self.changes_sheet()
     }
 
     /// Whether KiCad still renames settings when it reads them. It does not when there is no version.
@@ -391,7 +573,7 @@ impl BoardSetup {
     // ---- tables
 
     fn entries(&self, table: Table) -> &[Value] {
-        self.project.pointer(table.path()).and_then(Value::as_array).map_or(&[], Vec::as_slice)
+        self.project.pointer(&table.path()).and_then(Value::as_array).map_or(&[], Vec::as_slice)
     }
     /// The value at `path`, made with the objects around it when it is missing.
     fn place(&mut self, path: &str, empty: Value) -> &mut Value {
@@ -402,6 +584,7 @@ impl BoardSetup {
                 *at = json!({});
             }
             let blank = if keys.peek().is_none() { empty.clone() } else { json!({}) };
+            let key = key.replace("~1", "/").replace("~0", "~");
             at = at.as_object_mut().expect("just made").entry(key).or_insert(blank);
         }
         if std::mem::discriminant(&*at) != std::mem::discriminant(&empty) {
@@ -410,7 +593,12 @@ impl BoardSetup {
         at
     }
     fn entries_mut(&mut self, table: Table) -> &mut Vec<Value> {
-        self.place(table.path(), json!([])).as_array_mut().expect("asked for a list")
+        let path = table.path();
+        // The way there may lead through another list.
+        if self.project.pointer(&path).is_some_and(Value::is_array) {
+            return self.project.pointer_mut(&path).and_then(Value::as_array_mut).expect("just seen");
+        }
+        self.place(&path, json!([])).as_array_mut().expect("asked for a list")
     }
     pub fn rows(&self, table: Table) -> usize {
         match table {
@@ -423,6 +611,12 @@ impl BoardSetup {
             Table::Dimension => DIMENSION.len(),
             Table::Drc => self.checks[0].len(),
             Table::Erc => self.checks[1].len(),
+            Table::TextDefault => 6,
+            Table::Meander => 3,
+            t if t.is_of_sheets() => self.sheet_rows(t),
+            t if t.is_list() => t.columns().len(),
+            Table::When(a) => self.conditions(a).count(),
+            Table::Rule(page) => self.rule_list().on(page).len(),
             t => self.entries(t).len().saturating_sub(t.skip()),
         }
     }
@@ -432,15 +626,15 @@ impl BoardSetup {
     fn limit_path(&self, key: &str) -> String {
         match key.strip_prefix('/') {
             Some(key) => format!("/board/design_settings/{key}"),
-            None => format!("{}/{}", Table::Limit.path(), self.stored(Table::Limit.path(), key)),
+            None => format!("{}/{}", Table::Limit.path(), self.stored(&Table::Limit.path(), key)),
         }
     }
     fn json_at(&self, Cell(table, row, column): Cell) -> Option<&Value> {
         match table {
             Table::Layer | Table::Board | Table::Name | Table::Drop | Table::Offset => None,
             Table::Limit => self.project.pointer(&self.limit_path(LIMIT[row].key)),
-            Table::Drc => self.project.pointer(table.path())?.get(self.stored(table.path(), self.check_name(table, row))),
-            Table::Erc => self.project.pointer(table.path())?.get(self.check_name(table, row)),
+            Table::Drc => self.project.pointer(&table.path())?.get(self.stored(&table.path(), self.check_name(table, row))),
+            Table::Erc => self.project.pointer(&table.path())?.get(self.check_name(table, row)),
             Table::Track => self.entries(table).get(row + 1),
             t => self.entries(t).get(row + t.skip())?.get(t.columns()[column].key),
         }
@@ -448,7 +642,7 @@ impl BoardSetup {
     /// The stored figure or word: lengths in mm. `None` when the file says nothing.
     fn raw(&self, cell: Cell) -> Option<String> {
         if cell.0 == Table::Dimension {
-            let defaults = self.project.pointer(cell.0.path()).unwrap_or(&Value::Null);
+            let defaults = self.project.pointer(&cell.0.path()).unwrap_or(&Value::Null);
             let style = dimensions::Style::read(defaults);
             let flag = |b| if b { "yes" } else { "no" };
             return Some(match DIMENSION[cell.1].key {
@@ -494,7 +688,19 @@ impl BoardSetup {
         if let Table::Layer | Table::Board = cell.0 {
             return self.layer_value(cell);
         }
+        if let Table::Rule(page) = cell.0 {
+            return self.rule_list().get(cell.1, rule_pages::heads(page)[cell.2].what);
+        }
+        if cell.0.is_of_sheets() {
+            return self.sheet_raw(cell);
+        }
+        if cell.0.has_defaults() {
+            return self.default_raw(cell);
+        }
         match self.json_at(cell)? {
+            // KiCad's word for no color at all.
+            Value::String(s) if cell.0 == Table::Class && s.starts_with("rgba(") && s.ends_with(", 0.000)") => None,
+            Value::String(s) if cell.0 == Table::Class && cell.2 == 9 && s.is_empty() => None,
             Value::String(s) => Some(s.clone()),
             Value::Bool(b) => Some(if *b { "yes" } else { "no" }.into()),
             v => v.as_f64().map(plain),
@@ -502,14 +708,35 @@ impl BoardSetup {
     }
     /// What the cell shows.
     pub fn text(&self, cell: Cell) -> String {
+        if let Cell(table @ (Table::Drc | Table::Erc), row, _) = cell {
+            return self.severity_of(table, row);
+        }
         let raw = self.raw(cell).unwrap_or_default();
         match (kind_of(cell), raw.parse::<f64>()) {
-            (Size | Length | Shift, Ok(v)) if self.mils => trim(format!("{:.3}", v / 0.0254)),
+            (Size | Length | Shift, Ok(v)) if self.unit != LengthUnit::Mm => self.figure_of(v),
             _ => raw,
+        }
+    }
+    /// A length in the unit in use, with enough places to read back as the same nanometre.
+    fn figure_of(&self, mm: f64) -> String {
+        match self.unit {
+            LengthUnit::Mm => plain(mm),
+            LengthUnit::Mil => trim(format!("{:.5}", mm / 0.0254)),
+            LengthUnit::In => trim(format!("{:.8}", mm / 25.4)),
+        }
+    }
+    fn unit_name(&self) -> &'static str {
+        match self.unit {
+            LengthUnit::Mm => "mm",
+            LengthUnit::Mil => "mil",
+            LengthUnit::In => "in",
         }
     }
     /// Whether there is anything to edit here.
     pub fn open_to(&self, cell: Cell) -> bool {
+        if let Some(open) = self.default_open(cell).or_else(|| self.sheet_open(cell)) {
+            return open;
+        }
         match cell {
             // KiCad finds the default class by its name.
             Cell(Table::Class, row, 0) => !self.is_default(row),
@@ -527,32 +754,53 @@ impl BoardSetup {
     /// What an empty cell of a class falls back to.
     pub fn inherited(&self, cell: Cell) -> Option<String> {
         let row = (0..self.rows(Table::Class)).find(|r| self.is_default(*r))?;
-        (cell.0 == Table::Class && cell.2 > 0 && cell.1 != row).then(|| self.text(Cell(Table::Class, row, cell.2)))
+        (matches!(cell.0, Table::Class | Table::Wire) && cell.2 > 0 && cell.1 != row).then(|| self.text(Cell(cell.0, row, cell.2)))
     }
 
     fn set(&mut self, cell: Cell, typed: &str) -> Result<(), String> {
-        let typed = typed.trim();
+        // A space before or after the list of pages is part of it.
+        let spaced = matches!(cell, Cell(Table::SheetFormat, row, _) if sheets::FORMATTING[row].kind == Text);
+        let typed = if spaced { typed } else { typed.trim() };
         if typed == self.text(cell) {
             return Ok(());
         }
         let Cell(table, row, column) = cell;
         let optional = table == Table::Class && column > 0 && !self.is_default(row)
             || matches!(cell, Cell(Table::Layer, _, 2 | 4) | Cell(Table::Name, _, 2) | Cell(Table::Board, 0, _));
+        if let Table::Rule(page) = table {
+            return self.set_rule(rule_pages::heads(page)[column].what, row, typed);
+        }
+        if typed.is_empty() && self.may_be_empty(cell) {
+            return match table {
+                Table::Class => self.set_class_word(row, column, ""),
+                t if t.is_of_sheets() => self.set_in_sheets(cell, ""),
+                _ => self.set_default(cell, ""),
+            };
+        }
         let value = match (typed, kind_of(cell)) {
             ("", _) if optional => None,
             ("", _) => return Err("A value is needed here".into()),
             (_, Text | Choice(_)) => Some(typed.to_owned()),
             (_, kind @ (Size | Length)) if table == Table::Limit => {
                 let [least, most] = range_of(LIMIT[row].key);
-                let v = self.figure(typed, kind)?;
+                let v = (self.figure(typed, kind)? * 1e6).round() / 1e6;
                 if !(least..=most).contains(&v) {
-                    let shown = |v: f64| if self.mils { format!("{} mil", trim(format!("{:.3}", v / 0.0254))) } else { format!("{} mm", plain(v)) };
+                    let shown = |v: f64| format!("{} {}", self.figure_of(v), self.unit_name());
                     return Err(format!("This is from {} to {}", shown(least), shown(most)));
                 }
-                Some(plain((v * 1e6).round() / 1e6))
+                Some(plain(v))
             }
             (_, kind) => Some(plain(self.number(typed, kind)?)),
         };
+        if table.is_of_sheets() {
+            return self.set_in_sheets(cell, &value.unwrap_or_default());
+        }
+        if table == Table::Wire && column == 0 {
+            return self.rename(row, typed);
+        }
+        if table.has_defaults() {
+            return self.set_default(cell, &value.unwrap_or_default());
+        }
         if table == Table::Name {
             return self.name_layer(row, column, value);
         }
@@ -567,6 +815,7 @@ impl BoardSetup {
         }
         match (table, column) {
             (Table::Class, 0) => return self.rename(row, typed),
+            (Table::Class, 9 | 10) => return self.set_class_word(row, column, typed),
             (Table::Pattern, 1) => {
                 let class = self.class_named(typed)?;
                 self.entries_mut(table)[row]["netclass"] = json!(class);
@@ -601,8 +850,8 @@ impl BoardSetup {
             }
             (Table::Drc | Table::Erc, Some(new)) => {
                 let name = self.check_name(table, row);
-                let name = if table == Table::Drc { self.stored(table.path(), name) } else { name }.to_owned();
-                self.place(table.path(), json!({}))[name] = new;
+                let name = if table == Table::Drc { self.stored(&table.path(), name) } else { name }.to_owned();
+                self.place(&table.path(), json!({}))[name] = new;
             }
             (Table::Track, Some(new)) => self.entries_mut(table)[row + 1] = new,
             (t, new) => {
@@ -617,6 +866,16 @@ impl BoardSetup {
         }
         Ok(())
     }
+    /// The tuning profile of a class, or its color on the board. None is an empty word, as KiCad writes it.
+    fn set_class_word(&mut self, row: usize, column: usize, typed: &str) -> Result<(), String> {
+        let (key, new) = match (column, typed) {
+            (9, _) => ("tuning_profile", self.profile_named(typed)?),
+            (_, "") => ("pcb_color", "rgba(0, 0, 0, 0.000)".to_owned()),
+            _ => ("pcb_color", color_word(typed).ok_or_else(|| format!("\"{typed}\" is not a color. Write it as #FF8000 or rgb(255, 128, 0)"))?),
+        };
+        self.entries_mut(Table::Class)[row][key] = json!(new);
+        Ok(())
+    }
     /// A preset of microvia stacks has a name of its own and joins two copper layers.
     fn stack_value(&self, row: usize, key: &str, value: String) -> Result<String, String> {
         let of = |r: usize, k: &str| self.entries(Table::Stack).get(r).and_then(|e| e[k].as_str()).unwrap_or_default().to_owned();
@@ -627,7 +886,11 @@ impl BoardSetup {
                 let other = of(row, if key == "start_layer" { "end_layer" } else { "start_layer" });
                 if layer == other { Err("A stack joins two different layers".into()) } else { Ok(layer) }
             }
-            "pitch" if value.parse::<f64>().is_ok_and(|v| v > super::via_stacks::FARTHEST) => Err(format!("This is up to {} mm", super::via_stacks::FARTHEST)),
+            "pitch" if value.parse::<f64>().is_ok_and(|v| v > super::via_stacks::FARTHEST) => Err(format!(
+                "This is up to {} {}",
+                self.figure_of(super::via_stacks::FARTHEST),
+                self.unit_name()
+            )),
             _ => Ok(value),
         }
     }
@@ -669,33 +932,34 @@ impl BoardSetup {
         put_defaults(setup, all);
         Ok(())
     }
-    /// In mm for lengths. A unit may be written behind the figure.
+    /// In mm for lengths. A unit or expression may be written behind the figure.
     fn number(&self, typed: &str, kind: Kind) -> Result<f64, String> {
         let length = matches!(kind, Size | Length | Shift);
         let v = self.figure(typed, kind)?;
+        let rounded = if length { (v * 1e6).round() / 1e6 } else { v };
         match kind {
-            Shift if v.abs() > 1000. => Err("That is more than a metre".into()),
-            _ if v < 0. && kind != Shift => Err("This cannot be below zero".into()),
-            Size if v < 1e-6 => Err("This must be above zero".into()),
-            _ if length && v > 1000. => Err("That is more than a metre".into()),
+            Shift if rounded.abs() > 1000. => Err("That is more than a metre".into()),
+            _ if rounded < 0. && !matches!(kind, Shift | Signed) => Err("This cannot be below zero".into()),
+            Size if rounded < 1e-6 => Err("This must be above zero".into()),
+            _ if length && rounded > 1000. => Err("That is more than a metre".into()),
             Count if v.fract() != 0. || v > 1000. => Err("This is a whole number".into()),
-            _ => Ok((v * 1e6).round() / 1e6),
+            _ => Ok(if length { rounded } else { (v * 1e6).round() / 1e6 }),
         }
     }
     fn figure(&self, typed: &str, kind: Kind) -> Result<f64, String> {
-        let length = matches!(kind, Size | Length | Shift);
+        if matches!(kind, Size | Length | Shift) {
+            return crate::engine::length_in(typed, self.unit);
+        }
         let lower = typed.to_lowercase();
-        let units = [("mils", 0.0254), ("mil", 0.0254), ("um", 1e-3), ("µm", 1e-3), ("mm", 1.), ("in", 25.4), ("\"", 25.4)];
-        let unit = units.iter().find_map(|(u, k)| lower.strip_suffix(u).map(|n| (n.trim_end(), *k)));
-        let (figure, scale) = match unit {
-            Some(found) if length => found,
-            _ if kind == Percent => (lower.trim_end_matches('%').trim_end(), 1.),
-            _ => (lower.as_str(), if length && self.mils { 0.0254 } else { 1. }),
+        let figure = if matches!(kind, Percent | Signed) {
+            lower.trim_end_matches('%').trim_end()
+        } else {
+            lower.as_str()
         };
         // A decimal comma.
         let figure = if figure.contains('.') { figure.to_owned() } else { figure.replace(',', ".") };
         let v = figure.parse::<f64>().ok().filter(|v| v.is_finite()).ok_or_else(|| format!("\"{typed}\" is not a number"))?;
-        Ok(v * scale)
+        Ok(v)
     }
 
     fn class_name(&self, row: usize) -> String {
@@ -751,9 +1015,30 @@ impl BoardSetup {
         });
     }
 
-    fn add(&mut self, table: Table) {
+    fn add(&mut self, table: Table) -> Result<(), String> {
+        if let Table::Rule(page) = table {
+            let rules = self.rule_list();
+            if !rules.readable {
+                return Err("The custom rules have a fault. Correct it under Custom Rules first".into());
+            }
+            self.splice(Some(rules.add(page)));
+            return Ok(());
+        }
+        if table.is_of_sheets() {
+            return self.add_in_sheets(table);
+        }
+        if table == Table::Wire {
+            self.add(Table::Class)?;
+            self.begin(Cell(table, self.rows(table) - 1, 0));
+            return Ok(());
+        }
         let row = self.rows(table);
         let new = match table {
+            Table::FieldName => {
+                let taken = |n: &String| self.entries(table).iter().any(|e| e["name"] == n.as_str());
+                let name = (1..).map(|n| if n == 1 { "Untitled Field".into() } else { format!("Untitled Field {n}") }).find(|n| !taken(n)).expect("endless");
+                json!({ "name": name, "url": false, "visible": false })
+            }
             Table::Class => {
                 let name = (1..).map(|n| if n == 1 { "New class".into() } else { format!("New class {n}") });
                 let name = name.into_iter().find(|n: &String| (0..row).all(|r| self.class_name(r) != *n)).expect("endless");
@@ -769,7 +1054,12 @@ impl BoardSetup {
                 json!({ "capped": false, "end_layer": if self.copper_names().iter().any(|l| l == "In1.Cu") { "In1.Cu" } else { "B.Cu" }, "filled": true, "name": name, "pitch": 0.0, "staggered": false, "start_layer": "F.Cu", "use_netclass": false, "via_drill": 0.1, "via_size": 0.3 })
             }
             Table::Pair => json!({ "gap": 0.2, "via_gap": 0.25, "width": 0.2 }),
-            _ => return,
+            Table::Profile => self.new_profile(),
+            Table::Lane(profile) => self.new_lane(profile)?,
+            Table::Hop(_) => self.new_hop(),
+            Table::Assign => json!({ "component_class": "", "conditions": {}, "conditions_operator": "ALL" }),
+            Table::When(a) => return self.add_condition(a),
+            _ => return Ok(()),
         };
         let all = self.entries_mut(table);
         if table.skip() == 1 && all.is_empty() {
@@ -783,12 +1073,42 @@ impl BoardSetup {
         if table == Table::Class {
             self.number_classes();
         }
+        match table {
+            Table::Profile => self.chosen[0] = row,
+            Table::Assign => self.chosen[1] = row,
+            _ => {}
+        }
         self.begin(Cell(table, row, 0));
+        Ok(())
     }
-    fn remove(&mut self, table: Table, row: usize) {
+    fn remove(&mut self, table: Table, row: usize) -> Result<(), String> {
+        match table {
+            Table::Rule(_) => {
+                let gone = self.rule_list().remove(row);
+                self.splice(Some(gone));
+                return Ok(());
+            }
+            Table::When(a) => return self.remove_condition(a, row),
+            Table::Profile => {
+                let name = self.raw(Cell(table, row, 0)).unwrap_or_default();
+                self.follow_profile(&name, "");
+            }
+            _ => {}
+        }
+        for (n, of) in [Table::Profile, Table::Assign, Table::Alias, Table::Chain].into_iter().enumerate() {
+            if table == of && self.chosen[n] > 0 && self.chosen[n] >= row {
+                self.chosen[n] -= 1;
+            }
+        }
+        if table.is_of_sheets() {
+            return self.remove_in_sheets(table, row);
+        }
+        if table == Table::Wire {
+            return self.remove(Table::Class, row);
+        }
         if table == Table::Class {
             if self.is_default(row) {
-                return;
+                return Ok(());
             }
             let name = self.class_name(row);
             self.reassign(&name, None);
@@ -797,6 +1117,7 @@ impl BoardSetup {
         if table == Table::Class {
             self.number_classes();
         }
+        Ok(())
     }
     /// The classes besides the default one, the winning one first.
     pub fn class_order(&self) -> Vec<usize> {
@@ -965,6 +1286,13 @@ impl BoardSetup {
         Ok(())
     }
     fn make_stackup(&mut self) {
+        let made = self.usual_stackup();
+        // KiCad writes it before everything else in `setup`.
+        self.part_mut("setup").items_mut().insert(1, made);
+        self.measure();
+    }
+    /// What KiCad takes a board to be made of that does not say it.
+    fn usual_stackup(&self) -> Sexpr {
         let copper = self.copper();
         let gaps = copper.len().saturating_sub(1).max(1) as f64;
         let board = self.part("general").get("thickness").and_then(|n| n.num(0)).unwrap_or(1.6);
@@ -989,9 +1317,7 @@ impl BoardSetup {
         all.extend(side("B", "Bottom").into_iter().rev());
         all.push(word("copper_finish", "None"));
         all.push(list("dielectric_constraints", [atom("no")]));
-        // KiCad writes it before everything else in `setup`.
-        self.part_mut("setup").items_mut().insert(1, list("stackup", all));
-        self.measure();
+        list("stackup", all)
     }
     fn add_copper(&mut self) -> Result<(), String> {
         self.set_copper(true, None)
@@ -1005,15 +1331,7 @@ impl BoardSetup {
         }
         let gone: Vec<String> = if more { vec![] } else { copper[copper.len() - 3..copper.len() - 1].to_vec() };
         if let (false, Some(doc)) = (more, doc) {
-            let text = doc.text()?;
-            for name in &gone {
-                let quoted = format!("\"{name}\"");
-                let count = |s: &str| s.matches(&*quoted).count();
-                let own: usize = SECTIONS.iter().filter_map(|s| doc.section(s).ok()).map(|n| count(&n.compact())).sum();
-                if count(&text) > own {
-                    return Err(format!("{name} is in use. Move or delete what is on it first"));
-                }
-            }
+            unused(&gone, doc)?;
         }
         let layers = self.part_mut("layers").items_mut();
         let bottom = layers.iter().position(|n| n.arg(0) == "B.Cu").ok_or("The board has no bottom copper layer")?;
@@ -1070,7 +1388,7 @@ impl BoardSetup {
     /// The next field to type in, in reading order.
     fn next(&self, Cell(table, row, column): Cell, back: bool) -> Option<Cell> {
         let width = if table.is_list() { 1 } else { table.columns().len() };
-        let rows: Vec<usize> = if table == Table::Class { self.class_rows() } else { (0..self.rows(table)).collect() };
+        let rows = self.row_ids(table);
         let at = rows.iter().position(|r| *r == row)? * width + column;
         let cells: Vec<Cell> = rows.iter().flat_map(|r| (0..width).map(|c| Cell(table, *r, c))).collect();
         let typed = |c: &&Cell| self.open_to(**c) && !matches!(kind_of(**c), Choice(_));
@@ -1085,11 +1403,24 @@ impl BoardSetup {
 
     /// `true` when something outside the dialog changed and has to be drawn again.
     pub fn act(&mut self, action: Action, doc: &mut Document) -> bool {
+        self.act_on(action, Some(doc))
+    }
+    /// The same for Schematic Setup too, which only needs the root sheet to save net chains.
+    pub fn act_on(&mut self, action: Action, doc: Option<&mut Document>) -> bool {
         self.error = None;
+        self.said = None;
         let leaving = std::mem::take(&mut self.leaving);
         if action == Action::Close {
             if self.changed() && !leaving {
                 self.leaving = true;
+            } else {
+                self.is_open = false;
+            }
+            return false;
+        }
+        if let Action::Elsewhere(_) = action {
+            if self.changed() {
+                self.error = Some(format!("Save first, or close without saving: that opens outside {}", self.title()));
             } else {
                 self.is_open = false;
             }
@@ -1101,6 +1432,16 @@ impl BoardSetup {
                 if word { field.select_word(at) } else { field.go(at, keep) }
             }
             return false;
+        }
+        match action {
+            Action::Return => { self.aside = false; return false }
+            Action::Menu(at) => { self.menu = at; return false }
+            Action::Letters(more) => {
+                self.larger = (self.larger + if more { 1. } else { -1. }).clamp(-4., 16.);
+                self.menu = None;
+                return false;
+            }
+            _ => self.menu = None,
         }
         if let Err(why) = self.commit() {
             self.error = Some(why);
@@ -1123,13 +1464,62 @@ impl BoardSetup {
                 }
                 _ => { self.begin(cell); Ok(()) }
             },
-            Action::Add(table) => { self.add(table); Ok(()) }
-            Action::Remove(table, row) => { self.remove(table, row); Ok(()) }
+            Action::Add(table) => self.add(table),
+            Action::Remove(table, row) => self.remove(table, row),
+            Action::Shift { page, rule, up } => {
+                let change = self.rule_list().shift(page, rule, up);
+                self.splice(change);
+                Ok(())
+            }
+            Action::Copy(rule) => {
+                let change = self.rule_list().copy(rule);
+                self.splice(change);
+                Ok(())
+            }
+            Action::Choose(table, row) => {
+                let n = match table {
+                    Table::Assign => 1,
+                    Table::Alias => 2,
+                    Table::Chain => 3,
+                    _ => 0,
+                };
+                self.chosen[n] = row;
+                Ok(())
+            }
+            Action::WorkOut { profile, row, wanted } => self.work_out(profile, row, wanted),
+            Action::Tick(n) => { self.ticks[n] ^= true; Ok(()) }
+            Action::TickAll => { self.ticks = [!self.ticks.contains(&true); import::PARTS.len()]; Ok(()) }
+            // The editor around the dialog does these.
+            Action::PickBoard | Action::Matches(_) | Action::CheckRules | Action::Press(_) => Ok(()),
+            Action::Import => match self.import_from.clone() {
+                None => Err(format!("Choose a {} to import from first", if self.is_schematic() { "project" } else { "board" })),
+                // Half of it is worse than nothing.
+                Some(from) => {
+                    let was = (self.project.clone(), self.board.clone(), self.rules.clone());
+                    let done = match doc {
+                        _ if self.is_schematic() => self.take_project(&from, &self.ticks.clone()),
+                        Some(doc) => self.take_over(&from, self.ticks, doc),
+                        None => Err("The board is not open".into()),
+                    };
+                    match &done {
+                        Err(_) => (self.project, self.board, self.rules) = was,
+                        Ok(()) => self.said = Some(format!("Imported from {}. Look it over, then save", name(&from))),
+                    }
+                    done
+                }
+            },
             Action::Raise(row) => { self.shift(row, true); Ok(()) }
             Action::Lower(row) => { self.shift(row, false); Ok(()) }
-            Action::Copper(more) => self.set_copper(more, Some(doc)),
+            Action::Move(table, row, up) => {
+                let to = if up { row.checked_sub(1) } else { Some(row + 1) };
+                if let Some(to) = to.filter(|to| *to < self.rows(table)) {
+                    self.entries_mut(table).swap(row, to);
+                }
+                Ok(())
+            }
+            Action::Copper(more) => self.set_copper(more, doc),
             Action::MakeStackup => { self.make_stackup(); Ok(()) }
-            Action::Close | Action::Caret { .. } => unreachable!("handled above"),
+            Action::Close | Action::Elsewhere(_) | Action::Caret { .. } | Action::Return | Action::Menu(_) | Action::Letters(_) => unreachable!("handled above"),
         };
         self.error = result.err();
         false
@@ -1141,13 +1531,38 @@ impl BoardSetup {
             _ => None,
         }
     }
+    /// The rules to look through, and the name of the one that is asked about.
+    pub fn rule_asked(&mut self, rule: Option<usize>) -> Result<(String, String), String> {
+        self.commit()?;
+        let list = self.rule_list();
+        if !list.readable {
+            check_rules(&self.rules.text).map_err(|(line, why)| format!("Line {line}: {why}"))?;
+        }
+        let (rules, name) = match rule {
+            Some(rule) => list.alone(rule).ok_or("That rule is gone")?,
+            None => (self.rules.text.clone(), list.name_at(self.rules.caret).ok_or("Place the cursor inside a (rule ...) block to show matching items.")?.to_owned()),
+        };
+        if name.is_empty() {
+            return Err("The rule under the cursor has no name; add a name to identify it.".into());
+        }
+        Ok((rules, name))
+    }
     /// A key for the dialog. The action is still to be done.
     pub fn key(&mut self, key: &str, cmd: bool, shift: bool, typed: Option<&str>) -> (Option<Action>, Option<Clip>) {
         self.error = None;
+        if self.aside || self.menu.is_some() {
+            return (match (self.aside, key) {
+                (true, "escape" | "enter") => Some(Action::Return),
+                (false, "escape") => Some(Action::Menu(None)),
+                _ => None,
+            }, None);
+        }
         match (key, &self.field) {
             ("s", _) if cmd => return (Some(Action::Save), None),
             ("escape", Some(_)) => self.field = None,
             ("escape", None) => return (Some(Action::Close), None),
+            // The pages of rules change the text of the rules, and undo there too.
+            ("z" | "y", None) if cmd && matches!(self.tab, Tab::Rule(_)) => drop(self.rules.key(key, cmd, shift, typed)),
             ("enter" | "tab", Some((cell, _))) => {
                 let cell = *cell;
                 match self.commit() {
@@ -1177,6 +1592,13 @@ impl BoardSetup {
     /// What KiCad or a fab would stumble over, in what was changed; for the rules also the line.
     fn wrong(&self) -> Option<(Tab, String, usize)> {
         let num = |cell| self.raw(cell).and_then(|v| v.parse::<f64>().ok());
+        if let Some((tab, why)) = self.wrong_in_sheets() {
+            return Some((tab, why, 0));
+        }
+        // A via of the board is not looked at in the schematic, where it cannot be corrected.
+        if self.project != self.project_was && self.is_schematic() {
+            return self.entries(Table::Pattern).iter().any(|p| p["pattern"] == "").then(|| (Tab::Classes, "A row under \"Nets by name\" has no name to look for".into(), 0));
+        }
         if self.project != self.project_was {
             for (table, size, tab) in [(Table::Class, 3, Tab::Classes), (Table::Class, 5, Tab::Classes), (Table::Via, 0, Tab::Sizes)] {
                 let default = (0..self.rows(table)).find(|r| table == Table::Class && self.is_default(*r));
@@ -1184,7 +1606,8 @@ impl BoardSetup {
                 for row in 0..self.rows(table) {
                     if let (Some(size), Some(hole)) = (of(row, size), of(row, size + 1)) && hole >= size {
                         let whose = if table == Table::Class { format!("{}: the", self.class_name(row)) } else { "A".into() };
-                        return Some((tab, format!("{whose} via hole of {hole} mm does not fit in a {size} mm via"), 0));
+                        let u = self.unit_name();
+                        return Some((tab, format!("{whose} via hole of {} {u} does not fit in a {} {u} via", self.figure_of(hole), self.figure_of(size)), 0));
                     }
                 }
             }
@@ -1193,11 +1616,15 @@ impl BoardSetup {
                 let of = |k: &str| stack[k].as_f64().filter(|v| *v > 0.);
                 if let (Some(size), Some(hole)) = (of("via_size"), of("via_drill")) && hole >= size {
                     let name = stack["name"].as_str().unwrap_or_default();
-                    return Some((Tab::Stacks, format!("{name}: the via hole of {hole} mm does not fit in a {size} mm via"), 0));
+                    let u = self.unit_name();
+                    return Some((Tab::Stacks, format!("{name}: the via hole of {} {u} does not fit in a {} {u} via", self.figure_of(hole), self.figure_of(size)), 0));
                 }
             }
             if self.entries(Table::Pattern).iter().any(|p| p["pattern"] == "") {
                 return Some((Tab::Classes, "A row under \"Nets by name\" has no name to look for".into(), 0));
+            }
+            if let Some((tab, why)) = self.wrong_default() {
+                return Some((tab, why, 0));
             }
         }
         if self.rules.text != self.rules_was
@@ -1206,8 +1633,8 @@ impl BoardSetup {
         }
         None
     }
-    /// `true` when the board changed.
-    fn save(&mut self, doc: &mut Document) -> Result<bool, String> {
+    /// `true` when the board or the root sheet changed.
+    fn save(&mut self, mut doc: Option<&mut Document>) -> Result<bool, String> {
         if let Some((tab, why, line)) = self.wrong() {
             self.tab = tab;
             if tab == Tab::Rules {
@@ -1217,6 +1644,7 @@ impl BoardSetup {
             }
             return Err(why);
         }
+        self.settle_aliases()?;
         let (project, rules) = (self.project != self.project_was, self.rules.text != self.rules_was);
         let changed: Vec<Sexpr> = self.board.iter().zip(&self.board_was).filter(|(a, b)| a != b).map(|(a, _)| a.clone()).collect();
         // Look at everything first, so that a refusal leaves nothing half done.
@@ -1226,10 +1654,13 @@ impl BoardSetup {
         if rules {
             self.rules_file.unmoved()?;
         }
+        let sheet = self.changes_sheet();
+        self.save_chains(doc.as_deref_mut())?;
         if !changed.is_empty() {
+            let doc = doc.ok_or("The board is not open")?;
             for (name, was) in SECTIONS.iter().zip(&self.board_was) {
                 if doc.section(name)? != *was {
-                    return Err("The board's setup was changed meanwhile. Close Board Setup and open it again".into());
+                    return Err("The board's setup was changed meanwhile. Close this and open it again".into());
                 }
             }
             doc.put_sections("Board setup", &changed)?;
@@ -1247,7 +1678,7 @@ impl BoardSetup {
             self.rules_file.write(text)?;
             self.rules_was = self.rules.text.clone();
         }
-        Ok(!changed.is_empty())
+        Ok(!changed.is_empty() || sheet)
     }
 }
 
@@ -1282,7 +1713,7 @@ pub fn sizes(board: &Path, setting: &str) -> Vec<Vec<f64>> {
         _ => return vec![],
     };
     let project = std::fs::read(board.with_extension("kicad_pro")).ok().and_then(|b| crate::engine::jsonc::parse(&b).ok());
-    let Some(all) = project.as_ref().and_then(|p| p.pointer(table.path())).and_then(Value::as_array) else { return vec![] };
+    let Some(all) = project.as_ref().and_then(|p| p.pointer(&table.path())).and_then(Value::as_array) else { return vec![] };
     let of = |v: &Value| match table {
         Table::Track => v.as_f64().map(|w| vec![w]),
         t => t.columns()[..2].iter().map(|c| v[c.key].as_f64()).collect(),
@@ -1295,6 +1726,47 @@ fn version_of(board: &Path) -> Option<i64> {
     let mut head = vec![];
     std::fs::File::open(board).ok()?.take(1000).read_to_end(&mut head).ok()?;
     String::from_utf8_lossy(&head).split_once("(version")?.1.split(')').next()?.trim().parse().ok()
+}
+/// Why these layers cannot go: something on the board is on one of them.
+fn unused(gone: &[String], doc: &mut Document) -> Result<(), String> {
+    if gone.is_empty() {
+        return Ok(());
+    }
+    let text = doc.text()?;
+    for name in gone {
+        let quoted = format!("\"{name}\"");
+        let count = |s: &str| s.matches(&*quoted).count();
+        let own: usize = SECTIONS.iter().filter_map(|s| doc.section(s).ok()).map(|n| count(&n.compact())).sum();
+        if count(&text) > own {
+            return Err(format!("{name} is in use. Move or delete what is on it first"));
+        }
+    }
+    Ok(())
+}
+/// A color as KiCad writes it, from `#FF8000`, `#FF800080`, `rgb(255, 128, 0)` or `rgba(255, 128, 0, 0.5)`.
+fn color_word(typed: &str) -> Option<String> {
+    let [r, g, b, a] = color_of(typed)?;
+    let [r, g, b] = [r, g, b].map(|c| (c * 255.).round() as u8);
+    Some(if a >= 1. { format!("rgb({r}, {g}, {b})") } else { format!("rgba({r}, {g}, {b}, {a:.3})") })
+}
+/// Red, green, blue and how solid it is, each up to 1.
+fn color_of(word: &str) -> Option<[f32; 4]> {
+    let word = word.trim().to_lowercase();
+    if let Some(hex) = word.strip_prefix('#') {
+        if !matches!(hex.len(), 6 | 8) || !hex.is_ascii() {
+            return None;
+        }
+        let of = |i: usize| hex.get(2 * i..2 * i + 2).map_or(Some(255), |h| u8::from_str_radix(h, 16).ok()).map(|v| v as f32 / 255.);
+        return Some([of(0)?, of(1)?, of(2)?, of(3)?]);
+    }
+    let inside = word.strip_prefix("rgba(").or_else(|| word.strip_prefix("rgb("))?.strip_suffix(')')?;
+    let all: Vec<f32> = inside.split(',').map(|v| v.trim().parse().ok()).collect::<Option<_>>()?;
+    let part = |v: f32| (0. ..=255.).contains(&v).then_some(v / 255.);
+    match all[..] {
+        [r, g, b] => Some([part(r)?, part(g)?, part(b)?, 1.]),
+        [r, g, b, a] if (0. ..=1.).contains(&a) => Some([part(r)?, part(g)?, part(b)?, a]),
+        _ => None,
+    }
 }
 /// Puts these where KiCad has them in `setup`, or nothing when they say nothing.
 fn put_defaults(setup: &mut Sexpr, all: Sexpr) {
@@ -1404,7 +1876,7 @@ fn check_rules(text: &str) -> Result<(), (usize, String)> {
         1
     };
     if whole.items()[0].key() != "version" {
-        return Err((line_of(0), "the first line must be (version 1)".into()));
+        return Err((line_of(0), "the first line must be (version 2)".into()));
     }
     let mut names = std::collections::HashSet::new();
     for (i, n) in whole.items().iter().enumerate() {
@@ -1425,3 +1897,6 @@ fn check_rules(text: &str) -> Result<(), (usize, String)> {
 #[cfg(test)]
 #[path = "board_setup/tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "board_setup/sheets_tests.rs"]
+mod sheets_tests;

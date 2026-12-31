@@ -658,8 +658,9 @@ pub fn constraint_pages(b: pcbnew.board.Board, r: pcbnew.rules.Rules, x: u64) ->
     for e in r.index[pcbnew.rules.slot_of(.Assertion)] {
         let rule = r.rules[e.0]
         begin(mut out, "Checking rule '${rule.name}'.")
-        if it.layers != 0 && it.layers & rule.layers == 0 { say(mut out, "Rule layer '${rule.layer_source}' not matched; rule ignored."); continue }
-        let c = pcbnew.rules.Case { kind: .Assertion, a: x, b: NONE, layer: low(it.layers) }
+        let on = pcbnew.rules.assertion_layer(b, x, rule.layers)
+        if on.is_none() { say(mut out, "Rule layer '${rule.layer_source}' not matched; rule ignored."); continue }
+        let c = pcbnew.rules.Case { kind: .Assertion, a: x, b: NONE, layer: on ?? 0 }
         if rule.when == NONE { say(mut out, "Unconditional rule applied.") }
         else {
             say(mut out, "Checking rule condition '${rule.source}'.")
@@ -743,14 +744,24 @@ pub fn beside(v: std.json.Value) -> Beside needs { std.sys.Fs } {
     Beside { project: move project, legacy: move legacy, rules: move rules, build: move build }
 }
 
-/// `a` and `b` are ids, `b` only for a clearance. `layer` is the active one, `units` mm, mils or in.
+/// `rule` asks for the items that rule is about, or with no name whether the rules can be read. `a` and `b` are ids, `b` only for a clearance. `layer` is the active one, `units` mm, mils or in.
 pub fn explain(text: str, from: Beside, v: std.json.Value) -> str {
     let b = pcbnew.board.parse_variant(text, field(v, "variant") ?? "") catch { pcbnew.board.Bad { why } => return refused_report(why) }
     if !from.project.is_empty() { pcbnew.board.read_project(mut b, from.project) catch { std.json.Bad { .. } => return refused_report("malformed project") } }
     else if !from.legacy.is_empty() { pcbnew.board.read_legacy_variables(mut b, from.legacy) }
     if !from.build.is_empty() { load_structure(mut b, from.build) }
     b.shown_in = match field(v, "units") ?? "" { "mils" => .Mils, "in" => .Inch, _ => .Mm }
+    if field(v, "rule").is_some() { pcbnew.board.add_pictures(mut b) }
     let r = pcbnew.rules.prepare(mut b, from.project, from.rules)
+    if field(v, "rule") is .Some(name) {
+        if r.fault is .Some(f) {
+            let why = if f.why.starts_with("ERROR: ") { "${f.why[7..f.why.len()]}" } else { f.why.clone() }
+            // KiCad counts each line of a rule file twice, but not in its dialog, which is where this is shown.
+            return refused_report(if f.line == 0 { "Rule '${f.rule}': $why" } else { "Line ${(f.line + 1) / 2}: $why" })
+        }
+        // Without a name only the rules are looked over.
+        return if name.is_empty() { "{\"ok\":true,\"items\":[]}" } else { matches_told(b, r, name) }
+    }
     let x = match item_named(b, field(v, "a") ?? "") { .Ok(i) => i, .Err(why) => return refused_report(why) }
     let pages: Vec<ReportPage> = []
     if field(v, "b") is .Some(other) {

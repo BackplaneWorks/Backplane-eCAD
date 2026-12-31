@@ -5,11 +5,11 @@ usage: old_sch_diff.py CLI [KICAD_SOURCE] [N SEED]
 
 Takes KiCad's own QA files, each with its folder, and N copies of them with random edits. The bridge is off.
 """
-import collections, os, random, re, shutil, subprocess, sys, tempfile
+import collections, json, os, random, re, shutil, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-KICAD = os.environ.get("KICAD_CLI", os.path.expanduser("~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli"))
+KICAD = os.environ.get("KICAD_CLI", os.path.expanduser("~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5/bin/kicad-cli"))
 CLI = os.path.abspath(sys.argv[1])
 SOURCE = Path(sys.argv[2] if len(sys.argv) > 2 else os.environ.get("KICAD_SRC", ".ref/Backplane_KiCad")).resolve()
 N, SEED = (int(sys.argv[3]), int(sys.argv[4])) if len(sys.argv) > 4 else (0, 1)
@@ -20,7 +20,7 @@ SAID = ("Failed to load schematic", "Error saving schematic file", "does not exi
 KEEP = {".sch", ".lib", ".dcm", ".kicad_pro", ".pro", ".kicad_sym"}
 
 def plain(data):
-    t = data.decode("utf-8", "replace")
+    t = data.decode("utf-8", "replace").replace("\r\n", "\n")
     t = re.sub(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:[+-]\d{4}|Z)?", "TIME", t)
     t = re.sub(r"(?m)^%%CreationDate.*$|^/(?:CreationDate|ModDate).*$", "", t)
     # Ids KiCad draws at random are named by where they first stand.
@@ -48,7 +48,6 @@ def entities(t):
 
 def findings(t):
     """KiCad writes the findings, and the items of one, in an order that changes from run to run."""
-    import json
     d = json.loads(t)
     for s in d["sheets"]:
         for v in s["violations"]: v["items"].sort(key=lambda i: json.dumps(i, sort_keys=True))
@@ -95,28 +94,58 @@ def run(exe, folder, name, kind, tmp):
     text = (p.stdout + p.stderr).decode("utf-8", "replace")
     files = {}
     for f in ([out] if out.is_file() else sorted(out.rglob("*")) if out.is_dir() else []):
-        if f.is_file(): files[f.name] = plain((pdf_text(f.read_bytes()) if kind == "pdf" else f.read_bytes()).replace(str(home).encode(), b"HOME"))
+        if f.is_file():
+            data = pdf_text(f.read_bytes()) if kind == "pdf" else f.read_bytes()
+            base = str(home).encode()
+            if kind == "netlist":
+                base = base.replace(b"\\", b"\\\\")
+            # Sheetfile uses forward slashes even when design/source uses native separators.
+            files[f.name] = plain(data.replace(base, b"HOME").replace(home.as_posix().encode(), b"HOME"))
     if kind == "erc" and files: files = {k: findings(v) for k, v in files.items()}
     if kind in ("ps", "dxf"): files = {k: (painted if kind == "ps" else entities)(v) for k, v in files.items()}
     shutil.rmtree(home)
-    return (p.returncode, next((s for s in SAID if s in text), ""), files)
+    # KiCad exits with -1 on some unreadable legacy files. Windows
+    # exposes the unsigned DWORD, POSIX only its low byte.
+    code = 255 if os.name == "nt" and exe == KICAD and p.returncode == 0xffffffff else p.returncode
+    return (code, next((s for s in SAID if s in text), ""), files)
 
 def told(files):
-    import json
     return collections.Counter((s.get("path"), json.dumps({k: v for k, v in x.items() if k != "items"}, sort_keys=True), json.dumps([(i["description"], i["pos"]) for i in x["items"]]))
                                for t in files.values() for s in json.loads(t)["sheets"] for x in s["violations"])
 
 def as_one_of_kicads(a, b, folder, name, tmp):
     """Which of several labels or pins a finding is about changes from run to run of KiCad: ours must have each finding
     that all runs have, none that no run has, and as many."""
-    ours, runs = told(b[2]), [told(a[2])]
-    if a[:2] != b[:2] or sum(ours.values()) != sum(runs[0].values()): return False
-    for _ in range(40):
-        runs.append(told(run(KICAD, folder, name, "erc", tmp)[2]))
-        every, some = runs[0], runs[0]
-        for r in runs: every, some = every & r, some | r
-        if not every - ours and not ours - some: return True
-    return False
+    if a[:2] != b[:2] or a[0] != 0 or not a[2] or a[2].keys() != b[2].keys():
+        return False
+
+    def counts(items):
+        totals = collections.Counter()
+        for (sheet, rule, _), n in items.items():
+            # KiCad attaches this cross-sheet warning to whichever global
+            # label got the lowest random UUID. Count it project-wide, but
+            # still require its exact sheet and both locations in a real run.
+            if json.loads(rule)["type"] == "same_local_global_label":
+                sheet = None
+            totals[sheet, rule] += n
+        return totals
+
+    ours = told(b[2])
+    every = some = told(a[2])
+    if counts(ours) != counts(every):
+        return False
+    # A particular pair of repeated labels can be rare on flat_hierarchy.
+    # Preserve exact item coordinates and multiplicities across the sample.
+    for _ in range(160):
+        if not every - ours and not ours - some:
+            return True
+        sample = run(KICAD, folder, name, "erc", tmp)
+        if sample[:2] != a[:2] or sample[2].keys() != a[2].keys():
+            return False
+        observed = told(sample[2])
+        every = every & observed
+        some = some | observed
+    return not every - ours and not ours - some
 
 def edited(folder, name, seed, tmp):
     """A copy with some of its numbers, words or lines changed."""

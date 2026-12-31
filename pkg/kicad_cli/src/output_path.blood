@@ -23,6 +23,7 @@ fn names_for(out: str, source: str, file: str, defines: [str]) -> kicad_cli.job_
         let key = e.key.to_str() catch { _ => continue }
         names.env.insert(key.clone(), e.value.to_str() catch { _ => continue })
     }
+    names.env = kicad_cli.plot.with_folders(names.env)
     names.title = kicad_cli.job_paths.title_of(source)
     for d in defines {
         let eq = d.find("=") ?? continue
@@ -53,7 +54,7 @@ fn names_for(out: str, source: str, file: str, defines: [str]) -> kicad_cli.job_
 /// `out` with its names filled in, for the board or schematic `source` of `file`. KiCad's own folders that are not set stay.
 pub fn filled_path(out: str, source: str, file: str, defines: [str]) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     if !has_names(out) { return out.clone() }
-    kicad_cli.job_paths.path(out, names_for(out, source, file, defines)) ?? out.clone()
+    kicad_cli.job_paths.path(out, names_for(out, source, file, defines))
 }
 
 /// `args`, which are `spelled`, with the names in the output path filled in.

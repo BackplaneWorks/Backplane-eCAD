@@ -1,0 +1,62 @@
+namespace kicad_import
+
+// Package drawings place pins directly, without a board's component instances.
+// Their pin numbers are separate drawing texts which must not reach the silk.
+fn AlgBoard.pin_label(mut o: AlgBoard, key: u64) -> str {
+    let .Some(w) = o.g.want(key, 0x30) else { return "" }
+    let index = (if o.g.a == 1 { 7 } else { 3 }) + o.g.b
+    let .Some(t) = o.g.want(o.g.w(w, index), 0x31) else { return "" }
+    o.g.text_at(t.at + 4 * (6 + o.g.b), o.g.half(t, 5, true))
+}
+
+fn drawing_border(on: u64) -> bool { on >> 8 == 1 || on >> 8 == 4 }
+
+pub fn read_allegro_footprint(move data: Vec<u8>, name: str) -> Item fails { Broken } {
+    let o = allegro_base(move data, [])?
+    let at = pt(0, 0)
+    let f = Foot { lib: "", name: name.clone(), back: false, at, angle: 0.0,
+        reference: hold_words("REF**", F_SILK, at), value: hold_words(name, F_FAB, at),
+        board_only: false, arcs_at_home: true }
+    let m = AlgMade { foot: f, seen: AlgSeen.new(), order: [] }
+    let labels: Set<u64> = Set.new()
+    let pins: Vec<(u64, u64)> = []
+    for key in o.g.blocks.keys() {
+        let pin = o.g.blocks.lookup(key) ?? continue
+        if pin.kind == 0x29 { pins.push((pin.at, key)) }
+    }
+    pins.sort()
+    for pair in pins {
+        let pin = o.g.blocks.lookup(pair.1) ?? continue
+        let .Some(stack) = o.g.want(o.g.w(pin, 8), 0x1c) else { fail broken("Missing Allegro pin padstack") }
+        let label = o.g.w(pin, 10)
+        if label != 0 { labels.insert(label) }
+        let number = o.pin_label(label)
+        let pads = o.pad(stack, number, 0, false)
+        for i in 0..pads.len() {
+            pads[i].at = o.at(pin, 6)
+            pads[i].angle = turned(milli(o.g.w(pin, 13)))
+            m.foot.pads.push(pads[i].clone())
+        }
+    }
+    for list in [L_GRAPHICS, L_SHAPES, L_AREAS] {
+        for k in o.g.list(list)? {
+            if k.kind != 0x14 && k.kind != 0x0e && k.kind != 0x24 && k.kind != 0x28 { continue }
+            if drawing_border(o.g.on(k)) { continue }
+            if list != L_GRAPHICS && alg_zone(o.g.on(k)) {
+                if o.zone(k, []) is .Some(z) { m.foot.zones.push(z.0.clone()) }
+            } else { let items = o.items(k)?; m.put(items) }
+        }
+    }
+    let texts: Vec<AlgBlock> = []
+    for k in o.g.list(L_TEXTS)? {
+        if k.kind == 0x30 && !labels.contains(o.g.key(k)) && !drawing_border(o.g.on(k)) { texts.push(k) }
+    }
+    o.part_texts(mut m, texts, false)
+    let fields = o.g.lists[L_TEXTS]
+    if o.field_model(fields.1, fields.0)? is .Some(model) { m.foot.shapes.push(model.clone()) }
+    if m.foot.pads.is_empty() && m.foot.drawn.is_empty() && m.foot.texts.is_empty() && m.foot.zones.is_empty() {
+        fail broken("The drawing file contains no footprint items")
+    }
+    m.foot.finish_allegro()
+    o.b.library_item(m.foot, name, at, [])
+}

@@ -22,12 +22,14 @@ test "library comparison unplaces rotated symmetric pads and ignores net assignm
     assert !differs(src.replace("(1 F.Mask user) (3 B.Mask user)", "").replace("F.Mask", "B.Mask"), lib)
 }
 
-test "library lines normalize direction before applying the position tolerance" {
+test "library lines match within the position tolerance, whichever end comes first" {
     let lib = r#"(footprint R (layer F.Cu)
         (fp_line (start -1 -2) (end -1 -1) (layer F.CrtYd)))"#
     let src = "(kicad_pcb $lib)"
     assert !differs(src.replace("-1 -2", "-1 -2.000001"), lib)
-    assert differs(src.replace("-1 -2", "-1.000001 -2"), lib)
+    // Sorted by their ends the two come out the other way round.
+    assert !differs(src.replace("-1 -2", "-1.000001 -2"), lib)
+    assert differs(src.replace("-1 -2", "-1.00002 -2"), lib)
 }
 
 /// A footprint of one part on the board and in the library, where the board's copy stands as `stand` says.
@@ -172,4 +174,42 @@ test "polygon arcs are split by whole degrees" {
     pcbnew.board.polygon_arc(mut ring, pcbnew.geom.pt(1000000, 0), pcbnew.geom.pt(707107, 707107), pcbnew.geom.pt(0, 1000000), 1000)
     assert ring[ring.len() - 1] == pcbnew.geom.pt(0, 1000000)
     for p in ring { assert (pcbnew.geom.norm(pcbnew.geom.pt(0, 0), p) - 1000000.0).abs() < 1100.0 }
+}
+
+test "library graphics pair up although a nanometre changes their order" {
+    let here = "(layer F.Cu) (transform (translate 10 12) (rotate 0) (scale 1 1))"
+    let lines = "(fp_line (start 0 A) (end 5 A) (stroke (width 0.1) (type solid)) (layer F.SilkS)) (fp_line (start B 3) (end 5 3) (stroke (width 0.1) (type solid)) (layer F.SilkS))"
+    let part = lines.replace("A", "0").replace("B", "0.000001")
+    assert !part_differs(here, lines.replace("A", "0.000001").replace("B", "0"), part)
+    assert part_differs(here, lines.replace("A", "0.1").replace("B", "0"), part)
+    // Each of the library's counts once.
+    assert part_differs(here, lines.replace("A", "3").replace("B", "0"), part)
+}
+
+test "an outline that is a rectangle within the tolerance matches one" {
+    let here = "(layer F.Cu) (transform (translate 10 12) (rotate 0) (scale 1 1))"
+    let part = "(fp_rect (start 0 0) (end 2 1) (stroke (width 0.1) (type solid)) (fill no) (layer F.SilkS))"
+    let outline = "(fp_poly (pts (xy 0 0) (xy 2 X) (xy 2 1) (xy 0 1)) (stroke (width 0.1) (type solid)) (fill no) (layer F.SilkS))"
+    assert !part_differs(here, outline.replace("X", "0.000005"), part)
+    assert part_differs(here, outline.replace("X", "0.02"), part)
+}
+
+test "the corner radius of a rectangle in a custom pad counts" {
+    let here = "(layer F.Cu) (transform (translate 10 12) (rotate 0) (scale 1 1))"
+    let part = "(pad 1 smd custom (at 0 0) (size 1 1) (layers F.Cu) (options (clearance outline) (anchor rect)) (primitives (gr_rect (start -1 -1) (end 1 1) (width 0.1) (radius 0.2) (fill yes))))"
+    assert !part_differs(here, part, part)
+    assert part_differs(here, part.replace("0.2", "0.3"), part)
+}
+
+test "library rule areas pair up in any order, and where parts go in them counts" {
+    let here = "(layer F.Cu) (transform (translate 0 0) (rotate 0) (scale 1 1))"
+    let one = "(zone (net 0) (layers F.Cu In1.Cu In2.Cu) (hatch edge 0.5) (connect_pads (clearance 0)) (min_thickness 0.25) (keepout (tracks not_allowed) (vias allowed) (pads allowed) (copperpour allowed) (footprints allowed)) PLACE (fill (thermal_gap 0.5) (thermal_bridge_width 0.5)) (polygon (pts (xy 0 0) (xy 1 0) (xy 1 1))))"
+    let two = one.replace("(xy 0 0)", "(xy 5 5)").replace("F.Cu In1.Cu In2.Cu", "F.Cu")
+    let none = "(placement (enabled no) (sheetname \"\"))"
+    let put = "(placement (enabled yes) (sheetname \"/a/\"))"
+    assert !part_differs(here, "$one $two".replace("PLACE", none), "$two $one".replace("PLACE", none))
+    assert part_differs(here, "$one $one".replace("PLACE", none), "$two $one".replace("PLACE", none))
+    assert !part_differs(here, one.replace("PLACE", put), one.replace("PLACE", put))
+    assert part_differs(here, one.replace("PLACE", put), one.replace("PLACE", none))
+    assert part_differs(here, one.replace("PLACE", put), one.replace("PLACE", put.replace("/a/", "/b/")))
 }

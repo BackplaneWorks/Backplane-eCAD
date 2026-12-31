@@ -657,6 +657,8 @@ pub struct SchematicProject {
     pub root_path: str
     pub project_name: str
     pub root_uuid: str
+    pub lookup_name: str = ""
+    pub sheet_vars: Map<str, str> = Map.new()
     pub sheets_by_file: Map<str, SchematicSheet>
     pub erc_settings: ErcSettings
     pub bus_aliases: Vec<BusAlias> = []
@@ -2018,7 +2020,7 @@ pub fn load_schematic_file(path: str) -> SchematicSheet needs { std.sys.Fs } fai
 
 // Recursively load a root .kicad_sch and all referenced hierarchical sub-sheets.
 pub fn load_project_schematic(root_sch_path: str) -> SchematicProject needs { std.sys.Fs } fails { ParseError } {
-    let norm_root = std.path.normalize(root_sch_path)
+    let norm_root = kicad_sexpr.normalize_file(root_sch_path)
     let root_sheet = load_schematic_file(norm_root)?
     let root_uuid = root_sheet.uuid.clone()
     let sheets_by_file: Map<str, SchematicSheet> = Map.new()
@@ -2037,10 +2039,14 @@ pub fn load_project_schematic(root_sch_path: str) -> SchematicProject needs { st
         }
     }
 
+    let project_text = std.sys.Fs.read_text(std.path.join(base_dir, "$project_name.kicad_pro")) ?? ""
+    let root = std.json.Value.parse(project_text) ?? .Null
+    let lookup_name = eeschema.erc.lookup_project(project_name, project_text)
+    let vars = eeschema.erc.sheet_vars(root)
     let queue: Vec<str> = []
     for sub in root_sheet.sheets {
         if !sub.file.is_empty() {
-            let sub_path = std.path.normalize(std.path.join(base_dir, sub.file))
+            let sub_path = eeschema.erc.sheet_path(norm_root, sub.file, lookup_name, vars)
             queue.push(move sub_path)
         }
     }
@@ -2054,10 +2060,9 @@ pub fn load_project_schematic(root_sch_path: str) -> SchematicProject needs { st
             continue
         }
         let sh = load_schematic_file(cur_path)?
-        let sh_dir = std.path.parent(cur_path) catch { _ => base_dir.clone() }
         for sub in sh.sheets {
             if !sub.file.is_empty() {
-                let child_path = std.path.normalize(std.path.join(sh_dir, sub.file))
+                let child_path = eeschema.erc.sheet_path(cur_path, sub.file, lookup_name, vars)
                 if !sheets_by_file.contains(child_path) {
                     queue.push(move child_path)
                 }
@@ -2066,10 +2071,10 @@ pub fn load_project_schematic(root_sch_path: str) -> SchematicProject needs { st
         sheets_by_file.insert(cur_path, move sh)
     }
 
-    let pro_path = std.path.join(base_dir, "$project_name.kicad_pro")
-    let root = project_json(pro_path)
 
     let out = SchematicProject {
+        lookup_name
+        sheet_vars: vars
         root_path: norm_root
         project_name
         root_uuid
@@ -2109,5 +2114,18 @@ pub fn SchematicProject.settle_rule_areas(mut p: SchematicProject, texts: Map<st
             s.sheets[i].exclude_from_sim = on[3]
         }
         p.sheets_by_file.insert(f.clone(), move s)
+    }
+}
+
+test "UNC load_project_schematic keeps both share paths" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.create_dir_mode("//server", 448)?
+        std.sys.Fs.create_dir_mode("//server/share", 448)?
+        let root = "//server/share/r.kicad_sch"
+        let sub = "//server/share/c.kicad_sch"
+        std.sys.write_text(root, r#"(kicad_sch (version 20260306) (uuid top) (sheet (uuid s) (property "Sheetfile" "c.kicad_sch")))"#)?
+        std.sys.write_text(sub, "(kicad_sch (version 20260306) (uuid child))")?
+        let p = load_project_schematic(root)?
+        assert p.root_path == root && p.sheets_by_file.contains(sub)
     }
 }

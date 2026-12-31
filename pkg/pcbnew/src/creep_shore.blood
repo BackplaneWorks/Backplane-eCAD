@@ -105,6 +105,17 @@ fn Shore.box(mut e: Shore, a: pcbnew.geom.P, z: pcbnew.geom.P, r: i64, item: u64
     }
 }
 
+/// A curve as the pieces KiCad draws it with.
+fn Shore.chain(mut e: Shore, pts: [pcbnew.geom.P]) {
+    for k in 1..pts.len() {
+        if pts[k-1] == pts[k] { continue }
+        let own = span_box(pts[k-1], pts[k], 0)
+        e.corner(pts[k-1], NONE, own)
+        e.corner(pts[k], NONE, own)
+        e.side(pts[k-1], pts[k])
+    }
+}
+
 /// BuildCreepageBoardEdges with TransformEdgeToCreepShapes.
 fn Shore.collect(mut e: Shore, b: pcbnew.board.Board) {
     let cutouts: Vec<pcbnew.geom.Box2> = []
@@ -112,8 +123,12 @@ fn Shore.collect(mut e: Shore, b: pcbnew.board.Board) {
         let it = b.items[i]
         if it.kind != .Shape || !pcbnew.board.has(it.layers, pcbnew.board.EDGE) || (it.fp == NONE) != (pass == 0) { continue }
         let sh = b.shapes[it.sub]
-        if sh.oval != NONE { continue }
         let bb = it.bb
+        // KiCad 10.99 left ellipses out, and paths ran straight across a slot of that shape. As KiCad 11.
+        if sh.oval != NONE {
+            e.chain(b.ovals[sh.oval].points(b.setup.max_error.to_f64()))
+            continue
+        }
         if sh.form is .Rect | .Circle | .Poly { cutouts.push(bb) }
         match sh.form {
             .Line => {
@@ -126,14 +141,7 @@ fn Shore.collect(mut e: Shore, b: pcbnew.board.Board) {
             .Curve => {
                 if sh.bezier == NONE { continue }
                 let q = b.beziers[sh.bezier]
-                let pts = pcbnew.bezier.points(q[0], q[1], q[2], q[3], b.setup.max_error.to_f64())
-                for k in 1..pts.len() {
-                    if pts[k-1] == pts[k] { continue }
-                    let own = span_box(pts[k-1], pts[k], 0)
-                    e.corner(pts[k-1], NONE, own)
-                    e.corner(pts[k], NONE, own)
-                    e.side(pts[k-1], pts[k])
-                }
+                e.chain(pcbnew.bezier.points(q[0], q[1], q[2], q[3], b.setup.max_error.to_f64()))
             }
             _ => {
                 if sh.form == .Rect && (it.fp == NONE || pcbnew.board.stays_level(b, it.fp, 0)) {

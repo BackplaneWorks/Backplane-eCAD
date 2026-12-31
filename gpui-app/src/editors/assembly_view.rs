@@ -4,7 +4,7 @@
 //! and jumping straight into any child board's PCB or linked `.kicad_mbsch`.
 
 use super::multiboard::{
-    MbAssembly, MbAssemblyEditor, MbCollisionReport, MbInstance, MbMate, MbValue, export_mb_step, find_blood_cli, mate_connectors,
+    MbAssembly, MbAssemblyEditor, MbCollisionReport, MbInstance, MbMate, MbValue, export_mb_step, require_blood_cli, mate_connectors,
     new_mate, resolve_rel, run_mb_collisions_for_mates,
 };
 use super::board_setup::{Clip, TextBox};
@@ -72,6 +72,57 @@ pub struct AssemblyView {
     heard: Option<(EntityId, Vec<ProbeEvent>)>,
     lit: Lit,
     ime_marked_utf16: usize,
+    unit: crate::engine::LengthUnit,
+}
+
+fn unit_suffix(unit: crate::engine::LengthUnit) -> &'static str {
+    match unit {
+        crate::engine::LengthUnit::Mm => "mm",
+        crate::engine::LengthUnit::Mil => "mil",
+        crate::engine::LengthUnit::In => "in",
+    }
+}
+
+fn trim_places(v: f64, places: usize) -> String {
+    let s = format!("{v:.places$}");
+    let s = if s.contains('.') {
+        s.trim_end_matches('0').trim_end_matches('.')
+    } else {
+        s.as_str()
+    };
+    if s == "-0" { "0".to_owned() } else { s.to_owned() }
+}
+
+/// Compact display-only formatter for assembly lengths in `unit`.
+/// Uses 4 decimals in inches (so ±0.01 mm offsets/clearances show ±0.0004 in instead of 0),
+/// and falls back to `fmt_len_edit` when a non-zero value would round to `"0"` or when an
+/// in-range value (`|mm| <= 10_000`) would round past `±10_000 mm` if retyped.
+fn fmt_len_display(mm: f64, unit: crate::engine::LengthUnit) -> String {
+    let compact = match unit {
+        crate::engine::LengthUnit::Mm => trim_places(mm, 2),
+        crate::engine::LengthUnit::Mil => trim_places(mm / 0.0254, 1),
+        crate::engine::LengthUnit::In => trim_places(mm / 25.4, 4),
+    };
+    if mm != 0.0 && compact == "0" {
+        return fmt_len_edit(mm, unit);
+    }
+    if mm.abs() <= 10_000.0
+        && let Ok(parsed) = number_in(&compact, false, unit)
+        && ((parsed * 10_000.).round() / 10_000.).abs() > 10_000.0
+    {
+        return fmt_len_edit(mm, unit);
+    }
+    compact
+}
+
+/// High-precision formatter for editable length fields in `unit`, so displayed values round-trip
+/// cleanly to the exact 0.1 µm / 1 nm value.
+fn fmt_len_edit(mm: f64, unit: crate::engine::LengthUnit) -> String {
+    match unit {
+        crate::engine::LengthUnit::Mm => trim_places((mm * 10_000.).round() / 10_000. + 0., 4),
+        crate::engine::LengthUnit::Mil => trim_places(mm / 0.0254, 5),
+        crate::engine::LengthUnit::In => trim_places(mm / 25.4, 8),
+    }
 }
 
 /// The boards and mates, by their places in the assembly, that are pointed at.
@@ -120,14 +171,49 @@ struct Mating {
     first: Option<(String, String)>,
 }
 
-/// What was typed for a value: a length in mm or with its unit, or an angle in degrees.
-fn number(text: &str, angle: bool) -> Result<f64, String> {
+/// What was typed for a value: a length in `unit` (or with its own unit), or an angle in degrees.
+fn number_in(text: &str, angle: bool, unit: crate::engine::LengthUnit) -> Result<f64, String> {
     let text = text.trim().replace('−', "-");
     if !angle {
-        return crate::engine::length(&text);
+        return crate::engine::length_in(&text, unit);
     }
     let v = text.trim_end_matches('°').trim().parse().ok().filter(|v: &f64| v.is_finite());
     v.ok_or_else(|| format!("{text} is not an angle"))
+}
+
+fn fmt_alignment_max(mm: f64, unit: crate::engine::LengthUnit) -> String {
+    let val = if mm > 0.0 { mm } else { 0.0 };
+    match unit {
+        crate::engine::LengthUnit::Mm => {
+            let s = format!("{val:.3}");
+            if val > 0.0 && s == "0.000" {
+                "<0.001 mm".into()
+            } else {
+                format!("{s} mm")
+            }
+        }
+        crate::engine::LengthUnit::Mil => {
+            let s = format!("{:.2}", val / 0.0254);
+            if val > 0.0 && s == "0.00" {
+                "<0.01 mil".into()
+            } else {
+                format!("{s} mil")
+            }
+        }
+        crate::engine::LengthUnit::In => {
+            let s = format!("{:.4}", val / 25.4);
+            if val > 0.0 && s == "0.0000" {
+                "<0.0001 in".into()
+            } else {
+                format!("{s} in")
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+fn number(text: &str, angle: bool) -> Result<f64, String> {
+    number_in(text, angle, crate::engine::LengthUnit::Mm)
 }
 
 /// Below this width the list would leave the 3D picture less room than it takes itself.
@@ -392,6 +478,7 @@ impl AssemblyView {
             heard: None,
             lit: Lit::default(),
             ime_marked_utf16: 0,
+            unit: crate::engine::LengthUnit::Mm,
         };
         this.find_poses(cx);
         this
@@ -596,21 +683,56 @@ impl AssemblyView {
         }
     }
 
+    pub fn set_unit(&mut self, unit: crate::engine::LengthUnit, cx: &mut Context<Self>) {
+        if self.unit != unit {
+            self.unit = unit;
+            cx.notify();
+        }
+    }
+
+    fn cycle_unit(&mut self, cx: &mut Context<Self>) {
+        if self.commit(cx).is_err() {
+            return;
+        }
+        self.unit = match self.unit {
+            crate::engine::LengthUnit::Mm => crate::engine::LengthUnit::Mil,
+            crate::engine::LengthUnit::Mil => crate::engine::LengthUnit::In,
+            crate::engine::LengthUnit::In => crate::engine::LengthUnit::Mm,
+        };
+        cx.notify();
+    }
+
+    fn initial_edit_text(&self, of: &MbValue, v: f64) -> String {
+        if of.is_angle() {
+            let shown = (v * 10_000.).round() / 10_000. + 0.;
+            shown.to_string()
+        } else {
+            fmt_len_edit(v, self.unit)
+        }
+    }
+
     fn begin(&mut self, of: MbValue, cx: &mut Context<Self>) {
         if self.typing.as_ref().is_some_and(|t| t.0 == of) || self.commit(cx).is_err() {
             return;
         }
         let Some(v) = self.editor.value(&of) else { return };
-        // All decimals the file has, where the list shows two.
-        let shown = (v * 10_000.).round() / 10_000. + 0.;
-        self.typing = Some((of, TextBox::line(shown.to_string())));
+        let shown = self.initial_edit_text(&of, v);
+        self.typing = Some((of, TextBox::line(shown)));
         cx.notify();
     }
 
     /// Takes what is being typed. What cannot be taken stays as it was typed, and the reason is shown.
     fn commit(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
         let Some((of, text)) = &self.typing else { return Ok(()) };
-        let r = number(&text.text, of.is_angle()).and_then(|v| self.editor.set(of, v));
+        if let Some(orig) = self.editor.value(of)
+            && text.text.trim() == self.initial_edit_text(of, orig)
+        {
+            self.typing = None;
+            self.message = None;
+            cx.notify();
+            return Ok(());
+        }
+        let r = number_in(&text.text, of.is_angle(), self.unit).and_then(|v| self.editor.set(of, v));
         let done = r.as_ref().map(drop).map_err(String::clone);
         // Its board or mate can be gone since.
         if r.is_ok() || self.editor.value(of).is_none() {
@@ -726,9 +848,12 @@ impl AssemblyView {
         if self.exporting || self.commit(cx).is_err() {
             return;
         }
-        let Some(cli) = find_blood_cli() else {
-            self.message = Some("blood-kicad-cli not found beside the editor (set KICAD_BLOOD_CLI)".into());
-            return cx.notify();
+        let cli = match require_blood_cli() {
+            Ok(cli) => cli,
+            Err(e) => {
+                self.message = Some(e);
+                return cx.notify();
+            }
         };
         let name = format!("{}.step", assembly_title(&self.editor.assembly, &self.editor.path).replace(['/', '\\'], "_"));
         let answer = cx.prompt_for_new_path(self.editor.path.parent().unwrap_or(Path::new(".")), Some(&name));
@@ -913,13 +1038,14 @@ impl AssemblyView {
         if self.commit(cx).is_err() {
             return;
         }
-        let Some(cli) = find_blood_cli() else {
-            self.message = Some(
-                "blood-kicad-cli not found beside the editor (set KICAD_BLOOD_CLI)".into(),
-            );
-            self.tab = InspectorTab::Checks;
-            cx.notify();
-            return;
+        let cli = match require_blood_cli() {
+            Ok(cli) => cli,
+            Err(e) => {
+                self.message = Some(e);
+                self.tab = InspectorTab::Checks;
+                cx.notify();
+                return;
+            }
         };
         self.checking = true;
         self.check_seq += 1;
@@ -1004,10 +1130,10 @@ impl AssemblyView {
         let t = self.theme;
         let [mm, deg] = self.steps();
         let (label, unit, step) = match of {
-            MbValue::At(_, a) => (["X", "Y", "Z"][*a], "mm", mm),
+            MbValue::At(_, a) => (["X", "Y", "Z"][*a], unit_suffix(self.unit), mm),
             MbValue::Deg(_, a) => (["RX", "RY", "RZ"][*a], "°", deg),
-            MbValue::Offset(_, a) => (["Offset X", "Offset Y"][*a], "mm", mm),
-            MbValue::Standoff(_) => ("Standoff", "mm", mm),
+            MbValue::Offset(_, a) => (["Offset X", "Offset Y"][*a], unit_suffix(self.unit), mm),
+            MbValue::Standoff(_) => ("Standoff", unit_suffix(self.unit), mm),
             MbValue::Turn(_) => ("Rotate", "°", deg),
         };
         let button = |sign: &'static str, by: f64| {
@@ -1028,7 +1154,9 @@ impl AssemblyView {
                 }))
         };
         let now = self.typing.as_ref().filter(|x| x.0 == *of).map(|x| typed(&x.1, &t));
-        let shown = format!("{} {unit}", fmt_val(self.editor.value(of).unwrap_or(0.)));
+        let raw_v = self.editor.value(of).unwrap_or(0.);
+        let num_str = if of.is_angle() { fmt_val(raw_v) } else { fmt_len_display(raw_v, self.unit) };
+        let shown = format!("{num_str} {unit}");
         let value = div()
             .id("value")
             .w(px(86.))
@@ -1278,7 +1406,13 @@ impl Render for AssemblyView {
                         let id_open = inst.id.clone();
                         let is_sel = selected_id.as_deref() == Some(inst.id.as_str());
                         let at = self.poses.as_ref().and_then(|p| p.instances.get(i)).map_or(inst.at, |p| p.at);
-                        let pose = format!("({}, {}, {}) mm", fmt_val(at[0]), fmt_val(at[1]), fmt_val(at[2]));
+                        let pose = format!(
+                            "({}, {}, {}) {}",
+                            fmt_len_display(at[0], self.unit),
+                            fmt_len_display(at[1], self.unit),
+                            fmt_len_display(at[2], self.unit),
+                            unit_suffix(self.unit)
+                        );
                         div()
                             .id(("inst-row", i))
                             .w_full()
@@ -1499,8 +1633,9 @@ impl Render for AssemblyView {
                             m.from_instance, m.from_connector, m.to_instance, m.to_connector
                         );
                         let meta = format!(
-                            "standoff {} mm · {} · {}°",
-                            fmt_val(m.standoff),
+                            "standoff {} {} · {} · {}°",
+                            fmt_len_display(m.standoff, self.unit),
+                            unit_suffix(self.unit),
                             if m.flip { "flipped" } else { "upright" },
                             fmt_val(m.deg)
                         );
@@ -1644,10 +1779,10 @@ impl Render for AssemblyView {
                                     .text_color(status_color),
                                 )
                                 .child(SharedString::from(format!(
-                                    "Pins aligned: {}/{} (max {:.3} mm)",
+                                    "Pins aligned: {}/{} (max {})",
                                     report.aligned_pins,
                                     report.total_pins,
-                                    report.max_lateral_error_mm
+                                    fmt_alignment_max(report.max_lateral_error_mm, self.unit),
                                 ))),
                         )
                         .children(report.collisions.iter().enumerate().map(|(i, c)| {
@@ -1670,12 +1805,13 @@ impl Render for AssemblyView {
                                 .text_size(px(10.))
                                 .text_color(t.warn())
                                 .child(SharedString::from(format!(
-                                    "{}:{} ↔ {}:{} ({:.2} mm)",
+                                    "{}:{} ↔ {}:{} ({} {})",
                                     c.first_instance,
                                     c.first_component,
                                     c.second_instance,
                                     c.second_component,
-                                    c.clearance_mm
+                                    fmt_len_display(c.clearance_mm, self.unit),
+                                    unit_suffix(self.unit)
                                 )))
                         }))
                         .children(report.solid_interferences.iter().map(|line| {
@@ -1783,7 +1919,7 @@ impl Render for AssemblyView {
                         tool_btn(
                             "asm-step-mm",
                             Icon::Refresh,
-                            format!("Δ{}mm", fmt_val(step_mm)),
+                            format!("Δ{}{}", fmt_len_display(step_mm, self.unit), unit_suffix(self.unit)),
                             "Cycle translation step",
                             None,
                         )
@@ -1791,6 +1927,16 @@ impl Render for AssemblyView {
                             this.step_mm_idx = next_step(this.step_mm_idx, MM_STEPS);
                             cx.notify();
                         })),
+                    )
+                    .child(
+                        tool_btn(
+                            "asm-unit",
+                            Icon::Measure,
+                            unit_suffix(self.unit).into(),
+                            "Cycle display units (mm / mil / in)",
+                            None,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.cycle_unit(cx))),
                     )
                     .child(
                         tool_btn(
@@ -2107,6 +2253,18 @@ mod tests {
         assert!(number("", false).is_err() && number("x", false).is_err());
         assert!(number("5 mm", true).is_err() && number("inf", true).is_err());
 
+        // Three-unit length parsing and round-trip display/edit formatting.
+        use crate::engine::LengthUnit;
+        assert_eq!(number_in("100", false, LengthUnit::Mil).unwrap(), 2.54);
+        assert_eq!(number_in("0.1", false, LengthUnit::In).unwrap(), 2.54);
+        assert_eq!(number_in("100mil + 1mm", false, LengthUnit::In).unwrap(), 3.54);
+        assert_eq!(number_in("22.5°", true, LengthUnit::Mil).unwrap(), 22.5);
+        for unit in [LengthUnit::Mm, LengthUnit::Mil, LengthUnit::In] {
+            let s = fmt_len_edit(12.3456, unit);
+            let parsed = number_in(&s, false, unit).unwrap();
+            assert!((parsed - 12.3456).abs() < 1e-6, "unit={unit:?} s={s} parsed={parsed}");
+        }
+
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.kicad_mbasm");
         std::fs::write(&path, "(kicad_mbasm (version 20261208) (board_instance \"a\" (pcb \"a.kicad_pcb\") (fixed yes) (translation 0 0 0)))").unwrap();
@@ -2193,5 +2351,44 @@ mod tests {
         assert_eq!(tb.text, "AB");
         assert!(apply_ime_commit(&mut tb, Some(1..1), "2.5"));
         assert_eq!(tb.text, "A2.5B");
+    }
+
+    #[test]
+    fn assembly_display_preserves_small_inch_sign_and_range_endpoints() {
+        use crate::engine::LengthUnit::{In, Mil, Mm};
+        // Small non-zero offsets and negative collision clearances keep their sign and magnitude.
+        assert_eq!(fmt_len_display(-0.01, Mm), "-0.01");
+        assert_eq!(fmt_len_display(-0.01, Mil), "-0.4");
+        assert_eq!(fmt_len_display(-0.01, In), "-0.0004");
+        assert_eq!(fmt_len_display(0.01, In), "0.0004");
+        assert_eq!(fmt_len_display(-0.000101, Mm), "-0.0001");
+        assert_eq!(fmt_len_display(-0.000101, Mil), "-0.00398");
+        assert_eq!(fmt_len_display(-0.000101, In), "-0.00000398");
+        assert_eq!(fmt_len_display(0.0, In), "0");
+        assert_eq!(fmt_len_display(-0.0, In), "0");
+        // Retyping the displayed ±10000 mm limit stays within ±10000 mm in every unit.
+        for v in [10_000.0, -10_000.0] {
+            for unit in [Mm, Mil, In] {
+                let shown = fmt_len_display(v, unit);
+                let parsed = number_in(&shown, false, unit).unwrap();
+                let rounded = (parsed * 10_000.).round() / 10_000.;
+                assert!(rounded.abs() <= 10_000.0, "{v} in {unit:?} showed {shown} -> {rounded}");
+            }
+        }
+        // Pin alignment maxima keep exact zero numeric and show a bounded "<step" for tiny positive values.
+        assert_eq!(fmt_alignment_max(0.0, Mm), "0.000 mm");
+        assert_eq!(fmt_alignment_max(-0.0, Mil), "0.00 mil");
+        assert_eq!(fmt_alignment_max(0.0, In), "0.0000 in");
+        for tiny in [1e-15, 1e-8, 1e-5, 0.000101] {
+            assert_eq!(fmt_alignment_max(tiny, Mm), "<0.001 mm");
+            assert_eq!(fmt_alignment_max(tiny, Mil), "<0.01 mil");
+            assert_eq!(fmt_alignment_max(tiny, In), "<0.0001 in");
+        }
+        assert_eq!(fmt_alignment_max(0.0005, Mm), "0.001 mm");
+        assert_eq!(fmt_alignment_max(0.0005, Mil), "0.02 mil");
+        assert_eq!(fmt_alignment_max(0.0005, In), "<0.0001 in");
+        assert_eq!(fmt_alignment_max(0.125, Mm), "0.125 mm");
+        assert_eq!(fmt_alignment_max(0.125, Mil), "4.92 mil");
+        assert_eq!(fmt_alignment_max(0.125, In), "0.0049 in");
     }
 }

@@ -4,7 +4,7 @@ use super::back_nets::{Pin, library, pins};
 use super::on_pins::{self, PinSpot};
 use super::update_pcb::word;
 use super::*;
-use crate::editors::sexpr::{Sexpr, quote};
+use crate::editors::sexpr::{Sexpr, list, num, quote};
 use std::collections::BTreeMap;
 
 /// A pin of a symbol on the sheet, for a person to choose.
@@ -146,6 +146,22 @@ impl Doc {
         let own = instances::reference_unit(n, project, here);
         let unit = own.as_ref().and_then(|o| o.1).or_else(|| word(n, "unit").parse().ok()).unwrap_or(1);
         (own.map(|o| o.0), unit)
+    }
+    /// The symbol with its own `(unit N)` as this copy of the sheet shows it. Gives what was there, to put back
+    /// before it is written; none when that says the same.
+    pub(super) fn show_unit(&self, n: &mut Sexpr) -> Option<Option<Sexpr>> {
+        let unit = self.unit_here(n).1;
+        let was = n.get("unit").cloned();
+        if was.as_ref().map_or(1, |u| u.arg(0).parse().unwrap_or(1)) == unit {
+            return None;
+        }
+        n.set(list("unit", [num(unit as f64)]));
+        Some(was)
+    }
+    pub(super) fn show_units(&self, sheet: &mut Sexpr) {
+        for n in sheet.items_mut().iter_mut().filter(|n| n.key() == "symbol") {
+            self.show_unit(n);
+        }
     }
     fn places(&self, sheet: &Sexpr) -> HashMap<(u64, u64), usize> {
         sheet.items().iter().enumerate().filter_map(|(i, n)| Some((uuid_words(&n.get("uuid")?.arg(0))?, i))).collect()

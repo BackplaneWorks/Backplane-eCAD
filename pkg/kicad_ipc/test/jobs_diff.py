@@ -74,7 +74,13 @@ if os.environ.get("ONLY"):
     JOBS = [j for j in JOBS if j[0] in os.environ["ONLY"].split(",")]
 EDIT = os.environ.get("EDIT") == "1"
 # Who made a file, and when.
-OWN = re.compile(rb"Generat|GENERAT|Creat|CREAT|\"(Vendor|Application|Version)\"|SoftwarePackage|Person |[Dd]ate|DATE|DRILL file|\d{4}[-/]\d\d[-/]\d\d|^P  JOB")
+OWN = re.compile(rb"Generat|GENERAT|Creat|CREAT|Person |[Dd]ate|DATE|DRILL file|\d{4}[-/]\d\d[-/]\d\d|^P  JOB")
+
+def metadata(line):
+    if b"GenerationSoftware" in line or b"SoftwarePackage" in line or line.startswith(b"G04 Created by "):
+        return False
+    return OWN.search(line)
+
 
 
 def solids(path):
@@ -130,8 +136,9 @@ def words(path, top):
     elif path.endswith(".xml"):
         b = re.sub(rb">\s*<", b">\n<", b)
     out, now, want = [], {}, {}
+    b = re.sub(rb"(?<= date )\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:[+-]\d\d:\d\d|Z)?", b"TIME", b)
     for s in b.split(b"\n"):
-        if not s.strip() or OWN.search(s):
+        if not s.strip() or metadata(s):
             continue
         # A colour or a width counts where it takes effect.
         if s == b"%%":

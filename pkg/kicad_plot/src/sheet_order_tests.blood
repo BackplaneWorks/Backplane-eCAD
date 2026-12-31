@@ -1,0 +1,71 @@
+namespace kicad_plot
+
+// Bounds recorded at DYNAMIC_RTREE::insertImpl in released 17.4 during
+// sch export dxf on the public QA files below. The DXFs check visible
+// order, but omit the bitmap and markers and the pre-conversion fields.
+priv fn order_plotter() -> Plotter fails { std.json.Bad } {
+    let t = theme()
+    let look = Look { page: t.page, device: t.device, body: t.body, pin: t.pin, pin_name: t.pin_name,
+        pin_number: t.pin_number, line: 1524, pin_symbol: 6350, text_gap: 1016 }
+    Plotter {
+        links: false, popups: false, old: false, c: Canvas.new(10000.0), font: Font.new(),
+        d: read_drawing("")?, t, look, sheet: 0, version: 20231120, facts: Map.new(), spots: Map.new(),
+        ready: Map.new(), texts: Map.new(), bodies: [], body_at: Map.new(), runs: [], taps: [],
+        file: "sheet", footprints: Map.new(), root_name: "root", first_said: Map.new(), held: Map.new(), sheets: []
+    }
+}
+
+test "DXF index measures the saved pulse before simulation field conversion" {
+    let p = order_plotter()?
+    p.version = 20211123
+    p.early = true
+    let m = eeschema.erc.Model.new()
+    let at = eeschema.erc.Point { x: 49530000, y: 76200000 }
+    // issue13591, V1, the visible model field and its replacement value.
+    let id = "374e384d-7485-4232-8741-607d5a41e745"
+    m.symbols.push(eeschema.erc.SymbolInfo { id: id.clone(), sheet: 0, at, lib_id: "Simulation_SPICE:VPULSE",
+        reference: "V1", value: "VPULSE", unit: 1, units: [], footprint: "", footprint_filters: [],
+        fields: [eeschema.erc.Field { name: "Value", text: "VPULSE", shown: "VPULSE", at }] })
+    p.spots.insert("0|$id", [0])
+    let saved = kicad_sexpr.tree(r#"(symbol (at 49.53 76.2 0) (uuid 374e384d-7485-4232-8741-607d5a41e745)
+        (property "Spice_Model" "dc 0 pulse(0 2 1m 50n 50n 1m 2m)" (id 6) (at 53.34 78.5501 0)
+        (effects (font (size 1.27 1.27)) (justify left))))"#)?
+    let now = kicad_sexpr.tree(r#"(symbol (at 49.53 76.2 0) (uuid 374e384d-7485-4232-8741-607d5a41e745)
+        (property "Value" "VPULSE" (id 1) (at 53.34 76.0101 0)
+        (effects (font (size 1.27 1.27)) (justify left))))"#)?
+    p.before_models.insert("sheet|$id", saved)
+    assert p.symbol_room(now, m, true)?.right() == 897870
+    p.early = false
+    assert p.symbol_room(now, m, true)?.right() == 606381
+}
+
+test "DXF index inserts child text before its sheet name resolves" {
+    let p = order_plotter()?
+    p.sheet = 1
+    // issue19646, F28P65x-power.
+    let x = kicad_sexpr.tree(r#"(text "${SHEETNAME}" (exclude_from_sim no) (at 120.65 22.86 0)
+        (effects (font (size 5 5)) (justify left bottom)) (uuid "336adf00-ca59-4fdf-8813-35a95670f74c"))"#)?
+    p.texts.insert("1|336adf00-ca59-4fdf-8813-35a95670f74c", "F28P65x POWER")
+    let room = p.item_room(x, eeschema.erc.Model.new(), true, false)?
+    assert room.is_some()
+    if room is .Some(r) {
+        assert r.lo == [3, 1200250, 203600] && r.hi == [3, 1231500, 238038]
+    }
+}
+
+test "DXF index rounds the low edge of odd bitmap dimensions outward" {
+    // issue19646, f28p65x_osc_reset_debug, image 5b07b7ae at (226.06,139.7).
+    let r = room_of(12, bitmap_bounds(P { x: 2260600, y: 1397000 }, 817303, 194798))
+    assert r.lo == [12, 1851948, 1299601] && r.hi == [12, 2669251, 1494399]
+}
+
+test "DXF index keeps excluded ERC markers on their own sheet" {
+    let p = order_plotter()?
+    // issue22371, two excluded pin_not_connected findings.
+    p.markers = [("sheet", P { x: 1333500, y: 812800 }), ("sheet", P { x: 1333500, y: 889000 }),
+        ("other", P { x: 0, y: 0 })]
+    let t = p.loaded(kicad_sexpr.tree("(kicad_sch)")?, eeschema.erc.Model.new())?
+    assert t.rooms.len() == 2
+    assert t.rooms[0].lo == [6, 1333500, 812800] && t.rooms[0].hi == [6, 1353000, 832300]
+    assert t.rooms[1].lo == [6, 1333500, 889000] && t.rooms[1].hi == [6, 1353000, 908500]
+}

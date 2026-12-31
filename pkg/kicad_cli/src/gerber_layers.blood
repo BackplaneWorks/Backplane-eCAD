@@ -119,10 +119,22 @@ pub fn selected_plot(src: str, board: kicad_cli.model.BoardModel) -> Option<(Ger
     let mask = kicad_cli.model.child_arg(src,tree,p,"layerselection",0).lower().replace("_","")
     let common = kicad_cli.model.child_arg(src,tree,p,"plot_on_all_layers_selection",0).lower().replace("_","")
     let format = kicad_cli.model.child_arg(src,tree,p,"outputformat",0)
-    let pdf: Vec<str> = []
-    if format == "4" {
+    let alternate: Vec<str> = []
+    if format == "3" || format == "4" || format == "5" {
         // The saved plotter wins even when the job uses Gerber extensions.
-        pdf = ["pcb","export","pdf","--mode-single"]
+        let kind = if format == "3" { "dxf" } else if format == "5" { "svg" } else { "pdf" }
+        alternate = ["pcb","export",kind.clone(),"--mode-single"]
+        if kind == "svg" {
+            if !is_off(kicad_cli.model.child_arg(src,tree,p,"plot_black_and_white",0)) { alternate.push("--black-and-white") }
+            if !is_on(kicad_cli.model.child_arg(src,tree,p,"plotframeref",0)) { alternate.push("--exclude-drawing-sheet") }
+            let digits = kicad_cli.model.child_arg(src,tree,p,"svgprecision",0)
+            if !digits.is_empty() { alternate.push("--precision"); alternate.push(digits) }
+        }
+        if kind == "dxf" {
+            if is_on(kicad_cli.model.child_arg(src,tree,p,"dxfpolygonmode",0)) { alternate.push("--polygon-mode") }
+            if is_off(kicad_cli.model.child_arg(src,tree,p,"dxfimperialunits",0)) { alternate.push("--output-units"); alternate.push("mm") }
+            if is_off(kicad_cli.model.child_arg(src,tree,p,"dxfusepcbnewfont",0)) { alternate.push("--dxf-texts") }
+        }
         let switches: [(str,str)] = [
             ("plotframeref","--include-border-title"), ("plot_black_and_white","--black-and-white"),
             ("sketchpadsonfab","--sp"), ("plotpadnumbers","--spn"), ("hidednponfab","--hdnp"),
@@ -130,13 +142,15 @@ pub fn selected_plot(src: str, board: kicad_cli.model.BoardModel) -> Option<(Ger
             ("subtractmaskfromsilk","--subtract-soldermask"), ("mirror","--mirror")
         ]
         for flag in switches {
-            if is_on(kicad_cli.model.child_arg(src,tree,p,flag.0,0)) { pdf.push(flag.1.clone()) }
+            if kind == "svg" && (flag.0 == "plotframeref" || flag.0 == "plot_black_and_white") { continue }
+            if kind == "dxf" && (flag.0 == "plot_black_and_white" || flag.0 == "mirror") { continue }
+            if is_on(kicad_cli.model.child_arg(src,tree,p,flag.0,0)) { alternate.push(flag.1.clone()) }
         }
         let drill = kicad_cli.model.child_arg(src,tree,p,"drillshape",0)
-        if !drill.is_empty() { pdf.push("--drill-shape-opt"); pdf.push(drill) }
+        if !drill.is_empty() { alternate.push("--drill-shape-opt"); alternate.push(drill) }
     } else if !format.is_empty() && format != "1" { return .None }
     let negative = is_on(kicad_cli.model.child_arg(src,tree,p,"psnegative",0))
-    if !pdf.is_empty() && negative { return .None }
+    if !alternate.is_empty() && negative { alternate.push("--negative") }
     if !mask.is_empty() && !mask.starts_with("0x") && kicad_cli.model.parse_i64_loose(mask) == 0 { return .None }
     let layers: Vec<str> = []
     let overlays: Vec<str> = []
@@ -164,7 +178,7 @@ pub fn selected_plot(src: str, board: kicad_cli.model.BoardModel) -> Option<(Ger
             let known = false
             for l in board.layers { if l.name == "In$n.Cu" { known = true } }
             if !known && selected(common[2..common.len()],id) {
-                if !pdf.is_empty() { return .None }
+                if !alternate.is_empty() { return .None }
                 overlays.push("In$n.Cu")
             }
         }
@@ -181,7 +195,7 @@ pub fn selected_plot(src: str, board: kicad_cli.model.BoardModel) -> Option<(Ger
         negative,
     }
     let subtract = is_on(kicad_cli.model.child_arg(src,tree,p,"subtractmaskfromsilk",0))
-    .Some((opts,move layers,move overlays,subtract,move pdf))
+    .Some((opts,move layers,move overlays,subtract,move alternate))
 }
 
 /// Whether the settings saved in a board draw its drawing sheet.
@@ -252,6 +266,22 @@ test "a KiCad 6 board keeps the outline on every plot" {
     assert saved.2.contains("Edge.Cuts")
     let .Some(without) = selected_plot(src.replace("excludeedgelayer false", "excludeedgelayer true"), board) else { assert false; return }
     assert !without.2.contains("Edge.Cuts")
+}
+
+test "saved SVG and DXF plotters retain their board options" {
+    let src = r#"(kicad_pcb (version 20260901)
+        (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        (setup (pcbplotparams (outputformat 5) (svgprecision 6) (plotframeref no)
+            (dxfpolygonmode yes) (dxfimperialunits no) (dxfusepcbnewfont no))))"#
+    let board = kicad_cli.model.parse_board(src, "demo")
+    let .Some(svg) = selected_plot(src, board) else { assert false; return }
+    assert svg.4[2] == "svg" && svg.4.contains("--black-and-white")
+    assert svg.4.contains("--exclude-drawing-sheet") && svg.4.contains("6")
+    let .Some(color) = selected_plot(src.replace("plotframeref no", "plotframeref yes) (plot_black_and_white no"), board) else { assert false; return }
+    assert !color.4.contains("--black-and-white") && !color.4.contains("--exclude-drawing-sheet")
+    let .Some(dxf) = selected_plot(src.replace("outputformat 5", "outputformat 3"), board) else { assert false; return }
+    assert dxf.4[2] == "dxf" && dxf.4.contains("--polygon-mode")
+    assert dxf.4.contains("mm") && dxf.4.contains("--dxf-texts")
 }
 
 test "Gerber output names cannot overwrite a selected layer after sanitizing or folding case" {

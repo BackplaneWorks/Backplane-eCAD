@@ -293,16 +293,23 @@ fn Skin.of_spline(s: Skin, p: [f64; 3], near: Option<(f64, f64)>) -> (f64, f64) 
     }
     // The three nearest of a net of spots, so that a fold does not lead astray.
     let starts: Vec<(f64, f64)> = []
-    let taken: Vec<u64> = []
-    for _ in 0..3 {
-        let (best, at) = (std.f64.INFINITY, 0u64)
-        for i in 0..s.seen.len() {
-            let q = far3(s.seen[i].0, p)
-            if q < best && !taken.contains(i) { best = q; at = i }
+    // One pass through the grid. Keep equal distances in their original order.
+    let best = [std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY]
+    let picked = [0u64, 0u64, 0u64]
+    for i in 0..s.seen.len() {
+        let delta = plus(s.seen[i].0, p, -1.0)
+        let q = dot3(delta, delta)
+        if q >= best[2] { continue }
+        let j = 2u64
+        while j > 0 && q < best[j - 1] {
+            best[j] = best[j - 1]
+            picked[j] = picked[j - 1]
+            j -= 1
         }
-        taken.push(at)
-        starts.push((s.seen[at].1, s.seen[at].2))
+        best[j] = q
+        picked[j] = i
     }
+    for at in picked { starts.push((s.seen[at].1, s.seen[at].2)) }
     let other = s.of_spline_from(p, starts)
     // Turns of a coil touch. An edge beside its surface stays with its own turn.
     if near_by < 0.01 && near_by < far3(s.at(other.0, other.1), p) * 3.0 + 1e-5 { found } else { other }
@@ -567,6 +574,9 @@ fn trail(s: Skin, r: Rib) -> Trail {
         }
         return Trail { straight: true, poles: [at[0], at[n]], knots: [r.from, r.to], mults: [2, 2], off, start: at[0], next: at[1], end: at[n], last: at[n - 1] }
     }
+    // Long helices need samples per turn. With a fixed count the line
+    // between samples can miss the cylinder by a fraction of a millimetre.
+    let limit = if s.kind == 2 && r.line.kind == 7 { std.num.clamp(r.line.c.points.len() * 16, 256, 8192) } else { 256u64 }
     // A spline over more and more samples until it lies on the edge.
     while true {
         n = n * 2
@@ -604,7 +614,7 @@ fn trail(s: Skin, r: Rib) -> Trail {
             off = std.num.max(off, std.num.max(base, half))
             extra = std.num.max(extra, half - base)
         }
-        if extra < 1e-7 || n >= 256 {
+        if extra < 1e-7 || n >= limit {
             // Curves with kinks are farther off between those spots.
             for i in 0..n { for x in [0.15f64, 0.32, 0.68, 0.85] {
                 let (a, b, c, d) = (at[i], poles[2 * i + 1], poles[2 * i + 2], at[i + 1])
@@ -794,7 +804,7 @@ fn Drawing.spline_skin(d: Drawing, id: u64) -> Skin fails { NotDrawn } {
     s.net = turned_net(across, s.nu)
     s.rows = knot_counts(s.ku)
     s.columns = knot_counts(s.kv)
-    let (cu, cv) = (std.num.min(s.nu * 3, 40), std.num.min(s.nv * 3, 40))
+    let (cu, cv) = (projection_samples(s.nu, s.nv), projection_samples(s.nv, s.nu))
     let (u0, u1, v0, v1) = (s.ku[s.du], s.ku[s.nu], s.kv[s.dv], s.kv[s.nv])
     let (shut_u, shut_v) = (true, true)
     for k in 0..9u64 {
@@ -1190,7 +1200,7 @@ priv fn begun_at(steps: [(u64, bool)], k: u64) -> Vec<(u64, bool)> {
 
 /// Outlines that go round a surface joined by a seam, as OpenCASCADE wants them. None when an edge had to be cut for it:
 /// then all faces are drawn anew.
-fn Drawing.with_seam(mut d: Drawing, s: Skin, wound: [(Ring, Vec<(u64, bool)>)], same: bool) -> Option<Vec<(u64, bool)>> fails { NotDrawn } {
+fn Drawing.with_seam(mut d: Drawing, s: Skin, wound: [(Ring, Vec<(u64, bool)>)], holes: [Vec<(Trail, f64, f64)>], same: bool) -> Option<Vec<(u64, bool)>> fails { NotDrawn } {
     let turns = s.turns()
     // Along the first parameter, or else the second. The seam goes the other way.
     let along = wound[0].0.wind.0 != 0
@@ -1220,7 +1230,28 @@ fn Drawing.with_seam(mut d: Drawing, s: Skin, wound: [(Ring, Vec<(u64, bool)>)],
     if wound.len() != 2 || sides[0] == sides[1] { fail NotDrawn { why: "a round face with ${wound.len()} ends" } }
     let (low, high) = if sides[0] { (wound[0].clone(), wound[1].clone()) } else { (wound[1].clone(), wound[0].clone()) }
     let (here, there) = (low.0.corners(along), high.0.corners(along))
+    // A seam through a hole would put part of its wire outside the face.
+    // Keep the existing corners if possible, or cut both rims in a clear interval.
+    let spans: Vec<(f64, f64)> = []
+    if s.kind == 9 {
+        for hole in holes {
+            let (a, b) = (std.f64.INFINITY, -std.f64.INFINITY)
+            for (t, u, v) in hole { for pole in t.poles {
+                let x = if along { pole.0 + u } else { pole.1 + v }
+                a = std.f64.min(a, x)
+                b = std.f64.max(b, x)
+            } }
+            spans.push((a, b))
+        }
+    }
+    let target = here[0].0
+    if !clear_seam(spans, target, turn) {
+        target = free_interval(spans, target, turn)
+        for (x, _, _) in here { if clear_seam(spans, x, turn) { target = x; break } }
+    }
+    let avoid = !spans.is_empty() && clear_seam(spans, target, turn)
     for (x, y, i) in here { for (p, q, j) in there {
+        if avoid && !clear_seam(spans, x, turn) { continue }
         if std.f64.abs(to_turn(p, x, turn) - x) > turn * 1e-7 { continue }
         let other = if along { turns.1 } else { turns.0 }
         let to = q
@@ -1235,7 +1266,10 @@ fn Drawing.with_seam(mut d: Drawing, s: Skin, wound: [(Ring, Vec<(u64, bool)>)],
         return .Some(out)
     } }
     // No corners across from each other: an edge gets one.
-    let x = here[0].0
+    let x = target
+    let split_low = true
+    for (p, _, _) in here { if std.f64.abs(to_turn(p, x, turn) - x) <= turn * 1e-7 { split_low = false } }
+    if split_low { high = low.clone() }
     let n: u64 = 0
     for m in 0..high.0.way.len() {
         if high.0.paces[m].tip.is_some() { continue }
@@ -1254,6 +1288,7 @@ fn Drawing.with_seam(mut d: Drawing, s: Skin, wound: [(Ring, Vec<(u64, bool)>)],
             let here2 = to_turn(if along { spot.0 } else { spot.1 }, p + (q - p) * k, turn)
             if (here2 < to) == (p < q) { lo = mid } else { hi = mid }
         }
+        if lo <= r.from || lo >= r.to { continue }
         let corner = d.new_spot(r.line.at(lo))
         d.ribs.push(Rib { to: lo, b: corner, pictures: "", ..r.clone() })
         d.ribs.push(Rib { from: lo, a: corner, pictures: "", ..r.clone() })
@@ -1352,6 +1387,33 @@ fn Drawing.bevels(mut d: Drawing, mut steps: Vec<(u64, bool)>, surface: u64, sam
     }
 }
 
+// The endpoints of two nearly tangent splines can project to opposite
+// sides of their common corner. Open CASCADE then sees a small crossing
+// in the planar wire. Give both traces the same endpoint, leaving their
+// space curves and the other faces sharing them intact.
+priv fn cusp(a: Rib, first: bool, b: Rib, next: bool, vertex: [f64;3]) -> bool {
+    if a.line.kind != 7 || b.line.kind != 7 { return false }
+    let (u,v) = (if first { a.from } else { a.to }, if next { b.from } else { b.to })
+    let (p,q) = (a.line.at(u),b.line.at(v))
+    if far3(p,vertex) > 1e-7 || far3(q,vertex) > 1e-7 || far3(p,q) < 1e-12 { return false }
+    let x = plus(a.line.at(u + (if first { 1e-5 } else { -1e-5 })*(a.to-a.from)),p,-1.0)
+    let y = plus(b.line.at(v + (if next { 1e-5 } else { -1e-5 })*(b.to-b.from)),q,-1.0)
+    dot3(x,y) > 0.99999 * std.f64.sqrt(dot3(x,x)*dot3(y,y))
+}
+
+fn Drawing.cusp_ends(d: Drawing, steps: [(u64,bool)]) -> Set<u64> {
+    let ends: Set<u64> = Set.new()
+    for i in 0..steps.len() {
+        let (k,a) = steps[i]
+        let (l,b) = steps[(i+1)%steps.len()]
+        if k == l { continue }
+        let v = if a { d.ribs[k].b } else { d.ribs[k].a }
+        if v != (if b { d.ribs[l].a } else { d.ribs[l].b }) { continue }
+        if cusp(d.ribs[k],!a,d.ribs[l],b,d.spots[v].0) { ends.insert(v) }
+    }
+    ends
+}
+
 fn Drawing.panel(mut d: Drawing, id: u64, mut panels: Vec<Panel>) -> Option<Panel> fails { NotDrawn } {
     let kind = d.r.kind_of(id)
     let (v, a) = d.r.arguments(id, kind) ?? fail NotDrawn { why: "a face of an unknown kind" }
@@ -1377,6 +1439,7 @@ fn Drawing.panel(mut d: Drawing, id: u64, mut panels: Vec<Panel>) -> Option<Pane
         for steps in whole { for one in d.apart(steps) { lists.push(one.clone()) } }
         d.touching(lists)
         for steps in lists {
+            let ends = d.cusp_ends(steps)
             let ring: Vec<Pace> = []
             for (k, ahead) in steps {
                 let r = d.ribs[k].clone()
@@ -1388,10 +1451,20 @@ fn Drawing.panel(mut d: Drawing, id: u64, mut panels: Vec<Panel>) -> Option<Pane
                     high = std.num.max(high, h)
                 }
                 // Open Cascade lays edges on a plane by itself, but not well those that stand off it.
-                if high > 1e-6 && r.line.kind != 1 {
+                let join = r.line.kind == 7 && (ends.contains(r.a) || ends.contains(r.b))
+                if (high > 1e-6 || join) && r.line.kind != 1 {
                     let uses = 0u64
                     for other in lists { for step in other { if step.0 == k { uses += 1 } } }
-                    if uses == 1 { d.ribs[k].pictures = "${r.pictures}2  ${d.w.add_c2d(trail(skin, r).text((0.0, 0.0)))} $surface 0 ${r.from} ${r.to}\n" }
+                    if uses == 1 {
+                        let t = trail(skin,r)
+                        if join {
+                            let last = t.poles.len()-1
+                            if ends.contains(r.a) { t.poles[0] = skin.of(d.spots[r.a].0,.None) }
+                            if ends.contains(r.b) { t.poles[last] = skin.of(d.spots[r.b].0,.None) }
+                            d.ribs[k].off = std.f64.max(d.ribs[k].off,t.off*1.1)
+                        }
+                        d.ribs[k].pictures = "${r.pictures}2  ${d.w.add_c2d(t.text((0.0, 0.0)))} $surface 0 ${r.from} ${r.to}\n"
+                    }
                 }
                 ring.push(Pace { rib: k, ahead })
             }
@@ -1449,7 +1522,7 @@ fn Drawing.panel(mut d: Drawing, id: u64, mut panels: Vec<Panel>) -> Option<Pane
         out.rings.push(ring.paces); ways.push(ring.way); boxes.push(ring.box)
     }
     if !wound.is_empty() {
-        let .Some(steps) = d.with_seam(skin, wound, same)? else { return .None }
+        let .Some(steps) = d.with_seam(skin, wound, ways, same)? else { return .None }
         let ring = d.chained(skin, steps, same)?
         if ring.wind.0 != 0 || ring.wind.1 != 0 { fail NotDrawn { why: "a round face that does not close" } }
         out.rings.push(ring.paces); ways.push(ring.way); boxes.push(ring.box)
@@ -1482,7 +1555,12 @@ fn Drawing.panel(mut d: Drawing, id: u64, mut panels: Vec<Panel>) -> Option<Pane
         let b = boxes[k]
         let (mu, mv) = (0.0f64, 0.0f64)
         if i == 0 {
-            if turns.0 > 0.0 { mu = -turns.0 * std.f64.floor((b[0] - begin.0) / turns.0 + 1e-4) }
+            if turns.0 > 0.0 {
+                // Open CASCADE centres multi-turn cylindrical trims around
+                // the first period. Its quadrature depends on this origin.
+                let anchor = if skin.kind == 2 && b[1] - b[0] > turns.0 * 1.0001 { (b[0] + b[1]) * 0.5 } else { b[0] }
+                mu = -turns.0 * std.f64.floor((anchor - begin.0) / turns.0 + 1e-4)
+            }
             if turns.1 > 0.0 { mv = -turns.1 * std.f64.floor((b[2] - begin.1) / turns.1 + 1e-4) }
             // A spline cannot be drawn beyond its ends, even where they meet.
             if skin.kind == 9 {
@@ -2025,4 +2103,40 @@ test "a group of faces that looks the other way than the rest is turned as one" 
         assert fixed[k].same
         for q in fixed[k].rings[0] { assert q.ahead == (q.rib == k) }
     }
+}
+
+/// A ruled strip can wind back past the same point many times. A square
+/// sampling grid misses entire turns along the long axis. Bound the grid
+/// by the number of samples along the short axis instead.
+priv fn projection_samples(count: u64, across: u64) -> u64 {
+    let short = std.num.clamp(across * 3, 6, 40)
+    std.num.min(count * 3, if short < 40 && count > 40 { 16000 / short } else { 40 })
+}
+
+priv fn clear_seam(spans: [(f64, f64)], x: f64, turn: f64) -> bool {
+    for (a, b) in spans {
+        let near = to_turn(x, (a + b) * 0.5, turn)
+        if near >= a - turn * 1e-5 && near <= b + turn * 1e-5 { return false }
+    }
+    true
+}
+
+/// The widest gap starts at the end of a hole and ends at the next
+/// start in the positive direction. A gap covered by another hole
+/// cannot carry a seam. Retain the original cut if no gap exists.
+priv fn free_interval(spans: [(f64, f64)], original: f64, turn: f64) -> f64 {
+    let (best, width) = (original, 0.0f64)
+    for (_, end) in spans {
+        let gap = turn
+        for (start, _) in spans {
+            let d = start - end
+            gap = std.f64.min(gap, d - turn * std.f64.floor(d / turn))
+        }
+        let middle = end + gap * 0.5
+        if gap > width && clear_seam(spans, middle, turn) {
+            best = middle
+            width = gap
+        }
+    }
+    best
 }

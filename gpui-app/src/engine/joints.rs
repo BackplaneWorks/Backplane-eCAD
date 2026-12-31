@@ -37,7 +37,7 @@ struct Contact {
 }
 
 impl Contact {
-    fn of(n: &Sexpr, symbols: &BTreeMap<String, &Sexpr>) -> Self {
+    fn of(n: &Sexpr, symbols: &BTreeMap<String, &Sexpr>, unit: impl Fn(&Sexpr) -> u32) -> Self {
         let mut c = Self::default();
         let at = n.xy("at");
         match n.key() {
@@ -55,9 +55,8 @@ impl Contact {
             "sheet" => c.pins = n.all("pin").filter_map(|p| p.xy("at")).map(nm).collect(),
             "symbol" => {
                 let word = |k: &str| n.get(k).map(|v| v.arg(0));
-                let unit = word("unit").and_then(|u| u.parse().ok()).unwrap_or(1);
                 if let Some(def) = word("lib_name").or_else(|| word("lib_id")).and_then(|name| symbols.get(&name)) {
-                    c.pins = pins(def, n, unit).iter().map(|p| nm(p.at)).collect();
+                    c.pins = pins(def, n, unit(n)).iter().map(|p| nm(p.at)).collect();
                 }
             }
             _ => {}
@@ -183,7 +182,7 @@ impl Doc {
                 KB_ITEM_JUNCTION => before.entry(key).or_default().dot = Some(at),
                 KB_ITEM_LABEL => before.entry(key).or_default().labels.push(at),
                 KB_ITEM_WIRE | KB_ITEM_BUS if t.parent == KB_NONE => {
-                    before.insert(key, Contact::of(&self.expression(self.items[i])?, &none));
+                    before.insert(key, Contact::of(&self.expression(self.items[i])?, &none, |_| 1));
                 }
                 _ => {}
             }
@@ -222,7 +221,7 @@ impl Doc {
                 for (n, k) in put.iter().zip(keys).filter(|(n, _)| n.key() == "symbol" && n.get("lib_id").is_some()) {
                     let Some(&id) = self.stable.get(k).filter(|_| !slid.contains_key(k)) else { continue };
                     let was = self.expression(self.get(id)?)?;
-                    let same = ["lib_id", "lib_name", "unit", "body_style", "convert", "mirror"].iter().all(|w| was.get(w) == n.get(w));
+                    let same = ["lib_id", "lib_name", "body_style", "convert", "mirror"].iter().all(|w| was.get(w) == n.get(w)) && self.unit_here(&was).1 == self.unit_here(n).1;
                     let turn = |n: &Sexpr| n.get("at").and_then(|a| a.num(2)).unwrap_or(0.);
                     if let (true, Some(a), Some(b), Some(c)) = (same && turn(&was) == turn(n), was.xy("at"), n.xy("at"), before.get(k)) {
                         let d = nm([b[0] - a[0], b[1] - a[1]]);
@@ -244,7 +243,7 @@ impl Doc {
                     touched.insert(k);
                 }
                 for (n, k) in put.iter().zip(keys) {
-                    after.insert(*k, slid.remove(k).unwrap_or_else(|| Contact::of(n, &symbols)));
+                    after.insert(*k, slid.remove(k).unwrap_or_else(|| Contact::of(n, &symbols, |n| self.unit_here(n).1)));
                     touched.insert(*k);
                 }
             }

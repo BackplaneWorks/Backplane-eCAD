@@ -1,8 +1,8 @@
 //! The page number of a sheet, and the sheet tree kept in step with what is not saved yet.
-use super::schematic_hierarchy::{HierarchyTree, SheetNode, with_page};
+use super::schematic_hierarchy::{HierarchyTree, SheetNode, stub_of, with_page};
 use super::*;
 use crate::editors::sexpr::{self, Sexpr};
-use crate::engine::Place;
+use crate::engine::{Place, TextMark};
 use crate::engine::agents::{attached_doc_key, canonical_path, exact_doc_key};
 
 /// The sheet block with this id.
@@ -45,6 +45,7 @@ pub(super) fn place(tree: &HierarchyTree, instance: &str) -> Option<Place> {
         project_file: Some(tree.root_file.with_extension("kicad_pro")),
         path: tree.name_path(instance),
         inner: tree.children_of(instance).into_iter().map(|n| (n.sheet_uuid.clone(), page(n), n.variable_name.clone(), n.variable_file.clone())).collect(),
+        copies: tree.copies_of(node),
     })
 }
 
@@ -99,6 +100,17 @@ impl KicadBloodPane {
         self.sync();
         Ok(())
     }
+    /// Creates a new top-level schematic sheet in the current project's `.kicad_pro`
+    /// (`schematic.top_level_sheets`) and refreshes the hierarchy tree.
+    pub(super) fn add_top_sheet(&mut self, name: &str, filename: &str) -> Result<PathBuf, String> {
+        let root = self.hierarchy.tree.as_ref().map(|t| t.root_file.clone()).ok_or("Open a schematic first")?;
+        let project_file = root.with_extension("kicad_pro");
+        let created = create_top_sheet(&project_file, name, filename)?;
+        self.reread_tree()?;
+        self.message = Some(format!("Added top-level sheet {name}"));
+        self.sync();
+        Ok(created)
+    }
     /// The tree of the sheets as they are now, saved or not, also where an agent changed one that nobody has open.
     /// When one of them cannot be read the tree stays as it was.
     pub(super) fn reread_tree(&mut self) -> Result<(), String> {
@@ -122,15 +134,23 @@ impl KicadBloodPane {
             // An open sheet by the name it was given to the engine under, which is never that of a link.
             let at = open.iter().position(|s| attached_doc_key(s.doc.handle(), s.doc.path()) == id);
             let at = at.or_else(|| if changed.is_some() { None } else { open.iter().position(|s| is_file(file, s.doc.path())) });
-            let text = match at {
-                Some(at) => open[at].doc.text(),
-                None => match changed {
-                    Some(sheet) => crate::engine::agents::engine_text(sheet),
-                    None if !file.exists() => return Err(format!("{} is missing", file.display())),
-                    None => crate::engine::text_of(file),
-                },
+            // Before the text, so that what changes meanwhile is read again.
+            let mark = match at {
+                Some(at) => {
+                    let doc = &mut open[at].doc;
+                    (doc.behind() == Ok(false)).then(|| TextMark::Open(doc.handle(), doc.revision()))
+                }
+                None if changed.is_some() => None,
+                None => crate::engine::text_mark(file),
             };
-            let read = text.and_then(|t| sexpr::parse(&t).map_err(|e| format!("{}: {e}", file.display())));
+            if at.is_none() && changed.is_none() && !file.exists() {
+                return Err(format!("{} is missing", file.display()));
+            }
+            let read = stub_of(file.to_owned(), mark, || match (at, changed) {
+                (Some(at), _) => open[at].doc.text(),
+                (None, Some(sheet)) => crate::engine::agents::engine_text(sheet),
+                (None, None) => crate::engine::text_of(file),
+            });
             // The tree itself only leaves out what is below such a sheet.
             read.inspect_err(|e| failed = failed.take().or(Some(e.clone())))
         })?;
@@ -180,6 +200,92 @@ mod tests {
     use super::{HierarchyTree, allowed, place};
     use crate::editors::sexpr::parse;
     use std::path::Path;
+
+    /// The tree of KICAD_PROBE_ROOT, a large project, is read again: all of it, then only what changed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires isolated X display, Blood runtime and KICAD_PROBE_ROOT"]
+    fn only_changed_files_are_read_for_the_tree() {
+        use crate::editors::pane::*;
+        use crate::editors::schematic_hierarchy::{READ, STUBS};
+        let from = std::path::PathBuf::from(std::env::var_os("KICAD_PROBE_ROOT").unwrap()).canonicalize().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        for file in from.parent().unwrap().read_dir().unwrap().flatten().map(|f| f.path()) {
+            if file.extension().is_some_and(|e| e == "kicad_sch" || e == "kicad_pro") {
+                std::fs::copy(&file, dir.join(file.file_name().unwrap())).unwrap();
+            }
+        }
+        let root = dir.join(from.file_name().unwrap());
+        let done = std::rc::Rc::new(std::cell::Cell::new(false));
+        let ended = done.clone();
+        Application::new().with_assets(crate::ui::icons::Assets).run(move |cx| {
+            let window = cx.open_window(WindowOptions::default(), |window, cx| {
+                cx.new(|cx| KicadBloodPane::new(Options { started: Instant::now(), path: Some(root.clone()), socket: None, timings: false }, window, cx))
+            }).unwrap();
+            cx.spawn(async move |cx| {
+                const S: EditorMode = EditorMode::Schematic;
+                let pane = window.update(cx, |_, _, cx| cx.entity()).unwrap();
+                while !pane.update(cx, |p, _| p.sheets.contains_key(&S) && p.hierarchy.tree.is_some() && !p.reading && !p.behind).unwrap() {
+                    cx.background_executor().timer(Duration::from_millis(50)).await;
+                }
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                pane.update(cx, |p, cx| {
+                    // The first change to a sheet: opening the project has read the others.
+                    let sheet = p.sheets.get_mut(&S).unwrap();
+                    let ids: Vec<u64> = sheet.doc.scene().unwrap().items().iter().map(|i| i.id).collect();
+                    let id = ids.into_iter().find(|id| sheet.doc.kind(*id).is_ok_and(|k| k.0 == "sheet")).unwrap();
+                    let before = READ.get();
+                    p.apply(&[Edit::Move { ids: vec![id], delta: [1.27, 0.] }]).unwrap();
+                    let began = Instant::now();
+                    p.sync();
+                    println!("TREE first change: {} files, sync {:?}", READ.get() - before, began.elapsed());
+                    assert_eq!(READ.get() - before, 1);
+                    let mut again = |p: &mut KicadBloodPane, what: &str| {
+                        let (before, began) = (READ.get(), Instant::now());
+                        p.reread_tree().unwrap();
+                        let read = READ.get() - before;
+                        println!("TREE {what}: {read} files in {:?}", began.elapsed());
+                        read
+                    };
+                    let shown = |p: &KicadBloodPane| {
+                        let tree = p.hierarchy.tree.as_ref().unwrap();
+                        tree.nodes.iter().map(|n| (n.instance_path.clone(), n.name.clone(), n.page.clone(), n.file.clone(), n.symbol_count, n.wire_count, n.pins.len())).collect::<Vec<_>>()
+                    };
+                    STUBS.with_borrow_mut(|all| all.clear());
+                    assert!(again(p, "all") > 10);
+                    let tree = shown(p);
+                    assert_eq!(again(p, "nothing changed"), 0);
+                    assert_eq!(shown(p), tree);
+                    // As it is read from the files alone.
+                    let disk = |f: &Path| parse(&std::fs::read_to_string(f).unwrap()).map_err(|e| e.to_string());
+                    p.hierarchy.tree = Some(HierarchyTree::read(&root, &mut |f| disk(f)).unwrap());
+                    assert_eq!(shown(p), tree);
+                    // One that is not open is written by another program.
+                    let child = p.hierarchy.tree.as_ref().unwrap().nodes.iter().find(|n| n.file != root && n.wire_count > 0).unwrap().file.clone();
+                    let text = std::fs::read_to_string(&child).unwrap();
+                    std::fs::write(&child, text.replacen("(wire", "(wire (pts (xy 1 1) (xy 2 1))) (wire", 1)).unwrap();
+                    assert_eq!(again(p, "one written"), 1);
+                    let count = |tree: &[(String, String, String, PathBuf, usize, usize, usize)]| tree.iter().find(|n| n.3 == child).unwrap().5;
+                    assert_eq!(count(&shown(p)), count(&tree) + 1);
+                    // A sheet symbol is moved in the open one.
+                    let sheet = p.sheets.get_mut(&S).unwrap();
+                    let ids: Vec<u64> = sheet.doc.scene().unwrap().items().iter().map(|i| i.id).collect();
+                    let id = ids.into_iter().find(|id| sheet.doc.kind(*id).is_ok_and(|k| k.0 == "sheet")).unwrap();
+                    let before = READ.get();
+                    p.apply(&[Edit::Move { ids: vec![id], delta: [1.27, 0.] }]).unwrap();
+                    let began = Instant::now();
+                    p.sync();
+                    println!("TREE sheet symbol moved: {} files, sync {:?}", READ.get() - before, began.elapsed());
+                    assert_eq!(READ.get() - before, 1);
+                    cx.notify();
+                }).unwrap();
+                ended.set(true);
+                cx.update(|cx| cx.quit()).unwrap();
+            }).detach();
+        });
+        assert!(done.get(), "the check did not finish");
+    }
 
     /// Root is shown and Leaf, below Mid, is parked. An agent takes Leaf out of Mid, which nobody has open, or
     /// which is parked too.
@@ -327,7 +433,7 @@ pub(super) struct FieldSources {
 
 fn collect_fields(
     root: &Sexpr, project: &str, copies: &[String], keys: &std::collections::BTreeSet<String>,
-    values: &mut HashMap<String, String>,
+    templates: &[(String, bool)], values: &mut HashMap<String, String>,
 ) {
     for symbol in root.all("symbol") {
         let Some(id) = symbol.get("uuid").map(|n| n.arg(0)) else { continue };
@@ -345,6 +451,7 @@ fn collect_fields(
                 {
                     values.entry(key.clone()).or_insert_with(|| {
                         crate::engine::part_field(symbol, Some(reference.clone()), field)
+                            .or_else(|| crate::engine::is_unset(field, templates).then(String::new))
                             .unwrap_or_else(|| format!("<Unresolved: {reference}:{field}>"))
                     });
                 }
@@ -374,6 +481,7 @@ pub(super) fn follow_fields(
     if sheet.field_sources.as_ref() == Some(&sources) {
         return Ok(());
     }
+    let templates = sheet.doc.field_templates();
     let mut values = HashMap::new();
     for (file, copies, _, _) in &sources.files {
         let text = match std::iter::once(&mut *sheet).chain(parked.values_mut()).find(|s| is_file(file, s.doc.path())) {
@@ -384,7 +492,7 @@ pub(super) fn follow_fields(
             },
         };
         if let Ok(root) = sexpr::parse(&text) {
-            collect_fields(&root, project, copies, &sources.keys, &mut values);
+            collect_fields(&root, project, copies, &sources.keys, &templates, &mut values);
         }
     }
     if sheet.doc.show_remote(values)? {
@@ -397,7 +505,7 @@ pub(super) fn follow_fields(
 #[core::prelude::v1::test]
 fn cross_sheet_fields_follow_instances_and_unsaved_values() {
     let copies = ["/root/a".into(), "/root/b".into()];
-    let keys = ["R22:VALUE", "/root/b/id:REFERENCE", "root/a/id:REFERENCE", "R1:VALUE", "R21:Missing"]
+    let keys = ["R22:VALUE", "/root/b/id:REFERENCE", "root/a/id:REFERENCE", "R1:VALUE", "R21:Missing", "R21:MPN"]
         .map(String::from).into_iter().collect();
     for value in ["10k", "47k"] {
         let root = sexpr::parse(&format!(r#"(kicad_sch (symbol (uuid "id")
@@ -406,11 +514,12 @@ fn cross_sheet_fields_follow_instances_and_unsaved_values() {
                 (path "/root/a" (reference "R21"))
                 (path "/root/b" (reference "R22"))))))"#)).unwrap();
         let mut values = HashMap::new();
-        collect_fields(&root, "demo", &copies, &keys, &mut values);
+        collect_fields(&root, "demo", &copies, &keys, &[("MPN".into(), true)], &mut values);
         assert_eq!(values["R22:VALUE"], value);
         assert_eq!(values["/root/b/id:REFERENCE"], "R22");
         assert_eq!(values["root/a/id:REFERENCE"], "R21");
         assert_eq!(values["R21:Missing"], "<Unresolved: R21:Missing>");
+        assert_eq!(values["R21:MPN"], "");
         assert!(!values.contains_key("R1:VALUE"));
     }
 }
@@ -460,7 +569,7 @@ fn separate_project_roots_resolve_cross_sheet_fields() {
     for file in tree.unique_files() {
         let copies: Vec<_> = tree.find_by_file(&file).into_iter().map(|n| tree.kicad_instance_path(n)).collect();
         let root = sexpr::parse(&std::fs::read_to_string(file).unwrap()).unwrap();
-        collect_fields(&root, "issue23403", &copies, &keys, &mut values);
+        collect_fields(&root, "issue23403", &copies, &keys, &[("MPN".into(), true)], &mut values);
     }
     assert_eq!(values[key], "C1");
     assert_eq!(values["C1:VALUE"], "C_Small_US");
@@ -495,4 +604,129 @@ fn place_carries_root_project_file_for_subfolder_child() {
     let tree = HierarchyTree::from_root(&root).unwrap();
     let child_place = place(&tree, "/00000000-0000-4000-8000-000000000002").unwrap();
     assert_eq!(child_place.project_file, Some(dir.path().join("demo.kicad_pro")));
+}
+
+/// Create a new top-level schematic sheet and register it in `<project>.kicad_pro`'s
+/// `schematic.top_level_sheets` array (preserving existing project keys and the primary root sheet).
+pub(crate) fn create_top_sheet(project_file: &Path, name: &str, filename: &str) -> Result<PathBuf, String> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().any(char::is_control) {
+        return Err("Top-level sheet name cannot be empty.".into());
+    }
+    let raw = filename.trim().replace('\\', "/");
+    if raw.is_empty() || raw.starts_with('/') || raw.contains(':') {
+        return Err("Top-level sheet filename must be relative to the project folder.".into());
+    }
+    let rel = if raw.to_ascii_lowercase().ends_with(".kicad_sch") {
+        raw
+    } else {
+        format!("{raw}.kicad_sch")
+    };
+    if Path::new(&rel).components().any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_))) {
+        return Err("Top-level sheet filename cannot escape the project folder.".into());
+    }
+    let dir = project_file.parent().ok_or("Project file has no parent folder.")?;
+    let target = dir.join(&rel);
+
+    let mut proj: serde_json::Value = if project_file.is_file() {
+        let bytes = std::fs::read(project_file).map_err(|e| format!("{}: {e}", project_file.display()))?;
+        crate::engine::jsonc::parse(&bytes).map_err(|e| format!("{}: {e}", project_file.display()))?
+    } else {
+        serde_json::json!({
+            "meta": {
+                "filename": project_file.file_name().unwrap_or_default().to_string_lossy(),
+                "version": 3
+            }
+        })
+    };
+    let root_obj = proj.as_object_mut().ok_or("Project file root must be a JSON object.")?;
+    let sch_obj = root_obj
+        .entry("schematic")
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
+        .as_object_mut()
+        .ok_or("Project file `schematic` section must be a JSON object.")?;
+    let tops = sch_obj
+        .entry("top_level_sheets")
+        .or_insert_with(|| serde_json::Value::Array(Vec::new()))
+        .as_array_mut()
+        .ok_or("Project file `schematic.top_level_sheets` must be an array.")?;
+
+    // Seed the primary root sheet if `top_level_sheets` was empty so it stays the first top sheet.
+    let primary_file = project_file.with_extension("kicad_sch");
+    let primary_name = primary_file
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    if tops.is_empty() && !primary_name.is_empty() {
+        let primary_uuid = std::fs::read_to_string(&primary_file)
+            .ok()
+            .and_then(|t| sexpr::parse(&t).ok())
+            .and_then(|s| s.get("uuid").map(|u| u.arg(0)))
+            .unwrap_or_default();
+        let primary_stem = project_file
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        tops.push(serde_json::json!({
+            "filename": primary_name,
+            "name": primary_stem,
+            "uuid": primary_uuid,
+        }));
+    }
+
+    if tops.iter().any(|e| {
+        e["filename"]
+            .as_str()
+            .map(|f| f.trim().replace('\\', "/").eq_ignore_ascii_case(&rel))
+            .unwrap_or(false)
+    }) {
+        return Err(format!("Top-level sheet '{rel}' is already registered in this project."));
+    }
+
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    if !target.exists() {
+        project::make_schematic(&target)?;
+    }
+    let sheet_uuid = std::fs::read_to_string(&target)
+        .ok()
+        .and_then(|t| sexpr::parse(&t).ok())
+        .and_then(|s| s.get("uuid").map(|u| u.arg(0)))
+        .unwrap_or_default();
+
+    tops.push(serde_json::json!({
+        "filename": rel,
+        "name": name,
+        "uuid": sheet_uuid,
+    }));
+
+    let out = serde_json::to_string_pretty(&proj).map_err(|e| e.to_string())?;
+    std::fs::write(project_file, format!("{out}\n")).map_err(|e| format!("{}: {e}", project_file.display()))?;
+    Ok(target)
+}
+
+#[core::prelude::v1::test]
+fn create_top_sheet_registers_in_project_and_loads_in_hierarchy() {
+    let dir = tempfile::tempdir().unwrap();
+    let pro = dir.path().join("demo.kicad_pro");
+    let root = dir.path().join("demo.kicad_sch");
+    std::fs::write(&pro, r#"{"meta":{"filename":"demo.kicad_pro","version":3}}"#).unwrap();
+    project::make_schematic(&root).unwrap();
+
+    let added = create_top_sheet(&pro, "Power Supply", "power_top").unwrap();
+    assert_eq!(added, dir.path().join("power_top.kicad_sch"));
+    assert!(added.is_file());
+
+    // Duplicate (case-insensitive) and traversal are refused.
+    assert!(create_top_sheet(&pro, "Dup", "POWER_TOP.kicad_sch").is_err());
+    assert!(create_top_sheet(&pro, "Bad", "../escape.kicad_sch").is_err());
+
+    let tree = HierarchyTree::from_root(&root).unwrap();
+    let top_nodes: Vec<_> = tree.nodes.iter().filter(|n| n.depth == 0).collect();
+    assert_eq!(top_nodes.len(), 2);
+    assert_eq!(top_nodes[1].name, "Power Supply");
+    assert_eq!(top_nodes[1].file, added);
 }

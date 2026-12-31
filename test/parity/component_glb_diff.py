@@ -20,7 +20,7 @@ import tempfile
 
 import numpy as np
 
-ORACLE = Path(os.environ.get("KICAD_CLI", Path.home() / ".backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli"))
+ORACLE = Path(os.environ.get("KICAD_CLI", Path.home() / ".backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5/bin/kicad-cli"))
 ROOT = Path(os.environ.get("KICAD_BOARDS", Path.home() / "Documents/kicad-boards"))
 BOARDS = {
     "FCC": "usb-test-board/usb-test-board",

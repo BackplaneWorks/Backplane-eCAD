@@ -40,7 +40,7 @@ Shape {
         assert glb.len() > 200
         assert glb.byte(0) == 'g' && glb.byte(1) == 'l' && glb.byte(2) == 'T' && glb.byte(3) == 'F'
         let raw_s = std.bytes.to_str(glb.view_of()[20..200]) ?? ""
-        assert raw_s.contains("blood-kicad-cli")
+        assert raw_s.contains("Backplane-eCAD")
     }
 }
 

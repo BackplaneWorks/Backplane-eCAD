@@ -146,13 +146,13 @@ def boxes(kind, font):
 
 
 def read(folder):
-    """What was written, without times and who wrote it."""
+    """What was written, without timestamps."""
     out = {}
     for at, _, names in os.walk(folder):
         for name in names:
             s = open(f"{at}/{name}", errors="replace").read()
             s = re.sub(r"\d{4}[-/]?\d\d[-/]?\d\d[T .]?\d\d:?\d\d:?\d\d\S*", "TIME", s)
-            out[os.path.relpath(f"{at}/{name}", folder)] = [l for l in s.split("\n") if not re.search(r"<SoftwarePackage|SAVE_|CREATION|GenerationSoftware|Created by|CreationDate|\"(Vendor|Application|Version)\":", l)]
+            out[os.path.relpath(f"{at}/{name}", folder)] = [l for l in s.split("\n") if not re.search(r"SAVE_|CREATION|CreationDate", l)]
     return out
 
 

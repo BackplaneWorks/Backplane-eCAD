@@ -232,11 +232,13 @@ priv fn links_of(board: kicad_cli.model.BoardModel, o: Order) -> Links {
         let turns: Vec<u64> = []
         let side: u64 = if fp.layer == "B.Cu" { 1 } else { 0 }
         let shown = included_component(fp)
+        let pin: u64 = 0
         for i in 0..fp.pads.len() {
-            if !shown { rows.push(NO_ROW); turns.push(0); continue }
+            if !shown || aperture_only(fp.pads[i]) { rows.push(NO_ROW); turns.push(0); continue }
             let net = pad_net(o, fp.pads[i])
             turns.push(l.nets[net].len())
-            rows.push(new_row(mut l, net, "SNT TOP ${if side == 1 { "B" } else { "T" }} ${count[side]} $i\n"))
+            rows.push(new_row(mut l, net, "SNT TOP ${if side == 1 { "B" } else { "T" }} ${count[side]} $pin\n"))
+            pin += 1
         }
         if shown { count[side] += 1 }
         l.pads.push(move rows); l.turns.push(move turns)

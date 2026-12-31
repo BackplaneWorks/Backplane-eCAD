@@ -82,8 +82,8 @@ fn a_text_is_picked_moved_turned_and_deleted_by_itself() {
         near(at(&mut doc, words), [was[0] + 2., was[1] - 3., 30.]);
         doc.undo().unwrap();
         // Taken with the mouse: by itself nothing holds it, and beside a part only the part does.
-        assert!(doc.hold_track(&[words], [40., 50.], false, false).unwrap().is_none() && doc.hold_block(&[words], [40., 50.]).unwrap().is_none());
-        assert_eq!(doc.hold_block(&[part, words], [40., 50.]).unwrap().unwrap().block(), Some(&[part][..]));
+        assert!(doc.hold_track(&[words], [40., 50.], false, false).unwrap().is_none() && doc.hold_block(&[words], [40., 50.], false).unwrap().is_none());
+        assert_eq!(doc.hold_block(&[part, words], [40., 50.], false).unwrap().unwrap().block(), Some(&[part][..]));
         doc.apply(&Edit::Drag { ids: vec![words], delta: [2., -3.] }).unwrap();
         near(at(&mut doc, words), [was[0] + 2., was[1] - 3., 30.]);
         doc.undo().unwrap();

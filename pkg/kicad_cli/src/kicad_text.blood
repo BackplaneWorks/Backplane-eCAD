@@ -5,7 +5,8 @@ namespace kicad_cli.kicad_text
 /// too. Every other file, and every plain one, is as it is.
 pub layer AsKiCad(): std.sys.Fs needs { std.sys.Fs } {
     fn read_text(p: str) -> str fails { std.sys.IoError, std.Malformed } {
-        let drawing = p.ends_with(".kicad_pcb") || p.ends_with(".kicad_sch")
+        let folded = p.lower()
+        let drawing = folded.ends_with(".kicad_pcb") || folded.ends_with(".kicad_sch")
         if !drawing && !p.ends_with(".kicad_mod") && !p.ends_with(".kicad_sym") { return std.sys.Fs.read_text(p)? }
         let text = match (try std.sys.Fs.read_text(p)).ok() {
             .Some(t) => move t

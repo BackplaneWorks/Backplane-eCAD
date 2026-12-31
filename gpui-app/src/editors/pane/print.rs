@@ -636,7 +636,7 @@ impl KicadBloodPane {
             all
         };
         let job = self.printing.as_ref().ok_or("Nothing to print")?.job(&choice, unsaved)?;
-        let cli = find_blood_cli().ok_or("blood-kicad-cli is not beside the editor (or set KICAD_BLOOD_CLI)")?;
+        let cli = crate::editors::multiboard::require_blood_cli()?;
         // The viewer reads its file later, so the folder of the last preview stays until the next one.
         let dir = tempfile::Builder::new().prefix("kicad-blood-print-").tempdir().map_err(|e| e.to_string())?;
         let title = path.file_name().unwrap_or_default().to_string_lossy().into_owned();

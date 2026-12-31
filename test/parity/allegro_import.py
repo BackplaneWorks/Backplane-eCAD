@@ -37,6 +37,8 @@ for i in range(N):
         struct.pack_into('<I', d, at, new & 0xffffffff)
     put(f'{k}-{SEED}-{i}', bytes(d))
 if not files: sys.exit('nothing to compare')
-bad = subprocess.run([sys.executable, HERE + '/pads_import.py', *sys.argv[1:3], *files], env=dict(os.environ, ONLY='')).returncode
+result = subprocess.run([sys.executable, HERE + '/pads_import.py', *sys.argv[1:3], *files], env=dict(os.environ, ONLY='', BLOOD_KICAD_NO_BRIDGE='1'), stdout=subprocess.PIPE)
+sys.stdout.buffer.write(result.stdout)
+bad = result.returncode or b': left to KiCad' in result.stdout
 if not bad: shutil.rmtree(T)
 sys.exit(bad)

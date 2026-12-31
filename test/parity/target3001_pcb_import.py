@@ -2,10 +2,11 @@
 """pcb import of TARGET 3001! (.t3001) boards against KiCad:
    python3 test/parity/target3001_pcb_import.py BLOOD_CLI KICAD_CLI
 """
-import os, shutil, struct, subprocess, sys, tempfile
+import tempfile
+import os, shutil, struct, subprocess, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-T = f"{os.environ.get('BP_TMP', tempfile.gettempdir())}/t3001-pcb-{os.getpid()}/"
+T = f"{(os.environ.get('BP_TMP') or tempfile.gettempdir())}/t3001-pcb-{os.getpid()}/"
 os.makedirs(T, exist_ok=True)
 
 def lstr(s: str) -> bytes:

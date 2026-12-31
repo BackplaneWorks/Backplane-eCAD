@@ -2,7 +2,7 @@
 """Run whole jobsets through KiCad and the native CLI and compare the exit code and every file they leave.
 
 usage: jobset_runs.py CLI [--only WORD] [-v]
-KICAD_CLI names KiCad's kicad-cli. The cases are about what runs, in what order, what a path means and what
+KICAD_CLI names KiCad's kicad-cli. Set KICAD_11_CLI for the newer placement variant naming check. The cases are about what runs, in what order, what a path means and what
 is delivered; jobset_settings.py is about the settings of each job. A case ends as SAME, BRIDGE (the native
 CLI leaves it to KiCad) KNOWN (it differs on purpose, see KNOWN below) or DIFF, which fails the run.
 """
@@ -10,7 +10,7 @@ import json, os, re, shutil, subprocess, sys, tempfile, zipfile
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-KICAD = os.environ.get("KICAD_CLI", os.path.expanduser("~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli"))
+KICAD = os.environ.get("KICAD_CLI", os.path.expanduser("~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5/bin/kicad-cli"))
 TMP = os.environ.get("BP_TMP", os.path.expanduser("~/.cache/bp-tmp"))
 PROJECT = os.path.join(HERE, "../../examples/multiboard_sample/carrier")
 
@@ -22,6 +22,17 @@ def copy(id="j1", **s): return job("special_copyfiles", id, **s)
 def sh(command, id="j1", **s): return job("special_execute", id, command=command, **s)
 
 CASES = {
+    "placement single letter": one(job("pcb_export_pos", output_filename="B.out")),
+    "placement single letter csv": one(job("pcb_export_pos", format="csv", output_filename="B.csv")),
+    "placement dot file": one(job("pcb_export_pos", output_filename="sub/.hidden")),
+    "edge stpz default": one(job("pcb_export_3d", format="stpz", board_only=True)),
+    "edge stpz directory": one(job("pcb_export_3d", format="stpz", board_only=True, output_filename="sub/")),
+    "edge signed drc": one(job("pcb_drc", severity=-1)),
+    "edge library paths": one(sh("echo '${KICAD10_SYMBOL_DIR}' '${KICAD7_FOOTPRINT_DIR}' '${KISYS3DMOD}' '${KICAD_USER_TEMPLATE_DIR}' '${KICAD9_3RD_PARTY}'")),
+    "edge unknown library": one(sh("echo '${KICAD_UNSET_DIR}' '${KICAD7_TEMPLATE_DIR}'")),
+    "edge signed erc": one(job("sch_erc", severity=-32)),
+    "edge board columns": one(job("pcb_export_bom", fields_ordered=["Reference", "Value"], fields_labels=["X,Y", "F"], field_delimiter=";", output_filename="board.txt")),
+    "edge sheet columns": one(job("sch_export_bom", fields_ordered=["Reference", "A,B"], fields_labels=["X,Y", "F"], fields_group_by=["A,B"], field_delimiter=";", output_filename="sheet.txt")),
     "one": one(net()), "no jobs": ([], [dest()], []), "no outputs": ([net()], [], []),
     "unknown job": one(job("special_from_the_future")), "unknown job first": ([job("nothing"), sh("touch ran", "j2")], [dest()], []),
     "unknown job, stop": ([job("nothing"), sh("touch ran", "j2")], [dest()], ["--stop-on-error"]),
@@ -102,8 +113,8 @@ CASES.update({"file is broken": ("{", None, []), "file is a list": ("[]", None, 
 
 # What is meant to differ, and why.
 KNOWN = {**{k: "KiCad writes it to the folder for temporary files, where nobody finds it" for k in CASES if re.search(r"^(file|board file|folder|log|zip) name up$", k)}, "copy to a folder of ours": "KiCad copies to the folder for temporary files",
-         **{k: "one spelling of a path for every system" for k in CASES if k.endswith("name backslash")}, "each folder pcb_render": "KiCad says it wrote a picture, and did not", "copy to backslash": "one spelling of a path for every system",
-         **{k: "KiCad does nothing and says all went well" for k in ("file is broken", "file is a list")}}
+         "each folder pcb_render": "KiCad says it wrote a picture, and did not"}
+
 
 def leaves(root, tmp):
     """Every file under a folder with its text, and the members of a ZIP file."""
@@ -116,7 +127,7 @@ def leaves(root, tmp):
         return re.sub(r"TMP/t[^ /]*/[0-9a-f-]{36}|/tmp/[^ /\n]+(/[0-9a-f-]{36})?", "STAGE", re.sub(r"\d{4}-\d\d-\d\d.*", "DATE", t))
     for d, dirs, names in os.walk(root):
         for n in names + dirs:
-            p = os.path.join(d, n); rel = os.path.relpath(p, root)
+            p = os.path.join(d, n); rel = os.path.relpath(p, root).replace(os.sep, "/")
             if os.path.isdir(p): got[rel + "/"] = ""; continue
             if zipfile.is_zipfile(p):
                 with zipfile.ZipFile(p) as z:
@@ -148,11 +159,28 @@ def run(cli, case):
 def compare(cli, name):
     a, b = run(KICAD, CASES[name]), run(cli, CASES[name])
     if "unsupported command or options" in b[2]: return "BRIDGE", f"KiCad: exit {a[0]}, {sorted(a[1])[:4]}", a, b
+    if name in KNOWN:
+        # A reference success with no delivered file must never mask a native
+        # crash, an unrelated export error, or an escaped output.
+        render = name == "each folder pcb_render"
+        expected = {"w/p/OUT/": ""}
+        if render:
+            expected["w/p/OUT/a/"] = ""
+        reason = "no file name in a/" if render else "output must stay inside destination: .."
+        if a[:2] == (0, expected) and b[:2] == (6, {}) and reason in b[2]:
+            return "KNOWN", KNOWN[name], a, b
+        return "DIFF", f"expected an empty reference destination and a native refusal: {reason}", a, b
     if a[:2] == b[:2]: return "SAME", "", a, b
+    if name == "variant in the name pcb_export_pos" and os.environ.get("KICAD_11_CLI"):
+        # Released 17.4 keeps the placeholder. Check the two sides against both releases.
+        newer = run(os.environ["KICAD_11_CLI"], CASES[name])
+        expanded = {key.replace("${VARIANT}", "B"): value for key, value in a[1].items()}
+        if a[0] == b[0] == 0 and expanded == b[1] and newer[:2] == b[:2]:
+            return "KICAD11", "KiCad 11 expands the placement variant", a, b
     why = [] if a[0] == b[0] else [f"exit {a[0]} != {b[0]}"]
     why += ["missing " + n for n in sorted(a[1].keys() - b[1].keys())] + ["extra " + n for n in sorted(b[1].keys() - a[1].keys())]
     why += [f"{n}: {a[1][n]!r} != {b[1][n]!r}" for n in sorted(a[1].keys() & b[1].keys()) if a[1][n] != b[1][n]]
-    return "KNOWN" if name in KNOWN else "DIFF", KNOWN.get(name) or "; ".join(why[:4]), a, b
+    return "DIFF", "; ".join(why[:4]), a, b
 
 def main():
     args = sys.argv[1:]

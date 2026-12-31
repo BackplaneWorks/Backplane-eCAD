@@ -25,6 +25,77 @@ const LABELS: [&str; 17] = [
     "Comment 9",
 ];
 const KEYS: [&str; 4] = ["title", "date", "rev", "company"];
+const MIN_PAGE_MM: f64 = 25.4;
+const MAX_PCB_PAGE_MM: f64 = 1219.2;
+const MAX_SCH_PAGE_MM: f64 = 3048.0;
+const MIN_PAGE_NM: i64 = 25_400_000;
+const MAX_PCB_PAGE_NM: i64 = 1_219_200_000;
+const MAX_SCH_PAGE_NM: i64 = 3_048_000_000;
+
+fn max_page_bounds(mode: EditorMode) -> (f64, i64) {
+    match mode {
+        EditorMode::Pcb => (MAX_PCB_PAGE_MM, MAX_PCB_PAGE_NM),
+        _ => (MAX_SCH_PAGE_MM, MAX_SCH_PAGE_NM),
+    }
+}
+
+fn label_of(i: usize, unit: LengthUnit) -> &'static str {
+    match (i, unit) {
+        (2, LengthUnit::Mm) => "Width (mm)",
+        (2, LengthUnit::Mil) => "Width (mil)",
+        (2, LengthUnit::In) => "Width (in)",
+        (3, LengthUnit::Mm) => "Height (mm)",
+        (3, LengthUnit::Mil) => "Height (mil)",
+        (3, LengthUnit::In) => "Height (in)",
+        _ => LABELS[i],
+    }
+}
+
+fn check_page_mm_bounds(
+    mm: f64,
+    label: &str,
+    unit: LengthUnit,
+    mode: EditorMode,
+) -> Result<i64, String> {
+    let (max_mm, max_nm) = max_page_bounds(mode);
+    let range_err = || {
+        format!(
+            "{label} must be between {} and {}",
+            tool_options::shown(MIN_PAGE_MM, unit),
+            tool_options::shown(max_mm, unit)
+        )
+    };
+    if !mm.is_finite() || !(0.0..=max_mm + 1.0).contains(&mm) {
+        return Err(range_err());
+    }
+    let nm = (mm * 1_000_000.0).round() as i64;
+    if !(MIN_PAGE_NM..=max_nm).contains(&nm) {
+        return Err(range_err());
+    }
+    Ok(nm)
+}
+
+fn parse_page_size(
+    raw: &str,
+    label: &str,
+    unit: LengthUnit,
+    mode: EditorMode,
+) -> Result<f64, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{label} cannot be empty"));
+    }
+    let (max_mm, _) = max_page_bounds(mode);
+    let mm = crate::engine::length_in(trimmed, unit).map_err(|_| {
+        format!(
+            "{label} must be between {} and {}",
+            tool_options::shown(MIN_PAGE_MM, unit),
+            tool_options::shown(max_mm, unit)
+        )
+    })?;
+    let nm = check_page_mm_bounds(mm, label, unit, mode)?;
+    Ok(nm as f64 / 1_000_000.0)
+}
 
 #[derive(PartialEq, Debug)]
 struct Header {
@@ -83,6 +154,10 @@ impl Header {
 pub(super) struct Page {
     path: PathBuf,
     original: Header,
+    unit: LengthUnit,
+    mode: EditorMode,
+    original_mm: [Option<f64>; 2],
+    initial_size: [String; 2],
     fields: [TextBox; 17],
     active: usize,
     error: String,
@@ -95,11 +170,34 @@ pub(super) enum Action {
     Cancel,
 }
 impl Page {
-    fn new(path: PathBuf, original: Header) -> Self {
-        let fields = std::array::from_fn(|i| TextBox::line(original.value(i)));
+    fn new(path: PathBuf, original: Header, unit: LengthUnit, mode: EditorMode) -> Self {
+        let original_mm = std::array::from_fn(|idx| {
+            original
+                .value(idx + 2)
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
+        });
+        let initial_size = std::array::from_fn(|idx| match original_mm[idx] {
+            Some(mm) => tool_options::shown(mm, unit),
+            None => original.value(idx + 2),
+        });
+        let fields = std::array::from_fn(|i| {
+            let text = if i == 2 || i == 3 {
+                initial_size[i - 2].clone()
+            } else {
+                original.value(i)
+            };
+            TextBox::line(text)
+        });
         Self {
             path,
             original,
+            unit,
+            mode,
+            original_mm,
+            initial_size,
             fields,
             active: 4,
             error: String::new(),
@@ -122,19 +220,43 @@ impl Page {
     fn changes(&self) -> Result<Vec<Sexpr>, String> {
         let mut out = vec![];
         let get = |i: usize| self.fields[i].text.as_str();
-        if (0..4).any(|i| self.visible(i) && get(i) != self.original.value(i)) {
-            let mut p = list("paper", [quote(get(0))]);
-            if get(0) == "User" {
-                for i in [2, 3] {
-                    let size = get(i)
-                        .trim()
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|n| (25.4..=3048.).contains(n))
-                        .ok_or_else(|| format!("{} must be between 25.4 and 3048 mm", LABELS[i]))?;
-                    p.items_mut().push(num(size));
+        if get(0) == "User" {
+            let paper_was_user = self.original.value(0) == "User";
+            let untouched = [
+                get(2).trim() == self.initial_size[0].trim(),
+                get(3).trim() == self.initial_size[1].trim(),
+            ];
+            if !paper_was_user || !untouched[0] || !untouched[1] {
+                let mut sizes = [0.0; 2];
+                let mut atoms = Vec::with_capacity(2);
+                for idx in 0..2 {
+                    let i = idx + 2;
+                    let label = label_of(i, self.unit);
+                    if untouched[idx]
+                        && let Some(orig) = self.original_mm[idx]
+                    {
+                        check_page_mm_bounds(orig, label, self.unit, self.mode)?;
+                        sizes[idx] = orig;
+                        atoms.push(atom(&self.original.value(i)));
+                    } else {
+                        let v = parse_page_size(get(i), label, self.unit, self.mode)?;
+                        sizes[idx] = v;
+                        atoms.push(num(v));
+                    }
                 }
-            } else if get(1) == "Portrait" {
+                let size_changed = (0..2).any(|idx| {
+                    self.original_mm[idx]
+                        .is_none_or(|orig| (sizes[idx] - orig).abs() >= 0.5e-6)
+                });
+                if !paper_was_user || size_changed {
+                    let mut p = list("paper", [quote(get(0))]);
+                    p.items_mut().extend(atoms);
+                    out.push(p);
+                }
+            }
+        } else if get(0) != self.original.value(0) || get(1) != self.original.value(1) {
+            let mut p = list("paper", [quote(get(0))]);
+            if get(1) == "Portrait" {
                 p.items_mut().push(atom("portrait"))
             }
             out.push(p);
@@ -199,9 +321,11 @@ impl Page {
 
 impl KicadBloodPane {
     pub(super) fn open_page(&mut self, cx: &mut Context<Self>) {
+        let unit = self.ui.status_bar.unit();
+        let mode = self.mode();
         let result = self.sheet().and_then(|sheet| {
             let doc = &mut sheet.doc;
-            Ok(Page::new(doc.path().to_owned(), Header::read(doc)?))
+            Ok(Page::new(doc.path().to_owned(), Header::read(doc)?, unit, mode))
         });
         match result {
             Ok(page) => self.page_settings = Some(page),
@@ -326,10 +450,11 @@ pub(super) fn render(
         .overflow_y_scroll()
         .px_3()
         .py_1();
-    for (i, label) in LABELS.iter().enumerate() {
+    for i in 0..LABELS.len() {
         if !page.visible(i) {
             continue;
         }
+        let label = label_of(i, page.unit);
         let field = &page.fields[i];
         let active = page.active == i;
         let mut row = div().flex().items_center().gap_2().h(px(30.)).child(
@@ -337,7 +462,7 @@ pub(super) fn render(
                 .w(px(90.))
                 .flex_shrink_0()
                 .text_color(t.dim())
-                .child(*label),
+                .child(label),
         );
         if i < 2 {
             let arrow = |back: bool| {
@@ -496,7 +621,12 @@ mod tests {
         let before = std::fs::read(&path).unwrap();
         assert!(before == std::fs::read(&source).unwrap());
         let mut doc = Document::open(&path).unwrap();
-        let mut page = Page::new(path.clone(), Header::read(&mut doc).unwrap());
+        let mut page = Page::new(
+            path.clone(),
+            Header::read(&mut doc).unwrap(),
+            LengthUnit::Mm,
+            EditorMode::Pcb,
+        );
         page.fields[4].text = "Page Ω".into();
         page.fields[16].text = "Revision check".into();
         page.fields[0].text = "A5".into();
@@ -525,7 +655,7 @@ mod tests {
                     .unwrap(),
             ),
         };
-        let mut page = Page::new("demo".into(), original);
+        let mut page = Page::new("demo".into(), original, LengthUnit::Mm, EditorMode::Pcb);
         assert!(page.changes().unwrap().is_empty());
         page.fields[4].text = "Ω \"Rev A\"".into();
         page.fields[9].text = "review".into();
@@ -547,6 +677,8 @@ mod tests {
                 paper: None,
                 block: None,
             },
+            LengthUnit::Mm,
+            EditorMode::Pcb,
         );
         p.fields[0].text = "User".into();
         p.fields[2].text = "NaN".into();
@@ -557,4 +689,89 @@ mod tests {
         assert_eq!(sections[0].compact(), r#"(paper "User" 320 210)"#);
         assert_eq!(sections[1].get("rev").unwrap().arg(0), "B");
     }
+
+    #[test]
+    fn custom_paper_honors_mm_mil_in_and_preserves_untouched_awkward_sizes() {
+        // Exact bounds in all three units:
+        // - PCB: 25.4..=1219.2 mm (1000..=48000 mil, 1..=48 in)
+        // - Schematic: 25.4..=3048 mm (1000..=120000 mil, 1..=120 in)
+        // Rejecting 1 nm outside each bound.
+        for unit in [LengthUnit::Mm, LengthUnit::Mil, LengthUnit::In] {
+            let min_s = tool_options::shown(MIN_PAGE_MM, unit);
+            let max_pcb_s = tool_options::shown(MAX_PCB_PAGE_MM, unit);
+            let max_sch_s = tool_options::shown(MAX_SCH_PAGE_MM, unit);
+
+            for mode in [EditorMode::Pcb, EditorMode::Schematic] {
+                assert_eq!(parse_page_size(&min_s, "Width", unit, mode).unwrap(), 25.4);
+                assert!(parse_page_size("25.399999mm", "Width", unit, mode).is_err());
+                assert!(parse_page_size("", "Width", unit, mode).is_err());
+                assert!(parse_page_size("junk", "Width", unit, mode).is_err());
+            }
+
+            // 1219.2 mm accepted on both; 1219.200001 mm refused on PCB, accepted on Schematic.
+            assert_eq!(
+                parse_page_size(&max_pcb_s, "Width", unit, EditorMode::Pcb).unwrap(),
+                1219.2
+            );
+            assert_eq!(
+                parse_page_size(&max_pcb_s, "Height", unit, EditorMode::Schematic).unwrap(),
+                1219.2
+            );
+            assert!(parse_page_size("1219.200001mm", "Width", unit, EditorMode::Pcb).is_err());
+            assert!(parse_page_size("1219.200001mm", "Height", unit, EditorMode::Pcb).is_err());
+            assert_eq!(
+                parse_page_size("1219.200001mm", "Width", unit, EditorMode::Schematic).unwrap(),
+                1219.200001
+            );
+            assert_eq!(
+                parse_page_size(&max_sch_s, "Width", unit, EditorMode::Schematic).unwrap(),
+                3048.0
+            );
+            assert!(
+                parse_page_size("3048.000001mm", "Width", unit, EditorMode::Schematic).is_err()
+            );
+        }
+        assert_eq!(
+            parse_page_size("10in + 1000mil", "Width", LengthUnit::Mil, EditorMode::Pcb).unwrap(),
+            279.4
+        );
+
+        // Awkward User page sizes (including >6 decimal digits) stay unchanged when untouched in
+        // mm/mil/in, and editing only Width preserves the exact original Height atom while still
+        // enforcing bounds on an out-of-range untouched Height.
+        for unit in [LengthUnit::Mm, LengthUnit::Mil, LengthUnit::In] {
+            let original = Header {
+                paper: Some(sexpr::parse(r#"(paper "User" 297.123457 210.6543214)"#).unwrap()),
+                block: None,
+            };
+            let mut p = Page::new("demo".into(), original, unit, EditorMode::Pcb);
+            assert!(p.changes().unwrap().is_empty());
+
+            p.fields[2].text = match unit {
+                LengthUnit::Mm => "254".into(),
+                LengthUnit::Mil => "10000".into(),
+                LengthUnit::In => "10".into(),
+            };
+            let sections = p.changes().unwrap();
+            assert_eq!(sections.len(), 1);
+            assert_eq!(sections[0].compact(), r#"(paper "User" 254 210.6543214)"#);
+
+            for bad_h in ["10", "3049"] {
+                let bad_orig = Header {
+                    paper: Some(
+                        sexpr::parse(&format!(r#"(paper "User" 297 {bad_h})"#)).unwrap(),
+                    ),
+                    block: None,
+                };
+                let mut bp = Page::new("demo".into(), bad_orig, unit, EditorMode::Schematic);
+                assert!(bp.changes().unwrap().is_empty());
+                bp.fields[2].text = "300mm".into();
+                assert!(bp.changes().is_err());
+            }
+        }
+    }
 }
+
+#[cfg(test)]
+#[path = "project_window_tests.rs"]
+mod project_window_tests;

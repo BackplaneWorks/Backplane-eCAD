@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 export PATH="$HOME/.blood/bin:$PATH"
-ORACLE_CLI="${KICAD_ORACLE_CLI:-$HOME/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli}"
+ORACLE_CLI="${KICAD_ORACLE_CLI:-$HOME/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5/bin/kicad-cli}"
 
 BP_TMP="${BP_TMP:-$HOME/.cache/bp-tmp}"
 mkdir -p "$BP_TMP"
@@ -53,7 +53,7 @@ for pcb in "${BOARDS[@]}"; do
     diff -u \
         <(grep -Ev '^; (DRILL file |#@! TF\.CreationDate,)' "$OUT/${base}-orig/${base}.drl") \
         <(grep -Ev '^; (DRILL file |#@! TF\.CreationDate,)' "$OUT/${base}-saved/${base}-coedit.drl")
-    echo "  ORACLE PASS ${base}: real KiCad 10.99.0-bp.17.4 POS + Excellon drill byte-identical after 4-actor co-edit & save!"
+    echo "  ORACLE PASS ${base}: real KiCad 10.99.0-bp.17.5 POS + Excellon drill byte-identical after 4-actor co-edit & save!"
 done
 
 echo "==> ALL MULTI-ACTOR CO-EDITING CONCURRENCY & ROUND-TRIP CHECKS PASSED!"

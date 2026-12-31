@@ -1,6 +1,7 @@
 namespace pcbnew.drc
 
 // Small boards whose findings, places and distances were taken from KiCad 10.99.0-bp.17.4.
+// Where a test says so they are those of KiCad 11, which 17.4 does not have yet.
 
 const MIXED_HEAD: str = r#"(kicad_pcb (version 20260206) (generator "pcbnew") (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (4 "In1.Cu" signal) (6 "In2.Cu" signal) (2 "B.Cu" signal) (5 "F.SilkS" user) (7 "B.SilkS" user) (1 "F.Mask" user) (3 "B.Mask" user) (25 "Edge.Cuts" user) (27 "Margin" user) (31 "F.CrtYd" user) (29 "B.CrtYd" user))
 (net 0 "") (net 1 "A") (net 2 "B")
@@ -69,11 +70,15 @@ test "mixed: the ring of a trapezoid pad is measured between whole nanometres" {
     }
 }
 
+// The pad reaches onto the board by its opening alone. KiCad 11 reports that, 17.4 does not.
 test "mixed: silkscreen on the opening of a pad that lies off the board" {
     provide { std.tasks.PoolTasks } {
-        assert mixed(r#"(setup (pad_to_mask_clearance 0.2) (solder_mask_min_width 0))
+        let seen = mixed(r#"(setup (pad_to_mask_clearance 0.2) (solder_mask_min_width 0))
 (footprint "t:X" (layer "F.Cu") (uuid "00000000-0000-0000-0000-0000000000f0") (at -1 20) (pad "1" smd rect (at 0 0) (size 1.9 1) (layers "F.Cu" "F.Mask") (uuid "00000000-0000-0000-0000-0000000000b2")))
-(gr_line (start 0.1 19) (end 0.1 21) (stroke (width 0.1) (type solid)) (layer "F.SilkS") (uuid "00000000-0000-0000-0000-0000000000b1"))"#, "") == ["copper_edge_clearance -50000 19500000 50000", "copper_outside_board -1000000 20000000 -1", "silk_edge_clearance 100000 19000000 50000"]
+(gr_line (start 0.1 19) (end 0.1 21) (stroke (width 0.1) (type solid)) (layer "F.SilkS") (uuid "00000000-0000-0000-0000-0000000000b1"))"#, "")
+        assert seen[..3] == ["copper_edge_clearance -50000 19500000 50000", "copper_outside_board -1000000 20000000 -1", "silk_edge_clearance 100000 19000000 50000"]
+        // KiCad writes four decimals: 19.3645 mm.
+        assert seen.len() == 4 && seen[3].starts_with("silk_over_copper 100000 1936")
     }
 }
 
@@ -146,10 +151,11 @@ test "mixed: a drawing on the empty net does not" {
     }
 }
 
-test "mixed: a zone without a net is always isolated copper" {
+// 17.4 calls it isolated copper too; KiCad 11 no longer does.
+test "mixed: a zone without a net is not isolated copper" {
     provide { std.tasks.PoolTasks } {
         assert mixed(r#"(zone (net 0) (net_name "") (layer "F.Cu") (uuid "00000000-0000-0000-0000-0000000000d1") (hatch edge 0.5) (connect_pads (clearance 0.5)) (min_thickness 0.25) (fill yes (thermal_gap 0.5) (thermal_bridge_width 0.5)) (polygon (pts (xy 5 5) (xy 9 5) (xy 9 9) (xy 5 9))) (filled_polygon (layer "F.Cu") (pts (xy 5 5) (xy 9 5) (xy 9 9) (xy 5 9))))
-(footprint "t:X" (layer "F.Cu") (uuid "00000000-0000-0000-0000-0000000000f1") (at 7 7) (pad "1" smd rect (at 0 0) (size 2 2) (layers "F.Cu") (uuid "00000000-0000-0000-0000-0000000000b1")))"#, "") == ["clearance 6000000 6000000 0", "isolated_copper 5000000 5000000 -1"]
+(footprint "t:X" (layer "F.Cu") (uuid "00000000-0000-0000-0000-0000000000f1") (at 7 7) (pad "1" smd rect (at 0 0) (size 2 2) (layers "F.Cu") (uuid "00000000-0000-0000-0000-0000000000b1")))"#, "") == ["clearance 6000000 6000000 0"]
     }
 }
 

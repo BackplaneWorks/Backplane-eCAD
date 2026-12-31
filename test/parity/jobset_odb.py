@@ -24,7 +24,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from interchange_diff import ORACLE, leftovers, odb
 
-TMP = os.environ.get("BP_TMP")
+TMP = (os.environ.get("BP_TMP") or tempfile.gettempdir())
 SHEET = Path(ORACLE).parents[1] / "share/kicad/template/pagelayout_logo.kicad_wks"
 
 COMMON_CASES = [

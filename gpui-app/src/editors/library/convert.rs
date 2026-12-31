@@ -21,16 +21,21 @@ pub(super) fn rows() -> Vec<Field> {
     vec![
         row("Create", FieldKind::Choice(&FORMS), FORMS[0]),
         row("Shape", FieldKind::Choice(&SHAPES), SHAPES[0]),
-        row("Gap of the hull", FieldKind::Number, "0"),
-        row("Its line width", FieldKind::Number, "0.1"),
+        row("Gap of the hull", FieldKind::Length, "0"),
+        row("Its line width", FieldKind::Length, "0.1"),
         row("Delete the originals", FieldKind::Flag, "yes"),
     ]
 }
 
 /// What these rows make of `picked`, each with what is drawn of it, and which of them are in it.
+#[cfg(test)]
 fn made(rows: &[Field], picked: &[(&Sexpr, Vec<Shape>)], layer: &str) -> Result<(Vec<Sexpr>, Vec<usize>), String> {
+    made_in(rows, picked, layer, LengthUnit::Mm)
+}
+
+fn made_in(rows: &[Field], picked: &[(&Sexpr, Vec<Shape>)], layer: &str, unit: LengthUnit) -> Result<(Vec<Sexpr>, Vec<usize>), String> {
     let at = |i: usize, all: &[&str]| all.iter().position(|a| *a == rows[i].value).unwrap_or(0);
-    let size = |i: usize| rows[i].value.trim().parse::<f64>().map_err(|_| format!("{} must be a number", rows[i].label));
+    let size = |i: usize| crate::engine::length_in(rows[i].value.trim(), unit).map_err(|_| format!("{} must be a number", rows[i].label));
     let (into, how) = (at(INTO, &FORMS), at(HOW, &SHAPES));
     let nodes: Vec<Sexpr> = picked.iter().map(|p| renamed(p.0, "fp_", "gr_")).collect();
     if into == 2 {
@@ -77,7 +82,7 @@ impl LibraryEditor {
             let shapes = if n.key() == "pad" { footprint_editor::pad_copper(n) } else { self.scene.items().iter().filter(|s| s.id == i as u64).map(|s| s.shape.clone()).collect() };
             (n, shapes)
         }).collect();
-        let (new, used) = match made(rows, &things, &self.layer) {
+        let (new, used) = match made_in(rows, &things, &self.layer, self.length_unit) {
             Ok(made) => made,
             Err(e) => {
                 self.message = Some(e);
@@ -129,6 +134,12 @@ mod tests {
         let (new, used) = made(&set(&[(INTO, FORMS[2])]), &things, "F.Fab").unwrap();
         assert!(new.len() == 4 && new.iter().all(|n| n.key() == "fp_line") && used == [1]);
         assert!(made(&set(&[(INTO, FORMS[2])]), &things[..1], "F.Fab").is_err());
+
+        // Hull gap & width in mils and inches match 0.508 mm gap, 0.254 mm width.
+        let (new_mil, _) = made_in(&set(&[(HOW, SHAPES[2]), (GAP, "20"), (WIDTH, "10")]), &things, "F.CrtYd", LengthUnit::Mil).unwrap();
+        let (new_in, _) = made_in(&set(&[(HOW, SHAPES[2]), (GAP, "0.02"), (WIDTH, "0.01")]), &things, "F.CrtYd", LengthUnit::In).unwrap();
+        assert_eq!(new_mil[0].at(&["stroke", "width"]).unwrap().num(0), Some(0.254));
+        assert_eq!(new_in[0].at(&["stroke", "width"]).unwrap().num(0), Some(0.254));
     }
     #[test]
     fn the_fields_of_every_footprint_are_only_hidden() {

@@ -158,8 +158,8 @@ pub fn refused(args: [str]) -> Option<u8> needs { std.sys.Fs, std.sys.Env, std.s
             std.sys.Stdio.eprintln("${if word == "board" { "Board" } else { "Schematic" }} file does not exist or is not accessible")
             return .Some(3)
         }
-        let old = file.ends_with(".brd") || file.ends_with(".sch")
-        if old || file.ends_with(if word == "board" { ".kicad_pcb" } else { ".kicad_sch" }) && begins_as(file, if word == "board" { "kicad_pcb" } else { "kicad_sch" }) { return .None }
+        let old = if cmd == "pcb upgrade" { file.lower().ends_with(".brd") } else { file.ends_with(".brd") || file.ends_with(".sch") }
+        if old || file.lower().ends_with(if word == "board" { ".kicad_pcb" } else { ".kicad_sch" }) && begins_as(file, if word == "board" { "kicad_pcb" } else { "kicad_sch" }) { return .None }
         std.sys.Stdio.eprintln("Failed to load $word")
         return .Some(3)
     }
@@ -188,6 +188,9 @@ pub fn refused(args: [str]) -> Option<u8> needs { std.sys.Fs, std.sys.Env, std.s
         let v = given(p, words, r[1]) ?? continue
         if !r[2].split(",").contains(v) { std.sys.Stdio.eprintln(r[3]); return .Some(1) }
     }
+    if cmd == "pcb export pos" && bad_gerber_side(given(p, words, "--format") ?? "ascii", given(p, words, "--side") ?? "both") {
+        return .Some(1)
+    }
     if cmd == "pcb export svg" || cmd == "pcb export dxf" {
         let told = false
         for w in words { if w == "--mode-multi" || w == "--mode-single" { told = true } }
@@ -210,7 +213,7 @@ pub fn refused(args: [str]) -> Option<u8> needs { std.sys.Fs, std.sys.Env, std.s
     for w in words { if w == "--mode-multi" { folder = true } }
     for f in FOLDERS { if f == cmd { folder = true } }
     if unmade(if folder { out } else { kicad_cli.paths.parent(out) }) is .Some(why) {
-        std.sys.Stdio.eprintln(why)
+        if cmd != "sch export python-bom" { std.sys.Stdio.eprintln(why) }
         std.sys.Stdio.eprintln("Failed to create output directory")
         return .Some(4)
     }
@@ -234,6 +237,12 @@ fn begins_as(path: str, head: str) -> bool needs { std.sys.Fs } {
     true
 }
 
+pub fn bad_gerber_side(format: str, side: str) -> bool needs { std.sys.Stdio } {
+    if format != "gerber" || side != "both" { return false }
+    std.sys.Stdio.eprintln("\"both\" not supported for Gerber format")
+    true
+}
+
 test "a value after = or missing at the end reads as KiCad reads it" {
     assert spelled(["pcb", "export", "pos", "--side=front", "a.kicad_pcb"]) == ["pcb", "export", "pos", "--side", "front", "a.kicad_pcb"]
     assert spelled(["pcb", "export", "step", "a.kicad_pcb", "--fold-percent"]) == ["pcb", "export", "step", "a.kicad_pcb", "--folded"]
@@ -253,8 +262,18 @@ test "what is wrong before an export starts is said in KiCad's order" {
         std.sys.Fs.write("/s.kicad_pcb", std.bytes.of_str("(kicad_sch)")) catch { _ => assert false }
         std.sys.Fs.write("/a.txt", std.bytes.of_str("(kicad_pcb)")) catch { _ => assert false }
         assert refused(["pcb", "export", "pos", "/a.kicad_pcb"]) is .None
+        std.sys.Fs.write("/a.KiCaD_pCb", std.bytes.of_str("(kicad_pcb)")) catch { _ => assert false }
+        std.sys.Fs.write("/old.BRD", std.bytes.of_str("PCBNEW-BOARD Version 1 date")) catch { _ => assert false }
+        assert refused(["pcb", "upgrade", "/old.BRD"]) is .None
+        std.sys.Fs.write("/old.sch", std.bytes.of_str("EESchema Schematic File Version 4")) catch { _ => assert false }
+        assert refused(["pcb", "upgrade", "/old.sch"]) == .Some(3)
+        assert refused(["pcb", "upgrade", "--force", "/a.KiCaD_pCb"]) is .None
         assert refused(["pcb", "upgrade", "/a.kicad_pcb"]) is .None && refused(["pcb", "upgrade", "/a.txt"]) == .Some(3)
         assert refused(["sch", "upgrade", "/a.kicad_pcb"]) == .Some(3) && refused(["pcb", "structure", "/s.kicad_pcb"]) == .Some(3)
+        assert refused(["pcb", "export", "pos", "--format", "gerber", "/gone.kicad_pcb"]) == .Some(3)
+        assert refused(["pcb", "export", "pos", "--format", "gerber", "/s.kicad_pcb"]) == .Some(1)
+        assert refused(["pcb", "export", "pos", "--format", "gerber", "--side", "both", "/a.kicad_pcb"]) == .Some(1)
+        assert refused(["pcb", "export", "pos", "--format", "gerber", "--side", "front", "/a.kicad_pcb"]) is .None
         assert refused(["pcb", "export", "pos", "--side", "zz", "/gone.kicad_pcb"]) == .Some(3)
         assert refused(["pcb", "export", "pos", "--side", "zz", "/s.kicad_pcb"]) == .Some(1)
         assert refused(["pcb", "export", "pos", "/s.kicad_pcb"]) == .Some(3) && refused(["pcb", "export", "pos", "/a.txt"]) == .Some(3)

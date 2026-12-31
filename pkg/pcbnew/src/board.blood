@@ -155,6 +155,8 @@ pub struct Pad {
     /// Layers where zones never connect.
     pub no_zone: u64 = 0
     pub machined: u64 = 0
+    /// How wide it is bored out on those layers.
+    pub knocks: Vec<(u64, i64)> = []
     pub zone_connect: i64 = -1
     pub thermal_gap: i64 = 0
     pub thermal_width: i64 = 0
@@ -187,6 +189,8 @@ pub struct Via {
     pub forced: u64 = 0
     pub no_zone: u64 = 0
     pub machined: u64 = 0
+    /// How wide it is bored out on those layers.
+    pub knocks: Vec<(u64, i64)> = []
     /// The layer it starts or ends on that the board does not have, or 64.
     pub absent: u64 = 64
     pub normal: bool = true
@@ -197,7 +201,13 @@ pub struct Via {
     pub drops: DropStyle = DropStyle {}
     /// Mask layers where the via is not covered by solder mask.
     pub open: u64 = 0
+    /// Not a via of the board, but one the router puts for a while where tracks fork, see `Fork`.
+    pub fork: Fork = .None
 }
+
+/// A virtual via of KiCad's router. Until something pushes it, it asks for no clearance.
+@derive(Copy, Eq)
+pub enum Fork { None, Still, Pushed }
 
 pub struct Zone {
     pub hatch_offsets: Vec<(u64, pcbnew.geom.P)> = []
@@ -468,6 +478,9 @@ pub struct Board {
     pub source: str = ""
     symbols: Vec<BarcodeSymbol> = []
     pub targets: Vec<Target> = []
+    /// Reference images. No check looks at them, so they are no items until `add_pictures`.
+    pub pictures: Vec<Item> = []
+    pub first_picture: u64 = NONE
     pub hatch_defaults: Vec<(u64, pcbnew.geom.P)> = []
     /// The rigid-flex build from the board's companion file, for rules that ask for an item's region.
     pub construction: Option<pcbnew.structure.Structure> = .None
@@ -967,6 +980,32 @@ priv fn listed(kind: Kind, d: Doc, i: u64) -> Item {
     it
 }
 
+priv fn picture(b: Board, d: Doc, i: u64) -> Item {
+    let it = listed(.Other, d, i)
+    it.at = point(d, kid(d, i, "at"))
+    it.end = it.at
+    it.layers = mask_of(d, i, copper_mask(b.copper))
+    it.locked = flag(d, i, "locked")
+    it
+}
+
+/// Makes items of the reference images, for a question about all there is.
+pub fn add_pictures(mut b: Board) {
+    if b.first_picture != NONE { return }
+    b.first_picture = b.items.len()
+    for it in b.pictures { b.items.push(it.clone()) }
+}
+
+/// Every layer that KiCad finds an item on: a footprint is where any of its parts is.
+pub fn layers_met(b: Board, i: u64) -> u64 {
+    let it = b.items[i]
+    if it.kind != .Footprint { return it.layers }
+    let fp = b.fps[it.fp]
+    let m: u64 = 0
+    for k in fp.first..fp.first + fp.count { m = m | b.items[k].layers }
+    m
+}
+
 /// Fills in the bounding box and appends the item.
 priv fn put(mut b: Board, move it: Item) -> u64 {
     let bb = pcbnew.geom.box_empty()
@@ -1027,7 +1066,8 @@ priv fn tented(d: Doc, i: u64, open: u64) -> u64 {
 
 // Stack order matters for bottom-entering drills because B.Cu has ID 2.
 // A partial knockout prevents zone connectivity even if some rim remains.
-priv fn machined_layers(mut b: Board, d: Doc, i: u64, mut it: Item, primary: i64) -> u64 {
+priv fn machined_layers(mut b: Board, d: Doc, i: u64, mut it: Item, primary: i64) -> (u64, Vec<(u64, i64)>) {
+    let knocks: Vec<(u64, i64)> = []
     let diameter = primary
     let mask: u64 = 0
     let j = i + 2
@@ -1046,7 +1086,10 @@ priv fn machined_layers(mut b: Board, d: Doc, i: u64, mut it: Item, primary: i64
             diameter = std.num.max(diameter,length(d,child,"size"))
             let x = stack_order(b, a)
             let y = stack_order(b, z)
-            for k in std.num.min(x,y)..std.num.max(x,y)+1 { mask |= bit(stack_layer(b, k)) }
+            for k in std.num.min(x,y)..std.num.max(x,y)+1 {
+                mask |= bit(stack_layer(b, k))
+                knocks.push((stack_layer(b, k), length(d,child,"size")))
+            }
         } else if tag == "front_post_machining" || tag == "back_post_machining" {
             let mode = word(d, child, 0)
             let size = length(d, child, "size")
@@ -1065,10 +1108,14 @@ priv fn machined_layers(mut b: Board, d: Doc, i: u64, mut it: Item, primary: i64
                 let dist = if b.copper_z.len() == b.copper {
                     (b.copper_z[k] - b.copper_z[if back { b.copper-1 } else { 0 }]).abs()
                 } else {
-                    // Without a stackup KiCad takes all layers to lie at the same depth.
+                    // Without settings KiCad takes all layers to lie at the same depth.
                     0
                 }
-                if dist < depth && 2.0 * dist.to_f64() * slope < size.to_f64() { mask |= bit(stack_layer(b,k)) }
+                let wide = size - (2.0 * dist.to_f64() * slope).to_i64()
+                if dist < depth && wide > 0 {
+                    mask |= bit(stack_layer(b,k))
+                    knocks.push((stack_layer(b,k), wide))
+                }
             }
         }
     }
@@ -1077,7 +1124,34 @@ priv fn machined_layers(mut b: Board, d: Doc, i: u64, mut it: Item, primary: i64
     if mask != 0 && it.hr > 0 && diameter/2 > it.hr {
         it.machined_hole = b.geo.seg(it.at,it.at,diameter/2)
     }
-    mask
+    (mask, knocks)
+}
+
+/// Is all copper of a via or pad bored away on the layer (KiCad's HasCopperRemoved)? A pad counts as wide as twice what
+/// lies farthest from its middle.
+pub fn stripped(b: Board, i: u64, layer: u64) -> bool {
+    let it = b.items[i]
+    let bored: i64 = 0
+    let wide: i64 = 0
+    if it.kind == .Via {
+        for q in b.vias[it.sub].knocks { if q.0 == layer { bored = std.num.max(bored, q.1) } }
+        if bored == 0 { return false }
+        for s in it.shapes { if has(s.mask, layer) { wide = std.num.max(wide, 2 * b.geo.prims[s.span.first].r) } }
+    } else if it.kind == .Pad {
+        for q in b.pads[it.sub].knocks { if q.0 == layer { bored = std.num.max(bored, q.1) } }
+        if bored == 0 { return false }
+        wide = std.num.max(b.pads[it.sub].drill.x, b.pads[it.sub].drill.y)
+        for s in it.shapes {
+            for k in s.span.first..s.span.first + s.span.len {
+                let p = b.geo.prims[k]
+                for q in p.first..p.first + p.len {
+                    let v = pcbnew.geom.sub(b.geo.pts[q], it.at)
+                    wide = std.num.max(wide, 2 * (pcbnew.geom.round(pcbnew.geom.norm(pcbnew.geom.pt(0, 0), v)) + p.r))
+                }
+            }
+        }
+    }
+    bored > 0 && bored >= wide
 }
 
 priv fn read_via(mut b: Board, d: Doc, i: u64) {
@@ -1141,7 +1215,9 @@ priv fn read_via(mut b: Board, d: Doc, i: u64) {
     it.hb = it.at
     // A 1 nm drill is still a hole.
     it.hr = if drill > 0 { std.num.max(drill / 2, 1) } else { 0 }
-    v.machined = machined_layers(mut b, d, i, mut it, drill)
+    let bored = machined_layers(mut b, d, i, mut it, drill)
+    v.machined = bored.0
+    v.knocks = bored.1.clone()
     let stack = kid(d, i, "padstack")
     if stack == NONE {
         let id = b.geo.seg(it.at, it.at, it.width / 2)
@@ -1609,7 +1685,11 @@ priv fn read_pad(mut b: Board, d: Doc, i: u64, f: Frame, expand_plated: bool) {
     let size = if form == .Circle { g.even(pad_size(d, i)) } else { g.of(pad_size(d, i)) }
     let off = if dr == NONE { pcbnew.geom.pt(0, 0) } else { point(d, kid(d, dr, "offset")) }
     let p = Pad { number: if kind == .Unplated || bare { "" } else { word(d, i, 0) }, kind, shape: form, size, offset: off, drill, oblong: dr != NONE && flag(d, dr, "oval") }
-    if dr != NONE { p.machined = machined_layers(mut b, d, i, mut it, drill.x) }
+    if dr != NONE {
+        let bored = machined_layers(mut b, d, i, mut it, drill.x)
+        p.machined = bored.0
+        p.knocks = bored.1.clone()
+    }
     if form == .RoundRect {
         let small = pad_size(d, i)
         p.corner = pcbnew.geom.round(std.num.min(small.x, small.y).to_f64() * round_ratio(d, i))
@@ -3221,6 +3301,10 @@ priv fn read_footprint(mut b: Board, d: Doc, i: u64) {
                 // Older files have it where it is on the board.
                 let at = point(d, kid(d, j, "at"))
                 add_point(mut b, d, j, if b.version < 20260616 { at } else { place(fr, at) })
+            } else if h == "image" {
+                let it = picture(b, d, j)
+                it.fp = me
+                b.pictures.push(move it)
             } else if h == "fp_text_box" {
                 read_text(mut b, d, j, fr, .TextBox, word(d, j, 0), "")
             } else if h == "zone" {
@@ -3453,6 +3537,11 @@ priv fn build_variant(move src: str, move nodes: Vec<kicad_sexpr.Node>, variant:
                 j = d.n[j].after
             }
         }
+        // Settings without a stackup get KiCad's default one. A file without settings has no depths at all.
+        if layers == NONE {
+            let core = pcbnew.parts.default_core(b)
+            for k in 0..b.copper { b.copper_z.push(pcbnew.parts.copper_depth(b, k, core)) }
+        }
         b.mask_bridges_in_fp = string(d, su, "allow_soldermask_bridges_in_footprints") == "yes"
     }
     // Declarations may appear after their first use. Keep code lookup
@@ -3494,6 +3583,7 @@ priv fn build_variant(move src: str, move nodes: Vec<kicad_sexpr.Node>, variant:
             } else if h == "zone" {
                 read_zone(mut b, d, j, world)
             } else if h == "image" {
+                b.pictures.push(picture(b, d, j))
                 if reference_bounds(d,j,b.version) is .Some(q) {
                     b.reference_bounds = pcbnew.geom.box_union(b.reference_bounds,q)
                 }
@@ -4155,8 +4245,8 @@ priv fn resolve_via_drills(mut b: Board, root: std.json.Value) {
         let micro = b.vias[sub].kind == .Micro
         let net = if b.items[i].net < b.nets.len() { b.nets[b.items[i].net].name.clone() } else { "" }
         let own = all.of(net, [])
-        let drill = pcbnew.geom.round((all.value(own, if micro { 5 } else { 3 }) ?? 0.0) * 1.0e6)
-        if drill <= 0 { drill = if micro { 100000 } else { 300000 } }
+        // A class may say 0, and then the via has no drill that passes any check.
+        let drill = if all.value(own, if micro { 5 } else { 3 }) is .Some(v) { std.num.max(0, pcbnew.geom.round(v * 1.0e6)) } else if micro { 100000 } else { 300000 }
         apply_via_drill(mut b, i, sub, drill)
     }
 }
@@ -4193,7 +4283,8 @@ pub fn apply_project_setup(mut setup: Setup, root: std.json.Value) {
         setup.text_thickness = rule_field(r, thin, setup.text_thickness, 80000, 0, 25000000)
         setup.hole = rule_field(r, "min_through_hole_diameter", setup.hole, 300000, 0, 25000000)
         setup.track = rule_field(r, "min_track_width", setup.track, 200000, 0, 25000000)
-        setup.ring = rule_field(r, "min_via_annular_width", setup.ring, 100000, 0, 25000000)
+        // Left out it is 0.1 mm, but one outside the limits becomes 0.5 mm.
+        setup.ring = rule_field(r, "min_via_annular_width", setup.ring, 500000, 0, 25000000)
         setup.via = rule_field(r, "min_via_diameter", setup.via, 500000, 0, 25000000)
         setup.max_error = rule_field(r, "max_error", setup.max_error, 5000, 100, 1000000)
         setup.mask_to_copper = rule_field(r, "solder_mask_to_copper_clearance", setup.mask_to_copper, 0, 0, 25000000)

@@ -143,7 +143,11 @@ pub fn open_parsed(move text: str, nodes: [kicad_sexpr.Node]) -> Source fails { 
                 i += 2
                 continue
             }
-            if owner(text, nodes, i, doc.definitions, board, sheet) is .Some(id) {
+            if sheet && i+1 < n.after && text[nodes[i+1].start..nodes[i+1].end] == "net_chain" {
+                // Schematic chains have no UUID. Preserve each original span until
+                // an edit replaces the collection in one undoable transaction.
+                spans.push(Span { id: section_id("net_chains"), start: n.start, end: n.end })
+            } else if owner(text, nodes, i, doc.definitions, board, sheet) is .Some(id) {
                 // Ambiguous owners stay in the original text. Never choose a
                 // winner or let an upsert append another copy of their ID.
                 let key = if valid_uuid(id) { id.clone() } else { std.text.ascii_lower_str(id) }
@@ -204,6 +208,20 @@ priv fn checked(v: Item, id: str, at: u64, sheet: bool, root: str = "") -> str f
             fail kicad_sexpr.Bad { at }
         }
         return s.clone()
+    }
+    if sheet && id == section_id("net_chains") {
+        if nodes.len() < 2 || !nodes[0].list || nodes[0].after != nodes.len() ||
+           s[nodes[1].start..nodes[1].end] != "net_chains" { fail kicad_sexpr.Bad { at } }
+        let i: u64 = 2
+        let body = ""
+        while i < nodes.len() {
+            if !nodes[i].list || nodes[i].after < i+3 || nodes[i+1].list ||
+               s[nodes[i+1].start..nodes[i+1].end] != "net_chain" { fail kicad_sexpr.Bad { at } }
+            if !body.is_empty() { body.push("\n\t") }
+            body.push(s[nodes[i].start..nodes[i].end])
+            i = nodes[i].after
+        }
+        return body
     }
     // Internal undo group. Only validated net declarations are spliced into the board.
     if !sheet && id == section_id("eco_nets") {
@@ -380,7 +398,11 @@ pub fn render_for_drop_update(src: Source, before: Source) -> str fails { kicad_
             cursor = at
         }
         result.push(src.text[cursor..span.start])
-        if span.id.is_empty() {
+        if src.doc.sheet && span.id == chains {
+            if src.doc.items.get_view(chains) is .Some(v) {
+                if deferred_chains is .None { deferred_chains = .Some(checked(v, chains, span.start, true)?) }
+            } else { result.push(src.text[span.start..span.end]) }
+        } else if span.id.is_empty() {
             if !remade && !stale.contains(span.start) { result.push(src.text[span.start..span.end]) }
         } else if src.doc.items.get_view(span.id) is .Some(v) {
             let original = src.text[span.start..span.end]
@@ -409,13 +431,15 @@ pub fn render_for_drop_update(src: Source, before: Source) -> str fails { kicad_
                     deferred_chains = .Some(checked(v, id, src.close, false)?)
                     continue
                 }
+                let text = checked(v, id, src.close, src.doc.sheet)?
+                if text.is_empty() { continue }
                 result.push(if crlf { "\r\n\t" } else { "\n\t" })
-                append_edit(mut result, checked(v, id, src.close, src.doc.sheet)?, crlf)
+                append_edit(mut result, text, crlf)
                 result.push(if crlf { "\r\n" } else { "\n" })
             }
         }
     }
-    if deferred_chains is .Some(c) {
+    if deferred_chains is .Some(c) && !c.is_empty() {
         result.push(if crlf { "\r\n\t" } else { "\n\t" })
         append_edit(mut result, c, crlf)
         result.push(if crlf { "\r\n" } else { "\n" })
@@ -551,6 +575,24 @@ test "embedded_files and embedded_fonts sections are replaced and undone cleanly
     assert render(src)? == pcb
 }
 
+test "schematic embedded_files and embedded_fonts sections are replaced and undone cleanly" {
+    let sch = "(kicad_sch\n\t(embedded_fonts no)\n\t(embedded_files\n\t\t(file (name \"a.txt\") (type other) (data |CCC|) (checksum \"111\"))\n\t)\n)"
+    let src = open(sch)?
+    let ef_id = section_id("embedded_files")
+    let ff_id = section_id("embedded_fonts")
+    let merged = raw(ef_id, "(embedded_files\n\t\t(file (name \"a.txt\") (type other) (data |AAA|) (checksum \"111\"))\n\t\t(file (name \"b.txt\") (type other) (data |BBB|) (checksum \"222\"))\n\t)")
+    let fonts = raw(ff_id, "(embedded_fonts yes)")
+    assert atomic(mut src.doc, 0, "a", "append embedded", [fonts, merged]).status == "OK"
+    let rendered = render(src)?
+    assert !rendered.contains("(embedded_fonts no)")
+    assert !rendered.contains("CCC")
+    assert rendered.contains("(embedded_fonts yes)")
+    assert rendered.contains("(name \"a.txt\")")
+    assert rendered.contains("(name \"b.txt\")")
+    assert undo(mut src.doc, "a")
+    assert render(src)? == sch
+}
+
 test "net_chains section is replaced and undone cleanly" {
     let pcb = "(kicad_pcb\n\t(net_chains\n\t\t(net_chain (name \"CH1\") (members (net \"A\")))\n\t)\n)"
     let src = open(pcb)?
@@ -575,4 +617,30 @@ test "variants section is replaced and undone cleanly" {
     assert rendered.contains("(name \"PROD\")")
     assert undo(mut src.doc, "a")
     assert render(src)? == pcb
+}
+
+test "schematic net chains use repeated root entries and undo losslessly" {
+    let text = r#"(kicad_sch (net_chain "A") (paper "A4") (net_chain "B"))"#
+    let src = open(text)?
+    let id = section_id("net_chains")
+    let edit = raw(id, r#"(net_chains (net_chain "C") (net_chain "D"))"#)
+    assert atomic(mut src.doc, 0, "a", "rename", [edit]).status == "OK"
+    let changed = render(src)?
+    assert changed.contains(r#"(net_chain "C")"#) && changed.contains(r#"(net_chain "D")"#)
+    assert changed.contains(r#"(paper "A4")"#)
+    assert !changed.contains("net_chains") && !changed.contains(r#"(net_chain "A")"#)
+    assert undo(mut src.doc, "a")
+    assert render(src)? == text
+}
+
+test "the last net chain of a schematic goes and comes back" {
+    let text = "(kicad_sch\n\t(paper \"A4\")\n\t(net_chain \"A\"\n\t\t(from \"R1\" \"1\")\n\t)\n\t(net_chain \"B\")\n)"
+    let src = open(text)?
+    let id = section_id("net_chains")
+    assert atomic(mut src.doc, 0, "a", "delete", [raw(id, "(net_chains)")]).status == "OK"
+    let changed = render(src)?
+    assert !changed.contains("net_chain")
+    let _ = kicad_sexpr.parse(changed)?
+    assert undo(mut src.doc, "a")
+    assert render(src)? == text
 }

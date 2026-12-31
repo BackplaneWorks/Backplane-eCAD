@@ -55,7 +55,9 @@ priv fn track_hull(a: Point,end: Point,width: i64,clearance: i64,walk: i64) -> V
     }
     if a == b {
         let cut = (2.0*(1.0-DIAGONAL)*d).round().to_i64()
-        return box_hull(shift(a,-(width/2),-(width/2)),width,width,gap,cut)
+        // KiCad keeps 1 nm more from a track that is only 1 nm long.
+        let room = if a != end { gap+1 } else { gap }
+        return box_hull(shift(a,-(width/2),-(width/2)),width,width,room,cut)
     }
     let dir = between(a,b)
     let normal = spot(-dir.y,dir.x)
@@ -578,6 +580,8 @@ priv struct Walks {
     thin: Map<u64,u64> = Map.new(),
     hits: Map<Leg,Vec<(u64,i64)>> = Map.new(),
     groups: Vec<Vec<u64>> = [],
+    /// Neighbours of the same net as an obstacle are gone round with it.
+    kin: bool = false,
     group_of: Map<(u64,i64),u64> = Map.new(),
     left: u64 = 300,
     /// Rule areas as KiCad's router has them, in triangles, each an obstacle
@@ -779,11 +783,14 @@ priv fn cluster(mut w: Walks,mut b: pcbnew.board.Board,idx: BoardIndex,start: u6
     let out: Vec<u64> = [start]
     let known: Set<u64> = Set.new()
     let _ = known.insert(start)
+    // Those that are here only for their net. What lies near them does not come along.
+    let leaves: Set<u64> = Set.new()
+    let next: Vec<u64> = [start]
     let at: u64 = 0
-    while at < out.len() {
-        let top = part(w,idx,out[at])
+    while at < next.len() {
+        let top = part(w,idx,next[at])
         at += 1
-        let more: Vec<(u64,[i64; 6])> = []
+        let more: Vec<(u64,[i64; 6],bool)> = []
         for i in live_entries(idx,rect_of(b.geo.prims[top.prim].bb,margin)) {
             let whole = idx.entries[i]
             if (whole.layers & t.layers) == 0 || gone.contains(whole.item) { continue }
@@ -791,8 +798,9 @@ priv fn cluster(mut w: Walks,mut b: pcbnew.board.Board,idx: BoardIndex,start: u6
             if whole.exact || in_sides(b,whole) { these = pieces(mut w,mut b,idx,i) }
             for j in these {
                 let e = part(w,idx,j)
-                if known.contains(j) || (!e.exact && e.kind != .Clearance && e.kind != .Edge) { continue }
+                if (known.contains(j) && !leaves.contains(j)) || (!e.exact && e.kind != .Clearance && e.kind != .Edge) { continue }
                 if of_net(b,e,t.net) { continue }
+                let leaf = false
                 if top.exact || e.exact {
                     // Only what a rule area keeps out goes with it, and only where it lies on it.
                     if top.exact == e.exact || !(if top.exact { keeps_out(b,top,e) } else { keeps_out(b,e,top) }) { continue }
@@ -800,11 +808,11 @@ priv fn cluster(mut w: Walks,mut b: pcbnew.board.Board,idx: BoardIndex,start: u6
                 } else {
                     if e.net != top.net && b.items[e.item].kind == .Track && b.items[top.item].kind == .Track { continue }
                     // Two of one net need no clearance, and to KiCad `no net` is a net.
-                    if e.net == top.net && has_net(b,e) && has_net(b,top) { continue }
+                    if e.net == top.net && has_net(b,e) && has_net(b,top) { if !w.kin { continue }; leaf = true }
                     if pcbnew.geom.prim_gap(b.geo,body(b,top),body(b,e),margin).d >= (margin-1).to_f64() { continue }
                 }
-                let _ = known.insert(j)
-                more.push((j,cluster_key(b,e)))
+                if leaf && leaves.contains(j) { continue }
+                more.push((j,cluster_key(b,e),leaf))
             }
         }
         more.sort_by { x,y =>
@@ -812,7 +820,15 @@ priv fn cluster(mut w: Walks,mut b: pcbnew.board.Board,idx: BoardIndex,start: u6
             for k in 0..6u64 { if x.1[k] != y.1[k] { order = x.1[k].cmp(y.1[k]); break } }
             order
         }
-        for one in more { out.push(one.0) }
+        for one in more {
+            if known.insert(one.0) {
+                out.push(one.0)
+                if one.2 { let _ = leaves.insert(one.0) } else { next.push(one.0) }
+            } else if !one.2 && leaves.contains(one.0) {
+                let _ = leaves.remove(one.0)
+                next.push(one.0)
+            }
+        }
         if out.len() > MOST_MEMBERS { return .None }
     }
     .Some(move out)
@@ -927,7 +943,7 @@ priv fn walk_toward(mut b: pcbnew.board.Board,idx: BoardIndex,line: Vec<Point>,t
     let around = Clearing { occupied:[],gone:soft.clone(),any_width:true }
     if points_clear(mut b,idx,line,t,mut around) { return .Some(line.clone()) }
     let first = path_length(line)
-    let w = Walks {}
+    let w = Walks { kin:true }
     let ways: Vec<Vec<Point>> = []
     let best: Option<Vec<Point>> = .None
     let least = std.i64.MAX
@@ -967,7 +983,7 @@ priv fn walk_toward(mut b: pcbnew.board.Board,idx: BoardIndex,line: Vec<Point>,t
     let off = std.f64.MAX
     for way in ways {
         let .Some(cut) = nearest_part(mut b,idx,way,t,cursor,first*3/2,mut around) else { continue }
-        let d = sketch_distance(cut[cut.len()-1],cursor)
+        let d = sketch_distance(cut[cut.len()-1],cursor).round()
         // Of two as near KiCad takes the one with it on the right.
         if d <= off { off = d; out = .Some(move cut) }
     }
@@ -989,7 +1005,8 @@ priv fn nearest_part(mut b: pcbnew.board.Board,idx: BoardIndex,line: Vec<Point>,
     }
     spots.push((line[last],last))
     let best: u64 = 0
-    for i in 0..spots.len() { if sketch_distance(spots[i].0,cursor) < sketch_distance(spots[best].0,cursor) { best = i } }
+    // In whole nanometres, as KiCad has them: of those as near it is the first.
+    for i in 0..spots.len() { if sketch_distance(spots[i].0,cursor).round() < sketch_distance(spots[best].0,cursor).round() { best = i } }
     let order: Vec<u64> = [best]
     for i in 0..spots.len() { order.push(spots.len()-1-i) }
     for k in order {

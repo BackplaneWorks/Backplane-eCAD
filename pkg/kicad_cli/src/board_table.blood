@@ -225,7 +225,7 @@ fn BoardParts.rows(b: BoardParts, wanted: Preset, sort: u64) -> Vec<Row> fails {
     let texts: Vec<str> = []
     for r in rows { texts.push(b.sorted_by(r, b.columns[sort])) }
     let out: Vec<Row> = []
-    for i in kicad_cli.library_sort.sorted(rows.len(), mut tied, |x, y| b.row_cmp(rows, texts, x, y, wanted.ascending)) {
+    for i in kicad_cli.library_sort.board_rows(rows.len(), |x, y| b.row_cmp(rows, texts, x, y, wanted.ascending)) {
         out.push(Row { items: rows[i].items.clone(), number: out.len() + 1 })
     }
     out

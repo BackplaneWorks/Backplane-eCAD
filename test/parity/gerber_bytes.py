@@ -2,25 +2,27 @@
 """Compares `pcb export gerbers` with KiCad's own, byte for byte.
 
     gerber_bytes.py CLI [BOARD...]
+    gerber_bytes.py CLI --paired KICAD_SOURCE   # public demos and QA on every OS
 
-Every file has to be there and be the same, but for the lines that name the program and the date.
+Every file has to be there and be the same, but for creation timestamps.
 Without boards it takes KiCad's demos and, where they are on this computer, FM1, QPP and FCC, and
 then runs one board through the options. The collision fixture must reject ambiguous names
 without writing anything and match KiCad for a selection with distinct filenames. Job files are compared by content,
-without their header.
+including the generator and version.
 """
 import concurrent.futures
 import json
 import os
+from pathlib import Path
 import re
 import subprocess
 import sys
 import tempfile
 
 KICAD = os.path.expanduser(os.environ.get(
-    'KICAD_CLI', '~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli'))
+    'KICAD_CLI', '~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5/bin/kicad-cli'))
 DEMOS = os.path.join(os.path.dirname(os.path.dirname(KICAD)), 'share/kicad/demos')
-OWN = re.compile(rb'TF\.(GenerationSoftware|CreationDate)|G04 Created by')
+STAMP = re.compile(rb'(?:(?<=TF\.CreationDate,)|(?<= date ))\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:[+-]\d\d:\d\d|Z)?')
 MOST = 20_000_000
 QA = ('embedded_table_rotated_legacy_v10', 'issue12831', 'issue22267', 'reverse_via', 'stonehenge',
       # For the job file: stackup sheets, own layer names, a footprint's outline, arcs by angle, press-fit pads, KiCad 9 masks.
@@ -77,7 +79,7 @@ def default_boards():
 
 def lines(path):
     with open(path, 'rb') as f:
-        return [s for s in f.read().split(b'\n') if not OWN.search(s)]
+        return STAMP.sub(b'DATE', f.read()).split(b'\n')
 
 
 def plots(folder):
@@ -97,12 +99,12 @@ def job(folder):
     said = {}
     for f in sorted(os.listdir(folder)):
         if f.endswith('.gbrjob'):
-            with open(f'{folder}/{f}', encoding='utf-8') as g:
+            with open(f'{folder}/{f}', encoding='utf-8', newline='') as g:
                 read = json.load(g)
-            read.pop('Header')
+            read['Header'].pop('CreationDate', None)
             said.update(flat(read, f))
-            with open(f'{folder}/{f}', encoding='utf-8') as g:
-                said[f'{f} as text'] = [s for s in g if not re.search('"(Vendor|Application|Version|CreationDate)":', s)]
+            with open(f'{folder}/{f}', encoding='utf-8', newline='') as g:
+                said[f'{f} as text'] = [re.sub(r'("CreationDate":\s*)"[^"]*"', r'\1"DATE"', s) for s in g]
     return said
 
 
@@ -159,9 +161,22 @@ def all_ref_boards():
 def main():
     cli = os.path.abspath(sys.argv[1])
     rest = sys.argv[2:]
-    top = subprocess.run(['git', '-C', os.path.dirname(os.path.abspath(__file__)), 'rev-parse', '--path-format=absolute',
-                          '--git-common-dir'], capture_output=True, text=True).stdout.strip()
-    ref = os.path.join(os.path.dirname(top), '.ref/Backplane_KiCad')
+    paired = len(rest) == 2 and rest[0] == '--paired'
+    if paired:
+        root = Path(rest[1]).resolve()
+        ref = str(root)
+        boards = sorted(p.as_posix() for p in (root / 'demos').rglob('*.kicad_pcb')
+                        if p.stat().st_size < MOST)
+        for name in QA:
+            board = root / 'qa/data/pcbnew' / (name + '.kicad_pcb')
+            if not board.is_file():
+                raise FileNotFoundError(board)
+            boards.append(board.as_posix())
+        rest = []
+    else:
+        top = subprocess.run(['git', '-C', os.path.dirname(os.path.abspath(__file__)), 'rev-parse', '--path-format=absolute',
+                              '--git-common-dir'], capture_output=True, text=True).stdout.strip()
+        ref = os.path.join(os.path.dirname(top), '.ref/Backplane_KiCad')
     if rest == ['--options']:
         one = os.path.join(ref, 'demos/complex_hierarchy/complex_hierarchy.kicad_pcb')
         jobs = [(one, o) for o in OPTIONS]
@@ -174,9 +189,10 @@ def main():
     elif rest == ['--all']:
         jobs = [(b, []) for b in all_ref_boards()]
     else:
-        boards = rest
-        jobs = [(b, []) for b in boards or default_boards()]
-        if not boards:
+        if not paired:
+            boards = rest or default_boards()
+        jobs = [(b, []) for b in boards]
+        if not rest:
             one = next(b for b, _ in jobs if b.endswith('/complex_hierarchy.kicad_pcb'))
             jobs += [(one, o) for o in OPTIONS]
             # Its saved settings ask for a copper layer it does not have.

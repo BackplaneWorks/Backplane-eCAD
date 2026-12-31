@@ -1,0 +1,34 @@
+namespace router_probe.tune;
+
+@derive(std.Json)
+priv struct Told { uuid: str, change: pcbnew.parts.TuningChange }
+
+/// tune BOARD PROJECT RULES [away]: what each length tuning pattern of the board changes when it is worked out again, or
+/// taken away. Each starts from the board as it is. See live_tune.py.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() < 3 { return 1 }
+        let raw = std.sys.Fs.read_text(args[0]) ?? ""
+        let project = std.sys.Fs.read_text(args[1]) ?? ""
+        let dru = std.sys.Fs.read_text(args[2]) ?? ""
+        let .Ok(b) = try pcbnew.board.parse(raw) else { return 3 }
+        let .Ok(_) = try pcbnew.board.read_project(mut b, project) else { return 4 }
+        let .Ok(nodes) = try kicad_sexpr.parse(raw) else { return 5 }
+        let out: Vec<Told> = []
+        let j: u64 = 2
+        while j < nodes[0].after {
+            if nodes[j].list && raw[nodes[j + 1].start..nodes[j + 1].end] == "generated" {
+                let t = kicad_sexpr.build(raw, nodes, j)
+                if t.value("type", 0) == "tuning_pattern" {
+                    let copy = b.clone()
+                    let c = pcbnew.parts.tuning_update(mut copy, raw, project, dru, t.pretty_at(1).trim(), args.len() > 3) ?? pcbnew.parts.TuningChange { why: "none" }
+                    out.push(Told { uuid: t.value("uuid", 0), change: move c })
+                }
+            }
+            j = nodes[j].after
+        }
+        let _ = try std.sys.Stdio.write_out(std.json.encode(out))
+        0
+    }
+}

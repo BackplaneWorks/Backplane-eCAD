@@ -201,3 +201,31 @@ test "a sheet drawn twice on a sheet that is drawn twice has four references, ea
         for a in ["_A", "_B"] { for b in ["_A_2", "_B_2"] { assert low.contains("\"R1$a$b\"") } }
     }
 }
+
+test "Altium net scope promotes shared labels and power names but leaves harnesses and local duplicates" {
+    assert AltProject {}.hierarchy.is_none()
+    for mode in [-1i64, 0, 1, 2, 3, 4, 5] {
+        let project = read_altium_project(std.bytes.of_str("[Design]\nHierarchyMode=$mode\n"))
+        assert project.joins_labels(true) == (mode == 3)
+        assert project.joins_labels(false) == (mode <= 0 || mode == 3 || mode > 4)
+    }
+    let pages: Vec<AltPage> = [AltPage { file: "one" }, AltPage { file: "two" }]
+    for name in ["LCD_XM", "A", "A", "VDD", "{BUS}"] {
+        pages[0].labels.push(AltLabel { text: name.clone(), at: pt(0, 0), way: 0 })
+    }
+    for name in ["LCD_XM", "B", "{BUS}"] {
+        pages[1].labels.push(AltLabel { text: name.clone(), at: pt(1, 2), way: 90 })
+    }
+    let other = alt_test_spot("2", 1)
+    other.sheet = 1
+    let power: Set<str> = Set.new()
+    power.insert("VDD")
+    alt_join_labels(mut pages, [alt_test_spot("1", 0), other.clone(), other], power)
+    assert pages[0].labels[0].global_net && pages[0].labels[0].way == 180
+    assert !pages[0].labels[1].global_net && !pages[0].labels[2].global_net
+    assert pages[0].labels[3].global_net && !pages[0].labels[4].global_net
+    assert pages[1].labels[0].global_net && pages[1].labels[0].way == 270
+    assert pages[1].labels[1].global_net && !pages[1].labels[2].global_net
+    let items = pages[0].items("test", [])?
+    assert items[2].is("global_label") && items[2].value("shape", 0) == "passive"
+}

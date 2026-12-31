@@ -37,7 +37,7 @@ fn BoardDxf.enter(mut d: BoardDxf, layer: str, view: kicad_plot.View) {
 }
 
 // `text` with its numbers filled in.
-fn BoardDxf.fixed(mut d: BoardDxf, text: str, more: u64) {
+fn BoardDxf.fixed(mut d: BoardDxf, text: str, more: u64, end_first: bool = false) {
     let first = true
     for part in text.split("@") {
         if first {
@@ -54,7 +54,11 @@ fn BoardDxf.fixed(mut d: BoardDxf, text: str, more: u64) {
         let n: u64 = 0
         while n < part.len() && part.byte(n) != '\n' { n += 1 }
         let v = std.num.parse_u64_radix(part[0..n], 16) ?? 0
-        d.out.push_hex(v + more, 1, .Upper)
+        // Released Linux and Windows plotters allocate ENDBLK before BLOCK. macOS does the reverse.
+        let handle = if end_first && v >= 35 && v <= 40 {
+            if v % 2 == 1 { v + 1 } else { v - 1 }
+        } else { v }
+        d.out.push_hex(handle + more, 1, .Upper)
         d.out.push_str(part[n..part.len()])
     }
 }
@@ -262,7 +266,7 @@ priv fn shade(v: f64) -> u64 { std.f64.round(v * 255.0).to_u64() }
 struct Row { name: str, aci: u64, rgb: Option<u64> = .None }
 
 /// A file up to its first drawing. `scale` is one over the units in a millimetre, or in an inch.
-fn begun(rows: [Row], inches: bool, scale: f64) -> BoardDxf {
+fn begun(rows: [Row], inches: bool, scale: f64, end_first: bool = false) -> BoardDxf {
     let more = rows.len() - 1
     let d = BoardDxf { out: std.bytes.Bytes.with_capacity(1048576), scale, id: 41 + more, space: 27 + more, view: kicad_plot.as_drawn() }
     d.out.push_str(HEAD.replace("#M", if inches { "0" } else { "1" }).replace("#U", if inches { "1" } else { "4" }))
@@ -275,7 +279,7 @@ fn begun(rows: [Row], inches: bool, scale: f64) -> BoardDxf {
         d.out.push_hex(id, 1, .Upper)
         d.out.push_str("\n330\n10\n100\nAcDbSymbolTableRecord\n100\nAcDbLayerTableRecord\n  2\n${l.name}\n 70\n0\n 62\n${l.aci}\n${if l.rgb is .Some(v) { "420\n$v\n" } else { "" }}  6\nCONTINUOUS\n390\n11\n")
     }
-    d.fixed(MID, more)
+    d.fixed(MID, more, end_first)
     d
 }
 
@@ -286,16 +290,16 @@ fn finished(move file: BoardDxf, rows: u64) -> std.bytes.Bytes {
     d.out
 }
 
-priv fn write_board_dxf(layers: [kicad_plot.DxfLayer], table: [kicad_plot.DxfLayer], inches: bool, inks: [Ink], plain: bool = false) -> std.bytes.Bytes {
+priv fn write_board_dxf(layers: [kicad_plot.DxfLayer], table: [kicad_plot.DxfLayer], inches: bool, inks: [Ink], plain: bool = false, saved_plot: bool = false) -> std.bytes.Bytes {
     let rows: Vec<Row> = []
     for l in table {
         let rgb = shade(l.color.r) * 65536 + shade(l.color.g) * 256 + shade(l.color.b)
-        rows.push(Row { name: l.name.clone(), aci: inks[nearest(inks, l.color)].aci, rgb: if plain { .None } else { .Some(rgb) } })
+        rows.push(Row { name: l.name.clone(), aci: inks[nearest(inks, l.color)].aci, rgb: if plain || saved_plot { .None } else { .Some(rgb) } })
     }
-    let d = begun(rows, inches, if inches { 1.0 / 25400000.0 } else { 1.0 / 1000000.0 })
+    let d = begun(rows, inches, if inches { 1.0 / 25400000.0 } else { 1.0 / 1000000.0 }, !std.os.macos())
     for l in layers {
         // The drawing sheet is on a layer of its own that no table names.
-        d.enter(if l.name.is_empty() { "BLACK" } else { l.name }, l.canvas.view)
+        d.enter(if saved_plot || l.name.is_empty() { "BLACK" } else { l.name }, l.canvas.view)
         for op in l.canvas.ops {
             match op.shape {
                 .Path(pts) => for k in 1..pts.len() { d.line(pts[k - 1], pts[k]) },
@@ -348,7 +352,7 @@ priv fn read_dxf_wish(args: [str]) -> Option<BoardDxfWish> {
     .Some(w)
 }
 
-pub fn board_dxf(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+pub fn board_dxf(args: [str], saved_plot: bool = false) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     let .Some(w) = read_dxf_wish(args) else { return give_up("this option") }
     let .Some(r) = read_board_request(w.rest, true) else { return give_up("this option") }
     if r.wrong is .Some(why) { return refuse(why) }
@@ -371,7 +375,10 @@ pub fn board_dxf(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.C
     let stem = board_stem(r.input)
     let inks = palette()
     // Each file names all layers asked for, also those the others have.
-    let table = b.dxf_table(all)
+    // The Gerber job starts a bare DXF plotter with one black pen for every layer.
+    let table: Vec<kicad_plot.DxfLayer> = if saved_plot {
+        [kicad_plot.DxfLayer { name: "BLACK", color: kicad_plot.rgb(0, 0, 0), canvas: kicad_plot.Canvas.new(1.0) }]
+    } else { b.dxf_table(all) }
     let ready = b.dxf_outlines(runs, w.contours || w.polygons) catch { kicad_plot.Unsupported { what } => return give_up(what) }
     let pages: Vec<(str, Vec<kicad_plot.DxfLayer>)> = []
     let paths: Set<str> = Set.new()
@@ -397,7 +404,7 @@ pub fn board_dxf(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.C
     // Two layers whose names give one file are written in turn: the last one stays.
     let at_once: u64 = if paths.len() == pages.len() { 1 } else { pages.len() }
     let written = std.tasks.par_map_dynamic(pages, at_once, |page: (str, Vec<kicad_plot.DxfLayer>)| -> bool {
-        kicad_cli.paths.publish_bytes(page.0, write_board_dxf(page.1, table, w.inches, inks).view_of())
+        kicad_cli.paths.publish_bytes(page.0, kicad_cli.paths.text_plot(write_board_dxf(page.1, table, w.inches, inks, false, saved_plot)).view_of())
     })
     let whole = true
     for i in 0..pages.len() {
@@ -410,13 +417,13 @@ pub fn board_dxf(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.C
         whole = false
     }
     for n in b.notes { std.sys.Stdio.eprintln("warning: $n") }
-    let _ = try std.sys.Stdio.write_out("Done.\n")
+    if !saved_plot { let _ = try std.sys.Stdio.write_out("Done.\n") }
     if whole { 0 } else { 2 }
 }
 
 /// The board as it is open now, `layers` in one file as `--mode-single` writes them. What is wrong comes second.
 pub fn live_board_dxf(move src: str, path: str, layers: Vec<str>, inches: bool, mut warnings: Vec<str>) -> (str, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
-    let options = kicad_plot.BoardOptions { frame: false, version: BUILD, config: settings_folder(), vars: sheet_vars(), world: world_here() }
+    let options = kicad_plot.BoardOptions { frame: false, version: plot_version(), config: settings_folder(), vars: sheet_vars(), world: world_here() }
     configure_fonts(mut options)
     let b = kicad_plot.board_from(move src, path, options) catch { kicad_plot.Unsupported { what } => return ("", what) }
     let .Some(ids) = b.pick(std.text.join(layers, ",")) else { return ("", "unknown layer") }
@@ -487,5 +494,18 @@ test "sixteen decimals agree with the plain way over many sizes" {
         push_sixteen(mut b, v)
         let now = b.into_str_lossy()
         assert now == sixteen_by_halves(v)
+    }
+}
+
+test "board DXF assigns each block handle in the platform plotter order" {
+    let rows = [Row { name: "BLACK", aci: 250 }]
+    for end_first in [true, false] {
+        let d = begun(rows, false, 0.000001, end_first)
+        let text = d.out.into_str_lossy()
+        for pair in [("23", "24"), ("25", "26"), ("27", "28")] {
+            let (start, finish) = if end_first { (pair.1.clone(), pair.0.clone()) } else { (pair.0.clone(), pair.1.clone()) }
+            assert text.contains("\nBLOCK\n  5\n$start\n330\n")
+            assert text.contains("\nENDBLK\n  5\n$finish\n330\n")
+        }
     }
 }

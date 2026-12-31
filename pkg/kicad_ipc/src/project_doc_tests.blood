@@ -20,7 +20,7 @@ priv fn make_proj_doc_spec(name: str, path: str) -> std.bytes.Bytes {
 }
 
 test "project_doc GetPaths, GetPluginSettingsPath, TextVariables, and ExpandTextVariables" {
-    provide { std.sys.MemFs(), std.sys.Env.Empty, std.sys.Random.Fixed } {
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs(), std.sys.Env.Empty, std.sys.Random.Fixed } {
         let s = server("human")
         let pro = "/proj/demo.kicad_pro"
         std.sys.Fs.make_dir_all("/proj")?
@@ -74,7 +74,7 @@ test "project_doc GetPaths, GetPluginSettingsPath, TextVariables, and ExpandText
 }
 
 test "project_doc Get/SetNetClasses and Get/SetNetClassAssignments" {
-    provide { std.sys.MemFs(), std.sys.Env.Empty, std.sys.Random.Fixed } {
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs(), std.sys.Env.Empty, std.sys.Random.Fixed } {
         let s = server("human")
         std.sys.Fs.make_dir_all("/proj")?
         std.sys.Fs.write("/proj/demo.kicad_pro", std.bytes.of_str(r#"{"net_settings":{"meta":{"version":5},"classes":[{"name":"Default","clearance":0.2,"track_width":0.25}]}}"#))?
@@ -143,7 +143,7 @@ priv fn make_pcb_doc_spec(file: str, proj: str, dir: str) -> std.bytes.Bytes {
 }
 
 test "project_doc Variants lifecycle (all 8 RPCs)" {
-    provide { std.sys.MemFs(), std.sys.Env.Empty, std.sys.Random.Fixed } {
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs(), std.sys.Env.Empty, std.sys.Random.Fixed } {
         let s = server("human")
         std.sys.Fs.make_dir_all("/proj")?
         std.sys.Fs.write("/proj/v.kicad_pcb", std.bytes.of_str(r#"(kicad_pcb (version 20261031) (layers (0 "F.Cu" signal)))"#))?
@@ -236,7 +236,7 @@ test "project_doc Variants lifecycle (all 8 RPCs)" {
 }
 
 test "project_doc CreateDocument, SetTitleBlockInfo, SetPageSettings, SetBoardOrigin, SaveDocumentAs" {
-    provide { std.sys.MemFs(), std.sys.Env.Empty, std.sys.Random.Fixed } {
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs(), std.sys.Env.Empty, std.sys.Random.Fixed } {
         let s = server("human")
         std.sys.Fs.make_dir_all("/work")?
         let cr = std.bytes.Bytes.new()
@@ -291,7 +291,7 @@ test "project_doc CreateDocument, SetTitleBlockInfo, SetPageSettings, SetBoardOr
 }
 
 test "project_doc EmbeddedFiles and BoardPlotSettings" {
-    provide { std.sys.MemFs(), std.sys.Env.Empty, std.sys.Random.Fixed } {
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs(), std.sys.Env.Empty, std.sys.Random.Fixed } {
         let s = server("human")
         let cr = std.bytes.Bytes.new()
         put_uint(mut cr, 1, DOC_PCB)
@@ -354,7 +354,7 @@ test "project_doc EmbeddedFiles and BoardPlotSettings" {
 }
 
 test "project_doc GUI-only headless refusals match KiCad 17.4" {
-    provide { std.sys.MemFs(), std.sys.Env.Empty, std.sys.Random.Fixed } {
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs(), std.sys.Env.Empty, std.sys.Random.Fixed } {
         let s = server("human")
         let gui_cmds = [
             "kiapi.common.commands.AddToSelection",

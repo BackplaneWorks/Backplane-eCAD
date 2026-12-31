@@ -82,7 +82,7 @@ fn what_moves_takes_its_dots_along() {
 #[test]
 #[ignore = "requires KICAD_TEST_SHEETS, sheets separated by colons, and the real Blood library"]
 fn real_sheets_have_the_dots_the_rule_asks_for() {
-    for path in std::env::var("KICAD_TEST_SHEETS").unwrap().split(':') {
+    for path in crate::test_files::listed("KICAD_TEST_SHEETS").iter().map(String::as_str) {
         let text = String::from_utf8_lossy(&fs::read(path).unwrap()).into_owned();
         let Ok(tree) = sexpr::parse(&text) else {
             println!("skipped: {path}");
@@ -91,7 +91,7 @@ fn real_sheets_have_the_dots_the_rule_asks_for() {
         let symbols = library(&tree);
         let mut all = Sheet::new();
         for (i, n) in tree.items().iter().enumerate() {
-            all.insert((0, i as u64), Contact::of(n, &symbols));
+            all.insert((0, i as u64), Contact::of(n, &symbols, |n| n.get("unit").and_then(|u| u.arg(0).parse().ok()).unwrap_or(1)));
         }
         let drawn: BTreeSet<At> = all.values().filter_map(|c| c.dot).collect();
         let places: BTreeSet<At> = all.values().flat_map(Contact::points).collect();
@@ -159,7 +159,7 @@ fn labels_stay_on_a_wire_that_breaks() {
 #[test]
 #[ignore = "requires KICAD_TEST_SHEETS, sheets separated by colons, and the real Blood library"]
 fn edits_of_real_sheets_come_back() {
-    for path in std::env::var("KICAD_TEST_SHEETS").unwrap().split(':') {
+    for path in crate::test_files::listed("KICAD_TEST_SHEETS").iter().map(String::as_str) {
         let Ok(mut doc) = Document::open(path.as_ref()) else {
             println!("skipped: {path}");
             continue;
@@ -200,7 +200,7 @@ fn edits_of_real_sheets_come_back() {
 #[test]
 #[ignore = "requires KICAD_TEST_SHEETS, sheets separated by colons, and the real Blood library"]
 fn free_ends_of_real_sheets() {
-    for path in std::env::var("KICAD_TEST_SHEETS").unwrap().split(':') {
+    for path in crate::test_files::listed("KICAD_TEST_SHEETS").iter().map(String::as_str) {
         let Ok(mut doc) = Document::open(path.as_ref()) else { continue };
         let clock = std::time::Instant::now();
         let found = doc.free_ends().unwrap();

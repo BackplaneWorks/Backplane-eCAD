@@ -9,7 +9,7 @@ import math, os, re, struct, subprocess, sys, tempfile, zlib
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
-KICAD = os.environ.get("KICAD_CLI") or str(Path.home() / ".backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli")
+KICAD = os.environ.get("KICAD_CLI") or str(Path.home() / ".backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5/bin/kicad-cli")
 FULL = 0x400
 
 

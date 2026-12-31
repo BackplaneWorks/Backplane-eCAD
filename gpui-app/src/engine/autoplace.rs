@@ -319,6 +319,15 @@ fn lettered(n: &Sexpr, text: &str, stance: Option<&Stance>) -> Area {
     })
 }
 
+/// The unit that `Doc::show_unit` took.
+fn put_back(symbol: &mut Sexpr, was: Option<Option<Sexpr>>) {
+    match was {
+        Some(Some(unit)) => symbol.set(unit),
+        Some(None) => symbol.items_mut().retain(|c| c.key() != "unit"),
+        None => {}
+    }
+}
+
 /// The fields of `symbol` where KiCad puts them, each on its own when it may be. With `around`
 /// they keep clear of those things and inside the border of a page of this size, as when the
 /// person asks for it; without, as when a symbol is placed.
@@ -501,7 +510,9 @@ impl Doc {
         let Some(sheet) = symbols else { return Ok(false) };
         let Some(name) = symbol.get("lib_name").or(symbol.get("lib_id")).map(|l| l.arg(0)) else { return Ok(false) };
         let Some(def) = sheet.get("lib_symbols").and_then(|l| l.all("symbol").find(|s| s.arg(0) == name)) else { return Ok(false) };
+        let was = self.show_unit(symbol);
         arrange(symbol, def, None);
+        put_back(symbol, was);
         Ok(true)
     }
     /// The same for an item just written in a transaction.
@@ -522,6 +533,10 @@ impl Doc {
     pub(super) fn autoplace(&mut self, ids: &[u64]) -> R<board_edits::Batch> {
         let text = decode_snapshot(self.render()?)?;
         let mut sheet = sexpr::parse(&text).map_err(|e| e.to_string())?;
+        let mut units: HashMap<usize, Option<Sexpr>> = HashMap::new();
+        for (i, n) in sheet.items_mut().iter_mut().enumerate().filter(|(_, n)| n.key() == "symbol") {
+            units.extend(self.show_unit(n).map(|was| (i, was)));
+        }
         let page = crate::editors::page_settings::parse_page_settings(&text).map_or((297., 210.), |p| p.dimensions_mm());
         let (mut batch, mut ratios) = (board_edits::Batch::default(), None);
         for &id in ids {
@@ -548,6 +563,7 @@ impl Doc {
             }
             sheet.items_mut()[i] = n.clone();
             batch.put.retain(|p: &Sexpr| !own(p));
+            put_back(&mut n, units.get(&i).cloned());
             batch.put.push(n);
         }
         if batch.put.is_empty() {

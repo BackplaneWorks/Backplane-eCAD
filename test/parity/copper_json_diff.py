@@ -2,20 +2,21 @@
 
     python3 copper_json_diff.py CLI BOARD... [-- OPTION...]
 
+Set COPPER_TIMEOUT to the per-export limit in seconds (default 240). Allow 2400 for VCU118.
 SAME is byte for byte. EDGE has the same nets and the same copper, but for points a few
 nanometres off or polygons in another order. Anything else is FAIL with what differs. REFUSED is a board we leave to KiCad.
 """
 from collections import Counter
 from pathlib import Path
-import concurrent.futures, hashlib, json, os, re, subprocess, sys, tempfile
+import concurrent.futures, filecmp, hashlib, json, os, re, subprocess, sys, tempfile
 
-KICAD = os.environ.get("KICAD_CLI", os.path.expanduser("~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli"))
+KICAD = os.environ.get("KICAD_CLI", os.path.expanduser("~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5/bin/kicad-cli"))
 CACHE = os.path.join(os.environ.get("BP_TMP", tempfile.gettempdir()), "copper-json")
 
 
 def run(cli, board, options, dest):
     env = {**os.environ, "BLOOD_KICAD_NO_BRIDGE": "1"}
-    try: r = subprocess.run([cli, "pcb", "export", "copper-json", *options, "-o", dest, board], capture_output=True, text=True, env=env, timeout=240)
+    try: r = subprocess.run([cli, "pcb", "export", "copper-json", *options, "-o", dest, board], capture_output=True, text=True, env=env, timeout=int(os.environ.get("COPPER_TIMEOUT", "240")))
     except subprocess.TimeoutExpired: return "took too long"
     return None if r.returncode == 0 and os.path.exists(dest) else (r.stderr or r.stdout).strip().split("\n")[0][:110] or f"exit {r.returncode}"
 
@@ -78,9 +79,9 @@ def check(cli, board, options):
         ours = os.path.join(folder, "o.json")
         why = run(cli, board, options, ours)
         if why: return "REFUSED", why
-        a, b = open(kept, encoding="utf-8").read(), open(ours, encoding="utf-8").read()
-    if a == b: return "SAME", ""
-    a, b = json.loads(a), json.loads(b)
+        if filecmp.cmp(kept, ours, shallow=False): return "SAME", ""
+        with open(kept, encoding="utf-8") as ref, open(ours, encoding="utf-8") as out:
+            a, b = json.load(ref), json.load(out)
     if a == b: return "FAIL", "same values, written otherwise"
     bad, near, order = compare(a, b)
     if bad: return "FAIL", f"{len(bad)}: " + "; ".join(bad[:3])

@@ -7,7 +7,6 @@ pub fn board_commands(kind: str, settings: std.json.Value, out: str, board: str)
     let place = Place { dir: "", name: out.clone(), stem: stem_of(board) }
     match board_job(kind, settings, place, board) {
         .Wrong { msg } => .Err(msg)
-        .Companion => .Err("these settings are not supported natively")
         .Native { argvs } => {
             let runs = move argvs
             // The board's saved plot settings, and a position file named as it is told: neither can stand in a job file.

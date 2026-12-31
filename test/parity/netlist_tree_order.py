@@ -10,7 +10,7 @@ Files named on the command line are compared in the same formats. KEEP a folder 
 import concurrent.futures, os, random, re, subprocess, sys, tempfile, uuid
 from pathlib import Path
 
-KICAD = os.environ.get("KICAD_ORACLE_CLI", str(Path.home() / ".backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli"))
+KICAD = os.environ.get("KICAD_ORACLE_CLI", str(Path.home() / ".backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5/bin/kicad-cli"))
 FORMATS = ["spicemodel", "kicadsexpr", "kicadxml"]
 
 

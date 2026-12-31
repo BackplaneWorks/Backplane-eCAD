@@ -135,3 +135,12 @@ test "a sort by ranks is that of the shared library sort" {
     let mine = sorted(3000, mut tied, |a, b| keys[a].cmp(keys[b]))
     assert mine == kicad_geom.order.library(keys)
 }
+
+/// Board values with different spellings can compare equal numerically.
+/// The footprint table breaks exact string ties by reference, so an extra
+/// stable sort or a reference tie break on *all* equal values changes the CSV.
+pub fn board_rows(n: u64, cmp: |u64, u64| -> Ordering) -> Vec<u64> {
+    if std.os.windows() || std.os.macos() { return kicad_geom.order.platform_rows(n, std.os.windows(), cmp) }
+    let tied = false
+    sorted(n, mut tied, cmp)
+}

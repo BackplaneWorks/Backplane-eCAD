@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Wall-clock cold launch, IPC startup, and export benchmark comparing kicad-blood vs kicad-cli 10.99.0-bp.17.4.
+# Wall-clock cold launch, IPC startup, and export benchmark comparing kicad-blood vs kicad-cli 10.99.0-bp.17.5.
 # Uses monotonic nanoseconds (no /tmp writes; scratch goes to $BP_TMP).
 #
 # Environment variables:
-#   KICAD_CLI     path to oracle kicad-cli (default: 10.99.0-bp.17.4)
+#   KICAD_CLI     path to oracle kicad-cli (default: 10.99.0-bp.17.5)
 #   BLOOD_CLI     path to blood-kicad-cli (auto-built in scratch if unset/missing)
 #   BLOOD_IPC     path to kicad-blood-ipc (auto-built in scratch if unset/missing)
 #   ROUNDTRIP_BIN optional path to kicad-roundtrip binary
@@ -21,7 +21,7 @@ done
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export PATH="$HOME/.blood/bin:$PATH"
-KICAD_CLI="${KICAD_CLI:-$HOME/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli}"
+KICAD_CLI="${KICAD_CLI:-$HOME/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5/bin/kicad-cli}"
 BLOOD_CLI="${BLOOD_CLI:-}"
 BLOOD_IPC="${BLOOD_IPC:-}"
 ROUNDTRIP_BIN="${ROUNDTRIP_BIN:-$ROOT/target/kicad-roundtrip}"
@@ -305,7 +305,7 @@ for name, pcb, sch in boards:
             rows.append((f"Export sch netlist ({name})", opt_net[0], opt_net[1]))
 
 if markdown:
-    print(f"| Benchmark (median of {runs} cold runs) | `kicad-cli 10.99.0-bp.17.4` | `kicad-blood` | Speedup |")
+    print(f"| Benchmark (median of {runs} cold runs) | `kicad-cli 10.99.0-bp.17.5` | `kicad-blood` | Speedup |")
     print("| --- | ---: | ---: | ---: |")
     for label, kc, bc in rows:
         kc_s = f"{kc[0]:.2f} ms" if kc is not None else "n/a"
@@ -313,12 +313,12 @@ if markdown:
         sp = f"{kc[0]/bc[0]:.1f}×" if (kc is not None and bc is not None and bc[0] > 0) else "—"
         print(f"| {label} | {kc_s} | {bc_s} | {sp} |")
 else:
-    print(f"=== KiCad Blood vs kicad-cli Wall-Clock Benchmark (median of {runs} cold runs) ===")
+    print(f"=== Backplane-eCAD vs kicad-cli Wall-Clock Benchmark (median of {runs} cold runs) ===")
     print(f"Oracle CLI : {kicad_cli}")
     print(f"Blood CLI  : {blood_cli}")
     print(f"Blood IPC  : {blood_ipc}")
     print()
-    print(f"{'Benchmark':<28} | {'kicad-cli 10.99.0-bp.17.4':<32} | {'kicad-blood':<32} | {'Speedup':<8}")
+    print(f"{'Benchmark':<28} | {'kicad-cli 10.99.0-bp.17.5':<32} | {'kicad-blood':<32} | {'Speedup':<8}")
     print("-" * 110)
     for label, kc, bc in rows:
         kc_s = fmt(kc)

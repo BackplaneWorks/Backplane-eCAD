@@ -66,19 +66,51 @@ priv fn substantial(pts: [pcbnew.geom.P], prev: [u64], next: [u64], i: u64, j: u
     true
 }
 
+/// `PAD::HitTest`: near the outline whose arcs are cut short by their chords, on any layer, or near the hole.
+priv fn pad_near(b: pcbnew.board.Board, i: u64, p: pcbnew.geom.P, r: i64) -> bool {
+    let it = b.items[i]
+    if it.hole.len > 0 && near_point(b, it.hole, p, r) { return true }
+    for part in it.shapes {
+        if !near_point(b, part.span, p, r) { continue }
+        for layer in 0..64u64 {
+            if !pcbnew.board.has(part.mask, layer) { continue }
+            for ring in pcbnew.teardrops.pad_outline(b, i, layer) {
+                let inside = false
+                for k in 0..ring.len() {
+                    let u = ring[k]
+                    let v = ring[(k + 1) % ring.len()]
+                    if pcbnew.geom.point_seg(p, u, v).d <= r.to_f64() * r.to_f64() { return true }
+                    if (u.y > p.y) != (v.y > p.y) {
+                        let x = u.x.to_f64() + (p.y - u.y).to_f64() * (v.x - u.x).to_f64() / (v.y - u.y).to_f64()
+                        if p.x.to_f64() < x { inside = !inside }
+                    }
+                }
+                if inside { return true }
+            }
+            break
+        }
+    }
+    false
+}
+
 priv fn width_hit(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, layer: u64, minimum: i64, point: pcbnew.geom.P, actual: i64) {
     let l = pcbnew.board.stack_order(b, layer)
     let box = pcbnew.geom.box_add(pcbnew.geom.box_empty(), point, minimum)
     let ids: Vec<u64> = []
     for i in pcbnew.boxes.query(s.copper[l], box) {
-        if near_point(b, on_layer(b, i, layer), point, minimum) { ids.push(i) }
+        if !near_point(b, on_layer(b, i, layer), point, minimum) { continue }
+        if b.items[i].kind != .Pad || pad_near(b, i, point, minimum) { ids.push(i) }
     }
+    // As KiCad 11: the zones come last, so the rule is asked of the tracks, vias and pads beside the neck first.
+    ids.sort_by { a, c => b.items[a].uuid.cmp(b.items[c].uuid) }
+    let zones: Vec<u64> = []
     for h in pcbnew.boxes.query(s.pours[l], box) {
         let z = s.fills[h]
-        if !ids.contains(z.item) && near_point(b, z.span, point, minimum) { ids.push(z.item) }
+        if !zones.contains(z.item) && near_point(b, z.span, point, minimum) { zones.push(z.item) }
     }
+    zones.sort_by { a, c => (b.items[a].fp != NONE).cmp(b.items[c].fp != NONE).then(a.cmp(c)) }
+    for z in zones { ids.push(z) }
     if ids.is_empty() { return }
-    ids.sort_by { a, c => b.items[a].uuid.cmp(b.items[c].uuid) }
     let other = if ids.len() > 1 { ids[1] } else { NONE }
     let f = pcbnew.rules.find(s.rules, b, .Connection, ids[0], other, layer)
     if f.min != .Some(minimum) || f.severity == .Ignore { return }

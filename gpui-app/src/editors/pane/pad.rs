@@ -1,6 +1,6 @@
 //! Pad Properties: everything of one pad of a part on the board, and the pads like it when asked.
 use super::*;
-use crate::engine::{length, pads::{self, Finish, Look, Machining, Push}, teardrops::share};
+use crate::engine::{length_in, pads::{self, Finish, Look, Machining, Push}, teardrops::share};
 
 #[derive(Default)]
 pub(super) struct Pads {
@@ -110,6 +110,8 @@ impl Form {
     fn rows_of(&mut self, v: &Look, who: usize, like: [bool; 5]) {
         self.fields.clear();
         self.pads.now = Some(v.clone());
+        let unit = self.unit;
+        let len = |mm: f64| tool_options::shown(mm, unit);
         let layer = self.pads.shown[3];
         let f = v.face(layer);
         let names: Vec<String> = self.pads.looks.iter().enumerate().map(|(i, l)| {
@@ -134,7 +136,7 @@ impl Form {
         }
         self.pick_of(TYPE, pads::KINDS.iter().map(|k| k.1.to_owned()).collect(), v.kind);
         for i in 0..2 {
-            self.write(AT[i], text(v.at[i]));
+            self.write(AT[i], len(v.at[i]));
         }
         self.write(ANGLE, text(v.angle));
         if v.kind == pads::THROUGH {
@@ -146,15 +148,15 @@ impl Form {
         }
         self.pick_of(SHAPE, pads::SHAPES.iter().map(|s| s.to_string()).collect(), f.shape);
         if pads::round(f.shape) {
-            self.write(ACROSS, text(f.size[0]));
+            self.write(ACROSS, len(f.size[0]));
         } else {
             for i in 0..2 {
-                self.write(SIZE[i], text(f.size[i]));
+                self.write(SIZE[i], len(f.size[i]));
             }
         }
         if f.shape == pads::TRAPEZOID {
             for i in 0..2 {
-                self.write(DELTA[i], text(f.delta[i]));
+                self.write(DELTA[i], len(f.delta[i]));
             }
         }
         if matches!(f.shape, pads::ROUNDED | pads::MIXED) {
@@ -167,18 +169,18 @@ impl Form {
             }
         }
         for i in 0..2 {
-            self.write(OFFSET[i], text(f.offset[i]));
+            self.write(OFFSET[i], len(f.offset[i]));
         }
         if hole {
             self.pick_of(BORE, vec!["round".into(), "slot".into()], usize::from(v.slot));
-            self.write(if v.slot { HOLE[0] } else { BORED }, text(v.hole[0]));
+            self.write(if v.slot { HOLE[0] } else { BORED }, len(v.hole[0]));
             if v.slot {
-                self.write(HOLE[1], text(v.hole[1]));
+                self.write(HOLE[1], len(v.hole[1]));
             }
         }
         self.pick_of(USE, pads::PROPERTIES.iter().map(|p| p.1.to_owned()).collect(), v.property);
         if joined {
-            self.write(DIE, text(v.die));
+            self.write(DIE, len(v.die));
             self.write(DELAY, text(v.delay));
             self.pick_of(SIMULATED, pads::SIMULATED.iter().map(|s| s.to_string()).collect(), v.simulated);
         }
@@ -190,7 +192,7 @@ impl Form {
                     self.pick_of(DRILLED[i], vec!["no".into(), "yes".into()], usize::from(m.drills[i].is_some()));
                 }
                 if let Some((size, to)) = &m.drills[i] {
-                    self.write(WIDE[i], text(*size));
+                    self.write(WIDE[i], len(*size));
                     let mut all = self.pads.copper.clone();
                     let at = all.iter().position(|l| l == to).unwrap_or_else(|| {
                         all.push(to.clone());
@@ -203,8 +205,8 @@ impl Form {
                 let e = &v.machining.ends[i];
                 self.pick_of(END[i], ["as drilled", pads::FINISHES[1], pads::FINISHES[2]].map(String::from).to_vec(), e.as_ref().map_or(0, |e| 1 + usize::from(e.bore)));
                 if let Some(e) = e {
-                    self.write(END_SIZE[i], text(e.size));
-                    if e.bore { self.write(END_DEPTH[i], text(e.depth)) } else { self.write(END_ANGLE[i], text(e.angle)) }
+                    self.write(END_SIZE[i], len(e.size));
+                    if e.bore { self.write(END_DEPTH[i], len(e.depth)) } else { self.write(END_ANGLE[i], text(e.angle)) }
                 }
             }
         }
@@ -219,7 +221,7 @@ impl Form {
             self.tick(*name, on);
         }
         self.head("Its own rules. Empty ones are as the footprint or the board has them");
-        let own = |v: Option<f64>| v.map_or(String::new(), text);
+        let own = |v: Option<f64>| v.map_or(String::new(), len);
         for (name, value) in LOCAL.iter().zip([own(v.clearance), own(v.mask), own(v.paste), v.paste_share.map_or(String::new(), percent), own(v.gap), own(v.spoke)]) {
             self.write(name, value);
         }
@@ -232,7 +234,7 @@ impl Form {
             self.head("Teardrops, in % of its shorter side");
             self.tick(DROPS, v.drops.on);
             let d = v.drops;
-            for (name, value) in FIGURES.iter().zip([percent(d.length), text(d.longest), percent(d.width), text(d.widest), percent(d.limit)]) {
+            for (name, value) in FIGURES.iter().zip([percent(d.length), len(d.longest), percent(d.width), len(d.widest), percent(d.limit)]) {
                 self.write(name, value);
             }
             for (name, on) in FLAGS.iter().zip([d.curved, d.two_tracks, d.prefer_zone]) {
@@ -249,12 +251,19 @@ impl Form {
     /// What the rows say. Rows that are not there leave it as it was.
     fn look(&self) -> Result<Look, String> {
         let mut v = self.pads.now.clone().ok_or("The footprint has no pads")?;
+        let unit = self.unit;
         let layer = self.pads.shown[3];
         let mut f = v.face(layer);
         let has = |name: &str| self.fields.iter().any(|f| f.name == name);
         let read = |name: &str, into: &mut f64, by: fn(&str) -> Result<f64, String>| -> Result<(), String> {
             if has(name) {
                 *into = by(self.typed(name)?).map_err(|e| format!("{name}: {e}"))?;
+            }
+            Ok(())
+        };
+        let read_len = |name: &str, into: &mut f64| -> Result<(), String> {
+            if has(name) {
+                *into = length_in(self.typed(name)?, unit).map_err(|e| format!("{name}: {e}"))?;
             }
             Ok(())
         };
@@ -265,18 +274,21 @@ impl Form {
             v.net = if i == 0 { String::new() } else { self.chosen(NET).unwrap_or_default().to_owned() };
         }
         for i in 0..2 {
-            read(AT[i], &mut v.at[i], length)?;
-            read(SIZE[i], &mut f.size[i], length)?;
-            read(DELTA[i], &mut f.delta[i], length)?;
-            read(HOLE[i], &mut v.hole[i], length)?;
-            read(OFFSET[i], &mut f.offset[i], length)?;
+            read_len(AT[i], &mut v.at[i])?;
+            read_len(SIZE[i], &mut f.size[i])?;
+            read_len(DELTA[i], &mut f.delta[i])?;
+            read_len(HOLE[i], &mut v.hole[i])?;
+            read_len(OFFSET[i], &mut f.offset[i])?;
         }
-        read(ACROSS, &mut f.size[0], length)?;
-        read(BORED, &mut v.hole[0], length)?;
+        read_len(ACROSS, &mut f.size[0])?;
+        if has(BORED) {
+            read_len(BORED, &mut v.hole[0])?;
+            v.hole[1] = v.hole[0];
+        }
         read(ANGLE, &mut v.angle, number)?;
         read(RADIUS, &mut f.radius, signed_share)?;
         read(CHAMFER, &mut f.chamfer, signed_share)?;
-        read(DIE, &mut v.die, length)?;
+        read_len(DIE, &mut v.die)?;
         read(DELAY, &mut v.delay, number)?;
         read(SPOKES, &mut v.spoke_angle, number)?;
         if has(CORNERS[0]) {
@@ -285,14 +297,14 @@ impl Form {
         v.set_face(layer, f);
         for i in 0..2 {
             if let Some((size, to)) = &mut v.machining.drills[i] {
-                read(WIDE[i], size, length)?;
+                read_len(WIDE[i], size)?;
                 if let Some(Value::One(all, at)) = self.fields.iter().find(|f| f.name == CUT[i]).map(|f| &f.value) {
                     *to = all[*at].clone();
                 }
             }
             if let Some(e) = &mut v.machining.ends[i] {
-                read(END_SIZE[i], &mut e.size, length)?;
-                read(END_DEPTH[i], &mut e.depth, length)?;
+                read_len(END_SIZE[i], &mut e.size)?;
+                read_len(END_DEPTH[i], &mut e.depth)?;
                 read(END_ANGLE[i], &mut e.angle, number)?;
             }
         }
@@ -304,8 +316,12 @@ impl Form {
         v.others = pads::OTHERS.map(|l| self.is(l));
         for (i, slot) in [&mut v.clearance, &mut v.mask, &mut v.paste, &mut v.paste_share, &mut v.gap, &mut v.spoke].into_iter().enumerate() {
             let typed = self.typed(LOCAL[i])?;
-            let by: fn(&str) -> Result<f64, String> = if i == 3 { signed_share } else { length };
-            *slot = if typed.is_empty() { None } else { Some(by(typed).map_err(|e| format!("{}: {e}", LOCAL[i]))?) };
+            *slot = if typed.trim().is_empty() {
+                None
+            } else {
+                let parsed = if i == 3 { signed_share(typed) } else { length_in(typed, unit) };
+                Some(parsed.map_err(|e| format!("{}: {e}", LOCAL[i]))?)
+            };
         }
         v.join = self.index_of(JOIN).and_then(|i| i.checked_sub(1));
         if has(HULL) {
@@ -315,7 +331,11 @@ impl Form {
             let d = &mut v.drops;
             d.on = self.is(DROPS);
             for (i, slot) in [&mut d.length, &mut d.longest, &mut d.width, &mut d.widest, &mut d.limit].into_iter().enumerate() {
-                read(FIGURES[i], slot, if i % 2 == 0 { share } else { length })?;
+                if i % 2 == 0 {
+                    read(FIGURES[i], slot, share)?;
+                } else {
+                    read_len(FIGURES[i], slot)?;
+                }
             }
             if d.longest < 0. || d.widest < 0. {
                 return Err("The size of a teardrop cannot be below zero".into());
@@ -397,9 +417,7 @@ impl Form {
         let holed = pads::KINDS[v.kind].2;
         if now[5] != was[5] && holed {
             v.slot = now[5] == 1;
-            if v.slot {
-                v.hole[1] = v.hole[0];
-            }
+            v.hole[1] = v.hole[0];
         }
         let hole = v.hole[0].max(v.hole[1]);
         for i in 0..2 {
@@ -479,6 +497,7 @@ impl KicadBloodPane {
         if chosen.is_none() {
             sheet.tools.selection = [id].into();
         }
+        form.unit = self.ui.status_bar.unit();
         form.pads = Pads { id, part, back, looks, nets, copper, now: None, shown: [pad, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
         form.lay_out_pad();
         self.bulk = Some(form);

@@ -439,12 +439,11 @@ priv fn expand_sheets(
     })
 
     if proj.sheets_by_file.get_view(file_path) is .Some(sh) {
-        let sh_dir = std.path.parent(file_path) catch { _ => "." }
         for sub in sh.sheets {
             if sub.file.is_empty() {
                 continue
             }
-            let child_file = std.path.normalize(std.path.join(sh_dir, sub.file))
+            let child_file = eeschema.erc.sheet_path(file_path, sub.file, proj.lookup_name, proj.sheet_vars)
             let child_uuid_path = "$uuid_path/${sub.uuid}"
             let sname = if sub.name.is_empty() { sub.uuid.clone() } else { sub.name.clone() }
             let child_human_path = "$human_path$sname/"

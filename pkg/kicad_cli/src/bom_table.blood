@@ -157,6 +157,8 @@ pub fn open(path: str, project: str, defined: [(str, str)], home: Option<eeschem
     let stem = eeschema.erc.sheet_stem(path)
     let base = if (try stem.rfind("/")).ok() is .Some(k) { stem[k + 1..stem.len()].clone() } else { stem.clone() }
     let settings = eeschema.erc.Settings.parse(project) catch { _ => eeschema.erc.Settings.new() }
+    let personal = kicad_cli.erc.user_fields(home)
+    kicad_cli.erc.add_fields(mut settings, personal)
     settings.world = world.clone()
     for d in defined { settings.text_vars.insert(d.0.clone(), d.1.clone()) }
     let screens = eeschema.erc.load_screens_with_settings(path, Map.new(), settings) catch { _ => fail Unsupported { what: "this schematic" } }
@@ -190,6 +192,7 @@ pub fn open(path: str, project: str, defined: [(str, str)], home: Option<eeschem
     }
     let t = Table { model: move model, asker: move asker, settings: move settings, items: move items, secret }
     t.add_columns(project)
+    for n in personal { t.add(n, display_name(n)) }
     move t
 }
 
@@ -980,6 +983,9 @@ fn read_request(args: [str], ending: str) -> Option<Request> needs { std.sys.Std
             // KiCad 17.4 ends with an exception here; this does what its help says.
             "--sort-asc" if value == "true" || value == "false" => r.table.ascending = value == "true",
             // Only jobsets say these.
+            "--job-fields" => { r.fields = std.json.decode<Vec<str>>(value) catch { _ => return .None }; r.own_fields = true }
+            "--job-labels" => r.labels = .Some(std.json.decode<Vec<str>>(value) catch { _ => return .None }),
+            "--job-group-by" => r.groups = std.json.decode<Vec<str>>(value) catch { _ => return .None },
             "--sort-descending" => r.table.ascending = value != "true",
             "--no-group-symbols" => r.table.group = value != "true",
             _ => return .None

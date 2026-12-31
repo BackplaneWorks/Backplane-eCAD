@@ -1,7 +1,7 @@
 //! Import Non-KiCad Project: the files of another program, then what is in them and which layer goes
 //! where, then a new KiCad project in a folder of its own. `blood-kicad-cli` reads and writes all of
 //! it, by itself; what it cannot read yet is refused.
-use super::{board_setup::{Clip, TextBox}, multiboard::find_blood_cli, multiboard_view::typed, older_version::{apply_ime_commit, documents, folder, write_report}};
+use super::{board_setup::{Clip, TextBox}, multiboard::require_blood_cli, multiboard_view::typed, older_version::{apply_ime_commit, documents, folder, write_report}};
 use crate::{nng::progress::{Job, Stop, output}, theme::Theme, ui::icons::{Icon, icon, icon_button}};
 use gpui::{
     App, ClipboardItem, Context, Div, EventEmitter, FocusHandle, Focusable, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, PathPromptOptions, Render, SharedString, Stateful,
@@ -10,7 +10,6 @@ use gpui::{
 use serde_json::Value;
 use std::{ffi::OsString, path::{Component, Path, PathBuf}, process::Command, rc::Rc};
 
-const NO_CLI: &str = "blood-kicad-cli is not beside the editor (or set KICAD_BLOOD_CLI)";
 /// A board's file and the schematic's that belongs to it, by extension.
 const PAIRS: [(&str, &str); 7] = [("brd", "sch"), ("pcb", "sch"), ("cpa", "csa"), ("dip", "dch"), ("pcbdoc", "schdoc"), ("cspcbdoc", "schdoc"), ("cmpcbdoc", "schdoc")];
 
@@ -20,13 +19,33 @@ fn extension(path: &Path) -> String {
 fn name(path: &Path) -> String {
     path.file_name().unwrap_or_default().to_string_lossy().into_owned()
 }
-/// The file at `path`, however its name is capitalised.
+/// The file at `path`, however its name is capitalised (preserving the actual on-disk casing on
+/// case-insensitive filesystems such as macOS APFS and Windows NTFS).
 fn as_written(path: &Path) -> Option<PathBuf> {
-    if path.is_file() {
-        return Some(path.to_owned());
+    let wanted = name(path);
+    let wanted_lower = wanted.to_lowercase();
+    if let Some(parent) = path.parent()
+        && let Ok(entries) = std::fs::read_dir(parent)
+    {
+        let mut ci_match = None;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            let n = name(&p);
+            if n == wanted {
+                return Some(p);
+            }
+            if ci_match.is_none() && n.to_lowercase() == wanted_lower {
+                ci_match = Some(p);
+            }
+        }
+        if ci_match.is_some() {
+            return ci_match;
+        }
     }
-    let wanted = name(path).to_lowercase();
-    std::fs::read_dir(path.parent()?).ok()?.flatten().map(|e| e.path()).find(|p| p.is_file() && name(p).to_lowercase() == wanted)
+    path.is_file().then(|| path.to_owned())
 }
 /// What is imported when the person chooses `file`: an Altium project stands for its board and all its
 /// sheets, and a board brings the schematic of the same name along, as in KiCad.
@@ -497,7 +516,7 @@ impl ImportProject {
     pub fn new(theme: Theme, begin: Rc<dyn Fn(&str, &mut App) -> Option<Job>>, cx: &mut Context<Self>) -> Self {
         Self {
             files: vec![], projects: vec![], file: TextBox::default(), folder: TextBox::line(documents().to_string_lossy().into_owned()), picked: None, field: Field::File, step: Step::Choose, layer: 0, scroll: gpui::ScrollHandle::new(),
-            stop: None, begin, message: find_blood_cli().is_none().then(|| (true, NO_CLI.into())), theme, focus: cx.focus_handle(), ime_marked_utf16: 0,
+            stop: None, begin, message: require_blood_cli().err().map(|e| (true, e)), theme, focus: cx.focus_handle(), ime_marked_utf16: 0,
         }
     }
     pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
@@ -577,7 +596,7 @@ impl ImportProject {
             Ok(p) => p.map(Path::to_owned),
             Err(e) => return self.message = Some((true, e)),
         };
-        let ready = self.place().and_then(|to| free(&to).map(|_| to)).and_then(|to| Ok((to, find_blood_cli().ok_or(NO_CLI)?)));
+        let ready = self.place().and_then(|to| free(&to).map(|_| to)).and_then(|to| Ok((to, require_blood_cli()?)));
         let (to, cli) = match ready {
             Ok(r) => r,
             Err(e) => return self.message = Some((true, e)),
@@ -653,8 +672,18 @@ impl ImportProject {
         .detach();
     }
     fn save_report(&mut self, cx: &mut Context<Self>) {
-        let Step::Done(project, said) = &self.step else { return };
-        let text = format!("Imported to {}\nfrom {}\n\n{}\n", project.display(), self.files.iter().map(|f| f.display().to_string()).collect::<Vec<_>>().join("\n     "), said.join("\n"));
+        let preview;
+        let (project, said, heading) = match &self.step {
+            Step::Done(project, said) => (project.as_path(), said, "Imported to"),
+            Step::Look(look) => {
+                let Ok(to) = self.place() else { return };
+                preview = (to, look.found.iter().map(|f| format!("{}  {}", f.file.display(), f.about))
+                    .chain(look.notes.iter().cloned()).collect::<Vec<_>>());
+                (preview.0.as_path(), &preview.1, "Import preview for")
+            }
+            _ => return,
+        };
+        let text = format!("{heading} {}\nfrom {}\n\n{}\n", project.display(), self.files.iter().map(|f| f.display().to_string()).collect::<Vec<_>>().join("\n     "), said.join("\n"));
         let answer = cx.prompt_for_new_path(project.parent().unwrap_or(Path::new("")), Some("import-report.txt"));
         cx.spawn(async move |this, cx| {
             let answer = answer.await;
@@ -849,7 +878,7 @@ impl Render for ImportProject {
                 .child(div().min_w_0().child(text))
         });
         let foot = div().h(px(44.)).flex_none().px_2().gap_2().flex().items_center().border_t_1().border_color(t.line())
-            .when(done, |d| d.child(self.button("import-report", Icon::Save, "Save report", false, true).on_click(cx.listener(|this, _, _, cx| this.save_report(cx)))))
+            .when((looking || done) && !self.busy(), |d| d.child(self.button("import-report", Icon::Save, "Save report", false, true).on_click(cx.listener(|this, _, _, cx| this.save_report(cx)))))
             .child(div().flex_1().text_color(t.dim()).child(match &self.stop {
                 Some(stop) if stop.asked() => "Cancelling…",
                 Some(_) if looking => "Importing…",
@@ -896,7 +925,11 @@ mod tests {
     #[test]
     fn a_file_brings_along_what_belongs_to_it() {
         let dir = tempfile::tempdir().unwrap();
-        let write = |n: &str, text: &str| { std::fs::write(dir.path().join(n), text).unwrap(); dir.path().join(n) };
+        let write = |n: &str, text: &str| {
+            let p = n.split('/').fold(dir.path().to_path_buf(), |p, s| p.join(s));
+            std::fs::write(&p, text).unwrap();
+            p
+        };
         let board = write("a.brd", "");
         assert_eq!(names(&with_companions(&board)), ["a.brd"]);
         let sheet = write("a.SCH", "");
@@ -1117,3 +1150,7 @@ mod tests {
         assert!(free(&to).is_err() && free(&to.join("a")).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "import_project_window.rs"]
+mod window_tests;

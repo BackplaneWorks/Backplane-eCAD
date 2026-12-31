@@ -373,16 +373,18 @@ priv fn bus_bus(m: Model, x: Island, mut o: Out) {
     if x.claims.len() < 2 || x.claims[0].schema.is_none() { return }
     let first = NONE
     let names: Set<str> = Set.new()
+    // The outermost prefix often differs across a sheet pin, so members also match without it, as in KiCad 11.
+    let inner: Set<str> = Set.new()
     for c in x.claims {
         let .Some(s) = c.schema else { continue }
         if !label_or_port(m.facts[c.fact].kind) { continue }
         if first == NONE {
             first = c.fact
-            for l in s.leaves { names.insert(l.name.clone()) }
+            for l in s.leaves { names.insert(l.name.clone()); inner.insert(l.inside()) }
             continue
         }
         let shared = false
-        for l in s.leaves { if names.contains(l.name) { shared = true } }
+        for l in s.leaves { if names.contains(l.name) || inner.contains(l.inside()) { shared = true } }
         if shared { continue }
         o.add(.BusToBusConflict, x.sheet, m.facts[first].at(), [m.facts[first].id.clone(), m.facts[c.fact].id.clone()], false, "")
         return

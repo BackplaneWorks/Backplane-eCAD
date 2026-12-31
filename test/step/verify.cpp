@@ -78,7 +78,8 @@ TopoDS_Shape solidsOf(const std::string &path) {
 
 int main(int argc, char **argv) try {
     if (argc != 3) return 2;
-    if (std::string(argv[1]) == "--solids") {
+    const bool spans = std::string(argv[1]) == "--solids-gk";
+    if (spans || std::string(argv[1]) == "--solids") {
         const auto shape = solidsOf(argv[2]);
         std::cout << std::setprecision(15);
         // A model placed many times is measured once: turning and moving it changes neither its volume nor whether it is valid.
@@ -90,7 +91,15 @@ int main(int argc, char **argv) try {
             if (place == known.end()) {
                 const auto still = it.Current().Located(TopLoc_Location());
                 GProp_GProps props;
-                BRepGProp::VolumeProperties(still, props, 1.e-8);
+                // Integrate each spline span separately for a second measurement
+                // of periodic faces whose parameter intervals cover many turns.
+                if (spans) {
+                    const auto error = BRepGProp::VolumePropertiesGK(still, props, 1.e-6, false, true);
+                    if (!(error >= 0) || !std::isfinite(props.Mass()))
+                        throw std::runtime_error("Gauss-Kronrod integration failed");
+                } else {
+                    BRepGProp::VolumeProperties(still, props, 1.e-8);
+                }
                 place = known.emplace(it.Current().TShape().get(), std::pair(it.Current().Orientation() == TopAbs_REVERSED ? -props.Mass() : props.Mass(), BRepCheck_Analyzer(still).IsValid())).first;
             }
             std::array<double, 6> v;

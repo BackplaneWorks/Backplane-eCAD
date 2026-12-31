@@ -479,16 +479,16 @@ impl Kind for FootprintKind {
                 word("Not in BOM", "exclude_from_bom", &[]),
                 word("No courtyard", "allow_missing_courtyard", &[]),
                 word("Do not populate", "dnp", &[]),
-                field(cell, "Clearance", &["clearance"], 0, Optional),
-                field(cell, "Mask margin", &["solder_mask_margin"], 0, Optional),
-                field(cell, "Paste margin", &["solder_paste_margin"], 0, Optional),
+                field(cell, "Clearance", &["clearance"], 0, OptionalLength),
+                field(cell, "Mask margin", &["solder_mask_margin"], 0, OptionalLength),
+                field(cell, "Paste margin", &["solder_paste_margin"], 0, OptionalLength),
                 field(cell, "Zone connection", &["zone_connect"], 0, Named(CONNECTION)),
             ];
             return head.into_iter().flatten().chain(props).chain(settings.into_iter().flatten()).collect();
         };
         let Some(n) = super::library::node(cell, at) else { return vec![] };
         let f = |l: &str, p: &[&'static str], i, k| field(n, l, p, i, k);
-        let xy = [f("X", &["at"], 0, Number), f("Y", &["at"], 1, Number), f("Angle", &["at"], 2, Number)];
+        let xy = [f("X", &["at"], 0, Length), f("Y", &["at"], 1, Length), f("Angle", &["at"], 2, Number)];
         let mut out: Vec<Option<Field>> = Vec::new();
         match n.key() {
             "pad" => {
@@ -497,34 +497,34 @@ impl Kind for FootprintKind {
                     out.push(f("Shape", &[], 2, Choice(PAD_SHAPES)));
                 }
                 out.extend(xy);
-                out.extend([f("Width", &["size"], 0, Number), f("Height", &["size"], 1, Number)]);
+                out.extend([f("Width", &["size"], 0, Length), f("Height", &["size"], 1, Length)]);
                 if n.arg(2) == "roundrect" {
                     out.push(f("Corner ratio", &["roundrect_rratio"], 0, Number));
                 }
                 match n.get("drill").map(|d| d.arg(0)) {
                     Some(o) if o == "oval" => {
-                        out.push(f("Slot width", &["drill"], 1, Number));
-                        out.push(f("Slot height", &["drill"], 2, Number));
+                        out.push(f("Slot width", &["drill"], 1, Length));
+                        out.push(f("Slot height", &["drill"], 2, Length));
                     }
-                    Some(_) => out.push(f("Drill", &["drill"], 0, Number)),
+                    Some(_) => out.push(f("Drill", &["drill"], 0, Length)),
                     None => {}
                 }
                 out.extend([
-                    f("Clearance", &["clearance"], 0, Optional),
-                    f("Mask margin", &["solder_mask_margin"], 0, Optional),
-                    f("Paste margin", &["solder_paste_margin"], 0, Optional),
+                    f("Clearance", &["clearance"], 0, OptionalLength),
+                    f("Mask margin", &["solder_mask_margin"], 0, OptionalLength),
+                    f("Paste margin", &["solder_paste_margin"], 0, OptionalLength),
                     f("Zone connection", &["zone_connect"], 0, Named(CONNECTION)),
-                    f("Thermal gap", &["thermal_gap"], 0, Optional),
-                    f("Thermal spoke", &["thermal_bridge_width"], 0, Optional),
-                    f("Length in package", &["die_length"], 0, Optional),
+                    f("Thermal gap", &["thermal_gap"], 0, OptionalLength),
+                    f("Thermal spoke", &["thermal_bridge_width"], 0, OptionalLength),
+                    f("Length in package", &["die_length"], 0, OptionalLength),
                 ]);
                 out.extend(PAD_LAYERS.iter().map(|l| f(l, &["layers"], 0, Word(l, &[]))));
             }
             "model" => {
                 out.push(f("Path", &[], 0, Text));
-                for (l, k) in [("Offset", "offset"), ("Scale", "scale"), ("Rotation", "rotate")] {
+                for (l, k, kind) in [("Offset", "offset", Length), ("Scale", "scale", Number), ("Rotation", "rotate", Number)] {
                     for (i, axis) in ["X", "Y", "Z"].iter().enumerate() {
-                        out.push(f(&format!("{l} {axis}"), &[k, "xyz"], i, Number));
+                        out.push(f(&format!("{l} {axis}"), &[k, "xyz"], i, kind.clone()));
                     }
                 }
                 out.push(f("Hidden", &["hide"], 0, Flag));
@@ -545,16 +545,31 @@ impl Kind for FootprintKind {
                 out.extend(xy);
                 out.extend([
                     f("Layer", &["layer"], 0, Choice(LAYERS)),
-                    f("Text height", &["effects", "font", "size"], 0, Number),
-                    f("Text width", &["effects", "font", "size"], 1, Number),
-                    f("Thickness", &["effects", "font", "thickness"], 0, Number),
+                    f("Text height", &["effects", "font", "size"], 0, Length),
+                    f("Text width", &["effects", "font", "size"], 1, Length),
+                    f("Thickness", &["effects", "font", "thickness"], 0, Length),
                     f("Hidden", &["hide"], 0, Flag),
                 ]);
             }
             "dimension" => {
                 let setting = |(key, value): (&str, String)| {
                     let choices = Dimension::choices(key);
-                    let kind = if choices.is_empty() { Text } else { Choice(choices) };
+                    let kind = if !choices.is_empty() {
+                        Choice(choices)
+                    } else if matches!(
+                        key,
+                        "Text width"
+                            | "Text height"
+                            | "Line width"
+                            | "Arrow length"
+                            | "Extension offset"
+                            | "Extension overshoot"
+                            | "Leader length"
+                    ) {
+                        Length
+                    } else {
+                        Text
+                    };
                     Some(Field { label: key.into(), path: vec![DIMENSION], index: 0, kind, value })
                 };
                 out.extend(Dimension::read(n).into_iter().flat_map(|d| d.properties()).map(setting));
@@ -562,13 +577,19 @@ impl Kind for FootprintKind {
             }
             _ => {
                 for (l, k) in [("Start", "start"), ("Mid", "mid"), ("End", "end"), ("Centre", "center")] {
-                    out.push(f(&format!("{l} X"), &[k], 0, Number));
-                    out.push(f(&format!("{l} Y"), &[k], 1, Number));
+                    out.push(f(&format!("{l} X"), &[k], 0, Length));
+                    out.push(f(&format!("{l} Y"), &[k], 1, Length));
                 }
-                for (l, k) in [("Major radius", "major_radius"), ("Minor radius", "minor_radius"), ("Rotation", "rotation_angle"), ("Start angle", "start_angle"), ("End angle", "end_angle")] {
-                    out.push(f(l, &[k], 0, Number));
+                for (l, k, kind) in [
+                    ("Major radius", "major_radius", Length),
+                    ("Minor radius", "minor_radius", Length),
+                    ("Rotation", "rotation_angle", Number),
+                    ("Start angle", "start_angle", Number),
+                    ("End angle", "end_angle", Number),
+                ] {
+                    out.push(f(l, &[k], 0, kind));
                 }
-                out.push(f("Line width", &["stroke", "width"], 0, Number).or_else(|| f("Line width", &["width"], 0, Number)));
+                out.push(f("Line width", &["stroke", "width"], 0, Length).or_else(|| f("Line width", &["width"], 0, Length)));
                 if n.get("stroke").is_some() {
                     out.push(f("Line style", &["stroke", "type"], 0, super::library::LINES));
                 }

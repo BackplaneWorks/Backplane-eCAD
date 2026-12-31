@@ -27,7 +27,8 @@ pub struct Tidying {
 }
 
 /// The drawings of a board that may be changed, in the order of the file.
-pub struct Drawings(Vec<(u64, Sexpr)>);
+#[derive(Clone)]
+pub struct Drawings(pub(crate) Vec<(u64, Sexpr)>);
 
 #[derive(Debug, Default, PartialEq)]
 pub struct Tidied {
@@ -95,7 +96,7 @@ impl Drawings {
             let edge: Vec<usize> = (0..now.len())
                 .filter(|i| !empty[*i] && !gone.contains(i) && now[*i].get("layer").is_some_and(|l| l.arg(0) == "Edge.Cuts"))
                 .collect();
-            for (k, n) in brought_together(edge.iter().map(|i| now[*i].clone()).collect(), most * 1e6) {
+            for (k, n) in brought_together(edge.iter().map(|i| now[*i].clone()).collect(), (most * 1e6).round()) {
                 now[edge[k]] = n.clone();
                 out.moved.push((self.0[edge[k]].0, n));
             }
@@ -198,7 +199,7 @@ impl Doc {
         let mut all = vec![];
         for i in 0..self.items.len() {
             let (t, id) = (self.items[i], self.ids[i]);
-            let other = matches!(t.kind, KB_ITEM_TRACK | KB_ITEM_VIA | KB_ITEM_PAD | KB_ITEM_ZONE | KB_ITEM_FOOTPRINT | KB_ITEM_GROUP | KB_ITEM_FIELD);
+            let other = matches!(t.kind, KB_ITEM_TRACK | KB_ITEM_VIA | KB_ITEM_PAD | KB_ITEM_ZONE | KB_ITEM_FOOTPRINT | KB_ITEM_GROUP | KB_ITEM_FIELD | KB_ITEM_STITCHING);
             if other || t.parent != KB_NONE || (t.uuid_hi, t.uuid_lo) == (0, 0) {
                 continue;
             }
@@ -211,7 +212,7 @@ impl Doc {
     }
     pub(super) fn tidy_drawings(&mut self, how: Tidying) -> R<Batch> {
         if how.outline.is_some_and(|m| !(m > 0. && m < 1e3)) {
-            return Err("Type a length above zero".into());
+            return Err("Type a length above 0 and below 1000 mm".into());
         }
         let found = self.drawings()?.clean(how);
         let mut batch = Batch::default();

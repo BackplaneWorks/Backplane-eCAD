@@ -8,11 +8,11 @@ priv const NO_NODE: u64 = 18446744073709551615
 // polygons, though dashed lines are shorter for it.
 struct Drawn { form: str, width: i64, solid: bool, a: P, m: P, b: P, radius: i64, pts: Vec<P>, pieces: Vec<Seg>, dashed: bool }
 
-fn BoardPlot.read_drawn(b: BoardPlot, i: u64, on: Mask, part: u64, in_pad: bool, solid_line: bool = false, pad_scale: f64 = 1.0) -> Drawn fails { Unsupported } {
+fn BoardPlot.read_drawn(b: BoardPlot, i: u64, on: Mask, part: u64, in_pad: bool, solid_line: bool = false, pad_scale: PlotAxes = PlotAxes {}) -> Drawn fails { Unsupported } {
     let kind = b.d.name(i).to_owned()
     let form = if kind.starts_with("gr_") || kind.starts_with("fp_") { kind[3..kind.len()].clone() } else { kind.clone() }
     if form != "line" && form != "arc" && form != "circle" && form != "rect" && form != "poly" && form != "curve" && !is_oval_form(form) { fail Unsupported { what: kind } }
-    let sc = if part != NO_NODE { b.parts[part].scale } else { pad_scale }
+    let sc = if part != NO_NODE { b.parts[part].axes } else { pad_scale }
     let stroke = b.d.kid(i, "stroke")
     let width = if stroke == NO_NODE { b.d.length(i, "width") } else { b.d.length(stroke, "width") }
     let style = b.d.string(stroke, "type")
@@ -26,7 +26,8 @@ fn BoardPlot.read_drawn(b: BoardPlot, i: u64, on: Mask, part: u64, in_pad: bool,
         if v.contains("hatch") && (solid_line || in_pad) { solid = true }
     }
     if width <= 0 && !solid && (in_pad || b.hatch_kind(i) is .None) { width = 100000 }
-    let s = Drawn { form: form.clone(), width: scaled(high(0, width), sc), solid, a: b.d.spot(i, "start"), m: P { x: 0, y: 0 }, b: b.d.spot(i, "end"), radius: 0, pts: [], pieces: [], dashed: !in_pad && !solid_line && is_dashed(style) }
+    let s = Drawn { form: form.clone(), width: scaled(high(0, width), sc.mean()), solid, a: b.d.spot(i, "start"), m: P { x: 0, y: 0 }, b: b.d.spot(i, "end"), radius: 0, pts: [], pieces: [], dashed: !in_pad && !solid_line && is_dashed(style) }
+    if b.becomes_oval(i, part, form) { s.form = if form == "circle" { "ellipse" } else { "ellipse_arc" } }
     if s.dashed {
         let (first, last) = b.endings(i, s.form)?
         s.pieces = b.dashes(i, s.form, part, style, (first.depth(s.width), last.depth(s.width)))?
@@ -34,10 +35,9 @@ fn BoardPlot.read_drawn(b: BoardPlot, i: u64, on: Mask, part: u64, in_pad: bool,
     }
     if is_oval_form(s.form) {
         let o = b.oval_of(i, part)
-        if part == NO_NODE && sc != 1.0 {
+        if part == NO_NODE && !sc.unit() {
             o.center = scaled_pt(o.center, sc)
-            o.major = scaled(o.major, sc)
-            o.minor = scaled(o.minor, sc)
+            o = o.stretched(sc)
         }
         if s.solid && !o.open {
             s.form = "poly"
@@ -50,7 +50,7 @@ fn BoardPlot.read_drawn(b: BoardPlot, i: u64, on: Mask, part: u64, in_pad: bool,
     }
     if s.form == "curve" {
         if b.curve_of(i, part) is .Some(q) {
-            let (p0, p1, p2, p3) = if part == NO_NODE && sc != 1.0 {
+            let (p0, p1, p2, p3) = if part == NO_NODE && !sc.unit() {
                 (scaled_pt(q.0, sc), scaled_pt(q.1, sc), scaled_pt(q.2, sc), scaled_pt(q.3, sc))
             } else { q }
             let pts = curve_points(p0, p1, p2, p3, b.error)
@@ -60,7 +60,7 @@ fn BoardPlot.read_drawn(b: BoardPlot, i: u64, on: Mask, part: u64, in_pad: bool,
     }
     if s.form == "circle" { s.a = b.d.spot(i, "center") }
     if s.form == "rect" {
-        s.radius = scaled(b.d.length(i, "radius"), sc)
+        s.radius = scaled(b.d.length(i, "radius"), sc.mean())
         let q = if part == NO_NODE { 0.0 } else { turn(b.parts[part].angle) }
         if q != 0.0 && q != 90.0 && q != 180.0 && q != 270.0 {
             if s.radius > 0 {
@@ -78,7 +78,7 @@ fn BoardPlot.read_drawn(b: BoardPlot, i: u64, on: Mask, part: u64, in_pad: bool,
     s.b = if part == NO_NODE { scaled_pt(s.b, sc) } else { b.placed(part, s.b) }
     if form == "poly" {
         s.pts = b.outline_of(i, part)
-        if part == NO_NODE && sc != 1.0 { for k in 0..s.pts.len() { s.pts[k] = scaled_pt(s.pts[k], sc) } }
+        if part == NO_NODE && !sc.unit() { for k in 0..s.pts.len() { s.pts[k] = scaled_pt(s.pts[k], sc) } }
     } else {
         for k in 0..s.pts.len() { s.pts[k] = if part == NO_NODE { scaled_pt(s.pts[k], sc) } else { b.placed(part, s.pts[k]) } }
     }

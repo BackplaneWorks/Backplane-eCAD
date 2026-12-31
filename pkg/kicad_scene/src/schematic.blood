@@ -424,6 +424,60 @@ priv fn fields(mut b: B, j: u64, parent: u32, f: Frame, library: bool, suffix: s
     }
 }
 
+/// The path of a copy without the slash that some files end it with.
+priv fn bare(path: str) -> str {
+    let n = path.len()
+    while n > 0 && path[n - 1..n] == "/" { n -= 1 }
+    path[0..n].clone()
+}
+
+/// The path of a copy without its top sheet.
+priv fn below_top(path: str) -> str {
+    let n: u64 = 1
+    while n < path.len() && path[n..n + 1] != "/" { n += 1 }
+    if n < path.len() { path[n..path.len()].clone() } else { "" }
+}
+
+/// The unit of a symbol in the copy shown. Its own `(unit N)` is that of the copy KiCad saw last. Without an entry for
+/// the copy KiCad takes the first with the same path below the top sheet, then of the project, then of any.
+priv fn shown_unit(mut b: B, j: u64) -> i64 {
+    let own = std.num.max(child_num(b, j, "unit", 1) / 1_000_000, 1)
+    let here = bare(b.copy_path)
+    let tail = below_top(here)
+    let best: u64 = 6
+    let shown = own
+    let i = j + 2
+    while i < b.nodes[j].after {
+        if tag(b, i, "instances") {
+            let p = i + 2
+            while p < b.nodes[i].after {
+                if tag(b, p, "project") && p + 2 < b.nodes[p].after {
+                    let mine = string(b, p + 2) == b.copy_project
+                    let k = p + 3
+                    while k < b.nodes[p].after {
+                        if tag(b, k, "path") && k + 2 < b.nodes[k].after && find(b, k, "reference") is .Some(_) {
+                            let there = child_num(b, k, "unit", 1) / 1_000_000
+                            if there < 1 { there = own }
+                            if there != own { b.out.by_copy = true }
+                            // A project saved under another name leaves the same path under both.
+                            if !here.is_empty() {
+                                let path = bare(string(b, k + 2))
+                                let rank: u64 = if path == here { 0 } else if below_top(path) == tail { 2 } else { 4 }
+                                if !mine { rank += 1 }
+                                if rank < best { best = rank; shown = there }
+                            }
+                        }
+                        k = b.nodes[k].after
+                    }
+                }
+                p = b.nodes[p].after
+            }
+        }
+        i = b.nodes[i].after
+    }
+    shown
+}
+
 priv fn symbol(mut b: B, j: u64, lib: Map<str, u64>) {
     let it = begin(mut b, j, SYMBOL, NONE, L_SYMBOL)
     let id = find(b, j, "lib_id")
@@ -438,7 +492,7 @@ priv fn symbol(mut b: B, j: u64, lib: Map<str, u64>) {
         f.mx = word(b, m + 2, "x")
         f.my = word(b, m + 2, "y")
     }
-    let unit = std.num.max(child_num(b, j, "unit", 1) / 1_000_000, 1)
+    let unit = shown_unit(mut b, j)
     let style = child_num(b, j, "body_style", 1) / 1_000_000
     if style == 0 { style = std.num.max(child_num(b, j, "convert", 1) / 1_000_000, 1) }
     let ids: Map<str, (u64, u64)> = Map.new()
@@ -728,3 +782,28 @@ priv fn pin(mut b: B, j: u64, parent: u32, f: Frame, gap: i64, names: bool, numb
 }
 
 priv fn beside(p: Pt, d: Pt, k: i64) -> Pt { if d.x != 0 { Pt { x: p.x, y: p.y + k } } else { Pt { x: p.x + k, y: p.y } } }
+
+priv fn pin_places(s: Scene) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for t in s.items { if t.kind == PIN { out.push(t.at_x) } }
+    out
+}
+
+test "a symbol is drawn with the unit of the copy shown" {
+    let part = r#"(symbol (lib_id "T:U") (at 0 0 0) (unit 1) (uuid "00000000-0000-4000-8000-000000000001") (property "Reference" "U1" (at 0 0 0))"#
+    let entries = r#"(project "other" (path "/r/b" (reference "U9") (unit 1))) (project "top" (path "/r/a" (reference "U1") (unit 1)) (path "/r/b/" (reference "U2") (unit 2)))"#
+    let lib = r#"(lib_symbols (symbol "T:U" (symbol "U_1_1" (pin passive line (at 0 0 0) (length 0) (number "1"))) (symbol "U_2_1" (pin passive line (at 5 0 0) (length 0) (number "2")))))"#
+    let sheet = "(kicad_sch (version 20250114) $lib $part (instances $entries)))"
+    assert pin_places(build(sheet.clone())?) == [0]
+    assert pin_places(build_copy(sheet.clone(), "top", "/r/a")?) == [0]
+    assert pin_places(build_copy(sheet.clone(), "top", "/r/b")?) == [5_000_000]
+    assert pin_places(build_copy(sheet.clone(), "other", "/r/b")?) == [0]
+    // With another top sheet the path below it counts, and an unknown path takes the first one.
+    assert pin_places(build_copy(sheet.clone(), "top", "/x/b")?) == [5_000_000]
+    assert pin_places(build_copy(sheet.replace("(unit 1) (uuid", "(unit 2) (uuid"), "new", "/q")?) == [0]
+    // A project saved under another name leaves the path.
+    assert pin_places(build_copy(sheet.clone(), "renamed", "/r/b")?) == [0]
+    assert pin_places(build_copy(sheet.clone(), "top", "/r/c")?) == [0]
+    assert build(sheet.clone())?.by_copy
+    assert !build("(kicad_sch (version 20250114) $lib $part))")?.by_copy
+}

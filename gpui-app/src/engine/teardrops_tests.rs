@@ -72,7 +72,7 @@ fn picks(doc: &mut Document, vias: &[u64]) -> Vec<(String, String)> {
 #[ignore = "the Blood engine with teardrops, KICAD_TEST_BOARDS and KICAD_TEST_OUT"]
 fn teardrops_of_boards() {
     let out = PathBuf::from(std::env::var_os("KICAD_TEST_OUT").unwrap());
-    for path in std::env::var("KICAD_TEST_BOARDS").unwrap().split(':').map(PathBuf::from) {
+    for path in crate::test_files::listed("KICAD_TEST_BOARDS").into_iter().map(PathBuf::from) {
         let mut doc = Document::open(&path).unwrap();
         let before = doc.text().unwrap();
         let all: Vec<_> = doc.drop_sites().unwrap().into_iter().map(|s| (s.id, s.pad)).collect();
@@ -136,7 +136,7 @@ fn teardrops_of_boards() {
 #[ignore = "the Blood engine with StageTeardrops, KICAD_TEST_BOARDS and KICAD_TEST_OUT"]
 fn teardrops_follow_edits() {
     let out = PathBuf::from(std::env::var_os("KICAD_TEST_OUT").unwrap());
-    for path in std::env::var("KICAD_TEST_BOARDS").unwrap().split(':').map(PathBuf::from) {
+    for path in crate::test_files::listed("KICAD_TEST_BOARDS").into_iter().map(PathBuf::from) {
         let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
         let mut doc = Document::open(&path).unwrap();
         let before = doc.text().unwrap();
@@ -185,7 +185,7 @@ fn outlines(doc: &mut Document) -> Vec<String> {
 #[ignore = "the Blood engine with StageTeardrops, and KICAD_TEST_BOARDS"]
 fn teardrops_follow_drags() {
     use crate::editors::tools::Way;
-    for path in std::env::var("KICAD_TEST_BOARDS").unwrap().split(':').map(PathBuf::from) {
+    for path in crate::test_files::listed("KICAD_TEST_BOARDS").into_iter().map(PathBuf::from) {
         let mut doc = Document::open(&path).unwrap();
         let out = std::env::var_os("KICAD_TEST_OUT").map(PathBuf::from);
         if out.is_none() {
@@ -234,4 +234,87 @@ fn teardrops_follow_drags() {
         }
         eprintln!("{}: {made:?} vias and tracks dragged, {changed} change teardrops, {} differ from a refill {odd:#?}", path.file_stem().unwrap().to_string_lossy(), odd.len());
     }
+}
+
+/// A via with a track on GND beside a pour of another net and one of its own.
+fn beside_a_pour(dir: &std::path::Path) -> Document {
+    let path = dir.join("drops.kicad_pcb");
+    let pour = |net: &str, x: f64, id: u32| format!(
+        r#"(zone (net "{net}") (layer "F.Cu") (uuid "00000000-0000-4000-8000-00000000000{id}") (hatch edge 0.5) (connect_pads (clearance 0.2)) (min_thickness 0.2) (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.3)) (polygon (pts (xy {x} 0) (xy {} 0) (xy {} 20) (xy {x} 20))))"#, x + 9., x + 9.);
+    fs::write(&path, format!(
+        r#"(kicad_pcb (version 20261031) (generator "pcbnew") (general (thickness 1.6)) (paper "A4")
+        (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+        (gr_rect (start -1 -1) (end 21 21) (stroke (width 0.1) (type solid)) (fill no) (layer "Edge.Cuts") (uuid "00000000-0000-4000-8000-000000000001"))
+        (via (at 5 10) (size 1.6) (drill 0.6) (layers "F.Cu" "B.Cu") (net "A") (uuid "00000000-0000-4000-8000-000000000002"))
+        (segment (start 5 10) (end 5 16) (width 0.2) (layer "F.Cu") (net "A") (uuid "00000000-0000-4000-8000-000000000003"))
+        {} {})"#, pour("GND", 0., 4), pour("A", 10., 5))).unwrap();
+    Document::open(&path).unwrap()
+}
+
+#[test]
+fn teardrops_and_the_refill_after_them_are_one_step() {
+    use crate::{editors::pane::finish_fill_onto, engine::steps::together};
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = beside_a_pour(dir.path());
+    let first = doc.start_fill().unwrap().run().unwrap();
+    doc.finish_fill(None, first).unwrap();
+    let start = doc.text().unwrap();
+    let pours = |doc: &mut Document| -> Vec<String> {
+        let b = node(&doc.text().unwrap());
+        b.all("zone").filter(|z| !is_drop(z)).map(|z| z.compact()).collect()
+    };
+    let old = pours(&mut doc);
+    let on = |doc: &mut Document| {
+        let sites = doc.drop_sites().unwrap().into_iter().map(|s| (s.id, s.pad)).collect();
+        let style = Style { on: true, length: 1., longest: 3., ..Style::default() };
+        together(|| doc.apply(&Edit::Teardrops { sites, change: Change::Usual(Box::new([style; 2])) })).unwrap();
+        doc.history().last_group()
+    };
+    let earlier = doc.history().last();
+    let joins = on(&mut doc);
+    assert!(joins.is_some() && pours(&mut doc) == old);
+    let fill = doc.start_fill().unwrap().run().unwrap();
+    finish_fill_onto(&mut doc, joins, None, fill).unwrap();
+    // The pour of the other net gives way, which the edit by itself does not see to.
+    assert!(pours(&mut doc) != old);
+    let filled = doc.text().unwrap();
+    let step = doc.history().last();
+    let back = |doc: &mut Document, redo: bool, step: Option<u64>| {
+        let mut n = 0;
+        while doc.history().at(redo) == step {
+            if redo { doc.redo().unwrap() } else { doc.undo().unwrap() }
+            n += 1;
+        }
+        n
+    };
+    assert_eq!(back(&mut doc, false, step), 2);
+    assert_eq!(doc.history().last(), earlier);
+    assert!(doc.text().unwrap() == start);
+    assert_eq!(back(&mut doc, true, step), 2);
+    assert!(doc.text().unwrap() == filled);
+    back(&mut doc, false, step);
+
+    // Undone while the zones are being filled: that fill is refused, and the edit can still be redone.
+    let joins = on(&mut doc).unwrap();
+    let step = doc.history().last();
+    let fill = doc.start_fill().unwrap().run().unwrap();
+    assert!(doc.history().at(true).is_none());
+    assert_eq!(back(&mut doc, false, step), 1);
+    assert_eq!(finish_fill_onto(&mut doc, Some(joins.clone()), None, fill).err().as_deref(), Some(crate::engine::FILL_STALE));
+    assert!(doc.history().at(true) == step);
+    assert_eq!(back(&mut doc, true, step), 1);
+    assert!(doc.history().at(true).is_none() && doc.history().last_group().as_ref() == Some(&joins));
+    back(&mut doc, false, step);
+
+    // With something else done meanwhile, the refill is a step of its own.
+    let joins = on(&mut doc);
+    let via = doc.find("00000000-0000-4000-8000-000000000003").unwrap();
+    doc.apply(&Edit::Move { ids: vec![via], delta: [0.5, 0.] }).unwrap();
+    let (moved, text) = (doc.history().last(), doc.text().unwrap());
+    let fill = doc.start_fill().unwrap().run().unwrap();
+    finish_fill_onto(&mut doc, joins.clone(), None, fill).unwrap();
+    let own = doc.history().last();
+    assert!(own != moved && doc.history().last_group() != joins);
+    assert_eq!(back(&mut doc, false, own), 1);
+    assert!(doc.history().last() == moved && doc.text().unwrap() == text);
 }

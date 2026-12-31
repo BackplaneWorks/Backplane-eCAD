@@ -1,8 +1,8 @@
 //! The strip above the canvas with the settings of the tool in hand: shapes and line widths, what
 //! a zone joins and how, what a rule area keeps out, track and via sizes.
 use crate::editors::arc_draw::ArcDraw;
-use crate::editors::tools::{GraphicKind, Keepout, Mode, NOTES, Plate, Tools, Way};
-use crate::engine::{LayerInfo, dimensions::Kind, length};
+use crate::editors::tools::{GraphicKind, Keepout, Mode, NOTES, Plate, Tools, ViaSpans, Way};
+use crate::engine::{LayerInfo, dimensions::Kind, LengthUnit, length_in};
 use crate::theme::{Theme, layer_color};
 use crate::ui::{Icon, icon, icon_button, tooltip};
 use gpui::{prelude::*, *};
@@ -38,6 +38,9 @@ pub enum Opt {
     Around(Way),
     PairsStay,
     RemoveLoops,
+    SquarePads,
+    /// The via that a change of layer makes.
+    Spans(ViaSpans),
     /// A zone covers this layer too.
     Also(String),
     /// One more layer without copper, from a list.
@@ -50,10 +53,8 @@ pub enum Opt {
     ClassSizes,
     /// The width comes from the track that a new one starts on.
     StartingWidth,
-    /// As long as the other half of the pair.
-    Partner,
-    /// Both halves of the pair at once.
-    Both,
+    /// What is made longer.
+    Tunes(crate::editors::tune::Kind),
     /// Copper zone or rule area.
     RuleArea(bool),
     NoTracks,
@@ -109,11 +110,10 @@ impl Opt {
             Text => "Text",
             Height => "Height",
             TrackWidth => "Track width",
-            Target => "Length",
-            BumpSpacing => "Spacing",
-            BumpHeight => "Height",
-            Partner => "Match the other half",
-            Both => "Both halves together",
+            Target => "Target",
+            BumpSpacing => "Min spacing",
+            BumpHeight => "Max amplitude",
+            Tunes(kind) => kind.label(),
             PairWidth => "Pair width",
             PairGap => "Pair gap",
             ViaSize => "Via size",
@@ -132,6 +132,8 @@ impl Opt {
             Around(_) => "Obstacles",
             PairsStay => "Keep pairs together",
             RemoveLoops => "Remove loops",
+            SquarePads => "Straight pad entry",
+            Spans(to) => to.label(),
             Also(_) => "Layers",
             Another => "Another layer",
             Solid => "Solid pads",
@@ -152,9 +154,9 @@ impl Opt {
             Width => &mut tools.graphic_width,
             Height => &mut tools.text_height,
             TrackWidth => &mut tools.rules.width,
-            Target => &mut tools.tune.target,
-            BumpSpacing => &mut tools.tune.spacing,
-            BumpHeight => &mut tools.tune.height,
+            Target => &mut tools.tune.now_mut().target,
+            BumpSpacing => &mut tools.tune.now_mut().spacing,
+            BumpHeight => &mut tools.tune.now_mut().most,
             PairWidth => &mut tools.rules.pair_width,
             PairGap => &mut tools.rules.pair_gap,
             ViaSize => &mut tools.rules.via_size,
@@ -170,15 +172,15 @@ impl Opt {
         self.size(&mut Tools::default()).is_some()
     }
     /// What it is set to, as the person would type it.
-    pub fn value(&self, tools: &mut Tools, mils: bool) -> String {
+    pub fn value(&self, tools: &mut Tools, unit: LengthUnit) -> String {
         if *self == Width && tools.layer == NOTES && tools.graphic_width == 0. {
             return "default".into();
         }
         if let Some(mm) = tools.running.filter(|_| *self == TrackWidth) {
-            return shown(mm, mils);
+            return shown(mm, unit);
         }
         if let Some(mm) = self.size(tools) {
-            return shown(*mm, mils);
+            return shown(*mm, unit);
         }
         match self {
             Layer => tools.layer.clone(),
@@ -189,12 +191,12 @@ impl Opt {
             _ => String::new(),
         }
     }
-    /// Take what was typed. Nothing changes when it makes no sense.
-    pub fn set(&self, tools: &mut Tools, value: &str) -> Result<(), String> {
+    /// Take what was typed, a bare size in `unit`. Nothing changes when it makes no sense.
+    pub fn set(&self, tools: &mut Tools, value: &str, unit: LengthUnit) -> Result<(), String> {
         let value = value.trim();
         // One of the board's own sizes: a via with its hole, a pair with its gap.
         if let (Some((size, other)), ViaSize | PairWidth) = (value.split_once('/'), self) {
-            let (size, other) = (length(size)?, length(other)?);
+            let (size, other) = (length_in(size, unit)?, length_in(other, unit)?);
             if size <= 0. || other <= 0. || *self == ViaSize && other >= size {
                 return Err("A via must be wider than its drill".into());
             }
@@ -211,8 +213,9 @@ impl Opt {
         if self.size(tools).is_some() {
             // A line on a sheet can be as wide as the project says.
             let own = *self == Width && tools.layer == NOTES;
-            let mm = if own && matches!(value, "" | "default") { 0. } else { length(value)? };
-            if mm < 0. || mm == 0. && !own && !matches!(self, Clearance | Target) {
+            let mm = if own && matches!(value, "" | "default") { 0. } else { length_in(value, unit)? };
+            let below = *self == Target && tools.tune.kind == crate::editors::tune::Kind::Skew;
+            if mm < 0. && !below || mm == 0. && !own && !matches!(self, Clearance | Target) {
                 return Err(format!("{} must be more than zero", self.label()));
             }
             let (size, drill) = (tools.rules.via_size, tools.rules.via_drill);
@@ -269,6 +272,8 @@ impl Opt {
             Around(way) => tools.way = *way,
             PairsStay => flip(&mut tools.alone),
             RemoveLoops => flip(&mut tools.keep_loops),
+            SquarePads => flip(&mut tools.square_pads),
+            Spans(to) => tools.via_spans = *to,
             ClassSizes => {
                 if *tools.mode() == Mode::Pair {
                     tools.own_pair_sizes = !tools.own_pair_sizes;
@@ -276,14 +281,7 @@ impl Opt {
                     tools.own_sizes = !tools.own_sizes;
                 }
             }
-            Partner => {
-                flip(&mut tools.tune.partner);
-                tools.tune.pair = false;
-            }
-            Both => {
-                flip(&mut tools.tune.pair);
-                tools.tune.partner = false;
-            }
+            Tunes(kind) => tools.tune.kind = *kind,
             Also(layer) if *layer == tools.layer => {
                 // The zone moves to another of its layers. It always has one.
                 if !tools.zone.layers.is_empty() {
@@ -325,10 +323,11 @@ impl Opt {
             ArcBy(by) => tools.arc_way() == *by,
             PairsStay => !tools.alone,
             RemoveLoops => !tools.keep_loops,
+            SquarePads => tools.square_pads,
+            Spans(to) => tools.via_spans == *to,
             ClassSizes => if *tools.mode() == Mode::Pair { !tools.own_pair_sizes } else { !tools.own_sizes },
             StartingWidth => tools.starting_width,
-            Partner => tools.tune.partner,
-            Both => tools.tune.pair,
+            Tunes(kind) => tools.tune.kind == *kind,
             Also(layer) => tools.layer == *layer || tools.zone.layers.contains(layer),
             Solid => tools.zone.solid,
             FillPolygon => tools.fill_polygon,
@@ -343,11 +342,14 @@ impl Opt {
     }
 }
 
-pub(super) fn shown(mm: f64, mils: bool) -> String {
-    let (n, unit) = if mils { (mm / 0.0254, "mil") } else { (mm, "mm") };
-    // Rounded to the nanometre KiCad stores, without trailing zeros.
-    let digits = if mils { 1e5 } else { 1e6 };
-    format!("{} {unit}", (n * digits).round() / digits)
+/// As the person would type it, with enough places to get the same nanometre back.
+pub(super) fn shown(mm: f64, unit: LengthUnit) -> String {
+    let (places, name) = match unit {
+        LengthUnit::Mm => (1e6, "mm"),
+        LengthUnit::Mil => (1e5, "mil"),
+        LengthUnit::In => (1e8, "in"),
+    };
+    format!("{} {name}", (mm / unit.mm() * places).round() / places)
 }
 
 /// The typed settings of the tool in hand, in the order Tab goes through them.
@@ -360,7 +362,6 @@ pub fn typed(tools: &Tools, board: bool) -> Vec<Opt> {
         Mode::Plate(Plate::Point, _) => vec![Layer],
         Mode::Dimension(_) => vec![Layer],
         Mode::Route => vec![TrackWidth, ViaSize, ViaDrill],
-        Mode::Tune if tools.tune.partner => vec![BumpSpacing, BumpHeight],
         Mode::Tune => vec![Target, BumpSpacing, BumpHeight],
         Mode::Pair => vec![PairWidth, PairGap, ViaSize, ViaDrill],
         Mode::Via => vec![ViaSize, ViaDrill],
@@ -387,7 +388,7 @@ pub fn render(
     tools: &mut Tools,
     layers: &[LayerInfo],
     board: bool,
-    mils: bool,
+    unit: LengthUnit,
     theme: &Theme,
     on: &OptCallback,
 ) -> Option<impl IntoElement + use<>> {
@@ -396,7 +397,7 @@ pub fn render(
         return None;
     }
     let values: Vec<_> = fields.into_iter().map(|o| {
-        let value = o.value(tools, mils);
+        let value = o.value(tools, unit);
         (if o == Net { crate::engine::net_shown(&value) } else { value }, o)
     }).collect();
     let tools = &*tools;
@@ -521,12 +522,29 @@ pub fn render(
         bar = bar.child(check(PairsStay, PairsStay.label().into(), tip.into(), None));
         let tip = "Remove redundant tracks when a new route connects the same points";
         bar = bar.child(check(RemoveLoops, RemoveLoops.label().into(), tip.into(), None));
+        if *tools.mode() == Mode::Route {
+            let tip = "Tracks leave and enter pads straight along the pad's own axes, and bend only once clear of the pad";
+            bar = bar.child(check(SquarePads, SquarePads.label().into(), tip.into(), None));
+        }
+        bar = bar.child(rule()).child(div().text_color(t.dim()).child("Via on layer change"));
+        for (to, tip) in [
+            (ViaSpans::Through, "A layer change while routing drops a through via"),
+            (ViaSpans::Board, "A layer change while routing drops the shortest via that this board has between both layers: from the microvia stacks of Board Setup and the vias already placed. Without one it is a through via"),
+            (ViaSpans::Smallest, "A layer change while routing drops a via between exactly the two layers: a microvia, blind or buried via"),
+        ] {
+            bar = bar.child(check(Spans(to), to.label().into(), tip.into(), None));
+        }
     }
     if *tools.mode() == Mode::Tune {
-        let tip = "Make the shorter half of a differential pair as long as the other";
-        bar = bar.child(check(Partner, Partner.label().into(), tip.into(), None));
-        let tip = "Make both halves of a differential pair longer, side by side";
-        bar = bar.child(check(Both, Both.label().into(), tip.into(), None)).child(rule());
+        use crate::editors::tune::Kind::{Pair, Single, Skew};
+        for (kind, tip) in [
+            (Single, "Make one track longer, until its net has the length"),
+            (Pair, "Make both tracks of a differential pair longer, side by side"),
+            (Skew, "Make one track of a differential pair longer, until it is as much longer than the other as the target says"),
+        ] {
+            bar = bar.child(check(Tunes(kind), kind.label().into(), tip.into(), None));
+        }
+        bar = bar.child(rule());
     }
     if *tools.mode() == Mode::Zone {
         let kinds = [
@@ -627,23 +645,36 @@ mod tests {
         for mode in [Mode::Zone, Mode::Route, Mode::Pair, Mode::Tune, Mode::Text("a".into()), Mode::Graphic(GraphicKind::Arc)] {
             tools.set_mode(mode);
             for o in typed(&tools, true) {
-                for mils in [false, true] {
-                    let was = o.value(&mut tools, mils);
-                    o.set(&mut tools, &was).unwrap();
-                    assert_eq!(o.value(&mut tools, mils), was, "{o:?}");
+                for unit in [LengthUnit::Mm, LengthUnit::Mil, LengthUnit::In] {
+                    let was = o.value(&mut tools, unit);
+                    o.set(&mut tools, &was, unit).unwrap();
+                    assert_eq!(o.value(&mut tools, unit), was, "{o:?}");
                 }
             }
         }
-        Width.set(&mut tools, "10 mil").unwrap();
-        assert_eq!(Width.value(&mut tools, false), "0.254 mm");
-        assert!(Width.set(&mut tools, "0").is_err());
-        assert!(Clearance.set(&mut tools, "0").is_ok());
-        assert!(ViaSize.set(&mut tools, "0.1").is_err());
-        ViaSize.set(&mut tools, "0.5 mm / 0.2 mm").unwrap();
+        for (unit, typed, mm) in [(LengthUnit::Mm, "1", 1.), (LengthUnit::Mil, "100", 2.54), (LengthUnit::In, "0.1", 2.54), (LengthUnit::In, "1 mm", 1.)] {
+            Width.set(&mut tools, typed, unit).unwrap();
+            assert_eq!(tools.graphic_width, mm, "{typed} {unit:?}");
+        }
+        // Shown in any unit, a size reads back to the nanometre.
+        for nm in (1..2_000_000).step_by(997) {
+            let mm = f64::from(nm) / 1e6;
+            for unit in [LengthUnit::Mm, LengthUnit::Mil, LengthUnit::In] {
+                assert_eq!(length_in(&shown(mm, unit), unit), Ok(mm), "{unit:?}");
+                let text = shown(mm, unit);
+                assert_eq!(length_in(text.split(' ').next().unwrap(), unit), Ok(mm), "bare {text}");
+            }
+        }
+        Width.set(&mut tools, "10 mil", LengthUnit::Mm).unwrap();
+        assert_eq!(Width.value(&mut tools, LengthUnit::Mm), "0.254 mm");
+        assert!(Width.set(&mut tools, "0", LengthUnit::Mm).is_err());
+        assert!(Clearance.set(&mut tools, "0", LengthUnit::Mm).is_ok());
+        assert!(ViaSize.set(&mut tools, "0.1", LengthUnit::Mm).is_err());
+        ViaSize.set(&mut tools, "0.5 mm / 0.2 mm", LengthUnit::Mm).unwrap();
         assert_eq!((tools.rules.via_size, tools.rules.via_drill), (0.5, 0.2));
-        assert!(ViaSize.set(&mut tools, "0.2 / 0.5").is_err());
-        assert!(Priority.set(&mut tools, "-1").is_err());
-        assert_eq!(Width.value(&mut tools, false), "0.254 mm");
+        assert!(ViaSize.set(&mut tools, "0.2 / 0.5", LengthUnit::Mm).is_err());
+        assert!(Priority.set(&mut tools, "-1", LengthUnit::Mm).is_err());
+        assert_eq!(Width.value(&mut tools, LengthUnit::Mm), "0.254 mm");
     }
 
     #[test]
@@ -667,10 +698,10 @@ mod tests {
         tools.set_mode(Mode::Zone);
         assert!(!Another.press(&mut tools));
         assert_eq!(other_layers(&tools, &layers), ["B.SilkS", "User.1", "User.2"]);
-        Another.set(&mut tools, "User.2").unwrap();
-        Another.set(&mut tools, "User.2").unwrap();
-        Another.set(&mut tools, "F.SilkS").unwrap();
-        Another.set(&mut tools, "").unwrap();
+        Another.set(&mut tools, "User.2", LengthUnit::Mm).unwrap();
+        Another.set(&mut tools, "User.2", LengthUnit::Mm).unwrap();
+        Another.set(&mut tools, "F.SilkS", LengthUnit::Mm).unwrap();
+        Another.set(&mut tools, "", LengthUnit::Mm).unwrap();
         assert_eq!((tools.layer.as_str(), tools.zone.layers.clone()), ("F.SilkS", vec!["User.2".to_owned()]));
         assert_eq!(other_layers(&tools, &layers), ["B.SilkS", "User.1"]);
     }

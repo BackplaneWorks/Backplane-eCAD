@@ -31,13 +31,13 @@ impl Sizes {
 
 impl KicadBloodPane {
     pub(super) fn ask_sizes(&mut self) -> Result<(), String> {
-        let mils = self.ui.status_bar.use_mils;
+        let unit = self.ui.status_bar.unit();
         let tools = &mut self.board()?.0.tools;
         if !matches!(tools.mode(), Mode::Route | Mode::Pair | Mode::Via) {
             return Err("Take the tool for tracks or vias first".into());
         }
         let Some(first) = tool_options::typed(tools, true).into_iter().next() else { return Ok(()) };
-        let (value, before) = (first.value(tools, mils), Sizes::of(tools));
+        let (value, before) = (first.value(tools, unit), Sizes::of(tools));
         self.ask(Ask::Option(first), value);
         self.sizes_before = Some(before);
         Ok(())
@@ -71,8 +71,8 @@ mod tests {
             let mut t = Tools::default();
             t.running = Some(0.6);
             let before = Sizes::of(&t);
-            Opt::TrackWidth.set(&mut t, typed).unwrap();
-            Opt::ViaSize.set(&mut t, "0.9").unwrap();
+            Opt::TrackWidth.set(&mut t, typed, crate::engine::LengthUnit::Mm).unwrap();
+            Opt::ViaSize.set(&mut t, "0.9", crate::engine::LengthUnit::Mm).unwrap();
             assert!(t.own_sizes && t.running.is_none() && t.rules.via_size == 0.9);
             before.put_back(&mut t);
             assert_eq!(Sizes::of(&t), before);
@@ -89,7 +89,7 @@ mod tests {
             t.rules.pair_width = 0.15;
             t.rules.pair_gap = 0.18;
             let before = Sizes::of(&t);
-            Opt::PairWidth.set(&mut t, "0.22/0.25").unwrap();
+            Opt::PairWidth.set(&mut t, "0.22/0.25", crate::engine::LengthUnit::Mm).unwrap();
             assert!(t.own_pair_sizes);
             assert_eq!(t.own_sizes, init_own);
             before.put_back(&mut t);

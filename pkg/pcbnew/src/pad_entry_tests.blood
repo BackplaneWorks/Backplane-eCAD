@@ -1,0 +1,109 @@
+namespace pcbnew.router
+
+priv fn pads_board(deg: str,more: str = "") -> str {
+    let text = r#"(kicad_pcb (version 20261031) (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        (net 0 "") (net 1 "A") (net 2 "B")
+        (footprint "L:R" (layer "F.Cu") (uuid "f") (at 10 10)
+            (pad "1" smd rect (at 0 0 DEG) (size 2 1) (layers "F.Cu") (net 1 "A") (uuid "p"))
+            (pad "2" smd rect (at 10 6 DEG) (size 2 1) (layers "F.Cu") (net 1 "A") (uuid "q")))"#
+    let turned = text.replace("DEG",deg)
+    "${turned}${more})"
+}
+
+priv fn padded(text: str,points: Vec<Point>,ends: PadEnds) -> Option<Vec<Point>> {
+    let b = pcbnew.board.parse(text) catch { _ => return .None }
+    let idx = board_index(b,BoardLimits { copper: 100000, edge: 200000, hole: 150000 })
+    let net = (b.net_ids.lookup("A") ?? 0).to_i64()
+    let trace = Trace { net,width:200000,layers:1 }
+    let path: Vec<Segment> = []
+    for i in 1..points.len() { path.push(Segment { a:points[i-1],b:points[i],trace }) }
+    let .Some(found) = enter_pads(mut b,idx,path,ends) else { return .None }
+    .Some(vertices(found.path))
+}
+
+test "a track leaves and enters pads along their axes and bends once past the edge" {
+    let both = PadEnds { leaves:true,enters:true,colliding:true }
+    // Straight up to the second pad's row and into it from the left; the diagonal starts a width past the edge.
+    let line: Vec<Point> = [pt(10000000,10000000),pt(16000000,16000000),pt(20000000,16000000)]
+    let got = padded(pads_board("0"),line,both) ?? []
+    assert got.len() >= 4
+    assert got[0] == line[0] && got[got.len()-1] == line[2]
+    let out = got[1]
+    assert out == pt(11200000,10000000) || (out.y == 10000000 && out.x > 11200000) || (out.x == 10000000 && out.y >= 10700000)
+    // A line that is clean at both ends stays.
+    let clean = [pt(10000000,10000000),pt(14000000,10000000),pt(20000000,16000000)]
+    let kept = padded(pads_board("0"),[clean[0],clean[1],pt(18000000,14000000),pt(18000000,16000000),clean[2]],both)
+    assert kept is .None
+    // Only the end that is asked for changes.
+    let start = padded(pads_board("0"),line,PadEnds { leaves:true,colliding:true }) ?? []
+    assert start.len() >= 3 && start[start.len()-1] == line[2]
+    assert start[1].x == line[0].x || start[1].y == line[0].y
+    assert padded(pads_board("0"),line,PadEnds { enters:true,colliding:true }) is .None
+}
+
+test "a turned pad is left along its own axes" {
+    let line: Vec<Point> = [pt(10000000,10000000),pt(17000000,3000000)]
+    let got = padded(pads_board("30"),line,PadEnds { leaves:true,colliding:true }) ?? []
+    assert got.len() >= 3
+    let dx = (got[1].x-got[0].x).to_f64()
+    let dy = (got[1].y-got[0].y).to_f64()
+    // Counterclockwise as the board is seen, with y going down: 1.2 mm along or 0.7 mm across.
+    let along = std.f64.sqrt(dx*dx+dy*dy)
+    let turn = pcbnew.geom.sin_cos(30.0)
+    let side = (dx*turn.0+dy*turn.1)/along
+    let front = (dx*turn.1-dy*turn.0)/along
+    assert (front*front > 0.999999 && along > 1199990.0) || (side*side > 0.999999 && along > 699990.0)
+}
+
+test "where something is in the way of one exit another is taken, or none" {
+    let line: Vec<Point> = [pt(10000000,10000000),pt(16000000,16000000)]
+    let ends = PadEnds { leaves:true }
+    let free = padded(pads_board("0"),line,ends) ?? []
+    assert free.len() >= 3
+    // A track of another net right across the exit that was the best.
+    let x = free[1].x
+    let y = free[1].y
+    let over = if y == 10000000 { "(start 11.3 8) (end 11.3 10.6)" } else { "(start 8 10.75) (end 10.4 10.75)" }
+    let text = pads_board("0",r#"(segment PLACE (width 0.2) (layer "F.Cu") (net 2) (uuid "t"))"#.replace("PLACE",over))
+    let other = padded(text,line,ends)
+    if other is .Some(way) { assert way[1] != pt(x,y) }
+    // Walled in on all sides nothing changes, unless it may collide.
+    let wall = ""
+    let k: i64 = 0
+    for s in ["(start 8 8.8) (end 12 8.8)","(start 8 11.2) (end 12 11.2)","(start 8.4 8.8) (end 8.4 11.2)","(start 11.6 8.8) (end 11.6 11.2)"] {
+        k += 1
+        wall.push(r#"(segment PLACE (width 0.7) (layer "F.Cu") (net 2) (uuid "wK"))"#.replace("PLACE",s).replace("K","${k}"))
+    }
+    assert padded(pads_board("0",wall),line,ends) is .None
+    assert padded(pads_board("0",wall),line,PadEnds { leaves:true,colliding:true }) is .Some(_)
+}
+
+test "round corners stay round behind the straight exit" {
+    let b = pcbnew.board.parse(pads_board("0"))?
+    let idx = board_index(b,BoardLimits { copper: 100000, edge: 200000, hole: 150000 })
+    let trace = Trace { net:b.net_ids.get("A")?.to_i64(),width:200000,layers:1 }
+    let path: Vec<Segment> = [Segment { a:pt(10000000,10000000),b:pt(13000000,15000000),trace }]
+    let ends = PadEnds { leaves:true,colliding:true,round:true }
+    let .Some(got) = enter_pads(mut b,idx,path,ends) else {
+        assert false
+        return
+    }
+    assert got.arcs.len() > 0 && got.path.len() < 6
+    for arc in got.arcs {
+        let named = false
+        for s in got.path { if s.a == arc.a && s.b == arc.b { named = true } }
+        assert named
+    }
+    // The arcs of what is left alone come back as they were.
+    ends.arcs = got.arcs.clone()
+    assert enter_pads(mut b,idx,got.path,ends) is .None
+}
+
+test "the pads are asked for in the query for hits" {
+    let b = pcbnew.board.parse(pads_board("0"))?
+    let input = r#"{"net":"A","copper":100000,"edge":100000,"hole":100000,"path":[{"a":{"x":10000000,"y":10000000},"b":{"x":16000000,"y":16000000},"trace":{"net":0,"width":200000,"layers":1}}],"pads":{"leaves":true,"colliding":true}}"#
+    let got = board_preview(mut b,false,input)? ?? ""
+    assert got.contains(r#""path":"#) && got.contains(r#""arcs":[]"#)
+    assert board_preview(mut b,true,input)? is .None
+    assert board_preview(mut b,false,input.replace(r#""leaves":true"#,r#""leaves":false"#))? == .Some("null")
+}

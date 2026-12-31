@@ -11,7 +11,7 @@ No case names a file that is there, so nothing is written.
 import concurrent.futures as cf, json, os, re, subprocess, sys, tempfile
 from pathlib import Path
 
-ORACLE = os.environ.get("KICAD_CLI") or str(Path.home() / ".backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli")
+ORACLE = os.environ.get("KICAD_CLI") or str(Path.home() / ".backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5/bin/kicad-cli")
 ENV = {k: v for k, v in os.environ.items() if k != "BLOOD_KICAD_BRIDGE"}
 TMP = tempfile.mkdtemp(prefix="usage_")
 

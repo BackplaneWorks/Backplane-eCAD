@@ -395,3 +395,100 @@ priv fn filter_words(text: str) -> str {
     }
     out
 }
+
+/// The sheets, nets and pins of an s-expression netlist, a line each.
+priv fn nets_told(text: str) -> Vec<str> fails { kicad_sexpr.Bad } {
+    let f = Sheetfile { src: text.clone(), nodes: kicad_sexpr.parse(text)? }
+    let out: Vec<str> = []
+    for i in f.args(0) {
+        if f.is(i, "design") { for k in f.args(i) { if f.is(k, "sheet") { out.push("sheet ${f.value(k, "name")} ${f.value(k, "tstamps")}") } } }
+        if !f.is(i, "nets") { continue }
+        for k in f.args(i) {
+            out.push("net ${f.value(k, "name")}")
+            for p in f.args(k) { if f.is(p, "node") { out.push("pin ${f.value(p, "ref")} ${f.value(p, "pin")}") } }
+        }
+    }
+    out
+}
+
+test "the short netlist has the sheets, nets and pins of the whole one" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("/p/L.pretty")?
+        std.sys.write_text("/p/fp-lib-table", r#"(fp_lib_table (version 7) (lib (name "L")(type "KiCad")(uri "${KIPRJMOD}/L.pretty")(options "")(descr "")))"#)?
+        std.sys.write_text("/p/L.pretty/OnePad.kicad_mod", "(footprint \"OnePad\" (pad \"1\" smd rect (at 0 0) (size 1 1) (layers \"F.Cu\")))")?
+        std.sys.write_text("/p/t.kicad_pro", "{\"meta\":{\"filename\":\"t.kicad_pro\",\"version\":1}}")?
+        let part = r#"(symbol (lib_id "a:R") (at XX 25.4 0) (unit 1) (in_bom yes) (on_board BOARD) (uuid "00000000-0000-4000-8000-0000000000ID")
+    (property "Reference" "REF" (at 0 0 0)) (property "Value" "1k" (at 0 0 0)) (property "Footprint" "FOOT" (at 0 0 0)) (property "Spice_Model" "1k" (at 0 0 0))
+    (instances (project "t" (path "/00000000-0000-4000-8000-000000000001/00000000-0000-4000-8000-000000000002" (reference "REF") (unit 1)))))"#
+        let head = r#"(kicad_sch (version 20260306) (generator "eeschema") (uuid "00000000-0000-4000-8000-00000000000N")
+  (lib_symbols (symbol "a:R" (in_bom yes) (on_board yes) (property "Reference" "R" (at 0 0 0)) (property "Value" "1k" (at 0 0 0))
+    (symbol "R_1_1" (pin passive line (at 0 3.81 270) (length 1.27) (name "~") (number "[1,5]")) (pin passive line (at 0 -3.81 90) (length 1.27) (name "~") (number "2")))))"#
+        let r1 = part.replace("XX", "25.4").replace("ID", "11").replace("REF", "R1").replace("BOARD", "yes").replace("FOOT", "L:OnePad")
+        let r2 = part.replace("XX", "50.8").replace("ID", "12").replace("REF", "R2").replace("BOARD", "no").replace("FOOT", "")
+        let r3 = part.replace("XX", "76.2").replace("ID", "13").replace("REF", "R3").replace("BOARD", "yes").replace("FOOT", "")
+        let inside = "${head.replace("00N", "003")} $r1 $r2 $r3 (wire (pts (xy 25.4 21.59) (xy 76.2 21.59)) (uuid \"00000000-0000-4000-8000-000000000021\")) (label \"A \\\"B\\\\\" (at 25.4 21.59 0) (uuid \"00000000-0000-4000-8000-000000000022\")))"
+        let top = "${head.replace("00N", "001")} (sheet (at 10 10) (size 20 20) (uuid \"00000000-0000-4000-8000-000000000002\") (property \"Sheetname\" \"in/out\" (at 0 0 0)) (property \"Sheetfile\" \"c.kicad_sch\" (at 0 0 0))))"
+        std.sys.write_text("/p/t.kicad_sch", top)?
+        let open: Map<str, str> = Map.new()
+        open.insert("/p/c.kicad_sch", inside)
+        let home = eeschema.erc.LibraryHome.new("", "")
+        let whole = std.json.Value.parse("{${netlist_reply_with_home("/p/t.kicad_sch", open, home)?}}")?
+        let short = std.json.Value.parse("{${nets_reply_with_home("/p/t.kicad_sch", open, home)?}}")?
+        let all = nets_told((whole.get("netlist") ?? .Null).as_str() ?? "")?
+        let text = (short.get("netlist") ?? .Null).as_str() ?? ""
+        assert nets_told(text)? == all
+        assert all.contains("sheet /in/out/ /00000000-0000-4000-8000-000000000002/")
+        assert all.contains("pin R1 1") && all.contains("pin R3 2") && !all.contains("pin R1 2") && !all.any({ l => l.starts_with("pin R2") })
+        assert !text.contains("comp") && !text.contains("libparts")
+    }
+}
+
+test "the short netlist tells pins apart that have one reference and number" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Env.Empty } {
+        let id = "00000000-0000-4000-8000-0000000000"
+        std.sys.write_text("/t.kicad_pro", "{\"meta\":{\"filename\":\"t.kicad_pro\",\"version\":1}}")?
+        let head = r#"(kicad_sch (version 20260306) (generator "eeschema") (uuid "ID01")
+  (lib_symbols (symbol "a:R" (in_bom yes) (on_board yes) (property "Reference" "R" (at 0 0 0)) (property "Value" "1k" (at 0 0 0))
+    (pin_maps (pin_map "turned" (entry "1" "2") (entry "2" "1")))
+    (symbol "R_1_1" (pin passive line (at 0 3.81 270) (length 1.27) (name "~") (number "1")) (pin passive line (at 0 -3.81 90) (length 1.27) (name "~") (number "2")))))"#
+        let part = r#"(symbol (lib_id "a:R") (at XX 25.4 0) (unit 1) (in_bom yes) (on_board yes) (uuid "IDNN") MAP
+    (property "Reference" "REF" (at 0 0 0)) (property "Value" "1k" (at 0 0 0)) (instances (project "t" (path "/ID01" (reference "REF") (unit 1)))))
+  (label "TOPNN" (at XX 21.59 0) (uuid "ID3NN")) (label "LOWNN" (at XX 29.21 0) (uuid "ID4NN"))"#
+        let one = part.replace("XX", "25.4").replace("NN", "11").replace("MAP", "")
+        let two = part.replace("XX", "50.8").replace("NN", "12").replace("MAP", "")
+        let turned = part.replace("XX", "76.2").replace("NN", "13").replace("REF", "R3").replace("MAP", "(pin_map_override (mode named_map) (map \"turned\"))")
+        let home = eeschema.erc.LibraryHome.new("", "")
+        let cases: Vec<(str, str, u64)> = [("R1", "R2", 2), ("R1", "R1", 4)]
+        for (first, second, told) in cases {
+            std.sys.write_text("/t.kicad_sch", "$head ${one.replace("REF", first)} ${two.replace("REF", second)} $turned)".replace("ID", id))?
+            let short = std.json.Value.parse("{${nets_reply_with_home("/t.kicad_sch", Map.new(), home)?}}")?
+            let text = (short.get("netlist") ?? .Null).as_str() ?? ""
+            // R3's pins are always on the pads that the other's number says.
+            assert text.contains("(name \"/TOP13\") (node (ref \"R3\") (pin \"2\")) (on \"/${id}01/${id}13\" \"1\")")
+            assert text.contains("(on \"/${id}01/${id}13\" \"2\")")
+            assert text.split("(on ").len() == told + 1
+        }
+    }
+}
+
+test "the short netlist tells apart what two top sheets share" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Env.Empty } {
+        let id = "00000000-0000-4000-8000-0000000000"
+        std.sys.write_text("/t.kicad_pro", r#"{"meta":{"filename":"t.kicad_pro","version":1},"schematic":{"top_level_sheets":[{"filename":"t.kicad_sch","name":"t","uuid":"ID01"},{"filename":"v.kicad_sch","name":"v","uuid":"ID02"}]}}"#.replace("ID", id))?
+        let top = r#"(kicad_sch (version 20260306) (generator "eeschema") (uuid "IDNN") (lib_symbols)
+  (sheet (at 76.2 76.2) (size 25.4 20.32) (uuid "ID90") (property "Sheetname" "S" (at 0 0 0)) (property "Sheetfile" "c.kicad_sch" (at 0 0 0)) (pin "IN" input (at 76.2 81.28 180) (uuid "ID91")))
+  (label "NET" (at 76.2 81.28 0) (uuid "ID92")))"#
+        std.sys.write_text("/t.kicad_sch", top.replace("NN", "01").replace("NET", "FIRST").replace("ID", id))?
+        std.sys.write_text("/v.kicad_sch", top.replace("NN", "02").replace("NET", "SECOND").replace("ID", id))?
+        std.sys.write_text("/c.kicad_sch", r#"(kicad_sch (version 20260306) (generator "eeschema") (uuid "ID03")
+  (lib_symbols (symbol "a:R" (in_bom yes) (on_board yes) (property "Reference" "R" (at 0 0 0)) (property "Value" "1k" (at 0 0 0))
+    (symbol "R_1_1" (pin passive line (at 0 3.81 270) (length 1.27) (name "~") (number "1")))))
+  (symbol (lib_id "a:R") (at 25.4 25.4 0) (unit 1) (in_bom yes) (on_board yes) (uuid "ID11") (property "Reference" "R?" (at 0 0 0)) (property "Value" "1k" (at 0 0 0))
+    (instances (project "t" (path "/ID01/ID90" (reference "R?") (unit 1)) (path "/ID02/ID90" (reference "R?") (unit 1)))))
+  (hierarchical_label "IN" (shape input) (at 25.4 21.59 0) (uuid "ID12")))"#.replace("ID", id))?
+        let short = std.json.Value.parse("{${nets_reply_with_home("/t.kicad_sch", Map.new(), eeschema.erc.LibraryHome.new("", ""))?}}")?
+        let text = (short.get("netlist") ?? .Null).as_str() ?? ""
+        // The last one is found by the reference, and the other by its own path.
+        assert text.contains("(on \"/${id}01/${id}90/${id}11\" \"1\")") != text.contains("(on \"/${id}02/${id}90/${id}11\" \"1\")")
+    }
+}

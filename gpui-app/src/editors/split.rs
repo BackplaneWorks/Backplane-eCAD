@@ -265,7 +265,12 @@ pub fn guest_file(path: &Path) -> Option<PathBuf> {
     })
 }
 /// `None` for a file that no guest shows.
-pub(super) fn guest(path: &Path, theme: Theme, cx: &mut Context<KicadBloodPane>) -> Option<Result<Rc<dyn Guest>, String>> {
+pub(super) fn guest(
+    path: &Path,
+    theme: Theme,
+    unit: crate::engine::LengthUnit,
+    cx: &mut Context<KicadBloodPane>,
+) -> Option<Result<Rc<dyn Guest>, String>> {
     if !for_guest(path) {
         return None;
     }
@@ -282,7 +287,10 @@ pub(super) fn guest(path: &Path, theme: Theme, cx: &mut Context<KicadBloodPane>)
             Ok(view) => view,
             Err(e) => return Some(Err(format!("{}: {e}", path.display()))),
         };
-        view.update(cx, |v, cx| v.set_theme(theme, cx));
+        view.update(cx, |v, cx| {
+            v.set_theme(theme, cx);
+            v.set_unit(unit, cx);
+        });
         cx.subscribe(&view, move |this, _, _: &WksEditorEvent, cx| {
             this.project_written(cx);
         })
@@ -295,7 +303,10 @@ pub(super) fn guest(path: &Path, theme: Theme, cx: &mut Context<KicadBloodPane>)
             Ok(view) => view,
             Err(e) => return Some(Err(format!("{}: {e}", path.display()))),
         };
-        view.update(cx, |v, cx| v.set_theme(theme, cx));
+        view.update(cx, |v, cx| {
+            v.set_theme(theme, cx);
+            v.set_unit(unit, cx);
+        });
         let id = view.entity_id();
         cx.subscribe(&view, move |this, _, GerbViewEvent::Open { path, beside }: &GerbViewEvent, cx| {
             this.open_from(id, path.clone(), *beside, cx);
@@ -311,6 +322,7 @@ pub(super) fn guest(path: &Path, theme: Theme, cx: &mut Context<KicadBloodPane>)
         };
         view.update(cx, |v, cx| {
             v.set_theme(theme, cx);
+            v.set_unit(unit, cx);
             v.set_unsaved(Rc::new(|_| crate::engine::unsaved_files()));
         });
         let id = view.entity_id();
@@ -327,7 +339,10 @@ pub(super) fn guest(path: &Path, theme: Theme, cx: &mut Context<KicadBloodPane>)
         Err(e) => return Some(Err(format!("{}: {e}", path.display()))),
     };
     let view = cx.new(|cx| AssemblyView::of(editor, cx));
-    view.update(cx, |v, cx| v.set_theme(theme, cx));
+    view.update(cx, |v, cx| {
+        v.set_theme(theme, cx);
+        v.set_unit(unit, cx);
+    });
     let id = view.entity_id();
     cx.subscribe(&view, move |this, _, event: &AssemblyEvent, cx| match event {
         AssemblyEvent::Open { path, beside } => this.open_from(id, path.clone(), *beside, cx),
@@ -363,11 +378,14 @@ pub struct Group {
     pub main: WeakEntity<KicadBloodPane>,
     layout: RefCell<Node>,
     watching_main: Cell<bool>,
+    closed: RefCell<Option<gpui::Subscription>>,
     /// Every editor, the main one included.
     editors: RefCell<Vec<WeakEntity<KicadBloodPane>>>,
     /// The pane the person is in.
     pub active: Cell<EntityId>,
     dragged: RefCell<Option<Rc<Cut>>>,
+    /// How often a host has selected something in a schematic of these.
+    pub asked: Cell<u64>,
     /// Goes up when sheets were added, renamed or taken away.
     pub sheets: Cell<u64>,
     /// The comment key asks for a note here, as no host does.
@@ -384,6 +402,44 @@ pub struct Group {
     guest_order: RefCell<Vec<EntityId>>,
     /// Set once `Close(FK_UNKNOWN)` commits to exiting so every pane refuses queued or deferred IPC requests.
     pub exiting: Cell<bool>,
+    /// The window that the main pane was last drawn in. A host may move it to another.
+    home: Cell<Option<AnyWindowHandle>>,
+    /// Further windows of the system, each with panes of its own.
+    windows: RefCell<Vec<Rc<Apart>>>,
+    /// Editors that a host draws in windows of its own. They are in no layout, and their windows are not closed here.
+    hosted: RefCell<Vec<(Entity<KicadBloodPane>, AnyWindowHandle)>>,
+    /// Those of them that are being taken back.
+    pub(super) docking: RefCell<std::collections::HashSet<EntityId>>,
+}
+
+/// How long a main pane whose window closed may take to be drawn in another.
+const MOVING: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// A window beside the one the main pane is in.
+pub struct Apart {
+    pub handle: AnyWindowHandle,
+    layout: RefCell<Node>,
+    /// The person closes the window, and with it one pane after the other.
+    closing: Cell<bool>,
+}
+impl Apart {
+    fn has(&self, id: EntityId) -> bool {
+        self.leaves().iter().any(|l| id_of(l) == Some(id))
+    }
+    pub fn leaves(&self) -> Vec<Leaf> {
+        let layout = self.layout.borrow();
+        let mut all = vec![];
+        layout.leaves(&mut all);
+        all.into_iter().cloned().collect()
+    }
+}
+/// `None` for the main pane.
+fn id_of(leaf: &Leaf) -> Option<EntityId> {
+    match leaf {
+        Leaf::Main => None,
+        Leaf::Editor(pane) => Some(pane.entity_id()),
+        Leaf::Guest(guest) => Some(guest.id()),
+    }
 }
 
 impl Node {
@@ -432,7 +488,9 @@ impl Group {
             main,
             layout: RefCell::new(Node::Leaf(Leaf::Main)),
             watching_main: Cell::new(false),
+            closed: RefCell::new(None),
             dragged: RefCell::default(),
+            asked: Cell::new(0),
             sheets: Cell::new(0),
             notes: Cell::new(false),
             chrome: Cell::new(crate::nng::chrome::Chrome::default()),
@@ -441,6 +499,10 @@ impl Group {
             parked_em_sims: RefCell::new(Vec::new()),
             guest_order: RefCell::new(Vec::new()),
             exiting: Cell::new(false),
+            home: Cell::new(None),
+            windows: RefCell::default(),
+            hosted: RefCell::default(),
+            docking: RefCell::default(),
         })
     }
     fn remember_guest_order(&self, id: EntityId) {
@@ -529,22 +591,188 @@ impl Group {
         }
     }
     fn id(&self, leaf: &Leaf) -> EntityId {
-        match leaf {
-            Leaf::Main => self.main.entity_id(),
-            Leaf::Editor(pane) => pane.entity_id(),
-            Leaf::Guest(guest) => guest.id(),
-        }
+        id_of(leaf).unwrap_or(self.main.entity_id())
     }
-    pub fn leaves(&self) -> Vec<Leaf> {
+    /// The panes in the main pane's window.
+    pub(super) fn leaves_at_home(&self) -> Vec<Leaf> {
         let layout = self.layout.borrow();
         let mut all = vec![];
         layout.leaves(&mut all);
         all.into_iter().cloned().collect()
     }
-    /// More than one pane.
-    pub fn is_split(&self) -> bool {
-        matches!(*self.layout.borrow(), Node::Cut(..)) || !self.shows(self.main.entity_id())
+    /// The panes of all windows, those of the main one first.
+    pub fn leaves(&self) -> Vec<Leaf> {
+        let mut all = self.leaves_at_home();
+        all.extend(self.windows.borrow().iter().flat_map(|w| w.leaves()));
+        all
     }
+    /// More than one pane, in one window or several.
+    pub fn is_split(&self) -> bool {
+        self.is_cut() || !self.windows.borrow().is_empty()
+    }
+    /// The main pane shares its window, or left it to others.
+    pub fn is_cut(&self) -> bool {
+        !matches!(*self.layout.borrow(), Node::Leaf(Leaf::Main))
+    }
+    /// Whether this pane can be closed: not the main one when it is all that its window shows.
+    pub fn may_go(&self, id: EntityId) -> bool {
+        self.is_cut() || self.apart(id).is_some()
+    }
+
+    // Windows
+
+    fn apart(&self, id: EntityId) -> Option<Rc<Apart>> {
+        self.windows.borrow().iter().find(|w| w.has(id)).cloned()
+    }
+    pub fn is_apart(&self, id: EntityId) -> bool {
+        self.apart(id).is_some()
+    }
+    /// Whether another pane is beside this one in its window.
+    pub fn has_beside(&self, id: EntityId) -> bool {
+        match self.apart(id) {
+            Some(apart) => matches!(*apart.layout.borrow(), Node::Cut(..)),
+            None => self.is_cut() && !self.is_hosted(id),
+        }
+    }
+    /// An editor that the host draws in this window.
+    pub(super) fn put_hosted(self: &Rc<Self>, pane: Entity<KicadBloodPane>, window: AnyWindowHandle, cx: &mut App) {
+        self.join(&Leaf::Editor(pane.clone()), cx);
+        self.active.set(pane.entity_id());
+        self.hosted.borrow_mut().push((pane, window));
+    }
+    /// The host no longer draws it. It leaves the group unless it is put beside another now.
+    pub(super) fn take_hosted(&self, id: EntityId, cx: &mut App) -> Option<Entity<KicadBloodPane>> {
+        let at = self.hosted.borrow().iter().position(|(p, _)| p.entity_id() == id)?;
+        let (pane, _) = self.hosted.borrow_mut().remove(at);
+        self.editors.borrow_mut().retain(|p| p.entity_id() != id);
+        if self.active.get() == id {
+            self.active.set(self.id(&self.leaves_at_home()[0]));
+        }
+        cx.notify(self.main.entity_id());
+        Some(pane)
+    }
+    /// The editors in windows of the host.
+    pub fn hosted(&self) -> Vec<Entity<KicadBloodPane>> {
+        self.hosted.borrow().iter().map(|(p, _)| p.clone()).collect()
+    }
+    pub fn is_hosted(&self, id: EntityId) -> bool {
+        self.hosted.borrow().iter().any(|(p, _)| p.entity_id() == id)
+    }
+    pub fn windows(&self) -> Vec<Rc<Apart>> {
+        self.windows.borrow().clone()
+    }
+    pub fn home(&self) -> Option<AnyWindowHandle> {
+        self.home.get()
+    }
+    pub(super) fn drawn_in(&self, window: &Window) {
+        self.home.set(Some(window.window_handle()));
+    }
+    /// Does something with the window that a pane is in, once this one is free.
+    pub fn in_window_of(&self, id: EntityId, window: &Window, cx: &mut App, then: impl FnOnce(&mut Window, &mut App) + 'static) {
+        match self.window_of(id) {
+            Some(there) if there != window.window_handle() => cx.defer(move |cx| {
+                if there.update(cx, |_, window, cx| then(window, cx)).is_err() {
+                    log::warn!("The window of a pane has closed");
+                }
+            }),
+            _ => window.defer(cx, then),
+        }
+    }
+    fn window_of(&self, id: EntityId) -> Option<AnyWindowHandle> {
+        let hosted = self.hosted.borrow().iter().find(|(p, _)| p.entity_id() == id).map(|(_, w)| *w);
+        hosted.or_else(|| self.apart(id).map(|w| w.handle)).or_else(|| self.home.get())
+    }
+    /// Takes a window that is being made in, with its first pane.
+    pub(super) fn add_window(self: &Rc<Self>, handle: AnyWindowHandle, first: Leaf, cx: &mut App) -> Rc<Apart> {
+        self.join(&first, cx);
+        self.active.set(self.id(&first));
+        let new = Rc::new(Apart { handle, layout: RefCell::new(Node::Leaf(first)), closing: Cell::new(false) });
+        self.windows.borrow_mut().push(new.clone());
+        cx.notify(self.main.entity_id());
+        new
+    }
+    /// The person closes a window. Its panes ask about their changes one after another, and it goes with the last.
+    pub(super) fn close_window(self: &Rc<Self>, apart: &Rc<Apart>, cx: &mut App) {
+        apart.closing.set(true);
+        self.close_next(apart.clone(), cx);
+    }
+    fn close_next(&self, apart: Rc<Apart>, cx: &mut App) {
+        let main = self.main.clone();
+        cx.defer(move |cx| {
+            let Some(id) = apart.leaves().first().and_then(id_of) else { return };
+            let _ = apart.handle.update(cx, |_, window, cx| main.update(cx, |p, cx| p.close_leaf(id, window, cx)));
+        });
+    }
+    /// The person keeps a pane that was to close.
+    pub(super) fn stay(&self) {
+        self.windows.borrow().iter().for_each(|w| w.closing.set(false));
+    }
+    /// The panes and windows go with the main pane, which they hold by this group, and with the window it is in:
+    /// something else may still hold the pane then.
+    fn watch_main(self: &Rc<Self>, cx: &mut App) {
+        if self.watching_main.replace(true) {
+            return;
+        }
+        let Some(main) = self.main.upgrade() else { return };
+        let group = Rc::downgrade(self);
+        cx.observe_release(&main, move |_, cx| {
+            if let Some(group) = group.upgrade() {
+                group.close_all(cx);
+                group.hosted.take();
+            }
+        })
+        .detach();
+        let group = Rc::downgrade(self);
+        let closed = cx.on_window_closed(move |cx| {
+            let gone = |group: &Self, cx: &App| group.home.get().is_some_and(|home| !cx.windows().contains(&home));
+            if !group.upgrade().is_some_and(|g| gone(&g, cx)) {
+                return;
+            }
+            // A host that moves the main pane to another window closes the old one first, and draws it there next.
+            let group = group.clone();
+            cx.spawn(async move |cx| {
+                cx.background_executor().timer(MOVING).await;
+                let _ = cx.update(|cx| {
+                    if let Some(group) = group.upgrade().filter(|g| gone(g, cx)) {
+                        group.close_all(cx);
+                    }
+                });
+            })
+            .detach();
+        });
+        self.closed.replace(Some(closed));
+    }
+    fn close_all(&self, cx: &mut App) {
+        self.layout.replace(Node::Leaf(Leaf::Main));
+        for apart in self.windows.take() {
+            cx.defer(move |cx| _ = apart.handle.update(cx, |_, window, _| window.remove_window()));
+        }
+    }
+    /// A pane becomes one of the group.
+    fn join(self: &Rc<Self>, new: &Leaf, cx: &mut App) {
+        self.watch_main(cx);
+        match new {
+            Leaf::Main => {}
+            Leaf::Editor(pane) => {
+                let mut editors = self.editors.borrow_mut();
+                if !editors.iter().any(|p| p.entity_id() == pane.entity_id()) {
+                    editors.push(pane.downgrade());
+                }
+            }
+            Leaf::Guest(new) => {
+                new.set_chrome(self.chrome.get(), cx);
+                if let Some(forwarder) = self.keys.borrow().clone() {
+                    new.set_key_forwarder(forwarder, cx);
+                }
+                if new.as_gerbview().is_some() || new.view().downcast::<EmSim>().is_ok() {
+                    self.remember_guest_order(new.id());
+                }
+                self.parked_gerbviews.borrow_mut().retain(|g| g.entity_id() != new.id());
+                self.parked_em_sims.borrow_mut().retain(|v| v.entity_id() != new.id());
+            }
+        }
+    }
+
     pub fn shows(&self, id: EntityId) -> bool {
         self.leaves().iter().any(|l| self.id(l) == id)
     }
@@ -581,18 +809,14 @@ impl Group {
     fn put_inner(self: &Rc<Self>, at: EntityId, down: bool, new: Leaf, dedup_by_path: bool, cx: &mut App) {
         // Two guests on one file would not see each other's changes. It may be written in two ways, and a new
         // one is not on the disk yet.
+        let was_parked = if let Leaf::Guest(new) = &new {
+            self.parked_gerbviews.borrow().iter().any(|g| g.entity_id() == new.id())
+                || self.parked_em_sims.borrow().iter().any(|v| v.entity_id() == new.id())
+        } else {
+            false
+        };
+        self.join(&new, cx);
         if let Leaf::Guest(new) = &new {
-            new.set_chrome(self.chrome.get(), cx);
-            if let Some(forwarder) = self.keys.borrow().clone() {
-                new.set_key_forwarder(forwarder, cx);
-            }
-            if new.as_gerbview().is_some() || new.view().downcast::<EmSim>().is_ok() {
-                self.remember_guest_order(new.id());
-            }
-            let was_parked = self.parked_gerbviews.borrow().iter().any(|g| g.entity_id() == new.id())
-                || self.parked_em_sims.borrow().iter().any(|v| v.entity_id() == new.id());
-            self.parked_gerbviews.borrow_mut().retain(|g| g.entity_id() != new.id());
-            self.parked_em_sims.borrow_mut().retain(|v| v.entity_id() != new.id());
             if self.shows(new.id()) {
                 self.active.set(new.id());
                 return cx.notify(self.main.entity_id());
@@ -607,47 +831,53 @@ impl Group {
                 return cx.notify(self.main.entity_id());
             }
         }
-        if let Leaf::Editor(pane) = &new {
-            // Each split editor owns this group, and the layout owns the editor.
-            // Break that cycle only when the last owner of the host pane lets go.
-            if !self.watching_main.get() {
-                let Some(main) = self.main.upgrade() else { return };
-                let group = Rc::downgrade(self);
-                cx.observe_release(&main, move |_, _| {
-                    if let Some(group) = group.upgrade() {
-                        group.layout.replace(Node::Leaf(Leaf::Main));
-                    }
-                }).detach();
-                self.watching_main.set(true);
-            }
-            self.editors.borrow_mut().push(pane.downgrade());
-        }
         self.active.set(self.id(&new));
-        {
-            let mut layout = self.layout.borrow_mut();
-            let left = layout.split(&|l| self.id(l) == at, down, new);
-            if let Some(new) = left {
-                let old = std::mem::replace(&mut *layout, Node::Leaf(Leaf::Main));
-                let cut = Cut { down, share: Cell::new(0.5), frame: Cell::new(None) };
-                *layout = Node::Cut(Rc::new(cut), Box::new([old, Node::Leaf(new)]));
-            }
+        // The main pane stays in the window of its host.
+        let apart = if matches!(new, Leaf::Main) { None } else { self.apart(at) };
+        let mut layout = match &apart {
+            Some(apart) => apart.layout.borrow_mut(),
+            None => self.layout.borrow_mut(),
+        };
+        if let Some(new) = layout.split(&|l| self.id(l) == at, down, new) {
+            let old = std::mem::replace(&mut *layout, Node::Leaf(Leaf::Main));
+            let cut = Cut { down, share: Cell::new(0.5), frame: Cell::new(None) };
+            *layout = Node::Cut(Rc::new(cut), Box::new([old, Node::Leaf(new)]));
         }
+        drop(layout);
         cx.notify(self.main.entity_id());
     }
-    /// Takes a pane off the screen. The main one comes back when it is the last.
+    /// Takes a pane off the screen. The main one comes back when it is the last in its window, and any other
+    /// window closes with its last.
     pub fn take(&self, id: EntityId, cx: &mut App) {
-        let before = self.leaves();
-        let at = before.iter().position(|l| self.id(l) == id);
-        {
-            let mut layout = self.layout.borrow_mut();
+        let apart = self.apart(id);
+        let here = || apart.as_ref().map_or_else(|| self.leaves_at_home(), |w| w.leaves());
+        let at = here().iter().position(|l| self.id(l) == id);
+        let emptied = {
+            let mut layout = match &apart {
+                Some(apart) => apart.layout.borrow_mut(),
+                None => self.layout.borrow_mut(),
+            };
             let old = std::mem::replace(&mut *layout, Node::Leaf(Leaf::Main));
-            if let Some(rest) = old.without(&|l| self.id(l) == id) {
+            let rest = old.without(&|l| self.id(l) == id);
+            let emptied = rest.is_none();
+            if let Some(rest) = rest {
                 *layout = rest;
             }
-        }
+            emptied
+        };
         self.editors.borrow_mut().retain(|p| p.entity_id() != id || p.entity_id() == self.main.entity_id());
+        let mut left = here();
+        if let Some(apart) = &apart {
+            if emptied {
+                self.windows.borrow_mut().retain(|w| !Rc::ptr_eq(w, apart));
+                left = self.leaves_at_home();
+                let handle = apart.handle;
+                cx.defer(move |cx| _ = handle.update(cx, |_, window, _| window.remove_window()));
+            } else if apart.closing.get() {
+                self.close_next(apart.clone(), cx);
+            }
+        }
         if self.active.get() == id {
-            let left = self.leaves();
             let next = at.unwrap_or(0).min(left.len() - 1);
             self.active.set(self.id(&left[next]));
         }
@@ -659,9 +889,27 @@ impl Group {
         let at = all.iter().position(|id| *id == self.active.get()).unwrap_or(0);
         all[(at + if back { all.len() - 1 } else { 1 }) % all.len()]
     }
-    pub fn focus(&self, id: EntityId, window: &mut Window, cx: &mut App) {
+    /// The keyboard goes to a pane, and its window comes to the front when it is another one.
+    pub fn focus(self: &Rc<Self>, id: EntityId, window: &mut Window, cx: &mut App) {
+        match self.window_of(id) {
+            Some(there) if there != window.window_handle() => self.raise(id, cx),
+            _ => self.focus_here(id, window, cx),
+        }
+    }
+    /// The same from outside any window.
+    pub fn raise(self: &Rc<Self>, id: EntityId, cx: &mut App) {
+        let (Some(there), group) = (self.window_of(id), self.clone()) else { return };
+        cx.defer(move |cx| {
+            let _ = there.update(cx, |_, window, cx| {
+                window.activate_window();
+                group.focus_here(id, window, cx);
+            });
+        });
+    }
+    fn focus_here(&self, id: EntityId, window: &mut Window, cx: &mut App) {
         self.active.set(id);
-        for leaf in self.leaves().into_iter().filter(|l| self.id(l) == id) {
+        let hosted = self.hosted().into_iter().map(Leaf::Editor);
+        for leaf in self.leaves().into_iter().chain(hosted).filter(|l| self.id(l) == id) {
             match leaf {
                 Leaf::Main => _ = self.main.update(cx, |p, cx| p.take_focus(window, cx)),
                 Leaf::Editor(pane) => pane.update(cx, |p, cx| p.take_focus(window, cx)),
@@ -673,7 +921,14 @@ impl Group {
 
     /// `main` is what the pane that holds this shows itself, when it is on screen.
     pub(super) fn render(self: &Rc<Self>, main: AnyView, theme: &Theme, cx: &mut Context<KicadBloodPane>) -> Div {
-        let inside = self.node(&self.layout.borrow(), &main, theme, cx);
+        self.panes(&self.layout, &main, theme, cx)
+    }
+    /// What another window shows.
+    pub(super) fn render_apart(self: &Rc<Self>, apart: &Apart, theme: &Theme, cx: &mut Context<KicadBloodPane>) -> Div {
+        self.panes(&apart.layout, &cx.entity().into(), theme, cx)
+    }
+    fn panes(self: &Rc<Self>, layout: &RefCell<Node>, main: &AnyView, theme: &Theme, cx: &mut Context<KicadBloodPane>) -> Div {
+        let inside = self.node(&layout.borrow(), main, theme, cx);
         let dragging = self.dragged.borrow().clone();
         let moved = |group: Rc<Self>| move |e: &MouseMoveEvent, _: &mut Window, cx: &mut App| {
             let Some(cut) = group.dragged.borrow().clone() else { return };
@@ -791,11 +1046,17 @@ impl Group {
                     .text_size(px(11.))
                     .text_color(theme.text())
                     .child(div().px_2().flex().gap_1().child(name).when(unsaved, |d| d.child(div().text_color(theme.warn()).child("●"))))
-                    .child(
+                    .child(div().flex().child({
+                        let apart = self.is_apart(id);
+                        let label = if apart { "Move to the Main Window" } else { "Move to a New Window" };
+                        icons::icon_button(("move-guest", id), if apart { Icon::WindowBack } else { Icon::WindowNew }, label, "", false, theme)
+                            .size(px(TABS - 4.))
+                            .on_click(cx.listener(move |this, _, _, cx| this.move_guest(id, cx)))
+                    }).child(
                         icons::icon_button(("close-guest", id), Icon::Close, "Close Pane", "Ctrl+Shift+W", false, theme)
                             .size(px(TABS - 4.))
                             .on_click(cx.listener(move |this, _, window, cx| this.close_leaf(id, window, cx))),
-                    ),
+                    )),
             )
             .child(div().flex_1().min_h_0().child(guest.view()))
             .into_any_element()

@@ -47,14 +47,14 @@ impl Form {
         }
         pick(self, LIE, ["above one another", "beside one another"].map(String::from).to_vec(), usize::from(s.staggered));
         let pitch = if s.pitch > 0. { s.pitch } else { s.size * 2. };
-        self.text(PITCH, format!("{} mm", (pitch * 1e6).round() / 1e6));
+        self.text(PITCH, self.fmt_len(pitch));
         self.when(LIE, 1);
         self.tick(FILLED, s.filled);
         self.when(LIE, 1);
         self.tick(CAPPED, s.capped);
         pick(self, SIZES, ["as typed here", "those of the net's class"].map(String::from).to_vec(), usize::from(s.by_class));
         for (name, v) in [(SIZE, s.size), (DRILL, s.drill)] {
-            self.text(name, format!("{v} mm"));
+            self.text(name, self.fmt_len(v));
             self.when(SIZES, 0);
         }
         self.active = self.fields.iter().position(|f| f.name == SIZE).unwrap_or(1);
@@ -80,7 +80,7 @@ impl Form {
             new.hops.truncate(1);
             new.filled = true;
         }
-        new.check()?;
+        new.check_in(self.unit)?;
         Ok(new)
     }
     pub(super) fn stack_edit(&self) -> Result<(Edit, String), String> {
@@ -201,6 +201,7 @@ impl KicadBloodPane {
         if self.mode() != EditorMode::Pcb {
             return Err("This works on a board".into());
         }
+        let unit = self.ui.status_bar.unit();
         let sheet = self.sheet()?;
         let copper = sheet.copper();
         if copper.len() < 2 {
@@ -213,7 +214,7 @@ impl KicadBloodPane {
                 Stack { ends: [copper[0].clone(), copper[2.min(copper.len() - 1)].clone()], ..Stack::default() }.sized(size, drill)
             }
         };
-        let mut form = Form { stacks: Stacks { was, ids, stack }, ..Form::new(Kind::Stack, sheet.doc.path().to_owned(), sheet.doc.revision()) };
+        let mut form = Form { unit, stacks: Stacks { was, ids, stack }, ..Form::new(Kind::Stack, sheet.doc.path().to_owned(), sheet.doc.revision()) };
         form.lay_out_stack(&copper);
         form.settle();
         self.bulk = Some(form);
@@ -235,6 +236,16 @@ mod tests {
         let mut form = Form { stacks: Stacks { was: Some(was), ids: vec![1, 2, 3], stack: stack.clone() }, ..blank(Kind::Stack) };
         form.lay_out_stack(&copper);
         assert_eq!(form.stack_edit().unwrap_err(), "Nothing to change yet");
+        // Nor in the other units, where a bare number is in them too.
+        for (unit, typed) in [(LengthUnit::Mil, "20"), (LengthUnit::In, "0.02")] {
+            let was = Placed { uuid: "u".into(), stack: stack.clone(), net: "A".into(), locked: false };
+            let mut form = Form { unit, stacks: Stacks { was: Some(was), ids: vec![1], stack: stack.clone() }, ..blank(Kind::Stack) };
+            form.lay_out_stack(&copper);
+            assert_eq!(form.stack_edit().unwrap_err(), "Nothing to change yet", "{unit:?}");
+            set(&mut form, SIZE, typed);
+            let (Edit::Stack { stack: new, .. }, _) = form.stack_edit().unwrap() else { panic!() };
+            assert_eq!(new.size, 0.508);
+        }
         assert!(form.stack_to_place().is_none());
         set(&mut form, PITCH, "0.7");
         set(&mut form, TO, "In3.Cu");

@@ -61,6 +61,28 @@ impl Sheet {
                 boxes.entry(id).and_modify(|a| *a = around(*a, b)).or_insert(b);
             }
         }
+        if board {
+            // KiCad `PCB_TRACK::GetBoundingBox` (`pcb_track.cpp:1209-1242`) inflates routed `arc`
+            // boxes by a second half-width (plus 1 nm on right/bottom) beyond `SHAPE_ARC::BBox`.
+            // Applied per leaf before group union/depth inflation so single, multi-selected, and
+            // grouped track arcs all match KiCad.
+            for (&id, r) in &mut boxes {
+                if self.doc.filed(id).is_ok_and(|f| f.key == "arc")
+                    && let Some(w) = self.scene.items().iter().find_map(|it| {
+                        (it.id == id).then_some(&it.shape).and_then(|sh| match sh {
+                            crate::canvas::Shape::Arc(_, _, _, _, w) => Some(*w),
+                            _ => None,
+                        })
+                    })
+                {
+                    let extra = w * 0.5;
+                    r[0] -= extra;
+                    r[1] -= extra;
+                    r[2] += extra + 1e-6;
+                    r[3] += extra + 1e-6;
+                }
+            }
+        }
         Ok(units.into_iter().filter_map(|unit| {
             // A group of KiCad's boards reaches a little further than what is in it, and so does one in another.
             let reach = |(id, depth): &(u64, usize)| {

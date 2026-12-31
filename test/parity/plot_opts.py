@@ -13,7 +13,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 from sch_dxf_diff import drawing
 
-ORACLE = os.environ.get("KICAD_CLI") or str(Path.home() / ".backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli")
+ORACLE = os.environ.get("KICAD_CLI") or str(Path.home() / ".backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5/bin/kicad-cli")
 ROOT = Path(subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], capture_output=True, text=True, cwd=Path(__file__).parent).stdout.strip()).parent
 REF = ROOT / ".ref/Backplane_KiCad"
 B, S, Q = REF / "demos/pic_programmer/pic_programmer.kicad_pcb", REF / "demos/pic_programmer/pic_programmer.kicad_sch", REF / "qa/data/pcbnew"

@@ -98,39 +98,24 @@ impl Doc {
             mask |= 1u64 << l.id;
             layers.push(json!({"mask":1u64<<l.id,"name":l.name}));
         }
-        let layers_at_start: Vec<_> = copper
-            .iter()
-            .filter(|l| legs.first().is_none_or(|leg| leg.layer == l.name))
-            .map(|l| l.id)
-            .collect();
-        if layers_at_start.is_empty() {
+        if legs.first().is_some_and(|leg| copper.iter().all(|l| l.name != leg.layer)) {
             return Err("Route must start on copper".into());
         }
-        let (x, y) = (units(start[0])?, units(start[1])?);
-        let mut nets = std::collections::BTreeSet::new();
-        for index in read(16, |p, n, r| unsafe {
-            api().kb_hit_test(
-                self.h,
-                x,
-                y,
-                1000,
-                layers_at_start.as_ptr(),
-                layers_at_start.len(),
-                p,
-                n,
-                r,
-            )
-        })? {
-            let t = self.items[index as usize];
-            if t.net_len == 0 || !matches!(t.kind, KB_ITEM_PAD | KB_ITEM_TRACK | KB_ITEM_VIA) {
-                continue;
-            }
-            nets.insert(self.text_at(t.net_off, t.net_len)?.to_owned());
-        }
-        if nets.len() != 1 {
+        let mut nets: std::collections::BTreeSet<String> = self.nets_at(start, legs.first().map(|l| l.layer.as_str()))?.into_iter().collect();
+        if nets.len() > 1 {
             return Err("Start on copper with one unambiguous net".into());
         }
-        let net = nets.pop_first().unwrap();
+        // Without a net it takes that of what it touches, as KiCad's connectivity gives it after the edit.
+        if nets.is_empty() {
+            let ends = legs.iter().flat_map(|l| l.points.iter().map(|p| (*p, Some(l.layer.as_str())))).chain(vias.iter().map(|p| (*p, None)));
+            for (p, layer) in ends {
+                nets.extend(self.nets_at(p, layer)?);
+            }
+            if nets.len() > 1 {
+                return Err("This track would join two nets".into());
+            }
+        }
+        let net = nets.pop_first().unwrap_or_default();
         let mut path = Vec::new();
         // The same as it is written, and which of it are arcs.
         let (mut drawn, mut mids) = (vec![], vec![]);
@@ -202,9 +187,11 @@ impl Doc {
             return Err("Blood found an obstacle on this route".into());
         }
         let ids: Vec<_> = drawn.iter().map(|_| uuid().text()).collect();
+        // One without a net gets a name for this request only: `net` is taken out below.
+        let name = if net.is_empty() { "-" } else { &net };
         let additions = preview(
             "route.additions",
-            &json!({"world":[],"path":drawn,"layers":layers,"ids":ids,"names":[{"net":1,"name":net}],"drill":units(drill)?}),
+            &json!({"world":[],"path":drawn,"layers":layers,"ids":ids,"names":[{"net":1,"name":name}],"drill":units(drill)?}),
         )?;
         let records = additions
             .as_array()
@@ -230,6 +217,18 @@ impl Doc {
                 Ok(s)
             })
             .collect::<R<Vec<_>>>()?;
+        // `LINE_PLACER::initPlacement`: a route that starts on a track has its solder mask open like that, on every outer layer.
+        let on = match legs.first() {
+            Some(leg) => self.picked(start, None, Some(&leg.layer), true, &1e-3.into(), Some(&net))?,
+            None => None,
+        };
+        if let Some(from) = on.filter(|p| !p.no_item && p.item.kind == KB_ITEM_TRACK) {
+            let from = self.expression(from.item)?;
+            for n in nodes.iter_mut().filter(|n| n.key() != "via") {
+                let layer = super::exposed::copper(n).ok_or("A track without copper")?;
+                super::exposed::lay(n, &layer, super::exposed::is_open(&from), super::exposed::margin(&from));
+            }
+        }
         for (at, span) in partial {
             match &span.stack {
                 Some(stack) => {
@@ -239,7 +238,20 @@ impl Doc {
                 None => nodes.push(self.span_node(&net, at, span)?),
             }
         }
+        if net.is_empty() {
+            for n in &mut nodes {
+                n.items_mut().retain(|i| i.key() != "net");
+            }
+        }
         Ok((net, path, nodes))
+    }
+    /// The nets of the pads, tracks and vias at this place.
+    fn nets_at(&self, at: XY, layer: Option<&str>) -> R<Vec<String>> {
+        let layers: Vec<i32> = self.layers.iter().filter(|l| l.copper && layer.is_none_or(|n| n == l.name)).map(|l| l.id).collect();
+        let (x, y) = (units(at[0])?, units(at[1])?);
+        let hits = read(16, |p, n, r| unsafe { api().kb_hit_test(self.h, x, y, 1000, layers.as_ptr(), layers.len(), p, n, r) })?;
+        let known = hits.into_iter().map(|i| self.items[i as usize]).filter(|t| t.net_len > 0 && matches!(t.kind, KB_ITEM_PAD | KB_ITEM_TRACK | KB_ITEM_VIA));
+        known.map(|t| self.text_at(t.net_off, t.net_len).map(str::to_owned)).collect()
     }
 
     /// What the edit adds, and the symbol's drawing with its id when the sheet has none yet.
@@ -446,6 +458,12 @@ impl Doc {
         }
         library_file("FOOTPRINT", PathBuf::from(format!("{group}.pretty")).join(format!("{part}.kicad_mod")))
     }
+    /// What Board Setup has for new things on this board.
+    pub(super) fn board_defaults(&self) -> Value {
+        let file = fs::read(self.folder.join(format!("{}.kicad_pro", self.project))).ok();
+        let mut project: Value = file.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        project.pointer_mut("/board/design_settings/defaults").map(Value::take).unwrap_or_default()
+    }
     pub(super) fn footprint(&self, lib: &str, at: XY, angle: f64) -> R<Sexpr> {
         let file = if lib.ends_with(".kicad_mod") { Some(PathBuf::from(lib)) } else { self.library_footprint(lib) };
         let mut node = if let Some(path) = file {
@@ -474,6 +492,9 @@ impl Doc {
                 // Called like its file, whatever it says in there.
                 let own = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| n.arg(0));
                 n.items_mut()[1] = quote(&format!("{name}:{own}"));
+            }
+            if self.h != 0 {
+                crate::editors::text_style::follow_in_part(&mut n, &self.board_defaults(), (self.file_version()? as f64) < crate::editors::text_style::PLAIN_PEN);
             }
             n
         } else {
@@ -636,15 +657,20 @@ impl Doc {
         if unit > most {
             return Err(format!("{lib} has {most} unit{}", if most == 1 { "" } else { "s" }));
         }
-        let mut node = list(
-            "symbol",
-            [
-                list("lib_id", [quote(lib)]),
-                position(at, angle)?,
-                list("unit", [num(unit as f64)]),
-                fresh(),
-            ],
-        );
+        let (style, max_style) = (part.style.max(1), units::styles(def).max(1));
+        if style > max_style {
+            return Err(format!("{lib} has {max_style} body style{}", if max_style == 1 { "" } else { "s" }));
+        }
+        let mut items = vec![
+            list("lib_id", [quote(lib)]),
+            position(at, angle)?,
+            list("unit", [num(unit as f64)]),
+        ];
+        if style > 1 {
+            items.push(list("body_style", [num(style as f64)]));
+        }
+        items.push(fresh());
+        let mut node = list("symbol", items);
         for flag in ["exclude_from_sim", "in_bom", "on_board", "in_pos_files"] {
             if let Some(f) = def.get(flag) {
                 node.set(f.clone())
@@ -666,12 +692,24 @@ impl Doc {
             renew(&mut p);
             node.items_mut().push(p);
         }
-        for part in def.all("symbol") {
+        let style_suffix = format!("_{style}");
+        let has_style_pins = style > 1
+            && def
+                .all("symbol")
+                .any(|sub| sub.arg(0).ends_with(&style_suffix) && sub.all("pin").next().is_some());
+        for sub in def.all("symbol") {
             // A placed symbol has the pins of all units, as in KiCad.
-            if !part.arg(0).ends_with("_0") && !part.arg(0).ends_with("_1") {
+            let name = sub.arg(0);
+            let want = name.ends_with("_0")
+                || if has_style_pins {
+                    name.ends_with(&style_suffix)
+                } else {
+                    name.ends_with("_1")
+                };
+            if !want {
                 continue;
             }
-            for pin in part.all("pin") {
+            for pin in sub.all("pin") {
                 if let Some(n) = pin.get("number") {
                     node.items_mut()
                         .push(list("pin", [quote(&n.arg(0)), fresh()]))
@@ -901,7 +939,7 @@ fn derived_units_and_fields() {
 }
 
 #[test]
-#[ignore = "requires a KiCad 10 board with tracks and footprints, FM1 sheets, kicad-cli and Blood"]
+#[ignore = "requires a KiCad 10 board with tracks and footprints, a schematic in KICAD_TEST_SHEET, libraries, kicad-cli and Blood"]
 fn insert_and_reopen() {
     let mut board =
         Document::open(Path::new(&std::env::var_os("KICAD_TEST_BOARD").unwrap())).unwrap();
@@ -973,8 +1011,7 @@ fn insert_and_reopen() {
     board.undo().unwrap();
     board.undo_actor("route-agent").unwrap();
     assert!(board.text().unwrap() == initial);
-    let path =
-        PathBuf::from(std::env::var_os("KICAD_TEST_SHEETS").unwrap()).join("audio.kicad_sch");
+    let path = PathBuf::from(std::env::var_os("KICAD_TEST_SHEET").unwrap());
     let mut sheet = Document::open(&path).unwrap();
     let original = sheet.text().unwrap();
     let wire = Edit::Wire {
@@ -1082,4 +1119,62 @@ fn a_placed_footprint_translates_dimensions_and_assigns_missing_uuid() {
     assert!((pts[0][0] - 100.).abs() < 1e-6 && (pts[0][1] - 50.).abs() < 1e-6);
     assert!((pts[1][0] - 100.).abs() < 1e-6 && (pts[1][1] - 40.).abs() < 1e-6);
     std::mem::forget(doc);
+}
+
+#[test]
+fn a_placed_symbol_honors_alternate_body_style_and_rejects_out_of_range() {
+    let dir = tempfile::tempdir().unwrap();
+    let sch = dir.path().join("alt_style.kicad_sch");
+    fs::write(
+        &sch,
+        r#"(kicad_sch (version 20250114) (generator "eeschema") (generator_version "9.0")
+            (uuid "11111111-1111-4111-8111-111111111111") (paper "A4")
+            (lib_symbols
+                (symbol "Logic:NAND"
+                    (property "Reference" "U" (at 0 2 0))
+                    (property "Value" "NAND" (at 0 -2 0))
+                    (symbol "NAND_1_1"
+                        (pin input line (at -5 1 0) (length 2.54) (name "A") (number "1"))
+                        (pin output line (at 5 0 180) (length 2.54) (name "Y") (number "2"))
+                    )
+                    (symbol "NAND_1_2"
+                        (pin input inverted (at -5 1 0) (length 2.54) (name "A") (number "1"))
+                        (pin output line (at 5 0 180) (length 2.54) (name "Y") (number "2"))
+                    )
+                )
+            )
+            (sheet_instances (path "/" (page "1")))
+        )
+"#,
+    )
+    .unwrap();
+    let mut doc = crate::engine::Document::open(&sch).unwrap();
+    let bad = doc.apply(&Edit::PlaceSymbol {
+        lib_id: "Logic:NAND".into(),
+        at: [20., 20.],
+        angle: 0.,
+        numbers: None,
+        part: crate::editors::tools::Part { unit: 1, style: 3, footprint: String::new() },
+    });
+    assert!(bad.is_err(), "body style 3 must be rejected when symbol has 2 styles");
+
+    let made = doc
+        .apply(&Edit::PlaceSymbol {
+            lib_id: "Logic:NAND".into(),
+            at: [20., 20.],
+            angle: 0.,
+            numbers: None,
+            part: crate::editors::tools::Part { unit: 1, style: 2, footprint: String::new() },
+        })
+        .unwrap();
+    assert_eq!(made.len(), 1);
+    let parsed = sexpr::parse(&doc.text().unwrap()).unwrap();
+    let sym = parsed.all("symbol").next().expect("placed symbol");
+    assert_eq!(sym.get("body_style").map(|b| b.arg(0)).as_deref(), Some("2"));
+    let pin_nums: Vec<String> = sym.all("pin").map(|p| p.arg(0)).collect();
+    assert_eq!(pin_nums, vec!["1", "2"]);
+
+    doc.undo().unwrap();
+    let after_undo = sexpr::parse(&doc.text().unwrap()).unwrap();
+    assert!(after_undo.all("symbol").next().is_none(), "undo must remove placed symbol");
 }

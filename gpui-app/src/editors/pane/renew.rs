@@ -30,6 +30,7 @@ const PLACES: &str = "Places of fields";
 const MARKS: &str = "Attributes: BOM, board, position files, simulation";
 const PINS: &str = "Reset pin functions";
 const MAPS: &str = "Reset pin maps";
+const PIN_VIS: &str = "Pin names and numbers visibility";
 const POWER: &str = "Values of power symbols, which name their nets";
 
 fn field_tick(name: &str) -> String {
@@ -62,7 +63,7 @@ impl Form {
             self.text(name, "");
         }
         self.head("Take from the library, with the drawing and the pins");
-        for (name, on) in [(TEXT, true), (EMPTY, false), (EXTRA, false), (SHOWN, new), (LOOKS, new), (PLACES, new), (MARKS, new), (PINS, new), (MAPS, new), (POWER, power)] {
+        for (name, on) in [(TEXT, true), (EMPTY, false), (EXTRA, false), (SHOWN, new), (LOOKS, new), (PLACES, new), (MARKS, new), (PINS, new), (MAPS, new), (PIN_VIS, new), (POWER, power)] {
             self.tick(name, on);
         }
         self.head("Of these fields");
@@ -87,6 +88,7 @@ impl Form {
             alternates: self.is(PINS),
             maps: self.is(MAPS),
             power: self.is(POWER),
+            pin_visibility: self.is(PIN_VIS),
         }
     }
     /// What becomes of each of these sheets.

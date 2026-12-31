@@ -802,7 +802,9 @@ fn Runner.finish(mut r: Runner) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, 
     // It never came to the line after the run.
     let died = j.stop == Stop.No && split_mark(j.log, "@@ran").is_none()
     if died && !failed {
-        find.out.push(problem("PK_OTHER", "PS_ERROR", "ngspice ended before the run was over"))
+        // Homebrew's ngspice 47 crashes at its start without an X server.
+        let why = if j.log.contains("no graphics interface") { ": this build of it, '${p.program}', needs an X server; KICAD_NGSPICE can name another" } else { "" }
+        find.out.push(problem("PK_OTHER", "PS_ERROR", "ngspice ended before the run was over$why"))
         failed = true
     }
     g.reply.problems = find.out.clone()

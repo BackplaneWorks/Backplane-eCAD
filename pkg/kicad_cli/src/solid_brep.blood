@@ -18,6 +18,18 @@ priv fn within(angle: f64, from: f64, to: f64) -> f64 {
     a
 }
 
+priv fn trim_curve(poles: [kicad_geom.stack.Spot], plane: bool) -> (str,u64) {
+    let spans = (poles.len() - 1) / 3
+    let data = std.bytes.Bytes.new()
+    data.push_str("7 0 0 3 ${poles.len()} ${spans+1} ")
+    for p in poles {
+        data.push_str("${fmt_f(p.x)} ${fmt_f(p.y)} ")
+        if !plane { data.push_str("${fmt_f(p.z)} ") }
+    }
+    for j in 0..=spans { data.push_str("$j ${if j == 0 || j == spans { 4u64 } else { 3u64 }} ") }
+    (data.into_str_lossy(), spans)
+}
+
 priv fn drawn_shape(mut w: BrepWriter, s: kicad_geom.stack.Shape) -> Vec<str> {
     // How far corners are off the arcs through them.
     let loose: Vec<f64> = Vec.filled(s.spots.len(), 0.0000001f64)
@@ -58,6 +70,12 @@ priv fn drawn_shape(mut w: BrepWriter, s: kicad_geom.stack.Shape) -> Vec<str> {
             let e = s.edges[k]
             let (a, b) = (s.spots[e.a], s.spots[e.b])
             let v = if f.grow == 0.0 { a.z } else { (a.z - f.z) * slant }
+            if e.trim is .Some(c) {
+                let surface = (f.side.cx, f.side.cy, (from+to)/2.0, if f.grow == 0.0 { 0.0 } else { f.z }, slant)
+                let (data,n) = trim_curve(kicad_geom.stack.trim_poles(e.side,c,.Some(surface)),true)
+                pictures[k] = "${pictures[k]}2  ${w.add_c2d(data)} $round 0 0 $n\n"
+                continue
+            }
             if e.upright {
                 let long = (b.z - a.z) * slant
                 let times = ring.filter({ q => q.0 == k }).len()
@@ -85,7 +103,12 @@ priv fn drawn_shape(mut w: BrepWriter, s: kicad_geom.stack.Shape) -> Vec<str> {
         let (a, b) = (s.spots[e.a], s.spots[e.b])
         let (from, to, p, q) = (e.a, e.b, 0.0f64, 0.0f64)
         let line = ""
-        if e.side.turn != 0 {
+        if e.trim is .Some(c) {
+            if e.side.turn < 0 { from = e.b; to = e.a }
+            let (data,n) = trim_curve(kicad_geom.stack.trim_poles(e.side,c),false)
+            line = data
+            q = n.to_f64()
+        } else if e.side.turn != 0 {
             if e.side.turn < 0 { from = e.b; to = e.a }
             let (x, y) = turn_of(e.side)
             p = x
@@ -403,4 +426,49 @@ test "an XAO file counts corners, edges, faces and solids" {
     let all = [kicad_cli.solids.Product { tail: "pad", look: kicad_cli.solids.Look { rgb: [0.5, 0.5, 0.5] }, shape, probes: [probe] }]
     let text = xao_text(products_brep(all), "a", pad_faces(all))
     for line in ["<vertices count=\"10\">", "<edges count=\"15\">", "<faces count=\"7\">", "<solids count=\"1\">", "<solid index=\"0\" name=\"\" reference=\"3\"/>", "<group name=\"Pad_F_R1_1_A\" dimension=\"face\" count=\"1\">"] { assert text.contains(line) }
+}
+
+test "BREP countersink clipped at either board edge and across a rectangular pad" {
+    for top in [true,false] {
+        for left in [-2.0f64,-0.5,-0.4] {
+            let pad = left == -0.4
+            let right = if pad { 0.4 } else { left+2.5 }
+            let outline: Vec<kicad_geom.arcs.Side> = [straight(left,-2.0,right,-2.0), straight(right,-2.0,right,2.0), straight(right,2.0,left,2.0), straight(left,2.0,left,-2.0)]
+            let shape = kicad_geom.stack.Shape {}
+            let land = kicad_geom.stack.Block { rings: [outline], low: if pad && top { 0.98 } else { 0.0 }, high: if pad && !top { 0.02 } else { 1.0 } }
+            let hole = kicad_geom.stack.Block { rings: [[kicad_geom.arcs.hoop(0.0,0.0,0.2)]], low: -1.0, high: 2.0, cut: true }
+            let low = if top { 0.4f64 } else { -0.4 }
+            let sink = kicad_geom.stack.Block { rings: [[kicad_geom.arcs.hoop(0.0,0.0,1.0)]], low, high: low+1.0, cut: true, foot: if top { 0.0 } else { 1.0 }, grow: if top { 1.0 } else { -1.0 } }
+            kicad_geom.stack.raised([land,hole,sink],mut shape)?
+            let products = [kicad_cli.solids.Product { tail: "land", look: kicad_cli.solids.Look { rgb: [0.5,0.5,0.5] }, shape, probes: [] }]
+            let text = products_brep(products)
+            assert text.contains("7 0 0 3 193 ")
+            // After triangulation every edge must have one partner in the opposite direction.
+            let .Some(parts) = kicad_cli.solids.meshes(products,"land") else { assert false; return }
+            let ids: Map<(u32,u32,u32),u64> = Map.new()
+            let edges: Map<(u64,u64),u64> = Map.new()
+            for prim in parts[0].1 {
+                let vertices: Vec<u64> = []
+                for i in prim.indices {
+                    let j = 3*i.to_u64()
+                    let xyz = (std.f32.to_bits(prim.positions[j]),std.f32.to_bits(prim.positions[j+1]),std.f32.to_bits(prim.positions[j+2]))
+                    let id = ids.lookup(xyz) ?? ids.len()
+                    ids.insert(xyz,id)
+                    vertices.push(id)
+                }
+                for i in 0..vertices.len()/3 { for j in 0..3 {
+                    let (a,b) = (vertices[3*i+j],vertices[3*i+(j+1)%3])
+                    assert a != b && !edges.contains((a,b))
+                    edges.insert((a,b),1)
+                } }
+            }
+            assert !edges.is_empty()
+            for (a,b) in edges.keys() { assert edges.contains((b,a)) }
+            provide { std.sys.Host } {
+                if std.sys.Env.var("KICAD_TEST_CLIPPED_BREP") is .Some(dir) {
+                    assert kicad_cli.paths.publish(std.path.join(dir,"cut-$top-$left.brep"),text)
+                }
+            }
+        }
+    }
 }

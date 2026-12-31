@@ -383,7 +383,8 @@ fn parts_take_another_footprint() {
         }
     }
     assert_eq!(seen, ids.len());
-    assert!(doc.apply(&Edit::RenewFootprints { ids, to: Some(lib.into()), how: Taking::usual(true) }).unwrap_err().starts_with("Already"));
+    let again = doc.apply(&Edit::RenewFootprints { ids, to: Some(lib.into()), how: Taking::usual(true) });
+    assert!(again.as_ref().is_err_and(|e| e.starts_with("Up to date")), "{again:?}");
     doc.undo().unwrap();
     assert!(doc.text().unwrap() == before);
     doc.redo().unwrap();

@@ -138,7 +138,7 @@ pub(super) fn always(n: &Sexpr, definitions: &[Sexpr]) -> bool {
         return false;
     };
     // When `fit_definition` emits an unqualified alias (e.g. `MY_1`), fall back to `lib_id`'s namespace
-    // for resolving relative `(extends "GND")` (`p1798321245`, `p1798321721`), trying `prefix:base` first
+    // for resolving relative `(extends "GND")`, trying `prefix:base` first
     // so an unrelated bare `GND` without `(power)` never shadows `power:GND`.
     let mut lib_prefix: Option<String> = lib_name
         .split_once(':')
@@ -245,7 +245,7 @@ mod auto_annotate_tests {
         assert!(always(&sym_hash, &defs));
 
         // Bare alias `MY_1` extending relative `GND` with `lib_id "power:MY"`, alongside an unrelated
-        // bare `GND` without `(power)` and a direct `(power)` bare alias `DIR_1` (`p1798321245`, `p1798321721`).
+        // bare `GND` without `(power)` and a direct `(power)` bare alias `DIR_1`.
         let bare_unrelated = sexpr::parse(r#"(symbol "GND")"#).unwrap();
         let bare_alias_derived = sexpr::parse(r#"(symbol "MY_1" (extends "GND"))"#).unwrap();
         let bare_alias_direct = sexpr::parse(r#"(symbol "DIR_1" (power))"#).unwrap();

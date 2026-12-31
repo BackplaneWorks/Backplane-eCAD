@@ -1,251 +1,449 @@
-//! Making a track longer: a row of bumps with cut corners on one straight run.
-use super::pair::{Two, dot, left, plus, toward, exact_traces};
-use super::tools::simplify;
+//! Length tuning patterns: what one asks for, the points it is taken hold of by, and what comes of it.
+//! Blood works the meanders out as KiCad does; see `engine/tuning.rs`.
+use super::pair::{dot, left, plus, toward};
+use super::sexpr::{Sexpr, atom, list, num, quote};
+use super::tools::Pushed;
 use crate::canvas::XY;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
-/// What a cut corner saves, for each mm of the cut.
-const CUT: f64 = 2. - std::f64::consts::SQRT_2;
+pub const TYPE: &str = "tuning_pattern";
+/// KiCad writes this where no length, or no delay, is asked for.
+const ANY: f64 = 1_000_000.;
+/// How far off a length in mm, or a delay in ps, may be that was typed.
+const LOOSE: f64 = 0.1;
+/// The least that a meander is changed by with its handles.
+const GRID: f64 = 0.01;
 
-/// How bumps may look, and how long the net should be.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct TuneSpec {
+/// What is made longer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    #[default]
+    Single,
+    /// Both tracks of a differential pair, side by side.
+    Pair,
+    /// One of them, until it is as long as the other.
+    Skew,
+}
+impl Kind {
+    pub const ALL: [Self; 3] = [Self::Single, Self::Pair, Self::Skew];
+    fn word(self) -> &'static str {
+        ["single", "diff_pair", "diff_pair_skew"][self as usize]
+    }
+    /// Its place in the project file.
+    pub(crate) fn place(self) -> String {
+        format!("/board/design_settings/tuning_pattern_settings/{}", ["single_track_defaults", "diff_pair_defaults", "diff_pair_skew_defaults"][self as usize])
+    }
+    pub fn label(self) -> &'static str {
+        ["One track", "Both of a pair", "Skew of a pair"][self as usize]
+    }
+}
+
+/// How meanders look, and how long the net should be. In mm, ps and percent.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Meander {
+    /// The length, or the skew. A length of 0 stands for as long as there is room.
     pub target: f64,
-    /// As long as the other half of its pair instead.
-    pub partner: bool,
-    /// Both halves of a pair at once, side by side.
-    pub pair: bool,
-    /// Between the middles of neighbouring runs.
+    /// The delay instead of the length.
+    pub late: f64,
+    pub timed: bool,
+    /// What is typed here counts, also where a rule asks for something else.
+    pub over: bool,
+    pub least: f64,
+    pub most: f64,
     pub spacing: f64,
-    pub height: f64,
-    /// What stays straight between two cut corners at least. A pair needs some: with every corner
-    /// cut alike, both halves gain the same.
-    pub flat: f64,
+    pub round: bool,
+    pub radius: f64,
+    pub one_side: bool,
 }
-impl TuneSpec {
-    /// For two traces this far from each other.
-    pub fn for_pair(self, pitch: f64) -> Self {
-        Self { spacing: self.spacing.max(2. * pitch), flat: 0.42 * pitch, ..self }
-    }
-    /// The most that is cut from a corner.
-    fn cut(&self) -> f64 {
-        (self.spacing - self.flat) / 2.
-    }
-}
-impl Default for TuneSpec {
+impl Default for Meander {
     /// KiCad's defaults.
     fn default() -> Self {
-        Self { target: 0., partner: false, pair: false, spacing: 0.6, height: 1., flat: 0. }
+        Self { target: 0., late: 0., timed: false, over: false, least: 0.2, most: 1., spacing: 0.6, round: true, radius: 80., one_side: false }
+    }
+}
+fn yes(on: bool) -> Sexpr {
+    atom(if on { "yes" } else { "no" })
+}
+fn close(a: f64, b: f64) -> bool {
+    (a - b).abs() < 5e-7
+}
+impl Meander {
+    pub fn of(kind: Kind) -> Self {
+        Self { spacing: if kind == Kind::Pair { 1. } else { 0.6 }, ..Self::default() }
+    }
+    /// What is wrong with it.
+    pub fn check(&self) -> Result<(), String> {
+        let size = |v: f64| v.is_finite() && v > 0. && v <= 100.;
+        if !size(self.least) || !size(self.most) || !size(self.spacing) {
+            return Err("The heights and the spacing must be more than zero, and at most 100 mm".into());
+        }
+        if self.least > self.most {
+            return Err("The least height cannot be more than the greatest".into());
+        }
+        if !(0. ..=100.).contains(&self.radius) {
+            return Err("The corner radius goes from 0 to 100 %".into());
+        }
+        if !self.target.is_finite() || self.target.abs() > ANY || !(0. ..=ANY).contains(&self.late) {
+            return Err("That is too long".into());
+        }
+        Ok(())
+    }
+    fn read(kind: Kind, n: &Sexpr) -> Self {
+        let v = |k: &str| n.get(k).and_then(|v| v.num(0));
+        let on = |k: &str| n.get(k).is_some_and(|v| v.arg(0) == "yes");
+        let length = |k: &str| v(k).filter(|v| *v < ANY - 1.).unwrap_or(0.);
+        let was = Self::of(kind);
+        Self {
+            target: if kind == Kind::Skew { v("target_skew").unwrap_or(0.) } else { length("target_length") },
+            late: length("target_delay"),
+            timed: on("is_time_domain"),
+            over: on("override_custom_rules"),
+            least: v("min_amplitude").unwrap_or(was.least),
+            most: v("max_amplitude").unwrap_or(was.most),
+            spacing: v("min_spacing").unwrap_or(was.spacing),
+            round: on("rounded"),
+            radius: v("corner_radius_percent").unwrap_or(was.radius),
+            one_side: on("single_sided"),
+        }
+    }
+    /// Puts what is not as in `was` into a pattern. A range that a rule or a person gave stays.
+    fn write(&self, kind: Kind, was: Option<&Self>, n: &mut Sexpr) {
+        let mut aim = |key: &str, v: f64| {
+            // No length or delay is asked for; no skew is a skew of 0.
+            let [best, least, most] = if v == 0. && key != "target_skew" { [ANY, 0., ANY] } else { [v, v - LOOSE, v + LOOSE] };
+            for (end, v) in [("", best), ("_max", most), ("_min", least)] {
+                n.set(list(&format!("{key}{end}"), [num(v)]));
+            }
+        };
+        let same = |of: fn(&Self) -> f64| was.is_some_and(|w| close(of(w), of(self)));
+        let (length, skew) = if kind == Kind::Skew { (0., self.target) } else { (self.target, 0.) };
+        if was.is_none() || !same(|m| m.late) {
+            aim("target_delay", self.late);
+        }
+        if was.is_none() || kind != Kind::Skew && !same(|m| m.target) {
+            aim("target_length", length);
+        }
+        if was.is_none() || kind == Kind::Skew && !same(|m| m.target) {
+            aim("target_skew", skew);
+        }
+        for (key, v) in [("max_amplitude", self.most), ("min_amplitude", self.least), ("min_spacing", self.spacing), ("corner_radius_percent", self.radius.round())] {
+            n.set(list(key, [num(v)]));
+        }
+        for (key, on) in [("is_time_domain", self.timed), ("override_custom_rules", self.over), ("rounded", self.round), ("single_sided", self.one_side)] {
+            n.set(list(key, [yes(on)]));
+        }
     }
 }
 
-/// What a click on the track under the cursor would do.
+/// The tool's settings, for each kind its own.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TuneSpec {
+    pub kind: Kind,
+    pub own: Own,
+    /// The board's own were taken up.
+    pub known: bool,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Own([Meander; 3]);
+impl Default for Own {
+    fn default() -> Self {
+        Self(Kind::ALL.map(Meander::of))
+    }
+}
+impl TuneSpec {
+    pub fn now(&self) -> &Meander {
+        &self.own.0[self.kind as usize]
+    }
+    pub fn now_mut(&mut self) -> &mut Meander {
+        &mut self.own.0[self.kind as usize]
+    }
+    /// How meanders look on this board, which KiCad keeps in the project.
+    pub fn take_up(&mut self, project: &Value) {
+        self.known = true;
+        for kind in Kind::ALL {
+            let Some(from) = project.pointer(&kind.place()) else { continue };
+            let m = &mut self.own.0[kind as usize];
+            let mut new = *m;
+            for (key, to) in [("min_amplitude", &mut new.least), ("max_amplitude", &mut new.most), ("spacing", &mut new.spacing), ("corner_radius_percentage", &mut new.radius)] {
+                if let Some(v) = from[key].as_f64() {
+                    *to = v;
+                }
+            }
+            new.round = from["corner_style"].as_i64().map_or(new.round, |s| s != 0);
+            new.one_side = from["single_sided"].as_bool().unwrap_or(new.one_side);
+            if new.check().is_ok() {
+                *m = new;
+            }
+        }
+    }
+    /// Puts them back. False when the project has them already.
+    pub fn put_down(&self, project: &mut Value) -> bool {
+        let was = project.clone();
+        for kind in Kind::ALL {
+            let m = &self.own.0[kind as usize];
+            let new = [
+                ("min_amplitude", json!(m.least)), ("max_amplitude", json!(m.most)), ("spacing", json!(m.spacing)),
+                ("corner_style", json!(i32::from(m.round))), ("corner_radius_percentage", json!(m.radius.round() as i64)), ("single_sided", json!(m.one_side)),
+            ];
+            let mut at = &mut *project;
+            for step in kind.place().split('/').skip(1) {
+                if !at.is_object() {
+                    *at = json!({});
+                }
+                at = &mut at[step];
+            }
+            if !at.is_object() {
+                *at = json!({});
+            }
+            for (key, v) in new {
+                // As it was written, where it is the same number.
+                if at[key].as_f64().zip(v.as_f64()).is_none_or(|(a, b)| a != b) {
+                    at[key] = v;
+                }
+            }
+        }
+        *project != was
+    }
+    /// A pattern of these settings, from where it starts to where the pointer is. Blood fills in the rest.
+    pub fn pattern(&self, uuid: &str, from: XY, to: XY) -> Sexpr {
+        let m = self.now();
+        let mut n = list("generated", [list("uuid", [quote(uuid)]), list("type", [atom(TYPE)]), list("name", [quote("Tuning Pattern")]), list("layer", [quote("F.Cu")])]);
+        n.set(list("tuning_mode", [quote(self.kind.word())]));
+        m.write(self.kind, None, &mut n);
+        put_ends(&mut n, from, to);
+        n
+    }
+}
+fn put_ends(n: &mut Sexpr, from: XY, to: XY) {
+    for (key, p) in [("origin", from), ("end", to)] {
+        n.set(list(key, [list("xy", p.map(num))]));
+    }
+}
+
+/// What the tool has found under the pointer, or makes of a track.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Tuned {
     pub track: u64,
+    /// Where the meanders start.
+    pub from: XY,
+    pub layer: String,
     pub net: String,
     pub width: f64,
     /// The clearance of its net.
     pub gap: f64,
-    pub layer: String,
-    /// The net's length now, afterwards, and what it should be.
+    /// How long the net is, or how much longer than its other half, and what it becomes.
     pub now: f64,
     pub then: f64,
-    pub target: f64,
-    /// The track's new course. Empty when nothing changes.
-    pub points: Vec<XY>,
-    /// The other half of the pair, when both change.
-    pub mate: Option<Mate>,
-    /// Why nothing changes.
+    /// What it should be, and the delay that this stands for.
+    pub goal: Option<f64>,
+    pub late: Option<f64>,
+    /// "tuned", "too_short" or "too_long".
+    pub status: String,
+    pub bends: usize,
+    /// The rule that asks for it.
+    pub rule: String,
+    pub runs: Vec<Pushed>,
+    /// Why there is nothing to make.
     pub why: Option<String>,
-}
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Mate {
-    pub track: u64,
-    pub net: String,
-    pub width: f64,
-    pub points: Vec<XY>,
 }
 impl Tuned {
     pub fn reached(&self) -> bool {
-        (self.then - self.target).abs() < 1e-3
+        self.status == "tuned"
+    }
+    /// "too short", for a person.
+    pub fn said(&self) -> String {
+        self.status.replace('_', " ")
     }
 }
 
-/// How much longer one bump of height `h` makes a track.
-fn gain(h: f64, most: f64) -> f64 {
-    let cut = most.min(h / 2.);
-    2. * h - 4. * cut * CUT
+/// A pattern on the board, for its form.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Placed {
+    pub ids: Vec<u64>,
+    pub net: String,
+    pub kind: Kind,
+    pub meander: Meander,
+    pub node: Sexpr,
+    /// The rule that sets its length.
+    pub rule: String,
 }
-/// The height that makes it `extra` longer.
-fn height(extra: f64, most: f64) -> f64 {
-    let low = extra / (2. - 2. * CUT);
-    if low <= 2. * most { low } else { (extra + 4. * most * CUT) / 2. }
+fn kind_of(n: &Sexpr) -> Option<Kind> {
+    let word = n.get("tuning_mode").map(|m| m.arg(0))?;
+    Kind::ALL.into_iter().find(|k| k.word() == word)
 }
-
-/// Bumps on one run, from the best place outwards. `short` is what they leave missing.
-#[derive(Clone, Debug)]
-pub struct Bumps {
-    pub points: Vec<XY>,
-    pub short: f64,
-}
-
-/// Every way worth trying to make the run from `a` to `b` longer by `extra`, best first: the whole
-/// of it in few bumps near `at`, then lower and more of them, then only part of it.
-pub fn bumps(a: XY, b: XY, at: XY, extra: f64, spec: &TuneSpec) -> impl Iterator<Item = Bumps> + use<> {
-    let (p, c) = (spec.spacing, spec.cut());
-    let dir = toward(a, b).unwrap_or([1., 0.]);
-    let len = dot([b[0] - a[0], b[1] - a[1]], dir);
-    // A straight stretch stays at each end, so a neighbour is not touched.
-    let most = (((len - 2. * p) / p - 1.).max(0.) / 2. + 1e-9).floor() as usize;
-    let least = (extra / gain(spec.height, c)).ceil().max(1.) as usize;
-    let mut plans: Vec<(usize, f64)> = (least..=most.min(least + 12)).map(|k| (k, height(extra / k as f64, c))).collect();
-    let part = [1., 0.7, 0.45, 0.25];
-    for k in (1..=most.min(least.saturating_sub(1).max(1))).rev().take(24) {
-        plans.extend(part.iter().map(|f| (k, f * spec.height)).filter(|(k, h)| *k as f64 * gain(*h, c) < extra));
+impl Placed {
+    pub fn read(n: &Sexpr, ids: Vec<u64>) -> Option<Self> {
+        let kind = kind_of(n)?;
+        let net = n.get("last_netname").map(|v| v.arg(0)).unwrap_or_default();
+        Some(Self { ids, net, kind, meander: Meander::read(kind, n), node: n.clone(), rule: String::new() })
     }
-    let wanted = dot([at[0] - a[0], at[1] - a[1]], dir);
-    plans.into_iter().flat_map(move |(k, h)| {
-        let cut = c.min(h / 2.);
-        let row = (2 * k - 1) as f64 * p;
-        let (first, last) = (p, len - p - row);
-        let middle = (wanted - row / 2.).clamp(first, last.max(first));
-        [0., 1., -1., 2., -2., 4., -4., 7., -7.].into_iter().flat_map(move |step| {
-            let start = middle + step * p;
-            let fits = start >= first - 1e-9 && start <= last + 1e-9;
-            [1., -1.].into_iter().filter(move |_| fits).map(move |side| {
-                let spot = |x: f64, y: f64| plus(plus(a, dir, x), left(dir), y * side);
-                let mut points = vec![a];
-                for i in 0..k {
-                    let x = start + 2. * p * i as f64;
-                    for (dx, y) in [
-                        (-cut, 0.), (0., cut), (0., h - cut), (cut, h), (p - cut, h), (p, h - cut), (p, cut), (p + cut, 0.),
-                    ] {
-                        points.push(spot(x + dx, y));
-                    }
-                }
-                points.push(b);
-                Bumps { points: simplify(&points), short: extra - k as f64 * gain(h, c) }
-            })
+    /// The same with other settings.
+    pub fn with(&self, new: &Meander) -> Sexpr {
+        let mut n = self.node.clone();
+        new.write(self.kind, Some(&self.meander), &mut n);
+        n
+    }
+}
+
+/// The four points a pattern is taken hold of by: its two ends, how high its meanders are, and how far apart.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TuningBox {
+    pub ids: Vec<u64>,
+    pub net: String,
+    pattern: String,
+    /// Both ends, halfway between the two tracks of a pair.
+    ends: [XY; 2],
+    /// From the track to there.
+    off: [XY; 2],
+    /// The first part of the line that the meanders are on.
+    base: [XY; 2],
+    /// What the tracks add to the height of a meander.
+    beyond: f64,
+    least: f64,
+    most: f64,
+    spacing: f64,
+    right: bool,
+    changed: bool,
+}
+impl TuningBox {
+    pub fn read(n: &Sexpr, ids: Vec<u64>) -> Option<Self> {
+        let kind = kind_of(n)?;
+        let m = Meander::read(kind, n);
+        let at = |key: &str| n.get(key).and_then(|v| v.xy("xy"));
+        let points = |key: &str| -> Option<Vec<XY>> {
+            let all = n.at(&[key, "pts"])?.items().iter();
+            Some(all.flat_map(|p| match p.key() {
+                "xy" => p.num(0).zip(p.num(1)).map(|(x, y)| [x, y]).into_iter().collect(),
+                "arc" => ["start", "end"].iter().filter_map(|k| p.xy(k)).collect::<Vec<_>>(),
+                _ => vec![],
+            }).collect())
+        };
+        let (from, to) = (at("origin")?, at("end")?);
+        let line = points("base_line")?;
+        let mate = points("base_line_coupled").filter(|m| kind == Kind::Pair && m.len() > 1);
+        let half = |a: XY, b: XY| [(a[0] - b[0]) / 2., (a[1] - b[1]) / 2.];
+        let off = mate.map_or([[0.; 2]; 2], |m| [half(m[0], from), half(m[m.len() - 1], to)]);
+        let v = |k: &str| n.get(k).and_then(|v| v.num(0)).unwrap_or(0.);
+        let (width, gap) = (v("last_track_width"), v("last_diff_pair_gap"));
+        let [a, b] = [*line.first()?, *line.get(1)?];
+        toward(a, b)?;
+        Some(Self {
+            ids, net: n.get("last_netname").map(|v| v.arg(0)).unwrap_or_default(), pattern: n.compact(),
+            ends: [plus(from, off[0], 1.), plus(to, off[1], 1.)], off, base: [plus(a, off[0], 1.), plus(b, off[0], 1.)],
+            beyond: width / 2. + if kind == Kind::Pair { width + gap } else { 0. },
+            least: m.least, most: m.most, spacing: m.spacing, right: n.get("initial_side").is_none_or(|s| s.arg(0) != "left"), changed: false,
         })
-    })
-}
-
-/// Where two straight tracks run side by side.
-#[derive(Clone, Copy, Debug)]
-pub struct Beside {
-    runs: Two<Two>,
-    dir: XY,
-    /// The line between them, as far as both go.
-    pub line: Two,
-    pub pitch: f64,
-}
-impl Beside {
-    /// `None` when they are not parallel or do not pass each other.
-    pub fn new(one: Two, other: Two) -> Option<Self> {
-        let dir = toward(one[0], one[1])?;
-        // Both the same way round.
-        let along = |p: XY| dot([p[0] - one[0][0], p[1] - one[0][1]], dir);
-        let other = if along(other[0]) < along(other[1]) { other } else { [other[1], other[0]] };
-        if dot(toward(other[0], other[1])?, left(dir)).abs() > 1e-3 {
-            return None;
-        }
-        let (from, to) = (along(other[0]).max(0.), along(other[1]).min(along(one[1])));
-        let mut out = Self { runs: [one, other], dir, line: [one[0]; 2], pitch: 0. };
-        let side = out.aside((from + to) / 2.);
-        if to - from < 1e-3 || side.abs() < 1e-3 {
-            return None;
-        }
-        out.pitch = side.abs();
-        out.line = [from, to].map(|x| plus(plus(one[0], dir, x), left(dir), side / 2.));
-        Some(out)
     }
-    /// How far to the left the other one is, this far along.
-    fn aside(&self, along: f64) -> f64 {
-        let [one, other] = self.runs;
-        let to = [other[1][0] - other[0][0], other[1][1] - other[0][1]];
-        let from = [other[0][0] - one[0][0], other[0][1] - one[0][1]];
-        let up = left(self.dir);
-        dot(from, up) + (along - dot(from, self.dir)) / dot(to, self.dir) * dot(to, up)
+    fn along(&self) -> XY {
+        toward(self.base[0], self.base[1]).unwrap_or([1., 0.])
     }
-    /// Both courses, given the one of the line between them. They keep their distance all along.
-    pub fn both(&self, middle: &[XY]) -> Option<Two<Vec<XY>>> {
-        let half = self.aside(dot([self.line[0][0] - self.runs[0][0][0], self.line[0][1] - self.runs[0][0][1]], self.dir)).signum() * self.pitch / 2.;
-        let up = left(self.dir);
-        let from = [plus(self.line[0], up, -half), plus(self.line[0], up, half)];
-        let mut out = exact_traces(from, middle, self.pitch)?;
-        // Tracks that are almost parallel stay on their own lines.
-        for p in &mut out[1] {
-            let along = dot([p[0] - self.runs[0][0][0], p[1] - self.runs[0][0][1]], self.dir);
-            *p = plus(*p, up, self.aside(along) - 2. * half);
+    pub fn grips(&self) -> [XY; 4] {
+        let way = self.along();
+        let high = (self.most + self.beyond) * if self.right { 1. } else { -1. };
+        let top = plus(self.base[0], left(way), high);
+        [self.ends[0], self.ends[1], top, plus(top, way, 1.5 * self.spacing)]
+    }
+    pub fn moved(&mut self, i: usize, to: XY) {
+        let way = self.along();
+        let from = [to[0] - self.base[0][0], to[1] - self.base[0][1]];
+        let fine = |v: f64| (v / GRID).round() * GRID;
+        match i {
+            0 | 1 => self.ends[i] = to,
+            2 => {
+                let high = dot(from, left(way));
+                self.right = high >= 0.;
+                self.most = fine(high.abs() - self.beyond).max(self.least);
+            }
+            _ => self.spacing = fine(dot(from, way).abs() / 1.5).max(GRID),
         }
-        for (run, ends) in out.iter_mut().zip(self.runs) {
-            run.insert(0, ends[0]);
-            run.push(ends[1]);
-            *run = simplify(run);
-            *run.last_mut()? = ends[1];
+        self.changed = true;
+    }
+    /// The pattern as it is to be.
+    pub fn pattern(&self) -> String {
+        let Ok(mut n) = super::sexpr::parse(&self.pattern) else { return self.pattern.clone() };
+        if self.changed {
+            put_ends(&mut n, plus(self.ends[0], self.off[0], -1.), plus(self.ends[1], self.off[1], -1.));
+            n.set(list("max_amplitude", [num(self.most)]));
+            n.set(list("min_spacing", [num(self.spacing)]));
+            n.set(list("initial_side", [quote(if self.right { "right" } else { "left" })]));
         }
-        Some(out)
+        n.compact()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::editors::pair::span;
+    use crate::editors::sexpr::parse;
 
     #[test]
-    fn a_pair_gets_longer_together() {
-        use crate::editors::pair::apart;
-        for (one, other) in [
-            ([[0., 0.], [20., 0.]], [[3., 0.3], [18., 0.3]]),
-            ([[0., 0.], [20., 0.]], [[18., -0.3], [3., -0.3]]),
-            ([[14., 14.], [0., 0.]], [[1., 1.5], [15., 15.5]]),
-            // The longest run of the USB pair on a real board.
-            ([[76.034, 110.022], [85.984, 100.072]], [[76.4, 110.4], [86.3, 100.5]]),
-            // Off by a nanometre here and there, as boards are.
-            ([[0., 0.], [20., 1e-6]], [[0., 0.3], [20., 0.300002]]),
-        ] {
-            let pair = Beside::new(one, other).unwrap();
-            let spec = TuneSpec::default().for_pair(pair.pitch);
-            let mut drawn = 0;
-            for extra in [0.02, 0.4, 1.3, 3.7] {
-                for bump in bumps(pair.line[0], pair.line[1], [9., 3.], extra, &spec) {
-                    let both = pair.both(&bump.points).unwrap_or_else(|| panic!("{one:?} {extra} {bump:?}"));
-                    for (run, was) in both.iter().zip([one, other]) {
-                        assert!((span(run) - span(&was) - extra + bump.short).abs() < 1e-5, "{extra} {run:?}");
-                        let ends = [run[0], *run.last().unwrap()];
-                        assert!(ends == was || ends == [was[1], was[0]]);
-                    }
-                    assert!(apart(&both[0], &both[1]) > pair.pitch - 5e-6);
-                    drawn += 1;
-                }
-            }
-            assert!(drawn > 40);
-        }
-        assert!(Beside::new([[0., 0.], [9., 0.]], [[0., 1.], [9., 2.]]).is_none(), "not parallel");
-        assert!(Beside::new([[0., 0.], [9., 0.]], [[10., 1.], [19., 1.]]).is_none(), "one after the other");
+    fn a_pattern_is_written_as_kicad_reads_it_and_read_again() {
+        let mut spec = TuneSpec { kind: Kind::Single, ..TuneSpec::default() };
+        let n = spec.pattern("u", [1., 2.], [3., 4.]);
+        let one = |n: &Sexpr, k: &str| n.get(k).unwrap().num(0).unwrap();
+        // Nothing is asked for.
+        assert_eq!(["target_length", "target_length_min", "target_length_max", "target_delay"].map(|k| one(&n, k)), [1e6, 0., 1e6, 1e6]);
+        assert_eq!((n.get("origin").unwrap().xy("xy"), n.get("end").unwrap().xy("xy")), (Some([1., 2.]), Some([3., 4.])));
+        assert_eq!(n.get("tuning_mode").unwrap().arg(0), "single");
+        assert_eq!(Placed::read(&n, vec![]).unwrap().meander, *spec.now());
+        spec.kind = Kind::Skew;
+        spec.now_mut().target = -1.5;
+        let n = spec.pattern("u", [0.; 2], [1.; 2]);
+        assert_eq!(["target_skew", "target_skew_min", "target_skew_max", "target_length"].map(|k| one(&n, k)), [-1.5, -1.6, -1.4, 1e6]);
+        let placed = Placed::read(&n, vec![]).unwrap();
+        assert_eq!((placed.kind, placed.meander), (Kind::Skew, *spec.now()));
+        // What is not changed keeps the range that a rule gave.
+        let ruled = parse(&n.compact().replace("-1.4", "7")).unwrap();
+        let placed = Placed::read(&ruled, vec![]).unwrap();
+        assert_eq!(one(&placed.with(&Meander { most: 2., ..placed.meander }), "target_skew_max"), 7.);
+        assert_eq!(one(&placed.with(&Meander { target: 1., ..placed.meander }), "target_skew_max"), 1.1);
     }
 
     #[test]
-    fn bumps_add_exactly_what_is_missing() {
-        let spec = TuneSpec::default();
-        for extra in [0.05, 0.4, 1.3, 3.7, 9.] {
-            for b in [[20., 0.], [14., 14.]] {
-                let all: Vec<_> = bumps([0., 0.], b, [9., 3.], extra, &spec).collect();
-                assert!(!all.is_empty());
-                let long = span(&[[0., 0.], b]);
-                for bump in &all {
-                    assert!((span(&bump.points) - long - extra + bump.short).abs() < 1e-9);
-                    assert!(bump.short > -1e-9);
-                    // Neighbouring runs keep their distance, and no bump is taller than allowed.
-                    assert_eq!((bump.points[0], *bump.points.last().unwrap()), ([0., 0.], b));
-                }
-                assert!(all[0].short.abs() < 1e-9);
-            }
+    fn the_board_keeps_how_meanders_look() {
+        let mut project = json!({"board": {"design_settings": {"other": 1, "tuning_pattern_settings": {"diff_pair_defaults": {
+            "min_amplitude": 0.3, "max_amplitude": 2.0, "spacing": 1.5, "corner_style": 0, "corner_radius_percentage": 50, "single_sided": true}}}}});
+        let mut spec = TuneSpec::default();
+        spec.take_up(&project);
+        spec.kind = Kind::Pair;
+        assert_eq!(*spec.now(), Meander { least: 0.3, most: 2., spacing: 1.5, round: false, radius: 50., one_side: true, ..Meander::default() });
+        assert!(spec.put_down(&mut project) && !spec.put_down(&mut project));
+        assert_eq!(project["board"]["design_settings"]["other"], 1);
+        spec.now_mut().most = 3.;
+        assert!(spec.put_down(&mut project));
+        let mut again = TuneSpec { kind: Kind::Pair, ..TuneSpec::default() };
+        again.take_up(&project);
+        assert_eq!(again.now(), spec.now());
+        // Nonsense in the file is left out.
+        let mut spec = TuneSpec::default();
+        spec.take_up(&json!({"board": {"design_settings": {"tuning_pattern_settings": {"single_track_defaults": {"spacing": -4}}}}}));
+        assert_eq!(*spec.now(), Meander::default());
+    }
+
+    #[test]
+    fn the_points_of_a_pattern_are_where_kicad_has_them() {
+        let text = r#"(generated (uuid "g") (type tuning_pattern) (layer "F.Cu") (base_line (pts (xy 2 10) (xy 28 10))) (base_line_coupled (pts (xy 2 10.4) (xy 28 10.4)))
+            (origin (xy 2 10)) (end (xy 28 10)) (initial_side "right") (last_track_width 0.2) (last_diff_pair_gap 0.2) (last_netname "A") (max_amplitude 1) (min_amplitude 0.2)
+            (min_spacing 0.6) (tuning_mode "diff_pair"))"#;
+        let near = |a: XY, b: XY| (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-9;
+        let was = TuningBox::read(&parse(text).unwrap(), vec![1]).unwrap();
+        // Right of a line to the right is down on the board. The two tracks and half of one come on top.
+        for (p, want) in was.grips().into_iter().zip([[2., 10.2], [28., 10.2], [2., 11.7], [2.9, 11.7]]) {
+            assert!(near(p, want), "{p:?} {want:?}");
         }
-        // Too short a run takes only part of it, and a tiny one nothing.
-        assert!(bumps([0., 0.], [4., 0.], [2., 0.], 9., &spec).all(|b| b.short > 1.));
-        assert!(bumps([0., 0.], [4., 0.], [2., 0.], 9., &spec).next().is_some());
-        assert!(bumps([0., 0.], [1., 0.], [0.5, 0.], 9., &spec).next().is_none());
+        for (i, to) in [(0, [5., 10.2]), (1, [20., 10.2]), (2, [2., 7.7]), (3, [3.5, 11.7])] {
+            let mut b = was.clone();
+            b.moved(i, to);
+            assert!(near(b.grips()[i], to), "{i} {:?}", b.grips());
+            let n = parse(&b.pattern()).unwrap();
+            assert_eq!(n.get("initial_side").unwrap().arg(0) == "left", i == 2);
+            assert!(near(n.get("origin").unwrap().xy("xy").unwrap(), if i == 0 { [5., 10.] } else { [2., 10.] }));
+        }
+        // No lower than its least height.
+        let mut b = was.clone();
+        b.moved(2, [2., 10.3]);
+        assert_eq!(b.most, 0.2);
     }
 }

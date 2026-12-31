@@ -1,0 +1,42 @@
+namespace kicad_cli.erc
+
+/// Common settings store personal templates as one serialized S-expression.
+priv fn personal_fields(raw: str) -> Vec<str> {
+    let root = std.json.Cursor.new(raw)
+    let .Some(fields) = root.opt_field("fields") ?? .None else { return [] }
+    let .Some(src) = fields.opt_str("template_field_names") ?? .None else { return [] }
+    let tree = kicad_sexpr.parse(src) catch { _ => return [] }
+    if tree.len() < 2 || !tree[0].list || tree[0].after != tree.len() || kicad_cli.model.atom_str(src, tree, 1) != "templatefields" { return [] }
+    let names: Vec<str> = []
+    let i: u64 = 2
+    while i < tree.len() {
+        if tree[i].list && i + 1 < tree[i].after && kicad_cli.model.atom_str(src, tree, i + 1) == "field" {
+            let name = kicad_cli.model.child_arg(src, tree, i, "name", 0)
+            if !name.is_empty() && !["reference", "value", "footprint", "datasheet", "description"].to_vec().contains(name.lower()) && !names.contains(name) {
+                names.push(name.clone())
+            }
+        }
+        i = tree[i].after
+    }
+    names
+}
+
+pub fn user_fields(home: Option<eeschema.erc.LibraryHome>) -> Vec<str> {
+    if home is .Some(h) { h.personal_fields.clone() } else { [] }
+}
+
+pub fn add_fields(mut settings: eeschema.erc.Settings, names: [str]) {
+    for name in names {
+        if !settings.template_fields.contains(name) { settings.template_fields.push(name.clone()) }
+    }
+}
+
+test "personal field templates follow project names without duplicate or mandatory columns" {
+    let raw = r#"{"fields":{"template_field_names":"(templatefields (field (name \"Stock ID\") visible) (field (name \"MPN\")) (field (name \"VALUE\")) (field (name \"mpn\") url))"}}"#
+    let s = eeschema.erc.Settings.new()
+    s.template_fields.push("MPN")
+    add_fields(mut s, personal_fields(raw))
+    assert s.template_fields.len() == 3
+    assert s.template_fields[0] == "MPN" && s.template_fields[1] == "Stock ID" && s.template_fields[2] == "mpn"
+    assert personal_fields(r#"{"fields":{"template_field_names":"("}}"#).is_empty()
+}

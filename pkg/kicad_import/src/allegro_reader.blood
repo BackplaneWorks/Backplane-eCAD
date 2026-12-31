@@ -17,6 +17,7 @@ struct Alg {
 }
 
 /// The header's lists, by their place in it.
+const L_UNASSIGNED: u64 = 0
 const L_SHAPES: u64 = 3
 const L_GRAPHICS: u64 = 4
 const L_NETS: u64 = 5
@@ -134,8 +135,12 @@ fn Alg.word(g: Alg, key: u64) -> str { if g.words.lookup(key) is .Some(p) { (try
 /// 1 from a version on, 0 before it.
 fn Alg.since(g: Alg, v: u64) -> u64 { if g.age >= v { 1 } else { 0 } }
 
-/// How many bytes a block takes; .None when it is of an unknown kind or ends after the file.
-fn Alg.length(g: Alg, k: AlgBlock) -> Option<u64> {
+fn alg_parse_error(detail: str, position: u64, magic: u64) -> Broken {
+    broken("Error parsing Allegro file: $detail\nStream position: 0x${hex(position, 8)}\nFile magic: 0x${hex(magic, 8)}\n")
+}
+
+/// Number of bytes occupied by a block, or .None for a damaged record.
+fn Alg.length(g: Alg, k: AlgBlock, index: u64) -> Option<u64> fails { Broken } {
     let (a, b) = (g.a, g.b)
     let room = g.d.len() - k.at
     let n: u64 = match k.kind {
@@ -199,7 +204,7 @@ fn Alg.length(g: Alg, k: AlgBlock) -> Option<u64> {
         0x37 => { if room < 4 * (7 + b) { return .None }; let most = g.w(k, 4); if g.w(k, 5) > most { return .None }; n = 4 * (7 + b + most) }
         0x3b => { if room < 8 { return .None }; n = 4 * (2 + 32 + 8 + 2 + a) + (g.w(k, 1) + 3) / 4 * 4 }
         0x3c => { if room < 4 * (3 + b) { return .None }; let count = g.w(k, 2 + b); if count > 1000000 { return .None }; n = 4 * (3 + b + count) }
-        _ => return .None,
+        _ => fail alg_parse_error("Do not have parser for block index $index type 0x${hex(k.kind.to_u64(), 1)} available at offset 0x${hex(k.at, 8)}", k.at + 1, le32(g.d, 0)),
     }
     if n <= room { .Some(n) } else { .None }
 }
@@ -218,7 +223,7 @@ fn Alg.def_size(g: Alg, k: AlgBlock) -> Option<u64> {
 fn Alg.pad_layers(g: Alg, k: AlgBlock) -> u64 { if g.a == 0 { g.half(k, 12, true) } else { g.half(k, 11, false) } }
 fn Alg.fixed_parts(g: Alg) -> u64 { if g.age < 4 { 10 } else if g.age < 6 { 11 } else { 21 } }
 
-/// Reads the whole file. What KiCad refuses is left to it, but for boards from before 16.0.
+/// Read the header, strings and blocks in file order, including unkeyed records.
 fn read_alg(move d: Vec<u8>) -> Alg fails { Broken } {
     if d.len() < 0x508 { fail broken("") }
     let g = Alg { d: move d, age: 0, a: 0, b: 0, blocks: Map.new(), words: Map.new(), lists: [], layer_lists: [] }
@@ -257,7 +262,9 @@ fn read_alg(move d: Vec<u8>) -> Alg fails { Broken } {
         g.words.insert(le32(g.d, at), (at + 4, stop))
         at = (stop + 4) / 4 * 4
     }
+    let index = 0u64
     while at < g.d.len() && g.d[at] != 0 {
+        index += 1
         let k = AlgBlock { kind: g.d[at], at }
         if k.kind == 0x27 {
             if end == 0 { return g }
@@ -265,12 +272,19 @@ fn read_alg(move d: Vec<u8>) -> Alg fails { Broken } {
             at = end - 1
             continue
         }
-        let n = g.length(k) ?? fail broken("")
+        let n = g.length(k, index)? ?? fail alg_parse_error("Invalid or truncated block $index at offset 0x${hex(at, 8)}", at + 1, magic)
         let key = g.key(k)
         if key != 0 { g.blocks.insert(key, k) }
         at += n
     }
-    while at < g.d.len() { if g.d[at] != 0 { fail broken("") }; at += 1 }
+    let start = at
+    while at < g.d.len() {
+        if g.d[at] != 0 {
+            let total = le32(g.d, 20)
+            fail alg_parse_error("Expected only zero padding to the end of the file after the zero type byte at offset 0x${hex(start, 8)}, but found 0x${hex(g.d[at].to_u64(), 1)} at offset 0x${hex(at, 8)}, at object index $index of $total", at + 1, magic)
+        }
+        at += 1
+    }
     g
 }
 
@@ -304,4 +318,9 @@ test "how an Allegro file is known, and its numbers written" {
     assert is_allegro(d)
     assert hex(0xb98a, 8) == "0000b98a" && hex(0x28f8e9, 1) == "28f8e9" && hex(0x2f, 2) == "2f"
     assert alg_age(0x00130c03)? == .Some(3) && alg_age(0x00120a06)?.is_none()
+}
+
+test "Allegro parse errors give the stream position and file magic" {
+    let e = alg_parse_error("bad record", 0x2ae81, 0x140900)
+    assert e.what == "Error parsing Allegro file: bad record\nStream position: 0x0002ae81\nFile magic: 0x00140900\n"
 }

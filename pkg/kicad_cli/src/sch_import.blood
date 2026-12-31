@@ -469,7 +469,8 @@ fn run_inner(args: [str], for_project: bool, others: [str]) -> (u8, Vec<ProjectS
     let out = full_path(kicad_cli.paths.portable(if a.out.is_empty() { kicad_cli.import_job.with_ending(a.file, "kicad_sch") } else { a.out.clone() }))
     let folder = kicad_cli.paths.parent(out)
     let stem = kicad_cli.import_job.stem_of(out)
-    let start = "Importing '$path' using $kind format...\n"
+    let shown_path = if std.os.windows() { path.replace("/", "\\") } else { path.clone() }
+    let start = "Importing '$shown_path' using $kind format...\n"
     let told: Vec<str> = []
     let d = read_design(kind, Source { path: path.clone(), data, stem: stem.clone(), fonts: kicad_cli.plot.places_here(), others: others.to_vec() }, mut told) catch { kicad_import.Broken { what } => {
         if what.is_empty() { return (254, empty, kicad_import.SchProject {}) }
@@ -542,7 +543,8 @@ fn run_inner(args: [str], for_project: bool, others: [str]) -> (u8, Vec<ProjectS
         d.project.places = places_of(texts.view_of(), meta.view_of())
     }
     for t in d.noted { kicad_cli.import_job.say("$t\n") }
-    kicad_cli.import_job.say("Successfully saved imported schematic to '$out'\n")
+    let shown_out = if std.os.windows() { out.replace("/", "\\") } else { out.clone() }
+    kicad_cli.import_job.say("Successfully saved imported schematic to '$shown_out'\n")
     if !for_project && tops > 1 { kicad_cli.import_job.say("${sheet_count(d)} sheets were written, but only '${kicad_cli.paths.leaf(out)}' is reachable: top-level sheets are recorded in a project file. Use 'kicad-cli import' to create one.\n") }
     if a.report == "none" {
         for w in d.warnings { kicad_cli.import_job.say("${kicad_cli.import_job.trimmed(w)}\n") }

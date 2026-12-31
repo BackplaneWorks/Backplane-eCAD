@@ -51,7 +51,7 @@ fn Pads.read(mut p: Pads) fails { Broken } {
     p.header(first)
     while p.lines.next() is .Some(l) {
         if l.starts_with("*PCB*") { p.read_setup() }
-        else if l.starts_with("*PART*") { p.read_parts()? }
+        else if l.starts_with("*PART*") { p.read_parts() }
         else if l.starts_with("*NET*") { p.read_nets() }
         else if l.starts_with("*ROUTE*") { p.read_routes() }
         else if l.starts_with("*TEXT*") { p.read_texts() }
@@ -137,11 +137,9 @@ fn label_of(first: str, mut s: Scan) -> PadsLabel {
     l
 }
 
-fn Pads.read_parts(mut p: Pads) fails { Broken } {
+fn Pads.read_parts(mut p: Pads) {
     while p.lines.row() is .Some(l) {
         if l.byte(0) == '{' || l.byte(0) == '}' { continue }
-        // KiCad loses names in other letters.
-        if p.lines.odd.contains(p.lines.at - 1) { fail broken("") }
         let s = scan(l)
         let (named, kind) = (s.word(), s.word())
         let part = PadsPart { name: "", decal: kind.clone(), others: [], explicit: false, x: s.real(), y: s.real(), turn: s.real(), labels: [] }
@@ -413,4 +411,14 @@ test "short forms of names and pins" {
     let pins = spread_pin("U{4-5}.{8-7}")
     assert pins.len() == 4 && pins[0] == "U4.8" && pins[1] == "U4.7" && pins[3] == "U5.7"
     assert spread_pin("R1.2").len() == 1 && spread_pin("R{7}.2")[0] == "R7.2"
+}
+
+test "PADS part records keep Windows Western names" {
+    let data: Vec<u8> = []
+    for c in std.bytes.of_str("!PADS-POWERPCB-V9.5-MILS! DESIGN\n*PCB*\nMAXIMUMLAYER 2\n*PART*\nR") { data.push(c) }
+    data.push(0xc9)
+    for c in std.bytes.of_str("1 D1 100 100 0 U N 0 -1 0 -1 0\n*END*\n") { data.push(c) }
+    let p = Pads.new(data)
+    p.read()?
+    assert p.parts.len() == 1 && p.parts[0].name == "RÉ1"
 }

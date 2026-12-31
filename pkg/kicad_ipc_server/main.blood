@@ -39,7 +39,7 @@ priv struct Options {
 
 priv struct Usage { why: str }
 
-priv const HELP: str = "Usage: kicad-blood-ipc --socket PATH_OR_URL [--parent-pid PID] [--idle-exit SECONDS] [--human-client NAME] [PROJECT_OR_FILE]\n\nServes the KiCad IPC API on a Unix socket (`ipc://PATH` or `PATH`) or loopback TCP (`tcp://127.0.0.1:PORT`).\n  --socket PATH         where to listen (ipc://... or tcp://127.0.0.1:PORT)\n  --parent-pid PID      exit when this process is gone\n  --idle-exit SECONDS   exit after this long without a request\n  --human-client NAME   the client whose edits are the person's own\n  --describe            print the native runtime manifest\n  --api-descriptor [FILE]  write the API's protobuf FileDescriptorSet to FILE or standard output\n  --version             print the version"
+priv const HELP: str = "Usage: kicad-blood-ipc [--socket PATH_OR_URL] [--parent-pid PID] [--idle-exit SECONDS] [--human-client NAME] [PROJECT_OR_FILE]\n\nServes the KiCad IPC API on a Unix socket (`ipc://PATH` or `PATH`) or loopback TCP (`tcp://127.0.0.1:PORT`).\n  --socket PATH         where to listen (ipc://... or tcp://127.0.0.1:PORT)\n  --parent-pid PID      exit when this process is gone\n  --idle-exit SECONDS   exit after this long without a request\n  --human-client NAME   the client whose edits are the person's own\n  --describe            print the native runtime manifest\n  --api-descriptor [FILE]  write the API's protobuf FileDescriptorSet to FILE or standard output\n  --version             print the version"
 
 priv fn value(args: [str], mut i: u64) -> str fails { Usage } {
     let flag = args[i].clone()
@@ -52,7 +52,7 @@ priv fn number(flag: str, s: str) -> u64 fails { Usage } {
     std.num.parse_u64(s) catch { _ => fail Usage { why: "$flag needs a number, not $s" } }
 }
 
-priv fn options(args: [str]) -> Options fails { Usage } {
+priv fn options(args: [str]) -> Options needs { std.sys.Fs, std.sys.Env } fails { Usage } {
     let o = Options {}
     let i: u64 = 0
     while i < args.len() {
@@ -91,7 +91,14 @@ priv fn options(args: [str]) -> Options fails { Usage } {
             o.socket = move p
         }
     }
-    if o.socket.is_empty() { fail Usage { why: "--socket is required" } }
+    if o.socket.is_empty() {
+        let root = if std.os.target() is .MacOs { "/tmp" } else { std.sys.temp_dir() }
+        let dir = kicad_cli.paths.join(root, "kicad")
+        if !(std.sys.Fs.exists(dir) ?? false) {
+            std.sys.Fs.create_dir_mode(dir, 448) catch { _ => fail Usage { why: "cannot create $dir" } }
+        }
+        o.socket = kicad_cli.paths.join(dir, "api.sock")
+    }
     o
 }
 
@@ -632,7 +639,7 @@ priv fn start(args: [str]) -> u8 needs { std.os.Libc, std.sys.Host, WinPipe, std
         let a = args[i].clone()
         if a == "--api-descriptor" { return write_descriptor(if i + 1 < args.len() { args[i + 1].clone() } else { "" }) }
         if a == "--describe" { say(kicad_ipc.manifest(descriptor())); return 0 }
-        if a == "--version" { say(kicad_ipc.VERSION); return 0 }
+        if a == "--version" { say(kicad_ipc.server_version()); return 0 }
         if a == "--help" || a == "-h" { say(HELP); return 0 }
     }
     try { run(options(args)?)?; 0 } catch {

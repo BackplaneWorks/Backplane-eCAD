@@ -54,9 +54,14 @@ impl Doc {
     /// KiCad generates stacks of micro vias only. The board's text is not read for any other.
     pub(super) fn in_stack(&self, via: Raw, micro: bool) -> R<bool> {
         let net = self.text_at(via.net_off, via.net_len)?;
+        let on = self.via_layers(via)?;
         for t in self.items.iter().filter(|t| t.kind == KB_ITEM_VIA && (t.at_x, t.at_y) == (via.at_x, via.at_y)) {
             if (t.uuid_hi, t.uuid_lo) != (via.uuid_hi, via.uuid_lo) && self.text_at(t.net_off, t.net_len)? == net {
-                return Ok(true);
+                // One that shares no copper with it stays where it is.
+                let its = self.via_layers(*t)?;
+                if on.is_empty() || its.is_empty() || on.iter().any(|l| its.contains(l)) {
+                    return Ok(true);
+                }
             }
         }
         Ok(micro && self.in_made_stack(via)?)
@@ -65,14 +70,20 @@ impl Doc {
         let (project, dru) = self.rules.texts();
         // The cursor again where it was last is no new place: the router would have to start over.
         let mut way = held.way();
-        way.pop_if(|p| nm(*p) == nm(to));
+        if held.spread().is_none() {
+            way.pop_if(|p| nm(*p) == nm(to));
+        }
         let way = way.into_iter().map(|p| Ok(json!({ "x": units(p[0])?, "y": units(p[1])? }))).collect::<R<Vec<_>>>()?;
-        Ok(json!({
+        let mut question = json!({
             "base_seq": self.rev, "seed": held.seed(), "x": units(to[0])?, "y": units(to[1])?,
             "project": project, "dru": dru, "shove": shove, "stack": held.stack,
             // Rounded corners may be cut, as `router_lead` shows them. An older engine leaves them whole.
             "arcs": true, "way": way, "also": held.others(), "alone": held.pair == Pair::Alone,
-        }))
+        });
+        if let Some(far) = held.spread() {
+            question["spread"] = json!(far);
+        }
+        Ok(question)
     }
     /// How a via lies with the cursor at `to`, and what it pushes. Not clear where the router finds no way.
     pub(super) fn router_lead(&mut self, held: &Held, to: XY, shove: bool) -> R<Dragged> {
@@ -85,11 +96,6 @@ impl Doc {
             Err(e) => return Err(e),
         };
         let reply: Value = serde_json::from_str(&reply).map_err(|e| format!("Invalid Blood reply: {e}"))?;
-        // It writes by itself and cannot tell a group about new pieces, so it leaves the group's tracks alone.
-        let grouped = |u: &Value| u.as_str().and_then(uuid_words).and_then(|k| self.stable.get(&k)).is_some_and(|id| self.groups.contains_member(*id));
-        if reply["removed"].as_array().is_some_and(|all| all.iter().any(grouped)) {
-            return Ok(out);
-        }
         let list = |k: &str| reply[k].as_array().ok_or(format!("Invalid Blood reply: no {k}"));
         let arcs = reply["arcs"].as_array().map_or(&[][..], |a| a);
         // Nothing changes: the last place that worked is where it was.
@@ -119,7 +125,7 @@ impl Doc {
     /// Write what `router_lead` showed, as one step.
     pub(super) fn router_drag(&mut self, actor: &str, held: &Held, to: XY, shove: bool) -> R<()> {
         let mut question = self.drag_question(held, to, shove)?;
-        let (label, mut tx) = ("Drag", 0);
+        let (label, mut tx) = (if held.spread().is_some() { "Spread tracks" } else { "Drag" }, 0);
         status("begin", unsafe { api().kb_tx_begin(self.h, actor.as_ptr(), actor.len(), label.as_ptr(), label.len(), &mut tx) })?;
         question["tx"] = json!(tx);
         // This commits by itself, so it is asked to have the teardrops follow.

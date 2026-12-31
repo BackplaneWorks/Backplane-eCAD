@@ -11,7 +11,8 @@ priv fn dragged_past(line: str,other: str,to: Point,short: bool = true) -> Optio
     .Some(vertices(plan.changed))
 }
 
-// The expected lines are what the running KiCad 10.99.0-bp.17.4 saved.
+// The expected lines are what the running KiCad 10.99.0-bp.17.4 saved, and the KiCad 11
+// nightly 3186da1fc1 where it says so. All others are the same in both.
 test "drag onto a via goes around it as KiCad does" {
     assert dragged_past("(start 2 3.5) (end 6 3.5)",
         r#"(via (at 4.476 1.432) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "") (uuid "o"))"#,pt(4500000,1000000)) ==
@@ -64,12 +65,13 @@ test "drag of a track beside its own rounded corner goes around a via as KiCad d
 }
 
 test "drag among copper of several nets goes around it as KiCad does" {
-    // Two pads of no net count as one net, which needs no room between them.
+    // Two pads of no net count as one net, which needs no room between them. As in KiCad 11 the
+    // near one is still gone round with the other, but not what lies near it in turn.
     let pads = r#"(footprint "p" (layer "F.Cu") (uuid "f") (at 6.819 4.374) (pad "1" smd oval (at 0 0) (size 0.9 0.5) (layers "F.Cu") (uuid "o")))
         (segment (start 7.486 3.386) (end 7.986 2.886) (width 0.25) (layer "F.Cu") (net "") (uuid "t"))
         (footprint "p" (layer "F.Cu") (uuid "g") (at 5.452 3.808) (pad "1" smd oval (at 0 0) (size 0.9 0.5) (layers "F.Cu") (uuid "q")))"#
     assert dragged_past("(start 2.5 2.5) (end 6.5 6.5)",pads,pt(6500000,4500000)) ==
-        .Some([pt(2500000,2500000),pt(5958173,2500000),pt(7594000,4135827),pt(7594000,4612173),pt(6500000,5706173),pt(6500000,6500000)])
+        .Some([pt(2500000,2500000),pt(3130827,2500000),pt(5243000,4612173),pt(6044000,4612173),pt(6500000,5068173),pt(6500000,6500000)])
     // The ways along two hulls that lie on the clearance to the nanometer.
     let near = r#"(via (at 10.13 1.384) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "B") (uuid "o"))
         (footprint "p" (layer "F.Cu") (uuid "f") (at 8.849 1.366) (pad "1" smd circle (at 0 0) (size 0.7 0.7) (layers "F.Cu") (net "C") (uuid "q")))"#
@@ -191,11 +193,11 @@ test "a slanted way along the board's edge is too near by rounding at some heigh
     }
 }
 
-test "the sides of a shape on copper are passed one by one as KiCad does" {
+test "the sides of a shape on copper are passed together as KiCad 11 does" {
     assert dragged_past("(start 10 4.5) (end 7 1.5)",
         r#"(gr_rect (start 6.875165 4.324187) (end 7.645371 5.895939) (stroke (width 0.05) (type solid)) (fill no) (layer "F.Cu") (uuid "o"))"#,pt(7500000,5500000)) ==
-        .Some([pt(10000000,4500000),pt(7995371,4500000),pt(7995371,4179212),pt(7000000,3183841),pt(7000000,1500000)])
+        .Some([pt(10000000,4500000),pt(8316159,4500000),pt(7000000,3183841),pt(7000000,1500000)])
     assert dragged_past("(start 6.5 3) (end 9 5.5)",
         r#"(gr_rect (start 7.973904 2.065334) (end 9.109342 2.819671) (stroke (width 0.05) (type solid)) (fill yes) (radius 0.129) (layer "F.Cu") (uuid "o"))"#,pt(8000000,3000000)) ==
-        .Some([pt(6500000,3000000),pt(7730582,3000000),pt(7897708,3167126),pt(8177774,3177774),pt(9000000,4000000),pt(9000000,5500000)])
+        .Some([pt(6500000,3000000),pt(7730582,3000000),pt(7900253,3169671),pt(7964647,3169671),pt(8177774,3177774),pt(9000000,4000000),pt(9000000,5500000)])
 }

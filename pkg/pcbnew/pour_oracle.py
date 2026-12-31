@@ -1,5 +1,6 @@
 """Compares refilled pours with KiCad's on random boards whose zones, rule areas and copper polygons have arcs among their sides.
 pour_oracle.py KICAD_CLI PROBE BOARDS SEED. Build PROBE with blood build zone_probe.rebuilt.main -o PROBE. Needs shapely. DUMP=dir keeps the boards.
+WITH=machined puts backdrilled, counterbored and countersunk vias and pads on boards of four layers.
 WITHOUT=arcs,hatch,smooth,keepout,poly,wide,inner,custom,fp,thermal leaves those things out.
 A pour differs when more than 0.0005 mm2 of it is in one program's copper only."""
 import json, math, os, random, re, subprocess, sys, tempfile, uuid
@@ -8,6 +9,8 @@ from shapely.geometry import Polygon
 from shapely.ops import unary_union
 K, P, N, S = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]); ROOT = os.environ.get('DUMP') or tempfile.mkdtemp()
 HEAD = '(kicad_pcb (version 20261031) (generator "pcbnew") (general (thickness 1.6)) (paper "A2") (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (1 "F.Mask" user) (3 "B.Mask" user) (25 "Edge.Cuts" user)) (setup)\n'
+MACHINED = os.environ.get('WITH') == 'machined'
+if MACHINED: HEAD = HEAD.replace('(2 "B.Cu" signal)', '(4 "In1.Cu" signal) (6 "In2.Cu" signal) (2 "B.Cu" signal)')
 CELL = 16; OFF = set(os.environ.get('WITHOUT', '').split(','))
 def board(r):
     ids = {}; out = ['(gr_rect (start -9 -9) (end %d %d) (stroke (width 0.05) (type solid)) (fill no) (layer "Edge.Cuts") (uuid "%s"))' % (4 * CELL - 7, 3 * CELL - 7, uuid.UUID(int=r.getrandbits(128), version=4))]
@@ -24,7 +27,14 @@ def board(r):
         return '(polygon (pts %s))' % s
     def zone(cx, cy, lo, hi, order):
         u = ident(); ids[u] = 1; mode = one(['', '', '', ' (hatch_thickness 0.6) (hatch_gap 0.9) (hatch_orientation %s)' % one(['0', '30'])]) if 'hatch' not in OFF else ''
-        out.append('(zone %s (layers %s) (uuid "%s") (hatch edge 0.5) (priority %d) (connect_pads%s (clearance %s)) (min_thickness %s) (fill yes%s (thermal_gap 0.3) (thermal_bridge_width 0.4)%s%s%s) %s)' % (net(), one(['"F.Cu"', '"F.Cu" "B.Cu"']), u, order, ' yes' if 'thermal' in OFF else one(['', '', ' yes', ' no']), n(.1, .4), one(['0.1', '0.2', '0.25']), ' (mode hatch)' if mode else '', '' if 'smooth' in OFF else one(['', '', ' (smoothing chamfer) (radius 0.7)', ' (smoothing fillet) (radius 0.6)']), ' (island_removal_mode 1)' if r.random() < .5 else '', mode, ring(cx, cy, lo, hi)))
+        out.append('(zone %s (layers %s) (uuid "%s") (hatch edge 0.5) (priority %d) (connect_pads%s (clearance %s)) (min_thickness %s) (fill yes%s (thermal_gap 0.3) (thermal_bridge_width 0.4)%s%s%s) %s)' % (net(), one(['"F.Cu" "In1.Cu"', '"In2.Cu" "B.Cu"', '"F.Cu" "In1.Cu" "In2.Cu" "B.Cu"'] if MACHINED else ['"F.Cu"', '"F.Cu" "B.Cu"']), u, order, ' yes' if 'thermal' in OFF else one(['', '', ' yes', ' no']), n(.1, .4), one(['0.1', '0.2', '0.25']), ' (mode hatch)' if mode else '', '' if 'smooth' in OFF else one(['', '', ' (smoothing chamfer) (radius 0.7)', ' (smoothing fillet) (radius 0.6)']), ' (island_removal_mode 1)' if r.random() < .5 else '', mode, ring(cx, cy, lo, hi)))
+    def machining():
+        s = ''
+        if r.random() < .5: s += ' (backdrill (size %g) (layers "B.Cu" "%s"))' % (one([.5, .9, 1.3, 2]), one(['In1.Cu', 'In2.Cu']))
+        if r.random() < .3: s += ' (tertiary_drill (size %g) (layers "F.Cu" "%s"))' % (one([.5, .9, 1.3, 2]), one(['F.Cu', 'In1.Cu']))
+        for side in ('front', 'back'):
+            if r.random() < .3: s += ' (%s_post_machining %s)' % (side, one(['counterbore (size 1.2) (depth 0.3)', 'counterbore (size 1.8) (depth 0.8)', 'countersink (size 1.6) (angle 90)', 'countersink (size 0.7) (angle 60)']))
+        return s
     for q in range(12):
         cx, cy = CELL * (q % 4), CELL * (q // 4); near = lambda d=5: (cx + n(-d, d), cy + n(-d, d))
         zone(cx, cy, *((7.4, 7.5) if 'wide' in OFF else (5, 7.5)), 1 + q)
@@ -35,7 +45,9 @@ def board(r):
             a, b = near(), near(); m = ((a[0] + b[0]) / 2 - (b[1] - a[1]) * .3, (a[1] + b[1]) / 2 + (b[0] - a[0]) * .3)
             out.append(('(segment (start %g %g) (end %g %g)' % (*a, *b) if r.random() < .5 else '(arc (start %g %g) (mid %.6f %.6f) (end %g %g)' % (*a, *m, *b)) + ' (width %s) (layer "%s") %s (uuid "%s"))' % (n(.15, .5), one(['F.Cu', 'B.Cu']), net(), ident()))
         for _ in range(r.randint(0, 2)): out.append('(via (at %g %g) (size 0.8) (drill 0.4) (layers "F.Cu" "B.Cu") %s (uuid "%s"))' % (*near(), net(), ident()))
+        for _ in range(r.randint(1, 4) if MACHINED else 0): out.append('(via (at %g %g) (size 0.8) (drill 0.4)%s (layers "F.Cu" "B.Cu") %s (uuid "%s"))' % (*near(), machining(), net(), ident()))
         pads = ''
+        for k in range(r.randint(1, 3) if MACHINED else 0): pads += '(pad "%d" thru_hole %s (at %g %g) (size 1.6 1.6) (drill 0.8)%s (layers "*.Cu") %s%s (uuid "%s"))' % (9 + k, one(['circle', 'rect', 'oval']), n(-4, 4), n(-4, 4), machining(), net(), one(['', '', ' (zone_connect 0)', ' (zone_connect 2)']), ident())
         for k in range(r.randint(1, 3)):
             f = one(['circle', 'rect', 'oval', 'roundrect', 'rect' if 'custom' in OFF else 'custom']); w = n(.8, 2); extra = '(roundrect_rratio 0.25)' if f == 'roundrect' else '(options (clearance outline) (anchor circle)) (primitives (gr_poly %s (width 0) (fill yes)))' % ring(0, 0, 1, 2)[9:-1] if f == 'custom' else ''
             pads += '(pad "%d" smd %s (at %g %g %s) (size %g %g) (layers "F.Cu") %s %s (uuid "%s"))' % (k, f, *(n(-4, 4), n(-4, 4)), one(['0', '45', '90', '20']), w, w if f == 'circle' else n(.6, 2), extra, net(), ident())

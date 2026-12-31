@@ -188,11 +188,12 @@ impl KicadBloodPane {
         }
     }
 
-    fn open_library_target(
+    pub(super) fn open_library_target(
         &mut self,
         mode: EditorMode,
         path: &Path,
         select: Option<(&str, u32, u32)>,
+        invoking_project: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         let same_path = |a: &Path, b: &Path| {
@@ -246,6 +247,7 @@ impl KicadBloodPane {
                             ));
                         }
                     }
+                    self.library_project.insert(existing.entity_id(), invoking_project);
                     self.enter(mode, cx);
                     return Ok(());
                 }
@@ -268,12 +270,13 @@ impl KicadBloodPane {
 
         let doc = LibDoc::open(path)?;
         let editor = cx.new(|cx| LibraryEditor::new(doc, cx));
-        let (theme, chrome, forwarder, fp_auto_zoom, sync_pins_mode) = (
+        let (theme, chrome, forwarder, fp_auto_zoom, sync_pins_mode, length_unit) = (
             self.theme,
             self.chrome,
             self.events.key_forwarder(),
             self.fp_auto_zoom,
             self.sync_pins_mode,
+            self.ui.status_bar.unit(),
         );
         editor.update(cx, |l, cx| {
             l.set_theme(theme, cx);
@@ -281,6 +284,7 @@ impl KicadBloodPane {
             l.set_key_forwarder(forwarder);
             l.set_fp_auto_zoom(fp_auto_zoom);
             l.set_synced_pins_mode(sync_pins_mode);
+            l.set_length_unit(length_unit, cx);
         });
         if let Some((name, unit, style)) = select {
             if !editor.update(cx, |l, cx| l.select_part(name, unit, style, cx)) {
@@ -295,12 +299,14 @@ impl KicadBloodPane {
                     this.library_renamed(from.clone(), to.clone(), cx);
                 }
                 LibraryEvent::Deleted(path) => this.library_deleted(emitter, path.clone(), cx),
+                LibraryEvent::Datasheet => this.show_datasheet(cx),
                 LibraryEvent::Changed => {}
             }
             this.title(cx);
             cx.notify();
         })
         .detach();
+        self.library_project.insert(editor.entity_id(), invoking_project);
         self.add_library(mode, editor, cx);
         self.enter(mode, cx);
         Ok(())
@@ -404,12 +410,14 @@ impl KicadBloodPane {
             return;
         };
 
+        let invoking_project = Some(root_base.with_extension("kicad_pro")).filter(|p| p.is_file());
         match resolve_symbol_library_file(&project_dir, &target.lib_id) {
             Ok((file, name)) => {
                 match self.open_library_target(
                     EditorMode::Symbol,
                     &file,
                     Some((&name, target.unit, target.style)),
+                    invoking_project,
                     cx,
                 ) {
                     Ok(()) => {
@@ -504,8 +512,9 @@ impl KicadBloodPane {
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf();
 
+        let invoking_project = Some(board_path.with_extension("kicad_pro")).filter(|p| p.is_file());
         match resolve_footprint_library_file(&project_dir, &lib_id) {
-            Ok(file) => match self.open_library_target(EditorMode::Footprint, &file, None, cx) {
+            Ok(file) => match self.open_library_target(EditorMode::Footprint, &file, None, invoking_project, cx) {
                 Ok(()) => {
                     self.message = Some(format!("Opened {lib_id} in Footprint Editor"));
                 }

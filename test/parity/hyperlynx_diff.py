@@ -327,7 +327,7 @@ def main():
     ap.add_argument("--options", action="store_true", help="Run CLI option and error-code parity suite")
     ap.add_argument(
         "--kicad-cli",
-        default=os.path.expanduser("~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli"),
+        default=os.path.expanduser("~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5/bin/kicad-cli"),
     )
     args = ap.parse_args()
 

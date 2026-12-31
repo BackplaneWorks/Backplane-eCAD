@@ -10,7 +10,7 @@ import hashlib, json, os, pickle, re, shutil, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 HOME = os.path.expanduser("~")
-KICAD = os.environ.get("KICAD_CLI", HOME + "/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli")
+KICAD = os.environ.get("KICAD_CLI", HOME + "/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5/bin/kicad-cli")
 TMP = os.environ.get("BP_TMP", HOME + "/.cache/bp-tmp")
 CACHE = os.path.join(TMP, "jobset-settings")
 
@@ -97,8 +97,8 @@ DATES = [rb"\d{4}-\d\d-\d\d[T ,]+\d\d:\d\d(:\d\d)?([+-]\d\d:?\d\d|Z)?", rb"\d{4}
          rb"\w{3} \d\d \w{3} \d{4} \d\d:\d\d:\d\d [AP]M \w+", rb"\w{3} \w{3} +\d+ \d\d:\d\d:\d\d \d{4}", rb"D:\d{14}[^)]*", rb"\w+day \d\d \w+ \d{4} \d\d:\d\d:\d\d( \w\w)?", rb"\d{4}-\d\d-\d\d \d\d:\d\d"]
 
 # Who wrote a file, and what is worked out from its bytes.
-SELF = [rb"%TF\.GenerationSoftware.*|%TF\.CreationDate.*|%TF\.MD5,.*|G04 Created by .*|G04 #@! TF\.(GenerationSoftware|CreationDate|MD5).*",
-        rb'\(pcb "?[^\s"]*"?', rb'\+blood', rb"; (DRILL file|#@! TF\.(CreationDate|GenerationSoftware)).*", rb"### (Footprint positions|Printed by) .*", rb"M02\*"]
+SELF = [rb"%TF\.CreationDate.*|%TF\.MD5,.*|(?<= date )\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:[+-]\d\d:\d\d|Z)?|G04 #@! TF\.(CreationDate|MD5).*",
+        rb'\(pcb "?[^\s"]*"?', rb'\+blood', rb"; (DRILL file|#@! TF\.CreationDate).*", rb"### (Footprint positions|Printed by) .*", rb"M02\*"]
 
 def printed(data):
     """What PostScript draws, as coarse pictures: KiCad sets colours and pens over again where nothing changes."""
@@ -132,7 +132,7 @@ def plain(data):
     except ValueError: tree = None
     if tree is not None:
         def even(v):
-            if isinstance(v, dict): return {k: even(w) for k, w in sorted(v.items()) if k not in ("GenerationSoftware", "CreationDate", "date", "kicad_version", "generator")}
+            if isinstance(v, dict): return {k: even(w) for k, w in sorted(v.items()) if k not in ("CreationDate", "date", "kicad_version", "generator")}
             if isinstance(v, list): return sorted((even(w) for w in v), key=lambda w: json.dumps(w))
             return round(v, 4) if isinstance(v, float) else v
         data = json.dumps(even(tree), indent=0).encode()

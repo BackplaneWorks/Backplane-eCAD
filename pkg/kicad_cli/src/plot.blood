@@ -5,7 +5,7 @@ namespace kicad_cli.plot
 pub const BRIDGE: u8 = 254
 
 /// What the title block prints for `${KICAD_VERSION}` in the build this matches.
-priv const BUILD: str = "backplane-kicad-v10.99.0-bp.17.3-24-gaa7c2c72031"
+priv fn plot_version() -> str { kicad_cli.release.plot_tag() }
 
 pub fn timestamp() -> str needs { std.sys.Clock } {
     let now = std.sys.Clock.wall()
@@ -33,11 +33,11 @@ struct Request {
     /// Pixels to an inch of a PNG file, and whether its edges are soft.
     dpi: i64 = 300
     smooth: bool = true
-    /// Only jobs of a jobset or API say these: the paper to fit the pages on, the thinnest line, the one sheet to plot, and disabling hop-overs.
+    /// Only jobs of a jobset or API say these: the paper to fit the pages on, the thinnest line, and the one sheet to plot.
     paper: str = ""
     thin: Option<i64> = .None
     one: Option<str> = .None
-    hop: bool = true
+    hop: bool = false
 }
 
 /// Fits a page on another paper, `A4` or `A`. PostScript keeps its paper and only draws smaller or larger.
@@ -72,9 +72,7 @@ priv fn read_request(args: [str], pdf: bool, png: bool = false) -> Option<Reques
         } else if a == "-b" || a == "--black-and-white" {
             r.mono = true
         } else if a == "--draw-hop-over" {
-            // Wires hop as the project says, with it or without.
-        } else if a == "--no-hop-over" {
-            r.hop = false
+            r.hop = true
         } else if a == "--pages" && i < args.len() {
             r.pages = []
             if !args[i].is_empty() { for n in args[i].split(",") { r.pages.push(n.trim().clone()) } }
@@ -132,7 +130,7 @@ priv fn read_request(args: [str], pdf: bool, png: bool = false) -> Option<Reques
 priv fn schematic_options(r: Request) -> kicad_plot.SchematicOptions needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } fails { kicad_plot.Unsupported } {
     let o = kicad_plot.SchematicOptions {
         mono: r.mono, family: r.family.clone(), defined: r.defined.clone(), sheet: sheet_from_here(r.sheet), pages: r.pages.clone(), theme: colours(r)
-        default_hop: schematic_hop(), show_hop_over: r.hop, background: r.background, frame: r.frame, version: BUILD, places: .Some(places_here()), vars: sheet_vars(), world: world_here()
+        default_hop: schematic_hop(), show_hop_over: r.hop, background: r.background, frame: r.frame, version: plot_version(), places: .Some(places_here()), vars: sheet_vars(), world: world_here()
     }
     if r.thin is .Some(n) { o.thin = n }
     o.one = r.one.clone()
@@ -171,6 +169,10 @@ priv fn sheet_tail(path: str) -> str {
 }
 
 priv fn save(path: str, move data: std.bytes.Bytes) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if path.ends_with("/") {
+        std.sys.Fs.make_dir_all(path) catch { _ => {} }
+        return tell_saved(path, false)
+    }
     tell_saved(path, kicad_cli.paths.publish_bytes(path, data.view_of()))
 }
 
@@ -492,9 +494,8 @@ priv fn link_asks(s: str) -> bool { s.contains("$${VCS") || s.contains("$${CURRE
 
 pub fn schematic_pdf(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Process } {
     let .Some(r) = read_request(args, true) else { return BRIDGE }
-    // Only a job has a folder here, where the file is named after the first sheet it shows.
+    // A plot job names the PDF after its first sheet. A CLI directory uses the schematic name.
     let folder = r.out.ends_with("/")
-    if folder && r.one.is_none() { return BRIDGE }
     if no_schematic(r.input) is .Some(code) { return code }
     r.input = whole_path(r.input)
     let options = schematic_options(r) catch { kicad_plot.Unsupported { what } => return give_up(what) }
@@ -509,7 +510,7 @@ pub fn schematic_pdf(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
     for i in 0..drawn.len() { put_on(mut drawn[i], r.paper, false) }
     let stem = eeschema.erc.sheet_stem(kicad_plot.base_name(r.input))
     let out_dir = !r.out.is_empty() && !folder && (try std.sys.Fs.stat(r.out)) is .Ok(st) && st.kind == std.sys.FileKind.Dir
-    let path = if folder { "${r.out}${drawn[0].root}${sheet_tail(drawn[0].below)}.pdf" } else if out_dir { kicad_cli.paths.join(r.out, "$stem.pdf") } else if r.out.is_empty() { "$stem.pdf" } else { r.out.clone() }
+    let path = if folder && r.one.is_some() { "${r.out}${drawn[0].root}${sheet_tail(drawn[0].below)}.pdf" } else if folder || out_dir { kicad_cli.paths.join(r.out, "$stem.pdf") } else if r.out.is_empty() { "$stem.pdf" } else { r.out.clone() }
     let now = timestamp()
     let info = kicad_plot.PdfInfo {
         creator: "Eeschema-PDF", title: drawn[0].title.title.clone()
@@ -564,16 +565,18 @@ priv fn documents_folder() -> str needs { std.sys.Env } {
 }
 
 // `vars` with the person's path variables and the folders KiCad sets itself, where they are not set yet.
-priv fn with_folders(vars: Map<str, str>) -> Map<str, str> needs { std.sys.Fs, std.sys.Env } {
+pub fn with_folders(vars: Map<str, str>, stock: str = "") -> Map<str, str> needs { std.sys.Fs, std.sys.Env } {
     let all = vars.clone()
     with_own(mut all)
-    let home = kicad_cli.erc.library_home()
+    let home = if stock.is_empty() { kicad_cli.erc.library_home() } else { eeschema.erc.LibraryHome.new("", stock) }
+    if !all.contains("KICAD_STOCK_DATA_HOME") { all.insert("KICAD_STOCK_DATA_HOME", home.stock.clone()) }
+    if !all.contains("BACKPLANE_KICAD_LIBRARY") { all.insert("BACKPLANE_KICAD_LIBRARY", "${home.stock}/backplane-library") }
     for kind in ["SYMBOL_DIR", "FOOTPRINT_DIR", "3DMODEL_DIR", "TEMPLATE_DIR"] {
         let key = "KICAD10_$kind"
         if all.lookup(key) is .None { if home.vars.lookup(key) is .Some(v) { all.insert(key, v.clone()) } }
     }
     let mine = "${documents_folder()}/kicad/10.99"
-    for x in [("KICAD_USER_TEMPLATE_DIR", "$mine/template/"), ("KICAD_TEAM_LIBRARIES", "$mine/team-libraries"), ("KICAD10_3RD_PARTY", "$mine/3rdparty/"), ("KICAD10_DESIGN_BLOCK_DIR", "/usr/local/share/kicad/blocks/")] {
+    for x in [("KICAD_USER_TEMPLATE_DIR", "$mine/template/"), ("KICAD_TEAM_LIBRARIES", "$mine/team-libraries"), ("KICAD10_3RD_PARTY", "$mine/3rdparty/"), ("KICAD10_DESIGN_BLOCK_DIR", "${home.stock}/blocks/")] {
         if all.lookup(x.0) is .None { all.insert(x.0.clone(), x.1.clone()) }
     }
     all
@@ -734,7 +737,7 @@ priv fn read_board_request(args: [str], pdf: bool, ps: bool = false, png: bool =
     if pdf && r.many && r.pages { r.wrong = .Some("Cannot use more than one mode flag"); return .Some(r) }
     r.board.frame = r.frame
     r.board.pdf = pdf
-    r.board.version = BUILD
+    r.board.version = plot_version()
     .Some(r)
 }
 
@@ -753,15 +756,15 @@ priv fn home_dir() -> str needs { std.sys.Env } {
     clean_env_path(std.sys.Env.var("USERPROFILE") ?? "")
 }
 
-// KiCad 17.4 uses choice 2 (four line widths) in a fresh profile.
+// KiCad 17.4 leaves wire hops off in a fresh profile.
 pub fn schematic_hop() -> u64 needs { std.sys.Fs, std.sys.Env } {
     let folder = settings_folder()
-    if folder.is_empty() { return 2 }
+    if folder.is_empty() { return 0 }
     let raw = std.sys.Fs.read_text("$folder/eeschema.json") ?? ""
-    if raw.is_empty() { return 2 }
+    if raw.is_empty() { return 0 }
     let root = std.json.Cursor.new(raw)
-    let .Some(drawing) = root.opt_field("drawing") ?? .None else { return 2 }
-    drawing.u64_or("hop_over_size_choice", 2) ?? 2
+    let .Some(drawing) = root.opt_field("drawing") ?? .None else { return 0 }
+    drawing.u64_or("hop_over_size_choice", 0) ?? 0
 }
 
 // Where KiCad keeps its settings.
@@ -1034,7 +1037,7 @@ pub fn gerber_board_nodes(move text: str, move nodes: Vec<kicad_sexpr.Node>, pat
     opt.vars = sheet_vars()
     if sheet is .Some(name) {
         opt.frame = true
-        opt.version = BUILD
+        opt.version = plot_version()
         if !name.is_empty() { opt.sheet = sheet_place(name, project_folder(path), opt.vars) }
     }
     opt.world = if opt.frame || text.contains("@{") || pro.contains("@{") { world_here() } else { world_today() }
@@ -1072,11 +1075,13 @@ priv fn nothing_plotted(r: BoardRequest) -> u8 needs { std.sys.Fs, std.sys.Stdio
     0
 }
 
-pub fn board_svg(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+pub fn board_svg(args: [str], saved_plot: bool = false) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     let .Some(r) = read_board_request(args, false) else { return give_up("this option") }
     if r.wrong is .Some(why) { return refuse(why) }
-    if !r.many && r.out.ends_with("/") { return BRIDGE }
     if no_board(r.input) { return 3 }
+    // Gerber jobs have no SVG color theme. KiCad's unspecified layer ink is
+    // transparent black. Monochrome jobs use an opaque black pen instead.
+    r.board.unspecified_colors = saved_plot && !r.board.mono
     let b = load_board(mut r) catch { kicad_plot.Unsupported { what } => return give_up(what) }
     let .Some((all, common)) = picked(b, r) else { return 1 }
     let runs: Vec<Vec<u64>> = []
@@ -1117,12 +1122,12 @@ pub fn board_svg(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.C
             across: b.w.to_i64() * 25400, down: b.h.to_i64() * 25400, head: if r.frame { .Some(b.frame_view()) } else { .None }
         }
         if !save(p.0, b.svg(p.1, page)) {
-            let _ = try std.sys.Stdio.write_out("Done.\n")
+            if !saved_plot { let _ = try std.sys.Stdio.write_out("Done.\n") }
             return 2
         }
     }
     for n in b.notes { std.sys.Stdio.eprintln("warning: $n") }
-    let _ = try std.sys.Stdio.write_out("Done.\n")
+    if !saved_plot { let _ = try std.sys.Stdio.write_out("Done.\n") }
     0
 }
 
@@ -1131,7 +1136,6 @@ pub fn board_ps(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Cl
     let .Some(r) = read_board_request(args, false, true) else { return give_up("this option") }
     if r.wrong is .Some(why) { return refuse(why) }
     let many = r.many || !r.single
-    if !many && r.out.ends_with("/") { return BRIDGE }
     if !many { for k in ["LAYER", "SHEETNAME", "SHEETPATH"] { if r.defines.contains(k) { return give_up("the variable $k of a single file") } } }
     if no_board(r.input) { return 3 }
     let b = load_board(mut r) catch { kicad_plot.Unsupported { what } => return give_up(what) }
@@ -1168,7 +1172,10 @@ pub fn board_ps(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Cl
     for (path, data) in move files {
         let dir = std.path.parent(path) catch { _ => "" }
         if !dir.is_empty() { std.sys.Fs.make_dir_all(dir) catch { _ => {} } }
-        if !save(path, move data) { return 2 }
+        if !save(path, move data) {
+            if path.ends_with("/") { let _ = try std.sys.Stdio.write_out("Done.\n") }
+            return 2
+        }
     }
     for n in b.notes { std.sys.Stdio.eprintln("warning: $n") }
     let _ = try std.sys.Stdio.write_out("Done.\n")
@@ -1231,7 +1238,6 @@ fn write_board_pdf(args: [str], numbered: bool) -> u8 needs { std.sys.Fs, std.sy
     r.defines.insert("VARIANT", if r.variants.is_empty() { "" } else { r.variants[0].clone() })
     r.board.numbered = numbered
     r.board.one_file = !r.many
-    if !r.many && r.out.ends_with("/") { return BRIDGE }
     if no_board(r.input) { return 3 }
     let b = load_board(mut r) catch { kicad_plot.Unsupported { what } => return give_up(what) }
     r.out = with_values(r.out, r.defines)

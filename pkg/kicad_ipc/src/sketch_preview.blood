@@ -1,0 +1,109 @@
+/// What Sketch Route shows before it is on the board: the ways SketchRoute would lay, found on a copy, so that
+/// nobody has to wait for the board meanwhile.
+namespace kicad_ipc
+
+/// An end of a connection: the item's UUID, or, where the file has none, the net and the place in nm.
+@derive(std.Json)
+priv struct SketchEnd { id: str = "", x: i64 = 0, y: i64 = 0 }
+
+@derive(std.Json)
+priv struct SketchLink { net: str, from: SketchEnd, to: SketchEnd }
+
+/// Someone else is at work there, in nm and on all layers.
+@derive(std.Json)
+priv struct SketchKeepout { x1: i64, y1: i64, x2: i64, y2: i64 }
+
+@derive(std.Json)
+priv struct SketchRequest {
+    /// The board as it is now, and its file, beside which the project and the rules are.
+    text: str
+    path: str = ""
+    links: Vec<SketchLink>
+    guide: Vec<Vec<i64>> = []
+    /// The copper layer to keep to, by name.
+    layer: str = ""
+    limit_ms: u64 = 0
+    keepouts: Vec<SketchKeepout> = []
+}
+
+@derive(std.Json)
+priv struct SketchReply {
+    error: str = ""
+    routed: u64 = 0
+    vias: u64 = 0
+    length_nm: i64 = 0
+    timed_out: bool = false
+    elapsed_ms: u64 = 0
+    /// Tracks and vias as text of the board's file, in the order they are laid.
+    items: Vec<str> = []
+    /// Which of the links have no way.
+    failed: Vec<u64> = []
+}
+
+priv fn sketch_end(b: pcbnew.board.Board, ids: Map<str, u64>, net: str, e: SketchEnd) -> Option<u64> {
+    if !e.id.is_empty() { if ids.lookup(e.id.lower()) is .Some(i) { return .Some(i) } }
+    let at = pcbnew.geom.pt(e.x, e.y)
+    let (best, least): (Option<u64>, f64) = (.None, 1000.0)
+    for i in 0..b.items.len() {
+        let it = b.items[i]
+        if it.kind != .Pad && it.kind != .Via && it.kind != .Track && it.kind != .Arc { continue }
+        if b.nets[it.net].name != net { continue }
+        for p in anchors(b, i) {
+            let d = pcbnew.geom.norm(p, at)
+            if d < least { least = d; best = Option.Some(i) }
+        }
+    }
+    best
+}
+
+/// `route.sketch`: JSON in and out, as SketchRequest and SketchReply. It changes nothing.
+pub fn sketch_preview(input: str) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let t0 = route_millis()
+    let ask = std.json.decode<SketchRequest>(input) catch { _ => return std.json.encode(SketchReply { error: "the request cannot be read" }) }
+    let b = pcbnew.board.parse(ask.text) catch { pcbnew.board.Bad { why } => return std.json.encode(SketchReply { error: "board parse failed: $why" }) }
+    load_route_regions(mut b, ask.path)
+    let nodes = kicad_sexpr.parse(ask.text) catch { _ => return std.json.encode(SketchReply { error: "the board cannot be read" }) }
+    let numbered = document_nets(DOC_PCB, ask.text, nodes.view_of()).2
+    let preferred = if ask.layer.is_empty() { pcbnew.board.NO_LAYER } else { pcbnew.board.layer_id(ask.layer) }
+
+    let reply = SketchReply { }
+    let ids = uuids_of(b)
+    let found: Vec<(Gap, u64)> = []
+    for i in 0..ask.links.len() {
+        let l = ask.links[i]
+        let gap: Option<Gap> = .None
+        if sketch_end(b, ids, l.net, l.from) is .Some(x) {
+            if sketch_end(b, ids, l.net, l.to) is .Some(y) { if x != y && b.items[x].net == b.items[y].net { gap = gap_between(b, x, y) } }
+        }
+        if gap is .Some(g) { found.push((g, i)) } else { reply.failed.push(i) }
+    }
+    // The short ones first, as in SketchRoute.
+    found.sort_by { p, q => pcbnew.geom.norm(p.0.from, p.0.to).to_i64().cmp(pcbnew.geom.norm(q.0.from, q.0.to).to_i64()) }
+    let gaps: Vec<Gap> = []
+    for f in found { gaps.push(f.0) }
+
+    let base = if ask.path.ends_with(".kicad_pcb") { ask.path[0..ask.path.len() - 10].clone() } else { "" }
+    let project = if base.is_empty() { "" } else { std.sys.Fs.read_text("$base.kicad_pro") ?? "" }
+    let dru = if base.is_empty() { "" } else { std.sys.Fs.read_text("$base.kicad_dru") ?? "" }
+    let nets = pcbnew.stackup.parse_kicad_pro_net_settings(project) catch { _ => pcbnew.stackup.NetSettings.new() }
+    let guide: Vec<pcbnew.router.Point> = []
+    for p in ask.guide { if p.len() == 2 { guide.push(pcbnew.router.Point { x: p[0], y: p[1] }) } }
+    let keepouts: Vec<pcbnew.router.Segment> = []
+    for k in ask.keepouts { keepouts.push(keepout_of(k.x1, k.y1, k.x2, k.y2, pcbnew.board.ALL_CU)) }
+    let Ways { best, timed_out } = find_ways(b, ask.text, gaps, Search { nets, project, dru, keepouts, guide, preferred, no_vias: false,
+        width: 0, narrow: 0, until: t0 + (if ask.limit_ms > 0 { ask.limit_ms } else { 30000 }) })
+    for i in 0..gaps.len() {
+        let .Some(way) = best[i] else { reply.failed.push(found[i].1); continue }
+        reply.routed += 1
+        let name = b.nets[b.items[gaps[i].a].net].name
+        for l in way.laid {
+            if l.via.is_some() { reply.vias += 1 } else { reply.length_nm += pt_dist_nm(l.from.x, l.from.y, l.to.x, l.to.y) }
+            let text = to_text_for(laid_copper(b, l, fresh_id(), name), numbered) catch { Unsupported { what } => return std.json.encode(SketchReply { error: move what }) }
+            reply.items.push(move text)
+        }
+    }
+    reply.failed.sort()
+    reply.timed_out = timed_out
+    reply.elapsed_ms = route_millis() - t0
+    std.json.encode(reply)
+}

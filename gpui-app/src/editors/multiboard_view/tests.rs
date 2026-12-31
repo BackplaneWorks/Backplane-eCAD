@@ -310,3 +310,32 @@ fn choices_go_between_the_system_and_its_boards() {
     let events = lit::of_choice(&s, &lit::Aim::None, [(0, 0)]);
     assert_eq!(events.iter().map(|e| e.pins.clone()).collect::<Vec<_>>(), [[("J2".to_owned(), "1".to_owned()), ("J3".into(), "1".into())]]);
 }
+
+#[test]
+fn cable_length_and_display_honor_mm_mil_and_in() {
+    use crate::engine::LengthUnit;
+
+    for unit in [LengthUnit::Mm, LengthUnit::Mil, LengthUnit::In] {
+        assert_eq!(parse_cable_length_in("", unit).unwrap(), 0.0);
+        assert_eq!(parse_cable_length_in("0", unit).unwrap(), 0.0);
+        // Displayed upper bound (1000 m = 1e6 mm) is accepted; 1 nm above and negative are refused.
+        let max_s = fmt_length_num(1_000_000.0, unit);
+        assert_eq!(parse_cable_length_in(&max_s, unit).unwrap(), 1_000_000.0);
+        assert!(parse_cable_length_in("1000000.000001mm", unit).is_err());
+        assert!(parse_cable_length_in("-0.000001mm", unit).is_err());
+        assert!(parse_cable_length_in("-1", unit).is_err());
+        assert!(parse_cable_length_in("junk", unit).is_err());
+        assert!(parse_cable_length_in("\u{2212}1", unit).is_err());
+        assert!(parse_cable_length_in("1\u{20ac}", unit).is_err());
+
+        // Awkward 1 nm length round-trips to exact 1 nm in all three units.
+        let shown = fmt_length_num(123.456789, unit);
+        assert_eq!(parse_cable_length_in(&shown, unit).unwrap(), 123.456789);
+    }
+
+    assert_eq!(parse_cable_length_in("100", LengthUnit::Mm).unwrap(), 100.0);
+    assert_eq!(parse_cable_length_in("1000", LengthUnit::Mil).unwrap(), 25.4);
+    assert_eq!(parse_cable_length_in("10", LengthUnit::In).unwrap(), 254.0);
+    assert_eq!(parse_cable_length_in("10in + 500mil", LengthUnit::Mm).unwrap(), 266.7);
+    assert_eq!(parse_cable_length_in("5\u{00b5}m", LengthUnit::In).unwrap(), 0.005);
+}

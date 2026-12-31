@@ -15,6 +15,23 @@ pub struct UpdateOptions {
     pub delete_extra: bool,
     /// Exchange a part for the footprint the schematic names now.
     pub replace: bool,
+    /// Transfer schematic/netlist symbol groups onto PCB groups ("Group footprints based on symbol group").
+    pub transfer_groups: bool,
+    /// After Update PCB commits, automatically apply saved design-block layouts to newly added
+    /// linked groups ("Apply design block layouts to new groups", Update PCB only).
+    pub apply_design_block_layouts: bool,
+}
+
+/// Default options for `pcbnew.EditorControl.importNetlist` (`dialog_import_netlist_base.cpp:61`):
+/// keep `delete_extra` off for partial netlists and enable `transfer_groups` by default.
+pub fn import_netlist_default_options() -> UpdateOptions {
+    UpdateOptions {
+        relink: false,
+        delete_extra: false,
+        replace: true,
+        transfer_groups: true,
+        apply_design_block_layouts: false,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,19 +62,21 @@ pub struct BoardUpdate {
     pub(super) revision: u64,
     /// Tells the sheets it was made from: their nets may change without a line of the list doing so.
     pub sheets: u64,
+    /// UUIDs of newly created board groups in creation order (for Step 5c Part B).
+    pub added_groups: Vec<String>,
 }
 
 pub(super) const MATCHES: &str = "The board already matches the schematic";
 
 /// A symbol as the netlist gives it.
 pub(super) struct Part {
-    reference: String,
-    value: String,
-    footprint: String,
+    pub(super) reference: String,
+    pub(super) value: String,
+    pub(super) footprint: String,
     /// The link a new part gets.
-    path: String,
+    pub(super) path: String,
     /// Every unit's link: a part on the board may have been given any of them.
-    units: Vec<String>,
+    pub(super) units: Vec<String>,
     sheet: String,
     file: String,
     flags: Vec<(&'static str, bool)>,
@@ -89,12 +108,22 @@ pub struct Drawn {
     /// Attributes of a footprint, and whether it has them.
     flags: Vec<(&'static str, bool)>,
 }
-pub type Sheets = BTreeMap<String, Drawn>;
+#[derive(Default)]
+pub struct Sheets {
+    pub(super) drawn: BTreeMap<String, Drawn>,
+    pub(super) groups: Vec<super::update_pcb_groups::NetlistGroup>,
+}
+
+impl Sheets {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
 
 pub(super) fn read_sheets(read: &Schematic) -> Sheets {
     let tree = &read.tree;
     let sheets: BTreeMap<&Path, &Sexpr> = read.files.iter().map(|(path, sheet)| (path.as_path(), sheet)).collect();
-    let mut out = Sheets::new();
+    let mut drawn_map: BTreeMap<String, Drawn> = BTreeMap::new();
     for node in tree.nodes.iter().filter(|n| !n.missing && !n.looped) {
         let Some(sheet) = sheets.get(node.file.as_path()) else { continue };
         let here = node.board_path();
@@ -107,7 +136,7 @@ pub(super) fn read_sheets(read: &Schematic) -> Sheets {
                 .flat_map(|p| p.all("path"))
                 .find(|p| p.arg(0) == place);
             if let Some(path) = path {
-                let drawn = out.entry(word(path, "reference")).or_default();
+                let drawn = drawn_map.entry(word(path, "reference")).or_default();
                 drawn.units.push(format!("{here}/{}", word(symbol, "uuid")));
                 for (key, flag) in [("in_bom", "exclude_from_bom"), ("in_pos_files", "exclude_from_pos_files")] {
                     let said = symbol.get(key).map(|v| v.arg(0));
@@ -118,7 +147,7 @@ pub(super) fn read_sheets(read: &Schematic) -> Sheets {
             }
         }
     }
-    out
+    Sheets { drawn: drawn_map, groups: super::update_pcb_groups::extract_schematic_groups(read) }
 }
 
 /// Normalize a KiCad KIID path (`common/kiid.cpp:129-150,385-392`):
@@ -469,7 +498,7 @@ fn bring_up(
             say(fp, field, "");
         }
     }
-    // Preserve existing `sheetname`/`sheetfile` when a linkless netlist omits them (`p1798468443`).
+    // Preserve existing `sheetname`/`sheetfile` when a linkless netlist omits them.
     let sheetname = if !part.sheet.is_empty() {
         part.sheet.clone()
     } else if part.units.is_empty() {
@@ -594,7 +623,7 @@ impl Doc {
         let supports_exclude_from_sim = self.file_version()? >= 20260828;
         let (mut parts, nodes) = read_netlist(netlist, &self.folder)?;
         for p in &mut parts {
-            let drawn = sheets.remove(&p.reference).unwrap_or_default();
+            let drawn = sheets.drawn.remove(&p.reference).unwrap_or_default();
             if !drawn.units.is_empty() {
                 p.units = drawn.units.into_iter().map(|u| normalize_kiid_path(&u)).filter(|u| !u.is_empty()).collect();
             }
@@ -630,8 +659,9 @@ impl Doc {
         // What each net's pads are on afterwards.
         let mut became: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut used = BTreeSet::new();
-        let mut added: Vec<(&Part, Sexpr)> = vec![];
-        for part in &parts {
+        let mut added: Vec<(usize, &Part, Sexpr)> = vec![];
+        let mut part_fps: Vec<(usize, String)> = vec![];
+        for (part_idx, part) in parts.iter().enumerate() {
             let line = |kind, detail| UpdateLine {
                 kind,
                 reference: part.reference.clone(),
@@ -664,7 +694,11 @@ impl Doc {
                 match self.footprint(&part.footprint, [0.; 2], 0.) {
                     Ok(mut fp) => {
                         bring_up(&mut fp, part, &nodes, &mut |_, _| {});
-                        added.push((part, fp));
+                        let fp_uuid = word(&fp, "uuid").to_ascii_lowercase();
+                        if !fp_uuid.is_empty() {
+                            part_fps.push((part_idx, fp_uuid));
+                        }
+                        added.push((part_idx, part, fp));
                         out.lines.push(line(UpdateKind::Add, "new part".into()));
                     }
                     Err(e) => out.warnings.push(format!("{}: {} cannot be read: {e}", part.reference, part.footprint)),
@@ -673,6 +707,10 @@ impl Doc {
             };
             used.insert(i);
             let old = &there[i].1;
+            let fp_uuid = word(old, "uuid").to_ascii_lowercase();
+            if !fp_uuid.is_empty() {
+                part_fps.push((part_idx, fp_uuid));
+            }
             let mut fp = old.clone();
             let mut kind = UpdateKind::Change;
             let mut told = vec![];
@@ -711,6 +749,7 @@ impl Doc {
         }
 
         let mut extra = 0;
+        let mut deleted_fp_uuids = BTreeSet::new();
         for (i, (raw, fp)) in there.iter().enumerate() {
             if used.contains(&i) || has(fp, "board_only") {
                 continue;
@@ -731,6 +770,10 @@ impl Doc {
                 footprint: fp.arg(0),
                 detail: "not in the schematic".into(),
             });
+            let fp_uuid = word(fp, "uuid").to_ascii_lowercase();
+            if !fp_uuid.is_empty() {
+                deleted_fp_uuids.insert(fp_uuid);
+            }
             out.batch.gone.push(*raw);
         }
         if extra > 0 {
@@ -742,7 +785,23 @@ impl Doc {
         }
 
         self.rename_copper(&became, &nodes, &mut out)?;
-        self.lay_out(added, &mut out);
+        let added_for_layout: Vec<(&Part, Sexpr)> = added.into_iter().map(|(_, p, fp)| (p, fp)).collect();
+        self.lay_out(added_for_layout, &mut out);
+        if options.transfer_groups {
+            let groups = if !sheets.groups.is_empty() {
+                sheets.groups
+            } else {
+                super::update_pcb_groups::read_netlist_groups(netlist)
+            };
+            out.added_groups = super::update_pcb_groups::plan_group_transfers(
+                self,
+                &groups,
+                &parts,
+                &part_fps,
+                &deleted_fp_uuids,
+                &mut out,
+            )?;
+        }
         Ok(out)
     }
 
@@ -880,6 +939,11 @@ pub(super) fn schematic(root: &Path) -> R<Schematic> {
     let mark = mark.finish();
     let files: Vec<_> = tree.unique_files().into_iter().filter_map(|f| read.remove_entry(&f)).collect();
     let paths: Vec<_> = files.iter().map(|f| f.0.clone()).collect();
+    for node in &tree.nodes {
+        if node.looped || !paths.contains(&node.file) {
+            return Err(format!("Cannot update. Sheet '{}' is unavailable ({}).", node.name, node.variable_file));
+        }
+    }
     let live = ask_open(&paths, "SchExportNetlist", serde_json::json!({ "root": root, "mark": mark.to_string() })).transpose();
     let reply = live
         .unwrap_or_else(|| dispatch("sch.export_netlist", &serde_json::json!({ "schematic": root })))
@@ -888,7 +952,37 @@ pub(super) fn schematic(root: &Path) -> R<Schematic> {
         return Err(format!("Cannot read the schematic: {e}"));
     }
     let text = reply["netlist"].as_str().ok_or("The engine gave no netlist")?;
-    Ok(Schematic { tree, files, netlist: sexpr::parse(text).map_err(|e| e.to_string())?, mark })
+    let netlist = checked_netlist(&tree, text)?;
+    Ok(Schematic { tree, files, netlist, mark })
+}
+
+/// Both update directions must see the same sheet instances, including
+/// repeated sheets. The netlist omits the top UUID from each timestamp path.
+fn checked_netlist(tree: &HierarchyTree, text: &str) -> R<Sexpr> {
+    let netlist = sexpr::parse(text).map_err(|e| e.to_string())?;
+    let mut seen = BTreeMap::new();
+    if let Some(design) = netlist.get("design") {
+        for sheet in design.all("sheet") {
+            let path = word(sheet, "tstamps");
+            if !path.starts_with('/') {
+                return Err("Cannot update. A netlist sheet has no instance path.".into());
+            }
+            *seen.entry(path.to_ascii_lowercase()).or_insert(0usize) += 1;
+        }
+    }
+    for node in &tree.nodes {
+        if let Some(count) = seen.get_mut(&node.netlist_path.to_ascii_lowercase())
+            && *count > 0
+        {
+            *count -= 1;
+            continue;
+        }
+        return Err(format!("Cannot update. Sheet '{}' ({}) is missing from the schematic or netlist.", node.name, node.file.display()));
+    }
+    if let Some((path, _)) = seen.iter().find(|(_, count)| **count > 0) {
+        return Err(format!("Cannot update. The netlist has an extra sheet at {path}."));
+    }
+    Ok(netlist)
 }
 
 impl Document {
@@ -929,6 +1023,21 @@ impl Document {
 }
 
 impl BoardUpdate {
+    /// True if this plan adds at least one new board group carrying a non-empty design-block `lib_id`.
+    pub fn has_new_linked_groups(&self) -> bool {
+        !self.added_groups.is_empty()
+            && self.batch.put.iter().any(|n| {
+                n.key() == "group"
+                    && n.get("uuid").is_some_and(|u| {
+                        self.added_groups
+                            .iter()
+                            .any(|a| a.eq_ignore_ascii_case(&u.arg(0)))
+                    })
+                    && n.get("lib_id")
+                        .is_some_and(|l| !l.arg(0).trim().is_empty())
+            })
+    }
+
     fn again(&self) -> Self {
         Self {
             batch: Batch { put: self.batch.put.clone(), gone: self.batch.gone.clone(), made: self.batch.made.clone(), ..Batch::default() },
@@ -947,12 +1056,12 @@ mod tests;
 fn separate_project_roots_use_board_links_without_the_top_uuid() {
     let file = std::env::var_os("KICAD_TEST_FILE").unwrap();
     let sheets = read_sheets(&schematic(Path::new(&file)).unwrap());
-    assert_eq!(sheets["C1"].units, ["/721e2e69-2870-4f3f-9d5a-3b28fa2c5f6b/6dcb05a7-9e4a-4970-ba31-6b35737319d7"]);
+    assert_eq!(sheets.drawn["C1"].units, ["/721e2e69-2870-4f3f-9d5a-3b28fa2c5f6b/6dcb05a7-9e4a-4970-ba31-6b35737319d7"]);
 }
 
 #[test]
 fn parse_kicad_netlist_text_validates_and_preserves_multi_unit_and_flags() {
-    // Structural refusals (`p1798467927`, `p1798467933`, `p1798468116`).
+    // Structural refusals.
     assert!(parse_kicad_netlist_text("").is_err());
     assert!(parse_kicad_netlist_text("(kicad_pcb (version 20260206))").is_err());
     assert!(parse_kicad_netlist_text("(export (version \"E\") (components))").is_err());

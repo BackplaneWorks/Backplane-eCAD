@@ -16,6 +16,24 @@ pub struct Drawn {
     pub width: f64,
 }
 
+/// Read-only tangent sources. The footprint stays a single selectable item.
+/// Back-side graphics in a saved board already have their coordinates flipped.
+pub(super) fn footprint_curves(fp: &Sexpr, layer: &str) -> R<Vec<Figure>> {
+    let place = pads::Place::of(fp)?;
+    let out = |p| place.out(p);
+    Ok(fp.items().iter().filter(|n| {
+        matches!(n.key(), "fp_line" | "fp_arc" | "fp_poly" | "fp_curve")
+            && (layer.is_empty() || n.get("layer").is_some_and(|l| l.arg(0) == layer))
+    }).filter_map(|n| Some(match drawing(n)? {
+        Figure::Line(a, b) => Figure::Line(out(a), out(b)),
+        Figure::Arc(a, m, b) => Figure::Arc(out(a), out(m), out(b)),
+        Figure::Curve(points) => Figure::Curve(points.map(out)),
+        Figure::Poly(rings) => Figure::Poly(rings.into_iter().map(|ring| ring.into_iter().map(out).collect()).collect()),
+        _ => return None,
+    })).collect())
+}
+
+
 /// A zone, for what goes before what.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ZoneLine {
@@ -142,6 +160,7 @@ fn figure_with(n: &Sexpr, legacy_dpi: bool) -> Option<Figure> {
         "zone" if n.get("attr").is_none_or(|a| a.get("teardrop").is_none()) => {
             Figure::Poly(n.all("polygon").map(ring).collect::<Option<Vec<_>>>().filter(|v| !v.is_empty())?)
         }
+        "generated" => Figure::Poly(vec![crate::editors::stitching::Area::read(n)?.outline]),
         _ => return None,
     })
 }
@@ -194,6 +213,7 @@ fn put(n: &mut Sexpr, figure: &Figure) -> R<()> {
             let arcs = arcs(std::iter::once(&*n));
             n.set(closed(&all[0], &arcs));
         }
+        ("generated", Figure::Poly(all)) if all.len() == 1 => n.set(list("outline", [pts(&all[0])])),
         ("zone", Figure::Poly(all)) => {
             let arcs = arcs(n.all("polygon"));
             let items = n.items_mut();
@@ -376,6 +396,26 @@ mod tests {
     use crate::editors::corners::Grip;
 
     #[test]
+    fn footprint_curves_seed_tangents_in_board_coordinates() {
+        use crate::editors::{arc_draw::Seed, sexpr::parse};
+        let fp = parse(r#"(footprint "part" (layer "B.Cu")
+            (transform (translate 20 15) (rotate 90) (scale 2 2))
+            (fp_line (start 0 1) (end 2 1) (layer "B.SilkS"))
+            (fp_arc (start 2 1) (mid 3 2) (end 4 1) (layer "B.SilkS"))
+            (fp_curve (pts (xy 0 0) (xy 1 1) (xy 2 1) (xy 3 0)) (layer "F.Fab"))
+            (fp_poly (pts (xy 0 0) (xy 1 0) (xy 0 1)) (layer "F.Fab")))"#).unwrap();
+        let silk = footprint_curves(&fp, "B.SilkS").unwrap();
+        assert_eq!(silk.len(), 2);
+        assert_eq!(silk[0], Figure::Line([22., 15.], [22., 11.]));
+        assert_eq!(silk[1], Figure::Arc([22., 11.], [24., 9.], [22., 7.]));
+        for f in silk {
+            assert_eq!(Seed::on(&f, [22.01, 11.], 0.05).unwrap().at, [22., 11.]);
+        }
+        assert_eq!(footprint_curves(&fp, "").unwrap().len(), 4);
+        assert!(footprint_curves(&fp, "F.SilkS").unwrap().is_empty());
+    }
+
+    #[test]
     fn points_go_in_and_out() {
         for text in [
             r#"(gr_line (start 0 0) (end 4 0) (stroke (width 0.1)) (layer "Edge.Cuts"))"#,
@@ -549,7 +589,8 @@ mod tests {
             };
             let grips = drawn.figure.grips();
             let (grip, at) = grips[k % grips.len()];
-            let mut figure = drawn.figure.moved(grip, [at[0] + 0.25, at[1] - 0.5]);
+            let whole = |v: f64| (v * 1e6).round() / 1e6;
+            let mut figure = drawn.figure.moved(grip, [whole(at[0] + 0.25), whole(at[1] - 0.5)]);
             let mut also = None;
             if k % 3 == 1 {
                 if let Some(cut) = figure.with_corner(at) {

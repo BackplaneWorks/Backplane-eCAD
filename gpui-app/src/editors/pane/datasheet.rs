@@ -4,11 +4,16 @@
 //! `http(s)` URLs and allowlisted local document files, rejects paths to other servers than the
 //! project's own before touching the filesystem, resolves relative files against `cwd` -> project dir -> sheet dir, and returns
 //! a percent-encoded URL for `cx.open_url`.
+//!
+//! A `kicad-embed://name` address opens the file of that name kept in the symbol, the symbol it derives from,
+//! or the schematic, whichever has it first. The symbol and footprint editors show the datasheet of the part on
+//! screen (`sch_inspection_tool.cpp:1335`, `footprint_editor_control.cpp:949`).
 use super::*;
 use crate::editors::board_setup::project_of;
 use crate::editors::sexpr::{self, Sexpr};
 use crate::engine::Place;
 use serde_json::Value;
+use sha2::{Digest as _, Sha256};
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
@@ -331,6 +336,90 @@ fn path_of_file_url(
     Ok(filled)
 }
 
+/// The per-user folder for opened attachments. Not the shared temporary folder, where another account could put
+/// a file of its own under the name first.
+fn attachment_folder() -> Result<PathBuf, String> {
+    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from).filter(|p| p.is_absolute());
+    let base = if cfg!(windows) {
+        var("LOCALAPPDATA")
+    } else if cfg!(target_os = "macos") {
+        var("HOME").map(|h| h.join("Library/Caches"))
+    } else {
+        var("XDG_CACHE_HOME").or_else(|| var("HOME").map(|h| h.join(".cache")))
+    };
+    Ok(base.ok_or("There is no cache folder to open the embedded datasheet from.")?.join("backplane-ecad").join("embed"))
+}
+
+/// The file `name` in the first of `holders` that has it. Each may have an `embedded_files` section.
+fn attached<'a>(name: &str, holders: &[&'a Sexpr]) -> Option<&'a Sexpr> {
+    holders
+        .iter()
+        .flat_map(|h| h.all("embedded_files"))
+        .flat_map(|files| files.all("file"))
+        .find(|f| f.get("name").is_some_and(|n| n.arg(0) == name))
+}
+
+/// Writes an attachment where a viewer can open it, named after its content, and gives its address.
+fn open_attachment(address: &str, holders: &[&Sexpr], folder: &Path) -> Result<String, String> {
+    let name = address.split_once("://").map(|(_, name)| name).unwrap_or_default();
+    let file = attached(name, holders).ok_or_else(|| format!("No embedded file is named '{name}'."))?;
+    // Checked before anything is written.
+    if !is_allowed_document_path(Path::new(name)) {
+        return Err(format!("Refused unsupported embedded datasheet file type '{name}'."));
+    }
+    let ending = Path::new(name).extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+    let bytes = super::embedded_files::unpack(file).map_err(|e| format!("Could not open '{name}': {e}."))?;
+    let sum: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    let path = folder.join(format!("{sum}.{ending}"));
+    if fs::read(&path).ok().as_deref() != Some(&bytes[..]) {
+        let failed = |e: std::io::Error| format!("{} — {e}", folder.display());
+        fs::create_dir_all(folder).map_err(failed)?;
+        // A viewer never sees half a file.
+        let mut part = tempfile::NamedTempFile::new_in(folder).map_err(failed)?;
+        std::io::Write::write_all(&mut part, &bytes).map_err(failed)?;
+        part.persist(&path).map_err(|e| failed(e.error))?;
+    }
+    validate_local_file(&path, name, &shares_of(&[Some(folder)]))
+}
+
+/// The address that a footprint names: its Datasheet field, else the first web address in its description
+/// (`generate_footprint_info.cpp:50`).
+fn footprint_datasheet(footprint: &Sexpr) -> Option<String> {
+    if let Some(url) = property(footprint, "Datasheet").filter(|u| !u.is_empty()) {
+        return Some(url);
+    }
+    let text = footprint.get("descr")?.arg(0);
+    let start = text.find("http:").or_else(|| text.find("https:"))?;
+    let mut depth = 0;
+    let mut url = String::new();
+    for c in text[start..].chars() {
+        if !c.is_ascii_graphic() || c == '"' {
+            break;
+        }
+        match c {
+            '(' => depth += 1,
+            ')' if depth == 0 => break,
+            ')' => depth -= 1,
+            _ => {}
+        }
+        url.push(c);
+    }
+    if url.ends_with(['.', ',', ':', ';']) {
+        url.pop();
+    }
+    Some(url)
+}
+
+fn property(item: &Sexpr, name: &str) -> Option<String> {
+    item.all("property").find(|p| p.arg(0).eq_ignore_ascii_case(name)).map(|p| p.arg(1))
+}
+
+/// The library symbol that a placed one is drawn from: `lib_name` when it was changed in this sheet.
+fn drawn_from<'a>(sheet: &'a Sexpr, symbol: &Sexpr) -> Option<&'a Sexpr> {
+    let name = symbol.get("lib_name").or_else(|| symbol.get("lib_id"))?.arg(0);
+    sheet.get("lib_symbols")?.all("symbol").find(|s| s.arg(0) == name)
+}
+
 fn normalize_separators(raw: &str) -> String {
     if cfg!(windows) {
         raw.replace('/', "\\")
@@ -352,6 +441,7 @@ pub(super) fn resolve_datasheet_target(
     sheet_dir: Option<&Path>,
     web_var: &dyn Fn(&str) -> Option<String>,
     local_var: &dyn Fn(&str) -> Option<String>,
+    embedded: &dyn Fn(&str) -> Result<String, String>,
 ) -> Result<String, String> {
     let shares = shares_of(&[project_dir, sheet_dir]);
     let expanded_web = crate::engine::expand_text(raw, web_var);
@@ -378,8 +468,8 @@ pub(super) fn resolve_datasheet_target(
             let path = normalize_separators(&path_of_file_url(trimmed, &shares, local_var)?);
             return validate_local_file(Path::new(&path), trimmed, &shares);
         }
-        if lower == "kicad_embed" {
-            return Err(format!("Embedded datasheet '{trimmed}' is not supported."));
+        if lower == "kicad-embed" {
+            return embedded(trimmed);
         }
         return Err(format!("Refused unsupported datasheet address '{trimmed}'."));
     }
@@ -492,9 +582,13 @@ pub(super) fn build_sheet_vars(
 impl KicadBloodPane {
     /// Open the datasheet of the selected (or hovered) schematic symbol (`common.Control.showDatasheet`).
     pub(super) fn show_datasheet(&mut self, cx: &mut Context<Self>) {
-        if self.mode() != EditorMode::Schematic {
-            self.message = Some("Show Datasheet is only available in the schematic editor.".into());
-            return;
+        match self.mode() {
+            EditorMode::Schematic => {}
+            EditorMode::Symbol | EditorMode::Footprint => return self.show_part_datasheet(cx),
+            _ => {
+                self.message = Some("Show Datasheet works in the schematic, symbol and footprint editors.".into());
+                return;
+            }
         }
         let filter = self.ui.selection_filter.clone();
         let (uuid, sheet_text, sheet_path) = {
@@ -648,6 +742,16 @@ impl KicadBloodPane {
             std::env::var(name).ok()
         };
 
+        // KiCad keeps the schematic's own files in the root sheet.
+        let root_sheet = root_path
+            .as_deref()
+            .filter(|root| *root != sheet_path)
+            .and_then(|root| fs::read_to_string(root).ok())
+            .and_then(|text| sexpr::parse(&text).ok());
+        let holders: Vec<&Sexpr> =
+            drawn_from(&parsed, symbol).into_iter().chain([&parsed]).chain(root_sheet.as_ref()).collect();
+        let embedded = |address: &str| open_attachment(address, &holders, &attachment_folder()?);
+
         let cwd = std::env::current_dir().ok();
         match resolve_datasheet_target(
             &raw,
@@ -656,6 +760,7 @@ impl KicadBloodPane {
             sheet_dir.as_deref(),
             &web_var,
             &local_var,
+            &embedded,
         ) {
             Ok(url) => {
                 cx.open_url(&url);
@@ -666,6 +771,55 @@ impl KicadBloodPane {
             }
         }
     }
+
+    /// The same for the part on screen in the symbol or footprint editor.
+    fn show_part_datasheet(&mut self, cx: &mut Context<Self>) {
+        let Some(library) = self.libraries.get(&self.mode()) else {
+            self.message = Some("Open a part to show its datasheet.".into());
+            return;
+        };
+        let library = library.read(cx);
+        let result = match (library.current_cell(), library.current_symbol_for_check()) {
+            (Some(own), Some((whole, _))) => part_datasheet(&library.doc, own, &whole, &|address, holders| {
+                open_attachment(address, holders, &attachment_folder()?)
+            }),
+            _ => Err("Choose a part to show its datasheet.".into()),
+        };
+        self.message = Some(match result {
+            Ok(url) => {
+                cx.open_url(&url);
+                format!("Opened datasheet: {url}")
+            }
+            Err(why) => why,
+        });
+    }
+}
+
+/// The datasheet of a part in a library: `own` as the file has it, `whole` with what it takes from its parent.
+fn part_datasheet(
+    doc: &crate::editors::library::LibDoc,
+    own: &Sexpr,
+    whole: &Sexpr,
+    embedded: &dyn Fn(&str, &[&Sexpr]) -> Result<String, String>,
+) -> Result<String, String> {
+    let raw = if doc.symbols {
+        property(whole, "Datasheet").unwrap_or_default()
+    } else {
+        footprint_datasheet(own).ok_or("No datasheet found in the footprint.")?
+    };
+    let base = doc.base(own);
+    let holders: Vec<&Sexpr> = [Some(own), base.as_ref()].into_iter().flatten().collect();
+    let web_var = |name: &str| property(whole, name).filter(|_| !name.eq_ignore_ascii_case("Datasheet"));
+    let folder = doc.path.parent();
+    resolve_datasheet_target(
+        &raw,
+        std::env::current_dir().ok().as_deref(),
+        folder,
+        None,
+        &web_var,
+        &|name| std::env::var(name).ok(),
+        &|address| embedded(address, &holders),
+    )
 }
 
 #[cfg(test)]
@@ -674,19 +828,23 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
+    fn unasked(address: &str) -> Result<String, String> {
+        panic!("{address} is not in the file")
+    }
+
     #[test]
     fn refuses_empty_tilde_unsafe_schemes_and_network_paths() {
         let none = |_: &str| None;
         assert_eq!(
-            resolve_datasheet_target("", None, None, None, &none, &none),
+            resolve_datasheet_target("", None, None, None, &none, &none, &unasked),
             Err("No datasheet defined.".into())
         );
         assert_eq!(
-            resolve_datasheet_target("~", None, None, None, &none, &none),
+            resolve_datasheet_target("~", None, None, None, &none, &none, &unasked),
             Err("No datasheet defined.".into())
         );
         assert_eq!(
-            resolve_datasheet_target("   ", None, None, None, &none, &none),
+            resolve_datasheet_target("   ", None, None, None, &none, &none, &unasked),
             Err("No datasheet defined.".into())
         );
 
@@ -700,8 +858,9 @@ mod tests {
             r"/\host/share/x.pdf",
             "//host/share/x.pdf",
             "kicad_embed://spec.pdf",
+            "kicad-other://spec.pdf",
         ] {
-            let err = resolve_datasheet_target(bad, None, None, None, &none, &none).unwrap_err();
+            let err = resolve_datasheet_target(bad, None, None, None, &none, &none, &unasked).unwrap_err();
             assert!(err.contains(bad), "for {bad}: got {err}");
         }
     }
@@ -777,7 +936,7 @@ mod tests {
         fs::write(folder.join("a.exe"), "").unwrap();
         let none = |_: &str| None;
         let own = |name: &str| (name == "KIPRJMOD").then(|| folder.to_string_lossy().into_owned());
-        let open = |url: &str| resolve_datasheet_target(url, None, Some(&folder), None, &none, &own);
+        let open = |url: &str| resolve_datasheet_target(url, None, Some(&folder), None, &none, &own, &unasked);
         let url = open("file://${KIPRJMOD}/a%20b.pdf").unwrap();
         assert!(url.ends_with("/100%25%20%C3%9Cbung/a%20b.pdf"), "{url}");
         assert_eq!(open("${KIPRJMOD}/a b.pdf"), Ok(url));
@@ -817,6 +976,7 @@ mod tests {
             None,
             &web,
             &local,
+            &unasked,
         )
         .unwrap();
         assert_eq!(
@@ -846,6 +1006,7 @@ mod tests {
             None,
             &none,
             &none,
+            &unasked,
         )
         .unwrap_err();
         assert!(err.contains("Refused"), "got: {err}");
@@ -861,6 +1022,7 @@ mod tests {
                 None,
                 &none,
                 &none,
+                &unasked,
             )
             .unwrap_err();
             assert!(err.contains("Refused"), "symlink to .desktop must be refused, got: {err}");
@@ -890,6 +1052,7 @@ mod tests {
             Some(&child),
             &none,
             &none,
+            &unasked,
         )
         .unwrap();
         assert!(url.starts_with("file:///"), "got: {url}");
@@ -971,7 +1134,7 @@ mod tests {
                 vars.get(name).cloned()
             };
             let none = |_: &str| None;
-            let url = resolve_datasheet_target(&raw, None, Some(root), Some(root), &web_var, &none)
+            let url = resolve_datasheet_target(&raw, None, Some(root), Some(root), &web_var, &none, &unasked)
                 .unwrap();
             assert!(url.ends_with(want_suffix), "for {sheet_name}: expected {want_suffix}, got {url}");
         }
@@ -1006,9 +1169,96 @@ mod tests {
         };
         let none = |_: &str| None;
 
-        let url_b = resolve_datasheet_target(&raw, None, Some(root), None, &web_b, &none).unwrap();
-        let url_a = resolve_datasheet_target(&raw, None, Some(root), None, &web_a, &none).unwrap();
+        let url_b = resolve_datasheet_target(&raw, None, Some(root), None, &web_b, &none, &unasked).unwrap();
+        let url_a = resolve_datasheet_target(&raw, None, Some(root), None, &web_a, &none, &unasked).unwrap();
         assert!(url_b.ends_with("/docs/ALT_V.pdf"), "expected variant override on /B, got: {url_b}");
         assert!(url_a.ends_with("/docs/BASE_V.pdf"), "expected base VendorCode on /A, got: {url_a}");
+    }
+
+    #[test]
+    fn a_footprint_names_its_datasheet_as_in_kicad() {
+        let of = |text: &str| footprint_datasheet(&sexpr::parse(text).unwrap());
+        for (descr, url) in [
+            ("SOIC (see https://a.b/c(1).pdf), 8 pins", Some("https://a.b/c(1).pdf")),
+            ("from http://a.b/c.pdf.", Some("http://a.b/c.pdf")),
+            ("https://a.b/ü.pdf", Some("https://a.b/")),
+            ("https://first.x http://second.x", Some("http://second.x")),
+            ("0402 resistor", None),
+        ] {
+            assert_eq!(of(&format!("(footprint \"R\" (descr \"{descr}\") (property \"Datasheet\" \"\"))")).as_deref(), url, "{descr}");
+        }
+        let own = r#"(footprint "R" (descr "http://a.b") (property "Datasheet" "kicad-embed://a.pdf"))"#;
+        assert_eq!(of(own).as_deref(), Some("kicad-embed://a.pdf"));
+        assert_eq!(of(r#"(footprint "R")"#), None);
+    }
+
+    #[test]
+    fn a_library_part_looks_in_itself_and_then_in_its_parent() {
+        use crate::editors::library::LibDoc;
+        let lib = r#"(kicad_symbol_lib (version 20241209) (generator "x")
+            (symbol "Base" (property "Datasheet" "kicad-embed://${Family}.pdf") (property "Family" "base") (embedded_files (file (name "base.pdf"))))
+            (symbol "Own" (extends "Base") (property "Family" "own") (embedded_files (file (name "own.pdf")))))"#;
+        let doc = LibDoc::from_text(Path::new("/nowhere/a.kicad_sym"), lib).unwrap();
+        let own = doc.cells().iter().find(|c| c.arg(0) == "Own").unwrap();
+        let mut whole = doc.base(own).unwrap();
+        whole.items_mut().retain(|n| n.arg(0) != "Family");
+        whole.items_mut().push(own.get("property").unwrap().clone());
+        let said = part_datasheet(&doc, own, &whole, &|address, holders| {
+            let names: Vec<_> = holders.iter().filter_map(|h| h.at(&["embedded_files", "file", "name"])).map(|n| n.arg(0)).collect();
+            Ok(format!("{address} {}", names.join(" ")))
+        });
+        assert_eq!(said.as_deref(), Ok("kicad-embed://own.pdf own.pdf base.pdf"));
+
+        let doc = LibDoc::from_text(Path::new("/nowhere/a.kicad_mod"), r#"(footprint "R" (version 20241229) (descr "see https://a.b/c.pdf"))"#).unwrap();
+        let cell = doc.cell(0).unwrap();
+        assert_eq!(part_datasheet(&doc, cell, cell, &|a, _| unasked(a)).as_deref(), Ok("https://a.b/c.pdf"));
+        let doc = LibDoc::from_text(Path::new("/nowhere/a.kicad_mod"), r#"(footprint "R" (version 20241229) (descr "a part"))"#).unwrap();
+        let cell = doc.cell(0).unwrap();
+        assert_eq!(part_datasheet(&doc, cell, cell, &|a, _| unasked(a)).unwrap_err(), "No datasheet found in the footprint.");
+    }
+
+    #[test]
+    fn the_symbol_drawn_is_the_changed_one_when_there_is_one() {
+        let sheet = sexpr::parse(r#"(kicad_sch (lib_symbols (symbol "D:R" (a)) (symbol "R_1" (b))))"#).unwrap();
+        let from = |t: &str| drawn_from(&sheet, &sexpr::parse(t).unwrap()).map(|s| s.arg(0));
+        assert_eq!(from(r#"(symbol (lib_id "D:R"))"#).as_deref(), Some("D:R"));
+        assert_eq!(from(r#"(symbol (lib_name "R_1") (lib_id "D:R"))"#).as_deref(), Some("R_1"));
+        assert_eq!(from(r#"(symbol (lib_id "D:C"))"#), None);
+    }
+
+    #[test]
+    #[ignore = "requires the native attachment codec"]
+    fn embedded_file_opens_as_the_datasheet() {
+        use super::super::embedded_files::attachment;
+        use crate::editors::sexpr::{list, quote};
+        let dir = tempdir().unwrap();
+        let folder = dir.path().join("cache/embed");
+        let holder = |files: Vec<Sexpr>| list("symbol", [list("embedded_files", files)]);
+        let symbol = holder(vec![attachment("a b.PDF", b"%PDF symbol").unwrap(), attachment("run.desktop", b"x").unwrap()]);
+        let sheet = holder(vec![attachment("a b.PDF", b"%PDF sheet").unwrap(), attachment("sheet.txt", b"text").unwrap()]);
+        let none = |_: &str| None;
+        let open = |url: &str, holders: &[&Sexpr]| {
+            resolve_datasheet_target(url, None, None, None, &none, &none, &|a| open_attachment(a, holders, &folder))
+        };
+        let read = |url: &str| fs::read(path_of_file_url(url, &[], &none).unwrap()).unwrap();
+        let both = [&symbol, &sheet];
+
+        assert!(open("kicad-embed://nobody.pdf", &both).unwrap_err().contains("nobody.pdf"));
+        assert!(open("kicad-embed://run.desktop", &both).unwrap_err().contains("file type"));
+        assert!(!folder.exists(), "nothing is written for a refused one");
+
+        let url = open("kicad-embed://a b.PDF", &both).unwrap();
+        assert!(url.ends_with(".pdf"), "{url}");
+        assert_eq!(read(&url), b"%PDF symbol");
+        assert_eq!(read(&open("KICAD-EMBED://a b.PDF", &[&sheet]).unwrap()), b"%PDF sheet");
+        assert_eq!(read(&open("kicad-embed://sheet.txt", &both).unwrap()), b"text");
+        // A copy that something changed since is written anew.
+        fs::write(path_of_file_url(&url, &[], &none).unwrap(), "changed").unwrap();
+        assert_eq!(open("kicad-embed://a b.PDF", &both), Ok(url.clone()));
+        assert_eq!(read(&url), b"%PDF symbol");
+
+        let mut bad = attachment("bad.pdf", b"%PDF").unwrap();
+        bad.set(list("checksum", [quote("00")]));
+        assert!(open("kicad-embed://bad.pdf", &[&holder(vec![bad])]).unwrap_err().contains("checksum"));
     }
 }

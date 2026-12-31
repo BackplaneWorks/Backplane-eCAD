@@ -300,10 +300,10 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
             done()
         }
         "kiapi.common.commands.SaveDocument" => save_schematic_target(mut s, i, spec, uint(body, 100) != 0),
-        "kiapi.common.commands.SaveCopyOfDocument" => save_copy(s.docs[i], body),
+        "kiapi.common.commands.SaveCopyOfDocument" => save_copy(mut s.docs[i], body),
         "kiapi.common.commands.RevertDocument" => if s.docs[root].kind == DOC_SCH { revert_schematic(mut s, root) } else { revert(mut s, i) },
         "kiapi.common.commands.SaveDocumentToString" => {
-            let (out, warning) = save_text(s.docs[i]) catch { Failed { why } => return refuse(INTERNAL, why) }
+            let (out, warning) = save_text(mut s.docs[i]) catch { Failed { why } => return refuse(INTERNAL, why) }
             let o = std.bytes.Bytes.with_capacity(out.len() + 128)
             put_message(mut o, 1, specifier(s.docs[i], 0))
             put_text(mut o, 2, out)
@@ -343,7 +343,8 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
                     }
                 }
             }
-            let reply = write_items(mut s.docs[i], c, body, true, sp, project, uses, mut pending, move context)
+            let root_path = s.docs[root].path.clone()
+            let reply = write_items(mut s.docs[i], root_path, c, body, true, sp, project, uses, mut pending, move context)
             if reply.code == OK { attach_children(mut s, root, move pending) }
             move reply
         }
@@ -351,7 +352,7 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
             let sp = if s.docs[i].kind == DOC_SCH { live_sheet_path(s.docs[root], spec, s.docs.view_of()) } else { "" }
             let project = s.docs[root].project.clone()
             let pending: Vec<Open> = []
-            write_items(mut s.docs[i], c, body, false, sp, project, [], mut pending, [])
+            write_items(mut s.docs[i], "", c, body, false, sp, project, [], mut pending, [])
         }
         "kiapi.common.commands.DeleteItems" => delete_items(mut s.docs[i], c, body),
         "kiapi.board.commands.GetCustomDesignRules" | "kiapi.board.commands.SetCustomDesignRules" |
@@ -382,16 +383,22 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
 
 priv fn cut_dots(kind: str) -> str { if last_at(kind, ".") is .Some(i) { kind[i + 1..kind.len()].clone() } else { kind.clone() } }
 
+/// Whether a request means this document by `file`: its name, or its path however the client writes it.
+/// Windows clients send `C:\a\b` and `\\?\C:\a\b` for what is `C:/a/b` here.
+priv fn goes_by(d: Open, file: str) -> bool {
+    d.file == file || d.path == file || (last_at(file, "/").is_some() || last_at(file, "\\").is_some()) && normalize_path(d.path) == normalize_path(file)
+}
+
 priv fn find_doc(s: Server, kind: u64, file: str) -> Option<u64> {
     for i in 0..s.docs.len() {
-        if s.docs[i].kind == kind && (file.is_empty() || s.docs[i].file == file || s.docs[i].path == file) { return .Some(i) }
+        if s.docs[i].kind == kind && (file.is_empty() || goes_by(s.docs[i], file)) { return .Some(i) }
     }
     .None
 }
 
 priv fn dir_matches(doc_dir: str, want_dir: str) -> bool {
     if want_dir.is_empty() { return true }
-    trim_trailing_slash(doc_dir) == trim_trailing_slash(want_dir)
+    trim_trailing_slash(doc_dir) == trim_trailing_slash(want_dir) || trim_trailing_slash(normalize_path(doc_dir)) == trim_trailing_slash(normalize_path(want_dir))
 }
 
 /// A supplied project is part of the document identity. After close, a stale
@@ -405,7 +412,7 @@ priv fn find_doc_spec(s: Server, spec: [u8]) -> Option<u64> {
     if !proj_name.is_empty() || !proj_dir.is_empty() {
         for i in 0..s.docs.len() {
             if s.docs[i].kind != kind { continue }
-            if !file.is_empty() && s.docs[i].file != file && s.docs[i].path != file { continue }
+            if !file.is_empty() && !goes_by(s.docs[i], file) { continue }
             if !proj_name.is_empty() && s.docs[i].project != proj_name { continue }
             if !dir_matches(s.docs[i].dir, proj_dir) { continue }
             return .Some(i)
@@ -421,13 +428,17 @@ priv fn version_message() -> std.bytes.Bytes {
     let v = std.bytes.Bytes.new()
     put_uint(mut v, 1, 10)
     put_uint(mut v, 2, 99)
-    put_text(mut v, 4, VERSION)
+    put_text(mut v, 4, server_version())
     v
 }
 
 /// The release whose files and commands this follows; the suffix tells the
 /// two servers apart.
-pub const VERSION: str = "10.99.0-bp.17.4+blood"
+pub fn server_version() -> str { "${kicad_cli.release.VERSION}+blood" }
+
+test "IPC identifies the compatible KiCad release and native server" {
+    assert server_version() == "10.99.0-bp.17.5+blood"
+}
 
 priv fn version() -> Reply {
     let o = std.bytes.Bytes.new()
@@ -456,7 +467,7 @@ pub fn manifest(descriptor: str) -> str {
     w.begin_object()
     w.field_u64("manifestVersion", 2)
     w.field_u64("apiVersion", 2)
-    w.field_str("version", VERSION)
+    w.field_str("version", server_version())
     w.field_str("kicadVersion", "10.99.0")
     w.key("fileFormats")
     w.begin_object()
@@ -543,7 +554,7 @@ priv fn served(s: Server) -> Vec<(str, str)> {
 
 priv fn capabilities(s: Server) -> Reply {
     let o = std.bytes.Bytes.new()
-    put_text(mut o, 1, VERSION)
+    put_text(mut o, 1, server_version())
     put_uint(mut o, 4, 2)
     for c in CAPABILITIES { put_part(mut o, 5, std.bytes.of_str(c)) }
     if s.solver { for c in SOLVER_CAPS { put_part(mut o, 5, std.bytes.of_str(c)) } }
@@ -639,28 +650,28 @@ priv fn open_documents(s: Server, c: Call, kind: u64) -> Reply needs { std.sys.F
     good("kiapi.common.commands.GetOpenDocumentsResponse", move o)
 }
 
-priv fn save_document(mut d: Open) -> Reply needs { std.sys.Fs } {
+priv fn save_document(mut d: Open) -> Reply needs { std.sys.Fs, std.tasks.Tasks } {
     if !modified(d) { return done() }
     // Another program may have saved the file meanwhile; its work wins.
     if stamp(d.path) != d.stamp {
         return refuse(BUSY, "${d.path} changed on disk since it was opened here; nothing was saved. Save a copy, or revert to read it again")
     }
     let path = d.path.clone()
-    let warning = save_to(d, path) catch { Failed { why } => return refuse(INTERNAL, why) }
+    let warning = save_to(mut d, path) catch { Failed { why } => return refuse(INTERNAL, why) }
     d.stamp = stamp(path)
     d.saved = kicad_doc.sequence(d.src.doc)
     d.markers_dirty = false
     done(warning)
 }
 
-priv fn save_copy(d: Open, body: [u8]) -> Reply needs { std.sys.Fs } {
+priv fn save_copy(mut d: Open, body: [u8]) -> Reply needs { std.sys.Fs, std.tasks.Tasks } {
     let path = file_path(text(body, 2))
     if !is_abs_path(path) { return refuse(BAD, "path must be absolute: $path") }
     if uint(part(body, 3), 1) == 0 && (std.sys.Fs.exists(path) ?? true) {
         return refuse(BAD, "save path '$path' exists and cannot be overwritten")
     }
     if uint(part(body, 3), 2) != 0 { return refuse(UNIMPLEMENTED, "this server does not copy the project with a document") }
-    let warning = save_to(d, path) catch { Failed { why } => return refuse(BAD, why) }
+    let warning = save_to(mut d, path) catch { Failed { why } => return refuse(BAD, why) }
     done(warning)
 }
 
@@ -723,9 +734,18 @@ priv fn end_commit(mut s: Server, root: u64, i: u64, c: Call, body: [u8]) -> Rep
         let label = text(body, 3)
         if label.is_empty() { label = "API commit" }
         let full_label = if edited_count > 1 { "$label [commit:$id]" } else { label.clone() }
-        let pending: Vec<Open> = []
+        // Each staged document remembers the project named at creation.
+        // EndCommit can be addressed through another sheet of this hierarchy.
+        let children: Vec<(u64, Vec<Open>)> = []
         for entry in staged {
-            prepare_children(s.docs[entry.0], entry.1.edits, mut pending) catch { Failed { why } => return refuse(BAD, why) }
+            if entry.1.edits.is_empty() { continue }
+            let named = entry.1.sheet_root
+            let owner = if named.is_empty() { root } else {
+                s.docs.find_index({ doc => doc.kind == DOC_SCH && doc.path == named }) ?? return refuse(BAD, "the owning schematic is no longer open")
+            }
+            let pending: Vec<Open> = []
+            prepare_children(s.docs[entry.0], named, entry.1.edits, mut pending) catch { Failed { why } => return refuse(BAD, why) }
+            if !pending.is_empty() { children.push((owner, move pending)) }
         }
         let committed: Vec<u64> = []
         for entry in staged {
@@ -741,7 +761,7 @@ priv fn end_commit(mut s: Server, root: u64, i: u64, c: Call, body: [u8]) -> Rep
             }
             committed.push(k)
         }
-        attach_children(mut s, root, move pending)
+        for (owner, pending) in move children { attach_children(mut s, owner, move pending) }
     }
     good("kiapi.common.commands.EndCommitResponse", std.bytes.Bytes.new())
 }
@@ -820,7 +840,7 @@ priv fn staged_by(d: Open, actor: str, id: str) -> bool {
 }
 
 /// Computes and caches effective nets of touching loose copper for the current committed revision,
-/// mirroring KiCad's connectivity propagation on board load without mutating saved document text.
+/// mirroring KiCad's connectivity propagation on board load. The document keeps its text; `save_text` writes them.
 priv fn ensure_settled_nets(mut d: Open) needs { std.sys.Fs, std.tasks.Tasks } {
     let seq = kicad_doc.sequence(d.src.doc)
     if d.settled_seq == seq { return }
@@ -1103,7 +1123,7 @@ priv fn get_by_id(mut d: Open, c: Call, body: [u8], sheet_path: str) -> Reply ne
 
 priv struct Row { code: u64, words: str, kind: str, body: Vec<u8> }
 
-priv fn write_items(mut d: Open, c: Call, body: [u8], creating: bool, sheet_path: str, project: str, uses: Vec<str>, mut pending: Vec<Open>, move context: Vec<PlacementContext>) -> Reply needs { std.sys.Random, std.sys.Fs } {
+priv fn write_items(mut d: Open, root_path: str, c: Call, body: [u8], creating: bool, sheet_path: str, project: str, uses: Vec<str>, mut pending: Vec<Open>, move context: Vec<PlacementContext>) -> Reply needs { std.sys.Random, std.sys.Fs } {
     let label = if creating { "Created items via API" } else { "Modified items via API" }
     let rows: Vec<Row> = []
     let edits: Vec<kicad_doc.Edit> = []
@@ -1164,8 +1184,17 @@ priv fn write_items(mut d: Open, c: Call, body: [u8], creating: bool, sheet_path
             rows.push(move row)
         }
         if claimed(d, c, late) is .Some(r) { return move r }
-        if creating && tx_of(d, c.actor).is_none() {
-            prepare_children(d, edits, mut pending) catch { Failed { why } => return refuse(BAD, why) }
+        if creating && edits.any({ e =>
+            if e.value is .Some(item) { sch_kind_of(item.fields.lookup("sexpr") ?? "") == KOT_SCH_SHEET } else { false }
+        }) {
+            if tx_of(d, c.actor) is .Some(t) {
+                if !d.txs[t].sheet_root.is_empty() && d.txs[t].sheet_root != root_path {
+                    return refuse(BAD, "cannot create through two projects in the same sheet transaction")
+                }
+                d.txs[t].sheet_root = root_path.clone()
+            } else {
+                prepare_children(d, root_path, edits, mut pending) catch { Failed { why } => return refuse(BAD, why) }
+            }
         }
         if apply_edits(mut d, c, label, move edits) is .Some(r) { return move r }
         for e in late {
@@ -1694,6 +1723,11 @@ test "GetItems and GetItemsById spread touching copper nets as a read overlay pr
         assert text(part(id_item, 7), 2) == "A"
         let rendered = kicad_doc.render(s.docs[0].src)?
         assert rendered.contains("(net 2)")
+        // Saving writes the net it shows, on that track alone, and leaves the document and its undo as they were.
+        let before = kicad_doc.sequence(s.docs[0].src.doc)
+        let (written, _) = save_text(mut s.docs[0])?
+        assert written == pad_free.replace("(layer \"F.Cu\") (net 2)", "(layer \"F.Cu\") (net 1)")
+        assert kicad_doc.render(s.docs[0].src)? == rendered && kicad_doc.sequence(s.docs[0].src.doc) == before
         // 2. Staged actor edit: alice stages track 2 back to net "B"; alice sees "B", bob still sees "A".
         let seg_b = r#"(segment (start 10 0) (end 20 0) (width 0.25) (layer "F.Cu") (net 2) (uuid "10000000-0000-4000-8000-000000000002"))"#
         s.docs[0].txs.push(Tx {
@@ -1712,6 +1746,8 @@ test "GetItems and GetItemsById spread touching copper nets as a read overlay pr
         put_text(mut open_req2, 2, "/conflict.kicad_pcb")
         let _ = open_document(mut s2, open_req2.view_of())
         assert s2.docs.len() == 1
+        let (kept, _) = save_text(mut s2.docs[0])?
+        assert kept == conflict
         let r3 = get_items(mut s2.docs[0], c_bob, [TRACE])
         assert r3.code == OK
         let got3: Vec<str> = []

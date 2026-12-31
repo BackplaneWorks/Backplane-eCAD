@@ -94,7 +94,7 @@ pub fn open_circuit(root: str, texts: Map<str, str>, vars: Map<str, str>, move o
     let top = tidy(slashed(root))
     let (folder, stem) = split_path(top)
     if stem.ends_with(".kicad_sch") { stem = stem[0..stem.len() - 10].clone() }
-    let pro = "$folder/$stem.kicad_pro"
+    let pro = kicad_sexpr.join_file(folder, "$stem.kicad_pro")
     let text = texts.lookup(pro)
     if text.is_none() { text = (try std.sys.Fs.read_text(pro)).ok() }
     let settings = eeschema.erc.Settings.new()
@@ -700,7 +700,7 @@ fn Circuit.find_includes(mut c: Circuit) needs { std.sys.Fs } {
         let given = c.shelf.expand(p).replace("\\", "/")
         if is_abs(given) { continue }
         for f in folders {
-            let full = tidy("$f/$given")
+            let full = tidy(kicad_sexpr.join_file(f, given))
             if !f.is_empty() && is_file(full) { c.found_includes.insert(given, full); break }
         }
     }

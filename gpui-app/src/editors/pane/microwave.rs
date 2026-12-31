@@ -9,12 +9,13 @@
 //! and `exclude_from_bom`, and attaches them to the pointer via `hold_clip` for interactive
 //! placement (`R` rotate, `F` flip, grid snap, and full Undo/Redo).
 
-use super::{Ask, Edit, EditorMode, KicadBloodPane, Mods, XY, bulk, origins};
+use super::{Ask, Edit, EditorMode, KicadBloodPane, Mods, XY, bulk, origins, tool_options};
 use crate::canvas;
 use crate::editors::library::uuid;
 use crate::editors::line_modes::Lines;
 use crate::editors::sexpr::{Sexpr, atom, list, quote};
 use crate::editors::tools::Mode;
+use crate::engine::LengthUnit;
 use gpui::{Context, PathPromptOptions};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,13 +67,13 @@ fn uuid_node() -> Sexpr {
     list("uuid", [uuid()])
 }
 
-/// Parse a positive microwave dimension (mm, mil, in, um) into exact integer nanometres.
-pub(super) fn parse_microwave_length_nm(raw: &str) -> Result<i64, String> {
+/// Parse a positive microwave dimension (mm, mil, in, um, or bare in `unit`) into exact integer nanometres.
+pub(super) fn parse_microwave_length_nm_in(raw: &str, unit: LengthUnit) -> Result<i64, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("Enter a positive length.".into());
     }
-    let mm = crate::engine::length(trimmed)?;
+    let mm = crate::engine::length_in(trimmed, unit)?;
     if !mm.is_finite() || mm <= 0.0 {
         return Err("Length must be greater than zero.".into());
     }
@@ -81,6 +82,11 @@ pub(super) fn parse_microwave_length_nm(raw: &str) -> Result<i64, String> {
         return Err("Length is too small (must be at least 1 nm).".into());
     }
     Ok(nm)
+}
+
+#[cfg(test)]
+pub(super) fn parse_microwave_length_nm(raw: &str) -> Result<i64, String> {
+    parse_microwave_length_nm_in(raw, LengthUnit::Mm)
 }
 
 /// Parse a microwave arc stub angle in degrees (`microwave_footprint.cpp:106-111`):
@@ -147,16 +153,16 @@ impl BoardTextDefaults {
             return out;
         };
         let defs = root.pointer("/board/design_settings/defaults");
-        // When a `.kicad_pro` is loaded, missing `*_text_upright` keys (or a missing `defaults`
-        // section) default to `true` (`board_design_settings.cpp:900,952`).
+        // A key that the project leaves out keeps its first value, `false` (`m_resetParamsIfMissing`
+        // in `board_design_settings.cpp`; recorded in `dialogs/edit_text_graphics_refs_pro_174`).
         out.silk_upright = defs
             .and_then(|d| d.get("silk_text_upright"))
             .and_then(serde_json::Value::as_bool)
-            .unwrap_or(true);
+            .unwrap_or(false);
         out.fab_upright = defs
             .and_then(|d| d.get("fab_text_upright"))
             .and_then(serde_json::Value::as_bool)
-            .unwrap_or(true);
+            .unwrap_or(false);
         out.silk_italic = defs
             .and_then(|d| d.get("silk_text_italic"))
             .and_then(serde_json::Value::as_bool)
@@ -1180,25 +1186,26 @@ pub(super) fn inductor_preview_items(from: XY, to: XY, px_per_mm: f64) -> Vec<ca
     ]
 }
 
-/// Parse a signed dimension (mm, mil, in, um) into KiCad's symmetric `±i32::MAX` nm range.
-pub(super) fn parse_signed_microwave_length_nm(raw: &str, label: &str) -> Result<i64, String> {
+/// Parse a signed dimension (mm, mil, in, um, or bare in `unit`) or expression into KiCad's symmetric `±i32::MAX` nm range.
+pub(super) fn parse_signed_microwave_length_nm_in(
+    raw: &str,
+    label: &str,
+    unit: LengthUnit,
+) -> Result<i64, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(format!("{label} cannot be empty."));
     }
-    let (neg, rest) = if let Some(r) = trimmed.strip_prefix('-') {
-        (true, r.trim())
-    } else if let Some(r) = trimmed.strip_prefix('+') {
-        (false, r.trim())
-    } else {
-        (false, trimmed)
-    };
-    let mm = crate::engine::length(rest)?;
+    let mm = crate::engine::length_in(trimmed, unit)?;
     if !mm.is_finite() {
         return Err(format!("{label} must be finite."));
     }
-    let signed_mm = if neg { -mm } else { mm };
-    checked_kicad_nm_f64(signed_mm * 1e6, label)
+    checked_kicad_nm_f64(mm * 1e6, label)
+}
+
+#[cfg(test)]
+pub(super) fn parse_signed_microwave_length_nm(raw: &str, label: &str) -> Result<i64, String> {
+    parse_signed_microwave_length_nm_in(raw, label, LengthUnit::Mm)
 }
 
 impl KicadBloodPane {
@@ -1318,13 +1325,14 @@ impl KicadBloodPane {
             sheet.axis = None;
             sheet.inductor_preview = false;
         }
+        let unit = self.ui.status_bar.unit();
         self.ask(
             Ask::MicrowaveInductorLength {
                 start_nm,
                 end_nm,
                 track_width_nm,
             },
-            format_nm_as_mm(min_len),
+            tool_options::shown(min_len as f64 / 1e6, unit),
         );
         Ok(())
     }
@@ -1336,7 +1344,8 @@ impl KicadBloodPane {
         track_width_nm: i64,
         raw: &str,
     ) -> Result<(), String> {
-        let parsed = parse_microwave_length_nm(raw).and_then(|length_nm| {
+        let unit = self.ui.status_bar.unit();
+        let parsed = parse_microwave_length_nm_in(raw, unit).and_then(|length_nm| {
             // Validate geometry immediately so KiCad's exact refusal reason is shown right away.
             build_inductor_corners_s_shape(start_nm, end_nm, length_nm, track_width_nm)?;
             Ok(length_nm)
@@ -1483,8 +1492,9 @@ impl KicadBloodPane {
         if shape.coords.is_empty() {
             return Err("Shape has no points.".into());
         }
-        let size_x_text = format_nm_as_mm(shape.scale_x_nm_f64.round() as i64);
-        let size_y_text = format_nm_as_mm(shape.scale_y_nm_f64.round() as i64);
+        let unit = self.ui.status_bar.unit();
+        let size_x_text = tool_options::shown(shape.scale_x_nm_f64.round() / 1e6, unit);
+        let size_y_text = tool_options::shown(shape.scale_y_nm_f64.round() / 1e6, unit);
         let file_name = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -1498,6 +1508,7 @@ impl KicadBloodPane {
         self.bulk = Some(bulk::Form::microwave_polygon_form(
             doc_path,
             revision,
+            unit,
             size_x_text,
             size_y_text,
         ));
@@ -1525,17 +1536,18 @@ impl KicadBloodPane {
             2 => PolygonShapeMode::Mirrored,
             _ => PolygonShapeMode::Normal,
         };
-        let default_x = format_nm_as_mm(shape.scale_x_nm_f64.round() as i64);
-        let default_y = format_nm_as_mm(shape.scale_y_nm_f64.round() as i64);
+        let unit = self.ui.status_bar.unit();
+        let default_x = tool_options::shown(shape.scale_x_nm_f64.round() / 1e6, unit);
+        let default_y = tool_options::shown(shape.scale_y_nm_f64.round() / 1e6, unit);
         let x_override = if x_raw == default_x {
             None
         } else {
-            Some(parse_signed_microwave_length_nm(&x_raw, "X Size")?)
+            Some(parse_signed_microwave_length_nm_in(&x_raw, "X Size", unit)?)
         };
         let y_override = if y_raw == default_y {
             None
         } else {
-            Some(parse_signed_microwave_length_nm(&y_raw, "Y Size")?)
+            Some(parse_signed_microwave_length_nm_in(&y_raw, "Y Size", unit)?)
         };
         let (track_width_nm, text_defaults, board_version) = {
             let sheet = self.sheet()?;
@@ -1595,7 +1607,8 @@ impl KicadBloodPane {
                 sheet.tools.own_sizes,
             )?
         };
-        let default_text = format_nm_as_mm((default_mm * 1e6).round() as i64);
+        let unit = self.ui.status_bar.unit();
+        let default_text = tool_options::shown((default_mm * 1e6).round() / 1e6, unit);
         self.ask(Ask::MicrowaveSize(kind), default_text);
         Ok(())
     }
@@ -1605,7 +1618,7 @@ impl KicadBloodPane {
         kind: MicrowaveKind,
         raw: &str,
     ) -> Result<(), String> {
-        let size_nm = parse_microwave_length_nm(raw)?;
+        let size_nm = parse_microwave_length_nm_in(raw, self.ui.status_bar.unit())?;
         if kind == MicrowaveKind::StubArc {
             self.ask(Ask::MicrowaveArcAngle { radius_nm: size_nm }, "90.0");
             return Ok(());
@@ -2176,6 +2189,23 @@ $ENDCOORD
         assert_eq!(corners[3], [1.0, -2.0]);
         assert_eq!(inductor_preview_items([0.0, 0.0], [8.0, 4.0], 10.0).len(), 3);
         assert_eq!(parse_signed_microwave_length_nm("-2.5 mm", "Y Size").unwrap(), -2_500_000);
+        assert_eq!(parse_signed_microwave_length_nm("-3+2", "X Size").unwrap(), -1_000_000);
+        assert_eq!(parse_signed_microwave_length_nm("-3-2", "X Size").unwrap(), -5_000_000);
+        assert_eq!(parse_signed_microwave_length_nm("-1+4", "X Size").unwrap(), 3_000_000);
+        assert_eq!(parse_signed_microwave_length_nm("-(3+2)", "X Size").unwrap(), -5_000_000);
         assert!(parse_signed_microwave_length_nm("3000 mm", "X Size").is_err());
+
+        // Active mil and inch units for bare numbers and mixed expressions.
+        assert_eq!(parse_microwave_length_nm_in("100", LengthUnit::Mil).unwrap(), 2_540_000);
+        assert_eq!(parse_microwave_length_nm_in("100 + 1mm", LengthUnit::Mil).unwrap(), 3_540_000);
+        assert_eq!(parse_microwave_length_nm_in("0.1", LengthUnit::In).unwrap(), 2_540_000);
+        assert_eq!(
+            parse_signed_microwave_length_nm_in("-100 + 1mm", "X Size", LengthUnit::Mil).unwrap(),
+            -1_540_000
+        );
+        assert_eq!(
+            parse_signed_microwave_length_nm_in("-0.1 + 1mm", "Y Size", LengthUnit::In).unwrap(),
+            -1_540_000
+        );
     }
 }

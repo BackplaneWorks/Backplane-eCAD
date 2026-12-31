@@ -1,5 +1,6 @@
 namespace pcbnew.embedded_codec;
 
+@derive(std.Json)
 pub struct Encoded { pub checksum: str, pub base64: str }
 
 priv fn mix(x: u64) -> u64 {
@@ -142,10 +143,16 @@ pub fn read_text(source: str, name: str) -> Option<str> {
                 if c > ' ' && c != '|' { raw.push_byte(c) }
             }
         }
-        let packed = std.enc.base64_decode_vec(raw.view_of(), std.enc.Base64.Standard) catch { _ => return .None }
-        let plain = std.compress.zstd.decompress(packed, 268435456) catch { _ => return .None }
-        if !verified(plain, expected) { return .None }
+        let plain = decode(raw.view_of(), expected) ?? return .None
         return .Some(std.bytes.Bytes.from_vec(plain).into_str_lossy())
     }
     .None
+}
+
+/// Parse a binary attachment, preserving non-UTF8 bytes.
+pub fn decode(raw: [u8], expected: str) -> Option<Vec<u8>> {
+    let packed = std.enc.base64_decode_vec(raw, std.enc.Base64.Standard) catch { _ => return .None }
+    let plain = std.compress.zstd.decompress(packed, 268435456) catch { _ => return .None }
+    if !verified(plain, expected) { return .None }
+    .Some(move plain)
 }

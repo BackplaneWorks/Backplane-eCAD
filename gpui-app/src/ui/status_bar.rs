@@ -1,8 +1,9 @@
-//! KiCad bottom status bar: live cursor coordinates, dx/dy, grid, mm/mil toggle,
+//! KiCad bottom status bar: live cursor coordinates, dx/dy, grid, unit toggle,
 //! active layer indicator, zoom, and startup latency / FPS telemetry.
 
 use gpui::{MouseButton, SharedString, div, prelude::*, px, rgb};
 
+use crate::engine::LengthUnit;
 use crate::theme::{Theme, layer_color};
 use crate::ui::{Icon, UiAction, UiCallback, icon, tooltip};
 
@@ -119,6 +120,8 @@ pub struct StatusBarState {
     pub grid_style: GridStyle,
     pub use_mils: bool,
     pub use_inches: bool,
+    /// Whether the imperial unit used last was inches: `toggle_units` goes back to it.
+    last_inches: bool,
     pub polar_coords: bool,
     pub zoom_pct: f64,
     /// Connections still to be made on the board on screen.
@@ -145,6 +148,7 @@ impl Default for StatusBarState {
             grid_style: GridStyle::Dots,
             use_mils: false,
             use_inches: false,
+            last_inches: false,
             polar_coords: false,
             zoom_pct: 100.0,
             unrouted: None,
@@ -161,6 +165,28 @@ impl Default for StatusBarState {
 }
 
 impl StatusBarState {
+    pub fn unit(&self) -> LengthUnit {
+        if self.use_inches { LengthUnit::In } else if self.use_mils { LengthUnit::Mil } else { LengthUnit::Mm }
+    }
+    pub fn set_unit(&mut self, unit: LengthUnit) {
+        (self.use_mils, self.use_inches) = (unit == LengthUnit::Mil, unit == LengthUnit::In);
+        if unit != LengthUnit::Mm {
+            self.last_inches = unit == LengthUnit::In;
+        }
+    }
+    /// The units of another pane, with the one that `toggle_units` goes back to.
+    pub fn units_as(&mut self, other: &Self) {
+        (self.use_mils, self.use_inches, self.last_inches) = (other.use_mils, other.use_inches, other.last_inches);
+    }
+    /// Between mm and the imperial unit used last, as KiCad's `COMMON_TOOLS::ToggleUnits`.
+    pub fn toggle_units(&mut self) {
+        self.set_unit(match self.unit() {
+            LengthUnit::Mm if self.last_inches => LengthUnit::In,
+            LengthUnit::Mm => LengthUnit::Mil,
+            _ => LengthUnit::Mm,
+        });
+    }
+
     pub fn delta_mm(&self) -> [f64; 2] {
         [
             self.cursor_mm[0] - self.origin_mm[0],
@@ -168,6 +194,10 @@ impl StatusBarState {
         ]
     }
 
+    /// The grid sizes of another pane.
+    pub fn grids_as(&mut self, other: &Self) {
+        (self.schematic, self.grid_mm, self.other_grid_mm) = (other.schematic, other.grid_mm, other.other_grid_mm);
+    }
     /// Schematics and boards each keep their own grid.
     pub fn show_grid_of(&mut self, schematic: bool) {
         if self.schematic != schematic {
@@ -189,9 +219,9 @@ impl StatusBarState {
     }
 }
 
-/// Format a coordinate in mm or mils with KiCad precision.
-pub fn format_coord(mm: f64, use_mils: bool) -> String {
-    format_coord_unit(mm, use_mils, false)
+/// Format a coordinate in the active unit with KiCad precision.
+pub fn format_coord(mm: f64, unit: LengthUnit) -> String {
+    format_coord_unit(mm, unit == LengthUnit::Mil, unit == LengthUnit::In)
 }
 
 /// Format a coordinate in mm, mils, or inches with KiCad precision.
@@ -203,6 +233,25 @@ pub fn format_coord_unit(mm: f64, use_mils: bool, use_inches: bool) -> String {
     } else {
         format!("{:.3} mm", mm)
     }
+}
+
+/// The size of a grid as a coordinate is shown, or with all its places when it is too fine for that.
+pub fn format_grid(mm: f64, unit: LengthUnit) -> String {
+    let (short, places) = match unit {
+        LengthUnit::Mm => (1e3, 1e6),
+        LengthUnit::Mil => (1e2, 1e5),
+        LengthUnit::In => (1e4, 1e8),
+    };
+    let size = mm / unit.mm();
+    if ((size * short).round() / short - size).abs() <= size * 0.005 {
+        return format_coord(mm, unit);
+    }
+    let name = match unit {
+        LengthUnit::Mm => "mm",
+        LengthUnit::Mil => "mil",
+        LengthUnit::In => "in",
+    };
+    format!("{} {name}", (size * places).round() / places)
 }
 
 /// Render the bottom status bar.
@@ -251,7 +300,7 @@ pub(crate) fn status_bar(
             format_coord_unit(dy, state.use_mils, state.use_inches),
         )
     };
-    let grid_size = format_coord_unit(state.grid_mm, state.use_mils, state.use_inches);
+    let grid_size = format_grid(state.grid_mm, state.unit());
     let grid_text = if width < 420. { grid_size } else { format!("Grid: {grid_size}") };
     let unit_text = if state.use_inches { "in" } else if state.use_mils { "mil" } else { "mm" };
 
@@ -440,7 +489,7 @@ pub(crate) fn status_bar(
                         .cursor_pointer()
                         .text_color(theme.text())
                         .hover(|s| s.bg(theme.hover()))
-                        .tooltip(tooltip("Toggle Units (mm / mil)", Some("Ctrl+U"), t))
+                        .tooltip(tooltip("Toggle Units (mm / mil or in)", Some("Ctrl+U"), t))
                         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                             cb_units(UiAction::ToggleUnits, window, cx);
                         })
@@ -529,9 +578,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_fine_grid_is_not_shown_as_nothing() {
+        use super::{LengthUnit::*, format_grid};
+        for (mm, unit, said) in [
+            (0.001, In, "0.00003937 in"), (0.001, Mil, "0.03937 mil"), (0.001, Mm, "0.001 mm"),
+            (0.0254, Mm, "0.0254 mm"), (0.0254, In, "0.0010 in"),
+            // The usual ones stay as they were.
+            (1.27, In, "0.0500 in"), (0.1, Mil, "3.94 mil"), (0.25, Mm, "0.250 mm"), (1000., In, "39.3701 in"),
+        ] {
+            assert_eq!(format_grid(mm, unit), said);
+        }
+    }
+
+    #[test]
     fn status_bar_formats_coords_and_cycles_grid() {
-        assert_eq!(format_coord(2.54, false), "2.540 mm");
-        assert_eq!(format_coord(2.54, true), "100.00 mil");
+        assert_eq!(format_coord(2.54, LengthUnit::Mm), "2.540 mm");
+        assert_eq!(format_coord(2.54, LengthUnit::Mil), "100.00 mil");
+        assert_eq!(format_coord(2.54, LengthUnit::In), "0.1000 in");
+        // A pane split off in mm goes to inches too, when those were used before.
+        let (mut one, mut other) = (StatusBarState::default(), StatusBarState::default());
+        one.set_unit(LengthUnit::In);
+        one.toggle_units();
+        other.units_as(&one);
+        assert_eq!(other.unit(), LengthUnit::Mm);
+        other.toggle_units();
+        assert_eq!(other.unit(), LengthUnit::In);
 
         let mut sb = StatusBarState::default();
         assert!((sb.grid_mm - 0.25).abs() < 1e-6);
@@ -543,6 +614,12 @@ mod tests {
         assert_eq!(sb.grid_mm, 0.635);
         sb.show_grid_of(false);
         assert_eq!(sb.grid_mm, 0.5);
+
+        let mut beside = StatusBarState::default();
+        beside.grids_as(&sb);
+        assert_eq!(beside.grid_mm, 0.5);
+        beside.show_grid_of(true);
+        assert_eq!(beside.grid_mm, 0.635);
 
         sb.timings = StartupTimings {
             t_window_ms: Some(40.0),

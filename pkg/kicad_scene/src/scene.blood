@@ -26,6 +26,8 @@ pub const BACKGROUND: u32 = 2048
 pub const OUTLINE: u32 = 4096
 /// Item-level lock flag (`(locked yes)` or bare `locked`).
 pub const LOCKED: u32 = 8192
+/// A footprint that connects some of its own pads.
+pub const JUMPERS: u32 = 16384
 
 /// Item kinds, ABI as well.
 pub const FOOTPRINT: u32 = 1
@@ -37,6 +39,8 @@ pub const GRAPHIC: u32 = 6
 pub const TEXT_ITEM: u32 = 7
 pub const DIMENSION: u32 = 8
 pub const GROUP: u32 = 9
+/// A via stitching area: its outline alone. Its vias are items of their own.
+pub const STITCHING: u32 = 10
 pub const SYMBOL: u32 = 20
 pub const PIN: u32 = 21
 pub const WIRE: u32 = 22
@@ -59,6 +63,8 @@ pub const NONE: u32 = 0xffff_ffff
 /// Layers the file does not declare. Board ids stay KiCad's own ordinals.
 pub const L_HOLE: i32 = 1000
 pub const L_ZONE_OUTLINE: i32 = 1001
+/// Declared only for a board that has such an area.
+pub const L_STITCHING: i32 = 1002
 pub const L_WIRE: i32 = 2000
 pub const L_BUS: i32 = 2001
 pub const L_JUNCTION: i32 = 2002
@@ -155,6 +161,8 @@ pub struct Scene {
     sorted: bool = true
     /// Points and string bytes that no item uses any more, after `swapped`.
     waste: u64 = 0
+    /// Whether a symbol shows another unit in some copy of the sheet, so that the scene depends on the copy.
+    pub by_copy: bool = false
 }
 
 priv struct Text { off: u32, len: u32 }
@@ -185,6 +193,9 @@ priv struct B {
     vars: Map<str, str>
     /// The names of numbered nets, from a file of before 10.0.
     nets: Map<str, str>
+    /// The project and the path of the copy of the sheet that is shown, both empty for none.
+    copy_project: str = ""
+    copy_path: str = ""
 }
 
 pub struct Unsupported { pub at: u64 }

@@ -302,7 +302,7 @@ pub fn write_board(r: Request, src: str, mut b: kicad_plot.BoardPlot, project: s
         j.close("}")
     }
     j.key("board_file")
-    j.text(kicad_plot.base_name(r.input))
+    j.text(kicad_cli.paths.leaf(kicad_cli.paths.portable(r.input)))
     j.key("board_outline")
     j.areas(outline)
     j.key("board_thickness_mm")

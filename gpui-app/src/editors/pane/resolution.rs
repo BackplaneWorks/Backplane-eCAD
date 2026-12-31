@@ -70,8 +70,13 @@ impl Report {
         (self.page, self.part, self.copied) = (page, part, false);
         self.scroll.set_offset(point(px(0.), px(0.)));
     }
+    /// Every page's title and text.
+    #[cfg(test)]
+    pub(super) fn page_texts(&self) -> Vec<(String, String)> {
+        self.pages().iter().map(|p| (p.title.clone(), p.parts.iter().flat_map(|p| &p.lines).map(|(_, line)| format!("{line}\n")).collect())).collect()
+    }
     /// The page shown, as plain text.
-    fn text(&self) -> Option<String> {
+    pub(super) fn text(&self) -> Option<String> {
         let part = self.pages().get(self.page)?.parts.get(self.part)?;
         let lines = part.lines.iter().map(|(kind, line)| match kind {
             Kind::Gap => String::new(),
@@ -142,7 +147,11 @@ impl KicadBloodPane {
         }
     }
     fn ask_resolution(&mut self, item: u64, other: Option<u64>, cx: &mut Context<Self>) -> Result<(), String> {
-        let units = if self.ui.status_bar.use_mils { "mils" } else { "mm" };
+        let units = match self.ui.status_bar.unit() {
+            LengthUnit::Mm => "mm",
+            LengthUnit::Mil => "mils",
+            LengthUnit::In => "in",
+        };
         let sheet = self.board()?.0;
         let layer = sheet.tools.layer.clone();
         let question = sheet.doc.question(item, other, &layer, units)?;

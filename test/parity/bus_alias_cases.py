@@ -10,7 +10,7 @@ KiCad, which is counted apart. So is the downgrade of two sheets that mean diffe
 import concurrent.futures as cf, json, os, re, subprocess, sys, tempfile
 from pathlib import Path
 
-ORACLE = os.environ.get("KICAD_ORACLE_CLI", str(Path.home() / ".backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli"))
+ORACLE = os.environ.get("KICAD_ORACLE_CLI", str(Path.home() / ".backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5/bin/kicad-cli"))
 ALIAS = r'\(bus_alias\s+"[^"]*"\s+\(members[^)]*\)'
 NONE = object()
 # What the project says, the aliases of the root, those of the sheet.

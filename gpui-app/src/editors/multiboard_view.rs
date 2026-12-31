@@ -253,6 +253,73 @@ pub struct MultiBoardView {
     heard: Option<(EntityId, Vec<ProbeEvent>)>,
     lit: lit::Lit,
     ime_marked_utf16: usize,
+    pub(super) unit: engine::LengthUnit,
+}
+
+const MAX_CABLE_MM: f64 = 1_000_000.0;
+const MAX_CABLE_NM: i64 = 1_000_000_000_000;
+
+pub(super) fn unit_suffix(unit: engine::LengthUnit) -> &'static str {
+    match unit {
+        engine::LengthUnit::Mm => "mm",
+        engine::LengthUnit::Mil => "mil",
+        engine::LengthUnit::In => "in",
+    }
+}
+
+fn trim_places(v: f64, places: usize) -> String {
+    let s = format!("{v:.places$}");
+    let s = if s.contains('.') {
+        s.trim_end_matches('0').trim_end_matches('.')
+    } else {
+        s.as_str()
+    };
+    if s == "-0" { "0".to_owned() } else { s.to_owned() }
+}
+
+/// Format a length in millimetres as a plain number in `unit` (without unit suffix), keeping
+/// enough precision to round-trip back to the same nanometre.
+pub(super) fn fmt_length_num(mm: f64, unit: engine::LengthUnit) -> String {
+    match unit {
+        engine::LengthUnit::Mm => trim_places(mm, 6),
+        engine::LengthUnit::Mil => trim_places(mm / 0.0254, 5),
+        engine::LengthUnit::In => trim_places(mm / 25.4, 8),
+    }
+}
+
+/// Compact display-only formatter for board sizes and connector coordinates in `unit`, so
+/// sidebar rows stay readable on a single line.
+pub(super) fn fmt_display_num(mm: f64, unit: engine::LengthUnit) -> String {
+    match unit {
+        engine::LengthUnit::Mm => trim_places(mm, 2),
+        engine::LengthUnit::Mil => trim_places(mm / 0.0254, 1),
+        engine::LengthUnit::In => trim_places(mm / 25.4, 3),
+    }
+}
+
+/// Parse a cable length in `unit` into millimetres (`0..=1_000_000 mm` = `0..=1000 m`).
+/// Empty input clears the length (`0.0`).
+pub(super) fn parse_cable_length_in(raw: &str, unit: engine::LengthUnit) -> Result<f64, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(0.);
+    }
+    let mm = engine::length_in(trimmed, unit).map_err(|_| format!("{trimmed} is no length"))?;
+    let range_err = || {
+        format!(
+            "A cable is between 0 and {} {}",
+            fmt_length_num(MAX_CABLE_MM, unit),
+            unit_suffix(unit)
+        )
+    };
+    if !mm.is_finite() || !(-1.0..=MAX_CABLE_MM + 1.0).contains(&mm) {
+        return Err(range_err());
+    }
+    let nm = (mm * 1_000_000.0).round() as i64;
+    if !(0..=MAX_CABLE_NM).contains(&nm) {
+        return Err(range_err());
+    }
+    Ok(nm as f64 / 1_000_000.0)
 }
 
 /// All views of the program. One may stand for a file that is not written yet, which no look at the disk finds.
@@ -527,6 +594,7 @@ impl MultiBoardView {
             heard: None,
             lit: Default::default(),
             ime_marked_utf16: 0,
+            unit: engine::LengthUnit::Mm,
         };
         this.files = this.stamps();
         this.check(cx);
@@ -1180,6 +1248,22 @@ impl MultiBoardView {
         self.open_file(&rel, "assembly", true, cx);
     }
 
+    pub fn set_unit(&mut self, unit: engine::LengthUnit, cx: &mut Context<Self>) {
+        if self.unit != unit {
+            self.unit = unit;
+            cx.notify();
+        }
+    }
+    pub(super) fn cycle_unit(&mut self, cx: &mut Context<Self>) {
+        self.commit(cx);
+        self.unit = match self.unit {
+            engine::LengthUnit::Mm => engine::LengthUnit::Mil,
+            engine::LengthUnit::Mil => engine::LengthUnit::In,
+            engine::LengthUnit::In => engine::LengthUnit::Mm,
+        };
+        cx.notify();
+    }
+
     // ---- typing
 
     fn value(&self, f: &Field) -> String {
@@ -1189,7 +1273,10 @@ impl MultiBoardView {
             Field::Title => self.s.title.clone(),
             Field::ModuleTitle(id) => self.s.module_index(id).map(|i| self.s.modules[i].title.clone()).unwrap_or_default(),
             Field::Label(id) => link(id).map(|c| c.label.clone()).unwrap_or_default(),
-            Field::Length(id) => link(id).filter(|c| c.cable_length > 0.).map(|c| c.cable_length.to_string()).unwrap_or_default(),
+            Field::Length(id) => link(id)
+                .filter(|c| c.cable_length > 0.)
+                .map(|c| fmt_length_num(c.cable_length, self.unit))
+                .unwrap_or_default(),
             Field::Gauge(id) => link(id).map(|c| c.wire_gauge.clone()).unwrap_or_default(),
             Field::NewLabel => match self.panels.last() {
                 Some(Panel::Join(j)) => j.label.clone(),
@@ -1234,6 +1321,7 @@ impl MultiBoardView {
             }
             return;
         }
+        let unit = self.unit;
         self.change(cx, |s| {
             let link = |s: &MbSchematic, id: &str| s.connection_index(id).ok_or("The connection is gone");
             match &f {
@@ -1246,12 +1334,7 @@ impl MultiBoardView {
                 Field::Gauge(id) => { let i = link(s, id)?; s.connections[i].wire_gauge = text; }
                 Field::Length(id) => {
                     let i = link(s, id)?;
-                    let n = text.trim_end_matches("mm").trim();
-                    let long: f64 = if n.is_empty() { 0. } else { n.replace(',', ".").parse().map_err(|_| format!("{n} is no length"))? };
-                    if !(0. ..=1e6).contains(&long) {
-                        return Err("A cable is between 0 and 1000 m long".into());
-                    }
-                    s.connections[i].cable_length = long;
+                    s.connections[i].cable_length = parse_cable_length_in(&text, unit)?;
                 }
                 Field::ToPin(i, k) => {
                     let c = s.connections.get(*i).ok_or("The connection is gone")?;

@@ -62,6 +62,15 @@ priv fn many_configured(mut state: RuleBoard, seeds: [u64], mouse: [Point], shov
     .Some(ShoveChanges { tracks })
 }
 
+/// `spread_tracks` by the rules of the project.
+pub fn preview_tracks_spread(mut snap: Snapshot, root: u64, seeds: [u64], start: Point, cursor: Point, distance: i64, project: str, rules: str, bend: bool = false) -> Option<LineChanges> {
+    if seeds.is_empty() || !valid_point(start) || !valid_point(cursor) || distance < 0 || distance > 1000000000 { return .None }
+    let q = BoardQuery { project: if project.is_empty() { "{}" } else { project.clone() },
+        rules: rules.clone(), path: [], net: "", copper: 0, edge: 0, hole: 0, cached_pours: .Some(false) }
+    if !prepare_snapshot(mut snap,q) { return .None }
+    spread_tracks(mut snap.configured[0].board,mut snap.configured[0].index,root,seeds,start,cursor,distance,bend)
+}
+
 /// The result of `preview_segment_shove` as edits for `via_drag_delta`:
 /// the first pushed via, the other ones as companions, and all tracks.
 /// None when no via moved; `selection_delta` commits those.

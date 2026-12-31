@@ -90,7 +90,7 @@ pub(super) fn set_mode(n: &mut Sexpr, to: usize, copper: &[String]) {
     put(n, order, "padstack", new);
 }
 /// After its layers have got the names of the other side: the back's copper is the front's now.
-pub(super) fn turn_over(n: &mut Sexpr) {
+pub fn turn_over(n: &mut Sexpr) {
     let Some(mut stack) = n.get("padstack").cloned() else { return };
     // An omitted back inherits Inner. A via layer without a size is omitted too.
     // Keep Inner in the stack as it still supplies the internal layers after flipping.

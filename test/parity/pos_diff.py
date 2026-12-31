@@ -14,7 +14,7 @@ def find_ref() -> Path:
     raise RuntimeError("could not locate .ref/Backplane_KiCad")
 
 
-ORACLE = os.environ.get("KICAD_ORACLE_CLI", str(Path.home() / ".backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli"))
+ORACLE = os.environ.get("KICAD_ORACLE_CLI", str(Path.home() / ".backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5/bin/kicad-cli"))
 ENV = {**os.environ, "BLOOD_KICAD_NO_BRIDGE": "1", "BLOOD_KICAD_BRIDGE": "/nonexistent"}
 
 OPT_SETS = [
@@ -41,10 +41,8 @@ def norm_pos(s):
             line = "### Printed by TOOL"
         elif line.startswith("%TF.CreationDate,"):
             line = "%TF.CreationDate,DATE*%"
-        elif line.startswith("%TF.GenerationSoftware,"):
-            line = "%TF.GenerationSoftware,TOOL*%"
         elif line.startswith("G04 Created by "):
-            line = "G04 Created by TOOL*"
+            line = line.partition(" date ")[0]
         lines.append(line)
     return lines
 
@@ -52,8 +50,8 @@ def norm_pos(s):
 def compare_one(cli, board, flags, work):
     okf = work / "k.pos"
     obf = work / "b.pos"
-    rk = subprocess.run([ORACLE, "pcb", "export", "pos", *flags, "-o", str(okf), str(board)], capture_output=True, text=True)
-    rb = subprocess.run([cli, "pcb", "export", "pos", *flags, "-o", str(obf), str(board)], capture_output=True, text=True, env=ENV)
+    rk = subprocess.run([ORACLE, "pcb", "export", "pos", *flags, "-o", str(okf), str(board)], capture_output=True)
+    rb = subprocess.run([cli, "pcb", "export", "pos", *flags, "-o", str(obf), str(board)], capture_output=True, env=ENV)
     if rk.returncode != rb.returncode:
         return f"rc k={rk.returncode} b={rb.returncode}"
     if rk.returncode != 0:
@@ -140,8 +138,8 @@ def main():
             ("bad-format", ["--format", "xml"]),
             ("gerber-both", ["--format", "gerber", "--side", "both"]),
         ]:
-            rk = subprocess.run([ORACLE, "pcb", "export", "pos", *extra, str(err_board)], capture_output=True, text=True)
-            rb = subprocess.run([cli, "pcb", "export", "pos", *extra, str(err_board)], capture_output=True, text=True, env=ENV)
+            rk = subprocess.run([ORACLE, "pcb", "export", "pos", *extra, str(err_board)], capture_output=True, text=True, errors="surrogateescape")
+            rb = subprocess.run([cli, "pcb", "export", "pos", *extra, str(err_board)], capture_output=True, text=True, errors="surrogateescape", env=ENV)
             if rk.returncode == rb.returncode and rk.returncode != 0 and rk.stderr == rb.stderr:
                 opt_ok += 1
             else:
@@ -156,8 +154,8 @@ def main():
             db = td / f"{label}_b"
             dk.mkdir()
             db.mkdir()
-            rk = subprocess.run([ORACLE, "pcb", "export", "pos", *extra, str(err_board)], cwd=dk, capture_output=True, text=True)
-            rb = subprocess.run([cli, "pcb", "export", "pos", *extra, str(err_board)], cwd=db, capture_output=True, text=True, env=ENV)
+            rk = subprocess.run([ORACLE, "pcb", "export", "pos", *extra, str(err_board)], cwd=dk, capture_output=True)
+            rb = subprocess.run([cli, "pcb", "export", "pos", *extra, str(err_board)], cwd=db, capture_output=True, env=ENV)
             fk = sorted(p.name for p in dk.iterdir())
             fb = sorted(p.name for p in db.iterdir())
             if rk.returncode == 0 and rb.returncode == 0 and fk == fb and fk and norm_pos((dk / fk[0]).read_text(errors="replace")) == norm_pos((db / fb[0]).read_text(errors="replace")):

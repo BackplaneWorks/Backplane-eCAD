@@ -49,16 +49,80 @@ impl Field {
             Self::Ohm => ("impedance_ohm", "Reference impedance", "Ω", 1., 1000.),
         }
     }
+    pub fn is_length(self) -> bool {
+        matches!(self, Self::Cell | Self::Padding | Self::X | Self::Y | Self::Width | Self::Length)
+    }
+    pub fn unit_label(self, unit: LengthUnit) -> &'static str {
+        if self.is_length() {
+            match unit {
+                LengthUnit::Mm => "mm",
+                LengthUnit::Mil => "mil",
+                LengthUnit::In => "in",
+            }
+        } else {
+            self.about().2
+        }
+    }
     fn whole(self) -> bool {
         matches!(self, Self::Threads | Self::Points | Self::Steps)
     }
+    fn check_mm_bounds(self, mm: f64, unit: LengthUnit) -> Result<i64, String> {
+        let (_, name, _, least, most) = self.about();
+        let wrong = || {
+            format!(
+                "{name} is a length from {} to {}",
+                tool_options::shown(least, unit),
+                tool_options::shown(most, unit)
+            )
+        };
+        if !mm.is_finite() || mm < least - 1.0 || mm > most + 1.0 {
+            return Err(wrong());
+        }
+        let nm = (mm * 1_000_000.0).round() as i64;
+        let least_nm = (least * 1_000_000.0).round() as i64;
+        let most_nm = (most * 1_000_000.0).round() as i64;
+        if !(least_nm..=most_nm).contains(&nm) {
+            return Err(wrong());
+        }
+        Ok(nm)
+    }
     /// The number in `text`, or what is wrong with it.
-    fn read(self, text: &str) -> Result<Value, String> {
-        let (_, name, unit, least, most) = self.about();
-        let wrong = || format!("{name} is a number from {least} to {most} {unit}").trim_end().to_owned();
+    fn read_in(self, text: &str, unit: LengthUnit) -> Result<Value, String> {
+        if self.is_length() {
+            let (_, name, _, least, most) = self.about();
+            let wrong = || {
+                format!(
+                    "{name} is a length from {} to {}",
+                    tool_options::shown(least, unit),
+                    tool_options::shown(most, unit)
+                )
+            };
+            let mm = crate::engine::length_in(text.trim(), unit).map_err(|_| wrong())?;
+            let nm = self.check_mm_bounds(mm, unit)?;
+            return Ok(json!(nm as f64 / 1_000_000.0));
+        }
+        let (_, name, u, least, most) = self.about();
+        let wrong = || format!("{name} is a number from {least} to {most} {u}").trim_end().to_owned();
         let n: f64 = text.trim().replace(',', ".").parse().map_err(|_| wrong())?;
         if !(least..=most).contains(&n) || self.whole() && n.fract() != 0. { return Err(wrong()) }
         Ok(if self.whole() { json!(n as i64) } else { json!(n) })
+    }
+}
+
+fn fmt_length_num(mm: f64, unit: LengthUnit) -> String {
+    match unit {
+        LengthUnit::Mm => {
+            let v = (mm * 1e6).round() / 1e6;
+            format!("{v}")
+        }
+        LengthUnit::Mil => {
+            let s = tool_options::shown(mm, unit);
+            s.strip_suffix(" mil").unwrap_or(&s).to_owned()
+        }
+        LengthUnit::In => {
+            let s = tool_options::shown(mm, unit);
+            s.strip_suffix(" in").unwrap_or(&s).to_owned()
+        }
     }
 }
 pub(super) const SOLVER_FIELDS: [Field; 9] = [Field::Threads, Field::Start, Field::Stop, Field::Points, Field::Cell, Field::Ratio, Field::Padding, Field::End, Field::Steps];
@@ -73,7 +137,9 @@ pub(super) enum About {
 /// An open form.
 pub(super) struct Form {
     pub about: About,
+    pub unit: LengthUnit,
     pub texts: Vec<(Field, String)>,
+    initial: Vec<(Field, String, f64)>,
     pub active: Option<Field>,
     pub edit: TextBox,
     pub drawn: Rc<std::cell::RefCell<Option<(Point<Pixels>, ShapedLine)>>>,
@@ -81,16 +147,65 @@ pub(super) struct Form {
     checking: bool,
 }
 impl Form {
-    fn new(about: About) -> Self {
-        let shown = |v: f64| { let v = (v * 1e6).round() / 1e6; format!("{v}") };
-        let texts: Vec<(Field, String)> = match &about {
-            About::Solver { solver, .. } => SOLVER_FIELDS.iter().map(|f| (*f, shown(solver[f.about().0].as_f64().unwrap_or(0.)))).collect(),
-            About::Port { port: p, .. } => [p.x, p.y, p.width, p.length, p.ohm].into_iter().zip(&PORT_FIELDS[1..]).map(|(v, f)| (*f, shown(v)))
-                .chain([(Field::Name, p.name.clone())]).collect(),
+    fn new(about: About, unit: LengthUnit) -> Self {
+        let shown_field = |f: Field, v: f64| {
+            if f.is_length() {
+                fmt_length_num(v, unit)
+            } else {
+                let v = (v * 1e6).round() / 1e6;
+                format!("{v}")
+            }
         };
-        let mut new = Self { about, texts, active: None, edit: TextBox::default(), drawn: Rc::default(), note: String::new(), checking: false };
+        let mut initial = Vec::new();
+        let texts: Vec<(Field, String)> = match &about {
+            About::Solver { solver, .. } => SOLVER_FIELDS
+                .iter()
+                .map(|&f| {
+                    let v = solver[f.about().0].as_f64().unwrap_or(0.);
+                    let s = shown_field(f, v);
+                    if f.is_length() {
+                        initial.push((f, s.clone(), v));
+                    }
+                    (f, s)
+                })
+                .collect(),
+            About::Port { port: p, .. } => [p.x, p.y, p.width, p.length, p.ohm]
+                .into_iter()
+                .zip(&PORT_FIELDS[1..])
+                .map(|(v, &f)| {
+                    let s = shown_field(f, v);
+                    if f.is_length() {
+                        initial.push((f, s.clone(), v));
+                    }
+                    (f, s)
+                })
+                .chain([(Field::Name, p.name.clone())])
+                .collect(),
+        };
+        let mut new = Self {
+            about,
+            unit,
+            texts,
+            initial,
+            active: None,
+            edit: TextBox::default(),
+            drawn: Rc::default(),
+            note: String::new(),
+            checking: false,
+        };
         if matches!(new.about, About::Port { .. }) { new.open(Field::Name) }
         new
+    }
+    fn read_field(&self, f: Field) -> Result<Value, String> {
+        let text = self.text(f);
+        if f.is_length()
+            && let Some((_, init_text, orig_mm)) = self.initial.iter().find(|(ff, _, _)| *ff == f)
+            && text.trim() == init_text.trim()
+        {
+            f.check_mm_bounds(*orig_mm, self.unit)?;
+            return Ok(json!(*orig_mm));
+        }
+        f.read_in(text, self.unit)
     }
     pub fn text(&self, field: Field) -> &str {
         self.texts.iter().find(|t| t.0 == field).map_or("", |t| &t.1)
@@ -115,12 +230,12 @@ impl Form {
     fn solver(&self) -> Result<Value, String> {
         let About::Solver { solver, .. } = &self.about else { return Err("No settings".into()) };
         let mut solver = solver.clone();
-        for f in SOLVER_FIELDS { solver[f.about().0] = f.read(self.text(f))? }
+        for f in SOLVER_FIELDS { solver[f.about().0] = self.read_field(f)? }
         Ok(solver)
     }
     fn port(&self) -> Result<(Option<usize>, Port), String> {
         let About::Port { at, port } = &self.about else { return Err("No port".into()) };
-        let n = |f: Field| f.read(self.text(f)).map(|v| v.as_f64().unwrap_or(0.));
+        let n = |f: Field| self.read_field(f).map(|v| v.as_f64().unwrap_or(0.));
         let name = self.text(Field::Name).trim();
         if name.is_empty() { return Err("The port needs a name".into()) }
         if port.signal == port.reference { return Err("The signal and the reference are on one layer".into()) }
@@ -530,6 +645,13 @@ impl EmSim {
         if all.is_empty() { vec![(0, copper_name(0)), (2, copper_name(2))] } else { all }
     }
 
+    pub(super) fn unit(&self, cx: &App) -> LengthUnit {
+        self.pane
+            .upgrade()
+            .or_else(|| self.main.upgrade())
+            .map(|p| p.read(cx).ui.status_bar.unit())
+            .unwrap_or(LengthUnit::Mm)
+    }
     pub(super) fn command(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
         cx.notify();
         match command {
@@ -549,7 +671,8 @@ impl EmSim {
             }
             Command::Settings => if !self.is_running() && self.solver().is_object() {
                 let global = self.setup.as_ref().is_some_and(|s| s["use_global_solver_settings"] == true);
-                self.form = Some(Form::new(About::Solver { solver: self.solver().clone(), global }));
+                let unit = self.unit(cx);
+                self.form = Some(Form::new(About::Solver { solver: self.solver().clone(), global }, unit));
                 self.focus.focus(window);
             },
             Command::AddPort => if let Some(m) = self.model.clone().filter(|_| !self.is_running()) {
@@ -560,12 +683,14 @@ impl EmSim {
                     id: n as i64, name: format!("Port {n}"), x: mid(0), y: mid(1), width: 1., length: 1., signal: layers[0].0, reference: layers[layers.len() - 1].0,
                     ohm: 50., active: m.ports.is_empty(), ..Default::default()
                 };
-                self.form = Some(Form::new(About::Port { at: None, port }));
+                let unit = self.unit(cx);
+                self.form = Some(Form::new(About::Port { at: None, port }, unit));
                 self.focus.focus(window);
             },
             Command::EditPort(i) => if let Some(port) = self.ports().get(i).cloned().filter(|_| !self.is_running()) {
                 self.picked = Some(i);
-                self.form = Some(Form::new(About::Port { at: Some(i), port }));
+                let unit = self.unit(cx);
+                self.form = Some(Form::new(About::Port { at: Some(i), port }, unit));
                 self.focus.focus(window);
             },
             Command::RemovePort => if let Some(i) = self.picked.take().filter(|_| !self.is_running()) {
@@ -890,7 +1015,7 @@ impl KicadBloodPane {
             "em.show" => {
                 let Some(place) = self.pane_of(board, cx) else { return request.reply_err("The board is not open") };
                 if let Some(peer) = place {
-                    return window.defer(cx, move |window, cx| peer.update(cx, |p, cx| p.em_show(request, window, cx)));
+                    return self.group.in_window_of(peer.entity_id(), window, cx, move |window, cx| peer.update(cx, |p, cx| p.em_show(request, window, cx)));
                 }
                 self.em_show(request, window, cx);
             }
@@ -933,7 +1058,7 @@ mod tests {
     #[test]
     fn a_form_takes_only_numbers_in_kicads_ranges() {
         let solver = json!({"cpu_threads": 0, "f_start_ghz": 0.1, "f_stop_ghz": 10.0, "freq_points": 201, "custom_cell_mm": 0.25, "graded_mesh_ratio": 1.4, "airbox_padding_mm": 3.0, "end_criteria_db": -40.0, "max_timesteps": 4000, "backend": 2});
-        let mut form = Form::new(About::Solver { solver, global: false });
+        let mut form = Form::new(About::Solver { solver, global: false }, LengthUnit::Mm);
         assert_eq!((form.text(Field::Start), form.text(Field::Points)), ("0.1", "201"));
         form.open(Field::Points);
         form.edit.insert("301");
@@ -955,7 +1080,7 @@ mod tests {
     #[test]
     fn a_port_keeps_what_the_form_does_not_show() {
         let port = Port { id: 1, name: "Port 1".into(), x: 1., y: -2.5, width: 0.3, length: 1., reference: 2, ohm: 50., net: "RF".into(), uuid: "u".into(), ..Default::default() };
-        let mut form = Form::new(About::Port { at: Some(0), port: port.clone() });
+        let mut form = Form::new(About::Port { at: Some(0), port: port.clone() }, LengthUnit::Mm);
         assert_eq!((form.active, form.text(Field::Y)), (Some(Field::Name), "-2.5"));
         assert_eq!(form.port().unwrap(), (Some(0), port.clone()));
         assert_eq!(filed(&port, 3), json!({"active": false, "id": 3, "impedance_ohm": 50.0, "length_mm": 1.0, "name": "Port 1", "net_name": "RF", "reference_layer": 2, "signal_layer": 0, "source_uuid": "u", "type": 0, "width_mm": 0.3, "x_mm": 1.0, "y_mm": -2.5}));
@@ -1034,5 +1159,50 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&ours).unwrap(), "{ broken");
         assert_eq!(std::fs::read_dir(ours.parent().unwrap()).unwrap().count(), 1, "no scratch file is left");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2, "no scratch file is left");
+    }
+
+    #[test]
+    fn solver_and_port_lengths_honor_mm_mil_and_in() {
+        // Every length field accepts its displayed lower and upper endpoints in all three units,
+        // and rejects 1 nm outside each bound.
+        for unit in [LengthUnit::Mm, LengthUnit::Mil, LengthUnit::In] {
+            for f in [Field::Cell, Field::Padding, Field::X, Field::Y, Field::Width, Field::Length] {
+                let (_, _, _, least, most) = f.about();
+                let low_s = fmt_length_num(least, unit);
+                let high_s = fmt_length_num(most, unit);
+                assert_eq!(f.read_in(&low_s, unit).unwrap(), json!(least), "{f:?} low in {unit:?}");
+                assert_eq!(f.read_in(&high_s, unit).unwrap(), json!(most), "{f:?} high in {unit:?}");
+                assert!(f.read_in(&format!("{}mm", least - 0.000001), unit).is_err());
+                assert!(f.read_in(&format!("{}mm", most + 0.000001), unit).is_err());
+            }
+
+            // Untouched awkward port coordinates stay exact when editing only Name; edited X in
+            // active unit converts to exact mm.
+            let port = Port {
+                id: 1,
+                name: "P1".into(),
+                x: 0.5000005,
+                y: -2.945678,
+                width: 0.254,
+                length: 1.27,
+                reference: 2,
+                ohm: 50.,
+                ..Default::default()
+            };
+            let mut pf = Form::new(About::Port { at: Some(0), port: port.clone() }, unit);
+            assert_eq!(pf.port().unwrap().1, port);
+            // Editing only Width preserves exact 0.5000005 mm midpoint X and -2.945678 mm Y.
+            pf.open(Field::Width);
+            pf.edit.text = match unit {
+                LengthUnit::Mm => "2.54".into(),
+                LengthUnit::Mil => "100".into(),
+                LengthUnit::In => "0.1".into(),
+            };
+            pf.store();
+            let (_, updated) = pf.port().unwrap();
+            assert_eq!(updated.width, 2.54);
+            assert_eq!(updated.x, 0.5000005);
+            assert_eq!(updated.y, -2.945678);
+        }
     }
 }

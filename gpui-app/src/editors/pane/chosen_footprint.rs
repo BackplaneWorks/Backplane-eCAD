@@ -124,7 +124,7 @@ impl KicadBloodPane {
     }
     /// The unit and the footprint chosen in the chooser.
     pub(super) fn chosen_part(&self) -> Part {
-        Part { unit: self.symbol_browser.selected_unit, footprint: self.footprints.other() }
+        Part { unit: self.symbol_browser.selected_unit, style: 0, footprint: self.footprints.other() }
     }
     /// The drawing, and the list below it.
     pub(super) fn footprint_views(&self, t: &Theme, cx: &mut Context<Self>) -> [AnyElement; 2] {

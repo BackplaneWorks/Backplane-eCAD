@@ -149,10 +149,18 @@ impl ErcDrcPanelState {
     }
 }
 
+pub fn format_violation_coord(x_mm: f64, y_mm: f64, unit: crate::engine::LengthUnit) -> String {
+    match unit {
+        crate::engine::LengthUnit::Mm => format!("({:.2}, {:.2}) mm", x_mm, y_mm),
+        crate::engine::LengthUnit::Mil => format!("({:.1}, {:.1}) mil", x_mm / 0.0254, y_mm / 0.0254),
+        crate::engine::LengthUnit::In => format!("({:.4}, {:.4}) in", x_mm / 25.4, y_mm / 25.4),
+    }
+}
+
 /// Render the bottom-docked ERC/DRC violations drawer.
 pub fn render_erc_drc_panel(
     state: &ErcDrcPanelState,
-    use_mils: bool,
+    unit: crate::engine::LengthUnit,
     theme: &Theme,
     on_action: &UiCallback,
 ) -> impl IntoElement {
@@ -256,15 +264,7 @@ pub fn render_erc_drc_panel(
                 ViolationSeverity::Unconnected => (Icon::Unconnected, theme.info()),
                 ViolationSeverity::Excluded => (Icon::Excluded, theme.faint()),
             };
-            let coord = if use_mils {
-                format!(
-                    "({:.1}, {:.1}) mil",
-                    v.x_mm / 0.0254,
-                    v.y_mm / 0.0254
-                )
-            } else {
-                format!("({:.2}, {:.2}) mm", v.x_mm, v.y_mm)
-            };
+            let coord = format_violation_coord(v.x_mm, v.y_mm, unit);
             let id = v.id;
             let x_mm = v.x_mm;
             let y_mm = v.y_mm;
@@ -577,5 +577,9 @@ mod tests {
         state.filter = ViolationFilter::Excluded;
         assert_eq!(state.filtered().len(), 1);
         assert_eq!(state.filtered()[0].id, 1);
+
+        assert_eq!(format_violation_coord(2.54, 5.08, crate::engine::LengthUnit::Mm), "(2.54, 5.08) mm");
+        assert_eq!(format_violation_coord(2.54, 5.08, crate::engine::LengthUnit::Mil), "(100.0, 200.0) mil");
+        assert_eq!(format_violation_coord(2.54, 5.08, crate::engine::LengthUnit::In), "(0.1000, 0.2000) in");
     }
 }

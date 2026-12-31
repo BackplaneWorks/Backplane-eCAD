@@ -223,6 +223,8 @@ icons! {
     ViewRight = "view-right",
     ViewTop = "view-top",
     Warning = "warning",
+    WindowBack = "window-back",
+    WindowNew = "window-new",
     Wire = "wire",
     Zone = "zone",
     ZoneFill = "zone-fill",

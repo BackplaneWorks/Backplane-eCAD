@@ -1010,16 +1010,16 @@ fn aperture_list(tab: ApertureTable, opts: GerberOptions) -> str {
     out.to_str() ?? ""
 }
 
-fn finish(tab: ApertureTable, body: std.bytes.Bytes, board: kicad_cli.model.BoardModel, layer: str, opts: GerberOptions, function: str) -> str {
-    whole_file(aperture_list(tab, opts), body, board, layer, opts, function)
+fn finish(tab: ApertureTable, body: std.bytes.Bytes, board: kicad_cli.model.BoardModel, layer: str, opts: GerberOptions, function: str, creator: str = "PCBNEW") -> str {
+    whole_file(aperture_list(tab, opts), body, board, layer, opts, function, creator)
 }
 
 // The header, aperture list and drawing of one file.
-fn whole_file(apertures: str, body: std.bytes.Bytes, board: kicad_cli.model.BoardModel, layer: str, opts: GerberOptions, function: str) -> str {
+fn whole_file(apertures: str, body: std.bytes.Bytes, board: kicad_cli.model.BoardModel, layer: str, opts: GerberOptions, function: str, creator: str = "PCBNEW") -> str {
     let out = std.bytes.Bytes.with_capacity(body.len() + 2048)
     // Without X2 the same attributes are comments.
     let (open, shut) = if opts.x2 { ("%", "*%\n") } else { ("G04 #@! ", "*\n") }
-    out.push_str("${open}TF.GenerationSoftware,Backplane,kicad-blood,0.1.0$shut")
+    out.push_str("${open}TF.GenerationSoftware,KiCad,Pcbnew,${kicad_cli.release.VERSION}$shut")
     if !board.created.is_empty() { out.push_str("${open}TF.CreationDate,${board.created}$shut") }
     let rev = if board.revision.is_empty() { "rev?" } else { project_field(board.revision) }
     out.push_str("${open}TF.ProjectId,${project_field(board.name)},${project_guid(board.name)},$rev$shut")
@@ -1038,7 +1038,11 @@ fn whole_file(apertures: str, body: std.bytes.Bytes, board: kicad_cli.model.Boar
     let digits = opts.precision
     out.push_str("%FSLAX4${digits}Y4${digits}*%\n")
     out.push_str("G04 Gerber Fmt 4.${digits}, Leading zero omitted, Abs format (unit mm)*\n")
-    out.push_str("G04 Created by kicad-blood (Blood CLI)*\n")
+    out.push_str("G04 Created by KiCad ($creator ${kicad_cli.release.VERSION})")
+    if board.created.len() >= 19 {
+        out.push_str(" date ${board.created[0..10]} ${board.created[11..19]}")
+    }
+    out.push_str("*\n")
     out.push_str("%MOMM*%\n")
     out.push_str("%LPD*%\n")
     out.push_str("G01*\n")

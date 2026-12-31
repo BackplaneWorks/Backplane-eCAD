@@ -89,6 +89,22 @@ priv fn emit_shape(mut w: StepWriter, s: kicad_geom.stack.Shape) -> Emitted {
     let edges: Vec<u64> = []
     for e in s.edges {
         let (a, b) = (s.spots[e.a], s.spots[e.b])
+        if e.trim is .Some(c) {
+            let poles = kicad_geom.stack.trim_poles(e.side,c)
+            let ids: Vec<u64> = []
+            for q in poles { ids.push(emit_three(mut w, "CARTESIAN_POINT", q.x, q.y, q.z)) }
+            let spans = (poles.len() - 1) / 3
+            let knots: Vec<str> = []
+            let mult: Vec<str> = []
+            for j in 0..=spans {
+                knots.push("$j.")
+                mult.push(if j == 0 || j == spans { "4" } else { "3" })
+            }
+            let curve = emit_raw(mut w, "B_SPLINE_CURVE_WITH_KNOTS('',3,(${listed(ids)}),.UNSPECIFIED.,.F.,.F.,(${std.text.join(mult,",")}),(${std.text.join(knots,",")}),.PIECEWISE_BEZIER_KNOTS.)")
+            let (from, to) = if e.side.turn < 0 { (e.b, e.a) } else { (e.a, e.b) }
+            edges.push(emit_edge_curve(mut w, corners[from], corners[to], curve))
+            continue
+        }
         if e.side.turn != 0 {
             // Circles run against the clock, an arc the other way is taken from its end.
             let axis = emit_axis2(mut w, emit_three(mut w, "CARTESIAN_POINT", e.side.cx, e.side.cy, a.z), up, east)

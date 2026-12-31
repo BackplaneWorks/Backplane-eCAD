@@ -3,7 +3,7 @@
 use super::board_edits::identity;
 use super::routing::place;
 use super::*;
-use crate::editors::sexpr::{self, Sexpr, atom, num, quote};
+use crate::editors::sexpr::{self, Sexpr, atom, list, num, quote};
 use crate::editors::library::uuid;
 use crate::editors::tools::Span;
 use crate::editors::via_stacks::{Stack, TYPE};
@@ -155,7 +155,7 @@ impl Doc {
     pub(super) fn drawn_items(&self, ids: &[u64]) -> R<Vec<u64>> {
         let mut out: Vec<u64> = vec![];
         for id in self.groups.leaves(ids) {
-            let all = match self.key_known(id).and_then(|k| self.made_node(k)) {
+            let all = match self.key_known(id).and_then(|k| self.made_node(k)).filter(|n| !crate::editors::stitching::is(n)) {
                 Some(n) => members(&n).iter().filter_map(|k| self.stable.get(k).copied()).filter(|id| self.index.contains_key(id)).collect(),
                 None => vec![id],
             };
@@ -186,6 +186,10 @@ impl Doc {
     /// The stacks that all of their vias and tracks move with, or, when `any`, that lose some.
     fn stacks_of(&self, ids: &[u64], any: bool) -> R<Vec<(Key, Sexpr)>> {
         self.owners_of(&*self.stacks()?, ids, any)
+    }
+    /// The tuning patterns that these are all of, or, when `any`, some of.
+    pub(super) fn tunings_of(&self, ids: &[u64], any: bool) -> R<Vec<(Key, Sexpr)>> {
+        self.owners_of(&*self.tunings()?, ids, any)
     }
     /// The same with the length-tuning patterns.
     fn made_of(&self, ids: &[u64], any: bool) -> R<Vec<(Key, Sexpr)>> {
@@ -271,7 +275,7 @@ impl Doc {
         }
         Ok(all)
     }
-    fn board_file(&self) -> PathBuf {
+    pub(super) fn board_file(&self) -> PathBuf {
         self.folder.join(format!("{}.kicad_pcb", self.project))
     }
     /// What a stack put down at `at` starts on: the pad, track, via or fill there, on the layers it joins.
@@ -428,12 +432,36 @@ impl Doc {
     pub(super) fn put_stack(&mut self, stack: &Stack, net: &str, was: Option<&str>) -> R<Batch> {
         let locked = was.and_then(uuid_words).and_then(|k| self.stack_node(k)).is_some_and(|n| yes(&n, "locked"));
         let path = self.board_file();
+        if was.is_none() {
+            footprint_format::holds(&list("generated", [list("type", [atom(TYPE)])]), "kicad_pcb", self.file_version()?)?;
+        }
         self.load_rules(&path, net)?;
         if was.is_none() && !self.stack_fits(net, stack, usize::MAX)? {
             return Err("There is no room for this stack here".into());
         }
         let (put, gone) = self.stack_nodes(stack, net, was, locked)?;
         Ok(Batch { made: (0..put.len() - 1).collect(), put, gone, ..Batch::default() })
+    }
+
+    /// The stacks of these, made once more from what they say: with the sizes that the net's class has now, and with
+    /// the vias and tracks that were taken out of them.
+    pub(super) fn stacks_again(&mut self, ids: &[u64]) -> R<Batch> {
+        let mut batch = Batch::default();
+        for (_, n) in self.stacks_of(ids, true)? {
+            let of = members(&n);
+            let via = self.items.iter().find(|t| t.kind == KB_ITEM_VIA && of.contains(&(t.uuid_hi, t.uuid_lo)));
+            let net = via.map(|t| self.text_at(t.net_off, t.net_len)).transpose()?.unwrap_or_default().to_owned();
+            let path = self.board_file();
+            self.load_rules(&path, &net)?;
+            let stack = Stack::read(&n).ok_or("Unreadable stack")?;
+            let uuid = identity(&n).ok_or("The stack has no UUID")?.arg(0);
+            let (put, gone) = self.stack_nodes(&stack, &net, Some(&uuid), yes(&n, "locked"))?;
+            let first = batch.put.len();
+            batch.made.extend(first..first + put.len() - 1);
+            batch.put.extend(put);
+            batch.gone.extend(gone);
+        }
+        Ok(batch)
     }
 
     /// One out of micro vias that are there already, as KiCad does it. Tracks that do not join two of

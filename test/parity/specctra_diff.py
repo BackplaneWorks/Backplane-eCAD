@@ -17,7 +17,7 @@ import time
 HOME = os.path.expanduser("~")
 KICAD = os.environ.get(
     "KICAD_CLI",
-    os.path.join(HOME, ".backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli"),
+    os.path.join(HOME, ".backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5/bin/kicad-cli"),
 )
 TMP = os.environ.get("BP_TMP", os.path.join(HOME, ".cache/bp-tmp"))
 

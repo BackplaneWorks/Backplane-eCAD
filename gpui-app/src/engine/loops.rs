@@ -422,6 +422,9 @@ mod tests {
         let mut three = joined().1;
         three.push(land([9., 1.]));
         assert!(redundant(&wires, &three, &[]).is_empty());
+        // It may end beside the middle of that pad.
+        three[2] = land([9.00003, 1.]);
+        assert!(redundant(&wires, &three, &[]).is_empty());
         // Nor when neither side leads anywhere: one may be led on later.
         assert!(redundant(&wires, &pads[1..], &[]).is_empty());
         // A pour of the net holds it, on this layer.

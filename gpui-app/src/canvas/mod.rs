@@ -274,7 +274,35 @@ impl Item {
     pub fn bounds(&self) -> Rect {
         match &self.shape {
             Shape::Line(a, b, w) => pad(union(at(*a), at(*b)), w * 0.5),
-            Shape::Circle(p, r, w) | Shape::Arc(p, r, _, _, w) => pad(at(*p), r + w * 0.5),
+            Shape::Circle(p, r, w) => pad(at(*p), r + w * 0.5),
+            Shape::Arc([cx, cy], r, start_deg, sweep_deg, w) => {
+                if *r <= 0.0 || !r.is_finite() || !cx.is_finite() || !cy.is_finite() {
+                    return pad(at([*cx, *cy]), w * 0.5);
+                }
+                let half = w * 0.5;
+                if sweep_deg.abs() >= 360.0 - 1e-4 {
+                    return pad(at([*cx, *cy]), r + half);
+                }
+                let pt = |deg: f64| {
+                    let rad = deg.to_radians();
+                    [cx + r * rad.cos(), cy - r * rad.sin()]
+                };
+                let p0 = pt(*start_deg);
+                let p1 = pt(*start_deg + *sweep_deg);
+                let mut box_r = union(at(p0), at(p1));
+                let abs_sweep = sweep_deg.abs();
+                for cardinal in [0.0, 90.0, 180.0, 270.0] {
+                    let offset = if *sweep_deg >= 0.0 {
+                        (cardinal - *start_deg).rem_euclid(360.0)
+                    } else {
+                        (*start_deg - cardinal).rem_euclid(360.0)
+                    };
+                    if offset <= abs_sweep + 1e-9 {
+                        box_r = union(box_r, at(pt(cardinal)));
+                    }
+                }
+                pad(box_r, half)
+            }
             Shape::Polygon(v, w) => pad(
                 v.iter().copied().map(at).reduce(union).unwrap_or_default(),
                 w * 0.5,
@@ -367,6 +395,8 @@ pub struct Scene {
     pub guides: Vec<[XY; 2]>,
     /// Shapes of what can be picked by itself though it is drawn as a part of something: by place, its own number.
     pub(crate) pieces: Arc<[(u32, u64)]>,
+    /// Selectable table cells: `(cell_piece_id, [corner0, corner1, corner2, corner3])`.
+    pub(crate) cell_boxes: Arc<[(u64, [[f64; 2]; 4])]>,
     /// The texts of footprints on a board that are drawn.
     pub(crate) tethers: Arc<[Tether]>,
     pub selected: HashSet<u64>,
@@ -539,8 +569,8 @@ impl Scene {
     fn veils_chosen(&self, i: usize) -> bool {
         self.classes.get(i).is_some_and(|c| c & self.veiled & !class::DIRECTIVES != 0)
     }
-    fn stands_out(&self, i: usize) -> bool {
-        self.items.get(i).is_some_and(|item| self.highlighted.contains(&item.id))
+    pub(super) fn stands_out_held(&self, i: usize, item: &Item, lit_held: &Held) -> bool {
+        lit_held.has(i, item)
             || !self.lit_nets.is_empty() && self.nets.get(i).is_some_and(|n| *n != 0 && self.lit_nets.contains(n))
     }
     /// Adjust a layer's opacity multiplier by KiCad's 5% step (`ALPHA_STEP = 0.05`, clamped to `[20%, 100%]`).
@@ -589,6 +619,7 @@ impl Scene {
         };
         self.nets = next.nets.clone();
         self.pieces = next.pieces.clone();
+        self.cell_boxes = next.cell_boxes.clone();
         self.tethers = next.tethers.clone();
         if let Some(probe) = &mut self.probe {
             Arc::make_mut(probe).resolve(&next);
@@ -665,7 +696,13 @@ impl Scene {
         self.boxes = next.boxes;
         self.bounds = next.bounds;
         if !self.selected.is_empty() || !self.highlighted.is_empty() {
-            let live: HashSet<_> = self.items.iter().map(|it| it.id).collect();
+            let live: HashSet<_> = self
+                .items
+                .iter()
+                .map(|it| it.id)
+                .chain(self.pieces.iter().map(|p| p.1))
+                .chain(self.cell_boxes.iter().map(|c| c.0))
+                .collect();
             self.selected.retain(|id| live.contains(id));
             self.highlighted.retain(|id| live.contains(id));
         }
@@ -794,9 +831,15 @@ impl Scene {
         self.probe.as_ref()?.indices.iter().copied().filter(|&i| self.shows(i))
             .filter_map(|i| self.boxes.get(i).copied()).reduce(union)
     }
-    /// Around all that stands out: of a part that is only its lit pads.
+    /// Around all that stands out: of a part that is only its lit pads or highlighted pieces.
     pub fn lit_bounds(&self) -> Option<Rect> {
-        (0..self.items.len()).filter(|&i| self.stands_out(i)).filter_map(|i| self.boxes.get(i).copied()).reduce(union)
+        let lit_held = self.held(&self.highlighted);
+        self.items
+            .iter()
+            .enumerate()
+            .filter(|(i, item)| self.stands_out_held(*i, item, &lit_held))
+            .filter_map(|(i, _)| self.boxes.get(i).copied())
+            .reduce(union)
     }
     /// Which shapes belong to these: all of an item, or only what is drawn of a piece.
     pub fn held(&self, ids: &HashSet<u64>) -> Held {
@@ -810,11 +853,43 @@ impl Scene {
         self.items.iter().enumerate().filter(move |(i, item)| held.has(*i, item))
     }
     pub fn bounds_of(&self, ids: &[u64]) -> Option<Rect> {
-        self.among(&ids.iter().copied().collect()).map(|(i, _)| self.boxes[i]).reduce(union)
+        let set: HashSet<u64> = ids.iter().copied().collect();
+        let shapes = self.among(&set).map(|(i, _)| self.boxes[i]);
+        let cells = self
+            .cell_boxes
+            .iter()
+            .filter(|c| set.contains(&c.0))
+            .map(|&(_, corners)| quad_rect(corners));
+        shapes.chain(cells).reduce(union)
     }
     pub fn selection_bounds(&self) -> Option<Rect> {
-        self.among(&self.selected).map(|(i, _)| self.boxes[i]).reduce(union)
+        let shapes = self.among(&self.selected).map(|(i, _)| self.boxes[i]);
+        let cells = self
+            .cell_boxes
+            .iter()
+            .filter(|c| self.selected.contains(&c.0))
+            .map(|&(_, corners)| quad_rect(corners));
+        shapes.chain(cells).reduce(union)
     }
+}
+
+pub(crate) fn rotated_cell_corners(center: [f64; 2], half: [f64; 2], angle_deg: f64) -> [[f64; 2]; 4] {
+    let (s, c) = angle_deg.to_radians().sin_cos();
+    let local = [
+        [-half[0], -half[1]],
+        [half[0], -half[1]],
+        [half[0], half[1]],
+        [-half[0], half[1]],
+    ];
+    local.map(|[lx, ly]| [center[0] + lx * c + ly * s, center[1] - lx * s + ly * c])
+}
+
+fn quad_rect(pts: [[f64; 2]; 4]) -> Rect {
+    let mut r = at(pts[0]);
+    for p in &pts[1..] {
+        r = union(r, at(*p));
+    }
+    r
 }
 
 #[cfg(test)]
@@ -862,6 +937,20 @@ mod tests {
         assert!(!scene.set_probe(&[], &[]));
         assert_eq!(scene.selected, original.selected);
         assert_eq!(scene.highlighted, original.highlighted);
+    }
+    #[test]
+    fn highlighting_a_piece_survives_reordering_and_leaves_parent_dark() {
+        let item = |id, x| Item { id, layer: 0, color: 0xffffffff, shape: Shape::Circle([x, 0.], 1., 0.) };
+        let pin = (1 << 51) | 3;
+        let other_pin = (1 << 51) | 4;
+        let mut scene = Scene::new(vec![item(1, 0.), item(1, 5.), item(1, 7.), item(1, 30.)]);
+        scene.pieces = [(1, pin), (2, pin), (3, other_pin)].into();
+        scene.highlighted.insert(pin);
+        assert_eq!(scene.lit_bounds(), Some([4., -1., 8., 1.]));
+        let mut next = Scene::new(vec![item(1, 9.), item(1, 30.), item(1, 40.)]);
+        next.pieces = [(0, pin), (1, other_pin)].into();
+        scene.refresh_from(next);
+        assert_eq!(scene.lit_bounds(), Some([8., -1., 10., 1.]));
     }
     #[test]
     fn selection_includes_every_piece_of_a_pad() {
@@ -1241,4 +1330,34 @@ fn pcb_net_colors_resolves_explicit_then_class_and_leaves_uncolored_absent() {
     assert_eq!(map.get(&net_key("VCC")).copied(), Some(0x00ff00ff)); // explicit override beats class color
     assert_eq!(map.get(&net_key("GND")).copied(), Some(0xff0000ff)); // priority 1 (Red) beats priority 2 (Blue)
     assert_eq!(map.get(&net_key("SIG")).copied(), None); // uncolored stays absent
+}
+
+#[test]
+fn shape_arc_bounds_use_exact_swept_extrema_instead_of_full_circle() {
+    let mk = |c, r, start, sweep, w| Item {
+        id: 1,
+        layer: 0,
+        color: 0,
+        shape: Shape::Arc(c, r, start, sweep, w),
+    };
+    // Quarter-circle from (105, 60) via (103, 64) to (100, 65), center (100, 60), r=5, w=0.2:
+    // start=0 deg, sweep=-90 deg (Y-down PCB -> cy - r*sin).
+    let q4 = mk([100.0, 60.0], 5.0, 0.0, -90.0, 0.2).bounds();
+    assert!((q4[0] - 99.9).abs() < 1e-9 && (q4[2] - 105.1).abs() < 1e-9, "x={q4:?}");
+    assert!((q4[1] - 59.9).abs() < 1e-9 && (q4[3] - 65.1).abs() < 1e-9, "y={q4:?}");
+
+    // Positive sweep crossing 90 deg (top of screen: cy - r): 45 deg -> 135 deg, r=10, w=0.
+    let top = mk([0.0, 0.0], 10.0, 45.0, 90.0, 0.0).bounds();
+    let s45 = 10.0 * std::f64::consts::FRAC_1_SQRT_2;
+    assert!((top[0] - (-s45)).abs() < 1e-9 && (top[2] - s45).abs() < 1e-9);
+    assert!((top[1] - (-10.0)).abs() < 1e-9 && (top[3] - (-s45)).abs() < 1e-9);
+
+    // Gentle shallow arc around 0 deg (like curved CH4 track): must NOT include x = cx - r.
+    let shallow = mk([50.0, 100.0], 50.5, 11.42, -22.84, 0.2).bounds();
+    assert!(shallow[0] > 99.0 && shallow[2] < 101.0, "shallow arc must stay tight: {shallow:?}");
+
+    // Full 360 deg arc falls back to full circle bounds.
+    let full = mk([10.0, 20.0], 5.0, 0.0, 360.0, 0.4).bounds();
+    assert!((full[0] - 4.8).abs() < 1e-9 && (full[2] - 15.2).abs() < 1e-9);
+    assert!((full[1] - 14.8).abs() < 1e-9 && (full[3] - 25.2).abs() < 1e-9);
 }

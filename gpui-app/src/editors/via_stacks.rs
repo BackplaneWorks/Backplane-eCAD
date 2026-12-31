@@ -161,6 +161,10 @@ impl Stack {
     }
     /// What is wrong with it, before a board is asked.
     pub fn check(&self) -> Result<(), String> {
+        self.check_in(crate::engine::LengthUnit::Mm)
+    }
+    /// Same validation as [`Self::check`], formatting the staggered pitch limit in `unit`.
+    pub fn check_in(&self, unit: crate::engine::LengthUnit) -> Result<(), String> {
         if self.ends[0] == self.ends[1] {
             return Err("A microvia stack needs two different copper layers".into());
         }
@@ -168,7 +172,22 @@ impl Stack {
             return Err("The hole of a via is smaller than the via".into());
         }
         if self.staggered && !(self.pitch > 0. && self.pitch <= FARTHEST) {
-            return Err(format!("The vias of a staggered stack are above 0 and up to {FARTHEST} mm apart"));
+            let max_shown = match unit {
+                crate::engine::LengthUnit::Mm => format!("{FARTHEST} mm"),
+                crate::engine::LengthUnit::Mil => format!(
+                    "{} mil",
+                    format!("{:.5}", FARTHEST / 0.0254)
+                        .trim_end_matches('0')
+                        .trim_end_matches('.')
+                ),
+                crate::engine::LengthUnit::In => format!(
+                    "{} in",
+                    format!("{:.8}", FARTHEST / 25.4)
+                        .trim_end_matches('0')
+                        .trim_end_matches('.')
+                ),
+            };
+            return Err(format!("The vias of a staggered stack are above 0 and up to {max_shown} apart"));
         }
         Ok(())
     }

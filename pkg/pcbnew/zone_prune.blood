@@ -205,10 +205,46 @@ priv fn walk_of(s: kicad_geom.clip.PolySet) -> Option<Walk> {
     .Some(w)
 }
 
+/// The clearances a bridge has to keep out of, as rings that count odd and even, and the width of the zone's copper.
+struct Pinch {
+    rings: Vec<Vec<Point>>
+    tree: kicad_geom.RTree
+    /// Half of the narrowest bridge that passes the check for thin copper, and the disc that takes the place of a thinner one.
+    half: i64
+    radius: i64
+    error: i64
+}
+
+fn pinch_of(holes: kicad_geom.clip.PolySet, minimum: i64, neck: i64, error: i64) -> Pinch {
+    let rings = rings_of(holes)
+    let boxes: Vec<kicad_geom.Entry> = []
+    for i in 0..rings.len() { if !rings[i].is_empty() { boxes.push(kicad_geom.Entry { area: ring_box(rings[i], 0), id: i }) } }
+    Pinch { rings: move rings, tree: kicad_geom.pack(move boxes), half: (minimum + 1) / 2 - 1000 - error, radius: (minimum + std.num.max(minimum, neck)) / 2, error }
+}
+
+priv fn Pinch.covers(h: Pinch, p: Point) -> bool {
+    let odd = false
+    for i in kicad_geom.query(h.tree, dot_box(p, 0)) { if contains([h.rings[i].clone()], p) { odd = !odd } }
+    odd
+}
+
+/// The disc to cut out where the clearances on both sides leave a bridge too thin (KiCad 11).
+priv fn Pinch.cut(h: Pinch, a: Point, b: Point) -> Option<Vec<Point>> {
+    if h.half <= 0 || h.rings.is_empty() { return .None }
+    let mid = point(a.x + (b.x - a.x) / 2, a.y + (b.y - a.y) / 2)
+    let across = resized(point(0, 0), point(a.y - b.y, b.x - a.x), h.half.to_f64())
+    if !h.covers(point(mid.x + across.x, mid.y + across.y)) || !h.covers(point(mid.x - across.x, mid.y - across.y)) { return .None }
+    .Some(oval_outline(mid, mid, h.radius, h.error, 8))
+}
+
 /// ZONE_FILLER::connect_nearby_polys: a line of no width between corners of deflated copper that stand within a
 /// minimum width of each other. Every polygon is one outline.
-fn connect_nearby(move s: kicad_geom.clip.PolySet, reach: i64) -> kicad_geom.clip.PolySet {
-    let .Some(w) = walk_of(s) else { return s }
+fn connect_nearby(move s: kicad_geom.clip.PolySet, reach: i64) -> kicad_geom.clip.PolySet { join_nearby(move s, reach, .None).0 }
+
+/// The same, but a line that clearances pinch gives way to a disc, which is to come out of the copper.
+fn join_nearby(move s: kicad_geom.clip.PolySet, reach: i64, pinch: Option<Pinch>) -> (kicad_geom.clip.PolySet, Vec<Vec<Point>>) {
+    let discs: Vec<Vec<Point>> = []
+    let .Some(w) = walk_of(s) else { return (s, discs) }
     let along: Vec<Vec<f64>> = []
     for poly in s.polys {
         let run: Vec<f64> = [0.0]
@@ -264,7 +300,8 @@ fn connect_nearby(move s: kicad_geom.clip.PolySet, reach: i64) -> kicad_geom.cli
             if !w.is_ear(dents, q, true) { continue }
             taken[here] = true
             if !taken[q] {
-                links.push((w.ring[here], w.ring[q], w.slot[here], w.slot[q], q))
+                let cut: Option<Vec<Point>> = if pinch is .Some(h) { h.cut(point(p.x, p.y), point(w.at[q].x, w.at[q].y)) } else { .None }
+                if cut is .Some(disc) { discs.push(disc.clone()) } else { links.push((w.ring[here], w.ring[q], w.slot[here], w.slot[q], q)) }
                 // One line does for the corners around it.
                 for e in [here, q] {
                     taken[e] = true
@@ -279,7 +316,7 @@ fn connect_nearby(move s: kicad_geom.clip.PolySet, reach: i64) -> kicad_geom.cli
             break
         }
     }
-    if links.is_empty() { return s }
+    if links.is_empty() { return (s, discs) }
     links.sort_by(|a, b| if a.0 != b.0 { a.0.cmp(b.0) } else { a.2.cmp(b.2) })
     let k: u64 = 0
     while k < links.len() {
@@ -297,7 +334,7 @@ fn connect_nearby(move s: kicad_geom.clip.PolySet, reach: i64) -> kicad_geom.cli
         }
         s.polys[r][0] = move out
     }
-    s
+    (s, discs)
 }
 
 /// ZONE_FILLER::pruneMinWidth, for copper that higher zones were taken out of. `strip` stands in for the copper of
@@ -328,21 +365,26 @@ fn prune_again(copper: Vec<Vec<Point>>, strip: Vec<Vec<Point>>, minimum: i64, er
     stitched(Loom.weave(g, .Again { all: boxed(copper), beside: boxed(strip), minimum, error }), false)
 }
 
-/// The first prune of a solid fill: deflated, joined where it nearly meets, and grown back.
-fn opened_up(copper: kicad_geom.clip.PolySet, minimum: i64, error: i64) -> kicad_geom.clip.PolySet {
+/// The first prune of a solid fill: deflated, joined where it nearly meets, and grown back. Also what is to be cut where it
+/// would meet too thinly.
+fn opened_up(copper: kicad_geom.clip.PolySet, holes: kicad_geom.clip.PolySet, minimum: i64, neck: i64, error: i64) -> (kicad_geom.clip.PolySet, Vec<Vec<Point>>) {
     let radius = minimum / 2 - 1000
     let core = drop_small(copper.grown(-radius, .Square, error), minimum)
-    connect_nearby(core.fractured(), minimum).grown_joined(radius, .Round, error)
+    let (joined, discs) = join_nearby(core.fractured(), minimum, .Some(pinch_of(holes, minimum, neck, error)))
+    ((move joined).grown_joined(radius, .Round, error), move discs)
 }
 
 /// And then the union with the rings of a hatch, of which a solid fill has none: it rounds the corners once more.
-fn prune_first(copper: Vec<Vec<Point>>, minimum: i64, error: i64) -> Vec<Vec<Point>> needs { Loom } {
+/// `cuts` don't cover each other.
+fn prune_first(copper: Vec<Vec<Point>>, cuts: Vec<Vec<Point>>, minimum: i64, neck: i64, error: i64) -> (Vec<Vec<Point>>, Vec<Vec<Point>>) needs { Loom } {
     let g = in_squares(copper, minimum)
     if g.side == 0 {
-        let open = opened_up(kicad_geom.clip.PolySet.of_rings(clip_rings(copper), .Union, []), minimum, error)
-        return rings_of(kicad_geom.clip.PolySet.of_rings(open.rings(), .Union, []))
+        let (open, discs) = opened_up(kicad_geom.clip.PolySet.of_rings(clip_rings(copper), .Union, []), kicad_geom.clip.PolySet.of_rings(clip_rings(cuts), .Union, []), minimum, neck, error)
+        return (rings_of(kicad_geom.clip.PolySet.of_rings(open.rings(), .Union, [])), move discs)
     }
-    joined(stitched(Loom.weave(g, .First { all: boxed(copper), minimum, error }), false), [], .Union, true)
+    let tiles = Loom.weave(g, .First { all: boxed(copper), holes: boxed(cuts), minimum, neck, error })
+    let discs = discs_of(tiles)
+    (joined(stitched(tiles, false), [], .Union, true), move discs)
 }
 
 priv fn near_side(p: Point, a: Point, b: Point) -> f64 {
@@ -581,9 +623,27 @@ priv fn box_of(ring: Vec<Point>) -> RunBox {
     b
 }
 
+priv fn discs_of(tiles: Vec<Tile>) -> Vec<Vec<Point>> {
+    let out: Vec<Vec<Point>> = []
+    for t in tiles { for disc in t.discs { out.push(disc.clone()) } }
+    out
+}
+
+/// Of the discs a square found, those whose middle is its own: its neighbours find the others.
+fn own_discs(discs: Vec<Vec<Point>>, core: Pane) -> Vec<Vec<Point>> {
+    let out: Vec<Vec<Point>> = []
+    for disc in discs {
+        let b = box_of(disc)
+        let x = b.lo.x + (b.hi.x - b.lo.x) / 2
+        let y = b.lo.y + (b.hi.y - b.lo.y) / 2
+        if x >= core.lo.x && x < core.hi.x && y >= core.lo.y && y < core.hi.y { out.push(disc.clone()) }
+    }
+    out
+}
+
 /// ZONE_FILLER::buildTiledFill: `outline` with its spokes, without `cuts`, pruned square by square. `late` comes out once more
 /// after that. A square is settled when none of the zones in `higher` come within `margin`.
-fn lay_squares(g: Grid, outline: Vec<Vec<Point>>, cuts: Vec<Vec<Point>>, late: Vec<Vec<Point>>, extents: Vec<Vec<Point>>, higher: Vec<Vec<Point>>, margin: i64, minimum: i64, error: i64) -> Vec<Tile> needs { Loom } {
+fn lay_squares(g: Grid, outline: Vec<Vec<Point>>, cuts: Vec<Vec<Point>>, late: Vec<Vec<Point>>, extents: Vec<Vec<Point>>, higher: Vec<Vec<Point>>, margin: i64, minimum: i64, neck: i64, error: i64) -> (Vec<Tile>, Vec<Vec<Point>>) needs { Loom } {
     let reach = 3 * minimum
     let count = (g.nx * g.ny).to_u64()
     let mine: Vec<Vec<u64>> = []
@@ -602,17 +662,29 @@ fn lay_squares(g: Grid, outline: Vec<Vec<Point>>, cuts: Vec<Vec<Point>>, late: V
             if !stirred[k] && !zones.within(g.core(k.to_i64()).grown(margin)).polys.is_empty() { stirred[k] = true }
         } }
     }
-    Loom.weave(g, .Lay { whole: boxed(outline), area: boxed(extents), cuts: cuts.clone(), late: late.clone(), mine: move mine, after: move after, stirred: move stirred, minimum, error })
+    let tiles = Loom.weave(g, .Lay { whole: boxed(outline), area: boxed(extents), cuts: cuts.clone(), late: late.clone(), mine: move mine, after: move after, stirred: move stirred, minimum, neck, error })
+    let discs = discs_of(tiles)
+    // A disc can reach over the border of its square.
+    let near: Vec<Vec<Vec<Point>>> = []
+    for _ in 0..count { near.push([]) }
+    for disc in discs { for k in g.near(box_of(disc), reach) { near[k].push(disc.clone()) } }
+    for k in 0..count {
+        if near[k].is_empty() || tiles[k].rings.is_empty() { continue }
+        tiles[k].rings = rings_of(kicad_geom.clip.PolySet.of_rings(clip_rings(tiles[k].rings), .Subtract, clip_rings(near[k])))
+    }
+    (move tiles, move discs)
 }
 
 /// ZONE_FILLER::buildTiledFill for a fill that is a single square: like `lay_squares`, but what the steps leave over
 /// each other is joined at once.
-fn lay_whole(outline: Vec<Vec<Point>>, cuts: Vec<Vec<Point>>, late: Vec<Vec<Point>>, extents: Vec<Vec<Point>>, minimum: i64, error: i64) -> Vec<Vec<Point>> {
+fn lay_whole(outline: Vec<Vec<Point>>, cuts: Vec<Vec<Point>>, late: Vec<Vec<Point>>, extents: Vec<Vec<Point>>, minimum: i64, neck: i64, error: i64) -> (Vec<Vec<Point>>, Vec<Vec<Point>>) {
     let holes = kicad_geom.clip.PolySet.of_rings(clip_rings(cuts), .Union, [])
     let copper = kicad_geom.clip.PolySet.of_rings(clip_rings(outline), .Subtract, holes.rings())
-    let full = opened_up(copper, minimum, error).with(.Intersect, kicad_geom.clip.PolySet.of_rings(clip_rings(extents), .Union, []))
+    let (open, discs) = opened_up(copper, holes, minimum, neck, error)
+    let full = open.with(.Intersect, kicad_geom.clip.PolySet.of_rings(clip_rings(extents), .Union, []))
     for ring in clip_rings(late) { holes.polys.push([ring.clone()]) }
-    rings_of(full.with(.Subtract, holes))
+    for ring in clip_rings(discs) { holes.polys.push([ring.clone()]) }
+    (rings_of(full.with(.Subtract, holes)), move discs)
 }
 
 /// ZONE_FILLER::finishTiledFill for a single square, up to the zones of the same net.

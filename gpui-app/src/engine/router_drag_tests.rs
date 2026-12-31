@@ -347,3 +347,84 @@ fn a_via_follows_the_way_of_the_cursor() {
         assert!(held.way().len() < 1000 && held.way()[0] == [10., 10.]);
     }
 }
+
+#[test]
+#[ignore = "requires the real Blood library"]
+fn a_stack_pushes_tracks_of_a_group() {
+    let id = |n: u32| format!("20000000-0000-4000-8000-{n:012}");
+    let path = std::env::temp_dir().join(format!("stack-group-{}.kicad_pcb", std::process::id()));
+    let groups = format!("\t(group \"inner\" (uuid \"{}\") (members \"{}\"))\n\t(group \"outer\" (uuid \"{}\") (members \"{}\"))\n)", id(30), id(7), id(31), id(30));
+    std::fs::write(&path, BOARD.trim_end().strip_suffix(')').unwrap().to_owned() + &groups).unwrap();
+    let mut doc = Document::open(&path).unwrap();
+    let was = doc.text().unwrap();
+    // A loose column, and a stack that KiCad made.
+    for (last, from) in [(3, [10., 10.]), (12, [10., 20.])] {
+        let one = doc.find(&id(last)).unwrap();
+        let held = doc.hold_track(&[one], from, false, false).unwrap().unwrap();
+        let to = [from[0] + 4., from[1]];
+        let lead = doc.drag_lead(&held, to, Way::Shove).unwrap();
+        assert!(held.stack && lead.clear, "{last}: {lead:?}");
+        doc.apply(&Edit::DragTrack { ids: vec![one], from, to, way: Way::Shove, free: false, alone: false, trail: vec![] }).unwrap();
+        let tree = sexpr::parse(&doc.text().unwrap()).unwrap();
+        let members = |name: &str| {
+            let m = tree.all("group").find(|g| g.arg(0) == name).unwrap().get("members").unwrap();
+            (1..m.items().len()).map(|j| m.arg(j - 1)).collect::<Vec<_>>()
+        };
+        let mut pieces: Vec<String> = tree.all("segment").filter(|s| s.get("net").unwrap().arg(0) == "B").map(|s| s.get("uuid").unwrap().arg(0)).collect();
+        pieces.sort();
+        assert!(pieces.len() > 2 && !pieces.contains(&id(7)), "{last}: {pieces:?}");
+        assert_eq!((members("inner"), members("outer")), (pieces, vec![id(30)]), "{last}");
+        // Again from there: the engine knows of the pieces.
+        let held = doc.hold_track(&[one], to, false, false).unwrap().unwrap();
+        assert!(doc.drag_lead(&held, [to[0] + 0.3, to[1]], Way::Shove).unwrap().clear);
+        doc.undo().unwrap();
+        assert!(doc.text().unwrap() == was);
+    }
+    // Members of a locked group stay where they are.
+    std::fs::write(&path, was.replacen("(group \"inner\"", "(group \"inner\" (locked yes)", 1)).unwrap();
+    let mut doc = Document::open(&path).unwrap();
+    let one = doc.find(&id(3)).unwrap();
+    let held = doc.hold_track(&[one], [10., 10.], false, false).unwrap().unwrap();
+    let lead = doc.drag_lead(&held, [14., 10.], Way::Shove).unwrap();
+    assert!(!lead.clear || (lead.to[0] - 14.).hypot(lead.to[1] - 10.) > 0.3, "{lead:?}");
+    std::fs::remove_file(&path).unwrap();
+}
+
+/// Blind and buried vias on top of each other move as one; one that shares no copper stays.
+#[test]
+#[ignore = "requires the real Blood library"]
+fn a_stack_of_blind_and_buried_vias_moves_as_one() {
+    let id = |n: u32| format!("20000000-0000-4000-8000-{n:012}");
+    let path = std::env::temp_dir().join(format!("stack-mixed-{}.kicad_pcb", std::process::id()));
+    let mixed = BOARD.replacen("(via micro (at 10 10) (size 0.5) (drill 0.2)", "(via blind (at 10 10) (size 0.6) (drill 0.3)", 1)
+        .replacen("(via micro (at 10 10) (size 0.5) (drill 0.2)", "(via buried (at 10 10) (size 0.6) (drill 0.3)", 1);
+    std::fs::write(&path, &mixed).unwrap();
+    let mut doc = Document::open(&path).unwrap();
+    let was = doc.text().unwrap();
+    let (from, to) = ([10., 10.], [14., 10.]);
+    let places = |text: &str| {
+        let tree = sexpr::parse(text).unwrap();
+        [2, 3].map(|n| tree.all("via").find(|v| v.get("uuid").unwrap().arg(0) == id(n)).unwrap().xy("at").unwrap())
+    };
+    for n in [2, 3] {
+        let one = doc.find(&id(n)).unwrap();
+        let held = doc.hold_track(&[one], from, false, false).unwrap().unwrap();
+        let lead = doc.drag_lead(&held, to, Way::Shove).unwrap();
+        assert!(held.stack && lead.clear, "{n}: {} {lead:?}", held.stack);
+        doc.apply(&Edit::DragTrack { ids: vec![one], from, to, way: Way::Shove, free: false, alone: false, trail: vec![] }).unwrap();
+        assert_eq!(places(&doc.text().unwrap()), [to, to]);
+        doc.undo().unwrap();
+        assert!(doc.text().unwrap() == was);
+    }
+    // Front to first inner, and second inner to back: two vias that happen to share a place.
+    let apart = mixed.replacen(r#"(layers "In1.Cu" "In2.Cu")"#, r#"(layers "In2.Cu" "B.Cu")"#, 1);
+    std::fs::write(&path, apart).unwrap();
+    let mut doc = Document::open(&path).unwrap();
+    let one = doc.find(&id(2)).unwrap();
+    let held = doc.hold_track(&[one], from, false, false).unwrap().unwrap();
+    assert!(!held.stack);
+    let near = [10., 11.];
+    doc.apply(&Edit::DragTrack { ids: vec![one], from, to: near, way: Way::Shove, free: false, alone: false, trail: vec![] }).unwrap();
+    assert_eq!(places(&doc.text().unwrap()), [near, from]);
+    std::fs::remove_file(&path).unwrap();
+}

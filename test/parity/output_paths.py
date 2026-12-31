@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 ROOT = subprocess.run(["git", "rev-parse", "--git-common-dir"], cwd=os.path.dirname(os.path.abspath(__file__)), capture_output=True, text=True).stdout.strip()
 DEMO = os.environ.get("KICAD_DEMOS", os.path.join(os.path.dirname(os.path.abspath(ROOT)), ".ref/Backplane_KiCad/demos")) + "/ecc83/"
-KICAD = os.environ.get("KICAD_CLI", os.path.expanduser("~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli"))
+KICAD = os.environ.get("KICAD_CLI", os.path.expanduser("~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5/bin/kicad-cli"))
 PCB, SCH, LIB = "ecc83-pp.kicad_pcb", "ecc83-pp.kicad_sch", "own.pretty"
 PART = '(footprint "R" (version 20240108) (generator "x") (layer "F.Cu") (fp_line (start 0 0) (end 1 1) (stroke (width 0.1) (type solid)) (layer "F.SilkS")))'
 PLOT = ["-l", "F.Cu", "--mode-single"]

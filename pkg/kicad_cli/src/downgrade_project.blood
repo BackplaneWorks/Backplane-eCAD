@@ -65,27 +65,32 @@ priv fn uncopyable(dir: str) -> str needs { std.sys.Fs } {
 priv struct Scope { stem: str, sheets: Map<str, bool>, others: Vec<str> }
 
 /// The sheet file `path` and those it names.
-priv fn note_sheets(path: str, mut seen: Map<str, bool>) needs { std.sys.Fs } fails { kicad_cli.upgrade.NoUpgrade } {
+priv fn note_sheets(path: str, dir: str, stem: str, vars: Map<str, str>, mut seen: Map<str, bool>) needs { std.sys.Fs } fails { kicad_cli.upgrade.NoUpgrade } {
     if seen.contains(path) || !(std.sys.Fs.exists(path) ?? false) { return }
     seen.insert(path.clone(), true)
     let src = read_loose(path) ?? return
-    let first = true
-    for part in src.split("(property") {
-        if first { first = false; continue }
-        let s = part.trim_start().clone()
-        let named = false
-        for word in ["\"Sheetfile\"", "\"Sheet file\"", "\"SheetFile\"", "\"Sheet File\""] { if s.starts_with(word) { s = s[word.len()..s.len()].trim_start().clone(); named = true; break } }
-        if !named || !s.starts_with("\"") { continue }
-        let end = s[1..s.len()].find("\"") ?? continue
-        if end == 0 { continue }
-        let file = kicad_cli.paths.portable(s[1..end + 1].clone())
-        note_sheets(kicad_cli.paths.normalize(if kicad_cli.paths.absolute(file) { file } else { kicad_cli.paths.join(kicad_cli.paths.parent(path), file) }), mut seen)?
+    for sheet in kicad_cli.missing_fonts.sheet_files(src) {
+        let file = sheet.1
+        if file.is_empty() { continue }
+        let child = eeschema.erc.sheet_path(path, file, stem, vars)
+        if file.contains(r"${") {
+            // Check before following the child or writing any part of the copy.
+            let why = "sheet '${sheet.0}' from '$file'"
+            if child.contains(r"${") { fail refuse("$why with an unresolved variable") }
+            let real = std.sys.Fs.resolve(child) catch { _ => fail refuse("$why missing at '$child'") }
+            let root = std.sys.Fs.resolve(dir) catch { _ => fail refuse("$why without a readable project folder") }
+            if !child.starts_with("$dir/") || !kicad_cli.paths.portable(real).starts_with("${kicad_cli.paths.portable(root)}/") {
+                fail refuse("$why outside the project folder")
+            }
+            if led_kind(child) != .Some(.File) { fail refuse("$why missing at '$child'") }
+        }
+        note_sheets(child, dir, stem, vars, mut seen)?
     }
 }
 
 priv fn Scope.of(dir: str, stem: str, files: [str]) -> Scope needs { std.sys.Fs } fails { kicad_cli.upgrade.NoUpgrade } {
     let seen: Map<str, bool> = Map.new()
-    note_sheets("$dir/$stem.kicad_sch", mut seen)?
+    note_sheets("$dir/$stem.kicad_sch", dir, stem, eeschema.erc.hierarchy_settings("$dir/$stem.kicad_sch", Map.new()).text_vars, mut seen)?
     let s = Scope { stem: stem.clone(), sheets: Map.new(), others: [] }
     for p in seen.keys() { if p.starts_with("$dir/") { s.sheets.insert(p[dir.len() + 1..p.len()].clone(), true) } }
     for f in at_end(files, ".kicad_pro") { if f.contains("/") { s.others.push("${kicad_cli.paths.parent(f)}/") } }
@@ -386,7 +391,10 @@ priv fn plan_project(a: Ask, dir: str, stem: str, to: str, target: Target) -> Pl
             let place = "$to/${below(s.0, dir)}"
             if !s.1.is_empty() {
                 let .Some(up) = found.lookup(s.1) else { continue }
-                place = kicad_cli.paths.normalize(kicad_cli.paths.join(kicad_cli.paths.parent(up), s.2))
+                place = eeschema.erc.sheet_path(up, s.2, stem, eeschema.erc.sheet_vars(doc))
+                if s.2.contains(r"${") && place != "$to/${below(s.0, dir)}" {
+                    fail refuse("sheet '${s.0}' from '${s.2}' that would point outside its copy")
+                }
                 if !place.starts_with("$to/") {
                     if !(std.sys.Fs.exists(place) ?? false) { if !away.contains(" $place for") { away.push("\nUnable to open $place for reading.") }; continue }
                     if outside.is_empty() { outside = place.clone() }

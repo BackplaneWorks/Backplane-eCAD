@@ -267,7 +267,7 @@ pub(in crate::editors::pane) fn render(table: &Table, t: &Theme, cx: &mut Contex
                         .border_b_1()
                         .border_color(t.line())
                         .child(icon(Icon::Table).size(px(15.)).text_color(t.accent()))
-                        .child(div().text_size(px(12.)).whitespace_nowrap().text_color(t.text()).child("Symbol Fields Table"))
+                        .child(div().text_size(px(12.)).whitespace_nowrap().text_color(t.text()).child(table.title()))
                         .child(box_("fields-filter", Icon::Filter, 220., Action::Filter, now(Typing::Filter),
                             if table.filter.is_empty() { "Filter".into() } else { table.filter.clone() }, !table.filter.is_empty()))
                         .child(switch("fields-grouped", "Group", table.grouped, Action::Grouped))

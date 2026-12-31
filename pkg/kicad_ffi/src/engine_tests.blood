@@ -91,3 +91,23 @@ test "teardrops staged in a rolled-back or refused transaction leave no trace on
     assert !seen[0].contains("teardrop") && !seen[0].contains(track)
     assert seen[1] == seen[0] && seen[2] == seen[0]
 }
+
+test "teardrops kept from an earlier edit keep their net on a board with numbered nets" {
+    let codes: Map<str, str> = Map.new()
+    codes.insert("", "0")
+    codes.insert("A", "5")
+    codes.insert("5", "27")
+    let made = drop_with_code(r#"(zone (net "A") (layer "F.Cu"))"#, codes) catch { _ => "" }
+    assert made == r#"(zone (net 5) (net_name "A") (layer "F.Cu"))"#
+    // Again, as when another teardrop changes: 5 is A's number here, not the net called 5.
+    assert (drop_with_code(made, codes) catch { _ => "" }) == made
+    let called = drop_with_code(r#"(zone (net "5") (layer "F.Cu"))"#, codes) catch { _ => "" }
+    assert called == r#"(zone (net 27) (net_name "5") (layer "F.Cu"))"#
+    assert (drop_with_code(called, codes) catch { _ => "" }) == called
+    let none = drop_with_code(r#"(zone (layer "F.Cu"))"#, codes) catch { _ => "" }
+    assert none == r#"(zone (net 0) (net_name "") (layer "F.Cu"))"#
+    assert (drop_with_code(none, codes) catch { _ => "" }) == none
+    let refused = false
+    let _ = drop_with_code(r#"(zone (net "gone") (layer "F.Cu"))"#, codes) catch { _ => { refused = true; "" } }
+    assert refused
+}

@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 """Compare every option of `pcb export ipc2581` with KiCad 17.4: exit code, files, normalized bytes and content.
 
-Usage: ipc2581_options.py CLI [board ...]     KICAD_INTERCHANGE_JOBS=8 runs that many cases at once
+Usage: ipc2581_options.py CLI [board ...]     KICAD_INTERCHANGE_JOBS=8 runs that many boards at once
 
-Files are compared byte for byte (ignoring datetime/softwarePackage/SoftwarePackage), and if bytes
+Files are compared byte for byte (ignoring datetime), and if bytes
 differ, checked semantically with interchange_diff.ipc2581.
 """
 import collections
-import concurrent.futures
 import os
 from pathlib import Path
 import re
@@ -17,9 +16,9 @@ import tempfile
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from interchange_diff import BOARDS, ORACLE, ipc2581, leftovers
+from interchange_diff import BOARDS, ORACLE, drawing_sheet, option_results, ipc2581, leftovers
 
-SHEET = Path(ORACLE).parents[1] / "share/kicad/template/pagelayout_logo.kicad_wks"
+SHEET = drawing_sheet()
 
 CASES = {
     "plain": [],
@@ -69,8 +68,6 @@ CASES = {
 
 def plain(data: bytes) -> bytes:
     text = re.sub(rb'(?:datetime|origination|lastChange)="[^"]*"', b'date="DATE"', data)
-    text = re.sub(rb'softwarePackage="[^"]*"', b'softwarePackage="SW"', text)
-    text = re.sub(rb'<SoftwarePackage[^>]*>', b'<SoftwarePackage>', text)
     return text
 
 
@@ -168,12 +165,11 @@ def main():
             # while still refusing multiple --variant flags without ${VARIANT} in -o.
             jobs.append((cli, "variants multi no tpl", both, b, True, True))
     tally = collections.Counter()
-    with concurrent.futures.ThreadPoolExecutor(int(os.environ.get("KICAD_INTERCHANGE_JOBS", "4"))) as pool:
-        for name, board, bad, bytes_off, notes in pool.map(compare, jobs):
-            word = "ZONES" if name == "zones" and bad else "FAIL" if bad else "near" if bytes_off else "ok"
-            tally[word] += 1
-            if notes:
-                print(f"{word} {board}, {name}", *("    " + n for n in notes), sep="\n", flush=True)
+    for name, board, bad, bytes_off, notes in option_results(compare, jobs):
+        word = "ZONES" if name == "zones" and bad else "FAIL" if bad else "near" if bytes_off else "ok"
+        tally[word] += 1
+        if notes:
+            print(f"{word} {board}, {name}", *("    " + n for n in notes), sep="\n", flush=True)
     print(f"{len(jobs)} cases: {tally['ok']} byte-identical, {tally['near']} near (same content), {tally['FAIL']} different, {tally['ZONES']} zones diff")
     sys.exit(bool(tally["FAIL"] or tally["ZONES"]))
 

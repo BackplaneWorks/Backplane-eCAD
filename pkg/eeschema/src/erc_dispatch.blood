@@ -38,7 +38,7 @@ priv fn load_screens_cached(
     mut cache: ErcCache, root: str, texts: Map<str, str>, settings: Settings,
 ) -> (Vec<Screen>, str) needs { std.sys.Fs } fails { BadSheet } {
     let out: Vec<Screen> = []
-    let norm_root = std.path.normalize(root)
+    let norm_root = kicad_sexpr.normalize_file(root)
     let texts = by_file(texts)
     let queue: Vec<str> = [norm_root.clone()]
     for tls in settings.top_level_sheets {
@@ -80,7 +80,8 @@ priv fn load_screens_cached(
                 parsed
             }
         }
-        for c in screen.sheets { queue.push(child_file(file, c.file)) }
+        screen.resolve_children(norm_root, settings)
+        for c in screen.sheets { queue.push(c.path(file)) }
         out.push(move screen)
     }
     if !out.is_empty() && out[0].version < 20221002 { old_values(mut out) }
@@ -97,7 +98,7 @@ pub fn run_erc_cached(mut cache: ErcCache, path: str, texts: Map<str, str>, home
     needs { std.sys.Fs } fails { BadSheet }
 {
     let project = project_file(path)
-    let found = by_file(texts).lookup(std.path.normalize(project))
+    let found = by_file(texts).lookup(kicad_sexpr.normalize_file(project))
     if found.is_none() { found = (try std.sys.Fs.read_text(project)).ok() }
     let has_project = found.is_some()
     let proj_hash = if found is .Some(t) { id_from_name(t) } else { "" }
@@ -154,7 +155,7 @@ pub fn run_erc(path: str, texts: Map<str, str>, home: Option<LibraryHome>) -> Er
 {
     let project = project_file(path)
     let settings = Settings.new()
-    let found = by_file(texts).lookup(std.path.normalize(project))
+    let found = by_file(texts).lookup(kicad_sexpr.normalize_file(project))
     if found.is_none() { found = (try std.sys.Fs.read_text(project)).ok() }
     let has_project = found.is_some()
     if found is .Some(text) {
@@ -412,4 +413,23 @@ test "ERC item paths follow ids and exclusion metadata changes the stream revisi
     w.items = []
     w.lost = .Some("/gone")
     assert w.sent(m, w.key).text.contains(r#""unresolved_sheet_path":"/gone""#)
+}
+
+test "UNC cached ERC and load_screens keep unsaved child paths" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.create_dir_mode("//server", 448)?
+        std.sys.Fs.create_dir_mode("//server/share", 448)?
+        let root = "//server/share/r.kicad_sch"
+        let sub = "//server/share/c.kicad_sch"
+        std.sys.write_text(root, r#"(kicad_sch (version 20260306) (uuid top) (sheet (uuid s) (property "Sheetfile" "c.kicad_sch")))"#)?
+        let texts: Map<str, str> = Map.new()
+        texts.insert(sub.clone(), "(kicad_sch (version 20260306) (uuid child))")
+        let screens = load_screens_with(root, texts)?
+        assert screens.len() == 2
+        assert screens[0].file == root && screens[1].file == sub
+        let cache = ErcCache.new()
+        let (cached, _) = load_screens_cached(mut cache, root, texts, Settings.new())?
+        assert cached.len() == 2
+        assert cached[0].file == root && cached[1].file == sub
+    }
 }

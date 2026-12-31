@@ -128,6 +128,9 @@ fn Pad.laid(p: Pad, f: Foot, copper: i64) -> Pad {
     let lands: Vec<Land> = []
     let ways: Vec<i64> = if p.mode == 0 { [F_CU] } else if p.mode == 1 { [F_CU, IN1_CU, B_CU] } else { copper_of(copper) }
     for k in ways {
+        // A custom stack inherits missing layers when rendered. Flipping the
+        // library copy must preserve which layers actually have definitions.
+        if p.mode == 2 && k != F_CU && !p.lands.any({ l => l.layer == other_side(k, copper) }) { continue }
         let from = if p.mode == 0 { 0u64 } else if p.mode == 1 && k == IN1_CU { 1u64 } else { p.land_on(other_side(k, copper)) }
         let l = p.lands[from].clone()
         l.layer = k
@@ -405,7 +408,7 @@ fn same_settings(a: Pad, b: Pad, copper: i64) -> bool {
 fn same_zone(a: Zone, b: Zone) -> bool {
     if a.priority != b.priority || a.rule != b.rule || a.no_vias != b.no_vias || a.no_tracks != b.no_tracks || a.no_pour != b.no_pour || a.no_pads != b.no_pads || a.no_parts != b.no_parts { return false }
     if !a.layers.same(b.layers) || a.join != b.join || a.clear != b.clear || a.gap != b.gap || a.spoke != b.spoke || a.thin != b.thin { return false }
-    if a.name != b.name || a.islands != b.islands { return false }
+    if a.name != b.name || a.islands != b.islands || a.least != b.least || a.hatch_least != b.hatch_least || a.ease != b.ease || a.ease_by != b.ease_by { return false }
     if a.hatched != b.hatched || a.hatch != b.hatch || a.hatch_gap != b.hatch_gap || a.hatch_turn != b.hatch_turn || a.rings.len() != b.rings.len() { return false }
     for i in 0..a.rings.len() { if a.rings[i].marked().len() != b.rings[i].marked().len() || !same_ring(a.rings[i], b.rings[i]) { return false } }
     true
@@ -475,29 +478,61 @@ fn Flat.same(a: Flat, b: Flat, copper: i64) -> bool {
     // The settings a library replaces are compared with the library's footprint as it was turned before.
     let was = a.pads_in_turn(b.back, a.at, if a.back != b.back { -a.angle } else { a.angle })
     for i in 0..f.pads.len() { if was[i] != x[i] && !same_settings(f.pads[was[i]], g.pads[y[i]], copper) { return false } }
-    let (u, v) = (f.zones_in_turn(b.back, copper), g.zones_in_turn(b.back, copper))
-    for i in 0..f.zones.len() { if !same_zone(f.zones[u[i]], g.zones[v[i]]) { return false } }
+    same_zones(f.zones, g.zones)
+}
+
+/// Coincident keepouts can have different restrictions and arrive in any order.
+/// Find a one-to-one match. Rounding tolerance can give a zone several candidates,
+/// so a previously paired zone may need to move to another compatible slot.
+fn same_zones(left: [Zone], right: [Zone]) -> bool {
+    let n = left.len()
+    if n != right.len() { return false }
+    let ordered = true
+    for i in 0..n { if !same_zone(left[i], right[i]) { ordered = false; break } }
+    if ordered { return true }
+    let owner: Vec<u64> = []
+    let slot: Vec<u64> = []
+    for _ in 0..n { owner.push(n); slot.push(n) }
+    for start in 0..n {
+        let queue: Vec<u64> = [start]
+        let parent: Vec<u64> = []
+        for _ in 0..n { parent.push(n) }
+        let next = 0u64
+        let free = n
+        while next < queue.len() && free == n {
+            let i = queue[next]
+            next += 1
+            for j in 0..n {
+                if parent[j] != n || !same_zone(left[i], right[j]) { continue }
+                parent[j] = i
+                if owner[j] == n { free = j; break }
+                queue.push(owner[j])
+            }
+        }
+        if free == n { return false }
+        while free != n {
+            let i = parent[free]
+            let old = slot[i]
+            owner[free] = i
+            slot[i] = free
+            free = old
+        }
+    }
     true
 }
 
-/// The zones in the order KiCad compares them in, seen from a side. Two in one place go by their ids.
-fn Foot.zones_in_turn(f: Foot, back: bool, copper: i64) -> Vec<u64> {
-    if f.zones.len() < 2 { return if f.zones.is_empty() { [] } else { [0] } }
-    let keys: Vec<str> = []
-    for i in 0..f.zones.len() {
-        let z = f.zones[i].clone()
-        let out = std.bytes.Bytes.new()
-        out.push_str(sort_number(z.priority))
-        for k in (if back { z.layers.over_on(copper) } else { z.layers }).list() { out.push_str(sort_number(k)) }
-        out.push_byte(' ')
-        let all: Vec<kicad_plot.P> = []
-        for r in z.rings { for p in r.marked() { all.push(mirrored(p.0, back)) } }
-        out.push_str(sort_number(all.len().to_i64()))
-        for p in all { out.push_str(sort_point(p)) }
-        out.push_str(if z.stamp != 0 { stamp_id(z.stamp) } else { sort_number(i.to_i64()) })
-        keys.push(out.into_str_lossy())
-    }
-    in_turn(keys)
+test "Imported zones pair once each despite order and overlapping tolerances" {
+    let a = Zone { layers: layers_of([F_CU]), rule: true, no_tracks: true, rings: [ring_of([pt(0, 0), pt(1000, 0), pt(0, 1000)])] }
+    let b = a.clone()
+    b.no_tracks = false
+    b.no_vias = true
+    assert same_zones([a.clone(), b.clone()], [b.clone(), a.clone()])
+    assert !same_zones([a.clone(), a.clone()], [a.clone(), b.clone()])
+    let c = a.clone()
+    c.rings[0].shift(pt(10, 0))
+    let d = a.clone()
+    d.rings[0].shift(pt(-10, 0))
+    assert same_zones([a.clone(), c.clone()], [a.clone(), d.clone()])
 }
 
 /// A name a file can have, and that no other has, however the letters are cased.
@@ -534,7 +569,11 @@ fn Board.library_item(b: Board, f: Foot, name: str, at: kicad_plot.P, kept: [Kep
         if own.pads[t].mount == Mount.Smd { own.pads[t].drill = pt(0, 0); own.pads[t].slot = false }
         for l in 0..own.pads[t].lands.len() { if own.pads[t].lands[l].look == Look.Circle { own.pads[t].lands[l].size.y = own.pads[t].lands[l].size.x } }
     }
-    for t in 0..own.zones.len() { for r in 0..own.zones[t].rings.len() { own.zones[t].rings[r].shift(own.at) } }
+    for t in 0..own.zones.len() {
+        // Flipping a placed zone maps only the copper layers present on its board.
+        if own.turned_over { own.zones[t].layers = own.zones[t].layers.on(b.copper) }
+        for r in 0..own.zones[t].rings.len() { own.zones[t].rings[r].shift(own.at) }
+    }
     own.reference.at = plus(own.reference.at, own.at)
     own.value.at = plus(own.value.at, own.at)
     for t in 0..own.more.len() { own.more[t].1.at = plus(own.more[t].1.at, own.at) }
@@ -636,4 +675,29 @@ test "the box around a pad with cut corners is that of its outline" {
     let r = Reach4 { x0: 0, y0: 0, x1: 0, y1: 0, any: false }
     r.pad(p)
     assert r.x1 < 800000 && r.x1 > 700000
+}
+
+test "Allegro flipped library keepouts use the source board copper count" {
+    let b = Board.new()
+    b.copper = 22
+    let at = pt(0, 0)
+    let field = hold_words("", F_FAB, at)
+    let f = Foot { lib: "", name: "R", back: false, at, angle: 0.0, reference: field.clone(), value: field.clone() }
+    f.zones.push(Zone { layers: ALL_COPPER, rings: [], rule: true })
+    assert b.library_item(f, "R", at, []).text.contains("In30.Cu")
+    f.turned_over = true
+    let saved = b.library_item(f, "R", at, [])
+    assert saved.text.contains("In20.Cu") && !saved.text.contains("In21.Cu")
+}
+
+test "Allegro flipped custom stacks preserve sparse inner layer overrides" {
+    let at = pt(0, 0)
+    let field = hold_words("", B_FAB, at)
+    let f = Foot { lib: "", name: "J", back: true, at, angle: 0.0, reference: field.clone(), value: field.clone() }
+    let p = Pad { name: "", net: 0, at, angle: 0.0, mount: Mount.Bare, drill: pt(1000, 1000), slot: false, layers: ALL_COPPER, mode: 2, lands: [blank_land(F_CU), blank_land(B_CU)] }
+    let plain = p.laid(f, 8)
+    assert plain.lands.len() == 2 && plain.lands[1].layer == B_CU
+    p.lands.push(blank_land(IN1_CU))
+    let sparse = p.laid(f, 8)
+    assert sparse.lands.len() == 3 && sparse.lands[1].layer == other_side(IN1_CU, 8)
 }

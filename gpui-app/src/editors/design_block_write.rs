@@ -1246,7 +1246,7 @@ pub enum SaveBlockFault {
     WriteJson,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct SaveSchBlockRequest {
     pub lib_dir: PathBuf,
     pub lib_name: String,
@@ -1259,6 +1259,18 @@ pub struct SaveSchBlockRequest {
     pub allow_overwrite: bool,
     pub replace_damaged: bool,
     pub expected_stamp: Option<BlockStamp>,
+    /// True for Selection / Update-from-Selection when `(sheet ...)` items came from inside a group
+    /// (C1d). False for Save Sheet / Update from Sheet (matches KiCad 17.4).
+    pub allow_nested_sheets: bool,
+    /// Pre-write verification targets: `(sheetfile_in_block, expected_resolved_target_path)`.
+    /// Plain relative entries (existing or missing) and absolute entries MUST resolve from
+    /// `<block_dir>/<block_name>.kicad_sch` to the same file before anything is written to disk;
+    /// a `${VAR}` entry whose expanded value is relative is checked from the source sheet's folder
+    /// (where it resolves on placement), not from the block's folder.
+    pub expected_subsheet_targets: Vec<(String, PathBuf)>,
+    /// Ancestor schematic paths from the source project, used to resolve `${VAR}` text variables
+    /// during pre-write verification.
+    pub ancestor_files: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1313,6 +1325,344 @@ pub fn find_existing_block_dir(lib_dir: &Path, name: &str) -> Option<(String, Pa
         return Some((name.to_string(), direct));
     }
     None
+}
+
+/// Result of rewriting plain relative `Sheetfile` properties in a saved design-block schematic
+/// so they resolve from `block_dir` to the exact same files they resolved to from the source sheet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RewrittenSubsheetPlan {
+    /// Block schematic text with plain relative `Sheetfile` paths rewritten relative to `block_dir`.
+    pub schematic_text: String,
+    /// `(sheetfile_written_in_block, expected_resolved_target_path)` for every resolvable direct
+    /// `(sheet ...)` in the block, checked right before writing.
+    pub expected_targets: Vec<(String, PathBuf)>,
+    /// Missing or unreadable sub-sheets (direct or nested) reported via the shared C1e warning.
+    pub missing_files: Vec<String>,
+    /// Display names of referenced direct child sheets whose resolved file lies outside `block_dir`.
+    pub external_children: Vec<String>,
+    /// Number of direct `(sheet ...)` items in the block.
+    pub direct_sheet_count: usize,
+}
+
+fn is_var_or_abs_sheetfile(raw: &str) -> bool {
+    if raw.contains("${") {
+        return true;
+    }
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return true;
+    }
+    if raw.starts_with('/') || raw.starts_with('\\') {
+        return true;
+    }
+    Path::new(raw).is_absolute()
+}
+
+fn path_is_inside(child: &Path, dir: &Path) -> bool {
+    let norm_child = super::design_block_sheet::lexical_normalize(child);
+    let norm_dir = super::design_block_sheet::lexical_normalize(dir);
+    let canon_child = fs::canonicalize(&norm_child).unwrap_or(norm_child);
+    let canon_dir = fs::canonicalize(&norm_dir).unwrap_or(norm_dir);
+    canon_child.starts_with(&canon_dir)
+}
+
+fn windows_drive_prefix(p: &Path) -> Option<u8> {
+    let s = p.to_string_lossy();
+    let b = s.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        Some(b[0].to_ascii_uppercase())
+    } else {
+        None
+    }
+}
+
+/// Compute a portable forward-slash relative path from `from_dir` to `to_file`.
+/// If the paths live on different Windows drives / prefixes (cannot be made relative), returns
+/// the normalized absolute path of `to_file` with forward slashes.
+pub fn relative_path_between(from_dir: &Path, to_file: &Path) -> String {
+    use std::path::Component;
+    if let (Some(da), Some(db)) = (windows_drive_prefix(from_dir), windows_drive_prefix(to_file))
+        && da != db
+    {
+        return to_file.to_string_lossy().replace('\\', "/");
+    }
+    let from = super::design_block_sheet::lexical_normalize(from_dir);
+    let to = super::design_block_sheet::lexical_normalize(to_file);
+    let from_comps: Vec<Component<'_>> = from.components().collect();
+    let to_comps: Vec<Component<'_>> = to.components().collect();
+
+    // Check root/prefix compatibility (handles Windows drive letters and UNC prefixes).
+    let prefix_matches = match (from_comps.first(), to_comps.first()) {
+        (Some(Component::Prefix(a)), Some(Component::Prefix(b))) => {
+            a.as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
+        }
+        (Some(Component::RootDir), Some(Component::RootDir)) => true,
+        (Some(Component::Prefix(_)), _) | (_, Some(Component::Prefix(_))) => false,
+        (Some(Component::RootDir), _) | (_, Some(Component::RootDir)) => false,
+        _ => true,
+    };
+    if !prefix_matches {
+        return to.to_string_lossy().replace('\\', "/");
+    }
+
+    let mut common = 0usize;
+    while common < from_comps.len() && common < to_comps.len() {
+        let same = match (from_comps[common], to_comps[common]) {
+            (Component::Normal(a), Component::Normal(b)) => a == b,
+            (Component::RootDir, Component::RootDir) => true,
+            (Component::Prefix(a), Component::Prefix(b)) => a
+                .as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy()),
+            _ => from_comps[common] == to_comps[common],
+        };
+        if !same {
+            break;
+        }
+        common += 1;
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    for c in &from_comps[common..] {
+        if matches!(c, Component::Normal(_)) {
+            parts.push("..".into());
+        }
+    }
+    for c in &to_comps[common..] {
+        if let Component::Normal(seg) = c {
+            parts.push(seg.to_string_lossy().into_owned());
+        }
+    }
+    if parts.is_empty() {
+        to.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| to.to_string_lossy().replace('\\', "/"))
+    } else {
+        parts.join("/")
+    }
+}
+
+fn same_resolved_file(a: &Path, b: &Path) -> bool {
+    let na = super::design_block_sheet::lexical_normalize(a);
+    let nb = super::design_block_sheet::lexical_normalize(b);
+    if super::design_block_sheet::same_path(&na, &nb) {
+        return true;
+    }
+    match (fs::canonicalize(&na), fs::canonicalize(&nb)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+/// Prepare a selection schematic that may contain `(sheet ...)` items for saving into `block_dir`
+/// (C1d):
+/// 1. Plain relative `Sheetfile` values are resolved against `source_sheet_path` and rewritten
+///    relative to `block_dir` (or absolute if on another Windows drive).
+/// 2. Variable (`${...}`) and absolute `Sheetfile` values are kept unchanged, letter by letter.
+/// 3. Missing/unreadable children (direct or nested) are reported in `missing_files` via the
+///    shared `find_missing_subsheets` check; their `Sheetfile` stays unchanged when saved partial.
+/// 4. Child files are never copied, written, or moved.
+pub fn rewrite_block_subsheet_paths(
+    schematic_text: &str,
+    source_sheet_path: &Path,
+    ancestor_files: &[PathBuf],
+    open_texts: &std::collections::HashMap<PathBuf, String>,
+    block_dir: &Path,
+) -> Result<RewrittenSubsheetPlan, String> {
+    let mut tree = super::sexpr::parse(schematic_text)
+        .map_err(|e| format!("Invalid schematic content: {e}"))?;
+    if tree.key() != "kicad_sch" {
+        return Err("Active document is not a KiCad schematic.".into());
+    }
+
+    let missing_files = super::design_block_sheet::find_missing_subsheets(
+        source_sheet_path,
+        ancestor_files,
+        open_texts,
+        Some(&tree),
+    );
+    let paths = super::schematic_hierarchy::SheetPaths::for_ancestors(ancestor_files);
+    let norm_src = super::design_block_sheet::lexical_normalize(source_sheet_path);
+    let src_dir = norm_src.parent().unwrap_or_else(|| Path::new(""));
+    let norm_block_dir = super::design_block_sheet::lexical_normalize(block_dir);
+
+    let mut expected_targets: Vec<(String, PathBuf)> = Vec::new();
+    let mut external_children: Vec<String> = Vec::new();
+    let mut direct_sheet_count = 0usize;
+    let mut changed = false;
+
+    for child in tree.items_mut() {
+        if child.key() != "sheet" {
+            continue;
+        }
+        direct_sheet_count += 1;
+        let Some(raw) = child.sheet_file() else {
+            continue;
+        };
+        if raw.trim().is_empty() {
+            continue;
+        }
+
+        let expanded = paths.resolve(&raw);
+        let resolved = if Path::new(&expanded).is_absolute() {
+            super::design_block_sheet::lexical_normalize(Path::new(&expanded))
+        } else {
+            super::design_block_sheet::lexical_normalize(&src_dir.join(&expanded))
+        };
+        let is_open = open_texts
+            .keys()
+            .any(|p| super::design_block_sheet::same_path(p, &resolved));
+        // Match `find_missing_subsheets`: require exact OS existence (`resolved.is_file()`), and
+        // only normalize casing via `find_existing_sheet_file` when the file actually opens at
+        // `resolved` (so on Linux `${BLOCKS}/Sub.kicad_sch` never falsely matches `sub.kicad_sch`).
+        let on_disk = if resolved.is_file() {
+            super::design_block_sheet::find_existing_sheet_file(&resolved, ancestor_files)
+                .or_else(|| Some(resolved.clone()))
+        } else {
+            None
+        };
+        let exists = is_open || on_disk.is_some();
+        let target = on_disk.unwrap_or(resolved);
+        let var_or_abs = is_var_or_abs_sheetfile(&raw);
+
+        let final_sf = if var_or_abs {
+            // Rule 2: variable and absolute names stay unchanged letter by letter.
+            raw.clone()
+        } else {
+            // Rule 1 (for both existing and missing plain relative children): rewrite relative to
+            // `block_dir` pointing to where the file was expected so partial saves never leave a
+            // doubled path or silently hijack a same-named file inside `block_dir`.
+            let rewritten = relative_path_between(&norm_block_dir, &target);
+            if rewritten != raw {
+                // Update the Sheetfile property node in place.
+                for item in child.items_mut() {
+                    if item.key() == "property"
+                        && item.arg(0).eq_ignore_ascii_case("Sheetfile")
+                        && item.items().len() >= 3
+                    {
+                        item.items_mut()[2] = super::sexpr::quote(&rewritten);
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+            rewritten
+        };
+
+        // Include every plain relative child (existing or missing) and every existing var/abs child
+        // in the Rule 6 read-back check.
+        if !var_or_abs || exists {
+            expected_targets.push((final_sf.clone(), target.clone()));
+        }
+        if exists && !path_is_inside(&target, &norm_block_dir) {
+            let display = target
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| raw.clone());
+            if !external_children.contains(&display) {
+                external_children.push(display);
+            }
+        }
+    }
+
+    let out_text = if changed {
+        tree.to_file()
+    } else {
+        schematic_text.to_string()
+    };
+
+    Ok(RewrittenSubsheetPlan {
+        schematic_text: out_text,
+        expected_targets,
+        missing_files,
+        external_children,
+        direct_sheet_count,
+    })
+}
+
+/// Rule 6: Re-parse `schematic_text` and verify that every expected child sheet resolves from
+/// `block_sch_path` (inside the block's folder) to the exact same file it resolved to from the
+/// source schematic. Returns `Err` (writing nothing) on any mismatch.
+pub fn verify_block_subsheet_targets(
+    schematic_text: &str,
+    block_sch_path: &Path,
+    ancestor_files: &[PathBuf],
+    expected_targets: &[(String, PathBuf)],
+) -> Result<(), String> {
+    let tree = super::sexpr::parse(schematic_text)
+        .map_err(|e| format!("Invalid schematic content: {e}"))?;
+    if tree.key() != "kicad_sch" {
+        return Err("Active document is not a KiCad schematic.".into());
+    }
+    if expected_targets.is_empty() {
+        return Ok(());
+    }
+
+    let mut actual_sheetfiles: Vec<String> = Vec::new();
+    for sh in tree.all("sheet") {
+        if let Some(sf) = sh.sheet_file() {
+            actual_sheetfiles.push(sf);
+        }
+    }
+
+    let paths = super::schematic_hierarchy::SheetPaths::for_ancestors(ancestor_files);
+    let norm_block_sch = super::design_block_sheet::lexical_normalize(block_sch_path);
+    let block_dir = norm_block_sch.parent().unwrap_or_else(|| Path::new(""));
+
+    for (sf, expected_target) in expected_targets {
+        if !actual_sheetfiles.iter().any(|a| a == sf) {
+            return Err(format!(
+                "Verification failed: expected child sheet '{sf}' is missing from the prepared block; nothing was saved."
+            ));
+        }
+        let expanded = paths.resolve(sf);
+        let resolved = if Path::new(&expanded).is_absolute() {
+            super::design_block_sheet::lexical_normalize(Path::new(&expanded))
+        } else if sf.contains("${") {
+            // A text variable expanding to a relative path (e.g. BLOCKS="blocks") is preserved
+            // verbatim in the block and resolves against the destination project/sheet folder.
+            let var_base = ancestor_files
+                .first()
+                .and_then(|p| super::design_block_sheet::lexical_normalize(p).parent().map(Path::to_path_buf))
+                .unwrap_or_else(|| block_dir.to_path_buf());
+            super::design_block_sheet::lexical_normalize(&var_base.join(&expanded))
+        } else {
+            super::design_block_sheet::lexical_normalize(&block_dir.join(&expanded))
+        };
+        if !same_resolved_file(&resolved, expected_target) {
+            return Err(format!(
+                "Verification failed: child sheet '{sf}' would resolve to '{}' from the block folder instead of '{}'; nothing was saved.",
+                resolved.display(),
+                expected_target.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Status-line note appended after saving a block that references sub-sheets (Rule 4).
+pub fn subsheet_save_status_note(
+    direct_sheet_count: usize,
+    external_children: &[String],
+) -> Option<String> {
+    if direct_sheet_count == 0 {
+        return None;
+    }
+    if external_children.len() == 1 {
+        Some(format!(
+            "The block uses {}. This file is not copied.",
+            external_children[0]
+        ))
+    } else if external_children.len() > 1 {
+        Some(format!(
+            "The block uses {}. These files are not copied.",
+            external_children.join(", ")
+        ))
+    } else {
+        Some("Referenced child sheets are not copied.".into())
+    }
 }
 
 /// Validate that `schematic_text` is a KiCad schematic containing NO nested `(sheet ...)` items.
@@ -1375,10 +1725,14 @@ pub(crate) fn save_schematic_design_block_with_fault(
     let name = req.name.trim();
     validate_block_name(name).map_err(WriteError::InvalidName)?;
     let fields = validate_fields(&req.fields).map_err(WriteError::InvalidFields)?;
-    check_schematic_has_no_nested_sheets(&req.schematic_text).map_err(|message| WriteError::Io {
-        message,
-        written_files: Vec::new(),
-    })?;
+    if !req.allow_nested_sheets {
+        check_schematic_has_no_nested_sheets(&req.schematic_text).map_err(|message| {
+            WriteError::Io {
+                message,
+                written_files: Vec::new(),
+            }
+        })?;
+    }
 
     if !req.lib_dir.is_dir() {
         return Err(WriteError::Io {
@@ -1388,6 +1742,24 @@ pub(crate) fn save_schematic_design_block_with_fault(
     }
 
     let existing = find_existing_block_dir(&req.lib_dir, name);
+
+    if req.allow_nested_sheets {
+        let (target_name, target_dir) = match &existing {
+            Some((actual_name, dir)) => (actual_name.as_str(), dir.clone()),
+            None => (name, req.lib_dir.join(format!("{name}.{BLOCK_EXT}"))),
+        };
+        let target_sch = target_dir.join(format!("{target_name}.kicad_sch"));
+        verify_block_subsheet_targets(
+            &req.schematic_text,
+            &target_sch,
+            &req.ancestor_files,
+            &req.expected_subsheet_targets,
+        )
+        .map_err(|message| WriteError::Io {
+            message,
+            written_files: Vec::new(),
+        })?;
+    }
 
     match existing {
         None => {
@@ -1808,24 +2180,13 @@ pub fn prepare_selection_schematic(
         });
     }
 
-    // Recursively check for any (sheet ...) at any depth inside the selection or any selected group.
-    {
-        let mut visited: HashSet<String> = HashSet::new();
-        let mut stack: Vec<String> = sel.clone();
-        while let Some(u) = stack.pop() {
-            if !visited.insert(u.clone()) {
-                continue;
-            }
-            if let Some(node) = by_uuid.get(&u) {
-                if node.key() == "sheet" {
-                    return Err("Design blocks with nested sheets are not supported.".into());
-                }
-                if node.key() == "group" {
-                    for m in sexpr_group_members(node) {
-                        stack.push(m);
-                    }
-                }
-            }
+    // Rule 5 (matches KiCad 17.4): refuse a `(sheet ...)` selected directly alongside other items;
+    // a `(sheet ...)` inside a selected group (linked or unlinked) is allowed.
+    for u in &sel {
+        if let Some(node) = by_uuid.get(u)
+            && node.key() == "sheet"
+        {
+            return Err("Design blocks with nested sheets are not supported.".into());
         }
     }
 
@@ -2007,25 +2368,17 @@ pub fn prepare_selection_schematic(
     root_children.push(list("paper", [quote("A4")]));
     root_children.push(list("lib_symbols", lib_sym_nodes));
 
+    // KiCad writes neither pages nor fonts here: only a sheet at the top has those.
     for (u, node) in &ordered_items {
         if emit_set.contains(u) {
-            root_children.push((*node).clone());
+            let mut node = (*node).clone();
+            as_first_placed(&mut node);
+            root_children.push(node);
         }
-    }
-
-    root_children.push(list(
-        "sheet_instances",
-        [list("path", [quote("/"), list("page", [quote("1")])])],
-    ));
-    if let Some(ef) = tree.get("embedded_fonts") {
-        root_children.push(ef.clone());
-    } else {
-        root_children.push(list("embedded_fonts", [atom("no")]));
     }
 
     let out_tree = list("kicad_sch", root_children);
     let schematic_text = out_tree.to_file();
-    check_schematic_has_no_nested_sheets(&schematic_text)?;
 
     let member_uuids = if outer_group_uuid.is_some() {
         extra_uuids
@@ -2040,6 +2393,25 @@ pub fn prepare_selection_schematic(
         outer_group_has_link,
         member_uuids,
     })
+}
+
+/// Gives a part the reference and unit of the first place in its list, as `SCH_IO_KICAD_SEXPR::saveSymbol` does
+/// for a sheet that is in no hierarchy.
+fn as_first_placed(node: &mut super::sexpr::Sexpr) {
+    if node.key() != "symbol" {
+        return;
+    }
+    let first = node.get("instances").and_then(|i| i.all("project").find_map(|p| p.get("path").cloned()));
+    let Some(first) = first else { return };
+    if let Some(reference) = first.get("reference").map(|r| r.arg(0)) {
+        let field = node.items_mut().iter_mut().find(|p| p.key() == "property" && p.arg(0) == "Reference");
+        if let Some(word) = field.and_then(|p| p.items_mut().get_mut(2)) {
+            *word = super::sexpr::quote(&reference);
+        }
+    }
+    if let (Some(unit), Some(own)) = (first.get("unit"), node.get_mut("unit")) {
+        *own = unit.clone();
+    }
 }
 
 /// Request for saving or updating a board design block on disk (Step 4b:
@@ -4222,6 +4594,7 @@ mod tests {
             allow_overwrite: false,
             replace_damaged: false,
             expected_stamp: None,
+            ..Default::default()
         })
         .unwrap_err();
         assert!(err.message().contains("nested sheets"), "{}", err.message());
@@ -4240,6 +4613,7 @@ mod tests {
             allow_overwrite: false,
             replace_damaged: false,
             expected_stamp: None,
+            ..Default::default()
         })
         .unwrap();
         assert_eq!(fs::read_to_string(&out.sch_path).unwrap(), sch1);
@@ -4271,6 +4645,7 @@ mod tests {
             allow_overwrite: false,
             replace_damaged: false,
             expected_stamp: None,
+            ..Default::default()
         })
         .unwrap_err();
         assert!(matches!(err, WriteError::TargetExists(_)));
@@ -4291,6 +4666,7 @@ mod tests {
             allow_overwrite: true,
             replace_damaged: false,
             expected_stamp: Some(stamp),
+            ..Default::default()
         })
         .unwrap();
         assert_eq!(fs::read_to_string(&out2.sch_path).unwrap(), sch2);
@@ -4324,6 +4700,7 @@ mod tests {
                 allow_overwrite: false,
                 replace_damaged: false,
                 expected_stamp: None,
+                ..Default::default()
             },
             Some(SaveBlockFault::WriteJson),
         )
@@ -4344,6 +4721,7 @@ mod tests {
             allow_overwrite: false,
             replace_damaged: false,
             expected_stamp: None,
+            ..Default::default()
         })
         .unwrap();
         let before_sch = fs::read(&ok.sch_path).unwrap();
@@ -4364,6 +4742,7 @@ mod tests {
                 allow_overwrite: true,
                 replace_damaged: false,
                 expected_stamp: Some(stamp.clone()),
+                ..Default::default()
             },
             Some(SaveBlockFault::WriteJson),
         )
@@ -4387,6 +4766,7 @@ mod tests {
             allow_overwrite: true,
             replace_damaged: false,
             expected_stamp: Some(stamp),
+            ..Default::default()
         })
         .unwrap_err();
         assert!(matches!(err3, WriteError::ExternalConflict(_)));
@@ -4427,6 +4807,7 @@ mod tests {
             allow_overwrite: true,
             replace_damaged: false,
             expected_stamp: None,
+            ..Default::default()
         })
         .unwrap_err();
         assert!(matches!(err4, WriteError::TargetExists(_)));
@@ -4447,6 +4828,7 @@ mod tests {
                 allow_overwrite: false,
                 replace_damaged: false,
                 expected_stamp: None,
+                ..Default::default()
             },
             Some(SaveBlockFault::WriteSch),
         )
@@ -4475,6 +4857,7 @@ mod tests {
                 allow_overwrite: true,
                 replace_damaged: true,
                 expected_stamp: Some(dmg_stamp.clone()),
+                ..Default::default()
             },
             Some(SaveBlockFault::WriteSch),
         )
@@ -4496,6 +4879,7 @@ mod tests {
                 allow_overwrite: true,
                 replace_damaged: true,
                 expected_stamp: Some(dmg_stamp),
+                ..Default::default()
             },
             Some(SaveBlockFault::WriteJson),
         )
@@ -4524,6 +4908,7 @@ mod tests {
                 allow_overwrite: true,
                 replace_damaged: false,
                 expected_stamp: Some(pcb_stamp),
+                ..Default::default()
             },
             Some(SaveBlockFault::WriteJson),
         )
@@ -4551,6 +4936,7 @@ mod tests {
                 allow_overwrite: false,
                 replace_damaged: false,
                 expected_stamp: None,
+                ..Default::default()
             })
             .unwrap_err();
             fs::set_permissions(&ro_lib, fs::Permissions::from_mode(0o755)).unwrap();
@@ -4609,9 +4995,23 @@ mod tests {
             }
         );
 
-        // 3. Sheet inside a group at any depth is refused (deliberate difference from 17.4)
-        let err = prepare_selection_schematic(sch, &["g-sheet".into()], None).unwrap_err();
-        assert!(err.contains("nested sheets"), "{err}");
+        // 3. Direct sheet selected alongside another item is refused (matches 17.4),
+        // while a sheet inside a selected group (linked or unlinked) is allowed (C1d).
+        let err_direct =
+            prepare_selection_schematic(sch, &["s-1".into(), "sh-1".into()], None).unwrap_err();
+        assert!(err_direct.contains("nested sheets"), "{err_direct}");
+        let PreparedSelection::Items {
+            schematic_text: grp_sheet_text,
+            default_name: grp_sheet_name,
+            outer_group_uuid: grp_sheet_og,
+            ..
+        } = prepare_selection_schematic(sch, &["g-sheet".into()], None).unwrap()
+        else {
+            panic!("expected Items for group containing sheet");
+        };
+        assert_eq!(grp_sheet_name.as_deref(), Some("WithSheet"));
+        assert_eq!(grp_sheet_og.as_deref(), Some("g-sheet"));
+        assert!(grp_sheet_text.contains("power.kicad_sch"));
 
         // 4. Single outer group strips outer group, keeps InnerG + w-1 + s-1, includes Device:R + Device:R_Base, omits Device:C
         let PreparedSelection::Items {
@@ -5304,5 +5704,708 @@ mod tests {
             find_entry_by_lib_id(&cat, "TestLib:AmpBlk").is_none(),
             "case-only mismatch must return None (never offer to overwrite another block)"
         );
+    }
+
+    #[test]
+    fn c1d_save_subsheets_rewrites_plain_keeps_var_abs_missing_and_verifies_roundtrip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path();
+        fs::write(
+            proj.join("demo.kicad_pro"),
+            r#"{"meta":{"filename":"demo.kicad_pro","version":1},"text_variables":{"BLOCKS":"blocks"}}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(proj.join("blocks")).unwrap();
+        let lib_dir = proj.join("TestLib.kicad_blocks");
+        let inblk_dir = lib_dir.join("InBlk.kicad_block");
+        fs::create_dir_all(&inblk_dir).unwrap();
+
+        let mk_leaf = |uuid: &str, ref_s: &str, val_s: &str, nested: Option<(&str, &str)>| {
+            let sh = nested
+                .map(|(n, f)| {
+                    format!(
+                        r#"(sheet (at 120 90) (size 15 12) (uuid "{uuid}-sh")
+                            (property "Sheetname" "{n}" (at 120 89 0))
+                            (property "Sheetfile" "{f}" (at 120 103 0)))"#
+                    )
+                })
+                .unwrap_or_default();
+            format!(
+                r#"(kicad_sch (version 20260306) (generator "eeschema") (uuid "{uuid}") (paper "A4")
+                    (lib_symbols (symbol "Device:R" (symbol "R_0_1")))
+                    (symbol (lib_id "Device:R") (at 100 100 0) (unit 1) (uuid "{uuid}-r")
+                        (property "Reference" "{ref_s}" (at 102 99 0))
+                        (property "Value" "{val_s}" (at 102 101 0)))
+                    {sh}
+                    (sheet_instances (path "/" (page "1")))
+                    (embedded_fonts no))"#
+            )
+        };
+
+        // Child files: in-block, project-root (with nested grandchild), variable, absolute.
+        let inblk_sub = inblk_dir.join("sub.kicad_sch");
+        let proj_grand = proj.join("grandchild.kicad_sch");
+        let proj_child = proj.join("child.kicad_sch");
+        let var_sub = proj.join("blocks/var_sub.kicad_sch");
+        let abs_sub = proj.join("abs_sub.kicad_sch");
+        fs::write(&inblk_sub, mk_leaf("1111", "R10", "10k", None)).unwrap();
+        fs::write(&proj_grand, mk_leaf("2222", "R20", "100k", None)).unwrap();
+        fs::write(
+            &proj_child,
+            mk_leaf("3333", "R30", "22k", Some(("Grand", "grandchild.kicad_sch"))),
+        )
+        .unwrap();
+        fs::write(&var_sub, mk_leaf("4444", "R40", "4.7k", None)).unwrap();
+        fs::write(&abs_sub, mk_leaf("5555", "R50", "33k", None)).unwrap();
+
+        let snap_file = |p: &Path| (fs::read(p).unwrap(), fs::metadata(p).unwrap().modified().unwrap());
+        let before_children = vec![
+            (&inblk_sub, snap_file(&inblk_sub)),
+            (&proj_grand, snap_file(&proj_grand)),
+            (&proj_child, snap_file(&proj_child)),
+            (&var_sub, snap_file(&var_sub)),
+            (&abs_sub, snap_file(&abs_sub)),
+        ];
+
+        // Initial InBlk schematic referencing sub.kicad_sch inside its own folder.
+        let init_blk_sch = format!(
+            r#"(kicad_sch (version 20260306) (generator "eeschema") (uuid "aaaa") (paper "A4")
+                (lib_symbols (symbol "Device:R" (symbol "R_0_1")))
+                (symbol (lib_id "Device:R") (at 100 100 0) (unit 1) (uuid "aaaa-r1")
+                    (property "Reference" "R1" (at 102 99 0))
+                    (property "Value" "1k" (at 102 101 0)))
+                (sheet (at 114 91) (size 15 12) (uuid "aaaa-sh1")
+                    (property "Sheetname" "Child" (at 114 90 0))
+                    (property "Sheetfile" "sub.kicad_sch" (at 114 104 0)))
+                (sheet_instances (path "/" (page "1")))
+                (embedded_fonts no))"#
+        );
+        let inblk_sch_path = inblk_dir.join("InBlk.kicad_sch");
+        fs::write(&inblk_sch_path, &init_blk_sch).unwrap();
+        fs::write(
+            inblk_dir.join("InBlk.json"),
+            r#"{"description":"old","keywords":"","fields":{}}"#,
+        )
+        .unwrap();
+
+        let dest_sch = proj.join("demo.kicad_sch");
+        fs::write(
+            &dest_sch,
+            r#"(kicad_sch (version 20260306) (generator "eeschema") (uuid "0000") (paper "A4") (lib_symbols) (sheet_instances (path "/" (page "1"))) (embedded_fonts no))"#,
+        )
+        .unwrap();
+
+        // 1. Place InBlk -> clip rewrites "sub.kicad_sch" relative to project ("TestLib.kicad_blocks/InBlk.kicad_block/sub.kicad_sch").
+        let place_opts = crate::engine::DesignBlockPlaceOptions {
+            lib_id: "TestLib:InBlk".into(),
+            block_name: "InBlk".into(),
+            place_as_group: true,
+            keep_annotations: false,
+            auto_annotate: false,
+            existing_groups: HashSet::new(),
+        };
+        let placed1 = crate::engine::imported_design_block(
+            &init_blk_sch,
+            &inblk_sch_path,
+            &dest_sch,
+            20260306,
+            &place_opts,
+        )
+        .unwrap();
+        assert!(
+            placed1
+                .clip
+                .contains("TestLib.kicad_blocks/InBlk.kicad_block/sub.kicad_sch"),
+            "placed clip should reference block-local child relative to project: {}",
+            placed1.clip
+        );
+
+        // 2. Simulate editing R1 to 47k on demo.kicad_sch (also with a shared child outside the group),
+        // then prepare_selection_schematic + rewrite_block_subsheet_paths + save_schematic_design_block!
+        let abs_str = abs_sub.to_string_lossy().replace('\\', "/");
+        let edited_demo = format!(
+            r#"(kicad_sch (version 20260306) (generator "eeschema") (uuid "0000") (paper "A4")
+                (lib_symbols (symbol "Device:R" (symbol "R_0_1")))
+                (symbol (lib_id "Device:R") (at 100 100 0) (unit 1) (uuid "d-r1")
+                    (property "Reference" "R1" (at 102 99 0))
+                    (property "Value" "47k" (at 102 101 0)))
+                (sheet (at 114 91) (size 15 12) (uuid "d-sh-inblk")
+                    (property "Sheetname" "InBlkChild" (at 114 90 0))
+                    (property "Sheetfile" "TestLib.kicad_blocks/InBlk.kicad_block/sub.kicad_sch" (at 114 104 0)))
+                (sheet (at 135 91) (size 15 12) (uuid "d-sh-proj")
+                    (property "Sheetname" "ProjChild" (at 135 90 0))
+                    (property "Sheetfile" "child.kicad_sch" (at 135 104 0)))
+                (sheet (at 155 91) (size 15 12) (uuid "d-sh-var")
+                    (property "Sheetname" "VarChild" (at 155 90 0))
+                    (property "Sheetfile" "${{BLOCKS}}/var_sub.kicad_sch" (at 155 104 0)))
+                (sheet (at 175 91) (size 15 12) (uuid "d-sh-abs")
+                    (property "Sheetname" "AbsChild" (at 175 90 0))
+                    (property "Sheetfile" "{abs_str}" (at 175 104 0)))
+                (sheet (at 195 91) (size 15 12) (uuid "d-sh-shared-outside")
+                    (property "Sheetname" "SharedOutside" (at 195 90 0))
+                    (property "Sheetfile" "child.kicad_sch" (at 195 104 0)))
+                (group "InBlk" (uuid "d-grp") (lib_id "TestLib:InBlk")
+                    (members "d-r1" "d-sh-inblk" "d-sh-proj" "d-sh-var" "d-sh-abs"))
+                (sheet_instances (path "/" (page "1")))
+                (embedded_fonts no))"#
+        );
+
+        let PreparedSelection::Items { schematic_text, .. } =
+            prepare_selection_schematic(&edited_demo, &["d-grp".into()], Some("TestLib:InBlk"))
+                .unwrap()
+        else {
+            panic!("expected Items");
+        };
+        let ancestors = vec![dest_sch.clone()];
+        let open_texts = std::collections::HashMap::new();
+        let plan = rewrite_block_subsheet_paths(
+            &schematic_text,
+            &dest_sch,
+            &ancestors,
+            &open_texts,
+            &inblk_dir,
+        )
+        .unwrap();
+        assert!(plan.missing_files.is_empty(), "{:?}", plan.missing_files);
+        assert_eq!(plan.direct_sheet_count, 4);
+        // Rule 1: plain relative paths rewritten relative to block folder
+        assert!(plan.schematic_text.contains(r#"(property "Sheetfile" "sub.kicad_sch""#));
+        assert!(plan.schematic_text.contains(r#"(property "Sheetfile" "../../child.kicad_sch""#));
+        // Rule 2: variable and absolute kept verbatim
+        assert!(plan.schematic_text.contains(r#"(property "Sheetfile" "${BLOCKS}/var_sub.kicad_sch""#));
+        assert!(plan.schematic_text.contains(&format!(r#"(property "Sheetfile" "{abs_str}""#)));
+        // Rule 4: status note names external project children
+        let note = subsheet_save_status_note(plan.direct_sheet_count, &plan.external_children).unwrap();
+        assert!(note.contains("child.kicad_sch") && note.contains("not copied"), "{note}");
+
+        // Rule 6: mismatched verification target refuses BEFORE touching disk
+        let old_sch_bytes = fs::read(&inblk_sch_path).unwrap();
+        let err_verify = save_schematic_design_block(&SaveSchBlockRequest {
+            lib_dir: lib_dir.clone(),
+            lib_name: "TestLib".into(),
+            name: "InBlk".into(),
+            schematic_text: plan.schematic_text.clone(),
+            is_update: true,
+            allow_overwrite: true,
+            allow_nested_sheets: true,
+            expected_subsheet_targets: vec![("sub.kicad_sch".into(), proj.join("wrong.kicad_sch"))],
+            ancestor_files: ancestors.clone(),
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert!(err_verify.message().contains("Verification failed"), "{}", err_verify.message());
+        assert_eq!(fs::read(&inblk_sch_path).unwrap(), old_sch_bytes);
+
+        // Failed JSON write rolls back to the exact old block bytes
+        let (_, stamp) = load_fresh_with_stamp(&load_block_entry(
+            "TestLib",
+            "InBlk",
+            inblk_dir.clone(),
+            false,
+        ))
+        .unwrap();
+        let err_fault = save_schematic_design_block_with_fault(
+            &SaveSchBlockRequest {
+                lib_dir: lib_dir.clone(),
+                lib_name: "TestLib".into(),
+                name: "InBlk".into(),
+                schematic_text: plan.schematic_text.clone(),
+                is_update: true,
+                allow_overwrite: true,
+                expected_stamp: Some(stamp.clone()),
+                allow_nested_sheets: true,
+                expected_subsheet_targets: plan.expected_targets.clone(),
+                ancestor_files: ancestors.clone(),
+                ..Default::default()
+            },
+            Some(SaveBlockFault::WriteJson),
+        )
+        .unwrap_err();
+        assert!(
+            err_fault.message().contains("injected write_json failure"),
+            "{}",
+            err_fault.message()
+        );
+        assert_eq!(fs::read(&inblk_sch_path).unwrap(), old_sch_bytes);
+
+        // Succeed with real save
+        let (_, stamp2) = load_fresh_with_stamp(&load_block_entry(
+            "TestLib",
+            "InBlk",
+            inblk_dir.clone(),
+            false,
+        ))
+        .unwrap();
+        let out = save_schematic_design_block(&SaveSchBlockRequest {
+            lib_dir: lib_dir.clone(),
+            lib_name: "TestLib".into(),
+            name: "InBlk".into(),
+            schematic_text: plan.schematic_text.clone(),
+            is_update: true,
+            allow_overwrite: true,
+            expected_stamp: Some(stamp2),
+            allow_nested_sheets: true,
+            expected_subsheet_targets: plan.expected_targets.clone(),
+            ancestor_files: ancestors.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+        let saved_blk = fs::read_to_string(&out.sch_path).unwrap();
+        assert!(saved_blk.contains(r#""47k""#));
+
+        // 3. Place the updated block a SECOND time: all 4 sub-sheets resolve with zero missing!
+        let placed2 = crate::engine::imported_design_block(
+            &saved_blk,
+            &out.sch_path,
+            &dest_sch,
+            20260306,
+            &place_opts,
+        )
+        .unwrap();
+        let clip2_tree = super::super::sexpr::parse(&placed2.clip).unwrap();
+        let missing2 = super::super::design_block_sheet::find_missing_subsheets(
+            &dest_sch,
+            &ancestors,
+            &open_texts,
+            Some(&clip2_tree),
+        );
+        assert!(missing2.is_empty(), "second placement must resolve all children: {missing2:?}");
+        assert!(placed2.clip.contains("TestLib.kicad_blocks/InBlk.kicad_block/sub.kicad_sch"));
+        assert!(placed2.clip.contains(r#"(property "Sheetfile" "child.kicad_sch""#));
+        assert!(placed2.clip.contains(r#"(property "Sheetfile" "${BLOCKS}/var_sub.kicad_sch""#));
+        assert!(placed2.clip.contains(&format!(r#"(property "Sheetfile" "{abs_str}""#)));
+
+        // 4. Missing child detection + keeping missing name unchanged on partial save
+        let missing_demo = r#"(kicad_sch (version 20260306) (generator "eeschema") (uuid "0000") (paper "A4")
+            (lib_symbols)
+            (sheet (at 114 91) (size 15 12) (uuid "m-sh")
+                (property "Sheetname" "Gone" (at 114 90 0))
+                (property "Sheetfile" "missing_child.kicad_sch" (at 114 104 0)))
+            (group "MissGrp" (uuid "m-grp") (members "m-sh"))
+            (sheet_instances (path "/" (page "1")))
+            (embedded_fonts no))"#;
+        let PreparedSelection::Items { schematic_text: miss_text, .. } =
+            prepare_selection_schematic(missing_demo, &["m-grp".into()], None).unwrap()
+        else {
+            panic!("expected Items");
+        };
+        let miss_plan = rewrite_block_subsheet_paths(
+            &miss_text,
+            &dest_sch,
+            &ancestors,
+            &open_texts,
+            &inblk_dir,
+        )
+        .unwrap();
+        assert_eq!(miss_plan.missing_files, vec!["missing_child.kicad_sch".to_string()]);
+        assert!(
+            miss_plan
+                .schematic_text
+                .contains(r#"(property "Sheetfile" "../../missing_child.kicad_sch""#),
+            "missing plain relative Sheetfile must be rewritten relative to block_dir: {}",
+            miss_plan.schematic_text
+        );
+        assert_eq!(
+            miss_plan.expected_targets,
+            vec![("../../missing_child.kicad_sch".to_string(), proj.join("missing_child.kicad_sch"))]
+        );
+
+        // 5. All child & grandchild files kept byte- and mtime-identical, and no extra child copied into block!
+        let mut blk_entries: Vec<String> = fs::read_dir(&inblk_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        blk_entries.sort();
+        assert_eq!(blk_entries, vec!["InBlk.json", "InBlk.kicad_sch", "sub.kicad_sch"]);
+        for (p, (old_bytes, old_mtime)) in &before_children {
+            assert_eq!(&fs::read(p).unwrap(), old_bytes, "child bytes changed: {}", p.display());
+            assert_eq!(
+                &fs::metadata(p).unwrap().modified().unwrap(),
+                old_mtime,
+                "child mtime changed: {}",
+                p.display()
+            );
+        }
+
+        // 6. Status note for in-block-only child vs single external project child
+        assert_eq!(
+            subsheet_save_status_note(1, &[]),
+            Some("Referenced child sheets are not copied.".into())
+        );
+        assert_eq!(
+            subsheet_save_status_note(1, &["child.kicad_sch".into()]),
+            Some("The block uses child.kicad_sch. This file is not copied.".into())
+        );
+        assert_eq!(
+            subsheet_save_status_note(2, &["a.kicad_sch".into(), "b.kicad_sch".into()]),
+            Some("The block uses a.kicad_sch, b.kicad_sch. These files are not copied.".into())
+        );
+
+        // 7. Cross-drive Windows relative_path_between falls back to absolute path
+        let cross = relative_path_between(
+            Path::new("C:\\proj\\Lib.kicad_blocks\\Blk.kicad_block"),
+            Path::new("D:\\shared\\sub.kicad_sch"),
+        );
+        assert_eq!(cross, "D:/shared/sub.kicad_sch");
+    }
+
+    #[test]
+    fn c1d_missing_plain_relative_cases_case_mismatch_and_subfolder_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path();
+        fs::write(
+            proj.join("demo.kicad_pro"),
+            r#"{"meta":{"filename":"demo.kicad_pro","version":1},"text_variables":{"BLOCKS":"blocks"}}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(proj.join("blocks")).unwrap();
+        fs::create_dir_all(proj.join("sheets")).unwrap();
+        let lib_dir = proj.join("TestLib.kicad_blocks");
+        let inblk_dir = lib_dir.join("InBlk.kicad_block");
+        fs::create_dir_all(&inblk_dir).unwrap();
+        let dest_sch = proj.join("demo.kicad_sch");
+        fs::write(
+            &dest_sch,
+            r#"(kicad_sch (version 20260306) (generator "eeschema") (uuid "0000") (paper "A4") (lib_symbols) (sheet_instances (path "/" (page "1"))) (embedded_fonts no))"#,
+        )
+        .unwrap();
+        let ancestors = vec![dest_sch.clone()];
+        let open_texts = std::collections::HashMap::new();
+
+        // Point 1a: InBlk placed with block-local sub.kicad_sch temporarily gone -> partial save
+        // writes "sub.kicad_sch" (NOT doubled path); when sub.kicad_sch returns, placing InBlk finds it!
+        let missing_inblk_demo = r#"(kicad_sch (version 20260306) (generator "eeschema") (uuid "0000") (paper "A4")
+            (lib_symbols)
+            (sheet (at 114 91) (size 15 12) (uuid "a-sh")
+                (property "Sheetname" "Child" (at 114 90 0))
+                (property "Sheetfile" "TestLib.kicad_blocks/InBlk.kicad_block/sub.kicad_sch" (at 114 104 0)))
+            (group "InBlk" (uuid "a-grp") (lib_id "TestLib:InBlk") (members "a-sh"))
+            (sheet_instances (path "/" (page "1")))
+            (embedded_fonts no))"#;
+        let PreparedSelection::Items { schematic_text: t1a, .. } =
+            prepare_selection_schematic(missing_inblk_demo, &["a-grp".into()], Some("TestLib:InBlk"))
+                .unwrap()
+        else {
+            panic!("expected Items");
+        };
+        let p1a = rewrite_block_subsheet_paths(&t1a, &dest_sch, &ancestors, &open_texts, &inblk_dir)
+            .unwrap();
+        assert_eq!(p1a.missing_files.len(), 1);
+        assert!(
+            p1a.schematic_text
+                .contains(r#"(property "Sheetfile" "sub.kicad_sch""#),
+            "1a must rewrite missing block-local child to sub.kicad_sch: {}",
+            p1a.schematic_text
+        );
+        let (_, stamp1a) = load_fresh_with_stamp(&load_block_entry(
+            "TestLib",
+            "InBlk",
+            inblk_dir.clone(),
+            false,
+        ))
+        .unwrap();
+        let out1a = save_schematic_design_block(&SaveSchBlockRequest {
+            lib_dir: lib_dir.clone(),
+            lib_name: "TestLib".into(),
+            name: "InBlk".into(),
+            schematic_text: p1a.schematic_text.clone(),
+            is_update: false,
+            allow_overwrite: true,
+            expected_stamp: Some(stamp1a),
+            allow_nested_sheets: true,
+            expected_subsheet_targets: p1a.expected_targets.clone(),
+            ancestor_files: ancestors.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+        // Now restore sub.kicad_sch and place InBlk again -> zero missing!
+        fs::write(
+            inblk_dir.join("sub.kicad_sch"),
+            r#"(kicad_sch (version 20260306) (generator "eeschema") (uuid "1111") (paper "A4") (lib_symbols) (sheet_instances (path "/" (page "1"))) (embedded_fonts no))"#,
+        )
+        .unwrap();
+        let placed1a = crate::engine::imported_design_block(
+            &fs::read_to_string(&out1a.sch_path).unwrap(),
+            &out1a.sch_path,
+            &dest_sch,
+            20260306,
+            &crate::engine::DesignBlockPlaceOptions {
+                lib_id: "TestLib:InBlk".into(),
+                block_name: "InBlk".into(),
+                place_as_group: true,
+                keep_annotations: false,
+                auto_annotate: false,
+                existing_groups: HashSet::new(),
+            },
+        )
+        .unwrap();
+        let m1a = super::super::design_block_sheet::find_missing_subsheets(
+            &dest_sch,
+            &ancestors,
+            &open_texts,
+            Some(&super::super::sexpr::parse(&placed1a.clip).unwrap()),
+        );
+        assert!(m1a.is_empty(), "restored sub.kicad_sch must be found: {m1a:?}");
+
+        // Point 1b: Project's own "sub.kicad_sch" is missing, while InBlk.kicad_block/sub.kicad_sch
+        // EXISTS on disk -> partial save MUST write "../../sub.kicad_sch" (never silently hijack InBlk's sub.kicad_sch!).
+        let hijacked_demo = r#"(kicad_sch (version 20260306) (generator "eeschema") (uuid "0000") (paper "A4")
+            (lib_symbols)
+            (sheet (at 114 91) (size 15 12) (uuid "b-sh")
+                (property "Sheetname" "ProjSub" (at 114 90 0))
+                (property "Sheetfile" "sub.kicad_sch" (at 114 104 0)))
+            (group "InBlk" (uuid "b-grp") (lib_id "TestLib:InBlk") (members "b-sh"))
+            (sheet_instances (path "/" (page "1")))
+            (embedded_fonts no))"#;
+        let PreparedSelection::Items { schematic_text: t1b, .. } =
+            prepare_selection_schematic(hijacked_demo, &["b-grp".into()], Some("TestLib:InBlk"))
+                .unwrap()
+        else {
+            panic!("expected Items");
+        };
+        let p1b = rewrite_block_subsheet_paths(&t1b, &dest_sch, &ancestors, &open_texts, &inblk_dir)
+            .unwrap();
+        assert_eq!(p1b.missing_files, vec!["sub.kicad_sch".to_string()]);
+        assert!(
+            p1b.schematic_text
+                .contains(r#"(property "Sheetfile" "../../sub.kicad_sch""#),
+            "1b must point to project root ../../sub.kicad_sch, not block-local sub.kicad_sch: {}",
+            p1b.schematic_text
+        );
+        assert_eq!(
+            p1b.expected_targets,
+            vec![("../../sub.kicad_sch".to_string(), proj.join("sub.kicad_sch"))]
+        );
+
+        // Point 3: Case mismatch on Linux: ${BLOCKS}/Sub.kicad_sch with only blocks/sub.kicad_sch on disk.
+        // Must warn (on case-sensitive FS) AND partial save must succeed without verification refusing!
+        fs::write(
+            proj.join("blocks/sub.kicad_sch"),
+            r#"(kicad_sch (version 20260306) (generator "eeschema") (uuid "2222") (paper "A4") (lib_symbols) (sheet_instances (path "/" (page "1"))) (embedded_fonts no))"#,
+        )
+        .unwrap();
+        let case_demo = r#"(kicad_sch (version 20260306) (generator "eeschema") (uuid "0000") (paper "A4")
+            (lib_symbols)
+            (sheet (at 114 91) (size 15 12) (uuid "c-sh")
+                (property "Sheetname" "CaseVar" (at 114 90 0))
+                (property "Sheetfile" "${BLOCKS}/Sub.kicad_sch" (at 114 104 0)))
+            (group "CaseBlk" (uuid "c-grp") (members "c-sh"))
+            (sheet_instances (path "/" (page "1")))
+            (embedded_fonts no))"#;
+        let PreparedSelection::Items { schematic_text: tc, .. } =
+            prepare_selection_schematic(case_demo, &["c-grp".into()], None).unwrap()
+        else {
+            panic!("expected Items");
+        };
+        let case_dir = lib_dir.join("CaseBlk.kicad_block");
+        let pc = rewrite_block_subsheet_paths(&tc, &dest_sch, &ancestors, &open_texts, &case_dir)
+            .unwrap();
+        #[cfg(target_os = "linux")]
+        assert_eq!(pc.missing_files.len(), 1);
+        let out_c = save_schematic_design_block(&SaveSchBlockRequest {
+            lib_dir: lib_dir.clone(),
+            lib_name: "TestLib".into(),
+            name: "CaseBlk".into(),
+            schematic_text: pc.schematic_text.clone(),
+            is_update: false,
+            allow_overwrite: false,
+            allow_nested_sheets: true,
+            expected_subsheet_targets: pc.expected_targets.clone(),
+            ancestor_files: ancestors.clone(),
+            ..Default::default()
+        })
+        .expect("partial save of case-mismatched ${BLOCKS}/Sub.kicad_sch must succeed");
+        assert!(
+            fs::read_to_string(&out_c.sch_path)
+                .unwrap()
+                .contains(r#"(property "Sheetfile" "${BLOCKS}/Sub.kicad_sch""#)
+        );
+
+        // Subfolder source sheet: sheets/a.kicad_sch referencing "b.kicad_sch" and "../c.kicad_sch",
+        // saved into TestLib.kicad_blocks/SubSrc.kicad_block/, then placed on BOTH root demo.kicad_sch
+        // AND back on sheets/a.kicad_sch!
+        let sheet_a = proj.join("sheets/a.kicad_sch");
+        let sheet_b = proj.join("sheets/b.kicad_sch");
+        let sheet_c = proj.join("c.kicad_sch");
+        fs::write(
+            &sheet_b,
+            r#"(kicad_sch (version 20260306) (generator "eeschema") (uuid "3333") (paper "A4") (lib_symbols) (sheet_instances (path "/" (page "1"))) (embedded_fonts no))"#,
+        )
+        .unwrap();
+        fs::write(
+            &sheet_c,
+            r#"(kicad_sch (version 20260306) (generator "eeschema") (uuid "4444") (paper "A4") (lib_symbols) (sheet_instances (path "/" (page "1"))) (embedded_fonts no))"#,
+        )
+        .unwrap();
+        let a_text = r#"(kicad_sch (version 20260306) (generator "eeschema") (uuid "5555") (paper "A4")
+            (lib_symbols)
+            (sheet (at 114 91) (size 15 12) (uuid "s-b")
+                (property "Sheetname" "B" (at 114 90 0))
+                (property "Sheetfile" "b.kicad_sch" (at 114 104 0)))
+            (sheet (at 135 91) (size 15 12) (uuid "s-c")
+                (property "Sheetname" "C" (at 135 90 0))
+                (property "Sheetfile" "../c.kicad_sch" (at 135 104 0)))
+            (group "SubSrc" (uuid "s-grp") (members "s-b" "s-c"))
+            (sheet_instances (path "/" (page "1")))
+            (embedded_fonts no))"#;
+        fs::write(&sheet_a, a_text).unwrap();
+        let sub_ancestors = vec![sheet_a.clone(), dest_sch.clone()];
+        let sub_dir = lib_dir.join("SubSrc.kicad_block");
+        let PreparedSelection::Items { schematic_text: ts, .. } =
+            prepare_selection_schematic(a_text, &["s-grp".into()], None).unwrap()
+        else {
+            panic!("expected Items");
+        };
+        let ps = rewrite_block_subsheet_paths(&ts, &sheet_a, &sub_ancestors, &open_texts, &sub_dir)
+            .unwrap();
+        assert!(ps.missing_files.is_empty(), "{:?}", ps.missing_files);
+        assert!(ps.schematic_text.contains(r#"(property "Sheetfile" "../../sheets/b.kicad_sch""#));
+        assert!(ps.schematic_text.contains(r#"(property "Sheetfile" "../../c.kicad_sch""#));
+        let out_s = save_schematic_design_block(&SaveSchBlockRequest {
+            lib_dir: lib_dir.clone(),
+            lib_name: "TestLib".into(),
+            name: "SubSrc".into(),
+            schematic_text: ps.schematic_text.clone(),
+            is_update: false,
+            allow_overwrite: false,
+            allow_nested_sheets: true,
+            expected_subsheet_targets: ps.expected_targets.clone(),
+            ancestor_files: sub_ancestors.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+        let saved_s = fs::read_to_string(&out_s.sch_path).unwrap();
+        let opts_s = crate::engine::DesignBlockPlaceOptions {
+            lib_id: "TestLib:SubSrc".into(),
+            block_name: "SubSrc".into(),
+            place_as_group: true,
+            keep_annotations: false,
+            auto_annotate: false,
+            existing_groups: HashSet::new(),
+        };
+        // Place on root demo.kicad_sch
+        let on_root = crate::engine::imported_design_block(&saved_s, &out_s.sch_path, &dest_sch, 20260306, &opts_s).unwrap();
+        assert!(super::super::design_block_sheet::find_missing_subsheets(
+            &dest_sch,
+            &ancestors,
+            &open_texts,
+            Some(&super::super::sexpr::parse(&on_root.clip).unwrap()),
+        ).is_empty());
+        assert!(on_root.clip.contains(r#"(property "Sheetfile" "sheets/b.kicad_sch""#));
+        assert!(on_root.clip.contains(r#"(property "Sheetfile" "c.kicad_sch""#));
+        // Place back on sheets/a.kicad_sch
+        let on_sub = crate::engine::imported_design_block(&saved_s, &out_s.sch_path, &sheet_a, 20260306, &opts_s).unwrap();
+        assert!(super::super::design_block_sheet::find_missing_subsheets(
+            &sheet_a,
+            &sub_ancestors,
+            &open_texts,
+            Some(&super::super::sexpr::parse(&on_sub.clip).unwrap()),
+        ).is_empty());
+        assert!(on_sub.clip.contains(r#"(property "Sheetfile" "b.kicad_sch""#));
+        assert!(on_sub.clip.contains(r#"(property "Sheetfile" "../c.kicad_sch""#));
+    }
+
+    #[test]
+    #[ignore = "requires the real Blood library"]
+    fn c1d_save_selection_unlinked_group_with_subsheet_and_undo_reverts_link_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path();
+        fs::write(
+            proj.join("demo.kicad_pro"),
+            r#"{"meta":{"filename":"demo.kicad_pro","version":1},"text_variables":{}}"#,
+        )
+        .unwrap();
+        let lib_dir = proj.join("TestLib.kicad_blocks");
+        fs::create_dir_all(&lib_dir).unwrap();
+        let child_p = proj.join("child.kicad_sch");
+        fs::write(
+            &child_p,
+            r#"(kicad_sch (version 20260306) (generator "eeschema") (uuid "c1d00000-0000-4000-8000-000000000000") (paper "A4") (lib_symbols) (sheet_instances (path "/" (page "1"))) (embedded_fonts no))"#,
+        )
+        .unwrap();
+        let child_before = fs::read(&child_p).unwrap();
+        let child_mtime = fs::metadata(&child_p).unwrap().modified().unwrap();
+
+        let demo_p = proj.join("demo.kicad_sch");
+        let demo_txt = r#"(kicad_sch
+	(version 20260306) (generator "eeschema") (generator_version "10.99")
+	(uuid "c1d10000-0000-4000-8000-000000000000") (paper "A4")
+	(lib_symbols)
+	(wire (pts (xy 101.6 96.52) (xy 101.6 91.44)) (stroke (width 0) (type default)) (uuid "c1d10000-0000-4000-8000-000000000001"))
+	(sheet (at 114.3 91.44) (size 15.24 12.7) (exclude_from_sim no) (in_bom yes) (on_board yes) (dnp no)
+		(stroke (width 0.1524) (type solid)) (fill (color 0 0 0 0.0000)) (uuid "c1d10000-0000-4000-8000-000000000020")
+		(property "Sheetname" "Child" (at 114.3 90.7284 0) (effects (font (size 1.27 1.27))))
+		(property "Sheetfile" "child.kicad_sch" (at 114.3 104.7246 0) (effects (font (size 1.27 1.27))))
+	)
+	(group "UnlGrp" (uuid "c1d10000-0000-4000-8000-000000000099")
+		(members "c1d10000-0000-4000-8000-000000000001" "c1d10000-0000-4000-8000-000000000020")
+	)
+	(sheet_instances (path "/" (page "1")))
+	(embedded_fonts no)
+)
+"#;
+        fs::write(&demo_p, demo_txt).unwrap();
+        let mut doc = crate::engine::Document::open(&demo_p)
+            .expect("open schematic with real Blood library");
+        let live_before = doc.text().unwrap();
+        let PreparedSelection::Items {
+            schematic_text,
+            outer_group_uuid,
+            outer_group_has_link,
+            ..
+        } = prepare_selection_schematic(
+            &live_before,
+            &["c1d10000-0000-4000-8000-000000000099".into()],
+            None,
+        )
+        .unwrap()
+        else {
+            panic!("expected Items");
+        };
+        assert_eq!(
+            outer_group_uuid.as_deref(),
+            Some("c1d10000-0000-4000-8000-000000000099")
+        );
+        assert!(!outer_group_has_link);
+
+        let blk_dir = lib_dir.join("UnlGrp.kicad_block");
+        let ancestors = vec![demo_p.clone()];
+        let open_texts = std::collections::HashMap::new();
+        let plan = rewrite_block_subsheet_paths(&schematic_text, &demo_p, &ancestors, &open_texts, &blk_dir)
+            .unwrap();
+        let out = save_schematic_design_block(&SaveSchBlockRequest {
+            lib_dir: lib_dir.clone(),
+            lib_name: "TestLib".into(),
+            name: "UnlGrp".into(),
+            schematic_text: plan.schematic_text.clone(),
+            is_update: false,
+            allow_overwrite: false,
+            allow_nested_sheets: true,
+            expected_subsheet_targets: plan.expected_targets.clone(),
+            ancestor_files: ancestors,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(
+            fs::read_to_string(&out.sch_path)
+                .unwrap()
+                .contains(r#"(property "Sheetfile" "../../child.kicad_sch""#)
+        );
+
+        // Link the unlinked group on the schematic (single undo step)
+        doc.group_op(crate::engine::GroupOp::DesignBlockLink {
+            group_uuid: "c1d10000-0000-4000-8000-000000000099".into(),
+            lib_id: "TestLib:UnlGrp".into(),
+        })
+        .unwrap();
+        assert!(doc.text().unwrap().contains(r#"(lib_id "TestLib:UnlGrp")"#));
+
+        // 1-step Undo removes the link on the schematic; child file unchanged; block stays in library!
+        doc.undo().unwrap();
+        assert!(!doc.text().unwrap().contains(r#"(lib_id "TestLib:UnlGrp")"#));
+        assert_eq!(doc.text().unwrap(), live_before);
+        assert!(out.sch_path.is_file());
+        assert_eq!(fs::read(&child_p).unwrap(), child_before);
+        assert_eq!(fs::metadata(&child_p).unwrap().modified().unwrap(), child_mtime);
     }
 }

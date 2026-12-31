@@ -59,7 +59,7 @@ priv struct Nets { names: Map<str, str> }
 /// `(net 3)` or `(net 3 "GND")` as `(net "GND")`; nothing for no net.
 priv fn Nets.named(n: Nets, t: kicad_sexpr.Tree) -> Option<kicad_sexpr.Tree> fails { NoUpgrade } {
     let number = t.arg(0)
-    if t.parts().len() == 2 && t.parts()[1].raw().starts_with("\"") { return .Some(t.clone()) }
+    if t.parts().len() == 2 && t.parts()[1].raw().starts_with("\"") { return if number.is_empty() { .None } else { .Some(t.clone()) } }
     if number == "0" { return .None }
     let .Some(name) = n.names.lookup(number) else { fail NoUpgrade { what: "net number $number, which the board does not list" } }
     if name.is_empty() { return .None }
@@ -68,8 +68,51 @@ priv fn Nets.named(n: Nets, t: kicad_sexpr.Tree) -> Option<kicad_sexpr.Tree> fai
 
 /// A track or via, which says so when it has no net.
 priv fn Nets.on_track(n: Nets, t: kicad_sexpr.Tree) -> kicad_sexpr.Tree fails { NoUpgrade } {
-    if t.value("net", 0) != "0" { return n.on(t)? }
-    t.with("net", kicad_sexpr.strings("net", [""]))
+    let empty = kicad_sexpr.strings("net", [""])
+    let .Some(net) = t.find("net") else {
+        return after(t, ["layer", "layers", "remove_unused_layers", "keep_end_layers", "zone_layer_connections", "solder_mask_margin"], [empty])
+    }
+    // Quoted numbers are names, even "0". Only a numeric code needs the net table.
+    if net.parts().len() == 2 && net.parts()[1].raw().starts_with("\"") { return t.clone() }
+    let code = net.arg(0)
+    if code == "0" || n.names.lookup(code).is_none() { return t.with("net", empty) }
+    n.on(t)?
+}
+
+test "numeric track codes need a net table entry but quoted numbers are names" {
+    let n = Nets { names: Map.new() }
+    n.names.insert("1", "GND")
+    for (source, expected) in [("", ""), ("(net 0)", ""), ("(net 3)", ""), ("(net -1)", ""), ("(net 1)", "GND"), ("(net \"0\")", "0"), ("(net \"3\")", "3")] {
+        let track = kicad_sexpr.tree("(segment (layer \"F.Cu\") $source)")?
+        let saved = n.on_track(track)?
+        assert saved.find("net").is_some() && saved.value("net", 0) == expected
+    }
+}
+
+// A numbered pad carries a second copy of the name. KiCad disconnects
+// it on disagreement, but uses the supplied name if the code is missing.
+priv fn Nets.pad_net(n: Nets, net: kicad_sexpr.Tree) -> Option<kicad_sexpr.Tree> fails { NoUpgrade } {
+    if net.parts().len() != 3 { return n.named(net)? }
+    let code = net.parts()[1].raw()
+    if code.starts_with("-") || code == "0" { return .None }
+    for digit in std.bytes.of_str(code) {
+        if digit < 48 || digit > 57 { fail NoUpgrade { what: "invalid pad net code $code" } }
+    }
+    let name = net.arg(1)
+    if name.is_empty() || (n.names.lookup(code) ?? name) != name { return .None }
+    .Some(kicad_sexpr.strings("net", [name]))
+}
+
+test "numbered pads with conflicting names disconnect and missing codes use the pad name" {
+    let n = Nets { names: Map.new() }
+    n.names.insert("1", "GND")
+    for (source, expected) in [(r#"(net 1 "GND")"#, "GND"), (r#"(net 1 "VCC")"#, ""),
+        (r#"(net 99 "VCC")"#, "VCC"), (r#"(net 0 "VCC")"#, ""), (r#"(net -1 "VCC")"#, ""),
+        (r#"(net "1")"#, "1"), (r#"(net "")"#, ""), ("(net 42 +12)", "+12")] {
+        let saved = n.on(kicad_sexpr.tree("(pad 1 smd rect $source)")?)?
+        assert saved.find("net").is_some() == !expected.is_empty()
+        assert saved.value("net", 0) == expected
+    }
 }
 
 /// The item with its net by name.
@@ -77,7 +120,8 @@ priv fn Nets.on(n: Nets, t: kicad_sexpr.Tree) -> kicad_sexpr.Tree fails { NoUpgr
     let out: Vec<kicad_sexpr.Tree> = []
     for x in t.parts() {
         if is_list(x, "net") {
-            if n.named(x)? is .Some(v) { out.push(move v) }
+            let net = if t.is("pad") { n.pad_net(x)? } else { n.named(x)? }
+            if net is .Some(v) { out.push(move v) }
         } else { out.push(x.clone()) }
     }
     .List(move out)
@@ -1040,7 +1084,9 @@ priv fn rechecked(t: kicad_sexpr.Tree, known: Map<str, str>) -> kicad_sexpr.Tree
     for x in t.parts() {
         // A file whose contents are nowhere in the board is forgotten.
         if t.head() == "embedded_files" && is_list(x, "file") && known.lookup(x.value("checksum", 0)) is .None { continue }
-        out.push(rechecked(x, known))
+        let child = rechecked(x, known)
+        if is_list(child, "embedded_files") && child.parts().len() == 1 { continue }
+        out.push(move child)
     }
     .List(move out)
 }
@@ -1333,23 +1379,58 @@ priv fn table_size(t: kicad_sexpr.Tree) -> str {
 /// Where KiCad puts a pad by its shape.
 priv fn land_rank(t: kicad_sexpr.Tree) -> u64 { match t.arg(2) { "circle" => 0, "rect" => 1, "oval" => 2, "trapezoid" => 3, "roundrect" => if t.find("chamfer").is_some() { 5 } else { 4 }, _ => 6 } }
 
+/// Where KiCad 11 puts a zone: by its layers, ordinary ones before teardrops, by priority and name of the net, and only then by
+/// what else it says, so that a new id moves nothing. Every field that can have any length ends in a line feed.
+priv fn zone_place(t: kicad_sexpr.Tree) -> str {
+    let teardrop = is_teardrop(t)
+    let out = "${layers_place(t)}\n${if teardrop { "1" } else { "0" }}"
+    if teardrop { if t.find("attr") is .Some(a) { if a.find("teardrop") is .Some(d) { out.push(if d.value("type", 0) == "track_end" { "1" } else { "0" }) } } }
+    out.push("${wide(whole_number(t.value("priority", 0)), 12)}${kicad_sexpr.unquote(t.value("net", 0))}\n${by_number(kicad_sexpr.unquote(t.value("name", 0)))}")
+    let rules = t.find("keepout") is .Some(_) || t.find("placement") is .Some(_)
+    out.push(if rules { "1" } else { "0" })
+    if rules {
+        let from = ""
+        let placed = false
+        if t.find("placement") is .Some(p) {
+            placed = p.value("enabled", 0) == "yes"
+            for name in ["sheetname", "component_class", "group", "design_block"] { if p.find(name) is .Some(_) { from = kicad_sexpr.unquote(p.value(name, 0)) } }
+        }
+        out.push(if placed { "1${by_number(from)}" } else { "0" })
+        if !placed { if t.find("keepout") is .Some(k) { for name in ["copperpour", "footprints", "pads", "tracks", "vias"] { out.push(if k.value(name, 0) == "not_allowed" { "1" } else { "0" }) } } }
+    } else {
+        let pads = "2"
+        let clearance = ""
+        if t.find("connect_pads") is .Some(c) {
+            clearance = place(c.value("clearance", 0))
+            for x in c.parts() { if x is .Atom(_) { match x.raw() { "no" => { pads = "1" }, "yes" => { pads = "3" }, "thru_hole_only" => { pads = "4" }, _ => {} } } }
+        }
+        out.push(pads)
+        if t.find("fill") is .Some(f) {
+            out.push(match f.value("smoothing", 0) { "chamfer" => "1", "fillet" => "2", _ => "0" })
+            out.push("${place(f.value("radius", 0))}${wide(whole_number(f.value("island_removal_mode", 0)), 2)}${place(f.value("island_area_min", 0))}")
+            out.push("${place(f.value("thermal_gap", 0))}${place(f.value("thermal_bridge_width", 0))}")
+            out.push(match f.value("mode", 0) { "hatch" => "1", "thieving" => "2", _ => "0" })
+        }
+        out.push(clearance)
+    }
+    out.push(match t.value("hatch", 0) { "none" => "0", "full" => "1", "edge" => "2", _ => "3" })
+    if t.find("fill") is .Some(f) { out.push(place(f.value("hatch_gap", 0))) }
+    let count: u64 = 0
+    let corners = ""
+    for p in t.parts() {
+        if !is_list(p, "polygon") { continue }
+        if p.find("pts") is .Some(c) { for x in corner_places(c, true) { count += 1; corners.push(x) } }
+    }
+    "$out${wide(count, 9)}$corners${t.value("uuid", 0)}"
+}
+
+/// Digits by value, and by letter where that says nothing.
+priv fn by_number(s: str) -> str { "${natural(s)}\n$s\n" }
+
 priv fn place_of(t: kicad_sexpr.Tree, in_footprint: bool) -> str {
     let head = t.head()
     if head == "footprint" { return "${layer_place(t)}${t.value("uuid", 0)}" }
-    if head == "zone" {
-        let layers = "${layers_place(t)} "
-        if !is_teardrop(t) && !in_footprint { return "${layers}0${t.value("uuid", 0)}" }
-        // Teardrops keep no id and go by their outline, after the others.
-        let count: u64 = 0
-        let corners = ""
-        for p in t.parts() {
-            if !is_list(p, "polygon") { continue }
-            if p.find("pts") is .Some(c) { for x in corner_places(c, true) { count += 1; corners.push(x) } }
-        }
-        let out = if in_footprint { "${wide(whole_number(t.value("priority", 0)), 9)}$layers" } else { "${layers}1" }
-        out.push("${wide(count, 9)}$corners${if in_footprint { t.value("uuid", 0) } else { "" }}")
-        return out
-    }
+    if head == "zone" { return zone_place(t) }
     // Points and pads come after all drawings. In a footprint many kinds go by nothing but layer and id.
     let id = t.value("uuid", 0)
     let plain = "${layer_place(t)}$id"
@@ -1915,7 +1996,7 @@ priv fn everywhere(t: kicad_sexpr.Tree, wide_bold: bool) -> kicad_sexpr.Tree {
 /// touches. See `redrawn_board`.
 pub fn upgrade_board_at(src: str, path: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { NoUpgrade } {
     let text = saved_board_at(src, path, false)?
-    let stem = if path.ends_with(".kicad_pcb") { path[0..path.len() - 10].clone() } else { path.clone() }
+    let stem = if path.lower().ends_with(".kicad_pcb") { path[0..path.len() - 10].clone() } else { path.clone() }
     with_touched_nets(text, (try std.sys.Fs.read_text("$stem.kicad_pro")).ok() ?? "")
 }
 
@@ -1979,7 +2060,7 @@ test "loose tracks and vias take the net of the copper they touch" {
 priv fn redrawn_board(src: str, path: str, stored: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { NoUpgrade } {
     let tables = src.contains("(drill_chart") || src.contains("(stackup_table")
     if !tables && !stored && !src.contains("(render_cache") && !src.contains("(padstack") { return upgrade_board(src)? }
-    let stem = if path.ends_with(".kicad_pcb") { path[0..(path.len() - 10)].clone() } else { path.clone() }
+    let stem = if path.lower().ends_with(".kicad_pcb") { path[0..(path.len() - 10)].clone() } else { path.clone() }
     let pro = (try std.sys.Fs.read_text("$stem.kicad_pro")).ok() ?? ""
     let charts: Option<str> = if tables && !stored {
         kicad_plot.refreshed_charts(src, path, pro) catch { kicad_plot.Unsupported { what } => fail NoUpgrade { what } }
@@ -2142,7 +2223,6 @@ priv fn read_board(src: str, lower: bool, refreshed: bool, for_v9: bool = false,
             _ => out.push(x.clone()),
         }
     }
-    if src.contains("(embedded_files") && whole.find("embedded_files") is .None { out.push(.List([kicad_sexpr.atom("embedded_files")])) }
     if whole.find("embedded_fonts") is .None { out.push(node("embedded_fonts", "no")) }
     if whole.find("generator") is .None { out.push(kicad_sexpr.strings("generator", ["pcbnew"])) }
     if whole.find("generator_version") is .None { out.push(kicad_sexpr.strings("generator_version", ["10.99"])) }
@@ -2251,11 +2331,13 @@ test "a barcode without an id gets one" {
     assert c.value("uuid", 0).len() == 36 && c.parts()[c.parts().len() - 1].is("uuid")
 }
 
-test "a net the board does not list is refused" {
+test "a track without a listed net is saved unconnected" {
+    let board = upgrade_board("(kicad_pcb (version 20241229) (segment (start 1 1) (end 2 1) (width 0.2) (layer \"F.Cu\") (net 7)))")?
+    assert board.contains("(net \"\")")
+}
+
+test "a future format is refused" {
     let refused = false
-    let _ = upgrade_board("(kicad_pcb (version 20241229) (segment (start 1 1) (end 2 1) (width 0.2) (layer \"F.Cu\") (net 7)))") catch { _ => { refused = true; "" } }
-    assert refused
-    refused = false
     let _ = upgrade_board("(kicad_pcb (version 20991231))") catch { _ => { refused = true; "" } }
     assert refused
 }
@@ -2492,6 +2574,23 @@ test "a zone with only a placement block gets the rules of a new rule area" {
     assert out.contains("(tracks not_allowed)") && out.contains("(copperpour allowed)") && out.contains("(enabled yes)")
 }
 
+test "zones are saved as KiCad 11 orders them, by what they say and only then by id" {
+    let zones = ""
+    let i: u64 = 9
+    for (heads, more) in [("(net \"B\")", ""), ("(net \"A\")", ""), ("(net \"A\") (name \"z10\")", ""), ("(net \"A\") (name \"z9\")", ""), ("(net \"A\")", "(priority 2)"), ("(net \"\")", "(priority 1)"), ("(net \"\")", "(attr (teardrop (type padvia)))")] {
+        i -= 1
+        zones.push("(zone $heads (layer \"F.Cu\") (uuid \"24649000-0000-0000-0000-00000000001$i\") (hatch edge 0.5) $more (connect_pads (clearance 0.3)) (min_thickness 0.25) (fill (thermal_gap 0.5) (thermal_bridge_width 0.5)) (polygon (pts (xy 0 0) (xy 1 0) (xy 1 1))))")
+    }
+    let said: Vec<str> = []
+    for z in all(upgraded(zones), "zone") { said.push("${if z.find("net") is .None { "-" } else { z.value("net", 0) }}${z.value("name", 0)}${z.value("priority", 0)}") }
+    assert std.text.join(said, " ") == "A Az9 Az10 B -1 A2 -"
+}
+
+test "only tracks and vias say that they have no net" {
+    let t = upgraded("(segment (start 1 1) (end 2 1) (width 0.2) (layer \"F.Cu\") (uuid \"00000000-0000-0000-0000-000000000002\")) (via (at 1 1) (size 0.6) (drill 0.3) (layers \"F.Cu\" \"B.Cu\") (net \"\") (uuid \"00000000-0000-0000-0000-000000000003\")) (gr_line (start 0 5) (end 3 5) (stroke (width 0.2) (type solid)) (layer \"F.Cu\") (net \"\") (uuid \"00000000-0000-0000-0000-000000000001\"))")
+    for (head, there) in [("segment", true), ("via", true), ("gr_line", false)] { assert all(t, head)[0].find("net").is_none() != there }
+}
+
 test "the zone of a numbered board is saved on the net that its net_name says" {
     let zones = ""
     let i: u64 = 0
@@ -2533,4 +2632,14 @@ test "pad sizes are checked after rounding to nanometres" {
             assert land_warning(src, "p.kicad_pcb").is_some() == bad
         }
     }
+}
+
+test "upgrading a board omits empty embedded file blocks" {
+    let board = upgraded(r#"(footprint "Part" (layer "F.Cu") (at 1 1)
+        (embedded_files (file (name "absent.txt") (type other) (checksum "missing"))))
+        (embedded_files)"#)
+    assert board.head() == "kicad_pcb" && board.find("embedded_files").is_none()
+    let part = board.find("footprint") ?? .List([])
+    assert part.head() == "footprint"
+    assert part.find("embedded_files").is_none()
 }

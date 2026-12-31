@@ -2,8 +2,9 @@
 # Integration only. Native parity is measured separately by test-parity.sh.
 set -euo pipefail
 bin=${1:?usage: test-cli-bridge.sh BLOOD_CLI KICAD_CLI BOARD SCHEMATIC}
-unset BLOOD_KICAD_NO_BRIDGE
-export BLOOD_KICAD_BRIDGE=${2:?}
+unset BLOOD_KICAD_BRIDGE
+export BLOOD_KICAD_NO_BRIDGE=1
+oracle=${2:?}
 board=${3:?}
 sch=${4:?}
 tmp=$(mktemp -d "${BP_TMP:-${TMPDIR:-$HOME/.cache}}/cli-bridge.XXXXXXXX")
@@ -14,7 +15,7 @@ for cmd in 'version --format commit' 'pcb export ipc2581' 'pcb export odb' \
     read -ra argv <<< "$cmd"
     if [[ ${argv[0]} != version ]]; then argv+=(--help); fi
     "$bin" "${argv[@]}" > "$tmp/actual"
-    "$BLOOD_KICAD_BRIDGE" "${argv[@]}" > "$tmp/expected"
+    "$oracle" "${argv[@]}" > "$tmp/expected"
     cmp "$tmp/actual" "$tmp/expected"
 done
 "$bin" pcb export copper-json --no-merge -o "$tmp/copper Î©.json" "$board"
@@ -23,28 +24,32 @@ python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))' "$tmp/copper Î
 test -s "$tmp/board.net"
 "$bin" pcb export drill --generate-map --map-format svg -o "$tmp/" "$board"
 test -n "$(find "$tmp" -name '*.svg' -size +0c)"
-# A disabled bridge must never start the configured program.
+# Match the full build string on a stock drawing sheet, including the revision count.
+"$oracle" pcb export svg --mode-single --layers F.Cu -o "$tmp/reference.svg" "$board"
+"$bin" pcb export svg --mode-single --layers F.Cu -o "$tmp/native.svg" "$board"
+python3 - "$tmp/reference.svg" "$tmp/native.svg" <<'PYTHON'
+from pathlib import Path
+import re, sys
+def versions(name):
+    return set(re.findall(rb"backplane-kicad-v[0-9a-z.-]+", Path(name).read_bytes()))
+expected = versions(sys.argv[1])
+assert expected and versions(sys.argv[2]) == expected, (expected, versions(sys.argv[2]))
+PYTHON
+# Even an explicitly enabled bridge must stay unused for native IPC.
 cat > "$tmp/probe" <<'EOF'
 #!/bin/sh
 touch "$BRIDGE_MARKER"
 exit 37
 EOF
 chmod +x "$tmp/probe"
-export BRIDGE_MARKER="$tmp/called"
-rc=0
-BLOOD_KICAD_NO_BRIDGE=1 BLOOD_KICAD_BRIDGE="$tmp/probe" "$bin" api-server --socket "$tmp/api.sock" >"$tmp/said" 2>"$tmp/error" || rc=$?
-test "$rc" = 2
-test ! -e "$BRIDGE_MARKER"
-test ! -e "$tmp/api.sock"
-test ! -s "$tmp/said"
-grep -q 'api-server: unsupported' "$tmp/error"
-rc=0
-BLOOD_KICAD_NO_BRIDGE=0 BLOOD_KICAD_BRIDGE="$tmp/probe" "$bin" api-server --socket "$tmp/api.sock" || rc=$?
-test "$rc" = 37
-test -f "$BRIDGE_MARKER"
-rc=0
-# Any command that still goes to KiCad will do here and above.
-BLOOD_KICAD_BRIDGE="$bin" "$bin" api-server --socket "$tmp/api.sock" 2>"$tmp/error" || rc=$?
-test "$rc" = 2
-grep -q 'recursive KiCad bridge' "$tmp/error"
-echo 'CLI bridge checks passed'
+export BRIDGE_MARKER="$tmp/called" BLOOD_KICAD_BRIDGE="$tmp/probe"
+for disabled in 0 1; do
+    BLOOD_KICAD_NO_BRIDGE=$disabled "$bin" api-server --describe > "$tmp/server.json"
+    python3 -c 'import json,sys; assert "api-server" in json.load(open(sys.argv[1]))["capabilities"]' "$tmp/server.json"
+    BLOOD_KICAD_NO_BRIDGE=$disabled "$bin" api-server --socket "$tmp/api.sock" --idle-exit 1 > "$tmp/said"
+    grep -q 'KiCad API server listening at' "$tmp/said"
+    grep -q 'Shutting down' "$tmp/said"
+    test ! -e "$tmp/api.sock"
+    test ! -e "$BRIDGE_MARKER"
+done
+echo 'Native CLI checks passed'

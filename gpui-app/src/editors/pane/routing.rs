@@ -2,7 +2,7 @@
 //! ones, and for locking. What a key steps through is KiCad's: the net class first, then the sizes
 //! from Board Setup.
 use super::*;
-use crate::editors::tools::Span;
+use crate::editors::tools::{Span, ViaSpans};
 use crate::engine::Reach;
 use std::collections::BTreeSet;
 
@@ -337,8 +337,18 @@ impl KicadBloodPane {
             let at = sheet.view.cursor.ok_or("Select what to lock")?;
             ids.extend(sheet.doc.hit_seen(at, 5. / sheet.view.px_per_mm(), &sheet.scene)?);
         }
-        // A pad has no lock of its own.
+        // A pad has no lock of its own; locking a table cell locks its parent table.
         ids = sheet.doc.in_place_of_pins(&ids)?;
+        if ids.iter().any(|id| crate::engine::is_table_cell(*id)) {
+            let mut promoted = Vec::with_capacity(ids.len());
+            for id in ids {
+                let id = if crate::engine::is_table_cell(id) { sheet.doc.owner(id)? } else { id };
+                if !promoted.contains(&id) {
+                    promoted.push(id);
+                }
+            }
+            ids = promoted;
+        }
         // A complete group gets a single group lock. Leave individual member
         // locks intact, including when the group itself is unlocked later.
         if let Some((owner, members)) = sheet.doc.parent_group(&ids, false)?
@@ -374,7 +384,7 @@ impl KicadBloodPane {
     /// `W` and `Shift+W`, `'` and `\`: selected tracks or vias step to the next size, or else the
     /// tool in hand does.
     pub(super) fn step_size(&mut self, via: bool, up: bool) -> Result<(), String> {
-        let mils = self.ui.status_bar.use_mils;
+        let unit = self.ui.status_bar.unit();
         let (sheet, _) = self.board()?;
         let board = sheet.doc.path().to_owned();
         let idle = !sheet.tools.busy() && *sheet.tools.mode() == Mode::Select;
@@ -393,7 +403,7 @@ impl KicadBloodPane {
                     Some(drill) => changes.extend(super::bulk::via_sizes(id, is("Drill").unwrap_or(0.), next[0], *drill)),
                     None => changes.push((id, key.to_owned(), format!("{} mm", next[0]))),
                 }
-                last = Some(tool_options::shown(next[0], mils));
+                last = Some(tool_options::shown(next[0], unit));
             }
             let Some(last) = last else {
                 let what = if via { "via size" } else { "track width" };
@@ -407,7 +417,7 @@ impl KicadBloodPane {
         let (setting, name) = if via { ("Via size", "via sizes") } else if pair { ("Pair width", "pair sizes") } else { ("Track width", "track widths") };
         let own = sizes(&board, setting).1;
         let next = apply_step_size(&mut sheet.tools, &own, via, pair, up, name)?;
-        let shown: Vec<String> = next.iter().map(|mm| tool_options::shown(*mm, mils)).collect();
+        let shown: Vec<String> = next.iter().map(|mm| tool_options::shown(*mm, unit)).collect();
         self.message = Some(format!("{setting} {}", shown.join(" / ")));
         self.guide_on()
     }
@@ -423,6 +433,21 @@ impl KicadBloodPane {
         let typed = sheet.tools.own_sizes && !(has("Track width", &[r.width]) && has("Via size", &[r.via_size, r.via_drill]));
         let on = sheet.tools.turn_starting_width(typed);
         self.message = Some(if on { "New tracks are as wide as the one they start on" } else { "New tracks have the width that is set" }.into());
+        Ok(())
+    }
+    /// KiCad's `routerOrthogonalPadEntry`. A track in hand is drawn anew at once.
+    pub(super) fn turn_square_pads(&mut self) -> Result<(), String> {
+        let tools = &mut self.board()?.0.tools;
+        tools.square_pads = !tools.square_pads;
+        let on = tools.square_pads;
+        self.message = Some(if on { "Tracks leave and enter pads straight along the pad's axes" } else { "Tracks leave and enter pads in any direction" }.into());
+        self.guide_on()
+    }
+    /// KiCad's `ViaSpanMode` actions: which via a change of layer makes while routing. None: the next of the three.
+    pub(super) fn turn_via_spans(&mut self, to: Option<ViaSpans>) -> Result<(), String> {
+        let tools = &mut self.board()?.0.tools;
+        tools.via_spans = to.unwrap_or(tools.via_spans.next());
+        self.message = Some(format!("Via span on layer change: {}", tools.via_spans.label()));
         Ok(())
     }
     /// What is being drawn, again with the settings as they are now.
@@ -506,6 +531,19 @@ impl KicadBloodPane {
         }
         pick.error.take().map_or(Ok(()), Err)
     }
+}
+
+/// For the status line while routing: which via a change of layer makes, and the last one that it made.
+pub(super) fn span_said(tools: &Tools) -> String {
+    if tools.via_spans == ViaSpans::Through {
+        return String::new();
+    }
+    let last = tools.last_span().map_or(String::new(), |s| {
+        let outer = s.ends.iter().any(|l| l == FRONT || l == BACK);
+        let sort = if s.micro { "Microvia" } else if outer { "Blind" } else { "Buried" };
+        format!(" ({sort} {} - {})", s.ends[0], s.ends[1])
+    });
+    format!("  Via span: {}{last}", tools.via_spans.label())
 }
 
 fn apply_step_size(

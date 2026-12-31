@@ -102,8 +102,8 @@ fn turned(p: XY, about: XY, degrees: f64) -> XY {
 fn exact(p: XY) -> XY {
     p.map(|v| (v * 1e6).round() / 1e6)
 }
-fn point(p: XY) -> String {
-    format!("{}, {}", mm(p[0]), mm(p[1]))
+fn point(p: XY, unit: LengthUnit) -> String {
+    p.map(|v| tool_options::shown(v, unit)).join(", ")
 }
 
 impl Form {
@@ -115,11 +115,16 @@ impl Form {
         text.ok_or_else(|| format!("{name} is missing"))
     }
     pub(super) fn long(&self, name: &str) -> Result<f64, String> {
-        crate::engine::length(self.typed(name)?).map_err(|e| format!("{name}: {e}"))
+        crate::engine::length_in(self.typed(name)?, self.unit).map_err(|e| format!("{name}: {e}"))
+    }
+    pub(super) fn fmt_len(&self, v: f64) -> String {
+        tool_options::shown(v, self.unit)
     }
     fn angle(&self, name: &str) -> Result<f64, String> {
         let text = self.typed(name)?;
-        let v = text.trim_end_matches('°').trim_end().parse::<f64>().ok().filter(|v| v.abs() <= 3600.);
+        let v = crate::engine::angle_expr(text)
+            .ok()
+            .filter(|v| v.abs() <= 3600.);
         v.ok_or_else(|| format!("{name}: {text} is not an angle"))
     }
     fn whole(&self, name: &str) -> Result<i64, String> {
@@ -159,6 +164,72 @@ impl Form {
             self.when(POLAR, at);
         }
     }
+    fn set_text(&mut self, name: &str, value: String) {
+        if let Some(f) = self.fields.iter_mut().find(|f| f.name == name) {
+            f.value = Value::Text(TextBox::line(value));
+        }
+    }
+    fn offset_len(&self, name: &str) -> Result<f64, String> {
+        let text = self.typed(name)?;
+        interactive_offset::eval_offset_length(text, self.interactive_offset.unit)
+            .map_err(|e| format!("{name}: {e}"))
+    }
+    fn offset_ang(&self, name: &str) -> Result<f64, String> {
+        let text = self.typed(name)?;
+        interactive_offset::eval_offset_angle(text).map_err(|e| format!("{name}: {e}"))
+    }
+    /// Sync Cartesian <-> Polar fields when toggling `"Measured"` in `Kind::InteractiveOffset`,
+    /// matching KiCad `DIALOG_OFFSET_ITEM::OnPolarChanged` (`dialog_offset_item.cpp:97-143`).
+    pub(super) fn sync_interactive_offset_polar(&mut self) {
+        if self.kind != Kind::InteractiveOffset {
+            return;
+        }
+        let new_polar = self.index(POLAR) == 1;
+        if new_polar == self.interactive_offset.was_polar {
+            return;
+        }
+        self.interactive_offset.was_polar = new_polar;
+        let unit = self.interactive_offset.unit;
+        if new_polar {
+            if let (Ok(x), Ok(y)) = (self.offset_len("Offset X"), self.offset_len("Offset Y")) {
+                if (x - self.interactive_offset.shown_x).abs() > 1e-9
+                    || (y - self.interactive_offset.shown_y).abs() > 1e-9
+                {
+                    let xy = exact([x, y]);
+                    let (r, deg) = interactive_offset::cartesian_to_polar(xy);
+                    self.interactive_offset.exact_x = xy[0];
+                    self.interactive_offset.exact_y = xy[1];
+                    self.interactive_offset.shown_x = interactive_offset::displayed_length_mm(xy[0], unit);
+                    self.interactive_offset.shown_y = interactive_offset::displayed_length_mm(xy[1], unit);
+                    self.interactive_offset.shown_r = interactive_offset::displayed_length_mm(r, unit);
+                    self.interactive_offset.shown_deg = interactive_offset::round_6(deg);
+                }
+            }
+            let r = self.interactive_offset.shown_r;
+            let deg = self.interactive_offset.shown_deg;
+            self.set_text("Distance", interactive_offset::format_offset_len(r, unit));
+            self.set_text("Angle (90° is down)", interactive_offset::format_deg(deg));
+        } else {
+            if let (Ok(r), Ok(deg)) = (self.offset_len("Distance"), self.offset_ang("Angle (90° is down)")) {
+                let deg_r = interactive_offset::round_6(deg);
+                if (r - self.interactive_offset.shown_r).abs() > 1e-9
+                    || (deg_r - self.interactive_offset.shown_deg).abs() > 1e-9
+                {
+                    let xy = interactive_offset::polar_to_cartesian(r, deg);
+                    self.interactive_offset.shown_r = interactive_offset::displayed_length_mm(r, unit);
+                    self.interactive_offset.shown_deg = deg_r;
+                    self.interactive_offset.exact_x = xy[0];
+                    self.interactive_offset.exact_y = xy[1];
+                    self.interactive_offset.shown_x = interactive_offset::displayed_length_mm(xy[0], unit);
+                    self.interactive_offset.shown_y = interactive_offset::displayed_length_mm(xy[1], unit);
+                }
+            }
+            let x = self.interactive_offset.exact_x;
+            let y = self.interactive_offset.exact_y;
+            self.set_text("Offset X", interactive_offset::format_offset_len(x, unit));
+            self.set_text("Offset Y", interactive_offset::format_offset_len(y, unit));
+        }
+    }
     fn offset(&self, x: &str, y: &str) -> Result<XY, String> {
         if self.index(POLAR) == 0 {
             return Ok([self.long(x)?, self.long(y)?]);
@@ -169,6 +240,26 @@ impl Form {
     pub(super) fn lay_out_places(&mut self) {
         let origins: Vec<String> = self.ground.origins.iter().map(|o| o.0.clone()).collect();
         match self.kind {
+            Kind::InteractiveOffset => {
+                self.head("Offset from reference point");
+                self.one(POLAR, "along X and Y", ["as distance and angle".into()]);
+                let st = &self.interactive_offset;
+                let (x, y, r, deg) = (
+                    interactive_offset::format_offset_len(st.exact_x, st.unit),
+                    interactive_offset::format_offset_len(st.exact_y, st.unit),
+                    interactive_offset::format_offset_len(st.shown_r, st.unit),
+                    interactive_offset::format_deg(st.shown_deg),
+                );
+                for (name, val, at) in [
+                    ("Offset X", x, 0),
+                    ("Offset Y", y, 0),
+                    ("Distance", r, 1),
+                    ("Angle (90° is down)", deg, 1),
+                ] {
+                    self.text(name, val);
+                    self.when(POLAR, at);
+                }
+            }
             Kind::Move => {
                 self.head("Move");
                 self.lay_out_offset("Move X", "Move Y");
@@ -192,9 +283,10 @@ impl Form {
                 if let Some(Field { value: Value::One(_, at), .. }) = self.fields.last_mut() {
                     *at = ring;
                 }
+                let pitch = self.fmt_len(2.54);
                 for (name, value) in [
-                    ("Columns", "5"), ("Rows", "5"), ("Column spacing", "2.54"), ("Row spacing", "2.54"),
-                    ("Each row shifts by", "0"), ("Each column shifts by", "0"), ("Stagger every", "1"),
+                    ("Columns", "5".into()), ("Rows", "5".into()), ("Column spacing", pitch.clone()), ("Row spacing", pitch),
+                    ("Each row shifts by", "0".into()), ("Each column shifts by", "0".into()), ("Stagger every", "1".into()),
                 ] {
                     self.text(name, value);
                     self.when(SHAPE, 0);
@@ -212,7 +304,7 @@ impl Form {
                     _ => self.ground.middle,
                 };
                 for (name, value) in [
-                    ("Centre X", mm(middle[0])), ("Centre Y", mm(middle[1])), ("Count", "4".into()),
+                    ("Centre X", self.fmt_len(middle[0])), ("Centre Y", self.fmt_len(middle[1])), ("Count", "4".into()),
                     ("Angle between (0: all round)", "0".into()), ("First at angle", "0".into()),
                 ] {
                     self.text(name, value);
@@ -233,6 +325,38 @@ impl Form {
     pub(super) fn place(&self) -> Result<(Edit, String), String> {
         let held = &self.ground.held;
         match self.kind {
+            Kind::InteractiveOffset => {
+                let st = &self.interactive_offset;
+                let desired = if self.index(POLAR) == 0 {
+                    let x = self.offset_len("Offset X")?;
+                    let y = self.offset_len("Offset Y")?;
+                    [
+                        if (x - st.shown_x).abs() <= 1e-9 { st.exact_x } else { x },
+                        if (y - st.shown_y).abs() <= 1e-9 { st.exact_y } else { y },
+                    ]
+                } else {
+                    let r = self.offset_len("Distance")?;
+                    let deg = self.offset_ang("Angle (90° is down)")?;
+                    let deg_r = interactive_offset::round_6(deg);
+                    if (r - st.shown_r).abs() <= 1e-9 && (deg_r - st.shown_deg).abs() <= 1e-9 {
+                        [st.exact_x, st.exact_y]
+                    } else {
+                        interactive_offset::polar_to_cartesian(r, deg)
+                    }
+                };
+                let delta = interactive_offset::move_delta(st.original_offset, desired);
+                if delta == [0.; 2] {
+                    return Ok((Edit::Move { ids: vec![], delta: [0.; 2] }, "Offset is unchanged".into()));
+                }
+                let ids = st.ids.clone();
+                if ids.is_empty() {
+                    return Err("Select something to offset".into());
+                }
+                Ok((
+                    Edit::Move { ids: ids.clone(), delta },
+                    format!("Moves {} by {}", counted(ids.len(), "item"), point(delta, self.unit)),
+                ))
+            }
             Kind::Move => {
                 let delta = self.offset("Move X", "Move Y")?;
                 let degrees = self.angle("Turn by (degrees)")?;
@@ -248,7 +372,7 @@ impl Form {
                 let moves = held.iter().map(|s| (s.id, Place { delta, degrees, about })).collect();
                 let mut say = vec![];
                 if delta != [0.; 2] {
-                    say.push(format!("by {}", point(delta)));
+                    say.push(format!("by {}", point(delta, self.unit)));
                 }
                 if degrees % 360. != 0. {
                     say.push(format!("turned {degrees}°"));
@@ -268,7 +392,7 @@ impl Form {
                 }
                 let moves = held.iter().map(|s| (s.id, Place { delta, ..Place::default() })).collect();
                 let rest = if held.len() > 1 { format!(", and {} with it", counted(held.len() - 1, "item")) } else { String::new() };
-                Ok((Edit::Arrange { moves, copies: vec![], renumber: false }, format!("{name} goes to {}{rest}", point(to))))
+                Ok((Edit::Arrange { moves, copies: vec![], renumber: false }, format!("{name} goes to {}{rest}", point(to, self.unit))))
             }
             _ => self.array(),
         }
@@ -359,6 +483,7 @@ impl Form {
 #[cfg(test)]
 mod tests {
     use super::super::tests::{blank, set};
+    use crate::engine::LengthUnit;
     use super::{Edit, Form, Grid, Ground, Kind, Place, Spot, XY, by_number, turned};
 
     fn form(kind: Kind) -> Form {
@@ -492,5 +617,128 @@ mod tests {
         assert_eq!(c_both, c_parent);
         assert_eq!(say_pad, "Adds 1 copy");
         assert_eq!(say_both, say_parent);
+    }
+
+    #[test]
+    fn interactive_offset_cartesian_polar_sync_and_move_delta() {
+        let mut f = blank(Kind::InteractiveOffset);
+        f.interactive_offset = super::super::interactive_offset::InteractiveOffsetState::new(vec![10, 20], [3.0, 4.0], false, LengthUnit::Mm);
+        f.lay_out(&[]);
+        // Unchanged offset returns zero-delta no-op (closes dialog & returns to Pick 1 without undo step).
+        assert_eq!(f.edit().unwrap().0, Edit::Move { ids: vec![], delta: [0.0, 0.0] });
+
+        // Toggle Cartesian -> Polar -> Cartesian without edits: zero drift.
+        set(&mut f, super::POLAR, "as distance and angle");
+        f.sync_interactive_offset_polar();
+        assert_eq!(f.typed("Distance").unwrap(), "5 mm");
+        assert_eq!(f.typed("Angle (90° is down)").unwrap(), "53.130102");
+        set(&mut f, super::POLAR, "along X and Y");
+        f.sync_interactive_offset_polar();
+        assert_eq!(f.typed("Offset X").unwrap(), "3 mm");
+        assert_eq!(f.typed("Offset Y").unwrap(), "4 mm");
+
+        // Edit Cartesian Offset X = 3+5 (= 8), Y = 4 -> delta = (+5, 0).
+        set(&mut f, "Offset X", "3+5");
+        let (edit, say) = f.edit().unwrap();
+        assert_eq!(edit, Edit::Move { ids: vec![10, 20], delta: [5.0, 0.0] });
+        assert!(say.contains("2 items"));
+
+        // Empty field evaluates to 0 -> desired = (0, 4) -> delta = (-3, 0).
+        set(&mut f, "Offset X", "");
+        assert_eq!(f.edit().unwrap().0, Edit::Move { ids: vec![10, 20], delta: [-3.0, 0.0] });
+        set(&mut f, "Offset X", "8");
+
+        // Toggle to Polar after editing Offset X = 8, Y = 4 -> Distance = hypot(8, 4).
+        set(&mut f, super::POLAR, "as distance and angle");
+        f.sync_interactive_offset_polar();
+        let r = f.long("Distance").unwrap();
+        assert!((r - 8.0_f64.hypot(4.0)).abs() < 1e-4);
+
+        // Edit Polar Distance = 10, Angle = 90 -> desired = (0, 10) -> delta = (-3, +6).
+        set(&mut f, "Distance", "10");
+        set(&mut f, "Angle (90° is down)", "90");
+        let (edit_polar, _) = f.edit().unwrap();
+        assert_eq!(edit_polar, Edit::Move { ids: vec![10, 20], delta: [-3.0, 6.0] });
+
+        // Toggle back to Cartesian -> reflects (0, 10).
+        set(&mut f, super::POLAR, "along X and Y");
+        f.sync_interactive_offset_polar();
+        assert_eq!(f.typed("Offset X").unwrap(), "0 mm");
+        assert_eq!(f.typed("Offset Y").unwrap(), "10 mm");
+
+        // Zero-drift Polar toggle and untouched Apply on non-exact hypotenuses in BOTH mm and mils modes.
+        for unit in [LengthUnit::Mm, LengthUnit::Mil, LengthUnit::In] {
+            for orig in [[1.0, 66.0], [200.0, 100.0], [300.0, 400.0]] {
+                let mut g = blank(Kind::InteractiveOffset);
+                g.interactive_offset = super::super::interactive_offset::InteractiveOffsetState::new(vec![1], orig, false, unit);
+                g.lay_out(&[]);
+                // Untouched Cartesian Apply is a no-op (0 nm drift).
+                assert_eq!(g.edit().unwrap().0, Edit::Move { ids: vec![], delta: [0.0, 0.0] });
+                set(&mut g, super::POLAR, "as distance and angle");
+                g.sync_interactive_offset_polar();
+                // Untouched Polar Apply is a no-op (0 nm drift).
+                assert_eq!(g.edit().unwrap().0, Edit::Move { ids: vec![], delta: [0.0, 0.0] }, "untouched polar apply drifted for {orig:?} unit={unit:?}");
+                // Toggling back to Cartesian preserves exact original nm.
+                set(&mut g, super::POLAR, "along X and Y");
+                g.sync_interactive_offset_polar();
+                assert_eq!(g.edit().unwrap().0, Edit::Move { ids: vec![], delta: [0.0, 0.0] });
+            }
+        }
+
+        // Mils mode: bare "100" -> 2.54 mm, "100 + 1mm" -> 3.54 mm, explicit "100mm" -> 100 mm.
+        let mut m = blank(Kind::InteractiveOffset);
+        m.interactive_offset = super::super::interactive_offset::InteractiveOffsetState::new(vec![5], [0.0, 0.0], false, LengthUnit::Mil);
+        m.lay_out(&[]);
+        set(&mut m, "Offset X", "100");
+        assert_eq!(m.edit().unwrap().0, Edit::Move { ids: vec![5], delta: [2.54, 0.0] });
+        set(&mut m, "Offset X", "100 + 1mm");
+        assert_eq!(m.edit().unwrap().0, Edit::Move { ids: vec![5], delta: [3.54, 0.0] });
+        set(&mut m, "Offset X", "100mm");
+        assert_eq!(m.edit().unwrap().0, Edit::Move { ids: vec![5], delta: [100.0, 0.0] });
+
+        // Control: item (13, 14), ref (10, 10) -> original (3, 4), desired polar 5 mm @ 90° -> move (-3, +1).
+        let mut h = blank(Kind::InteractiveOffset);
+        h.interactive_offset = super::super::interactive_offset::InteractiveOffsetState::new(vec![7], [3.0, 4.0], false, LengthUnit::Mm);
+        h.lay_out(&[]);
+        set(&mut h, super::POLAR, "as distance and angle");
+        h.sync_interactive_offset_polar();
+        set(&mut h, "Distance", "5");
+        set(&mut h, "Angle (90° is down)", "90");
+        let (edit_h, _) = h.edit().unwrap();
+        assert_eq!(edit_h, Edit::Move { ids: vec![7], delta: [-3.0, 1.0] });
+    }
+
+    #[test]
+    fn move_relative_and_array_honor_mils_mode_defaults() {
+        let mils_form = |kind: Kind| {
+            let mut f = form(kind);
+            f.unit = LengthUnit::Mil;
+            f.fields.clear();
+            f.lay_out(&[]);
+            f
+        };
+        // Move Exactly in mils: bare "100" -> 2.54 mm, "100 + 1mm" -> 3.54 mm.
+        let mut mv = mils_form(Kind::Move);
+        set(&mut mv, "Move X", "100");
+        set(&mut mv, "Move Y", "100 + 1mm");
+        let (moves, _, _) = parts(&mv);
+        assert_eq!(moves[0].1.delta, [2.54, 3.54]);
+
+        // Position Relative in mils: bare "100" -> 2.54 mm from origin (0, 0).
+        let mut rel = mils_form(Kind::Relative);
+        set(&mut rel, "Offset X", "100");
+        set(&mut rel, "Offset Y", "0");
+        let (moves, _, _) = parts(&rel);
+        // Lead R2 is at (10, 10); target is (2.54, 0) -> delta = (-7.46, -10).
+        assert_eq!(moves[0].1.delta, [-7.46, -10.0]);
+
+        // Create Array in mils: initial spacing shows "100 mil", bare "50" -> 1.27 mm.
+        let mut arr = mils_form(Kind::Array);
+        assert_eq!(arr.typed("Column spacing").unwrap(), "100 mil");
+        set(&mut arr, "Columns", "2");
+        set(&mut arr, "Rows", "1");
+        set(&mut arr, "Column spacing", "50");
+        let (_, copies, _) = parts(&arr);
+        assert_eq!(copies[0].1.delta, [1.27, 0.0]);
     }
 }

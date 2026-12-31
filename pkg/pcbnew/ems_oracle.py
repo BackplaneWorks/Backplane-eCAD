@@ -1,11 +1,12 @@
 """KiCad's field simulator against ours: the same boards, the same random requests to its api-server.
 
-  ems_oracle.py PROBE BOARD.kicad_pcb ... [--seed N] [--rounds N] [--runs N] [--jobs N] [--steps N] [--budget SECONDS] [--card] [--sabotage]
+  ems_oracle.py PROBE BOARD.kicad_pcb ... [--seed N] [--rounds N] [--runs N] [--jobs N] [--steps N] [--budget SECONDS] [--card] [--small] [--sabotage]
 
 PROBE is `blood build drc_probe.check.main`. Boards are copied, never written. Drawings, settings,
 ports, refusals and the file beside the board have to be equal; solved numbers may differ by
 rounding before they are written to Touchstone, and the worst difference is printed. Runs are on the processor (backend cpu); with --card
 they are on a graphics card if both programs find one, the processor otherwise.
+--small solves on coarse grids only: KiCad sends a slow card so much at once that the system takes it for stuck.
 --sabotage spoils our answers and counts how many of them are noticed."""
 import argparse, json, math, os, random, re, struct, subprocess, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -126,6 +127,9 @@ def asks(r, a):
         # Touchstone needs a run too.
         lines = solve or op == "export" and a.runs > 0 and r.random() < .1
         q = {"op": op, "patch": request(r, lines, a.steps, a.card)}
+        if a.small and lines:
+            for k in ("cell_mm", "graded_ratio"): q["patch"].pop(k, None)
+            q["patch"]["density"] = "coarse"
         if q["op"] == "get": q.pop("patch")
         if q["op"] in ("run", "export"):
             q["xml"] = r.choice(["m.xml"] * 40 + ["m.txt", ".xml", ""])
@@ -258,6 +262,7 @@ if __name__ == "__main__":
     for k, v in (("seed", 1), ("rounds", 20), ("runs", 4), ("jobs", 2), ("steps", 700), ("budget", 3600)): ap.add_argument("--" + k, type=int, default=v)
     ap.add_argument("--slack", type=float, default=1e-6)
     ap.add_argument("--card", action="store_true")
+    ap.add_argument("--small", action="store_true")
     ap.add_argument("--sabotage", action="store_true")
     a = ap.parse_args()
     total, refused, solved, failed, worst, caught = 0, 0, 0, 0, 0.0, 0

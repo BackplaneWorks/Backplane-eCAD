@@ -13,10 +13,15 @@ priv struct SizeQuery {
     project: str = "",
     /// The route comes from another layer.
     later: bool = false,
+    /// The kind of via it goes on with (`through`, `blind`, `buried`, `micro`) and its layers, once that is known.
+    via: str = "",
+    via_layers: u64 = 0,
 }
 
 @derive(std.Json)
 priv struct RouteSizes { width: i64, via: i64, drill: i64, pair_width: Option<i64> = .None, pair_gap: Option<i64> = .None,
+    /// The clearance between the two vias of a pair, for a known via.
+    via_gap: Option<i64> = .None,
     /// On a new layer: the least and the greatest width allowed there, and for a pair also the gap.
     /// Sizes of one's own only change when they are outside.
     within: Option<Vec<i64>> = .None }
@@ -84,8 +89,15 @@ priv fn route_sizes(mut b: pcbnew.board.Board,r: pcbnew.rules.Rules,s: SizeQuery
     }
     forget_after(mut b,before)
     push_spot(mut b,.Via,net,s)
-    out.via = std.num.max(via,pinned(pcbnew.rules.find(r,b,.ViaDiameter,i,none,layer)))
-    out.drill = std.num.max(hole,pinned(pcbnew.rules.find(r,b,.HoleSize,i,none,layer)))
+    // A micro via has limits of its own, which its rules hold.
+    let micro = s.via == "micro"
+    out.via = std.num.max(if micro { 0 } else { via },pinned(pcbnew.rules.find(r,b,.ViaDiameter,i,none,layer)))
+    out.drill = std.num.max(if micro { 0 } else { hole },pinned(pcbnew.rules.find(r,b,.HoleSize,i,none,layer)))
+    if !s.mate.is_empty() && !s.via.is_empty() {
+        // KiCad 11: nothing else checks the two vias of a pair against each other.
+        push_spot(mut b,.Via,mate,s)
+        out.via_gap = .Some(std.num.max(clearance,pcbnew.rules.find(r,b,.Clearance,i,i+1,layer).min ?? 0))
+    }
     forget_after(mut b,before)
     .Some(move out)
 }
@@ -94,9 +106,10 @@ priv fn route_sizes(mut b: pcbnew.board.Board,r: pcbnew.rules.Rules,s: SizeQuery
 priv fn push_spot(mut b: pcbnew.board.Board,kind: pcbnew.board.Kind,net: u64,s: SizeQuery) {
     let at = plane(s.at)
     let via = kind == .Via
-    let layers = if via { b.enabled & pcbnew.board.ALL_CU } else { s.layers }
+    let layers = if !via { s.layers } else if s.via_layers != 0 { s.via_layers } else { b.enabled & pcbnew.board.ALL_CU }
+    let sort: pcbnew.board.ViaType = if s.via == "micro" { .Micro } else if s.via == "blind" { .Blind } else if s.via == "buried" { .Buried } else { .Through }
     let id = b.geo.seg(at,at,0)
-    let sub = if via { b.vias.push(pcbnew.board.Via { kind:.Through,drill:0 }); b.vias.len()-1 } else { pcbnew.board.NONE }
+    let sub = if via { b.vias.push(pcbnew.board.Via { kind:sort,drill:0 }); b.vias.len()-1 } else { pcbnew.board.NONE }
     b.items.push(pcbnew.board.Item { kind,uuid:"",net,layers,at,end:at,mid:at,bb:b.geo.prims[id].bb,sub,
         shapes:[pcbnew.board.LayerShape { mask:layers,span:pcbnew.geom.Span { first:id,len:1 } }],ha:at,hb:at,hole:pcbnew.geom.Span {} })
 }

@@ -191,8 +191,7 @@ fn fields_are_picked_moved_turned_hidden_and_set_by_themselves() {
 #[test]
 #[ignore = "KICAD_TEST_SHEETS=a.kicad_sch:b.kicad_sch, Blood engine"]
 fn fields_of_real_sheets_move_and_nothing_else_does() {
-    let sheets = std::env::var("KICAD_TEST_SHEETS").unwrap();
-    for file in sheets.split(':') {
+    for file in crate::test_files::listed("KICAD_TEST_SHEETS").iter().map(String::as_str) {
         let mut doc = Document::open(std::path::Path::new(file)).unwrap();
         let (before, scene) = (doc.text().unwrap(), doc.scene().unwrap());
         let ids: BTreeSet<u64> = scene.pieces.iter().map(|p| p.1).filter(|id| is_sheet_field(*id)).collect();
@@ -218,5 +217,201 @@ fn fields_of_real_sheets_move_and_nothing_else_does() {
             assert!(doc.text().unwrap() == before, "{file}: {said}");
         }
         eprintln!("note: {} of {} fields dragged, {first} are what a click on them takes, slowest {} ms | {file}", by.len(), ids.len(), slowest.as_millis());
+    }
+}
+
+fn sch_dialogs_dir() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/real/sch_dialogs")
+}
+
+/// Side-by-side comparison against released KiCad 17.4 `eeschema` dragging `U1`'s Reference field.
+#[test]
+#[ignore = "requires the real Blood library"]
+fn field_drag_matches_released_kicad174() {
+    let dir = sch_dialogs_dir().join("field_drag");
+    let k174 = parse(&std::fs::read_to_string(dir.join("kicad174.kicad_sch")).unwrap()).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path().join("base.kicad_sch");
+    std::fs::copy(dir.join("in.kicad_sch"), &work).unwrap();
+
+    let mut doc = Document::open(&work).unwrap();
+    let ref_id = fields(&mut doc, "Reference")[0];
+    let was = place_of(&mut doc, ref_id);
+    assert!((was[0] - 100.33).abs() < 1e-6 && (was[1] - 93.98).abs() < 1e-6, "unexpected start: {was:?}");
+
+    doc.apply(&Edit::Drag { ids: vec![ref_id], delta: [5.08, -2.54] }).unwrap();
+    doc.save().unwrap();
+    let ours = parse(&std::fs::read_to_string(&work).unwrap()).unwrap();
+
+    let prop_at = |root: &Sexpr, prop: &str| -> [f64; 3] {
+        let sym = root.items().iter().find(|n| n.key() == "symbol").unwrap();
+        let p = sym.items().iter().find(|n| n.key() == "property" && n.arg(0) == prop).unwrap();
+        let at = p.get("at").unwrap();
+        [at.num(0).unwrap(), at.num(1).unwrap(), at.num(2).unwrap_or(0.)]
+    };
+    for prop in ["Reference", "Value", "Footprint", "Datasheet"] {
+        let a = prop_at(&ours, prop);
+        let b = prop_at(&k174, prop);
+        for i in 0..3 {
+            assert!((a[i] - b[i]).abs() < 1e-6, "{prop}[{i}]: ours={a:?} kicad174={b:?}");
+        }
+    }
+    let sym_at = |root: &Sexpr| root.items().iter().find(|n| n.key() == "symbol").unwrap().xy("at").unwrap();
+    assert_eq!(sym_at(&ours), sym_at(&k174), "symbol body must not move when dragging a field");
+}
+
+/// Side-by-side comparison against released KiCad 17.4 `eeschema` wire self-start from a free pin end in Select mode.
+#[test]
+#[ignore = "requires the real Blood library"]
+fn wire_self_start_matches_released_kicad174() {
+    use crate::editors::tools::{Mode, Mods, Picker, Starts, Tools};
+
+    let dir = sch_dialogs_dir().join("wire_self_start");
+    let k174 = parse(&std::fs::read_to_string(dir.join("kicad174.kicad_sch")).unwrap()).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path().join("base.kicad_sch");
+    std::fs::copy(dir.join("in.kicad_sch"), &work).unwrap();
+
+    let mut doc = Document::open(&work).unwrap();
+    let pin1 = doc.swappable().unwrap().iter().find(|p| p.number == "1").unwrap().clone();
+    let pin_at = pin1.spot.at;
+    let pin_id = pin1.id.unwrap();
+
+    struct SheetPick { pin_id: u64, pin_at: [f64; 2] }
+    impl Picker for SheetPick {
+        fn hit(&mut self, at: [f64; 2]) -> Option<u64> {
+            ((at[0] - self.pin_at[0]).hypot(at[1] - self.pin_at[1]) < 1.0).then_some(self.pin_id)
+        }
+        fn within(&mut self, _: [f64; 4], _: bool) -> Vec<u64> { vec![] }
+        fn connects(&mut self, _at: [f64; 2]) -> bool { false }
+        fn loose_end(&mut self, id: u64, _grabbed: [f64; 2], at: [f64; 2]) -> Option<([f64; 2], Starts)> {
+            (id == self.pin_id && (at[0] - self.pin_at[0]).hypot(at[1] - self.pin_at[1]) < 1.0)
+                .then_some((self.pin_at, Starts::Wire))
+        }
+    }
+
+    let mut pick = SheetPick { pin_id, pin_at };
+    let mut tools = Tools::default();
+    tools.self_starting = true;
+    let none = Mods { shift: false, ctrl: false };
+    assert_eq!(tools.mode(), &Mode::Select);
+
+    // Click Pin 1 free end WITHOUT pressing W: must self-start a wire.
+    tools.moved(pin_at, 0.1);
+    let mut edits = tools.down(pin_at, pin_at, 1, none, &mut pick);
+    edits.extend(tools.up(pin_at, &mut pick));
+    assert_eq!(tools.mode(), &Mode::Wire { bus: false }, "click on free pin end must enter Wire mode");
+
+    // Double-click at (85.09, 100.33) (click 1 adds endpoint, click 2 finishes) to auto-return to Select mode.
+    let end = [85.09, 100.33];
+    tools.moved(end, 0.1);
+    edits.extend(tools.down(end, end, 1, none, &mut pick));
+    edits.extend(tools.up(end, &mut pick));
+    edits.extend(tools.down(end, end, 2, none, &mut pick));
+    edits.extend(tools.up(end, &mut pick));
+    assert_eq!(tools.mode(), &Mode::Select, "self-started wire must return to Select mode after finishing");
+    assert!(!edits.is_empty(), "must emit wire edit");
+
+    for e in &edits {
+        doc.apply(e).unwrap();
+    }
+    doc.save().unwrap();
+    let ours = parse(&std::fs::read_to_string(&work).unwrap()).unwrap();
+
+    let wire_ends = |root: &Sexpr| -> Vec<([f64; 2], [f64; 2])> {
+        let mut out: Vec<_> = root.items().iter().filter(|n| n.key() == "wire").map(|w| {
+            let pts = w.get("pts").unwrap();
+            let a = [pts.items()[1].num(0).unwrap(), pts.items()[1].num(1).unwrap()];
+            let b = [pts.items()[2].num(0).unwrap(), pts.items()[2].num(1).unwrap()];
+            if (a[0], a[1]) <= (b[0], b[1]) { (a, b) } else { (b, a) }
+        }).collect();
+        out.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap());
+        out
+    };
+    let a = wire_ends(&ours);
+    let b = wire_ends(&k174);
+    assert_eq!(a.len(), b.len(), "wire count: ours={a:?} kicad174={b:?}");
+    for (wa, wb) in a.iter().zip(b.iter()) {
+        for (pa, pb) in [wa.0, wa.1].into_iter().zip([wb.0, wb.1]) {
+            assert!((pa[0] - pb[0]).abs() < 1e-6 && (pa[1] - pb[1]).abs() < 1e-6, "ours={a:?} kicad174={b:?}");
+        }
+    }
+}
+
+/// Side-by-side comparison against released KiCad 17.4 `eeschema` Pin Helpers (all 5: No Connect, Net Label,
+/// Hierarchical Label, Global Label, and Wire) on Pin 1 (`IN`, input) of `Test:U`.
+#[test]
+#[ignore = "requires the real Blood library"]
+fn pin_helpers_match_released_kicad174() {
+    use crate::editors::tools::{LabelKind, PutOn};
+
+    let dir = sch_dialogs_dir().join("pin_helpers");
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path().join("base.kicad_sch");
+    std::fs::copy(dir.join("in.kicad_sch"), &work).unwrap();
+
+    let mut doc = Document::open(&work).unwrap();
+    let spot = doc.swappable().unwrap().iter().find(|p| p.number == "1").unwrap().spot.clone();
+
+    // 1. No Connect
+    {
+        let k174 = parse(&std::fs::read_to_string(dir.join("kicad174_nc.kicad_sch")).unwrap()).unwrap();
+        doc.apply(&Edit::PutOn { spots: vec![spot.clone()], what: PutOn::NoConnects }).unwrap();
+        let ours = parse(&doc.text().unwrap()).unwrap();
+        let nc = |r: &Sexpr| r.items().iter().find(|n| n.key() == "no_connect").unwrap().xy("at").unwrap();
+        let (a, b) = (nc(&ours), nc(&k174));
+        assert!((a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6, "nc: ours={a:?} kicad174={b:?}");
+        doc.undo().unwrap();
+    }
+
+    // 2-4. Net Label, Hierarchical Label, Global Label
+    for (fname, key, kind) in [
+        ("kicad174_label.kicad_sch", "label", LabelKind::Local),
+        ("kicad174_hlabel.kicad_sch", "hierarchical_label", LabelKind::Hier),
+        ("kicad174_glabel.kicad_sch", "global_label", LabelKind::Global),
+    ] {
+        let k174 = parse(&std::fs::read_to_string(dir.join(fname)).unwrap()).unwrap();
+        doc.apply(&Edit::PutOn { spots: vec![spot.clone()], what: PutOn::Labels(kind) }).unwrap();
+        let ours = parse(&doc.text().unwrap()).unwrap();
+        let extract = |r: &Sexpr| {
+            let n = r.items().iter().find(|n| n.key() == key).unwrap();
+            let at = n.get("at").unwrap();
+            let just: Vec<String> = n.get("effects").and_then(|e| e.get("justify"))
+                .map(|j| j.items().iter().skip(1).map(|x| x.text()).collect())
+                .unwrap_or_default();
+            (
+                n.arg(0),
+                n.get("shape").map(|s| s.arg(0)),
+                [at.num(0).unwrap(), at.num(1).unwrap(), at.num(2).unwrap_or(0.)],
+                just,
+            )
+        };
+        let (a, b) = (extract(&ours), extract(&k174));
+        assert_eq!(a.0, b.0, "{key} text: ours={a:?} kicad174={b:?}");
+        assert_eq!(a.1, b.1, "{key} shape: ours={a:?} kicad174={b:?}");
+        for i in 0..3 {
+            assert!((a.2[i] - b.2[i]).abs() < 1e-6, "{key} at[{i}]: ours={a:?} kicad174={b:?}");
+        }
+        assert_eq!(a.3, b.3, "{key} justify: ours={a:?} kicad174={b:?}");
+        doc.undo().unwrap();
+    }
+
+    // 5. Wire (1 grid step = 1.27 mm along away = [-1, 0])
+    {
+        let k174 = parse(&std::fs::read_to_string(dir.join("kicad174_wire.kicad_sch")).unwrap()).unwrap();
+        doc.apply(&Edit::PutOn { spots: vec![spot], what: PutOn::Wires { delta: [0., 0.], step: 1.27 } }).unwrap();
+        let ours = parse(&doc.text().unwrap()).unwrap();
+        let wire_pts = |r: &Sexpr| {
+            let w = r.items().iter().find(|n| n.key() == "wire").unwrap();
+            let pts = w.get("pts").unwrap();
+            let a = [pts.items()[1].num(0).unwrap(), pts.items()[1].num(1).unwrap()];
+            let b = [pts.items()[2].num(0).unwrap(), pts.items()[2].num(1).unwrap()];
+            if (a[0], a[1]) <= (b[0], b[1]) { [a, b] } else { [b, a] }
+        };
+        let (a, b) = (wire_pts(&ours), wire_pts(&k174));
+        for i in 0..2 {
+            assert!((a[i][0] - b[i][0]).abs() < 1e-6 && (a[i][1] - b[i][1]).abs() < 1e-6, "wire: ours={a:?} kicad174={b:?}");
+        }
+        doc.undo().unwrap();
     }
 }

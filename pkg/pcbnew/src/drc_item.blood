@@ -175,7 +175,7 @@ pub fn marker_layer(b: pcbnew.board.Board, v: Violation) -> u64 {
             if k != .Pad && k != .Via { return 64 }
             if plain(b, v.items[1]) { 0 } else { v.layer }
         }
-        "annular_width" => if plain(b, i) { 0 } else { v.layer }
+        "annular_width" => v.layer
         "items_not_allowed" => if it.kind is .Pad | .Via | .Zone && it.layers & (it.layers - 1) != 0 { 64 } else { v.layer }
         "via_dangling" | "microvia_crosses_core" | "microvia_spans_dielectrics" | "microvia_stack_not_filled" | "microvia_stack_depth" | "malformed_microvia_stack_span" => {
             if it.kind == .Via { pcbnew.board.stack_layer(b, pcbnew.parts.span_of(b, i).0) } else { v.layer }

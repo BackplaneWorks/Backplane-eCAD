@@ -13,7 +13,7 @@ import concurrent.futures, difflib, os, random, re, struct, subprocess, sys, tem
 from collections import Counter
 from pathlib import Path
 
-KICAD = os.environ.get("KICAD", str(Path.home() / ".backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli"))
+KICAD = os.environ.get("KICAD", str(Path.home() / ".backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5/bin/kicad-cli"))
 MARK = bytes.fromhex("ffe45c39")
 
 

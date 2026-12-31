@@ -77,7 +77,8 @@ impl Doc {
         let (mut middle, mut tracks) = (false, vec![]);
         for i in hits {
             let t = self.items[i as usize];
-            if t.net_len == 0 || self.text_at(t.net_off, t.net_len)? != start.net {
+            // One without a net goes on from those without.
+            if self.text_at(t.net_off, t.net_len)? != start.net {
                 continue;
             }
             match t.kind {

@@ -58,6 +58,8 @@ pub const FLAG_BACKGROUND: u32 = 2048
 pub const FLAG_OUTLINE: u32 = 4096
 @export("KB_FLAG_LOCKED")
 pub const FLAG_LOCKED: u32 = 8192
+@export("KB_FLAG_JUMPERS")
+pub const FLAG_JUMPERS: u32 = 16384
 
 @export("KB_ITEM_FOOTPRINT")
 pub const ITEM_FOOTPRINT: u32 = 1
@@ -77,6 +79,8 @@ pub const ITEM_TEXT: u32 = 7
 pub const ITEM_DIMENSION: u32 = 8
 @export("KB_ITEM_GROUP")
 pub const ITEM_GROUP: u32 = 9
+@export("KB_ITEM_STITCHING")
+pub const ITEM_STITCHING: u32 = 10
 @export("KB_ITEM_SYMBOL")
 pub const ITEM_SYMBOL: u32 = 20
 @export("KB_ITEM_PIN")
@@ -104,6 +108,8 @@ pub const ITEM_IMAGE: u32 = 30
 pub const LAYER_HOLE: i32 = 1000
 @export("KB_LAYER_ZONE_OUTLINE")
 pub const LAYER_ZONE_OUTLINE: i32 = 1001
+@export("KB_LAYER_STITCHING")
+pub const LAYER_STITCHING: i32 = 1002
 @export("KB_LAYER_WIRE")
 pub const LAYER_WIRE: i32 = 2000
 @export("KB_LAYER_BUS")
@@ -168,6 +174,7 @@ test "exported values match the scene" {
     assert FLAG_BACKGROUND == kicad_scene.BACKGROUND
     assert FLAG_OUTLINE == kicad_scene.OUTLINE
     assert FLAG_LOCKED == kicad_scene.LOCKED
+    assert FLAG_JUMPERS == kicad_scene.JUMPERS
     assert ITEM_FOOTPRINT == kicad_scene.FOOTPRINT
     assert ITEM_PAD == kicad_scene.PAD
     assert ITEM_TRACK == kicad_scene.TRACK
@@ -177,6 +184,7 @@ test "exported values match the scene" {
     assert ITEM_TEXT == kicad_scene.TEXT_ITEM
     assert ITEM_DIMENSION == kicad_scene.DIMENSION
     assert ITEM_GROUP == kicad_scene.GROUP
+    assert ITEM_STITCHING == kicad_scene.STITCHING
     assert ITEM_SYMBOL == kicad_scene.SYMBOL
     assert ITEM_PIN == kicad_scene.PIN
     assert ITEM_WIRE == kicad_scene.WIRE
@@ -190,6 +198,7 @@ test "exported values match the scene" {
     assert ITEM_IMAGE == kicad_scene.IMAGE
     assert LAYER_HOLE == kicad_scene.L_HOLE
     assert LAYER_ZONE_OUTLINE == kicad_scene.L_ZONE_OUTLINE
+    assert LAYER_STITCHING == kicad_scene.L_STITCHING
     assert LAYER_WIRE == kicad_scene.L_WIRE
     assert LAYER_BUS == kicad_scene.L_BUS
     assert LAYER_JUNCTION == kicad_scene.L_JUNCTION

@@ -1711,7 +1711,7 @@ Optional arguments:
   -b, --black-and-white        Black and white only 
   -e, --exclude-drawing-sheet  No drawing sheet 
   --default-font               Default font name [nargs=0..1] [default: ""]
-  --draw-hop-over              Wire and bus hop-overs now follow schematic settings by default 
+  --draw-hop-over              Draw hop-overs at wire and bus crossings 
   --pages                      List of page numbers separated by comma to print, blank or unspecified is equivalent to all pages [nargs=0..1] [default: ""]
 "### }
     if cmd == "sch export hpgl" { return r###"Usage: export hpgl [--help] [--output OUTPUT_DIR] [--drawing-sheet SHEET_PATH] [--define-var KEY=VALUE]... [--variant VAR]... [--theme THEME_NAME] [--black-and-white] [--exclude-drawing-sheet] [--default-font VAR] [--draw-hop-over] [--pages PAGE_LIST] [--pen-size PEN_SIZE] [--origin ORIGIN] INPUT_FILE
@@ -1734,7 +1734,7 @@ Optional arguments:
   -b, --black-and-white        Black and white only 
   -e, --exclude-drawing-sheet  No drawing sheet 
   --default-font               Default font name [nargs=0..1] [default: ""]
-  --draw-hop-over              Wire and bus hop-overs now follow schematic settings by default 
+  --draw-hop-over              Draw hop-overs at wire and bus crossings 
   --pages                      List of page numbers separated by comma to print, blank or unspecified is equivalent to all pages [nargs=0..1] [default: ""]
   -p, --pen-size               Deprecated.  Has no effect. [nargs=0..1] [default: 0.5]
   -r, --origin                 Deprecated.  Has no effect. [nargs=0..1] [default: 1]
@@ -1774,7 +1774,7 @@ Optional arguments:
   -b, --black-and-white             Black and white only 
   -e, --exclude-drawing-sheet       No drawing sheet 
   --default-font                    Default font name [nargs=0..1] [default: ""]
-  --draw-hop-over                   Wire and bus hop-overs now follow schematic settings by default 
+  --draw-hop-over                   Draw hop-overs at wire and bus crossings 
   --exclude-pdf-property-popups     Do not generate property popups in PDF 
   --exclude-pdf-hierarchical-links  Do not generate clickable links for hierarchical elements in PDF 
   --exclude-pdf-metadata            Do not generate PDF metadata from AUTHOR and SUBJECT variables 
@@ -1801,7 +1801,7 @@ Optional arguments:
   -b, --black-and-white        Black and white only 
   -e, --exclude-drawing-sheet  No drawing sheet 
   --default-font               Default font name [nargs=0..1] [default: ""]
-  --draw-hop-over              Wire and bus hop-overs now follow schematic settings by default 
+  --draw-hop-over              Draw hop-overs at wire and bus crossings 
   -n, --no-background-color    Avoid setting a background color (regardless of theme) 
   --dpi                        Resolution in dots per inch (default 300) [nargs=0..1] [default: 300]
   --no-antialias               Disable anti-aliasing 
@@ -1827,7 +1827,7 @@ Optional arguments:
   -b, --black-and-white        Black and white only 
   -e, --exclude-drawing-sheet  No drawing sheet 
   --default-font               Default font name [nargs=0..1] [default: ""]
-  --draw-hop-over              Wire and bus hop-overs now follow schematic settings by default 
+  --draw-hop-over              Draw hop-overs at wire and bus crossings 
   -n, --no-background-color    Avoid setting a background color (regardless of theme) 
   --pages                      List of page numbers separated by comma to print, blank or unspecified is equivalent to all pages [nargs=0..1] [default: ""]
 "### }
@@ -1862,7 +1862,7 @@ Optional arguments:
   -b, --black-and-white        Black and white only 
   -e, --exclude-drawing-sheet  No drawing sheet 
   --default-font               Default font name [nargs=0..1] [default: ""]
-  --draw-hop-over              Wire and bus hop-overs now follow schematic settings by default 
+  --draw-hop-over              Draw hop-overs at wire and bus crossings 
   -n, --no-background-color    Avoid setting a background color (regardless of theme) 
   --pages                      List of page numbers separated by comma to print, blank or unspecified is equivalent to all pages [nargs=0..1] [default: ""]
 "### }

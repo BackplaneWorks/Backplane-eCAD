@@ -9,7 +9,7 @@ import json, os, re, shutil, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-KICAD = Path(os.environ.get("KICAD_CLI") or Path.home() / ".backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli")
+KICAD = Path(os.environ.get("KICAD_CLI") or Path.home() / ".backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5/bin/kicad-cli")
 ROOT = Path(__file__).resolve().parents[2]
 SRC = next(p for p in (Path(os.environ.get("KICAD_SRC", "/nonexistent")), ROOT / ".ref/Backplane_KiCad", ROOT.parents[1] / ".ref/Backplane_KiCad") if p.is_dir())
 QA = SRC / "qa/data"

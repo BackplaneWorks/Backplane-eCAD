@@ -270,7 +270,9 @@ priv fn allegro_files(model: eeschema.erc.Model, more: Extras, path: str, now: s
     }
 
     let o = std.bytes.Bytes.with_capacity(65536)
-    o.push_str("(NETLIST)\n(Source: $path)\n(Date: $now)\n$$PACKAGES\n")
+    // Only the header shows the native path. Room names use the file stem.
+    let shown_source = if std.os.windows() { path.replace("/", "\\") } else { path.clone() }
+    o.push_str("(NETLIST)\n(Source: $shown_source)\n(Date: $now)\n$$PACKAGES\n")
     let names = lines.keys()
     names.sort_by { a, b => a.cmp(b) }
     for n in names { o.push_str(lines.lookup(n) ?? "") }

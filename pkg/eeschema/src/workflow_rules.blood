@@ -289,7 +289,7 @@ fn Rules.reply(r: Rules) -> RulesReply {
 }
 
 fn project_file(path: str, texts: Map<str, str>) -> (str, str) needs { std.sys.Fs } fails { Refused } {
-    let top = std.path.normalize(path)
+    let top = kicad_sexpr.normalize_file(path)
     if text_of(top, texts) is .None { fail no("cannot read '$top'") }
     let dir = std.path.parent(top) catch { _ => "." }
     let pro = "$dir/${stem(top)}.kicad_pro"

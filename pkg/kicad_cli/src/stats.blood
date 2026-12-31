@@ -360,7 +360,7 @@ pub fn format_json(date: str, d: StatsData, names: [str], project: str, board_na
     let o = std.bytes.Bytes.with_capacity(4096)
     o.push_str("{\n  \"metadata\": {\n")
     o.push_str("    \"date\": \"$date\",\n")
-    o.push_str("    \"generator\": \"KiCad 10.99.0-bp.17.4\",\n")
+    o.push_str("    \"generator\": \"KiCad ${kicad_cli.release.VERSION}\",\n")
     o.push_str("    \"project\": ${std.json.encode(project)},\n")
     o.push_str("    \"board_name\": ${std.json.encode(board_name)}\n  },\n")
     o.push_str("  \"board\": {\n")

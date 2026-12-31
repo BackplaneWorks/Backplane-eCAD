@@ -112,19 +112,29 @@ priv fn select_track_rows(move found: Vec<Violation>, s: State, b: pcbnew.board.
     while k < rows.len() {
         let first = rows[k]
         k += 1
-        let best = first
-        while k < rows.len() && rows[k].layer == first.layer && rows[k].owner == first.owner {
-            let next = rows[k]
-            k += 1
-            if layer != first.layer {
-                layer = first.layer
-                ranks = track_ranks(s,b,layer)
+        let from = k - 1
+        while k < rows.len() && rows[k].layer == first.layer && rows[k].owner == first.owner { k += 1 }
+        if k == from + 1 { continue }
+        if layer != first.layer {
+            layer = first.layer
+            ranks = track_ranks(s,b,layer)
+        }
+        // The first clash of copper ends the search. A hole that is too near does not.
+        let best = NONE
+        let at = NONE
+        let places: Vec<u64> = []
+        for n in from..k {
+            let place = first_leaf(ranks,s,b,rows[n])
+            places.push(place)
+            if found[rows[n].index].kind != "hole_clearance" && (best == NONE || place < at) {
+                best = n
+                at = place
             }
-            let replace = first_leaf(ranks,s,b,next) < first_leaf(ranks,s,b,best)
-            if replace {
-                drop_row.insert(best.index,true)
-                best = next
-            } else { drop_row.insert(next.index,true) }
+        }
+        if best == NONE { continue }
+        for n in from..k {
+            let hole = found[rows[n].index].kind == "hole_clearance"
+            if n != best && !(hole && places[n-from] < at) { drop_row.insert(rows[n].index,true) }
         }
     }
     if drop_row.is_empty() { return move found }

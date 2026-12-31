@@ -239,7 +239,8 @@ impl Doc {
     }
 
     /// Take hold of footprints, or of vias, tracks and footprints together. `None` for anything else.
-    pub(in super::super) fn hold_block(&mut self, ids: &[u64], at: XY) -> R<Option<Held>> {
+    /// Tracks that follow with one end are bent at 45 degrees, or left at any angle where `free`.
+    pub(in super::super) fn hold_block(&mut self, ids: &[u64], at: XY, free: bool) -> R<Option<Held>> {
         // Texts of footprints go along without holding anything.
         let ids = &self.split_pieces(ids)?.1[..];
         if self.kind != KB_DOC_BOARD || ids.is_empty() {
@@ -415,7 +416,7 @@ impl Doc {
             None => None,
         };
         let block = Block { at, moved, goes, solid, lines, drawn, gaps: RefCell::default(), stays, rigid };
-        Ok(Some(Held { net, runs, grip: Grip::Block(block), own, gaps: HashMap::new(), free: false, stack: false, trail: vec![], pair: Pair::AsPicked }))
+        Ok(Some(Held { net, runs, grip: Grip::Block(block), own, gaps: HashMap::new(), free, stack: false, trail: vec![], pair: Pair::AsPicked }))
     }
     fn drawn(&self) -> R<Drawn> {
         let prims = read(1 << 16, |p, n, want| unsafe { api().kb_scene_prims(self.h, p, n, want) })?;
@@ -497,7 +498,7 @@ impl Doc {
             let (t, id) = (self.items[i as usize], self.ids[i as usize]);
             // Pours make room by themselves; an area without a net may be one that keeps tracks out.
             let counts = match t.kind {
-                KB_ITEM_FOOTPRINT | KB_ITEM_GROUP | KB_ITEM_DIMENSION => false,
+                KB_ITEM_FOOTPRINT | KB_ITEM_GROUP | KB_ITEM_DIMENSION | KB_ITEM_STITCHING => false,
                 KB_ITEM_ZONE => t.net_len == 0,
                 _ => true,
             };
@@ -731,8 +732,8 @@ impl Doc {
         Ok(Dragged { aim: to, to, runs, clear, ..Dragged::default() })
     }
     /// Write it, with or without room.
-    pub(in super::super) fn drag_block(&mut self, ids: &[u64], delta: XY) -> R<Option<Batch>> {
-        let Some(held) = self.hold_block(ids, [0.; 2])? else { return Ok(None) };
+    pub(in super::super) fn drag_block(&mut self, ids: &[u64], delta: XY, free: bool) -> R<Option<Batch>> {
+        let Some(held) = self.hold_block(ids, [0.; 2], free)? else { return Ok(None) };
         let Grip::Block(block) = &held.grip else { return Ok(None) };
         let lead = self.block_lead(&held, block, nm(delta), Way::Free)?;
         let mut batch = Batch::default();

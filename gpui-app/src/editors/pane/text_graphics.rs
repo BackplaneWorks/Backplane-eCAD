@@ -163,6 +163,20 @@ pub(super) struct Ink {
     /// What pressing Apply does, in words, worked out when something changed.
     outcome: Option<Result<String, String>>,
 }
+#[cfg(test)]
+impl Ink {
+    pub(super) fn seed_board_tree(&mut self, tree: &mut Sexpr, defaults: serde_json::Value) {
+        self.defaults = defaults;
+        let manner = Manner::of(tree, true);
+        self.manners = vec![manner];
+        self.things.clear();
+        for item in tree.items_mut() {
+            visit(item, true, &mut |about, node| {
+                self.things.push(Thing { about, node: node.clone(), file: 0 });
+            });
+        }
+    }
+}
 
 impl Form {
     pub(super) fn outcome(&self) -> Result<String, String> {
@@ -186,9 +200,11 @@ impl Form {
             Kind::Pad => self.settle_pad(),
             Kind::Outset => self.ink.outcome = Some(self.outset_outcome()),
             Kind::Options => self.ink.outcome = Some(self.options_said()),
+            Kind::SelectColumns => self.ink.outcome = Some(Ok(self.select_columns_said())),
             Kind::Matching => self.ink.outcome = Some(Ok(self.settle_matching())),
             Kind::Grids => self.ink.outcome = Some(self.grids_said()),
             Kind::Pairs => self.ink.outcome = Some(self.pairs_said()),
+            Kind::FilterItems => self.ink.outcome = Some(Ok(self.filter_said())),
             Kind::Special => self.ink.outcome = Some(Ok(self.special_said())),
             Kind::PushPad => self.ink.outcome = Some(Ok(self.push_pad_said())),
             Kind::SwapPadNets | Kind::SwapGateNets => self.ink.outcome = Some(Ok(self.swap_pad_nets_said())),
@@ -298,7 +314,16 @@ impl Form {
             None => Ok(None),
             Some(_) => self.long(name).and_then(|v| match v {
                 v if v == 0. && least == 0. || (least.max(0.001)..=250.).contains(&v) => Ok(Some(v)),
-                _ => Err(format!("{name} goes from {} to 250 mm", mm(least))),
+                _ if least == 0. => Err(format!(
+                    "{name} is 0 or from {} to {}",
+                    tool_options::shown(0.001, self.unit),
+                    tool_options::shown(250., self.unit),
+                )),
+                _ => Err(format!(
+                    "{name} goes from {} to {}",
+                    tool_options::shown(least, self.unit),
+                    tool_options::shown(250., self.unit),
+                )),
             }),
         };
         let yes = |name: &str| self.chosen(name).map(|v| v == "yes");
@@ -382,7 +407,7 @@ impl Form {
         }
     }
     /// The top-level items of a file as they are to be written.
-    fn inked(&self, tree: &mut Sexpr, file: usize) -> Result<Vec<Sexpr>, String> {
+    pub(super) fn inked(&self, tree: &mut Sexpr, file: usize) -> Result<Vec<Sexpr>, String> {
         let (style, manner) = (self.style()?, Manner::of(tree, self.is_board()));
         let mut out = vec![];
         for item in tree.items_mut() {
@@ -490,6 +515,7 @@ impl KicadBloodPane {
             }
         }
         self.settle_own();
+        self.settle_generators();
         if let Some(form) = self.bulk.as_mut() {
             form.settle();
         }
@@ -561,13 +587,13 @@ impl KicadBloodPane {
         }
         if board {
             let project = std::fs::read(path.with_extension("kicad_pro")).unwrap_or_default();
-            let project: serde_json::Value = serde_json::from_slice(&project).unwrap_or_default();
+            let project = crate::engine::jsonc::parse(&project).unwrap_or_default();
             ink.defaults = project["board"]["design_settings"]["defaults"].clone();
         }
         if board && let Some((_, tree)) = files.first() {
             ink.centres = std::rc::Rc::new(self.footprint_middles(tree)?);
         }
-        let mut form = Form { ink, ..Form::new(Kind::Ink, path, revision) };
+        let mut form = Form { ink, unit: self.ui.status_bar.unit(), ..Form::new(Kind::Ink, path, revision) };
         form.lay_out_ink(&layers);
         self.bulk = Some(form);
         Ok(())

@@ -126,6 +126,14 @@ fn describe_command(command: Command, kind: KeyKind) -> (&'static str, &'static 
         EditReference => ("Editing", "Edit Reference"),
         EditValue => ("Editing", "Edit Value"),
         EditFootprint => ("Editing", "Edit Footprint Field"),
+        EditInEditor => (
+            "Editing",
+            if kind == KeyKind::Schematic {
+                "Edit Symbol in Symbol Editor"
+            } else {
+                "Edit Footprint in Footprint Editor"
+            },
+        ),
         EditInLibrary => (
             "Editing",
             if kind == KeyKind::Schematic {
@@ -148,6 +156,7 @@ fn describe_command(command: Command, kind: KeyKind) -> (&'static str, &'static 
         SaveAs => ("File", "Save As"),
         SaveCopy => ("File", "Save Copy As"),
         Revert => ("File", "Revert to Saved"),
+        UpgradeFormat => ("File", "Upgrade File Format"),
         Print => ("File", "Print"),
         Export => ("File", "Export"),
         ImportGraphics => ("File", "Import Graphics"),
@@ -224,8 +233,23 @@ fn describe_command(command: Command, kind: KeyKind) -> (&'static str, &'static 
         StackHere => ("Routing", "Place Microvia Stack Here"),
         StackPlace => ("Routing", "Place Microvia Stack"),
         StackFrom => ("Routing", "Microvia Stack from Selection"),
+        StitchArea => ("Routing", "Draw Via Stitching Area"),
+        StitchExclude => ("Routing", "Exclude Via from Stitching"),
+        StitchClear => ("Routing", "Clear Via Stitching Exclusions"),
+        RebuildAll => ("Routing", "Rebuild All Generators"),
+        RebuildTuning => ("Routing", "Update All Tuning Patterns"),
+        TerminalPad { second: false } => ("Routing", "Set as Terminal Pad A of Net Chain"),
+        TerminalPad { second: true } => ("Routing", "Set as Terminal Pad B of Net Chain"),
+        RebuildSelected => ("Routing", "Rebuild Selected Generators"),
         Posture => ("Routing", "Switch Track Posture"),
         StartingWidth => ("Routing", "Toggle Track Width from Start"),
+        FirstKey => ("Editing", "First Hotkey Selects Tool"),
+        SquarePads => ("Routing", "Orthogonal Pad Entry/Exit"),
+        ViaSpan(_) => ("Routing", "Via Span on Layer Change: Next Mode"),
+        SpreadTracks => ("Routing", "Spread Tracks"),
+        SpreadDistance(None) => ("Routing", "Set Spreading Distance"),
+        SpreadDistance(Some(true)) => ("Routing", "Increase Spreading Distance"),
+        SpreadDistance(Some(false)) => ("Routing", "Decrease Spreading Distance"),
         LineMode(_) => ("Drawing & Placement", "Cycle Line Angle Mode"),
         ArcMode(_) => ("Drawing & Placement", "Cycle Arc Edit Mode"),
         DrawArcs(_) => ("Drawing & Placement", "Cycle Arc Drawing Mode"),
@@ -244,6 +268,8 @@ fn describe_command(command: Command, kind: KeyKind) -> (&'static str, &'static 
         RouteSelected(Taking::Near) => ("Routing", "Route Selected (Nearest)"),
         RouteSelected(Taking::Far) => ("Routing", "Route Selected (Farthest)"),
         RouteSelected(Taking::Alone) => ("Routing", "Route Selected (Single)"),
+        SketchRoute => ("Routing", "Sketch Route"),
+        SketchSelected => ("Routing", "Autoroute Selected"),
         OptimizeTracks => ("Routing", "Optimize Selected Tracks"),
         Unroute => ("Routing", "Unroute Selection"),
         WidthNext => ("Routing", "Next Track Width"),
@@ -329,6 +355,8 @@ fn describe_command(command: Command, kind: KeyKind) -> (&'static str, &'static 
         GridNext => ("View", "Next Grid"),
         GridPrevious => ("View", "Previous Grid"),
         ToggleGridOverrides => ("View", "Toggle Grid Overrides"),
+        Search => ("View", "Search Panel"),
+        ToggleSmartGuides => ("View", "Toggle Smart Guides"),
         GridFast1 => ("View", "Grid Fast Switching 1"),
         GridFast2 => ("View", "Grid Fast Switching 2"),
         GridFastCycle => ("View", "Cycle Fast Grid"),
@@ -364,6 +392,8 @@ fn describe_command(command: Command, kind: KeyKind) -> (&'static str, &'static 
         SplitRight => ("Window & Panes", "Split Pane Right"),
         SplitDown => ("Window & Panes", "Split Pane Down"),
         Beside(_) => ("Window & Panes", "Open Partner Editor Beside"),
+        NewWindow => ("Window & Panes", "Open in New Window"),
+        InWindow(_) => ("Window & Panes", "Open Partner Editor in New Window"),
         ClosePane => ("Window & Panes", "Close Split Pane"),
         NextPane => ("Window & Panes", "Focus Next Pane"),
         NextTab => ("Window & Panes", "Next Tab"),
@@ -571,7 +601,7 @@ pub(super) fn build_hotkeys_pages(active: EditorMode) -> Vec<Page> {
 /// Build the read-only About modal pages (`common.SuiteControl.about`).
 pub(super) fn build_about_pages() -> Vec<Page> {
     let lines = vec![
-        (LineKind::Head, "Backplane KiCad (Blood)".into()),
+        (LineKind::Head, "Backplane-eCAD".into()),
         (
             LineKind::Item,
             format!("Version: {}", env!("CARGO_PKG_VERSION")),
@@ -588,7 +618,7 @@ pub(super) fn build_about_pages() -> Vec<Page> {
         (LineKind::Head, "Compatibility".into()),
         (
             LineKind::Text,
-            "Native GPUI desktop editor for KiCad schematics (.kicad_sch), boards (.kicad_pcb), symbol libraries (.kicad_sym / .kicad_symdir), footprint libraries (.pretty / .kicad_mod), Gerbers, and 3D STEP/VRML models.".into(),
+            "Native GPUI desktop editor for KiCad schematics (.kicad_sch), boards (.kicad_pcb), symbol libraries (.kicad_sym / .kicad_symdir), footprint libraries (.pretty / .kicad_mod), Gerbers, and 3D STEP/VRML models. Originated as a port of KiCad's board and schematic engine to Blood.".into(),
         ),
     ];
     vec![Page {

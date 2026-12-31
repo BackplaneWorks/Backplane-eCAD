@@ -2142,30 +2142,107 @@ pub fn parse_collision_output_for_mates(
     report
 }
 
-/// Locates `blood-kicad-cli` from `KICAD_BLOOD_CLI`, beside the running executable or in the installed runtime.
+/// Locates `blood-kicad-cli` from `BACKPLANE_ECAD_CLI` / `KICAD_BLOOD_CLI`, the shared runtime
+/// search order (`kicad_blood_sys::program`), or late `exe/bin`, `../bin`, dev `target/*`, and
+/// absolute `PATH` fallbacks.
 pub fn find_blood_cli() -> Option<PathBuf> {
-    let suffix = std::env::consts::EXE_SUFFIX;
-    if let Some(env_path) = std::env::var_os("KICAD_BLOOD_CLI").filter(|v| !v.is_empty()) {
-        let p = PathBuf::from(env_path);
-        if p.is_file() {
-            return Some(p);
-        }
+    require_blood_cli().ok()
+}
+
+/// Like [`find_blood_cli`], returning an actionable error that names a missing explicit override.
+pub fn require_blood_cli() -> Result<PathBuf, String> {
+    require_blood_cli_with_extra(&[])
+}
+
+/// Like [`require_blood_cli`], checking caller-specific late directories (e.g. beside the 3D
+/// renderer) after `INSTALLED`/`exe/bin`/`../bin`/dev fallbacks and before absolute `PATH`.
+pub fn require_blood_cli_with_extra(extra_late_dirs: &[PathBuf]) -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().ok();
+    let path_env = std::env::var_os("PATH");
+    require_blood_cli_with(
+        &|k| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from),
+        || kicad_blood_sys::program("blood-kicad-cli"),
+        exe.as_deref(),
+        extra_late_dirs,
+        path_env.as_deref(),
+        std::env::consts::EXE_SUFFIX,
+    )
+}
+
+#[cfg(test)]
+fn find_blood_cli_with(
+    env_get: &dyn Fn(&str) -> Option<PathBuf>,
+    shared: impl FnOnce() -> Option<PathBuf>,
+    current_exe: Option<&Path>,
+    suffix: &str,
+) -> Option<PathBuf> {
+    require_blood_cli_with(env_get, shared, current_exe, &[], None, suffix).ok()
+}
+
+fn require_blood_cli_with(
+    env_get: &dyn Fn(&str) -> Option<PathBuf>,
+    shared: impl FnOnce() -> Option<PathBuf>,
+    current_exe: Option<&Path>,
+    extra_late_dirs: &[PathBuf],
+    path_env: Option<&std::ffi::OsStr>,
+    suffix: &str,
+) -> Result<PathBuf, String> {
+    if let Some((var, p)) = env_get("BACKPLANE_ECAD_CLI")
+        .map(|p| ("BACKPLANE_ECAD_CLI", p))
+        .or_else(|| env_get("KICAD_BLOOD_CLI").map(|p| ("KICAD_BLOOD_CLI", p)))
+    {
+        let p = std::path::absolute(&p).unwrap_or(p);
+        return if p.is_file() {
+            Ok(p)
+        } else {
+            Err(format!("{var} not found: {}", p.display()))
+        };
     }
-    let exe = std::env::current_exe().ok()?;
-    let dir = exe.parent()?;
+    if let Some(cli) = shared() {
+        return Ok(cli);
+    }
     let name = format!("blood-kicad-cli{suffix}");
-    for candidate in [dir.join(&name), dir.join("bin").join(&name)] {
-        if candidate.is_file() {
-            return Some(candidate);
+    if let Some(dir) = current_exe.and_then(Path::parent) {
+        for candidate in [dir.join("bin").join(&name), dir.join(&name)] {
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+        if let Some(parent) = dir.parent() {
+            let candidate = parent.join("bin").join(&name);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
         }
     }
-    if let Some(parent) = dir.parent() {
-        let candidate = parent.join("bin").join(&name);
-        if candidate.is_file() {
-            return Some(candidate);
+    if let Some(root) = env_get("BACKPLANE_ECAD")
+        .filter(|p| p.is_absolute())
+        .or_else(|| env_get("BACKPLANE_KICAD_BLOOD").filter(|p| p.is_absolute()))
+    {
+        for candidate in [
+            root.join("target/release").join(&name),
+            root.join("target/debug").join(&name),
+        ] {
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
         }
     }
-    kicad_blood_sys::program("blood-kicad-cli")
+    for dir in extra_late_dirs {
+        let candidate = dir.join(&name);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    if let Some(paths) = path_env {
+        for dir in std::env::split_paths(paths).filter(|p| p.is_absolute()) {
+            let candidate = dir.join(&name);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    Err("blood-kicad-cli not found; place it beside the editor or set BACKPLANE_ECAD_CLI".into())
 }
 
 /// Why a command that needs the shapes of parts failed. The CLI says only that it cannot do it when its mesher
@@ -2791,5 +2868,105 @@ mod tests {
         assert!(!asm_path.exists());
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn find_blood_cli_prefers_new_override_and_shared_lookup_over_adjacent() {
+        let dir = std::env::temp_dir().join(format!("kb-mb-cli-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let app_dir = dir.join("root/app");
+        let app_bin = app_dir.join("bin");
+        let parent_bin = dir.join("root/bin");
+        for d in [&app_dir, &app_bin, &parent_bin] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let cli_a = dir.join("cli-a");
+        let cli_b = dir.join("cli-b");
+        let cli_shared = dir.join("cli-shared");
+        let cli_adj = app_dir.join("blood-kicad-cli");
+        let cli_app_bin = app_bin.join("blood-kicad-cli");
+        let cli_parent_bin = parent_bin.join("blood-kicad-cli");
+        for f in [&cli_a, &cli_b, &cli_shared, &cli_adj, &cli_app_bin, &cli_parent_bin] {
+            std::fs::write(f, b"").unwrap();
+        }
+        let exe = app_dir.join("backplane-ecad");
+
+        // BACKPLANE_ECAD_CLI beats KICAD_BLOOD_CLI, shared lookup, and adjacent CLI.
+        let got = find_blood_cli_with(
+            &|k| match k {
+                "BACKPLANE_ECAD_CLI" => Some(cli_a.clone()),
+                "KICAD_BLOOD_CLI" => Some(cli_b.clone()),
+                _ => None,
+            },
+            || Some(cli_shared.clone()),
+            Some(&exe),
+            "",
+        );
+        assert_eq!(got, Some(cli_a));
+
+        // Legacy KICAD_BLOOD_CLI still works when BACKPLANE_ECAD_CLI is unset.
+        let got = find_blood_cli_with(
+            &|k| (k == "KICAD_BLOOD_CLI").then(|| cli_b.clone()),
+            || Some(cli_shared.clone()),
+            Some(&exe),
+            "",
+        );
+        assert_eq!(got, Some(cli_b));
+
+        // Nonexistent explicit override returns an error naming the override without running a fallback.
+        let missing = dir.join("missing-cli");
+        let err = require_blood_cli_with(
+            &|k| (k == "BACKPLANE_ECAD_CLI").then(|| missing.clone()),
+            || Some(cli_shared.clone()),
+            Some(&exe),
+            &[],
+            None,
+            "",
+        )
+        .unwrap_err();
+        assert!(err.contains("BACKPLANE_ECAD_CLI") && err.contains("missing-cli"));
+        assert_eq!(
+            find_blood_cli_with(
+                &|k| (k == "BACKPLANE_ECAD_CLI").then(|| missing.clone()),
+                || Some(cli_shared.clone()),
+                Some(&exe),
+                "",
+            ),
+            None
+        );
+        let fallback_err = require_blood_cli_with(&|_| None, || None, None, &[], None, "").unwrap_err();
+        assert!(fallback_err.contains("BACKPLANE_ECAD_CLI"));
+
+        // PATH fallback skips empty (":/abs") and relative ("rel:/abs") entries and picks the absolute one.
+        let abs_path_dir = dir.join("abs-on-path");
+        std::fs::create_dir_all(&abs_path_dir).unwrap();
+        let path_cli = abs_path_dir.join("blood-kicad-cli");
+        std::fs::write(&path_cli, b"").unwrap();
+        let leading_empty = std::env::join_paths([Path::new(""), abs_path_dir.as_path()]).unwrap();
+        assert_eq!(
+            require_blood_cli_with(&|_| None, || None, None, &[], Some(&leading_empty), "").unwrap(),
+            path_cli
+        );
+        let leading_rel = std::env::join_paths([Path::new("relative-dir"), abs_path_dir.as_path()]).unwrap();
+        assert_eq!(
+            require_blood_cli_with(&|_| None, || None, None, &[], Some(&leading_rel), "").unwrap(),
+            path_cli
+        );
+        let only_empty = std::env::join_paths([Path::new(""), Path::new("relative-dir")]).unwrap();
+        assert!(require_blood_cli_with(&|_| None, || None, None, &[], Some(&only_empty), "").is_err());
+
+        // Shared runtime lookup (e.g. BACKPLANE_ECAD_LIB / BACKPLANE_ECAD) beats adjacent CLI.
+        let got = find_blood_cli_with(&|_| None, || Some(cli_shared.clone()), Some(&exe), "");
+        assert_eq!(got, Some(cli_shared));
+
+        // Late fallbacks still find exe/bin and ../bin when shared lookup returns None.
+        let got = find_blood_cli_with(&|_| None, || None, Some(&exe), "");
+        assert_eq!(got, Some(cli_app_bin.clone()));
+        std::fs::remove_file(&cli_app_bin).unwrap();
+        std::fs::remove_file(&cli_adj).unwrap();
+        let got = find_blood_cli_with(&|_| None, || None, Some(&exe), "");
+        assert_eq!(got, Some(cli_parent_bin));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

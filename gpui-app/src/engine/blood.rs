@@ -47,6 +47,10 @@ mod via_spans;
 mod pair;
 #[path = "pair_ends.rs"]
 mod pair_ends;
+#[path = "via_aside.rs"]
+mod via_aside;
+#[path = "pair_gateways.rs"]
+mod pair_gateways;
 #[path = "nets.rs"]
 mod nets;
 #[path = "align_grid.rs"]
@@ -107,6 +111,8 @@ mod convert;
 mod mend;
 #[path = "via_stacks.rs"]
 pub mod via_stacks;
+#[path = "stitching.rs"]
+pub mod stitching;
 #[path = "outset.rs"]
 pub mod outset;
 #[path = "recut.rs"]
@@ -143,7 +149,7 @@ pub(crate) use pad_tools::{PadSettings, PushPadFilter};
 pub(crate) use quick_edits::{
     FootprintAttr, HorizJustify, SymbolAttr, is_default_variant_name, same_variant_name,
 };
-pub(crate) use select_tools::BoardSelectOp;
+pub(crate) use select_tools::{BoardSelectOp, Picks};
 #[path = "new_copies.rs"]
 pub(crate) mod new_copies;
 #[path = "clipboard.rs"]
@@ -154,9 +160,14 @@ pub(crate) mod apply_design_block;
 pub(crate) mod instances;
 #[path = "sheet_nets.rs"]
 pub(crate) mod sheet_nets;
+#[path = "net_names.rs"]
+mod net_names;
+pub use sheet_nets::{NetsKey, NetsReader};
 pub use nets::NetRow;
 #[path = "tune.rs"]
 mod tune;
+#[path = "tuning.rs"]
+pub mod tuning;
 #[path = "running_width.rs"]
 mod running_width;
 #[path = "ratsnest.rs"]
@@ -204,11 +215,15 @@ mod footprint_format;
 mod old_footprint;
 #[path = "change_footprint.rs"]
 mod change_footprint;
-pub use change_footprint::{FootprintLine, FootprintPlan, PadChanges, Placed, Shelf, Taking};
+pub use change_footprint::{FootprintLine, FootprintPlan, PadChanges, Placed, Shelf, Taking, apply_mod_to_board_footprint};
 #[path = "update_pcb.rs"]
 mod update_pcb;
+#[path = "update_pcb_groups.rs"]
+mod update_pcb_groups;
 #[path = "back_annotate.rs"]
 mod back_annotate;
+#[path = "ref_suffix.rs"]
+pub(crate) mod ref_suffix;
 #[path = "renew.rs"]
 pub(crate) mod renew;
 #[path = "pin_swaps.rs"]
@@ -220,7 +235,7 @@ pub(crate) mod loose_ends;
 #[path = "back_nets.rs"]
 pub(crate) mod back_nets;
 pub use back_annotate::{BackKind, BackLine, BackOptions, SchematicUpdate, plan_back_annotation};
-pub use update_pcb::{BoardUpdate, Sheets, UpdateKind, UpdateLine, UpdateOptions};
+pub use update_pcb::{BoardUpdate, Sheets, UpdateKind, UpdateLine, UpdateOptions, import_netlist_default_options};
 pub(crate) use update_pcb::sheets_ready;
 pub use board_edits::length;
 pub use track_drag::optimize::Tally as OptimizedTracks;
@@ -278,6 +293,18 @@ pub(super) fn status(op: &str, code: i32) -> R<()> {
 // FFI writes to an exclusive allocation and reports element counts. Start
 // with doc_info's known length, or retry the size query for variable results.
 // Nothing is filled in beforehand, which would take as long as the read itself.
+/// A call that comes while another thread has the document, such as the agents' server, changes nothing and is
+/// made again. It gives up after two seconds.
+pub(super) fn waited(mut call: impl FnMut() -> i32) -> i32 {
+    let from = std::time::Instant::now();
+    loop {
+        let code = call();
+        if code != KB_E_BUSY || from.elapsed().as_secs() >= 2 {
+            return code;
+        }
+        std::thread::sleep(std::time::Duration::from_micros(200));
+    }
+}
 pub(super) fn read<T: Default + Clone>(
     size: u64,
     call: impl FnMut(*mut T, usize, *mut u64) -> i32,
@@ -294,11 +321,12 @@ fn read_into<T: Default + Clone>(
 ) -> R<()> {
     out.clear();
     let mut n = size;
-    for _ in 0..2 {
+    // The document may grow between two calls, more than once while an agent or a route writes to it.
+    for _ in 0..64 {
         let len = usize::try_from(n).map_err(|e| e.to_string())?;
         out.try_reserve(len).map_err(|e| e.to_string())?;
-        let code = call(out.as_mut_ptr(), len, &mut n);
-        if code == KB_E_SMALL {
+        let code = waited(|| call(out.as_mut_ptr(), len, &mut n));
+        if code == KB_E_SMALL && n > len as u64 {
             continue;
         }
         status("read", code)?;
@@ -386,6 +414,9 @@ struct Doc {
     page: Option<crate::editors::page_settings::PageSettings>,
     /// The record each of the scene's shapes was drawn for.
     owners: Vec<u32>,
+    /// Cached KiCad laid-out `level_box` `(origin, sin, cos, [x0, y0, x1, y1])` for board texts,
+    /// keyed by `(uuid_hi, uuid_lo)` (or `(0, item_idx)` when unkeyed).
+    text_boxes: HashMap<(u64, u64), (XY, f64, f64, [f64; 4])>,
     /// The dimensions on a board, for drawing them and telling what the mouse is on.
     /// By item: those in a footprint share its id.
     dimensions: HashMap<u32, dimensions::Dimension>,
@@ -394,12 +425,16 @@ struct Doc {
     rules: routing::Rules,
     fans: pair::Fans,
     stacks: via_stacks::Stacks,
+    /// Zones that stitching vias were put into since they were poured.
+    repour: Vec<String>,
     measured: tune::Measured,
     cutters: recut::Cutters,
     optimized: track_drag::optimize::Tally,
     classes_known: nets::Classes,
     airwires: ratsnest::Known,
-    sheet_nets: sheet_nets::SheetNets,
+    sheet_nets: std::sync::Arc<sheet_nets::SheetNets>,
+    /// Which view this is: each numbers its items by itself.
+    view: std::sync::Arc<()>,
 }
 /// An open document, for as long as anything shows it.
 struct Open {
@@ -437,12 +472,12 @@ impl Origin for Open {
     }
     fn unsaved(&self) -> R<bool> {
         let mut info = kicad_ffi_Info::default();
-        status("info", unsafe { api().kb_doc_info(self.h, &mut info) })?;
+        status("info", waited(|| unsafe { api().kb_doc_info(self.h, &mut info) }))?;
         Ok(info.dirty != 0)
     }
     fn revision(&self) -> R<u64> {
         let mut info = kicad_ffi_Info::default();
-        status("info", unsafe { api().kb_doc_info(self.h, &mut info) })?;
+        status("info", waited(|| unsafe { api().kb_doc_info(self.h, &mut info) }))?;
         Ok(info.revision)
     }
     fn text(&self) -> R<Vec<u8>> {
@@ -643,8 +678,9 @@ impl Doc {
         let mut profile = Profile::start();
         let h = self.h;
         let a = api();
+        let _turn = self.shown_scene();
         let mut info = kicad_ffi_Info::default();
-        status("info", unsafe { a.kb_doc_info(h, &mut info) })?;
+        status("info", waited(|| unsafe { a.kb_doc_info(h, &mut info) }))?;
         profile.mark("blood_info");
         let before = self.set_aside(info.kind, info.revision);
         self.kind = info.kind;
@@ -701,7 +737,7 @@ impl Doc {
         if !same_pieces {
             self.read_pieces();
         }
-        if !calm(&[KB_ITEM_GROUP]) {
+        if self.kind == KB_DOC_SCHEMATIC || !calm(&[KB_ITEM_GROUP]) {
             self.groups = groups::Groups::read(self)?;
         }
         let layers = read(info.layer_count, |p, n, r| unsafe {
@@ -761,6 +797,10 @@ impl Doc {
         let whole = [0..prims.len()];
         let mut spelled = vec![];
         let fresh = steady.as_ref().map(|s| &s.fresh).or(carry.as_ref().map(|c| &c.fresh));
+        if carry.is_none() && steady.is_none() {
+            self.text_boxes.clear();
+        }
+        let mut new_text_boxes: Vec<((u64, u64), (XY, f64, f64, [f64; 4]))> = Vec::new();
         for p in fresh.map_or(&whole[..], |f| f).iter().flat_map(|r| &prims[r.clone()]).copied() {
             if p.kind == KB_PRIM_TEXT && slice(&self.strings, p.first, p.count)?.windows(2).any(|w| w == b"${" || w == b"@{") {
                 let mut t = self.items[p.item as usize];
@@ -846,9 +886,19 @@ impl Doc {
                     text = text_vars::plain(&text);
                 }
                 if text.contains("${") || text.contains("@{") {
-                    text = self.spelled(&text, self.layer_name(layer), self.sheet_symbol(p.item).as_deref(), &vars);
+                    text = self.spelled_on(&text, layer, p.item, &vars);
                 }
-                for (shape, cut) in self.lettering(&p, &text, body_face)? {
+                let (shapes, level_box) = self.lettering_with_box(&p, &text, body_face)?;
+                if let Some(tb) = level_box {
+                    let raw = self.items[p.item as usize];
+                    let key = if (raw.uuid_hi, raw.uuid_lo) != (0, 0) {
+                        (raw.uuid_hi, raw.uuid_lo)
+                    } else {
+                        (0, p.item as u64)
+                    };
+                    new_text_boxes.push((key, tb));
+                }
+                for (shape, cut) in shapes {
                     for (shape, color) in self.inked(&p, id, if cut { 0x10161eff } else { color }, shape, body) {
                         out.push((Item { id, layer, color, shape }, p.item));
                     }
@@ -921,7 +971,7 @@ impl Doc {
                 KB_PRIM_TEXT => {
                     let mut text = self.text_at(p.first, p.count)?.to_owned();
                     if text.contains("${") || text.contains("@{") {
-                        text = self.spelled(&text, self.layer_name(layer), self.sheet_symbol(p.item).as_deref(), &vars);
+                        text = self.spelled_on(&text, layer, p.item, &vars);
                     }
                     let angle = mm(p.x2);
                     let (s, c) = angle.to_radians().sin_cos();
@@ -1009,7 +1059,7 @@ impl Doc {
             }
         }
         if infer {
-            let dots = joints.dots(&self.items, &passes[1]);
+            let dots = joints.dots(&self.items, &passes[1], |id| self.looks.dot(id, None));
             passes[5].extend(dots);
         }
         // Texts in fonts that were not looked up yet are drawn anew with the rest.
@@ -1028,6 +1078,7 @@ impl Doc {
             // Notes are above the holes, or a mark could not be seen in a large one.
             passes[8].extend(drills);
         }
+        self.text_boxes.extend(new_text_boxes);
         profile.mark("scene_draw");
         if let Some(s) = steady {
             match s.patch(self, passes, &rank) {
@@ -1044,6 +1095,7 @@ impl Doc {
                         scene.nets = self.owners.iter().map(|&i| nets[i as usize]).collect();
                     }
                     scene.pieces = if same_pieces && !patched.classes { patched.pieces } else { self.drawn_pieces() };
+                    scene.cell_boxes = self.drawn_cell_boxes();
                     self.keep = Some(patched.keep.at(info.revision, spelled));
                     (self.prims, self.points) = (prims, pts);
                     profile.mark("scene_patch");
@@ -1069,6 +1121,7 @@ impl Doc {
         let mut scene = Scene::boxed(out, boxes);
         scene.pictures = pictures.into();
         scene.pieces = self.drawn_pieces();
+        scene.cell_boxes = self.drawn_cell_boxes();
         if !classes.is_empty() {
             scene.classes = self.owners.iter().map(|&i| classes[i as usize]).collect();
         }
@@ -1178,8 +1231,20 @@ impl Doc {
         }
     }
 
+    /// The engine's scene as this view has it, until the turn is dropped. The views of a sheet share one
+    /// document, and each can show another copy of it, where a symbol can have another unit.
+    pub(super) fn shown_scene(&self) -> agents::Turn {
+        let turn = agents::person();
+        if let Some((project, path)) = &self.here {
+            // An older engine does not know the question and draws the unit that the file has first.
+            let (op, input) = ("scene.show_copy", serde_json::json!({ "project": project, "sheet_path": path }).to_string());
+            let _ = read(64, |p, n, r| unsafe { api().kb_doc_engine_dispatch(self.h, op.as_ptr(), op.len(), input.as_ptr(), input.len(), p, n, r) });
+        }
+        turn
+    }
     fn hits(&self, [x, y]: XY, t: f64) -> R<Vec<u32>> {
         let (x, y, t) = (units(x)?, units(y)?, units(t)?);
+        let _turn = self.shown_scene();
         // Over the pours of a large board a hit test takes milliseconds, and one with too little room is made twice.
         let mut found = read(1024, |p, n, r| unsafe {
             api().kb_hit_test(self.h, x, y, t, std::ptr::null(), 0, p, n, r)
@@ -1214,13 +1279,31 @@ pub struct Reader {
     unsaved: bool,
 }
 impl Reader {
-    /// Agents wait meanwhile; so does a click.
+    /// Agents wait while the sheet or board is read; so does a click. They do not wait for the names of nets.
     pub fn read(mut self) -> R<Self> {
         library()?;
+        {
+            let _turn = agents::background();
+            self.doc.refresh()?;
+            self.changes = self.doc.since(self.base)?;
+            self.unsaved = self.doc.unsaved()?;
+        }
+        if self.doc.classes_stale() && self.doc.nets_wanted().is_some() {
+            match self.doc.nets_reader().read() {
+                Ok(Some(mut names)) => _ = names.install(&mut self.doc),
+                // A sheet changed meanwhile: the next read has its colours.
+                Ok(None) => return Ok(self),
+                Err(e) => {
+                    log::warn!("Net class colours: {e}");
+                    self.doc.give_up_classes();
+                    return Ok(self);
+                }
+            }
+        }
         let _turn = agents::background();
-        self.doc.refresh()?;
-        self.changes = self.doc.since(self.base)?;
-        self.unsaved = self.doc.unsaved()?;
+        if self.doc.classes_stale() && (self.doc.current()? != self.doc.rev || self.doc.nets_wanted().is_some()) {
+            return Ok(self);
+        }
         // The sheet is drawn all the same, in the colours known so far.
         if let Err(e) = self.doc.show_classes() {
             log::warn!("Net class colours: {e}");
@@ -1296,6 +1379,7 @@ fn kind_name(t: Raw) -> &'static str {
         KB_ITEM_NO_CONNECT => "no_connect",
         KB_ITEM_DIMENSION => "dimension",
         KB_ITEM_IMAGE => "picture",
+        KB_ITEM_STITCHING => "via_stitching",
         _ => "graphic",
     }
 }
@@ -1409,10 +1493,13 @@ fn op_label(edit: &Edit) -> &'static str {
     use crate::editors::tools::{Corner, Form, Mend, Together};
     match edit {
         Edit::DragTrack { .. } => "Drag",
+        Edit::SpreadTracks { .. } => "Spread tracks",
+        Edit::Tune { .. } => "Tune",
+        Edit::Retune { .. } => "Edit tuning pattern",
         Edit::Flip { .. } => "Flip",
         Edit::Mirrored { .. } | Edit::MirroredAbout { .. } => "Mirror",
         Edit::Duplicate { .. } => "Duplicate",
-        Edit::Drag { .. } | Edit::DragTurned { .. } => "Drag",
+        Edit::Drag { .. } | Edit::DragFree { .. } | Edit::DragTurned { .. } => "Drag",
         Edit::Zone { .. } => "Add zone",
         Edit::Graphic { .. } => "Draw",
         Edit::Redraw { .. } => "Change shape",
@@ -1467,6 +1554,14 @@ fn op_label(edit: &Edit) -> &'static str {
         Edit::Stack { was: None, .. } => "Place microvia stack",
         Edit::Stack { .. } => "Edit microvia stack",
         Edit::StackFrom { .. } => "Create microvia stack",
+        Edit::Stitching { was: None, .. } => "Create via stitching",
+        Edit::Stitching { .. } => "Edit via stitching",
+        Edit::LeaveOut { .. } => "Exclude via from stitching",
+        Edit::GiveBack { .. } => "Clear via stitching exclusions",
+        Edit::Rebuild { .. } => "Regenerate",
+        Edit::Delete { .. } => "Delete",
+        Edit::Move { .. } => "Move",
+        Edit::Rotate { .. } => "Rotate",
         Edit::MergeZones { .. } => "Merge zones",
         Edit::CutZone { .. } => "Add zone cutout",
         Edit::CopyZone { points, .. } => if points.is_some() { "Add zone" } else { "Duplicate zone" },
@@ -1552,19 +1647,31 @@ impl Session for Doc {
     fn grab_point(&mut self, ids: &[u64], at: XY, grid: XY) -> R<XY> {
         self.grab_point(ids, at, grid)
     }
-    fn hold_block(&mut self, ids: &[u64], at: XY) -> R<Option<track_drag::Held>> {
-        self.hold_block(ids, at)
+    fn hold_block(&mut self, ids: &[u64], at: XY, free: bool) -> R<Option<track_drag::Held>> {
+        self.hold_block(ids, at, free)
     }
     fn drag_lead(&mut self, held: &track_drag::Held, to: XY, way: Way) -> R<track_drag::Dragged> {
         self.drag_lead(held, to, way)
+    }
+    fn spread_lead(&mut self, root: u64, tracks: &[u64], from: XY, to: XY, distance: f64) -> R<track_drag::Dragged> {
+        self.spread_lead(root, tracks, from, to, distance)
     }
     fn route_lead(
         &mut self, net: &str, layer: &str, sizes: routing::Sizes, from: XY, to: XY, raw: XY, bend: Bend, way: Way, reach: Joining,
     ) -> R<Lead> {
         self.route_lead(net, layer, sizes, from, to, raw, bend, way, reach)
     }
-    fn tune_lead(&mut self, path: &Path, at: XY, layer: &str, reach: f64, spec: &TuneSpec) -> R<Option<Tuned>> {
-        self.tune_lead(path, at, layer, reach, spec)
+    fn tune_start(&mut self, path: &Path, at: XY, layer: &str, reach: f64, spec: &TuneSpec) -> R<Option<Tuned>> {
+        self.tune_start(path, at, layer, reach, spec)
+    }
+    fn tune_lead(&mut self, start: &Tuned, pattern: &crate::editors::sexpr::Sexpr) -> R<Tuned> {
+        self.tune_lead(start, pattern)
+    }
+    fn tuning_at(&mut self, ids: &[u64]) -> R<Option<crate::editors::tune::Placed>> {
+        self.tuning_at(ids)
+    }
+    fn tuning_box(&self, ids: &[u64]) -> R<Option<crate::editors::tune::TuningBox>> {
+        self.tuning_box(ids)
     }
     fn optimized(&self) -> track_drag::optimize::Tally {
         self.optimized
@@ -1580,14 +1687,23 @@ impl Session for Doc {
     ) -> R<PairLead> {
         self.pair_lead(nets, leg, sizes, to, raw, straight, way, &reach, vias)
     }
+    fn layer_span(&mut self, from: &str, next: &str, at: XY, mode: crate::editors::tools::ViaSpans, sizes: [(f64, f64); 2], presets: Vec<crate::editors::via_stacks::Stack>) -> R<Option<crate::editors::tools::Span>> {
+        Doc::layer_span(self, from, next, at, mode, sizes, presets)
+    }
     fn check_layer_change(&mut self, from: &str, next: &str, pair: Option<&[String; 2]>, span: Option<&crate::editors::tools::Span>, at: XY, anchor: Option<RouteTarget>) -> R<String> {
         self.check_layer_change(from, next, pair, span, at, anchor)
     }
     fn sizes_on(&mut self, net: &str, mate: Option<&str>, layer: &str, at: XY) -> R<Option<Ruled>> {
-        self.ruled_sizes(net, mate, layer, at, true)
+        self.ruled_sizes(net, mate, layer, at, true, None)
+    }
+    fn via_sizes(&mut self, net: &str, layer: &str, at: XY, span: &crate::editors::tools::Span) -> R<Option<[f64; 2]>> {
+        Ok(self.ruled_sizes(net, None, layer, at, true, Some(span))?.and_then(|r| Some([r.via?, r.drill?])))
     }
     fn via_fits(&mut self, net: &str, at: XY, sizes: routing::Sizes) -> R<bool> {
         self.via_fits(net, at, sizes)
+    }
+    fn via_pushes(&mut self, net: &str, at: XY, sizes: routing::Sizes, span: Option<&crate::editors::tools::Span>) -> R<bool> {
+        self.via_pushes(net, at, sizes, span)
     }
     fn span_fits(&mut self, net: &str, at: XY, span: &crate::editors::tools::Span) -> R<bool> {
         self.span_fits(net, at, span)
@@ -1616,11 +1732,17 @@ impl Session for Doc {
     fn bus_alias_item(&mut self, id: u64) -> R<Option<super::BusAliasItem>> {
         Doc::bus_alias_item(self, id)
     }
+    fn sch_highlight_target(&mut self, id: u64) -> R<Option<super::SchHighlightTarget>> {
+        Doc::sch_highlight_target(self, id)
+    }
+    fn nets_of_pins(&mut self) -> R<(String, crate::editors::schematic_review::PinNets)> {
+        Doc::nets_of_pins(self)
+    }
+    fn sch_highlight_nets_for(&mut self, conn: &str, bus_members: bool) -> R<Vec<String>> {
+        Doc::sch_highlight_nets_for(self, conn, bus_members)
+    }
     fn all_nets(&mut self) -> R<Vec<String>> {
         Doc::all_nets(self)
-    }
-    fn pins_on(&mut self, net: &str) -> R<Vec<(String, String)>> {
-        Doc::pins_on(self, net)
     }
     fn swappable(&mut self) -> R<std::sync::Arc<Vec<pin_swaps::Swappable>>> {
         let now = (self.revision(), self.here.clone());
@@ -1647,6 +1769,18 @@ impl Session for Doc {
     fn owner(&self, id: u64) -> R<u64> {
         Doc::owner(self, id)
     }
+    fn table_cells_for_uuids(&self, uuids: &std::collections::HashSet<String>) -> Vec<u64> {
+        Doc::table_cells_for_uuids(self, uuids)
+    }
+    fn table_cell_grid_pos(&self, id: u64) -> Option<(u64, usize, usize)> {
+        Doc::table_cell_grid_pos(self, id)
+    }
+    fn table_cell_range(&self, a: u64, b: u64) -> Option<Vec<u64>> {
+        Doc::table_cell_range(self, a, b)
+    }
+    fn paste_into_table_cells(&mut self, actor: &str, cell_ids: &[u64], clip_text: &str) -> R<bool> {
+        Doc::paste_into_table_cells(self, actor, cell_ids, clip_text)
+    }
     fn mirrorable(&self, ids: &[u64], slanted: bool) -> R<(Vec<u64>, super::Skipped)> {
         Doc::mirrorable(self, ids, slanted)
     }
@@ -1661,6 +1795,9 @@ impl Session for Doc {
     }
     fn bus_nets(&mut self, id: u64, near: XY) -> R<(XY, Vec<String>)> {
         Doc::bus_nets(self, id, near)
+    }
+    fn field_templates(&self) -> Vec<(String, bool)> {
+        Doc::templates(self)
     }
     fn sheet_choices(&self, id: u64, key: &str, now: &str) -> Vec<String> {
         Doc::choices(self, id, key, now)
@@ -1697,11 +1834,22 @@ impl Session for Doc {
         })
     }
     fn uuid(&self, id: u64) -> R<String> {
-        let t = self.raw(id)?;
-        if (t.uuid_hi, t.uuid_lo) == (0, 0) {
-            return Err(format!("Item {id} has no UUID"));
+        if let Some(c) = self.table_cell(id) {
+            if c.uuid_str.is_empty() {
+                return Err(format!("Item {id} has no UUID"));
+            }
+            return Ok(c.uuid_str.clone());
         }
-        Ok(uuid_text(t.uuid_hi, t.uuid_lo))
+        if let Ok(t) = self.raw(id) {
+            if (t.uuid_hi, t.uuid_lo) == (0, 0) {
+                return Err(format!("Item {id} has no UUID"));
+            }
+            return Ok(uuid_text(t.uuid_hi, t.uuid_lo));
+        }
+        if let Some((hi, lo)) = self.groups.sch_uuid(id) {
+            return Ok(uuid_text(hi, lo));
+        }
+        Err(format!("Item {id} has no UUID"))
     }
     fn show_copy(&mut self, project: &str, path: &str) -> R<bool> {
         if self.kind != KB_DOC_SCHEMATIC || self.copy() == (project, Some(path)) {
@@ -1738,9 +1886,14 @@ impl Session for Doc {
             return Ok(false);
         }
         let project_changed = self.place.project_file != place.project_file;
+        let before = project_changed.then(|| self.root_project_file());
         self.place = place;
         if project_changed {
             self.layout = None;
+            // Line widths, colours and dots are those of the project.
+            if before != Some(self.root_project_file()) {
+                self.invalidate_project_looks();
+            }
         }
         if !project_changed && !self.placed.get() {
             return Ok(false);
@@ -1779,8 +1932,14 @@ impl Session for Doc {
     fn review(&mut self, focus: &ReviewFocus) -> R<Review> {
         Doc::review(self, focus)
     }
+    fn placed(&self, ids: &[String]) -> (Vec<u64>, Vec<Child>) {
+        Doc::placed(self, ids)
+    }
     fn child(&mut self, address: &str) -> R<Child> {
         self.find_child(address)
+    }
+    fn with_number(&self, part: u64, number: &str) -> R<Vec<u64>> {
+        Doc::with_number(self, part, number)
     }
     fn find(&mut self, address: &str) -> R<u64> {
         let address = address.trim();
@@ -1788,7 +1947,11 @@ impl Session for Doc {
             return Err("Expected a UUID or reference".into());
         }
         if let Some(pair) = uuid_words(address) {
-            if let Some(&id) = self.stable.get(&pair).filter(|id| self.index.contains_key(id)) {
+            if let Some(&id) = self
+                .stable
+                .get(&pair)
+                .filter(|id| self.index.contains_key(id) || self.groups.sch_uuid(**id) == Some(pair))
+            {
                 return Ok(id);
             }
             if let Some(id) = self.piece_named(pair) {
@@ -1931,7 +2094,7 @@ impl Session for Doc {
     }
     fn unsaved(&self) -> R<bool> {
         let mut info = kicad_ffi_Info::default();
-        status("info", unsafe { api().kb_doc_info(self.h, &mut info) })?;
+        status("info", waited(|| unsafe { api().kb_doc_info(self.h, &mut info) }))?;
         Ok(info.dirty != 0)
     }
     fn since(&mut self, revision: u64) -> R<Vec<Change>> {
@@ -1970,6 +2133,15 @@ impl Session for Doc {
             open.give_up();
         }
     }
+    fn nets_wanted(&self) -> Option<NetsKey> {
+        Doc::nets_wanted(self)
+    }
+    fn nets_reader(&self) -> NetsReader {
+        NetsReader::new(self)
+    }
+    fn install_nets(&mut self, reader: &mut NetsReader) -> bool {
+        reader.install(self)
+    }
     fn reader(&self) -> Reader {
         let mut doc = Doc::default();
         doc.h = self.h;
@@ -1988,6 +2160,8 @@ impl Session for Doc {
         doc.looks = self.looks.clone();
         doc.pictures = self.pictures.clone();
         doc.drills = self.drills.clone();
+        // With names that are known already they need not be looked up for the colours.
+        doc.sheet_nets = self.sheet_nets.clone();
         Reader { base: self.rev, unsaved: false, changes: vec![], doc }
     }
     fn install(&mut self, reader: Reader) -> Option<(Vec<Change>, bool)> {
@@ -2022,6 +2196,7 @@ impl Session for Doc {
         self.scene = doc.scene.take();
         self.keep = doc.keep.take();
         self.owners = std::mem::take(&mut doc.owners);
+        self.text_boxes = std::mem::take(&mut doc.text_boxes);
         self.dimensions = std::mem::take(&mut doc.dimensions);
         self.pictures = std::mem::take(&mut doc.pictures);
         self.drills = std::mem::take(&mut doc.drills);
@@ -2059,7 +2234,7 @@ impl Session for Doc {
     }
 
     fn mark_saved(&mut self) -> R<()> {
-        status("mark saved", unsafe { api().kb_doc_mark_saved(self.h) })
+        status("mark saved", waited(|| unsafe { api().kb_doc_mark_saved(self.h) }))
     }
     fn mark_saved_at(&mut self, revision: u64) -> R<()> {
         status("mark saved", unsafe { api().doc_mark_saved_at(self.h, revision) }.ok_or("The engine is older than this app")?)
@@ -2194,6 +2369,9 @@ impl Session for Doc {
     fn question(&mut self, path: &Path, item: u64, other: Option<u64>, layer: &str, units: &str) -> R<resolution::Question> {
         Doc::question(self, path, item, other, layer, units)
     }
+    fn rule_question(&mut self, path: &Path, rules: &str, name: &str) -> R<resolution::Question> {
+        Doc::rule_question(self, path, rules, name)
+    }
     fn all_copper_pieces(&mut self) -> R<cleanup::Copper> {
         Doc::copper_pieces(self)
     }
@@ -2223,6 +2401,36 @@ impl Session for Doc {
     }
     fn whole_stacks(&mut self, ids: &[u64]) -> R<Vec<u64>> {
         Doc::whole_stacks(self, ids)
+    }
+    fn stitch_plan(&mut self, edit: &Edit) -> R<Option<stitching::Plan>> {
+        Doc::stitch_plan(self, edit)
+    }
+    fn restitch(&mut self, actor: &str, label: &str, again: &stitching::Again) -> R<Option<u64>> {
+        Doc::restitch(self, actor, label, again)
+    }
+    fn retune(&mut self, actor: &str, label: &str, again: &tuning::Retune) -> R<tuning::Retuned> {
+        Doc::retune(self, actor, label, again)
+    }
+    fn stitched_after(&mut self, zones: &[String]) -> R<Vec<stitching::Again>> {
+        Doc::stitched_after(self, zones)
+    }
+    fn stitched_among(&mut self, ids: &[u64]) -> R<Vec<stitching::Again>> {
+        Doc::stitched_among(self, ids)
+    }
+    fn stitchings(&mut self) -> R<Vec<stitching::Placed>> {
+        Doc::stitchings(self)
+    }
+    fn stitched_by(&mut self, id: u64) -> R<Option<u64>> {
+        Doc::stitched_by(self, id)
+    }
+    fn drafted(&mut self, area: &crate::editors::stitching::Area, changes: &[(String, String)]) -> R<(crate::editors::stitching::Area, Properties)> {
+        Doc::drafted(self, area, changes)
+    }
+    fn generators(&mut self) -> R<Vec<stitching::Generator>> {
+        Doc::generators(self)
+    }
+    fn take_repour(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.repour)
     }
     fn stack_at(&mut self, ids: &[u64]) -> R<Option<via_stacks::Placed>> {
         Doc::stack_at(self, ids)
@@ -2269,6 +2477,9 @@ impl Session for Doc {
     fn figure(&mut self, id: u64) -> R<Option<figures::Drawn>> {
         if pieces::is_piece(id) { Ok(None) } else { Doc::figure(self, id) }
     }
+    fn footprint_curves(&mut self, id: u64, layer: &str) -> R<Vec<crate::editors::corners::Figure>> {
+        figures::footprint_curves(&self.expression(self.get(id)?)?, layer)
+    }
     fn nearest_open(&mut self, ids: &[u64]) -> R<Vec<u64>> {
         Doc::nearest_open(self, ids)
     }
@@ -2294,6 +2505,15 @@ impl Session for Doc {
     }
     fn parent_group(&self, ids: &[u64], expand: bool) -> R<Option<(u64, Vec<u64>)>> {
         self.groups.enclosing(ids, expand)
+    }
+    fn direct_parent_group(&self, id: u64) -> Option<u64> {
+        self.groups.direct_parent(id)
+    }
+    fn child_group_in(&self, id: u64, entered: Option<u64>) -> Option<u64> {
+        self.groups.child_group_in(id, entered)
+    }
+    fn is_group_ancestor(&self, ancestor: u64, descendant: u64) -> bool {
+        self.groups.is_ancestor(ancestor, descendant)
     }
     fn is_group(&self, id: u64) -> bool {
         self.groups.is_group(id)
@@ -2325,6 +2545,9 @@ impl Session for Doc {
             GroupOp::Group(ids, entered) => ("Group items", self.group_items(ids, *entered)?),
             GroupOp::Ungroup(ids, entered) => ("Ungroup items", self.ungroup_items(ids, *entered)?),
             GroupOp::Add(ids, entered) => ("Add items to group", self.add_to_group(ids, *entered)?),
+            GroupOp::AddMember { group_id, member_id } => {
+                ("Add item to group", self.add_group_member(*group_id, *member_id)?)
+            }
             GroupOp::Remove(ids, entered) => ("Remove items from group", self.remove_from_group(ids, *entered)?),
             GroupOp::DesignBlockCreate { name, lib_id, member_uuids } => {
                 ("Group Items", self.design_block_create_group(name, lib_id, member_uuids)?)
@@ -2496,6 +2719,11 @@ impl Session for Doc {
         Ok(select_tools::board_sheet_paths(&all_items))
     }
     fn board_select(&mut self, op: &BoardSelectOp) -> R<Vec<u64>> {
+        if let BoardSelectOp::Filter(selected, picks) = op {
+            // A group of a sheet or a piece without text of its own is none of these.
+            let keeps = |id: &u64| self.raw(*id).and_then(|t| self.expression(t)).is_ok_and(|n| picks.keep(&n));
+            return Ok(selected.iter().copied().filter(keeps).collect());
+        }
         let mut all_items = Vec::new();
         for (i, &t) in self.items.iter().enumerate() {
             if t.parent == KB_NONE {
@@ -2538,24 +2766,7 @@ impl Session for Doc {
                 }
                 select_tools::select_net_chain(&all_items, selected, &extra_nets, &net_names, &chains)
             }
-            BoardSelectOp::Filter { selected, kinds, keep_locked, keep_unlocked } => {
-                let filter = select_tools::SelectionFilter {
-                    kinds: kinds.clone(),
-                    keep_locked: *keep_locked,
-                    keep_unlocked: *keep_unlocked,
-                };
-                let mut out = select_tools::filter_selection(&all_items, selected, &filter);
-                // Also handle selected pads (which are child items, not top-level).
-                for &id in selected {
-                    if is_pad(id) && kinds.contains("pad") {
-                        let locked = self.kind(id).is_ok_and(|(_, l)| l);
-                        if (locked && *keep_locked) || (!locked && *keep_unlocked) {
-                            out.push(id);
-                        }
-                    }
-                }
-                Ok(out)
-            }
+            BoardSelectOp::Filter(..) => unreachable!(),
         }
     }
     fn connection(&mut self, ids: &[u64], reach: Option<Reach>) -> R<Vec<u64>> {
@@ -2592,6 +2803,16 @@ impl Session for Doc {
     fn hits_seen(&mut self, at: XY, t: f64, scene: &Scene) -> R<Vec<u64>> {
         Doc::hits_seen(self, at, t, scene)
     }
+    fn prefer_active_layer_hits(
+        &mut self,
+        filtered: &[u64],
+        at: XY,
+        t: f64,
+        view_mm: Option<XY>,
+        scene: &Scene,
+    ) -> R<Vec<u64>> {
+        Doc::prefer_active_layer_hits(self, filtered, at, t, view_mm, scene)
+    }
     fn unrouted(&mut self) -> R<Vec<Unrouted>> {
         Doc::unrouted(self)
     }
@@ -2623,10 +2844,17 @@ impl Session for Doc {
         Ok(false)
     }
     fn kind(&mut self, id: u64) -> R<(String, bool)> {
+        if pieces::is_table_cell(id) {
+            let owner = self.owner(id)?;
+            return Ok(("table_cell".into(), self.kind(owner)?.1));
+        }
         if pieces::is_piece(id) {
             // What holds its footprint holds it too.
             let (t, owner) = (self.raw(id)?, self.owner(id)?);
             return Ok((kind_name(t).into(), t.flags & KB_FLAG_LOCKED != 0 || self.kind(owner)?.1));
+        }
+        if let Some(locked) = self.groups.sch_locked(id) {
+            return Ok(("group".into(), locked || self.inherited_lock(id).is_some()));
         }
         let t = self.get(id)?;
         let locked = if t.flags & KB_FLAG_LOCKED != 0 || self.inherited_lock(id).is_some() {
@@ -2692,22 +2920,28 @@ impl Session for Doc {
         if let (Edit::DragTrack { ids, from, to, way, free, alone, trail }, KB_DOC_BOARD) = (edit, self.kind) {
             return self.drag_track(actor, ids, *from, *to, *way, *free, *alone, trail);
         }
+        if let (Edit::SpreadTracks { ids, around, from, to, distance }, KB_DOC_BOARD) = (edit, self.kind) {
+            return self.spread_tracks(actor, *around, ids, *from, *to, *distance);
+        }
         if let (Edit::OptimizeTracks { ids, corners }, KB_DOC_BOARD) = (edit, self.kind) {
             let batch = self.optimize_tracks(ids, *corners)?;
             return if batch.put.is_empty() && batch.gone.is_empty() { Ok(vec![]) } else { self.commit_batch(actor, op_label(edit), batch) };
-        }
-        if let (Edit::Reshape { id, points }, KB_DOC_BOARD) = (edit, self.kind) {
-            let batch = self.reshape(*id, points)?;
-            return self.commit_batch(actor, "Tune length", batch);
-        }
-        if let (Edit::ReshapePair { ids, points }, KB_DOC_BOARD) = (edit, self.kind) {
-            let batch = self.reshape_pair(*ids, points)?;
-            return self.commit_batch(actor, "Tune pair", batch);
         }
         if let (Edit::RoutePair { halves, width, via_size, via_drill, shove, keep_loops }, KB_DOC_BOARD) = (edit, self.kind) {
             let batch = self.pair_batch(halves, routing::Sizes { width: *width, via: *via_size, drill: *via_drill }, *shove, *keep_loops)?;
             return self.commit_batch(actor, "Route pair", batch);
         }
+        // Whole-table edits on selected table cells act on their parent table.
+        // Delete keeps cell IDs so staged_pieces empties only the cells' text;
+        // Duplicate keeps cell IDs so rewrite() trims or refuses generated tables;
+        // SetProperty/SetProperties promotes only "Locked" to the parent table.
+        let promoted_edit;
+        let edit = if let Some(e) = self.promote_table_cells_in_edit(edit)? {
+            promoted_edit = e;
+            &promoted_edit
+        } else {
+            edit
+        };
         self.takes_pieces(edit)?;
         if matches!(
             edit,
@@ -2777,7 +3011,7 @@ impl Session for Doc {
             // A field is written with its symbol, but no pin goes anywhere.
             let ids = crate::editors::shared::touches(edit).0;
             let fields = !ids.is_empty() && ids.iter().all(|id| pieces::is_sheet_field(*id));
-            batch.join = !fields && (placed(edit) || matches!(edit, Edit::Drag { .. } | Edit::DragTurned { .. } | Edit::Duplicate { .. } | Edit::Flip { .. } | Edit::BreakWires { .. } | Edit::SwapPlaces { .. } | Edit::Unfold { .. } | Edit::PutOn { .. }));
+            batch.join = !fields && (placed(edit) || matches!(edit, Edit::Drag { .. } | Edit::DragFree { .. } | Edit::DragTurned { .. } | Edit::Duplicate { .. } | Edit::Flip { .. } | Edit::BreakWires { .. } | Edit::SwapPlaces { .. } | Edit::Unfold { .. } | Edit::PutOn { .. }));
             // The dots of a turned drag were set for where everything is once it is turned.
             let turning = std::mem::take(&mut self.turning).filter(|t| t.0 == self.rev);
             let left = match edit {
@@ -2831,7 +3065,7 @@ impl Session for Doc {
         let mut symbols = None;
         let a = api();
         let mut tx = 0;
-        status("begin", unsafe {
+        status("begin", waited(|| unsafe {
             a.kb_tx_begin(
                 self.h,
                 actor.as_ptr(),
@@ -2840,7 +3074,7 @@ impl Session for Doc {
                 label.len(),
                 &mut tx,
             )
-        })?;
+        }))?;
         if let Err(e) = self.stage_joints(tx, &dots, &spare) {
             status("rollback", unsafe { a.kb_tx_rollback(self.h, tx) })?;
             return Err(e);
@@ -2898,13 +3132,13 @@ impl Session for Doc {
                     )
                     .ok_or("Invalid item UUID")?;
                     let text = sections::as_filed(n);
-                    status("write", unsafe { a.kb_tx_put(self.h, tx, hi, lo, text.as_ptr(), text.len()) })?;
+                    status("write", waited(|| unsafe { a.kb_tx_put(self.h, tx, hi, lo, text.as_ptr(), text.len()) }))?;
                 } else {
                     self.stage_node(tx, n)?;
                 }
             }
             for g in &extra_gone {
-                status("delete", unsafe { a.kb_tx_delete(self.h, tx, g.uuid_hi, g.uuid_lo) })?;
+                status("delete", waited(|| unsafe { a.kb_tx_delete(self.h, tx, g.uuid_hi, g.uuid_lo) }))?;
             }
             Ok(())
         });
@@ -2912,18 +3146,16 @@ impl Session for Doc {
             status("rollback", unsafe { a.kb_tx_rollback(self.h, tx) })?;
             return Err(e);
         }
-        status("commit", unsafe {
-            a.kb_tx_commit(self.h, tx, &mut self.rev)
-        })?;
+        status("commit", waited(|| unsafe { a.kb_tx_commit(self.h, tx, &mut self.rev) }))?;
         self.refresh()?;
         Ok(ids.iter().copied().chain(asked.into_iter().filter(|id| pieces::is_piece(*id))).collect())
     }
     fn undo(&mut self, actor: &str) -> R<()> {
-        let code = unsafe { api().kb_undo(self.h, actor.as_ptr(), actor.len()) };
+        let code = waited(|| unsafe { api().kb_undo(self.h, actor.as_ptr(), actor.len()) });
         self.history_result("undo", actor, code)
     }
     fn redo(&mut self, actor: &str) -> R<()> {
-        let code = unsafe { api().kb_redo(self.h, actor.as_ptr(), actor.len()) };
+        let code = waited(|| unsafe { api().kb_redo(self.h, actor.as_ptr(), actor.len()) });
         self.history_result("redo", actor, code)
     }
     fn layers(&mut self) -> R<Vec<LayerInfo>> {
@@ -2932,7 +3164,10 @@ impl Session for Doc {
     fn tried(&mut self, id: u64, changes: &[(String, String)]) -> R<Properties> {
         self.try_properties(id, changes)
     }
-    fn properties(&mut self, id: u64) -> R<Properties> {
+    fn properties_with(&mut self, id: u64, known: Option<bool>) -> R<Properties> {
+        if pieces::is_table_cell(id) {
+            return self.table_cell_properties(id);
+        }
         if pieces::is_pad(id) {
             return self.pad_properties(id);
         }
@@ -2973,7 +3208,11 @@ impl Session for Doc {
         let power = t.kind == KB_ITEM_SYMBOL && self.text_at(t.name_off, t.name_len)?.starts_with("power:");
         if self.kind == KB_DOC_SCHEMATIC && (power || matches!(t.kind, KB_ITEM_WIRE | KB_ITEM_JUNCTION | KB_ITEM_LABEL)) {
             // Without the project's other sheets there may be no name. The rest is still worth showing.
-            let net = self.sheet_net(id).unwrap_or_default();
+            let net = match known {
+                None => self.sheet_net(id).unwrap_or_default(),
+                Some(true) => self.known_net(id),
+                Some(false) => Some(NET_LATER.into()),
+            };
             if let Some((field, net)) = fields.iter_mut().find(|f| f.0 == "Net").zip(net) {
                 field.1 = net;
             }
@@ -3017,6 +3256,10 @@ impl Session for Doc {
                 if let Some(net) = own.iter_mut().find(|f| f.0 == "Net") {
                     net.1 = self.text_at(t.net_off, t.net_len)?.into();
                 }
+                if t.kind == KB_ITEM_STITCHING {
+                    // Its place is that of its outline, and no more its own than its name.
+                    fields.clear();
+                }
                 fields.retain(|f| !own.iter().any(|o| o.0 == f.0));
                 if let (Some(name), Some(kind)) = (plates::name(&node), fields.iter_mut().find(|f| f.0 == "Kind")) {
                     kind.1 = name.into();
@@ -3034,6 +3277,21 @@ impl Session for Doc {
             fields.extend(last);
         }
         Ok(fields)
+    }
+
+    fn custom_property_names(&mut self, id: u64) -> Vec<String> {
+        if pieces::is_pad(id) || pieces::is_sheet_field(id) || pieces::is_piece(id) {
+            return vec![];
+        }
+        let Ok(t) = self.raw(id) else { return vec![] };
+        if t.uuid_hi == 0 && t.uuid_lo == 0 {
+            return vec![];
+        }
+        let Ok(node) = self.node_of(id) else { return vec![] };
+        node.all("property")
+            .filter(|f| f.items().len() > 2 && f.items()[1].items().is_empty())
+            .map(|f| f.arg(0))
+            .collect()
     }
 }
 
@@ -3296,6 +3554,14 @@ fn real_sheets() {
 }
 
 impl Document {
+    /// Use the unformatted project references and include unsaved sibling sheets.
+    pub(crate) fn chain_netlist(&mut self) -> R<crate::editors::sexpr::Sexpr> {
+        let _turn = self.turn()?;
+        let (file, _, root) = review::sheet_now(self.engine.as_mut(), self.path.clone())?;
+        review::project_netlist(self.engine.as_mut(), &file, &root, &sheets_beside(&file))
+            .ok_or_else(|| "Could not read the schematic netlist".into())
+    }
+
     /// Render a transient sheet without registering a second live editor or
     /// changing the selection, revision or history of the editable document.
     pub(crate) fn preview_sheet(text: &str, sheet: &Path, root: &Path, project: &str, path: &str, variant: &str, place: text_vars::Place) -> R<Scene> {
@@ -3334,5 +3600,44 @@ mod project_gen_tests {
         // A Reader created after the project refresh installs cleanly.
         let fresh_reader = doc.reader();
         assert!(doc.install(fresh_reader).is_some());
+    }
+}
+
+#[cfg(test)]
+mod read_tests {
+    use super::*;
+
+    /// An engine whose list is longer at each of the first `grows` calls.
+    fn growing(grows: u64) -> R<Vec<u8>> {
+        let mut calls = 0;
+        read(0, |out: *mut u8, len, n| {
+            calls += 1;
+            let has = 3 + calls.min(grows);
+            // SAFETY: `read` gives a place for the count and room for `len`.
+            unsafe {
+                *n = has;
+                if (len as u64) < has {
+                    return KB_E_SMALL;
+                }
+                for i in 0..has as usize {
+                    out.add(i).write(7);
+                }
+            }
+            KB_OK as i32
+        })
+    }
+
+    #[test]
+    fn a_list_that_grows_between_calls_is_read() {
+        assert_eq!(growing(1).unwrap(), [7; 4]);
+        assert_eq!(growing(5).unwrap(), [7; 8]);
+        assert!(growing(1000).is_err());
+    }
+
+    #[test]
+    fn too_small_without_a_larger_count_is_an_error() {
+        let mut calls = 0;
+        assert!(read(4, |_: *mut u8, _, _| { calls += 1; KB_E_SMALL }).is_err());
+        assert_eq!(calls, 1);
     }
 }

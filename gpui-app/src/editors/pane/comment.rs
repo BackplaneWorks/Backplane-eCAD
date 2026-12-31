@@ -6,6 +6,7 @@
 //! person is in another pane beside it. Without a subscriber the key does nothing. A text field
 //! or a dialog keeps `;` for itself, so the host should not reserve it.
 //!
+//! The right-click menu on both canvases runs the same command as the key.
 //! The standalone app is its own host (`ask_for_notes`). As in a standalone KiCad the key asks for
 //! a note there, which goes to whoever polls the events socket.
 use super::*;
@@ -167,7 +168,8 @@ fn class(key: &str, sort: &str, board: bool) -> &'static str {
     }
 }
 
-fn item(sheet: &mut Sheet, id: u64, board: bool) -> Result<CommentItem, String> {
+/// Without the net of what is on a sheet unless the names are `known`.
+fn item(sheet: &mut Sheet, id: u64, board: bool, known: bool) -> Result<CommentItem, String> {
     let doc = &mut sheet.doc;
     let (kind, owner) = (doc.kind(id)?.0, doc.owner(id)?);
     let filed = doc.filed(id).unwrap_or_default();
@@ -175,7 +177,7 @@ fn item(sheet: &mut Sheet, id: u64, board: bool) -> Result<CommentItem, String> 
         list.iter().find(|p| p.0 == name).map(|p| p.1.clone()).unwrap_or_default()
     };
     let part = matches!(kind.as_str(), "footprint" | "symbol");
-    let names = if part || owner != id { doc.properties(owner)? } else { vec![] };
+    let names = if part || owner != id { doc.properties_now(owner, false)? } else { vec![] };
     let reference = of(&names, "Reference");
     let is_pin = is_pad(id) || owner != id && kind == "pin";
     let class = match kind.as_str() {
@@ -194,7 +196,7 @@ fn item(sheet: &mut Sheet, id: u64, board: bool) -> Result<CommentItem, String> 
         kind: class.into(),
         id: doc.uuid(id).unwrap_or_default(),
         pin: if is_pin { format!("{reference}.{}", doc.pin_name(id)?) } else { String::new() },
-        net: if part { String::new() } else { doc.class_net(id).ok().flatten().unwrap_or_default() },
+        net: if part || !known { String::new() } else { doc.class_net(id).ok().flatten().unwrap_or_default() },
         layer: if board { first_layer(&filed.layers) } else { String::new() },
         value: if part { of(&names, "Value") } else { String::new() },
         at: filed.at,
@@ -209,7 +211,8 @@ fn titles(sheet: &Sheet) -> HashMap<String, String> {
     layers.iter().flat_map(|l| l.items().iter().skip(1)).filter(|l| l.items().len() > 3).map(|l| (l.arg(0), l.arg(2))).collect()
 }
 
-pub(super) fn collect(sheet: &mut Sheet) -> CommentKey {
+/// What is chosen, and whether nets are left out because their names are not `known`.
+pub(super) fn collect(sheet: &mut Sheet, known: bool) -> (CommentKey, bool) {
     let chosen = sheet.tools.ordered();
     let board = sheet.doc.path().extension().is_some_and(|e| e == "kicad_pcb");
     let titles = if board && !chosen.is_empty() { titles(sheet) } else { HashMap::new() };
@@ -220,11 +223,13 @@ pub(super) fn collect(sheet: &mut Sheet) -> CommentKey {
         empty_selection: chosen.is_empty(),
         ..Default::default()
     };
+    let mut left_out = false;
     for id in chosen {
         // One that an agent just took away is nothing to comment on.
-        let Ok(mut item) = item(sheet, id, board) else { continue };
+        let Ok(mut item) = item(sheet, id, board, known) else { continue };
         if let Some(title) = titles.get(&item.layer) { item.layer.clone_from(title) }
-        if item.kind == "SCH_NO_CONNECT" && item.net.is_empty() {
+        left_out |= !known && matches!(item.kind.as_str(), "SCH_LINE" | "SCH_JUNCTION" | "SCH_NO_CONNECT" | "SCH_BUS_WIRE_ENTRY" | "SCH_LABEL" | "SCH_GLOBALLABEL" | "SCH_HIERLABEL" | "SCH_DIRECTIVE_LABEL" | "SCH_PIN" | "SCH_SHEET_PIN");
+        if known && item.kind == "SCH_NO_CONNECT" && item.net.is_empty() {
             // Its net is that of the pin under it.
             let pin = sheet.doc.swappable().ok().and_then(|pins| pins.iter().find(|p| (p.at[0] - item.at[0]).hypot(p.at[1] - item.at[1]) < 1e-4)?.id);
             item.net = pin.and_then(|pin| sheet.doc.class_net(pin).ok().flatten()).unwrap_or_default();
@@ -241,7 +246,7 @@ pub(super) fn collect(sheet: &mut Sheet) -> CommentKey {
         let (w, h) = (w / scale / 2., h / scale / 2.);
         key.bounds = Some([x - w, y - h, x + w, y + h]);
     }
-    key
+    (key, left_out)
 }
 
 /// What a picture of `key` shows, and its size: a tenth more than what is chosen, at least 2 mm.
@@ -302,11 +307,63 @@ fn sheet_path(nav: &HierarchyNavState) -> String {
     chain.iter().filter(|n| n.depth > 0).fold(root + "/", |path, n| path + &n.name + "/")
 }
 
+/// Leave a right drag to the pan tool, allowing a little movement on a click.
+pub(super) fn is_click(start: Point<Pixels>, end: Point<Pixels>) -> bool {
+    let delta = end - start;
+    f32::from(delta.x).hypot(f32::from(delta.y)) < 4.
+}
+
 impl KicadBloodPane {
-    fn comment(&mut self, mode: EditorMode) -> Result<CommentKey, String> {
+    pub(super) fn comments_available(&self, cx: &App) -> bool {
+        !self.group.notes.get() || self.of_main(cx, |main| main.ipc.socket_path().is_some()) == Some(true)
+    }
+
+    /// Pick only after a right click is distinguished from a pan. A click on
+    /// empty space or on a member of the selection keeps the whole selection.
+    pub(super) fn select_for_comment(&mut self, at: Point<Pixels>) {
+        let Ok((sheet, filter)) = self.picked() else { return };
+        let raw = sheet.view.pointer(at);
+        let (tools, mut pick) = sheet.picking(filter);
+        let Some(hit) = pick.hit(raw) else { return };
+        if tools.selection.contains(&hit)
+            || pick.doc.owner(hit).is_ok_and(|id| tools.selection.contains(&id))
+        {
+            return;
+        }
+        let ids = pick.whole(vec![hit]);
+        if pick.error.is_some() || ids.is_empty() || ids.iter().any(|id| tools.selection.contains(id)) {
+            return;
+        }
+        tools.choose(&ids);
+        sheet.children.clear();
+        self.sync();
+    }
+
+    pub(super) fn comment_menu(&self, at: Point<Pixels>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = self.theme;
+        let item = div().id("comment-selection").occlude().cursor_pointer()
+            .bg(theme.raise()).border_1().border_color(theme.rule()).px_3().py_2()
+            .text_color(theme.text()).hover(|s| s.bg(theme.hover()))
+            .child("Comment to Backplane…")
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.comment_menu = None;
+                cx.notify();
+            }))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.comment_menu = None;
+                this.run(Command::Comment, window, cx);
+            }));
+        deferred(anchored().position(at).snap_to_window().child(item)).with_priority(1)
+    }
+
+    /// And whether it is without nets whose names are being looked up.
+    fn comment(&mut self, mode: EditorMode, cx: &mut Context<Self>) -> Result<(CommentKey, bool), String> {
         let path = if mode == EditorMode::Schematic { sheet_path(&self.hierarchy) } else { String::new() };
         let sheet = self.sheets.get_mut(&mode).ok_or_else(|| format!("No {} is open", mode.label()))?;
-        Ok(CommentKey { sheet_path: path, ..collect(sheet) })
+        let known = sheet.doc.nets_wanted().is_none();
+        let (key, left_out) = collect(sheet, known);
+        let waits = left_out && !self.sheet_names_known(cx) && self.looking_up();
+        Ok((CommentKey { sheet_path: path, ..key }, waits))
     }
 
     /// Something of the main pane, which has the socket.
@@ -334,8 +391,16 @@ impl KicadBloodPane {
         if self.overlaid() {
             return request.reply_ok(json!({"status": 7, "error": actions::OCCUPIED}));
         }
-        let key = match self.comment(mode) {
-            Ok(key) => key,
+        let key = match self.comment(mode, cx) {
+            Ok((_, true)) => {
+                return cx.spawn(async move |this, cx| {
+                    while this.update(cx, |p, _| p.looking_up()).unwrap_or(false) {
+                        cx.background_executor().timer(std::time::Duration::from_millis(20)).await;
+                    }
+                    let _ = this.update(cx, |p, cx| p.answer_comment(request, mode, socket, cx));
+                }).detach();
+            }
+            Ok((key, _)) => key,
             Err(e) => return request.reply_err(e),
         };
         let frame = self.comment_frame(mode, cx);
@@ -349,7 +414,10 @@ impl KicadBloodPane {
     /// The key itself, on the board or a sheet.
     pub(super) fn comment_key(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
         let mode = self.mode();
-        let mut key = self.comment(mode)?;
+        let (mut key, waits) = self.comment(mode, cx)?;
+        if waits && self.after_names(live_probe::Later::Comment) {
+            return Ok(());
+        }
         let scene = self.sheets[&mode].scene.clone();
         if self.group.notes.get() {
             let Some(socket) = self.of_main(cx, |main| main.ipc.socket_path().map(Path::to_owned)).flatten() else {
@@ -393,6 +461,35 @@ impl KicadBloodPane {
 mod tests {
     use super::*;
     use core::prelude::v1::test;
+
+    #[test]
+    fn a_right_click_allows_a_little_motion_before_panning() {
+        let start = point(px(25.), px(30.));
+        assert!(is_click(start, start));
+        assert!(is_click(start, point(px(23.), px(31.))));
+        assert!(!is_click(start, point(px(25.), px(34.))));
+        assert!(!is_click(start, point(px(28.), px(27.))));
+    }
+
+    #[test]
+    fn selected_geometry_survives_the_event_and_socket_png() {
+        let tmp = tempfile::tempdir().unwrap();
+        let key = CommentKey { bounds: Some([0., 0., 8., 4.]), ..Default::default() };
+        for shape in [
+            canvas::Shape::Rect([4., 2.], [4., 2.], 0., 0.),
+            canvas::Shape::Line([0., 2.], [8., 2.], 0.25),
+        ] {
+            let mut scene = canvas::Scene::new(vec![canvas::Item { id: 42, layer: 0, color: 0xff0000ff, shape }]);
+            scene.selected.insert(42);
+            let picture = draw(&scene, &key).unwrap();
+            let saved = kept(Some(picture.clone()), &tmp.path().join("api.sock")).unwrap();
+            let bytes = std::fs::read(saved["path"].as_str().unwrap()).unwrap();
+            assert_eq!(bytes.as_slice(), picture.png.as_ref());
+            let png = image::load_from_memory(&bytes).unwrap().to_rgb8();
+            assert_eq!(png.get_pixel(400, 266).0, [255, 226, 106]);
+            assert_ne!(png.get_pixel(400, 30), png.get_pixel(400, 266));
+        }
+    }
 
     #[test]
     fn names_are_kept_once_and_in_order() {
@@ -484,21 +581,25 @@ mod tests {
     #[ignore = "KICAD_PROBE_BOARD with parts and connected pads, and KICAD_BLOOD_LIB"]
     fn a_comment_says_what_is_chosen() {
         let mut pcb = Sheet::new(Sheet::load(Path::new(&std::env::var("KICAD_PROBE_BOARD").unwrap()), None).unwrap());
-        let none = collect(&mut pcb);
+        let none = collect(&mut pcb, true).0;
         assert!(none.empty_selection && none.items.is_empty() && none.references.is_empty());
         let pads: Vec<u64> = pcb.scene.pieces.iter().map(|p| p.1).filter(|id| is_pad(*id)).collect();
         let pad = pads.into_iter().find(|id| pcb.doc.class_net(*id).ok().flatten().is_some_and(|n| !n.is_empty())).unwrap();
         let part = pcb.doc.owner(pad).unwrap();
         pcb.tools.selection.extend([pad, part]);
-        let key = collect(&mut pcb);
+        let key = collect(&mut pcb, true).0;
         assert_eq!((key.index, key.empty_selection, key.items.len()), (63, false, 2));
         assert_eq!(key.references.len(), 1);
         assert_eq!(key.pins, [format!("{}.{}", key.references[0], pcb.doc.pin_name(pad).unwrap())]);
         assert_eq!(key.nets, [pcb.doc.class_net(pad).unwrap().unwrap()]);
         assert!(key.bounds.is_some());
         let part = key.items.iter().find(|i| i.kind == "FOOTPRINT").unwrap();
-        assert!(part.net.is_empty() && part.id.len() == 36 && matches!(part.layer.as_str(), "F.Cu" | "B.Cu"));
-        assert!(key.items.iter().any(|i| i.kind == "PAD" && i.layer.ends_with(".Cu")), "{:?}", key.items);
+        // The ecc83 demo uses custom copper names, which are also sent in the comment.
+        let names = titles(&pcb);
+        let named = |layer: &str, label: &str| names.get(layer).map_or(layer, String::as_str) == label;
+        assert!(part.net.is_empty() && part.id.len() == 36 && (named("F.Cu", &part.layer) || named("B.Cu", &part.layer)), "{part:?}");
+        let copper = |label: &str| label.ends_with(".Cu") || names.iter().any(|(k, v)| k.ends_with(".Cu") && v == label);
+        assert!(key.items.iter().any(|i| i.kind == "PAD" && copper(&i.layer)), "{:?}", key.items);
         assert!(key.items.iter().all(|i| i.reference == key.references[0]));
     }
 
@@ -520,7 +621,7 @@ mod tests {
         let mut pick: HashSet<u64> = sheet.scene.items().iter().map(|i| i.id).chain(sheet.scene.pieces.iter().map(|p| p.1)).collect();
         pick.retain(|id| sheet.doc.uuid(*id).is_ok_and(|u| asked.contains(u.as_str())));
         sheet.tools.selection.extend(pick);
-        let ours = collect(&mut sheet);
+        let ours = collect(&mut sheet, true).0;
         let ours: HashMap<&str, &CommentItem> = ours.items.iter().map(|i| (i.id.as_str(), i)).collect();
         let (mut off, mut same, mut missing) = (HashMap::<String, Vec<String>>::new(), 0, vec![]);
         for item in items {

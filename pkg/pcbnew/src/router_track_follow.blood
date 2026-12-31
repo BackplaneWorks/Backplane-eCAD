@@ -44,7 +44,9 @@ priv fn line_trail(mut b: pcbnew.board.Board,idx: BoardIndex,seed: u64,mouse: [P
     p.backward = whole.at == 0 && hand == .Start
     let line = LineDragged { line:vertices(whole.old),old:whole.old.clone(),trace:track_trace(it),hand,whole:move whole }
     let v = ViaDragged { via:pcbnew.board.NONE,from:mouse[0],first:mouse[0],leads:[],boxes:[],bend }
-    .Some(Trail { seed,shove:true,bend,mouse:[],last:mouse[0],v:move v,line:.Some(move line),p:move p,sizes:sizes_of(b) })
+    let sizes = sizes_of(b)
+    put_forks(mut p,mut b,idx)
+    .Some(Trail { seed,shove:true,bend,mouse:[],last:mouse[0],v:move v,line:.Some(move line),p:move p,sizes })
 }
 
 // Leaves the index as it was, but not what was added to the board.
@@ -64,7 +66,7 @@ priv fn shoving(mut t: Trail,mut b: pcbnew.board.Board,mut idx: BoardIndex,mouse
             if t.bend || p.own.legs.is_empty() || !cuts_arc(d.legs,l.whole.parts,l.old,p.own) { out = all_or_nothing(p,mut b,idx,l.whole,d.legs) }
         }
     }
-    go_to(mut p,mut idx,b,[],[])
+    put_back(mut p,mut idx,b)
     move out
 }
 
@@ -137,7 +139,7 @@ priv fn walk_step(mut t: Trail,mut b: pcbnew.board.Board,idx: BoardIndex,at: Poi
     t.loose = false
     let seed = t.seed
     let hand = t.hand
-    let walks = Walks {}
+    let walks = Walks { kin:true }
     if dragged(mut b,idx,seed,hand,at,false,t.bend,mut t.loose,mut walks) is .Some(now) { t.walked = .Some(now); t.last = at; return }
     let blocked = at
     for _ in 0..8u64 {

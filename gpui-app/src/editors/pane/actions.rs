@@ -50,6 +50,7 @@ enum Does {
     Finding(bool),
     PlanNote,
     PlanSplit,
+    PlanReplan,
     PlanDecide(PlanStep),
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -81,6 +82,26 @@ const COMMON: &[(&str, Does)] = {
     use Command::*;
     use Does::*;
     &[
+        ("Control.checkInTeamLibrary", Does::Id("team.checkin")),
+        ("Control.updateTeamLibrary", Does::Id("team.update")),
+        ("Control.teamPartCheckIn", Does::Id("team.partcheckin")),
+        ("Control.teamPartRevise", Does::Id("team.revise")),
+        ("Control.teamPartCancelRevision", Does::Id("team.cancel")),
+        ("Control.teamPartReleaseClaim", Does::Id("team.unlock")),
+        ("Control.teamPartRelease", Does::Id("team.release")),
+        ("Control.teamPartTransition", Does::Id("team.transition")),
+        ("Control.teamPartHistory", Does::Id("team.history")),
+        ("API.pluginsReload", Does::Id("api.reload")),
+        ("API.pluginsShowFolder", Does::Id("api.folder")),
+        ("Embed.embededFile", Id("file.embed_add")),
+        ("Embed.extractFile", Id("file.embed_extract")),
+        ("Embed.removeFile", Id("file.embed_remove")),
+        ("InteractiveSelection.SelectColumns", Id("table.select_columns")),
+        ("InteractiveSelection.Rows", Id("table.select_rows")),
+        ("InteractiveSelection.SelectTable", Id("table.select_table")),
+        ("Control.selectColumns", Id("table.choose_columns")),
+        ("Control.expandAll", Id("tree.expand_all")),
+        ("Control.collapseAll", Id("tree.collapse_all")),
         ("Control.open", Run(Open)),
         ("Control.save", Run(Save)),
         ("Control.saveAll", SaveAll),
@@ -160,6 +181,7 @@ const COMMON: &[(&str, Does)] = {
         ("Control.gridFast2", Run(GridFast2)),
         ("Control.gridFastCycle", Run(GridFastCycle)),
         ("Control.toggleGridOverrides", Run(ToggleGridOverrides)),
+        ("Interactive.search", Run(Search)),
         ("Checker.nextMarker", Finding(true)),
         ("Checker.prevMarker", Finding(false)),
         ("Checker.excludeMarker", Id("inspect.exclude_marker")),
@@ -179,9 +201,16 @@ const COMMON: &[(&str, Does)] = {
         ("SuiteControl.configurePaths", Id("tools.configure_paths")),
         ("SuiteControl.listHotKeys", Id("help.list_hotkeys")),
         ("SuiteControl.about", Id("help.about")),
+        ("SuiteControl.gettingStarted", Id("help.getting_started")),
+        ("SuiteControl.help", Id("help.manual")),
+        ("SuiteControl.getInvolved", Id("help.get_involved")),
+        ("Control.showGitCommitPane", Id("view.version_control")),
+        ("SuiteControl.donate", Id("help.donate")),
+        ("SuiteControl.reportBug", Id("help.report_bug")),
         ("Control.editGrids", Id("view.edit_grids")),
         ("Control.toggleBoundingBoxes", Run(ToggleBoundingBoxes)),
         ("Groups.groupProperties", Id("group.properties")),
+        ("Groups.selectNewGroupMember", Id("group.pick_member")),
         ("TableEditor.addRowAbove", Id("table.add_row_above")),
         ("TableEditor.addRowBelow", Id("table.add_row_below")),
         ("TableEditor.addColBefore", Id("table.add_col_before")),
@@ -204,6 +233,29 @@ const COMMON: &[(&str, Does)] = {
         ("Control.cursorRightFast", Run(CursorStep { dx: 1, dy: 0, fast: true })),
         ("Control.cursorClick", Run(CursorClick)),
         ("Control.cursorDblClick", Run(CursorDblClick)),
+        ("Control.new", Run(Page(EditorMode::Project))),
+        ("Control.quit", Id("view.close_tab")),
+        ("Control.updateFind", Redraw),
+        ("Control.updatePreferences", Redraw),
+        ("Control.updateUnits", Redraw),
+        ("Control.refreshPreview", Redraw),
+        ("Interactive.updateMenu", Redraw),
+        ("Interactive.replaceAll", Id("edit.replace")),
+        ("Interactive.replaceAndFindNext", Id("edit.replace")),
+        ("Control.activatePointEditor", Nothing),
+        ("Control.showContextMenu", Nothing),
+        ("Control.gridPreset", Nothing),
+        ("Control.zoomPreset", Nothing),
+        ("InteractivePicker.pickerTool", Nothing),
+        ("InteractivePicker.pickerSubTool", Nothing),
+        ("InteractiveSelection", Nothing),
+        ("InteractiveSelection.cursor", Nothing),
+        ("InteractiveSelection.reselectItem", Nothing),
+        ("InteractiveSelection.selectItem", Nothing),
+        ("InteractiveSelection.selectItems", Nothing),
+        ("InteractiveSelection.unselectItem", Nothing),
+        ("InteractiveSelection.unselectItems", Nothing),
+        ("InteractiveSelection.selectionMenu", Nothing),
     ]
 };
 
@@ -214,6 +266,7 @@ const BOARD_COMMON: &[(&str, Does)] = &[
     ("Control.magneticSnapActiveLayer", Does::Run(Command::MagneticSnapActiveLayer)),
     ("Control.magneticSnapAllLayers", Does::Run(Command::MagneticSnapAllLayers)),
     ("Control.magneticSnapToggle", Does::Run(Command::MagneticSnapToggle)),
+    ("Control.smartGuidesToggle", Does::Run(Command::ToggleSmartGuides)),
     ("Control.saveCopy", Does::Run(Command::SaveCopy)),
     ("Control.gridSetOrigin", Does::Id("board.grid_origin")),
     ("Control.editGridOrigin", Does::Id("board.grid_origin")),
@@ -272,6 +325,16 @@ const SCHEMATIC: &[(&str, Does)] = {
         ("EditorControl.importGraphics", Run(ImportGraphics)),
         ("EditorControl.nextUnit", Run(NextUnit)),
         ("EditorControl.highlightNet", Run(Highlight)),
+        ("EditorControl.rescueSymbols", Id("sch.rescue_symbols")),
+        ("EditorControl.remapSymbols", Id("sch.remap_symbols")),
+        ("NavigateTool.changeSheet", Id("sch.change_sheet")),
+        ("RemoteSymbols.showPanel", Does::Id("sch.remote_symbols")),
+        ("MdwPartTool.assignPart", Does::Id("team.assign")),
+        ("EditorControl.createNetChain", Id("sch.net_chain_create")),
+        ("EditorControl.createNetChainBetweenPins", Id("sch.net_chain_between")),
+        ("EditorControl.nameNetChain", Id("sch.net_chain_rename")),
+        ("EditorControl.removeFromNetChain", Id("sch.net_chain_remove")),
+        ("EditorControl.replaceTerminalPin", Id("sch.net_chain_replace")),
         ("EditorControl.highlightNetChain", Id("view.highlight_net_chain")),
         ("EditorControl.updateNetHighlighting", Id("view.update_net_highlighting")),
         ("EditorControl.markSimExclusions", Id("view.mark_sim_exclusions")),
@@ -279,6 +342,7 @@ const SCHEMATIC: &[(&str, Does)] = {
         ("EditorControl.showOperatingPointCurrents", Id("view.show_op_currents")),
         ("Simulator.toggleLegend", Id("sim.toggle_legend")),
         ("Simulator.toggleTrackCursor", Id("sim.toggle_track_cursor")),
+        ("Simulator.toggleSmithChart", Id("sim.toggle_smith_chart")),
         ("Simulator.toggleDottedSecondary", Id("sim.toggle_dotted_secondary")),
         ("Simulator.toggleDarkModePlots", Id("sim.toggle_dark_mode_plots")),
         ("Simulator.exportCSV", Id("sim.export_csv")),
@@ -299,13 +363,14 @@ const SCHEMATIC: &[(&str, Does)] = {
         ("Simulation.saveWorkbookAs", Id("sim.save_workbook_as")),
         ("EditorControl.incrementAnnotations", Id("tools.increment_annotations")),
         ("EditorControl.editSymbolLibraryLinks", Id("tools.edit_symbol_library_links")),
+        ("EditorControl.editWithSymbolEditor", Run(EditInEditor)),
         ("EditorControl.editLibSymbolWithSymbolEditor", Run(EditInLibrary)),
         ("EditorControl.addVariant", Id("sch.variant_add")),
         ("EditorControl.removeVariant", Id("sch.variant_remove")),
         ("EditorControl.editVariantDescription", Id("sch.variant_description")),
         ("EditorControl.renameVariant", Id("sch.variant_rename")),
         ("EditorControl.copyVariant", Id("sch.variant_copy")),
-        ("EditorControl.clearHighlight", Dim),
+        ("EditorControl.clearHighlight", Id("view.clear_highlight")),
         ("EditorControl.showPcbNew", Run(Page(EditorMode::Pcb))),
         ("EditorTool.showHierarchy", Id("sch.hierarchy")),
         ("SchDesignBlockControl.showDesignBlockPanel", Id("view.design_blocks")),
@@ -317,6 +382,7 @@ const SCHEMATIC: &[(&str, Does)] = {
         ("SchDesignBlockControl.updateDesignBlockFromSelection", Id("design_blocks.update_from_selection")),
         ("InspectionTool.runERC", Id("inspect.erc")),
         ("InteractiveDrawing.drawSheet", Run(Sheet)),
+        ("InteractiveDrawing.drawSheetFromFile", Id("sheet.draw_from_file")),
         ("InteractiveDrawing.importSheet", Id("file.import_sheet")),
         ("InteractiveDrawing.placeDesignBlock", Id("design_blocks.place")),
         ("InteractiveDrawing.drawSheetFromDesignBlock", Id("design_blocks.place_as_sheet")),
@@ -361,6 +427,7 @@ const SCHEMATIC: &[(&str, Does)] = {
         ("InspectionTool.showBusSyntaxHelp", Id("help.bus_syntax")),
         ("InspectionTool.diffSymbol", Id("inspect.diff_symbol")),
         ("InspectionTool.checkSymbol", Id("inspect.check_symbol")),
+        ("InspectionTool.CompareSchematicWithHistory", Id("inspect.compare_with_history")),
         ("InspectionTool.CompareSchematicWithFile", Id("inspect.compare_schematic_with_file")),
         ("InteractiveEdit.editTextAndGraphics", Id("edit.text_graphics")),
         ("InteractiveEdit.lock", Run(Lock)),
@@ -428,6 +495,11 @@ const SCHEMATIC: &[(&str, Does)] = {
         ("EditorControl.importNonKicadSchematic", Id("file.import_foreign")),
         ("InteractiveSelection.SelectNode", Run(SelectConnection)),
         ("InteractiveSelection.SyncSelection", Id("view.cross_probe")),
+        ("EditorControl.angleSnapModeChanged", Redraw),
+        ("EditorControl.ddAppendFile", Id("file.import_sheet")),
+        ("EditorControl.generateBOMExternal", Id("tools.bom")),
+        ("EditorControl.restartMove", Nothing),
+        ("Simulation.newAnalysisTab", Id("sim.edit_analysis")),
     ]
 };
 
@@ -492,6 +564,8 @@ const BOARD: &[(&str, Does)] = {
         ("InteractiveRouter.RouteSelected", Id("route.selected")),
         ("InteractiveRouter.RouteSelectedFromEnd", Id("route.selected_from_end")),
         ("InteractiveRouter.Autoroute", Id("route.selected_alone")),
+        ("InteractiveRouter.SketchRoute", Id("route.sketch")),
+        ("InteractiveRouter.SketchAutoroute", Id("route.sketch_selected")),
         ("Control.flipBoard", Run(FlipBoard)),
         ("Control.trackDisplayMode", Run(TrackDisplayMode)),
         ("Control.viaDisplayMode", Run(ViaDisplayMode)),
@@ -507,6 +581,7 @@ const BOARD: &[(&str, Does)] = {
         ("Control.ratsnestModeCycle", Run(RatsnestModeCycle)),
         ("Control.localRatsnestTool", Run(LocalRatsnestTool)),
         ("Control.hideDynamicRatsnest", Run(ClearLocalRatsnest)),
+        ("EditorControl.EditFpInFpEditor", Run(EditInEditor)),
         ("EditorControl.EditLibFpInFpEditor", Run(EditInLibrary)),
         ("Control.showNetInspector", Id("view.nets")),
         ("Convert.convertToArc", Id("shape.to_arc")),
@@ -531,7 +606,7 @@ const BOARD: &[(&str, Does)] = {
         ("EditorControl.generateIPC2581File", Run(Export)),
         ("EditorControl.generatePosFile", Run(Export)),
         ("EditorControl.highlightNet", Run(Highlight)),
-        ("EditorControl.clearHighlight", Dim),
+        ("EditorControl.clearHighlight", Id("view.clear_highlight")),
         ("EditorControl.lock", Run(Lock)),
         ("EditorControl.unlock", Run(Unlock)),
         ("EditorControl.toggleLock", Run(ToggleLock)),
@@ -567,6 +642,15 @@ const BOARD: &[(&str, Does)] = {
         ("InspectionTool.ShowBoardStatistics", Id("tools.board_statistics")),
         ("InteractiveDrawing.barcode", Run(Barcode)),
         ("InteractiveDrawing.closeOutline", Nothing),
+        ("InteractiveRouter.OrthogonalPadEntry", Run(SquarePads)),
+        ("InteractiveRouter.ViaSpanModeNext", Run(ViaSpan(None))),
+        ("InteractiveRouter.ViaSpanModeThrough", Run(ViaSpan(Some(tools::ViaSpans::Through)))),
+        ("InteractiveRouter.ViaSpanModeBoard", Run(ViaSpan(Some(tools::ViaSpans::Board)))),
+        ("InteractiveRouter.ViaSpanModeSmallest", Run(ViaSpan(Some(tools::ViaSpans::Smallest)))),
+        ("InteractiveRouter.SpreadTracks", Run(SpreadTracks)),
+        ("InteractiveRouter.SpreadTracksSetDistance", Run(SpreadDistance(None))),
+        ("InteractiveRouter.IncreaseSpreadingDistance", Run(SpreadDistance(Some(true)))),
+        ("InteractiveRouter.DecreaseSpreadingDistance", Run(SpreadDistance(Some(false)))),
         ("InteractiveRouter.UndoLastSegment", Nothing),
         // The keys of a track being drawn, which KiCad does not take from another program either.
         ("InteractiveRouter.PlaceVia", Nothing),
@@ -594,6 +678,15 @@ const BOARD: &[(&str, Does)] = {
         ("InteractiveDrawing.convertImageToOutlines", Id("edit.convert_image_to_outlines")),
         ("InteractiveDrawing.placeStackup", Run(StackupTable)),
         ("InteractiveDrawing.placeCharacteristics", Id("tool.characteristics_table")),
+        ("BoardStructure.editFeature", Id("board_structure.editFeature")),
+        ("BoardStructure.drawBoundary", Id("board_structure.drawBoundary")),
+        ("BoardStructure.assignStack", Id("board_structure.assignStack")),
+        ("BoardStructure.editBoundary", Id("board_structure.editBoundary")),
+        ("BoardStructure.drawRegion", Id("board_structure.drawRegion")),
+        ("BoardStructure.drawRigidRegion", Id("board_structure.drawRigidRegion")),
+        ("BoardStructure.drawFlexRegion", Id("board_structure.drawFlexRegion")),
+        ("BoardStructure.drawBend", Id("board_structure.drawBend")),
+        ("BoardStructure.drawStiffener", Id("board_structure.drawStiffener")),
         ("MicrowaveTool.createGap", Id("tool.microwave_gap")),
         ("MicrowaveTool.createStub", Id("tool.microwave_stub")),
         ("MicrowaveTool.createStubArc", Id("tool.microwave_stub_arc")),
@@ -610,6 +703,10 @@ const BOARD: &[(&str, Does)] = {
         ("InteractiveDrawing.copperThievingZone", Id("tool.copper_thieving_zone")),
         ("Multichannel.repeatLayout", Id("multichannel.repeat_layout")),
         ("Multichannel.updateLinkedLayouts", Id("multichannel.update_linked_layouts")),
+        ("Multichannel.unlinkLayout", Id("multichannel.unlink_layout")),
+        ("Multichannel.generatePlacementRuleAreas", Id("multichannel.generate_placement_rule_areas")),
+        ("Multichannel.expandToMatchingTopology", Id("multichannel.expand_to_matching_topology")),
+        ("Multichannel.expandToLargestTopology", Id("multichannel.expand_to_largest_topology")),
         ("InteractiveDrawing.zoneCutout", Run(CutZone)),
         ("InteractiveEdit.chamferLines", Id("shape.chamfer")),
         ("InteractiveEdit.dogboneCorners", Id("shape.dogbone")),
@@ -631,13 +728,53 @@ const BOARD: &[(&str, Does)] = {
         ("Control.zonesManager", Id("tools.zones_manager")),
         ("ConstraintEditor.removeConstraints", Id("edit.remove_constraints")),
         ("ConstraintEditor.manageConstraints", Id("tools.manage_constraints")),
+        ("ConstraintEditor.addParallel", Id("edit.constraint_parallel")),
+        ("ConstraintEditor.addPerpendicular", Id("edit.constraint_perpendicular")),
+        ("ConstraintEditor.addEqualLength", Id("edit.constraint_equal_length")),
+        ("ConstraintEditor.addCollinear", Id("edit.constraint_collinear")),
+        ("ConstraintEditor.addAngular", Id("edit.constraint_angular")),
+        ("ConstraintEditor.addTangent", Id("edit.constraint_tangent")),
+        ("ConstraintEditor.addHorizontal", Id("edit.constraint_horizontal")),
+        ("ConstraintEditor.addVertical", Id("edit.constraint_vertical")),
+        ("ConstraintEditor.addFixedLength", Id("edit.constraint_fixed_length")),
+        ("ConstraintEditor.addConcentric", Id("edit.constraint_concentric")),
+        ("ConstraintEditor.addEqualRadius", Id("edit.constraint_equal_radius")),
+        ("ConstraintEditor.addFixedRadius", Id("edit.constraint_fixed_radius")),
+        ("ConstraintEditor.addArcAngle", Id("edit.constraint_arc_angle")),
+        ("ConstraintEditor.addFixedPosition", Id("edit.constraint_fixed_position")),
+        ("ConstraintEditor.addCoincident", Id("edit.constraint_coincident")),
+        ("ConstraintEditor.addPointOnLine", Id("edit.constraint_point_on_line")),
+        ("ConstraintEditor.addMidpoint", Id("edit.constraint_midpoint")),
+        ("ConstraintEditor.addSymmetric", Id("edit.constraint_symmetric")),
+        ("ConstraintEditor.showConstraints", Id("view.constraints_show")),
+        ("ConstraintEditor.hideConstraints", Id("view.constraints_hide")),
+        ("ConstraintEditor.toggleAutoConstraints", Id("edit.toggle_auto_constraints")),
+        ("GridItem.place", Id("tool.place_sub_grid")),
         ("EditorControl.findByProperties", Id("edit.find_by_properties")),
         ("EditorControl.editFootprintFields", Id("tools.footprint_fields")),
         ("GlobalEdit.migrate3DModels", Id("tools.migrate_3d_models")),
         ("EditorControl.appendBoard", Id("file.append_board")),
+        ("Control.DdAppendBoard", Id("file.append_board")),
+        ("Control.layerChanged", Redraw),
+        ("EditorControl.angleSnapModeChanged", Redraw),
+        ("EditorControl.trackViaSizeChanged", Redraw),
+        ("EditorControl.highlightItem", Id("view.toggle_net_highlight")),
+        ("InteractiveDrawing.ddPlaceReferenceImage", Id("tool.picture")),
+        ("InteractiveRouter.InlineDrag", Run(Drag)),
+        ("InteractiveRouter.CancelCurrentItem", Nothing),
+        ("InteractiveSelection.SyncSelectionWithNets", Id("view.cross_probe")),
+        ("ZoneFiller.zoneFillDirty", Run(FillZones)),
+        ("Picker.selectItemInteractively", Nothing),
+        ("Picker.selectPointInteractively", Nothing),
+        ("Generator.genStartEdit", Nothing),
+        ("Generator.genUpdateEdit", Nothing),
+        ("Generator.genFinishEdit", Nothing),
+        ("Generator.genCacnelEdit", Nothing),
+        ("InteractiveDiffPhaseSkew", Run(TuneSkew)),
         ("EditorControl.exportFootprintAssociations", Id("file.export_cmp")),
         ("EditorControl.generateReportFile", Id("file.export_rpt")),
-        ("EditorControl.generateBOM", Id("file.export_bom")),
+        ("EditorControl.generateBOM", Id("tools.footprint_bom")),
+        ("EditorControl.generateBOMLegacy", Id("file.export_bom_legacy")),
         ("PcbDesignBlockControl.showDesignBlockPanel", Id("view.design_blocks")),
         ("PcbDesignBlockControl.editDesignBlockProperties", Id("design_blocks.properties")),
         ("PcbDesignBlockControl.deleteDesignBlock", Id("design_blocks.delete")),
@@ -656,6 +793,8 @@ const BOARD: &[(&str, Does)] = {
         ("EditorControl.importNetlist", Id("file.import_netlist")),
         ("InspectionTool.ShowFootprintAssociations", Id("inspect.footprint_associations")),
         ("InspectionTool.DiffFootprint", Id("inspect.diff_footprint")),
+        ("InspectionTool.CompareBoardWithHistory", Id("inspect.compare_with_history")),
+        ("EditorControl.rescueAutosave", Id("file.rescue_autosave")),
         ("InspectionTool.CompareBoardWithFile", Id("inspect.compare_board_with_file")),
         ("EditorControl.exportFootprints", Id("file.export_footprints")),
         ("PadTool.CopyPadSettings", Id("edit.copy_pad_settings")),
@@ -710,7 +849,9 @@ const BOARD: &[(&str, Does)] = {
         ("LengthTuner.Settings", Id("tune.settings")),
         ("Plan.drawCorridor", Run(PlanCorridor)),
         ("Plan.drawPlane", Run(PlanPlane)),
+        ("Plan.moveToLayer", Id("plan.move_to_layer")),
         ("Plan.togglePlanView", Run(PlanView)),
+        ("Plan.requestReplan", PlanReplan),
         ("PointEditor.addCorner", Run(AddCorner)),
         ("PointEditor.removeCorner", Run(RemoveCorner)),
         ("PointEditor.chamferCorner", Id("edit.chamfer_corner")),
@@ -721,6 +862,7 @@ const BOARD: &[(&str, Does)] = {
         ("InteractiveEdit.moveMidpoint", Id("edit.move_point")),
         ("InteractiveDrawing.changeDimensionArrows", Run(SwitchArrows)),
         ("PositionRelative.positionRelative", Run(PositionRelative)),
+        ("PositionRelative.interactiveOffsetTool", Id("edit.interactive_offset")),
         ("ZoneFiller.zoneFill", Id("zone.fill")),
         ("ZoneFiller.zoneFillAll", Run(FillZones)),
         ("ZoneFiller.zoneUnfill", Id("zone.unfill")),
@@ -729,10 +871,24 @@ const BOARD: &[(&str, Does)] = {
         ("AlignAndDistribute.distributeVerticallyCenters", Id("distribute.v")),
         ("AlignAndDistribute.distributeHorizontallyGaps", Id("distribute.gaps_h")),
         ("AlignAndDistribute.distributeVerticallyGaps", Id("distribute.gaps_v")),
+        ("AlignAndDistribute.centerBetweenXY", Id("align.center_between_xy")),
+        ("AlignAndDistribute.centerBetweenX", Id("align.center_between_x")),
+        ("AlignAndDistribute.centerBetweenY", Id("align.center_between_y")),
         ("Control.showLayersManager", Panel(ui::PanelId::Layers)),
         ("Control.showRatsnest", Object("Ratsnest")),
         ("EditorControl.drillOrigin", Id("board.drill_origin")),
         ("Generator.makeViaStack", Run(StackFrom)),
+        ("Generator.regenerateAll", Run(RebuildAll)),
+        ("Generator.regenerateAllTuning", Run(RebuildTuning)),
+        // KiCad's own dialogs send these with an item. Without one, as here, they do nothing in KiCad either. Delete removes
+        // a pattern, and "Set as Terminal Pad A/B" sets a pad.
+        ("Generator.genRemove", Nothing),
+        ("EditorControl.setTerminalPad", Nothing),
+        ("Generator.regenerateSelected", Run(RebuildSelected)),
+        ("Generator.showManager", Id("generators.manager")),
+        ("Generator.excludeStitchVia", Run(StitchExclude)),
+        ("Generator.clearStitchViaExclusions", Run(StitchClear)),
+        ("InteractiveDrawing.drawViaStitchArea", Run(StitchArea)),
         ("GlobalEdit.changeFootprints", Run(ChangeFootprint)),
         ("GlobalEdit.updateFootprint", Run(UpdateFootprints)),
         ("InteractiveDrawing.circle", Shape(GraphicKind::Circle)),
@@ -790,11 +946,19 @@ const BOARD: &[(&str, Does)] = {
         ("GraphicEdit.trim", Id("shape.trim")),
         ("InteractiveSelection.unrouteSegment", UnrouteSegment),
         ("Plan.edit", Run(PlanView)),
+        ("FpWizard.showWizards", Does::Id("wizard.show")),
+        ("FpWizard.resetWizardPrms", Does::Id("wizard.reset")),
+        ("FpWizard.exportFpToEditor", Does::Id("wizard.export")),
+        ("ModuleEditor.loadFootprintFromBoard", Id("footprint.load_from_board")),
+        ("EditorControl.collect3DModels", Id("board.collect_3d_models")),
+        ("EditorControl.extract3DModels", Id("board.extract_3d_models")),
+        ("EditorControl.editAssembly", Id("board.edit_assembly")),
     ]
 };
 
 /// Actions handled by the Symbol Editor (`FT_SYMBOL_EDITOR`).
 const SYMBOL_EDITOR: &[(&str, Does)] = &[
+        ("SymbolLibraryControl.upgradeTeamLibraryFormat", Does::Id("team.upgrade")),
     ("EditorControl.nextUnit", Does::Id("library.next_unit")),
     ("EditorControl.previousUnit", Does::Id("library.prev_unit")),
     ("SymbolLibraryControl.nextSymbol", Does::Id("library.next_part")),
@@ -850,6 +1014,11 @@ const SYMBOL_EDITOR: &[(&str, Does)] = &[
 
 /// Actions handled by the Footprint Editor (`FT_FOOTPRINT_EDITOR`).
 const FOOTPRINT_EDITOR: &[(&str, Does)] = &[
+    ("InteractiveEdit.moveCorner", Does::Id("edit.move_point")),
+    ("InteractiveEdit.moveMidpoint", Does::Id("edit.move_point")),
+    ("FpWizard.showWizards", Does::Id("wizard.show")),
+    ("FpWizard.resetWizardPrms", Does::Id("wizard.reset")),
+    ("FpWizard.exportFpToEditor", Does::Id("wizard.export")),
     ("Control.nextFootprint", Does::Id("library.next_part")),
     ("Control.previousFootprint", Does::Id("library.prev_part")),
     ("Control.showPadNumbers", Does::Id("library.toggle_pad_numbers")),
@@ -892,28 +1061,55 @@ const FOOTPRINT_EDITOR: &[(&str, Does)] = &[
     ("PadTool.placeSmdPad", Does::Id("library.place_smd_pad")),
     ("PadTool.placeNpthPad", Does::Id("library.place_npth_pad")),
     ("PadTool.placePasteAperturePad", Does::Id("library.place_paste_pad")),
+    ("Control.ddImportFootprint", Does::Id("library.import_footprint")),
+    ("ModuleEditor.createFootprint", Does::Id("library.new_footprint")),
 ];
 
 /// `common.*` actions that apply in the Symbol and Footprint library editors
 /// (`common_control.cpp:484-485`, `symbol_editor_control.cpp:1342-1343`,
 /// `footprint_editor_control.cpp:1334-1335`).
 const LIBRARY_COMMON: &[(&str, Does)] = &[
+        ("Control.showDatasheet", Does::Run(Command::ShowDatasheet)),
+        ("Control.checkInTeamLibrary", Does::Id("team.checkin")),
+        ("Control.updateTeamLibrary", Does::Id("team.update")),
+        ("Control.teamPartCheckIn", Does::Id("team.partcheckin")),
+        ("Control.teamPartRevise", Does::Id("team.revise")),
+        ("Control.teamPartCancelRevision", Does::Id("team.cancel")),
+        ("Control.teamPartReleaseClaim", Does::Id("team.unlock")),
+        ("Control.teamPartRelease", Does::Id("team.release")),
+        ("Control.teamPartTransition", Does::Id("team.transition")),
+        ("Control.teamPartHistory", Does::Id("team.history")),
+        ("API.pluginsReload", Does::Id("api.reload")),
+        ("API.pluginsShowFolder", Does::Id("api.folder")),
     ("SuiteControl.showSymbolLibTable", Does::Id("tools.manage_symbol_libraries")),
     ("SuiteControl.showFootprintLibTable", Does::Id("tools.manage_footprint_libraries")),
     ("SuiteControl.showDesignBLockLibTable", Does::Id("tools.manage_design_block_libraries")),
     ("SuiteControl.configurePaths", Does::Id("tools.configure_paths")),
     ("SuiteControl.listHotKeys", Does::Id("help.list_hotkeys")),
     ("SuiteControl.about", Does::Id("help.about")),
+    ("SuiteControl.gettingStarted", Does::Id("help.getting_started")),
+    ("SuiteControl.help", Does::Id("help.manual")),
+    ("SuiteControl.getInvolved", Does::Id("help.get_involved")),
+    ("SuiteControl.donate", Does::Id("help.donate")),
+    ("SuiteControl.reportBug", Does::Id("help.report_bug")),
     ("Control.openDirectory", Does::Id("library.open_directory")),
     ("Control.openWithTextEditor", Does::Id("library.open_with_text_editor")),
     ("Control.newLibrary", Does::Id("library.new_library")),
     ("Control.addLibrary", Does::Id("library.add_library")),
+    ("Control.ddaddLibrary", Does::Id("library.add_library")),
     ("Control.pinLibrary", Does::Id("library.pin_library")),
     ("Control.unpinLibrary", Does::Id("library.unpin_library")),
     ("Control.showLibraryTree", Does::Id("library.toggle_library_tree")),
     ("Control.hideLibraryTree", Does::Id("library.hide_library_tree")),
     ("Control.libraryTreeSearch", Does::Id("library.focus_tree_search")),
 ];
+
+#[cfg(test)]
+pub(super) fn structure_tool(action: &str) -> board_structure::Tool {
+    let Some(Does::Id(id)) = does(action, EditorMode::Pcb) else { panic!("Unregistered board action {action}") };
+    let Some(Entry::Structure(tool)) = palette(id) else { panic!("Missing palette entry {id}") };
+    tool
+}
 
 /// What `action` does in the editor of `mode`. KiCad's two editors share the common ones.
 fn does(action: &str, mode: EditorMode) -> Option<Does> {
@@ -1058,7 +1254,7 @@ impl KicadBloodPane {
             Err(why) => return answer(request, Err(why)),
         };
         if let Some(Some(peer)) = self.pane_with(mode, cx) {
-            return window.defer(cx, move |window, cx| peer.update(cx, |p, cx| p.answer_action(request, mode, does, window, cx)));
+            return self.group.in_window_of(peer.entity_id(), window, cx, move |window, cx| peer.update(cx, |p, cx| p.answer_action(request, mode, does, window, cx)));
         }
         self.answer_action(request, mode, does, window, cx);
     }
@@ -1068,7 +1264,7 @@ impl KicadBloodPane {
         let doc_blocked = if matches!(mode, EditorMode::Symbol | EditorMode::Footprint) {
             !self.libraries.contains_key(&mode)
         } else {
-            self.sheets.get(&mode).is_none_or(|s| s.tools.busy() || s.tools.turning().is_some())
+            self.sheets.get(&mode).is_none_or(|s| s.tools.busy() || s.tools.turning().is_some() || s.sketching())
         };
         let sim_action = matches!(does, Does::Id(id) if id.starts_with("sim."));
         let overlay_busy = if sim_action { self.overlaid_except_simulator() } else { self.overlaid() };
@@ -1104,16 +1300,14 @@ impl KicadBloodPane {
                 cx.notify();
             }
             Does::Mils(on) => {
-                self.ui.status_bar.use_inches = false;
-                if self.ui.status_bar.use_mils != on {
-                    self.act(UiAction::ToggleUnits, window, cx);
-                } else {
-                    self.sync();
-                    cx.notify();
-                }
+                self.ui.status_bar.set_unit(if on { LengthUnit::Mil } else { LengthUnit::Mm });
+                self.sync_library_units(cx);
+                self.sync();
+                cx.notify();
             }
             Does::PlanNote => self.act(UiAction::AddPlanNote, window, cx),
             Does::PlanSplit => self.act(UiAction::SplitPlanGroup, window, cx),
+            Does::PlanReplan => self.act(UiAction::DecidePlan(crate::plan::Decision::Replan), window, cx),
             Does::PlanDecide(step) => {
                 if let Some(view) = self.ui.plan.view.clone().filter(|v| !v.selected.is_empty()) {
                     use crate::plan::{Change, Decision};
@@ -1256,6 +1450,64 @@ fn beside<'a>(tree: &'a schematic_hierarchy::HierarchyTree, now: &str, to: Where
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn schematic_library_actions_and_navigation() {
+        for (action, id) in [
+            ("EditorControl.rescueSymbols", "sch.rescue_symbols"),
+            ("EditorControl.remapSymbols", "sch.remap_symbols"),
+            ("NavigateTool.changeSheet", "sch.change_sheet"),
+        ] {
+            assert_eq!(choose(&format!("eeschema.{action}"), 2, |_| true), Ok((EditorMode::Schematic, Does::Id(id))));
+        }
+    }
+    #[test]
+    fn net_chain_actions_on_the_schematic() {
+        for (action, id) in [
+            ("createNetChain", "sch.net_chain_create"),
+            ("createNetChainBetweenPins", "sch.net_chain_between"),
+            ("nameNetChain", "sch.net_chain_rename"),
+            ("removeFromNetChain", "sch.net_chain_remove"),
+            ("replaceTerminalPin", "sch.net_chain_replace"),
+        ] {
+            assert_eq!(choose(&format!("eeschema.EditorControl.{action}"), 2, |_| true), Ok((EditorMode::Schematic, Does::Id(id))));
+        }
+    }
+    #[test]
+    fn team_library_actions_in_the_correct_frames() {
+        for (name,id) in [
+            ("common.Control.checkInTeamLibrary", "team.checkin"),
+            ("common.Control.updateTeamLibrary", "team.update"),
+            ("common.Control.teamPartCheckIn", "team.partcheckin"),
+            ("common.Control.teamPartRevise", "team.revise"),
+            ("common.Control.teamPartCancelRevision", "team.cancel"),
+            ("common.Control.teamPartReleaseClaim", "team.unlock"),
+            ("common.Control.teamPartRelease", "team.release"),
+            ("common.Control.teamPartTransition", "team.transition"),
+            ("common.Control.teamPartHistory", "team.history"),
+        ] {
+            for frame in [2,3,5,6] {
+                assert_eq!(choose(name, frame, |_| true).unwrap().1, Does::Id(id));
+            }
+        }
+        assert_eq!(choose("eeschema.RemoteSymbols.showPanel", 2, |_| true).unwrap().1, Does::Id("sch.remote_symbols"));
+        assert_eq!(choose("eeschema.MdwPartTool.assignPart", 2, |_| true).unwrap().1, Does::Id("team.assign"));
+        assert_eq!(choose("eeschema.SymbolLibraryControl.upgradeTeamLibraryFormat", 5, |_| true).unwrap().1, Does::Id("team.upgrade"));
+    }
+    #[test]
+    fn api_plugins_have_commands_in_both_editors() {
+        for frame in [2, 3, 5, 6] {
+            assert_eq!(choose("common.API.pluginsReload", frame, |_| true).unwrap().1, Does::Id("api.reload"));
+            assert_eq!(choose("common.API.pluginsShowFolder", frame, |_| true).unwrap().1, Does::Id("api.folder"));
+        }
+    }
+    #[test]
+    fn embedded_file_actions_use_the_same_commands_on_boards_and_schematics() {
+        for (action, id) in [("embededFile", "file.embed_add"), ("extractFile", "file.embed_extract"), ("removeFile", "file.embed_remove")] {
+            for (frame, mode) in [(2, EditorMode::Schematic), (3, EditorMode::Pcb)] {
+                assert_eq!(choose(&format!("common.Embed.{action}"), frame, |_| true), Ok((mode, Does::Id(id))));
+            }
+        }
+    }
     use super::*;
     use core::prelude::v1::test;
 
@@ -1308,6 +1560,9 @@ mod tests {
         assert_eq!(choose("pcbnew.PadTool.placeSmdPad", 6, |_| true), Ok((EditorMode::Footprint, Does::Id("library.place_smd_pad"))));
         assert_eq!(choose("pcbnew.PadTool.placeNpthPad", 6, |_| true), Ok((EditorMode::Footprint, Does::Id("library.place_npth_pad"))));
         assert_eq!(choose("pcbnew.PadTool.placePasteAperturePad", 6, |_| true), Ok((EditorMode::Footprint, Does::Id("library.place_paste_pad"))));
+        for name in ["pcbnew.InteractiveEdit.moveCorner", "pcbnew.InteractiveEdit.moveMidpoint"] {
+            assert_eq!(choose(name, 6, |_| true), Ok((EditorMode::Footprint, Does::Id("edit.move_point"))));
+        }
         assert_eq!(choose("pcbnew.Control.nextFootprint", 6, |_| true), Ok((EditorMode::Footprint, Does::Id("library.next_part"))));
         assert_eq!(choose("pcbnew.Control.showPadNumbers", 6, |_| true), Ok((EditorMode::Footprint, Does::Id("library.toggle_pad_numbers"))));
         assert_eq!(choose("pcbnew.Control.padDisplayMode", 6, |_| true), Ok((EditorMode::Footprint, Does::Id("library.toggle_pad_display_mode"))));
@@ -1458,6 +1713,9 @@ mod tests {
         // Not Backspace itself, which unroutes when nothing is being drawn.
         assert_eq!(find("pcbnew.InteractiveRouter.UndoLastSegment"), Ok(Does::Nothing));
         assert_eq!(find("pcbnew.AlignAndDistribute.distributeVerticallyGaps"), Ok(Does::Id("distribute.gaps_v")));
+        assert_eq!(find("pcbnew.AlignAndDistribute.centerBetweenXY"), Ok(Does::Id("align.center_between_xy")));
+        assert_eq!(find("pcbnew.AlignAndDistribute.centerBetweenX"), Ok(Does::Id("align.center_between_x")));
+        assert_eq!(find("pcbnew.AlignAndDistribute.centerBetweenY"), Ok(Does::Id("align.center_between_y")));
         assert_eq!(find("common.Control.saveAll"), Ok(Does::SaveAll));
         assert_eq!(find("common.Control.editGridOrigin"), Ok(Does::Id("board.grid_origin")));
         assert_eq!(find("common.Control.editGrids"), Ok(Does::Id("view.edit_grids")));
@@ -1471,11 +1729,17 @@ mod tests {
             Ok((EditorMode::Schematic, Does::Run(Command::ShowDatasheet)))
         );
         assert_eq!(refused("common.Control.showDatasheet", 3, BOTH).0, 3);
+        for (frame, mode) in [(5, EditorMode::Symbol), (6, EditorMode::Footprint)] {
+            assert_eq!(choose("common.Control.showDatasheet", frame, |_| true), Ok((mode, Does::Run(Command::ShowDatasheet))));
+        }
         assert_eq!(
             find("eeschema.EditorControl.editLibSymbolWithSymbolEditor"),
             Ok(Does::Run(Command::EditInLibrary))
         );
-        assert!(find("pcbnew.EditorControl.EditFpInFpEditor").is_err());
+        assert_eq!(
+            find("pcbnew.EditorControl.EditFpInFpEditor"),
+            Ok(Does::Run(Command::EditInEditor))
+        );
         assert_eq!(
             find("pcbnew.EditorControl.EditLibFpInFpEditor"),
             Ok(Does::Run(Command::EditInLibrary))
@@ -1541,6 +1805,27 @@ mod tests {
         assert_eq!(find("pcbnew.InteractiveDrawing.showDrillGroups"), Ok(Does::Id("tool.drill_groups")));
         assert_eq!(find("pcbnew.ConstraintEditor.removeConstraints"), Ok(Does::Id("edit.remove_constraints")));
         assert_eq!(find("pcbnew.ConstraintEditor.manageConstraints"), Ok(Does::Id("tools.manage_constraints")));
+        assert_eq!(find("pcbnew.ConstraintEditor.addParallel"), Ok(Does::Id("edit.constraint_parallel")));
+        assert_eq!(find("pcbnew.ConstraintEditor.addPerpendicular"), Ok(Does::Id("edit.constraint_perpendicular")));
+        assert_eq!(find("pcbnew.ConstraintEditor.addEqualLength"), Ok(Does::Id("edit.constraint_equal_length")));
+        assert_eq!(find("pcbnew.ConstraintEditor.addCollinear"), Ok(Does::Id("edit.constraint_collinear")));
+        assert_eq!(find("pcbnew.ConstraintEditor.addAngular"), Ok(Does::Id("edit.constraint_angular")));
+        assert_eq!(find("pcbnew.ConstraintEditor.addTangent"), Ok(Does::Id("edit.constraint_tangent")));
+        assert_eq!(find("pcbnew.ConstraintEditor.addHorizontal"), Ok(Does::Id("edit.constraint_horizontal")));
+        assert_eq!(find("pcbnew.ConstraintEditor.addVertical"), Ok(Does::Id("edit.constraint_vertical")));
+        assert_eq!(find("pcbnew.ConstraintEditor.addFixedLength"), Ok(Does::Id("edit.constraint_fixed_length")));
+        assert_eq!(find("pcbnew.ConstraintEditor.addConcentric"), Ok(Does::Id("edit.constraint_concentric")));
+        assert_eq!(find("pcbnew.ConstraintEditor.addEqualRadius"), Ok(Does::Id("edit.constraint_equal_radius")));
+        assert_eq!(find("pcbnew.ConstraintEditor.addFixedRadius"), Ok(Does::Id("edit.constraint_fixed_radius")));
+        assert_eq!(find("pcbnew.ConstraintEditor.addArcAngle"), Ok(Does::Id("edit.constraint_arc_angle")));
+        assert_eq!(find("pcbnew.ConstraintEditor.addFixedPosition"), Ok(Does::Id("edit.constraint_fixed_position")));
+        assert_eq!(find("pcbnew.ConstraintEditor.addCoincident"), Ok(Does::Id("edit.constraint_coincident")));
+        assert_eq!(find("pcbnew.ConstraintEditor.addPointOnLine"), Ok(Does::Id("edit.constraint_point_on_line")));
+        assert_eq!(find("pcbnew.ConstraintEditor.addMidpoint"), Ok(Does::Id("edit.constraint_midpoint")));
+        assert_eq!(find("pcbnew.ConstraintEditor.addSymmetric"), Ok(Does::Id("edit.constraint_symmetric")));
+        assert_eq!(find("pcbnew.ConstraintEditor.showConstraints"), Ok(Does::Id("view.constraints_show")));
+        assert_eq!(find("pcbnew.ConstraintEditor.hideConstraints"), Ok(Does::Id("view.constraints_hide")));
+        assert_eq!(find("pcbnew.ConstraintEditor.toggleAutoConstraints"), Ok(Does::Id("edit.toggle_auto_constraints")));
         assert_eq!(find("pcbnew.EditorControl.findByProperties"), Ok(Does::Id("edit.find_by_properties")));
         assert_eq!(find("pcbnew.EditorControl.editFootprintFields"), Ok(Does::Id("tools.footprint_fields")));
         assert_eq!(find("pcbnew.GlobalEdit.migrate3DModels"), Ok(Does::Id("tools.migrate_3d_models")));
@@ -1575,6 +1860,22 @@ mod tests {
         assert_eq!(
             find("pcbnew.Multichannel.updateLinkedLayouts"),
             Ok(Does::Id("multichannel.update_linked_layouts"))
+        );
+        assert_eq!(
+            find("pcbnew.Multichannel.unlinkLayout"),
+            Ok(Does::Id("multichannel.unlink_layout"))
+        );
+        assert_eq!(
+            find("pcbnew.Multichannel.generatePlacementRuleAreas"),
+            Ok(Does::Id("multichannel.generate_placement_rule_areas"))
+        );
+        assert_eq!(
+            find("pcbnew.Multichannel.expandToMatchingTopology"),
+            Ok(Does::Id("multichannel.expand_to_matching_topology"))
+        );
+        assert_eq!(
+            find("pcbnew.Multichannel.expandToLargestTopology"),
+            Ok(Does::Id("multichannel.expand_to_largest_topology"))
         );
         assert_eq!(find("pcbnew.Control.layerInner1"), Ok(Does::Run(Command::InnerLayer(1))));
         assert_eq!(find("pcbnew.Control.layerInner30"), Ok(Does::Run(Command::InnerLayer(30))));
@@ -1681,6 +1982,10 @@ mod tests {
         assert_eq!(find("eeschema.EditorControl.showOperatingPointCurrents"), Ok(Does::Id("view.show_op_currents")));
         assert_eq!(find("eeschema.Simulator.toggleLegend"), Ok(Does::Id("sim.toggle_legend")));
         assert_eq!(find("eeschema.Simulator.toggleTrackCursor"), Ok(Does::Id("sim.toggle_track_cursor")));
+        assert_eq!(find("eeschema.Simulator.toggleSmithChart"), Ok(Does::Id("sim.toggle_smith_chart")));
+        assert_eq!(find("eeschema.EditorControl.clearHighlight"), Ok(Does::Id("view.clear_highlight")));
+        assert_eq!(find("pcbnew.EditorControl.clearHighlight"), Ok(Does::Id("view.clear_highlight")));
+        assert_eq!(find("pcbnew.PositionRelative.interactiveOffsetTool"), Ok(Does::Id("edit.interactive_offset")));
         assert_eq!(find("eeschema.Simulator.toggleDottedSecondary"), Ok(Does::Id("sim.toggle_dotted_secondary")));
         assert_eq!(find("eeschema.Simulator.toggleDarkModePlots"), Ok(Does::Id("sim.toggle_dark_mode_plots")));
         assert_eq!(find("eeschema.Simulator.exportCSV"), Ok(Does::Id("sim.export_csv")));
@@ -1713,7 +2018,10 @@ mod tests {
         assert_eq!(find("eeschema.Simulation.saveWorkbookAs"), Ok(Does::Id("sim.save_workbook_as")));
         assert_eq!(find("eeschema.Simulation.probe"), Ok(Does::Id("sim.probe")));
         assert_eq!(find("eeschema.Simulation.tune"), Ok(Does::Id("sim.tune")));
-        assert!(find("eeschema.EditorControl.editWithSymbolEditor").is_err());
+        assert_eq!(
+            find("eeschema.EditorControl.editWithSymbolEditor"),
+            Ok(Does::Run(Command::EditInEditor))
+        );
         assert_eq!(find("pcbnew.Control.updateLocalRatsnest"), Ok(Does::Id("view.update_local_ratsnest")));
         assert_eq!(find("pcbnew.Control.rehatchShapes"), Ok(Does::Id("view.rehatch_shapes")));
         assert_eq!(find("pcbnew.Autoplacer.autoplaceOffboard"), Ok(Does::Id("edit.autoplace_offboard")));
@@ -1732,6 +2040,9 @@ mod tests {
         assert_eq!(find("common.Control.gridFast2"), Ok(Does::Run(Command::GridFast2)));
         assert_eq!(find("common.Control.gridFastCycle"), Ok(Does::Run(Command::GridFastCycle)));
         assert_eq!(find("common.Control.toggleGridOverrides"), Ok(Does::Run(Command::ToggleGridOverrides)));
+        assert_eq!(find("pcbnew.GridItem.place"), Ok(Does::Id("tool.place_sub_grid")));
+        assert_eq!(find("common.Control.smartGuidesToggle"), Ok(Does::Run(Command::ToggleSmartGuides)));
+        assert!(choose("common.Control.smartGuidesToggle", 2, |m| m == EditorMode::Schematic).is_err());
         assert_eq!(find("common.Control.magneticSnapActiveLayer"), Ok(Does::Run(Command::MagneticSnapActiveLayer)));
         assert_eq!(find("common.Control.magneticSnapAllLayers"), Ok(Does::Run(Command::MagneticSnapAllLayers)));
         assert_eq!(find("common.Control.magneticSnapToggle"), Ok(Does::Run(Command::MagneticSnapToggle)));
@@ -1758,6 +2069,7 @@ mod tests {
         assert_eq!(find("pcbnew.Control.ratsnestModeCycle"), Ok(Does::Run(Command::RatsnestModeCycle)));
         assert_eq!(find("pcbnew.Control.localRatsnestTool"), Ok(Does::Run(Command::LocalRatsnestTool)));
         assert_eq!(find("common.Groups.groupProperties"), Ok(Does::Id("group.properties")));
+        assert_eq!(find("common.Groups.selectNewGroupMember"), Ok(Does::Id("group.pick_member")));
         assert_eq!(find("eeschema.InteractiveEdit.createBusAlias"), Ok(Does::Id("edit.create_bus_alias")));
         assert_eq!(find("eeschema.EditorControl.incrementAnnotations"), Ok(Does::Id("tools.increment_annotations")));
         assert_eq!(find("eeschema.EditorControl.addVariant"), Ok(Does::Id("sch.variant_add")));
@@ -1787,9 +2099,9 @@ mod tests {
         assert_eq!(find("common.Control.rightJustify"), Ok(Does::Id("edit.justify_right")));
         assert_eq!(find("pcbnew.EditorControl.toggleNetHighlight"), Ok(Does::Run(Command::ToggleNetHighlight)));
         assert_eq!(find("pcbnew.EditorControl.toggleLastNetHighlight"), Ok(Does::Run(Command::ToggleLastNetHighlight)));
-        assert!(find("common.Interactive.search").is_err());
-        assert_eq!(find("pcbnew.EditorControl.generateBOM"), Ok(Does::Id("file.export_bom")));
-        assert!(find("pcbnew.EditorControl.generateBOMLegacy").is_err());
+        assert_eq!(find("common.Interactive.search"), Ok(Does::Run(Command::Search)));
+        assert_eq!(find("pcbnew.EditorControl.generateBOM"), Ok(Does::Id("tools.footprint_bom")));
+        assert_eq!(find("pcbnew.EditorControl.generateBOMLegacy"), Ok(Does::Id("file.export_bom_legacy")));
         assert_eq!(find("eeschema.SchDesignBlockControl.showDesignBlockPanel"), Ok(Does::Id("view.design_blocks")));
         assert_eq!(find("eeschema.SchDesignBlockControl.editDesignBlockProperties"), Ok(Does::Id("design_blocks.properties")));
         assert_eq!(find("eeschema.SchDesignBlockControl.deleteDesignBlock"), Ok(Does::Id("design_blocks.delete")));
@@ -1800,6 +2112,7 @@ mod tests {
         assert_eq!(find("eeschema.InteractiveDrawing.placeDesignBlock"), Ok(Does::Id("design_blocks.place")));
         assert_eq!(find("pcbnew.InteractiveDrawing.placeDesignBlock"), Ok(Does::Id("design_blocks.place")));
         assert_eq!(find("eeschema.InteractiveDrawing.drawSheetFromDesignBlock"), Ok(Does::Id("design_blocks.place_as_sheet")));
+        assert_eq!(find("eeschema.InteractiveDrawing.drawSheetFromFile"), Ok(Does::Id("sheet.draw_from_file")));
         assert_eq!(find("eeschema.InteractiveDrawing.placeLinkedDesignBlock"), Ok(Does::Id("design_blocks.place_linked")));
         assert_eq!(find("eeschema.InteractiveDrawing.saveToLinkedDesignBlock"), Ok(Does::Id("design_blocks.save_to_linked")));
         assert_eq!(find("pcbnew.InteractiveDrawing.placeLinkedDesignBlock"), Ok(Does::Id("design_blocks.place_linked")));
@@ -1812,6 +2125,49 @@ mod tests {
         assert_eq!(find("pcbnew.PcbDesignBlockControl.updateDesignBlockFromBoard"), Ok(Does::Id("design_blocks.update_from_board")));
         assert_eq!(find("pcbnew.PcbDesignBlockControl.saveSelectionAsDesignBlock"), Ok(Does::Id("design_blocks.save_selection")));
         assert_eq!(find("pcbnew.PcbDesignBlockControl.updateDesignBlockFromSelection"), Ok(Does::Id("design_blocks.update_from_selection")));
+        assert_eq!(find("pcbnew.Control.DdAppendBoard"), Ok(Does::Id("file.append_board")));
+        assert_eq!(find("eeschema.EditorControl.ddAppendFile"), Ok(Does::Id("file.import_sheet")));
+        assert_eq!(find("eeschema.EditorControl.generateBOMExternal"), Ok(Does::Id("tools.bom")));
+        assert_eq!(find("eeschema.Simulation.newAnalysisTab"), Ok(Does::Id("sim.edit_analysis")));
+        assert_eq!(find("pcbnew.ZoneFiller.zoneFillDirty"), Ok(Does::Run(Command::FillZones)));
+        assert_eq!(find("pcbnew.InteractiveRouter.InlineDrag"), Ok(Does::Run(Command::Drag)));
+        assert_eq!(find("pcbnew.InteractiveDiffPhaseSkew"), Ok(Does::Run(Command::TuneSkew)));
+        assert_eq!(find("pcbnew.InteractiveDrawing.ddPlaceReferenceImage"), Ok(Does::Id("tool.picture")));
+        assert_eq!(find("pcbnew.EditorControl.highlightItem"), Ok(Does::Id("view.toggle_net_highlight")));
+        assert_eq!(find("pcbnew.InteractiveSelection.SyncSelectionWithNets"), Ok(Does::Id("view.cross_probe")));
+        assert_eq!(find("common.Control.quit"), Ok(Does::Id("view.close_tab")));
+        assert_eq!(find("common.Interactive.replaceAll"), Ok(Does::Id("edit.replace")));
+        assert_eq!(find_all("pcbnew.ModuleEditor.createFootprint"), Ok(Does::Id("library.new_footprint")));
+        assert_eq!(find_all("pcbnew.Control.ddImportFootprint"), Ok(Does::Id("library.import_footprint")));
+        assert_eq!(find("pcbnew.Plan.requestReplan"), Ok(Does::PlanReplan));
+        assert_eq!(choose("common.Control.ddaddLibrary", 5, |_| true), Ok((EditorMode::Symbol, Does::Id("library.add_library"))));
+
+        for (action, id) in [
+            ("common.InteractiveSelection.SelectColumns", "table.select_columns"),
+            ("common.InteractiveSelection.Rows", "table.select_rows"),
+            ("common.InteractiveSelection.SelectTable", "table.select_table"),
+            ("common.Control.selectColumns", "table.choose_columns"),
+            ("common.Control.expandAll", "tree.expand_all"),
+            ("common.Control.collapseAll", "tree.collapse_all"),
+            ("pcbnew.FpWizard.showWizards", "wizard.show"),
+            ("pcbnew.FpWizard.resetWizardPrms", "wizard.reset"),
+            ("pcbnew.FpWizard.exportFpToEditor", "wizard.export"),
+            ("pcbnew.ModuleEditor.loadFootprintFromBoard", "footprint.load_from_board"),
+            ("pcbnew.EditorControl.collect3DModels", "board.collect_3d_models"),
+            ("pcbnew.EditorControl.extract3DModels", "board.extract_3d_models"),
+            ("pcbnew.EditorControl.editAssembly", "board.edit_assembly"),
+        ] {
+            assert_eq!(find_all(action), Ok(Does::Id(id)), "missing action {action}");
+        }
+        // Routing plan approval/rejection actions are person-only (refused for RunAction, code 3).
+        for action in [
+            "pcbnew.Plan.accept",
+            "pcbnew.Plan.reject",
+            "pcbnew.Plan.approveLayer",
+            "pcbnew.Plan.rejectLayer",
+        ] {
+            assert_eq!(refused(action, 6, |_| true).0, 3, "expected refusal for {action}");
+        }
     }
 
     #[test]
@@ -1836,12 +2192,35 @@ mod tests {
     #[ignore = "needs KiCad's sources"]
     fn every_action_is_one_of_kicads() {
         let root = PathBuf::from(std::env::var("KICAD_SOURCE").unwrap());
-        let text: String = ["common/tool/actions.cpp", "pcbnew/tools/pcb_actions.cpp", "eeschema/tools/sch_actions.cpp"]
-            .map(|f| std::fs::read_to_string(root.join(f)).unwrap()).concat();
+        // Most are in the three lists of actions, some beside the tool that they are for.
+        fn sources(dir: &Path, text: &mut String) {
+            for path in std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()) {
+                if path.is_dir() {
+                    sources(&path, text);
+                } else if path.extension().is_some_and(|e| e == "cpp") {
+                    text.push_str(&String::from_utf8_lossy(&std::fs::read(&path).unwrap()));
+                }
+            }
+        }
+        let mut text = String::new();
+        ["common", "pcbnew", "eeschema"].iter().for_each(|d| sources(&root.join(d), &mut text));
         for (family, list) in [("common", COMMON), ("common", BOARD_COMMON), ("eeschema", SCHEMATIC), ("pcbnew", BOARD)] {
             for (name, _) in list.iter().filter(|(n, _)| *n != "InteractiveSelection.ClearSelection") {
                 assert!(text.contains(&format!("\"{family}.{name}\"")), "{family}.{name}");
             }
         }
+        // And none of KiCad's is missing here, but those that only a person may do.
+        let of_kicad = regex::Regex::new(r#"\.Name\(\s*"((?:common|pcbnew|eeschema)\.[^"]+)""#).unwrap();
+        let known = |n: &str| [EditorMode::Pcb, EditorMode::Schematic, EditorMode::Symbol, EditorMode::Footprint].into_iter().any(|m| does(n, m).is_some())
+            || n.strip_prefix("pcbnew.Plan.").is_some_and(|a| PERSONS.contains(&a));
+        let names: std::collections::BTreeSet<&str> = of_kicad.captures_iter(&text)
+            .map(|c| c.get(1).unwrap().as_str())
+            // HOTKEY_STORE::CheckKeyConflicts constructs this temporary action
+            // only to translate the Common section name (common/hotkey_store.cpp).
+            .filter(|n| *n != "common.Control.Fake")
+            .collect();
+        let missing: Vec<_> = names.iter().filter(|n| !known(n)).collect();
+        eprintln!("{} distinct KiCad actions, {} missing", names.len(), missing.len());
+        assert!(names.len() > 900 && missing.is_empty(), "{missing:?}");
     }
 }

@@ -454,7 +454,7 @@ pub fn save(r: SaveRequest) -> SaveReply needs { std.sys.Fs } {
     let vars = r.env.clone()
     vars.insert("KIPRJMOD", project.clone())
     let libraries: Vec<Library> = []
-    rows_at("$project/fp-lib-table", vars, 0, mut libraries)
+    rows_at(kicad_sexpr.join_file(project, "fp-lib-table"), vars, 0, mut libraries)
     rows_at(r.global_table, vars, 0, mut libraries)
     let nickname = ""
     let folder = ""
@@ -463,8 +463,8 @@ pub fn save(r: SaveRequest) -> SaveReply needs { std.sys.Fs } {
         folder = kicad_sexpr.expand(spec, vars)
         let is_abs = folder.starts_with("/") || folder.starts_with("\\") ||
             (folder.len() >= 3 && folder.byte(1) == ':' && (folder.byte(2) == '/' || folder.byte(2) == '\\'))
-        if !is_abs { folder = "$project/$folder" }
-        folder = std.path.normalize(folder)
+        if !is_abs { folder = kicad_sexpr.join_file(project, folder) }
+        folder = kicad_sexpr.normalize_file(folder)
         for l in libraries {
             if l.path == folder && !l.row.disabled {
                 nickname = l.row.name.clone()
@@ -490,7 +490,7 @@ pub fn save(r: SaveRequest) -> SaveReply needs { std.sys.Fs } {
             std.sys.IoError { .. } => { return failed("failed to create footprint library directory '$folder'") }
         }
     }
-    let path = "$folder/${kicad_sexpr.item_file_name(name)}.kicad_mod"
+    let path = kicad_sexpr.join_file(folder, "${kicad_sexpr.item_file_name(name)}.kicad_mod")
     let reply = SaveReply { library_nickname: nickname.clone(), entry_name: name.clone(), file_path: path.clone() }
     if !r.overwrite && (std.sys.Fs.exists(path) ?? true) {
         reply.already_exists = true

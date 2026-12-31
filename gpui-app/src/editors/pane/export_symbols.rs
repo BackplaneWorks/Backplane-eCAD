@@ -228,6 +228,36 @@ fn flatten_symbol_def(
     list("symbol", out)
 }
 
+/// Flatten a single embedded `(lib_symbols (symbol "<def_key>" ...))` from a schematic into a
+/// self-contained `(symbol "<export_name>" ...)` node, resolving any `(extends ...)` chain.
+pub(super) fn flatten_embedded_symbol(
+    sch: &Sexpr,
+    def_key: &str,
+    fallback_ns: Option<&str>,
+    export_name: &str,
+) -> Option<Sexpr> {
+    let lib_symbols = sch.get("lib_symbols")?;
+    let defs: HashMap<String, &Sexpr> = lib_symbols
+        .all("symbol")
+        .map(|s| (s.arg(0), s))
+        .collect();
+    let def = defs.get(def_key).copied()?;
+    let version = sch
+        .get("version")
+        .and_then(|v| v.arg(0).parse::<u32>().ok())
+        .unwrap_or(CURRENT_SYM_LIB_VERSION);
+    let mut visited = HashSet::new();
+    Some(flatten_symbol_def(
+        &defs,
+        def_key,
+        fallback_ns,
+        def,
+        export_name,
+        version,
+        &mut visited,
+    ))
+}
+
 /// Collect and flatten all exported symbol definitions across `sheets`, returning
 /// `(export_version, exported_by_name)`.
 ///

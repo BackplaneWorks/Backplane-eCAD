@@ -368,13 +368,13 @@ fn run_easypc(mut a: Asked, move data: Vec<u8>, map: Vec<(str, str)>) -> u8 need
     finish(mut a, move b, [], kind, start, mut pens, false)
 }
 
-/// An Allegro board. 254 for what only KiCad reads.
+/// Report errors from recognized Allegro files directly.
 fn run_allegro(mut a: Asked, move data: Vec<u8>, map: Vec<(str, str)>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     let start = "Importing '${a.file}' using Allegro format...\n"
     let b = kicad_import.read_allegro(move data, map) catch { kicad_import.Broken { what } => {
-        if what.is_empty() { return 254 }
         say(start)
-        std.sys.Stdio.eprintln("Failed to load board: $what")
+        let detail = if what.is_empty() { "Invalid or incomplete Allegro board." } else { what }
+        std.sys.Stdio.eprintln("Failed to load board: $detail")
         return 3
     } }
     let pens = kicad_import.Pens { font: kicad_plot.Font.new(), places: kicad_cli.plot.places_here() }
@@ -431,7 +431,7 @@ fn pads_board(binary: bool, data: Vec<u8>, map: Vec<(str, str)>, asked: bool) ->
     kicad_import.read_pads(data, map, asked)?
 }
 
-/// A PADS board, in text or binary. 254 for what is another program's, or only KiCad reads.
+/// Import recognized PADS text and binary boards and report parser errors directly.
 fn run_pads(mut a: Asked, path: str, map: Vec<(str, str)>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     let data = std.sys.Fs.read(path) catch { _ => return 254 }
     // KiCad goes by what a file holds, also when it is asked for PADS.
@@ -446,7 +446,6 @@ fn run_pads(mut a: Asked, path: str, map: Vec<(str, str)>) -> u8 needs { std.sys
     let kind = if binary { "PADS Binary" } else { "PADS" }
     let (start, asked) = ("Importing '${a.file}' using $kind format...\n", a.report != "none" || !map.is_empty())
     let b = pads_board(binary, data, map, asked) catch { kicad_import.Broken { what } => {
-        if what.is_empty() { return 254 }
         say(start)
         std.sys.Stdio.eprintln("Failed to load board: $what")
         return 3

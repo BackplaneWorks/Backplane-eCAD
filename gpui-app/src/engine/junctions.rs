@@ -43,7 +43,8 @@ impl Contacts {
         }
     }
 
-    pub(super) fn dots(mut self, items: &[Raw], wires: &[(Item, u32)]) -> Vec<(Item, u32)> {
+    /// `size` says how wide the dot on a wire is.
+    pub(super) fn dots(mut self, items: &[Raw], wires: &[(Item, u32)], size: impl Fn(u64) -> f64) -> Vec<(Item, u32)> {
         let mut pins = BTreeSet::new();
         for item in items {
             let p = (item.at_x, item.at_y);
@@ -91,7 +92,7 @@ impl Contacts {
                         id: wire.id,
                         layer: KB_LAYER_JUNCTION as i32,
                         color: wire.color,
-                        shape: Shape::Circle(xy(p.0, p.1), 0.4572, 0.),
+                        shape: Shape::Circle(xy(p.0, p.1), size(wire.id) / 2., 0.),
                     },
                     owner,
                 ))
@@ -117,11 +118,11 @@ mod tests {
         let mut c = Contacts::default();
         c.wire((-1, 0), (1, 0), 0);
         c.wire((0, -1), (0, 1), 0);
-        assert!(c.dots(&[], &wires).is_empty());
+        assert!(c.dots(&[], &wires, |_| 1.).is_empty());
         let mut tee = Contacts::default();
         tee.wire((-1, 0), (1, 0), 0);
         tee.wire((0, 0), (0, 1), 0);
-        assert_eq!(tee.dots(&[], &wires).len(), 1);
+        assert_eq!(tee.dots(&[], &wires, |_| 1.).len(), 1);
         assert!(legacy(b"(kicad_sch (version 20260306))"));
         assert!(!legacy(b"(kicad_sch (version 20261130))"));
         for (kind, count) in [(KB_ITEM_PIN, 1), (KB_ITEM_WIRE, 0), (KB_ITEM_JUNCTION, 0)] {
@@ -138,7 +139,8 @@ mod tests {
                         kind,
                         ..Raw::default()
                     }],
-                    &wires
+                    &wires,
+                    |_| 1.
                 )
                 .len(),
                 count
@@ -151,21 +153,30 @@ mod tests {
     fn schematic_junctions_match_svg() {
         let root = PathBuf::from(std::env::var_os("KB_JUNCTION_FIXTURES").unwrap());
         let circle =
-            regex::Regex::new(r#"<circle cx="([0-9.]+)" cy="([0-9.]+)" r="0\.4572""#).unwrap();
+            regex::Regex::new(r#"<circle cx="([0-9.]+)" cy="([0-9.]+)" r="0\.(?:4572|5080)""#).unwrap();
         let mut bad = 0;
-        for (folder, stem, sheets) in [
-            ("fcc", "usb-test-board", "sch/USB_Output=USB_Output"),
-            (
-                "fm1",
-                "fm1_main",
-                "audio=Audio,controls=Controls,display=Display,mcu=MCU,midi=MIDI in,power=Power",
-            ),
-            (
-                "qpp",
-                "quad_power_profiler",
-                "adc=Acquisition,channel=Channel 4,connectors=Connectors,esr=ESR 1,logic=Logic inputs,mcu=MCU,power=Power",
-            ),
-        ] {
+        let cases: Vec<(&str, &str, &str)> = if root.join("video").exists() {
+            vec![
+                ("video", "video", "bus_pci=bus_pci,esvideo=esvideo,graphic=graphic,modul=modul,muxdata=muxdata,pal-ntsc=pal-ntsc,rams=rams"),
+                ("complex_hierarchy", "complex_hierarchy", "ampli_ht=ampli_ht"),
+                ("pic_programmer", "pic_programmer", "pic_sockets=pic_sockets"),
+            ]
+        } else {
+            vec![
+                ("fcc", "usb-test-board", "sch/USB_Output=USB_Output"),
+                (
+                    "fm1",
+                    "fm1_main",
+                    "audio=Audio,controls=Controls,display=Display,mcu=MCU,midi=MIDI in,power=Power",
+                ),
+                (
+                    "qpp",
+                    "quad_power_profiler",
+                    "adc=Acquisition,channel=Channel 4,connectors=Connectors,esr=ESR 1,logic=Logic inputs,mcu=MCU,power=Power",
+                ),
+            ]
+        };
+        for (folder, stem, sheets) in cases {
             for (file, title) in std::iter::once((stem, ""))
                 .chain(sheets.split(',').map(|s| s.split_once('=').unwrap()))
             {

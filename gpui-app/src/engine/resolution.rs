@@ -35,6 +35,14 @@ impl Question {
     pub fn answer(&self) -> Result<Vec<Page>, String> {
         read(Copy::open(&self.text)?.ask("ExplainConstraint", &self.ask, 1 << 16)?)
     }
+    /// The ids of the items a rule is about.
+    pub fn items(&self) -> Result<Vec<String>, String> {
+        let mut reply = Copy::open(&self.text)?.ask("ExplainConstraint", &self.ask, 1 << 20)?;
+        if reply["ok"] != true {
+            return Err(reply["error"].as_str().unwrap_or("Blood gave no answer").to_owned());
+        }
+        serde_json::from_value(reply["items"].take()).map_err(|e| format!("Invalid Blood answer: {e}"))
+    }
 }
 
 fn read(mut reply: Value) -> Result<Vec<Page>, String> {
@@ -67,6 +75,17 @@ impl Doc {
             ask["b"] = json!(self.uuid(other)?);
         }
         // The rules can go by the values of the variant shown.
+        if let Some(variant) = agents::current_variant(self.h, 3)? {
+            ask["variant"] = json!(variant);
+        }
+        Ok(Question { text: self.render()?, ask })
+    }
+    /// What the rule of this name in `rules` is about. With no name the rules are only read.
+    pub(super) fn rule_question(&mut self, path: &Path, rules: &str, name: &str) -> R<Question> {
+        if self.kind != KB_DOC_BOARD {
+            return Err("This works on boards".into());
+        }
+        let mut ask = json!({"path": path.to_string_lossy(), "rule": name, "rules": rules});
         if let Some(variant) = agents::current_variant(self.h, 3)? {
             ask["variant"] = json!(variant);
         }

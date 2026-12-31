@@ -95,23 +95,11 @@ priv fn curve_order(leaves: [pcbnew.parts.Leaf], i: u64, tree: SilkTree) -> Vec<
     move out
 }
 
-/// Where a silkscreen finding goes. `off` says that its pieces only meet where there is no board, so there is none.
-/// `turn` is when the piece searched with comes in its tree.
-priv struct SilkSpot { hit: Option<pcbnew.geom.Hit> = .None, off: bool = false, turn: u64 = 0 }
-
-/// KiCad passes over an item whose own box misses the board's, even if its mask opening reaches onto the board.
-priv fn near_board(s: State, b: pcbnew.board.Board, i: u64) -> bool {
-    if s.outline.edges.len == 0 { return true }
-    let own = if frame_box(b, i) is .Some(bb) { bb } else { b.items[i].bb }
-    let hole = b.items[i].hole
-    for k in hole.first..hole.first + hole.len { own = pcbnew.geom.box_union(own, b.geo.prims[k].bb) }
-    pcbnew.geom.box_hits(own, s.outline.bb)
-}
+/// Where a silkscreen finding goes. `turn` is when the piece searched with comes in its tree.
+priv struct SilkSpot { hit: Option<pcbnew.geom.Hit> = .None, turn: u64 = 0 }
 
 /// Where and at what distance KiCad reports silkscreen item `i` on layer `first` against item `j` on layer `l`.
-/// It leaves out every piece of the item searched for that lies off the board or within a cutout.
 priv fn silk_spot(s: State, b: pcbnew.board.Board, i: u64, first: u64, j: u64, l: u64, reach: i64, silk: SilkTree, other: SilkTree) -> SilkSpot {
-    let off = false
     let left = item_leaves(s, b, i, first)
     let right = item_leaves(s, b, j, l)
     let o = b.items[j]
@@ -124,12 +112,9 @@ priv fn silk_spot(s: State, b: pcbnew.board.Board, i: u64, first: u64, j: u64, l
         for p in x { for q in y {
             if !pcbnew.geom.box_hits(pcbnew.geom.box_grow(left[p.1].bb, near), right[q.1].bb) { continue }
             let hit = if drilled { pcbnew.parts.leaf_touch(left[p.1], bore[0], reach) } else { pcbnew.parts.leaf_touch(left[p.1], right[q.1], reach) }
-            if hit is .Some(at) {
-                if near_board(s, b, j) && (drilled || pcbnew.parts.leaf_on(b.geo, s.outline, right[q.1])) { return SilkSpot { hit: .Some(at), turn: p.0 } }
-                off = true
-            }
+            if hit is .Some(at) { return SilkSpot { hit: .Some(at), turn: p.0 } }
         } }
-        return SilkSpot { off }
+        return SilkSpot {}
     }
     // Two silkscreen items look for each other, and the one with the lower identifier leads in the comparison.
     let m: u64 = 0
@@ -137,23 +122,17 @@ priv fn silk_spot(s: State, b: pcbnew.board.Board, i: u64, first: u64, j: u64, l
     while m < x.len() || n < y.len() {
         if n == y.len() || (m < x.len() && x[m].0 <= y[n].0) {
             for q in y {
-                if pcbnew.parts.leaf_touch(left[x[m].1], right[q.1], reach) is .Some(at) {
-                    if near_board(s, b, j) && pcbnew.parts.leaf_on(b.geo, s.outline, right[q.1]) { return SilkSpot { hit: .Some(at) } }
-                    off = true
-                }
+                if pcbnew.parts.leaf_touch(left[x[m].1], right[q.1], reach) is .Some(at) { return SilkSpot { hit: .Some(at) } }
             }
             m += 1
         } else {
             for p in x {
-                if pcbnew.parts.leaf_touch(left[p.1], right[y[n].1], reach) is .Some(at) {
-                    if near_board(s, b, i) && pcbnew.parts.leaf_on(b.geo, s.outline, left[p.1]) { return SilkSpot { hit: .Some(at) } }
-                    off = true
-                }
+                if pcbnew.parts.leaf_touch(left[p.1], right[y[n].1], reach) is .Some(at) { return SilkSpot { hit: .Some(at) } }
             }
             n += 1
         }
     }
-    SilkSpot { off }
+    SilkSpot {}
 }
 
 /// Give silkscreen findings the place and the distance of the two pieces KiCad comes upon first.
@@ -186,7 +165,7 @@ priv fn settle_silk(mut found: Vec<Violation>, s: State, b: pcbnew.board.Board) 
     while k > 0 {
         k -= 1
         let v = found[on[k]]
-        if spots[k].off || (spots[k].hit is .None && exact_silk(b, v.items[0], v.items[1])) { let _ = found.remove(on[k]) catch { _ => break } }
+        if spots[k].hit is .None && exact_silk(b, v.items[0], v.items[1]) { let _ = found.remove(on[k]) catch { _ => break } }
     }
     once_per_pair(mut found, turns)
 }

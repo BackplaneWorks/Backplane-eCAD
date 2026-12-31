@@ -154,6 +154,8 @@ priv struct Node {
 /// Track and barrel rates in attoseconds/mm. Overrides are absolute delays
 /// indexed by the traversed signal span and the physical drill span.
 pub struct Timing {
+    /// Lengths are tuned by the time that they take.
+    pub timed: bool = false
     pub bridge: i64 = 0
     pub rates: Vec<(u64, i64)> = []
     pub via: i64 = 0
@@ -193,8 +195,6 @@ pub struct Rules {
     /// Custom properties by item and lower case name.
     priv custom: Map<str, str> = Map.new()
     priv custom_read: bool = false
-    /// Some call has more arguments than its function takes.
-    priv crowded: bool = false
     /// Microvias that are part of a stack.
     priv stacked: Map<u64, bool> = Map.new()
     /// Items on the path of each `fromTo()`.
@@ -334,6 +334,7 @@ priv fn timing_profile(profile: std.json.Value, old: bool) -> Timing {
     // Without time tuning only the bridges and the pads take time.
     let .Some(enabled) = profile.get_view("enable_time_domain_tuning") else { return t }
     if !(enabled.as_bool() ?? false) { return t }
+    t.timed = true
     if profile.get_view("layer_entries") is .Some(entries) {
         for i in 0..entries.len() {
             let .Some(e) = entries.at_view(i) else { continue }
@@ -821,7 +822,8 @@ priv fn value(r: Rules, b: pcbnew.board.Board, i: u64, c: Case) -> Val {
         .Str => Val.Text { s: n.text.clone() }
         .List | .Ref => .Undef
         .Null => .Nothing
-        .Bare => .Undef
+        // `L` alone is the layer under test.
+        .Bare => if n.who == 3 { Val.Layer { id: c.layer } } else { .Undef }
         .Not => yes(!truth(r, b, n.a, c))
         .And => yes(truth(r, b, n.a, c) && truth(r, b, n.b, c))
         .Or => yes(truth(r, b, n.a, c) || truth(r, b, n.b, c))
@@ -905,7 +907,7 @@ priv fn type_name(b: pcbnew.board.Board, i: u64) -> str {
         .Zone => if b.zones[it.sub].teardrop { "Track" } else { "Zone" }
         .Footprint => "Footprint"
         .Dimension => if b.texts[it.sub].leader { "Leader" } else { "Dimension" }
-        .Other => if it.visual.len > 0 { "Barcode" } else if pcbnew.board.is_table(b, i) { "Table" } else { "Target" }
+        .Other => if it.visual.len > 0 { "Barcode" } else if pcbnew.board.is_table(b, i) { "Table" } else if i >= b.first_picture { "Reference Image" } else { "Target" }
     }
 }
 
@@ -1033,7 +1035,7 @@ priv fn call(r: Rules, b: pcbnew.board.Board, n: Node, c: Case) -> bool {
         }
         "isstackedvia" => r.stacked.contains(i)
         "fromto" => n.column != NONE && r.paths[n.column].contains(i)
-        "existsonlayer" => (it.layers & layer_match(b, arg)) != 0
+        "existsonlayer" => (pcbnew.board.layers_met(b, i) & layer_match(b, arg)) != 0
         "isplated" => (it.kind == .Pad && b.pads[it.sub].kind == .Plated) || it.kind == .Via
         "insidecourtyard" | "intersectscourtyard" => in_courtyard(r, b, i, arg, c, 3)
         "insidefrontcourtyard" | "intersectsfrontcourtyard" => in_courtyard(r, b, i, arg, c, 1)
@@ -1092,7 +1094,8 @@ priv fn in_courtyard(r: Rules, b: pcbnew.board.Board, i: u64, arg: str, c: Case,
     let it = b.items[i]
     let from: u64 = 0
     let to = b.fps.len()
-    if arg == "A" || arg == "B" {
+    let named = arg != "A" && arg != "B"
+    if !named {
         let o = if arg == "A" { c.a } else { c.b }
         if o == NONE || b.items[o].kind != .Footprint { return false }
         from = b.items[o].fp
@@ -1104,7 +1107,7 @@ priv fn in_courtyard(r: Rules, b: pcbnew.board.Board, i: u64, arg: str, c: Case,
         let bk = r.back[f]
         let near = pcbnew.geom.box_hits(it.bb, fr.bb) || pcbnew.geom.box_hits(it.bb, bk.bb)
         if !near { continue }
-        if to - from > 1 && !selects(r, b, f, arg) { continue }
+        if named && !selects(r, b, f, arg) { continue }
         let flip = b.fps[f].back
         let use_front = sides == 3 || (sides == 1) != flip
         let use_back = sides == 3 || (sides == 2) != flip
@@ -1223,12 +1226,23 @@ priv fn enclosed(r: Rules, b: pcbnew.board.Board, i: u64, arg: str) -> bool {
     false
 }
 
+/// The layer on which a rule for `layers` tests its assertion on item `i`, or none when the item is on none of them.
+/// A through via is on F.Cu, but a rule for another layer tests it there.
+pub fn assertion_layer(b: pcbnew.board.Board, i: u64, layers: u64) -> Option<u64> {
+    let own = b.items[i].layers
+    if own != 0 && own & layers == 0 { return .None }
+    let first = pcbnew.drc.low(own)
+    if own == 0 || pcbnew.board.has(layers, first) { return .Some(first) }
+    let there = pcbnew.drc.low(own & layers & (b.enabled | ~pcbnew.board.ALL_CU))
+    if there == 64 { .None } else { .Some(there) }
+}
+
 /// Does the expression hold for the pair, in either order?
 pub fn holds(r: Rules, b: pcbnew.board.Board, root: u64, c: Case) -> bool {
-    if truth(r, b, root, c) && !(r.crowded && muddled(r, b, root, c)) { return true }
+    if truth(r, b, root, c) { return true }
     if c.b == NONE { return false }
     let turned = Case { kind: c.kind, a: c.b, b: c.a, layer: c.layer, hole: c.hole, fresh: c.fresh }
-    truth(r, b, root, turned) && !(r.crowded && muddled(r, b, root, turned))
+    truth(r, b, root, turned)
 }
 
 pub fn coupled(r: Rules, b: pcbnew.board.Board, x: u64, y: u64) -> bool {

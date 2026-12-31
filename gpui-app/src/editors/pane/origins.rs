@@ -22,6 +22,23 @@ impl Origin {
     }
 }
 
+/// Two-pick state for `pcbnew.AlignAndDistribute.centerBetween{XY,X,Y}`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CenterPick {
+    pub axis: align::CenterAxis,
+    pub first: Option<u64>,
+    pub revision: u64,
+    pub selection_hash: u64,
+}
+
+/// One-pick state for `common.Groups.selectNewGroupMember` (`pcb_group_tool.cpp:68`, `sch_group_tool.cpp:76`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GroupMemberPick {
+    pub mode: EditorMode,
+    pub group_id: u64,
+    pub revision: u64,
+}
+
 /// What the next click on the board says.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Waits {
@@ -30,10 +47,16 @@ pub enum Waits {
     Reference(by_reference::Held),
     /// The points of a line to mirror the selection about.
     Axis(mirror_axis::Axis),
+    /// Two points for `pcbnew.PositionRelative.interactiveOffsetTool`.
+    InteractiveOffset(interactive_offset::InteractiveOffsetPick),
     /// The start and end points of a microwave meander inductor.
     Inductor(microwave::InductorPick),
     /// The item, or the second one, whose limits are told.
     Item(resolution::Wanted),
+    /// Two reference items whose midpoint centers the current PCB selection.
+    CenterBetween(CenterPick),
+    /// Click a top-level board or schematic item to add it to a target group.
+    GroupMember(GroupMemberPick),
     /// Click a schematic wire, label, junction, or pin to add a SPICE voltage/current probe.
     SimProbe,
     /// Click a schematic symbol to add a SPICE component tuner.
@@ -93,6 +116,7 @@ impl Sheet {
 fn should_drop_wait(waits: Waits, editor_mode: EditorMode, mode: &Mode, busy: bool) -> bool {
     let right_editor = match waits {
         Waits::SimProbe | Waits::SimTune => editor_mode == EditorMode::Schematic,
+        Waits::GroupMember(pick) => editor_mode == pick.mode,
         _ => editor_mode == EditorMode::Pcb,
     };
     !right_editor || *mode != Mode::Select || busy
@@ -129,7 +153,7 @@ impl KicadBloodPane {
         if self.mode() != EditorMode::Pcb {
             return Err("This works on a board".into());
         }
-        let mils = self.ui.status_bar.use_mils;
+        let unit = self.ui.status_bar.unit();
         let sheet = self.sheet()?;
         sheet.view.magnet = None;
         let name = origin.name();
@@ -141,7 +165,7 @@ impl KicadBloodPane {
         self.refresh(EditorMode::Pcb)?;
         self.message = Some(match to {
             [0., 0.] => format!("{name} is at the page's corner again"),
-            [x, y] => format!("{name} at {}, {}", ui::format_coord(x, mils), ui::format_coord(y, mils)),
+            [x, y] => format!("{name} at {}, {}", ui::format_coord(x, unit), ui::format_coord(y, unit)),
         });
         Ok(())
     }
@@ -156,6 +180,10 @@ impl KicadBloodPane {
             return false;
         }
         if matches!(waits, Waits::SimProbe | Waits::SimTune) {
+            if waits == Waits::SimProbe && self.after_names(live_probe::Later::SimProbe(raw, click)) {
+                cx.notify();
+                return true;
+            }
             let done = match waits {
                 Waits::SimProbe => self.aim_sim_probe(raw, click),
                 Waits::SimTune => self.aim_sim_tune(raw, click),
@@ -169,10 +197,23 @@ impl KicadBloodPane {
             self.say(done);
             return true;
         }
+        if let Waits::CenterBetween(pick) = waits {
+            let done = self.aim_center_between(pick, raw, click);
+            self.say(done);
+            return true;
+        }
+        if let Waits::GroupMember(pick) = waits {
+            let done = self.aim_pick_group_member(pick, raw, click);
+            self.say(done);
+            return true;
+        }
         let at = sheet.aimed(raw, mods);
         sheet.view.magnet = Some(at);
         if let Waits::Axis(axis) = waits {
             let done = self.aim_axis(axis, raw, at, mods, click);
+            self.say(done);
+        } else if let Waits::InteractiveOffset(pick) = waits {
+            let done = self.aim_interactive_offset(pick, raw, at, click);
             self.say(done);
         } else if let Waits::Inductor(pick) = waits {
             let done = self.aim_inductor(pick, raw, at, mods, click);
@@ -182,8 +223,11 @@ impl KicadBloodPane {
                 Waits::Origin(origin) => self.put_origin(origin, at),
                 Waits::Reference(held) => self.hold_by(held, at, cx),
                 Waits::Axis(_)
+                | Waits::InteractiveOffset(_)
                 | Waits::Inductor(_)
                 | Waits::Item(_)
+                | Waits::CenterBetween(_)
+                | Waits::GroupMember(_)
                 | Waits::SimProbe
                 | Waits::SimTune => Ok(()),
             };
@@ -205,7 +249,10 @@ impl KicadBloodPane {
         if let Some(sheet) = self.sheets.get_mut(&EditorMode::Pcb) {
             (sheet.view.magnet, sheet.axis, sheet.inductor_preview) = (None, None, false);
             sheet.bright.clear();
-            if matches!(waited, Waits::Reference(by_reference::Held { pointed: true, .. })) || matches!(waited, Waits::Axis(axis) if axis.pointed()) {
+            if matches!(waited, Waits::Reference(by_reference::Held { pointed: true, .. }))
+                || matches!(waited, Waits::Axis(axis) if axis.pointed())
+                || matches!(waited, Waits::InteractiveOffset(pick) if pick.pointed)
+            {
                 sheet.tools.selection.clear();
             }
         }
@@ -249,6 +296,20 @@ mod tests {
         assert!(!super::should_drop_wait(super::Waits::SimProbe, super::EditorMode::Schematic, tools.mode(), tools.busy()));
         assert!(super::should_drop_wait(super::Waits::SimProbe, super::EditorMode::Pcb, tools.mode(), tools.busy()));
         assert!(!super::should_drop_wait(super::Waits::SimTune, super::EditorMode::Schematic, tools.mode(), tools.busy()));
+        let pcb_gm = super::Waits::GroupMember(super::GroupMemberPick {
+            mode: super::EditorMode::Pcb,
+            group_id: 1,
+            revision: 0,
+        });
+        let sch_gm = super::Waits::GroupMember(super::GroupMemberPick {
+            mode: super::EditorMode::Schematic,
+            group_id: 2,
+            revision: 0,
+        });
+        assert!(!super::should_drop_wait(pcb_gm, super::EditorMode::Pcb, tools.mode(), tools.busy()));
+        assert!(super::should_drop_wait(pcb_gm, super::EditorMode::Schematic, tools.mode(), tools.busy()));
+        assert!(!super::should_drop_wait(sch_gm, super::EditorMode::Schematic, tools.mode(), tools.busy()));
+        assert!(super::should_drop_wait(sch_gm, super::EditorMode::Pcb, tools.mode(), tools.busy()));
         // Holding a clip (Gap/Stub/Polygon/Ctrl+V) keeps Mode::Select but enters Phase::Paste.
         tools.hold("(kicad_pcb)".into(), vec![], [0.0, 0.0]);
         assert_eq!(*tools.mode(), super::Mode::Select);

@@ -1,0 +1,224 @@
+namespace pcbnew.parts
+
+// Compared with KiCad's editor on hundreds of patterns by pkg/router_probe/live_tune.py. These keep what it found.
+
+priv const TUNED_HEAD: str = r#"(kicad_pcb (version 20250216) (layers (0 "F.Cu" signal) (2 "B.Cu" signal)) (net 0 "") (net 1 "D_P") (net 2 "D_N")"#
+priv const P_LINE: str = r#"(segment (start 0 0) (end 20 0) (width 0.2) (layer "F.Cu") (net 1) (uuid "p"))"#
+priv const N_LINE: str = r#"(segment (start 0 0.4) (end 20 0.4) (width 0.2) (layer "F.Cu") (net 2) (uuid "n"))"#
+
+priv fn tuned_by(mode: str, more: str) -> str {
+    let mate = if mode == "diff_pair" { "(base_line_coupled (pts (xy 2 0.4) (xy 18 0.4)))" } else { "" }
+    let members = if mode == "diff_pair" { "\"p\" \"n\"" } else { "\"p\"" }
+    r#"(generated (uuid "g") (type tuning_pattern) (name "Tuning Pattern") (layer "F.Cu") (base_line (pts (xy 2 0) (xy 18 0))) MATE
+        (corner_radius_percent 80) (end (xy 18 0)) (initial_side "right") (is_time_domain no) (last_diff_pair_gap 0.2) (last_netname "D_P") (last_status "tuned")
+        (last_track_width 0.2) (last_tuning_length 0) (max_amplitude 1) (min_amplitude 0.2) (min_spacing 0.6) (origin (xy 2 0)) (override_custom_rules yes)
+        (rounded no) (single_sided no) (target_delay 1000000) (target_delay_max 1000000) (target_delay_min 0) (target_length 30) (target_length_max 30.1) (target_length_min 29.9)
+        (target_skew 0) (target_skew_max 0.1) (target_skew_min -0.1) (tuning_mode "MODE") (members MEMBERS))"#
+        .replace("MATE", mate).replace("MODE", mode).replace("MEMBERS", members).replace("(end (xy 18 0))", if more.is_empty() { "(end (xy 18 0))" } else { more })
+}
+
+/// What a board of these tracks becomes when its pattern is worked out again, or taken `away`.
+priv fn worked(tracks: Vec<(str, str)>, pattern: str, project: str, away: bool) -> (Vec<(str, str)>, TuningChange) needs { std.sys.Random, std.tasks.Tasks } {
+    let raw = TUNED_HEAD.clone()
+    for t in tracks { raw.push(t.1) }
+    raw.push(pattern)
+    raw.push(")")
+    let out: Vec<(str, str)> = []
+    let b = pcbnew.board.parse(raw) catch { _ => return (out, TuningChange { why: "no board" }) }
+    if !project.is_empty() { pcbnew.board.read_project(mut b, project) catch { _ => return (out, TuningChange { why: "no project" }) } }
+    let c = tuning_update(mut b, raw, project, "", pattern, away) ?? TuningChange { why: "none" }
+    for t in tracks { if !c.gone.contains(t.0) { out.push(t.clone()) } }
+    for x in made_tracks(c.put) { out.push(x.clone()) }
+    (move out, move c)
+}
+
+priv fn made_tracks(put: Vec<str>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for p in put {
+        let t = kicad_sexpr.tree(p) catch { _ => return out }
+        out.push((t.value("uuid", 0).clone(), p.clone()))
+    }
+    out
+}
+
+priv fn ends_of(text: str) -> (pcbnew.geom.P, pcbnew.geom.P) {
+    let t = kicad_sexpr.tree(text) catch { _ => return (pcbnew.geom.pt(0, 0), pcbnew.geom.pt(0, 0)) }
+    (place_in(t, "start"), place_in(t, "end"))
+}
+
+/// How long the tracks of net `net` are together.
+priv fn total(tracks: Vec<(str, str)>, net: str) -> f64 {
+    let sum = 0.0
+    for t in tracks {
+        if !t.1.contains("(net ${net})") { continue }
+        let e = ends_of(t.1)
+        sum += long(pcbnew.geom.sub(e.1, e.0))
+    }
+    sum
+}
+
+priv fn holds_part(t: kicad_sexpr.Tree, name: str, part: str) -> bool {
+    let .Some(x) = t.find(name) else { return false }
+    x.find(part) is .Some(_)
+}
+
+priv fn lone() -> Vec<(str, str)> { [("p", P_LINE.clone())] }
+priv fn twin() -> Vec<(str, str)> { [("p", P_LINE.clone()), ("n", N_LINE.clone())] }
+priv fn near_to(a: f64, b: f64) -> bool { (a - b).abs() < 20.0 }
+
+test "a tuning pattern reaches its length, says so, and does so again from its own meanders" {
+    provide { std.sys.Random.Live, std.tasks.PoolTasks } {
+        let (tracks, c) = worked(lone(), tuned_by("single", ""), "", false)
+        assert near_to(total(tracks, "1"), 30000000.0) && c.gone == ["p"]
+        let made = c.pattern.clone()
+        assert made.contains("(last_status \"tuned\")") && made.contains("(target_length 30)")
+        let t = kicad_sexpr.tree(made)?
+        // As KiCad writes them. It does not open a board with a bare `(end 18 0)`.
+        assert holds_part(t, "origin", "xy") && holds_part(t, "end", "xy")
+        let .Some(own) = t.find("members") else { assert false; return }
+        assert own.parts().len() == tracks.len() - 1
+        let (same, none) = worked(tracks, made, "", false)
+        assert none.pattern.is_empty() && none.put.is_empty() && none.gone.is_empty() && same.len() == tracks.len()
+        let more = made.replace("(target_length 30)", "(target_length 25)").replace("(target_length_min 29.9)", "(target_length_min 24.9)").replace("(target_length_max 30.1)", "(target_length_max 25.1)")
+        let (again, _) = worked(tracks, more, "", false)
+        assert near_to(total(again, "1"), 25000000.0)
+    }
+}
+
+test "the end of a tuning pattern goes where it is put" {
+    provide { std.sys.Random.Live, std.tasks.PoolTasks } {
+        // Beside the line, it goes to the nearest place on it.
+        let (tracks, c) = worked(lone(), tuned_by("single", "(end (xy 9 0.7))"), "", false)
+        assert c.why.is_empty() && tracks.len() > 3
+        for t in tracks {
+            let e = ends_of(t.1)
+            assert (e.0.y == 0 && e.1.y == 0) || (e.0.x <= 9000000 && e.1.x <= 9000000)
+        }
+        let made = kicad_sexpr.tree(c.pattern)?
+        assert place_in(made, "end") == pcbnew.geom.pt(9000000, 0) && place_in(made, "origin") == pcbnew.geom.pt(2000000, 0)
+    }
+}
+
+test "a tuning pattern taken away leaves the line that it was made from" {
+    provide { std.sys.Random.Live, std.tasks.PoolTasks } {
+        for mode in ["single", "diff_pair"] {
+            let (tracks, c) = worked(if mode == "single" { lone() } else { twin() }, tuned_by(mode, ""), "", false)
+            let (left, gone) = worked(tracks, c.pattern, "", true)
+            assert gone.why.is_empty() && near_to(total(left, "1"), 20000000.0)
+            if mode == "diff_pair" { assert near_to(total(left, "2"), 20000000.0) }
+            for t in left {
+                let e = ends_of(t.1)
+                assert e.0.y == e.1.y
+            }
+        }
+    }
+}
+
+test "both tracks of a pair reach the length" {
+    provide { std.sys.Random.Live, std.tasks.PoolTasks } {
+        let (tracks, c) = worked(twin(), tuned_by("diff_pair", ""), "", false)
+        assert c.why.is_empty() && c.pattern.contains("(last_status \"tuned\")")
+        let p = total(tracks, "1")
+        let n = total(tracks, "2")
+        // The longer one counts. On a straight pair the other one has the same turns but for the first and the last.
+        let most = if p > n { p } else { n }
+        let least = if p > n { n } else { p }
+        assert (most - 30000000.0).abs() < 100000.0 && least > 28000000.0
+    }
+}
+
+priv const BY_TIME: str = r#"{"board":{"design_settings":{"rules":{"min_clearance":0.1,"min_track_width":0.1}}},
+    "net_settings":{"classes":[{"name":"Default","clearance":0.15,"track_width":0.2,"diff_pair_width":0.2,"diff_pair_gap":0.2,"tuning_profile":"T"}]},
+    "tuning_profiles":{"meta":{"version":2},"tuning_profiles_impedance_geometric":[{"profile_name":"T","type":1,"target_impedance":50.0,"frequency":1e9,"model_solder_mask":false,
+        "enable_time_domain_tuning":true,"via_prop_delay":6700000,"net_chain_bridge_prop_delay":0,"via_overrides":[],
+        "layer_entries":[{"signal_layer":"F.Cu","top_reference_layer":"UNDEFINED","bottom_reference_layer":"UNDEFINED","width":200000,"diff_pair_gap":200000,"delay":5000000}]}]}}"#
+
+test "tuning by delay takes the length from the profile" {
+    provide { std.sys.Random.Live, std.tasks.PoolTasks } {
+        let timed = tuned_by("single", "").replace("(is_time_domain no)", "(is_time_domain yes)").replace("(target_delay 1000000)", "(target_delay 140)")
+            .replace("(target_delay_max 1000000)", "(target_delay_max 141)").replace("(target_delay_min 0)", "(target_delay_min 139)")
+        let (tracks, c) = worked(lone(), timed, BY_TIME, false)
+        // 140 ps at 5 ps for each millimetre.
+        assert c.why.is_empty() && near_to(total(tracks, "1"), 28000000.0)
+        let (kept, no) = worked(lone(), timed, BY_TIME.replace("\"signal_layer\":\"F.Cu\"", "\"signal_layer\":\"B.Cu\""), false)
+        assert no.why.contains("no delay for F.Cu") && kept.len() == 1 && no.pattern.is_empty()
+    }
+}
+
+test "meanders for skew keep clear of the other track of the pair, also with a tuning profile" {
+    provide { std.sys.Random.Live, std.tasks.PoolTasks } {
+        // The side of N is asked for. There is room on the other one only.
+        let skewed = tuned_by("diff_pair_skew", "").replace("(target_skew 0)", "(target_skew 5)").replace("(target_skew_min -0.1)", "(target_skew_min 4.9)").replace("(target_skew_max 0.1)", "(target_skew_max 5.1)")
+        for side in ["left", "right"] {
+            for project in ["", BY_TIME] {
+                let (tracks, c) = worked(twin(), skewed.replace("(initial_side \"right\")", "(initial_side \"${side}\")"), project, false)
+                assert c.why.is_empty() && near_to(total(tracks, "1"), 25000000.0) && near_to(total(tracks, "2"), 20000000.0)
+                for t in tracks {
+                    if t.0 == "n" { continue }
+                    let e = ends_of(t.1)
+                    assert e.0.y <= 50000 && e.1.y <= 50000
+                }
+            }
+        }
+    }
+}
+
+/// A pattern that the tune tool starts on track `track` of a board.
+priv fn begun(tracks: Vec<(str, str)>, more: str, mode: str, track: str, from: str, to: str) -> TuningChange needs { std.sys.Random, std.tasks.Tasks } {
+    let raw = TUNED_HEAD.clone()
+    for t in tracks { raw.push(t.1) }
+    raw.push(more)
+    raw.push(")")
+    let b = pcbnew.board.parse(raw) catch { _ => return TuningChange { why: "no board" } }
+    let ask = r#"(generated (uuid "g") (type tuning_pattern) (name "Tuning Pattern") (corner_radius_percent 80) (end (xy TO)) (is_time_domain no) (max_amplitude 1) (min_amplitude 0.2)
+        (min_spacing 0.6) (origin (xy FROM)) (override_custom_rules yes) (rounded yes) (single_sided no) (target_length 30) (target_length_max 30.1) (target_length_min 29.9)
+        (target_skew 5) (target_skew_max 5.1) (target_skew_min 4.9) (tuning_mode "MODE"))"#.replace("TO", to).replace("FROM", from).replace("MODE", mode)
+    tuning_begin(mut b, raw, "", "", ask, track) ?? TuningChange { why: "none" }
+}
+
+test "a new tuning pattern starts and ends on the track, on the side of the pointer" {
+    provide { std.sys.Random.Live, std.tasks.PoolTasks } {
+        for side in [("18 -2", "left"), ("18 2", "right")] {
+            let c = begun(lone(), "", "single", "p", "2 0.05", side.0)
+            assert c.why.is_empty() && c.bends > 0 && c.was < c.reached && c.status == "tuned" && (c.reached - 30000000).abs() < 100000 && c.goal == 30000000
+            let t = kicad_sexpr.tree(c.pattern)?
+            assert place_in(t, "origin") == pcbnew.geom.pt(2000000, 0) && place_in(t, "end") == pcbnew.geom.pt(18000000, 0)
+            assert t.value("initial_side", 0) == side.1 && t.value("layer", 0) == "F.Cu" && t.value("last_netname", 0) == "D_P"
+            let left = c.put.len()
+            assert c.gone == ["p"] && left > 4
+            // It is one that can be worked out again.
+            let tracks = made_tracks(c.put)
+            let (_, same) = worked(tracks, c.pattern, "", false)
+            assert same.why.is_empty() && same.put.is_empty() && same.gone.is_empty()
+            // And no other starts in it, or runs into it.
+            let of = t.find("members") ?? kicad_sexpr.atom("")
+            assert begun(tracks, c.pattern, "single", of.arg(0), "9 0", "12 0").why.contains("part of a tuning pattern")
+            let plain = ""
+            let e = (pcbnew.geom.pt(0, 0), pcbnew.geom.pt(0, 0))
+            for x in tracks {
+                if c.pattern.contains(x.0) { continue }
+                plain = x.0.clone()
+                e = ends_of(x.1)
+            }
+            let start = "${kicad_sexpr.unfixed((e.0.x + e.1.x) / 2, 6)} 0"
+            assert begun(tracks, c.pattern, "single", plain, start, "10 0").why.contains("another tuning pattern")
+        }
+        // Backwards along the track.
+        let c = begun(lone(), "", "single", "p", "18 0", "2 -1")
+        assert c.bends > 0 && c.was < c.reached && c.status == "tuned" && c.pattern.contains("(initial_side \"right\")")
+        // No room for one, and the pointer still where it started.
+        assert begun(lone(), "", "single", "p", "2 0", "2.3 0").bends == 0
+        assert begun(lone(), "", "single", "p", "2 0", "2 1").pattern.is_empty()
+    }
+}
+
+test "a new tuning pattern takes both tracks of a pair, or one for skew" {
+    provide { std.sys.Random.Live, std.tasks.PoolTasks } {
+        let c = begun(twin(), "", "diff_pair", "n", "2 0.4", "18 3")
+        assert c.why.is_empty() && c.bends > 0 && c.was < c.reached && c.status == "tuned" && c.gone.len() == 2 && c.pattern.contains("base_line_coupled")
+        assert c.pattern.contains("(initial_side \"right\")")
+        let s = begun(twin(), "", "diff_pair_skew", "p", "2 0", "18 -1")
+        assert s.why.is_empty() && s.bends > 0 && s.gone == ["p"] && (s.reached - 5000000).abs() < 100000 && s.goal == 5000000
+        assert begun(lone(), "", "diff_pair", "p", "2 0", "18 0").why.contains("no track on this layer")
+    }
+}

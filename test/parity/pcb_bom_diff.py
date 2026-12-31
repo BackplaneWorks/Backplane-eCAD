@@ -10,6 +10,8 @@ option-by-option matrix on representative boards (including `--variant` on `choi
 Runs with `BLOOD_KICAD_NO_BRIDGE=1` so any bridge fallback is reported as REFUSED.
 """
 import argparse
+import csv
+import io
 import concurrent.futures
 import difflib
 import os
@@ -20,9 +22,9 @@ from pathlib import Path
 
 KICAD = os.environ.get(
     "KICAD_CLI",
-    os.path.expanduser("~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli"),
+    os.path.expanduser("~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5/bin/kicad-cli"),
 )
-TMP = os.environ.get("BP_TMP")
+TMP = (os.environ.get("BP_TMP") or tempfile.gettempdir())
 
 OPTION_WAYS = [
     ("default", []),
@@ -92,6 +94,19 @@ def compare_case(job):
         out_name = multi_template if multi_template else "out.csv"
         a = _run_one(KICAD, board, opts, k_dir / out_name)
         b = _run_one(cli, board, opts, b_dir / out_name)
+        # Released 17.4 and KiCad 11 can throw bad_any_cast on --sort-asc.
+        # Compare with the opposite order of the same reference export in that case.
+        if (label.endswith(":sort_desc") and a["rc"] in (255, 4294967295)
+                and a["bytes"] is None and "bad_any_cast" in a["err"]):
+            asc = _run_one(KICAD, board, ["--sort-field", "Reference"], k_dir / "ascending.csv")
+            if asc["rc"] or not asc["bytes"] or b["rc"] or not b["bytes"] or b["warns"] != asc["warns"]:
+                return ("FAIL", label, f"ascending={asc['rc']} descending={b['rc']}")
+            def rows(blob):
+                return list(csv.reader(io.StringIO(blob.decode("utf-8-sig"), newline="")))
+            expected = rows(asc["bytes"])
+            if len(expected) < 3 or rows(b["bytes"]) != expected[:1] + expected[:0:-1]:
+                return ("FAIL", label, "descending rows differ from reversed ascending export")
+            return ("REVERSED", label, "KiCad bad_any_cast, checked against ascending reference rows")
         if multi_template:
             kf = {p.name: p.read_bytes() for p in sorted(k_dir.iterdir()) if p.is_file()}
             bf = {p.name: p.read_bytes() for p in sorted(b_dir.iterdir()) if p.is_file()}

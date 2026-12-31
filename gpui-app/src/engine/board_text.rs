@@ -329,6 +329,19 @@ impl Doc {
 
     /// The shapes of one text. The second of each says that it is cut out of the one before.
     pub(super) fn lettering(&self, p: &kicad_scene_Prim, text: &str, body_face: Option<&str>) -> R<Vec<(Shape, bool)>> {
+        Ok(self.lettering_with_box(p, text, body_face)?.0)
+    }
+
+    /// Like `lettering`, also returning KiCad's laid-out rotated `level_box`
+    /// `(origin, sin, cos, [x0, y0, x1, y1])` in local coordinates around `origin`
+    /// (`pkg/pcbnew/src/board.blood:3998-4033`).
+    #[allow(clippy::type_complexity)]
+    pub(super) fn lettering_with_box(
+        &self,
+        p: &kicad_scene_Prim,
+        text: &str,
+        body_face: Option<&str>,
+    ) -> R<(Vec<(Shape, bool)>, Option<(XY, f64, f64, [f64; 4])>)> {
         let t = self.items[p.item as usize];
         let mut key = DefaultHasher::new();
         (t.uuid_hi, t.uuid_lo, text, p.x1, p.y1, p.width, p.flags).hash(&mut key);
@@ -355,15 +368,25 @@ impl Doc {
         let mut bars = vec![];
         let face = if sheet { body_face.map(str::to_owned).or_else(|| self.sheet_face(t)) } else { own.as_ref().and_then(Self::face) };
         let named = face.is_some();
-        if let Some(face) = face.filter(|_| font.is_none() && !text.is_empty() && p.x1 > 0 && p.y1 > 0)
-            && let Some(laid) = self.laid_out(p, face, text, angle)?
+        let mut laid_line_nm: Option<i64> = None;
+        if let Some(face) = face.filter(|_| {
+            !text.is_empty()
+                && p.x1 > 0
+                && p.y1 > 0
+                && (font.is_none() || self.kind == KB_DOC_BOARD)
+        }) && let Some(laid) = self.laid_out(p, face, text, angle)?
         {
-            // KiCad sets a free text on a sheet to where a field would have it.
-            let up = if sheet && self.is_raised(t) { ((laid.line - p.y1) as f64 * 0.4).round() } else { 0. };
-            let (s, c) = angle.to_radians().sin_cos();
-            let by = [p.x0 - (up * s).round() as i64, p.y0 - (up * c).round() as i64];
-            let lines = |all: &[Vec<i64>]| all.iter().map(|l| l.chunks_exact(2).map(|q| xy(q[0] + by[0], q[1] + by[1])).collect()).collect::<Vec<Vec<XY>>>();
-            (font, bars) = (Some(lines(&laid.rings)), lines(&laid.bars));
+            if laid.line > 0 {
+                laid_line_nm = Some(laid.line);
+            }
+            if font.is_none() {
+                // KiCad sets a free text on a sheet to where a field would have it.
+                let up = if sheet && self.is_raised(t) { ((laid.line - p.y1) as f64 * 0.4).round() } else { 0. };
+                let (s, c) = angle.to_radians().sin_cos();
+                let by = [p.x0 - (up * s).round() as i64, p.y0 - (up * c).round() as i64];
+                let lines = |all: &[Vec<i64>]| all.iter().map(|l| l.chunks_exact(2).map(|q| xy(q[0] + by[0], q[1] + by[1])).collect()).collect::<Vec<Vec<XY>>>();
+                (font, bars) = (Some(lines(&laid.rings)), lines(&laid.bars));
+            }
         }
         if !named && font.is_none() && !sheet {
             let mut known = self.fonts.plain.borrow_mut();
@@ -375,9 +398,37 @@ impl Doc {
         let outlined = font.is_some();
         let lines = font.map_or_else(|| self.strokes(p, text, angle), Ok)?;
         if lines.is_empty() && bars.is_empty() {
-            return Ok(vec![]);
+            return Ok((vec![], None));
         }
         let pen = self.pen(p);
+        let level_box = (self.kind == KB_DOC_BOARD).then(|| {
+            let origin = xy(p.x0, p.y0);
+            let (s, c) = angle.to_radians().sin_cos();
+            let mut u_min = f64::MAX;
+            let mut u_max = f64::MIN;
+            for &[x, y] in lines.iter().chain(&bars).flatten() {
+                let dx = x - origin[0];
+                let dy = y - origin[1];
+                let u = dx * c - dy * s;
+                u_min = u_min.min(u);
+                u_max = u_max.max(u);
+            }
+            let gw = mm(p.x1).max(0.0);
+            let gh = mm(p.y1).max(0.0);
+            let spacing = if p.y2 > 0 { mm(p.y2) } else { 1.0 };
+            let local = compute_level_box(
+                text,
+                gw,
+                gh,
+                pen,
+                spacing,
+                p.flags,
+                u_min,
+                u_max,
+                laid_line_nm.map(mm),
+            );
+            (origin, s, c, local)
+        });
         let letters = |lines: Vec<Vec<XY>>, cut| if outlined {
             let over = (!bars.is_empty()).then(|| (Shape::Strokes(bars.clone().into(), pen, mm(p.y1), String::new()), cut));
             lines.into_iter().map(|l| (Shape::Polygon(l.into(), crate::canvas::INK_FILL), cut)).chain(over).collect()
@@ -385,7 +436,7 @@ impl Doc {
             vec![(Shape::Strokes(lines.into(), pen, mm(p.y1), text.to_owned()), cut)]
         };
         if p.flags & KB_FLAG_KNOCKOUT == 0 || lines.is_empty() {
-            return Ok(letters(lines, false));
+            return Ok((letters(lines, false), level_box));
         }
         // The plate runs along the text, with KiCad's margin around it.
         let margin = if outlined { 0. } else { pen * 0.5 } + (pen * 0.5).max(mm(p.y1) / 9.);
@@ -399,7 +450,7 @@ impl Doc {
         let plate = [[l, t], [r, t], [r, b], [l, b]].map(|[u, v]| [u * c + v * s, v * c - u * s]);
         let mut shapes = vec![(Shape::Polygon(plate.into(), crate::canvas::INK_FILL), false)];
         shapes.extend(letters(lines, true));
-        Ok(shapes)
+        Ok((shapes, level_box))
     }
 }
 
@@ -508,6 +559,311 @@ pub(super) fn outline_text(
     Some((to_world(&drawn.rings), to_world(&drawn.bars)))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn compute_level_box(
+    text: &str,
+    gw: f64,
+    gh: f64,
+    pen: f64,
+    spacing: f64,
+    flags: u32,
+    u_min: f64,
+    u_max: f64,
+    outline_line_mm: Option<f64>,
+) -> [f64; 4] {
+    let mut rows: Vec<&str> = text.split('\n').collect();
+    if rows.len() > 1 && rows.last().is_some_and(|r| r.is_empty()) {
+        rows.pop();
+    }
+    if let Some(first_h) = outline_line_mm.filter(|&h| h > 0.0) {
+        // Named-face outline font (`common/font/font.cpp:455-468`, `common/eda_text.cpp:794-800`): `Drawn.line` already includes first-line overbar height
+        // and excludes stroke-only `3*pen` / `1.17` inflation; multiline pitch omits `0.9583`.
+        let step = gh * 1.68 * spacing;
+        let h = first_h + step * (rows.len().saturating_sub(1) as f64);
+        let y0 = if flags & KB_FLAG_TOP != 0 {
+            0.0
+        } else if flags & KB_FLAG_BOTTOM != 0 {
+            -h
+        } else {
+            -h * 0.5
+        };
+        let x0 = if u_min <= u_max { u_min } else { 0.0 };
+        let x1 = if u_min <= u_max { u_max } else { 0.0 };
+        return [x0, y0, x1, y0 + h];
+    }
+    let half_edge = (pen * 1.5).max(0.0);
+    let edge = half_edge * 2.0;
+    let mut w = 0.0f64;
+    let mut first_h_scale = 0.0f64;
+    for (idx, r) in rows.iter().enumerate() {
+        let (row_w, row_h_scale) = stroke_row_extents(r, gw);
+        if idx == 0 {
+            first_h_scale = row_h_scale;
+        }
+        w = w.max(row_w + edge);
+    }
+    let tall = gh * first_h_scale + edge;
+    let fudge = tall * 0.17;
+    let step = gh * 1.68 * 0.9583 * spacing;
+    let mut h = tall + fudge + step * (rows.len().saturating_sub(1) as f64);
+    if rows.first().is_some_and(|r| r.contains("~{")) {
+        h += tall / 6.0;
+    }
+    let y0 = if flags & KB_FLAG_TOP != 0 {
+        -fudge
+    } else if flags & KB_FLAG_BOTTOM != 0 {
+        fudge - h
+    } else {
+        -h * 0.5
+    };
+    let (x0, x1) = if w > 0.0 {
+        let lean = if flags & KB_FLAG_ITALIC != 0 { gh * 0.125 } else { 0.0 };
+        let mirrored = flags & KB_FLAG_MIRROR != 0;
+        let x0 = if flags & KB_FLAG_LEFT != 0 {
+            if mirrored { -(w - lean) } else { 0.0 }
+        } else if flags & KB_FLAG_RIGHT != 0 {
+            if !mirrored { -(w - lean) } else { 0.0 }
+        } else {
+            -(w - lean) * 0.5
+        };
+        (x0, x0 + w)
+    } else if u_min <= u_max {
+        (u_min - half_edge, u_max + half_edge)
+    } else {
+        (-half_edge, half_edge)
+    };
+    [x0, y0, x1, y0 + h]
+}
+
+/// KiCad 17.4 stroke-font single-row width (before `edge = 3*pen`) and first-line height scale
+/// (`common/font/stroke_font.cpp:204-237`, `pkg/kicad_plot/src/text.blood:223-282`), supporting
+/// non-compounding `0.8` sub/sup scaling (`sub` takes precedence over `sup`), per-run `0.2*scale`
+/// trailing trim, and per-run 4-column tab stops.
+fn stroke_row_extents(row: &str, gw: f64) -> (f64, f64) {
+    if row.is_empty() {
+        return (0.0, 0.0);
+    }
+    let space = crate::canvas::text_width(" ");
+    let mut cx = 0.0f64;
+    let mut max_w = 0.0f64;
+    let mut max_h_scale = 0.0f64;
+    let mut stack: Vec<(bool, bool)> = vec![(false, false)];
+    let bytes = row.as_bytes();
+    let mut i = 0usize;
+
+    let flush_run = |run_text: &str,
+                     sub: bool,
+                     sup: bool,
+                     cx: &mut f64,
+                     max_w: &mut f64,
+                     max_h_scale: &mut f64| {
+        if run_text.is_empty() {
+            return;
+        }
+        let scale = if sub || sup { 0.8 } else { 1.0 };
+        let run_start = *cx;
+        let mut count: i64 = 0;
+        let mut char_buf = [0u8; 4];
+        for c in run_text.chars() {
+            if c == '\t' {
+                count = (count / 4 + 1) * 4 - 1;
+                let mut next = run_start + gw * (count as f64 + space);
+                while gw > 0.0 && next <= *cx {
+                    count += 4;
+                    next += gw * 4.0;
+                }
+                *cx = next;
+            } else {
+                let s = c.encode_utf8(&mut char_buf);
+                *cx += crate::canvas::text_width(s) * gw * scale;
+            }
+            count += 1;
+        }
+        *max_w = max_w.max((*cx - gw * scale * 0.2).max(0.0));
+        let h_scale = if sub {
+            0.68
+        } else if sup {
+            1.08
+        } else {
+            1.0
+        };
+        *max_h_scale = max_h_scale.max(h_scale);
+    };
+
+    let skip_literal_ident_brace = |j: usize| -> Option<usize> {
+        if bytes.get(j) != Some(&b'{') {
+            return None;
+        }
+        let first = *bytes.get(j + 1)?;
+        if !(first.is_ascii_alphabetic() || first == b'_') {
+            return None;
+        }
+        let mut k = j + 2;
+        while k < bytes.len() && (bytes[k].is_ascii_alphanumeric() || bytes[k] == b'_') {
+            k += 1;
+        }
+        (bytes.get(k) == Some(&b'}')).then_some(k + 1)
+    };
+
+    let has_matching_close = |start: usize| -> bool {
+        let mut depth = 1usize;
+        let mut j = start;
+        while j < bytes.len() {
+            if j + 1 < bytes.len() && bytes[j + 1] == b'{' && matches!(bytes[j], b'~' | b'_' | b'^') {
+                depth += 1;
+                j += 2;
+            } else if let Some(after) = skip_literal_ident_brace(j) {
+                j = after;
+            } else if bytes[j] == b'}' {
+                depth -= 1;
+                if depth == 0 {
+                    return true;
+                }
+                j += 1;
+            } else {
+                j += 1;
+            }
+        }
+        false
+    };
+
+    let mut run_begin = 0usize;
+    while i < bytes.len() {
+        let (sub, sup) = *stack.last().unwrap_or(&(false, false));
+        if i + 1 < bytes.len()
+            && bytes[i + 1] == b'{'
+            && matches!(bytes[i], b'~' | b'_' | b'^')
+            && has_matching_close(i + 2)
+        {
+            flush_run(&row[run_begin..i], sub, sup, &mut cx, &mut max_w, &mut max_h_scale);
+            let next_sub = sub || bytes[i] == b'_';
+            let next_sup = sup || bytes[i] == b'^';
+            stack.push((next_sub, next_sup));
+            i += 2;
+            run_begin = i;
+        } else if let Some(after) = skip_literal_ident_brace(i) {
+            i = after;
+        } else if bytes[i] == b'}' && stack.len() > 1 {
+            flush_run(&row[run_begin..i], sub, sup, &mut cx, &mut max_w, &mut max_h_scale);
+            stack.pop();
+            i += 1;
+            run_begin = i;
+        } else {
+            let ch_len = row[i..].chars().next().map_or(1, char::len_utf8);
+            i += ch_len;
+        }
+    }
+    let (sub, sup) = *stack.last().unwrap_or(&(false, false));
+    flush_run(&row[run_begin..], sub, sup, &mut cx, &mut max_w, &mut max_h_scale);
+    (max_w, max_h_scale)
+}
+
 #[cfg(test)]
 #[path = "board_text_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod level_box_tests {
+    use super::*;
+
+    #[test]
+    fn outline_font_level_box_matches_tx_and_plus_boundaries() {
+        // Paired Feather Ubuntu Sans bold controls:
+        // 1. TX: gh=0.8, pen=0.16, Drawn.line=1.347437 mm centered at y=113.33 ->
+        //    y_min = 112.656282; at y=112.07 gap=0.586282 mm -> 8 px/mm (0.625) hits, 9 px/mm (0.5556) misses.
+        let tx = compute_level_box("TX", 0.7, 0.8, 0.16, 1.0, 0, -0.628, 0.628, Some(1.347437));
+        let tx_gap = (113.33 + tx[1]) - 112.07;
+        assert!((tx_gap - 0.5862815).abs() < 1e-5, "TX gap: {tx_gap}");
+        assert!(tx_gap <= 5.0 / 8.0 && tx_gap > 5.0 / 9.0);
+        // No 1.5*pen stroke padding on X for outline fonts.
+        assert!((tx[0] - -0.628).abs() < 1e-9 && (tx[2] - 0.628).abs() < 1e-9);
+
+        // 2. "+": gh=2.0, pen=0.16, Drawn.line=3.368596 mm centered at y=102.855 ->
+        //    y_max = 104.539298; at y=105.085 gap=0.545702 mm -> 9 px/mm (0.5556) hits, 10 px/mm (0.500) misses.
+        let plus = compute_level_box("+", 2.0, 2.0, 0.16, 1.0, 0, -0.5, 0.5, Some(3.368596));
+        let plus_gap = 105.085 - (102.855 + plus[3]);
+        assert!((plus_gap - 0.545702).abs() < 1e-5, "+ gap: {plus_gap}");
+        assert!(plus_gap <= 5.0 / 9.0 && plus_gap > 5.0 / 10.0);
+
+        // 3. Outline overbar does NOT double-add tall/6, and multiline uses 1.68 without 0.9583.
+        let ov = compute_level_box("~{RST}\nL2", 1.0, 1.0, 0.15, 1.0, 0, -1.0, 1.0, Some(1.8));
+        assert!(((ov[3] - ov[1]) - (1.8 + 1.68)).abs() < 1e-9, "outline multiline h: {}", ov[3] - ov[1]);
+
+        // 4. Stroke font C5 exact KiCad 10.0.8 box: w=2.202381 mm, h=1.6965 mm.
+        let c5 = compute_level_box("C5", 1.0, 1.0, 0.15, 1.0, 0, -0.875, 0.875, None);
+        assert!(((c5[3] - c5[1]) - 1.6965).abs() < 1e-9, "stroke C5 h: {}", c5[3] - c5[1]);
+        assert!(((c5[2] - c5[0]) - 2.202381).abs() < 1e-5, "stroke C5 w: {}", c5[2] - c5[0]);
+
+        // 5. Stroke font mixer R6, StickHub USB3, video R12:
+        //    R6 centred at (152.2, 103.0), click at (150.525, 102.8) -> horizontal gap 0.573810 mm <= 0.625 mm!
+        let r6 = compute_level_box("R6", 1.0, 1.0, 0.15, 1.0, KB_FLAG_MIRROR, 0.0, 0.0, None);
+        let r6_gap = (152.2 + r6[0]) - 150.525;
+        assert!((r6_gap - 0.573810).abs() < 1e-5, "mixer R6 gap: {r6_gap}");
+        assert!(r6_gap <= 5.0 / 8.5 && r6_gap > 5.0 / 9.0);
+        let usb3 = compute_level_box("USB3", 1.0, 1.0, 0.15, 1.0, 0, 0.0, 0.0, None);
+        assert!(((usb3[2] - usb3[0]) - 4.202381).abs() < 1e-5, "USB3 w: {}", usb3[2] - usb3[0]);
+        let r12 = compute_level_box("R12", 1.0, 1.0, 0.15, 1.0, KB_FLAG_MIRROR, 0.0, 0.0, None);
+        assert!(((r12[2] - r12[0]) - 3.154762).abs() < 1e-5, "R12 w: {}", r12[2] - r12[0]);
+
+        // 6. Left / Right / mirror alignment (`board.blood:4020-4026`).
+        let left = compute_level_box("C5", 1.0, 1.0, 0.15, 1.0, KB_FLAG_LEFT, 0.0, 0.0, None);
+        assert!(left[0].abs() < 1e-9 && (left[2] - 2.202381).abs() < 1e-5);
+        let left_mir = compute_level_box("C5", 1.0, 1.0, 0.15, 1.0, KB_FLAG_LEFT | KB_FLAG_MIRROR, 0.0, 0.0, None);
+        assert!((left_mir[0] + 2.202381).abs() < 1e-5 && left_mir[2].abs() < 1e-9);
+
+        // 7. Sub/superscript, nested script & overbar.
+        let check_wh = |s: &str, ew: f64, eh: f64| {
+            let b = compute_level_box(s, 1.0, 1.0, 0.15, 1.0, 0, 0.0, 0.0, None);
+            let (w, h) = (b[2] - b[0], b[3] - b[1]);
+            assert!((w - ew).abs() < 1e-5, "{s}: w={w} expected {ew}");
+            assert!((h - eh).abs() < 1e-5, "{s}: h={h} expected {eh}");
+        };
+        check_wh("_{0}", 1.051905, 1.322100);
+        check_wh("^{0}", 1.051905, 1.790100);
+        check_wh("D_{0}", 2.051905, 1.696500);
+        check_wh("D^{0}", 2.051905, 1.790100);
+        check_wh("^{_{0}}", 1.051905, 1.322100);
+        check_wh("_{^{0}}", 1.051905, 1.322100);
+        check_wh("_{0_{0}}", 1.813810, 1.322100);
+        check_wh("~{_{00}}", 1.813810, 1.510433);
+        check_wh("_{~{00}}", 1.813810, 1.510433);
+
+        // 8. Per-run 4-column tab stops (`stroke_font.cpp:204-237`).
+        let check_w = |s: &str, ew: f64| {
+            let b = compute_level_box(s, 1.0, 1.0, 0.15, 1.0, 0, 0.0, 0.0, None);
+            let w = b[2] - b[0];
+            assert!((w - ew).abs() < 1e-5, "{s:?}: w={w} expected {ew}");
+        };
+        check_w("a\tb", 4.916666);
+        check_w("iii\tb", 4.916666);
+        check_w("iiii\tb", 8.916666);
+        check_w("a\t\tb", 8.916666);
+        check_w("a~{b}\tb", 6.726190);
+        check_w("a_{b}\tb", 6.545238);
+        check_w("a_{b\tb}", 5.680476);
+        check_w("a\tiiii\tb", 12.916666);
+        check_w("a\t0000\tb", 12.916666);
+
+        // Unclosed markup opener stays literal and `{identifier}` stays literal inside scripts
+        //.
+        let unclosed = compute_level_box("D_{0", 1.0, 1.0, 0.15, 1.0, 0, 0.0, 0.0, None);
+        let closed = compute_level_box("D_{0}", 1.0, 1.0, 0.15, 1.0, 0, 0.0, 0.0, None);
+        assert!(
+            ((unclosed[2] - unclosed[0]) - (closed[2] - closed[0]) - 1.579048).abs() < 1e-4,
+            "unclosed D_{{0 must be literal (+1.579048 mm wider than D_{{0}}): {} vs {}",
+            unclosed[2] - unclosed[0],
+            closed[2] - closed[0]
+        );
+        check_wh("_{a{foo}b}", 4.709049, 1.322100);
+        check_wh("_{a{42}b}", 4.602382, 1.696500);
+        check_wh("D_{A^{b}c", 5.116668, 1.790100);
+        check_w("D_{A{b}c}", 4.451904);
+
+        // 9. Multiline width across all rows, height/overbar from row 1 only.
+        check_wh("A\n^{00}", 1.813810, 3.306444);
+        check_wh("^{00}\nA", 1.813810, 3.400044);
+        check_wh("_{0}\n^{00}", 1.813810, 2.932044);
+        check_wh("A\n~{00}", 2.154762, 3.306444);
+        check_wh("~{00}\nA", 2.154762, 3.548110);
+    }
+}

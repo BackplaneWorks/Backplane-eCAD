@@ -868,7 +868,7 @@ impl Doc {
         if to.net != was.net {
             self.named_nets()?;
             if source.get("net").is_some_and(|n| n.items().len() > 2) {
-                return Err("This board is in an older format. Save it once in KiCad 10 to change nets here".into());
+                return Err("This board is in an older format. Use Upgrade File Format before you change nets".into());
             }
         }
         if to.copper != was.copper {

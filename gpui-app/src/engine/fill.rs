@@ -91,6 +91,13 @@ pub struct Filled {
     pub warning: Option<String>,
 }
 
+impl Filled {
+    /// The zones that it has copper for.
+    pub(super) fn poured(&self) -> Vec<String> {
+        self.zones.keys().cloned().collect()
+    }
+}
+
 const NEED_SELECTED_FILL: &str = "Update the Blood engine to fill selected zones.";
 const CLEARANCE_TOL_NM: i64 = 5_000; // 0.005 mm
 
@@ -929,6 +936,9 @@ impl Copy {
         status("open", unsafe { api().kb_doc_open_bytes(text.as_ptr(), text.len(), &mut h) })?;
         Ok(Self(h))
     }
+    pub(super) fn handle(&self) -> u64 {
+        self.0
+    }
     /// `room` spares a second computation when the answer fits.
     pub(super) fn ask(&self, op: &str, input: &Value, room: u64) -> R<Value> {
         self.query(op, input, room)?.ok_or_else(|| format!("Blood does not support {op}"))
@@ -1341,7 +1351,27 @@ impl Document {
     pub fn finish_fill(&mut self, actor: Option<&str>, filled: Filled) -> Result<Vec<u64>, String> {
         let _turn = self.turn()?;
         let who = Actor::from_optional(actor)?;
-        self.mutate(who, Step::Edit, |engine, id| engine.install_fill(id, &filled))
+        steps::together(|| {
+            let made = self.mutate(who, Step::Edit, |engine, id| engine.install_fill(id, &filled))?;
+            self.stitch_poured(who, &filled.poured())?;
+            self.pour_around(who)?;
+            Ok(made)
+        })
+    }
+    /// The same, but for the zones of other nets that new stitching vias went into: `take_repour` has them, to be poured
+    /// away from the document too and put in with `finish_around`.
+    pub fn finish_fill_first(&mut self, actor: Option<&str>, filled: Filled) -> Result<Vec<u64>, String> {
+        let _turn = self.turn()?;
+        let who = Actor::from_optional(actor)?;
+        steps::together(|| {
+            let made = self.mutate(who, Step::Edit, |engine, id| engine.install_fill(id, &filled))?;
+            self.stitch_poured(who, &filled.poured())?;
+            Ok(made)
+        })
+    }
+    pub fn finish_around(&mut self, actor: Option<&str>, filled: Filled) -> Result<Vec<u64>, String> {
+        let _turn = self.turn()?;
+        self.mutate(Actor::from_optional(actor)?, Step::Edit, |engine, id| engine.install_fill(id, &filled))
     }
 }
 

@@ -11,9 +11,10 @@ import os
 import subprocess
 import sys
 import tempfile
+import unicodedata
 
 ORACLE = os.environ.get("KICAD_CLI") or str(
-    Path.home() / ".backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli")
+    Path.home() / ".backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5/bin/kicad-cli")
 ROOT = Path(os.environ.get("KICAD_BOARDS") or Path.home() / "Documents/kicad-boards")
 BOARDS = {
     "FCC": "usb-test-board/usb-test-board",
@@ -52,6 +53,10 @@ def drawing(path):
             section = ""
         elif kind == "LAYER":
             result[("LAYER", attrs[2], attrs[62], attrs[6])] += 1
+        elif section == "BLOCKS" and kind in ("BLOCK", "ENDBLK"):
+            assert attrs[5] not in handles
+            handles.add(attrs[5])
+            result[(kind, attrs[5], attrs[330], attrs.get(2))] += 1
         elif section == "ENTITIES":
             assert attrs[5] not in handles
             handles.add(attrs[5])
@@ -74,6 +79,17 @@ def drawing(path):
     return result
 
 
+def pages(out):
+    # macOS can return decomposed names even when the exporter passed NFC.
+    files = {}
+    for file in out.glob("*.dxf"):
+        name = unicodedata.normalize("NFC", file.name) if sys.platform == "darwin" else file.name
+        if name in files:
+            raise ValueError(f"Ambiguous page names {files[name]} and {file}")
+        files[name] = file
+    return files
+
+
 def compare(cli, board, flags):
     env = dict(os.environ)
     env.pop("BLOOD_KICAD_UNVERIFIED", None)
@@ -85,11 +101,12 @@ def compare(cli, board, flags):
             subprocess.run([exe, "sch", "export", "dxf", *flags, "-o", str(out),
                             str(ROOT / (BOARDS[board] + ".kicad_sch"))],
                            check=True, env=env, stdout=subprocess.DEVNULL)
-        expected, actual = [{f.name for f in out.glob("*.dxf")} for out in dirs]
+        outputs = [pages(out) for out in dirs]
+        expected, actual = (files.keys() for files in outputs)
         assert expected and expected == actual, (expected, actual)
         total = missed = extra = 0
         for name in sorted(expected):
-            ref, got = (drawing(out / name) for out in dirs)
+            ref, got = (drawing(files[name]) for files in outputs)
             total += ref.total()
             if got != ref and not (missed or extra):
                 print(name, "missing", (ref-got).most_common(1), "extra", (got-ref).most_common(1))
@@ -99,10 +116,29 @@ def compare(cli, board, flags):
         return not (missed or extra)
 
 
-OTHER_ORDER = []
+def classify(ref, lf):
+    """Describe a byte difference after drawing equality and newline normalization."""
+    if ref == lf:
+        return "CRLF", None
+    a, b = ref.splitlines(), lf.splitlines()
+    largest = 0.0
+    codes = set()
+    if len(a) != len(b):
+        return "structure", (len(a), len(b))
+    for i, (left, right) in enumerate(zip(a, b)):
+        if left == right:
+            continue
+        if not i % 2 or not 10 <= int(a[i - 1]) <= 59:
+            return "sequence", (i, left, right)
+        delta = abs(float(left) - float(right))
+        if delta > 1e-7:
+            return "sequence", (i, left, right)
+        largest = max(largest, delta)
+        codes.add(int(a[i - 1]))
+    return "numeric", (sorted(codes), largest)
 
 
-def one(cli, path, flags):
+def one(cli, path, flags, differences=None):
     env = {k: v for k, v in os.environ.items() if k != "BLOOD_KICAD_BRIDGE"}
     env["BLOOD_KICAD_NO_BRIDGE"] = "1"
     with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as root:
@@ -111,20 +147,27 @@ def one(cli, path, flags):
                for exe, out in zip((ORACLE, cli), dirs)]
         if ran[0].returncode != ran[1].returncode:
             return f"exit {ran[0].returncode} / {ran[1].returncode} {ran[1].stderr.strip()[:120]}"
-        names = [{f.name for f in out.glob("*.dxf")} for out in dirs]
+        outputs = [pages(out) for out in dirs]
+        names = [files.keys() for files in outputs]
         if names[0] != names[1]:
             return f"files {sorted(names[0] ^ names[1])[:3]}"
         missed = extra = 0
         first = ""
         for name in sorted(names[0]):
-            ref, got = (drawing(out / name) for out in dirs)
+            ref, got = (drawing(files[name]) for files in outputs)
             missed += (ref - got).total()
             extra += (got - ref).total()
             if ref != got and not first:
                 first = f"{name} {(ref - got).most_common(1)} / {(got - ref).most_common(1)}"
-        # The same things, but the file differs: another order.
-        if not first and any((dirs[0] / n).read_bytes() != (dirs[1] / n).read_bytes() for n in names[0]):
-            OTHER_ORDER.append(path)
+        if not first and differences is not None:
+            kinds = set()
+            for name in names[0]:
+                left, right = (files[name].read_bytes() for files in outputs)
+                if left != right:
+                    kind, _ = classify(left.replace(b"\r\n", b"\n"), right.replace(b"\r\n", b"\n"))
+                    kinds.add(kind)
+            if kinds:
+                differences[path] = "+".join(sorted(kinds))
         return f"{missed} missing, {extra} extra: {first[:500]}" if first else ""
 
 
@@ -141,14 +184,15 @@ def everything(cli, flags):
     top = source()
     all_ = sorted(p.with_suffix(".kicad_sch") for d in ("demos", "qa/data") for p in (top / d).rglob("*.kicad_pro") if p.with_suffix(".kicad_sch").exists())
     bad = 0
+    differences = {}
     with ThreadPoolExecutor(int(os.environ.get("P", "3"))) as pool:
-        for path, said in zip(all_, pool.map(lambda p: one(cli, p, flags), all_)):
+        for path, said in zip(all_, pool.map(lambda p: one(cli, p, flags, differences), all_)):
             if said:
                 bad += 1
                 print(f"DIFF {path.relative_to(top)} {said}", flush=True)
-    for path in sorted(OTHER_ORDER):
-        print(f"ORDER {path.relative_to(top)}")
-    print(f"{'FAIL' if bad else 'PASS'}: {len(all_) - bad - len(OTHER_ORDER)} of {len(all_)} the same byte for byte, {len(all_) - bad} of {len(all_)} schematics alike")
+    for path in sorted(differences):
+        print(f"{differences[path]} {path.relative_to(top)}")
+    print(f"{'FAIL' if bad else 'PASS'}: {len(all_) - bad - len(differences)} of {len(all_)} the same byte for byte, {len(all_) - bad} of {len(all_)} schematics alike")
     return not bad
 
 
@@ -170,6 +214,11 @@ def run_options(cli):
         ("err_unknown_flag", sch, ["--bogus-flag"]),
         ("err_missing_file", Path("/nonexistent/sheet.kicad_sch"), []),
     ]
+    # This project has both crossing wires and a nonzero hop size.
+    video = top / "demos/video/video.kicad_sch"
+    if video.exists():
+        cases.extend([("video_default", video, []),
+                      ("video_hops", video, ["--draw-hop-over"])])
     if var_sch.exists():
         cases.append(("variant_v1", var_sch, ["--variant", "v1"]))
     passed = 0

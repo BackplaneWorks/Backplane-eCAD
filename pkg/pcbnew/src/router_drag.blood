@@ -400,7 +400,7 @@ priv fn drops_branch(mut b: pcbnew.board.Board,idx: BoardIndex,old: Vec<Segment>
 /// the track stays as it was.
 pub fn drag_segment(mut b: pcbnew.board.Board,idx: BoardIndex,seed: u64,cursor: Point,short: bool = true) -> Option<LineChanges> {
     let loose = false
-    let walks = Walks {}
+    let walks = Walks { kin:true }
     // The walk around rule areas puts their triangles behind the board's shapes.
     let (prims,pts,grids,bows) = (b.geo.prims.len(),b.geo.pts.len(),b.geo.grids.len(),b.geo.bows.len())
     let out = dragged(mut b,idx,seed,.Along,cursor,short,false,mut loose,mut walks)

@@ -312,7 +312,9 @@ priv fn rules_reply(d: Open) -> Reply needs { std.sys.Fs } {
             let n = design_setting(all, "rules.min_resolved_spokes").as_i64() ?? 2
             put_int(mut least, 14, if n < 0 || n > 99 { 2 } else { n })
         }
-        put_distance(mut least, m.0, setting_nm(all, if old_line && m.0 == 16 { "rules.min_text_thickness" } else { "rules.${m.1}" }, m.2, m.3, m.4))
+        // KiCad's own annular width is 0.1 mm if the project has none, and 0.5 mm if that one is outside the limits.
+        let usual = if m.0 == 5 && design_setting(all, "rules.${m.1}").as_f64().is_some() { 500000 } else { m.2 }
+        put_distance(mut least, m.0, setting_nm(all, if old_line && m.0 == 16 { "rules.min_text_thickness" } else { "rules.${m.1}" }, usual, m.3, m.4))
     }
     put_message(mut o, 1, least)
     put_message(mut o, 2, sizes(all))

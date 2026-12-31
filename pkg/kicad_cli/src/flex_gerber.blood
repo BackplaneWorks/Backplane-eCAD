@@ -472,12 +472,12 @@ pub fn construction(board: kicad_cli.model.BoardModel,src: str,path: str,dir: st
     let rows: Vec<str> = []
     for p in plots {
         let name = "${board.name}-Flex_${p.tag}.gbr"
-        let g = finish(p.tab,p.body,board,"F.Cu",opts,p.function)
+        let g = finish(p.tab,p.body,board,"F.Cu",opts,p.function,"Backplane KiCad")
         if p.function.starts_with("OtherDrawing") || p.function == "FabricationDrawing" {
             g = g.replace("%TF.FilePolarity,Positive*%\n","")
         }
         g = g.replace("%FSLAX","%TF.Part,Single*%\n${p.attrs}%FSLAX")
-        kicad_cli.paths.put_bytes(std.path.join(dir,name),std.bytes.of_str(g)) catch { _ => return .None }
+        kicad_cli.paths.put_bytes(std.path.join(dir,name),std.bytes.of_str(kicad_cli.paths.text_mode(g))) catch { _ => return .None }
         let row = std.json.object()
         row.push("path",.Str { value:name.clone() }); row.push("file_function",.Str { value:p.function.clone() }); row.push("role",.Str { value:p.role.clone() })
         row.push("objects",std.json.Value.parse(std.json.encode(p.ids)) ?? .Null)
@@ -517,7 +517,7 @@ priv fn structure_from_metadata(root: std.json.Value) -> Option<pcbnew.structure
     .Some(pcbnew.structure.parse(info) catch { _ => return .None })
 }
 
-pub fn structure_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+pub fn structure_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let path = ""; let dir = ""; let export_files = false
     let i: u64 = 0
     while i < args.len() {
@@ -543,6 +543,7 @@ pub fn structure_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } 
     if !errors.is_empty() { return 5 }
     if export_files && !pcbnew.structure.is_empty(s) {
         std.sys.Fs.make_dir_all(dir) catch { _ => return 4 }
+        board.created = kicad_cli.drill.creation_date()
         let .Some(rows) = construction(board,src,path,dir,false) else { return 4 }
         std.sys.Stdio.write_out(std.bytes.of_str(constructed(rows.len()))) catch { _ => return 1 }
     }

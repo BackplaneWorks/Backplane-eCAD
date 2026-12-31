@@ -10,7 +10,7 @@ usage: interchange_texts.py BLOOD_CLI
 import collections, concurrent.futures, os, re, subprocess, sys, tempfile
 from pathlib import Path
 
-ORACLE = os.environ.get("KICAD_ORACLE_CLI", str(Path.home() / ".backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli"))
+ORACLE = os.environ.get("KICAD_ORACLE_CLI", str(Path.home() / ".backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5/bin/kicad-cli"))
 TEXTS = [
     "@{1+2}", "a @{1/3} b", "@{${N}*2}", "@{${N}+${M}}", "@{upper('${TITLE}')}", "${N}@{1}", "@{1}${N}", "@{${NONE}+1}",
     "@{1+}", "@{x} @{2}", "@{1+2", "a @{1+2", "a @{${N}+2", "@{1} @{2", "@{1+2 b", "@{", "a @{ b", "@{}", "@", "@ {1}", "\\\\@{1+2}",

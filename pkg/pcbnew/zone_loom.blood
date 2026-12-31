@@ -3,9 +3,9 @@ namespace pcbnew.polygon
 
 /// What the tiles are made from. The numbers of `mine`, `after` and `near` say which pieces a tile minds.
 enum Tiling {
-    First { all: Boxed, minimum: i64, error: i64 }
+    First { all: Boxed, holes: Boxed, minimum: i64, neck: i64, error: i64 }
     Again { all: Boxed, beside: Boxed, minimum: i64, error: i64 }
-    Lay { whole: Boxed, area: Boxed, cuts: Vec<Vec<Point>>, late: Vec<Vec<Point>>, mine: Vec<Vec<u64>>, after: Vec<Vec<u64>>, stirred: Vec<bool>, minimum: i64, error: i64 }
+    Lay { whole: Boxed, area: Boxed, cuts: Vec<Vec<Point>>, late: Vec<Vec<Point>>, mine: Vec<Vec<u64>>, after: Vec<Vec<u64>>, stirred: Vec<bool>, minimum: i64, neck: i64, error: i64 }
     Finish { squares: Vec<Tile>, pieces: Vec<kicad_geom.clip.PolySet>, large: Vec<Option<Boxed>>, gaps: Vec<i64>, near: Vec<Vec<u64>>, beside: Boxed, minimum: i64, error: i64 }
 }
 
@@ -71,16 +71,19 @@ priv fn tile_of(g: Grid, w: Tiling, n: i64) -> Tile {
     let core = g.core(n)
     let k = n.to_u64()
     match w {
-        .First { all, minimum, error } => {
-            let part = all.within(core.grown(3 * minimum))
-            Tile { core, rings: if part.polys.is_empty() { [] } else { cropped(opened_up(part, minimum, error), core) } }
+        .First { all, holes, minimum, neck, error } => {
+            let around = core.grown(3 * minimum)
+            let part = all.within(around)
+            if part.polys.is_empty() { return Tile { core, rings: [] } }
+            let (open, discs) = opened_up(part, holes.within(around), minimum, neck, error)
+            Tile { core, rings: cropped(open, core), discs: own_discs(discs, core) }
         }
         .Again { all, beside, minimum, error } => {
             let around = core.grown(3 * minimum)
             let part = all.within(around)
             Tile { core, rings: if part.polys.is_empty() { [] } else { cropped(pruned(part, beside.within(around), minimum, error, true), core) } }
         }
-        .Lay { whole, area, cuts, late, mine, after, stirred, minimum, error } => {
+        .Lay { whole, area, cuts, late, mine, after, stirred, minimum, neck, error } => {
             let reach = 3 * minimum
             let radius = minimum / 2 - 1000
             let target = if stirred[k] { core.grown(reach) } else { core }
@@ -90,12 +93,13 @@ priv fn tile_of(g: Grid, w: Tiling, n: i64) -> Tile {
             for i in mine[k] { near.push(cuts[i].clone()) }
             let holes = kicad_geom.clip.PolySet.of_rings(clip_rings(near), .Union, [])
             let deep = drop_small(copper.with(.Subtract, holes).grown(-radius, .Square, error), minimum)
-            let full = connect_nearby(deep.opened(), minimum).grown(radius, .Round, error)
+            let (joined, discs) = join_nearby(deep.opened(), minimum, .Some(pinch_of(holes, minimum, neck, error)))
+            let full = joined.grown(radius, .Round, error)
             // Outside the zone and outside the square are more to keep clear of.
             for i in after[k] { holes.polys.push(clip_rings([late[i].clone()])) }
             let outside = target.grown(4 * reach).set().with(.Subtract, area.within(target))
             holes.append(move outside)
-            Tile { core, rings: rings_of(full.with(.Subtract, holes)), settled: !stirred[k] }
+            Tile { core, rings: rings_of(full.with(.Subtract, holes)), settled: !stirred[k], discs: own_discs(discs, core) }
         }
         .Finish { squares, pieces, large, gaps, near, beside, minimum, error } => {
             if squares[k].rings.is_empty() || squares[k].settled { return squares[k].clone() }

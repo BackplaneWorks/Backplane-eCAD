@@ -103,7 +103,7 @@ fn everything_can_be_as_in_the_library() {
     let tree = sheet(LIB, &[placed("u", "R1", ""), placed("v", "R1", "")]);
     let mut names = all_fields();
     names.extend(["Reference".into(), "Value".into()]);
-    let how = Renewal { fields: names, extra: true, text: true, empty: true, shown: true, looks: true, places: true, attributes: true, alternates: true, maps: true, power: false };
+    let how = Renewal { fields: names, extra: true, text: true, empty: true, shown: true, looks: true, places: true, attributes: true, alternates: true, maps: true, power: false, pin_visibility: true };
     let done = run(&tree, &how, &|_| true);
     let new = &done.items[0];
     // RX1 is taken, both copies of the sheet have their own number, and two units stay one part.
@@ -115,6 +115,46 @@ fn everything_can_be_as_in_the_library() {
     assert_eq!(new.all("property").next().unwrap().get("at").unwrap().compact(), "(at 9 18 90)");
     assert!(!new.flag("in_bom") && new.get("pin_map_override").is_none() && new.get("fields_autoplaced").is_none());
     assert!(new.all("pin").all(|p| p.get("alternate").is_none()));
+}
+
+#[test]
+fn pin_visibility_follows_library_only_when_requested() {
+    let lib_hidden = LIB.replace(
+        "(in_bom no)",
+        "(pin_numbers (hide yes)) (pin_names (offset 1.016) (hide yes)) (in_bom no)",
+    );
+    let sheet_shown = LIB.replace(
+        "(in_bom no)",
+        "(pin_names (offset 1.016)) (in_bom no)",
+    );
+    let part = placed("u", "R1", "")
+        .replace(" (fields_autoplaced yes)", "")
+        .replace(" (alternate \"GONE\")", "");
+    let tree = sheet(&sheet_shown, std::slice::from_ref(&part));
+    let library: BTreeMap<_, _> = [("A:R".to_owned(), Ok(parse(&lib_hidden).unwrap()))].into();
+
+    // Unchecked (default for Update Symbols): keep the sheet's pin name/number visibility.
+    let keep = Renewal { fields: BTreeSet::new(), pin_visibility: false, ..Default::default() };
+    let kept = renew(&tree, &|_| true, None, &library, &keep, &mut Numbers::default(), "p");
+    assert!(kept.items.is_empty(), "expected no change when only pin visibility differs and pin_visibility=false: {:?}", kept.items);
+
+    // Checked: adopt library's pin_numbers/pin_names visibility and keep offset.
+    let take = Renewal { fields: BTreeSet::new(), pin_visibility: true, ..Default::default() };
+    let updated = renew(&tree, &|_| true, None, &library, &take, &mut Numbers::default(), "p");
+    let def = updated.items.iter().find(|n| n.key() == "symbol" && n.get("lib_id").is_none()).expect("updated lib_symbol");
+    assert!(def.get("pin_numbers").is_some_and(|n| n.flag("hide")));
+    assert!(def.get("pin_names").is_some_and(|n| n.flag("hide")));
+    assert_eq!(updated.parts, [("R1, R9".to_owned(), ["pin visibility"].into())]);
+
+    // Reverse: sheet hides pin numbers/names while library shows them; unchecked preserves hidden.
+    let tree_hidden = sheet(&lib_hidden, std::slice::from_ref(&part));
+    let lib_shown: BTreeMap<_, _> = [("A:R".to_owned(), Ok(parse(&sheet_shown).unwrap()))].into();
+    let kept_rev = renew(&tree_hidden, &|_| true, None, &lib_shown, &keep, &mut Numbers::default(), "p");
+    assert!(kept_rev.items.is_empty(), "reverse keep failed: {:?}", kept_rev.items);
+    let taken_rev = renew(&tree_hidden, &|_| true, None, &lib_shown, &take, &mut Numbers::default(), "p");
+    let def_rev = taken_rev.items.iter().find(|n| n.key() == "symbol" && n.get("lib_id").is_none()).expect("updated rev lib_symbol");
+    assert!(def_rev.get("pin_numbers").is_none());
+    assert!(def_rev.get("pin_names").is_some_and(|n| !n.flag("hide")));
 }
 
 #[test]
@@ -191,8 +231,8 @@ fn real_sheets_are_renewed_and_put_back() {
         let all: BTreeSet<String> = tree.all("symbol").flat_map(|s| s.all("property")).chain(library.values().flatten().flat_map(given)).map(name_of).collect();
         let usual: BTreeSet<String> = all.iter().filter(|n| !matches!(n.as_str(), "Reference" | "Value")).cloned().collect();
         let start = Renewal { fields: usual, text: true, ..Default::default() };
-        let most = Renewal { fields: all, extra: true, text: true, empty: true, shown: true, looks: true, places: true, attributes: true, alternates: true, maps: true, power: true };
-        let new = Renewal { shown: true, looks: true, places: true, attributes: true, alternates: true, maps: true, ..start.clone() };
+        let most = Renewal { fields: all, extra: true, text: true, empty: true, shown: true, looks: true, places: true, attributes: true, alternates: true, maps: true, power: true, pin_visibility: true };
+        let new = Renewal { shown: true, looks: true, places: true, attributes: true, alternates: true, maps: true, pin_visibility: true, ..start.clone() };
         let meant = |s: &Sexpr| change.is_none_or(|c| if c.0.contains(':') { word(s, "lib_id") == c.0 } else { numbers_of(s, &project).iter().any(|r| r.starts_with(c.0)) });
         let to = change.map(|c| c.1);
         for (name, how) in if to.is_some() { vec![("change", new)] } else { vec![("start", start), ("all", most)] } {

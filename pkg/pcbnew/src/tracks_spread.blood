@@ -1,0 +1,408 @@
+namespace pcbnew.router;
+
+// PNS::TRACKS_SPREADER: selected tracks are laid out side by side around a
+// part of one track, the root. Each goes round what was laid before it, at the
+// asked distance, and then back in the other order by the rules of the board.
+
+/// A line with a selected track in it, and the part of it that may move.
+priv struct Spreadable {
+    seed: u64, whole: OwnLine, trace: Trace,
+    /// The line with a point at both ends of that part, and where they are.
+    line: Vec<Point>, from: u64 = 0, to: u64 = 0,
+    way: Vec<Point> = [], laid: Vec<u64> = [],
+}
+
+/// How far to keep from what is laid already: true for `distance`, false for the
+/// clearance of the rules. Other copper only must not be touched.
+priv struct Berth { laid: Map<u64,bool> = Map.new(), distance: i64, gaps: Map<u64,i64> = Map.new() }
+
+// SEG::ApproxOverlaps, within 3 nm.
+priv fn rides(a: Point,z: Point,p: Point,q: Point) -> bool {
+    if a == z { return p != a && q != a && apart_squared(a,p,q) <= 9.0 }
+    let v = between(p,q)
+    let size = v.x.to_f64()*v.x.to_f64()+v.y.to_f64()*v.y.to_f64()
+    if size == 0.0 { return false }
+    for e in [a,z] { let c = turn(v,between(p,e)); if c*c > 9.0*size { return false } }
+    apart_squared(a,p,q) <= 9.0 || apart_squared(z,p,q) <= 9.0 || apart_squared(p,a,z) <= 9.0 || apart_squared(q,a,z) <= 9.0
+}
+
+// SHAPE_LINE_CHAIN::NearestPoint
+priv fn closest_on(line: Vec<Point>,p: Point) -> Point {
+    let best = line[0]
+    let least = std.f64.MAX
+    for i in 1..line.len() {
+        let d = apart_squared(p,line[i-1],line[i])
+        if d < least { least = d; best = nearest_on(p,line[i-1],line[i]) }
+    }
+    best
+}
+
+// SHAPE_LINE_CHAIN::PointAlong
+priv fn point_at(line: Vec<Point>,far: i64) -> Point {
+    if far <= 0 { return line[0] }
+    let sum: i64 = 0
+    for i in 1..line.len() {
+        let l = sketch_distance(line[i-1],line[i]).round().to_i64()
+        if sum+l >= far { let d = resized(between(line[i-1],line[i]),far-sum); return shift(line[i-1],d.x,d.y) }
+        sum += l
+    }
+    line[line.len()-1]
+}
+
+priv fn spot_of(line: Vec<Point>,p: Point) -> Option<u64> {
+    for i in 0..line.len() { if line[i] == p { return .Some(i) } }
+    .None
+}
+
+// Puts a way of the line on the board. Its arcs stay arcs. The items, and whether each is a curve.
+priv fn lay_way(mut p: Push,mut b: pcbnew.board.Board,w: OwnLine,seed: u64,way: Vec<Point>,t: Trace) -> Vec<(u64,bool)> {
+    let out: Vec<(u64,bool)> = []
+    if way.len() < 2 { return move out }
+    let legs = as_line(way,t)
+    for i in 0..w.chain.len() {
+        let it = b.items[w.chain[i].item]
+        if it.kind != .Arc || !arc_whole(legs,w.parts[i],w.old) { continue }
+        let mid = spot(it.mid.x,it.mid.y)
+        out.push((put_arc(mut p,mut b,seed,w.was[i].a,mid,w.was[i].b,t),true))
+    }
+    for c in arcs_left(b,w,legs) { out.push((put_arc(mut p,mut b,seed,c.a,c.mid,c.b,t),true)) }
+    for s in legs {
+        if s.a == s.b || w.own.legs.contains(Leg { a:s.a,b:s.b }) { continue }
+        out.push((put_track(mut p,mut b,seed,s.a,s.b,t),false))
+    }
+    move out
+}
+
+priv fn berth_of(mut g: Berth,mut b: pcbnew.board.Board,idx: BoardIndex,i: u64,t: Trace) -> i64 {
+    if g.gaps.lookup(i) is .Some(known) { return known }
+    let gap = clearance_to(mut b,idx,i,t)
+    // NODE::GetClearance only asks for another distance where the rules have one.
+    if gap > 0 {
+        if g.laid.lookup(idx.entries[i].item) is .Some(free) { if free { gap = g.distance } } else { gap = 0 }
+    }
+    g.gaps.insert(i,gap)
+    gap
+}
+
+// As `query_blockers` has it for a walk.
+priv fn leg_strikes(mut b: pcbnew.board.Board,s: Segment,e: Obstacle,gap: i64) -> bool {
+    if e.fork { return leg_touches(mut b,s,e) }
+    if e.kind != .Clearance || b.items[e.item].kind != .Track { return leg_near(mut b,s,e,gap,true) }
+    let o = b.items[e.item]
+    let track = Segment { a:spot(o.at.x,o.at.y),b:spot(o.end.x,o.end.y),trace:Trace { net:e.net,width:o.width,layers:e.layers } }
+    let normal = sketch_distance(track.a,track.b).round() > (gap/10).to_f64()
+    segment_hit(s,track,if normal { std.num.max(0,gap-4)-1 } else { gap-1 })
+}
+
+// What a line comes too near to, by `Berth`.
+priv fn too_close(mut w: Walks,mut b: pcbnew.board.Board,idx: BoardIndex,line: Vec<Point>,t: Trace,mut g: Berth) -> Vec<(u64,i64)> {
+    let out: Vec<(u64,i64)> = []
+    let reach = std.num.max(g.distance,idx.reach)+t.width
+    for s in as_line(line,t) {
+        let box = pcbnew.geom.Box2 { x0:std.num.min(s.a.x,s.b.x),y0:std.num.min(s.a.y,s.b.y),x1:std.num.max(s.a.x,s.b.x),y1:std.num.max(s.a.y,s.b.y) }
+        for i in live_entries(idx,rect_of(box,reach)) {
+            let e = idx.entries[i]
+            if (e.layers & t.layers) == 0 || !e.tracks || (!e.exact && of_net(b,e,t.net)) { continue }
+            let gap = berth_of(mut g,mut b,idx,i,t)
+            if gap < 0 { continue }
+            let these: Vec<u64> = [i]
+            let sided = e.exact || in_sides(b,e)
+            if sided { these = pieces(mut w,mut b,idx,i) }
+            for j in these {
+                let known = false
+                for x in out { if x.0 == j { known = true; break } }
+                if known { continue }
+                let hit = if e.exact { leg_touches(mut b,s,part(w,idx,j)) } else if sided { leg_near(mut b,s,part(w,idx,j),gap,true) } else { leg_strikes(mut b,s,e,gap) }
+                if hit { out.push((j,gap)) }
+            }
+        }
+    }
+    move out
+}
+
+// WALKAROUND::Route without clusters and without a limit of the length: around
+// one thing after the other, with it always on the one side and always on the
+// other. The one that is through first counts.
+priv fn round_sides(mut b: pcbnew.board.Board,idx: BoardIndex,line: Vec<Point>,t: Trace,held: Set<Point>,mut berth: Option<Berth>) -> Option<Vec<Point>> {
+    if line.len() < 2 { return .None }
+    let w = Walks { held:held.clone() }
+    let ways: Vec<Vec<Point>> = [line.clone(),line.clone()]
+    let stuck = [false,false]
+    for _ in 0..WALK_STEPS {
+        let done = [false,false]
+        let next: Vec<Option<(u64,i64)>> = []
+        for k in 0..2u64 {
+            next.push(.None)
+            if stuck[k] { continue }
+            let hits: Vec<(u64,i64)> = []
+            if berth is .Some(g) { hits = too_close(mut w,mut b,idx,ways[k],t,mut g) }
+            else if in_the_way(mut w,mut b,idx,ways[k],t,Set.new()) is .Some(found) { hits = found.clone() }
+            else { return .None }
+            if hits.is_empty() { done[k] = true; continue }
+            let first = hits[0]
+            let least = std.i64.MAX
+            for hit in hits {
+                let .Some(h) = thin_hull(mut w,b,idx,hit,t) else { return .None }
+                for x in hull_contacts(w.shapes[h],ways[k]) {
+                    let d = reached(ways[k],x)
+                    if d < least { least = d; first = hit }
+                }
+            }
+            next[k] = .Some(first)
+        }
+        if done[0] || done[1] {
+            for k in 0..2u64 {
+                let way = ways[k].clone()
+                if done[k] && way.len() > 1 && way[0] == line[0] && way[way.len()-1] == line[line.len()-1] { return .Some(move way) }
+            }
+            return .None
+        }
+        for k in 0..2u64 {
+            let .Some(hit) = next[k] else { continue }
+            let known = w.wide.lookup(hit.0)
+            if known is .None {
+                known = kept_hull(mut w,b,part(w,idx,hit.0),hit.1,t.width)
+                if known is .Some(h) { w.wide.insert(hit.0,h) }
+            }
+            let .Some(h) = known else { return .None }
+            let way = simplify_points(ways[k],w.held)
+            let own = own_contact(way)
+            if own.is_none() && misses(way,w.boxes[h]) { ways[k] = move way; continue }
+            if past_hull(way,w.shapes[h],own,k == 0) is .Some(past) { ways[k] = past.clone() } else { stuck[k] = true }
+        }
+        if stuck[0] && stuck[1] { return .None }
+    }
+    .None
+}
+
+// OPTIMIZER::dragFixCorner for the last corner of a line: one of 90 degrees or
+// sharper gives way to a bend of 45 degrees, the one with less area between.
+priv fn ease_last_corner(mut b: pcbnew.board.Board,idx: BoardIndex,line: Vec<Point>,t: Trace,own: Bends,area: Bounds,mut around: Clearing) -> Vec<Point> {
+    let n = line.len()
+    if n < 3 { return line.clone() }
+    let (a,p,z) = (line[n-3],line[n-2],line[n-1])
+    if a == p || p == z || own.legs.contains(Leg { a,b:p }) || own.legs.contains(Leg { a:p,b:z }) { return line.clone() }
+    if corner_score(leg(a,p,t),leg(p,z,t)) <= 10 || !within(area,p) { return line.clone() }
+    let best: Option<Vec<Point>> = .None
+    let least = std.f64.MAX
+    for diagonal in [false,true] {
+        let way = initial_trace(a,z,diagonal)
+        if way.len() < 2 || !points_clear(mut b,idx,way,t,mut around) { continue }
+        let ring: Vec<Point> = [a,p,z]
+        for i in 0..way.len() { ring.push(way[way.len()-1-i]) }
+        let sum = 0.0
+        for i in 0..ring.len() { sum += turn(between(a,ring[i]),between(a,ring[(i+1)%ring.len()])) }
+        if sum.abs() < least { least = sum.abs(); best = .Some(move way) }
+    }
+    let .Some(way) = best else { return line.clone() }
+    let out = line[0..n-3].to_vec()
+    for q in way { out.push(q) }
+    simplify_points(out,held_by(line,own))
+}
+
+// The tracks as they were selected, each line of them once.
+priv fn spreadables(b: pcbnew.board.Board,idx: BoardIndex,head: OwnLine,seeds: [u64],start: Point) -> Option<Vec<Spreadable>> {
+    let all: Vec<Spreadable> = []
+    let margin = head.was[0].trace.width
+    for seed in seeds {
+        if seed >= b.items.len() { return .None }
+        let it = b.items[seed]
+        if (it.kind != .Track && it.kind != .Arc) || it.width <= 0 { return .None }
+        let known = mine_too(head,seed)
+        for l in all { if mine_too(l.whole,seed) { known = true; break } }
+        if known { continue }
+        let .Some(whole) = own_line(b,idx,seed) else { return .None }
+        // KiCad would move a locked track too.
+        for link in whole.chain { if b.items[link.item].locked { return .None } }
+        margin += it.width
+        all.push(Spreadable { seed,trace:track_trace(it),line:vertices(whole.old),whole:move whole })
+    }
+    let picked: Set<u64> = Set.new()
+    for seed in seeds { let _ = picked.insert(seed) }
+    let out: Vec<Spreadable> = []
+    let off: Vec<f64> = []
+    for l in all {
+        let one = l.clone()
+        // How far along the line the selected tracks begin and end.
+        let (near,far): (i64,i64) = (std.i64.MAX,0)
+        for i in 0..one.whole.chain.len() {
+            if !picked.contains(one.whole.chain[i].item) { continue }
+            let part = one.whole.parts[i]
+            near = std.num.min(near,path_length(one.line[0..part.0+1].to_vec()))
+            far = std.num.max(far,path_length(one.line[0..part.1+1].to_vec()))
+        }
+        let (p,q) = (point_at(one.line,near-margin),point_at(one.line,std.num.min(path_length(one.line),far+margin)))
+        let apart = closest_on(one.line,start)
+        let d = between(start,apart)
+        let size = d.x.to_f64()*d.x.to_f64()+d.y.to_f64()*d.y.to_f64()
+        one.line = split_at(split_at(one.line,p),q)
+        let .Some(from) = spot_of(one.line,p) else { return .None }
+        let .Some(to) = spot_of(one.line,q) else { return .None }
+        // A closed loop ends where it starts.
+        if to <= from { to = one.line.len()-1 }
+        one.from = from
+        one.to = to
+        let at = out.len()
+        while at > 0 && size < off[at-1] { at -= 1 }
+        let _ = try out.insert(at,one)
+        let _ = try off.insert(at,size)
+    }
+    .Some(move out)
+}
+
+/// Spread tracks around the part of `root` from `start` to the cursor.
+/// `distance` is what they keep from each other where they give way, or the
+/// clearance of the rules if that is more. Where one of them finds no way all
+/// stays as it was and `optimized` is 0: KiCad then drops the tracks that it
+/// did not get to. None for tracks that cannot be moved like this.
+pub fn spread_tracks(mut b: pcbnew.board.Board,mut idx: BoardIndex,root: u64,seeds: [u64],start: Point,cursor: Point,distance: i64,bend: bool = false) -> Option<LineChanges> {
+    if root >= b.items.len() || distance < 0 { return .None }
+    let it = b.items[root]
+    if (it.kind != .Track && it.kind != .Arc) || it.width <= 0 { return .None }
+    let sizes = sizes_of(b)
+    let bows = b.geo.bows.len()
+    let out = spread_out(mut b,mut idx,root,seeds,start,cursor,distance,bend)
+    cut_back(mut b,sizes)
+    b.geo.bows.truncate(bows)
+    move out
+}
+
+priv fn spread_out(mut b: pcbnew.board.Board,mut idx: BoardIndex,root: u64,seeds: [u64],start: Point,cursor: Point,distance: i64,bend: bool) -> Option<LineChanges> {
+    let .Some(head) = own_line(b,idx,root) else { return .None }
+    let .Some(lines) = spreadables(b,idx,head,seeds,start) else { return .None }
+    let result = LineChanges { considered:lines.len(),optimized:lines.len() }
+    let lead = vertices(head.old)
+    let ends = (closest_on(lead,start),closest_on(lead,cursor))
+    if lines.is_empty() || ends.0 == ends.1 { return .Some(result) }
+    let p = pushes(b,idx)
+    for link in head.chain { p.gone.push(link.item) }
+    for l in lines { for link in l.whole.chain { p.gone.push(link.item) } }
+    let done = spread_on(mut p,mut b,mut idx,root,head,lead,ends,mut lines,distance)
+    go_to(mut p,mut idx,b,[],[])
+    if !done {
+        result.optimized = 0
+        return .Some(result)
+    }
+    let gone: Set<u64> = Set.new()
+    for l in lines { for link in l.whole.chain { let _ = gone.insert(link.item) } }
+    for l in lines {
+        let way = l.line[0..l.from].to_vec()
+        for q in l.way { way.push(q) }
+        for i in l.to+1..l.line.len() { way.push(l.line[i]) }
+        let was = vertices(l.whole.old)
+        for q in [l.line[l.from],l.line[l.to]] { way = joined_at(way,q,was) }
+        let legs = as_line(way,l.trace)
+        let w = l.whole.clone()
+        if !bend && cuts_arc(legs,w.parts,w.old,w.own) { return .None }
+        if drops_branch(mut b,idx,w.old,legs,gone) { return .None }
+        for i in 0..w.chain.len() {
+            if arc_whole(legs,w.parts[i],w.old) { continue }
+            let id = b.items[w.chain[i].item].uuid.clone()
+            if id.is_empty() || !route_member_allowed(b,id) { return .None }
+            result.removed.push(id)
+            result.original.push(w.was[i])
+        }
+        for s in legs { if !has_leg(w.old,s) { result.changed.push(s) } }
+        for c in arcs_left(b,w,legs) { result.arcs.push(c) }
+    }
+    .Some(move result)
+}
+
+// KiCad leaves the line cut in two there. Where it goes straight on, ours is one track.
+priv fn joined_at(way: Vec<Point>,p: Point,was: Vec<Point>) -> Vec<Point> {
+    let out = way.clone()
+    let .Some(i) = spot_of(way,p) else { return move out }
+    if i == 0 || i+1 == way.len() || was.contains(p) || way[i-1] == way[i+1] { return move out }
+    if apart_squared(p,way[i-1],way[i+1]) <= 2.0 { let _ = try out.remove(i) }
+    move out
+}
+
+priv fn spread_on(mut p: Push,mut b: pcbnew.board.Board,mut idx: BoardIndex,root: u64,head: OwnLine,lead: Vec<Point>,ends: (Point,Point),mut lines: Vec<Spreadable>,distance: i64) -> bool {
+    // What of the lines stays, and the root in three parts.
+    let t = head.was[0].trace
+    let cut = split_at(split_at(lead,ends.0),ends.1)
+    let .Some(i) = spot_of(cut,ends.0) else { return false }
+    let .Some(k) = spot_of(cut,ends.1) else { return false }
+    let (from,to) = (std.num.min(i,k),std.num.max(i,k))
+    let _ = lay_way(mut p,mut b,head,root,cut[0..from+1].to_vec(),t)
+    let _ = lay_way(mut p,mut b,head,root,cut[to..cut.len()].to_vec(),t)
+    for l in lines {
+        let _ = lay_way(mut p,mut b,l.whole,l.seed,l.line[0..l.from+1].to_vec(),l.trace)
+        let _ = lay_way(mut p,mut b,l.whole,l.seed,l.line[l.to..l.line.len()].to_vec(),l.trace)
+    }
+    let core = cut[from..to+1].to_vec()
+    let laid: Map<u64,bool> = Map.new()
+    for x in lay_way(mut p,mut b,head,root,core,t) { laid.insert(x.0,true) }
+    let still = p.added.clone()
+    reindex(p,mut idx,b)
+
+    for n in 0..lines.len() {
+        let l = lines[n].clone()
+        let span = l.line[l.from..l.to+1].to_vec()
+        let berth: Option<Berth> = .Some(Berth { laid:laid.clone(),distance })
+        let .Some(way) = round_sides(mut b,idx,span,l.trace,l.whole.own.points,mut berth) else { return false }
+        for x in lay_way(mut p,mut b,l.whole,l.seed,way,l.trace) {
+            // What still lies on its old place keeps only the clearance of the rules.
+            let free = true
+            if !x.1 {
+                let (a,z) = (spot(b.items[x.0].at.x,b.items[x.0].at.y),spot(b.items[x.0].end.x,b.items[x.0].end.y))
+                for j in 1..span.len() {
+                    if !rides(span[j-1],span[j],a,z) { continue }
+                    let .Some(both) = common_part(span[j-1],span[j],a,z) else { continue }
+                    if sketch_distance(both.0.0,both.0.1).round() > 100.0 { free = false }
+                    break
+                }
+            }
+            laid.insert(x.0,free)
+        }
+        reindex(p,mut idx,b)
+        lines[n].way = move way
+    }
+
+    go_to(mut p,mut idx,b,p.gone.clone(),still)
+    let area: Option<Bounds> = .None
+    let keep: Vec<Vec<(Point,Point)>> = []
+    for l in lines {
+        // The parts beside the root are left as they are by the optimizer.
+        let mine: Vec<(Point,Point)> = []
+        let way = simplify_points(l.way,l.whole.own.points)
+        for i in 1..core.len() { for j in 1..way.len() {
+            if common_part(core[i-1],core[i],way[j-1],way[j]) is .Some(_) { mine.push((way[j-1],way[j])) }
+        } }
+        keep.push(move mine)
+    }
+    for r in 0..lines.len() {
+        let n = lines.len()-1-r
+        let l = lines[n].clone()
+        let held = l.whole.own.points.clone()
+        let rules: Option<Berth> = .None
+        let .Some(way) = round_sides(mut b,idx,simplify_points(l.way,held),l.trace,held,mut rules) else { return false }
+        if changed_area(way,l.line[l.from..l.to+1].to_vec(),l.trace,held) is .Some(one) { area = .Some(if area is .Some(q) { merge(q,one) } else { one }) }
+        lines[n].way = simplify_points(way,held)
+        let mine: Vec<u64> = []
+        for x in lay_way(mut p,mut b,l.whole,l.seed,lines[n].way,l.trace) { mine.push(x.0) }
+        lines[n].laid = move mine
+        reindex(p,mut idx,b)
+    }
+
+    let far: i64 = 1i64 << 40
+    let room = Bounds { left:-far,top:-far,right:far,bottom:far }
+    if area is .Some(q) { room = Bounds { left:q.left-4*t.width,top:q.top-4*t.width,right:q.right+4*t.width,bottom:q.bottom+4*t.width } }
+    for r in 0..lines.len() {
+        let n = lines.len()-1-r
+        let l = lines[n].clone()
+        for x in l.laid { take_out(mut p,x) }
+        reindex(p,mut idx,b)
+        let around = Clearing { occupied:[],gone:Set.new(),any_width:true }
+        let own = l.whole.own.clone()
+        let curved = false
+        for i in 1..l.way.len() { if own.legs.contains(Leg { a:l.way[i-1],b:l.way[i] }) { curved = true; break } }
+        let way = ease_last_corner(mut b,idx,l.way,l.trace,own,room,mut around)
+        if !curved && way.len() > 3 { way = merge_full(mut b,idx,way,l.trace,true,mut around,.Some(Hold { area:room,legs:keep[n].clone() })) }
+        way = merge_straight(way,held_by(way,own))
+        let _ = lay_way(mut p,mut b,l.whole,l.seed,way,l.trace)
+        reindex(p,mut idx,b)
+        lines[n].way = move way
+    }
+    true
+}

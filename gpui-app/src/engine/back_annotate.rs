@@ -296,7 +296,9 @@ fn matched<'a>(board: &'a Sexpr, copies: &[Copy], options: BackOptions, sheets: 
 }
 
 /// The references the board gives, as long as no two parts end up with one name.
-fn references(sheets: &mut Sheets, copies: &[Copy], parts: &[Part], project: &str, suffixes: bool) {
+/// Like KiCad 17.4 (`BACK_ANNOTATE` -> `SCH_SYMBOL::SetRef`), per-instance references are updated
+/// directly on each sheet path even when `reused_sheet_suffixes` is enabled.
+fn references(sheets: &mut Sheets, copies: &[Copy], parts: &[Part], project: &str) {
     let mut wanted: BTreeMap<usize, &str> = BTreeMap::new();
     for (i, p) in parts.iter().enumerate() {
         let old = &copies[p.copies[0]].reference;
@@ -306,8 +308,6 @@ fn references(sheets: &mut Sheets, copies: &[Copy], parts: &[Part], project: &st
         }
         if p.reference.is_empty() {
             sheets.warn(format!("{old} has no reference on the board and keeps its own"));
-        } else if suffixes {
-            sheets.warn(format!("{old} stays: this project makes references from sheet suffixes, so {} cannot be given to it alone", p.reference));
         } else {
             wanted.insert(i, &p.reference);
         }
@@ -336,7 +336,9 @@ fn references(sheets: &mut Sheets, copies: &[Copy], parts: &[Part], project: &st
     for (i, name) in wanted {
         for &c in &parts[i].copies {
             let copy = &copies[c];
-            match super::instances::rename(sheets.change(copy.at), project, Some(&copy.here), name) {
+            let symbol = sheets.change(copy.at);
+            let same = copies.iter().filter(|c| c.at == copy.at).map(|c| c.here.as_str());
+            match super::instances::settle(symbol, project, same).and_then(|()| super::instances::rename(symbol, project, Some(&copy.here), name)) {
                 Ok(()) => sheets.tell(BackKind::Reference, &copy.reference, format!("becomes {name}")),
                 Err(e) => sheets.warn(format!("{}: {e}", copy.reference)),
             }
@@ -470,7 +472,11 @@ fn units(sheets: &mut Sheets, copies: &[Copy], parts: &[Part], nodes: &Nets, pro
             .copies
             .iter()
             .map(|&c| {
-                let numbers = || copies[c].pins.iter().filter(|p| !p.common).flat_map(|p| &p.numbers);
+                // Align corresponding pins across units by symbol-local position (independent of
+                // S-expression pin order inside each unit's library sub-symbol, e.g. LM358N).
+                let mut ordered: Vec<&Pin> = copies[c].pins.iter().filter(|p| !p.common).collect();
+                ordered.sort_by(|a, b| (a.local, a.name.as_str(), a.kind.as_str()).cmp(&(b.local, b.name.as_str(), b.kind.as_str())));
+                let numbers = || ordered.iter().flat_map(|p| &p.numbers);
                 let there = numbers().map(|n| p.full.get(n).and_then(|s| s.first()).map(|s| bare(s)).unwrap_or_default());
                 let drawn = numbers().map(|n| nodes.get(&(copies[c].reference.clone(), n.clone())).map(|n| bare(n)).unwrap_or_default());
                 (there.collect(), drawn.collect())
@@ -702,7 +708,7 @@ fn plan(files: Vec<(PathBuf, Sexpr)>, tree: &HierarchyTree, board: &Sexpr, nodes
         back_nets::change(&mut sheets, tree, &copies, &parts, nodes, &swapped, &pins, project.text);
     }
     if options.references && !options.relink {
-        references(&mut sheets, &copies, &parts, &name, project.suffixes);
+        references(&mut sheets, &copies, &parts, &name);
     }
     let mut shared: BTreeMap<(usize, usize), Shared> = BTreeMap::new();
     for p in &parts {

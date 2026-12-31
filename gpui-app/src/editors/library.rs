@@ -5,7 +5,7 @@ use super::{corners::{Figure, Oval}, tools::Mirror};
 use super::sexpr::{self, Sexpr, atom, list, num, quote};
 use crate::{
     canvas::{self, Item, Rect, Shape, XY},
-    engine::{Stamp, dimensions},
+    engine::{LengthUnit, Stamp, dimensions},
     ui::icons::Icon,
 };
 use std::{
@@ -133,11 +133,15 @@ impl Tool {
 pub enum FieldKind {
     Text,
     Number,
+    /// A length stored in mm in the file, shown and parsed in the editor's active `LengthUnit`.
+    Length,
     Choice(&'static [&'static str]),
     /// `(key yes)`, a bare `key`, or absent.
     Flag,
     /// A number the file leaves out until it is set. Setting it to nothing takes it out again.
     Optional,
+    /// An optional length stored in mm in the file, shown and parsed in the editor's active `LengthUnit`.
+    OptionalLength,
     /// One word among the items of the list at `path`. Words of the same group replace each other.
     Word(&'static str, &'static [&'static str]),
     /// `(key token)` chosen by label. The empty token means the list is absent.
@@ -165,7 +169,7 @@ pub fn field(node: &Sexpr, label: &str, path: &[&'static str], index: usize, kin
     let value = match kind {
         FieldKind::Flag => yes(node.at(&path[..path.len() - 1]).is_some_and(|h| h.flag(path[path.len() - 1]))),
         FieldKind::Word(word, _) => yes(node.at(path).is_some_and(|n| n.items()[1..].iter().any(|w| w.text() == word))),
-        FieldKind::Optional => node.at(path).map(|n| n.arg(index)).unwrap_or_default(),
+        FieldKind::Optional | FieldKind::OptionalLength => node.at(path).map(|n| n.arg(index)).unwrap_or_default(),
         FieldKind::Named(options) => {
             let token = node.at(path).map(|n| n.arg(index));
             let found = options.iter().find(|o| token.as_deref().unwrap_or("") == o.0);
@@ -173,7 +177,7 @@ pub fn field(node: &Sexpr, label: &str, path: &[&'static str], index: usize, kin
             let found = if token.as_deref() == Some("") { options.iter().find(|o| !o.0.is_empty()) } else { found };
             found.map_or_else(|| token.unwrap_or_default(), |o| o.1.into())
         }
-        FieldKind::Number => {
+        FieldKind::Number | FieldKind::Length => {
             let written = node.at(path)?.arg(index);
             if written.is_empty() { "0".into() } else { written }
         }
@@ -196,11 +200,42 @@ fn ensure<'a>(node: &'a mut Sexpr, key: &str) -> &'a mut Sexpr {
     node.get_mut(key).expect("it was just made")
 }
 
+/// Format a length in `unit`, matching `tool_options::shown`.
+pub(crate) fn shown_length(mm: f64, unit: LengthUnit) -> String {
+    super::pane::shown_length(mm, unit)
+}
+
+/// Format a field's raw stored value for display in `unit`.
+pub fn format_field_value(f: &Field, unit: LengthUnit) -> String {
+    if matches!(f.kind, FieldKind::Length | FieldKind::OptionalLength)
+        && let Ok(mm) = f.value.trim().parse::<f64>()
+        && mm.is_finite()
+    {
+        return shown_length(mm, unit);
+    }
+    f.value.clone()
+}
+
 pub fn set_field(node: &mut Sexpr, f: &Field, value: &str) -> Result<(), String> {
+    set_field_in(node, f, value, LengthUnit::Mm)
+}
+
+pub fn set_field_in(node: &mut Sexpr, f: &Field, value: &str, unit: LengthUnit) -> Result<(), String> {
     let missing = || format!("{} is no longer there", f.label);
     if f.path == [dimensions::DIMENSION] {
         let mut d = dimensions::Dimension::read(node).ok_or_else(missing)?;
-        if !d.set(&f.label, value)? {
+        let converted;
+        let written = if f.kind == FieldKind::Length {
+            let v = crate::engine::length_in(value.trim(), unit).map_err(|_| format!("{} must be a number", f.label))?;
+            if !v.is_finite() || v.abs() > 10_000. {
+                return Err(format!("{} is out of range", f.label));
+            }
+            converted = num(v).text();
+            converted.as_str()
+        } else {
+            value
+        };
+        if !d.set(&f.label, written)? {
             return Err(missing());
         }
         d.write(node);
@@ -220,7 +255,7 @@ pub fn set_field(node: &mut Sexpr, f: &Field, value: &str) -> Result<(), String>
         items.insert(0, keep);
         return Ok(());
     }
-    if matches!(f.kind, FieldKind::Optional | FieldKind::Named(_)) {
+    if matches!(f.kind, FieldKind::Optional | FieldKind::OptionalLength | FieldKind::Named(_)) {
         let (key, parents) = f.path.split_last().ok_or_else(missing)?;
         let token = match f.kind {
             FieldKind::Named(options) => {
@@ -228,6 +263,13 @@ pub fn set_field(node: &mut Sexpr, f: &Field, value: &str) -> Result<(), String>
                 (!o.0.is_empty()).then(|| atom(o.0))
             }
             _ if value.trim().is_empty() => None,
+            FieldKind::OptionalLength => {
+                let v = crate::engine::length_in(value.trim(), unit).map_err(|_| format!("{} must be a number", f.label))?;
+                if !v.is_finite() || v.abs() > 10_000. {
+                    return Err(format!("{} is out of range", f.label));
+                }
+                Some(num(v))
+            }
             _ => {
                 let v: f64 = value.trim().parse().map_err(|_| format!("{} must be a number", f.label))?;
                 if !v.is_finite() || v.abs() > 10_000. {
@@ -272,8 +314,12 @@ pub fn set_field(node: &mut Sexpr, f: &Field, value: &str) -> Result<(), String>
         return Ok(());
     }
     let token = match &f.kind {
-        FieldKind::Number => {
-            let v: f64 = value.trim().parse().map_err(|_| format!("{} must be a number", f.label))?;
+        FieldKind::Number | FieldKind::Length => {
+            let v: f64 = if f.kind == FieldKind::Length {
+                crate::engine::length_in(value.trim(), unit).map_err(|_| format!("{} must be a number", f.label))?
+            } else {
+                value.trim().parse().map_err(|_| format!("{} must be a number", f.label))?
+            };
             if !v.is_finite() || v.abs() > 10_000. {
                 return Err(format!("{} is out of range", f.label));
             }
@@ -614,6 +660,19 @@ impl LibDoc {
         let back = self.apply(change);
         self.undo.push((back, std::mem::replace(&mut self.state, state)));
         true
+    }
+
+    /// Replace multiple cells in one atomic undo step. Returns the number of cells changed.
+    pub(crate) fn swap_cells(&mut self, swaps: Vec<(usize, Sexpr)>) -> usize {
+        let changed: Vec<(usize, Sexpr)> = swaps
+            .into_iter()
+            .filter(|(i, new)| self.cells.get(*i).is_some_and(|old| old != new))
+            .collect();
+        let count = changed.len();
+        if count > 0 {
+            self.commit(Change::Swap(changed));
+        }
+        count
     }
 
     /// One undo step. Nothing is recorded when `edit` fails or changes nothing.
@@ -1951,4 +2010,95 @@ fn refuses_renaming_symdir_base_extended_by_sibling_file() {
         .unwrap();
     assert_eq!(packed.cell(a_idx).unwrap().arg(0), "a");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn library_length_fields_honor_mm_mil_in_and_keep_angles_ratios_dimensionless() {
+    use crate::editors::{footprint_editor::FootprintKind, symbol_editor::SymbolKind};
+
+    // 1. Symbol pin & symbol-level Name offset (OptionalLength)
+    let mut sym = sexpr::parse(
+        r#"(symbol "U" (pin_names (offset 1.016)) (symbol "U_1_1"
+            (pin input line (at 2.54 -5.08 90) (length 2.54)
+                (name "IN" (effects (font (size 1.27 1.27))))
+                (number "1" (effects (font (size 1.27 1.27)))))))"#,
+    )
+    .unwrap();
+    let sym_fields = SymbolKind.fields(&sym, None);
+    let offset = sym_fields.iter().find(|f| f.label == "Name offset").unwrap();
+    assert_eq!(offset.kind, FieldKind::OptionalLength);
+    assert_eq!(format_field_value(offset, LengthUnit::Mil), "40 mil");
+    assert_eq!(format_field_value(offset, LengthUnit::In), "0.04 in");
+    set_field_in(&mut sym, offset, "50", LengthUnit::Mil).unwrap();
+    assert_eq!(sym.at(&["pin_names", "offset"]).unwrap().num(0), Some(1.27));
+    set_field_in(&mut sym, offset, "", LengthUnit::In).unwrap();
+    assert!(sym.at(&["pin_names", "offset"]).is_none());
+
+    let unit_idx = sym.items().iter().position(|n| n.key() == "symbol").unwrap();
+    let pin_inner = sym.items()[unit_idx].items().iter().position(|n| n.key() == "pin").unwrap();
+    let pin_id = id(unit_idx, pin_inner);
+    let pin_fs = SymbolKind.fields(&sym, Some(pin_id));
+    let pin_len = pin_fs.iter().find(|f| f.label == "Length").unwrap();
+    let pin_x = pin_fs.iter().find(|f| f.label == "X").unwrap();
+    let pin_num_sz = pin_fs.iter().find(|f| f.label == "Number size").unwrap();
+    assert_eq!(format_field_value(pin_len, LengthUnit::Mil), "100 mil");
+    assert_eq!(format_field_value(pin_x, LengthUnit::In), "0.1 in");
+    set_field_in(node_mut(&mut sym, pin_id).unwrap(), pin_len, "0.15", LengthUnit::In).unwrap();
+    assert_eq!(node(&sym, pin_id).unwrap().get("length").unwrap().num(0), Some(3.81));
+    set_field_in(node_mut(&mut sym, pin_id).unwrap(), pin_num_sz, "50 + 0.254mm", LengthUnit::Mil).unwrap();
+    let num_font = node(&sym, pin_id).unwrap().at(&["number", "effects", "font", "size"]).unwrap();
+    assert_eq!((num_font.num(0), num_font.num(1)), (Some(1.524), Some(1.524)));
+    assert_eq!(pin_fs.iter().find(|f| f.label == "Number").unwrap().kind, FieldKind::Text);
+    assert!(set_field_in(node_mut(&mut sym, pin_id).unwrap(), pin_len, "-1", LengthUnit::Mil).is_err());
+
+    // 2. Footprint pad, 3D model, and dimension fields
+    let mut fp = sexpr::parse(
+        r#"(footprint "R" (version 20260206) (layer "F.Cu")
+            (pad "1" smd roundrect (at 0.508 0 45) (size 1.016 0.508) (layers "F.Cu") (roundrect_rratio 0.25) (clearance 0.254))
+            (model "a.step" (offset (xyz 2.54 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 90)))
+            (dimension (type aligned) (layer "F.Fab") (pts (xy 0 0) (xy 10 0)) (height 2)
+                (gr_text "10" (at 5 2) (layer "F.Fab") (effects (font (size 1 1) (thickness 0.15))))
+                (format (prefix "") (suffix "") (units 3) (units_format 1) (precision 4))
+                (style (thickness 0.254) (arrow_length 1.27) (text_position_mode 0) (extension_height 0.508) (extension_offset 0.508))))"#,
+    )
+    .unwrap();
+    let pad_id = id(0, fp.items().iter().position(|n| n.key() == "pad").unwrap());
+    let pad_fs = FootprintKind.fields(&fp, Some(pad_id));
+    let w = pad_fs.iter().find(|f| f.label == "Width").unwrap();
+    let ratio = pad_fs.iter().find(|f| f.label == "Corner ratio").unwrap();
+    let angle = pad_fs.iter().find(|f| f.label == "Angle").unwrap();
+    let clr = pad_fs.iter().find(|f| f.label == "Clearance").unwrap();
+    assert_eq!(w.kind, FieldKind::Length);
+    assert_eq!(ratio.kind, FieldKind::Number);
+    assert_eq!(angle.kind, FieldKind::Number);
+    assert_eq!(clr.kind, FieldKind::OptionalLength);
+    assert_eq!(format_field_value(w, LengthUnit::Mil), "40 mil");
+    assert_eq!(format_field_value(ratio, LengthUnit::Mil), "0.25");
+    assert_eq!(format_field_value(angle, LengthUnit::In), "45");
+    assert_eq!(format_field_value(clr, LengthUnit::In), "0.01 in");
+    set_field_in(node_mut(&mut fp, pad_id).unwrap(), w, "60", LengthUnit::Mil).unwrap();
+    assert_eq!(node(&fp, pad_id).unwrap().get("size").unwrap().num(0), Some(1.524));
+    assert!(set_field_in(node_mut(&mut fp, pad_id).unwrap(), w, "0", LengthUnit::In).is_err());
+
+    let model_id = id(0, fp.items().iter().position(|n| n.key() == "model").unwrap());
+    let model_fs = FootprintKind.fields(&fp, Some(model_id));
+    let off_x = model_fs.iter().find(|f| f.label == "Offset X").unwrap();
+    let scale_x = model_fs.iter().find(|f| f.label == "Scale X").unwrap();
+    let rot_z = model_fs.iter().find(|f| f.label == "Rotation Z").unwrap();
+    assert_eq!(off_x.kind, FieldKind::Length);
+    assert_eq!(scale_x.kind, FieldKind::Number);
+    assert_eq!(rot_z.kind, FieldKind::Number);
+    assert_eq!(format_field_value(off_x, LengthUnit::Mil), "100 mil");
+    assert_eq!(format_field_value(scale_x, LengthUnit::Mil), "1");
+    assert_eq!(format_field_value(rot_z, LengthUnit::In), "90");
+    set_field_in(node_mut(&mut fp, model_id).unwrap(), off_x, "0.2", LengthUnit::In).unwrap();
+    assert_eq!(node(&fp, model_id).unwrap().at(&["offset", "xyz"]).unwrap().num(0), Some(5.08));
+
+    let dim_id = id(0, fp.items().iter().position(|n| n.key() == "dimension").unwrap());
+    let dim_fs = FootprintKind.fields(&fp, Some(dim_id));
+    let dim_lw = dim_fs.iter().find(|f| f.label == "Line width").unwrap();
+    assert_eq!(dim_lw.kind, FieldKind::Length);
+    assert_eq!(format_field_value(dim_lw, LengthUnit::Mil), "10 mil");
+    set_field_in(node_mut(&mut fp, dim_id).unwrap(), dim_lw, "20", LengthUnit::Mil).unwrap();
+    assert_eq!(node(&fp, dim_id).unwrap().at(&["style", "thickness"]).unwrap().num(0), Some(0.508));
 }

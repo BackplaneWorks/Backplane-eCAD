@@ -73,7 +73,7 @@ impl Form {
         self.text(FILE, "");
         self.text(SCALE, "1");
         self.text(WIDE, "");
-        self.text(WIDTH, if board { "0.1" } else { "0" });
+        self.text(WIDTH, self.fmt_len(if board { 0.1 } else { 0. }));
         self.text(GAP, "");
         self.head("Where to put it");
         if board {
@@ -91,7 +91,7 @@ impl Form {
         }
         self.one(PLACE, "with the mouse", ["at this point".into()]);
         for name in ["X", "Y"] {
-            self.text(name, "0");
+            self.text(name, self.fmt_len(0.));
             self.when(PLACE, 1);
         }
         let mut origins = self.ground.origins.iter().map(|o| o.0.clone());
@@ -187,7 +187,17 @@ impl Form {
         if self.typed(name)?.is_empty() {
             return Ok(0.);
         }
-        self.long(name).and_then(|v| if (0. ..=100.).contains(&v) { Ok(v) } else { Err(format!("{name} goes from 0 to 100 mm")) })
+        self.long(name).and_then(|v| {
+            if (0. ..=100.).contains(&v) {
+                Ok(v)
+            } else {
+                Err(format!(
+                    "{name} goes from {} to {}",
+                    tool_options::shown(0., self.unit),
+                    tool_options::shown(100., self.unit),
+                ))
+            }
+        })
     }
     /// The area of the file that comes in, and by how much it is enlarged.
     fn import_size(&self) -> Result<([f64; 4], f64), String> {
@@ -201,7 +211,7 @@ impl Form {
         self.size(GAP)?;
         self.import_place()?;
         let n = drawing.pieces.iter().filter(|p| self.goes_to(&p.layer).is_some()).count();
-        let long = |v: f64| mm((v * scale * 1e3).round() / 1e3);
+        let long = |v: f64| tool_options::shown(v * scale, self.unit);
         let mut say = format!("{}, {} × {}", counted(n, "item"), long(area[2] - area[0]), long(area[3] - area[1]));
         if !drawing.left_out.is_empty() {
             let what: Vec<String> = drawing.left_out.iter().map(|(k, n)| format!("{n} {k}")).collect();
@@ -260,6 +270,7 @@ impl KicadBloodPane {
             EditorMode::Schematic => false,
             _ => return Err("Drawings can be imported on a board or a schematic".into()),
         };
+        let unit = self.ui.status_bar.unit();
         let sheet = self.sheet()?;
         if sheet.tools.busy() {
             return Err("Finish or cancel the drawing first".into());
@@ -277,7 +288,7 @@ impl KicadBloodPane {
         origins.push(("the origin set with Space".into(), sheet.view.origin));
         let ground = arrange::Ground { origins, ..Default::default() };
         let now = sheet.tools.layer.clone();
-        let mut form = Form { ground, ..Form::new(Kind::Import, sheet.doc.path().to_owned(), sheet.doc.revision()) };
+        let mut form = Form { unit, ground, ..Form::new(Kind::Import, sheet.doc.path().to_owned(), sheet.doc.revision()) };
         form.lay_out_import(layers, board, &now);
         if board { form.brought.layer_table = sheet.doc.section("layers").ok(); }
         self.bulk = Some(form);

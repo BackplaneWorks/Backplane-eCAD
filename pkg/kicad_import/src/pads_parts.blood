@@ -89,11 +89,18 @@ fn Pads.decal_of(p: Pads, part: PadsPart) -> str {
     name
 }
 
+/// Only the exported library ID is a filename. Look up the original decal verbatim.
+fn pads_item_name(name: str) -> str {
+    let out = file_name(name)
+    for c in ["%", "$", "\t", "\n", "\r"] { if out.contains(c) { out = out.replace(c, "_") } }
+    out
+}
+
 fn PadsBoard.add_part(mut o: PadsBoard, part: PadsPart, blocks: Map<str, str>) {
     let f = blank_foot("", o.spot(part.x, part.y), F_FAB)
     f.angle = to_half(part.turn)
     let name = o.p.decal_of(part)
-    f.name = name.clone()
+    f.name = pads_item_name(name)
     f.path = "/${id_of_part(part.name)}"
     f.reference.text = part.name.clone()
     f.value.text = part.decal.clone()
@@ -240,12 +247,12 @@ fn PadsBoard.pad(o: PadsBoard, d: PadsDecal, i: u64, f: Foot, part: str, k: f64)
                 continue
             }
             if r.a <= 0.0 { continue }
-            // KiCad drops the angle of the spokes.
             if r.thermal() {
                 for side in [F_CU, IN1_CU, B_CU] {
                     if side != F_CU && !l.sides { break }
                     let land = l.get(side)
                     land.join = .Some(1)
+                    land.spoke = .Some(r.spoke_turn)
                     if r.spoke > 0.0 { land.bridge = .Some(nearest(r.spoke * k)) }
                     if r.relief > r.a { let gap = nearest((r.relief - r.a) / 2.0 * k); if gap > 0 { land.gap = .Some(gap) } }
                     l.set(side, land)
@@ -374,4 +381,20 @@ fn PadsBoard.add_test_point(mut o: PadsBoard, t: PadsTestPoint) {
 
 test "the id of a part and the net of a name" {
     assert id_of_part("R1").len() == 36 && id_of_part("R1").byte(14) == '4' && net_shown("/RST") == "~{RST}"
+}
+
+test "PADS thermal rows preserve zero and oblique spoke angles" {
+    for angle in [0i64, 30] {
+        let data = "!PADS-POWERPCB-V9.5-MILS! DESIGN\n*PCB*\nMAXIMUMLAYER 2\n*PARTDECAL*\nD1 M 0 0 0 1 1 0 0\nT0 0 0 0 1\nPAD 0 2\n-2 60 R\n-2 60 RT $angle 80 12 4\n*PART*\nE1 D1 100 100 0 U N 0 -1 0 -1 0\n*END*\n"
+        let b = read_pads(std.bytes.of_str(data))?
+        assert b.foots.len() == 1 && b.foots[0].pads.len() == 1
+        assert b.foots[0].pads[0].lands[0].spoke == .Some(angle.to_f64())
+    }
+}
+
+test "PADS library IDs replace forbidden characters after decal lookup" {
+    assert pads_item_name("RÉ/%$?*|<>:\\\"\t\n\r") == "RÉ______________"
+    let data = "!PADS-POWERPCB-V9.5-MILS! DESIGN\n*PCB*\nMAXIMUMLAYER 2\n*PARTDECAL*\nD/1 M 0 0 0 1 1 0 0\nT0 0 0 0 1\nPAD 0 1\n-2 60 R\n*PART*\nE1 D/1 100 100 0 U N 0 -1 0 -1 0\n*END*\n"
+    let b = read_pads(std.bytes.of_str(data))?
+    assert b.foots.len() == 1 && b.foots[0].name == "D_1" && b.foots[0].pads.len() == 1
 }

@@ -5,6 +5,7 @@ pads_import.py CLI KICAD_CLI [BOARD.asc ...]
 
 Without boards it makes small ones for the things few real boards have: units, layer tables and maps, vias of every reach, pads of every
 shape on every layer, arcs, parts turned on both sides, texts, dimensions, keepouts, pours with their fills, test points and broken files.
+With BLOOD_KICAD_NO_BRIDGE=1 any deferred case fails the run.
 Compared are the board, the design rules it writes beside the input, the report and the messages.
 """
 import json, os, re, shutil, subprocess, sys, tempfile
@@ -123,8 +124,13 @@ c('pairs', NETS, end=PAIRS + '*END*\n'); c('pairs_kept', NETS, end=PAIRS + '*END
 c('nets', '*NET*\n*SIGNAL* A\nR1.1 R{1-3}.{2-4}\n.REUSE. a b R9.1\n*SIGNAL* A\nR2.1\n*SIGNAL* -1\nR3.1\n*SIGNAL*\nR4.1\n*SIGNAL* "Q"\nR5.1\n*SIGNAL* ///x\n', DECALS, parts(*[part(f'R{i}', 'D1', 200 * i, 300) for i in range(1, 6)]))
 
 
-def load(cli, file, side):
-    n = os.path.basename(file); stem = n.rsplit('.', 1)[0]; d = f'{ROOT}/{side}/{stem}'; os.makedirs(d + '/in'); shutil.copy(file, d + '/in/' + n)
+def load(cli, file, side, index):
+    n = os.path.basename(file)
+    stem = n.rsplit('.', 1)[0]
+    # Upstream issues 25474 and 25616 have different boards named 260806.asc.
+    d = f'{ROOT}/{side}/{index}-{stem}'
+    os.makedirs(d + '/in')
+    shutil.copy(file, d + '/in/' + n)
     if n in RULED: open(f'{d}/in/{stem}.kicad_dru', 'w').write(RULED[n])
     more = []
     if n in MAPS: json.dump(MAPS[n], open(d + '/map.json', 'w')); more = ['--layer-map', 'map.json']
@@ -134,9 +140,10 @@ def load(cli, file, side):
     text = lambda p: open(p).read() if os.path.exists(p) else None
     return r.returncode, said, text(d + '/r.json'), (text(f'{d}/in/{stem}.kicad_dru') or '') + (text(d + '/out.kicad_dru') or ''), d + '/out.kicad_pcb'
 
-def one(file):
+def one(case):
+    index, file = case
     n = os.path.basename(file)
-    ours, theirs = load(CLI, file, 'ours'), load(KICAD, file, 'kicad')
+    ours, theirs = load(CLI, file, 'ours', index), load(KICAD, file, 'kicad', index)
     if deferred(ours[0], ours[1]): return n, f'left to KiCad ({theirs[0]}) {theirs[1].splitlines()[-1][:300] if theirs[1].strip() else ""}'
     if ours[:2] != theirs[:2]: return n, f'DIFFERS: {ours[0]} {ours[1]!r}\n  KiCad: {theirs[0]} {theirs[1]!r}'
     if ours[2:4] != theirs[2:4]:
@@ -148,8 +155,9 @@ def one(file):
 
 ONLY = os.environ.get('ONLY', '')
 files = GIVEN or [D + f for f in sorted(os.listdir(D)) if re.search(ONLY, f)]
-with ThreadPoolExecutor(int(os.environ.get('P', '3'))) as pool: rows = list(pool.map(one, files))
+with ThreadPoolExecutor(int(os.environ.get('P', '3'))) as pool: rows = list(pool.map(one, enumerate(files)))
 for n, r in rows: print(f'{n}: {r}')
 same = sum(r == 'same' for _, r in rows); left = sum(r.startswith('left') for _, r in rows)
 print(f'{same} of {len(rows)} the same, {left} left to KiCad')
-sys.exit(same + left != len(rows))
+strict = not GIVEN or os.environ.get("BLOOD_KICAD_NO_BRIDGE") == "1"
+sys.exit(same + (0 if strict else left) != len(rows))

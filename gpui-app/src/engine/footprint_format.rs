@@ -86,7 +86,7 @@ fn noughts(n: &mut Sexpr, from: i64, to: i64) -> R<()> {
     if from <= NOUGHT_INHERITS && to > NOUGHT_INHERITS {
         n.items_mut().retain(|c| !nought(c));
     } else if from > NOUGHT_INHERITS && to <= NOUGHT_INHERITS && n.items().iter().any(nought) {
-        return Err(newer("A clearance or margin of 0"));
+        return Err(newer("A clearance or margin of 0", false));
     }
     Ok(())
 }
@@ -211,8 +211,8 @@ fn old_fields(footprint: &mut Sexpr) {
     }
 }
 
-fn newer(what: &str) -> String {
-    format!("{what} in this footprint cannot be on a board of an older format. Save the board once in the newest KiCad")
+fn newer(what: &str, own: bool) -> String {
+    format!("{what}{} cannot be on a board of an older format. Use Upgrade File Format first", if own { "" } else { " in this footprint" })
 }
 /// An error if the item has something to see or to make that boards of version `to` do not know.
 pub(super) fn holds(n: &Sexpr, parent: &str, to: i64) -> R<()> {
@@ -246,7 +246,7 @@ pub(super) fn holds(n: &Sexpr, parent: &str, to: i64) -> R<()> {
         (20261031, "A non-component pad", key == "pad" && n.arg(1) == "non_component"),
     ];
     if let Some(n) = news.iter().find(|n| to < n.0 && n.2) {
-        return Err(newer(n.1));
+        return Err(newer(n.1, key == "generated"));
     }
     n.items().iter().filter(|c| matches!(c, Sexpr::List(_))).try_for_each(|c| holds(c, key, to))
 }

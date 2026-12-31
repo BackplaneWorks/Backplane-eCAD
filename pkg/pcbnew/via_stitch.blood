@@ -1,0 +1,521 @@
+/// Where the vias of a stitching area go, as KiCad's PCB_VIA_STITCH works it out.
+namespace pcbnew.zone_board
+
+/// What a stitching area asks for. Lengths in nm. A size, drill or pitch of 0 is for the caller to settle first.
+@derive(std.Json)
+pub struct Stitching {
+    /// The area itself: its own vias are not in the way.
+    pub uuid: str = ""
+    pub net: str
+    /// The net that vias go round instead of filling the area with them.
+    pub guarded: str = ""
+    pub guard: bool = false
+    /// 0 a grid, 1 a grid with every other row half a pitch on, 2 Poisson discs.
+    pub layout: i64 = 0
+    pub pitch: i64
+    pub seed: i64 = 1234
+    pub off: pcbnew.polygon.Point = pcbnew.polygon.Point { x: 0, y: 0 }
+    pub size: i64
+    pub drill: i64
+    /// Copper layers of the via, by name. None for a through via.
+    pub layers: Vec<str> = []
+    pub micro: bool = false
+    pub outline: Vec<pcbnew.polygon.Point>
+    /// More items to pass over.
+    pub without: Vec<str> = []
+}
+
+/// A place for a via, and the cell that KiCad keeps it by: column and row in a grid, else the place itself.
+@derive(Copy, Eq, std.Json)
+pub struct StitchSpot {
+    pub at: pcbnew.polygon.Point
+    pub cell: pcbnew.polygon.Point
+}
+
+/// The error KiCad allows round corners here.
+priv const FINE: i64 = 5000
+
+/// KiCad's tile is made once from this seed, eight pitches wide.
+priv const TILE_SEED: u64 = 0x542c21fc
+priv const TILE_PITCHES: i64 = 8
+
+/// boost::random::mt19937.
+priv struct Twister { state: Vec<u64>, next: u64 }
+
+priv fn twister(seed: u64) -> Twister {
+    let state: Vec<u64> = [seed & 0xffffffff]
+    for i in 1..624u64 {
+        let p = state[i - 1]
+        state.push(((p ^ (p >> 30)).wrapping_mul(1812433253) + i) & 0xffffffff)
+    }
+    Twister { state: move state, next: 624 }
+}
+
+fn Twister.draw(mut t: Twister) -> u64 {
+    if t.next >= 624 {
+        for i in 0..624u64 {
+            let y = (t.state[i] & 0x80000000) | (t.state[(i + 1) % 624] & 0x7fffffff)
+            t.state[i] = t.state[(i + 397) % 624] ^ (y >> 1) ^ (if (y & 1) != 0 { 0x9908b0dfu64 } else { 0u64 })
+        }
+        t.next = 0
+    }
+    let y = t.state[t.next]
+    t.next += 1
+    y = y ^ (y >> 11)
+    y = y ^ ((y << 7) & 0x9d2c5680)
+    y = y ^ ((y << 15) & 0xefc60000)
+    y ^ (y >> 18)
+}
+
+/// uniform_real_distribution over 0 to 1.
+fn Twister.part(mut t: Twister) -> f64 { t.draw().to_f64() / 4294967296.0 }
+
+/// uniform_int_distribution over 0 to `n` - 1.
+fn Twister.below(mut t: Twister, n: u64) -> u64 {
+    if n <= 1 { return 0 }
+    let bucket = 4294967296u64 / n
+    loop {
+        let v = t.draw() / bucket
+        if v < n { return v }
+    }
+}
+
+/// POISSON_DISK::ToroidalUnitTile: points at least `least` apart that fill a tile of 1 by 1, its opposite sides joined.
+pub fn poisson_tile(least: f64, seed: u64) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    if least <= 0.0 || least > 0.5 { return out }
+    let n = std.num.max(3i64, std.f64.ceil(std.f64.sqrt(2.0) / least).to_i64())
+    let side = 1.0 / n.to_f64()
+    let grid: Vec<i64> = []
+    for _ in 0..n * n { grid.push(-1) }
+    let active: Vec<u64> = []
+    let rng = twister(seed)
+    // KiCad draws y first: its compiler works the arguments out from the last.
+    let y0 = rng.part()
+    let x0 = rng.part()
+    out.push((x0, y0))
+    grid[(tile_cell(y0, side, n) * n + tile_cell(x0, side, n)).to_u64()] = 0
+    active.push(0)
+    while !active.is_empty() {
+        let k = rng.below(active.len())
+        let (bx, by) = out[active[k]]
+        let found = false
+        for _ in 0..30 {
+            let theta = rng.part() * 2.0 * 3.14159265358979323846
+            let rho = least + rng.part() * least
+            let x = bx + rho * std.f64.cos(theta)
+            let y = by + rho * std.f64.sin(theta)
+            x -= std.f64.floor(x)
+            y -= std.f64.floor(y)
+            let cx = tile_cell(x, side, n)
+            let cy = tile_cell(y, side, n)
+            let close = false
+            for dy in -2..3i64 {
+                for dx in -2..3i64 {
+                    let j = grid[((cy + dy + n) % n * n + (cx + dx + n) % n).to_u64()]
+                    if j < 0 { continue }
+                    let (px, py) = out[j.to_u64()]
+                    let u = across_seam(px - x)
+                    let v = across_seam(py - y)
+                    if u * u + v * v < least * least { close = true }
+                }
+            }
+            if close { continue }
+            grid[(cy * n + cx).to_u64()] = out.len().to_i64()
+            active.push(out.len())
+            out.push((x, y))
+            found = true
+            break
+        }
+        if !found {
+            active[k] = active[active.len() - 1]
+            let _ = active.pop() catch { NotFound { .. } => { break } }
+        }
+    }
+    out
+}
+
+priv fn tile_cell(v: f64, side: f64, n: i64) -> i64 { ((std.f64.floor(v / side).to_i64() % n) + n) % n }
+
+priv fn across_seam(d: f64) -> f64 { if d > 0.5 { d - 1.0 } else if d < -0.5 { d + 1.0 } else { d } }
+
+/// SHAPE_LINE_CHAIN::PointInside, down to which edges a ring keeps.
+priv fn ring_holds(ring: [pcbnew.polygon.Point], p: pcbnew.polygon.Point) -> bool {
+    if ring.len() < 3 { return false }
+    let odd = false
+    let a = ring[ring.len() - 1]
+    for c in ring {
+        let dy = c.y - a.y
+        if dy != 0 && (a.y >= p.y) != (c.y >= p.y) {
+            if p.x - a.x < near_ratio((c.x - a.x) * (p.y - a.y), dy) { odd = !odd }
+        }
+        a = c
+    }
+    odd
+}
+
+/// `n`/`d` to the nearest whole number, halves away from 0.
+priv fn near_ratio(n: i64, d: i64) -> i64 {
+    let (p, q) = if d < 0 { (-n, -d) } else { (n, d) }
+    if p >= 0 { (p + q / 2) / q } else { -((-p + q / 2) / q) }
+}
+
+/// Places that a set of rings holds, asked for one by one.
+priv struct Ground { rings: Vec<Vec<pcbnew.polygon.Point>>, boxes: Vec<pcbnew.geom.Box2>, holes: Vec<bool>, area: pcbnew.geom.Box2 }
+
+priv fn ground(rings: Vec<Vec<pcbnew.polygon.Point>>) -> Ground {
+    let boxes: Vec<pcbnew.geom.Box2> = []
+    let holes: Vec<bool> = []
+    let area = pcbnew.geom.box_empty()
+    for r in rings {
+        let q = pcbnew.geom.box_empty()
+        for p in r { q = pcbnew.geom.box_add(q, pcbnew.geom.pt(p.x, p.y), 0) }
+        area = pcbnew.geom.box_union(area, q)
+        boxes.push(q)
+        holes.push(pcbnew.polygon.area2([r.clone()]) < 0)
+    }
+    Ground { rings: rings.clone(), boxes: move boxes, holes: move holes, area }
+}
+
+fn Ground.holds(g: Ground, p: pcbnew.polygon.Point) -> bool {
+    let deep: i64 = 0
+    for i in 0..g.rings.len() {
+        let q = g.boxes[i]
+        if p.x < q.x0 || p.x > q.x1 || p.y < q.y0 || p.y > q.y1 { continue }
+        if ring_holds(g.rings[i], p) { deep += if g.holes[i] { -1i64 } else { 1i64 } }
+    }
+    deep > 0
+}
+
+priv fn boxed(q: pcbnew.geom.Box2) -> Vec<Vec<pcbnew.polygon.Point>> { [pcbnew.polygon.rectangle(q.x0, q.y0, q.x1, q.y1)] }
+
+priv fn meets(p: pcbnew.geom.Box2, q: pcbnew.geom.Box2) -> bool { p.x0 <= q.x1 && q.x0 <= p.x1 && p.y0 <= q.y1 && q.y0 <= p.y1 }
+
+/// The poured copper of a zone on one layer.
+priv fn fill_rings(b: pcbnew.board.Board, it: pcbnew.board.Item, mask: u64) -> Vec<Vec<pcbnew.polygon.Point>> {
+    let out: Vec<Vec<pcbnew.polygon.Point>> = []
+    for s in it.shapes {
+        if (s.mask & mask) == 0 { continue }
+        for k in s.span.first..s.span.first + s.span.len {
+            let q = b.geo.prims[k]
+            if q.len < 3 { continue }
+            let ring: Vec<pcbnew.polygon.Point> = []
+            for v in q.first..q.first + q.len { ring.push(pt(b.geo.pts[v])) }
+            out.push(positive(ring))
+        }
+    }
+    out
+}
+
+/// Obstacles as plain rings, each grown by its own gap.
+priv fn grown_rings(obstacles: Vec<pcbnew.polygon.Obstacle>) -> Vec<Vec<pcbnew.polygon.Point>> {
+    let out: Vec<Vec<pcbnew.polygon.Point>> = []
+    for o in obstacles {
+        let rings = if o.gap > 0 { pcbnew.polygon.inflate(o.rings, o.gap, FINE, .Round, false) } else { o.rings.clone() }
+        for r in rings { out.push(if rings.len() == 1 { positive(r) } else { r.clone() }) }
+    }
+    out
+}
+
+/// TransformShapeToPolygon with the error outside. A knocked-out text counts whole.
+priv fn grown_item(b: pcbnew.board.Board, i: u64, mask: u64, gap: i64) -> Vec<Vec<pcbnew.polygon.Point>> {
+    let job = pcbnew.polygon.Zone { outline: [], max_error: FINE }
+    let it = b.items[i]
+    let s = span_on(it, mask)
+    if it.kind == .Pad {
+        if s.len == 0 { return [] }
+        exclude_pad(mut job, b, it, s, gap)
+    } else if it.kind == .Via && s.len == 0 {
+        stroke(mut job, it.at, it.at, it.width / 2 + gap, 8)
+    } else if it.kind is .Track | .Arc | .Via | .Shape {
+        if s.len == 0 { return [] }
+        exclude_drawn(mut job, b, it, s, gap, 0)
+    } else if (it.kind is .Text | .Field) && b.texts[it.sub].knockout {
+        exclude_text(mut job, b, it, s, gap)
+    } else { exclude_graphic(mut job, b, i, gap, false) }
+    grown_rings(job.obstacles)
+}
+
+/// The rule's least distance between the via to be and an item.
+priv fn asked(r: pcbnew.rules.Rules, b: pcbnew.board.Board, k: pcbnew.rules.Ct, probe: u64, i: u64, layer: u64) -> i64 {
+    let f = pcbnew.rules.find(r, b, k, probe, i, layer)
+    if f.severity == .Ignore { 0 } else { std.num.max(f.min ?? 0, 0) }
+}
+
+/// Every place where the area takes a via, or none if the net is not on the board. In a grid row by row.
+pub fn stitch_spots(board: pcbnew.board.Board, project: str, dru: str, ask: Stitching) -> Vec<StitchSpot> {
+    if ask.outline.len() < 3 || ask.size <= 0 || ask.pitch <= 0 || ask.net.is_empty() { return [] }
+    let .Some(found) = board.net_ids.get_view(ask.net) else { return [] }
+    let net: u64 = found.to_owned()
+    if net == 0 { return [] }
+    let b = board.clone()
+    let mask: u64 = 0
+    for l in 0..b.copper {
+        let id = pcbnew.board.stack_layer(b, l)
+        if ask.layers.is_empty() || ask.layers.contains(pcbnew.board.layer_name(id)) { mask = mask | pcbnew.board.bit(id) }
+    }
+    // The via that the rules are asked for. It lies where KiCad's does.
+    let here = pcbnew.geom.pt(0, 0)
+    let probe = b.items.len()
+    let disc = b.geo.seg(here, here, ask.size / 2)
+    let bore = b.geo.seg(here, here, ask.drill / 2)
+    let through = ask.layers.is_empty()
+    b.vias.push(pcbnew.board.Via { kind: if ask.micro { .Micro } else if through { .Through } else { .Blind }, drill: ask.drill, free: true })
+    b.items.push(pcbnew.board.Item {
+        kind: .Via, uuid: "", net, layers: mask, at: here, end: here, mid: here, width: ask.size, bb: b.geo.prims[disc].bb, sub: b.vias.len() - 1,
+        shapes: [pcbnew.board.LayerShape { mask, span: pcbnew.geom.Span { first: disc, len: 1 }, size: ask.size }],
+        ha: here, hb: here, hole: pcbnew.geom.Span { first: bore, len: 1 }, hr: ask.drill / 2,
+    })
+    let r = pcbnew.rules.prepare(mut b, project, dru)
+    let edge = pcbnew.geom.box_empty()
+    for p in ask.outline { edge = pcbnew.geom.box_add(edge, pcbnew.geom.pt(p.x, p.y), 0) }
+    let clip = boxed(edge)
+
+    // Where the net's copper lies on two layers or more.
+    let layers: Vec<u64> = []
+    let copper: Vec<Vec<Vec<pcbnew.polygon.Point>>> = []
+    for l in 0..b.copper {
+        let id = pcbnew.board.stack_layer(b, l)
+        let bit = pcbnew.board.bit(id)
+        if (mask & bit) == 0 { continue }
+        layers.push(id)
+        let all: Vec<Vec<pcbnew.polygon.Point>> = []
+        for it in b.items {
+            if it.kind != .Zone || it.net != net || (it.layers & bit) == 0 || b.zones[it.sub].rule_area || !meets(it.bb, edge) { continue }
+            let rings = if ask.guard { outlines(b.zones[it.sub]) } else { fill_rings(b, it, bit) }
+            if rings.is_empty() { continue }
+            let part = pcbnew.polygon.boolean(rings, clip, .Intersection)
+            if part.is_empty() { continue }
+            all = pcbnew.polygon.boolean(all, part, .Union)
+        }
+        if !all.is_empty() { copper.push(move all) }
+    }
+    if copper.len() < 2 { return [] }
+    let free: Vec<Vec<pcbnew.polygon.Point>> = []
+    let covered = copper[0].clone()
+    for i in 1..copper.len() {
+        let both = pcbnew.polygon.boolean(copper[i], covered, .Intersection)
+        if !both.is_empty() { free = pcbnew.polygon.boolean(free, both, .Union) }
+        if i + 1 < copper.len() { covered = pcbnew.polygon.boolean(covered, copper[i], .Union) }
+    }
+    if free.is_empty() { return [] }
+    free = pcbnew.polygon.boolean(free, [positive(ask.outline)], .Intersection)
+    if free.is_empty() { return [] }
+    let ring = ask.size / 2
+    let half = ask.drill / 2
+    free = pcbnew.polygon.inflate(free, -ring, FINE, .Round, false)
+    if free.is_empty() { return [] }
+
+    // What is in the way, grown so that only the via's middle has to stay out of it.
+    let worst: i64 = 0
+    for k in [pcbnew.rules.Ct.Clearance, pcbnew.rules.Ct.HoleClearance, pcbnew.rules.Ct.HoleToHole] { worst = std.num.max(worst, pcbnew.rules.worst(r, b, k)) }
+    let around = pcbnew.geom.box_grow(edge, worst + ask.size)
+    let near = boxed(around)
+    let own: Set<str> = Set.new()
+    for g in b.groups { if !ask.uuid.is_empty() && g.uuid == ask.uuid { for m in g.members { let _ = own.insert(m.clone()) } } }
+    for m in ask.without { let _ = own.insert(m.clone()) }
+    let close: Vec<u64> = []
+    let loose = false
+    for i in 0..probe {
+        let it = b.items[i]
+        if !(it.kind is .Track | .Arc | .Via | .Pad | .Shape | .Text | .Field | .TextBox | .Dimension | .Other) { continue }
+        if it.kind == .Other && !pcbnew.board.is_table(b, i) && pcbnew.board.barcode_hulls(b, i).len == 0 { continue }
+        if !meets(it.bb, around) || own.contains(it.uuid) { continue }
+        close.push(i)
+        if it.kind == .Pad && b.pads[it.sub].remove_unused { loose = true }
+    }
+    let blocked: Vec<Vec<pcbnew.polygon.Point>> = []
+    let drilled: Set<u64> = Set.new()
+    for layer in layers {
+        let bit = pcbnew.board.bit(layer)
+        let idx: Vec<Index> = []
+        if loose { idx.push(index_with_clip(b, layer, [])) }
+        for i in close {
+            let it = b.items[i]
+            if (it.layers & bit) == 0 && !(it.kind == .Pad && it.hr > 0) { continue }
+            if drilled.insert(i) { round_hole(mut blocked, r, b, probe, i, layer, ring, half) }
+            let same = it.net == net
+            if it.kind == .Pad {
+                if (it.layers & bit) == 0 { continue }
+                if loose && conditional(b, i, layer) && !traced(b, idx[0], i) && !zone_reaches(b, idx[0], i) { continue }
+            } else if it.kind != .Via && same { continue }
+            let gap = ring + asked(r, b, .Clearance, probe, i, layer)
+            if !same { gap = std.num.max(gap, half + asked(r, b, .HoleClearance, probe, i, layer)) }
+            for q in grown_item(b, i, bit, gap) { blocked.push(q.clone()) }
+        }
+    }
+    // Holes without copper are on no layer.
+    for i in close { if b.items[i].kind == .Pad && drilled.insert(i) { round_hole(mut blocked, r, b, probe, i, 0, ring, half) } }
+    let taken = pcbnew.polygon.boolean(blocked, [], .Union)
+    for i in 0..probe {
+        let it = b.items[i]
+        if it.kind != .Zone || (it.layers & mask) == 0 || !meets(it.bb, around) { continue }
+        let z = b.zones[it.sub]
+        if z.rule_area {
+            if !z.no_vias { continue }
+            let area = pcbnew.polygon.boolean(outlines(z), near, .Intersection)
+            if !area.is_empty() { taken = pcbnew.polygon.boolean(taken, pcbnew.polygon.inflate(area, ring, FINE, .Round, false), .Union) }
+            continue
+        }
+        if it.net == net { continue }
+        for layer in layers {
+            let bit = pcbnew.board.bit(layer)
+            if (it.layers & bit) == 0 { continue }
+            let there = pcbnew.polygon.boolean(fill_rings(b, it, bit), near, .Intersection)
+            if there.is_empty() { continue }
+            let gap = std.num.max(ring + asked(r, b, .Clearance, probe, i, layer), half + asked(r, b, .HoleClearance, probe, i, layer))
+            // Within its own outline the zone gives way to the via when it is poured again.
+            let apron = pcbnew.polygon.boolean(pcbnew.polygon.inflate(there, gap, FINE, .Round, false), pcbnew.polygon.boolean(outlines(z), near, .Intersection), .Difference)
+            if !apron.is_empty() { taken = pcbnew.polygon.boolean(taken, apron, .Union) }
+        }
+    }
+    free = pcbnew.polygon.boolean(free, taken, .Difference)
+    if free.is_empty() { return [] }
+    let ok = ground(free)
+    if ask.guard { return guard_spots(r, b, ask, probe, edge, ok) }
+    if ask.layout == 2 { return poisson_spots(ask, ok) }
+    grid_spots(ask, ok)
+}
+
+priv fn round_hole(mut blocked: Vec<Vec<pcbnew.polygon.Point>>, r: pcbnew.rules.Rules, b: pcbnew.board.Board, probe: u64, i: u64, layer: u64, ring: i64, half: i64) {
+    let it = b.items[i]
+    if it.hr <= 0 { return }
+    let gap = half + asked(r, b, .HoleToHole, probe, i, pcbnew.board.NO_LAYER)
+    if it.net != b.items[probe].net { gap = std.num.max(gap, ring + asked(r, b, .HoleClearance, probe, i, layer)) }
+    blocked.push(pcbnew.polygon.oval_outline(pt(it.ha), pt(it.hb), it.hr + gap, FINE, 8))
+}
+
+priv fn floored(n: i64, d: i64) -> i64 { let q = n / d; if n % d != 0 && n < 0 { q - 1 } else { q } }
+
+priv fn grid_spots(ask: Stitching, ok: Ground) -> Vec<StitchSpot> {
+    let out: Vec<StitchSpot> = []
+    let p = ask.pitch
+    let row = floored(ok.area.y0 - ask.off.y, p)
+    let first = floored(ok.area.x0 - ask.off.x, p)
+    loop {
+        let y = row * p + ask.off.y
+        if y > ok.area.y1 { break }
+        let shift = if ask.layout == 1 && row % 2 != 0 { p / 2 } else { 0 }
+        let col = first
+        loop {
+            let x = col * p + ask.off.x + shift
+            if x > ok.area.x1 { break }
+            let at = pcbnew.polygon.point(x, y)
+            if ok.holds(at) { out.push(StitchSpot { at, cell: pcbnew.polygon.point(col, row) }) }
+            col += 1
+        }
+        row += 1
+    }
+    out
+}
+
+priv fn tile_at(v: i64, o: f64, side: f64) -> i64 { std.f64.floor((v.to_f64() - o) / side).to_i64() }
+
+priv fn poisson_spots(ask: Stitching, ok: Ground) -> Vec<StitchSpot> {
+    let out: Vec<StitchSpot> = []
+    let seen: Set<(i64, i64)> = Set.new()
+    let tile = poisson_tile(1.0 / TILE_PITCHES.to_f64(), TILE_SEED)
+    let side = (ask.pitch * TILE_PITCHES).to_f64()
+    let rng = twister(ask.seed.to_u64() & 0xffffffff)
+    let ox = rng.part() * side
+    let oy = rng.part() * side
+    let q = ok.area
+    for ty in tile_at(q.y0, oy, side)..tile_at(q.y1, oy, side) + 1 {
+        for tx in tile_at(q.x0, ox, side)..tile_at(q.x1, ox, side) + 1 {
+            for (x, y) in tile {
+                let at = pcbnew.polygon.point(std.f64.round(ox + (tx.to_f64() + x) * side).to_i64(), std.f64.round(oy + (ty.to_f64() + y) * side).to_i64())
+                if ok.holds(at) && seen.insert((at.x, at.y)) { out.push(StitchSpot { at, cell: at }) }
+            }
+        }
+    }
+    out
+}
+
+/// Vias stand along the line round the guarded net's tracks that is as near to them as a via may come.
+priv fn guard_spots(r: pcbnew.rules.Rules, b: pcbnew.board.Board, ask: Stitching, probe: u64, edge: pcbnew.geom.Box2, ok: Ground) -> Vec<StitchSpot> {
+    let .Some(found) = b.net_ids.get_view(ask.guarded) else { return [] }
+    let net: u64 = found.to_owned()
+    if net == 0 { return [] }
+    let line: Vec<Vec<pcbnew.polygon.Point>> = []
+    let bare: Vec<Vec<pcbnew.polygon.Point>> = []
+    for i in 0..probe {
+        let it = b.items[i]
+        if !(it.kind is .Track | .Arc | .Via) || it.net != net || !meets(it.bb, edge) { continue }
+        let layer: u64 = 0
+        if it.kind != .Via { while layer < 63 && !pcbnew.board.has(it.layers, layer) { layer += 1 } }
+        let bit = pcbnew.board.bit(layer)
+        // The tracks are in the way too, drawn with their error outside, so the line has to lie that much further off.
+        let gap = ask.size / 2 + asked(r, b, .Clearance, probe, i, layer) + FINE + 2000
+        line = pcbnew.polygon.boolean(line, grown_item(b, i, bit, gap), .Union)
+        for q in grown_item(b, i, bit, 0) { bare.push(q.clone()) }
+    }
+    let out: Vec<StitchSpot> = []
+    for at in along_guard(line, pcbnew.polygon.boolean(bare, [], .Union), ask.pitch, ok) { out.push(StitchSpot { at, cell: at }) }
+    out
+}
+
+/// PCB_VIA_STITCH::SampleGuardEnvelope. Vias on opposite sides of the guarded copper may be nearer to each other.
+priv fn along_guard(line: Vec<Vec<pcbnew.polygon.Point>>, bare: Vec<Vec<pcbnew.polygon.Point>>, pitch: i64, ok: Ground) -> Vec<pcbnew.polygon.Point> {
+    let out: Vec<pcbnew.polygon.Point> = []
+    let least = (pitch.to_f64() * 0.7).to_i64()
+    let geo = pcbnew.geom.Geo.new()
+    let copper: Vec<pcbnew.geom.Span> = []
+    for q in bare {
+        let first = geo.pts.len()
+        for p in q { geo.pts.push(pcbnew.geom.pt(p.x, p.y)) }
+        copper.push(pcbnew.geom.Span { first: geo.seal(first, 0, true, true), len: 1 })
+    }
+    for given in clipper_order(line) {
+        let n = given.len()
+        let cursor = 0.0
+        let next = (pitch / 2).to_f64()
+        for i in 0..n {
+            let a = given[i]
+            let z = given[(i + 1) % n]
+            let dx = (z.x - a.x).to_f64()
+            let dy = (z.y - a.y).to_f64()
+            let len = std.f64.sqrt(dx * dx + dy * dy)
+            if len < 1.0 { continue }
+            while next <= cursor + len {
+                let t = (next - cursor) / len
+                next += pitch.to_f64()
+                let p = pcbnew.polygon.point(std.f64.round(a.x.to_f64() + t * dx).to_i64(), std.f64.round(a.y.to_f64() + t * dy).to_i64())
+                if !ok.holds(p) { continue }
+                let clear = true
+                for o in out {
+                    let ux = o.x - p.x
+                    let uy = o.y - p.y
+                    if ux * ux + uy * uy >= least * least { continue }
+                    let s = pcbnew.geom.Span { first: geo.seg(pcbnew.geom.pt(p.x, p.y), pcbnew.geom.pt(o.x, o.y), 0), len: 1 }
+                    let parted = false
+                    for q in copper { if pcbnew.geom.gap(geo, s, q, 0).d == 0.0 { parted = true; break } }
+                    if !parted { clear = false; break }
+                }
+                if clear { out.push(p) }
+            }
+            cursor += len
+        }
+    }
+    out
+}
+
+/// Outer rings from the point where Clipper2 begins each, in the order that it hands them out.
+priv fn clipper_order(rings: Vec<Vec<pcbnew.polygon.Point>>) -> Vec<Vec<pcbnew.polygon.Point>> {
+    let out: Vec<(i64, Vec<pcbnew.polygon.Point>)> = []
+    for q in rings {
+        if q.len() < 3 || pcbnew.polygon.area2([q.clone()]) <= 0 { continue }
+        let top: u64 = 0
+        let low = q[0].y
+        for i in 1..q.len() {
+            low = std.num.max(low, q[i].y)
+            if q[i].y < q[top].y || (q[i].y == q[top].y && q[i].x > q[top].x) { top = i }
+        }
+        let turned: Vec<pcbnew.polygon.Point> = []
+        for i in 0..q.len() { turned.push(q[(top + 1 + i) % q.len()]) }
+        out.push((-low, move turned))
+    }
+    out.sort_by { a, c => a.0.cmp(c.0) }
+    let sorted: Vec<Vec<pcbnew.polygon.Point>> = []
+    for q in out { sorted.push(q.1.clone()) }
+    sorted
+}

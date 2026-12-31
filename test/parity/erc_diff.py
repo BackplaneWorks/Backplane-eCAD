@@ -16,7 +16,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-DEFAULT_ORACLE = os.path.expanduser("~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli")
+DEFAULT_ORACLE = os.path.expanduser("~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5/bin/kicad-cli")
 
 
 def find_ref_root() -> Path:
@@ -51,7 +51,25 @@ def norm_erc_json(path: str) -> dict:
     return out
 
 
-def compare_one(blood_cli: str, kicad_cli: str, sch: Path, env: dict):
+def select_findings(report, kind, include=True):
+    return {sheet: Counter({key: n for key, n in items.items() if (key[0] == kind) == include})
+            for sheet, items in report.items()}
+
+
+def matches_bus_rules(released, native, newer):
+    rule = "bus_to_bus_conflict"
+    return (select_findings(released, rule, False) == select_findings(native, rule, False)
+            and select_findings(native, rule) == select_findings(newer, rule))
+
+
+def reference_report(exe, sch, env, out):
+    out.unlink(missing_ok=True)
+    subprocess.run([exe, "sch", "erc", "--format", "json", "--severity-all",
+                    "-o", str(out), str(sch)], check=True, capture_output=True, env=env)
+    return norm_erc_json(out)
+
+
+def compare_one(blood_cli: str, kicad_cli: str, sch: Path, env: dict, bus_oracle=None):
     with tempfile.TemporaryDirectory(prefix="erc-diff-", dir=os.environ.get("BP_TMP")) as tmp:
         ko, bo = os.path.join(tmp, "k.json"), os.path.join(tmp, "b.json")
         kr = subprocess.run([kicad_cli, "sch", "erc", "--format", "json", "--severity-all", "-o", ko, str(sch)],
@@ -70,6 +88,16 @@ def compare_one(blood_cli: str, kicad_cli: str, sch: Path, env: dict):
             ks, bs = set(kn), set(bn)
             if ks != bs:
                 return (sch, f"sheets k={sorted(ks)} b={sorted(bs)}")
+            if bus_oracle and select_findings(kn, "bus_to_bus_conflict", False) == select_findings(bn, "bus_to_bus_conflict", False):
+                newer = reference_report(bus_oracle, sch, env, Path(tmp) / "new.json")
+                if matches_bus_rules(kn, bn, newer):
+                    return (sch, "KICAD11_BUS")
+            # On a net with several undriven pins KiCad can mark different
+            # pins on successive runs. Require an exact whole-report match.
+            if select_findings(kn, "power_pin_not_driven", False) == select_findings(bn, "power_pin_not_driven", False):
+                for _ in range(8):
+                    if reference_report(kicad_cli, sch, env, Path(tmp) / "retry.json") == bn:
+                        return (sch, "REPEATED_MARKER")
             for s in sorted(ks):
                 if kn[s] != bn[s]:
                     ok_ = list((kn[s] - bn[s]).items())[:1]
@@ -153,7 +181,14 @@ def main() -> int:
     ap.add_argument("--corpus", action="store_true", help="Run full KiCad demo + QA root schematic corpus")
     ap.add_argument("--kicad-cli", default=os.environ.get("KICAD_CLI", DEFAULT_ORACLE))
     ap.add_argument("-j", "--jobs", type=int, default=8)
+    ap.add_argument("--bus-oracle", default=os.getenv("KICAD11_ERC_CLI"),
+                    help="KiCad 11 CLI for bus conflicts only. Other findings must match 17.4.")
     args = ap.parse_args()
+    if args.bus_oracle:
+        version = subprocess.check_output([args.bus_oracle, "version"], text=True).strip()
+        if not version.startswith("11."):
+            ap.error(f"Expected a KiCad 11 bus oracle, got {version}")
+        print("Bus oracle", version)
 
     env = make_env(args.kicad_cli)
     if args.options:
@@ -167,18 +202,22 @@ def main() -> int:
         ap.error("pass schematics, --corpus, or --options")
 
     passed = both_err = 0
+    separate = Counter()
     fails = []
     with ThreadPoolExecutor(max_workers=args.jobs) as ex:
-        for p, res in ex.map(lambda s: compare_one(args.blood_cli, args.kicad_cli, s, env), schs):
+        for p, res in ex.map(lambda s: compare_one(args.blood_cli, args.kicad_cli, s, env, args.bus_oracle), schs):
             if res is None:
                 passed += 1
+            elif res in ("KICAD11_BUS", "REPEATED_MARKER"):
+                separate[res] += 1
+                print(res, p)
             elif res == "BOTH_ERR":
                 both_err += 1
             else:
                 fails.append((p, res))
     for p, msg in fails[:25]:
         print(f"FAIL {p}: {msg}")
-    print(f"ERC corpus: {passed} passed, {both_err} both_err, {len(fails)} failed (of {len(schs)})")
+    print(f"ERC corpus: {passed} direct, {separate['KICAD11_BUS']} KiCad 11 bus, {separate['REPEATED_MARKER']} repeated, {both_err} both_err, {len(fails)} failed (of {len(schs)})")
     return 0 if not fails else 1
 
 

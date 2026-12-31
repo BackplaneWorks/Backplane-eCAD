@@ -26,13 +26,13 @@ impl Form {
         self.head("What to create");
         self.one(INTO, "polygon", ["zone", "rule area"].map(String::from));
         self.one(HOW, "along the centre lines, filled", ["along the centre lines, as wide as the first line", "bounding hull around everything"].map(String::from));
-        self.text(GAP, "0 mm");
+        self.text(GAP, self.fmt_len(0.));
         self.when(HOW, HULL);
-        self.text(WIDTH, "0 mm");
+        self.text(WIDTH, self.fmt_len(0.));
         self.when(HOW, HULL);
         self.head("Afterwards");
         self.tick(DELETE, true);
-        self.set_again(kept);
+        self.bring_back(kept, &[GAP, WIDTH]);
         self.active = self.fields.iter().position(|f| f.name == INTO).unwrap_or(0);
     }
     pub(super) fn convert_edit(&self) -> Result<(Edit, String), String> {
@@ -76,7 +76,7 @@ impl KicadBloodPane {
         if self.mode() != EditorMode::Pcb {
             return Err("This works on a board".into());
         }
-        let kept = self.convert_kept.clone();
+        let (kept, unit) = (self.convert_kept.clone(), self.ui.status_bar.unit());
         let sheet = self.sheet()?;
         if sheet.tools.busy() {
             return Err("Finish or cancel the drawing first".into());
@@ -90,12 +90,13 @@ impl KicadBloodPane {
             // Letters on the board itself are drawings, those of a footprint are not.
             inside += usize::from(sheet.doc.kind(*id)?.0 == "text" && sheet.doc.outset_sources(*id)?.is_empty());
         }
+        sheet.tools.follow_board(crate::engine::dimensions::Style::of(sheet.doc.path()));
         let (layer, zone) = (sheet.tools.layer.clone(), sheet.tools.zone.clone());
         let path = sheet.doc.path().to_owned();
         let project = std::fs::read(path.with_extension("kicad_pro")).unwrap_or_default();
         let project: serde_json::Value = serde_json::from_slice(&project).unwrap_or_default();
         let usual = outset::usual(&project["board"]["design_settings"]["defaults"], &layer);
-        let mut form = Form { convert: Converts { ids, layer, usual, zone, inside }, ..Form::new(Kind::Convert, path, sheet.doc.revision()) };
+        let mut form = Form { unit, convert: Converts { ids, layer, usual, zone, inside }, ..Form::new(Kind::Convert, path, sheet.doc.revision()) };
         form.lay_out_convert(&kept);
         form.settle();
         self.bulk = Some(form);
@@ -109,7 +110,7 @@ impl KicadBloodPane {
     }
     /// How it reads once it is done. The settings come back the next time.
     pub(super) fn convert_done(&mut self, said: &str) -> String {
-        self.convert_kept = self.bulk.as_ref().map(Form::settings).unwrap_or_default();
+        self.convert_kept = self.bulk.as_ref().map(|f| f.keep(&[GAP, WIDTH])).unwrap_or_default();
         let said = if self.holds_a_part() { said.replacen(" from ", ", in the footprint, from ", 1) } else { said.to_owned() };
         said.replace("Texts of footprints go too", "Texts of footprints went too").replace("The originals go", "The originals are gone").replace("The original goes", "The original is gone")
     }
@@ -146,6 +147,14 @@ mod tests {
         let mut g = Form { ..blank(Kind::Convert) };
         g.lay_out_convert(&kept);
         assert_eq!(g.settings(), kept);
+        // What was typed in inches is as long the next time, in mils.
+        let mut g = Form { unit: LengthUnit::In, ..blank(Kind::Convert) };
+        g.lay_out_convert(&[]);
+        set(&mut g, GAP, "0.1");
+        set(&mut g, WIDTH, "0.01 + 1mm");
+        let mut h = Form { unit: LengthUnit::Mil, ..blank(Kind::Convert) };
+        h.lay_out_convert(&g.keep(&[GAP, WIDTH]));
+        assert_eq!((h.typed(GAP).unwrap(), h.long(GAP).unwrap(), h.long(WIDTH).unwrap()), ("100 mil", 2.54, 1.254));
         set(&mut f, INTO, "polygon");
         set(&mut f, WIDTH, "-1");
         assert!(f.convert_edit().is_err());

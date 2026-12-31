@@ -457,7 +457,7 @@ mod tests {
     #[ignore = "KICAD_TEST_BOARDS (separated by :), KICAD_TEST_OUT and the Blood engine"]
     fn new_tables_are_what_kicad_would_write() {
         let out = PathBuf::from(std::env::var_os("KICAD_TEST_OUT").unwrap());
-        for (i, path) in std::env::var("KICAD_TEST_BOARDS").unwrap().split(':').enumerate() {
+        for (i, path) in crate::test_files::listed("KICAD_TEST_BOARDS").iter().map(String::as_str).enumerate() {
             let mut doc = Document::open(Path::new(path)).unwrap();
             let before = doc.text().unwrap();
             for (kind, y) in [("drill_chart", 20.), ("stackup_table", 120.)] {

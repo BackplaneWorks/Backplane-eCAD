@@ -243,7 +243,7 @@ const CHANGES: [Change; 36] = [
 #[ignore = "the Blood engine, KICAD_TEST_BOARDS and KICAD_TEST_OUT"]
 fn pads_of_boards() {
     let out = PathBuf::from(std::env::var_os("KICAD_TEST_OUT").unwrap());
-    for path in std::env::var("KICAD_TEST_BOARDS").unwrap().split(':').map(PathBuf::from) {
+    for path in crate::test_files::listed("KICAD_TEST_BOARDS").into_iter().map(PathBuf::from) {
         let mut doc = Document::open(&path).unwrap();
         let before = doc.text().unwrap();
         let mut copper: Vec<String> = doc.layers().unwrap().iter().filter(|l| l.copper).map(|l| l.name.clone()).collect();

@@ -254,12 +254,12 @@ fn imported_inner(
         .unwrap_or(0);
     if version < READ_SINCE {
         return Err(format!(
-            "{name} is from before KiCad 8. Save it once in KiCad to {verb} it"
+            "{name} is from before KiCad 8. Open it and use Upgrade File Format to {verb} it"
         ));
     }
     if version > to {
         return Err(format!(
-            "{name} is in a newer format than this sheet. Save this one once in the KiCad that {name} is from to {verb} it"
+            "{name} is in a newer format than this sheet. Use Upgrade File Format on this one to {verb} it"
         ));
     }
     in_words_of(&mut whole, version, to);

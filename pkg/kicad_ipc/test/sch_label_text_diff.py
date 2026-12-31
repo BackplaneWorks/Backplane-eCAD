@@ -27,7 +27,7 @@ KOT_SCH_TEXT = 27
 KOT_SCH_SHEET = 37
 
 DEFAULT_ORACLE = os.path.expanduser(
-    "~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli"
+    "~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5/bin/kicad-cli"
 )
 
 

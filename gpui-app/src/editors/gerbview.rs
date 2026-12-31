@@ -2499,6 +2499,67 @@ pub fn measure_delta(a: XY, b: XY) -> (f64, f64, f64, f64) {
     (dx, dy, dist, angle)
 }
 
+fn fmt_fixed(v: f64, places: usize, signed: bool) -> String {
+    let s = if signed {
+        format!("{v:+.*}", places)
+    } else {
+        format!("{v:.*}", places)
+    };
+    if let Some(rest) = s.strip_prefix('-')
+        && rest.bytes().all(|b| b == b'0' || b == b'.')
+    {
+        return if signed { format!("+{rest}") } else { rest.to_owned() };
+    }
+    s
+}
+
+pub fn format_bounds_in(bounds: [f64; 4], unit: crate::engine::LengthUnit) -> String {
+    let (w, h) = ((bounds[2] - bounds[0]).abs(), (bounds[3] - bounds[1]).abs());
+    match unit {
+        crate::engine::LengthUnit::Mm => format!("{w:.2} × {h:.2} mm"),
+        crate::engine::LengthUnit::Mil => format!("{:.1} × {:.1} mil", w / 0.0254, h / 0.0254),
+        crate::engine::LengthUnit::In => {
+            let (wi, hi) = (w / 25.4, h / 25.4);
+            let places = if (wi > 0.0 && wi < 0.0005) || (hi > 0.0 && hi < 0.0005) { 4 } else { 3 };
+            format!("{wi:.places$} × {hi:.places$} in")
+        }
+    }
+}
+
+pub fn format_cursor_in(pos: XY, unit: crate::engine::LengthUnit) -> String {
+    let (x, y) = (pos[0], -pos[1]);
+    match unit {
+        crate::engine::LengthUnit::Mm => format!("X {}  Y {} mm", fmt_fixed(x, 3, false), fmt_fixed(y, 3, false)),
+        crate::engine::LengthUnit::Mil => format!("X {}  Y {} mil", fmt_fixed(x / 0.0254, 2, false), fmt_fixed(y / 0.0254, 2, false)),
+        crate::engine::LengthUnit::In => format!("X {}  Y {} in", fmt_fixed(x / 25.4, 4, false), fmt_fixed(y / 25.4, 4, false)),
+    }
+}
+
+pub fn format_measure_in(a: XY, b: XY, unit: crate::engine::LengthUnit) -> String {
+    let (dx, dy, dist, ang) = measure_delta(a, b);
+    let ang_s = fmt_fixed(ang, 2, false);
+    match unit {
+        crate::engine::LengthUnit::Mm => format!(
+            "Measure: ΔX {}  ΔY {}  Dist {} mm  ∠ {ang_s}°",
+            fmt_fixed(dx, 3, true),
+            fmt_fixed(dy, 3, true),
+            fmt_fixed(dist, 3, false),
+        ),
+        crate::engine::LengthUnit::Mil => format!(
+            "Measure: ΔX {}  ΔY {}  Dist {} mil  ∠ {ang_s}°",
+            fmt_fixed(dx / 0.0254, 2, true),
+            fmt_fixed(dy / 0.0254, 2, true),
+            fmt_fixed(dist / 0.0254, 2, false),
+        ),
+        crate::engine::LengthUnit::In => format!(
+            "Measure: ΔX {}  ΔY {}  Dist {} in  ∠ {ang_s}°",
+            fmt_fixed(dx / 25.4, 4, true),
+            fmt_fixed(dy / 25.4, 4, true),
+            fmt_fixed(dist / 25.4, 4, false),
+        ),
+    }
+}
+
 fn measure_overlay_items(pts: Option<(XY, XY)>, px_per_mm: f64) -> Vec<Item> {
     let Some((a, b)) = pts else {
         return Vec::new();
@@ -2893,6 +2954,7 @@ pub struct GerbView {
     layers: Vec<GerbLayer>,
     scene: Scene,
     viewport: Viewport,
+    unit: crate::engine::LengthUnit,
     theme: Theme,
     chrome: crate::nng::chrome::Chrome,
     key_forwarder: Option<crate::nng::events::KeyForwarder>,
@@ -3183,6 +3245,7 @@ impl GerbView {
             layers,
             scene,
             viewport,
+            unit: crate::engine::LengthUnit::Mm,
             theme,
             chrome: crate::nng::chrome::Chrome::default(),
             key_forwarder: None,
@@ -3202,6 +3265,29 @@ impl GerbView {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn unit(&self) -> crate::engine::LengthUnit {
+        self.unit
+    }
+
+    pub fn set_unit(&mut self, unit: crate::engine::LengthUnit, cx: &mut Context<Self>) {
+        if self.unit == unit {
+            return;
+        }
+        self.unit = unit;
+        self.viewport.mil = unit == crate::engine::LengthUnit::Mil;
+        self.viewport.use_inches = unit == crate::engine::LengthUnit::In;
+        cx.notify();
+    }
+
+    pub fn cycle_unit(&mut self, cx: &mut Context<Self>) {
+        let next = match self.unit {
+            crate::engine::LengthUnit::Mm => crate::engine::LengthUnit::Mil,
+            crate::engine::LengthUnit::Mil => crate::engine::LengthUnit::In,
+            crate::engine::LengthUnit::In => crate::engine::LengthUnit::Mm,
+        };
+        self.set_unit(next, cx);
     }
 
     pub fn title(&self) -> String {
@@ -3590,13 +3676,14 @@ impl Render for GerbView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let title = self.title();
+        let unit = self.unit;
         let dims = combined_bounds(&self.layers)
-            .map(|b| format!("{:.2} × {:.2} mm", (b[2] - b[0]).abs(), (b[3] - b[1]).abs()))
+            .map(|b| format_bounds_in(b, unit))
             .unwrap_or_else(|| "empty".into());
         let cursor_str = self
             .viewport
             .cursor
-            .map(|[x, y]| format!("X {:.3}  Y {:.3} mm", x, -y))
+            .map(|pos| format_cursor_in(pos, unit))
             .unwrap_or_default();
 
         let tool_btn = |id: &'static str, glyph: Icon, label: &'static str, tip: &'static str| {
@@ -3787,6 +3874,19 @@ impl Render for GerbView {
                         )
                         .when(self.measuring, |d| d.bg(t.active()).border_color(t.accent()))
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_measure(cx))),
+                    )
+                    .child(
+                        tool_btn(
+                            "gv-units",
+                            Icon::Grid,
+                            match unit {
+                                crate::engine::LengthUnit::Mm => "Units: mm",
+                                crate::engine::LengthUnit::Mil => "Units: mil",
+                                crate::engine::LengthUnit::In => "Units: in",
+                            },
+                            "Cycle display units (mm / mil / in)",
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.cycle_unit(cx))),
                     )
                     .child(
                         tool_btn(
@@ -4144,10 +4244,7 @@ impl Render for GerbView {
                         .child(SharedString::from(format!("Bounds: {dims}")))
                         .child(SharedString::from(
                             if let Some((a, b)) = self.measure_pts {
-                                let (dx, dy, dist, ang) = measure_delta(a, b);
-                                format!(
-                                    "Measure: ΔX {dx:+.3}  ΔY {dy:+.3}  Dist {dist:.3} mm  ∠ {ang:.2}°"
-                                )
+                                format_measure_in(a, b, unit)
                             } else if self.measuring {
                                 format!("Measure: click start point  {cursor_str}")
                             } else {
@@ -5253,5 +5350,32 @@ M02*
         assert_eq!(cap_loaded.len(), 127);
         assert_eq!(cap_errors.len(), 1);
         assert!(cap_errors[0].1.contains("layer limit"));
+    }
+
+    #[test]
+    fn gerbview_bounds_cursor_and_measure_honor_mm_mil_and_in() {
+        use crate::engine::LengthUnit;
+        let bounds = [0.0, 0.0, 25.4, 50.8];
+        assert_eq!(format_bounds_in(bounds, LengthUnit::Mm), "25.40 × 50.80 mm");
+        assert_eq!(format_bounds_in(bounds, LengthUnit::Mil), "1000.0 × 2000.0 mil");
+        assert_eq!(format_bounds_in(bounds, LengthUnit::In), "1.000 × 2.000 in");
+
+        // Scene Y is negated to Gerber Y-up; -0.0 normalizes to 0.
+        assert_eq!(format_cursor_in([2.54, -5.08], LengthUnit::Mm), "X 2.540  Y 5.080 mm");
+        assert_eq!(format_cursor_in([2.54, -5.08], LengthUnit::Mil), "X 100.00  Y 200.00 mil");
+        assert_eq!(format_cursor_in([2.54, -5.08], LengthUnit::In), "X 0.1000  Y 0.2000 in");
+        assert_eq!(format_cursor_in([-0.0, 0.0], LengthUnit::Mm), "X 0.000  Y 0.000 mm");
+
+        let (a, b) = ([0.0, 0.0], [2.54, 0.0]);
+        assert_eq!(format_measure_in(a, b, LengthUnit::Mm), "Measure: ΔX +2.540  ΔY +0.000  Dist 2.540 mm  ∠ 0.00°");
+        assert_eq!(format_measure_in(a, b, LengthUnit::Mil), "Measure: ΔX +100.00  ΔY +0.00  Dist 100.00 mil  ∠ 0.00°");
+        assert_eq!(format_measure_in(a, b, LengthUnit::In), "Measure: ΔX +0.1000  ΔY +0.0000  Dist 0.1000 in  ∠ 0.00°");
+
+        // Sub-half-step negative values normalize to positive zero; sub-0.0005 in bounds use 4 decimals.
+        assert_eq!(format_bounds_in([0.0, 0.0, 0.010, 0.010], LengthUnit::In), "0.0004 × 0.0004 in");
+        assert_eq!(format_cursor_in([-0.0001, 0.0001], LengthUnit::Mm), "X 0.000  Y 0.000 mm");
+        assert_eq!(format_cursor_in([-0.0001, 0.0001], LengthUnit::Mil), "X 0.00  Y 0.00 mil");
+        assert_eq!(format_cursor_in([-0.0001, 0.0001], LengthUnit::In), "X 0.0000  Y 0.0000 in");
+        assert_eq!(format_measure_in([0.0, 0.0], [25.4, 0.0001], LengthUnit::Mm), "Measure: ΔX +25.400  ΔY +0.000  Dist 25.400 mm  ∠ 0.00°");
     }
 }

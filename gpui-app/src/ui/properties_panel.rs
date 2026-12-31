@@ -13,13 +13,34 @@ use crate::ui::{Icon, UiAction, UiCallback, icon, tooltip};
 pub enum PropertyValue {
     Text(String),
     NumberMm(f64),
+    /// An x and a y, as the offset of a zone's pattern on a layer.
+    PairMm([f64; 2]),
     AngleDeg(f64),
     Bool(bool),
     Choice { current: String, options: Vec<String> },
 }
 
+fn format_length_value(mm: f64, unit: crate::engine::LengthUnit) -> String {
+    let places = match unit {
+        crate::engine::LengthUnit::Mm => 1e6,
+        crate::engine::LengthUnit::Mil => 1e5,
+        crate::engine::LengthUnit::In => 1e8,
+    };
+    let rounded = (mm / unit.mm() * places).round() / places;
+    let clean = if rounded == 0.0 { 0.0 } else { rounded };
+    format!("{clean}")
+}
+
+fn unit_suffix(unit: crate::engine::LengthUnit) -> &'static str {
+    match unit {
+        crate::engine::LengthUnit::Mm => "mm",
+        crate::engine::LengthUnit::Mil => "mil",
+        crate::engine::LengthUnit::In => "in",
+    }
+}
+
 impl PropertyValue {
-    pub fn display(&self, use_mils: bool) -> String {
+    pub fn display(&self, unit: crate::engine::LengthUnit) -> String {
         match self {
             Self::Text(s) => {
                 if s.is_empty() {
@@ -28,13 +49,8 @@ impl PropertyValue {
                     s.clone()
                 }
             }
-            Self::NumberMm(v) => {
-                if use_mils {
-                    format!("{:.2} mil", v / 0.0254)
-                } else {
-                    format!("{:.3} mm", v)
-                }
-            }
+            Self::NumberMm(v) => format!("{} {}", format_length_value(*v, unit), unit_suffix(unit)),
+            Self::PairMm(pair) => pair.map(|v| Self::NumberMm(v).display(unit)).join(", "),
             Self::AngleDeg(deg) => format!("{:.1}°", deg),
             Self::Bool(b) => {
                 if *b {
@@ -47,11 +63,12 @@ impl PropertyValue {
         }
     }
 
-    /// Current editable string for fields that open an inline prompt on click (`Text` / `NumberMm`).
-    pub fn prompt_seed(&self) -> Option<String> {
+    /// Current editable string for fields that open an inline prompt on click (`Text`, `NumberMm` and `PairMm`).
+    pub fn prompt_seed(&self, unit: crate::engine::LengthUnit) -> Option<String> {
         match self {
             Self::Text(s) => Some(s.clone()),
-            Self::NumberMm(v) => Some(format!("{:.3}", v)),
+            Self::NumberMm(v) => Some(format_length_value(*v, unit)),
+            Self::PairMm(pair) => Some(pair.map(|v| format_length_value(v, unit)).join(", ")),
             _ => None,
         }
     }
@@ -179,7 +196,7 @@ impl PropertiesPanelState {
 /// Render the Properties Inspector panel.
 pub fn render_properties_panel(
     state: &PropertiesPanelState,
-    use_mils: bool,
+    unit: crate::engine::LengthUnit,
     theme: &Theme,
     on_action: &UiCallback,
 ) -> impl IntoElement {
@@ -261,7 +278,7 @@ pub fn render_properties_panel(
         for field in fields {
             let idx = field_idx;
             field_idx += 1;
-            let mut value_str = field.value.display(use_mils);
+            let mut value_str = field.value.display(unit);
             if field.label == "Net" {
                 value_str = crate::engine::net_shown(&value_str);
             }
@@ -273,7 +290,7 @@ pub fn render_properties_panel(
             let prompt_seed = if field.read_only || next.is_some() {
                 None
             } else {
-                field.value.prompt_seed()
+                field.value.prompt_seed(unit)
             };
             let interactive = next.is_some() || prompt_seed.is_some();
 
@@ -369,8 +386,24 @@ mod tests {
     #[test]
     fn property_value_formats_mm_and_mils_and_cycles() {
         let len = PropertyValue::NumberMm(2.54);
-        assert_eq!(len.display(false), "2.540 mm");
-        assert_eq!(len.display(true), "100.00 mil");
+        assert_eq!(len.display(crate::engine::LengthUnit::Mm), "2.54 mm");
+        assert_eq!(len.display(crate::engine::LengthUnit::Mil), "100 mil");
+        assert_eq!(len.display(crate::engine::LengthUnit::In), "0.1 in");
+
+        // Exact nm round-trip precision for non-round inch/mil values (e.g. 0.2 mm).
+        let narrow = PropertyValue::NumberMm(0.2);
+        assert_eq!(narrow.display(crate::engine::LengthUnit::Mm), "0.2 mm");
+        assert_eq!(narrow.display(crate::engine::LengthUnit::Mil), "7.87402 mil");
+        assert_eq!(narrow.display(crate::engine::LengthUnit::In), "0.00787402 in");
+        for unit in [
+            crate::engine::LengthUnit::Mm,
+            crate::engine::LengthUnit::Mil,
+            crate::engine::LengthUnit::In,
+        ] {
+            let seed = narrow.prompt_seed(unit).unwrap();
+            let parsed = crate::engine::length_in(&seed, unit).unwrap();
+            assert!((parsed - 0.2).abs() < 1e-6, "round-trip failed for {unit:?}: {seed} -> {parsed}");
+        }
 
         let rot = PropertyValue::AngleDeg(270.0);
         assert_eq!(rot.next_value(), Some(PropertyValue::AngleDeg(0.0)));
@@ -387,14 +420,22 @@ mod tests {
             })
         );
         assert_eq!(
-            PropertyValue::Text("10k".into()).prompt_seed(),
+            PropertyValue::Text("10k".into()).prompt_seed(crate::engine::LengthUnit::Mil),
             Some("10k".into())
         );
         assert_eq!(
-            PropertyValue::NumberMm(2.54).prompt_seed(),
-            Some("2.540".into())
+            PropertyValue::NumberMm(2.54).prompt_seed(crate::engine::LengthUnit::Mm),
+            Some("2.54".into())
         );
-        assert_eq!(PropertyValue::Bool(true).prompt_seed(), None);
+        assert_eq!(
+            PropertyValue::NumberMm(2.54).prompt_seed(crate::engine::LengthUnit::Mil),
+            Some("100".into())
+        );
+        assert_eq!(
+            PropertyValue::NumberMm(2.54).prompt_seed(crate::engine::LengthUnit::In),
+            Some("0.1".into())
+        );
+        assert_eq!(PropertyValue::Bool(true).prompt_seed(crate::engine::LengthUnit::Mm), None);
     }
 
     #[test]

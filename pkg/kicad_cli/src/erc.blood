@@ -53,6 +53,13 @@ priv fn has_table(dir: str) -> bool needs { std.sys.Fs } {
 /// Keep the user directory as the write destination even before the first table exists.
 pub fn user_library_home() -> eeschema.erc.LibraryHome needs { std.sys.Env, std.sys.Fs } { home_with("", false) }
 
+/// KiCad's own files in the runtime folder `root`. On a Mac that is the app's Contents, or a release with the app in it.
+pub fn share_of(root: str) -> str needs { std.sys.Fs } {
+    if !std.os.macos() { return "$root/share/kicad" }
+    let app = "$root/KiCad.app/Contents/SharedSupport"
+    if std.sys.Fs.exists(app) ?? false { app } else { "$root/SharedSupport" }
+}
+
 priv fn home_with(packaged: str, stock_fallback: bool = true) -> eeschema.erc.LibraryHome needs { std.sys.Env, std.sys.Fs } {
     let home = std.sys.Env.var("HOME") ?? (std.sys.Env.var("USERPROFILE") ?? ".")
     let root = if std.os.windows() { std.sys.Env.var("APPDATA") ?? "$home/AppData/Roaming" }
@@ -63,11 +70,12 @@ priv fn home_with(packaged: str, stock_fallback: bool = true) -> eeschema.erc.Li
         let programs = std.sys.Env.var("ProgramFiles") ?? "C:/Program Files"
         "$programs/KiCad/10.99"
     } else if std.os.macos() { "/Applications/KiCad/KiCad.app/Contents" } else { "/usr" })
-    let data = if !packaged.is_empty() { packaged.clone() } else if std.os.macos() { "$runtime/SharedSupport" } else { "$runtime/share/kicad" }
+    let data = if !packaged.is_empty() { packaged.clone() } else { share_of(runtime) }
     let stock = kicad_cli.paths.portable(std.sys.Env.var("KICAD_STOCK_DATA_HOME") ?? data)
     let tables = "$config/10.99"
     if stock_fallback && !has_table(tables) && has_table("$stock/template") { tables = "$stock/template" }
     let h = eeschema.erc.LibraryHome.new(tables, stock)
+    h.personal_fields = personal_fields(std.sys.Fs.read_text("$config/10.99/kicad_common.json") ?? "")
     for key in ["KICAD10_SYMBOL_DIR","KICAD10_FOOTPRINT_DIR","KICAD10_TEMPLATE_DIR"] {
         if std.sys.Env.var(key) is .Some(v) { h.vars.insert(key.clone(), kicad_cli.paths.portable(v)) }
     }
@@ -101,6 +109,7 @@ pub fn check_design(
             eeschema.erc.Settings.new()
         } }
     }
+    add_fields(mut settings, home.personal_fields)
     settings.shown_in = unit.clone()
     for pair in defines { settings.text_vars.insert(pair.0.clone(), pair.1.clone()) }
     let screens = eeschema.erc.load_screens_with_settings(path, texts, settings)?
@@ -268,18 +277,32 @@ test "the library folders packaged with a program are beside it or one folder up
     assert folders_beside("blood-kicad-cli").is_empty()
 }
 
+test "KiCad's own files are found in a runtime folder" {
+    provide { std.sys.MemFs } {
+        let plain = if std.os.macos() { "/run/SharedSupport" } else { "/run/share/kicad" }
+        assert share_of("/run") == plain
+        std.sys.Fs.make_dir_all("/run/KiCad.app/Contents/SharedSupport/template")?
+        std.sys.write_text("/run/KiCad.app/Contents/SharedSupport/template/sym-lib-table", "(sym_lib_table)")?
+        assert share_of("/run") == (if std.os.macos() { "/run/KiCad.app/Contents/SharedSupport" } else { plain })
+    }
+}
+
 test "a person without library tables gets KiCad's" {
+    // Where each system keeps KiCad's files and the person's.
+    let (stock, own) = if std.os.macos() { ("/Applications/KiCad/KiCad.app/Contents/SharedSupport/template", "./Library/Preferences/kicad/10.99") }
+        else if std.os.windows() { ("C:/Program Files/KiCad/10.99/share/kicad/template", "./AppData/Roaming/kicad/10.99") }
+        else { ("/usr/share/kicad/template", "./.config/kicad/10.99") }
     provide { std.sys.MemFs(), std.sys.Env.Empty } {
-        std.sys.Fs.make_dir_all("/usr/share/kicad/template")?
-        std.sys.write_text("/usr/share/kicad/template/sym-lib-table", "(sym_lib_table)")?
-        std.sys.write_text("/usr/share/kicad/template/fp-lib-table", "(fp_lib_table)")?
-        assert library_home().config == "/usr/share/kicad/template"
-        std.sys.Fs.make_dir_all("./.config/kicad/10.99")?
-        std.sys.write_text("./.config/kicad/10.99/sym-lib-table", "(sym_lib_table)")?
+        std.sys.Fs.make_dir_all(stock)?
+        std.sys.write_text("$stock/sym-lib-table", "(sym_lib_table)")?
+        std.sys.write_text("$stock/fp-lib-table", "(fp_lib_table)")?
+        assert library_home().config == stock
+        std.sys.Fs.make_dir_all(own)?
+        std.sys.write_text("$own/sym-lib-table", "(sym_lib_table)")?
         let home = library_home()
-        assert home.config == "./.config/kicad/10.99"
-        assert global_table(home, "sym-lib-table") == "./.config/kicad/10.99/sym-lib-table"
-        assert global_table(home, "fp-lib-table") == "/usr/share/kicad/template/fp-lib-table"
+        assert home.config == own
+        assert global_table(home, "sym-lib-table") == "$own/sym-lib-table"
+        assert global_table(home, "fp-lib-table") == "$stock/fp-lib-table"
         assert lacks_libraries(home).is_empty()
     }
 }

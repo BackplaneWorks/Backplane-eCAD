@@ -46,8 +46,10 @@ pub fn touches(edit: &Edit) -> (Vec<u64>, Vec<XY>) {
         Edit::Move { ids, .. }
         | Edit::MovePad { ids, .. }
         | Edit::Drag { ids, .. }
+        | Edit::DragFree { ids, .. }
         | Edit::DragTurned { ids, .. }
         | Edit::DragTrack { ids, .. }
+        | Edit::SpreadTracks { ids, .. }
         | Edit::Duplicate { ids, .. }
         | Edit::Rotate { ids, .. }
         | Edit::Flip { ids, .. }
@@ -59,6 +61,10 @@ pub fn touches(edit: &Edit) -> (Vec<u64>, Vec<XY>) {
         | Edit::Mend { ids, .. }
         | Edit::Outset { ids, .. }
         | Edit::StackFrom { ids }
+        | Edit::LeaveOut { ids }
+        | Edit::GiveBack { ids }
+        | Edit::Rebuild { ids }
+        | Edit::Retune { ids, .. }
         | Edit::TidyDrawings { ids, .. }
         | Edit::Convert { ids, .. }
         | Edit::CutCorners { ids, .. }
@@ -97,14 +103,15 @@ pub fn touches(edit: &Edit) -> (Vec<u64>, Vec<XY>) {
         Edit::Route { legs, vias, .. } => {
             (vec![], legs.iter().flat_map(|l| l.points.iter().copied()).chain(vias.iter().copied()).collect())
         }
-        Edit::Reshape { id, points } | Edit::CutZone { id, points } => (vec![*id], points.clone()),
+        Edit::CutZone { id, points } => (vec![*id], points.clone()),
         Edit::CopyZone { id, points, .. } => (vec![*id], points.clone().unwrap_or_default()),
-        Edit::ReshapePair { ids, points } => (ids.to_vec(), points.concat()),
+        Edit::Tune { track, .. } => (vec![*track], vec![]),
         Edit::RoutePair { halves, .. } => {
             let all = halves.iter().flat_map(|h| h.legs.iter().flat_map(|l| l.points.iter().copied()).chain(h.vias.iter().copied()));
             (vec![], all.collect())
         }
         Edit::Stack { stack, ids, .. } => (ids.clone(), stack.hops.clone()),
+        Edit::Stitching { area, ids, .. } => (ids.clone(), area.outline.clone()),
         Edit::Dimension { shape, .. } => (vec![], shape.grips()),
         Edit::Graphic { shape, .. } => (
             vec![],
@@ -124,7 +131,7 @@ pub fn touches(edit: &Edit) -> (Vec<u64>, Vec<XY>) {
 /// The area of an edit: what it draws and, for a move, where the items are and where they go.
 pub fn area(edit: &Edit, items: Option<Rect>) -> Option<Rect> {
     let mut out = items;
-    if let (Some(r), Edit::Move { delta: d, .. } | Edit::Drag { delta: d, .. } | Edit::DragTurned { delta: d, .. } | Edit::Duplicate { delta: d, .. }) =
+    if let (Some(r), Edit::Move { delta: d, .. } | Edit::Drag { delta: d, .. } | Edit::DragFree { delta: d, .. } | Edit::DragTurned { delta: d, .. } | Edit::Duplicate { delta: d, .. }) =
         (items, edit)
     {
         out = Some(union(r, [r[0] + d[0], r[1] + d[1], r[2] + d[0], r[3] + d[1]]));

@@ -575,6 +575,8 @@ priv fn prepare_item(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx: 
     let worst = sway
     if r.is_some() { sway += b.setup.max_error + 500 + z.min_thickness }
     let job = blank_job(b, idx, id, gap, worst)
+    job.neck = b.setup.connection
+    if r is .Some(rules) { if pcbnew.rules.find(rules, b, .Connection, id, pcbnew.geom.NONE, idx.layer_id).min is .Some(v) { job.neck = v } }
     let area = pcbnew.geom.span_box(b.geo, z.area)
     let same_net: Vec<u64> = []
     // Clearances inside the query box but beyond the apron of the zone.
@@ -690,10 +692,12 @@ priv fn prepare_item(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx: 
             // One well inside a cutout of this zone, or around it, is as far off as the edge of the cutout.
             if sway > 0 && (z.outline.len() > 1 || other.outline.len() > 1) && pcbnew.polygon.stands_in_cutout(outlines(z), outlines(other), sway) { continue }
             if sway > 0 && other.area.len > 0 && pcbnew.geom.gap(b.geo, z.area, other.area, sway).d <= sway.to_f64() {
-                // buildTiledFill extends the working area beside all higher zones. Teardrops
-                // already cut the first fill, so finishTiledFill skips them when pruning again.
-                for path in outlines(other) { job.higher.push(path.clone()) }
-                if !other.teardrop { job.pruned_twice = true }
+                // buildTiledFill extends the working area beside higher zones. Teardrops cut the
+                // first fill already, so since 17.4 they neither extend it nor prune it again.
+                if !other.teardrop {
+                    for path in outlines(other) { job.higher.push(path.clone()) }
+                    job.pruned_twice = true
+                }
                 if !other.teardrop && pcbnew.geom.gap(b.geo, z.area, other.area, clearance).d > clearance.to_f64() {
                     let poured = if winners[it.sub] is .Some(rings) { rings.clone() } else { outlines(other) }
                     job.beside.push(pcbnew.polygon.Obstacle { rings: move poured, gap: clearance, late: true })
@@ -761,6 +765,13 @@ priv fn prepare_item(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx: 
         let bore = if !bored { 0 } else if it.machined_hole != pcbnew.board.NONE { b.geo.prims[it.machined_hole].r } else { it.hr }
         // A bored pad loses its zone, and a via keeps only out of its bore.
         if bored && it.kind == .Pad { same = false }
+        // KiCad takes the bore of any via out of a hatch with the zone's own clearance as well, before the
+        // rings go in, so the ring of a pad beside it may run over that.
+        if bored && it.kind == .Via && z.hatch_mode {
+            let wide = pcbnew.polygon.Zone { outline: [], max_error: job.max_error, half_steps: job.half_steps }
+            stroke(mut wide, it.at, it.at, bore + (owner.clearance ?? 0), 8)
+            job.thermals.push(pcbnew.polygon.Thermal { center: pt(it.at), radius: bore, gap: owner.clearance ?? 0, width: 0, knockout: move wide.obstacles })
+        }
         let connect = z.connect
         // Unused rings are gone from this layer unless a zone or a trace needs them.
         if on_layer && conditional(b, i, idx.layer_id) {
@@ -814,6 +825,7 @@ priv fn prepare_item(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx: 
                 if bored { stroke(mut job, it.at, it.at, bore + std.num.max(hole, 0) + extra, 8) }
             }
             if it.kind == .Via && z.hatch_mode {
+                if bored { continue }
                 hatch_via(mut job, b, r, idx, id, i)
                 continue
             }
@@ -852,9 +864,7 @@ priv fn prepare_item(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx: 
                     width = std.num.min(width, std.num.min(pad.size.x,pad.size.y))
                     if width < z.min_thickness { width = 0 }
                     let spoke_deg = if pad.thermal_angle >= 0.0 { pad.thermal_angle } else if pad.shape == .Circle { 45.0 } else { 0.0 }
-                    // KiCad builds a round pad's spokes upright and turns them
-                    // the other way.
-                    let angle_rad = (if round_pad { -spoke_deg - it.deg } else { spoke_deg - it.deg }) * 0.017453292519943295
+                    let angle_rad = (spoke_deg - it.deg) * 0.017453292519943295
                     // A pad that does not reach the zone has no relief in it.
                     let off = pcbnew.geom.gap(b.geo, z.area, shape, z.min_thickness).d
                     if off > z.min_thickness.to_f64() { continue }
@@ -887,6 +897,12 @@ priv fn prepare_item(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx: 
                         drawn = pcbnew.polygon.drawn_spokes(lines, bare.obstacles, relief.obstacles, width, z.min_thickness, job.half_steps, job.max_error)
                         if drawn.is_empty() { width = 0 }
                     }
+                    let edge: Vec<pcbnew.polygon.Point> = []
+                    if width > 0 && drawn.is_empty() {
+                        let relief = pcbnew.polygon.Zone { outline: [], max_error: job.max_error, half_steps: job.half_steps }
+                        exclude_pad(mut relief, b, it, shape, thermal_gap + b.setup.max_error)
+                        edge = pcbnew.polygon.main_outline(relief.obstacles, job.half_steps, job.max_error)
+                    }
                     let ring = pcbnew.polygon.Zone { outline: [], max_error: job.max_error, half_steps: job.half_steps }
                     if z.hatch_mode && !round_pad && width > 0 { exclude_pad(mut ring, b, it, shape, thermal_gap + width) }
                     relieved.push((i, thermal_gap))
@@ -895,6 +911,7 @@ priv fn prepare_item(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx: 
                         gap: thermal_gap, width,
                         half: if round_pad { pcbnew.polygon.point(0, 0) } else { half },
                         turn_rad: turn,
+                        edge: move edge,
                         knockout: move cut.obstacles,
                         ring: move ring.obstacles,
                         beside: move own,
@@ -2187,24 +2204,24 @@ pub fn refill_rebuilt(board: pcbnew.board.Board, project: str, dru: str) -> Opti
         }
     }
     let left: Vec<pcbnew.teardrops.Drop> = []
-    for k in 0..drops.len() { if kept.contains(items[k]) { left.push(drops[k].clone()) } }
+    let own: Vec<u64> = []
+    for k in 0..drops.len() { if kept.contains(items[k]) { left.push(drops[k].clone()); own.push(items[k]) } }
     pcbnew.teardrops.rank(mut left)
-    let at: Map<str, u64> = Map.new()
-    for k in 0..drops.len() { at.insert(drops[k].uuid.clone(), items[k]) }
+    let work: Vec<u64> = []
+    for k in 0..left.len() { work.push(k) }
     let layers: Vec<u64> = []
     for d in left { if layers.is_empty() || layers[layers.len() - 1] != d.layer { layers.push(d.layer) } }
     let clip = build_board_clip(bare)
     let indices = std.tasks.par_map_dynamic(layers, 1, |lid: u64| -> Index { index_with_clip(bare, lid, clip) })
-    let fills = std.tasks.par_map_dynamic(left, 16, |d: pcbnew.teardrops.Drop| -> DropFill {
+    let fills = std.tasks.par_map_dynamic(work, 16, |k: u64| -> DropFill {
+        let d = left[k].clone()
         let slot: u64 = 0
         while layers[slot] != d.layer { slot += 1 }
         let winners: Vec<Option<Vec<Vec<pcbnew.polygon.Point>>>> = []
         for _ in bare.zones { winners.push(.None) }
         let pours: Vec<pcbnew.zone_io.Pour> = []
-        if at.lookup(d.uuid) is .Some(id) {
-            if prepare_item(bare, .Some(r.clone()), indices[slot], id, mut winners, .None) is .Some(job) { pours = pcbnew.zone_io.fracture(in_regions(bare, d.layer, pcbnew.polygon.fill(job))) }
-        }
-        DropFill { drop: d.clone(), pours: move pours }
+        if prepare_item(bare, .Some(r.clone()), indices[slot], own[k], mut winners, .None) is .Some(job) { pours = pcbnew.zone_io.fracture(in_regions(bare, d.layer, pcbnew.polygon.fill(job))) }
+        DropFill { drop: move d, pours: move pours }
     })
     let poured = finished(all.done, all.gone)
     // With no regular pours the freshly made teardrops can still keep rings.

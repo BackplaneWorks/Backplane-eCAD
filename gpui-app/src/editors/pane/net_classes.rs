@@ -73,6 +73,9 @@ impl KicadBloodPane {
         let (sheet, filter) = self.picked()?;
         let (tools, mut pick) = sheet.picking(filter);
         let ids = tools.asked(&mut pick);
+        if !ids.is_empty() && self.mode() == EditorMode::Schematic && self.after_names(live_probe::Later::NetClass) {
+            return Ok(());
+        }
         let sheet = self.sheet()?;
         let mut names = BTreeSet::new();
         for id in ids {

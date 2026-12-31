@@ -23,10 +23,11 @@ use super::arc_draw::{self, ArcDraw};
 use super::arc_edit::ArcEdit;
 use super::line_modes::Lines;
 use super::track_corners::Corners;
-use super::tools::{Becomes, Helper, PutOn, Edit, GraphicKind, Plate, Keepout, LabelKind, Lead, Mirror, Mode, Mods, Picker, Start, Starts, Tools, elbow45};
+use super::tools::{Becomes, Helper, PutOn, Edit, GraphicKind, Plate, Keepout, LabelKind, Lead, Mirror, Mode, Mods, Picker, Start, Starts, Tools, ViaSpans, elbow45};
 use crate::canvas::{self, Rect, Scene, Viewport, XY};
-use crate::editors::tune::Tuned;
+use crate::editors::tune::{self, Tuned};
 use crate::editors::pair::{PairLead, PairLeg, PairStart, Two};
+use crate::engine::LengthUnit;
 use crate::engine::{BoardUpdate, Child, Document, FILL_STALE, is_pad, is_sheet_field, LayerInfo, Numbering, Loose, Pivot, dimensions, Report, Unrouted, agents::{self, Claim}};
 use crate::coedit::{ActorPresence, HUMAN_ACTOR_ID, actor_color_rgb};
 use crate::ipc::{Address, IpcBridge, IpcClient, IpcCommand, IpcEnvelope};
@@ -57,8 +58,11 @@ mod edit_in_library;
 pub mod comment;
 #[path = "pane/events.rs"]
 mod events;
+mod host_events;
 /// Files that someone else changes while they are open.
 mod watch;
+/// Further windows of the system, with panes of their own.
+pub mod windows;
 #[path = "pane/graphics.rs"]
 pub mod graphics;
 #[path = "pane/change_footprint.rs"]
@@ -77,13 +81,23 @@ mod pin_library;
 mod sheet_clipboard;
 #[path = "pane/routing.rs"]
 mod routing;
+#[path = "pane/spread.rs"]
+mod spread;
 
 mod retrack;
 mod unseen;
 mod net_tree;
 pub use routing::Sort as ViaSort;
+#[cfg(test)]
+#[path = "pane/board_setup_window_tests.rs"]
+mod board_setup_window_tests;
+#[cfg(test)]
+#[path = "pane/rule_matches_window_tests.rs"]
+mod rule_matches_window_tests;
 #[path = "pane/bulk.rs"]
 mod bulk;
+#[path = "pane/schematic_setup.rs"]
+mod schematic_setup;
 #[path = "pane/multichannel.rs"]
 mod multichannel;
 #[path = "pane/symbol_fields.rs"]
@@ -112,11 +126,35 @@ mod hotkeys_help;
 mod export_footprints;
 mod export_symbols;
 mod characteristics_table;
+mod board_structure;
 mod microwave;
+mod remote_symbols;
+mod team_library;
+mod net_chain_edit;
+mod footprint_wizard;
+mod api_plugins;
+mod embedded_files;
+#[path = "pane/table_select.rs"]
+mod table_select;
+#[path = "pane/models_3d_embed.rs"]
+mod models_3d_embed;
+#[path = "pane/load_board_fp.rs"]
+mod load_board_fp;
+#[path = "pane/board_bom_fields.rs"]
+mod board_bom_fields;
 mod net_chain_highlight;
+mod terminal_pad;
 mod sim_exclusions;
+mod geometric_constraints;
+mod smart_guides;
+mod snap_inference;
+mod snap_resolver;
+mod sub_grids;
+mod constraint_solver;
 mod op_overlay;
 mod repair_board;
+#[path = "pane/rule_matches.rs"]
+mod rule_matches;
 #[path = "pane/resolution.rs"]
 mod resolution;
 #[path = "pane/em_sim.rs"]
@@ -151,8 +189,8 @@ mod corner_modes;
 mod custom_sizes;
 #[path = "pane/line_width.rs"]
 mod line_width;
-#[path = "pane/tune_steps.rs"]
-mod tune_steps;
+#[path = "pane/sketch_route.rs"]
+mod sketch_route;
 #[path = "pane/finish_route.rs"]
 pub(crate) mod finish_route;
 #[path = "pane/history.rs"]
@@ -169,6 +207,7 @@ mod origins;
 pub(super) mod hidden_nets;
 #[path = "pane/mirror_axis.rs"]
 mod mirror_axis;
+mod interactive_offset;
 mod by_reference;
 mod increment;
 #[cfg(all(test, target_os = "linux"))]
@@ -182,6 +221,8 @@ mod show_frame;
 pub mod live_probe;
 #[path = "pane/revert.rs"]
 mod revert;
+#[path = "pane/upgrade_format.rs"]
+mod upgrade_format;
 #[path = "pane/saving.rs"]
 mod saving;
 #[cfg(test)]
@@ -196,10 +237,31 @@ mod transactions;
 mod idf;
 #[path = "pane/plan.rs"]
 mod plan;
+#[path = "pane/help_links.rs"]
+mod help_links;
+#[path = "pane/local_history.rs"]
+mod local_history;
+#[path = "pane/rescue_autosave.rs"]
+mod rescue_autosave;
+#[path = "pane/version_control.rs"]
+mod version_control;
+#[path = "pane/choices.rs"]
+mod choices;
+#[path = "pane/kept_router.rs"]
+mod kept_router;
+#[path = "pane/first_key.rs"]
+mod first_key;
+#[path = "pane/search_rows.rs"]
+mod search_rows;
+#[path = "pane/search_panel.rs"]
+mod search_panel;
 #[path = "pane/review_ipc.rs"]
 mod review_ipc;
 #[path = "tool_options.rs"]
 mod tool_options;
+pub(super) fn shown_length(mm: f64, unit: LengthUnit) -> String {
+    tool_options::shown(mm, unit)
+}
 use tool_options::Opt;
 
 pub struct Options {
@@ -215,6 +277,8 @@ pub struct Options {
 
 /// What stands out: items by id, and nets by `canvas::net_key`.
 type Lit = (HashSet<u64>, HashSet<u64>);
+/// What was asked to stand out: nets by name, or items. It is the same before and after the names on a sheet are known.
+type LitFor = (std::collections::BTreeSet<String>, std::collections::BTreeSet<u64>);
 
 /// One open document and everything the person has set on it.
 struct Sheet {
@@ -235,8 +299,17 @@ struct Sheet {
     bright: Vec<u64>,
     /// Net highlight history for `toggleNetHighlight` / `toggleLastNetHighlight` / `clearHighlight`.
     highlight_mem: bulk::HighlightMemory,
+    /// Structured active/current/last schematic highlight history (bus keys, parent buses, chain state).
+    sch_highlight: net_chain_highlight::SchHighlightHistory,
     /// Active highlighted net chain name (`pcbnew.EditorControl.highlightNetChain`).
     highlighted_net_chain: Option<String>,
+    /// Active highlighted schematic connection (`eeschema.EditorControl.highlightNet`).
+    highlighted_sch_conn: Option<String>,
+    /// Whether repeated schematic highlight toggles bus members (`m_highlightBusMembers`).
+    highlight_bus_members: bool,
+    /// These nets are to stand out as soon as the names on the sheet are known.
+    lit_later: Option<Vec<String>>,
+    lit_for: LitFor,
     /// Cached `LAYER_EXCLUDED_FROM_SIM` overlay markers (`eeschema.EditorControl.markSimExclusions`).
     sim_exclusions: sim_exclusions::SimExclusionCache,
     /// The selection last published, and its area, so a mouse move does not measure it again.
@@ -267,9 +340,11 @@ struct Sheet {
     unrouted: Vec<Unrouted>,
     carried: Option<(u64, Vec<u64>, Vec<Loose>)>,
     /// Move delta (`tools.carried()`) at which `pcbnew.Control.hideDynamicRatsnest` hid carried lines.
+    /// Sketch Route while it is in hand.
+    sketch: Option<sketch_route::Sketch>,
     dynamic_ratsnest_hidden: Option<XY>,
     /// The revision and the item that the tools' figure was read from.
-    figured: Option<(u64, u64)>,
+    figured: Option<(u64, u64, usize)>,
     /// What the tools' ghost was drawn from.
     ghosted: Vec<Edit>,
     /// What is being pasted, with the numbers its parts will have.
@@ -284,6 +359,7 @@ struct Sheet {
     /// The nets being drawn, and what stood out before.
     lit: Option<(Vec<String>, Lit)>,
     /// Pads and pins a caller pointed out. Apart from the selection, so that no key edits their part.
+    construction: Option<board_structure::Drawing>,
     children: Vec<Child>,
     /// The routing plan beside the board, and what of the board it was last checked against.
     plan: crate::plan::PlanFile,
@@ -334,8 +410,11 @@ struct Pick<'a> {
     scene: &'a Scene,
     filter: &'a ui::SelectionFilterState,
     tolerance: f64,
+    /// Visible canvas size in board mm, for KiCad's oversized-footprint last-resort penalty.
+    view_mm: Option<XY>,
     /// How far from the pointer a track looks for copper to join: a step of the grid, as in KiCad.
     grid: f64,
+    unit: LengthUnit,
     entered_group: Option<u64>,
     entered_members: Option<std::collections::HashSet<u64>>,
     error: Option<String>,
@@ -376,10 +455,22 @@ impl Pick<'_> {
         // As in KiCad a click takes the pad of a locked footprint, which stays where it is.
         // Scope check runs before the pad exception so an outside footprint's pad cannot hide a member underneath.
         let pads = self.filter.allows_kind("pad", false);
-        self.ok(found)
+        let filtered: Vec<u64> = self
+            .ok(found)
             .into_iter()
             .filter(|&id| self.in_entered_scope(id) && (pads && is_pad(id) || self.allowed(id)))
-            .collect()
+            .collect();
+        if !filtered.is_empty() {
+            let ranked = self.doc.prefer_active_layer_hits(
+                &filtered,
+                at,
+                self.tolerance,
+                self.view_mm,
+                self.scene,
+            );
+            return self.ok(ranked);
+        }
+        filtered
     }
     /// The free ends at `at`, or as close to `raw` as the pointer reaches: the one on the grid point first,
     /// then the nearest.
@@ -407,11 +498,14 @@ impl Pick<'_> {
     /// What a track may join, as the board is shown.
     fn reach(&self, to_via: bool) -> crate::engine::Joining {
         let dimmed = self.scene.high_contrast != crate::canvas::HighContrastMode::Normal;
-        crate::engine::Joining { step: self.grid, to_via, hidden: self.scene.hidden.iter().copied().collect(), dimmed }
+        crate::engine::Joining { step: self.grid, to_via, hidden: self.scene.hidden.iter().copied().collect(), dimmed, ..Default::default() }
     }
 }
 
 impl Picker for Pick<'_> {
+    fn table_cell_range(&self, a: u64, b: u64) -> Option<Vec<u64>> {
+        self.doc.table_cell_range(a, b)
+    }
     fn loose_end(&mut self, item: u64, raw: XY, at: XY) -> Option<(XY, Starts)> {
         // The end of a pin goes by its symbol.
         let item = self.doc.owner(item).unwrap_or(item);
@@ -458,8 +552,10 @@ impl Picker for Pick<'_> {
         }
         out
     }
-    fn route_start(&mut self, raw: XY, at: XY, layer: &str) -> Option<Start> {
-        match self.doc.route_start_on(raw, Some(at), layer, self.reach(false)) {
+    fn route_start(&mut self, raw: XY, at: XY, layer: &str, way: super::tools::Way) -> Option<Start> {
+        let mut reach = self.reach(false);
+        reach.free = way == super::tools::Way::Free;
+        match self.doc.route_start_on(raw, Some(at), layer, reach) {
             Ok(start) => Some(start),
             Err(e) => {
                 self.error = Some(e);
@@ -471,16 +567,30 @@ impl Picker for Pick<'_> {
         // Over copper of its own net it is pulled there; elsewhere it keeps to the grid.
         let r = &tools.rules;
         let sizes = [tools.track_width(), r.via_size, r.via_drill];
-        let reach = self.reach(tools.to_via);
+        let mut reach = self.reach(tools.to_via);
+        (reach.aside, reach.span) = (tools.via_ahead.is_some(), tools.via_ahead.clone().flatten());
+        (reach.square_pads, reach.at_start) = (tools.square_pads, tools.at_start());
         let layer = tools.leg_layer().to_owned();
         match self.doc.route_lead(&tools.net, &layer, sizes, from, to, raw, tools.bend(straight_first), tools.way, reach) {
             Ok(lead) => lead,
             Err(e) => {
                 self.error = Some(e);
-                let (points, arc) = tools.bend(straight_first).trace(from, to);
-                Lead { points, arc, ..Lead::default() }
+                let (points, arcs) = tools.bend(straight_first).trace(from, to);
+                Lead { points, arcs, ..Lead::default() }
             }
         }
+    }
+    fn spread_start(&mut self, raw: XY, at: XY) -> Option<(u64, XY)> {
+        let found = self.doc.hits_seen(raw, self.tolerance, self.scene);
+        let found = self.ok(found);
+        let root = found.into_iter().find(|id| self.doc.kind(*id).is_ok_and(|k| k.0 == "track"))?;
+        // Where the grid crosses it, as a drag takes hold of it.
+        let from = self.doc.grab_point(&[root], raw, at);
+        Some((root, self.ok(from)))
+    }
+    fn spread_lead(&mut self, root: u64, ids: &[u64], from: XY, to: XY, distance: f64) -> Option<crate::engine::Dragged> {
+        let lead = self.doc.spread_lead(root, ids, from, to, distance);
+        lead.map_err(|e| self.error = Some(e)).ok()
     }
     fn recut_lead(&mut self, raw: XY, how: super::recut::Recut) -> Option<super::recut::Lead> {
         let found = self.doc.hits_seen(raw, self.tolerance, self.scene);
@@ -493,8 +603,15 @@ impl Picker for Pick<'_> {
         let found = self.doc.hits_seen(at, self.tolerance, self.scene);
         self.ok(found).into_iter().find_map(|id| {
             let kind = self.doc.kind(id);
-            if self.ok(kind).0 != "graphic" {
-                return None;
+            match self.ok(kind).0.as_str() {
+                "footprint" => {
+                    let curves = self.doc.footprint_curves(id, layer);
+                    let distance = |s: &arc_draw::Seed| (s.at[0] - at[0]).hypot(s.at[1] - at[1]);
+                    return self.ok(curves).iter().filter_map(|f| arc_draw::Seed::on(f, at, self.tolerance))
+                        .min_by(|a, b| distance(a).total_cmp(&distance(b)));
+                }
+                "graphic" => {}
+                _ => return None,
             }
             let drawn = self.doc.figure(id);
             let drawn = self.ok(drawn).filter(|d| layer.is_empty() || d.layer == layer)?;
@@ -518,17 +635,26 @@ impl Picker for Pick<'_> {
         let edit = bulk::match_properties::edit(self.doc, source, to, on);
         self.ok(edit.map(Some))
     }
-    fn tune_lead(&mut self, tools: &Tools, raw: XY) -> Option<Tuned> {
-        match self.doc.tune_lead(raw, &tools.layer, self.tolerance, &tools.tune) {
-            Ok(tuned) => tuned,
-            Err(e) => {
-                self.error = Some(e);
-                None
-            }
-        }
+    fn tune_start(&mut self, tools: &Tools, raw: XY) -> Option<Tuned> {
+        let found = self.doc.tune_start(raw, &tools.layer, self.tolerance, &tools.tune);
+        self.ok(found)
+    }
+    fn tune_lead(&mut self, tools: &Tools, start: &Tuned, raw: XY) -> Option<Tuned> {
+        let found = self.doc.tune_lead(start, raw, &tools.tune);
+        self.ok(found.map(Some))
+    }
+    fn retune_lead(&mut self, ids: &[u64], pattern: &str) -> Option<Tuned> {
+        let found = self.doc.retune_lead(ids, pattern);
+        self.ok(found.map(Some))
     }
     fn sizes_on(&mut self, net: &str, mate: Option<&str>, layer: &str, at: XY) -> Option<crate::engine::Ruled> {
         self.doc.sizes_on(net, mate, layer, at).unwrap_or_else(|e| {
+            self.error = Some(e);
+            None
+        })
+    }
+    fn via_sizes(&mut self, net: &str, layer: &str, at: XY, span: &super::tools::Span) -> Option<[f64; 2]> {
+        self.doc.via_sizes(net, layer, at, span).unwrap_or_else(|e| {
             self.error = Some(e);
             None
         })
@@ -562,13 +688,21 @@ impl Picker for Pick<'_> {
         });
         self.doc.check_layer_change(tools.leg_layer(), next, toggle.then_some(&tools.rules.pair), span, at, anchor)
     }
+    fn layer_span(&mut self, tools: &Tools, next: &str, at: XY) -> Result<Option<super::tools::Span>, String> {
+        let r = &tools.rules;
+        self.doc.layer_span(tools.leg_layer(), next, at, tools.via_spans, [(r.via_size, r.via_drill), r.micro])
+    }
     fn via_fits(&mut self, tools: &Tools, at: XY, span: Option<&super::tools::Span>) -> bool {
         // A via dropped alone is checked where it lands.
-        if tools.net.is_empty() || !tools.busy() {
+        if !tools.busy() {
             return true;
         }
         let r = &tools.rules;
-        let fits = self.doc.via_fits(&tools.net, at, [tools.track_width(), r.via_size, r.via_drill], span);
+        let sizes = [tools.track_width(), r.via_size, r.via_drill];
+        let mut fits = self.doc.via_fits(&tools.net, at, sizes, span);
+        if fits == Ok(false) && tools.way == super::tools::Way::Shove {
+            fits = self.doc.via_pushes(&tools.net, at, sizes, span);
+        }
         self.ok(fits)
     }
     fn stack_footing(&mut self, stack: &super::via_stacks::Stack, raw: XY, at: XY) -> Option<crate::engine::via_stacks::Footing> {
@@ -650,6 +784,9 @@ impl Picker for Pick<'_> {
     }
     fn reach(&self) -> f64 {
         self.tolerance
+    }
+    fn unit(&self) -> LengthUnit {
+        self.unit
     }
     fn refuse(&mut self, why: &str) {
         keep_first_error(&mut self.error, || why.into());
@@ -827,7 +964,11 @@ impl Sheet {
         }
         let is_sch = doc.path().extension().is_some_and(|e| e == "kicad_sch");
         let grid_overrides = bulk::GridOverrides::for_mode(if is_sch { EditorMode::Schematic } else { EditorMode::Pcb });
-        let mut sheet = Self { unrouted, carried: None, dynamic_ratsnest_hidden: None, figured: None, ghosted: vec![], pasting: None, laid: None, foreseen: None, aim: None, free_ends: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), entered_group: None, bright: vec![], highlight_mem: Default::default(), highlighted_net_chain: None, sim_exclusions: sim_exclusions::SimExclusionCache::default(), held: Default::default(), stale: true, look: true, shown, axis: None, inductor_preview: false, hidden_nets: Default::default(), manual_pair: Some([FRONT, BACK].map(String::from)), joins: None, queue: None, field_sources: None, mirrored: HashMap::new(), others: vec![], children: vec![], plan: Default::default(), planned: None, grid_overrides, net_color_cache: None, custom_markers: false, erc_stamp: None };
+        if is_sch {
+            // Those of a board are the view's own. Edit Grids changes them.
+            (view.fast_grid_1, view.fast_grid_2) = (1.27, 0.635);
+        }
+        let mut sheet = Self { unrouted, sketch: None, carried: None, dynamic_ratsnest_hidden: None, figured: None, ghosted: vec![], pasting: None, laid: None, foreseen: None, aim: None, free_ends: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), entered_group: None, bright: vec![], highlight_mem: Default::default(), sch_highlight: Default::default(), highlighted_net_chain: None, highlighted_sch_conn: None, highlight_bus_members: false, lit_later: None, lit_for: Default::default(), sim_exclusions: sim_exclusions::SimExclusionCache::default(), held: Default::default(), stale: true, look: true, shown, axis: None, inductor_preview: false, hidden_nets: Default::default(), manual_pair: Some([FRONT, BACK].map(String::from)), joins: None, queue: None, field_sources: None, mirrored: HashMap::new(), others: vec![], construction: None, children: vec![], plan: Default::default(), planned: None, grid_overrides, net_color_cache: None, custom_markers: false, erc_stamp: None };
         if is_sch {
             sheet.tools.layer = super::tools::NOTES.into();
             sheet.tools.graphic_width = 0.;
@@ -883,6 +1024,7 @@ impl Sheet {
         self.stale = true;
         self.tools.recut = None;
         self.tools.matching.forget();
+        self.tools.spreading.lead = None;
         // A variable of the project can have changed what a label is called.
         self.free_ends = None;
         let live: std::collections::HashSet<u64> = self.scene.items().iter().map(|i| i.id).chain(self.scene.pieces.iter().map(|p| p.1)).collect();
@@ -1084,10 +1226,10 @@ impl Sheet {
         if let Some((ids, at, free)) = self.tools.to_hold() {
             let at = self.doc.grab_point(&ids, at, self.tools.began()).unwrap_or(at);
             self.tools.grab_at(at);
-            let held = self.doc.hold_track(&ids, at, free, self.tools.alone).and_then(|h| if free && h.is_none() { Err("Only one track or via at a time is dragged at a free angle".into()) } else { Ok(h) });
+            let held = self.doc.hold_track(&ids, at, free, self.tools.alone);
             // Footprints, and vias and tracks together.
             let held = match held {
-                Ok(None) if self.tools.drags() => self.doc.hold_block(&ids, at),
+                Ok(None) if self.tools.drags() => self.doc.hold_block(&ids, at, free),
                 held => held,
             };
             // What cannot be dragged with its tracks is not torn off them either.
@@ -1113,7 +1255,13 @@ impl Sheet {
     }
     fn picking<'a>(&'a mut self, filter: &'a ui::SelectionFilterState) -> (&'a mut Tools, Pick<'a>) {
         let tolerance = 5. / self.view.px_per_mm();
+        let view_mm = self
+            .view
+            .size_px()
+            .map(|wh| wh.map(|n| n / self.view.px_per_mm()));
         let grid = Some(self.view.active_grid_mm()).filter(|g| g.is_finite() && *g > 0.).unwrap_or(tolerance);
+        // The view has it from the status bar.
+        let unit = if self.view.use_inches { LengthUnit::In } else if self.view.mil { LengthUnit::Mil } else { LengthUnit::Mm };
         let entered_group = self
             .entered_group
             .filter(|&gid| self.doc.is_group(gid).unwrap_or(false));
@@ -1123,7 +1271,7 @@ impl Sheet {
                 .ok()
                 .map(|v| v.into_iter().collect())
         });
-        (&mut self.tools, Pick { free_ends: &mut self.free_ends, aim: self.aim.as_ref(), doc: &mut self.doc, scene: &self.scene, filter, tolerance, grid, entered_group, entered_members, error: None })
+        (&mut self.tools, Pick { free_ends: &mut self.free_ends, aim: self.aim.as_ref(), doc: &mut self.doc, scene: &self.scene, filter, tolerance, view_mm, grid, unit, entered_group, entered_members, error: None })
     }
     /// What these turn about, or mirror at.
     fn pivot(&mut self, ids: &[u64], turn: bool) -> Result<Option<XY>, String> {
@@ -1135,32 +1283,37 @@ impl Sheet {
             }
         })
     }
+    /// How far around the pointer the simulator's probe looks.
+    fn probe_reach(&self) -> f64 {
+        (5.0 / self.view.px_per_mm()).max(self.tools.grid * std::f64::consts::SQRT_2)
+    }
     /// Highlight a net; its name again, or `None`, clears it.
     fn highlight(&mut self, net: Option<&str>) -> Result<(), String> {
-        self.highlighted_net_chain = None;
-        match net {
-            Some(net) => {
-                let lit = self.lit_by(&[net.to_owned()])?;
-                self.light(lit);
-            }
-            None => self.light(Default::default()),
-        }
-        Ok(())
+        self.highlight_many(&net.map(str::to_owned).into_iter().collect::<Vec<_>>())
     }
     /// Highlight zero, one, or many nets on the canvas.
     fn highlight_many(&mut self, nets: &[String]) -> Result<(), String> {
         self.highlighted_net_chain = None;
+        self.highlighted_sch_conn = None;
+        self.highlight_bus_members = false;
+        self.lit_for = (nets.iter().cloned().collect(), Default::default());
         if nets.is_empty() {
             self.light(Default::default());
+        } else if self.doc.nets_wanted().is_some() {
+            // What is on them is not known yet: `light_waiting` goes on when it is.
+            self.lit_later = Some(nets.to_vec());
+            return Ok(());
         } else {
             let lit = self.lit_by(nets)?;
             self.light(lit);
         }
+        self.lit_later = None;
         Ok(())
     }
     /// Clear net highlighting and wipe both current and last highlight history (`~`).
     fn clear_highlight(&mut self) -> Result<(), String> {
         self.highlight_mem.clear();
+        self.sch_highlight.clear();
         self.highlight(None)
     }
     /// While a track is drawn its own net stands out, and this waits.
@@ -1268,11 +1421,14 @@ impl Sheet {
     }
     /// The points of the one selected item, unless it is locked.
     fn show_figure(&mut self) -> Result<(), String> {
-        let one = self.tools.selection.first().copied().filter(|_| self.tools.selection.len() == 1);
-        let now = one.map(|id| (self.doc.revision(), id));
+        let ids: Vec<u64> = self.tools.selection.iter().copied().collect();
+        let one = ids.first().copied().filter(|_| ids.len() == 1);
+        let now = ids.first().map(|id| (self.doc.revision(), *id, ids.len()));
         if self.figured != now {
             self.figured = now;
+            let tuning = self.doc.tuning_box(&ids)?.map(|b| (ids[0], crate::engine::Drawn { figure: crate::editors::corners::Figure::Tuning(Box::new(b)), layer: String::new(), width: 0. }));
             let figure = match one {
+                _ if tuning.is_some() => tuning,
                 Some(id) if !self.doc.kind(id)?.1 => self.doc.figure(id)?.map(|f| (id, f)),
                 _ => None,
             };
@@ -1345,6 +1501,7 @@ impl Sheet {
         self.scene.overlay =
             self.tools.preview(&self.scene, self.view.px_per_mm(), &|name| Self::color(layers, name));
         self.scene.overlay.extend(self.sim_exclusions.items().iter().cloned());
+        board_structure::overlay(self);
         let gap = 2. / self.view.px_per_mm();
         self.scene.overlay.extend(self.children.iter().map(|c| {
             let [x, y, r, b] = [c.bounds[0] - gap, c.bounds[1] - gap, c.bounds[2] + gap, c.bounds[3] + gap];
@@ -1362,6 +1519,7 @@ impl Sheet {
         } else {
             self.scene.overlay.extend(self.axis_line());
         }
+        self.scene.overlay.extend(self.sketched());
         self.show_guides()
     }
 }
@@ -1372,6 +1530,12 @@ const CHILD: u32 = 0xffe066ff;
 /// What the one-line prompt is collecting.
 #[derive(Clone, Debug, PartialEq)]
 enum Ask {
+    ChangeSheet(Vec<(String, String, PathBuf)>),
+    Wizard(footprint_wizard::Question),
+    RemoteProvider,
+    Team(Box<team_library::Question>),
+    Chain(net_chain_edit::Question),
+    Structure(Box<board_structure::Form>),
     Label(LabelKind),
     SheetName,
     SheetFile { name: String },
@@ -1392,6 +1556,7 @@ enum Ask {
     /// The file of a board to append, in the same case.
     Board,
     ImportSheet,
+    DrawSheetFromFile,
     Part,
     /// Another footprint for these parts, which go by `names`.
     Footprint { names: String },
@@ -1414,6 +1579,12 @@ enum Ask {
     /// The note of a comment to Backplane. It may have several lines.
     Comment(Box<comment::Draft>),
     PlanSplit { id: String },
+    /// The version of the local history to compare with.
+    Version { of: PathBuf, versions: Vec<local_history::Version> },
+    /// The layer the picked items of the plan go to.
+    PlanLayer { ids: std::collections::BTreeSet<String> },
+    /// A commit message, a branch, a name: what the Version Control panel needs.
+    VersionControl(version_control::Question),
     /// How large the corners become.
     Corner(super::tools::Corner),
     /// The layer a via goes to, from where the cursor was: as pointed at, and on the grid.
@@ -1422,10 +1593,10 @@ enum Ask {
     Stack { routed: Option<(XY, XY)> },
     /// How near counts, or how far around.
     Mend(super::tools::Mend),
+    /// How far apart Spread Tracks moves tracks.
+    SpreadDistance,
     /// Pick a hierarchical sheet to select on the board.
     SelectOnSheet(Vec<(String, String)>),
-    /// Filter current PCB selection by item category or lock state.
-    FilterSelection,
     /// Size prompt for `pcbnew.MicrowaveTool.createGap` / `createStub` / `createStubArc`.
     MicrowaveSize(microwave::MicrowaveKind),
     /// Second prompt (angle in degrees) for `pcbnew.MicrowaveTool.createStubArc`.
@@ -1488,6 +1659,13 @@ impl Prompt {
         let want = if self.typed { self.said(self.value.trim()).to_lowercase() } else { String::new() };
         self.choices.iter().filter(|c| self.said(c).to_lowercase().contains(&want)).collect()
     }
+    /// Whether it may have several lines. Those are shown below its title.
+    fn is_long(&self) -> bool {
+        matches!(&self.ask, Ask::Comment(_)) || matches!(&self.ask, Ask::VersionControl(q) if q.is_long())
+    }
+    fn is_secret(&self) -> bool {
+        matches!(&self.ask, Ask::VersionControl(q) if q.is_secret())
+    }
     /// The net that is typed and not there yet, offered below those that are, as in KiCad.
     fn new_net(&self) -> Option<&str> {
         let takes = match &self.ask {
@@ -1512,8 +1690,8 @@ impl Prompt {
         let found = self.matches();
         let rows = found.len() + usize::from(self.new_net().is_some());
         self.at.filter(|&i| i < rows).or_else(|| found.iter().position(|c| *c == value)).or_else(|| found.iter().position(|c| self.said(c) == self.said(value))).or_else(|| {
-            // A figure is meant as it is typed, whatever it is the beginning of.
-            let figure = matches!(&self.ask, Ask::Option(o) if o.is_size());
+            // A figure, a message or a new name is meant as it is typed, whatever it is the beginning of.
+            let figure = matches!(&self.ask, Ask::Option(o) if o.is_size()) || matches!(&self.ask, Ask::VersionControl(_));
             (self.typed && !figure && !value.is_empty() && rows > 0).then_some(0)
         })
     }
@@ -1941,6 +2119,13 @@ fn cursor_step_start_point(
     }
 }
 
+/// Where a click by key is: right under the mouse, or on the cursor, which keeps to the grid.
+#[derive(Clone, Copy, PartialEq)]
+enum Place {
+    Mouse,
+    Cursor,
+}
+
 /// Compute `(raw, at)` for `common.Control.cursorClick` / `cursorDblClick`:
 /// - Uses the current cursor if set, otherwise viewport center.
 /// - When `keyboard_cursor` is active (e.g. after arrow-key stepping to `X = 5.2` on a `0.2`
@@ -2288,6 +2473,8 @@ fn select_panel_violation(
 }
 
 pub struct KicadBloodPane {
+    /// The file that is read back after it was changed as a whole, and what was done to it.
+    reworked: Option<(PathBuf, String)>,
     options: Options,
     me: WeakEntity<KicadBloodPane>,
     /// The panes beside this one, and the main one's own picture while there are any.
@@ -2309,6 +2496,7 @@ pub struct KicadBloodPane {
     probed: (tabs::Shown, Option<u64>),
     probe_from: Option<(Option<EntityId>, live_probe::ProbeEvent)>,
     probe_clear: Option<live_probe::ProbeEvent>,
+    names: live_probe::Names,
     focus: FocusHandle,
     theme: Theme,
     ui: UiState,
@@ -2318,6 +2506,9 @@ pub struct KicadBloodPane {
     parked_schematics: HashMap<PathBuf, Sheet>,
     /// The symbol and footprint editors, which bring their own chrome and keys.
     libraries: HashMap<EditorMode, Entity<LibraryEditor>>,
+    /// Project `.kicad_pro` captured when a library editor was opened via Edit in Library
+    /// (`Some(None)` when opened from a standalone schematic/board without a `.kicad_pro`).
+    library_project: HashMap<EntityId, Option<PathBuf>>,
     /// The other libraries and footprints that are open, each with a tab.
     parked_libraries: Vec<Entity<LibraryEditor>>,
     project: Entity<ProjectManager>,
@@ -2325,6 +2516,8 @@ pub struct KicadBloodPane {
     refocus: bool,
     /// A host brings an editor up here and keeps the keyboard.
     keep_focus: bool,
+    /// What the open prompt asks, as it is drawn.
+    prompt_title: String,
     /// Optional exit callback installed by the standalone app (`main.rs`) for `Close(FK_UNKNOWN)`.
     /// Left `None` in embedded panes so whole-app `Close` never quits the host application.
     on_exit: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
@@ -2343,6 +2536,8 @@ pub struct KicadBloodPane {
     outset_kept: Vec<(String, String)>,
     /// The same for Create from Selection.
     convert_kept: Vec<(String, String)>,
+    /// The ticks of Filter Selected Items.
+    filter_picks: crate::engine::Picks,
     editing: super::editing::Editing,
     /// The preset of the last microvia stack.
     stack_kept: String,
@@ -2360,7 +2555,7 @@ pub struct KicadBloodPane {
     /// The hosts on the socket are told by this, also of a pane beside the main one.
     events: crate::nng::events::Teller,
     /// What the hosts know to be chosen on the board and on the sheet.
-    chosen: HashMap<EditorMode, Vec<u64>>,
+    chosen: HashMap<EditorMode, (String, Vec<u64>)>,
     /// The open files that someone else has changed.
     outside: HashMap<PathBuf, watch::Outside>,
     transactions: HashMap<u64, Transaction>,
@@ -2368,6 +2563,8 @@ pub struct KicadBloodPane {
     filling: bool,
     /// The same as the hosts see it.
     fill_job: Option<Job>,
+    /// What Edit Grids set, for schematics and for boards: it holds on every sheet that is shown here.
+    kept_grids: KeptGrids,
     /// DRC or ERC is running on another thread.
     checking: bool,
     /// Last DRC/ERC markers stored on `self.group.main`, keyed by board handle or canonical schematic root.
@@ -2403,6 +2600,8 @@ pub struct KicadBloodPane {
     /// Counts what was asked to be read: one file can be asked for twice.
     load_seq: u64,
     panning: Option<Point<Pixels>>,
+    right_press: Option<Point<Pixels>>,
+    comment_menu: Option<Point<Pixels>>,
     /// True while a left mouse press started on this pane's canvas (guards `on_mouse_up_out`).
     canvas_down: bool,
     painted: bool,
@@ -2426,12 +2625,28 @@ pub struct KicadBloodPane {
     symbol_browser: SymbolBrowserState,
     /// Docked Design Blocks browser panel (schematic & board).
     design_blocks: DesignBlockPanelState,
+    show_constraints: bool,
+    auto_constraints: bool,
+    constraint_pick: Option<geometric_constraints::ConstraintPickState>,
+    last_constraint_value: HashMap<geometric_constraints::ConstraintKind, (f64, bool)>,
+    constraint_cache: constraint_solver::ConstraintBoardCache,
+    sub_grid_cache: sub_grids::SubGridCache,
+    sub_grid_place: Option<sub_grids::SubGridPlaceState>,
+    smart_guide_settings: smart_guides::SmartGuideSettings,
+    smart_guides_state: smart_guides::SmartGuides,
+    snapping_prefs: snap_inference::SnappingPreferences,
+    active_snap_guides: Vec<snap_resolver::SnapGuide>,
+    active_smart_guides: Vec<smart_guides::GuideLine>,
+    active_smart_guide_refs: Vec<crate::canvas::XY>,
     footprints: chosen_footprint::Footprints,
+    wizard: footprint_wizard::State,
     pictured: chosen_footprint::Pictured,
     /// Schematic Annotate dialog state.
     annotate_dialog: AnnotateDialogState,
     /// Interactive BOM editor modal state.
     fields: Option<symbol_fields::Table>,
+    board_fp_links: HashMap<PathBuf, load_board_fp::BoardFootprintLink>,
+    sheet_sym_links: HashMap<PathBuf, load_board_fp::SheetSymbolLink>,
     assign: Option<symbol_fields::assign::Assign>,
     variables: Option<text_variables::Variables>,
     sync_pins: Option<sync_pins::Sync>,
@@ -2445,6 +2660,12 @@ pub struct KicadBloodPane {
     print_preview: Option<tempfile::TempDir>,
     statistics: Option<statistics::Counted>,
     resolution: Option<resolution::Report>,
+    version_control: Option<version_control::Panel>,
+    search: search_panel::Panel,
+    /// The board whose tools have it, and how the router is set.
+    kept_router: Option<(u64, kept_router::Kept)>,
+    /// Whether the key of a tool also starts at the cursor, when it has been asked for.
+    immediate_keys: Option<bool>,
     /// How many resolution reports were asked for.
     questions: u64,
     count_options: crate::engine::statistics::Options,
@@ -2543,8 +2764,10 @@ fn op_name(edit: &Edit) -> &'static str {
     match edit {
         Edit::Move { .. } | Edit::MovePad { .. } => "move",
         Edit::Drag { .. } => "drag",
+        Edit::DragFree { .. } => "drag_free",
         Edit::DragTurned { .. } => "drag_turned",
         Edit::DragTrack { .. } => "drag_track",
+        Edit::SpreadTracks { .. } => "spread_tracks",
         Edit::Rotate { .. } => "rotate",
         Edit::Flip { .. } => "flip",
         Edit::Mirrored { .. } | Edit::MirroredAbout { .. } => "mirror",
@@ -2575,8 +2798,8 @@ fn op_name(edit: &Edit) -> &'static str {
         Edit::DropPins { .. } => "drop_sheet_pins",
         Edit::Route { .. } => "route",
         Edit::RoutePair { .. } => "route_pair",
-        Edit::Reshape { .. } => "tune_length",
-        Edit::ReshapePair { .. } => "tune_pair",
+        Edit::Tune { .. } => "tune",
+        Edit::Retune { .. } => "retune",
         Edit::Zone { .. } => "zone",
         Edit::Graphic { .. } => "graphic",
         Edit::Text { .. } => "text",
@@ -2598,6 +2821,10 @@ fn op_name(edit: &Edit) -> &'static str {
         Edit::Mend { .. } => "mend",
         Edit::Outset { .. } => "outset",
         Edit::Stack { .. } | Edit::StackFrom { .. } => "microvia_stack",
+        Edit::Stitching { .. } => "via_stitching",
+        Edit::LeaveOut { .. } => "exclude_stitching_via",
+        Edit::GiveBack { .. } => "clear_stitching_exclusions",
+        Edit::Rebuild { .. } => "regenerate",
         Edit::MergeZones { .. } => "merge_zones",
         Edit::CutZone { .. } => "cut_zone",
         Edit::CopyZone { .. } => "copy_zone",
@@ -2650,6 +2877,16 @@ impl KicadBloodPane {
         let early = options.path.clone().map(|p| Preload::start(p, None));
         Self::preloaded(options, early, window, cx)
     }
+    /// The person is in the pane whose drawing has the keyboard. A window tells only of its own.
+    fn watch_focus(focus: &FocusHandle, window: &mut Window, cx: &mut Context<Self>) {
+        cx.on_focus_in(focus, window, |this, _, cx| {
+            let (group, me) = (this.group.clone(), this.me.entity_id());
+            if group.active.replace(me) != me {
+                App::notify(cx, group.main.entity_id());
+            }
+        })
+        .detach();
+    }
     /// With the first document already on its way, read while the window was being made.
     pub fn preloaded(
         options: Options,
@@ -2687,14 +2924,11 @@ impl KicadBloodPane {
             }
         })
         .detach();
-        cx.on_focus_in(&focus, window, |this, _, cx| {
-            let (group, me) = (this.group.clone(), this.me.entity_id());
-            if group.active.replace(me) != me {
-                App::notify(cx, group.main.entity_id());
-            }
-        })
-        .detach();
+        Self::watch_focus(&focus, window, cx);
         let me = cx.weak_entity();
+        let mut ui = UiState::default();
+        let kept_grids = KeptGrids::kept();
+        kept_grids.apply_to_status_bar(&mut ui.status_bar);
         let mut pane = Self {
             group: super::split::Group::new(me.clone()),
             me,
@@ -2710,16 +2944,19 @@ impl KicadBloodPane {
             probed: Default::default(),
             probe_from: None,
             probe_clear: None,
+            names: Default::default(),
             focus,
             theme: Theme::default(),
-            ui: UiState::default(),
+            ui,
             sheets: HashMap::new(),
             parked_schematics: HashMap::new(),
             libraries: HashMap::new(),
+            library_project: HashMap::new(),
             parked_libraries: vec![],
             project,
             refocus: false,
             keep_focus: false,
+            prompt_title: String::new(),
             on_exit: None,
             standalone_exit: false,
             ime_marked_utf16: 0,
@@ -2729,6 +2966,7 @@ impl KicadBloodPane {
             corners: reshape::Last::default(),
             outset_kept: vec![],
             convert_kept: vec![],
+            filter_picks: Default::default(),
             editing: super::editing::Editing::kept(),
             stack_kept: String::new(),
             last_made: None,
@@ -2741,10 +2979,12 @@ impl KicadBloodPane {
             events: crate::nng::events::Teller::new(ipc.events()),
             chosen: HashMap::new(),
             outside: HashMap::new(),
+            reworked: None,
             ipc,
             transactions: HashMap::new(),
             filling: false,
             fill_job: None,
+            kept_grids,
             checking: false,
             last_markers: HashMap::new(),
             erc_drc_checked_doc: None,
@@ -2764,6 +3004,8 @@ impl KicadBloodPane {
             loading: None,
             load_seq: 0,
             panning: None,
+            right_press: None,
+            comment_menu: None,
             canvas_down: false,
             painted: false,
             opening: None,
@@ -2778,10 +3020,26 @@ impl KicadBloodPane {
             apart: (None, vec![]),
             symbol_browser: SymbolBrowserState::default(),
             design_blocks: DesignBlockPanelState::default(),
+            show_constraints: geometric_constraints::load_constraint_prefs().0,
+            auto_constraints: geometric_constraints::load_constraint_prefs().1,
+            constraint_pick: None,
+            last_constraint_value: HashMap::new(),
+            constraint_cache: constraint_solver::ConstraintBoardCache::default(),
+            sub_grid_cache: sub_grids::SubGridCache::default(),
+            sub_grid_place: None,
+            smart_guide_settings: smart_guides::load_smart_guide_settings(),
+            smart_guides_state: smart_guides::SmartGuides::default(),
+            snapping_prefs: snap_inference::load_snapping_preferences(),
+            active_snap_guides: Vec::new(),
+            active_smart_guides: Vec::new(),
+            active_smart_guide_refs: Vec::new(),
             footprints: Default::default(),
+            wizard: Default::default(),
             pictured: Default::default(),
             annotate_dialog: AnnotateDialogState::default(),
             fields: None,
+            board_fp_links: HashMap::new(),
+            sheet_sym_links: HashMap::new(),
             assign: None,
             printing: None,
             older: None,
@@ -2790,6 +3048,10 @@ impl KicadBloodPane {
             print_preview: None,
             statistics: None,
             resolution: None,
+            version_control: None,
+            search: Default::default(),
+            kept_router: None,
+            immediate_keys: None,
             questions: 0,
             count_options: Default::default(),
             variables: None,
@@ -2822,9 +3084,13 @@ impl KicadBloodPane {
         *pane.group.keys.borrow_mut() = Some(pane.events.key_forwarder());
         pane.report("window", pane.elapsed());
         pane.watch_files(cx);
+        // Tests say themselves when it is time.
+        #[cfg(not(test))]
+        pane.watch_unsaved(cx);
         if let Some((asked, path)) = early.as_ref().and_then(|e| Some((e.path.clone(), super::split::guest_file(&e.path)?))) {
             // Beside the page with all the files of the project.
             pane.ui.apply_local(&UiAction::SwitchMode(EditorMode::Project));
+            pane.ui.toolbar.project_title = asked.file_name().unwrap_or_default().to_string_lossy().into_owned();
             pane.project.update(cx, |p, cx| p.load(asked, cx));
             pane.asked = Some((pane.id(), path, true, None));
         } else if let Some(early) = early {
@@ -2890,7 +3156,10 @@ impl KicadBloodPane {
     fn save_here(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
         self.settle_saves()?;
         self.make_sheets()?;
+        let files: Vec<PathBuf> = self.sheets.values_mut().chain(self.parked_schematics.values_mut()).filter_map(|s| s.doc.unsaved_now().then(|| s.doc.path().to_owned())).collect();
         Document::save_each(self.sheets.values_mut().chain(self.parked_schematics.values_mut()).map(|s| &mut s.doc))?;
+        // The window may close right after.
+        self.keep_saves(files, true);
         self.save_apart(&self.apart_everywhere())?;
         self.save_libraries(None, cx)
     }
@@ -3040,8 +3309,10 @@ impl KicadBloodPane {
             if shown != path {
                 // A project: its files are listed beside the system.
                 self.message = None;
+                let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
                 self.project.update(cx, |p, cx| p.load(path, cx));
                 self.enter(EditorMode::Project, cx);
+                self.ui.toolbar.project_title = name;
             }
             self.asked = Some((self.id(), shown, true, None));
             return cx.notify();
@@ -3049,6 +3320,9 @@ impl KicadBloodPane {
         if self.show_library(&path, cx) {
             self.message = None;
             if let Ok(mode) = editor_for(&path) {
+                if let Some(lib) = self.libraries.get(&mode) {
+                    self.library_project.remove(&lib.entity_id());
+                }
                 self.enter(mode, cx);
             }
             if let Some(reply) = reply {
@@ -3067,7 +3341,21 @@ impl KicadBloodPane {
         }
         self.receive(Preload::start(path, self.canvas_frame.get()), reply, cx);
     }
+    /// Reload an already-open library tab after an external disk edit without discarding the
+    /// project context captured when it was opened via Edit in Library.
+    fn reload_library_tab(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.receive_with_library_project(Preload::start(path, self.canvas_frame.get()), None, true, cx);
+    }
     fn receive(&mut self, early: Preload, reply: Option<IpcEnvelope>, cx: &mut Context<Self>) {
+        self.receive_with_library_project(early, reply, false, cx);
+    }
+    fn receive_with_library_project(
+        &mut self,
+        early: Preload,
+        reply: Option<IpcEnvelope>,
+        keep_library_project: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Preload { path, paths, asked, thread } = early;
         let modes: Vec<_> = paths.iter().filter_map(|p| editor_for(p).ok()).collect();
         // Sheets and libraries stay open beside each other, so only a board has to make room.
@@ -3135,17 +3423,21 @@ impl KicadBloodPane {
                             let open = this.open_libraries().find(|l| is_file(&l.read(cx).doc.path, &doc.path)).cloned();
                             if let Some(open) = open {
                                 open.update(cx, |l, cx| l.take(doc, cx));
+                                if !keep_library_project {
+                                    this.library_project.remove(&open.entity_id());
+                                }
                                 this.put_library(mode, open);
                                 last = Some(mode);
                                 continue;
                             }
                             let editor = cx.new(|cx| LibraryEditor::new(doc, cx));
-                            let (theme, chrome, forwarder, fp_auto_zoom, sync_pins_mode) = (
+                            let (theme, chrome, forwarder, fp_auto_zoom, sync_pins_mode, length_unit) = (
                                 this.theme,
                                 this.chrome,
                                 this.events.key_forwarder(),
                                 this.fp_auto_zoom,
                                 this.sync_pins_mode,
+                                this.ui.status_bar.unit(),
                             );
                             editor.update(cx, |l, cx| {
                                 l.set_theme(theme, cx);
@@ -3153,6 +3445,7 @@ impl KicadBloodPane {
                                 l.set_key_forwarder(forwarder);
                                 l.set_fp_auto_zoom(fp_auto_zoom);
                                 l.set_synced_pins_mode(sync_pins_mode);
+                                l.set_length_unit(length_unit, cx);
                             });
                             cx.subscribe(&editor, |this, emitter, event: &LibraryEvent, cx| {
                                 match event {
@@ -3164,12 +3457,14 @@ impl KicadBloodPane {
                                     LibraryEvent::Deleted(path) => {
                                         this.library_deleted(emitter, path.clone(), cx);
                                     }
+                                    LibraryEvent::Datasheet => this.show_datasheet(cx),
                                     LibraryEvent::Changed => {}
                                 }
                                 this.title(cx);
                                 cx.notify();
                             })
                             .detach();
+                            this.library_project.remove(&editor.entity_id());
                             this.add_library(mode, editor, cx);
                             last = Some(mode);
                         }
@@ -3558,7 +3853,7 @@ impl KicadBloodPane {
             let (ids, area) = sheet.reach(edit);
             match sheet.doc.apply(edit) {
                 Ok(made) => {
-                    if matches!(edit, Edit::Dimension { .. } | Edit::Duplicate { .. } | Edit::Paste { .. } | Edit::Arrange { .. } | Edit::BreakTrack { .. } | Edit::BreakWires { .. } | Edit::ChangeText { .. } | Edit::PutTogether { .. } | Edit::Convert { .. } | Edit::Outset { .. } | Edit::Stack { .. } | Edit::MergeZones { .. } | Edit::CutZone { .. } | Edit::CopyZone { .. }) {
+                    if matches!(edit, Edit::Dimension { .. } | Edit::Duplicate { .. } | Edit::Paste { .. } | Edit::Arrange { .. } | Edit::BreakTrack { .. } | Edit::BreakWires { .. } | Edit::ChangeText { .. } | Edit::PutTogether { .. } | Edit::Convert { .. } | Edit::Outset { .. } | Edit::Stack { .. } | Edit::Stitching { .. } | Edit::MergeZones { .. } | Edit::CutZone { .. } | Edit::CopyZone { .. }) {
                         sheet.tools.selection = Self::expand_group_selection(&mut sheet.doc, &made).into_iter().collect();
                     }
                     if let Edit::PutOn { what, .. } = edit {
@@ -3657,6 +3952,11 @@ impl KicadBloodPane {
         Ok(())
     }
     fn commit(&mut self, mut edits: Vec<Edit>) {
+        // The outline is drawn. What it is filled with is asked for before there is anything of it on the board.
+        if let [Edit::Stitching { area, was: None, .. }] = &edits[..] {
+            let asked = self.open_drafted(area.clone());
+            return self.say(asked);
+        }
         let zone_note = match self.deduplicate_person_zone_names(&mut edits) {
             Ok(note) => note,
             Err(e) => {
@@ -3664,19 +3964,53 @@ impl KicadBloodPane {
                 return;
             }
         };
-        let result = self.apply(&edits);
-        let done = result.is_ok();
-        let made = result.as_deref().map(<[u64]>::to_vec).unwrap_or_default();
-        self.say(result.map(|_| ()));
-        if let Err(e) = self.go_on(&edits, &made) {
-            self.message = Some(e);
-        }
-        // Its copper is as before until it is filled again.
-        if let (true, [Edit::Redraw { id, .. }]) = (done, &edits[..]) {
-            if self.sheet().is_ok_and(|s| s.doc.kind(*id).is_ok_and(|k| k.0 == "zone")) {
-                self.message = Some("Zone changed. B fills it again".into());
+        let may_auto_constrain = self.mode() == EditorMode::Pcb
+            && self.auto_constraints
+            && edits.iter().any(|e| matches!(e, Edit::Graphic { .. }));
+        let may_solve_constraints = self.mode() == EditorMode::Pcb
+            && !may_auto_constrain
+            && edits.iter().any(|e| {
+                matches!(
+                    e,
+                    Edit::Move { .. }
+                        | Edit::Drag { .. }
+                        | Edit::DragFree { .. }
+                        | Edit::Rotate { .. }
+                        | Edit::Flip { .. }
+                        | Edit::Mirrored { .. }
+                        | Edit::MirroredAbout { .. }
+                        | Edit::Redraw { .. }
+                        | Edit::SetProperty { .. }
+                )
+            });
+        let run_commit = |pane: &mut Self| {
+            let result = pane.apply(&edits);
+            let done = result.is_ok();
+            let made = result.as_deref().map(<[u64]>::to_vec).unwrap_or_default();
+            pane.say(result.map(|_| ()));
+            if let Err(e) = pane.go_on(&edits, &made) {
+                pane.message = Some(e);
             }
-        }
+            // Its copper is as before until it is filled again.
+            if let (true, [Edit::Redraw { id, .. }]) = (done, &edits[..]) {
+                if pane.sheet().is_ok_and(|s| s.doc.kind(*id).is_ok_and(|k| k.0 == "zone")) {
+                    pane.message = Some("Zone changed. B fills it again".into());
+                }
+            }
+            if done {
+                if may_auto_constrain && !made.is_empty() {
+                    pane.apply_auto_constraints_for_ids(&made);
+                } else if may_solve_constraints {
+                    pane.resolve_constraints_after_edits(&edits);
+                }
+            }
+            done
+        };
+        let done = if may_auto_constrain || may_solve_constraints {
+            crate::engine::steps::together(|| run_commit(self))
+        } else {
+            run_commit(self)
+        };
         if done {
             let matched_block = self
                 .design_blocks
@@ -3763,6 +4097,128 @@ impl KicadBloodPane {
         Ok(())
     }
 
+    /// Start KiCad's interactive `common.Groups.selectNewGroupMember` picker
+    /// (`pcb_group_tool.cpp:68-130`, `sch_group_tool.cpp:76-125`).
+    fn begin_pick_group_member(&mut self) -> Result<(), String> {
+        let mode = self.mode();
+        if !matches!(mode, EditorMode::Pcb | EditorMode::Schematic) {
+            return Err("Pick New Group Member is available on boards and schematics".into());
+        }
+        let sheet = self.sheet()?;
+        if sheet.tools.busy() {
+            return Err("Finish or cancel the active tool first".into());
+        }
+        let ids = sheet.tools.ordered();
+        let group_id = sheet
+            .doc
+            .enter_group_target(&ids, sheet.entered_group)?
+            .or(sheet.entered_group)
+            .ok_or_else(|| "Pick New Group Member: select or enter a group first".to_string())?;
+        let revision = sheet.doc.revision();
+        sheet.tools.set_mode(Mode::Select);
+        self.begin_wait(origins::Waits::GroupMember(origins::GroupMemberPick {
+            mode,
+            group_id,
+            revision,
+        }));
+        self.message = Some("Click on new group member (Esc cancels)".into());
+        Ok(())
+    }
+
+    /// Hover or click handler for `Waits::GroupMember`.
+    pub(super) fn aim_pick_group_member(
+        &mut self,
+        pick_state: origins::GroupMemberPick,
+        raw: XY,
+        click: bool,
+    ) -> Result<(), String> {
+        let (sheet, filter) = self.picked()?;
+        if sheet.doc.revision() != pick_state.revision || sheet.doc.behind()? {
+            self.drop_origin();
+            return Ok(());
+        }
+        // When targeting the currently entered group, use its strict direct parent group (or
+        // `None` for a top-level group) as scope.
+        let targeting_entered = sheet.entered_group == Some(pick_state.group_id);
+        let pick_scope = if targeting_entered {
+            sheet.doc.direct_parent_group(pick_state.group_id)?
+        } else {
+            sheet.entered_group
+        };
+        let hits = {
+            let (_, mut pick) = sheet.picking(filter);
+            if targeting_entered {
+                pick.entered_members = None;
+            }
+            pick.hits_allowed(raw)
+        };
+        let mut candidate: Option<u64> = None;
+        let mut already_in_group = false;
+        for id in hits {
+            let top = sheet.doc.owner(id).unwrap_or(id);
+            let kind = sheet.doc.kind(top)?.0;
+            if kind == "marker" {
+                continue;
+            }
+            // Promote to the highest group strictly below `pick_scope` (or outermost group if
+            // `top` lies outside `pick_scope`), matching KiCad `FilterCollectorForHierarchy`.
+            let promoted = if let Some(scope) = pick_scope {
+                if sheet.doc.is_group_ancestor(scope, top)? {
+                    sheet.doc.child_group_in(top, Some(scope))?.unwrap_or(top)
+                } else {
+                    sheet.doc.child_group_in(top, None)?.unwrap_or(top)
+                }
+            } else {
+                sheet.doc.child_group_in(top, None)?.unwrap_or(top)
+            };
+            // If the top selectable hit is already in the target group, stop immediately rather
+            // than falling through to a zone or track underneath.
+            if promoted == pick_state.group_id
+                || sheet.doc.is_group_ancestor(pick_state.group_id, promoted)?
+            {
+                already_in_group = true;
+                break;
+            }
+            candidate = Some(promoted);
+            break;
+        }
+        sheet.bright = match candidate {
+            Some(id) if sheet.doc.is_group(id)? => sheet.doc.group_leaves(&[id])?,
+            Some(id) => vec![id],
+            None => Vec::new(),
+        };
+        if !click {
+            return Ok(());
+        }
+        if already_in_group {
+            self.message = Some("Item is already in the group".into());
+            return Ok(());
+        }
+        let Some(picked_id) = candidate else {
+            return Ok(());
+        };
+        sheet.doc.group_op(crate::engine::GroupOp::AddMember {
+            group_id: pick_state.group_id,
+            member_id: picked_id,
+        })?;
+        sheet.refresh()?;
+        let keep_selected = sheet.entered_group != Some(pick_state.group_id);
+        let group_leaves = if keep_selected {
+            sheet.doc.group_leaves(&[pick_state.group_id])?
+        } else {
+            Vec::new()
+        };
+        self.drop_origin();
+        if keep_selected && !group_leaves.is_empty() {
+            if let Ok(sheet) = self.sheet() {
+                sheet.tools.selection = group_leaves.into_iter().collect();
+            }
+        }
+        self.sync();
+        self.message = Some("Added item to group".into());
+        Ok(())
+    }
+
     fn quick_edit_symbol_field(&mut self, field_key: &str) -> Result<(), String> {
         if self.mode() != EditorMode::Schematic {
             return Err(format!("Edit {field_key} is available on schematics only"));
@@ -3792,7 +4248,7 @@ impl KicadBloodPane {
         if field_key == "Footprint" && sheet.doc.is_power_symbol(target)? {
             return Err("Edit Footprint: power symbols do not have a Footprint".into());
         }
-        let props = sheet.doc.properties(target)?;
+        let props = sheet.doc.properties_now(target, false)?;
         let Some((k, v, _)) = props.into_iter().find(|(k, _, editable)| k == field_key && *editable)
         else {
             return Err(format!("Edit {field_key}: field not editable on this symbol"));
@@ -3873,6 +4329,22 @@ impl KicadBloodPane {
                     self.message =
                         Some("Symbol has no variant override for the active variant".into());
                 }
+            }
+            QuickAction::AddConstraint(kind) => {
+                self.add_geometric_constraint(kind)?;
+                cx.notify();
+            }
+            QuickAction::ShowConstraints(always) => {
+                self.set_show_constraints(always)?;
+                cx.notify();
+            }
+            QuickAction::ToggleAutoConstraints => {
+                self.toggle_auto_constraints()?;
+                cx.notify();
+            }
+            QuickAction::PlaceSubGrid => {
+                self.start_place_sub_grid()?;
+                cx.notify();
             }
             QuickAction::RemoveConstraints => {
                 if self.mode() != EditorMode::Pcb {
@@ -4293,32 +4765,7 @@ impl KicadBloodPane {
                     if total == 1 { "" } else { "s" }
                 ));
             }
-            SelectAction::Filter => {
-                let sheet = self.sheet()?;
-                if sheet.tools.busy() {
-                    return Err("Finish or cancel the active tool first".into());
-                }
-                if sheet.tools.selection.is_empty() {
-                    return Err("Filter Selected Items: select items first".into());
-                }
-                let choices = vec![
-                    "Apply Selection Filter Panel".into(),
-                    "Footprints".into(),
-                    "Tracks & Vias".into(),
-                    "Pads".into(),
-                    "Zones".into(),
-                    "Graphics & Text".into(),
-                    "Unlocked Only".into(),
-                    "Locked Only".into(),
-                ];
-                self.prompt = Some(Prompt {
-                    ask: Ask::FilterSelection,
-                    value: String::new(),
-                    choices,
-                    typed: false,
-                    at: Some(0),
-                });
-            }
+            SelectAction::Filter => self.open_filter_items()?,
             SelectAction::Rect | SelectAction::Lasso | SelectAction::DeleteTool => unreachable!(),
         }
         Ok(())
@@ -4347,81 +4794,6 @@ impl KicadBloodPane {
         sheet.tools.selection = found.into_iter().collect();
         self.sync();
         self.message = Some(format!("Selected {n} item{} on sheet {chosen_path}", if n == 1 { "" } else { "s" }));
-        Ok(())
-    }
-
-    fn filter_selection_answer(&mut self, answer: &str) -> Result<(), String> {
-        let choice = answer.trim();
-        let (sheet, filter_state) = self.picked()?;
-        let ids = sheet.tools.ordered();
-        let kept = if choice.eq_ignore_ascii_case("Apply Selection Filter Panel") {
-            let mut out = Vec::new();
-            for id in ids {
-                if let Ok((kind, locked)) = sheet.doc.kind(id)
-                    && filter_state.allows_kind(&kind, locked)
-                {
-                    out.push(id);
-                }
-            }
-            out
-        } else {
-            let all_kinds = |list: &[&str]| -> std::collections::HashSet<String> {
-                list.iter().map(|s| (*s).to_owned()).collect()
-            };
-            let (kinds, keep_locked, keep_unlocked) = match choice {
-                "Footprints" => (all_kinds(&["footprint"]), true, true),
-                "Tracks & Vias" => (all_kinds(&["segment", "arc", "via"]), true, true),
-                "Pads" => (all_kinds(&["pad"]), true, true),
-                "Zones" => (all_kinds(&["zone"]), true, true),
-                "Graphics & Text" => (
-                    all_kinds(&[
-                        "gr_line", "gr_arc", "gr_rect", "gr_circle", "gr_poly", "gr_curve",
-                        "gr_text", "gr_text_box", "dimension",
-                    ]),
-                    true,
-                    true,
-                ),
-                "Unlocked Only" => (
-                    all_kinds(&[
-                        "footprint", "segment", "arc", "via", "pad", "zone",
-                        "gr_line", "gr_arc", "gr_rect", "gr_circle", "gr_poly", "gr_curve",
-                        "gr_text", "gr_text_box", "dimension", "group",
-                    ]),
-                    false,
-                    true,
-                ),
-                "Locked Only" => (
-                    all_kinds(&[
-                        "footprint", "segment", "arc", "via", "pad", "zone",
-                        "gr_line", "gr_arc", "gr_rect", "gr_circle", "gr_poly", "gr_curve",
-                        "gr_text", "gr_text_box", "dimension", "group",
-                    ]),
-                    true,
-                    false,
-                ),
-                other => {
-                    let parsed: std::collections::HashSet<String> = other
-                        .split(',')
-                        .map(|s| s.trim().to_ascii_lowercase())
-                        .filter(|s| !s.is_empty())
-                        .collect();
-                    if parsed.is_empty() {
-                        return Err("Filter Selected Items: choose a filter".into());
-                    }
-                    (parsed, true, true)
-                }
-            };
-            sheet.doc.board_select(crate::engine::BoardSelectOp::Filter {
-                selected: ids,
-                kinds,
-                keep_locked,
-                keep_unlocked,
-            })?
-        };
-        let n = kept.len();
-        sheet.tools.selection = kept.into_iter().collect();
-        self.sync();
-        self.message = Some(format!("Filtered selection to {n} item{}", if n == 1 { "" } else { "s" }));
         Ok(())
     }
 
@@ -4508,6 +4880,239 @@ impl KicadBloodPane {
             Err(e) => self.message = Some(e),
         }
     }
+
+    fn selection_fingerprint(ids: &[u64]) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for &id in ids {
+            for b in id.to_le_bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x100000001b3);
+            }
+        }
+        h
+    }
+
+    /// Start KiCad's interactive 2-pick `pcbnew.AlignAndDistribute.centerBetween{XY,X,Y}` tool
+    /// (`align_distribute_tool.cpp:382-590`).
+    fn begin_center_between(&mut self, axis: align::CenterAxis) -> Result<(), String> {
+        if self.mode() != EditorMode::Pcb {
+            return Err("Center Between is available on boards".into());
+        }
+        if self.board()?.0.tools.busy() {
+            return Err("Finish or cancel the drawing first".into());
+        }
+        let ids = self.board()?.0.tools.ordered();
+        if ids.is_empty() {
+            return Err(format!("{}: select at least one item first", axis.label()));
+        }
+        let left = self.picked().and_then(|(sheet, filter)| sheet.leave_locked(filter));
+        if left != Ok(0) {
+            return Err(left.err().unwrap_or_else(|| "Something selected is locked. L unlocks it".into()));
+        }
+        let revision = self.board()?.0.doc.revision();
+        let selection_hash = Self::selection_fingerprint(&ids);
+        self.board()?.0.tools.set_mode(Mode::Select);
+        self.begin_wait(origins::Waits::CenterBetween(origins::CenterPick {
+            axis,
+            first: None,
+            revision,
+            selection_hash,
+        }));
+        self.message = Some(format!("{}: pick the first reference pad or item (Esc cancels)", axis.label()));
+        Ok(())
+    }
+
+    /// Hover or click handler for `Waits::CenterBetween`.
+    pub(super) fn aim_center_between(
+        &mut self,
+        pick_state: origins::CenterPick,
+        raw: XY,
+        click: bool,
+    ) -> Result<(), String> {
+        let (sheet, filter) = self.board()?;
+        let selected = sheet.tools.ordered();
+        // Cancel cleanly if selection changed or an undo/redo/edit happened between picks
+        // (`align_distribute_tool.cpp:477-481`, including `doc.behind()` check).
+        if selected.is_empty()
+            || sheet.doc.revision() != pick_state.revision
+            || sheet.doc.behind()?
+            || Self::selection_fingerprint(&selected) != pick_state.selection_hash
+        {
+            self.drop_origin();
+            return Ok(());
+        }
+        // Resolve pads to their parent footprints (deduplicated) while keeping selected pads'
+        // own bounds/positions as the anchor origin (`align_distribute_tool.cpp:409-435`).
+        let mut targets: Vec<u64> = Vec::new();
+        let mut moving_set: HashSet<u64> = HashSet::new();
+        for &id in &selected {
+            moving_set.insert(id);
+            for t in sheet.doc.in_place_of_pins(&[id])? {
+                if !targets.contains(&t) {
+                    targets.push(t);
+                }
+                moving_set.insert(t);
+                if sheet.doc.is_group(t)? {
+                    for leaf in sheet.doc.group_leaves(&[t])? {
+                        moving_set.insert(leaf);
+                    }
+                }
+            }
+        }
+        let mut pick = sheet.picking(filter).1;
+        let hits = pick.hits_allowed(raw);
+        if let Some(e) = pick.error.take() {
+            return Err(e);
+        }
+        // Filter out moving items, ALL children of moving footprints (pads + reference/value text
+        // via `doc.owner`), parent groups containing moving items, and markers; prefer pads/copper
+        // over footprints when overlapping so individual pads can be picked.
+        let mut candidates: Vec<(u64, String)> = Vec::new();
+        for id in hits {
+            if moving_set.contains(&id) {
+                continue;
+            }
+            if sheet.doc.owner(id).is_ok_and(|owner| moving_set.contains(&owner)) {
+                continue;
+            }
+            if sheet.doc.in_place_of_pins(&[id])?.iter().any(|p| moving_set.contains(p)) {
+                continue;
+            }
+            if sheet.doc.is_group(id)?
+                && sheet.doc.group_leaves(&[id])?.iter().any(|l| moving_set.contains(l))
+            {
+                continue;
+            }
+            let kind = sheet.doc.kind(id)?.0;
+            if kind == "marker" {
+                continue;
+            }
+            candidates.push((id, kind));
+        }
+        let has_pad_or_copper = candidates
+            .iter()
+            .any(|(_, k)| matches!(k.as_str(), "pad" | "via" | "track" | "zone"));
+        let item = candidates
+            .iter()
+            .find(|(_, k)| !(has_pad_or_copper && k == "footprint"))
+            .map(|(id, _)| *id);
+
+        let mut bright = Vec::new();
+        for id in pick_state.first.into_iter().chain(item) {
+            if sheet.doc.is_group(id)? {
+                bright.extend(sheet.doc.group_leaves(&[id])?);
+            } else {
+                bright.push(id);
+            }
+        }
+        sheet.bright = bright;
+        if !click {
+            return Ok(());
+        }
+        let Some(hit_id) = item else {
+            return Ok(());
+        };
+        let Some(first_id) = pick_state.first else {
+            self.placing = Some(origins::Waits::CenterBetween(origins::CenterPick {
+                first: Some(hit_id),
+                ..pick_state
+            }));
+            self.message = Some(format!(
+                "{}: pick the second reference pad or item (Esc cancels)",
+                pick_state.axis.label()
+            ));
+            return Ok(());
+        };
+        if hit_id == first_id {
+            return Ok(());
+        }
+
+        // Compute integer-nm centers matching KiCad 17.4 (`align_distribute_tool.cpp:419,434`,
+        // `pad.h:329`, `eda_shape.cpp:1400`, `pcb_track.h:311`, `footprint.h:353`, `box2.h:100`):
+        // - Single pad or routed track arc (`key == "arc"`): `doc.spots` (`PAD::GetPosition()`
+        //   without copper offset; `PCB_ARC::GetCenter()` = `CalcArcCenter`).
+        // - `gr_arc` / `gr_circle`: circle center via `doc.figure`.
+        // - Footprints & other items: text-free `Sheet::edges` center via `BOX2I::Centre`.
+        let center_of = |s: &mut Sheet, id: u64| -> Result<[i64; 2], String> {
+            let is_routed_arc = s.doc.filed(id).is_ok_and(|f| f.key == "arc");
+            if (is_pad(id) || is_routed_arc)
+                && let Some(spot) = s.doc.spots(&[id], false)?.into_iter().find(|sp| sp.id == id)
+            {
+                return Ok([align::mm_to_nm_i64(spot.at[0]), align::mm_to_nm_i64(spot.at[1])]);
+            }
+            if let Ok(Some(drawn)) = s.doc.figure(id) {
+                match drawn.figure {
+                    crate::editors::corners::Figure::Arc(a, m, b) => {
+                        if let Some(c) = align::arc_center_nm(a, m, b) {
+                            return Ok(c);
+                        }
+                    }
+                    crate::editors::corners::Figure::Circle(c, _) => {
+                        return Ok([align::mm_to_nm_i64(c[0]), align::mm_to_nm_i64(c[1])]);
+                    }
+                    _ => {}
+                }
+            }
+            let rects: Vec<Rect> = s.edges(&[id], true)?.into_iter().map(|(_, r)| r).collect();
+            let u = align::union_bounds_nm(&rects)
+                .ok_or_else(|| "Reference item has no measurable bounds".to_string())?;
+            Ok(align::box_center_nm(u))
+        };
+
+        let anchor_rects: Vec<Rect> = sheet.edges(&selected, true)?.into_iter().map(|(_, r)| r).collect();
+        let anchor_union = align::union_bounds_nm(&anchor_rects)
+            .ok_or_else(|| "Selection has no measurable bounds".to_string())?;
+        let origin_nm = if selected.len() == 1 {
+            center_of(sheet, selected[0])?
+        } else {
+            align::box_center_nm(anchor_union)
+        };
+
+        // Overflow range guard uses the union of:
+        // - `edges(&targets, true)` (covering standalone footprint text `scene.pieces`, routed
+        //   arc inflation, and nested group 0.25 mm/level margins, `pcb_group.cpp:366-380`), and
+        // - full post-promotion drawn bounds including footprint text (`item_bounds`).
+        let mut moving_leaf_ids: Vec<u64> = Vec::new();
+        for &t in &targets {
+            if sheet.doc.is_group(t)? {
+                moving_leaf_ids.extend(sheet.doc.group_leaves(&[t])?);
+            } else {
+                moving_leaf_ids.push(t);
+            }
+        }
+        let mut moving_rects: Vec<Rect> = sheet.edges(&targets, true)?.into_iter().map(|(_, r)| r).collect();
+        moving_rects.extend(
+            align::item_bounds(&sheet.scene, &moving_leaf_ids)
+                .into_iter()
+                .map(|(_, r)| r),
+        );
+        let moving_bounds_nm = align::union_bounds_nm(&moving_rects).unwrap_or(anchor_union);
+        let first_nm = center_of(sheet, first_id)?;
+        let second_nm = center_of(sheet, hit_id)?;
+
+        let edits = align::plan_center_between(
+            &targets,
+            origin_nm,
+            moving_bounds_nm,
+            first_nm,
+            second_nm,
+            pick_state.axis,
+        )?;
+        self.drop_origin();
+        if edits.is_empty() {
+            self.message = Some(format!("{}: selection already centered", pick_state.axis.label()));
+            return Ok(());
+        }
+        let moved = targets.len();
+        self.apply(&edits)?;
+        self.message = Some(format!(
+            "{}: moved {} item{}",
+            pick_state.axis.label(),
+            moved,
+            if moved == 1 { "" } else { "s" }
+        ));
+        Ok(())
+    }
     /// The person's own undo and redo. Agents' work stays.
     fn history_agent(&mut self, mode: EditorMode, actor: &str, redo: bool) -> Result<(), String> {
         let sheet = self.sheets.get_mut(&mode).ok_or("That document is not open")?;
@@ -4549,6 +5154,10 @@ impl KicadBloodPane {
 
     /// Bring the panels and the canvas in line with the document and the tools.
     fn sync(&mut self) {
+        let left = self.sheet().map(|s| std::mem::take(&mut s.tools.left)).unwrap_or_default();
+        if !left.is_empty() {
+            self.commit(left);
+        }
         let mode = self.mode();
         if mode == EditorMode::Pcb {
             self.show_plan();
@@ -4577,6 +5186,7 @@ impl KicadBloodPane {
             return;
         };
         sheet.view.grid_mm = self.ui.status_bar.grid_mm;
+        self.kept_grids.put_on(sheet, mode);
         sheet.view.grid_override_mm = sheet.grid_overrides.for_tool(mode, sheet.tools.mode());
         sheet.tools.grid = sheet.view.active_grid_mm();
         sheet.tools.follow_layer();
@@ -4595,18 +5205,28 @@ impl KicadBloodPane {
             }
             // While another file is still being opened, this one keeps the copy it shows.
             if let Some((_, (project, path))) = copy.filter(|(file, _)| mode == EditorMode::Schematic && is_file(file, sheet.doc.path())) {
-                match sheet.doc.show_copy(&project, &path) {
-                    Ok(true) => caught = caught.and(sheet.refresh()),
-                    Ok(false) => {}
-                    Err(e) => caught = Err(e),
+                // All of these read what was done elsewhere first. That is for `follow_later`, off this thread,
+                // unless another copy is wanted now.
+                let wait = sheet.doc.behind().unwrap_or(false)
+                    && sheet.doc.shown_copy().is_some_and(|now| now.0 == project && now.1 == path);
+                if !wait {
+                    match sheet.doc.show_copy(&project, &path) {
+                        Ok(true) => caught = caught.and(sheet.refresh()),
+                        Ok(false) => {}
+                        Err(e) => caught = Err(e),
+                    }
+                    match place.map(|p| sheet.doc.show_place(p)) {
+                        Some(Ok(true)) => caught = caught.and(sheet.refresh()),
+                        Some(Err(e)) => caught = Err(e),
+                        _ => {}
+                    }
+                    if let Some(tree) = self.hierarchy.tree.as_ref() {
+                        caught = caught.and(sheet_pages::follow_fields(tree, &project, sheet, &mut self.parked_schematics));
+                    }
                 }
-                match place.map(|p| sheet.doc.show_place(p)) {
-                    Some(Ok(true)) => caught = caught.and(sheet.refresh()),
-                    Some(Err(e)) => caught = Err(e),
-                    _ => {}
-                }
-                if let Some(tree) = self.hierarchy.tree.as_ref() {
-                    caught = caught.and(sheet_pages::follow_fields(tree, &project, sheet, &mut self.parked_schematics));
+                // An edit made elsewhere meanwhile may have come along without a word.
+                if sheet.doc.revision() != sheet.shown {
+                    caught = caught.and(sheet.catch_up().map(|_| ()));
                 }
                 sheet.scene.set_page_instance(&self.hierarchy);
             }
@@ -4630,6 +5250,43 @@ impl KicadBloodPane {
         }
         if let Err(e) = sheet.show_tools() {
             caught = Err(e);
+        }
+        if mode == EditorMode::Pcb && (self.show_constraints || self.hover.is_some()) {
+            let hovered_uuid = self.hover.and_then(|id| sheet.doc.uuid(id).ok());
+            let path = sheet.doc.path().to_owned();
+            let rev = sheet.doc.revision();
+            if let Some(board) = self
+                .constraint_cache
+                .board_if_constrained(&path, rev, || sheet.doc.text())
+            {
+                sheet.scene.overlay.extend(constraint_solver::build_constraint_overlay(
+                    board,
+                    self.show_constraints,
+                    hovered_uuid.as_deref(),
+                ));
+            }
+        }
+        if mode == EditorMode::Pcb {
+            let path = sheet.doc.path().to_owned();
+            let rev = sheet.doc.revision();
+            let grids = self.sub_grid_cache.grids_for(&path, rev, || sheet.doc.text());
+            let preview = self.sub_grid_place.as_ref().and_then(|s| s.preview_grid());
+            if !grids.is_empty() || preview.is_some() {
+                sheet.scene.overlay.extend(sub_grids::build_sub_grid_overlay(grids, preview.as_ref()));
+            }
+        }
+        if !self.active_snap_guides.is_empty() {
+            sheet.scene.overlay.extend(snap_inference::build_snap_inference_overlay(
+                &self.active_snap_guides,
+            ));
+        }
+        if mode == EditorMode::Pcb
+            && (!self.active_smart_guides.is_empty() || !self.active_smart_guide_refs.is_empty())
+        {
+            sheet.scene.overlay.extend(smart_guides::build_smart_guide_overlay(
+                &self.active_smart_guide_refs,
+                &self.active_smart_guides,
+            ));
         }
         if turn.is_some() {
             if std::mem::take(&mut sheet.look) {
@@ -4687,7 +5344,7 @@ impl KicadBloodPane {
             Mode::Tune => ToolKind::TuneLength,
             Mode::Via | Mode::Stack(_) => ToolKind::PlaceVia,
             Mode::Zone if sheet.tools.zone.keepout.is_some() => ToolKind::RuleArea,
-            Mode::Zone | Mode::ZoneFrom { .. } => ToolKind::DrawZone,
+            Mode::Zone | Mode::ZoneFrom { .. } | Mode::Stitching => ToolKind::DrawZone,
             Mode::Graphic(_) => ToolKind::DrawGraphic,
             Mode::Text(_) | Mode::Plate(..) => ToolKind::PlaceText,
             Mode::Label { .. } | Mode::Inside { .. } => ToolKind::Label,
@@ -4696,13 +5353,13 @@ impl KicadBloodPane {
             Mode::PlaceFootprint(_) => ToolKind::PlaceFootprint,
             Mode::Measure => ToolKind::Measure,
             Mode::Dimension(_) => ToolKind::Dimension,
-            Mode::Delete | Mode::ZoomArea | Mode::Recut(_) | Mode::Match(_) => ToolKind::Select,
+            Mode::Delete | Mode::ZoomArea | Mode::Recut(_) | Mode::Match(_) | Mode::Spread(_) => ToolKind::Select,
         };
         let status = &mut self.ui.status_bar;
         status.active_tool = match sheet.tools.measured() {
-            Some((mm, angle)) => format!("{}  {angle:.1}°", ui::format_coord(mm, status.use_mils)),
+            Some((mm, angle)) => format!("{}  {angle:.1}°", ui::format_coord(mm, status.unit())),
             None => match sheet.tools.routed() {
-                Some((net, mm)) => format!("{net}  {}  V via, / bend, Enter stop, Esc cancel", ui::format_coord(mm, status.use_mils)),
+                Some((net, mm)) => format!("{net}  {}{}  V via, / bend, Enter stop, Esc cancel", ui::format_coord(mm, status.unit()), routing::span_said(&sheet.tools)),
                 None if matches!(sheet.tools.mode(), Mode::Stack(_)) => match sheet.tools.stepping() {
                     Some((n, of)) => format!("Microvia stack: click for via {} of {of} · Ctrl any direction, Backspace takes one back, Esc cancel", n + 1),
                     None => "Microvia stack: click where it starts, Esc to stop".into(),
@@ -4713,19 +5370,14 @@ impl KicadBloodPane {
                 }
                 None if sheet.tools.tuned().is_some() => {
                     let t = sheet.tools.tuned().expect("just looked");
-                    let mm = |v| ui::format_coord(v, status.use_mils);
-                    let net = t.mate.as_ref().map_or(t.net.clone(), |m| format!("{} {}", t.net, m.net));
-                    match &t.why {
-                        Some(why) => format!("{net}  {}  {why}", mm(t.now)),
-                        None if t.reached() => format!("{net}  {} becomes {}  click to add bumps", mm(t.now), mm(t.then)),
-                        None => format!("{net}  {} becomes {}, {} short  click to add these, then go on elsewhere", mm(t.now), mm(t.then), mm(t.target - t.then)),
-                    }
+                    let unit = status.unit();
+                    bulk::tuning::said(t, sheet.tools.tunes(), &|v| ui::format_coord(v, unit))
                 }
                 None => match sheet.tools.paired() {
                     Some((nets, [p, n])) => format!(
-                        "{} {}  {} {}  skew {}  V vias, / bend, Enter stop, Esc cancel",
-                        nets[0], ui::format_coord(p, status.use_mils), nets[1], ui::format_coord(n, status.use_mils),
-                        ui::format_coord(p - n, status.use_mils)
+                        "{} {}  {} {}  skew {}{}  V vias, / bend, Enter stop, Esc cancel",
+                        nets[0], ui::format_coord(p, status.unit()), nets[1], ui::format_coord(n, status.unit()),
+                        ui::format_coord(p - n, status.unit()), routing::span_said(&sheet.tools)
                     ),
                     None => match sheet.tools.mode() {
                         Mode::Graphic(GraphicKind::Arc) => format!("Arc: {} · {}", sheet.tools.arc_way().label(), sheet.tools.arc_hint()),
@@ -4737,9 +5389,11 @@ impl KicadBloodPane {
                         Mode::Plate(Plate::Point, _) => "Point · Click where it goes".into(),
                         Mode::Zone if mode == EditorMode::Schematic => "Rule area · Click corners, double-click or End to close".into(),
                         Mode::ZoneFrom { cut: true, .. } => "Zone cutout · Click outline vertices, double-click or End to close".into(),
+                        Mode::Stitching => "Via stitching area · Click outline vertices, double-click or End to close".into(),
                         Mode::ZoneFrom { .. } => "Similar zone · Click outline vertices, double-click or End to close".into(),
                         _ => match sheet.tools.turning() {
                             Some(t) => format!("θ {:.2}°  Δθ {:+.2}°  type an angle, R next 90°, click or Enter done, Esc cancel", t.orientation(), t.delta()),
+                            None if sheet.sketch.is_some() => "Sketch Route (Shift+K)".into(),
                             None => self.ui.toolbar.active_tool.status_hint().to_string(),
                         },
                     },
@@ -4751,7 +5405,7 @@ impl KicadBloodPane {
             status.active_layer = sheet.tools.layer.clone();
             sheet.scene.active_layer = sheet.layers.iter().find(|l| l.name == sheet.tools.layer).map(|l| l.id);
         }
-        sheet.view.tool_active = !matches!(sheet.tools.mode(), Mode::Select);
+        sheet.view.tool_active = !matches!(sheet.tools.mode(), Mode::Select) || sheet.sketch.is_some();
         status.cursor_mm = sheet.view.display_cursor().unwrap_or(status.cursor_mm);
         status.origin_mm = sheet.view.origin;
         status.zoom_pct = sheet.view.px_per_mm() / 4. * 100.;
@@ -4761,26 +5415,32 @@ impl KicadBloodPane {
         let changed = !(shown || first.is_none() && self.ui.properties.selected.is_none()) || sheet.stale;
         if changed && turn.is_some() {
             let edited = std::mem::take(&mut sheet.stale);
-            match first.map(|id| (id, several::fields(sheet))) {
+            let fields = first.map(|id| (id, several::fields_typed(sheet)));
+            self.names.in_panel = matches!(&fields, Some((_, Ok((_, true)))));
+            match fields {
                 None => self.ui.properties.clear(),
-                Some((id, Ok(fields))) => {
+                Some((id, Ok((fields, _)))) => {
                     let title = fields.iter().find(|f| f.0 == "Reference").map_or(String::new(), |f| f.1.clone());
+                    let raw_fields: Vec<(String, String, bool)> = fields.iter().map(|(k, v, e, _)| (k.clone(), v.clone(), *e)).collect();
                     self.ui.properties.set_selection(
                         ui::SelectedItemSummary {
                             id,
-                            kind: heading(&fields),
+                            kind: heading(&raw_fields),
                             title,
                             selection_count: sheet.tools.selection.len(),
                             selection: sheet.tools.selection.iter().copied().collect(),
                         },
                         fields
                             .into_iter()
-                            .map(|(key, value, editable)| ui::PropertyField {
-                                group: "Properties".into(),
-                                label: key.clone(),
-                                key,
-                                value: ui::PropertyValue::Text(value),
-                                read_only: !editable,
+                            .map(|(key, value, editable, is_length)| {
+                                let val = several::held(&key, value, is_length);
+                                ui::PropertyField {
+                                    group: "Properties".into(),
+                                    label: key.clone(),
+                                    key,
+                                    value: val,
+                                    read_only: !editable,
+                                }
                             })
                             .collect(),
                     );
@@ -4799,7 +5459,12 @@ impl KicadBloodPane {
     /// Pours every zone on a copy of the board, then puts the copper in as one step.
     /// `actor` is the agent that asked, or `None` for the person.
     fn fill_zones(&mut self, actor: Option<String>, reply: Option<IpcEnvelope>, tries: u32, cx: &mut Context<Self>) {
-        self.fill_zones_scoped(actor, reply, None, tries, cx);
+        self.fill_zones_scoped(actor, reply, None, None, tries, cx);
+    }
+    /// The same after an edit of the person, as a part of that step when nothing was done since.
+    fn fill_zones_onto(&mut self, joins: Option<crate::engine::steps::Joinable>, cx: &mut Context<Self>) {
+        let redo = self.sheets.get(&EditorMode::Pcb).and_then(|s| s.doc.history().at(true));
+        self.fill_zones_scoped(None, None, None, Some(AfterEdit { joins, redo, around: None }), 0, cx);
     }
 
     fn fill_selected_zones(&mut self, cx: &mut Context<Self>) {
@@ -4834,7 +5499,7 @@ impl KicadBloodPane {
             Ok(only)
         })();
         match only {
-            Ok(only) => self.fill_zones_scoped(None, None, Some(only), 0, cx),
+            Ok(only) => self.fill_zones_scoped(None, None, Some(only), None, 0, cx),
             Err(e) => self.message = Some(e),
         }
     }
@@ -5074,6 +5739,7 @@ impl KicadBloodPane {
         actor: Option<String>,
         reply: Option<IpcEnvelope>,
         only: Option<Vec<String>>,
+        after: Option<AfterEdit>,
         tries: u32,
         cx: &mut Context<Self>,
     ) {
@@ -5128,15 +5794,41 @@ impl KicadBloodPane {
                     let open = this.sheets.get_mut(&EditorMode::Pcb).filter(|s| s.doc.path() == path);
                     let sheet = open.ok_or("The board was closed while its zones were being filled")?;
                     may(sheet, &actor)?;
-                    sheet.doc.finish_fill(actor.as_deref(), filled)
+                    let (joins, around) = after.as_ref().map_or((None, false), |a| (a.joins.clone(), a.around.is_some()));
+                    onto_step(&mut sheet.doc, joins, |doc| if around { doc.finish_around(actor.as_deref(), filled) } else { doc.finish_fill_first(actor.as_deref(), filled) })
                 });
                 // Someone was quicker. Pour what the board is now (preserving original UUID set).
-                if result.as_ref().is_err_and(|e| e == FILL_STALE) && tries < 3 {
+                let stale = result.as_ref().is_err_and(|e| e == FILL_STALE);
+                // Something was undone since the edit that this fill was for. A fill of what is there now would be a
+                // new step, after which nothing could be redone.
+                let undone = stale && after.as_ref().is_some_and(|a| {
+                    let open = this.sheets.get(&EditorMode::Pcb).filter(|s| s.doc.path() == path);
+                    open.is_some_and(|s| a.undone_since(s.doc.history().at(true)))
+                });
+                if undone {
+                    this.filling = false;
+                    this.message = Some("Undone while the zones were being filled, so they were not. Press B to fill them".into());
+                    this.sync();
+                    return cx.notify();
+                }
+                if stale && tries < 3 {
                     job.iter().for_each(Job::again);
                     this.fill_job = job;
-                    return this.fill_zones_scoped(actor, reply, only, tries + 1, cx);
+                    return this.fill_zones_scoped(actor, reply, only, after, tries + 1, cx);
                 }
                 this.filling = false;
+                let told = after.as_ref().and_then(|a| a.around.clone());
+                // New stitching vias are in other zones now. These are poured in the same step.
+                if let Some(sheet) = this.sheets.get_mut(&EditorMode::Pcb).filter(|_| result.is_ok() && told.is_none()) {
+                    let rest = sheet.doc.take_repour();
+                    if !rest.is_empty() {
+                        let (joins, redo) = (sheet.doc.history().last_group(), sheet.doc.history().at(true));
+                        let around = Some(Self::fill_completion_warning(scoped, ruled, overlap_warning.as_deref()));
+                        let shown = this.refresh(EditorMode::Pcb);
+                        this.say(shown);
+                        return this.fill_zones_scoped(actor, reply, Some(rest), Some(AfterEdit { joins, redo, around }), 0, cx);
+                    }
+                }
                 let result = result.and_then(|made| {
                     let who = actor.as_deref().unwrap_or(HUMAN_ACTOR_ID);
                     if let Some(sheet) = this.sheets.get_mut(&EditorMode::Pcb) {
@@ -5146,7 +5838,7 @@ impl KicadBloodPane {
                     Ok(made)
                 });
                 // Applying project rules does not verify the resulting connectivity.
-                let warning = Self::fill_completion_warning(scoped, ruled, overlap_warning.as_deref());
+                let warning = told.unwrap_or_else(|| Self::fill_completion_warning(scoped, ruled, overlap_warning.as_deref()));
                 match (reply, result) {
                     (Some(reply), Ok(ids)) => {
                         let uuids = this.sheets.get(&EditorMode::Pcb).map(|s| s.uuids(&ids));
@@ -5899,7 +6591,7 @@ impl KicadBloodPane {
         let modal = self.overlaid();
         self.spice_sim.is_open = simulator;
         let at_work = self.plan_hand.is_some() && mode == EditorMode::Pcb
-            || self.sheets.get(&mode).is_some_and(|s| s.tools.busy() || s.tools.turning().is_some());
+            || self.sheets.get(&mode).is_some_and(|s| s.tools.busy() || s.tools.turning().is_some() || s.sketching());
         if modal || at_work {
             return request.reply_ok(json!({"status": 7, "error": actions::OCCUPIED}));
         }
@@ -6107,7 +6799,7 @@ impl KicadBloodPane {
         let Some(sheet) = self.sheets.get_mut(&mode) else {
             return request.reply_ok(json!({"status": 3, "error": format!("No {} is open", mode.label())}));
         };
-        if sheet.tools.busy() || sheet.tools.turning().is_some() {
+        if sheet.tools.busy() || sheet.tools.turning().is_some() || sheet.sketching() {
             let why = if mode == EditorMode::Pcb {
                 "a tool is active in the PCB editor"
             } else {
@@ -6339,10 +7031,8 @@ impl KicadBloodPane {
                     Err(e) => e,
                 };
                 job.stop().check()?;
-                let cli = find_blood_cli().ok_or_else(|| {
-                    format!(
-                        "3D render failed (SexyRendr: {sexy_err}; blood-kicad-cli not found for software fallback)"
-                    )
+                let cli = crate::editors::multiboard::require_blood_cli().map_err(|e| {
+                    format!("3D render failed (SexyRendr: {sexy_err}; {e})")
                 })?;
                 return run_blood_pcb_render(&cli, &path, &out, 1920, 1200, &job)
                     .map_err(|cli_err| {
@@ -6352,8 +7042,7 @@ impl KicadBloodPane {
                         format!("3D render failed (SexyRendr: {sexy_err}; software fallback: {cli_err})")
                     });
             }
-            let cli = find_blood_cli()
-                .ok_or("No blood-kicad-cli beside the editor or installed (or set KICAD_BLOOD_CLI)")?;
+            let cli = crate::editors::multiboard::require_blood_cli()?;
             let cli = std::path::absolute(&cli).unwrap_or(cli);
             let mut warnings = Vec::new();
             let mut export_to = |staged_out: &Path| {
@@ -6469,8 +7158,8 @@ impl KicadBloodPane {
         self.update_pcb_dialog.is_open = true;
         self.update_pcb_dialog.netlist_path = Some(path);
         // Keep `delete_extra` off by default so importing a partial netlist never removes footprints unexpectedly.
-        self.update_pcb_dialog.options =
-            crate::engine::UpdateOptions { relink: false, delete_extra: false, replace: true };
+        // KiCad 17.4 (`dialog_import_netlist_base.cpp:61`) defaults `m_cbTransferGroups` to true for Import Netlist.
+        self.update_pcb_dialog.options = crate::engine::import_netlist_default_options();
         self.refresh_update_preview();
     }
 
@@ -6844,11 +7533,12 @@ impl KicadBloodPane {
         if let Ok(ver) = sheet.doc.board_version() {
             if ver < 20260513 {
                 return Err(
-                    "This board's file is from before copper thieving. Save it in the newest KiCad first."
+                    "This board's file is from before copper thieving. Use Upgrade File Format first."
                         .into(),
                 );
             }
         }
+        sheet.tools.follow_board(dimensions::Style::of(sheet.doc.path()));
         sheet.tools.zone.keepout = None;
         sheet.tools.zone.thieving = true;
         sheet.tools.set_mode(Mode::Zone);
@@ -6901,6 +7591,7 @@ impl KicadBloodPane {
     fn ask(&mut self, ask: Ask, value: impl Into<String>) {
         self.sizes_before = None;
         let choices = match &ask {
+            Ask::Structure(form) => form.choices(),
             Ask::Property { id, fields, index } if self.mode() == EditorMode::Schematic => {
                 let (key, now) = &fields[*index];
                 self.sheet().map(|s| s.doc.sheet_choices(*id, key, now)).unwrap_or_default()
@@ -6919,11 +7610,19 @@ impl KicadBloodPane {
             Ask::Label(LabelKind::Flag) => self.class_names(),
             Ask::SheetFile { .. } => self.sheet_files(),
             Ask::Unfold { nets, .. } => nets.clone(),
+            Ask::ChangeSheet(rows) => rows.iter().map(|r| r.0.clone()).collect(),
+            Ask::Wizard(q) => q.choices.clone(),
+            Ask::RemoteProvider => remote_symbols::providers(),
+            Ask::Team(q) => q.choices.clone(),
+            Ask::Chain(q) => q.choices.clone(),
             Ask::PartToMove { parts } => parts.clone(),
             Ask::SwapPin { with, .. } => with.iter().map(|w| w.0.clone()).collect(),
             Ask::ClassName { .. } => self.class_names().into_iter().chain(["Default".to_owned()]).collect(),
             Ask::SheetPin { inside } => inside.iter().map(|l| l.0.clone()).collect(),
             Ask::PlanSplit { id } => self.plan_nets(id),
+            Ask::PlanLayer { ids } => self.plan_layers(ids),
+            Ask::VersionControl(q) => q.choices(),
+            Ask::Version { versions, .. } => versions.iter().map(|v| v.label.clone()).collect(),
             Ask::Part | Ask::Footprint { .. } => self.footprints(),
             _ => vec![],
         };
@@ -6932,12 +7631,12 @@ impl KicadBloodPane {
     /// What a setting of this name can be.
     fn choices(&mut self, key: &str) -> Vec<String> {
         let board = self.mode() == EditorMode::Pcb;
-        let mils = self.ui.status_bar.use_mils;
+        let unit = self.ui.status_bar.unit();
         let Ok(sheet) = self.sheet() else { return vec![] };
         match key {
             "Track width" | "Via size" | "Pair width" if board => board_setup::sizes(sheet.doc.path(), key)
                 .into_iter()
-                .map(|sizes| sizes.into_iter().map(|mm| tool_options::shown(mm, mils)).collect::<Vec<_>>().join(" / "))
+                .map(|sizes| sizes.into_iter().map(|mm| tool_options::shown(mm, unit)).collect::<Vec<_>>().join(" / "))
                 .collect(),
             "Net" if board => {
                 let mut nets: Vec<String> = sheet.doc.nets().unwrap_or_default().into_iter().map(|n| n.0).collect();
@@ -6945,6 +7644,9 @@ impl KicadBloodPane {
                 nets.sort();
                 nets
             }
+            "Guarded Net" if board => self.choices("Net"),
+            "Mode" if board => ["Stitch", "Guard"].map(String::from).to_vec(),
+            "Layout" if board => super::stitching::Pattern::ALL.map(|p| p.name().to_owned()).to_vec(),
             "Layer" if board => sheet.layers.iter().map(|l| l.name.clone()).collect(),
             "Pad connection" => {
                 ["thermal", "solid", "thermal for through holes", "none"].map(String::from).to_vec()
@@ -6962,10 +7664,16 @@ impl KicadBloodPane {
     fn option(&mut self, option: Opt, window: &mut Window, cx: &mut Context<Self>) {
         self.message = None;
         self.focus.focus(window);
-        let mils = self.ui.status_bar.use_mils;
+        let unit = self.ui.status_bar.unit();
         if option == Opt::StartingWidth {
             // The check box is the same as the command, which knows the sizes in Board Setup.
             let done = self.turn_starting_width();
+            self.say(done);
+        } else if option == Opt::SquarePads {
+            let done = self.turn_square_pads();
+            self.say(done);
+        } else if let Opt::Spans(to) = option {
+            let done = self.turn_via_spans(Some(to));
             self.say(done);
         } else if let Opt::ArcBy(by) = option {
             let done = self.draw_arcs(Some(by), window, cx);
@@ -6974,7 +7682,7 @@ impl KicadBloodPane {
             if option.press(&mut sheet.tools) {
                 self.prompt = None;
             } else {
-                let value = option.value(&mut sheet.tools, mils);
+                let value = option.value(&mut sheet.tools, unit);
                 self.ask(Ask::Option(option), value);
             }
         }
@@ -6984,17 +7692,18 @@ impl KicadBloodPane {
     /// The sizes in Board Setup for new texts and lines, as they are now.
     fn board_sizes(&mut self) -> Result<(), String> {
         let sheet = self.sheet()?;
-        sheet.tools.dimensions = dimensions::Style::of(sheet.doc.path());
+        sheet.tools.follow_board(dimensions::Style::of(sheet.doc.path()));
         sheet.tools.follow_layer();
         Ok(())
     }
     /// Whether it was taken.
     fn set_option(&mut self, option: &Opt, value: &str) -> bool {
+        let unit = self.ui.status_bar.unit();
         let result = self.sheet().and_then(|s| {
             if *option == Opt::Another && !value.is_empty() && !tool_options::other_layers(&s.tools, &s.layers).iter().any(|l| l == value) {
                 return Err(format!("{value} is not another layer without copper"));
             }
-            option.set(&mut s.tools, value)
+            option.set(&mut s.tools, value, unit)
         });
         // What is being drawn may fit now, or not any more.
         let result = result.and_then(|_| self.sized_anew());
@@ -7011,6 +7720,7 @@ impl KicadBloodPane {
             && !matches!(
                 ask,
                 Ask::Property { .. }
+                    | Ask::Wizard(_)
                     | Ask::Option(_)
                     | Ask::With { .. }
                     | Ask::MicrowaveInductorLength { .. }
@@ -7021,6 +7731,10 @@ impl KicadBloodPane {
         }
         let place = if self.mode() == EditorMode::Schematic { Mode::PlaceSymbol } else { Mode::PlaceFootprint };
         let mode = match ask {
+            Ask::Structure(form) => {
+                let result = self.answer_structure(*form, &value);
+                return self.say(result);
+            }
             Ask::Label(kind) => Mode::Label { text: value, kind },
             Ask::Text => Mode::Text(value),
             Ask::Comment(draft) => {
@@ -7028,6 +7742,30 @@ impl KicadBloodPane {
                 return self.say(result);
             }
             Ask::ClassNets { .. } => return self.ask_class_name(value),
+            Ask::ChangeSheet(rows) => {
+                if let Some((_, instance_path, file)) = rows.into_iter().find(|r| r.0 == value)
+                    && self.hierarchy.tree.as_ref().and_then(|t| t.find_by_path(&instance_path)).is_some_and(|n| n.file == file)
+                {
+                    self.handle_hierarchy_action(HierarchyAction::NavigateTo { instance_path, file }, window, cx);
+                }
+                return;
+            }
+            Ask::Wizard(q) => {
+                let result = self.wizard_answer(q, value, window, cx);
+                return self.say(result);
+            }
+            Ask::RemoteProvider => {
+                let result = self.remote_symbols(value, window, cx);
+                return self.say(result);
+            }
+            Ask::Team(q) => {
+                let result = self.team_answer(*q, value, cx);
+                return self.say(result);
+            }
+            Ask::Chain(q) => {
+                let result = self.chain_answer(q, value);
+                return self.say(result);
+            }
             Ask::PartToMove { .. } => {
                 let result = self.carry_part(&value);
                 return self.say(result);
@@ -7049,6 +7787,10 @@ impl KicadBloodPane {
             }
             Ask::ImportSheet => {
                 let result = self.import_sheet_file(PathBuf::from(value.trim()), cx);
+                return self.say(result);
+            }
+            Ask::DrawSheetFromFile => {
+                let result = self.begin_draw_sheet_from_file(PathBuf::from(value.trim()));
                 return self.say(result);
             }
             Ask::MicrowaveSize(kind) => {
@@ -7160,16 +7902,22 @@ impl KicadBloodPane {
                 return self.say(result);
             }
             Ask::PlanNets { .. } | Ask::PlanNet { .. } | Ask::PlanNote { .. } | Ask::PlanSplit { .. } => return self.plan_answer(ask, value),
+            Ask::PlanLayer { ids } => return self.plan_layer_answer(ids, value),
+            Ask::VersionControl(q) => {
+                let value = if q.is_secret() { typed } else { value };
+                return self.vc_answer(q, value, cx);
+            }
+            Ask::Version { of, versions } => return self.version_answer(of, versions, value, cx),
             Ask::Mend(how) => {
                 let result = self.mend_answer(how, &value);
                 return self.say(result);
             }
-            Ask::SelectOnSheet(sheets) => {
-                let result = self.select_on_sheet_answer(&sheets, &value);
+            Ask::SpreadDistance => {
+                let result = self.spread_answer(&value);
                 return self.say(result);
             }
-            Ask::FilterSelection => {
-                let result = self.filter_selection_answer(&value);
+            Ask::SelectOnSheet(sheets) => {
+                let result = self.select_on_sheet_answer(&sheets, &value);
                 return self.say(result);
             }
             Ask::ViaTo { sort, raw, at } => {
@@ -7199,7 +7947,7 @@ impl KicadBloodPane {
             Ask::Property { id, fields, index } => {
                 if fields[index].1 != value {
                     let key = if new_net { crate::engine::NEW_NET.to_owned() } else { fields[index].0.clone() };
-                    self.set_property(id, key, value);
+                    self.set_property_in_unit(id, key, value);
                 }
                 return;
             }
@@ -7310,12 +8058,14 @@ impl KicadBloodPane {
             || (self.design_blocks.is_open && self.design_blocks.search_focused && matches!(self.mode(), EditorMode::Schematic | EditorMode::Pcb))
             || self.design_blocks.properties_dialog.is_some()
             || self.design_blocks.sheet_dialog.is_some()
+            || self.design_blocks.content_missing_dialog.is_some()
             || self.design_blocks.save_sheet_dialog.is_some()
             || (self.navigator.typing() && self.mode() == EditorMode::Schematic)
             || self.fields.is_some()
             || self.assign.is_some()
             || self.printing.is_some()
             || self.board_setup.is_open
+            || self.search.typing(self.mode())
             || self.sheets.get(&self.mode()).is_some_and(|s| s.tools.turning().is_some())
     }
 
@@ -7366,6 +8116,8 @@ impl KicadBloodPane {
                 if let Some(action) = action {
                     self.handle_board_setup(action, cx);
                 }
+            } else if self.search.typing(self.mode()) {
+                self.search_key("", false, false, Some(&s), cx);
             } else {
                 let _ = self.turn_key("", false, false, Some(&s));
             }
@@ -7398,6 +8150,13 @@ impl KicadBloodPane {
         let typed = k.key_char.clone().filter(|c| !cmd && !m.alt && !c.chars().any(char::is_control));
         cx.stop_propagation();
         cx.notify();
+        if self.comment_menu.take().is_some() {
+            match k.key.as_str() {
+                "escape" => return,
+                "enter" => return self.run(Command::Comment, window, cx),
+                _ => {}
+            }
+        }
         if self.page_settings.is_some() {
             return self.page_key(&k.key, cmd, m.shift, typed.as_deref(), cx);
         }
@@ -7427,6 +8186,12 @@ impl KicadBloodPane {
         }
         if let Some(dlg) = &mut self.design_blocks.sheet_dialog {
             if let Some(action) = dlg.key(&k.key, typed.as_deref(), m.shift) {
+                self.handle_design_block_panel_action(action, window, cx);
+            }
+            return;
+        }
+        if let Some(dlg) = &self.design_blocks.content_missing_dialog {
+            if let Some(action) = dlg.key(&k.key) {
                 self.handle_design_block_panel_action(action, window, cx);
             }
             return;
@@ -7467,7 +8232,7 @@ impl KicadBloodPane {
             return self.bulk_key(&k.key, cmd, m.shift, typed.as_deref(), cx);
         }
         if let Some(prompt) = &mut self.prompt {
-            if k.key == "enter" && m.shift && matches!(prompt.ask, Ask::Comment(_)) {
+            if k.key == "enter" && m.shift && prompt.is_long() {
                 return prompt.value.push('\n');
             }
             return self.prompt_key(&k.key, typed, window, cx);
@@ -7483,6 +8248,10 @@ impl KicadBloodPane {
         }
         if self.symbol_browser.is_open {
             return self.symbol_browser_key(&k.key, typed, window, cx);
+        }
+        // Keys it has no use for are the drawing's, as Ctrl+G and Undo.
+        if !self.overlaid() && self.search_key(&k.key, cmd, m.shift, typed.as_deref(), cx) {
+            return;
         }
         if self.ui.nets.is_open && self.ui.nets.typing && self.mode() == EditorMode::Pcb && self.ui.nets.key(&k.key, typed.as_deref()) {
             return;
@@ -7535,19 +8304,7 @@ impl KicadBloodPane {
             return;
         }
         if self.board_setup.is_open {
-            let (action, clip) = self.board_setup.key(&k.key, cmd, m.shift, typed.as_deref());
-            match clip {
-                Some(board_setup::Clip::Copy(text)) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
-                Some(board_setup::Clip::Paste) => {
-                    if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                        self.board_setup.paste(&text);
-                    }
-                }
-                None => {}
-            }
-            if let Some(action) = action {
-                self.handle_board_setup(action, cx);
-            }
+            self.setup_key(&k.key, cmd, m.shift, typed.as_deref(), cx);
             return;
         }
         if self.spice_sim.is_open {
@@ -7606,12 +8363,15 @@ impl KicadBloodPane {
             // These mean something else while a track is drawn.
             command = command.map(|c| match c {
                 Command::Flip => Command::AttemptFinish,
-                Command::Export => Command::RouteFromEnd,
+                Command::EditInEditor | Command::Export => Command::RouteFromEnd,
                 c => c,
             });
         }
         if kind == Kind::Pcb && self.sheet().is_ok_and(|s| s.tools.draws_lines()) {
             command = command.map(|c| line_width::while_drawing(c, cmd));
+        }
+        if kind == Kind::Pcb && drawing && !(cmd || m.shift || m.alt) && self.sheet().is_ok_and(|s| matches!(s.tools.mode(), Mode::Spread(_))) {
+            command = spread::while_spreading(&k.key).or(command);
         }
         if kind == Kind::Pcb && drawing && self.sheet().is_ok_and(|s| matches!(s.tools.mode(), Mode::Route | Mode::Pair)) {
             command = corner_modes::while_routing(&k.key, cmd, m.shift, m.alt).or(command);
@@ -7623,15 +8383,15 @@ impl KicadBloodPane {
             return cx.notify();
         }
         // Esc first ends what the person is doing, then the review.
-        if command == Some(Command::Cancel) && drawing && (self.step_back_axis() || self.step_back_inductor() || self.drop_origin_on_escape()) {
+        if command == Some(Command::Cancel) && drawing && (self.step_back_axis() || self.step_back_interactive_offset() || self.step_back_inductor() || self.drop_origin_on_escape()) {
             self.sync();
             return cx.notify();
         }
-        if command == Some(Command::Cancel) && drawing && self.review_is_last() {
+        if command == Some(Command::Cancel) && drawing && self.review_is_last() && self.sheet().is_ok_and(|s| s.sketch.is_none()) {
             return self.dismiss_review(cx);
         }
         match command {
-            Some(command) if drawing || command.of_panes() || matches!(command, Command::Palette | Command::Page(_)) => self.run(command, window, cx),
+            Some(command) if drawing || command.of_panes() || matches!(command, Command::Palette | Command::Page(_)) => self.run_by_key(command, window, cx),
             _ => cx.propagate(),
         }
     }
@@ -7693,12 +8453,12 @@ impl KicadBloodPane {
                         self.ask_again(option, value, before);
                         return self.sync();
                     }
-                    let (board, mils) = (self.mode() == EditorMode::Pcb, self.ui.status_bar.use_mils);
+                    let (board, unit) = (self.mode() == EditorMode::Pcb, self.ui.status_bar.unit());
                     let Ok(sheet) = self.sheet() else { return };
                     let all = tool_options::typed(&sheet.tools, board);
                     let next = all.iter().position(|o| *o == option).map_or(0, |i| (i + 1) % all.len());
                     if let Some(next) = all.get(next).cloned() {
-                        let value = next.value(&mut sheet.tools, mils);
+                        let value = next.value(&mut sheet.tools, unit);
                         self.ask(Ask::Option(next), value);
                         self.sizes_before = before;
                     }
@@ -7708,8 +8468,9 @@ impl KicadBloodPane {
                     let mut fields = fields;
                     if fields[index].1 != value {
                         let key = if new_net { crate::engine::NEW_NET.to_owned() } else { fields[index].0.clone() };
-                        self.set_property(id, key, value.clone());
-                        fields[index].1 = value;
+                        if self.set_property_in_unit(id, key, value.clone()) {
+                            fields[index].1 = value;
+                        }
                     }
                     let index = (index + 1) % fields.len();
                     let value = fields[index].1.clone();
@@ -7780,11 +8541,18 @@ impl KicadBloodPane {
         // Anything but a step or a look around gives up a turn by hand.
         let goes_on = matches!(command, Command::Rotate | Command::RotateBack | Command::RotateFreely | Command::ZoomIn | Command::ZoomOut | Command::Fit
             | Command::FitSelection | Command::GridNext | Command::GridPrevious | Command::Units | Command::ResetOrigin | Command::Comment | Command::LineMode(_) | Command::ArcMode(_) | Command::TurnArc | Command::DrawArcs(None));
+        if !goes_on {
+            self.forget_waiting();
+        }
         if !goes_on && let Ok(sheet) = self.sheet() && sheet.tools.turning().is_some() {
             sheet.tools.cancel();
         }
         let drawn = self.sheet().is_ok_and(|s| s.tools.routing());
-        let result = self.run_inner(command, window, cx);
+        let result = match self.sketch_command(command, cx) {
+            Some(done) => done,
+            None => self.run_inner(command, window, cx),
+        };
+        self.tend_sketch(cx);
         let on = self.keep_routing(command, drawn);
         self.say(result.and(on));
         self.sync();
@@ -7829,15 +8597,20 @@ impl KicadBloodPane {
                 self.ui.apply_local(&UiAction::OpenExportDialog);
             }
             Units => {
-                self.ui.status_bar.use_inches = false;
                 self.ui.apply_local(&UiAction::ToggleUnits);
+                self.sync_library_units(cx);
             }
             ImperialUnits => {
-                self.ui.status_bar.use_mils = false;
-                self.ui.status_bar.use_inches = true;
+                self.ui.status_bar.set_unit(LengthUnit::In);
+                self.sync_library_units(cx);
                 self.message = Some("Units: inches".into());
             }
-            GridNext => self.ui.status_bar.cycle_grid(),
+            GridNext => {
+                self.ui.status_bar.cycle_grid();
+                if let Err(why) = self.remember_grids() {
+                    self.message = Some(super::editing::said("Grid changed", Err(why)));
+                }
+            }
             LineMode(to) => self.choose_lines(to)?,
             ArcMode(to) => self.choose_arcs(to, cx)?,
             DrawArcs(to) => self.draw_arcs(to, window, cx)?,
@@ -7845,32 +8618,34 @@ impl KicadBloodPane {
                 let said = self.board()?.0.tools.switch_arrows()?;
                 self.message = Some(said.into());
             }
-            GridPrevious => self.ui.status_bar.step_grid(false),
-            GridFast1 | GridFast2 | GridFastCycle => {
-                let schematic = self.mode() == EditorMode::Schematic;
-                let sheet = self.sheet()?;
-                if schematic {
-                    sheet.view.fast_grid_1 = 1.27;
-                    sheet.view.fast_grid_2 = 0.635;
-                } else {
-                    sheet.view.fast_grid_1 = 0.5;
-                    sheet.view.fast_grid_2 = 0.25;
+            GridPrevious => {
+                self.ui.status_bar.step_grid(false);
+                if let Err(why) = self.remember_grids() {
+                    self.message = Some(super::editing::said("Grid changed", Err(why)));
                 }
+            }
+            GridFast1 | GridFast2 | GridFastCycle => {
+                let sheet = self.sheet()?;
                 let next = match command {
                     GridFast1 => sheet.view.set_fast_grid_1(),
                     GridFast2 => sheet.view.set_fast_grid_2(),
                     _ => sheet.view.cycle_fast_grid(),
                 };
                 self.ui.status_bar.grid_mm = next;
-                self.message = Some(format!(
-                    "Grid: {}",
-                    ui::status_bar::format_coord_unit(next, self.ui.status_bar.use_mils, self.ui.status_bar.use_inches)
-                ));
+                let said = format!("Grid: {}", ui::status_bar::format_grid(next, self.ui.status_bar.unit()));
+                let kept = self.remember_grids();
+                self.message = Some(super::editing::said(&said, kept));
             }
+            Search => self.toggle_search(cx)?,
             ToggleGridOverrides => {
                 let sheet = self.sheet()?;
                 sheet.view.grid_overrides = !sheet.view.grid_overrides;
-                self.message = Some(if sheet.view.grid_overrides { "Grid overrides: on" } else { "Grid overrides: off" }.into());
+                let said = if sheet.view.grid_overrides { "Grid overrides: on" } else { "Grid overrides: off" };
+                let kept = self.remember_grids();
+                self.message = Some(super::editing::said(said, kept));
+            }
+            ToggleSmartGuides => {
+                self.toggle_smart_guides();
             }
             TogglePolarCoords => {
                 self.ui.status_bar.polar_coords = !self.ui.status_bar.polar_coords;
@@ -7919,6 +8694,8 @@ impl KicadBloodPane {
             Page(mode) => self.enter(mode, cx),
             SplitRight | SplitDown => self.show_beside(tabs::Beside::Same, command == SplitDown, window, cx)?,
             Beside(mode) => self.show_beside(tabs::Beside::Partner(mode), false, window, cx)?,
+            NewWindow => self.open_in_window(tabs::Beside::Same, cx)?,
+            InWindow(mode) => self.open_in_window(tabs::Beside::Partner(mode), cx)?,
             ClosePane => {
                 let id = self.id();
                 self.close_leaf(id, window, cx);
@@ -7951,6 +8728,11 @@ impl KicadBloodPane {
                     }
                     return Ok(());
                 }
+                // As in KiCad, meanders that are being drawn are given up first.
+                if let Ok(sheet) = self.sheet() && sheet.tools.tunes() {
+                    sheet.tools.cancel();
+                    return Ok(());
+                }
                 self.history(false)?
             }
             Redo => self.history(true)?,
@@ -7959,6 +8741,7 @@ impl KicadBloodPane {
             SaveAs => self.ask_save_as(cx)?,
             SaveCopy => self.ask_save_copy(cx)?,
             Revert => self.ask_revert(window, cx)?,
+            UpgradeFormat => self.ask_upgrade_format(window, cx)?,
             Cut | Copy => {
                 self.copy(command == Cut, cx)?;
             }
@@ -7974,14 +8757,21 @@ impl KicadBloodPane {
             CopyByPoint => self.take_reference(true)?,
             MirrorAbout => self.take_axis()?,
             StartingWidth => self.turn_starting_width()?,
+            FirstKey => self.turn_first_key(),
+            SquarePads => self.turn_square_pads()?,
+            ViaSpan(to) => self.turn_via_spans(to)?,
+            SpreadTracks => self.start_spreading()?,
+            SpreadDistance(step) => self.change_spreading(step)?,
             NextLayerPair => self.next_pair()?,
             CustomSizes => self.ask_sizes()?,
             TrackCorners(to) => self.bend_tracks(to)?,
             LineWidth { up } => self.step_line_width(up)?,
-            BumpStep { spacing, up } => self.step_bumps(spacing, up)?,
+            BumpStep { spacing, up } => self.step_meanders(spacing, up)?,
             AttemptFinish => _ = self.attempt_finish()?,
             RouteFromEnd => self.route_from_end()?,
             RouteSelected(how) => self.route_selected(how)?,
+            SketchRoute => self.sketch_route(false, cx)?,
+            SketchSelected => self.sketch_route(true, cx)?,
             NetLines(how) => self.hide_chosen_nets(how)?,
             FindToMove => self.ask_part_to_move()?,
             OptimizeTracks => self.optimize_tracks()?,
@@ -8021,6 +8811,12 @@ impl KicadBloodPane {
             StackHere => self.stack_at_end()?,
             StackPlace => self.place_stack()?,
             StackFrom => self.stack_from()?,
+            StitchExclude => self.stitch_exclude()?,
+            StitchClear => self.stitch_clear()?,
+            RebuildAll => self.rebuild(bulk::stitching::Which::All)?,
+            RebuildTuning => self.rebuild(bulk::stitching::Which::Tuning)?,
+            RebuildSelected => self.rebuild(bulk::stitching::Which::Selected)?,
+            TerminalPad { second } => self.set_terminal_pad(second)?,
             Paste => self.paste(cx)?,
             Label => self.ask(Ask::Label(LabelKind::Local), ""),
             GlobalLabel => self.ask(Ask::Label(LabelKind::Global), ""),
@@ -8331,6 +9127,7 @@ impl KicadBloodPane {
             CursorClick => self.cursor_click(false, cx)?,
             CursorDblClick => self.cursor_click(true, cx)?,
             ShowDatasheet => self.show_datasheet(cx),
+            EditInEditor => self.edit_in_editor(cx),
             EditInLibrary => self.edit_in_library_editor(cx),
             ClearLocalRatsnest => {
                 if self.mode() != EditorMode::Pcb {
@@ -8412,31 +9209,51 @@ impl KicadBloodPane {
             PlanCorridor => self.plan_action(UiAction::DrawPlan { plane: false }, cx),
             PlanPlane => self.plan_action(UiAction::DrawPlan { plane: true }, cx),
             Highlight => {
-                let sheet = self.sheet()?;
-                let id = match sheet.view.cursor {
-                    Some(at) => sheet.doc.hit_seen(at, 5. / sheet.view.px_per_mm(), &sheet.scene)?,
-                    None => None,
-                };
-                // Over empty space it clears.
-                let net = match id {
-                    Some(id) => sheet.doc.properties(id)?.into_iter().find(|p| p.0 == "Net").map(|p| p.1),
-                    None => None,
-                };
-                let shown = sheet.highlight_mem.highlight_cursor(net.as_deref()).to_vec();
-                sheet.highlight_many(&shown)?;
-                self.ui.layers.highlighted_net = shown.first().cloned();
+                if self.mode() == EditorMode::Schematic {
+                    let at = self.sheet()?.view.cursor;
+                    self.highlight_on_sheet(at)?;
+                } else {
+                    let sheet = self.sheet()?;
+                    let tol = 5. / sheet.view.px_per_mm();
+                    let net = match sheet.view.cursor {
+                        Some(at) => match sheet.doc.hit_seen(at, tol, &sheet.scene)? {
+                            Some(id) => sheet
+                                .doc
+                                .properties(id)?
+                                .into_iter()
+                                .find(|p| p.0 == "Net")
+                                .map(|p| p.1)
+                                .filter(|s| !s.is_empty()),
+                            None => None,
+                        },
+                        None => None,
+                    };
+                    let shown = sheet.highlight_mem.highlight_cursor(net.as_deref()).to_vec();
+                    sheet.highlight_many(&shown)?;
+                    self.ui.layers.highlighted_net = shown.first().cloned();
+                }
             }
             ToggleNetHighlight => {
-                let sheet = self.sheet()?;
-                let shown = sheet.highlight_mem.toggle_current().to_vec();
-                sheet.highlight_many(&shown)?;
-                self.ui.layers.highlighted_net = shown.first().cloned();
+                if self.mode() == EditorMode::Schematic {
+                    let entry = self.sheet()?.sch_highlight.toggle_current().cloned();
+                    self.apply_sch_highlight_entry(entry.as_ref())?;
+                } else {
+                    let sheet = self.sheet()?;
+                    let shown = sheet.highlight_mem.toggle_current().to_vec();
+                    sheet.highlight_many(&shown)?;
+                    self.ui.layers.highlighted_net = shown.first().cloned();
+                }
             }
             ToggleLastNetHighlight => {
-                let sheet = self.sheet()?;
-                let shown = sheet.highlight_mem.toggle_last().to_vec();
-                sheet.highlight_many(&shown)?;
-                self.ui.layers.highlighted_net = shown.first().cloned();
+                if self.mode() == EditorMode::Schematic {
+                    let entry = self.sheet()?.sch_highlight.toggle_last().cloned();
+                    self.apply_sch_highlight_entry(entry.as_ref())?;
+                } else {
+                    let sheet = self.sheet()?;
+                    let shown = sheet.highlight_mem.toggle_last().to_vec();
+                    sheet.highlight_many(&shown)?;
+                    self.ui.layers.highlighted_net = shown.first().cloned();
+                }
             }
             ClearHighlight => {
                 self.sheet()?.clear_highlight()?;
@@ -8484,6 +9301,13 @@ impl KicadBloodPane {
     /// Commands that act on the open sheet's tools or camera.
     fn tool_command(&mut self, command: Command, window: &Window) -> Result<Vec<Edit>, String> {
         use Command::*;
+        if command == Cancel && self.constraint_pick.take().is_some() {
+            self.message = Some("Cancelled geometric constraint".into());
+            return Ok(vec![]);
+        }
+        if command == Cancel && self.cancel_sub_grid_place() {
+            return Ok(vec![]);
+        }
         let schematic = self.mode() == EditorMode::Schematic;
         // A symbol has only quarter turns.
         let own = if schematic { Default::default() } else { self.editing };
@@ -8503,8 +9327,9 @@ impl KicadBloodPane {
         };
         if command == Command::Cancel {
             sheet.children.clear();
+            sheet.construction = None;
         }
-        let net = match sheet.tools.selection.first().copied().filter(|_| command == Zone) {
+        let net = match sheet.tools.selection.first().copied().filter(|_| matches!(command, Zone | StitchArea)) {
             Some(id) => sheet.doc.properties(id)?.into_iter().find(|p| p.0 == "Net").map(|p| p.1).filter(|n| !n.is_empty()),
             None => None,
         };
@@ -8517,7 +9342,7 @@ impl KicadBloodPane {
         }
         let (seen, near) = (sheet.view.cursor, 3. / sheet.view.px_per_mm());
         let cursor = seen.unwrap_or_default();
-        let style = matches!(command, Dimension | Line).then(|| dimensions::Style::of(sheet.doc.path()));
+        let style = matches!(command, Dimension | Line | Zone | RuleArea).then(|| dimensions::Style::of(sheet.doc.path()));
         let direct_layer = (!schematic && matches!(command, FrontLayer | BackLayer | InnerLayer(_)))
             .then(|| direct_copper_layer_target(command, &sheet.layers));
         let (tools, mut pick) = sheet.picking(filter);
@@ -8555,8 +9380,14 @@ impl KicadBloodPane {
             Route => tools.set_mode(Mode::Route),
             RoutePair => tools.set_mode(Mode::Pair),
             TuneLength | TunePair | TuneSkew => {
-                tools.tune.partner = command == TuneSkew;
-                tools.tune.pair = command == TunePair;
+                if !tools.tune.known {
+                    tools.tune.take_up(&bulk::tuning::project_of(pick.doc.path()).unwrap_or_default());
+                }
+                tools.tune.kind = match command {
+                    TunePair => tune::Kind::Pair,
+                    TuneSkew => tune::Kind::Skew,
+                    _ => tune::Kind::Single,
+                };
                 tools.set_mode(Mode::Tune);
                 tools.guide(cursor, &mut pick);
             }
@@ -8574,7 +9405,12 @@ impl KicadBloodPane {
                 tools.zone.keepout = Some(Keepout::default());
                 tools.set_mode(Mode::Zone);
             }
+            StitchArea => {
+                tools.zone.net = net.unwrap_or_else(|| std::mem::take(&mut tools.zone.net));
+                tools.set_mode(Mode::Stitching);
+            }
             Zone | RuleArea => {
+                tools.follow_board(style.unwrap_or_default());
                 // On the active layer, whatever it is. On copper it takes the net of what is selected.
                 tools.zone.thieving = false;
                 tools.zone.layers.retain(|l| *l != tools.layer);
@@ -8585,13 +9421,13 @@ impl KicadBloodPane {
                 tools.set_mode(Mode::Zone);
             }
             Line => {
-                tools.dimensions = style.unwrap_or_default();
+                tools.follow_board(style.unwrap_or_default());
                 tools.follow_layer();
                 tools.set_mode(Mode::Graphic(GraphicKind::Line));
             }
             Measure => tools.set_mode(Mode::Measure),
             Dimension => {
-                tools.dimensions = style.unwrap_or_default();
+                tools.follow_board(style.unwrap_or_default());
                 tools.set_mode(Mode::Dimension(dimensions::Kind::Aligned));
             }
             FrontLayer | BackLayer | InnerLayer(_) if schematic => return Err("This works on a board".into()),
@@ -8634,6 +9470,9 @@ impl KicadBloodPane {
     /// A click in the chrome.
     fn act(&mut self, action: UiAction, window: &mut Window, cx: &mut Context<Self>) {
         self.message = None;
+        if !matches!(action, UiAction::ZoomIn | UiAction::ZoomOut) {
+            self.forget_waiting();
+        }
         self.focus.focus(window);
         self.refocus = true;
         match action {
@@ -8649,6 +9488,12 @@ impl KicadBloodPane {
                     return;
                 }
                 match id.as_str() {
+                    id if id.starts_with("api.plugin.") => {
+                        let result = self.invoke_plugin(id, window, cx);
+                        self.say(result);
+                        cx.notify();
+                        return;
+                    }
                     "sch.place_power" => {
                         self.open_symbol_browser(true, cx);
                         cx.notify();
@@ -8689,6 +9534,12 @@ impl KicadBloodPane {
                     }
                     Some(Entry::ImportSheet) => {
                         let res = self.import_sheet(cx);
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::DrawSheetFromFile) => {
+                        let res = self.draw_sheet_from_file(cx);
                         self.say(res);
                         cx.notify();
                         return;
@@ -8755,6 +9606,18 @@ impl KicadBloodPane {
                     }
                     Some(Entry::LibraryFootprintFields) => {
                         let res = self.show_footprint_fields_table(cx);
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::FootprintFields { export_tab }) => {
+                        let res = self.open_board_fields(export_tab);
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::ExportBomLegacy) => {
+                        let res = self.export_bom_legacy();
                         self.say(res);
                         cx.notify();
                         return;
@@ -8860,6 +9723,60 @@ impl KicadBloodPane {
                         cx.notify();
                         return;
                     }
+                    Some(Entry::ChangeSheet) => {
+                        if let Some(tree) = &self.hierarchy.tree {
+                            let rows = tree.in_page_order().into_iter().filter(|n| !n.looped && !n.missing)
+                                .map(|n| (format!("{} · {}", n.printed_page(), tree.name_path(&n.instance_path)), n.instance_path.clone(), n.file.clone()))
+                                .collect();
+                            self.ask(Ask::ChangeSheet(rows), "");
+                        } else {
+                            self.message = Some("Open a schematic first".into());
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::SymbolLinks(rescue)) => {
+                        let result = self.remap_or_rescue(rescue, window, cx);
+                        self.say(result);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::Wizard(action)) => {
+                        let result = self.wizard_action(action, window, cx);
+                        self.say(result);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::RemoteSymbols) => {
+                        let result = self.ask_remote_symbols();
+                        self.say(result);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::Team(op)) => {
+                        let result = self.team_begin(op);
+                        self.say(result);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::Chain(op)) => {
+                        let result = self.edit_chain(op);
+                        self.say(result);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::Plugins(show)) => {
+                        let result = self.refresh_plugins(show, cx);
+                        self.say(result);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::Embedded(op)) => {
+                        let res = self.embedded_file(op, window, cx);
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
                     Some(Entry::Migrate3DModels) => {
                         let res = self.open_migrate_3d_models(cx);
                         self.say(res);
@@ -8900,6 +9817,41 @@ impl KicadBloodPane {
                         self.show_hotkeys_help(window, cx);
                         return;
                     }
+                    Some(Entry::CompareHistory) => {
+                        let res = self.compare_with_history(cx);
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::Search) => {
+                        let res = self.toggle_search(cx);
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::VersionControl) => {
+                        let res = self.toggle_version_control(cx);
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::Rescue) => {
+                        let res = self.rescue_autosave(window, cx);
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::Help(link)) => {
+                        self.open_help(link, cx);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::Plan(choice)) => {
+                        let res = self.plan_choice(choice, cx);
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
                     Some(Entry::About) => {
                         self.show_about_dialog(window, cx);
                         return;
@@ -8934,6 +9886,12 @@ impl KicadBloodPane {
                     Some(Entry::CharacteristicsTable) => {
                         let res = self.place_characteristics_table();
                         self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::Structure(tool)) => {
+                        let result = self.start_structure(tool);
+                        self.say(result);
                         cx.notify();
                         return;
                     }
@@ -8979,6 +9937,30 @@ impl KicadBloodPane {
                         cx.notify();
                         return;
                     }
+                    Some(Entry::UnlinkLayout) => {
+                        let res = self.unlink_layout();
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::GeneratePlacementRuleAreas) => {
+                        let res = self.open_generate_placement_rule_areas();
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::ExpandToMatchingTopology) => {
+                        let res = self.expand_selection_to_topology(false);
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::ExpandToLargestTopology) => {
+                        let res = self.expand_selection_to_topology(true);
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
                     Some(Entry::ImportSpecctraSession) => {
                         let res = self.start_import_specctra_session(cx);
                         self.say(res);
@@ -8993,6 +9975,12 @@ impl KicadBloodPane {
                     }
                     Some(Entry::HighlightNetChain) => {
                         let res = self.highlight_net_chain();
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::ClearHighlight) => {
+                        let res = self.clear_highlight();
                         self.say(res);
                         cx.notify();
                         return;
@@ -9087,6 +10075,23 @@ impl KicadBloodPane {
                                 "Simulator track cursor: {}",
                                 if on { "on" } else { "off" }
                             ));
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::SimToggleSmithChart) => {
+                        if self.mode() != EditorMode::Schematic {
+                            self.say(Err("SPICE Simulator is available on schematics only.".into()));
+                        } else {
+                            match self.spice_sim.toggle_smith_chart() {
+                                Ok(on) => {
+                                    self.message = Some(format!(
+                                        "Simulator Smith chart: {}",
+                                        if on { "on" } else { "off" }
+                                    ));
+                                }
+                                Err(e) => self.say(Err(e)),
+                            }
                         }
                         cx.notify();
                         return;
@@ -9566,7 +10571,55 @@ impl KicadBloodPane {
                         return;
                     }
                     Some(Entry::RepairBoard) => {
-                        let res = self.repair_board();
+                        let res = self.repair_board(cx);
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::TableSelect(scope)) => {
+                        let res = self.expand_table_selection(scope);
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::TableChooseColumns) => {
+                        let res = self.open_select_columns();
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::TreeExpandAll) => {
+                        let res = self.tree_expand_all();
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::TreeCollapseAll) => {
+                        let res = self.tree_collapse_all();
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::LoadFootprintFromBoard) => {
+                        let res = self.load_footprint_from_board(cx);
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::Collect3DModels) => {
+                        let res = self.collect_3d_models();
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::Extract3DModels) => {
+                        let res = self.extract_3d_models();
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::EditAssembly) => {
+                        let res = self.edit_assembly(cx);
                         self.say(res);
                         cx.notify();
                         return;
@@ -9613,6 +10666,14 @@ impl KicadBloodPane {
                     }
                     Some(Entry::Variables) => {
                         let opened = self.open_variables();
+                        self.say(opened);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::Bulk(bulk::Kind::Point)) if self.mode() == EditorMode::Footprint => {
+                        let opened = self.libraries.get(&EditorMode::Footprint)
+                            .ok_or_else(|| "No footprint library is open.".to_string())
+                            .and_then(|lib| lib.update(cx, |editor, cx| editor.open_move_point(cx)));
                         self.say(opened);
                         cx.notify();
                         return;
@@ -9666,6 +10727,24 @@ impl KicadBloodPane {
                     }
                     Some(Entry::Align(op)) => {
                         self.align_selection(op);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::CenterBetween(axis)) => {
+                        let res = self.begin_center_between(axis);
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::PickGroupMember) => {
+                        let res = self.begin_pick_group_member();
+                        self.say(res);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::InteractiveOffset) => {
+                        let res = self.take_interactive_offset();
+                        self.say(res);
                         cx.notify();
                         return;
                     }
@@ -9726,7 +10805,7 @@ impl KicadBloodPane {
                 return self.export(format, PathBuf::from(self.ui.export_dialog.output_dir.clone()), None, cx);
             }
             UiAction::SetProperty { item_id, key, value } => {
-                let value = value.display(false);
+                let value = value.display(crate::engine::LengthUnit::Mm);
                 self.set_property(item_id, key, value);
             }
             UiAction::ToggleNetLines(ref net) => {
@@ -9734,9 +10813,20 @@ impl KicadBloodPane {
                 self.say(done);
             }
             UiAction::HighlightNet(ref net) => {
+                let is_sch = self.mode() == EditorMode::Schematic;
                 let result = self.sheet().and_then(|s| {
                     let shown = s.highlight_mem.highlight_explicit(net.as_deref()).to_vec();
-                    s.highlight_many(&shown)
+                    if is_sch {
+                        match net.as_deref().filter(|n| !n.is_empty()) {
+                            Some(n) => s.sch_highlight.set(net_chain_highlight::SchHighlightEntry::scalar(n)),
+                            None => s.sch_highlight.clear(),
+                        }
+                    }
+                    s.highlight_many(&shown)?;
+                    if is_sch && let Some(n) = net.as_deref().filter(|n| !n.is_empty()) {
+                        s.highlighted_sch_conn = Some(n.to_owned());
+                    }
+                    Ok(())
                 });
                 if result.is_ok() {
                     self.ui.apply_local(&action);
@@ -9779,6 +10869,14 @@ impl KicadBloodPane {
             }
             _ => {
                 self.ui.apply_local(&action);
+                if matches!(action, UiAction::ToggleUnits) {
+                    self.sync_library_units(cx);
+                }
+                if matches!(action, UiAction::CycleGrid) {
+                    if let Err(why) = self.remember_grids() {
+                        self.message = Some(super::editing::said("Grid changed", Err(why)));
+                    }
+                }
                 self.list_nets();
                 if matches!(action, UiAction::TogglePanel(ui::PanelId::NetInspector)) {
                     self.inspect_nets();
@@ -9924,8 +11022,10 @@ impl KicadBloodPane {
             return;
         }
         self.note_canvas_input();
+        self.leave_search();
         self.focus.focus(window);
         cx.notify();
+        self.right_press = None;
         if e.button != MouseButton::Left {
             if e.button == MouseButton::Right && let Ok(sheet) = self.sheet() {
                 if sheet.tools.turning().is_some() {
@@ -9937,6 +11037,11 @@ impl KicadBloodPane {
                     sheet.tools.start_zoom_out(raw);
                     return self.sync();
                 }
+                if !sheet.tools.busy() && matches!(self.mode(), EditorMode::Pcb | EditorMode::Schematic)
+                    && self.comments_available(cx)
+                {
+                    self.right_press = Some(e.position);
+                }
             }
             self.panning = Some(e.position);
             return;
@@ -9945,14 +11050,39 @@ impl KicadBloodPane {
         let _turn = self.my_turn();
         let Ok(sheet) = self.sheet() else { return };
         let raw = sheet.view.pointer(e.position);
-        let at = sheet.meant(raw, Mods { shift: e.modifiers.shift, ctrl: e.modifiers.secondary() });
+        let mut at = sheet.meant(raw, Mods { shift: e.modifiers.shift, ctrl: e.modifiers.secondary() });
+        if let Some(snapped) = self.snap_to_board_sub_grid(raw, e.modifiers.shift) {
+            at = snapped;
+        }
+        self.apply_snap_inference(raw, &mut at, e.modifiers.shift, e.modifiers.secondary());
+        self.apply_smart_guides(raw, &mut at, e.modifiers.shift, e.modifiers.alt);
+        let Ok(sheet) = self.sheet() else { return };
         let mods = Mods { shift: e.modifiers.shift, ctrl: e.modifiers.secondary() };
         sheet.children.clear();
+        if self.structure_click(at, e.click_count >= 2) {
+            self.canvas_down = false;
+            return;
+        }
         if self.aim_origin(raw, mods, true, cx) {
+            return self.sync();
+        }
+        if self.sketch_down(raw, mods.shift, e.click_count, cx) {
             return self.sync();
         }
         if self.click_plan(raw, at, mods.shift, e.click_count) {
             return self.sync();
+        }
+        if self.constraint_pick.is_some() {
+            let res = self.handle_constraint_pick_click(raw);
+            if let Err(err) = res {
+                self.message = Some(err);
+            }
+            self.sync();
+            return cx.notify();
+        }
+        if self.sub_grid_place.is_some() && self.handle_sub_grid_click(at) {
+            self.sync();
+            return cx.notify();
         }
         self.emit_marker_click_at(raw, cx);
         self.fit_lines(mods.ctrl);
@@ -10001,6 +11131,9 @@ impl KicadBloodPane {
     /// all other phases (idle `Select`, `Phase::Path` wires/shapes, `Phase::Carry` Move, `Phase::Paste` Ctrl+V)
     /// take the real `down` + `up` click at the cursor.
     fn cursor_click(&mut self, dbl: bool, cx: &mut Context<Self>) -> Result<(), String> {
+        self.click_from(dbl, Place::Mouse, cx)
+    }
+    fn click_from(&mut self, dbl: bool, place: Place, cx: &mut Context<Self>) -> Result<(), String> {
         let routing = self.sheet()?.tools.routing();
         if routing {
             let (sheet, filter) = self.picked()?;
@@ -10030,8 +11163,9 @@ impl KicadBloodPane {
                 sheet.meant(p, mods)
             });
             sheet.children.clear();
-            (raw, at)
+            (if place == Place::Cursor { at } else { raw }, at)
         };
+        if self.structure_click(at, dbl) { return Ok(()); }
         if self.aim_origin(raw, mods, true, cx) {
             self.sync();
             return Ok(());
@@ -10061,7 +11195,7 @@ impl KicadBloodPane {
             }
         }
         let (tools, mut pick) = sheet.picking(filter);
-        let edits = tools.down(raw, at, clicks, mods, &mut pick);
+        let edits = if dbl { tools.end_here(raw, at, mods, &mut pick) } else { tools.down(raw, at, 1, mods, &mut pick) };
         let mut error = pick.error;
         let edits = match guard_delete_locked(sheet, edits) {
             Ok(edits) => edits,
@@ -10105,6 +11239,12 @@ impl KicadBloodPane {
         if e.pressed_button.is_some() {
             self.note_canvas_input();
         }
+        if let Some(start) = self.right_press {
+            if e.pressed_button == Some(MouseButton::Right) && comment::is_click(start, e.position) {
+                return;
+            }
+            self.right_press = None;
+        }
         let zoom_right = e.pressed_button == Some(MouseButton::Right)
             && self.sheets.get(&self.mode()).is_some_and(|s| *s.tools.mode() == Mode::ZoomArea);
         let from = if !zoom_right && matches!(e.pressed_button, Some(MouseButton::Middle | MouseButton::Right)) {
@@ -10120,9 +11260,28 @@ impl KicadBloodPane {
             sheet.view.pan([f32::from(d.x) as f64, f32::from(d.y) as f64]);
         }
         let raw = sheet.view.pointer(e.position);
-        let at = sheet.meant(raw, Mods { shift: e.modifiers.shift, ctrl: e.modifiers.secondary() });
+        let mut at = sheet.meant(raw, Mods { shift: e.modifiers.shift, ctrl: e.modifiers.secondary() });
+        if let Some(snapped) = self.snap_to_board_sub_grid(raw, e.modifiers.shift) {
+            at = snapped;
+        }
+        if self.sub_grid_place.is_some() && self.handle_sub_grid_move(at) {
+            self.sync();
+            return cx.notify();
+        }
+        self.apply_snap_inference(raw, &mut at, e.modifiers.shift, e.modifiers.secondary());
+        self.apply_smart_guides(raw, &mut at, e.modifiers.shift, e.modifiers.alt);
+        let Ok(sheet) = self.sheet() else { return };
+        if let Some(draft) = sheet.construction.as_mut() {
+            draft.hover(at);
+            self.sync();
+            return cx.notify();
+        }
         let threshold = 4. / sheet.view.px_per_mm();
         if self.aim_origin(raw, Mods { shift: e.modifiers.shift, ctrl: e.modifiers.secondary() }, false, cx) {
+            self.sync();
+            return cx.notify();
+        }
+        if self.sketch_move(raw, e.pressed_button == Some(MouseButton::Left)) {
             self.sync();
             return cx.notify();
         }
@@ -10134,8 +11293,15 @@ impl KicadBloodPane {
         let Ok(sheet) = self.sheet() else { return };
         self.fit_lines(e.modifiers.secondary());
         self.see_start(raw, at, Mods { shift: e.modifiers.shift, ctrl: e.modifiers.secondary() }, e.pressed_button.is_none());
-        let Ok(sheet) = self.sheet() else { return };
+        let Ok((sheet, filter)) = self.picked() else { return };
         sheet.tools.moved_to(raw, at, threshold);
+        let dragged_cells = {
+            let (tools, mut pick) = sheet.picking(filter);
+            tools.drag_cells(&mut pick)
+        };
+        if dragged_cells {
+            sheet.scene.selected = sheet.tools.selection.iter().copied().collect();
+        }
         if let Some(turn) = sheet.tools.turning_mut() {
             turn.point(raw);
         }
@@ -10179,6 +11345,11 @@ impl KicadBloodPane {
             return;
         }
         self.note_canvas_input();
+        let raw = self.sheet().map(|s| s.view.pointer(e.position));
+        if let Ok(raw) = raw && self.sketch_up(raw, cx) {
+            self.sync();
+            return cx.notify();
+        }
         if self.drop_plan() {
             self.sync();
             return cx.notify();
@@ -10187,7 +11358,7 @@ impl KicadBloodPane {
         let Ok(sheet) = self.sheet() else { return };
         let raw = sheet.view.pointer(e.position);
         let mods = Mods { shift: e.modifiers.shift, ctrl: e.modifiers.secondary() };
-        if self.drop_axis(raw, mods) || self.drop_inductor(raw, mods) {
+        if self.drop_axis(raw, mods) || self.drop_interactive_offset(raw, mods) || self.drop_inductor(raw, mods) {
             self.sync();
             return cx.notify();
         }
@@ -10239,6 +11410,13 @@ impl KicadBloodPane {
             return self.finish_zoom_out(e, cx);
         }
         self.panning = None;
+        if let Some(start) = self.right_press.take()
+            && e.button == MouseButton::Right && comment::is_click(start, e.position)
+        {
+            self.select_for_comment(start);
+            self.comment_menu = Some(e.position);
+            cx.notify();
+        }
         self.note_canvas_input();
     }
     fn pan_up_out(&mut self, e: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -10247,6 +11425,7 @@ impl KicadBloodPane {
         {
             return self.finish_zoom_out(e, cx);
         }
+        self.right_press = None;
         if self.panning.take().is_some() {
             self.note_canvas_input();
         }
@@ -10506,6 +11685,9 @@ impl KicadBloodPane {
         if matches!(&request.command, IpcCommand::Raw { cmd, .. } if cmd == "checks.click_marker") {
             return self.route_click_marker(request, window, cx);
         }
+        if matches!(&request.command, IpcCommand::Raw { cmd, .. } if cmd.starts_with("window.")) {
+            return self.route_window(request, cx);
+        }
         if matches!(&request.command, IpcCommand::Raw { cmd, .. } if cmd == "frame.show") {
             return self.route_show(request, window, cx);
         }
@@ -10539,7 +11721,7 @@ impl KicadBloodPane {
             && self.target(Some(name), false).is_err()
             && let Some(pane) = self.other_panes().into_iter().find(|p| p.read(cx).target(Some(name), false).is_ok())
         {
-            return window.defer(cx, move |window, cx| pane.update(cx, |p, cx| p.handle(request, window, cx)));
+            return self.group.in_window_of(pane.entity_id(), window, cx, move |window, cx| pane.update(cx, |p, cx| p.handle(request, window, cx)));
         }
         let result = match request.command.clone() {
             IpcCommand::Open { path } => return self.open(path, Some(request), cx),
@@ -10562,6 +11744,17 @@ impl KicadBloodPane {
             IpcCommand::RunDrc => return self.check(EditorMode::Pcb, Some(request), cx),
             IpcCommand::RenderCapture { mode, out_path, width, height } => {
                 return self.capture(&mode, out_path, width, height, request, cx);
+            }
+            // It tells the nets, too.
+            IpcCommand::Raw { cmd, .. } if cmd == "items.get" && self.target(request.document.as_deref(), true) == Ok(EditorMode::Schematic)
+                && !self.sheet_names_known(cx) && self.looking_up() =>
+            {
+                return cx.spawn_in(window, async move |this, cx| {
+                    while this.update(cx, |p, _| p.looking_up()).unwrap_or(false) {
+                        cx.background_executor().timer(Duration::from_millis(20)).await;
+                    }
+                    let _ = this.update_in(cx, |p, window, cx| p.handle(request, window, cx));
+                }).detach();
             }
             command => {
                 let from = (request.actor.clone(), request.document.clone(), request.tx_id);
@@ -10804,15 +11997,24 @@ impl KicadBloodPane {
                 done()
             }
             HighlightSet { net: Some(net), .. } => {
+                let is_sch = self.mode() == EditorMode::Schematic;
                 let sheet = sheet!();
                 let shown = sheet.highlight_mem.highlight_explicit(Some(&net)).to_vec();
+                if is_sch {
+                    sheet.sch_highlight.set(net_chain_highlight::SchHighlightEntry::scalar(&net));
+                }
                 sheet.highlight_many(&shown)?;
+                if is_sch {
+                    sheet.highlighted_sch_conn = Some(net.clone());
+                }
                 self.ui.layers.highlighted_net = shown.first().cloned();
                 done()
             }
             HighlightSet { ids, net: None } => {
                 let sheet = sheet!();
-                let ids = sheet.resolve(ids)?.into_iter().collect();
+                let ids: HashSet<u64> = sheet.resolve(ids)?.into_iter().collect();
+                sheet.lit_later = None;
+                sheet.lit_for = (Default::default(), ids.iter().copied().collect());
                 sheet.light((ids, Default::default()));
                 done()
             }
@@ -11049,6 +12251,7 @@ fn tool_command(tool: ToolKind) -> Command {
 }
 
 enum Entry {
+    Structure(board_structure::Tool),
     Spice,
     PageSettings,
     Fields,
@@ -11056,6 +12259,7 @@ enum Entry {
     OlderVersion,
     AppendBoard,
     ImportSheet,
+    DrawSheetFromFile,
     ExportCmp,
     ImportFpAssignments,
     ExportRpt,
@@ -11080,6 +12284,14 @@ enum Entry {
     DesignBlockSaveToLinked,
     DesignBlockApplyLayout,
     ConfigurePaths,
+    ChangeSheet,
+    SymbolLinks(bool),
+    Wizard(footprint_wizard::Action),
+    RemoteSymbols,
+    Team(team_library::Action),
+    Chain(net_chain_edit::Action),
+    Plugins(bool),
+    Embedded(embedded_files::Operation),
     Migrate3DModels,
     RouterSettings,
     DiffPairDimensions,
@@ -11089,10 +12301,19 @@ enum Entry {
     BusSyntaxHelp,
     ListHotkeys,
     About,
+    CompareHistory,
+    Rescue,
+    VersionControl,
+    Search,
+    Help(help_links::Link),
+    Plan(plan::menu::Choice),
     ExportFootprints,
     ExportSymbols,
     ExportDrawingToClipboard,
     ExcludeMarker,
+    CenterBetween(align::CenterAxis),
+    PickGroupMember,
+    InteractiveOffset,
     CharacteristicsTable,
     Microwave(microwave::MicrowaveKind),
     MicrowaveInductor,
@@ -11101,9 +12322,14 @@ enum Entry {
     CopperThievingZone,
     RepeatLayout,
     UpdateLinkedLayouts,
+    UnlinkLayout,
+    GeneratePlacementRuleAreas,
+    ExpandToMatchingTopology,
+    ExpandToLargestTopology,
     ImportSpecctraSession,
     ImportNetlist,
     HighlightNetChain,
+    ClearHighlight,
     UpdateNetHighlighting,
     MarkSimExclusions,
     ShowOpVoltages,
@@ -11111,6 +12337,7 @@ enum Entry {
     SimToggleLegend,
     SimToggleCursors,
     SimToggleTrackCursor,
+    SimToggleSmithChart,
     SimEditAnalysis,
     SimUserDefinedSignals,
     SimToggleDottedSecondary,
@@ -11143,10 +12370,20 @@ enum Entry {
     UpdateLocalRatsnest,
     RehatchShapes,
     RepairBoard,
+    TableSelect(table_select::TableSelectionScope),
+    TableChooseColumns,
+    TreeExpandAll,
+    TreeCollapseAll,
+    LoadFootprintFromBoard,
+    Collect3DModels,
+    Extract3DModels,
+    EditAssembly,
     CheckFootprint,
     ShowFootprintUsers,
     LibrarySymbolFields { related_only: bool },
     LibraryFootprintFields,
+    FootprintFields { export_tab: bool },
+    ExportBomLegacy,
     ImportForeign,
     Calculator,
     /// The field simulator, of the whole board or of what is chosen.
@@ -11173,6 +12410,10 @@ enum QuickAction {
     CycleBodyStyle,
     ClearVariantSymbol,
     RemoveConstraints,
+    AddConstraint(geometric_constraints::ConstraintKind),
+    ShowConstraints(bool),
+    ToggleAutoConstraints,
+    PlaceSubGrid,
     ToggleFpAttr(crate::engine::FootprintAttr),
     CopyPadSettings,
     ApplyPadSettings,
@@ -11588,12 +12829,6 @@ impl KicadBloodPane {
         if dirty {
             return Err("Save the symbol library before adding to schematic.".into());
         }
-        if unit.style > 1 {
-            return Err(
-                "Placing an alternate body style is not yet supported; switch to the default body style first."
-                    .into(),
-            );
-        }
         let sch_dir = self
             .sheets
             .get(&EditorMode::Schematic)
@@ -11613,6 +12848,7 @@ impl KicadBloodPane {
         if let Ok(sheet) = self.sheet() {
             sheet.tools.set_mode(Mode::PlaceSymbol(lib_id.clone()));
             sheet.tools.part.unit = unit.number;
+            sheet.tools.part.style = unit.style;
         }
         self.message = Some(format!("Place {lib_id}"));
         Ok(())
@@ -12419,6 +13655,166 @@ fn nearest_kicad_pro_dir(start: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
+/// Persisted grid state for one editor mode (Schematic or PCB).
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Kept {
+    grid_mm: f64,
+    fast: [f64; 2],
+    on: bool,
+    overrides: bulk::GridOverrides,
+}
+
+impl Kept {
+    fn valid_len(v: f64) -> bool {
+        v.is_finite() && (0.001..=1000.0).contains(&v)
+    }
+
+    fn sanitized(mut self) -> Option<Self> {
+        if !Self::valid_len(self.grid_mm)
+            || !Self::valid_len(self.fast[0])
+            || !Self::valid_len(self.fast[1])
+        {
+            return None;
+        }
+        let clean = |o: Option<f64>| o.filter(|&v| Self::valid_len(v));
+        self.overrides.tracks = clean(self.overrides.tracks);
+        self.overrides.vias = clean(self.overrides.vias);
+        self.overrides.connected = clean(self.overrides.connected);
+        self.overrides.text = clean(self.overrides.text);
+        self.overrides.graphics = clean(self.overrides.graphics);
+        self.overrides.wires = clean(self.overrides.wires);
+        Some(self)
+    }
+}
+
+/// Persisted grid settings for Schematic (`schematic`) and PCB (`pcb`) editors, saved in
+/// `theme::settings_file("grids.json")` so choices survive restarts without touching KiCad's
+/// own settings files.
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+struct KeptGrids {
+    schematic: Option<Kept>,
+    pcb: Option<Kept>,
+}
+
+impl KeptGrids {
+    fn file_from(is_test: bool, test_dir: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+        if is_test {
+            return test_dir
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .map(|d| d.join("grids.json"));
+        }
+        crate::theme::settings_file("grids.json")
+    }
+
+    fn file() -> Option<PathBuf> {
+        let test_dir = std::env::var_os("BACKPLANE_ECAD_SETTINGS_DIR");
+        Self::file_from(cfg!(test), test_dir.as_deref())
+    }
+
+    fn read(file: &Path) -> Option<Self> {
+        let raw: Self = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+        Some(Self {
+            schematic: raw.schematic.and_then(Kept::sanitized),
+            pcb: raw.pcb.and_then(Kept::sanitized),
+        })
+    }
+
+    fn write(&self, file: &Path) -> Result<(), String> {
+        let shown = |e: &dyn std::fmt::Display| format!("{}: {e}", file.display());
+        std::fs::create_dir_all(file.parent().unwrap_or(Path::new("."))).map_err(|e| shown(&e))?;
+        let text = serde_json::to_vec_pretty(self).map_err(|e| shown(&e))?;
+        crate::engine::write_atomic(file, &text).map_err(|e| shown(&e))
+    }
+
+    fn kept() -> Self {
+        Self::file().and_then(|f| Self::read(&f)).unwrap_or_default()
+    }
+
+    fn slot_mut(&mut self, mode: EditorMode) -> Option<&mut Option<Kept>> {
+        match mode {
+            EditorMode::Schematic => Some(&mut self.schematic),
+            EditorMode::Pcb => Some(&mut self.pcb),
+            _ => None,
+        }
+    }
+
+    fn slot(&self, mode: EditorMode) -> Option<Kept> {
+        match mode {
+            EditorMode::Schematic => self.schematic,
+            EditorMode::Pcb => self.pcb,
+            _ => None,
+        }
+    }
+
+    fn take_from(&mut self, sheet: &Sheet, mode: EditorMode, base_grid_mm: f64) -> Result<(), String> {
+        let Some(slot) = self.slot_mut(mode) else { return Ok(()) };
+        let v = &sheet.view;
+        let kept = Kept {
+            grid_mm: if Kept::valid_len(base_grid_mm) { base_grid_mm } else { v.grid_mm },
+            fast: [v.fast_grid_1, v.fast_grid_2],
+            on: v.grid_overrides,
+            overrides: sheet.grid_overrides,
+        };
+        let Some(kept) = kept.sanitized() else { return Ok(()) };
+        *slot = Some(kept);
+        let Some(file) = Self::file() else {
+            return if cfg!(test) { Ok(()) } else { Err("There is no settings folder".into()) };
+        };
+        let mut merged = Self::read(&file).unwrap_or(*self);
+        if let Some(dst) = merged.slot_mut(mode) {
+            *dst = Some(kept);
+        }
+        merged.write(&file)
+    }
+
+    fn put_on(&self, sheet: &mut Sheet, mode: EditorMode) {
+        let Some(k) = self.slot(mode) else { return };
+        [sheet.view.fast_grid_1, sheet.view.fast_grid_2] = k.fast;
+        sheet.view.grid_overrides = k.on;
+        sheet.grid_overrides = k.overrides;
+    }
+
+    fn apply_to_status_bar(&self, bar: &mut ui::StatusBarState) {
+        if let Some(s) = self.schematic {
+            bar.show_grid_of(true);
+            bar.grid_mm = s.grid_mm;
+        }
+        bar.show_grid_of(false);
+        if let Some(p) = self.pcb {
+            bar.grid_mm = p.grid_mm;
+        }
+    }
+}
+
+/// For a fill that comes by itself after an edit of the person.
+#[derive(Clone)]
+struct AfterEdit {
+    /// The step of that edit. None when it was only in the project.
+    joins: Option<crate::engine::steps::Joinable>,
+    /// What could be redone when the fill began.
+    redo: Option<u64>,
+    /// These are the zones that stitching vias went into when others were poured, and what is told of the whole.
+    around: Option<String>,
+}
+impl AfterEdit {
+    fn undone_since(&self, redo: Option<u64>) -> bool {
+        redo.is_some() && redo != self.redo
+    }
+}
+
+/// Puts a refill in as a part of the step `joins`, or as one of its own when that is not the last any more.
+pub(crate) fn finish_fill_onto(doc: &mut Document, joins: Option<crate::engine::steps::Joinable>, actor: Option<&str>, filled: crate::engine::Filled) -> Result<Vec<u64>, String> {
+    onto_step(doc, joins, |doc| doc.finish_fill(actor, filled))
+}
+fn onto_step<T>(doc: &mut Document, joins: Option<crate::engine::steps::Joinable>, work: impl FnOnce(&mut Document) -> Result<T, String>) -> Result<T, String> {
+    match joins.filter(|j| doc.history().last_group().as_ref() == Some(j)) {
+        Some(j) => crate::engine::steps::onto(Some(j), || work(doc)),
+        None => work(doc),
+    }
+}
+
 /// Take back the grouped step recorded after `earlier`, leaving no Redo entry for the failed batch.
 fn rollback_together_step(doc: &mut Document, earlier: Option<u64>) -> Result<bool, String> {
     let step = doc.history().last().filter(|s| Some(*s) != earlier);
@@ -12624,6 +14020,9 @@ fn palette(id: &str) -> Option<Entry> {
     if let Some(op) = AlignOp::from_palette_id(id) {
         return Some(Align(op));
     }
+    if let Some(axis) = align::CenterAxis::from_palette_id(id) {
+        return Some(CenterBetween(axis));
+    }
     let mode = |m| Some(Act(UiAction::SwitchMode(m)));
     let export = |f| Some(Act(UiAction::Export(f)));
     Some(Run(match id {
@@ -12632,11 +14031,13 @@ fn palette(id: &str) -> Option<Entry> {
         "file.save_as" => Command::SaveAs,
         "file.save_copy" => Command::SaveCopy,
         "file.revert" => Command::Revert,
+        "file.upgrade_format" => Command::UpgradeFormat,
         "tools.bom" => return Some(Fields),
         "tools.assign_footprints" => return Some(Assign),
         "file.export_older" => return Some(OlderVersion),
         "file.append_board" => return Some(AppendBoard),
         "file.import_sheet" => return Some(ImportSheet),
+        "sheet.draw_from_file" => return Some(DrawSheetFromFile),
         "file.export_cmp" => return Some(ExportCmp),
         "file.import_fp_assignments" => return Some(ImportFpAssignments),
         "file.export_rpt" => return Some(ExportRpt),
@@ -12695,6 +14096,34 @@ fn palette(id: &str) -> Option<Entry> {
         "design_blocks.save_to_linked" => return Some(DesignBlockSaveToLinked),
         "design_blocks.apply_layout" => return Some(DesignBlockApplyLayout),
         "tools.configure_paths" => return Some(ConfigurePaths),
+        "sch.rescue_symbols" => return Some(SymbolLinks(true)),
+        "sch.remap_symbols" => return Some(SymbolLinks(false)),
+        "sch.change_sheet" => return Some(ChangeSheet),
+        "team.checkin" => return Some(Team(team_library::Action::CheckIn)),
+        "team.update" => return Some(Team(team_library::Action::Update)),
+        "team.partcheckin" => return Some(Team(team_library::Action::PartCheckIn)),
+        "team.revise" => return Some(Team(team_library::Action::Revise)),
+        "team.cancel" => return Some(Team(team_library::Action::Cancel)),
+        "team.unlock" => return Some(Team(team_library::Action::Unlock)),
+        "team.release" => return Some(Team(team_library::Action::Release)),
+        "team.transition" => return Some(Team(team_library::Action::Transition)),
+        "team.history" => return Some(Team(team_library::Action::History)),
+        "wizard.show" => return Some(Wizard(footprint_wizard::Action::Show)),
+        "wizard.reset" => return Some(Wizard(footprint_wizard::Action::Reset)),
+        "wizard.export" => return Some(Wizard(footprint_wizard::Action::Export)),
+        "sch.remote_symbols" => return Some(RemoteSymbols),
+        "team.assign" => return Some(Team(team_library::Action::Assign)),
+        "team.upgrade" => return Some(Team(team_library::Action::Upgrade)),
+        "sch.net_chain_create" => return Some(Chain(net_chain_edit::Action::Create)),
+        "sch.net_chain_between" => return Some(Chain(net_chain_edit::Action::Between)),
+        "sch.net_chain_rename" => return Some(Chain(net_chain_edit::Action::Rename)),
+        "sch.net_chain_remove" => return Some(Chain(net_chain_edit::Action::Remove)),
+        "sch.net_chain_replace" => return Some(Chain(net_chain_edit::Action::Replace)),
+        "api.reload" => return Some(Plugins(false)),
+        "api.folder" => return Some(Plugins(true)),
+        "file.embed_add" => return Some(Embedded(embedded_files::Operation::Add)),
+        "file.embed_extract" => return Some(Embedded(embedded_files::Operation::Extract)),
+        "file.embed_remove" => return Some(Embedded(embedded_files::Operation::Remove)),
         "tools.migrate_3d_models" => return Some(Migrate3DModels),
         "route.settings" => return Some(RouterSettings),
         "route.diff_pair_dimensions" => return Some(DiffPairDimensions),
@@ -12842,11 +14271,34 @@ fn palette(id: &str) -> Option<Entry> {
         "help.bus_syntax" => return Some(BusSyntaxHelp),
         "help.list_hotkeys" => return Some(ListHotkeys),
         "help.about" => return Some(About),
+        "inspect.compare_with_history" => return Some(CompareHistory),
+        "file.rescue_autosave" => return Some(Rescue),
+        "view.version_control" => return Some(VersionControl),
+        "view.search" => return Some(Search),
+        "help.getting_started" => return Some(Help(help_links::Link::GettingStarted)),
+        "help.manual" => return Some(Help(help_links::Link::Manual)),
+        "help.get_involved" => return Some(Help(help_links::Link::GetInvolved)),
+        "help.donate" => return Some(Help(help_links::Link::Donate)),
+        "help.report_bug" => return Some(Help(help_links::Link::ReportBug)),
+        "plan.accept" => return Some(Plan(plan::menu::Choice::Accept)),
+        "plan.reject" => return Some(Plan(plan::menu::Choice::Reject)),
+        "plan.move_to_layer" => return Some(Plan(plan::menu::Choice::MoveToLayer)),
+        "plan.approve_layer" => return Some(Plan(plan::menu::Choice::ApproveLayer)),
+        "plan.reject_layer" => return Some(Plan(plan::menu::Choice::RejectLayer)),
         "file.export_footprints" => return Some(ExportFootprints),
         "file.export_symbols" => return Some(ExportSymbols),
         "file.export_drawing_to_clipboard" => return Some(ExportDrawingToClipboard),
         "inspect.exclude_marker" => return Some(ExcludeMarker),
         "tool.characteristics_table" => return Some(CharacteristicsTable),
+        "board_structure.editFeature" => return Some(Structure(board_structure::Tool::Edit)),
+        "board_structure.drawBoundary" => return Some(Structure(board_structure::Tool::DrawBoundary)),
+        "board_structure.assignStack" => return Some(Structure(board_structure::Tool::Assign)),
+        "board_structure.editBoundary" => return Some(Structure(board_structure::Tool::EditBoundary)),
+        "board_structure.drawRegion" => return Some(Structure(board_structure::Tool::Region)),
+        "board_structure.drawRigidRegion" => return Some(Structure(board_structure::Tool::Rigid)),
+        "board_structure.drawFlexRegion" => return Some(Structure(board_structure::Tool::Flex)),
+        "board_structure.drawBend" => return Some(Structure(board_structure::Tool::Bend)),
+        "board_structure.drawStiffener" => return Some(Structure(board_structure::Tool::Stiffener)),
         "tool.microwave_gap" => return Some(Microwave(microwave::MicrowaveKind::Gap)),
         "tool.microwave_stub" => return Some(Microwave(microwave::MicrowaveKind::Stub)),
         "tool.microwave_stub_arc" => return Some(Microwave(microwave::MicrowaveKind::StubArc)),
@@ -12856,7 +14308,12 @@ fn palette(id: &str) -> Option<Entry> {
         "tool.copper_thieving_zone" => return Some(CopperThievingZone),
         "multichannel.repeat_layout" => return Some(RepeatLayout),
         "multichannel.update_linked_layouts" => return Some(UpdateLinkedLayouts),
+        "multichannel.unlink_layout" => return Some(UnlinkLayout),
+        "multichannel.generate_placement_rule_areas" => return Some(GeneratePlacementRuleAreas),
+        "multichannel.expand_to_matching_topology" => return Some(ExpandToMatchingTopology),
+        "multichannel.expand_to_largest_topology" => return Some(ExpandToLargestTopology),
         "view.highlight_net_chain" => return Some(HighlightNetChain),
+        "view.clear_highlight" => return Some(ClearHighlight),
         "view.update_net_highlighting" => return Some(UpdateNetHighlighting),
         "view.mark_sim_exclusions" => return Some(MarkSimExclusions),
         "view.show_op_voltages" => return Some(ShowOpVoltages),
@@ -12864,6 +14321,16 @@ fn palette(id: &str) -> Option<Entry> {
         "view.update_local_ratsnest" => return Some(UpdateLocalRatsnest),
         "view.rehatch_shapes" => return Some(RehatchShapes),
         "tools.repair_board" => return Some(RepairBoard),
+        "table.select_columns" => return Some(TableSelect(table_select::TableSelectionScope::Columns)),
+        "table.select_rows" => return Some(TableSelect(table_select::TableSelectionScope::Rows)),
+        "table.select_table" => return Some(TableSelect(table_select::TableSelectionScope::WholeTable)),
+        "table.choose_columns" => return Some(TableChooseColumns),
+        "tree.expand_all" => return Some(TreeExpandAll),
+        "tree.collapse_all" => return Some(TreeCollapseAll),
+        "footprint.load_from_board" => return Some(LoadFootprintFromBoard),
+        "board.collect_3d_models" => return Some(Collect3DModels),
+        "board.extract_3d_models" => return Some(Extract3DModels),
+        "board.edit_assembly" => return Some(EditAssembly),
         "file.import_foreign" => return Some(ImportForeign),
         "tools.em_simulator" => return Some(EmSimulator { chosen: false }),
         "tools.em_simulate_selected" => return Some(EmSimulator { chosen: true }),
@@ -12881,6 +14348,7 @@ fn palette(id: &str) -> Option<Entry> {
         "sim.toggle_legend" => return Some(SimToggleLegend),
         "sim.toggle_cursors" => return Some(SimToggleCursors),
         "sim.toggle_track_cursor" => return Some(SimToggleTrackCursor),
+        "sim.toggle_smith_chart" => return Some(SimToggleSmithChart),
         "sim.edit_analysis" => return Some(SimEditAnalysis),
         "sim.user_defined_signals" => return Some(SimUserDefinedSignals),
         "sim.toggle_dotted_secondary" => return Some(SimToggleDottedSecondary),
@@ -12906,6 +14374,7 @@ fn palette(id: &str) -> Option<Entry> {
         "file.export_gerbers" => return export(ui::ExportFormat::Gerbers),
         "file.export_drill" => return export(ui::ExportFormat::ExcellonDrill),
         "file.export_bom" => return export(ui::ExportFormat::BomCsv),
+        "file.export_bom_legacy" => return Some(Entry::ExportBomLegacy),
         "file.export_pos" => return export(ui::ExportFormat::PositionCpl),
         "file.export_ipc2581" => return export(ui::ExportFormat::Ipc2581),
         "file.export_ipcd356" => return export(ui::ExportFormat::IpcD356),
@@ -12936,6 +14405,10 @@ fn palette(id: &str) -> Option<Entry> {
         "view.schematic_beside" => Command::Beside(EditorMode::Schematic),
         "view.board_beside" => Command::Beside(EditorMode::Pcb),
         "view.3d_beside" => Command::Beside(EditorMode::Viewer3D),
+        "view.new_window" => Command::NewWindow,
+        "view.schematic_window" => Command::InWindow(EditorMode::Schematic),
+        "view.board_window" => Command::InWindow(EditorMode::Pcb),
+        "view.3d_window" => Command::InWindow(EditorMode::Viewer3D),
         "view.close_pane" => Command::ClosePane,
         "view.next_pane" => Command::NextPane,
         "view.next_tab" => Command::NextTab,
@@ -12964,6 +14437,15 @@ fn palette(id: &str) -> Option<Entry> {
         "via.stack" => Command::StackPlace,
         "via.stack_here" => Command::StackHere,
         "via.stack_from" => Command::StackFrom,
+        "stitch.area" => Command::StitchArea,
+        "stitch.exclude" => Command::StitchExclude,
+        "stitch.clear" => Command::StitchClear,
+        "generators.rebuild_all" => Command::RebuildAll,
+        "generators.rebuild_tuning" => Command::RebuildTuning,
+        "net_chain.terminal_a" => Command::TerminalPad { second: false },
+        "net_chain.terminal_b" => Command::TerminalPad { second: true },
+        "generators.rebuild_selected" => Command::RebuildSelected,
+        "generators.manager" => return Some(Bulk(bulk::Kind::Generators)),
         "via.to" => Command::ViaTo(routing::Sort::Through),
         "via.blind_to" => Command::ViaTo(routing::Sort::Blind),
         "via.micro_to" => Command::ViaTo(routing::Sort::Micro),
@@ -13009,6 +14491,7 @@ fn palette(id: &str) -> Option<Entry> {
         "edit.remove_corner" => Command::RemoveCorner,
         "edit.move_exactly" => Command::MoveExactly,
         "edit.position_relative" => Command::PositionRelative,
+        "edit.interactive_offset" => return Some(Entry::InteractiveOffset),
         "edit.array" => Command::CreateArray,
         "file.import_graphics" => Command::ImportGraphics,
         "edit.array_circle" => return Some(Bulk(bulk::Kind::Ring)),
@@ -13037,6 +14520,7 @@ fn palette(id: &str) -> Option<Entry> {
         "group.enter" => Command::EnterGroup,
         "group.leave" => Command::LeaveGroup,
         "group.properties" => return Some(Entry::Bulk(bulk::Kind::GroupProperties)),
+        "group.pick_member" => return Some(Entry::PickGroupMember),
         "edit.create_bus_alias" => return Some(Entry::Bulk(bulk::Kind::BusAlias)),
         "tools.increment_annotations" => return Some(Entry::Bulk(bulk::Kind::IncrementAnnotations)),
         "tools.edit_symbol_library_links" => return Some(Entry::Bulk(bulk::Kind::EditLibLinks)),
@@ -13064,6 +14548,28 @@ fn palette(id: &str) -> Option<Entry> {
         "edit.clear_variant_symbol" => return Some(Entry::QuickEdit(QuickAction::ClearVariantSymbol)),
         "edit.set_variant_symbol" => return Some(Entry::Bulk(bulk::Kind::SetVariantSymbol)),
         "edit.remove_constraints" => return Some(Entry::QuickEdit(QuickAction::RemoveConstraints)),
+        "edit.constraint_parallel" => return Some(Entry::QuickEdit(QuickAction::AddConstraint(geometric_constraints::ConstraintKind::Parallel))),
+        "edit.constraint_perpendicular" => return Some(Entry::QuickEdit(QuickAction::AddConstraint(geometric_constraints::ConstraintKind::Perpendicular))),
+        "edit.constraint_equal_length" => return Some(Entry::QuickEdit(QuickAction::AddConstraint(geometric_constraints::ConstraintKind::EqualLength))),
+        "edit.constraint_collinear" => return Some(Entry::QuickEdit(QuickAction::AddConstraint(geometric_constraints::ConstraintKind::Collinear))),
+        "edit.constraint_angular" => return Some(Entry::QuickEdit(QuickAction::AddConstraint(geometric_constraints::ConstraintKind::Angular))),
+        "edit.constraint_tangent" => return Some(Entry::QuickEdit(QuickAction::AddConstraint(geometric_constraints::ConstraintKind::Tangent))),
+        "edit.constraint_horizontal" => return Some(Entry::QuickEdit(QuickAction::AddConstraint(geometric_constraints::ConstraintKind::Horizontal))),
+        "edit.constraint_vertical" => return Some(Entry::QuickEdit(QuickAction::AddConstraint(geometric_constraints::ConstraintKind::Vertical))),
+        "edit.constraint_fixed_length" => return Some(Entry::QuickEdit(QuickAction::AddConstraint(geometric_constraints::ConstraintKind::FixedLength))),
+        "edit.constraint_concentric" => return Some(Entry::QuickEdit(QuickAction::AddConstraint(geometric_constraints::ConstraintKind::Concentric))),
+        "edit.constraint_equal_radius" => return Some(Entry::QuickEdit(QuickAction::AddConstraint(geometric_constraints::ConstraintKind::EqualRadius))),
+        "edit.constraint_fixed_radius" => return Some(Entry::QuickEdit(QuickAction::AddConstraint(geometric_constraints::ConstraintKind::FixedRadius))),
+        "edit.constraint_arc_angle" => return Some(Entry::QuickEdit(QuickAction::AddConstraint(geometric_constraints::ConstraintKind::ArcAngle))),
+        "edit.constraint_fixed_position" => return Some(Entry::QuickEdit(QuickAction::AddConstraint(geometric_constraints::ConstraintKind::FixedPosition))),
+        "edit.constraint_coincident" => return Some(Entry::QuickEdit(QuickAction::AddConstraint(geometric_constraints::ConstraintKind::Coincident))),
+        "edit.constraint_point_on_line" => return Some(Entry::QuickEdit(QuickAction::AddConstraint(geometric_constraints::ConstraintKind::PointOnLine))),
+        "edit.constraint_midpoint" => return Some(Entry::QuickEdit(QuickAction::AddConstraint(geometric_constraints::ConstraintKind::Midpoint))),
+        "edit.constraint_symmetric" => return Some(Entry::QuickEdit(QuickAction::AddConstraint(geometric_constraints::ConstraintKind::Symmetric))),
+        "view.constraints_show" => return Some(Entry::QuickEdit(QuickAction::ShowConstraints(true))),
+        "view.constraints_hide" => return Some(Entry::QuickEdit(QuickAction::ShowConstraints(false))),
+        "edit.toggle_auto_constraints" => return Some(Entry::QuickEdit(QuickAction::ToggleAutoConstraints)),
+        "tool.place_sub_grid" => return Some(Entry::QuickEdit(QuickAction::PlaceSubGrid)),
         "edit.toggle_exclude_bom" => {
             return Some(Entry::QuickEdit(QuickAction::ToggleFpAttr(
                 crate::engine::FootprintAttr::ExcludeFromBom,
@@ -13088,7 +14594,8 @@ fn palette(id: &str) -> Option<Entry> {
         "edit.vertices" => return Some(Entry::Bulk(bulk::Kind::EditVertices)),
         "tools.zones_manager" => return Some(Entry::Bulk(bulk::Kind::ZonesManager)),
         "tool.drill_groups" => return Some(Entry::Bulk(bulk::Kind::DrillGroups)),
-        "tools.footprint_fields" => return Some(Entry::Bulk(bulk::Kind::FootprintFields)),
+        "tools.footprint_fields" => return Some(Entry::FootprintFields { export_tab: false }),
+        "tools.footprint_bom" => return Some(Entry::FootprintFields { export_tab: true }),
         "tools.manage_constraints" => return Some(Entry::Bulk(bulk::Kind::ManageConstraints)),
         "edit.find_by_properties" => return Some(Entry::Bulk(bulk::Kind::FindByProperties)),
         "edit.justify_left" => {
@@ -13152,6 +14659,7 @@ fn palette(id: &str) -> Option<Entry> {
         "view.grid_fast_2" => Command::GridFast2,
         "view.grid_fast_cycle" => Command::GridFastCycle,
         "view.grid_overrides" => Command::ToggleGridOverrides,
+        "view.smart_guides" => Command::ToggleSmartGuides,
         "view.snap_active_layer" => Command::MagneticSnapActiveLayer,
         "view.snap_all_layers" => Command::MagneticSnapAllLayers,
         "view.snap_toggle" => Command::MagneticSnapToggle,
@@ -13193,6 +14701,8 @@ fn palette(id: &str) -> Option<Entry> {
         "view.cursor_dbl_click" => Command::CursorDblClick,
         "view.show_datasheet" => Command::ShowDatasheet,
         "view.clear_local_ratsnest" => Command::ClearLocalRatsnest,
+        "edit.symbol_in_editor" => Command::EditInEditor,
+        "edit.footprint_in_editor" => Command::EditInEditor,
         "edit.lib_symbol" => Command::EditInLibrary,
         "edit.lib_footprint" => Command::EditInLibrary,
         "mode.project" => return mode(EditorMode::Project),
@@ -13313,6 +14823,16 @@ fn palette(id: &str) -> Option<Entry> {
         "edit.mirror_down" => Command::MirrorDown,
         "edit.mirror_about" => Command::MirrorAbout,
         "route.starting_width" => Command::StartingWidth,
+        "edit.first_key" => Command::FirstKey,
+        "route.square_pads" => Command::SquarePads,
+        "route.via_span_next" => Command::ViaSpan(None),
+        "route.via_span_through" => Command::ViaSpan(Some(ViaSpans::Through)),
+        "route.via_span_board" => Command::ViaSpan(Some(ViaSpans::Board)),
+        "route.via_span_smallest" => Command::ViaSpan(Some(ViaSpans::Smallest)),
+        "route.spread" => Command::SpreadTracks,
+        "route.spread_distance" => Command::SpreadDistance(None),
+        "route.spread_further" => Command::SpreadDistance(Some(true)),
+        "route.spread_closer" => Command::SpreadDistance(Some(false)),
         "route.custom_sizes" => Command::CustomSizes,
         "route.corners_next" => Command::TrackCorners(None),
         "route.corners_45" => Command::TrackCorners(Some(Corners::Sharp45)),
@@ -13330,6 +14850,8 @@ fn palette(id: &str) -> Option<Entry> {
         "route.selected" => Command::RouteSelected(finish_route::Taking::Near),
         "route.selected_from_end" => Command::RouteSelected(finish_route::Taking::Far),
         "route.selected_alone" => Command::RouteSelected(finish_route::Taking::Alone),
+        "route.sketch" => Command::SketchRoute,
+        "route.sketch_selected" => Command::SketchSelected,
         "tool.posture" => Command::Posture,
         "tool.lines_next" => Command::LineMode(None),
         "tool.lines_free" => Command::LineMode(Some(Lines::Free)),
@@ -13861,8 +15383,13 @@ impl KicadBloodPane {
     /// This pane without those beside it.
     pub(super) fn alone(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         self.keep_up(cx);
+        let shown = cx.weak_entity();
+        window.after_present(move |window, cx| _ = shown.update(cx, |this, cx| this.tell_host(window, cx)));
+        self.tend_sketch(cx);
+        self.fill_net_row(cx);
         if let Some(entry) = self.design_blocks.rearm_repeat.take() {
-            let res = self.place_design_block(entry, cx);
+            let allow_partial = self.design_blocks.repeat_allow_partial;
+            let res = self.place_design_block_with_partial(entry, allow_partial, cx);
             self.say(res);
         } else if self.design_blocks.placing_block.is_some()
             && (!matches!(self.mode(), EditorMode::Schematic | EditorMode::Pcb)
@@ -13886,6 +15413,7 @@ impl KicadBloodPane {
         }
         self.time_document(window, cx);
         self.follow_later(cx);
+        self.keep_router();
         if let Some(sheet) = self.sheets.get(&self.mode()) {
             // A document just opened has not been on the canvas, so it does not know the size yet.
             if let Some(frame) = self.canvas_frame.get() {
@@ -13942,9 +15470,11 @@ impl KicadBloodPane {
             let _ = weak.update(cx, |this, cx| this.act(action, window, cx));
         });
         let tab_row = self.tab_row(cx);
-        let tab_row_hidden = self.tab_count() == 0 && !self.group.is_split();
+        let tab_row_hidden = self.tab_count() == 0 && !self.in_split();
         let net_tree = (self.navigator.open && self.mode() == EditorMode::Schematic).then(|| self.net_tree_panel(cx));
         let op_badges = self.op_overlay_badges();
+        let theme = self.theme;
+        let search = self.draw_search(&theme, cx);
         let theme = &self.theme;
         let mode = self.mode();
         let strip = |text: String, color: Rgba| {
@@ -13996,6 +15526,9 @@ impl KicadBloodPane {
                 .on_scroll_wheel(cx.listener(Self::scroll));
         }
         if !overlay {
+            if let Some(at) = self.comment_menu {
+                middle = middle.child(self.comment_menu(at, cx));
+            }
             if let Some(panel) = self.sheets.get(&mode).and_then(|s| s.review.panel(mode, theme, cx)) {
                 middle = middle.child(panel);
             }
@@ -14028,21 +15561,22 @@ impl KicadBloodPane {
                 .child(div().absolute().left_2().right_2().bottom_2().child(strip(message.clone(), theme.warn())));
         }
         // Over the canvas, so that the drawing does not move under the pointer when a tool starts.
-        let mils = self.ui.status_bar.use_mils;
+        let unit = self.ui.status_bar.unit();
         let weak_opt = cx.weak_entity();
         let cb_opt: tool_options::OptCallback = Rc::new(move |option, window, cx| {
             let _ = weak_opt.update(cx, |this, cx| this.option(option, window, cx));
         });
         let options = self.chrome.top_toolbar.then(|| {
             self.sheets.get_mut(&mode).and_then(|s| {
-                tool_options::render(&mut s.tools, &s.layers, mode == EditorMode::Pcb, mils, theme, &cb_opt)
+                tool_options::render(&mut s.tools, &s.layers, mode == EditorMode::Pcb, unit, theme, &cb_opt)
             })
         }).flatten();
+        middle = middle.children(self.sketch_words());
         middle = middle.children(self.angle_field(cx));
         middle = middle.children(op_badges);
-        let mut top = div().absolute().top_0().left_0().right_0().children(self.sheets.contains_key(&mode).then(|| self.conflict_bar(cx)).flatten()).children(options);
+        let mut top = div().absolute().top_0().left_0().right_0().children(self.sheets.contains_key(&mode).then(|| self.conflict_bar(cx)).flatten()).children(options).children(self.sketch_bar());
         if self.ui.review_banner.active && matches!(mode, EditorMode::Schematic | EditorMode::Pcb) {
-            top = top.child(div().occlude().child(ui::render_review_banner(&self.ui.review_banner, mils, theme, &cb)));
+            top = top.child(div().occlude().child(ui::render_review_banner(&self.ui.review_banner, unit, theme, &cb)));
         }
         if let Some(prompt) = &self.prompt {
             let title = match &prompt.ask {
@@ -14056,6 +15590,11 @@ impl KicadBloodPane {
                 Ask::ClassNets { .. } => format!("Nets for a net class · {} match", prompt.choices.len()),
                 Ask::ClassName { pattern } => format!("Net class for {pattern}"),
                 Ask::Unfold { .. } => "Net to lead out of the bus".to_string(),
+                Ask::ChangeSheet(_) => "Change sheet".into(),
+                Ask::Wizard(q) => q.title.clone(),
+                Ask::RemoteProvider => "Remote symbol provider URL".into(),
+                Ask::Team(q) => q.title.clone(),
+                Ask::Chain(q) => q.title.clone(),
                 Ask::PartToMove { .. } => "Footprint to move".to_string(),
                 Ask::SwapPin { from, labels: true, .. } => format!("Swap the label of {} pin {} with that of", from.reference, from.number),
                 Ask::SwapPin { from, .. } => format!("Swap pin {} of {} with", from.number, from.reference),
@@ -14063,6 +15602,8 @@ impl KicadBloodPane {
                 Ask::Picture => "Picture file".to_string(),
                 Ask::Board => "Board file".to_string(),
                 Ask::ImportSheet => "Schematic file".to_string(),
+                Ask::DrawSheetFromFile => "Schematic file to draw as sheet".to_string(),
+                Ask::Structure(form) => form.label(),
                 Ask::MicrowaveSize(kind) => kind.prompt_label().to_string(),
                 Ask::MicrowaveArcAngle { .. } => "Arc Stub Angle in degrees (5–180)".to_string(),
                 Ask::MicrowaveInductorLength { .. } => "Length of track (mm, mil, in, um)".to_string(),
@@ -14085,12 +15626,17 @@ impl KicadBloodPane {
                 Ask::Stack { .. } => "Microvia stack".to_string(),
                 Ask::ViaTo { sort, .. } => format!("{} to layer", sort.name()),
                 Ask::Mend(how) => reshape::mend_asks(*how).to_string(),
+                Ask::SpreadDistance => "Spreading distance, 0 to 10 mm".to_string(),
                 Ask::SelectOnSheet(_) => "Select items on schematic sheet".to_string(),
-                Ask::FilterSelection => "Filter selected items".to_string(),
                 Ask::PlanNote { .. } => "Note for the agent".to_string(),
                 Ask::Comment(draft) => format!("Comment to Backplane · {}. Enter sends, Shift+Enter starts a new line", draft.about()),
                 Ask::PlanSplit { .. } => "Nets for a corridor of their own, like *_N".to_string(),
+                Ask::PlanLayer { .. } => "Move to layer".to_string(),
+                Ask::Version { .. } => "Compare with version".to_string(),
+                Ask::VersionControl(q) => q.title(&prompt.value),
             };
+            // Without what changes while one types.
+            self.prompt_title = title.split(" · ").next().unwrap_or_default().to_owned();
             let (found, chosen) = (prompt.matches(), prompt.choice());
             let pictures = mode == EditorMode::Pcb && matches!(prompt.ask, Ask::Part | Ask::Footprint { .. }) && self.pane_width.get() > 640.;
             if pictures {
@@ -14144,7 +15690,7 @@ impl KicadBloodPane {
                 });
             top = top.child(
                 div().occlude().px_2().pt_2().child(
-                    if matches!(prompt.ask, Ask::Comment(_)) {
+                    if prompt.is_long() {
                         // A note may be long: it goes below.
                         strip(title, theme.dim()).child(div().text_color(theme.text()).child(crate::ui::caret::text(format!("{}|", prompt.value), prompt.value.len())))
                     } else {
@@ -14153,13 +15699,15 @@ impl KicadBloodPane {
                             .gap_2()
                             .child(div().text_color(theme.dim()).child(title))
                             .child({
-                                let said = prompt.said(&prompt.value);
+                                let said = if prompt.is_secret() { "•".repeat(prompt.value.chars().count()) } else { prompt.said(&prompt.value) };
                                 let end = said.len();
                                 crate::ui::caret::text(format!("{said}|"), end)
                             })
                     },
                 )
-                .when(listed, |d| d.child(if pictures {
+                .when(listed, |d| d.child(if matches!(&prompt.ask, Ask::Wizard(q) if q.preview) {
+                    div().flex().items_start().child(list.flex_1().min_w_0()).child(self.wizard.preview.view(theme))
+                } else if pictures {
                     div().flex().items_start().child(list.flex_1().min_w_0()).child(self.pictured.view(theme))
                 } else {
                     list
@@ -14191,7 +15739,7 @@ impl KicadBloodPane {
             side = side.child(ui::layers_panel::render_layers_panel(&self.ui.layers, theme, &cb));
         }
         if editing && self.ui.show_properties {
-            side = side.child(ui::properties_panel::render_properties_panel(&self.ui.properties, mils, theme, &cb));
+            side = side.child(ui::properties_panel::render_properties_panel(&self.ui.properties, unit, theme, &cb));
         }
         if editing && self.ui.show_selection_filter {
             side =
@@ -14227,8 +15775,14 @@ impl KicadBloodPane {
             let _ = weak_upd.update(cx, |this, cx| this.handle_update_pcb_action(action, window, cx));
         });
         let weak_setup = cx.weak_entity();
-        let cb_setup: board_setup::SetupCallback = Rc::new(move |action, _, cx| {
-            let _ = weak_setup.update(cx, |this, cx| this.handle_board_setup(action, cx));
+        let cb_setup: board_setup::SetupCallback = Rc::new(move |action, window, cx| {
+            let _ = weak_setup.update(cx, |this, cx| {
+                let next = if let board_setup::Action::Elsewhere(id) = action { Some(id) } else { None };
+                this.handle_board_setup(action, cx);
+                if let Some(id) = next.filter(|_| !this.board_setup.is_open) {
+                    this.act(UiAction::ExecuteCommand(id.into()), window, cx);
+                }
+            });
         });
         let weak_spice = cx.weak_entity();
         let cb_spice: schematic_dialogs::SpiceSimCallback = Rc::new(move |action, window, cx| {
@@ -14298,16 +15852,18 @@ impl KicadBloodPane {
                     }),
             )
             .when(editing && self.ui.show_erc_drc, |d| {
-                d.child(ui::erc_drc_panel::render_erc_drc_panel(&self.ui.erc_drc, mils, theme, &cb))
+                d.child(ui::erc_drc_panel::render_erc_drc_panel(&self.ui.erc_drc, unit, theme, &cb))
             })
             .when(mode == EditorMode::Pcb && self.ui.nets.is_open, |d| {
                 let lit = self.ui.layers.highlighted_net.as_deref();
-                d.child(ui::net_inspector::render_net_inspector(&self.ui.nets, lit, mils, theme, &cb))
+                d.child(ui::net_inspector::render_net_inspector(&self.ui.nets, lit, unit, theme, &cb))
             })
             .children(net_tree)
             .when(mode == EditorMode::Pcb && self.ui.plan.is_open, |d| {
                 d.child(ui::plan_panel::render_plan_panel(&self.ui.plan, theme, &cb))
             })
+            .when_some(self.version_control.as_ref(), |d, p| d.child(version_control::render(p, theme, cx)))
+            .children(search)
             .when(self.chrome.status_bar, |d| d.child(ui::status_bar::status_bar(&self.ui.status_bar, theme, &cb, width)))
             .child(ui::export_dialog::render_export_dialog(&self.ui.export_dialog, theme, &cb))
             .when(self.symbol_browser.is_open, |d| {
@@ -14320,7 +15876,7 @@ impl KicadBloodPane {
             .children(self.older.clone())
             .children(self.importing.clone())
             .when_some(self.printing.as_ref(), |d, p| d.child(print::render(p, &self.print_choice, theme, cx)))
-            .when_some(self.statistics.as_ref(), |d, s| d.child(statistics::render(s, self.count_options, mils, theme, cx)))
+            .when_some(self.statistics.as_ref(), |d, s| d.child(statistics::render(s, self.count_options, unit, theme, cx)))
             .when_some(self.resolution.as_ref(), |d, r| d.child(resolution::render(r, theme, cx)))
             .when_some(self.assign.as_ref(), |d, a| d.child(symbol_fields::assign_view::render(a, theme, cx)))
             .when(self.update_pcb_dialog.is_open, |d| {
@@ -14343,6 +15899,9 @@ impl KicadBloodPane {
             })
             .when_some(self.design_blocks.sheet_dialog.as_ref(), |d, dlg| {
                 d.child(design_block_panel::render_block_sheet_dialog(dlg, theme, &cb_db))
+            })
+            .when_some(self.design_blocks.content_missing_dialog.as_ref(), |d, dlg| {
+                d.child(design_block_panel::render_content_missing_subsheets_dialog(dlg, theme, &cb_db))
             })
             .when_some(self.design_blocks.save_sheet_dialog.as_ref(), |d, dlg| {
                 d.child(design_block_panel::render_save_sheet_dialog(dlg, theme, &cb_db))
@@ -14420,20 +15979,30 @@ impl KicadBloodPane {
             .or_else(|| self.sheets.get(&EditorMode::Schematic).map(|s| s.doc.path().to_path_buf()))
     }
 
+    fn schematic_project_file(&self) -> Option<PathBuf> {
+        self.schematic_root_path()
+            .map(|r| r.with_extension("kicad_pro"))
+            .filter(|p| p.is_file())
+    }
+
     fn open_symbol_browser(&mut self, power_only: bool, cx: &mut Context<Self>) {
         let root = self.schematic_root_path();
-        let rest = self.symbol_browser.load_libraries(root.as_deref().and_then(Path::parent));
+        let project_file = self.schematic_project_file();
+        let (scan_id, rest) = self.symbol_browser.load_libraries_for(
+            root.as_deref().and_then(Path::parent),
+            project_file.as_deref(),
+        );
         self.symbol_browser.open(power_only);
         self.read_footprints(cx);
         if rest.is_empty() {
             return;
         }
+        let scanned = rest.clone();
         let task = cx.background_executor().spawn(async move { crate::editors::symbol_browser::scan(&rest) });
         cx.spawn(async move |this, cx| {
             let symbols = task.await;
             let _ = this.update(cx, |this, cx| {
-                this.symbol_browser.reading = false;
-                this.symbol_browser.add(symbols);
+                this.symbol_browser.finish_scan(scan_id, &scanned, symbols);
                 this.fit_footprints();
                 cx.notify();
             });
@@ -14447,7 +16016,10 @@ impl KicadBloodPane {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let count = self.symbol_browser.filtered(80).len();
+        let count = self
+            .symbol_browser
+            .filtered(crate::editors::symbol_browser::SYMBOL_BROWSER_VISIBLE_LIMIT)
+            .len();
         match key {
             "escape" => {
                 self.symbol_browser.close();
@@ -14754,6 +16326,27 @@ impl KicadBloodPane {
                     dlg.error = None;
                 }
             }
+            DesignBlockPanelAction::SheetMissingProceed => {
+                let link_existing = self
+                    .design_blocks
+                    .sheet_dialog
+                    .as_mut()
+                    .and_then(|dlg| dlg.missing_subsheets_prompt.take())
+                    .map(|p| p.link_existing);
+                if let Some(link) = link_existing {
+                    self.commit_block_sheet_dialog_inner(link, true);
+                }
+            }
+            DesignBlockPanelAction::SheetMissingCancel => {
+                self.design_blocks.sheet_dialog = None;
+                self.refocus = true;
+            }
+            DesignBlockPanelAction::ContentMissingProceed => {
+                self.confirm_content_missing_subsheets();
+            }
+            DesignBlockPanelAction::ContentMissingCancel => {
+                self.cancel_content_missing_subsheets();
+            }
             DesignBlockPanelAction::SaveSheet => {
                 let res = self.open_save_sheet_as_design_block(cx);
                 self.say(res);
@@ -14805,6 +16398,30 @@ impl KicadBloodPane {
             }
             DesignBlockPanelAction::SaveSheetConfirmOverwrite => {
                 self.confirm_save_sheet_overwrite(cx);
+            }
+            DesignBlockPanelAction::SaveSheetCancelMissing => {
+                if !self
+                    .design_blocks
+                    .save_sheet_dialog
+                    .as_ref()
+                    .is_some_and(|d| d.busy)
+                {
+                    self.design_blocks.save_sheet_dialog = None;
+                    self.message = Some("Cancelled saving design block.".into());
+                    self.refocus = true;
+                }
+            }
+            DesignBlockPanelAction::SaveSheetProceedMissing => {
+                if let Some(dlg) = self.design_blocks.save_sheet_dialog.as_mut()
+                    && !dlg.busy
+                {
+                    if let Some(shown) = dlg.missing_subsheets.take() {
+                        for name in shown {
+                            dlg.accepted_missing_subsheets.insert(name);
+                        }
+                    }
+                    self.execute_save_sheet_dialog(cx);
+                }
             }
             DesignBlockPanelAction::SaveSheetSubmit => {
                 self.submit_save_sheet_dialog(cx);
@@ -15269,6 +16886,15 @@ impl KicadBloodPane {
             "icon_theme": applied.icon_theme,
         }));
     }
+    pub(super) fn sync_library_units(&self, cx: &mut Context<Self>) {
+        let unit = self.ui.status_bar.unit();
+        for library in self.open_libraries() {
+            library.update(cx, |l, cx| l.set_length_unit(unit, cx));
+        }
+        for (gerbview, _) in self.group.gerbviews() {
+            gerbview.update(cx, |v, cx| v.set_unit(unit, cx));
+        }
+    }
     pub(super) fn set_chrome(&mut self, chrome: crate::nng::chrome::Chrome, cx: &mut Context<Self>) {
         self.chrome = chrome;
         self.group.chrome.set(chrome);
@@ -15313,9 +16939,8 @@ impl KicadBloodPane {
         }));
     }
     fn open_board_setup(&mut self) {
-        let mils = self.ui.status_bar.use_mils;
         let opened = match self.sheets.get(&EditorMode::Pcb) {
-            Some(board) => BoardSetup::open(&board.doc, mils),
+            Some(board) => BoardSetup::open(&board.doc, self.ui.status_bar.unit()),
             None => Err("Open the board first".into()),
         };
         match opened {
@@ -15324,6 +16949,25 @@ impl KicadBloodPane {
         }
     }
     fn handle_board_setup(&mut self, action: board_setup::Action, cx: &mut Context<Self>) {
+        if action == board_setup::Action::PickBoard {
+            return self.pick_board_for_setup(cx);
+        }
+        match action {
+            board_setup::Action::Matches(rule) => return self.ask_rules(Some(rule), cx),
+            board_setup::Action::CheckRules => return self.ask_rules(None, cx),
+            _ => {}
+        }
+        if let board_setup::Action::Press(key) = action {
+            // Delete takes what is selected, and nothing without that.
+            if key == "delete" && self.board_setup.rules.selected().is_empty() {
+                return self.handle_board_setup(board_setup::Action::Menu(None), cx);
+            }
+            self.handle_board_setup(board_setup::Action::Menu(None), cx);
+            return self.setup_key(key, key != "delete", false, None, cx);
+        }
+        if self.board_setup.is_schematic() {
+            return self.handle_schematic_setup(action, cx);
+        }
         let saving = action == board_setup::Action::Save;
         let Some(board) = self.sheets.get_mut(&EditorMode::Pcb) else { return };
         let redraw = self.board_setup.act(action, &mut board.doc);
@@ -15343,6 +16987,20 @@ impl KicadBloodPane {
         cx.notify();
     }
 
+    /// The board that Board Setup takes settings from, or the project for Schematic Setup.
+    fn pick_board_for_setup(&mut self, cx: &mut Context<Self>) {
+        let prompt = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some(if self.board_setup.is_schematic() { "Import Settings From (.kicad_pro)" } else { "Import Settings From (.kicad_pcb)" }.into()) });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = prompt.await else { return };
+            _ = this.update(cx, |this, cx| {
+                if this.board_setup.is_open {
+                    this.board_setup.pick(paths.into_iter().next());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
     /// The schematic's own board, read when it is not open yet.
     fn bring_board(&mut self) -> Result<(), String> {
         if self.sheets.contains_key(&EditorMode::Pcb) {
@@ -15397,9 +17055,12 @@ impl KicadBloodPane {
         let made = self.plan_board_update();
         self.update_from = made.as_ref().map_or(0, |plan| plan.sheets);
         let dialog = &mut self.update_pcb_dialog;
-        (dialog.lines, dialog.warnings, dialog.status) = match made {
-            Ok(plan) => (plan.lines, plan.warnings, None),
-            Err(why) => (vec![], vec![], Some(why)),
+        (dialog.lines, dialog.warnings, dialog.status, dialog.has_new_linked_groups) = match made {
+            Ok(plan) => {
+                let linked = plan.has_new_linked_groups();
+                (plan.lines, plan.warnings, None, linked)
+            }
+            Err(why) => (vec![], vec![], Some(why), false),
         };
     }
 
@@ -15423,6 +17084,11 @@ impl KicadBloodPane {
                 "The board matches the schematic".into()
             });
         }
+        let added_groups = plan.added_groups.clone();
+        let should_apply_blocks = !is_netlist
+            && self.update_pcb_dialog.options.transfer_groups
+            && self.update_pcb_dialog.options.apply_design_block_layouts
+            && !added_groups.is_empty();
         let board = self.sheets.get_mut(&EditorMode::Pcb).ok_or("Open the board too")?;
         let made = board.doc.update_board(plan)?;
         board.shared.record(
@@ -15438,7 +17104,11 @@ impl KicadBloodPane {
             self.update_pcb_dialog.summary()
         ));
         self.enter(EditorMode::Pcb, cx);
-        self.refresh(EditorMode::Pcb)
+        let res = self.refresh(EditorMode::Pcb);
+        if res.is_ok() && should_apply_blocks {
+            self.apply_design_block_layouts_to_added_groups(&added_groups, cx);
+        }
+        res
     }
 
     fn handle_update_pcb_action(
@@ -15473,6 +17143,22 @@ impl KicadBloodPane {
                     self.update_pcb_f8_options = self.update_pcb_dialog.options;
                 }
                 self.refresh_update_preview();
+            }
+            UpdatePcbAction::ToggleTransferGroups => {
+                options.transfer_groups = !options.transfer_groups;
+                if !options.transfer_groups {
+                    options.apply_design_block_layouts = false;
+                }
+                if self.update_pcb_dialog.netlist_path.is_none() {
+                    self.update_pcb_f8_options = self.update_pcb_dialog.options;
+                }
+                self.refresh_update_preview();
+            }
+            UpdatePcbAction::ToggleApplyDesignBlockLayouts => {
+                if options.transfer_groups && self.update_pcb_dialog.netlist_path.is_none() {
+                    options.apply_design_block_layouts = !options.apply_design_block_layouts;
+                    self.update_pcb_f8_options = self.update_pcb_dialog.options;
+                }
             }
             UpdatePcbAction::RunUpdatePcb => match self.update_board(cx) {
                 Ok(()) => {
@@ -15571,6 +17257,17 @@ impl KicadBloodPane {
                     }
                 }
             }
+            SpiceSimAction::ToggleSmithChart => {
+                match self.spice_sim.toggle_smith_chart() {
+                    Ok(on) => {
+                        self.message = Some(format!(
+                            "Simulator Smith chart: {}",
+                            if on { "on" } else { "off" }
+                        ));
+                    }
+                    Err(e) => self.say(Err(e)),
+                }
+            }
             SpiceSimAction::RunSimulation => {
                 self.run_spice_simulation(cx);
                 return;
@@ -15630,75 +17327,111 @@ impl KicadBloodPane {
     }
 
     pub(super) fn aim_sim_probe(&mut self, raw: XY, click: bool) -> Result<(), String> {
+        let near = self.sheet()?.probe_reach();
+        self.aim_sim_probe_near(raw, near, click)
+    }
+    /// `near` is how far from an item it still means that item.
+    pub(super) fn aim_sim_probe_near(&mut self, raw: XY, max_tol: f64, click: bool) -> Result<(), String> {
+        let deck = self.spice_sim.deck.clone();
         let candidate: Option<(u64, Result<String, String>)> = {
             let sheet = self.sheet()?;
-            let tol = 8.0 / sheet.view.px_per_mm();
-            let hits = sheet.doc.hits_seen(raw, tol, &sheet.scene)?;
+            // Match KiCad `SCH_SELECTION_TOOL::GetNode` (`sch_selection_tool.cpp:3317-3336`):
+            // search progressively at 0, max/4, max/2, max so the item directly under the cursor
+            // wins over a nearby pin.
             let mut found: Option<(u64, Result<String, String>)> = None;
-            // Prefer symbol pins for current probes (`sch_editor_control.cpp:935-987`).
-            for &id in &hits {
-                let kind = sheet.doc.kind(id).map(|k| k.0).unwrap_or_default();
-                if kind == "pin" {
-                    let owner = sheet.doc.owner(id).unwrap_or(id);
-                    if sheet.doc.kind(owner).is_ok_and(|k| k.0 == "symbol") {
-                        let refdes = sheet
-                            .doc
-                            .properties(owner)
-                            .ok()
-                            .and_then(|props| {
-                                props
-                                    .into_iter()
-                                    .find(|(k, _, _)| k == "Reference")
-                                    .map(|(_, v, _)| v)
-                            })
-                            .unwrap_or_default();
-                        found = Some((
-                            owner,
-                            schematic_dialogs::format_spice_current_probe(&refdes),
-                        ));
-                        break;
-                    }
-                }
-            }
-            if found.is_none() {
+            for tol in [0.0, max_tol * 0.25, max_tol * 0.5, max_tol] {
+                let hits = sheet.doc.hits_seen(raw, tol, &sheet.scene)?;
+                let mut power_pin_fallback: Option<(u64, Result<String, String>)> = None;
+                // 1. Prefer non-power symbol pins for current probes (`sch_editor_control.cpp:935-987`).
                 for &id in &hits {
                     let kind = sheet.doc.kind(id).map(|k| k.0).unwrap_or_default();
-                    if !matches!(
-                        kind.as_str(),
-                        "wire"
-                            | "junction"
-                            | "label"
-                            | "global_label"
-                            | "hierarchical_label"
-                            | "sheet_pin"
-                    ) {
+                    if kind != "pin" {
                         continue;
                     }
-                    if matches!(
-                        sheet.doc.bus_alias_item(id).ok().flatten(),
-                        Some(crate::engine::BusAliasItem::Bus)
-                    ) {
+                    let owner = sheet.doc.owner(id).unwrap_or(id);
+                    if !sheet.doc.kind(owner).is_ok_and(|k| k.0 == "symbol") {
                         continue;
                     }
-                    let net = sheet
-                        .doc
-                        .properties(id)
-                        .ok()
-                        .and_then(|props| {
-                            props
-                                .into_iter()
-                                .find(|(k, _, _)| k == "Net")
-                                .map(|(_, v, _)| v)
-                        })
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| sheet.doc.class_net(id).ok().flatten().filter(|s| !s.is_empty()));
-                    if let Some(net_name) = net {
-                        found = Some((
-                            id,
-                            schematic_dialogs::format_spice_voltage_probe(&net_name),
-                        ));
-                        break;
+                    let props = sheet.doc.properties(owner).unwrap_or_default();
+                    let field = |key: &str| props.iter().find(|(k, _, _)| k == key)
+                        .map(|(_, value, _)| value.as_str()).unwrap_or_default();
+                    let refdes = field("Reference");
+                    if refdes.trim().starts_with('#') {
+                        // Power-symbol pin: keep as voltage fallback after checking ordinary pins & nets.
+                        if power_pin_fallback.is_none()
+                            && let Some(net_name) =
+                                sheet.doc.class_net(id).ok().flatten().filter(|s| !s.is_empty())
+                        {
+                            power_pin_fallback = Some((
+                                owner,
+                                schematic_dialogs::format_spice_voltage_probe(&net_name),
+                            ));
+                        }
+                        continue;
                     }
+                    found = Some((
+                        owner,
+                        schematic_dialogs::current_probe_for_pin(
+                            &deck, refdes, &sheet.doc.pin_name(id).unwrap_or_default(), field("Sim.Pins"),
+                        ),
+                    ));
+                    break;
+                }
+                // 2. Scalar voltage probe items (skipping bus items).
+                if found.is_none() {
+                    for &id in &hits {
+                        let kind = sheet.doc.kind(id).map(|k| k.0).unwrap_or_default();
+                        if !matches!(
+                            kind.as_str(),
+                            "wire"
+                                | "junction"
+                                | "label"
+                                | "global_label"
+                                | "hierarchical_label"
+                                | "sheet_pin"
+                        ) {
+                            continue;
+                        }
+                        if matches!(
+                            sheet.doc.bus_alias_item(id).ok().flatten(),
+                            Some(crate::engine::BusAliasItem::Bus)
+                        ) {
+                            continue;
+                        }
+                        let net = sheet
+                            .doc
+                            .class_net(id)
+                            .ok()
+                            .flatten()
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| {
+                                sheet
+                                    .doc
+                                    .properties(id)
+                                    .ok()
+                                    .and_then(|props| {
+                                        props
+                                            .into_iter()
+                                            .find(|(k, _, _)| k == "Net")
+                                            .map(|(_, v, _)| v)
+                                    })
+                                    .filter(|s| !s.is_empty())
+                            });
+                        if let Some(net_name) = net {
+                            found = Some((
+                                id,
+                                schematic_dialogs::format_spice_voltage_probe(&net_name),
+                            ));
+                            break;
+                        }
+                    }
+                }
+                // 3. Standalone power-symbol pin voltage fallback (`#PWR` on +3V3 / GND).
+                if found.is_none() {
+                    found = power_pin_fallback;
+                }
+                if found.is_some() {
+                    break;
                 }
             }
             sheet.bright.clear();
@@ -15740,7 +17473,7 @@ impl KicadBloodPane {
                     id
                 };
                 if sheet.doc.kind(owner).is_ok_and(|k| k.0 == "symbol") {
-                    let props = sheet.doc.properties(owner).unwrap_or_default();
+                    let props = sheet.doc.properties_now(owner, false).unwrap_or_default();
                     let refdes = props
                         .iter()
                         .find(|(k, _, _)| k == "Reference")
@@ -15804,7 +17537,8 @@ impl KicadBloodPane {
         let mode_override = self.spice_sim.analysis_overridden.then_some(self.spice_sim.analysis);
         let fallback_analysis = self.spice_sim.analysis;
         let tuner_overrides = self.spice_sim.tuner_overrides();
-        let custom_probes = self.spice_sim.custom_probes();
+        let custom_probes = self.spice_sim.run_probes();
+        let pending_current_probes = self.spice_sim.pending_current_probes();
         let user_defined_signals = self.spice_sim.user_defined_signals.clone();
         let workbook_directive = self.spice_sim.workbook_directive.clone();
         let workbook_extra_directives = self.spice_sim.workbook_extra_directives.clone();
@@ -15831,12 +17565,13 @@ impl KicadBloodPane {
                 workbook_directive.as_deref(),
                 &workbook_extra_directives,
             );
-            let run_deck = schematic_dialogs::apply_tuner_and_probes_with_user_signals(
+            let run_deck = schematic_dialogs::apply_tuner_and_probes_with_pending(
                 &deck,
                 final_analysis,
                 &tuner_overrides,
                 &custom_probes,
                 &user_defined_signals,
+                &pending_current_probes,
             );
             let compat = schematic_dialogs::NgspiceCompatMode::from_project_path(
                 &root.with_extension("kicad_pro"),
@@ -15996,6 +17731,8 @@ mod tests {
                     // Only while the tool that draws tracks is in hand.
                     && !command.id.starts_with("route.corners")
                     && command.id != "tool.arc_next"
+                    // Alt+R on a Mac, where Ctrl+R is another key.
+                    && command.id != "tool.rotate_freely"
                     && command.id != "view.toggle_net_highlight"
             }) {
                 let (Some(Entry::Act(UiAction::SwitchMode(mode))) | Some(Entry::Run(Command::Page(mode)))) = entry else {
@@ -16152,35 +17889,6 @@ mod tests {
             assert_eq!(told(format), (vec!["b.kicad_pcb".into()], path.parent().map(Path::to_path_buf)));
         }
         assert_eq!(told(ui::ExportFormat::Step3d), (vec![path.clone()], None));
-    }
-
-    #[test]
-    fn find_blood_cli_discovers_windows_exe_and_runtime_dirs() {
-        let dir = std::env::temp_dir().join(format!(
-            "kicad-blood-cli-find-{}",
-            crate::editors::library::uuid().text()
-        ));
-        let bin = dir.join("app");
-        let win_exe = bin.join("blood-kicad-cli.exe");
-        let fake_editor = bin.join("kicad-blood.exe");
-        std::fs::create_dir_all(&bin).unwrap();
-        std::fs::write(&win_exe, b"").unwrap();
-
-        let found = find_blood_cli_for(".exe", &|_| None, Some(&fake_editor));
-        assert_eq!(found, Some(win_exe.clone()));
-
-        let root = dir.join("bundle");
-        let bundled = root.join("bin/blood-kicad-cli.exe");
-        std::fs::create_dir_all(bundled.parent().unwrap()).unwrap();
-        std::fs::write(&bundled, b"").unwrap();
-        let found_bundle = find_blood_cli_for(
-            ".exe",
-            &|k| (k == "BACKPLANE_KICAD_BLOOD").then(|| root.clone()),
-            None,
-        );
-        assert_eq!(found_bundle, Some(bundled));
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -16459,36 +18167,7 @@ mod tests {
 }
 
 fn find_blood_cli() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok();
-    find_blood_cli_for(
-        std::env::consts::EXE_SUFFIX,
-        &|k| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from),
-        exe.as_deref(),
-    )
-    .or_else(|| kicad_blood_sys::program("blood-kicad-cli"))
-}
-
-fn find_blood_cli_for(
-    exe_suffix: &str,
-    env_get: &dyn Fn(&str) -> Option<PathBuf>,
-    current_exe: Option<&Path>,
-) -> Option<PathBuf> {
-    if let Some(path) = env_get("KICAD_BLOOD_CLI") {
-        return Some(path);
-    }
-    let name = format!("blood-kicad-cli{exe_suffix}");
-    let mut dirs = Vec::new();
-    if let Some(root) = env_get("BACKPLANE_KICAD_BLOOD") {
-        dirs.extend(["build", "bin", "lib", ""].map(|d| root.join(d)));
-    }
-    if let Some(dir) = env_get("KICAD_BLOOD_LIB").and_then(|p| p.parent().map(Path::to_path_buf)) {
-        dirs.push(dir);
-    }
-    if let Some(dir) = current_exe.and_then(Path::parent) {
-        dirs.push(dir.to_path_buf());
-        dirs.push(dir.join("kicad-blood"));
-    }
-    dirs.into_iter().map(|d| d.join(&name)).find(|p| p.is_file())
+    crate::editors::multiboard::find_blood_cli()
 }
 
 /// The kind of an item as a heading: "no_connect" is "No connect".
@@ -17042,7 +18721,7 @@ mod run_checks_idle_tests {
         assert_eq!(sheet.doc.text().unwrap(), baseline);
 
         // 5. Contained marquee/lasso drops partial groups and checks concave lasso group box;
-        //    diagonal track touching lasso uses exact segment geometry (p1798295247, p1798295831).
+        //    diagonal track touching lasso uses exact segment geometry.
         {
             sheet.entered_group = None;
             let (_, mut pick) = sheet.picking(&filter);
@@ -17390,7 +19069,7 @@ mod run_checks_idle_tests {
         });
         assert_eq!(end_pt, Some([5.5, 0.0]));
 
-        // 5. Idle vs busy selection recentering (`p1798317119-8574919`):
+        // 5. Idle vs busy selection recentering:
         //    Idle with selection recenters to selection bounds center; active drag preserves mouse y=1.0.
         assert_eq!(
             super::cursor_step_start_point(Some([5.0, 1.0]), false, false, Some([0.0, 0.0, 10.0, 0.0])),
@@ -18068,6 +19747,53 @@ mod editor_for_tests {
     }
 
     #[test]
+    fn a_new_sheet_has_the_fast_grids_of_its_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let of = |name: &str, text: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            super::Sheet::new(super::Sheet::load(&path, None).unwrap())
+        };
+        let mut sch = of("a.kicad_sch", r#"(kicad_sch (version 20250114) (generator "eeschema") (uuid "00000000-0000-4000-8000-000000000001") (paper "A4") (lib_symbols))"#);
+        assert_eq!((sch.view.fast_grid_1, sch.view.fast_grid_2), (1.27, 0.635));
+        assert_eq!([sch.view.cycle_fast_grid(), sch.view.cycle_fast_grid()], [1.27, 0.635]);
+        // What was set on one sheet holds on the next, and not on a board.
+        let mut kept = super::KeptGrids::default();
+        let mut other = of("b.kicad_sch", r#"(kicad_sch (version 20250114) (generator "eeschema") (uuid "00000000-0000-4000-8000-000000000002") (paper "A4") (lib_symbols))"#);
+        let mut board = of("b.kicad_pcb", r#"(kicad_pcb (version 20261031) (generator "pcbnew") (layers (0 "F.Cu" signal) (2 "B.Cu" signal)))"#);
+        kept.put_on(&mut other, EditorMode::Schematic);
+        assert_eq!((other.view.fast_grid_1, other.view.fast_grid_2), (1.27, 0.635));
+        (other.view.fast_grid_1, other.view.fast_grid_2, other.view.grid_overrides) = (0.254, 0.508, true);
+        other.grid_overrides.wires = Some(0.3);
+        kept.take_from(&other, EditorMode::Schematic, other.view.grid_mm).unwrap();
+        let mut next = of("c.kicad_sch", r#"(kicad_sch (version 20250114) (generator "eeschema") (uuid "00000000-0000-4000-8000-000000000003") (paper "A4") (lib_symbols))"#);
+        kept.put_on(&mut next, EditorMode::Schematic);
+        assert_eq!((next.view.fast_grid_1, next.view.fast_grid_2, next.view.grid_overrides), (0.254, 0.508, true));
+        assert_eq!(next.grid_overrides, other.grid_overrides);
+        kept.put_on(&mut board, EditorMode::Pcb);
+        assert_eq!((board.view.fast_grid_1, board.view.fast_grid_2, board.view.grid_overrides), (0.5, 0.25, false));
+        // Edit Grids changes them, and they stay when the file is read again.
+        (sch.view.fast_grid_1, sch.view.fast_grid_2, sch.view.grid_overrides) = (0.254, 0.508, true);
+        sch.grid_overrides.wires = Some(0.3);
+        let read = super::Sheet::load(sch.doc.path(), None).unwrap();
+        sch.take_over(read);
+        assert_eq!([sch.view.cycle_fast_grid(), sch.view.cycle_fast_grid()], [0.254, 0.508]);
+        assert!(sch.view.grid_overrides && sch.grid_overrides.wires == Some(0.3));
+        let pcb = of("a.kicad_pcb", r#"(kicad_pcb (version 20261031) (generator "pcbnew") (layers (0 "F.Cu" signal) (2 "B.Cu" signal)))"#);
+        assert_eq!((pcb.view.fast_grid_1, pcb.view.fast_grid_2), (0.5, 0.25));
+    }
+
+    #[test]
+    fn a_fill_after_an_edit_gives_way_to_an_undo_only() {
+        // `joins` is None for teardrops of tracks alone, and that makes no difference.
+        let after = |redo| super::AfterEdit { joins: None, redo, around: None };
+        assert!(!after(None).undone_since(None) && after(None).undone_since(Some(4)));
+        // It could be redone before, and still can or no longer: nothing was undone.
+        assert!(!after(Some(4)).undone_since(Some(4)) && !after(Some(4)).undone_since(None));
+        assert!(after(Some(4)).undone_since(Some(3)));
+    }
+
+    #[test]
     fn fill_completion_warning_preserves_unruled_caution() {
         let ov = "Filled selected zone(s). B on F.Cu now overlaps it. Select those too, or use Fill All Zones.";
         let both = KicadBloodPane::fill_completion_warning(true, false, Some(ov));
@@ -18495,5 +20221,80 @@ mod editor_for_tests {
         let second_root = crate::editors::sexpr::parse(&second_text).unwrap();
         assert_eq!(thieving_priorities(&second_root), vec![1, 3]);
         assert!(!second_text.contains("ShouldNotCarry"));
+    }
+
+    #[test]
+    fn kept_grids_persists_both_modes_overrides_and_blank_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("grids.json");
+        let saved = super::KeptGrids {
+            pcb: Some(super::Kept {
+                grid_mm: 0.25,
+                fast: [0.254, 0.508],
+                on: true,
+                overrides: super::bulk::GridOverrides {
+                    tracks: Some(0.1),
+                    vias: None,
+                    connected: None,
+                    text: Some(0.05),
+                    graphics: None,
+                    wires: None,
+                },
+            }),
+            schematic: Some(super::Kept {
+                grid_mm: 0.508,
+                fast: [0.508, 1.27],
+                on: true,
+                overrides: super::bulk::GridOverrides {
+                    tracks: None,
+                    vias: None,
+                    connected: Some(1.27),
+                    text: None,
+                    graphics: Some(0.635),
+                    wires: Some(0.3),
+                },
+            }),
+        };
+        saved.write(&file).unwrap();
+        let loaded = super::KeptGrids::read(&file).unwrap();
+        assert_eq!(loaded, saved);
+
+        // Status bar restores each mode's base grid independently.
+        let mut bar = super::ui::StatusBarState::default();
+        loaded.apply_to_status_bar(&mut bar);
+        bar.show_grid_of(false);
+        assert_eq!(bar.grid_mm, 0.25);
+        bar.show_grid_of(true);
+        assert_eq!(bar.grid_mm, 0.508);
+
+        // Corrupt or out-of-range values are rejected cleanly.
+        std::fs::write(
+            &file,
+            r#"{"pcb":{"grid_mm":0.0,"fast":[0.5,0.25],"on":false,"overrides":{"tracks":null,"vias":null,"connected":null,"text":null,"graphics":null,"wires":null}}}"#,
+        )
+        .unwrap();
+        let bad = super::KeptGrids::read(&file).unwrap();
+        assert_eq!(bad.pcb, None);
+
+        // Test settings path requires an explicit absolute directory in `cfg!(test)`.
+        assert_eq!(super::KeptGrids::file_from(true, None), None);
+        assert_eq!(super::KeptGrids::file_from(true, Some(std::ffi::OsStr::new(""))), None);
+        assert_eq!(super::KeptGrids::file_from(true, Some(std::ffi::OsStr::new("rel/dir"))), None);
+        assert_eq!(
+            super::KeptGrids::file_from(true, Some(dir.path().as_os_str())),
+            Some(dir.path().join("grids.json"))
+        );
+
+        // Save failures (parent blocked by regular file, or target blocked by a directory) return
+        // an error that formats cleanly through `editing::said`.
+        let blocking_file = dir.path().join("not-a-dir");
+        std::fs::write(&blocking_file, b"x").unwrap();
+        let err_parent = saved.write(&blocking_file.join("grids.json")).unwrap_err();
+        assert!(crate::editors::editing::said("Grid: 0.250 mm", Err(err_parent)).contains("for now only:"));
+
+        let blocking_dir = dir.path().join("grids-as-dir");
+        std::fs::create_dir(&blocking_dir).unwrap();
+        let err_target = saved.write(&blocking_dir).unwrap_err();
+        assert!(crate::editors::editing::said("Grid changed", Err(err_target)).contains("for now only:"));
     }
 }

@@ -1,4 +1,4 @@
-//! Native GPUI chrome and panels for the KiCad Blood editor.
+//! Native GPUI chrome and panels for the Backplane-eCAD editor.
 //!
 //! All panels are pure-data views that render from `UiState` (or their own slice structs)
 //! and emit `UiAction` values through a single `UiCallback`, keeping UI logic testable
@@ -386,7 +386,7 @@ impl UiState {
                 true
             }
             UiAction::ToggleUnits => {
-                self.status_bar.use_mils = !self.status_bar.use_mils;
+                self.status_bar.toggle_units();
                 true
             }
             UiAction::CycleGrid => {
@@ -464,6 +464,18 @@ mod tests {
         assert!(!state.status_bar.use_mils);
         state.apply_local(&UiAction::ToggleUnits);
         assert!(state.status_bar.use_mils);
+        // From inches the button goes to mm, and back to inches.
+        use crate::engine::LengthUnit;
+        state.status_bar.set_unit(LengthUnit::In);
+        for unit in [LengthUnit::Mm, LengthUnit::In, LengthUnit::Mm] {
+            state.apply_local(&UiAction::ToggleUnits);
+            assert_eq!(state.status_bar.unit(), unit);
+            assert!(!(state.status_bar.use_mils && state.status_bar.use_inches));
+        }
+        state.status_bar.set_unit(LengthUnit::Mil);
+        state.apply_local(&UiAction::ToggleUnits);
+        state.apply_local(&UiAction::ToggleUnits);
+        assert_eq!(state.status_bar.unit(), LengthUnit::Mil);
 
         let initial_grid = state.status_bar.grid_mm;
         state.apply_local(&UiAction::CycleGrid);

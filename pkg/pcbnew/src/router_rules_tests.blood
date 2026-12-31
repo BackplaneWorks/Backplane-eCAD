@@ -28,7 +28,8 @@ test "candidate rules use both nets, actual layer, gap and revision" {
     }
     assert (snapshot_preview(mut snap,false,input.replace("F.Cu","B.Cu"))? ?? "") == "[]"
     assert (snapshot_preview(mut snap,false,input.replace("0.5mm","0.4mm"))? ?? "") == "[]"
-    assert (snapshot_preview(mut snap,false,input.replace("clearance","diff_pair_gap"))? ?? "").contains("blocker")
+    // The gap of a pair is where its two tracks are led, and no clearance: KiCad's router does not ask for it here.
+    assert (snapshot_preview(mut snap,false,input.replace("clearance","diff_pair_gap"))? ?? "") == "[]"
     assert (snapshot_preview(mut snap,false,rule_input(""))? ?? "") == "[]"
 }
 
@@ -162,4 +163,14 @@ test "a via without a drill has the hole of its project class for every query" {
         assert expected.contains("blocker") == (drill == "0.6")
         assert (snapshot_preview(mut snap,false,request)? ?? "invalid") == expected
     }
+}
+
+test "a pair keeps its clearance where a tuning profile has its check off" {
+    let b = pcbnew.board.parse(rule_fixture())?
+    let snap = snapshot(move b)
+    let project = r#"{"net_settings":{"classes":[{"name":"Default","clearance":0.5,"track_width":0.2,"diff_pair_width":0.2,"diff_pair_gap":0.6,"tuning_profile":"T"}]},
+        "tuning_profiles":{"meta":{"version":2},"tuning_profiles_impedance_geometric":[{"profile_name":"T","type":1,"layer_entries":[{"signal_layer":"F.Cu","width":200000,"diff_pair_gap":600000,"delay":5000000}]}]}}"#
+    let near = rule_input("").replace("\"rules\":","\"project\":${std.json.encode(project)},\"rules\":")
+    assert (snapshot_preview(mut snap,false,near)? ?? "").contains("blocker")
+    assert (snapshot_preview(mut snap,false,near.replace("0.5,","0.3,"))? ?? "") == "[]"
 }

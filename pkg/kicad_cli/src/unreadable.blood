@@ -46,7 +46,7 @@ pub fn input_of(args: [str], ending: str) -> str {
         // `-h` and a number is the height of a render.
         let height = args[0] == "pcb" && args[1] == "render" && i + 1 < args.len() && (std.num.parse_i64(args[i + 1].trim()) catch { _ => -1 }) >= 0
         if args[i] == "-h" && !height || args[i] == "--help" { return "" }
-        if args[i].starts_with("-") || !args[i].ends_with(ending) || args[i - 1] == "-o" || args[i - 1] == "--output" { continue }
+        if args[i].starts_with("-") || !args[i].lower().ends_with(ending) || args[i - 1] == "-o" || args[i - 1] == "--output" { continue }
         if !found.is_empty() { return "" }
         found = args[i].clone()
     }

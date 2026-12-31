@@ -40,33 +40,25 @@ priv fn api_layer_to_board(api_layer: u64) -> u64 {
     pcbnew.board.layer_id(name)
 }
 
+/// An area as a thick line along its longer side.
+priv fn keepout_of(x1: i64, y1: i64, x2: i64, y2: i64, layers: u64) -> pcbnew.router.Segment {
+    let (cx, cy) = ((x1 + x2) / 2, (y1 + y2) / 2)
+    let (w, h) = (std.num.max(x2 - x1, 1), std.num.max(y2 - y1, 1))
+    let half = (w - h).abs() / 2
+    let (dx, dy) = if w >= h { (half, 0i64) } else { (0i64, half) }
+    pcbnew.router.Segment {
+        a: pcbnew.router.Point { x: cx - dx, y: cy - dy }, b: pcbnew.router.Point { x: cx + dx, y: cy + dy },
+        trace: pcbnew.router.Trace { net: 0, width: std.num.min(w, h), layers, clearance: 0 },
+    }
+}
+
 /// Foreign claims and human holds as router keepout capsules.
 priv fn route_keepouts(d: Open, actor: str, now: u64) -> Vec<pcbnew.router.Segment> {
     let out: Vec<pcbnew.router.Segment> = []
     for l in kicad_doc.claims(d.src.doc.leases, now) {
         if l.actor == actor { continue }
         for r in l.regions {
-            let cx = (r.x1 + r.x2) / 2
-            let cy = (r.y1 + r.y2) / 2
-            let w = std.num.max(r.x2 - r.x1, 1)
-            let h = std.num.max(r.y2 - r.y1, 1)
-            let layers = if r.layers == 0 { pcbnew.board.ALL_CU } else { r.layers }
-            let tr = pcbnew.router.Trace { net: 0, width: std.num.min(w, h), layers, clearance: 0 }
-            if w >= h {
-                let half = (w - h) / 2
-                out.push(pcbnew.router.Segment {
-                    a: pcbnew.router.Point { x: cx - half, y: cy },
-                    b: pcbnew.router.Point { x: cx + half, y: cy },
-                    trace: tr,
-                })
-            } else {
-                let half = (h - w) / 2
-                out.push(pcbnew.router.Segment {
-                    a: pcbnew.router.Point { x: cx, y: cy - half },
-                    b: pcbnew.router.Point { x: cx, y: cy + half },
-                    trace: tr,
-                })
-            }
+            out.push(keepout_of(r.x1, r.y1, r.x2, r.y2, if r.layers == 0 { pcbnew.board.ALL_CU } else { r.layers }))
         }
     }
     out
@@ -154,6 +146,266 @@ test "SketchRoute respects the board minimum for default and narrowed tracks" {
     assert sketch_widths(0, 0, 0, 0)[0] == 200000
 }
 
+/// How SketchRoute is to look for its ways.
+priv struct Search {
+    nets: pcbnew.stackup.NetSettings
+    /// The project's file and its custom rules, as text.
+    project: str
+    dru: str
+    keepouts: Vec<pcbnew.router.Segment>
+    guide: Vec<pcbnew.router.Point>
+    preferred: u64
+    no_vias: bool
+    width: i64
+    narrow: i64
+    until: u64
+}
+
+/// Of each gap its way, and whether that is narrower than it should be.
+priv struct Ways { best: Vec<Option<Closed>>, timed_out: bool }
+
+/// The board's items by their UUID in small letters.
+priv fn uuids_of(b: pcbnew.board.Board) -> Map<str, u64> {
+    let by_uuid: Map<str, u64> = Map.new()
+    for i in 0..b.items.len() {
+        if !b.items[i].uuid.is_empty() {
+            by_uuid.insert(b.items[i].uuid.lower(), i)
+        }
+    }
+    move by_uuid
+}
+
+/// Ways for `gaps` on a board that nobody else holds. Those that come first are laid first.
+priv fn find_ways(board: pcbnew.board.Board, text: str, gaps: Vec<Gap>, how: Search) -> Ways needs { std.sys.Clock } {
+    let b = board.clone()
+    if !how.project.is_empty() { let _ = try pcbnew.board.read_project(mut b, how.project) }
+    let rules = pcbnew.rules.prepare(mut b, how.project, how.dru)
+    let plain = how.nets.resolve("")
+    let (layers, kinds) = board_ways(b, text,
+        if plain.via_diameter_nm > 0 { plain.via_diameter_nm } else { std.num.max(b.setup.via, 600000) },
+        if plain.via_drill_nm > 0 { plain.via_drill_nm } else { std.num.max(b.setup.hole, 300000) })
+    if how.no_vias { kinds = [] }
+    let path: Vec<pcbnew.geom.P> = []
+    for p in how.guide { path.push(pcbnew.geom.pt(p.x, p.y)) }
+    let first = Bench { b: move b, rules: move rules, layers, kinds, keepouts: how.keepouts.clone(), guide: path, preferred: how.preferred }
+
+    // Those that found no way go first in the next pass; the best pass stays.
+    let best: Vec<Option<Closed>> = []
+    let (least_failed, least_strayed) = (gaps.len() + 1, 0u64)
+    let order: Vec<u64> = []
+    for i in 0..gaps.len() { order.push(i) }
+    let bundle: Option<Bundle> = .None
+    if first.guide.len() > 1 && !gaps.is_empty() {
+        // Lanes are as far apart as the widest track of the bundle needs.
+        let pitch: i64 = 0
+        for g in gaps {
+            let nc = how.nets.resolve(first.b.nets[first.b.items[g.a].net].name)
+            pitch = std.num.max(pitch, sketch_widths(first.b.setup.track, nc.track_width_nm, how.width, 0)[0] + std.num.max(nc.clearance_nm, first.b.setup.clearance))
+        }
+        let guide = stepped(first.guide, std.num.max(300000, pitch))
+        if guide.len() > 1 && pitch > 0 {
+            let b = bundle_of(stepped(fitted(first, gaps, guide, pitch, how.until), 1000), gaps, pitch)
+            order = b.order.clone()
+            bundle = Option.Some(b)
+        }
+    }
+    let timed_out = false
+    let hopeless: Set<u64> = Set.new()
+    let idle = 0u64
+    for pass in 0u64..8 {
+        let w = first.clone()
+        let got: Vec<Option<Closed>> = []
+        for _ in gaps { got.push(Option.None) }
+        let missed: Vec<u64> = []
+        for i in order {
+            if hopeless.contains(i) { missed.push(i); continue }
+            let alone = w.b.items.len() == first.b.items.len()
+            let g = gaps[i]
+            let net = w.b.items[g.a].net
+            let nc = how.nets.resolve(w.b.nets[net].name)
+            let widths = sketch_widths(w.b.setup.track, nc.track_width_nm, how.width, how.narrow)
+            got[i] = close_gap(mut w, net, g, widths, how.until, bundle, if bundle is .Some(b) { b.offsets[i] } else { 0.0 }, bundle.is_some() && pass % 2 == 1)
+            if got[i] is .None {
+                missed.push(i)
+                // With none of the others in its way there is no better order for it.
+                if alone { let _ = hopeless.insert(i) }
+            }
+        }
+        let late = route_millis() > how.until
+        let strayed: u64 = 0
+        for x in got { if x is .Some(c) { if c.strayed { strayed += 1 } } }
+        if missed.len() < least_failed || (missed.len() == least_failed && strayed < least_strayed) {
+            least_failed = missed.len()
+            least_strayed = strayed
+            best = got
+            timed_out = late
+            idle = 0
+        } else { idle += 1 }
+        // With a guide, narrow lanes are tried and then roomy ones: a crowded bundle can need either.
+        if late || (missed.len() == hopeless.len() && (strayed == 0 || pass > 0)) { break }
+        // Another order has not helped for a while: what follows does more.
+        if idle == 3 { break }
+        let next: Vec<u64> = []
+        for i in missed { if !hopeless.contains(i) { next.push(i) } }
+        for i in order { if !next.contains(i) { next.push(i) } }
+        if next == order && (bundle.is_none() || pass > 0) { break }
+        order = next
+    }
+    if least_failed > 0 && !timed_out {
+        if bundle.is_none() { side_by_side(first, gaps, mut best, how, hopeless) }
+        make_room(first, gaps, mut best, how, bundle, hopeless)
+        timed_out = route_millis() > how.until
+    }
+    Ways { best: move best, timed_out }
+}
+
+/// The board with all that was laid but for this one.
+priv fn without(first: Bench, gaps: Vec<Gap>, got: Vec<Option<Closed>>, but: u64) -> Bench {
+    let w = first.clone()
+    for i in 0..gaps.len() {
+        if i == but { continue }
+        let .Some(c) = got[i] else { continue }
+        let net = w.b.items[gaps[i].a].net
+        for l in c.laid { let _ = lay(mut w, net, l.from, l.to, l.width, if l.via is .Some(v) { v.layers } else { pcbnew.board.bit(l.layer) }, l.via) }
+    }
+    w
+}
+
+priv fn close_one(mut w: Bench, gaps: Vec<Gap>, i: u64, how: Search, until: u64, bundle: Option<Bundle>, roomy: bool) -> Option<Closed> needs { std.sys.Clock } {
+    let net = w.b.items[gaps[i].a].net
+    let nc = how.nets.resolve(w.b.nets[net].name)
+    let widths = sketch_widths(w.b.setup.track, nc.track_width_nm, how.width, how.narrow)
+    close_gap(mut w, net, gaps[i], widths, until, bundle, if bundle is .Some(b) { b.offsets[i] } else { 0.0 }, roomy)
+}
+
+/// Tracks between the same two parts, of which some found no way: again in lanes side by side, along the way that one
+/// of them has by itself. It stays so where more of them are closed.
+priv fn side_by_side(first: Bench, gaps: Vec<Gap>, mut got: Vec<Option<Closed>>, how: Search, hopeless: Set<u64>) needs { std.sys.Clock } {
+    let none = pcbnew.board.NONE
+    let done: Set<u64> = Set.new()
+    for i in 0..gaps.len() {
+        if got[i].is_some() || hopeless.contains(i) || done.contains(i) { continue }
+        let (p, q) = (first.b.items[gaps[i].a].fp, first.b.items[gaps[i].z].fp)
+        if p == none || q == none || p == q { continue }
+        // All the same way round, from one part to the other.
+        let own: Vec<u64> = []
+        let turned: Vec<Gap> = []
+        for k in 0..gaps.len() {
+            let g = gaps[k]
+            let (x, y) = (first.b.items[g.a].fp, first.b.items[g.z].fp)
+            if hopeless.contains(k) || !((x == p && y == q) || (x == q && y == p)) { continue }
+            let _ = done.insert(k)
+            own.push(k)
+            turned.push(if x == p { g } else { Gap { a: g.z, z: g.a, from: g.to, to: g.from } })
+        }
+        if own.len() < 3 { continue }
+        let bare = got.clone()
+        let had = 0u64
+        let pitch: i64 = 0
+        for k in own {
+            if got[k].is_some() { had += 1 }
+            bare[k] = Option.None
+            let nc = how.nets.resolve(first.b.nets[first.b.items[gaps[k].a].net].name)
+            pitch = std.num.max(pitch, sketch_widths(first.b.setup.track, nc.track_width_nm, how.width, 0)[0] + std.num.max(nc.clearance_nm, first.b.setup.clearance))
+        }
+        if pitch <= 0 { continue }
+        let empty = without(first, gaps, bare, none)
+        let tried: Vec<u64> = [own.len() / 2, 0, own.len() - 1]
+        for t in tried {
+            if route_millis() > how.until { return }
+            let w = empty.clone()
+            let .Some(lead) = close_one(mut w, turned, t, how, how.until, .None, false) else { continue }
+            let path: Vec<pcbnew.geom.P> = []
+            for l in lead.laid {
+                if l.via.is_some() { continue }
+                if path.is_empty() { path.push(l.from) }
+                path.push(l.to)
+            }
+            if path.is_empty() { continue }
+            if pcbnew.geom.norm(path[0], turned[t].from) > pcbnew.geom.norm(path[path.len() - 1], turned[t].from) { path.reverse() }
+            let guide = stepped(path, std.num.max(300000, pitch))
+            if guide.len() < 2 { continue }
+            let b = bundle_of(stepped(fitted(empty, turned, guide, pitch, how.until), 1000), turned, pitch)
+            for roomy in [false, true] {
+                let w = empty.clone()
+                let now: Vec<Option<Closed>> = []
+                for _ in own { now.push(Option.None) }
+                let (closed, tried_so_far) = (0u64, 0u64)
+                for k in b.order {
+                    // Not enough are left to come out ahead.
+                    if closed + (own.len() - tried_so_far) <= had { break }
+                    tried_so_far += 1
+                    let net = w.b.items[turned[k].a].net
+                    let nc = how.nets.resolve(w.b.nets[net].name)
+                    let widths = sketch_widths(w.b.setup.track, nc.track_width_nm, how.width, how.narrow)
+                    now[k] = close_gap(mut w, net, turned[k], widths, how.until, Option.Some(b.clone()), b.offsets[k], roomy)
+                    if now[k].is_some() { closed += 1 }
+                }
+                if closed > had {
+                    had = closed
+                    for n in 0..own.len() { got[own[n]] = now[n].clone() }
+                }
+                if had == own.len() { break }
+            }
+            if had == own.len() { break }
+        }
+    }
+}
+
+/// Those that found no way are looked for more closely. Then for each still open, one of those beside it is taken up, and both are laid again the other way round. It
+/// stays so only where both find a way.
+priv fn make_room(first: Bench, gaps: Vec<Gap>, mut got: Vec<Option<Closed>>, how: Search, bundle: Option<Bundle>, hopeless: Set<u64>) needs { std.sys.Clock } {
+    let until = std.num.min(how.until, route_millis() + 8000)
+    // First on a fine grid far around, which is too slow for every pass.
+    let w = without(first, gaps, got, pcbnew.board.NONE)
+    for i in 0..gaps.len() { if got[i].is_none() && route_millis() < until { got[i] = close_one(mut w, gaps, i, how, until, bundle, true) } }
+    let again = true
+    while again {
+        again = false
+        for i in 0..gaps.len() {
+            if got[i].is_some() || hopeless.contains(i) { continue }
+            let near: Vec<(f64, u64)> = []
+            for k in 0..gaps.len() {
+                let .Some(c) = got[k] else { continue }
+                let d = pcbnew.geom.FAR
+                for l in c.laid {
+                    for p in [l.from, l.to] { d = std.f64.min(d, pcbnew.geom.point_seg(p, gaps[i].from, gaps[i].to).d) }
+                    for p in [gaps[i].from, gaps[i].to] { d = std.f64.min(d, pcbnew.geom.point_seg(p, l.from, l.to).d) }
+                }
+                near.push((d.sqrt(), k))
+            }
+            near.sort_by { p, q => p.0.to_i64().cmp(q.0.to_i64()) }
+            for n in 0..std.num.min(near.len(), 12) {
+                if route_millis() > until { return }
+                let k = near[n].1
+                let w = without(first, gaps, got, k)
+                let .Some(mine) = close_one(mut w, gaps, i, how, until, bundle, bundle.is_some()) else { continue }
+                let .Some(other) = close_one(mut w, gaps, k, how, until, bundle, bundle.is_some()) else { continue }
+                got[i] = Option.Some(mine)
+                got[k] = Option.Some(other)
+                again = true
+                break
+            }
+        }
+    }
+}
+
+/// One piece of a way as an item of the board.
+priv fn laid_copper(b: pcbnew.board.Board, l: Laid, id: str, name: str) -> Copper {
+    let m = Copper { kind: TRACE, id: id.clone(), start: Pos { x: l.from.x, y: l.from.y }, end: Pos { x: l.to.x, y: l.to.y },
+        width: l.width, layer: board_layer_to_api(l.layer), net: name.clone() }
+    if l.via is .Some(v) {
+        m.kind = VIA
+        m.drill = v.drill
+        m.via_type = match v.kind { .Through => 1, .Micro => 3, .Blind => 4, .Buried => 5 }
+        let ends: Vec<u64> = []
+        for k in 0..b.copper { let bl = pcbnew.board.stack_layer(b, k); if pcbnew.board.has(v.layers, bl) { ends.push(bl) } }
+        m.layer = board_layer_to_api(ends[0])
+        m.bottom = board_layer_to_api(ends[ends.len() - 1])
+    }
+    m
+}
+
 /// Handle `kiapi.backplane.SketchRoute`.
 pub fn sketch_route(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
     if d.kind != DOC_PCB { return refuse(BAD, "SketchRoute requires a PCB document") }
@@ -169,14 +421,7 @@ pub fn sketch_route(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.sys.F
     let b = pcbnew.board.parse(now_text) catch { pcbnew.board.Bad { why } => return refuse(INTERNAL, "board parse failed: $why") }
     load_route_regions(mut b, d.path)
 
-    // Index every board item by lowercase UUID and verify all requested IDs exist.
-    let by_uuid: Map<str, u64> = Map.new()
-    for i in 0..b.items.len() {
-        if !b.items[i].uuid.is_empty() {
-            by_uuid.insert(b.items[i].uuid.lower(), i)
-        }
-    }
-
+    let by_uuid = uuids_of(b)
     let picked: Set<u64> = Set.new()
     for id in req_ids {
         let .Some(idx) = by_uuid.lookup(id.lower()) else {
@@ -218,87 +463,31 @@ pub fn sketch_route(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.sys.F
     let gaps = if between.is_empty() { touching } else { between }
     gaps.sort_by { p, q => pcbnew.geom.norm(p.from, p.to).to_i64().cmp(pcbnew.geom.norm(q.from, q.to).to_i64()) }
 
-    let net_settings = read_net_settings(d)
     let project = std.sys.Fs.read_text("${d.dir}${d.project}.kicad_pro") ?? ""
     let dru = std.sys.Fs.read_text("${d.dir}${d.project}.kicad_dru") ?? ""
-    if !project.is_empty() { let _ = try pcbnew.board.read_project(mut b, project) }
-    let rules = pcbnew.rules.prepare(mut b, project, dru)
-    let plain = net_settings.resolve("")
-    let (layers, kinds) = board_ways(b, now_text,
-        if plain.via_diameter_nm > 0 { plain.via_diameter_nm } else { std.num.max(b.setup.via, 600000) },
-        if plain.via_drill_nm > 0 { plain.via_drill_nm } else { std.num.max(b.setup.hole, 300000) })
-    if disallow_vias { kinds = [] }
-    let path: Vec<pcbnew.geom.P> = []
-    for p in guide { path.push(pcbnew.geom.pt(p.x, p.y)) }
-    let first = Bench { b: move b, rules: move rules, layers, kinds, keepouts: route_keepouts(d, c.actor, c.now), guide: path, preferred: pref_bl }
-
-    // Those that found no way go first in the next pass; the best pass stays.
-    let until = t0 + (if time_limit_ms > 0 { time_limit_ms } else { 30000 })
-    let best: Vec<Option<(Vec<Laid>, bool)>> = []
-    let least_failed = gaps.len() + 1
-    let order: Vec<u64> = []
-    for i in 0..gaps.len() { order.push(i) }
-    let timed_out = false
-    let hopeless: Set<u64> = Set.new()
-    for _ in 0u64..3 {
-        let w = first.clone()
-        let got: Vec<Option<(Vec<Laid>, bool)>> = []
-        for _ in gaps { got.push(Option.None) }
-        let missed: Vec<u64> = []
-        for i in order {
-            if hopeless.contains(i) { missed.push(i); continue }
-            let alone = w.b.items.len() == first.b.items.len()
-            let g = gaps[i]
-            let net = w.b.items[g.a].net
-            let nc = net_settings.resolve(w.b.nets[net].name)
-            let widths = sketch_widths(w.b.setup.track, nc.track_width_nm, req_width, min_width)
-            got[i] = close_gap(mut w, net, g, widths, until)
-            if got[i] is .None {
-                missed.push(i)
-                // With none of the others in its way there is no better order for it.
-                if alone { let _ = hopeless.insert(i) }
-            }
-        }
-        let late = route_millis() > until
-        if missed.len() < least_failed { least_failed = missed.len(); best = got; timed_out = late }
-        if missed.len() == hopeless.len() || late { break }
-        let next: Vec<u64> = []
-        for i in missed { if !hopeless.contains(i) { next.push(i) } }
-        for i in order { if !next.contains(i) { next.push(i) } }
-        if next == order { break }
-        order = next
-    }
-
+    let found = find_ways(b, now_text, gaps, Search { nets: read_net_settings(d), project, dru, keepouts: route_keepouts(d, c.actor, c.now),
+        guide, preferred: pref_bl, no_vias: disallow_vias, width: req_width, narrow: min_width, until: t0 + (if time_limit_ms > 0 { time_limit_ms } else { 30000 }) })
+    let Ways { best, timed_out } = found
     let (routed, vias, length_nm, narrowed) = (0i64, 0i64, 0i64, 0i64)
     let created_ids: Vec<str> = []
     let edits: Vec<kicad_doc.Edit> = []
     let fail_buf = std.bytes.Bytes.new()
     for i in 0..gaps.len() {
         let g = gaps[i]
-        let name = first.b.nets[first.b.items[g.a].net].name
+        let name = b.nets[b.items[g.a].net].name
         let .Some(way) = best[i] else {
             let reason = if timed_out { "the time limit ran out before a route was found" }
                 else if disallow_vias { "no path keeps every clearance on one layer (vias not allowed)" }
                 else { "no path keeps every clearance, after retry in another order" }
-            put_failure(mut fail_buf, name, first.b.items[g.a].uuid, first.b.items[g.z].uuid, g.from.x, g.from.y, g.to.x, g.to.y, reason)
+            put_failure(mut fail_buf, name, b.items[g.a].uuid, b.items[g.z].uuid, g.from.x, g.from.y, g.to.x, g.to.y, reason)
             continue
         }
         routed += 1
-        if way.1 { narrowed += 1 }
-        for l in way.0 {
+        if way.narrow { narrowed += 1 }
+        for l in way.laid {
             let id = fresh_id()
-            let m = Copper { kind: TRACE, id: id.clone(), start: Pos { x: l.from.x, y: l.from.y }, end: Pos { x: l.to.x, y: l.to.y },
-                width: l.width, layer: board_layer_to_api(l.layer), net: name.clone() }
-            if l.via is .Some(v) {
-                vias += 1
-                m.kind = VIA
-                m.drill = v.drill
-                m.via_type = match v.kind { .Through => 1, .Micro => 3, .Blind => 4, .Buried => 5 }
-                let ends: Vec<u64> = []
-                for k in 0..first.b.copper { let bl = pcbnew.board.stack_layer(first.b, k); if pcbnew.board.has(v.layers, bl) { ends.push(bl) } }
-                m.layer = board_layer_to_api(ends[0])
-                m.bottom = board_layer_to_api(ends[ends.len() - 1])
-            } else { length_nm += pt_dist_nm(l.from.x, l.from.y, l.to.x, l.to.y) }
+            if l.via.is_some() { vias += 1 } else { length_nm += pt_dist_nm(l.from.x, l.from.y, l.to.x, l.to.y) }
+            let m = laid_copper(b, l, id, name)
             let txt = to_text_for(m, d.numbered) catch { Unsupported { what } => return refuse(BAD, what) }
             edits.push(edit(d, id.clone(), .Some(move txt)))
             created_ids.push(move id)

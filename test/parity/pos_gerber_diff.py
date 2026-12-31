@@ -10,7 +10,7 @@ import tempfile
 from plot_diff import BOARDS, ORACLE
 
 # Who made the file, and when.
-OWN = re.compile(rb"TF\.(GenerationSoftware|CreationDate)|G04 Created by")
+STAMP = re.compile(rb'(?:(?<=TF\.CreationDate,)|(?<= date ))\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:[+-]\d\d:\d\d|Z)?')
 FLAGS = ([], ["--exclude-dnp", "--exclude-bom", "--gerber-board-edge"])
 
 
@@ -20,7 +20,7 @@ def export(cli, board, args, dest):
                        env=env, capture_output=True)
     if r.returncode or not os.path.exists(dest):
         return [b"status %d: %s" % (r.returncode, r.stderr.strip()[-200:])]
-    return [s for s in Path(dest).read_bytes().split(b"\n") if not OWN.search(s)]
+    return STAMP.sub(b"DATE", Path(dest).read_bytes()).split(b"\n")
 
 
 def compare(job):

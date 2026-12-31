@@ -21,13 +21,23 @@ pub struct Names {
     pub working: bool = true
 }
 
-/// Folders that KiCad itself puts in the environment, or finds under the name of an older version.
-priv fn kicads_own(name: str) -> bool {
-    name.contains("KISYS3DMOD") || name.starts_with("KICAD") && (name.ends_with("_DIR") || name.ends_with("_3RD_PARTY") || name.ends_with("_HOME"))
+/// KiCad falls back to the current library directory only after the exact name was absent.
+priv fn library_alias(name: str, n: Names) -> Option<str> {
+    if name.contains("KISYS3DMOD") { return n.env.lookup("KICAD10_3DMODEL_DIR") }
+    if name == "KICAD_SYMBOL_DIR" { return n.env.lookup("KICAD10_SYMBOL_DIR") }
+    if !name.starts_with("KICAD") { return .None }
+    for suffix in ["_SYMBOL_DIR", "_FOOTPRINT_DIR", "_3DMODEL_DIR", "_3RD_PARTY"] {
+        if !name.ends_with(suffix) || name.len() <= 5 + suffix.len() { continue }
+        for i in 5..(name.len() - suffix.len()) {
+            if name.byte(i) < '0' || name.byte(i) > '9' { return .None }
+        }
+        return n.env.lookup("KICAD10$suffix")
+    }
+    .None
 }
 
-/// `s` with what the environment and the project say, or nothing where only KiCad knows. A name inside its own value stays.
-priv fn from_environment(s: str, n: Names, above: [str]) -> Option<str> {
+/// Expand project and environment variables, leaving unknown and recursive names as written.
+priv fn from_environment(s: str, n: Names, above: [str]) -> str {
     let windows = std.path.host_flavor() is .Windows
     let out = std.bytes.Bytes.with_capacity(s.len())
     let i: u64 = 0
@@ -54,50 +64,50 @@ priv fn from_environment(s: str, n: Names, above: [str]) -> Option<str> {
             value = n.project.lookup(name)
             if value.is_none() && name == WORK_NAME && n.working { value = .Some(WORK) }
             if value.is_none() { value = n.env.lookup(name) }
-            if value.is_none() && kicads_own(name) { return .None }
+            if value.is_none() { value = library_alias(name, n) }
         }
         if value is .Some(v) {
             let inside: Vec<str> = []
             for a in above { inside.push(a.clone()) }
             inside.push(name.clone())
-            out.push_str(from_environment(v, n, inside)?)
+            out.push_str(from_environment(v, n, inside))
         } else { out.push_str(s[i..next]) }
         i = next
     }
-    .Some(out.to_str() ?? s.clone())
+    out.to_str() ?? s.clone()
 }
 
 priv fn name_byte(c: u8) -> bool { c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || c == ':' || c >= 128 }
 
-/// A path of a job or a destination, or nothing where only KiCad knows what a name in it stands for.
-pub fn path(given: str, n: Names) -> Option<str> {
+/// Expand the path of a job or destination.
+pub fn path(given: str, n: Names) -> str {
     // Before a name a backslash is a folder's, not an escape.
     let s = given.replace(r"\${", r"/${").replace("\\@{", "/@{")
     if s.contains(r"${") || s.contains("@{") {
         let filled = kicad_doc.text_vars.once(s, 1, 0) { key, _ => named(key, n) }
         s = kicad_doc.text_vars.opened(filled, r"\${", "\\@{")
     }
-    s = from_environment(s, n, [])?
+    s = from_environment(s, n, [])
     if (s == "~" || s.starts_with("~/") || s.starts_with("~\\")) && !n.home.is_empty() { s = "${n.home}${s[1..s.len()]}" }
-    .Some(s)
+    s
 }
 
 priv fn named(key: str, n: Names) -> Option<str> {
-    if key == "VARIANT" && n.variant is .Some(v) { return .Some(v.clone()) }
+    if key == "VARIANT" && n.variant is .Some(v) && !v.is_empty() { return .Some(v.clone()) }
     if n.title.lookup(key) is .Some(t) { return .Some(kicad_doc.text_vars.once(t, 1, 0) { k, _ => n.project.lookup(k) }) }
     n.project.lookup(key)
 }
 
 /// The command of a job with its names filled in, last those KiCad has of its own: Python, the board and the schematic.
 /// What no one knows is the shell's.
-pub fn command(given: str, n: Names, own: [str; 3]) -> Option<str> {
-    let s = from_environment(given, n, [])?
+pub fn command(given: str, n: Names, own: [str; 3]) -> str {
+    let s = from_environment(given, n, [])
     for k in 0..3 {
         let name = BUILT_IN[k]
         if n.env.contains(name) || n.project.contains(name) { continue }
         for form in ["$${$name}", "$$($name)"] { s = unless_escaped(s, form, own[k]) }
     }
-    .Some(s)
+    s
 }
 
 priv fn unless_escaped(s: str, form: str, value: str) -> str {
@@ -156,13 +166,20 @@ test "paths of jobs with names of the project, the title block and the environme
     n.project.insert("OUTER", r"o-${MINE}")
     n.title.insert("TITLE", r"T ${MINE}")
     n.title.insert("REVISION", "")
-    assert path(r"${TITLE}-${REVISION}/${VARIANT}", n) == .Some("T m-/A")
-    assert path(r"$HERE/$(HERE)/${HERE}x/${OUTER}", n) == .Some("e/e/ex/o-m")
-    assert path(r"${NOPE}/$(NOPE)/$NOPE", n) == .Some(r"${NOPE}/$(NOPE)/$NOPE")
-    assert path(r"${LOOP}", n) == .Some(r"x${LOOP}") && path(r"a$", n) == .Some("a")
-    assert path(r"a\${MINE}", n) == .Some("a/m") && path("~/x", n) == .Some("/home/me/x")
-    assert path(r"${KICAD10_SYMBOL_DIR}/x", n) == .None
-    assert path(r"${JOBSET_OUTPUT_WORK_PATH}f", n) == .Some("${WORK}f")
+    assert path(r"${TITLE}-${REVISION}/${VARIANT}", n) == "T m-/A"
+    assert path(r"$HERE/$(HERE)/${HERE}x/${OUTER}", n) == "e/e/ex/o-m"
+    assert path(r"${NOPE}/$(NOPE)/$NOPE", n) == r"${NOPE}/$(NOPE)/$NOPE"
+    assert path(r"${LOOP}", n) == r"x${LOOP}" && path(r"a$", n) == "a"
+    assert path(r"a\${MINE}", n) == "a/m" && path("~/x", n) == "/home/me/x"
+    n.env.insert("KICAD10_SYMBOL_DIR", "/stock")
+    n.env.insert("KICAD9_SYMBOL_DIR", "/mine")
+    n.env.insert("KICAD10_3DMODEL_DIR", "/models")
+    assert path(r"${KICAD_SYMBOL_DIR}/x", n) == "/stock/x"
+    assert path(r"${KICAD9_SYMBOL_DIR}/x", n) == "/mine/x"
+    assert path(r"${KICAD7_SYMBOL_DIR}/x", n) == "/stock/x"
+    assert path(r"$(KISYS3DMOD)/x", n) == "/models/x"
+    assert path(r"${KICAD_X_SYMBOL_DIR}/x", n) == r"${KICAD_X_SYMBOL_DIR}/x"
+    assert path(r"${JOBSET_OUTPUT_WORK_PATH}f", n) == "${WORK}f"
 }
 
 test "commands of jobs leave to the shell what no one knows" {
@@ -170,12 +187,20 @@ test "commands of jobs leave to the shell what no one knows" {
     n.env.insert("HERE", "e")
     n.project.insert("KICAD_PYTHON", "mine")
     let own = ["python3", "/p/a.kicad_pcb", "/p/a.kicad_sch"]
-    assert command(r"echo $HERE $(date) `x` ${NOPE:-y} \${HERE}", n, own) == .Some(r"echo e $(date) `x` ${NOPE:-y} \${HERE}")
-    assert command(r"${KICAD_PYTHON} ${KICAD_PROJECT_PCB} \${KICAD_PROJECT_SCH} $(KICAD_PROJECT_SCH)", n, own) == .Some(r"mine /p/a.kicad_pcb \${KICAD_PROJECT_SCH} /p/a.kicad_sch")
+    assert command(r"echo $HERE $(date) `x` ${NOPE:-y} \${HERE}", n, own) == r"echo e $(date) `x` ${NOPE:-y} \${HERE}"
+    assert command(r"${KICAD_PYTHON} ${KICAD_PROJECT_PCB} \${KICAD_PROJECT_SCH} $(KICAD_PROJECT_SCH)", n, own) == r"mine /p/a.kicad_pcb \${KICAD_PROJECT_SCH} /p/a.kicad_sch"
 }
 
 test "the title block of a file" {
     let t = title_of("(kicad_pcb (version 1) (title_block (title \"a (b\") (rev \"2\") (comment 3 \"c\\\"\")) (layers))")
     assert t.lookup("TITLE") == .Some("a (b") && t.lookup("REVISION") == .Some("2") && t.lookup("COMMENT3") == .Some("c\"") && t.lookup("COMPANY") == .Some("")
     assert title_of("(kicad_pcb)").lookup("TITLE") == .Some("")
+}
+
+test "empty job variant preserves a project override" {
+    let n = Names { variant: .Some("") }
+    n.project.insert("VARIANT", "release")
+    assert path(r"pos-${VARIANT}.pos", n) == "pos-release.pos"
+    n.variant = .Some("A")
+    assert path(r"pos-${VARIANT}.pos", n) == "pos-A.pos"
 }

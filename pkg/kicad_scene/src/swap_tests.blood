@@ -64,3 +64,12 @@ test "a swap that the scene cannot place leaves it alone" {
     assert !swapped(mut s, [Swap { id: id_of(1), text: .Some("(segment"), last: false }])
     assert said(s) == was
 }
+
+test "the first stitching area is drawn from the whole text, for its layer" {
+    let area = "(generated (uuid \"00000000-0000-4000-8000-0000000000f0\") (type via_stitch) (outline (pts (xy 0 0) (xy 5 0) (xy 5 3))) (members))"
+    let s = build(page(FP))?
+    assert !swapped(mut s, [Swap { id: "00000000-0000-4000-8000-0000000000f0", text: .Some(area.clone()), last: true }])
+    let t = build(page("$FP $area"))?
+    assert swapped(mut t, [Swap { id: "00000000-0000-4000-8000-0000000000f0", text: .Some(area.replace("(xy 5 3)", "(xy 5 9)")), last: false }])
+    assert t.items[t.items.len() - 1].y1 >= 9_000_000
+}

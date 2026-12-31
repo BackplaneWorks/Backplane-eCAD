@@ -355,12 +355,13 @@ impl Doc {
                 continue;
             }
             let field = pieces::is_sheet_field(*id);
+            let cell = pieces::is_table_cell(*id);
             let t = self.raw(*id)?;
-            if pieces::is_piece(*id) && !field {
+            if pieces::is_piece(*id) && !field && !cell {
                 return Err(pieces::PIN.into());
             }
             let pin = t.kind == KB_ITEM_SHEET_PIN;
-            let owner = if field { self.owner(*id)? } else if pin { *self.ids.get(t.parent as usize).ok_or("The pin has no sheet")? } else { *id };
+            let owner = if field || cell { self.owner(*id)? } else if pin { *self.ids.get(t.parent as usize).ok_or("The pin has no sheet")? } else { *id };
             let at = match place.get(&owner) {
                 Some(&at) => at,
                 None => {
@@ -369,7 +370,9 @@ impl Doc {
                 }
             };
             let n = &mut out[at];
-            if field {
+            if cell {
+                self.set_table_cell_property(n, *id, key, value)?;
+            } else if field {
                 self.set_field(n, *id, key, value)?;
             } else if pin {
                 let uuid = uuid_text(t.uuid_hi, t.uuid_lo);
@@ -434,6 +437,9 @@ impl Doc {
         if pictures::set(n, key, value)? || ellipses::set(n, key, value)? || n.key() == "table" && plates::set(n, key, value)? {
             return Ok(());
         }
+        if n.key() == "symbol" && here.is_some() && matches!(key, "Reference" | "Unit") {
+            instances::settle(n, project, self.place.copies.iter().map(String::as_str))?;
+        }
         if n.key() == "symbol" && key == "Reference" {
             return instances::rename(n, project, here, value);
         }
@@ -443,6 +449,10 @@ impl Doc {
         }
         let (units, styles) = self.ways(n);
         if !change(n, key, value, units, styles)? {
+            if n.key() == "symbol" && let Some((_, shown)) = self.templates().into_iter().find(|t| t.0 == key) {
+                self.add_field(n, key, value, shown);
+                return Ok(());
+            }
             return Err(format!("This item has no {key} to set"));
         }
         if key == "Unit" {
@@ -460,6 +470,30 @@ impl Doc {
             }
         }
         Ok(())
+    }
+    /// The fields that the symbols here are offered, and whether each is shown.
+    pub(super) fn templates(&self) -> Vec<(String, bool)> {
+        let project = fs::read(self.project_file()).ok().and_then(|b| jsonc::parse(&b).ok()).unwrap_or_default();
+        text_vars::field_templates(&project)
+    }
+    /// A field that the symbol did not have, where KiCad puts one: on the symbol, with the usual letters.
+    fn add_field(&self, n: &mut Sexpr, key: &str, value: &str, shown: bool) {
+        if value.is_empty() {
+            return;
+        }
+        let at = n.xy("at").unwrap_or_default();
+        let letter = self.letter();
+        let old = n.all("property").any(|p| p.get("effects").is_some_and(|e| e.flag("hide")));
+        let hide = || list("hide", [atom("yes")]);
+        let mut effects = vec![list("font", [list("size", [num(letter), num(letter)])])];
+        let mut parts = vec![quote(key), quote(value), list("at", [num(at[0]), num(at[1]), num(0.)])];
+        if !shown {
+            if old { effects.push(hide()) } else { parts.push(hide()) }
+        }
+        parts.push(list("effects", effects));
+        let new = list("property", parts);
+        let after = n.items().iter().rposition(|c| c.key() == "property").map_or(n.items().len(), |i| i + 1);
+        n.items_mut().insert(after, new);
     }
     /// The edit that a typed position or angle stands for.
     pub(super) fn put_at(&self, id: u64, key: &str, value: &str) -> R<Option<Edit>> {

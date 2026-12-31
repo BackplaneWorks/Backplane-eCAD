@@ -27,6 +27,10 @@ priv struct Bench {
     keepouts: Vec<pcbnew.router.Segment>
     guide: Vec<pcbnew.geom.P>
     preferred: u64
+    /// What the search in hand has to keep to.
+    lane: Option<Lane> = .None
+    /// The last search failed closed in by walls all round: a wider one on the same grid finds nothing either.
+    sealed: bool = false
 }
 
 priv struct Course { points: Vec<Knot>, width: i64 }
@@ -279,6 +283,7 @@ priv fn maze(w: Bench, move list: Vec<Wall>) -> Maze {
 
 /// May the centre line of the track run straight from a to z on this layer? Exact.
 priv fn clear(mut w: Bench, m: Maze, a: pcbnew.geom.P, z: pcbnew.geom.P, layer: u64) -> bool {
+    if w.lane is .Some(l) { if !keeps_to(l, a, z) { return false } }
     let id = w.b.geo.seg(a, z, 0)
     let line = w.b.geo.prims[id]
     for i in kicad_geom.query(m.tree, geom_box(line.bb, 0)) {
@@ -286,6 +291,19 @@ priv fn clear(mut w: Bench, m: Maze, a: pcbnew.geom.P, z: pcbnew.geom.P, layer: 
         if !pcbnew.board.has(q.layers, layer) { continue }
         let hit = pcbnew.geom.prim_gap(w.b.geo, line, w.b.geo.prims[q.prim], q.track)
         if hit.d <= 0.0 || hit.d < q.track.to_f64() { return false }
+    }
+    true
+}
+
+/// Is this place in the lane, or near enough to one of its ends?
+priv fn in_lane(l: Lane, p: pcbnew.geom.P) -> bool {
+    off_line(l.line, p) <= l.half.to_f64() || pcbnew.geom.norm(p, l.line[0]) <= l.room.to_f64() || pcbnew.geom.norm(p, l.line[l.line.len() - 1]) <= l.room.to_f64()
+}
+
+priv fn keeps_to(l: Lane, a: pcbnew.geom.P, z: pcbnew.geom.P) -> bool {
+    let parts = (pcbnew.geom.norm(a, z) / std.f64.max(l.half.to_f64(), 100000.0)).to_i64() + 1
+    for k in 0..parts + 1 {
+        if !in_lane(l, pcbnew.geom.pt(a.x + (z.x - a.x) * k / parts, a.y + (z.y - a.y) * k / parts)) { return false }
     }
     true
 }
@@ -407,13 +425,28 @@ priv fn grid_search(mut w: Bench, net: u64, g: Gap, width: i64, kinds: Vec<ViaKi
                 let j1 = std.num.min(ny - 1, (bb.y1 + far - y0) / step + 1)
                 while j <= j1 {
                     let i = i0
+                    if !whole {
+                        // What a row has within reach of an edge is one run: only its ends need a closer look.
+                        let y = y0 + j * step
+                        let (lo, hi) = row_near(u, v, reach, y)
+                        i = std.num.max(i0, (lo - x0) / step - 1)
+                        let z = std.num.min(i1, (hi - x0) / step + 1)
+                        while i <= z && pcbnew.geom.point_seg(pcbnew.geom.pt(x0 + i * step, y), u, v).d > reach * reach { i += 1 }
+                        while z >= i && pcbnew.geom.point_seg(pcbnew.geom.pt(x0 + z * step, y), u, v).d > reach * reach { z -= 1 }
+                        while i <= z {
+                            let c = (j * nx + i).to_u64()
+                            if k == 0 { shut[c] |= bits } else { holes[c] |= bits }
+                            i += 1
+                        }
+                        j += 1
+                        continue
+                    }
                     while i <= i1 {
                         let c = (j * nx + i).to_u64()
                         let missing = if k == 0 { (shut[c] & bits) != bits } else { (holes[c] & bits) == 0 }
                         if missing {
                             let p = pcbnew.geom.pt(x0 + i * step, y0 + j * step)
-                            let hit = if whole { pcbnew.geom.inside(w.b.geo, prim, p) } else { pcbnew.geom.point_seg(p, u, v).d <= reach * reach }
-                            if hit { if k == 0 { shut[c] |= bits } else { holes[c] |= bits } }
+                            if pcbnew.geom.inside(w.b.geo, prim, p) { if k == 0 { shut[c] |= bits } else { holes[c] |= bits } }
                         }
                         i += 1
                     }
@@ -429,24 +462,84 @@ priv fn grid_search(mut w: Bench, net: u64, g: Gap, width: i64, kinds: Vec<ViaKi
     let heap: std.BinaryHeap<(i64, u64)> = std.BinaryHeap.new()
     let start = (down * nx + left).to_u64()
     let ends = w.b.items[g.z].layers
+    // Nodes to go on from that are still between walls, as in a pad.
+    let raw: i64 = 0
     for l in 0..deep {
         if !pcbnew.board.has(w.b.items[g.a].layers, w.layers[l]) { continue }
         cost[start * deep + l] = 0
         heap.push((0, start * deep + l))
+        raw += 1
     }
+    // The other way from the end at the same time, wherever a track might come from. Once that side turns out to be
+    // closed in, and nothing on this one can still leave a pad, there is no way: no need to look everywhere.
+    let back: Vec<bool> = Vec.filled(nodes, false)
+    let todo: Vec<u64> = []
+    let all_kinds: u64 = (1 << kinds.len()) - 1
+    let (ei, ej) = ((g.to.x - x0) / step, (g.to.y - y0) / step)
+    for di in -1i64..3 { for dj in -1i64..3 {
+        let (i, j) = (ei + di, ej + dj)
+        if i < 0 || j < 0 || i >= nx || j >= ny { continue }
+        let c = (j * nx + i).to_u64()
+        for l in 0..deep {
+            if !pcbnew.board.has(ends, w.layers[l]) || ((shut[c] & (1 << l)) != 0 && (holes[c] & all_kinds) == all_kinds) { continue }
+            back[c * deep + l] = true
+            todo.push(c * deep + l)
+        }
+    } }
+    let met = false
+    // Whether either side came to the rim of what is searched.
+    let (rim, back_rim) = (false, false)
     let diagonal = (step * 1414) / 1000
+    // How far each cell is from the lane or the guide, once asked for: -1 not yet, -2 outside the lane.
+    let beside: Vec<f64> = Vec.filled(if w.lane.is_some() || w.guide.len() > 1 { cells } else { 0 }, -1.0)
     let steps: u64 = 0
     while heap.pop() is .Some(top) {
         let n = top.1
         if shut_done[n] { continue }
         shut_done[n] = true
         steps += 1
+        if back[n] { met = true }
+        if n / deep == start || (shut[n / deep] & (1 << (n % deep))) != 0 { raw -= 1 }
+        if !met {
+            for _ in 0u64..2 {
+                if todo.is_empty() { break }
+                let r = todo[todo.len() - 1]
+                let _ = try todo.pop()
+                let (rc, rl) = (r / deep, r % deep)
+                if cost[r] != std.i64.MAX { met = true; break }
+                let (ri, rj) = ((rc % nx.to_u64()).to_i64(), (rc / nx.to_u64()).to_i64())
+                if ri == 0 || rj == 0 || ri == nx - 1 || rj == ny - 1 { back_rim = true }
+                for k in 0u64..8 {
+                    let (ni, nj) = (ri + STEPS[k].0, rj + STEPS[k].1)
+                    if ni < 0 || nj < 0 || ni >= nx || nj >= ny { continue }
+                    let nc = (nj * nx + ni).to_u64()
+                    let to = nc * deep + rl
+                    if back[to] || ((shut[nc] & (1 << rl)) != 0 && (holes[nc] & all_kinds) == all_kinds) { continue }
+                    back[to] = true
+                    todo.push(to)
+                }
+                for k in 0..kinds.len() {
+                    if !pcbnew.board.has(kinds[k].layers, w.layers[rl]) || (holes[rc] & (1 << k)) != 0 { continue }
+                    for o in 0..deep {
+                        let to = rc * deep + o
+                        if back[to] || !pcbnew.board.has(kinds[k].layers, w.layers[o]) { continue }
+                        back[to] = true
+                        todo.push(to)
+                    }
+                }
+            }
+            if todo.is_empty() && !met && raw == 0 {
+                w.sealed = !back_rim
+                return .None
+            }
+        }
         if steps % 4096 == 0 && route_millis() > until { return .None }
         let c = n / deep
         let l = n % deep
         let i = (c % nx.to_u64()).to_i64()
         let j = (c / nx.to_u64()).to_i64()
         let p = pcbnew.geom.pt(x0 + i * step, y0 + j * step)
+        if i == 0 || j == 0 || i == nx - 1 || j == ny - 1 { rim = true }
         let layer = w.layers[l]
         let come = from[n]
         let dir: Option<(i64, i64)> = .None
@@ -478,19 +571,33 @@ priv fn grid_search(mut w: Bench, net: u64, g: Gap, width: i64, kinds: Vec<ViaKi
                 if !clear(mut w, m, p, pcbnew.geom.pt(x0 + ni * step, y0 + nj * step), layer) { continue }
             }
             let run = if dx != 0 && dy != 0 { diagonal } else { step }
-            let price = run
+            let aside: i64 = 0
+            if w.lane is .Some(lane) {
+                if beside[nc] == -1.0 {
+                    let q = pcbnew.geom.pt(x0 + ni * step, y0 + nj * step)
+                    // Within a step of the middle is as good as the middle, or it would jog to follow it.
+                    beside[nc] = if in_lane(lane, q) { std.f64.min(1.0, std.f64.max(0.0, (off_line(lane.line, q) - step.to_f64()) / std.f64.max(1.0, (lane.half - step).to_f64()))) } else { -2.0 }
+                }
+                if beside[nc] < 0.0 { continue }
+                aside = (run.to_f64() * lane.cost * beside[nc]).to_i64()
+            }
+            let price = run + aside
             if w.preferred != pcbnew.board.NO_LAYER { if layer != w.preferred { price += run / 2 } }
             else if w.guide.len() < 2 && deep > 1 && ((l % 2 == 0 && dx == 0) || (l % 2 == 1 && dy == 0)) { price += run / 5 }
-            if w.guide.len() > 1 {
-                let off = off_guide(w.guide, pcbnew.geom.pt(x0 + ni * step, y0 + nj * step))
-                price += (run.to_f64() * std.f64.min(2.0, off / 1000000.0)).to_i64()
+            if w.guide.len() > 1 && w.lane.is_none() {
+                if beside[nc] == -1.0 { beside[nc] = std.f64.min(2.0, off_guide(w.guide, pcbnew.geom.pt(x0 + ni * step, y0 + nj * step)) / 1000000.0) }
+                price += (run.to_f64() * beside[nc]).to_i64()
             }
             let sum = cost[n] + price + bend
             if sum >= cost[to] { continue }
+            if cost[to] == std.i64.MAX && (nc == start || (shut[nc] & (1 << l)) != 0) { raw += 1 }
             cost[to] = sum
             from[to] = n
             heap.push((-(sum + ahead(ni, nj, g.to, x0, y0, step)), to))
         }
+        // A bundle changes its layer near the pads only.
+        let bound = if w.lane is .Some(lane) { lane.no_vias || (pcbnew.geom.norm(p, g.from) > 3000000.0 && pcbnew.geom.norm(p, g.to) > 3000000.0) } else { false }
+        if bound { continue }
         for k in 0..kinds.len() {
             if !pcbnew.board.has(kinds[k].layers, layer) || (holes[c] & (1 << k)) != 0 { continue }
             for o in 0..deep {
@@ -498,13 +605,50 @@ priv fn grid_search(mut w: Bench, net: u64, g: Gap, width: i64, kinds: Vec<ViaKi
                 let to = c * deep + o
                 let sum = cost[n] + kinds[k].cost
                 if shut_done[to] || sum >= cost[to] { continue }
+                if cost[to] == std.i64.MAX && (c == start || (shut[c] & (1 << o)) != 0) { raw += 1 }
                 cost[to] = sum
                 from[to] = n
                 heap.push((-(sum + ahead(i, j, g.to, x0, y0, step)), to))
             }
         }
     }
+    w.sealed = !rim
     .None
+}
+
+/// From where to where the row at `y` may be within `reach` of the edge from `u` to `v`; empty when it starts after its end.
+priv fn row_near(u: pcbnew.geom.P, v: pcbnew.geom.P, reach: f64, y: i64) -> (i64, i64) {
+    let (lo, hi) = (1.0e15f64, -1.0e15f64)
+    for p in [u, v] {
+        let h = (y - p.y).to_f64()
+        if h.abs() > reach { continue }
+        let x = std.f64.sqrt(reach * reach - h * h)
+        lo = std.f64.min(lo, p.x.to_f64() - x)
+        hi = std.f64.max(hi, p.x.to_f64() + x)
+    }
+    let (dx, dy) = ((v.x - u.x).to_f64(), (v.y - u.y).to_f64())
+    let long = std.f64.sqrt(dx * dx + dy * dy)
+    if long > 0.0 {
+        // The band beside the edge, between the lines across its ends.
+        let h = (y - u.y).to_f64()
+        let (a, z) = (-1.0e15f64, 1.0e15f64)
+        if dy != 0.0 {
+            let (m, r) = (dx * h / dy, reach * long / dy.abs())
+            a = m - r
+            z = m + r
+        } else if h.abs() > reach { z = -1.0e15 }
+        if dx != 0.0 {
+            let (p, q) = (-dy * h / dx, (long * long - dy * h) / dx)
+            a = std.f64.max(a, std.f64.min(p, q))
+            z = std.f64.min(z, std.f64.max(p, q))
+        } else if h * dy < 0.0 || h * dy > long * long { z = -1.0e15 }
+        if a <= z {
+            lo = std.f64.min(lo, u.x.to_f64() + a)
+            hi = std.f64.max(hi, u.x.to_f64() + z)
+        }
+    }
+    if lo > hi { return (0, -1000000000) }
+    (lo.to_i64(), hi.to_i64())
 }
 
 priv fn ahead(i: i64, j: i64, to: pcbnew.geom.P, x0: i64, y0: i64, step: i64) -> i64 {
@@ -538,43 +682,93 @@ priv fn trail(from: Vec<u64>, last: u64, deep: u64, nx: i64, x0: i64, y0: i64, s
 
 priv struct Laid { from: pcbnew.geom.P, to: pcbnew.geom.P, layer: u64, width: i64, via: Option<ViaKind> }
 
-/// One gap closed: tried near by on a fine enough grid, then wider, then finer.
-priv fn close_gap(mut w: Bench, net: u64, g: Gap, widths: [i64], until: u64) -> Option<(Vec<Laid>, bool)> needs { std.sys.Clock } {
+/// How a gap was closed.
+priv struct Closed { laid: Vec<Laid>, narrow: bool, strayed: bool }
+
+/// One gap closed: tried near by on a fine enough grid, then wider, then finer. With a guide in its lane first,
+/// `offset` beside the guide, then with the bundle, and only then wherever there is a way.
+priv fn close_gap(mut w: Bench, net: u64, g: Gap, widths: [i64], until: u64, bundle: Option<Bundle>, offset: f64, roomy: bool) -> Option<Closed> needs { std.sys.Clock } {
     let kinds = allowed_kinds(mut w, net, g.from)
     let reach = pcbnew.geom.norm(g.from, g.to).to_i64()
     let whole = pcbnew.geom.box_empty()
-    for it in w.b.items { if (it.layers & pcbnew.board.bit(pcbnew.board.EDGE)) != 0 || it.kind == .Pad { whole = pcbnew.geom.box_union(whole, it.bb) } }
+    let edged = false
+    for it in w.b.items {
+        let edge = (it.layers & pcbnew.board.bit(pcbnew.board.EDGE)) != 0
+        if edge { edged = true }
+        if edge || it.kind == .Pad { whole = pcbnew.geom.box_union(whole, it.bb) }
+    }
+    // A board without an outline does not end anywhere.
+    if !edged { whole = pcbnew.geom.box_add(whole, g.from, 1000000000) }
     for n in 0..widths.len() {
-        for (more, step) in [(3000000i64, 100000i64), (3000000i64, 50000i64), (std.num.max(15000000i64, reach), 100000i64)] {
+        if bundle is .Some(b) {
+            let flat = w.preferred != pcbnew.board.NO_LAYER && pcbnew.board.has(w.b.items[g.a].layers & w.b.items[g.z].layers, w.preferred)
+            let wide = std.num.max(4 * b.pitch, (b.offsets.len().to_i64() + 4) * b.pitch / 2) + (if kinds.is_empty() { 0 } else { kinds[0].size }) + b.pitch
+            let near = std.num.max(b.pitch * 3 / 4, 150000)
+            let lanes: Vec<Lane> = [Lane { line: lane_of(b.guide, g, offset), half: near, room: std.num.max(b.pitch, 500000), cost: 3.0, no_vias: flat }]
+            if roomy {
+                // The ends can be crowded: more room there before the lane is given up.
+                lanes.push(Lane { line: lane_of(b.guide, g, offset), half: near, room: 4000000, cost: 3.0, no_vias: false })
+                lanes.push(Lane { line: lane_of(b.guide, g, offset), half: wide, room: std.num.max(wide, 1000000), cost: 1.0, no_vias: false })
+                lanes.push(Lane { line: lane_of(b.guide, g, 0.0), half: wide + 2000000, room: 6000000, cost: 1.0, no_vias: false })
+            } else { lanes.push(Lane { line: lane_of(b.guide, g, 0.0), half: wide, room: std.num.max(wide, 1000000), cost: 0.0, no_vias: false }) }
+            for lane in lanes {
+                if route_millis() > until { w.lane = Option.None; return .None }
+                let area = pcbnew.geom.box_empty()
+                for p in lane.line { area = pcbnew.geom.box_add(area, p, std.num.max(lane.half, lane.room) + 100000) }
+                let step: i64 = if lane.cost > 1.0 { 50000 } else { 100000 }
+                w.lane = Option.Some(lane.clone())
+                let got = search_in(mut w, net, g, widths[n], kinds, whole, area, step, until)
+                w.lane = Option.None
+                if got is .Some(out) { return .Some(Closed { laid: out.clone(), narrow: n > 0, strayed: false }) }
+            }
+        }
+        let (sealed, fine_sealed) = (false, false)
+        for (more, step) in [(3000000i64, 100000i64), (3000000i64, 50000i64), (std.num.max(15000000i64, reach), 100000i64), (std.num.max(15000000i64, reach), 50000i64)] {
+            // The last is slow, for what found no way with the others alone; without a bundle those were all tried before.
+            let last = step < 100000 && more > 10000000
+            if last && !roomy { break }
+            if roomy && !last && bundle.is_none() { continue }
+            if more > 10000000 && (if last { fine_sealed } else { sealed }) { continue }
             if route_millis() > until { return .None }
             let area = pcbnew.geom.box_empty()
             for p in [g.from, g.to] { area = pcbnew.geom.box_add(area, p, std.num.max(more, if more < 10000000 { reach / 3 } else { 0 })) }
             for p in w.guide { area = pcbnew.geom.box_add(area, p, 1000000) }
-            area = pcbnew.geom.Box2 { x0: std.num.max(area.x0, whole.x0), y0: std.num.max(area.y0, whole.y0), x1: std.num.min(area.x1, whole.x1), y1: std.num.min(area.y1, whole.y1) }
-            // A window too large for the grid gets a coarser one.
-            let s = step
-            while (area.x1 - area.x0) / s * ((area.y1 - area.y0) / s) * w.layers.len().to_i64() > 4000000 { s += step / 2 }
-            let m = maze(w, walls(mut w, net, widths[n], kinds, area))
-            let .Some(way) = grid_search(mut w, net, g, widths[n], kinds, area, s, until, m) else { continue }
-            let out: Vec<Laid> = []
-            let run: Vec<pcbnew.geom.P> = []
-            for k in 0..way.points.len() {
-                let at = way.points[k]
-                if k > 0 && at.layer != way.points[k - 1].layer {
-                    put_run(mut w, m, mut out, run, way.points[k - 1].layer, way.width)
-                    run = []
-                    if at.kind != pcbnew.board.NONE { out.push(Laid { from: at.at, to: at.at, layer: at.layer, width: kinds[at.kind].size, via: Option.Some(kinds[at.kind].clone()) }) }
-                }
-                run.push(at.at)
-            }
-            put_run(mut w, m, mut out, run, way.points[way.points.len() - 1].layer, way.width)
-            for l in out {
-                let _ = lay(mut w, net, l.from, l.to, l.width, if l.via is .Some(v) { v.layers } else { pcbnew.board.bit(l.layer) }, l.via)
-            }
-            return .Some((move out, n > 0))
+            w.sealed = false
+            if search_in(mut w, net, g, widths[n], kinds, whole, area, step, until) is .Some(out) { return .Some(Closed { laid: out.clone(), narrow: n > 0, strayed: bundle.is_some() }) }
+            if step < 100000 { fine_sealed = w.sealed } else { sealed = w.sealed }
         }
     }
     .None
+}
+
+/// One search, and what it found laid on the board.
+priv fn search_in(mut w: Bench, net: u64, g: Gap, width: i64, kinds: Vec<ViaKind>, whole: pcbnew.geom.Box2, asked: pcbnew.geom.Box2, step: i64, until: u64) -> Option<Vec<Laid>> needs { std.sys.Clock } {
+    let area = pcbnew.geom.Box2 { x0: std.num.max(asked.x0, whole.x0), y0: std.num.max(asked.y0, whole.y0), x1: std.num.min(asked.x1, whole.x1), y1: std.num.min(asked.y1, whole.y1) }
+    // A window too large for the grid gets a coarser one.
+    let s = step
+    while (area.x1 - area.x0) / s * ((area.y1 - area.y0) / s) * w.layers.len().to_i64() > 4000000 { s += step / 2 }
+    let m = maze(w, walls(mut w, net, width, kinds, area))
+    let .Some(way) = grid_search(mut w, net, g, width, kinds, area, s, until, m) else {
+        // A coarser grid than asked for proves nothing for another one.
+        if s != step { w.sealed = false }
+        return .None
+    }
+    let out: Vec<Laid> = []
+    let run: Vec<pcbnew.geom.P> = []
+    for k in 0..way.points.len() {
+        let at = way.points[k]
+        if k > 0 && at.layer != way.points[k - 1].layer {
+            put_run(mut w, m, mut out, run, way.points[k - 1].layer, way.width)
+            run = []
+            if at.kind != pcbnew.board.NONE { out.push(Laid { from: at.at, to: at.at, layer: at.layer, width: kinds[at.kind].size, via: Option.Some(kinds[at.kind].clone()) }) }
+        }
+        run.push(at.at)
+    }
+    put_run(mut w, m, mut out, run, way.points[way.points.len() - 1].layer, way.width)
+    for l in out {
+        let _ = lay(mut w, net, l.from, l.to, l.width, if l.via is .Some(v) { v.layers } else { pcbnew.board.bit(l.layer) }, l.via)
+    }
+    .Some(move out)
 }
 
 priv fn put_run(mut w: Bench, m: Maze, mut out: Vec<Laid>, run: Vec<pcbnew.geom.P>, layer: u64, width: i64) {

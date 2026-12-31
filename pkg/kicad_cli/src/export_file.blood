@@ -267,3 +267,35 @@ test "what stands beside a design is kept from reports, takes updates, and blank
         }
     }
 }
+
+// Match the text-mode streams in the Windows writers. Apply this at the
+// file boundary only. XML, CSV BOMs, drill reports and PDFs use binary streams.
+pub fn text_mode(content: str) -> str {
+    if std.os.windows() { content.replace("\n", "\r\n") } else { content.clone() }
+}
+
+pub fn text_plot(move content: std.bytes.Bytes) -> std.bytes.Bytes {
+    if !std.os.windows() { return move content }
+    crlf_plot(content.view_of())
+}
+
+// DXF can contain legacy single-byte characters. Keep their encoding intact.
+priv fn crlf_plot(data: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(data.len() + data.len() / 8)
+    let start: u64 = 0
+    for i in 0..data.len() {
+        if data[i] == '\n' {
+            out.push_bytes(data[start..i])
+            out.push_str("\r\n")
+            start = i + 1
+        }
+    }
+    out.push_bytes(data[start..data.len()])
+    out
+}
+
+test "text plot translates line feeds without decoding bytes" {
+    let data: Vec<u8> = [10, 255, 10, 10, 128]
+    let expected: Vec<u8> = [13, 10, 255, 13, 10, 13, 10, 128]
+    assert crlf_plot(data).into_vec() == expected
+}

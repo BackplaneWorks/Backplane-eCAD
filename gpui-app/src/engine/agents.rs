@@ -201,6 +201,7 @@ impl EngineDocs {
 /// Returns `Err` if `prepare(a, true)` cannot flush pending detaches or `dispatch` is busy
 /// (e.g. a `Run*` preview holds the server) — never silently falling back to the Rust tracker.
 pub(crate) fn snapshot_engine_docs() -> Result<EngineDocs, String> {
+    let _turn = person();
     let server = lock(&DESK).server;
     if server == 0 {
         return Ok(EngineDocs { docs: Vec::new(), has_open_commits: false });
@@ -297,6 +298,7 @@ fn schematic_root_spec(root: &Path) -> Option<Vec<u8>> {
 /// True if `root` or any lazy-opened descendant in its hierarchy is modified in the engine.
 /// Usable under the caller's turn from `Close`, window close, tab close, or `unsaved_here`.
 pub(crate) fn schematic_root_modified(root: &Path) -> Result<bool, String> {
+    let _turn = person();
     let server = lock(&DESK).server;
     if server == 0 {
         return Ok(false);
@@ -323,6 +325,7 @@ pub(crate) fn schematic_root_modified(root: &Path) -> Result<bool, String> {
 /// Save `root` and all dirty lazy-opened descendants in its hierarchy via `SaveDocument`
 /// (`sch_sheets.blood::save_schematic_target`), checking external stamps first.
 pub(crate) fn save_schematic_root(root: &Path) -> Result<(), String> {
+    let _turn = person();
     let server = lock(&DESK).server;
     if server == 0 {
         return Ok(());
@@ -397,6 +400,8 @@ pub(crate) fn discard_lazy_sheet(root_path: &Path, sheet_path: &Path) -> Result<
 
 /// The body of the engine's answer to a request about one document or none.
 fn asked(kind: &str, body: &[u8]) -> Result<Vec<u8>, String> {
+    // Between the calls of agents, not into one. This thread may have the turn already.
+    let _turn = person();
     let server = lock(&DESK).server;
     match dispatch(library()?, server, &call("", kind, body), Duration::ZERO)? {
         Some(Answer::Reply(bytes)) => message(&bytes),
@@ -528,6 +533,7 @@ pub(crate) fn set_current_variant_for_path(
 /// `doc_id` (NOT canonicalized) so a dirty symlink alias saves itself rather than a clean real path.
 /// Sheets below a schematic sheet keep their changes unsaved; an engine without `save-one-sheet` still writes them too.
 pub(crate) fn save_engine_document(path: &Path, kind_word: &str) -> Result<(), String> {
+    let _turn = person();
     let server = lock(&DESK).server;
     if server == 0 {
         return Ok(());
@@ -1252,7 +1258,7 @@ fn dispatch(a: Api, server: u64, request: &[u8], waited: Duration) -> Result<Opt
 }
 
 /// A separate, bounded view of the agents' notices. Never consume GetNotices.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct MergeNotice {
     pub actor: String,
     pub kind: String,
@@ -1733,6 +1739,9 @@ mod takeover_tests {
 
     #[test]
     fn open_commit_lifecycle_tracks_begin_and_end_commit() {
+        // Without the server other tests start, which would answer for itself.
+        let _turn = person();
+        let server = std::mem::take(&mut lock(&DESK).server);
         let dir = tempfile::tempdir().unwrap();
         let board = dir.path().join("board.kicad_pcb");
         let other = dir.path().join("other.kicad_pcb");
@@ -1836,6 +1845,7 @@ mod takeover_tests {
         clear_detached_commit(&mut lock(&DESK), h_a);
         assert!(!has_open_commit(&sch));
         lock(&DESK).docs.retain(|d| d.doc != h_a && d.doc != h_b);
+        lock(&DESK).server = server;
     }
 }
 

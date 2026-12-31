@@ -727,6 +727,13 @@ fn a_text_of_a_footprint_is_copied_by_itself() {
     assert_eq!((now.all("table").count(), now.all("footprint").count(), now.get("gr_text")), (2, 1, None));
     doc.undo().unwrap();
     assert!(doc.text().unwrap() == before);
+    // A pad stands for its footprint, once.
+    let (pad, _) = doc.pad_at([40., 50.], 0.1, "F.Cu").unwrap().unwrap();
+    doc.apply(&repeat(&[pad, name, part])).unwrap();
+    let now = sexpr::parse(&doc.text().unwrap()).unwrap();
+    assert_eq!((now.all("table").count(), now.all("footprint").count(), now.get("gr_text")), (1, 2, None));
+    doc.undo().unwrap();
+    assert!(doc.text().unwrap() == before);
     // With its footprint it goes once.
     let clip = copied(&mut doc, &[name, part]);
     assert!(clip.get("gr_text").is_none() && clip.all("footprint").count() == 1);

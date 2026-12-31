@@ -64,6 +64,20 @@ Set `match_skew` to tune positive length minus negative length to
 `skew_nm`. The tuner adjusts a straight section while preserving the arcs.
 The pair probe accepts `rotated` to exercise two diagonal legs with a bend.
 
+### Tuning patterns
+
+`tuning_pattern.blood` works out the length-tuning patterns that KiCad saves
+(`generated`, type `tuning_pattern`). The library call `tuning.update` takes
+the pattern as text and returns the tracks to write and to delete, the pattern
+with its new members, the length without and with meanders, the target, the
+rule it came from and the status. Nothing is written.
+
+- With `track`, a new pattern starts on that track at `origin` and ends where
+  its line passes nearest to `end`. With both in the same place only `was`
+  comes back: the length of the way as it is tuned.
+- With `away`, the meanders go and the line they were made from comes back.
+- `why` says in words why there is nothing to do.
+
 For board selections, `optimize_selection` follows UUIDs through same-width
 chains until a branch or terminal. As in KiCad, a chain also ends at a locked
 track and where the mask layer or margin of straight tracks changes. The
@@ -321,8 +335,11 @@ in order.
 Tracks that are being dragged are still on the board in their old place.
 List their UUIDs in `moving` and that copper is no obstacle, for tracks
 and vias in a preview (`route.board_hits` with `shove`). The caller has
-to take them away in the same transaction. `plan_board_shove` refuses
-`moving`, as it would leave the old copper there.
+to take them away in the same transaction. `plan_board_shove` does that
+itself: they are deletes in its delta, under the same leases. It refuses
+a locked item, one of a locked group and a UUID that is not on the board
+once. The pieces of a pushed track take its place in its group, in the same
+step, and a group with nothing left goes.
 
 ### Curved shove previews
 
@@ -332,7 +349,7 @@ width and net. The outer endpoints stay fixed. The search samples
 midpoint changes up to 2 mm within the requested margin and checks
 the arc with inner and outer line segments. If no radius has room, the
 arc is replaced by straight tracks: its UUID is then in `replaced` and
-the new tracks are in `displaced`. This also stops at the margin. Locked or grouped corners,
+the new tracks are in `displaced`. This also stops at the margin. Locked corners,
 branches at the arc and unsupported shapes can prevent the shove.
 
 Apply each `reshaped` entry in place by UUID, in the same transaction
@@ -341,12 +358,12 @@ as the other changes. Coordinates `a` and `b` are in nm. A non-null
 `replaced` or `displaced`. Callers that cannot apply those edits must
 omit `curves`. With `curves` enabled, `plan_board_shove` includes
 the arc and both adjoining tracks in the same undo step as the new path.
-It checks leases across both old and new copper. The `moving` list
-remains preview-only.
+It checks leases across both old and new copper. `curves` is not
+combined with `moving`.
 
 Where this search finds no room for a pair (`mate_path`), the preview tries
 once more with KiCad's own shove, the one that drags use: each half on one
-layer, with a through via at its end or none, and no `mates`, `moving` or
+layer, with a via of the asked `via_kind` at its end or none, and no `mates`, `moving` or
 `keepouts`. The halves stay as they were sent. In the reply an arc that was
 cut is in `reshaped`, shorter and with its UUID; one that is gone is in
 `replaced`. It refuses where two old arcs could be the one that was cut, or
@@ -439,6 +456,30 @@ again with nothing beside them, 11 of the 29 differed. Five of these have the sa
 straight line, two still reached the next drag's copper, in two KiCad itself
 gives different results from run to run, and two were errors in ours, now
 corrected.
+
+Where tracks fork, change their width or are locked, KiCad's shove puts a
+via on the copper that is not there, pushes it, and takes it out again. Ours
+does the same (`put_forks`, `put_back` in `router_push.blood`). In "Walk
+around" the tracks of one net that lie together count as one obstacle, as in
+KiCad 11 (`cluster` in `router_walk.blood`); KiCad 10.99 passes them one by
+one. Sets recorded with the KiCad 11 nightly 3186da1fc1, in "Shove":
+
+| Drags | Same copper |
+|---|---|
+| Next to forks, changes of width and locked tracks (`record ... 1900`, `1901`) | 206 of 210 |
+| Onto other copper and next to it (400, 600 to 900, 1300, 1400) | 483 of 488 |
+| Vias (1000, 1100, 1200, 1210) | 249 of 280 |
+
+KiCad 11 itself gives another result for 1 to 7 drags of a set when it is
+recorded twice, most of all for vias. In two of the four with forks KiCad
+gives up on the last push and stays where it was, while ours finds a way; the
+other two are the same copper in other pieces. Counted as the same are drags
+where KiCad stayed at a place that ours reached one step earlier.
+
+Backplane's KiCad 10.99 has some behaviour of its own that KiCad 11 lacks, and
+ours keeps it: halving the way back to a place that works in "Walk around",
+loose ends that move along when several tracks are dragged, and dragging
+several vias at once.
 
 One track of a differential pair was dragged in 560 drags (`record ... 1700`
 and up, from 1750 on right onto other copper), both modes together. The
@@ -542,7 +583,8 @@ With `yields` the answer may have another `path`, which the caller lays instead
 of its own: the track goes around fixed copper first, as in KiCad's
 `rhWalkBase`, then pushes and may give way itself, and where the push finds no
 end it goes around everything. Where the place of the cursor cannot be reached
-it ends as near to it as it gets. Without `yields` such a path is refused, also
+it ends as near to it as it gets. With `still` too nothing is pushed: that is the
+mode "Walk around". Without `yields` such a path is refused, also
 one of the same length. The app shows that line and then lays it exactly.
 
 Twelve tracks of StickHub that need room were drawn in 17.4 in its mode
@@ -647,8 +689,9 @@ to each other, on one net as well.
 is not stacked with another it shares a layer with and, without `arcs`, no arc
 ends at it. `shove` picks the mode, `way` holds the places of the mouse
 before the last one; without it the via goes straight from its own place.
-Any other via takes the older search, which was not compared with the
-editor.
+The app always sends `arcs` and asks for the whole stack, so there the older
+search only drags stacks. A caller that takes no arcs also gets it for a via
+with an arc at it.
 
 D over two vias at one place drags one of them in KiCad: the other stays,
 and the tracks of both go along if the two share a layer. That leaves the
@@ -664,7 +707,14 @@ Ours goes around instead, and a dragged track that would do it is refused.
 
 With `stack` the whole stack moves, which is what the app asks for. The
 editor has nothing to compare this with: with both vias selected KiCad drags
-them as a block, which only marks what is in the way.
+them as a block, which only marks what is in the way. KiCad's DRC checked 15
+such edits and found nothing new (`pkg/router_probe/stack_reopen.py`).
+
+`route.drag.*` with `spread` lays the tracks in `also` side by side around the
+seed, from the first place in `way` to the cursor and at least that many
+nanometres apart, in one undo step. It is refused for a via, without `also`
+and without `way`. The matrix row "Spread Tracks" has the comparison with
+KiCad.
 
 For curves, KiCad dragged 295 paths beside a rounded corner in shove mode.
 Ours then made room for the paths that KiCad saved:
@@ -683,6 +733,11 @@ The short circuits were seen with a scripted mouse, which moves faster
 than a hand.
 
 ## Open-board obstacle queries
+
+`"net":""` asks about copper without a net. Such a path may touch pads, vias and
+tracks that have none either. KiCad 17.4 keeps pads without a net apart from
+tracks and vias without one; that is not followed. Text on
+copper, the board's edge and holes without copper stay in its way.
 
 Call `kb_doc_engine_dispatch` with `route.board_hits` to return unique
 item indices and UUIDs, or `route.board_walk` to detour one segment on
@@ -1195,7 +1250,8 @@ for each preview in a drag. Discard a refused preview.
   Displaced vias need a uniform diameter across layers and no machining.
   Each keeps its UUID and drill size and appears in `plan.companions`.
   The preview includes all replacement segments in the same `ViaDrag`.
-- **Drag a stack.** For a loose microvia column or a generated stack,
+- **Drag a stack.** For a loose microvia column, for blind, buried and
+  other vias at one place that share copper, or for a generated stack,
   use `preview_stack_drag(mut snap, seed, cursor, project, rules)` instead.
   All members move by the same displacement. A shared coaxial landing
   trace moves once. Generated stacks also translate their origin. For a
@@ -1233,11 +1289,11 @@ A same-net straight lead with exactly one endpoint on the interior
 of a staggered bridge follows the junction as the bridge moves. The
 bridge stays in the generator and the replacement lead uses fresh
 segment UUIDs. The new lead must meet project width and clearance
-rules. A locked or grouped lead, an off-centre overlap or both lead
+rules. A lead that is locked or in a locked group, an off-centre overlap or both lead
 ends on the bridge prevent the move.
-Nested generators, attached arcs, ambiguous off-centre taps and
+Generators inside other generators, attached arcs, ambiguous off-centre taps and
 locked members can prevent a move. Attached traces walk around obstacles.
-When a landing hits another net's microvia column, the router can move
+When a landing hits another net's microvia column or stack, the router can move
 a blocking stack with its own generator and attached leads. It samples
 eight directions in 0.1 mm coordinate steps within 2 mm. It tries up to
 32 candidate positions per search. Stacks blocking the landing

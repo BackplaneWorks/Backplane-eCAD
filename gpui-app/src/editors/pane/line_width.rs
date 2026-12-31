@@ -32,12 +32,12 @@ pub(super) fn while_drawing(command: Command, cmd: bool) -> Command {
 
 impl KicadBloodPane {
     pub(super) fn step_line_width(&mut self, up: bool) -> Result<(), String> {
-        let mils = self.ui.status_bar.use_mils;
+        let unit = self.ui.status_bar.unit();
         let tools = &mut self.board()?.0.tools;
         let none = if tools.draws_lines() { "Set the first point of the dimension first" } else { "Take a tool that draws lines first" };
         let width = tools.line_width().ok_or(none)?;
         *width = stepped(*width, up);
-        self.message = Some(format!("Line width: {}", shown(*width, mils)));
+        self.message = Some(format!("Line width: {}", shown(*width, unit)));
         Ok(())
     }
 }

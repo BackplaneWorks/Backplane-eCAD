@@ -13,7 +13,7 @@ import io, json, os, re, shutil, struct, subprocess, sys, tempfile, zipfile
 from pathlib import Path
 
 HOME = os.path.expanduser("~")
-KICAD = os.environ.get("KICAD_CLI", HOME + "/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli")
+KICAD = os.environ.get("KICAD_CLI", HOME + "/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5/bin/kicad-cli")
 
 IPC2581_CASES = [
     ("default", {}),

@@ -1,7 +1,7 @@
 """Shared ctypes wrapper for the C ABI tests."""
 import ctypes as C, json, os, struct, subprocess, tempfile, uuid
 
-CLI = os.environ.get('KICAD_CLI', os.path.expanduser('~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli'))
+CLI = os.environ.get('KICAD_CLI', os.path.expanduser('~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5/bin/kicad-cli'))
 U64, SZ, S = C.c_uint64, C.c_size_t, C.c_char_p
 SMALL = -5
 

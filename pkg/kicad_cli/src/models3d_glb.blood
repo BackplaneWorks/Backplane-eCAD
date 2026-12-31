@@ -284,7 +284,7 @@ pub fn pack_glb(meshes: [Vec<GlbPrim>], nodes: [(str, u64, Vec<f64>)]) -> std.by
     }
 
     let j = std.bytes.Bytes.with_capacity(4096)
-    j.push_str("{\"asset\":{\"version\":\"2.0\",\"generator\":\"blood-kicad-cli\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[")
+    j.push_str("{\"asset\":{\"version\":\"2.0\",\"generator\":\"Backplane-eCAD\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[")
     j.push_bytes(node_json.view_of())
     j.push_str("],\"meshes\":[")
     j.push_bytes(mesh_json.view_of())

@@ -87,7 +87,7 @@ pub(super) fn root_from_tree(path: &Path, tree: &crate::editors::sexpr::Sexpr, s
                 }
             }
             if let Some((_, sheets)) = roots[&root].as_ref().filter(|r| r.0 == root_id) {
-                if sheets.contains(&inside) {
+                if sheets.contains(&inside) || open_with_sheet(&root, &inside) {
                     return Ok(root);
                 }
                 next_best.get_or_insert(root);
@@ -99,6 +99,12 @@ pub(super) fn root_from_tree(path: &Path, tree: &crate::editors::sexpr::Sexpr, s
         return Ok(adjacent_top_project(path).unwrap_or_else(|| path.to_owned()));
     }
     next_best.ok_or_else(|| format!("Cannot locate root schematic for {}", path.display()))
+}
+
+/// Whether the schematic at `root` is open and has the sheet `id`, which may not be saved yet.
+fn open_with_sheet(root: &Path, id: &str) -> bool {
+    super::opened_at(root, |o| o.origin.upgrade()).is_some()
+        && super::text_of(root).ok().and_then(|t| parse(&t).ok()).is_some_and(|n| n.all("sheet").any(|s| s.get("uuid").is_some_and(|u| u.arg(0) == id)))
 }
 
 // A top sheet with only drawings has no symbol or sheet instances. Look
@@ -281,8 +287,28 @@ fn lexical_path(path: &Path) -> PathBuf {
     super::agents::strip_verbatim_prefix(out)
 }
 
-fn normalize_sheet_path(path: &Path) -> PathBuf {
-    super::agents::canonical_path(path).unwrap_or_else(|_| lexical_path(path))
+pub(super) fn normalize_sheet_path(path: &Path) -> PathBuf {
+    if let Ok(c) = super::agents::canonical_path(path) {
+        return c;
+    }
+    // Canonicalize the deepest existing ancestor so non-existent paths under symlinks
+    // (e.g. macOS `/var` -> `/private/var`) normalize identically before and after creation.
+    let lex = lexical_path(path);
+    let mut cur = lex.as_path();
+    let mut tail = Vec::new();
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if let Ok(mut canon) = super::agents::canonical_path(parent) {
+            for part in tail.into_iter().rev() {
+                canon.push(part);
+            }
+            return canon;
+        }
+        cur = parent;
+    }
+    lex
 }
 
 fn record_link_dep(
@@ -301,6 +327,7 @@ fn record_link_dep(
 
 #[derive(Default)]
 struct WalkState {
+    paths: crate::editors::schematic_hierarchy::SheetPaths,
     seen: HashSet<PathBuf>,
     staged: HashMap<PathBuf, PathBuf>,
     visited_logical: HashMap<PathBuf, PathBuf>,
@@ -324,7 +351,7 @@ fn sheets(
 ) -> Result<(), String> {
     let tree = parse(text).map_err(|e| e.to_string())?;
     for sheet in tree.all("sheet") {
-        let name = sheet.sheet_file().ok_or("Missing sheet filename")?;
+        let name = state.paths.resolve(&sheet.sheet_file().ok_or("Missing sheet filename")?);
         snapshot_sheet(live, open_sheets, state, src, scratch, &name)?;
     }
     Ok(())
@@ -407,6 +434,7 @@ fn collect_hierarchy_paths(
     state: &mut WalkState,
 ) -> Result<(), String> {
     let Some(base) = root_path.parent() else { return Ok(()) };
+    state.paths = crate::editors::schematic_hierarchy::SheetPaths::load(root_path);
     collect_sheet_paths(base, root_text, open_sheets, state)?;
     if let Ok(bytes) = fs::read(root_path.with_extension("kicad_pro"))
         && let Ok(settings) = super::jsonc::parse(&bytes)
@@ -470,6 +498,7 @@ fn collect_sheet_paths(
         let Some(name_str) = sheet.sheet_file() else {
             continue;
         };
+        let name_str = state.paths.resolve(&name_str);
         let name = Path::new(&name_str);
         if name
             .components()
@@ -539,15 +568,34 @@ fn consumed_sheet_stamps(
 /// Whether any consumed sheet dependency has changed, disappeared, been replaced by a new handle,
 /// or (if previously disk-only) changed on disk or been opened and edited since the check began.
 pub(crate) fn deps_outdated(deps: &[SheetStamp]) -> bool {
-    let mut open_now: HashMap<PathBuf, (u64, u64)> = HashMap::new();
-    // The project's settings are only ever read from disk.
+    let mut open = Vec::new();
     if deps.iter().any(|d| d.0.extension().is_some_and(|e| e == "kicad_sch")) {
-        // The last hold on a document waits for the turn when it goes, so none may go while the list is locked.
-        let open: Vec<_> = super::lock_opened().iter().rev().filter_map(|o| Some((o.place.path().clone(), o.origin.upgrade()?))).collect();
-        for (path, origin) in open {
-            let Ok(rev) = origin.revision() else { continue };
-            open_now.entry(normalize_sheet_path(&path)).or_insert((origin.handle(), rev));
+        // The last hold waits for the turn on drop. Release the list lock first.
+        open.extend(super::lock_opened().iter().rev()
+            .filter_map(|o| Some((o.place.path().clone(), o.origin.upgrade()?))));
+    }
+    deps_outdated_with(deps, open, |origin| Ok((origin.handle(), origin.revision()?)))
+}
+
+fn deps_outdated_with<T>(
+    deps: &[SheetStamp],
+    open: impl IntoIterator<Item = (PathBuf, T)>,
+    revision: impl Fn(T) -> Result<(u64, u64), String>,
+) -> bool {
+    // Newest handle first. Only the first match for a consumed path matters.
+    let mut needed: HashSet<_> = deps.iter().map(|d| d.0.as_path()).collect();
+    let mut open_now = HashMap::new();
+    for (path, origin) in open {
+        if path.extension().is_none_or(|e| e != "kicad_sch") {
+            continue;
         }
+        let key = normalize_sheet_path(&path);
+        if !needed.remove(key.as_path()) {
+            continue;
+        }
+        // A busy sheet may have unsaved edits even when its disk stamp still matches.
+        let Ok(stamp) = revision(origin) else { return true };
+        open_now.insert(key, stamp);
     }
     deps.iter().any(|(path, open_was, disk_was)| match (open_was, open_now.get(path)) {
         (Some(was), Some(cur)) => cur != was,
@@ -555,6 +603,35 @@ pub(crate) fn deps_outdated(deps: &[SheetStamp]) -> bool {
         (None, Some((_, cur_rev))) => *cur_rev > 0 || Stamp::of(path) != *disk_was,
         (None, None) => Stamp::of(path) != *disk_was,
     })
+}
+
+#[test]
+fn busy_sheet_opened_after_a_disk_check_cannot_look_current() {
+    let dir = tempfile::tempdir().unwrap();
+    let sheet = normalize_sheet_path(&dir.path().join("child.kicad_sch"));
+    fs::write(&sheet, b"unchanged").unwrap();
+    let deps = [(sheet.clone(), None, Stamp::of(&sheet))];
+    let open = [(sheet, ())];
+    assert!(!deps_outdated_with(&deps, open.clone(), |_| Ok((7, 0))));
+    assert!(deps_outdated_with(&deps, open.clone(), |_| Ok((7, 1))));
+    assert!(deps_outdated_with(&deps, open, |_| Err("document busy".into())));
+}
+
+#[test]
+fn dependency_checks_skip_boards_and_unrelated_sheets() {
+    let dir = tempfile::tempdir().unwrap();
+    let sheet = normalize_sheet_path(&dir.path().join("child.kicad_sch"));
+    let deps = [(sheet.clone(), Some((7, 1)), None)];
+    let open = [
+        (sheet.with_extension("kicad_pcb"), 1),
+        (dir.path().join("other.kicad_sch"), 2),
+        (sheet.clone(), 7),
+        (sheet, 6), // Older handle for the same sheet.
+    ];
+    assert!(!deps_outdated_with(&deps, open, |handle| {
+        assert_eq!(handle, 7);
+        Ok((handle, 1))
+    }));
 }
 
 /// The document as it was when a check was asked for. `run` needs no document, so it belongs on
@@ -2197,6 +2274,7 @@ fn run(check: Check, stop: &Stop) -> Result<Report, String> {
             state.seen.insert(sch_canon.clone());
             state.staged.insert(staged_sch, sch_canon.clone());
             state.stack.push(sch_canon.clone());
+            state.paths = crate::editors::schematic_hierarchy::SheetPaths::load(&sch_canon);
             sheets((&sch_canon, &sch_text), &open_sheets, &mut state, base, &scratch, &sch_text)?;
             if let Ok(bytes) = fs::read(input.with_extension("kicad_pro"))
                 && let Ok(settings) = super::jsonc::parse(&bytes)
@@ -2495,9 +2573,11 @@ fn editor_erc_equals_the_cli() {
 fn compare_erc(root: &Path, ours: &Value) -> usize {
     let out = std::env::temp_dir().join(format!("erc-{}.json", uuid().text()));
     let cli = std::env::var_os("KICAD_CLI").unwrap();
+    // KiCad does not find the project's library tables beside a \\?\C:\ path.
+    let root = &super::agents::strip_verbatim_prefix(root.to_path_buf());
     let ran = Command::new(cli)
         .args(["sch", "erc", "--format", "json", "--units", "mm", "--output"])
-        .args([out.as_path(), root])
+        .args([out.as_path(), root.as_path()])
         .output()
         .unwrap();
     assert!(ran.status.success());

@@ -3,7 +3,8 @@ namespace pcbnew.polygon
 
 /// What a tile holds, and the tile. No ring runs past it.
 /// A settled one has no higher zone near.
-struct Tile { core: Pane, rings: Vec<Vec<Point>>, settled: bool = false }
+/// `discs` are to come out where clearances pinch its copper.
+struct Tile { core: Pane, rings: Vec<Vec<Point>>, settled: bool = false, discs: Vec<Vec<Point>> = [] }
 
 /// An edge on a border line, by where it starts and ends along it.
 @derive(Copy)

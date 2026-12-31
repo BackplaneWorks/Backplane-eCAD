@@ -8,7 +8,7 @@ import concurrent.futures as cf, hashlib, os, pathlib, random, re, shutil, subpr
 OURS,ROOT=os.path.abspath(sys.argv[1]),pathlib.Path(sys.argv[2]); damage=len(sys.argv)>3
 seed,n=(int(sys.argv[3]),int(sys.argv[4])) if damage else (0,0)
 TMP=tempfile.TemporaryDirectory(); W=pathlib.Path(TMP.name)
-K=os.environ.get('KICAD_ORACLE_CLI') or os.path.expanduser('~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli')
+K=os.environ.get('KICAD_ORACLE_CLI') or os.path.expanduser('~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5/bin/kicad-cli')
 src=[p for p in sorted(ROOT.rglob('*.lib')) if p.read_bytes()[:8].lower()==b'eeschema' and (not damage or p.stat().st_size<9000)]
 R=random.Random(seed)
 extra=['T 900 10 20 50 0 1 1 "a \'\'b\'\' ~c~" Italic 1 L T','T 0 10 20 50 1 0 1 hid~den Normal 0 C C','T 0 5 5 40 0 0 0 sp~ace','B 4 0 1 10 0 0 100 100 200 0 300 300 f','B 3 0 1 10 0 0 1 1 2 2 N','A 0 0 100 0 900 0 1 10 N','A 0 0 100 -1800 -1 0 1 10 F 100 0 0 100','A 10 20 50 1 1799 0 1 0','A 0 0 71 450 2250 0 1 0 f','C 0 0 0 0 1 0 N','X ~RST~ A1 0 0 100 L 50 40 0 2 w NIC','X a~b 7 0 0 0 Q 50 40 1 1 T V','X P 9 0 0 200 D 0 0 1 1 E F','X P 9 0 0 200 D 0 0 1 1 E IL','P 3 0 1 0 0 0 10 10 0 0','# x','','Pfoo','F5 "x ~Y" 0 0 50 V V L TIB "Value"','S 0 0 10 10 2 1 -5 f']

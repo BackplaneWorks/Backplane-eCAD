@@ -60,7 +60,7 @@ impl KicadBloodPane {
         let asked = with_ending(file);
         let file = self.sheet_files().into_iter().find(|f| f.eq_ignore_ascii_case(&asked)).unwrap_or(asked);
         let sheet = self.sheet()?;
-        let there = sheet.doc.path().parent().unwrap_or(Path::new("")).join(&file).is_file();
+        let there = sheet.doc.path().parent().unwrap_or(Path::new("")).join(sheet.doc.sheet_lookup(&file)).is_file();
         sheet.tools.set_mode(Mode::Sheet { name, file: file.clone() });
         self.message = Some(format!("Click two corners of the sheet. {file} {}", if there { "is there already" } else { "is made when you save" }));
         Ok(())
@@ -93,6 +93,7 @@ impl KicadBloodPane {
     /// The sheet that a sheet symbol stands for, as it is in the editor or else on disk.
     fn sheet_inside(&mut self, sheet: &Sexpr) -> Result<Option<Sexpr>, String> {
         let named = sheet.sheet_file().unwrap_or_default();
+        let named = self.sheet()?.doc.sheet_lookup(&named);
         let file = self.sheet()?.doc.path().parent().unwrap_or(Path::new("")).join(named);
         let open = self.open_schematics().find(|s| is_file(&file, s.doc.path())).map(|s| s.doc.text()).transpose()?;
         let text = match open {
@@ -149,7 +150,7 @@ impl KicadBloodPane {
     pub(super) fn drew(sheet: &mut Sheet, edit: &Edit, made: &[u64], new: &mut Vec<PathBuf>) {
         match edit {
             Edit::Sheet { file, .. } => {
-                let file = sheet.doc.path().parent().unwrap_or(Path::new("")).join(file);
+                let file = sheet.doc.path().parent().unwrap_or(Path::new("")).join(sheet.doc.sheet_lookup(file));
                 if !file.exists() && !new.contains(&file) {
                     new.push(file);
                 }

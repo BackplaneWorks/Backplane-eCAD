@@ -379,7 +379,7 @@ fn job_file(name: str, role: str, polarity: str) -> str {
 pub fn layer_job(src: str, board: kicad_cli.model.BoardModel, layers: [str], protel: bool, project: str, built: [str], dru: str = "") -> str {
     let nodes = kicad_sexpr.parse(src) catch { _ => return "{}" }
     let out = std.bytes.Bytes.with_capacity(4096)
-    out.push_str("{\"Header\":{\"GenerationSoftware\":{\"Vendor\":\"Backplane\",\"Application\":\"kicad-blood\",\"Version\":\"0.1.0\"}")
+    out.push_str("{\"Header\":{\"GenerationSoftware\":{\"Vendor\":\"KiCad\",\"Application\":\"Pcbnew\",\"Version\":\"${kicad_cli.release.VERSION}\"}")
     if !board.created.is_empty() { out.push_str(",\"CreationDate\":\"${board.created}\"") }
     let revision = if board.revision.is_empty() { "rev?" } else { board.revision.clone() }
     out.push_str("},\"GeneralSpecs\":{\"ProjectId\":{\"Name\":${std.json.encode(board.name)},\"GUID\":\"${project_guid(board.name)}\",\"Revision\":${std.json.encode(revision)}},")

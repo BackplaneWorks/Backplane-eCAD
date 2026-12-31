@@ -26,6 +26,7 @@ pub fn c_ipc_new(human: [u8], mut server: u64) -> i32 {
     server = 0
     let .Some(name) = utf8(human) else { return E_UTF8 }
     let desk = provide { std.sys.Random.Live } { Desk { server: kicad_ipc.embedded(name), docs: [], replies: [], last: 0 } }
+    desk.server.contact_mesher = true
     match std.hot.try_box_new_shared_with_key<Desk>(move desk, DESK_KEY) {
         .Ok(h) => {
             server = h
@@ -138,8 +139,8 @@ pub fn c_ipc_discard_sheet(server: u64, root: [u8], sheet: [u8]) -> i32 {
 /// request, any edit of yours, or that many milliseconds, with `waited_ms` the
 /// time since it first came. KB_E_BUSY: an attached document is in use by
 /// another thread, or the server is, and nothing was done; send it again.
-/// Call this off the UI thread. The attached documents are busy meanwhile (at
-/// most 0.15 s on a 30 MB board, for an export), except for route previews.
+/// Call this off the UI thread. The attached documents are busy during live
+/// exports. Route previews and assembly meshing run without document leases.
 @export("kb_ipc_dispatch")
 pub fn c_ipc_dispatch(server: u64, request: [u8], waited_ms: u64, mut reply: u64, mut len: u64, mut retry_ms: u64) -> i32 {
     reply = 0
@@ -151,23 +152,34 @@ pub fn c_ipc_dispatch(server: u64, request: [u8], waited_ms: u64, mut reply: u64
         .Busy => return E_BUSY,
     }
     let (lease, desk) = move held
-    let answer: Option<std.bytes.Bytes> = .None
-    let code = provide { std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.SystemEnv, std.tasks.PoolTasks } {
+    let pending: Option<kicad_ipc.Answer> = .None
+    let code = provide { std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemProcess, std.tasks.PoolTasks } {
         if kicad_ipc.apart(request) {
             let now = millis()
             let a = kicad_ipc.handle_apart(mut desk.server, request, now, now)
-            answer = .Some(move a.bytes)
+            pending = .Some(move a)
             OK
         } else {
             kicad_ipc.refresh(mut desk.server)
-            serve(mut desk, 0, request, waited_ms, mut answer, mut retry_ms)
+            serve(mut desk, 0, request, waited_ms, mut pending, mut retry_ms)
         }
     }
-    if answer is .Some(_) {
+    // Contact tasks own their geometry. Release every document lease before
+    // starting the helper, so an assembly check need not block board editing.
+    if pending is .Some(a) {
+        if a.contact is .Some(task) {
+            let models: Map<str, Vec<f64>> = Map.new()
+            provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+                for path in task.paths {
+                    let _ = models.insert(path.clone(), kicad_cli.models3d_glb.contact_model(path))
+                }
+                a = kicad_ipc.contact_result(desk.server, move task, models)
+            }
+        }
         desk.last += 1
         reply = desk.last
         if desk.replies.len() >= REPLIES { let _ = desk.replies.try_remove(0) }
-        let bytes = std.mem.replace(mut answer, .None) ?? std.bytes.Bytes.new()
+        let bytes = move a.bytes
         len = bytes.len()
         desk.replies.push((reply, move bytes))
     }
@@ -176,11 +188,13 @@ pub fn c_ipc_dispatch(server: u64, request: [u8], waited_ms: u64, mut reply: u64
 }
 
 // Lends document `k` and those after it, answers, and hands them back.
-priv fn serve(mut desk: Desk, k: u64, request: [u8], waited: u64, mut answer: Option<std.bytes.Bytes>, mut retry: u64) -> i32 needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+priv fn serve(mut desk: Desk, k: u64, request: [u8], waited: u64, mut answer: Option<kicad_ipc.Answer>, mut retry: u64) -> i32 needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
     if k >= desk.docs.len() {
         let now = millis()
         let a = kicad_ipc.handle(mut desk.server, request, now - std.num.min(waited, now), now)
-        if a.again > now { retry = a.again - now } else { answer = .Some(move a.bytes) }
+        // Render and ODB jobs need the live document while it is lent.
+        if a.mesh is .Some(task) { a = kicad_ipc.mesh_result(desk.server, task) }
+        if a.again > now { retry = a.again - now } else { answer = .Some(move a) }
         return OK
     }
     let held = match std.hot.try_box_lease<Session>(desk.docs[k].doc, KEY) {

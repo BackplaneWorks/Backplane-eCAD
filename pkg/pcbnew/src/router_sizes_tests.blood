@@ -8,10 +8,10 @@ priv const SIZED: str = r#"(kicad_pcb (version 20250216) (layers (0 "F.Cu" signa
 priv const CLASSES: str = r#"{"board":{"design_settings":{"rules":{"min_track_width":0.1,"min_clearance":0.1,"min_via_diameter":0.45,"min_through_hole_diameter":0.2}}},
     "net_settings":{"classes":[{"name":"Default","clearance":0.1,"track_width":0.15,"via_diameter":0.6,"via_drill":0.3,"diff_pair_width":5.0,"diff_pair_gap":4.0}]}}"#
 
-priv fn sized(net: str,mate: str,layers: u64,rules: str,later: bool = false) -> str fails { std.json.Bad } {
+priv fn sized(net: str,mate: str,layers: u64,rules: str,later: bool = false,via: str = "",via_layers: u64 = 0) -> str fails { std.json.Bad } {
     let snap = snapshot(pcbnew.board.parse(SIZED) catch { _ => { return "no board" } })
-    let q = SizeQuery { net:net.clone(),mate:mate.clone(),layers,at:pt(1000000,0),rules:rules.clone(),project:CLASSES.clone(),later }
-    (snapshot_sizes(mut snap,std.json.encode(q))? ?? "none").replace(",\"within\":null","")
+    let q = SizeQuery { net:net.clone(),mate:mate.clone(),layers,at:pt(1000000,0),rules:rules.clone(),project:CLASSES.clone(),later,via:via.clone(),via_layers }
+    (snapshot_sizes(mut snap,std.json.encode(q))? ?? "none").replace(",\"via_gap\":null","").replace(",\"within\":null","")
 }
 
 test "a route starts with the sizes of its net class" {
@@ -51,6 +51,20 @@ test "a new layer says what its limits are" {
     assert sized("VCC","",16,rules,true)? == r#"{"width":125000,"via":600000,"drill":300000,"pair_width":null,"pair_gap":null,"within":[120000,130000]}"#
     // The least of the board holds with any rule, and there is no greatest one without.
     assert sized("VCC","",1,rules,true)? == r#"{"width":150000,"via":600000,"drill":300000,"pair_width":null,"pair_gap":null,"within":[100000,9223372036854775807]}"#
+}
+
+// As KiCad 11 asks: with the real kind of via, and a clearance rule between the two vias of a pair.
+test "a via takes the sizes of its kind, and a pair the clearance between its two" {
+    let rules = r#"(version 1)
+        (rule "micro" (condition "A.isMicroVia()") (constraint via_diameter (min 0.25mm) (opt 0.35mm)) (constraint hole_size (opt 0.12mm)))
+        (rule "blind" (condition "A.isBlindBuriedVia()") (constraint via_diameter (opt 0.5mm)))
+        (rule "vias" (condition "A.Type == 'Via' && B.Type == 'Via' && AB.isCoupledDiffPair()") (constraint clearance (min 5mm)))"#
+    assert sized("VCC","",1,rules,false,"micro",17)? == r#"{"width":150000,"via":350000,"drill":120000,"pair_width":null,"pair_gap":null}"#
+    assert sized("VCC","",1,rules,false,"blind",17)? == r#"{"width":150000,"via":500000,"drill":300000,"pair_width":null,"pair_gap":null}"#
+    assert sized("VCC","",1,rules,false,"through",21)? == r#"{"width":150000,"via":600000,"drill":300000,"pair_width":null,"pair_gap":null}"#
+    assert sized("D+","D-",1,rules,false,"through",21)? == r#"{"width":5000000,"via":600000,"drill":300000,"pair_width":5000000,"pair_gap":4000000,"via_gap":5000000}"#
+    // Without such a rule the net class counts.
+    assert sized("D+","D-",1,"",false,"through",21)?.ends_with(r#""via_gap":100000}"#)
 }
 
 test "asking for sizes leaves the previews as they are" {

@@ -8,7 +8,7 @@ import os, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-KICAD = os.environ.get("KICAD_CLI", os.path.expanduser("~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli"))
+KICAD = os.environ.get("KICAD_CLI", os.path.expanduser("~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5/bin/kicad-cli"))
 PCB = ["pcb drc -o OUT", "pcb drc --format json -o OUT", "pcb upgrade", "pcb render -o OUT.png"]
 SCH = ["sch erc -o OUT", "sch erc --format json -o OUT", "sch upgrade", "sch export netlist -o OUT", "sch export bom -o OUT",
        "sch export python-bom -o OUT", "sch export pdf -o OUT", "sch export svg -o DIR", "sch export dxf -o DIR", "sch export ps -o DIR"]

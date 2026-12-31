@@ -97,7 +97,7 @@ impl KicadBloodPane {
         }
         let mut changes = vec![];
         for (id, _) in &texts {
-            let words = sheet.doc.properties(*id)?.into_iter().find(|p| p.0 == "Text").map(|p| p.1).unwrap_or_default();
+            let words = sheet.doc.properties_now(*id, false)?.into_iter().find(|p| p.0 == "Text").map(|p| p.1).unwrap_or_default();
             if let Some(new) = moved_on(&words, by, place, board) {
                 changes.push((*id, "Text".to_owned(), new));
             }

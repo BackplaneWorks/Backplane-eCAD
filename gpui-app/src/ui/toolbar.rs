@@ -246,7 +246,7 @@ impl ToolKind {
             Self::Sheet => "Sheet (S) · Click two corners, or the edge for a pin",
             Self::RouteTrack => "Route Track (X) · Click pad, V for via, Esc to cancel",
             Self::RoutePair => "Route Differential Pair (6) · Click a pad of either half, V for vias, Esc to cancel",
-            Self::TuneLength => "Tune Track Length (7, 8 for a pair, 9 to match its halves) · Point at a straight track, click to add bumps",
+            Self::TuneLength => "Tune Track Length (7, 8 for a pair, 9 to match its halves) · Click a track where the meanders start, then where they end",
             Self::PlaceVia => "Place Via (Ctrl+Shift+X) · Click to drop through-via",
             Self::DrawZone => "Zone (Shift+Z) · Click outline vertices",
             Self::RuleArea => "Rule Area (Ctrl+Shift+K) · Click outline vertices",

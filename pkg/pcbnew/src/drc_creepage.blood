@@ -477,8 +477,7 @@ priv fn conducts(b: pcbnew.board.Board, i: u64, layer: u64) -> bool {
     let it = b.items[i]
     if !(it.kind is .Track | .Arc | .Via | .Pad | .Shape | .Zone) || !pcbnew.board.has(it.layers, layer) { return false }
     if it.kind == .Shape && it.fp != NONE { return false }
-    if it.kind == .Pad && pcbnew.board.has(b.pads[it.sub].machined, layer) { return false }
-    if it.kind == .Via && pcbnew.board.has(b.vias[it.sub].machined, layer) { return false }
+    if pcbnew.board.stripped(b, i, layer) { return false }
     if it.kind == .Zone && b.zones[it.sub].rule_area { return false }
     it.kind is .Via | .Pad || on_layer(b, i, layer).len > 0
 }

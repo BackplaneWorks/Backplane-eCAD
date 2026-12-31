@@ -382,6 +382,15 @@ fn lt_tokenize_quoted(text: str) -> Vec<str> {
     out
 }
 
+// Resolve waveform files beside the ASC that owns the source. Child blocks
+// may come from lib/sub even when their symbols live in the project folder.
+fn lt_pwl_source(folder: str, file: str) -> str {
+    let path = file.replace("\\", "/")
+    if folder.is_empty() || path.starts_with("/") ||
+       (path.len() >= 3 && path.byte(1) == ':' && path.byte(2) == '/') { return path }
+    std.path.join(folder, path).replace("\\", "/")
+}
+
 fn lt_pwl_out_path(src: str) -> str {
     let norm = src.replace("\\", "/")
     let slash: i64 = -1
@@ -499,7 +508,7 @@ fn lt_convert_pwl_file(src: str, dst: str) -> bool needs { std.sys.Fs } {
     ok
 }
 
-fn lt_symbol(mut sh: SchSheet, mut ctx: LtContext, rows: [LtRow], index: u64, mut page: LtPage, stem: str, folder: str, src_name: str, mut d: SchDesign) -> str needs { std.sys.Fs } fails { Broken } {
+fn lt_symbol(mut sh: SchSheet, mut ctx: LtContext, rows: [LtRow], index: u64, mut page: LtPage, stem: str, folder: str, src_name: str, source_folder: str, mut d: SchDesign) -> str needs { std.sys.Fs } fails { Broken } {
     let instance = rows[index]
     let name = instance.get(1).replace("\\","/")
     while name.contains("//") { name = name.replace("//","/") }
@@ -595,6 +604,7 @@ fn lt_symbol(mut sh: SchSheet, mut ctx: LtContext, rows: [LtRow], index: u64, mu
                 let av = arg[eq + 1..arg.len()].clone()
                 if av.len() >= 2 && av.starts_with("\"") && av.ends_with("\"") { av = av[1..av.len() - 1].clone() }
                 if upper(ak) == "FILE" && !av.is_empty() {
+                    av = lt_pwl_source(source_folder, av)
                     let dst = lt_pwl_out_path(av)
                     if (try std.sys.Fs.stat(av)).ok().is_some() {
                         if !lt_convert_pwl_file(av, dst) {
@@ -683,7 +693,7 @@ pub fn read_ltspice(data: [u8], folder: str, stem: str, output: str = "") -> Sch
     if !(std.sys.Fs.exists("$folder/lib") ?? false) {
         d.warnings.push("Unable to find LTspice symbols.\nInstall LTspice or put its library files into $folder/lib/")
     }
-    lt_load(data,folder,stem,"","$stem.asc",mut ctx,mut d)?
+    lt_load(data,folder,stem,"","$stem.asc",folder,mut ctx,mut d)?
     if d.sheets.len()>1 { lt_paths(mut d,if output.is_empty() { stem } else { output })? }
     move d
 }
@@ -815,7 +825,7 @@ fn lt_validate_asc(rows: [LtRow], file_path: str, src_name: str, folder: str, mu
     .None
 }
 
-fn lt_load(data: [u8], folder: str, stem: str, file: str, src_name: str, mut ctx: LtContext, mut d: SchDesign) needs { std.sys.Fs } fails { Broken } {
+fn lt_load(data: [u8], folder: str, stem: str, file: str, src_name: str, source_folder: str, mut ctx: LtContext, mut d: SchDesign) needs { std.sys.Fs } fails { Broken } {
     let slot = d.sheets.len()
     d.sheets.push(SchSheet { file:file.clone(), items:[] })
     let rows = lt_read(data)?
@@ -844,7 +854,7 @@ fn lt_load(data: [u8], folder: str, stem: str, file: str, src_name: str, mut ctx
                 flags.push((drawing.items.len(),i))
                 sh.items[0].clone() // reserve the flag's place until the pins are known
             },
-            "SYMBOL" => lt_tree(lt_symbol(mut drawing,mut ctx,rows,i,mut p,stem,folder,src_name,mut d)?)?,
+            "SYMBOL" => lt_tree(lt_symbol(mut drawing,mut ctx,rows,i,mut p,stem,folder,src_name,source_folder,mut d)?)?,
             _ => continue,
         }
         if item.is("sheet") {
@@ -1047,7 +1057,7 @@ fn lt_block(sym: [LtRow], rows: [LtRow], index: u64, name: str, folder: str, ste
         ctx.active.insert(key.clone())
         if lt_find_asc(folder, name) is .Some(asc_path) {
             let data = std.sys.Fs.read(asc_path) catch { _ => fail broken("") }
-            lt_load(data,folder,stem,file,"$leaf_name.asc",mut ctx,mut d)?
+            lt_load(data,folder,stem,file,"$leaf_name.asc",std.path.parent(asc_path) ?? folder.clone(),mut ctx,mut d)?
         } else {
             d.warnings.push("Missing '$key.asc' schematic file")
         }

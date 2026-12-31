@@ -2,6 +2,8 @@
 //! Decisions come from the person's clicks and keys alone.
 #[path = "plan/run.rs"]
 mod run;
+#[path = "plan/menu.rs"]
+pub(super) mod menu;
 
 use super::*;
 use crate::canvas::plan::{fit_beside, note_at, overview_at};
@@ -104,9 +106,11 @@ impl KicadBloodPane {
             return;
         }
         let blank = matches!(self.plan_hand, Some(Hand::Draw { .. }));
+        // Its lanes lie over the very copper that Sketch Route is at.
+        let aside = sheet.sketch.is_some() && !self.ui.plan.alone;
         match sheet.read_plan(self.ui.plan.view.as_ref(), blank, self.ui.plan.alone, backdrop) {
             Ok(view) => {
-                sheet.scene.plan = view.as_ref().map(|v| {
+                sheet.scene.plan = view.as_ref().filter(|_| !aside).map(|v| {
                     // What is being dragged or drawn is on the canvas alone until it is let go.
                     let mut made = v.clone();
                     if let Some(Hand::Draw { draft, .. }) = &self.plan_hand {

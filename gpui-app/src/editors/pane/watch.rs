@@ -124,6 +124,9 @@ impl Sheet {
         std::mem::swap(&mut self.tools, &mut old.tools);
         std::mem::swap(&mut self.scene.hidden, &mut old.scene.hidden);
         self.scene.veiled = old.scene.veiled;
+        self.grid_overrides = old.grid_overrides;
+        (self.view.grid_overrides, self.view.grid_override_mm) = (old.view.grid_overrides, old.view.grid_override_mm);
+        (self.view.fast_grid_1, self.view.fast_grid_2) = (old.view.fast_grid_1, old.view.fast_grid_2);
         self.show_unseen();
         (self.tools.start, self.tools.laid, self.tools.figure) = (None, None, None);
         self.tools.selection = chosen.iter().filter_map(|u| self.doc.find(u).ok()).collect();
@@ -144,7 +147,10 @@ impl KicadBloodPane {
             let mut wait = EVERY;
             loop {
                 cx.background_executor().timer(wait).await;
-                let Ok(soon) = this.update(cx, |this, cx| this.look_at_files(cx)) else { return };
+                let Ok(soon) = this.update(cx, |this, cx| {
+                    this.tell_of_agents();
+                    this.look_at_files(cx)
+                }) else { return };
                 wait = if soon { QUIET } else { EVERY };
             }
         })
@@ -257,6 +263,8 @@ impl KicadBloodPane {
             }
             // Nobody else finds it before it is taken, as this can still be refused.
             let doc = if newer && !lose { Document::join(&file) } else { Document::open(&file) }?;
+            #[cfg(test)]
+            watch_window::after_open(&file);
             let read = read_for(doc, looks)?;
             // One that fails here is tried again by its pane, which then tells why.
             let others = theirs.into_iter().map(|looks| read_for(read.0.beside().ok()?, looks).ok()).collect();
@@ -438,7 +446,11 @@ impl KicadBloodPane {
         cx.background_executor().spawn(async move { drop(old.doc) }).detach();
         self.settle(&path, stamp);
         // What was repaired in the newer file and has to be looked at.
-        self.message = told;
+        let done = self.reworked.take_if(|r| r.0 == path).map(|r| r.1);
+        self.message = match (told, done) {
+            (Some(told), Some(done)) => Some(format!("{done}. {told}")),
+            (told, done) => told.or(done),
+        };
         self.reread(mode, &path, old_handle, cx);
         if let Some(frame) = self.frame_at(&path, cx) {
             self.events.file(&frame, false, &path.display().to_string());
@@ -621,8 +633,8 @@ impl KicadBloodPane {
             self.say(read);
         }
         // The same is chosen as before, as far as it is still there, which is no news for a host.
-        if let Some(sheet) = self.sheets.get(&mode) {
-            self.chosen.insert(mode, sheet.tools.ordered());
+        if mode != EditorMode::Schematic || !self.names.untold {
+            self.told(mode);
         }
         self.title(cx);
         self.sync();
@@ -827,3 +839,7 @@ mod tests {
         assert!(Document::open_shared(&path).unwrap().same_as(&file));
     }
 }
+
+#[cfg(test)]
+#[path = "watch_window.rs"]
+mod watch_window;

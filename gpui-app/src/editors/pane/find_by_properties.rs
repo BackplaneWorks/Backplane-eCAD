@@ -13,12 +13,19 @@ use std::collections::HashMap;
 const TYPE_FIELD: &str = "Item type";
 const LAYER_FIELD: &str = "Layer";
 const NET_FIELD: &str = "Net (glob, e.g. GND*)";
-const SIZE_FIELD: &str = "Width / Diameter (mm)";
 const REF_FIELD: &str = "Reference (glob, e.g. R*)";
 const VAL_FIELD: &str = "Value (glob, e.g. 10k*)";
 const LOCK_FIELD: &str = "Locked state";
 const DESELECT_FIELD: &str = "Deselect non-matching items";
 const ZOOM_FIELD: &str = "Zoom to fit selection";
+
+fn size_field_label(unit: LengthUnit) -> &'static str {
+    match unit {
+        LengthUnit::Mm => "Width / Diameter (mm)",
+        LengthUnit::Mil => "Width / Diameter (mil)",
+        LengthUnit::In => "Width / Diameter (in)",
+    }
+}
 
 const ANY: &str = "Any";
 const TYPES: [&str; 7] = [
@@ -54,24 +61,37 @@ fn mm_to_nm(v: f64) -> i64 {
     (v * 1_000_000.0).round() as i64
 }
 
-fn parse_optional_mm_nm(raw: &str) -> Result<Option<i64>, String> {
+const MAX_SIZE_MM: f64 = 2147.0;
+const MAX_SIZE_NM: i64 = 2_147_000_000;
+
+fn parse_optional_length_nm(raw: &str, unit: LengthUnit) -> Result<Option<i64>, String> {
     let s = raw.trim();
     if s.is_empty() {
         return Ok(None);
     }
-    let v: f64 = s
-        .parse()
-        .map_err(|_| format!("Width / Diameter '{s}' must be a positive number in mm."))?;
-    if !v.is_finite() || v <= 0.0 || v > 2147.0 {
+    let v = crate::engine::length_in(s, unit).map_err(|e| format!("Width / Diameter: {e}"))?;
+    if !v.is_finite() || v <= 0.0 || v > MAX_SIZE_MM + 1.0 {
         return Err(format!(
-            "Width / Diameter '{s}' must be greater than 0 and at most 2147 mm."
+            "Width / Diameter '{s}' must be greater than 0 and at most {}.",
+            tool_options::shown(MAX_SIZE_MM, unit)
         ));
     }
     let nm = mm_to_nm(v);
     if nm <= 0 {
         return Err(format!("Width / Diameter '{s}' must be at least 1 nm."));
     }
+    if nm > MAX_SIZE_NM {
+        return Err(format!(
+            "Width / Diameter '{s}' must be greater than 0 and at most {}.",
+            tool_options::shown(MAX_SIZE_MM, unit)
+        ));
+    }
     Ok(Some(nm))
+}
+
+#[cfg(test)]
+fn parse_optional_mm_nm(raw: &str) -> Result<Option<i64>, String> {
+    parse_optional_length_nm(raw, LengthUnit::Mm)
 }
 
 fn class_matches_type(class: Class, item_type: &str) -> bool {
@@ -235,7 +255,7 @@ impl Form {
         self.fields
             .push(Field::new(LAYER_FIELD, Value::One(layer_opts, 0)));
         self.text(NET_FIELD, "");
-        self.text(SIZE_FIELD, "");
+        self.text(size_field_label(self.unit), "");
         self.text(REF_FIELD, "");
         self.text(VAL_FIELD, "");
         self.fields.push(Field::new(
@@ -264,7 +284,7 @@ impl Form {
         let item_type = pick(0);
         let layer = pick(1);
         let net_glob = text(2);
-        let size_nm = parse_optional_mm_nm(&text(3))?;
+        let size_nm = parse_optional_length_nm(&text(3), self.unit)?;
         let ref_glob = text(4);
         let val_glob = text(5);
         let locked = match pick(6).as_str() {
@@ -349,6 +369,7 @@ impl KicadBloodPane {
         let revision = sheet.doc.revision();
 
         let mut form = Form::new(Kind::FindByProperties, doc_path, revision);
+        form.unit = self.ui.status_bar.unit();
         form.lay_out_find_by_properties(
             FindByPropertiesForm {
                 mark,
@@ -543,5 +564,59 @@ mod tests {
         assert!(check_variant_unchanged(None, Ok(Some("V".into()))).is_err());
         assert!(check_variant_unchanged(Some("V1"), Ok(Some("V2".into()))).is_err());
         assert!(check_variant_unchanged(Some("V"), Err("ipc failed".into())).is_err());
+    }
+
+    #[test]
+    fn find_by_properties_width_honors_mm_mil_and_in() {
+        assert_eq!(parse_optional_length_nm("", LengthUnit::Mil).unwrap(), None);
+        assert_eq!(
+            parse_optional_length_nm("10", LengthUnit::Mil).unwrap(),
+            Some(254_000)
+        );
+        assert_eq!(
+            parse_optional_length_nm("0.01", LengthUnit::In).unwrap(),
+            Some(254_000)
+        );
+        assert_eq!(
+            parse_optional_length_nm("0.254", LengthUnit::Mm).unwrap(),
+            Some(254_000)
+        );
+        assert_eq!(
+            parse_optional_length_nm("0.1mm + 4mil", LengthUnit::In).unwrap(),
+            Some(201_600)
+        );
+        // Displayed upper bound is accepted in every unit; 1 nm above is rejected.
+        for unit in [LengthUnit::Mm, LengthUnit::Mil, LengthUnit::In] {
+            let max_shown = tool_options::shown(MAX_SIZE_MM, unit);
+            assert_eq!(
+                parse_optional_length_nm(&max_shown, unit).unwrap(),
+                Some(MAX_SIZE_NM),
+                "displayed max {max_shown} in {unit:?}"
+            );
+            assert!(parse_optional_length_nm("2147.000001mm", unit).is_err());
+            assert!(parse_optional_length_nm("-1", unit).is_err());
+            assert!(parse_optional_length_nm("0", unit).is_err());
+        }
+
+        // Form label reflects active unit and matches a 10 mil (0.254 mm) track.
+        let mut form = Form::new(Kind::FindByProperties, PathBuf::from("b.kicad_pcb"), 1);
+        form.unit = LengthUnit::Mil;
+        form.lay_out_find_by_properties(
+            FindByPropertiesForm {
+                mark: None,
+                active_variant: None,
+                items: vec![BoardItemRow {
+                    line: make_line(1, Class::Track, &["F.Cu"], "GND", 0.254, false),
+                    reference: String::new(),
+                    value: String::new(),
+                }],
+            },
+            &["F.Cu".into()],
+        );
+        assert_eq!(form.fields[3].name, "Width / Diameter (mil)");
+        if let Value::Text(tb) = &mut form.fields[3].value {
+            tb.text = "10".into();
+        }
+        assert_eq!(form.find_by_props_said().unwrap(), "1 item match");
     }
 }

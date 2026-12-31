@@ -737,3 +737,15 @@ test "unconnected_items follow net declaration order even when items reference n
         assert nets == ["P3V3", "GND", "5VREG"]
     }
 }
+
+test "a track takes a pad's net at its hole, not at a ring that only a pour keeps" {
+    provide { std.tasks.PoolTasks } {
+        // KiCad 17.4 leaves S as it is on the first of these and gives it the net of the pad on the second.
+        for at in ["10.7", "10.1"] {
+            let b = pcbnew.board.parse("(kicad_pcb (version 20260531) (layers (0 F.Cu signal) (4 In1.Cu signal) (6 In2.Cu signal) (2 B.Cu signal))
+              (footprint \"T\" (layer F.Cu) (at 10 10) (pad \"1\" thru_hole circle (at 0 0) (size 2 2) (drill 0.5) (layers *.Cu) (remove_unused_layers yes) (keep_end_layers no) (zone_layer_connections In1.Cu) (net \"GND\")))
+              (segment (start 5 $at) (end 15 $at) (width 0.2) (layer In1.Cu) (net \"S\")))")?
+            assert settle_nets(mut b, "", "") == (at == "10.1")
+        }
+    }
+}

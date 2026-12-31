@@ -442,6 +442,7 @@ priv fn shove_many(mut b: pcbnew.board.Board,mut idx: BoardIndex,mut trail: Vec<
             for l in s.whole.own.legs.items() { let _ = p.own.legs.insert(l) }
         }
         let v = ViaDragged { via:pcbnew.board.NONE,from:mouse[0],first:mouse[0],leads:[],boxes:[],bend }
+        put_forks(mut p,mut b,idx)
         trail.push(Trail { seed:pcbnew.board.NONE,seeds:seeds.to_vec(),bunch:.Some(k),shove:true,bend,mouse:[],last:mouse[0],v:move v,p:move p,sizes })
     }
     let out = shoving_many(mut trail[0],mut b,mut idx,mouse)
@@ -462,7 +463,7 @@ priv fn shoving_many(mut t: Trail,mut b: pcbnew.board.Board,mut idx: BoardIndex,
     let p = t.p.clone()
     let out: Option<ShoveChanges> = .Some(ShoveChanges { tracks:LineChanges { considered:k.strands.len(),optimized:k.strands.len() } })
     if t.lanes is .Some(l) { out = pushed_bunch(mut p,mut b,mut idx,k,l,t.bend) }
-    go_to(mut p,mut idx,b,[],[])
+    put_back(mut p,mut idx,b)
     move out
 }
 

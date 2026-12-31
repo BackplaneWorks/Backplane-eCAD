@@ -154,7 +154,6 @@ priv fn stage_of(b: pcbnew.board.Board, s: State, v: Violation) -> (u64, u64) {
 
 /// Tracks against all else, then pads against pads and pours, then drawings against those, then pours.
 priv fn copper_stage(b: pcbnew.board.Board, v: Violation) -> u64 {
-    if v.by_pad { return 61 }
     let stage: u64 = 63
     let drawn = false
     for i in v.items {
