@@ -297,7 +297,7 @@ impl LibraryEditor {
 
 #[cfg(test)]
 mod tests {
-    use super::{BY, DELETE, GRID, LAYER, LAYERS, ORIGINAL, OWN, WIDTH, drawn, drawn_in, rows};
+    use super::{ArcDraw, Asked, BY, DELETE, GRID, LAYER, LAYERS, LibDoc, LibraryEditor, ORIGINAL, OWN, WIDTH, drawn, drawn_in, rows};
     use crate::{editors::sexpr::parse, engine::LengthUnit};
 
     #[test]
@@ -352,5 +352,126 @@ mod tests {
         assert_eq!(made_in[0].xy("start"), made_mil[0].xy("start"));
         assert_eq!(made_mil[0].at(&["stroke", "width"]).unwrap().num(0), Some(0.0508));
         assert_eq!(made_in[0].at(&["stroke", "width"]).unwrap().num(0), Some(0.0508));
+    }
+
+    #[test]
+    #[ignore = "requires isolated X display"]
+    fn footprint_move_point_dialog_in_window() {
+        crate::window_test::on_main(footprint_move_point_dialog)
+    }
+
+    fn footprint_move_point_dialog() {
+        use gpui::{AppContext, Application, WindowOptions};
+        use std::{cell::Cell, rc::Rc};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().canonicalize().unwrap().join("rect.kicad_mod");
+        std::fs::write(
+            &path,
+            "(footprint \"rect\" (version 20241229) (generator \"pcbnew\") (layer \"F.Cu\")\n\
+             \t(fp_rect (start -1 -1) (end 1 1) (stroke (width 0.1) (type solid)) (fill no) (layer \"F.Fab\"))\n\
+             )\n",
+        )
+        .unwrap();
+
+        let done = Rc::new(Cell::new(false));
+        let ended = done.clone();
+        Application::new().with_assets(crate::ui::icons::Assets).run(move |cx| {
+            let made = Rc::new(std::cell::RefCell::new(None));
+            let (keep, fp_path) = (made.clone(), path.clone());
+            cx.open_window(WindowOptions::default(), |_window, cx| {
+                let doc = LibDoc::open(&fp_path).unwrap();
+                let ed = cx.new(|cx| LibraryEditor::new(doc, cx));
+                keep.replace(Some(ed.clone()));
+                ed
+            })
+            .unwrap();
+            let ed = made.take().unwrap();
+            cx.spawn(async move |cx| {
+                ed.update(cx, |e, cx| {
+                    let cell = e.cell().unwrap();
+                    let rect_id = cell.items().iter().position(|n| n.key() == "fp_rect").unwrap() as u64;
+                    e.selected = [rect_id].into();
+                    e.view.cursor = Some([-1.0, -1.0]);
+                    e.open_move_point(cx).unwrap();
+                    assert!(matches!(e.asked, Asked::Point { .. }));
+                    assert!(e.set_outset(0, "-2.5", LengthUnit::Mm));
+                    assert!(e.set_outset(1, "-1.5", LengthUnit::Mm));
+                    e.editing = None;
+                    e.make_outset(cx);
+                    assert!(e.outset.is_none(), "dialog closed after submit: {:?}", e.message);
+                    assert!(e.save(cx), "saved updated footprint");
+                    let saved = std::fs::read_to_string(&path).unwrap();
+                    assert!(saved.contains("(start -2.5 -1.5)"), "moved corner saved: {saved}");
+                    assert!(e.doc.undo(), "undo restores original corner");
+                    assert!(e.doc.text().contains("(start -1 -1)"));
+                })
+                .unwrap();
+                ended.set(true);
+                cx.update(crate::window_test::finish).unwrap();
+            })
+            .detach();
+        });
+        assert!(done.get());
+    }
+
+    #[test]
+    #[ignore = "requires isolated X display"]
+    fn symbol_editor_draws_arc_in_window() {
+        crate::window_test::on_main(symbol_editor_draws_arc)
+    }
+
+    fn symbol_editor_draws_arc() {
+        use gpui::{AppContext, Application, WindowOptions};
+        use std::{cell::Cell, rc::Rc};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().canonicalize().unwrap().join("arc.kicad_sym");
+        std::fs::write(
+            &path,
+            "(kicad_symbol_lib (version 20241209) (generator \"kicad_symbol_editor\")\n\
+             \t(symbol \"A1\" (in_bom yes) (on_board yes)\n\
+             \t\t(property \"Reference\" \"U\" (at 0 0 0) (effects (font (size 1.27 1.27))))\n\
+             \t\t(property \"Value\" \"A1\" (at 0 -2.54 0) (effects (font (size 1.27 1.27))))\n\
+             \t\t(symbol \"A1_1_1\")\n\
+             \t)\n)\n",
+        )
+        .unwrap();
+
+        let done = Rc::new(Cell::new(false));
+        let ended = done.clone();
+        Application::new().with_assets(crate::ui::icons::Assets).run(move |cx| {
+            let made = Rc::new(std::cell::RefCell::new(None));
+            let (keep, sym_path) = (made.clone(), path.clone());
+            cx.open_window(WindowOptions::default(), |_window, cx| {
+                let doc = LibDoc::open(&sym_path).unwrap();
+                let ed = cx.new(|cx| LibraryEditor::new(doc, cx));
+                keep.replace(Some(ed.clone()));
+                ed
+            })
+            .unwrap();
+            let ed = made.take().unwrap();
+            cx.spawn(async move |cx| {
+                ed.update(cx, |e, cx| {
+                    assert!(e.draw_arcs(Some(ArcDraw::Center), cx));
+                    for at in [[0.0, 0.0], [2.54, 0.0], [0.0, 2.54]] {
+                        let mut points = std::mem::take(&mut e.points);
+                        let made = e.pen.click(&mut points, at, false, || None);
+                        e.draw_arc(made, cx);
+                        e.points = points;
+                    }
+                    assert!(e.save(cx), "saved symbol with arc");
+                    let saved = std::fs::read_to_string(&path).unwrap();
+                    assert!(saved.contains("(arc"), "symbol arc saved: {saved}");
+                    assert!(e.doc.undo(), "undo removes drawn arc");
+                    assert!(!e.doc.text().contains("(arc"));
+                })
+                .unwrap();
+                ended.set(true);
+                cx.update(crate::window_test::finish).unwrap();
+            })
+            .detach();
+        });
+        assert!(done.get());
     }
 }
