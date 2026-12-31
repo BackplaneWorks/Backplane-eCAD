@@ -125,6 +125,9 @@ def run(exe, folder, name, kind, tmp):
     shutil.copytree(folder, work)
     out = home / "out"
     args = [exe, "sch", *KINDS.get(kind, ["export", "netlist"])] + ([] if kind == "upgrade" else ["-o", str(out)]) + [name]
+    # Only the default S-expression netlist escapes Windows path separators.
+    # XML and Allegro write the native source path literally.
+    escape_path = kind == "netlist"
     kind = kind.split(" ")[0]
     env = {**os.environ, "BLOOD_KICAD_NO_BRIDGE": "1", "KICAD_CONFIG_HOME": str(home / "cfg"),
            # Else ours may find another KiCad on this machine.
@@ -140,7 +143,7 @@ def run(exe, folder, name, kind, tmp):
         if f.is_file():
             data = pdf_text(f.read_bytes()) if kind == "pdf" else f.read_bytes()
             base = str(home).encode()
-            if kind == "netlist":
+            if escape_path:
                 base = base.replace(b"\\", b"\\\\")
             # Sheetfile uses forward slashes even when design/source uses native separators.
             files[f.name] = data.hex() if kind == "png" else plain(data.replace(base, b"HOME").replace(home.as_posix().encode(), b"HOME"))
