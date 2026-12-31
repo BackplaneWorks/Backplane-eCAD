@@ -160,6 +160,22 @@ test "a round anchor as high as it is wide is marked like an oval" {
     }
 }
 
+test "a track end is held by an arc it only just reaches into" {
+    provide { std.tasks.PoolTasks } {
+        // The start lies 10 nm inside the edge of the arc, or 10 nm outside.
+        for (start, loose) in [("21.170628 13.545151", pcbnew.geom.pt(19625862, 14790350)), ("21.170621 13.545170", pcbnew.geom.pt(21170621, 13545170))] {
+            let body = r#"(arc (start 19.403781 9.524666) (mid 20.258613 12.732598) (end 23.491415 13.487949) (width 0.25) (layer "F.Cu") (net "A") (uuid "a"))
+                (segment (start START) (end 19.625862 14.790350) (width 0.1) (layer "F.Cu") (net "B") (uuid "t"))"#.replace("START", start)
+            let b = pcbnew.board.parse(UPSTREAM.replace("BODY", body))?
+            pcbnew.board.read_project(mut b, PLAIN)?
+            let s = prepare(mut b, PLAIN, "")
+            let marks: Vec<pcbnew.geom.P> = []
+            for v in check(s, b, .None).found { if v.kind == "track_dangling" && b.items[v.items[0]].uuid == "t" { marks.push(v.at) } }
+            assert marks == [loose]
+        }
+    }
+}
+
 test "a text box is on the board if the box around it turned reaches it, and the box as drawn or a letter does" {
     provide { std.tasks.PoolTasks } {
         // The box is 3 mm by 1 mm around (20, 20), in a cutout that ends DOWN below its middle and RIGHT to the right of it.

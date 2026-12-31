@@ -2870,8 +2870,8 @@ priv fn loose_ends(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.
             let fine = false
             for k in s.links.near[i] {
                 let sp = if k >= n { s.fills[k - n].span } else { on_layer(b, k, layer) }
-                let a = near_point(b, sp, it.at, r2)
-                let e = near_point(b, sp, it.end, r2)
+                let a = near_end(b, sp, it.at, r2)
+                let e = near_end(b, sp, it.end, r2)
                 if a && e {
                     if k >= n || (b.items[k].kind is .Pad | .Via) {
                         fine = true
@@ -2939,6 +2939,21 @@ pub fn near_point(b: pcbnew.board.Board, sp: pcbnew.geom.Span, p: pcbnew.geom.P,
             let v = b.geo.pts[q.first + (e + 1) % q.len]
             if pcbnew.geom.point_seg(p, u, v).d <= reach * reach { return true }
         }
+    }
+    false
+}
+
+/// Does the end of a track at `p` reach into the shape? Arcs count as they are, where their chords would fall a little short.
+priv fn near_end(b: pcbnew.board.Board, sp: pcbnew.geom.Span, p: pcbnew.geom.P, r: i64) -> bool {
+    for k in 0..sp.len {
+        let one = pcbnew.geom.Span { first: sp.first + k, len: 1 }
+        let q = b.geo.prims[one.first]
+        if q.bow == NONE {
+            if near_point(b, one, p, r) { return true }
+            continue
+        }
+        if p.x < q.bb.x0 - r || p.x > q.bb.x1 + r || p.y < q.bb.y0 - r || p.y > q.bb.y1 + r { continue }
+        if pcbnew.geom.inside(b.geo, q, p) || pcbnew.geom.round(pcbnew.geom.reach(b.geo, q, p)) <= q.r + r { return true }
     }
     false
 }
