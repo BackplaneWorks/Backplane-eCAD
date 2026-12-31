@@ -2640,4 +2640,146 @@ mod beside_tests {
         });
         assert!(done.get(), "the check did not finish");
     }
+
+    #[test]
+    #[ignore = "requires isolated X display"]
+    fn parked_library_tab_syncs_live_on_peer_save() {
+        crate::window_test::on_main(parked_library_tab_syncs_live_on_peer_save_in_window)
+    }
+
+    fn parked_library_tab_syncs_live_on_peer_save_in_window() {
+        use gpui::{AppContext, Application, WindowOptions};
+        use std::{cell::Cell, rc::Rc};
+        let tmp = tempfile::tempdir().unwrap();
+        let lib_a = tmp.path().canonicalize().unwrap().join("lib_a.kicad_sym");
+        let lib_b = tmp.path().canonicalize().unwrap().join("lib_b.kicad_sym");
+        let make_sym = |name: &str, val: &str| {
+            format!(
+                "(kicad_symbol_lib (version 20241209) (generator \"kicad_symbol_editor\")\n\
+                 \t(symbol \"{name}\" (in_bom yes) (on_board yes)\n\
+                 \t\t(property \"Reference\" \"R\" (at 0 0 0) (effects (font (size 1.27 1.27))))\n\
+                 \t\t(property \"Value\" \"{val}\" (at 0 -2.54 0) (effects (font (size 1.27 1.27))))\n\
+                 \t)\n)\n"
+            )
+        };
+        std::fs::write(&lib_a, make_sym("R1", "10k")).unwrap();
+        std::fs::write(&lib_b, make_sym("C1", "100n")).unwrap();
+
+        let done = Rc::new(Cell::new(false));
+        let ended = done.clone();
+        Application::new().with_assets(crate::ui::icons::Assets).run(move |cx| {
+            let made = Rc::new(std::cell::RefCell::new(None));
+            let (keep, path_a) = (made.clone(), lib_a.clone());
+            let window = cx
+                .open_window(WindowOptions::default(), |window, cx| {
+                    let pane = cx.new(|cx| {
+                        KicadBloodPane::new(
+                            Options { started: Instant::now(), path: Some(path_a), socket: None, timings: false },
+                            window,
+                            cx,
+                        )
+                    });
+                    keep.replace(Some(pane.clone()));
+                    pane
+                })
+                .unwrap();
+            let left = made.take().unwrap();
+            cx.spawn(async move |cx| {
+                let until = async |pane: &Entity<KicadBloodPane>, cx: &mut gpui::AsyncApp, ok: &dyn Fn(&mut KicadBloodPane, &mut Context<KicadBloodPane>) -> bool| {
+                    for _ in 0..200 {
+                        if pane.update(cx, |p, cx| ok(p, cx)).unwrap() {
+                            return true;
+                        }
+                        cx.background_executor().timer(Duration::from_millis(25)).await;
+                    }
+                    false
+                };
+                assert!(
+                    until(&left, cx, &|p, _| p.libraries.contains_key(&EditorMode::Symbol)).await,
+                    "left pane opened lib_a"
+                );
+                // Open lib_a beside in a peer pane, then open lib_b in the peer so lib_a is parked there.
+                window
+                    .update(cx, |p, window, cx| p.show_beside(Beside::File(lib_a.clone(), None), false, window, cx))
+                    .unwrap()
+                    .unwrap();
+                let right = left.update(cx, |p, _| p.other_panes().remove(0)).unwrap();
+                assert!(
+                    until(&right, cx, &|p, _| p.libraries.contains_key(&EditorMode::Symbol)).await,
+                    "right pane opened lib_a"
+                );
+                right.update(cx, |p, cx| p.open(lib_b.clone(), None, cx)).unwrap();
+                assert!(
+                    until(&right, cx, &|p, cx| {
+                        p.parked_libraries.iter().any(|l| is_file(&l.read(cx).doc.path, &lib_a))
+                            && p.libraries
+                                .get(&EditorMode::Symbol)
+                                .is_some_and(|l| is_file(&l.read(cx).doc.path, &lib_b))
+                    })
+                    .await,
+                    "right pane parked lib_a behind lib_b"
+                );
+
+                // 1. Clean parked peer reloads live when left pane edits and saves lib_a.
+                let set_val = |lib: &mut LibraryEditor, new_val: &str| {
+                    let at = lib.doc.parts()[0].0;
+                    lib.doc
+                        .edit(&crate::editors::symbol_editor::SymbolKind, at, |cell| {
+                            for prop in cell.items_mut().iter_mut().filter(|n| n.key() == "property" && n.arg(0) == "Value") {
+                                prop.items_mut()[2] = crate::editors::sexpr::quote(new_val);
+                            }
+                            Ok(())
+                        })
+                        .unwrap();
+                };
+                left.update(cx, |p, cx| {
+                    let lib = p.libraries.get(&EditorMode::Symbol).unwrap().clone();
+                    lib.update(cx, |l, cx| {
+                        set_val(l, "47k");
+                        assert!(l.save(cx), "left save lib_a");
+                    });
+                })
+                .unwrap();
+                assert!(
+                    until(&right, cx, &|p, cx| {
+                        let parked = p.parked_libraries.iter().find(|l| is_file(&l.read(cx).doc.path, &lib_a)).unwrap();
+                        let l = parked.read(cx);
+                        !l.dirty() && l.doc.text().contains("\"47k\"")
+                    })
+                    .await,
+                    "clean parked library tab must reload live on peer save"
+                );
+
+                // 2. Dirty parked peer preserves its unsaved edit when left pane saves again.
+                right
+                    .update(cx, |p, cx| {
+                        let parked = p.parked_libraries.iter().find(|l| is_file(&l.read(cx).doc.path, &lib_a)).unwrap().clone();
+                        parked.update(cx, |l, _| set_val(l, "99k"));
+                    })
+                    .unwrap();
+                left.update(cx, |p, cx| {
+                    let lib = p.libraries.get(&EditorMode::Symbol).unwrap().clone();
+                    lib.update(cx, |l, cx| {
+                        set_val(l, "100k");
+                        assert!(l.save(cx), "left second save lib_a");
+                    });
+                })
+                .unwrap();
+                cx.background_executor().timer(Duration::from_millis(200)).await;
+                right
+                    .update(cx, |p, cx| {
+                        let parked = p.parked_libraries.iter().find(|l| is_file(&l.read(cx).doc.path, &lib_a)).unwrap();
+                        let l = parked.read(cx);
+                        assert!(l.dirty(), "dirty parked library tab must stay dirty");
+                        assert!(l.doc.text().contains("\"99k\""), "dirty parked library tab must preserve unsaved edits");
+                    })
+                    .unwrap();
+
+                ended.set(true);
+                cx.update(crate::window_test::finish).unwrap();
+            })
+            .detach();
+        });
+        assert!(done.get(), "parked library tab sync check did not finish");
+    }
 }
