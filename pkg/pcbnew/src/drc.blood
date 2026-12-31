@@ -2953,7 +2953,14 @@ priv fn near_end(b: pcbnew.board.Board, sp: pcbnew.geom.Span, p: pcbnew.geom.P, 
             continue
         }
         if p.x < q.bb.x0 - r || p.x > q.bb.x1 + r || p.y < q.bb.y0 - r || p.y > q.bb.y1 + r { continue }
-        if pcbnew.geom.inside(b.geo, q, p) || pcbnew.geom.round(pcbnew.geom.reach(b.geo, q, p)) <= q.r + r { return true }
+        if pcbnew.geom.inside(b.geo, q, p) { return true }
+        let arc = b.geo.bows[q.bow]
+        // SHAPE_ARC::Collide projects onto CIRCLE, whose radius is an integer
+        // before the point distance is rounded. Beyond the sweep use the ends.
+        let distance = if arc.r < 1073741823.5 && pcbnew.geom.swept(arc, p) {
+            std.f64.abs(pcbnew.geom.norm(p, arc.c) - arc.r.to_i64().to_f64())
+        } else { pcbnew.geom.reach(b.geo, q, p) }
+        if pcbnew.geom.round(distance) <= q.r + r { return true }
     }
     false
 }

@@ -176,6 +176,21 @@ test "a track end is held by an arc it only just reaches into" {
     }
 }
 
+test "a track end just outside the integer radius of an arc is loose" {
+    provide { std.tasks.PoolTasks } {
+        // Centre distance 3346976.848 nm minus CIRCLE radius 3171976 nm
+        // rounds to 175001 nm, one more than the two half widths.
+        let body = r#"(segment (start 44.826310 30.854646) (end 42.271539 35.751503) (width 0.1) (layer "F.Cu") (net "A") (uuid "t"))
+            (arc (start 45.757185 32.110091) (mid 42.931251 30.476879) (end 40.160330 32.201780) (width 0.25) (layer "F.Cu") (net "B") (uuid "a"))"#
+        let b = pcbnew.board.parse(UPSTREAM.replace("BODY", body))?
+        pcbnew.board.read_project(mut b, PLAIN)?
+        let s = prepare(mut b, PLAIN, "")
+        let marks: Vec<pcbnew.geom.P> = []
+        for v in check(s, b, .None).found { if v.kind == "track_dangling" && b.items[v.items[0]].uuid == "t" { marks.push(v.at) } }
+        assert marks == [pcbnew.geom.pt(44826310, 30854646)]
+    }
+}
+
 test "a text box is on the board if the box around it turned reaches it, and the box as drawn or a letter does" {
     provide { std.tasks.PoolTasks } {
         // The box is 3 mm by 1 mm around (20, 20), in a cutout that ends DOWN below its middle and RIGHT to the right of it.
