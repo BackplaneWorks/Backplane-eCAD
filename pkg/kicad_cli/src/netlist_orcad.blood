@@ -10,19 +10,30 @@ priv struct PadNet { pad: str, net: str, pin: str }
 
 /// The pads of a part, by number. Of several with one number the first counts, but one on a net somebody named before
 /// one on a net without; two pins that share a pad on different nets both stay.
-priv fn part_pads(model: eeschema.erc.Model, more: Extras, names: Map<u64, str>, at: Map<str, Vec<u64>>, units: Vec<u64>) -> Vec<PadNet> {
+priv fn part_pads(model: eeschema.erc.Model, more: Extras, names: Map<u64, str>, at: Map<str, Vec<(u64, u64)>>, units: Vec<u64>) -> Vec<PadNet> {
     let all: Vec<PadNet> = []
     for i in units {
         let y = model.symbols[i]
         if !y.on_board || y.power { continue }
-        for k in at.lookup("${y.sheet} ${y.id}") ?? [] {
+        // ERC facts are in UUID order. GetPins visits the symbol's own pin list.
+        let facts = at.lookup("${y.sheet} ${y.id}") ?? []
+        facts.sort_by { a, b => a.0.cmp(b.0) }
+        for (_, k) in facts {
             let f = model.facts[k]
             let .Some(p) = f.pin else { continue }
             let net = if f.component == eeschema.erc.NONE { "" } else { names.lookup(f.component) ?? model.components[f.component].name.clone() }
             for pad in pads_of(model, more, i, p.number) { all.push(PadNet { pad: pad.clone(), net: net.clone(), pin: p.number.clone() }) }
         }
     }
-    all.sort_by { a, b => eeschema.erc.natural_cmp(eeschema.erc.upper(a.pad), eeschema.erc.upper(b.pad)) }
+    unique_pads(all)
+}
+
+// KiCad sorts by pad number before choosing which duplicate pin survives.
+// Equal pad numbers can change places during the platform sort.
+priv fn unique_pads(pins: [PadNet]) -> Vec<PadNet> {
+    let order = kicad_cli.library_sort.board_rows(pins.len(), |i, j| eeschema.erc.natural_cmp(eeschema.erc.upper(pins[i].pad), eeschema.erc.upper(pins[j].pad)))
+    let all: Vec<PadNet> = []
+    for i in order { all.push(pins[i].clone()) }
     let gone: Set<u64> = Set.new()
     for i in 0..all.len() {
         if gone.contains(i) || all[i].pad.is_empty() { continue }
@@ -42,10 +53,10 @@ priv fn part_pads(model: eeschema.erc.Model, more: Extras, names: Map<u64, str>,
 priv fn orcad_text(model: eeschema.erc.Model, more: Extras, drawn: Map<str, Vec<str>>, date: str) -> str {
     let names: Map<u64, str> = Map.new()
     for row in net_rows(model) { names.insert(row.component, row.name.clone()) }
-    let at: Map<str, Vec<u64>> = Map.new()
+    let at: Map<str, Vec<(u64, u64)>> = Map.new()
     for i in 0..model.facts.len() {
         let f = model.facts[i]
-        if f.kind == eeschema.erc.Kind.Pin { Map.push_entry(mut at, "${f.sheet} ${f.owner}", i) }
+        if f.pin is .Some(p) { Map.push_entry(mut at, "${f.sheet} ${f.owner}", (p.order, i)) }
     }
     let family: Map<str, Vec<u64>> = Map.new()
     for i in 0..model.symbols.len() { Map.push_entry(mut family, eeschema.erc.lower(model.symbols[i].reference), i) }
@@ -82,4 +93,22 @@ priv fn orcad_text(model: eeschema.erc.Model, more: Extras, drawn: Map<str, Vec<
     }
     out.push_str(")\n*\n")
     out.into_str_lossy()
+}
+
+test "OrCAD resolves duplicate named pins after sorting the full pin list" {
+    let pins: Vec<PadNet> = []
+    // Four LM358 units share an unannotated reference in complex_hierarchy_shared.
+    for i in 0..4 {
+        for n in ["4", "8", "1", "2", "3"] {
+            let named = if n == "3" { i % 2 == 0 } else { i % 2 == 1 }
+            let net = if named { if i < 2 { "vertical" } else { "horizontal" } } else { "Net-(auto)" }
+            pins.push(PadNet { pad: n.clone(), pin: n.clone(), net })
+        }
+    }
+    let pads = unique_pads(pins)
+    assert pads.len() == 5
+    let first = if std.os.windows() || std.os.macos() { "vertical" } else { "horizontal" }
+    assert pads[0].net == first
+    assert pads[1].net == first
+    assert pads[2].net == "vertical"
 }
