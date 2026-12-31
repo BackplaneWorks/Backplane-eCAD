@@ -576,6 +576,8 @@ pub struct PlacedSymbol {
     pub angle: i64
     pub mirror_x: bool
     pub mirror_y: bool
+    /// As in `eeschema.erc.OLD_TURN`.
+    pub old_turn: Option<[i64; 4]> = .None
     pub unit: i64
     pub body_style: i64
     pub in_bom: bool
@@ -672,6 +674,7 @@ pub struct SchematicProject {
 
 // Transform a library pin position (Y-up symbol space) into sheet space (Y-down).
 pub fn transform_pin_pos(sym: PlacedSymbol, pin_pos: Pt) -> Pt {
+    if sym.old_turn is .Some(m) { return Pt { x: sym.at.x + m[0] * pin_pos.x - m[1] * pin_pos.y, y: sym.at.y + m[2] * pin_pos.x - m[3] * pin_pos.y } }
     // KiCad SCH_SYMBOL transform:
     // 1. Rotate CCW in Y-up symbol space by sym.angle (0/90/180/270)
     // 2. Apply mirror in sheet space:
@@ -1146,6 +1149,7 @@ priv fn parse_placed_symbol(e: SExpr) -> PlacedSymbol {
         parse_at(n)
     } else { (Pt { x: 0, y: 0 }, 0) }
     let mirror_x = false
+    let old_turn: Option<[i64; 4]> = .None
     let mirror_y = false
     let unit = if sexpr_child_str(e, "unit") is .Some(us) { parse_i64_or(us, 1) } else { 1 }
     let body_style = if sexpr_child_str(e, "body_style") is .Some(bs) {
@@ -1168,6 +1172,11 @@ priv fn parse_placed_symbol(e: SExpr) -> PlacedSymbol {
             let i: u64 = 1
             while i < items.len() {
                 if sexpr_tag(items[i]) is .Some(t) {
+                    if t == eeschema.erc.OLD_TURN { if items[i] is .List(m) { if m.len() == 5 {
+                        let turn: [i64; 4] = [1, 0, 0, 1]
+                        for k in 0..4u64 { turn[k] = std.num.parse_i64(sexpr_as_str(m[k + 1]) ?? "") ?? turn[k] }
+                        old_turn = .Some(turn)
+                    } } }
                     if t == "mirror" {
                         if sexpr_child_str(e, "mirror") is .Some(ms) {
                             if ms == "x" { mirror_x = true }
@@ -1258,6 +1267,7 @@ priv fn parse_placed_symbol(e: SExpr) -> PlacedSymbol {
         angle: at_res.1
         mirror_x
         mirror_y
+        old_turn
         unit
         body_style
         in_bom
@@ -1303,6 +1313,8 @@ priv fn parse_sub_sheet(e: SExpr) -> SubSheet {
                         } else {
                             user_fields.insert(p.name, p.value)
                         }
+                    } else if t == eeschema.erc.OLD_FILE {
+                        if file.is_empty() { file = sexpr_child_str(e, eeschema.erc.OLD_FILE) ?? "" }
                     } else if t == "pin" {
                         match items[i] {
                             .List(pi) => {

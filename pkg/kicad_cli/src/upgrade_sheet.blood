@@ -26,7 +26,7 @@ priv fn sheet_order(parent: str, head: str) -> Option<str> {
         "symbol" => match parent {
             "lib_symbols" => "extends power body_styles pin_numbers pin_names exclude_from_sim in_bom on_board in_pos_files duplicate_pin_numbers_are_jumpers jumper_pin_groups property associated_footprints pin_maps symbol embedded_fonts embedded_files",
             "part" => "unit_name drawings",
-            _ => "lib_name lib_id at mirror unit body_style exclude_from_sim in_bom on_board in_pos_files dnp pin_map_override passthrough fields_autoplaced uuid property pin instances custom_property",
+            _ => "lib_name lib_id at mirror old_turn unit body_style exclude_from_sim in_bom on_board in_pos_files dnp pin_map_override passthrough fields_autoplaced uuid property pin instances custom_property",
         },
         "property" => if parent == "part" { "at show_name do_not_autoplace hide effects" } else { "at hide show_name do_not_autoplace effects" },
         "effects" => "hide font justify href",
@@ -55,7 +55,7 @@ priv fn sheet_order(parent: str, head: str) -> Option<str> {
         "name" | "number" => "effects",
         "pin_numbers" => "hide",
         "pin_names" => "offset hide",
-        "sheet" => "at size exclude_from_sim in_bom on_board dnp fields_autoplaced stroke fill uuid property pin instances custom_property",
+        "sheet" => "at size old_file exclude_from_sim in_bom on_board dnp fields_autoplaced stroke fill uuid property pin instances custom_property",
         "instances" => "project",
         "project" => "path",
         "path" => "page reference unit variant",
@@ -730,6 +730,11 @@ priv fn named(t: kicad_sexpr.Tree, name: str, text: str) -> kicad_sexpr.Tree {
     .List(move out)
 }
 
+/// Sorts the units and body styles in the names of a symbol's parts; an old library can have some below 0.
+fn part_key(word: str) -> str {
+    if word.starts_with("-") { "-${wide(99999 - std.num.min(whole_number(word[1..word.len()]), 99999), 5)}" } else { wide(whole_number(word), 5) }
+}
+
 /// A library symbol names every unit in every body style, also those without a drawing.
 priv fn every_unit(items: [kicad_sexpr.Tree], name: str) -> Vec<kicad_sexpr.Tree> {
     let base = name.clone()
@@ -747,7 +752,7 @@ priv fn every_unit(items: [kicad_sexpr.Tree], name: str) -> Vec<kicad_sexpr.Tree
         let body = whole_number(bits[bits.len() - 1])
         if unit > units { units = unit }
         if body > bodies { bodies = body }
-        let key = "${wide(unit, 5)}${wide(body, 5)}"
+        let key = "${part_key(bits[bits.len() - 2])}${part_key(bits[bits.len() - 1])}"
         keyed.insert(key.clone(), x.clone())
         keys.push(key)
     }

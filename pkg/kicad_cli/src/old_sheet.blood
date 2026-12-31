@@ -14,6 +14,9 @@ priv struct OldField { name: str, text: str, x: i64, y: i64, size: i64, upright:
 
 priv struct OldSymbol { lib: str, prefix: str, name: str, id: str, unit: i64, style: i64, x: i64, y: i64, turn: [i64; 4], fields: Vec<OldField>, uses: Vec<OldUse> }
 
+/// Before version 4 a colon is a part of the name like any other letter: behind another one it stays that.
+priv fn OldSymbol.whole_name(s: OldSymbol) -> str { if s.lib.is_empty() && !s.name.contains(":") { s.name.clone() } else { "${s.lib}:${s.name}" } }
+
 priv struct OldPin { text: str, shape: str, side: u8, x: i64, y: i64, size: i64 }
 
 priv struct OldChild { id: str, x: i64, y: i64, w: i64, h: i64, name: str, name_size: i64, file: str, file_size: i64, pins: Vec<OldPin> }
@@ -25,7 +28,7 @@ priv struct OldSheet { version: i64, paper: str, title: str, items: Vec<str>, sy
 @derive(Copy)
 priv enum Came { Item(u64), Symbol(u64), Child(u64) }
 
-/// Sheets made from old ones stand in for their files.
+/// Sheets made from old ones stand in for their files, and nothing for a library that is damaged.
 pub layer OldSheets(move made: Map<str, str>): std.sys.Fs needs { std.sys.Fs } {
     fn read(p: str) -> std.Vec<u8> fails { std.sys.IoError } { if stand_in(made, p) is .Some(t) { std.bytes.of_str(t) } else { std.sys.Fs.read(p)? } }
     fn read_into(p: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } { if stand_in(made, p) is .Some(t) { into.push_str(t) } else { std.sys.Fs.read_into(p, mut into)? } }
@@ -35,7 +38,7 @@ pub layer OldSheets(move made: Map<str, str>): std.sys.Fs needs { std.sys.Fs } {
 
 /// Keys are whole paths; a path from the working directory has its folder under the key "".
 priv fn stand_in(made: Map<str, str>, p: str) -> Option<str> {
-    if !p.ends_with(".sch") { return .None }
+    if !p.ends_with(".sch") && !p.ends_with(".lib") { return .None }
     let q = kicad_cli.paths.portable(p)
     made.lookup(kicad_cli.paths.normalize(if kicad_cli.paths.absolute(q) { q } else { "${made.lookup("") ?? ""}/$q" }))
 }
@@ -76,10 +79,13 @@ fn Cursor.hex(mut c: Cursor) -> u64 fails { BadLine } {
 fn old_id(s: str) -> Option<str> {
     if s == "00000000" { return .None }
     let t = std.text.ascii_lower_str(s)
-    if t.len() == 36 { return .Some(t) }
-    if t.len() != 8 { return .None }
-    for i in 0..8 { let c = t.byte(i); if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { return .None } }
-    .Some("00000000-0000-0000-0000-0000$t")
+    // A whole one has its dashes in four places or none at all.
+    let digits = if t.len() == 36 && t.byte(8) == '-' && t.byte(13) == '-' && t.byte(18) == '-' && t.byte(23) == '-' { t.replace("-", "") } else { t }
+    if digits.is_empty() || digits.len() > 8 && digits.len() != 32 { return .None }
+    for i in 0..digits.len() { let c = digits.byte(i); if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { return .None } }
+    // A short one is the end of it.
+    while digits.len() < 32 { digits = "0$digits" }
+    .Some("${digits[0..8]}-${digits[8..12]}-${digits[12..16]}-${digits[16..20]}-${digits[20..32]}")
 }
 
 priv fn mm(v: i64) -> str { from_mils(v) }
@@ -104,11 +110,34 @@ priv fn read_page(mut c: Cursor, mut l: Lines, mut s: OldSheet) fails { BadLine 
     s.title = if out.is_empty() { "" } else { "(title_block$out)" }
 }
 
+/// Where a pin goes: KiCad moves it to the nearest edge of the sheet as it is by then, the first of them from the top
+/// clockwise, whatever side the file says.
+fn edge_for(s: OldChild, side: u8, px: i64, py: i64) -> ((i64, i64), u8) {
+    let (right, bottom) = (s.x + s.w, s.y + s.h)
+    let x = std.num.max(s.x, std.num.min(right, px))
+    let y = std.num.max(s.y, std.num.min(bottom, py))
+    let best = ((x, y), side)
+    let least: i64 = -1
+    let edges: [((i64, i64), u8); 4] = [((x, s.y), 'T'), ((right, y), 'R'), ((x, bottom), 'B'), ((s.x, y), 'L')]
+    for (to, on) in edges {
+        let far = (to.0 - px) * (to.0 - px) + (to.1 - py) * (to.1 - py)
+        if least < 0 || far < least { best = (to, on); least = far }
+    }
+    best
+}
+
 priv fn read_child(mut l: Lines) -> OldChild fails { BadLine } {
-    let s = OldChild { id: "", x: 0, y: 0, w: 0, h: 0, name: "", name_size: 50, file: "", file_size: 50, pins: [] }
+    let s = OldChild { id: "", x: 0, y: 0, w: 500, h: 150, name: "", name_size: 50, file: "", file_size: 50, pins: [] }
     loop {
         let x = l.must()?
-        if x.takes("S") { s.x = x.whole()?; s.y = x.whole()?; s.w = x.whole()?; s.h = x.whole()? }
+        if x.takes("S") {
+            let (a, b) = (x.whole()?, x.whole()?)
+            for i in 0..s.pins.len() { s.pins[i].x += a - s.x; s.pins[i].y += b - s.y }
+            s.x = a
+            s.y = b
+            s.w = x.whole()?
+            s.h = x.whole()?
+        }
         else if x.takes("U") { s.id = old_id(x.word()?) ?? "" }
         else if x.s.starts_with("F") {
             x.at = 1
@@ -120,14 +149,16 @@ priv fn read_child(mut l: Lines) -> OldChild fails { BadLine } {
                 let shape = match x.letter()? { 'I' => "input", 'O' => "output", 'B' => "bidirectional", 'T' => "tri_state", 'U' => "passive", _ => fail x.wrong("invalid sheet pin type") }
                 let side = x.letter()?
                 if side != 'R' && side != 'T' && side != 'B' && side != 'L' { fail x.wrong("invalid sheet pin side") }
-                s.pins.push(OldPin { text, shape, side, x: x.whole()?, y: x.whole()?, size: x.whole()? })
+                let (px, py) = (x.whole()?, x.whole()?)
+                let (at, on) = edge_for(s, side, px, py)
+                s.pins.push(OldPin { text, shape, side: on, x: at.0, y: at.1, size: x.whole()? })
             }
         }
         else if x.takes("$$EndSheet") { return s }
     }
 }
 
-priv fn read_picture(mut l: Lines) -> str fails { BadLine, NoUpgrade } {
+priv fn read_picture(mut l: Lines) -> str fails { BadLine } {
     let (px, py, scale) = (0i64, 0i64, 1.0f64)
     let raw: Vec<u8> = []
     loop {
@@ -155,10 +186,11 @@ priv fn read_picture(mut l: Lines) -> str fails { BadLine, NoUpgrade } {
         }
         else if x.takes("$$EndBitmap") { break }
     }
-    let .Some(facts) = kicad_plot.png_facts(raw) else { fail NoUpgrade { what: "a picture that is no PNG or JPEG" } }
+    // One that cannot be read shows nothing.
+    let file = kicad_plot.picture_taken(raw) ?? return ""
     // The scale of such files is for 300 dots per inch.
-    scale *= facts.2.to_f64() / 300.0
-    "(image (at ${mm(px)} ${mm(py)}) (scale $scale) (data \"${kicad_cli.review_view.base64_encode(raw.view_of())}\"))"
+    scale *= picture_dots(file).now / 300.0
+    "(image (at ${mm(px)} ${mm(py)}) (scale $scale) (data \"${kicad_cli.review_view.base64_encode(file.view_of())}\"))"
 }
 
 priv fn read_wire(mut c: Cursor, mut l: Lines) -> str fails { BadLine } {
@@ -237,11 +269,13 @@ priv fn read_words(mut c: Cursor, mut l: Lines, version: i64) -> str fails { Bad
 
 priv const OLD_FIELDS: [str; 4] = ["Reference", "Value", "Footprint", "Datasheet"]
 
-priv fn read_old_field(mut x: Cursor, version: i64, mid: i64) -> (i64, OldField) fails { BadLine } {
+/// `known` are the fields every symbol has, as they are by then: one that is given again keeps what the line leaves open.
+priv fn read_old_field(mut x: Cursor, version: i64, mid: i64, known: [OldField]) -> (i64, OldField) fails { BadLine } {
     let n = x.whole()?
     let text = x.in_quotes(true)?
     let way = x.letter()?
     let f = OldField { name: "", text, x: x.whole()?, y: 0, size: 0, upright: way == 'V', hidden: false, side: "", italic: false, bold: false }
+    if n >= 0 && n < 4 { let was = known[n.to_u64()]; f.side = was.side.clone(); f.italic = was.italic; f.bold = was.bold }
     // Up and down change places in a symbol.
     f.y = 2 * mid - x.whole()?
     f.size = x.whole()?
@@ -253,14 +287,16 @@ priv fn read_old_field(mut x: Cursor, version: i64, mid: i64) -> (i64, OldField)
         if across != 'L' && across != 'R' && across != 'C' { fail x.wrong("symbol field text horizontal justification must be L, R, or C") }
         let down = more.byte(0)
         if down != 'T' && down != 'B' && down != 'C' { fail x.wrong("symbol field text vertical justification must be B, T, or C") }
-        if across == 'L' { f.side.push(" left") } else if across == 'R' { f.side.push(" right") }
-        if down == 'T' { f.side.push(" top") } else if down == 'B' { f.side.push(" bottom") }
+        // A letter for the middle changes nothing.
+        let level = if across == 'L' { " left" } else if across == 'R' { " right" } else if f.side.contains(" left") { " left" } else if f.side.contains(" right") { " right" } else { "" }
+        let tall = if down == 'T' { " top" } else if down == 'B' { " bottom" } else if f.side.contains(" top") { " top" } else if f.side.contains(" bottom") { " bottom" } else { "" }
+        f.side = "$level$tall"
         if more.len() > 1 {
             if more.len() != 3 { fail x.wrong("symbol field text attributes must be 3 characters wide") }
             if more.byte(1) != 'I' && more.byte(1) != 'N' { fail x.wrong("symbol field text italics indicator must be I or N") }
             if more.byte(2) != 'B' && more.byte(2) != 'N' { fail x.wrong("symbol field text bold indicator must be B or N") }
-            f.italic = more.byte(1) == 'I'
-            f.bold = more.byte(2) == 'B'
+            if more.byte(1) == 'I' { f.italic = true }
+            if more.byte(2) == 'B' { f.bold = true }
         }
     }
     if way != 'H' && way != 'V' { fail x.wrong("symbol field orientation must be H or V") }
@@ -316,11 +352,13 @@ priv fn read_symbol(mut l: Lines, version: i64) -> OldSymbol fails { BadLine } {
             let unit = std.num.parse_i64(x.after("Part=")?) catch { _ => fail x.wrong("expected integer value") }
             if unit < 0 || unit > 26 * 27 * 27 { fail x.wrong("unit value out of range") }
             s.fields[0].text = reference.clone()
+            // The last word on a use counts, and stands where it was said.
+            s.uses.retain { u => u.path != path }
             if s.uses.is_empty() { s.unit = unit }
             s.uses.push(OldUse { path, reference, unit })
         }
         else if x.takes("F") {
-            let (n, f) = read_old_field(mut x, version, s.y)?
+            let (n, f) = read_old_field(mut x, version, s.y, s.fields[0..4])?
             if n >= 0 && n < 4 { s.fields[n.to_u64()] = f } else { s.fields.push(f) }
         }
         else if x.takes("$$EndComp") { return s }
@@ -345,7 +383,10 @@ priv fn read_items(mut l: Lines, mut s: OldSheet) fails { BadLine, NoUpgrade } {
         if c.takes("$$Descr") { read_page(mut c, mut l, mut s)? }
         else if c.takes("$$Comp") { s.symbols.push(read_symbol(mut l, s.version)?); s.came.push(.Symbol(s.symbols.len() - 1)) }
         else if c.takes("$$Sheet") { s.children.push(read_child(mut l)?); s.came.push(.Child(s.children.len() - 1)) }
-        else if c.takes("$$Bitmap") { s.items.push(read_picture(mut l)?) }
+        else if c.takes("$$Bitmap") {
+            let one = read_picture(mut l)?
+            if !one.is_empty() { s.items.push(one) }
+        }
         else if c.takes("Connection") { let _ = c.word()?; s.items.push("(junction (at ${mm(c.whole()?)} ${mm(c.whole()?)}) (diameter 0) (color 0 0 0 0))") }
         else if c.takes("NoConn") { let _ = c.word()?; s.items.push("(no_connect (at ${mm(c.whole()?)} ${mm(c.whole()?)}))") }
         else if c.takes("Wire") { s.items.push(read_wire(mut c, mut l)?) }
@@ -388,14 +429,25 @@ priv fn turned_as(m: [i64; 4]) -> Option<str> {
 }
 
 /// The symbols a schematic can take its own from.
-priv struct OldLibraries { tables: Map<str, str>, read: Map<str, Vec<eeschema.symbol_format.Entry>>, cache: str }
+priv struct OldLibraries {
+    tables: Map<str, str>
+    read: Map<str, Vec<eeschema.symbol_format.Entry>>
+    cache: str
+    /// The files that could be read only in part.
+    damaged: Vec<str> = []
+    /// By file, how many units the symbols have that draw something for one past their last.
+    short: Map<str, Map<str, i64>> = Map.new()
+}
 
 priv fn OldLibraries.entries(mut o: OldLibraries, path: str) -> Option<Vec<eeschema.symbol_format.Entry>> needs { std.sys.Fs } fails { NoUpgrade } {
     if o.read.lookup(path) is .Some(all) { return .Some(all) }
     let src = legacy_text(std.sys.Fs.read(path) catch { _ => return .None })
     let text = if !path.ends_with(".lib") { upgrade_symbols(src)? } else {
         let docs = legacy_text(std.sys.Fs.read("${path[0..path.len() - 4]}.dcm") ?? [])
-        symbols_made(legacy_library(src, docs) catch { _ => return .None }, true)?
+        let (some, why, short) = legacy_library_until(src, docs)
+        o.short.insert(path.clone(), short)
+        if why.is_some() { o.damaged.push(path.clone()) }
+        symbols_made(some, true)?
     }
     let all = eeschema.symbol_format.read(text) catch { _ => return .None }
     o.read.insert(path.clone(), all.clone())
@@ -416,23 +468,35 @@ priv fn OldLibraries.beside(mut o: OldLibraries, path: str, name: str) -> Option
     .Some(all)
 }
 
-/// The symbol by its library, or by the cache that such a schematic brings along.
-priv fn OldLibraries.look(mut o: OldLibraries, lib: str, name: str) -> Option<(str, kicad_sexpr.Tree, bool)> needs { std.sys.Fs } fails { NoUpgrade } {
+/// The symbol by its library, or by the cache that such a schematic brings along. KiCad fails to read a damaged library
+/// when it `asks` it for the first symbol, and from then on has what comes before the damage.
+priv fn OldLibraries.look(mut o: OldLibraries, lib: str, name: str, first: bool) -> Option<(str, kicad_sexpr.Tree, bool)> needs { std.sys.Fs } fails { NoUpgrade } {
     let file = if lib.is_empty() { "" } else { o.tables.lookup(lib) ?? "" }
-    if !file.is_empty() && o.beside(file, name)? is .Some(all) {
+    if !file.is_empty() && !first && o.beside(file, name)? is .Some(all) {
         if eeschema.symbol_format.find(all, name) is .Some(k) {
-            return .Some(("$lib:$name", eeschema.symbol_format.flat(all, k)?, file.ends_with(".lib")))
+            return .Some(("$lib:$name", o.counted(file, all[k].name, eeschema.symbol_format.flat(all, k)?), file.ends_with(".lib")))
         }
     }
     if o.cache.is_empty() { return .None }
     let all = o.entries(o.cache.clone())? ?? return .None
-    let own = if lib.is_empty() { name.clone() } else { "${lib}_$name" }
+    // Before version 4 a name can hold a colon too.
+    let own = std.text.replace(if lib.is_empty() { name.clone() } else { "${lib}_$name" }, ":", "_")
     let k = eeschema.symbol_format.find(all, own)?
-    .Some((own, eeschema.symbol_format.flat(all, k)?, true))
+    .Some((own, o.counted(o.cache, all[k].name, eeschema.symbol_format.flat(all, k)?), true))
+}
+
+/// Says how many units a symbol has where its drawing says more.
+priv fn OldLibraries.counted(o: OldLibraries, file: str, name: str, look: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    let .Some(all) = o.short.lookup(file) else { return look.clone() }
+    let .Some(n) = all.lookup(name) else { return look.clone() }
+    let items = look.items().clone()
+    items.push(node(eeschema.erc.OLD_UNITS, "$n"))
+    .List(move items)
 }
 
 /// Marks the filled outlines of a symbol from a `.lib` that end on a doubled point: those of a file of today are closed
-/// there, these are not.
+/// there, these are not. An arc whose points lie on one line is marked too: of a file of today it is a line, of these it
+/// stays an arc.
 fn ends_open(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
     let out: Vec<kicad_sexpr.Tree> = []
     for x in t.items() {
@@ -443,6 +507,10 @@ fn ends_open(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
         if x.is("polyline") && n >= 4 && rows[n - 1].pretty() == rows[n - 2].pretty() {
             let one = x.items().clone()
             one.push(node("open_end", "yes"))
+            out.push(.List(move one))
+        } else if x.is("arc") && kicad_plot.arc_is_line(x) {
+            let one = x.items().clone()
+            one.push(node(kicad_plot.STAYS_ARC, "yes"))
             out.push(.List(move one))
         } else { out.push(x.clone()) }
     }
@@ -501,6 +569,9 @@ priv fn property(f: OldField, x: i64, y: i64) -> str {
     "(property ${kicad_sexpr.quote(f.name)} ${kicad_sexpr.quote(f.text)} (at ${mm(x)} ${mm(y)} ${if f.upright { "90" } else { "0" }})${if f.hidden { " (hide yes)" } else { "" }} ${effects_text(text_size(f.size), f.bold, f.italic, f.side)})"
 }
 
+/// No part of a symbol has a unit or body style below 0, so nothing but what all units share is there.
+priv fn unit_word(unit: i64) -> str { "${if unit < 0 { eeschema.erc.NO_UNIT.to_i64() - unit } else { unit }}" }
+
 /// The path of a use as a file has it.
 priv fn as_path(way: [str]) -> str {
     let out = ""
@@ -509,16 +580,19 @@ priv fn as_path(way: [str]) -> str {
 }
 
 priv fn placed_text(s: OldSymbol, ways: [Vec<str>], root: bool, project: str, called: str, look: kicad_sexpr.Tree) -> str fails { NoUpgrade } {
-    let .Some(turn) = turned_as(s.turn) else { fail NoUpgrade { what: "a symbol that is not turned by a right angle" } }
-    let id = if s.lib.is_empty() { s.name.clone() } else { "${s.lib}:${s.name}" }
-    let out = "(symbol${if called == id { "" } else { " (lib_name ${kicad_sexpr.quote(called)})" }} (lib_id ${kicad_sexpr.quote(id)}) (at ${mm(s.x)} ${mm(s.y)} $turn (unit ${s.unit}) (body_style ${s.style}) (in_bom yes) (on_board yes)"
+    // KiCad draws and connects one that is not turned by a right angle too, sheared or stretched. No file of today can
+    // say so; only what reads this text knows of OLD_TURN.
+    let turn = turned_as(s.turn) ?? "0) (${eeschema.erc.OLD_TURN} ${s.turn[0]} ${s.turn[1]} ${s.turn[2]} ${s.turn[3]})"
+    let id = s.whole_name()
+    let out = "(symbol${if called == id { "" } else { " (lib_name ${kicad_sexpr.quote(called)})" }} (lib_id ${kicad_sexpr.quote(id)}) (at ${mm(s.x)} ${mm(s.y)} $turn (unit ${unit_word(s.unit)}) (body_style ${unit_word(s.style)}) (in_bom yes) (on_board yes)"
     if !s.id.is_empty() { out.push(" (uuid \"${s.id}\")") }
     let net = hidden_net(look) ?? s.fields[1].text.clone()
     for i in 0..s.fields.len() {
         let f = s.fields[i].clone()
         if i == 1 { f.text = net.clone() }
-        // A field turns with its symbol.
+        // A field turns with its symbol. One that lies flat would lose where they are, so they stay as they were.
         let (x, y) = (f.x - s.x, f.y - s.y)
+        if s.turn[0] * s.turn[3] == s.turn[1] * s.turn[2] { out.push(" "); out.push(property(f, f.x, f.y)); continue }
         out.push(" ")
         out.push(property(f, s.x + s.turn[0] * x + s.turn[1] * y, s.y + s.turn[2] * x + s.turn[3] * y))
     }
@@ -527,14 +601,14 @@ priv fn placed_text(s: OldSymbol, ways: [Vec<str>], root: bool, project: str, ca
         let (reference, unit) = (s.fields[0].text.clone(), s.unit)
         if !root {
             let told = false
-            // The last word on a use counts.
             for u in s.uses { if u.path == way[1..way.len()] { reference = u.reference.clone(); unit = u.unit; told = true } }
-            // One that a sheet used more than once says nothing of is like the first.
-            if !told && ways.len() > 1 && !s.uses.is_empty() { reference = s.uses[0].reference.clone(); unit = s.uses[0].unit }
+            // One that a sheet used more than once says nothing of is like the first, and by then KiCad has put the first
+            // that the file names behind the second.
+            if !told && ways.len() > 1 && !s.uses.is_empty() { let k: u64 = if s.uses.len() > 1 { 1 } else { 0 }; reference = s.uses[k].reference.clone(); unit = s.uses[k].unit }
         }
         if reference.is_empty() { reference = s.fields[0].text.clone() }
         if reference.is_empty() { reference = "${s.prefix}?" }
-        out.push(" (path \"${as_path(way)}\" (reference ${kicad_sexpr.quote(reference)}) (unit $unit))")
+        out.push(" (path \"${as_path(way)}\" (reference ${kicad_sexpr.quote(reference)}) (unit ${unit_word(unit)}))")
     }
     out.push(")))")
     out
@@ -551,6 +625,8 @@ priv fn child_text(c: OldChild) -> str {
         let (way, side) = match p.side { 'L' => (180i64, " left"), 'R' => (0i64, " right"), 'T' => (90i64, " right"), _ => (270i64, " left") }
         out.push(" (pin ${kicad_sexpr.quote(p.text)} ${p.shape} (at ${mm(x)} ${mm(y)} $way) ${effects_text(text_size(p.size), false, false, side)})")
     }
+    // KiCad has a page for one without a file, under the name that is left.
+    if c.file.is_empty() { out.push(" (${eeschema.erc.OLD_FILE} \".sch\")") }
     out.push(")")
     out
 }
@@ -596,7 +672,34 @@ pub fn old_schematic(root: str, tables: Map<str, str>) -> Map<str, str> needs { 
     let cache = ""
     for end in ["-cache.lib", ".cache.lib"] { if cache.is_empty() && (std.sys.Fs.exists("$stem$end") ?? false) { cache = "$stem$end" } }
     let libraries = OldLibraries { tables: tables.clone(), read: Map.new(), cache: cache.clone() }
-    if !cache.is_empty() && libraries.entries(cache)? is .None { fail NotOpened {} }
+    if !cache.is_empty() && libraries.entries(cache)? is .None || libraries.damaged.contains(cache) { fail NotOpened {} }
+    let made = sheets_made(all, mut libraries, top, stem, .None)?
+    if libraries.damaged.is_empty() { return made }
+    // Which symbol a damaged library is asked for first is told by where they all lie.
+    let first: Set<str> = Set.new()
+    let asked: Set<str> = Set.new()
+    let order: Map<str, Vec<str>> = Map.new()
+    let there = made.clone()
+    provide { OldSheets(move there) } { order = kicad_plot.symbols_as_read(path) catch { _ => fail NoUpgrade { what: "a damaged symbol library" } } }
+    for f in all {
+        for id in order.lookup(f.path) ?? [] {
+            for i in 0..f.sheet.symbols.len() {
+                let s = f.sheet.symbols[i]
+                if (if s.id.is_empty() { id_from("${f.path}/symbol/$i") } else { s.id.clone() }) != id { continue }
+                if libraries.damaged.contains(tables.lookup(s.lib) ?? "") && asked.insert(s.lib.clone()) { first.insert("${f.path}\n${s.lib}:${s.name}") }
+                break
+            }
+        }
+    }
+    let out = sheets_made(all, mut libraries, top, stem, .Some(first))?
+    // The checks take a damaged library for one that is not there.
+    for file in libraries.damaged { out.insert(kicad_cli.paths.normalize(file), "") }
+    out
+}
+
+/// The text of every sheet. `first` has the symbols that a damaged library is asked for first, once that is known;
+/// before, a symbol that is nowhere is an empty one.
+priv fn sheets_made(all: [OldFile], mut libraries: OldLibraries, top: str, stem: str, first: Option<Set<str>>) -> Map<str, str> needs { std.sys.Fs, std.sys.Env } fails { NotOpened, NoUpgrade } {
     let out: Map<str, str> = Map.new()
     for k in 0..all.len() {
         let f = all[k].clone()
@@ -607,15 +710,18 @@ pub fn old_schematic(root: str, tables: Map<str, str>) -> Map<str, str> needs { 
         if !f.sheet.title.is_empty() { items.push(tree_or(f.sheet.title)?) }
         let placed: Vec<kicad_sexpr.Tree> = []
         for s in f.sheet.symbols {
-            let id = if s.lib.is_empty() { s.name.clone() } else { "${s.lib}:${s.name}" }
+            let id = s.whole_name()
             if !known.contains(id) {
-                let (called, look, from_lib) = libraries.look(s.lib, s.name)? ?? fail NotOpened {}
+                let asks_first = if first is .Some(f1) { f1.contains("${f.path}\n$id") } else { false }
+                let found = libraries.look(s.lib, s.name, asks_first)?
+                if found.is_none() && first.is_none() && !libraries.damaged.is_empty() { found = .Some((id.clone(), kicad_sexpr.strings("symbol", [id.clone()]), true)) }
+                let (called, look, from_lib) = found ?? fail NotOpened {}
                 let parts = look.items()
                 parts[1] = kicad_sexpr.quoted(called)
                 known.insert(id.clone(), looks.len())
                 let whole: kicad_sexpr.Tree = .List(move parts)
                 kept.push(if from_lib { ends_open(whole) } else { whole.clone() })
-                looks.push(whole)
+                looks.push(whole.without([eeschema.erc.OLD_UNITS]))
             }
             let one = s.clone()
             if one.id.is_empty() { one.id = id_from("${f.path}/symbol/${placed.len()}") }

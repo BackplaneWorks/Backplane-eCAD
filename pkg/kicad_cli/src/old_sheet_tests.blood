@@ -38,7 +38,7 @@ priv fn spot_in(text: str, word: str) -> u64 { (try std.text.find(text, word)).o
 
 test "damaged parts of an old schematic are read as KiCad reads them" {
     assert prefix_of("R12") == "R" && prefix_of("#PWR01") == "#PWR" && prefix_of("IC?") == "IC" && prefix_of("12") == "U"
-    assert old_id("5CD2AFB1") is .Some(_) && old_id("5E68E19") is .None && old_id("5CD2AFBx") is .None && old_id("00000000") is .None
+    assert old_id("5CD2AFB1") is .Some(_) && old_id("5E68E19") == .Some("00000000-0000-0000-0000-000005e68e19") && old_id("") is .None && old_id("5CD2AFB1-") is .None && old_id("5CD2AFBx") is .None && old_id("00000000") is .None
     let c = Cursor { s: "-1 C 1F", at: 0, line: 1 }
     assert c.hex()? == 1 && c.letter()? == 'C' && c.hex()? == 31
     let tree = kicad_sexpr.tree("(symbol \"R\" (symbol \"R_0_1\" (polyline (pts (xy 0 0) (xy 1 0) (xy 1 0))) (polyline (pts (xy 0 0) (xy 1 0) (xy 2 0)))))")?
@@ -69,4 +69,129 @@ test "a command for an old schematic gets its sheets as they would be today" {
         assert old_input(["sch", "export", "pdf", "/no.sch"]) is .Stop(3)
         assert old_input(["sch", "erc", "/a.kicad_sch"]) is .Go && old_input(["pcb", "drc", "/a.sch"]) is .Go
     }
+}
+
+test "a symbol of an old schematic that no right angle turns is read as it stands" {
+    provide { std.sys.MemFs(), std.sys.Env.Empty } {
+        std.sys.Fs.write("/a-cache.lib", std.bytes.of_str(OLD_LIB))?
+        let part = old_part("R", "R1", "5CD2AFB1", "").replace("\t1    0    0    -1  ", "\t1    1    0    -1  ")
+        assert part.contains("\t1    1    0    -1  ")
+        std.sys.Fs.write("/a.sch", std.bytes.of_str("$OLD_HEAD${part}$$EndSCHEMATC\n"))?
+        let none: Map<str, str> = Map.new()
+        let made = old_schematic("/a.sch", none) catch { _ => none.clone() }
+        let text = made.lookup("/a.sch") ?? ""
+        // The file counts the second number of each pair upwards.
+        assert text.contains("(old_turn 1 -1 0 1)")
+        let all = eeschema.erc.load_screens_with("/a.sch", made)?
+        assert all[0].root.projectless && all[0].symbols.len() == 1
+        let y = all[0].symbols[0].clone()
+        let p = y.place(eeschema.erc.Point { x: 100, y: 30 })
+        assert p.x - y.at.x == 130 && p.y - y.at.y == -30
+        // What its box covers says which of its pins count, and that takes the room of its texts.
+        for f in y.fields { assert f.look.is_some() }
+        assert all[0].parts.get_view(y.part) is .Some(q) && q.extents.len() > 0
+        std.sys.Fs.write("/a.kicad_pro", std.bytes.of_str("{}"))?
+        assert !eeschema.erc.load_screens_with("/a.sch", made)?[0].root.projectless
+    }
+}
+
+priv fn lib_part(name: str) -> str {
+    "DEF $name R 0 0 N Y 1 F N\nF0 \"R\" 80 0 50 V V C CNN\nF1 \"$name\" 0 0 50 V V C CNN\nDRAW\nS -40 -100 40 100 0 1 10 N\nX ~ 1 0 150 50 D 50 50 1 1 P\nENDDRAW\nENDDEF\n"
+}
+
+test "a project library that is damaged partway gives what comes before the damage, but not to the first symbol" {
+    provide { std.sys.MemFs(), std.sys.Env.Empty } {
+        let head = "EESchema-LIBRARY Version 2.3\n"
+        std.sys.Fs.write("/a-cache.lib", std.bytes.of_str("$head${lib_part("mine_R")}${lib_part("mine_Q")}${lib_part("mine_T")}#End Library\n"))?
+        std.sys.Fs.write("/mine.lib", std.bytes.of_str("$head${lib_part("R")}${lib_part("Q")}${lib_part("T").replace("S -40 -100", "S -4x -100")}#End Library\n"))?
+        let parts = "${old_part("mine:R", "R1", "5CD2AFB1", "")}${old_part("mine:Q", "R2", "5CD2AFB2", "").replace("3000 2000", "5000 2000")}${old_part("mine:T", "R3", "5CD2AFB3", "").replace("3000 2000", "7000 2000")}"
+        // Before version 4 a name says nothing of its library.
+        let head_now = OLD_HEAD.replace("File Version 2", "File Version 4")
+        std.sys.Fs.write("/a.sch", std.bytes.of_str("$head_now$parts$$EndSCHEMATC\n"))?
+        let tables: Map<str, str> = Map.new()
+        tables.insert("mine", "/mine.lib")
+        let none: Map<str, str> = Map.new()
+        let text = (old_schematic("/a.sch", tables) catch { _ => none.clone() }).lookup("/a.sch") ?? ""
+        let whole: u64 = 0
+        for name in ["mine:R", "mine:Q", "mine:T"] { if text.contains("(symbol \"$name\"") { whole += 1 } }
+        assert whole == 1 && text.contains("(symbol \"mine_T\"")
+        // The checks find no such library.
+        let made = old_schematic("/a.sch", tables) catch { _ => none.clone() }
+        provide { OldSheets(made.clone()) } { assert std.sys.Fs.read_text("/mine.lib")? == "" }
+        // Before version 4 the colon is part of the name, and stands for the line that the cache has there.
+        std.sys.Fs.write("/b-cache.lib", std.bytes.of_str("$head${lib_part("mine_R")}#End Library\n"))?
+        std.sys.Fs.write("/b.sch", std.bytes.of_str("$OLD_HEAD${old_part("mine:R", "R1", "5CD2AFB1", "")}$$EndSCHEMATC\n"))?
+        let early = (old_schematic("/b.sch", none) catch { _ => none.clone() }).lookup("/b.sch") ?? ""
+        assert early.contains("(symbol \"mine_R\"") && early.contains("(lib_id \":mine:R\")")
+        // A damaged cache is no cache.
+        std.sys.Fs.write("/a-cache.lib", std.bytes.of_str("$head${lib_part("mine_R").replace("S -40 -100", "S -4x -100")}#End Library\n"))?
+        let refused = false
+        let _ = old_schematic("/a.sch", tables) catch { NotOpened {} => { refused = true; none.clone() }, NoUpgrade { .. } => none.clone() }
+        assert refused
+    }
+}
+
+test "a unit below 0, and a sheet without a file name or a size, are read as KiCad reads them" {
+    provide { std.sys.MemFs(), std.sys.Env.Empty } {
+        std.sys.Fs.write("/a-cache.lib", std.bytes.of_str(OLD_LIB))?
+        let child = "$$Sheet\nU 5CD2B001\nF0 \"low\" 50\n$$EndSheet\n"
+        std.sys.Fs.write("/a.sch", std.bytes.of_str("$OLD_HEAD${old_part("R", "R1", "5CD2AFB1", "").replace("U 1 1", "U -1 1")}$child$$EndSCHEMATC\n"))?
+        let none: Map<str, str> = Map.new()
+        let text = (old_schematic("/a.sch", none) catch { _ => none.clone() }).lookup("/a.sch") ?? ""
+        assert text.contains("(unit 2147483649)") && text.contains("(size 12.7 3.81)") && text.contains("(old_file \".sch\")")
+        assert eeschema.erc.letter_unit(27, 65) == "AA" && eeschema.erc.letter_unit(eeschema.erc.NO_UNIT + 1, 65) == "?"
+    }
+}
+
+test "the lines of an old schematic say no more than KiCad takes from them" {
+    // A pin goes to the nearest edge of its sheet, whatever side the line names, and moves along with the sheet.
+    let sheet = OldChild { id: "", x: 0, y: 0, w: 500, h: 150, name: "", name_size: 50, file: "", file_size: 50, pins: [] }
+    assert edge_for(sheet, 'L', 9200, 100).1 == 'R' && edge_for(sheet, 'L', 9200, 100).0.0 == 500 && edge_for(sheet, 'R', 250, -40).1 == 'T'
+    provide { std.sys.MemFs(), std.sys.Env.Empty } {
+        std.sys.Fs.write("/a-cache.lib", std.bytes.of_str(OLD_LIB))?
+        // The second word on the value leaves its side open.
+        let part = old_part("R", "R1", "5CD2AFB1", "F 1 \"x\" V 3000 2000 50  0000 L TIB\n").replace("U 1 1", "U 1 -1")
+        let child = "$$Sheet\nS 5000 2000 1000 500\nF0 \"low\" 50\nF1 \"b.sch\" 50\n$$EndSheet\n$$Sheet\nS 7000 2000 1000 500\nU 5CD2B001\nF0 \"too\" 50\nF1 \"b.sch\" 50\n$$EndSheet\n"
+        std.sys.Fs.write("/a.sch", std.bytes.of_str("$OLD_HEAD$part$child$$EndSCHEMATC\n"))?
+        let uses = "AR Path=\"/5CD2B009/5CD2AFB3\" Ref=\"R8\"  Part=\"1\" \nAR Path=\"/5CD2B001/5CD2AFB3\" Ref=\"R7\"  Part=\"1\" \n"
+        std.sys.Fs.write("/b.sch", std.bytes.of_str("$OLD_HEAD${old_part("R", "R2", "5CD2AFB3", uses)}$$EndSCHEMATC\n"))?
+        let none: Map<str, str> = Map.new()
+        let made = old_schematic("/a.sch", none) catch { _ => none.clone() }
+        let text = made.lookup("/a.sch") ?? ""
+        assert text.contains("(body_style 2147483649)") && text.contains("(justify left top)") && text.contains("(italic yes)")
+        // The sheet without an id is in no use the part names, and gets the reference KiCad has first by then.
+        let below = made.lookup("/b.sch") ?? ""
+        assert below.contains("(reference \"R7\")") && !below.contains("(reference \"R8\")")
+    }
+    assert eeschema.erc.part_number("-49") == eeschema.erc.NO_UNIT + 49 && eeschema.erc.part_number("2") == 2 && eeschema.erc.part_number("x") == 0
+    assert eeschema.erc.measured_number(eeschema.erc.NO_UNIT + 49) == 0 && eeschema.erc.measured_number(3) == 3
+}
+
+test "an old library says how many units a symbol has, and its straight arcs stay arcs" {
+    provide { std.sys.MemFs(), std.sys.Env.Empty } {
+        let lib = OLD_LIB.replace("X ~ 2 0 -150 50 U 50 50 1 1 P\n", "X ~ 2 0 -150 50 U 50 50 101 1 P\nA 150 -150 50 -1799 -1 0 1 0 N 100 -150 -200 -150\nA 0 0 50 0 900 0 1 0 N 50 0 0 50\n")
+        std.sys.Fs.write("/a-cache.lib", std.bytes.of_str(lib))?
+        std.sys.Fs.write("/a.sch", std.bytes.of_str("$OLD_HEAD${old_part("R", "R1", "5CD2AFB1", "")}$$EndSCHEMATC\n"))?
+        let none: Map<str, str> = Map.new()
+        let made = old_schematic("/a.sch", none) catch { _ => none.clone() }
+        let text = made.lookup("/a.sch") ?? ""
+        assert text.contains("(old_units 1)") && text.contains("(symbol \"R_101_1\"")
+        assert (try std.text.find(text, "stays_arc")).ok().is_some() && (try std.text.find(text, "stays_arc")).ok() == (try std.text.rfind(text, "stays_arc")).ok()
+        let all = eeschema.erc.load_screens_with("/a.sch", made)?
+        assert all[0].parts.get_view(all[0].symbols[0].part) is .Some(q) && q.units == 1
+    }
+}
+
+test "a picture of an old schematic that cannot be read shows nothing, and one that only lost a side part does" {
+    let file = std.enc.base64_decode_vec("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC", std.enc.Base64.Standard)?
+    let same = kicad_plot.picture_taken(file) ?? []
+    assert same.len() == file.len()
+    let bad = file.clone()
+    bad[45] = bad[45] ^ 1
+    assert kicad_plot.picture_taken(bad).is_none() && kicad_plot.picture_taken([1, 2, 3]).is_none() && kicad_plot.picture_taken([]).is_none()
+    assert kicad_plot.picture_taken(file[0..file.len() - 12]).is_none()
+    let more = file[0..33].to_vec()
+    for c in [0u8, 0, 0, 1, 't', 'E', 'X', 't', 9, 1, 2, 3, 4] { more.push(c) }
+    for c in file[33..file.len()] { more.push(c) }
+    assert (kicad_plot.picture_taken(more) ?? []).len() == file.len()
 }

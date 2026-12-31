@@ -22,7 +22,8 @@ struct Shelf { nodes: Vec<Branch>, root: u64 }
 
 fn room_of(kind: i64, b: Box) -> Room { Room { lo: [kind, b.x, b.y], hi: [kind, b.right(), b.bottom()] } }
 
-fn Room.volume(r: Room) -> i64 { (r.hi[0] - r.lo[0]) * (r.hi[1] - r.lo[1]) * (r.hi[2] - r.lo[2]) }
+/// KiCad multiplies in 64 bits. Past their end, which only broken arcs reach, the product starts again at the other one.
+fn Room.volume(r: Room) -> i64 { (r.hi[0] - r.lo[0]).wrapping_mul(r.hi[1] - r.lo[1]).wrapping_mul(r.hi[2] - r.lo[2]) }
 
 fn Room.edges(r: Room) -> i64 { r.hi[0] - r.lo[0] + r.hi[1] - r.lo[1] + r.hi[2] - r.lo[2] }
 
@@ -42,7 +43,7 @@ fn Room.shared(r: Room, q: Room) -> i64 {
     for d in 0..3 {
         let (a, b) = (high(r.lo[d], q.lo[d]), low(r.hi[d], q.hi[d]))
         if a > b { return 0 }
-        out *= b - a
+        out = out.wrapping_mul(b - a)
     }
     out
 }
@@ -93,7 +94,7 @@ fn split_place(slots: [Slot]) -> u64 {
     let size = FARTHEST
     for k in LEAST..slots.len() - LEAST + 1 {
         let over = split_overlap(slots, k)
-        let all = room_around(slots, 0, k).volume() + room_around(slots, k, slots.len()).volume()
+        let all = room_around(slots, 0, k).volume().wrapping_add(room_around(slots, k, slots.len()).volume())
         if over < least || over == least && all < size {
             best = k
             least = over
@@ -148,10 +149,10 @@ fn Shelf.choose(s: Shelf, r: Room, level: u64, leaf: bool) -> (u64, Vec<u64>) {
             let over: i64 = 0
             // Just above the leaves, what matters first is how much more the nodes overlap.
             if leaf && s.nodes[at].level == 1 {
-                for j in 0..n { if j != i { over += s.nodes[at].slots[j].room.shared(wide) - s.nodes[at].slots[j].room.shared(own) } }
+                for j in 0..n { if j != i { over = over.wrapping_add(s.nodes[at].slots[j].room.shared(wide).wrapping_sub(s.nodes[at].slots[j].room.shared(own))) } }
             }
             let v = own.volume()
-            let g = wide.volume() - v
+            let g = wide.volume().wrapping_sub(v)
             if over < more || over == more && (g < grown || g == grown && v < size) {
                 best = i
                 more = over
@@ -192,12 +193,12 @@ fn Shelf.insert(mut s: Shelf, e: Slot, mut tried: bool) {
         let sum: i64 = 0
         for d in 0..3 {
             let v = (q.room.lo[d].to_f64() + q.room.hi[d].to_f64()) / 2.0 - (mid.lo[d].to_f64() + mid.hi[d].to_f64()) / 2.0
-            sum += (v * v).to_i64()
+            sum = sum.wrapping_add((v * v).to_i64())
         }
         far.push(sum)
     }
     let keys: Vec<u64> = []
-    for a in far { keys.push((FARTHEST - a).to_u64()) }
+    for a in far { keys.push(if a >= 0 { (FARTHEST - a).to_u64() } else { FARTHEST.to_u64() + (-(a + 1)).to_u64() + 1 }) }
     let order = kicad_geom.order.drawing(keys)
     s.nodes[leaf].slots = []
     for k in AGAIN..order.len() { s.nodes[leaf].slots.push(slots[order[k]]) }
@@ -379,4 +380,13 @@ test "items come out in the order of KiCad's own tree" {
     assert s.check_sum() == (if stable { 646976952u64 } else { 3407422296u64 }) && s.items().len() == 429
     for i in 0..3000u64 { if i % 7 == 0 { assert s.remove(at[i], i) } }
     assert s.items().is_empty()
+}
+
+test "items of any size have a place in the tree" {
+    let all = Room { lo: [0, -2147483648, -2147483648], hi: [1000, 2147483647, 2147483647] }
+    assert all.volume() == -8589934591000
+    let x: u64 = 12345
+    let s = Shelf.new()
+    for i in 0..60u64 { s.add(if i % 20 == 5 { all } else { drawn_room(mut x) }, i) }
+    assert s.items().len() == 60
 }

@@ -37,6 +37,8 @@ struct Figure {
     fill: u8
     fill_color: Option<Color> = .None
     unit: u64 = 0
+    /// An arc of an old library whose points lie on a line.
+    stays: bool = false
     style: u64 = 0
     /// The centre of an arc where the file or its reader sets one.
     center: Option<P> = .None
@@ -188,7 +190,8 @@ fn read_figure(t: kicad_sexpr.Tree, up: bool, version: u64) -> Option<Figure> fa
         }
     } else { return .None }
     if up && kind != "polyline" && kind != "bezier" { for i in 0..f.pts.len() { f.pts[i] = flip(f.pts[i]) } }
-    if f.kind == 'a' && is_straight(f.pts[0], f.pts[1], f.pts[2], arc_center(real(f.pts[0]), real(f.pts[1]), real(f.pts[2]))) {
+    f.stays = t.find(STAYS_ARC).is_some()
+    if f.kind == 'a' && !f.stays && is_straight(f.pts[0], f.pts[1], f.pts[2], arc_center(real(f.pts[0]), real(f.pts[1]), real(f.pts[2]))) {
         if f.first.kind != 'n' || f.last.kind != 'n' || f.hatch.is_some() { fail Unsupported { what: "straight arc" } }
         f.kind = 'l'
         f.pts = [f.pts[0], f.pts[2]]
@@ -212,10 +215,42 @@ fn old_arc(a: P, b: P, o: P) -> Vec<P> {
     [from, spin_about(from, o, -arc_span(from, o, to) / 2.0), to]
 }
 
+/// Marks an arc of an old library that is one though its points lie on a line.
+pub const STAYS_ARC: str = "stays_arc"
+
+/// Whether the three points of an arc lie on one line, so that a file of today has a line there.
+pub fn arc_is_line(t: kicad_sexpr.Tree) -> bool {
+    let (a, m, b) = (point(t, "start"), point(t, "mid"), point(t, "end"))
+    is_straight(a, m, b, arc_center(real(a), real(m), real(b)))
+}
+
+/// EDA_SHAPE::computeArcBBox of an arc with its centre as far away as KiCad's numbers go. A sum past their end comes
+/// out at the other one.
+fn far_arc_box(f: Figure) -> Box {
+    let (o, long, _, _) = shape_arc(f.pts[0], f.pts[1], f.pts[2])
+    let r = high(1, near(std.f64.min(long, 1073741823.5)))
+    let box = box_of(f.pts[0], f.pts[2])
+    if f.fill != 'n' { box = box.join(box_of(o, o)) }
+    // The way from the centre to an end can be too long for those numbers as well, and then points back.
+    let from = bearing(wrapped(f.pts[0].x - o.x).to_f64(), wrapped(f.pts[0].y - o.y).to_f64())
+    let to = bearing(wrapped(f.pts[2].x - o.x).to_f64(), wrapped(f.pts[2].y - o.y).to_f64())
+    if from < 0.0 { from += 360.0 }
+    if to < 0.0 { to += 360.0 }
+    let ends = [P { x: o.x + r, y: o.y }, P { x: o.x, y: o.y + r }, P { x: o.x - r, y: o.y }, P { x: o.x, y: o.y - r }]
+    for k in 0..4 {
+        let at = k.to_f64() * 90.0
+        let inside = if to > from { from < at && to > at } else { from < at || to > at }
+        if inside { let q = P { x: wrapped(ends[k].x), y: wrapped(ends[k].y) }; box = box.join(box_of(q, q)) }
+    }
+    box
+}
+
+fn wrapped(v: i64) -> i64 { if v > 2147483647 { v - 4294967296 } else if v < -2147483648 { v + 4294967296 } else { v } }
+
 // An arc is kept in one winding.
 fn wind(mut f: Figure) {
     let c = arc_center(real(f.pts[0]), real(f.pts[1]), real(f.pts[2]))
-    let o = P { x: near(c.x), y: near(c.y) }
+    let o = if f.stays { shape_arc(f.pts[0], f.pts[1], f.pts[2]).0 } else { P { x: near(c.x), y: near(c.y) } }
     let a = f.pts[0]
     let b = f.pts[2]
     let sweep = turn(bearing((b.x - o.x).to_f64(), (b.y - o.y).to_f64()) - bearing((a.x - o.x).to_f64(), (a.y - o.y).to_f64()))
@@ -263,7 +298,7 @@ fn unit_of(name: str) -> (u64, u64) {
     let part = name.split("_")
     let n = part.len()
     if n < 3 { return (0, 0) }
-    ((std.num.parse_u64(part[n - 2]) catch { _ => 0 }), (std.num.parse_u64(part[n - 1]) catch { _ => 0 }))
+    (eeschema.erc.part_number(part[n - 2]), eeschema.erc.part_number(part[n - 1]))
 }
 
 fn stack_show(s: str) -> StackShow {
@@ -508,6 +543,9 @@ fn draw_body_box(mut c: Canvas, mut font: Font, b: BodyBox, text: str, t: Turn, 
 
 fn applies(unit: u64, style: u64, u: u64, s: u64) -> bool { (unit == 0 || u == 0 || unit == u) && (style == 0 || s == 0 || style == s) }
 
+/// The same for the box of a symbol.
+fn measures(unit: u64, style: u64, u: u64, s: u64) -> bool { applies(eeschema.erc.measured_number(unit), eeschema.erc.measured_number(style), u, s) }
+
 /// How far the corners of a curve may lie off it, in a schematic.
 priv const FINE: i64 = 200
 
@@ -581,6 +619,8 @@ fn draw_figure(mut c: Canvas, f: Figure, back: bool, t: Turn, at: P, layer: Colo
     } else {
         let (a, m, b) = plotted_arc(pts[0], pts[1], pts[2])
         let (o, r, from, sweep) = arc_through(real(a), real(m), real(b))
+        // One that is laid flat is a dot, and its pen is picked again before every one.
+        if r <= 0.0 { c.turns.push(c.ops.len()) }
         c.arc(o, r, from, sweep, fill, width)
     }
     c.solid()
@@ -623,8 +663,10 @@ fn draw_body_text(mut c: Canvas, b: BodyText, text: str, t: Turn, at: P, look: L
     }
 }
 
+/// SCH_PIN::PinDrawOrient: a pin is drawn level or upright, also where its symbol is sheared.
 fn pin_way(t: Turn, way: u64) -> P {
-    t.at(if way == 0 { P { x: 1, y: 0 } } else if way == 1 { P { x: 0, y: -1 } } else if way == 2 { P { x: -1, y: 0 } } else { P { x: 0, y: 1 } })
+    let d = t.at(if way == 0 { P { x: 1, y: 0 } } else if way == 1 { P { x: 0, y: -1 } } else if way == 2 { P { x: -1, y: 0 } } else { P { x: 0, y: 1 } })
+    if d.x > 0 { P { x: 1, y: 0 } } else if d.x < 0 { P { x: -1, y: 0 } } else if d.y > 0 { P { x: 0, y: 1 } } else { P { x: 0, y: -1 } }
 }
 
 /// The line of pins and shapes in a symbol that give no width: 6 mils, whatever the project's default is.
@@ -940,6 +982,7 @@ fn draw_stack(mut c: Canvas, mut font: Font, text: str, at: P, flat: bool, side:
 fn figure_box(f: Figure) -> Option<Box> {
     if f.pts.is_empty() { return .None }
     if f.oval is .Some(o) { return .Some(o.box().grown(high(f.stroke.width, 0) / 2)) }
+    if f.stays && f.kind == 'a' { return .Some(far_arc_box(f).grown(high(f.stroke.width, 0) / 2)) }
     let pts: Vec<P> = []
     for p in f.pts { pts.push(p) }
     if f.kind == 'z' {
@@ -963,17 +1006,18 @@ fn figure_box(f: Figure) -> Option<Box> {
 }
 
 /// The box of a body in library coordinates. With `pins`, pins count whole; else only their roots.
-fn Body.box(b: Body, mut font: Font, unit: u64, style: u64, pins: bool, look: Look, library_unit: bool = false) -> Option<Box> {
+fn Body.box(b: Body, mut font: Font, of_unit: u64, of_style: u64, pins: bool, look: Look, library_unit: bool = false) -> Option<Box> {
+    let (unit, style) = (eeschema.erc.measured_number(of_unit), eeschema.erc.measured_number(of_style))
     let all: Vec<Box> = []
     for f in b.figures {
-        if !applies(f.unit, f.style, unit, style) { continue }
+        if !measures(f.unit, f.style, unit, style) { continue }
         if figure_box(f) is .Some(box) { all.push(box) }
     }
     for t in b.boxes {
-        if applies(t.unit, t.style, unit, style) { if figure_box(t.frame) is .Some(box) { all.push(box) } }
+        if measures(t.unit, t.style, unit, style) { if figure_box(t.frame) is .Some(box) { all.push(box) } }
     }
     for t in b.texts {
-        if !applies(t.unit, t.style, unit, style) { continue }
+        if !measures(t.unit, t.style, unit, style) { continue }
         let angle = t.angle
         let box = font.text_box(t.fx.label(t.text.clone(), t.at, angle), t.fx.pen(0), true)
         let p = spin_about(P { x: box.x, y: box.y }, t.at, angle)
@@ -982,7 +1026,7 @@ fn Body.box(b: Body, mut font: Font, unit: u64, style: u64, pins: bool, look: Lo
     }
     for p in b.pins {
         // GetUnitBoundingBox counts hidden pins too, but not their labels.
-        if p.hidden && !library_unit || !applies(p.unit, p.style, unit, style) { continue }
+        if p.hidden && !library_unit || !measures(p.unit, p.style, unit, style) { continue }
         let plain = Turn { x1: 1, y1: 0, x2: 0, y2: 1 }
         let d = pin_way(plain, p.way)
         let root = P { x: p.at.x + d.x * p.length, y: p.at.y + d.y * p.length }
@@ -1059,4 +1103,25 @@ fn Turn.box(t: Turn, b: Box, at: P) -> Box {
 test "the items of stacked pins" {
     assert stacked_items("1, 2-4,A\\,B,C\\D") == ["1", " 2-4", "A,B", "C\\D"]
     assert stack_facts("[10,9,A1-A3]") == ("9", 5) && stack_facts("[4-2]").1 == 0 && stack_facts("7").1 == 0
+}
+
+test "the box of an arc that is straight takes in what KiCad's numbers make of its far side" {
+    let mid = P { x: -12700, y: 38100 }
+    let f = Figure { kind: 'a', pts: [P { x: -50800, y: 38100 }, mid, P { x: 25400, y: 38100 }], stroke: Stroke { width: 0, dash: .None, color: .None }, fill: 'n', stays: true }
+    let b = far_arc_box(f)
+    assert b.x == -50800 && b.right() == 25400
+    assert b.y == 38100 && b.bottom() == 1073741924
+}
+
+test "arcs laid flat are dots, each with its pen picked again" {
+    let c = Canvas.new(1000000.0)
+    let red = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }
+    let look = Look { page: red, device: red, body: red, pin: red, pin_name: red, pin_number: red, line: 1524, pin_symbol: 0, text_gap: 0 }
+    let f = Figure { kind: 'a', pts: [P { x: -50800, y: 0 }, P { x: 0, y: 50800 }, P { x: 50800, y: 0 }], stroke: Stroke { width: 0, dash: .None, color: .None }, fill: 'n' }
+    for k in 0..3 { draw_figure(mut c, f, false, Turn { x1: 0, y1: 0, x2: 0, y2: 0 }, P { x: 1000000 * k.to_i64(), y: 1000000 }, red, look, false, 1524) }
+    let page = SvgPage { name: "x", creator: "y", date: "z", view: Box { x: 0, y: 0, w: 10000000, h: 8000000 } }
+    let font = Font.new()
+    let text = write_svg(c, page, mut font).into_str_lossy()
+    assert text.split("<circle").len() == 4
+    assert text.split("; stroke:none;\">\n<circle").len() == 4
 }

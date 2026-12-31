@@ -34,8 +34,19 @@ struct Meeting {
     labels: Vec<(P, bool)>
     entries: Vec<Entry>
     dots: Vec<P>
+    /// Where a pin is that joins nothing itself.
+    looks: Vec<P> = []
+    /// The boxes of the symbols that count as a pin wherever something lies in them.
+    everywhere: Vec<Box> = []
     /// The items that joined wires became.
     joined: Vec<u64> = []
+}
+
+/// What the symbols of a sheet put where.
+struct PinEnds {
+    pins: Vec<P> = []
+    looks: Vec<P> = []
+    everywhere: Vec<Box> = []
 }
 
 fn is_at(a: P, b: P) -> bool { a.x == b.x && a.y == b.y }
@@ -103,7 +114,10 @@ fn Meeting.joins(m: Meeting, p: P, crossing: bool) -> (bool, bool) {
         }
         let extra = entries
         let broken = !ends.is_empty() || crossing
-        if !bus { for q in m.pins { if is_at(q, p) { extra += 1 } } }
+        if !bus {
+            for q in m.pins { if is_at(q, p) { extra += 1 } }
+            for b in m.everywhere { if b.holds(p) { extra += 1 } }
+        }
         for q in m.labels { if is_at(q.0, p) && q.1 == bus { broken = true } }
         if broken || extra > 0 { for w in mids { add_way(mut ends, w) } }
         count[k] = ends.len() + extra
@@ -121,6 +135,7 @@ fn Meeting.missing(m: Meeting) -> Vec<P> {
         all.push(r.b)
     }
     for q in m.pins { all.push(q) }
+    for q in m.looks { all.push(q) }
     for q in m.labels { all.push(q.0) }
     for e in m.entries {
         all.push(e.a)
@@ -223,11 +238,21 @@ fn Meeting.tidy(mut m: Meeting, mut t: SheetTree) {
 
 fn pair(name: str, p: P) -> kicad_sexpr.Tree { kicad_sexpr.atoms(name, [kicad_sexpr.unfixed(p.x, 4), kicad_sexpr.unfixed(p.y, 4)]) }
 
+/// Where a sheet symbol has pins. It counts once at a point, however many of them are there.
+fn places_of_pins(x: kicad_sexpr.Tree) -> Vec<P> {
+    let out: Vec<P> = []
+    for f in x.items() {
+        if f is .Atom(_) || f.head() != "pin" { continue }
+        let at = sheet_pin_at(x, f)
+        if !out.any({ q => is_at(q, at) }) { out.push(at) }
+    }
+    out
+}
+
 /// Does to the items of a sheet what KiCad does once it has read them all; `old` when the root is of an earlier
 /// format. `dot` is how far a dot with no size of its own reaches. Says which joined wires are left.
-fn opened(mut t: SheetTree, pins: [P], d: Drawing, old: bool, dot: i64) -> Vec<u64> fails { Unsupported } {
-    let m = Meeting { runs: [], pins: [], labels: [], entries: [], dots: [] }
-    for q in pins { m.pins.push(q) }
+fn opened(mut t: SheetTree, ends: PinEnds, d: Drawing, old: bool, dot: i64) -> Vec<u64> fails { Unsupported } {
+    let m = Meeting { runs: [], pins: ends.pins.clone(), labels: [], entries: [], dots: [], looks: ends.looks.clone(), everywhere: ends.everywhere.clone() }
     let run_of: Map<u64, u64> = Map.new()
     let crosses: Vec<u64> = []
     let dots: Vec<u64> = []
@@ -248,7 +273,7 @@ fn opened(mut t: SheetTree, pins: [P], d: Drawing, old: bool, dot: i64) -> Vec<u
             m.labels.push((point(x, "at"), s.contains("{") && s.ends_with("}") || s.contains("[") && s.contains("..") && s.contains("]")))
         }
         if kind == "global_label" || kind == "hierarchical_label" { m.labels.push((point(x, "at"), false)) }
-        if kind == "sheet" { for f in x.items() { if f is .List(_) && f.head() == "pin" { m.pins.push(sheet_pin_at(x, f)) } } }
+        if kind == "sheet" { for q in places_of_pins(x) { m.pins.push(q) } }
         if kind != "wire" && kind != "bus" { continue }
         let pts = read_points(x, false)?
         if pts.len() != 2 { continue }
@@ -325,6 +350,19 @@ fn opened(mut t: SheetTree, pins: [P], d: Drawing, old: bool, dot: i64) -> Vec<u
     left_over
 }
 
+test "a symbol that counts as a pin all over makes a dot of a corner in its box" {
+    let o = P { x: 0, y: 0 }
+    let m = Meeting { runs: [wire_run(P { x: -5, y: 0 }, o), wire_run(o, P { x: 0, y: 5 })], pins: [], labels: [], entries: [], dots: [] }
+    assert m.missing().is_empty()
+    m.everywhere = [Box { x: -3, y: -9, w: 3, h: 9 }]
+    assert m.missing().len() == 1
+    // Two wires that cross are only looked at where something ends.
+    m.runs = [wire_run(P { x: -5, y: -4 }, P { x: 5, y: -4 }), wire_run(P { x: -1, y: -20 }, P { x: -1, y: 20 })]
+    assert m.missing().is_empty()
+    m.looks = [P { x: -1, y: -4 }]
+    assert m.missing().len() == 1
+}
+
 fn wire_run(a: P, b: P) -> Run { Run { bus: false, a, b } }
 
 fn shelved_runs(mut m: Meeting) -> SheetTree {
@@ -363,4 +401,14 @@ test "wires in line join unless something branches off between them" {
     t = shelved_runs(mut m)
     m.tidy(mut t)
     assert m.runs.len() == 3 && !m.runs[0].gone
+}
+
+test "a sheet counts once where several of its pins are at one point" {
+    let pin: Vec<str> = ["(pin \"A\" input (at 30 15 0))", "(pin \"B\" input (at 30 15 0))", "(pin \"C\" input (at 30 18 0))"]
+    let x = kicad_sexpr.tree("(sheet (at 10 10) (size 20 10) ${pin[0]} ${pin[1]} ${pin[2]})")?
+    let pins = places_of_pins(x)
+    assert pins.len() == 2
+    // So the end of one wire there needs no dot.
+    let m = Meeting { runs: [wire_run(pins[0], P { x: pins[0].x + 50000, y: pins[0].y })], pins, labels: [], entries: [], dots: [] }
+    assert m.missing().is_empty()
 }

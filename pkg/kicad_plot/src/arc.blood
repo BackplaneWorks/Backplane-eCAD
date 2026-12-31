@@ -200,15 +200,18 @@ pub fn arc_through(a: PF, m: PF, b: PF) -> (PF, f64, f64, f64) {
 
 /// The three points a schematic arc is plotted through once its centre is on the grid.
 pub fn plotted_arc(a: P, m: P, b: P) -> (P, P, P) {
-    let c = whole_center(a, m, b)
-    let o = P { x: near(c.x), y: near(c.y) }
-    let sweep = if a.x == b.x && a.y == b.y { 360.0 } else {
-        bearing((b.x - o.x).to_f64(), (b.y - o.y).to_f64()) - bearing((a.x - o.x).to_f64(), (a.y - o.y).to_f64())
-    }
-    let ccw = (b.x - m.x) * (a.y - m.y) - (b.y - m.y) * (a.x - m.x) > 0
-    if ccw && sweep < 0.0 { sweep += 360.0 }
-    if !ccw && sweep > 0.0 { sweep -= 360.0 }
-    (a, spin_about(a, o, -sweep / 2.0), spin_about(a, o, -sweep))
+    let (o, _, _, sweep) = shape_arc(a, m, b)
+    // KiCad gives a straight one no angle, so all that is left of it is where it starts. Turning about a centre far away
+    // is not exact.
+    if sweep == 0.0 { return (a, a, a) }
+    (a, spin_far(a, o, -sweep / 2.0), spin_far(a, o, -sweep))
+}
+
+/// RotatePoint about a centre that may be farther away than KiCad's whole numbers go. It then turns a point on the
+/// other side of the centre, and so the other way.
+fn spin_far(p: P, o: P, degrees: f64) -> P {
+    let q = spin_about(P { x: o.x + wrapped(p.x - o.x), y: o.y + wrapped(p.y - o.y) }, o, degrees)
+    P { x: wrapped(q.x), y: wrapped(q.y) }
 }
 
 test "a quarter arc keeps its centre and radius" {
@@ -249,4 +252,14 @@ test "angles are right to the last bit" {
     assert atan2(2858847.0, 25692.0) == 1.5618097289193535
     assert atan2(-9276223.0, 2119524.0) == -1.3461625651203524
     assert atan2(3921960.0, -4431438.0) == 2.4171095429992864
+}
+
+test "an arc whose points lie on one line is plotted as its first point" {
+    let (a, m, b) = plotted_arc(P { x: 215900000, y: 176987200 }, P { x: 215900000, y: 177000000 }, P { x: 215900000, y: 182067200 })
+    assert is_at(a, m) && is_at(a, b)
+    let (c, _, d) = plotted_arc(P { x: 1000, y: 0 }, P { x: 0, y: 1000 }, P { x: -1000, y: 0 })
+    assert !is_at(c, d)
+    // Its middle lies past its end, so it is no line to KiCad.
+    let (e, _, f) = plotted_arc(P { x: 1371600, y: 1181100 }, P { x: 1549400, y: 1181100 }, P { x: 1447800, y: 1181100 })
+    assert e.x == 1371600 && f.x == 1295484 && f.y - 1181100 <= 3
 }

@@ -612,7 +612,10 @@ fn RawSymbol.field_boxes(y: RawSymbol, given: Vec<Field>, mut ruler: eeschema.te
         let .Some(look) = f.look else { continue }
         if look.hide { continue }
         let from = Point { x: (f.at.x - y.at.x) / 100, y: (f.at.y - y.at.y) / 100 }
-        let c = field_corners(f, f.shown, look, from.x * ex.x + from.y * ex.y, from.x * ey.x + from.y * ey.y, mut ruler)
+        // Where it was before the symbol was turned. One that lies flat has its fields there.
+        let whole = ex.x * ey.y - ex.y * ey.x
+        let (u, v) = if whole == 0 { (from.x, from.y) } else { ((from.x * ey.y - from.y * ey.x) / whole, (from.y * ex.x - from.x * ex.y) / whole) }
+        let c = field_corners(f, f.shown, look, u, v, mut ruler)
         let a = Point { x: y.at.x + c[0].x * ex.x + c[0].y * ey.x, y: y.at.y + c[0].x * ex.y + c[0].y * ey.y }
         let b = Point { x: y.at.x + c[1].x * ex.x + c[1].y * ey.x, y: y.at.y + c[1].x * ex.y + c[1].y * ey.y }
         out.push((a, b))
@@ -662,6 +665,7 @@ pub fn unit_label(s: Settings, part: LibPart, unit: u64, separator: bool) -> str
 
 /// Where a point of the library copy lands on the sheet.
 pub fn RawSymbol.place(y: RawSymbol, p: Point) -> Point {
+    if y.old_turn is .Some(m) { return Point { x: y.at.x + m[0] * p.x - m[1] * p.y, y: y.at.y + m[2] * p.x - m[3] * p.y } }
     let rx = p.x
     let ry = p.y
     if y.angle == 90 { rx = -p.y; ry = p.x }
@@ -1834,7 +1838,7 @@ pub fn Model.build_asked(move screens: Vec<Screen>, settings: Settings, project:
     let missing: Vec<str> = []
     for sc in screens {
         for child in sc.sheets {
-            if child.file.is_empty() { continue }
+            if child.file.is_empty() && child.own_file.is_empty() { continue }
             let path = child.path(sc.file)
             if by_file.contains(path) { continue }
             by_file.insert(path.clone(), screens.len() + missing.len())

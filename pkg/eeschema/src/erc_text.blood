@@ -145,6 +145,8 @@ pub fn ellipsize(s: str) -> str {
 pub fn letter_unit(n: u64, first: u64) -> str {
     let out = ""
     let u = n
+    // KiCad counts back from the first letter for a unit below 0.
+    if n > NO_UNIT { return std.text.from_scalar((first - (n - NO_UNIT + 1) % 26).to_u32()) }
     loop {
         if u == 0 { break }
         let r = (u - 1) % 26

@@ -537,6 +537,34 @@ priv fn LegacyPart.text_of(p: LegacyPart) -> str {
 
 /// The library as a current one, not yet in KiCad's order.
 pub fn legacy_library(src: str, docs: str) -> str fails { BadLine } {
+    let (text, why, _) = legacy_library_until(src, docs)
+    if why is .Some(bad) { fail bad }
+    text
+}
+
+/// The same for as much of the library as can be read, what stops it, and how many units the symbols have that draw
+/// something for one past their last: a current library cannot tell those apart.
+pub fn legacy_library_until(src: str, docs: str) -> (str, Option<BadLine>, Map<str, i64>) {
+    let all: Vec<LegacyPart> = []
+    let named: Map<str, u64> = Map.new()
+    let why: Option<BadLine> = .None
+    read_library(src, docs, mut all, mut named) catch { BadLine { what, line, at, docs } => why = .Some(BadLine { what, line, at, docs }) }
+    // An alias of the symbol that could not be read has nothing to be like.
+    for i in 0..all.len() { if !all[i].parent.is_empty() && !named.contains(all[i].parent) { all[i].parent = "" } }
+    let out = "(kicad_symbol_lib (version $SCHEMATIC_FORMAT) (generator \"kicad_symbol_editor\")\n"
+    for i in 0..all.len() { if named.lookup(all[i].name) == .Some(i) { out.push(all[i].text_of()) } }
+    out.push(")")
+    let short: Map<str, i64> = Map.new()
+    for p in all {
+        let root = if p.parent.is_empty() { p.clone() } else { all[named.lookup(p.parent) ?? 0].clone() }
+        let past = false
+        for k in root.groups { if (std.num.parse_i64(k.split("_")[0]) catch { _ => 0 }) > root.units { past = true } }
+        if past { short.insert(library_name(p.name), root.units) }
+    }
+    (out, why, short)
+}
+
+priv fn read_library(src: str, docs: str, mut all: Vec<LegacyPart>, mut named: Map<str, u64>) fails { BadLine } {
     let l = lines_of(src)
     if !l.more() { fail BadLine { what: "Unexpected end of file.", line: 0, at: 0, docs: false } }
     let c = l.take()
@@ -553,8 +581,6 @@ pub fn legacy_library(src: str, docs: str) -> str fails { BadLine } {
     if major < 1 || minor < 0 || minor > 99 { fail c.wrong("invalid file version in header") }
     let one = c.takes("SYMBOL")
     let version = major * 100 + minor
-    let all: Vec<LegacyPart> = []
-    let named: Map<str, u64> = Map.new()
     while l.more() {
         let x = l.take()
         if x.s.starts_with("#") || is_blank(x.s.byte(0)) { continue }
@@ -570,10 +596,6 @@ pub fn legacy_library(src: str, docs: str) -> str fails { BadLine } {
         }
     }
     if version <= 204 { legacy_docs(docs, mut all, named) catch { BadLine { what, line, at, .. } => fail BadLine { what: what, line: line, at: at, docs: true } } }
-    let out = "(kicad_symbol_lib (version $SCHEMATIC_FORMAT) (generator \"kicad_symbol_editor\")\n"
-    for i in 0..all.len() { if named.lookup(all[i].name) == .Some(i) { out.push(all[i].text_of()) } }
-    out.push(")")
-    out
 }
 
 /// A file as text. Bytes that are no UTF-8 are taken for Latin letters, line by line.
@@ -648,4 +670,11 @@ test "a damaged old library says which line is wrong" {
     let said = ""
     let _ = legacy_library("EESchema-LIBRARY Version 2.4\nDEF A A 0 40 Y Y 1 F N\nDRAW\nP 2 0 1.5 0 0 0 1 1 N\nENDDRAW\nENDDEF\n", "") catch { BadLine { what, line, at, .. } => { said = "$what $line $at"; "" } }
     assert said == "expected single character token 4 7"
+}
+
+test "a pin of a unit below 0 keeps a part of its own, before the others" {
+    let text = read_legacy("EESchema-LIBRARY Version 2.4\nDEF A A 0 40 Y Y 1 F N\nDRAW\nP 2 0 1 10 0 0 0 100 N\nX C 1 0 200 100 D 40 40 -49 1 P\nX B 2 0 -200 100 U 40 40 1 1 P\nENDDRAW\nENDDEF\n", "").pretty()
+    let at: Vec<u64> = []
+    for name in ["A_-49_1", "A_0_1", "A_1_1"] { assert text.split("\"$name\"").len() == 2; at.push((try std.text.find(text, "\"$name\"")).ok() ?? 0) }
+    assert at[0] < at[1] && at[1] < at[2]
 }

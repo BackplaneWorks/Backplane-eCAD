@@ -206,6 +206,28 @@ pub struct RawPin { pub number: str, pub id: str, pub alt: str }
 
 pub struct RawInstance { pub path: str, pub reference: str, pub unit: u64, pub project: str = "", pub value: str = "", pub footprint: str = "" }
 
+/// How a symbol of a schematic from before KiCad 6 lies when no right angle says it: `x1 y1 x2 y2`, for a sheet whose y
+/// goes down. Only in the text that such a file is read as.
+pub const OLD_TURN: str = "old_turn"
+
+/// The file of a sheet whose name of a file is empty, in a schematic from before KiCad 6: it has a page there.
+pub const OLD_FILE: str = "old_file"
+
+/// In a library symbol: how many units an old library gives it, where its drawing has more.
+pub const OLD_UNITS: str = "old_units"
+
+/// Units from here on stand for those below 0, which only such a schematic can have: this less the unit.
+pub const NO_UNIT: u64 = 2147483648
+
+/// A unit or body style in the name of a part of a symbol; one below 0 counts up from NO_UNIT.
+pub fn part_number(word: str) -> u64 {
+    if word.starts_with("-") { let n = number_or(word[1..word.len()], 0); return if n == 0 { 0 } else { NO_UNIT + n } }
+    number_or(word, 0)
+}
+
+/// The same where KiCad measures a symbol: there one below 0 stands for all of them.
+pub fn measured_number(n: u64) -> u64 { if n > NO_UNIT { 0 } else { n } }
+
 pub struct RawSymbol {
     pub id: str
     pub part: str
@@ -214,6 +236,7 @@ pub struct RawSymbol {
     pub angle: i64 = 0
     pub mirror_x: bool = false
     pub mirror_y: bool = false
+    pub old_turn: Option<[i64; 4]> = .None
     pub unit: u64 = 1
     pub style: u64 = 1
     pub in_bom: bool = true
@@ -244,6 +267,8 @@ pub struct RawSheet {
     pub size: Point = Point { x: 0, y: 0 }
     pub name: str
     pub file: str
+    /// What stands in for `file` when that is empty.
+    pub own_file: str = ""
     pub resolved: str = ""
     pub no_sim: bool = false
     pub in_bom: bool = true
@@ -511,6 +536,8 @@ priv fn read_part(s: Src, list: u64) -> LibPart {
             }
         }
         if s.is(i, "text") || s.is(i, "text_box") { part.texts.push(read_part_text(s, i)) }
+        // It stands behind all units.
+        if s.is(i, OLD_UNITS) { part.units = number_or(s.arg(i, 0), part.units) }
         if !s.is(i, "symbol") {
             if s.looks { if s.extent(i, 0, 0, mut ruler) is .Some(b) { part.extents.push(b) } }
             continue
@@ -519,10 +546,10 @@ priv fn read_part(s: Src, list: u64) -> LibPart {
         let unit: u64 = 0
         let style: u64 = 0
         if words.len() >= 2 {
-            unit = number_or(words[words.len() - 2], 0)
-            style = number_or(words[words.len() - 1], 0)
+            unit = part_number(words[words.len() - 2])
+            style = part_number(words[words.len() - 1])
         }
-        if unit > part.units { part.units = unit }
+        if unit > part.units && unit < NO_UNIT { part.units = unit }
         if s.child(i, "unit_name") is .Some(n) { part.unit_names.insert(unit, s.arg(n, 0)) }
         for k in s.args(i) {
             if s.looks { if s.extent(k, unit, style, mut ruler) is .Some(b) { part.extents.push(b) } }
@@ -677,6 +704,11 @@ priv fn read_symbol(s: Src, list: u64) -> RawSymbol {
         y.mirror_x = how == "x"
         y.mirror_y = how == "y"
     }
+    if s.child(list, OLD_TURN) is .Some(m) {
+        let turn: [i64; 4] = [1, 0, 0, 1]
+        for i in 0..4u64 { turn[i] = std.num.parse_i64(s.arg(m, i)) ?? turn[i] }
+        y.old_turn = .Some(turn)
+    }
     y.unit = number_or(s.value(list, "unit"), 1)
     let style = s.value(list, "body_style")
     if style.is_empty() { style = s.value(list, "convert") }
@@ -797,6 +829,7 @@ priv fn read_sheet(s: Src, list: u64) -> RawSheet {
         if f.name == "Sheetname" || f.name == "Sheet name" { sh.name = f.text.clone() }
         if f.name == "Sheetfile" || f.name == "Sheet file" { sh.file = f.text.clone() }
     }
+    if s.child(list, OLD_FILE).is_some() { sh.own_file = s.value(list, OLD_FILE) }
     if s.child(list, "size") is .Some(z) { sh.size = s.point(z) }
     if s.child(list, "stroke") is .Some(k) { sh.edge = coord(s.value(k, "width")) }
     sh.no_sim = s.flag(list, "exclude_from_sim", false)
@@ -846,7 +879,8 @@ pub fn Screen.parse(file: str, text: str) -> Screen fails { BadSheet } {
     let s = Src { text: text.clone(), nodes, ids: Map.new(), version: 0 }
     s.version = number_or(s.value(0, "version"), 0)
     s.renumber()
-    for i in s.args(0) { if s.is(i, "rule_area") { s.looks = true } }
+    // A sheared symbol is found by its box, which the texts are part of.
+    for i in s.args(0) { if s.is(i, "rule_area") || (s.is(i, "symbol") && s.child(i, OLD_TURN).is_some()) { s.looks = true } }
     if !s.is(0, "kicad_sch") { fail BadSheet { file: file.clone(), at: 0 } }
     let out = Screen {
         file: file.clone(), id: s.value(0, "uuid"), version: number_or(s.value(0, "version"), 0),
@@ -965,20 +999,24 @@ priv fn area_outlines(sc: Screen) -> Vec<Vec<eeschema.schematic.Pt>> {
 fn Screen.body_corners(sc: Screen, si: u64, unit: u64) -> (Point, Point) {
     let y = sc.symbols[si]
     let has = false
-    let a = y.at
-    let b = y.at
+    let a = Point { x: 0, y: 0 }
+    let b = a
     if sc.parts.get_view(y.part) is .Some(part) {
         for q in part.extents {
-            if (q.unit == 0 || unit == 0 || q.unit == unit) && (q.style == 0 || y.style == 0 || q.style == y.style) {
-                for c in [Point { x: q.x0, y: q.y0 }, Point { x: q.x1, y: q.y1 }] {
-                    let p = y.place(c)
+            let (u, v, a_unit, a_style) = (measured_number(q.unit), measured_number(q.style), measured_number(unit), measured_number(y.style))
+            if (u == 0 || a_unit == 0 || u == a_unit) && (v == 0 || a_style == 0 || v == a_style) {
+                for p in [Point { x: q.x0, y: q.y0 }, Point { x: q.x1, y: q.y1 }] {
                     if !has { a = p; b = p; has = true }
                     else { a = Point { x: std.num.min(a.x, p.x), y: std.num.min(a.y, p.y) }; b = Point { x: std.num.max(b.x, p.x), y: std.num.max(b.y, p.y) } }
                 }
             }
         }
     }
-    (a, b)
+    if !has { return (y.at, y.at) }
+    // KiCad turns the two corners of the whole box, which of a sheared symbol are not those of all it covers. In the
+    // library y goes up, so its upper left corner is the lower x and the higher y.
+    let (p, q) = (y.place(Point { x: a.x, y: b.y }), y.place(Point { x: b.x, y: a.y }))
+    (Point { x: std.num.min(p.x, q.x), y: std.num.min(p.y, q.y) }, Point { x: std.num.max(p.x, q.x), y: std.num.max(p.y, q.y) })
 }
 
 /// Marks a symbol with what the rule areas its box touches leave out.
@@ -1193,7 +1231,7 @@ pub fn lookup_project(stem: str, project_text: str) -> str {
 fn Screen.resolve_children(mut s: Screen, root: str, settings: Settings) needs { std.sys.Fs } {
     let project = lookup_project(sheet_project(root), settings.project_text)
     for i in 0..s.sheets.len() {
-        s.sheets[i].resolved = child_file(s.file, sheet_name_for_lookup_in(s.sheets[i].file, project, settings.text_vars, root, settings.world))
+        s.sheets[i].resolved = child_file(s.file, sheet_name_for_lookup_in(if s.sheets[i].own_file.is_empty() { s.sheets[i].file.clone() } else { s.sheets[i].own_file.clone() }, project, settings.text_vars, root, settings.world))
     }
 }
 
@@ -1268,7 +1306,7 @@ fn root_sheet(path: str, settings: Settings) -> RootSheet needs { std.sys.Fs } {
     if file.ends_with(".sch") {
         // KiCad keeps the whole path of such a root.
         let here = (try std.sys.Fs.read_link("/proc/self/cwd")).ok() ?? ""
-        return RootSheet { name: "Root", file: if path.starts_with("/") || here.is_empty() { path.clone() } else { kicad_sexpr.normalize_file(kicad_sexpr.join_file(here, path)) } }
+        return RootSheet { name: "Root", file: if path.starts_with("/") || here.is_empty() { path.clone() } else { kicad_sexpr.normalize_file(kicad_sexpr.join_file(here, path)) }, projectless: !(std.sys.Fs.exists("${sheet_stem(path)}.kicad_pro") ?? false) }
     }
     let stem = sheet_stem(file)
     let text = (try std.sys.Fs.read_text("${sheet_stem(path)}.kicad_pro")).ok()

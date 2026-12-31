@@ -107,6 +107,41 @@ fn as_png(move d: Vec<u8>) -> Vec<u8> {
     out.view_of().to_vec()
 }
 
+/// The file of a picture as KiCad's loader takes it, or nothing where it finds no picture in it. A part of a PNG that is
+/// damaged counts for nothing when the picture can do without it, and spoils it otherwise. Kinds other than PNG, JPEG and
+/// BMP come back as they are.
+pub fn picture_taken(d: [u8]) -> Option<Vec<u8>> {
+    if d.len() > 4 && (d[0] == 'B' && d[1] == 'M' || is_jpeg(d)) {
+        if is_jpeg(d) { let _ = read_jpeg(d, false) catch { _ => return .None } } else if read_bmp(d).is_none() { return .None }
+        return .Some(d.to_vec())
+    }
+    if other_picture(d) { return .Some(d.to_vec()) }
+    if d.len() < 33 || png_be32(d, 0) != 0x89504E47 || png_be32(d, 4) != 0x0D0A1A0A || png_be32(d, 12) != 0x49484452 { return .None }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(d[0..8])
+    let i: u64 = 8
+    loop {
+        if i + 12 > d.len() { return .None }
+        let n = png_be32(d, i)
+        if i + 12 + n > d.len() { return .None }
+        let good = std.hash.crc32(d[i + 4..i + 8 + n]).to_u64() == png_be32(d, i + 8 + n)
+        // A name that starts with a capital says that the picture needs this part.
+        if !good && d[i + 4] < 'a' { return .None }
+        if good { out.push_bytes(d[i..i + 12 + n]) }
+        if png_be32(d, i + 4) == 0x49454E44 { break }
+        i += 12 + n
+    }
+    let file = out.into_vec()
+    if d[28] == 0 { let _ = read_png(file) catch { _ => return .None } }
+    .Some(file)
+}
+
+/// Whether a file starts as a picture of one of the other kinds that KiCad's loader knows by their start.
+fn other_picture(d: [u8]) -> bool {
+    if d.len() < 8 { return false }
+    d[0] == 'G' && d[1] == 'I' && d[2] == 'F' && d[3] == '8' || d[0] == 'I' && d[1] == 'I' && d[2] == 42 && d[3] == 0 || d[0] == 'M' && d[1] == 'M' && d[2] == 0 && d[3] == 42
+}
+
 /// The pixels of a PNG file without interlacing.
 pub fn read_png(d: [u8]) -> Pixels fails { Unsupported } {
     if is_jpeg(d) { return read_jpeg(d, false)? }

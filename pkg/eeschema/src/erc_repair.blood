@@ -356,11 +356,13 @@ fn LibPart.hides_outside(part: LibPart) -> bool {
 }
 
 priv fn in_boxes(boxes: [LibBox], unit: u64, style: u64, p: Point) -> bool {
+    let (own_unit, own_style) = (measured_number(unit), measured_number(style))
     let some = false
     let lo = p
     let hi = p
     for b in boxes {
-        if b.hidden || (b.unit != 0 && b.unit != unit) || (b.style != 0 && b.style != style) { continue }
+        let (u, v) = (measured_number(b.unit), measured_number(b.style))
+        if b.hidden || (u != 0 && own_unit != 0 && u != own_unit) || (v != 0 && own_style != 0 && v != own_style) { continue }
         lo = Point { x: if some { std.num.min(lo.x, b.x0) } else { b.x0 }, y: if some { std.num.min(lo.y, b.y0) } else { b.y0 } }
         hi = Point { x: if some { std.num.max(hi.x, b.x1) } else { b.x1 }, y: if some { std.num.max(hi.y, b.y1) } else { b.y1 } }
         some = true
@@ -395,6 +397,12 @@ priv fn with_own_fields(text: str, fields: Vec<Field>) -> str {
 /// How far KiCad's box of a bus entry reaches past its ends: one and a half default pens and a unit.
 priv const ENTRY_REACH: i64 = 228700
 
+/// Whether KiCad's whole numbers cannot undo how a symbol lies: every point then counts as the middle of its library
+/// symbol where KiCad asks what is connected there. Only a sheared one of an old schematic can be so.
+fn RawSymbol.halved(y: RawSymbol) -> bool {
+    if y.old_turn is .Some(m) { let whole = m[0] * m[3] - m[1] * m[2]; whole == 2 || whole == -2 } else { false }
+}
+
 /// Adds the junctions a file from before `CURRENT_VERSION` only implies (`old`) and splits the wires under them,
 /// then drops the junctions that join nothing and merges collinear wires.
 pub fn Screen.repair(mut s: Screen, old: bool) {
@@ -413,8 +421,12 @@ priv fn Screen.repairing(mut s: Screen, old: bool) -> (Lines, Map<Point, Spot>, 
     let spots: Map<Point, Spot> = Map.new()
     let points: Vec<Point> = []
     let ruler = eeschema.text_ruler.Ruler {}
+    // The boxes of symbols that KiCad takes for connected all over.
+    let everywhere: Vec<(Point, Point)> = []
     for n in 0..s.symbols.len() {
         let y = s.symbols[n]
+        let halved = y.halved()
+        let middle = false
         let box: Option<(Point, Point)> = .None
         let .Some(part) = s.parts.get_view(y.part) else { continue }
         let sym_pts: Set<Point> = Set.new()
@@ -425,16 +437,22 @@ priv fn Screen.repairing(mut s: Screen, old: bool) -> (Lines, Map<Point, Spot>, 
             let pt = y.place(p.at)
             // A pin of type "unconnected" is a point to look at, but no direction of its own.
             let etype = if alternate(p, alts.lookup(p.number) ?? "") is .Some(a) { a.etype } else { p.etype }
-            // KiCad looks symbols up by their box, so a hidden pin outside it is missed.
+            // KiCad looks symbols up by their box, so a hidden pin outside it is missed. The box of a sheared symbol
+            // is laid through two turned corners and can leave out any pin.
             let missed = false
-            if p.hidden && !in_boxes(part.boxes, y.unit, y.style, p.at) {
+            if y.old_turn.is_some() || (p.hidden && !in_boxes(part.boxes, y.unit, y.style, p.at)) {
                 let b = box ?? s.symbol_box(n, mut ruler)
                 box = .Some(b)
                 missed = pt.x < b.0.x || pt.x > b.1.x || pt.y < b.0.y || pt.y > b.1.y
             }
-            if etype == PinType.NoConnect || missed { spot(mut spots, mut points, pt, Spot {}); continue }
+            if etype == PinType.NoConnect || missed || halved {
+                if halved && etype != PinType.NoConnect && p.at.x == 0 && p.at.y == 0 { middle = true }
+                spot(mut spots, mut points, pt, Spot {})
+                continue
+            }
             if sym_pts.insert(pt) { spot(mut spots, mut points, pt, Spot { pins: 1 }) }
         }
+        if middle { everywhere.push(box ?? s.symbol_box(n, mut ruler)) }
     }
     for c in s.sheets {
         let seen: Set<Point> = Set.new()
@@ -470,6 +488,7 @@ priv fn Screen.repairing(mut s: Screen, old: bool) -> (Lines, Map<Point, Spot>, 
         let y1 = std.num.max(m.at.y, m.end.y) + ENTRY_REACH
         for p in points { if p.x >= x0 && p.x <= x1 && p.y >= y0 && p.y <= y1 { spot(mut spots, mut none, p, Spot { near: 1 }) } }
     }
+    for b in everywhere { for p in points { if p.x >= b.0.x && p.x <= b.1.x && p.y >= b.0.y && p.y <= b.1.y { spot(mut spots, mut none, p, Spot { pins: 1 }) } } }
     if old {
         let needed: Vec<Point> = []
         for p in points {

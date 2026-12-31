@@ -33,6 +33,13 @@ priv fn picture_dots(b: [u8]) -> Dots {
         }
         return none
     }
+    // wxWidgets keeps whole dots per centimetre of a BMP.
+    if b.len() >= 54 && b[0] == 'B' && b[1] == 'M' {
+        let dots = (b[38].to_u64() | b[39].to_u64() << 8 | b[40].to_u64() << 16 | b[41].to_u64() << 24) / 100
+        if dots < 2 || dots > 20000000 { return none }
+        let v = nearest(dots.to_f64() * 2.54).to_f64()
+        return Dots { now: v, old: v }
+    }
     // A JPEG says it in its first part.
     if b.len() > 18 && big(b, 0, 4) == 0xffd8ffe0 && big(b, 6, 4) == 0x4a464946 {
         let dots = big(b, 14, 2)

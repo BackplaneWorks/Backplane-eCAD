@@ -209,12 +209,7 @@ fn Plotter.symbol_room(mut p: Plotter, x: kicad_sexpr.Tree, model: eeschema.erc.
     for k in p.spots_of(id) {
         let s = p.placed(x, k, model)?
         if !bare { return s.box ?? box_of(s.at, s.at) }
-        let out = s.turn.box(Box { x: -50800, y: -50800, w: 101600, h: 101600 }, s.at)
-        for f in s.fields {
-            let one = f.clone()
-            out = out.join(p.field_box(one, s))
-        }
-        return out
+        return p.around_fields(s.turn.box(Box { x: -50800, y: -50800, w: 101600, h: 101600 }, s.at), s)?
     }
     fail Unsupported { what: "symbol id" }
 }
@@ -351,8 +346,10 @@ fn Plotter.loaded(mut p: Plotter, root: kicad_sexpr.Tree, model: eeschema.erc.Mo
         if kind == "group" { groups.push(x.clone()) } else if p.item_room(p.seen(x), model, true, false)? is .Some(r) { let _ = t.put(x, r) }
     }
     let legacy = root.value("generator", 0) == OLD_SHEET
+    p.from_sch = legacy
     if !legacy { p.symbols_again(mut t, model)? }
     p.bare = false
+    if p.as_read { p.early = false; p.loading = false; return t }
     for i in t.shelf.items() {
         if !p.faces { break }
         if !names_font(t.items[i]) { continue }
