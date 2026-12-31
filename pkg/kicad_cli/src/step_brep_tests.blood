@@ -178,3 +178,196 @@ test "BREP tangential spline traces use the shared corner only within tolerance"
     assert !cusp(a,true,cusp_rib(1.6e-8,0.5),true,v)
     assert !cusp(a,true,a,true,v)
 }
+
+test "BREP a spline that goes past its corner is cut at the corner" {
+    let told = """
+DATA;
+#1=CARTESIAN_POINT('',(0.,0.,0.));
+#2=CARTESIAN_POINT('',(0.,0.,1.));
+#3=VERTEX_POINT('',#1);
+#4=VERTEX_POINT('',#2);
+#5=CARTESIAN_POINT('',(0.,0.,-0.0000004));
+#6=CARTESIAN_POINT('',(0.,0.,1.0000004));
+#7=B_SPLINE_CURVE_WITH_KNOTS('',1,(#5,#6),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.);
+#8=EDGE_CURVE('',#3,#4,#7,.T.);
+#9=B_SPLINE_CURVE_WITH_KNOTS('',1,(#1,#2),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.);
+#10=EDGE_CURVE('',#3,#4,#9,.T.);
+ENDSEC;
+"""
+    let d = Drawing { r: records(told), w: kicad_cli.brep.BrepWriter {} }
+    let r = d.ribs[d.rib(8)?]
+    assert std.f64.abs(r.line.at(r.from)[2]) < 1e-10
+    assert std.f64.abs(r.line.at(r.to)[2] - 1.0) < 1e-10
+    assert r.off == 1e-7
+    // One that ends in its corners keeps its own ends to the last bit.
+    let whole = d.ribs[d.rib(10)?]
+    assert whole.from == 0.0
+    assert whole.to == 1.0
+}
+
+test "BREP a loop of a few nanometres is run straight across, a real corner stays" {
+    let floor = Skin { kind: 1, f: Frame { at: [0.0, 0.0, 0.0], x: [1.0, 0.0, 0.0], y: [0.0, 1.0, 0.0], z: [0.0, 0.0, 1.0] } }
+    let at: Vec<(f64, f64)> = []
+    for i in 0..33 { at.push((0.0, i.to_f64() * 1e-6)) }
+    // Three samples back by 1.5 nm each, then off to the side.
+    for i in 1..4 { at.push((0.0, 32e-6 - i.to_f64() * 1.5e-6)) }
+    for i in 1..30 { at.push((i.to_f64() * 1e-3, 32e-6)) }
+    let calm: Vec<bool> = Vec.filled(at.len(), false)
+    straighten_loops(floor, mut at, mut calm)
+    for i in 1..at.len() { assert at[i].1 >= at[i - 1].1 && at[i].0 >= at[i - 1].0 }
+    assert calm[32] && !calm[2] && !calm[60]
+    // A loop that comes back past the corner where the edge begins.
+    let first: Vec<(f64, f64)> = []
+    for i in 0..33 { first.push((0.0, i.to_f64() * 3e-7)) }
+    for i in 1..7 { first.push((i.to_f64() * 1e-6, 96e-7 - i.to_f64() * 2e-6)) }
+    for i in 1..40 { first.push((6e-6 + i.to_f64() * 1e-6, -24e-7 + i.to_f64() * 1e-6)) }
+    let beside: Vec<bool> = Vec.filled(first.len(), false)
+    straighten_loops(floor, mut first, mut beside)
+    assert first[0] == (0.0, 0.0)
+    for i in 1..first.len() { assert first[i].1 >= first[i - 1].1 && first[i].0 >= first[i - 1].0 }
+    let sharp: Vec<(f64, f64)> = []
+    for i in 0..33 { sharp.push((0.0, i.to_f64() * 1e-2)) }
+    for i in 1..33 { sharp.push((i.to_f64() * 1e-3, 0.32 - i.to_f64() * 1e-2)) }
+    let was = sharp.clone()
+    let none: Vec<bool> = Vec.filled(sharp.len(), false)
+    straighten_loops(floor, mut sharp, mut none)
+    assert sharp == was
+    assert !none.contains(true)
+}
+
+test "BREP a straight edge stays on its line when its corners lie beside it" {
+    let told = """
+DATA;
+#1=CARTESIAN_POINT('',(0.,0.,0.005));
+#2=CARTESIAN_POINT('',(2.,0.,0.));
+#3=VERTEX_POINT('',#1);
+#4=VERTEX_POINT('',#2);
+#5=CARTESIAN_POINT('',(1.,0.,0.));
+#6=DIRECTION('',(-1.,0.,0.));
+#7=VECTOR('',#6,1.);
+#8=LINE('',#5,#7);
+#9=EDGE_CURVE('',#3,#4,#8,.T.);
+ENDSEC;
+"""
+    let d = Drawing { r: records(told), w: kicad_cli.brep.BrepWriter {} }
+    let r = d.ribs[d.rib(9)?]
+    assert far3(r.line.at(r.from), [0.0, 0.0, 0.0]) < 1e-12
+    assert far3(r.line.at(r.to), [2.0, 0.0, 0.0]) < 1e-12
+    assert std.f64.abs(r.off - 0.00505) < 1e-9
+}
+
+test "BREP a seam stays off the part of an outline that goes back over itself" {
+    assert folds([0.0, 0.3, 0.6, 1.0], 1.0).is_empty()
+    assert folds([1.0, 0.6, 0.3, 0.0], 1.0).is_empty()
+    // Back past its first corner at the end: 0.93 to 1.0 comes twice, and so does 0.0 on the next round.
+    let back = folds([0.0, -0.07, 0.2, 0.5, 1.0], 1.0)
+    assert !clear_seam(back, 0.0, 1.0) && !clear_seam(back, 0.95, 1.0)
+    assert clear_seam(back, 0.2, 1.0) && clear_seam(back, 0.5, 1.0)
+    let down = folds([1.0, 1.07, 0.8, 0.5, 0.0], 1.0)
+    assert !clear_seam(down, 0.0, 1.0) && !clear_seam(down, 0.05, 1.0)
+    assert clear_seam(down, 0.5, 1.0) && clear_seam(down, 0.8, 1.0)
+}
+
+test "BREP a stub of a few nanometres at the end of an edge is passed by" {
+    let floor = Skin { kind: 1, f: Frame { at: [0.0, 0.0, 0.0], x: [1.0, 0.0, 0.0], y: [0.0, 1.0, 0.0], z: [0.0, 0.0, 1.0] } }
+    for (stub, passed) in [(14e-6f64, true), (14e-4, false)] {
+        for back in [false, true] {
+            let at: Vec<(f64, f64)> = []
+            for i in 0..9 { at.push((0.0, stub * i.to_f64() / 8.0)) }
+            for i in 1..57 { at.push((stub * i.to_f64(), stub * (1.0 + i.to_f64()))) }
+            if back { at.reverse() }
+            let was = at.clone()
+            let calm: Vec<bool> = Vec.filled(at.len(), false)
+            straighten_stubs(floor, mut at, mut calm)
+            assert at[0] == was[0] && at[64] == was[64]
+            assert (at != was) == passed
+            if back { at.reverse() }
+            // Without the stub it goes to the side from its first step.
+            assert (at[1].0 > at[0].0) == passed
+        }
+    }
+}
+
+test "BREP a seam uses a corner right beside it instead of cutting a sliver off the edge" {
+    // The lead of a coil: its corner is 12 nm from where the surface closes.
+    assert as_good_as(0.9999976, 0.0, 1.0) && as_good_as(0.0, 0.9999976, 1.0)
+    assert as_good_as(0.25, 0.25, 1.0)
+    assert !as_good_as(0.9995, 0.0, 1.0) && !as_good_as(0.5, 0.0, 1.0)
+}
+
+test "BREP the ends of a straight way lose what rounding adds, and nothing more" {
+    let turn = 6.283185307179586f64
+    let can = Skin { kind: 2, f: Frame { at: [0.0, 0.0, 0.0], x: [1.0, 0.0, 0.0], y: [0.0, 1.0, 0.0], z: [0.0, 0.0, 1.0] }, a: 2.0 }
+    let (a, b) = even_ends(can, (-2.66e-12, 0.0), (1.24e-15, -0.774))
+    assert a == (0.0, 0.0) && b == (0.0, -0.774)
+    let (c, d) = even_ends(can, (turn + 3e-12, 1.5), (turn, 1.5 + 2e-13))
+    assert c == (turn, 1.5) && d == (turn, 1.5)
+    let (e, f) = even_ends(can, (1e-6, 0.25), (turn - 1e-6, 0.25 + 1e-6))
+    assert e == (1e-6, 0.25) && f == (turn - 1e-6, 0.25 + 1e-6)
+    // On a wide surface the same angle is a way that counts.
+    let (g, h) = even_ends(Skin { a: 2000.0, ..can }, (-9e-10, 0.0), (0.0, 1.0))
+    assert g == (-9e-10, 0.0) && h == (0.0, 1.0)
+}
+
+priv fn straight_way(p: (f64, f64), q: (f64, f64)) -> Trail {
+    Trail { straight: true, poles: [p, q], knots: [0.0, 1.0], mults: [2, 2], off: 0.0, start: p, next: p, end: q, last: q }
+}
+
+test "BREP an edge that ends right beside a seam is made to end on it" {
+    let turn = 6.283185307179586f64
+    let can = Skin { kind: 2, f: Frame { at: [0.0, 0.0, 0.0], x: [1.0, 0.0, 0.0], y: [0.0, 1.0, 0.0], z: [0.0, 0.0, 1.0] }, a: 2.0 }
+    for off in [1e-5f64, 0.01] {
+        let d = Drawing { r: records(""), w: kicad_cli.brep.BrepWriter {} }
+        for _ in 0..3u64 { d.ribs.push(cusp_rib(0.0, 0.0)) }
+        let low = straight_way((0.0, 0.0), (turn, 0.0))
+        let up = straight_way((0.0, 0.0), (0.0, 3.0))
+        let high = straight_way((off, 3.0), (turn + off, 3.0))
+        let ring = Ring { paces: [Pace { rib: 0, ahead: true }, Pace { rib: 1, ahead: true }, Pace { rib: 2, ahead: false }, Pace { rib: 1, ahead: false }],
+            way: [(low, 0.0, 0.0), (up.clone(), turn, 0.0), (high, 0.0, 0.0), (up, 0.0, 0.0)], box: [0.0, turn, 0.0, 3.0], wind: (0, 0) }
+        d.end_on_seam(can, mut ring)
+        let t = ring.way[2].0.clone()
+        if off < 1e-3 {
+            assert t.start == (0.0, 3.0) && t.end == (turn, 3.0) && t.poles[0] == t.start && t.poles[1] == t.end
+            assert d.ribs[2].off > 1.9e-5
+        } else { assert t.start == (off, 3.0) && t.end == (turn + off, 3.0) }
+        assert ring.way[0].0.start == (0.0, 0.0) && ring.way[1].0.end == (0.0, 3.0)
+    }
+}
+
+test "BREP a curve whose knots go on past its ends is cut there and keeps its shape" {
+    let points: [[f64; 3]] = [[0.0, 0.0, 0.0], [1.0, 3.0, 0.0], [4.0, 2.0, 1.0], [5.0, -1.0, 0.0], [7.0, 0.0, 2.0], [8.0, 2.0, 1.0]]
+    let lists: [[f64; 6]] = [[1.0, 1.0, 1.0, 1.0, 1.0, 1.0], [1.0, 2.0, 0.5, 1.0, 3.0, 1.0]]
+    for weights in lists {
+        let was = Spline { degree: 3, points: points.to_vec(), weights: weights.to_vec(), mults: [1, 1, 2, 1, 1, 2, 1, 1], knots: [-3.0, -1.0, 0.0, 1.0, 2.5, 4.0, 5.0, 7.0] }
+        let before = was.flat_knots()
+        let (now, knots) = (was.clone(), before.clone())
+        let (from, to) = (before[3], before[6])
+        ended_at_its_poles(mut now, mut knots)
+        assert knots[0] == from && knots[3] == from && knots[knots.len() - 1] == to && knots.len() == now.points.len() + 4
+        assert now.mults[0] == 4 && now.mults[now.mults.len() - 1] == 4 && now.flat_knots() == knots && now.even() == was.even()
+        for i in 0..21u64 {
+            let t = from + (to - from) * i.to_f64() / 20.0
+            assert far3(was.at(before.view_of(), t), now.at(knots.view_of(), t)) < 1e-12
+        }
+        let (same, still) = (now.clone(), knots.clone())
+        ended_at_its_poles(mut same, mut still)
+        assert same.points.len() == now.points.len() && still == knots
+    }
+}
+
+test "BREP a way that turns back stays within the reversal and never goes back itself" {
+    let was: Vec<(f64, f64)> = []
+    for i in 0..257u64 {
+        let x = i.to_f64()
+        // On at 2 a sample, 4 back over four samples, then on again.
+        was.push((if i < 100 { x * 2.0 } else if i < 104 { 198.0 - (x - 99.0) } else { 194.0 + (x - 103.0) * 2.0 }, 0.0))
+    }
+    let now = was.clone()
+    assert straighten_fold(mut now, true)
+    let far = 0.0f64
+    for i in 0..257u64 {
+        if i > 0 { assert now[i].0 > now[i - 1].0 }
+        far = std.num.max(far, std.f64.abs(now[i].0 - was[i].0))
+    }
+    assert far < 2.7
+}

@@ -507,7 +507,7 @@ priv fn slope(at: [(f64, f64)], i: u64, step: f64) -> (f64, f64) {
 }
 
 /// A projection on a spline boundary can briefly trace the same edge
-/// backwards. Interpolate over a single small reversal without moving
+/// backwards. Hold at the middle of a single small reversal without moving
 /// either endpoint. Keep the original projection for curved paths.
 priv fn straighten_fold(mut at: Vec<(f64, f64)>, u: bool) -> bool {
     let n = at.len() - 1
@@ -539,11 +539,149 @@ priv fn straighten_fold(mut at: Vec<(f64, f64)>, u: bool) -> bool {
         span = (if u { at[hi].0 } else { at[hi].1 }) - start
     }
     if span * delta <= 0.0 { return false }
+    // Where it turns back it waits at the middle of that, so it is never farther off than half the reversal. A little of
+    // the straight way keeps it going.
+    let runs: Vec<(f64, u64)> = []
     for i in lo + 1..hi {
-        let t = start + span * (i - lo).to_f64() / (hi - lo).to_f64()
-        if u { at[i].0 = t } else { at[i].1 = t }
+        runs.push((if u { at[i].0 } else { at[i].1 }, 1))
+        while runs.len() > 1 && (runs[runs.len() - 1].0 - runs[runs.len() - 2].0) * delta <= 0.0 {
+            let (p, q) = (runs[runs.len() - 2], runs[runs.len() - 1])
+            runs.truncate(runs.len() - 2)
+            runs.push(((p.0 * p.1.to_f64() + q.0 * q.1.to_f64()) / (p.1 + q.1).to_f64(), p.1 + q.1))
+        }
     }
+    let i = lo + 1
+    for (mean, count) in runs { for _ in 0..count {
+        let straight = start + span * (i - lo).to_f64() / (hi - lo).to_f64()
+        let held = if (mean - start) * delta <= 0.0 { start } else if (start + span - mean) * delta <= 0.0 { start + span } else { mean }
+        let t = held * 0.9 + straight * 0.1
+        if u { at[i].0 = t } else { at[i].1 = t }
+        i += 1
+    } }
     true
+}
+
+/// Some models have a curve that turns back on itself for a few nanometres and crosses its own way there. The samples of
+/// such a loop go straight on to where it has come round. `calm` tells those beside it, whose slopes must stay small too.
+fn straighten_loops(s: Skin, mut at: Vec<(f64, f64)>, mut calm: Vec<bool>) {
+    let n = at.len() - 1
+    let i: u64 = 1
+    let places: Vec<[f64; 3]> = []
+    for p in at { places.push(s.at(p.0, p.1)) }
+    while i < n {
+        let ahead = plus(places[i], places[i - 1], -1.0)
+        if dot3(ahead, plus(places[i + 1], places[i], -1.0)) >= 0.0 { i += 1; continue }
+        let way = unit3(ahead)
+        let along: Vec<f64> = []
+        for p in places { along.push(dot3(plus(p, places[i], -1.0), way)) }
+        // The farthest back it goes, then the last place before the loop that is behind that.
+        let hi = i + 1
+        while hi < n && hi < i + n / 8 && along[hi + 1] < along[hi] { hi += 1 }
+        let lo = i - 1
+        while lo > 0 && along[lo] >= along[hi] { lo -= 1 }
+        // It can go back past the corner it began at. Then the way is straight until it is beyond that again.
+        while lo == 0 && hi < n && along[hi] <= along[0] { hi += 1 }
+        let small = along[hi] > -5e-5 && along[lo] < along[hi]
+        for k in lo..hi + 1 { if far3(plus(places[k], times(way, along[k]), -1.0), places[i]) > 5e-5 { small = false } }
+        if !small { i = hi; continue }
+        for k in lo + 1..hi {
+            let t = (k - lo).to_f64() / (hi - lo).to_f64()
+            at[k] = (at[lo].0 + (at[hi].0 - at[lo].0) * t, at[lo].1 + (at[hi].1 - at[lo].1) * t)
+        }
+        for k in (if lo > 2 { lo - 2 } else { 0 })..std.num.min(hi + 3, n + 1) { calm[k] = true }
+        i = hi + 1
+    }
+}
+
+/// An edge can also begin or end with a stub of a few nanometres before it turns off to where it goes. The bend is as good
+/// as at the corner then, and the samples go straight past it.
+fn straighten_stubs(s: Skin, mut at: Vec<(f64, f64)>, mut calm: Vec<bool>) {
+    let n = at.len() - 1
+    for back in [false, true] {
+        let places: Vec<[f64; 3]> = []
+        for k in 0..n / 2 + 1 { let p = at[if back { n - k } else { k }]; places.push(s.at(p.0, p.1)) }
+        let bend: u64 = 0
+        for k in 1..places.len() - 1 {
+            if far3(places[k], places[0]) > 5e-5 { break }
+            let (one, two) = (plus(places[k], places[0], -1.0), plus(places[k + 1], places[k], -1.0))
+            let size = std.f64.sqrt(dot3(one, one) * dot3(two, two))
+            if size > 0.0 && dot3(one, two) < 0.95 * size { bend = k; break }
+        }
+        if bend == 0 { continue }
+        let far = far3(places[bend], places[0])
+        let hi = bend + 1
+        while hi + 1 < places.len() && far3(places[hi], places[0]) < 4.0 * far { hi += 1 }
+        let (p, q) = (at[if back { n } else { 0 }], at[if back { n - hi } else { hi }])
+        for k in 0..hi + 3 {
+            if k > n { break }
+            let i = if back { n - k } else { k }
+            calm[i] = true
+            if k == 0 || k >= hi { continue }
+            let t = k.to_f64() / hi.to_f64()
+            at[i] = (p.0 + (q.0 - p.0) * t, p.1 + (q.1 - p.1) * t)
+        }
+    }
+}
+
+/// Between two samples a curve with a sharp bend can be far from the line through them. Those spans get points of their own,
+/// joined by straight pieces. `far` is how far each span is off its edge. How far the whole is then.
+priv fn finer(s: Skin, r: Rib, at: [(f64, f64)], far: [f64], mut poles: Vec<(f64, f64)>, mut knots: Vec<f64>, mut mults: Vec<u64>) -> f64 {
+    let n = at.len() - 1
+    let pieces: u64 = 32
+    let turns = s.turns()
+    let step = (r.to - r.from) / n.to_f64()
+    let (new_poles, new_knots, new_mults, worst): (Vec<(f64, f64)>, Vec<f64>, Vec<u64>, f64) = ([at[0]], [knots[0]], [4], 0.0)
+    let cut = false
+    for i in 0..n {
+        let split = false
+        // An edge can lie off its surface in the model. That much stays.
+        let base = std.num.max(far3(s.at(at[i].0, at[i].1), r.line.at(knots[i])), far3(s.at(at[i + 1].0, at[i + 1].1), r.line.at(knots[i + 1])))
+        worst = std.num.max(worst, base)
+        if far[i] - base > 2e-5 {
+            let more: Vec<(f64, f64)> = [at[i]]
+            let miss = 0.0f64
+            for j in 1..pieces + 1 {
+                let last = more[j - 1]
+                let q = at[i + 1]
+                if j < pieces {
+                    q = s.of(r.line.at(knots[i] + step * j.to_f64() / pieces.to_f64()), .Some(last))
+                    q = (to_turn(q.0, last.0, turns.0), to_turn(q.1, last.1, turns.1))
+                }
+                more.push(q)
+                miss = std.num.max(miss, far3(s.at(q.0, q.1), r.line.at(knots[i] + step * j.to_f64() / pieces.to_f64())))
+                let half = s.at((last.0 + q.0) * 0.5, (last.1 + q.1) * 0.5)
+                miss = std.num.max(miss, far3(half, r.line.at(knots[i] + step * (j.to_f64() - 0.5) / pieces.to_f64())))
+            }
+            // The nearest place can be on another turn of a coil. Then the span stays as it was.
+            if miss - base < (far[i] - base) * 0.5 {
+                split = true
+                worst = std.num.max(worst, miss)
+                if i > 0 && !cut { new_poles.push(at[i]); new_mults[new_mults.len() - 1] = 3 }
+                for j in 1..pieces + 1 {
+                    let (p, q) = (more[j - 1], more[j])
+                    new_poles.push((p.0 + (q.0 - p.0) / 3.0, p.1 + (q.1 - p.1) / 3.0))
+                    new_poles.push((p.0 + (q.0 - p.0) * 2.0 / 3.0, p.1 + (q.1 - p.1) * 2.0 / 3.0))
+                    new_poles.push(q)
+                    new_knots.push(if j == pieces { knots[i + 1] } else { knots[i] + step * j.to_f64() / pieces.to_f64() })
+                    new_mults.push(3)
+                }
+            }
+        }
+        if !split {
+            worst = std.num.max(worst, far[i])
+            new_poles.push(poles[2 * i + 1])
+            new_poles.push(poles[2 * i + 2])
+            new_knots.push(knots[i + 1])
+            new_mults.push(2)
+        }
+        cut = split
+    }
+    if !cut { new_poles.push(at[n]) }
+    new_mults[new_mults.len() - 1] = 4
+    poles = new_poles
+    knots = new_knots
+    mults = new_mults
+    worst
 }
 
 /// Keep each control point in the half interval next to its knot.
@@ -551,6 +689,24 @@ priv fn bounded_handle(a: f64, b: f64, c: f64, h: f64) -> f64 {
     let bound = std.num.min(std.f64.abs(b - a), std.f64.abs(c - b)) * 0.5
     if (c - a) * h <= 0.0 { return 0.0 }
     std.num.max(-bound, std.num.min(bound, h))
+}
+
+/// A place on a surface without the hair that rounding puts between it and the start of a turn.
+priv fn even_place(x: f64, turn: f64) -> f64 {
+    let whole = to_turn(0.0, x, turn)
+    if std.f64.abs(x - whole) < 1e-9 { whole } else { x }
+}
+
+/// The ends of a straight way without what rounding adds, less than a millionth of a micrometre. Open Cascade puts no
+/// triangles on a cone or cylinder whose seam starts a hair before the turn does, or leans by as little.
+priv fn even_ends(s: Skin, p: (f64, f64), q: (f64, f64)) -> ((f64, f64), (f64, f64)) {
+    let turns = s.turns()
+    let a = (even_place(p.0, turns.0), even_place(p.1, turns.1))
+    let b = (even_place(q.0, turns.0), even_place(q.1, turns.1))
+    if std.f64.abs(b.0 - a.0) < 1e-9 { b = (a.0, b.1) }
+    if std.f64.abs(b.1 - a.1) < 1e-9 { b = (b.0, a.1) }
+    if far3(s.at(a.0, a.1), s.at(p.0, p.1)) > 1e-9 || far3(s.at(b.0, b.1), s.at(q.0, q.1)) > 1e-9 { return (p, q) }
+    (a, b)
 }
 
 fn trail(s: Skin, r: Rib) -> Trail {
@@ -572,7 +728,8 @@ fn trail(s: Skin, r: Rib) -> Trail {
             let k = (i.to_f64() + 0.5) / 48.0
             off = std.num.max(off, far3(s.at(at[0].0 + (at[n].0 - at[0].0) * k, at[0].1 + (at[n].1 - at[0].1) * k), r.line.at(r.from + (r.to - r.from) * k)))
         }
-        return Trail { straight: true, poles: [at[0], at[n]], knots: [r.from, r.to], mults: [2, 2], off, start: at[0], next: at[1], end: at[n], last: at[n - 1] }
+        let (p, q) = even_ends(s, at[0], at[n])
+        return Trail { straight: true, poles: [p, q], knots: [r.from, r.to], mults: [2, 2], off, start: p, next: at[1], end: q, last: at[n - 1] }
     }
     // Long helices need samples per turn. With a fixed count the line
     // between samples can miss the cylinder by a fraction of a millimetre.
@@ -584,17 +741,20 @@ fn trail(s: Skin, r: Rib) -> Trail {
         step = (r.to - r.from) / n.to_f64()
         let limit_u = n == 256 && s.kind == 9 && straighten_fold(mut at, true)
         let limit_v = n == 256 && s.kind == 9 && straighten_fold(mut at, false)
+        let calm: Vec<bool> = Vec.filled(n + 1, false)
+        straighten_loops(s, mut at, mut calm)
+        straighten_stubs(s, mut at, mut calm)
         let poles: Vec<(f64, f64)> = []
         let (knots, mults): (Vec<f64>, Vec<u64>) = ([], [])
         for i in 0..n + 1 {
             let m = slope(at.view_of(), i, step)
             let (x, y) = (m.0 * step / 3.0, m.1 * step / 3.0)
-            if limit_u || limit_v {
+            if limit_u || limit_v || calm[i] {
                 let a = at[if i > 0 { i - 1 } else { 1 }]
                 let c = at[if i < n { i + 1 } else { n - 1 }]
                 let b = at[i]
-                if limit_u { x = bounded_handle(if i == 0 { 2.0 * b.0 - c.0 } else { a.0 }, b.0, if i == n { 2.0 * b.0 - a.0 } else { c.0 }, x) }
-                if limit_v { y = bounded_handle(if i == 0 { 2.0 * b.1 - c.1 } else { a.1 }, b.1, if i == n { 2.0 * b.1 - a.1 } else { c.1 }, y) }
+                if limit_u || calm[i] { x = bounded_handle(if i == 0 { 2.0 * b.0 - c.0 } else { a.0 }, b.0, if i == n { 2.0 * b.0 - a.0 } else { c.0 }, x) }
+                if limit_v || calm[i] { y = bounded_handle(if i == 0 { 2.0 * b.1 - c.1 } else { a.1 }, b.1, if i == n { 2.0 * b.1 - a.1 } else { c.1 }, y) }
             }
             if i > 0 { poles.push((at[i].0 - x, at[i].1 - y)) } else { poles.push(at[0]) }
             if i < n { poles.push((at[i].0 + x, at[i].1 + y)) } else { poles.push(at[n]) }
@@ -616,12 +776,15 @@ fn trail(s: Skin, r: Rib) -> Trail {
         }
         if extra < 1e-7 || n >= limit {
             // Curves with kinks are farther off between those spots.
-            for i in 0..n { for x in [0.15f64, 0.32, 0.68, 0.85] {
+            let far: Vec<f64> = Vec.filled(n, 0.0)
+            for i in 0..n { for x in [0.15f64, 0.32, 0.5, 0.68, 0.85] {
                 let (a, b, c, d) = (at[i], poles[2 * i + 1], poles[2 * i + 2], at[i + 1])
                 let y = 1.0 - x
                 let (p, q, r2, t) = (y * y * y, 3.0 * y * y * x, 3.0 * y * x * x, x * x * x)
-                off = std.num.max(off, far3(s.at(a.0 * p + b.0 * q + c.0 * r2 + d.0 * t, a.1 * p + b.1 * q + c.1 * r2 + d.1 * t), r.line.at(knots[i] + step * x)))
+                far[i] = std.num.max(far[i], far3(s.at(a.0 * p + b.0 * q + c.0 * r2 + d.0 * t, a.1 * p + b.1 * q + c.1 * r2 + d.1 * t), r.line.at(knots[i] + step * x)))
             } }
+            for f in far { off = std.num.max(off, f) }
+            if !limit_u && !limit_v { off = std.num.max(far3(s.at(at[n].0, at[n].1), r.line.at(r.to)), finer(s, r, at, far, mut poles, mut knots, mut mults)) }
             return Trail { straight: false, poles, knots, mults, off, start: at[0], next: at[1], end: at[n], last: at[n - 1] }
         }
     }
@@ -645,7 +808,8 @@ struct Drawing {
     /// Edges cut in two so that a seam can end on them, and whether one was just now.
     crossings: Map<u64, bool> = Map.new(),
     halves: Map<u64, (u64, u64)> = Map.new(), again: bool = false,
-    spots: Vec<([f64; 3], f64)> = [], joined: Map<u64, u64> = Map.new(), spot_at: Map<u64, u64> = Map.new(),
+    /// The corners of the shape, and where those were drawn that have moved.
+    spots: Vec<([f64; 3], f64)> = [], drawn: Map<u64, [f64; 3]> = Map.new(), joined: Map<u64, u64> = Map.new(), spot_at: Map<u64, u64> = Map.new(),
     /// What the shapes of a product consist of, and what it is made up of with the places of those.
     inside: Map<u64, Vec<u64>> = Map.new(), under: Map<u64, Vec<(u64, u64)>> = Map.new(), shape_of: Map<u64, u64> = Map.new(), made: Map<u64, u64> = Map.new()
 }
@@ -655,6 +819,24 @@ priv fn is_true(r: Records, p: Part) -> bool { r.text[p.from..p.to] == ".T." }
 fn Drawing.framed(d: Drawing, id: u64) -> Frame fails { NotDrawn } {
     let f = d.r.frame(id) ?? fail NotDrawn { why: "a place without axes" }
     Frame { at: times(f.at, d.mm), x: f.x, y: f.y, z: f.z }
+}
+
+/// Ends a curve whose knots go on past its ends at poles of its own. Open Cascade gets the area of a flat face wrong
+/// that such a curve goes round.
+priv fn ended_at_its_poles(mut c: Spline, mut knots: Vec<f64>) {
+    let (n, d) = (c.points.len(), c.degree)
+    if d == 0 || knots[0] == knots[d] && knots[n + d] == knots[n] { return }
+    let net: Vec<[f64; 4]> = []
+    for i in 0..n { let (p, w) = (c.points[i], c.weights[i]); net.push([p[0] * w, p[1] * w, p[2] * w, w]) }
+    let even = c.even()
+    let _ = full_knots(mut net, 1, mut knots, d)
+    let weight = c.weights[0]
+    c.points = []
+    c.weights = []
+    for q in net { c.points.push([q[0] / q[3], q[1] / q[3], q[2] / q[3]]); c.weights.push(if even { weight } else { q[3] }) }
+    c.knots = []
+    c.mults = []
+    for (t, times) in knot_counts(knots) { c.knots.push(t); c.mults.push(times) }
 }
 
 fn Drawing.stroke(d: Drawing, raw: u64, ends: Option<([f64; 3], [f64; 3])>) -> Stroke fails { NotDrawn } {
@@ -677,6 +859,7 @@ fn Drawing.stroke(d: Drawing, raw: u64, ends: Option<([f64; 3], [f64; 3])>) -> S
     for i in 0..s.points.len() { s.points[i] = times(s.points[i], d.mm) }
     let knots = s.flat_knots()
     if knots.len() != s.points.len() + s.degree + 1 { fail NotDrawn { why: "a spline whose knots don't fit" } }
+    ended_at_its_poles(mut s, mut knots)
     Stroke { kind: 7, f: Frame { at: [0.0, 0.0, 0.0], x: [1.0, 0.0, 0.0], y: [0.0, 1.0, 0.0], z: [0.0, 0.0, 1.0] }, c: s, knots }
 }
 
@@ -838,14 +1021,27 @@ fn Drawing.rib(mut d: Drawing, id: u64) -> u64 fails { NotDrawn } {
     let ahead = is_true(d.r, v[a[4]])
     let (p, q) = (d.spot(v[a[1]].id)?, d.spot(v[a[2]].id)?)
     if !ahead { let was = p; p = q; q = was }
-    let (from, to) = (d.spots[p].0, d.spots[q].0)
+    // Where the file has the corners, also when one was moved to meet another since.
+    let (from, to) = (d.drawn.lookup(p) ?? d.spots[p].0, d.drawn.lookup(q) ?? d.spots[q].0)
     let line = d.stroke(v[a[3]].id, .Some((from, to)))?
     let (s, e) = (0.0f64, 0.0f64)
     let short = false
     if line.kind == 1 {
         e = far3(from, to)
         short = p == q || e < 1e-7
-        if !short { line.f.at = from; line.f.z = unit3(plus(to, from, -1.0)) }
+        if !short {
+            let (at, way) = (line.f.at, line.f.z)
+            let (one, two) = (plus(at, way, dot3(plus(from, at, -1.0), way)), plus(at, way, dot3(plus(to, at, -1.0), way)))
+            let aside = std.num.max(far3(one, from), far3(two, to))
+            line.f.at = from
+            line.f.z = unit3(plus(to, from, -1.0))
+            // Corners a little beside their line don't move it. They only reach as far as that.
+            if aside > 1e-6 && aside < 0.5 && far3(one, two) > 1e-6 {
+                line.f.at = one
+                line.f.z = unit3(plus(two, one, -1.0))
+                e = far3(one, two)
+            }
+        }
     } else if line.kind == 7 {
         let (lo, hi) = line.ends()
         let eye = Sight { axis: .None, round: false }
@@ -856,13 +1052,18 @@ fn Drawing.rib(mut d: Drawing, id: u64) -> u64 fails { NotDrawn } {
         if s >= e && line.round() > 0.0 { if s == hi { s = lo } else if e == lo { e = hi } }
         if s > e && p != q { if line.twice() is .Some(on) { e += line.round(); line = on } }
         if p == q && s >= e { s = lo; e = hi }
+        // A curve that goes a little past its corner ends beside it, or it would cross the next edge there.
+        if p != q {
+            if far3(line.at(s), from) > 1e-7 { s = line.closing_in(eye, from, s).0 }
+            if far3(line.at(e), to) > 1e-7 { e = line.closing_in(eye, to, e).0 }
+        }
         if s >= e { fail NotDrawn { why: "a piece of a spline over its end" } }
     } else {
         s = angle_on(line.f, line.a, line.b, from)
         e = angle_on(line.f, line.a, line.b, to)
         if p == q || e <= s + 1e-9 { e += TURN }
     }
-    let off = std.num.max(1e-7, std.num.max(far3(line.at(s), from), far3(line.at(e), to)) * 1.01)
+    let off = std.num.max(1e-7, std.num.max(far3(line.at(s), d.spots[p].0), far3(line.at(e), d.spots[q].0)) * 1.01)
     d.rib_at.insert(id, d.ribs.len())
     d.ribs.push(Rib { line, from: s, to: e, a: p, b: q, ahead, off, short })
     d.ribs.len() - 1
@@ -901,6 +1102,7 @@ fn Drawing.outline(mut d: Drawing, bound: u64) -> Vec<(u64, bool)> fails { NotDr
         let apart = far3(d.spots[p].0, d.spots[q].0)
         if p != q && apart >= 0.001 && apart < wide {
             let middle = times(plus(d.spots[p].0, d.spots[q].0, 1.0), 0.5)
+            for k in [p, q] { if d.drawn.lookup(k).is_none() { d.drawn.insert(k, d.spots[k].0) } }
             d.spots[p] = (middle, std.num.max(d.spots[p].1, d.spots[q].1) + apart * 0.505)
             d.joined.insert(q, p)
         } else if p != q && apart < 0.001 {
@@ -1198,6 +1400,66 @@ priv fn begun_at(steps: [(u64, bool)], k: u64) -> Vec<(u64, bool)> {
     out
 }
 
+/// Lets the edges beside a seam end on it exactly. A corner a little off the seam is within its tolerance,
+/// but Open Cascade then calls the outline open.
+fn Drawing.end_on_seam(mut d: Drawing, s: Skin, mut ring: Ring) {
+    let turns = s.turns()
+    let n = ring.paces.len()
+    let uses: Map<u64, u64> = Map.new()
+    for p in ring.paces { if p.tip.is_none() { uses.insert(p.rib, (uses.lookup(p.rib) ?? 0) + 1) } }
+    for i in 0..n {
+        let seam = ring.paces[i].clone()
+        if seam.tip.is_some() || (uses.lookup(seam.rib) ?? 0) != 2 { continue }
+        let (line, lu, lv) = ring.way[i].clone()
+        for after in [true, false] {
+            let j = if after { (i + 1) % n } else { (i + n - 1) % n }
+            let edge = ring.paces[j].clone()
+            if edge.tip.is_some() || (uses.lookup(edge.rib) ?? 0) != 1 { continue }
+            let on = if seam.ahead == after { line.end } else { line.start }
+            let (t, u, v) = ring.way[j].clone()
+            let first = edge.ahead == after
+            let was = if first { t.start } else { t.end }
+            let to = (to_turn(on.0 + lu - u, was.0, turns.0), to_turn(on.1 + lv - v, was.1, turns.1))
+            let (du, dv) = (std.f64.abs(to.0 - was.0), std.f64.abs(to.1 - was.1))
+            if du + dv == 0.0 || du > std.num.max(turns.0 * 2e-5, 1e-9) || dv > std.num.max(turns.1 * 2e-5, 1e-9) { continue }
+            let far = far3(s.at(was.0, was.1), s.at(to.0, to.1))
+            if t.straight {
+                // All of it leans over, and the surface can be wider in the middle.
+                let still = if first { t.end } else { t.start }
+                for k in 1..48u64 {
+                    let w = k.to_f64() / 48.0
+                    far = std.num.max(far, far3(s.at(still.0 + (was.0 - still.0) * w, still.1 + (was.1 - still.1) * w), s.at(still.0 + (to.0 - still.0) * w, still.1 + (to.1 - still.1) * w)))
+                }
+            }
+            if first { t.start = to; t.poles[0] = to } else { t.end = to; t.poles[t.poles.len() - 1] = to }
+            t.off += far
+            if t.off * 1.1 > d.ribs[edge.rib].off { d.ribs[edge.rib].off = t.off * 1.1 }
+            ring.way[j] = (t, u, v)
+        }
+    }
+}
+
+/// Whether a corner is where a seam is to go. Cutting an edge right beside its own corner would leave a sliver of it,
+/// and Open Cascade then finds no triangles for the face. The seam reaches a corner this near within its tolerance.
+fn as_good_as(corner: f64, seam: f64, turn: f64) -> bool { std.f64.abs(to_turn(corner, seam, turn) - seam) <= turn * 1e-5 }
+
+/// Where a way round a surface goes back over itself, `turn` being once round. A seam there would cross it more than once.
+fn folds(path: [f64], turn: f64) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    if path.len() < 2 { return out }
+    let up = if path[path.len() - 1] >= path[0] { 1.0f64 } else { -1.0 }
+    let (top, low) = (path[0] * up, path[0] * up)
+    // Twice round, as a fold can begin before the first corner.
+    for round in 0..2u64 { for x in path {
+        let here = x * up + turn * round.to_f64()
+        if here < top { low = std.f64.min(low, here); continue }
+        if top - low > turn * 1e-4 { out.push(if up > 0.0 { (low, top) } else { (-top, -low) }) }
+        top = here
+        low = here
+    } }
+    out
+}
+
 /// Outlines that go round a surface joined by a seam, as OpenCASCADE wants them. None when an edge had to be cut for it:
 /// then all faces are drawn anew.
 fn Drawing.with_seam(mut d: Drawing, s: Skin, wound: [(Ring, Vec<(u64, bool)>)], holes: [Vec<(Trail, f64, f64)>], same: bool) -> Option<Vec<(u64, bool)>> fails { NotDrawn } {
@@ -1243,16 +1505,30 @@ fn Drawing.with_seam(mut d: Drawing, s: Skin, wound: [(Ring, Vec<(u64, bool)>)],
             } }
             spans.push((a, b))
         }
+        for (ring, _steps) in [low.clone(), high.clone()] {
+            let path: Vec<f64> = []
+            for m in 0..ring.way.len() {
+                let (t, u, v) = ring.way[m].clone()
+                if ring.paces[m].tip.is_some() { continue }
+                let poles = t.poles.clone()
+                if !ring.paces[m].ahead { poles.reverse() }
+                for p in poles { path.push(if along { p.0 + u } else { p.1 + v }) }
+            }
+            for f in folds(path, turn) { spans.push(f) }
+        }
     }
     let target = here[0].0
     if !clear_seam(spans, target, turn) {
         target = free_interval(spans, target, turn)
         for (x, _, _) in here { if clear_seam(spans, x, turn) { target = x; break } }
+        // Where the surface closes, as KiCad cuts it, is better than a place in between.
+        let own = if along { s.begin().0 } else { s.begin().1 }
+        if clear_seam(spans, own, turn) { target = own }
     }
     let avoid = !spans.is_empty() && clear_seam(spans, target, turn)
     for (x, y, i) in here { for (p, q, j) in there {
         if avoid && !clear_seam(spans, x, turn) { continue }
-        if std.f64.abs(to_turn(p, x, turn) - x) > turn * 1e-7 { continue }
+        if !as_good_as(p, x, turn) { continue }
         let other = if along { turns.1 } else { turns.0 }
         let to = q
         if other > 0.0 { to = q - other * std.f64.floor((q - y) / other) }
@@ -1268,7 +1544,7 @@ fn Drawing.with_seam(mut d: Drawing, s: Skin, wound: [(Ring, Vec<(u64, bool)>)],
     // No corners across from each other: an edge gets one.
     let x = target
     let split_low = true
-    for (p, _, _) in here { if std.f64.abs(to_turn(p, x, turn) - x) <= turn * 1e-7 { split_low = false } }
+    for (p, _, _) in here { if as_good_as(p, x, turn) { split_low = false } }
     if split_low { high = low.clone() }
     let n: u64 = 0
     for m in 0..high.0.way.len() {
@@ -1525,6 +1801,7 @@ fn Drawing.panel(mut d: Drawing, id: u64, mut panels: Vec<Panel>) -> Option<Pane
         let .Some(steps) = d.with_seam(skin, wound, ways, same)? else { return .None }
         let ring = d.chained(skin, steps, same)?
         if ring.wind.0 != 0 || ring.wind.1 != 0 { fail NotDrawn { why: "a round face that does not close" } }
+        d.end_on_seam(skin, mut ring)
         out.rings.push(ring.paces); ways.push(ring.way); boxes.push(ring.box)
     }
     // The widest ring lies in the first turn, the others in it.
@@ -2015,7 +2292,11 @@ test "BREP spline boundary turns back over several samples" {
     curved[128].1 = 0.8
     assert !straighten_fold(mut curved, true)
     assert straighten_fold(mut at, true)
-    for i in 0..=256u64 { assert at[i].0 == i.to_f64() }
+    for i in 0..=256u64 {
+        // It holds at the middle, 128, while the line turns back, and is itself outside of that.
+        if i < 125 || i > 131 { assert at[i].0 == i.to_f64() } else { assert std.f64.abs(at[i].0 - 128.0) <= 3.0 }
+        if i > 0 { assert at[i].0 > at[i - 1].0 }
+    }
     assert !straighten_fold(mut at, true)
 }
 
