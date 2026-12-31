@@ -721,7 +721,7 @@ mod tests {
     }
 
     #[test]
-    fn pad_settings_astra2_controls_orientation_aperture_and_inner_padstack() {
+    fn pad_settings_controls_orientation_aperture_and_inner_padstack() {
         // 1. Source pad 120° on footprint 90° -> destination footprint 45° gets 75° board orientation.
         let src_pad = parse(
             r#"(pad "1" smd rect (at 0 0 120) (size 1.2 0.8) (layers "F.Cu" "F.Paste" "F.Mask") (teardrops (best_length_ratio 0.5)) (thermal_bridge_width 0.3) (uuid "s1"))"#,

@@ -1558,7 +1558,7 @@ mod tests {
     }
 
     #[test]
-    fn swap_pad_nets_astra2_controls_unselected_locked_pad_and_pre_prompt_conflict() {
+    fn swap_pad_nets_controls_unselected_locked_pad_and_pre_prompt_conflict() {
         let nets = board_nets();
         let fp1 = parse(
             r#"(footprint "U1" (at 0 0) (property "Reference" "U1") (uuid "fp-u1")
@@ -1647,7 +1647,7 @@ mod tests {
     }
 
     #[test]
-    fn connected_copper_islands_astra2_four_geometry_controls() {
+    fn connected_copper_islands_four_geometry_controls() {
         let nets = board_nets();
         // (1) Rect 3x0.4 mm at origin must NOT reach a 0.2 mm track from (-5, 1) to (5, 1) across 0.7 mm gap.
         let fp_rect = parse(

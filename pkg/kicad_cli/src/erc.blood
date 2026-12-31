@@ -57,7 +57,9 @@ pub fn user_library_home() -> eeschema.erc.LibraryHome needs { std.sys.Env, std.
 pub fn share_of(root: str) -> str needs { std.sys.Fs } {
     if !std.os.macos() { return "$root/share/kicad" }
     let app = "$root/KiCad.app/Contents/SharedSupport"
-    if std.sys.Fs.exists(app) ?? false { app } else { "$root/SharedSupport" }
+    if std.sys.Fs.exists(app) ?? false { return app }
+    // Backplane-eCAD's own package has the same folders on every system.
+    if std.sys.Fs.exists("$root/share/kicad") ?? false { "$root/share/kicad" } else { "$root/SharedSupport" }
 }
 
 priv fn home_with(packaged: str, stock_fallback: bool = true) -> eeschema.erc.LibraryHome needs { std.sys.Env, std.sys.Fs } {
@@ -281,6 +283,8 @@ test "KiCad's own files are found in a runtime folder" {
     provide { std.sys.MemFs } {
         let plain = if std.os.macos() { "/run/SharedSupport" } else { "/run/share/kicad" }
         assert share_of("/run") == plain
+        std.sys.Fs.make_dir_all("/own/share/kicad/template")?
+        assert share_of("/own") == "/own/share/kicad"
         std.sys.Fs.make_dir_all("/run/KiCad.app/Contents/SharedSupport/template")?
         std.sys.write_text("/run/KiCad.app/Contents/SharedSupport/template/sym-lib-table", "(sym_lib_table)")?
         assert share_of("/run") == (if std.os.macos() { "/run/KiCad.app/Contents/SharedSupport" } else { plain })

@@ -164,7 +164,7 @@ priv fn old_netlist(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, s
     if !kicad_cli.upgrade.is_old_sheet(path) { return .None }
     // PCB jobs activate a project directory even without a saved project file.
     let folder = kicad_cli.paths.parent(kicad_cli.paths.from_root(path))
-    let sheets = kicad_cli.upgrade.old_schematic(path, eeschema.erc.symbol_library_files(kicad_cli.erc.library_home(), folder)) catch {
+    let sheets = kicad_cli.upgrade.old_schematic(path, eeschema.erc.symbol_library_files(kicad_cli.erc.packaged_home(), folder)) catch {
         kicad_cli.upgrade.NotOpened {} => return .None
         kicad_cli.upgrade.NoUpgrade { what } => fail kicad_cli.upgrade.NoUpgrade { what }
     }

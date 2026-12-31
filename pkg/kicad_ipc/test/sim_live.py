@@ -26,13 +26,15 @@ def number(index, value):
 
 
 @contextmanager
-def session(binary, sheet):
+def session(binary, sheet, runtime=RUNTIME):
     with tempfile.TemporaryDirectory() as root:
         project = Path(root) / "project"
         shutil.copytree(sheet.parent, project)
         sock = root + "/s"
         cache = Path(root) / "cache"
-        env = dict(os.environ, XDG_CACHE_HOME=str(cache), KICAD_RUNTIME=RUNTIME)
+        env = dict(os.environ, XDG_CACHE_HOME=str(cache), KICAD_RUNTIME=runtime or "")
+        if not runtime:
+            del env["KICAD_RUNTIME"]
         env.pop("KICAD_SHARE", None)  # the server finds it in the runtime itself
         p = subprocess.Popen(binary + ["--socket", sock, "--parent-pid", str(os.getpid())],
                              env=env, stdout=subprocess.DEVNULL)

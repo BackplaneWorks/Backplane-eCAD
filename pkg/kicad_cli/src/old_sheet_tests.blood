@@ -60,7 +60,7 @@ test "the sheets of an old schematic keep the order of its lines, and parts with
 }
 
 test "a command for an old schematic gets its sheets as they would be today" {
-    provide { std.sys.MemFs(), std.sys.Env.Empty, std.sys.Stdio.Capture() } {
+    provide { std.sys.MemFs(), std.sys.Env.Empty, std.sys.Process.Test, std.sys.Stdio.Capture() } {
         std.sys.Fs.write("/a-cache.lib", std.bytes.of_str(OLD_LIB))?
         std.sys.Fs.write("/a.sch", std.bytes.of_str("$OLD_HEAD${old_part("R", "R1", "5CD2AFB1", "")}$$EndSCHEMATC\n"))?
         std.sys.Fs.write("/no.sch", std.bytes.of_str("v 20130925 2\n"))?

@@ -645,14 +645,14 @@ pub fn old_schematic(root: str, tables: Map<str, str>) -> Map<str, str> needs { 
 /// What to do with a command that may be for an old schematic.
 pub enum OldInput { Go, Stop(u8), Leave(str), Read(Map<str, str>) }
 
-pub fn old_input(args: [str]) -> OldInput needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+pub fn old_input(args: [str]) -> OldInput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     if args.len() < 3 || args[0] != "sch" || args[1] != "erc" && args[1] != "export" && args[1] != "upgrade" { return .Go }
     let file = kicad_cli.unreadable.input_of(args, ".sch")
     if file.is_empty() || !(std.sys.Fs.exists(kicad_cli.paths.portable(file)) ?? false) { return .Go }
     let old = is_old_sheet(file)
     let folder = kicad_cli.paths.parent(kicad_cli.paths.from_root(file))
     let own = std.sys.Fs.exists(kicad_cli.paths.from_root("${file[0..file.len() - 4]}.kicad_pro")) ?? false
-    let tables = eeschema.erc.symbol_library_files(kicad_cli.erc.library_home(), if own { folder } else { "" })
+    let tables = eeschema.erc.symbol_library_files(kicad_cli.erc.packaged_home(), if own { folder } else { "" })
     let sheets = (if old { old_schematic(file, tables)? } else { fail NotOpened {} }) catch {
         NotOpened {} => { std.sys.Stdio.eprintln("Failed to load schematic"); return .Stop(3) }
         NoUpgrade { what } => return .Leave(what)

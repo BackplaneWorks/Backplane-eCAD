@@ -493,7 +493,7 @@ fn run_curves(program: str, deck: str, code_models: str, scratch: str, project: 
     } catch { std.sys.IoError { path, .. } => "cannot write '$path'" }
     let out = Curves {}
     if why.is_empty() {
-        let child = child_env(folder, project)
+        let child = child_env(folder, project, program)
         if !files.is_empty() { child = model_environment(child, files) }
         let cmd = std.sys.Command {
             program: program.clone(), args: ["-b", "deck.cir"], cwd: folder.clone(), env: .Some(child),

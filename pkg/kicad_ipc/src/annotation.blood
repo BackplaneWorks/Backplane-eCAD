@@ -139,7 +139,7 @@ priv fn handle_update_board_from_schematic(mut s: Server, c: Call, body: [u8]) -
     }
     let sch_path = s.docs[sch_idx].path.clone()
     let texts = match sw_open_sch_texts(s) { .Ok(t) => move t, .Err(e) => return e }
-    let net_text = kicad_cli.netlist.export_netlist(sch_path, "kicadsexpr", texts, .Some(kicad_cli.erc.library_home())) catch {
+    let net_text = kicad_cli.netlist.export_netlist(sch_path, "kicadsexpr", texts, .Some(s.libraries.clone() ?? kicad_cli.erc.library_home())) catch {
         eeschema.erc.BadSheet { .. } => return refuse(BAD, "netlist generation failed")
     }
     let settings = part(body, 3)

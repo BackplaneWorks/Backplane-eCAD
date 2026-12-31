@@ -211,7 +211,7 @@ fn Runner.fail_now(mut r: Runner, p: Plan, status: str, kind: str, message: str)
 }
 
 /// The environment ngspice gets: ours, with a home of its own so its history file stays out of the person's.
-fn child_env(folder: str, project: str) -> Vec<str> needs { std.sys.Env } {
+fn child_env(folder: str, project: str, program: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
     let out: Vec<str> = []
     for e in std.os.environ_bytes() {
         let .Some(t) = (try e.to_str()).ok() else { continue }
@@ -220,6 +220,24 @@ fn child_env(folder: str, project: str) -> Vec<str> needs { std.sys.Env } {
     }
     if !on_windows() { out.push("HOME=$folder") }
     out.push("NGSPICE_INPUT_DIR=$project")
+    startup_environment(out, program)
+}
+
+/// `base` with what the start-up file packaged with the app needs to load its code models. That package can be
+/// unpacked anywhere, so its ngspice cannot know the folders by itself. Another ngspice keeps its own settings.
+fn startup_environment(base: [str], program: str) -> Vec<str> needs { std.sys.Fs } {
+    let root = tidy("${split_path(program).0}/..")
+    let scripts = "$root/share/backplane/spice"
+    if !is_file("$scripts/spinit") { return base.to_vec() }
+    let out: Vec<str> = []
+    for e in base {
+        let name = eeschema.erc.upper(e)
+        if !name.starts_with("SPICE_SCRIPTS=") && !name.starts_with("BP_CM_") { out.push(e.clone()) }
+    }
+    out.push("SPICE_SCRIPTS=$scripts")
+    for e in (try std.sys.Fs.list("$root/lib/ngspice")).ok() ?? [] {
+        if e.name.ends_with(".cm") { out.push("BP_CM_${e.name[0..e.name.len() - 3]}=$root/lib/ngspice/${e.name}") }
+    }
     out
 }
 
@@ -269,10 +287,10 @@ fn model_environment(base: [str], files: [str]) -> Vec<str> {
     out
 }
 
-fn spawn(p: Plan, folder: str, log: str) -> std.sys.IoChild needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+fn spawn(p: Plan, folder: str, log: str) -> std.sys.IoChild needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     // ngspice splits raw paths on spaces and retains double quotes in codemodel.
     // Its variable expansion passes each path as a single argument.
-    let child = child_env(folder, p.circuit.shelf.folder)
+    let child = child_env(folder, p.circuit.shelf.folder, p.program)
     if !p.model_files.is_empty() {
         child = model_environment(child, p.model_files)
     }
@@ -952,4 +970,20 @@ test "ngspice receives each code model as one environment value" {
     assert model_command(2) == r"codemodel $BLOOD_CM_2"
     assert model_environment(["HOME=work", "blood_cm_0=old"], ["C:/User's Models/analog.cm", "a b.cm"]) ==
         ["HOME=work", "BLOOD_CM_0=C:/User's Models/analog.cm", "BLOOD_CM_1=a b.cm"]
+}
+
+test "the packaged ngspice is told where its start-up file and code models are" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/My Apps/ecad/share/backplane/spice")?
+        std.sys.Fs.make_dir_all("/My Apps/ecad/lib/ngspice")?
+        std.sys.Fs.make_dir_all("/usr/lib/ngspice")?
+        std.sys.write_text("/My Apps/ecad/share/backplane/spice/spinit", "codemodel $$BP_CM_analog\n")?
+        std.sys.write_text("/My Apps/ecad/lib/ngspice/analog.cm", "")?
+        std.sys.write_text("/My Apps/ecad/lib/ngspice/notes.txt", "")?
+        std.sys.write_text("/usr/lib/ngspice/analog.cm", "")?
+        let base = ["HOME=work", "SPICE_SCRIPTS=/old", "bp_cm_analog=/old/analog.cm"]
+        assert startup_environment(base, "/My Apps/ecad/bin/ngspice") ==
+            ["HOME=work", "SPICE_SCRIPTS=/My Apps/ecad/share/backplane/spice", "BP_CM_analog=/My Apps/ecad/lib/ngspice/analog.cm"]
+        assert startup_environment(base, "/usr/bin/ngspice") == base
+    }
 }

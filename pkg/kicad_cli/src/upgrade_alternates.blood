@@ -34,8 +34,8 @@ priv fn alternates_for(path: str, src: str, home: eeschema.erc.LibraryHome) -> M
 }
 
 /// The library folders, with the variables the person set in KiCad and above them those of the environment.
-pub fn upgrade_home() -> eeschema.erc.LibraryHome needs { std.sys.Fs, std.sys.Env } {
-    let home = kicad_cli.erc.library_home()
+pub fn upgrade_home() -> eeschema.erc.LibraryHome needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let home = kicad_cli.erc.packaged_home()
     let own = kicad_plot.own_vars(std.sys.Fs.read_text("${kicad_cli.erc.user_library_home().config}/kicad_common.json") ?? "")
     for k in own.keys() { if own.lookup(k) is .Some(v) { home.vars.insert(k.clone(), kicad_cli.paths.portable(v)) } }
     for e in std.sys.Env.vars_bytes() {
