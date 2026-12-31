@@ -304,7 +304,9 @@ priv fn Tiff.unpacked(t: Tiff, packed: [u8], w: u64, h: u64, want: u64) -> Optio
     } }
     let out: Vec<u8> = []
     if t.pack == 1 { out = d } else if t.pack == 5 { out = tiff_lzw(d, want) } else if t.pack is 8 | 32946 {
-        out = inflate_whole(d, want)
+        // The Mac and Windows TIFF readers keep the pixels decoded before
+        // a Deflate error. Linux uses libdeflate and discards a short strip.
+        out = if std.os.macos() || std.os.windows() { inflate_loose(d, want) } else { inflate_whole(d, want) }
     } else if t.pack == 32773 { out = pack_bits(d, want) } else if t.pack is 2 | 3 | 4 | 32771 {
         if t.bits != 1 || t.each != 1 && !t.apart { return .None }
         out = fax_lines(d, w, h, t.pack, t.number(292, 0))
@@ -353,6 +355,17 @@ priv fn Tiff.unpacked(t: Tiff, packed: [u8], w: u64, h: u64, want: u64) -> Optio
     }
     if t.bits == 16 && t.big { for i in 0..want / 2 { let v = out[i * 2]; out[i * 2] = out[i * 2 + 1]; out[i * 2 + 1] = v } }
     .Some(out)
+}
+
+test "short TIFF Deflate strips keep decoded samples on Mac and Windows" {
+    // Stored block of four bytes, cut after the second.
+    let cut: [u8] = [120, 1, 1, 4, 0, 251, 255, 19, 87]
+    assert inflate_loose(cut, 4) == [19, 87]
+    for pack in [8u64, 32946] {
+        let t = Tiff { d: [], big: false, tags: Map.new(), bits: 8, each: 1, pack, kind: 1, apart: false, w: 4, h: 1, hue: (1, 1), room: 0 }
+        let Some(row) = t.unpacked(cut, 4, 1, 4) else { assert false; return }
+        if std.os.macos() || std.os.windows() { assert row == [19, 87, 0, 0] } else { assert row == [0, 0, 0, 0] }
+    }
 }
 
 /// A strip that is a JPEG file, whose tables stand once for all of them.
