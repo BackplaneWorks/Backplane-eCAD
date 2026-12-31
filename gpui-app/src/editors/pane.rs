@@ -9315,13 +9315,24 @@ impl KicadBloodPane {
         let turn = matches!(command, Rotate | RotateBack | RotateFreely);
         let mut stands = None;
         let center = if (turn || matches!(command, Flip | FlipVertical | MirrorAcross | MirrorDown)) && *sheet.tools.mode() == Mode::Select && !sheet.tools.holding() && sheet.tools.turning().is_none() {
+            if schematic && matches!(command, Flip | FlipVertical) && let Some(dragged) = sheet.tools.dragged() {
+                if let Ok(pulled) = sheet.doc.pulled(&dragged) {
+                    sheet.tools.pull(pulled);
+                }
+            }
+            let pulled_for_mirror = if schematic && matches!(command, Flip | FlipVertical) {
+                sheet.tools.pulled_ids().map(|s| s.to_vec())
+            } else {
+                None
+            };
             let (tools, mut pick) = sheet.picking(filter);
             let ids = tools.chosen(&mut pick);
             let ordered = tools.in_order();
             if turn && !schematic && !ids.is_empty() {
                 stands = Some(sheet.doc.orientation(&ordered)?);
             }
-            if ids.is_empty() { None } else { sheet.pivot(&ids, turn)? }
+            let pivot_ids = pulled_for_mirror.as_deref().unwrap_or(&ids);
+            if pivot_ids.is_empty() { None } else { sheet.pivot(pivot_ids, turn)? }
         } else {
             None
         };

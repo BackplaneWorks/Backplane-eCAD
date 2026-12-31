@@ -1736,7 +1736,7 @@ impl Tools {
             return vec![];
         }
         let from = if self.holding() { self.clip_angle } else { from };
-        match self.twisted(center, doc) {
+        match self.twisted(center, false, doc) {
             Hand::Empty => {}
             Hand::Stuck => return vec![],
             Hand::Holds(twist) => {
@@ -1770,9 +1770,17 @@ impl Tools {
         self.phase = Phase::Idle;
         edit.into_iter().collect()
     }
+    /// Items carried along during a schematic drag (the selection plus attached wires), when any.
+    pub fn pulled_ids(&self) -> Option<&[u64]> {
+        matches!(self.phase, Phase::Carry { drag: true, copy: false, .. })
+            .then(|| self.pulled.as_ref().map(|p| p.ids.as_slice()))
+            .flatten()
+            .filter(|ids| ids.len() > 1)
+    }
     /// What `R` and `F` do to what is in the hand becomes part of putting it down, as in KiCad. One item is
-    /// held by its own place, several by the cursor.
-    fn twisted(&mut self, center: Option<XY>, doc: &mut dyn Picker) -> Hand<'_> {
+    /// held by its own place, several by the cursor — except schematic `X`/`Y` mirror during a drag with
+    /// attached wires, where KiCad's `SCH_EDIT_TOOL::Mirror` uses the half-grid middle of the whole selection.
+    fn twisted(&mut self, center: Option<XY>, mirror: bool, doc: &mut dyn Picker) -> Hand<'_> {
         let about = match &self.phase {
             Phase::Paste { from, .. } => *from,
             Phase::Carry { copy: false, .. } if self.has_hold().is_some() => {
@@ -1781,7 +1789,10 @@ impl Tools {
             }
             // Pins of a sheet turn within it, wherever they are held.
             Phase::Carry { copy: false, .. } if self.holds_pins() => return Hand::Empty,
-            Phase::Carry { from, .. } => center.filter(|_| self.selection.len() == 1).unwrap_or(*from),
+            Phase::Carry { from, .. } => {
+                let use_center = self.selection.len() == 1 || (mirror && self.keeps_wires && self.pulled_ids().is_some());
+                center.filter(|_| use_center).unwrap_or(*from)
+            }
             _ => return Hand::Empty,
         };
         Hand::Holds(self.twist.get_or_insert(Twist::new(about)))
@@ -1853,7 +1864,7 @@ impl Tools {
             self.twist.get_or_insert(Twist::new(from)).swaps += 1;
             return true;
         }
-        let Hand::Holds(twist) = self.twisted(None, doc) else { return false };
+        let Hand::Holds(twist) = self.twisted(None, false, doc) else { return false };
         twist.swaps += 1;
         true
     }
@@ -1863,7 +1874,7 @@ impl Tools {
         }
     }
     pub fn flip(&mut self, center: Option<XY>, mirror: Mirror, doc: &mut dyn Picker) -> Vec<Edit> {
-        match self.twisted(center, doc) {
+        match self.twisted(center, true, doc) {
             Hand::Empty => {}
             Hand::Stuck => return vec![],
             Hand::Holds(twist) => {
@@ -5575,6 +5586,19 @@ mod tests {
             let [Edit::DragTurned { delta, about: [8., 10.], over: false, turn: 90., .. }, Edit::Rotate { center, degrees: 90., .. }] = &done[..] else { panic!("{done:?}") };
             assert_eq!((*delta, *center), ([to[0] - 10., to[1] - 10.], [to[0] - 2., to[1]]));
         }
+        // X/Y mirror during a schematic drag with attached wires mirrors about the selection's middle
+        // (matching KiCad SCH_EDIT_TOOL::Mirror), even when multiple items are carried along.
+        t.point([10., 10.]);
+        t.selection = [1, 2].into();
+        t.pick_up(true, false, &mut Fake);
+        let mut pulled = Pulled::default();
+        pulled.ids = vec![1, 2, 3];
+        t.pull(pulled);
+        t.moved([12., 10.], 0.1);
+        assert!(t.flip(Some([15., 12.]), Mirror::Horizontal, &mut Fake).is_empty());
+        let done = t.down([12., 10.], [12., 10.], 1, none, &mut Fake);
+        let [Edit::DragTurned { delta, about, over: true, turn: 0., .. }, Edit::Flip { center, mirror: Mirror::Horizontal, .. }] = &done[..] else { panic!("{done:?}") };
+        assert_eq!((*delta, *about, *center), ([2., 0.], [15., 12.], [17., 12.]));
         t.keeps_wires = false;
         up(&mut t, false);
         assert!(t.swap_in_hand(&mut Fake));
