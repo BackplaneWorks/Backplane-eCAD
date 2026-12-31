@@ -27,6 +27,17 @@ priv fn flatten_assembly(m: std.json.Value, path: str) -> Vec<AssemblyLeaf> need
     leaves
 }
 
+test "a relative assembly source resolves beside a Windows manifest" {
+    provide { std.sys.MemFs() } {
+        let manifest = std.json.Value.parse(r#"{"schema":1,"instances":[{"id":"main","source":"board.kicad_pcb"}]}"#)?
+        for name in [r#"C:\my project\demo.json"#, r#"\\?\C:\my project\demo.json"#, "C:/my project/demo.json"] {
+            let leaves = flatten_assembly(manifest, name)?
+            assert leaves.len() == 1
+            assert leaves[0].file == "C:/my project/board.kicad_pcb"
+        }
+    }
+}
+
 /// A child may be reused under multiple parents. Only its active ancestors
 /// participate in cycle detection. Each file has a separate mate graph.
 priv fn flatten_children(m: std.json.Value, path: str, prefix: str, parent: Pose,
@@ -39,6 +50,7 @@ priv fn flatten_children(m: std.json.Value, path: str, prefix: str, parent: Pose
         }
     }
     let .Some(parts) = solved.get_view("instances") else { fail Failed { why: "instances are required" } }
+    let dir = cut(file_path(path)).0
     for i in 0..parts.len() {
         let .Some(row) = parts.at_view(i) else { fail Failed { why: "invalid instance" } }
         let id = "$prefix${js(row, "id")}"
@@ -47,7 +59,7 @@ priv fn flatten_children(m: std.json.Value, path: str, prefix: str, parent: Pose
         if legacy { src = js(row, "board_path") }
         if src.is_empty() { src = js(row, "board") }
         if src.is_empty() { src = js(row, "path") }
-        let file = if path.is_empty() { normalize_path(src) } else { file_from(cut(path).0, src) }
+        let file = if path.is_empty() { normalize_path(src) } else { file_from(dir, src) }
         let pose = compose_pose(parent, asm_pose(row)?)
         if js(row, "kind") == "assembly" {
             if !active.insert(file.clone()) { fail Failed { why: "nested assembly cycle at: $src" } }
