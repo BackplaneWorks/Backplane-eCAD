@@ -1782,6 +1782,12 @@ priv fn move_assembly_component(mut s: Server, index: u64, c: Call, body: [u8]) 
     if !has(body, 5) || !has(body, 6) || !has(body, 7) {
         return assembly_failure("x_mm, y_mm, and rotation_deg are required")
     }
+    // Inline manifests need not exist. Resolve the server's working directory
+    // rather than trying to canonicalize an unsaved manifest.
+    if !is_abs_path(p) {
+        let cwd = std.sys.Fs.resolve(".") catch { _ => return assembly_failure("cannot resolve working directory") }
+        p = file_name_here(file_from(cwd, p))
+    }
     let m = load_assembly_manifest(s, p, text(body, 2)) catch { Failed { why } => return assembly_failure(why) }
     let input = std.json.Value.parse(m) catch { _ => return assembly_failure("invalid manifest JSON") }
     let leaves = flatten_assembly(input, p) catch { Failed { why } => return assembly_failure(why) }

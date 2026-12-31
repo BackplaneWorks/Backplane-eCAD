@@ -41,9 +41,10 @@ def probe(side):
         check("missing " + name, name, ld(field, b"\x08\x03" + ld(4, "missing.kicad_pcb")))
         check("unnamed " + name, name, ld(field, b"\x08\x03"))
 
-    def request(source, reference="r1", x=15.0000007, angle=90.0):
+    def request(source, reference="r1", x=15.0000007, angle=90.0, relative=False):
         manifest = {"schema": 1, "instances": [{"id": "main", "source": source}]}
-        base = ld(1, os.path.join(side.dir, "demo.json")) + ld(2, json.dumps(manifest)) + ld(3, "main")
+        manifest_path = os.path.join(side.dir, "demo.json")
+        base = ld(1, os.path.relpath(manifest_path) if relative else manifest_path) + ld(2, json.dumps(manifest)) + ld(3, "main")
         return base + ld(4, reference) + ld(8, spec) + struct.pack("<BdBdBd", 41, x, 49, 12., 57, angle)
 
     valid = request(side.file)
@@ -53,6 +54,8 @@ def probe(side):
     check("coordinate range", move, request(side.file, x=2148.))
     check("finite", move, request(side.file, angle=float("nan")))
     check("zero rotation", move, request(side.file, angle=0.0))
+    check("relative manifest", move, request(side.file, relative=True))
+    assert one(answers["relative manifest"][3], 1) == 1, answers["relative manifest"]
     check("move", move, valid)
     assert answers["move"][0] == "AS_OK" and one(answers["move"][3], 1) == 1, answers
     body = side.ask("kiapi.backplane.ListAssemblyComponents", ld(1, one(valid, 1)) +
@@ -75,9 +78,16 @@ def run(command, tag, root, board):
 
 
 if __name__ == "__main__":
+    binary, board = map(os.path.abspath, sys.argv[1:3])
     with tempfile.TemporaryDirectory() as root:
-        expected = run([RUNTIME + "/bin/kicad-cli", "api-server"], "ref", root, sys.argv[2])
-        actual = run([sys.argv[1]], "new", root, sys.argv[2])
+        previous = os.getcwd()
+        os.chdir(root)
+        root = os.getcwd()
+        try:
+            expected = run([RUNTIME + "/bin/kicad-cli", "api-server"], "ref", root, board)
+            actual = run([binary], "new", root, board)
+        finally:
+            os.chdir(previous)
         for name, reply in expected.items():
             assert actual[name] == reply, (name, reply, actual[name])
         print(len(expected), "assembly replies match, live pose verified, saved boards unchanged")
