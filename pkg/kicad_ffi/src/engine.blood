@@ -144,6 +144,29 @@ priv fn dispatch_stateless(op: str, input: str) -> Option<str> needs { std.sys.F
     if op == "sch.export_netlist" || op == "SchExportNetlist" {
         let v = std.json.Value.parse(input)?
         let path = jtext(v, "schematic")
+        if path.ends_with(".sch") {
+            if !kicad_cli.upgrade.is_old_sheet(path) {
+                return .Some("{\"error\":${std.json.encode("cannot read $path")}}")
+            }
+            let folder = kicad_cli.paths.parent(kicad_cli.paths.from_root(path))
+            let own = std.sys.Fs.exists(kicad_cli.paths.from_root("${path[0..path.len() - 4]}.kicad_pro")) ?? false
+            let tables = eeschema.erc.symbol_library_files(kicad_cli.erc.library_home(), if own { folder } else { "" })
+            let sheets = kicad_cli.upgrade.old_schematic(path, tables) catch {
+                kicad_cli.upgrade.NotOpened {} => return .Some("{\"error\":${std.json.encode("cannot read $path")}}")
+                kicad_cli.upgrade.NoUpgrade { what } => return .Some("{\"error\":${std.json.encode("cannot upgrade $what")}}")
+            }
+            provide { kicad_cli.upgrade.OldSheets(move sheets) } {
+                if v.get_view("project").is_none() {
+                    let reply = kicad_cli.netlist.netlist_reply(path, Map.new()) catch {
+                        eeschema.erc.BadSheet { file, .. } => "\"error\":${std.json.encode("cannot read $file")}"
+                    }
+                    return .Some("{$reply}")
+                }
+                if eeschema.netlist.dispatch(op, input)? is .Some(res) {
+                    return .Some(move res)
+                }
+            }
+        }
         if v.get_view("project").is_none() && path.ends_with(".kicad_sch") {
             let reply = kicad_cli.netlist.netlist_reply(path, Map.new()) catch {
                 eeschema.erc.BadSheet { file, .. } => "\"error\":${std.json.encode("cannot read $file")}"
@@ -972,5 +995,32 @@ test "stateless netlist uses the board exporter unless the caller supplies proje
             assert v.get_view("components").is_some() && v.get_view("nets").is_some()
             assert (dispatch_stateless(op, custom)? ?? "") == (eeschema.netlist.dispatch(op, custom)? ?? "")
         }
+    }
+}
+
+test "stateless netlist upgrades legacy .sch files including child sheets and components" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Env.Empty, std.tasks.Tasks.Deterministic } {
+        let lib = "EESchema-LIBRARY Version 2.3\nDEF R R 0 0 N Y 1 F N\nF0 \"R\" 80 0 50 V V C CNN\nF1 \"R\" 0 0 50 V V C CNN\nF2 \"\" -70 0 50 V V C CNN\nF3 \"\" 0 0 50 H V C CNN\nDRAW\nS -40 -100 40 100 0 1 10 N\nX ~ 1 0 150 50 D 50 50 1 1 P\nX ~ 2 0 -150 50 U 50 50 1 1 P\nENDDRAW\nENDDEF\n#\n#End Library\n"
+        let head = "EESchema Schematic File Version 2\nLIBS:legacy-cache\nEELAYER 25 0\nEELAYER END\n$$Descr A4 11693 8268\nencoding utf-8\nSheet 1 2\n$$EndDescr\n"
+        let r1 = "$$Comp\nL R R1\nU 1 1 5CD2AFB1\nP 3000 2000\nF 0 \"R1\" V 3080 2000 50  0000 C CNN\nF 1 \"10k\" V 3000 2000 50  0000 C CNN\n\t1    3000 2000\n\t1    0    0    -1  \n$$EndComp\n"
+        let r2 = "$$Comp\nL R R2\nU 1 1 5CD2AFB3\nP 3000 2000\nAR Path=\"/5CD2B001/5CD2AFB3\" Ref=\"R2\"  Part=\"1\" \nF 0 \"R2\" V 3080 2000 50  0000 C CNN\nF 1 \"22k\" V 3000 2000 50  0000 C CNN\n\t1    3000 2000\n\t1    0    0    -1  \n$$EndComp\n"
+        let child = "$$Sheet\nS 5000 2000 1000 500\nU 5CD2B001\nF0 \"Sub\" 50\nF1 \"sub.sch\" 50\n$$EndSheet\n"
+        std.sys.Fs.write("/legacy-cache.lib", std.bytes.of_str(lib))?
+        std.sys.Fs.write("/legacy.sch", std.bytes.of_str("$head$r1$child$$EndSCHEMATC\n"))?
+        std.sys.Fs.write("/sub.sch", std.bytes.of_str("$head$r2$$EndSCHEMATC\n"))?
+        let req = r#"{"schematic":"/legacy.sch"}"#
+        for op in ["sch.export_netlist", "SchExportNetlist"] {
+            let reply = dispatch_stateless(op, req)? ?? ""
+            let v = std.json.Value.parse(reply)?
+            assert v.get_view("error").is_none()
+            let comps = match v.get_view("components") { .Some(c) => c.as_u64() ?? 0, .None => 0 }
+            assert comps == 2
+            let nl = jtext(v, "netlist")
+            assert nl.contains("(ref \"R1\")")
+            assert nl.contains("(ref \"R2\")")
+            assert nl.contains("sub.sch")
+        }
+        let missing = dispatch_stateless("sch.export_netlist", r#"{"schematic":"/missing.sch"}"#)? ?? ""
+        assert std.json.Value.parse(missing)?.get_view("error").is_some()
     }
 }
