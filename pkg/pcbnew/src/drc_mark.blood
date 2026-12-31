@@ -692,7 +692,9 @@ fn bodies(b: pcbnew.board.Board, i: u64, span: pcbnew.geom.Span, bore: bool) -> 
                     continue
                 }
                 // The round frame of a leader, at or next to the end of its shape, is a circle; dots of the text are strokes.
-                if it.kind is .Pad | .Via || (it.kind == .Dimension && k + 2 >= span.len && w > b.texts[it.sub].thick + 1) {
+                // KiCad 11 takes the round anchor of a custom pad for an oval, one without length where both sizes are equal.
+                let anchor = k == 0 && it.kind == .Pad && it.shapes.any { x => x.span.first == span.first && x.form == .Custom }
+                if (it.kind is .Pad | .Via && !anchor) || (it.kind == .Dimension && k + 2 >= span.len && w > b.texts[it.sub].thick + 1) {
                     out.push(disc_body(a, q.r))
                     continue
                 }

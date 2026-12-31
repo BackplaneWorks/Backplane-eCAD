@@ -882,6 +882,8 @@ struct Frame { at: pcbnew.geom.P, deg: f64, sx: f64, sy: f64, fp: u64, pad: bool
 
 priv fn place(f: Frame, p: pcbnew.geom.P) -> pcbnew.geom.P {
     if f.fp == NONE { return p }
+    // The added shapes of a pad are turned first and then moved, each step in whole nanometres.
+    if f.pad { return pcbnew.geom.add(pcbnew.geom.placed(p.x.to_f64() * f.sx, p.y.to_f64() * f.sy, f.deg, pcbnew.geom.pt(0, 0)), f.at) }
     pcbnew.geom.placed(p.x.to_f64() * f.sx, p.y.to_f64() * f.sy, f.deg, f.at)
 }
 
@@ -890,6 +892,23 @@ priv fn place(f: Frame, p: pcbnew.geom.P) -> pcbnew.geom.P {
 priv fn settled(f: Frame, p: pcbnew.geom.P) -> pcbnew.geom.P {
     if f.fp == NONE { return p }
     place(f, library_point(f, place(f, p)))
+}
+
+/// The angle of a pad after KiCad has taken off its footprint's and put it back on. In a footprint off the axes 30 degrees
+/// become a little more, which decides how half a nanometre is rounded.
+priv fn put_back(f: Frame, deg: f64) -> f64 {
+    let own = f.deg
+    while own > 180.0 { own -= 360.0 }
+    while own <= -180.0 { own += 360.0 }
+    round_turn(round_turn(deg - own) + own)
+}
+
+/// An angle from 0 up to 360 degrees.
+priv fn round_turn(deg: f64) -> f64 {
+    let a = deg
+    while a < 0.0 { a += 360.0 }
+    while a >= 360.0 { a -= 360.0 }
+    a
 }
 
 /// How far lines and round things grow with a footprint.
@@ -1647,7 +1666,7 @@ priv fn read_pad(mut b: Board, d: Doc, i: u64, f: Frame, expand_plated: bool) {
     it.at = settled(f, point(d, at))
     it.end = it.at
     it.mid = it.at
-    it.deg = num_at(d, arg(d, at, 2))
+    it.deg = put_back(f, num_at(d, arg(d, at, 2)))
     let type_name = word(d, i, 1)
     let kind = PadType.Surface
     if type_name == "thru_hole" { kind = .Plated }

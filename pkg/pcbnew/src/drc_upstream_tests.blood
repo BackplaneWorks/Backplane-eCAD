@@ -132,6 +132,34 @@ test "bare arcs are measured to an opening arc and not from it" {
     }
 }
 
+priv fn corners(body: str) -> Vec<pcbnew.geom.P> fails { pcbnew.board.Bad } { pcbnew.board.parse(UPSTREAM.replace("BODY", body))?.geo.pts.clone() }
+
+test "half a nanometre at a pad turned by 30 degrees is rounded as in KiCad" {
+    // The oval is 63379 nm longer than wide: half of that lands on 31689.5 and goes up, as its angle comes back as a little over 30.
+    let oval = corners(r#"(footprint "l:x" (layer "B.Cu") (uuid "f") (at 42.77 1.963 -48.52)
+        (pad "2" smd oval (at 0.89 0.326598 30) (size 1.312 1.438758) (layers "B.Cu") (net "A") (uuid "p")))"#)?
+    assert oval.contains(pcbnew.geom.pt(43083126, 2791213)) && oval.contains(pcbnew.geom.pt(43146506, 2900989))
+    // Here it comes back as it was. The corner is turned to 740567.5 less a trace and only then moved, which keeps the trace.
+    let added = corners(r#"(footprint "l:x" (layer "F.Cu") (uuid "f") (at 12.856 -0.237 180) (pad "1" smd custom (at 2.2 0.653976 30) (size 1.41 0.7)
+        (options (clearance outline) (anchor rect)) (primitives (gr_poly (pts (xy 0 0) (xy 1.481135 0) (xy 0.6 0.86)) (width 0.1) (fill yes))) (layers "F.Cu") (net "A") (uuid "p")))"#)?
+    assert added.contains(pcbnew.geom.pt(11938701, -1631543))
+}
+
+test "a round anchor as high as it is wide is marked like an oval" {
+    provide { std.tasks.PoolTasks } {
+        let body = r#"(arc (start 24.317702 10.501944) (mid 20.314209 10.796901) (end 18.690469 14.468198) (width 0.1) (layer "F.Cu") (net "C") (uuid "a"))
+            (footprint "l:x" (layer "F.Cu") (uuid "f") (at 22.992 9.151 270) (pad "2" thru_hole custom (at 0.985485 -2.1 0) (size 1.5 1.5) (drill oval 0.9 0.6) (options (clearance outline) (anchor circle))
+                (primitives (gr_poly (pts (xy 0 0) (xy 0.8 0) (xy 0.6 0.762088) (xy -0.4 0.7)) (width 0) (fill yes))) (layers "*.Cu") (net "A") (uuid "p")))"#
+        let b = pcbnew.board.parse(UPSTREAM.replace("BODY", body))?
+        pcbnew.board.read_project(mut b, PLAIN)?
+        let s = prepare(mut b, PLAIN, "")
+        let marks: Vec<pcbnew.geom.P> = []
+        for v in check(s, b, .None).found { if v.kind == "clearance" { marks.push(v.at) } }
+        // The end of the arc itself, where a disc would be marked halfway between the two edges.
+        assert marks == [pcbnew.geom.pt(24317702, 10501944)]
+    }
+}
+
 test "a text box is on the board if the box around it turned reaches it, and the box as drawn or a letter does" {
     provide { std.tasks.PoolTasks } {
         // The box is 3 mm by 1 mm around (20, 20), in a cutout that ends DOWN below its middle and RIGHT to the right of it.
