@@ -411,20 +411,23 @@ in `router_walk.blood`). Lines on Edge.Cuts have no width there, nor in DRC;
 on Margin they have theirs. The recordings are made with `record ... 1800` to
 `1805`.
 
-In KiCad's mode "Shove" the same kinds of boards were dragged (`live_drag.py
-record ... 1`, then `shoves`). Compared were all tracks, arcs and vias of
-all nets: position, width, layer, net, midpoints of arcs, size, drill and
-layers of vias. In 278 of the 1306 drags KiCad pushed other copper aside.
+In KiCad 17.5's mode "Shove" 19 sets of 70 drags (1330 drags across seeds
+`400`–`404`, `600`, `700`, `800`–`804`, `900`–`904`, `1300`–`1301`) were
+recorded (`live_drag.py record ... 1`, then `shoves`) after fixing two
+remaining differences in `router_push.blood`: removing 180° collinear
+fold-backs after `merge_full` (`drop_foldback`), and reversing single-segment
+tracks attached to a pushed via as `SHOVE::pushVia` does. Compared were all
+tracks, arcs and vias of all nets: position, width, layer, net, midpoints of
+arcs, size, drill and layers of vias.
 
 | Drags | Result |
 |---|---|
-| 1288 | The same in all of this, with the mouse as recorded |
-| 3 | The same, but only when the mouse passes other places on its way than the recorded ones |
-| 9 | The same but for one net name: copper of two other nets touched before the drag, and KiCad gives both one net |
-| 1 | One corner is 1 nm away |
-| 1 | A pushed via is 10 nm away |
-| 1 | A pushed via ends elsewhere; it touched a track of another net before the drag |
-| 3 | Not explained: a pushed track has its corners in another order, a pushed via ends elsewhere, and once KiCad stops the line where ours pushes on |
+| 1314 | The same in all of this, with the mouse as recorded |
+| 6 | The same when the mouse passes other places on its way or stops at an earlier place |
+| 4 | The same in copper, differing only in one net name where copper of two other nets touched before the drag |
+| 5 | Different path where two other nets already touched before the drag and KiCad merged their nets on load |
+| 1 | Rule-area drag where KiCad breaks a triangulation tie by memory address (`600` case 54) |
+| 0 | Unexplained |
 
 Tracks taken by a corner or a loose end were dragged in both modes
 (`record ... 1400` to `1407`), whichever way round they were drawn:

@@ -431,3 +431,28 @@ test "shove moves a place where tracks fork, change their width or are locked as
     assert pushed_as(held,"0",[spot(8500000,3500000),spot(8000000,3500000),spot(7500000,3500000)],
         "4324000,4029000 6324000,4029000; 6324000,4029000 7524000,2829000; 7524000,2829000 8324000,2829000; 8000000,3279000 8000000,4000000; 8000000,3279000 8721000,3279000; 8721000,3279000 9000000,3000000; via 8000000,4000000; via 9000000,3000000")
 }
+
+// Recorded against KiCad 17.5 (live_drag.py seeds 400 case 15 and 903 case 30).
+test "pushed tracks drop collinear fold-backs and keep KiCad's single-segment via orientation" {
+    // A floating segment pushed past a dragged track collapses to one straight segment instead of a folded 3-point spike.
+    let fold = r#"(segment (start 10 3.5) (end 6 3.5) (width 0.25) (layer "F.Cu") (net 1) (uuid "0"))
+        (segment (start 6 3.5) (end 6 6.5) (width 0.25) (layer "F.Cu") (net 1) (uuid "1"))
+        (segment (start 6 6.5) (end 6 8) (width 0.25) (layer "F.Cu") (net 1) (uuid "2"))
+        (segment (start 6.829 1.183) (end 6.829 2.183) (width 0.25) (layer "F.Cu") (net 0) (uuid "64"))
+        (via (at 4.683 2.856) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 0) (uuid "65"))"#
+    assert pushed_as(fold,"0",[spot(8000000,3500000),spot(7500000,3000000),spot(7000000,2000000),spot(6500000,1000000),spot(6500000,1000000)],
+        "6000000,1000000 6000000,8000000; 6000000,1000000 7500000,1000000; 6829000,1452000 6829000,2452000; 7500000,1000000 10000000,3500000; via 4683000,2856000")
+    // A single-segment track ending at a pushed via is reversed as in SHOVE::pushVia, so the next shove optimizes from the via end.
+    let via_lead = r#"(segment (start 2.5 4.5) (end 6 8) (width 0.25) (layer "F.Cu") (net 1) (uuid "0"))
+        (via (at 2.5 4.5) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1) (uuid "64"))
+        (segment (start 6.559 4.429) (end 6.559 4.029) (width 0.25) (layer "F.Cu") (net 2) (uuid "65"))
+        (via (at 6.559 4.029) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 2) (uuid "66"))
+        (segment (start 5.107 5.24) (end 5.507 4.84) (width 0.25) (layer "F.Cu") (net 3) (uuid "67"))
+        (segment (start 5.507 4.84) (end 5.507 4.44) (width 0.25) (layer "F.Cu") (net 3) (uuid "68"))
+        (via (at 5.507 4.44) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 3) (uuid "69"))
+        (segment (start 4.852 4.573) (end 4.452 4.173) (width 0.25) (layer "F.Cu") (net 4) (uuid "6a"))
+        (via (at 4.452 4.173) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 4) (uuid "6b"))
+        (segment (start 4.452 4.173) (end 4.452 2.973) (width 0.25) (layer "B.Cu") (net 4) (uuid "6c"))"#
+    assert pushed_as(via_lead,"0",[spot(4250000,6250000),spot(5000000,6000000),spot(5500000,5500000),spot(6000000,5000000),spot(6000000,5000000)],
+        "2500000,4500000 5500000,4500000; 4452000,2973000 4452000,3825000; 4452000,3825000 4675000,4048000; 4675000,4048000 5032112,4048000; 4853888,5493112 4853888,7493113; 4853888,7493113 5812775,8452000; 5500000,4500000 6000000,5000000; 5812775,8452000 6187225,8452000; 6000000,5000000 6000000,8000000; 6187225,8452000 6452000,8187225; 6242594,4287999 6452000,4497405; 6452000,4497405 6452000,8187225; 6900336,3749594 6902000,3751258; 6902000,3751258 6902000,4677594; via 2500000,4500000; via 4452000,3825000; via 6242594,4287999; via 6900336,3749594")
+}
