@@ -930,6 +930,8 @@ pub enum HierarchyAction {
     EditPage {
         instance_path: String,
     },
+    /// Ask to create a new top-level sheet in this project.
+    AddTopSheet,
     LeaveSheet,
     GoBack,
     GoForward,
@@ -1307,6 +1309,27 @@ pub fn render_hierarchy_sidebar(
         );
     }
 
+    let add_top_btn = state.tree.is_some().then(|| {
+        let cb = on_action.clone();
+        div()
+            .id("hier-add-top-sheet")
+            .px(px(5.0))
+            .py(px(1.0))
+            .bg(theme.panel())
+            .border_1()
+            .border_color(theme.line())
+            .cursor_pointer()
+            .text_size(px(10.0))
+            .text_color(theme.dim())
+            .hover(|s| s.bg(theme.hover()).text_color(theme.text()))
+            .tooltip(crate::ui::tooltip("Add Top-Level Sheet", None, *theme))
+            .child("+")
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                cx.stop_propagation();
+                cb(HierarchyAction::AddTopSheet, window, cx);
+            })
+    });
+
     div()
         .w(px(216.0))
         .h_full()
@@ -1320,6 +1343,7 @@ pub fn render_hierarchy_sidebar(
                 .flex()
                 .flex_row()
                 .items_center()
+                .justify_between()
                 .gap_1()
                 .px_2()
                 .py(px(5.0))
@@ -1328,8 +1352,16 @@ pub fn render_hierarchy_sidebar(
                 .border_color(theme.line())
                 .text_size(px(10.0))
                 .text_color(theme.dim())
-                .child(icon(Icon::Hierarchy).size(px(12.0)).text_color(theme.dim()))
-                .child("SCHEMATIC HIERARCHY"),
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .child(icon(Icon::Hierarchy).size(px(12.0)).text_color(theme.dim()))
+                        .child("SCHEMATIC HIERARCHY"),
+                )
+                .children(add_top_btn),
         )
         .child(list)
 }

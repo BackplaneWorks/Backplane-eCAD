@@ -1539,6 +1539,8 @@ enum Ask {
     Label(LabelKind),
     SheetName,
     SheetFile { name: String },
+    TopSheetName,
+    TopSheetFile { name: String },
     /// The labels inside the sheet that have no pin yet, with their shapes.
     SheetPin { inside: Vec<(String, String)> },
     /// The footprint to carry, out of all on the board as the list shows them.
@@ -7608,7 +7610,7 @@ impl KicadBloodPane {
             Ask::ViaTo { .. } => self.other_copper(),
             Ask::Stack { .. } => self.stack_names(),
             Ask::Label(LabelKind::Flag) => self.class_names(),
-            Ask::SheetFile { .. } => self.sheet_files(),
+            Ask::SheetFile { .. } | Ask::TopSheetFile { .. } => self.sheet_files(),
             Ask::Unfold { nets, .. } => nets.clone(),
             Ask::ChangeSheet(rows) => rows.iter().map(|r| r.0.clone()).collect(),
             Ask::Wizard(q) => q.choices.clone(),
@@ -7873,6 +7875,22 @@ impl KicadBloodPane {
             Ask::SheetFile { name } => {
                 let result = self.draw_sheet(name, &value);
                 return self.say(result);
+            }
+            Ask::TopSheetName => return self.ask_top_sheet_file(value),
+            Ask::TopSheetFile { name } => {
+                let result = self.add_top_sheet(&name, &value);
+                if let Ok(created) = &result {
+                    if let Some(instance_path) = self
+                        .hierarchy
+                        .tree
+                        .as_ref()
+                        .and_then(|t| t.find_by_file(created).into_iter().find(|n| n.depth == 0).map(|n| n.instance_path.clone()))
+                    {
+                        let _ = self.hierarchy.enter_sheet(&instance_path);
+                    }
+                    self.open(created.clone(), None, cx);
+                }
+                return self.say(result.map(|_| ()));
             }
             Ask::SheetPin { inside } => {
                 let result = self.place_sheet_pins(value, inside);
@@ -8487,6 +8505,7 @@ impl KicadBloodPane {
                             | Ask::Property { .. }
                             | Ask::SheetPage { .. }
                             | Ask::SheetFile { .. }
+                            | Ask::TopSheetFile { .. }
                             | Ask::SheetPin { .. }
                             | Ask::Unfold { .. }
                             | Ask::SwapPin { .. }
@@ -10675,6 +10694,12 @@ impl KicadBloodPane {
                         cx.notify();
                         return;
                     }
+                    Some(Entry::AddTopSheet) => {
+                        let asked = self.ask_top_sheet();
+                        self.say(asked);
+                        cx.notify();
+                        return;
+                    }
                     Some(Entry::Variables) => {
                         let opened = self.open_variables();
                         self.say(opened);
@@ -12405,6 +12430,7 @@ enum Entry {
     Bulk(bulk::Kind),
     Variables,
     SheetPage,
+    AddTopSheet,
     Zone(zones::Order),
     Reshape(reshape::Act),
     /// Put an origin with the next click, or back in the corner.
@@ -14380,6 +14406,7 @@ fn palette(id: &str) -> Option<Entry> {
         "sim.save_workbook_as" => return Some(SimSaveWorkbookAs),
         "tools.pcb_calculator" => return Some(Calculator),
         "edit.sheet_page" => return Some(SheetPage),
+        "edit.add_top_sheet" => return Some(AddTopSheet),
         "file.print" => Command::Print,
         "file.export" => Command::Export,
         "file.export_gerbers" => return export(ui::ExportFormat::Gerbers),
@@ -15597,6 +15624,8 @@ impl KicadBloodPane {
                 Ask::Label(LabelKind::Flag) => "Net class for the net it stands on".to_string(),
                 Ask::SheetName => "Name of the sheet".to_string(),
                 Ask::SheetFile { name } => format!("File of {name}"),
+                Ask::TopSheetName => "Name of the top-level sheet".to_string(),
+                Ask::TopSheetFile { name } => format!("File of top-level sheet {name}"),
                 Ask::SheetPin { .. } => "Pin of the sheet".to_string(),
                 Ask::ClassNets { .. } => format!("Nets for a net class · {} match", prompt.choices.len()),
                 Ask::ClassName { pattern } => format!("Net class for {pattern}"),
@@ -16096,6 +16125,10 @@ impl KicadBloodPane {
             }
             HierarchyAction::EditPage { instance_path } => {
                 let asked = self.ask_page(Some(instance_path));
+                self.say(asked);
+            }
+            HierarchyAction::AddTopSheet => {
+                let asked = self.ask_top_sheet();
                 self.say(asked);
             }
             HierarchyAction::LeaveSheet => {

@@ -100,6 +100,24 @@ impl KicadBloodPane {
         self.sync();
         Ok(())
     }
+    /// Asks for the name of a new top-level sheet in this project.
+    pub(super) fn ask_top_sheet(&mut self) -> Result<(), String> {
+        self.schematic_only()?;
+        self.hierarchy.tree.as_ref().ok_or("Open a schematic first")?;
+        self.ask(Ask::TopSheetName, "");
+        Ok(())
+    }
+    /// Asks for the filename of a new top-level sheet after its name was entered.
+    pub(super) fn ask_top_sheet_file(&mut self, name: String) {
+        let name = name.trim().to_owned();
+        if name.is_empty() || name.chars().any(char::is_control) {
+            self.say(Err("Top-level sheet name cannot be empty.".into()));
+            return;
+        }
+        let safe = |c: char| if c.is_whitespace() || c.is_control() || "/\\:*?\"<>|".contains(c) { '_' } else { c };
+        let file = format!("{}.kicad_sch", name.chars().map(safe).collect::<String>());
+        self.ask(Ask::TopSheetFile { name }, file);
+    }
     /// Creates a new top-level schematic sheet in the current project's `.kicad_pro`
     /// (`schematic.top_level_sheets`) and refreshes the hierarchy tree.
     pub(super) fn add_top_sheet(&mut self, name: &str, filename: &str) -> Result<PathBuf, String> {
@@ -729,4 +747,109 @@ fn create_top_sheet_registers_in_project_and_loads_in_hierarchy() {
     assert_eq!(top_nodes.len(), 2);
     assert_eq!(top_nodes[1].name, "Power Supply");
     assert_eq!(top_nodes[1].file, added);
+}
+
+#[core::prelude::v1::test]
+#[ignore = "requires isolated X display and Blood runtime"]
+fn add_top_sheet_through_prompt_updates_hierarchy_and_opens_sheet() {
+    crate::window_test::on_main(add_top_sheet_in_window)
+}
+
+fn add_top_sheet_in_window() {
+    use gpui::{AppContext, Application, WindowOptions};
+    use std::{cell::Cell, rc::Rc};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    let pro = dir.join("demo.kicad_pro");
+    let root = dir.join("demo.kicad_sch");
+    std::fs::write(&pro, r#"{"meta":{"filename":"demo.kicad_pro","version":3}}"#).unwrap();
+    project::make_schematic(&root).unwrap();
+
+    let done = Rc::new(Cell::new(false));
+    let ended = done.clone();
+    Application::new().with_assets(crate::ui::icons::Assets).run(move |cx| {
+        let made = Rc::new(std::cell::RefCell::new(None));
+        let (keep, root_path) = (made.clone(), root.clone());
+        let window = cx
+            .open_window(WindowOptions::default(), |window, cx| {
+                let pane = cx.new(|cx| {
+                    KicadBloodPane::new(
+                        Options { started: Instant::now(), path: Some(root_path), socket: None, timings: false },
+                        window,
+                        cx,
+                    )
+                });
+                keep.replace(Some(pane.clone()));
+                pane
+            })
+            .unwrap();
+        let pane = made.take().unwrap();
+        cx.spawn(async move |cx| {
+            let until = async |cx: &mut gpui::AsyncApp, ready: &dyn Fn(&KicadBloodPane) -> bool| {
+                for _ in 0..200 {
+                    if pane.update(cx, |p, _| ready(p)).unwrap() {
+                        return true;
+                    }
+                    cx.background_executor().timer(Duration::from_millis(25)).await;
+                }
+                false
+            };
+            assert!(
+                until(cx, &|p| p.sheets.contains_key(&EditorMode::Schematic) && p.hierarchy.tree.is_some()).await,
+                "initial schematic opened"
+            );
+
+            // Trigger AddTopSheet via HierarchyAction, then answer both prompts.
+            window
+                .update(cx, |p, window, cx| {
+                    p.handle_hierarchy_action(HierarchyAction::AddTopSheet, window, cx);
+                    assert!(matches!(p.prompt.as_ref().map(|pr| &pr.ask), Some(Ask::TopSheetName)));
+                    p.prompt.as_mut().unwrap().value = "Power Supply".into();
+                    p.answer(window, cx);
+                    assert!(matches!(
+                        p.prompt.as_ref().map(|pr| (&pr.ask, pr.value.as_str())),
+                        Some((Ask::TopSheetFile { name }, "Power_Supply.kicad_sch")) if name == "Power Supply"
+                    ));
+                    p.prompt.as_mut().unwrap().value = "power_top.kicad_sch".into();
+                    p.answer(window, cx);
+                })
+                .unwrap();
+
+            let added = dir.join("power_top.kicad_sch");
+            assert!(added.is_file(), "new top-level sheet file created on disk");
+            assert!(
+                until(cx, &|p| {
+                    p.sheets
+                        .get(&EditorMode::Schematic)
+                        .is_some_and(|s| is_file(s.doc.path(), &added))
+                })
+                .await,
+                "new top-level sheet opened as active sheet"
+            );
+
+            pane.update(cx, |p, _| {
+                let tree = p.hierarchy.tree.as_ref().unwrap();
+                let tops: Vec<_> = tree.nodes.iter().filter(|n| n.depth == 0).collect();
+                assert_eq!(tops.len(), 2, "two top-level sheets in hierarchy");
+                assert_eq!(tops[1].name, "Power Supply");
+                assert!(is_file(&tops[1].file, &added));
+                assert_eq!(p.hierarchy.active_path, tops[1].instance_path);
+            })
+            .unwrap();
+
+            // Verify .kicad_pro contains both top_level_sheets entries.
+            let proj: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&pro).unwrap()).unwrap();
+            let tops = proj["schematic"]["top_level_sheets"].as_array().unwrap();
+            assert_eq!(tops.len(), 2);
+            assert_eq!(tops[0]["filename"], "demo.kicad_sch");
+            assert_eq!(tops[1]["filename"], "power_top.kicad_sch");
+            assert_eq!(tops[1]["name"], "Power Supply");
+
+            ended.set(true);
+            cx.update(crate::window_test::finish).unwrap();
+        })
+        .detach();
+    });
+    assert!(done.get(), "top-level sheet creation window test did not finish");
 }
