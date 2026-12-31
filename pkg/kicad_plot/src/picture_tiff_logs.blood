@@ -179,6 +179,10 @@ fn sgi_log(d: [u8], w: u64, h: u64, grey: bool, short: bool) -> Vec<u8> {
 
 /// tif_pixarlog.c: steps of eleven bits, to numbers of `bits` bits with the low byte first.
 fn pixar_log(packed: [u8], w: u64, h: u64, each: u64, bits: u64, big: bool) -> Vec<u8> {
+    pixar_rows(packed, w, h, each, bits, big, std.os.windows() || std.os.macos())
+}
+
+priv fn pixar_rows(packed: [u8], w: u64, h: u64, each: u64, bits: u64, big: bool, modern: bool) -> Vec<u8> {
     let count = w * h * each
     let d = inflate_loose(packed, count * 2)
     if d.len() < count * 2 || !(bits is 8 | 16) { return [] }
@@ -197,9 +201,9 @@ fn pixar_log(packed: [u8], w: u64, h: u64, each: u64, bits: u64, big: bool) -> V
     for i in 0..count { steps.push(if big { d[i * 2].to_u64() * 256 + d[i * 2 + 1].to_u64() } else { d[i * 2].to_u64() + d[i * 2 + 1].to_u64() * 256 }) }
     for _ in 0..each { steps.push(0) }
     let line = w * each
-    // With three or four numbers a pixel each row is summed up from its start. With others libtiff leaves the first pixel
-    // out of the sums, and adds those of a row to the first pixel of the next.
-    let clean = each is 3 | 4
+    // libtiff 4.7.2 on macOS and Windows restarts prediction at every row for all channel counts.
+    // The Linux release skips the first pixel and carries into the next row outside RGB and RGBA.
+    let clean = modern || (each is 3 | 4)
     let out: Vec<u8> = Vec.with_capacity(count * bits / 8)
     for y in 0..h {
         for x in 0..line {
@@ -212,6 +216,14 @@ fn pixar_log(packed: [u8], w: u64, h: u64, each: u64, bits: u64, big: bool) -> V
         }
     }
     out
+}
+
+test "PixarLog grayscale prediction restarts on each row in libtiff 4.7.2" {
+    // Two rows of differences, [1250, 0, 0] and [0, 0, 1250], compressed with zlib.
+    let data: [u8] = [120, 156, 123, 196, 194, 0, 5, 143, 88, 0, 12, 152, 1, 205]
+    assert pixar_rows(data, 3, 2, 1, 8, false, true) == [255, 255, 255, 0, 0, 255]
+    assert pixar_rows(data, 3, 2, 1, 16, false, true) == [255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 255, 255]
+    assert pixar_rows(data, 3, 2, 1, 8, false, false) == [255, 0, 0, 0, 0, 255]
 }
 
 /// Two bits a pixel, from a NeXT.
