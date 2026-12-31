@@ -150,6 +150,33 @@ fn drill_depth(board: kicad_cli.model.BoardModel, s: Span) -> i64 {
     total
 }
 
+// Coincident holes can carry different Gerber component attributes. KiCad
+// enumerates vias then pads and leaves exact ties to the platform's std::sort.
+fn compare_hits(a: DrillHit, b: DrillHit) -> Ordering {
+    a.bare.cmp(b.bare).then(a.diam_nm.cmp(b.diam_nm)).then(a.use.rank().cmp(b.use.rank())).then(a.x.cmp(b.x)).then(a.y.cmp(b.y))
+}
+
+fn ordered_hits(hits: [DrillHit]) -> Vec<DrillHit> {
+    let order = kicad_cli.library_sort.board_rows(hits.len(), |i, j| compare_hits(hits[i], hits[j]))
+    let out: Vec<DrillHit> = []
+    for i in order { out.push(hits[i]) }
+    out
+}
+
+test "coincident drill hits keep the platform order of component attributes" {
+    let hits: Vec<DrillHit> = []
+    for i in 0..17 {
+        let x = (i / 2).to_i64()
+        hits.push(DrillHit { use: .Pad, diam_nm: 500000, x, y: 0, x1_nm: x, y1_nm: 0, x2_nm: x, y2_nm: 0, source: i })
+    }
+    let sorted = ordered_hits(hits)
+    for i in 0..17 {
+        // With 17 hits libstdc++ partitions once and swaps the first pair.
+        let swap = !std.os.windows() && !std.os.macos() && i < 2
+        assert sorted[i].source == (if swap { 1 - i } else { i })
+    }
+}
+
 /// The holes of a span in KiCad's order, with their tools.
 fn holes_of(board: kicad_cli.model.BoardModel, s: Span, plating: Plating, plot_origin: bool = false) -> Holes {
     let count = board.copper_layers
@@ -198,9 +225,7 @@ fn holes_of(board: kicad_cli.model.BoardModel, s: Span, plating: Plating, plot_o
             }
         }
     }
-    hits.sort_by { a, b =>
-        a.bare.cmp(b.bare).then(a.diam_nm.cmp(b.diam_nm)).then(a.use.rank().cmp(b.use.rank())).then(a.x.cmp(b.x)).then(a.y.cmp(b.y))
-    }
+    hits = ordered_hits(hits)
     let tools: Vec<DrillTool> = []
     for i in 0..hits.len() {
         let h = hits[i]
