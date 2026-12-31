@@ -48,6 +48,9 @@ def run(exe, home, kind, asked, frame):
     except subprocess.TimeoutExpired: return ("time", "", "")
     drawn = "\n".join(l for l in out.read_text().split("\n") if "date" not in l) if out.exists() else ""
     said = (p.stdout + p.stderr).decode("utf-8", "replace")
+    # On Windows the standalone reference can warn about its own font configuration.
+    if os.name == "nt":
+        said = "\n".join(line for line in said.splitlines() if line != "Fontconfig error: Cannot load default config file: No such file: (null)")
     said = [l for l in said.splitlines() if l and not re.search(r"Plotted to|^Done|deprecated|\d\d:\d\d:\d\d|\x1b\[", l)]
     return (p.returncode, drawn, "\n".join(sorted(said)).replace(str(home), ""))
 

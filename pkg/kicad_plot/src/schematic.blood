@@ -1864,6 +1864,23 @@ fn filled_path(path: str, dir: str, vars: Map<str, str>) -> Option<str> {
 /// The sheet KiCad knows by the name `empty.kicad_wks`, with a single point.
 priv const EMPTY_FRAME: str = "(kicad_wks (version 20210606) (generator pl_editor) (setup (textsize 1.5 1.5) (linewidth 0.15) (textlinewidth 0.15) (left_margin 10) (right_margin 10) (top_margin 10) (bottom_margin 10)) (line (name \"segm1:Line\") (start 0 0) (end 0 0)))"
 
+// The CLI resolves an explicit drawing sheet before passing it to the plotter.
+priv fn frame_rooted(p: str) -> bool {
+    p.starts_with("/") || p.starts_with("\\\\") ||
+        (p.len() >= 3 && p.byte(1) == ':' && (p.byte(2) == '/' || p.byte(2) == 92))
+}
+
+priv fn frame_path(dir: str, p: str) -> str {
+    if frame_rooted(p) { p.clone() } else { std.path.join(dir, p) }
+}
+
+test "absolute drawing sheets keep their drive instead of gaining the project folder" {
+    assert frame_path("D:/project", "C:/forms/a.kicad_wks") == "C:/forms/a.kicad_wks"
+    assert frame_path("D:/project", "C:\\forms\\a.kicad_wks") == "C:\\forms\\a.kicad_wks"
+    assert frame_path("/project", "/forms/a.kicad_wks") == "/forms/a.kicad_wks"
+    assert frame_path("project", "a.kicad_wks") == std.path.join("project", "a.kicad_wks")
+}
+
 /// The file of the drawing sheet `name` and where it lies; nothing where KiCad takes its own in place of one that is
 /// not there. Only schematics know the empty one by its name.
 fn frame_file(name: str, on_board: bool, root: kicad_sexpr.Tree, dir: str, vars: Map<str, str>) -> Option<(Vec<u8>, str)> needs { std.sys.Fs } fails { Unsupported } {
@@ -1883,11 +1900,12 @@ fn frame_file(name: str, on_board: bool, root: kicad_sexpr.Tree, dir: str, vars:
     let rest = if vars.lookup("KICAD_USER_TEMPLATE_DIR") is .Some(_) { std.text.replace(name, "$${KICAD_USER_TEMPLATE_DIR}", "") } else { name.clone() }
     if rest.contains("KICAD") || name.contains("KISYS") || name.contains("$$(") { fail Unsupported { what: "drawing sheet path" } }
     let place = ""
-    if filled_path(name, dir, vars) is .Some(p) { place = if p.starts_with("/") { p } else { std.path.join(dir, p) } }
+    if filled_path(name, dir, vars) is .Some(p) { place = frame_path(dir, p) }
     if place.is_empty() || !(std.sys.Fs.exists(place) ?? true) { return .None }
     let bytes = std.sys.Fs.read(place) catch { _ => fail Unsupported { what: "drawing sheet file" } }
     // It is named from the root of the disk.
-    if !place.starts_with("/") && !(place.len() > 1 && place.byte(1) == ':') { place = std.path.join(std.path.resolve(".") catch { _ => "" }, place) }
+    if !frame_rooted(place) { place = std.path.join(std.path.resolve(".") catch { _ => "" }, place) }
+    if std.os.windows() { place = std.text.replace(place, "/", "\\") }
     .Some((bytes, place))
 }
 
