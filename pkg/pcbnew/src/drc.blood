@@ -1041,8 +1041,14 @@ priv fn silk_order_changed(s: State, b: pcbnew.board.Board, c: Change, area: pcb
         for l in if side == 0 { FRONT_SIDE } else { BACK_SIDE } {
             if !pcbnew.board.has(layers,l) { continue }
             if !custom && !(l is 5 | 7) && !(b.mask_min_width <= 0 && (l is 1 | 3)) { continue }
+            // What leads the search is in a tree of its own, with bounds of its own.
+            if l is 5 | 7 {
+                let tree = silk_tree(s,b,l,true)
+                let q = tree.box
+                if tree.tied || !(area.x0 > q.x0 && area.x1 < q.x1 && area.y0 > q.y0 && area.y1 < q.y1) { return true }
+            }
             if silk_tree(s,b,l).tied { return true }
-            let bounds = tree_bounds(s,b,l)
+            let bounds = tree_bounds(s,b,l,false)
             if area.x0 > bounds.x0 && area.x1 < bounds.x1 && area.y0 > bounds.y0 && area.y1 < bounds.y1 { continue }
             if c.items.len() != 1 { return true }
             let i = c.items[0]
@@ -3222,12 +3228,15 @@ priv fn hits(h: pcbnew.geom.Hit, limit: i64) -> bool {
     h.d < pcbnew.geom.FAR && (h.sure || (h.d == 0.0 && !h.rim) || h.d < limit.to_f64())
 }
 
-/// Does any of an item lie on the board? KiCad 11 asks this of whole items: silkscreen and lettering beside
-/// the board is of no concern, and all of what reaches onto it is.
+/// Does any of an item lie on the board? KiCad 11 asks this of whole items: lettering beside the board is of no
+/// concern, nor is silkscreen there next to a single mask opening, and all of what reaches onto it is.
 priv fn on_board(s: State, b: pcbnew.board.Board, i: u64) -> bool {
     if pcbnew.outline.is_empty(s.outline) { return true }
     let it = b.items[i]
     if !pcbnew.geom.box_hits(it.bb, s.outline.bb) { return false }
+    // KiCad asks for the upright box around an item first. For a text box that is the box turned with its text, while its shape
+    // is the box as it was drawn and the letters.
+    if it.kind == .TextBox && frame_box(b, i) is .Some(q) { if !pcbnew.outline.reaches(b.geo, s.outline, q) { return false } }
     for q in it.shapes { if pcbnew.outline.gap(b.geo, s.outline, q.span, 0).d == 0.0 { return true } }
     it.hole.len > 0 && pcbnew.outline.gap(b.geo, s.outline, it.hole, 0).d == 0.0
 }
@@ -3257,7 +3266,7 @@ priv fn silk(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board,
         if it.layers & 160 == 0 || it.shapes.is_empty() || hidden_text(b, i) || pcbnew.board.is_cell(b, i) { continue }
         if it.kind == .Zone && b.zones[it.sub].rule_area { continue }
         // The silk side of a pair leads, so look from every silk item near the change.
-        if !on_board(s, b, i) { continue }
+        let here = on_board(s, b, i)
         let mine_on = run.all_silk || live(run, b, i)
         let near = pcbnew.boxes.query(s.all, pcbnew.geom.box_grow(it.bb, far))
         for side in 0..2 {
@@ -3277,7 +3286,8 @@ priv fn silk(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board,
                     if !custom && !(l is 5 | 7) && !(is_mask && single_masks) { continue }
                     let sh = face(s, b, j, l)
                     if o.kind == .Via && !pcbnew.board.has(b.vias[o.sub].open, if side == 0 { 1 } else { 3 }) { sh = o.hole }
-                    if l == first && !on_board(s, b, j) { continue }
+                    // Of two items on silk either may be the one on the board.
+                    if !here && (l != first || !on_board(s, b, j)) { continue }
                     let f = pcbnew.rules.find(s.rules, b, .Silk, i, j, l)
                     let c: i64 = if f.severity == .Ignore { -1 } else { f.min ?? -1 }
                     if is_mask && single_masks && f.severity != .Ignore { c = std.num.max(c, 0) }
@@ -3330,7 +3340,7 @@ priv fn silk(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board,
     }
 }
 
-/// With a minimum mask web KiCad tests silk against the whole mask and names only the silk item. Openings closer
+/// With a minimum mask web KiCad tests silk against the whole mask, beside the board too, and names only the silk item. Openings closer
 /// together than the web are one, and slivers narrower than it are gone, so this lists what comes near an opening and
 /// `settle_whole_mask` decides.
 priv fn silk_on_mask(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board, i: u64, first: u64, near: [u64]) {

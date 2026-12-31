@@ -408,8 +408,10 @@ priv fn bend_near_disc(q: Curve, c: pcbnew.geom.P, r: i64) -> Span2 {
     // Where rounding leaves no place of the arc within its own sweep, KiCad's two points stay at the origin, and meet there.
     if s.sq == NEVER { return Span2 { x: pcbnew.geom.pt(0, 0), y: pcbnew.geom.pt(0, 0), sq: 0 } }
     let half = q.width / 2
+    // Since KiCad 11 a rim within the arc's width is where they meet, not halfway to the arc's edge.
+    if s.sq < half * half { return Span2 { x: s.y, y: s.y, sq: 0 } }
     s.x = pcbnew.geom.add(s.x, resized(narrow(pcbnew.geom.sub(s.y, s.x)), half))
-    s.sq = if s.sq < half * half { 0 } else { wrapped_square(s.x, s.y) }
+    s.sq = wrapped_square(s.x, s.y)
     s
 }
 
@@ -453,11 +455,14 @@ priv fn bend_near_bend(p: Curve, q: Curve) -> Span2 {
     s.slimmed(p.width, q.width)
 }
 
+/// Both points drawn towards each other by half the arcs' widths. Since KiCad 11 the second arc's line is where they meet if
+/// it lies within the width of the first, and else the first arc's edge if that lies within the width of the second.
 fn Span2.slimmed(s: Span2, w: i64, o: i64) -> Span2 {
+    if s.sq < (w / 2) * (w / 2) { return Span2 { x: s.y, y: s.y, sq: 0 } }
     let x = pcbnew.geom.add(s.x, resized(narrow(pcbnew.geom.sub(s.y, s.x)), w / 2))
+    if wrapped_square(x, s.y) < (o / 2) * (o / 2) { return Span2 { x, y: x, sq: 0 } }
     let y = pcbnew.geom.add(s.y, resized(narrow(pcbnew.geom.sub(x, s.y)), o / 2))
-    let half = w / 2 + o / 2
-    Span2 { x, y, sq: if s.sq < half * half { 0 } else { wrapped_square(x, y) } }
+    Span2 { x, y, sq: wrapped_square(x, y) }
 }
 
 /// collideSingleShapes.

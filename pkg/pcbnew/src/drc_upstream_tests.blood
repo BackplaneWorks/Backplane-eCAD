@@ -9,8 +9,8 @@ const UPSTREAM: str = r#"(kicad_pcb (version 20261031) (general (thickness 1.6))
 
 const PLAIN: str = r#"{"net_settings":{"meta":{"version":5},"classes":[{"name":"Default","clearance":0.2}]},"board":{"design_settings":{"defaults":{},"rules":{"min_text_height":0.8,"min_text_thickness":0.08}}}}"#
 
-priv fn told_of(body: str, dru: str, kind: str, project: str = "") -> Vec<str> needs { std.tasks.Tasks } fails { pcbnew.board.Bad, std.json.Bad } {
-    let b = pcbnew.board.parse(UPSTREAM.replace("BODY", body))?
+priv fn told_of(body: str, dru: str, kind: str, project: str = "", web: str = "0") -> Vec<str> needs { std.tasks.Tasks } fails { pcbnew.board.Bad, std.json.Bad } {
+    let b = pcbnew.board.parse(UPSTREAM.replace("(pad_to_mask_clearance 0)", "(pad_to_mask_clearance 0) (solder_mask_min_width $web)").replace("BODY", body))?
     let settings = if project.is_empty() { PLAIN } else { project }
     pcbnew.board.read_project(mut b, settings)?
     let s = prepare(mut b, settings, dru)
@@ -70,6 +70,65 @@ test "lettering and silkscreen beside the board go unchecked, and all of what re
             (footprint "l:x" (layer "F.Cu") (uuid "f") (at 50 10) (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask") (net "A") (uuid "p1")) (pad "2" smd rect (at 0 10) (size 1 1) (layers "F.Cu" "F.Mask") (net "A") (uuid "p2")))"#
         assert told_of(pads, "", "silk_over_copper")? == ["on p1"]
     }
+}
+
+priv fn at_edge(s: str, on: bool) -> str { if on { s.replace("X0", "39").replace("X1", "42") } else { s.replace("X0", "41").replace("X1", "44") } }
+
+test "of two items on silk one on the board is enough, and a whole mask is met beside it too" {
+    provide { std.tasks.PoolTasks } {
+        // The board ends at x = 40. One line is a footprint's, as two drawings of the board never meet.
+        let part = r#"(footprint "l:x" (layer "F.Cu") (uuid "f") (at 0 0) (fp_line (start X0 10) (end X1 10) (stroke (width 0.2) (type solid)) (layer "F.SilkS") (uuid "P")))"#
+        let drawing = r#"(gr_line (start X0 10) (end X1 10) (stroke (width 0.2) (type solid)) (layer "LAYER") (uuid "D"))"#
+        for part_on in [true, false] {
+            for drawing_on in [true, false] {
+                let silk = "${at_edge(part, part_on)} ${at_edge(drawing, drawing_on)}"
+                assert told_of(silk.replace("LAYER", "F.SilkS"), "", "silk_overlap")?.len() == (if part_on || drawing_on { 1 } else { 0 })
+                // Next to one opening the silkscreen has to be on the board, next to the joined mask nothing has to.
+                let mask = silk.replace("LAYER", "F.Mask")
+                assert told_of(mask, "", "silk_over_copper")?.len() == (if part_on { 1 } else { 0 })
+                assert told_of(mask, "", "silk_over_copper", "", "0.1")? == ["P"]
+            }
+        }
+    }
+}
+
+test "the round anchor of a custom pad is as wide and as high as the pad" {
+    provide { std.tasks.PoolTasks } {
+        let body = r#"(footprint "l:x" (layer "F.Cu") (uuid "f") (at 20 20) (pad "1" smd custom (at 0 0 TURN) (size 1 2) (layers "F.Cu") (net "A") (uuid "p")
+                (options (clearance outline) (anchor circle)) (primitives (gr_poly (pts (xy 0 0) (xy 0.1 0) (xy 0.1 0.1)) (width 0) (fill yes)))))
+            (segment (start 19 18.75) (end 21 18.75) (width 0.2) (layer "F.Cu") (net "B") (uuid "above")) (segment (start 21.25 19) (end 21.25 21) (width 0.2) (layer "F.Cu") (net "B") (uuid "beside"))"#
+        // A circle as wide as the pad would be 0.65 mm from both.
+        assert told_of(body.replace("TURN", "0"), "", "clearance")? == ["above p"]
+        assert told_of(body.replace("TURN", "90"), "", "clearance")? == ["beside p"]
+    }
+}
+
+test "a text box is on the board if the box around it turned reaches it, and the box as drawn or a letter does" {
+    provide { std.tasks.PoolTasks } {
+        // The box is 3 mm by 1 mm around (20, 20), in a cutout that ends DOWN below its middle and RIGHT to the right of it.
+        let body = r#"(gr_rect (start 14 14) (end RIGHT DOWN) (stroke (width 0.05) (type solid)) (fill no) (layer "Edge.Cuts") (uuid "cut"))
+            (gr_text_box "WORDS" (start 18.5 19.5) (end 21.5 20.5) (margins 0.05 0.05 0.05 0.05) (angle TURN) (layer "F.SilkS") (uuid "t")
+                (effects (font (size 0.4 0.4) (thickness 0.05)) (justify left)) (border no) (stroke (width 0.02) (type solid)))"#
+        // Level text runs out of the box on the right, which does not count.
+        for (words, turn, right, down, there) in [
+            ("I", "0", "21.4", "26", true), ("I", "0", "21.6", "26", false), ("WWWWWWWWWWWWWW", "0", "21.6", "26", false)
+            // Turned, the box stands on its end. It is still drawn lying, so only the letters reach down.
+            ("I", "90", "20.4", "26", true), ("I", "90", "20.6", "26", false), ("I", "90", "26", "21.2", true), ("I", "90", "26", "21.6", false)
+        ] {
+            let text = body.replace("WORDS", words).replace("TURN", turn).replace("RIGHT", right).replace("DOWN", down)
+            assert told_of(text, "", "text_height")?.is_empty() == !there
+        }
+    }
+}
+
+test "a line is in a box where it passes through, touches or lies within" {
+    let q = pcbnew.geom.Box2 { x0: 0, y0: 0, x1: 100, y1: 50 }
+    let at = pcbnew.geom.pt(-10, 25)
+    assert pcbnew.outline.line_in_box(at, pcbnew.geom.pt(200, 30), q)
+    assert pcbnew.outline.line_in_box(pcbnew.geom.pt(10, 10), pcbnew.geom.pt(20, 20), q)
+    assert pcbnew.outline.line_in_box(pcbnew.geom.pt(-50, 50), pcbnew.geom.pt(150, 50), q)
+    assert !pcbnew.outline.line_in_box(at, pcbnew.geom.pt(-10, 500), q)
+    assert !pcbnew.outline.line_in_box(pcbnew.geom.pt(-20, 40), pcbnew.geom.pt(20, 80), q)
 }
 
 test "a creepage path goes round a slot that is an ellipse" {

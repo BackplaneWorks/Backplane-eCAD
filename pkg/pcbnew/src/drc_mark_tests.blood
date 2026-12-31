@@ -41,3 +41,16 @@ test "an arc is marked on itself by a track and halfway across to another arc" {
     let o = curve_of(at(203000, -100000), at(103000, 0), at(203000, 100000), 1000)
     assert spot(bend_body(q), bend_body(o), 3000) == at(101500, 0)
 }
+
+test "a rim or line that only reaches into an arc's width is marked itself, not halfway to the other edge" {
+    let q = curve_of(at(0, -100000), at(100000, 0), at(0, 100000), 1000)
+    assert spot(bend_body(q), disc_body(at(101200, 0), 900), 0) == at(100300, 0)
+    // The other arc's line lies outside the width of the first, but the edges overlap.
+    let o = curve_of(at(200800, -100000), at(100800, 0), at(200800, 100000), 1000)
+    assert spot(bend_body(q), bend_body(o), 0) == at(100500, 0)
+    assert spot(bend_body(o), bend_body(q), 0) == at(100300, 0)
+    // And here it lies inside.
+    let near = curve_of(at(200200, -100000), at(100200, 0), at(200200, 100000), 1000)
+    assert spot(bend_body(q), bend_body(near), 0) == at(100200, 0)
+    assert spot(bend_body(near), bend_body(q), 0) == at(100000, 0)
+}

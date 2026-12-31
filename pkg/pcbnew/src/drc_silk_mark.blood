@@ -7,14 +7,17 @@ priv struct SilkTree { box: pcbnew.geom.Box2, place: Map<u64, u64>, tied: bool =
 
 const PIECES: u64 = 1048576
 
-priv fn silk_tree(s: State, b: pcbnew.board.Board, layer: u64) -> SilkTree {
-    let out = SilkTree { box: tree_bounds(s, b, layer), place: Map.new() }
+/// `leading` is the tree of the silkscreen KiCad goes through. Since KiCad 11 it holds only what lies on the board; the one
+/// it looks things up in holds everything.
+priv fn silk_tree(s: State, b: pcbnew.board.Board, layer: u64, leading: bool = false) -> SilkTree {
+    let out = SilkTree { box: tree_bounds(s, b, layer, leading), place: Map.new() }
     // KiCad goes through tracks, drawings, zones and then each footprint's fields, pads, drawings and zones.
     let rows: Vec<(u64, u64)> = []
     for i in 0..b.items.len() {
         let it = b.items[i]
         if it.shapes.is_empty() || pcbnew.board.is_cell(b, i) || !pcbnew.board.has(it.layers | on_mask(b, i), layer) { continue }
         if (it.kind == .Zone && b.zones[it.sub].rule_area) || (it.kind == .Field && hidden_text(b, i)) { continue }
+        if leading && !on_board(s, b, i) { continue }
         let rank: u64 = match it.kind {
             .Track | .Arc | .Via => 0
             .Field => if it.fp == NONE { 1 } else { 0 }
@@ -45,7 +48,7 @@ priv fn silk_tree(s: State, b: pcbnew.board.Board, layer: u64) -> SilkTree {
     move out
 }
 
-priv fn tree_bounds(s: State, b: pcbnew.board.Board, layer: u64) -> pcbnew.geom.Box2 {
+priv fn tree_bounds(s: State, b: pcbnew.board.Board, layer: u64, leading: bool) -> pcbnew.geom.Box2 {
     let out = pcbnew.geom.box_empty()
     let seen = false
     for i in 0..b.items.len() {
@@ -54,6 +57,7 @@ priv fn tree_bounds(s: State, b: pcbnew.board.Board, layer: u64) -> pcbnew.geom.
         if (it.kind == .Zone && b.zones[it.sub].rule_area) || (it.kind == .Field && hidden_text(b, i)) { continue }
         // Middles lie inside the item's box, so most items cannot widen the bounds.
         if seen && !pcbnew.board.is_table(b, i) && it.bb.x0 >= out.x0 && it.bb.x1 <= out.x1 && it.bb.y0 >= out.y0 && it.bb.y1 <= out.y1 { continue }
+        if leading && !on_board(s, b, i) { continue }
         for leaf in item_leaves(s, b, i, layer) {
             out = pcbnew.geom.box_add(out, middle(leaf.bb), 0)
             seen = true
@@ -116,17 +120,22 @@ priv fn silk_spot(s: State, b: pcbnew.board.Board, i: u64, first: u64, j: u64, l
         } }
         return SilkSpot {}
     }
-    // Two silkscreen items look for each other, and the one with the lower identifier leads in the comparison.
+    // Two silkscreen items look for each other, those on the board only, and the one with the lower identifier leads in the
+    // comparison.
+    if !on_board(s, b, i) { x = [] }
+    let sought = y
+    y = if on_board(s, b, j) { curve_order(right, j, silk) } else { [] }
+    let seekers = curve_order(left, i, other)
     let m: u64 = 0
     let n: u64 = 0
     while m < x.len() || n < y.len() {
         if n == y.len() || (m < x.len() && x[m].0 <= y[n].0) {
-            for q in y {
+            for q in sought {
                 if pcbnew.parts.leaf_touch(left[x[m].1], right[q.1], reach) is .Some(at) { return SilkSpot { hit: .Some(at) } }
             }
             m += 1
         } else {
-            for p in x {
+            for p in seekers {
                 if pcbnew.parts.leaf_touch(left[p.1], right[y[n].1], reach) is .Some(at) { return SilkSpot { hit: .Some(at) } }
             }
             n += 1
@@ -143,15 +152,16 @@ priv fn settle_silk(mut found: Vec<Violation>, s: State, b: pcbnew.board.Board) 
         let v = found[i]
         if !(v.kind == "silk_overlap" || v.kind == "silk_over_copper") || v.items.len() != 2 || v.layer >= 64 { continue }
         on.push(i)
-        for l in [silk_side(b, v), v.layer] { if !layers.contains(l) { layers.push(l) } }
+        if !layers.contains(v.layer) { layers.push(v.layer) }
     }
     if on.is_empty() { return }
     let trees = std.tasks.par_map_dynamic(layers, 1, |l: u64| -> SilkTree { silk_tree(s, b, l) })
+    let leading = std.tasks.par_map_dynamic([5u64, 7], 1, |l: u64| -> SilkTree { silk_tree(s, b, l, true) })
     let rows: [Violation] = found
     let spots = std.tasks.par_map_dynamic(on, 16, |i: u64| -> SilkSpot {
         let v = rows[i]
         let first = silk_side(b, v)
-        silk_spot(s, b, v.items[0], first, v.items[1], v.layer, std.num.max(0i64, v.limit), trees[layers.index_of(first) ?? 0], trees[layers.index_of(v.layer) ?? 0])
+        silk_spot(s, b, v.items[0], first, v.items[1], v.layer, std.num.max(0i64, v.limit), leading[if first == 5 { 0 } else { 1 }], trees[layers.index_of(v.layer) ?? 0])
     })
     let turns: Map<(u64, u64, u64), u64> = Map.new()
     for k in 0..on.len() {

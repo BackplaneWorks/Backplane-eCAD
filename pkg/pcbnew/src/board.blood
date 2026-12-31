@@ -1479,6 +1479,12 @@ priv fn cut_corners(q: LayerShape, d: Doc, node: u64, g: Growth) -> LayerShape {
     out
 }
 
+/// Is the anchor of a custom pad a rectangle? All others are round.
+priv fn box_anchor(d: Doc, node: u64) -> bool {
+    let o = kin(d, node, "options")
+    o != NONE && string(d, o, "anchor") == "rect"
+}
+
 /// Builds the copper of one pad layer from `node`, which holds size, offset and the rest.
 priv fn pad_copper(mut b: Board, d: Doc, node: u64, form: PadShape, at: pcbnew.geom.P, deg: f64, g: Growth, merged: bool = false) -> pcbnew.geom.Span {
     let first = b.geo.prims.len()
@@ -1490,9 +1496,8 @@ priv fn pad_copper(mut b: Board, d: Doc, node: u64, form: PadShape, at: pcbnew.g
     let hy = size.y / 2
     let kind = form
     if form == .Custom {
-        let o = kin(d, node, "options")
-        let anchor = if o == NONE { "" } else { string(d, o, "anchor") }
-        kind = if anchor == "rect" { PadShape.Rect } else { PadShape.Circle }
+        // KiCad 11 checks a round anchor as wide and as high as the pad; joined into one outline it stays a circle.
+        kind = if box_anchor(d, node) { PadShape.Rect } else if merged || size.x == size.y { PadShape.Circle } else { PadShape.Oval }
     }
     if kind == .RoundRect && is_cut(d, node) { kind = .Chamfered }
     if kind == .Circle {
@@ -1560,11 +1565,12 @@ priv fn pad_copper(mut b: Board, d: Doc, node: u64, form: PadShape, at: pcbnew.g
     pcbnew.geom.Span { first, len: b.geo.prims.len() - first }
 }
 
-/// The copper of a turned custom pad once more as its file has it.
+/// The copper of a custom pad once more as its file has it, if it is turned or joining it changes its anchor.
 priv fn custom_copper(mut b: Board, d: Doc, node: u64, form: PadShape, deg: f64, g: Growth) -> pcbnew.geom.Span {
     if form != .Custom { return pcbnew.geom.Span {} }
     let size = pad_box(d, node, form, g)
-    if deg == 0.0 && size.x % 2 == 0 && size.y % 2 == 0 { return pcbnew.geom.Span {} }
+    let oval = size.x != size.y && !box_anchor(d, node)
+    if deg == 0.0 && !oval && size.x % 2 == 0 && size.y % 2 == 0 { return pcbnew.geom.Span {} }
     pad_copper(mut b, d, node, form, pcbnew.geom.pt(0, 0), 0.0, g, true)
 }
 

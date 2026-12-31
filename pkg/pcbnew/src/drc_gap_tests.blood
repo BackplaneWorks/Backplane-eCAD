@@ -402,7 +402,8 @@ priv fn silk_and_outline(text: str) -> Vec<str> needs { std.tasks.Tasks } {
     seen
 }
 
-test "silkscreen that only meets within a cutout does not overlap" {
+// Up to 17.5 KiCad looked at each piece alone and had no overlap here. Since KiCad 11 the whole rectangle counts.
+test "silkscreen that meets within a cutout overlaps if one of the two reaches the board" {
     let text = r#"(kicad_pcb (version 20260206) (generator "pcbnew") (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (5 "F.SilkS" user) (7 "B.SilkS" user) (1 "F.Mask" user) (3 "B.Mask" user) (25 "Edge.Cuts" user))
 (gr_rect (start 0 0) (end 40 40) (stroke (width 0.05) (type solid)) (fill no) (layer "Edge.Cuts") (uuid "00000000-0000-0000-0000-0000000000e1"))
 (gr_circle (center 10 10) (end 12 10) (stroke (width 0.05) (type solid)) (fill no) (layer "Edge.Cuts") (uuid "00000000-0000-0000-0000-0000000000e2"))
@@ -410,7 +411,7 @@ test "silkscreen that only meets within a cutout does not overlap" {
 (gr_line (start 9.2 10) (end 9.8 10) (stroke (width 0.1) (type solid)) (layer "F.SilkS") (uuid "00000000-0000-0000-0000-0000000000b1")))"#
     let cutout = r#"(gr_circle (center 10 10) (end 12 10) (stroke (width 0.05) (type solid)) (fill no) (layer "Edge.Cuts") (uuid "00000000-0000-0000-0000-0000000000e2"))"#
     provide { std.tasks.PoolTasks } {
-        assert silk_and_outline(text) == ["silk_edge_clearance 10000000 9500000"]
+        assert silk_and_outline(text) == ["silk_edge_clearance 10000000 9500000", "silk_overlap 9500000 10000000"]
         assert silk_and_outline(text.replace(cutout, "")) == ["silk_overlap 9500000 10000000"]
     }
 }

@@ -571,6 +571,35 @@ pub fn holds(g: pcbnew.geom.Geo, a: Area, p: pcbnew.geom.P) -> bool {
     odd
 }
 
+/// Does any of a box lie in the region?
+pub fn reaches(g: pcbnew.geom.Geo, a: Area, q: pcbnew.geom.Box2) -> bool {
+    if a.edges.len == 0 || !pcbnew.geom.box_hits(a.bb, q) { return false }
+    for i in a.edges.first..a.edges.first + a.edges.len {
+        let ring = g.prims[i]
+        if !pcbnew.geom.box_hits(ring.bb, q) { continue }
+        for k in 0..ring.len { if line_in_box(g.pts[ring.first + k], g.pts[ring.first + (k + 1) % ring.len], q) { return true } }
+    }
+    // No edge comes through, so all of the box is in or out.
+    holds(g, a, pcbnew.geom.pt(q.x0, q.y0))
+}
+
+/// Has a line a point in a box? What lies between the box's sides is cut from it, one direction after the other.
+fn line_in_box(u: pcbnew.geom.P, v: pcbnew.geom.P, q: pcbnew.geom.Box2) -> bool {
+    let from = 0.0
+    let to = 1.0
+    for (p, d, low, high) in [(u.x, v.x - u.x, q.x0, q.x1), (u.y, v.y - u.y, q.y0, q.y1)] {
+        if d == 0 {
+            if p < low || p > high { return false }
+            continue
+        }
+        let one = (low - p).to_f64() / d.to_f64()
+        let two = (high - p).to_f64() / d.to_f64()
+        from = std.f64.max(from, std.f64.min(one, two))
+        to = std.f64.min(to, std.f64.max(one, two))
+    }
+    from <= to
+}
+
 /// Gap between a region and a shape; zero when they overlap, `FAR` beyond `limit`.
 pub fn gap(g: pcbnew.geom.Geo, a: Area, s: pcbnew.geom.Span, limit: i64) -> pcbnew.geom.Hit {
     let far = pcbnew.geom.Hit { d: pcbnew.geom.FAR, at: pcbnew.geom.pt(0, 0) }
