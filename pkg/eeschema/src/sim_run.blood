@@ -554,12 +554,6 @@ fn nth_points(count: u64, most: u64) -> Vec<u64> {
     out
 }
 
-fn pick(all: Vec<f64>, keep: Vec<u64>) -> Vec<f64> {
-    let out: Vec<f64> = []
-    for i in keep { out.push(all[i]) }
-    out
-}
-
 struct Harvest { reply: RunReply, matched: Set<str>, measured: Set<str>, axis: str = "", axis_end: f64 = 0.0 }
 
 /// Adds one plot to the answer.
@@ -607,19 +601,17 @@ fn Harvest.plot(mut g: Harvest, p: Plan, data: Vec<u8>, plot: RawPlot, analysis:
     // Vectors of one plot keep the same points, so they still share the axis.
     let keep: Vec<u64> = []
     let thin = p.max_points >= 2 && plot.points > p.max_points && !sent.is_empty()
-    let columns: Vec<(Vec<f64>, Vec<f64>)> = []
-    for s in sent {
-        let none: Vec<f64> = []
-        columns.push((column(data, plot, s.1, false), if g.reply.vectors[s.0].complex { column(data, plot, s.1, true) } else { none }))
-    }
     if thin {
         let how = "TH_MIN_MAX"
         if !p.every_nth {
             let keys: Vec<Vec<f64>> = []
-            for i in 0..sent.len() {
-                if sent[i].2 && sent.len() > 1 { continue }
-                let k = columns[i].0.clone()
-                if !columns[i].1.is_empty() { for x in 0..k.len() { k[x] = k[x] * k[x] + columns[i].1[x] * columns[i].1[x] } }
+            for s in sent {
+                if s.2 && sent.len() > 1 { continue }
+                let k = column(data, plot, s.1, false)
+                if g.reply.vectors[s.0].complex {
+                    let imag = column(data, plot, s.1, true)
+                    for x in 0..k.len() { k[x] = k[x] * k[x] + imag[x] * imag[x] }
+                }
                 keys.push(k)
             }
             keep = extreme_points(keys, plot.points, p.max_points)
@@ -627,10 +619,10 @@ fn Harvest.plot(mut g: Harvest, p: Plan, data: Vec<u8>, plot: RawPlot, analysis:
         if keep.is_empty() { how = "TH_EVERY_NTH"; keep = nth_points(plot.points, p.max_points) }
         if g.reply.thinning != "TH_EVERY_NTH" { g.reply.thinning = how }
     }
-    for i in 0..sent.len() {
-        let at = sent[i].0
-        g.reply.vectors[at].real = if thin { pick(columns[i].0, keep) } else { columns[i].0.clone() }
-        if !columns[i].1.is_empty() { g.reply.vectors[at].imag = if thin { pick(columns[i].1, keep) } else { columns[i].1.clone() } }
+    // Read the selected points straight from the raw file, including the shared axis.
+    for s in sent {
+        g.reply.vectors[s.0].real = column(data, plot, s.1, false, keep)
+        if g.reply.vectors[s.0].complex { g.reply.vectors[s.0].imag = column(data, plot, s.1, true, keep) }
     }
 }
 
@@ -948,6 +940,43 @@ test "points that keep the peaks" {
     let keep = extreme_points([k], 100, 10)
     assert keep.len() <= 10 && keep.contains(37) && keep.contains(62) && keep[0] == 0 && keep[keep.len() - 1] == 99
     assert nth_points(10, 4) == [0, 3, 6, 9]
+}
+
+test "AC thinning keeps the frequency and both parts of a signal together" {
+    let vars: Vec<RawVar> = [RawVar { name: "frequency", kind: "frequency" }, RawVar { name: "v(out)", kind: "voltage" }]
+    let plot = RawPlot { title: "AC Analysis", complex: true, vars, points: 8, from: 0 }
+    let raw = std.bytes.Bytes.new()
+    for i in 0u64..8 {
+        // Only the imaginary part makes the third point a peak.
+        raw.push_u64_le((i + 1).to_f64().to_bits())
+        raw.push_u64_le(0)
+        let real: f64 = if i == 5 { 0.0 } else { 2.0 }
+        let imag: f64 = if i == 2 { 9.0 } else { 1.0 }
+        raw.push_u64_le(real.to_bits())
+        raw.push_u64_le(imag.to_bits())
+    }
+    let data = std.bytes.Bytes.into_vec(move raw)
+    let c = Circuit.new(eeschema.erc.Model.new(), "", Map.new(), Options {})
+    let names = c.name_tables()
+    let p = Plan {
+        circuit: c, names, deck: "", command: ".ac lin 8 1 8", posts: [], signals: ["V(out)"], measures: [],
+        max_points: 4, every_nth: false, max_values: DEFAULT_VALUES, timeout_ms: 0, include_netlist: false,
+        broken: [], topology: [], notes: [], started: 0,
+    }
+    for nth in [false, true] {
+        p.every_nth = nth
+        let g = Harvest { reply: RunReply {}, matched: Set.new(), measured: Set.new() }
+        g.plot(p, data, plot, "AC", true, "")
+        let v = g.reply.vectors
+        assert g.reply.points == 8 && v.len() == 2 && v[0].imag.is_empty() && v[1].length == 8
+        if nth {
+            assert g.reply.thinning == "TH_EVERY_NTH" && v[0].real == [1.0, 4.0, 7.0, 8.0]
+            assert v[1].real == [2.0, 2.0, 2.0, 2.0] && v[1].imag == [1.0, 1.0, 1.0, 1.0]
+        } else {
+            assert g.reply.thinning == "TH_MIN_MAX" && v[0].real == [1.0, 3.0, 6.0, 8.0]
+            assert v[1].real == [2.0, 2.0, 0.0, 2.0] && v[1].imag == [1.0, 9.0, 1.0, 1.0]
+        }
+    }
 }
 
 test "marks and measures" {
