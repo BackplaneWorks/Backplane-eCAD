@@ -1057,7 +1057,8 @@ priv fn run_one(args: [str], mut fonts: Set<str>, lossy: bool = false) -> u8 nee
             if alternate.is_empty() {
                 let trouble = ""
                 try {
-                    let plot = if normalized_pcb { kicad_cli.plot.gerber_board_nodes(src.clone(), move board_nodes, input_path, project, defined, varied.name, varied.about, if gerber_frame { .Some(gerber_sheet.clone()) } else { .None }, if varied.name.is_empty() { "" } else { unvaried })? } else { kicad_cli.plot.gerber_board(input_path)? }
+                    let plot = if normalized_pcb { kicad_cli.plot.gerber_board_nodes(src.clone(), move board_nodes, input_path, project, defined, varied.name, varied.about, if gerber_frame { .Some(gerber_sheet.clone()) } else { .None }, if varied.name.is_empty() { "" } else { unvaried }, gerber_sheet)? } else { kicad_cli.plot.gerber_board(input_path)? }
+                    kicad_cli.plot.tell_frame(plot)
                     if board_params { kicad_cli.gerber.saved_fab(src, mut plot) } else { plot.show_on_fab(fab[0], fab[1], fab[2], fab[3], fab[4]); plot.show_texts(gerber_refs, gerber_values) }
                     if opts.netlist { plot.settle_nets(project) }
                     board.revision = plot.revision()?

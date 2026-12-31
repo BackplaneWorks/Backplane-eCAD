@@ -86,6 +86,8 @@ pub struct SchematicOptions {
     pub family: str = ""
     /// The drawing sheet to use instead of the project's.
     pub sheet: str = ""
+    /// What the command calls it.
+    pub sheet_named: str = ""
     /// The design variant, what is said about it, and the files that are otherwise in it.
     pub variant: str = ""
     pub variant_about: str = ""
@@ -144,18 +146,20 @@ pub fn schematic_frame_notes(path: str, options: SchematicOptions, model: eesche
     let (stem, pro, settings, _) = project_of(path, options)?
     if !own { settings.drawing_sheet = "" }
     let root = kicad_sexpr.Tree.List([])
-    if settings.drawing_sheet.starts_with("kicad-embed://") {
+    let asked = if own { options.frame_asked() } else { FrameAsked { place: "", called: "" } }
+    if settings.drawing_sheet.starts_with("kicad-embed://") || asked.place.starts_with("kicad-embed://") {
         root = kicad_sexpr.tree(std.sys.Fs.read_text(path) ?? "") catch { _ => fail Unsupported { what: "schematic file" } }
     }
     let dir = std.path.parent(path) catch { _ => "." }
-    let wks = frame_sheet(settings.drawing_sheet, root, dir, options.vars)?
+    let plain = settings.drawing_sheet.is_empty() && asked.place.is_empty()
+    let (wks, _) = frame_sheet(asked, settings.drawing_sheet, false, root, dir, options.vars)?
     let world = options.world.clone()
     let words = pro.clone()
     for sh in model.sheets {
         let t = title_facts(sh.title_block)
         for k in t.keys() { words.push(t.lookup(k) ?? "") }
     }
-    let on_sheet = if settings.drawing_sheet.is_empty() { "" } else { wks.pretty() }
+    let on_sheet = if plain { "" } else { wks.pretty() }
     world.learn(on_sheet, path)
     world.learn(words, path)
     settings.text_vars.insert("PROJECTNAME", if model.root.projectless { "" } else { base_name(stem) })
@@ -1447,9 +1451,9 @@ fn Plotter.picture(p: Plotter, x: kicad_sexpr.Tree) -> (Vec<u8>, PF) fails { Uns
     let raw = std.bytes.Bytes.new()
     if x.find("data") is .Some(.List(parts)) { for k in 1..parts.len() { raw.push_str(parts[k].text()) } }
     let file = std.enc.base64_decode_vec(raw.view_of(), std.enc.Base64.Standard) catch { _ => fail Unsupported { what: "image" } }
-    if file.len() > 1 && file[0] == 'B' && file[1] == 'M' { file = as_png(file) } else { file.truncate(png_length(file)) }
+    file = picture_taken(file) ?? fail Unsupported { what: "image" }
     if is_jpeg(file) { let _ = read_jpeg(file, true)? }
-    let .Some(size) = png_facts(file) else { fail Unsupported { what: "image that is no PNG, JPEG or BMP" } }
+    let .Some(size) = png_facts(file) else { fail Unsupported { what: "image" } }
     let scale = number(x.value("scale", 0))
     if scale <= 0.0 { scale = 1.0 }
     // Files keep the scale that suited the dots per inch of their day.
@@ -1860,32 +1864,61 @@ fn filled_path(path: str, dir: str, vars: Map<str, str>) -> Option<str> {
 /// The sheet KiCad knows by the name `empty.kicad_wks`, with a single point.
 priv const EMPTY_FRAME: str = "(kicad_wks (version 20210606) (generator pl_editor) (setup (textsize 1.5 1.5) (linewidth 0.15) (textlinewidth 0.15) (left_margin 10) (right_margin 10) (top_margin 10) (bottom_margin 10)) (line (name \"segm1:Line\") (start 0 0) (end 0 0)))"
 
-/// The drawing sheet a schematic uses. KiCad draws its own in place of one that is not there.
-fn frame_sheet(name: str, root: kicad_sexpr.Tree, dir: str, vars: Map<str, str>) -> kicad_sexpr.Tree needs { std.sys.Fs } fails { Unsupported } {
-    let text = default_sheet()
+/// The file of the drawing sheet `name` and where it lies; nothing where KiCad takes its own in place of one that is
+/// not there. Only schematics know the empty one by its name.
+fn frame_file(name: str, on_board: bool, root: kicad_sexpr.Tree, dir: str, vars: Map<str, str>) -> Option<(Vec<u8>, str)> needs { std.sys.Fs } fails { Unsupported } {
+    if name.is_empty() { return .None }
     if name.starts_with("kicad-embed://") {
         let items: Vec<kicad_sexpr.Tree> = []
         if root.find("embedded_files") is .Some(.List(files)) { items = files.clone() }
-        let found = false
         for f in items {
             if f is .Atom(_) || f.value("name", 0) != name[14..name.len()] || f.find("data") is .None { continue }
             let .Some(plain) = held_bytes(f) else { fail Unsupported { what: "embedded drawing sheet" } }
-            text = std.bytes.Bytes.from_vec(plain).into_str_lossy()
-            found = true
+            return .Some((plain, name.clone()))
         }
-        if !found { return kicad_sexpr.tree(text) catch { _ => fail Unsupported { what: "drawing sheet" } } }
-    } else if name == "empty.kicad_wks" {
-        text = EMPTY_FRAME.clone()
-    } else if !name.is_empty() {
-        // KiCad has values of its own for its library folders.
-        let rest = if vars.lookup("KICAD_USER_TEMPLATE_DIR") is .Some(_) { std.text.replace(name, "$${KICAD_USER_TEMPLATE_DIR}", "") } else { name.clone() }
-        if rest.contains("KICAD") || name.contains("KISYS") || name.contains("$$(") { fail Unsupported { what: "drawing sheet path" } }
-        let place = ""
-        if filled_path(name, dir, vars) is .Some(p) { place = if p.starts_with("/") { p } else { std.path.join(dir, p) } }
-        if !place.is_empty() && (std.sys.Fs.exists(place) ?? true) { text = std.sys.Fs.read_text(place) catch { _ => fail Unsupported { what: "drawing sheet file" } } }
+        return .None
     }
-    kicad_sexpr.tree(text) catch { _ => fail Unsupported { what: "drawing sheet" } }
+    if name == "empty.kicad_wks" && !on_board { return .Some((std.bytes.of_str(EMPTY_FRAME), name.clone())) }
+    // KiCad has values of its own for its library folders.
+    let rest = if vars.lookup("KICAD_USER_TEMPLATE_DIR") is .Some(_) { std.text.replace(name, "$${KICAD_USER_TEMPLATE_DIR}", "") } else { name.clone() }
+    if rest.contains("KICAD") || name.contains("KISYS") || name.contains("$$(") { fail Unsupported { what: "drawing sheet path" } }
+    let place = ""
+    if filled_path(name, dir, vars) is .Some(p) { place = if p.starts_with("/") { p } else { std.path.join(dir, p) } }
+    if place.is_empty() || !(std.sys.Fs.exists(place) ?? true) { return .None }
+    let bytes = std.sys.Fs.read(place) catch { _ => fail Unsupported { what: "drawing sheet file" } }
+    // It is named from the root of the disk.
+    if !place.starts_with("/") && !(place.len() > 1 && place.byte(1) == ':') { place = std.path.join(std.path.resolve(".") catch { _ => "" }, place) }
+    .Some((bytes, place))
 }
+
+/// A drawing sheet asked for in place of the project's: where it lies, empty when nowhere, and what it was called.
+struct FrameAsked { place: str, called: str }
+
+/// The drawing sheet a drawing uses, and what KiCad says of those it cannot read whole. It goes from the one asked for to
+/// the project's, `own`, and draws what it has read of that until it stopped. A board has read its project's before.
+fn frame_sheet(asked: FrameAsked, own: str, on_board: bool, root: kicad_sexpr.Tree, dir: str, vars: Map<str, str>) -> (kicad_sexpr.Tree, Vec<str>)
+    needs { std.sys.Fs } fails { Unsupported }
+{
+    let said: Vec<str> = []
+    let l = SheetText { set: [kicad_sexpr.atoms("linewidth", ["0"]), kicad_sexpr.atoms("textlinewidth", ["0"])] }
+    let turns: Vec<(str, str, bool)> = []
+    if on_board { turns.push((own.clone(), own.clone(), false)) }
+    if !asked.called.is_empty() || !asked.place.is_empty() {
+        turns.push((asked.place.clone(), if asked.called.is_empty() { asked.place.clone() } else { asked.called.clone() }, true))
+        turns.push((own.clone(), own.clone(), true))
+    } else if !on_board { turns.push((own.clone(), own.clone(), true)) }
+    for (place, called, aloud) in turns {
+        if frame_file(place, on_board, root, dir, vars)? is .Some(f) { l.read(f.0, f.1) } else { l.read(std.bytes.of_str(default_sheet()), "") }
+        if !aloud { continue }
+        if l.said.is_empty() { break }
+        said.push("Error loading drawing sheet '$called'.\n${l.said}\n")
+    }
+    if l.tree() is .Some(t) { return (t, said) }
+    l.read(std.bytes.of_str(default_sheet()), "")
+    (l.tree() ?? kicad_sexpr.Tree.List([]), said)
+}
+
+fn SchematicOptions.frame_asked(o: SchematicOptions) -> FrameAsked { FrameAsked { place: o.sheet.clone(), called: o.sheet_named.clone() } }
 
 fn title_facts(b: eeschema.erc.TitleBlock) -> Map<str, str> {
     let m: Map<str, str> = Map.new()
@@ -2124,7 +2157,6 @@ fn project_of(path: str, options: SchematicOptions) -> (str, str, eeschema.erc.S
     drawing.own_line = drawing.line
     if options.zero_pen { drawing.line = 0 }
     for k in options.defined.keys() { settings.text_vars.insert(k.clone(), options.defined.lookup(k.clone()) ?? "") }
-    if !options.sheet.is_empty() { settings.drawing_sheet = options.sheet.clone() }
     for k in ["VARIANT", "VARIANTNAME"] { settings.text_vars.insert(k.clone(), options.variant.clone()) }
     settings.text_vars.insert("VARIANT_DESC", options.variant_about.clone())
     settings.world = kicad_doc.text_math.World { now: options.world.now, zone: options.world.zone.clone(), noon: options.world.half_days ?? false }
@@ -2317,8 +2349,18 @@ fn plot_model(
     }
     if settings.text_vars.lookup("PROJECTNAME").is_none() { settings.text_vars.insert("PROJECTNAME", if model.root.projectless { "" } else { base_name(stem) }) }
     let dir = std.path.parent(path) catch { _ => "." }
-    let frame: Option<kicad_sexpr.Tree> = if options.frame { .Some(frame_sheet(settings.drawing_sheet, root, dir, options.vars)?) } else { .None }
-    let on_sheet = if frame is .Some(wks) { if settings.drawing_sheet.is_empty() { "" } else { wks.pretty() } } else { "" }
+    // KiCad reads it even where it draws none.
+    let frame: Option<kicad_sexpr.Tree> = .None
+    let frame_said: Vec<str> = []
+    let read = try frame_sheet(options.frame_asked(), settings.drawing_sheet, false, root, dir, options.vars)
+    match read {
+        .Ok(f) => {
+            if options.frame { frame = .Some(f.0) }
+            frame_said = f.1
+        }
+        .Err(e) => if options.frame { fail e }
+    }
+    let on_sheet = if frame is .Some(wks) { if settings.drawing_sheet.is_empty() && options.sheet.is_empty() { "" } else { wks.pretty() } } else { "" }
     world.learn(on_sheet, path)
     world.add_words(mut settings.text_vars, "", pro, on_sheet)?
     let order = sheet_order(model)
@@ -2481,6 +2523,7 @@ fn plot_model(
     }
     if !p.font.trouble.is_empty() { fail Unsupported { what: p.font.trouble.clone() } }
     font = move p.font
+    font.frame_said = frame_said
     out
 }
 

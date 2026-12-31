@@ -31,6 +31,8 @@ pub struct Font {
     pub trouble: str
     /// What to tell the person about the fonts.
     pub notes: Vec<str>
+    /// What KiCad says of drawing sheets that it cannot read whole.
+    pub frame_said: Vec<str> = []
     /// What KiCad says when it reads a file that asks for a font this computer does not have.
     pub missed: Vec<str> = []
 }

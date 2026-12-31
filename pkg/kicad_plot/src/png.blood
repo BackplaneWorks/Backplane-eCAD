@@ -58,91 +58,7 @@ fn push_be32(mut out: std.bytes.Bytes, v: u64) {
     out.push_byte((v % 256).to_u8())
 }
 
-/// A picture as a PNG file: plain BMP pictures are made into one, others are left as they are.
-fn as_png(move d: Vec<u8>) -> Vec<u8> {
-    if d.len() < 54 || d[0] != 'B' || d[1] != 'M' { return d }
-    let w = le32(d, 18)
-    let tall = le32(d, 22)
-    // A negative height means that the first line is the top one.
-    let down = tall >= 2147483648
-    let h = if down { 4294967296 - tall } else { tall }
-    let bits = d[28].to_u64() + d[29].to_u64() * 256
-    let from = le32(d, 10)
-    let head = le32(d, 14)
-    let colors = 14 + head
-    if head < 40 || le32(d, 30) != 0 || bits != 8 && bits != 24 && bits != 32 || w == 0 || h == 0 || w > 32768 || h > 32768 { return d }
-    let line = (w * bits + 31) / 32 * 4
-    if from + line * h > d.len() { return d }
-    let raw = std.bytes.Bytes.new()
-    for y in 0..h {
-        raw.push_byte(0)
-        let row = from + (if down { y } else { h - 1 - y }) * line
-        for x in 0..w {
-            let k = row + x * bits / 8
-            if bits == 8 { k = colors + d[k].to_u64() * 4 }
-            if k + 2 >= d.len() { return d }
-            raw.push_byte(d[k + 2])
-            raw.push_byte(d[k + 1])
-            raw.push_byte(d[k])
-        }
-    }
-    let out = std.bytes.Bytes.new()
-    for b in [137u64, 80, 78, 71, 13, 10, 26, 10] { out.push_byte(b.to_u8()) }
-    let size = std.bytes.Bytes.new()
-    push_be32(mut size, w)
-    push_be32(mut size, h)
-    for b in [8u64, 2, 0, 0, 0] { size.push_byte(b.to_u8()) }
-    push_chunk(mut out, "IHDR", size.view_of())
-    // Whole dots per centimetre.
-    let dots = le32(d, 38) / 100
-    if dots > 0 {
-        let far = std.bytes.Bytes.new()
-        push_be32(mut far, dots * 100)
-        push_be32(mut far, le32(d, 42) / 100 * 100)
-        far.push_byte(1)
-        push_chunk(mut out, "pHYs", far.view_of())
-    }
-    push_chunk(mut out, "IDAT", std.compress.deflate.deflate_zlib(raw.view_of()).view_of())
-    push_chunk(mut out, "IEND", [])
-    out.view_of().to_vec()
-}
-
-/// The file of a picture as KiCad's loader takes it, or nothing where it finds no picture in it. A part of a PNG that is
-/// damaged counts for nothing when the picture can do without it, and spoils it otherwise. Kinds other than PNG, JPEG and
-/// BMP come back as they are.
-pub fn picture_taken(d: [u8]) -> Option<Vec<u8>> {
-    if d.len() > 4 && (d[0] == 'B' && d[1] == 'M' || is_jpeg(d)) {
-        if is_jpeg(d) { let _ = read_jpeg(d, false) catch { _ => return .None } } else if read_bmp(d).is_none() { return .None }
-        return .Some(d.to_vec())
-    }
-    if other_picture(d) { return .Some(d.to_vec()) }
-    if d.len() < 33 || png_be32(d, 0) != 0x89504E47 || png_be32(d, 4) != 0x0D0A1A0A || png_be32(d, 12) != 0x49484452 { return .None }
-    let out = std.bytes.Bytes.new()
-    out.push_bytes(d[0..8])
-    let i: u64 = 8
-    loop {
-        if i + 12 > d.len() { return .None }
-        let n = png_be32(d, i)
-        if i + 12 + n > d.len() { return .None }
-        let good = std.hash.crc32(d[i + 4..i + 8 + n]).to_u64() == png_be32(d, i + 8 + n)
-        // A name that starts with a capital says that the picture needs this part.
-        if !good && d[i + 4] < 'a' { return .None }
-        if good { out.push_bytes(d[i..i + 12 + n]) }
-        if png_be32(d, i + 4) == 0x49454E44 { break }
-        i += 12 + n
-    }
-    let file = out.into_vec()
-    if d[28] == 0 { let _ = read_png(file) catch { _ => return .None } }
-    .Some(file)
-}
-
-/// Whether a file starts as a picture of one of the other kinds that KiCad's loader knows by their start.
-fn other_picture(d: [u8]) -> bool {
-    if d.len() < 8 { return false }
-    d[0] == 'G' && d[1] == 'I' && d[2] == 'F' && d[3] == '8' || d[0] == 'I' && d[1] == 'I' && d[2] == 42 && d[3] == 0 || d[0] == 'M' && d[1] == 'M' && d[2] == 0 && d[3] == 42
-}
-
-/// The pixels of a PNG file without interlacing.
+/// The pixels of a PNG file.
 pub fn read_png(d: [u8]) -> Pixels fails { Unsupported } {
     if is_jpeg(d) { return read_jpeg(d, false)? }
     if d.len() < 33 || png_be32(d, 12) != 0x49484452 { fail Unsupported { what: ODD } }
@@ -150,7 +66,7 @@ pub fn read_png(d: [u8]) -> Pixels fails { Unsupported } {
     let h = png_be32(d, 20)
     let depth = d[24].to_u64()
     let kind = d[25].to_u64()
-    if d[28] != 0 || w == 0 || h == 0 || w > 32768 || h > 32768 { fail Unsupported { what: ODD } }
+    if d[28] > 1 || w == 0 || h == 0 || w > 32768 || h > 32768 { fail Unsupported { what: ODD } }
     let channels: u64 = if kind == 0 || kind == 3 { 1 } else if kind == 2 { 3 } else if kind == 4 { 2 } else if kind == 6 { 4 } else {
         fail Unsupported { what: ODD }
     }
@@ -170,59 +86,74 @@ pub fn read_png(d: [u8]) -> Pixels fails { Unsupported } {
         if name == 0x74524E53 { for b in body { clear.push(b) } }
         i += 12 + n
     }
-    // A single see-through colour is not a channel.
-    if !clear.is_empty() && kind != 3 || kind == 3 && depth == 16 { fail Unsupported { what: ODD } }
-    let line = (w * channels * depth + 7) / 8
+    // One see-through colour, by its samples before they are cut to eight bits.
+    if !clear.is_empty() && kind != 3 && clear.len() < channels * 2 { clear = [] }
+    if kind == 3 && (depth == 16 || palette.is_empty()) { fail Unsupported { what: ODD } }
     let step = high((channels * depth / 8).to_i64(), 1).to_u64()
-    let want = (line + 1) * h
+    // Every pass holds the pixels from a first one on, some apart.
+    let passes: Vec<[u64; 4]> = if d[28] == 0 { [[0, 0, 1, 1]] } else { [[0, 0, 8, 8], [4, 0, 8, 8], [0, 4, 4, 8], [2, 0, 4, 4], [0, 2, 2, 4], [1, 0, 2, 2], [0, 1, 1, 2]] }
+    let want: u64 = 0
+    for p in passes { if w > p[0] && h > p[1] { want += (((w - p[0] + p[2] - 1) / p[2] * channels * depth + 7) / 8 + 1) * ((h - p[1] + p[3] - 1) / p[3]) } }
     let raw = std.compress.deflate.inflate_zlib(packed.view_of(), std.compress.deflate.Options { max_out: want + 1024 }) catch {
         _ => fail Unsupported { what: ODD }
     }
     if raw.len() < want { fail Unsupported { what: ODD } }
-    let out = Pixels { w, h, rgb: Vec.with_capacity(w * h * 3), alpha: Vec.with_capacity(w * h) }
+    let out = Pixels { w, h, rgb: Vec.filled(w * h * 3, 0), alpha: Vec.filled(w * h, 255) }
     let seen = false
-    let prev: Vec<u8> = []
-    for _ in 0..line { prev.push(0) }
-    for y in 0..h {
-        let from = y * (line + 1)
-        let filter = raw[from]
-        let row: Vec<u8> = Vec.with_capacity(line)
-        for x in 0..line {
-            let v = raw[from + 1 + x].to_u64()
-            let a = if x >= step { row[x - step].to_u64() } else { 0 }
-            let b = prev[x].to_u64()
-            let add = if filter == 0 { 0 } else if filter == 1 { a } else if filter == 2 { b } else if filter == 3 { (a + b) / 2 } else {
-                paeth(a, b, if x >= step { prev[x - step].to_u64() } else { 0 })
+    let from: u64 = 0
+    let wide = high((depth / 8).to_i64(), 1).to_u64()
+    for p in passes {
+        if w <= p[0] || h <= p[1] { continue }
+        let some = (w - p[0] + p[2] - 1) / p[2]
+        let line = (some * channels * depth + 7) / 8
+        let prev: Vec<u8> = Vec.filled(line, 0)
+        for n in 0..(h - p[1] + p[3] - 1) / p[3] {
+            let filter = raw[from]
+            if filter > 4 { fail Unsupported { what: ODD } }
+            let row: Vec<u8> = Vec.with_capacity(line)
+            for x in 0..line {
+                let v = raw[from + 1 + x].to_u64()
+                let a = if x >= step { row[x - step].to_u64() } else { 0 }
+                let b = prev[x].to_u64()
+                let add = if filter == 0 { 0 } else if filter == 1 { a } else if filter == 2 { b } else if filter == 3 { (a + b) / 2 } else {
+                    paeth(a, b, if x >= step { prev[x - step].to_u64() } else { 0 })
+                }
+                row.push(((v + add) % 256).to_u8())
             }
-            row.push(((v + add) % 256).to_u8())
-        }
-        for x in 0..w {
-            let v: u8 = 0
-            let a: u8 = 255
-            if depth < 8 {
-                let shift: u64 = 1
-                for _ in 0..(8 - depth - x * depth % 8) { shift *= 2 }
-                let top: u64 = if depth == 1 { 1 } else if depth == 2 { 3 } else { 15 }
-                let k = row[x * depth / 8].to_u64() / shift % (top + 1)
-                v = (if kind == 3 { k } else { k * 255 / top }).to_u8()
-            } else { v = row[x * step] }
-            let wide = depth / 8
-            if kind == 3 {
-                let k = v.to_u64()
-                if k * 3 + 2 >= palette.len() { fail Unsupported { what: ODD } }
-                for c in 0..3 { out.rgb.push(palette[k * 3 + c]) }
-                if k < clear.len() { a = clear[k] }
-            } else if channels < 3 {
-                for _ in 0..3 { out.rgb.push(v) }
-                if channels == 2 { a = row[x * step + wide] }
-            } else {
-                for c in 0..3 { out.rgb.push(row[x * step + c * wide]) }
-                if channels == 4 { a = row[x * step + 3 * wide] }
+            from += line + 1
+            for x in 0..some {
+                let to = (p[1] + n * p[3]) * w + p[0] + x * p[2]
+                let v: u8 = 0
+                let a: u8 = 255
+                let small: u64 = 0
+                if depth < 8 {
+                    let top: u64 = (1u64 << depth) - 1
+                    small = row[x * depth / 8].to_u64() >> (8 - depth - x * depth % 8) & top
+                    v = (if kind == 3 { small } else { small * 255 / top }).to_u8()
+                } else { v = row[x * step] }
+                if kind == 3 {
+                    // A colour that the list does not have is black.
+                    let k = v.to_u64()
+                    if k * 3 + 2 < palette.len() { for c in 0..3 { out.rgb[to * 3 + c] = palette[k * 3 + c] } }
+                    if k < clear.len() { a = clear[k] }
+                } else {
+                    for c in 0..3 { out.rgb[to * 3 + c] = if channels < 3 { v } else { row[x * step + c * wide] } }
+                    if channels == 2 || channels == 4 { a = row[x * step + (channels - 1) * wide] } else if !clear.is_empty() {
+                        let same = true
+                        for c in 0..channels {
+                            let key = clear[c * 2].to_u64() * 256 + clear[c * 2 + 1].to_u64()
+                            let at = x * step + c * wide
+                            let one = if depth < 8 { small } else if depth == 8 { row[at].to_u64() } else { row[at].to_u64() * 256 + row[at + 1].to_u64() }
+                            if one != (if depth < 16 { key & ((1u64 << depth) - 1) } else { key }) { same = false }
+                        }
+                        if same { a = 0 }
+                    }
+                }
+                if a != 255 { seen = true }
+                out.alpha[to] = a
             }
-            if a != 255 { seen = true }
-            out.alpha.push(a)
+            prev = row
         }
-        prev = row
     }
     if !seen { out.alpha = [] }
     out
@@ -385,6 +316,7 @@ fn filtered_rows(k: Pixels, step: u64, from: u64, count: u64) -> std.bytes.Bytes
 
 /// The bytes a picture gets in an SVG file, where KiCad saves it anew. A picture this cannot read stays as it is.
 fn saved_png(d: Vec<u8>, grey: bool) -> Vec<u8> {
+    if !grey && is_done(d) { return d[0..d.len() - tail_of(d)].to_vec() }
     if !grey && saved_already(d) { return d.clone() }
     let k = read_png(d) catch { _ => return d.clone() }
     pixels_png(k, grey, d)
@@ -396,10 +328,10 @@ pub fn save_pictures(c: Canvas, mut font: Font) needs { std.tasks.Tasks } {
         if op.shape is .Image(_, _, file) {
             let known = false
             for s in font.saved { if s.1 == c.mono && s.0 == file { known = true; break } }
-            if known || !c.mono && saved_already(file) { continue }
+            if known || !c.mono && (is_done(file) || saved_already(file)) { continue }
             let k = read_png(file) catch { _ => continue }
             if k.w * k.h * 3 < MANY { continue }
-            let k = if c.mono { k.greyed() } else { k }
+            let k = if c.mono { k.greyed(is_masked(file)) } else { k }
             if listed(file) { continue }
             let step: u64 = if k.alpha.is_empty() { 3 } else { 4 }
             let line = k.w * step
@@ -420,8 +352,10 @@ pub fn save_pictures(c: Canvas, mut font: Font) needs { std.tasks.Tasks } {
 // Whether a file came with a list of colours.
 fn listed(d: [u8]) -> bool { !is_jpeg(d) && d.len() > 25 && d[25] == 3 }
 
-fn Pixels.greyed(move k: Pixels) -> Pixels {
+/// With `masked` the colour that stands for nothing stays.
+fn Pixels.greyed(move k: Pixels, masked: bool) -> Pixels {
     for i in 0..k.w * k.h {
+        if masked && !k.alpha.is_empty() && k.alpha[i] == 0 { continue }
         // wxImage.ConvertToGreyscale
         let v = std.f64.round(k.rgb[i * 3].to_f64() * 0.299 + k.rgb[i * 3 + 1].to_f64() * 0.587 + k.rgb[i * 3 + 2].to_f64() * 0.114).to_i64().to_u8()
         for c in 0..3 { k.rgb[i * 3 + c] = v }
@@ -431,8 +365,12 @@ fn Pixels.greyed(move k: Pixels) -> Pixels {
 
 /// Pixels as KiCad saves them; `d` is the file they were read from, or nothing.
 fn pixels_png(k: Pixels, grey: bool, d: [u8]) -> Vec<u8> {
-    let k = if grey { k.clone().greyed() } else { k.clone() }
+    let k = if grey { k.clone().greyed(is_masked(d)) } else { k.clone() }
     if listed(d) {
+        if is_masked(d) {
+            let bare = Loaded { k: Pixels { w: k.w, h: k.h, rgb: k.rgb.clone(), alpha: [] }, listed: true, mask: first_listed(d), dots: (0.0, 0.0) }
+            if bare.with_list(dots_of(d)) is .Some(out) { return out }
+        }
         if listed_png(k, d) is .Some(out) { return out }
     }
     let step: u64 = if k.alpha.is_empty() { 3 } else { 4 }
@@ -513,7 +451,9 @@ fn png_file(k: Pixels, kind: u64, depth: [u8], colors: [u8], clear: [u8], raw: [
     png_whole(k, kind, depth, colors, clear, packed_rows(raw, line, filtered), d)
 }
 
-fn png_whole(k: Pixels, kind: u64, depth: [u8], colors: [u8], clear: [u8], z: [u8], d: [u8]) -> Vec<u8> {
+fn png_whole(k: Pixels, kind: u64, depth: [u8], colors: [u8], clear: [u8], z: [u8], d: [u8]) -> Vec<u8> { png_whole_with(k, kind, depth, colors, clear, z, dots_of(d)) }
+
+fn png_whole_with(k: Pixels, kind: u64, depth: [u8], colors: [u8], clear: [u8], z: [u8], far: Option<std.bytes.Bytes>) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
     for b in [137u64, 80, 78, 71, 13, 10, 26, 10] { out.push_byte(b.to_u8()) }
     let head = std.bytes.Bytes.new()
@@ -524,7 +464,7 @@ fn png_whole(k: Pixels, kind: u64, depth: [u8], colors: [u8], clear: [u8], z: [u
     push_chunk(mut out, "sBIT", depth)
     if !colors.is_empty() { push_chunk(mut out, "PLTE", colors) }
     if !clear.is_empty() { push_chunk(mut out, "tRNS", clear) }
-    if dots_of(d) is .Some(dots) { push_chunk(mut out, "pHYs", dots.view_of()) }
+    if far is .Some(dots) { push_chunk(mut out, "pHYs", dots.view_of()) }
     push_rows(mut out, z)
     out.view_of().to_vec()
 }
@@ -547,8 +487,13 @@ fn dots_of(d: [u8]) -> Option<std.bytes.Bytes> {
         let name = png_be32(d, i + 4)
         if name == 0x49444154 || i + 12 + n > d.len() { return .None }
         if name == 0x70485973 && n == 9 {
-            let (x, y) = (png_be32(d, i + 8) / 100 * 100, png_be32(d, i + 12) / 100 * 100)
-            if d[i + 16] != 1 || x == 0 || y == 0 { return .None }
+            let (x, y) = (png_be32(d, i + 8), png_be32(d, i + 12))
+            // Dots without a unit are taken for those of an inch.
+            if d[i + 16] == 1 { x = x / 100 * 100; y = y / 100 * 100 } else {
+                x = (x.to_f64() * 10000.0 / 254.0).to_u64()
+                y = (y.to_f64() * 10000.0 / 254.0).to_u64()
+            }
+            if x == 0 || y == 0 { return .None }
             let out = std.bytes.Bytes.new()
             push_be32(mut out, x)
             push_be32(mut out, y)

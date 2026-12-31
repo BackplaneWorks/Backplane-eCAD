@@ -1,0 +1,516 @@
+/// TIFF pictures, read as libtiff gives them to wxWidgets.
+namespace kicad_plot
+
+priv struct Tiff {
+    d: Vec<u8>
+    big: bool
+    tags: Map<u64, Vec<u64>>
+    bits: u64
+    each: u64
+    pack: u64
+    kind: u64
+    apart: bool
+    w: u64
+    h: u64
+    /// Pixels that share one hue across and down, where those are stored for several at once.
+    hue: (u64, u64)
+}
+
+priv fn Tiff.number(t: Tiff, tag: u64, other: u64) -> u64 {
+    if t.tags.lookup(tag) is .Some(v) { if !v.is_empty() { return v[0] } }
+    other
+}
+
+priv fn tiff_int(d: [u8], i: u64, n: u64, big: bool) -> u64 {
+    let v: u64 = 0
+    for k in 0..n { v = v | (if i + k < d.len() { d[i + k].to_u64() } else { 0 }) << (if big { n - 1 - k } else { k }) * 8 }
+    v
+}
+
+/// A number of four bytes with a point in it.
+priv fn small_real(v: u64) -> f64 { std.f32.from_bits(v.to_u32()).to_f64() }
+
+fn read_tiff(d: [u8]) -> Option<Loaded> {
+    let mark = png_be32(d, 0)
+    let big = mark == 0x4D4D002A || mark == 0x4D4D002B
+    if !big && mark != 0x49492A00 && mark != 0x49492B00 { return .None }
+    // The larger kind has places of eight bytes.
+    let long = mark == 0x4D4D002B || mark == 0x49492B00
+    let word: u64 = if long { 8 } else { 4 }
+    let at = tiff_int(d, word, word, big)
+    if at == 0 || at + 8 > d.len() { return .None }
+    let count = tiff_int(d, at, if long { 8 } else { 2 }, big)
+    let start = at + if long { 8 } else { 2 }
+    let step = if long { 20 } else { 12 }
+    if count == 0 || count > 65535 || start + count * step > d.len() { return .None }
+    let tags: Map<u64, Vec<u64>> = Map.new()
+    let dots: [Option<f64>; 2] = [.None, .None]
+    for k in 0..count {
+        let i = start + k * step
+        let (tag, kind) = (tiff_int(d, i, 2, big), tiff_int(d, i + 2, 2, big))
+        let many = tiff_int(d, i + 4, word, big)
+        let size: u64 = if kind is 1 | 2 | 6 | 7 { 1 } else if kind is 3 | 8 { 2 } else if kind is 4 | 9 | 11 | 13 { 4 } else if kind is 5 | 10 | 12 | 16 | 17 | 18 { 8 } else { continue }
+        if many == 0 || many > d.len() { continue }
+        let from = if many * size <= word { i + 4 + word } else { tiff_int(d, i + 4 + word, word, big) }
+        if from > d.len() || from + many * size > d.len() || tags.contains(tag) { continue }
+        if (tag == 282 || tag == 283) && size > 2 {
+            let v = if kind is 5 | 10 {
+                let below = tiff_int(d, from + 4, 4, big)
+                if below == 0 { 0.0 } else { tiff_int(d, from, 4, big).to_f64() / below.to_f64() }
+            } else if kind == 11 { small_real(tiff_int(d, from, 4, big)) } else { tiff_int(d, from, size, big).to_f64() }
+            // libtiff keeps it with the digits of a short number.
+            dots[tag - 282] = .Some(v.to_f32().to_f64())
+        }
+        let v: Vec<u64> = Vec.with_capacity(many)
+        // Fractions are kept as they are, both numbers in one.
+        for n in 0..many { v.push(if kind is 5 | 10 { tiff_int(d, from + n * 8, 4, big) << 32 | tiff_int(d, from + n * 8 + 4, 4, big) } else { tiff_int(d, from + n * size, size, big) }) }
+        tags.insert(tag, v)
+    }
+    let t = Tiff { d: d.to_vec(), big, tags, bits: 1, each: 1, pack: 1, kind: 0, apart: false, w: 0, h: 0, hue: (1, 1) }
+    t.w = t.number(256, 0)
+    t.h = t.number(257, 0)
+    if !fits_all(t.w, t.h) { return .None }
+    t.bits = t.number(258, 1)
+    t.each = t.number(277, 1)
+    t.pack = t.number(259, 1)
+    if !(t.bits is 1 | 2 | 4 | 8 | 16) || t.each == 0 || t.each > 16 || t.number(339, 1) == 3 { return .None }
+    if t.tags.lookup(258) is .Some(all) { for v in all { if v != t.bits { return .None } } }
+    let extra: Vec<u64> = t.tags.lookup(338) ?? []
+    let told = t.tags.contains(262)
+    t.kind = t.number(262, 0)
+    let see = !extra.is_empty() && extra[0] <= 2 || extra.is_empty() && t.each == 4 && told && t.kind == 2
+    let own: u64 = if extra.is_empty() { if see { 1 } else { 0 } } else { extra.len() }
+    if own > t.each { return .None }
+    // 1 when the colours have been made darker by it already, 2 when they have not.
+    let alpha: u64 = if !see { 0 } else if extra.is_empty() { 1 } else if extra[0] == 0 { if t.each > 3 { 1 } else { 0 } } else { extra[0] }
+    if !told {
+        if t.each - own == 1 { t.kind = if t.pack is 2 | 3 | 4 | 32771 { 0 } else { 1 } } else if t.each - own == 3 { t.kind = 2 } else { return .None }
+    }
+    t.apart = t.number(284, 1) == 2 && t.each > 1
+    let plain_two = t.number(284, 1) == 1 && t.each == 2 && extra.len() == 1
+    let fits = if t.kind is 0 | 1 | 3 { t.each == 1 || t.bits >= 8 || t.apart } else if t.kind == 2 { t.each - own >= 3 && t.bits >= 8 } else if t.kind == 5 { t.number(332, 1) == 1 && t.each >= 4 && t.bits == 8 } else { t.kind == 6 && t.bits == 8 && t.each == 3 }
+    let two = plain_two && (t.bits == 8 || !fits)
+    if !fits && !two { return .None }
+    if t.apart && (t.bits < 8 || t.kind == 3 || t.kind == 5 && t.each != 4) || t.kind == 3 && t.bits > 8 { return .None }
+    let colors: Vec<u64> = []
+    if t.kind == 3 {
+        colors = t.tags.lookup(320) ?? return .None
+        if colors.len() != 3 << t.bits { return .None }
+        // A list whose numbers are all small has eight bits.
+        let wide = false
+        for v in colors { if v >= 256 { wide = true } }
+        if wide { for k in 0..colors.len() { colors[k] = colors[k] >> 8 } }
+    }
+    let hues = t.kind == 6 && t.pack != 7
+    if hues {
+        t.hue = (2, 2)
+        if t.tags.lookup(530) is .Some(v) { if v.len() > 1 { t.hue = (v[0], v[1]) } }
+        if !(t.hue.0 is 1 | 2 | 4) || !(t.hue.1 is 1 | 2 | 4) || t.hue.1 > t.hue.0 && t.hue.0 != 1 || t.hue == (1, 4) || t.apart && t.hue != (1, 1) { return .None }
+    }
+    let look: Option<HueTable> = if hues { .Some(t.hue_table() ?? return .None) } else { .None }
+    let planes = t.planes() ?? return .None
+    let k = Pixels { w: t.w, h: t.h, rgb: Vec.filled(t.w * t.h * 3, 0), alpha: Vec.filled(if see { t.w * t.h } else { 0 }, 255) }
+    // libtiff keeps to where the first line and column lie, but does not turn a picture on its side.
+    let way = t.number(274, 1)
+    if two { way = 1 }
+    let line = (t.w * (if t.apart { 1 } else { t.each }) * t.bits + 7) / 8
+    let top: u64 = if t.bits == 16 { 255 } else { (1u64 << t.bits) - 1 }
+    for y in 0..t.h {
+        for x in 0..t.w {
+            let (c, a): ([u64; 3], u64) = ([0, 0, 0], 255)
+            if two {
+                let (v, w) = if t.bits == 8 { (t.sample(planes, x, y, 0), t.sample(planes, x, y, 1)) } else {
+                    let two_bits = planes[0][y * line + x / 4].to_u64() << x % 4 * 2
+                    (if two_bits & 128 != 0 { 255u64 } else { 0u64 }, if two_bits & 64 != 0 { 255u64 } else { 0u64 })
+                }
+                if t.kind == 0 { v = 255 - v; w = 255 - w }
+                c = [v, v, v]
+                a = w
+            } else if t.kind == 3 {
+                let v = t.sample(planes, x, y, 0)
+                for n in 0..3 { c[n] = colors[(n << t.bits) + v] & 255 }
+            } else if look is .Some(q) {
+                let (cb, cr, l) = (0u64, 0u64, 0u64)
+                if t.apart { l = planes[0][y * t.w + x].to_u64(); cb = planes[1][y * t.w + x].to_u64(); cr = planes[2][y * t.w + x].to_u64() } else {
+                    let (sx, sy) = t.hue
+                    let one = sx * sy + 2
+                    let i = y / sy * ((t.w + sx - 1) / sx * one) + x / sx * one
+                    l = planes[0][i + y % sy * sx + x % sx].to_u64()
+                    cb = planes[0][i + sx * sy].to_u64()
+                    cr = planes[0][i + sx * sy + 1].to_u64()
+                }
+                c = q.color(l, cb, cr)
+            } else if t.kind is 0 | 1 && !t.apart {
+                let v = t.sample(planes, x, y, 0)
+                if t.bits == 16 { v = v >> 8 }
+                v = (if t.kind == 0 { top - v } else { v }) * 255 / top
+                c = [v, v, v]
+            } else if t.kind == 5 {
+                let ink = 255 - t.sample(planes, x, y, 3)
+                for n in 0..3 { c[n] = ink * (255 - t.sample(planes, x, y, n)) / 255 }
+            } else {
+                // Greys that stand apart have one plane for all three colours.
+                let one = t.kind is 0 | 1
+                for n in 0..3 { c[n] = t.eight(planes, x, y, if one { 0 } else { n }) }
+                if alpha > 0 {
+                    a = t.eight(planes, x, y, if one { 1 } else { 3 })
+                    if alpha == 2 { for n in 0..3 { c[n] = (c[n] * a + 127) / 255 } }
+                }
+            }
+            let (to_x, to_y) = (if way is 2 | 3 | 6 | 7 { t.w - 1 - x } else { x }, if way is 3 | 4 | 7 | 8 { t.h - 1 - y } else { y })
+            let to = to_y * t.w + to_x
+            for n in 0..3 { k.rgb[to * 3 + n] = c[n].to_u8() }
+            if see { k.alpha[to] = a.to_u8() }
+        }
+    }
+    let unit = t.number(296, 2)
+    .Some(Loaded { k, dots: (dots[0] ?? 0.0, dots[1] ?? 0.0), unit: if unit == 2 { 1 } else if unit == 3 { 2 } else { 0 } })
+}
+
+/// The bytes of a line of so many pixels.
+priv fn Tiff.line(t: Tiff, w: u64) -> u64 { (w * (if t.apart { 1 } else { t.each }) * t.bits + 7) / 8 }
+
+priv fn Tiff.sample(t: Tiff, planes: [Vec<u8>], x: u64, y: u64, c: u64) -> u64 {
+    let from = y * t.line(t.w)
+    let n = if t.apart { x } else { x * t.each + c }
+    let p = if t.apart { c } else { 0 }
+    if t.bits == 16 { return planes[p][from + n * 2].to_u64() | planes[p][from + n * 2 + 1].to_u64() << 8 }
+    if t.bits == 8 { return planes[p][from + n].to_u64() }
+    planes[p][from + n * t.bits / 8].to_u64() >> (8 - t.bits - n * t.bits % 8) & ((1u64 << t.bits) - 1)
+}
+
+/// `sample` in eight bits.
+priv fn Tiff.eight(t: Tiff, planes: [Vec<u8>], x: u64, y: u64, c: u64) -> u64 {
+    let v = t.sample(planes, x, y, c)
+    if t.bits == 16 { (v + 128) / 257 } else { v }
+}
+
+/// The unpacked samples, all of them in one or each kind in its own.
+priv fn Tiff.planes(t: Tiff) -> Option<Vec<Vec<u8>>> {
+    let tiled = t.tags.contains(322) || t.tags.contains(324)
+    let (wide, tall) = if tiled { (t.number(322, 0), t.number(323, 0)) } else { (t.w, std.num.min(t.number(278, t.h), t.h)) }
+    if wide == 0 || tall == 0 || wide > 65536 || tall > 65536 || wide * tall > MOST * 2 { return .None }
+    let from: Vec<u64> = t.tags.lookup(if tiled { 324 } else { 273 }) ?? t.tags.lookup(273) ?? return .None
+    let sizes: Vec<u64> = t.tags.lookup(if tiled { 325 } else { 279 }) ?? t.tags.lookup(279) ?? []
+    let across = (t.w + wide - 1) / wide
+    let parts = across * ((t.h + tall - 1) / tall)
+    let count: u64 = if t.apart { t.each } else { 1 }
+    let out: Vec<Vec<u8>> = []
+    let (sx, sy) = t.hue
+    let joined = t.kind == 6 && t.pack != 7 && !t.apart
+    for c in 0..count {
+        let line = if joined { (t.w + sx - 1) / sx * (sx * sy + 2) } else { t.line(t.w) }
+        let rows = if joined { (t.h + sy - 1) / sy } else { t.h }
+        let plane: Vec<u8> = Vec.filled(line * rows, 0)
+        let held: Vec<u8> = []
+        for n in 0..parts {
+            let i = c * parts + n
+            // The last strip of a picture has the lines that are left.
+            let high = if tiled { tall } else { std.num.min(tall, t.h - n * tall) }
+            let one = if joined { (wide + sx - 1) / sx * (sx * sy + 2) } else { t.line(wide) }
+            let lines = if joined { (high + sy - 1) / sy } else { high }
+            let at = if i < from.len() { from[i] } else { 0 }
+            let size = if i < sizes.len() { sizes[i] } else if at < t.d.len() { t.d.len() - at } else { 0 }
+            if size == 0 || at > t.d.len() || size > t.d.len() - at {
+                // What cannot be read shows what was there before, and the first cannot be missing.
+                if held.is_empty() { return .None }
+            } else {
+                // libtiff takes room by the kilobyte, and a tile as it is only where that is its size.
+                if tiled && held.is_empty() && t.pack == 1 && (size + 1023) / 1024 * 1024 != one * lines { return .None }
+                held = t.unpacked(t.d[at..at + size], wide, high, one * lines) ?? return .None
+            }
+            let (left, up) = (n % across * wide, n / across * tall)
+            let (to_x, to_y) = if joined { (left / sx * (sx * sy + 2), up / sy) } else { (left * (if t.apart { 1 } else { t.each }) * t.bits / 8, up) }
+            for y in 0..lines {
+                if to_y + y >= rows { break }
+                for x in 0..std.num.min(one, line - to_x) { if y * one + x < held.len() { plane[(to_y + y) * line + to_x + x] = held[y * one + x] } }
+            }
+        }
+        out.push(plane)
+    }
+    .Some(out)
+}
+
+/// One strip or tile. What a damaged one lacks is zeros.
+priv fn Tiff.unpacked(t: Tiff, packed: [u8], w: u64, h: u64, want: u64) -> Option<Vec<u8>> {
+    let d = packed.to_vec()
+    if t.number(266, 1) == 2 && t.pack != 7 { for i in 0..d.len() {
+        let (v, r) = (d[i].to_u64(), 0u64)
+        for b in 0..8 { r = r * 2 + (v >> b & 1) }
+        d[i] = r.to_u8()
+    } }
+    let out: Vec<u8> = []
+    if t.pack == 1 { out = d } else if t.pack == 5 { out = tiff_lzw(d, want) } else if t.pack is 8 | 32946 {
+        out = std.compress.deflate.inflate_zlib(d, std.compress.deflate.Options { max_out: want + 65536 }) catch { _ => [] }
+    } else if t.pack == 32773 { out = pack_bits(d, want) } else if t.pack is 2 | 3 | 4 | 32771 {
+        if t.bits != 1 || t.each != 1 && !t.apart { return .None }
+        out = fax_lines(d, w, h, t.pack, t.number(292, 0))
+    } else if t.pack == 7 { out = t.jpeg(d, w, h) ?? [] } else { return .None }
+    filled_up(mut out, want)
+    if t.pack is 5 | 8 | 32946 && t.number(317, 1) == 2 {
+        if t.bits < 8 { return .None }
+        let step = (if t.apart { 1 } else { t.each }) * t.bits / 8
+        let line = (w * (if t.apart { 1 } else { t.each }) * t.bits + 7) / 8
+        for y in 0..want / line {
+            let i = y * line + step
+            while i + t.bits / 8 <= (y + 1) * line {
+                if t.bits == 8 { out[i] = (out[i].to_u64() + out[i - step].to_u64() & 255).to_u8() } else {
+                    let v = tiff_int(out, i, 2, t.big) + tiff_int(out, i - step, 2, t.big)
+                    out[if t.big { i + 1 } else { i }] = (v & 255).to_u8()
+                    out[if t.big { i } else { i + 1 }] = (v >> 8 & 255).to_u8()
+                }
+                i += t.bits / 8
+            }
+        }
+    }
+    if t.bits == 16 && t.big { for i in 0..want / 2 { let v = out[i * 2]; out[i * 2] = out[i * 2 + 1]; out[i * 2 + 1] = v } }
+    .Some(out)
+}
+
+/// A strip that is a JPEG file, whose tables stand once for all of them.
+priv fn Tiff.jpeg(t: Tiff, d: [u8], w: u64, h: u64) -> Option<Vec<u8>> {
+    if t.bits != 8 || d.len() < 4 { return .None }
+    let file: Vec<u8> = [255, 0xD8]
+    if t.tags.lookup(347) is .Some(all) { if all.len() > 4 { for i in 2..all.len() - 2 { file.push(all[i].to_u8()) } } }
+    for i in 2..d.len() { file.push(d[i]) }
+    let count: u64 = if t.apart { 1 } else { t.each }
+    let k = read_jpeg_as(file, false, if t.kind == 6 { .Hues } else { .Plain }) catch { _ => return .None }
+    let each = k.rgb.len() / (k.w * k.h)
+    let out: Vec<u8> = Vec.filled(w * h * count, 0)
+    for y in 0..std.num.min(h, k.h) { for x in 0..std.num.min(w, k.w) { for c in 0..count { if c < each { out[(y * w + x) * count + c] = k.rgb[(y * k.w + x) * each + c] } } } }
+    .Some(out)
+}
+
+priv fn pack_bits(d: [u8], want: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < d.len() && out.len() < want {
+        let n = d[i].to_u64()
+        i += 1
+        if n == 128 { continue }
+        if n > 128 {
+            if i >= d.len() { break }
+            for _ in 0..std.num.min(257 - n, want - out.len()) { out.push(d[i]) }
+            i += 1
+        } else {
+            n = std.num.min(n + 1, want - out.len())
+            if d.len() - i < n { break }
+            for k in 0..n { out.push(d[i + k]) }
+            i += n
+        }
+    }
+    out
+}
+
+/// The codes of LZW, with the highest bit first, or as the first programs wrote them with the lowest.
+priv fn tiff_lzw(d: [u8], want: u64) -> Vec<u8> {
+    let low = d.len() >= 2 && d[0] == 0 && d[1] & 1 == 1
+    let out: Vec<u8> = Vec.with_capacity(want)
+    // Where the bytes of each code stand in what is out already, and how many.
+    let place: Vec<(u64, u64)> = []
+    let (wide, at) = (9u64, 0u64)
+    let last: Option<(u64, u64)> = .None
+    while out.len() < want && at + wide <= d.len() * 8 {
+        let code: u64 = 0
+        for k in 0..wide {
+            let i = at + k
+            if low { code = code | (d[i / 8].to_u64() >> i % 8 & 1) << k } else { code = code * 2 + (d[i / 8].to_u64() >> 7 - i % 8 & 1) }
+        }
+        at += wide
+        if code == 257 { break }
+        if code == 256 {
+            place = []
+            wide = 9
+            last = .None
+            continue
+        }
+        let start = out.len()
+        if code < 256 { out.push(code.to_u8()) } else {
+            let k = code - 258
+            if k < place.len() {
+                let (from, n) = place[k]
+                for i in 0..n { out.push(out[from + i]) }
+            } else {
+                let (from, n) = last ?? return out
+                if k != place.len() { return out }
+                for i in 0..n { out.push(out[from + i]) }
+                out.push(out[from])
+            }
+        }
+        // The new code is the last bytes and the first of these, which follow them.
+        if last is .Some(was) { if place.len() < 3838 { place.push((was.0, was.1 + 1)) } }
+        last = .Some((start, out.len() - start))
+        let next = 258 + place.len() + if low { 0 } else { 1 }
+        wide = if next >= 2048 { 12 } else if next >= 1024 { 11 } else if next >= 512 { 10 } else { 9 }
+    }
+    out
+}
+
+priv struct FaxBits { d: Vec<u8>, at: u64 }
+
+priv fn FaxBits.look(b: FaxBits, n: u64) -> u64 {
+    let v: u64 = 0
+    for k in 0..n { let i = b.at + k; v = v * 2 + if i / 8 < b.d.len() { b.d[i / 8].to_u64() >> 7 - i % 8 & 1 } else { 0 } }
+    v
+}
+
+/// The length of a run of white (false) or black, or none where no code fits.
+priv fn FaxBits.run(mut b: FaxBits, black: bool) -> Option<u64> {
+    let sum: u64 = 0
+    loop {
+        let found: Option<u64> = .None
+        for k in 0..104 {
+            let (n, code, run) = if black { BLACK_RUNS[k] } else { WHITE_RUNS[k] }
+            if b.look(n) == code { b.at += n; found = .Some(run); break }
+        }
+        let run = found ?? return .None
+        sum += run
+        if run < 64 { return .Some(sum) }
+    }
+}
+
+/// Lines of black and white as fax machines send them: 2 with each line on whole bytes and 32771 on pairs of them, 3 with a mark
+/// before each line, 4 with each line told by the one above. Black is one.
+priv fn fax_lines(d: [u8], w: u64, h: u64, pack: u64, how: u64) -> Vec<u8> {
+    let b = FaxBits { d: d.to_vec(), at: 0 }
+    let line = (w + 7) / 8
+    let out: Vec<u8> = Vec.filled(line * h, 0)
+    // Where the colour changes, in the line above.
+    let above: Vec<u64> = [w]
+    for y in 0..h {
+        if b.at >= d.len() * 8 { break }
+        let flat = pack == 4
+        if pack == 3 {
+            while b.at < d.len() * 8 && b.look(11) != 0 { b.at += 1 }
+            while b.at < d.len() * 8 && b.look(1) == 0 { b.at += 1 }
+            if b.at >= d.len() * 8 { break }
+            b.at += 1
+            if how & 1 == 1 {
+                flat = b.look(1) == 0
+                b.at += 1
+            }
+        }
+        let now: Vec<u64> = []
+        let (x, black, bad) = (0u64, false, false)
+        while x < w {
+            if !flat {
+                let n = b.run(black) ?? { bad = true; break }
+                x = std.num.min(x + n, w)
+                now.push(x)
+                black = !black
+                continue
+            }
+            // The next change in the line above to the other colour, and the one after it.
+            let k: u64 = if black { 1 } else { 0 }
+            while k < above.len() && (above[k] < x || above[k] == x && (x > 0 || !now.is_empty())) { k += 2 }
+            let first = if k < above.len() { above[k] } else { w }
+            let second = if k + 1 < above.len() { above[k + 1] } else { w }
+            if b.look(1) == 1 { b.at += 1; x = first; now.push(x); black = !black; continue }
+            let three = b.look(3)
+            if three == 1 {
+                b.at += 3
+                let n = b.run(black) ?? { bad = true; break }
+                let m = b.run(!black) ?? { bad = true; break }
+                now.push(std.num.min(x + n, w))
+                x = std.num.min(x + n + m, w)
+                now.push(x)
+                continue
+            }
+            if b.look(4) == 1 {
+                b.at += 4
+                // It goes on past the change above in the same colour.
+                x = second
+                if x >= w { now.push(w) }
+                continue
+            }
+            let (move_by, size) = if three == 3 { (1i64, 3u64) } else if three == 2 { (-1i64, 3u64) } else if b.look(6) == 3 { (2i64, 6u64) } else if b.look(6) == 2 { (-2i64, 6u64) } else if b.look(7) == 3 { (3i64, 7u64) } else if b.look(7) == 2 { (-3i64, 7u64) } else { (0i64, 0u64) }
+            if size == 0 { bad = true; break }
+            b.at += size
+            let to = first.to_i64() + move_by
+            x = if to < x.to_i64() { x } else { std.num.min(to.to_u64(), w) }
+            now.push(x)
+            black = !black
+        }
+        for k in 0..now.len() {
+            if k % 2 == 0 { continue }
+            for i in now[k - 1]..now[k] { out[y * line + i / 8] = out[y * line + i / 8] | (128u64 >> i % 8).to_u8() }
+        }
+        if bad && pack != 3 { break }
+        if now.is_empty() { now.push(w) }
+        above = now
+        if pack == 2 { b.at = (b.at + 7) / 8 * 8 } else if pack == 32771 { b.at = (b.at + 15) / 16 * 16 }
+    }
+    out
+}
+
+/// Length and value of each code, and the pixels it stands for.
+priv const WHITE_RUNS: [(u64, u64, u64); 104] = [
+    (8, 53, 0), (6, 7, 1), (4, 7, 2), (4, 8, 3), (4, 11, 4), (4, 12, 5), (4, 14, 6), (4, 15, 7), (5, 19, 8), (5, 20, 9)
+    (5, 7, 10), (5, 8, 11), (6, 8, 12), (6, 3, 13), (6, 52, 14), (6, 53, 15), (6, 42, 16), (6, 43, 17), (7, 39, 18), (7, 12, 19)
+    (7, 8, 20), (7, 23, 21), (7, 3, 22), (7, 4, 23), (7, 40, 24), (7, 43, 25), (7, 19, 26), (7, 36, 27), (7, 24, 28), (8, 2, 29)
+    (8, 3, 30), (8, 26, 31), (8, 27, 32), (8, 18, 33), (8, 19, 34), (8, 20, 35), (8, 21, 36), (8, 22, 37), (8, 23, 38), (8, 40, 39)
+    (8, 41, 40), (8, 42, 41), (8, 43, 42), (8, 44, 43), (8, 45, 44), (8, 4, 45), (8, 5, 46), (8, 10, 47), (8, 11, 48), (8, 82, 49)
+    (8, 83, 50), (8, 84, 51), (8, 85, 52), (8, 36, 53), (8, 37, 54), (8, 88, 55), (8, 89, 56), (8, 90, 57), (8, 91, 58), (8, 74, 59)
+    (8, 75, 60), (8, 50, 61), (8, 51, 62), (8, 52, 63), (5, 27, 64), (5, 18, 128), (6, 23, 192), (7, 55, 256), (8, 54, 320), (8, 55, 384)
+    (8, 100, 448), (8, 101, 512), (8, 104, 576), (8, 103, 640), (9, 204, 704), (9, 205, 768), (9, 210, 832), (9, 211, 896), (9, 212, 960), (9, 213, 1024)
+    (9, 214, 1088), (9, 215, 1152), (9, 216, 1216), (9, 217, 1280), (9, 218, 1344), (9, 219, 1408), (9, 152, 1472), (9, 153, 1536), (9, 154, 1600), (6, 24, 1664)
+    (9, 155, 1728), (11, 8, 1792), (11, 12, 1856), (11, 13, 1920), (12, 18, 1984), (12, 19, 2048), (12, 20, 2112), (12, 21, 2176), (12, 22, 2240), (12, 23, 2304)
+    (12, 28, 2368), (12, 29, 2432), (12, 30, 2496), (12, 31, 2560)
+]
+
+priv const BLACK_RUNS: [(u64, u64, u64); 104] = [
+    (10, 55, 0), (3, 2, 1), (2, 3, 2), (2, 2, 3), (3, 3, 4), (4, 3, 5), (4, 2, 6), (5, 3, 7), (6, 5, 8), (6, 4, 9)
+    (7, 4, 10), (7, 5, 11), (7, 7, 12), (8, 4, 13), (8, 7, 14), (9, 24, 15), (10, 23, 16), (10, 24, 17), (10, 8, 18), (11, 103, 19)
+    (11, 104, 20), (11, 108, 21), (11, 55, 22), (11, 40, 23), (11, 23, 24), (11, 24, 25), (12, 202, 26), (12, 203, 27), (12, 204, 28), (12, 205, 29)
+    (12, 104, 30), (12, 105, 31), (12, 106, 32), (12, 107, 33), (12, 210, 34), (12, 211, 35), (12, 212, 36), (12, 213, 37), (12, 214, 38), (12, 215, 39)
+    (12, 108, 40), (12, 109, 41), (12, 218, 42), (12, 219, 43), (12, 84, 44), (12, 85, 45), (12, 86, 46), (12, 87, 47), (12, 100, 48), (12, 101, 49)
+    (12, 82, 50), (12, 83, 51), (12, 36, 52), (12, 55, 53), (12, 56, 54), (12, 39, 55), (12, 40, 56), (12, 88, 57), (12, 89, 58), (12, 43, 59)
+    (12, 44, 60), (12, 90, 61), (12, 102, 62), (12, 103, 63), (10, 15, 64), (12, 200, 128), (12, 201, 192), (12, 91, 256), (12, 51, 320), (12, 52, 384)
+    (12, 53, 448), (13, 108, 512), (13, 109, 576), (13, 74, 640), (13, 75, 704), (13, 76, 768), (13, 77, 832), (13, 114, 896), (13, 115, 960), (13, 116, 1024)
+    (13, 117, 1088), (13, 118, 1152), (13, 119, 1216), (13, 82, 1280), (13, 83, 1344), (13, 84, 1408), (13, 85, 1472), (13, 90, 1536), (13, 91, 1600), (13, 100, 1664)
+    (13, 101, 1728), (11, 8, 1792), (11, 12, 1856), (11, 13, 1920), (12, 18, 1984), (12, 19, 2048), (12, 20, 2112), (12, 21, 2176), (12, 22, 2240), (12, 23, 2304)
+    (12, 28, 2368), (12, 29, 2432), (12, 30, 2496), (12, 31, 2560)
+]
+
+/// TIFFYCbCrToRGB.
+priv struct HueTable { light: Vec<i64>, red: Vec<i64>, blue: Vec<i64>, green_red: Vec<i64>, green_blue: Vec<i64> }
+
+priv fn HueTable.color(q: HueTable, l: u64, cb: u64, cr: u64) -> [u64; 3] {
+    let y = q.light[l]
+    [byte_of(y + q.red[cr]).to_u64(), byte_of(y + ((q.green_blue[cb] + q.green_red[cr]) >> 16)).to_u64(), byte_of(y + q.blue[cb]).to_u64()]
+}
+
+priv fn Tiff.reals(t: Tiff, tag: u64, other: [f64]) -> Vec<f64> {
+    let v = t.tags.lookup(tag) ?? return other.to_vec()
+    if v.len() != other.len() { return other.to_vec() }
+    let out: Vec<f64> = []
+    for one in v { let below = one & 0xffffffff; out.push(if below == 0 { 0.0 } else { ((one >> 32).to_f64() / below.to_f64()).to_f32().to_f64() }) }
+    out
+}
+
+priv fn hue_fixed(v: f64) -> i64 { (std.f64.min(std.f64.max(v, 0.0), 2.0) * 65536.0 + 0.5).to_i64() }
+
+priv fn hue_part(c: f64, low: f64, high: f64, most: f64) -> i64 {
+    let v = (c - std.f64.trunc(low)) * most / if high != low { high - low } else { 1.0 }
+    std.f64.min(std.f64.max(v, -4096.0), 4096.0).to_i64()
+}
+
+priv fn Tiff.hue_table(t: Tiff) -> Option<HueTable> {
+    let k = t.reals(529, [0.299, 0.587, 0.114])
+    let r = t.reals(532, [0.0, 255.0, 128.0, 255.0, 128.0, 255.0])
+    if k[1] == 0.0 { return .None }
+    let (f1, f3) = (2.0 - 2.0 * k[0], 2.0 - 2.0 * k[2])
+    let (d1, d2, d3, d4) = (hue_fixed(f1), -hue_fixed(k[0] * f1 / k[1]), hue_fixed(f3), -hue_fixed(k[2] * f3 / k[1]))
+    let q = HueTable { light: [], red: [], blue: [], green_red: [], green_blue: [] }
+    for i in 0..256 {
+        let x = i.to_f64() - 128.0
+        let cr = hue_part(x, r[4] - 128.0, r[5] - 128.0, 127.0)
+        let cb = hue_part(x, r[2] - 128.0, r[3] - 128.0, 127.0)
+        q.red.push((d1 * cr + 32768) >> 16)
+        q.blue.push((d3 * cb + 32768) >> 16)
+        q.green_red.push(d2 * cr)
+        q.green_blue.push(d4 * cb + 32768)
+        q.light.push(hue_part(i.to_f64(), r[0], r[1], 255.0))
+    }
+    .Some(q)
+}

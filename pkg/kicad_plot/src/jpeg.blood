@@ -33,6 +33,10 @@ struct Plane {
     ac: u64 = 0
     last: i64 = 0
     pixels: Vec<u8> = []
+    /// How many low bits of each number are still unknown, in the order they are written, -1 where all is; and the same
+    /// before the last scan of this colour.
+    unknown: Vec<i64> = []
+    before: Vec<i64> = []
 }
 
 struct Bits {
@@ -40,6 +44,8 @@ struct Bits {
     at: u64
     held: u64 = 0
     left: u64 = 0
+    /// The end, or a mark, came where more bits were needed: what is left of the scan is skipped.
+    short: bool = false
 }
 
 fn Bits.bit(mut b: Bits) -> i64 {
@@ -54,8 +60,8 @@ fn Bits.bit(mut b: Bits) -> i64 {
             } else if b.at + 1 < b.d.len() && b.d[b.at + 1] == 0 {
                 b.held = 255
                 b.at += 2
-            }
-        }
+            } else { b.short = true }
+        } else { b.short = true }
         b.left = 8
     }
     b.left -= 1
@@ -88,6 +94,7 @@ fn Bits.code(mut b: Bits, c: Codes) -> i64 {
 /// Goes past a marker between two parts of a scan.
 fn Bits.restart(mut b: Bits) {
     b.left = 0
+    b.short = false
     while b.at + 1 < b.d.len() && !(b.d[b.at] == 255 && b.d[b.at + 1] >= 0xD0 && b.d[b.at + 1] <= 0xD7) {
         if b.d[b.at] == 255 && b.d[b.at + 1] != 0 && b.d[b.at + 1] != 255 { return }
         b.at += 1
@@ -134,7 +141,8 @@ fn block(mut b: Bits, mut s: Scan, mut p: Plane, at: u64, dcs: [Codes], acs: [Co
         }
         k += skip.to_u64()
         let got = b.signed(size)
-        if k <= 63 { p.coef[at + ZIGZAG[k].to_u64()] = (got * (1i64 << s.low)).to_i32() }
+        // One beyond the end is put on the last place.
+        p.coef[at + ZIGZAG[if k > 63 { 63 } else { k }].to_u64()] = (got * (1i64 << s.low)).to_i32()
         k += 1
     }
 }
@@ -158,15 +166,13 @@ fn finer(mut b: Bits, mut s: Scan, mut p: Plane, at: u64, start: u64, acs: [Code
             while k <= s.to {
                 let i = at + ZIGZAG[k].to_u64()
                 if p.coef[i] != 0 { refine(mut b, mut p, i, one) } else {
-                    if skip == 0 {
-                        if fresh != 0 { p.coef[i] = fresh }
-                        k += 1
-                        break
-                    }
+                    if skip == 0 { break }
                     skip -= 1
                 }
                 k += 1
             }
+            if fresh != 0 { p.coef[at + ZIGZAG[if k > 63 { 63 } else { k }].to_u64()] = fresh }
+            k += 1
         }
     }
     if s.run > 0 {
@@ -214,6 +220,86 @@ fn eight(mut w: [i64], at: u64, step: u64, down: i64) {
     w[at + 5 * step] = (e2 - o1 + half) >> down
     w[at + 3 * step] = (e3 + o0 + half) >> down
     w[at + 4 * step] = (e3 - o0 + half) >> down
+}
+
+/// jdcoefct.c: what the averages of the 25 blocks around one say of its first numbers, where only averages are known: the
+/// average itself, then the numbers 1 to 9 as they are written.
+priv const FROM_AVERAGES: [[i64; 25]; 10] = [
+    [-2, -6, -8, -6, -2, -6, 6, 42, 6, -6, -8, 42, 152, 42, -8, -6, 6, 42, 6, -6, -2, -6, -8, -6, -2]
+    [-1, -1, 0, 1, 1, -3, 13, 0, -13, 3, -3, 38, 0, -38, 3, -3, 13, 0, -13, 3, -1, -1, 0, 1, 1]
+    [-1, -3, -3, -3, -1, -1, 13, 38, 13, -1, 0, 0, 0, 0, 0, 1, -13, -38, -13, 1, 1, 3, 3, 3, 1]
+    [0, 0, 1, 0, 0, 0, 2, 7, 2, 0, 0, -5, -14, -5, 0, 0, 2, 7, 2, 0, 0, 0, 1, 0, 0]
+    [-1, 0, 0, 0, 1, 0, 9, 0, -9, 0, 0, 0, 0, 0, 0, 0, -9, 0, 9, 0, 1, 0, 0, 0, -1]
+    [0, 0, 0, 0, 0, 0, 2, -5, 2, 0, 1, 7, -14, 7, 1, 0, 2, -5, 2, 0, 0, 0, 0, 0, 0]
+    [0, 0, 0, 0, 0, 0, 1, 0, -1, 0, 0, 2, 0, -2, 0, 0, 1, 0, -1, 0, 0, 0, 0, 0, 0]
+    [0, 0, 0, 0, 0, 0, 1, -3, 1, 0, 0, 0, 0, 0, 0, 0, -1, 3, -1, 0, 0, 0, 0, 0, 0]
+    [0, 0, 0, 0, 0, 0, 1, 0, -1, 0, 0, -3, 0, 3, 0, 0, 1, 0, -1, 0, 0, 0, 0, 0, 0]
+    [0, 0, 0, 0, 0, 0, 1, 2, 1, 0, 0, 0, 0, 0, 0, 0, -1, -2, -1, 0, 0, 0, 0, 0, 0]
+]
+
+/// The same for the numbers 1 to 5 where more than averages is known.
+priv const FROM_BLOCKS: [[i64; 25]; 5] = [
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -7, 50, 0, -50, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    [0, 0, -7, 0, 0, 0, 0, 50, 0, 0, 0, 0, 0, 0, 0, 0, 0, -50, 0, 0, 0, 0, 7, 0, 0]
+    [0, 0, -1, 0, 0, 0, 0, 13, 0, 0, 0, 0, -24, 0, 0, 0, 0, 13, 0, 0, 0, 0, -1, 0, 0]
+    [0, -1, 0, 1, 0, -1, 10, 0, -10, 1, 0, 0, 0, 0, 0, 1, -10, 0, 10, -1, 0, 1, 0, -1, 0]
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, 13, -24, 13, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+]
+
+/// Whether libjpeg guesses what a picture that comes in steps does not say yet.
+fn is_guessed(planes: [Plane], scales: [Vec<i64>]) -> bool {
+    let useful = false
+    for p in planes {
+        let q = scales[p.table]
+        if q.is_empty() || p.unknown[0] < 0 { return false }
+        for k in 0..10 {
+            if q[ZIGZAG[k].to_u64()] == 0 { return false }
+            if k > 0 && p.unknown[k] != 0 { useful = true }
+        }
+    }
+    useful
+}
+
+/// Fills in the first numbers of each block that are nothing so far. `good` is the last row of the picture that the last
+/// scan reached, and `rows` how many there are; `first` when there was one scan only.
+fn Plane.guess(mut p: Plane, scale: [i64], good: u64, rows: u64, first: bool) {
+    let out = p.coef.clone()
+    let (across, down) = ((p.wide + 7) / 8, (p.tall + 7) / 8)
+    for r in 0..down {
+        let (big, small) = (r / p.v, r % p.v)
+        let here = if big + 1 < rows || down % p.v == 0 { p.v } else { down % p.v }
+        let up = if r > 0 { r - 1 } else { r }
+        let up2 = if small > 1 || big > 1 { r - 2 } else { up }
+        let low = if small + 1 < here || big + 1 < rows { r + 1 } else { r }
+        let low2 = if small + 2 < here || big + 2 < rows { r + 2 } else { low }
+        let lines = [up2, up, r, low, low2]
+        let dc: Vec<i64> = []
+        for l in lines { for _ in 0..5 { dc.push(p.coef[l * p.across * 64].to_i64()) } }
+        let known: Vec<i64> = []
+        for k in 0..10 { known.push(if big <= good { p.unknown[k] } else if first { -1 } else { p.before[k] }) }
+        let bare = true
+        for k in 1..10 { if known[k] != -1 { bare = false } }
+        for c in 0..across {
+            for l in 0..5 {
+                if c == 0 && across > 1 { dc[l * 5 + 3] = p.coef[(lines[l] * p.across + 1) * 64].to_i64() }
+                if c + 2 < across { dc[l * 5 + 4] = p.coef[(lines[l] * p.across + c + 2) * 64].to_i64() }
+            }
+            let at = (r * p.across + c) * 64
+            for k in 0u64..(if bare { 10u64 } else { 6u64 }) {
+                if k == 0 && !bare { continue }
+                let z = ZIGZAG[k].to_u64()
+                if k > 0 && (known[k] == 0 || p.coef[at + z] != 0) { continue }
+                let sum: i64 = 0
+                for i in 0..25 { sum += dc[i] * (if bare { FROM_AVERAGES[k][i] } else { FROM_BLOCKS[k - 1][i] }) }
+                sum *= scale[0]
+                let v = ((scale[z] << 7) + (if sum < 0 { -sum } else { sum })) / (scale[z] << 8)
+                if k > 0 && known[k] > 0 && v >= 1i64 << known[k] { v = (1i64 << known[k]) - 1 }
+                out[at + z] = (if sum < 0 { -v } else { v }).to_i32()
+            }
+            for l in 0..5 { for i in 0..4 { dc[l * 5 + i] = dc[l * 5 + i + 1] } }
+        }
+    }
+    p.coef = move out
 }
 
 fn byte_of(v: i64) -> u8 { if v < 0 { 0 } else if v > 255 { 255 } else { v.to_u8() } }
@@ -299,7 +385,7 @@ fn jpeg_facts(d: [u8]) -> Option<JpegFacts> {
             out.dots = (jpeg_pair(b, 8), jpeg_pair(b, 10))
         }
         if mark >= 0xC0 && mark <= 0xCF && mark != 0xC4 && mark != 0xC8 && mark != 0xCC {
-            if mark > 0xC2 || b.len() < 6 || b[0] != 8 || b[5] != 1 && b[5] != 3 { return .None }
+            if mark > 0xC2 || b.len() < 6 || b[0] != 8 || !(b[5] is 1 | 3 | 4) { return .None }
             out.h = jpeg_pair(b, 1)
             out.w = jpeg_pair(b, 3)
             return if out.w == 0 || out.h == 0 { .None } else { .Some(out) }
@@ -315,7 +401,13 @@ fn JpegFacts.ppi(f: JpegFacts) -> i64 {
 }
 
 /// The pixels of a JPEG file, or with `look` only whether this can read it.
-fn read_jpeg(d: [u8], look: bool) -> Pixels fails { Unsupported } {
+fn read_jpeg(d: [u8], look: bool) -> Pixels fails { Unsupported } { read_jpeg_as(d, look, .Told)? }
+
+/// What the numbers of a file are: as the file tells, colours as they are, or brightness and two hues.
+enum JpegColors { Told, Plain, Hues }
+
+/// With `Plain` the pixels have as many bytes as the file has kinds of numbers.
+fn read_jpeg_as(d: [u8], look: bool, colors: JpegColors) -> Pixels fails { Unsupported } {
     let scales: Vec<Vec<i64>> = [[], [], [], []]
     let none = Codes { first: Vec.filled(16, 0), count: Vec.filled(16, 0), from: Vec.filled(16, 0), values: [] }
     let dcs: Vec<Codes> = [none.clone(), none.clone(), none.clone(), none.clone()]
@@ -323,6 +415,7 @@ fn read_jpeg(d: [u8], look: bool) -> Pixels fails { Unsupported } {
     let planes: Vec<Plane> = []
     let (w, h, most_h, most_v) = (0u64, 0u64, 1u64, 1u64)
     let progressive = false
+    let (scans, good) = (0u64, 0u64)
     let every: u64 = 0
     let adobe: Option<u8> = .None
     let jfif = false
@@ -376,13 +469,17 @@ fn read_jpeg(d: [u8], look: bool) -> Pixels fails { Unsupported } {
                 if kind == 0 { dcs[id] = c } else { acs[id] = c }
                 k = from + all.to_u64()
             }
-        } else if mark == 0xDD && b.len() >= 2 { every = jpeg_pair(b, 0) } else if mark == 0xC0 || mark == 0xC1 || mark == 0xC2 {
+            if k != b.len() { fail Unsupported { what: ODD_JPEG } }
+        } else if mark == 0xDD {
+            if b.len() != 2 { fail Unsupported { what: ODD_JPEG } }
+            every = jpeg_pair(b, 0)
+        } else if mark == 0xC0 || mark == 0xC1 || mark == 0xC2 {
             progressive = mark == 0xC2
             if b.len() < 6 || b[0] != 8 || !planes.is_empty() { fail Unsupported { what: ODD_JPEG } }
             h = jpeg_pair(b, 1)
             w = jpeg_pair(b, 3)
             let count = b[5].to_u64()
-            if w == 0 || h == 0 || w > 32768 || h > 32768 || count != 1 && count != 3 || b.len() < 6 + count * 3 { fail Unsupported { what: ODD_JPEG } }
+            if w == 0 || h == 0 || w > 32768 || h > 32768 || !(count is 1 | 3 | 4) || b.len() != 6 + count * 3 { fail Unsupported { what: ODD_JPEG } }
             for c in 0..count {
                 let (x, y) = ((b[7 + c * 3] / 16).to_u64(), (b[7 + c * 3] % 16).to_u64())
                 if x == 0 || y == 0 || x > 4 || y > 4 || b[8 + c * 3] > 3 { fail Unsupported { what: ODD_JPEG } }
@@ -396,12 +493,12 @@ fn read_jpeg(d: [u8], look: bool) -> Pixels fails { Unsupported } {
                 let down = (h + 8 * most_v - 1) / (8 * most_v) * y
                 planes.push(Plane {
                     id: b[6 + c * 3], h: x, v: y, table: b[8 + c * 3].to_u64(), wide: (w * x + most_h - 1) / most_h, tall: (h * y + most_v - 1) / most_v, across, down
-                    coef: Vec.filled(if look { 0 } else { across * down * 64 }, 0)
+                    coef: Vec.filled(if look { 0 } else { across * down * 64 }, 0), unknown: Vec.filled(64, -1), before: Vec.filled(64, 0)
                 })
             }
         } else if mark > 0xC2 && mark <= 0xCF { fail Unsupported { what: ODD_JPEG } } else if mark == 0xDA {
             let count = b[0].to_u64()
-            if planes.is_empty() || count == 0 || count > planes.len() || b.len() < 4 + count * 2 { fail Unsupported { what: ODD_JPEG } }
+            if planes.is_empty() || count == 0 || count > planes.len() || b.len() != 4 + count * 2 { fail Unsupported { what: ODD_JPEG } }
             let used: Vec<u64> = []
             for c in 0..count {
                 for k in 0..planes.len() {
@@ -421,6 +518,11 @@ fn read_jpeg(d: [u8], look: bool) -> Pixels fails { Unsupported } {
                 while i + 1 < d.len() && (d[i] != 255 || d[i + 1] == 0 || d[i + 1] >= 0xD0 && d[i + 1] <= 0xD7) { i += 1 }
                 continue
             }
+            scans += 1
+            for k in used {
+                for n in (if s.from == 0 { 0u64 } else { 1u64 })..(if s.to > 9 { s.to } else { 9u64 }) + 1 { planes[k].before[n] = if scans > 1 { planes[k].unknown[n] } else { 0 } }
+                for n in s.from..s.to + 1 { planes[k].unknown[n] = s.low }
+            }
             let bits = Bits { d: d[end..d.len()].to_vec(), at: 0 }
             for k in 0..planes.len() { planes[k].last = 0 }
             let alone = count == 1
@@ -433,7 +535,9 @@ fn read_jpeg(d: [u8], look: bool) -> Pixels fails { Unsupported } {
                     s.run = 0
                     for k in 0..planes.len() { planes[k].last = 0 }
                 }
+                if bits.short { continue }
                 let (x, y) = (m % across, m / across)
+                good = if alone { y / planes[used[0]].v } else { y }
                 for k in used {
                     if alone {
                         block(mut bits, mut s, mut planes[k], (y * planes[k].across + x) * 64, dcs, acs)
@@ -452,10 +556,12 @@ fn read_jpeg(d: [u8], look: bool) -> Pixels fails { Unsupported } {
         }
         i = end
     }
-    if planes.is_empty() { fail Unsupported { what: ODD_JPEG } }
+    if planes.is_empty() || scans == 0 && !look { fail Unsupported { what: ODD_JPEG } }
+    let guessed = progressive && !look && is_guessed(planes, scales)
     for k in 0..planes.len() {
         if scales[planes[k].table].is_empty() { fail Unsupported { what: ODD_JPEG } }
         if look { continue }
+        if guessed { planes[k].guess(scales[planes[k].table], good, (h + 8 * most_v - 1) / (8 * most_v), scans < 2) }
         planes[k].settle(scales[planes[k].table])
         planes[k].coef = []
     }
@@ -463,6 +569,29 @@ fn read_jpeg(d: [u8], look: bool) -> Pixels fails { Unsupported } {
     // Three colours are brightness and two hues, unless the file says otherwise.
     let plain = planes.len() == 3 && !jfif && (if adobe is .Some(k) { k == 0 } else { planes[0].id == 'R' && planes[1].id == 'G' && planes[2].id == 'B' })
     let out = Pixels { w, h, rgb: Vec.with_capacity(w * h * 3), alpha: [] }
+    if colors is .Hues { plain = false }
+    if colors is .Plain || planes.len() == 4 {
+        // Four inks. Those of the kind that has hues are turned into three first, and all are kept the wrong way round.
+        let mixed = colors is .Told && (if adobe is .Some(k) { k == 2 } else { false })
+        for y in 0..h {
+            let rows: Vec<Vec<i64>> = []
+            for p in planes { rows.push(p.row(y, most_h, most_v)) }
+            for x in 0..w {
+                let v: Vec<i64> = []
+                for r in rows { v.push(r[x]) }
+                if mixed {
+                    let (l, cb, cr) = (v[0], v[1] - 128, v[2] - 128)
+                    v[0] = byte_of(255 - (l + ((91881 * cr + 32768) >> 16))).to_i64()
+                    v[1] = byte_of(255 - (l + ((32768 - 22554 * cb - 46802 * cr) >> 16))).to_i64()
+                    v[2] = byte_of(255 - (l + ((116130 * cb + 32768) >> 16))).to_i64()
+                }
+                if colors is .Told {
+                    for c in 0..3 { out.rgb.push((255 - (255 - v[3] + v[3] * (255 - v[c]) / 255)).to_u8()) }
+                } else { for c in v { out.rgb.push(c.to_u8()) } }
+            }
+        }
+        return out
+    }
     for y in 0..h {
         let a = planes[0].row(y, most_h, most_v)
         if planes.len() == 1 {
@@ -504,5 +633,20 @@ test "reads the pixels of a JPEG file as libjpeg does" {
         assert f.w == c.1 && f.h == c.2 && f.ppi() == 300
         // A file that breaks off is refused or read, and never stops the program.
         for n in 0..d.len() { let _ = try read_jpeg(d[0..n], false) }
+    }
+}
+
+// Where a file that comes in steps breaks off, libjpeg guesses what is missing from the blocks around. The sums are of
+// the dots that KiCad 10.99.0 draws of the first 259 and 291 bytes and of the whole.
+test "guesses the missing steps of a JPEG file as libjpeg does" {
+    let text = std.bytes.Bytes.new()
+    text.push_str("/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAA0JCgsKCA0LCgsODg0PEyAVExISEyccHhcgLikxMC4pLSwzOko+MzZGNywtQFdBRkxOUlNSMj5aYVpQYEpRUk//wgALCAAQABgBAREA/8QAFgABAQEAAAAAAAAAAAAAAAAABQAE/9oACAEBAAAAAdJqUYn/AP/EABgQAAMBAQAAAAAAAAAAAAAAAAABAxQh/9oACAEBAAEFArWaNPY2bLRbM3YxaP/EABQQAQAAAAAAAAAAAAAAAAAAACD/2gAIAQEABj8CX//EABYQAQEBAAAAAAAAAAAAAAAAABEAIf/aAAgBAQABPyFDZZYDZDJbIDL/2gAIAQEAAAAQi//EABcQAAMBAAAAAAAAAAAAAAAAAAABIWH/2gAIAQEAAT8QYUNuMKDChtxhQ//Z")
+    let d = std.enc.base64_decode_vec(text.view_of(), std.enc.Base64.Standard)?
+    for c in [(259u64, 1024609982u64), (291, 3252836293), (324, 345577766)] {
+        // KiCad reads on in the memory behind the file.
+        let file = d[0..c.0].to_vec()
+        filled_up(mut file, 1024)
+        let k = read_jpeg(file, false)?
+        assert k.w == 24 && k.h == 16 && std.hash.crc32(k.rgb).to_u64() == c.1
     }
 }

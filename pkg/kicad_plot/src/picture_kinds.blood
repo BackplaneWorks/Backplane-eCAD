@@ -1,0 +1,939 @@
+/// Pictures of every kind that KiCad's loader takes, read as wxWidgets reads them and turned into the PNG file that KiCad
+/// saves of them.
+namespace kicad_plot
+
+/// How many pixels a side may have, and all together.
+priv const WIDEST: u64 = 32768
+priv const MOST: u64 = 100000000
+
+/// A picture as wxImage holds it.
+struct Loaded {
+    k: Pixels
+    /// It came with a list of colours, and is saved with one again.
+    listed: bool = false
+    /// The colour that stands for nothing.
+    mask: Option<[u8; 3]> = .None
+    /// Dots across and down, for an inch (1), a centimetre (2) or nothing named (0).
+    dots: (f64, f64)
+    unit: u64 = 0
+}
+
+/// One that says nothing of its dots.
+fn dotless(move k: Pixels, listed: bool, mask: Option<[u8; 3]>) -> Loaded { Loaded { k, listed, mask, dots: (0.0, 0.0) } }
+
+/// Bytes read one after another. Past the end there are zeros, and `ended` says so.
+struct Feed { d: Vec<u8>, at: u64, ended: bool = false }
+
+fn Feed.byte(mut f: Feed) -> u64 {
+    if f.at >= f.d.len() { f.ended = true; return 0 }
+    f.at += 1
+    f.d[f.at - 1].to_u64()
+}
+
+/// The next `n` bytes, or as many as there are.
+fn Feed.some(mut f: Feed, n: u64) -> Vec<u8> {
+    let end = if n > f.d.len() - f.at { f.ended = true; f.d.len() } else { f.at + n }
+    let out = f.d[f.at..end].to_vec()
+    f.at = end
+    out
+}
+
+/// The same as wxInputStream reads: only where nothing is left has it ended, and what is missing stays as it was in `was`.
+fn Feed.over(mut f: Feed, was: [u8]) -> Vec<u8> {
+    if f.at >= f.d.len() { f.ended = true }
+    let out = was.to_vec()
+    for i in 0..out.len() { if f.at < f.d.len() { out[i] = f.d[f.at]; f.at += 1 } }
+    out
+}
+
+/// Zeros up to `n` bytes, or only the first `n`.
+fn filled_up(mut d: Vec<u8>, n: u64) {
+    d.truncate(n)
+    while d.len() < n { d.push(0) }
+}
+
+fn le16(d: [u8], i: u64) -> u64 { d[i].to_u64() + d[i + 1].to_u64() * 256 }
+
+fn fits_all(w: u64, h: u64) -> bool { w > 0 && h > 0 && w <= WIDEST && h <= WIDEST && w * h <= MOST }
+
+/// Marks a file that is as KiCad saves it, behind its last part where no reader looks.
+const MADE_HERE: [u8; 4] = ['d', 'o', 'n', 'e']
+
+fn is_done(d: [u8]) -> bool {
+    let n = d.len()
+    n > 60 && d[n - 4] == MADE_HERE[0] && d[n - 3] == MADE_HERE[1] && d[n - 2] == MADE_HERE[2] && (d[n - 1] == MADE_HERE[3] || d[n - 1] == MASKED || d[n - 1] == BOTH)
+}
+
+/// In place of the last letter of the mark where one colour stands for nothing.
+const MASKED: u8 = 'm'
+
+/// In place of the last letter where the file has a colour for nothing and opacities as well: that colour and a zero
+/// stand before the two values then.
+const BOTH: u8 = 'b'
+
+/// How much stands behind the end of a file that is marked.
+fn tail_of(d: [u8]) -> u64 { if d[d.len() - 1] == BOTH { 16 } else { 12 } }
+
+/// The opacities as KiCad writes them to a PDF, where a colour for nothing takes the place of the picture's own.
+fn seen_in_pdf(move k: Pixels, d: [u8]) -> Vec<u8> {
+    if !is_done(d) || d[d.len() - 1] != BOTH { return k.alpha }
+    let at = d.len() - 16
+    for i in 0..k.w * k.h { k.alpha[i] = if k.rgb[i * 3] == d[at] && k.rgb[i * 3 + 1] == d[at + 1] && k.rgb[i * 3 + 2] == d[at + 2] { 0 } else { 255 } }
+    k.alpha
+}
+
+fn is_masked(d: [u8]) -> bool { is_done(d) && d[d.len() - 1] == MASKED }
+
+/// The colour that stands for nothing in a file with a list, which is the first of it.
+fn first_listed(d: [u8]) -> Option<[u8; 3]> {
+    let i: u64 = 8
+    while i + 15 <= d.len() {
+        if png_be32(d, i + 4) == 0x504C5445 { return .Some([d[i + 8], d[i + 9], d[i + 10]]) }
+        i += 12 + png_be32(d, i)
+    }
+    .None
+}
+
+/// The file of a picture that every other part here can draw: a PNG or JPEG as it is, without damaged parts that it does
+/// not need, and a PNG made from any other. Nothing where KiCad finds no picture.
+pub fn picture_taken(file: [u8]) -> Option<Vec<u8>> {
+    // KiCad reads on in the memory that it took for the file, which is larger; nothing is there as a rule.
+    let size = (file.len() + 2) / 3 * 3
+    let d = file.to_vec()
+    filled_up(mut d, if size > 1024 { size + 1024 } else { 1024 })
+    if is_jpeg(d) {
+        let _ = read_jpeg(d, false) catch { _ => return .None }
+        return .Some(if file.len() > 2 && file[file.len() - 1] == 0xD9 && file[file.len() - 2] == 255 { file.to_vec() } else { d })
+    }
+    if png_be32(d, 0) == 0x89504E47 { return taken_png(d) }
+    if d[0] == 'B' && d[1] == 'M' {
+        let f = Feed { d: d.clone(), at: 0 }
+        if f.dib(true, true) is .Some(p) { return .Some(p.saved()) }
+    }
+    if read_tiff(d) is .Some(p) { return .Some(p.saved()) }
+    if d[0] == 'G' && d[1] == 'I' && d[2] == 'F' { if read_gif(d) is .Some(p) { return .Some(p.saved()) } }
+    if read_pnm(d) is .Some(p) { return .Some(p.saved()) }
+    if d[0] == 10 { if read_pcx(d) is .Some(p) { return .Some(p.saved()) } }
+    if read_iff(d) is .Some(p) { return .Some(p.saved()) }
+    if le16(d, 0) == 0 && (d[2] is 1 | 2) && d[3] == 0 && le16(d, 4) > 0 {
+        let f = Feed { d: d.clone(), at: 0 }
+        if f.icon() is .Some(made) { return .Some(made) }
+    }
+    if png_be32(d, 0) == 0x52494646 { if read_ani(d) is .Some(made) { return .Some(made) } }
+    if read_tga(d) is .Some(p) { return .Some(p.saved()) }
+    if read_xpm(d) is .Some(p) { return .Some(p.saved()) }
+    .None
+}
+
+fn taken_png(d: [u8]) -> Option<Vec<u8>> {
+    let file = whole_png(d) ?? return .None
+    let k = read_png(file) catch { _ => return .None }
+    // Laced ones and those with one colour for nothing are laid out anew here, since they are drawn in many places.
+    if file[28] == 0 && !(file[25] != 3 && has_part(file, 0x74524E53)) && !(file[25] == 3 && !k.alpha.is_empty()) { return .Some(file) }
+    let made = Loaded { k: k.clone(), listed: file[25] == 3, dots: (0.0, 0.0) }
+    let i: u64 = 8
+    while i + 12 <= file.len() && png_be32(file, i + 4) != 0x49444154 {
+        if png_be32(file, i + 4) == 0x70485973 && png_be32(file, i) == 9 {
+            made.unit = if file[i + 16] == 1 { 2 } else { 0 }
+            let each = if file[i + 16] == 1 { 100.0 } else { 1.0 }
+            made.dots = (png_be32(file, i + 8).to_f64() / each, png_be32(file, i + 12).to_f64() / each)
+        }
+        i += 12 + png_be32(file, i)
+    }
+    .Some(made.saved())
+}
+
+/// A PNG without the parts it can do without and whose check sum is wrong; nothing when it needs one of those, or ends early.
+fn whole_png(d: [u8]) -> Option<Vec<u8>> {
+    if d.len() < 33 || png_be32(d, 4) != 0x0D0A1A0A || png_be32(d, 12) != 0x49484452 { return .None }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(d[0..8])
+    let i: u64 = 8
+    loop {
+        if i + 12 > d.len() { return .None }
+        let n = png_be32(d, i)
+        if i + 12 + n > d.len() { return .None }
+        let good = std.hash.crc32(d[i + 4..i + 8 + n]).to_u64() == png_be32(d, i + 8 + n)
+        // A name that starts with a capital says that the picture needs this part.
+        if !good && d[i + 4] < 'a' { return .None }
+        if good { out.push_bytes(d[i..i + 12 + n]) }
+        if png_be32(d, i + 4) == 0x49454E44 { break }
+        i += 12 + n
+    }
+    .Some(out.into_vec())
+}
+
+fn has_part(d: [u8], name: u64) -> bool {
+    let i: u64 = 8
+    while i + 12 <= d.len() {
+        if png_be32(d, i + 4) == name { return true }
+        i += 12 + png_be32(d, i)
+    }
+    false
+}
+
+/// BITMAP_BASE::updatePPI, as it is now and as it was before version 20260623.
+fn Loaded.ppi(p: Loaded) -> (i64, i64) {
+    let each = if p.unit == 2 { 2.54 } else { 1.0 }
+    let whole = std.f64.trunc(p.dots.0)
+    (if p.dots.0 > 1.0 { near(p.dots.0 * each) } else { 300 }, if whole > 1.0 { near(whole * each) } else { 300 })
+}
+
+/// wxPNGHandler::SaveFile, with the two values of `ppi` and a mark behind the end.
+fn Loaded.saved(p: Loaded) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(p.saved_plainly())
+    let mark = MADE_HERE[3]
+    if p.mask is .Some(m) {
+        mark = if p.k.alpha.is_empty() { MASKED } else { BOTH }
+        if mark == BOTH { for v in [m[0], m[1], m[2], 0] { out.push_byte(v) } }
+    }
+    let (now, old) = p.ppi()
+    push_be32(mut out, now.to_u64())
+    push_be32(mut out, old.to_u64())
+    for i in 0..3 { out.push_byte(MADE_HERE[i]) }
+    out.push_byte(mark)
+    out.into_vec()
+}
+
+fn Loaded.saved_plainly(p: Loaded) -> Vec<u8> {
+    let k = p.k.clone()
+    let far: Option<std.bytes.Bytes> = .None
+    let each = if p.unit == 2 { 100.0 } else { 10000.0 / 254.0 }
+    let (x, y) = (std.f64.trunc(p.dots.0) * each, std.f64.trunc(p.dots.1) * each)
+    if x >= 1.0 && y >= 1.0 {
+        let b = std.bytes.Bytes.new()
+        push_be32(mut b, x.to_u64())
+        push_be32(mut b, y.to_u64())
+        b.push_byte(1)
+        far = .Some(b)
+    }
+    if p.listed { if p.with_list(far) is .Some(file) { return file } }
+    if p.mask is .Some(m) {
+        // The colour for nothing becomes see-through, on top of what is already.
+        if k.alpha.is_empty() { k.alpha = Vec.filled(k.w * k.h, 255) }
+        for i in 0..k.w * k.h { if k.rgb[i * 3] == m[0] && k.rgb[i * 3 + 1] == m[1] && k.rgb[i * 3 + 2] == m[2] { k.alpha[i] = 0 } }
+    }
+    let step: u64 = if k.alpha.is_empty() { 3 } else { 4 }
+    let depth: Vec<u8> = Vec.filled(step, 8)
+    png_whole_with(k, if step == 4 { 6 } else { 2 }, depth, [], [], packed_rows(filtered_rows(k, step, 0, k.h).view_of(), k.w * step + 1, k.h > 1 || k.w > 1), far)
+}
+
+/// wxImage::FindFirstUnusedColour.
+fn Loaded.unused_color(p: Loaded) -> [u8; 3] {
+    let used: Set<u64> = Set.new()
+    for i in 0..p.k.w * p.k.h { used.insert(p.k.rgb[i * 3].to_u64() + p.k.rgb[i * 3 + 1].to_u64() * 256 + p.k.rgb[i * 3 + 2].to_u64() * 65536) }
+    let v: u64 = 1
+    while used.contains(v) && v < 0xffffff { v += 1 }
+    [(v & 255).to_u8(), (v >> 8 & 255).to_u8(), (v >> 16).to_u8()]
+}
+
+/// With each colour where it is first seen, up to 256 of them.
+fn Loaded.with_list(p: Loaded, far: Option<std.bytes.Bytes>) -> Option<Vec<u8>> {
+    let k = p.k
+    let see = !k.alpha.is_empty()
+    let at: Map<u64, u64> = Map.new()
+    let colors: Vec<u8> = []
+    let clear: Vec<u8> = []
+    let raw = std.bytes.Bytes.new()
+    if p.mask is .Some(m) { if !see {
+        at.insert((m[0].to_u64() * 65536 + m[1].to_u64() * 256 + m[2].to_u64()) * 256, 0)
+        for c in m { colors.push(c) }
+        clear.push(0)
+    } }
+    for y in 0..k.h {
+        raw.push_byte(0)
+        for x in 0..k.w {
+            let i = y * k.w + x
+            let a: u8 = if see && p.mask.is_none() { k.alpha[i] } else { 0 }
+            let key = (k.rgb[i * 3].to_u64() * 65536 + k.rgb[i * 3 + 1].to_u64() * 256 + k.rgb[i * 3 + 2].to_u64()) * 256 + a.to_u64()
+            let n = at.get(key) ?? colors.len() / 3
+            if n == colors.len() / 3 {
+                if n == 256 { return .None }
+                at.insert(key, n)
+                for c in 0..3 { colors.push(k.rgb[i * 3 + c]) }
+                if see && p.mask.is_none() { clear.push(a) }
+            }
+            raw.push_byte(n.to_u8())
+        }
+    }
+    .Some(png_whole_with(k, 3, [8, 8, 8], colors, clear, packed_rows(raw.view_of(), k.w + 1, false), far))
+}
+
+/// The first picture of a GIF, as wxGIFDecoder reads it. One that ends early shows what there is of it.
+fn read_gif(d: [u8]) -> Option<Loaded> {
+    if d.len() < 13 { return .None }
+    let f = Feed { d: d.to_vec(), at: 13 }
+    let moves = d[3] == '8' && d[4] >= '9' || d[3] > '8'
+    if moves && (le16(d, 6) == 0 || le16(d, 8) == 0) { return .None }
+    let colors: Vec<u8> = []
+    if d[10] & 128 != 0 {
+        colors = f.some(3 * (2 << (d[10] & 7).to_u64()))
+        if f.ended { return .None }
+    }
+    let clear: Option<u64> = .None
+    loop {
+        let kind = f.byte()
+        if f.ended || kind == 0x3B { return .None }
+        if kind == 0x21 {
+            if f.byte() == 0xF9 {
+                let b = f.some(6)
+                if f.ended { return .None }
+                clear = if b[1] & 1 == 1 { .Some(b[4].to_u64()) } else { .None }
+                continue
+            }
+            loop {
+                let n = f.byte()
+                if f.ended || n == 0 { break }
+                let _ = f.some(n)
+            }
+        } else if kind == 0x2C {
+            let b = f.some(9)
+            if f.ended { return .None }
+            let (w, h) = (le16(b, 4), le16(b, 6))
+            if !fits_all(w, h) { return .None }
+            if b[8] & 128 != 0 {
+                colors = f.some(3 * (2 << (b[8] & 7).to_u64()))
+                if f.ended { return .None }
+            }
+            let count = colors.len() / 3
+            let bits = f.byte()
+            if f.ended || bits == 0 || bits > 11 { return .None }
+            let dots = gif_dots(mut f, w, h, bits, b[8] & 64 != 0) ?? return .None
+            if !gif_ends_well(mut f) { return .None }
+            while colors.len() < 768 { colors.push(0) }
+            let mask: Option<[u8; 3]> = .None
+            if clear is .Some(n) {
+                // What is nothing gets a bright pink, and whatever has that already one next to it.
+                for i in 0..count { if colors[i * 3] == 255 && colors[i * 3 + 1] == 0 && colors[i * 3 + 2] == 255 { colors[i * 3 + 2] = 254 } }
+                colors[n * 3] = 255
+                colors[n * 3 + 1] = 0
+                colors[n * 3 + 2] = 255
+                mask = .Some([255, 0, 255])
+            }
+            let k = Pixels { w, h, rgb: Vec.with_capacity(w * h * 3), alpha: [] }
+            for v in dots { for c in 0..3 { k.rgb.push(colors[v.to_u64() * 3 + c]) } }
+            return .Some(dotless(move k, true, mask))
+        }
+    }
+}
+
+/// Whether what follows the first picture can be stepped over, which it has to be.
+fn gif_ends_well(mut f: Feed) -> bool {
+    loop {
+        let kind = f.byte()
+        if f.ended || kind == 0x3B { return true }
+        if kind == 0x21 { let _ = f.byte() } else if kind == 0x2C {
+            let b = f.some(9)
+            if f.ended { return false }
+            if b[8] & 128 != 0 { let _ = f.some(3 * (2 << (b[8] & 7).to_u64())) }
+            let _ = f.byte()
+            if f.ended { return false }
+        } else if kind == 0 { continue } else { return true }
+        loop {
+            let n = f.byte()
+            if f.ended { return false }
+            if n == 0 { break }
+            let _ = f.some(n)
+        }
+    }
+}
+
+/// wxGIFDecoder::dgif: which colour each pixel has. None when the file is broken; pixels that are missing are the first colour.
+fn gif_dots(mut f: Feed, w: u64, h: u64, bits: u64, laced: bool) -> Option<Vec<u8>> {
+    let out: Vec<u8> = Vec.filled(w * h, 0)
+    let clear: u64 = 1 << bits
+    let fin = clear + 1
+    let before: Vec<u64> = Vec.filled(4097, 0)
+    let tail: Vec<u64> = Vec.filled(4097, 0)
+    let (wide, free) = (bits + 1, clear + 2)
+    let last: Option<u64> = .None
+    let first: u64 = 0
+    let (left, held, have) = (0u64, 0u64, 0u64)
+    let (x, y, pass) = (0u64, 0u64, 1u64)
+    loop {
+        // Codes of `wide` bits, in blocks that say their length.
+        let over = false
+        while have < wide {
+            if left == 0 {
+                left = f.byte()
+                if f.ended || left == 0 { over = true; break }
+                if left > f.d.len() - f.at { over = true; break }
+            }
+            held = held | f.byte() << have
+            have += 8
+            left -= 1
+        }
+        if over { return .Some(out) }
+        let read = held & ((1u64 << wide) - 1)
+        held = held >> wide
+        have -= wide
+        if read == fin { return .Some(out) }
+        if read == clear {
+            wide = bits + 1
+            free = clear + 2
+            last = .None
+            continue
+        }
+        let stack: Vec<u8> = []
+        let code = read
+        if code >= free {
+            code = last ?? return .None
+            stack.push(first.to_u8())
+        }
+        while code > clear {
+            stack.push(tail[code].to_u8())
+            code = before[code]
+            if stack.len() >= 4097 { return .None }
+        }
+        stack.push((code & 255).to_u8())
+        first = code & 255
+        if last is .Some(was) { if free <= (1u64 << wide) - 1 {
+            before[free] = was
+            tail[free] = first
+            free += 1
+            if free > (1u64 << wide) - 1 && wide < 12 { wide += 1 }
+        } }
+        for n in 0..stack.len() {
+            let v = stack[stack.len() - 1 - n]
+            out[y * w + x] = v
+            x += 1
+            if x < w { continue }
+            x = 0
+            if !laced {
+                y += 1
+                if y >= h { return .Some(out) }
+                continue
+            }
+            y += if pass < 3 { 8 } else if pass == 3 { 4 } else { 2 }
+            while y >= h {
+                pass += 1
+                if pass > 4 { return .Some(out) }
+                y = if pass == 2 { 4 } else if pass == 3 { 2 } else { 1 }
+            }
+        }
+        last = .Some(read)
+    }
+}
+
+/// A picture of the PNM family: grey or colours, in words or bytes.
+fn read_pnm(d: [u8]) -> Option<Loaded> {
+    let f = Feed { d: d.to_vec(), at: 0 }
+    f.past_notes()
+    if f.byte() != 80 { return .None }
+    let kind = f.byte()
+    if kind != '2' && kind != '3' && kind != '5' && kind != '6' { return .None }
+    // The rest of the first line says nothing.
+    while !f.ended && f.byte() != 10 {}
+    f.past_notes()
+    let w = f.number()
+    let h = f.number()
+    f.past_notes()
+    let top = f.number() & 0xffff
+    if !fits_all(w, h) || top == 0 { return .None }
+    let k = Pixels { w, h, rgb: Vec.with_capacity(w * h * 3), alpha: [] }
+    let each = if kind == '3' || kind == '6' { 3 } else { 1 }
+    for _ in 0..w * h * each {
+        let v = if kind == '5' || kind == '6' { f.byte() } else { f.number() }
+        if f.ended && kind != '6' { return .None }
+        if top != 255 { v = 255 * v / top }
+        for _ in 0..4 - each { if each == 3 { k.rgb.push((v & 255).to_u8()); break } else { k.rgb.push((v & 255).to_u8()) } }
+    }
+    .Some(dotless(move k, false, .None))
+}
+
+/// Steps over lines that start with a hash.
+fn Feed.past_notes(mut f: Feed) {
+    while f.at < f.d.len() && f.d[f.at] == '#' { while !f.ended && f.byte() != 10 {} }
+}
+
+/// wxTextInputStream: a number and the one byte that ends it.
+fn Feed.number(mut f: Feed) -> u64 {
+    let v: u64 = 0
+    while f.at < f.d.len() && (f.d[f.at] is 32 | 9 | 10 | 13) { f.at += 1 }
+    loop {
+        if f.at >= f.d.len() { return v }
+        let c = f.d[f.at]
+        f.at += 1
+        if c < '0' || c > '9' { return v }
+        v = (v * 10 + (c - '0').to_u64()) & 0xffffffff
+    }
+}
+
+/// A PCX of 256 colours or of full ones.
+fn read_pcx(d: [u8]) -> Option<Loaded> {
+    if d.len() < 128 || d[1] < 5 || d[3] != 8 || d[65] != 1 && d[65] != 3 { return .None }
+    let planes = d[65].to_u64()
+    let line = le16(d, 66)
+    if le16(d, 8) < le16(d, 4) || le16(d, 10) < le16(d, 6) { return .None }
+    let (w, h) = (le16(d, 8) - le16(d, 4) + 1, le16(d, 10) - le16(d, 6) + 1)
+    if !fits_all(w, h) || line < w { return .None }
+    let f = Feed { d: d.to_vec(), at: 128 }
+    let k = Pixels { w, h, rgb: Vec.with_capacity(w * h * 3), alpha: [] }
+    let dots: Vec<u8> = []
+    for _ in 0..h {
+        let row: Vec<u8> = []
+        if d[2] == 0 { row = f.some(line * planes) } else {
+            while row.len() < line * planes {
+                let v = f.byte()
+                let n: u64 = 1
+                if v >= 192 {
+                    n = v & 63
+                    if n > line * planes - row.len() { break }
+                    v = f.byte()
+                }
+                for _ in 0..n { row.push(v.to_u8()) }
+                if f.ended { break }
+            }
+        }
+        while row.len() < line * planes { row.push(0) }
+        for x in 0..w { if planes == 1 { dots.push(row[x]) } else { for c in 0..3 { k.rgb.push(row[x + c * line]) } } }
+    }
+    if planes == 3 { return .Some(dotless(move k, false, .None)) }
+    if f.byte() != 12 { return .None }
+    let colors = f.some(768)
+    while colors.len() < 768 { colors.push(0) }
+    for v in dots { for c in 0..3 { k.rgb.push(colors[v.to_u64() * 3 + c]) } }
+    .Some(dotless(move k, true, .None))
+}
+
+/// Five bits of a colour as eight.
+fn five(v: u64) -> u8 { let up = (v & 31) << 3; (up | up >> 5).to_u8() }
+
+/// wxTGAHandler. Nothing in such a file says that it is one but how its start fits together.
+fn read_tga(d: [u8]) -> Option<Loaded> {
+    if d.len() < 18 { return .None }
+    let (mapped, kind) = (d[1].to_u64(), d[2].to_u64())
+    let bits = d[16].to_u64()
+    let (many, deep) = (le16(d, 5), d[7].to_u64())
+    if mapped > 1 || !(kind is 1 | 2 | 3 | 9 | 10 | 11) || !(bits is 8 | 16 | 24 | 32) { return .None }
+    if (kind == 1 || kind == 9) != (mapped == 1) { return .None }
+    if mapped == 1 && !(deep is 15 | 16 | 24 | 32) || mapped == 0 && deep != 0 { return .None }
+    if le16(d, 12) < le16(d, 8) || le16(d, 14) < le16(d, 10) { return .None }
+    let (w, h) = (le16(d, 12) - le16(d, 8), le16(d, 14) - le16(d, 10))
+    if !fits_all(w, h) { return .None }
+    let f = Feed { d: d.to_vec(), at: 18 }
+    let _ = f.some(d[0].to_u64())
+    let colors: Vec<[u8; 4]> = []
+    if mapped == 1 {
+        let from = le16(d, 3)
+        colors = Vec.filled(many, [0u8, 0, 0, 0])
+        for i in 0..many {
+            let b = f.some(if deep == 15 { 2 } else { deep / 8 })
+            if f.ended { return .None }
+            if from + i >= many { continue }
+            colors[from + i] = if deep < 24 { let v = le16(b, 0); [five(v >> 10), five(v >> 5), five(v), if deep == 16 && v >= 32768 { 0 } else { 255 }] } else { [b[2], b[1], b[0], if deep == 32 { b[3] } else { 255 }] }
+        }
+    }
+    let size = bits / 8
+    let want = w * h * size
+    let raw: Vec<u8> = []
+    if kind < 8 { raw = f.some(want) } else {
+        while raw.len() < want {
+            let v = f.byte()
+            if f.ended { return .None }
+            let n = (v & 127) + 1
+            if raw.len() + n * size > want { return .None }
+            if v >= 128 {
+                let one = f.some(size)
+                if f.ended && one.is_empty() { return .None }
+                while one.len() < size { one.push(0) }
+                for _ in 0..n { for b in one { raw.push(b) } }
+            } else {
+                for b in f.some(n * size) { raw.push(b) }
+                if f.ended { return .None }
+            }
+        }
+    }
+    while raw.len() < want { raw.push(0) }
+    let see = if mapped == 1 { deep == 16 || deep == 32 } else { bits == 16 || bits == 32 }
+    let k = Pixels { w, h, rgb: Vec.with_capacity(w * h * 3), alpha: [] }
+    let was: [u8; 4] = [0, 0, 0, 0]
+    for y in 0..h {
+        let row = (if d[17] & 32 == 0 { h - 1 - y } else { y }) * w
+        for x in 0..w {
+            let i = (row + x) * size
+            let v = raw[i].to_u64()
+            let c: [u8; 4] = [0, 0, 0, 255]
+            if mapped == 1 {
+                if bits > 16 { return .None }
+                if v < many { was = colors[v] } else { was[3] = 0 }
+                c = was
+                if bits == 16 { c[3] = if raw[i + 1] >= 128 { 0 } else { 255 } }
+            } else if kind == 3 || kind == 11 {
+                if bits > 16 { return .None }
+                c = [raw[i], raw[i], raw[i], if bits == 16 { raw[i + 1] } else { 255 }]
+            } else if bits == 16 {
+                let two = le16(raw, i)
+                c = [five(two >> 10), five(two >> 5), five(two), if two >= 32768 { 0 } else { 255 }]
+            } else if bits >= 24 { c = [raw[i + 2], raw[i + 1], raw[i], if bits == 32 { raw[i + 3] } else { 255 }] } else { return .None }
+            for n in 0..3 { k.rgb.push(c[n]) }
+            if see { k.alpha.push(c[3]) }
+        }
+    }
+    .Some(dotless(move k, mapped == 1, .None))
+}
+
+/// The best picture of an icon or cursor, as a file. The reader is left behind it.
+fn Feed.icon(mut f: Feed) -> Option<Vec<u8>> {
+    let start = f.at
+    let b = f.some(6)
+    if f.ended { return .None }
+    let (wide, most) = (0u64, 0u64)
+    let best: Option<u64> = .None
+    for i in 0..le16(b, 4) {
+        let e = f.some(16)
+        if f.ended { return .None }
+        let w = if e[0] == 0 { 256 } else { e[0].to_u64() }
+        let colors = if e[2] == 0 { 255 } else { e[2].to_u64() }
+        if w >= wide && colors >= most {
+            best = .Some(le32(e, 12))
+            wide = w
+            most = colors
+        }
+    }
+    let from = best ?? return .None
+    f.at = start + from
+    if f.at + 8 > f.d.len() { return .None }
+    if png_be32(f.d, f.at) == 0x89504E47 && png_be32(f.d, f.at + 4) == 0x0D0A1A0A {
+        let part = f.d[f.at..f.d.len()].to_vec()
+        let made = taken_png(part) ?? return .None
+        f.at += png_length(part)
+        return .Some(made)
+    }
+    let p = f.dib(false, true) ?? return .None
+    .Some(p.saved())
+}
+
+/// wxANIDecoder: the first frame of a cursor that moves.
+fn read_ani(d: [u8]) -> Option<Vec<u8>> {
+    let f = Feed { d: d.to_vec(), at: 0 }
+    let head = f.some(4)
+    let size: Vec<u8> = [0, 0, 0, 0]
+    let pictures: Vec<Vec<u8>> = []
+    let count: u64 = 0
+    let first: Option<u64> = .None
+    while f.at < f.d.len() || !f.ended {
+        let name = png_be32(head, 0)
+        size = f.over(size)
+        if f.ended { return .None }
+        let n = le32(size, 0)
+        n += n % 2
+        if name == 0x52494646 || name == 0x4C495354 { let _ = f.over([0, 0, 0, 0]) } else if name == 0x616E6968 {
+            let b = f.some(36)
+            if f.ended || n != 36 || count > 0 || le32(b, 8) == 0 || le32(b, 8) > MOST { return .None }
+            count = le32(b, 8)
+        } else if name == 0x72617465 || name == 0x73657120 {
+            let b = f.some(count * 4)
+            if f.ended || count == 0 { return .None }
+            if name == 0x73657120 { first = .Some(le32(b, 0)) }
+        } else if name == 0x69636F6E { pictures.push(f.icon() ?? return .None) } else if n > f.d.len() - f.at { return .None } else { f.at += n }
+        if f.ended { return .None }
+        head = f.over(head)
+        if f.ended { break }
+    }
+    let k = first ?? if count == pictures.len() { 0 } else { return .None }
+    if count == 0 || k >= pictures.len() { return .None }
+    .Some(pictures[k].clone())
+}
+
+/// An Amiga picture.
+fn read_iff(d: [u8]) -> Option<Loaded> {
+    if png_be32(d, 0) != 0x464F524D || png_be32(d, 8) != 0x494C424D { return .None }
+    let (w, h, deep, pack) = (0u64, 0u64, 0u64, 0u8)
+    let (head, mode) = (false, 0u64)
+    let colors: Vec<u8> = []
+    let i: u64 = 12
+    while i + 8 <= d.len() {
+        let (name, n) = (png_be32(d, i), png_be32(d, i + 4) + 1 & 0xfffffffe)
+        if n >= 0x80000000 { return .None }
+        let short = i + 8 + n > d.len()
+        let at = i + 8
+        if name == 0x424D4844 {
+            if n < 14 || short { return .None }
+            w = jpeg_pair(d, at)
+            h = jpeg_pair(d, at + 2)
+            deep = d[at + 8].to_u64()
+            pack = d[at + 10]
+            head = true
+        } else if name == 0x434D4150 {
+            if short { return .None }
+            colors = d[at..at + n / 3 * 3].to_vec()
+        } else if name == 0x43414D47 {
+            if n < 4 || short { return .None }
+            mode = png_be32(d, at)
+        } else if name == 0x424F4459 {
+            if !head || deep == 0 || deep > 24 || !fits_all(w, h) { return .None }
+            let line = (w + 15) / 16 * 2
+            let body = d[at..if short { d.len() } else { at + n }].to_vec()
+            if pack == 1 { body = loose_runs(body, line * h * deep) }
+            let ham = if deep == 8 { mode & 0x800 != 0 } else { deep > 5 && deep < 24 && mode & 0x880 == 0x800 }
+            let half = deep > 5 && deep != 8 && deep != 24 && mode & 0x80 != 0
+            let many: u64 = if deep == 24 { colors.len() / 3 } else if half { 64 } else if ham && deep != 8 { 16 } else { 1 << deep }
+            if many > 65536 { return .None }
+            while deep != 24 && !(ham && deep == 8) && colors.len() < many * 3 { colors.push(0) }
+            if deep != 24 && !(ham && deep == 8) { for c in 0..many * 3 { colors[c] = colors[c] / 16 * 17 } }
+            if half { for c in 0..96 { colors[c + 96] = colors[c] / 2 } }
+            if ham && colors.len() < 3 { return .None }
+            let count = if ham && deep == 8 { colors.len() / 3 } else { many }
+            let rows = std.num.min(h, body.len() / (line * deep))
+            if rows == 0 { return .None }
+            let k = Pixels { w, h: rows, rgb: Vec.with_capacity(w * rows * 3), alpha: [] }
+            for y in 0..rows {
+                let c: [u8; 3] = if ham { [colors[0], colors[1], colors[2]] } else { [0, 0, 0] }
+                for x in 0..w {
+                    let v: u64 = 0
+                    for p in 0..deep { v = v | (body[(y * deep + p) * line + x / 8].to_u64() >> (7 - x % 8) & 1) << p }
+                    if deep == 24 { c = [(v & 255).to_u8(), (v >> 8 & 255).to_u8(), (v >> 16).to_u8()] } else if ham {
+                        let low: u64 = if deep == 8 { 63 } else { 15 }
+                        let (kind, one) = (v / (low + 1) & 3, v & low)
+                        if kind == 0 { if one < count { for n in 0..3 { c[n] = colors[one * 3 + n] } } } else {
+                            let to: u64 = if kind == 1 { 2 } else if kind == 2 { 0 } else { 1 }
+                            // The green of the finer kind keeps the last bits of red.
+                            let was = if kind == 3 { c[0] } else { c[to] }
+                            c[to] = if deep == 8 { was & 3 | (one * 4).to_u8() } else { (one * 17).to_u8() }
+                        }
+                    } else if v < count { for n in 0..3 { c[n] = colors[v * 3 + n] } } else { c = [0, 0, 0] }
+                    for b in c { k.rgb.push(b) }
+                }
+            }
+            // The colour that stands for nothing is put in the list only after the picture is made.
+            return .Some(dotless(move k, !colors.is_empty(), .Some([255, 0, 255])))
+        }
+        i += 8 + n
+    }
+    .None
+}
+
+/// Bytes with runs of equal ones.
+fn loose_runs(d: [u8], want: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < d.len() && out.len() < want {
+        let n = d[i].to_u64()
+        i += 1
+        if n < 128 {
+            if d.len() - i < n + 1 || want - out.len() < n + 1 { break }
+            for k in 0..n + 1 { out.push(d[i + k]) }
+            i += n + 1
+        } else if n > 128 {
+            if i >= d.len() || want - out.len() < 257 - n { break }
+            for _ in 0..257 - n { out.push(d[i]) }
+            i += 1
+        }
+    }
+    while out.len() < want { out.push(0) }
+    out
+}
+
+/// wxXPMDecoder.
+fn read_xpm(d: [u8]) -> Option<Loaded> {
+    for i in 0..9 { if d[i] != "/* XPM */".byte(i) { return .None } }
+    // Without remarks, the parts in quotes are the lines.
+    let lines: Vec<Vec<u8>> = []
+    let i: u64 = 0
+    while i < d.len() && d[i] != 0 {
+        if d[i] == '/' && i + 1 < d.len() && d[i + 1] == '*' {
+            i += 2
+            while i + 1 < d.len() && d[i] != 0 && !(d[i] == '*' && d[i + 1] == '/') { i += 1 }
+            // The letter behind a remark is not looked at.
+            i += 2
+            if i < d.len() && d[i] != '"' { i += 1 }
+            continue
+        }
+        if d[i] == '"' {
+            let end = i + 1
+            while end < d.len() && d[end] != 0 && d[end] != '"' { end += 1 }
+            lines.push(d[i + 1..end].to_vec())
+            i = end + 1
+            continue
+        }
+        i += 1
+    }
+    if lines.is_empty() { return .None }
+    let f = Feed { d: lines[0].clone(), at: 0 }
+    let n: [u64; 4] = [0, 0, 0, 0]
+    for k in 0..4 {
+        while f.at < f.d.len() && (f.d[f.at] is 32 | 9) { f.at += 1 }
+        if f.at >= f.d.len() || f.d[f.at] < '0' || f.d[f.at] > '9' { return .None }
+        while f.at < f.d.len() && f.d[f.at] >= '0' && f.d[f.at] <= '9' { n[k] = (n[k] * 10 + (f.d[f.at] - '0').to_u64()) & 0xffffffff; f.at += 1 }
+    }
+    let (w, h, count, each) = (n[0], n[1], n[2], n[3])
+    if !fits_all(w, h) || count == 0 || each >= 64 || count > MOST || lines.len() < 1 + count { return .None }
+    let table: Map<str, u64> = Map.new()
+    let none: Option<str> = .None
+    for k in 0..count {
+        let line = lines[1 + k]
+        if line.len() < each + 5 { return .None }
+        let key = byte_key(line, 0, each)
+        let name = xpm_word(line, each) ?? return .None
+        let v = xpm_color(name) ?? return .None
+        // Nothing keeps the colour that was read before it.
+        if v > 0xffffff { none = .Some(key.clone()); v = 0 }
+        table.insert(key, v)
+    }
+    let mask: Option<[u8; 3]> = .None
+    if none is .Some(key) {
+        table.remove(key)
+        let used: Set<u64> = Set.new()
+        for v in table.values() { used.insert(v) }
+        let v: u64 = 0
+        while used.contains(v) { v += 1 }
+        table.insert(key.clone(), v)
+        mask = .Some([(v >> 16).to_u8(), (v >> 8 & 255).to_u8(), (v & 255).to_u8()])
+    }
+    let k = Pixels { w, h, rgb: Vec.with_capacity(w * h * 3), alpha: [] }
+    for y in 0..h {
+        if 1 + count + y >= lines.len() { return .None }
+        let line = lines[1 + count + y]
+        if line.len() < w * each { return .None }
+        for x in 0..w {
+            let v = table.lookup(byte_key(line, x * each, each)) ?? return .None
+            k.rgb.push((v >> 16).to_u8())
+            k.rgb.push((v >> 8 & 255).to_u8())
+            k.rgb.push((v & 255).to_u8())
+        }
+    }
+    .Some(dotless(move k, true, mask))
+}
+
+fn byte_key(d: [u8], from: u64, n: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in from..from + n { out.push_str("${d[i]} ") }
+    out.into_str_lossy()
+}
+
+/// What stands for a colour: behind the letter `c`, or else that for greys or for black and white.
+fn xpm_word(line: [u8], from: u64) -> Option<str> {
+    for mark in ["c ", "g ", "g4 ", "m ", "b ", "s "] {
+        for i in from..line.len() {
+            if i == 0 || !(line[i - 1] is 32 | 9 | 10 | 11 | 12 | 13) || i + mark.len() > line.len() { continue }
+            let same = true
+            for k in 0..mark.len() { if line[i + k] != mark.byte(k) { same = false } }
+            if same {
+                let out = std.bytes.Bytes.new()
+                out.push_bytes(line[i + mark.len()..line.len()])
+                return .Some(out.into_str_lossy())
+            }
+        }
+    }
+    .None
+}
+
+/// A colour by its name or its numbers; one past all colours for nothing.
+fn xpm_color(name: str) -> Option<u64> {
+    if name.starts_with("#") && (name.len() == 7 || name.len() == 13) {
+        let v: u64 = 0
+        let each = (name.len() - 1) / 3
+        for c in 0..3 { for k in 0..2 { v = v * 16 + hex_or_zero(name.byte(1 + c * each + k)) } }
+        return .Some(v & 0xffffff)
+    }
+    let plain = std.text.replace(small_letters(name), " ", "")
+    if (try std.text.find(plain, "grey")).ok() is .Some(i) { plain = "${plain[0..i]}gray${plain[i + 4..plain.len()]}" }
+    if plain == "none" { return .Some(0x1000000) }
+    for (one, v) in XPM_COLORS { if one == plain { return .Some(v) } }
+    .None
+}
+
+fn small_letters(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() { let c = s.byte(i); out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    out.into_str_lossy()
+}
+
+fn hex_or_zero(c: u8) -> u64 { if c >= '0' && c <= '9' { (c - '0').to_u64() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 } else if c >= 'A' && c <= 'F' { (c - 'A').to_u64() + 10 } else { 0 } }
+
+/// The names that wxWidgets knows, with its own values for them.
+priv const XPM_COLORS: [(str, u64); 235] = [
+    ("aliceblue", 0xF0F8FF), ("antiquewhite", 0xFAEBD7), ("aquamarine", 0x32BFC1), ("azure", 0xF0FFFF), ("beige", 0xF5F5DC)
+    ("bisque", 0xFFE4C4), ("black", 0x000000), ("blanchedalmond", 0xFFEBCD), ("blue", 0x0000FF), ("blueviolet", 0x8A2BE2)
+    ("brown", 0xA52A2A), ("burlywood", 0xDEB887), ("cadetblue", 0x5F929E), ("chartreuse", 0x7FFF00), ("chocolate", 0xD2691E)
+    ("coral", 0xFF7256), ("cornflowerblue", 0x222298), ("cornsilk", 0xFFF8DC), ("cyan", 0x00FFFF), ("darkgoldenrod", 0xB8860B)
+    ("darkgreen", 0x00562D), ("darkkhaki", 0xBDB76B), ("darkolivegreen", 0x55562F), ("darkorange", 0xFF8C00), ("darkorchid", 0x8B208B)
+    ("darksalmon", 0xE9967A), ("darkseagreen", 0x8FBC8F), ("darkslateblue", 0x384B66), ("darkslategray", 0x2F4F4F), ("darkturquoise", 0x00A6A6)
+    ("darkviolet", 0x9400D3), ("deeppink", 0xFF1493), ("deepskyblue", 0x00BFFF), ("dimgray", 0x545454), ("dodgerblue", 0x1E90FF)
+    ("firebrick", 0x8E2323), ("floralwhite", 0xFFFAF0), ("forestgreen", 0x509F69), ("gainsboro", 0xDCDCDC), ("ghostwhite", 0xF8F8FF)
+    ("gold", 0xDAAA00), ("goldenrod", 0xEFDF84), ("gray", 0x7E7E7E), ("gray0", 0x000000), ("gray1", 0x030303)
+    ("gray10", 0x1A1A1A), ("gray100", 0xFFFFFF), ("gray11", 0x1C1C1C), ("gray12", 0x1F1F1F), ("gray13", 0x212121)
+    ("gray14", 0x242424), ("gray15", 0x262626), ("gray16", 0x292929), ("gray17", 0x2B2B2B), ("gray18", 0x2E2E2E)
+    ("gray19", 0x303030), ("gray2", 0x050505), ("gray20", 0x333333), ("gray21", 0x363636), ("gray22", 0x383838)
+    ("gray23", 0x3B3B3B), ("gray24", 0x3D3D3D), ("gray25", 0x404040), ("gray26", 0x424242), ("gray27", 0x454545)
+    ("gray28", 0x474747), ("gray29", 0x4A4A4A), ("gray3", 0x080808), ("gray30", 0x4D4D4D), ("gray31", 0x4F4F4F)
+    ("gray32", 0x525252), ("gray33", 0x545454), ("gray34", 0x575757), ("gray35", 0x595959), ("gray36", 0x5C5C5C)
+    ("gray37", 0x5E5E5E), ("gray38", 0x616161), ("gray39", 0x636363), ("gray4", 0x0A0A0A), ("gray40", 0x666666)
+    ("gray41", 0x696969), ("gray42", 0x6B6B6B), ("gray43", 0x6E6E6E), ("gray44", 0x707070), ("gray45", 0x737373)
+    ("gray46", 0x757575), ("gray47", 0x787878), ("gray48", 0x7A7A7A), ("gray49", 0x7D7D7D), ("gray5", 0x0D0D0D)
+    ("gray50", 0x7F7F7F), ("gray51", 0x828282), ("gray52", 0x858585), ("gray53", 0x878787), ("gray54", 0x8A8A8A)
+    ("gray55", 0x8C8C8C), ("gray56", 0x8F8F8F), ("gray57", 0x919191), ("gray58", 0x949494), ("gray59", 0x969696)
+    ("gray6", 0x0F0F0F), ("gray60", 0x999999), ("gray61", 0x9C9C9C), ("gray62", 0x9E9E9E), ("gray63", 0xA1A1A1)
+    ("gray64", 0xA3A3A3), ("gray65", 0xA6A6A6), ("gray66", 0xA8A8A8), ("gray67", 0xABABAB), ("gray68", 0xADADAD)
+    ("gray69", 0xB0B0B0), ("gray7", 0x121212), ("gray70", 0xB3B3B3), ("gray71", 0xB5B5B5), ("gray72", 0xB8B8B8)
+    ("gray73", 0xBABABA), ("gray74", 0xBDBDBD), ("gray75", 0xBFBFBF), ("gray76", 0xC2C2C2), ("gray77", 0xC4C4C4)
+    ("gray78", 0xC7C7C7), ("gray79", 0xC9C9C9), ("gray8", 0x141414), ("gray80", 0xCCCCCC), ("gray81", 0xCFCFCF)
+    ("gray82", 0xD1D1D1), ("gray83", 0xD4D4D4), ("gray84", 0xD6D6D6), ("gray85", 0xD9D9D9), ("gray86", 0xDBDBDB)
+    ("gray87", 0xDEDEDE), ("gray88", 0xE0E0E0), ("gray89", 0xE3E3E3), ("gray9", 0x171717), ("gray90", 0xE5E5E5)
+    ("gray91", 0xE8E8E8), ("gray92", 0xEBEBEB), ("gray93", 0xEDEDED), ("gray94", 0xF0F0F0), ("gray95", 0xF2F2F2)
+    ("gray96", 0xF5F5F5), ("gray97", 0xF7F7F7), ("gray98", 0xFAFAFA), ("gray99", 0xFCFCFC), ("green", 0x00FF00)
+    ("greenyellow", 0xADFF2F), ("honeydew", 0xF0FFF0), ("hotpink", 0xFF69B4), ("indianred", 0x6B3939), ("ivory", 0xFFFFF0)
+    ("khaki", 0xB3B37E), ("lavender", 0xE6E6FA), ("lavenderblush", 0xFFF0F5), ("lawngreen", 0x7CFC00), ("lemonchiffon", 0xFFFACD)
+    ("lightblue", 0xB0E2FF), ("lightcoral", 0xF08080), ("lightcyan", 0xE0FFFF), ("lightgoldenrod", 0xEEDD82), ("lightgoldenrodyellow", 0xFAFAD2)
+    ("lightgray", 0xA8A8A8), ("lightpink", 0xFFB6C1), ("lightsalmon", 0xFFA07A), ("lightseagreen", 0x20B2AA), ("lightskyblue", 0x87CEFA)
+    ("lightslateblue", 0x8470FF), ("lightslategray", 0x778899), ("lightsteelblue", 0x7C98D3), ("lightyellow", 0xFFFFE0), ("limegreen", 0x00AF14)
+    ("linen", 0xFAF0E6), ("magenta", 0xFF00FF), ("maroon", 0x8F0052), ("mediumaquamarine", 0x00938F), ("mediumblue", 0x3232CC)
+    ("mediumforestgreen", 0x32814B), ("mediumgoldenrod", 0xD1C166), ("mediumorchid", 0xBD52BD), ("mediumpurple", 0x9370DB), ("mediumseagreen", 0x347766)
+    ("mediumslateblue", 0x6A6A8D), ("mediumspringgreen", 0x238E23), ("mediumturquoise", 0x00D2D2), ("mediumvioletred", 0xD52079), ("midnightblue", 0x2F2F64)
+    ("mintcream", 0xF5FFFA), ("mistyrose", 0xFFE4E1), ("moccasin", 0xFFE4B5), ("navajowhite", 0xFFDEAD), ("navy", 0x232375)
+    ("navyblue", 0x232375), ("oldlace", 0xFDF5E6), ("olivedrab", 0x6B8E23), ("orange", 0xFF8700), ("orangered", 0xFF4500)
+    ("orchid", 0xEF84EF), ("palegoldenrod", 0xEEE8AA), ("palegreen", 0x73DE78), ("paleturquoise", 0xAFEEEE), ("palevioletred", 0xDB7093)
+    ("papayawhip", 0xFFEFD5), ("peachpuff", 0xFFDAB9), ("peru", 0xCD853F), ("pink", 0xFFB5C5), ("plum", 0xC5489B)
+    ("powderblue", 0xB0E0E6), ("purple", 0xA020F0), ("red", 0xFF0000), ("rosybrown", 0xBC8F8F), ("royalblue", 0x4169E1)
+    ("saddlebrown", 0x8B4513), ("salmon", 0xE9967A), ("sandybrown", 0xF4A460), ("seagreen", 0x529584), ("seashell", 0xFFF5EE)
+    ("sienna", 0x96522D), ("silver", 0xC0C0C0), ("skyblue", 0x729FFF), ("slateblue", 0x7E88AB), ("slategray", 0x708090)
+    ("snow", 0xFFFAFA), ("springgreen", 0x41AC41), ("steelblue", 0x5470AA), ("tan", 0xDEB887), ("thistle", 0xD8BFD8)
+    ("tomato", 0xFF6347), ("transparent", 0x000001), ("turquoise", 0x19CCDF), ("violet", 0x9C3ECE), ("violetred", 0xF33E96)
+    ("wheat", 0xF5DEB3), ("white", 0xFFFFFF), ("whitesmoke", 0xF5F5F5), ("yellow", 0xFFFF00), ("yellowgreen", 0x32D838)
+]
+
+// Small files of every kind, how wide KiCad 10.99.0 finds each (0: it refuses it), and the red, green, blue and
+// opacity of every dot that it draws.
+test "reads each kind of picture to the dots that KiCad draws" {
+    let all: Vec<(str, str, u64, str)> = [
+        ("gif", "R0lGODdhAwACAIIAAPr6+gDIAGRueAkIB/8AAAAA/wAAAAAAACwAAAAAAwACAAAICQAJBCgwQACAgAA7", 3, "FF0000FF00C800FF0000FFFF090807FF646E78FFFAFAFAFF"),
+        ("gif, one colour for nothing", "R0lGODlhAwACAIIAAPr6+gDIAGRueAkIB/8AAAAA/wAAAAAAACH5BAEAAAEALAAAAAADAAIAAAgJAAkEKDBAAICAADs=", 3, "FF0000FF000000000000FFFF090807FF646E78FFFAFAFAFF"),
+        ("ppm", "UDYKMyAyCjI1NQr/AAAAyAAAAP8JCAdkbnj6+vo=", 3, "FF0000FF00C800FF0000FFFF090807FF646E78FFFAFAFAFF"),
+        ("pgm in words", "UDIKMyAyCjE1CjAgMyA2CjkgMTIgMTUK", 3, "000000FF333333FF666666FF999999FFCCCCCCFFFFFFFFFF"),
+        ("pcx", "CgUBCAAAAAACAAEAZABkAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAP///////////////////////////////wADBAABAAMAAgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADB/8IAAADByAAAwgDB/wAJZMH6AAhuwfoAB3jB+gA=", 3, "FF0000FF00C800FF0000FFFF090807FF646E78FFFAFAFAFF"),
+        ("tga", "AAACAAAAAAAAAAAAAwACABgABwgJeG5k+vr6AAD/AMgA/wAAAAAAAAAAAABUUlVFVklTSU9OLVhGSUxFLgA=", 3, "FF0000FF00C800FF0000FFFF090807FF646E78FFFAFAFAFF"),
+        ("tga, packed and see-through", "AAAKAAAAAAAAAAAAAwACACAIAgcICf94bmQo+vr6/wIAAP//AMgAAP8AAIAAAAAAAAAAAFRSVUVWSVNJT04tWEZJTEUuAA==", 3, "FF0000FF000000000000FF80090807FF646E7828FAFAFAFF"),
+        ("ico", "AAABAAEABAQQAAEABACIAAAAFgAAACgAAAAEAAAACAAAAAEABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/wAAEO8HACDfDgAwzxUAQL8cAFCvIwBgnyoAcI8xAIB/OACQbz8AoF9GALBPTQDAP1QA0C9bAOAfYgDwD2kAEgAAACMhAAA0QgAARWMAAIAAAABAAAAAIAAAABAAAAA=", 4, "1CBF40FF23AF50FF2A9F60FF0000000015CF30FF1CBF40FF000000000EDF20FF0EDF20FF000000000EDF20FF07EF10FF000000000EDF20FF00FF00FF00FF00FF"),
+        ("cur", "AAACAAEABAQQAAEABACIAAAAFgAAACgAAAAEAAAACAAAAAEABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/wAAEO8HACDfDgAwzxUAQL8cAFCvIwBgnyoAcI8xAIB/OACQbz8AoF9GALBPTQDAP1QA0C9bAOAfYgDwD2kAEgAAACMhAAA0QgAARWMAAIAAAABAAAAAIAAAABAAAAA=", 4, "1CBF40FF23AF50FF2A9F60FF0000000015CF30FF1CBF40FF000000000EDF20FF0EDF20FF000000000EDF20FF07EF10FF000000000EDF20FF00FF00FF00FF00FF"),
+        ("ani", "UklGRuIAAABBQ09OYW5paCQAAAAkAAAAAQAAAAEAAAAAAAAAAAAAAAAAAAAAAAAACgAAAAEAAABMSVNUqgAAAGZyYW1pY29ungAAAAAAAgABAAQEEAABAAQAiAAAABYAAAAoAAAABAAAAAgAAAABAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAP8AABDvBwAg3w4AMM8VAEC/HABQryMAYJ8qAHCPMQCAfzgAkG8/AKBfRgCwT00AwD9UANAvWwDgH2IA8A9pABIAAAAjIQAANEIAAEVjAACAAAAAQAAAACAAAAAQAAAA", 4, "1CBF40FF23AF50FF2A9F60FF0000000015CF30FF1CBF40FF000000000EDF20FF0EDF20FF000000000EDF20FF07EF10FF000000000EDF20FF00FF00FF00FF00FF"),
+        ("iff", "Rk9STQAAAABJTEJNQk1IRAAAABQAAwACAAAAAAIAAAAAAAEBAAMAAkNNQVAAAAAMAQIDKDI8yGQA//79Qk9EWQAAAAigAGAAQADAAA==", 3, "223333FFCC6600FFFFFFFFFFCC6600FFFFFFFFFF000000FF"),
+        ("xpm", "LyogWFBNICovCnN0YXRpYyBjaGFyICphW10gPSB7CiIzIDIgMyAxIiwKImEgYyAjRkYwMDAwIiwKImIgYyBOb25lIiwKImMgYyBuYXZ5IiwKImFiYyIsCiJjYmEiCn07Cg==", 3, "FF0000FF00000000232375FF232375FF00000000FF0000FF"),
+        ("tiff, plain", "SUkqAAgAAAAKAAABBAABAAAAAwAAAAEBBAABAAAAAgAAAAIBAwADAAAAhgAAAAMBAwABAAAAAQAAAAYBAwABAAAAAgAAABEBBAABAAAAjAAAABUBAwABAAAAAwAAABYBBAABAAAAAgAAABcBBAABAAAAEgAAABwBAwABAAAAAQAAAAAAAAAIAAgACAD/AAAAyAAAAP8JCAdkbnj6+vo=", 3, "FF0000FF00C800FF0000FFFF090807FF646E78FFFAFAFAFF"),
+        ("tiff, lzw", "SUkqABwAAACAP8AQNkQMAP8EggDmQ3Hh9Q+AgAoAAAEDAAEAAAADAAAAAQEDAAEAAAACAAAAAgEDAAMAAACaAAAAAwEDAAEAAAAFAAAABgEDAAEAAAACAAAAEQEEAAEAAAAIAAAAFQEDAAEAAAADAAAAFgEDAAEAAAACAAAAFwEEAAEAAAAUAAAAHAEDAAEAAAABAAAAAAAAAAgACAAIAA==", 3, "FF0000FF00C800FF0000FFFF090807FF646E78FFFAFAFAFF"),
+        ("tiff, group 4", "SUkqAA4AAAAEErgAgAgJAAABAwABAAAAAwAAAAEBAwABAAAAAgAAAAIBAwABAAAAAQAAAAMBAwABAAAABAAAAAYBAwABAAAAAQAAABEBBAABAAAACAAAABYBAwABAAAAAgAAABcBBAABAAAABgAAABwBAwABAAAAAQAAAAAAAAA=", 3, "FFFFFFFF000000FFFFFFFFFF000000FFFFFFFFFFFFFFFFFF"),
+        ("tiff, see-through", "SUkqACgAAAB4nPvPwPCf4QQDEPxv4ORg/5+SV6Hx69ev/wBtuQq8AAsAAAEDAAEAAAADAAAAAQEDAAEAAAACAAAAAgEDAAQAAACyAAAAAwEDAAEAAAAIAAAABgEDAAEAAAACAAAAEQEEAAEAAAAIAAAAFQEDAAEAAAAEAAAAFgEDAAEAAAACAAAAFwEEAAEAAAAfAAAAHAEDAAEAAAABAAAAUgEDAAEAAAACAAAAAAAAAAgACAAIAAgA", 3, "FF0000FF0000000000008080090807FF10111328FAFAFAFF"),
+        ("webp", "UklGRkgAAABXRUJQVlA4TDsAAAAvAkAAAC9AkG0zgvkTjONcJ1ETAAlDA0rS/8WtgrZtGBVA+Zb62Zn/AJ+Hd0iaLQkEJGRKntkgov8RCwA=", 0, ""),
+        ("gif, cut", "R0lGODdhAwAC", 0, ""),
+    ]
+    for c in all {
+        let text = std.bytes.Bytes.new()
+        text.push_str(c.1)
+        let d = std.enc.base64_decode_vec(text.view_of(), std.enc.Base64.Standard)?
+        let .Some(file) = picture_taken(d) else {
+            assert c.2 == 0
+            continue
+        }
+        let k = read_png(file)?
+        assert k.w == c.2
+        let seen = ""
+        for i in 0..k.w * k.h {
+            let a: u8 = if k.alpha.is_empty() { 255 } else { k.alpha[i] }
+            for v in [k.rgb[i * 3], k.rgb[i * 3 + 1], k.rgb[i * 3 + 2], a] { if a == 0 { seen.push("00") } else { seen.push(hex_pair(v.to_u64())) } }
+        }
+        assert seen == c.3
+        // One that breaks off is refused or read, and never stops the program.
+        for n in 0..d.len() { let _ = picture_taken(d[0..n]) }
+    }
+}

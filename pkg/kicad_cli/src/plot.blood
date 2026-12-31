@@ -129,7 +129,7 @@ priv fn read_request(args: [str], pdf: bool, png: bool = false) -> Option<Reques
 // How a schematic is to be drawn, but for what only some files have.
 priv fn schematic_options(r: Request) -> kicad_plot.SchematicOptions needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } fails { kicad_plot.Unsupported } {
     let o = kicad_plot.SchematicOptions {
-        mono: r.mono, family: r.family.clone(), defined: r.defined.clone(), sheet: sheet_from_here(r.sheet), pages: r.pages.clone(), theme: colours(r)
+        mono: r.mono, family: r.family.clone(), defined: r.defined.clone(), sheet: sheet_from_here(r.sheet), sheet_named: r.sheet.clone(), pages: r.pages.clone(), theme: colours(r)
         default_hop: schematic_hop(), show_hop_over: r.hop, background: r.background, frame: r.frame, version: plot_version(), places: .Some(places_here()), vars: sheet_vars(), world: world_here()
     }
     if r.thin is .Some(n) { o.thin = n }
@@ -174,6 +174,12 @@ priv fn save(path: str, move data: std.bytes.Bytes) -> bool needs { std.sys.Fs, 
         return tell_saved(path, false)
     }
     tell_saved(path, kicad_cli.paths.publish_bytes(path, data.view_of()))
+}
+
+/// Says which drawing sheets KiCad cannot read whole, and gives the exit code of a schematic drawn all the same.
+fn frame_code(font: kicad_plot.Font) -> u8 needs { std.sys.Stdio } {
+    for s in font.frame_said { std.sys.Stdio.eprintln(s.trim_end()) }
+    if font.frame_said.is_empty() { 0 } else { 2 }
 }
 
 /// Writes a file for each sheet of a schematic into `dir`; false when one cannot be.
@@ -387,10 +393,11 @@ pub fn schematic_svg(args: [str]) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std
         done.push((kicad_cli.paths.join(dir, name), kicad_plot.write_svg(p.canvas, page, mut font)))
     }
     if !font.trouble.is_empty() { return give_up(font.trouble) }
+    let code = frame_code(font)
     if !save_sheets(dir, move done) { return 2 }
     for n in font.notes { std.sys.Stdio.eprintln("warning: $n") }
     let _ = try std.sys.Stdio.write_out("Done.\n")
-    0
+    code
 }
 
 priv fn digits_at(s: str, a: u64, b: u64) -> u64 { std.num.parse_u64(s[a..b]) catch { _ => 0 } }
@@ -430,10 +437,11 @@ pub fn schematic_ps(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
         done.push((kicad_cli.paths.join(dir, "${p.root}${sheet_tail(p.below)}.ps"), data))
     }
     if !font.trouble.is_empty() { return give_up(font.trouble) }
+    let code = frame_code(font)
     if !save_sheets(dir, move done) { return 2 }
     for n in font.notes { std.sys.Stdio.eprintln("warning: $n") }
     let _ = try std.sys.Stdio.write_out("Done.\n")
-    0
+    code
 }
 
 // Whether a PNG file can have so many pixels to an inch; says so when not.
@@ -464,10 +472,11 @@ pub fn schematic_png(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
         files.push((kicad_cli.paths.join(dir, "${p.root}${sheet_tail(p.below)}.png"), kicad_plot.png_of(drawn)))
     }
     if !font.trouble.is_empty() { return give_up(font.trouble) }
+    let code = frame_code(font)
     if !save_sheets(dir, move files) { return 2 }
     for n in font.notes { std.sys.Stdio.eprintln("warning: $n") }
     let _ = try std.sys.Stdio.write_out("Done.\n")
-    0
+    code
 }
 
 // The folder of the file, from the root of the disk.
@@ -533,10 +542,11 @@ pub fn schematic_pdf(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
     let data = kicad_plot.write_pdf(pages, info, mut font) catch { kicad_plot.Unsupported { what } => return give_up(what) }
     let dir = kicad_cli.paths.parent(path)
     if !dir.is_empty() { std.sys.Fs.make_dir_all(dir) catch { _ => {} } }
+    let code = frame_code(font)
     if !save(path, data) { return 2 }
     for n in font.notes { std.sys.Stdio.eprintln("warning: $n") }
     let _ = try std.sys.Stdio.write_out("Done.\n")
-    0
+    code
 }
 
 // The variables of the environment, and those set in KiCad where the environment has none.
@@ -927,12 +937,12 @@ pub fn configure_fonts(mut board: kicad_plot.BoardOptions) needs { std.sys.Env }
 /// Where a drawing sheet named for one plot is: from here, then from the project. Nothing when it is nowhere, and the
 /// project's own is drawn.
 priv fn sheet_place(name: str, dir: str, vars: Map<str, str>) -> str needs { std.sys.Fs } {
-    if name.starts_with("kicad-embed://") || name == "empty.kicad_wks" { return name.clone() }
+    if name.starts_with("kicad-embed://") { return name.clone() }
     let all = vars.clone()
     all.insert("KIPRJMOD", dir.clone())
     let path = with_values(name, all)
     if kicad_cli.paths.absolute(path) { return if std.sys.Fs.exists(path) ?? false { path } else { "" } }
-    let here = std.path.resolve(path) catch { _ => "" }
+    let here = whole_path(path)
     if !here.is_empty() && (std.sys.Fs.exists(here) ?? false) { return here }
     let there = std.path.join(dir, path)
     if std.sys.Fs.exists(there) ?? false { there } else { "" }
@@ -978,8 +988,12 @@ priv fn picked(b: kicad_plot.BoardPlot, r: BoardRequest) -> Option<(Vec<u64>, Ve
         return .None
     }
     if !b.lost_theme.is_empty() && !r.board.mono { let _ = try std.sys.Stdio.write_out("Color theme '${b.lost_theme}' not found, will use theme from PCB Editor.\n") }
+    tell_frame(b)
     .Some((all, common))
 }
+
+/// Says which drawing sheets of a board KiCad cannot read whole. It is no failure there.
+pub fn tell_frame(b: kicad_plot.BoardPlot) needs { std.sys.Stdio } { for s in b.frame_said { std.sys.Stdio.eprintln(s.trim_end()) } }
 
 pub fn no_board(path: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
     if std.sys.Fs.exists(path) ?? false { return false }
@@ -1001,7 +1015,7 @@ priv fn load_board(mut r: BoardRequest) -> kicad_plot.BoardPlot needs { std.sys.
     r.board.installed = theme_places().installed
     r.board.vars = sheet_vars()
     r.board.defined = r.defines.clone()
-    if r.board.frame && !r.sheet.is_empty() { r.board.sheet = sheet_place(r.sheet, project_folder(r.input), r.board.vars) }
+    if !r.sheet.is_empty() { r.board.sheet_named = r.sheet.clone(); r.board.sheet = sheet_place(r.sheet, project_folder(r.input), r.board.vars) }
     if !r.variants.is_empty() {
         if text.contains("PROPERTY.") || text.contains("NET_CLASS(") { r.board.plain = text.clone() }
         let .Some(v) = kicad_cli.board_variant.applied(text, r.variants[0], true) else { fail kicad_plot.Unsupported { what: "this variant" } }
@@ -1028,8 +1042,8 @@ pub fn gerber_board(path: str, given: str = "", stored_charts: bool = false) -> 
 }
 
 /// Already-normalized board text and parsed nodes, ready for Gerber files without re-reading or re-parsing.
-/// `sheet` draws the drawing sheet too: the one named, or the project's for "". `plain` is the board before its variant.
-pub fn gerber_board_nodes(move text: str, move nodes: Vec<kicad_sexpr.Node>, path: str, pro: str, defined: Map<str, str>, variant: str, about: str, sheet: Option<str> = .None, plain: str = "") -> kicad_plot.BoardPlot needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { kicad_plot.Unsupported } {
+/// `sheet` draws the drawing sheet too: the one named, or the project's for "". `unseen` is only read, as KiCad does. `plain` is the board before its variant.
+pub fn gerber_board_nodes(move text: str, move nodes: Vec<kicad_sexpr.Node>, path: str, pro: str, defined: Map<str, str>, variant: str, about: str, sheet: Option<str> = .None, plain: str = "", unseen: str = "") -> kicad_plot.BoardPlot needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { kicad_plot.Unsupported } {
     let opt = kicad_plot.BoardOptions { frame: false, drill: 0, gerber: true, defined: defined.clone(), variant: variant.clone(), variant_about: about.clone(), plain: plain.clone() }
     let places = theme_places()
     opt.config = places.mine.clone()
@@ -1038,8 +1052,9 @@ pub fn gerber_board_nodes(move text: str, move nodes: Vec<kicad_sexpr.Node>, pat
     if sheet is .Some(name) {
         opt.frame = true
         opt.version = plot_version()
-        if !name.is_empty() { opt.sheet = sheet_place(name, project_folder(path), opt.vars) }
+        if !name.is_empty() { opt.sheet_named = name.clone(); opt.sheet = sheet_place(name, project_folder(path), opt.vars) }
     }
+    if !unseen.is_empty() && !opt.frame { opt.sheet_named = unseen.clone(); opt.sheet = sheet_place(unseen, project_folder(path), opt.vars) }
     opt.world = if opt.frame || text.contains("@{") || pro.contains("@{") { world_here() } else { world_today() }
     opt.world.half_days = half_days_here()
     configure_fonts(mut opt)

@@ -36,6 +36,8 @@ pub struct BoardOptions {
     pub defined: Map<str, str> = Map.new()
     /// The drawing sheet in place of the project's, where that is not empty.
     pub sheet: str = ""
+    /// What the command calls it; KiCad draws its own when there is no such file.
+    pub sheet_named: str = ""
     /// The variant the board was read as, and what is said about it.
     pub variant: str = ""
     pub variant_about: str = ""
@@ -255,6 +257,8 @@ pub struct BoardPlot {
     theme: BoardTheme
     /// The name of a colour theme asked for that there isn't.
     pub lost_theme: str
+    /// What KiCad says of drawing sheets that it cannot read whole.
+    pub frame_said: Vec<str>
     copper: Mask
     stack: u64
     version: u64
@@ -549,7 +553,6 @@ fn board_as_kept_nodes(move text: str, move nodes: Vec<kicad_sexpr.Node>, path: 
         }
     }
     if pro.is_empty() { project_words((try std.sys.Fs.read_text("$stem.pro")).ok() ?? "", mut vars) }
-    if !options.sheet.is_empty() { sheet = options.sheet.clone() }
     for k in options.defined.keys() { vars.insert(k.clone(), options.defined.lookup(k.clone()) ?? "") }
     let (seen, values_seen, refs_seen) = shown_things((try std.sys.Fs.read_text("$stem.kicad_prl")).ok() ?? "")
     let rules = (try std.sys.Fs.read_text("$stem.kicad_dru")).ok() ?? ""
@@ -604,9 +607,21 @@ fn board_as_kept_nodes(move text: str, move nodes: Vec<kicad_sexpr.Node>, path: 
     let (theme, lost_theme) = if options.unspecified_colors { (unspecified_theme(), "") } else {
         board_theme(options.theme, ThemePlaces { mine: options.config.clone(), installed: options.installed.clone() })
     }
-    let frame = if options.frame { frame_sheet(sheet, root, dir, options.vars)? } else { kicad_sexpr.Tree.List([]) }
+    let asked = FrameAsked { place: options.sheet.clone(), called: options.sheet_named.clone() }
+    let own_frame = sheet.is_empty() && options.sheet.is_empty()
+    let frame = kicad_sexpr.Tree.List([])
+    let frame_said: Vec<str> = []
+    // KiCad reads it even where it draws none.
+    let read = try frame_sheet(asked, sheet, true, root, dir, options.vars)
+    match read {
+        .Ok(f) => {
+            if options.frame { frame = f.0 }
+            frame_said = f.1
+        }
+        .Err(e) => if options.frame { fail e }
+    }
     // The project's own drawing sheet can ask too.
-    let on_sheet = if options.frame && !sheet.is_empty() { frame.pretty() } else { "" }
+    let on_sheet = if options.frame && !own_frame { frame.pretty() } else { "" }
     world.learn(on_sheet, path)
     world.add_words(mut vars, d.text, pro, on_sheet)?
     let known: Option<pcbnew.board.Board> = .None
@@ -686,7 +701,7 @@ fn board_as_kept_nodes(move text: str, move nodes: Vec<kicad_sexpr.Node>, path: 
         }
     }
     let b = BoardPlot {
-        o: BoardOptions { world: move world, ..options.clone() }, font: Font.new(), theme, lost_theme, copper: Mask { lo: enabled.lo & 0x5555555555555555, hi: 0 }, stack: count, version, drawings: [], known
+        o: BoardOptions { world: move world, ..options.clone() }, font: Font.new(), theme, lost_theme, frame_said, copper: Mask { lo: enabled.lo & 0x5555555555555555, hi: 0 }, stack: count, version, drawings: [], known
         parts: [], tracks: [], vias: [], zones: [], maps: [], titles, enabled, vars, title, paper, w, h, frame, file: path.clone()
         mask_margin: d.length(set, "pad_to_mask_clearance"), paste_margin: d.length(set, "pad_to_paste_clearance")
         paste_ratio: d.real(d.kid(set, "pad_to_paste_clearance_ratio"), 0), least_mask: d.length(set, "solder_mask_min_width")

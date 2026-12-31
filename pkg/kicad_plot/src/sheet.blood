@@ -307,8 +307,11 @@ fn Frame.mm(f: Frame, c: Corner, k: u64) -> PF {
 
 fn Frame.at(f: Frame, c: Corner, k: u64) -> P {
     let p = f.mm(c, k)
-    P { x: near(p.x * f.iu), y: near(p.y * f.iu) }
+    P { x: in_reach(p.x * f.iu), y: in_reach(p.y * f.iu) }
 }
+
+/// The nearest whole number that KiCad's positions can be.
+fn in_reach(v: f64) -> i64 { near(std.f64.max(-2147483648.0, std.f64.min(2147483647.0, v))) }
 
 // Whether copy `k` of a point stays on the page, stretched to hold the first copies.
 fn Frame.holds(f: Frame, all: [Corner], k: u64) -> bool {
@@ -351,6 +354,8 @@ pub fn png_facts(b: [u8]) -> Option<(u64, u64, i64, i64)> {
         return .Some((f.w, f.h, f.ppi(), f.ppi()))
     }
     if b.len() < 33 || b[0] != 137 || b[1] != 'P' { return .None }
+    // One that was made here says it at its end.
+    if is_done(b) { return .Some((u32_be(b, 16), u32_be(b, 20), u32_be(b, b.len() - 12).to_i64(), u32_be(b, b.len() - 8).to_i64())) }
     let ppi: i64 = 300
     let old: i64 = 300
     let i: u64 = 8
@@ -358,7 +363,10 @@ pub fn png_facts(b: [u8]) -> Option<(u64, u64, i64, i64)> {
         let n = u32_be(b, i)
         if b[i + 4] == 'p' && b[i + 5] == 'H' && b[i + 6] == 'Y' && b[i + 7] == 's' && i + 17 <= b.len() {
             let per_cm = u32_be(b, i + 8).to_f64() / 100.0
-            if b[i + 16] == 1 && per_cm > 1.0 {
+            if b[i + 16] == 0 && u32_be(b, i + 8) > 1 {
+                ppi = u32_be(b, i + 8).to_i64()
+                old = ppi
+            } else if b[i + 16] == 1 && per_cm > 1.0 {
                 ppi = near(per_cm * 2.54)
                 let whole = per_cm.to_i64()
                 old = if whole > 1 { near(whole.to_f64() * 2.54) } else { ppi }
@@ -405,6 +413,7 @@ pub fn plot_sheet(mut c: Canvas, mut font: Font, wks: kicad_sexpr.Tree, facts: P
                     if k > 0 && !f.holds(ends, k) { continue }
                     let a = f.at(ends[0], k)
                     let b = f.at(ends[1], k)
+                    back_to(mut c, color)
                     if kind == "line" { c.line(a, b) } else {
                         c.path([a, P { x: b.x, y: a.y }, b, P { x: a.x, y: b.y }, a])
                     }
@@ -419,6 +428,7 @@ pub fn plot_sheet(mut c: Canvas, mut font: Font, wks: kicad_sexpr.Tree, facts: P
                 if t is .List(parts) {
                     for k in 0..copies {
                         if k > 0 && !f.holds(at, k) { continue }
+                        back_to(mut c, color)
                         let o = f.mm(at[0], k)
                         for x in parts {
                             if x is .Atom(_) || x.head() != "pts" { continue }
@@ -451,7 +461,7 @@ pub fn plot_sheet(mut c: Canvas, mut font: Font, wks: kicad_sexpr.Tree, facts: P
                         for b in l.arg(0).split(" ") { if b.len() == 2 { png.push(hex_byte(b)) } }
                     }
                 }
-                png = as_png(png)
+                png = picture_taken(png) ?? fail Unsupported { what: "drawing sheet picture" }
                 if is_jpeg(png) { let _ = read_jpeg(png, true)? }
                 let .Some(size) = png_facts(png) else { fail Unsupported { what: "drawing sheet picture" } }
                 let (pw, ph, ppi, _) = size
@@ -470,6 +480,16 @@ pub fn plot_sheet(mut c: Canvas, mut font: Font, wks: kicad_sexpr.Tree, facts: P
             plot_block(mut c, mut font, t, f, at, facts, color, pen, copies, text_line, text_w, text_h)?
         }
     }
+}
+
+/// KiCad takes up the sheet's colour before each item, also before one with a colour of its own.
+fn back_to(mut c: Canvas, color: Color) {
+    if c.ops.is_empty() { return }
+    let last = c.ops[c.ops.len() - 1]
+    if !(last.shape is .Text(_)) { return }
+    let pen = last.pen
+    if pen.color.r == color.r && pen.color.g == color.g && pen.color.b == color.b && pen.color.a == color.a { return }
+    c.turns.push(c.ops.len())
 }
 
 fn plot_block(mut c: Canvas, mut font: Font, t: kicad_sexpr.Tree, f: Frame, at: [Corner], facts: PageFacts,
@@ -544,6 +564,7 @@ fn plot_block(mut c: Canvas, mut font: Font, t: kicad_sexpr.Tree, f: Frame, at: 
     for k in 0..copies {
         if k > 0 && !f.holds(at, k) { continue }
         let p = f.at(at[0], k)
+        back_to(mut c, color)
         let label = Label { text: shown.clone(), at: p, angle, w: iw, h: ih, hjust: hj, vjust: vj, italic, bold, face }
         if many && shown.contains("\n") { spread(mut c, label, own, width) } else { c.text(label, own, width) }
         if copies > 1 && !many { shown = kicad_doc.text_vars.unescaped(step_label(base, (k.to_i64() + 1) * add)) }

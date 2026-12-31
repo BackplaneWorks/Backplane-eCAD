@@ -1,0 +1,513 @@
+/// Drawing sheets as KiCad's DRAWING_SHEET_PARSER reads them, up to the first word that has no place where it stands.
+namespace kicad_plot
+
+/// The newest format of a drawing sheet that KiCad opens.
+priv const NEWEST_LAYOUT: i64 = 20231118
+
+/// The longest line, with its end.
+priv const LONGEST_LINE: u64 = 16000000
+
+/// The words of its grammar.
+priv const LAYOUT_WORDS: str = " page_layout drawing_sheet version kicad_wks setup left_margin right_margin top_margin bottom_margin linewidth textlinewidth textsize comment option page1only notonpage1 line rect polygon bitmap tbtext ltcorner lbcorner rbcorner rtcorner name pos start end scale pngdata data pts xy maxlen maxheight font face bold italic color size justify left center right top bottom rotate repeat incrx incry incrlabel generator generator_version "
+
+/// What holds from one drawing sheet to the next that is read in its place, and what came of the last.
+struct SheetText {
+    /// The values of `setup`.
+    set: Vec<kicad_sexpr.Tree> = []
+    /// A sheet without items is meant to be empty.
+    bare: bool = false
+    items: Vec<kicad_sexpr.Tree> = []
+    version: i64 = 0
+    /// Why reading stopped before the end; empty when it did not.
+    said: str = ""
+}
+
+/// The sheet as a list for `plot_sheet`; nothing where KiCad draws its own instead.
+fn SheetText.tree(l: SheetText) -> Option<kicad_sexpr.Tree> {
+    if l.items.is_empty() && !l.bare { return .None }
+    let set: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("setup")]
+    for t in l.set { set.push(t.clone()) }
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("kicad_wks"), kicad_sexpr.atoms("version", ["${l.version}"]), kicad_sexpr.Tree.List(move set)]
+    for t in l.items { out.push(t.clone()) }
+    .Some(.List(move out))
+}
+
+struct Stop { said: str, line: u64 = 0, at: u64 = 0 }
+
+@derive(Eq)
+enum Kind { Left, Right, Bar, Quoted, Number, Word, Key, End }
+
+struct Words {
+    b: Vec<u8>
+    /// The line that is read, and where the next word is looked for.
+    from: u64 = 0
+    end: u64 = 0
+    next: u64 = 0
+    line: u64 = 0
+    at: u64 = 0
+    kind: Kind = .Left
+    text: Vec<u8> = []
+}
+
+priv fn gap(c: u8) -> bool { c == ' ' || c == '\n' || c == '\r' || c == '\t' }
+
+/// A text of KiCad's: one that is not UTF-8 is read letter by letter.
+fn read_out(b: [u8]) -> str {
+    let o = std.bytes.Bytes.with_capacity(b.len())
+    for c in b { o.push_byte(c) }
+    if (try o.to_str()).ok() is .Some(s) { return s }
+    let wide = std.bytes.Bytes.with_capacity(b.len() * 2)
+    for c in b {
+        if c < 128 { wide.push_byte(c) } else { wide.push_byte(192 + c / 64); wide.push_byte(128 + c % 64) }
+    }
+    wide.into_str_lossy()
+}
+
+/// DSNLEXER::isNumber
+priv fn is_number(b: [u8]) -> bool {
+    let i: u64 = 0
+    let seen = false
+    if i < b.len() && (b[i] == '-' || b[i] == '+') { i += 1 }
+    while i < b.len() && b[i] >= '0' && b[i] <= '9' { i += 1; seen = true }
+    if i < b.len() && b[i] == '.' {
+        i += 1
+        while i < b.len() && b[i] >= '0' && b[i] <= '9' { i += 1; seen = true }
+    }
+    if seen && i < b.len() && (b[i] == 'e' || b[i] == 'E') {
+        i += 1
+        seen = false
+        if i < b.len() && (b[i] == '-' || b[i] == '+') { i += 1 }
+        while i < b.len() && b[i] >= '0' && b[i] <= '9' { i += 1; seen = true }
+    }
+    seen && i == b.len()
+}
+
+priv fn digit_of(c: u8) -> i64 {
+    if c >= '0' && c <= '9' { return c.to_i64() - 48 }
+    if c >= 'a' && c <= 'f' { return c.to_i64() - 87 }
+    if c >= 'A' && c <= 'F' { c.to_i64() - 55 } else { -1 }
+}
+
+fn Words.says(w: Words) -> str { read_out(w.text) }
+
+fn Words.stop(w: Words, said: str) -> Stop { Stop { said: said.clone(), line: w.line, at: w.at + 1 } }
+
+fn Words.unexpected(w: Words) -> Stop { w.stop("Unexpected ${w.says()}") }
+
+fn Words.called(w: Words) -> str {
+    match w.kind {
+        .Left => "("
+        .Right => ")"
+        .Bar => "|"
+        .Quoted => "quoted string"
+        .Number => "number"
+        .Word => "symbol"
+        .Key => w.says()
+        .End => "end of input"
+    }
+}
+
+/// DSNLEXER::NextTok
+fn Words.take(mut w: Words) -> Kind fails { Stop } {
+    if w.kind == .End { return .End }
+    let i = w.next
+    loop {
+        while i < w.end && gap(w.b[i]) { i += 1 }
+        if i < w.end { break }
+        w.from = w.end
+        w.line += 1
+        if w.from >= w.b.len() {
+            w.kind = .End
+            w.at = 0
+            return .End
+        }
+        while w.end < w.b.len() { w.end += 1; if w.b[w.end - 1] == '\n' { break } }
+        if w.end - w.from >= LONGEST_LINE { fail Stop { said: "Line length exceeded" } }
+        i = w.from
+        while i < w.end && gap(w.b[i]) { i += 1 }
+        // Only a line that begins with it is a comment.
+        if i < w.end && w.b[i] == '#' { i = w.end }
+    }
+    w.at = i - w.from
+    let c = w.b[i]
+    if c == '(' || c == ')' || c == '|' {
+        w.text = [c]
+        w.next = i + 1
+        w.kind = if c == '(' { .Left } else if c == '|' { .Bar } else { .Right }
+        return w.kind
+    }
+    w.text = []
+    if c != '"' {
+        while i < w.end && !gap(w.b[i]) && w.b[i] != '(' && w.b[i] != ')' && w.b[i] != '|' { w.text.push(w.b[i]); i += 1 }
+        w.next = i
+        w.kind = if is_number(w.text) { .Number } else if LAYOUT_WORDS.contains(" ${w.says()} ") { .Key } else { .Word }
+        return w.kind
+    }
+    i += 1
+    w.at += 1
+    while i < w.end {
+        let q = w.b[i]
+        i += 1
+        if q == '"' {
+            w.next = i
+            w.kind = .Quoted
+            return .Quoted
+        }
+        if q != '\\' { w.text.push(q); continue }
+        if i >= w.end { break }
+        let e = w.b[i]
+        i += 1
+        let v: i64 = -1
+        if e == '"' || e == '\\' { v = e.to_i64() }
+        if e == 'a' { v = 7 }
+        if e == 'b' { v = 8 }
+        if e == 'f' { v = 12 }
+        if e == 'n' { v = 10 }
+        if e == 'r' { v = 13 }
+        if e == 't' { v = 9 }
+        if e == 'v' { v = 11 }
+        if e == 'x' {
+            let n: u64 = 0
+            v = 0
+            while n < 2 && i < w.end && digit_of(w.b[i]) >= 0 { v = v * 16 + digit_of(w.b[i]); i += 1; n += 1 }
+            if n == 0 { v = 120 }
+        }
+        if v < 0 {
+            i -= 1
+            let n: u64 = 0
+            v = 0
+            while n < 3 && i < w.end && w.b[i] >= '0' && w.b[i] <= '7' { v = v * 8 + w.b[i].to_i64() - 48; i += 1; n += 1 }
+            if n == 0 { v = 92 }
+        }
+        w.text.push((v % 256).to_u8())
+    }
+    fail Stop { said: "Unterminated delimited string", line: w.line, at: w.at + w.text.len() }
+}
+
+fn Words.close(mut w: Words) fails { Stop } { if w.take()? != .Right { fail w.stop("Expecting '')''") } }
+
+fn Words.named(mut w: Words) -> kicad_sexpr.Tree fails { Stop } {
+    let k = w.take()?
+    if k == .Left || k == .Right || k == .Bar || k == .End { fail w.stop("Expecting a symbol or number. Got ''${w.called()}''") }
+    kicad_sexpr.quoted(w.says())
+}
+
+fn Words.symbol(mut w: Words) -> str fails { Stop } {
+    let k = w.take()?
+    if k != .Quoted && k != .Word && k != .Key { fail w.stop("Expecting ''symbol''") }
+    w.says()
+}
+
+fn Words.real(mut w: Words) -> str fails { Stop } {
+    if w.take()? != .Number { fail w.stop("Expecting ''number''") }
+    let s = w.says()
+    let v = std.num.parse_f64(pointed(s)) catch { _ => fail w.stop("Invalid floating point number") }
+    // One too small to be told from nothing is no better.
+    let digits = s.split("e")[0].split("E")[0]
+    let none = v == 0.0 && (digits.contains("1") || digits.contains("2") || digits.contains("3") || digits.contains("4") || digits.contains("5") || digits.contains("6") || digits.contains("7") || digits.contains("8") || digits.contains("9"))
+    if s.starts_with("+") || none || v > 1.7976931348623157e308 || v < -1.7976931348623157e308 { fail w.stop("Invalid floating point number") }
+    pointed(s)
+}
+
+/// Base 64 in one line, with its padding.
+priv fn in_letters(file: [u8]) -> str {
+    let text = std.bytes.Bytes.with_capacity(file.len() * 7 / 5 + 4)
+    push_base64(mut text, file)
+    let one = text.into_str_lossy().replace("\n", "")
+    if file.len() % 3 == 1 { "$one==" } else if file.len() % 3 == 2 { "$one=" } else { one }
+}
+
+/// A number with a digit on both sides of its point.
+priv fn pointed(s: str) -> str {
+    let o = std.bytes.Bytes.with_capacity(s.len() + 2)
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c != '.' { o.push_byte(c); continue }
+        if i == 0 || s.byte(i - 1) < '0' { o.push_byte('0') }
+        o.push_byte(c)
+        if i + 1 == s.len() || s.byte(i + 1) > '9' { o.push_byte('0') }
+    }
+    o.into_str_lossy()
+}
+
+/// atoi, within bounds.
+fn Words.whole(mut w: Words, least: i64, most: i64) -> str fails { Stop } {
+    if w.take()? != .Number { fail w.stop("Expecting ''number''") }
+    let v: i64 = 0
+    let minus = !w.text.is_empty() && w.text[0] == '-'
+    for i in 0..w.text.len() {
+        let c = w.text[i]
+        if i == 0 && (c == '-' || c == '+') { continue }
+        if c < '0' || c > '9' { break }
+        if v < 1000000000000000 { v = v * 10 + c.to_i64() - 48 }
+    }
+    if minus { v = -v }
+    "${if v < least { least } else if v > most { most } else { v }}"
+}
+
+/// `value` in place of the last of its name.
+priv fn put(mut all: Vec<kicad_sexpr.Tree>, move value: kicad_sexpr.Tree) {
+    let name = value.head()
+    for i in 0..all.len() {
+        if all[i].head() != name { continue }
+        all[i] = move value
+        return
+    }
+    all.push(move value)
+}
+
+fn Words.setup(mut w: Words, mut set: Vec<kicad_sexpr.Tree>) fails { Stop } {
+    loop {
+        let k = w.take()?
+        if k == .Right || k == .End { return }
+        if k == .Left { continue }
+        let name = w.says()
+        if k != .Key || !" linewidth textsize textlinewidth left_margin right_margin top_margin bottom_margin ".contains(" $name ") { fail w.unexpected() }
+        let x = w.real()?
+        if name == "textsize" {
+            let y = "1.5"
+            for t in set { if t.head() == name { y = t.arg(1) } }
+            put(mut set, kicad_sexpr.atoms(name, [x.clone(), y]))
+            y = w.real()?
+            put(mut set, kicad_sexpr.atoms(name, [x, y]))
+        } else { put(mut set, kicad_sexpr.atoms(name, [x])) }
+        w.close()?
+    }
+}
+
+/// One of `line`, `rect`, `polygon`, `bitmap` and `tbtext` up to its end; nothing for a picture without data.
+fn Words.item(mut w: Words, kind: str, version: i64) -> Option<kicad_sexpr.Tree> fails { Stop } {
+    let out: Vec<kicad_sexpr.Tree> = []
+    let words = " comment option name repeat incrx incry "
+    let held = false
+    if kind == "line" || kind == "rect" { words = "${words}start end linewidth " }
+    if kind == "polygon" { words = "${words}pos pts rotate linewidth " }
+    if kind == "bitmap" { words = "${words}pos linewidth scale data pngdata " }
+    if kind == "tbtext" {
+        words = "${words}pos incrlabel maxlen maxheight font justify rotate "
+        let k = w.take()?
+        if k == .Left || k == .Right || k == .Bar || k == .End { fail w.stop("Expecting a symbol or number. Got ''${w.called()}''") }
+        let s = without_percents(w.says())
+        if version < 20210606 { s = eeschema.erc.new_overbars(s) }
+        // The codes are looked for once more when it is drawn.
+        out.push(kicad_sexpr.quoted(s.replace("%", "%%")))
+    }
+    loop {
+        let k = w.take()?
+        if k == .Right || k == .End { break }
+        if k == .Left { w.take()? } else if (kind == "line" || kind == "rect") && !(k == .Key && w.says() == "end") { fail w.unexpected() }
+        let name = w.says()
+        if w.kind != .Key || !words.contains(" $name ") { fail w.unexpected() }
+        if name == "comment" || name == "name" {
+            let _ = w.named()?
+            w.close()?
+        } else if name == "option" {
+            loop {
+                let k = w.take()?
+                if k == .Right || k == .End { break }
+                let when = w.says()
+                if k != .Key || when != "page1only" && when != "notonpage1" { fail w.unexpected() }
+                put(mut out, kicad_sexpr.atoms(name, [when]))
+            }
+        } else if name == "start" || name == "end" || name == "pos" {
+            let x = w.real()?
+            let y = w.real()?
+            let side = ""
+            for t in out { if t.head() == name { side = t.arg(2) } }
+            loop {
+                let k = w.take()?
+                if k == .Right || k == .End { break }
+                if k != .Key || !" ltcorner lbcorner rbcorner rtcorner ".contains(" ${w.says()} ") { fail w.unexpected() }
+                side = w.says()
+            }
+            let words: Vec<str> = [x, y]
+            if !side.is_empty() { words.push(side) }
+            put(mut out, kicad_sexpr.atoms(name, words))
+        } else if name == "repeat" || name == "incrlabel" {
+            let n = if name == "repeat" { w.whole(1, 100)? } else { w.whole(-2147483648, 2147483647)? }
+            put(mut out, kicad_sexpr.atoms(name, [n]))
+            w.close()?
+        } else if name == "pts" {
+            let ring: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom(name)]
+            loop {
+                let k = w.take()?
+                if k == .Right || k == .End { break }
+                if k == .Left { w.take()? }
+                if w.kind != .Key || w.says() != "xy" { fail w.unexpected() }
+                let x = w.real()?
+                let y = w.real()?
+                ring.push(kicad_sexpr.atoms("xy", [x, y]))
+                w.close()?
+            }
+            out.push(.List(move ring))
+        } else if name == "data" || name == "pngdata" {
+            let file = if name == "data" { w.picture()? } else { w.old_picture()? }
+            held = true
+            put(mut out, .List([kicad_sexpr.atom("data"), kicad_sexpr.quoted(in_letters(file))]))
+        } else if name == "font" {
+            let had = kicad_sexpr.Tree.List([kicad_sexpr.atom(name)])
+            for t in out { if t.head() == name { had = t.without(["color"]) } }
+            put(mut out, w.font(had.items())?)
+        } else if name == "justify" {
+            let sides: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom(name)]
+            for t in out { if t.head() == name { sides = t.items() } }
+            loop {
+                let k = w.take()?
+                if k == .Right || k == .End { break }
+                if k != .Key || !" center left right top bottom ".contains(" ${w.says()} ") { fail w.unexpected() }
+                sides.push(kicad_sexpr.atom(w.says()))
+            }
+            put(mut out, .List(move sides))
+        } else {
+            let v = w.real()?
+            put(mut out, kicad_sexpr.atoms(name, [v]))
+            w.close()?
+        }
+    }
+    if kind == "bitmap" && !held { return .None }
+    let all: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom(kind)]
+    for t in move out { all.push(t) }
+    .Some(.List(move all))
+}
+
+fn Words.font(mut w: Words, move had: Vec<kicad_sexpr.Tree>) -> kicad_sexpr.Tree fails { Stop } {
+    let out = move had
+    loop {
+        let k = w.take()?
+        if k == .Right || k == .End { return .List(move out) }
+        if k == .Left { continue }
+        let name = w.says()
+        if k != .Key { fail w.unexpected() }
+        if name == "bold" || name == "italic" { out.push(kicad_sexpr.atom(name)); continue }
+        if name == "face" { let s = w.symbol()?; put(mut out, .List([kicad_sexpr.atom(name), kicad_sexpr.quoted(s)])) }
+        else if name == "size" { let x = w.real()?; let y = w.real()?; put(mut out, kicad_sexpr.atoms(name, [x, y])) }
+        else if name == "linewidth" { let v = w.real()?; put(mut out, kicad_sexpr.atoms(name, [v])) }
+        else if name == "color" {
+            let r = w.whole(0, 255)?
+            let g = w.whole(0, 255)?
+            let b = w.whole(0, 255)?
+            let a = w.real()?
+            let v = number(a)
+            put(mut out, kicad_sexpr.atoms(name, [r, g, b, if v < 0.0 { "0" } else if v > 1.0 { "1" } else { a }]))
+        } else { fail w.unexpected() }
+        w.close()?
+    }
+}
+
+/// The file in `(data ...)`.
+fn Words.picture(mut w: Words) -> Vec<u8> fails { Stop } {
+    let raw = std.bytes.Bytes.new()
+    loop {
+        let k = w.take()?
+        if k == .Right { break }
+        if k != .Quoted && k != .Word && k != .Key { fail w.stop("Expecting base64 image data. Got ''${w.called()}''") }
+        for c in w.text { raw.push_byte(c) }
+    }
+    let file = std.enc.base64_decode_vec(raw.view_of(), std.enc.Base64.Standard) catch { _ => [] }
+    if picture_taken(file).is_none() { fail Stop { said: "Failed to read image data." } }
+    file
+}
+
+/// The bytes the first sheets have written out, by threes: two digits and a space.
+fn Words.old_picture(mut w: Words) -> Vec<u8> fails { Stop } {
+    let file: Vec<u8> = []
+    loop {
+        let k = w.take()?
+        if k == .Right || k == .End { return file }
+        if k == .Left { w.take()? }
+        if w.kind != .Key || w.says() != "data" { fail w.unexpected() }
+        let _ = w.named()?
+        let s = w.text.clone()
+        w.close()?
+        let i: u64 = 0
+        while i < s.len() {
+            let j = i
+            while j < s.len() && gap(s[j]) { j += 1 }
+            if j >= s.len() || digit_of(s[j]) < 0 { break }
+            let v: i64 = 0
+            while j < s.len() && digit_of(s[j]) >= 0 { v = (v * 16 + digit_of(s[j])) % 65536; j += 1 }
+            file.push((v % 256).to_u8())
+            i += 3
+        }
+    }
+}
+
+/// Reads the drawing sheet that lies at `path` in the place of the one in `l`. What it holds until KiCad stops stays, as there.
+fn SheetText.read(mut l: SheetText, bytes: [u8], path: str) {
+    l.items = []
+    l.said = ""
+    l.version = 0
+    let w = Words { b: Vec.with_capacity(bytes.len()) }
+    for c in bytes { if c == 0 { break }; w.b.push(c) }
+    let done = try l.read_all(mut w)
+    if done is .Err(Stop { said, line, at }) {
+        // Some have no place.
+        l.said = if line == 0 { said } else { "$said in '$path', line $line, offset $at." }
+    }
+}
+
+fn SheetText.read_all(mut l: SheetText, mut w: Words) fails { Stop } {
+    if w.take()? != .Left { fail w.stop("Expecting ''(''") }
+    let first = w.take()?
+    if first == .Key && (w.says() == "kicad_wks" || w.says() == "drawing_sheet") {
+        if w.take()? != .Left { fail w.stop("Expecting ''(''") }
+        if w.take()? != .Key || w.says() != "version" { fail w.stop("Expecting ''version''") }
+        let dated = w.whole(-2147483648, 2147483647)?
+        l.version = std.num.parse_i64(dated) catch { _ => 0 }
+        w.close()?
+    }
+    let by = ""
+    loop {
+        let k = w.take()?
+        if k == .Right || k == .End { return }
+        if k == .Left { w.take()? }
+        let name = w.says()
+        if w.kind != .Key { fail w.unexpected() }
+        if name == "generator" {
+            let _ = w.symbol()?
+            w.close()?
+        } else if name == "generator_version" {
+            w.take()?
+            by = w.says()
+            w.close()?
+        } else if name == "setup" {
+            if l.version > NEWEST_LAYOUT {
+                let head = "KiCad was unable to open this file because it was created with a more recent version than the one you are running.\n\nTo open it you will need to upgrade KiCad to "
+                fail Stop { said: if by.is_empty() { "${head}a version dated ${l.version} or later." } else { "${head}version $by or later (file format dated ${l.version} or later)." } }
+            }
+            w.setup(mut l.set)?
+            l.bare = true
+        } else if " line rect polygon bitmap tbtext ".contains(" $name ") {
+            if w.item(name, l.version)? is .Some(t) { l.items.push(t) }
+        } else { fail w.unexpected() }
+    }
+}
+
+test "a drawing sheet is read up to its first bad word" {
+    let l = SheetText {}
+    l.read(std.bytes.of_str("(kicad_wks (version 20210606) (generator pl_editor)\n  (setup (textsize 2. .5) (left_margin 5))\n  (line (name \"a\") (start 1 2) end 3 4 rbcorner) (repeat 500))\n (rect (oops 1)))"), "/a")
+    assert l.said == "Unexpected oops in '/a', line 4, offset 9."
+    let t = (l.tree() ?? kicad_sexpr.Tree.List([]))
+    assert t.find("setup") is .Some(s) && s.value("textsize", 0) == "2.0" && s.value("textsize", 1) == "0.5" && s.value("left_margin", 0) == "5"
+    assert t.find("line") is .Some(x) && x.value("end", 2) == "rbcorner" && x.value("repeat", 0) == "100" && t.find("rect").is_none()
+    // The next one keeps what it says nothing of.
+    l.read(std.bytes.of_str("(page_layout (tbtext \"~A~ 5%\" (pos 1 1) (font bold (size 2 2)) (justify left top)"), "/a")
+    assert l.said.is_empty() && l.tree() is .Some(u) && u.value("setup", 0) != "x" && u.find("tbtext") is .Some(b) && b.arg(0) == "~{A} 5"
+}
+
+test "what KiCad says of a drawing sheet it cannot read" {
+    for (text, said) in [
+        ("", "Expecting ''(''"), ("(kicad_wks (setup))", "Expecting ''version''"), ("(kicad_wks (version x))", "Expecting ''number''"), ("(kicad_wks (version 1x))", "Expecting ''number''"), ("(kicad_wks (version 1) (line (start 1 2|)))", "Unexpected |")
+        ("(drawing_sheet (version 1) (line (repeat 1 2)))", "Expecting '')''"), ("(kicad_wks (version 1) (tbtext \"a", "Unterminated delimited string")
+        ("(kicad_wks (version 1) (bitmap (data 5)))", "Expecting base64 image data. Got ''number''"), ("(kicad_wks (version 1) (tbtext))", "Expecting a symbol or number. Got '')''")
+        ("(kicad_wks (version 1) (bitmap (data \"bm8gcGljdHVyZQ==\")))", "Failed to read image data."), ("(kicad_wks (version 1) (line (incrx +5)))", "Invalid floating point number")
+        ("(kicad_wks (version 1) (line (start 1 1)", "")
+    ] {
+        let l = SheetText {}
+        l.read(std.bytes.of_str(text), "/a")
+        assert if said.is_empty() { l.said.is_empty() } else { l.said.starts_with(said) }
+    }
+    let l = SheetText {}
+    l.read(std.bytes.of_str("(kicad_wks (version 20991231) (generator_version \"99\") (setup))"), "/a")
+    assert l.said.ends_with("upgrade KiCad to version 99 or later (file format dated 20991231 or later).")
+}

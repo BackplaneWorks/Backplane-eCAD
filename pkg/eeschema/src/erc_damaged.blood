@@ -93,6 +93,44 @@ priv fn faceless(s: str) -> str {
     o.to_str() ?? s.clone()
 }
 
+/// What KiCad says of a picture that it cannot read, without a place in the file.
+pub const NO_PICTURE: str = "Failed to read image data."
+
+/// Whether KiCad can read the picture in `item`, a list of a drawing or a drawing sheet. One without data is no matter.
+pub fn picture_opens(item: str) -> bool {
+    let i: u64 = 1
+    while i < item.len() {
+        let c = item.byte(i)
+        if c == '"' { i = past_text(item, i) ?? return true; continue }
+        if c != '(' || word_at(item, i + 1) != "data" { i += 1; continue }
+        let end = past_list(item, i) ?? return true
+        let raw = std.bytes.Bytes.with_capacity(end - i)
+        i = next_word(item, i + 1) + 4
+        while i + 1 < end { let b = item.byte(i); if !blank(b) && b != '"' { raw.push_byte(b) }; i += 1 }
+        let file = std.enc.base64_decode_vec(raw.view_of(), std.enc.Base64.Standard) catch { _ => return false }
+        return kicad_plot.picture_taken(file).is_some()
+    }
+    true
+}
+
+/// Whether KiCad can read every picture in the lists named `head` of `text`.
+pub fn pictures_open(text: str, head: str) -> bool {
+    if !text.contains("($head") { return true }
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == '"' { i = past_text(text, i) ?? return true; continue }
+        if c == '(' && word_at(text, i + 1) == head {
+            let next = past_list(text, i) ?? return true
+            if !picture_opens(text[i..next]) { return false }
+            i = next
+            continue
+        }
+        i += 1
+    }
+    true
+}
+
 /// Where KiCad stops in the sheet `text`, or nothing when it reads the whole. A text that is no schematic, or one of a
 /// later KiCad, is an empty page. Items are not looked into: a wrong word inside of one goes unseen.
 pub fn stopped(text: str) -> Option<Stopped> {
@@ -120,6 +158,8 @@ pub fn stopped(text: str) -> Option<Stopped> {
         let next = past_list(text, i) ?? break
         if word == "version" && !fresh { said = "$EXPECTED. Got ''version''"; i = next_word(text, i + 1); break }
         fresh = false
+        // A picture that KiCad cannot read is as bad as a wrong word.
+        if word == "image" && !picture_opens(text[i..next]) { said = NO_PICTURE; break }
         if word == "version" { version = std.num.parse_u64(word_at(text, next_word(text, i + 1) + 7)) ?? 0 }
         if word == "generator_version" && version > NEWEST_SHEET {
             let from = text[i..next].find("\"") ?? 0
@@ -171,4 +211,14 @@ test "a sheet is read up to its first bad item" {
     assert (stopped("$head (wire) (version 20250114) (bus))") ?? Stopped { kept: "" }).kept == "$head (wire))"
     assert (read_until("(kicad_sch (version 20200310) (page \"A3\") oops)") ?? "") == "(kicad_sch (version 20200310) (page \"A3\"))"
     for bad in ["", "hello", "(kicad_pcb (version 20260629))", "(kicad_sch (version 20991231) (generator_version \"99\") (paper \"A3\"))"] { assert (read_until(bad) ?? "") == BLANK_SHEET }
+}
+
+test "a picture that cannot be read ends a sheet" {
+    let head = "(kicad_sch (version 20260629) (generator_version \"10.99\") (paper \"A3\")"
+    let good = "(image (at 1 1) (uuid \"a (data b\") (data \"R0lGODlhAQABAIAAAAAAAP///yH5BAEA\"\n \"AAAALAAAAAABAAEAAAIBRAA7\"))"
+    let bad = "(image (at 1 1) (data \"bm8gcGljdHVyZQ==\"))"
+    assert picture_opens(good) && !picture_opens(bad) && !picture_opens("(image (data))") && picture_opens("(image (at 1 1))")
+    assert read_until("$head $good (wire))").is_none() && (read_until("$head $good $bad (wire))") ?? "") == "$head $good)"
+    assert (stopped("$head $bad)") ?? Stopped { kept: "" }).said == NO_PICTURE
+    assert pictures_open("(kicad_pcb (footprint \"(image\" $good))", "image") && !pictures_open("(kicad_pcb (footprint \"(image\" $good $bad))", "image")
 }

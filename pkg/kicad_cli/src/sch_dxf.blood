@@ -384,10 +384,11 @@ pub fn schematic_dxf(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
         done.push((kicad_cli.paths.join(dir, "${page.root}${sheet_tail(page.below)}.dxf"), kicad_cli.paths.text_plot(move dxf)))
     }
     if !font.trouble.is_empty() { return give_up(font.trouble) }
+    let code = frame_code(font)
     if !save_sheets(dir, move done) { return 2 }
     for n in font.notes { std.sys.Stdio.eprintln("warning: $n") }
     let _ = try std.sys.Stdio.write_out("Done.\n")
-    0
+    code
 }
 
 test "schematic DXF uses millimetres, legacy colors and owned semicircles" {

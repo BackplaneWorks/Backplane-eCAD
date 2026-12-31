@@ -1144,7 +1144,7 @@ pub fn write_pdf(pages: [PdfPage], info: PdfInfo, mut font: Font) -> std.bytes.B
         let mask: u64 = if k.alpha.is_empty() { 0 } else { p.alloc() }
         let (space, dots) = if p.mono { ("DeviceGray", greys(k.rgb)) } else { ("DeviceRGB", k.rgb.clone()) }
         p.write_pixels(h, space, k.w, k.h, dots, if mask == 0 { "" } else { "/SMask $mask 0 R\n" })
-        if mask > 0 { p.write_pixels(mask, "DeviceGray", k.w, k.h, k.alpha, "") }
+        if mask > 0 { p.write_pixels(mask, "DeviceGray", k.w, k.h, seen_in_pdf(k.clone(), p.pictures[i].png), "") }
     }
     p.object(pictures, "$listed>>\n")
     table = "<<\n"

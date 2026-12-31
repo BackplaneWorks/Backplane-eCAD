@@ -7,6 +7,8 @@ pub enum Seen {
     Missing
     /// Not what it should be, or cut off. KiCad doesn't open it either.
     NotOne
+    /// It holds a picture KiCad cannot read, and KiCad opens it no more for that.
+    NoPicture
     /// KiCad opens it, and we cannot.
     Beyond(str)
 }
@@ -36,7 +38,7 @@ pub fn look(path: str, head: str) -> Seen needs { std.sys.Fs } {
     let text = std.sys.Fs.read_text(path) catch { _ => return .Beyond("a file that is not UTF-8") }
     let end = kicad_cli.kicad_text.closed_at(text) ?? return .NotOne
     for i in end..text.len() { if !blank(text.byte(i)) { return .Beyond("a file with more after its end") } }
-    .Fine
+    if eeschema.erc.pictures_open(text, "image") { .Fine } else { .NoPicture }
 }
 
 /// The one file with `ending` a command is for; empty when that is not plain to see.
@@ -56,6 +58,11 @@ pub fn input_of(args: [str], ending: str) -> str {
 /// Ends a command on a file that KiCad would not open the way KiCad does, and leaves to it one that only we cannot read.
 pub fn verdict(args: [str]) -> Verdict needs { std.sys.Fs, std.sys.Stdio } {
     if args.len() < 3 { return .Go }
+    if args[0] == "pcb" && args[1] == "export" {
+        // What else is wrong with a board each of them finds by itself.
+        let path = input_of(args, ".kicad_pcb")
+        return if !path.is_empty() && look(kicad_cli.paths.portable(path), "kicad_pcb") == .NoPicture { no_picture(true) } else { .Go }
+    }
     let pcb = args[0] == "pcb" && (args[1] == "drc" || args[1] == "upgrade" || args[1] == "render")
     let sch = args[0] == "sch" && (args[1] == "erc" || args[1] == "upgrade" || args[1] == "export")
     if !pcb && !sch { return .Go }
@@ -73,8 +80,14 @@ pub fn verdict(args: [str]) -> Verdict needs { std.sys.Fs, std.sys.Stdio } {
             std.sys.Stdio.eprintln("Failed to load ${if pcb { "board" } else { "schematic" }}")
             .Stop(3)
         }
+        .NoPicture => no_picture(pcb)
         .Beyond(why) => .Leave(why)
     }
+}
+
+priv fn no_picture(pcb: bool) -> Verdict needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(if pcb { "Failed to load board: ${eeschema.erc.NO_PICTURE}" } else { "Failed to load schematic" })
+    .Stop(3)
 }
 
 test "a file is known by its first list and where that ends" {
@@ -91,6 +104,17 @@ test "a file is known by its first list and where that ends" {
         assert verdict(["sch", "export", "pdf", "-o", "/cut.kicad_sch", "/whole.kicad_sch"]) == .Go
         assert verdict(["sch", "export", "pdf", "/cut.kicad_sch"]) == .Stop(3) && verdict(["sch", "upgrade", "/gone.kicad_sch"]) == .Stop(3)
         assert verdict(["sch", "erc", "/gone.kicad_sch"]) == .Go && verdict(["sch", "erc", "--help", "/cut.kicad_sch"]) == .Go
+    }
+}
+
+test "a drawing with a picture that cannot be read is not opened" {
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture() } {
+        let image = "(image (at 1 1) (data \"bm8gcGljdHVyZQ==\"))"
+        for (name, text) in [("a.kicad_sch", "(kicad_sch $image)"), ("a.kicad_pcb", "(kicad_pcb (footprint \"f\" $image))"), ("b.kicad_pcb", "(kicad_pcb (gr_text \"b\"))")] {
+            std.sys.Fs.write("/$name", std.bytes.of_str(text)) catch { _ => assert false }
+        }
+        assert verdict(["sch", "export", "svg", "/a.kicad_sch"]) == .Stop(3) && verdict(["pcb", "drc", "/a.kicad_pcb"]) == .Stop(3)
+        assert verdict(["pcb", "export", "svg", "/a.kicad_pcb"]) == .Stop(3) && verdict(["pcb", "export", "svg", "/b.kicad_pcb"]) == .Go
     }
 }
 
