@@ -260,6 +260,19 @@ fn aligned(from: pcbnew.assembly.Vec3, to: pcbnew.assembly.Vec3) -> pcbnew.assem
 
 // ---- The manifest. What nlohmann::json would refuse has its own words there, so that is left to KiCad.
 
+// resolve() returns native separators even when the command used forward slashes.
+priv fn manifest_dir(path: str) -> str {
+    kicad_cli.paths.parent(kicad_cli.paths.portable(path))
+}
+
+test "nested assembly sources resolve beside the Windows manifest" {
+    let base = manifest_dir(r#"C:\board set\top.json"#)
+    assert kicad_cli.paths.join(base, r#"sub\child.json"#) == "C:/board set/sub/child.json"
+    assert manifest_dir(r#"\\?\UNC\server\share\sub\child.json"#) == "//server/share/sub"
+    assert manifest_dir(r#"C:\top.json"#) == "C:/"
+    assert manifest_dir("/boards/sub/child.json") == "/boards/sub"
+}
+
 fn load(path: str) -> Manifest needs { std.sys.Fs } fails { Thrown, Unknown } {
     if !(std.sys.Fs.exists(path) ?? false) { fail Thrown { why: "cannot open assembly manifest: $path" } }
     let raw = std.sys.Fs.read_text(path) catch { _ => fail Unknown {} }
@@ -270,7 +283,7 @@ fn load(path: str) -> Manifest needs { std.sys.Fs } fails { Thrown, Unknown } {
         }
     }
     let m = read(parsed)?
-    m.base = kicad_cli.paths.parent(path)
+    m.base = manifest_dir(path)
     m
 }
 
