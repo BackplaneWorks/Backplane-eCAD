@@ -571,6 +571,34 @@ fn prepare_command(renderer: &Path, override_path: Option<PathBuf>) -> Command {
     })
 }
 
+const NO_PYTHON: &str = "The 3D view needs Python with numpy, pillow and pymupdf. Install uv (https://docs.astral.sh/uv/), then retry. To use a Python that has them, set BACKPLANE_SEXCRANDR_PYTHON to its path and restart the app.";
+
+/// Why the scene helper gave no scene. `said` is the last line it wrote.
+fn preparation_failure(said: Option<&str>, status: std::process::ExitStatus) -> String {
+    match said {
+        // Windows has a python.exe that only names the Store.
+        Some(said) if said.contains("Python was not found") => NO_PYTHON.into(),
+        Some(said)
+            if ["numpy", "PIL", "pymupdf"]
+                .iter()
+                .any(|name| said.contains(&format!("No module named '{name}"))) =>
+        {
+            NO_PYTHON.into()
+        }
+        Some(said) => said.into(),
+        None => format!("Scene preparation failed ({status})"),
+    }
+}
+
+/// A renderer that crashes writes nothing, so its exit code is always named.
+fn renderer_failure(stderr: &[u8], status: std::process::ExitStatus) -> String {
+    let said = String::from_utf8_lossy(stderr);
+    match said.trim() {
+        "" => format!("SexyRendr stopped without a message ({status})"),
+        said => format!("SexyRendr failed ({status}): {said}"),
+    }
+}
+
 // CREATE_NO_WINDOW suppresses the spawned process's console, not its SDL window.
 fn no_console(_cmd: &mut Command) {
     #[cfg(windows)]
@@ -850,7 +878,13 @@ impl Scene {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
-                .context("Starting SexyRendr scene preparation")?;
+                .map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::NotFound {
+                        anyhow::anyhow!(NO_PYTHON)
+                    } else {
+                        anyhow::Error::from(e).context("Starting SexyRendr scene preparation")
+                    }
+                })?;
             let stderr = child.stderr.take().unwrap();
             // Read both pipes concurrently. Ignore unrelated diagnostics on success.
             let progress = &progress;
@@ -873,7 +907,7 @@ impl Scene {
             ensure!(
                 out.status.success(),
                 "{}",
-                detail.as_deref().unwrap_or("Scene preparation failed")
+                preparation_failure(detail.as_deref(), out.status)
             );
             Ok(serde_json::from_slice::<Value>(&out.stdout)?)
         };
@@ -1239,8 +1273,8 @@ pub fn capture_3d_png(
         let result = cmd.output()?;
         ensure!(
             result.status.success(),
-            "SexyRendr failed: {}",
-            String::from_utf8_lossy(&result.stderr)
+            "{}",
+            renderer_failure(&result.stderr, result.status)
         );
         let (width, height) = image::image_dimensions(&png)?;
         if let Some(dir) = out.parent() {
@@ -1261,6 +1295,29 @@ pub fn capture_3d_png(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn ended(code: i32) -> std::process::ExitStatus {
+        #[cfg(unix)]
+        return std::os::unix::process::ExitStatusExt::from_raw(code << 8);
+        #[cfg(windows)]
+        return std::os::windows::process::ExitStatusExt::from_raw(code as u32);
+    }
+    #[test]
+    fn a_3d_view_that_fails_says_what_to_do_or_how_it_ended() {
+        for said in [
+            "ModuleNotFoundError: No module named 'pymupdf'",
+            "ModuleNotFoundError: No module named 'numpy'",
+            "ModuleNotFoundError: No module named 'PIL'",
+            "Python was not found; run without arguments to install from the Microsoft Store",
+        ] {
+            let told = preparation_failure(Some(said), ended(1));
+            assert!(told.contains("pymupdf") && told.contains("Install uv"), "{told}");
+        }
+        assert_eq!(preparation_failure(Some("Board has no outline"), ended(1)), "Board has no outline");
+        assert!(preparation_failure(None, ended(3)).contains('3'));
+        assert!(renderer_failure(b"", ended(5)).contains('5'));
+        let both = renderer_failure(b"[sexcrandr_wgpu] Fatal: no adapter\n", ended(1));
+        assert!(both.contains("no adapter") && both.contains('1'), "{both}");
+    }
     #[test]
     fn multiboard_summary_accepts_kicad_mbasm_and_resolves_relative_paths() {
         let raw = r#"(kicad_mbasm
