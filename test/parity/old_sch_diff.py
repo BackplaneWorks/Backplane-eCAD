@@ -142,14 +142,13 @@ def run(exe, folder, name, kind, tmp):
     for f in ([out] if out.is_file() else sorted(out.rglob("*")) if out.is_dir() else []):
         if f.is_file():
             data = pdf_text(f.read_bytes()) if kind == "pdf" else f.read_bytes()
-            # ERC expands KIPRJMOD to the temporary project directory, using
-            # native or forward slashes. Keep the library path after it intact.
-            root = work if kind == "erc" else home
-            base = str(root).encode()
+            base = str(home).encode()
             if escape_path or kind == "erc":
                 base = base.replace(b"\\", b"\\\\")
             # Sheetfile uses forward slashes even when design/source uses native separators.
-            files[f.name] = data.hex() if kind == "png" else plain(data.replace(base, b"HOME").replace(root.as_posix().encode(), b"HOME"))
+            if kind != "erc":
+                data = data.replace(home.as_posix().encode(), b"HOME")
+            files[f.name] = data.hex() if kind == "png" else plain(data.replace(base, b"HOME"))
     if kind == "erc" and files: files = {k: findings(v) for k, v in files.items()}
     if kind == "report": files = {k: report(v) for k, v in files.items()}
     if kind in ("ps", "dxf"): files = {k: (painted if kind == "ps" else entities)(v) for k, v in files.items()}

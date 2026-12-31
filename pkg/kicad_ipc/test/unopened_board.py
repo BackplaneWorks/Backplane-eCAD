@@ -1,6 +1,7 @@
 """Compare unopened-board requests before and after opening a different PCB."""
 import sys
 import tempfile
+import time
 
 from oracle_diff import B, C, CO, RUNTIME, Side, ld
 
@@ -37,6 +38,13 @@ def check_requests(send, opened=True):
 def probe(tag, command, root, board):
     side = Side(tag, command, root, board)
     try:
+        # The reference can bind its socket before the handlers are ready.
+        for _ in range(100):
+            code, why = side.ask(C + "Ping", b"")[:2]
+            if code != "AS_NOT_READY":
+                break
+            time.sleep(0.05)
+        assert code == "AS_OK", (tag, code, why)
         answers = check_requests(side.ask, opened=False)
         reply = side.ask(C + "OpenDocument", b"\x08\x03" + ld(2, side.path))
         assert reply[0] == "AS_OK", (tag, reply[:2])
