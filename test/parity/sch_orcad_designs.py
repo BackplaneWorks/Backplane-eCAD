@@ -4,7 +4,7 @@
     sch_orcad_designs.py path/to/kicad_cli CLAYR6.DSN
 
 Where sch_orcad_cases.py changes bytes where they lie, this adds what that design does not have: off-page connectors,
-ports, buses, more pages, folders that nothing links to, blocks with pages below them, pictures, references with a #,
+ports, buses, more pages, folders that nothing links to, blocks with pages below them, pictures (of every kind with KINDS=1), references with a #,
 part variants, and (`harm`) streams that cannot be read in full. SEED, N, ONLY, KEEP and SHOW as there. An exit of 254 counts as left to KiCad.
 """
 import concurrent.futures, os, random, re, struct, subprocess, sys, tempfile
@@ -15,6 +15,20 @@ from orcad_design import LONG, MARK, Occurrences, Page, block, block_spots, body
 from sch_orcad_cases import KICAD, compare, run
 
 ROOT = ("Views", "SCHEMATIC1")
+PICTURES = {}
+
+
+def other_pictures():
+    """With KINDS=1: one picture of every kind that KiCad reads, and some that it does not read."""
+    keep, sys.argv = sys.argv, [sys.argv[0], KICAD]
+    os.environ.setdefault("KICAD_CLI", KICAD)
+    sys.path.insert(0, str(Path(__file__).parent))
+    import pictures_diff
+    sys.argv = keep
+    every = pictures_diff.pictures()
+    for n in ("gif", "gif-clear", "tiff-tiff_lzw", "pcx", "ppm", "tga-24", "xpm", "ico", "cur", "bmp-24"):
+        PICTURES[n] = every[n]
+    PICTURES.update({"cut-bmp": every["bmp-24"][:70], "cut-gif": every["gif"][:20], "words": b"no picture at all"})
 
 
 class Strings:
@@ -595,6 +609,9 @@ def pictures(tree, page, rng, done, newer=False):
             made = made.getvalue()
         except ImportError:
             made, kind = other.bitmap(), "BMP"
+        if PICTURES and rng.random() < .5:
+            kind = rng.choice(sorted(PICTURES))
+            made = PICTURES[kind]
         if how == "own":
             w, h = rng.randint(1, 9), rng.randint(1, 9)
             size = str(len(made)).encode()
@@ -719,6 +736,8 @@ def one(cli, data, seed, only, keep):
 
 def main():
     cli, data = os.path.abspath(sys.argv[1]), Path(sys.argv[2]).read_bytes()
+    if os.environ.get("KINDS"):
+        other_pictures()
     first, n = int(os.environ.get("SEED", "1")), int(os.environ.get("N", "40"))
     counts = Counter()
     with concurrent.futures.ThreadPoolExecutor(6) as pool:

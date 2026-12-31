@@ -168,14 +168,15 @@ test "target3001 steps wire end away from bus and attaches signal label" {
     assert buses == 1 && wires == 1 && labels == 1
 }
 
-test "target3001 JPEG_PICTURE decodes PNG, stretches, rotates, and falls back on invalid data" {
+test "target3001 JPEG_PICTURE decodes PNG, stretches and rotates, and leaves out what is no picture" {
+    let refused: Vec<str> = []
     // 1x1 red PNG, base64 with '_' standing in for '+'
     let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
     let e = t3001_empty_elem()
     e.tag = T3001_TAG_RECTANGLE
     e.base = T3001Base { x: 10000000, y: 10000000, layer: 101, props: [("JPEG_PICTURE", png_b64.replace("+", "_"))] }
     e.rect = T3001Rect { width: 20000000, height: 10000000, direction: 45.0 }
-    let .Some((tree, bbox)) = t3001_make_picture(e)? else { assert false }
+    let .Some((tree, bbox)) = t3001_make_picture(e, mut refused)? else { assert false }
     assert tree.is("image")
     assert tree.find("rotate").is_some()
     assert tree.find("data").is_some()
@@ -185,22 +186,26 @@ test "target3001 JPEG_PICTURE decodes PNG, stretches, rotates, and falls back on
     e_bad.tag = T3001_TAG_RECTANGLE
     e_bad.base = T3001Base { x: 0, y: 0, layer: 101, props: [("JPEG_PICTURE", "not-an-image")] }
     e_bad.rect = T3001Rect { width: 10000000, height: 10000000, direction: 0.0 }
-    assert t3001_make_picture(e_bad)?.is_none()
+    assert t3001_make_picture(e_bad, mut refused)?.is_none()
+    assert refused.is_empty()
+    e_bad.base.props = [("JPEG_PICTURE", "iVBORw0KGgoAAAANSUhEUgAA")]
+    assert t3001_make_picture(e_bad, mut refused)?.is_none() && refused == ["Warning: IHDR: CRC error"]
 
-    // 1x1 JPEG: stretched imports natively as PNG; unstretched defers to KiCad for libjpeg re-encoding.
+    // 1x1 JPEG: stretched imports natively as PNG; unstretched is written again as a JPEG.
     let jpg_b64 = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AVN//2Q=="
     let e_jpg_stretch = t3001_empty_elem()
     e_jpg_stretch.tag = T3001_TAG_RECTANGLE
     e_jpg_stretch.base = T3001Base { x: 0, y: 0, layer: 101, props: [("JPEG_PICTURE", jpg_b64.replace("+", "_"))] }
     e_jpg_stretch.rect = T3001Rect { width: 40000000, height: 10000000, direction: 0.0 }
-    let .Some((jtree, _)) = t3001_make_picture(e_jpg_stretch)? else { assert false }
+    let .Some((jtree, _)) = t3001_make_picture(e_jpg_stretch, mut refused)? else { assert false }
     assert jtree.is("image") && jtree.find("data").is_some()
 
     let e_jpg_same = t3001_empty_elem()
     e_jpg_same.tag = T3001_TAG_RECTANGLE
     e_jpg_same.base = T3001Base { x: 0, y: 0, layer: 101, props: [("JPEG_PICTURE", jpg_b64.replace("+", "_"))] }
     e_jpg_same.rect = T3001Rect { width: 10000000, height: 10000000, direction: 0.0 }
-    assert (try t3001_make_picture(e_jpg_same)).is_err()
+    let .Some((same, _)) = t3001_make_picture(e_jpg_same, mut refused)? else { assert false }
+    assert (same.find("data") ?? fail broken("")).arg(0).starts_with("/9j/")
 }
 
 test "target3001 writes symbol-library text angles in decidegrees" {

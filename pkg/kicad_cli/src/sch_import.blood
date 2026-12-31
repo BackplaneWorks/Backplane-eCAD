@@ -50,12 +50,14 @@ fn easyeda_sheets(move s: Source, mut told: Vec<str>, kind: i64) -> kicad_import
     if more || kind > 1 && !heard.fonts.is_empty() {
         if kind > 1 { for f in heard.fonts { let _ = heard.open.face_named(f, false, false, s.fonts) } }
         heard.warned = []
+        heard.refused = []
         read = easyeda_design(s, kind, mut heard)
     }
     let asked: Vec<(str, bool, bool)> = []
     for f in heard.fonts { asked.push((f.clone(), false, false)) }
     let fonts: Vec<str> = []
     for words in kicad_plot.fonts_missed(asked, s.fonts, []) { fonts.push("${kicad_cli.drill.creation_date()[11..19]}: $words") }
+    for t in heard.refused { fonts.push("${kicad_cli.drill.creation_date()[11..19]}: $t") }
     match read {
         .Ok(d) => {
             d.said = fonts

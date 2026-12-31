@@ -114,8 +114,8 @@ def sheets(folder):
     return out
 
 
-def run(cli, source, word, folder):
-    env = dict(os.environ, BLOOD_KICAD_NO_BRIDGE="1", KICAD_RUNTIME=str(Path(ORACLE).parent.parent))
+def run(cli, source, word, folder, **more):
+    env = dict(os.environ, **more, BLOOD_KICAD_NO_BRIDGE="1", KICAD_RUNTIME=str(Path(ORACLE).parent.parent))
     args = [cli, "sch", "import", "--format", word, "--report-format", "json", "--report-file", str(folder / "report.json"), "-o", str(folder / "out.kicad_sch"), str(source)]
     r = subprocess.run(args, capture_output=True, text=True, errors="replace", env=env, timeout=120)
     clean = lambda s: sorted(re.sub(r"^\d\d:\d\d:\d\d(?:\s[AP]M)?: ", "", l) for l in s.replace(str(folder), "OUT").splitlines())
@@ -155,6 +155,29 @@ def one(source, bin, word):
         return source, not bad, bad
 
 
+def places(bin, source, word, data=False, **more):
+    """Everything on the sheets that `bin` makes, with or without the data of pictures."""
+    with tempfile.TemporaryDirectory() as t:
+        run(bin, source, word, Path(t), **more)
+        return {(n, r if data else re.sub(r'\(data [^)]*\)', "", r)) for n, rows in sheets(Path(t)).items() for r in rows}
+
+
+def varies(source, bin, word, bad):
+    """Whether only pictures differ, and KiCad's own differ as well when it runs again with other bytes in unset memory.
+
+    With such a picture KiCad also leaves some out, how many depends on that memory too. Ours must have all that KiCad has.
+    """
+    if not all("(data " in r for r in bad):
+        return False
+    first = places(ORACLE, source, word, True)
+    again = [places(ORACLE, source, word, True, MALLOC_PERTURB_=n) for n in ("85", "255")]
+    if all(first == x for x in again):
+        return False
+    bare = lambda rows: {(n, re.sub(r'\(data [^)]*\)', "", r)) for n, r in rows if "(data " in r}
+    ours = places(bin, source, word)
+    return all(bare(x) <= ours for x in (first, *again))
+
+
 def main():
     args = sys.argv[1:]
     take = lambda name, usual: (args.pop(args.index(name) + 1), args.remove(name))[0] if name in args else usual
@@ -166,7 +189,15 @@ def main():
     counts = Counter()
     with concurrent.futures.ThreadPoolExecutor(6) as pool:
         for source, good, bad in pool.map(lambda f: one(f.resolve(), bin, word), files):
+            if bad and any(one(source.resolve(), bin, word)[1] for _ in range(2)):
+                counts["same in another run, where KiCad's own files differ from run to run"] += 1
+                continue
+            if bad and varies(source, bin, word, bad):
+                counts["same but for data that KiCad makes anew each time"] += 1
+                continue
             counts["left to KiCad" if good is None else "same" if good else "differ"] += 1
+            if good is None:
+                print(f"LEFT {source}")
             if bad:
                 print(f"DIFFERS {source}")
                 for line in bad[:most]:

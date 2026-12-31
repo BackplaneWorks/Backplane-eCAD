@@ -490,7 +490,7 @@ fn epro_parse_symbol(
             let o = epro_object(r, Map.new())?
             if o.mime.is_empty() || o.data.is_empty() { continue }
             let list = unit_shapes.remove(0) ?? []
-            for sh in (if o.mime == "image/svg+xml" { epro_vectors(o, o.flipped, false, mut heard.letters)? } else { epro_areas(o)? }) { list.push(sh.clone()) }
+            for sh in (if o.mime == "image/svg+xml" { epro_vectors(o, o.flipped, false, mut heard.letters)? } else { epro_areas(o, mut heard)? }) { list.push(sh.clone()) }
             unit_shapes.insert(0, move list)
         } else if kind == "PIN" {
             let pid = row_text(r, 1)?
@@ -778,14 +778,14 @@ fn epro_vectors(o: EproObject, upside_down: bool, on_sheet: bool, mut fonts: Svg
 }
 
 /// The areas of any other picture in a symbol, which KiCad does not turn or mirror.
-fn epro_areas(o: EproObject) -> Vec<kicad_sexpr.Tree> fails { Broken } {
+fn epro_areas(o: EproObject, mut heard: EsHeard) -> Vec<kicad_sexpr.Tree> fails { Broken } {
     let out: Vec<kicad_sexpr.Tree> = []
-    for s in picture_areas(o.mime, o.data, pt(epro_scale(o.x) / 100, -epro_scale(o.y) / 100), epro_scale(o.w) / 100, epro_scale(o.h) / 100)? { out.push(es_lib_axes(s)) }
+    for s in picture_areas(o.mime, o.data, pt(epro_scale(o.x) / 100, -epro_scale(o.y) / 100), epro_scale(o.w) / 100, epro_scale(o.h) / 100, mut heard.refused)? { out.push(es_lib_axes(s)) }
     out
 }
 
 /// What KiCad draws on the sheet for a picture.
-fn epro_sheet_picture(o: EproObject, mut fonts: SvgFonts) -> Vec<kicad_sexpr.Tree> fails { Broken } {
+fn epro_sheet_picture(o: EproObject, mut heard: EsHeard) -> Vec<kicad_sexpr.Tree> fails { Broken } {
     let out: Vec<kicad_sexpr.Tree> = []
     if o.mime.is_empty() || o.data.is_empty() { return out }
     let at = pt(epro_scale(o.x) / 100, -epro_scale(o.y) / 100)
@@ -793,7 +793,7 @@ fn epro_sheet_picture(o: EproObject, mut fonts: SvgFonts) -> Vec<kicad_sexpr.Tre
     let steps: Vec<EsStep> = [.Turn(n, at)]
     if o.flipped { steps.push(.Mirror(true, false)); steps.push(.Move(pt(2 * at.x, 0))) }
     if o.mime == "image/svg+xml" {
-        for s in epro_vectors(o, false, true, mut fonts)? {
+        for s in epro_vectors(o, false, true, mut heard.letters)? {
             let shape = es_reshaped(es_lib_axes(s), steps)
             if shape.is("polyline") && (shape.find("pts") ?? fail broken("")).items().len() == 3 { shape = shape.without(["fill"]) }
             // KiCad bends a mirrored one again.
@@ -802,8 +802,8 @@ fn epro_sheet_picture(o: EproObject, mut fonts: SvgFonts) -> Vec<kicad_sexpr.Tre
         }
         return out
     }
-    let file = std.enc.base64_decode_vec(o.data, std.enc.Base64.Standard) catch { _ => fail broken("") }
-    let f = pb_facts(file) ?? fail broken("")
+    let file = wx_base64(o.data)
+    let f = sheet_facts(file, mut heard.refused) ?? return out
     if f.0 <= 0 || f.1 <= 0 || f.2 <= 0 { fail broken("") }
     let wide = nearest(f.0.to_f64() * (254000.0 / f.2.to_f64()))
     let (w, h) = (epro_scale(o.w) / 100, epro_scale(o.h) / 100)
@@ -811,7 +811,7 @@ fn epro_sheet_picture(o: EproObject, mut fonts: SvgFonts) -> Vec<kicad_sexpr.Tre
     let scale = w.to_f64() / wide.to_f64()
     let (across, down) = (nearest(wide.to_f64() * scale), nearest(nearest(f.1.to_f64() * (254000.0 / f.2.to_f64())).to_f64() * scale))
     if n % 2 == 1 { let k = across; across = down; down = k }
-    let (drawn, turn) = es_posed(file, steps)?
+    let (drawn, turn) = es_posed(file.d, steps, !file.whole)?
     let item = es_tree(image_item(middle, scale, drawn, turn))?.items()
     item.push(kicad_sexpr.atoms("room", ["$across", "$down"]))
     out.push(.List(move item))
@@ -931,7 +931,7 @@ fn epro_parse_sheet(
                 ]))
             }
         } else if kind == "OBJ" {
-            for x in epro_sheet_picture(epro_object(r, blobs)?, mut heard.letters)? { created.push(x.clone()) }
+            for x in epro_sheet_picture(epro_object(r, blobs)?, mut heard)? { created.push(x.clone()) }
         } else if kind == "TEXT" {
             if row_is_number(r, 2)? {
                 if row_is_number(r, 3)? {

@@ -178,6 +178,8 @@ struct T3001SchFonts {
     font: kicad_plot.Font
     faces: Map<str, u64>
     avg_widths: Map<u64, f64>
+    /// What KiCad says about pictures that it cannot read.
+    refused: Vec<str> = []
 }
 
 fn t3001_font_key(name: str, bold: bool, italic: bool) -> str {
@@ -386,16 +388,26 @@ fn t3001_fill_tree(kind: str) -> kicad_sexpr.Tree {
 fn t3001_picture_bytes(b: T3001Base) -> Vec<u8> {
     let .Some(encoded) = t3001_find_prop(b, "JPEG_PICTURE") else { return [] }
     let norm = encoded.replace("_", "+")
-    let cleaned: Vec<u8> = []
-    for i in 0..norm.len() {
-        let ch = norm.byte(i)
-        if ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n' { cleaned.push(ch) }
+    // As KiCad's own reader has it, which takes any sign for something and needs none at the end.
+    let long = norm.len()
+    while long > 0 && norm.byte(long - 1) == '=' { long -= 1 }
+    let out: Vec<u8> = []
+    if long % 4 == 1 { return out }
+    let i: u64 = 0
+    while i < long {
+        let n = std.num.min(long - i, 4)
+        let all: u64 = 0
+        for k in 0..4 {
+            let v = if k < n { pro_b64_val(norm.byte(i + k) & 127) } else { 0 }
+            all = all << 6 | (if v < 0 { 255 } else { v.to_u64() })
+        }
+        for k in 0..n - 1 { out.push((all >> (16 - k * 8) & 255).to_u8()) }
+        i += 4
     }
-    let b64 = (try std.text.from_utf8_slice(cleaned[0..cleaned.len()])).ok() ?? return []
-    std.enc.base64_decode_vec(b64, std.enc.Base64.Standard) catch { _ => [] }
+    out
 }
 
-fn t3001_make_picture(e: T3001Elem) -> Option<(kicad_sexpr.Tree, SchBox)> fails { Broken } {
+fn t3001_make_picture(e: T3001Elem, mut refused: Vec<str>) -> Option<(kicad_sexpr.Tree, SchBox)> fails { Broken } {
     if e.tag != T3001_TAG_RECTANGLE { return .None }
     if t3001_find_prop(e.base, "JPEG_PICTURE").is_none() { return .None }
     let data = t3001_picture_bytes(e.base)
@@ -403,24 +415,25 @@ fn t3001_make_picture(e: T3001Elem) -> Option<(kicad_sexpr.Tree, SchBox)> fails 
     let size_y = size_of(t3001_to_sch(e.rect.height))
     if data.is_empty() || size_x == 0 || size_y == 0 { return .None }
     let is_jpg = data.len() >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF
-    let .Some(pic) = kicad_plot.read_loose(data) else { return .None }
+    let .Some(pic) = kicad_plot.read_loose(data, true) else {
+        png_refused(data, mut refused)
+        return .None
+    }
     let w = pic.k.w.to_i64()
     let h = pic.k.h.to_i64()
     if w <= 0 || h <= 0 { return .None }
     let stretched_w = std.num.max(w, t3001_round(h.to_f64() * size_x.to_f64() / size_y.to_f64()))
     let stretched_h = std.num.max(h, t3001_round(w.to_f64() * size_y.to_f64() / size_x.to_f64()))
+    let as_jpeg = is_jpg && stretched_w <= w + 1 && stretched_h <= h + 1
     let final_pic = if stretched_w > w + 1 || stretched_h > h + 1 {
         if stretched_w > 32767 || stretched_h > 32767 { fail broken("") }
         kicad_plot.resized(pic, stretched_w.to_u64(), stretched_h.to_u64())
-    } else {
-        // Unstretched JPEGs keep wxBITMAP_TYPE_JPEG and are re-encoded via libjpeg by KiCad.
-        if is_jpg { fail broken("") }
-        pic
-    }
+    } else { pic }
     let dpi: i64 = if kicad_plot.png_facts(final_pic.said) is .Some(pf) { pf.2 } else { 300 }
     let fw = final_pic.k.w.to_i64()
     let fh = final_pic.k.h.to_i64()
-    let png_bytes = kicad_plot.picture_file(final_pic)
+    // KiCad saves a picture that is not stretched as the kind it was, if that is a JPEG.
+    let png_bytes = if as_jpeg { kicad_plot.picture_jpeg(final_pic) } else { kicad_plot.picture_file(final_pic) }
     let own_w = t3001_round(fw.to_f64() * (254000.0 / dpi.to_f64()))
     let own_h = t3001_round(fh.to_f64() * (254000.0 / dpi.to_f64()))
     if own_w <= 0 || own_h <= 0 { return .None }
@@ -486,7 +499,7 @@ fn t3001_make_graphic(mut fonts: T3001SchFonts, p: T3001Project, e: T3001Elem, o
         }
         5 => { // RECTANGLE
             if !in_sym {
-                if t3001_make_picture(e)? is .Some((ptree, _)) { return .Some(ptree) }
+                if t3001_make_picture(e, mut fonts.refused)? is .Some((ptree, _)) { return .Some(ptree) }
             }
             let rad = e.rect.direction * 3.14159265358979323846 / 180.0
             let (ca, sa) = (std.f64.cos(rad), std.f64.sin(rad))
@@ -1090,7 +1103,7 @@ fn t3001_build_sch(path: str, proj: T3001Project, stem: str, mut fonts: T3001Sch
             }
 
             for ch in gate.children {
-                if t3001_make_picture(ch)? is .Some((ptree, pbox)) {
+                if t3001_make_picture(ch, mut fonts.refused)? is .Some((ptree, pbox)) {
                     sh_list.push(ptree)
                     let pbs = pic_boxes.lookup(sh) ?? []
                     pbs.push(pbox)
@@ -1763,20 +1776,23 @@ fn t3001_build_sch(path: str, proj: T3001Project, stem: str, mut fonts: T3001Sch
                 t3001_prop_tree("Description", "", ox, oy, def_st, true),
             ]))
             for ch in e.children {
-                if t3001_make_picture(ch)? is .Some((ptree, pbox)) {
+                if t3001_make_picture(ch, mut fonts.refused)? is .Some((ptree, pbox)) {
                     sh_list.push(ptree)
                     let pbs = pic_boxes.lookup(sh) ?? []
                     pbs.push(pbox)
                     pic_boxes.insert(sh, move pbs)
                 }
             }
-        } else if e.tag == T3001_TAG_RECTANGLE && t3001_make_picture(e)? is .Some((ptree, pbox)) {
+        } else if e.tag == T3001_TAG_RECTANGLE && t3001_make_picture(e, mut fonts.refused)? is .Some((ptree, pbox)) {
             sh_list.push(ptree)
             let pbs = pic_boxes.lookup(sh) ?? []
             pbs.push(pbox)
             pic_boxes.insert(sh, move pbs)
-        } else if t3001_make_graphic(mut fonts, proj, e, 0, 0, false)? is .Some(gt) {
-            sh_list.push(gt)
+        } else {
+            // A picture that cannot be read was spoken of above.
+            let told = fonts.refused.len()
+            if t3001_make_graphic(mut fonts, proj, e, 0, 0, false)? is .Some(gt) { sh_list.push(gt) }
+            fonts.refused.truncate(told)
         }
         pending.insert(sh, move sh_list)
     }
@@ -1818,5 +1834,6 @@ fn t3001_build_sch(path: str, proj: T3001Project, stem: str, mut fonts: T3001Sch
         design.sheets.push(SchSheet { file: fname, top: true, page: "${si + 1}", items: move out_items })
     }
 
+    for t in fonts.refused { design.said.push(t.clone()) }
     design
 }

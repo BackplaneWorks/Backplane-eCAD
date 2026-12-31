@@ -1,0 +1,221 @@
+/// Writes JPEG files with the bytes that libjpeg-turbo writes when nothing is chosen: quality 75, half the colour each way,
+/// and the usual codes. wxWidgets saves a picture that way.
+namespace kicad_plot
+
+priv const WAVY: [u64; 64] = [0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63]
+
+/// How coarse each part is at quality 50: for brightness, and for colour.
+priv const JPEG_STEPS: [[i64; 64]; 2] = [
+    [16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55, 14, 13, 16, 24, 40, 57, 69, 56, 14, 17, 22, 29, 51, 87, 80, 62, 18, 22, 37, 56, 68, 109, 103, 77, 24, 35, 55, 64, 81, 104, 113, 92, 49, 64, 78, 87, 103, 121, 120, 101, 72, 92, 95, 98, 112, 100, 103, 99],
+    [17, 18, 24, 47, 99, 99, 99, 99, 18, 21, 26, 66, 99, 99, 99, 99, 24, 26, 56, 99, 99, 99, 99, 99, 47, 66, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99],
+]
+
+/// How many codes of each length there are, and what they stand for. First of brightness, then of colour.
+priv const FIRST_COUNTS: [[u8; 16]; 2] = [[0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0], [0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0]]
+priv const OTHER_COUNTS: [[u8; 16]; 2] = [[0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 125], [0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 119]]
+priv const OTHER_VALUES: [[u8; 162]; 2] = [
+    [1, 2, 3, 0, 4, 17, 5, 18, 33, 49, 65, 6, 19, 81, 97, 7, 34, 113, 20, 50, 129, 145, 161, 8, 35, 66, 177, 193, 21, 82, 209, 240, 36, 51, 98, 114, 130, 9, 10, 22, 23, 24, 25, 26, 37, 38, 39, 40, 41, 42, 52, 53, 54, 55, 56, 57, 58, 67, 68, 69, 70, 71, 72, 73, 74, 83, 84, 85, 86, 87, 88, 89, 90, 99, 100, 101, 102, 103, 104, 105, 106, 115, 116, 117, 118, 119, 120, 121, 122, 131, 132, 133, 134, 135, 136, 137, 138, 146, 147, 148, 149, 150, 151, 152, 153, 154, 162, 163, 164, 165, 166, 167, 168, 169, 170, 178, 179, 180, 181, 182, 183, 184, 185, 186, 194, 195, 196, 197, 198, 199, 200, 201, 202, 210, 211, 212, 213, 214, 215, 216, 217, 218, 225, 226, 227, 228, 229, 230, 231, 232, 233, 234, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250],
+    [0, 1, 2, 3, 17, 4, 5, 33, 49, 6, 18, 65, 81, 7, 97, 113, 19, 34, 50, 129, 8, 20, 66, 145, 161, 177, 193, 9, 35, 51, 82, 240, 21, 98, 114, 209, 10, 22, 36, 52, 225, 37, 241, 23, 24, 25, 26, 38, 39, 40, 41, 42, 53, 54, 55, 56, 57, 58, 67, 68, 69, 70, 71, 72, 73, 74, 83, 84, 85, 86, 87, 88, 89, 90, 99, 100, 101, 102, 103, 104, 105, 106, 115, 116, 117, 118, 119, 120, 121, 122, 130, 131, 132, 133, 134, 135, 136, 137, 138, 146, 147, 148, 149, 150, 151, 152, 153, 154, 162, 163, 164, 165, 166, 167, 168, 169, 170, 178, 179, 180, 181, 182, 183, 184, 185, 186, 194, 195, 196, 197, 198, 199, 200, 201, 202, 210, 211, 212, 213, 214, 215, 216, 217, 218, 226, 227, 228, 229, 230, 231, 232, 233, 234, 242, 243, 244, 245, 246, 247, 248, 249, 250],
+]
+
+/// The codes by what they stand for, each with its length.
+priv fn jpeg_codes(counts: [u8], values: [u8]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = Vec.filled(256, (0, 0))
+    let (code, at) = (0u64, 0u64)
+    for n in 0..16 {
+        for _ in 0..counts[n].to_u64() {
+            out[values[at].to_u64()] = (code, n + 1)
+            code += 1
+            at += 1
+        }
+        code = code * 2
+    }
+    out
+}
+
+priv struct JpegOut { out: std.bytes.Bytes, held: u64 = 0, many: u64 = 0 }
+
+priv fn JpegOut.bits(mut j: JpegOut, v: u64, n: u64) {
+    j.held = (j.held << n | v) & 0xffffffff
+    j.many += n
+    while j.many >= 8 {
+        let b = (j.held >> (j.many - 8) & 255).to_u8()
+        j.out.push_byte(b)
+        if b == 255 { j.out.push_byte(0) }
+        j.many -= 8
+    }
+}
+
+priv fn jpeg_half(v: i64, n: i64) -> i64 { (v + (1i64 << (n - 1))) >> n }
+
+/// Eight values in their waves, as jfdctint.c has it. `first`: the rows, which stay four times as fine.
+priv fn waves(d: [i64; 8], first: bool) -> [i64; 8] {
+    let (a0, a7, a1, a6) = (d[0] + d[7], d[0] - d[7], d[1] + d[6], d[1] - d[6])
+    let (a2, a5, a3, a4) = (d[2] + d[5], d[2] - d[5], d[3] + d[4], d[3] - d[4])
+    let (b0, b3, b1, b2) = (a0 + a3, a0 - a3, a1 + a2, a1 - a2)
+    let n: i64 = if first { 11 } else { 15 }
+    let out: [i64; 8] = [0; 8]
+    out[0] = if first { (b0 + b1) * 4 } else { jpeg_half(b0 + b1, 2) }
+    out[4] = if first { (b0 - b1) * 4 } else { jpeg_half(b0 - b1, 2) }
+    let z = (b2 + b3) * 4433
+    out[2] = jpeg_half(z + b3 * 6270, n)
+    out[6] = jpeg_half(z - b2 * 15137, n)
+    let (z3, z4) = (a4 + a6, a5 + a7)
+    let z5 = (z3 + z4) * 9633
+    let (y1, y2, y3, y4) = (-(a4 + a7) * 7373, -(a5 + a6) * 20995, z5 - z3 * 16069, z5 - z4 * 3196)
+    out[7] = jpeg_half(a4 * 2446 + y1 + y3, n)
+    out[5] = jpeg_half(a5 * 16819 + y2 + y4, n)
+    out[3] = jpeg_half(a6 * 25172 + y2 + y3, n)
+    out[1] = jpeg_half(a7 * 12299 + y1 + y4, n)
+    out
+}
+
+/// One of the three planes, with its rows filled up to whole blocks.
+priv struct JpegPlane { d: Vec<u8>, wide: u64, across: u64, down: u64 }
+
+/// A block's parts in the order they are written, as coarse as they are kept.
+priv fn JpegPlane.block(p: JpegPlane, bx: u64, by: u64, coarse: [i64]) -> [i64; 64] {
+    let work: [i64; 64] = [0; 64]
+    for y in 0..8 {
+        let row: [i64; 8] = [0; 8]
+        for x in 0..8 { row[x] = p.d[(by * 8 + y) * p.wide + bx * 8 + x].to_i64() - 128 }
+        let w = waves(row, true)
+        for x in 0..8 { work[y * 8 + x] = w[x] }
+    }
+    for x in 0..8 {
+        let row: [i64; 8] = [0; 8]
+        for y in 0..8 { row[y] = work[y * 8 + x] }
+        let w = waves(row, false)
+        for y in 0..8 { work[y * 8 + x] = w[y] }
+    }
+    let out: [i64; 64] = [0; 64]
+    for k in 0..64 {
+        let (v, q) = (work[WAVY[k]], coarse[WAVY[k]] * 8)
+        out[k] = if v < 0 { -((q / 2 - v) / q) } else { (v + q / 2) / q }
+    }
+    out
+}
+
+/// How many bits a number has, and those that are written of it.
+priv fn jpeg_sized(v: i64) -> (u64, u64) {
+    let n: i64 = 0
+    let left = if v < 0 { -v } else { v }
+    while left > 0 { n += 1; left = left >> 1 }
+    (n.to_u64(), (if v < 0 { v + (1i64 << n) - 1 } else { v }).to_u64())
+}
+
+/// The picture as a JPEG file. `far`: the unit and the dots of the file it came from.
+fn jpeg_file(k: Pixels, far: (u64, u64, u64)) -> Vec<u8> {
+    let j = JpegOut { out: std.bytes.Bytes.new() }
+    for b in [255u8, 0xD8, 255, 0xE0, 0, 16, 'J', 'F', 'I', 'F', 0, 1, 1] { j.out.push_byte(b) }
+    for v in [far.0, far.1 >> 8, far.1 & 255, far.2 >> 8, far.2 & 255, 0, 0] { j.out.push_byte(v.to_u8()) }
+    let coarse: Vec<Vec<i64>> = []
+    for t in 0u64..2 {
+        let q: Vec<i64> = []
+        for v in JPEG_STEPS[t] { q.push((v * 50 + 50) / 100) }
+        for v in [255u64, 0xDB, 0, 67, t] { j.out.push_byte(v.to_u8()) }
+        for i in WAVY { j.out.push_byte(q[i].to_u8()) }
+        coarse.push(move q)
+    }
+    for v in [255u64, 0xC0, 0, 17, 8, k.h >> 8, k.h & 255, k.w >> 8, k.w & 255, 3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1] { j.out.push_byte(v.to_u8()) }
+    let first: Vec<Vec<(u64, u64)>> = []
+    let other: Vec<Vec<(u64, u64)>> = []
+    let sizes: [u8; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    for t in 0u64..2 {
+        for v in [255u64, 0xC4, 0, 31, t] { j.out.push_byte(v.to_u8()) }
+        j.out.push_bytes(FIRST_COUNTS[t])
+        j.out.push_bytes(sizes)
+        for v in [255u64, 0xC4, 0, 181, 16 + t] { j.out.push_byte(v.to_u8()) }
+        j.out.push_bytes(OTHER_COUNTS[t])
+        j.out.push_bytes(OTHER_VALUES[t])
+        first.push(jpeg_codes(FIRST_COUNTS[t], sizes))
+        other.push(jpeg_codes(OTHER_COUNTS[t], OTHER_VALUES[t]))
+    }
+    for v in [255u64, 0xDA, 0, 12, 3, 1, 0, 2, 0x11, 3, 0x11, 0, 63, 0] { j.out.push_byte(v.to_u8()) }
+    let planes = jpeg_planes(k)
+    let last: [i64; 3] = [0; 3]
+    for my in 0..(k.h + 15) / 16 {
+        for mx in 0..(k.w + 15) / 16 {
+            for c in 0..3 {
+                let n: u64 = if c == 0 { 2 } else { 1 }
+                let t: u64 = if c == 0 { 0 } else { 1 }
+                for y in 0..n {
+                    for x in 0..n {
+                        let (bx, by) = (mx * n + x, my * n + y)
+                        // Blocks behind the edge are as bright as the one before them.
+                        let b: [i64; 64] = [0; 64]
+                        if bx < planes[c].across && by < planes[c].down { b = planes[c].block(bx, by, coarse[t]) } else { b[0] = last[c] }
+                        j.block(b, last[c], first[t], other[t])
+                        last[c] = b[0]
+                    }
+                }
+            }
+        }
+    }
+    if j.many > 0 { j.bits((1u64 << (8 - j.many)) - 1, 8 - j.many) }
+    for b in [255u8, 0xD9] { j.out.push_byte(b) }
+    j.out.into_vec()
+}
+
+priv fn JpegOut.block(mut j: JpegOut, b: [i64; 64], before: i64, first: [(u64, u64)], other: [(u64, u64)]) {
+    let (n, v) = jpeg_sized(b[0] - before)
+    j.bits(first[n].0, first[n].1)
+    if n > 0 { j.bits(v, n) }
+    let gap: u64 = 0
+    for k in 1..64 {
+        if b[k] == 0 { gap += 1; continue }
+        while gap > 15 { j.bits(other[0xF0].0, other[0xF0].1); gap -= 16 }
+        let (n, v) = jpeg_sized(b[k])
+        let code = other[gap * 16 + n]
+        j.bits(code.0, code.1)
+        j.bits(v, n)
+        gap = 0
+    }
+    if gap > 0 { j.bits(other[0].0, other[0].1) }
+}
+
+/// Brightness, and the two colours at half the size. The last column and row go on up to whole blocks.
+priv fn jpeg_planes(k: Pixels) -> Vec<JpegPlane> {
+    let (across, down) = ((k.w + 7) / 8, (k.h + 7) / 8)
+    let (half_across, half_down) = ((k.w + 15) / 16, (k.h + 15) / 16)
+    let wide = half_across * 16
+    let full: Vec<Vec<u8>> = [[], [], []]
+    for y in 0..down * 8 {
+        for x in 0..wide {
+            let i = (std.num.min(y, k.h - 1) * k.w + std.num.min(x, k.w - 1)) * 3
+            let (r, g, b) = (k.rgb[i].to_i64(), k.rgb[i + 1].to_i64(), k.rgb[i + 2].to_i64())
+            full[0].push((19595 * r + 38470 * g + 7471 * b + 32768 >> 16).to_u8())
+            full[1].push((-11059 * r - 21709 * g + 32768 * b + 8388608 + 32767 >> 16).to_u8())
+            full[2].push((32768 * r - 27439 * g - 5329 * b + 8388608 + 32767 >> 16).to_u8())
+        }
+    }
+    let out: Vec<JpegPlane> = [JpegPlane { d: full[0].clone(), wide, across, down }]
+    for c in 1..3 {
+        let p = JpegPlane { d: [], wide: half_across * 8, across: half_across, down: half_down }
+        for y in 0..half_down * 8 {
+            let row = std.num.min(y, (k.h + 1) / 2 - 1) * 2
+            // An odd last row counts twice.
+            let next = std.num.min(row + 1, k.h - 1)
+            for x in 0..half_across * 8 {
+                let sum = full[c][row * wide + x * 2].to_u64() + full[c][row * wide + x * 2 + 1].to_u64() + full[c][next * wide + x * 2].to_u64() + full[c][next * wide + x * 2 + 1].to_u64()
+                p.d.push((sum + 1 + x % 2 >> 2).to_u8())
+            }
+        }
+        out.push(move p)
+    }
+    out
+}
+
+test "a JPEG file has the bytes that libjpeg-turbo writes" {
+    for (w, h, far, sum, long) in [(1u64, 1u64, (0u64, 1u64, 1u64), 3141872529u64, 633u64), (8u64, 8u64, (0u64, 1u64, 1u64), 486490541u64, 673u64), (16u64, 16u64, (1u64, 96u64, 96u64), 652696070u64, 772u64), (17u64, 9u64, (1u64, 300u64, 300u64), 2661193509u64, 775u64), (23u64, 31u64, (0u64, 1u64, 1u64), 748344546u64, 1099u64), (40u64, 25u64, (2u64, 118u64, 118u64), 2321184855u64, 1303u64), (33u64, 48u64, (1u64, 72u64, 72u64), 3103458547u64, 1649u64), (100u64, 61u64, (0u64, 1u64, 1u64), 30352317u64, 4507u64)] {
+        let k = Pixels { w, h, rgb: [], alpha: [] }
+        let v: u64 = 7
+        for i in 0..w * h {
+            v = v * 1103515245 + 12345 & 0x7fffffff
+            // Slopes with some noise, and hard edges.
+            for c in 0..3 { k.rgb.push((if i / 5 % 3 == c { v >> 16 & 255 } else { (i * (c + 2) + (v >> 20 & 15)) & 255 }).to_u8()) }
+        }
+        let f = jpeg_file(k, far)
+        assert f.len() == long && std.hash.crc32(f).to_u64() == sum
+    }
+}

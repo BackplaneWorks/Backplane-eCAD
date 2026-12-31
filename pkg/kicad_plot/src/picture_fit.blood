@@ -213,11 +213,16 @@ priv fn Feed.runs(mut f: Feed, w: u64, h: u64, down: bool, whole: bool) -> Optio
     .Some(dots)
 }
 
-/// The pixels of a BMP, PNG or JPEG file.
-pub fn read_loose(d: [u8]) -> Option<LoosePicture> {
-    if d.len() > 2 && d[0] == 'B' { return read_bmp(d) }
-    let k = read_png(d) catch { _ => return .None }
-    .Some(LoosePicture { k, said: d.to_vec() })
+/// The pixels of a picture of any kind that KiCad reads.
+pub fn read_loose(d: [u8], alone: bool = false) -> Option<LoosePicture> {
+    if d.is_empty() { return .None }
+    if d.len() > 2 && d[0] == 'B' && d[1] == 'M' { return read_bmp(in_memory(d, alone)) }
+    // A whole PNG says more of itself than one that is made here.
+    let own: Option<Pixels> = if is_jpeg(d) { .None } else { (try read_png(d)).ok() }
+    if move own is .Some(k) { return .Some(LoosePicture { k, said: d.to_vec() }) }
+    let file = picture_taken(d, alone) ?? return .None
+    let k = read_png(file) catch { _ => return .None }
+    .Some(LoosePicture { k, said: file })
 }
 
 priv fn cube(v: f64) -> f64 { if v <= 0.0 { 0.0 } else { v * v * v } }
@@ -243,6 +248,16 @@ priv fn spline_parts(old: u64, new: u64) -> Vec<([u64; 4], [f64; 4])> {
     out
 }
 
+/// The colour that stands for nothing in a picture, where it has one.
+priv fn none_of(p: LoosePicture) -> Option<[u8; 3]> {
+    if !is_done(p.said) { return .None }
+    let n = p.said.len()
+    if p.said[n - 1] == BOTH { return .Some([p.said[n - 16], p.said[n - 15], p.said[n - 14]]) }
+    if !is_masked(p.said) { return .None }
+    for i in 0..p.k.alpha.len() { if p.k.alpha[i] == 0 { return .Some([p.k.rgb[i * 3], p.k.rgb[i * 3 + 1], p.k.rgb[i * 3 + 2]]) } }
+    .None
+}
+
 /// wxImage.Rescale with wxIMAGE_QUALITY_HIGH, for a picture that does not get smaller both ways.
 /// The new picture knows no dots per inch and has no list of colours.
 pub fn resized(move p: LoosePicture, w: u64, h: u64) -> LoosePicture {
@@ -250,8 +265,10 @@ pub fn resized(move p: LoosePicture, w: u64, h: u64) -> LoosePicture {
     if w == k.w && h == k.h { return p }
     let down = spline_parts(k.h, h)
     let over = spline_parts(k.w, w)
-    let clear = !k.alpha.is_empty()
-    let out = Pixels { w, h, rgb: Vec.with_capacity(w * h * 3), alpha: Vec.with_capacity(if clear { w * h } else { 0 }) }
+    let none = none_of(p)
+    // Only what is behind the colour for nothing counts where the file has no opacities of its own.
+    let clear = !k.alpha.is_empty() && !is_masked(p.said)
+    let out = Pixels { w, h, rgb: Vec.with_capacity(w * h * 3), alpha: Vec.with_capacity(if clear || none.is_some() { w * h } else { 0 }) }
     for y in 0..h {
         let (rows, high) = down[y]
         for x in 0..w {
@@ -283,6 +300,11 @@ pub fn resized(move p: LoosePicture, w: u64, h: u64) -> LoosePicture {
                 out.alpha.push(a.to_u8())
             }
             for v in [r, g, b] { out.rgb.push((v + 0.5).to_u8()) }
+            if none is .Some(m) {
+                let n = out.rgb.len()
+                if !clear { out.alpha.push(255) }
+                if out.rgb[n - 3] == m[0] && out.rgb[n - 2] == m[1] && out.rgb[n - 1] == m[2] { out.alpha[n / 3 - 1] = 0 }
+            }
         }
     }
     LoosePicture { k: out, said: [] }
@@ -340,6 +362,13 @@ pub fn turned_over(move p: LoosePicture, across: bool, down: bool) -> LoosePictu
     p
 }
 
+/// The file that wxWidgets saves of a picture that came as a JPEG.
+pub fn picture_jpeg(p: LoosePicture) -> Vec<u8> {
+    let far: (u64, u64, u64) = (0, 1, 1)
+    if jpeg_facts(p.said) is .Some(f) { far = f.density() }
+    jpeg_file(p.k, far)
+}
+
 /// The PNG file that KiCad makes of a picture.
 pub fn picture_file(p: LoosePicture) -> Vec<u8> { pixels_png(p.k, false, p.said) }
 
@@ -348,6 +377,16 @@ test "a picture is stretched by wxWidgets' spline" {
     let p = resized(LoosePicture { k, said: picture_facts(37, 37, true) }, 3, 1)
     // Shares 1/6 4/6 1/6 at the ends, where the edge pixel counts again; 1/48 23/48 23/48 1/48 between.
     assert p.k.rgb == [40, 40, 40, 120, 120, 120, 200, 200, 200] && p.said.is_empty()
+}
+
+test "a stretched picture keeps its colour for nothing and shades it like any other" {
+    let p = Loaded { k: Pixels { w: 2, h: 1, rgb: [0, 0, 0, 240, 240, 240], alpha: [] }, listed: false, mask: .Some([40, 40, 40]), dots: (0.0, 0.0) }
+    let said = p.saved()
+    let all: [u8; 2] = [255, 255]
+    // None of the old pixels has the colour, so nothing says which it was.
+    assert resized(LoosePicture { k: Pixels { w: 2, h: 1, rgb: [0, 0, 0, 240, 240, 240], alpha: all.to_vec() }, said: said.clone() }, 3, 1).k.alpha.is_empty()
+    let q = resized(LoosePicture { k: Pixels { w: 2, h: 1, rgb: [0, 0, 0, 240, 240, 240], alpha: [0, 255] }, said }, 3, 1)
+    assert q.k.rgb == [40, 40, 40, 120, 120, 120, 200, 200, 200] && q.k.alpha == [255, 255, 255]
 }
 
 test "a picture is turned over" {
@@ -380,6 +419,12 @@ test "standalone BMP on Mac and Windows uses the pixel offset and expands short 
     let c = Feed { d: small_bmp([], 1, 1, 32, 0, 0, [3, 2, 1, 80]), at: 0 }
     let Some(r) = c.decode_dib(true, false, true) else { assert false; return }
     assert r.k.rgb == [1, 2, 3] && r.k.alpha.is_empty()
+}
+
+test "a BMP cut short is black where it ends, and none when it is a file by itself" {
+    let d = small_bmp([], 2, 2, 24, 0, 0, [3, 2, 1, 6, 5, 4, 0, 0])
+    let Some(p) = read_loose(d) else { assert false; return }
+    assert p.k.rgb == [0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6] && read_loose(d, true) is .None
 }
 
 test "runs and masks of a BMP" {

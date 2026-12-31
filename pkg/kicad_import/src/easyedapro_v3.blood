@@ -454,7 +454,7 @@ pub fn read_easyeda_pro3_id(name: str, data: [u8], want_id: str) -> Board fails 
         for n in links.lookup(id) ?? [] { let net = p.net(n.1); f.connect(n.0, net) }
         p.board.foots.push(f)
     }
-    for id in made.keys() { if made.lookup(id) is .Some(f) { p.board.known.push(f) } }
+    for id in made.keys() { if made.lookup(id) is .Some(f) { for t in f.refused { p.board.said.push(t.clone()) }; p.board.known.push(f) } }
     p.finish(all)?
 }
 

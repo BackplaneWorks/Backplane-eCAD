@@ -336,7 +336,7 @@ fn epro3_parse_symbol(
                 if o.mime.is_empty() || o.data.is_empty() { continue }
                 if o.mime == "image/svg+xml" { fail broken("") }
                 let sh = unit_shapes.lookup(0) ?? []
-                for s in epro_areas(o)? {
+                for s in epro_areas(o, mut heard)? {
                     for p in (s.find("pts") ?? fail broken("")).items() {
                         if p.is("xy") { epro_grow(mut has_bb, mut bx0, mut by0, mut bx1, mut by1, kicad_sexpr.fixed(p.arg(0), 6) ?? 0, -(kicad_sexpr.fixed(p.arg(1), 6) ?? 0)) }
                     }
@@ -711,7 +711,7 @@ fn epro3_parse_sheet(
             }
             epro_content(mut o, word3(v, "content"), blobs)
             for far in [o.x, o.y, o.w, o.h] { let _ = epro_far(far)? }
-            for x in epro_sheet_picture(o, mut heard.letters)? { items.push(x.clone()) }
+            for x in epro_sheet_picture(o, mut heard)? { items.push(x.clone()) }
         }
     }
 
@@ -1173,7 +1173,10 @@ pub fn read_sch_easyeda_pro_v3(name: str, data: [u8], mut heard: EsHeard) -> Sch
         let desc_eff = if !desc.is_empty() { epro_resolve_vars(desc, attrs) } else { epro_resolve_vars(attrs.lookup("Description") ?? "", attrs) }
         let info = epro3_parse_symbol(papers[sidx], item_name.clone(), lib_name.clone(), fp_text, desc_eff, kw, attrs, blobs, mut heard)?
         let geom_meta = papers[sidx].meta()
+        // KiCad reads it once here, so it speaks of a bad picture once.
+        let told = heard.refused.len()
         let geom = epro3_parse_symbol(papers[sidx], item_name.clone(), lib_name.clone(), "", word3(geom_meta, "description"), epro3_keywords(geom_meta), Map.new(), blobs, mut heard)?
+        heard.refused.truncate(told)
         let key = "$lib_name:${epro_lib_id_escape(item_name)}"
         design.looks.insert(key, geom.tree.clone())
         design.parts.push(SchPart { library: lib_name.clone(), name: epro_lib_id_escape(item_name), tree: info.tree.clone() })
@@ -1185,7 +1188,9 @@ pub fn read_sch_easyeda_pro_v3(name: str, data: [u8], mut heard: EsHeard) -> Sch
         let item_name = epro3_unique_name(mut used_names, sinfo.title, sid)
         let idx = places.lookup("SYMBOL $sid") ?? continue
         let meta = papers[idx].meta()
+        let told = heard.refused.len()
         let info = epro3_parse_symbol(papers[idx], item_name.clone(), lib_name.clone(), "", word3(meta, "description"), epro3_keywords(meta), Map.new(), blobs, mut heard)?
+        heard.refused.truncate(told)
         let key = "$lib_name:${epro_lib_id_escape(item_name)}"
         design.looks.insert(key, info.tree.clone())
         design.parts.push(SchPart { library: lib_name.clone(), name: epro_lib_id_escape(item_name), tree: info.tree.clone() })

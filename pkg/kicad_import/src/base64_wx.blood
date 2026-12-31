@@ -1,0 +1,54 @@
+namespace kicad_import
+
+// Files that stand in a text, as wxBase64Decode takes them out.
+
+/// `whole` is false where the text is wrong. Its file is then empty, but what was read up to there is still in memory, and
+/// a sheet's picture is read from that.
+struct WxBytes { d: Vec<u8> = [], whole: bool = true }
+
+fn wx_base64(text: str) -> WxBytes {
+    let out = WxBytes {}
+    let four: [u64; 4] = [0; 4]
+    let (n, i) = (0u64, 0u64)
+    let (ended, less) = (false, 0u64)
+    while i < text.len() {
+        let c = text.byte(i)
+        i += 1
+        if c == '=' {
+            ended = true
+            // One at the end of four letters, or two.
+            if n == 3 { less = 1 } else if n == 2 && i < text.len() && text.byte(i) == '=' { less = 2; i += 1 } else {
+                out.whole = false
+                return out
+            }
+            for k in n..4 { four[k] = 0 }
+            n = 4
+        } else {
+            let v = pro_b64_val(c)
+            if ended || v < 0 {
+                out.whole = false
+                return out
+            }
+            four[n] = v.to_u64()
+            n += 1
+        }
+        if n == 4 {
+            let all = four[0] << 18 | four[1] << 12 | four[2] << 6 | four[3]
+            for k in 0..3 - less { out.d.push((all >> (16 - k * 8) & 255).to_u8()) }
+            n = 0
+        }
+    }
+    out.whole = n == 0
+    out
+}
+
+test "a file in a text is taken out as wxWidgets does" {
+    let ok = wx_base64("QUJDREU=")
+    assert ok.whole && ok.d == std.bytes.of_str("ABCDE")
+    assert wx_base64("").whole && wx_base64("QQ==").d == std.bytes.of_str("A") && wx_base64("QUJD").whole
+    // Without its last signs, with one too many, with a blank or a sign that is not known.
+    for (text, had) in [("QUJDREU", "ABC"), ("QUJD=", "ABC"), ("QQ=", ""), ("QUJD REU=", "ABC"), ("QUJDR!U=", "ABC"), ("QQ==QUJD", "A"), ("QUJDRA=", "ABC")] {
+        let r = wx_base64(text)
+        assert !r.whole && r.d == std.bytes.of_str(had)
+    }
+}

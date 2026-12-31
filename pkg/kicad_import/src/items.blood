@@ -185,6 +185,8 @@ pub struct Foot {
     path: str = "", sheet: str = "", sheet_file: str = "", smd: bool = false, through: bool = false, board_only: bool = false, listed: bool = false
     drawn: Vec<Drawn> = [], texts: Vec<Words> = [], images: Vec<RefImage> = [], pads: Vec<Pad> = [], zones: Vec<Zone> = []
     shapes: Vec<Shape3> = [], files: Vec<(str, u64)> = [], stack: Vec<i64> = [], turned_over: bool = false
+    /// What was said of pictures in it that cannot be read.
+    refused: Vec<str> = []
     own_frame: bool = false, baked: bool = false, about: str = "", more: Vec<(str, Words)> = [], groups: Vec<Group> = [], ties: Vec<str> = [], stamp: u64 = 0
     /// Whether KiCad follows the arcs of its outlines in the footprint's own coordinates, and not in the board's.
     arcs_at_home: bool = false

@@ -402,6 +402,8 @@ struct JpegFacts {
     /// Dots across and down, for an inch (1), a centimetre (2) or nothing named (0).
     dots: (u64, u64)
     unit: u8
+    /// Whether it says so in the part that JFIF has for it.
+    jfif: bool = false
 }
 
 fn jpeg_facts(d: [u8]) -> Option<JpegFacts> {
@@ -418,6 +420,7 @@ fn jpeg_facts(d: [u8]) -> Option<JpegFacts> {
         let b = d[(i + 4)..(i + 2 + n)]
         if mark == 0xE0 && b.len() >= 14 && b[0] == 'J' && b[1] == 'F' && b[2] == 'I' && b[3] == 'F' && b[4] == 0 {
             out.unit = b[7]
+            out.jfif = true
             out.dots = (jpeg_pair(b, 8), jpeg_pair(b, 10))
         }
         if mark >= 0xC0 && mark <= 0xCF && mark != 0xC4 && mark != 0xC8 && mark != 0xCC {
@@ -430,6 +433,9 @@ fn jpeg_facts(d: [u8]) -> Option<JpegFacts> {
     }
     .None
 }
+
+/// The unit and the dots that wxWidgets writes to a file it makes of this one. Dots without a unit are for an inch to it.
+fn JpegFacts.density(f: JpegFacts) -> (u64, u64, u64) { if f.jfif { (if f.unit == 0 { 1 } else { f.unit.to_u64() }, f.dots.0, f.dots.1) } else { (0, 1, 1) } }
 
 /// The dots per inch KiCad takes a JPEG to have.
 fn JpegFacts.ppi(f: JpegFacts) -> i64 {

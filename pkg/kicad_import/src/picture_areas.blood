@@ -2,29 +2,32 @@ namespace kicad_import
 
 // A bitmap inside a symbol, which KiCad turns into areas of one color each (ConvertImageToLibShapes).
 
-/// What wxWidgets loads of a picture that a file says is of this kind; nothing when it does not load it.
-fn picture_of_kind(kind: str, file: Vec<u8>) -> Option<kicad_plot.Pixels> fails { Broken } {
-    let starts: Vec<u8> = match kind {
-        "image/png" => [137, 80, 78, 71],
-        "image/jpeg" => [255, 216],
-        "image/x-bmp" => ['B', 'M'],
-        // These are not the names that wxWidgets has for them.
-        "image/jpg" | "image/bmp" => { return .None },
-        _ => fail broken(""),
-    }
-    if file.len() < 8 { return .None }
-    for i in 0..starts.len() { if file[i] != starts[i] { return .None } }
-    .Some((kicad_plot.read_loose(file) ?? fail broken("")).k)
+/// The areas of a picture of this size at `at`, with the axes of a sheet.
+fn picture_areas(kind: str, data: str, at: kicad_plot.P, wide: i64, high: i64, mut refused: Vec<str>) -> Vec<kicad_sexpr.Tree> fails { Broken } {
+    let file = wx_base64(data)
+    if !file.whole { return [] }
+    if kind == "image/png" && kicad_plot.picture_named(kind, file.d) is .None { png_refused(file.d, mut refused) }
+    areas_of_file(kind, file.d, at, wide, high)?
 }
 
-/// The areas of a picture of this size at `at`, with the axes of a sheet.
-fn picture_areas(kind: str, data: str, at: kicad_plot.P, wide: i64, high: i64) -> Vec<kicad_sexpr.Tree> fails { Broken } {
-    areas_of_file(kind, std.enc.base64_decode_vec(data, std.enc.Base64.Standard) catch { _ => fail broken("") }, at, wide, high)?
+/// KiCad passes on what libpng says of a PNG that it does not read, and says nothing of other kinds.
+fn png_refused(d: [u8], mut refused: Vec<str>) {
+    if d.len() < 4 || d[0] != 137 || d[1] != 'P' || d[2] != 'N' || d[3] != 'G' { return }
+    let said = kicad_plot.png_said(d, true)
+    if !said.is_empty() { refused.push("Warning: $said") }
+}
+
+/// Width, height and dots for an inch of a picture on a sheet. KiCad leaves out what it cannot read.
+fn sheet_facts(file: WxBytes, mut refused: Vec<str>) -> Option<(i64, i64, i64)> {
+    let f = pb_facts(file.d)
+    if f is .None { png_refused(file.d, mut refused) }
+    f
 }
 
 fn areas_of_file(kind: str, file: Vec<u8>, at: kicad_plot.P, wide: i64, high: i64) -> Vec<kicad_sexpr.Tree> fails { Broken } {
     let out: Vec<kicad_sexpr.Tree> = []
-    let k = picture_of_kind(kind, file)? ?? return out
+    // Of a picture that wxWidgets does not load, nothing is drawn.
+    let k = kicad_plot.picture_named(kind, file) ?? return out
     let dots = k.w * k.h
     if dots > 30000 {
         let less = std.f64.sqrt(30000.0 / dots.to_f64())
@@ -78,11 +81,18 @@ test "a bitmap in a symbol becomes one area for each color that touches" {
     assert (all[0].find("stroke") ?? fail broken("")).value("width", 0) == "-0.0001"
 }
 
-test "a picture under a wrong name is not drawn, and one of an unknown kind is left to KiCad" {
+test "a picture under a wrong name or of a kind that has none is not drawn" {
     let data = areas_sample(1, 1, [1, 2, 3], [])
     assert areas_of_file("image/jpeg", data.clone(), pt(0, 0), 10, 10)?.is_empty()
     assert areas_of_file("image/bmp", data.clone(), pt(0, 0), 10, 10)?.is_empty()
-    assert (try areas_of_file("image/gif", data.clone(), pt(0, 0), 10, 10)).is_err()
+    assert areas_of_file("image/gif", data.clone(), pt(0, 0), 10, 10)?.is_empty()
+    assert areas_of_file("image/unheard", data.clone(), pt(0, 0), 10, 10)?.is_empty()
+    assert areas_of_file("image/png", data[0..data.len() - 20].to_vec(), pt(0, 0), 10, 10)?.is_empty()
+    let refused: Vec<str> = []
+    assert picture_areas("image/png", "no picture!", pt(0, 0), 10, 10, mut refused)?.is_empty() && refused.is_empty()
+    assert picture_areas("image/png", "iVBORw0KGgoAAAANSUhEUgAA", pt(0, 0), 10, 10, mut refused)?.is_empty() && refused == ["Warning: IHDR: CRC error"]
+    let gif = "R0lGODdhAwACAIIAAPr6+gDIAGRueAkIB/8AAAAA/wAAAAAAACwAAAAAAwACAAAICQAJBCgwQACAgAA7"
+    assert picture_areas("image/gif", gif, pt(0, 0), 30, 20, mut refused)?.len() == 6
 }
 
 test "how opaque a color is has ten digits that count" {

@@ -251,9 +251,12 @@ fn Foot.raster_obj(mut f: Foot, layer: i64, x: f64, y: f64, wide: f64, high: f64
     let mime = meta.clone()
     if (try meta.find(";")).ok() is .Some(semi) { mime = meta[0..semi].clone() }
     if mime.is_empty() || b64.is_empty() || mime == "image/svg+xml" { return }
-    let raw = pro_decode_base64(b64)
-    if raw.is_empty() { return }
-    let .Some(pic) = kicad_plot.read_loose(raw) else { return }
+    let file = wx_base64(b64)
+    let raw = file.d.clone()
+    let .Some(pic) = kicad_plot.read_loose(raw) else {
+        png_refused(raw, mut f.refused)
+        return
+    }
     if pic.k.w == 0 || pic.k.h == 0 { return }
     let dpi: i64 = if kicad_plot.png_facts(pic.said) is .Some(pf) { pf.2 } else { 300 }
     let ppi = if dpi > 0 { dpi.to_f64() } else { 300.0 }
@@ -266,8 +269,8 @@ fn Foot.raster_obj(mut f: Foot, layer: i64, x: f64, y: f64, wide: f64, high: f64
     if angle != 0.0 { kcenter = kicad_plot.spin_about(kcenter, kstart, angle) }
     if mirror {
         kcenter = pt(2 * kstart.x - kcenter.x, kcenter.y)
-        raw = kicad_plot.picture_file(kicad_plot.turned_over(move pic, true, false))
     }
+    if mirror || !file.whole { raw = kicad_plot.picture_file(kicad_plot.turned_over(move pic, mirror, false)) }
     f.images.push(RefImage { at: kcenter, layer, angle: turned(angle), scale, data: pro_encode_base64(raw) })
 }
 
@@ -535,6 +538,7 @@ fn Pro.finish(mut p: Pro, all: Foot) -> Board fails { Broken } {
     b.drawn = all.drawn.clone()
     b.words = all.texts.clone()
     b.images = all.images.clone()
+    for t in all.refused { b.said.push(t.clone()) }
     b.groups = all.groups.clone()
     join_shapes(mut b.drawn, EDGE, 1500000)
     b.dru = p.spacing.text()

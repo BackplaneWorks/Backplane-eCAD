@@ -152,6 +152,30 @@ z('v3_fp_raster.epro2', ('project2.json', '{}'), ('x.epru',
     comp3('c1', 200, -200, 0, 1, 'dr1', 'U1') + comp3('c2', 500, -200, 90, 1, 'dr1', 'U2') +
     comp3('c3', 200, -500, 0, 2, 'dr1', 'U3') + comp3('c4', 500, -500, 45, 2, 'dr1', 'U4'))))
 
+def pictures():
+    """One picture of each kind that KiCad reads, some cut off, and some in a text that is not right."""
+    import base64
+    keep = sys.argv; sys.argv = [keep[0], KICAD]; os.environ.setdefault('KICAD_CLI', KICAD); sys.path.insert(0, HERE)
+    import pictures_diff
+    sys.argv = keep
+    every = pictures_diff.pictures(); code = lambda b: base64.b64encode(b).decode()
+    out = {n: ('image/' + k, code(every[n])) for n, k in [('gif', 'gif'), ('gif-clear', 'gif'), ('tiff-tiff_lzw', 'tiff'), ('pcx', 'pcx'), ('ppm', 'pnm'), ('tga-24', 'tga'), ('xpm', 'xpm'), ('ico', 'x-ico'), ('cur', 'x-cur'), ('ani', 'x-ani'), ('bmp-24', 'x-bmp')]}
+    png, jpg = base64.b64decode(_PNG_B64), base64.b64decode(_JPG_B64)
+    out.update({'png_cut': ('image/png', code(png[:-30])), 'png_hurt': ('image/png', code(png[:50] + b'x' + png[51:])), 'png_as_jpeg': ('image/jpeg', _PNG_B64), 'words': ('image/png', 'aGVsbG8='), 'unheard': ('image/unheard', _PNG_B64),
+        'text_open': ('image/png', _PNG_B64.rstrip('=')), 'text_more': ('image/jpeg', _JPG_B64 + '='), 'text_odd': ('image/png', _PNG_B64[:41] + '!' + _PNG_B64[41:]), 'text_lines': ('image/png', _PNG_B64[:40] + '\n' + _PNG_B64[40:])})
+    return out
+for _n, (_k, _d) in pictures().items():
+    _u = f'data:{_k};base64,{_d}'
+    z(f'v2_kind_{_n}.epro', ('project.json', json.dumps({'pcbs': {'p1': 'Board1'}, 'footprints': {}, 'devices': {}})), ('BLOB/b1.eblob', lines([['BLOB', 'img1', _k, _u]])),
+      ('PCB/p1.epcb', lines([['DOCTYPE', 'PCB', '1.8'], ['HEAD', {'originX': 0, 'originY': 0, 'version': '1.8'}]] + [['LAYER', n, name, name, 3, '#ff0000', on, '#ff0000', on] for n, name, on in LAYERS]
+        + [['POLY', 'edge', 0, '', 11, 10, BOX, 0]] + [['OBJ', f'e{i}', 0, 3, 0, 100 + 500 * i, 200, 400, 200, a, m, 'blob:img1', 0] for i, (a, m) in enumerate([(0, 0), (90, 1)])])))
+    _o = [(f'o{i}', a, m) for i, (a, m) in enumerate([(0, False), (30, True)])]
+    z(f'v3_kind_{_n}.epro2', ('project2.json', '{}'), ('x.epru', doc3('BLOB', 'b1', [('BLOB', 'img1', {'content': _u})])
+      + doc3('FOOTPRINT', 'fr1', [('META', 'META', {'title': 'FR1'}), pad3('1', 0, 0, 0, ['RECT', 40, 40, 0])] + [('OBJ', i, {'layerId': 3, 'startX': 10, 'startY': 20, 'width': 100, 'height': 80, 'angle': a, 'mirror': m, 'path': 'blob:img1'}) for i, a, m in _o])
+      + doc3('DEVICE', 'dr1', [('META', 'META', {'title': 'dr1', 'attributes': {'Footprint': 'fr1'}})])
+      + doc3('PCB', 'b1', layers3() + EDGE3 + comp3('c1', 200, -200, 0, 1, 'dr1', 'U1') + comp3('c2', 500, -500, 45, 2, 'dr1', 'U2')
+        + [('OBJ', 'b' + i, {'layerId': 3, 'startX': 900, 'startY': 200, 'width': 400, 'height': 200, 'angle': a, 'mirror': m, 'path': 'blob:img1'}) for i, a, m in _o])))
+
 
 def load(cli, file, side):
     n = os.path.basename(file).rsplit('.', 1)[0]; d = f'{ROOT}/{side}/{n}'; os.makedirs(d, exist_ok=True)

@@ -89,9 +89,11 @@ fn OraPens.picture(mut pens: OraPens, p: OraPrim, ori: i64, mut sh: SchSheet) fa
     if w < 2 || h < 2 || p.image.is_empty() { return }
     // What it is as a file, or as drawn from a metafile.
     let file = ora_own_picture(p.image)
+    if !file.is_empty() && pb_facts(file).is_none() { file = [] }
     let drawn: Option<kicad_plot.LoosePicture> = .None
     let head = little(p.image, 0, 4)
     if file.is_empty() && p.image.len() >= 40 && head >= 40 && head <= 200 { file = dib_file(p.image) ?? file }
+    if !file.is_empty() && pb_facts(file).is_none() { file = [] }
     if file.is_empty() {
         let object = ora_object(p.image)
         if !object.is_empty() { if pb_picture_in(open_compound(object) catch { _ => fail broken("") }) is .Some((kind, data)) {
@@ -104,6 +106,7 @@ fn OraPens.picture(mut pens: OraPens, p: OraPrim, ori: i64, mut sh: SchSheet) fa
                 if k.is_none() { k = wmf_picture(data, most_w, most_h, pens.letters, shape)? }
                 if move k is .Some(k) { drawn = .Some(kicad_plot.LoosePicture { k, said: [] }) }
             } else { file = if kind == "dib" { dib_file(data) ?? file } else { data } }
+            if !file.is_empty() && pb_facts(file).is_none() { file = [] }
         } }
     }
     if file.is_empty() && drawn.is_none() {

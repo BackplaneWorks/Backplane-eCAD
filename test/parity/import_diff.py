@@ -3,7 +3,8 @@
 
   import_diff.py OURS.kicad_pcb KICAD.kicad_pcb [--order] [--show N]
 
-Set KICAD_IMPORT_COMPARE_11=1 for the 20261217 KiCad 11 oracle. It checks both file headers separately.
+Set KICAD_IMPORT_COMPARE_11=1 for the 20261217 KiCad 11 oracle. It checks both file headers separately,
+and leaves out the settings of rule areas that KiCad 11 no longer writes.
 Ids are new on every import, so they do not count, nor does the packing of the files kept in the board (their checksums do).
 Items are matched as sets; --order also wants the same order. Beside each board, the footprint library made with it and its
 table are compared too. Exit code 0 when all is the same, 1 when not.
@@ -59,6 +60,15 @@ def label(t):
     return name
 
 
+def as_11_writes(t):
+    """`t` without the settings of a rule area that only count for copper: KiCad writes them up to 10.99, KiCad 11 does not."""
+    if isinstance(t, str):
+        return t
+    if t and t[0] == "zone" and any(x[0] == "keepout" for x in t[1:]):
+        t = [x for x in t if x[0] not in ("priority", "attr", "connect_pads", "min_thickness", "fill")]
+    return [as_11_writes(x) for x in t]
+
+
 def compare(ours, theirs, where, show, order, root=True):
     """Prints what differs and returns how many items do."""
     if os.environ.get("KICAD_IMPORT_COMPARE_11") == "1" and root:
@@ -67,7 +77,7 @@ def compare(ours, theirs, where, show, order, root=True):
             if metadata != [["version", version], ["generator_version", generator]]:
                 print(f"{where}: unexpected file header {metadata!r}")
                 return 1
-        ours = [x for x in ours if not isinstance(x, list) or x[0] not in ("version", "generator_version")]
+        ours = [as_11_writes(x) for x in ours if not isinstance(x, list) or x[0] not in ("version", "generator_version")]
         theirs = [x for x in theirs if not isinstance(x, list) or x[0] not in ("version", "generator_version")]
     a = [x for x in ours if isinstance(x, list) and plain(x)]
     b = [x for x in theirs if isinstance(x, list) and plain(x)]

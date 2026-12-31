@@ -3,10 +3,9 @@
 
     sch_easyeda_pictures.py path/to/kicad_cli
 
-Makes 84 files from the projects in KiCad's tests: 21 with bitmaps on a sheet, turned and mirrored every way, and 63
-with bitmaps inside symbols, in EasyEDA Standard and Pro v2 and v3. KEEP a folder to keep
-the files in. A GIF and a cut-off PNG in each format are left
-to KiCad.
+Makes files from the projects in KiCad's tests, with bitmaps on a sheet, turned and mirrored every way, and with bitmaps
+inside symbols, in EasyEDA Standard and Pro v2 and v3: every kind of picture that KiCad reads, some cut off, and some in
+a text that is not right. KEEP a folder to keep the files in.
 """
 import base64, importlib.util, io, itertools, json, os, random, sys, tempfile, zipfile
 from pathlib import Path
@@ -18,6 +17,21 @@ Q = Path(os.environ.get("KICAD_QA", Path(__file__).resolve().parents[2] / ".ref/
 spec = importlib.util.spec_from_file_location("sch_easyedapro_cases", HERE / "sch_easyedapro_cases.py")
 cases = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(cases)
+
+
+def more():
+    """One small picture of each kind, from the pictures that are compared by themselves."""
+    os.environ.setdefault("KICAD_CLI", "kicad-cli"); keep = sys.argv; sys.argv = [keep[0], keep[1]]
+    sys.path.insert(0, str(HERE))
+    import pictures_diff
+    sys.argv = keep
+    return pictures_diff.pictures()
+
+
+MORE = more()
+# Names in those pictures, and what wxWidgets calls the kind.
+SEEN = [("gif", "gif"), ("gif-clear", "gif"), ("gif-laced", "gif"), ("tiff-tiff_lzw", "tiff"), ("tiff-see-1", "tiff"), ("pcx", "pcx"), ("ppm", "pnm"), ("tga-24", "tga"),
+        ("xpm", "xpm"), ("ico", "x-ico"), ("cur", "x-cur"), ("ani", "x-ani"), ("iff", "x-iff"), ("bmp-24", "x-bmp")]
 
 
 def find(o):
@@ -37,6 +51,10 @@ def on_sheets(out):
     def data(mode,kind="PNG",dpi=150,**k):
         b=io.BytesIO(); px(mode,**k).save(b,kind,**({"dpi":(dpi,dpi)} if dpi else {})); return base64.b64encode(b.getvalue()).decode()
     PICS={"rgb":("png",data("RGB")),"rgba":("png",data("RGBA")),"grey":("png",data("L")),"pal":("png",data("P")),"nodpi":("png",data("RGB",dpi=0)),"jpg":("jpeg",data("RGB","JPEG",w=24,h=16)),"bit":("png",data("1"))}
+    pic=lambda n,k:(k,base64.b64encode(MORE[n]).decode())
+    PICS.update({n:pic(n,k) for n,k in SEEN})
+    PICS["jpg-cut"]=("jpeg",base64.b64encode(base64.b64decode(data("RGB","JPEG",w=24,h=16))[:-60]).decode()); PICS["png-cut"]=("png",base64.b64encode(base64.b64decode(data("RGB"))[:-40]).decode()); PICS["words"]=("png","aGVsbG8=")
+    d=PICS["rgb"][1]; PICS["text-open"]=("png",d.rstrip("=")); PICS["text-lines"]=("png",d[:40]+"\n"+d[40:]); PICS["text-odd"]=("png",d[:41]+"!"+d[41:]); PICS["text-more"]=("png",data("RGBA")+"=")
     STEPS=["","rotate(90,400,300)","rotate(180,400,300)","rotate(270,400,300)"]
     FLIP=["","scale(-1,1)","scale(1,-1)","scale(-1,-1)"]
     easy=json.load(open(Q/"eeschema/io/easyeda/easy_sdr_coax_power_supply.json"))
@@ -90,6 +108,8 @@ def in_symbols(out):
     P["jpg"]=("image/jpeg",art(24,16,"RGB","JPEG")); P["jpgname"]=("image/jpg",art(24,16,"RGB","JPEG")); P["lie"]=("image/jpeg",art(9,6,"RGB")); P["lie2"]=("image/png",art(24,16,"RGB","JPEG"))
     P["bmp"]=("image/bmp",art(9,6,"RGB","BMP")); P["gif"]=("image/gif",art(9,6,"RGB","GIF")); P["xbmp"]=("image/x-bmp",art(9,6,"RGB","BMP"))
     P["mid"]=("image/png",art(150,120,"RGBA")); P["half"]=("image/png",art(400,300,"RGBA")); P["half3"]=("image/png",art(400,300,"RGB")); P["big"]=("image/png",art(350,250,"RGBA")); P["big3"]=("image/png",art(517,211,"RGB"))
+    for n,k in SEEN: P["kind_"+n]=("image/"+k,base64.b64encode(MORE[n]).decode())
+    P["jpgcut"]=("image/jpeg",art(24,16,"RGB","JPEG")[:-84]); P["unheard"]=("image/unheard",art(9,6,"RGB")); d=art(9,6,"RGB"); P["text_open"]=("image/png",d.rstrip("=")); P["text_odd"]=("image/png",d[:41]+"!"+d[41:]); P["text_space"]=("image/png",d[:40]+" "+d[40:])
     P["cut"]=("image/png",art(9,6,"RGB")[:60]); P["words"]=("image/png","aGVsbG8=")
     SIZE=[(70,40),(0.3,0.2),(-30,20)]
     easy=json.load(open(Q/"eeschema/io/easyeda/easy_sdr_coax_power_supply.json"))

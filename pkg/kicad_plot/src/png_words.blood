@@ -1,0 +1,170 @@
+/// What libpng says of a PNG file that it does not read, which KiCad passes on.
+namespace kicad_plot
+
+/// A part's name as libpng shows it: what is no letter as two digits.
+priv fn part_name(d: [u8], i: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for k in 0..4 {
+        let c = d[i + k]
+        if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' { out.push_byte(c) } else {
+            let digits = "0123456789ABCDEF"
+            out.push_str("[")
+            out.push_byte(digits.byte((c >> 4).to_u64()))
+            out.push_byte(digits.byte((c & 15).to_u64()))
+            out.push_str("]")
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// The size of the rows of each pass, with the byte for the filter, and how many there are.
+priv fn png_rows(w: u64, h: u64, bits: u64, laced: bool) -> Vec<(u64, u64)> {
+    let passes: Vec<[u64; 4]> = if laced { [[0, 0, 8, 8], [4, 0, 8, 8], [0, 4, 4, 8], [2, 0, 4, 4], [0, 2, 2, 4], [1, 0, 2, 2], [0, 1, 1, 2]] } else { [[0, 0, 1, 1]] }
+    let out: Vec<(u64, u64)> = []
+    for p in passes { if w > p[0] && h > p[1] { out.push((((w - p[0] + p[2] - 1) / p[2] * bits + 7) / 8 + 1, (h - p[1] + p[3] - 1) / p[3])) } }
+    out
+}
+
+/// Whether the head has a size and a kind that go together.
+priv fn good_head(b: [u8]) -> bool {
+    let (w, h, depth, kind) = (png_be32(b, 0), png_be32(b, 4), b[8], b[9])
+    if w == 0 || h == 0 || w > 1000000 || h > 1000000 || b[10] != 0 || b[11] != 0 || b[12] > 1 { return false }
+    match kind {
+        0 => depth is 1 | 2 | 4 | 8 | 16,
+        3 => depth is 1 | 2 | 4 | 8,
+        2 | 4 | 6 => depth is 8 | 16,
+        _ => false,
+    }
+}
+
+/// Why libpng gives up on a file that starts as a PNG does, or nothing. Behind its end there are zeros. `deep`: the pixels are
+/// unpacked as well.
+pub fn png_said(d: [u8], deep: bool) -> str {
+    let f = d.to_vec()
+    if f.len() < 8 { filled_up(mut f, 8) }
+    if png_be32(f, 0) != 0x89504E47 { return "Not a PNG file" }
+    if png_be32(f, 4) != 0x0D0A1A0A { return "PNG file corrupted by ASCII conversion" }
+    let head: Vec<u8> = []
+    let listed = false
+    let packed = std.bytes.Bytes.new()
+    // 0 before the pixels, 1 within them, 2 behind.
+    let stage: u64 = 0
+    let i: u64 = 8
+    loop {
+        if i + 8 > f.len() { filled_up(mut f, i + 8) }
+        let n = png_be32(f, i)
+        let name = png_be32(f, i + 4)
+        let known = part_name(f, i + 4)
+        let odd = if n >= 0x80000000 { "$known: bad header (invalid length)" } else if known.len() != 4 || f[i + 6] >= 'a' { "$known: bad header (invalid type)" } else { "" }
+        if stage == 1 && (name != 0x49444154 || !odd.is_empty()) {
+            stage = 2
+            if deep {
+                let said = pixels_said(head, packed.view_of(), if odd.is_empty() { "Not enough image data" } else { odd })
+                if !said.is_empty() { return said }
+            }
+        }
+        if !odd.is_empty() { return odd }
+        // What is missing of a part cannot be right, so that not all of it has to be made up.
+        let short = i + 12 + n > f.len()
+        if short { filled_up(mut f, std.num.min(i + 12 + n, f.len() + 100000)) }
+        let end = std.num.min(i + 8 + n, f.len() - 4)
+        let good = end == i + 8 + n && std.hash.crc32(f[i + 4..end]).to_u64() == png_be32(f, end)
+        let needed = f[i + 4] < 'a'
+        if name == 0x49484452 {
+            if !head.is_empty() { return "IHDR: out of place" }
+            if n != 13 { return if n < 13 { "IHDR: too short" } else { "IHDR: too long" } }
+            if !good { return "IHDR: CRC error" }
+            head = f[i + 8..i + 21].to_vec()
+            if !good_head(head) { return "Invalid IHDR data" }
+        } else if name == 0x49444154 {
+            if head.is_empty() { return "Missing IHDR before IDAT" }
+            if head[9] == 3 && !listed { return "Missing PLTE before IDAT" }
+            if stage == 0 { stage = 1 }
+            if stage == 1 && deep { packed.push_bytes(f[i + 8..end]) }
+            if !good {
+                let said = if stage == 1 && deep { pixels_said(head, packed.view_of(), "IDAT: CRC error") } else { "" }
+                return if said.is_empty() { "IDAT: CRC error" } else { said }
+            }
+        } else if name == 0x504C5445 {
+            if head.is_empty() { return "PLTE: missing IHDR" }
+            if head[9] == 3 {
+                if listed { return "PLTE: duplicate" }
+                if stage > 0 { return "PLTE: out of place" }
+                if n > 768 || n % 3 != 0 { return "PLTE: invalid" }
+                if !good { return "PLTE: CRC error" }
+                listed = true
+            }
+        } else if name == 0x49454E44 {
+            if head.is_empty() { return "IEND: missing IHDR" }
+            if stage == 0 { return "IEND: out of place" }
+            return if good { "" } else { "IEND: CRC error" }
+        } else if needed { return if good { "$known: unhandled critical chunk" } else { "$known: CRC error" } }
+        i += 12 + n
+    }
+}
+
+/// Why the pixels cannot be had, or nothing. `short`: what is said where the data stops too early.
+priv fn pixels_said(head: [u8], packed: [u8], short: str) -> str {
+    let each: u64 = match head[9] { 2 => 3, 4 => 2, 6 => 4, _ => 1 }
+    let rows = png_rows(png_be32(head, 0), png_be32(head, 4), each * head[8].to_u64(), head[12] == 1)
+    let want: u64 = 0
+    for (n, many) in rows { want += n * many }
+    let r = inflate_told(packed, want)
+    let at: u64 = 0
+    for (n, many) in rows {
+        for _ in 0..many {
+            if at + n > r.out.len() { break }
+            if r.out[at] > 4 { return "bad adaptive filter value" }
+            at += n
+        }
+    }
+    if !r.why.is_empty() { return "IDAT: ${r.why}" }
+    if r.over.is_some() { return "" }
+    if !r.ended { return short.clone() }
+    if r.out.len() < want { "Not enough image data" } else { "" }
+}
+
+priv fn put_part(mut out: Vec<u8>, name: str, body: [u8], hurt: bool) {
+    let b = std.bytes.Bytes.new()
+    push_chunk(mut b, name, body)
+    for v in b.view_of() { out.push(v) }
+    if hurt { let k = out.len() - 1; out[k] = out[k] ^ 1 }
+}
+
+priv fn png_of_parts(parts: Vec<(str, Vec<u8>, bool)>) -> Vec<u8> {
+    let out: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10]
+    for (name, body, hurt) in parts { put_part(mut out, name, body, hurt) }
+    out
+}
+
+test "a PNG that libpng gives up on has its words for that" {
+    let start: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10]
+    let head: Vec<u8> = [0, 0, 0, 2, 0, 0, 0, 2, 8, 2, 0, 0, 0]
+    let rows: Vec<u8> = [0, 1, 2, 3, 4, 5, 6, 0, 7, 8, 9, 10, 11, 12]
+    let packed = zlib_pack(rows, 4096, 15, false).view_of().to_vec()
+    let whole = png_of_parts([("IHDR", head.clone(), false), ("IDAT", packed.clone(), false), ("IEND", [], false)])
+    assert png_said(whole, true) == "" && png_said(whole, false) == ""
+    assert png_said(start, true) == "[00][00][00][00]: bad header (invalid type)"
+    assert png_said([137, 80, 78, 71, 10, 26, 10, 0], true) == "PNG file corrupted by ASCII conversion"
+    assert png_said(png_of_parts([("IHDR", head.clone(), true)]), true) == "IHDR: CRC error"
+    assert png_said(png_of_parts([("IHDR", head[0..12].to_vec(), false)]), true) == "IHDR: too short"
+    assert png_said(png_of_parts([("IDAT", packed.clone(), false)]), true) == "Missing IHDR before IDAT"
+    assert png_said(png_of_parts([("IHDR", head.clone(), false), ("IEND", [], false)]), true) == "IEND: out of place"
+    assert png_said(png_of_parts([("IHDR", head.clone(), false), ("IDAT", packed.clone(), true)]), true) == "IDAT: CRC error"
+    assert png_said(png_of_parts([("IHDR", head.clone(), false), ("ABCD", [], false)]), true) == "ABCD: unhandled critical chunk"
+    // A list that is not needed may be damaged.
+    let extra = png_of_parts([("IHDR", head.clone(), false), ("PLTE", [1, 2, 3], true), ("IDAT", packed.clone(), false), ("IEND", [], false)])
+    assert png_said(extra, true) == "" && whole_png(extra).is_some()
+    let half = packed[0..packed.len() - 4].to_vec()
+    assert png_said(png_of_parts([("IHDR", head.clone(), false), ("IDAT", half, false), ("IEND", [], false)]), true) == "Not enough image data"
+    let wrong = packed.clone()
+    wrong[packed.len() - 1] = wrong[packed.len() - 1] ^ 1
+    let hurt = png_of_parts([("IHDR", head.clone(), false), ("IDAT", wrong, false), ("IEND", [], false)])
+    assert png_said(hurt, true) == "IDAT: incorrect data check" && png_said(hurt, false) == ""
+    let filter = rows.clone()
+    filter[7] = 5
+    let odd = zlib_pack(filter, 4096, 15, false).view_of().to_vec()
+    assert png_said(png_of_parts([("IHDR", head.clone(), false), ("IDAT", odd, false), ("IEND", [], false)]), true) == "bad adaptive filter value"
+    head[8] = 3
+    assert png_said(png_of_parts([("IHDR", head.clone(), false)]), true) == "Invalid IHDR data"
+}

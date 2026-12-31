@@ -17,7 +17,7 @@ struct GsComp {
     top: i64 = 0
     after: u64 = 0
 }
-struct GsRow { k: str, n: Vec<i64>, text: str = "", extra: str = "", ptype: str = "passive", top: i64 = 0, data: Vec<u8> = [] }
+struct GsRow { k: str, n: Vec<i64>, text: str = "", extra: str = "", ptype: str = "passive", top: i64 = 0, data: Vec<u8> = [], alone: bool = false }
 @derive(Copy)
 struct GsLine { a: kicad_plot.P, b: kicad_plot.P, dir: i64 = 0, at: u64 = 0 }
 
@@ -330,7 +330,7 @@ fn gs_top(lines: [str]) -> i64 fails { Broken } {
 }
 
 /// What is on a sheet. Each thing knows how high the sheet was for KiCad when it came to it: a tall picture changes that.
-fn gs_rows(path: str, lines: [str]) -> (Vec<GsRow>, Vec<GsComp>, i64) needs { std.sys.Fs } fails { Broken } {
+fn gs_rows(path: str, lines: [str], mut refused: Vec<str>) -> (Vec<GsRow>, Vec<GsComp>, i64) needs { std.sys.Fs } fails { Broken } {
     let top = gs_top(lines)?
     let first = trax_words(lines[0])
     let date = gs_long(first[1]).0 ?? 0
@@ -376,16 +376,18 @@ fn gs_rows(path: str, lines: [str]) -> (Vec<GsRow>, Vec<GsComp>, i64) needs { st
                     code.push(part)
                 }
             }
-            let raw: Vec<u8> = if !code.is_empty() {
-                std.enc.base64_decode_vec(code, std.enc.Base64.Standard) catch { _ => continue }
+            let alone = code.is_empty()
+            let raw: Vec<u8> = if !alone {
+                let file = wx_base64(code)
+                if file.whole { file.d } else { [] }
             } else if !name.is_empty() && !path.is_empty() {
                 std.sys.Fs.read(if name.starts_with("/") { name } else { gs_path_join(gs_path_parent(path), name) }) catch { _ => continue }
             } else { continue }
             if raw.is_empty() { continue }
-            // Whether it is a picture at all is KiCad's to say, and what one of another kind looks like.
-            let _ = pb_facts(raw) ?? fail broken("")
+            // KiCad leaves out what is no picture.
+            if pb_facts(raw, alone) is .None { png_refused(raw, mut refused); continue }
             let high = n[2] + n[4]
-            rows.push(GsRow { k: "G", n, data: raw, top })
+            rows.push(GsRow { k: "G", n, data: raw, alone, top })
             top = std.num.max(top, high)
             continue
         }
@@ -932,9 +934,9 @@ fn GsSheet.draw(mut s: GsSheet, row: GsRow) fails { Broken } {
     let b = pt(n[3] * 254, (top - n[4]) * 254)
     if k == "G" {
         let raw = row.data.clone()
-        let f = pb_facts(raw) ?? fail broken("")
+        let f = pb_facts(raw, row.alone) ?? fail broken("")
         if f.0 <= 0 || f.1 <= 0 { fail broken("") }
-        if n[6] != 0 { raw = kicad_plot.picture_file(kicad_plot.turned_over(kicad_plot.read_loose(raw) ?? fail broken(""), true, false)) }
+        if n[6] != 0 { raw = kicad_plot.picture_file(kicad_plot.turned_over(kicad_plot.read_loose(raw, row.alone) ?? fail broken(""), true, false)) }
         let wide = nearest(f.0.to_f64() * (254000.0 / f.2.to_f64()))
         let tall = nearest(f.1.to_f64() * (254000.0 / f.2.to_f64()))
         let by = (n[3] * 254).to_f64() / wide.to_f64()
@@ -1075,7 +1077,7 @@ fn GsSheet.fit(mut s: GsSheet, looks: Map<str, kicad_sexpr.Tree>) -> Vec<u64> fa
 
 /// Reads the sheet at `path` and those below it. `paths` are the symbols the sheet above knew of.
 fn gs_read_sheet(path: str, lines: [str], paths: Map<str, str>, stack: Set<str>, file: str, nick: str, mut d: SchDesign) needs { std.sys.Fs } fails { Broken } {
-    let (rows, comps, top) = gs_rows(path, lines)?
+    let (rows, comps, top) = gs_rows(path, lines, mut d.said)?
     let g = GsShelf { paths: paths.clone(), read: Map.new(), facts: Map.new() }
     let s = GsSheet { boxes: Map.new(), before: Map.new(), ends: Map.new() }
     let next: u64 = 0

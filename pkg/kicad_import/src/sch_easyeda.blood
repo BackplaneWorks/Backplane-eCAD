@@ -77,7 +77,7 @@ fn es_unmarked(s: str) -> str {
 
 /// What KiCad says while it reads: the fonts it looks for, and its warnings.
 /// `open` has the outline fonts by which texts are measured, and `letters` those that vector pictures draw their texts with.
-pub struct EsHeard { pub fonts: Vec<str> = [], pub warned: Vec<str> = [], pub open: kicad_plot.Font = kicad_plot.Font.new(), pub letters: SvgFonts = SvgFonts {} }
+pub struct EsHeard { pub fonts: Vec<str> = [], pub warned: Vec<str> = [], pub refused: Vec<str> = [], pub open: kicad_plot.Font = kicad_plot.Font.new(), pub letters: SvgFonts = SvgFonts {} }
 
 fn EsHeard.font(mut h: EsHeard, name: str) -> str {
     if name.is_empty() { return "KiCad Font" }
@@ -310,7 +310,7 @@ fn es_graphic(a: [str], zero: Zero, mut heard: EsHeard) -> str fails { Broken } 
             let out = ""
             if es_picture(es_at(a, 10)?) is .Some((kind, data)) {
                 let at = zero.at(start.x, start.y)
-                let shapes = if kind == "image/svg+xml" { es_vectors(data, at, size, false, mut heard.letters)? } else { picture_areas(kind, data, at, mils_of(size.x), mils_of(size.y))? }
+                let shapes = if kind == "image/svg+xml" { es_vectors(data, at, size, false, mut heard.letters)? } else { picture_areas(kind, data, at, mils_of(size.x), mils_of(size.y), mut heard.refused)? }
                 for s in shapes { out.push(s.pretty()) }
             }
             out
@@ -533,17 +533,17 @@ fn es_reshaped(t: kicad_sexpr.Tree, steps: [EsStep]) -> kicad_sexpr.Tree {
 
 /// The file of a picture after `steps`, and its angle. KiCad mirrors the pixels as they lie in the file,
 /// which it then writes anew, and turns the angle the other way.
-fn es_posed(file: Vec<u8>, steps: [EsStep]) -> (Vec<u8>, u64) fails { Broken } {
-    let (turns, across, down, anew) = (0i64, false, false, false)
+fn es_posed(file: Vec<u8>, steps: [EsStep], anew: bool = false) -> (Vec<u8>, u64) fails { Broken } {
+    let (turns, across, down, made) = (0i64, false, false, anew)
     for s in steps {
         if s is .Turn(n, _) { turns -= n }
         if s is .Mirror(x, y) {
-            if x { across = !across; turns = -turns; anew = true }
-            if y { down = !down; turns = -turns; anew = true }
+            if x { across = !across; turns = -turns; made = true }
+            if y { down = !down; turns = -turns; made = true }
         }
     }
     let turn = ((turns % 4 + 4) % 4 * 90).to_u64()
-    if !anew { return (file.clone(), turn) }
+    if !made { return (file.clone(), turn) }
     (kicad_plot.picture_file(kicad_plot.turned_over(kicad_plot.read_loose(file) ?? fail broken(""), across, down)), turn)
 }
 
@@ -552,7 +552,8 @@ fn EsPage.picture(mut page: EsPage, a: [str], mut heard: EsHeard) fails { Broken
     let zero = es_sheet()
     let (start, size) = (es_pair(a, 1)?, es_pair(a, 3)?)
     let url = es_at(a, 6)?
-    let steps = es_steps(es_at(a, 9)?)?
+    // A line break in the data ends the row, and KiCad finds no steps behind it.
+    let steps = es_steps(if a.len() > 9 { a[9].clone() } else { "" })?
     // KiCad does not fetch what is elsewhere.
     let .Some((kind, data)) = es_picture(url) else { return }
     let at = zero.at(start.x, start.y)
@@ -569,12 +570,12 @@ fn EsPage.picture(mut page: EsPage, a: [str], mut heard: EsHeard) fails { Broken
         }
         return
     }
-    let file = std.enc.base64_decode_vec(data, std.enc.Base64.Standard) catch { _ => fail broken("") }
-    let f = pb_facts(file) ?? fail broken("")
+    let file = wx_base64(data)
+    let f = sheet_facts(file, mut heard.refused) ?? return
     if f.0 <= 0 || f.1 <= 0 || f.2 <= 0 { fail broken("") }
     let wide = nearest(f.0.to_f64() * (254000.0 / f.2.to_f64()))
     let center = pt(at.x + mils_of(size.x) / 2, at.y + mils_of(size.y) / 2)
-    let (drawn, turn) = es_posed(file, steps)?
+    let (drawn, turn) = es_posed(file.d, steps, !file.whole)?
     page.items.push(es_tree(image_item(es_stepped(center, steps), mils_of(size.x).to_f64() / wide.to_f64(), drawn, turn))?)
 }
 

@@ -94,13 +94,19 @@ fn first_listed(d: [u8]) -> Option<[u8; 3]> {
     .None
 }
 
-/// The file of a picture that every other part here can draw: a PNG or JPEG as it is, without damaged parts that it does
-/// not need, and a PNG made from any other. Nothing where KiCad finds no picture.
-pub fn picture_taken(file: [u8]) -> Option<Vec<u8>> {
-    // KiCad reads on in the memory that it took for the file, which is larger; nothing is there as a rule.
+/// A file as KiCad reads it: on in the memory that it took for the file, which is larger; nothing is there as a rule.
+/// Not so for a file `alone` on a disk, of which this only has to have a start.
+fn in_memory(file: [u8], alone: bool) -> Vec<u8> {
     let size = (file.len() + 2) / 3 * 3
     let d = file.to_vec()
-    filled_up(mut d, if size > 1024 { size + 1024 } else { 1024 })
+    filled_up(mut d, if alone { std.num.max(d.len(), 16) } else if size > 1024 { size + 1024 } else { 1024 })
+    d
+}
+
+/// The file of a picture that every other part here can draw: a PNG or JPEG as it is, without damaged parts that it does
+/// not need, and a PNG made from any other. Nothing where KiCad finds no picture.
+pub fn picture_taken(file: [u8], alone: bool = false) -> Option<Vec<u8>> {
+    let d = in_memory(file, alone)
     if is_jpeg(d) {
         let _ = read_jpeg(d, false) catch { _ => return .None }
         return .Some(if file.len() > 2 && file[file.len() - 1] == 0xD9 && file[file.len() - 2] == 255 { file.to_vec() } else { d })
@@ -117,13 +123,46 @@ pub fn picture_taken(file: [u8]) -> Option<Vec<u8>> {
     if read_iff(d) is .Some(p) { return .Some(p.saved()) }
     if le16(d, 0) == 0 && (d[2] is 1 | 2) && d[3] == 0 && le16(d, 4) > 0 {
         let f = Feed { d: d.clone(), at: 0 }
-        if f.icon() is .Some(made) { return .Some(made) }
+        if f.icon() is .Some(made) { return .Some(made.file.clone()) }
     }
     if read_webp_file(d) is .Some(p) { return .Some(p.saved()) }
-    if png_be32(d, 0) == 0x52494646 { if read_ani(d) is .Some(made) { return .Some(made) } }
+    if png_be32(d, 0) == 0x52494646 { if read_ani(d) is .Some(made) { return .Some(made.file.clone()) } }
     if read_tga(d) is .Some(p) { return .Some(p.saved()) }
     if read_xpm(d) is .Some(p) { return .Some(p.saved()) }
     .None
+}
+
+/// The dots of a picture that has to be of this kind, by the names wxWidgets has for them. Nothing for
+/// another name, and nothing is read behind the end of the file.
+pub fn picture_named(kind: str, d: [u8]) -> Option<Pixels> {
+    if d.len() < 4 { return .None }
+    let made: Option<Vec<u8>> = .None
+    let p: Option<Loaded> = .None
+    match kind {
+        "image/png" => { if png_be32(d, 0) == 0x89504E47 { made = taken_png(d) } }
+        "image/jpeg" => { if is_jpeg(d) { made = .Some(d.to_vec()) } }
+        "image/x-bmp" => {
+            let f = Feed { d: d.to_vec(), at: 0 }
+            if d[0] == 'B' && d[1] == 'M' { p = f.dib(true, false) }
+        }
+        "image/tiff" => { p = read_tiff(d) }
+        "image/gif" => { if d[0] == 'G' && d[1] == 'I' && d[2] == 'F' { p = read_gif(d) } }
+        "image/webp" => { p = read_webp_file(d) }
+        "image/pnm" => { p = read_pnm(d) }
+        "image/pcx" => { if d[0] == 10 { p = read_pcx(d) } }
+        "image/x-iff" => { p = read_iff(d) }
+        "image/x-ico" | "image/x-cur" => {
+            let f = Feed { d: d.to_vec(), at: 0 }
+            if d.len() > 6 && le16(d, 0) == 0 && le16(d, 2) == (if kind == "image/x-ico" { 1 } else { 2 }) && le16(d, 4) > 0 { return .Some((f.icon() ?? return .None).k.clone()) }
+        }
+        "image/x-ani" => { if png_be32(d, 0) == 0x52494646 { return .Some((read_ani(d) ?? return .None).k.clone()) } }
+        "image/tga" => { p = read_tga(d) }
+        "image/xpm" => { p = read_xpm(d) }
+        _ => { return .None }
+    }
+    if p is .Some(q) { return .Some(q.k.clone()) }
+    let file = made ?? return .None
+    .Some(read_png(file) catch { _ => return .None })
 }
 
 fn taken_png(d: [u8]) -> Option<Vec<u8>> {
@@ -146,7 +185,7 @@ fn taken_png(d: [u8]) -> Option<Vec<u8>> {
 
 /// A PNG without the parts it can do without and whose check sum is wrong; nothing when it needs one of those, or ends early.
 fn whole_png(d: [u8]) -> Option<Vec<u8>> {
-    if d.len() < 33 || png_be32(d, 4) != 0x0D0A1A0A || png_be32(d, 12) != 0x49484452 { return .None }
+    if d.len() < 33 || !png_said(d, false).is_empty() { return .None }
     let out = std.bytes.Bytes.new()
     out.push_bytes(d[0..8])
     let i: u64 = 8
@@ -155,8 +194,6 @@ fn whole_png(d: [u8]) -> Option<Vec<u8>> {
         let n = png_be32(d, i)
         if i + 12 + n > d.len() { return .None }
         let good = std.hash.crc32(d[i + 4..i + 8 + n]).to_u64() == png_be32(d, i + 8 + n)
-        // A name that starts with a capital says that the picture needs this part.
-        if !good && d[i + 4] < 'a' { return .None }
         if good { out.push_bytes(d[i..i + 12 + n]) }
         if png_be32(d, i + 4) == 0x49454E44 { break }
         i += 12 + n
@@ -575,8 +612,11 @@ fn read_tga(d: [u8]) -> Option<Loaded> {
     .Some(dotless(move k, mapped == 1, .None))
 }
 
+/// An icon as a file, and its dots with none taken out: where it is see-through, they have the colour for nothing.
+priv struct IconRead { k: Pixels, file: Vec<u8> }
+
 /// The best picture of an icon or cursor, as a file. The reader is left behind it.
-fn Feed.icon(mut f: Feed) -> Option<Vec<u8>> {
+fn Feed.icon(mut f: Feed) -> Option<IconRead> {
     let start = f.at
     let b = f.some(6)
     if f.ended { return .None }
@@ -600,18 +640,18 @@ fn Feed.icon(mut f: Feed) -> Option<Vec<u8>> {
         let part = f.d[f.at..f.d.len()].to_vec()
         let made = taken_png(part) ?? return .None
         f.at += png_length(part)
-        return .Some(made)
+        return .Some(IconRead { k: read_png(made) catch { _ => return .None }, file: made })
     }
     let p = f.dib(false, true) ?? return .None
-    .Some(p.saved())
+    .Some(IconRead { k: p.k.clone(), file: p.saved() })
 }
 
 /// wxANIDecoder: the first frame of a cursor that moves.
-fn read_ani(d: [u8]) -> Option<Vec<u8>> {
+fn read_ani(d: [u8]) -> Option<IconRead> {
     let f = Feed { d: d.to_vec(), at: 0 }
     let head = f.some(4)
     let size: Vec<u8> = [0, 0, 0, 0]
-    let pictures: Vec<Vec<u8>> = []
+    let pictures: Vec<IconRead> = []
     let count: u64 = 0
     let first: Option<u64> = .None
     while f.at < f.d.len() || !f.ended {

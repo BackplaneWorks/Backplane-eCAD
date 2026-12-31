@@ -74,8 +74,8 @@ fn PbFile.read_picture(mut p: PbFile, i: u64) fails { Broken } {
 }
 
 /// Width, height and dots for an inch of a picture that KiCad keeps as it is; nothing for what KiCad has to look at.
-fn pb_facts(d: [u8]) -> Option<(i64, i64, i64)> {
-    let p = kicad_plot.read_loose(d) ?? return .None
+fn pb_facts(d: [u8], alone: bool = false) -> Option<(i64, i64, i64)> {
+    let p = kicad_plot.read_loose(d, alone) ?? return .None
     let (_, _, dots, _) = kicad_plot.png_facts(p.said) ?? return .None
     .Some((p.k.w.to_i64(), p.k.h.to_i64(), dots))
 }
@@ -94,19 +94,17 @@ fn pb_drawn(q: PbPicture, letters: WmfLetters) -> Option<kicad_plot.LoosePicture
 /// The picture as an item of its sheet. One that is stretched keeps its file, one that is drawn or turned over gets a new one.
 fn PbBuild.picture(mut b: PbBuild, q: PbPicture) -> str fails { Broken } {
     let drawn: Option<kicad_plot.LoosePicture> = if q.kind == "wmf" { pb_drawn(q, b.letters)? } else { .None }
-    if q.kind.is_empty() || q.kind == "wmf" && drawn.is_none() {
+    let data = if q.kind == "dib" { dib_file(q.data) ?? [] } else { q.data.clone() }
+    let facts: Option<(i64, i64, i64)> = if q.kind == "bmp" || q.kind == "dib" { pb_facts(data) } else { .None }
+    if q.size.x <= 0 || q.size.y <= 0 || drawn.is_none() && facts.is_none() {
         if q.size.x > 0 && q.size.y > 0 { b.p.note(q.src, "embedded OLE image could not be rasterized and was skipped") } else { b.p.note(q.src, "embedded OLE image has a degenerate page box and was skipped") }
         return ""
-    }
-    let data = q.data.clone()
-    if q.kind == "dib" {
-        data = dib_file(data) ?? fail broken("")
     }
     let box = pt(pb_unit(q.size.x), pb_unit(q.size.y))
     if box.x <= 0 || box.y <= 0 { fail broken("") }
     let (w, dpi) = (0i64, 300i64)
     if drawn is .Some(p) { w = p.k.w.to_i64() } else {
-        let f = pb_facts(data) ?? fail broken("")
+        let f = facts ?? fail broken("")
         w = f.0
         dpi = f.2
         // KiCad stretches the picture to the shape of its box, but only one that is turned over is written anew.
