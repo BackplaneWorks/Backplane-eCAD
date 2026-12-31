@@ -123,6 +123,14 @@ test "a project library that is damaged partway gives what comes before the dama
         std.sys.Fs.write("/b.sch", std.bytes.of_str("$OLD_HEAD${old_part("mine:R", "R1", "5CD2AFB1", "")}$$EndSCHEMATC\n"))?
         let early = (old_schematic("/b.sch", none) catch { _ => none.clone() }).lookup("/b.sch") ?? ""
         assert early.contains("(symbol \"mine_R\"") && early.contains("(lib_id \":mine:R\")")
+        // A modern library which cannot be opened leaves every symbol to the cache.
+        let modern: Map<str, str> = Map.new()
+        modern.insert("mine", "/mine.kicad_sym")
+        for invalid in ["", "wrong format"] {
+            std.sys.Fs.write("/mine.kicad_sym", std.bytes.of_str(invalid))?
+            let cached = (old_schematic("/a.sch", modern) catch { _ => none.clone() }).lookup("/a.sch") ?? ""
+            for name in ["mine_R", "mine_Q", "mine_T"] { assert cached.contains("(symbol \"$name\"") }
+        }
         // A damaged cache is no cache.
         std.sys.Fs.write("/a-cache.lib", std.bytes.of_str("$head${lib_part("mine_R").replace("S -40 -100", "S -4x -100")}#End Library\n"))?
         let refused = false

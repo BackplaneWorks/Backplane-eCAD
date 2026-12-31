@@ -442,7 +442,10 @@ priv struct OldLibraries {
 priv fn OldLibraries.entries(mut o: OldLibraries, path: str) -> Option<Vec<eeschema.symbol_format.Entry>> needs { std.sys.Fs } fails { NoUpgrade } {
     if o.read.lookup(path) is .Some(all) { return .Some(all) }
     let src = legacy_text(std.sys.Fs.read(path) catch { _ => return .None })
-    let text = if !path.ends_with(".lib") { upgrade_symbols(src)? } else {
+    let text = if !path.ends_with(".lib") {
+        // An unreadable project library still permits lookup in the sheet's cache.
+        upgrade_symbols(src) catch { _ => return .None }
+    } else {
         let docs = legacy_text(std.sys.Fs.read("${path[0..path.len() - 4]}.dcm") ?? [])
         let (some, why, short) = legacy_library_until(src, docs)
         o.short.insert(path.clone(), short)
