@@ -10,7 +10,7 @@ pub struct LibraryHome {
     pub vars: Map<str, str>
 }
 
-priv struct TableRow { uri: str, disabled: bool }
+priv struct TableRow { uri: str, display: str, disabled: bool }
 
 /// The settings and data folders of one KiCad install.
 pub fn LibraryHome.new(config: str, stock: str) -> LibraryHome {
@@ -68,7 +68,14 @@ priv fn read_table(h: LibraryHome, path: str, project: str, depth: u64, mut out:
             continue
         }
         let name = s.value(i, "name")
-        if !out.contains(name) { out.insert(name, TableRow { uri, disabled: s.flag(i, "disabled", false) }) }
+        if !out.contains(name) {
+            // KiCad expands KIPRJMOD with native separators in diagnostics, leaving
+            // the suffix exactly as the table spells it. Keep lookup keys unchanged.
+            let display = if std.path.host_flavor() is .Windows && project.contains("/") {
+                h.path(s.value(i, "uri"), project.replace("/", "\\"))
+            } else { uri.clone() }
+            out.insert(name, TableRow { uri, display, disabled: s.flag(i, "disabled", false) })
+        }
     }
 }
 
@@ -357,12 +364,12 @@ priv fn find_symbol(
     if row.uri.ends_with(".kicad_symdir") {
         // One file for each symbol.
         if exists(kicad_sexpr.join_file(row.uri, "$name.kicad_sym")) { return .Ok }
-        return if exists(row.uri) { .NoSymbol } else { .Unloadable { uri: row.uri.clone() } }
+        return if exists(row.uri) { .NoSymbol } else { .Unloadable { uri: row.display.clone() } }
     }
     if lower(row.uri).ends_with(".schlib") {
-        let .Some(data) = (try std.sys.Fs.read(row.uri)).ok() else { return .Unloadable { uri: row.uri.clone() } }
+        let .Some(data) = (try std.sys.Fs.read(row.uri)).ok() else { return .Unloadable { uri: row.display.clone() } }
         return match altium_names(data) {
-            .None => .Unloadable { uri: row.uri.clone() }
+            .None => .Unloadable { uri: row.display.clone() }
             .Some(names) => if names.contains(storage_name(name)) { .Ok } else { .NoSymbol }
         }
     }
@@ -373,7 +380,7 @@ priv fn find_symbol(
             return if l.symbols.contains(plain) || l.legacy.contains(plain) { .Ok } else { .NoSymbol }
         }
     }
-    .Unloadable { uri: row.uri.clone() }
+    .Unloadable { uri: row.display.clone() }
 }
 
 test "ERC project at slash keeps worksheet local" {
