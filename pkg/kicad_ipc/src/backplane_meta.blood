@@ -44,7 +44,7 @@ pub const BACKPLANE_META_COMMANDS: [(str, str, bool); 44] = [
     ("kiapi.backplane.GetAssembly", "kiapi.backplane.AssemblyResponse", false),
     ("kiapi.backplane.SaveAssembly", "kiapi.backplane.AssemblyResponse", false),
     ("kiapi.backplane.ListAssemblyComponents", "kiapi.backplane.AssemblyResponse", false),
-    ("kiapi.backplane.MoveAssemblyComponent", "kiapi.backplane.AssemblyResponse", false),
+    ("kiapi.backplane.MoveAssemblyComponent", "kiapi.backplane.AssemblyResponse", true),
     ("kiapi.backplane.SyncAssemblyElectrical", "kiapi.backplane.AssemblyResponse", false),
     ("kiapi.backplane.ResolveAssemblyMates", "kiapi.backplane.AssemblyResponse", false),
     ("kiapi.backplane.CheckAssemblyCollisions", "kiapi.backplane.AssemblyResponse", false),
@@ -1769,50 +1769,83 @@ priv fn parse_fp_pose(btext: str, nodes: [kicad_sexpr.Node], fp_node: u64) -> (s
     (ref_des, x, y, a)
 }
 
-priv fn move_footprint_in_pcb(btext: str, ref_des: str, has_x: bool, nx: f64, has_y: bool, ny: f64, has_rot: bool, nrot: f64) -> Option<str> {
-    let nodes = kicad_sexpr.parse(btext) catch { _ => return .None }
-    if nodes.is_empty() { return .None }
-    let legacy = if kicad_sexpr.child(btext, nodes, 0, "version") is .Some(v) && v + 2 < nodes[v].after {
-        (std.num.parse_i64(atom(btext, nodes, v + 2)) ?? 0) < LIBRARY_PLACES
-    } else { true }
-    for i in 0..nodes.len() {
-        if head(btext, nodes, i) != "footprint" { continue }
-        let (name, cur_x, cur_y, cur_a) = parse_fp_pose(btext, nodes, i)
-        if name != ref_des { continue }
-        let fp_slice = btext[nodes[i].start..nodes[i].end].clone()
-        let dx: i64 = if has_x { (nx * 1_000_000.0).to_i64() - cur_x } else { 0 }
-        let dy: i64 = if has_y { (ny * 1_000_000.0).to_i64() - cur_y } else { 0 }
-        let updated = fp_slice
-        if dx != 0 || dy != 0 {
-            updated = kicad_scene.moved(updated, dx, dy, legacy) catch { _ => return .None }
-        }
-        if has_rot {
-            let da = (nrot * 1_000_000.0).to_i64() - cur_a
-            if da != 0 {
-                updated = kicad_scene.rotated(updated, da, cur_x + dx, cur_y + dy, legacy, false) catch { _ => return .None }
-            }
-        }
-        let out = btext[0..nodes[i].start].clone()
-        out.push(updated)
-        out.push(btext[nodes[i].end..btext.len()])
-        return .Some(out)
+// Change just the live footprint. Saving the source board is a separate request.
+priv fn move_assembly_component(mut s: Server, index: u64, c: Call, body: [u8]) -> Reply needs { std.sys.Fs } {
+    if s.docs[index].src.doc.held.len() > 0 || s.docs[index].src.doc.defer_deletes {
+        return refuse(BUSY, "Assembly component edits are held by the editor")
     }
-    .None
+    if !s.docs[index].txs.is_empty() {
+        return refuse(BAD, "Assembly component edits cannot participate in an item edit transaction")
+    }
+    let p = text(body, 1)
+    if p.is_empty() { return assembly_failure("assembly path is required") }
+    if !has(body, 5) || !has(body, 6) || !has(body, 7) {
+        return assembly_failure("x_mm, y_mm, and rotation_deg are required")
+    }
+    let m = load_assembly_manifest(s, p, text(body, 2)) catch { Failed { why } => return assembly_failure(why) }
+    let input = std.json.Value.parse(m) catch { _ => return assembly_failure("invalid manifest JSON") }
+    let leaves = flatten_assembly(input, p) catch { Failed { why } => return assembly_failure(why) }
+    let inst = text(body, 3)
+    for leaf in leaves {
+        if leaf.id != inst { continue }
+        if leaf.part || normalize_path(leaf.file) != normalize_path(s.docs[index].path) { break }
+        return move_live_footprint(mut s.docs[index], c, p, text(body, 4), double(body, 5), double(body, 6), double(body, 7))
+    }
+    assembly_failure("Open and target the source PCB document before moving its component")
+}
+
+priv fn move_live_footprint(mut d: Open, c: Call, path: str, reference: str, x: f64, y: f64, rotation: f64) -> Reply needs { std.sys.Fs } {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) || !std.f64.is_finite(rotation) {
+        return assembly_failure("component position and rotation must be finite")
+    }
+    if std.f64.abs(x) > 2147.0 || std.f64.abs(y) > 2147.0 {
+        return assembly_failure("component position is outside the board coordinate range")
+    }
+    let key = reference.lower()
+    let edits: Vec<kicad_doc.Edit> = []
+    for id in kicad_doc.ids(d.src.doc) {
+        let .Some(item) = kicad_doc.item(d.src.doc, id) else { continue }
+        let .Some(raw) = item.fields.lookup("sexpr") else { continue }
+        if !raw.starts_with("(footprint") { continue }
+        let nodes = kicad_sexpr.parse(raw) catch { _ => return assembly_failure("assembly component move failed") }
+        let (name, cx, cy, ca) = parse_fp_pose(raw, nodes, 0)
+        if name.lower() != key { continue }
+        if !edits.is_empty() { return assembly_failure("ambiguous component reference: $reference") }
+        let .Some(updated) = placed_footprint(raw, cx, cy, ca, rounded(x * 1000000.0), rounded(y * 1000000.0),
+                rounded(rotation * 1000000.0), d.version < LIBRARY_PLACES) else {
+            return assembly_failure("assembly component move failed")
+        }
+        edits.push(edit(d, id, .Some(move updated)))
+    }
+    if edits.is_empty() { return assembly_failure("component reference not found: $reference") }
+    if apply_edits(mut d, c, "Move assembly component", move edits) is .Some(r) { return r }
+    encode_assembly_reply(1, path, "", "", "")
+}
+
+priv fn placed_footprint(raw: str, cx: i64, cy: i64, ca: i64, x: i64, y: i64, angle: i64, legacy: bool) -> Option<str> {
+    let updated = raw.clone()
+    if x != cx || y != cy {
+        updated = kicad_scene.moved(updated, x - cx, y - cy, legacy) catch { _ => return .None }
+    }
+    if angle != ca {
+        updated = kicad_scene.rotated(updated, angle - ca, x, y, legacy, false) catch { _ => return .None }
+    }
+    .Some(move updated)
 }
 
 test "assembly moves keep legacy points and zones in board coordinates" {
-    let src = r#"(kicad_pcb (version 20260615) (footprint "X" (at 10 20 90) (property "Reference" "J1")
-        (point (at 10 17) (size 1)) (zone (polygon (pts (xy 10 17) (xy 11 17) (xy 11 18))))))"#
-    let changed = move_footprint_in_pcb(src, "J1", true, 30.0, false, 0.0, true, 180.0) ?? ""
+    let src = r#"(footprint "X" (at 10 20 90) (property "Reference" "J1")
+        (point (at 10 17) (size 1)) (zone (polygon (pts (xy 10 17) (xy 11 17) (xy 11 18)))))"#
+    let changed = placed_footprint(src, 10000000, 20000000, 90000000, 30000000, 20000000, 180000000, true) ?? ""
     assert changed.contains("(at 30 20 180)")
     assert changed.contains("(point (at 27 20)")
     assert changed.contains("(xy 27 20)")
 }
 
 test "assembly moves use the existing transform and keep local points" {
-    let src = r#"(kicad_pcb (version 20260616) (footprint "X" (transform (translate 10 20) (rotate 90) (scale 1 1))
-        (property "Reference" "J1") (point (at 3 0) (size 1))))"#
-    let changed = move_footprint_in_pcb(src, "J1", true, 30.0, false, 0.0, true, 180.0) ?? ""
+    let src = r#"(footprint "X" (transform (translate 10 20) (rotate 90) (scale 1 1))
+        (property "Reference" "J1") (point (at 3 0) (size 1)))"#
+    let changed = placed_footprint(src, 10000000, 20000000, 90000000, 30000000, 20000000, 180000000, false) ?? ""
     assert changed.contains("(translate 30 20) (rotate 180)")
     assert changed.contains("(point (at 3 0)")
 }
@@ -1831,7 +1864,7 @@ priv fn handle_assembly(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys
         "kiapi.backplane.OpenAssemblyTab"
         | "kiapi.backplane.ListAssemblyTabs"
         | "kiapi.backplane.ShowAssembly3D" => {
-            refuse(UNIMPLEMENTED, "${cut_dots(c.kind)} is GUI-only and not available in headless mode")
+            refuse(UNIMPLEMENTED, "${cut_dots(c.kind)} is not available in headless mode")
         }
         "kiapi.backplane.GetAssembly" => {
             let p = text(body, 1)
@@ -1872,24 +1905,6 @@ priv fn handle_assembly(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys
             if file.is_empty() { return assembly_failure("assembly instance not found: $inst") }
             let board = assembly_board(s, file) catch { Failed { why } => return assembly_failure(why) }
             encode_assembly_reply(1, "", "", "", component_list(board, inst))
-        }
-        "kiapi.backplane.MoveAssemblyComponent" => {
-            let p = text(body, 1)
-            let m = load_assembly_manifest(s, p, text(body, 2)) catch { Failed { why } => return assembly_failure(why) }
-            let inst = text(body, 3)
-            let r = text(body, 4)
-            if r.is_empty() { return encode_assembly_reply(3, p, m, "reference is required", "") }
-            let bpath = find_instance_board_path(m, inst)
-            if bpath.is_empty() {
-                if resolve_board_path(s, body, 8) is .Some(op) { bpath = op }
-            }
-            if bpath.is_empty() { return encode_assembly_reply(3, p, m, "no board found for instance '$inst'", "") }
-            let btext = std.sys.Fs.read_text(bpath) catch { std.sys.IoError { .. } | std.Malformed { .. } => return encode_assembly_reply(3, p, m, "could not read board $bpath", "") }
-            let .Some(updated) = move_footprint_in_pcb(btext, r, has(body, 5), double(body, 5), has(body, 6), double(body, 6), has(body, 7), double(body, 7)) else {
-                return encode_assembly_reply(3, p, m, "footprint '$r' not found in $bpath", "")
-            }
-            kicad_cli.paths.save_bytes(bpath, std.bytes.of_str(updated)) catch { std.sys.IoError { .. } => return encode_assembly_reply(4, p, m, "failed to write $bpath", "") }
-            encode_assembly_reply(1, p, m, "", "{\"instance_id\":${std.json.encode(inst)},\"reference\":${std.json.encode(r)},\"moved\":true}")
         }
         "kiapi.backplane.SyncAssemblyElectrical" => {
             let p = text(body, 1)
@@ -2278,7 +2293,6 @@ pub fn dispatch_backplane_meta(s: Server, c: Call, body: [u8]) -> Option<Reply> 
         "kiapi.backplane.GetAssembly"
         | "kiapi.backplane.SaveAssembly"
         | "kiapi.backplane.ListAssemblyComponents"
-        | "kiapi.backplane.MoveAssemblyComponent"
         | "kiapi.backplane.SyncAssemblyElectrical"
         | "kiapi.backplane.ResolveAssemblyMates"
         | "kiapi.backplane.CheckAssemblyCollisions"
@@ -2620,9 +2634,9 @@ test "DeriveBoardStructurePartition derives from live Edge.Cuts and guards activ
         // 3. Clean derive persists v2 companion
         let r_ok = run_v1(mut s, Call { kind: "kiapi.backplane.DeriveBoardStructurePartition", client: "c", actor: "a", arrived: 0, now: 0 }, req_write.view_of())
         assert r_ok.code == OK && (std.sys.Fs.exists("${bpath}.backplane.json") ?? false)
-        // 4. MoveAssemblyComponent stays unreachable (UNIMPLEMENTED)
+        // 4. MoveAssemblyComponent needs a PCB in field 8, not field 1
         let r_move = run_v1(mut s, Call { kind: "kiapi.backplane.MoveAssemblyComponent", client: "c", actor: "a", arrived: 0, now: 0 }, req_write.view_of())
-        assert r_move.code == UNIMPLEMENTED
+        assert r_move.code == UNHANDLED
     }
 }
 

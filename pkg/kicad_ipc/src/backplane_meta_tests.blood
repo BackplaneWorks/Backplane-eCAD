@@ -202,25 +202,27 @@ test "assembly.proto and multiboard.proto real components, move, collisions, STE
     let rlc = dispatch_backplane_meta(s, meta_call("kiapi.backplane.ListAssemblyComponents", "human"), lc.view_of())
     if rlc is .Some(rep) { assert rep.code == OK && text(rep.body.view_of(), 6).contains("\"R1\"") }
 
-    // MoveAssemblyComponent moves R1 to (15, 12) on disk and fails on missing R99
+    // A move must never overwrite the user's board on disk.
+    assert preload(mut s, bpath).is_none()
+    let spec = std.bytes.Bytes.new()
+    put_uint(mut spec, 1, DOC_PCB)
+    put_text(mut spec, 4, "asm-board.kicad_pcb")
     let mv = std.bytes.Bytes.new()
     put_text(mut mv, 1, apath)
+    put_text(mut mv, 2, r#"{"schema":1,"instances":[{"id":"main","source":"asm-board.kicad_pcb"}]}"#)
     put_text(mut mv, 3, "main")
-    put_text(mut mv, 4, "R1")
+    put_text(mut mv, 4, "r1")
     put_double(mut mv, 5, 15.0)
     put_double(mut mv, 6, 12.0)
-    let rmv = dispatch_backplane_meta(s, meta_call("kiapi.backplane.MoveAssemblyComponent", "human"), mv.view_of())
-    if rmv is .Some(rep) { assert rep.code == OK && uint(rep.body.view_of(), 1) == 1 }
-    let moved_pcb = std.sys.Fs.read_text(bpath) ?? ""
-    assert moved_pcb.contains("(at 15 12)")
-
-    let mv_bad = std.bytes.Bytes.new()
-    put_text(mut mv_bad, 1, apath)
-    put_text(mut mv_bad, 3, "main")
-    put_text(mut mv_bad, 4, "R99")
-    put_double(mut mv_bad, 5, 15.0)
-    let rmv_bad = dispatch_backplane_meta(s, meta_call("kiapi.backplane.MoveAssemblyComponent", "human"), mv_bad.view_of())
-    if rmv_bad is .Some(rep) { assert rep.code == OK && uint(rep.body.view_of(), 1) == 2 }
+    // Optional rotation must be present even for zero. put_double omits defaults.
+    push_varint(mut mv, (7 << 3) | 1)
+    mv.push_u64_le(0)
+    put_message(mut mv, 8, spec)
+    let rmv = move_assembly_component(mut s, 0, meta_call("kiapi.backplane.MoveAssemblyComponent", "human"), mv.view_of())
+    assert text(rmv.body.view_of(), 5) == ""
+    assert rmv.code == OK && uint(rmv.body.view_of(), 1) == 1
+    assert (std.sys.Fs.read_text(bpath) ?? "") == pcb
+    assert (kicad_doc.render(s.docs[0].src) ?? "").contains("(at 15 12)")
 
     // CheckAssemblyCollisions detects overlap between main [0..20] and sub [10..30]
     let cc = std.bytes.Bytes.new()

@@ -77,7 +77,7 @@ priv fn meta_ready(name: str) -> bool {
         | "GetConstructionLayerState" | "SetConstructionLayerState"
         | "RoutePlan" | "StopPlanRouting" | "VerifyPlan" | "SyncAssemblyElectrical" | "ResolveAssemblyMates" | "ExportAssemblyStep"
         | "GetPlan" | "ProposePlan" | "UpdatePlan" | "ApprovePlan"
-        | "GetAssembly" | "SaveAssembly" | "ListAssemblyComponents" | "CheckAssemblyCollisions"
+        | "GetAssembly" | "SaveAssembly" | "ListAssemblyComponents" | "MoveAssemblyComponent" | "CheckAssemblyCollisions"
         | "GetMultiBoard" | "EditMultiBoard" | "ValidateMultiBoard" | "ApplyMultiBoardEco" => true,
         _ => name.starts_with("kiapi.backplane.rigid_flex."),
     }
@@ -169,6 +169,19 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
     }
     for row in BACKPLANE_META_COMMANDS {
         if row.0 != c.kind { continue }
+        if c.kind == "kiapi.backplane.MoveAssemblyComponent" || c.kind == "kiapi.backplane.assembly.OpenMultiBoardEditor" {
+            let moving = c.kind == "kiapi.backplane.MoveAssemblyComponent"
+            let spec = part(body, if moving { 8 } else { 1 })
+            if uint(spec, 1) != DOC_PCB || find_doc(s, DOC_PCB, "").is_none() { return unhandled(c.kind) }
+            if text(spec, 4).is_empty() { return refuse(BAD, "the requested document  is not open") }
+            let .Some(i) = find_doc_spec(s, spec) else { return missing_pcb_doc(s, spec, c.kind) }
+            if moving { return move_assembly_component(mut s, i, c, body) }
+            return handle_multiboard(c, body)
+        }
+        if c.kind == "kiapi.backplane.OpenAssemblyTab" || c.kind == "kiapi.backplane.ListAssemblyTabs" || c.kind == "kiapi.backplane.ShowAssembly3D" {
+            if find_doc(s, DOC_PCB, "").is_none() { return unhandled(c.kind) }
+            return handle_assembly(s, c, body)
+        }
         if row.2 && uint(part(body, 1), 1) != DOC_PCB { return unhandled(c.kind) }
         if c.kind == "kiapi.backplane.plan.SelectPlanItems" {
             let spec = part(body, 1)
