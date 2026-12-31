@@ -38,8 +38,15 @@ priv fn mask_part(mask: u64) -> (u64, u64) {
 fn signed32(v: u64) -> i64 { if v >= 0x80000000 { v.to_i64() - 0x100000000 } else { v.to_i64() } }
 
 /// wxBMPHandler::LoadDib: a whole BMP file, or with `whole` false the picture in an icon, which has a second one for what is
-/// see-through. After a short head with masks wxWidgets starts 16 bytes late; that is so with `late`, and put right without.
+/// see-through. On Linux the schematic loader starts 16 bytes late after a short header with masks.
 fn Feed.dib(mut f: Feed, whole: bool, late: bool) -> Option<Loaded> {
+    // In the macOS and Windows releases the standalone BMP handler uses
+    // the declared data offset. Icons have a separate transparency mask.
+    let native_bmp = whole && late && (std.os.windows() || std.os.macos())
+    f.decode_dib(whole, late && !native_bmp, native_bmp)
+}
+
+priv fn Feed.decode_dib(mut f: Feed, whole: bool, late: bool, native_bmp: bool) -> Option<Loaded> {
     let from: u64 = 0
     if whole {
         let b = f.some(14)
@@ -85,7 +92,7 @@ fn Feed.dib(mut f: Feed, whole: bool, late: bool) -> Option<Loaded> {
         if colors > 256 { return .None }
         let read: u64 = 40
         if packed == 3 {
-            let b = f.some(16)
+            let b = f.some(if native_bmp && head <= 52 { 12 } else { 16 })
             if f.ended { return .None }
             for c in 0..3 { parts[c] = mask_part(le32(b, c * 4)) }
             read = 56
@@ -123,14 +130,21 @@ fn Feed.dib(mut f: Feed, whole: bool, late: bool) -> Option<Loaded> {
                 let c: [u8; 3] = [0, 0, 0]
                 if bits < 16 { c = list[row[x * bits / 8].to_u64() >> (8 - bits - x * bits % 8) & ((1u64 << bits) - 1)] } else if bits == 16 {
                     let v = le16(row, x * 2)
-                    for n in 0..3 { let (up, wide) = parts[n]; c[n] = ((v >> up & ((1u64 << wide) - 1)) << (if wide < 8 { 8 - wide } else { 0 }) & 255).to_u8() }
+                    for n in 0..3 {
+                        let (up, wide) = parts[n]
+                        let value = v >> up & ((1u64 << wide) - 1)
+                        let high = value << (if wide < 8 { 8 - wide } else { 0 })
+                        // RGB555 and RGB565 repeat the high bits to fill the byte.
+                        let low = if native_bmp && (wide == 5 || wide == 6) { value >> (wide * 2 - 8) } else { 0 }
+                        c[n] = ((high | low) & 255).to_u8()
+                    }
                 } else if packed == 3 {
                     let v = le32(row, x * 4)
                     for n in 0..3 { let (up, wide) = parts[n]; c[n] = (v >> up & ((1u64 << wide) - 1) & 255).to_u8() }
                 } else {
                     let i = x * bits / 8
                     c = [row[i + 2], row[i + 1], row[i]]
-                    if bits == 32 { out.alpha[to + x] = row[i + 3]; if row[i + 3] != 0 { seen = true } }
+                    if bits == 32 && !native_bmp { out.alpha[to + x] = row[i + 3]; if row[i + 3] != 0 { seen = true } }
                 }
                 for n in 0..3 { out.rgb[(to + x) * 3 + n] = c[n] }
             }
@@ -353,6 +367,19 @@ priv fn small_bmp(head: [u8], w: u64, h: u64, bits: u64, packed: u64, colors: u6
     for b in head { d.push(b) }
     for b in more { d.push(b) }
     d
+}
+
+test "standalone BMP on Mac and Windows uses the pixel offset and expands short channels" {
+    let masks: [u8] = [0, 0xf8, 0, 0, 0xe0, 7, 0, 0, 0x1f, 0, 0, 0]
+    let a = Feed { d: small_bmp(masks, 2, 1, 16, 3, 0, [0, 0xf8, 0xff, 7]), at: 0 }
+    let Some(p) = a.decode_dib(true, false, true) else { assert false; return }
+    assert p.k.rgb == [255, 0, 0, 0, 255, 255]
+    let b = Feed { d: small_bmp([], 1, 1, 16, 0, 0, [0xc6, 0x1f, 0, 0]), at: 0 }
+    let Some(q) = b.decode_dib(true, false, true) else { assert false; return }
+    assert q.k.rgb == [57, 247, 49]
+    let c = Feed { d: small_bmp([], 1, 1, 32, 0, 0, [3, 2, 1, 80]), at: 0 }
+    let Some(r) = c.decode_dib(true, false, true) else { assert false; return }
+    assert r.k.rgb == [1, 2, 3] && r.k.alpha.is_empty()
 }
 
 test "runs and masks of a BMP" {
