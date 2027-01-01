@@ -270,8 +270,9 @@ fn SizedFont.units_up_down(s: SizedFont) -> (i64, i64) {
     (up + s.f.measure_delta("hasc"), down + s.f.measure_delta("hdsc"))
 }
 
-/// The same in 26.6 pixels, whole pixels each.
+/// The same in 26.6 pixels, whole pixels each. Fonts made of pictures have no size in FreeType, and so no reach.
 fn SizedFont.reach_up_down(s: SizedFont) -> (i64, i64) {
+    if s.f.dots { return (0, 0) }
     let (up, down) = s.units_up_down()
     (((mul_fix(up, s.asked) + 63) >> 6) << 6, (mul_fix(down, s.asked) >> 6) << 6)
 }
