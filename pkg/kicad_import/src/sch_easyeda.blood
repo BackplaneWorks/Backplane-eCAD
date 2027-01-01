@@ -37,7 +37,8 @@ fn es_whole(v: f64) -> f64 { v.to_i64().to_f64() }
 
 /// An angle from 0 to 360 degrees.
 fn es_turned(v: f64) -> f64 {
-    let a = v - std.f64.floor(v / 360.0) * 360.0
+    let a = v % 360.0
+    if a < 0.0 { a += 360.0 }
     if a >= 360.0 { 0.0 } else { a }
 }
 
@@ -77,7 +78,7 @@ fn es_unmarked(s: str) -> str {
 
 /// What KiCad says while it reads: the fonts it looks for, and its warnings.
 /// `open` has the outline fonts by which texts are measured, and `letters` those that vector pictures draw their texts with.
-pub struct EsHeard { pub fonts: Vec<str> = [], pub warned: Vec<str> = [], pub refused: Vec<str> = [], pub open: kicad_plot.Font = kicad_plot.Font.new(), pub letters: SvgFonts = SvgFonts {} }
+pub struct EsHeard { pub fonts: Vec<str> = [], pub warned: Vec<str> = [], pub refused: Vec<str> = [], pub open: kicad_plot.Font = kicad_plot.Font.new(), pub letters: SvgFonts = SvgFonts {}, pub zip: Zip = Zip {} }
 
 fn EsHeard.font(mut h: EsHeard, name: str) -> str {
     if name.is_empty() { return "KiCad Font" }
@@ -262,8 +263,8 @@ fn es_picture(url: str) -> Option<(str, str)> {
 
 /// The shapes of a vector picture at `at`, with the axes of a sheet.
 fn es_vectors(data: str, at: kicad_plot.P, size: kicad_plot.PF, on_sheet: bool, mut fonts: SvgFonts) -> Vec<kicad_sexpr.Tree> fails { Broken } {
-    let doc = svg_drawing(svg_decode_base64(data) ?? fail broken(""), mut fonts)?
-    let (shapes, _) = svg_to_lib_symbol_shapes(doc, at.x.to_f64() / 10000.0, at.y.to_f64() / 10000.0, mils_of(size.x).to_f64() / 10000.0, mils_of(size.y).to_f64() / 10000.0, false, on_sheet)
+    let doc = svg_drawing(svg_decode_base64(data), mut fonts)?
+    let (shapes, _) = svg_to_lib_symbol_shapes(doc, at.x.to_f64() / 10000.0, at.y.to_f64() / 10000.0, mils_of(size.x).to_f64() / 10000.0, mils_of(size.y).to_f64() / 10000.0, false, on_sheet)?
     shapes.map({ s => es_lib_axes(s) })
 }
 
@@ -662,14 +663,17 @@ fn es_kind(v: std.json.Value) -> i64 {
 }
 
 /// The document in a file, or in one of those in a ZIP archive: a sheet, a list of sheets or a symbol.
-fn es_document(name: str, data: [u8], depth: u64) -> Option<std.json.Value> fails { Broken } {
+fn es_document(name: str, data: [u8], mut zip: Zip, depth: u64 = 0) -> Option<std.json.Value> fails { Broken } {
     if depth > 8 { fail broken("") }
     let low = lower(name)
-    if low.ends_with(".zip") && is_zip(data) {
-        for member in zip_members(data)? {
-            let inside = lower(member.name)
-            if !inside.ends_with(".json") && !inside.ends_with(".zip") { continue }
-            if es_document(inside, member.open(data)?, depth + 1)? is .Some(v) { return .Some(v) }
+    if low.ends_with(".zip") {
+        while zip.next(data)? is .Some(one) {
+            if lower(one).ends_with(".json") { if es_document(one, zip.json(data)?, mut zip, depth + 1)? is .Some(v) { return .Some(v) } }
+            if !lower(one).ends_with(".zip") { continue }
+            let (before, packed, inner) = zip.inner(data)?
+            let found = try es_document(one, packed, mut inner, depth + 1)
+            zip.back(before, inner)
+            if found? is .Some(v) { return .Some(v) }
         }
         return .None
     }
@@ -680,7 +684,8 @@ fn es_document(name: str, data: [u8], depth: u64) -> Option<std.json.Value> fail
 }
 
 pub fn is_sch_easyeda(name: str,data: [u8]) -> bool {
-    (es_document(name,data,0) catch { _ => .None }).is_some()
+    let zip = Zip.new(name)
+    (es_document(name, data, mut zip) catch { _ => .None }).is_some()
 }
 
 /// `t` with the angles of the texts drawn in it in tenths of a degree, as KiCad writes them.
@@ -688,7 +693,7 @@ fn es_tenths(t: kicad_sexpr.Tree, within: bool = false) -> kicad_sexpr.Tree {
     if t is .Atom(_) { return t.clone() }
     let xs = t.items()
     if within && t.is("at") && xs.len() == 4 {
-        let angle = (kicad_sexpr.fixed(t.arg(2), 6) ?? 0).to_f64() / 1000000.0
+        let angle = std.num.parse_f64(t.arg(2)) catch { _ => 0.0 }
         xs[3] = kicad_sexpr.atom(eeschema.sim.general(angle * 10.0))
     } else if t.is("symbol") || t.is("text") { for i in 1..xs.len() { if xs[i] is .List(_) { xs[i] = es_tenths(xs[i], t.is("text")) } } }
     .List(move xs)
@@ -702,7 +707,7 @@ pub fn read_sch_easyeda(name: str, data: [u8], stem: str, mut heard: EsHeard) ->
 }
 
 fn es_design(name: str, data: [u8], stem: str, mut heard: EsHeard) -> SchDesign fails { Broken } {
-    let doc = es_document(name, data, 0)? ?? fail broken("")
+    let doc = es_document(name, data, mut heard.zip)? ?? fail broken("Unable to find a valid schematic file in '$name'")
     let d = SchDesign.new()
     let empty = SchSheet { file: "", items: [kicad_sexpr.strings("uuid", ["root"]), kicad_sexpr.strings("paper", ["A4"])] }
     // KiCad makes an empty schematic of a file with a symbol.

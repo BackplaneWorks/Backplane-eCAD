@@ -21,6 +21,21 @@ pub fn Font.free_font(mut f: Font, families: [str], weight: i64, slant: bool, pl
     .Some(FreeFont { s: move s, drawn: Map.new() })
 }
 
+/// Whether nothing is ever drawn in the font of this computer for a list of families: there is none, or it has only pictures of its letters, as a font of emoji.
+pub fn Font.draws_nothing(mut f: Font, families: [str], weight: i64, slant: bool, places: FontPlaces) -> bool needs { std.sys.Fs } {
+    if f.book.is_empty() { f.book.push(open_font_book(places) ?? return false) }
+    let (path, _) = f.book[0].pick_of(families, weight, slant) ?? return true
+    let d = std.sys.Fs.read(path) catch { _ => return false }
+    if d.len() < 12 || big32(d, 0) != 0x00010000 { return false }
+    let pictures = false
+    for i in 0..big16(d, 4) {
+        let tag = big32(d, 12 + 16 * i)
+        if tag == tag_of("glyf") || tag == tag_of("CFF ") || tag == tag_of("CFF2") { return false }
+        if tag == tag_of("CBDT") || tag == tag_of("EBDT") || tag == tag_of("sbix") { pictures = true }
+    }
+    pictures
+}
+
 /// Picks a size in 64ths of a pixel; FreeType has none below one pixel.
 pub fn FreeFont.size(mut f: FreeFont, tall: i64) {
     let asked = div_fix(high(tall, 64), f.s.f.upem)
@@ -32,11 +47,32 @@ pub fn FreeFont.size(mut f: FreeFont, tall: i64) {
     f.s.bare = false
 }
 
+/// A width as HarfBuzz has it from FreeType: with 16 bits behind the point in 32 bits. From 32,768 pixels on it is what the processor
+/// makes of a number that is too large: ARM's the highest, the others' the lowest.
+fn width_told(wide: i64) -> i64 { if wide < 2097152 { wide } else if std.os.macos() { 2097151 } else { -2097152 } }
+
 /// The letters for a line of characters. When `apart`, the usual ligatures are left out.
 pub fn FreeFont.line(f: FreeFont, text: [u64], apart: bool) -> Vec<FreeLetter> fails { Unsupported } {
-    let out: Vec<FreeLetter> = []
-    for c in f.s.f.shape_chars(text, f.s.asked, (f.s.asked * f.s.f.upem + 32768) >> 16, "", false, apart, true)? { out.push(FreeLetter { g: c.g, wide: c.wide, tall: c.tall, from: c.from }) }
+    // HarfBuzz joins letters across characters that only tell how to write, and leaves a blank without a width for each of those.
+    let (seen, places, mute): (Vec<u64>, Vec<u64>, Vec<u64>) = ([], [], [])
+    for i in 0..text.len() { if unseen(text[i]) { mute.push(i) } else { seen.push(text[i]); places.push(i) } }
+    let (out, next, blank): (Vec<FreeLetter>, u64, u64) = ([], 0, f.s.f.glyph_of(32))
+    if !seen.is_empty() {
+        for c in f.s.f.shape_chars(seen, f.s.asked, (f.s.asked * f.s.f.upem + 32768) >> 16, "", false, apart, true)? {
+            let from = places[c.from]
+            while next < mute.len() && mute[next] < from { if blank > 0 { out.push(FreeLetter { g: blank, wide: 0, tall: 0, from: mute[next] }) }; next += 1 }
+            let own = mul_fix(f.s.f.width_of(c.g).0, f.s.asked)
+            out.push(FreeLetter { g: c.g, wide: if c.wide == 0 { 0 } else { c.wide - own + width_told(own) }, tall: c.tall, from })
+        }
+    }
+    while next < mute.len() { if blank > 0 { out.push(FreeLetter { g: blank, wide: 0, tall: 0, from: mute[next] }) }; next += 1 }
     out
+}
+
+/// Characters that HarfBuzz never shows.
+fn unseen(c: u64) -> bool {
+    c == 0xAD || c == 0x34F || c == 0x61C || c == 0x17B4 || c == 0x17B5 || c >= 0x180B && c <= 0x180E || c >= 0x200B && c <= 0x200F || c >= 0x202A && c <= 0x202E || c >= 0x2060 && c <= 0x206F
+        || c >= 0xFE00 && c <= 0xFE0F || c == 0xFEFF || c >= 0xFFF0 && c <= 0xFFF8 || c >= 0x1D173 && c <= 0x1D17A || c >= 0xE0000 && c <= 0xE0FFF
 }
 
 /// The outline of a letter in 64ths of a pixel.
@@ -69,4 +105,9 @@ pub fn FreeFont.first_chars(f: FreeFont) -> Vec<u64> {
         }
     }
     out
+}
+
+test "a letter wider than 32767 pixels has the width that the processor makes of it" {
+    let far: i64 = if std.os.macos() { 2097151 } else { -2097152 }
+    assert width_told(0) == 0 && width_told(2097151) == 2097151 && width_told(2097152) == far && width_told(4194304) == far
 }

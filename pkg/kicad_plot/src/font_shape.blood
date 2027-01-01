@@ -516,8 +516,8 @@ fn FontFile.shape_chars(f: FontFile, text: [u64], asked: i64, scale: i64, extra:
     let script: u64 = 0
     let cells: Vec<Cell> = []
     for c in text {
-        // Pictures and control characters belong to no script and cannot be written another way.
-        let odd = any && (c < 0x20 || c >= 0x7F && c < 0xA0 || c >= 0x1F300 && c < 0x1F3FB || c >= 0x1F400 && c < 0x1FB00)
+        // Pictures, control characters and those without a meaning belong to no script and cannot be written another way.
+        let odd = any && (c >= 0xE000 && c < 0xF900 || c == 0xFFFC || c & 0xFFFE == 0xFFFE || c == 0xFFFD || c >= 0xE0000 || c < 0x20 || c >= 0x7F && c < 0xA0 || c >= 0x1F300 && c < 0x1F3FB || c >= 0x1F400 && c < 0x1FB00)
         let k: u64 = if odd { 0 } else { script_of(c) ?? fail bad }
         if script == 0 { script = k }
         let g = f.glyph_of(c)

@@ -71,7 +71,7 @@ fn easy_fits(v: std.json.Value) fails { Broken } {
 }
 
 /// The document of a board, or nothing when the file is not one.
-fn easy_document(name: str, data: [u8], depth: u64 = 0) -> Option<std.json.Value> fails { Broken } {
+fn easy_document(name: str, data: [u8], mut zip: Zip, depth: u64 = 0) -> Option<std.json.Value> fails { Broken } {
     let low = lower(name)
     if low.ends_with(".json") {
         let v = easy_json(data) ?? return .None
@@ -83,19 +83,29 @@ fn easy_document(name: str, data: [u8], depth: u64 = 0) -> Option<std.json.Value
         let n = match kind { .Str { value } => lead_number(value), .Number { .. } => easy_whole(kind.to_owned())?, _ => 0 }
         return if n == 3 || n == 4 || n == 14 { .Some(v) } else { .None }
     }
-    if low.ends_with(".zip") && is_zip(data) && depth < 8 {
-        for m in zip_members(data)? {
-            let inside = lower(m.name)
-            if !inside.ends_with(".json") && !inside.ends_with(".zip") { continue }
-            if easy_document(m.name, m.open(data)?, depth + 1)? is .Some(v) { return .Some(v) }
+    if low.ends_with(".zip") && depth < 8 {
+        while zip.next(data)? is .Some(one) {
+            if lower(one).ends_with(".json") { if easy_document(one, zip.json(data)?, mut zip, depth + 1)? is .Some(v) { return .Some(v) } }
+            if !lower(one).ends_with(".zip") { continue }
+            let (before, packed, inner) = zip.inner(data)?
+            let found = try easy_document(one, packed, mut inner, depth + 1)
+            zip.back(before, inner)
+            if found? is .Some(v) { return .Some(v) }
         }
     }
     .None
 }
 
+/// What KiCad says while its reader of the standard edition looks for a board in the archive `name`, and whether it finds one.
+pub fn look_for_easy_board(name: str, data: [u8], mut zip: Zip) -> bool {
+    zip.again()
+    (easy_document(name, data, mut zip) catch { _ => .None }).is_some()
+}
+
 /// Positive detection for project import, unlike may_be_easy_board after a failed read.
 pub fn is_easy_board(name: str, data: [u8]) -> bool {
-    (easy_document(name, data) catch { _ => .None }).is_some()
+    let zip = Zip.new(name)
+    (easy_document(name, data, mut zip) catch { _ => .None }).is_some()
 }
 
 /// Where the board's zero is. What is no number counts from nothing.
@@ -157,10 +167,6 @@ pub fn is_easy_name(name: str) -> bool { let low = lower(name); low.ends_with(".
 /// Used after a failed import: whether the file is a board all the same, or an archive that cannot be opened here.
 pub fn may_be_easy_board(name: str, data: [u8]) -> bool {
     if pro_version(name, data) != 0 { return true }
-    if !lower(name).ends_with(".json") {
-        if !is_zip(data) { return true }
-        let _ = zip_members(data) catch { _ => return true }
-    }
     is_easy_board(name, data)
 }
 
@@ -190,7 +196,8 @@ fn easy_wrong(name: str, what: str) -> Broken { if what.is_empty() { broken("") 
 
 /// A board of the standard edition. A failure without words is something only KiCad reads.
 pub fn read_easyeda(name: str, data: [u8]) -> Board fails { Broken } {
-    let doc = (easy_document(name, data) catch { _ => .None }) ?? fail broken("")
+    let zip = Zip.new(name)
+    let doc = (easy_document(name, data, mut zip) catch { _ => .None }) ?? fail broken("")
     let e = easy_start(name, doc) catch { Broken { what } => fail easy_wrong(name, what) }
     let all = blank_foot("", pt(0, 0), F_FAB)
     if doc.get_view("shape") is .Some(list) { for s in easy_texts(list.to_owned())? { e.record(mut all, s, true) catch { Broken { what } => fail easy_wrong(name, what) } } }
@@ -199,9 +206,10 @@ pub fn read_easyeda(name: str, data: [u8]) -> Board fails { Broken } {
 
 /// Like `read_easyeda`, using `pens` to measure outline-font texts inside footprint courtyards.
 /// `reached` receives the board texts and footprints parsed before a failure so KiCad's missing-font
-/// warnings are emitted in order before the load error.
-pub fn read_easyeda_with_fonts(name: str, data: [u8], mut pens: Pens, mut reached: Board) -> Board needs { std.sys.Fs } fails { Broken } {
-    let doc = (easy_document(name, data) catch { _ => .None }) ?? fail broken("")
+/// warnings are emitted in order before the load error. `zip` gets what is said of the archive.
+pub fn read_easyeda_with_fonts(name: str, data: [u8], mut pens: Pens, mut reached: Board, mut zip: Zip) -> Board needs { std.sys.Fs } fails { Broken } {
+    zip.again()
+    let doc = (easy_document(name, data, mut zip) catch { _ => .None }) ?? fail broken("")
     let e = easy_start(name, doc) catch { Broken { what } => fail easy_wrong(name, what) }
     let all = blank_foot("", pt(0, 0), F_FAB)
     let shapes: Vec<str> = if doc.get_view("shape") is .Some(list) { easy_texts(list.to_owned())? } else { [] }
@@ -250,10 +258,11 @@ fn Board.settle_on_sheet(mut b: Board) {
 
 test "EasyEDA's layers and what a file is" {
     assert easy_layer("21") == IN1_CU && easy_layer("50") == 62 && easy_layer("Hole") == USER_1 && easy_layer("101") == 47
-    assert easy_document("a.json", std.bytes.of_str("{\"head\":{\"docType\":\"3\"}}"))? is .Some(_)
-    assert easy_document("a.json", std.bytes.of_str("{\"dataStr\":{\"head\":{\"docType\":3}}}"))? is .Some(_)
-    assert easy_document("a.json", std.bytes.of_str("{\"head\":{\"docType\":\"5\"}}"))? is .None
-    assert easy_document("a.JSON", std.bytes.of_str("{"))? is .None
+    let zip = Zip.new("a.json")
+    assert easy_document("a.json", std.bytes.of_str("{\"head\":{\"docType\":\"3\"}}"), mut zip)? is .Some(_)
+    assert easy_document("a.json", std.bytes.of_str("{\"dataStr\":{\"head\":{\"docType\":3}}}"), mut zip)? is .Some(_)
+    assert easy_document("a.json", std.bytes.of_str("{\"head\":{\"docType\":\"5\"}}"), mut zip)? is .None
+    assert easy_document("a.JSON", std.bytes.of_str("{"), mut zip)? is .None
 }
 
 test "a track, a part with a pad and the layers of a small board" {

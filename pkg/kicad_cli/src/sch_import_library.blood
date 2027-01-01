@@ -285,7 +285,7 @@ fn shelve(mut d: kicad_import.SchDesign, folder: str, source: str, home: eeschem
     if linked {
         let trees: Vec<kicad_sexpr.Tree> = []
         for c in cache { trees.push(c.1.clone()) }
-        out.files.push(("$nick.kicad_sym", kicad_cli.upgrade.fresh_library(trees)?))
+        out.files.push(("$nick.kicad_sym", kicad_cli.upgrade.fresh_library(trees, true)?))
         if kicad_sexpr.table_row(rows, nick) is .None {
             table = kicad_sexpr.add_row(table, "sym_lib_table", kicad_sexpr.LibraryRow { name: nick.clone(), uri: "$${KIPRJMOD}/$nick.kicad_sym", options: "$MANAGED=1" }) catch { _ => fail kicad_cli.upgrade.NoUpgrade { what: "a library table that cannot be read" } }
         }

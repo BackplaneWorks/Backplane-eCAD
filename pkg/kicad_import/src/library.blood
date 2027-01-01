@@ -567,6 +567,12 @@ fn free_name(name: str, mut taken: Set<str>) -> str {
 /// One footprint of the library: its name there, and what its file says. Its letters are those of the place in `text`.
 pub struct Item { name: str, text: str }
 
+/// What copying a pad changes in KiCad: a round one gets as high as it is wide, round corners of no size go.
+fn Land.copied(mut l: Land) {
+    if l.look == Look.Circle { l.size.y = l.size.x }
+    if l.look == Look.Soft && l.ratio == 0.0 { l.look = Look.Box }
+}
+
 /// A footprint as its file in a library has it, `at` being the place its texts are drawn for.
 fn Board.library_item(b: Board, f: Foot, name: str, at: kicad_plot.P, kept: [Kept], own_reference: bool = false) -> Item {
     let s = Sheet { out: std.bytes.Bytes.new() }
@@ -583,7 +589,7 @@ fn Board.library_item(b: Board, f: Foot, name: str, at: kicad_plot.P, kept: [Kep
         // What a copy of a pad loses in KiCad, and what it says of its layers.
         for l in 0..own.pads[t].lands.len() { if own.pads[t].lands[l].join.is_none() { own.pads[t].lands[l].join = .Some(-1) } }
         if own.pads[t].mount == Mount.Smd { own.pads[t].drill = pt(0, 0); own.pads[t].slot = false }
-        for l in 0..own.pads[t].lands.len() { if own.pads[t].lands[l].look == Look.Circle { own.pads[t].lands[l].size.y = own.pads[t].lands[l].size.x } }
+        for l in 0..own.pads[t].lands.len() { own.pads[t].lands[l].copied() }
     }
     for t in 0..own.zones.len() {
         // Flipping a placed zone maps only the copper layers present on its board.

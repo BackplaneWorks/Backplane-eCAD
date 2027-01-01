@@ -43,12 +43,18 @@ pub fn id_from_name(name: str) -> str {
     join_bytes(out)
 }
 
+/// A number in 32 bits that go round.
+priv fn in_32(v: i64) -> i64 { (v + 2147483648 & 4294967295) - 2147483648 }
+
 priv fn on_line(l: RawLine, p: Point) -> bool {
-    let vx = l.b.x / 100 - l.a.x / 100
-    let vy = l.b.y / 100 - l.a.y / 100
-    let px = p.x / 100 - l.a.x / 100
-    let py = p.y / 100 - l.a.y / 100
-    vx * py == vy * px && vx * px + vy * py >= px * px + py * py
+    // KiCad asks only the lines with the point in their box; of a line too long for its numbers the rest would say yes to others.
+    if p.x < std.num.min(l.a.x, l.b.x) || p.x > std.num.max(l.a.x, l.b.x) || p.y < std.num.min(l.a.y, l.b.y) || p.y > std.num.max(l.a.y, l.b.y) { return false }
+    let vx = in_32(l.b.x / 100 - l.a.x / 100)
+    let vy = in_32(l.b.y / 100 - l.a.y / 100)
+    let px = in_32(p.x / 100 - l.a.x / 100)
+    let py = in_32(p.y / 100 - l.a.y / 100)
+    // Near the ends of 32 bits KiCad's sums go round in 64.
+    std.i64.wrapping_sub(vx * py, vy * px) == 0 && std.i64.wrapping_add(vx * px, vy * py) >= std.i64.wrapping_add(px * px, py * py)
 }
 
 /// Lines by the row or column they run along, so a point asks only the lines that can hold it.
@@ -118,16 +124,16 @@ priv struct Spot { pins: u64 = 0, entries: u64 = 0, near: u64 = 0, wire_labels: 
 /// The way to `to` in whole degrees. Straight to the left is -180, as in KiCad, and so another way than 180, almost straight.
 priv fn angle(from: Point, to: Point) -> i64 {
     if to.y == from.y { return if to.x >= from.x { 0 } else { -180 } }
-    let dx = (to.x - from.x).to_f64()
-    let dy = (to.y - from.y).to_f64()
+    let dx = in_32(to.x / 100 - from.x / 100).to_f64()
+    let dy = in_32(to.y / 100 - from.y / 100).to_f64()
     std.f64.round(std.f64.atan2(dy, dx) * 57.29577951308232).to_i64()
 }
 
 /// Whether `p` lies between `a` and `b`, all three on one line. Angles in whole degrees would take a slight slant for straight.
 priv fn opposite(p: Point, a: Point, b: Point) -> bool {
-    let (ax, ay) = (a.x / 100 - p.x / 100, a.y / 100 - p.y / 100)
-    let (bx, by) = (b.x / 100 - p.x / 100, b.y / 100 - p.y / 100)
-    ax * by == ay * bx && ax * bx + ay * by < 0
+    let (ax, ay) = (in_32(a.x / 100 - p.x / 100), in_32(a.y / 100 - p.y / 100))
+    let (bx, by) = (in_32(b.x / 100 - p.x / 100), in_32(b.y / 100 - p.y / 100))
+    std.i64.wrapping_sub(ax * by, ay * bx) == 0 && std.i64.wrapping_add(ax * bx, ay * by) < 0
 }
 
 @derive(Copy)
@@ -553,6 +559,11 @@ test "wires that touch become one from left to right, whichever way they were dr
     let back = as_wires([(0, 0, 4, 2), (6, 3, 2, 1)])
     clean(mut back, Map.new())
     assert back.living() == 1
+}
+
+test "a wire longer than KiCad's numbers does not reach behind its end" {
+    let l = RawLine { id: "w", bus: false, a: Point { x: 0, y: 30480000 }, b: Point { x: 0, y: -214743284800 }, stroke: "" }
+    assert !on_line(l, Point { x: 0, y: 91440000 }) && on_line(l, Point { x: 0, y: 30480000 })
 }
 
 test "a wire that slants a little is not in line with the one it ends on" {

@@ -501,67 +501,61 @@ fn plain_board(move data: Vec<u8>, name: str, of: Plain, mut told: Vec<kicad_imp
 
 const UNMAPPED: str = "A layer map was provided, but this importer does not support layer remapping; it will be ignored"
 
-fn easy_board(version: u64, name: str, data: Vec<u8>, pcb_id: str, mut reached: kicad_import.Board, mut pens: kicad_import.Pens) -> kicad_import.Board needs { std.sys.Fs } fails { kicad_import.Broken } {
-    if version == 2 { return kicad_import.read_easyeda_pro_id(name, data, pcb_id, mut reached)? }
-    if version == 3 { return kicad_import.read_easyeda_pro3_id(name, data, pcb_id)? }
-    kicad_import.read_easyeda_with_fonts(name, data, mut pens, mut reached)?
+fn easy_board(version: u64, name: str, data: Vec<u8>, pcb_id: str, mut reached: kicad_import.Board, mut pens: kicad_import.Pens, mut zip: kicad_import.Zip) -> kicad_import.Board needs { std.sys.Fs } fails { kicad_import.Broken } {
+    if version == 2 { return kicad_import.read_easyeda_pro_id(name, data, pcb_id, mut reached, mut zip)? }
+    if version == 3 { return kicad_import.read_easyeda_pro3_id(name, data, pcb_id, mut pens, mut zip)? }
+    kicad_import.read_easyeda_with_fonts(name, data, mut pens, mut reached, mut zip)?
 }
 
-// A seekable ZIP must have an end-of-central-directory record, even
-// when empty. A record we cannot decode may still be readable by KiCad.
-fn missing_zip_directory(data: [u8]) -> bool {
-    if data.len() < 22 { return true }
-    let i = data.len() - 22
-    loop {
-        if data[i] == 'P' && data[i+1] == 'K' && data[i+2] == 5 && data[i+3] == 6 { return false }
-        if i == 0 || data.len() - i >= 65535 + 22 { return true }
-        i -= 1
-    }
+/// What KiCad's program says at an error of its JSON reader that it catches nowhere. It ends with 255 then.
+fn say_uncaught(what: str) needs { std.sys.Stdio } {
+    let of = if what.contains(".type_error.") { "type_error" } else { "out_of_range" }
+    kicad_cli.paths.console_error("Error: Unhandled exception class: ${if std.os.windows() { "class nlohmann::json_abi_v3_11_3::detail::$of" } else { "N8nlohmann16json_abi_v3_11_36detail${of.len()}${of}E" }}  what: $what")
 }
 
 /// A board of EasyEDA's. 254 for what is another program's, or only KiCad reads.
 fn run_easyeda(mut a: Asked, path: str, map: Vec<(str, str)>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     let data = std.sys.Fs.read(path) catch { _ => return 254 }
-    let version = kicad_import.pro_version(a.file, data)
+    let zip = kicad_import.Zip.new(a.file)
+    let version = kicad_import.easy_version(a.file, data, true, mut zip) catch { _ => return 254 }
     let kind = match version { 2 => "EasyEDA / JLCEDA Pro", 3 => "EasyEDA / JLCEDA Pro v3", _ => "EasyEDA / JLCEDA Std" }
     let start = "Importing '${a.file}' using $kind format...\n"
-    // Pro v2 claims .epro by extension. For .zip, all three readers
-    // inspect the archive before the CLI reports an unknown format.
-    let empty_zip = data.len() == 22 && data[0] == 'P' && data[1] == 'K' && data[2] == 5 && data[3] == 6
-    if !lower(a.file).ends_with(".json") && (empty_zip || missing_zip_directory(data)) {
-        if kicad_import.is_pcad(data) { return 254 }
-        let why = if empty_zip { "Seek error on file '${a.file}' (error 22: Invalid argument)" }
-                  else if data.len() < 22 { "error reading zip local header" } else { "invalid zip file" }
-        if version == 2 { kicad_cli.paths.console(start) }
-        let probes:u64 = if lower(a.file).ends_with(".zip") { 3 } else { 1 }
-        for _ in 0..probes {
-            let now = kicad_cli.date_words.iso_now()
-            kicad_cli.paths.console_error("${now[11..19]}: Error: $why")
-        }
-        if version == 2 {
-            kicad_cli.paths.console_error("Failed to load board: '${a.file}' does not appear to be a valid EasyEDA (JLCEDA) Pro project or library file. Cannot find project.json or device.json.")
-        } else {
-            kicad_cli.paths.console("No PCB importer recognizes the file format of '${a.file}'\n")
-        }
+    say_zip(zip, 0)
+    if version == 0 && !lower(a.file).ends_with(".json") {
+        // P-CAD's boards are known by what they hold, whatever their name.
+        if kicad_import.is_pcad(data) { return run_plain(mut a, move data, map, Plain.Pcad) }
+        kicad_cli.paths.console("No PCB importer recognizes the file format of '${a.file}'\n")
         return 3
     }
+    let heard = zip.said.len()
     let pens = kicad_import.Pens { font: kicad_plot.Font.new(), places: kicad_cli.plot.places_here(), world: kicad_cli.plot.world_here() }
     let reached = kicad_import.Board.new()
-    let b = easy_board(version, a.file, data, a.pcb_id, mut reached, mut pens) catch { kicad_import.Broken { what } => {
+    let b = easy_board(version, a.file, data, a.pcb_id, mut reached, mut pens, mut zip) catch { kicad_import.Broken { what } => {
         if what.is_empty() { return 254 }
         kicad_cli.paths.console(start)
+        say_zip(zip, heard)
+        // What is wrong with the index itself, and anywhere in the third version, KiCad catches nowhere.
+        if version > 1 && what.starts_with("[json.exception.") {
+            say_uncaught(what)
+            return 255
+        }
         reached.meet_fonts(mut pens)
         for n in pens.font.missed { kicad_cli.paths.console_error(n) }
         kicad_cli.paths.console_error("Failed to load board: $what")
         return 3
     } }
     if !map.is_empty() { b.late.push(UNMAPPED.clone()) }
-    if version != 0 { b.meet_fonts(mut pens) }
-    finish(mut a, move b, [], kind, start, mut pens)
+    if version > 1 { b.meet_fonts(mut pens) }
+    finish(mut a, move b, [], kind, start, mut pens, true, false, .Some((zip, heard)))
+}
+
+/// What is wrong with an archive, from the message number `from`.
+fn say_zip(zip: kicad_import.Zip, from: u64) needs { std.sys.Stdio, std.sys.Clock } {
+    for i in from..zip.said.len() { kicad_cli.paths.console_error("${kicad_cli.date_words.iso_now()[11..19]}: ${zip.said[i]}") }
 }
 
 /// Writes the board with its library and tells of it, as `a` asks.
-fn finish(mut a: Asked, move b: kicad_import.Board, kept: Vec<kicad_import.Kept>, kind: str, start: str, mut pens: kicad_import.Pens, shelf: bool = true, quiet_fonts: bool = false) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+fn finish(mut a: Asked, move b: kicad_import.Board, kept: Vec<kicad_import.Kept>, kind: str, start: str, mut pens: kicad_import.Pens, shelf: bool = true, quiet_fonts: bool = false, zip: Option<(kicad_import.Zip, u64)> = .None) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     a.pro = b.pro.clone()
     let shown = if a.out.is_empty() { with_ending(a.file, "kicad_pcb") } else { a.out.clone() }
     let out = kicad_cli.paths.portable(shown)
@@ -590,6 +584,7 @@ fn finish(mut a: Asked, move b: kicad_import.Board, kept: Vec<kicad_import.Kept>
     }
     if kicad_plot.letters_by(mut pens.font, board, "", beside, pens.places, called, .Some(kicad_cli.drc.world_here()), named, true, false, whole) is .Some(t) { board = t }
     kicad_cli.paths.console(start)
+    if zip is .Some((z, from)) { say_zip(z, from) }
     for n in made { if n.weight == 2 { kicad_cli.paths.console_error(n.text) } else { kicad_cli.paths.console("${n.text}\n") } }
     if !saved(out, shown, board) { return 2 }
     if !b.dru.is_empty() {
@@ -834,8 +829,6 @@ test "a file that is no board is refused in KiCad's words" {
     assert may_be_board("a.PcbDoc", truncated) && !may_be_board("a.pcb", truncated)
     assert !may_be_board("a.json", std.bytes.of_str(r#"{"a":1}"#))
     assert may_be_board("a.json", std.bytes.of_str(r#"{"dataStr":{"head":{"docType":3}}}"#))
-    assert missing_zip_directory(text) && missing_zip_directory([])
-    assert !missing_zip_directory(std.bytes.of_str("PK\u{5}\u{6}000000000000000000"))
     assert !may_be_board("a.json", text) && may_be_board("a.foo", std.bytes.of_str("ACCEL_ASCII\n(pcbDesign"))
     assert may_be_board("a.asc", std.bytes.of_str("!PADS-POWERPCB")) && !may_be_board("a.asc", std.bytes.of_str("x\n!PADS-POWERPCB"))
     assert refusal("altium", "a.txt", text) == .Some(("Altium Designer", "Wrong file format"))

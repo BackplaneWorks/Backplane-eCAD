@@ -656,11 +656,14 @@ fn gs_transform_mils(lx: i64, ly: i64, angle: i64, mirror: bool) -> (i64, i64) {
     (rx, ry)
 }
 
-fn gs_ref_prefix(s: str) -> str {
+/// UTIL::GetRefDesPrefix: a reference without its number and question marks.
+fn gs_ref_stem(s: str) -> str {
     let end = s.len()
     while end > 0 && ((s.byte(end - 1) >= '0' && s.byte(end - 1) <= '9') || s.byte(end - 1) == '?') { end -= 1 }
-    if end > 0 { s[0..end].clone() } else { s.clone() }
+    s[0..end].clone()
 }
+
+fn gs_ref_prefix(s: str) -> str { let stem = gs_ref_stem(s); if stem.is_empty() { s.clone() } else { stem } }
 
 fn gs_find_attr(attrs: [GsAttr], name: str) -> Option<GsAttr> {
     for a in attrs { if a.name == name { return .Some(a.clone()) } }

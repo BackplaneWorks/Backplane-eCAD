@@ -112,7 +112,8 @@ struct Body {
     keywords: str = ""
 }
 
-fn flip(p: P) -> P { P { x: p.x, y: -p.y } }
+// The lowest number of 32 bits has no opposite and stays.
+fn flip(p: P) -> P { P { x: p.x, y: if p.y == -2147483648 { p.y } else { -p.y } } }
 
 fn read_points(t: kicad_sexpr.Tree, up: bool) -> Vec<P> fails { Unsupported } {
     let out: Vec<P> = []
@@ -243,6 +244,18 @@ fn far_arc_box(f: Figure) -> Box {
         if inside { let q = P { x: wrapped(ends[k].x), y: wrapped(ends[k].y) }; box = box.join(box_of(q, q)) }
     }
     box
+}
+
+/// The room of an arc in a symbol (`up`) or on a sheet, with y down and without its pen. The ends of a `wound` one lie as KiCad
+/// keeps them, and it doesn't look at the middle again.
+pub fn arc_room(t: kicad_sexpr.Tree, up: bool, wound: bool = false) -> Option<Box> {
+    let f = (read_figure(t.without(["start_shape", "end_shape", "stroke"]), up, 20260101) catch { _ => return .None })?
+    if f.kind != 'a' { return .None }
+    if wound {
+        f.pts = [point(t, "start"), point(t, "mid"), point(t, "end")]
+        if up { for i in 0..3 { f.pts[i] = flip(f.pts[i]) } }
+    }
+    .Some(far_arc_box(f))
 }
 
 pub fn wrapped(v: i64) -> i64 { if v > 2147483647 { v - 4294967296 } else if v < -2147483648 { v + 4294967296 } else { v } }

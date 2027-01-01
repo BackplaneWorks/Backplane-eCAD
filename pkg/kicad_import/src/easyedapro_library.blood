@@ -5,24 +5,22 @@ namespace kicad_import
 /// What KiCad says when a word is not there, outside of any one file.
 pub const JSON_LOST: str = "[json.exception"
 
-/// An archive with its index, which goes by one of four names.
-struct ProShelf { data: Vec<u8>, members: Vec<Member>, index: std.json.Value }
+/// An archive with its index, which goes by one of four names. Of one that is `whole` the files are read in any order, by `members`.
+struct ProShelf { data: Vec<u8>, whole: bool, members: Vec<Member>, index: std.json.Value }
 
-fn open_shelf(name: str, move data: Vec<u8>) -> ProShelf fails { Broken } {
-    if !is_zip(data) { fail broken("") }
-    let members = zip_members(data)?
-    for m in members {
-        if !["project.json", "device.json", "footprint.json", "symbol.json"].any({ k => k == m.name }) { continue }
-        let text = std.text.from_utf8_slice(m.open(data)?) ?? fail broken("")
-        let index = pro_json(text, "JSON error reading '${m.name}'")?
-        return ProShelf { data, members, index }
-    }
-    // Of an archive with nothing in it KiCad says more.
-    fail broken(if members.is_empty() { "" } else { "'$name' does not appear to be a valid EasyEDA (JLCEDA) Pro project or library file. Cannot find project.json or device.json." })
+fn open_shelf(name: str, move data: Vec<u8>, mut zip: Zip) -> ProShelf fails { Broken } {
+    let index = pro_index(data, mut zip)? ?? fail broken("'$name' does not appear to be a valid EasyEDA (JLCEDA) Pro project or library file. Cannot find project.json or device.json.")
+    let whole = whole_zip(data)
+    let members: Vec<Member> = if whole { zip_members(data)? } else { [] }
+    ProShelf { data, whole, members, index }
 }
+
+/// KiCad reads the index again. All there is to hear of that is what is wrong with the archive.
+fn ProShelf.index_again(s: ProShelf, mut zip: Zip) fails { Broken } { if !s.whole { let _ = pro_index(s.data, mut zip)? } }
 
 /// The name shown for a thing in the index. KiCad needs it to be a text.
 fn shelf_title(v: std.json.Value) -> str fails { Broken } {
+    if !(v is .Object { .. }) { fail pro_bad_at(v) }
     let t = v.get_view("display_title") ?? v.get_view("title") ?? fail lost_key("title")
     match t { .Str { value } => value.clone(), _ => fail pro_bad_type("string", t.to_owned()) }
 }
@@ -30,7 +28,7 @@ fn shelf_title(v: std.json.Value) -> str fails { Broken } {
 /// The names of all things of one kind, each once, with the number of the first that has it.
 fn ProShelf.names(s: ProShelf, kind: str) -> Vec<(str, str)> fails { Broken } {
     let all = s.index.get_view(kind) ?? fail lost_key(kind)
-    if !(all.to_owned() is .Object { .. }) { fail broken("") }
+    if !(all.to_owned() is .Object { .. }) { fail pro_bad_type("object", all.to_owned()) }
     let out: Vec<(str, str)> = []
     let met: Set<str> = Set.new()
     for id in sorted_keys(all.to_owned()) {
@@ -42,27 +40,64 @@ fn ProShelf.names(s: ProShelf, kind: str) -> Vec<(str, str)> fails { Broken } {
     out
 }
 
-/// The first file in the archive for the thing `id`.
-fn ProShelf.file(s: ProShelf, id: str, end: str) -> Option<Member> {
-    for m in s.members { if m.name.ends_with(end) && bare_stem(m.name) == id { return .Some(m.clone()) } }
+/// What KiCad looks at of all things of one kind before it reads the first symbol: a name and a few words, which have to be texts.
+fn look_over(all: std.json.Value) fails { Broken } {
+    if !(all is .Object { .. }) { fail pro_bad_type("object", all) }
+    for id in sorted_keys(all) {
+        let one = all.get_view(id) ?? continue
+        for names in [["desc", "description"], ["display_title", "title"]] {
+            let v = one.get_view(names[0]) ?? one.get_view(names[1]) ?? continue
+            if v.as_str() is .None { fail pro_bad_type("string", v.to_owned()) }
+        }
+    }
+}
+
+/// A word that may be missing, and has to be a text if it is there.
+fn text_if_any(v: std.json.Value, name: str) fails { Broken } {
+    if !(v is .Object { .. }) { fail broken("[json.exception.type_error.306] cannot use value() with ${json_kind(v)}") }
+    if v.get_view(name) is .Some(x) { if x.as_str() is .None { fail pro_bad_type("string", x.to_owned()) } }
+}
+
+/// The same for all schematics and their sheets.
+fn look_over_sheets(all: std.json.Value) fails { Broken } {
+    if !(all is .Object { .. }) { fail pro_bad_type("object", all) }
+    for id in sorted_keys(all) {
+        let one = inner(all, id)?
+        text_if_any(one, "name")?
+        let sheets = (one.get_view("sheets") ?? continue).to_owned()
+        let .List { items } = sheets else { fail pro_bad_type("array", sheets) }
+        for i in 0..items.len() {
+            let p = items[i].clone()
+            text_if_any(p, "name")?
+            text_if_any(p, "uuid")?
+            if p.get_view("id") is .Some(n) { let v = n.to_owned(); if !(v is .Number { .. } || v is .Bool { .. }) { fail pro_bad_type("number", v) } }
+        }
+    }
+}
+
+/// The first file in the archive for the thing `id`: its name, what is in it, whether that is all, and how much `zip` had said before.
+fn ProShelf.file(s: ProShelf, id: str, end: str, asked: u64, mut zip: Zip) -> Option<(str, Vec<u8>, bool, u64)> fails { Broken } {
+    for m in s.members { if m.name.ends_with(end) && bare_stem(m.name) == id { return .Some((m.name.clone(), m.open(s.data)?, true, zip.said.len())) } }
+    if s.whole { return .None }
+    zip.again()
+    while zip.next(s.data)? is .Some(one) { if one.ends_with(end) && bare_stem(one) == id { let before = zip.said.len(); let text = zip.read(s.data, asked)?; return .Some((one, text, !zip.wrong, before)) } }
     .None
 }
 
 /// What the index says of the symbol `id` by the devices that use it: the last of them, or the first with a footprint.
-struct Wearer { about: str = "", tags: str = "", attrs: Map<str, str> = Map.new(), print: str = "" }
+struct Wearer { about: str = "", attrs: Map<str, str> = Map.new(), print: str = "" }
 
 fn ProShelf.wearer(s: ProShelf, id: str) -> Wearer fails { Broken } {
     let w = Wearer {}
     let devices = s.index.get_view("devices") ?? return w
     for k in sorted_keys(devices.to_owned()) {
         let d = devices.get_view(k) ?? continue
-        let a = d.get_view("attributes") ?? continue
-        if a.get_view("Symbol") is .Some(.Str { value }) { if value != id { continue } } else { continue }
+        let attrs = epro_string_map((d.get_view("attributes") ?? continue).to_owned())
+        if (attrs.lookup("Symbol") ?? continue) != id { continue }
         w.about = ""
         for word in ["description", "desc"] { if d.get_view(word) is .Some(.Str { value }) { w.about = value.clone() } }
-        w.attrs = epro_string_map(a.to_owned())
-        if d.get_view("custom_tags") is .Some(.Str { value }) { w.tags = value.clone() }
-        if a.get_view("Footprint") is .Some(.Str { value }) {
+        w.attrs = attrs.clone()
+        if attrs.lookup("Footprint") is .Some(value) {
             if s.index.get_view("footprints") is .Some(prints) {
                 if prints.get_view(value) is .Some(p) { w.print = shelf_title(p.to_owned()) catch { _ => "" }; break }
             }
@@ -82,38 +117,70 @@ fn archive_library(path: str) -> str {
 
 /// The symbols of an archive, by name. A failure without words is something only KiCad reads.
 pub fn read_easyeda_pro_symbols(path: str, move data: Vec<u8>, mut heard: EsHeard) -> Vec<(str, str)> fails { Broken } {
-    let s = open_shelf(path, move data)?
+    let s = open_shelf(path, move data, mut heard.zip)?
     let lib = archive_library(path)
     let out: Vec<(str, str)> = []
-    for (title, id) in s.names("symbols")? {
-        let Some(m) = s.file(id, ".esym") else { continue }
+    let names = s.names("symbols")?
+    s.index_again(mut heard.zip)?
+    if !names.is_empty() { for kind in ["symbols", "footprints", "devices"] { if s.index.get_view(kind) is .Some(all) { look_over(all.to_owned())? } } }
+    for (title, id) in names {
+        let Some((one, raw, all, before)) = s.file(id, ".esym", 1, mut heard.zip)? else { continue }
         let w = s.wearer(id)?
-        let text = std.text.from_utf8_slice(m.open(s.data)?) ?? fail broken("")
+        let odd = (try std.text.from_utf8_slice(raw)).is_err()
+        let (text, stuck) = text_to_end(raw)
+        let own = text.split("\n").len()
+        // A reader that cannot go on gives an empty line.
+        if stuck || !all { text.push("\n") }
         let rows: Vec<std.json.Value> = []
         // Here KiCad takes no line that is not JSON, other than for a sheet.
-        for l in text.replace("\r\n", "\n").replace("\r", "\n").split("\n") { rows.push(pro_json(l, "JSON error reading '${m.name}'")?) }
-        let info = epro_parse_symbol(rows, title, lib, w.print, w.about, w.tags, w.attrs, mut heard) catch { Broken { what } => fail epro_said(m.name, what) }
-        out.push((easy_name(title), es_tenths(info.tree).pretty()))
+        let lines = text.split("\n")
+        for i in 0..lines.len() {
+            rows.push(pro_json(lines[i], "JSON error reading '$one'") catch { Broken { what } => {
+                // What is wrong behind this line KiCad never sees.
+                if i + 1 < own && !stuck { heard.zip.said.truncate(before) }
+                fail broken(if odd { odd_words(what, "JSON error reading '$one'") } else { what })
+            } })
+        }
+        let info = epro_parse_symbol(rows, title, lib, w.print, w.about, "", w.attrs, mut heard) catch { Broken { what } => fail epro_said(one, what) }
+        out.push((easy_name(title), epro_saved(info.tree).pretty()))
     }
     out
 }
 
-/// The footprints of an archive, by name. A failure without words is something only KiCad reads.
-pub fn read_easyeda_pro_footprints(path: str, move data: Vec<u8>) -> Vec<Item> fails { Broken } {
-    let s = open_shelf(path, move data)?
+/// Adds the footprints of an archive to `out`, by name. Those made before something goes wrong stay.
+pub fn read_easyeda_pro_footprints(path: str, move data: Vec<u8>, mut out: Vec<Item>, mut zip: Zip) fails { Broken } {
+    let s = open_shelf(path, move data, mut zip)?
     let names = s.names("footprints")?
     let project = pro_project(s.index.clone())?
-    let out: Vec<Item> = []
     let board = Board.new()
     for (title, id) in names {
-        // What was made before something goes wrong stays, which is for KiCad to do.
-        let m = s.file(id, ".efoo") ?? fail broken("")
+        // KiCad stops working altogether at one without its file.
+        s.index_again(mut zip)?
+        let (_, text, _, _) = s.file(id, ".efoo", 2, mut zip)? ?? fail broken("Cannot load footprint '$title' from '$path'")
         let rows: Vec<std.json.Value> = []
-        for block in (try json_blocks(m.open(s.data)?)).ok() ?? fail broken("") { for r in block { rows.push(r.clone()) } }
-        let f = read_part(project, "", id, title, rows) catch { _ => fail broken("") }
+        for block in json_blocks(text)? { for r in block { rows.push(r.clone()) } }
+        let f = read_part(project, "", id, title, rows)?
         f.value.text = title.clone()
         if f.reference.at.x == 0 && f.reference.at.y == 0 { f.place_fields()? }
         out.push(board.library_item(f, easy_name(title), pt(0, 0), [], true))
     }
-    out
+}
+
+fn test_index(text: str) -> str fails { Broken } {
+    let what = "fine"
+    let v = pro_json(text, "")?
+    look_over(v) catch { Broken { what: w } => { what = w } }
+    what
+}
+
+test "what KiCad looks at of the things in an index has to be text" {
+    assert test_index(r#"{"a":{},"b":null,"c":{"title":"x","desc":"y","type":"z"}}"#)? == "fine"
+    assert test_index("[]")?.ends_with("type must be object, but is array") && test_index(r#"{"a":{"title":4}}"#)?.ends_with("type must be string, but is number")
+    // The other name for a thing is not looked at beside the first.
+    assert test_index(r#"{"a":{"desc":"x","description":4}}"#)? == "fine" && test_index(r#"{"a":{"display_title":null,"title":"x"}}"#)?.ends_with("but is null")
+    let what = ""
+    look_over_sheets(pro_json(r#"{"s":{"sheets":[{"id":true},{"id":"1"}]}}"#, "")?) catch { Broken { what: w } => { what = w } }
+    assert what.ends_with("type must be number, but is string")
+    look_over_sheets(pro_json(r#"{"s":{"sheets":[7]}}"#, "")?) catch { Broken { what: w } => { what = w } }
+    assert what == "[json.exception.type_error.306] cannot use value() with number"
 }

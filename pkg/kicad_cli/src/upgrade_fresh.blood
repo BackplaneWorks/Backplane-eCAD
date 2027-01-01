@@ -6,11 +6,11 @@ priv fn just_made() -> Sheet { Sheet { root: "", project: "", wide_bold: false, 
 /// A symbol as a sheet keeps it.
 pub fn fresh_part(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree fails { NoUpgrade } { sheet_item(t, "lib_symbols", just_made())? }
 
-/// A library of `parts`.
-pub fn fresh_library(parts: [kicad_sexpr.Tree]) -> str fails { NoUpgrade } {
+/// A library of `parts`. `kept`: they are from `fresh_part`, so that their arcs have been turned already.
+pub fn fresh_library(parts: [kicad_sexpr.Tree], kept: bool = false) -> str fails { NoUpgrade } {
     let all: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("kicad_symbol_lib"), node("version", SCHEMATIC_FORMAT)]
     for p in parts { all.push(p.clone()) }
-    symbols_made(kicad_sexpr.Tree.List(move all).pretty(), true, 2)?
+    symbols_made(kicad_sexpr.Tree.List(move all).pretty(), true, 2, false, kept)?
 }
 
 /// A sheet file with `items`. Items without an id get one that comes from `seed`.
@@ -22,3 +22,13 @@ pub fn fresh_sheet(items: [kicad_sexpr.Tree], project: str, seed: str) -> str fa
 
 /// The id that always comes from `seed`.
 pub fn id_from(seed: str) -> str { made_id(seed).arg(0) }
+
+test "an arc turned for the sheet is not turned again for its library" {
+    let t = kicad_sexpr.tree("(symbol \"X\" (property \"Reference\" \"R\" (at 0 0 0)) (property \"Value\" \"R\" (at 0 0 0)) (symbol \"X_1_1\" (arc (start -0.254 1.27) (mid 0.254 0.254) (end -2.286 1.27) (stroke (width 0) (type default)) (fill (type none)))))") catch { _ => return assert false }
+    let a = fresh_part(t) catch { _ => return assert false }
+    assert a.pretty().contains("(start -2.286 1.27)")
+    let once = fresh_library([t]) catch { _ => return assert false }
+    assert once.contains("(start -2.286 1.27)")
+    let kept = fresh_library([a], true) catch { _ => return assert false }
+    assert kept.contains("(start -2.286 1.27)") && kept.contains("(end -0.254 1.27)")
+}

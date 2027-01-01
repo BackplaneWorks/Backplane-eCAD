@@ -6,7 +6,7 @@ namespace kicad_import
 struct Pro { board: Board, nets: Map<str, u64>, adds: bool, spacing: Spacing, least: i64 = 0, pours: Map<str, u64>, poured: Map<str, Vec<Poured>> }
 
 /// A piece of a zone's fill: an area with its holes, or lines.
-struct Poured { area: bool, ways: Vec<Way> }
+struct Poured { area: bool, ways: Vec<Way>, wrong: str = "" }
 
 fn Pro.new(adds: bool) -> Pro {
     let p = Pro { board: Board.new(), nets: Map.new(), adds, spacing: Spacing { rows: [] }, pours: Map.new(), poured: Map.new() }
@@ -41,11 +41,11 @@ fn Pro.use_layer(mut p: Pro, n: i64, name: str) {
     if name.is_empty() { let _ = p.board.names.remove(k) } else if !name.contains("\"") { p.board.names.insert(k, name.clone()) }
 }
 
-/// Imported copper may have an odd count but must still be contiguous.
-fn Pro.settle_layers(mut p: Pro) fails { Broken } {
+/// Copper may have an odd count, and gaps, which stay.
+fn Pro.settle_layers(mut p: Pro) {
     let copper = p.board.enabled.both(ALL_COPPER)
     p.board.copper = copper.count().to_i64()
-    if !copper.same(layers_of(copper_of(p.board.copper))) { fail broken("") }
+    if !copper.same(layers_of(copper_of(p.board.copper))) { p.board.counted = true }
 }
 
 fn Pro.set_spacing(mut p: Pro, s: Spacing) {
@@ -56,13 +56,18 @@ fn Pro.set_spacing(mut p: Pro, s: Spacing) {
 fn Pro.zone_room(p: Pro) -> i64 { let v = pro_size(p.spacing.first(7)); if v > 0 { v } else { p.least } }
 
 /// An arc of a track.
-fn Pro.bow(mut p: Pro, net: u64, layer: i64, a: kicad_plot.PF, b: kicad_plot.PF, angle: f64, width: f64) fails { Broken } {
+fn Pro.bow(mut p: Pro, net: u64, layer: i64, a: kicad_plot.PF, b: kicad_plot.PF, angle: f64, width: f64) {
     if !ALL_COPPER.has(layer) { return }
-    if angle == 0.0 { fail broken("") }
     let c = bow_center(a, b, angle)
+    if angle == 0.0 {
+        // The middle of an arc without a bend is without end, in KiCad too.
+        let (dx, dy) = (b.x - a.x, b.y - a.y)
+        let off = resized_real(real(-dy, dx), 1.0 / angle)
+        c = real(a.x + dx / 2.0 + off.x, a.y + dy / 2.0 + off.y)
+    }
     let (from, to, center) = (pro_at(a.x, a.y), pro_at(b.x, b.y), pro_at(c.x, c.y))
     let turn = turned(turned(bearing_of(minus(to, center))) - turned(bearing_of(minus(from, center))))
-    if angle > 0.0 { turn -= 360.0 }
+    if angle >= 0.0 { turn -= 360.0 }
     p.board.tracks.push(Track { a: from, m: kicad_plot.spin_about(from, center, -turn / 2.0), b: to, center, round: true, width: pro_size(width), layer, net })
 }
 
@@ -74,7 +79,7 @@ fn Pro.straight(mut p: Pro, net: u64, layer: i64, a: kicad_plot.PF, b: kicad_plo
 }
 
 fn Pro.via(mut p: Pro, net: u64, x: f64, y: f64, drill: f64, size: f64) {
-    p.board.vias.push(Via { at: pro_at(x, y), size: pro_size(size), drill: pro_size(drill), from: F_CU, to: B_CU, kind: 0, net, locked: false, tent_front: false, tent_back: false, mode: 0, sizes: [], usual_tents: true })
+    p.board.vias.push(Via { at: pro_at(x, y), size: std.num.max(0, pro_size(size)), drill: pro_size(drill), from: F_CU, to: B_CU, kind: 0, net, locked: false, tent_front: false, tent_back: false, mode: 0, sizes: [], usual_tents: true })
 }
 
 /// A filled area, which becomes a zone with the area as its fill.
@@ -82,28 +87,36 @@ fn Pro.fill(mut p: Pro, net: u64, layer: i64, ways: [Way]) fails { Broken } {
     let rings: Vec<Ring> = []
     for w in ways { rings.push(w.closed(true)?) }
     let area = kicad_plot.PolySet.new()
-    let all: Vec<kicad_plot.P> = []
     for shape in nested(rings) {
         let one: Vec<Vec<kicad_plot.P>> = []
-        for r in shape { let q = r.points(); for c in q { all.push(c) }; one.push(q) }
+        for r in shape { one.push(r.points()) }
         area.polys.push(one)
     }
-    if all.is_empty() { fail broken("") }
+    let full = area.fractured()
+    let all: Vec<kicad_plot.P> = []
+    for one in full.polys { for c in one[0] { all.push(c) } }
+    // The zone is as large as what is left of the fill, and one without a corner is a point at zero.
     let (low, high) = bounds(all)
-    p.board.zones.push(Zone { layers: layers_of([layer]), net, rings: [ring_of([low, pt(high.x, low.y), high, pt(low.x, high.y)])], priority: 500, clear: p.zone_room(), filled: true, fills: [(layer, area.fractured())] })
+    let edge = if all.is_empty() { ring_of([low]) } else { ring_of([low, pt(high.x, low.y), high, pt(low.x, high.y)]) }
+    p.board.zones.push(Zone { layers: layers_of([layer]), net, rings: [edge], priority: 500, clear: p.zone_room(), filled: true, fills: [(layer, full)] })
 }
 
+/// The outline of a zone, which KiCad leaves out when it has no corner.
+fn drawn_ring(r: Ring) -> Vec<Ring> { if r.nodes.is_empty() { [] } else { [r.clone()] } }
+
+fn signed_32(v: i64) -> i64 { ((v + 2147483648) & 4294967295) - 2147483648 }
+
 fn Pro.pour(mut p: Pro, id: str, net: u64, layer: i64, order: i64, clear: i64, ways: [Way]) fails { Broken } {
-    let rings: Vec<Ring> = []
-    for w in ways { rings.push(w.closed()?) }
-    if rings.is_empty() || order > 500 { fail broken("") }
+    let all: Vec<Ring> = []
+    for w in ways { all.push(w.closed()?) }
+    let rings = if all.is_empty() { [] } else { drawn_ring(all[0]) }
     if !p.pours.contains(id) { p.pours.insert(id.clone(), p.board.zones.len()) }
-    p.board.zones.push(Zone { layers: layers_of([layer]), net, rings, priority: 500 - order, clear, bent: true })
+    p.board.zones.push(Zone { layers: layers_of([layer]), net, rings, priority: signed_32(500 - order), clear, bent: true })
 }
 
 fn Pro.tear(mut p: Pro, net: u64, layer: i64, w: Way) fails { Broken } {
     let r = w.closed()?
-    let z = Zone { layers: layers_of([layer]), net, rings: [r.clone()], priority: 600, tear: true, at_pad: true, clear: 0, thin: 0, bent: true, filled: true }
+    let z = Zone { layers: layers_of([layer]), net, rings: drawn_ring(r), priority: 600, tear: true, at_pad: true, clear: 0, thin: 0, bent: true, filled: true }
     z.fills.push((layer, area_of([r])))
     p.board.zones.push(z)
 }
@@ -115,7 +128,7 @@ fn kept_out(layer: i64, kinds: Set<i64>, move rings: Vec<Ring>) -> Zone {
 }
 
 fn Pro.region(mut p: Pro, layer: i64, kinds: Set<i64>, ways: [Way]) fails { Broken } {
-    for w in ways { p.board.zones.push(kept_out(layer, kinds, [w.closed()?])) }
+    for w in ways { p.board.zones.push(kept_out(layer, kinds, drawn_ring(w.closed()?))) }
 }
 
 /// The same in a part, where it is made of filled shapes.
@@ -123,12 +136,12 @@ fn Foot.region(mut f: Foot, layer: i64, kinds: Set<i64>, ways: [Way]) fails { Br
     for w in ways {
         let area = kicad_plot.PolySet.new()
         for d in w.shapes(true)? {
-            if d.form == Form.Line || d.form == Form.Arc { fail broken("") }
+            // Lines and arcs have no width here, and so no room.
+            if d.form == Form.Line || d.form == Form.Arc { continue }
             area.append(d.area(5000))
         }
         let rings: Vec<Ring> = []
         for one in area.simplified().polys { for path in one { rings.push(ring_of(path)) } }
-        if rings.is_empty() { fail broken("") }
         f.zones.push(kept_out(layer, kinds, rings))
     }
 }
@@ -154,33 +167,44 @@ fn Ring.corners(r: Ring) -> Vec<kicad_plot.P> {
         if !n.round || out.is_empty() || !alike(out[out.len() - 1], n.p) { out.push(n.p) }
         if n.round { kicad_plot.arc_points(mut out, n.p, n.m, n.e, r.error) }
     }
+    if out.len() > 1 && alike(out[0], out[out.len() - 1]) { let _ = out.pop() catch { _ => pt(0, 0) } }
     out
 }
+
+/// Where a picture begins that has no room between its corners at `from` and was stretched to `to`. KiCad divides by nothing,
+/// and the processor makes the least whole number of that, or the largest on a Mac. Moved back from there it stays in range.
+fn flat_start(to: i64, from: i64) -> i64 { if std.os.macos() && from >= 0 { to } else { std.num.min(to, -1) } }
+
+fn stretch(to: i64, from: i64) -> f64 { if from == 0 { 0.0 } else { to.to_f64() / from.to_f64() } }
 
 /// `newer` files turn it over sideways on either side of the board.
 fn Foot.picture(mut f: Foot, q: Picture, newer: bool) fails { Broken } {
     let raw: Vec<Vec<kicad_plot.P>> = []
     let all: Vec<kicad_plot.P> = []
     for w in q.ways { let one = w.closed()?.corners(); for c in one { all.push(c) }; raw.push(one) }
-    if all.is_empty() { if newer { return }; fail broken("") }
+    if all.is_empty() { return }
     let (low, high) = bounds(all)
-    if low.x == high.x || low.y == high.y { if newer { return }; fail broken("") }
-    let (sx, sy) = (pro_size(q.wide).to_f64() / (high.x - low.x).to_f64(), pro_size(q.high).to_f64() / (high.y - low.y).to_f64())
+    if newer && (low.x == high.x || low.y == high.y) { return }
+    // One without a width or a height is stretched to a line, all of it at one place.
+    let (sx, sy) = (stretch(pro_size(q.wide), high.x - low.x), stretch(pro_size(q.high), high.y - low.y))
     let rings: Vec<Ring> = []
-    all = []
     for one in raw {
         let path: Vec<kicad_plot.P> = []
         for c in one { path.push(pt((c.x.to_f64() * sx).to_i64(), (c.y.to_f64() * sy).to_i64())) }
-        for c in path { all.push(c) }
         rings.push(ring_of(path))
     }
+    let shapes = nested(rings)
+    // Holes that reach further do not count for where it begins.
+    all = []
+    for s in shapes { for n in s[0].nodes { all.push(n.p) } }
     let (corner, _) = bounds(all)
     let at = pro_at(q.x, q.y)
+    let begin = pt(if low.x == high.x { flat_start(at.x, low.x) } else { at.x }, if low.y == high.y { flat_start(at.y, low.y) } else { at.y })
     let from = f.drawn.len()
-    f.areas(q.layer, nested(rings))
+    f.areas(q.layer, shapes)
     let back = on_back(q.layer)
     for k in from..f.drawn.len() {
-        f.drawn[k].shift(minus(at, corner))
+        f.drawn[k].shift(minus(begin, corner))
         if q.angle != 0.0 { f.drawn[k].turn(at, q.angle) }
         if back == q.mirror { continue }
         for r in 0..f.drawn[k].rings.len() { for i in 0..f.drawn[k].rings[r].nodes.len() {
@@ -263,6 +287,8 @@ fn Foot.raster_obj(mut f: Foot, layer: i64, x: f64, y: f64, wide: f64, high: f64
     let pixel_size_iu = 25400000.0 / ppi
     let img_size_x = nearest(pic.k.w.to_f64() * pixel_size_iu)
     let scale = if img_size_x > 0 { pro_size(wide).to_f64() / img_size_x.to_f64() } else { 1.0 }
+    // KiCad leaves a picture as it is rather than make it nothing.
+    if scale <= 0.0 { scale = 1.0 }
     let kstart = pro_at(x, y)
     let ksize = pt(pro_size(wide), pro_size(high))
     let kcenter = pt(kstart.x + ksize.x / 2, kstart.y + ksize.y / 2)
@@ -321,7 +347,7 @@ struct Spot { layer: i64, name: str, x: f64, y: f64, angle: f64, slot: bool = fa
 
 fn Spot.pad(s: Spot) -> Pad {
     let at = pro_at(s.x, s.y)
-    let l = Land { layer: F_CU, look: Look.Circle, size: pt(pro_size(s.wide), pro_size(s.high)), offset: pt(0, 0), spoke: .Some(90.0) }
+    let l = Land { layer: F_CU, look: Look.Circle, size: pt(std.num.max(0, pro_size(s.wide)), std.num.max(0, pro_size(s.high))), offset: pt(0, 0), spoke: .Some(90.0) }
     let p = Pad { name: s.name.clone(), net: 0, at, angle: turned(s.angle), mount: Mount.Smd, drill: pt(0, 0), slot: false, layers: ALL_COPPER.either(layers_of([F_MASK, B_MASK])), mode: 0, lands: [] }
     let bored = s.hole.x > 0.0 || s.hole.y > 0.0
     if bored {
@@ -330,16 +356,18 @@ fn Spot.pad(s: Spot) -> Pad {
         p.drill = if std.f64.abs(deg) >= 45.0 { pt(pro_size(s.hole.y), pro_size(s.hole.x)) } else { pt(pro_size(s.hole.x), pro_size(s.hole.y)) }
         p.slot = s.slot
         p.mount = Mount.Plated
-    } else if s.layer == F_CU { p.layers = layers_of([F_CU, F_MASK, F_PASTE]) } else if s.layer == B_CU { p.layers = layers_of([B_CU, B_MASK, B_PASTE]) }
+    } else if s.layer == F_CU { p.layers = layers_of([F_CU, F_MASK, F_PASTE]) } else if s.layer == B_CU { p.layers = layers_of([B_CU, B_MASK, B_PASTE]) } else { p.layers = layers_of([B_CU, F_MASK, B_MASK]) }
     match s.shape {
-        "RECT" => { l.look = if s.ratio == 0.0 { Look.Box } else { Look.Soft }; l.ratio = s.ratio }
+        "RECT" => { l.look = if s.ratio == 0.0 { Look.Box } else { Look.Soft }; l.ratio = std.num.min(0.5, std.num.max(0.0, s.ratio)) }
         "OVAL" => { l.look = Look.Oval }
         "POLY" | "POLYGON" => {
             l.look = Look.Custom
             l.size = pt(1, 1)
             for d in s.parts { let one = d.clone(); one.layer = -1; one.width = 0; one.shift(pt(-at.x, -at.y)); l.parts.push(one) }
         }
-        _ => {},
+        "ELLIPSE" => {},
+        // KiCad's own size for a shape it does not know.
+        _ => { l.size = pt(1524000, 1524000) }
     }
     // A hole with no copper around it.
     if bored && (l.size.x <= 0 || l.size.y <= 0) {
@@ -356,14 +384,21 @@ fn Pro.lone(mut p: Pro, id: str, net: u64, s: Spot) fails { Broken } {
     let pad = s.pad()
     pad.net = net
     let f = blank_foot(easy_name("Pad_$id"), pad.at, F_FAB)
-    // KiCad looks for places for the texts of a part that stands at zero.
-    if f.at.x == 0 && f.at.y == 0 { fail broken("") }
-    f.angle = to_half(pad.angle)
+    f.angle = to_half(pad.angle) + 0.0
     pad.at = pt(0, 0)
     pad.angle = f.angle
     f.reference.angle = f.angle
     f.value.angle = f.angle
     f.pads.push(pad)
+    // KiCad looks for places for the texts of a part that stands at zero.
+    if f.at.x == 0 && f.at.y == 0 {
+        let r = f.extent(f.at)
+        let x = r.x0 - 200000 + (r.x1 - r.x0 + 400000) / 2
+        f.reference.at = f.seen_from(pt(x, r.y0 - 200000 - f.reference.high / 2))
+        f.value.at = f.seen_from(pt(x, r.y1 + 200000 + f.value.high / 2))
+        f.reference.angle = 0.0
+        f.value.angle = 0.0
+    }
     p.board.foots.push(f)
 }
 
@@ -383,6 +418,8 @@ fn Foot.complete(mut f: Foot, zero: kicad_plot.P) {
     join_shapes(mut f.drawn, EDGE, 1500000)
     if !f.drawn.any({ d => d.layer == F_YARD }) { f.add_yard() }
     if !f.texts.any({ t => t.layer == F_FAB && t.text == "$${REFERENCE}" }) { f.texts.push(plain_words("$${REFERENCE}", F_FAB, pt(0, 0), 500000, 100000)) }
+    // A copy of a round pad is as high as it is wide, and the board gets a copy of the part.
+    for i in 0..f.pads.len() { for l in 0..f.pads[i].lands.len() { f.pads[i].lands[l].copied() } }
     if zero.x == 0 && zero.y == 0 { return }
     let by = pt(-zero.x, -zero.y)
     f.reference.at = plus(f.reference.at, by)
@@ -404,6 +441,18 @@ fn Foot.field(mut f: Foot, name: str, text: str) {
 
 fn Foot.has_field(f: Foot, name: str) -> bool { f.more.any({ m => m.0 == name }) }
 
+/// A number in a text, which may also be none or without end.
+fn pro_number(s: str) -> f64 fails { Broken } {
+    let text = lower(s).trim()
+    if !s.is_empty() && !s.ends_with(" ") && text.len() > 2 {
+        let sign: f64 = if text.starts_with("-") { -1.0 } else { 1.0 }
+        let bare = if text.starts_with("-") || text.starts_with("+") { text[1..text.len()].clone() } else { text.clone() }
+        if bare == "inf" || bare == "infinity" { return sign * std.f64.from_bits(0x7ff0000000000000) }
+        if bare == "nan" || bare.starts_with("nan(") && bare.ends_with(")") { return std.f64.from_bits(if sign < 0.0 { 0xfff8000000000000 } else { 0x7ff8000000000000 }) }
+    }
+    easy_number(s) catch { _ => fail broken("Failed to parse value: '$s'") }
+}
+
 fn pro_mm(v: f64) -> f64 { in_mm(pro_size(v).to_f64()) }
 
 /// The part's 3D body, which the file only names. What a part has already stays.
@@ -414,14 +463,12 @@ fn Foot.body(mut f: Foot, id: str, title: str, place: str) fails { Broken } {
         let v: Vec<f64> = []
         for w in place.split(",") {
             // KiCad does not look at the third, nor at more than nine.
-            if v.len() == 2 || v.len() > 8 { v.push(0.0); continue }
-            v.push(easy_number(cut_end(w)) catch { Broken { what } => {
-                // These KiCad takes for numbers.
-                let odd = lower(w)
-                fail broken(if what.is_empty() || odd.contains("nan") || odd.contains("inf") { "" } else { "Failed to parse value: '$w'" })
-            } })
+            if v.len() == 2 { v.push(0.0); continue }
+            if v.len() > 8 { break }
+            v.push(pro_number(w)?)
         }
-        if v.len() < 9 { fail broken("") }
+        // A list too short is one with empty words.
+        if v.len() < 9 { let _ = pro_number("")? }
         if pro_mm(v[0]) > 0.0 && pro_mm(v[1]) > 0.0 { f.field("JLC_3D_Size", "${six_digits(pro_mm(v[0]))} ${six_digits(pro_mm(v[1]))}") }
         turn = P3 { x: -v[4], y: -v[5], z: -v[3] }
         offset = P3 { x: pro_mm(v[6]), y: pro_mm(v[7]), z: pro_mm(v[8]) }
@@ -464,9 +511,26 @@ fn Foot.over(mut f: Foot, copper: i64) {
     }
 }
 
-/// Puts a part on the board. One that stood there before is moved.
-fn Foot.stand(mut f: Foot, layer: i64, x: f64, y: f64, angle: f64, copper: i64) fails { Broken } {
-    if f.angle != 0.0 || f.at.x != 0 || f.at.y != 0 { fail broken("") }
+/// Takes a part from its place on the board, as it was before `stand`, but on the side it has.
+fn Foot.lift(mut f: Foot) {
+    let by = f.angle
+    f.reference.angle = turned(f.reference.angle - by)
+    f.value.angle = turned(f.value.angle - by)
+    for i in 0..f.more.len() { f.more[i].1.angle = turned(f.more[i].1.angle - by) }
+    for i in 0..f.texts.len() { f.texts[i].angle = turned(f.texts[i].angle - by) }
+    for i in 0..f.images.len() {
+        f.images[i].at = minus(f.images[i].at, f.at)
+        if by != 0.0 { f.images[i].at = kicad_plot.spin_about(f.images[i].at, pt(0, 0), -by) }
+        f.images[i].angle = turned(f.images[i].angle - by)
+    }
+    for i in 0..f.pads.len() { f.pads[i].angle = turned(f.pads[i].angle - by) }
+    f.angle = 0.0
+    f.at = pt(0, 0)
+}
+
+/// Puts a part on the board. One that stood there before is moved, and turned over again when it goes on the back.
+fn Foot.stand(mut f: Foot, layer: i64, x: f64, y: f64, angle: f64, copper: i64) {
+    if f.angle != 0.0 || f.at.x != 0 || f.at.y != 0 { f.lift() }
     if layer == B_CU { f.over(copper) }
     let by = to_half(angle)
     f.angle = by
@@ -480,9 +544,11 @@ fn Foot.stand(mut f: Foot, layer: i64, x: f64, y: f64, angle: f64, copper: i64) 
         f.images[i].at = plus(f.images[i].at, f.at)
         f.images[i].angle = turned(f.images[i].angle + by)
     }
-    // KiCad works out the places of pads on the board and back again.
-    for i in 0..f.pads.len() { f.pads[i].angle = turned(f.pads[i].angle + by); f.pads[i].at = f.seen_from(f.outside(f.pads[i].at)) }
+    for i in 0..f.pads.len() { f.pads[i].angle = turned(f.pads[i].angle + by) }
 }
+
+/// KiCad works out the places of pads on the board and back again, once the part has its place.
+fn Foot.settle_pads(mut f: Foot) { for i in 0..f.pads.len() { f.pads[i].at = f.seen_from(f.outside(f.pads[i].at)) } }
 
 fn Foot.connect(mut f: Foot, pad: str, net: u64) { for i in 0..f.pads.len() { if f.pads[i].name == pad { f.pads[i].net = net } } }
 
@@ -502,10 +568,12 @@ fn Way.large(w: Way) -> Vec<kicad_plot.P> fails { Broken } {
 fn Pro.fill_pours(mut p: Pro) fails { Broken } {
     let rows: Vec<(str, u64)> = []
     for id in p.pours.keys() { rows.push((id.clone(), p.pours.lookup(id) ?? 0)) }
+    rows.sort_by { a, b => std.text.cmp(a.0, b.0) }
     for row in rows {
         let .Some(pieces) = p.poured.lookup(row.0) else { continue }
         let (all, spokes) = (kicad_plot.PolySet.new(), kicad_plot.PolySet.new())
         for piece in pieces {
+            if !piece.wrong.is_empty() { fail broken(piece.wrong) }
             let one = kicad_plot.PolySet.new()
             for i in 0..piece.ways.len() {
                 let path = piece.ways[i].large()?
@@ -567,10 +635,13 @@ test "a part turned over and turned round keeps its things where they were for i
     f.pads.push(Spot { layer: F_CU, name: "1", x: 100.0, y: 0.0, angle: 0.0, hole: real(0.0, 0.0), shape: "RECT", wide: 20.0, high: 10.0 }.pad())
     f.complete(pt(0, 0))
     assert f.drawn.len() == 1 && f.drawn[0].layer == F_YARD && f.texts.len() == 1
-    f.stand(B_CU, 1000.0, 1000.0, 90.0, 2)?
+    f.stand(B_CU, 1000.0, 1000.0, 90.0, 2)
     assert f.back && f.angle == 90.0 && f.pads[0].layers.has(B_PASTE) && f.pads[0].angle == 90.0 && f.texts[0].layer == B_FAB && f.texts[0].mirror
-    let again = (try f.stand(F_CU, 0.0, 0.0, 0.0, 2)).is_err()
-    assert again
+    // A second place on the front leaves it on the back, and one on the back turns it over again.
+    f.stand(F_CU, 0.0, 0.0, 0.0, 2)
+    assert f.back && f.angle == 0.0 && f.at.x == 0 && f.pads[0].angle == 0.0
+    f.stand(B_CU, 0.0, 0.0, 30.0, 2)
+    assert !f.back && f.angle == 30.0 && f.pads[0].layers.has(F_PASTE) && f.texts[0].layer == F_FAB && !f.texts[0].mirror
 }
 
 test "a library is called by the first letters of its file" {

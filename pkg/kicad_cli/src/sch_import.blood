@@ -43,7 +43,7 @@ fn easyeda_design(s: Source, kind: i64, mut heard: kicad_import.EsHeard) -> Resu
 
 /// KiCad names a missing font as it comes to it, on stderr with the time, also when it cannot read the file.
 fn easyeda_sheets(move s: Source, mut told: Vec<str>, kind: i64) -> kicad_import.SchDesign needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { kicad_import.Broken } {
-    let heard = kicad_import.EsHeard {}
+    let heard = kicad_import.EsHeard { zip: kicad_import.Zip.new(s.path) }
     let read = easyeda_design(s, kind, mut heard)
     // The Pro readers fit the page to its texts, for which their fonts have to be open, as for texts in vector pictures.
     let more = heard.letters.open(mut heard.open, s.fonts)
@@ -51,11 +51,13 @@ fn easyeda_sheets(move s: Source, mut told: Vec<str>, kind: i64) -> kicad_import
         if kind > 1 { for f in heard.fonts { let _ = heard.open.face_named(f, false, false, s.fonts) } }
         heard.warned = []
         heard.refused = []
+        heard.zip = kicad_import.Zip.new(s.path)
         read = easyeda_design(s, kind, mut heard)
     }
     let asked: Vec<(str, bool, bool)> = []
     for f in heard.fonts { asked.push((f.clone(), false, false)) }
     let fonts: Vec<str> = []
+    for t in heard.zip.said { fonts.push("${kicad_cli.drill.creation_date()[11..19]}: $t") }
     for words in kicad_plot.fonts_missed(asked, s.fonts, []) { fonts.push("${kicad_cli.drill.creation_date()[11..19]}: $words") }
     for t in heard.refused { fonts.push("${kicad_cli.drill.creation_date()[11..19]}: $t") }
     match read {
@@ -100,7 +102,7 @@ fn begins(d: [u8], word: str) -> bool {
     true
 }
 
-fn find_kind(name: str, data: [u8]) -> Found {
+fn find_kind(name: str, data: [u8], mut zip: kicad_import.Zip) -> Found {
     let low = kicad_cli.import_job.lower(kicad_cli.paths.leaf(name))
     let dot = low.len()
     while dot > 0 && low.byte(dot - 1) != '.' { dot -= 1 }
@@ -118,17 +120,17 @@ fn find_kind(name: str, data: [u8]) -> Found {
         // Standard advertises only JSON for auto-detection. Explicit --format easyeda can still read ZIPs.
         if ending == "json" && kicad_import.is_sch_easyeda(name, data) { return .Kind("EasyEDA (JLCEDA) Std") }
         if ending == "zip" {
-            match kicad_import.pro_version(name, data) {
+            match kicad_import.easy_version(name, data, false, mut zip) catch { _ => return .Unsure } {
                 2 => return .Kind("EasyEDA (JLCEDA) Pro"),
                 3 => return .Kind("EasyEDA (JLCEDA) Pro v3"),
-                _ => {},
+                // No other reader looks into archives.
+                _ => return .Nothing,
             }
-            if kicad_import.is_sch_easyeda(name, data) { return .Nothing }
         }
         return if ending == "json" && !kicad_import.may_be_easy_board(name, data) { .Nothing } else { .Unsure }
     }
     if ending == "epro" { return .Kind("EasyEDA (JLCEDA) Pro") }
-    if ending == "epro2" { return if kicad_import.pro_version(name, data) == 3 { .Kind("EasyEDA (JLCEDA) Pro v3") } else if kicad_import.is_zip(data) { .Unsure } else { .Nothing } }
+    if ending == "epro2" { return if (kicad_import.easy_version(name, data, false, mut zip) catch { _ => return .Unsure }) == 3 { .Kind("EasyEDA (JLCEDA) Pro v3") } else { .Nothing } }
     if ending == "sch" {
         let words = line.trim().split(" ")
         if line.trim_start().starts_with("v ") && words.len() > 1 && words[1].len() == 8 && (std.text.parse_u64(words[1]) ?? 0) >= 19700101 { return .Kind("gEDA / Lepton EDA") }
@@ -461,7 +463,10 @@ fn run_inner(args: [str], for_project: bool, others: [str]) -> (u8, Vec<ProjectS
     let data = std.sys.Fs.read(path) catch { _ => return (254, empty, kicad_import.SchProject {}) }
     let kind = ""
     if a.format == "auto" {
-        match find_kind(path, data) {
+        let zip = kicad_import.Zip.new(a.file)
+        let found = find_kind(path, data, mut zip)
+        if !(found is .Unsure) { kicad_cli.import_job.say_zip(zip, 0) }
+        match found {
             .Kind(k) => { kind = k }
             .Unsure => return (254, empty, kicad_import.SchProject {}),
             .Nothing => { kicad_cli.paths.console("No schematic importer recognizes the file format of '${a.file}'\n"); return (3, empty, kicad_import.SchProject {}) }
@@ -477,6 +482,7 @@ fn run_inner(args: [str], for_project: bool, others: [str]) -> (u8, Vec<ProjectS
         if what.is_empty() { return (254, empty, kicad_import.SchProject {}) }
         kicad_cli.paths.console(start)
         for t in told { kicad_cli.paths.console("$t\n") }
+        if kind == "EasyEDA (JLCEDA) Pro" && what.starts_with("[json.exception.") { kicad_cli.import_job.say_uncaught(what); return (255, empty, kicad_import.SchProject {}) }
         kicad_cli.paths.console_error("Error during import: $what")
         // A sheet that a project names and that is not there: wxWidgets says so as well.
         if kind == "Easy-PC" && what.starts_with("Cannot read file '") && what.ends_with("'.") {
@@ -485,7 +491,7 @@ fn run_inner(args: [str], for_project: bool, others: [str]) -> (u8, Vec<ProjectS
         }
         return (3, empty, kicad_import.SchProject {})
     } }
-    if d.sheets.is_empty() { kicad_cli.paths.console(start); kicad_cli.paths.console_error("Failed to load schematic"); return (3, empty, kicad_import.SchProject {}) }
+    if d.sheets.is_empty() { kicad_cli.paths.console(start); for t in d.said { kicad_cli.paths.console_error(t) }; kicad_cli.paths.console_error("Failed to load schematic"); return (3, empty, kicad_import.SchProject {}) }
     let seed = "import ${kicad_cli.import_job.stem_of(path)}"
     settle(mut d, kicad_cli.paths.leaf(out), stem, seed)
     let shelves = shelve(mut d, folder, path, kicad_cli.erc.packaged_home()) catch { _ => return (254, empty, kicad_import.SchProject {}) }
@@ -570,7 +576,7 @@ fn run_inner(args: [str], for_project: bool, others: [str]) -> (u8, Vec<ProjectS
     (0, meta, d.project.clone())
 }
 
-fn found(name: str, text: str) -> str { match find_kind(name, std.bytes.of_str(text)) { .Kind(k) => k, .Nothing => "-", .Unsure => "?" } }
+fn found(name: str, text: str) -> str { let zip = kicad_import.Zip.new(name); match find_kind(name, std.bytes.of_str(text), mut zip) { .Kind(k) => k, .Nothing => "-", .Unsure => "?" } }
 
 test "formats by name and by what is in the file" {
     assert found("sheet.json", r#"{"head":{"docType":"1"},"shape":[]}"#) == "EasyEDA (JLCEDA) Std"

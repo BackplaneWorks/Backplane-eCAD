@@ -114,7 +114,7 @@ priv fn sheet_defaults(parent: str, t: kicad_sexpr.Tree) -> Vec<kicad_sexpr.Tree
 
 /// What the items of a file need to know about it. `sorts` is how often KiCad has sorted the shapes of a symbol it only just
 /// made before it writes them, 0 for one that it reads.
-struct Sheet { root: str, project: str, wide_bold: bool, tilde_empty: bool, bom_turned: bool, dashed: bool, rename: bool, mend_arcs: bool, old_bars: bool, pins_alike: bool, fresh: bool, sorts: u64 = 0, lossy: bool = false, order: UnitOrder = UnitOrder {} }
+struct Sheet { root: str, project: str, wide_bold: bool, tilde_empty: bool, bom_turned: bool, dashed: bool, rename: bool, mend_arcs: bool, old_bars: bool, pins_alike: bool, fresh: bool, kept: bool = false, sorts: u64 = 0, lossy: bool = false, order: UnitOrder = UnitOrder {} }
 
 /// The order of a unit's shapes and of its pins; empty where sorting by what they are gives it.
 struct UnitOrder { shapes: Vec<u64> = [], pins: Vec<u64> = [] }
@@ -139,7 +139,7 @@ priv fn unit_orders(t: kicad_sexpr.Tree, on: Sheet) -> Vec<UnitOrder> fails { No
     let (far, twins) = (false, false)
     for x in t.items() {
         if !is_list(x, "symbol") { continue }
-        for a in x.items() { if !far && is_list(a, "arc") { far = far_out(drawn([sheet_item(a, "symbol", on)?], on.mend_arcs, on.fresh, on.lossy)?.shapes().1) } }
+        for a in x.items() { if !far && is_list(a, "arc") { far = far_out(drawn([sheet_item(a, "symbol", on)?], on.mend_arcs, on.fresh, on.lossy, on.kept)?.shapes().1) } }
         if twin_numbers(x) { twins = true }
         let bits = x.arg(0).split("_")
         names.push(if bits.len() > 2 { "${part_key(bits[bits.len() - 2])}${part_key(bits[bits.len() - 1])}" } else { "" })
@@ -155,7 +155,7 @@ priv fn unit_orders(t: kicad_sexpr.Tree, on: Sheet) -> Vec<UnitOrder> fails { No
         if !is_list(x, "symbol") { continue }
         let rows: Vec<kicad_sexpr.Tree> = []
         for y in x.items() { if y is .List(_) { rows.push(sheet_item(y, "symbol", on)?) } }
-        let d = drawn(rows, on.mend_arcs, on.fresh, on.lossy)?
+        let d = drawn(rows, on.mend_arcs, on.fresh, on.lossy, on.kept)?
         let (_, placed) = d.shapes()
         let (_, legs) = d.pins()
         texts.push(d.keys.filter({ k => k.byte(0) == '2' }).len())
@@ -285,7 +285,7 @@ priv fn sheet_item(t: kicad_sexpr.Tree, parent: str, on: Sheet) -> kicad_sexpr.T
     if head == "project" && words.len() == 2 && on.rename && !on.fresh {
         for c in children { if c.head() == "path" && (kicad_sexpr.unquote(c.parts()[1].raw()) == "/${on.root}" || kicad_sexpr.unquote(c.parts()[1].raw()).starts_with("/${on.root}/")) { words[1] = kicad_sexpr.quoted(on.project) } }
     }
-    if parent == "part" && head == "symbol" { children = drawings(children, on.mend_arcs, on.fresh, on.lossy, on.order)? }
+    if parent == "part" && head == "symbol" { children = drawings(children, on.mend_arcs, on.fresh, on.lossy, on.order, on.kept)? }
     if parent == "lib_symbols" { children = every_unit(children, kicad_sexpr.unquote(words[1].raw())) }
     if parent == "lib_symbols" || (head == "symbol" && parent != "part") { children = every_field(children, t, parent == "lib_symbols", on.fresh)? }
     if head == "polyline" && parent == "kicad_sch" && on.dashed {
@@ -468,8 +468,8 @@ priv fn Drawn.pins(d: Drawn) -> (Vec<u64>, Vec<Placed>) {
 }
 
 /// The drawings of one unit in KiCad's order: shapes, texts, then pins by number, or as `given` has them.
-priv fn drawings(items: [kicad_sexpr.Tree], mend: bool, fresh: bool, lossy: bool = false, given: UnitOrder = UnitOrder {}) -> Vec<kicad_sexpr.Tree> fails { NoUpgrade } {
-    let d = drawn(items, mend, fresh, lossy)?
+priv fn drawings(items: [kicad_sexpr.Tree], mend: bool, fresh: bool, lossy: bool = false, given: UnitOrder = UnitOrder {}, kept: bool = false) -> Vec<kicad_sexpr.Tree> fails { NoUpgrade } {
+    let d = drawn(items, mend, fresh, lossy, kept)?
     if !given.shapes.is_empty() {
         let (shapes, _) = d.shapes()
         for k in 0..given.shapes.len() { let i = shapes[given.shapes[k]]; d.keys[i] = "1${wide(k, 7)} ${wide(i, 7)}" }
@@ -484,7 +484,7 @@ priv fn drawings(items: [kicad_sexpr.Tree], mend: bool, fresh: bool, lossy: bool
     out
 }
 
-priv fn drawn(items: [kicad_sexpr.Tree], mend: bool, fresh: bool, lossy: bool) -> Drawn fails { NoUpgrade } {
+priv fn drawn(items: [kicad_sexpr.Tree], mend: bool, fresh: bool, lossy: bool, kept: bool = false) -> Drawn fails { NoUpgrade } {
     let keys: Vec<str> = []
     let made: Vec<kicad_sexpr.Tree> = []
     let own = ""
@@ -517,7 +517,7 @@ priv fn drawn(items: [kicad_sexpr.Tree], mend: bool, fresh: bool, lossy: bool) -
         } else {
             let place = ""
             if is_list(x, "arc") {
-                let a = if x.find("mid") is .None { radius_arc(x)? } else { library_arc(x, mend, fresh) }
+                let a = if x.find("mid") is .None { radius_arc(x)? } else { library_arc(x, mend, fresh, kept) }
                 let c = a.center ?? fail NoUpgrade { what: "an arc without a bend" }
                 place = step_key(c.x, c.y)
                 // The centre that KiCad still has from the file, where one worked out from the ends is a step beside it.

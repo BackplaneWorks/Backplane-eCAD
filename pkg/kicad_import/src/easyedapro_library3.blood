@@ -13,21 +13,22 @@ fn bare_lower(name: str) -> str {
 
 /// Whether KiCad takes the archive for a library with documents of the kind `wanted`: it looks no further than it must.
 /// A failure is something only KiCad reads.
-pub fn is_easyeda_pro3_library(data: [u8], wanted: str) -> bool fails { Broken } {
+pub fn is_easyeda_pro3_library(data: [u8], wanted: str, mut zip: Zip) -> bool fails { Broken } {
+    zip.again()
     let (index, papers, met) = (false, false, false)
-    for m in zip_members(data)? {
-        let name = bare_lower(m.name)
+    while zip.next(data)? is .Some(one) {
+        let name = bare_lower(one)
         if is_index3(name) { index = true }
         else if name.ends_with(".elibu") {
             papers = true
-            let text = (std.text.from_utf8_slice(m.open(data)?) ?? fail broken("")).replace("\r", "\n")
-            for l in text.split("\n") {
-                let trimmed = if l.ends_with("|") { l[0..l.len() - 1] } else { l }
-                let cut = (try trimmed.find("||")).ok() ?? continue
-                if !pro_json_error(trimmed[0..cut]).is_empty() { return false }
-                let head = pro_json(trimmed[0..cut], "")?
-                if word3(head, "type") != "DOCHEAD" || cut + 2 == trimmed.len() { continue }
-                let inner = trimmed[cut + 2..trimmed.len()].clone()
+            let text = zip.read(data)?
+            for l in line_bytes(text) {
+                let Some((first, second)) = halves(text[l.0..l.1]) else { continue }
+                let outer = std.text.from_utf8_slice(first) ?? return false
+                if !pro_json_error(outer).is_empty() { return false }
+                let head = pro_json(outer, "")?
+                if word3(head, "type") != "DOCHEAD" || second.is_empty() { continue }
+                let inner = std.text.from_utf8_slice(second) ?? return false
                 if !pro_json_error(inner).is_empty() { return false }
                 if word3(pro_json(inner, "")?, "docType") == wanted { met = true }
             }
@@ -40,21 +41,24 @@ pub fn is_easyeda_pro3_library(data: [u8], wanted: str) -> bool fails { Broken }
 /// What is in a library: by kind and id the place of every document, of two with one name the later.
 struct Shelf3 { papers: Vec<Paper>, places: Map<str, u64>, index: Map<str, Map<str, std.json.Value>>, blobs: Map<str, str> }
 
-fn open_shelf3(data: [u8]) -> Shelf3 fails { Broken } {
+fn open_shelf3(data: [u8], mut zip: Zip) -> Shelf3 fails { Broken } {
+    zip.again()
     let s = Shelf3 { papers: [], places: Map.new(), index: Map.new(), blobs: Map.new() }
-    for m in zip_members(data)? {
-        let name = bare_lower(m.name)
+    while zip.next(data)? is .Some(one) {
+        let name = bare_lower(one)
         if name.ends_with(".elibu") {
-            read_papers(m.name, std.text.from_utf8_slice(m.open(data)?) ?? fail broken(""), mut s.papers, ["SYMBOL", "FOOTPRINT", "BLOB"])?
+            read_papers(one, zip.read(data)?, mut s.papers, ["SYMBOL", "FOOTPRINT", "BLOB"])?
             continue
         }
         if !is_index3(name) { continue }
-        let all = pro_json(std.text.from_utf8_slice(m.open(data)?) ?? fail broken(""), "JSON error reading '${m.name}'")?
+        let raw = zip.read(data)?
+        let Some(words) = (try std.text.from_utf8_slice(raw)).ok() else { fail broken("JSON error reading '$one': ${raw_words(raw)}") }
+        let all = pro_json(words, "JSON error reading '$one'")?
         for kind in ["devices", "symbols", "footprints"] {
             let Some(v) = all.get_view(kind) else { continue }
             let of = v.to_owned()
-            // What stands for a list and is none takes its place in KiCad.
-            if !(of is .Object { .. }) { fail broken("") }
+            // What stands for a list and is none takes its place, and what comes later takes the place of that.
+            if !(of is .Object { .. }) { s.index.insert(kind.clone(), Map.new()); continue }
             let known: Map<str, std.json.Value> = s.index.lookup(kind) ?? Map.new()
             for k in sorted_keys(of) { if of.get_view(k) is .Some(x) { known.insert(k.clone(), x.to_owned()) } }
             s.index.insert(kind.clone(), move known)
@@ -173,7 +177,7 @@ fn tags_last(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
 
 /// The symbols of a library, by name. A failure without words is something only KiCad reads.
 pub fn read_easyeda_pro3_symbols(path: str, data: [u8], mut heard: EsHeard) -> Vec<(str, str)> fails { Broken } {
-    let s = open_shelf3(data)?
+    let s = open_shelf3(data, mut heard.zip)?
     let lib = archive_library(path)
     let out: Vec<(str, str)> = []
     for w in s.symbols() {
@@ -191,19 +195,19 @@ pub fn read_easyeda_pro3_symbols(path: str, data: [u8], mut heard: EsHeard) -> V
             tree = with_field(tree, "Description", tidy(w.about))
             if !w.tags.is_empty() { tree = with_field(tree, "ki_keywords", w.tags) }
         }
-        out.push((easy_name(w.name), es_tenths(tags_last(tree)).pretty()))
+        out.push((easy_name(w.name), epro_saved(tags_last(tree)).pretty()))
     }
     out
 }
 
 /// Adds the footprints of a library to `out`, by name, and to `said` what KiCad says of their pictures. What was made before
 /// something goes wrong stays. A failure without words is something only KiCad reads.
-pub fn read_easyeda_pro3_footprints(data: [u8], mut out: Vec<Item>, mut said: Vec<str>) fails { Broken } {
-    let s = open_shelf3(data)?
+pub fn read_easyeda_pro3_footprints(data: [u8], mut out: Vec<Item>, mut said: Vec<str>, mut pens: Pens, mut zip: Zip) needs { std.sys.Fs } fails { Broken } {
+    let s = open_shelf3(data, mut zip)?
     let devices = s.listed("devices")
     let board = Board.new()
     for (name, id) in s.names("footprints", "FOOTPRINT") {
-        let f = read_part3(s.papers[s.places.lookup("FOOTPRINT $id") ?? continue], "", name, s.blobs)?
+        let f = read_part3(s.papers[s.places.lookup("FOOTPRINT $id") ?? continue], "", name, s.blobs, mut pens, board, "")?
         for t in f.refused { said.push(t.clone()) }
         for (_, v) in devices {
             let a = v.get_view("attributes") ?? continue
@@ -222,7 +226,7 @@ pub fn read_easyeda_pro3_footprints(data: [u8], mut out: Vec<Item>, mut said: Ve
 
 fn test_shelf3(index: str, docs: str) -> Shelf3 fails { Broken } {
     let s = Shelf3 { papers: [], places: Map.new(), index: Map.new(), blobs: Map.new() }
-    read_papers("a.elibu", docs, mut s.papers, ["SYMBOL", "FOOTPRINT"])?
+    read_papers("a.elibu", std.bytes.of_str(docs), mut s.papers, ["SYMBOL", "FOOTPRINT"])?
     for i in 0..s.papers.len() { s.places.insert("${s.papers[i].kind} ${s.papers[i].id}", i) }
     let all = pro_json(index, "")?
     for kind in sorted_keys(all) {

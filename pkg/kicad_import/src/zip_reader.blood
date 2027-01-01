@@ -4,7 +4,20 @@ namespace kicad_import
 
 const ZIP_LIMIT: u64 = 1073741824
 
-pub fn is_zip(d: [u8]) -> bool { d.len() > 21 && d[0] == 'P' && d[1] == 'K' && (d[2] == 3 || d[2] == 5) }
+fn is_zip(d: [u8]) -> bool { d.len() > 21 && d[0] == 'P' && d[1] == 'K' && (d[2] == 3 || d[2] == 5) }
+
+/// Where the list of an archive's files is, how far all its places are off, and the number of files.
+fn zip_list(d: [u8]) -> Option<(u64, u64, u64)> {
+    if d.len() < 22 { return .None }
+    let end = d.len() - 22
+    while small_number(d, end, 4) != 0x06054b50 { if end == 0 || d.len() - end > 65600 { return .None }; end -= 1 }
+    let (count, size, at) = (small_number(d, end + 10, 2), small_number(d, end + 12, 4), small_number(d, end + 16, 4))
+    // Archives over 4 GB are left alone.
+    if count == 0xffff || at == 0xffffffff { return .None }
+    let sign: u64 = if count == 0 { 0x06054b50 } else { 0x02014b50 }
+    if small_number(d, at, 4) != sign && size <= end && at < end - size && small_number(d, end - size, 4) == sign { return .Some((end - size, end - size - at, count)) }
+    .Some((at, 0, count))
+}
 
 fn small_number(d: [u8], at: u64, bytes: u64) -> u64 {
     let out: u64 = 0
@@ -13,23 +26,19 @@ fn small_number(d: [u8], at: u64, bytes: u64) -> u64 {
 }
 
 /// A file of an archive, still packed.
-pub struct Member { name: str, method: u64, at: u64, size: u64, whole: u64 }
+struct Member { name: str, method: u64, at: u64, size: u64, whole: u64 }
 
 /// The files in the order of the archive's list.
-pub fn zip_members(d: [u8]) -> Vec<Member> fails { Broken } {
-    if d.len() < 22 { fail broken("") }
-    let end = d.len() - 22
-    while small_number(d, end, 4) != 0x06054b50 { if end == 0 || d.len() - end > 65600 { fail broken("") }; end -= 1 }
-    let count = small_number(d, end + 10, 2)
-    let at = small_number(d, end + 16, 4)
-    // Archives over 4 GB are left alone.
-    if count == 0xffff || at == 0xffffffff { fail broken("") }
+fn zip_members(d: [u8]) -> Vec<Member> fails { Broken } {
+    let (at, shift, count) = zip_list(d) ?? fail broken("")
     let out: Vec<Member> = []
     for i in 0..count {
         if small_number(d, at, 4) != 0x02014b50 { fail broken("") }
         let (flags, method, size, whole) = (small_number(d, at + 8, 2), small_number(d, at + 10, 2), small_number(d, at + 20, 4), small_number(d, at + 24, 4))
-        let (name, extra, note, head) = (small_number(d, at + 28, 2), small_number(d, at + 30, 2), small_number(d, at + 32, 2), small_number(d, at + 42, 4))
+        let (name, extra, note, head) = (small_number(d, at + 28, 2), small_number(d, at + 30, 2), small_number(d, at + 32, 2), small_number(d, at + 42, 4) + shift)
         if at + 46 + name > d.len() || flags & 1 == 1 { fail broken("") }
+        // KiCad goes by what stands before a file where that is another thing than the list says.
+        if small_number(d, head + 8, 2) != method || [(18u64, size), (22u64, whole)].any({ p => small_number(d, head + p.0, 4) != 0 && small_number(d, head + p.0, 4) != p.1 }) { fail broken("") }
         let from = head + 30 + small_number(d, head + 26, 2) + small_number(d, head + 28, 2)
         if from + size > d.len() { fail broken("") }
         // Names that are no UTF-8 cannot be told from what KiCad makes of them.
@@ -40,7 +49,7 @@ pub fn zip_members(d: [u8]) -> Vec<Member> fails { Broken } {
     out
 }
 
-pub fn Member.open(m: Member, d: [u8]) -> Vec<u8> fails { Broken } {
+fn Member.open(m: Member, d: [u8]) -> Vec<u8> fails { Broken } {
     if m.method == 0 { return d[m.at..m.at + m.size].to_vec() }
     if m.method != 8 || m.whole > ZIP_LIMIT { fail broken("") }
     let out: Vec<u8> = Vec.with_capacity(m.whole)
@@ -66,4 +75,7 @@ test "a file in an archive, packed by nothing" {
     let all = zip_members(raw)?
     assert all.len() == 1 && all[0].name == "a"
     assert std.text.from_utf8_slice(all[0].open(raw)?)? == "hello"
+    let odd = raw.to_vec()
+    odd[list.to_u64() + 10] = 217
+    assert !whole_zip(odd) && (try zip_members(odd)).is_err()
 }
