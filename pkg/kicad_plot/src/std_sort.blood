@@ -8,6 +8,8 @@ pub enum SortBy {
     Pads { keys: Vec<PadKey> }
     /// The pairs of which the first comes before the second. They need not agree with each other.
     Pairs { less: Set<(u64, u64)> }
+    /// The same, row by row for each of `count` things.
+    Table { ahead: Vec<bool>, count: u64 }
 }
 
 fn SortBy.less(s: SortBy, a: u64, b: u64) -> bool {
@@ -18,6 +20,7 @@ fn SortBy.less(s: SortBy, a: u64, b: u64) -> bool {
         },
         .Pads { keys } => pad_order(keys[a], keys[b]) < 0,
         .Pairs { less } => less.contains((a, b)),
+        .Table { ahead, count } => ahead[a * count + b],
     }
 }
 
