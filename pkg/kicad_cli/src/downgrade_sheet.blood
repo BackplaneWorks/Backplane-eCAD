@@ -336,7 +336,12 @@ priv fn Hierarchy.load(mut h: Hierarchy, path: str, up: str, page: str, aliases:
             return
         }
         let opened = open_drawing(path, path)?
-        if opened.closed { h.closed.push(path.clone()); return }
+        if opened.closed {
+            h.closed.push(path.clone())
+            let said = "Unable to open $path for reading."
+            if above.is_empty() { h.wrong = said } else if !h.lost.contains(said) { h.lost.push(said) }
+            return
+        }
         if !opened.wrong.is_empty() {
             if above.is_empty() { h.wrong = opened.wrong.clone() } else if !h.lost.contains(opened.wrong) { h.lost.push(opened.wrong.clone()) }
             return
@@ -374,7 +379,8 @@ priv fn Hierarchy.load(mut h: Hierarchy, path: str, up: str, page: str, aliases:
     chain.push(path.clone())
     for b in below {
         if b.0.is_empty() {
-            let said = "Expecting ''('' in '$folder/', line 1, offset 1."
+            // The name is that of the folder, which Windows does not open as a file.
+            let said = if std.os.windows() { "Unable to open $folder/ for reading." } else { "Expecting ''('' in '$folder/', line 1, offset 1." }
             if !h.lost.contains(said) { h.lost.push(said) }
             continue
         }
@@ -383,7 +389,11 @@ priv fn Hierarchy.load(mut h: Hierarchy, path: str, up: str, page: str, aliases:
 }
 
 /// The answer when a root sheet did not open, or any sheet is closed.
-priv fn Hierarchy.unread(h: Hierarchy) -> Sheets { Sheets { code: BAD_INPUT, said: ["Error loading schematic: ${h.wrong}"], closed: h.closed.clone() } }
+priv fn Hierarchy.unread(h: Hierarchy) -> Sheets {
+    let said: Vec<str> = ["Error loading schematic: ${h.wrong}"]
+    if h.wrong.is_empty() && !h.lost.is_empty() { said = ["Cannot export: the schematic did not load completely."]; for l in h.lost { said.push(l.clone()) } }
+    Sheets { code: BAD_INPUT, said, closed: h.closed.clone() }
+}
 
 /// A root sheet says its page number itself.
 priv fn Hierarchy.own_page(mut h: Hierarchy, spot: u64) {

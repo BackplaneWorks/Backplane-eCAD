@@ -94,6 +94,11 @@ def cases():
         add("rich_" + Path(file).name, {file: whole})
         for n, m in enumerate(re.finditer(r'"([^"\n]+)"', whole)): add(f"letter{n}_{m[1][:12].replace(' ', '_')}_{Path(file).name}", {file: (whole[:m.start(1)] + "q").encode() + b"\xe9" + whole[m.start(1):].encode()})
     for how, text in (("list", "[]"), ("null", "null"), ("number", "3"), ("bom", "\ufeff" + BASE["p.kicad_pro"]), ("no_meta", "{}"), ("odd_types", '{"schematic": 3, "board": [], "meta": "x"}')): add("pro_" + how, {"p.kicad_pro": text})
+    if os.name == "nt":
+        # Read-only is all that chmod can do there.
+        for file in BASE: add("denied_" + Path(file).name, then=lambda d, file=file: subprocess.run(["icacls", str(d / file), "/deny", "*S-1-1-0:(R)"], check=True, capture_output=True))
+    add("tables_full", {t: BASE[t].replace("${KIPRJMOD}", "TOPDIR/proj") for t in ("sym-lib-table", "fp-lib-table")})
+    add("tables_elsewhere", {t: BASE[t].replace("${KIPRJMOD}", "TOPDIR/other") for t in ("sym-lib-table", "fp-lib-table")})
     add("closed_folder", then=lambda d: os.chmod(d / "lib", 0))
     add("gone_pro", {"p.kicad_pro": None})
     add("only_board", {"p.kicad_sch": None, "sub.kicad_sch": None})
@@ -135,6 +140,7 @@ def run(cli, case, target, place):
                            cwd=top, env=env, capture_output=True, timeout=60)
         code, said = r.returncode, r.stdout + b"\n--\n" + r.stderr
     except subprocess.TimeoutExpired: code, said = "timeout", b""
+    if then and os.name == "nt": subprocess.run(["icacls", str(top), "/reset", "/T", "/C", "/Q"], capture_output=True)
     if then: subprocess.run(["chmod", "-R", "u+rwX", str(top)])
     tidy = lambda b: tidied(b, top)
     files = {str(p.relative_to(top)): tidy(p.read_bytes()) for root in ("OUT", "r.txt", "r.json") for p in ([top / root] if (top / root).is_file() else (top / root).rglob("*")) if p.is_file()}

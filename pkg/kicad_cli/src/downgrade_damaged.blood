@@ -16,7 +16,42 @@ priv fn read_loose(path: str) -> Option<str> needs { std.sys.Fs } {
     .Some(loose_text(bytes))
 }
 
-priv fn closed_line(path: str) -> str { "Error: can't open file '$path' (error 13: Permission denied)" }
+priv fn closed_line(path: str) -> str { "Error: can't open file '$path' (${if std.os.windows() { "error 5: Access is denied." } else { "error 13: Permission denied" }})" }
+
+/// What KiCad says when it cannot copy the file `name` from the folder `dir` to the folder `to`. Windows copies it in one go and names both.
+priv fn uncopied_line(dir: str, to: str, name: str) -> str {
+    if std.os.windows() { "Error: Failed to copy the file '$dir/$name' to '$to/$name' (error 5: Access is denied.)" } else { closed_line("$dir/$name") }
+}
+
+/// Whether KiCad says nothing more on that channel once it told of a file that it could not open: on Linux alone.
+priv fn falls_silent() -> bool { !std.os.windows() && !std.os.macos() }
+
+/// `text` with the full paths in it as KiCad shows them on Windows. A path ends with its line at the latest, and no words after one have a slash.
+priv fn native_paths(text: str) -> str { if std.os.windows() { backslashed(text) } else { text.clone() } }
+
+/// The name of a file in a project, as KiCad shows it.
+priv fn native_name(name: str) -> str { if std.os.windows() { name.replace("/", "\\") } else { name.clone() } }
+
+priv fn backslashed(text: str) -> str {
+    let out = ""
+    for line in text.split("\n") {
+        let at = line.len()
+        for i in 0..line.len() {
+            if i > 0 && !(line.byte(i - 1) is ' ' | '\'') { continue }
+            let rest = line[i..line.len()].clone()
+            if kicad_cli.paths.absolute(rest) && (!rest.starts_with("/") || rest.starts_with("//")) { at = i; break }
+        }
+        let tail = line[at..line.len()].clone()
+        out.push("${line[0..at]}${tail.replace("/", "\\")}\n")
+    }
+    out[0..out.len() - 1].clone()
+}
+
+test "full paths are shown with backslashes" {
+    assert backslashed("Unable to open C:/a b/it's/x.kicad_sch for reading.") == "Unable to open C:\\a b\\it's\\x.kicad_sch for reading."
+    assert backslashed("Error exporting 'd:/p.kicad_pcb'.\nin '//host/share/p', line 1, offset 2.") == "Error exporting 'd:\\p.kicad_pcb'.\nin '\\\\host\\share\\p', line 1, offset 2."
+    for same in ["", "a/b and /c", "and/or C: x"] { assert backslashed(same) == same }
+}
 
 /// How long the sign is that begins with the backslash at `at`: a letter, a number in hex or octal, or the backslash alone.
 priv fn sign_length(bytes: [u8], at: u64) -> u64 {
