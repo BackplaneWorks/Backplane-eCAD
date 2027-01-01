@@ -275,6 +275,9 @@ pub struct Options {
     pub timings: bool,
 }
 
+/// The parts, nets and number of zones that `studio_outline` read last.
+type Outlined = (Rc<Vec<ui::OutlinePart>>, Rc<Vec<String>>, usize);
+
 /// The person wants another page than the one that the host keeps the pane on (`KicadBloodPane::lock_page`). The host
 /// shows its own view of that page, or lets the pane go there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2672,7 +2675,7 @@ pub struct KicadBloodPane {
     /// See `StudioState::zone_stale`.
     zone_stale: bool,
     /// The parts of the document on screen for the host's outline, and what they were read from.
-    outlined: Option<((EditorMode, u64, u64, String), Rc<Vec<ui::OutlinePart>>)>,
+    outlined: Option<((EditorMode, u64, u64, String), Outlined)>,
     /// The side panels that the person opened.
     own_sides: side_panels::Sides,
     /// Multi-sheet schematic hierarchy navigation state.
@@ -17134,6 +17137,7 @@ impl KicadBloodPane {
             tool_hint: status.active_tool.clone(),
             active_layer: layers.active_layer.clone(),
             layers: layers.layers.clone(),
+            contrast: self.sheets.get(&mode).map(|s| s.scene.high_contrast).unwrap_or_default(),
             objects: layers.objects.clone(),
             highlighted_net: layers.highlighted_net.clone(),
             selection: self.ui.properties.selected.clone(),
@@ -17165,23 +17169,29 @@ impl KicadBloodPane {
             active: n.instance_path == active,
             missing: n.missing,
         }).collect();
-        let Some(sheet) = self.sheets.get_mut(&mode) else { return ui::StudioOutline { sheets, parts: Rc::default() } };
+        let Some(sheet) = self.sheets.get_mut(&mode) else { return ui::StudioOutline { sheets, ..Default::default() } };
         // The same file has other references in another use of it.
         let of = (mode, sheet.doc.handle(), sheet.doc.revision(), active);
         let known = self.outlined.as_ref().filter(|(was, _)| *was == of).map(|o| o.1.clone());
-        let parts = match known {
-            Some(parts) => parts,
-            // The engine is at an agent's request, which drawing does not wait for: the last list, if of this document.
+        let mut behind = false;
+        let (parts, nets, zones) = match known {
+            Some(known) => known,
+            // The engine is at an agent's request, which drawing does not wait for: the last lists, if of this document.
             None if sheet.doc.turn_now().is_none() => {
+                behind = true;
                 self.outlined.as_ref().filter(|(was, _)| (was.0, was.1) == (of.0, of.1)).map(|o| o.1.clone()).unwrap_or_default()
             }
             None => {
                 let parts = Rc::new(sheet.outline_parts(mode == EditorMode::Pcb));
-                self.outlined = Some((of, parts.clone()));
-                parts
+                let mut nets: Vec<_> = sheet.doc.nets().unwrap_or_default().into_iter().map(|n| n.0).filter(|n| !n.is_empty()).collect();
+                nets.sort_by_cached_key(|n| super::library::natural(n));
+                let zones = if mode == EditorMode::Pcb { sheet.doc.zones().unwrap_or_default().iter().filter(|z| !z.rule).count() } else { 0 };
+                let read: Outlined = (parts, Rc::new(nets), zones);
+                self.outlined = Some((of, read.clone()));
+                read
             }
         };
-        ui::StudioOutline { sheets, parts }
+        ui::StudioOutline { sheets, parts, nets, zones, behind }
     }
     /// Selects an item and brings it into view, as a click on a part in an outline does.
     pub fn show_item(&mut self, id: u64, cx: &mut Context<Self>) {

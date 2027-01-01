@@ -137,6 +137,8 @@ pub struct StudioState {
     pub active_layer: String,
     /// With their colors, and which are shown.
     pub layers: Vec<LayerEntry>,
+    /// How the board's layers other than the active one are drawn. `Command::HighContrastModeCycle` goes to the next.
+    pub contrast: crate::canvas::HighContrastMode,
     pub objects: Vec<ObjectVisibility>,
     pub highlighted_net: Option<String>,
     /// `None` when nothing is selected.
@@ -193,6 +195,12 @@ pub struct StudioOutline {
     pub sheets: Vec<OutlineSheet>,
     /// By reference. The same list until the document changes.
     pub parts: Rc<Vec<OutlinePart>>,
+    /// The nets with a name, as `UiAction::HighlightNet` takes them, and the same until the document changes.
+    pub nets: Rc<Vec<String>>,
+    /// Copper zones, without the areas that keep things out.
+    pub zones: usize,
+    /// The engine was at other work, and the parts and nets are those of an earlier look, or none yet: ask again soon.
+    pub behind: bool,
 }
 
 /// Callback invoked by any panel when the user triggers an action.

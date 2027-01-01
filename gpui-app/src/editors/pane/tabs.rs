@@ -1829,6 +1829,7 @@ mod tests {
                 assert!(Rc::ptr_eq(&outline.parts, &again.parts), "read again without a change");
                 let parts = host.update(cx, |p, _| p.studio_outline()).unwrap();
                 assert!(parts.sheets.is_empty() && parts.parts.iter().any(|p| p.reference == "R1" && p.layer.as_deref() == Some("F.Cu")), "{parts:?}");
+                assert!(!parts.nets.is_empty() && parts.zones == 1, "{parts:?}");
 
                 // What it asks: a part of the outline, a tool, and another page, which the pane leaves to it.
                 second.update(cx, |p, cx| p.show_item(outline.parts[0].id, cx)).unwrap();

@@ -1276,6 +1276,26 @@ impl KicadBloodPane {
         if self.mode() != mode && !pages {
             self.enter(mode, cx);
         }
+        self.do_action(mode, does, window, cx);
+        answer(request, Ok(()));
+    }
+    /// Whether the editor of `mode` has the action that KiCad calls `action`, as `pcbnew.InteractiveRouter.SingleTrack`.
+    pub fn has_action(action: &str, mode: EditorMode) -> bool {
+        does(action, mode).is_some()
+    }
+    /// Runs one of KiCad's actions by its name on the page of this pane, for a press in a host's own bars. A tool in hand
+    /// gives way to it, as it does to one from the editor's own bars; an open dialog does not.
+    pub fn run_action(&mut self, action: &str, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        let mode = self.mode();
+        let does = does(action, mode).ok_or_else(|| format!("This editor has no action {action}"))?;
+        if self.overlaid() && does != Does::Run(Command::Cancel) {
+            return Err("Close the open dialog first".into());
+        }
+        self.do_action(mode, does, window, cx);
+        Ok(())
+    }
+    /// On the page that is shown, which is that of `mode`.
+    fn do_action(&mut self, mode: EditorMode, does: Does, window: &mut Window, cx: &mut Context<Self>) {
         match does {
             Does::Id(id) => self.act(UiAction::ExecuteCommand(id.into()), window, cx),
             Does::Run(Command::Page(to)) if to == self.mode() => {}
@@ -1392,7 +1412,6 @@ impl KicadBloodPane {
                 cx.notify();
             }
         }
-        answer(request, Ok(()));
     }
     /// Changes the tools of the editor that is shown.
     fn hand(&mut self, change: impl FnOnce(&mut Tools), cx: &mut Context<Self>) {
@@ -1527,6 +1546,19 @@ mod tests {
         assert_eq!(to(undo, 3, BOTH), EditorMode::Pcb);
         assert_eq!(to("eeschema.InspectionTool.runERC", 0, BOTH), EditorMode::Schematic);
         assert_eq!(to("pcbnew.DRCTool.runDRC", 0, BOTH), EditorMode::Pcb);
+    }
+
+    #[test]
+    fn a_host_asks_by_the_names_that_kicad_has() {
+        let has = KicadBloodPane::has_action;
+        assert!(has("pcbnew.InteractiveRouter.SingleTrack", EditorMode::Pcb) && !has("pcbnew.InteractiveRouter.SingleTrack", EditorMode::Schematic));
+        assert!(has("eeschema.InteractiveDrawingLineWireBus.drawWires", EditorMode::Schematic));
+        for mode in [EditorMode::Pcb, EditorMode::Schematic] {
+            for action in ["common.Control.save", "common.Interactive.undo", "common.Interactive.cancel"] {
+                assert!(has(action, mode), "{action}");
+            }
+            assert!(!has("SingleTrack", mode) && !has("", mode));
+        }
     }
 
     #[test]
