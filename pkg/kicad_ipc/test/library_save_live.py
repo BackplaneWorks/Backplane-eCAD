@@ -33,6 +33,7 @@ def deep(m, path):
     return bytes(m).decode()
 bad = 0
 with tempfile.TemporaryDirectory(prefix="ls") as d:
+    d = d.replace(os.sep, "/")
     def w(n, t): os.makedirs(os.path.dirname(d + "/" + n), exist_ok=True); open(d + "/" + n, "w", newline="\n").write(t)
     w("t.kicad_sym", SYM); w("t.pretty/P.kicad_mod", FP); w("t.kicad_pro", "{}")
     w("sym-lib-table", '(sym_lib_table (version 7) (lib (name "T") (type "KiCad") (uri "${KIPRJMOD}/t.kicad_sym") (options "") (descr "")))\n')
@@ -49,7 +50,7 @@ with tempfile.TemporaryDirectory(prefix="ls") as d:
                 if st != "AS_NOT_READY" or time.monotonic() > end: break
                 time.sleep(.05)
             assert st == "AS_OK", (st, msg); doc = ld(1, one(data, 1))
-            lib = f"{d}/{file}"; raw = lambda: {r + "/" + n: open(os.path.join(r, n), "rb").read() for r, _, ns in os.walk(d) for n in ns if n.endswith((".kicad_sym", ".kicad_mod"))}
+            lib = f"{d}/{file}"; raw = lambda: {r.replace(os.sep, "/") + "/" + n: open(os.path.join(r, n), "rb").read() for r, _, ns in os.walk(d) for n in ns if n.endswith((".kicad_sym", ".kicad_mod"))}
             def get():
                 st, msg, _, data = c.send("kiapi.common.commands.GetItemsFromLibrary", num(1, kind) + ld(3, ld(1, "T") + ld(2, name)))
                 items = [v for n, _, v in fields(data) if n == 3]; assert st == "AS_OK" and len(items) == 1, (st, msg, data[:200]); return items[0]

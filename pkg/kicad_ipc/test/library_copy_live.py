@@ -1,6 +1,7 @@
 """library_copy_live.py PACKAGE KICAD_FOLDER: copies parts from a library and from a board over the API, with and without overwrite and rename,
 and deletes some. Every library must open in KiCad and hold what it should; one that is refused keeps every byte. Parts of a board must be as
 KiCad's own server saves them. Works in a throwaway project."""
+import sys; [o.reconfigure(encoding="utf-8", errors="backslashreplace") for o in (sys.stdout, sys.stderr)]
 import json, os, re, shutil, subprocess, sys, tempfile, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import kipc
@@ -159,6 +160,7 @@ def run(server, d):
         finally: p.kill(); p.wait()
     return res
 with tempfile.TemporaryDirectory(prefix="lc") as t:
+    t = t.replace(os.sep, "/")
     got = {s: (os.mkdir(f"{t}/{s}"), run(s, f"{t}/{s}"))[1] for s in ("ours", "kicad")}
 bad = []
 for n, (k, old, _) in CASES.items():
