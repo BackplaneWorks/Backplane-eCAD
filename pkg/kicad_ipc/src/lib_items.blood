@@ -3,7 +3,7 @@
 /// symbols (`.kicad_sym`) as `kiapi.schematic.types.SchematicSymbol`.
 namespace kicad_ipc
 
-priv fn pack_footprint_from_mod(mod_text: str, nickname: str, entry_name: str) -> Option<std.bytes.Bytes> needs { std.sys.Random } {
+priv fn pack_footprint_from_mod(mod_text: str, nickname: str, entry_name: str) -> Option<std.bytes.Bytes> {
     let t = kicad_sexpr.tree(mod_text) catch { _ => return .None }
     if !t.is("footprint") && !t.is("module") { return .None }
     let items = t.items()
@@ -11,9 +11,10 @@ priv fn pack_footprint_from_mod(mod_text: str, nickname: str, entry_name: str) -
         items[1] = kicad_sexpr.quoted("$nickname:$entry_name")
     }
     let named = kicad_sexpr.Tree.List(move items)
-    let a = Around {}
+    let a = Around { version: std.num.parse_i64(named.value("version", 0)) ?? 0 }
     let home = standing_of(named) catch { _ => return .None }
-    let id = fresh_id()
+    // The same each time it is read, so that what is sent back is known again.
+    let id = kicad_doc.definition_id("$nickname:$entry_name")
     let texts: Vec<(u64, Lettering)> = []
     let rows = field_rows(named, home, false, a, mut texts)
     let def = definition_message(named, id, home, rows, texts, a) catch { _ => return .None }
@@ -64,61 +65,48 @@ priv fn lib_get_items_from_in(home: eeschema.erc.LibraryHome, dir: str, body: [u
                 }
             }
         } else if typ == 1 {
-            if !lib_is_symdir(path) {
-                let raw_opt: Option<str> = try std.sys.Fs.read_text(path)
-                let .Some(raw) = raw_opt else { continue }
-                for entry in entries {
-                    if pack_symbol_from_lib(raw, nick, entry) is .Some(pb) {
-                        put_any(mut out, 3, "kiapi.schematic.types.SchematicSymbol", pb.view_of())
-                        found += 1
-                    }
-                }
-            } else {
-                let combined_opt: Option<str> = .None
-                for entry in entries {
-                    let packed: Option<std.bytes.Bytes> = .None
-                    let direct = kicad_cli.paths.join(path, "${kicad_sexpr.item_file_name(entry)}.kicad_sym")
-                    let raw_opt: Option<str> = try std.sys.Fs.read_text(direct)
-                    if raw_opt is .Some(raw) {
-                        let t_opt: Option<kicad_sexpr.Tree> = try kicad_sexpr.tree(raw)
-                        if t_opt is .Some(lib_tree) && find_symbol_tree(lib_tree, entry) is .Some(sym) {
-                            let ext = sym.value("extends", 0)
-                            if ext.is_empty() {
-                                packed = .Some(library_symbol(sym, sym.clone(), nick, entry, ""))
-                            } else if find_symbol_tree(lib_tree, ext) is .Some(base) {
-                                packed = .Some(library_symbol(sym, base, nick, entry, ext))
-                            } else {
-                                let base_file = kicad_cli.paths.join(path, "${kicad_sexpr.item_file_name(ext)}.kicad_sym")
-                                let braw_opt: Option<str> = try std.sys.Fs.read_text(base_file)
-                                if braw_opt is .Some(braw) {
-                                    let bt_opt: Option<kicad_sexpr.Tree> = try kicad_sexpr.tree(braw)
-                                    if bt_opt is .Some(bt) && find_symbol_tree(bt, ext) is .Some(base) {
-                                        packed = .Some(library_symbol(sym, base, nick, entry, ext))
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if packed.is_none() {
-                        if combined_opt.is_none() {
-                            if (try eeschema.library.load_symbols(path)).ok() is .Some(all_syms) {
-                                combined_opt = .Some(eeschema.symbol_format.write(all_syms))
-                            }
-                        }
-                        if combined_opt is .Some(comb) {
-                            packed = pack_symbol_from_lib(comb, nick, entry)
-                        }
-                    }
-                    if packed is .Some(pb) {
-                        put_any(mut out, 3, "kiapi.schematic.types.SchematicSymbol", pb.view_of())
-                        found += 1
-                    }
+            let texts: Map<str, str> = Map.new()
+            for entry in entries {
+                if library_entry(path, entry, mut texts) is .Some(w) {
+                    put_any(mut out, 3, SYMBOL_TYPE, library_symbol_message(w.0, nick, entry, w.1).view_of())
+                    found += 1
                 }
             }
         }
     }
     if found == 0 { return refuse(BAD, "none of the requested items were found") }
     good("kiapi.common.commands.GetItemsResponse", move out)
+}
+
+priv fn file_or_none(path: str) -> str needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    text ?? ""
+}
+
+/// The symbol `entry` of the library at `path`, whole, and the name it derives from. `texts` keeps the files read.
+priv fn library_entry(path: str, entry: str, mut texts: Map<str, str>) -> Option<(kicad_sexpr.Tree, str)> needs { std.sys.Fs } {
+    if !lib_is_symdir(path) {
+        if !texts.contains(path) { texts.insert(path.clone(), file_or_none(path)) }
+        return whole_symbol(texts.lookup(path) ?? "", entry)
+    }
+    // A folder has a file for each symbol, as a rule under its name. What it derives from is in files of its own.
+    let few: Vec<eeschema.symbol_format.Entry> = []
+    let next = entry.clone()
+    while !next.is_empty() && eeschema.symbol_format.find(few, next).is_none() {
+        let file = kicad_cli.paths.join(path, "${kicad_sexpr.item_file_name(next)}.kicad_sym")
+        if !texts.contains(file) { texts.insert(file.clone(), file_or_none(file)) }
+        let there = eeschema.symbol_format.read(texts.lookup(file) ?? "") catch { _ => break }
+        let .Some(i) = eeschema.symbol_format.find(there, next) else { break }
+        next = there[i].parent.clone()
+        few.push(there.swap_remove(i) catch { _ => break })
+    }
+    if next.is_empty() && !few.is_empty() { return whole_symbol(eeschema.symbol_format.write(few), entry) }
+    let whole = "$path/"
+    if !texts.contains(whole) {
+        let all = (try eeschema.library.load_symbols(path)).ok() ?? []
+        texts.insert(whole.clone(), eeschema.symbol_format.write(all))
+    }
+    whole_symbol(texts.lookup(whole) ?? "", entry)
 }
 
 test "GetItemsFromLibrary loads footprints and symbols and matches KiCad 17.4 errors" {

@@ -189,25 +189,67 @@ priv fn handle_save_library_items(s: Server, body: [u8]) -> Reply needs { std.sy
     if target_nick.is_empty() { return refuse(BAD, "library is required") }
     let items = every(body, 3)
     if items.is_empty() { return refuse(BAD, "at least one item is required") }
-    let lib_path = match libops_resolve_nickname(s, ltype, target_nick, true) {
-        .Ok(x) => x.path.clone(),
-        .Err(r) => return r,
-    }
-    let wanted = if ltype == 1 { "kiapi.schematic.types.SchematicSymbol" } else { "kiapi.board.types.Footprint" }
-    let o = std.bytes.Bytes.new()
+    let to = match libops_resolve_nickname(s, ltype, target_nick, true) { .Ok(x) => x, .Err(r) => return r }
+    let overwrite = uint(body, 4) != 0
+    // Each is turned into the text of a library first: why it cannot be, or what the library does not keep of it.
+    let texts: Vec<eeschema.library.NamedText> = []
+    let told: Vec<(str, bool, str)> = []
     for f in items {
         let any = body[f.from..f.to]
-        let url = text(any, 1)
-        let right = url == wanted || url.ends_with("/$wanted")
-        let name = if right { text(part(part(any, 2), 1), 2) } else { "" }
-        // Nothing may say that an item is saved when its pins, pads and drawing are not.
-        let why = if !right { "a ${if ltype == 1 { "symbol" } else { "footprint" }} library takes $wanted items, not $url" }
-            else if name.is_empty() { "the ${if ltype == 1 { "symbol" } else { "footprint" }} needs id.entry_name (its name in the library)" }
-            else { "this server cannot store an item from a message yet, and the library is as it was; give its text to ImportLibraryItems as source_text" }
-        libops_put_item_result(mut o, target_nick, name, LIS_FAILED, "", false, why)
+        let name = text(part(part(any, 2), 1), 2)
+        let notes: Vec<str> = []
+        let made: Result<str, str> = library_text(ltype, any, target_nick, name, to.path, overwrite, mut notes)
+        match made {
+            .Ok(t) => {
+                texts.push(eeschema.library.NamedText { name: name.clone(), text: t })
+                told.push((name, true, if notes.is_empty() { "" } else { "a library does not keep ${std.text.join(notes, ", ")}" }))
+            }
+            .Err(why) => told.push((name, false, "$why; nothing of this item was written"))
+        }
     }
-    put_text(mut o, 2, lib_path)
-    good("kiapi.backplane.LibraryItemsResult", move o)
+    let done = if texts.is_empty() { eeschema.library.ItemsReply { library_path: to.path.clone() } }
+        else { eeschema.library.save_into(eeschema.library.ItemsRequest { kind: library_kind(ltype), library: target_nick.clone(), overwrite, items: move texts, env: Map.new() }, to) }
+    if !done.error.is_empty() { return libops_reply(done) }
+    let all = eeschema.library.ItemsReply { library_path: done.library_path.clone() }
+    let next: u64 = 0
+    for t in told {
+        if !t.1 { all.items.push(eeschema.library.ItemResult { library: target_nick.clone(), name: t.0.clone(), status: "LIS_FAILED", message: t.2.clone() }); continue }
+        let row = done.items[next].clone()
+        next += 1
+        if row.message.is_empty() { row.message = t.2.clone() }
+        all.items.push(row)
+    }
+    libops_reply(all)
+}
+
+/// A symbol or footprint sent as the message `any`, as the library at `path` is to have it.
+priv fn library_text(ltype: u64, any: [u8], nickname: str, name: str, path: str, overwrite: bool, mut notes: Vec<str>) -> Result<str, str> needs { std.sys.Fs } {
+    let wanted = if ltype == 1 { "kiapi.schematic.types.SchematicSymbol" } else { "kiapi.board.types.Footprint" }
+    let kind = if ltype == 1 { "symbol" } else { "footprint" }
+    if cut_slash(text(any, 1)) != wanted { return .Err("a $kind library takes $wanted items, not ${text(any, 1)}") }
+    if name.is_empty() { return .Err("the $kind needs id.entry_name (its name in the library)") }
+    try {
+        if ltype == 1 {
+            let stored = eeschema.symbol_format.stored_name(name)
+            let t = symbol_to_store(part(any, 2), stored, mut notes)?
+            if !overwrite { return .Ok(t) }
+            // The files a symbol carries are not in its message, so those of the one it replaces stay.
+            let read: Map<str, str> = Map.new()
+            let .Some(old) = library_entry(path, stored, mut read) else { return .Ok(t) }
+            let .Some(files) = old.0.find("embedded_files") else { return .Ok(t) }
+            let items = (kicad_sexpr.tree(t) catch { _ => return .Err("the result cannot be read back") }).items()
+            items.push(files)
+            let whole: kicad_sexpr.Tree = .List(move items)
+            return .Ok(whole.pretty())
+        }
+        let old = if overwrite { file_or_none(kicad_cli.paths.join(path, "${kicad_sexpr.item_file_name(name)}.kicad_mod")) } else { "" }
+        let version: i64 = 0
+        if !old.is_empty() {
+            let t = kicad_sexpr.tree(old) catch { _ => return .Err("the footprint it would replace cannot be read") }
+            version = std.num.parse_i64(t.value("version", 0)) ?? 0
+        }
+        .Ok(footprint_to_store(part(any, 2), name, old, version, kicad_doc.definition_id("$nickname:$name"))?)
+    } catch { Unsupported { what } => .Err("this server cannot store $what") }
 }
 
 /// Unified dispatcher for Backplane library authoring & import RPCs.

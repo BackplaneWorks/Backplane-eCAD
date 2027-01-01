@@ -80,7 +80,7 @@ with tempfile.TemporaryDirectory(prefix="ls") as d:
                     n0, n1 = len(re.findall(marks, first[lib].decode())), len(re.findall(marks, now))
                     if n0 != n1 or not n0: faults.append(f"{n0} pins or pads before, {n1} after")
                     back = one(get(), 2)
-                    if back != one(item, 2): faults.append("what reads back is not what was sent")
+                    if (put(back, keys, NEW) if item is changed else back) != one(item, 2) or item is changed and deep(back, keys) != NEW: faults.append("what reads back is not what was sent")
                     if (NEW in now) != (item is changed): faults.append("the keywords in the file are not those sent")
                 faults += [v for v in [kicad_reads()] if v]; bad += bool(faults)
                 print("FAIL" if faults else "ok  ", f"{file} {what}: status {code} {why!r}", *faults, sep="\n     " if faults else " ")

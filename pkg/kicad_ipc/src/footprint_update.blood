@@ -40,7 +40,12 @@ priv fn put_word(mut items: Vec<kicad_sexpr.Tree>, order: [str], name: str, valu
 
 priv fn long_text(v: i64) -> str { kicad_sexpr.unfixed(v, 6) }
 /// A plain number with up to ten decimals.
-priv fn ratio_text(v: f64) -> str { kicad_sexpr.unfixed(std.f64.round(v * 10000000000.0).to_i64(), 10) }
+/// Ten digits after the zeros, as KiCad writes them.
+priv fn ratio_text(v: f64) -> str {
+    let (by, digits): (f64, u64) = (10000000000.0, 10)
+    while v != 0.0 && std.f64.abs(v) * by < 1000000000.0 && digits < 16 { by *= 10.0; digits += 1 }
+    kicad_sexpr.unfixed(std.f64.round(v * by).to_i64(), digits)
+}
 priv fn angle_text(v: f64) -> str { kicad_sexpr.unfixed(std.f64.round(v * 1000000.0).to_i64(), 6) }
 priv fn yes_no(name: str, on: bool) -> kicad_sexpr.Tree { kicad_sexpr.atoms(name, [if on { "yes" } else { "no" }]) }
 priv fn if_yes(name: str, on: bool) -> Option<kicad_sexpr.Tree> { if on { .Some(yes_no(name, true)) } else { .None } }
@@ -112,6 +117,12 @@ priv const NO_FIELDS: [u64; 0] = []
 
 /// Whether two messages say the same, zeros and rounding aside.
 priv fn same_message(a: [u8], b: [u8]) -> bool { a == b || not_stored(a, b, b).is_empty() && not_stored(b, a, a).is_empty() }
+
+/// The same, whatever footprint the items are in.
+priv fn same_item(key: str, a: [u8], b: [u8]) -> bool {
+    let up = [parent_field(key)]
+    a == b || not_stored(a, b, b, up).is_empty() && not_stored(b, a, a, up).is_empty()
+}
 
 // ---- attributes ----
 
@@ -328,6 +339,7 @@ priv struct Keyed { key: str, from: u64, to: u64 }
 priv fn keyed_items(message: [u8]) -> Vec<Keyed> {
     let out: Vec<Keyed> = []
     let nameless: Map<str, u64> = Map.new()
+    let named: Map<str, u64> = Map.new()
     if find(message, 6) is .Some(d) {
         for f in every(message[d.from..d.to], 11) {
             let (from, to) = (d.from + f.from, d.from + f.to)
@@ -337,6 +349,11 @@ priv fn keyed_items(message: [u8]) -> Vec<Keyed> {
                 let n = (nameless.lookup(key) ?? 0) + 1
                 nameless.insert(key.clone(), n)
                 key.push(" number $n")
+            } else {
+                // Some stock footprints have one id twice.
+                let n = (named.lookup(key) ?? 0) + 1
+                named.insert(key.clone(), n)
+                if n > 1 { key.push(" again $n") }
             }
             out.push(Keyed { key, from, to })
         }
@@ -423,7 +440,17 @@ priv fn child_keys(t: kicad_sexpr.Tree, home: Standing, all: [Keyed], a: Around)
 
 /// The field of a message with the parent of an item, which is not a client's to set; for a field its number.
 priv fn parent_field(key: str) -> u64 {
-    match key.split(" ")[0] { "kiapi.board.types.Pad" => 13, "kiapi.board.types.Field" => 1, "kiapi.board.types.Body3D" => 2, "kiapi.board.types.Zone" => 14, _ => 6 }
+    match key.split(" ")[0] { "kiapi.board.types.Pad" => 13, "kiapi.board.types.Field" => 1, "kiapi.board.types.Body3D" => 2, "kiapi.board.types.Zone" => 14, "kiapi.board.types.BoardTextBox" => 5, "kiapi.board.types.Table" => 14, "kiapi.board.types.Dimension" => 24, _ => 6 }
+}
+
+/// `not_stored` of a field, whose text has the parent, and an id that is made up where the file has none.
+priv fn field_stored(sent: [u8], now: [u8], old: [u8], t: kicad_sexpr.Tree) -> str {
+    let what = not_stored(sent, now, old, [1, 3])
+    if !what.is_empty() { return what }
+    let name = text(sent, 2)
+    let bare = t.parts().any({ x => x.is("property") && x.arg(0) == name && x.find("uuid").is_none() && x.find("tstamp").is_none() })
+    let deeper = if bare { not_stored(part(sent, 3), part(now, 3), part(old, 3), [1, 6]) } else { not_stored(part(sent, 3), part(now, 3), part(old, 3), [6]) }
+    if deeper.is_empty() { "" } else { "3.$deeper" }
 }
 
 /// The footprint `old` as the FootprintInstance `sent` has it, or what of it cannot be stored.
@@ -471,8 +498,15 @@ priv fn footprint_updated(old: str, message: [u8], parent: str, a: Around) -> Re
             // A place that is sent is where the field goes, though the footprint has moved.
             first.at = rows[k].text.at
             let l = restyled(said.view_of(), rows[k].text, first)
-            if same_look(l, rows[k].text) { continue }
-            changed.insert(i, .Some(dressed(x, l, rows[k].text, home, a)))
+            let it = x.clone()
+            // A field that comes brings its id.
+            let id = text(part(part(said.view_of(), 3), 1), 1).lower()
+            if rows[k].number == 0 && kicad_doc.valid_uuid(id) && !old_rows.any({ r => r.name == name }) {
+                let words = x.items()
+                put_word(mut words, FIELD_WORDS, "uuid", .Some(kicad_sexpr.strings("uuid", [id])))
+                it = .List(move words)
+            } else if same_look(l, rows[k].text) { continue }
+            changed.insert(i, .Some(dressed(it, l, rows[k].text, home, a)))
         }
     }
     // As in KiCad a definition is the whole of it: what it does not have goes, what is new comes.
@@ -495,8 +529,8 @@ priv fn footprint_updated(old: str, message: [u8], parent: str, a: Around) -> Re
             let new_one = part(sent[at.0..at.1], 2)
             let .Some(from) = there.lookup(key) else { continue }
             let old_one = part(before[from.0..from.1], 2)
-            if same_message(new_one, old_one) { continue }
-            if shifted.lookup(key) is .Some(q) { if same_message(new_one, part(after[q.0..q.1], 2)) { continue } }
+            if same_item(key, new_one, old_one) { continue }
+            if shifted.lookup(key) is .Some(q) { if same_item(key, new_one, part(after[q.0..q.1], 2)) { continue } }
             if items[i].is("pad") {
                 let pad = pad_updated(items[i], new_one, old_one, home, a)
                 if pad.pretty() != items[i].pretty() { changed.insert(i, .Some(pad)) }
@@ -583,7 +617,7 @@ priv fn footprint_updated(old: str, message: [u8], parent: str, a: Around) -> Re
         let o = there.lookup(key) ?? n
         let (x, y) = (part(now[n.0..n.1], 2), if there.contains(key) { part(before[o.0..o.1], 2) } else { now[0..0] })
         // The number of a field and the parent of an item are not a client's to set.
-        let what = not_stored(part(any, 2), x, y, [parent_field(key)], key.starts_with("$PAD_TYPE "))
+        let what = if key.starts_with("kiapi.board.types.Field ") { field_stored(part(any, 2), x, y, tree) } else { not_stored(part(any, 2), x, y, [parent_field(key)], key.starts_with("$PAD_TYPE ")) }
         if !what.is_empty() { return .Err("${key.replace("kiapi.board.types.", "")}: field $what") }
     }
     .Ok(out.clone())

@@ -598,8 +598,13 @@ pub fn save_items(r: ItemsRequest) -> ItemsReply needs { std.sys.Fs } {
     try {
         if r.kind != "symbol" && r.kind != "footprint" { fail because("SaveLibraryItems needs type LT_SYMBOL or LT_FOOTPRINT") }
         if r.items.is_empty() { fail because("SaveLibraryItems needs items") }
-        let all = rows(r.kind, r.project, r.global_table, r.env)
-        let to = writable(all, r.kind, r.library)?
+        save_into(r, writable(rows(r.kind, r.project, r.global_table, r.env), r.kind, r.library)?)
+    } catch { Trouble.Because { why } => ItemsReply { error: why } }
+}
+
+/// The same for a host that has looked the library up itself.
+pub fn save_into(r: ItemsRequest, to: Row) -> ItemsReply needs { std.sys.Fs } {
+    try {
         let from: Vec<Item> = []
         for x in r.items {
             if r.kind == "footprint" {
