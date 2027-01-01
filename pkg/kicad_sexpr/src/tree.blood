@@ -150,13 +150,11 @@ pub fn unquote(s: str) -> str {
     out.to_str() ?? ""
 }
 
-/// A word as KiCad writes it: it ends at its first zero.
 pub fn quote(s: str) -> str {
     let out = std.bytes.Bytes.with_capacity(s.len() + 2)
     out.push_byte('"')
     for i in 0..s.len() {
         let c = s.byte(i)
-        if c == 0 { break }
         if c == '\n' { out.push_str("\\n") }
         else if c == '\r' { out.push_str("\\r") }
         else {
@@ -292,12 +290,36 @@ pub fn unfixed(v: i64, digits: u64) -> str {
     "$sign$whole.$tail"
 }
 
-test "a word ends at its first zero, and nothing else is lost" {
+/// A finished text with each of its words ending at its first zero, which is where KiCad stops writing one.
+pub fn cut_at_zeros(text: str) -> str {
+    let at: u64 = 0
+    while at < text.len() && text.byte(at) != 0 { at += 1 }
+    if at == text.len() { return text.clone() }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let (quoted, skips) = (false, false)
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if quoted && c == '\\' && i + 1 < text.len() {
+            if !skips { out.push_byte(c); out.push_byte(text.byte(i + 1)) }
+            i += 2
+            continue
+        }
+        if c == '"' { quoted = !quoted; skips = false }
+        else if c == 0 { skips = quoted }
+        if !skips && c != 0 { out.push_byte(c) }
+        i += 1
+    }
+    out.to_str() ?? text.clone()
+}
+
+test "a word of a finished text ends at its first zero, and nothing else is lost" {
     let cut = "a\"b"
     cut.push_byte(0)
-    cut.push("c")
-    assert cut.len() == 5
-    assert quote(cut) == "\"a\\\"b\"" && quote("a\\b\n\r") == "\"a\\\\b\\n\\r\"" && quote("") == "\"\""
+    cut.push("c\"d")
+    let text = "(x ${quote(cut)} ${quote("e\\")} 1)"
+    assert text.len() > 20 && cut_at_zeros(text) == "(x \"a\\\"b\" \"e\\\\\" 1)"
+    assert cut_at_zeros("(x \"a\" 1)") == "(x \"a\" 1)"
 }
 
 test "an edited tree keeps every other token" {

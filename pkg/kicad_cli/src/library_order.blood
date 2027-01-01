@@ -1,20 +1,21 @@
-/// The order of a library symbol's shapes where one is an arc without a bend.
+/// The order of a library symbol's shapes and pins where "comes before" does not decide it.
 ///
-/// KiCad has the centre of such an arc at the edge of what 32 bits hold, and compares places by taking one from the other in
-/// 32 bits. That goes round, so "comes before" no longer holds from one shape to the next, and the order is what KiCad's
-/// sorted tree makes of the shapes as they come in.
+/// KiCad has the centre of an arc without a bend at the edge of what 32 bits hold, and compares places by taking one from the other in
+/// 32 bits. That goes round, so "comes before" no longer holds from one shape to the next. Pins 1 and 01 are one number to it, whatever
+/// else they have. The order is then what its sorting and its sorted tree make of the things as they come in.
 namespace kicad_cli.upgrade
 
 priv const NONE: u64 = 0xffffffff
-/// In place of a number of sorts: the shapes stay as they came, for a symbol that is written later.
+/// In place of a number of sorts: the things stay as they came, for a symbol that is written later.
 const AS_THEY_CAME: u64 = 99
 /// Further out than any drawing reaches.
 priv const FAR_OUT: i64 = 1000000000
 
 priv struct Leaf { left: u64, right: u64, up: u64, red: bool }
 
-/// A shape's place in KiCad's steps, and what decides between shapes in one place.
-priv struct Placed { x: i64, y: i64, rest: str }
+/// A shape's place in KiCad's steps, and what decides between shapes in one place. `unit` goes before all else. A pin has its `number`
+/// and what KiCad makes of that, `worth`.
+priv struct Placed { x: i64, y: i64, rest: str, unit: u64 = 0, number: str = "", worth: str = "" }
 
 /// `a - b` in 32 bits.
 priv fn gap(a: i64, b: i64) -> i64 {
@@ -23,9 +24,25 @@ priv fn gap(a: i64, b: i64) -> i64 {
 }
 
 priv fn comes_before(a: Placed, b: Placed) -> bool {
+    if a.unit != b.unit { return a.unit < b.unit }
+    if a.number != b.number { return a.worth < b.worth }
     if a.x != b.x { return gap(a.x, b.x) < 0 }
     if a.y != b.y { return gap(a.y, b.y) < 0 }
     a.rest < b.rest
+}
+
+priv fn placed_pin(number: str, rest: str) -> Placed { Placed { x: 0, y: 0, rest: rest.clone(), number: number.clone(), worth: natural(number) } }
+
+/// A word and its end, so that a word that begins another comes before it whatever is put behind them.
+priv fn ended(word: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(word.len() + 1)
+    for i in 0..word.len() {
+        let c = word.byte(i)
+        if c < 2 { out.push_byte(1) }
+        out.push_byte(if c < 2 { c + 1 } else { c })
+    }
+    out.push_byte(0)
+    out.to_str() ?? word.clone()
 }
 
 priv fn far_out(all: [Placed]) -> bool {
@@ -97,32 +114,124 @@ priv fn tree_order(all: [Placed]) -> Vec<u64> {
     out
 }
 
-/// One round of the insertion sort that `std::sort` does for up to 16 things.
-priv fn sorted_once(all: [Placed], order: [u64]) -> Vec<u64> {
-    let out: Vec<u64> = []
-    for n in order {
-        let at = out.len()
+/// The shapes `v[a..b]` in order, as the insertion sort of `std::sort` puts them. With `open` there is something before them that none
+/// of them comes before.
+priv fn insert_all(all: [Placed], mut v: Vec<u64>, a: u64, b: u64, open: bool) {
+    for i in (if open { a } else { a + 1 })..b {
+        let n = v[i]
+        let at = i
         // What comes before the first goes there at once, whatever stands between.
-        if at > 0 && comes_before(all[n], all[out[0]]) { at = 0 }
-        else { while at > 0 && comes_before(all[n], all[out[at - 1]]) { at -= 1 } }
-        out.push(n)
-        let k = out.len() - 1
-        while k > at { out[k] = out[k - 1]; k -= 1 }
-        out[at] = n
+        if !open && comes_before(all[n], all[v[a]]) { at = a }
+        else { while at > 0 && comes_before(all[n], all[v[at - 1]]) { at -= 1 } }
+        let k = i
+        while k > at { v[k] = v[k - 1]; k -= 1 }
+        v[at] = n
     }
+}
+
+/// Lets `n` down from place `hole` of the heap `v[a..a + len]`.
+priv fn sift(all: [Placed], mut v: Vec<u64>, a: u64, hole: u64, len: u64, n: u64) {
+    let top = hole
+    let at = hole
+    let child = hole
+    while len > 0 && child < (len - 1) / 2 {
+        child = 2 * (child + 1)
+        if comes_before(all[v[a + child]], all[v[a + child - 1]]) { child -= 1 }
+        v[a + at] = v[a + child]
+        at = child
+    }
+    if len % 2 == 0 && len > 1 && child == (len - 2) / 2 {
+        child = 2 * (child + 1)
+        v[a + at] = v[a + child - 1]
+        at = child - 1
+    }
+    while at > top && comes_before(all[v[a + (at - 1) / 2]], all[n]) { v[a + at] = v[a + (at - 1) / 2]; at = (at - 1) / 2 }
+    v[a + at] = n
+}
+
+priv fn heap_sort(all: [Placed], mut v: Vec<u64>, a: u64, b: u64) {
+    let len = b - a
+    if len < 2 { return }
+    let p = (len - 2) / 2 + 1
+    while p > 0 { p -= 1; sift(all, mut v, a, p, len, v[a + p]) }
+    let end = b
+    while end - a > 1 {
+        end -= 1
+        let n = v[end]
+        v[end] = v[a]
+        sift(all, mut v, a, 0, end - a, n)
+    }
+}
+
+/// Splits `v[a..b]` while it is long, as `std::sort` of GCC does it.
+priv fn split(all: [Placed], mut v: Vec<u64>, a: u64, b: u64, deep: u64) {
+    let (end, left) = (b, deep)
+    while end - a > 16 {
+        if left == 0 { heap_sort(all, mut v, a, end); return }
+        left -= 1
+        let (x, y, z) = (a + 1, a + (end - a) / 2, end - 1)
+        let (p, q, r) = (all[v[x]].clone(), all[v[y]].clone(), all[v[z]].clone())
+        let mid = if comes_before(p, q) { if comes_before(q, r) { y } else if comes_before(p, r) { z } else { x } } else if comes_before(p, r) { x } else if comes_before(q, r) { z } else { y }
+        v.swap(a, mid)
+        let (lo, hi) = (a + 1, end)
+        // An order that goes round can lead past the ends, where KiCad reads what is no shape.
+        loop {
+            while lo < v.len() && comes_before(all[v[lo]], all[v[a]]) { lo += 1 }
+            hi -= 1
+            while hi > 0 && comes_before(all[v[a]], all[v[hi]]) { hi -= 1 }
+            if lo >= hi { break }
+            v.swap(lo, hi)
+            lo += 1
+        }
+        split(all, mut v, lo, end, left)
+        end = lo
+    }
+}
+
+/// The shapes after one `std::sort` of GCC, which matters where "comes before" goes round.
+priv fn sorted_once(all: [Placed], order: [u64]) -> Vec<u64> {
+    let v: Vec<u64> = []
+    for n in order { v.push(n) }
+    let (deep, n) = (0u64, v.len())
+    while n > 1 { n /= 2; deep += 2 }
+    split(all, mut v, 0, v.len(), deep)
+    if v.len() > 16 { insert_all(all, mut v, 0, 16, false); insert_all(all, mut v, 16, v.len(), true) }
+    else { insert_all(all, mut v, 0, v.len(), false) }
+    v
+}
+
+/// The order KiCad has the things of each unit in before it writes them. Of a symbol it just made it sorted those of all units together `sorts` times. A symbol
+/// it reads, where `sorts` is 0, it sorts when a unit begins with a number (`numbers`) above all before it, and at the end.
+priv fn orders_by_unit(units: [Vec<Placed>], numbers: [u64], sorts: u64) -> Vec<Vec<u64>> {
+    let all: Vec<Placed> = []
+    let homes: Vec<(u64, u64)> = []
+    let order: Vec<u64> = []
+    let most: u64 = 1
+    for u in 0..units.len() {
+        if numbers[u] > most {
+            most = numbers[u]
+            if sorts == 0 { order = sorted_once(all, order) }
+        }
+        for k in 0..units[u].len() { order.push(all.len()); all.push(units[u][k].clone()); homes.push((u, k)) }
+    }
+    if sorts != AS_THEY_CAME { for _ in 0..std.num.max(sorts, 1) { order = sorted_once(all, order) } }
+    let out: Vec<Vec<u64>> = []
+    for _ in units { out.push([]) }
+    for k in order { out[homes[k].0].push(homes[k].1) }
     out
 }
 
-/// The order KiCad writes the shapes in after it sorted them `sorts` times. Of more than 16 the sorts are left out.
-priv fn left_order(all: [Placed], sorts: u64) -> Vec<u64> {
-    let order: Vec<u64> = []
-    for k in 0..all.len() { order.push(k) }
-    if sorts == AS_THEY_CAME { return order }
-    if all.len() <= 16 { for _ in 0..sorts { order = sorted_once(all, order) } }
+/// The order KiCad writes the shapes and the pins of a unit in, which it has in the orders given. One tree takes the shapes, then the
+/// texts, then the pins, so that what came before decides where a pin goes that counts as another one.
+priv fn written_order(shapes: [Placed], of_shapes: [u64], texts: u64, pins: [Placed], of_pins: [u64]) -> UnitOrder {
     let rows: Vec<Placed> = []
-    for k in order { rows.push(all[k].clone()) }
-    let out: Vec<u64> = []
-    for k in tree_order(rows) { out.push(order[k]) }
+    for k in of_shapes { let p = shapes[k].clone(); p.unit = 0; rows.push(p) }
+    for k in 0..texts { rows.push(Placed { x: k.to_i64(), y: 0, rest: "", unit: 1 }) }
+    for k in of_pins { let p = pins[k].clone(); p.unit = 2; rows.push(p) }
+    let out = UnitOrder {}
+    for k in tree_order(rows) {
+        if k < of_shapes.len() { out.shapes.push(of_shapes[k]) } else if k >= of_shapes.len() + texts { out.pins.push(of_pins[k - of_shapes.len() - texts]) }
+    }
     out
 }
 
@@ -143,5 +252,33 @@ test "an arc without a bend in a library and in a sheet of KiCad 17.4" {
     // A made-up Easy-PC symbol, whose shapes the two files have in different orders.
     let all: Vec<Placed> = []
     for (x, y) in [(-25400i64, 57150i64), (51257, 26487), (-2147483548, 13250), (-25400, 25400), (-39641, -144322)] { all.push(Placed { x, y, rest: "" }) }
-    assert left_order(all, 2) == [4, 3, 0, 1, 2] && left_order(all, 3) == [2, 4, 3, 0, 1]
+    for (sorts, want) in [(2u64, [4u64, 3, 0, 1, 2]), (3, [2, 4, 3, 0, 1])] { assert written_order(all, orders_by_unit([all.clone()], [1], sorts)[0], 0, [], []).shapes == want }
+}
+
+test "long rows are sorted as GCC does it, and units one after the other" {
+    let all: Vec<Placed> = []
+    for k in 0..300 { all.push(Placed { x: (k * 7919 % 307).to_i64(), y: 0, rest: "" }) }
+    let order: Vec<u64> = []
+    for k in 0..all.len() { order.push(k) }
+    let out = sorted_once(all, order)
+    for k in 1..out.len() { assert all[out[k - 1]].x < all[out[k]].x }
+    heap_sort(all, mut order, 0, order.len())
+    assert order == out
+    let units: Vec<Vec<Placed>> = [[Placed { x: 5, y: 0, rest: "", unit: 2 }, Placed { x: 1, y: 0, rest: "", unit: 2 }], [Placed { x: 9, y: 0, rest: "", unit: 1 }, Placed { x: 3, y: 0, rest: "", unit: 1 }]]
+    assert orders_by_unit(units, [2, 1], 2) == [[1, 0], [1, 0]] && orders_by_unit(units, [2, 1], AS_THEY_CAME) == [[0, 1], [0, 1]]
+}
+
+test "pins that count as one number stay as the sorting leaves them" {
+    // As KiCad 17.5 writes them: pin 1 at 10 before 01 at 0, and twice the same number by place.
+    assert orders_by_unit([[placed_pin("1", "b"), placed_pin("01", "a")]], [1], 0) == [[0, 1]]
+    let four = [placed_pin("1", "c"), placed_pin("01", "b"), placed_pin("1", "a"), placed_pin("01", "d")]
+    assert written_order([], [], 0, four, orders_by_unit([four.to_vec()], [1], 0)[0]).pins == [2, 0, 1, 3]
+    // Shapes and texts before them turn the tree another way.
+    let met: Vec<Vec<u64>> = []
+    for texts in 0..8u64 { met.push(written_order([], [], texts, four, [0, 3, 1, 2]).pins.clone()) }
+    assert met.any({ m => m != met[0] })
+    // With something in front of the place, a number that begins another one comes first, whatever follows there.
+    let zero = ""
+    zero.push_byte(0)
+    for more in [zero, "\u{1}", " "] { assert ended("A") < ended("A$more") && ended("") < ended(more) && ended(more) < ended("$more$more") }
 }

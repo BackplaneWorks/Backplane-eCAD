@@ -224,8 +224,8 @@ pub fn arc_is_line(t: kicad_sexpr.Tree) -> bool {
     is_straight(a, m, b, arc_center(real(a), real(m), real(b)))
 }
 
-/// EDA_SHAPE::computeArcBBox of an arc with its centre as far away as KiCad's numbers go. A sum past their end comes
-/// out at the other one.
+/// EDA_SHAPE::computeArcBBox: a filled arc takes in its centre. Where that is far away, a sum past the end of KiCad's
+/// numbers comes out at the other one.
 fn far_arc_box(f: Figure) -> Box {
     let (o, long, _, _) = shape_arc(f.pts[0], f.pts[1], f.pts[2])
     let r = high(1, near(std.f64.min(long, 1073741823.5)))
@@ -245,7 +245,7 @@ fn far_arc_box(f: Figure) -> Box {
     box
 }
 
-fn wrapped(v: i64) -> i64 { if v > 2147483647 { v - 4294967296 } else if v < -2147483648 { v + 4294967296 } else { v } }
+pub fn wrapped(v: i64) -> i64 { if v > 2147483647 { v - 4294967296 } else if v < -2147483648 { v + 4294967296 } else { v } }
 
 // An arc is kept in one winding.
 fn wind(mut f: Figure) {
@@ -253,9 +253,12 @@ fn wind(mut f: Figure) {
     let o = if f.stays { shape_arc(f.pts[0], f.pts[1], f.pts[2]).0 } else { P { x: near(c.x), y: near(c.y) } }
     let a = f.pts[0]
     let b = f.pts[2]
-    let sweep = turn(bearing((b.x - o.x).to_f64(), (b.y - o.y).to_f64()) - bearing((a.x - o.x).to_f64(), (a.y - o.y).to_f64()))
-    let mid = spin_about(a, o, -sweep / 2.0)
-    if apart(real(mid), real(f.pts[1])) > apart(real(mid), real(o)) {
+    // KiCad's whole numbers go round past their end, also here when the centre is far away.
+    let from = bearing(wrapped(a.x - o.x).to_f64(), wrapped(a.y - o.y).to_f64())
+    let to = bearing(wrapped(b.x - o.x).to_f64(), wrapped(b.y - o.y).to_f64())
+    let mid = spin_far(a, o, -(if to == from { 360.0 } else if to < from { to + 360.0 - from } else { to - from }) / 2.0)
+    let (p, q) = (P { x: wrapped(mid.x - f.pts[1].x), y: wrapped(mid.y - f.pts[1].y) }, P { x: wrapped(mid.x - o.x), y: wrapped(mid.y - o.y) })
+    if apart(real(p), PF { x: 0.0, y: 0.0 }) > apart(real(q), PF { x: 0.0, y: 0.0 }) {
         f.pts[0] = b
         f.pts[2] = a
     }
@@ -982,23 +985,12 @@ fn draw_stack(mut c: Canvas, mut font: Font, text: str, at: P, flat: bool, side:
 fn figure_box(f: Figure) -> Option<Box> {
     if f.pts.is_empty() { return .None }
     if f.oval is .Some(o) { return .Some(o.box().grown(high(f.stroke.width, 0) / 2)) }
-    if f.stays && f.kind == 'a' { return .Some(far_arc_box(f).grown(high(f.stroke.width, 0) / 2)) }
+    if f.kind == 'a' { return .Some(far_arc_box(f).grown(high(f.stroke.width, 0) / 2)) }
     let pts: Vec<P> = []
     for p in f.pts { pts.push(p) }
     if f.kind == 'z' {
         pts = []
         for q in curve_points(f.pts[0], f.pts[1], f.pts[2], f.pts[3], FINE) { pts.push(P { x: near(q.x), y: near(q.y) }) }
-    }
-    if f.kind == 'a' {
-        let (o, r, from, sweep) = arc_through(real(pts[0]), real(pts[1]), real(pts[2]))
-        let lo = if sweep < 0.0 { from + sweep } else { from }
-        let hi = if sweep < 0.0 { from } else { from + sweep }
-        for q in 0..9 {
-            let a = q.to_f64() * 90.0 - 360.0
-            if a < lo || a > hi { continue }
-            let (s, k) = sin_cos_deg(a)
-            pts.push(P { x: near(o.x + r * k), y: near(o.y + r * s) })
-        }
     }
     let box = box_of(pts[0], pts[0])
     for p in pts { box = box.join(box_of(p, p)) }
@@ -1111,6 +1103,15 @@ test "the box of an arc that is straight takes in what KiCad's numbers make of i
     let b = far_arc_box(f)
     assert b.x == -50800 && b.right() == 25400
     assert b.y == 38100 && b.bottom() == 1073741924
+}
+
+test "the box of a filled arc takes in its centre" {
+    let f = Figure { kind: 'a', pts: [P { x: 7071, y: -7071 }, P { x: 10000, y: 0 }, P { x: 7071, y: 7071 }], stroke: Stroke { width: 0, dash: .None, color: .None }, fill: 'n' }
+    let bare = figure_box(f) ?? box_of(f.pts[1], f.pts[1])
+    assert bare.x == 7071 && bare.right() == 10000 && bare.y == -7071 && bare.bottom() == 7071
+    f.fill = 'f'
+    let full = figure_box(f) ?? box_of(f.pts[1], f.pts[1])
+    assert full.x == 0 && full.right() == 10000
 }
 
 test "arcs laid flat are dots, each with its pen picked again" {

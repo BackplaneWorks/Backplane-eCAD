@@ -41,7 +41,28 @@ test "an Easy-PC board comes out as KiCad has it" {
         assert backs == 1
         assert b.zones.len() == 1 && b.zones[0].filled && b.zones[0].clear == 254000 && b.zones[0].layers.has(8)
         assert b.zones[0].fills[0].1.polys.len() == 1 && b.zones[0].fills[0].1.polys[0][0].len() == 702
+          let classes: Vec<str> = []
+        for c in b.pro.classes { classes.push("${c.name} ${c.track_width}") }
+        assert classes == ["Default -1", "It's 1000000", "Power 254000"]
+        // In the order of the file, not by name.
+        assert b.pro.patterns == [("CLK", "Power"), ("é1", "It's"), ("N11", "Power"), ("N13", "It's")]
     }
+}
+
+test "the usual net class of an Easy-PC board, and tracks beside the copper" {
+    let (e, _, _) = epc_design(epc_board_file(), "a.pcb")?
+    // The name is found in capitals or not.
+    e.top.defaults = e.all.len()
+    let usual = e.all[0].clone()
+    usual.class = "CDefaults"
+    usual.name = "POWER"
+    e.all.push(usual)
+    let o = EpcBoard { e, b: Board.new(), font: kicad_plot.Font.new(), frame: EpcFrame { x: 0, y: 0, off: 25400000 }, to: Map.new(), nets: Map.new(), made: Map.new() }
+    o.set_layers(false)
+    for l in o.layers { if o.layer(l) == F_CU || o.layer(l) == B_CU { o.to.insert(l, USER_1) } }
+    o.build()?
+    assert o.b.pro.classes[0].name == "Default" && o.b.pro.classes[0].track_width == 254000 && o.b.pro.classes.len() == 3
+    assert o.b.tracks.len() < 5 && o.b.vias.len() == 2
 }
 
 test "an Easy-PC board cut short is refused" {

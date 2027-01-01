@@ -203,7 +203,6 @@ fn may_be_board(name: str, d: [u8]) -> bool {
 fn refusal(format: str, name: str, d: [u8]) -> Option<(str, str)> {
     let boxed = kicad_import.is_compound(d)
     match format {
-        // KiCad falls over an empty file in Altium and Solidworks.
         "altium" => if d.is_empty() || boxed { .None } else { .Some(("Altium Designer", "Wrong file format")) },
         "solidworks" => if d.is_empty() || boxed { .None } else { .Some(("Solidworks PCB", "Wrong file format")) },
         "easypc" => if boxed { .None } else { .Some(("Easy-PC", "Not an Easy-PC / DesignSpark file: no compound file signature.")) },
@@ -309,6 +308,12 @@ fn run_kind(mut a: Asked, path: str, map: Vec<(str, str)>) -> u8 needs { std.sys
     else if low.ends_with(".cmpcbdoc") { maker = 2; kind = "Altium Circuit Maker" }
     else if !low.ends_with(".pcbdoc") { return 254 }
     let data = std.sys.Fs.read(path) catch { _ => return 254 }
+    if data.is_empty() && a.format != "auto" {
+        // KiCad falls over a file without a byte.
+        kicad_cli.paths.console("Importing '${a.file}' using $kind format...\n")
+        kicad_cli.paths.console_error("Error: Unhandled exception class: ${if std.os.windows() { "class std::invalid_argument" } else { "St16invalid_argument" }}  what: ")
+        return 255
+    }
     if !kicad_import.is_compound(data) {
         if !kicad_import.is_compound_head(data) { return 254 }
         // KiCad selects the importer from the signature before loading the header.
@@ -564,6 +569,7 @@ fn finish(mut a: Asked, move b: kicad_import.Board, kept: Vec<kicad_import.Kept>
     let made = if shelf { library(mut b, out, lib_source, kept, mut pens) } else { [] }
     let raw = kicad_sexpr.tree(b.text(kicad_cli.upgrade.plot_settings(), kept)) catch { _ => return 254 }
     let board = kicad_cli.upgrade.saved_board(raw, b.nets, "import ${stem_of(a.file)}", b.wide_zones()).pretty()
+    board = kicad_sexpr.cut_at_zeros(board)
     let beside = std.sys.Fs.read_text(with_ending(out, "kicad_pro")) ?? ""
     let whole = out.clone()
     if !kicad_cli.paths.absolute(whole) { if (try std.sys.Fs.resolve(".")).ok() is .Some(here) { whole = kicad_cli.paths.join(here, whole) } }

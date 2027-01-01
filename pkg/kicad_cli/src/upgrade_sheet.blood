@@ -113,17 +113,64 @@ priv fn sheet_defaults(parent: str, t: kicad_sexpr.Tree) -> Vec<kicad_sexpr.Tree
 }
 
 /// What the items of a file need to know about it. `sorts` is how often KiCad has sorted the shapes of a symbol it only just
-/// made before it writes them, 0 where that is not known.
-struct Sheet { root: str, project: str, wide_bold: bool, tilde_empty: bool, bom_turned: bool, dashed: bool, rename: bool, mend_arcs: bool, old_bars: bool, pins_alike: bool, fresh: bool, sorts: u64 = 0, lossy: bool = false }
+/// made before it writes them, 0 for one that it reads.
+struct Sheet { root: str, project: str, wide_bold: bool, tilde_empty: bool, bom_turned: bool, dashed: bool, rename: bool, mend_arcs: bool, old_bars: bool, pins_alike: bool, fresh: bool, sorts: u64 = 0, lossy: bool = false, order: UnitOrder = UnitOrder {} }
 
-/// Whether a library symbol has more than one unit.
-priv fn many_units(t: kicad_sexpr.Tree) -> bool {
+/// The order of a unit's shapes and of its pins; empty where sorting by what they are gives it.
+struct UnitOrder { shapes: Vec<u64> = [], pins: Vec<u64> = [] }
+
+/// Whether two pins have different numbers that count as one, as 1 and 01.
+priv fn twin_numbers(t: kicad_sexpr.Tree) -> bool {
+    let met: Map<str, str> = Map.new()
     for x in t.items() {
-        if !is_list(x, "symbol") { continue }
-        let name = x.arg(0).split("_")
-        if name.len() > 2 && whole_number(name[name.len() - 2]) > 1 { return true }
+        if !is_list(x, "pin") { continue }
+        let number = x.value("number", 0)
+        let worth = natural(number)
+        if (met.lookup(worth) ?? number) != number { return true }
+        met.insert(worth, number)
     }
     false
+}
+
+/// The order within each unit of a symbol whose shapes or pins cannot just be sorted. KiCad sorts those of all units together.
+priv fn unit_orders(t: kicad_sexpr.Tree, on: Sheet) -> Vec<UnitOrder> fails { NoUpgrade } {
+    let names: Vec<str> = []
+    let numbers: Vec<u64> = []
+    let (far, twins) = (false, false)
+    for x in t.items() {
+        if !is_list(x, "symbol") { continue }
+        for a in x.items() { if !far && is_list(a, "arc") { far = far_out(drawn([sheet_item(a, "symbol", on)?], on.mend_arcs, on.fresh, on.lossy)?.shapes().1) } }
+        if twin_numbers(x) { twins = true }
+        let bits = x.arg(0).split("_")
+        names.push(if bits.len() > 2 { "${part_key(bits[bits.len() - 2])}${part_key(bits[bits.len() - 1])}" } else { "" })
+        numbers.push(if bits.len() > 2 { whole_number(bits[bits.len() - 2]) } else { 0 })
+    }
+    if !far && !twins { return [] }
+    let sorted = names.clone()
+    sorted.sort()
+    let shapes: Vec<Vec<Placed>> = []
+    let pins: Vec<Vec<Placed>> = []
+    let texts: Vec<u64> = []
+    for x in t.items() {
+        if !is_list(x, "symbol") { continue }
+        let rows: Vec<kicad_sexpr.Tree> = []
+        for y in x.items() { if y is .List(_) { rows.push(sheet_item(y, "symbol", on)?) } }
+        let d = drawn(rows, on.mend_arcs, on.fresh, on.lossy)?
+        let (_, placed) = d.shapes()
+        let (_, legs) = d.pins()
+        texts.push(d.keys.filter({ k => k.byte(0) == '2' }).len())
+        let rank: u64 = 0
+        while sorted[rank] != names[shapes.len()] { rank += 1 }
+        for k in 0..placed.len() { placed[k].unit = rank }
+        for k in 0..legs.len() { legs[k].unit = rank }
+        shapes.push(placed)
+        pins.push(legs)
+    }
+    let of_shapes = orders_by_unit(shapes, numbers, on.sorts)
+    let of_pins = orders_by_unit(pins, numbers, on.sorts)
+    let out: Vec<UnitOrder> = []
+    for u in 0..names.len() { out.push(if on.sorts == AS_THEY_CAME { UnitOrder { shapes: of_shapes[u].clone(), pins: of_pins[u].clone() } } else { written_order(shapes[u], of_shapes[u], texts[u], pins[u], of_pins[u]) }) }
+    out
 }
 
 /// One item and all in it as KiCad writes them now.
@@ -139,8 +186,8 @@ priv fn sheet_item(t: kicad_sexpr.Tree, parent: str, on: Sheet) -> kicad_sexpr.T
         for i in 1..items.len() { rows.push(items[i].raw()) }
         return kicad_sexpr.strings("data", rows)
     }
-    // KiCad sorts the shapes of all units together, and how often is not known there.
-    let unsure = parent == "lib_symbols" && on.sorts > 0 && many_units(t)
+    let orders: Vec<UnitOrder> = if parent == "lib_symbols" && head == "symbol" { unit_orders(t, on)? } else { [] }
+    let unit: u64 = 0
     let children: Vec<kicad_sexpr.Tree> = []
     let words: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom(match head { "convert" => "body_style", "directive_label" => "netclass_flag", _ => head })]
     for i in 1..items.len() {
@@ -188,7 +235,7 @@ priv fn sheet_item(t: kicad_sexpr.Tree, parent: str, on: Sheet) -> kicad_sexpr.T
             children.push(kicad_sexpr.atoms("at", [from_steps(steps(x.arg(0))), from_steps(steps(x.arg(1))), if number(x.arg(2)) == 180.0 { "0" } else { "90" }]))
             continue
         }
-        let y = if unsure { sheet_item(x, "part", Sheet { sorts: 0, ..on.clone() })? } else { sheet_item(x, if parent == "lib_symbols" { "part" } else { head }, on)? }
+        let y = if name == "symbol" && unit < orders.len() { unit += 1; sheet_item(x, "part", Sheet { order: orders[unit - 1].clone(), ..on.clone() })? } else { sheet_item(x, if parent == "lib_symbols" { "part" } else { head }, on)? }
         // A hidden text says so itself.
         if name == "effects" && y.find("hide") is .Some(h) {
             if h.arg(0) == "yes" { children.push(flag("hide")) }
@@ -238,7 +285,7 @@ priv fn sheet_item(t: kicad_sexpr.Tree, parent: str, on: Sheet) -> kicad_sexpr.T
     if head == "project" && words.len() == 2 && on.rename && !on.fresh {
         for c in children { if c.head() == "path" && (kicad_sexpr.unquote(c.parts()[1].raw()) == "/${on.root}" || kicad_sexpr.unquote(c.parts()[1].raw()).starts_with("/${on.root}/")) { words[1] = kicad_sexpr.quoted(on.project) } }
     }
-    if parent == "part" && head == "symbol" { children = drawings(children, on.mend_arcs, on.fresh, on.sorts, on.lossy)? }
+    if parent == "part" && head == "symbol" { children = drawings(children, on.mend_arcs, on.fresh, on.lossy, on.order)? }
     if parent == "lib_symbols" { children = every_unit(children, kicad_sexpr.unquote(words[1].raw())) }
     if parent == "lib_symbols" || (head == "symbol" && parent != "part") { children = every_field(children, t, parent == "lib_symbols", on.fresh)? }
     if head == "polyline" && parent == "kicad_sch" && on.dashed {
@@ -263,7 +310,37 @@ priv fn sheet_item(t: kicad_sexpr.Tree, parent: str, on: Sheet) -> kicad_sexpr.T
     let names: Vec<str> = []
     for w in order.split(" ") { names.push(w.clone()) }
     for c in arranged(children, names, []) { words.push(c.clone()) }
-    .List(move words)
+    let whole: kicad_sexpr.Tree = .List(move words)
+    if head == "arc" && !on.fresh { if straight_arc(whole) is .Some(line) { return line } }
+    whole
+}
+
+/// A drawing of a sheet, text box, table or rule area as KiCad has it once it has read it: a fill like the outline takes the
+/// colour of the stroke (fixupSchFillMode). A stroke that comes after the fill is not known yet.
+pub fn sheet_fill(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    if t.is("table") || t.is("cells") || t.is("rule_area") {
+        let out: Vec<kicad_sexpr.Tree> = []
+        for x in t.items() { out.push(if x is .List(_) { sheet_fill(x) } else { x.clone() }) }
+        return .List(move out)
+    }
+    match t.head() { "arc" | "bezier" | "circle" | "rectangle" | "polyline" | "ellipse" | "ellipse_arc" | "text_box" | "table_cell" => {}, _ => return t.clone() }
+    let color = kicad_sexpr.atoms("color", ["0", "0", "0", "0"])
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in t.items() {
+        if x.is("stroke") { if x.find("color") is .Some(c) { color = c.clone() } }
+        out.push(if x.is("fill") && x.value("type", 0) == "outline" { .List([kicad_sexpr.atom("fill"), node("type", "color"), color.clone()]) } else { x.clone() })
+    }
+    .List(move out)
+}
+
+/// An arc of a sheet with its ends in the order KiCad keeps (SetArcGeometry); all else as it is.
+pub fn sheet_arc(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    if !t.is("arc") || straight_arc(t).is_some() || !kicad_plot.sheet_arc_turned(t.without(["start_shape", "end_shape"]), false) { return t.clone() }
+    let row = t.items().clone()
+    for i in 0..row.len() {
+        if row[i].is("start") { row[i] = kicad_sexpr.atoms("start", [t.value("end", 0), t.value("end", 1)]) } else if row[i].is("end") { row[i] = kicad_sexpr.atoms("end", [t.value("start", 0), t.value("start", 1)]) }
+    }
+    .List(move row)
 }
 
 /// A label turns the way its text is aligned: to the left or down when it ends at its anchor. An importer that says `as_told`
@@ -358,8 +435,56 @@ priv fn drawing_key(t: kicad_sexpr.Tree) -> str fails { NoUpgrade } {
 /// A place in whole steps, with down as positive.
 priv fn step_key(x: i64, y: i64) -> str { "${wide((x + 1000000000000).to_u64(), 14)}${wide((y + 1000000000000).to_u64(), 14)}" }
 
-/// The drawings of one unit in KiCad's order: shapes, texts, then pins by number. `sorts`: see `Sheet`.
-priv fn drawings(items: [kicad_sexpr.Tree], mend: bool, fresh: bool, sorts: u64 = 0, lossy: bool = false) -> Vec<kicad_sexpr.Tree> fails { NoUpgrade } {
+/// The drawings of one unit, and what KiCad sorts them by.
+priv struct Drawn { keys: Vec<str>, made: Vec<kicad_sexpr.Tree> }
+
+/// Which of the drawings are shapes, and where those are.
+priv fn Drawn.shapes(d: Drawn) -> (Vec<u64>, Vec<Placed>) {
+    let placed: Vec<Placed> = []
+    let shapes: Vec<u64> = []
+    for i in 0..d.keys.len() {
+        let key = d.keys[i].clone()
+        if key.byte(0) != '1' { continue }
+        shapes.push(i)
+        placed.push(Placed { x: whole_number(key[1..15]).to_i64() - 1000000000000, y: whole_number(key[15..29]).to_i64() - 1000000000000, rest: key[29..key.len() - 8].clone() })
+    }
+    (shapes, placed)
+}
+
+/// Which of the drawings are pins, and what KiCad compares of them.
+priv fn Drawn.pins(d: Drawn) -> (Vec<u64>, Vec<Placed>) {
+    let placed: Vec<Placed> = []
+    let pins: Vec<u64> = []
+    for i in 0..d.keys.len() {
+        if d.keys[i].byte(0) != '3' { continue }
+        pins.push(i)
+        let p = placed_pin(d.made[i].value("number", 0), pin_rest(d.made[i]))
+        // Pins with properties of their own come after the others.
+        p.worth = "${d.keys[i][1..2]}${p.worth}"
+        p.number = "${d.keys[i][1..2]}${p.number}"
+        placed.push(p)
+    }
+    (pins, placed)
+}
+
+/// The drawings of one unit in KiCad's order: shapes, texts, then pins by number, or as `given` has them.
+priv fn drawings(items: [kicad_sexpr.Tree], mend: bool, fresh: bool, lossy: bool = false, given: UnitOrder = UnitOrder {}) -> Vec<kicad_sexpr.Tree> fails { NoUpgrade } {
+    let d = drawn(items, mend, fresh, lossy)?
+    if !given.shapes.is_empty() {
+        let (shapes, _) = d.shapes()
+        for k in 0..given.shapes.len() { let i = shapes[given.shapes[k]]; d.keys[i] = "1${wide(k, 7)} ${wide(i, 7)}" }
+    }
+    if !given.pins.is_empty() {
+        let (pins, _) = d.pins()
+        for k in 0..given.pins.len() { let i = pins[given.pins[k]]; d.keys[i] = "3${wide(k, 7)} ${wide(i, 7)}" }
+    }
+    d.keys.sort()
+    let out: Vec<kicad_sexpr.Tree> = []
+    for k in d.keys { out.push(d.made[whole_number(k[k.len() - 7..k.len()])].clone()) }
+    out
+}
+
+priv fn drawn(items: [kicad_sexpr.Tree], mend: bool, fresh: bool, lossy: bool) -> Drawn fails { NoUpgrade } {
     let keys: Vec<str> = []
     let made: Vec<kicad_sexpr.Tree> = []
     let own = ""
@@ -374,7 +499,7 @@ priv fn drawings(items: [kicad_sexpr.Tree], mend: bool, fresh: bool, sorts: u64 
                 if own.is_empty() { own = c.pretty() }
                 if own != c.pretty() { fail NoUpgrade { what: "pins with different properties" } }
             }
-            key = "3${if x.find("custom_property") is .None { "0" } else { "1" }}${natural(number)} ${pin_rest(x)}"
+            key = "3${if x.find("custom_property") is .None { "0" } else { "1" }}${ended(natural(number))}${pin_rest(x)}"
         } else if is_list(x, "text") {
             if !lossy && x.find("hide") is .Some(_) && x.parts()[1].raw() == "private" { fail NoUpgrade { what: "a private hidden text in a library symbol" } }
             // Texts in one place go by their words, capital or not, and then by how wide and tall they are.
@@ -406,21 +531,7 @@ priv fn drawings(items: [kicad_sexpr.Tree], mend: bool, fresh: bool, sorts: u64 
         keys.push("$key ${wide(i, 7)}")
         made.push(move x)
     }
-    let placed: Vec<Placed> = []
-    let shapes: Vec<u64> = []
-    for i in 0..keys.len() {
-        if keys[i].byte(0) != '1' { continue }
-        shapes.push(i)
-        placed.push(Placed { x: whole_number(keys[i][1..15]).to_i64() - 1000000000000, y: whole_number(keys[i][15..29]).to_i64() - 1000000000000, rest: keys[i][29..keys[i].len()].clone() })
-    }
-    if sorts > 0 && far_out(placed) {
-        let order = left_order(placed, sorts)
-        for k in 0..order.len() { let i = shapes[order[k]]; keys[i] = "1${wide(k, 7)} ${wide(i, 7)}" }
-    }
-    keys.sort()
-    let out: Vec<kicad_sexpr.Tree> = []
-    for k in keys { out.push(made[whole_number(k[k.len() - 7..k.len()])].clone()) }
-    out
+    Drawn { keys, made }
 }
 
 /// Which of `words` this is, as sortable text.
@@ -779,8 +890,8 @@ priv fn every_unit(items: [kicad_sexpr.Tree], name: str) -> Vec<kicad_sexpr.Tree
     out
 }
 
-/// Where KiCad writes an item: by kind, then by id. In a `fresh` sheet a polyline of two points with a fill is a shape, not a line.
-priv fn sheet_place(t: kicad_sexpr.Tree, fresh: bool = false) -> str {
+/// Where KiCad writes an item: by kind, then by id. A polyline of two points is a line, and one with a fill a shape.
+priv fn sheet_place(t: kicad_sexpr.Tree) -> str {
     let id = kicad_sexpr.unquote(t.value("uuid", 0))
     if t.head() == "rule_area" { if t.find("polyline") is .Some(p) { id = kicad_sexpr.unquote(p.value("uuid", 0)) } }
     let corners: u64 = 0
@@ -788,7 +899,7 @@ priv fn sheet_place(t: kicad_sexpr.Tree, fresh: bool = false) -> str {
     let kind: u64 = match t.head() {
         "version" => 0, "generator" => 1, "generator_version" => 2, "uuid" => 3, "paper" => 4, "title_block" => 5, "lib_symbols" => 6,
         "arc" | "bezier" | "circle" | "rectangle" => 10,
-        "polyline" => if corners == 2 && !(fresh && t.find("fill").is_some()) { 16 } else { 10 },
+        "polyline" => if corners == 2 && t.find("fill").is_none() { 16 } else { 10 },
         "text" => 11, "text_box" => 12, "junction" => 13, "no_connect" => 14, "bus_entry" => 15, "wire" | "bus" => 16,
         "image" => 17, "table" => 18, "label" => 19, "global_label" => 20, "hierarchical_label" => 21, "rule_area" => 22, "netclass_flag" => 23,
         "symbol" => 24, "group" => 25, "sheet" => 26, "sheet_instances" => 27, "embedded_files" => 28, _ => 99,
@@ -814,10 +925,10 @@ pub fn unknown_sheet_record(src: str) -> bool {
     false
 }
 
-test "a filled polyline of two points is a line in a file and a shape in a sheet just made" {
+test "a polyline of two points is a line, and with a fill a shape that was an arc or is just made" {
     let t = kicad_sexpr.tree("(polyline (pts (xy 0 0) (xy 1 0)) (fill (type none)) (uuid \"a\"))") catch { _ => return assert false }
     let bare = t.without(["fill"])
-    assert sheet_place(t) == "16a" && sheet_place(t, true) == "10a" && sheet_place(bare, true) == "16a"
+    assert sheet_place(t) == "10a" && sheet_place(bare) == "16a"
 }
 
 test "unknown sheet tokens differ from unsupported records and future formats" {
@@ -954,7 +1065,8 @@ pub fn upgrade_schematic(src: str, project: str, aliases: Map<str, Vec<str>> = M
             // KiCad embeds no font in an upgrade and forgets that it was asked to.
             "embedded_fonts" => if x.arg(0) == "yes" && !(lossy && rename && seed.is_empty()) { fail NoUpgrade { what: "embedded fonts" } },
             "lib_symbols" => rows.push(library(sheet_item(x, "kicad_sch", on)?)),
-            _ => rows.push(sheet_item(x, "kicad_sch", on)?),
+            // `sch downgrade` did this to what it read, before it drew shapes of its own.
+            _ => rows.push(sheet_item(if rename && seed.is_empty() { sheet_arc(sheet_fill(x)) } else { x.clone() }, "kicad_sch", on)?),
         }
     }
     if whole.find("lib_symbols") is .None { rows.push(.List([kicad_sexpr.atom("lib_symbols")])) }
@@ -1013,7 +1125,7 @@ pub fn upgrade_schematic(src: str, project: str, aliases: Map<str, Vec<str>> = M
     }
     let keys: Vec<str> = []
     for i in 0..rows.len() {
-        let key = sheet_place(rows[i], on.fresh)
+        let key = sheet_place(rows[i])
         if key.starts_with("99") { fail NoUpgrade { what: "a ${rows[i].head()} on a sheet" } }
         if key.len() < 3 && keyed.contains(key) { fail NoUpgrade { what: "two ${rows[i].head()} on a sheet" } }
         let full = "$key ${wide(i, 7)}"
@@ -1234,6 +1346,26 @@ test "overbars, label directions and shapes at one place as KiCad reads old shee
 test "the scale of a picture keeps its digits" {
     let t = sheet_from("20250114", "(image (at 0 0) (scale 0.0634849) (uuid \"a0000000-0000-0000-0000-000000000000\") (data \"\"))")
     assert (t.find("image") ?? .List([])).value("scale", 0) == "0.0634849"
+}
+
+priv fn deep(t: kicad_sexpr.Tree, name: str) -> kicad_sexpr.Tree {
+    for x in t.parts() { if x is .List(_) { if x.is(name) { return x.clone() }; let y = deep(x, name); if y.is(name) { return y } } }
+    .List([])
+}
+
+test "a fill like the outline takes the colour of the stroke before it, and arcs turn one way" {
+    let red = "(stroke (width 0) (type solid) (color 255 0 0 1))"
+    for (text, want) in [("$red (fill (type outline))", "255 0 0 1"), ("(fill (type outline)) $red", "0 0 0 0"), ("(stroke (width 0)) (fill (type outline))", "0 0 0 0")] {
+        for (open, close) in [("(circle", ")"), ("(table (cells (table_cell \"x\"", ")))"), ("(rule_area (polyline", "))")] {
+            let t = sheet_fill(kicad_sexpr.tree("$open $text$close")?)
+            assert deep(t, "fill").value("type", 0) == "color" && (deep(t, "fill").find("color") ?? t).pretty() == kicad_sexpr.tree("(color $want)")?.pretty()
+        }
+    }
+    assert sheet_fill(kicad_sexpr.tree("(circle (fill (type background)))")?).find("fill") is .Some(_)
+    let one = sheet_arc(kicad_sexpr.tree("(arc (start 10 10) (mid 12 12) (end 14 10))")?)
+    let two = sheet_arc(kicad_sexpr.tree("(arc (start 14 10) (mid 12 12) (end 10 10))")?)
+    assert one.value("start", 0) == two.value("start", 0) && one.value("end", 0) == two.value("end", 0) && one.value("start", 0) != one.value("end", 0)
+    assert sheet_arc(kicad_sexpr.tree("(arc (start 14 10) (mid 12 10) (end 10 10))")?).value("start", 0) == "14"
 }
 
 test "arcs of an import go by the centre it tells, which is not kept" {

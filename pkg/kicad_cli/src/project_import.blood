@@ -275,9 +275,15 @@ fn make_netclass_json(nc: kicad_import.ProNetClass, template: std.json.Value) ->
     if nc.microvia_diameter >= 0 { obj = obj_set_sorted(obj, "microvia_diameter", nm_to_json(nc.microvia_diameter)) }
     if nc.microvia_drill >= 0 { obj = obj_set_sorted(obj, "microvia_drill", nm_to_json(nc.microvia_drill)) }
     if nc.track_width >= 0 { obj = obj_set_sorted(obj, "track_width", nm_to_json(nc.track_width)) }
-    if nc.via_diameter >= 0 { obj = obj_set_sorted(obj, "via_diameter", nm_to_json(nc.via_diameter)) }
+    // Below nothing is a size too; only -1 says there is none.
+    if nc.via_diameter != -1 { obj = obj_set_sorted(obj, "via_diameter", nm_to_json(nc.via_diameter)) }
     if nc.via_drill >= 0 { obj = obj_set_sorted(obj, "via_drill", nm_to_json(nc.via_drill)) }
     obj
+}
+
+/// The nets that a pattern names: itself, or those of a bus and of the buses in it.
+fn spelled_out(pattern: str, mut out: Vec<str>) {
+    if eeschema.erc.bus_parts(pattern) is .Some(members) { for m in members { spelled_out(m, mut out) } } else { out.push(pattern.clone()) }
 }
 
 fn apply_pro_settings(pro_txt: str, ps: kicad_import.ProSettings, pro_leaf: str = "") -> str {
@@ -362,8 +368,8 @@ fn apply_pro_settings(pro_txt: str, ps: kicad_import.ProSettings, pro_leaf: str 
                 let parr = std.buf.new<std.json.Value>()
                 let seen_pat: Set<str> = Set.new()
                 for (pat, cls) in ps.patterns {
-                    let mems = eeschema.erc.bus_members(pat)
-                    if mems.is_empty() { mems.push(pat.clone()) }
+                    let mems: Vec<str> = []
+                    spelled_out(pat, mut mems)
                     for m in mems {
                         let key = "$m\n$cls"
                         if seen_pat.contains(key) { continue }

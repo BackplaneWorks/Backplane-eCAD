@@ -752,7 +752,8 @@ fn EpcBoard.wires(mut o: EpcBoard) fails { Broken } {
         for c in o.e.of(o.e.all[n].shape, "CConnection") {
             let t = o.e.all[c].shape
             let layer = if o.e.is(t, "CTrack") { o.layer(o.e.all[t].node) } else { LOST }
-            if layer < 0 { continue }
+            // KiCad takes no track beside the copper.
+            if !is_copper(layer) { continue }
             let at: Vec<u64> = []
             for s in o.e.all[t].list { if o.e.is(s, "CTrackSegment") { at.push(s) } }
             for i in 1..at.len() {
@@ -821,7 +822,10 @@ fn EpcBoard.rules(mut o: EpcBoard) {
     o.b.pro.solder_mask_to_copper_clearance = std.num.max(0, o.e.setting(39)) * 100
     let track_space = std.num.max(0, if o.e.has_spaces() { o.e.space_between(2, 2) } else { 0 }) * 100
     let def_nc = ProNetClass { name: "Default", full: true, clearance: track_space }
-    let extra_nc: Vec<ProNetClass> = []
+    let usual = if o.e.top.defaults == 0 { "" } else { o.e.all[o.e.top.defaults].name.clone() }
+    let usual_met = false
+    // By name, and of two with one name the later.
+    let extra_nc: Vec<(str, ProNetClass)> = []
     let class_names: Map<u64, str> = Map.new()
     if o.e.setting(4) > 0 { o.b.epc_rule("Easy-PC minimum pad annular ring", "(constraint annular_width (min ${epc_mm(o.e.setting(4))}))", "A.Type == 'Pad'") }
     if o.e.setting(37) > 0 { o.b.epc_rule("Easy-PC minimum text size", "(constraint text_height (min ${epc_mm(o.e.setting(37))}))", "A.Type == 'Text'") }
@@ -845,22 +849,30 @@ fn EpcBoard.rules(mut o: EpcBoard) {
             if o.e.all[via].nums.len() > 1 && o.e.all[via].nums[1] > 0 { nc.via_drill = o.e.all[via].nums[1] * 100 }
         }
         if o.e.all[c].size > 0 { nc.diff_pair_gap = o.e.all[c].size * 100 }
-        extra_nc.push(nc)
+        if !usual_met && !usual.is_empty() && epc_same(name, usual) {
+            usual_met = true
+            def_nc = ProNetClass { name: "Default", ..nc.clone() }
+        }
+        nc.name = epc_said(known)
+        extra_nc = extra_nc.filter({ x => x.0 != known })
+        extra_nc.push((known.clone(), nc))
         if least > 0 && least != 0x7fffffff && !known.ends_with("\\") { o.b.epc_rule("Easy-PC net class $name minimum width", "(constraint track_width (min ${epc_mm(least)}))", "A.NetClass == '${known.replace("'", "\\'")}'") }
     }
     o.b.pro.classes.push(def_nc)
-    for nc in extra_nc { o.b.pro.classes.push(nc.clone()) }
-    let pats: Vec<(str, str)> = []
+    extra_nc.sort_by() { a, b => a.0.cmp(b.0) }
+    for (_, nc) in extra_nc { o.b.pro.classes.push(nc.clone()) }
+    // In the order the nets were read.
+    let pats: Vec<(u64, str, str)> = []
     for n in o.e.of(o.e.top.nets, "CNet") {
         let cls = o.e.all[n].label
         if class_names.lookup(cls) is .Some(cname) {
             if o.nets.lookup(n) is .Some(nid) {
-                if nid < o.b.nets.len() && !o.b.nets[nid].is_empty() { pats.push((o.b.nets[nid].clone(), cname.clone())) }
+                if nid < o.b.nets.len() { pats.push((n, epc_said(o.b.nets[nid]), epc_said(cname))) }
             }
         }
     }
     pats.sort_by() { a, b => a.0.cmp(b.0) }
-    o.b.pro.patterns = move pats
+    for (_, net, class) in pats { o.b.pro.patterns.push((net.clone(), class.clone())) }
     if !o.e.has_spaces() { return }
     for i in 0..5u64 { for j in i..5u64 {
         let (a, b) = (EPC_KINDS[i], EPC_KINDS[j])
@@ -966,6 +978,8 @@ fn EpcBoard.cleared(o: EpcBoard, l: u64, k: i64, net: u64) -> kicad_plot.PolySet
         }
         if last { break }
         let v = o.b.vias[at]
+        // Two layers of one name are one layer to KiCad, which can put a plane beside the copper.
+        if !is_copper(k) && !(k == F_MASK && !v.tent_front) && !(k == B_MASK && !v.tent_back) { continue }
         if v.net == net { out.append(o.thermal(v.at, pt(v.size, v.size), false, 0.0)?) } else { out.circle(v.at, v.size / 2 + gap, EPC_FINE, 0, true) }
     }
     for a in o.e.of(o.e.top.areas, "CArea") {

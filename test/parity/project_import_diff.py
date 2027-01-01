@@ -34,6 +34,9 @@ def norm_pro(obj):
     return out
 
 
+MEMORY = {}  # what KiCad needs to list nets in the order of the file
+
+
 def run_one(cli, env, cwd, args):
     return subprocess.run([cli, "import"] + args, cwd=cwd, env=env, capture_output=True, text=True)
 
@@ -46,7 +49,7 @@ def compare_case(name, blood_cli, kicad_cli, args_fn):
         os.makedirs(d_k)
         env_b = dict(os.environ, BLOOD_KICAD_NO_BRIDGE="1")
         rb = run_one(blood_cli, env_b, d_b, args_fn(d_b))
-        rk = run_one(kicad_cli, os.environ, d_k, args_fn(d_k))
+        rk = run_one(kicad_cli, dict(os.environ, **MEMORY), d_k, args_fn(d_k))
         diffs = []
         if rb.returncode != rk.returncode:
             diffs.append(f"rc: blood={rb.returncode} kicad={rk.returncode}")
@@ -146,7 +149,7 @@ def compare_merge(blood_cli, kicad_cli, pcb, sch):
             j["text_variables"]["CUSTOM_VAR"] = "keep_me"
             json.dump(j, open(p, "w"), indent=2)
         rb = run_one(blood_cli, env_b, d_b, ["-o", os.path.join(d_b, "m"), sch])
-        rk = run_one(kicad_cli, os.environ, d_k, ["-o", os.path.join(d_k, "m"), sch])
+        rk = run_one(kicad_cli, dict(os.environ, **MEMORY), d_k, ["-o", os.path.join(d_k, "m"), sch])
         diffs = []
         if rb.returncode != rk.returncode:
             diffs.append(f"rc: blood={rb.returncode} kicad={rk.returncode}")
@@ -310,6 +313,7 @@ def main():
 
     # Easy-PC / DesignSpark (.pcb) project import
     import easypc_pcb_import
+    MEMORY["LD_PRELOAD"] = easypc_pcb_import.plain_memory()["LD_PRELOAD"]
     total += 1
     with tempfile.TemporaryDirectory(prefix="proj_imp_epc_") as td:
         epc_path = os.path.join(td, "board.pcb")
@@ -336,7 +340,7 @@ def main():
             bd = os.path.join(mtd, "b")
             os.makedirs(kd); os.makedirs(bd)
             for tool, d in [(kicad_cli, kd), (blood_cli, bd)]:
-                env = dict(os.environ)
+                env = dict(os.environ, **(MEMORY if tool == kicad_cli else {}))
                 if tool == blood_cli:
                     env["BLOOD_KICAD_NO_BRIDGE"] = "1"
                 pro = os.path.join(d, "m.kicad_pro")

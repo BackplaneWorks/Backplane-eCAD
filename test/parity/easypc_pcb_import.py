@@ -4,8 +4,10 @@
 KiCad has no such board among its test files, so these are written at random the way its reader takes them, see sch_easypc_cases.py.
 N is the number of boards (60), SEED which, ONLY a pattern of names, P how many run at once; KEEP leaves the files.
 CHANGED is how many with some bytes changed or cut off come after them (0), and ODD how many with names and pads that are hard to read (0).
+PROJECT=1 makes a project of each board and compares the project files: net classes, which nets are in them, and the board's rules.
 """
-import json, os, random, re, shutil, subprocess, sys
+import atexit, json, os, random, re, shutil, subprocess, sys, tempfile
+from concurrent.futures import ThreadPoolExecutor
 
 sys.dont_write_bytecode = True
 import sch_easypc_cases as cases
@@ -16,6 +18,14 @@ cases.LISTS.update("CAreaArray CBoardArray CPadStyleExceptionList CLayerTypeList
 cases.SHAPES.add("CDesignCutout")
 KINDS = [1, 2, 4, 8, 16, 32]
 OLD_SPACES = 20
+
+
+def plain_memory():
+    """The environment in which KiCad lists the nets of its classes in the order of the file, and not by what memory they got."""
+    made = tempfile.mkdtemp(prefix="plain-memory-", dir=os.environ.get("BP_TMP"))
+    subprocess.run([os.environ.get("CC", "cc"), "-O1", "-fno-builtin", "-shared", "-fPIC", HERE + "/plain_memory.c", "-o", made + "/plain.so"], check=True)
+    atexit.register(shutil.rmtree, made)
+    return dict(os.environ, LD_PRELOAD=made + "/plain.so")
 
 
 class Archive(cases.Archive):
@@ -362,6 +372,7 @@ def board(r, tag, hurt=False, odd=False):
     d = Draw(r, v, own, r.choice([1, 1, 0x943e3, 0xcf153, 0xe002e, 0x311f3]))
     streams = {"\x05FileType": b"PCB Design\nmore", "Contents": None}
     design = d.design(tag)
+    if design["defaults"]: design["defaults"].usual = random.Random(f"usual {tag}").choice(["Signal", "power", "DEFAULT", "", "None", None])
     if odd: odd_board(r, d, design)
     streams["Contents"] = Archive(r, d.product).design(design, v)
     if r.random() < .5: streams["\x05SummaryInformation"] = cases.summary(r)
@@ -369,6 +380,30 @@ def board(r, tag, hurt=False, odd=False):
     chosen = {n: r.choice(["F.Cu", "B.Cu", "In1.Cu", "In3.Cu", "F.SilkS", "B.Mask", "User.3", "Cmts.User", "Nowhere"]) for n in r.sample(names, min(len(names), r.randint(0, 5)))}
     if r.random() < .3: chosen["Not there"] = "F.Cu"
     return cases.damaged_file(r, streams) if hurt else cases.compound(streams), chosen if r.random() < .3 else None
+
+
+def projects(blood, kicad, files):
+    """Whether both make the same project file of every board."""
+    memory = plain_memory()
+    def made(cli, tag, path):
+        out = f"{path}.{tag}"
+        os.makedirs(out)
+        subprocess.run([cli, "import", "-o", out + "/e.kicad_pro", path], capture_output=True, env=memory if cli == kicad else None)
+        if not os.path.exists(out + "/e.kicad_pro"): return None
+        whole = json.load(open(out + "/e.kicad_pro"))
+        whole["boards"] = [name for _, name in whole.get("boards", [])]  # the other word is a new id
+        return whole
+    def told(a, b, at=""):
+        if isinstance(a, dict) and isinstance(b, dict): return [x for k in sorted({*a, *b}) for x in told(a.get(k), b.get(k), f"{at}.{k}")]
+        return [] if a == b else [f"  {at}\n    KiCad {json.dumps(a)[:600]}\n    ours  {json.dumps(b)[:600]}"]
+    def one(path):
+        theirs, ours = made(kicad, "kicad", path), made(blood, "ours", path)
+        rows = told(theirs, ours)
+        if rows: print(os.path.basename(path), *rows, sep="\n", flush=True)
+        return not rows, theirs is None
+    with ThreadPoolExecutor(int(os.environ.get("P", "8"))) as pool: seen = list(pool.map(one, files))
+    print(f"{sum(s for s, _ in seen)} of {len(seen)} project files are the same, {sum(n for _, n in seen)} boards KiCad makes none of")
+    return int(not all(s for s, _ in seen))
 
 
 def main():
@@ -386,7 +421,8 @@ def main():
         open(files[-1], "wb").write(data)
         if chosen is not None: json.dump(chosen, open(files[-1] + ".map", "w"))
     if not files: sys.exit("nothing to compare")
-    bad = subprocess.run([sys.executable, HERE + "/pads_import.py", *sys.argv[1:3], *files], env=dict(os.environ, ONLY="")).returncode
+    if "PROJECT" in os.environ: bad = projects(*sys.argv[1:3], files)
+    else: bad = subprocess.run([sys.executable, HERE + "/pads_import.py", *sys.argv[1:3], *files], env=dict(os.environ, ONLY="")).returncode
     if not bad and "KEEP" not in os.environ: shutil.rmtree(folder)
     sys.exit(bad)
 

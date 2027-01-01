@@ -728,7 +728,7 @@ fn EpcJob.symbols(mut j: EpcJob, mut s: EpcSheet) fails { Broken } {
             l.fields[1].text = epc_marked(net_name)
             for k in 0..l.pins.len() { l.pins[k].kind = "power_in"; l.pins[k].name = epc_marked(net_name) }
         }
-        let item = epc_library_name(name)
+        let item = epc_said(epc_library_name(name))
         let id = "easypc:$item"
         let text = l.text(epc_said(item), power, std.num.max(gates.len(), 1))
         // Looks that are alike to the letter are kept once.

@@ -2059,8 +2059,8 @@ fn led_by(edges: [Edge], p: P) -> Vec<Edge> {
 // Whether an arc is so flat that KiCad makes it a line.
 fn is_straight(a: P, m: P, e: P, o: PF) -> bool {
     if is_at(a, e) { return false }
-    let far = 1073741823.0
-    (m.x - a.x) * (e.y - a.y) == (m.y - a.y) * (e.x - a.x) || std.f64.abs(o.x) > far || std.f64.abs(o.y) > far
+    let (least, most): (f64, f64) = (-2147483548.0, 2147483547.0)
+    (m.x - a.x) * (e.y - a.y) == (m.y - a.y) * (e.x - a.x) || !(o.x >= least && o.x <= most && o.y >= least && o.y <= most)
 }
 
 /// The start, middle, end and centre of an arc. Boards before version 7 give the centre, the

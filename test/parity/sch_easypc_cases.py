@@ -490,7 +490,7 @@ class Archive:
         v = self.itm(o)
         self.skip("o4" if v > 12000 else "o3"); self.obj(o.style); self.skip("o s5 o b4")
         if v > 0x7d4: self.text("")
-        if v > 0x7d6: self.text("Signal")
+        if v > 0x7d6: self.text("Signal" if o.usual is None else o.usual)
         self.rows(v, [(7000, BIG, "o4 s i3 b i2"), (8001, BIG, "b s o b s o3"), (0x1f43, BIG, "s"), (9000, BIG, "o"), (0x2716, BIG, "s"), (0x2717, BIG, "o2 s i3 o2 s 1 i3"),
             (12001, BIG, "o2 s"), (0x2ee4, BIG, "s 12"), (0x2ee6, BIG, "o4 s"), (14000, BIG, "o6 s3 i3 1 i2 13"), (0x36b2, BIG, "s"), (0x36b3, BIG, "1 s i2"),
             (16001, BIG, "i s"), (18000, BIG, "1 i2 1 s i2 13")])

@@ -497,11 +497,11 @@ fn run_inner(args: [str], for_project: bool, others: [str]) -> (u8, Vec<ProjectS
     kicad_cli.paths.console(start)
     if kind == "LTspice" && d.errors.is_empty() { lt_models(kicad_cli.paths.parent(path),folder) }
     for t in d.said { kicad_cli.paths.console_error(t) }
-    for (name, text) in shelves.files { kicad_cli.paths.save_bytes(kicad_cli.paths.join(folder, name), std.bytes.of_str(kicad_cli.paths.text_mode(text))) catch { _ => {
+    for (name, text) in shelves.files { kicad_cli.paths.save_bytes(kicad_cli.paths.join(folder, name), std.bytes.of_str(kicad_cli.paths.text_mode(kicad_sexpr.cut_at_zeros(text)))) catch { _ => {
         kicad_cli.paths.console_error("Error saving imported schematic: Cannot create file '${kicad_cli.paths.join(folder, name)}'.")
         return (1, empty, kicad_import.SchProject {})
     } } }
-    if !shelves.table.is_empty() { kicad_cli.paths.save_bytes(kicad_cli.paths.join(folder, "sym-lib-table"), std.bytes.of_str(kicad_cli.paths.text_mode(shelves.table))) catch { _ => {
+    if !shelves.table.is_empty() { kicad_cli.paths.save_bytes(kicad_cli.paths.join(folder, "sym-lib-table"), std.bytes.of_str(kicad_cli.paths.text_mode(kicad_sexpr.cut_at_zeros(shelves.table)))) catch { _ => {
         kicad_cli.paths.console_error("Error saving project symbol library table; imported symbols left unresolved.")
         return (1, empty, kicad_import.SchProject {})
     } } }
@@ -526,7 +526,7 @@ fn run_inner(args: [str], for_project: bool, others: [str]) -> (u8, Vec<ProjectS
         let is_top = s == 0 || d.sheets[s].top
         let fname = if s == 0 { kicad_cli.paths.leaf(out) } else { d.sheets[s].file.clone() }
         let to = if s == 0 { out.clone() } else { kicad_cli.paths.join(folder, d.sheets[s].file) }
-        kicad_cli.paths.save_bytes(to, std.bytes.of_str(kicad_cli.paths.text_mode(texts[s]))) catch { _ => {
+        kicad_cli.paths.save_bytes(to, std.bytes.of_str(kicad_cli.paths.text_mode(kicad_sexpr.cut_at_zeros(texts[s])))) catch { _ => {
             kicad_cli.paths.console_error("Error saving imported schematic: Cannot create file '$to'.")
             return (1, empty, kicad_import.SchProject {})
         } }

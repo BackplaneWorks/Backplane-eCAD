@@ -113,13 +113,7 @@ priv fn Early.drawing(e: Early, t: kicad_sexpr.Tree, mut n: Map<str, u64>) -> Ve
         for r in pcbnew.polygon.smooth_corners([ring], true, radius, 100) { for p in r { points.push(kicad_plot.P { x: p.x, y: p.y }) } }
         return [as_polygon(bare, e.corners(points))]
     }
-    if kind == "arc" && !e.up && kicad_plot.sheet_arc_turned(bare, false) {
-        let row = bare.items().clone()
-        for i in 0..row.len() {
-            if row[i].is("start") { row[i] = kicad_sexpr.atoms("start", [bare.value("end", 0), bare.value("end", 1)]) } else if row[i].is("end") { row[i] = kicad_sexpr.atoms("end", [bare.value("start", 0), bare.value("start", 1)]) }
-        }
-        return [.List(move row)]
-    }
+    if kind == "arc" && !e.up { return [kicad_cli.upgrade.sheet_arc(bare)] }
     if !round { return [move bare] }
     if e.omit { if hatched { add(mut n, "Hatched shape fills") }; return [] }
     [as_polygon(bare, e.corners(kicad_plot.sheet_oval(t, e.up)))]
@@ -306,7 +300,7 @@ priv fn early_sheet(t: kicad_sexpr.Tree, v9: bool, omit: bool, usual: i64, mut n
             out.push(.List(move rows))
             continue
         }
-        let x = unlocked(raw, mut n)
+        let x = kicad_cli.upgrade.sheet_fill(unlocked(raw, mut n))
         if has(DRAWN, x.head()) {
             let made = on.drawing(x, mut n)?
             let id = x.value("uuid", 0)
