@@ -1,0 +1,50 @@
+namespace kicad_import
+
+// Macros of Sprint Layout (.lmk), each of them a footprint. This follows KiCad's importer (SPRINT_LAYOUT_PARSER::CreateFootprint).
+
+/// The footprint in a macro, which has the name of its file.
+pub fn read_sprint_macro(move d: Vec<u8>, name: str, mut pens: Pens) -> Item fails { Broken } {
+    if d.len() < 8 { fail broken("File '$name' is too small to be a Sprint Layout file") }
+    if !is_sprint(d) { fail broken("Invalid Sprint Layout file header") }
+    let s = Sprint { d: move d }
+    s.version = s.d[0].to_u64()
+    s.at = 4
+    let things = s.things()?
+    let o = SprintBoard { b: library_board(), version: s.version, planes: [false, false, false, false, false, false, false], pens: pens.clone(), owners: Map.new(), sets: Map.new(), met: Set.new(), lone: true }
+    let f = sprint_foot("REF**", 0.0)
+    f.name = name.clone()
+    f.value.text = name.clone()
+    o.b.foots.push(f)
+    o.rooms.push(NO_EXTENT)
+    for t in things { o.put(t, .Some(0))? }
+    o.gather_all(things)
+    let late = o.late.clone()
+    for (i, w) in late { o.word_room(i, w)? }
+    let room = o.rooms[0]
+    let f = o.b.foots[0].clone()
+    f.clusters = o.b.clusters.clone()
+    // A field that has a place keeps it.
+    let (reference, value, zero) = (f.reference.clone(), f.value.clone(), pt(0, 0))
+    f.place_fields()?
+    if !alike(reference.at, zero) { f.reference = reference }
+    if !alike(value.at, zero) { f.value = value }
+    // KiCad adds a square around its zero where there is next to nothing.
+    if room.taken < 3 { room.take(pt(-1000000, -1000000)); room.take(pt(1000000, 1000000)) }
+    let (a, b) = (pt(room.low.x - 250000, room.low.y - 250000), pt(room.high.x + 250000, room.high.y + 250000))
+    f.drawn.push(Drawn { layer: F_YARD, form: Form.Box, a, m: a, b, width: 50000, pen: 1 })
+    o.b.library_item(f, name, zero, [], true)
+}
+
+test "a macro is a footprint with its groups and a courtyard" {
+    let d: Vec<u8> = [2, 0x33, 0xaa, 0xff, 1, 0]
+    // A line of the second version: whole numbers of 16 bits, in tenths of a millimetre's hundredth.
+    for v in [1u8, 0, 0, 0, 0, 100, 0, 0, 0, 20, 0, 0, 2, 0] { d.push(v) }
+    for _ in 0..35u64 { d.push(0) }
+    for v in [1u8, 0, 7, 0] { d.push(v) }
+    let pens = plain_pens()
+    let x = read_sprint_macro(d.clone(), "two", mut pens)?
+    assert x.text.contains("(fp_line (start 0 0) (end 1 0)") && x.text.contains("\"F.SilkS\"") && x.text.contains("(fp_rect (start -0.35 -0.35) (end 1.35 0.35)")
+    assert x.text.contains("(group \"\"") && x.text.contains("(property \"Value\" \"two\"")
+    d.truncate(20)
+    assert (try read_sprint_macro(d, "two", mut pens)).is_err()
+}

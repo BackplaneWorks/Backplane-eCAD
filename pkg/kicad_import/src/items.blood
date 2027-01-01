@@ -202,7 +202,9 @@ pub struct Foot {
     at_rest: bool = false
     /// The first of `drawn` as the footprint had them before it was put down again, which KiCad keeps to the nanometre.
     kept: Vec<Drawn> = []
-    own_frame: bool = false, baked: bool = false, about: str = "", more: Vec<(str, Words)> = [], groups: Vec<Group> = [], ties: Vec<str> = [], stamp: u64 = 0
+    own_frame: bool = false, baked: bool = false, about: str = "", more: Vec<(str, Words)> = [], groups: Vec<Group> = []
+    /// Groups of more than drawings, where 8 is a field, 0 the reference and 1 the value, and 9 a pad.
+    clusters: Vec<Cluster> = [], ties: Vec<str> = [], stamp: u64 = 0
     /// Whether KiCad follows the arcs of its outlines in the footprint's own coordinates, and not in the board's.
     arcs_at_home: bool = false
     /// `kinds` are its attributes when they are other than the flags above say.

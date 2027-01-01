@@ -38,10 +38,22 @@ COPPER = re.compile(rb'<layer number="(\d|1[0-6])" [^>]*>')
 ON = re.compile(r'\(layers? [^()]*\)')
 
 
-def pictures(text):
-    """KiCad writes the pictures of a footprint that are on one layer in the order of their random ids."""
-    one = r"\n\t\t\(image\n(?:\t\t\t.*\n)+?\t\t\)"
-    return re.sub(f"(?:{one})+", lambda m: "".join(sorted(re.findall(one, m[0]))), text)
+def in_any_order(text):
+    """KiCad writes the pictures of a footprint that are on one layer, and its groups, in the order of their random ids."""
+    for kind in ("image", "group"):
+        one = rf"\n\t\t\({kind}\b.*\n(?:\t\t\t.*\n)+?\t\t\)"
+        text = re.sub(f"(?:{one})+", lambda m: "".join(sorted(re.findall(one, m[0]))), text)
+    # So are pads with one number in one place.
+    pad = r"\n\t\t\(pad (\"[^\n]*?\") [^\n]*\n\t\t\t\(at (\S+ [^\s)]+)[^\n]*\n(?:\t\t\t.*\n)+?\t\t\)"
+    rows = list(re.finditer(pad, text))
+    out, at, i = [], 0, 0
+    while i < len(rows):
+        k = i + 1
+        while k < len(rows) and rows[k].start() == rows[k - 1].end() and rows[k].groups() == rows[i].groups():
+            k += 1
+        out += [text[at:rows[i].start()], *sorted(r[0] for r in rows[i:k])]
+        at, i = rows[k - 1].end(), k
+    return "".join(out) + text[at:]
 
 
 def bare(result):
@@ -85,7 +97,7 @@ def one(job):
             except subprocess.TimeoutExpired:
                 return job, "timeout " + name, ""
             clean = lambda t: CLOCK.sub("", UUID.sub('"id"', t.replace(str(home), "~")))
-            got.append((r.returncode, clean(r.stdout), clean(r.stderr), {k: pictures(PACKED.sub(unpacked, clean(v))) for k, v in texts(out).items()}))
+            got.append((r.returncode, clean(r.stdout), clean(r.stderr), {k: in_any_order(PACKED.sub(unpacked, clean(v))) for k, v in texts(out).items()}))
     a, b = got[:2]
     if ordered:
         if bare(got[2]) != bare(a):
@@ -113,7 +125,10 @@ def itertools_head(rows, most=40):
 if __name__ == "__main__":
     roots = [Path(p) for p in sys.argv[2:]] or [SRC / "demos", SRC / "qa/data"]
     found = sorted(p for r in roots for p in ([r] if r.is_file() else r.rglob("*")) if p.is_file())
-    jobs = [(p, k) for p in found for k, ends in (("sym", SYM), ("fp", FP)) if p.suffix.lower() in ends]
+    # Libraries that are folders: of gEDA footprints and of Sprint Layout macros, the topmost one of each.
+    folders = {p.parent for p in found if p.suffix.lower() in (".fp", ".lmk")}
+    folders = sorted(p for p in folders if not folders & set(p.parents))
+    jobs = [(p, "fp") for p in folders] + [(p, k) for p in found for k, ends in (("sym", SYM), ("fp", FP)) if p.suffix.lower() in ends]
     with concurrent.futures.ThreadPoolExecutor(int(os.environ.get("JOBS", "6"))) as pool:
         rows = list(pool.map(one, jobs))
     for (lib, kind), state, why in rows:

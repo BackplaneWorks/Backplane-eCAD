@@ -315,6 +315,11 @@ priv fn eagle_library(path: str) -> bool needs { std.sys.Fs } {
 /// Whether `path` is a text of P-CAD with no board in it, by whatever name.
 priv fn pcad_library(path: str) -> bool needs { std.sys.Fs } { !is_folder(path) && kicad_import.is_pcad_library(std.sys.Fs.read(path) catch { _ => return false }) }
 
+/// Whether `path` is a library of footprints from before KiCad 4, for which its ending is enough.
+priv fn legacy_footprints(path: str) -> bool needs { std.sys.Fs } {
+    [".mod", ".emp"].any({ e => path.lower().ends_with(e) }) && (try std.sys.Fs.exists(path)) is .Ok(true) && !is_folder(path)
+}
+
 /// Whether `path` is an archive of EasyEDA's professional edition by its ending, one of the third version also by having what
 /// is `wanted`. One with a board of the standard edition is not.
 priv fn easyeda_archive(path: str, wanted: str) -> bool needs { std.sys.Fs } {
@@ -482,14 +487,16 @@ priv fn one_library(all: [(str, str)]) -> str {
 priv fn run_foreign_footprints(input: str, output: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { NoUpgrade } {
     if output.is_empty() { return needs_output() }
     if std.sys.Fs.exists(output) ?? false { kicad_cli.paths.console_error("Output path must not conflict with existing path"); return 4 }
-    let data = std.sys.Fs.read(input) catch { _ => fail NoUpgrade { what: "a file that cannot be read" } }
+    let data: Vec<u8> = []
+    if !is_folder(input) { data = std.sys.Fs.read(input) catch { _ => fail NoUpgrade { what: "a file that cannot be read" } } }
     let pens = kicad_import.Pens { font: kicad_plot.Font.new(), places: kicad_cli.plot.places_here(), world: kicad_cli.plot.world_here(), file: "" }
     let items: Vec<kicad_import.Item> = []
     let said: Vec<str> = []
     let whole = true
     let zip = kicad_import.Zip.new(as_shown(input))
     say_looking(input, false)
-    if !easyeda_capitals(input) { foreign_items(move data, input.lower(), mut pens, mut items, mut said, mut zip) catch { kicad_import.Broken { what } => {
+    let folder = foreign_folder(input)
+    if !easyeda_capitals(input) { all_items(move data, input, folder, mut pens, mut items, mut said, mut zip) catch { kicad_import.Broken { what } => {
         if kicad_cli.import_job.only_kicad(what) { fail NoUpgrade { what: "a library with something only KiCad reads" } }
         let what = what.replace("\0", "")
         whole = false
@@ -511,6 +518,64 @@ priv fn foreign_module(item: kicad_import.Item, mut pens: kicad_import.Pens) -> 
     library_module(kicad_import.Item { name: item.name.clone(), text: kicad_cli.import_job.lettered(item.text, mut pens) }, true)?
 }
 
+priv fn all_items(move data: Vec<u8>, path: str, folder: str, mut pens: kicad_import.Pens, mut items: Vec<kicad_import.Item>, mut said: Vec<str>, mut zip: kicad_import.Zip) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { kicad_import.Broken } {
+    if folder.is_empty() { foreign_items(move data, path.lower(), mut pens, mut items, mut said, mut zip)? } else { folder_items(path, folder, mut pens, mut items)? }
+}
+
+/// The kind of a folder with one footprint in each file: "fp" for gEDA's, "lmk" for Sprint Layout's macros, or nothing.
+priv fn foreign_folder(path: str) -> str needs { std.sys.Fs } {
+    if !is_folder(path) || library_ending(ending(path)) { return "" }
+    let entries = std.sys.Fs.list(path) catch { _ => return "" }
+    for end in ["kicad_mod", "fp", "lmk"] { if entries.any({ e => ending(e.name) == end && !is_folder("$path/${e.name}") }) { return if end == "kicad_mod" { "" } else { end.clone() } } }
+    ""
+}
+
+/// Adds the footprints of such a folder to `items`. Of gEDA's there are none if one cannot be read; with macros those before it stay.
+priv fn folder_items(path: str, kind: str, mut pens: kicad_import.Pens, mut items: Vec<kicad_import.Item>) needs { std.sys.Fs } fails { kicad_import.Broken } {
+    if kind == "fp" {
+        let names: Vec<str> = []
+        for e in std.sys.Fs.list(path) catch { _ => fail kicad_import.Broken { what: "the folder cannot be read" } } { if e.name.ends_with(".fp") { names.push(e.name.clone()) } }
+        names.sort()
+        let out: Vec<kicad_import.Item> = []
+        let why: Option<str> = .None
+        for n in names {
+            let name = if n.len() > 3 { n[0..n.len() - 3].clone() } else { n.clone() }
+            let d = std.sys.Fs.read("$path/$n") catch { _ => fail kicad_import.Broken { what: "$n cannot be read" } }
+            let x = kicad_import.read_geda_footprint(move d, name) catch { kicad_import.Broken { what } => {
+                // One that KiCad may read after all counts before those that are surely wrong.
+                if why.is_none() || what.starts_with("\0") { why = .Some(what) }
+                continue
+            } }
+            out.push(x)
+        }
+        if why is .Some(what) { fail kicad_import.Broken { what } }
+        for x in out { items.push(x.clone()) }
+        return
+    }
+    let files: Vec<str> = []
+    let met: Set<str> = Set.new()
+    macro_files(path, "", mut files, mut met)
+    for f in files {
+        let bare = f[0..f.len() - 4].clone()
+        // KiCad looks for the name with an ending all in capitals first.
+        let file = if std.sys.Fs.exists("$path/$bare.LMK") ?? false { "$path/$bare.LMK" } else { "$path/$bare.lmk" }
+        let d = std.sys.Fs.read(file) catch { _ => fail kicad_import.Broken { what: "$file cannot be read" } }
+        items.push(kicad_import.read_sprint_macro(move d, kicad_cli.paths.leaf(bare), mut pens)?)
+    }
+}
+
+/// All macros in a folder and the folders in it, those first, by their paths from `root`.
+priv fn macro_files(root: str, below: str, mut files: Vec<str>, mut met: Set<str>) needs { std.sys.Fs } {
+    let here = if below.is_empty() { root.clone() } else { "$root/$below" }
+    let real = (try std.sys.Fs.resolve(here)).ok() ?? here
+    if met.contains(real) { return }
+    met.insert(real)
+    let entries = std.sys.Fs.list(here) catch { _ => return }
+    let down = if below.is_empty() { "" } else { "$below/" }
+    for e in entries { if !e.name.starts_with(".") && is_folder("$here/${e.name}") { macro_files(root, "$down${e.name}", mut files, mut met) } }
+    for e in entries { if !e.name.starts_with(".") && ending(e.name) == "lmk" && !is_folder("$here/${e.name}") { files.push("$down${e.name}") } }
+}
+
 /// Adds the footprints of a library to `items`, and to `said` what KiCad says while it reads them.
 priv fn foreign_items(move data: Vec<u8>, path: str, mut pens: kicad_import.Pens, mut items: Vec<kicad_import.Item>, mut said: Vec<str>, mut zip: kicad_import.Zip) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { kicad_import.Broken } {
     if path.ends_with(".lbr") {
@@ -524,6 +589,7 @@ priv fn foreign_items(move data: Vec<u8>, path: str, mut pens: kicad_import.Pens
         kicad_import.read_easyeda_pro_footprints(path, move data, mut items, mut zip)?; return
     }
     if path.ends_with(".cpa") { for x in kicad_import.read_cadstar_footprints(data, path, pens.places)? { items.push(x.clone()) }; return }
+    if path.ends_with(".mod") || path.ends_with(".emp") { for x in kicad_import.read_legacy_library(move data, path)? { items.push(x.clone()) }; return }
     let file = kicad_import.open_compound(move data)?
     if !path.ends_with(".intlib") { for x in kicad_import.read_altium_footprints(file, mut pens)? { items.push(x.clone()) }; return }
     for part in kicad_import.altium_parts(file, "PCBLib")? { for x in kicad_import.read_altium_footprints(part, mut pens)? { items.push(x.clone()) } }
@@ -537,7 +603,7 @@ pub fn run_footprints(args: [str], lossy: bool = false) -> u8 needs { std.sys.Fs
     if !ours { say_looking(input, false) }
     if output.is_empty() && !ours { return needs_output() }
     if !ours && !(std.sys.Fs.exists(output) ?? false) && table_file(input) { no_library(); return 2 }
-    if altium_library(input, [".pcblib", ".intlib"]) || eagle_library(input) || easyeda_archive(input, "FOOTPRINT") || easyeda_capitals(input) || cadstar_library(input) { return run_foreign_footprints(input, output)? }
+    if altium_library(input, [".pcblib", ".intlib"]) || eagle_library(input) || easyeda_archive(input, "FOOTPRINT") || easyeda_capitals(input) || cadstar_library(input) || legacy_footprints(input) || !foreign_folder(input).is_empty() { return run_foreign_footprints(input, output)? }
     let names: Vec<str> = []
     let drawing = input.lower().ends_with(".dra") && (std.sys.Fs.exists(input) ?? false)
     if !ours && !drawing && !(std.sys.Fs.exists(output) ?? false) && no_footprints_in(input, output) { return 2 }

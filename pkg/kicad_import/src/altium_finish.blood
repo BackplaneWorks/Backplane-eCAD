@@ -179,7 +179,7 @@ fn Drawn.box(d: Drawn) -> (kicad_plot.P, kicad_plot.P) {
     let all: Vec<kicad_plot.P> = []
     match d.form {
         .Line | .Box => { all.push(d.a); all.push(d.b) }
-        .Circle => { let r = nearest(length(minus(d.b, d.a))); all.push(plus(d.a, pt(r, r))); all.push(minus(d.a, pt(r, r))) }
+        .Circle => { let r = reach_of(length(minus(d.b, d.a))); all.push(plus(d.a, pt(r, r))); all.push(minus(d.a, pt(r, r))) }
         .Poly => { if !d.rings.is_empty() { all = d.rings[0].points() } }
         .Curve => { for q in kicad_plot.curve_points(d.a, d.m, d.c ?? d.b, d.b, 5000) { all.push(pt(nearest(q.x), nearest(q.y))) } }
         .Arc => {
@@ -189,7 +189,7 @@ fn Drawn.box(d: Drawn) -> (kicad_plot.P, kicad_plot.P) {
             // KiCad's arcs run towards larger angles.
             let forward = turned(mid - from) <= turned(to - from)
             let (t1, t2) = if forward { (turned(from), turned(to)) } else { (turned(to), turned(from)) }
-            let r = std.num.max(nearest(apart(if forward { d.a } else { d.b }, c)), 1)
+            let r = reach_of(apart(if forward { d.a } else { d.b }, c))
             // The far points of the circle count when the arc goes on past them.
             let far = [pt(c.x + r, c.y), pt(c.x, c.y + r), pt(c.x - r, c.y), pt(c.x, c.y - r)]
             for i in 0..4 {
@@ -199,7 +199,8 @@ fn Drawn.box(d: Drawn) -> (kicad_plot.P, kicad_plot.P) {
         }
     }
     let (low, high) = bounds(all)
-    let w = d.width / 2
+    // A pen of less than nothing takes no room away.
+    let w = std.num.max(0, d.width) / 2
     (minus(low, pt(w, w)), plus(high, pt(w, w)))
 }
 

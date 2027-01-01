@@ -7,6 +7,8 @@ struct Leg {
     t: LegText, b: Board
     /// Whether pad names are single letters and not UTF-8.
     old: bool
+    /// Whether it is a library, where the nets of pads mean nothing.
+    library: bool = false
     /// The number of copper layers its layer numbers go by, and the file's own when it has one.
     copper: i64 = 16, told: Option<i64> = .None
     /// The board's net for the file's that have one, of which there are as many as `coded` says.
@@ -74,13 +76,14 @@ fn Leg.layers(g: Leg, mask: u64) -> Layers {
 
 /// The board's net for a number of the file.
 fn Leg.net(g: Leg, code: i64) -> u64 {
+    if g.library { return 0 }
     if code < 0 { return 0 }
     if code < g.coded { return g.codes.lookup(code) ?? 0 }
     if code < g.b.nets.len().to_i64() { code.to_u64() } else { 0 }
 }
 
 /// Whether KiCad finds a net for a number; at a pad it stops short without one.
-fn Leg.known(g: Leg, code: i64) -> bool { code >= 0 && (code < g.coded || code < g.b.nets.len().to_i64()) }
+fn Leg.known(g: Leg, code: i64) -> bool { g.library || code >= 0 && (code < g.coded || code < g.b.nets.len().to_i64()) }
 
 /// KiCad's S-expr board reader rejects copper layer counts below 2 or odd; normalize the saved count while keeping `g.copper` for legacy input mapping.
 fn leg_saved_copper(n: i64) -> i64 {

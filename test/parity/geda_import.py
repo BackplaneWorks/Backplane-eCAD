@@ -2,6 +2,7 @@
 """pcb import of gEDA / Lepton boards against KiCad: test/parity/geda_import.py BLOOD_CLI KICAD_CLI
 
 KiCad's own test boards, small ones for the things few boards have, and copies of all of them with a word changed, a line lost or a line twice.
+FOOTPRINTS=FOLDER makes folders of footprints (.fp) for foreign_library_diff.py instead: the parts of those boards, all of one in a folder, and changed ones on their own.
 KICAD_REF is KiCad's source, N the number of changed files (150), SEED where to begin, ONLY a pattern of names, P how many run at once.
 """
 import glob, os, random, re, shutil, subprocess, sys
@@ -48,6 +49,30 @@ for v in ('inf', '-inf', 'infinityx', 'INFmm', 'nan', '-nan', 'nan(12)', '0x10',
     own[f'word_{re.sub(chr(34) + "|[(]|[)]|.t| ", "_", v)}'] = layer(1, 'top', f'Line[{v} 100 9000 5000 1000 2000 ""]', f'Line[50 60 9000 5000 {v} 2000 ""]') + part(f'Pin[{v} 7 6000 2000 7000 3000 "a" "1" ""]')
 own['far_sizes'] = 'Via[1 2 9000000 2000 0 9000000 "" ""]\n' + part('Pin[1 2 9000000 9000000 -9000000 9000000 "a" "1" ""]', 'Pad[1 2 3 4 9000000 9000000 -9000000 "n" "2" ""]', 'Pad[-8000000 0 8000000 0 3000 2000 4000 "n" "3" ""]', 'ElementArc[5 5 9000000 9000000 0 90 1000]', 'ElementArc[5 5 9000000 9000000 0 360 1000]')
 for k, v in own.items(): boards[k] = v + H if k in ('late', 'too_late') else v if k.startswith(('page', 'no_page')) else H + v
+
+if os.environ.get('FOOTPRINTS'):
+    home, r, changes = os.environ['FOOTPRINTS'], random.Random(SEED), ['0', '-1', '360', '-360', '12.7mm', '35mil', '-3.3mm', '0x0180', '"square,onsolder"', '""', '', '[', ']', '(', ')', '9e9', 'x', '#']
+    def file(folder, name, text): os.makedirs(f'{home}/{folder}', exist_ok=True); open(f'{home}/{folder}/{name}.fp', 'wb').write(text.encode('latin-1' if folder.split('-')[0] in boards and folder.split('-')[0] not in own else 'utf-8'))
+    every = []
+    for k in sorted(boards):
+        parts = re.findall(r'(?m)^[ \t]*Element[ \t]*[(\[].*?^[ \t]*\)', boards[k], re.S)
+        if k.startswith('copper_'): continue
+        for i, p in enumerate(parts):
+            every.append((k, p.lstrip()))
+            if SEED == 1: file(k, f'part.{i}', p.lstrip())
+    if SEED == 1:
+        file('blank', 'a', '\n' + every[0][1]); file('nothing', 'a', ''); file('other', 'a', 'PCB[1 2]\n'); file('remark', 'a', '# x\n' + every[0][1]); file('two', 'good', every[0][1]); file('two', 'bad', 'x')
+        file('capitals', 'a', every[0][1]); os.rename(home + '/capitals/a.fp', home + '/capitals/a.FP')
+    for i in range(N):
+        k, p = r.choice(every); rows = p.split('\n')
+        for _ in range(r.choice([1, 1, 2])):
+            n = r.randrange(len(rows)); kind = r.randrange(8); words = list(re.finditer(r'[^\s\[\]()"]+|"[^"]*"|[\[\]()]', rows[n]))
+            if kind == 0: rows.insert(n, rows[n])
+            elif kind == 1 and len(rows) > 2: rows.pop(n)
+            elif kind == 2: rows[n] = rows[n][:r.randrange(len(rows[n]) + 1)]
+            elif words: w = r.choice(words); rows[n] = rows[n][:w.start()] + r.choice(changes) + rows[n][w.end():]
+        file(f'{k}-{SEED}-{i}', 'changed', '\n'.join(rows))
+    shutil.rmtree(T); sys.exit()
 
 files = []
 def put(name, d):

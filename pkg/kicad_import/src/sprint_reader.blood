@@ -216,6 +216,14 @@ fn Sprint.strokes(mut s: Sprint, mut t: SprintThing, depth: u64) fails { Broken 
     t.part = .Some(p)
 }
 
+fn Sprint.things(mut s: Sprint) -> Vec<SprintThing> fails { Broken } {
+    let n = s.count()?
+    if n > 1000000 { fail broken("Too many objects in Sprint Layout file") }
+    let out: Vec<SprintThing> = []
+    for _ in 0..n { out.push(s.thing(0)?) }
+    out
+}
+
 fn Sprint.sheet(mut s: Sprint) -> SprintSheet fails { Broken } {
     let out = SprintSheet { planes: [false, false, false, false, false, false, false] }
     if s.version >= 3 { s.skip(35)? }
@@ -224,9 +232,7 @@ fn Sprint.sheet(mut s: Sprint) -> SprintSheet fails { Broken } {
         for i in 0..7u64 { out.planes[i] = s.byte()? != 0 }
         if s.version >= 5 { s.skip(479)?; out.inside = s.byte()? != 0 } else { s.skip(if s.version == 4 { 471 } else { 463 })? }
     }
-    let n = s.count()?
-    if n > 1000000 { fail broken("Too many objects in Sprint Layout board") }
-    for _ in 0..n { out.things.push(s.thing(0)?) }
+    out.things = s.things()?
     if s.version >= 3 { for t in out.things { if t.kind == S_PIN || t.kind == S_LAND { let k = s.four()?; s.skip(4 * k)? } } }
     out
 }

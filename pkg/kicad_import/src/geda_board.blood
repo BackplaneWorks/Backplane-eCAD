@@ -68,21 +68,29 @@ fn Geda.element(mut g: Geda, w: [str]) fails { Broken } {
         reference: geda_words(w[k + 1], "REF**", F_SILK), value: geda_words(if long { w[5] } else { "" }, "VAL**", F_FAB) }
     if n > 12 { f.at = pt(geda_int(w[6], g.unit)?, geda_int(w[7], g.unit)?) }
     let outer = g.unit
-    while g.t.line()? {
-        let q = g.t.words()?
-        if q.is_empty() || q[0] == "(" { continue }
-        if q[0] == ")" { break }
-        g.units(q)
-        if called(q[0], "ElementLine") { if q.len() == 8 { g.element_line(q, mut f)? } }
-        else if called(q[0], "ElementArc") { if q.len() == 10 { g.element_arc(q, mut f)? } }
-        else if called(q[0], "Pad") { if q.len() >= 10 && q.len() <= 13 { g.pad(q, mut f)? } }
-        else if called(q[0], "Pin") { if q.len() >= 8 && q.len() <= 12 { g.pin(q, mut f)? } }
-    }
+    g.element_parts(mut f, false)?
     g.unit = outer
     f.settle()
     if w[2].contains("onsolder") { f.upside_down() }
     if f.at.x == 0 && f.at.y == 0 { f.place_fields()? }
     g.b.foots.push(f)
+}
+
+/// The drawings and pads of a part. With a wrong number of words they are left out on a board, and `strict`, in a library, an error.
+fn Geda.element_parts(mut g: Geda, mut f: Foot, strict: bool) fails { Broken } {
+    while g.t.line()? {
+        let q = g.t.words()?
+        if q.is_empty() || q[0] == "(" { continue }
+        if q[0] == ")" { break }
+        g.units(q)
+        let n = q.len()
+        let right = true
+        if called(q[0], "ElementLine") { right = n == 8; if right { g.element_line(q, mut f)? } }
+        else if called(q[0], "ElementArc") { right = n == 10; if right { g.element_arc(q, mut f)? } }
+        else if called(q[0], "Pad") { right = n >= 10 && n <= 13; if right { g.pad(q, mut f)? } }
+        else if called(q[0], "Pin") { right = n >= 8 && n <= 12; if right { g.pin(q, mut f)? } }
+        if strict && !right { fail broken("${q[0]} token contains $n parameters.") }
+    }
 }
 
 fn Geda.element_line(g: Geda, q: [str], mut f: Foot) fails { Broken } {
@@ -142,7 +150,7 @@ fn Geda.pin(g: Geda, q: [str], mut f: Foot) fails { Broken } {
     let size = geda_int(q[4], g.unit)?
     let p = Pad {
         name: q[n - 3].clone(), net: 0, at, angle: 0.0, mount: Mount.Plated, drill: pt(0, 0), slot: false
-        layers: ALL_COPPER.either(layers_of([F_SILK, F_MASK, B_MASK])), mode: 0, lands: [geda_land(if has_flag(q[n - 2], 0x0100, "square") { Look.Box } else { Look.Circle }, pt(size, size))]
+        layers: ALL_COPPER.either(layers_of([F_SILK, F_MASK, B_MASK])), mode: 0, lands: [geda_land(if has_flag(q[n - 2], 0x0100, "square") { Look.Box } else { Look.Circle }, pt(std.num.max(size, 0), std.num.max(size, 0)))]
     }
     let drill = geda_int(q[if n == 12 { 7 } else { 5 }], g.unit)?
     if n == 12 { p.clear = .Some(geda_int(q[5], g.unit)? / 2); p.mask = .Some(wrap_number(geda_int(q[6], g.unit)? - size) / 2) }
@@ -187,6 +195,12 @@ fn Pad.room(p: Pad) -> (kicad_plot.P, kicad_plot.P) {
             let far_end = kicad_plot.spin_about(pt(half.x - round, half.y - round), pt(0, 0), p.angle)
             all.push(minus(p.at, far_end)); all.push(plus(p.at, far_end))
         }
+        .Cut => {
+            let cut = kicad_plot.PolySet.new()
+            let every: [bool; 4] = [true, true, true, true]
+            cut.soft(p.at, size, p.angle, 0, p.lands[0].chamfer, every, 0, 5000, false)
+            for poly in cut.polys { for ring in poly { for q in ring { all.push(q) } } }
+        }
         _ => { for c in [pt(-half.x, -half.y), pt(half.x, -half.y), half, pt(-half.x, half.y)] { all.push(plus(p.at, kicad_plot.spin_about(c, pt(0, 0), p.angle))) } }
     }
     let (low, high) = bounds(all)
@@ -197,17 +211,19 @@ fn Pad.room(p: Pad) -> (kicad_plot.P, kicad_plot.P) {
 /// Whether what is on a layer is on one side of a board, or inside it.
 fn one_side(l: i64) -> bool { l < DWGS || l % 2 == 0 || l > 28 && l < USER_1 }
 
+fn fit_whole(v: i64) -> i64 { held(-2147483648, v, 2147483647) }
+
 /// FOOTPRINT::AutoPositionFields for a part at the board's zero, whose texts KiCad takes for ones without a place.
 fn Foot.place_fields(mut f: Foot) fails { Broken } {
     let all: Vec<kicad_plot.P> = [pt(-250000, -250000), pt(250000, 250000)]
     if f.drawn.is_empty() && f.pads.is_empty() && f.texts.is_empty() && f.images.is_empty() && f.zones.is_empty() {
         let font = kicad_plot.Font.new()
         for w in [f.reference.clone(), f.value.clone()] {
-            if w.hidden || w.text.is_empty() { continue }
+            // Hidden ones count as well where there is nothing else.
+            if w.text.is_empty() { continue }
             let pen = kicad_plot.text_pen(w.pen, w.wide, w.high, w.bold, 0)
             let box = font.text_box(w.label(w.at), pen, true)
-            all.push(pt(box.x, box.y))
-            all.push(pt(box.x + box.w, box.y + box.h))
+            for p in [pt(box.x, box.y), pt(box.x + box.w, box.y), pt(box.x + box.w, box.y + box.h), pt(box.x, box.y + box.h)] { all.push(if w.angle == 0.0 { p } else { kicad_plot.spin_about(p, w.at, w.angle) }) }
         }
     } else {
         // Notes do not count in a part that has anything on one side of the board.
@@ -216,10 +232,12 @@ fn Foot.place_fields(mut f: Foot) fails { Broken } {
         for z in f.zones { for ring in z.rings { for p in ring.points() { all.push(p) } } }
         for p in f.pads { let r = p.room(); all.push(r.0); all.push(r.1) }
     }
+    // KiCad keeps the edges within its numbers, but not what it adds to them.
     let (low, high) = bounds(all)
-    let x = low.x - 200000 + (high.x - low.x + 400000) / 2
-    f.reference.at = pt(x, low.y - 200000 - f.reference.high / 2)
-    f.value.at = pt(x, high.y + 200000 + f.value.high / 2)
+    low = pt(fit_whole(low.x - 200000), fit_whole(low.y - 200000)); high = pt(fit_whole(high.x + 200000), fit_whole(high.y + 200000))
+    let x = low.x + (high.x - low.x) / 2
+    f.reference.at = wrapped(pt(x, low.y - f.reference.high / 2))
+    f.value.at = wrapped(pt(x, high.y + f.value.high / 2))
     f.reference.angle = 0.0
     f.value.angle = 0.0
 }

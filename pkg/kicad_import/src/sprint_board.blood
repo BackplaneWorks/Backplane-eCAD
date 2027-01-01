@@ -26,6 +26,8 @@ struct Held { kind: u64, index: u64 }
 /// `rooms` are what the parts take up before they are moved, and `late` the texts that still go into them: what they say is known last. `edges` are the runs of the board's outline.
 struct SprintBoard {
     b: Board, version: u64, planes: [bool; 7], net: u64 = 0, pens: Pens, rooms: Vec<Extent> = [], late: Vec<(u64, Words)> = [], owners: Map<u64, u64>
+    /// Whether all is one part of a library, which has its groups in it.
+    lone: bool = false
     edges: Vec<Vec<kicad_plot.P>> = [], sets: Map<u64, Vec<Held>>, met: Set<(u64, u64, u64)>, inner: u64 = 0
 }
 
@@ -69,7 +71,7 @@ fn SprintBoard.join(mut o: SprintBoard, t: SprintThing, h: Held) {
 }
 
 /// Something new within a part.
-fn SprintBoard.within(mut o: SprintBoard) -> Held { o.inner += 1; Held { kind: 7, index: o.inner } }
+fn SprintBoard.within(mut o: SprintBoard, kind: u64, count: u64) -> Held { if o.lone { return Held { kind, index: count - 1 } }; o.inner += 1; Held { kind: 7, index: o.inner } }
 
 fn sprint_foot(name: str, angle: f64) -> Foot {
     let f = trax_foot(name, "", pt(0, 0))
@@ -175,7 +177,7 @@ fn SprintBoard.pad(mut o: SprintBoard, t: SprintThing, owner: Option<u64>) {
     p.lands.push(land)
     o.rooms[i].hold(o.b.foots[i].pad_area(p))
     o.b.foots[i].pads.push(p.clone())
-    if !alone { let h = o.within(); o.join(t, h); return }
+    if !alone { let h = o.within(9, o.b.foots[i].pads.len()); o.join(t, h); return }
     o.b.foots[i].place_all(p.at)
     o.join(t, Held { kind: 0, index: i })
 }
@@ -219,7 +221,7 @@ fn SprintBoard.draw(mut o: SprintBoard, t: SprintThing, move d: Drawn, owner: Op
     if if d.form == Form.Poly { d.rings[0].nodes.len() > 2 } else { d.width > 0 } { o.rooms[i].hold(d.area(SPRINT_ERROR, true)) }
     d.reframe(o.b.foots[i], false)
     o.b.foots[i].drawn.push(d)
-    let h = o.within()
+    let h = o.within(3, o.b.foots[i].drawn.len())
     o.join(t, h)
 }
 
@@ -258,7 +260,7 @@ fn SprintBoard.area(mut o: SprintBoard, t: SprintThing, owner: Option<u64>) {
     let ring = closed_ring(all)
     if t.keepout && is_copper(layer) {
         let z = Zone { layers: layers_of([layer]), rings: [ring], rule: true, no_pour: true, clear: 0 }
-        if owner is .Some(i) { o.b.foots[i].zones.push(z); let h = o.within(); o.join(t, h); return }
+        if owner is .Some(i) { o.b.foots[i].zones.push(z); let h = o.within(5, o.b.foots[i].zones.len()); o.join(t, h); return }
         o.join(t, Held { kind: 5, index: o.b.zones.len() })
         o.b.zones.push(z)
         return
@@ -375,7 +377,7 @@ fn SprintBoard.text(mut o: SprintBoard, t: SprintThing, owner: Option<u64>) fail
     let part = owner.is_some()
     let i = owner ?? 0
     // Of a part's texts one is its name and one its value.
-    let field = if part && t.kind == S_TEXT && t.shape <= 2 { t.shape } else { 0 }
+    let field = if part && t.owner != 0 && t.kind == S_TEXT && t.shape <= 2 { t.shape } else { 0 }
     if field == 0 && !t.said { return }
     let f = if part { o.b.foots[i].clone() } else { sprint_foot("", 0.0) }
     let w = if field == 1 { f.reference.clone() } else if field == 2 { f.value.clone() } else { hold_words("", layer, pt(0, 0)) }
@@ -421,7 +423,7 @@ fn SprintBoard.text(mut o: SprintBoard, t: SprintThing, owner: Option<u64>) fail
     if field == 2 { o.b.foots[i].value = w; o.join(t, Held { kind: 8, index: 2 * i + 1 }); return }
     o.late.push((i, w.clone()))
     o.b.foots[i].texts.push(w)
-    let h = o.within()
+    let h = o.within(4, o.b.foots[i].texts.len())
     o.join(t, h)
 }
 
@@ -527,7 +529,7 @@ fn SprintBoard.gather(mut o: SprintBoard, ids: [u64]) {
     let home: Map<(u64, u64), u64> = Map.new()
     for q in order {
         for h in o.sets.lookup(q.1) ?? [] {
-            if h.kind >= 7 { continue }
+            if h.kind >= 7 && !o.lone { continue }
             let key = (h.kind, h.index)
             if home.lookup(key) is .Some(g) {
                 if g == q.2 { continue }
@@ -543,6 +545,20 @@ fn SprintBoard.gather(mut o: SprintBoard, ids: [u64]) {
             o.b.clusters[q.2].members.push(key)
         }
     }
+}
+
+fn SprintBoard.put(mut o: SprintBoard, t: SprintThing, owner: Option<u64>) fails { Broken } {
+    match t.kind {
+        1 => o.stroke(t, owner), 2 | 8 => o.pad(t, owner), 4 => o.area(t, owner), 5 => o.circle(t, owner)?, 6 => o.path(t, owner), _ => o.text(t, owner)?,
+    }
+}
+
+fn SprintBoard.gather_all(mut o: SprintBoard, things: [SprintThing]) {
+    let seen: Set<u64> = Set.new()
+    let ids: Vec<u64> = []
+    for t in things { for g in t.groups { if !seen.contains(g) { seen.insert(g); ids.push(g) } } }
+    ids.sort()
+    o.gather(ids)
 }
 
 /// The first board in a file of Sprint Layout. What `unread` fails with is left to KiCad where there is one.
@@ -561,17 +577,8 @@ pub fn read_sprint(move d: Vec<u8>, move pens: Pens) -> Board fails { Broken } {
         o.b.zones.push(Zone { layers: planes, net: 1, rings: [closed_ring([pt(0, 0), pt(w, 0), pt(w, h), pt(0, h)])], clear: 300000, islands: 1, name: "GND_PLANE" })
     }
     for t in s.things { if t.part is .Some(_) { let _ = o.owner(t)? } }
-    for t in s.things {
-        let owner = o.owner(t)?
-        match t.kind {
-            1 => o.stroke(t, owner), 2 | 8 => o.pad(t, owner), 4 => o.area(t, owner), 5 => o.circle(t, owner)?, 6 => o.path(t, owner), _ => o.text(t, owner)?,
-        }
-    }
-    let seen: Set<u64> = Set.new()
-    let ids: Vec<u64> = []
-    for t in s.things { for g in t.groups { if !seen.contains(g) { seen.insert(g); ids.push(g) } } }
-    ids.sort()
-    o.gather(ids)
+    for t in s.things { let owner = o.owner(t)?; o.put(t, owner)? }
+    o.gather_all(s.things)
     let late = o.late.clone()
     for (i, w) in late { o.word_room(i, w)? }
     for i in 0..o.b.foots.len() { o.b.foots[i].anchor(o.rooms[i]) }

@@ -180,6 +180,13 @@ fn Board.bundled(b: Board) -> Map<(u64, u64), str> {
     out
 }
 
+/// The ids of all that is in the clusters of a footprint.
+fn Foot.held(f: Foot) -> Map<(u64, u64), str> {
+    let out: Map<(u64, u64), str> = Map.new()
+    for c in f.clusters { for m in c.members { out.insert(m, id_of("member ${m.0} ${m.1} of ${f.name}")) } }
+    out
+}
+
 fn Sheet.bundles(mut s: Sheet, b: Board, held: Map<(u64, u64), str>) {
     for g in b.bundles {
         let ids: Vec<str> = []
@@ -315,7 +322,7 @@ fn Sheet.flashed(mut s: Sheet, on: [i64], copper: i64) {
     s.put(")")
 }
 
-fn Sheet.pad(mut s: Sheet, p: Pad, f: Foot, copper: i64, nets: [str], all: i64, home: bool) {
+fn Sheet.pad(mut s: Sheet, p: Pad, f: Foot, copper: i64, nets: [str], all: i64, home: bool, id: str = "") {
     let l = p.lands[0].clone()
     s.put("(pad ${quoted(p.name)} ${match p.mount { .Smd => if p.contact { "connect" } else { "smd" }, .Plated => "thru_hole", .Bare => "np_thru_hole" }} ${land_text(l)}")
     let angle = turned(p.angle)
@@ -350,7 +357,7 @@ fn Sheet.pad(mut s: Sheet, p: Pad, f: Foot, copper: i64, nets: [str], all: i64, 
     s.shape(l)
     if p.tear { s.put(TEARS) }
     if p.tent_front is .Some(a) { if p.tent_back is .Some(b) { s.put("(tenting (front ${yes_no(a)}) (back ${yes_no(b)}))") } }
-    s.put_id("", p.stamp)
+    s.put_id(id, p.stamp)
     if p.mode == 1 {
         s.put("(padstack (mode front_inner_back)(layer \"Inner\"")
         s.layer_land(p.lands[1])
@@ -444,9 +451,10 @@ fn Sheet.foot(mut s: Sheet, f: Foot, b: Board, sums: [Kept], alone: bool = false
     if !f.tags.is_empty() { s.put("(tags ${quoted(f.tags)})") }
     if f.height != 0 { s.put("(height ${mm(f.height)})") }
     s.put("(property \"Reference\" ${quoted(f.reference.text)}")
-    s.words(f.reference, me, true)
+    let held = f.held()
+    s.words(f.reference, me, true, held.lookup((8, 0)) ?? "")
     s.put(")(property \"Value\" ${quoted(f.value.text)}")
-    s.words(f.value, me, true)
+    s.words(f.value, me, true, held.lookup((8, 1)) ?? "")
     s.put(")")
     // These have stood on the front since before the footprint was turned and changed sides.
     let (spin, side, look) = if f.turned_over { ("180", "B.Fab", " (justify mirror)") } else { (angle_text(turned(f.angle)), "F.Fab", "") }
@@ -467,14 +475,16 @@ fn Sheet.foot(mut s: Sheet, f: Foot, b: Board, sums: [Kept], alone: bool = false
     if !f.stack.is_empty() { s.put("(stackup"); for k in f.stack { s.put("(layer ${quoted(layer_text(k))})") }; s.put(")") }
     if !f.ties.is_empty() { s.put("(net_tie_pad_groups"); for t in f.ties { s.put(" ${quoted(t)}") }; s.put(")") }
     s.put("(duplicate_pad_numbers_are_jumpers no)")
-    s.drawings(f.drawn, f.groups, me, b.nets, "${f.reference.text} ${mm2(f.at)}${if alone { " $name" } else { "" }}")
-    for t in f.texts { s.text(t, me) }
+    if !f.clusters.is_empty() { for i in 0..f.drawn.len() { s.drawing(f.drawn[i], me, false, b.nets, held.lookup((3, i)) ?? "") } }
+    else { s.drawings(f.drawn, f.groups, me, b.nets, "${f.reference.text} ${mm2(f.at)}${if alone { " $name" } else { "" }}") }
+    for i in 0..f.texts.len() { s.text(f.texts[i], me, held.lookup((4, i)) ?? "") }
     for img in f.images { s.image(img) }
-    for p in f.pads { s.pad(p, f, b.copper, b.nets, if alone { 32 } else { b.copper }, !alone) }
+    for i in 0..f.pads.len() { s.pad(f.pads[i], f, b.copper, b.nets, if alone { 32 } else { b.copper }, !alone, held.lookup((9, i)) ?? "") }
     // A library knows nothing of the board's number of copper layers.
     let on = if alone { b.enabled.either(layers_of(copper_of(32))) } else { b.enabled }
     own.baked = false
-    for z in f.zones { s.zone(z, .Some(own.clone()), on, b.nets) }
+    for i in 0..f.zones.len() { s.zone(f.zones[i], .Some(own.clone()), on, b.nets, held.lookup((5, i)) ?? "") }
+    s.clusters(f.clusters, held)
     s.groups(f.groups, "${f.reference.text} ${mm2(f.at)}${if alone { " $name" } else { "" }}")
     s.put("(embedded_fonts no)")
     if !f.files.is_empty() {

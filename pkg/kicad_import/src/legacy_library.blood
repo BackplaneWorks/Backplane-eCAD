@@ -1,0 +1,51 @@
+namespace kicad_import
+
+// The footprints of a library from before KiCad 4 (.mod, .emp: "PCBNEW-LibModule-V1"), as `fp upgrade` has them.
+
+/// The footprints of the library. Those with a name that came before get `_v2`, `_v3` and so on.
+pub fn read_legacy_library(move d: Vec<u8>, name: str) -> Vec<Item> fails { Broken } {
+    let g = Leg { t: LegText.new(move d, name), b: library_board(), old: false, library: true, net_of: Map.new() }
+    g.net_of.insert("", 0)
+    if !g.t.next()? { fail broken("File '$name' is empty.") }
+    if !g.t.is("PCBNEW-LibModule-V1") { fail broken("File '$name' is not a legacy library.") }
+    while g.t.next()? {
+        if g.t.is("Units") { let save: u64 = 0; if g.t.token(5, mut save) is .Some(at) { if leg_letters(g.t.rest(at)) == "mm" { g.t.unit = 1000000.0 } } }
+        else if g.t.is("$$INDEX") { break }
+    }
+    // There may be several lists of names, one behind the other.
+    let more = true
+    while more {
+        while more && !g.t.is("$$EndINDEX") { more = g.t.next()? }
+        if more { more = g.t.next()? }
+        if !g.t.is("$$INDEX") { break }
+    }
+    let out: Vec<Item> = []
+    let met: Set<str> = Set.new()
+    while more {
+        if g.t.is("$$MODULE") {
+            g.part()?
+            let f = g.b.foots.pop() catch { _ => fail unread("it has no footprint") }
+            // One on any layer but the top is turned over as it is saved, so one that is on no side ends up on the other.
+            if f.layer is .Some(k) { f.back = true; f.layer = .Some(other_side(k, 32)) }
+            // KiCad has the end of an outline once in a library, and as often as the file on a board.
+            for i in 0..f.drawn.len() { if f.drawn[i].form == Form.Poly { let d = f.drawn[i].clone(); d.settle_corners(); for r in 0..d.rings.len() { d.rings[r].close() }; f.drawn[i] = d } }
+            let (called, n): (str, u64) = (f.name.clone(), 2)
+            while met.contains(called) { called = "${f.name}_v$n"; n += 1 }
+            met.insert(called.clone())
+            out.push(g.b.library_item(Flat.of(f, 32).saved(), called, pt(0, 0), [], true))
+        }
+        more = g.t.next()?
+    }
+    out
+}
+
+test "an old library gives its footprints, and one name twice another one" {
+    let text = "PCBNEW-LibModule-V1  Mon 01 Jan 2012\n$$INDEX\nA\nA\n$$EndINDEX\n$$MODULE A\nPo 0 0 0 15 0 0 ~~\nLi A\nAr \nT0 0 -100 600 600 0 120 N V 21 N \"A\"\nDS 0 0 100 0 50 21\n$$PAD\nSh \"1\" R 200 300 0 0 0\nDr 0 0 0\nAt SMD N 00888000\nNe 0 \"\"\nPo 50 0\n$$EndPAD\n$$EndMODULE A\n"
+    let twice = "${text}${text[text.find("$$MODULE")?..text.len()]}$$EndLIBRARY\n"
+    let all = read_legacy_library(std.bytes.of_str(twice), "a.mod")?
+    assert all.len() == 2 && all[0].name == "A" && all[1].name == "A_v2"
+    assert all[0].text.contains("(pad \"1\" smd rect") && all[0].text.contains("(at 0.127 0)")
+    let why = ""
+    if (try read_legacy_library(std.bytes.of_str("hello\n"), "a.mod")) is .Err(b) { why = b.what.clone() }
+    assert why == "File 'a.mod' is not a legacy library."
+}

@@ -2,6 +2,7 @@
 """pcb import of Sprint Layout boards against KiCad: test/parity/sprint_import.py BLOOD_CLI KICAD_CLI
 
 KiCad's own test boards, files of versions 1 to 6 with every kind of thing in them, made at random, and copies of small boards with some bytes changed.
+MACROS=FOLDER makes folders of macros (.lmk) for foreign_library_diff.py instead: what those boards have on them, each in a folder of its own, and folders with several.
 KICAD_REF is KiCad's source, N the number of made and changed files (60 each), SEED where to begin, ONLY a pattern of names, P how many run at once.
 """
 import glob, os, random, re, shutil, struct, subprocess, sys
@@ -87,6 +88,59 @@ def made(r, v, n):
             if r.random() < .5: a, b = b, a
             all.append(dict(kind=LINE, x=a[0], y=a[1], outer=b[0], inner=b[1], layer=7) if r.random() < .5 else dict(kind=PATH, points=[a, ((a[0] + b[0]) / 2, (a[1] + b[1]) / 2), b], layer=7))
     return dict(things=all, size=r.choice([(5000, 4000), (0, 0), (300.5, 77)]), planes=[r.choice([0, 0, 1]) for _ in range(7)] if r.random() < .6 else (0,) * 7, inside=r.choice([0, 0, 1]))
+
+def cut(d):
+    """The things on the first board of a file of version 6, each as its bytes."""
+    at, out = 8 + 35 + 8 + 7 + 479 + 1, []
+    def num(): nonlocal at; at += 4; return struct.unpack('<I', d[at - 4:at])[0]
+    def thing(kid):
+        nonlocal at
+        kind, shape = d[at], d[at + 23]; at += 24 + 4 + 2 + 1 + 4 + 5 + 1 + 4 + 5 + 3 + 4 + 2 + 18
+        if not kid:
+            for _ in range(2): n = num(); at += n
+            n = num(); at += 4 * n
+        if kind in (PIN, POLY, PATH, LAND):
+            for _ in range(num()):
+                # KiCad steps back over a corner whose X is no usual number, and stays there.
+                power = struct.unpack('<I', d[at:at + 4])[0] >> 23 & 255
+                if power == 255 or (power == 0 and d[at:at + 4] not in (b'\0' * 4, b'\0\0\0\x80')): break
+                at += 8
+        elif kind == TEXT:
+            for _ in range(num()): thing(True)
+            if shape == 1:
+                at += 17
+                for _ in range(2): n = num(); at += n
+                at += 1
+    for _ in range(num()): a = at; thing(False); out.append(d[a:at])
+    return out
+
+if os.environ.get('MACROS'):
+    home, r, head = os.environ['MACROS'], random.Random(SEED), lambda v: bytes([v, 0x33, 0xaa, 0xff])
+    def macro(folder, name, d): os.makedirs(f'{home}/{folder}/{os.path.dirname(name)}', exist_ok=True); open(f'{home}/{folder}/{name}', 'wb').write(d)
+    def some(v, n): f = File(v); return head(v) + f.n(n) + b''.join(f.thing(**things(r, v)) for _ in range(n))
+    if SEED == 1:
+        for v in range(7):
+            f = File(v)
+            for k in range(1, 9): macro(f'kind{k}-v{v}', f'kind{k}.lmk', head(v) + f.n(8) + b''.join(f.thing(**things(r, v, k)) for _ in range(8)))
+            macro(f'empty-v{v}', 'empty.LMK', head(v) + f.n(0) + b'\0' * 4)
+            one = [f.thing(kind=LINE, x=0, y=0, outer=90, inner=40, width=5), f.thing(kind=TEXT if v >= 3 else WORDS, text='ab', x=50, y=50, outer=100, width=1)]
+            for i, t in enumerate(one): macro(f'one{i}-v{v}', 'a.b.lmk', head(v) + f.n(1) + t)
+            # Names of a part, which KiCad puts where they are or, at its zero, above and below.
+            own = [f.thing(kind=TEXT, text=t, x=x, y=x, outer=100, width=1, shape=s, owner=3, shown=1, groups=(4,)) for s, t, x in ((1, 'R7', 300), (2, '4k7', 0))]
+            if v >= 5: macro(f'named-v{v}', 'named.lmk', head(v) + f.n(2) + b''.join(own)); macro(f'named-v{v}-part', 'named.lmk', head(v) + f.n(3) + b''.join(own) + one[0])
+        macro('many', 'x.lmk', some(6, 4)); macro('many', 'b/x.LMK', some(6, 4)); macro('many', 'b/c/y.lmk', some(5, 4)); macro('many', 'z (1).lmk', some(3, 4)); macro('many', 'note.txt', b'no')
+        macro('two-endings', 'a.lmk', some(6, 2)); macro('two-endings', 'a.LMK', some(6, 2)); macro('not-below', 'deep/a.lmk', some(6, 2)); macro('v7', 'a.lmk', b'\7\x33\xaa\xff' + b'\0' * 9); macro('short', 'a.lmk', b'\6\x33\xaa')
+    for i in range(N): v = r.choice([1, 2, 3, 4, 5, 6, 6, 6]); macro(f'made{v}-{SEED}-{i}', 'made.lmk', some(v, r.choice([1, 3, 8])))
+    names = sorted(k for k in boards if boards[k][0] == 6)
+    parts = {k: cut(boards[k]) for k in names}
+    for i in range(2 * N):
+        k = names[i % len(names)]; at = r.randrange(len(parts[k])); all = parts[k][at:at + r.choice([3, 20, 60])]
+        d = bytearray(head(6) + struct.pack('<I', len(all)) + b''.join(all))
+        if i >= N:
+            for _ in range(r.choice([1, 2, 5])): p = r.randrange(8, len(d)); d[p] = r.choice([0, 1, 2, 3, 7, 8, 255, d[p] ^ 1, d[p] ^ 128])
+            if r.random() < .1: d = d[:r.randrange(len(d))]
+        macro(f'{k[:-5]}-{SEED}-{i}', 'cut.lmk', bytes(d))
+    shutil.rmtree(T); sys.exit()
 
 files = []
 def put(name, d):
