@@ -1,0 +1,84 @@
+/// What fonts call the language a person works in, for letters that look different in it (hb-ot-tag.cc and hb-common.cc of
+/// HarfBuzz 12.3.2, Old MIT license).
+namespace kicad_plot
+
+/// The name of a locale as HarfBuzz keeps a language: `ro_RO.UTF-8` is `ro-ro`.
+fn language_name(locale: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in locale {
+        if c >= 'A' && c <= 'Z' { out.push_byte(c + 32) } else if c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' { out.push_byte(c) } else if c == '_' { out.push_byte('-') } else { break }
+    }
+    out.into_str_lossy()
+}
+
+fn is_letter_or_digit(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= '0' && c <= '9' }
+
+fn begins_language(name: str, with: str) -> bool { name.starts_with(with) && (name.len() == with.len() || name.byte(with.len()) == '-') }
+
+/// Whether `part` is in a name and nothing more follows it before the next hyphen.
+fn has_subtag(name: str, part: str) -> bool {
+    for i in 0..name.len() {
+        if i + part.len() > name.len() { return false }
+        if name[i..name.len()].starts_with(part) && (i + part.len() == name.len() || !is_letter_or_digit(name.byte(i + part.len()))) { return true }
+    }
+    false
+}
+
+fn language_tags_in(four: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..four.len() / 4 { out.push(tag_of(four[4 * i..4 * i + 4].clone().replace("_", " "))) }
+    out
+}
+
+/// The names of a language in fonts, the best first.
+fn language_tags(name: str) -> Vec<u64> {
+    if name.is_empty() { return [] }
+    let dash = (try name.find("-")).ok()
+    let parted = name.len() >= 7 && dash is .Some(at) && name.len() - at >= 5
+    for row in LANGUAGE_RULES { for rule in row.split(";") {
+        if rule.is_empty() { continue }
+        let w = rule[1..rule.len()].clone().split(" ")
+        let fits = match rule.byte(0) {
+            '=' => name == w[0]
+            '~' => begins_language(name, w[0])
+            '+' => name.starts_with(w[0]) && has_subtag(name, w[1])
+            _ => parted && has_subtag(name, w[1]),
+        }
+        if fits { return language_tags_in(w[2]) }
+    } }
+    let own = name.clone()
+    if dash is .Some(at) {
+        // Three letters after the first part are a language of their own.
+        let rest = name[at + 1..name.len()].clone()
+        let end = (try rest.find("-")).ok() ?? rest.len()
+        if name.len() >= 6 && end == 3 && rest.byte(0) >= 'a' { own = rest }
+    }
+    let first = own[0..(try own.find("-")).ok() ?? own.len()].clone()
+    if first.len() == 2 || first.len() == 3 {
+        let want = " $first:"
+        for row in LANGUAGES { if (try row.find(want)).ok() is .Some(at) {
+            let rest = row[at + want.len()..row.len()].clone()
+            return language_tags_in(rest[0..(try rest.find(" ")).ok() ?? rest.len()])
+        } }
+    }
+    if (if dash is .Some(at) { at == 3 && own == name } else { name.len() == 3 }) { return [tag_of("${name[0..3].upper()} ")] }
+    []
+}
+
+/// Makes a font use the letters of a language, by the name of its locale.
+fn FontFile.speak(mut f: FontFile, locale: str) {
+    f.language = language_name(std.bytes.of_str(locale))
+    f.tongues = language_tags(f.language)
+}
+
+/// What fonts call the language of a locale, for checks from outside.
+pub fn locale_tags(locale: str) -> Vec<u64> { language_tags(language_name(std.bytes.of_str(locale))) }
+
+/// Makes a font use the letters of a language, for checks from outside.
+pub fn SizedFont.speak(mut s: SizedFont, locale: str) { s.f.speak(locale) }
+
+test "languages as HarfBuzz names them in fonts" {
+    assert language_name(std.bytes.of_str("ro_RO.UTF-8")) == "ro-ro" && language_name(std.bytes.of_str("English_United States.1252")) == "english-united"
+    assert language_tags("ro-ro") == [tag_of("ROM ")] && language_tags("tr") == [tag_of("TRK ")] && language_tags("zh-hk") == [tag_of("ZHH ")]
+    assert language_tags("zh-tw") == [tag_of("ZHT ")] && language_tags("c").is_empty() && language_tags("").is_empty() && language_tags("english-united").is_empty()
+}

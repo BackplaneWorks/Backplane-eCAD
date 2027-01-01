@@ -5,12 +5,14 @@ shape_text.py PROBE KICAD_LIB_FOLDER [LANGUAGE ...]
 
 PROBE is pkg/shape_probe. The fonts are those of this computer that fontconfig lists for a language. Compared are the letters, their
 order, their widths, where they are put and the character each comes from. FONTS=3 takes so many fonts of each language, LINES=40 so many lines made up of its letters, SEED another choice.
+LOCALES=ro_RO,tr_TR picks one of these languages for each line.
 SUITE=harfbuzz/test/shape/data takes the fonts there instead, with the texts of HarfBuzz's own tests and LINES lines made up of each font's own characters.
 """
 import ctypes as C, os, random, subprocess, sys, tempfile, unicodedata
 
 PROBE, LIB, WANTED = os.path.abspath(sys.argv[1]), sys.argv[2], sys.argv[3:]
 FONTS, LINES, SEED = (int(os.environ.get(k, d)) for k, d in (('FONTS', 3), ('LINES', 40), ('SEED', 1)))
+LOCALES = os.environ.get('LOCALES', '').split(',')
 POINTS = 1433  # KiCad's own size for plotted text
 BLOCKS = {'en': [(0x41, 0x5A), (0x61, 0x7A), (0x20, 0x20)], 'marks': [(0x41, 0x5A), (0x61, 0x7A), (0x300, 0x36F)], 'vi': [(0x41, 0x5A), (0x61, 0x7A), (0x300, 0x303), (0x309, 0x309), (0x323, 0x323), (0x1EA0, 0x1EF9)],
           'ar': [(0x621, 0x65F), (0x670, 0x6D5), (0x20, 0x20)], 'he': [(0x591, 0x5F4), (0x20, 0x20)], 'syr': [(0x710, 0x74A)], 'dv': [(0x780, 0x7B1)], 'th': [(0xE01, 0xE4E)], 'lo': [(0xE81, 0xECD)],
@@ -26,12 +28,12 @@ class Place(C.Structure): _fields_ = [(n, C.c_int32) for n in ('wide', 'tall', '
 
 
 ft, hb = library('libfreetype'), library('libharfbuzz')
-hb.hb_buffer_create.restype = hb.hb_ft_font_create_referenced.restype = C.c_void_p
+hb.hb_language_from_string.restype = hb.hb_buffer_create.restype = hb.hb_ft_font_create_referenced.restype = C.c_void_p
 hb.hb_buffer_get_glyph_infos.restype, hb.hb_buffer_get_glyph_positions.restype = C.POINTER(Info), C.POINTER(Place)
 core = C.c_void_p(); ft.FT_Init_FreeType(C.byref(core))
 
 
-def theirs(path, lines):
+def theirs(path, lines, locales):
     face = C.c_void_p()
     if ft.FT_New_Face(core, path.encode(), C.c_long(0), C.byref(face)): return ['no font'] * len(lines)
     # As OUTLINE_FONT::SelectCharmap does.
@@ -40,9 +42,9 @@ def theirs(path, lines):
         if ft.FT_Select_Charmap(face, signs): ft.FT_Select_Charmap(face, whole)
     ft.FT_Set_Char_Size(face, C.c_long(0), C.c_long(POINTS), C.c_uint(1152), C.c_uint(0))
     font, out = C.c_void_p(hb.hb_ft_font_create_referenced(face)), []
-    for text in lines:
+    for text, locale in zip(lines, locales):
         b, n, raw = C.c_void_p(hb.hb_buffer_create()), C.c_uint(), text.encode()
-        hb.hb_buffer_add_utf8(b, raw, -1, C.c_uint(0), -1); hb.hb_buffer_guess_segment_properties(b); hb.hb_shape(font, b, None, C.c_uint(0))
+        hb.hb_buffer_add_utf8(b, raw, -1, C.c_uint(0), -1); hb.hb_buffer_guess_segment_properties(b); hb.hb_buffer_set_language(b, C.c_void_p(hb.hb_language_from_string((locale or "c").encode(), -1))); hb.hb_shape(font, b, None, C.c_uint(0))
         where = {len(text[:k].encode()): k for k in range(len(text) + 1)}
         info, at = hb.hb_buffer_get_glyph_infos(b, C.byref(n)), hb.hb_buffer_get_glyph_positions(b, C.byref(n))
         out.append(' '.join(f'{info[i].g}:{at[i].wide}:{at[i].right}:{at[i].up}:{where[info[i].cluster]}' for i in range(n.value))); hb.hb_buffer_destroy(b)
@@ -97,11 +99,12 @@ def main():
             found = subprocess.run(['fc-list', ':lang=' + {'marks': 'en'}.get(language, language), 'file'], capture_output=True, text=True).stdout.split('\n')
             fonts = sorted({f.rstrip(': ') for f in found if f.rstrip(': ').endswith(('.ttf', '.otf', '.ttc', '.otc'))}); pick = random.Random(f'{SEED} {language}'); pick.shuffle(fonts)
             cases = [(f, t) for f in fonts[:FONTS] for t in made(language, pick)]
-        fonts = list(dict.fromkeys(a for a, _ in cases))
+        fonts = list(dict.fromkeys(a for a, _ in cases)); roll = random.Random(f'{SEED} {language} locales')
+        locales = [roll.choice(LOCALES) for _ in cases]
         with tempfile.NamedTemporaryFile('w', suffix='.txt', dir=os.environ.get('BP_TMP')) as f:
-            f.write(''.join(f'{a}\t{POINTS}\t{t}\n' for a, t in cases)); f.flush()
+            f.write(''.join(f'{a}\t{POINTS}\t{t}\t{l}\n' for (a, t), l in zip(cases, locales))); f.flush()
             subprocess.run([PROBE, f.name, f.name + '.out'], check=True); ours = open(f.name + '.out').read().split('\n')[:-1]; os.remove(f.name + '.out')
-        want = [w for a in fonts for w in theirs(a, [t for b, t in cases if b == a])]
+        want = [w for a in fonts for w in theirs(a, [t for b, t in cases if b == a], [l for (b, _), l in zip(cases, locales) if b == a])]
         assert len(ours) == len(want) == len(cases), (language, len(ours), len(cases))
         bad = [(c, o, w) for c, o, w in zip(cases, ours, want) if o != w and o != '?']; gone = ours.count('?')
         print(f'{language}: {len(cases) - len(bad) - gone} of {len(cases)} the same, {gone} left to KiCad, {len(bad)} differ', flush=True)

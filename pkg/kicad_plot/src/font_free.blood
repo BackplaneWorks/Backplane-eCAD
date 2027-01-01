@@ -18,14 +18,18 @@ pub fn Font.free_font(mut f: Font, families: [str], weight: i64, slant: bool, pl
     let (path, face) = f.book[0].pick_of(families, weight, slant) ?? return .None
     let d = std.sys.Fs.read(path) catch { _ => return .None }
     let s = size_font(move d, 768, face) catch { _ => return .None }
+    if s.f.dots { return .None }
+    s.f.speak(places.locale)
     .Some(FreeFont { s: move s, drawn: Map.new() })
 }
 
 /// Whether nothing is ever drawn in the font of this computer for a list of families: there is none, or it has only pictures of its letters, as a font of emoji.
 pub fn Font.draws_nothing(mut f: Font, families: [str], weight: i64, slant: bool, places: FontPlaces) -> bool needs { std.sys.Fs } {
     if f.book.is_empty() { f.book.push(open_font_book(places) ?? return false) }
-    let (path, _) = f.book[0].pick_of(families, weight, slant) ?? return true
+    let (path, face) = f.book[0].pick_of(families, weight, slant) ?? return true
     let d = std.sys.Fs.read(path) catch { _ => return false }
+    // FreeType gives a font of pictures no size, and KiCad draws only with fonts that have one.
+    if (try size_font(d.clone(), 768, face)).ok() is .Some(s) { return s.f.dots }
     if d.len() < 12 || big32(d, 0) != 0x00010000 { return false }
     let pictures = false
     for i in 0..big16(d, 4) {

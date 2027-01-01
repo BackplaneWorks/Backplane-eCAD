@@ -355,6 +355,17 @@ fn FontFile.apple_set(f: FontFile, extra: str, apart: bool) -> Vec<(u64, u64)> {
     out
 }
 
+/// Whether the language a person works in is that of a number in the font's list.
+fn FontFile.apple_language(f: FontFile, number: u64) -> bool {
+    let (at, size) = f.table("ltag")
+    if number == 0 || at == 0 || size < 12 || f.u32(at) == 0 || number > f.u32(at + 8) { return false }
+    let r = at + 12 + 4 * (number - 1)
+    let (from, count) = (at + f.u16(r), f.u16(r + 2))
+    if from + count > at + size { return false }
+    let name = language_name(f.d[from..from + count])
+    !name.is_empty() && begins_language(f.language, name)
+}
+
 /// Changes the letters of a line by morx or mort. `off` are the features that are turned off, by Apple's numbers.
 fn Shaping.change_apple(mut l: Shaping, f: FontFile, mut r: LetterRow, at: u64, wide: bool, set: [(u64, u64)]) {
     let a = Apple { until: at + f.table(if wide { "morx" } else { "mort" }).1, leftward: r.leftward, left: std.num.max(65536u64, r.at.len() * 4096).to_i64() }
@@ -365,7 +376,8 @@ fn Shaping.change_apple(mut l: Shaping, f: FontFile, mut r: LetterRow, at: u64, 
         let features = f.offset_at(p + 8, wide)
         for k in 0..features {
             let q = start + 12 * k
-            if set.any({ s => s.0 == f.u16(q) && s.1 == f.u16(q + 2) }) { flags = flags & f.u32(q + 8) | f.u32(q + 4) }
+            let asked = set.any({ s => s.0 == f.u16(q) && s.1 == f.u16(q + 2) })
+            if asked || f.u16(q) == 39 && f.apple_language(f.u16(q + 2)) { flags = flags & f.u32(q + 8) | f.u32(q + 4) }
         }
         let q = start + 12 * features
         for _ in 0..f.offset_at(p + if wide { 12 } else { 10 }, wide) {

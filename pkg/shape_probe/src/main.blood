@@ -1,4 +1,4 @@
-/// shape_probe LIST: each line of the file LIST is FONT<tab>1433<tab>TEXT. Says for each the letters as number:width:right:up:character, or ? for
+/// shape_probe LIST: each line of the file LIST is FONT<tab>1433<tab>TEXT, and may have <tab>LOCALE. Says for each the letters as number:width:right:up:character, or ? for
 /// one that is left to KiCad.
 namespace shape_probe
 
@@ -18,7 +18,10 @@ pub fn main() -> u8 {
                 fonts = one_font(path)
             }
             let said = "?"
-            if !fonts.is_empty() { said = said_of(mut fonts[0], parts[2]) }
+            if path == "language" {
+                said = ""
+                for t in kicad_plot.locale_tags(parts[2]) { said = "$said $t" }
+            } else if !fonts.is_empty() { fonts[0].speak(if parts.len() > 3 { parts[3] } else { "" }); said = said_of(mut fonts[0], parts[2]) }
             out.push(said)
             out.push("\n")
         }

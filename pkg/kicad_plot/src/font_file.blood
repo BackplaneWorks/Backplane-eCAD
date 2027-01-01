@@ -24,6 +24,9 @@ struct FontFile {
     cff: Vec<CffFont>
     /// Its letters are pictures, which FreeType doesn't scale and has no outlines for.
     dots: bool = false
+    /// The language a person works in, as HarfBuzz writes it, and what fonts call it.
+    language: str = ""
+    tongues: Vec<u64> = []
 }
 
 /// A font at one size, and the interpreter for its programs.

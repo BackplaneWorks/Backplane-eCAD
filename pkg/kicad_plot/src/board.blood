@@ -671,7 +671,7 @@ fn board_as_kept_nodes(move text: str, move nodes: Vec<kicad_sexpr.Node>, path: 
                         if have is .None { have = .Some(installed_faces(options.fonts)) }
                         for f in have ?? [] {
                             if !f.fits(family.lower(), bold, italic) || !faces.insert(key.clone()) { continue }
-                            if open_font(f.path, false, false) is .Some(t) { let _ = type_faces.insert(key.clone(), move t) }
+                            if open_font(f.path, false, false) is .Some(t) { t.face.f.speak(options.places.locale); let _ = type_faces.insert(key.clone(), move t) }
                         }
                     }
                 }

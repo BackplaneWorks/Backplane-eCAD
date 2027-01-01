@@ -5,15 +5,15 @@ namespace kicad_plot
 struct FontFacts { traits: Map<str, Vec<FontValue>>, path: str, index: u64, styles: Vec<FontName>, knows: Map<str, u64>, table: u64, span: u64, held: Vec<u8>, sole: str }
 
 /// Every font here and the rules to pick by.
-struct FontBook { rules: FontRules, fonts: Vec<FontFacts>, tongue: str, kinds: Map<str, u64>, letters: Map<str, Vec<(str, Vec<(u64, u64)>)>>, names: Map<str, u64> }
+struct FontBook { rules: FontRules, fonts: Vec<FontFacts>, tongue: str, locale: str, kinds: Map<str, u64>, letters: Map<str, Vec<(str, Vec<(u64, u64)>)>>, names: Map<str, u64> }
 
 /// The file picked for a font, whether it has to be made bolder or slanted, and what it is called
 /// and whether that is the font asked for, or that only in a style nobody asked for.
-struct FontPick { path: str, index: u64, thick: bool, slanted: bool, name: str, same: bool, styled: bool, held: Vec<u8> }
+struct FontPick { path: str, index: u64, thick: bool, slanted: bool, name: str, same: bool, styled: bool, held: Vec<u8>, locale: str = "" }
 
-/// Where a person's own fonts and rules are, and the language they work in. `rules` is the file of
+/// Where a person's own fonts and rules are, and the language they work in; `locale` is what the C library says it is. `rules` is the file of
 /// rules to go by in place of the system's, `folder` the one to look for others in; `dirs` are the font folders of a computer that has none.
-pub struct FontPlaces { pub rules: str = "", pub folder: str = "", pub dirs: Vec<str> = [], pub home: str = "", pub data: str = "", pub config: str = "", pub data_dirs: str = "", pub tongue: str = "", pub kicad: Vec<str> = [] }
+pub struct FontPlaces { pub rules: str = "", pub folder: str = "", pub dirs: Vec<str> = [], pub home: str = "", pub data: str = "", pub config: str = "", pub data_dirs: str = "", pub tongue: str = "", pub locale: str = "", pub kicad: Vec<str> = [] }
 
 // A name of a font file.
 struct FontName { who: u64, id: u64, how: u64, tongue: u64, at: u64, text: str }
@@ -411,7 +411,7 @@ fn open_font_book(at: FontPlaces) -> Option<FontBook> needs { std.sys.Fs } {
             }
         }
     }
-    let b = FontBook { rules: move r, fonts, tongue: at.tongue.clone(), kinds: Map.new(), letters: Map.new(), names: Map.new() }
+    let b = FontBook { rules: move r, fonts, tongue: at.tongue.clone(), locale: at.locale.clone(), kinds: Map.new(), letters: Map.new(), names: Map.new() }
     if b.rules.kinds { b.sort_kinds() }
     .Some(b)
 }
@@ -497,8 +497,9 @@ fn FontBook.add(mut b: FontBook, name: str, d: Vec<u8>) needs { std.sys.Fs } {
 
 /// The picked font, ready to draw with.
 fn FontPick.open(p: FontPick) -> Option<TextFont> needs { std.sys.Fs } {
-    if p.held.is_empty() { return open_font(p.path, p.slanted, p.thick, p.index) }
-    (try text_font(p.held.clone(), p.slanted, p.thick, p.index)).ok()
+    let font = (if p.held.is_empty() { open_font(p.path, p.slanted, p.thick, p.index) } else { (try text_font(p.held.clone(), p.slanted, p.thick, p.index)).ok() }) ?? return .None
+    font.face.f.speak(p.locale)
+    .Some(font)
 }
 
 /// The font KiCad draws `family` with, or nothing when the rules are not understood.
@@ -525,7 +526,7 @@ fn FontBook.pick(mut b: FontBook, family: str, bold: bool, italic: bool) -> Opti
     let (thick, slanted) = (strong && !has_bold, italic && !leans)
     .Some(FontPick {
         path: f.path.clone(), index: f.index, thick, slanted, styled: !thick && !slanted && (has_bold != strong || leans != italic)
-        name: if names.is_empty() { "" } else { "${names[0].word} $style" }, same, held: f.held.clone()
+        name: if names.is_empty() { "" } else { "${names[0].word} $style" }, same, held: f.held.clone(), locale: b.locale.clone()
     })
 }
 

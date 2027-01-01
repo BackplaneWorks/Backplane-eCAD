@@ -94,7 +94,10 @@ fn FontFile.script_at(f: FontFile, base: u64, tags: [u64]) -> (u64, u64) {
 /// The list of features for a script, 0 for none.
 fn FontFile.system_at(f: FontFile, at: u64) -> u64 {
     if at == 0 { return 0 }
-    for i in 0..f.u16(at + 2) { if f.u32(at + 4 + 6 * i) == 0x64666C74 { return at + f.u16(at + 8 + 6 * i) } }
+    for n in 0..f.tongues.len() + 1 {
+        let want: u64 = if n < f.tongues.len() { f.tongues[n] } else { 0x64666C74 }
+        for i in 0..f.u16(at + 2) { if f.u32(at + 4 + 6 * i) == want { return at + f.u16(at + 8 + 6 * i) } }
+    }
     if f.u16(at) == 0 { 0 } else { at + f.u16(at) }
 }
 
