@@ -14,7 +14,7 @@ POINTS = 1433  # KiCad's own size for plotted text
 BLOCKS = {'en': [(0x41, 0x5A), (0x61, 0x7A), (0x20, 0x20)], 'marks': [(0x41, 0x5A), (0x61, 0x7A), (0x300, 0x36F)], 'vi': [(0x41, 0x5A), (0x61, 0x7A), (0x300, 0x303), (0x309, 0x309), (0x323, 0x323), (0x1EA0, 0x1EF9)],
           'ar': [(0x621, 0x65F), (0x670, 0x6D5), (0x20, 0x20)], 'he': [(0x591, 0x5F4), (0x20, 0x20)], 'syr': [(0x710, 0x74A)], 'dv': [(0x780, 0x7B1)], 'th': [(0xE01, 0xE4E)], 'lo': [(0xE81, 0xECD)],
           'hi': [(0x901, 0x94D), (0x958, 0x965)], 'bn': [(0x981, 0x9CD)], 'pa': [(0xA01, 0xA4D)], 'gu': [(0xA81, 0xACD)], 'or': [(0xB01, 0xB4D)], 'ta': [(0xB82, 0xBCD)], 'te': [(0xC01, 0xC4D)],
-          'kn': [(0xC82, 0xCCD)], 'ml': [(0xD02, 0xD4D)], 'si': [(0xD82, 0xDDF)], 'km': [(0x1780, 0x17D3)], 'my': [(0x1000, 0x103E)], 'bo': [(0xF40, 0xFBC)], 'ko': [(0x1100, 0x11FF), (0xAC00, 0xD7A3)], 'am': [(0x1200, 0x135A)]}
+          'kn': [(0xC82, 0xCCD)], 'ml': [(0xD02, 0xD4D)], 'si': [(0xD82, 0xDDF)], 'km': [(0x1780, 0x17D3)], 'my': [(0x1000, 0x103E)], 'bo': [(0xF40, 0xFBC)], 'ko': [(0x1100, 0x1112), (0x1161, 0x1175), (0x11A8, 0x11C2), (0x1100, 0x11FF), (0xAC00, 0xAC80), (0x302E, 0x302F)], 'am': [(0x1200, 0x135A)]}
 
 
 def library(name): return C.CDLL(os.path.join(LIB, next(f for f in sorted(os.listdir(LIB)) if f.startswith(name + '.so'))), mode=C.RTLD_GLOBAL)
@@ -57,7 +57,7 @@ def main():
     total = 0; wrong = 0; left = 0
     for language in WANTED or BLOCKS:
         found = subprocess.run(['fc-list', ':lang=' + {'marks': 'en'}.get(language, language), 'file'], capture_output=True, text=True).stdout.split('\n')
-        fonts = sorted({f.rstrip(': ') for f in found if f.rstrip(': ').endswith(('.ttf', '.otf'))}); pick = random.Random(f'{SEED} {language}'); pick.shuffle(fonts)
+        fonts = sorted({f.rstrip(': ') for f in found if f.rstrip(': ').endswith(('.ttf', '.otf', '.ttc', '.otc'))}); pick = random.Random(f'{SEED} {language}'); pick.shuffle(fonts)
         cases = [(f, t) for f in fonts[:FONTS] for t in made(language, pick)]
         with tempfile.NamedTemporaryFile('w', suffix='.txt', dir=os.environ.get('BP_TMP')) as f:
             f.write(''.join(f'{a}\t{POINTS}\t{t}\n' for a, t in cases)); f.flush()

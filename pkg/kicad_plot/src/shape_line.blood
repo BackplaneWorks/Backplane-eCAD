@@ -77,13 +77,14 @@ fn FontFile.shape_row(f: FontFile, text: [u64], asked: i64, scale: i64, extra: s
         r.at.push(glyph_for(c, r.at.len()))
     }
     let p = f.plan(script, extra, apart)
-    if p.way > WAY_HEBREW { fail bad }
+    if p.way > WAY_HANGUL { fail bad }
     // Apple's own tables.
     for t in ["morx", "mort", "kerx"] { if f.table(t).0 != 0 { fail bad } }
     if f.table("trak").0 != 0 && f.table("STAT").0 != 0 { fail bad }
     r.leftward = p.leftward
     for i in 0..r.at.len() { r.at[i].mask = p.all }
     note_clusters(mut r)
+    if p.way == WAY_THAI { f.ready_thai(p, mut r) } else if p.way == WAY_HANGUL { f.ready_hangul(mut r, asked, loose) }
     if p.leftward {
         let rtlm = p.mask_of("rtlm")
         for i in 0..r.at.len() {
@@ -97,10 +98,12 @@ fn FontFile.shape_row(f: FontFile, text: [u64], asked: i64, scale: i64, extra: s
     let marks_placed = p.mask_of("mark") != 0
     Normal { way: p.way, marks_placed }.run(f, mut r)
     p.mask_fractions(mut r)
-    if p.way == WAY_ARABIC { mask_arabic(p, mut r) }
+    if p.way == WAY_ARABIC { mask_arabic(p, mut r) } else if p.way == WAY_HANGUL { mask_hangul(p, mut r) }
     let has_gpos = gpos != 0 && f.u16(gpos) != 0 && !(p.way == WAY_HEBREW && p.gpos_script != 0x68656272)
     let own_kern = if p.feature("kern") is .Some(k) { k.in_gpos is .Some(_) } else { false }
-    let use_kern = (!own_kern || !has_gpos) && kern != 0 && f.u32(kern) != 0
+    // Other ways of writing have no use for what a font without rules offers.
+    let simple = p.way <= WAY_HANGUL && p.way != WAY_THAI
+    let use_kern = simple && (!own_kern || !has_gpos) && kern != 0 && f.u32(kern) != 0
     let crossing = false
     if use_kern {
         // Apple's kind of this table.
@@ -109,7 +112,7 @@ fn FontFile.shape_row(f: FontFile, text: [u64], asked: i64, scale: i64, extra: s
         for _ in 0..f.u16(kern + 2) { if f.u16(at + 4) & 4 != 0 { crossing = true }; at += f.u16(at + 2) }
     }
     let pull = !has_gpos && !(use_kern && crossing)
-    if pull { for i in 0..r.at.len() { if r.at[i].kind == KIND_MARK { r.at[i].class = place_class(r.at[i].c, r.at[i].class) } } }
+    if pull && simple { for i in 0..r.at.len() { if r.at[i].kind == KIND_MARK { r.at[i].class = place_class(r.at[i].c, r.at[i].class) } } }
     let kinds = f.kinds_at()
     let l = Shaping { base: gsub, kinds, places: false, scale }
     for i in 0..r.at.len() { r.at[i].props = if kinds != 0 { l.props_of(f, r.at[i].g) } else if r.at[i].kind == KIND_MARK && !r.at[i].mute { IS_MARK } else { IS_BASE } }
@@ -128,14 +131,14 @@ fn FontFile.shape_row(f: FontFile, text: [u64], asked: i64, scale: i64, extra: s
     l.depth = 0
     if has_gpos { for u in p.places { l.run(f, mut r, u) } }
     if use_kern { l.kern(f, mut r, kern) }
-    for i in 0..r.at.len() { if r.at[i].is_mark() {
+    if p.way <= WAY_THAI { for i in 0..r.at.len() { if r.at[i].is_mark() {
         if pull && !r.leftward { r.at[i].right -= r.at[i].wide }
         r.at[i].wide = 0
-    } }
+    } } }
     for i in 0..r.at.len() { if r.at[i].is_mute() { r.at[i].wide = 0; r.at[i].right = 0 } }
     if l.hung { for i in 0..r.at.len() { if r.at[i].chain != 0 { settle(mut r, i, MAX_DEPTH) } } }
     if l.failed { fail bad }
-    ShapedLine { row: move r, plan: move p, by_boxes: pull, pull_back: pull, asked, scale, loose }
+    ShapedLine { row: move r, plan: move p, by_boxes: pull && simple, pull_back: pull, asked, scale, loose }
 }
 
 /// Gives the blanks that a font doesn't have their widths.

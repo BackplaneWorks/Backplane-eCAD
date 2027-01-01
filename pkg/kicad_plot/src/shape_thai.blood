@@ -1,0 +1,165 @@
+/// Thai and Lao, and Korean made of its parts (hb-ot-shaper-thai.cc and hb-ot-shaper-hangul.cc of HarfBuzz 12.3.2, Old MIT license).
+namespace kicad_plot
+
+/// Puts a character out that keeps what is known of the one in hand.
+fn LetterRow.put_as(mut r: LetterRow, c: u64) {
+    let s = r.at[r.i].clone()
+    s.c = c
+    r.out.push(move s)
+}
+
+/// Takes the letter at `from` among those that are done with back to `to`.
+fn LetterRow.lift_out(mut r: LetterRow, from: u64, to: u64) {
+    let s = r.out[from].clone()
+    let k = from
+    while k > to { r.out[k] = r.out[k - 1].clone(); k -= 1 }
+    r.out[to] = move s
+}
+
+fn is_over_thai(c: u64) -> bool { let v = c & ~0x80u64; v >= 0xE34 && v <= 0xE37 || v >= 0xE47 && v <= 0xE4E || v == 0xE31 || v == 0xE3B }
+
+fn FontFile.ready_thai(f: FontFile, p: ShapePlan, mut r: LetterRow) {
+    r.start()
+    while r.i < r.at.len() {
+        let c = r.at[r.i].c
+        if c & ~0x80u64 != 0xE33 { r.next(); continue }
+        // Sara am is a ring over the letter and a sara aa after it; the ring goes under what else stands there.
+        r.put_as(c + 0x1A)
+        let start = r.out.len() - 1
+        r.out[start].goes_on = true
+        r.out[start].kind = KIND_MARK
+        r.out[start].class = 0
+        r.at[r.i].c = c - 1
+        r.next()
+        let end = r.out.len()
+        while start > 0 && is_over_thai(r.out[start - 1].c) { start -= 1 }
+        if start + 2 < end { r.merge_out(start, end); r.lift_out(end - 2, start) } else if start > 0 { r.merge_out(start - 1, end) }
+    }
+    r.finish()
+    if p.script == "Thai" && !p.found { f.thai_by_chars(mut r) }
+}
+
+/// Thai marks as old fonts have them for Windows and for the Mac: what is meant, moved down, down and left, left, and letters without
+/// what hangs under them.
+priv const THAI_DOWN: [(u64, u64, u64); 8] = [(0xE48u64, 0xF70Au64, 0xF88Bu64), (0xE49, 0xF70B, 0xF88E), (0xE4A, 0xF70C, 0xF891), (0xE4B, 0xF70D, 0xF894), (0xE4C, 0xF70E, 0xF897), (0xE38, 0xF718, 0xF89B), (0xE39, 0xF719, 0xF89C), (0xE3A, 0xF71A, 0xF89D)]
+priv const THAI_DOWN_LEFT: [(u64, u64, u64); 5] = [(0xE48u64, 0xF705u64, 0xF88Cu64), (0xE49, 0xF706, 0xF88F), (0xE4A, 0xF707, 0xF892), (0xE4B, 0xF708, 0xF895), (0xE4C, 0xF709, 0xF898)]
+priv const THAI_LEFT: [(u64, u64, u64); 12] = [
+    (0xE48u64, 0xF713u64, 0xF88Au64), (0xE49, 0xF714, 0xF88D), (0xE4A, 0xF715, 0xF890), (0xE4B, 0xF716, 0xF893), (0xE4C, 0xF717, 0xF896), (0xE31, 0xF710, 0xF884)
+    (0xE34, 0xF701, 0xF885), (0xE35, 0xF702, 0xF886), (0xE36, 0xF703, 0xF887), (0xE37, 0xF704, 0xF888), (0xE47, 0xF712, 0xF889), (0xE4D, 0xF711, 0xF899)
+]
+priv const THAI_BARE: [(u64, u64, u64); 2] = [(0xE0Du64, 0xF70Fu64, 0xF89Au64), (0xE10, 0xF700, 0xF89E)]
+
+fn FontFile.thai_char(f: FontFile, c: u64, act: u64) -> u64 {
+    let rows: Vec<(u64, u64, u64)> = []
+    match act { 1 => { for t in THAI_DOWN { rows.push(t) } }, 2 => { for t in THAI_LEFT { rows.push(t) } }, 3 => { for t in THAI_DOWN_LEFT { rows.push(t) } }, 4 => { for t in THAI_BARE { rows.push(t) } }, _ => {} }
+    for t in rows { if t.0 == c { return if f.glyph_of(t.1) != 0 { t.1 } else if f.glyph_of(t.2) != 0 { t.2 } else { c } } }
+    c
+}
+
+/// For fonts without rules for Thai: picks the marks by what stands over and under the letter already.
+fn FontFile.thai_by_chars(f: FontFile, mut r: LetterRow) {
+    let (over, under, base) = (3u64, 2u64, 0u64)
+    for i in 0..r.at.len() {
+        let c = r.at[i].c
+        let mark: u64 = if c == 0xE31 || c >= 0xE34 && c <= 0xE37 || c == 0xE47 || c == 0xE4D || c == 0xE4E { 0 } else if c >= 0xE38 && c <= 0xE3A { 1 } else if c >= 0xE48 && c <= 0xE4C { 2 } else { 3 }
+        if mark == 3 {
+            base = i
+            if c == 0xE1B || c == 0xE1D || c == 0xE1F { over = 1; under = 0 } else if c == 0xE0D || c == 0xE10 { over = 0; under = 1 } else if c == 0xE0E || c == 0xE0F { over = 0; under = 2 } else if c >= 0xE01 && c <= 0xE2E { over = 0; under = 0 } else { over = 3; under = 2 }
+            continue
+        }
+        let a: (u64, u64) = match over {
+            0 => if mark == 0 { (0, 3) } else if mark == 1 { (0, 0) } else { (1, 3) }
+            1 => if mark == 0 { (2, 2) } else if mark == 1 { (0, 1) } else { (3, 2) }
+            2 => if mark == 0 { (0, 3) } else if mark == 1 { (0, 2) } else { (2, 3) }
+            _ => (0, 3),
+        }
+        let b: (u64, u64) = if mark != 1 { (0, under) } else if under == 0 { (0, 2) } else if under == 1 { (4, 2) } else { (1, 2) }
+        over = a.1
+        under = b.1
+        let act = if a.0 != 0 { a.0 } else { b.0 }
+        let on = if act == 4 { base } else { i }
+        r.at[on].c = f.thai_char(r.at[on].c, act)
+    }
+}
+
+fn is_first_jamo(c: u64) -> bool { c >= 0x1100 && c <= 0x115F || c >= 0xA960 && c <= 0xA97C }
+fn is_mid_jamo(c: u64) -> bool { c >= 0x1160 && c <= 0x11A7 || c >= 0xD7B0 && c <= 0xD7C6 }
+fn is_last_jamo(c: u64) -> bool { c >= 0x11A8 && c <= 0x11FF || c >= 0xD7CB && c <= 0xD7FB }
+
+/// Writes syllables as one character where the font has it, else as their parts, and puts tone marks before them.
+fn FontFile.ready_hangul(f: FontFile, mut r: LetterRow, asked: i64, loose: bool) {
+    let (start, end, n) = (0u64, 0u64, r.at.len())
+    r.start()
+    while r.i < n {
+        let c = r.at[r.i].c
+        if c == 0x302E || c == 0x302F {
+            let g = f.glyph_of(c)
+            let flat = g != 0 && f.step_of(g, asked, loose) == 0
+            if start < end && end == r.out.len() {
+                r.next()
+                if !flat { r.merge_out(start, end + 1); r.lift_out(end, start) }
+            } else if f.glyph_of(0x25CC) != 0 {
+                for v in if flat { [0x25CCu64, c] } else { [c, 0x25CCu64] } { r.put_as(v) }
+                r.i += 1
+            } else { r.next() }
+            start = r.out.len()
+            end = start
+            continue
+        }
+        start = r.out.len()
+        if is_first_jamo(c) && r.i + 1 < n {
+            let v = r.at[r.i + 1].c
+            if is_mid_jamo(v) {
+                let t: u64 = 0
+                if r.i + 2 < n && is_last_jamo(r.at[r.i + 2].c) { t = r.at[r.i + 2].c }
+                let count: u64 = if t != 0 { 3 } else { 2 }
+                if c <= 0x1112 && v >= 0x1161 && v <= 0x1175 && (t == 0 || t >= 0x11A8 && t <= 0x11C2) {
+                    let whole = 0xAC00 + (c - 0x1100) * 588 + (v - 0x1161) * 28 + if t != 0 { t - 0x11A7 } else { 0 }
+                    if f.glyph_of(whole) != 0 {
+                        r.merge(r.i, r.i + count)
+                        r.put_as(whole)
+                        r.i += count
+                        end = start + 1
+                        continue
+                    }
+                }
+                for k in 1..count + 1 { r.at[r.i].act = k; r.next() }
+                end = start + count
+                r.merge_out(start, end)
+                continue
+            }
+        } else if c >= 0xAC00 && c <= 0xD7A3 {
+            let has = f.glyph_of(c) != 0
+            let t = (c - 0xAC00) % 28
+            let next = if r.i + 1 < n { r.at[r.i + 1].c } else { 0 }
+            if t == 0 && next >= 0x11A8 && next <= 0x11C2 && f.glyph_of(c + next - 0x11A7) != 0 {
+                r.merge(r.i, r.i + 2)
+                r.put_as(c + next - 0x11A7)
+                r.i += 2
+                end = start + 1
+                continue
+            }
+            if !has || t == 0 && is_last_jamo(next) {
+                let parts = [0x1100 + (c - 0xAC00) / 588, 0x1161 + (c - 0xAC00) % 588 / 28, 0x11A7 + t]
+                if f.glyph_of(parts[0]) != 0 && f.glyph_of(parts[1]) != 0 && (t == 0 || f.glyph_of(parts[2]) != 0) {
+                    let count: u64 = if t != 0 { 3 } else { 2 }
+                    for k in 0..count { r.put_as(parts[k]) }
+                    r.i += 1
+                    if has && t == 0 { r.next(); count += 1 }
+                    end = start + count
+                    for k in 0..std.num.min(count, 3u64) { r.out[start + k].act = k + 1 }
+                    r.merge_out(start, end)
+                    continue
+                }
+            }
+            if has { end = start + 1 }
+        }
+        r.next()
+    }
+    r.finish()
+}
+
+fn mask_hangul(p: ShapePlan, mut r: LetterRow) {
+    let masks = [0u64, p.mask_of("ljmo"), p.mask_of("vjmo"), p.mask_of("tjmo")]
+    for i in 0..r.at.len() { if r.at[i].act < 4 { r.at[i].mask |= masks[r.at[i].act] } }
+}

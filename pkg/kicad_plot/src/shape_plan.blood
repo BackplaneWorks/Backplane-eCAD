@@ -37,6 +37,8 @@ struct ShapePlan {
     way: u64 = 0
     gsub_script: u64 = 0
     gpos_script: u64 = 0
+    /// Whether the font has rules for just this script.
+    found: bool = false
     asked: Vec<Trait> = []
     acts: Vec<u64> = []
     features: Vec<Feature> = []
@@ -148,7 +150,7 @@ fn FontFile.plan(f: FontFile, script: Option<u64>, extra: str, apart: bool) -> S
     let (one, one_at) = f.script_at(gsub, tags)
     let (two, two_at) = f.script_at(gpos, tags)
     let (one_sys, two_sys) = (f.system_at(one_at), f.system_at(two_at))
-    let p = ShapePlan { script: name.clone(), leftward, gsub_script: one, gpos_script: two, way: writing_way(name, one) }
+    let p = ShapePlan { script: name.clone(), leftward, gsub_script: one, gpos_script: two, way: writing_way(name, one), found: one != 0 && tags.contains(one) }
     p.add("rvrn", FOR_ALL)
     p.pause(ACT_NONE)
     if leftward { p.add("rtla", FOR_ALL); p.add("rtlm", 0) } else { p.add("ltra", FOR_ALL); p.add("ltrm", FOR_ALL) }
@@ -208,7 +210,9 @@ fn use_of(t: Feature) -> Use { Use { index: 0, mask: t.mask, zwnj: t.flags & NOT
 
 /// The features that a way of writing asks for.
 fn ShapePlan.ask_for_way(mut p: ShapePlan, has_rclt: bool) {
-    if p.way == WAY_ARABIC { p.ask_arabic(has_rclt) }
+    if p.way == WAY_ARABIC { p.ask_arabic(has_rclt) } else if p.way == WAY_HANGUL { for n in ["ljmo", "vjmo", "tjmo"] { p.add(n, 0) } }
 }
 
-fn ShapePlan.override_for_way(mut p: ShapePlan) {}
+fn ShapePlan.override_for_way(mut p: ShapePlan) {
+    if p.way == WAY_HANGUL { p.add("calt", FOR_ALL, 0) }
+}
