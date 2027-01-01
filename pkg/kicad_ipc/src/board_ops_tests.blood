@@ -67,7 +67,7 @@ test "PlaceFootprintFromLibrary resolves fp-lib-table, sets lib_full, and flips 
             assert text(any, 1).ends_with("FootprintInstance")
         }
         let after = kicad_doc.render(s.docs[0].src) ?? ""
-        assert after.contains("(footprint \"Local:R_0603\"") && after.contains("(at 15 25 0)")
+        assert after.contains("(footprint \"Local:R_0603\"") && after.contains("(transform (translate 15 25) (rotate 0) (scale 1 1))")
 
         // 2. Place on B.Cu at 90 deg — flips layers, mirrors child Y, rotates pad/fp angles via fp_flip_sexpr(1)
         let req_b = std.bytes.Bytes.new()
@@ -334,4 +334,13 @@ test "disabled legacy teardrops do not trigger redraw until a pad or via enables
         assert redraw_commit(mut s.docs[0], call, mut pending).is_none()
         assert s.docs[0].may_have_drops
     }
+}
+
+test "a footprint whose place stands behind its pads is put right on opening" {
+    let wrong = "(kicad_pcb (version 20260206)\n\t(footprint \"L:A\" (layer \"F.Cu\") (uuid \"u\") (attr smd) (pad \"1\" smd rect (at 1 0 90)) (at 5 6 90))\n\t(footprint \"L:B\" (layer \"F.Cu\") (at 1 2) (pad \"1\" smd rect (at 1 0)))\n)"
+    let nodes = kicad_sexpr.parse(wrong) ?? []
+    let made = with_places_first(wrong, nodes) ?? ""
+    assert made.contains("(uuid \"u\") (at 5 6 90)\n\t\t(attr smd) (pad \"1\" smd rect (at 1 0 90)) )")
+    assert made.contains("(footprint \"L:B\" (layer \"F.Cu\") (at 1 2) (pad")
+    assert with_places_first(made, kicad_sexpr.parse(made) ?? []).is_none()
 }

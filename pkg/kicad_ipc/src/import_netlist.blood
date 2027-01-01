@@ -47,11 +47,8 @@ priv fn imported_part(d: Open, libs: [LibrarySpot], lib: str, id: str, old: str,
         y = int(part(p.view_of(), 2), 2)
         angle = double(part(p.view_of(), 3), 1)
         back = uint(p.view_of(), 4) == B_CU
-        if back { angle = 180.0 - angle }
     }
-    let .Some(pair) = prepare_placed_footprint(raw, lib, id, x, y, angle) else { return .None }
-    if back { return .Some(as_in_file(fp_flip_sexpr(pair.0, 1)?, d.version)) }
-    .Some(as_in_file(pair.0, d.version))
+    prepare_placed_footprint(raw, lib, id, pcbnew.footprint_library.Spot { x, y, angle: fp_round_i64(angle * 1_000_000.0), back }, d.version).ok()
 }
 
 priv fn import_net_name(item: kicad_sexpr.Tree, codes: Map<str,str>) -> str {
@@ -130,6 +127,8 @@ priv fn import_netlist_text(mut d: Open, c: Call, body: [u8], home: eeschema.erc
     let warnings: u64 = 0
     let errors: u64 = 0
     let added: u64 = 0
+    // KiCad counts exchanged footprints as new ones, too.
+    let fresh: u64 = 0
     for comp in comps.items() {
         if comp.head() != "comp" { continue }
         let reference = comp.value("ref", 0)
@@ -152,6 +151,7 @@ priv fn import_netlist_text(mut d: Open, c: Call, body: [u8], home: eeschema.erc
                 errors += 1; report.push("Cannot load footprint '$lib' for $reference.\n"); continue
             }
             src = new.clone()
+            fresh += 1
             if old.is_empty() { added += 1 }
         }
         let fp = kicad_sexpr.tree(src) catch { _ => return refuse(BAD, "invalid footprint $reference") }
@@ -287,7 +287,7 @@ priv fn import_netlist_text(mut d: Open, c: Call, body: [u8], home: eeschema.erc
     let reply = std.bytes.Bytes.new()
     put_uint(mut reply, 1, errors)
     put_uint(mut reply, 2, warnings)
-    put_uint(mut reply, 3, added)
+    put_uint(mut reply, 3, fresh)
     put_text(mut reply, 4, report)
     good("kiapi.board.commands.ImportNetlistResponse", move reply)
 }

@@ -341,6 +341,11 @@ priv fn picture(t: kicad_sexpr.Tree, f: Frame, version: i64, over: (str) -> Opti
     out = out.without(["rotate"])
     if angle != 0 { out = after_layer(out, .List([kicad_sexpr.atom("rotate"), dec(angle)])) }
     if !f.back { return out }
+    turned_picture(out, version, over)?
+}
+
+priv fn turned_picture(t: kicad_sexpr.Tree, version: i64, over: (str) -> Option<Over>) -> kicad_sexpr.Tree fails { Refused } {
+    let out = t.clone()
     let .Some(data) = t.find("data") else { return out }
     let whole = ""
     for i in 1..data.items().len() { whole.push(data.arg(i - 1)) }

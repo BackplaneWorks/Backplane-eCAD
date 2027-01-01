@@ -1,0 +1,165 @@
+namespace pcbnew.footprint_library;
+
+// A library footprint laid out on a board: the way back of `entry`. What is drawn on it is turned over for the back,
+// the angles of texts and pads become those on the board, and dimensions, barcodes and pictures get board coordinates.
+
+/// Where a footprint stands on its board: nanometres and microdegrees.
+@derive(Copy)
+pub struct Spot { pub x: i64, pub y: i64, pub angle: i64, pub back: bool, pub scaled: bool = false }
+
+/// The place that a footprint of a board has.
+pub fn spot_of(t: kicad_sexpr.Tree) -> Spot {
+    let s = Spot { x: 0, y: 0, angle: 0, back: t.value("layer", 0) == "B.Cu" }
+    if t.find("transform") is .Some(m) {
+        if m.find("translate") is .Some(p) { s.x = num(p, 0); s.y = num(p, 1) }
+        s.angle = kicad_sexpr.fixed(m.value("rotate", 0), 6) ?? 0
+        if m.find("scale") is .Some(k) { s.scaled = num(k, 0) != 1000000 || num(k, 1) != 1000000 }
+    } else if t.find("at") is .Some(p) { s.x = num(p, 0); s.y = num(p, 1); s.angle = num(p, 2) }
+    s
+}
+
+/// The footprint inside a library file of any format.
+pub fn inside(file: kicad_sexpr.Tree) -> Option<kicad_sexpr.Tree> {
+    let t = if file.head() == "kicad_footprint_lib" { file.find("footprint") ?? return .None } else { file.clone() }
+    if t.head() != "footprint" && t.head() != "module" { return .None }
+    .Some(t)
+}
+
+// Footprint to board coordinates, as KiCad's RotatePoint and move.
+priv fn onto(s: Spot, t: kicad_sexpr.Tree, name: str) -> kicad_sexpr.Tree {
+    let x = num(t, 0)
+    let y = if s.back { -num(t, 1) } else { num(t, 1) }
+    let p = local(Frame { x: 0, y: 0, angle: turn(-s.angle), back: false, absolute: false }, x, y)
+    .List([kicad_sexpr.atom(name), dec(p.0 + s.x), dec(p.1 + s.y)])
+}
+
+// An angle in the footprint as one on the board; `half` is what an item turned over adds.
+priv fn on_board(s: Spot, angle: i64, half: bool) -> i64 {
+    turn(if s.back { s.angle - angle + (if half { HALF } else { 0 }) } else { s.angle + angle })
+}
+
+priv fn lay_text(t: kicad_sexpr.Tree, s: Spot, f: Frame) -> kicad_sexpr.Tree {
+    let out = t.without(["render_cache"])
+    let .Some(at) = out.find("at") else { return out }
+    let layer = out.value("layer", 0)
+    let angle = on_board(s, num(at, 2), true)
+    let toggled = s.back && is_front_or_back(layer)
+    // KiCad turns text that stays upright over in place when it would stand on its head on the board.
+    let loose = at.items().len() > 4
+    let half = s.back && angle >= HALF && out.value("unlocked", 0) != "yes" && !loose
+    if half { angle = turn(angle + HALF) }
+    let place: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("at"), at.items()[1].clone(), dec(if s.back { -num(at, 1) } else { num(at, 1) }), dec(angle)]
+    // Older files say there that the text does not stay upright.
+    if loose { place.push(at.items()[4].clone()) }
+    out = flipped_layer(out, f).with("at", .List(move place))
+    if toggled || half { justify(out, toggled, half) } else { out }
+}
+
+priv fn lay_pad(t: kicad_sexpr.Tree, s: Spot) -> kicad_sexpr.Tree {
+    let .Some(at) = t.find("at") else { return t.clone() }
+    let out = if s.back { mirror(t) } else { t.clone() }
+    let angle = on_board(s, num(at, 2), false)
+    let values: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("at"), at.items()[1].clone(), dec(if s.back { -num(at, 1) } else { num(at, 1) })]
+    if angle != 0 { values.push(dec(angle)) }
+    out.with("at", .List(move values))
+}
+
+priv fn lay_dimension(t: kicad_sexpr.Tree, s: Spot, f: Frame) -> kicad_sexpr.Tree {
+    let out = flipped_layer(t, f)
+    if t.find("pts") is .Some(p) {
+        let pts: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("pts")]
+        for x in p.items() { if x.head() == "xy" { pts.push(onto(s, x, "xy")) } }
+        out = out.with("pts", .List(move pts))
+    }
+    if s.back && !(t.value("type", 0) == "orthogonal" && t.value("orientation", 0) == "1") {
+        if t.find("height") is .Some(h) { out = out.with("height", .List([kicad_sexpr.atom("height"), dec(-num(h, 0))])) }
+    }
+    let .Some(old) = t.find("gr_text") else { return out }
+    let words = flipped_layer(old.without(["render_cache"]), f)
+    if s.back && is_front_or_back(old.value("layer", 0)) { words = justify(words, true, false) }
+    if old.find("at") is .Some(at) {
+        let font = (old.find("effects") ?? old).find("font") ?? old
+        // Its own place is the footprint's in the newer formats.
+        let was = if f.absolute { onto(s, at, "at") } else { kicad_sexpr.Tree.List([kicad_sexpr.atom("at"), dec(num(at, 0)), dec(if s.back { -num(at, 1) } else { num(at, 1) })]) }
+        let (spot, deg) = pcbnew.dimension.settled(out, kicad_sexpr.fixed(font.value("size", 0), 6) ?? 0,
+            kicad_sexpr.fixed(font.value("thickness", 0), 6) ?? 0, pcbnew.geom.pt(num(was, 0), num(was, 1)), on_board(s, num(at, 2), false).to_f64() / 1000000.0)
+        words = words.with("at", .List([kicad_sexpr.atom("at"), dec(spot.x), dec(spot.y), dec(turn(nearest(deg * 1000000.0)))]))
+    }
+    let parts = words.items()
+    if parts.len() > 1 { parts[1] = kicad_sexpr.quoted(pcbnew.dimension.saying(out, old.arg(0))) }
+    out.with("gr_text", .List(move parts))
+}
+
+priv fn lay_barcode(t: kicad_sexpr.Tree, s: Spot, f: Frame) -> kicad_sexpr.Tree {
+    let .Some(at) = t.find("at") else { return t.clone() }
+    let spot = onto(s, at, "at").items()
+    spot.push(dec(on_board(s, num(at, 2), true)))
+    flipped_layer(t, f).with("at", .List(move spot))
+}
+
+priv fn lay_picture(t: kicad_sexpr.Tree, s: Spot, f: Frame, version: i64, over: (str) -> Option<Over>) -> kicad_sexpr.Tree fails { Refused } {
+    let .Some(at) = t.find("at") else { return t.clone() }
+    let out = flipped_layer(t, f).with("at", onto(s, at, "at")).without(["rotate"])
+    let angle = on_board(s, kicad_sexpr.fixed(t.value("rotate", 0), 6) ?? 0, false)
+    if angle != 0 { out = after_layer(out, .List([kicad_sexpr.atom("rotate"), dec(angle)])) }
+    if !s.back { return out }
+    turned_picture(out, version, over)?
+}
+
+// Every copy of a library footprint has ids of its own. They are made of the footprint's and the library's, so the
+// members of its groups are still found, and laying out the same one again changes nothing.
+priv fn own_id(home: str, id: str) -> str {
+    let sha = std.crypto.Sha256.new()
+    sha.update(std.bytes.of_str("$home/$id"))
+    let hex = ""
+    let all = sha.finish()
+    for i in 0..16 {
+        if i == 4 || i == 6 || i == 8 || i == 10 { hex.push("-") }
+        let b = all[i].to_u64()
+        if i == 6 { b = b % 16 + 64 }
+        if i == 8 { b = b % 64 + 128 }
+        let digits = "0123456789abcdef"
+        hex.push(digits[b / 16..b / 16 + 1])
+        hex.push(digits[b % 16..b % 16 + 1])
+    }
+    hex
+}
+
+priv fn with_own_ids(t: kicad_sexpr.Tree, home: str) -> kicad_sexpr.Tree {
+    let .List(items) = t else { return t.clone() }
+    let head = t.head()
+    if head == "data" { return t.clone() }
+    let ids = head == "uuid" || head == "members"
+    let out: Vec<kicad_sexpr.Tree> = []
+    for i in 0..items.len() {
+        out.push(if ids && i > 0 && items[i] is .Atom(_) { kicad_sexpr.quoted(own_id(home, items[i].text())) } else { with_own_ids(items[i], home) })
+    }
+    .List(move out)
+}
+
+/// The parts of the library file `file` as they stand on a board of format `version` at `s`, in a footprint `name` that has
+/// nothing else yet: neither side nor place nor id. Zones and points keep the footprint's coordinates. `id` is the footprint's
+/// own, and `over` turns a picture over, given its base64.
+pub fn laid_out(file: kicad_sexpr.Tree, name: str, id: str, s: Spot, version: i64, over: (str) -> Option<Over>) -> kicad_sexpr.Tree fails { Refused } {
+    let .Some(t) = inside(file) else { fail Refused.NotAFootprint }
+    let f = Frame { x: s.x, y: s.y, angle: s.angle, back: s.back, absolute: version < OWN_FRAME }
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("footprint"), kicad_sexpr.quoted(name)]
+    for x in t.items() {
+        let kind = x.head()
+        if x is .Atom(_) || kind == "version" || kind == "generator" || kind == "generator_version" || kind == "layer" || kind == "at" ||
+            kind == "transform" || kind == "uuid" || kind == "tstamp" || kind == "tedit" || kind == "locked" || kind == "placed" { continue }
+        if s.scaled && (kind == "dimension" || kind == "barcode" || kind == "image") { fail Refused.Unsupported { what: "$kind and is scaled" } }
+        let made = if kind == "property" || kind == "fp_text" { lay_text(x, s, f) }
+            else if kind == "pad" { lay_pad(x, s) }
+            else if kind == "zone" || kind == "point" { if s.back { mirror_point(x) } else { x.clone() } }
+            else if kind == "fp_text_box" { textbox(x, f) }
+            else if kind == "dimension" { lay_dimension(x, s, f) }
+            else if kind == "barcode" { lay_barcode(x, s, f) }
+            else if kind == "table" { table(x, f) }
+            else if kind == "image" { lay_picture(x, s, f, version, over)? }
+            else if s.back && kind != "model" && kind != "embedded_files" && kind != "group" { mirror(x) }
+            else { x.clone() }
+        out.push(with_own_ids(made, id))
+    }
+    .List(move out)
+}
