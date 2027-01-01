@@ -866,6 +866,7 @@ fn remember_api_saves(a: Api) {
         if std::fs::read(&entry.path).is_ok_and(|disk| disk == bytes)
             && Stamp::of(&entry.path) == Some(stamp)
         {
+            super::contents::wrote(Some(stamp), &bytes);
             entry.stamp = Some(stamp);
         }
     }
@@ -1552,7 +1553,7 @@ mod tests {
         fs::remove_file(&path).unwrap();
         fs::rename(replacement, &path).unwrap();
         assert!(doc.written_elsewhere());
-        assert!(doc.save().unwrap_err().contains("Save As"));
+        assert!(doc.save().unwrap_err().contains("changed on disk"));
         assert!(doc.dirty());
         assert_eq!(fs::read(&source).unwrap(), fs::read(&path).unwrap());
         let copy = tmp.path().join("recovered").with_extension(path.extension().unwrap());

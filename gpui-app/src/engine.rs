@@ -78,7 +78,7 @@ fn mm(n: i64) -> f64 {
 }
 
 /// A file's size and time, by which a change made elsewhere is noticed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Stamp(
     u64,
     std::time::SystemTime,
@@ -213,7 +213,7 @@ impl Drop for Staged {
         let _ = fs::remove_file(&self.tmp);
     }
 }
-const CHANGED: &str = "File changed on disk. Use Save As to keep your edits, or reopen the file.";
+const CHANGED: &str = "The file changed on disk. Choose in the bar over the drawing what to keep: a copy of yours, the file on disk, or yours in its place.";
 
 /// The slow part of a save. It waits for the disk.
 fn stage(path: &Path, bytes: &[u8]) -> io::Result<Staged> {
@@ -288,7 +288,7 @@ fn guarded_save_preserves_external_replacements_and_deletions() {
     assert_eq!(Stamp::of(&path), Some(saved));
     persist(&path, b"external").unwrap();
     let error = write_checked(&path, b"pending", Some(saved)).unwrap_err();
-    assert!(error.to_string().contains("Save As"));
+    assert!(error.to_string().contains("changed on disk"));
     assert_eq!(fs::read(&path).unwrap(), b"external");
     fs::remove_file(&path).unwrap();
     assert!(write_checked(&path, b"pending", Some(saved)).is_err());
@@ -403,7 +403,9 @@ impl Saving {
     /// Waits for the disk; never on the UI thread.
     pub fn write(&mut self) -> Result<(), String> {
         let text = std::mem::take(&mut self.text);
-        self.staged = Some(stage(&self.path, text.as_bytes()).map_err(|e| format!("Saving {}: {e}", self.path.display()))?);
+        let staged = stage(&self.path, text.as_bytes()).map_err(|e| format!("Saving {}: {e}", self.path.display()))?;
+        contents::wrote(staged.stamp, text.as_bytes());
+        self.staged = Some(staged);
         Ok(())
     }
 }
@@ -420,6 +422,8 @@ struct Common {
     /// The file of someone else that the person keeps this document over. While that is what is on
     /// disk, the document is unsaved, also when nothing in it was changed.
     kept_over: Mutex<Option<Stamp>>,
+    /// The person was told that the file is gone: the next save writes it anew.
+    gone: AtomicBool,
 }
 /// What can give another view of an open document, for as long as it is open.
 trait Origin: Send + Sync {
@@ -1269,6 +1273,7 @@ impl Document {
     pub fn open(path: &Path) -> Result<Self, String> {
         let stamp = Stamp::of(path);
         let engine = open_session(path)?;
+        contents::read(path, stamp);
         let mut doc = Self {
             stamp,
             path: path.to_owned(),
@@ -1279,6 +1284,7 @@ impl Document {
                 opened: engine.revision(),
                 saved: AtomicU64::new(engine.revision()),
                 kept_over: Mutex::new(None),
+                gone: AtomicBool::new(false),
             }),
             saved: SavePoint::at(engine.revision()),
             based: engine.revision(),
@@ -1746,7 +1752,38 @@ impl Document {
         }
         self.know(seen);
         *self.place.kept_over.lock().unwrap_or_else(|e| e.into_inner()) = Some(seen);
+        contents::read(&self.place.path().clone(), Some(seen));
         true
+    }
+    /// Takes note of a file that only looks changed: another time or number, and the bytes that were read or written here. It waits
+    /// for the disk when nothing else tells.
+    fn know_touched(&mut self) {
+        let Some((was, now)) = self.saved_stamp().zip(self.outside()) else { return };
+        let path = self.place.path().clone();
+        if contents::same(&path, was, now) { self.touched(was, now) }
+    }
+    /// The same for who looks now and then: false while the file is still being read.
+    pub(crate) fn know_touched_soon(&mut self) -> bool {
+        let Some((was, now)) = self.saved_stamp().zip(self.outside()) else { return true };
+        let path = self.place.path().clone();
+        let Some(same) = contents::same_soon(&path, was, now) else { return false };
+        if same { self.touched(was, now) }
+        true
+    }
+    fn touched(&mut self, was: Stamp, now: Stamp) {
+        self.know(now);
+        // What the person keeps this document over is still what is there.
+        let mut kept = self.place.kept_over.lock().unwrap_or_else(|e| e.into_inner());
+        if *kept == Some(was) { *kept = Some(now) }
+    }
+    /// For a save of a file that is not there any more: an error the first time, and then whether it is to be written anew.
+    fn write_anew(&self) -> Result<bool, String> {
+        if self.place.path().symlink_metadata().is_ok() {
+            self.place.gone.store(false, Ordering::Relaxed);
+            return Ok(false);
+        }
+        if self.place.gone.swap(true, Ordering::Relaxed) { return Ok(true) }
+        Err(format!("{} no longer exists on disk. Save again to write it anew.", self.path.display()))
     }
     /// `seen` was written by someone else, but says what the document does.
     pub(crate) fn know(&mut self, seen: Stamp) {
@@ -1921,16 +1958,19 @@ impl Document {
     pub fn save_changed(&mut self) -> Result<(), String> {
         // Caught up first: what an agent has already saved is not a change.
         let _turn = self.turn()?;
+        self.know_touched();
         if self.dirty() || self.written_elsewhere() { self.save() } else { Ok(()) }
     }
     /// The first part of a save that does not hold anybody up while the disk is slow: `write` what this gives on
     /// another thread, then `finish_save` with it here. `None` when it is saved already.
     pub fn begin_save(&mut self) -> Result<Option<Saving>, String> {
         let _turn = self.turn()?;
+        self.know_touched();
         if !self.dirty() && !self.written_elsewhere() {
             return Ok(None);
         }
-        if self.structure_dirty() || !self.engine.saves_behind() {
+        // `save` asks about a file that is gone.
+        if self.structure_dirty() || !self.engine.saves_behind() || Stamp::of(&self.path).is_none() {
             return self.save().map(|()| None);
         }
         let expected = self.saved_stamp().ok_or("Cannot verify the original file. Use Save As.")?;
@@ -1974,7 +2014,10 @@ impl Document {
         let same_file = path == self.path || fs::canonicalize(path).is_ok_and(|p| {
             fs::canonicalize(&self.path).is_ok_and(|original| p == original)
         });
-        let expected = if same_file {
+        if same_file {
+            self.know_touched();
+        }
+        let expected = if same_file && !self.write_anew()? {
             Some(self.saved_stamp().ok_or("Cannot verify the original file. Use Save As.")?)
         } else {
             None
@@ -1983,6 +2026,8 @@ impl Document {
         let _ = self.mutate(Actor::Person, Step::Edit, |engine, id| engine.write_charts(id));
         let text = self.text()?;
         let stamp = self.write_with_structure(path, text.as_bytes(), expected, same_file, false)?;
+        contents::wrote(stamp, text.as_bytes());
+        self.place.gone.store(false, Ordering::Relaxed);
         self.engine.mark_saved()?;
         agents::saved(self.engine.handle(), path, stamp);
         self.stamp = stamp;
@@ -2804,6 +2849,7 @@ pub use blood::OptimizedTracks;
 pub use blood::board_edits::{LengthUnit, angle_expr, length_in};
 pub use blood::{BackKind, BackLine, BackOptions, SchematicUpdate, plan_back_annotation, BoardUpdate, UpdateKind, UpdateLine, UpdateOptions, import_netlist_default_options, FootprintLine, FootprintPlan, Placed, Shelf, Taking, PadChanges, apply_mod_to_board_footprint, padstack, Child, FILL_STALE, Fill, Filled, NetsKey, NetsReader, Reader, length, Loose, NetRow, RouteTarget, Unrouted};
 mod checks;
+mod contents;
 pub(crate) mod drawing_import;
 pub(crate) mod image_outlines;
 pub(crate) mod specctra_ses;

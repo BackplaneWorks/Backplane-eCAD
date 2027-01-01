@@ -53,6 +53,20 @@ impl KicadBloodPane {
         self.follow_save(cx);
         Ok(())
     }
+    /// Saves one open file, whatever else is on screen and unsaved.
+    pub(super) fn save_file_behind(&mut self, file: PathBuf, cx: &mut Context<Self>) {
+        let chosen = Chosen { files: vec![file], ..Default::default() };
+        if let Some(run) = &mut self.saving {
+            run.next.get_or_insert_default().files.extend(chosen.files);
+            return;
+        }
+        if self.write(chosen) {
+            self.follow_save(cx);
+        } else {
+            let saved = self.settle_saves();
+            self.say(saved);
+        }
+    }
     /// Ends the save under way once it is written.
     fn follow_save(&mut self, cx: &mut Context<Self>) {
         let Some((id, over)) = self.saving.as_ref().map(|r| (r.id, r.over.clone())) else { return };
