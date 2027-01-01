@@ -380,16 +380,6 @@ fn nested_groups_follow_a_complete_selection_only() {
 }
 
 #[test]
-fn net_codes_belong_to_the_destination() {
-    let mut items = Clip::parse(BOARD).unwrap().items;
-    assert!(number_nets(&mut items[1], &HashMap::new()).is_err());
-    let codes = HashMap::from([("GND".into(), 17)]);
-    for item in &mut items { number_nets(item, &codes).unwrap(); }
-    assert_eq!(items[0].at(&["pad","net"]).unwrap().compact(), r#"(net 17 "GND")"#);
-    assert_eq!(items[1].get("net").unwrap().compact(), "(net 17)");
-}
-
-#[test]
 fn footprint_internal_groups_reference_the_new_shapes() {
     let mut items = vec![sexpr::parse(r#"(footprint "F" (uuid "a")
         (fp_line (uuid "b")) (group "" (uuid "c") (members "b")))"#).unwrap()];

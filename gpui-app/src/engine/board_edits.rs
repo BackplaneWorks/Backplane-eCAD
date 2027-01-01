@@ -1172,23 +1172,7 @@ impl Doc {
         if name.is_empty() || name.chars().any(char::is_control) {
             return Err("A new net needs a name".into());
         }
-        if !self.has_net(name) && self.file_version()? < super::fill::NAMED_NETS_SINCE {
-            return Err("This board is in an older format. Use Upgrade File Format before you add nets".into());
-        }
         Ok(())
-    }
-    /// Boards from before KiCad 10 number their nets; writing names into one would mix the two.
-    pub(super) fn named_nets(&self) -> R<()> {
-        let Some(t) = self.items.iter().find(|t| t.net_len > 0 && matches!(t.kind, KB_ITEM_TRACK | KB_ITEM_VIA | KB_ITEM_ZONE))
-        else {
-            return Ok(());
-        };
-        match self.expression(*t)?.get("net").and_then(|n| n.items().get(1)) {
-            Some(Sexpr::Atom(a)) if !a.starts_with('"') => {
-                Err("This board is in an older format. Use Upgrade File Format before you add nets".into())
-            }
-            _ => Ok(()),
-        }
     }
 
     /// The edits this module knows, or `None` for the others.
@@ -1597,6 +1581,7 @@ impl Doc {
     /// `keys` are the ids of what is put, in the same order.
     pub(super) fn commit_keyed(&mut self, actor: &str, label: &str, mut batch: Batch, mut keys: Vec<(u64, u64)>, text: fn(&Sexpr) -> String) -> R<Vec<u64>> {
         let a = api();
+        let nets = self.number_nets(&mut batch.put)?;
         if self.kind == KB_DOC_BOARD && batch.put.iter().any(|n| n.key() == "zone") {
             self.prepare_zones(&mut batch.put)?;
         }
@@ -1671,6 +1656,9 @@ impl Doc {
             self.stage_joints(tx, &dots, &spare)?;
             for t in &batch.gone {
                 status("delete", unsafe { a.kb_tx_delete(self.h, tx, t.uuid_hi, t.uuid_lo) })?;
+            }
+            if let Some(((hi, lo), text)) = &nets {
+                status("nets", unsafe { a.kb_tx_put(self.h, tx, *hi, *lo, text.as_ptr(), text.len()) })?;
             }
             for (n, &(hi, lo)) in batch.put.iter().zip(&keys) {
                 let text = text(n);
@@ -1912,9 +1900,6 @@ impl Doc {
             }
             "Net" if kind == "zone" && !zone_settings::has_net(n) => return Err("Only a zone of copper that is no thieving has a net".into()),
             "Net" => {
-                if kind != "zone" {
-                    self.named_nets()?;
-                }
                 if value.is_empty() {
                     n.items_mut().retain(|c| c.key() != "net");
                 } else {

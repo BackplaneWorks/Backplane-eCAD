@@ -567,15 +567,19 @@ fn a_new_net_comes_with_the_first_item_on_it() {
     assert!(doc.text().unwrap() == before);
     drop(doc);
 
-    // Older boards number their nets, also one with nothing but pads. They are left as they are.
+    // Older boards number their nets, also one with nothing but pads: the new net gets the next number.
     for copper in [true, false] {
         fs::write(&file, board(20241229, "1", copper)).unwrap();
         let mut doc = Document::open(&file).unwrap();
         let before = doc.text().unwrap();
         for id in ids(&mut doc) {
-            assert!(doc.apply(&set(id, NEW_NET, "NEW")).unwrap_err().contains("older format"));
+            doc.apply(&set(id, NEW_NET, "NEW")).unwrap();
+            assert_eq!(net(&mut doc, id), "NEW");
+            let text = doc.text().unwrap();
+            assert!(text.contains(r#"(net 2 "NEW")"#) && !text.contains(r#"(net "NEW")"#), "{text}");
+            doc.undo().unwrap();
+            assert!(doc.text().unwrap() == before);
         }
-        assert!(doc.text().unwrap() == before);
     }
     fs::remove_dir_all(&folder).unwrap();
 }

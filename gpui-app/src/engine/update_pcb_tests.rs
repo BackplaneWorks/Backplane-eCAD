@@ -31,6 +31,9 @@ fn a_part_takes_over_what_its_symbol_says() {
     assert_eq!(pads, ["N2", "", ""]);
     assert!(told.iter().any(|t| t == "pad 1 N1 → N2"), "{told:?}");
     assert!(bring_up(&mut fp, &parts[0], &nodes, &mut |_, _| {}).is_empty());
+    // KiCad 9 and older say the number of the net before its name.
+    fp.items_mut().iter_mut().find(|c| c.key() == "pad").unwrap().set(parse(r#"(net 3 "N2")"#).unwrap());
+    assert!(bring_up(&mut fp, &parts[0], &nodes, &mut |a, b| assert_eq!(a, b)).is_empty());
 }
 
 #[test]

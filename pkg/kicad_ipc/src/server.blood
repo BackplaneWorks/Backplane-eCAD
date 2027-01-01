@@ -263,8 +263,22 @@ priv fn document_nets(kind: u64, body: str, nodes: [kicad_sexpr.Node]) -> (Vec<s
             if !quoted_name { name = numbered.lookup(name) ?? "" }
             if seen.insert(name.clone()) { nets.push(name) }
         }
+        // A board of KiCad 9 or older numbers its nets, also when it has none yet to show it.
+        if numbered.is_empty() && nets.len() == 1 && kicad_sexpr.child(body, nodes, 0, "version") is .Some(at) {
+            let version = std.num.parse_u64(atom(body, nodes, at + 2)) ?? 0
+            if version > 0 && version < 20251028 { numbered.insert("0", "") }
+        }
     }
     (move nets, move seen, move numbered)
+}
+
+test "a board from before KiCad 10 numbers its nets, also when it lists none" {
+    for (words, count) in [("(version 20241229)", 1u64), ("(version 20241229) (net 0 \"\")", 1), ("(version 20241229) (net 0 \"\") (net 1 \"A\")", 2),
+                           ("(version 20251028)", 0), ("", 0), ("(version 20241229) (via (net \"A\"))", 0)] {
+        let body = "(kicad_pcb $words)"
+        let nodes = kicad_sexpr.parse(body)?
+        assert document_nets(DOC_PCB, body, nodes.view_of()).2.len() == count
+    }
 }
 
 /// Copy a document's new changes to the journal, and note new items and nets.

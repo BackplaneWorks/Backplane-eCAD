@@ -575,7 +575,6 @@ impl Doc {
         if name.is_empty() {
             return Ok(None);
         }
-        self.named_nets()?;
         Ok(Some(list("net", [quote(name)])))
     }
     /// These as `to` on `layer`, instead of them unless `keep`. An arc keeps its layer and what it

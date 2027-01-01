@@ -528,7 +528,7 @@ fn bring_up(
         if number.is_empty() {
             continue;
         }
-        let before = word(pad, "net");
+        let before = net_of(pad);
         let node = nodes.get(&(part.reference.clone(), number.clone()));
         let after = node.map(|n| n.net.as_str()).unwrap_or_default();
         moved(&before, after);
@@ -542,7 +542,7 @@ fn bring_up(
         for (key, v) in ["net", "pinfunction", "pintype"].into_iter().zip(says) {
             if v.is_empty() {
                 pad.items_mut().retain(|c| c.key() != key);
-            } else if word(pad, key) != v {
+            } else if (if key == "net" { net_of(pad) } else { word(pad, key) }) != v {
                 if key != "net" && !told.iter().any(|t| t == "pin names") {
                     told.push("pin names".into());
                 }
@@ -552,6 +552,10 @@ fn bring_up(
     }
     told.extend(nets);
     told
+}
+/// Its net by name. A board of KiCad 9 or older has the number before it.
+fn net_of(pad: &Sexpr) -> String {
+    pad.get("net").and_then(|n| n.items().get(1..)?.last().map(Sexpr::text)).unwrap_or_default()
 }
 fn or_none(net: &str) -> &str {
     if net.is_empty() { "no net" } else { net }
@@ -616,7 +620,6 @@ impl Doc {
         if self.kind != KB_DOC_BOARD {
             return Err("Only a board can be updated from a schematic".into());
         }
-        self.named_nets()?;
         // `exclude_from_sim` in footprint `(attr ...)` was introduced in board format `20260828`
         // (`pcb_io_kicad_sexpr.h:220`, `footprint_format.rs:245`). Never write or clear it on
         // pre-20260828 boards (such as KiCad 10 `20260206`) so KiCad 10 can still load them.

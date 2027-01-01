@@ -55,6 +55,8 @@ mod pair_gateways;
 mod nets;
 #[path = "align_grid.rs"]
 mod align_grid;
+#[path = "net_numbers.rs"]
+mod net_numbers;
 #[path = "sections.rs"]
 mod sections;
 #[path = "change_symbol.rs"]

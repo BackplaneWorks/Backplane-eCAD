@@ -115,6 +115,8 @@ pub fn open_parsed(move text: str, nodes: [kicad_sexpr.Node]) -> Source fails { 
     }
     let board = root == "kicad_pcb"
     let net_end: Option<u64> = .None
+    // Where the nets go in a board that lists none yet: after what KiCad writes before them.
+    let head_end: Option<u64> = .None
     let sheet = root == "kicad_sch"
     let defs: Option<u64> = .None
     doc.sheet = sheet
@@ -134,6 +136,7 @@ pub fn open_parsed(move text: str, nodes: [kicad_sexpr.Node]) -> Source fails { 
         let n = nodes[i]
         if n.list {
             if board && i+3 < n.after && text[nodes[i+1].start..nodes[i+1].end] == "net" { net_end = .Some(n.end) }
+            if board && i+1 < n.after && before_nets(text[nodes[i+1].start..nodes[i+1].end]) { head_end = .Some(n.end) }
             if sheet && defs is .None && i + 1 < n.after && text[nodes[i + 1].start..nodes[i + 1].end] == "lib_symbols" {
                 // After the last definition, or after the name of an empty list.
                 let last = i + 1
@@ -176,7 +179,14 @@ pub fn open_parsed(move text: str, nodes: [kicad_sexpr.Node]) -> Source fails { 
     if doc.ambiguous.len() > 0 {
         spans.retain { span => !doc.ambiguous.contains(span.id) }
     }
-    Source { doc: move doc, text: move text, spans: move spans, close: nodes[parent].end - 1, defs, net_end, version }
+    Source { doc: move doc, text: move text, spans: move spans, close: nodes[parent].end - 1, defs, net_end: if net_end.is_some() { net_end } else { head_end }, version }
+}
+
+priv fn before_nets(word: str) -> bool {
+    for w in ["version", "generator", "generator_version", "host", "general", "page", "paper", "title_block", "layers", "setup", "property"] {
+        if w == word { return true }
+    }
+    false
 }
 
 priv fn owner(text: str, nodes: [kicad_sexpr.Node], i: u64, definitions: bool, board: bool, sheet: bool) -> Option<str> {
@@ -555,6 +565,16 @@ test "numbered net additions are validated and undone without rewriting existing
     let good = raw(id, "(eco_nets (net 2 \"NEW\")\n\t(net 3 \"ALT\"))")
     assert atomic(mut src.doc, 0, "a", "new nets", [good]).status == "OK"
     assert render(src)? == pcb.replace("(footprint", "(net 2 \"NEW\")\r\n\t(net 3 \"ALT\")\r\n\t(footprint")
+    assert undo(mut src.doc, "a")
+    assert render(src)? == pcb
+}
+
+test "the first nets of a numbered board go after its header" {
+    let pcb = "(kicad_pcb\n\t(version 20241229)\n\t(layers\n\t\t(0 \"F.Cu\" signal)\n\t)\n\t(setup\n\t)\n\t(footprint \"J\" (uuid 00000000-0000-4000-8000-000000000001))\n)"
+    let src = open(pcb)?
+    let nets = raw(section_id("eco_nets"), "(eco_nets (net 1 \"NEW\"))")
+    assert atomic(mut src.doc, 0, "a", "new nets", [nets]).status == "OK"
+    assert render(src)? == pcb.replace("\t(footprint", "\t(net 1 \"NEW\")\n\t(footprint")
     assert undo(mut src.doc, "a")
     assert render(src)? == pcb
 }

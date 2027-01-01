@@ -147,29 +147,6 @@ fn name_nets(n: &mut Sexpr, nets: &HashMap<String, String>) {
     children.retain(|c| c.key() != "net" || !c.arg(0).is_empty());
 }
 
-/// Older boards refer to a board-local net table. Never reuse source codes.
-fn number_nets(item: &mut Sexpr, codes: &HashMap<String, u32>) -> R<()> {
-    // Zone keepouts on older boards carry an explicit unconnected net.
-    if item.key() == "zone" && item.get("net").is_none() {
-        item.items_mut().push(list("net", [atom("0")]));
-        return Ok(());
-    }
-    let pad = item.key() == "pad";
-    let Sexpr::List(children) = item else { return Ok(()) };
-    for child in children {
-        if child.key() == "net" {
-            let name = child.arg(0);
-            let code = codes.get(&name).ok_or_else(|| format!("No net {name} on this board"))?;
-            let mut args = vec![atom(&code.to_string())];
-            if pad { args.push(quote(&name)); }
-            *child = list("net", args);
-        } else {
-            number_nets(child, codes)?;
-        }
-    }
-    Ok(())
-}
-
 /// A footprint's place as KiCad 10.99 writes it, or as KiCad 10 does. Beside it only the outlines of its zones and its points differ.
 pub(super) fn placed_as(n: &mut Sexpr, newer: bool) -> R<()> {
     let Some(i) = n.items().iter().position(|c| matches!(c.key(), "at" | "transform")) else {
@@ -1327,19 +1304,6 @@ impl Doc {
             for layer in n.all("layer").map(|l| l.arg(0)).chain(n.all("layers").flat_map(|l| (0..l.items().len() - 1).map(|i| l.arg(i)))) {
                 if !layer.contains(['*', '&']) && !coming.is_some_and(|c| c.items().iter().skip(1).any(|l| l.arg(0) == layer)) {
                     self.known_layer(&layer)?;
-                }
-            }
-        }
-        if items.iter().any(|n| n.key() != "zone" && (n.get("net").is_some() || n.all("pad").any(|p| p.get("net").is_some()))) {
-            // A board with only pads can still use a numbered net table.
-            let legacy = self.named_nets().is_err() || !self.items.iter().any(|t|
-                t.net_len > 0 && matches!(t.kind, KB_ITEM_TRACK | KB_ITEM_VIA | KB_ITEM_ZONE));
-            if legacy {
-                let board = sexpr::parse(&decode_snapshot(self.render()?)?).map_err(|e| e.to_string())?;
-                let codes: HashMap<_, _> = board.all("net").filter_map(|n| Some((n.arg(1), n.arg(0).parse::<u32>().ok()?))).collect();
-                if !codes.is_empty() {
-                    // Top-level zones get both net and net_name in prepare_zones.
-                    for item in items.iter_mut().filter(|n| n.key() != "zone") { number_nets(item, &codes)?; }
                 }
             }
         }
