@@ -164,19 +164,24 @@ priv fn written_anew(path: str, newest: str) -> bool needs { std.sys.Fs } {
 pub fn run_symbols(args: [str], lossy: bool = false) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { NoUpgrade } {
     let (input, output, force) = library_args(args)?
     if !(std.sys.Fs.exists(input) ?? false) { std.sys.Stdio.eprintln("Symbol library does not exist or is not accessible"); return 3 }
+    if !input.ends_with(".kicad_sym") { say_looking(kicad_cli.paths.from_root(input), true) }
     if !input.ends_with(".kicad_sym") && output.is_empty() { return needs_output() }
     let out_is_dir = !output.is_empty() && (try std.sys.Fs.stat(output)) is .Ok(st) && st.kind == std.sys.FileKind.Dir
     if !output.is_empty() && !out_is_dir && (std.sys.Fs.exists(output) ?? false) { std.sys.Stdio.eprintln("Output path must not conflict with existing path"); return 4 }
     if input.lower().ends_with(".lib") { return run_legacy(input, output)? }
     if altium_library(input, [".schlib", ".intlib"]) { return run_foreign_symbols(input, output)? }
     if eagle_library(input) { return run_foreign_symbols(input, output)? }
-    if !input.ends_with(".kicad_sym") { fail NoUpgrade { what: "library that is not a .kicad_sym file" } }
+    if !input.ends_with(".kicad_sym") {
+        if !out_is_dir && no_symbols_in(input) { return 2 }
+        fail NoUpgrade { what: "library that is not a .kicad_sym file" }
+    }
     // First of all, as whatever cannot be done here goes to KiCad, which cuts that off.
     let behind = behind_the_end(input)
     if !behind.is_empty() && !lossy && (force || written_anew(input, SCHEMATIC_FORMAT)) { say_losses("sym upgrade", input, behind, true); return 2 }
     let src = std.sys.Fs.read_text(input) catch { _ => fail NoUpgrade { what: "a file that cannot be read" } }
     if kicad_cli.kicad_text.closed_at(src).is_none() { std.sys.Stdio.eprintln("Unable to load library"); return 2 }
     let whole = kicad_sexpr.tree(src) catch { _ => fail NoUpgrade { what: "a file that cannot be read" } }
+    if whole.head() != "kicad_symbol_lib" && !whole.head().is_empty() { std.sys.Stdio.eprintln("Unable to load library"); return 2 }
     if !force && whole.value("version", 0) == SCHEMATIC_FORMAT { std.sys.Stdio.eprintln("Symbol library was not updated"); return 0 }
     let lost = library_losses(src)
     for l in behind { lost.push(l.clone()) }
@@ -435,11 +440,13 @@ priv fn foreign_items(move data: Vec<u8>, path: str, mut pens: kicad_import.Pens
 pub fn run_footprints(args: [str], lossy: bool = false) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { NoUpgrade } {
     let (input, output, force) = library_args(args)?
     while input.len() > 1 && input.ends_with("/") { input = input[0..input.len() - 1].clone() }
-    if output.is_empty() && !holds_footprints(input) { return needs_output() }
-    if !(std.sys.Fs.exists(input) ?? false) { std.sys.Stdio.eprintln("Footprint library path does not exist or is not accessible"); return 3 }
+    let ours = holds_footprints(input)
+    if !ours { say_looking(input, false) }
+    if output.is_empty() && !ours { return needs_output() }
     if altium_library(input, [".pcblib", ".intlib"]) || eagle_library(input) { return run_foreign_footprints(input, output)? }
     let names: Vec<str> = []
-    let drawing = input.lower().ends_with(".dra")
+    let drawing = input.lower().ends_with(".dra") && (std.sys.Fs.exists(input) ?? false)
+    if !ours && !drawing && !(std.sys.Fs.exists(output) ?? false) && no_footprints_in(input) { return 2 }
     if drawing {
         if output.is_empty() { return needs_output() }
     } else {
@@ -453,9 +460,9 @@ pub fn run_footprints(args: [str], lossy: bool = false) -> u8 needs { std.sys.Fs
     if drawing {
         let file = kicad_cli.paths.leaf(input)
         let name = file[0..file.len() - 4].clone()
-        if name.is_empty() { std.sys.Stdio.eprintln("Unable to convert library"); return 2 }
+        if name.is_empty() { no_library(); return 2 }
         let data = std.sys.Fs.read(input) catch { _ => { std.sys.Stdio.eprintln("Unable to load library"); return 2 } }
-        let text = allegro_module(move data, name) catch { _ => { std.sys.Stdio.eprintln("Unable to convert library"); return 2 } }
+        let text = allegro_module(move data, name) catch { _ => { no_library(); return 2 } }
         made.push(("$name.kicad_mod", text))
     }
     // First of all, as a library with one footprint that cannot be done here goes to KiCad, which cuts that off.
