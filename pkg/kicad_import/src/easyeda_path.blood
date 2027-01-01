@@ -172,14 +172,39 @@ test "EasyEDA numbers accept leading whitespace and report malformed fields inta
 struct Zero { x: f64, y: f64, mils: bool = false }
 
 /// EasyEDA's unit is ten mils. KiCad keeps no more than 100 nm of it.
-fn easy_size(v: f64) -> f64 { (nearest(v * 254000.0 / 100.0) * 100).to_f64() }
-fn easy_length(s: str) -> f64 fails { Broken } { easy_size(easy_number(s)?) }
+/// What does not fit its whole numbers wraps around.
+fn easy_size(v: f64) -> f64 { low_32(fit_number(v * 254000.0 / 100.0) * 100).to_f64() }
+fn easy_length(s: str) -> f64 fails { Broken } { easy_size(easy_real(s)?) }
+
+/// A number in a field of a board, where KiCad also takes one without end and one that is none.
+fn easy_real(s: str) -> f64 fails { Broken } {
+    let from: u64 = 0
+    while from < s.len() && is_gap(s.byte(from)) { from += 1 }
+    let below = from < s.len() && s.byte(from) == '-'
+    if below || (from < s.len() && s.byte(from) == '+') { from += 1 }
+    let low = all_small(s[from..s.len()].clone())
+    let most = if below { -1e308 } else { 1e308 }
+    if low == "inf" || low == "infinity" { return most * 10.0 }
+    if low == "nan" { return no_number(below) }
+    if low.starts_with("nan(") && low.ends_with(")") {
+        let good = true
+        for i in 4..low.len() - 1 { let c = low.byte(i); if !digit(c) && c != '_' && (c < 'a' || c > 'z') { good = false } }
+        if good { return no_number(below) }
+    }
+    easy_number(s)?
+}
+
+test "EasyEDA's boards may have numbers without end and ones that are none" {
+    assert easy_length("nan")? == 0.0 && easy_length(" -NaN(a_1)")? == 0.0
+    assert easy_length("inf")? == -100.0 && easy_length("-Infinity")? == 0.0 && easy_length("10")? == 2540000.0
+    for bad in ["nan ", "nan(", "nan(-)", "infi", "- inf", "1e999"] { assert (try easy_real(bad)).is_err() }
+}
 
 /// A length as KiCad has it in a schematic, in units of 100 nm. It drops what is less than a mil.
 fn mils_of(v: f64) -> i64 { (v * 10.0).to_i64() * 254 }
 
 fn Zero.at(z: Zero, x: f64, y: f64) -> kicad_plot.P { if z.mils { return pt(mils_of(x - z.x), mils_of(y - z.y)) }; pt(easy_size(x - z.x).to_i64(), easy_size(y - z.y).to_i64()) }
-fn Zero.place(z: Zero, x: str, y: str) -> kicad_plot.P fails { Broken } { z.at(easy_number(x)?, easy_number(y)?) }
+fn Zero.place(z: Zero, x: str, y: str) -> kicad_plot.P fails { Broken } { z.at(easy_real(x)?, easy_real(y)?) }
 
 /// The letters of a path's text, read one after the other.
 struct Path { text: str, at: u64 }
@@ -203,15 +228,26 @@ fn Path.more(mut p: Path) -> bool {
     p.at < p.text.len() && (digit(p.text.byte(p.at)) || p.text.byte(p.at) == '-')
 }
 
-/// What follows an `A`.
+/// An arc by its ends and its centre.
 struct Bend { from: kicad_plot.PF, to: kicad_plot.PF, center: kicad_plot.PF, clockwise: bool }
 
-fn Path.bend(mut p: Path, from: kicad_plot.PF) -> Bend fails { Broken } {
-    let radius = p.number()?
-    let _ = p.number()?
-    let _ = p.word()
-    let (large, sweep) = (p.word() == "1", p.word() == "1")
-    let to = kicad_plot.PF { x: p.number()?, y: p.number()? }
+/// What follows an `A`. Without one KiCad has an arc of ten units to the origin.
+struct Swing { radius: f64 = 10.0, to: kicad_plot.PF = kicad_plot.PF { x: 0.0, y: 0.0 }, large: bool = false, sweep: bool = false }
+
+/// The next words of a path, read before any is taken for a number.
+fn Path.words(mut p: Path, n: u64) -> Vec<str> { let out: Vec<str> = []; for _ in 0..n { out.push(p.word()) }; out }
+
+fn Path.swing(mut p: Path) -> Swing fails { Broken } {
+    let w = p.words(7)
+    let radius = easy_number(w[0])?
+    let _ = easy_number(w[1])?
+    Swing { radius, large: w[3] == "1", sweep: w[4] == "1", to: kicad_plot.PF { x: easy_number(w[5])?, y: easy_number(w[6])? } }
+}
+
+fn Path.bend(mut p: Path, from: kicad_plot.PF) -> Bend fails { Broken } { p.swing()?.from(from) }
+
+fn Swing.from(s: Swing, from: kicad_plot.PF) -> Bend {
+    let Swing { radius, to, large, sweep } = s
     let (dx, dy) = (to.x - from.x, to.y - from.y)
     let d = std.f64.sqrt(dx * dx + dy * dy)
     let h = std.f64.sqrt(std.num.max(0.0, radius * radius - d * d / 4.0))

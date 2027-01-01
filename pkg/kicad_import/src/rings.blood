@@ -12,7 +12,7 @@ pub struct Node { p: kicad_plot.P, m: kicad_plot.P, e: kicad_plot.P, round: bool
 /// A closed outline.
 /// `flat` are the straight corners found where the ring was drawn, for one that was moved since: whether each is of an arc.
 /// `error` is how far the points of its arcs may be off.
-pub struct Ring { nodes: Vec<Node>, flat: Vec<(kicad_plot.P, bool)> = [], error: f64 = 1000.0 }
+pub struct Ring { nodes: Vec<Node>, flat: Vec<(kicad_plot.P, bool)> = [], error: f64 = 1000.0, shut: bool = false }
 
 fn dot(p: kicad_plot.P) -> Node { Node { p, m: p, e: p, round: false } }
 fn plus(a: kicad_plot.P, b: kicad_plot.P) -> kicad_plot.P { pt(a.x + b.x, a.y + b.y) }
@@ -59,6 +59,7 @@ fn Ring.arc(mut r: Ring, n: Node) {
 
 /// Joins the end to the start.
 fn Ring.close(mut r: Ring) {
+    r.shut = true
     if r.nodes.len() > 1 && !r.nodes[r.nodes.len() - 1].round && alike(r.last(), r.nodes[0].p) { let _ = r.nodes.pop() catch { _ => dot(pt(0, 0)) } }
     if r.nodes.len() < 2 || r.nodes[0].round || !alike(r.last(), r.nodes[0].p) { return }
     // The ring started where its last arc ends: KiCad has it start with that arc.
@@ -120,13 +121,142 @@ fn plain_corners(all: [(kicad_plot.P, bool)]) -> Vec<kicad_plot.P> {
 
 /// The ring in straight lines.
 fn Ring.points(r: Ring) -> Vec<kicad_plot.P> {
+    let out = r.trail()
+    if out.len() > 1 && alike(out[0], out[out.len() - 1]) { let _ = out.pop() catch { _ => pt(0, 0) } }
+    out
+}
+
+/// The same with the last one, also where it is the first again.
+fn Ring.trail(r: Ring) -> Vec<kicad_plot.P> {
     let out: Vec<kicad_plot.P> = []
     for n in r.nodes {
         if out.is_empty() || !alike(out[out.len() - 1], n.p) { out.push(n.p) }
         if n.round { kicad_plot.arc_points(mut out, n.p, n.m, n.e, r.error) }
     }
-    if out.len() > 1 && alike(out[0], out[out.len() - 1]) { let _ = out.pop() catch { _ => pt(0, 0) } }
+    if r.shut && out.len() > 1 && alike(out[0], out[out.len() - 1]) { let _ = out.pop() catch { _ => pt(0, 0) } }
     out
+}
+
+/// Which arcs a corner is of: the one it is in or ends, and the one that starts there.
+@derive(Copy)
+struct OnArcs { one: i64 = -1, next: i64 = -1 }
+
+fn OnArcs.arc(o: OnArcs) -> i64 { if o.one >= 0 && o.next >= 0 { o.next } else { o.one } }
+
+/// The filled outlines that KiCad makes of outlines with holes, and how it saves them. An outline without holes keeps its
+/// arcs: each where a run of its corners begins, so that an arc may be there twice.
+fn bent_fill(shapes: [Vec<Ring>]) -> (kicad_plot.PolySet, Vec<Ring>) {
+    let area = kicad_plot.PolySet.new()
+    let arcs: Vec<Node> = []
+    let ways: Vec<Vec<kicad_plot.P>> = []
+    let on: Map<(i64, i64), OnArcs> = Map.new()
+    for shape in shapes {
+        let one: Vec<Vec<kicad_plot.P>> = []
+        for i in 0..shape.len() {
+            let path = shape[i].points()
+            // KiCad hands outlines over one way round and holes the other, with their arcs.
+            let back = (shoelace(path) >= 0.0) != (i == 0)
+            for k in 0..shape[i].nodes.len() {
+                let n = shape[i].nodes[if back { shape[i].nodes.len() - 1 - k } else { k }]
+                if !n.round { continue }
+                if back { n = Node { p: n.e, m: n.m, e: n.p, round: true } }
+                let me = arcs.len().to_i64()
+                let way: Vec<kicad_plot.P> = [n.p]
+                kicad_plot.arc_points(mut way, n.p, n.m, n.e, shape[i].error)
+                for j in 0..way.len() {
+                    let key = (way[j].x, way[j].y)
+                    let had = on.lookup(key) ?? OnArcs {}
+                    let now = OnArcs { one: me }
+                    if j == 0 && had.one >= 0 { now = OnArcs { one: had.one, next: me } }
+                    if j + 1 == way.len() && had.one >= 0 { now = OnArcs { one: me, next: had.one } }
+                    on.insert(key, now)
+                }
+                arcs.push(n)
+                ways.push(way)
+            }
+            one.push(path)
+        }
+        area.polys.push(one)
+    }
+    let flat = area.simplified()
+    let marks: Vec<Vec<OnArcs>> = []
+    for i in 0..flat.polys.len() { for k in 0..flat.polys[i].len() {
+        let ring = flat.polys[i][k].clone()
+        let mark: Vec<OnArcs> = []
+        for p in ring { mark.push(on.lookup((p.x, p.y)) ?? crossing_arcs(ways, p)) }
+        let turns: u64 = 0
+        let n = ring.len()
+        while n > 1 && mark[0].arc() >= 0 && !starts_arc(ring, mark, arcs) {
+            let (p, m) = (ring[n - 1], mark[n - 1])
+            for j in 1..n { let q = n - j; ring[q] = ring[q - 1]; mark[q] = mark[q - 1] }
+            ring[0] = p
+            mark[0] = m
+            turns += 1
+            if turns > n + 1 { break }
+        }
+        flat.polys[i][k] = ring
+        if k == 0 { marks.push(mark) }
+    } }
+    let holed: Vec<bool> = []
+    for p in flat.polys { holed.push(p.len() > 1) }
+    flat = flat.sewn()
+    let out: Vec<Ring> = []
+    for i in 0..flat.polys.len() {
+        if flat.polys[i].is_empty() { continue }
+        let ring = flat.polys[i][0].clone()
+        if holed[i] { out.push(ring_of(ring)); continue }
+        let r = Ring.new()
+        let j: u64 = 0
+        while j < ring.len() {
+            let arc = marks[i][j].arc()
+            if arc < 0 { r.nodes.push(dot(ring[j])); j += 1; continue }
+            r.nodes.push(arcs[arc.to_u64()])
+            j += 1
+            while j < ring.len() && marks[i][j].arc() == arc { j += 1 }
+        }
+        out.push(r)
+    }
+    (flat, out)
+}
+
+/// Whether an arc starts at the first corner of a ring.
+fn starts_arc(ring: [kicad_plot.P], mark: [OnArcs], arcs: [Node]) -> bool {
+    let arc = mark[0].arc()
+    if arc != mark[1].one { return false }
+    (mark[0].one >= 0 && mark[0].next >= 0) || alike(arcs[arc.to_u64()].p, ring[0])
+}
+
+/// The arcs that cross in a corner which was none before.
+fn crossing_arcs(ways: [Vec<kicad_plot.P>], p: kicad_plot.P) -> OnArcs {
+    let out = OnArcs {}
+    for i in 0..ways.len() { for k in 1..ways[i].len() {
+        let (a, b) = (ways[i][k - 1], ways[i][k])
+        if p.x < std.num.min(a.x, b.x) - 1 || p.x > std.num.max(a.x, b.x) + 1 || p.y < std.num.min(a.y, b.y) - 1 || p.y > std.num.max(a.y, b.y) + 1 { continue }
+        let off = (b.x - a.x).to_f64() * (p.y - a.y).to_f64() - (b.y - a.y).to_f64() * (p.x - a.x).to_f64()
+        if std.f64.abs(off) > 1.5 * apart(a, b) { continue }
+        if out.one < 0 { out.one = i.to_i64() } else if out.next < 0 && out.one != i.to_i64() { out.next = i.to_i64() }
+    } }
+    out
+}
+
+fn shoelace(way: [kicad_plot.P]) -> f64 {
+    let sum = 0.0
+    for i in 0..way.len() { let (a, b) = (way[i], way[(i + 1) % way.len()]); sum += a.x.to_f64() * b.y.to_f64() - b.x.to_f64() * a.y.to_f64() }
+    sum
+}
+
+test "a filled outline saves its arcs the way KiCad does" {
+    let z = Zero { x: 4000.0, y: 3000.0 }
+    let square = "M 4010 3010 L 4030 3010 L 4030 3030 L 4010 3030 Z M 4015 3015 L 4025 3015 L 4025 3025 L 4015 3025 Z"
+    let oval = "M 4050 3010 L 4070 3010 A 5 5 0 0 1 4070 3020 L 4050 3020 A 5 5 0 0 1 4050 3010 Z"
+    let (_, alone) = bent_fill([z.outlines(oval, true)?])
+    assert alone.len() == 1 && alone[0].nodes.len() == 2 && alone[0].nodes[0].m.x == 19050000
+    // Read as one more hole, it goes the other way round and has its first arc twice.
+    let (_, all) = bent_fill([z.outlines("$square $oval", true)?])
+    assert all.len() == 2 && all[0].nodes.len() == 11 && all[1].nodes.len() == 3
+    assert all[1].nodes[0].p.x == 12700000 && alike(all[1].nodes[0].m, all[1].nodes[2].m) && all[1].nodes[1].p.y == 5080000
+    let (_, holed) = bent_fill([z.outlines("$oval M 4055 3013 L 4065 3013 L 4065 3017 L 4055 3017 Z", true)?])
+    assert holed.len() == 1 && !holed[0].nodes.any({ n => n.round }) && holed[0].nodes[0].p.x == 17780000
 }
 
 /// An outline from its points, with the arcs of `rounds` that are whole in it.

@@ -537,7 +537,7 @@ fn run_easyeda(mut a: Asked, path: str, map: Vec<(str, str)>) -> u8 needs { std.
         }
         return 3
     }
-    let pens = kicad_import.Pens { font: kicad_plot.Font.new(), places: kicad_cli.plot.places_here() }
+    let pens = kicad_import.Pens { font: kicad_plot.Font.new(), places: kicad_cli.plot.places_here(), world: kicad_cli.plot.world_here() }
     let reached = kicad_import.Board.new()
     let b = easy_board(version, a.file, data, a.pcb_id, mut reached, mut pens) catch { kicad_import.Broken { what } => {
         if what.is_empty() { return 254 }

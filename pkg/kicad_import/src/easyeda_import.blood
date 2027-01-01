@@ -3,20 +3,85 @@ namespace kicad_import
 // Reads a board of EasyEDA's standard edition into KiCad's: JSON, alone or in a ZIP archive, its things in lines of text.
 
 /// What is being read: the board, or one part with its things where they are when it stands at zero.
-struct Easy { board: Board, nets: Map<str, u64>, zero: Zero }
+struct Easy { board: Board, nets: Map<str, u64>, zero: Zero, name: str = "" }
+
+/// A file of JSON as KiCad reads it, or nothing where it is none.
+fn easy_json(data: [u8]) -> Option<std.json.Value> {
+    let from: u64 = if data.len() > 2 && data[0] == 0xef && data[1] == 0xbb && data[2] == 0xbf { 3 } else { 0 }
+    let text = std.text.from_utf8_slice(data[from..data.len()]) ?? return .None
+    if pcbnew.ems.json_error(data[from..data.len()]).is_some() { return .None }
+    (try std.json.Value.parse(text)).ok()
+}
+
+/// What a list or an object holds, and anything else itself. There is nothing in `null`.
+fn easy_members(v: std.json.Value) -> Vec<std.json.Value> {
+    match v {
+        .Null => [],
+        .List { items } => { let out: Vec<std.json.Value> = []; for i in 0..items.len() { out.push(items[i].clone()) }; out }
+        .Object { .. } => { let out: Vec<std.json.Value> = []; for k in sorted_keys(v) { if v.get_view(k) is .Some(x) { out.push(x.to_owned()) } }; out }
+        _ => [v.clone()],
+    }
+}
+
+fn easy_at(v: std.json.Value, name: str) -> std.json.Value fails { Broken } {
+    if !v.is_object() {
+        let kind = match v { .Str { .. } => "string", .Bool { .. } => "boolean", .Number { .. } => "number", .List { .. } => "array", _ => "null" }
+        fail broken("[json.exception.type_error.304] cannot use at() with $kind")
+    }
+    (v.get_view(name) ?? fail lost_key(name)).to_owned()
+}
+
+/// A text, which ends at a zero.
+fn easy_word(v: std.json.Value) -> str fails { Broken } {
+    let .Str { value } = v else { fail pro_bad_type("string", v) }
+    value.split("\0")[0].clone()
+}
+
+/// A whole number of 32 bits.
+fn easy_whole(v: std.json.Value) -> i64 fails { Broken } {
+    match v {
+        .Bool { value } => if value { 1 } else { 0 },
+        .Number { .. } => { if v.as_i64() is .Some(n) { low_32(n) } else { in_32_bits(v.as_f64() ?? 0.0) } }
+        _ => fail pro_bad_type("number", v),
+    }
+}
+
+/// Words by name, in the order of the names.
+fn easy_pairs(v: std.json.Value) -> Vec<(str, str)> fails { Broken } {
+    if !v.is_object() { fail pro_bad_type("object", v) }
+    let out: Vec<(str, str)> = []
+    for k in sorted_keys(v) { if !out.any({ o => o.0 == k }) { if v.get_view(k) is .Some(x) { out.push((k.clone(), easy_word(x.to_owned())?)) } } }
+    out
+}
+
+fn easy_texts(v: std.json.Value) -> Vec<str> fails { Broken } {
+    let .List { items } = v else { fail pro_bad_type("array", v) }
+    let out: Vec<str> = []
+    for i in 0..items.len() { out.push(easy_word(items[i])?) }
+    out
+}
+
+/// Fails where KiCad cannot take the words of a document, which is no board to it then.
+fn easy_fits(v: std.json.Value) fails { Broken } {
+    for k in ["canvas", "title"] { if v.get_view(k) is .Some(x) { let _ = easy_word(x.to_owned())? } }
+    if v.get_view("shape") is .Some(x) { let _ = easy_texts(x.to_owned())? }
+    let head = v.get_view("head") ?? return
+    for k in ["editorVersion", "title", "description"] { if head.get_view(k) is .Some(x) { let _ = easy_word(x.to_owned())? } }
+    if head.get_view("c_para") is .Some(x) { if x.is_object() { let _ = easy_pairs(x.to_owned())? } }
+}
 
 /// The document of a board, or nothing when the file is not one.
 fn easy_document(name: str, data: [u8], depth: u64 = 0) -> Option<std.json.Value> fails { Broken } {
     let low = lower(name)
     if low.ends_with(".json") {
-        let text = std.text.from_utf8_slice(data) ?? return .None
-        let v = std.json.Value.parse(text) catch { _ => return .None }
+        let v = easy_json(data) ?? return .None
         if v.get_view("head") is .None { if v.get_view("dataStr") is .Some(inner) { if inner.get_view("head") is .Some(_) { v = inner.to_owned() } } }
         // A file KiCad cannot take apart is no board to it, and neither are those after it.
         if !v.is_object() { if depth == 0 { return .None }; fail broken("") }
-        let head = v.get_view("head") ?? return .None
-        let kind = match head.get_view("docType") { .Some(.Str { value }) => value.clone(), .Some(.Number { .. }) => "${(head.get_view("docType") ?? return .None).as_i64() ?? 0}", _ => return .None }
-        return if ["3", "4", "14"].any({ k => k == kind }) { .Some(v) } else { .None }
+        easy_fits(v)?
+        let kind = (v.get_view("head") ?? return .None).get_view("docType") ?? return .None
+        let n = match kind { .Str { value } => lead_number(value), .Number { .. } => easy_whole(kind.to_owned())?, _ => 0 }
+        return if n == 3 || n == 4 || n == 14 { .Some(v) } else { .None }
     }
     if low.ends_with(".zip") && is_zip(data) && depth < 8 {
         for m in zip_members(data)? {
@@ -33,31 +98,26 @@ pub fn is_easy_board(name: str, data: [u8]) -> bool {
     (easy_document(name, data) catch { _ => .None }).is_some()
 }
 
-fn easy_texts(v: std.json.Value, name: str) -> Vec<str> fails { Broken } {
-    let .Some(.List { items }) = v.get_view(name) else { fail broken("") }
-    let out: Vec<str> = []
-    for i in 0..items.len() { let .Str { value } = items[i] else { fail broken("") }; out.push(value.clone()) }
-    out
+/// Where the board's zero is. What is no number counts from nothing.
+fn easy_coordinate(doc: std.json.Value, name: str) -> f64 {
+    let head = doc.get_view("head") ?? return 0.0
+    match head.get_view(name) { .Some(.Str { value }) => c_real(value) ?? 0.0, .Some(.Number { .. }) => (head.get_view(name) ?? return 0.0).as_f64() ?? 0.0, _ => 0.0 }
 }
 
-fn easy_coordinate(head: std.json.Value, name: str) -> f64 fails { Broken } {
-    match head.get_view(name) {
-        .None => 0.0,
-        .Some(.Str { value }) => easy_number(value)?,
-        .Some(.Number { .. }) => (head.get_view(name) ?? fail broken("")).as_f64() ?? fail broken(""),
-        _ => fail broken(""),
-    }
-}
-
-/// The whole number a text starts with, 0 when it does not.
+/// The whole number a text starts with in 32 bits, 0 when it does not.
 fn lead_number(s: str) -> i64 {
+    let i: u64 = 0
+    while i < s.len() && is_gap(s.byte(i)) { i += 1 }
+    let minus = i < s.len() && s.byte(i) == '-'
+    if minus || (i < s.len() && s.byte(i) == '+') { i += 1 }
     let out: i64 = 0
-    let from: u64 = 0
-    while from < s.len() && s.byte(from) == ' ' { from += 1 }
-    let minus = from < s.len() && s.byte(from) == '-'
-    if minus { from += 1 }
-    for i in from..s.len() { if !digit(s.byte(i)) || i > from + 9 { break }; out = out * 10 + (s.byte(i) - '0').to_i64() }
-    if minus { -out } else { out }
+    while i < s.len() && digit(s.byte(i)) {
+        let d = (s.byte(i) - '0').to_i64()
+        if out > (9223372036854775807 - d) / 10 { return if minus { 0 } else { -1 } }
+        out = out * 10 + d
+        i += 1
+    }
+    low_32(if minus { -out } else { out })
 }
 
 /// KiCad's layer for one of EasyEDA's numbers.
@@ -75,13 +135,11 @@ fn Board.set_easy_layers(mut b: Board, lines: [str]) fails { Broken } {
     let names: Map<i64, str> = Map.new()
     for l in lines {
         let parts = l.split("~")
-        if parts.len() < 6 { fail broken("") }
         let n = lead_number(parts[0])
-        if n >= 21 && n <= 52 && parts[5] != "false" { most = n + 1 }
-        names.insert(easy_layer(parts[0]), parts[1].clone())
+        if n >= 21 && n <= 52 && at_field(parts, 5) != "false" { most = n + 1 }
+        names.insert(easy_layer(parts[0]), at_field(parts, 1))
     }
     b.copper = 2 + most - 21
-    if b.copper > 32 { fail broken("") }
     b.enabled = b.enabled.either(layers_of(copper_of(b.copper)))
     for k in b.enabled.list() { if names.lookup(k) is .Some(name) { if !name.is_empty() && !name.contains("\"") { b.names.insert(k, name) } } }
     b.name_layers()
@@ -96,41 +154,27 @@ fn Board.name_layers(mut b: Board) {
 /// Whether the name is that of a file which can hold a board of EasyEDA's.
 pub fn is_easy_name(name: str) -> bool { let low = lower(name); low.ends_with(".json") || low.ends_with(".zip") || low.ends_with(".epro") || low.ends_with(".epro2") }
 
-/// Used after a failed import. Keep real boards with unsupported content
-/// on the fallback path, but reject schematic-only archives and JSON.
+/// Used after a failed import: whether the file is a board all the same, or an archive that cannot be opened here.
 pub fn may_be_easy_board(name: str, data: [u8]) -> bool {
     if pro_version(name, data) != 0 { return true }
-    if lower(name).ends_with(".json") {
-        let text = std.text.from_utf8_slice(data) ?? return false
-        if text.starts_with("\u{feff}") || text.contains("\\u") { return true }
-    } else {
+    if !lower(name).ends_with(".json") {
         if !is_zip(data) { return true }
         let _ = zip_members(data) catch { _ => return true }
     }
-    let doc = easy_document(name, data) catch { _ => return true }
-    let .Some(v) = doc else { return false }
-    if v.get_view("shape") is .Some(shape) {
-        if shape is .Object { .. } { return false }
-    }
-    true
+    is_easy_board(name, data)
 }
 
-/// A board of the standard edition. A failure without words is something only KiCad reads.
-pub fn read_easyeda(name: str, data: [u8]) -> Board fails { Broken } {
-    let doc = easy_document(name, data)? ?? fail broken("")
-    let head = doc.get_view("head") ?? fail broken("")
-    let e = Easy { board: Board.new(), nets: Map.new(), zero: Zero { x: easy_coordinate(head, "x")?, y: easy_coordinate(head, "y")? } }
+/// The board's own facts, without its things.
+fn easy_start(name: str, doc: std.json.Value) -> Easy fails { Broken } {
+    let e = Easy { board: Board.new(), nets: Map.new(), zero: Zero { x: easy_coordinate(doc, "x"), y: easy_coordinate(doc, "y") }, name: name.clone() }
     e.board.thick = 1600000
-    e.board.set_easy_layers(easy_texts(doc, "layers")?)?
+    if doc.get_view("c_para") is .Some(x) { if !x.is_null() { let _ = easy_pairs(x.to_owned())? } }
+    e.board.set_easy_layers(easy_texts(easy_at(doc, "layers")?)?)?
     e.board.set_easy_drc_rules(doc)
-    let all = blank_foot("", pt(0, 0), F_FAB)
-    let shapes: Vec<str> = if doc.get_view("shape") is .Some(_) { easy_texts(doc, "shape")? } else { [] }
-    for s in shapes {
-        e.record(mut all, s, true) catch { Broken { what } => {
-            if what.is_empty() { fail broken("") }
-            fail broken("Error loading board '$name': $what")
-        } }
-    }
+    e
+}
+
+fn Easy.finish(e: Easy, move all: Foot) -> Board {
     join_shapes(mut all.drawn, EDGE, 1500000)
     let out = e.board.clone()
     out.drawn = all.drawn.clone()
@@ -139,37 +183,37 @@ pub fn read_easyeda(name: str, data: [u8]) -> Board fails { Broken } {
     out.groups = all.groups.clone()
     out.settle_on_sheet()
     out
+}
+
+/// What KiCad says of a board it cannot load. Without words it is something only KiCad reads.
+fn easy_wrong(name: str, what: str) -> Broken { if what.is_empty() { broken("") } else { broken("Error loading board '$name': $what") } }
+
+/// A board of the standard edition. A failure without words is something only KiCad reads.
+pub fn read_easyeda(name: str, data: [u8]) -> Board fails { Broken } {
+    let doc = (easy_document(name, data) catch { _ => .None }) ?? fail broken("")
+    let e = easy_start(name, doc) catch { Broken { what } => fail easy_wrong(name, what) }
+    let all = blank_foot("", pt(0, 0), F_FAB)
+    if doc.get_view("shape") is .Some(list) { for s in easy_texts(list.to_owned())? { e.record(mut all, s, true) catch { Broken { what } => fail easy_wrong(name, what) } } }
+    e.finish(move all)
 }
 
 /// Like `read_easyeda`, using `pens` to measure outline-font texts inside footprint courtyards.
 /// `reached` receives the board texts and footprints parsed before a failure so KiCad's missing-font
 /// warnings are emitted in order before the load error.
 pub fn read_easyeda_with_fonts(name: str, data: [u8], mut pens: Pens, mut reached: Board) -> Board needs { std.sys.Fs } fails { Broken } {
-    let doc = easy_document(name, data)? ?? fail broken("")
-    let head = doc.get_view("head") ?? fail broken("")
-    let e = Easy { board: Board.new(), nets: Map.new(), zero: Zero { x: easy_coordinate(head, "x")?, y: easy_coordinate(head, "y")? } }
-    e.board.thick = 1600000
-    e.board.set_easy_layers(easy_texts(doc, "layers")?)?
-    e.board.set_easy_drc_rules(doc)
+    let doc = (easy_document(name, data) catch { _ => .None }) ?? fail broken("")
+    let e = easy_start(name, doc) catch { Broken { what } => fail easy_wrong(name, what) }
     let all = blank_foot("", pt(0, 0), F_FAB)
-    let shapes: Vec<str> = if doc.get_view("shape") is .Some(_) { easy_texts(doc, "shape")? } else { [] }
+    let shapes: Vec<str> = if doc.get_view("shape") is .Some(list) { easy_texts(list.to_owned())? } else { [] }
     for s in shapes {
-        let res = if s.starts_with("LIB~") { try e.easy_part_with_fonts(s, mut pens) } else { try e.record(mut all, s, true) }
+        let res = if s.split("~")[0] == "LIB" { try e.easy_part_with_fonts(s, mut pens) } else { try e.record(mut all, s, true) }
         if res is .Err(Broken { what }) {
-            if what.is_empty() { fail broken("") }
             reached.words = all.texts.clone()
             reached.foots = e.board.foots.clone()
-            fail broken("Error loading board '$name': $what")
+            fail easy_wrong(name, what)
         }
     }
-    join_shapes(mut all.drawn, EDGE, 1500000)
-    let out = e.board.clone()
-    out.drawn = all.drawn.clone()
-    out.words = all.texts.clone()
-    out.zones = all.zones.clone()
-    out.groups = all.groups.clone()
-    out.settle_on_sheet()
-    out
+    e.finish(move all)
 }
 
 /// Populates the Default netclass from EasyEDA Standard `DRCRULE.Default` (`pcb_io_easyeda_plugin.cpp:197-240`).
@@ -180,16 +224,16 @@ fn Board.set_easy_drc_rules(mut b: Board, doc: std.json.Value) {
     let nc = ProNetClass { name: "Default" }
     let imported = false
     if def_rules.get_view("trackWidth") is .Some(v) {
-        if v.as_f64() is .Some(n) { nc.track_width = nearest(n * 2540.0) * 100; imported = true }
+        if v.as_f64() is .Some(n) { nc.track_width = easy_size(n).to_i64(); imported = true }
     }
     if def_rules.get_view("clearance") is .Some(v) {
-        if v.as_f64() is .Some(n) { nc.clearance = nearest(n * 2540.0) * 100; imported = true }
+        if v.as_f64() is .Some(n) { nc.clearance = easy_size(n).to_i64(); imported = true }
     }
     if def_rules.get_view("viaHoleD") is .Some(v) {
-        if v.as_f64() is .Some(n) { nc.via_drill = nearest(n * 2540.0) * 100; imported = true }
+        if v.as_f64() is .Some(n) { nc.via_drill = easy_size(n).to_i64(); imported = true }
     }
     if def_rules.get_view("viaHoleDiameter") is .Some(v) {
-        if v.as_f64() is .Some(n) { nc.via_diameter = nearest(n * 2540.0) * 100; imported = true }
+        if v.as_f64() is .Some(n) { nc.via_diameter = easy_size(n).to_i64(); imported = true }
     }
     if imported { b.pro.classes.push(nc) }
 }

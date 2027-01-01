@@ -140,7 +140,7 @@ fn Foot.lines(mut f: Foot, layer: i64, width: f64, w: Way) fails { Broken } {
 /// Outlines as filled shapes, in a group when there are several.
 fn Foot.areas(mut f: Foot, layer: i64, shapes: [Vec<Ring>]) {
     let from = f.drawn.len()
-    for rings in shapes { f.drawn.push(Drawn { layer, form: Form.Poly, a: pt(0, 0), m: pt(0, 0), b: pt(0, 0), filled: true, pen: 1, rings: one_ring(rings) }) }
+    for rings in shapes { f.drawn.push(Drawn { layer, form: Form.Poly, a: pt(0, 0), m: pt(0, 0), b: pt(0, 0), filled: true, pen: 1, rings: joined_rings(rings).0 }) }
     if shapes.len() > 1 { f.groups.push(Group { name: "", members: numbers(from, f.drawn.len()) }) }
 }
 

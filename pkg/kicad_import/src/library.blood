@@ -15,6 +15,13 @@ fn Reach4.meet(mut r: Reach4, x: i64, y: i64) {
     r.x0 = std.num.min(r.x0, x); r.x1 = std.num.max(r.x1, x); r.y0 = std.num.min(r.y0, y); r.y1 = std.num.max(r.y1, y)
 }
 fn Reach4.around(mut r: Reach4, a: kicad_plot.P, b: kicad_plot.P, room: i64) {
+    // A box cannot shrink to less than its middle.
+    if room < 0 && (-2 * room > size_of(a.x - b.x) || -2 * room > size_of(a.y - b.y)) {
+        let x = std.num.max(0i64, size_of(a.x - b.x) / 2 + room)
+        let y = std.num.max(0i64, size_of(a.y - b.y) / 2 + room)
+        r.meet((a.x + b.x) / 2 - x, (a.y + b.y) / 2 - y); r.meet((a.x + b.x) / 2 + x, (a.y + b.y) / 2 + y)
+        return
+    }
     r.meet(std.num.min(a.x, b.x) - room, std.num.min(a.y, b.y) - room)
     r.meet(std.num.max(a.x, b.x) + room, std.num.max(a.y, b.y) + room)
 }
@@ -165,26 +172,31 @@ fn Foot.laid(f: Foot, copper: i64) -> Foot {
     out
 }
 
-fn Reach4.drawing(mut r: Reach4, d: Drawn) {
+/// A radius as KiCad has it: never nothing, nor more than half its whole numbers.
+fn reach_of(v: f64) -> i64 { std.num.max(1, nearest(std.f64.min(v, 1073741823.5))) }
+
+/// The room a drawing takes. `kept` when an arc still has the centre it was given.
+fn Reach4.drawing(mut r: Reach4, d: Drawn, kept: bool = false) {
     let own = Reach4 { x0: 0, y0: 0, x1: 0, y1: 0, any: false }
     match d.form {
         .Line | .Box => { own.meet(d.a.x, d.a.y); own.meet(d.b.x, d.b.y) }
-        .Circle => { let s = nearest(length(minus(d.b, d.a))); own.meet(d.a.x - s, d.a.y - s); own.meet(d.a.x + s, d.a.y + s) }
-        .Poly => { for ring in d.rings { for p in ring.points() { own.meet(p.x, p.y) } } }
+        .Circle => { let s = reach_of(length(minus(d.b, d.a))); own.meet(d.a.x - s, d.a.y - s); own.meet(d.a.x + s, d.a.y + s) }
+        .Poly => { for some in [d.rings.clone(), d.others.clone()] { for ring in some { for p in ring.points() { own.meet(p.x, p.y) } } } }
         .Curve => { for q in kicad_plot.curve_points(d.a, d.m, d.c ?? d.b, d.b, 5000) { own.meet(nearest(q.x), nearest(q.y)) } }
         .Arc => {
             own.meet(d.a.x, d.a.y); own.meet(d.b.x, d.b.y)
             let at = kicad_plot.whole_center(d.a, d.m, d.b)
             let c = pt(nearest(at.x), nearest(at.y))
+            if kept { c = d.c ?? c }
             let (from, to) = (turned(bearing_of(minus(d.a, c))), turned(bearing_of(minus(d.b, c))))
             // Which way round it goes shows in the point between.
             let half = turned(bearing_of(minus(d.m, c)))
             let straight = if to > from { half > from && half < to } else { half > from || half < to }
             if !straight { let t = from; from = to; to = t }
             // KiCad has the arcs run one way round, and takes the radius where they start.
-            let s = nearest(length(minus(if straight { d.a } else { d.b }, c)))
+            let s = reach_of(length(minus(if straight { d.a } else { d.b }, c)))
             let ways: [(f64, i64, i64); 4] = [(0.0, s, 0), (90.0, 0, s), (180.0, -s, 0), (270.0, 0, -s)]
-            for w in ways { if (if to > from { from < w.0 && to > w.0 } else { from < w.0 || to > w.0 }) { own.meet(c.x + w.1, c.y + w.2) } }
+            for w in ways { if (if to > from { from < w.0 && to > w.0 } else { from < w.0 || to > w.0 }) { own.meet(low_32(c.x + w.1), low_32(c.y + w.2)) } }
         }
     }
     if own.any { let room = std.num.max(0, d.width) / 2; r.around(pt(own.x0, own.y0), pt(own.x1, own.y1), room) }
@@ -212,7 +224,10 @@ fn Reach4.pad(mut r: Reach4, p: Pad) {
             else { for c in [pt(-half.x, half.y), pt(half.x, half.y), pt(half.x, -half.y), pt(-half.x, -half.y)] { let q = plus(at, turned_by(c, p.angle)); r.around(q, q, round) } }
         }
         for d in l.parts {
-            for ring in d.rings { for c in ring.points() { let q = plus(at, turned_by(c, p.angle)); r.around(q, q, d.width / 2) } }
+            let some = false
+            for ring in d.rings { for c in ring.points() { some = true; let q = plus(at, turned_by(c, p.angle)); r.around(q, q, d.width / 2) } }
+            // To KiCad a shape without a point is a point at the very zero of the board.
+            if d.form == Form.Poly && !some { r.meet(0, 0) }
             if d.form != Form.Poly { let q = d.clone(); q.turn(pt(0, 0), p.angle); q.shift(at); r.drawing(q) }
         }
     }

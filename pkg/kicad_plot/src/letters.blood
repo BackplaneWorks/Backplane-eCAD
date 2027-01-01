@@ -106,6 +106,8 @@ pub fn letters_by(mut font: Font, text: str, variant: str, project: str, places:
             if b.items[i].kind is .Text | .Field | .Dimension | .TextBox {
                 let t = b.texts[b.items[i].sub]
                 if t.visible && !t.family.is_empty() && !t.family.starts_with(STROKE_NAME) && pcbnew.board.shown(b, i).is_empty() && kicad_sexpr.child(text, nodes, node, "render_cache").is_none() {
+                    // It opens the font all the same, and tells when that is missing.
+                    let _ = font.face_named(t.family, t.bold, t.style.italic, places)
                     added.push((start, " (render_cache \"\" ${whole_angle(t.style.deg)})", end))
                 }
             }

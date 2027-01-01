@@ -104,6 +104,8 @@ pub struct Drawn {
     rings: Vec<Ring> = [], net: u64 = 0, widened: bool = false, rim: i64 = 0, stamp: u64 = 0, lines: u64 = 0, locked: bool = false
     /// 1 for an ellipse that has no size, 2 for an arc of one.
     hollow: u64 = 0
+    /// Outlines that are not saved, but count for the room it takes.
+    others: Vec<Ring> = []
 }
 
 fn line(a: kicad_plot.P, b: kicad_plot.P, width: i64, layer: i64) -> Drawn { Drawn { layer, form: Form.Line, a, m: a, b, width } }
@@ -145,7 +147,7 @@ pub struct Zone {
     clear: i64 = 500000, thin: i64 = 250000, gap: i64 = 500000, spoke: i64 = 500000
     hatched: bool = false, hatch: i64 = 0, hatch_gap: i64 = 0, hatch_turn: f64 = 0.0, hatch_least: f64 = 0.3
     rule: bool = false, no_vias: bool = false, no_tracks: bool = false, no_pour: bool = false, no_pads: bool = false, no_parts: bool = false
-    filled: bool = false, fills: Vec<(i64, kicad_plot.PolySet)> = [], islands: i64 = 0, least: i64 = 0, edge: bool = true, all_lines: bool = false, as_drawn: bool = false, bent: bool = false, rounds: Vec<Node> = [], name: str = "", stamp: u64 = 0
+    filled: bool = false, fills: Vec<(i64, kicad_plot.PolySet)> = [], islands: i64 = 0, least: i64 = 0, edge: bool = true, all_lines: bool = false, as_drawn: bool = false, bent: bool = false, rounds: Vec<Node> = [], inked: Vec<Ring> = [], name: str = "", stamp: u64 = 0
     /// How its corners are taken off: 0 not, 1 cut, 2 rounded, and by how much.
     ease: u64 = 0, ease_by: i64 = 0
     custom_props: Vec<(str, str)> = []
@@ -229,7 +231,7 @@ pub struct Dimension {
 pub struct Ply { copper: i64, core: bool = false, under: Vec<(i64, str, f64, f64)> = [] }
 
 /// The nearest whole number that KiCad's 32 bits hold.
-fn fit_number(v: f64) -> i64 { nearest(std.f64.max(-2147483648.0, std.f64.min(v, 2147483647.0))) }
+fn fit_number(v: f64) -> i64 { if v != v { return 0 }; nearest(std.f64.max(-2147483648.0, std.f64.min(v, 2147483647.0))) }
 
 /// The footprint's own coordinates of a point on the board.
 fn Foot.inside(f: Foot, p: kicad_plot.P) -> kicad_plot.P {
@@ -297,11 +299,14 @@ fn Drawn.turn(mut d: Drawn, about: kicad_plot.P, angle: f64) {
     d.m = kicad_plot.spin_about(d.m, about, angle)
     d.b = kicad_plot.spin_about(d.b, about, angle)
     if d.c is .Some(c) { d.c = .Some(kicad_plot.spin_about(c, about, angle)) }
-    for r in 0..d.rings.len() {
-        for i in 0..d.rings[r].nodes.len() {
-            let n = d.rings[r].nodes[i]
-            d.rings[r].nodes[i] = Node { p: kicad_plot.spin_about(n.p, about, angle), m: kicad_plot.spin_about(n.m, about, angle), e: kicad_plot.spin_about(n.e, about, angle), round: n.round }
-        }
+    for r in 0..d.rings.len() { d.rings[r].spin(about, angle) }
+    for r in 0..d.others.len() { d.others[r].spin(about, angle) }
+}
+
+fn Ring.spin(mut r: Ring, about: kicad_plot.P, angle: f64) {
+    for i in 0..r.nodes.len() {
+        let n = r.nodes[i]
+        r.nodes[i] = Node { p: kicad_plot.spin_about(n.p, about, angle), m: kicad_plot.spin_about(n.m, about, angle), e: kicad_plot.spin_about(n.e, about, angle), round: n.round }
     }
 }
 
@@ -319,6 +324,7 @@ fn Drawn.shift(mut d: Drawn, by: kicad_plot.P) {
     d.a = plus(d.a, by); d.m = plus(d.m, by); d.b = plus(d.b, by)
     if d.c is .Some(c) { d.c = .Some(plus(c, by)) }
     for r in 0..d.rings.len() { d.rings[r].shift(by) }
+    for r in 0..d.others.len() { d.others[r].shift(by) }
 }
 
 fn Ring.shift(mut r: Ring, by: kicad_plot.P) {

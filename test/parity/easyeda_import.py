@@ -99,6 +99,74 @@ z('nested', ('in.zip', inner.getvalue()))
 f('mapped', BOX); open(D + 'mapped.map', 'w').write('{"TopLayer": "F.Cu"}'); MAPS['mapped'] = D + 'mapped.map'
 
 
+# What is odd about a file: a record with a word too few or another one, lists and words of another kind. SWEEP=1 has them, ONLY picks by name.
+RECORDS = {
+    'track': 'TRACK~1~1~GND~4010 3010 4050 3010 4060 3020~a~0', 'line': 'TRACK~1~3~~4010 3010 4050 3010~a~0', 'circle': 'CIRCLE~4040~3080~5~0~1~c2~0~~GND', 'rect': 'RECT~4040~3100~10~5~1~r2~0~1~none~~GND~',
+    'arc': 'ARC~1~1~GND~M 4010 3020 A 10 10 0 0 1 4020 3030~~a~0', 'dim': 'DIMENSION~3~M 4010 3010 L 4050 3010 M 4010 3005 L 4010 3015~d~6~0~~1', 'region': f'SOLIDREGION~1~GND~{REGION}~solid~r~~~~0', 'cutout': f'SOLIDREGION~11~~{REGION}~npth~r~~~~0',
+    'pour': pour(4010, fills='[["M 4011 3011 L 4029 3011 L 4029 3029 L 4011 3029 Z"]]'), 'text': 'TEXT~L~4010~3020~0.6~30~0~3~~4.5~Words~M 0 0~~t~', 'via': 'VIA~4020~3070~2.4~GND~0.6~v1~0', 'hole': 'HOLE~4040~3070~1.4764~h1~0',
+    'pad': pad('OVAL', 4060, 3065, 8, 4, 11, 'B', '4', '1', length='3', rot=15), 'flat': pad('RECT', 4060, 3065, 8, 4, 1, 'B'), 'shaped': pad('POLYGON', 4060, 3065, 8, 4, 1, 'B', pts='4056 3063 4064 3063 4064 3067 4056 3067', rot=30)}
+ODD_WORDS = ['', 'x', '-5', '0', '7', '11', '1e9', '-1e9', '1e400', 'nan', ' 2 ', '4020 3000']
+PATHS = ['', ' ', 'M', 'Z', 'M 4010 3010', 'M 4010 3010 Z', 'M 4010 3010 L 4030 3010', 'M 4010 3010 L 4030 3010 Z', 'L 4010 3010 4030 3010 4030 3030 Z', '4010 3010 4030 3010 4030 3030', 'M 4010 3010 L 4030 3010 4030 3030', 'M 4010 3010 L 4030 3010 4030', 'M 4010 3010 L 4030 3010 L 4030 3030 Z Z',
+    'M 4010 3010 L 4030 3010 L 4030 3030 Z L 4040 3010 4050 3020 4060 3060', 'M 4010 3010 A 10 10 0 0 1 4030 3010 Z', 'M 4010 3010 A 10 10 0 0 1 4030 3010 A 10 10 0 0 1 4010 3010', 'M 4010 3010 A 10 10 0 1 0 4030 3010 10 10 0 1 0 4010 3010 Z', 'A 10 10 0 0 1 4030 3010', 'M 4010 3010 A 10 10 0 0 1 4010 3010 Z', 'M 4010 3010 A 0 0 0 0 1 4030 3010',
+    'M 4010 3010 A 10 10 0 0 1 4030', 'M 4010 3010 C 4015 3000 4025 3000 4030 3010', 'M 4010 3010 C 4015 3000 4025 3000 4030 3010 Z', 'M 4010 3010 C 4015 3000', 'M 4010 3010 L 4030 3010 L 4030 3030 L 4010 3030 Z M 4050 3010 L 4070 3010 L 4070 3030 Z', 'M 4010 3010 H 4030 V 3030 Z', 'm 4010 3010 l 4030 3010 4030 3030 z', 'M 4010,3010,L,4030,3010 4030,3030Z',
+    'M 1e9 3010 L 4030 3010 L 4030 3030 Z', 'M 99999999 3010 L 4030 3010 L 4030 3030 Z', 'M -5 -5 L 5 -5 L 5 5 Z', 'M 1.2.3 3010 L 4030 3010', 'M 4010 3010 L 4010 3010 L 4010 3010 Z', 'M 4010 3010 L 4030 3030 L 4030 3010 L 4010 3030 Z', REGION, ROUND, CURVE]
+ODD = []
+def odd(name, shapes, **more): ODD.append((f'odd_{name}', json.dumps(doc(shapes, **more))))
+for kind, r in RECORDS.items():
+    w = r.split('~')
+    for inside in (False, True):
+        put = lambda row: BOX + ([lib(4060, 3055, 30, [row])] if inside else [row])
+        tag = f'{kind}{"_in" * inside}'
+        for i in range(1, len(w)):
+            for k, x in enumerate(ODD_WORDS): odd(f'{tag}_{i}_{k}', put('~'.join(w[:i] + [x] + w[i + 1:])))
+            odd(f'{tag}_cut{i}', put('~'.join(w[:i])))
+        odd(f'{tag}_more', put(r + '~1~2~3~4~5~6~7'))
+        at = {'arc': 4, 'dim': 2, 'region': 3, 'cutout': 3, 'pour': 4, 'track': 4, 'shaped': 10}.get(kind)
+        if at:
+            for k, x in enumerate(PATHS): odd(f'{tag}_path{k}', put('~'.join(w[:at] + [x] + w[at + 1:])))
+        if kind == 'pour':
+            for k, x in enumerate([[], [[]], {}, 5, '5', None, 'M 1 1', [5], [None], [True], ['M 4011 3011 L 4029 3011 L 4029 3029 Z'], [{}], [{'a': REGION}], {'a': [REGION]}, [[5]], [[None]], [['']], [['M']], [['M 4011 3011']], [['M 4011 3011 L 4029 3011']], [[REGION], 5], [[ROUND]], [[ROUND, CURVE]], [[REGION, REGION]], [[REGION + ' ' + ROUND]], [[[REGION]]]]):
+                odd(f'{tag}_fill{k}', put('~'.join(w[:10] + [json.dumps(x)] + w[11:])))
+NODE = {'gId': 'g', 'nodeName': 'path', 'nodeType': 1, 'layerid': '3', 'attrs': {'d': REGION}}
+MODEL = json.loads(body(4060, 3055).split('~', 1)[1])
+for inside in (False, True):
+    put = lambda *rows: BOX + ([lib(4060, 3055, 30, list(rows))] if inside else list(rows))
+    tag = 'in_' * inside
+    for name, node in [('node', NODE), ('model', MODEL)]:
+        for key in ('nodeType', 'layerid', 'attrs'):
+            odd(f'{tag}{name}_{key}_gone', put('SVGNODE~' + json.dumps({k: v for k, v in node.items() if k != key})))
+            for k, x in enumerate([None, True, 1, 1.9, -3, 2, 0, 1e20, '', '1', 'x', [], [1], {}, {'d': 5}, {'d': None}, {'a': []}, {'a': {}}]): odd(f'{tag}{name}_{key}_{k}', put('SVGNODE~' + json.dumps({**node, key: x})))
+        for k, x in enumerate(['', '5', '[]', '[1]', 'null', '{', '{}', '"x"', '{"nodeType": 1} 5', '\ufeff' + json.dumps(node), json.dumps(node)[:-1], json.dumps(node) + ' ', '{"nodeType": 1, "nodeType": 2, "layerid": "3", "attrs": {}}', "{'a': 1}", '{"a": 01}', '{"a": "\\x"}', '[1, 2', 'nul', '{"a" 1}', '{"a": 1,}', '[,]', '{"a": "b']):
+            odd(f'{tag}{name}_text{k}', put('SVGNODE~' + x))
+    for k, x in enumerate(PATHS): odd(f'{tag}node_path{k}', put('SVGNODE~' + json.dumps({**NODE, 'attrs': {'d': x}})))
+    for key in ['c_etype', 'title', 'uuid', 'c_width', 'c_height', 'c_origin', 'c_rotation', 'z']:
+        for k, x in enumerate([None, '', 'x', '5', '1,2', '1,2,3', ' 4 , 5 ', '4 ,5', '1,,2', 'a,b', '-1,-2,1e9', '1e400', 'a/b\\c:d|e\t"', '${VAR}', 7]): odd(f'{tag}model_{key}_a{k}', put('SVGNODE~' + json.dumps({**MODEL, 'attrs': {a: b for a, b in {**MODEL['attrs'], key: x}.items() if x is not None or a != key}})))
+W = lib(4060, 3055, 30, [pad('RECT', 4058, 3055, 4, 6, 1, 'A')]).split('#@$')
+H = W[0].split('~')
+for i in range(1, 9):
+    for k, x in enumerate(ODD_WORDS + ['package`', 'package`a`package`b', '`x', 'package', 'package`a\tb`x']): odd(f'part_{i}_{k}', BOX + ['#@$'.join(['~'.join(H[:i] + [x] + H[i + 1:])] + W[1:])])
+    odd(f'part_cut{i}', BOX + ['#@$'.join(['~'.join(H[:i])] + W[1:])])
+odd('part_in_part', BOX + [lib(4060, 3055, 30, ['LIB~4070~3055~package`In`~0~~g~1', pad('RECT', 4058, 3055, 4, 6, 1, 'A')])])
+odd('part_lines', BOX + ['\n'.join(W)])
+odd('part_bare', BOX + ['LIB', 'LIB~', 'LIB~1~2', 'LIB~1~2~3'])
+YARD_WORDS = ['${VAR}', '${REFERENCE}', 'a ${REFERENCE} b', '${VALUE}', '${DNP}', '${FOOTPRINT_NAME}', '${LAYER}', '${CURRENT_DATE', '$${X}', '@{1+1}', '${REFERENCE:x}', '${VAR}\\nx', '${ERC_ERROR x}', '${PROJECTNAME}', '${NET_NAME(1)}', '${R9:VALUE}']
+for k, (face, words) in enumerate([(face, words) for face in ('', 'No Such Font') for words in YARD_WORDS]):
+    for layer in (13, 3): odd(f'yard_{k}_{layer}', BOX + [lib(4060, 3055, 90, [pad('RECT', 4058, 3055, 2, 2), f'TEXT~L~4060~3020~0.6~0~0~{layer}~~4.5~{words}~M 0 0~~t~{face}'])])
+for k, rows in enumerate([['1~a'], ['1~a~b~c~d'], ['1~a~b~c~d~e'], ['x~a~b~c~d~e'], ['1~~~~~true'], ['1~a"b~~~~true'], ['21~In~~~~true', '50~In30~~~~true'], ['52~x~~~~true'], ['60~x~~~~true'], ['-1~x~~~~true'], ['1~Top~~~~true', '1~Else~~~~true'], ['1~B.Cu~~~~true', '2~F.Cu~~~~true'], ['3~Silk~~~~true', '12~a\nb~~~~true'],
+        ['21~a~~~~true', '23~b~~~~true', '22~c~~~~true'], ['51~x~~~~true'], [''], [5], [None], 5, None, {}, {'a': '1~a~b~c~d~e'}, 'x', ['32~x~~~~true'], ['47~x~~~~true']]):
+    odd(f'layers_{k}', BOX + ['TRACK~1~21~~4010 3030 4050 3030~a~0'], layers=rows if rows is not None else {'x': None})
+for key in ('x', 'y', 'docType', 'editorVersion', 'title', 'c_para', 'description'):
+    for k, x in enumerate([None, True, 3, '3', 3.9, '3.9', 'x', '', [], {}, {'a': 1}, {'a': 'b'}, 1e10, '1e10', '5x']): odd(f'head_{key}_{k}', BOX, head={key: x})
+for key in ('docType', 'canvas', 'title', 'shape', 'dataStr', 'DRCRULE', 'c_para', 'uuid'):
+    for k, x in enumerate([None, True, 3, '3', 'x', [], {}, [1], ['x'], {'a': 1}, {'Default': 5}, {'Default': {}}, {'Default': {'trackWidth': '5', 'clearance': -5, 'viaHoleD': 1e9, 'viaHoleDiameter': 0}}, {'Default': [1]}, '{"head": 1}']):
+        ODD.append((f'odd_doc_{key}_{k}', json.dumps({**doc(BOX), key: x})))
+for k, x in enumerate([5, [], {}, None, 'x', {'docType': 3}, {'docType': '14'}, {'docType': '4'}, {'docType': 'x3'}, {'docType': '03'}, {'docType': ' 3'}, {'docType': '3 '}]): ODD.append((f'odd_heads_{k}', json.dumps({**doc(BOX), 'head': x})))
+for k in ('layers', 'shape', 'head'): ODD.append((f'odd_no_{k}', json.dumps({a: b for a, b in doc(BOX).items() if a != k})))
+for k, t in enumerate(['\ufeff' + B, B + ' x', B[:-1], B.replace('"3"', '"\\u0033"'), B.replace('"head"', '"head": {}, "head"', 1), B.replace('TRACK', '\\u0054RACK'), B.replace('~o1~', '~\\ud800~'), B.replace('~o1~', '~\x01~'), ' \n' + B, B.replace('"3000"', '3000.'), B.replace('"3000"', '1e999'), '[' * 300 + ']' * 300]):
+    ODD.append((f'odd_json_{k}', t))
+if os.environ.get('SWEEP'):
+    for n, t in ODD: open(f'{D}{n}.json', 'w').write(t)
+
 def load(cli, file, side):
     n = os.path.basename(file).rsplit('.', 1)[0]; d = f'{ROOT}/{side}/{n}'; os.makedirs(d, exist_ok=True)
     r = subprocess.run([cli, 'pcb', 'import', file, '-o', f'{side}/{n}/{n}.kicad_pcb', '--report-format', 'json', '--report-file', f'{side}/{n}/r.json'] + (['--layer-map', MAPS[n]] if n in MAPS else []),
@@ -110,14 +178,21 @@ def one(file):
     n = os.path.basename(file)
     ours, theirs = load(CLI, file, 'ours'), load(KICAD, file, 'kicad')
     if deferred(ours[0], ours[1]): return n, f'left to KiCad ({theirs[0]}) {theirs[1].splitlines()[-1][:110] if theirs[1].strip() else ""}'
+    # Where KiCad comes to a crash there is nothing to compare with.
+    if theirs[0] < 0 and ours[0] in (0, 3): return n, 'same, where KiCad crashes'
     if ours[:3] != theirs[:3]: return n, f'DIFFERS: {ours[0]} {ours[1]!r}\n  KiCad: {theirs[0]} {theirs[1]!r}'
     if ours[0]: return n, 'same'
+    # Of a pad shape without a point KiCad leaves out the opening words, and then can't read its own file. Put them back.
+    folder = os.path.dirname(theirs[3])
+    for p in [theirs[3]] + [os.path.join(a, x) for a, _, c in os.walk(folder) for x in c if x.endswith('.kicad_mod')]:
+        text = open(p, encoding='utf-8').read(); whole = re.sub(r'\(primitives\s+\(width', '(primitives (gr_poly (pts) (width', text)
+        if whole != text: open(p, 'w', encoding='utf-8').write(whole)
     out = subprocess.run([sys.executable, HERE + '/import_diff.py', ours[3], theirs[3]], capture_output=True, text=True).stdout.strip()
     return n, 'same' if out == 'same' else 'DIFFERS\n' + out[:1500]
 
-files = GIVEN or [D + f for f in sorted(os.listdir(D)) if not f.endswith('.map')]
+files = GIVEN or [D + f for f in sorted(os.listdir(D)) if not f.endswith('.map') and re.search(os.environ.get('ONLY', ''), f)]
 with ThreadPoolExecutor(int(os.environ.get('P', '3'))) as pool: rows = list(pool.map(one, files))
 for n, r in rows: print(f'{n}: {r}')
-same = sum(r == 'same' for _, r in rows); left = sum(r.startswith('left') for _, r in rows)
+same = sum(r.startswith('same') for _, r in rows); left = sum(r.startswith('left') for _, r in rows)
 print(f'{same} of {len(rows)} the same, {left} left to KiCad')
 sys.exit(same + left != len(rows))

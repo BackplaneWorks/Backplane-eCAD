@@ -603,7 +603,7 @@ fn es_lib_axes(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree { es_transform(t,pt(0,0)
 /// The shapes of a document, none when it names none.
 fn es_shapes(doc: std.json.Value) -> Vec<str> fails { Broken } {
     if doc.get_view("shape").is_none() { return [] }
-    easy_texts(doc, "shape")?
+    easy_texts(easy_at(doc, "shape")?) catch { _ => fail broken("") }
 }
 
 fn es_page(mut d: SchDesign, shapes: [str], file: str, path: str, mut heard: EsHeard) fails { Broken } {

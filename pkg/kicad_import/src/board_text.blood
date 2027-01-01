@@ -104,7 +104,11 @@ fn Sheet.drawing(mut s: Sheet, d: Drawn, f: Option<Foot>, part: bool, nets: [str
         .Box => s.put("(${kind}_rect (start ${mm2(a)}) (end ${mm2(e)})${if d.rim > 0 { " (radius ${mm(d.rim)})" } else { "" }}"),
         .Circle => s.put("(${kind}_circle (center ${mm2(a)}) (end ${mm2(e)})"),
         .Arc => s.put("(${kind}_arc (start ${mm2(a)}) (mid ${mm2(m)}) (end ${mm2(e)})"),
-        .Poly => { s.put("(${kind}_poly"); if !d.rings.is_empty() { s.points(d.rings[0], f) } }
+        .Poly => {
+            s.put("(${kind}_poly")
+            // KiCad has no points for a pad's shape of less than three.
+            if part && !d.rings.is_empty() && d.rings[0].points().len() < 3 { s.put("(pts)") } else if !d.rings.is_empty() { s.points(d.rings[0], f) }
+        }
         .Curve => {
             let c2 = d.c ?? d.b
             if f is .Some(o) { if !o.own_frame { c2 = o.inside(c2) } }
@@ -405,6 +409,8 @@ fn Sheet.zone(mut s: Sheet, z: Zone, f: Option<Foot>, on: Layers, nets: [str], i
         if z.as_drawn && !z.rings.is_empty() { for k in list { s.put("(filled_polygon (layer ${quoted(layer_text(k))})${if z.net == 0 { "(island yes)" } else { "" }}"); s.points(z.rings[0], .None); s.put(")") } }
         for k in layers.list() {
             if z.fill_at(k) is .Some(n) {
+                for r in z.inked { s.put("(filled_polygon (layer ${quoted(layer_text(k))})${if z.net == 0 { "(island yes)" } else { "" }}"); s.points(r, .None); s.put(")") }
+                if !z.inked.is_empty() { continue }
                 for p in z.fills[n].1.polys { if !p.is_empty() { s.put("(filled_polygon (layer ${quoted(layer_text(k))})${if z.net == 0 { "(island yes)" } else { "" }}"); s.points(rebent(p[0], z.rounds), .None); s.put(")") } }
             }
         }

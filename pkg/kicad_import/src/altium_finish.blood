@@ -227,6 +227,7 @@ fn Words.shift(mut w: Words, by: kicad_plot.P) { w.at = plus(w.at, by) }
 fn Zone.shift(mut z: Zone, by: kicad_plot.P) {
     for i in 0..z.rings.len() { z.rings[i].shift(by) }
     for i in 0..z.fills.len() { z.fills[i].1.place(0.0, by) }
+    for i in 0..z.inked.len() { z.inked[i].shift(by) }
     for i in 0..z.rounds.len() { let n = z.rounds[i]; z.rounds[i] = Node { p: plus(n.p, by), m: plus(n.m, by), e: plus(n.e, by), round: n.round } }
 }
 
