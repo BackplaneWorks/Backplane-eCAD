@@ -114,3 +114,129 @@ test "a request that cannot be served changes nothing" {
         assert !import_items(r).error.is_empty() && std.sys.Fs.read_text("/p/D.kicad_sym")?.ends_with("(symbol \"A\"")
     }
 }
+
+test "a library keeps its format and the bytes of what is not touched" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/p")?
+        assert add("symbol", "D", "D.kicad_sym").code == "LCS_OK"
+        let was = "(kicad_symbol_lib (version 20231120)\r\n  (generator some_tool)\r\n  (symbol \"Gone\" (in_bom yes) (on_board yes))\r\n  (symbol \"Keep\"   (in_bom yes)\r\n (on_board yes))\r\n)\r\n"
+        std.sys.write_text("/p/D.kicad_sym", was)?
+        let r = ask("symbol", "D")
+        r.names = ["Gone"]
+        let deleted = delete_items(r)
+        assert deleted.error == "" && deleted.items[0].status == "LIS_DELETED"
+        assert std.sys.Fs.read_text("/p/D.kicad_sym")? == was.replace("\r\n  (symbol \"Gone\" (in_bom yes) (on_board yes))", "")
+
+        // A symbol that fits comes in the library's words; one that does not changes no byte.
+        std.sys.write_text("/p/D.kicad_sym", was)?
+        r.names = []
+        r.source_text = "(kicad_symbol_lib (version 20261130) (generator \"x\") (symbol \"Fits\" (power global) (exclude_from_sim no) (in_bom yes) (on_board yes)))"
+        let put = import_items(r)
+        assert put.error == "" && put.items[0].status == "LIS_SAVED"
+        let now = std.sys.Fs.read_text("/p/D.kicad_sym")?
+        assert now.starts_with(was[0..was.len() - 5]) && now.contains("(power)") && now.contains("(version 20231120)") && now.ends_with(")\r\n")
+        r.source_text = "(kicad_symbol_lib (version 20261130) (generator \"x\") (symbol \"Round\" (in_bom yes) (symbol \"Round_0_1\" (ellipse (center 0 0) (major_radius 2) (minor_radius 1) (rotation_angle 0)))))"
+        for dry in [true, false] {
+            r.dry_run = dry
+            let no = import_items(r)
+            assert no.error == "" && no.items[0].status == "LIS_FAILED" && no.items[0].message.contains("ellipse")
+            assert std.sys.Fs.read_text("/p/D.kicad_sym")? == now
+        }
+    }
+}
+
+test "each file of a folder keeps its own format" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/p")?
+        let two = "(kicad_symbol_lib (version 20241209) (generator \"x\")\n\t(symbol \"M1\" (in_bom yes))\n\t(symbol \"M2\" (in_bom yes))\n)\n"
+        let one = "(kicad_symbol_lib (version 20231120) (generator \"x\")\n\t(symbol \"A\" (in_bom yes))\n)\n"
+        std.sys.Fs.make_dir_all("/p/F.kicad_symdir")?
+        std.sys.write_text("/p/F.kicad_symdir/M.kicad_sym", two)?
+        std.sys.write_text("/p/F.kicad_symdir/A.kicad_sym", one)?
+        assert add("symbol", "F", "F.kicad_symdir").code == "LCS_OK"
+        let r = ask("symbol", "F")
+        r.names = ["M1"]
+        assert delete_items(r).items[0].status == "LIS_DELETED"
+        assert std.sys.Fs.read_text("/p/F.kicad_symdir/M.kicad_sym")? == two.replace("\n\t(symbol \"M1\" (in_bom yes))", "")
+        r.names = []
+        r.source_text = "(kicad_symbol_lib (version 20231120) (generator \"x\") (symbol \"New\" (in_bom yes)))"
+        assert import_items(r).items[0].status == "LIS_SAVED"
+        assert std.sys.Fs.read_text("/p/F.kicad_symdir/New.kicad_sym")?.contains("(version 20241209)")
+        assert std.sys.Fs.read_text("/p/F.kicad_symdir/A.kicad_sym")? == one
+    }
+}
+
+// Each symbol of a request has its own answer: one that is refused leaves no trace, and does not hold back the others.
+test "a refused symbol leaves the others of its request alone" {
+    let fits = "(symbol \"Fits\" (in_bom yes) (on_board yes))"
+    let round = "(symbol \"Round\" (in_bom yes) (symbol \"Round_0_1\" (ellipse (center 0 0) (major_radius 2) (minor_radius 1) (rotation_angle 0))))"
+    let was = "(kicad_symbol_lib (version 20231120) (generator \"x\")\n\t(symbol \"A\" (in_bom yes))\n)\n"
+    let single: Vec<str> = []
+    for names in ["Fits", "Fits Round", "Round Fits"] {
+        for folder in [false, true] {
+            provide { std.sys.MemFs } {
+                std.sys.Fs.make_dir_all("/p")?
+                if folder { std.sys.Fs.make_dir_all("/p/D.kicad_symdir")? }
+                let file = if folder { "/p/D.kicad_symdir/A.kicad_sym" } else { "/p/D.kicad_sym" }
+                std.sys.write_text(file, was)?
+                assert add("symbol", "D", if folder { "D.kicad_symdir" } else { "D.kicad_sym" }).code == "LCS_OK"
+                let r = ask("symbol", "D")
+                r.source_text = "(kicad_symbol_lib (version 20261130) (generator \"x\") $fits $round)"
+                for n in names.split(" ") { r.names.push(n.clone()) }
+                let out = import_items(r)
+                assert out.error == "" && out.items.len() == r.names.len()
+                for i in out.items { assert i.status == (if i.name == "Fits" { "LIS_SAVED" } else { "LIS_FAILED" }) }
+                let now = std.sys.Fs.read_text(if folder { "/p/D.kicad_symdir/Fits.kicad_sym" } else { file.clone() })?
+                assert now.contains("\"Fits\"") && !now.contains("Round")
+                if folder {
+                    assert std.sys.Fs.read_text(file)? == was
+                    assert !std.sys.Fs.exists("/p/D.kicad_symdir/Round.kicad_sym")?
+                }
+                // The same bytes as without the refused one.
+                if r.names.len() == 1 { single.push(now) } else { assert now == single[if folder { 1u64 } else { 0u64 }] }
+            }
+        }
+    }
+}
+
+test "a write that fails names the files written before it" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p/D.kicad_symdir")?
+        assert add("symbol", "D", "D.kicad_symdir").code == "LCS_OK"
+        let first = "(kicad_symbol_lib (version 20241209) (generator \"x\")\n\t(symbol \"A\" (in_bom yes))\n\t(symbol \"B\" (in_bom yes))\n)\n"
+        let second = first.replace("\"A\"", "\"Kid\" (extends \"A\")").replace("\"B\"", "\"C\"")
+        std.sys.write_text("/p/D.kicad_symdir/one.kicad_sym", first)?
+        std.sys.write_text("/p/D.kicad_symdir/two.kicad_sym", second)?
+        // A folder where the new text goes first.
+        std.sys.Fs.make_dir_all("/p/D.kicad_symdir/two.kicad_sym.part")?
+        let r = ask("symbol", "D")
+        r.names = ["A"]
+        let out = delete_items(r)
+        assert out.items.is_empty() && out.error == "cannot write '/p/D.kicad_symdir/two.kicad_sym'; already changed: /p/D.kicad_symdir/one.kicad_sym"
+        assert std.sys.Fs.read_text("/p/D.kicad_symdir/two.kicad_sym")? == second
+        assert !std.sys.Fs.read_text("/p/D.kicad_symdir/one.kicad_sym")?.contains("\"A\"")
+    }
+}
+
+test "a symbol that KiCad writes and cannot read is refused in every format" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p")?
+        assert add("symbol", "D", "D.kicad_sym").code == "LCS_OK"
+        let line = "(stroke (width 0) (type default)) (fill (type none)) (custom_property \"a\" \"b\")"
+        for version in ["20231120", "20261130"] {
+            let was = "(kicad_symbol_lib (version $version) (generator \"x\")\n\t(symbol \"A\" (in_bom yes))\n)\n"
+            std.sys.write_text("/p/D.kicad_sym", was)?
+            let r = ask("symbol", "D")
+            for shape in ["(polyline (pts (xy 0 0) (xy 1 1)) $line)", "(rectangle (start 0 0) (end 1 1) $line)"] {
+                r.source_text = "(kicad_symbol_lib (version 20261130) (generator \"x\") (symbol \"Bad\" (in_bom yes) (symbol \"Bad_0_1\" $shape)))"
+                let out = import_items(r)
+                assert out.items[0].status == "LIS_FAILED" && out.items[0].message.contains("cannot read custom properties on a ")
+                assert std.sys.Fs.read_text("/p/D.kicad_sym")? == was
+            }
+        }
+        // On a circle KiCad does read them.
+        let r = ask("symbol", "D")
+        r.source_text = "(kicad_symbol_lib (version 20261130) (generator \"x\") (symbol \"Good\" (in_bom yes) (symbol \"Good_0_1\" (circle (center 0 0) (radius 1) $line))))"
+        assert import_items(r).items[0].status == "LIS_SAVED"
+    }
+}

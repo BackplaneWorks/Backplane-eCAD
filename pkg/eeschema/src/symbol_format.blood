@@ -42,7 +42,7 @@ pub fn entry(t: kicad_sexpr.Tree) -> Entry {
     Entry { name, parent, body }
 }
 
-fn item_name(id: str) -> str {
+pub fn item_name(id: str) -> str {
     let plain = id.replace("{slash}", "/")
     let at = plain.find(":") catch { NotFound { .. } => { return plain } }
     plain[at + 1..plain.len()].clone()
