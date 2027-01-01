@@ -2324,6 +2324,7 @@ impl Session for Doc {
         Doc::put_sections(self, actor, label, sections)
     }
     fn write_charts(&mut self, actor: &str) -> R<()> {
+        Doc::mend_nets(self, actor)?;
         Doc::write_charts(self, actor)
     }
     fn new_drawing(&self, kind: &str, layer: &str) -> R<(String, String)> {

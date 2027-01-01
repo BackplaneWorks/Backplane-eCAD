@@ -151,3 +151,41 @@ fn an_older_board_gets_no_microvia_stack() {
     }
     fs::remove_dir_all(&folder).unwrap();
 }
+
+/// A board that an earlier version wrote names into has numbers again once it is saved, with and without its list.
+#[test]
+#[ignore = "requires the real Blood library"]
+fn a_board_with_names_among_its_numbers_is_mended_by_saving() {
+    let keep = std::env::var_os("KICAD_TEST_NETS").map(std::path::PathBuf::from);
+    let folder = keep.clone().unwrap_or_else(|| std::env::temp_dir().join(format!("kb-netmend-{}", std::process::id())));
+    fs::create_dir_all(&folder).unwrap();
+    for (form, table, gnd) in [("one", r#"(net 0 "") (net 7 "GND")"#, 7), ("none", "", 1)] {
+        let file = folder.join(format!("20241229-mended-{form}.kicad_pcb"));
+        fs::write(&file, format!(
+            r#"(kicad_pcb (version 20241229) (generator "pcbnew") (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user)) (setup (pad_to_mask_clearance 0)) {table}
+            (footprint "a:b" (layer "F.Cu") (uuid "11111111-0000-4000-8000-000000000001") (at 40 50) (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net "GND") (uuid "11111111-0000-4000-8000-000000000002")))
+            (segment (start 40 50) (end 45 50) (width 0.2) (layer "F.Cu") (net "GND") (uuid "11111111-0000-4000-8000-000000000003"))
+            (via (at 45 50) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "GND") (uuid "11111111-0000-4000-8000-000000000004"))
+            (gr_text "(net \"GND\")" (at 10 10) (layer "F.Cu") (uuid "11111111-0000-4000-8000-000000000005") (effects (font (size 1 1) (thickness 0.15)))))"#
+        )).unwrap();
+        let mut doc = Document::open(&file).unwrap();
+        let before = doc.text().unwrap();
+        doc.save().unwrap();
+        let text = fs::read_to_string(&file).unwrap();
+        let board = parse(&text).unwrap();
+        for n in board.all("segment").chain(board.all("via")) {
+            assert_eq!(n.get("net").unwrap().compact(), format!("(net {gnd})"));
+        }
+        assert_eq!(board.at(&["footprint", "pad", "net"]).unwrap().compact(), format!(r#"(net {gnd} "GND")"#));
+        assert_eq!(board.all("net").filter(|n| n.arg(1) == "GND").count(), 1, "{text}");
+        assert!(board.get("gr_text").unwrap().arg(0).contains("GND"));
+        // Saving once more changes nothing, and it is one step.
+        doc.save().unwrap();
+        assert!(fs::read_to_string(&file).unwrap() == text);
+        doc.undo().unwrap();
+        assert!(doc.text().unwrap() == before);
+    }
+    if keep.is_none() {
+        fs::remove_dir_all(&folder).unwrap();
+    }
+}

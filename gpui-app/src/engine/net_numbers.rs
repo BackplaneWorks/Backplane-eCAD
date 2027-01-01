@@ -3,6 +3,7 @@
 //! `net_name` on zones. The editor says every net by name. What it writes to such a board gets
 //! the numbers here, in the one place all edits go through, and a net the board does not have yet
 //! joins the list in the same undo step.
+use super::board_edits::Batch;
 use super::sections::section_id;
 use super::*;
 use crate::editors::sexpr::{self, Sexpr, atom, list, quote};
@@ -108,6 +109,28 @@ impl Doc {
         };
         lines.extend(codes.added.iter().map(|(code, name)| list("net", [atom(&code.to_string()), quote(name)]).compact()));
         Ok(Some((section_id(ADDED)?, format!("({ADDED} {})", lines.join("\n\t")))))
+    }
+
+    /// Earlier versions wrote nets by name into such a board, and the `KiCad` it is for does not open it any more.
+    /// Gives them their numbers, as one step of its own.
+    pub(super) fn mend_nets(&mut self, actor: &str) -> R<()> {
+        if self.kind != KB_DOC_BOARD || !(1..super::fill::NAMED_NETS_SINCE).contains(&self.file_version()?) {
+            return Ok(());
+        }
+        if !self.render()?.windows(6).any(|w| w == b"(net \"") {
+            return Ok(());
+        }
+        let mut batch = Batch::default();
+        for t in self.items.clone().into_iter().filter(|t| t.parent == KB_NONE && t.uuid_hi | t.uuid_lo != 0) {
+            let n = self.expression(t)?;
+            if any_named(&n) {
+                batch.put.push(n);
+            }
+        }
+        if batch.put.is_empty() {
+            return Ok(());
+        }
+        self.commit_batch(actor, "Number nets", batch).map(|_| ())
     }
 }
 
