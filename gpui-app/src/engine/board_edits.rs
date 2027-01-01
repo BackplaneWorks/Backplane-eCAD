@@ -434,7 +434,15 @@ pub(super) fn flip_footprint_with(fp: &mut Sexpr, x: f64, copper: usize, board_v
     } else {
         map_angle(fp, half);
     }
+    // A point goes along but keeps its layer.
+    let kept: Vec<_> = fp.all("point").map(|p| p.get("layer").cloned()).collect();
     flip_layers(fp, copper);
+    let points = fp.items_mut().iter_mut().filter(|c| c.key() == "point");
+    for (point, layer) in points.zip(kept) {
+        if let Some(layer) = layer {
+            point.set(layer);
+        }
+    }
     let up = |p: XY| [p[0], -p[1]];
     for c in fp.items_mut().iter_mut().filter(|c| !c.items().is_empty()) {
         match c.key().to_string().as_str() {
@@ -464,18 +472,16 @@ pub(super) fn flip_footprint_with(fp: &mut Sexpr, x: f64, copper: usize, board_v
             }
             "fp_text_box" => {
                 map_points(c, &up);
-                let mut new_angle = 0.;
-                if let Some(a) = c.get_mut("angle") {
-                    new_angle = -a.num(0).unwrap_or(0.);
-                    let v = turned(new_angle);
-                    a.items_mut()[1] = v;
+                // Unlike a text, a box is read from the other side: a half turn more.
+                let angle = half(c.get("angle").and_then(|a| a.num(0)).unwrap_or(0.)).rem_euclid(360.);
+                c.items_mut().retain(|c| c.key() != "angle");
+                if angle != 0. {
+                    let before = c.items().iter().position(|n| n.key() == "layer").unwrap_or(c.items().len());
+                    c.items_mut().insert(before, list("angle", [num(angle)]));
                 }
                 flip_text(c);
-                if keeps_upright_flip(c, new_angle) {
-                    c.items_mut().retain(|c| c.key() != "render_cache");
-                } else if let Some(rc) = c.get_mut("render_cache") {
-                    update_render_cache_angle(rc, |a| -a);
-                }
+                // The letters are drawn anew.
+                c.items_mut().retain(|c| c.key() != "render_cache");
             }
             "barcode" => plates::flip(c),
             // Moved already. Its text goes round with the footprint. KiCad 17.4 turns the height of a horizontal
@@ -2281,19 +2287,13 @@ pub(super) fn set_footprint_angle_with(fp: &mut Sexpr, angle: f64, board_version
     }
     for c in fp.items_mut().iter_mut().filter(|c| matches!(c.key(), "pad" | "property" | "fp_text" | "fp_text_box")) {
         if c.key() == "fp_text_box" {
-            let new_angle = if let Some(a) = c.get_mut("angle") {
-                let next = a.num(0).unwrap_or(0.) + by;
-                a.items_mut()[1] = turned(next);
-                next
-            } else {
-                by
-            };
-            if keeps_upright_flip(c, new_angle) || origin.is_none() {
-                c.items_mut().retain(|c| c.key() != "render_cache");
-            } else if let (Some(origin), Some(rc)) = (origin, c.get_mut("render_cache")) {
-                let rot = rotate_ccw(origin, by);
-                map_render_cache(rc, &rot);
-                update_render_cache_angle(rc, |a| a + by);
+            // Its angle is that in the footprint, which stays; its saved letters lie on the board.
+            match (origin, c.get_mut("render_cache")) {
+                (Some(origin), Some(rc)) => {
+                    map_render_cache(rc, &rotate_ccw(origin, by));
+                    update_render_cache_angle(rc, |a| a + by);
+                }
+                _ => c.items_mut().retain(|c| c.key() != "render_cache"),
             }
             continue;
         }
