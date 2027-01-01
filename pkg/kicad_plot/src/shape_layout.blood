@@ -1,0 +1,634 @@
+/// The tables that change and place letters, GSUB and GPOS (hb-ot-layout-gsubgpos.hh and OT/Shaping of HarfBuzz 12.3.2, Old MIT
+/// license).
+namespace kicad_plot
+
+/// A lookup of the plan: which letters it is for, and what it sees of the characters that only tell how to write.
+@derive(Copy)
+struct Use { index: u64, mask: u64, zwnj: bool, zwj: bool, per_syllable: bool, random: bool }
+
+/// How letters are told: by number (0), by class (1, `at` is the table) or as one of a list (2, `at` is what the places count from).
+@derive(Copy)
+struct Kin { how: u64, at: u64 }
+
+struct Shaping {
+    /// The table, and the one with the kinds of letters or 0.
+    base: u64
+    kinds: u64
+    places: bool
+    scale: i64
+    mask: u64 = 0
+    flags: u64 = 0
+    zwnj: bool = true
+    zwj: bool = true
+    per_syllable: bool = false
+    depth: u64 = 0
+    last_base: i64 = -1
+    last_until: u64 = 0
+    spots: Vec<i64> = []
+    hung: bool = false
+    failed: bool = false
+    random: bool = false
+    dice: u64 = 1
+    /// Letters of rules that are made up, at places from OWN_LIST on.
+    own: Vec<u64> = []
+}
+
+const OWN_LIST: u64 = 0x1000000000
+
+const MAX_DEPTH: u64 = 64
+const MAX_CONTEXT: u64 = 64
+
+/// The numbers that HarfBuzz doesn't believe of certain versions of fonts: the lengths of GDEF, GSUB and GPOS.
+priv const BAD_KINDS: [(u64, u64, u64); 40] = [(442u64, 2874u64, 42038u64), (430, 2874, 40662), (442, 2874, 39116), (430, 2874, 39374), (490, 3046, 41638), (478, 3046, 41902), (898, 12554, 46470), (910, 12566, 47732), (928, 23298, 59332), (940, 23310, 60732), (964, 23836, 60072), (976, 23832, 61456), (994, 24474, 60336), (1006, 24470, 61740), (1006, 24576, 61346), (1018, 24572, 62828), (1006, 24576, 61352), (1018, 24572, 62834), (832, 7324, 47162), (844, 7302, 45474), (180, 13054, 7254), (192, 12638, 7254), (192, 12690, 7254), (188, 248, 3852), (188, 264, 3426), (1058, 47032, 11818), (1046, 47030, 12600), (1058, 71796, 16770), (1046, 71790, 17862), (1046, 71788, 17112), (1058, 71794, 17514), (1330, 109904, 57938), (1330, 109904, 58972), (1004, 59092, 14836), (588, 5078, 14418), (588, 5078, 14238), (894, 17162, 33960), (894, 17154, 34472), (816, 7868, 17052), (816, 7868, 17138)]
+
+/// Where the kinds of a font's letters are, or 0.
+fn FontFile.kinds_at(f: FontFile) -> u64 {
+    let (gdef, size) = f.table("GDEF")
+    if gdef == 0 || f.u16(gdef) != 1 || f.u16(gdef + 4) == 0 { return 0 }
+    let (one, two) = (f.table("GSUB").1, f.table("GPOS").1)
+    for b in BAD_KINDS { if b.0 == size && b.1 == one && b.2 == two { return 0 } }
+    gdef + f.u16(gdef + 4)
+}
+
+fn Shaping.props_of(l: Shaping, f: FontFile, g: u64) -> u64 {
+    if l.kinds == 0 { return 0 }
+    match f.class_of(l.kinds, g) {
+        1 => IS_BASE, 2 => IS_LIGATURE
+        3 => {
+            let gdef = l.gdef(f)
+            let marks = f.u16(gdef + 10)
+            IS_MARK | (if marks == 0 { 0 } else { f.class_of(gdef + marks, g) << 8 })
+        }
+        _ => 0,
+    }
+}
+
+fn Shaping.gdef(l: Shaping, f: FontFile) -> u64 { let (at, _) = f.table("GDEF"); at }
+
+fn Shaping.in_mark_set(l: Shaping, f: FontFile, set: u64, g: u64) -> bool {
+    let gdef = l.gdef(f)
+    if gdef == 0 || f.u32(gdef) < 0x10002 || f.u16(gdef + 12) == 0 { return false }
+    let at = gdef + f.u16(gdef + 12)
+    if set >= f.u16(at + 2) { return false }
+    f.covers(at + f.u32(at + 4 + 4 * set), g) is .Some(_)
+}
+
+/// Whether a lookup with these flags sees a letter.
+fn Shaping.sees(l: Shaping, f: FontFile, s: Letter, flags: u64) -> bool {
+    if s.props & flags & 0xE != 0 { return false }
+    if s.props & IS_MARK == 0 { return true }
+    if flags & 0x10 != 0 { return l.in_mark_set(f, flags >> 16, s.g) }
+    if flags & 0xFF00 != 0 { return flags & 0xFF00 == s.props & 0xFF00 }
+    true
+}
+
+/// 0: passed over; 1: passed over unless it is the one that is looked for; 2: not passed over.
+fn Shaping.passes(l: Shaping, f: FontFile, s: Letter, flags: u64, context: bool) -> u64 {
+    if !l.sees(f, s, flags) { return 0 }
+    if s.mute && (l.places || context && l.zwnj || s.c != 0x200C) && (context || l.zwj || s.c != 0x200D) && (l.places || !s.hidden) { 1 } else { 2 }
+}
+
+fn Shaping.fits(l: Shaping, f: FontFile, k: Kin, value: u64, g: u64) -> bool {
+    match k.how { 0 => g == value, 1 => f.class_of(k.at, g) == value, _ => f.covers(k.at + value, g) is .Some(_) }
+}
+
+/// The next letter that counts, from `i` on; none when it doesn't fit `k` or there is none.
+fn Shaping.ahead(l: Shaping, f: FontFile, r: LetterRow, i: u64, context: bool, syllable: u64, k: Option<(Kin, u64)>) -> Option<u64> {
+    for j in i + 1..r.at.len() {
+        let way = l.passes(f, r.at[j], l.flags, context)
+        if way == 0 { continue }
+        let s = r.at[j]
+        let able = (context || s.mask & l.mask != 0) && !(!l.places && l.per_syllable && syllable != 0 && syllable != s.syllable)
+        if k is .Some(want) { if able && l.fits(f, want.0, want.1, s.g) { return .Some(j) } } else if able && way == 2 { return .Some(j) }
+        if way == 2 { return .None }
+    }
+    .None
+}
+
+fn Shaping.behind(l: Shaping, f: FontFile, r: LetterRow, i: u64, context: bool, flags: u64, k: Option<(Kin, u64)>) -> Option<u64> {
+    let j = i
+    while j > 0 {
+        j -= 1
+        let s = r.back(j)
+        let way = l.passes(f, s, flags, context)
+        if way == 0 { continue }
+        let syllable = if r.i < r.at.len() { r.at[r.i].syllable } else { 0 }
+        let able = (context || s.mask & l.mask != 0) && !(!l.places && l.per_syllable && syllable != 0 && syllable != s.syllable)
+        if k is .Some(want) { if able && l.fits(f, want.0, want.1, s.g) { return .Some(j) } } else if able && way == 2 { return .Some(j) }
+        if way == 2 { return .None }
+    }
+    .None
+}
+
+/// match_input: the letters after the one in hand, `count` with that one. Answers where they end and how many parts they have.
+fn Shaping.told(l: Shaping, f: FontFile, at: u64) -> u64 { if at >= OWN_LIST { l.own[(at - OWN_LIST) / 2] } else { f.u16(at) } }
+
+fn Shaping.match_input(mut l: Shaping, f: FontFile, r: LetterRow, count: u64, list: u64, k: Kin) -> Option<(u64, u64)> {
+    if count == 0 || count > MAX_CONTEXT { return .None }
+    let first = r.at[r.i].clone()
+    let spots: Vec<i64> = [r.i.to_i64()]
+    let parts = first.pieces()
+    let (at, base_seen) = (r.i, 0u64)
+    for n in 1..count {
+        at = l.ahead(f, r, at, false, first.syllable, .Some((k, l.told(f, list + 2 * (n - 1)))))?
+        spots.push(at.to_i64())
+        let s = r.at[at]
+        if first.tie != 0 && first.part != 0 {
+            if first.tie != s.tie || first.part != s.part {
+                // Only marks of different parts of a ligature that the lookup doesn't see may join.
+                if base_seen == 0 {
+                    let (j, found) = (r.behind(), false)
+                    while j > 0 && r.back(j - 1).tie == first.tie {
+                        j -= 1
+                        if r.back(j).part == 0 { found = true; break }
+                    }
+                    base_seen = if found && l.passes(f, r.back(j), l.flags, false) == 0 { 2 } else { 1 }
+                }
+                if base_seen == 1 { return .None }
+            }
+        } else if s.tie != 0 && s.part != 0 && s.tie != first.tie { return .None }
+        parts += s.pieces()
+    }
+    l.spots = move spots
+    .Some((at + 1, parts))
+}
+
+fn Shaping.match_behind(l: Shaping, f: FontFile, r: LetterRow, count: u64, list: u64, k: Kin) -> bool {
+    let at = r.behind()
+    for n in 0..count { at = l.behind(f, r, at, true, l.flags, .Some((k, f.u16(list + 2 * n)))) ?? return false }
+    true
+}
+
+fn Shaping.match_ahead(l: Shaping, f: FontFile, r: LetterRow, count: u64, list: u64, k: Kin, from: u64) -> bool {
+    let at = from - 1
+    for n in 0..count { at = l.ahead(f, r, at, true, if r.i < r.at.len() { r.at[r.i].syllable } else { 0 }, .Some((k, f.u16(list + 2 * n)))) ?? return false }
+    true
+}
+
+/// apply_lookup: what a rule does to the letters it matched.
+fn Shaping.follow(mut l: Shaping, f: FontFile, mut r: LetterRow, count: u64, records: u64, n: u64, matched: u64) {
+    let count = count
+    let spots = l.spots.clone()
+    let shift = r.behind().to_i64() - r.i.to_i64()
+    for j in 0..spots.len() { spots[j] += shift }
+    let end = matched.to_i64() + shift
+    for i in 0..n {
+        let k = f.u16(records + 4 * i)
+        if k >= count { continue }
+        let was = r.total().to_i64()
+        if spots[k] >= was { continue }
+        r.move_to(spots[k].to_u64())
+        if r.steps > 100000 { break }
+        r.steps += 1
+        if l.depth >= MAX_DEPTH { l.failed = true; break }
+        let (flags, kept) = (l.flags, l.spots.clone())
+        l.depth += 1
+        let done = l.lookup(f, mut r, f.u16(records + 4 * i + 2))
+        l.depth -= 1
+        l.flags = flags
+        l.spots = move kept
+        if !done { continue }
+        let delta = r.total().to_i64() - was
+        if delta == 0 { continue }
+        end += delta
+        if end < spots[k] { delta += spots[k] - end; end = spots[k] }
+        let next = k + 1
+        if delta > 0 {
+            if delta.to_u64() + count > MAX_CONTEXT { break }
+            let fresh: Vec<i64> = []
+            for j in 0..next { fresh.push(spots[j]) }
+            for j in 0..delta.to_u64() { fresh.push(spots[k] + 1 + j.to_i64()) }
+            for j in next..count { fresh.push(spots[j] + delta) }
+            count += delta.to_u64()
+            spots = move fresh
+        } else {
+            delta = std.num.max(delta, next.to_i64() - count.to_i64())
+            let gone = (-delta).to_u64()
+            let fresh: Vec<i64> = []
+            for j in 0..next { fresh.push(spots[j]) }
+            for j in next + gone..count { fresh.push(spots[j] + delta) }
+            count -= gone
+            spots = move fresh
+        }
+    }
+    r.move_to(std.num.max(0i64, end).to_u64())
+}
+
+/// The rules of a context for the letter in hand: `set` holds places of rules.
+fn Shaping.rules(mut l: Shaping, f: FontFile, mut r: LetterRow, set: u64, chain: bool, ways: [Kin; 3]) -> bool {
+    for n in 0..f.u16(set) {
+        let p = set + f.u16(set + 2 + 2 * n)
+        let (back, nb) = (p + 2, if chain { f.u16(p) } else { 0 })
+        if chain { p += 2 + 2 * nb }
+        let count = f.u16(p)
+        let (list, rest) = if chain { (p + 2, p + 2 + 2 * (if count > 0 { count - 1 } else { 0 })) } else { (p + 4, p + 4 + 2 * (if count > 0 { count - 1 } else { 0 })) }
+        let (ahead, na) = (rest + 2, if chain { f.u16(rest) } else { 0 })
+        let records = if chain { rest + 2 + 2 * na } else { rest }
+        let uses = if chain { f.u16(records) } else { f.u16(p + 2) }
+        if l.match_input(f, r, count, list, ways[1]) is .Some(m) {
+            if chain && !(l.match_ahead(f, r, na, ahead, ways[2], m.0) && l.match_behind(f, r, nb, back, ways[0])) { continue }
+            l.follow(f, mut r, count, if chain { records + 2 } else { records }, uses, m.0)
+            return true
+        }
+    }
+    false
+}
+
+fn Shaping.context(mut l: Shaping, f: FontFile, mut r: LetterRow, at: u64, chain: bool) -> bool {
+    let g = r.at[r.i].g
+    let form = f.u16(at)
+    if form == 1 || form == 2 {
+        let k = f.covers(at + f.u16(at + 2), g) ?? return false
+        let letter = Kin { how: 0, at: 0 }
+        let (ways, sets) = ([letter, letter, letter], at + 4)
+        if form == 2 {
+            let own = if chain { at + f.u16(at + 6) } else { at + f.u16(at + 4) }
+            k = f.class_of(own, g)
+            ways = if chain { [Kin { how: 1, at: at + f.u16(at + 4) }, Kin { how: 1, at: own }, Kin { how: 1, at: at + f.u16(at + 8) }] } else { [Kin { how: 1, at: own }, Kin { how: 1, at: own }, Kin { how: 1, at: own }] }
+            sets = if chain { at + 10 } else { at + 6 }
+        }
+        if k >= f.u16(sets) || f.u16(sets + 2 + 2 * k) == 0 { return false }
+        return l.rules(f, mut r, at + f.u16(sets + 2 + 2 * k), chain, ways)
+    }
+    if form != 3 { return false }
+    let listed = Kin { how: 2, at }
+    if !chain {
+        let n = f.u16(at + 2)
+        if n == 0 || f.covers(at + f.u16(at + 6), g) is .None { return false }
+        let m = l.match_input(f, r, n, at + 8, listed) ?? return false
+        l.follow(f, mut r, n, at + 6 + 2 * n, f.u16(at + 4), m.0)
+        return true
+    }
+    let nb = f.u16(at + 2)
+    let p = at + 4 + 2 * nb
+    let n = f.u16(p)
+    if n == 0 || f.covers(at + f.u16(p + 2), g) is .None { return false }
+    let q = p + 2 + 2 * n
+    let na = f.u16(q)
+    let m = l.match_input(f, r, n, p + 4, listed) ?? return false
+    if !(l.match_ahead(f, r, na, q + 2, listed, m.0) && l.match_behind(f, r, nb, at + 4, listed)) { return false }
+    l.follow(f, mut r, n, q + 4 + 2 * na, f.u16(q + 2 + 2 * na), m.0)
+    true
+}
+
+/// Puts another letter in the place of the one in hand. `guess` is its kind when the font doesn't tell those apart.
+fn Shaping.become(mut l: Shaping, f: FontFile, mut r: LetterRow, g: u64, guess: u64, joined: bool, split: bool) {
+    let p = r.at[r.i].props | WAS_CHANGED
+    if joined { p = (p | WAS_JOINED) & ~WAS_SPLIT }
+    if split { p |= WAS_SPLIT }
+    if l.kinds != 0 { p = p & 0x70 | l.props_of(f, g) } else if guess != 0 { p = p & 0x70 | guess }
+    r.at[r.i].props = p
+    r.at[r.i].g = g
+}
+
+fn Shaping.ligate(mut l: Shaping, f: FontFile, mut r: LetterRow, count: u64, end: u64, g: u64, parts: u64) {
+    r.merge(r.i, end)
+    let spots = l.spots.clone()
+    let (base, marks) = (r.at[spots[0].to_u64()].props & IS_BASE != 0, r.at[spots[0].to_u64()].is_mark())
+    for k in 1..count { if !r.at[spots[k].to_u64()].is_mark() { base = false; marks = false; break } }
+    let real = !base && !marks
+    let tie = if real { r.new_tie() } else { 0 }
+    let (last_tie, last_parts) = (r.at[r.i].tie, r.at[r.i].pieces())
+    let so_far = last_parts
+    if real {
+        r.at[r.i].tie = tie; r.at[r.i].part = 0; r.at[r.i].parts = parts
+        if r.at[r.i].kind == KIND_MARK { r.at[r.i].kind = KIND_LETTER }
+    }
+    l.become(f, mut r, g, if real { IS_LIGATURE } else { 0 }, true, false)
+    r.next()
+    for k in 1..count {
+        while r.i < spots[k].to_u64() {
+            if real {
+                let own = r.at[r.i].part
+                if own == 0 { own = last_parts }
+                r.at[r.i].tie = tie; r.at[r.i].part = so_far - last_parts + std.num.min(own, last_parts); r.at[r.i].parts = 0
+            }
+            r.next()
+        }
+        last_tie = r.at[r.i].tie
+        last_parts = r.at[r.i].pieces()
+        so_far += last_parts
+        r.i += 1
+    }
+    if !marks && last_tie != 0 {
+        for k in r.i..r.at.len() {
+            if r.at[k].tie != last_tie || r.at[k].part == 0 { break }
+            r.at[k].part = so_far - last_parts + std.num.min(r.at[k].part, last_parts)
+            r.at[k].tie = tie
+            r.at[k].parts = 0
+        }
+    }
+}
+
+fn Shaping.change(mut l: Shaping, f: FontFile, mut r: LetterRow, kind: u64, at: u64) -> bool {
+    let g = r.at[r.i].g
+    if kind == 8 { return l.change_back(f, mut r, at) }
+    let k = f.covers(at + f.u16(at + 2), g) ?? return false
+    if kind == 1 {
+        if f.u16(at) == 1 { l.become(f, mut r, (g + f.u16(at + 4)) & 0xFFFF, 0, false, false) } else if f.u16(at) == 2 && k < f.u16(at + 4) { l.become(f, mut r, f.u16(at + 6 + 2 * k), 0, false, false) } else { return false }
+        r.next()
+        return true
+    }
+    if f.u16(at) != 1 || k >= f.u16(at + 4) { return false }
+    let set = at + f.u16(at + 6 + 2 * k)
+    let n = f.u16(set)
+    if kind == 2 {
+        if n == 1 { l.become(f, mut r, f.u16(set + 2), 0, false, false); r.next(); return true }
+        if n == 0 { r.drop_one(); return true }
+        let was = r.at[r.i].clone()
+        let guess = if was.props & IS_LIGATURE != 0 { IS_BASE } else { 0 }
+        for j in 0..n {
+            if was.tie == 0 { r.at[r.i].part = j & 15; r.at[r.i].parts = 0 }
+            l.become(f, mut r, f.u16(set + 2 + 2 * j), guess, false, true)
+            r.out.push(r.at[r.i].clone())
+        }
+        r.i += 1
+        return true
+    }
+    if kind == 3 {
+        if n == 0 { return false }
+        let (shift, which) = (0u64, 0u64)
+        while l.mask >> shift & 1 == 0 && shift < 63 { shift += 1 }
+        which = (r.at[r.i].mask & l.mask) >> shift
+        if which == 255 && l.random {
+            l.dice = l.dice * 48271 % 2147483647
+            which = l.dice % n + 1
+        }
+        if which > n || which == 0 { return false }
+        l.become(f, mut r, f.u16(set + 2 * which), 0, false, false)
+        r.next()
+        return true
+    }
+    if kind != 4 { return false }
+    for j in 0..n {
+        let p = set + f.u16(set + 2 + 2 * j)
+        let count = f.u16(p + 2)
+        if count == 1 { l.become(f, mut r, f.u16(p), 0, false, false); r.next(); return true }
+        if l.match_input(f, r, count, p + 4, Kin { how: 0, at: 0 }) is .Some(m) {
+            l.ligate(f, mut r, count, m.0, f.u16(p), m.1)
+            return true
+        }
+    }
+    false
+}
+
+/// A single letter by its neighbours, for a line that is gone through from its end.
+fn Shaping.change_back(mut l: Shaping, f: FontFile, mut r: LetterRow, at: u64) -> bool {
+    if l.depth != 0 { return false }
+    let k = f.covers(at + f.u16(at + 2), r.at[r.i].g) ?? return false
+    let nb = f.u16(at + 4)
+    let na = f.u16(at + 6 + 2 * nb)
+    let list = at + 8 + 2 * nb + 2 * na
+    if k >= f.u16(list) { return false }
+    let way = Kin { how: 2, at }
+    if !(l.match_behind(f, r, nb, at + 6, way) && l.match_ahead(f, r, na, at + 8 + 2 * nb, way, r.i + 1)) { return false }
+    l.become(f, mut r, f.u16(list + 2 + 2 * k), 0, false, false)
+    true
+}
+
+fn Shaping.shift(mut l: Shaping, f: FontFile, mut s: Letter, kind: u64, at: u64, home: u64) {
+    let p = at
+    for bit in 0..8 {
+        if (kind >> bit) & 1 == 0 { continue }
+        let by: i64 = 0
+        if bit < 4 { by = em_scaled(f.i16(p), l.scale, f.upem) } else if f.u16(p) != 0 {
+            by = l.moved(f, home + f.u16(p))
+        }
+        match bit & 3 { 0 => { s.right += by }, 1 => { s.up += by }, 2 => { s.wide += by }, _ => {} }
+        p += 2
+    }
+}
+
+/// How far a point of a variable font moves, in 26.6 pixels.
+fn Shaping.moved(l: Shaping, f: FontFile, at: u64) -> i64 { half_up((f.place_delta(at) ?? 0.0).to_f32() * (l.scale.to_f32() / f.upem.to_f32())) }
+
+fn Shaping.anchor(l: Shaping, f: FontFile, at: u64) -> (f32, f32) {
+    let k = l.scale.to_f32() / f.upem.to_f32()
+    let (x, y) = (f.i16(at + 2).to_f32() * k, f.i16(at + 4).to_f32() * k)
+    if f.u16(at) == 3 {
+        if f.u16(at + 6) != 0 { x += l.moved(f, at + f.u16(at + 6)).to_f32() }
+        if f.u16(at + 8) != 0 { y += l.moved(f, at + f.u16(at + 8)).to_f32() }
+    }
+    (x, y)
+}
+
+/// HarfBuzz rounds halves up.
+fn half_up(v: f32) -> i64 { std.f64.floor((v + 0.5f32).to_f64()).to_i64() }
+
+/// Hangs the mark in hand on the letter at `on`, of row `row` in the table at `rows`.
+fn Shaping.hang(mut l: Shaping, f: FontFile, mut r: LetterRow, marks: u64, mark: u64, rows: u64, row: u64, classes: u64, on: u64) -> bool {
+    if mark >= f.u16(marks) || row >= f.u16(rows) { return false }
+    let class = f.u16(marks + 2 + 4 * mark)
+    if class >= classes { return false }
+    let hook = f.u16(rows + 2 + 2 * (row * classes + class))
+    if hook == 0 { return false }
+    let (mx, my) = l.anchor(f, marks + f.u16(marks + 4 + 4 * mark))
+    let (bx, by) = l.anchor(f, rows + hook)
+    r.at[r.i].chain = on.to_i64() - r.i.to_i64()
+    r.at[r.i].hang = 1
+    r.at[r.i].right = half_up(bx - mx)
+    r.at[r.i].up = half_up(by - my)
+    l.hung = true
+    r.i += 1
+    true
+}
+
+fn first_of_split(r: LetterRow, i: u64) -> bool {
+    let s = r.at[i]
+    if s.props & WAS_SPLIT == 0 || s.part == 0 || i == 0 { return true }
+    let b = r.at[i - 1]
+    b.is_mark() || b.props & WAS_SPLIT == 0 || s.tie != b.tie || s.part != b.part + 1
+}
+
+fn Shaping.place_mark(mut l: Shaping, f: FontFile, mut r: LetterRow, kind: u64, at: u64) -> bool {
+    let mark = f.covers(at + f.u16(at + 2), r.at[r.i].g) ?? return false
+    let (bases, classes, marks, rows) = (at + f.u16(at + 4), f.u16(at + 6), at + f.u16(at + 8), at + f.u16(at + 10))
+    if kind == 6 {
+        let j = l.behind(f, r, r.i, false, l.flags & ~0xEu64, .None) ?? return false
+        if !r.at[j].is_mark() { return false }
+        let (a, b) = (r.at[r.i].clone(), r.at[j].clone())
+        if !(if a.tie == b.tie { a.tie == 0 || a.part == b.part } else { a.tie > 0 && a.part == 0 || b.tie > 0 && b.part == 0 }) { return false }
+        let row = f.covers(bases, b.g) ?? return false
+        return l.hang(f, mut r, marks, mark, rows, row, classes, j)
+    }
+    if l.last_until > r.i { l.last_until = 0; l.last_base = -1 }
+    let j = r.i
+    while j > l.last_until {
+        j -= 1
+        let s = r.at[j]
+        if l.passes(f, s, 8, false) != 2 || s.mask & l.mask == 0 { continue }
+        if kind == 4 && !first_of_split(r, j) && f.covers(bases, s.g) is .None { continue }
+        l.last_base = j.to_i64()
+        break
+    }
+    l.last_until = r.i
+    if l.last_base < 0 { return false }
+    let on = l.last_base.to_u64()
+    let row = f.covers(bases, r.at[on].g) ?? return false
+    if kind == 4 { return l.hang(f, mut r, marks, mark, rows, row, classes, on) }
+    if row >= f.u16(rows) { return false }
+    let own = rows + f.u16(rows + 2 + 2 * row)
+    let parts = f.u16(own)
+    if parts == 0 { return false }
+    let (s, b) = (r.at[r.i].clone(), r.at[on].clone())
+    let part = if b.tie != 0 && b.tie == s.tie && s.part > 0 { std.num.min(parts, s.part) - 1 } else { parts - 1 }
+    l.hang(f, mut r, marks, mark, own, part, classes, on)
+}
+
+fn Shaping.join_chain(mut l: Shaping, f: FontFile, mut r: LetterRow, at: u64) -> bool {
+    let cover = at + f.u16(at + 2)
+    let own = f.covers(cover, r.at[r.i].g) ?? return false
+    let entry = f.u16(at + 6 + 4 * own)
+    if own >= f.u16(at + 4) || entry == 0 { return false }
+    let i = l.behind(f, r, r.i, false, l.flags, .None) ?? return false
+    let k = f.covers(cover, r.at[i].g) ?? return false
+    let leave = f.u16(at + 8 + 4 * k)
+    if k >= f.u16(at + 4) || leave == 0 { return false }
+    let j = r.i
+    let (ox, oy) = l.anchor(f, at + leave)
+    let (ex, ey) = l.anchor(f, at + entry)
+    if r.leftward {
+        let d = half_up(ox) + r.at[i].right
+        r.at[i].wide -= d
+        r.at[i].right -= d
+        r.at[j].wide = half_up(ex) + r.at[j].right
+    } else {
+        r.at[i].wide = half_up(ox) + r.at[i].right
+        let d = half_up(ex) + r.at[j].right
+        r.at[j].wide -= d
+        r.at[j].right -= d
+    }
+    let (child, parent, up) = (i, j, half_up(ey - oy))
+    if l.flags & 1 == 0 { child = j; parent = i; up = -up }
+    reverse_chain(mut r, child, parent)
+    r.at[child].chain = parent.to_i64() - child.to_i64()
+    r.at[child].hang = 2
+    r.at[child].up = up
+    if r.at[parent].chain == -r.at[child].chain { r.at[parent].chain = 0; r.at[parent].up = 0 }
+    l.hung = true
+    r.i += 1
+    true
+}
+
+/// Turns the links of an older chain round, so that all of it hangs on its new parent.
+fn reverse_chain(mut r: LetterRow, i: u64, parent: u64) {
+    let (at, chain, hang) = (i, r.at[i].chain, r.at[i].hang)
+    if chain == 0 || hang != 2 { return }
+    r.at[i].chain = 0
+    let j = (at.to_i64() + chain).to_u64()
+    if j == parent { return }
+    reverse_chain(mut r, j, parent)
+    r.at[j].up = -r.at[i].up
+    r.at[j].chain = -chain
+    r.at[j].hang = hang
+}
+
+fn Shaping.place(mut l: Shaping, f: FontFile, mut r: LetterRow, kind: u64, at: u64) -> bool {
+    if kind == 3 { return l.join_chain(f, mut r, at) }
+    if kind >= 4 && kind <= 6 { return l.place_mark(f, mut r, kind, at) }
+    let k = f.covers(at + f.u16(at + 2), r.at[r.i].g) ?? return false
+    let v = f.u16(at + 4)
+    if kind == 1 {
+        if f.u16(at) == 2 && k >= f.u16(at + 6) { return false }
+        let s = r.at[r.i].clone()
+        l.shift(f, mut s, v, if f.u16(at) == 1 { at + 6 } else { at + 8 + 2 * k * bits_of(v) }, at)
+        r.at[r.i] = move s
+        r.i += 1
+        return true
+    }
+    if kind != 2 { return false }
+    let w = f.u16(at + 6)
+    let (nv, nw) = (bits_of(v), bits_of(w))
+    let j = l.ahead(f, r, r.i, false, 0, .None) ?? return false
+    let p: u64 = 0
+    let home = at
+    if f.u16(at) == 1 {
+        if k >= f.u16(at + 8) { return false }
+        home = at + f.u16(at + 10 + 2 * k)
+        let (lo, hi, step) = (0u64, f.u16(home), 2 * (1 + nv + nw))
+        while lo < hi {
+            let m = (lo + hi) / 2
+            let g = f.u16(home + 2 + m * step)
+            if g == r.at[j].g { p = home + 4 + m * step; break }
+            if g < r.at[j].g { lo = m + 1 } else { hi = m }
+        }
+        if p == 0 { return false }
+    } else if f.u16(at) == 2 {
+        let (a, b) = (f.class_of(at + f.u16(at + 8), r.at[r.i].g), f.class_of(at + f.u16(at + 10), r.at[j].g))
+        if a >= f.u16(at + 12) || b >= f.u16(at + 14) { return false }
+        p = at + 16 + 2 * (nv + nw) * (a * f.u16(at + 14) + b)
+    } else { return false }
+    let (s, t) = (r.at[r.i].clone(), r.at[j].clone())
+    l.shift(f, mut s, v, p, home)
+    l.shift(f, mut t, w, p + 2 * nv, home)
+    r.at[r.i] = move s
+    r.at[j] = move t
+    r.i = if nw > 0 { j + 1 } else { j }
+    true
+}
+
+fn Shaping.lookup_at(l: Shaping, f: FontFile, which: u64) -> u64 {
+    let list = l.base + f.u16(l.base + 8)
+    if which >= f.u16(list) { 0 } else { list + f.u16(list + 2 + 2 * which) }
+}
+
+fn Shaping.flags_of(l: Shaping, f: FontFile, at: u64) -> u64 {
+    let v = f.u16(at + 2)
+    if v & 0x10 != 0 { v | f.u16(at + 6 + 2 * f.u16(at + 4)) << 16 } else { v }
+}
+
+/// Applies a lookup to the letter in hand.
+fn Shaping.lookup(mut l: Shaping, f: FontFile, mut r: LetterRow, which: u64) -> bool {
+    let at = l.lookup_at(f, which)
+    if at == 0 || r.i >= r.at.len() { return false }
+    l.flags = l.flags_of(f, at)
+    for n in 0..f.u16(at + 4) {
+        let sub = at + f.u16(at + 6 + 2 * n)
+        let kind = f.u16(at)
+        if kind == if l.places { 9 } else { 7 } { kind = f.u16(sub + 2); sub += f.u32(sub + 4) }
+        let done = if l.places { if kind == 7 || kind == 8 { l.context(f, mut r, sub, kind == 8) } else { l.place(f, mut r, kind, sub) } } else if kind == 5 || kind == 6 { l.context(f, mut r, sub, kind == 6) } else { l.change(f, mut r, kind, sub) }
+        if done { return true }
+    }
+    false
+}
+
+/// Applies a lookup to the whole line.
+fn Shaping.run(mut l: Shaping, f: FontFile, mut r: LetterRow, u: Use) {
+    let at = l.lookup_at(f, u.index)
+    if at == 0 || r.at.is_empty() { return }
+    l.mask = u.mask; l.zwnj = u.zwnj; l.zwj = u.zwj; l.per_syllable = u.per_syllable; l.random = u.random
+    l.last_base = -1; l.last_until = 0
+    let flags = l.flags_of(f, at)
+    let kind = f.u16(at)
+    if kind == 7 && !l.places && f.u16(at + 4) > 0 { kind = f.u16(at + f.u16(at + 6) + 2) }
+    if kind == 8 && !l.places {
+        r.i = r.at.len()
+        while r.i > 0 {
+            r.i -= 1
+            if r.at[r.i].mask & l.mask != 0 && l.sees(f, r.at[r.i], flags) { l.lookup(f, mut r, u.index) }
+        }
+        return
+    }
+    if l.places { r.i = 0 } else { r.start() }
+    while r.i < r.at.len() {
+        let done = r.at[r.i].mask & l.mask != 0 && l.sees(f, r.at[r.i], flags) && l.lookup(f, mut r, u.index)
+        if !done { r.next() }
+        r.steps += 1
+        if r.steps > 1000000 { l.failed = true; break }
+    }
+    if !l.places { r.finish() }
+}
+
+/// What hangs on a letter goes along with it.
+fn settle(mut r: LetterRow, i: u64, depth: u64) {
+    let (chain, hang) = (r.at[i].chain, r.at[i].hang)
+    r.at[i].chain = 0
+    let to = i.to_i64() + chain
+    if to < 0 || to >= r.at.len().to_i64() || depth == 0 { return }
+    let j = to.to_u64()
+    if r.at[j].chain != 0 { settle(mut r, j, depth - 1) }
+    r.at[i].up += r.at[j].up
+    if hang == 2 { return }
+    r.at[i].right += r.at[j].right
+    if j < i { if r.leftward { for k in j + 1..i + 1 { r.at[i].right += r.at[k].wide } } else { for k in j..i { r.at[i].right -= r.at[k].wide } } }
+}

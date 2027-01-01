@@ -1,0 +1,325 @@
+/// A line of text made into letters, from the characters to their places (hb-ot-shape.cc and hb-ot-shape-fallback.cc of HarfBuzz
+/// 12.3.2, Old MIT license).
+namespace kicad_plot
+
+/// A line whose letters are chosen. When `by_boxes`, its accents are still to be put by the sizes of the letters.
+struct ShapedLine { row: LetterRow, plan: ShapePlan, by_boxes: bool, pull_back: bool, asked: i64, scale: i64, loose: bool }
+
+fn Letter.is_mute(s: Letter) -> bool { s.mute && s.props & WAS_CHANGED == 0 }
+
+/// The advance of a letter in 26.6 pixels.
+fn FontFile.step_of(f: FontFile, g: u64, asked: i64, loose: bool) -> i64 {
+    if f.moves_widths() && !loose { f.named_advance(g, asked) } else { single_of(single_of(mul_div(f.width_of(g).0, asked, 64)) + 512) >> 10 }
+}
+
+/// Marks what belongs to the letter before: accents, skin colours, the second of a flag, what a joiner adds.
+fn note_clusters(mut r: LetterRow) {
+    let i: u64 = 0
+    while i < r.at.len() {
+        let (c, k) = (r.at[i].c, r.at[i].kind)
+        if c >= 0x1F3FB && c <= 0x1F3FF || c == 0xFF9E || c == 0xFF9F || c >= 0xE0020 && c <= 0xE007F { r.at[i].goes_on = true } else if c >= 0x1F1E6 && c <= 0x1F1FF && i > 0 {
+            let b = r.at[i - 1].c
+            if b >= 0x1F1E6 && b <= 0x1F1FF && !r.at[i - 1].goes_on { r.at[i].goes_on = true }
+        } else if c == 0x200D {
+            r.at[i].goes_on = true
+            if i + 1 < r.at.len() { if run_with(PICTURE_RUNS, 12, r.at[i + 1].c) is .Some(_) { i += 1; r.at[i].goes_on = true } }
+        }
+        i += 1
+    }
+    let start: u64 = 0
+    for k in 1..r.at.len() + 1 { if k == r.at.len() || !r.at[k].goes_on { r.merge(start, k); start = k } }
+}
+
+fn ShapePlan.mask_fractions(p: ShapePlan, mut r: LetterRow) {
+    let (frac, numr, dnom) = (p.mask_of("frac"), p.mask_of("numr"), p.mask_of("dnom"))
+    if frac == 0 && (numr == 0 || dnom == 0) { return }
+    let (before, after) = if r.leftward { (frac | dnom, numr | frac) } else { (numr | frac, frac | dnom) }
+    let i: u64 = 0
+    while i < r.at.len() {
+        if r.at[i].c == 0x2044 {
+            let (a, b) = (i, i + 1)
+            while a > 0 && r.at[a - 1].kind == KIND_DIGIT { a -= 1 }
+            while b < r.at.len() && r.at[b].kind == KIND_DIGIT { b += 1 }
+            if a < i && b > i + 1 {
+                for k in a..i { r.at[k].mask |= before }
+                r.at[i].mask |= frac
+                for k in i + 1..b { r.at[k].mask |= after }
+                i = b - 1
+            }
+        }
+        i += 1
+    }
+}
+
+/// Where an accent belongs when its own class doesn't tell.
+fn place_class(c: u64, class: u64) -> u64 {
+    if class >= 200 { return class }
+    if c & ~0xFFu64 == 0xE00 {
+        if class == 0 {
+            if c == 0xE31 || c >= 0xE34 && c <= 0xE37 || c == 0xE47 || c >= 0xE4C && c <= 0xE4E { return 232 }
+            if c == 0xEB1 || c >= 0xEB4 && c <= 0xEB7 || c == 0xEBB || c == 0xECC || c == 0xECD { return 230 }
+            return if c == 0xEBC { 220 } else { 0 }
+        }
+        if c == 0xE3A { return 222 }
+    }
+    match class {
+        22 | 15 | 16 | 17 | 23 | 18 | 19 | 20 | 21 | 24 | 25 => 220, 13 => 214, 10 => 232, 11 | 14 => 228, 26 => 230
+        28 | 29 | 31 | 32 | 27 | 34 | 35 | 36 => 230, 30 | 33 => 220, 3 => 222, 107 => 232, 118 => 220, 122 => 230, 129 | 131 => 220, 132 => 230, _ => class
+    }
+}
+
+fn FontFile.shape_row(f: FontFile, text: [u64], asked: i64, scale: i64, extra: str, loose: bool, apart: bool) -> ShapedLine fails { Unsupported } {
+    let bad = Unsupported { what: NO_FONT }
+    let script: Option<u64> = .None
+    let r = LetterRow { at: [] }
+    for c in text {
+        if script is .None { script = char_script(c) }
+        r.at.push(glyph_for(c, r.at.len()))
+    }
+    let p = f.plan(script, extra, apart)
+    if p.way > WAY_HEBREW { fail bad }
+    // Apple's own tables.
+    for t in ["morx", "mort", "kerx"] { if f.table(t).0 != 0 { fail bad } }
+    if f.table("trak").0 != 0 && f.table("STAT").0 != 0 { fail bad }
+    r.leftward = p.leftward
+    for i in 0..r.at.len() { r.at[i].mask = p.all }
+    note_clusters(mut r)
+    if p.leftward {
+        let rtlm = p.mask_of("rtlm")
+        for i in 0..r.at.len() {
+            let c = facing_char(r.at[i].c)
+            if c != r.at[i].c && f.glyph_of(c) != 0 { r.at[i].c = c } else { r.at[i].mask |= rtlm }
+        }
+    }
+    let (gsub, _) = f.table("GSUB")
+    let (gpos, _) = f.table("GPOS")
+    let (kern, _) = f.table("kern")
+    let marks_placed = p.mask_of("mark") != 0
+    Normal { way: p.way, marks_placed }.run(f, mut r)
+    p.mask_fractions(mut r)
+    if p.way == WAY_ARABIC { mask_arabic(p, mut r) }
+    let has_gpos = gpos != 0 && f.u16(gpos) != 0 && !(p.way == WAY_HEBREW && p.gpos_script != 0x68656272)
+    let own_kern = if p.feature("kern") is .Some(k) { k.in_gpos is .Some(_) } else { false }
+    let use_kern = (!own_kern || !has_gpos) && kern != 0 && f.u32(kern) != 0
+    let crossing = false
+    if use_kern {
+        // Apple's kind of this table.
+        if f.u16(kern) != 0 { fail bad }
+        let at = kern + 4
+        for _ in 0..f.u16(kern + 2) { if f.u16(at + 4) & 4 != 0 { crossing = true }; at += f.u16(at + 2) }
+    }
+    let pull = !has_gpos && !(use_kern && crossing)
+    if pull { for i in 0..r.at.len() { if r.at[i].kind == KIND_MARK { r.at[i].class = place_class(r.at[i].c, r.at[i].class) } } }
+    let kinds = f.kinds_at()
+    let l = Shaping { base: gsub, kinds, places: false, scale }
+    for i in 0..r.at.len() { r.at[i].props = if kinds != 0 { l.props_of(f, r.at[i].g) } else if r.at[i].kind == KIND_MARK && !r.at[i].mute { IS_MARK } else { IS_BASE } }
+    for stage in 0..p.stages.len() {
+        for u in p.stages[stage] { l.run(f, mut r, u) }
+        match p.acts[stage] {
+            1 => note_stretch(p, mut r)
+            2 => l.arabic_by_chars(f, p, mut r)
+            _ => {}
+        }
+    }
+    for i in 0..r.at.len() { r.at[i].wide = f.step_of(r.at[i].g, asked, loose) }
+    f.widen_spaces(mut r, asked, scale, loose)
+    l.base = gpos
+    l.places = true
+    l.depth = 0
+    if has_gpos { for u in p.places { l.run(f, mut r, u) } }
+    if use_kern { l.kern(f, mut r, kern) }
+    for i in 0..r.at.len() { if r.at[i].is_mark() {
+        if pull && !r.leftward { r.at[i].right -= r.at[i].wide }
+        r.at[i].wide = 0
+    } }
+    for i in 0..r.at.len() { if r.at[i].is_mute() { r.at[i].wide = 0; r.at[i].right = 0 } }
+    if l.hung { for i in 0..r.at.len() { if r.at[i].chain != 0 { settle(mut r, i, MAX_DEPTH) } } }
+    if l.failed { fail bad }
+    ShapedLine { row: move r, plan: move p, by_boxes: pull, pull_back: pull, asked, scale, loose }
+}
+
+/// Gives the blanks that a font doesn't have their widths.
+fn FontFile.widen_spaces(f: FontFile, mut r: LetterRow, asked: i64, scale: i64, loose: bool) {
+    for i in 0..r.at.len() {
+        let n = r.at[i].space
+        if n == 0 || n == 103 || r.at[i].kind != KIND_SPACE || r.at[i].props & WAS_JOINED != 0 { continue }
+        if n <= 16 { r.at[i].wide = (scale + (n / 2).to_i64()) / n.to_i64() } else if n == 18 { r.at[i].wide = scale * 4 / 18 } else if n == 102 { r.at[i].wide = r.at[i].wide / 2 } else {
+            for c in if n == 100 { 0x30u64..0x3A } else { 0x2Eu64..0x2F } { let g = f.glyph_of(c); if g != 0 { r.at[i].wide = f.step_of(g, asked, loose); break } }
+            if n == 101 && f.glyph_of(0x2E) == 0 { let g = f.glyph_of(0x2C); if g != 0 { r.at[i].wide = f.step_of(g, asked, loose) } }
+        }
+    }
+}
+
+/// Kerning from the older table, half on each side of the gap.
+fn Shaping.kern(mut l: Shaping, f: FontFile, mut r: LetterRow, at: u64) {
+    let p = at + 4
+    let crossed = false
+    l.flags = 8
+    l.mask = EVERYWHERE
+    l.zwj = true
+    l.zwnj = true
+    for _ in 0..f.u16(at + 2) {
+        let how = f.u16(p + 4)
+        if how & 1 != 0 && (how >> 8 == 0 || how >> 8 == 2) {
+            let cross = how & 4 != 0
+            if cross && !crossed {
+                crossed = true
+                for i in 0..r.at.len() { r.at[i].hang = 2; r.at[i].chain = if r.leftward { 1 } else { -1 } }
+            }
+            if r.leftward { r.turn() }
+            let i: u64 = 0
+            while i < r.at.len() {
+                if r.at[i].mask & EVERYWHERE == 0 { i += 1; continue }
+                let .Some(j) = l.ahead(f, r, i, false, 0, .None) else { i += 1; continue }
+                let v = l.kern_of(f, p, how >> 8, r.at[i].g, r.at[j].g)
+                if v != 0 {
+                    let by = em_scaled(v, l.scale, f.upem)
+                    if cross { r.at[j].up = by; l.hung = true } else {
+                        r.at[i].wide += by >> 1
+                        r.at[j].wide += by - (by >> 1)
+                        r.at[j].right += by - (by >> 1)
+                    }
+                }
+                i = j
+            }
+            if r.leftward { r.turn() }
+        }
+        p += f.u16(p + 2)
+    }
+}
+
+fn Shaping.kern_of(l: Shaping, f: FontFile, p: u64, kind: u64, a: u64, b: u64) -> i64 {
+    if kind == 2 {
+        let (left, right) = (l.kern_class(f, p + f.u16(p + 8), a), l.kern_class(f, p + f.u16(p + 10), b))
+        let array = f.u16(p + 12)
+        return if left + right < array { 0 } else { f.i16(p + left + right) }
+    }
+    let (lo, hi, want) = (0u64, f.u16(p + 6), a * 65536 + b)
+    while lo < hi {
+        let m = (lo + hi) / 2
+        let at = p + 14 + 6 * m
+        if f.u32(at) == want { return f.i16(at + 4) }
+        if f.u32(at) < want { lo = m + 1 } else { hi = m }
+    }
+    0
+}
+
+fn Shaping.kern_class(l: Shaping, f: FontFile, t: u64, g: u64) -> u64 { let first = f.u16(t); if g >= first && g < first + f.u16(t + 2) { f.u16(t + 4 + 2 * (g - first)) } else { 0 } }
+
+/// How far a letter reaches: its left side, its top, its width and its height, which is below 0.
+@derive(Copy)
+struct LetterBox { x: i64, y: i64, w: i64, h: i64 }
+
+fn ShapedLine.has_marks(s: ShapedLine) -> bool { for c in s.row.at { if c.is_unicode_mark() { return true } }; false }
+
+/// Any letter will do where only the widths are asked for.
+fn box_in(boxes: Map<u64, LetterBox>, sized: bool, g: u64) -> Option<LetterBox> { if !sized { return .Some(LetterBox { x: 0, y: 0, w: 0, h: 0 }) }; if boxes.lookup(g) is .Some(b) { .Some(b) } else { .None } }
+
+/// Puts the accents over and under the letters by their sizes, for fonts that don't tell where they belong.
+fn ShapedLine.place_by_boxes(mut s: ShapedLine, f: FontFile, boxes: Map<u64, LetterBox>, sized: bool) {
+    let (start, n) = (0u64, s.row.at.len())
+    for i in 1..n + 1 {
+        if i < n && (s.row.at[i].is_unicode_mark() || s.row.at[i].hidden || s.row.at[i].is_mute()) { continue }
+        if i - start >= 2 {
+            let k = start
+            while k < i {
+                if s.row.at[k].is_unicode_mark() { k += 1; continue }
+                let j = k + 1
+                while j < i && (s.row.at[j].hidden || s.row.at[j].is_mute() || s.row.at[j].is_unicode_mark()) { j += 1 }
+                s.place_round(f, boxes, sized, k, j)
+                k = j
+            }
+        }
+        start = i
+    }
+}
+
+fn ShapedLine.place_round(mut s: ShapedLine, f: FontFile, boxes: Map<u64, LetterBox>, sized: bool, base: u64, end: u64) {
+    let .Some(own) = box_in(boxes, sized, s.row.at[base].g) else {
+        for i in base + 1..end { if s.row.at[i].kind == KIND_MARK {
+            if s.pull_back && !s.row.leftward { s.row.at[i].right -= s.row.at[i].wide }
+            s.row.at[i].wide = 0
+        } }
+        return
+    }
+    let whole = LetterBox { x: 0, y: own.y + s.row.at[base].up, w: f.step_of(s.row.at[base].g, s.asked, s.loose), h: own.h }
+    let (tie, parts) = (s.row.at[base].tie, s.row.at[base].pieces().to_i64())
+    let x: i64 = if s.row.leftward { 0 } else { -s.row.at[base].wide }
+    let (part, room, last_part, last_class) = (whole, whole, -1i64, 255u64)
+    for i in base + 1..end {
+        let m = s.row.at[i].clone()
+        let class = if m.is_unicode_mark() { m.class } else { 0 }
+        if class == 0 { if s.row.leftward { x += m.wide } else { x -= m.wide }; continue }
+        if parts > 1 {
+            let k = m.part.to_i64() - 1
+            if tie == 0 || tie != m.tie || k >= parts { k = parts - 1 }
+            if last_part != k {
+                last_part = k
+                last_class = 255
+                part = whole
+                part.x += (if s.row.leftward { parts - 1 - k } else { k }) * part.w / parts
+                part.w = part.w / parts
+            }
+        }
+        if last_class != class { last_class = class; room = part }
+        if box_in(boxes, sized, m.g) is .Some(b) {
+            let gap = s.scale / 16
+            let (right, up) = (0i64, 0i64)
+            right = match class {
+                233 | 234 => if s.row.leftward { room.x - b.w / 2 - b.x } else { room.x + room.w - b.w / 2 - b.x }
+                200 | 218 | 228 => room.x - b.x
+                216 | 222 | 232 => room.x + room.w - b.w - b.x
+                _ => room.x + (room.w - b.w) / 2 - b.x,
+            }
+            if (class >= 200 && class <= 202 || class == 218 || class == 220 || class == 222 || class == 233) {
+                if class > 202 { room.h -= gap }
+                up = room.y + room.h - b.y
+                if (gap > 0) == (up > 0) { room.h -= up; up = 0 }
+                room.h += b.h
+            } else if (class >= 228 && class <= 234 || class == 214 || class == 216) {
+                if class > 216 { room.y += gap; room.h -= gap }
+                up = room.y - (b.y + b.h)
+                if (gap > 0) != (up > 0) {
+                    let by = -up / 2
+                    room.y += by
+                    room.h -= by
+                    up += by
+                }
+                room.y -= b.h
+                room.h += b.h
+            }
+            s.row.at[i].right = right
+            s.row.at[i].up = up
+        }
+        s.row.at[i].wide = 0
+        s.row.at[i].right += x
+    }
+}
+
+/// The letters in the order they are drawn in, from the left. Where accents go is right only when `sized`, with the boxes of all letters.
+fn ShapedLine.cells(mut s: ShapedLine, f: FontFile, boxes: Map<u64, LetterBox>, sized: bool) -> Vec<Cell> {
+    if s.by_boxes { s.place_by_boxes(f, boxes, sized) }
+    if s.row.leftward { s.row.turn() }
+    let blank = f.glyph_of(0x20)
+    let kept: Vec<Letter> = []
+    for i in 0..s.row.at.len() {
+        let c = s.row.at[i].clone()
+        if c.is_mute() {
+            if blank == 0 {
+                if i + 1 < s.row.at.len() && s.row.at[i + 1].from == c.from { continue }
+                if !kept.is_empty() {
+                    let was = kept[kept.len() - 1].from
+                    if c.from < was { let k = kept.len(); while k > 0 && kept[k - 1].from == was { kept[k - 1].from = c.from; k -= 1 } }
+                } else if i + 1 < s.row.at.len() { s.row.i = 0; s.row.moving = false; s.row.merge(i, i + 2) }
+                continue
+            }
+            c.g = blank
+        }
+        kept.push(move c)
+    }
+    s.row.at = move kept
+    if s.plan.way == WAY_ARABIC { f.stretch(mut s.row, s.asked, s.loose) }
+    let out: Vec<Cell> = []
+    for c in s.row.at { out.push(Cell { g: c.g, wide: c.wide, tall: c.up, from: c.from, right: c.right }) }
+    out
+}

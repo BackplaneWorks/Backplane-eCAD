@@ -1,4 +1,4 @@
-/// shape_probe LIST: each line of the file LIST is FONT<tab>1433<tab>TEXT. Says for each the letters as number:width, or ? for
+/// shape_probe LIST: each line of the file LIST is FONT<tab>1433<tab>TEXT. Says for each the letters as number:width:right:up:character, or ? for
 /// one that is left to KiCad.
 namespace shape_probe
 
@@ -18,7 +18,7 @@ pub fn main() -> u8 {
                 fonts = one_font(path)
             }
             let said = "?"
-            if !fonts.is_empty() { said = said_of(fonts[0], parts[2]) }
+            if !fonts.is_empty() { said = said_of(mut fonts[0], parts[2]) }
             out.push(said)
             out.push("\n")
         }
@@ -32,7 +32,7 @@ fn one_font(path: str) -> Vec<kicad_plot.SizedFont> needs { std.sys.Fs } {
     [kicad_plot.size_font(d, 1433) catch { _ => return [] }]
 }
 
-fn said_of(f: kicad_plot.SizedFont, text: str) -> str {
+fn said_of(mut f: kicad_plot.SizedFont, text: str) -> str {
     let cells = f.line_cells(text) catch { _ => return "?" }
     let out = ""
     for i in 0..cells.len() { if i > 0 { out.push(" ") }; out.push(cells[i]) }

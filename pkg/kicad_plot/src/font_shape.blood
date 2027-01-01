@@ -5,7 +5,7 @@ namespace kicad_plot
 
 /// A letter of a line, how far to the next in 26.6 pixels, and the first character it stands for.
 @derive(Copy)
-struct Cell { g: u64, wide: i64, tall: i64, from: u64 }
+struct Cell { g: u64, wide: i64, tall: i64, from: u64, right: i64 = 0 }
 
 struct Shaper {
     cells: Vec<Cell>
@@ -510,47 +510,45 @@ fn SizedFont.shape(s: SizedFont, text: str) -> Vec<Cell> fails { Unsupported } {
 fn FontFile.shape_at(f: FontFile, text: str, asked: i64, scale: i64, extra: str, loose: bool) -> Vec<Cell> fails { Unsupported } { f.shape_chars(chars_of(text), asked, scale, extra, loose)? }
 
 /// The same for characters by their numbers. When `apart`, no letters are joined to one by the usual ligatures.
-/// `any` takes more kinds of characters.
-fn FontFile.shape_chars(f: FontFile, text: [u64], asked: i64, scale: i64, extra: str, loose: bool, apart: bool = false, any: bool = false) -> Vec<Cell> fails { Unsupported } {
-    let bad = Unsupported { what: NO_FONT }
-    let script: u64 = 0
-    let cells: Vec<Cell> = []
-    for c in text {
-        // Pictures, control characters and those without a meaning belong to no script and cannot be written another way.
-        let odd = any && (c >= 0xE000 && c < 0xF900 || c == 0xFFFC || c & 0xFFFE == 0xFFFE || c == 0xFFFD || c >= 0xE0000 || c < 0x20 || c >= 0x7F && c < 0xA0 || c >= 0x1F300 && c < 0x1F3FB || c >= 0x1F400 && c < 0x1FB00)
-        let k: u64 = if odd { 0 } else { script_of(c) ?? fail bad }
-        if script == 0 { script = k }
-        let g = f.glyph_of(c)
-        // HarfBuzz tries other ways to write what the font does not have, and then its empty box.
-        if g == 0 && !loose && !odd && !is_whole(c) { fail bad }
-        cells.push(Cell { g, wide: 0, tall: 0, from: cells.len() })
-    }
-    let (liga, clig) = if apart { ("", "") } else { ("liga", "clig") }
-    let (gsub, _) = f.table("GSUB")
-    let (gpos, _) = f.table("GPOS")
-    let (kern, _) = f.table("kern")
-    let (gdef, _) = f.table("GDEF")
-    let kinds = if gdef != 0 && f.u16(gdef + 4) != 0 { gdef + f.u16(gdef + 4) } else { 0 }
-    let r = Shaper { cells: move cells, base: gsub, places: false, flags: 0, kinds, scale, failed: false }
-    if gsub != 0 {
-        r.use_all(f, f.lookups(gsub, script, ["rvrn"]))
-        r.use_all(f, f.lookups(gsub, script, ["ltra", "ltrm", "ccmp", "locl", "rlig", "calt", clig.clone(), liga.clone(), "rclt", "abvm", "blwm", extra.clone()]))
-    }
-    let named = f.moves_widths() && !loose
-    for i in 0..r.cells.len() { r.cells[i].wide = if named { f.named_advance(r.cells[i].g, asked) } else { single_of(single_of(mul_div(f.width_of(r.cells[i].g).0, asked, 64)) + 512) >> 10 } }
-    if gpos != 0 {
-        r.base = gpos
-        r.places = true
-        r.use_all(f, f.lookups(gpos, script, ["kern", "dist", "curs", "calt", clig, liga, "rclt", "ccmp", "locl", "rlig", extra.clone()]))
-    }
-    if kern != 0 && f.lookups(gpos, script, ["kern"]).is_empty() { r.kern(f, kern) }
-    if r.failed { fail bad }
-    r.cells.clone()
+fn FontFile.shape_chars(f: FontFile, text: [u64], asked: i64, scale: i64, extra: str, loose: bool, apart: bool = false) -> Vec<Cell> fails { Unsupported } {
+    let line = f.shape_row(text, asked, scale, extra, loose, apart)?
+    line.cells(f, Map.new(), false)
 }
 
-/// Each letter of a line as its number and its advance, for checks from outside.
-pub fn SizedFont.line_cells(s: SizedFont, text: str) -> Vec<str> fails { Unsupported } {
+/// The same with the places of accents, which take the sizes of the letters in fonts that don't tell where they belong.
+fn SizedFont.shape_placed(mut s: SizedFont, text: [u64], apart: bool = false) -> Vec<Cell> fails { Unsupported } {
+    let line = s.f.shape_row(text, s.asked, (s.asked * s.f.upem + 32768) >> 16, "", false, apart)?
+    let boxes: Map<u64, LetterBox> = Map.new()
+    if line.by_boxes && line.has_marks() {
+        let (hinted, bare, scale) = (s.hinted, s.bare, s.scale)
+        s.scale = s.asked
+        s.hinted = false
+        s.bare = false
+        for c in line.row.at { if boxes.lookup(c.g) is .None { boxes.insert(c.g, s.letter_box(c.g)?) } }
+        s.hinted = hinted
+        s.bare = bare
+        s.scale = scale
+    }
+    line.cells(s.f, boxes, true)
+}
+
+/// How far a letter reaches, as FreeType has it without hints.
+fn SizedFont.letter_box(mut s: SizedFont, g: u64) -> LetterBox fails { Unsupported } {
+    let o = Outline.new()
+    let left: i64 = 0
+    if s.f.cff.is_empty() { left = s.load(g, 0, mut o)?.left } else { o = s.cff_outline(g, true)? }
+    if o.x.is_empty() { return LetterBox { x: 0, y: 0, w: 0, h: 0 } }
+    let (x0, x1, y0, y1) = (o.x[0], o.x[0], o.y[0], o.y[0])
+    for i in 1..o.x.len() {
+        x0 = std.num.min(x0, o.x[i]); x1 = std.num.max(x1, o.x[i])
+        y0 = std.num.min(y0, o.y[i]); y1 = std.num.max(y1, o.y[i])
+    }
+    LetterBox { x: x0 - left, y: y1, w: x1 - x0, h: y0 - y1 }
+}
+
+/// Each letter of a line as its number, its advance, its place and the character it comes from, for checks from outside.
+pub fn SizedFont.line_cells(mut s: SizedFont, text: str) -> Vec<str> fails { Unsupported } {
     let out: Vec<str> = []
-    for c in s.shape(text)? { out.push("${c.g}:${c.wide}") }
+    for c in s.shape_placed(chars_of(text))? { out.push("${c.g}:${c.wide}:${c.right}:${c.tall}:${c.from}") }
     out
 }

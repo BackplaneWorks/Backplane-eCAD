@@ -4,7 +4,7 @@
 shape_text.py PROBE KICAD_LIB_FOLDER [LANGUAGE ...]
 
 PROBE is pkg/shape_probe. The fonts are those of this computer that fontconfig lists for a language. Compared are the letters, their
-order and their widths. FONTS=3 takes so many fonts of each language, LINES=40 so many lines made up of its letters, SEED another choice.
+order, their widths, where they are put and the character each comes from. FONTS=3 takes so many fonts of each language, LINES=40 so many lines made up of its letters, SEED another choice.
 """
 import ctypes as C, os, random, subprocess, sys, tempfile, unicodedata
 
@@ -38,14 +38,19 @@ def theirs(path, lines):
     for text in lines:
         b, n, raw = C.c_void_p(hb.hb_buffer_create()), C.c_uint(), text.encode()
         hb.hb_buffer_add_utf8(b, raw, -1, C.c_uint(0), -1); hb.hb_buffer_guess_segment_properties(b); hb.hb_shape(font, b, None, C.c_uint(0))
+        where = {len(text[:k].encode()): k for k in range(len(text) + 1)}
         info, at = hb.hb_buffer_get_glyph_infos(b, C.byref(n)), hb.hb_buffer_get_glyph_positions(b, C.byref(n))
-        out.append(' '.join(f'{info[i].g}:{at[i].wide}' for i in range(n.value))); hb.hb_buffer_destroy(b)
+        out.append(' '.join(f'{info[i].g}:{at[i].wide}:{at[i].right}:{at[i].up}:{where[info[i].cluster]}' for i in range(n.value))); hb.hb_buffer_destroy(b)
     return out
+
+
+# What tells how to write its neighbours, and signs of no script.
+ODD = [0x200C, 0x200D, 0x34F, 0xFE0F, 0xFE00, 0x2044, 0x20, 0xA0, 0x2003, 0x2009, 0x202F, 0x2011, 0xAD, 0x28, 0x29, 0x31, 0x32, 0x661, 0x301, 0x323, 0x25CC, 0x2D, 0x41, 0x1F468, 0x1F3FD, 0x1F1E6, 0x3B1, 0x5D0, 0x627]
 
 
 def made(language, pick):
     chars = [c for a, b in BLOCKS[language] for c in range(a, b + 1) if unicodedata.category(chr(c)) not in ('Cn', 'Cc')]
-    return [''.join(chr(pick.choice(chars)) for _ in range(pick.randint(1, 9))) for _ in range(LINES)]
+    return [''.join(chr(pick.choice(ODD if n % 3 == 2 and pick.random() < .35 else chars)) for _ in range(pick.randint(1, 9))) for n in range(LINES)]
 
 
 def main():
@@ -61,7 +66,7 @@ def main():
         assert len(ours) == len(want) == len(cases), (language, len(ours), len(cases))
         bad = [(c, o, w) for c, o, w in zip(cases, ours, want) if o != w and o != '?']; gone = ours.count('?')
         print(f'{language}: {len(cases) - len(bad) - gone} of {len(cases)} the same, {gone} left to KiCad, {len(bad)} differ', flush=True)
-        for (a, t), o, w in bad[:int(os.environ.get('SHOW', 2))]: print('  ', os.path.basename(a), [f'{ord(c):04X}' for c in t], '\n      KiCad', w, '\n      ours ', o)
+        for (a, t), o, w in [(c, o, "") for c, o in zip(cases, ours) if o == "?"][:int(os.environ.get("LEFT", 0))] + bad[:int(os.environ.get('SHOW', 2))]: print('  ', os.path.basename(a), [f'{ord(c):04X}' for c in t], '\n      KiCad', w, '\n      ours ', o)
         total += len(cases); wrong += len(bad); left += gone
     print(f'{total - wrong - left} of {total} the same, {left} left to KiCad, {wrong} differ'); sys.exit(bool(wrong))
 

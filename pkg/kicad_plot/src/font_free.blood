@@ -58,7 +58,7 @@ pub fn FreeFont.line(f: FreeFont, text: [u64], apart: bool) -> Vec<FreeLetter> f
     for i in 0..text.len() { if unseen(text[i]) { mute.push(i) } else { seen.push(text[i]); places.push(i) } }
     let (out, next, blank): (Vec<FreeLetter>, u64, u64) = ([], 0, f.s.f.glyph_of(32))
     if !seen.is_empty() {
-        for c in f.s.f.shape_chars(seen, f.s.asked, (f.s.asked * f.s.f.upem + 32768) >> 16, "", false, apart, true)? {
+        for c in f.s.f.shape_chars(seen, f.s.asked, (f.s.asked * f.s.f.upem + 32768) >> 16, "", false, apart)? {
             let from = places[c.from]
             while next < mute.len() && mute[next] < from { if blank > 0 { out.push(FreeLetter { g: blank, wide: 0, tall: 0, from: mute[next] }) }; next += 1 }
             let own = mul_fix(f.s.f.width_of(c.g).0, f.s.asked)
