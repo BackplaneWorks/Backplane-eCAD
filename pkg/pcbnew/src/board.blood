@@ -660,7 +660,7 @@ priv fn past_30(src: str, nodes: [kicad_sexpr.Node]) -> str {
 }
 
 /// What is said of a board whose layer `name` lies past In30.
-pub fn too_many_layers(name: str) -> str { "board with the copper layer $name (only In1.Cu to In30.Cu can be used so far)" }
+pub fn too_many_layers(name: str) -> str { "board with the copper layer $name (KiCad boards have at most 32 copper layers)" }
 
 test "a board with more than 32 copper layers is refused and not read without them" {
     let deep = "(kicad_pcb (version 20260206) (title_block (title \"(layers\")) (layers (0 \"F.Cu\" signal) (62 \"In30.Cu\" signal) (64 \"In31.Cu\" signal) (66 \"In32.Cu\" signal) (2 \"B.Cu\" signal)))"

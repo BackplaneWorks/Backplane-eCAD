@@ -40,7 +40,7 @@ pub const E_CLAIMED: i32 = -14
 /// Undo would take back a later edit by another actor; see kb_conflict.
 @export("KB_E_DEPENDENCY")
 pub const E_DEPENDENCY: i32 = -15
-/// The board has more than 32 copper layers, which only KiCad can use so far.
+/// The board has more than 32 copper layers, more than KiCad has.
 @export("KB_E_LAYERS")
 pub const E_LAYERS: i32 = -16
 

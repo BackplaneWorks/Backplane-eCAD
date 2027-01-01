@@ -4,8 +4,8 @@
 usage: deep_board.py CLI [--keep DIR]    KICAD_CLI as in the other tests
 
 Each board has a short, a gap that is too small, a missing connection and a zone on an inner layer near the top, in the middle
-and on the last one. Ours must report what KiCad reports and fill what it fills, or refuse the board: with exit code 2, a
-reason that names the layer, and no file written. Exits 1 on any difference.
+and on the last one. Up to 32 layers, the most KiCad has, ours must report what KiCad reports and fill what it fills.
+A board with more it must refuse: with exit code 2, a reason that names the layer, and no file written. Exits 1 on any difference.
 """
 import json, os, re, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
@@ -70,11 +70,12 @@ def drc(cli, copper, refill, top):
 
 
 def rest(cli, copper, command, top):
-    """What is wrong with a refusal; "" for a good one and for a command that did its work."""
+    """What is wrong with a command on a board KiCad can have, or with the refusal of a deeper one; "" when nothing is."""
     place = Path(tempfile.mkdtemp(dir=top))
     (place / "b.kicad_pcb").write_text(board(copper))
     code, said = run(cli, command.split() + ["b.kicad_pcb"], place)
-    if copper <= 32 or not refused(code, said): return "" if code == 0 else f"exit {code}: {said.strip()[-200:]}"
+    if copper <= 32: return "" if code == 0 else f"exit {code}: {said.strip()[-200:]}"
+    if not refused(code, said): return f"not refused, exit {code}: {said.strip()[-200:]}"
     left = [p.name for p in place.rglob("*") if p.is_file() and p.name != "b.kicad_pcb"]  # an empty output folder is made before the board is read
     return f"refused, but wrote {left}" if left else "" if (place / "b.kicad_pcb").read_text() == board(copper) else "refused, but changed the board"
 
@@ -95,7 +96,9 @@ def main():
         for n, r, k, o in jobs:
             k, o, name = k.result(), o.result(), f"{n} layers{', refilled' if r else ''}"
             if k[2] is None or len(k[2][0]) < 6 or not k[2][1] or (r and len(k[3]) < min(3, n - 2)): sys.exit(f"{name}: KiCad found too little: {k}")
-            if n > 32 and refused(o[0], o[1]) and o[2] is None and o[4]: held += 1
+            if n > 32:
+                if refused(o[0], o[1]) and o[2] is None and o[4]: held += 1
+                else: bad += 1; print(f"{name}: not refused, exit {o[0]} {o[1].strip()[-200:]}")
             elif (o[0], o[2], o[3]) == (k[0], k[2], k[3]): same += 1
             else:
                 bad += 1

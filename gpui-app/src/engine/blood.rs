@@ -285,7 +285,7 @@ pub(super) fn status(op: &str, code: i32) -> R<()> {
         KB_E_REFUSED => "edit refused".into(),
         KB_E_INVALID => NO_WAY.into(),
         KB_E_IO => "file I/O error".into(),
-        KB_E_LAYERS => "boards with more than 32 copper layers can't be opened yet".into(),
+        KB_E_LAYERS => "this board has more than 32 copper layers, the most a KiCad board can have".into(),
         _ => format!("status {code}"),
     };
     Err(format!("Blood {op}: {detail}"))
