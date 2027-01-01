@@ -49,6 +49,8 @@ fn Ring.last(r: Ring) -> kicad_plot.P { r.nodes[r.nodes.len() - 1].e }
 fn Ring.point(mut r: Ring, p: kicad_plot.P) { if r.nodes.is_empty() || !alike(r.last(), p) { r.nodes.push(dot(p)) } }
 
 fn Ring.arc(mut r: Ring, n: Node) {
+    // To KiCad an arc whose middle lies on one of its ends is straight.
+    if alike(n.m, n.p) || alike(n.m, n.e) { r.point(n.p); r.point(n.e); return }
     let way: Vec<kicad_plot.P> = [n.p]
     kicad_plot.arc_points(mut way, n.p, n.m, n.e, r.error)
     // An arc flat enough for one line is that line.

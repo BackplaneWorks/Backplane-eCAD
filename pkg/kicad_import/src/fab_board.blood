@@ -51,12 +51,12 @@ fn FabTrace.is_open(t: FabTrace) -> bool {
 fn FabItem.words(q: FabItem, layer: i64, over: Option<kicad_plot.P>, copper: i64 = 2) -> Words {
     let angle = to_half(q.turn)
     let w = Words {
-        text: q.text.clone(), layer, at: pt(q.a.x, q.a.y - q.high / 2), angle, wide: text_size(q.width), high: text_size(q.high), pen: q.pen, italic: q.italic
+        text: q.text.clone(), layer, at: cad_wrap(pt(q.a.x, q.a.y - q.high / 2)), angle, wide: text_size(q.width), high: text_size(q.high), pen: q.pen, italic: q.italic
         mirror: q.mirror, across: q.across, down: if std.f64.abs(angle) >= 90.0 { 1 } else { 0 }, room: pt(0, 0), free: true
     }
     if over is .Some(c) {
         w.layer = other_side(layer, copper)
-        w.at.y = 2 * c.y - w.at.y
+        w.at.y = low_32(2 * c.y - w.at.y)
         w.mirror = !q.mirror
         w.angle = -angle + 180.0
     }
@@ -65,24 +65,29 @@ fn FabItem.words(q: FabItem, layer: i64, over: Option<kicad_plot.P>, copper: i64
 
 /// Puts a graphic on the board.
 fn FabBoard.draw(mut o: FabBoard, q: FabItem, layer: i64) {
-    let (width, pen): (i64, u64) = if q.width == 0 { (usual_width(layer), 1) } else { (q.width, 0) }
+    let (width, pen): (i64, u64) = if q.width <= 0 { (usual_width(layer), 1) } else { (q.width, 0) }
     let d = Drawn { layer, form: Form.Line, a: q.a, m: q.m, b: q.b, width, pen }
     match q.kind {
         .Text => { o.b.words.push(q.words(layer, .None)); return }
         .Cross => {
             let n = o.b.drawn.len()
-            for v in [pt(q.b.x / 2, 0), pt(0, q.b.y / 2)] { d.a = minus(q.a, v); d.b = plus(q.a, v); o.b.drawn.push(d.clone()) }
+            for v in [pt(q.b.x / 2, 0), pt(0, q.b.y / 2)] { d.a = cad_wrap(minus(q.a, v)); d.b = cad_wrap(plus(q.a, v)); o.b.drawn.push(d.clone()) }
             o.b.groups.push(Group { name: "", members: [n, n + 1] })
             return
         }
         .Line => {}
         .Arc => { d.form = Form.Arc; d.set_arc(q.a, q.m, q.b) }
-        .Circle => { d.form = Form.Circle; d.a = q.c; d.b = pt(q.c.x + q.radius, q.c.y) }
+        .Circle => { d.form = Form.Circle; d.a = q.c; d.b = cad_wrap(pt(q.c.x + q.radius, q.c.y)) }
         .Box => { d.form = Form.Box; d.filled = q.filled }
-        .Poly => { d.form = Form.Poly; d.rings = [ring_of(q.points)] }
+        .Poly => { 
+            let r = Ring.new()
+            for p in q.points { r.point(p) }
+            d.form = Form.Poly
+            d.rings = [r]
+        }
         .Oblong => {
-            let (w, half) = if q.lying { (q.b.y, pt((q.b.x - q.b.y) / 2, 0)) } else { (q.b.x, pt(0, (q.b.y - q.b.x) / 2)) }
-            let s = line(minus(q.a, half), plus(q.a, half), w, layer).area(5000)
+            let (w, half) = if q.lying { (q.b.y, pt(low_32(q.b.x - q.b.y) / 2, 0)) } else { (q.b.x, pt(0, low_32(q.b.y - q.b.x) / 2)) }
+            let s = line(cad_wrap(minus(q.a, half)), cad_wrap(plus(q.a, half)), w, layer).area(5000)
             d.form = Form.Poly
             // KiCad saves nothing for an oblong without a width.
             if s.polys.is_empty() { return }
@@ -100,9 +105,10 @@ fn FabBoard.draw_poly(mut o: FabBoard, s: Ring, layer: i64, width: i64, pen: u64
 fn FabBoard.place_layers(mut o: FabBoard) fails { Broken } {
     let on = layers_of([F_CU, B_CU, F_MASK, B_MASK, F_SILK, B_SILK, F_ADHES, B_ADHES, F_PASTE, B_PASTE, DWGS, CMTS, ECO1, 23, EDGE, MARGIN, B_YARD, F_YARD, B_FAB, F_FAB])
     for name in sorted_names(o.layers) { on.put((o.layers.lookup(name) ?? continue).to) }
-    let copper = on.both(ALL_COPPER)
+    let copper = on.both(ANY_COPPER)
     o.b.copper = copper.count().to_i64()
-    if !copper.same(layers_of(copper_of(o.b.copper))) { fail broken("") }
+    // The layers need not follow each other, and there can be more than KiCad counts.
+    o.b.counted = true
     o.b.enabled = on
     for name in sorted_names(o.layers) {
         let l = o.layers.lookup(name) ?? continue
@@ -142,12 +148,12 @@ fn FabBoard.make_up_parts(mut o: FabBoard) {
         // The first pin is the one of the least number.
         let first = all[0].clone()
         for p in all { if p.number < first.number { first = p.clone() } }
-        o.parts.insert(key.clone(), [FabPart { refdes: key.clone(), name: first.name.clone(), mirror: first.mirror, turn: 0.0, at: pt((low.x + high.x) / 2, (low.y + high.y) / 2), value: "" }])
+        o.parts.insert(key.clone(), [FabPart { refdes: key.clone(), name: first.name.clone(), mirror: first.mirror, turn: 0.0, at: pt(low_32(low.x + high.x) / 2, low_32(low.y + high.y) / 2), value: "" }])
     }
 }
 
 /// A place on the board in the part's own frame, rounded as KiCad does.
-fn Foot.own(f: Foot, p: kicad_plot.P) -> kicad_plot.P { f.seen_from(p) }
+fn Foot.own(f: Foot, p: kicad_plot.P) -> kicad_plot.P { f.seen_from(cad_wrap(p)) }
 
 fn FabBoard.part_item(mut o: FabBoard, mut f: Foot, src: FabPart, q: FabItem, mut fields: u64) {
     let layer = o.layer(q.layer)
@@ -171,7 +177,7 @@ fn FabBoard.part_item(mut o: FabBoard, mut f: Foot, src: FabPart, q: FabItem, mu
             if back { d.a.y = over.y - d.a.y; d.b.y = over.y - d.b.y }
             d.a = f.own(d.a)
             d.b = f.own(d.b)
-            if src.mirror { d.b.y = 2 * d.a.y - d.b.y }
+            if src.mirror { d.b.y = low_32(2 * d.a.y - d.b.y) }
         }
         .Arc => {
             d.form = Form.Arc
@@ -179,7 +185,7 @@ fn FabBoard.part_item(mut o: FabBoard, mut f: Foot, src: FabPart, q: FabItem, mu
             if back {
                 // First over the part's middle, then over its own.
                 let c = 2 * (over.y - d.middle().y) - over.y
-                d.set_arc(pt(q.a.x, c + q.a.y), pt(q.m.x, c + q.m.y), pt(q.b.x, c + q.b.y))
+                d.set_arc(cad_wrap(pt(q.a.x, c + q.a.y)), cad_wrap(pt(q.m.x, c + q.m.y)), cad_wrap(pt(q.b.x, c + q.b.y)))
             }
             let c = d.middle()
             d.c = .None
@@ -189,9 +195,9 @@ fn FabBoard.part_item(mut o: FabBoard, mut f: Foot, src: FabPart, q: FabItem, mu
             if src.mirror {
                 let y = 2 * f.own(c).y
                 let first = d.a
-                d.a = pt(d.b.x, y - d.b.y)
-                d.b = pt(first.x, y - first.y)
-                d.m.y = y - d.m.y
+                d.a = cad_wrap(pt(d.b.x, y - d.b.y))
+                d.b = cad_wrap(pt(first.x, y - first.y))
+                d.m.y = low_32(y - d.m.y)
             }
         }
         .Text => {
@@ -260,8 +266,9 @@ fn FabBoard.pad(mut o: FabBoard, mut f: Foot, src: FabPart, pin: FabPin) fails {
         out.mode = 1
         // What a stack says nothing of keeps the size KiCad gives a new pad.
         let usual = Land { layer: F_CU, look: Look.Circle, size: pt(1524000, 1524000), offset: pt(0, 0) }
-        let bare = Land { layer: F_CU, look: Look.Circle, size: pt(0, 0), offset: pt(0, 0) }
-        out.lands = [if front is .Some(s) { fab_land(s) } else { usual }, if inner is .Some(s) { fab_land(s) } else if front is .Some(s) { fab_land(s) } else { bare.clone() }, if back is .Some(s) { fab_land(s) } else { bare }]
+        let top = if front is .Some(s) { fab_land(s) } else { usual }
+        let within = if inner is .Some(s) { fab_land(s) } else { top.clone() }
+        out.lands = [top, within.clone(), if back is .Some(s) { fab_land(s) } else { within }]
         for k in 1..3u64 { out.lands[k].join = .Some(-1) }
         if p.main.look == Look.Custom { o.b.tell(1, "Pad '${pin.stack}' has custom shape with per-layer geometry; custom primitives not supported in padstack mode.") }
     } else {
@@ -323,7 +330,7 @@ fn Foot.lay_over(mut f: Foot, turn: f64, copper: i64) {
     for i in 0..f.texts.len() { f.texts[i].settle(texts[i], ways) }
     for i in 0..f.pads.len() {
         f.pads[i].angle = turned(turned(-turned(pads[i] - first)) + f.angle)
-        for k in 0..f.pads[i].lands.len() { f.pads[i].lands[k].offset.y = -f.pads[i].lands[k].offset.y }
+        for k in 0..f.pads[i].lands.len() { f.pads[i].lands[k].offset.y = low_32(-f.pads[i].lands[k].offset.y) }
         if f.pads[i].mode == 1 { let front = f.pads[i].lands[0].clone(); f.pads[i].lands[0] = f.pads[i].lands[2].clone(); f.pads[i].lands[2] = front; f.pads[i].lands[0].join = .None; f.pads[i].lands[2].join = .Some(-1) }
     }
 }
@@ -340,8 +347,7 @@ fn Words.settle(mut w: Words, from: f64, ways: [f64; 4]) {
 fn FabBoard.place_parts(mut o: FabBoard) fails { Broken } {
     let named: Map<str, Vec<u64>> = Map.new()
     for t in 0..o.refs.len() {
-        // KiCad takes whatever is there for a text.
-        if o.refs[t].items[0].kind != Fab.Text { fail broken("") }
+        if o.refs[t].items[0].kind != Fab.Text { continue }
         let all = named.lookup(o.refs[t].items[0].text) ?? []
         all.push(t)
         named.insert(o.refs[t].items[0].text.clone(), all)
@@ -352,7 +358,7 @@ fn FabBoard.place_parts(mut o: FabBoard) fails { Broken } {
         for i in 0..all.len() {
             let src = all[i].clone()
             let name = fab_names(if all.len() > 1 { "${src.name}_$i" } else { src.name.clone() })
-            if name.is_empty() || lib.is_empty() { fail broken("") }
+            if lib.is_empty() { fail broken("The file has no name to call its parts by.") }
             let c: u8 = if src.refdes.is_empty() { 0 } else { src.refdes.byte(0) }
             let f = trax_foot(if c >= 'A' && c <= 'Z' { src.refdes.clone() } else { "UNK${src.refdes}" }, src.value, pt(0, 0))
             f.lib = lib.clone()
@@ -459,7 +465,7 @@ fn FabBoard.polygon(mut o: FabBoard, t: FabTrace) fails { Broken } {
     let s = fab_area(t.items)?
     if !has_corners(s) { return }
     let width = t.items[0].width
-    if layer == F_SILK || layer == B_SILK { o.draw_poly(s[0], layer, 0, 1) } else if width == 0 { o.draw_poly(s[0], layer, usual_width(layer), 1) } else { o.draw_poly(s[0], layer, width, 0) }
+    if layer == F_SILK || layer == B_SILK { o.draw_poly(s[0], layer, 0, 1) } else if width <= 0 { o.draw_poly(s[0], layer, usual_width(layer), 1) } else { o.draw_poly(s[0], layer, width, 0) }
 }
 
 fn FabBoard.etch(mut o: FabBoard, t: FabTrace) {

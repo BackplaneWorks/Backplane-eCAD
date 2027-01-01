@@ -447,7 +447,7 @@ fn Foot.over(mut f: Foot, copper: i64) {
     for i in 0..f.pads.len() {
         f.pads[i].at.y = -f.pads[i].at.y
         f.pads[i].angle = turned(-f.pads[i].angle)
-        f.pads[i].layers = if f.pads[i].layers.both(ALL_COPPER).same(ALL_COPPER) { f.pads[i].layers } else { f.pads[i].layers.over_on(copper) }
+        f.pads[i].layers = if copper <= 32 && f.pads[i].layers.both(ALL_COPPER).same(ALL_COPPER) { f.pads[i].layers } else { f.pads[i].layers.over_on(copper) }
         for l in 0..f.pads[i].lands.len() { for k in 0..f.pads[i].lands[l].parts.len() { f.pads[i].lands[l].parts[k] = f.pads[i].lands[l].parts[k].over() } }
     }
     for i in 0..f.zones.len() {
