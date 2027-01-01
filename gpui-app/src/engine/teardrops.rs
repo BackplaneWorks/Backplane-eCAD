@@ -403,7 +403,7 @@ impl Doc {
     }
 }
 /// The lists in the one list that a file is.
-fn children(text: &[u8]) -> impl Iterator<Item = &[u8]> {
+pub(super) fn children(text: &[u8]) -> impl Iterator<Item = &[u8]> {
     let (mut at, mut depth, mut start) = (0, 0, 0);
     std::iter::from_fn(move || {
         while let Some(&c) = text.get(at) {

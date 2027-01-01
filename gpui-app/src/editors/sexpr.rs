@@ -280,6 +280,8 @@ impl Sexpr {
 const XY_COLUMN_LIMIT: usize = 99;
 /// Past this column a list's further plain tokens go one per line (image data, group members).
 const TOKEN_WRAP_COLUMN: usize = 72;
+/// An attachment's data between its bars, per line.
+const DATA_LINE: usize = 76;
 
 fn prettify(src: &str) -> String {
     fn newline(out: &mut Vec<u8>, depth: usize) {
@@ -290,6 +292,8 @@ fn prettify(src: &str) -> String {
     let mut out: Vec<u8> = Vec::with_capacity(b.len() * 5 / 4);
     let (mut depth, mut column, mut last, mut slashes) = (0usize, 0usize, 0u8, 0usize);
     let (mut quoted, mut in_xy, mut multiline, mut spaced) = (false, false, false, false);
+    // How much of an attachment's data is on this line.
+    let mut barred: Option<usize> = None;
     for i in 0..b.len() {
         let c = b[i];
         if c == b' ' && !quoted {
@@ -308,6 +312,19 @@ fn prettify(src: &str) -> String {
             continue;
         }
         spaced = false;
+        if c == b'|' && !quoted {
+            barred = if barred.is_none() && out.ends_with(b"(data ") { Some(0) } else { None };
+        } else if let Some(n) = &mut barred {
+            if c == b'\n' {
+                (*n, multiline) = (0, true);
+            } else if !c.is_ascii_whitespace() {
+                if *n == DATA_LINE {
+                    newline(&mut out, depth);
+                    (*n, multiline) = (0, true);
+                }
+                *n += 1;
+            }
+        }
         match c {
             b'(' if !quoted => {
                 let xy = b[i + 1..].starts_with(b"xy ");
@@ -367,6 +384,19 @@ mod tests {
         assert_eq!(t.compact(), src);
         assert_eq!(t.arg(0), "q\"\\\n");
         assert_eq!(quote(&t.arg(0)), t.items()[1]);
+    }
+
+    #[test]
+    fn an_attachment_is_written_in_short_lines() {
+        let data: String = (0..1000u32).map(|i| char::from(b'A' + (i % 26) as u8)).collect();
+        let file = parse(&format!("(embedded_files (file (name \"a|b (data |\") (type other) (data |{data}|) (checksum \"0\")))")).unwrap();
+        let text = file.to_file();
+        assert!(text.lines().all(|l| l.trim_start_matches('\t').len() <= "(data |".len() + 76), "{text}");
+        assert!(text.contains("\n\t\t)\n\t\t(checksum \"0\")"), "{text}");
+        let again = parse(&text).unwrap();
+        assert_eq!(again.at(&["file", "data"]).unwrap().arg(0).split_whitespace().collect::<String>(), format!("|{data}|"));
+        assert_eq!(again.get("file").unwrap().get("name"), file.get("file").unwrap().get("name"));
+        assert_eq!(again.to_file(), text);
     }
 
     #[test]

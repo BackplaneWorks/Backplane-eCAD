@@ -1448,7 +1448,7 @@ impl Doc {
                 .then(|| self.file_version().ok())
                 .flatten();
             pictures::turn_for(&mut n, *center, *degrees, board_version)?;
-            let text = if self.kind == KB_DOC_SCHEMATIC { sections::as_filed(&n) } else { n.compact() };
+            let text = if self.kind == KB_DOC_SCHEMATIC { sections::as_filed(&n) } else { sections::board_item(&n) };
             return status("turn", unsafe { a.kb_tx_put(h, tx, hi, lo, text.as_ptr(), text.len()) });
         }
         if let Edit::Rotate { center, degrees, .. } = edit
@@ -1459,7 +1459,7 @@ impl Doc {
             let mut n = self.expression(t)?;
             if n.all("image").next().is_some() {
                 board_edits::rotate_footprint_with(&mut n, *center, *degrees, self.file_version().ok())?;
-                let text = n.compact();
+                let text = sections::board_item(&n);
                 return status("turn", unsafe { a.kb_tx_put(h, tx, hi, lo, text.as_ptr(), text.len()) });
             }
         }
@@ -1470,7 +1470,7 @@ impl Doc {
                 if let Edit::Move { delta, .. } = edit {
                     drills::shift(&mut n, *delta);
                 }
-                let text = n.compact();
+                let text = sections::board_item(&n);
                 return status("move", unsafe { a.kb_tx_put(h, tx, hi, lo, text.as_ptr(), text.len()) });
             }
         }
@@ -2319,6 +2319,9 @@ impl Session for Doc {
     }
     fn mend_nets(&mut self, actor: &str, path: &Path) -> R<bool> {
         Doc::mend_nets(self, actor, path)
+    }
+    fn mend_lines(&mut self, actor: &str, path: &Path) -> R<bool> {
+        Doc::mend_lines(self, actor, path)
     }
     fn board_version(&self) -> R<i64> {
         self.file_version()

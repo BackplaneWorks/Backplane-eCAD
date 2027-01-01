@@ -389,7 +389,7 @@ impl Doc {
             .map(|(n, k)| (n, k))
             .chain(nodes.iter().zip(&keys))
         {
-            let text = node.compact();
+            let text = sections::board_item(node);
             if let Err(e) = status("insert", unsafe {
                 api().kb_tx_put(self.h, tx, hi, lo, text.as_ptr(), text.len())
             }) {

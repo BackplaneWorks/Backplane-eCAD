@@ -288,4 +288,53 @@ mod tests {
             assert_eq!(doc.text().unwrap(), before);
         }
     }
+
+    /// KiCad 9 opens no file with a line of more than a million bytes, KiCad 10 none of more than 16 million.
+    /// With `KICAD_TEST_OUT` the files are left there. `KICAD_TEST_SIZE` is that of the attachment.
+    #[test]
+    #[ignore = "requires the native attachment codec and editable sections"]
+    fn a_large_attachment_has_short_lines() {
+        let keep = std::env::var_os("KICAD_TEST_OUT").map(std::path::PathBuf::from);
+        let folder = keep.clone().unwrap_or_else(|| std::env::temp_dir().join(format!("kb-attach-{}", std::process::id())));
+        std::fs::create_dir_all(&folder).unwrap();
+        let size: usize = std::env::var("KICAD_TEST_SIZE").map_or(1_200_000, |s| s.parse().unwrap());
+        // Noise, which does not pack.
+        let mut state = 88172645463325252u64;
+        let bytes: Vec<u8> = (0..size).map(|_| { state ^= state << 13; state ^= state >> 7; state ^= state << 17; (state >> 32) as u8 }).collect();
+        let files = list("embedded_files", [attachment("noise.pdf", &bytes).unwrap()]);
+        let check = |text: &str, root: &Sexpr, holder: &[&str]| {
+            assert!(text.len() > size && text.lines().all(|l| l.len() < 1000));
+            assert!(unpack(root.at(holder).unwrap()).unwrap() == bytes, "{holder:?}");
+        };
+        for (name, text) in [
+            ("board.kicad_pcb", r#"(kicad_pcb (version 20241229) (generator "pcbnew") (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user)) (setup (pad_to_mask_clearance 0)) (net 0 ""))"#),
+            ("sheet.kicad_sch", r#"(kicad_sch (version 20250114) (generator "eeschema") (generator_version "9.0") (uuid "11111111-0000-4000-8000-000000000001") (paper "A4") (lib_symbols) (sheet_instances (path "/" (page "1"))) (embedded_fonts no))"#),
+        ] {
+            let file = folder.join(format!("{size}-{name}"));
+            std::fs::write(&file, text).unwrap();
+            let mut doc = crate::engine::Document::open(&file).unwrap();
+            doc.put_sections("Embed files", &[files.clone()]).unwrap();
+            doc.save().unwrap();
+            let text = std::fs::read_to_string(&file).unwrap();
+            check(&text, &sexpr::parse(&text).unwrap(), &["embedded_files", "file"]);
+            doc.undo().unwrap();
+            assert!(!doc.text().unwrap().contains("noise.pdf"));
+        }
+        for (name, text, holder) in [
+            ("part.kicad_mod", r#"(footprint "part" (version 20241229) (generator "pcbnew") (layer "F.Cu") (attr smd))"#, vec!["embedded_files", "file"]),
+            ("parts.kicad_sym", r#"(kicad_symbol_lib (version 20241209) (generator "x") (generator_version "9.0") (symbol "S" (exclude_from_sim no) (in_bom yes) (on_board yes) (property "Reference" "U" (at 0 0 0) (effects (font (size 1.27 1.27))))))"#, vec!["symbol", "embedded_files", "file"]),
+        ] {
+            let mut root = sexpr::parse(text).unwrap();
+            match root.get_mut("symbol") {
+                Some(symbol) => symbol.items_mut().push(files.clone()),
+                None => root.items_mut().push(files.clone()),
+            }
+            let text = root.to_file();
+            std::fs::write(folder.join(format!("{size}-{name}")), &text).unwrap();
+            check(&text, &sexpr::parse(&text).unwrap(), &holder);
+        }
+        if keep.is_none() {
+            std::fs::remove_dir_all(&folder).unwrap();
+        }
+    }
 }
