@@ -1,11 +1,12 @@
 /* A client that connects before the server waits for one is still accepted, and so is the next.
+ * One that is gone again by then does not keep the server from taking others.
  * Windows only. Build and run:
  *   x86_64-w64-mingw32-gcc -O1 -o winpipe_race.exe test/winpipe_race.c && winpipe_race.exe
  */
 #include <stdio.h>
 #include <windows.h>
 
-static int early;
+static int early; /* 1: a client comes in the gap, 2: it also leaves again */
 static char early_name[512];
 static HANDLE early_client = INVALID_HANDLE_VALUE;
 
@@ -16,8 +17,10 @@ static HANDLE connect_client(const char *name) {
 /* Lets a client in between CreateNamedPipe and ConnectNamedPipe. */
 static BOOL connect_late(HANDLE pipe, OVERLAPPED *ov) {
     if (early) {
+        HANDLE c = connect_client(early_name);
+        if (early == 2) CloseHandle(c);
+        else early_client = c;
         early = 0;
-        early_client = connect_client(early_name);
     }
     return ConnectNamedPipe(pipe, ov);
 }
@@ -70,5 +73,18 @@ int main(void) {
     HANDLE third = connect_client(early_name);
     int64_t c = accept_within(l, 100);
     bad += talk("a client that came while the server waited", third, c);
+    early = 2; /* gone again while the next pipe is made */
+    HANDLE fourth = connect_client(early_name);
+    int64_t d = accept_within(l, 100);
+    bad += talk("a client before one that left at once", fourth, d);
+    HANDLE fifth = connect_client(early_name);
+    bad += talk("a client after one that left at once", fifth, accept_within(l, 100));
+
+    snprintf(name + strlen(name), 8, "-b");
+    strcat(early_name, "-b");
+    early = 2; /* gone again while the server starts */
+    int64_t m = kb_winpipe_listen((const uint8_t *)name, strlen(name));
+    HANDLE sixth = m ? connect_client(early_name) : INVALID_HANDLE_VALUE;
+    bad += talk("a server whose first client left at once", sixth, m ? accept_within(m, 100) : 0);
     return bad != 0;
 }
