@@ -142,8 +142,8 @@ def read(call, project):
 
 
 def simulate(call, project):
-    def run(cmd, args=b""):
-        ty, b = call("RunSimulation", ld(2, cmd) + ld(13, DECK) + args)
+    def run(cmd, args=b"", deck=DECK):
+        ty, b = call("RunSimulation", ld(2, cmd) + ld(13, deck) + args)
         assert ty == SIM + "RunSimulationResponse"
         return b
 
@@ -181,13 +181,24 @@ def simulate(call, project):
         refused = solve(deck)
         assert one(refused, 1) == 2 and b"SPICE input refused" in refused, refused[:400]
     print("Isolated startup, local model and input refusals passed")
-    pending = run(".tran 1u 1m", number(11, 0) + number(12, 20) + number(16, 1) + ld(5, "v(out)"))
+
+    # The divider drops from 4 V to 2 V and back in 4 us. A uniform preview can miss it.
+    dip = DECK.replace("0 6", "0 PWL(0 6 423u 6 425u 3 427u 6 1m 6)")
+    pending = run(".tran 1u 1m", number(11, 0) + number(12, 20) + number(16, 1) + ld(5, "v(out)"), dip)
     assert one(pending, 1) == 10
     tran = collect(pending)
-    assert one(tran, 1) == 1 and one(tran, 20) == 1, tran[:400]
-    samples = [one(v, 6) for n, _, v in fields(tran) if n == 4 and one(v, 1) == b"out"]
-    assert len(samples) == 1 and 0 < len(samples[0]) <= 160
-    assert all(abs(x - 4) < 1e-8 for x, in struct.iter_unpack("<d", samples[0]))
+    assert one(tran, 1) == 1 and one(tran, 20) == 1 and one(tran, 12) > 20, tran[:400]
+    samples = {one(v, 1): [x for x, in struct.iter_unpack("<d", one(v, 6))]
+               for n, _, v in fields(tran) if n == 4}
+    times, volts = samples[b"time"], samples[b"out"]
+    assert 3 <= len(times) == len(volts) <= 20
+    assert times[0] == 0 and abs(times[-1] - 1e-3) < 1e-10
+    assert abs(min(volts) - 2) < 1e-8, (times, volts)
+    for t, v in zip(times, volts):
+        # The output ramps at 1 V/us on either side of the 425 us minimum.
+        expected = min(4, 2 + abs(t - 425e-6) * 1e6)
+        assert abs(v - expected) < 1e-8, (t, v, expected)
+
     capped = collect(run(".tran 1u 1m", number(15, 80)))
     assert one(capped, 1) == 11 and one(capped, 23) == 80
     assert any(one(v, 1) == 16 for n, _, v in fields(capped) if n == 2)
