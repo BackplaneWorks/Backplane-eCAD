@@ -152,7 +152,9 @@ fn Pdf.write_file(mut p: Pdf, i: u64, font: Font) {
     let face = p.files[i].clone()
     if face.glyphs.is_empty() { return }
     let use = font.uses[face.face - 1]
-    let upem = use.font.face.f.upem
+    // FreeType tells no units and no heights of a font of pictures, for which KiCad takes a thousand and none.
+    let dots = use.font.face.f.dots
+    let upem = if dots { 1000 } else { use.font.face.f.upem }
     let data = p.stream(use.font.face.f.d[0..use.font.face.f.size])
     let map = std.bytes.Bytes.new()
     map.push_byte(0)
@@ -197,10 +199,12 @@ fn Pdf.write_file(mut p: Pdf, i: u64, font: Font) {
     p.open(about)
     p.out.push_str("<<\n/Type /FontDescriptor\n/FontName /$base\n/Flags $marks\n/ItalicAngle ")
     push_general(mut p.out, if made_italic { -std.f64.atan(0.125) * 180.0 / 3.141592653589793 } else if is_italic { -12.0 } else { 0.0 })
-    let all = use.traits.box
+    let none: Vec<i64> = [0, 0, 0, 0]
+    let all = if dots { none } else { use.traits.box.clone() }
+    let (up, down) = if dots { (0i64, 0i64) } else { (use.traits.up, use.traits.down) }
     let stem: f64 = if use.traits.bold || use.font.thick || made_bold { 140.0 } else { 80.0 }
     let sizes: Vec<(str, f64)> = [
-        ("Ascent", em_part(use.traits.up, upem)), ("Descent", em_part(use.traits.down, upem)), ("CapHeight", em_part(all[3], upem)), ("StemV", stem)
+        ("Ascent", em_part(up, upem)), ("Descent", em_part(down, upem)), ("CapHeight", em_part(all[3], upem)), ("StemV", stem)
     ]
     for (name, v) in sizes {
         p.out.push_str("\n/$name ")

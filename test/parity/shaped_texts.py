@@ -110,6 +110,7 @@ def main():
         pick = random.Random(f"{shape.SEED} {language}")
         pick.shuffle(families)
         for n, family in enumerate(families[:shape.FONTS]): cases.append((f"{language}{n}", family, [t for t in shape.made(language, pick) if t.strip()]))
+        if not families: sys.exit(f"no font here for {language}")
     with tempfile.TemporaryDirectory(dir=os.environ.get("BP_TMP")) as made:
         folder = Path(os.environ.get("KEEP", made))
         folder.mkdir(parents=True, exist_ok=True)
