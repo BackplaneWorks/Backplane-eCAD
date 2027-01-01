@@ -93,6 +93,38 @@ priv fn put_lib_id(mut o: std.bytes.Bytes, num: u64, nick: str, entry: str) {
     put_message(mut o, num, m)
 }
 
+/// The newest format among the footprints of the folder `dir`, or that of today when it has none.
+priv fn newest_format(dir: str) -> i64 needs { std.sys.Fs } {
+    let newest: i64 = -1
+    for f in std.sys.Fs.list(dir) catch { _ => return BOARD_NOW } {
+        if !f.name.ends_with(".kicad_mod") { continue }
+        // It is among the first words. Those of KiCad 5 have none.
+        let start = std.bytes.Bytes.new()
+        let got = try {
+            let fd = std.sys.Fs.open("$dir/${f.name}", std.sys.OpenHow.Read)?
+            let read = try { let _ = std.sys.Fs.read_at(fd, 0, 4096, mut start)?; true } catch { _ => false }
+            std.sys.Fs.close(move fd)?
+            read
+        } catch { _ => false }
+        if !got || start.is_empty() { continue }
+        let words = std.text.from_utf8_lossy(start.view_of())
+        let version: i64 = 0
+        let parts = words.split("(version ")
+        if parts.len() > 1 { version = std.num.parse_i64(parts[1].split(")")[0].trim()) ?? 0 }
+        newest = std.num.max(newest, version)
+    }
+    if newest < 0 { BOARD_NOW } else { newest }
+}
+
+/// The new footprint `text`, in the format `version`, as the library whose newest format is `newest` takes it. Its other footprints
+/// say which KiCad it is for, and what that one cannot read does not go in.
+priv fn in_format_of(newest: i64, text: str, name: str, version: i64) -> Result<str, str> needs { std.sys.Fs } {
+    if newest >= version { return .Ok(text.clone()) }
+    try { .Ok(kicad_cli.downgrade.footprint_like(text, newest)?) } catch {
+        kicad_cli.upgrade.NoUpgrade { what } => .Err("footprint '$name' does not fit into this library, whose files have format $newest or older: $what. It fits once the library is upgraded")
+    }
+}
+
 /// Handle `kiapi.backplane.SaveFootprintToLibrary`.
 pub fn save_footprint_to_library(mut d: Open, c: Call, body: [u8], config: Option<eeschema.erc.LibraryHome> = .None) -> Reply needs { std.sys.Fs } {
     if d.kind != DOC_PCB { return refuse(BAD, "SaveFootprintToLibrary requires a PCB document") }
@@ -150,6 +182,8 @@ pub fn save_footprint_to_library(mut d: Open, c: Call, body: [u8], config: Optio
         put_text(mut o, 4, file_path)
         return good("kiapi.backplane.SaveFootprintToLibraryResponse", move o)
     }
+
+    mod_text = match in_format_of(newest_format(lib_dir), mod_text, entry_name, d.version) { .Ok(t) => t, .Err(why) => return refuse(BAD, "$why; nothing was saved") }
 
     let wrote = try { kicad_cli.paths.save_bytes(file_path, std.bytes.of_str(mod_text))?; true } catch { _ => false }
     if !wrote { return refuse(INTERNAL, "failed to write $file_path") }

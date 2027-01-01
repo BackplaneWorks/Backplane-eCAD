@@ -194,11 +194,12 @@ priv fn handle_save_library_items(s: Server, body: [u8]) -> Reply needs { std.sy
     // Each is turned into the text of a library first: why it cannot be, or what the library does not keep of it.
     let texts: Vec<eeschema.library.NamedText> = []
     let told: Vec<(str, bool, str)> = []
+    let newest = if ltype == 2 { newest_format(to.path) } else { 0 }
     for f in items {
         let any = body[f.from..f.to]
         let name = text(part(part(any, 2), 1), 2)
         let notes: Vec<str> = []
-        let made: Result<str, str> = library_text(ltype, any, target_nick, name, to.path, overwrite, mut notes)
+        let made: Result<str, str> = library_text(ltype, any, target_nick, name, to.path, overwrite, newest, mut notes)
         match made {
             .Ok(t) => {
                 texts.push(eeschema.library.NamedText { name: name.clone(), text: t })
@@ -222,8 +223,8 @@ priv fn handle_save_library_items(s: Server, body: [u8]) -> Reply needs { std.sy
     libops_reply(all)
 }
 
-/// A symbol or footprint sent as the message `any`, as the library at `path` is to have it.
-priv fn library_text(ltype: u64, any: [u8], nickname: str, name: str, path: str, overwrite: bool, mut notes: Vec<str>) -> Result<str, str> needs { std.sys.Fs } {
+/// A symbol or footprint sent as the message `any`, as the library at `path` is to have it. `newest` is the newest format of its footprints.
+priv fn library_text(ltype: u64, any: [u8], nickname: str, name: str, path: str, overwrite: bool, newest: i64, mut notes: Vec<str>) -> Result<str, str> needs { std.sys.Fs } {
     let wanted = if ltype == 1 { "kiapi.schematic.types.SchematicSymbol" } else { "kiapi.board.types.Footprint" }
     let kind = if ltype == 1 { "symbol" } else { "footprint" }
     if cut_slash(text(any, 1)) != wanted { return .Err("a $kind library takes $wanted items, not ${text(any, 1)}") }
@@ -248,7 +249,9 @@ priv fn library_text(ltype: u64, any: [u8], nickname: str, name: str, path: str,
             let t = kicad_sexpr.tree(old) catch { _ => return .Err("the footprint it would replace cannot be read") }
             version = std.num.parse_i64(t.value("version", 0)) ?? 0
         }
-        .Ok(footprint_to_store(part(any, 2), name, old, version, kicad_doc.definition_id("$nickname:$name"))?)
+        let made = footprint_to_store(part(any, 2), name, old, version, kicad_doc.definition_id("$nickname:$name"))?
+        // The one it replaces has its format already.
+        if old.is_empty() { in_format_of(newest, made, name, BOARD_NOW) } else { .Ok(made) }
     } catch { Unsupported { what } => .Err("this server cannot store $what") }
 }
 

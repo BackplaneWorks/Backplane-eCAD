@@ -253,6 +253,30 @@ test "a footprint that cannot be written leaves the library as it was" {
     }
 }
 
+test "a new library gets the format of the library its symbols come from" {
+    let from = "(kicad_symbol_lib (version 20241209) (generator \"x\")\n\t(symbol \"A\" (in_bom yes))\n\t(symbol \"Kid\" (extends \"A\") (in_bom yes))\n)\n"
+    for c in [("D.kicad_sym", "", "A", "20241209"), ("D.kicad_sym", "", "Kid", "20241209"), ("D.kicad_symdir", "", "A", "20241209"), ("D.kicad_symdir", "", "Kid", "20241209"),
+        ("D.kicad_sym", "20261130", "A", "20241209"), ("D.kicad_sym", "20231120", "A", "20231120")] {
+        provide { std.sys.MemFs(), std.tasks.Tasks.Deterministic } {
+            std.sys.Fs.make_dir_all("/p")?
+            std.sys.write_text("/p/S.kicad_sym", from)?
+            assert add("symbol", "S", "S.kicad_sym").code == "LCS_OK"
+            // Made by something else before, or not there at all.
+            let table = std.sys.Fs.read_text("/p/sym-lib-table")?
+            let rows = table.trim().strip_suffix(")")?
+            std.sys.write_text("/p/sym-lib-table", "${rows}(lib (name \"D\")(type \"KiCad\")(uri \"/p/${c.0}\")(options \"\")(descr \"\")))\n")?
+            if !c.1.is_empty() { std.sys.write_text("/p/${c.0}", "(kicad_symbol_lib (version ${c.1}) (generator \"y\"))\n")? }
+            let r = ask("symbol", "D")
+            r.source_library = "S"
+            r.names = [c.2.clone()]
+            let out = import_items(r)
+            assert out.error == "" && out.items[0].status == "LIS_SAVED"
+            let now = std.sys.Fs.read_text(if c.0.ends_with("dir") { "/p/${c.0}/${c.2}.kicad_sym" } else { "/p/${c.0}" })?
+            assert now.contains("(version ${c.3})") && now.contains("\"${c.2}\"")
+        }
+    }
+}
+
 test "a library of one file for each symbol is made as a folder" {
     provide { std.sys.MemFs(), std.tasks.Tasks.Deterministic } {
         std.sys.Fs.make_dir_all("/p")?

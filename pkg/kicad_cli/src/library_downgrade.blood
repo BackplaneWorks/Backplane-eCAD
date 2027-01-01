@@ -90,6 +90,62 @@ pub fn downgrade_footprint(src: str, target: Target, omit: bool, at: Reading = R
     Lowered { text: if v9 { made.pretty() } else { kicad_cli.upgrade.all_copper(made.pretty()) }, losses: done.losses.clone() }
 }
 
+/// The footprint file `src` in a form that whatever reads files of the board format `version` reads, too: that of KiCad 10, 9 or 8. Fails
+/// with what such a file cannot say, as nothing may be lost in silence.
+pub fn footprint_like(src: str, version: i64) -> str needs { std.sys.Fs } fails { kicad_cli.upgrade.NoUpgrade } {
+    let .Some(target) = find_target(if version < 20260206 { "9.0" } else { "10.0" }) else { fail refuse("a format that is not known") }
+    let done = downgrade_footprint(src, target, false)?
+    for l in done.losses { match l.fate { .Keep | .Skip => {}, _ => fail refuse(l.what) } }
+    if done.lost || done.text.is_empty() { fail refuse(if done.why.is_empty() { "something that no older KiCad has" } else { done.why }) }
+    if version >= 20241229 { return done.text.clone() }
+    for_eight(kicad_sexpr.tree(done.text) catch { _ => fail refuse("a file that cannot be read") }, "")?.pretty()
+}
+
+/// Part `t` of a footprint in the form of KiCad 9, in `parent`, as KiCad 8 has it.
+priv fn for_eight(t: kicad_sexpr.Tree, parent: str) -> kicad_sexpr.Tree fails { kicad_cli.upgrade.NoUpgrade } {
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in t.items() {
+        if x is .Atom(_) { out.push(x.clone()); continue }
+        let head = x.head()
+        match head {
+            "version" => { out.push(node("version", "20240108")); continue }
+            "generator_version" => { out.push(kicad_sexpr.strings("generator_version", ["8.0"])); continue }
+            "embedded_fonts" => { if x.arg(0) == "yes" { fail refuse("embedded fonts") }; continue }
+            "embedded_files" => { if x.parts().any({ f => f.is("file") }) { fail refuse("embedded files") }; continue }
+            "tenting" => fail refuse("tenting of its own on a pad")
+            "padstack" => fail refuse("a pad with other shapes on other layers")
+            "table" => fail refuse("a table")
+            "placement" => { if x.value("enabled", 0) == "yes" { fail refuse("a placement area") }; continue }
+            "margins" => { if !usual_margins(t, x) { fail refuse("margins of its own in a text box") }; continue }
+            // Nothing and none were the same.
+            "clearance" | "solder_mask_margin" | "solder_paste_margin" | "solder_paste_margin_ratio" | "solder_paste_ratio" => {
+                if t.head().starts_with("fp_") { fail refuse("a drawing with a solder mask") }
+                if (t.is("pad") || t.is("footprint")) && (kicad_sexpr.fixed(x.arg(0), 6) ?? 0) == 0 { fail refuse("a $head of 0") }
+                if head == "solder_paste_margin_ratio" && t.is("footprint") { out.push(node("solder_paste_ratio", x.arg(0))); continue }
+            }
+            "layers" => if t.head().starts_with("fp_") { fail refuse("a drawing with a solder mask") }
+            _ => {}
+        }
+        if head == "layer" || head == "layers" {
+            for w in x.parts() { if (std.num.parse_u64(w.text().strip_prefix("User.") ?? "") ?? 0) > 9 { fail refuse("layer ${w.text()}") } }
+        }
+        out.push(for_eight(x, t.head())?)
+    }
+    .List(move out)
+}
+
+/// Whether a text box has the margins that KiCad 8 gives every one.
+priv fn usual_margins(t: kicad_sexpr.Tree, m: kicad_sexpr.Tree) -> bool {
+    let high = if t.find("effects") is .Some(e) && e.find("font") is .Some(f) && f.find("size") is .Some(s) { kicad_sexpr.fixed(s.arg(0), 6) ?? 0 } else { 1500000 }
+    let pen = if t.find("stroke") is .Some(s) { kicad_sexpr.fixed(s.value("width", 0), 6) ?? 0 } else { 0 }
+    let usual = pen / 2 + high * 3 / 4
+    for i in 0u64..4 {
+        let d = (kicad_sexpr.fixed(m.arg(i), 6) ?? 0) - usual
+        if d > 2 || d < -2 { return false }
+    }
+    true
+}
+
 /// The name of a footprint without that of its library.
 priv fn own_name(s: str) -> str { let i = s.find(":") ?? return s.clone(); s[i + 1..s.len()].clone() }
 
@@ -357,5 +413,27 @@ test "a failed export takes away only the folders it made" {
         std.sys.Fs.write("/there/own/a.txt", std.bytes.of_str("x"))?
         m.undo()
         assert std.sys.Fs.exists("/there/old/kept.txt")? && !std.sys.Fs.exists("/there/new")? && !std.sys.Fs.exists("/there/own")?
+    }
+}
+
+test "a footprint in the format of the library it goes into" {
+    provide { std.sys.MemFs } {
+        let body = "(layer \"F.Cu\") (attr smd) (property \"Reference\" \"R\" (at 0 0 0) (layer \"F.SilkS\") (effects (font (size 1 1) (thickness 0.15))))"
+        let pad = "(pad \"1\" smd rect (at 0 0) (size 1 1) (layers \"F.Cu\" \"F.Mask\")"
+        let src = "(footprint \"P\" (version 20241229) (generator \"pcbnew\") (generator_version \"9.0\") $body $pad))"
+        for v in [(20240108i64, "20240108"), (20221018, "20240108"), (20241229, "20241229"), (20250101, "20241229"), (20260206, "20260206"), (20260616, "20260206")] {
+            let t = kicad_sexpr.tree(footprint_like(src, v.0)?)?
+            assert t.value("version", 0) == v.1 && t.find("pad").is_some() && (t.find("embedded_fonts").is_none() || v.1 != "20240108")
+        }
+        let box = "(fp_text_box \"t\" (start 0 0) (end 5 5) (margins 0.8 0.8 0.8 0.8) (layer \"F.SilkS\") (effects (font (size 1 1) (thickness 0.15))) (border yes) (stroke (width 0.1) (type solid)))"
+        assert !footprint_like("(footprint \"P\" (version 20241229) (generator \"pcbnew\") (generator_version \"9.0\") $body $pad) $box)", 20240108)?.contains("margins")
+        for c in [("$box", "0.8 0.8 0.8 0.8", "1 1 1 1", "margins"), ("$pad (tenting front))", "", "", "tenting"), ("$pad (clearance 0))", "", "", "clearance of 0"),
+            ("(fp_line (start 0 0) (end 1 1) (stroke (width 0.1) (type solid)) (layers \"F.Cu\" \"F.Mask\"))", "", "", "solder mask"), ("(fp_line (start 0 0) (end 1 1) (stroke (width 0.1) (type solid)) (layer \"User.12\"))", "", "", "layer User.12")] {
+            let more = if c.1.is_empty() { c.0.clone() } else { c.0.replace(c.1, c.2) }
+            let text = "(footprint \"P\" (version 20241229) (generator \"pcbnew\") (generator_version \"9.0\") $body $more)"
+            let why = try { let _ = footprint_like(text, 20240108)?; "" } catch { kicad_cli.upgrade.NoUpgrade { what } => what.clone() }
+            assert why.contains(c.3)
+            assert footprint_like(text, 20241229)?.contains("20241229")
+        }
     }
 }

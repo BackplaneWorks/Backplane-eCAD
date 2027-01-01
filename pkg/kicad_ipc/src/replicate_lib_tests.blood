@@ -251,3 +251,30 @@ test "SaveFootprintToLibrary resolves global variables, stock fallback and proje
         assert !(std.sys.Fs.exists("/wrong.pretty") ?? true)
     }
 }
+
+test "SaveFootprintToLibrary writes the format the library has already" {
+    for c in [("", "", "20261031"), ("20240108", "", "20240108"), ("20221018", "20241229", "20241229"), ("none", "", "20240108")] {
+        provide { std.sys.MemFs(), std.sys.Random.Fixed } {
+            let dir = "/project"
+            std.sys.Fs.make_dir_all("$dir/L.pretty")?
+            for i in 0u64..2 {
+                let v = if i == 0 { c.0 } else { c.1 }
+                if !v.is_empty() { std.sys.write_text("$dir/L.pretty/old$i.kicad_mod", if v == "none" { "(module old (layer F.Cu) (tedit 5A02FF57))" } else { "(footprint \"old$i\" (version $v) (generator \"pcbnew\") (layer \"F.Cu\"))" })? }
+            }
+            let .Some(d) = open_rep_mini("$dir/board.kicad_pcb") else { assert false; return }
+            let req = std.bytes.Bytes.new()
+            put_id(mut req, 2, "00000000-0000-4000-8000-000000001001")
+            put_text(mut req, 3, "$dir/L.pretty")
+            put_text(mut req, 4, "New")
+            let board = d.version
+            d.version = 20261031
+            let r = save_footprint_to_library(mut d, test_call("kiapi.backplane.SaveFootprintToLibrary"), req.view_of())
+            d.version = board
+            assert r.code == OK
+            let t = kicad_sexpr.tree(std.sys.Fs.read_text("$dir/L.pretty/New.kicad_mod")?)?
+            let inner = if t.is("footprint") { t.clone() } else { t.find("footprint") ?? t.clone() }
+            assert (if t.value("version", 0).is_empty() { inner.value("version", 0) } else { t.value("version", 0) }) == c.2
+            assert inner.find("pad").is_some()
+        }
+    }
+}
