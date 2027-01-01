@@ -782,6 +782,35 @@ impl Doc {
         let layer_id = |name: &str| self.layers.iter().find(|l| l.name == name).map(|l| l.id);
         let front = layer_id("F.Cu");
         let back = layer_id("B.Cu");
+        let copper_ids: std::collections::HashSet<i32> = self.layers.iter().filter(|l| l.copper).map(|l| l.id).collect();
+        let back_non_copper: std::collections::HashSet<i32> = self
+            .layers
+            .iter()
+            .filter(|l| !l.copper && l.name.starts_with("B."))
+            .map(|l| l.id)
+            .collect();
+        let mut th_pads: Vec<bool> = vec![false; self.items.len()];
+        if info.kind == KB_DOC_BOARD {
+            // A plated through-hole pad has a drill hole and copper on both outer layers (or >1 copper layer).
+            let mut pad_flags: Vec<u8> = vec![0; self.items.len()];
+            for p in &prims {
+                let idx = p.item as usize;
+                if self.items.get(idx).is_some_and(|t| t.kind == KB_ITEM_PAD) {
+                    if p.layer == KB_LAYER_HOLE as i32 || p.flags & KB_FLAG_HOLE != 0 {
+                        pad_flags[idx] |= 1;
+                    } else if Some(p.layer) == front {
+                        pad_flags[idx] |= 2;
+                    } else if Some(p.layer) == back {
+                        pad_flags[idx] |= 4;
+                    }
+                }
+            }
+            for (idx, f) in pad_flags.into_iter().enumerate() {
+                if f & 0b111 == 0b111 {
+                    th_pads[idx] = true;
+                }
+            }
+        }
         let infer = info.kind == KB_DOC_SCHEMATIC && match self.legacy_dots {
             Some(legacy) => legacy,
             None => {
@@ -814,14 +843,20 @@ impl Doc {
                 .get(p.item as usize)
                 .ok_or("Invalid Blood primitive owner")?;
             let layer = p.layer;
+            let kind = self.items[p.item as usize].kind;
+            let is_th_pad = info.kind == KB_DOC_BOARD
+                && kind == KB_ITEM_PAD
+                && th_pads.get(p.item as usize).copied().unwrap_or(false)
+                && copper_ids.contains(&layer);
             let color = if p.flags & (KB_FLAG_HOLE | KB_FLAG_BACKGROUND) != 0
                 || layer == KB_LAYER_HOLE as i32
             {
                 0x10161eff
+            } else if is_th_pad {
+                crate::canvas::TH_PAD_COLOR
             } else {
                 *colors.get(&layer).unwrap_or(&0x9ca3afff)
             };
-            let kind = self.items[p.item as usize].kind;
             let (body, body_face) = if kind == KB_ITEM_SYMBOL && layer == KB_LAYER_SYMBOL as i32 {
                 self.looks.of_body(self.items[p.item as usize], p.kind == KB_PRIM_TEXT, &mut drawn)
             } else {
@@ -846,19 +881,26 @@ impl Doc {
                 8
             } else if kind == KB_ITEM_ZONE {
                 0
+            } else if back_non_copper.contains(&layer) {
+                // Back silkscreen, fab, courtyard, mask, and paste sit below copper when viewed from the front.
+                0
             } else if matches!(kind, KB_ITEM_TRACK | KB_ITEM_PAD | KB_ITEM_VIA) {
-                let base = if Some(layer) == front {
-                    5
-                } else if Some(layer) == back {
-                    3
+                if is_th_pad || kind == KB_ITEM_VIA {
+                    6
                 } else {
-                    1
-                };
-                base + usize::from(kind != KB_ITEM_TRACK)
+                    let base = if Some(layer) == front {
+                        5
+                    } else if Some(layer) == back {
+                        3
+                    } else {
+                        1
+                    };
+                    base + usize::from(kind != KB_ITEM_TRACK)
+                }
             } else {
                 7
             };
-            let color = if info.kind == KB_DOC_BOARD && pass == 0 && p.flags & KB_FLAG_FILLED != 0 {
+            let color = if info.kind == KB_DOC_BOARD && kind == KB_ITEM_ZONE && p.flags & KB_FLAG_FILLED != 0 {
                 (color & 0xffffff00) | 0x52
             } else {
                 color
@@ -1048,11 +1090,18 @@ impl Doc {
             let inner = name.strip_prefix("In").and_then(|n| n.strip_suffix(".Cu")).and_then(|n| n.parse().ok());
             (l.id, match name {
                 "F.Cu" => 0,
-                "B.Cu" => usize::MAX,
-                _ => inner.unwrap_or(usize::MAX - 1),
+                "B.Cu" => usize::MAX - 1,
+                _ => inner.unwrap_or(usize::MAX - 2),
             })
         }).collect();
-        let rank = |pass: usize, layer: i32| if pass < 3 { usize::MAX - depth.get(&layer).copied().unwrap_or(0) } else { 0 };
+        // Back non-copper layers (absent from `depth`) sort at rank 0 before B.Cu/inner/F.Cu zones.
+        let rank = |pass: usize, layer: i32| {
+            if pass < 3 {
+                depth.get(&layer).map_or(0, |&d| usize::MAX - d)
+            } else {
+                0
+            }
+        };
         if info.kind == KB_DOC_BOARD {
             for (n, pass) in passes[..3].iter_mut().enumerate() {
                 pass.sort_by_key(|(i, _)| rank(n, i.layer));
@@ -1156,6 +1205,7 @@ impl Doc {
     fn finish(&mut self, mut scene: Scene) -> R<()> {
         if self.kind == KB_DOC_BOARD {
             scene.tethers = self.drawn_tethers();
+            scene.net_labels = self.drawn_net_labels(&scene);
             scene.hidden.extend(
                 self.layers
                     .iter()
@@ -1173,6 +1223,125 @@ impl Doc {
         }
         self.scene = Some(scene);
         Ok(())
+    }
+
+    /// Build zoom-adaptive KiCad net name labels for pads, tracks, and vias on a board.
+    fn drawn_net_labels(&self, scene: &Scene) -> std::sync::Arc<[crate::canvas::NetLabel]> {
+        use crate::canvas::{NetLabel, NetLabelKind};
+        let copper: std::collections::HashSet<i32> = self.layers.iter().filter(|l| l.copper).map(|l| l.id).collect();
+        let mut interned: HashMap<(u32, u32), std::sync::Arc<str>> = HashMap::new();
+        let mut seen_owner: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let mut labels = Vec::new();
+        for (item, &owner) in scene.items().iter().zip(self.owners.iter()) {
+            if !copper.contains(&item.layer) {
+                continue;
+            }
+            let Some(t) = self.items.get(owner as usize) else {
+                continue;
+            };
+            if t.net_len == 0 {
+                continue;
+            }
+            let kind = match t.kind {
+                KB_ITEM_PAD => NetLabelKind::Pad,
+                KB_ITEM_TRACK => NetLabelKind::Track,
+                KB_ITEM_VIA => NetLabelKind::Via,
+                _ => continue,
+            };
+            if matches!(kind, NetLabelKind::Pad | NetLabelKind::Via) && !seen_owner.insert(owner) {
+                continue;
+            }
+            let text = if let Some(s) = interned.get(&(t.net_off as u32, t.net_len as u32)) {
+                s.clone()
+            } else {
+                let Ok(raw) = self.text_at(t.net_off, t.net_len) else { continue };
+                if raw.is_empty() {
+                    continue;
+                }
+                let arc: std::sync::Arc<str> = std::sync::Arc::from(raw);
+                interned.insert((t.net_off as u32, t.net_len as u32), arc.clone());
+                arc
+            };
+            match (kind, &item.shape) {
+                (NetLabelKind::Track, Shape::Line(a, b, w)) => {
+                    let dx = b[0] - a[0];
+                    let dy = b[1] - a[1];
+                    let len = dx.hypot(dy);
+                    if len > 1e-4 && *w > 1e-4 {
+                        labels.push(NetLabel {
+                            kind,
+                            layer: item.layer,
+                            item_id: item.id,
+                            pos: [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5],
+                            size: [len, *w],
+                            angle: (-dy).atan2(dx).to_degrees(),
+                            text,
+                        });
+                    }
+                }
+                (NetLabelKind::Via, Shape::Circle(p, r, _)) => {
+                    if *r > 1e-4 {
+                        labels.push(NetLabel {
+                            kind,
+                            layer: -1,
+                            item_id: item.id,
+                            pos: *p,
+                            size: [*r * 2.0, *r * 2.0],
+                            angle: 0.0,
+                            text,
+                        });
+                    }
+                }
+                (NetLabelKind::Pad, shape) => {
+                    let layer = if item.color == crate::canvas::TH_PAD_COLOR { -1 } else { item.layer };
+                    let pad_angle = mm(t.angle.into());
+                    let geom = match shape {
+                        Shape::Circle(p, r, _) if *r > 1e-4 => Some((*p, [*r * 2.0, *r * 2.0], 0.0)),
+                        Shape::Rect(p, sz, ang, _) if sz[0] > 1e-4 && sz[1] > 1e-4 => Some((*p, *sz, *ang)),
+                        Shape::Line(a, b, w) if *w > 1e-4 => {
+                            let dx = b[0] - a[0];
+                            let dy = b[1] - a[1];
+                            let len = dx.hypot(dy) + *w;
+                            Some((
+                                [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5],
+                                [len, *w],
+                                (-dy).atan2(dx).to_degrees(),
+                            ))
+                        }
+                        Shape::Polygon(pts, _) if pts.len() >= 3 => {
+                            // Project vertices into the pad's rotated local frame to recover true [w, h].
+                            let (sa, ca) = pad_angle.to_radians().sin_cos();
+                            let (mut min_u, mut max_u) = (f64::INFINITY, f64::NEG_INFINITY);
+                            let (mut min_v, mut max_v) = (f64::INFINITY, f64::NEG_INFINITY);
+                            for &[px, py] in pts.iter() {
+                                let u = px * ca - py * sa;
+                                let v = px * sa + py * ca;
+                                min_u = min_u.min(u);
+                                max_u = max_u.max(u);
+                                min_v = min_v.min(v);
+                                max_v = max_v.max(v);
+                            }
+                            let cu = (min_u + max_u) * 0.5;
+                            let cv = (min_v + max_v) * 0.5;
+                            let cx = cu * ca + cv * sa;
+                            let cy = -cu * sa + cv * ca;
+                            let (w, h) = (max_u - min_u, max_v - min_v);
+                            if w > 1e-4 && h > 1e-4 {
+                                Some(([cx, cy], [w, h], pad_angle))
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some((pos, size, angle)) = geom {
+                        labels.push(NetLabel { kind, layer, item_id: item.id, pos, size, angle, text });
+                    }
+                }
+                _ => {}
+            }
+        }
+        labels.into()
     }
     fn worksheet(&mut self, scene: &mut Scene) {
         use crate::editors::page_settings::parse_page_settings;

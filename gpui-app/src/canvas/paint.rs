@@ -79,6 +79,16 @@ fn light_paint_color(color: u32, preserve_fill: bool, light: bool) -> u32 {
     }
 }
 
+fn canvas_paint_color(color: u32, preserve_fill: bool, background: u32, light: bool) -> u32 {
+    if !light {
+        if matches!(color >> 8, 0x10161e | 0x0a0e14) {
+            return (background << 8) | (color & 0xff);
+        }
+        return color;
+    }
+    light_paint_color(color, preserve_fill, true)
+}
+
 fn screen([x, y]: XY) -> Point<Pixels> {
     point(px(x as f32), px(y as f32))
 }
@@ -198,15 +208,18 @@ impl Batch {
             ],
         );
     }
-    fn grid(&mut self, view: &Viewport, [x, y, w, h]: Rect, light: bool) {
+    fn grid(&mut self, view: &Viewport, [x, y, w, h]: Rect, light: bool, custom: Option<(u32, u32)>) {
         let Some(step) = view.grid_step() else { return };
         // The lattice goes through the grid origin.
         let [ox, oy] = view.transform().project(view.grid_at);
         let first = |a: f64, o: f64| a + (o - a).rem_euclid(step);
         let mut i = first(x, ox);
         let j0 = first(y, oy);
-        let color = if light { 0xb7c7cdff } else { 0x394654ff };
-        let line = if light { 0xe1e9ebff } else { 0x202b36ff };
+        let (color, line) = match custom {
+            Some((dot, ln)) if !light => (dot, ln),
+            _ if light => (0xb7c7cdff, 0xe1e9ebff),
+            _ => (0x394654ff, 0x202b36ff),
+        };
         if view.lines {
             let mut j = j0;
             while j < y + h {
@@ -267,7 +280,7 @@ impl Mesh {
     fn vertices(&self) -> usize {
         self.chunks.iter().map(|c| c.vertices()).sum()
     }
-    fn paint(&self, w: &mut Window, t: Transform, light: bool) {
+    fn paint(&self, w: &mut Window, t: Transform, background: u32, light: bool) {
         let (zoom, delta) = self.placement(t);
         for batch in &self.chunks {
             for ((path, color), &is_fill) in batch.paths.iter().zip(batch.fills.iter()) {
@@ -275,7 +288,7 @@ impl Mesh {
                     path,
                     screen(delta),
                     zoom as f32,
-                    rgba(light_paint_color(*color, is_fill, light)),
+                    rgba(canvas_paint_color(*color, is_fill, background, light)),
                 );
             }
         }
@@ -322,6 +335,8 @@ impl Cache {
             // What is drawn over the document is not in the mesh.
             && (scene.veiled ^ self.scene.veiled) & !super::class::OVER == 0
             && scene.colors == self.scene.colors
+            && scene.via_color == self.scene.via_color
+            && scene.th_pad_color == self.scene.th_pad_color
             && scene.layer_alpha == self.scene.layer_alpha
             && scene.high_contrast == self.scene.high_contrast
             && (scene.high_contrast == super::HighContrastMode::Normal || scene.active_layer == self.scene.active_layer)
@@ -737,6 +752,8 @@ fn ensure_mesh(
             nets: scene.nets.clone(),
             veiled: scene.veiled,
             colors: scene.colors.clone(),
+            via_color: scene.via_color,
+            th_pad_color: scene.th_pad_color,
             layer_alpha: scene.layer_alpha.clone(),
             high_contrast: scene.high_contrast,
             active_layer: scene.active_layer,
@@ -766,6 +783,8 @@ fn ensure_mesh(
                 hidden: base.hidden,
                 veiled: base.veiled,
                 colors: base.colors,
+                via_color: base.via_color,
+                th_pad_color: base.th_pad_color,
                 layer_alpha: base.layer_alpha,
                 high_contrast: base.high_contrast,
                 active_layer: base.active_layer,
@@ -793,7 +812,7 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
     let start = std::time::Instant::now();
     let mut batch = Batch::default();
     if scene.veiled & super::class::GRID == 0 {
-        batch.grid(view, frame, light);
+        batch.grid(view, frame, light, scene.grid_colors);
     }
     let t = view.transform();
     let [x, y, width, height] = frame;
@@ -812,13 +831,13 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
     // Keep the previous picture during edits, but allow progressive display
     // on slow opens after the typical board's first-frame budget.
     if let Some(previous) = &cache.previous {
-        previous.paint(w, t, light);
+        previous.paint(w, t, background, light);
     } else if cache
         .stream
         .as_ref()
         .is_none_or(|s| s.started.elapsed().as_millis() >= 50)
     {
-        cache.mesh.paint(w, t, light);
+        cache.mesh.paint(w, t, background, light);
     }
     let mut complete = cache.stream.is_none() && cache.previous.is_none() && !cache.failed;
     drop(slot);
@@ -836,10 +855,11 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
             complete &= cache.stream.is_none() && cache.previous.is_none() && !cache.failed;
             // A schematic has thin strokes on bare paper. A board has
             // solid copper and dark pad labels that need bright fills.
-            cache.previous.as_ref().unwrap_or(&cache.mesh).paint(w, t, light && scene.nets.is_empty());
+            cache.previous.as_ref().unwrap_or(&cache.mesh).paint(w, t, background, light && scene.nets.is_empty());
         }
     }
 
+    draw_net_labels(&mut batch, scene, t, frame, light);
     overlays(&mut batch, scene, t, frame, false, light);
     // KiCad marks the origins with a cross in a circle, one of them slanted. None at the page's corner.
     let grid = view.grid_at != [0.; 2] && scene.veiled & super::class::GRID == 0;
@@ -1506,6 +1526,157 @@ fn draw_triangulated(batch: &mut Batch, color: u32, pts: &[XY]) {
     }
 }
 
+/// Normalize a screen text angle in degrees into `(-90, 90]` so labels always read upright.
+fn upright_angle(mut deg: f64) -> f64 {
+    deg = deg.rem_euclid(360.0);
+    if deg > 270.0 {
+        deg -= 360.0;
+    } else if deg > 90.0 {
+        deg -= 180.0;
+    }
+    deg
+}
+
+/// Draw zoom-adaptive KiCad net name labels on pads, tracks, and vias.
+fn draw_net_labels(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width, height]: Rect, light: bool) {
+    if scene.net_labels.is_empty() {
+        return;
+    }
+    let s = t.scale;
+    // Below ~5 px/mm nothing on a typical board is wide enough to carry readable net text.
+    if s < 5.0 {
+        return;
+    }
+    let (r, b) = (x + width, y + height);
+    for label in scene.net_labels.iter() {
+        let cls = match label.kind {
+            super::NetLabelKind::Pad => super::class::PADS,
+            super::NetLabelKind::Track => super::class::TRACKS,
+            super::NetLabelKind::Via => super::class::VIAS,
+        };
+        if scene.veiled & cls != 0 {
+            continue;
+        }
+        if label.layer >= 0 && scene.hidden.contains(&label.layer) {
+            continue;
+        }
+        let standing_out = scene.selected.contains(&label.item_id) || scene.highlighted.contains(&label.item_id);
+        let inactive = !standing_out
+            && label.layer >= 0
+            && scene.active_layer.is_some_and(|active| label.layer != active);
+        if inactive && scene.high_contrast == super::HighContrastMode::Hidden {
+            continue;
+        }
+        let text_w = super::text_width(&label.text).max(0.75);
+        match label.kind {
+            super::NetLabelKind::Pad => {
+                let p = t.project(label.pos);
+                let w_px = label.size[0] * s;
+                let h_px = label.size[1] * s;
+                let max_dim = w_px.max(h_px);
+                if p[0] + max_dim < x || p[0] - max_dim > r || p[1] + max_dim < y || p[1] - max_dim > b {
+                    continue;
+                }
+                let (long, short, extra_rot) = if h_px > w_px * 1.15 {
+                    (h_px, w_px, 90.0)
+                } else {
+                    (w_px, h_px, 0.0)
+                };
+                if long < 18.0 || short < 9.0 {
+                    continue;
+                }
+                let th = (short * 0.56).min((long * 0.82) / text_w).clamp(0.0, 14.0);
+                if th < 5.2 {
+                    continue;
+                }
+                let mut ang = label.angle + extra_rot;
+                if t.flipped {
+                    ang = -ang;
+                }
+                let ang = upright_angle(ang);
+                let alpha = if inactive && scene.high_contrast == super::HighContrastMode::Dimmed {
+                    0x55
+                } else {
+                    0xe6
+                };
+                let dark_ink = standing_out || light;
+                let col = if dark_ink { 0x10121600 | alpha } else { 0xffffff00 | alpha };
+                if !dark_ink && label.layer < 0 {
+                    // Subtle backdrop stroke so white net names stay crisp across bright gold TH-pad rings and dark drill holes.
+                    batch.text(0x08090b00 | (alpha / 2), [p[0] + 0.75, p[1] + 0.75], &label.text, th, ang);
+                }
+                batch.text(col, p, &label.text, th, ang);
+            }
+            super::NetLabelKind::Track => {
+                let w_px = label.size[1] * s;
+                let len_px = label.size[0] * s;
+                if w_px < 9.0 || len_px < 32.0 {
+                    continue;
+                }
+                let th = (w_px * 0.65).clamp(5.5, 13.0);
+                let label_px = text_w * th;
+                if label_px > len_px * 0.88 {
+                    continue;
+                }
+                let p = t.project(label.pos);
+                let half_len = len_px * 0.5;
+                if p[0] + half_len < x || p[0] - half_len > r || p[1] + half_len < y || p[1] - half_len > b {
+                    continue;
+                }
+                let mut ang = label.angle;
+                if t.flipped {
+                    ang = 180.0 - ang;
+                }
+                let ang = upright_angle(ang);
+                let alpha = if inactive && scene.high_contrast == super::HighContrastMode::Dimmed {
+                    0x44
+                } else {
+                    0xcc
+                };
+                let col = if standing_out || light { 0x10121600 | alpha } else { 0xffffff00 | alpha };
+                let step = (label_px * 2.2).max(180.0);
+                if len_px <= step * 1.35 {
+                    if p[0] >= x - label_px && p[0] <= r + label_px && p[1] >= y - label_px && p[1] <= b + label_px {
+                        batch.text(col, p, &label.text, th, ang);
+                    }
+                } else {
+                    let (sa, ca) = (-ang).to_radians().sin_cos();
+                    let span = (len_px - label_px) * 0.5;
+                    let count = ((span * 2.0) / step).floor() as i32;
+                    let start = -0.5 * (count as f64) * step;
+                    for k in 0..=count {
+                        let d = start + (k as f64) * step;
+                        let q = [p[0] + ca * d, p[1] + sa * d];
+                        if q[0] >= x - label_px && q[0] <= r + label_px && q[1] >= y - label_px && q[1] <= b + label_px {
+                            batch.text(col, q, &label.text, th, ang);
+                        }
+                    }
+                }
+            }
+            super::NetLabelKind::Via => {
+                let d_px = label.size[0] * s;
+                if d_px < 20.0 {
+                    continue;
+                }
+                let p = t.project(label.pos);
+                if p[0] + d_px < x || p[0] - d_px > r || p[1] + d_px < y || p[1] - d_px > b {
+                    continue;
+                }
+                let th = (d_px * 0.40).min((d_px * 0.80) / text_w).clamp(0.0, 12.0);
+                if th < 5.2 {
+                    continue;
+                }
+                // Vias have a bright silver ring and dark drill hole; subtle dark backdrop keeps white net text crisp across both.
+                let col = if light { 0x101216e6 } else { 0xfffffff0 };
+                if !light {
+                    batch.text(0x08090b99, [p[0] + 0.75, p[1] + 0.75], &label.text, th, 0.0);
+                }
+                batch.text(col, p, &label.text, th, 0.0);
+            }
+        }
+    }
+}
+
 fn item_sketched(scene: &Scene, item: &super::Item) -> bool {
     if scene.sketch == 0 || item.layer < 0 {
         return false;
@@ -1575,7 +1746,31 @@ fn shapes<'a>(
         } else if item.color == super::pictures::FRAME {
             continue;
         } else {
-            let mut base = scene.colors.get(&item.layer).copied().unwrap_or(item.color);
+            let is_hole = item.layer == kicad_blood_sys::KB_LAYER_HOLE as i32
+                || matches!(item.color >> 8, 0x10161e | 0x0a0e14);
+            let is_via_copper = !is_hole
+                && item_class(scene, item).is_some_and(|c| c & super::class::VIAS != 0);
+            let is_th_pad = !is_hole && item.color == super::TH_PAD_COLOR;
+            let mut base = if is_hole {
+                item.color
+            } else if is_via_copper && let Some(vc) = scene.via_color {
+                vc
+            } else if is_th_pad && let Some(pc) = scene.th_pad_color {
+                pc
+            } else if let Some(&override_c) = scene.colors.get(&item.layer) {
+                let item_a = item.color & 0xff;
+                let is_zone_fill = item_a < 0xff
+                    && item_class(scene, item).is_some_and(|c| c & super::class::ZONES != 0);
+                if is_zone_fill {
+                    (override_c & 0xffffff00) | item_a
+                } else {
+                    override_c
+                }
+            } else if is_th_pad {
+                (item.color & 0xffffff00) | 0xff
+            } else {
+                item.color
+            };
             if scene.net_color_mode == super::NetColorMode::All && scene.copper_layers.contains(&item.layer) {
                 let net = item_net(scene, item);
                 if net != 0
@@ -1584,13 +1779,13 @@ fn shapes<'a>(
                     base = (nc & 0xffffff00) | (base & 0xff);
                 }
             }
-            if inactive && scene.high_contrast == super::HighContrastMode::Dimmed {
+            if inactive && !is_hole && !is_via_copper && !is_th_pad && scene.high_contrast == super::HighContrastMode::Dimmed {
                 // KiCad default m_hiContrastFactor = 0.2 (80% dimmed); never brighten above input alpha.
                 let a = base & 0xff;
                 let dimmed = (a / 5).max(0x18.min(a));
                 base = (base & 0xffffff00) | dimmed;
             }
-            if let Some(&mult) = scene.layer_alpha.get(&item.layer) {
+            if !is_hole && let Some(&mult) = scene.layer_alpha.get(&item.layer) {
                 let scaled = ((base & 0xff) * u32::from(mult) + 127) / 255;
                 base = (base & 0xffffff00) | scaled;
             }
@@ -2989,6 +3184,34 @@ fn net_color_mode_cycles_and_overrides_copper_and_ratsnest() {
     assert_eq!(item_color(&scene, 2), 0x8834c8ff);
     assert_eq!(item_color(&scene, 3), 0x888888ff);
     assert_eq!(wire_color(&scene), 0xe6fbffd8);
+}
+
+#[test]
+fn upright_angle_and_net_labels_draw_when_zoomed_in() {
+    use super::{NetLabel, NetLabelKind};
+    assert!((upright_angle(0.0) - 0.0).abs() < 1e-6);
+    assert!((upright_angle(45.0) - 45.0).abs() < 1e-6);
+    assert!((upright_angle(90.0) - 90.0).abs() < 1e-6);
+    assert!((upright_angle(180.0) - 0.0).abs() < 1e-6);
+    assert!((upright_angle(135.0) - (-45.0)).abs() < 1e-6);
+    assert!((upright_angle(270.0) - 90.0).abs() < 1e-6);
+    assert!((upright_angle(-90.0) - 90.0).abs() < 1e-6);
+    assert!((upright_angle(-45.0) - (-45.0)).abs() < 1e-6);
+
+    let mut scene = Scene::default();
+    scene.net_labels = vec![
+        NetLabel { kind: NetLabelKind::Pad, layer: 0, item_id: 1, pos: [10.0, 10.0], size: [1.6, 0.8], angle: 0.0, text: "GND".into() },
+        NetLabel { kind: NetLabelKind::Track, layer: 0, item_id: 2, pos: [20.0, 10.0], size: [6.0, 0.5], angle: 0.0, text: "+48V".into() },
+        NetLabel { kind: NetLabelKind::Via, layer: -1, item_id: 3, pos: [30.0, 10.0], size: [0.8, 0.4], angle: 0.0, text: "GND".into() },
+    ].into();
+    let count = |scale: f64| {
+        let mut b = Batch::default();
+        draw_net_labels(&mut b, &scene, Transform { scale, offset: [0.0, 0.0], flipped: false }, [0.0, 0.0, 2000.0, 1000.0], false);
+        b.flush();
+        b.vertices()
+    };
+    assert_eq!(count(4.0), 0, "zoomed out should skip tiny net labels");
+    assert!(count(35.0) > 0, "zoomed in should draw pad, track, and via net labels");
 }
 
 #[test]

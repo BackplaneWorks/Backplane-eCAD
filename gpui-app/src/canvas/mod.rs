@@ -172,6 +172,36 @@ pub(crate) const PAD_NUMBER_LAYER: i32 = i32::MIN;
 pub(crate) const PAD_HOLE_LAYER: i32 = i32::MIN + 1;
 /// Its ink. On paper it is dark as well, as the white number goes over it.
 pub(crate) const PAD_HOLE: u32 = 0x0a0e15ff;
+/// Sentinel color identifying through-hole pad copper rings so themes can render them in
+/// `pad_through_hole` color (e.g. gold in Studio, teal in American Embedded) without changing
+/// single-layer SMD pad colors.
+pub(crate) const TH_PAD_COLOR: u32 = 0xecb028fe;
+
+/// Kind of copper item carrying a zoom-adaptive KiCad net name overlay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetLabelKind {
+    Pad,
+    Track,
+    Via,
+}
+
+/// Net name label drawn dynamically on pads, tracks, and vias when zoomed in enough to read.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NetLabel {
+    pub kind: NetLabelKind,
+    /// Board layer id for single-layer items, or `-1` for multi-layer through-hole pads/vias.
+    pub layer: i32,
+    /// Owner item id (footprint/track/via) for selection/highlight contrast.
+    pub item_id: u64,
+    /// World center in mm.
+    pub pos: XY,
+    /// Pad: `[width, height]` mm; Track: `[length, width]` mm; Via: `[outer_diameter, drill]` mm.
+    pub size: XY,
+    /// Rotation angle in degrees (counter-clockwise, KiCad convention).
+    pub angle: f64,
+    /// Net name text (interned across items sharing a net).
+    pub text: Arc<str>,
+}
 /// Signed-zero width sentinel on `Shape::Polygon` marking a filled ink polygon (outline-font
 /// glyphs and knockout text plates). `-0.0 == 0.0` keeps every geometric/measurement consumer
 /// treating it as a normal zero-width filled polygon, while `is_ink_fill` lets Light mode and
@@ -417,6 +447,14 @@ pub struct Scene {
     /// The routing plan, over the board and under what is selected.
     pub plan: Option<Arc<crate::plan::View>>,
     pub colors: HashMap<i32, u32>,
+    /// Override color (`0xRRGGBBAA`) for through-via copper rings (KiCad `via_through`).
+    pub via_color: Option<u32>,
+    /// Override color (`0xRRGGBBAA`) for through-hole pad copper rings (KiCad `pad_through_hole`).
+    pub th_pad_color: Option<u32>,
+    /// Optional `(dot_rgba, line_rgba)` override for the canvas grid.
+    pub grid_colors: Option<(u32, u32)>,
+    /// Zoom-adaptive KiCad net name labels for pads, tracks, and vias on a PCB.
+    pub(crate) net_labels: Arc<[NetLabel]>,
     /// High-contrast inactive-layer display mode.
     pub high_contrast: HighContrastMode,
     /// Active layer ID for high-contrast dimming/hiding.
@@ -618,6 +656,7 @@ impl Scene {
             !Arc::ptr_eq(&classes, &next.classes) && classes.get(old) != next.classes.get(now)
         };
         self.nets = next.nets.clone();
+        self.net_labels = next.net_labels.clone();
         self.pieces = next.pieces.clone();
         self.cell_boxes = next.cell_boxes.clone();
         self.tethers = next.tethers.clone();

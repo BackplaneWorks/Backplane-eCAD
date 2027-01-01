@@ -275,6 +275,113 @@ pub struct Options {
     pub timings: bool,
 }
 
+/// Action mapped to a scroll wheel input (`wheel`, `shift-wheel`, `ctrl-wheel`, `alt-wheel`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrollAction {
+    None,
+    Zoom,
+    Pan,
+    PanH,
+    PanV,
+}
+
+/// Host-configurable mouse wheel & trackpad gesture preferences (matching Backplane's `mousecfg::plot()`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CanvasInputPrefs {
+    /// Two-finger trackpad scroll (`ScrollDelta::Pixels`) pans; with Ctrl/Cmd it zooms.
+    pub scroll_pans: bool,
+    /// Trackpad pinch (`PinchEvent`) zooms at the pointer.
+    pub pinch_zoom: bool,
+    /// Invert zoom direction on wheel and pinch.
+    pub invert_zoom: bool,
+    /// Invert pan direction on trackpad and wheel pan.
+    pub invert_pan: bool,
+    pub wheel: ScrollAction,
+    pub shift_wheel: ScrollAction,
+    pub ctrl_wheel: ScrollAction,
+    pub alt_wheel: ScrollAction,
+}
+
+impl Default for CanvasInputPrefs {
+    fn default() -> Self {
+        // KiCad 10 defaults: wheel zooms, Shift+wheel pans vertically, Ctrl/Cmd+wheel pans horizontally,
+        // trackpad two-finger scroll pans, trackpad pinch zooms.
+        Self {
+            scroll_pans: true,
+            pinch_zoom: true,
+            invert_zoom: false,
+            invert_pan: false,
+            wheel: ScrollAction::Zoom,
+            shift_wheel: ScrollAction::PanV,
+            ctrl_wheel: ScrollAction::PanH,
+            alt_wheel: ScrollAction::None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ScrollStep {
+    None,
+    Pan([f64; 2]),
+    Zoom(f64),
+}
+
+fn scroll_zoom_factor(wheel: bool, y: f64, invert: bool) -> f64 {
+    let sign = if invert { -1.0 } else { 1.0 };
+    let d = if wheel { y * 16.0 } else { y } * sign;
+    (1.0 + d * 0.0015).clamp(0.5, 2.0)
+}
+
+fn resolve_scroll(
+    prefs: CanvasInputPrefs,
+    shift: bool,
+    ctrl: bool,
+    alt: bool,
+    wheel: bool,
+    dx: f64,
+    dy: f64,
+) -> ScrollStep {
+    const PAN_LINE: f64 = 40.0;
+    let pan_sign = if prefs.invert_pan { -1.0 } else { 1.0 };
+    if !wheel && prefs.scroll_pans {
+        return if ctrl {
+            ScrollStep::Zoom(scroll_zoom_factor(false, dy, prefs.invert_zoom))
+        } else {
+            ScrollStep::Pan([dx * pan_sign, dy * pan_sign])
+        };
+    }
+    let action = if shift {
+        prefs.shift_wheel
+    } else if ctrl {
+        prefs.ctrl_wheel
+    } else if alt {
+        prefs.alt_wheel
+    } else {
+        prefs.wheel
+    };
+    let k = if wheel { PAN_LINE } else { 1.0 };
+    match action {
+        ScrollAction::Zoom => ScrollStep::Zoom(scroll_zoom_factor(wheel, dy, prefs.invert_zoom)),
+        ScrollAction::Pan => ScrollStep::Pan([dx * k * pan_sign, dy * k * pan_sign]),
+        ScrollAction::PanH => ScrollStep::Pan([(if dx != 0.0 { dx } else { dy }) * k * pan_sign, 0.0]),
+        ScrollAction::PanV => ScrollStep::Pan([0.0, (if dy != 0.0 { dy } else { dx }) * k * pan_sign]),
+        ScrollAction::None => ScrollStep::None,
+    }
+}
+
+fn resolve_pinch(prefs: CanvasInputPrefs, delta: f32) -> Option<f64> {
+    if !prefs.pinch_zoom || !delta.is_finite() {
+        return None;
+    }
+    let raw = (1.0 + f64::from(delta)).clamp(0.5, 2.0);
+    let factor = if prefs.invert_zoom { 1.0 / raw } else { raw };
+    if (factor - 1.0).abs() < 1e-6 {
+        None
+    } else {
+        Some(factor)
+    }
+}
+
 /// The parts, nets and number of zones that `studio_outline` read last.
 type Outlined = (Rc<Vec<ui::OutlinePart>>, Rc<Vec<String>>, usize);
 
@@ -408,6 +515,8 @@ struct Sheet {
     custom_markers: bool,
     /// Last `(markers_gen, doc_handle, root_path, active_kicad, root_uuid, vis)` reflected in `scene.markers`.
     erc_stamp: Option<ErcCanvasStamp>,
+    /// Last canvas theme preset synced onto `scene` (`colors`, `via_color`, `th_pad_color`, `grid_colors`).
+    theme_preset: Option<crate::theme::ThemePreset>,
 }
 /// A lease's number, holder, items and area.
 type Region = (u64, String, Vec<u64>, Rect);
@@ -1004,7 +1113,7 @@ impl Sheet {
             // Those of a board are the view's own. Edit Grids changes them.
             (view.fast_grid_1, view.fast_grid_2) = (1.27, 0.635);
         }
-        let mut sheet = Self { unrouted, sketch: None, carried: None, dynamic_ratsnest_hidden: None, figured: None, ghosted: vec![], pasting: None, laid: None, foreseen: None, aim: None, free_ends: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), entered_group: None, bright: vec![], highlight_mem: Default::default(), sch_highlight: Default::default(), highlighted_net_chain: None, highlighted_sch_conn: None, highlight_bus_members: false, lit_later: None, lit_for: Default::default(), sim_exclusions: sim_exclusions::SimExclusionCache::default(), held: Default::default(), stale: true, look: true, shown, axis: None, inductor_preview: false, hidden_nets: Default::default(), manual_pair: Some([FRONT, BACK].map(String::from)), joins: None, queue: None, field_sources: None, mirrored: HashMap::new(), others: vec![], construction: None, children: vec![], plan: Default::default(), planned: None, grid_overrides, net_color_cache: None, custom_markers: false, erc_stamp: None };
+        let mut sheet = Self { unrouted, sketch: None, carried: None, dynamic_ratsnest_hidden: None, figured: None, ghosted: vec![], pasting: None, laid: None, foreseen: None, aim: None, free_ends: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), entered_group: None, bright: vec![], highlight_mem: Default::default(), sch_highlight: Default::default(), highlighted_net_chain: None, highlighted_sch_conn: None, highlight_bus_members: false, lit_later: None, lit_for: Default::default(), sim_exclusions: sim_exclusions::SimExclusionCache::default(), held: Default::default(), stale: true, look: true, shown, axis: None, inductor_preview: false, hidden_nets: Default::default(), manual_pair: Some([FRONT, BACK].map(String::from)), joins: None, queue: None, field_sources: None, mirrored: HashMap::new(), others: vec![], construction: None, children: vec![], plan: Default::default(), planned: None, grid_overrides, net_color_cache: None, custom_markers: false, erc_stamp: None, theme_preset: None };
         if is_sch {
             sheet.tools.layer = super::tools::NOTES.into();
             sheet.tools.graphic_width = 0.;
@@ -1053,6 +1162,7 @@ impl Sheet {
         self.scene.refresh_from(self.doc.scene()?);
         self.unrouted = self.doc.unrouted()?;
         self.layers = self.doc.layers()?;
+        self.theme_preset = None;
         self.refresh_net_colors();
         self.show_origins();
         self.show_unrouted(Default::default());
@@ -1074,6 +1184,32 @@ impl Sheet {
         self.children = self.children.drain(..).filter_map(|c| doc.child(&c.address).ok()).collect();
         self.refresh_review_focus()
     }
+    /// Apply a canvas theme preset's layer colors, via/through-hole pad overrides, and grid colors.
+    fn apply_theme(&mut self, preset: crate::theme::ThemePreset) {
+        if self.theme_preset == Some(preset) {
+            return;
+        }
+        self.theme_preset = Some(preset);
+        let (via, th_pad, dot, line) = crate::theme::special_colors(preset);
+        self.scene.via_color = via;
+        self.scene.th_pad_color = th_pad;
+        self.scene.grid_colors = dot.zip(line);
+        match preset {
+            crate::theme::ThemePreset::BackplaneStudio
+            | crate::theme::ThemePreset::AmericanEmbeddedDark => {
+                self.scene.colors.clear();
+                for l in &self.layers {
+                    let rgb = crate::theme::layer_color_for_preset(preset, &l.name);
+                    self.scene.colors.insert(l.id, (rgb << 8) | 0xff);
+                }
+            }
+            _ => {
+                self.scene.colors.clear();
+            }
+        }
+        self.stale = true;
+    }
+
     /// The layers for the panel beside the canvas.
     fn layer_entries(&self) -> Vec<ui::LayerEntry> {
         self
@@ -1082,7 +1218,7 @@ impl Sheet {
             .map(|l| {
                 let mut entry =
                     ui::LayerEntry::new(&l.name, l.copper, l.name.starts_with("F."), l.name.starts_with("B."));
-                entry.color = l.color >> 8;
+                entry.color = self.scene.colors.get(&l.id).copied().unwrap_or(l.color) >> 8;
                 entry.visible = !self.scene.hidden.contains(&l.id);
                 entry
             })
@@ -2650,6 +2786,12 @@ pub struct KicadBloodPane {
     /// Board path whose 3D viewer has been opened on this pane, even if hidden before first load finishes.
     viewer_3d_opened: Option<PathBuf>,
     message: Option<String>,
+    /// True when `message` is a clean confirmation (green, auto-dismisses) rather than a warning/error.
+    message_ok: bool,
+    /// Monotonic counter for cancelling stale message auto-dismiss timers.
+    message_gen: u64,
+    /// Host-configurable scroll/trackpad/pinch preferences matching Backplane's `mousecfg`.
+    input_prefs: CanvasInputPrefs,
     loading: Option<PathBuf>,
     /// Counts what was asked to be read: one file can be asked for twice.
     load_seq: u64,
@@ -3069,6 +3211,9 @@ impl KicadBloodPane {
             studio_generation: 0,
             viewer_3d_opened: None,
             message,
+            message_ok: false,
+            message_gen: 0,
+            input_prefs: CanvasInputPrefs::default(),
             loading: None,
             load_seq: 0,
             panning: None,
@@ -5270,6 +5415,7 @@ impl KicadBloodPane {
             self.ui.properties.clear();
             return;
         };
+        sheet.apply_theme(self.theme.canvas_preset);
         sheet.view.grid_mm = self.ui.status_bar.grid_mm;
         self.kept_grids.put_on(sheet, mode);
         sheet.view.grid_override_mm = sheet.grid_overrides.for_tool(mode, sheet.tools.mode());
@@ -5817,18 +5963,36 @@ impl KicadBloodPane {
             }
         } else if scoped {
             if ruled {
-                "Selected zone(s) filled. Run DRC to check connections, thermal reliefs and keepouts."
-                    .to_owned()
+                "Selected zone(s) filled.".to_owned()
             } else {
                 "Selected zone(s) filled without project clearance rules. Refill in KiCad and run DRC before fabrication."
                     .to_owned()
             }
         } else if ruled {
-            "Zones filled. Run DRC to check connections, thermal reliefs and keepouts.".to_owned()
+            "Zones filled.".to_owned()
         } else {
             "Zones filled without project clearance rules. Refill in KiCad and run DRC before fabrication."
                 .to_owned()
         }
+    }
+
+    /// Show a clean confirmation message that automatically clears after a short delay.
+    fn flash_ok(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
+        self.message_gen = self.message_gen.wrapping_add(1);
+        let seq = self.message_gen;
+        self.message = Some(text.into());
+        self.message_ok = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(3200)).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.message_gen == seq && this.message_ok {
+                    this.message = None;
+                    this.message_ok = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn fill_zones_scoped(
@@ -5940,7 +6104,7 @@ impl KicadBloodPane {
                     this.refresh(EditorMode::Pcb)?;
                     Ok(made)
                 });
-                // Applying project rules does not verify the resulting connectivity.
+                let clean_ok = ruled && overlap_warning.is_none() && told.is_none();
                 let warning = told.unwrap_or_else(|| Self::fill_completion_warning(scoped, ruled, overlap_warning.as_deref()));
                 match (reply, result) {
                     (Some(reply), Ok(ids)) => {
@@ -5948,8 +6112,15 @@ impl KicadBloodPane {
                         reply.reply_ok(json!({ "ids": ids, "uuids": uuids, "project_rules": ruled, "warning": warning }));
                     }
                     (Some(reply), Err(e)) => reply.reply_err(e),
-                    (None, Err(e)) => this.message = Some(e),
-                    (None, Ok(_)) => this.message = Some(warning),
+                    (None, Err(e)) => {
+                        this.message_ok = false;
+                        this.message = Some(e);
+                    }
+                    (None, Ok(_)) if clean_ok => this.flash_ok(warning, cx),
+                    (None, Ok(_)) => {
+                        this.message_ok = false;
+                        this.message = Some(warning);
+                    }
                 }
                 this.sync();
                 cx.notify();
@@ -11625,23 +11796,39 @@ impl KicadBloodPane {
                 })),
         )
     }
-    /// KiCad's defaults: the wheel zooms, Shift scrolls up and down, Ctrl sideways. A trackpad pans.
+    /// Scroll / trackpad pan & zoom following `self.input_prefs` (KiCad defaults, synced with Backplane's `mousecfg`).
     fn scroll(&mut self, e: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
         if self.overlaid() {
             return;
         }
         self.note_canvas_input();
+        let prefs = self.input_prefs;
         let Ok(sheet) = self.sheet() else { return };
         let (dx, dy, wheel) = match e.delta {
-            ScrollDelta::Lines(d) => (d.x as f64 * 40., d.y as f64 * 40., true),
+            ScrollDelta::Lines(d) => (d.x as f64, d.y as f64, true),
             ScrollDelta::Pixels(d) => (f32::from(d.x) as f64, f32::from(d.y) as f64, false),
         };
-        match (wheel, e.modifiers.shift, e.modifiers.secondary()) {
-            (true, true, _) => sheet.view.pan([0., dy + dx]),
-            (true, _, true) => sheet.view.pan([dy + dx, 0.]),
-            (true, ..) | (false, _, true) => sheet.view.zoom(e.position, 1.0035f64.powf(dy)),
-            _ => sheet.view.pan([dx, dy]),
+        let ctrl = e.modifiers.control || (cfg!(target_os = "macos") && e.modifiers.platform);
+        match resolve_scroll(prefs, e.modifiers.shift, ctrl, e.modifiers.alt, wheel, dx, dy) {
+            ScrollStep::Pan(delta) => sheet.view.pan(delta),
+            ScrollStep::Zoom(factor) => sheet.view.zoom(e.position, factor),
+            ScrollStep::None => return,
         }
+        self.sync();
+        cx.notify();
+    }
+
+    /// Trackpad magnify/pinch gesture (macOS AppKit `PinchEvent`): zoom smoothly at the pointer.
+    fn pinch(&mut self, e: &PinchEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.overlaid() {
+            return;
+        }
+        let Some(factor) = resolve_pinch(self.input_prefs, e.delta) else {
+            return;
+        };
+        self.note_canvas_input();
+        let Ok(sheet) = self.sheet() else { return };
+        sheet.view.zoom(e.position, factor);
         self.sync();
         cx.notify();
     }
@@ -15665,7 +15852,8 @@ impl KicadBloodPane {
                 .on_mouse_up(MouseButton::Right, cx.listener(Self::pan_up))
                 .on_mouse_up_out(MouseButton::Middle, cx.listener(Self::pan_up_out))
                 .on_mouse_up_out(MouseButton::Right, cx.listener(Self::pan_up_out))
-                .on_scroll_wheel(cx.listener(Self::scroll));
+                .on_scroll_wheel(cx.listener(Self::scroll))
+                .on_pinch(cx.listener(Self::pinch));
         }
         if !overlay {
             if let Some(at) = self.comment_menu {
@@ -15699,8 +15887,43 @@ impl KicadBloodPane {
             );
         }
         if let Some(message) = &self.message {
-            middle = middle
-                .child(div().absolute().left_2().right_2().bottom_2().child(strip(message.clone(), theme.warn())));
+            let ok = self.message_ok;
+            let color = if ok { theme.ok() } else { theme.warn() };
+            middle = middle.child(
+                div()
+                    .absolute()
+                    .left_2()
+                    .bottom_2()
+                    .max_w(px(560.))
+                    .child(
+                        div()
+                            .id("canvas-message-strip")
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_2()
+                            .py_1()
+                            .bg(theme.raise())
+                            .border_1()
+                            .border_color(if ok { theme.ok() } else { theme.line() })
+                            .text_color(color)
+                            .child(message.clone())
+                            .child(
+                                div()
+                                    .id("canvas-message-dismiss")
+                                    .px_1()
+                                    .cursor_pointer()
+                                    .text_color(theme.dim())
+                                    .hover(|s| s.text_color(theme.text()))
+                                    .child("×")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.message = None;
+                                        this.message_ok = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            );
         }
         // Over the canvas, so that the drawing does not move under the pointer when a tool starts.
         let unit = self.ui.status_bar.unit();
@@ -16981,6 +17204,9 @@ impl KicadBloodPane {
     /// Dress the whole pane anew. A host calls this when its own theme changes.
     pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
         self.theme = theme;
+        for sheet in self.sheets.values_mut() {
+            sheet.apply_theme(theme.canvas_preset);
+        }
         self.project.update(cx, |p, cx| p.set_theme(theme, cx));
         for library in self.open_libraries() {
             library.update(cx, |l, cx| l.set_theme(theme, cx));
@@ -17091,6 +17317,18 @@ impl KicadBloodPane {
     }
 
     // For a host that draws the bars and panels itself
+
+    /// Update mouse/trackpad scroll and pinch gesture preferences (synced with Backplane's `mousecfg`).
+    pub fn set_input_prefs(&mut self, prefs: CanvasInputPrefs, cx: &mut Context<Self>) {
+        if self.input_prefs == prefs {
+            return;
+        }
+        self.input_prefs = prefs;
+        if self.group.main.entity_id() == self.id() {
+            let peers = self.other_panes();
+            cx.defer(move |cx| peers.iter().for_each(|p| p.update(cx, |p, cx| p.set_input_prefs(prefs, cx))));
+        }
+    }
 
     pub fn chrome_mode(&self) -> ChromeMode {
         self.chrome_mode
@@ -20122,6 +20360,29 @@ mod editor_for_tests {
         assert!(KicadBloodPane::fill_completion_warning(true, false, None).contains("without project clearance rules"));
         assert!(KicadBloodPane::fill_completion_warning(false, true, None).contains("Zones filled."));
         assert!(KicadBloodPane::fill_completion_warning(false, false, None).contains("without project clearance rules"));
+    }
+
+    #[test]
+    fn trackpad_pinch_and_scroll_follow_input_prefs() {
+        let prefs = CanvasInputPrefs::default();
+        // Trackpad two-finger scroll pans with GPUI pixel deltas directly (natural scrolling preserved).
+        assert_eq!(resolve_scroll(prefs, false, false, false, false, 18.0, -24.0), ScrollStep::Pan([18.0, -24.0]));
+        // Ctrl/Cmd + trackpad scroll zooms smoothly.
+        let ScrollStep::Zoom(z_in) = resolve_scroll(prefs, false, true, false, false, 0.0, 20.0) else {
+            panic!("expected Zoom on ctrl+trackpad scroll");
+        };
+        assert!(z_in > 1.0 && z_in < 1.1);
+        // Trackpad pinch zooms in for positive delta, out for negative delta, and respects invert_zoom / pinch_zoom.
+        assert!(resolve_pinch(prefs, 0.12).unwrap() > 1.1);
+        assert!(resolve_pinch(prefs, -0.12).unwrap() < 0.9);
+        assert_eq!(resolve_pinch(CanvasInputPrefs { pinch_zoom: false, ..prefs }, 0.2), None);
+        let inv = CanvasInputPrefs { invert_zoom: true, invert_pan: true, ..prefs };
+        assert!(resolve_pinch(inv, 0.2).unwrap() < 1.0);
+        assert_eq!(resolve_scroll(inv, false, false, false, false, 18.0, -24.0), ScrollStep::Pan([-18.0, 24.0]));
+        // Mouse wheel lines: plain zooms, Shift pans vertically (even when OS converts Shift+wheel to horizontal x), Ctrl pans horizontally.
+        assert!(matches!(resolve_scroll(prefs, false, false, false, true, 0.0, 1.0), ScrollStep::Zoom(f) if f > 1.0));
+        assert_eq!(resolve_scroll(prefs, true, false, false, true, -1.0, 0.0), ScrollStep::Pan([0.0, -40.0]));
+        assert_eq!(resolve_scroll(prefs, false, true, false, true, 0.0, 2.0), ScrollStep::Pan([80.0, 0.0]));
     }
 
     #[test]

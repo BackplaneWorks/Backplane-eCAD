@@ -27,6 +27,10 @@ pub enum ThemePreset {
     BackplaneDark,
     KicadDefaultDark,
     BackplaneLight,
+    /// Backplane Studio dark canvas (`assets/kicad/colors/backplane-studio.json`).
+    BackplaneStudio,
+    /// American Embedded Dark canvas (`assets/kicad/colors/american-embedded-dark.json`).
+    AmericanEmbeddedDark,
 }
 
 impl ThemePreset {
@@ -35,6 +39,8 @@ impl ThemePreset {
             Self::BackplaneDark => "Backplane Dark",
             Self::KicadDefaultDark => "KiCad Dark",
             Self::BackplaneLight => "Backplane Light",
+            Self::BackplaneStudio => "Backplane Studio",
+            Self::AmericanEmbeddedDark => "American Embedded Dark",
         }
     }
 
@@ -45,10 +51,19 @@ impl ThemePreset {
             Self::BackplaneDark => "dark",
             Self::KicadDefaultDark => "kicad-dark",
             Self::BackplaneLight => "light",
+            Self::BackplaneStudio => "studio",
+            Self::AmericanEmbeddedDark => "ae-dark",
         }
     }
     fn from_key(key: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|p| p.key() == key.trim())
+        match key.trim() {
+            "dark" => Some(Self::BackplaneDark),
+            "kicad-dark" => Some(Self::KicadDefaultDark),
+            "light" => Some(Self::BackplaneLight),
+            "studio" => Some(Self::BackplaneStudio),
+            "ae-dark" => Some(Self::AmericanEmbeddedDark),
+            _ => None,
+        }
     }
     /// The one after this, round and round.
     pub fn next(self) -> Self {
@@ -166,6 +181,48 @@ impl Theme {
                 warn: 0xd97706,
                 ok: 0x16a34a,
                 info: 0x2563eb,
+            },
+            ThemePreset::BackplaneStudio => Self {
+                preset,
+                canvas_preset: preset,
+                bg: 0x0d0e10,
+                panel: 0x0d0e10,
+                raise: 0x181a1d,
+                hover: 0x22252a,
+                active: 0x2c3037,
+                line: 0x25272c,
+                rule: 0x15171a,
+                text: 0xecedee,
+                dim: 0xa6aab0,
+                faint: 0x8a8f98,
+                accent: 0xff6a00,
+                on_accent: 0x190800,
+                canvas_bg: 0x08090b,
+                danger: 0xff4a42,
+                warn: 0xffc233,
+                ok: 0x5cce82,
+                info: 0x5994dc,
+            },
+            ThemePreset::AmericanEmbeddedDark => Self {
+                preset,
+                canvas_preset: preset,
+                bg: 0x18181b,
+                panel: 0x1e1e22,
+                raise: 0x27272d,
+                hover: 0x303038,
+                active: 0x383844,
+                line: 0x3f3f48,
+                rule: 0x52525b,
+                text: 0xf4f4f5,
+                dim: 0xb8b8c2,
+                faint: 0x8e8e99,
+                accent: 0xe07a5f,
+                on_accent: 0x1a0d09,
+                canvas_bg: 0x1e1e1e,
+                danger: 0xe07a5f,
+                warn: 0xd4a574,
+                ok: 0x8fbcbb,
+                info: 0x7eb8da,
             },
         }
     }
@@ -302,9 +359,135 @@ pub fn layer_color(layer: &str) -> Rgba {
     rgb(layer_color_u32(layer))
 }
 
+/// Layer color as `0xRRGGBB` for a specific canvas theme preset.
+/// `BackplaneStudio` matches `assets/kicad/colors/backplane-studio.json`,
+/// `AmericanEmbeddedDark` matches `assets/kicad/colors/american-embedded-dark.json`.
+pub fn layer_color_for_preset(preset: ThemePreset, layer: &str) -> u32 {
+    match preset {
+        ThemePreset::BackplaneStudio => match layer {
+            "F.Cu" => 0xc4302e,
+            "B.Cu" => 0x2f66c2,
+            "In1.Cu" => 0x4c9a50,
+            "In2.Cu" => 0xb8792a,
+            "In3.Cu" => 0x2f9494,
+            "In4.Cu" => 0xa84c78,
+            "In5.Cu" => 0x7a68b8,
+            "In6.Cu" => 0x2a86a8,
+            "In7.Cu" => 0xd6c43c,
+            "In8.Cu" => 0xb468d6,
+            "F.SilkS" | "F.Silkscreen" => 0xefe5be,
+            "B.SilkS" | "B.Silkscreen" => 0xc9a294,
+            "F.Fab" => 0x565b67,
+            "B.Fab" => 0x434a62,
+            "F.CrtYd" | "F.Courtyard" => 0x6a4a70,
+            "B.CrtYd" | "B.Courtyard" => 0x3f6470,
+            "F.Mask" => 0xa050b4,
+            "B.Mask" => 0x2a9c94,
+            "F.Paste" => 0x8f8078,
+            "B.Paste" => 0x3f8484,
+            "F.Adhes" | "F.Adhesive" => 0x7a3a7c,
+            "B.Adhes" | "B.Adhesive" => 0x3c4690,
+            "Edge.Cuts" => 0xdee0dc,
+            "Margin" => 0x6a4a70,
+            "Dwgs.User" | "User.Drawings" => 0xbabcc2,
+            "Cmts.User" | "User.Comments" => 0x5994dc,
+            "Eco1.User" | "User.Eco1" => 0x96d0c0,
+            "Eco2.User" | "User.Eco2" => 0xd8c852,
+            // Schematic logical layers (backplane-studio.json)
+            "Wires" | "Junctions" => 0x5cce82,
+            "Buses" => 0x5498ec,
+            "Symbols" | "Symbol bodies" | "Pins" => 0xff802c,
+            "Labels" | "Pin names" => 0xdee0e4,
+            "Global labels" => 0x78b0f6,
+            "Hierarchical labels" | "Power" => 0xecbe5a,
+            "References" => 0xecedee,
+            "Values" | "Sheets" => 0x84c8c4,
+            "Fields" | "Pin numbers" => 0xa3a7ad,
+            "No connects" => 0x99e1ff,
+            "Notes" => 0xc8ba96,
+            _ => layer_color_u32(layer),
+        },
+        ThemePreset::AmericanEmbeddedDark => match layer {
+            "F.Cu" => 0xe07a5f,
+            "B.Cu" => 0x7eb8da,
+            "In1.Cu" => 0x8fbcbb,
+            "In2.Cu" => 0xd4a574,
+            "In3.Cu" => 0xa0c8c8,
+            "In4.Cu" => 0x8cc8c8,
+            "In5.Cu" => 0xc88cc8,
+            "In6.Cu" => 0xb48cb4,
+            "F.SilkS" | "F.Silkscreen" => 0xdcdcdc,
+            "B.SilkS" | "B.Silkscreen" => 0x8fbcbb,
+            "F.Fab" => 0xdcb4aa,
+            "B.Fab" => 0x96a0aa,
+            "F.CrtYd" | "F.Courtyard" => 0xc8c8c8,
+            "B.CrtYd" | "B.Courtyard" => 0x8fbcbb,
+            "F.Mask" => 0xe07a5f,
+            "B.Mask" => 0x7eb8da,
+            "F.Paste" => 0xdca08c,
+            "B.Paste" => 0x8fbcbb,
+            "F.Adhes" | "F.Adhesive" => 0xe07a5f,
+            "B.Adhes" | "B.Adhesive" => 0x7eb8da,
+            "Edge.Cuts" => 0xc9a57c,
+            "Margin" => 0xe07a5f,
+            "Dwgs.User" | "User.Drawings" => 0xc8c8c8,
+            "Cmts.User" | "User.Comments" => 0xd4a574,
+            "Eco1.User" | "User.Eco1" => 0x8fbcbb,
+            "Eco2.User" | "User.Eco2" => 0xd4a574,
+            // Schematic logical layers (american-embedded-dark.json)
+            "Wires" | "Junctions" | "Values" | "Sheets" | "Fields" => 0x8fbcbb,
+            "Buses" | "Global labels" => 0x7eb8da,
+            "Symbols" | "Symbol bodies" | "Pins" | "Pin numbers" => 0xe07a5f,
+            "Labels" | "Pin names" | "References" => 0xc8c8c8,
+            "Hierarchical labels" | "Power" | "Notes" => 0xd4a574,
+            "No connects" => 0x99e1ff,
+            _ => layer_color_u32(layer),
+        },
+        _ => layer_color_u32(layer),
+    }
+}
+
+/// Optional preset overrides for `(via_through_rgba, pad_through_hole_rgba, grid_dot_rgba, grid_line_rgba)`.
+pub fn special_colors(preset: ThemePreset) -> (Option<u32>, Option<u32>, Option<u32>, Option<u32>) {
+    match preset {
+        ThemePreset::BackplaneStudio => (
+            Some(0xecececff),
+            Some(0xecb028ff),
+            Some(0x2a2c31ff),
+            Some(0x1b1d22ff),
+        ),
+        ThemePreset::AmericanEmbeddedDark => (
+            Some(0xc8c8c8ff),
+            Some(0x8fbcbbff),
+            Some(0x323232ff),
+            Some(0x262626ff),
+        ),
+        ThemePreset::BackplaneLight => (
+            Some(0x70747aff),
+            Some(0x9a7014ff),
+            None,
+            None,
+        ),
+        ThemePreset::BackplaneDark | ThemePreset::KicadDefaultDark => (None, None, None, None),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn studio_and_ae_dark_presets_expose_board_and_special_colors() {
+        assert_eq!(Theme::from_preset(ThemePreset::BackplaneStudio).canvas_bg, 0x08090b);
+        assert_eq!(layer_color_for_preset(ThemePreset::BackplaneStudio, "F.Cu"), 0xc4302e);
+        assert_eq!(layer_color_for_preset(ThemePreset::BackplaneStudio, "In1.Cu"), 0x4c9a50);
+        assert_eq!(layer_color_for_preset(ThemePreset::BackplaneStudio, "In2.Cu"), 0xb8792a);
+        assert_eq!(special_colors(ThemePreset::BackplaneStudio).0, Some(0xecececff));
+        assert_eq!(special_colors(ThemePreset::BackplaneStudio).1, Some(0xecb028ff));
+        assert_eq!(Theme::from_preset(ThemePreset::AmericanEmbeddedDark).canvas_bg, 0x1e1e1e);
+        assert_eq!(layer_color_for_preset(ThemePreset::AmericanEmbeddedDark, "F.Cu"), 0xe07a5f);
+        assert_eq!(special_colors(ThemePreset::BackplaneDark), (None, None, None, None));
+    }
 
     #[test]
     fn the_chosen_theme_is_kept() {
