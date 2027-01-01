@@ -170,7 +170,8 @@ fn CadBoard.set_stack(mut o: CadBoard, order: [str]) -> u64 fails { Broken } {
 }
 
 /// Where the layers that are no copper go, by what they are for or what their names say.
-fn CadBoard.set_layers(mut o: CadBoard, order: [str], source: u64) fails { Broken } {
+/// `name_layers` tells of each that has no layer of its kind in KiCad.
+fn CadBoard.set_layers(mut o: CadBoard, order: [str], source: u64, name_layers: bool) fails { Broken } {
     let (lowest, passed, docs) = (1i64, 0u64, 0u64)
     for id in order { let kind = o.kind(id); if kind == "ELEC" || kind == "POWER" { lowest = std.num.max(lowest, o.physical(id)) } }
     let doc_layers: [i64] = [DWGS, CMTS, 39, 41, 43, 45, 47, 49, 51, 53, 55]
@@ -198,6 +199,7 @@ fn CadBoard.set_layers(mut o: CadBoard, order: [str], source: u64) fails { Broke
                 let at = o.physical(id)
                 if at != -1 { if at <= 1 { under = false } else if at >= lowest { under = true } }
                 to = if under { back } else { front }
+                if name_layers && front == ECO1 { o.b.tell(1, "The CADSTAR layer '${o.layer_name(id)}' has no KiCad equivalent. All elements on this layer have been mapped to KiCad layer '${layer_text(to)}' instead.") }
             }
             "" => {}
             _ => fail broken("Unexpected layer '${o.layer_name(id)}' in layer stack."),
@@ -209,12 +211,13 @@ fn CadBoard.set_layers(mut o: CadBoard, order: [str], source: u64) fails { Broke
     for id in o.to.keys_view() { ids.push(id.clone()) }
     ids.sort()
     let first: Map<str, str> = Map.new()
-    let got: Map<str, i64> = Map.new()
+    let (got, own): (Map<str, i64>, Map<str, i64>) = (Map.new(), Map.new())
     for id in ids {
         let kind = o.kind(id)
         if kind != "NONELEC" && kind != "DOC" { continue }
         let name = o.layer_name(id)
-        if !first.contains(name) { first.insert(name.clone(), id.clone()) }
+        // Of layers with one name the first is moved, to its own place; the report names that of the last.
+        if !first.contains(name) { first.insert(name.clone(), id.clone()); own.insert(name.clone(), o.to.lookup(id) ?? LOST) }
         got.insert(name, o.to.lookup(id) ?? LOST)
     }
     let names: Vec<str> = []
@@ -222,14 +225,15 @@ fn CadBoard.set_layers(mut o: CadBoard, order: [str], source: u64) fails { Broke
     names.sort()
     for name in names {
         let k = got.lookup(name) ?? continue
+        let on = own.lookup(name) ?? k
         if o.b.given.lookup(name) is .Some(wish) {
             let to = layer_called(wish)
             if to < 0 { o.b.late.push("Layer map entry '$name' -> '$wish' names an unknown KiCad layer; using automatic mapping instead") }
             else if !o.b.enabled.has(to) { o.b.late.push("Layer map entry '$name' -> '$wish' is not a permitted target for this layer; using automatic mapping instead") }
-            else { k = to; o.b.chosen.insert(name.clone()) }
+            else { k = to; on = to; o.b.chosen.insert(name.clone()) }
         }
         o.b.layer_names.push((name.clone(), k))
-        o.to.insert((first.lookup(name) ?? "").clone(), k)
+        o.to.insert((first.lookup(name) ?? "").clone(), on)
     }
 }
 
@@ -312,7 +316,7 @@ fn CadBoard.lock_groups(mut o: CadBoard) {
 
 /// A board of CADSTAR's. `map` says where layers are to go; `told` gets what KiCad says before it gives up.
 /// `told` and `said` are the notes and what KiCad says of fonts, for a board that cannot be read.
-pub fn read_cadstar(d: [u8], map: Vec<(str, str)>, mut told: Vec<str>, mut said: Vec<str>, source: str = "", places: kicad_plot.FontPlaces = kicad_plot.FontPlaces {}) -> Board needs { std.sys.Fs } fails { Broken } {
+pub fn read_cadstar(d: [u8], map: Vec<(str, str)>, mut told: Vec<str>, mut said: Vec<str>, source: str = "", places: kicad_plot.FontPlaces = kicad_plot.FontPlaces {}, name_layers: bool = false) -> Board needs { std.sys.Fs } fails { Broken } {
     let c = read_cadstar_lists(d, source)?
     let assigned = c.all(0, "ASSIGNMENTS")
     let (defs, codes, tech): (Vec<u64>, Vec<u64>, Vec<u64>) = ([], [], [])
@@ -343,18 +347,18 @@ pub fn read_cadstar(d: [u8], map: Vec<(str, str)>, mut told: Vec<str>, mut said:
         symbols, symbol: c.table(library, "SYMDEF"), parts: c.table(parts, "PART"), layout, tech, to: Map.new(), planes: []
         kind_of: Map.new(), placed: Map.new(), groups: Map.new(), nets: Map.new(), net_node: c.table(layout, "NET"), net_list, told: Set.new(), areas: [], none, bare, font: kicad_plot.Font.new(), places: places.clone(), read: Map.new(), files: Map.new(), c: move c
     }
-    o.load(defs, map) catch { Broken { what } => { for n in o.b.notes { told.push(n.text.clone()) }; for n in o.b.said { said.push(n.clone()) }; fail Broken { what } } }
+    o.load(defs, map, name_layers) catch { Broken { what } => { for n in o.b.notes { told.push(n.text.clone()) }; for n in o.b.said { said.push(n.clone()) }; fail Broken { what } } }
     o.b.clone()
 }
 
-fn CadBoard.load(mut o: CadBoard, defs: [u64], map: [(str, str)]) needs { std.sys.Fs } fails { Broken } {
+fn CadBoard.load(mut o: CadBoard, defs: [u64], map: [(str, str)], name_layers: bool) needs { std.sys.Fs } fails { Broken } {
     for k in defs { let met: Set<str> = Set.new(); for i in o.c.nodes[k].kids { let id = o.c.s(i, 0); if o.c.nodes[i].name == "LAYER" { met.insert(id) } else if o.c.nodes[i].name == "SWAPPAIR" && met.insert(id.clone()) { o.layers.insert(id, o.none) } } }
     for m in map { o.b.given.insert(m.0.clone(), m.1.clone()) }
     for l in o.layout { if o.c.first(l, "NETSYNCH") is .Some(k) { if o.c.s(k, 0) != "FULL" { o.once(1, "The selected file indicates that nets might be out of synchronisation with the schematic. It is recommended that you carry out an 'Align Nets' procedure in CADSTAR and re-import, to avoid inconsistencies between the PCB and the schematic.") } } }
     let order: Vec<str> = []
     for k in defs { for i in o.c.all(k, "LAYERSTACK") { for w in o.c.nodes[i].words { order.push(w.clone()) } } }
     let source = o.set_stack(order)?
-    o.set_layers(order, source)?
+    o.set_layers(order, source, name_layers)?
     let t_t = o.spacing_opt("T_T")
     o.space = t_t ?? 0
     let c_b = o.spacing_opt("C_B")

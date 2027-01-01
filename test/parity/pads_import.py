@@ -7,6 +7,7 @@ Without boards it makes small ones for the things few real boards have: units, l
 shape on every layer, arcs, parts turned on both sides, texts, dimensions, keepouts, pours with their fills, test points and broken files.
 With BLOOD_KICAD_NO_BRIDGE=1 any deferred case fails the run.
 Compared are the board, the design rules it writes beside the input, the report and the messages.
+NO_REPORT=1 asks for no report: KiCad then picks layers by another way and says more about them.
 """
 import json, os, re, shutil, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
@@ -135,7 +136,7 @@ def load(cli, file, side, index):
     more = []
     if n in MAPS: json.dump(MAPS[n], open(d + '/map.json', 'w')); more = ['--layer-map', 'map.json']
     elif os.path.exists(file + '.map'): shutil.copy(file + '.map', d + '/map.json'); more = ['--layer-map', 'map.json']
-    r = subprocess.run([cli, 'pcb', 'import', 'in/' + n, '-o', 'out.kicad_pcb', '--report-format', 'json', '--report-file', 'r.json'] + more, cwd=d, env=dict(os.environ, BLOOD_KICAD_BRIDGE='/nonexistent'), capture_output=True, text=True, timeout=300)
+    r = subprocess.run([cli, 'pcb', 'import', 'in/' + n, '-o', 'out.kicad_pcb'] + ([] if os.environ.get('NO_REPORT') else ['--report-format', 'json', '--report-file', 'r.json']) + more, cwd=d, env=dict(os.environ, BLOOD_KICAD_BRIDGE='/nonexistent'), capture_output=True, text=True, timeout=300)
     said = re.sub(r'(?m)^\d\d:\d\d:\d\d [AP]M: ', '', r.stdout + r.stderr)
     text = lambda p: open(p).read() if os.path.exists(p) else None
     return r.returncode, said, text(d + '/r.json'), (text(f'{d}/in/{stem}.kicad_dru') or '') + (text(d + '/out.kicad_dru') or ''), d + '/out.kicad_pcb'
