@@ -40,6 +40,9 @@ pub const E_CLAIMED: i32 = -14
 /// Undo would take back a later edit by another actor; see kb_conflict.
 @export("KB_E_DEPENDENCY")
 pub const E_DEPENDENCY: i32 = -15
+/// The board has more than 32 copper layers, which only KiCad can use so far.
+@export("KB_E_LAYERS")
+pub const E_LAYERS: i32 = -16
 
 @repr(C) @derive(Copy)
 pub struct Info {
@@ -119,6 +122,8 @@ priv fn text_may_have_drops(text: str) -> bool {
 }
 
 priv fn start(move text: str, preseed_router: bool, move structure: str, mut doc: u64) -> i32 {
+    // Without them its checks and fills would be wrong, and nothing would say so.
+    if !pcbnew.board.layer_past_30(text).is_empty() { return E_LAYERS }
     let may_have_drops = text_may_have_drops(text)
     // One parse and one copy of the text serve both: on large boards most of
     // the time goes to memory, not to reading tokens.
@@ -1020,4 +1025,11 @@ test "kb_tx_rotate turns free gr_rect and dimension at arbitrary angles and keep
     assert c_begin(sdoc, actor, label, mut tx) == OK
     assert c_rotate(sdoc, tx, 0x2000000000004000, 0x8000000000000002, 30_000_000, 0, 0) == E_INVALID
     assert c_close(sdoc) == OK
+}
+
+test "the editor does not open a board with more than 32 copper layers" {
+    let deep = "(kicad_pcb (version 20260206) (layers (0 \"F.Cu\" signal) (64 \"In31.Cu\" signal) (2 \"B.Cu\" signal)))"
+    let doc: u64 = 0
+    assert c_open_bytes(std.bytes.of_str(deep), mut doc) == E_LAYERS && doc == 0
+    assert c_open_bytes(std.bytes.of_str(deep.replace("In31", "In30")), mut doc) == OK
 }

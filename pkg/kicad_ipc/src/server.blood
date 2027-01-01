@@ -516,6 +516,10 @@ priv fn open_text(kind: u64, path: str, mark: (u64, i64), move body: str) -> Ope
     }
     let root = if kind == DOC_PCB { "kicad_pcb" } else { "kicad_sch" }
     if head(body, nodes, 0) != root { fail Failed { why: "could not read $path: not a $root file" } }
+    if kind == DOC_PCB {
+        let far = pcbnew.board.layer_past_30(body)
+        if !far.is_empty() { fail Failed { why: "could not open $path: unsupported ${pcbnew.board.too_many_layers(far)}" } }
+    }
     let original: Option<kicad_doc.Source> = .None
     // The board's own names of its layers.
     let called: Vec<str> = []

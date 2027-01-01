@@ -59,9 +59,27 @@ pub fn input_of(args: [str], ending: str) -> str {
     found
 }
 
+/// Every board a command reads.
+priv fn boards_of(args: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 2..args.len() {
+        if args[i] == "--help" { return [] }
+        if args[i].starts_with("-") || !args[i].lower().ends_with(".kicad_pcb") || args[i - 1] == "-o" || args[i - 1] == "--output" { continue }
+        out.push(args[i].clone())
+    }
+    out
+}
+
 /// Ends a command on a file that KiCad would not open the way KiCad does, and leaves to it one that only we cannot read.
 pub fn verdict(args: [str]) -> Verdict needs { std.sys.Fs, std.sys.Stdio } {
     if args.len() < 3 { return .Go }
+    if args[0] == "pcb" && args[1] != "import" {
+        for path in boards_of(args) {
+            let text = std.sys.Fs.read_text(kicad_cli.paths.portable(path)) catch { _ => continue }
+            let far = pcbnew.board.layer_past_30(text)
+            if !far.is_empty() { return .Leave(pcbnew.board.too_many_layers(far)) }
+        }
+    }
     if args[0] == "pcb" && args[1] == "export" {
         // What else is wrong with a board each of them finds by itself.
         let path = input_of(args, ".kicad_pcb")
@@ -145,3 +163,22 @@ test "a number after -h is the height of a render, and no call for help" {
 }
 
 priv fn seen(name: str) -> Seen needs { std.sys.Fs } { look("/$name.kicad_sch", "kicad_sch") }
+
+test "a board with more than 32 copper layers is left to KiCad by every command but an import" {
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture() } {
+        let deep = "(kicad_pcb (version 20260206) (layers (0 \"F.Cu\" signal) (64 \"In31.Cu\" signal) (2 \"B.Cu\" signal)))"
+        std.sys.Fs.write("/deep.kicad_pcb", std.bytes.of_str(deep)) catch { _ => assert false }
+        std.sys.Fs.write("/flat.kicad_pcb", std.bytes.of_str(deep.replace("In31", "In30"))) catch { _ => assert false }
+        let left = Verdict.Leave(pcbnew.board.too_many_layers("In31.Cu"))
+        for words in ["drc", "upgrade", "downgrade", "render", "render-view", "structure", "diff /flat.kicad_pcb", "export gerbers", "export pdf -o /a.pdf", "export drill", "export step"] {
+            let args: Vec<str> = ["pcb"]
+            for w in words.split(" ") { args.push(w.clone()) }
+            args.push("/deep.kicad_pcb")
+            assert verdict(args) == left
+            args[args.len() - 1] = "/flat.kicad_pcb"
+            assert verdict(args) == .Go
+        }
+        assert verdict(["pcb", "import", "/deep.kicad_pcb"]) == .Go && verdict(["pcb", "export", "pdf", "-o", "/deep.kicad_pcb", "/flat.kicad_pcb"]) == .Go
+        assert verdict(["pcb", "drc", "--help", "/deep.kicad_pcb"]) == .Go
+    }
+}

@@ -634,6 +634,48 @@ priv fn name_mask(name: str, copper: u64) -> u64 {
     bit(layer_id(name))
 }
 
+/// The first copper layer of a board file that lies past In30, or "" when it has none. Only the layer table says so, near the
+/// start of the file, and a file is read again only when such a name stands there.
+pub fn layer_past_30(src: str) -> str {
+    let at = src.find("(layers") ?? return ""
+    let head: view str = src[at..std.num.min(src.len(), at + 65536)]
+    let named = false
+    for n in 31..63 { if head.contains("In$n.Cu") { named = true } }
+    if !named { return "" }
+    let nodes = kicad_sexpr.parse(src) catch { _ => return "" }
+    past_30(src, nodes)
+}
+
+priv fn past_30(src: str, nodes: [kicad_sexpr.Node]) -> str {
+    let list = kicad_sexpr.child(src, nodes, 0, "layers") ?? return ""
+    let j = list + 2
+    while j < nodes[list].after {
+        if nodes[j].list && j + 2 < nodes[j].after {
+            let name = kicad_sexpr.unquote(src[nodes[j + 2].start..nodes[j + 2].end].clone())
+            if name.starts_with("In") && name.ends_with(".Cu") && (std.num.parse_u64(name[2..name.len() - 3]) ?? 0) > 30 { return name }
+        }
+        j = nodes[j].after
+    }
+    ""
+}
+
+/// What is said of a board whose layer `name` lies past In30.
+pub fn too_many_layers(name: str) -> str { "board with the copper layer $name (only In1.Cu to In30.Cu can be used so far)" }
+
+test "a board with more than 32 copper layers is refused and not read without them" {
+    let deep = "(kicad_pcb (version 20260206) (title_block (title \"(layers\")) (layers (0 \"F.Cu\" signal) (62 \"In30.Cu\" signal) (64 \"In31.Cu\" signal) (66 \"In32.Cu\" signal) (2 \"B.Cu\" signal)))"
+    let plain = deep.replace("In31.Cu", "In29.Cu").replace("In32.Cu", "In28.Cu").replace("\"(layers\"", "\"(layers In40.Cu\"")
+    assert layer_past_30(deep) == "In31.Cu" && layer_past_30(deep.replace("\"", "").replace("title (layers", "title x")) == "In31.Cu"
+    assert layer_past_30(plain).is_empty() && parse(plain)?.copper == 5
+    for text in [deep.clone(), deep.replace("\"In31.Cu\" signal", "\"In31.Cu\" signal \"Mine\"")] {
+        let why = ""
+        let _ = parse(text) catch { Bad { why: said } => { why = said; parse(plain)? } }
+        assert why == too_many_layers("In31.Cu")
+    }
+    // Letters are drawn for such a board all the same: they don't depend on its layers.
+    assert parse_variant(deep, "", true)?.copper == 3
+}
+
 /// Position of a copper layer in the stack, front to back.
 pub fn stack_order(b: Board, layer: u64) -> u64 {
     if layer == 0 { return 0 }
@@ -3430,14 +3472,15 @@ priv fn footprint_bounds(mut b: Board, me: u64) {
 pub fn parse(src: str) -> Board fails { Bad } { parse_variant(src,"")? }
 
 /// An empty selection uses the original footprint values.
-pub fn parse_variant(src: str, variant: str) -> Board fails { Bad } {
-    let Built { board, src: text, .. } = read_variant(src, variant)?
+/// With `deep`, a board with layers past In30 is read without them.
+pub fn parse_variant(src: str, variant: str, deep: bool = false) -> Board fails { Bad } {
+    let Built { board, src: text, .. } = read_variant(src, variant, deep)?
     let out = move board
     out.source = move text
     out
 }
 
-priv fn read_variant(src: str, variant: str) -> Built fails { Bad } {
+priv fn read_variant(src: str, variant: str, deep: bool = false) -> Built fails { Bad } {
     // pcbnew stops after the board expression. Accept trailing non-list
     // debris only if the preceding prefix parses as a complete document.
     // Keep the source bytes intact for all span lookups.
@@ -3447,7 +3490,7 @@ priv fn read_variant(src: str, variant: str) -> Built fails { Bad } {
         if prefix.is_empty() || prefix[0].after != prefix.len() { fail Bad { why: "syntax error at byte $at" } }
         prefix
     } }
-    build_variant(src.clone(), move nodes, variant)?
+    build_variant(src.clone(), move nodes, variant, deep)?
 }
 
 /// Return the input buffers to the caller for scene generation or
@@ -3465,12 +3508,16 @@ pub fn build_parsed(move src: str, move nodes: Vec<kicad_sexpr.Node>) -> Built f
     build_variant(move src,move nodes,"")?
 }
 
-priv fn build_variant(move src: str, move nodes: Vec<kicad_sexpr.Node>, variant: str) -> Built fails { Bad } {
+priv fn build_variant(move src: str, move nodes: Vec<kicad_sexpr.Node>, variant: str, deep: bool = false) -> Built fails { Bad } {
     if nodes.len() < 2 || !nodes[0].list || nodes[0].end > src.len() || nodes[0].after > nodes.len() {
         fail Bad { why: "invalid board syntax tree" }
     }
     let d = Doc { src: move src, n: move nodes, codes: Map.new(), layer_aliases: Map.new() }
     if head(d, 0) != "kicad_pcb" { fail Bad { why: "not a KiCad board" } }
+    if !deep {
+        let far = past_30(d.src, d.n)
+        if !far.is_empty() { fail Bad { why: too_many_layers(far) } }
+    }
     let b = Board {
         geo: pcbnew.geom.Geo.new(), items: [], pads: [], vias: [], zones: [], texts: [], shapes: [], fps: []
         nets: [Net { name: "" }], net_ids: Map.new(), groups: [], sheet_vars: Map.new(), vars: Map.new(), names: [], stack: [], copper_z: []

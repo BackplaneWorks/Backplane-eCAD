@@ -32,6 +32,7 @@
 #define KB_E_HANDLE (-1)
 #define KB_E_INVALID (-13)
 #define KB_E_IO (-6)
+#define KB_E_LAYERS (-16)
 #define KB_E_NOT_FOUND (-7)
 #define KB_E_NO_TX (-11)
 #define KB_E_PARSE (-3)

@@ -69,7 +69,7 @@ pub fn letters_by(mut font: Font, text: str, variant: str, project: str, places:
     // KiCad's own pen font has no outlines to save, and reading a board draws every line of every text.
     if faces == count_of(text, "(face \"$STROKE_NAME\"") { return .None }
     if !anew && count_of(text, "(render_cache ") >= faces && !text.contains("_text_box ") && !text.contains("(table_cell") { return .None }
-    let b = pcbnew.board.parse_variant(text, variant) catch { _ => return .None }
+    let b = pcbnew.board.parse_variant(text, variant, true) catch { _ => return .None }
     if !project.is_empty() { pcbnew.board.read_project(mut b, project) catch { _ => return .None } }
     // A board that is being imported has the file it came from, and the project it goes into.
     if !asks.is_empty() && asks != path { pcbnew.board.name_project(mut b, base_name(asks).replace(".kicad_pcb", "")) }
