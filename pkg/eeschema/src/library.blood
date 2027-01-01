@@ -399,11 +399,14 @@ fn store_sheets(path: str, all: [Sheet]) needs { std.sys.Fs } fails { Trouble } 
             if m.2 && exists(m.0) && !blank(m.0)? { fail because("'${m.0}' is another file's name on this system") }
             if m.1.is_empty() { std.sys.Fs.remove(m.0) catch { std.sys.IoError { .. } => { fail because("cannot delete '${m.0}'") } } } else { write_file(m.0, m.1)? }
         } catch { Trouble.Because { why } => {
-            fail because(if done.is_empty() { "$why; the library is as it was" } else { "$why; already changed: ${joined(done)}" })
+            fail because(stopped(why, done))
         } }
         done.push(m.0.clone())
     }
 }
+
+// What a request says that stops at a file, after `done` were written.
+fn stopped(why: str, done: [str]) -> str { if done.is_empty() { "$why; the library is as it was" } else { "$why; already changed: ${joined(done)}" } }
 
 fn other_file(file: str, kind: str) -> str { "'$file' is another file's name on this system; nothing of this $kind was written" }
 
@@ -642,6 +645,8 @@ fn store(r: ItemsRequest, to: Row, move from: Vec<Item>, importing: bool) -> Ite
     if r.kind == "footprint" { for p in present { held.push("$p.kicad_mod") } }
     else { for f in files { if !f.symbols.is_empty() { held.push(std.path.file_name(f.file) ?? "") } } }
     let barred = clashes(r.kind, to.path, order, names, present, held)
+    // Footprints are written one by one.
+    let done: Vec<str> = []
     for k in 0..order.len() {
         let o = order[k]
         let name = names[k].clone()
@@ -690,7 +695,8 @@ fn store(r: ItemsRequest, to: Row, move from: Vec<Item>, importing: bool) -> Ite
                 row.status = "LIS_FAILED"
                 row.message = other_file("$key.kicad_mod", r.kind)
             } else {
-                write_file(file, footprint_named(x.text, name)?)?
+                try { write_file(file, footprint_named(x.text, name)?)? } catch { Trouble.Because { why } => { fail because(stopped(why, done)) } }
+                done.push(move file)
                 if !there { present.push(move key) }
             }
         }
