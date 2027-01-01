@@ -436,8 +436,7 @@ pub fn write_svg(c: Canvas, page: SvgPage, mut font: Font) -> std.bytes.Bytes {
         }
         if op.shape is .Pick { bare = letters } else if op.shape is .Path(_) {} else { bare = false }
         letters = false
-        if op.shape is .Text(t) { letters = t.face != 0 && !t.text.trim().is_empty() }
-        if op.shape is .Image(_, _, _) {} else { wide = if letters { 0 } else { op.pen.width } }
+        if op.shape is .Image(_, _, _) {} else { wide = op.pen.width }
         match op.shape {
             .Path(pts) => {
                 s.set(if bare { Pen { color: op.pen.color, width: 0, dash: op.pen.dash } } else { op.pen }, false)
@@ -467,7 +466,11 @@ pub fn write_svg(c: Canvas, page: SvgPage, mut font: Font) -> std.bytes.Bytes {
                 s.pt(d, ",")
                 s.out.push_str("\" />\n")
             }
-            .Text(t) => s.text(t, op.pen, mut font),
+            .Text(t) => {
+                s.text(t, op.pen, mut font)
+                // Some letters, as an accent or a blank, have nothing to draw, and then the pen stays.
+                if t.face != 0 && s.style is .Some(now) { letters = now.0.width == 0; wide = now.0.width }
+            }
             .Image(at, size, png) => {
                 s.out.push_str("<image x=\"")
                 push_fixed(mut s.out, s.x((at.x.to_f64() - size.x / 2.0).to_i64()), 6)

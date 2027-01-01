@@ -110,4 +110,4 @@ def main():
     print(f'{total - wrong - left} of {total} the same, {left} left to KiCad, {wrong} differ'); sys.exit(bool(wrong))
 
 
-main()
+if __name__ == "__main__": main()

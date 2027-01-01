@@ -985,7 +985,8 @@ fn SvgReader.content(mut p: SvgReader, s: str, raw: bool, mut fonts: SvgFonts) {
         if (try fonts.files[i].outline(g.g)).ok() is .Some(o) {
             let pen = nano_new()
             pen.styles[0].axes = st.xform
-            pen.outline(o, p.words.x, p.words.y - higher)
+            let over: f32 = g.right.to_f64().to_f32() / all
+            pen.outline(o, p.words.x + over, p.words.y - higher)
             let q = SvgPen {}
             for path in pen.paths { q.done.push(SvgSubpath { pts: path.p.clone(), closed: path.closed }) }
             let before = p.shapes.len()
