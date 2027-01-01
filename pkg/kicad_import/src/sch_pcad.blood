@@ -8,129 +8,191 @@ struct PcSch {
     height: f64 = 11000.0
     defs: Map<str,u64>
     fields: Map<str,str>
+    /// The name in KiCad of each definition that has a symbol there.
+    names: Map<u64,str>
 }
 
-/// A length as KiCad's boards have it. What is no plain number, or too far for a sheet, is left to KiCad.
-fn pc_length(word: str) -> f64 fails { Broken } {
-    for i in 0..word.len() {
-        let c = word.byte(i)
-        if c >= '0' && c <= '9' {
-            let v = pcad_length(word)
-            if !(v > -1000000000.0 && v < 1000000000.0) { fail broken("") }
-            return v
-        }
+/// The measures in a text, each with the unit that stands after it.
+fn pc_measures(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < s.len() {
+        while i < s.len() && gap(s.byte(i)) { i += 1 }
+        let from = i
+        while i < s.len() && !gap(s.byte(i)) { i += 1 }
+        if i == from { break }
+        let word = s[from..i].clone()
+        if !out.is_empty() && (called(word, "mm") || called(word, "mil")) { let n = out.len() - 1; out[n] = "${out[n]}$word" } else { out.push(word) }
     }
-    if trimmed(word).is_empty() { 0.0 } else { fail broken("") }
+    move out
+}
+
+/// A measure in mils. What is too far for a sheet is left to KiCad.
+fn PcSch.length(o: PcSch, word: str) -> f64 fails { Broken } {
+    let n = word.len()
+    let metric = called(o.unit, "mm")
+    if n >= 2 && called(word[n - 2..n], "mm") { metric = true } else if n >= 3 && called(word[n - 3..n], "mil") { metric = false }
+    let v = pcad_real(word)
+    if metric { v = v / 0.0254 }
+    if !(v > -8000000.0 && v < 8000000.0) { fail broken("") }
+    v
+}
+
+/// The whole number at the start of a text, and whether it is all of it.
+fn pc_count(s: str) -> (Option<i64>, bool) {
+    let n: u64 = 0
+    for i in 0..s.len() { if s.byte(i) >= '0' && s.byte(i) <= '9' { n = i + 1 } }
+    let v = pcad_whole(s)
+    for i in 0..s.len() { let c = s.byte(i); if !((c >= '0' && c <= '9') || c == '-' || c == '+' || gap(c)) { return (v, false) } }
+    (v, n == s.len() && v is .Some(_))
 }
 
 fn PcSch.child(o: PcSch, i: u64, name: str) -> u64 { o.t.find(i,name) ?? 0 }
-fn PcSch.word(o: PcSch, i: u64) -> str { trimmed(o.t.all[i].word ?? "") }
+fn PcSch.word(o: PcSch, i: u64) -> str { trimmed(o.quote_of(i)) }
 fn PcSch.val(o: PcSch, i: u64, name: str) -> str { o.t.word_in(i,name) ?? "" }
-fn PcSch.angle(o: PcSch, i: u64) -> i64 {
-    let v = std.num.parse_f64(o.t.says(i,"rotation")) ?? 0.0
-    ((nearest(v / 90.0) % 4 + 4) % 4) * 90
+/// What a node in another says, in quotes or without.
+fn PcSch.said(o: PcSch, i: u64, name: str) -> str {
+    let k = o.t.find(i, name) ?? return ""
+    o.text_of(k)
 }
+/// The quoted words of a node as they are.
+fn PcSch.quote_of(o: PcSch, k: u64) -> str { if o.t.all[k].word is .Some(w) { w.clone() } else { "" } }
+fn PcSch.text_of(o: PcSch, k: u64) -> str {
+    let word = o.quote_of(k)
+    if word.is_empty() { trimmed(o.t.all[k].text) } else { word }
+}
+fn PcSch.says_yes(o: PcSch, i: u64, name: str) -> bool { called(o.said(i, name), "True") }
+/// Degrees as they stand.
+fn PcSch.turn(o: PcSch, i: u64, name: str) -> f64 { pcad_real(o.said(i, name)) }
+/// Whole degrees of one turn.
+fn PcSch.degrees(o: PcSch, i: u64) -> i64 { (nearest(o.turn(i, "rotation")) % 360 + 360) % 360 }
+/// The quarter a thing is turned to. Any other angle counts as none.
+fn PcSch.angle(o: PcSch, i: u64) -> i64 { let a = o.degrees(i); if a % 90 == 0 { a } else { 0 } }
 fn PcSch.mils(o: PcSch, i: u64, name: str, fallback: f64) -> f64 fails { Broken } {
-    let k = o.t.find(i,name) ?? return fallback
-    let pos: u64 = 0
-    pc_length(pcad_measure(o.t.all[k].text,mut pos,o.unit))? / 25400.0
+    let words = pc_measures(o.said(i, name))
+    if words.is_empty() { fallback } else { o.length(words[0])? }
 }
+/// The width of a line, ten mils where there is none.
+fn PcSch.pen(o: PcSch, i: u64) -> f64 fails { Broken } { let w = o.mils(i, "width", 10.0)?; if w > 0.0 { w } else { 10.0 } }
 fn PcSch.pair(o: PcSch, i: u64) -> (f64,f64) fails { Broken } {
-    let pos: u64 = 0
-    let x = pc_length(pcad_measure(o.t.all[i].text,mut pos,o.unit))?
-    let y = pc_length(pcad_measure(o.t.all[i].text,mut pos,o.unit))?
-    (x / 25400.0, y / 25400.0)
+    let words = pc_measures(o.text_of(i))
+    if words.len() < 2 { return (0.0, 0.0) }
+    (o.length(words[0])?, o.length(words[1])?)
 }
+fn PcSch.spot(o: PcSch, x: f64, y: f64, lib: bool) -> kicad_plot.P { pt(x.to_i64()*25400, (if lib { y } else { o.height - y }).to_i64()*25400) }
 fn PcSch.points(o: PcSch, i: u64, lib: bool) -> Vec<kicad_plot.P> fails { Broken } {
     let ps: Vec<kicad_plot.P> = []
     for k in o.t.all[i].kids {
-        if called(o.t.all[k].name,"pt") {
-            let (x,y) = o.pair(k)?
-            let ordinate = if lib { y } else { o.height - y }
-            ps.push(pt(x.to_i64()*25400,ordinate.to_i64()*25400))
-        }
+        if o.t.all[k].name != "pt" || pc_measures(o.text_of(k)).len() < 2 { continue }
+        let (x,y) = o.pair(k)?
+        ps.push(o.spot(x,y,lib))
     }
     move ps
 }
+/// Where a thing stands, the corner when it does not say.
+fn PcSch.where(o: PcSch, i: u64) -> (f64,f64) fails { Broken } { let k = o.child(i,"pt"); if k == 0 { (0.0,0.0) } else { o.pair(k)? } }
 fn PcSch.at(o: PcSch, i: u64, lib: bool) -> kicad_plot.P fails { Broken } {
-    let ps = o.points(i,lib)?
-    if ps.is_empty() { pt(0,0) } else { ps[0] }
+    let (x,y) = o.where(i)?
+    o.spot(x,y,lib)
 }
 fn pc_tree(s: str) -> kicad_sexpr.Tree fails { Broken } {
     kicad_sexpr.tree(s) catch { _ => fail broken("") }
 }
 
-fn PcSch.effects(o: PcSch, i: u64, pin: bool) -> str fails { Broken } {
-    let name = o.t.word_in(i,"textStyleRef") ?? "(Default)"
-    let style = o.defs.lookup("textStyleDef:$name") ?? 0
-    let tt = o.t.yes(style,"textStyleDisplayTType")
-    let f = o.child(style,"font")
-    for k in o.t.all[style].kids {
-        if called(o.t.all[k].name,"font") && called(o.t.says(k,"fontType"),"TrueType") == tt { f = k; break }
+/// Where the letters stand about their point: across and up, each the low side, the middle or the high side.
+fn pc_stand(j: str) -> (i64,i64) {
+    match j {
+        "LowerCenter" => (0,-1), "LowerRight" => (1,-1), "UpperLeft" => (-1,1), "UpperCenter" => (0,1), "UpperRight" => (1,1),
+        "Center" => (0,0), "Right" => (1,0), "Left" => (-1,0), _ => (-1,-1),
     }
-    let h = o.mils(f,"fontHeight",100.0)? * (if tt { 0.585 } else { 0.656 })
-    let size = if pin && (i == 0 || f == 0) { "1.27" } else { mm(h.to_i64()*25400) }
-    if pin { return "(effects (font (size $size $size)))" }
-    let font = ""
-    if (pcad_whole(o.t.says(f,"fontWeight")) ?? 0) >= 700 { font.push(" (bold yes)") }
-    else { font.push(" (thickness ${mm(o.mils(f,"strokeWidth",10.0)?.to_i64()*25400)})") }
-    if o.t.yes(f,"fontItalic") { font.push(" (italic yes)") }
-    let j = o.t.says(i,"justify")
-    let rev = o.angle(i) >= 180
-    let align = ""
-    if j.is_empty() || j.contains("Left") || j.contains("Right") {
-        align.push(if (j.contains("Right") != rev) != o.t.yes(i,"isFlipped") { " right" } else { " left" })
-    }
-    if j.is_empty() || j.contains("Upper") || j.contains("Lower") {
-        align.push(if j.contains("Upper") != rev { " top" } else { " bottom" })
-    }
-    let how = if align.is_empty() { "" } else { "(justify$align)" }
-    "(effects (font (size $size $size)$font) $how)"
 }
 
-fn pc_radial(c: kicad_plot.P, r: f64, a: f64, lib: bool) -> kicad_plot.P {
-    let y = nearest(std.f64.sin(a)*r/100.0)*100
-    pt(c.x + nearest(std.f64.cos(a)*r/100.0)*100,c.y + (if lib { y } else { -y }))
+/// The letters of a text in the style it names.
+fn PcSch.letters(o: PcSch, i: u64, pin: bool) -> str fails { Broken } {
+    let style = o.defs.lookup("textStyleDef:${o.said(i,"textStyleRef")}") ?? 0
+    // Of each kind of letters the last counts.
+    let (stroke, tt): (u64,u64) = (0,0)
+    for k in o.t.all[style].kids { if o.t.all[k].name == "font" { if o.said(k,"fontType") == "TrueType" { tt = k } else { stroke = k } } }
+    let shown = tt != 0 && o.says_yes(style,"textStyleDisplayTType")
+    let f = if shown { tt } else { stroke }
+    let h = (o.mils(f,"fontHeight",100.0)? * (if shown { 0.585 } else { 0.656 })).to_i64()
+    let size = if (pin && style == 0) || h <= 0 { if pin { "1.27" } else { "1.651" } } else { mm(h*25400) }
+    if pin { return "(font (size $size $size))" }
+    let font = ""
+    let pen = o.mils(f,"strokeWidth",10.0)?
+    let (weight,_) = pc_count(o.said(f,"fontWeight"))
+    if (weight ?? 0) >= 700 { font.push(" (bold yes)") }
+    else if pen >= 1.0 { font.push(" (thickness ${mm(pen.to_i64()*25400)})") }
+    if o.says_yes(f,"fontItalic") { font.push(" (italic yes)") }
+    "(font (size $size $size)$font)"
+}
+
+fn PcSch.effects(o: PcSch, i: u64, pin: bool) -> str fails { Broken } {
+    let font = o.letters(i,pin)?
+    if pin { return "(effects $font)" }
+    let (across,up) = pc_stand(o.said(i,"justify"))
+    if o.says_yes(i,"isFlipped") { across = -across }
+    if o.angle(i) >= 180 { across = -across; up = -up }
+    let align = ""
+    if across != 0 { align.push(if across > 0 { " right" } else { " left" }) }
+    if up != 0 { align.push(if up > 0 { " top" } else { " bottom" }) }
+    let how = if align.is_empty() { "" } else { "(justify$align)" }
+    "(effects $font $how)"
+}
+
+/// A radius as it is written. KiCad has none of nothing.
+fn pc_ring(r: i64) -> str { mm(if r == 0 { 100 } else if r < 0 { -r } else { r }) }
+
+/// A point of a drawing as it is written.
+fn pc_spot(p: kicad_plot.P, lib: bool) -> str { mm2(pt(p.x*100, if lib { p.y*-100 } else { p.y*100 })) }
+
+/// An arc from its middle, as KiCad keeps it: the third point is on the side across from what was drawn.
+fn PcSch.arc(o: PcSch, x: f64, y: f64, radius: f64, from: f64, sweep: f64, lib: bool, pen: str) -> str {
+    let c = pt(x.to_i64()*254, if lib { y.to_i64()*-254 } else { (o.height-y).to_i64()*254 })
+    let r = radius.to_i64()*254
+    if sweep >= 360.0 { return "(circle (center ${pc_spot(c,lib)}) (radius ${pc_ring(r*100)}) $pen)" }
+    let a = -from*PI/180.0
+    let start = pt(c.x+nearest(r.to_f64()*std.f64.cos(a)),c.y+nearest(r.to_f64()*std.f64.sin(a)))
+    let end = kicad_plot.spin_about(start,c,sweep)
+    let first = std.f64.atan2((start.y-c.y).to_f64(),(start.x-c.x).to_f64())*180.0/PI
+    let last = std.f64.atan2((end.y-c.y).to_f64(),(end.x-c.x).to_f64())*180.0/PI
+    while last <= first { last += 360.0 }
+    let mid = kicad_plot.spin_about(start,c,(first-last)/2.0)
+    "(arc (start ${pc_spot(start,lib)}) (mid ${pc_spot(mid,lib)}) (end ${pc_spot(end,lib)}) $pen)"
 }
 
 fn PcSch.graphic(o: PcSch, i: u64, lib: bool) -> str fails { Broken } {
     let tag = o.t.all[i].name
-    let ps = o.points(i,lib)?
-    if ps.is_empty() { return "" }
-    let c = ps[0]
     if tag == "text" || tag == "field" {
-        let v = if tag == "field" { o.fields.lookup(o.word(i)) ?? "" } else { o.word(i) }
+        let v = if tag == "field" { o.fields.lookup(o.quote_of(i)) ?? "" } else { o.quote_of(i) }
         if v.is_empty() { return "" }
-        return "(text ${quoted(v)} (at ${mm2(c)} ${o.angle(i)%180}) ${o.effects(i,false)?})"
+        // In a symbol KiCad writes tenths of a degree.
+        return "(text ${quoted(v)} (at ${mm2(o.at(i,lib)?)} ${o.angle(i)%180*(if lib { 10 } else { 1 })}) ${o.effects(i,false)?})"
     }
-    let w = mm(o.mils(i,"width",10.0)?.to_i64()*25400)
-    let style = match o.t.says(i,"style") { "DashedLine" => "dash", "DottedLine" => "dot", _ => "solid" }
-    let fill = if tag == "poly" { "outline" } else { "none" }
-    let pen = "(stroke (width $w) (type $style)) (fill (type $fill))"
+    let thin = "(stroke (width 0.254) (type solid))"
+    if tag == "ieeeSymbol" { return o.ieee(i,lib,"$thin (fill (type none))")? }
     if tag == "arc" || tag == "triplePointArc" {
-        let a = (std.num.parse_f64(o.t.says(i,"startAngle")) ?? 0.0)*PI/180.0
-        let sweep = (std.num.parse_f64(o.t.says(i,"sweepAngle")) ?? 360.0)*PI/180.0
-        let r = o.mils(i,"radius",0.0)?.to_i64()*25400
-        let start = pc_radial(c,r.to_f64(),a,lib)
-        let end = pc_radial(c,r.to_f64(),a+sweep,lib)
-        if tag == "triplePointArc" {
-            if ps.len() < 3 { fail broken("") }
-            start = ps[1]; end = ps[2]
-            let sign = if lib { 1.0 } else { -1.0 }
-            let dx = (start.x-c.x).to_f64()
-            let dy = (start.y-c.y).to_f64()*sign
-            r = nearest(std.f64.sqrt(dx*dx+dy*dy))
-            a = std.f64.atan2(dy,dx)
-            sweep = std.f64.atan2((end.y-c.y).to_f64()*sign,(end.x-c.x).to_f64())-a
-            if sweep <= 0.0 { sweep += 2.0*PI }
-        }
-        if std.f64.abs(sweep) >= 2.0*PI { return "(circle (center ${mm2(c)}) (radius ${mm(r)}) $pen)" }
-        let mid = pc_radial(c,r.to_f64(),a+sweep/2.0-PI,lib)
-        return "(arc (start ${mm2(start)}) (mid ${mm2(mid)}) (end ${mm2(end)}) $pen)"
+        let pen = "(stroke (width ${mm(o.pen(i)?.to_i64()*25400)}) (type solid)) (fill (type none))"
+        if tag == "arc" { let (x,y) = o.where(i)?; return o.arc(x,y,o.mils(i,"radius",0.0)?,o.turn(i,"startAngle"),o.turn(i,"sweepAngle"),lib,pen) }
+        let ps: Vec<(f64,f64)> = []
+        for k in o.t.all[i].kids { if o.t.all[k].name == "pt" && pc_measures(o.text_of(k)).len() >= 2 { ps.push(o.pair(k)?) } }
+        if ps.len() < 3 { return o.arc(0.0,0.0,0.0,0.0,0.0,lib,pen) }
+        let ((x,y),(ax,ay),(bx,by)) = (ps[0],ps[1],ps[2])
+        let from = std.f64.atan2(ay-y,ax-x)*180.0/PI
+        let sweep = std.f64.atan2(by-y,bx-x)*180.0/PI-from
+        if sweep <= 0.0 { sweep += 360.0 }
+        if ax == bx && ay == by { sweep = 360.0 }
+        return o.arc(x,y,std.f64.sqrt((ax-x)*(ax-x)+(ay-y)*(ay-y)),from,sweep,lib,pen)
     }
-    if tag == "ieeeSymbol" { return o.ieee(i,lib,pen)? }
-    if tag == "poly" { ps.push(c) }
-    else if tag != "line" { return "" }
+    if tag != "line" && tag != "poly" { return "" }
+    let ps = o.points(i,lib)?
+    if ps.len() < (if tag == "line" { 2 } else { 3 }) { return "" }
+    let pen = "$thin (fill (type outline))"
+    if tag == "poly" { ps.push(ps[0]) } else {
+        let width = if lib { o.pen(i)? } else { o.mils(i,"width",10.0)? }
+        let style = match o.said(i,"style") { "DashedLine" => "dash", "DottedLine" => "dot", _ => "solid" }
+        pen = "(stroke (width ${mm(width.to_i64()*25400)}) (type $style)) (fill (type none))"
+    }
     let points = ""
     for p in ps { points.push(" (xy ${mm2(p)})") }
     "(polyline (pts$points) $pen)"
@@ -139,7 +201,7 @@ fn PcSch.graphic(o: PcSch, i: u64, lib: bool) -> str fails { Broken } {
 // IEEE marks are a sequence of separate strokes in a square of side h.
 // Twelfths represent the quarter and third steps without rounding.
 fn PcSch.ieee(o: PcSch, i: u64, lib: bool, pen: str) -> str fails { Broken } {
-    let strokes: Vec<Vec<(i64,i64)>> = match trimmed(o.t.all[i].text) {
+    let strokes: Vec<Vec<(i64,i64)>> = match o.text_of(i) {
         "Adder" => [[(12,9),(12,12),(0,12),(6,6),(0,0),(12,0),(12,3)]],
         "Amplifier" => [[(0,0),(12,6),(0,12),(0,0)]],
         "Astable" => [[(0,0),(6,0),(6,12),(12,12),(12,0),(18,0),(18,12),(24,12),(24,0),(30,0)]],
@@ -149,13 +211,21 @@ fn PcSch.ieee(o: PcSch, i: u64, lib: bool, pen: str) -> str fails { Broken } {
         "Multiplier" => [[(0,12),(12,12)],[(4,0),(4,12)],[(8,0),(8,12)]],
         _ => return "",
     }
-    let (x,y) = o.pair(o.child(i,"pt"))?
+    let (x,y) = o.where(i)?
     let scale = o.mils(i,"height",0.0)? / 12.0
-    let a = (std.num.parse_f64(o.t.says(i,"rotation")) ?? 0.0)*PI/180.0
+    let a = o.turn(i,"rotation")*PI/180.0
     let co = std.f64.cos(a)*scale
     let si = std.f64.sin(a)*scale
-    let flip = o.t.yes(i,"isFlipped")
+    let flip = o.says_yes(i,"isFlipped")
     let out = ""
+    if o.text_of(i) == "Complex" {
+        // With a small ring in its middle.
+        let dx = 6.0*co-6.0*si
+        let cx = if flip { x-dx } else { x+dx }
+        let c = o.spot(cx,y+6.0*si+6.0*co,lib)
+        let r = o.spot(cx+scale*1.5,0.0,lib).x-c.x
+        out.push("(circle (center ${mm2(c)}) (radius ${pc_ring(r)}) $pen)")
+    }
     for stroke in strokes {
         out.push("(polyline (pts")
         for (u,v) in stroke {
@@ -179,159 +249,128 @@ fn pc_pin_type(s: str) -> str {
 }
 
 fn PcSch.pin(o: PcSch, i: u64, mapping: u64, power: bool) -> (str,str) fails { Broken } {
-    let number = o.word(mapping)
+    let number = o.quote_of(mapping)
     let nameText = o.child(o.child(i,"pinName"),"text")
     let numberText = o.child(o.child(i,"pinDes"),"text")
-    if number.is_empty() { number = o.val(i,"defaultPinDes") }
-    if number.is_empty() { number = o.word(numberText) }
-    if number.is_empty() { number = o.t.says(i,"pinNum") }
-    let name = o.val(mapping,"pinName")
-    if name.is_empty() { name = o.word(nameText) }
-    let kind = if power { "power_in" } else { pc_pin_type(o.t.says(mapping,"pinType")) }
+    if mapping == 0 { number = "" }
+    if number.is_empty() { number = o.said(i,"defaultPinDes") }
+    if number.is_empty() { number = o.quote_of(numberText) }
+    if number.is_empty() { number = o.said(i,"pinNum") }
+    let name = if mapping == 0 { "" } else { o.said(mapping,"pinName") }
+    if name.is_empty() { name = o.quote_of(nameText) }
+    let kind = if power { "power_in" } else if mapping == 0 { "unspecified" } else { pc_pin_type(o.said(mapping,"pinType")) }
     let hide = if power { "(hide yes)" } else { "" }
-    let outside = o.t.says(i,"outsideEdgeStyle")
-    let clock = o.t.says(i,"insideEdgeStyle") == "Clock" || outside == "Clock"
+    let outside = o.said(i,"outsideEdgeStyle")
+    let clock = o.said(i,"insideEdgeStyle") == "Clock" || outside == "Clock"
     let style = if outside == "Dot" { if clock { "inverted_clock" } else { "inverted" } }
                 else if clock { "clock" } else { "line" }
-    let p = o.at(i,true)?
-    let length = o.mils(i,"pinLength",300.0)?.to_i64()*25400
-    let angle = o.angle(i)
-    match angle {
-        90 => { p.y += length }, 180 => { p.x -= length },
-        270 => { p.y -= length }, _ => { p.x += length },
+    let (x,y) = o.where(i)?
+    let length = o.mils(i,"pinLength",300.0)?
+    let turned = o.degrees(i)
+    match turned {
+        0 => { x += length }, 90 => { y += length }, 180 => { x -= length }, 270 => { y -= length },
+        _ => { let a = turned.to_f64()*PI/180.0; x += length*std.f64.cos(a); y += length*std.f64.sin(a) },
     }
-    let text = "(pin $kind $style (at ${mm2(p)} ${(angle+180)%360}) (length ${mm(length)}) $hide (name ${quoted(name)} ${o.effects(nameText,true)?}) (number ${quoted(number)} ${o.effects(numberText,true)?}))"
+    let text = "(pin $kind $style (at ${mm2(o.spot(x,y,true))} ${(o.angle(i)+180)%360}) (length ${mm(length.to_i64()*25400)}) $hide (name ${quoted(name)} ${o.effects(nameText,true)?}) (number ${quoted(number)} ${o.effects(numberText,true)?}))"
     (text,number)
 }
 
-fn PcSch.attr(o: PcSch, i: u64, key: str) -> u64 {
+/// Whether the pins of a drawing show their numbers and their names.
+fn PcSch.pin_shows(o: PcSch, i: u64) -> (bool,bool) {
+    let display = o.child(i,"pinDisplay")
+    let (number,name) = if display == 0 { ("","") } else { (o.said(display,"dispPinDes"),o.said(display,"dispPinName")) }
+    (number.is_empty() || called(number,"True"), called(name,"True"))
+}
+
+/// The last attribute with one of two names that says where it stands, or for `any` the last of all.
+fn PcSch.attr(o: PcSch, i: u64, key: str, other: str, any: bool) -> u64 fails { Broken } {
+    let last: u64 = 0
     for k in o.t.all[i].kids {
-        if o.t.all[k].name == "attr" {
-            let s = o.word(k)
-            if s == key || s.starts_with("$key ") { return k }
-        }
+        if o.t.all[k].name != "attr" { continue }
+        let s = o.quote_of(k)
+        if !(s == key || s.starts_with("$key ") || (!other.is_empty() && (s == other || s.starts_with("$other ")))) { continue }
+        if !any { let (x,y) = o.where(k)?; if x == 0.0 && y == 0.0 { continue } }
+        last = k
     }
-    0
+    last
 }
 
 // Library field offsets are local to the first gate. A placed attribute
 // carries an absolute position instead, even for a rotated gate.
 fn PcSch.property(o: PcSch, def: u64, placed: u64, key: str, name: str, value: str, hidden: bool) -> str fails { Broken } {
-    let k = if placed == 0 || key.is_empty() { 0 } else { o.attr(placed,key) }
-    let base = if key.is_empty() { 0 } else { o.attr(def,key) }
-    if key == "Type" {
-        if k == 0 && placed != 0 { k = o.attr(placed,"Value") }
-        if base == 0 { base = o.attr(def,"Value") }
-    }
+    let other = if key == "Type" { "Value" } else { "" }
+    let k = if placed == 0 || key.is_empty() { 0 } else { o.attr(placed,key,other,false)? }
+    let base = if def == 0 || key.is_empty() { 0 } else { o.attr(def,key,other,true)? }
     let source = if k == 0 { base } else { k }
-    let p = o.at(base,true)?
+    let p = if base == 0 { pt(0,0) } else { o.at(base,true)? }
     if k != 0 { p = o.at(k,false)? }
     else if placed != 0 {
         let origin = o.at(placed,false)?
-        if o.t.yes(placed,"isFlipped") { p.x = -p.x }
         p = match o.angle(placed) {
             90 => pt(-p.y,-p.x), 180 => pt(-p.x,p.y), 270 => pt(p.y,p.x), _ => pt(p.x,-p.y),
         }
+        if o.says_yes(placed,"isFlipped") { p.x = -p.x }
         p.x += origin.x; p.y += origin.y
     }
-    let hide = if hidden || called(o.t.says(source,"isVisible"),"False") { "(hide yes)" } else { "" }
+    let hide = if hidden || source != 0 && !o.said(source,"isVisible").is_empty() && !o.says_yes(source,"isVisible") { "(hide yes)" } else { "" }
     let effects = if source == 0 { "(effects (font (size 1.27 1.27)))" } else { o.effects(source,false)? }
     "(property ${quoted(name)} ${quoted(value)} (at ${mm2(p)} ${o.angle(source)%180}) $hide $effects)"
 }
 
+/// A symbol made of a definition, and what the parts placed of it need.
 struct PcGate {
+    look: kicad_sexpr.Tree
     first: u64
     pins: str
-    parts: Map<str,bool>
-    footprint: str
-    power: bool
 }
 
-fn PcSch.library_part(o: PcSch, c: u64, name: str, id: str, mut d: SchDesign) -> PcGate fails { Broken } {
-    let header = o.child(c,"compHeader")
-    let power = o.t.says(header,"compType") == "Power"
-    let prefix = if power { "#PWR" } else { o.val(header,"refDesPrefix") }
-    let fp = o.val(o.child(c,"attachedPattern"),"patternName")
-    let mapping: Map<str,u64> = Map.new()
-    let parts: Map<str,bool> = Map.new()
-    let pins = ""
-    let body = ""
-    let showNames = false
-    let showNumbers = false
-    let raw = o.t.all[c].name == "symbolDef"
-    let first: u64 = 0
-    for k in o.t.all[c].kids {
-        if o.t.all[k].name == "compPin" {
-            mapping.insert("${o.t.says(k,"partNum")}:${o.t.says(k,"symPinNum")}",k)
-        }
-    }
-    let attached: Vec<u64> = []
-    if raw { attached.push(c) }
-    else { for k in o.t.all[c].kids { if o.t.all[k].name == "attachedSymbol" { attached.push(k) } } }
-    for k in attached {
-        let alt = o.t.says(k,"altType")
-        if !alt.is_empty() && alt != "Normal" { continue }
-        let part = if raw { "1" } else { o.t.says(k,"partNum") }
-        let def = if raw { c } else { o.defs.lookup("symbolDef:${o.val(k,"symbolName")}") ?? fail broken("") }
-        if first == 0 || part == "1" { first = def }
-        body.push("(symbol ${quoted("${name}_${part}_0")}")
-        for child in o.t.all[def].kids {
-            if o.t.all[child].name == "pin" {
-                let m = mapping.lookup("$part:${o.t.says(child,"pinNum")}") ?? 0
-                let (text,number) = o.pin(child,m,power)?
-                body.push(text)
-                pins.push("(pin ${quoted(number)})")
-                if !called(o.t.says(o.child(child,"pinDisplay"),"dispPinDes"),"False") { showNumbers = true }
-                if o.t.yes(o.child(child,"pinDisplay"),"dispPinName") { showNames = true }
-            } else { body.push(o.graphic(child,true)?) }
-        }
-        body.push(")(symbol ${quoted("${name}_${part}_1")})")
-        parts.insert(part,true)
-    }
-    if first == 0 { fail broken("") }
-    let desc = o.word(o.attr(c,"Description"))
-    if desc.starts_with("Description ") { desc = desc[12..desc.len()].clone() }
-    let look = "(symbol ${quoted(name)}"
-    if power { look.push("(power global)") }
-    if !showNumbers { look.push("(pin_numbers (hide yes))") }
-    if !showNames { look.push("(pin_names (hide yes))") }
-    look.push(o.property(first,0,"RefDes","Reference",prefix,power)?)
-    look.push(o.property(first,0,"Type","Value","",false)?)
-    look.push(o.property(first,0,"","Footprint",fp,true)?)
-    look.push(o.property(first,0,"","Datasheet","",true)?)
-    look.push(o.property(first,0,"","Description",desc,true)?)
-    look.push("$body)")
-    d.looks.insert(id.clone(),pc_tree(look)?)
-    PcGate { first, pins, parts, footprint: fp, power }
+/// What a component says of itself.
+fn PcSch.about(o: PcSch, c: u64) -> str {
+    let out = ""
+    for k in o.t.all[c].kids { let s = o.quote_of(k); if o.t.all[k].name == "attr" && s.starts_with("Description ") { out = trimmed(s[12..s.len()]) } }
+    out
 }
 
-fn PcSch.place(o: PcSch, i: u64, stem: str, mut gates: Map<str,PcGate>, mut d: SchDesign) -> str fails { Broken } {
-    let reference = o.val(i,"refDesRef")
+/// The component of an entry of the netlist, by its own name, an alias or its old name.
+fn PcSch.component(o: PcSch, inst: u64) -> u64 {
+    let name = o.said(inst,"compRef")
+    if o.defs.lookup("compAlias:$name") is .Some(k) { let s = o.quote_of(k); name = trimmed(s[name.len()..s.len()]) }
+    o.defs.lookup("compDef:$name") ?? 0
+}
+
+fn PcSch.place(o: PcSch, i: u64, stem: str, mut gates: Map<u64,PcGate>, mut d: SchDesign) -> str fails { Broken } {
+    let reference = o.said(i,"refDesRef")
     let inst = o.defs.lookup("compInst:$reference") ?? 0
-    let c = if inst != 0 { o.defs.lookup("compDef:${o.val(inst,"compRef")}") ?? 0 } else { 0 }
-    if c == 0 && inst == 0 {
-        let symbol = o.val(i,"symbolRef")
-        c = o.defs.lookup("symbolDef:$symbol") ?? 0
+    let c = if inst == 0 { 0 } else { o.component(inst) }
+    // Of definitions with one name KiCad draws the first, and asks the last for the rest.
+    let drawn = if c == 0 { 0 } else { o.defs.lookup("firstComp:${o.quote_of(c)}") ?? 0 }
+    if drawn == 0 {
+        if o.defs.lookup("symbolDef:${o.said(i,"symbolRef")}") is .Some(k) { drawn = o.defs.lookup("firstSymbol:${o.quote_of(k)}") ?? 0 }
     }
-    if c == 0 {
-        let symbol = o.val(i,"symbolRef")
-        d.warnings.push("Symbol definition '$symbol' for '$reference' not found.")
+    if drawn == 0 {
+        d.warnings.push("Symbol definition '${o.said(i,"symbolRef")}' for '$reference' not found.")
         return ""
     }
-    let original = o.t.word_in(c,"originalName") ?? o.word(c)
-    let name = original.replace(" ","_").replace(":","_")
-    let id = "$stem-import-syms:$name"
-    if !gates.contains(id) { gates.insert(id.clone(),o.library_part(c,name,id,mut d)?) }
-    let gate = gates.lookup(id) ?? fail broken("")
-    let part = o.t.says(i,"partNum")
-    if part.is_empty() { part = "1" }
-    if !gate.parts.contains(part) { fail broken("") }
-    let value = o.val(inst,"compValue")
-    if value.is_empty() { value = o.val(inst,"originalName") }
-    let fp = gate.footprint
-    let mirror = if o.t.yes(i,"isFlipped") { "(mirror y)" } else { "" }
-    let text = "(symbol (lib_id ${quoted(id)}) (at ${mm2(o.at(i,false)?)} ${o.angle(i)}) $mirror (unit $part)"
-    text.push(o.property(gate.first,i,"RefDes","Reference",reference,gate.power)?)
+    let name = o.names.lookup(drawn) ?? fail broken("")
+    let id = "$stem-pcad-import:$name"
+    if !gates.contains(drawn) {
+        let gate = o.library_symbol(drawn,name)?
+        d.looks.insert(id.clone(),gate.look.clone())
+        gates.insert(drawn,move gate)
+    }
+    let gate = gates.lookup(drawn) ?? fail broken("")
+    let (n,whole) = pc_count(o.said(i,"partNum"))
+    let part = n ?? 1
+    if !whole || part < 1 { part = 1 }
+    let value = if inst == 0 { "" } else { o.said(inst,"compValue") }
+    if value.is_empty() && inst != 0 { value = o.said(inst,"originalName") }
+    let power = c != 0 && o.said(o.child(c,"compHeader"),"compType") == "Power"
+    let fp = if c == 0 { "" } else { o.pattern(c) }
+    // KiCad turns first and flips then, and writes that the first way it finds.
+    let (turned,mirror) = (o.angle(i),"")
+    if o.says_yes(i,"isFlipped") { if turned == 0 { mirror = "(mirror y)" } else { turned = (turned+180)%360; mirror = "(mirror x)" } }
+    let text = "(symbol (lib_id ${quoted(id)}) (at ${mm2(o.at(i,false)?)} $turned) $mirror (unit $part)"
+    text.push(o.property(gate.first,i,"RefDes","Reference",reference,power)?)
     text.push(o.property(gate.first,i,"Type","Value",value,false)?)
     text.push(o.property(gate.first,i,"","Footprint",fp,true)?)
     text.push(o.property(gate.first,i,"","Datasheet","",true)?)
@@ -362,27 +401,32 @@ fn PcSch.wire(o: PcSch, i: u64, bus: bool, mut sh: SchSheet, mut labels: Map<str
         sh.items.push(pc_tree("($tag (pts (xy ${mm2(ps[n-1])}) (xy ${mm2(ps[n])})))")?)
         n += 1
     }
-    let name = if bus { o.word(i) } else { o.val(line,"netNameRef") }
-    if !name.is_empty() && (o.t.yes(i,"dispName") || (bus && !pc_generated(name,"BUS"))) {
+    let name = if bus { o.quote_of(i) } else { o.said(line,"netNameRef") }
+    if !name.is_empty() && (o.says_yes(i,"dispName") || (bus && !pc_generated(name,"BUS"))) {
         let text = o.child(i,"text")
-        let pos = if o.child(text,"pt") != 0 { o.at(text,false)? } else { ps[0] }
-        sh.items.push(pc_tree("(label ${quoted(name)} (at ${mm2(pos)} ${o.angle(text)}) ${o.effects(text,false)?})")?)
-        labels.insert(name,true)
+        let (x,y) = o.where(text)?
+        let pos = if x != 0.0 || y != 0.0 { o.spot(x,y,false) } else { ps[0] }
+        // KiCad stands a label on its wire whatever the text says.
+        let a = if text == 0 { 0 } else { o.angle(text) }
+        if text != 0 && o.says_yes(text,"isFlipped") && a%180 == 0 { a = 180-a }
+        let side = if a >= 180 { "right" } else { "left" }
+        sh.items.push(pc_tree("(label ${quoted(name)} (at ${mm2(pos)} $a) (effects ${o.letters(text,false)?} (justify $side bottom)))")?)
+        if !bus { labels.insert(name,true) }
     }
 }
 
 fn PcSch.entry(o: PcSch, i: u64, sheet: u64) -> str fails { Broken } {
     let p = o.at(i,false)?
-    let dir = o.t.says(i,"orient")
+    let dir = o.said(i,"orient")
     let dx: i64 = if dir == "Left" { -2540000 } else { 2540000 }
     let dy: i64 = if dir == "Up" { -2540000 } else { 2540000 }
     let toward_x = dir == "Left" || dir == "Right"
     let alt = if toward_x { pt(dx,-dy) } else { pt(-dx,dy) }
-    let name = o.val(i,"busNameRef")
+    let name = o.said(i,"busNameRef")
     let hit = false
     let other = false
     for b in o.t.all[sheet].kids {
-        if o.t.all[b].name != "bus" || o.word(b) != name { continue }
+        if o.t.all[b].name != "bus" || o.quote_of(b) != name { continue }
         let ps = o.points(b,false)?
         if ps.len() < 2 { continue }
         let n: u64 = 1
@@ -405,19 +449,20 @@ fn PcSch.entry(o: PcSch, i: u64, sheet: u64) -> str fails { Broken } {
 }
 
 fn PcSch.port(o: PcSch, i: u64) -> str fails { Broken } {
-    let kind = o.t.says(i,"portType")
+    if o.said(i,"netNameRef").is_empty() { return "" }
+    let kind = o.said(i,"portType")
     let shape = if kind.contains("Dbl") { "bidirectional" }
                 else if kind.starts_with("LeftAngle") || kind.starts_with("RightAngle") { "input" } else { "passive" }
     let a = o.angle(i)
     if a == 0 && kind.ends_with("_Vert") { a = 90 }
-    if o.t.yes(i,"isFlipped") && a%180 == 0 { a = 180-a }
+    if o.says_yes(i,"isFlipped") && a%180 == 0 { a = 180-a }
     let xy = mm2(o.at(i,false)?)
     let side = if a == 180 || a == 270 { "right" } else { "left" }
     let prop = "(property \"Intersheetrefs\" \"$${INTERSHEET_REFS}\" (at $xy 0) (hide yes) (effects (font (size 1.27 1.27))))"
-    "(global_label ${quoted(o.val(i,"netNameRef"))} (shape $shape) (at $xy $a) (effects (font (size 1.27 1.27)) (justify $side)) $prop)"
+    "(global_label ${quoted(o.said(i,"netNameRef"))} (shape $shape) (at $xy $a) (effects (font (size 1.27 1.27)) (justify $side)) $prop)"
 }
 
-fn PcSch.draw(o: PcSch, sheet: u64, stem: str, mut sh: SchSheet, mut gates: Map<str,PcGate>, mut d: SchDesign) fails { Broken } {
+fn PcSch.draw(o: PcSch, sheet: u64, stem: str, mut sh: SchSheet, mut gates: Map<u64,PcGate>, mut d: SchDesign) fails { Broken } {
     let labels: Map<str,bool> = Map.new()
     for i in o.t.all[sheet].kids {
         let tag = o.t.all[i].name
@@ -440,7 +485,7 @@ fn PcSch.draw(o: PcSch, sheet: u64, stem: str, mut sh: SchSheet, mut gates: Map<
         if o.t.all[i].name != "junction" { continue }
         let xy = mm2(o.at(i,false)?)
         sh.items.push(pc_tree("(junction (at $xy))")?)
-        let name = o.val(i,"netNameRef")
+        let name = o.said(i,"netNameRef")
         if !name.is_empty() && !pc_generated(name,"NET") && !labels.contains(name) {
             sh.items.push(pc_tree("(label ${quoted(name)} (at $xy 0) (effects (font (size 1.27 1.27))))")?)
             labels.insert(name,true)
@@ -453,14 +498,14 @@ fn PcSch.collect_fields(mut o: PcSch, node: u64) {
     if tag == "fieldSet" {
         for k in o.t.all[node].kids {
             if o.t.all[k].name != "fieldDef" { continue }
-            let s = o.word(k)
-            for key in ["Title","Date","Revision","Company Name","Organization","Author","Drawn By","Checked By","Approved By","Engineer","Drawing Number"] {
-                if s.starts_with("$key ") {
-                    let v = trimmed(s[key.len() + 1..s.len()])
-                    if !v.is_empty() { o.fields.insert(key.clone(), v) }
-                    break
-                }
+            let s = o.quote_of(k)
+            let n: u64 = 0
+            while n < s.len() && s.byte(n) != ' ' { n += 1 }
+            for key in ["Approved By","Checked By","Company Name","Current Date","Current Time","Drawing Number","Drawn By","Sheet Number","Number Of Sheets","Variant Description","Variant Name"] {
+                if s == key || s.starts_with("$key ") { n = key.len(); break }
             }
+            let v = trimmed(s[n..s.len()])
+            if n > 0 && !v.is_empty() { o.fields.insert(s[0..n].clone(),v) }
         }
         return
     }
@@ -492,9 +537,8 @@ fn pc_subsheet(name: str, file: str, n: u64) -> str {
 }
 
 pub fn read_pcad_sch(data: [u8], file: str, stem: str, output_stem: str = "") -> SchDesign fails { Broken } {
-    let t = read_pcad_tree(data,file)?
-    let unit = t.says(t.find(0,"asciiHeader") ?? 0,"fileUnits")
-    let o = PcSch { t, unit, defs: Map.new(), fields: Map.new() }
+    if !is_accel(data) { fail broken("'$file' is not a P-CAD ASCII file.") }
+    let (o,_) = read_pcad_parts(file,data)?
     let design = o.child(0,"schematicDesign")
     if design == 0 { fail broken("") }
     let header = o.child(design,"schDesignHeader")
@@ -502,6 +546,8 @@ pub fn read_pcad_sch(data: [u8], file: str, stem: str, output_stem: str = "") ->
     let paper = "(paper \"B\")"
     if o.t.find(header,"workspaceSize") is .Some(space) {
         let (w,h) = o.pair(space)?
+        if w <= 0.0 { w = 17000.0 }
+        if h <= 0.0 { h = 11000.0 }
         o.height = std.f64.round(h)
         if std.f64.abs(w-11000.0)<500.0 && std.f64.abs(h-8500.0)<500.0 { o.height = 8500.0; paper = "(paper \"A\")" }
         else if std.f64.abs(w-17000.0)<500.0 && std.f64.abs(h-11000.0)<500.0 { o.height = 11000.0 }
@@ -509,21 +555,10 @@ pub fn read_pcad_sch(data: [u8], file: str, stem: str, output_stem: str = "") ->
             paper = "(paper \"User\" ${mm(nearest(w)*25400)} ${mm(nearest(h)*25400)})"
         }
     }
-    let library = o.child(0,"library")
-    for parent in [library,o.child(0,"netlist")] {
-        for k in o.t.all[parent].kids { o.defs.insert("${o.t.all[k].name}:${o.word(k)}",k) }
-    }
-    for k in o.t.all[library].kids {
-        if o.t.all[k].name != "compAlias" { continue }
-        let s = o.word(k)
-        let n: u64 = 0
-        while n < s.len() && s.byte(n) != ' ' { n += 1 }
-        if n < s.len() {
-            if o.defs.lookup("compDef:${trimmed(s[n..s.len()])}") is .Some(c) { o.defs.insert("compDef:${s[0..n]}",c) }
-        }
-    }
     let d = SchDesign.new()
-    let gates: Map<str,PcGate> = Map.new()
+    // KiCad names the library after the project, which is called as the new sheet.
+    let nick = if output_stem.is_empty() { stem.clone() } else { output_stem.clone() }
+    let gates: Map<u64,PcGate> = Map.new()
     // Children follow the source stem. Reserve the requested root as well,
     // including on filesystems where case alone cannot distinguish sheets.
     let files: Set<str> = Set.new()
@@ -531,10 +566,10 @@ pub fn read_pcad_sch(data: [u8], file: str, stem: str, output_stem: str = "") ->
     for s in o.t.all[design].kids {
         if o.t.all[s].name != "sheet" { continue }
         let n = d.sheets.len()
-        let sh = SchSheet { file: "", name: o.word(s), page: "${n+1}", items: [] }
+        let sh = SchSheet { file: "", name: o.quote_of(s), page: "${n+1}", items: [] }
         if n != 0 {
-            let name = o.word(s)
-            if name.is_empty() { name = "Sheet${n+1}" }
+            let name = o.quote_of(s)
+            if name.is_empty() { let (number,_) = pc_count(o.said(s,"sheetNum")); name = "Sheet${number ?? (n.to_i64()+1)}" }
             let safe = std.bytes.Bytes.new()
             for at in 0..name.len() {
                 let b = name.byte(at)
@@ -553,7 +588,7 @@ pub fn read_pcad_sch(data: [u8], file: str, stem: str, output_stem: str = "") ->
         }
         sh.items.push(pc_tree(paper)?)
         if !title.is_empty() { sh.items.push(pc_tree(title)?) }
-        o.draw(s,stem,mut sh,mut gates,mut d)?
+        o.draw(s,nick,mut sh,mut gates,mut d)?
         d.sheets.push(move sh)
     }
     if d.sheets.is_empty() {

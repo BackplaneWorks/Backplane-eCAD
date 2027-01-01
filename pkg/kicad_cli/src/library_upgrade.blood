@@ -171,6 +171,7 @@ pub fn run_symbols(args: [str], lossy: bool = false) -> u8 needs { std.sys.Fs, s
     if input.lower().ends_with(".lib") { return run_legacy(input, output)? }
     if altium_library(input, [".schlib", ".intlib"]) { return run_foreign_symbols(input, output)? }
     if eagle_library(input) { return run_foreign_symbols(input, output)? }
+    if pcad_library(input) { return run_foreign_symbols(input, output)? }
     if easyeda_archive(input, "SYMBOL") { return run_foreign_symbols(input, output)? }
     if !input.ends_with(".kicad_sym") {
         if !out_is_dir && no_symbols_in(input) { return 2 }
@@ -308,6 +309,9 @@ priv fn eagle_library(path: str) -> bool needs { std.sys.Fs } {
     kicad_import.is_binary_eagle(data) || kicad_import.is_eagle(std.text.from_utf8_slice(data[0..data.len()]) ?? return false)
 }
 
+/// Whether `path` is a text of P-CAD with no board in it, by whatever name.
+priv fn pcad_library(path: str) -> bool needs { std.sys.Fs } { !is_folder(path) && kicad_import.is_pcad_library(std.sys.Fs.read(path) catch { _ => return false }) }
+
 /// Whether `path` is an archive of EasyEDA's professional edition by its ending and its first bytes, one of the third version
 /// also by having what is `wanted`.
 priv fn easyeda_archive(path: str, wanted: str) -> bool needs { std.sys.Fs } {
@@ -406,6 +410,7 @@ priv fn foreign_symbols(move data: Vec<u8>, path: str, mut talk: kicad_import.Li
         let leaf = kicad_cli.paths.leaf(path)
         return one_library(kicad_import.read_eagle_symbols(doc, leaf[0..leaf.len() - 4].clone(), mut talk)?)
     }
+    if kicad_import.is_pcad_library(data) { return one_library(kicad_import.read_pcad_symbols(path, data)?) }
     if !altium_ending(path) {
         let heard = kicad_import.EsHeard {}
         if path.lower().ends_with(".elibz2") { return one_library(kicad_import.read_easyeda_pro3_symbols(path, data, mut heard)?) }
