@@ -458,7 +458,7 @@ pub fn easyeda_pro3_root_sch_name(data: [u8]) -> str {
     best_title
 }
 
-/// A board of the professional edition's third version. A failure without words is something only KiCad reads.
+/// A board of the professional edition's third version. What `unread` fails with is left to KiCad where there is one.
 pub fn read_easyeda_pro3(name: str, data: [u8], mut pens: Pens) -> Board needs { std.sys.Fs } fails { Broken } {
     let zip = Zip.new(name)
     read_easyeda_pro3_id(name, data, "", mut pens, mut zip)?

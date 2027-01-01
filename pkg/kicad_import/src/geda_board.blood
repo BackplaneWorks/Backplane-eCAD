@@ -317,11 +317,10 @@ fn Geda.net_list(mut g: Geda) fails { Broken } {
     }
 }
 
-/// The board in a gEDA / Lepton file. An empty reason leaves the file to KiCad.
+/// The board in a gEDA / Lepton file. What `unread` fails with is left to KiCad where there is one.
 pub fn read_geda(move data: Vec<u8>, name: str) -> Board fails { Broken } {
     let g = Geda { t: GedaText { data }, b: Board.new(), nets: Map.new(), name: name.clone() }
     g.read() catch { Broken { what } => {
-        if what.is_empty() { fail broken("") }
         // What was told before the end is still told.
         for n in g.b.notes { what.push("\n${n.text}") }
         fail broken(what)

@@ -1,0 +1,6 @@
+/// Reads XML as the Eagle importers do, for test/parity/markup.py.
+Package {
+    name: "markup_probe"
+    version: "0.1.0"
+    deps: [Dep { name: "kicad_import" }]
+}

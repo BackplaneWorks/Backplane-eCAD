@@ -310,7 +310,7 @@ fn Easy.easy_picture(mut e: Easy, mut f: Foot, r: [str], on_board: bool) fails {
     let text = at_field(r, 1)
     let wrong = pro_json_error(text)
     if !wrong.is_empty() { fail broken(wrong) }
-    let node = easy_json(std.bytes.of_str(text)) ?? fail broken("")
+    let node = easy_json(std.bytes.of_str(text)) ?? fail unread("data in it is no JSON")
     let kind = easy_whole(easy_at(node, "nodeType")?)?
     let layer = easy_word(easy_at(node, "layerid")?)?
     if kind != 1 { fail broken("Unknown SVGNODE nodeType $kind") }

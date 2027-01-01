@@ -4,14 +4,14 @@ namespace kicad_import
 // converting to the nanometres used by mm() and mm2().
 fn lt_scale(v: i64) -> i64 { nearest(v.to_f64()*3.125)*25400 }
 fn lt_tree(s: str) -> kicad_sexpr.Tree fails { Broken } {
-    kicad_sexpr.tree(s) catch { _ => fail broken("") }
+    kicad_sexpr.tree(s) catch { _ => fail unread("text in it cannot be written to a KiCad file") }
 }
 
 struct LtRow { w: Vec<str>, line: u64 = 0 }
 fn LtRow.get(r: LtRow, i: u64) -> str { if i < r.w.len() { r.w[i].clone() } else { "" } }
 fn LtRow.num(r: LtRow, i: u64) -> i64 fails { Broken } {
-    let v = pcad_whole(r.get(i)) ?? fail broken("")
-    if v < -1000000 || v > 1000000 { fail broken("") }
+    let v = pcad_whole(r.get(i)) ?? fail unread("a number in it is missing or too large")
+    if v < -1000000 || v > 1000000 { fail unread("a number in it is missing or too large") }
     v
 }
 fn LtRow.pos(r: LtRow, i: u64) -> kicad_plot.P fails { Broken } {
@@ -61,7 +61,7 @@ fn lt_wx_split(line: str, sep: u8) -> Vec<str> {
 
 fn lt_read(data: [u8]) -> Vec<LtRow> fails { Broken } {
     let s = ltspice_text(data)
-    if s.contains("\0") { fail broken("") }
+    if s.contains("\0") { fail unread("it is no file of LTspice") }
     let rows: Vec<LtRow> = []
     let ln: u64 = 0
     for raw_line in lt_wx_split(s, '\n') {
@@ -70,7 +70,7 @@ fn lt_read(data: [u8]) -> Vec<LtRow> fails { Broken } {
         let w = lt_wx_split(line, ' ')
         if !w.is_empty() { rows.push(LtRow { w, line: ln }) }
     }
-    if rows.is_empty() || !called(rows[0].get(0), "Version") { fail broken("") }
+    if rows.is_empty() || !called(rows[0].get(0), "Version") { fail unread("it is no file of LTspice") }
     move rows
 }
 fn lt_font(index: str) -> str {
@@ -131,7 +131,7 @@ fn LtPage.layout(mut p: LtPage, rows: [LtRow]) -> str fails { Broken } {
                       nearest((h*500000-(p.max.y+p.min.y)/2).to_f64()/grid.to_f64())*grid)
         return name.clone()
     }
-    fail broken("")
+    fail unread("it is larger than any sheet")
 }
 
 fn LtPage.spin(p: LtPage, a: kicad_plot.P, fallback: i64) -> i64 {
@@ -213,10 +213,10 @@ fn lt_tran(line: str) -> str fails { Broken } {
     if n == 1 { return line.clone() }
     let stop: u64 = if n == 2 { 1 } else { 2 }
     let step = if n == 2 { "0" } else { words[1].clone() }
-    if (eeschema.sim.to_number(step) ?? fail broken("")) == 0.0 {
-        let end = eeschema.sim.to_number(words[stop]) ?? fail broken("")
-        let start = if n > 3 { eeschema.sim.to_number(words[3]) ?? fail broken("") } else { 0.0 }
-        if end <= start { fail broken("") }
+    if (eeschema.sim.to_number(step) ?? fail unread("a simulation time in it cannot be read")) == 0.0 {
+        let end = eeschema.sim.to_number(words[stop]) ?? fail unread("a simulation time in it cannot be read")
+        let start = if n > 3 { eeschema.sim.to_number(words[3]) ?? fail unread("a simulation time in it cannot be read") } else { 0.0 }
+        if end <= start { fail unread("a simulation time in it cannot be read") }
         step = eeschema.sim.to_spice(eeschema.sim.normalize((end-start)/10000.0))
     }
     let out = ".tran $step"
@@ -512,13 +512,13 @@ fn lt_symbol(mut sh: SchSheet, mut ctx: LtContext, rows: [LtRow], index: u64, mu
     let instance = rows[index]
     let name = instance.get(1).replace("\\","/")
     while name.contains("//") { name = name.replace("//","/") }
-    if name.starts_with("/") || name.contains("..") || name.contains(":") || name.is_empty() { fail broken("") }
+    if name.starts_with("/") || name.contains("..") || name.contains(":") || name.is_empty() { fail unread("a symbol has a name that leads out of its folder") }
     let rot = instance.get(4)
     let pos = lt_add(page.origin,instance.pos(2)?)
     let is_dummy = false
     let sym: Vec<LtRow> = []
     if lt_find_asy(folder, name) is .Some(file) {
-        let bytes = std.sys.Fs.read(file) catch { _ => fail broken("") }
+        let bytes = std.sys.Fs.read(file) catch { _ => fail unread("a file that it needs cannot be read") }
         sym = lt_read(bytes)?
         for r in sym {
             if called(r.get(0),"symboltype") && called(r.get(1),"block") {
@@ -540,12 +540,12 @@ fn lt_symbol(mut sh: SchSheet, mut ctx: LtContext, rows: [LtRow], index: u64, mu
     let pins: u64 = 0
     for r in sym {
         match r.get(0) {
-            "SYMBOLTYPE" | "SymbolType" => { if !called(r.get(1),"cell") { fail broken("") } },
+            "SYMBOLTYPE" | "SymbolType" => { if !called(r.get(1),"cell") { fail unread("a symbol is of a kind that is not known") } },
             "WINDOW" => { windows.insert(r.get(1),r.clone()) },
             "SYMATTR" => { attrs.insert(pcad_small(r.get(1)),r.tail(2)) },
             "PIN" => { pins += 1 },
             "Version" | "PINATTR" | "LINE" | "CIRCLE" | "RECTANGLE" | "ARC" => {},
-            _ => fail broken(""),
+            _ => fail unread("it has a line that is not known"),
         }
     }
     let next = index+1
@@ -589,7 +589,7 @@ fn lt_symbol(mut sh: SchSheet, mut ctx: LtContext, rows: [LtRow], index: u64, mu
         }
     }
     if !d.looks.contains(id) { d.looks.insert(id.clone(),lt_look(key,"(pin_numbers (hide yes))",body)?) }
-    let angle: i64 = match upper(rot) { "R90" | "M270" => 270, "R180" => 180, "R270" | "M90" => 90, "R0" | "M0" | "M180" => 0, _ => fail broken("") }
+    let angle: i64 = match upper(rot) { "R90" | "M270" => 270, "R180" => 180, "R270" | "M90" => 90, "R0" | "M0" | "M180" => 0, _ => fail unread("a part stands in a way that is not known") }
     let mirror = if called(rot,"M180") || called(rot,"M90") || called(rot,"M270") { "(mirror x)" } else if upper(rot).starts_with("M") { "(mirror y)" } else { "" }
     let sym_upper = upper(name)
     let is_vi = prefix == "V" || sym_upper == "I"
@@ -778,14 +778,14 @@ fn lt_validate_asc(rows: [LtRow], file_path: str, src_name: str, folder: str, mu
             },
             "WINDOW" => {
                 if lt_check_size(n, 6, 6, ln, file_path) is .Some(e) { return .Some(e) }
-                if !has_sym { fail broken("") }
+                if !has_sym { fail unread("a part's settings stand before any part") }
                 for k in [1u64, 2, 3] { if lt_check_int(r.get(k), ln, file_path) is .Some(e) { return .Some(e) } }
                 if lt_check_just(r.get(4)) is .Some(e) { return .Some(e) }
                 if lt_check_int(r.get(5), ln, file_path) is .Some(e) { return .Some(e) }
             },
             "SYMATTR" => {
                 if lt_check_size(n, 3, 1000000, ln, file_path) is .Some(e) { return .Some(e) }
-                if !has_sym { fail broken("") }
+                if !has_sym { fail unread("a part's settings stand before any part") }
             },
             "LINE" | "RECTANGLE" | "CIRCLE" => {
                 if lt_check_size(n, 6, 7, ln, file_path) is .Some(e) { return .Some(e) }
@@ -966,7 +966,7 @@ fn lt_find_asc(folder: str, name: str) -> Option<str> needs { std.sys.Fs } {
 fn lt_block(sym: [LtRow], rows: [LtRow], index: u64, name: str, folder: str, stem: str,
             mut page: LtPage, mut sh: SchSheet, mut ctx: LtContext, mut d: SchDesign) -> str needs { std.sys.Fs } fails { Broken } {
     let key = pcad_small(name)
-    if ctx.active.contains(key) || ctx.active.len()>=64 { fail broken("") }
+    if ctx.active.contains(key) || ctx.active.len()>=64 { fail unread("its sheets contain each other") }
     let leaf_parts = name.split("/")
     let leaf_name = leaf_parts[leaf_parts.len()-1].clone()
     // Allocate once per source, including when the flattened name is taken.
@@ -1030,10 +1030,10 @@ fn lt_block(sym: [LtRow], rows: [LtRow], index: u64, name: str, folder: str, ste
                 pins.push((q,label,if r.get(3)=="NONE" { "0.254" } else { "1.016" }))
             },
             "Version" | "SymbolType" | "SYMBOLTYPE" | "SYMATTR" | "WINDOW" | "PINATTR" => {},
-            _ => fail broken(""),
+            _ => fail unread("it has a line that is not known"),
         }
     }
-    if !bounds.set { fail broken("") }
+    if !bounds.set { fail unread("a symbol in it is empty") }
     if bounds.wide()==0 { bounds.x0-=1270000; bounds.x1+=1270000 }
     if bounds.tall()==0 { bounds.y0-=1270000; bounds.y1+=1270000 }
     let at = plus(origin,pt(bounds.x0,bounds.y0))
@@ -1056,7 +1056,7 @@ fn lt_block(sym: [LtRow], rows: [LtRow], index: u64, name: str, folder: str, ste
     if ctx.seen.insert(key.clone()) {
         ctx.active.insert(key.clone())
         if lt_find_asc(folder, name) is .Some(asc_path) {
-            let data = std.sys.Fs.read(asc_path) catch { _ => fail broken("") }
+            let data = std.sys.Fs.read(asc_path) catch { _ => fail unread("a file that it needs cannot be read") }
             lt_load(data,folder,stem,file,"$leaf_name.asc",std.path.parent(asc_path) ?? folder.clone(),mut ctx,mut d)?
         } else {
             d.warnings.push("Missing '$key.asc' schematic file")
@@ -1075,7 +1075,7 @@ fn lt_prop(t: kicad_sexpr.Tree, name: str) -> str {
 
 // Traverse by instance names (X2 before X10), not by file order.
 fn lt_visit(d: SchDesign, slot: u64, here: LtUse, mut uses: Vec<Vec<LtUse>>, mut number: u64) fails { Broken } {
-    if number>10000 { fail broken("") }
+    if number>10000 { fail unread("it has too many parts") }
     uses[slot].push(here.clone())
     let kids: Vec<(str,u64)> = []
     for i in 0..d.sheets[slot].items.len() {

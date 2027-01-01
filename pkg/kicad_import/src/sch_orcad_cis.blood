@@ -47,7 +47,7 @@ fn ora_cis_list(d: [u8]) -> Vec<str> fails { Broken } {
     if rows.len() - 1 != count { fail broken("OrCAD CIS list count does not match its contents") }
     for i in 1..rows.len() {
         // KiCad compares these bytes with names in UTF-8.
-        for c in rows[i] { if c >= 0x80 { fail broken("") } }
+        for c in rows[i] { if c >= 0x80 { fail unread("a name of a variant has letters that are not ASCII") } }
         out.push(ora_cp1252(rows[i]))
     }
     out
@@ -109,7 +109,7 @@ fn ora_cis_members(d: [u8]) -> Map<u64, bool> fails { Broken } {
 
 fn Reader.ora_cis_words(mut r: Reader, what: str) -> Vec<str> fails { Broken } {
     let n = r.uint(4)
-    if r.bad { fail broken("") }
+    if r.bad { fail unread("the list of its variants is damaged") }
     if n > r.left() / 3 { fail broken(what) }
     let out: Vec<str> = []
     for _ in 0..n { out.push(r.ora_lzt()?) }
@@ -126,7 +126,7 @@ fn ora_cis_page(move d: Vec<u8>) -> Vec<(str, u64, Map<str, str>)> fails { Broke
         let groups = r.ora_cis_words("OrCAD CIS group list is invalid")?
         let states = r.ora_cis_words("OrCAD CIS group state list is invalid")?
         let sets = r.uint(4)
-        if r.bad { fail broken("") }
+        if r.bad { fail unread("the list of its variants is damaged") }
         if states.len() != groups.len() || sets != groups.len() { fail broken("OrCAD CIS schematic group counts do not match") }
         for g in groups {
             let names = r.ora_cis_words("OrCAD CIS schematic property names are invalid")?
@@ -144,9 +144,9 @@ fn ora_cis_page(move d: Vec<u8>) -> Vec<(str, u64, Map<str, str>)> fails { Broke
             if !had { out.push((g.clone(), part, move own)) }
         }
         r.uint(4)
-        if r.bad { fail broken("") }
+        if r.bad { fail unread("the list of its variants is damaged") }
     }
-    if r.bad { fail broken("") }
+    if r.bad { fail unread("the list of its variants is damaged") }
     if r.left() > 0 { fail broken("OrCAD CIS schematic stream has trailing data") }
     out
 }
@@ -199,7 +199,7 @@ fn Compound.ora_variants(mut c: Compound, occ: OraOccScope) -> (Vec<OraCis>, str
         if w.len() != 5 || w[0] != "Views" || w[2] != "CISSchematic" || w[3] != "SchematicInfoStorage" || w[4] == "SchematicInfoStream" { continue }
         for r in ora_cis_page(c.stream(k) ?? [])? {
             // Of two pages the one that comes last in the file would count.
-            if pages.contains((r.0.clone(), r.1)) { fail broken("") }
+            if pages.contains((r.0.clone(), r.1)) { fail unread("two variants have the same name") }
             pages.insert((r.0.clone(), r.1), r.2.clone())
         }
     }
@@ -208,7 +208,7 @@ fn Compound.ora_variants(mut c: Compound, occ: OraOccScope) -> (Vec<OraCis>, str
 
     let out: Vec<OraCis> = []
     for name in names {
-        if out.any({ v => v.name == name }) { fail broken("") }
+        if out.any({ v => v.name == name }) { fail unread("two variants have the same name") }
         let v = OraCis { name: name.clone() }
         let d = c.stream("$store\\BOM\\$name\\$name") ?? fail broken("The OrCAD CIS variant '$name' has no definition stream.")
         for g in ora_cis_list(d)? {
@@ -249,7 +249,7 @@ fn ora_cis_field(name: str) -> str {
 /// The fields that a part gets for its variants, and those variants. `symbol` is the part, `value` what it is called when
 /// it is fitted, and `at` where it is.
 fn ora_cis_symbol(all: [OraCis], occ: u64, symbol: str, value: str, at: str) -> str fails { Broken } {
-    let t = kicad_sexpr.tree(symbol) catch { _ => fail broken("") }
+    let t = kicad_sexpr.tree(symbol) catch { _ => fail unread("text in it cannot be written to a KiCad file") }
     let fields: Vec<(str, str)> = []
     for p in t.parts() { if p.is("property") { fields.push((p.arg(0), p.arg(1))) } }
     let out = t.value("dnp", 0) == "yes"

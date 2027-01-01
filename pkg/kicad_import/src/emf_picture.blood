@@ -43,13 +43,13 @@ fn emf_picture(d: [u8], most_w: i64, most_h: i64, mut fonts: EmfFonts, shape: f6
     }
     let (w, h) = (std.num.max(1i64, nearest(across)), std.num.max(1i64, nearest(down)))
     if (w * h).to_u64() > EMF_LARGEST { return .None }
-    let text = emf_svg(d, w, h, mut fonts) catch { EmfEnd.Bad => return .None, EmfEnd.Beyond => fail broken("") }
-    let drawing = nano_read(text, mut fonts) catch { EmfEnd.Bad => return .None, EmfEnd.Beyond => fail broken("") }
+    let text = emf_svg(d, w, h, mut fonts) catch { EmfEnd.Bad => return .None, EmfEnd.Beyond => fail unread("a picture in it has something that cannot be drawn") }
+    let drawing = nano_read(text, mut fonts) catch { EmfEnd.Bad => return .None, EmfEnd.Beyond => fail unread("a picture in it has something that cannot be drawn") }
     let (dw, dh) = (drawing.wide.to_f64(), drawing.tall.to_f64())
     if drawing.shapes.is_empty() || !(dw > 0.0 && dh > 0.0 && dw <= most_w.to_f64() + 1.0 && dh <= most_h.to_f64() + 1.0) { return .None }
     let (own_w, own_h) = (std.num.max(1i64, nearest(dw)).to_u64(), std.num.max(1i64, nearest(dh)).to_u64())
     if own_w * own_h > EMF_LARGEST { return .None }
-    let k = nano_paint(drawing.shapes, own_w, own_h) catch { EmfEnd.Bad => return .None, EmfEnd.Beyond => fail broken("") }
+    let k = nano_paint(drawing.shapes, own_w, own_h) catch { EmfEnd.Bad => return .None, EmfEnd.Beyond => fail unread("a picture in it has something that cannot be drawn") }
     let (to_w, to_h) = (w.to_u64(), h.to_u64())
     if own_w == to_w && own_h == to_h { return .Some(k) }
     if to_w < own_w && to_h < own_h { return .Some(boxed_down(k, to_w, to_h)) }

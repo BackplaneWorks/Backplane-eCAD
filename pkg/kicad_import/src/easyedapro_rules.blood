@@ -24,7 +24,7 @@ fn spacing_of(v: std.json.Value) -> Spacing fails { Broken } {
     for i in 0..items.len() {
         let .List { items: row } = items[i] else { continue }
         for j in 0..row.len() {
-            let v: Option<f64> = match row[j] { .Number { .. } => .Some(row[j].as_f64() ?? fail broken("")), _ => .None }
+            let v: Option<f64> = match row[j] { .Number { .. } => .Some(row[j].as_f64() ?? fail unread("a number in its rules is too large")), _ => .None }
             if places.is_empty() { out.rows[i].push(v); continue }
             if j >= places.len() { break }
             while out.rows[places[i]].len() <= places[j] { out.rows[places[i]].push(.None) }

@@ -96,7 +96,7 @@ fn OraPens.picture(mut pens: OraPens, p: OraPrim, ori: i64, mut sh: SchSheet) fa
     if !file.is_empty() && pb_facts(file).is_none() { file = [] }
     if file.is_empty() {
         let object = ora_object(p.image)
-        if !object.is_empty() { if pb_picture_in(open_compound(object) catch { _ => fail broken("") }) is .Some((kind, data)) {
+        if !object.is_empty() { if pb_picture_in(open_compound(object) catch { _ => fail unread("an object placed in it cannot be read") }) is .Some((kind, data)) {
             if kind == "wmf" {
                 let (most_w, most_h, shape) = (std.num.min(w * 4, 4096), std.num.min(h * 4, 4096), w.to_f64() / h.to_f64())
                 let k: Option<kicad_plot.Pixels> = .None
@@ -115,17 +115,17 @@ fn OraPens.picture(mut pens: OraPens, p: OraPrim, ori: i64, mut sh: SchSheet) fa
     }
     let (own_w, own_h, dots) = (0i64, 0i64, 300i64)
     if drawn is .Some(q) { own_w = q.k.w.to_i64(); own_h = q.k.h.to_i64() } else {
-        let f = pb_facts(file) ?? fail broken("")
+        let f = pb_facts(file) ?? fail unread("a picture in it cannot be read")
         own_w = f.0
         own_h = f.1
         dots = f.2
     }
     let (to_w, to_h) = ora_stretched(own_w, own_h, w, h)
-    if to_w > 32767 || to_h > 32767 { fail broken("") }
+    if to_w > 32767 || to_h > 32767 { fail unread("a picture in it cannot be read") }
     // KiCad only writes a picture anew that is mirrored or that it drew itself.
     let turns = [0u64, 1, 2, 3, 0, 1, 0, 3][ori.to_u64()]
     let (across, down) = (ori == 4, ori > 4)
-    if drawn.is_none() && (across || down) { drawn = .Some(kicad_plot.read_loose(file) ?? fail broken("")) }
+    if drawn.is_none() && (across || down) { drawn = .Some(kicad_plot.read_loose(file) ?? fail unread("a picture in it cannot be read")) }
     if drawn is .Some(q) {
         file = kicad_plot.picture_file(kicad_plot.turned_over(kicad_plot.resized(q, to_w.to_u64(), to_h.to_u64()), across, down))
     }

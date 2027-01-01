@@ -260,7 +260,7 @@ fn Way.shapes(w: Way, closed: bool) -> Vec<Drawn> fails { Broken } {
     out
 }
 
-fn way_text(s: str) -> Way fails { Broken } { way_of(std.json.Value.parse(s) catch { _ => fail broken("") })? }
+fn way_text(s: str) -> Way fails { Broken } { way_of(std.json.Value.parse(s) catch { _ => fail unread("data in it is no JSON") })? }
 
 test "outlines and shapes of the professional edition" {
     let w = way_text("[0,0,\"L\",100,0,100,100,\"ARC\",90,0,100,\"L\",0,0]")?

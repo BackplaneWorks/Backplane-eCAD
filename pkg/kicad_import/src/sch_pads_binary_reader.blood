@@ -135,8 +135,7 @@ fn PbFile.open(mut p: PbFile) fails { Broken } {
     }
     if n < 0x250 + 42 { fail p.torn(n, "file too small for PADS Logic binary footer") }
     let foot = n - 42
-    // What KiCad says of a torn end is left to it.
-    if !p.same(foot, PB_GUID) { fail broken("") }
+    if !p.same(foot, PB_GUID) { fail p.torn(foot, "Invalid PADS binary footer GUID") }
     let back = foot + 38
     if p.u32(back) < 0x250 { fail p.torn(back, "container-item back-pointer precedes schematic payload") }
     if p.u32(0x250) != 0x24 { fail p.torn(0x250, "invalid first schematic controller ordinal") }

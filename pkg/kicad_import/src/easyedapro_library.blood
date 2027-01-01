@@ -32,7 +32,7 @@ fn ProShelf.names(s: ProShelf, kind: str) -> Vec<(str, str)> fails { Broken } {
     let out: Vec<(str, str)> = []
     let met: Set<str> = Set.new()
     for id in sorted_keys(all.to_owned()) {
-        let title = shelf_title((all.get_view(id) ?? fail broken("")).to_owned())?
+        let title = shelf_title((all.get_view(id) ?? fail unread("it names an item that it does not have")).to_owned())?
         if met.contains(title) { continue }
         met.insert(title.clone())
         out.push((title, id.clone()))
@@ -115,7 +115,7 @@ fn archive_library(path: str) -> str {
     leaf
 }
 
-/// The symbols of an archive, by name. A failure without words is something only KiCad reads.
+/// The symbols of an archive, by name. What `unread` fails with is left to KiCad where there is one.
 pub fn read_easyeda_pro_symbols(path: str, move data: Vec<u8>, mut heard: EsHeard) -> Vec<(str, str)> fails { Broken } {
     let s = open_shelf(path, move data, mut heard.zip)?
     let lib = archive_library(path)

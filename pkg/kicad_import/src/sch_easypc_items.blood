@@ -282,7 +282,7 @@ fn Epc.skip(mut e: Epc, fields: str) fails { Broken } {
                 's' => { let _ = e.word()? },
                 'o' => { let _ = e.object()? },
                 'a' => e.counted(4),
-                _ => fail broken(""),
+                _ => fail unread("it has an item that is not known"),
             }
         }
     }
@@ -463,7 +463,7 @@ fn Epc.fill(mut e: Epc, k: u64, owned: bool) fails { Broken } {
     e.ok()?
     if e.within.len() + 1 > EPC_LONGEST { fail e.wrong("Easy-PC archive nests deeper than $EPC_LONGEST objects at offset ${e.r.pos}.") }
     e.deep += 1
-    if e.deep > EPC_DEEPEST { fail broken("") }
+    if e.deep > EPC_DEEPEST { fail unread("its items contain each other too deeply") }
     e.within.push((e.all[k].class.clone(), e.all[k].from))
     match e.all[k].kin {
         EPC_LIST => e.list(k)?,
@@ -1187,7 +1187,7 @@ fn Epc.other(mut e: Epc, k: u64) fails { Broken } {
             e.all[k].pads = board
             e.all[k].shape = sheet
         },
-        _ => fail broken(""),
+        _ => fail unread("it has an item that is not known"),
     }
 }
 

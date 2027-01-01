@@ -206,7 +206,7 @@ fn Tag.stroke(t: Tag, layer: i64) -> Drawn fails { Broken } {
     let curve = t.real("curve")? ?? return line(a, b, width, layer)
     let c = arc_middle(a, b, curve)?
     // Further out than KiCad's numbers go it has something else.
-    if size_of(c.x) > 2147483647 || size_of(c.y) > 2147483647 { fail broken("") }
+    if size_of(c.x) > 2147483647 || size_of(c.y) > 2147483647 { fail unread("a number in it is too large") }
     let end = kicad_plot.spin_about(a, c, curve)
     let (from, to) = if curve > 0.0 { (end, a) } else { (a, end) }
     let m = kicad_plot.spin_about(from, c, -sweep_of(from, to, c) / 2.0)

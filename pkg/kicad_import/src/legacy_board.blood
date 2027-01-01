@@ -579,7 +579,7 @@ fn Leg.zone(mut g: Leg) fails { Broken } {
     fail broken("Missing '$$endCZONE_OUTLINE'")
 }
 
-/// The board in one of KiCad's own files from before version 4. An empty reason leaves the file to KiCad.
+/// The board in one of KiCad's own files from before version 4. What `unread` fails with is left to KiCad where there is one.
 /// `told` gets what was worth saying before a failure.
 pub fn read_legacy(move d: Vec<u8>, name: str) -> Board fails { Broken } {
     let told: Vec<Note> = []
@@ -587,7 +587,7 @@ pub fn read_legacy(move d: Vec<u8>, name: str) -> Board fails { Broken } {
 }
 
 pub fn read_legacy_told(move d: Vec<u8>, name: str, mut told: Vec<Note>) -> Board fails { Broken } {
-    let version = leg_version(d) ?? fail broken("")
+    let version = leg_version(d) ?? fail unread("it is no board of an old KiCad")
     let g = Leg { t: LegText.new(move d, name), b: Board.new(), old: version == 1, net_of: Map.new() }
     g.b.thick = 1600000
     g.net_of.insert("", 0)

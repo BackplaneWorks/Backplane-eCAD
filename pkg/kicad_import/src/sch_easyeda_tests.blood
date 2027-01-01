@@ -41,7 +41,7 @@ test "EasyEDA Standard ignores boards and declines incomplete pin data" {
     let reason = "-"
     let heard = EsHeard {}
     let _ = read_sch_easyeda("bad.json", std.bytes.of_str(json), "bad", mut heard) catch { Broken { what } => { reason = what; SchDesign.new() } }
-    assert reason.is_empty()
+    assert reason.contains("\0") && reason.contains("an item in it is not complete")
 }
 
 /// A sheet of `shapes`, with a symbol first that puts its corner at zero.

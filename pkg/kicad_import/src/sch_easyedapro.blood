@@ -137,7 +137,6 @@ fn epro_rows(data: [u8]) -> Vec<std.json.Value> fails { Broken } {
 
 /// What went wrong in the file `name`, as KiCad says it.
 fn epro_said(name: str, what: str) -> Broken {
-    if what.is_empty() { return broken("") }
     broken(if what.starts_with("[json.") { "JSON error reading '$name': $what" } else { "Error reading '$name': $what" })
 }
 
@@ -843,7 +842,7 @@ fn epro_sheet_picture(o: EproObject, mut heard: EsHeard) -> Vec<kicad_sexpr.Tree
     if o.mime == "image/svg+xml" {
         for s in epro_vectors(o, false, true, mut heard.letters)? {
             let shape = es_reshaped(es_lib_axes(s), steps)
-            if shape.is("polyline") && (shape.find("pts") ?? fail broken("")).items().len() == 3 { shape = shape.without(["fill"]) }
+            if shape.is("polyline") && (shape.find("pts") ?? fail unread("a line in it has no corners")).items().len() == 3 { shape = shape.without(["fill"]) }
             // KiCad bends a mirrored one again.
             if o.flipped { shape = shape.without(["bends"]) }
             out.push(move shape)
@@ -852,7 +851,7 @@ fn epro_sheet_picture(o: EproObject, mut heard: EsHeard) -> Vec<kicad_sexpr.Tree
     }
     let file = wx_base64(o.data)
     let f = sheet_facts(file, mut heard.refused) ?? return out
-    if f.0 <= 0 || f.1 <= 0 || f.2 <= 0 { fail broken("") }
+    if f.0 <= 0 || f.1 <= 0 || f.2 <= 0 { fail unread("a picture in it cannot be read") }
     let dot = 254000.0 / f.2.to_f64()
     let (wide, tall) = (lot_size(f.0, dot), lot_size(f.1, dot))
     let (w, h) = (epro_scale(o.w) / 100, epro_scale(o.h) / 100)

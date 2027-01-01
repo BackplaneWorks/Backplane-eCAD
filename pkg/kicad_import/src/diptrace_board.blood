@@ -407,7 +407,7 @@ fn DipBoard.rules(o: DipBoard, all: [DipZone]) -> str {
     out
 }
 
-/// The board in a DipTrace file. An empty reason leaves the file to KiCad.
+/// The board in a DipTrace file. What `unread` fails with is left to KiCad where there is one.
 pub fn read_diptrace(move d: Vec<u8>) -> Board fails { Broken } {
     let r = Dip { d: move d, low: pt(0, 0), high: pt(0, 0) }
     r.read_head()?

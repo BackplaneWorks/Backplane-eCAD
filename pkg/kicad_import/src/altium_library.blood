@@ -53,7 +53,7 @@ fn library_models(file: Compound) -> Map<str, (str, str)> fails { Broken } {
     out
 }
 
-/// Every footprint of an Altium library, as KiCad would save it. A failure without words is something only KiCad reads.
+/// Every footprint of an Altium library, as KiCad would save it. What `unread` fails with is left to KiCad where there is one.
 pub fn read_altium_footprints(file: Compound, mut pens: Pens) -> Vec<Item> needs { std.sys.Fs } fails { Broken } {
     let .Some(d) = file.stream_strict("Library\\Data")? else { fail broken("File not found: 'Library\\Data'.") }
     let r = Reader { d }
@@ -95,7 +95,7 @@ pub fn altium_parts(file: Compound, folder: str) -> Vec<Compound> fails { Broken
         if d.is_empty() || (d[0] != 0 && d[0] != 2) { continue }
         let data: Vec<u8> = d[1..d.len()].to_vec()
         if d[0] == 2 {
-            data = std.compress.deflate.inflate_zlib(d[1..d.len()], std.compress.deflate.Options { max_out: 1 << 30 }) catch { _ => fail broken("") }
+            data = std.compress.deflate.inflate_zlib(d[1..d.len()], std.compress.deflate.Options { max_out: 1 << 30 }) catch { _ => fail unread("packed data in it is damaged") }
         }
         out.push(open_compound(move data)?)
     }
@@ -226,7 +226,7 @@ fn Board.library_model(mut b: Board, e: Body, file: Compound, models: Map<str, (
     for f in b.foots[0].files { if f.0 == name { there = true } }
     if !there {
         let packed = file.stream_strict(stream)? ?? return
-        let raw = std.compress.deflate.inflate_zlib(packed.view_of(), std.compress.deflate.Options { max_out: 1 << 30 }) catch { _ => fail broken("") }
+        let raw = std.compress.deflate.inflate_zlib(packed.view_of(), std.compress.deflate.Options { max_out: 1 << 30 }) catch { _ => fail unread("packed data in it is damaged") }
         let made = pcbnew.embedded_codec.encode(raw.view_of())
         b.foots[0].files.push((name.clone(), kept.len()))
         kept.push(Kept { name: name.clone(), sum: made.checksum.clone(), data: made.base64.clone() })

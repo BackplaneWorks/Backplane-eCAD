@@ -127,7 +127,7 @@ fn Sprint.points(mut s: Sprint, mut t: SprintThing) fails { Broken } {
 }
 
 fn Sprint.thing(mut s: Sprint, depth: u64) -> SprintThing fails { Broken } {
-    if depth > 200 { fail broken("") }
+    if depth > 200 { fail unread("its items contain each other too deeply") }
     let kid = depth > 0
     let t = SprintThing { kind: s.byte()? }
     if t.kind == 0 || t.kind > 8 { fail broken("Unknown object type ${t.kind} in Sprint Layout file") }

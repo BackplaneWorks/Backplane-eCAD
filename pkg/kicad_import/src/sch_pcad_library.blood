@@ -62,7 +62,7 @@ fn PcSch.library_symbol(o: PcSch, c: u64, name: str) -> PcGate fails { Broken } 
     let parts: i64 = 1
     if raw { drawn.insert(1, c) } else {
         parts = o.parts(c)
-        if parts > 1000 { fail broken("") }
+        if parts > 1000 { fail unread("a part has too many gates") }
         for k in o.t.all[c].kids {
             if o.t.all[k].name == "compPin" {
                 let (n, whole) = pc_count(o.said(k, "partNum"))
@@ -167,7 +167,7 @@ fn read_pcad_parts(path: str, data: [u8]) -> (PcSch, Vec<u64>) fails { Broken } 
     (move o, move order)
 }
 
-/// The symbols of a library, by name. A failure without words is something only KiCad reads.
+/// The symbols of a library, by name. What `unread` fails with is left to KiCad where there is one.
 pub fn read_pcad_symbols(path: str, data: [u8]) -> Vec<(str, str)> fails { Broken } {
     let (o, order) = read_pcad_parts(path, data)?
     let out: Vec<(str, str)> = []

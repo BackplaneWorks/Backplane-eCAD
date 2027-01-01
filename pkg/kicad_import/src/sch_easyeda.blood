@@ -3,7 +3,7 @@ namespace kicad_import
 // Reads schematics of EasyEDA's standard edition as KiCad does. Places and sizes are in KiCad's units of 100 nm.
 
 fn es_tree(text: str) -> kicad_sexpr.Tree fails { Broken } {
-    kicad_sexpr.tree(text) catch { _ => fail broken("") }
+    kicad_sexpr.tree(text) catch { _ => fail unread("text in it cannot be written to a KiCad file") }
 }
 
 fn es_iu(v: i64) -> str { mm(v * 100) }
@@ -19,12 +19,12 @@ fn es_split(s: str, by: str) -> Vec<str> {
 }
 
 /// A field KiCad reads without looking whether it is there. What it does without it is left to it.
-fn es_at(a: [str], i: u64) -> str fails { Broken } { if i >= a.len() { fail broken("") }; a[i].clone() }
+fn es_at(a: [str], i: u64) -> str fails { Broken } { if i >= a.len() { fail unread("an item in it is not complete") }; a[i].clone() }
 
 fn es_number(s: str) -> f64 fails { Broken } {
     let v = easy_number(s)?
     // KiCad's units do not reach further.
-    if std.f64.abs(v) > 400000.0 { fail broken("") }
+    if std.f64.abs(v) > 400000.0 { fail unread("a number in it is too large") }
     v
 }
 fn es_num(a: [str], i: u64) -> f64 fails { Broken } { es_number(es_at(a, i)?)? }
@@ -363,7 +363,7 @@ fn EsPage.component(mut page: EsPage, mut d: SchDesign, parts: [str], a: [str], 
         let line = parts[j]
         let f = es_split(line, "~")
         // KiCad reads past the end of an empty one.
-        if f.is_empty() { fail broken("") }
+        if f.is_empty() { fail unread("an item in it is not complete") }
         if f[0] == "P" {
             let (pin, number) = es_pin(line, zero)?
             pins.push("(pin ${es_q(number)})")
@@ -432,7 +432,7 @@ fn EsPage.flag(mut page: EsPage, mut d: SchDesign, line: str, a: [str], mut hear
     let zero = es_sheet()
     let pin = es_pair(a, 2)?
     let rot = es_num(a, 4)?
-    if stub.len() >= 2 { pin = es_pair(stub, 0) catch { Broken { what } => { if what.is_empty() { fail broken("") }; pin } } }
+    if stub.len() >= 2 { pin = es_pair(stub, 0) catch { Broken { what } => { if what.contains("\0") { fail broken(what) }; pin } } }
     let pos = zero.at(pin.x, pin.y)
     let text_at = es_place(val, 2, zero)?
     let text_turn = es_num(val, 4)?
@@ -496,7 +496,7 @@ fn es_steps(text: str) -> Vec<EsStep> fails { Broken } {
         i = from
         if end == low.len() { continue }
         let v: Vec<f64> = []
-        for x in es_split(low[from..end].clone(), ",") { v.push(es_number(trimmed(x)) catch { _ => fail broken("") }) }
+        for x in es_split(low[from..end].clone(), ",") { v.push(es_number(trimmed(x)) catch { _ => fail unread("an item in it is not complete") }) }
         i = end + 1
         if word == "rotate" && v.len() == 3 {
             let quarters = std.f64.ceil((360.0 - v[0]) / 90.0).to_i64()
@@ -545,7 +545,7 @@ fn es_posed(file: Vec<u8>, steps: [EsStep], anew: bool = false) -> (Vec<u8>, u64
     }
     let turn = ((turns % 4 + 4) % 4 * 90).to_u64()
     if !made { return (file.clone(), turn) }
-    (kicad_plot.picture_file(kicad_plot.turned_over(kicad_plot.read_loose(file) ?? fail broken(""), across, down)), turn)
+    (kicad_plot.picture_file(kicad_plot.turned_over(kicad_plot.read_loose(file) ?? fail unread("a picture in it cannot be read"), across, down)), turn)
 }
 
 /// A picture on the sheet.
@@ -562,9 +562,9 @@ fn EsPage.picture(mut page: EsPage, a: [str], mut heard: EsHeard) fails { Broken
         for s in es_vectors(data, at, size, true, mut heard.letters)? {
             let shape = es_reshaped(s, steps)
             // A straight line is one of the sheet's own, which has no filling.
-            if shape.is("polyline") && (shape.find("pts") ?? fail broken("")).items().len() == 3 {
+            if shape.is("polyline") && (shape.find("pts") ?? fail unread("a line in it has no corners")).items().len() == 3 {
                 let xs = shape.items()
-                let _ = xs.pop() catch { _ => fail broken("") }
+                let _ = xs.pop() catch { _ => fail unread("a line in it has no corners") }
                 shape = .List(move xs)
             }
             page.items.push(shape.without(["bends"]))
@@ -573,7 +573,7 @@ fn EsPage.picture(mut page: EsPage, a: [str], mut heard: EsHeard) fails { Broken
     }
     let file = wx_base64(data)
     let f = sheet_facts(file, mut heard.refused) ?? return
-    if f.0 <= 0 || f.1 <= 0 || f.2 <= 0 { fail broken("") }
+    if f.0 <= 0 || f.1 <= 0 || f.2 <= 0 { fail unread("a picture in it cannot be read") }
     let wide = nearest(f.0.to_f64() * (254000.0 / f.2.to_f64()))
     let center = pt(at.x + mils_of(size.x) / 2, at.y + mils_of(size.y) / 2)
     let (drawn, turn) = es_posed(file.d, steps, !file.whole)?
@@ -604,7 +604,7 @@ fn es_lib_axes(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree { es_transform(t,pt(0,0)
 /// The shapes of a document, none when it names none.
 fn es_shapes(doc: std.json.Value) -> Vec<str> fails { Broken } {
     if doc.get_view("shape").is_none() { return [] }
-    easy_texts(easy_at(doc, "shape")?) catch { _ => fail broken("") }
+    easy_texts(easy_at(doc, "shape")?) catch { _ => fail unread("a sheet in it is not as EasyEDA writes it") }
 }
 
 fn es_page(mut d: SchDesign, shapes: [str], file: str, path: str, mut heard: EsHeard) fails { Broken } {
@@ -664,7 +664,7 @@ fn es_kind(v: std.json.Value) -> i64 {
 
 /// The document in a file, or in one of those in a ZIP archive: a sheet, a list of sheets or a symbol.
 fn es_document(name: str, data: [u8], mut zip: Zip, depth: u64 = 0) -> Option<std.json.Value> fails { Broken } {
-    if depth > 8 { fail broken("") }
+    if depth > 8 { fail unread("its sheets contain each other") }
     let low = lower(name)
     if low.ends_with(".zip") {
         while zip.next(data)? is .Some(one) {
@@ -701,7 +701,7 @@ fn es_tenths(t: kicad_sexpr.Tree, within: bool = false) -> kicad_sexpr.Tree {
 
 /// The schematic in the file `name`. `heard` has what KiCad says about it, also when it cannot be read.
 pub fn read_sch_easyeda(name: str, data: [u8], stem: str, mut heard: EsHeard) -> SchDesign fails { Broken } {
-    let d = es_design(name, data, stem, mut heard) catch { Broken { what } => fail broken(if what.is_empty() { "" } else { "Error loading schematic '$name': $what" }) }
+    let d = es_design(name, data, stem, mut heard) catch { Broken { what } => fail broken("Error loading schematic '$name': $what") }
     for key in d.looks.keys() { if d.looks.lookup(key) is .Some(look) { d.looks.insert(key.clone(), es_tenths(look)) } }
     d
 }
@@ -716,7 +716,7 @@ fn es_design(name: str, data: [u8], stem: str, mut heard: EsHeard) -> SchDesign 
         es_page(mut d, es_shapes(doc)?, "", "/root", mut heard)?
         return d
     }
-    let .List { items } = list else { fail broken("") }
+    let .List { items } = list else { fail unread("a sheet in it is not as EasyEDA writes it") }
     let several = items.len() > 1
     if several { d.sheets.push(empty.clone()) }
     let names: Set<str> = Set.new()
@@ -726,12 +726,12 @@ fn es_design(name: str, data: [u8], stem: str, mut heard: EsHeard) -> SchDesign 
         let item = items[i]
         if es_kind(item) != 1 { continue }
         num += 1
-        let child = (item.get_view("dataStr") ?? fail broken("")).to_owned()
-        if child is .Str { value } { child = std.json.Value.parse(value) catch { _ => fail broken("") } }
-        if !child.is_object() { fail broken("") }
+        let child = (item.get_view("dataStr") ?? fail unread("a sheet in it is not as EasyEDA writes it")).to_owned()
+        if child is .Str { value } { child = std.json.Value.parse(value) catch { _ => fail unread("a sheet in it is not as EasyEDA writes it") } }
+        if !child.is_object() { fail unread("a sheet in it is not as EasyEDA writes it") }
         let shapes = es_shapes(child)?
         if !several { es_page(mut d, shapes, "", "/root", mut heard)?; continue }
-        let title = match item.get_view("title") { .Some(.Str { value }) => value.clone(), .None => "", _ => fail broken("") }
+        let title = match item.get_view("title") { .Some(.Str { value }) => value.clone(), .None => "", _ => fail unread("a sheet in it is not as EasyEDA writes it") }
         if title.is_empty() { title = "$num" }
         // KiCad writes sheets of one name over each other, and one named like the project over the first sheet. Here each has a file.
         let base = file_escaped(title)
@@ -762,7 +762,7 @@ fn es_frame(mut page: EsPage,d: SchDesign) fails { Broken } {
         if !item.is("symbol") { continue }
         let key = item.value("lib_name",0)
         if key.is_empty() { key = item.value("lib_id",0) }
-        let look = d.looks.lookup(key) ?? fail broken("")
+        let look = d.looks.lookup(key) ?? fail unread("a part has no symbol")
         bounds.merge(measure.placed(item,look,key,false))
     }
     let shift = pt(-nearest(-bounds.x0.to_f64()/12700.0)*1270000,-nearest(-bounds.y0.to_f64()/12700.0)*1270000)

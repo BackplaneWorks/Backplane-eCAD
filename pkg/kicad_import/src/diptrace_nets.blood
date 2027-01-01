@@ -35,7 +35,7 @@ fn Dip.texts_at(mut r: Dip, count: i64, end: u64) -> Vec<DipWords> fails { Broke
     let out: Vec<DipWords> = []
     for i in 0..count {
         let w = r.one_text(i + 1 == count)?
-        if w.line < 0 || w.line > 10000000 || w.layer < -100 || w.layer > 100 || r.at > end { fail broken("") }
+        if w.line < 0 || w.line > 10000000 || w.layer < -100 || w.layer > 100 || r.at > end { fail unread("a wire has a width or layer that cannot be") }
         out.push(w)
     }
     out
@@ -198,7 +198,7 @@ fn Dip.after_font(r: Dip, from: u64, end: u64) -> Option<u64> fails { Broken } {
                 break
             }
             // KiCad would find the same name again for ever.
-            if q <= p + 2 { fail broken("") }
+            if q <= p + 2 { fail unread("the names of two nets cannot be told apart") }
             at = q
         }
     }

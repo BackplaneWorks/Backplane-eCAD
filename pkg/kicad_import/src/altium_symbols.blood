@@ -55,7 +55,7 @@ fn library_fractions(move d: Vec<u8>) -> Map<i64, (i64, i64, i64)> fails { Broke
         let id = lead_int(b.text())
         let n = b.uint(4)
         if b.bad || b.left() < n { fail broken(SHORT_RECORD) }
-        let raw = std.compress.deflate.inflate_zlib(b.d[b.pos..b.pos + n], std.compress.deflate.Options { max_out: 1 << 20 }) catch { _ => fail broken("") }
+        let raw = std.compress.deflate.inflate_zlib(b.d[b.pos..b.pos + n], std.compress.deflate.Options { max_out: 1 << 20 }) catch { _ => fail unread("packed data in it is damaged") }
         let q = Reader { d: move raw }
         let x = q.long()
         let y = q.long()
@@ -213,7 +213,7 @@ fn library_symbol(file: Compound, name: str, nick: str, fonts: [AltFont], mut no
     if first.int("RECORD", 0) != 1 { fail broken("LibSymbol does not start with COMPONENT record") }
     let units = std.num.max(1, first.int("PARTCOUNT", 0) - 1)
     let styles = first.int("DISPLAYMODECOUNT", 0)
-    if units > 10000 || styles > 1000 { fail broken("") }
+    if units > 10000 || styles > 1000 { fail unread("a part has too many units") }
     let zero = pt(0, 0)
     let about = first.text("COMPONENTDESCRIPTION", "")
     let a = AltState { stem: "", folder: "", notes: Map.new(), offset: zero, powers: Map.new(), known: Set.new(), comps: Map.new(), models: Map.new(), templates: Set.new(), boxes: Map.new(), taken: Set.new(), loaded: Map.new(), missing: Map.new(), ruler: SchMeasure.new(), shown_below: Set.new(), told: Map.new() }
@@ -247,7 +247,7 @@ fn library_symbol(file: Compound, name: str, nick: str, fonts: [AltFont], mut no
             if kind == 11 && p.length("RADIUS") == p.length("SECONDARYRADIUS") && p.real("STARTANGLE", 0.0) == 0.0 && (end == 0.0 || end == 360.0) { a.ellipse(p) }
             else if kind == 11 {
                 for q in alt_oval(p.spot("LOCATION"), p.length("RADIUS"), p.length("SECONDARYRADIUS"), p.real("STARTANGLE", 0.0), end) {
-                    a.shape_in(p, a.comps.lookup(0) ?? fail broken(""), AltShape { form: AltForm.Curve, at: q.clone(), line: alt_part_line(p, ALT_BLUE) })
+                    a.shape_in(p, a.comps.lookup(0) ?? fail unread("a shape belongs to no part"), AltShape { form: AltForm.Curve, at: q.clone(), line: alt_part_line(p, ALT_BLUE) })
                 }
             } else { a.record(0, p, "")? }
             if kind == 28 { let n = a.looks[0].texts.len() - 1; a.looks[0].texts[n].font.size = library_size(p, fonts, 50 * MIL) }

@@ -511,7 +511,7 @@ fn FabBoard.place(mut o: FabBoard) fails { Broken } {
     o.b.rank_zones()?
 }
 
-/// The board in a Fabmaster file, with what KiCad tells before it gives up in `told`. An empty reason leaves the file to KiCad.
+/// The board in a Fabmaster file, with what KiCad tells before it gives up in `told`. What `unread` fails with is left to KiCad where there is one.
 pub fn read_fabmaster(data: [u8], file: str, mut told: Vec<Note>) -> Board fails { Broken } {
     let o = FabBoard {
         f: read_fab_rows(data)?, b: Board.new(), file: file.clone(), layers: Map.new(), pads: Map.new(), customs: Map.new(), shapes: Map.new(), loose: [], held: Map.new(), vias: []

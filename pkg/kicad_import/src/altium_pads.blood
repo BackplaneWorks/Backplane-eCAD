@@ -358,7 +358,7 @@ fn Pens.words(mut f: Pens, t: TextRecord, layer: i64, names: [(str, str)], known
     let outline = t.font == 1 && !t.face.is_empty() && !t.face.starts_with("KiCad Font")
     if outline {
         face = f.font.letter_face(t.face, t.bold, t.italic, f.places)
-        if face == 0 { fail broken("") }
+        if face == 0 { fail unread("a text has a font that cannot be drawn") }
         let share = if t.face.contains("Arial") { 0.63 } else { 0.5 }
         w.wide = (t.height.to_f64() * share).to_i64()
         w.high = w.wide
@@ -390,7 +390,7 @@ fn Pens.words(mut f: Pens, t: TextRecord, layer: i64, names: [(str, str)], known
         at = pt(if t.mirrored { at.x - margin } else { at.x + margin }, at.y - margin)
         high = t.high - margin * 2
     } else if w.across >= 0 {
-        let .Some(shown) = f.filled(shown_words(w.text), known) else { fail broken("") }
+        let .Some(shown) = f.filled(shown_words(w.text), known) else { fail unread("a text has a font that cannot be drawn") }
         let pen = if outline { kicad_plot.text_pen(w.pen, w.wide, w.high, false, 0) } else { pen_of(w) }
         let label = kicad_plot.Label { text: shown, at: pt(0, 0), w: w.wide, h: w.high, italic: w.italic, bold: w.bold, mirror: w.mirror, face }
         wide = f.font.text_box(label, pen, true).w

@@ -28,7 +28,7 @@ fn GedaText.line(mut t: GedaText) -> bool fails { Broken } {
     while i < t.data.len() && t.data[i] != '\n' { i += 1 }
     t.next = if i < t.data.len() { i + 1 } else { i }
     t.end = t.next
-    if t.end - t.at > LONGEST_LINE { fail broken("") }
+    if t.end - t.at > LONGEST_LINE { fail unread("a line in it is too long") }
     // KiCad stops at a zero.
     for k in t.at..t.end { if t.data[k] == 0 { t.end = k; break } }
     true

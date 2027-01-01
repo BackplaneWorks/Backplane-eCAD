@@ -1,0 +1,33 @@
+/// markup_probe FILE: FILE holds documents, each behind its length in four bytes, the lowest first. Says for each what is wrong and where, or the elements it has.
+namespace markup_probe
+
+fn shown(t: kicad_import.Tag, mut out: std.bytes.Bytes) {
+    out.push_str("[${std.json.encode(t.name)},${t.line},${std.json.encode(t.text)},[")
+    for i in 0..t.attrs.len() { if i > 0 { out.push_str(",") }; out.push_str("[${std.json.encode(t.attrs[i].0)},${std.json.encode(t.attrs[i].1)}]") }
+    out.push_str("],[")
+    for i in 0..t.kids.len() { if i > 0 { out.push_str(",") }; shown(t.kids[i], mut out) }
+    out.push_str("]]")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 1 { return 2 }
+        let d = std.sys.Fs.read(args[0]) catch { _ => return 2 }
+        let at: u64 = 0
+        let out = std.bytes.Bytes.new()
+        while at + 4 <= d.len() {
+            let n = d[at].to_u64() | d[at + 1].to_u64() << 8 | d[at + 2].to_u64() << 16 | d[at + 3].to_u64() << 24
+            let one = d[at + 4..at + 4 + n].to_vec()
+            at += 4 + n
+            let got = try kicad_import.read_markup_bytes(one.clone())
+            match got {
+                .Ok(t) => shown(t, mut out)
+                .Err(e) => { let f = kicad_import.markup_fault(move one); out.push_str("{\"said\":${std.json.encode(e.what)},\"at\":[${f.0},${f.1},${f.2}]}") }
+            }
+            out.push_str("\n")
+        }
+        std.sys.Stdio.write_out(out.into_str_lossy()) catch { _ => return 3 }
+    }
+    0
+}

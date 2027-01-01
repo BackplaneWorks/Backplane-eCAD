@@ -85,6 +85,9 @@ fn corners_of(p: Props) -> (Vec<Corner>, u64) {
 
 fn broken(what: str) -> Broken { Broken { what: what.clone() } }
 
+/// A failure over something that is right, or that nobody can tell, and that is not read here. Where KiCad is at hand it may try.
+fn unread(what: str) -> Broken { Broken { what: "\0$what" } }
+
 /// A list that must be there.
 fn Reader.listed(mut r: Reader, stream: str) -> Props fails { Broken } {
     let p = r.props()

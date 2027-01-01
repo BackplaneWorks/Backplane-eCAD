@@ -290,7 +290,7 @@ fn epro3_parse_symbol(
                 if o.mime.is_empty() || o.data.is_empty() { continue }
                 let sh = unit_shapes.lookup(0) ?? []
                 for s in epro_areas(o, mut heard)? {
-                    for p in (s.find("pts") ?? fail broken("")).items() {
+                    for p in (s.find("pts") ?? fail unread("a line in it has no corners")).items() {
                         if p.is("xy") { epro_grow(mut has_bb, mut bx0, mut by0, mut bx1, mut by1, kicad_sexpr.fixed(p.arg(0), 6) ?? 0, -(kicad_sexpr.fixed(p.arg(1), 6) ?? 0)) }
                     }
                     sh.push(s.clone())

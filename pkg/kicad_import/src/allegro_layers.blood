@@ -204,7 +204,7 @@ fn AlgBoard.settle_layers(mut o: AlgBoard) fails { Broken } {
     let .Some(etch_key) = o.l.classes.lookup(C_ETCH) else { return }
     let etch: Vec<(str, u64)> = (o.l.lists.lookup(etch_key) ?? return).clone()
     let n = etch.len()
-    if n == 0 || n > 32 { fail broken("") }
+    if n == 0 || n > 32 { fail unread("it has no copper layers or more than 32") }
     o.l.copper = n
     o.b.copper = (n + n % 2).to_i64()
     for k in copper_of(o.b.copper) { o.b.enabled.put(k) }

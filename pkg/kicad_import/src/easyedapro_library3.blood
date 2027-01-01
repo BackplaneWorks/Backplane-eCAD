@@ -175,7 +175,7 @@ fn tags_last(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
     .List(move out)
 }
 
-/// The symbols of a library, by name. A failure without words is something only KiCad reads.
+/// The symbols of a library, by name. What `unread` fails with is left to KiCad where there is one.
 pub fn read_easyeda_pro3_symbols(path: str, data: [u8], mut heard: EsHeard) -> Vec<(str, str)> fails { Broken } {
     let s = open_shelf3(data, mut heard.zip)?
     let lib = archive_library(path)
@@ -201,7 +201,7 @@ pub fn read_easyeda_pro3_symbols(path: str, data: [u8], mut heard: EsHeard) -> V
 }
 
 /// Adds the footprints of a library to `out`, by name, and to `said` what KiCad says of their pictures. What was made before
-/// something goes wrong stays. A failure without words is something only KiCad reads.
+/// something goes wrong stays. What `unread` fails with is left to KiCad where there is one.
 pub fn read_easyeda_pro3_footprints(data: [u8], mut out: Vec<Item>, mut said: Vec<str>, mut pens: Pens, mut zip: Zip) needs { std.sys.Fs } fails { Broken } {
     let s = open_shelf3(data, mut zip)?
     let devices = s.listed("devices")
@@ -230,7 +230,7 @@ fn test_shelf3(index: str, docs: str) -> Shelf3 fails { Broken } {
     for i in 0..s.papers.len() { s.places.insert("${s.papers[i].kind} ${s.papers[i].id}", i) }
     let all = pro_json(index, "")?
     for kind in sorted_keys(all) {
-        let of = (all.get_view(kind) ?? fail broken("")).to_owned()
+        let of = (all.get_view(kind) ?? fail unread("it names an item that it does not have")).to_owned()
         let known: Map<str, std.json.Value> = Map.new()
         for k in sorted_keys(of) { if of.get_view(k) is .Some(x) { known.insert(k.clone(), x.to_owned()) } }
         s.index.insert(kind.clone(), move known)

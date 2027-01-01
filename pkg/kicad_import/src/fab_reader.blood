@@ -53,7 +53,7 @@ fn read_fab_rows(data: [u8]) -> FabRows fails { Broken } {
         let c = cells[i]
         if (try std.text.from_utf8_slice(raw[c.0..c.1])).ok().is_none() { for k in c.0..c.1 { raw[k] = ' ' }; cells[i] = (c.0, c.0) }
     }
-    FabRows { text: (try std.text.from_utf8_slice(raw[0..raw.len()])).ok() ?? fail broken(""), cells, rows }
+    FabRows { text: (try std.text.from_utf8_slice(raw[0..raw.len()])).ok() ?? fail unread("it is not UTF-8"), cells, rows }
 }
 
 fn FabRows.width(f: FabRows, row: u64) -> u64 { f.rows[row].1 }

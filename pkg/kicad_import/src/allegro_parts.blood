@@ -349,7 +349,7 @@ fn AlgBoard.part(mut o: AlgBoard, k: AlgBlock) -> Foot fails { Broken } {
     f.more = [("Datasheet", field.clone()), ("Description", field.clone())]
     let m = AlgMade { foot: f, seen: AlgSeen.new(), order: [] }
     for q in o.g.walk(o.g.w(k, 10 + 2 * a), key, 5 + a)? {
-        if q.kind != 0x32 { fail broken("") }
+        if q.kind != 0x32 { fail unread("a pad is of a kind that is not known") }
         let link = o.g.want(o.g.w(q, 3), 0x04)
         let .Some(p) = o.g.want(o.g.w(q, 8 + a), 0x0d) else { continue }
         let .Some(s) = o.g.want(o.g.w(p, 6 + o.g.b), 0x1c) else { continue }

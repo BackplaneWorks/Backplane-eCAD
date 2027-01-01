@@ -8,7 +8,7 @@ const DIRECTION_WORDS: [str; 9] = ["nc", "in", "out", "io", "oc", "pwr", "pas", 
 const VISIBLE_WORDS: [str; 4] = ["off", "pad", "pin", "both"]
 const FUNCTION_WORDS: [str; 4] = ["none", "dot", "clk", "dotclk"]
 
-/// A binary schematic as Eagle's document. A failure without words is something only KiCad reads.
+/// A binary schematic as Eagle's document. What `unread` fails with is left to KiCad where there is one.
 pub fn read_binary_eagle_sheets(move data: Vec<u8>) -> Tag fails { Broken } {
     if data.len() < 24 { fail broken("File is too small to be an Eagle binary board.") }
     let b = Blocks { data, at: 0, rows: block_rows(), version: 0 }
@@ -16,8 +16,8 @@ pub fn read_binary_eagle_sheets(move data: Vec<u8>) -> Tag fails { Broken } {
     let left: i64 = -1
     let doc = Tag { name: "eagle", attrs: [], text: "", kids: [] }
     let _ = b.read(mut left, mut doc.kids)?
-    if doc.kids.is_empty() { fail broken("") }
-    let k = doc.kids[0].find("schema") ?? fail broken("")
+    if doc.kids.is_empty() { fail unread("the file is damaged") }
+    let k = doc.kids[0].find("schema") ?? fail unread("the file is damaged")
     let rest = Rest { texts: b.read_texts()?, at: 0 }
     let places = doc.places()
     if places > 0 && places == rest.texts.len() { let at: u64 = 0; doc.place_texts(rest.texts, mut at) }

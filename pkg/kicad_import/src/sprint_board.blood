@@ -294,7 +294,7 @@ fn SprintBoard.circle(mut o: SprintBoard, t: SprintThing, owner: Option<u64>) fa
         if o.version >= 6 && (from > 1000.0 || from < -1000.0 || to > 1000.0 || to < -1000.0) { from /= 1000.0; to /= 1000.0 }
     }
     let full = (from == 0.0 && to == 0.0) || to - from >= 360.0 || from == to
-    if !full && (std.f64.abs(from) > 100000.0 || std.f64.abs(to) > 100000.0) { fail broken("") }
+    if !full && (std.f64.abs(from) > 100000.0 || std.f64.abs(to) > 100000.0) { fail unread("an angle in it is too large") }
     if layer == EDGE {
         let all: Vec<kicad_plot.P> = []
         if full { for i in 0..25i64 { all.push(cut_round(c, radius, i.to_f64() / 24.0 * 2.0 * PI)) } }
@@ -365,7 +365,7 @@ fn in_32_bits(v: f64) -> i64 { if v > -2147483649.0 && v < 2147483648.0 { v.to_i
 /// A text as it is measured, with the values of the names in it.
 fn SprintBoard.told(o: SprintBoard, w: Words, owner: Option<u64>) -> kicad_plot.Label fails { Broken } {
     let out = w.label(w.at)
-    out.text = o.pens.filled(out.text, o.b.answers(out.text, owner, w.layer)) ?? fail broken("")
+    out.text = o.pens.filled(out.text, o.b.answers(out.text, owner, w.layer)) ?? fail unread("a text has a font that cannot be drawn")
     out
 }
 
@@ -545,7 +545,7 @@ fn SprintBoard.gather(mut o: SprintBoard, ids: [u64]) {
     }
 }
 
-/// The first board in a file of Sprint Layout. An empty reason leaves the file to KiCad.
+/// The first board in a file of Sprint Layout. What `unread` fails with is left to KiCad where there is one.
 pub fn read_sprint(move d: Vec<u8>, move pens: Pens) -> Board fails { Broken } {
     let (version, s) = read_sprint_file(move d)?
     let o = SprintBoard { b: Board.new(), version, planes: s.planes, pens, owners: Map.new(), sets: Map.new(), met: Set.new() }

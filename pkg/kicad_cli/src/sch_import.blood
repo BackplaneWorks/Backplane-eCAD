@@ -67,7 +67,7 @@ fn easyeda_sheets(move s: Source, mut told: Vec<str>, kind: i64) -> kicad_import
             d
         }
         .Err(e) => {
-            if e.what.is_empty() { fail e }
+            if kicad_cli.import_job.only_kicad(e.what) { fail e }
             for t in heard.warned { told.push(t.clone()) }
             for t in fonts { kicad_cli.paths.console_error(t) }
             fail e
@@ -75,12 +75,10 @@ fn easyeda_sheets(move s: Source, mut told: Vec<str>, kind: i64) -> kicad_import
     }
 }
 
-fn eagle_sheets(move s: Source) -> kicad_import.SchDesign fails { kicad_import.Broken } {
+fn eagle_sheets(move s: Source) -> kicad_import.SchDesign needs { std.sys.Stdio, std.sys.Clock } fails { kicad_import.Broken } {
     let source = kicad_cli.import_job.stem_of(s.path)
     if kicad_import.is_binary_eagle(s.data) { return kicad_import.read_eagle_sheets(kicad_import.read_binary_eagle_sheets(s.data.clone())?, s.stem, source, s.path)? }
-    let text = std.text.from_utf8_slice(s.data[0..s.data.len()]) ?? fail kicad_import.Broken { what: "" }
-    // What is no XML is left to KiCad.
-    let doc = kicad_import.read_markup(text) catch { _ => fail kicad_import.Broken { what: "" } }
+    let doc = kicad_cli.upgrade.eagle_symbol_document(s.data, s.path, std.os.windows() || std.os.macos())?
     kicad_import.read_eagle_sheets(doc, s.stem, source, s.path)?
 }
 
@@ -479,7 +477,8 @@ fn run_inner(args: [str], for_project: bool, others: [str]) -> (u8, Vec<ProjectS
     let start = "Importing '$shown_path' using $kind format...\n"
     let told: Vec<str> = []
     let d = read_design(kind, Source { path: path.clone(), data, stem: stem.clone(), fonts: kicad_cli.plot.places_here(), others: others.to_vec() }, mut told) catch { kicad_import.Broken { what } => {
-        if what.is_empty() { return (254, empty, kicad_import.SchProject {}) }
+        if kicad_cli.import_job.only_kicad(what) { return (254, empty, kicad_import.SchProject {}) }
+        let what = what.replace("\0", "")
         kicad_cli.paths.console(start)
         for t in told { kicad_cli.paths.console("$t\n") }
         if kind == "EasyEDA (JLCEDA) Pro" && what.starts_with("[json.exception.") { kicad_cli.import_job.say_uncaught(what); return (255, empty, kicad_import.SchProject {}) }

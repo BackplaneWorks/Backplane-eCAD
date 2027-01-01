@@ -1138,7 +1138,7 @@ fn cad_below(a: CadSchArchive, stem: str, above: str, mut d: SchDesign, mut shee
             let (at, far) = (cad_pt(a, pt(low.x, high.y)), cad_pt(a, pt(high.x, low.y)))
             let num: i64 = 1
             for id in a.sheet_order { if id == blk.assoc_layer { break }; num += 1 }
-            if num > a.sheet_order.len().to_i64() { fail broken("") }
+            if num > a.sheet_order.len().to_i64() { fail unread("it names a sheet that it does not have") }
             boxes.insert(blk.assoc_layer.clone(), (on, d.sheets[on].items.len()))
             let file = "${stem}_${cad_pad2(num.to_u64())}.kicad_sch"
             d.sheets[on].items.push(cad_sheet_box(at, pt(size_of(far.x - at.x), size_of(far.y - at.y)), a.sheet_names.lookup(blk.assoc_layer) ?? "", file, num.to_u64(), false))
@@ -1276,7 +1276,7 @@ pub fn read_cadstar_sch(data: [u8], path: str, stem: str, mut told: Vec<str>) ->
         let place = sheet_idx.lookup(if own { blk.layer } else { blk.assoc_layer }) ?? continue
         let q = CadBlockPin { sheet: place, at: pt(0, 0), spin: 0 }
         if !own {
-            let (sheet, k) = boxes.lookup(blk.assoc_layer) ?? fail broken("")
+            let (sheet, k) = boxes.lookup(blk.assoc_layer) ?? fail unread("an item is on a sheet, or in a bus or block, that the file does not have")
             q.sheet = sheet
             q.boxed = .Some(k)
             let t = d.sheets[sheet].items[k]
@@ -1361,7 +1361,7 @@ pub fn read_cadstar_sch(data: [u8], path: str, stem: str, mut told: Vec<str>) ->
         }
         let .Some(sh_i) = sheet_idx.lookup(sym.layer) else {
             // KiCad itself stops at a label that is on no sheet.
-            if sym.is_variant && sym.variant_type == "SIGNALREF" { fail broken("") }
+            if sym.is_variant && sym.variant_type == "SIGNALREF" { fail unread("a label is on no sheet") }
             d.errors.push("Symbol '${sym.designator}' references sheet ID '${sym.layer}' which does not exist in the design. The symbol was not loaded.")
             if sym.is_variant { if scaled is .Some(w) { d.errors.push(w.clone()) } }
             continue
@@ -1580,7 +1580,7 @@ pub fn read_cadstar_sch(data: [u8], path: str, stem: str, mut told: Vec<str>) ->
     for bid in a.bus_order {
         let bus = a.buses.lookup(bid) ?? continue
         if bus.layer == "NO_SHEET" { continue }
-        let sh_i = sheet_idx.lookup(bus.layer) ?? fail broken("")
+        let sh_i = sheet_idx.lookup(bus.layer) ?? fail unread("an item is on a sheet, or in a bus or block, that the file does not have")
         let lw = cad_line_width(a, bus.line_code)
         let way: Vec<Seg> = []
         let least: i64 = 2147483647
@@ -1724,8 +1724,8 @@ pub fn read_cadstar_sch(data: [u8], path: str, stem: str, mut told: Vec<str>) ->
 
         for btid in net.bus_term_order {
             let bt = net.bus_terms.lookup(btid) ?? continue
-            let bus = a.buses.lookup(bt.bus_id) ?? fail broken("")
-            let sh_i = sheet_idx.lookup(bus.layer) ?? fail broken("")
+            let bus = a.buses.lookup(bt.bus_id) ?? fail unread("an item is on a sheet, or in a bus or block, that the file does not have")
+            let sh_i = sheet_idx.lookup(bus.layer) ?? fail unread("an item is on a sheet, or in a bus or block, that the file does not have")
             let p1 = cad_pt(a, bt.p1)
             let p2 = cad_pt(a, bt.p2)
             d.sheets[sh_i].items.push(.List([
@@ -1743,7 +1743,7 @@ pub fn read_cadstar_sch(data: [u8], path: str, stem: str, mut told: Vec<str>) ->
 
         for did in net.dangler_order {
             let dg = net.danglers.lookup(did) ?? continue
-            let sh_i = sheet_idx.lookup(dg.layer) ?? fail broken("")
+            let sh_i = sheet_idx.lookup(dg.layer) ?? fail unread("an item is on a sheet, or in a bus or block, that the file does not have")
             let pos = cad_pt(a, dg.pos)
             let lbl = cad_net_label(a, net_name, is_global, pos, dg.has_label, dg.label, 12700)
             let item_idx = d.sheets[sh_i].items.len()
@@ -1754,7 +1754,7 @@ pub fn read_cadstar_sch(data: [u8], path: str, stem: str, mut told: Vec<str>) ->
 
         for jid in net.jpt_order {
             let jp = net.junctions.lookup(jid) ?? continue
-            let sh_i = sheet_idx.lookup(jp.layer) ?? fail broken("")
+            let sh_i = sheet_idx.lookup(jp.layer) ?? fail unread("an item is on a sheet, or in a bus or block, that the file does not have")
             let pos = cad_pt(a, jp.pos)
             detours[sh_i].contact(pos, ni)
             d.sheets[sh_i].items.push(.List([
@@ -1771,7 +1771,7 @@ pub fn read_cadstar_sch(data: [u8], path: str, stem: str, mut told: Vec<str>) ->
 
         for conn in net.conns {
             if conn.layer == "NO_SHEET" { continue }
-            let sh_i = sheet_idx.lookup(conn.layer) ?? fail broken("")
+            let sh_i = sheet_idx.lookup(conn.layer) ?? fail unread("an item is on a sheet, or in a bus or block, that the file does not have")
             let start_raw = cad_net_spot(a, net, conn.start_node, mut d.errors)
             let end_raw = cad_net_spot(a, net, conn.end_node, mut d.errors)
             if start_raw.x == -1 || end_raw.x == -1 { continue }

@@ -161,7 +161,7 @@ fn Eagle.hole_pad(e: Eagle, t: Tag) -> Option<Pad> fails { Broken } {
         l.size.x = size * (100 + r.long) / 100
         if shape == 4 { l.offset.x = nearest((l.size.x - l.size.y).to_f64() / 2.0) }
     }
-    if l.size.x <= 0 || l.size.y <= 0 { fail broken("") }
+    if l.size.x <= 0 || l.size.y <= 0 { fail unread("a pad has no size") }
     .Some(Pad {
         name: t.need("name")?, net: 0, at: t.place()?, angle: (t.turn() ?? FLAT_TURN).angle, mount: Mount.Plated, drill: pt(drill, drill), slot: false, layers, mode: 0
         lands: [l], mask: .Some(r.mask_margin())

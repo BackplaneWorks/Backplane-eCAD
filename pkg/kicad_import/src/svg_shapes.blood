@@ -1351,7 +1351,7 @@ pub fn parse_svg_doc(xml: str, mut fonts: SvgFonts) -> SvgDoc {
 /// A picture, or nothing to go by when its letters take KiCad to draw.
 fn svg_drawing(xml: str, mut fonts: SvgFonts) -> SvgDoc fails { Broken } {
     let doc = parse_svg_doc(xml, mut fonts)
-    if doc.strange { fail broken("") }
+    if doc.strange { fail unread("a picture in it has something that cannot be drawn") }
     doc
 }
 

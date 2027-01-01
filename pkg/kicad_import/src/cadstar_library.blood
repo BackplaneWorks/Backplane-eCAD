@@ -2,7 +2,7 @@ namespace kicad_import
 
 // The footprints of a CADSTAR library (.cpa), as `fp upgrade` has them.
 
-/// The footprints of a library. What KiCad cannot read at all fails with its words, and words of none are something only KiCad reads.
+/// The footprints of a library. What KiCad cannot read at all fails with its words.
 pub fn read_cadstar_footprints(d: [u8], source: str, places: kicad_plot.FontPlaces = kicad_plot.FontPlaces {}) -> Vec<Item> fails { Broken } {
     let c = read_cadstar_lists(d, source, true)?
     let defs = c.assigned("LAYERDEFS")

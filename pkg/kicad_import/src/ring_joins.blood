@@ -45,7 +45,7 @@ fn on_arc(all: [ArcCorner], i: u64) -> bool {
     all[i].one != -1 && all[i].arc() == all[next].one
 }
 
-/// An outline and its holes simplified and joined. What only KiCad does fails without words.
+/// An outline and its holes simplified and joined. What only KiCad does fails with `unread`.
 fn fractured_rings(rings: [Ring]) -> Vec<Ring> fails { Broken } {
     let out: Vec<Ring> = []
     for poly in simple_rings(rings)? {
@@ -78,7 +78,7 @@ fn simple_rings(rings: [Ring]) -> Vec<Vec<Ring>> fails { Broken } {
 /// An outline with the arcs its corners are of.
 fn with_arcs(way: [kicad_plot.P], known: Map<(i64, i64), ArcCorner>, arcs: [Node]) -> Ring fails { Broken } {
     let all: Vec<ArcCorner> = []
-    for p in way { all.push(known.lookup((p.x, p.y)) ?? fail broken("")) }
+    for p in way { all.push(known.lookup((p.x, p.y)) ?? fail unread("an area in it cannot be drawn")) }
     let turns: u64 = 0
     while all[0].arc() != -1 && !(on_arc(all, 0) && ((all[0].one != -1 && all[0].two != -1) || alike(arcs[all[0].arc().to_u64()].p, all[0].p))) {
         let next: Vec<ArcCorner> = [all[all.len() - 1]]

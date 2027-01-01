@@ -224,7 +224,7 @@ fn CadBoard.look(mut o: CadBoard, mut w: Words, id: str) needs { std.sys.Fs } fa
     let drawn = false
     if face == "CADSTAR" { o.b.said.push("Font 'CADSTAR' not found; substituting 'KiCad Font'.") } else if !face.is_empty() && !face.starts_with("KiCad Font") {
         let told = o.font.missed.len()
-        if o.font.face_named(face, w.bold, w.italic, o.places) == 0 { fail broken("") }
+        if o.font.face_named(face, w.bold, w.italic, o.places) == 0 { fail unread("a text has a font that cannot be drawn") }
         for i in told..o.font.missed.len() { o.b.said.push(o.font.missed[i].clone()) }
         drawn = true
     }

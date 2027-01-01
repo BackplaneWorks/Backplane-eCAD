@@ -16,11 +16,11 @@ struct OraWord {
 struct OraRound { unit: u64, slot: u64, at: kicad_plot.P, r: i64 }
 
 fn OraPens.label(mut p: OraPens, w: OraWord) -> kicad_plot.Label fails { Broken } {
-    if ora_lower(w.face) == "elephant" { fail broken("") }
+    if ora_lower(w.face) == "elephant" { fail unread("a text has a font that cannot be measured") }
     let k: u64 = 0
     if !w.face.is_empty() && w.face != "KiCad Font" {
         k = p.faces.lookup(ora_face_key(w.face, w.bold, w.italic)) ?? 0
-        if k == 0 { fail broken("") }
+        if k == 0 { fail unread("a text has a font that cannot be measured") }
     }
     kicad_plot.Label { text: w.text.clone(), at: w.at, angle: if w.upright { 90.0 } else { 0.0 }, w: w.w, h: w.h, hjust: if w.mid { 0 } else { -1 }, vjust: if w.boxed { 0 } else { -1 }, italic: w.italic, bold: w.bold, face: k, spacing: w.spacing }
 }
@@ -35,7 +35,7 @@ fn OraPens.ink(mut p: OraPens, w: OraWord) -> OraBBox fails { Broken } {
     } else {
         for (ring, filled) in p.font.rings(l) { for q in ring { b.take(q, if filled { 0 } else { (pen + 1) / 2 }) } }
     }
-    if !p.font.trouble.is_empty() { fail broken("") }
+    if !p.font.trouble.is_empty() { fail unread("a text has a font that cannot be measured") }
     b
 }
 
@@ -49,7 +49,7 @@ fn OraPens.room(mut p: OraPens, w: OraWord) -> OraBBox fails { Broken } {
     let l = p.label(w)?
     l.angle = 0.0
     let q = p.font.text_box(l, 0, true)
-    if !p.font.trouble.is_empty() { fail broken("") }
+    if !p.font.trouble.is_empty() { fail unread("a text has a font that cannot be measured") }
     let b = OraBBox {}
     for c in [pt(q.x, q.y), pt(q.x + q.w, q.y + q.h)] { b.take(if w.upright { pt(w.at.x + c.y - w.at.y, w.at.y - (c.x - w.at.x)) } else { c }, 0) }
     b
@@ -123,7 +123,7 @@ fn ora_degree_signs(items: [Vec<str>], words: [OraWord]) -> Vec<(u64, OraRound)>
     let rounds: Vec<OraRound> = []
     for u in 0..items.len() { for i in 0..items[u].len() {
         if !items[u][i].starts_with("(circle") { continue }
-        let t = kicad_sexpr.tree(items[u][i]) catch { _ => fail broken("") }
+        let t = kicad_sexpr.tree(items[u][i]) catch { _ => fail unread("text in it cannot be written to a KiCad file") }
         let r = ora_mm_iu(t.value("radius", 0))?
         if r > 2 * ORA_IU_PER_DBU { continue }
         rounds.push(OraRound { unit: u, slot: i, at: pt(ora_mm_iu(t.value("center", 0))?, -ora_mm_iu(t.value("center", 1))?), r })
@@ -132,7 +132,7 @@ fn ora_degree_signs(items: [Vec<str>], words: [OraWord]) -> Vec<(u64, OraRound)>
     let spots: Vec<kicad_plot.P> = []
     for own in items { for s in own {
         if !s.starts_with("(polyline") { continue }
-        let t = kicad_sexpr.tree(s) catch { _ => fail broken("") }
+        let t = kicad_sexpr.tree(s) catch { _ => fail unread("text in it cannot be written to a KiCad file") }
         if t.find("pts") is .Some(l) { for q in l.items() { if q.is("xy") { spots.push(ora_iu_point(q)?) } } }
     } }
     for k in 0..words.len() { for c in rounds {
@@ -168,7 +168,7 @@ fn OraPens.set_words(mut p: OraPens, mut items: Vec<Vec<str>>, words: [OraWord],
                 let b = p.room(now[k])?
                 let (one, two) = (ora_turned(ori, pt(b.x1, b.y1)), ora_turned(ori, pt(b.x2, b.y2)))
                 let to = ora_turned_back(ori, pt(two.x + c.r + ORA_IU_PER_DBU, one.y + (two.y - one.y) / 2))
-                let t = kicad_sexpr.tree(items[c.unit][c.slot]) catch { _ => fail broken("") }
+                let t = kicad_sexpr.tree(items[c.unit][c.slot]) catch { _ => fail unread("text in it cannot be written to a KiCad file") }
                 items[c.unit][c.slot] = t.with("center", kicad_sexpr.atoms("center", [ora_iu_mm(to.x), ora_iu_mm(-to.y)])).pretty()
             }
         }

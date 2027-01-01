@@ -26,23 +26,36 @@ fn Tag.kid(t: Tag, name: str) -> Option<Tag> {
     .None
 }
 
-/// `fault`: where the reading stopped, as expat tells it.
-struct Markup { text: str, at: u64, line: i64 = 1, counted: u64 = 0, fault: u64 = 0 }
+/// A document that is read by the rules of expat, which KiCad uses, and with its words for what is wrong. `first`: where the document begins, behind its
+/// mark of order. `skips`: unknown names between & and ; are passed over, as the document names a definition of its kind that is not read, unless it stands `alone`. `narrow`: each letter was a byte. `half`: a file of two bytes a letter has one byte more. `fault`: where the reading stopped.
+struct Markup {
+    d: Vec<u8>, at: u64 = 0, first: u64 = 0, line: i64 = 1, counted: u64 = 0, fault: u64 = 0, wide: bool = false, skips: bool = false, alone: bool = false, half: bool = false, narrow: bool = false
+    starts: Vec<(u64, u64)> = [], later: Vec<(u64, u64)> = []
+}
+
+/// What stands before and behind the element that a document is.
+enum Aside { End, Blank, Comment, Instruction, Declaration, Opening, Element, Name, Number, Quoted, Close, Bracket, BracketEnd, Parameter, Other }
+
+const XML_INVALID: str = "not well-formed (invalid token)"
+const XML_SPOILT: str = "XML declaration not well-formed"
+const XML_UNCLOSED: str = "unclosed CDATA section"
+/// KiCad gives expat a file in pieces of so many bytes, and a text goes on in the next as a new one.
+const XML_PIECE: u64 = 1024
 
 fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
 
 /// What is wrong at the byte `at`.
 fn Markup.wrong(mut m: Markup, msg: str, at: u64) -> Broken {
     m.fault = at
-    broken("XML:$msg|${line_and_column(m.text, at).0}")
+    broken("XML:$msg|${line_and_column(m.d, at).0}")
 }
 
 /// The line of a byte, from 1, and its column, from 0.
-fn line_and_column(text: str, at: u64) -> (i64, i64) {
+fn line_and_column(text: [u8], at: u64) -> (i64, i64) {
     let (line, column): (i64, i64) = (1, 0)
     for i in 0..at {
-        let c = text.byte(i)
-        if c == '\n' || c == '\r' { if c == '\n' && i > 0 && text.byte(i - 1) == '\r' { continue }; line += 1; column = 0 }
+        let c = text[i]
+        if c == '\n' || c == '\r' { if c == '\n' && i > 0 && text[i - 1] == '\r' { continue }; line += 1; column = 0 }
         else if c < 0x80 || c >= 0xc0 { column += 1 }
     }
     (line, column)
@@ -50,134 +63,356 @@ fn line_and_column(text: str, at: u64) -> (i64, i64) {
 
 fn Markup.cur_line(mut m: Markup) -> i64 {
     while m.counted < m.at {
-        let c = m.text.byte(m.counted)
+        let c = m.d[m.counted]
         if c == '\n' { m.line += 1 }
-        else if c == '\r' && (m.counted + 1 >= m.text.len() || m.text.byte(m.counted + 1) != '\n') { m.line += 1 }
+        else if c == '\r' && (m.counted + 1 >= m.d.len() || m.d[m.counted + 1] != '\n') { m.line += 1 }
         m.counted += 1
     }
     m.line
 }
 
-fn is_name_start(c: u8) -> bool {
-    (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || c == ':' || c >= 0x80
+fn is_name_start(c: u8) -> bool { (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || c == ':' }
+
+/// The bytes of the letter at `at`, in a word that begins at `start`.
+fn Markup.letter(mut m: Markup, at: u64, start: u64) -> u64 fails { Broken } {
+    let c = m.d[at]
+    if c < 0x80 { if c < 0x20 && !is_blank(c) { fail m.wrong(XML_INVALID, at) }; return 1 }
+    let n: u64 = if c < 0xc0 || c > 0xf4 { 0 } else if c < 0xe0 { 2 } else if c < 0xf0 { 3 } else { 4 }
+    if n == 0 { fail m.wrong(XML_INVALID, at) }
+    if at + n > m.d.len() { fail m.wrong("partial character", start) }
+    let low: u8 = if c == 0xe0 { 0xa0 } else if c == 0xf0 { 0x90 } else { 0x80 }
+    let high: u8 = if c == 0xed { 0x9f } else if c == 0xf4 { 0x8f } else { 0xbf }
+    let bad = c < 0xc2 || m.d[at + 1] < low || m.d[at + 1] > high
+    for k in 2..n { if m.d[at + k] & 0xc0 != 0x80 { bad = true } }
+    if bad || (c == 0xef && m.d[at + 1] == 0xbf && m.d[at + 2] > 0xbd) { fail m.wrong(XML_INVALID, at) }
+    n
 }
 
-fn is_name(s: str) -> bool {
-    if s.is_empty() || !is_name_start(s.byte(0)) { return false }
-    for i in 0..s.len() { if !is_name_char(s.byte(i)) { return false } }
-    true
+/// Whether the letter at `at` may be in a name, and its bytes.
+fn Markup.in_name(mut m: Markup, at: u64, start: u64, leads: bool) -> (bool, u64) fails { Broken } {
+    let c = m.d[at]
+    if c < 0x80 { return (is_name_start(c) || (!leads && ((c >= '0' && c <= '9') || c == '-' || c == '.')), 1) }
+    let n = m.letter(at, start)?
+    if n > 3 { return (false, n) }
+    let code = if n == 2 { (c.to_u64() & 31) << 6 | (m.d[at + 1].to_u64() & 63) } else { (c.to_u64() & 15) << 12 | (m.d[at + 1].to_u64() & 63) << 6 | (m.d[at + 2].to_u64() & 63) }
+    if m.starts.is_empty() { m.starts = name_ranges(NAME_STARTS); m.later = name_ranges(NAME_LATER) }
+    // Expat's own table for files that are no UTF-8 takes three letters more.
+    if (m.wide || m.narrow) && (code == 0xaa || code == 0xb5 || code == 0xba) { return (true, n) }
+    (in_ranges(m.starts, code) || (!leads && in_ranges(m.later, code)), n)
 }
 
-fn is_name_char(c: u8) -> bool {
-    is_name_start(c) || (c >= '0' && c <= '9') || c == '-' || c == '.'
-}
-
-fn Markup.byte(m: Markup) -> u8 fails { Broken } { if m.at >= m.text.len() { fail broken("") }; m.text.byte(m.at) }
-fn Markup.blanks(mut m: Markup) { while m.at < m.text.len() && is_blank(m.text.byte(m.at)) { m.at += 1 } }
+fn Markup.said(m: Markup, from: u64, to: u64) -> str { std.text.from_utf8_lossy(m.d[from..to]) }
+fn Markup.blanks(mut m: Markup) { while m.at < m.d.len() && is_blank(m.d[m.at]) { m.at += 1 } }
 fn Markup.sees(m: Markup, s: str) -> bool {
-    if m.at + s.len() > m.text.len() { return false }
-    for i in 0..s.len() { if m.text.byte(m.at + i) != s.byte(i) { return false } }
+    if m.at + s.len() > m.d.len() { return false }
+    for i in 0..s.len() { if m.d[m.at + i] != s.byte(i) { return false } }
     true
 }
 
-fn Markup.past(mut m: Markup, s: str, start: u64) fails { Broken } {
-    while !m.sees(s) { if m.at >= m.text.len() { fail m.wrong("unclosed token", start) }; m.no_control()?; m.at += 1 }
-    m.at += s.len()
+/// The next byte of a word that began at `start` and does not end before it.
+fn Markup.next(mut m: Markup, start: u64) -> u8 fails { Broken } {
+    if m.at >= m.d.len() { fail m.wrong("unclosed token", start) }
+    m.d[m.at]
 }
 
-fn Markup.no_control(mut m: Markup) fails { Broken } {
-    let c = m.text.byte(m.at)
-    if c < 0x20 && !is_blank(c) { fail m.wrong("not well-formed (invalid token)", m.at) }
+/// Fails unless `c` comes, and steps over it.
+fn Markup.must(mut m: Markup, c: u8, start: u64) fails { Broken } {
+    if m.next(start)? != c { fail m.wrong(XML_INVALID, m.at) }
+    m.at += 1
 }
 
-/// Fails where KiCad would not take what comes for a word of its own.
-fn Markup.word(m: Markup) fails { Broken } {
-    let end = m.at
-    while end < m.text.len() && !is_blank(m.text.byte(end)) { end += 1 }
-    if end == m.text.len() || !is_name(m.text[m.at..end].clone()) { fail broken("") }
-}
-
+/// A name, which something has to follow.
 fn Markup.name(mut m: Markup, start: u64) -> str fails { Broken } {
-    if m.at >= m.text.len() { fail m.wrong("unclosed token", start) }
-    let first = m.text.byte(m.at)
-    if !is_name_start(first) { fail m.wrong("not well-formed (invalid token)", m.at) }
     let from = m.at
-    while m.at < m.text.len() {
-        let c = m.text.byte(m.at)
-        if is_blank(c) || c == '>' || c == '/' || c == '=' || c == '<' { break }
-        if !is_name_char(c) { fail m.wrong("not well-formed (invalid token)", m.at) }
-        m.at += 1
+    while true {
+        let _ = m.next(start)?
+        let (fits, n) = m.in_name(m.at, start, m.at == from)?
+        if !fits { if m.at == from { fail m.wrong(XML_INVALID, m.at) }; break }
+        m.at += n
     }
-    m.text[from..m.at].clone()
+    m.said(from, m.at)
 }
 
-/// Steps over what is no element: comments, instructions and the kind of document.
-fn Markup.asides(mut m: Markup) -> bool fails { Broken } {
-    if m.sees("<!--") {
-        let start = m.at
-        m.at += 4
-        m.past("--", start)?
-        if m.at >= m.text.len() { fail m.wrong("unclosed token", start) }
-        if m.text.byte(m.at) != '>' { fail m.wrong("not well-formed (invalid token)", m.at) }
+/// Steps over `&name;`, `&#65;` or `&#x41;`.
+fn Markup.reference(mut m: Markup, start: u64) fails { Broken } {
+    m.at += 1
+    if m.next(start)? == '#' {
         m.at += 1
-        return true
+        let hex = m.next(start)? == 'x'
+        if hex { m.at += 1 }
+        let from = m.at
+        while true {
+            let c = m.next(start)?
+            if !((c >= '0' && c <= '9') || (hex && ((c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))) { break }
+            m.at += 1
+        }
+        if m.at == from { fail m.wrong(XML_INVALID, m.at) }
+    } else { let _ = m.name(start)? }
+    m.must(';', start)?
+}
+
+/// What the reference in `from..to` stands for. One that is unknown counts as wrong `at`.
+fn Markup.meaning(mut m: Markup, from: u64, to: u64, at: u64) -> str fails { Broken } {
+    let code = m.said(from + 1, to - 1)
+    if code.starts_with("#") {
+        let .Some(n) = code_point(code[1..code.len()]) else { fail m.wrong("reference to invalid character number", from) }
+        let out = std.bytes.Bytes.new()
+        push_code(mut out, n)
+        return out.into_str_lossy()
     }
-    if m.sees("<?") { let start = m.at; m.past("?>", start)?; return true }
-    if m.sees("<!DOCTYPE") {
-        // The way Eagle writes it. KiCad knows others, and what is wrong with them.
-        let end = m.at
-        while end < m.text.len() && m.text.byte(end) != '>' { end += 1 }
-        if end == m.text.len() { fail broken("") }
-        for i in m.at..end { if m.text.byte(i) < 0x20 { fail broken("") } }
-        let bits = m.text[m.at..end].clone().split(" ")
-        let plain = bits.len() == 4 && bits[0] == "<!DOCTYPE" && bits[2] == "SYSTEM" && is_name(bits[1]) && bits[3].len() > 1 && bits[3].split("\"").len() == 3 && bits[3].starts_with("\"") && bits[3].ends_with("\"")
-        if !plain && !(bits.len() == 2 && bits[0] == "<!DOCTYPE" && is_name(bits[1])) { fail broken("") }
-        m.at = end + 1
-        return true
+    match code { "amp" => return "&", "lt" => return "<", "gt" => return ">", "quot" => return "\"", "apos" => return "'", _ => {} }
+    if !m.skips || m.alone { fail m.wrong("undefined entity", at) }
+    ""
+}
+
+/// Steps over a comment whose `<!-` is passed.
+fn Markup.comment(mut m: Markup, start: u64) fails { Broken } {
+    m.must('-', start)?
+    while true {
+        let c = m.next(start)?
+        if c != '-' { m.at += m.letter(m.at, start)?; continue }
+        m.at += 1
+        if m.next(start)? == '-' { m.at += 1; m.must('>', start)?; return }
+    }
+}
+
+/// Steps over `<?name … ?>` and tells whether it is a declaration of XML.
+fn Markup.instruction(mut m: Markup, start: u64) -> bool fails { Broken } {
+    m.at = start + 2
+    let name = m.name(start)?
+    let c = m.d[m.at]
+    if (c != '?' && !is_blank(c)) || (name != "xml" && name.lower() == "xml") { fail m.wrong(XML_INVALID, m.at) }
+    if c == '?' { m.at += 1; m.must('>', start)?; return name == "xml" }
+    while true {
+        let c = m.next(start)?
+        if c == '?' { m.at += 1; if m.next(start)? == '>' { m.at += 1; return name == "xml" }; continue }
+        m.at += m.letter(m.at, start)?
     }
     false
 }
 
-/// Text with its entities put in. In an attribute every blank is a space.
-fn plain_text(s: str, in_attribute: bool) -> str fails { Broken } {
-    if !s.contains("&") && !s.contains("\r") && !(in_attribute && (s.contains("\n") || s.contains("\t"))) { return s.clone() }
-    let out = std.bytes.Bytes.new()
-    let i: u64 = 0
-    while i < s.len() {
-        let c = s.byte(i)
-        if c == '\r' { if i + 1 < s.len() && s.byte(i + 1) == '\n' { i += 1 }; c = '\n' }
-        if in_attribute && (c == '\n' || c == '\t') { c = ' ' }
-        if c != '&' { out.push_byte(c); i += 1; continue }
-        let end = i
-        while end < s.len() && s.byte(end) != ';' { end += 1 }
-        if end == s.len() { fail broken("") }
-        let code = s[i + 1..end].clone()
-        i = end + 1
-        if code == "amp" { out.push_byte('&') } else if code == "lt" { out.push_byte('<') } else if code == "gt" { out.push_byte('>') }
-        else if code == "quot" { out.push_byte('"') } else if code == "apos" { out.push_byte('\'') }
-        else if code.starts_with("#") {
-            let n = code_point(code[1..code.len()]) ?? 0
-            if n == 0 { fail broken("") }
-            push_code(mut out, n)
-        } else { fail broken("") }
+/// Steps over the next word outside of the element.
+fn Markup.aside(mut m: Markup) -> Aside fails { Broken } {
+    if m.at >= m.d.len() { if m.half { fail m.wrong("unclosed token", m.at) }; return .End }
+    let start = m.at
+    let c = m.d[start]
+    if is_blank(c) { m.blanks(); return .Blank }
+    m.at += 1
+    if c == '"' || c == '\'' {
+        while m.next(start)? != c { m.at += m.letter(m.at, start)? }
+        m.at += 1
+        if m.at < m.d.len() && !is_blank(m.d[m.at]) && m.d[m.at] != '>' && m.d[m.at] != '%' && m.d[m.at] != '[' { fail m.wrong(XML_INVALID, m.at) }
+        return .Quoted
     }
-    out.into_str_lossy()
+    if c == '<' {
+        let n = m.next(start)?
+        if n == '?' { return if m.instruction(start)? { .Declaration } else { .Instruction } }
+        if n != '!' { if !is_name_start(n) && (n < 0xc0 || n > 0xf4) { fail m.wrong(XML_INVALID, m.at) }; m.at = start; return .Element }
+        m.at += 1
+        let n = m.next(start)?
+        if n == '-' { m.at += 1; m.comment(start)?; return .Comment }
+        if n == '[' { m.at += 1; return .Other }
+        if !is_name_start(n) { fail m.wrong(XML_INVALID, m.at) }
+        while is_name_start(m.next(start)?) { m.at += 1 }
+        if m.d[m.at] == '%' {
+            if m.at + 1 >= m.d.len() { fail m.wrong("unclosed token", start) }
+            if is_blank(m.d[m.at + 1]) || m.d[m.at + 1] == '%' { fail m.wrong(XML_INVALID, m.at) }
+        } else if !is_blank(m.d[m.at]) { fail m.wrong(XML_INVALID, m.at) }
+        return .Opening
+    }
+    if c == '>' { return .Close }
+    if c == '[' { return .Bracket }
+    if c == ',' || c == '(' || c == '|' { return .Other }
+    if c == ']' {
+        if m.at < m.d.len() && m.d[m.at] == ']' {
+            if m.at + 1 >= m.d.len() { fail m.wrong("unclosed token", start) }
+            if m.d[m.at + 1] == '>' { m.at += 2; return .Other }
+        }
+        return .BracketEnd
+    }
+    if c == ')' {
+        if m.at >= m.d.len() { return .Other }
+        let n = m.d[m.at]
+        if n == '*' || n == '+' || n == '?' { m.at += 1; return .Other }
+        if !is_blank(n) && n != '>' && n != ',' && n != '|' && n != ')' { fail m.wrong(XML_INVALID, m.at) }
+        return .Other
+    }
+    if c == '%' {
+        let n = m.next(start)?
+        if is_blank(n) || n == '%' { return .Other }
+        let _ = m.name(start)?
+        m.must(';', start)?
+        return .Parameter
+    }
+    if c == '#' {
+        let _ = m.next(start)?
+        let from = m.at
+        while m.at < m.d.len() {
+            let (fits, n) = m.in_name(m.at, start, m.at == from)?
+            if fits { m.at += n; continue }
+            let e = m.d[m.at]
+            if m.at == from || !is_blank(e) && e != ')' && e != '>' && e != '%' && e != '|' { fail m.wrong(XML_INVALID, m.at) }
+            break
+        }
+        return .Other
+    }
+    m.at = start
+    let (leads, _) = m.in_name(start, start, true)?
+    while m.at < m.d.len() {
+        let (fits, n) = m.in_name(m.at, start, false)?
+        if fits { m.at += n; continue }
+        let e = m.d[m.at]
+        if m.at == start { fail m.wrong(XML_INVALID, m.at) }
+        if e == '+' || e == '*' || e == '?' { if !leads { fail m.wrong(XML_INVALID, m.at) }; m.at += 1; return .Other }
+        if !is_blank(e) && e != '>' && e != ')' && e != ',' && e != '|' && e != '[' && e != '%' { fail m.wrong(XML_INVALID, m.at) }
+        break
+    }
+    if leads { .Name } else { .Number }
 }
 
-/// The number of `65` or `x41`.
+/// What is said of a word that does not belong where it stands.
+fn Markup.misplaced(mut m: Markup, a: Aside, at: u64) -> Broken {
+    m.wrong(match a { .Declaration => "XML or text declaration not at start of entity", .Parameter => "illegal parameter entity reference", _ => "syntax error" }, at)
+}
+
+/// What stands before the element.
+fn Markup.opening(mut m: Markup) fails { Broken } {
+    let kind = false
+    while true {
+        let start = m.at
+        let a = m.aside()?
+        match a {
+            .End => fail m.wrong("no element found", start),
+            .Blank | .Comment | .Instruction => {}
+            .Element => return,
+            .Declaration => { if start != m.first { fail m.misplaced(a, start) }; m.declaration(start, m.at)? }
+            .Opening => { if kind || m.said(start + 2, m.at) != "DOCTYPE" { fail m.misplaced(a, start) }; kind = true; m.kind_of_document()? }
+            _ => fail m.misplaced(a, start),
+        }
+    }
+}
+
+/// The rest of `<!DOCTYPE`.
+fn Markup.kind_of_document(mut m: Markup) fails { Broken } {
+    // 0: its name comes, 1: behind the name, 2: a public name comes, 3: where it is, 4: behind that, 5: definitions of its own, 6: behind those.
+    let now: u64 = 0
+    while true {
+        let start = m.at
+        let a = m.aside()?
+        if a is .End { fail m.wrong("no element found", start) }
+        if a is .Blank { continue }
+        let word = if now == 1 && a is .Name { m.said(start, m.at) } else { "" }
+        if now == 0 && a is .Name { now = 1 }
+        else if word == "SYSTEM" { now = 3 }
+        else if word == "PUBLIC" { now = 2 }
+        else if (now == 1 || now == 4) && a is .Bracket { now = 5 }
+        else if (now == 1 || now == 4 || now == 6) && a is .Close { return }
+        else if now == 2 && a is .Quoted {
+            let marks: Vec<u8> = [' ', '\r', '\n', '-', '\'', '(', ')', '+', ',', '.', '/', ':', '=', '?', ';', '!', '*', '#', '@', '$', '_', '%']
+            for i in start + 1..m.at - 1 {
+                let c = m.d[i]
+                let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+                if !plain && !marks.any({ k => k == c }) { fail m.wrong("illegal character(s) in public id", i) }
+            }
+            now = 3
+        }
+        else if now == 3 && a is .Quoted { now = 4; m.skips = true }
+        else if now == 5 && a is .BracketEnd { now = 6 }
+        else if now == 5 && a is .Comment | .Instruction {}
+        else if now == 5 && a is .Parameter { m.skips = true }
+        else if now == 5 && a is .Opening { fail unread("The file defines XML elements or entities of its own.") }
+        else { fail m.misplaced(a, start) }
+    }
+}
+
+/// One `name="value"` of a declaration, from `i` to before `end`: where both are. None at the end.
+fn Markup.pair(mut m: Markup, mut i: u64, end: u64) -> Option<(u64, u64, u64, u64)> fails { Broken } {
+    if i == end { return .None }
+    if !is_blank(m.d[i]) { fail m.wrong(XML_SPOILT, i) }
+    let from = i
+    while i < end && is_blank(m.d[i]) { i += 1 }
+    if i == end { i = from; return .None }
+    let name = i
+    while i < end && m.d[i] < 0x80 && m.d[i] != '=' && !is_blank(m.d[i]) { i += 1 }
+    let name_end = i
+    while i < end && is_blank(m.d[i]) { i += 1 }
+    if i == end || m.d[i] != '=' || name == name_end { fail m.wrong(XML_SPOILT, i) }
+    i += 1
+    while i < end && is_blank(m.d[i]) { i += 1 }
+    if i == end || (m.d[i] != '"' && m.d[i] != '\'') { fail m.wrong(XML_SPOILT, i) }
+    let q = m.d[i]
+    i += 1
+    let value = i
+    while i < end && m.d[i] != q {
+        let c = m.d[i]
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_') { fail m.wrong(XML_SPOILT, i) }
+        i += 1
+    }
+    if i == end { fail m.wrong(XML_SPOILT, i) }
+    i += 1
+    .Some((name, name_end, value, i - 1))
+}
+
+/// The declaration in `start..stop`: its version, how its letters are written, and whether it stands alone.
+fn Markup.declaration(mut m: Markup, start: u64, stop: u64) fails { Broken } {
+    let (i, end) = (start + 5, stop - 2)
+    let .Some(one) = m.pair(mut i, end)? else { fail m.wrong(XML_SPOILT, i) }
+    if m.said(one.0, one.1) != "version" { fail m.wrong(XML_SPOILT, one.0) }
+    let .Some(one) = m.pair(mut i, end)? else { return }
+    let code = ""
+    let code_at = one.2
+    if m.said(one.0, one.1) == "encoding" {
+        code = m.said(one.2, one.3)
+        let c: u8 = if code.is_empty() { '0' } else { code.byte(0) }
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) { fail m.wrong(XML_SPOILT, code_at) }
+        let .Some(more) = m.pair(mut i, end)? else { return m.letters_in(code, code_at, stop)? }
+        one = more
+    }
+    if m.said(one.0, one.1) != "standalone" { fail m.wrong(XML_SPOILT, one.0) }
+    let alone = m.said(one.2, one.3)
+    if alone != "yes" && alone != "no" { fail m.wrong(XML_SPOILT, one.2) }
+    m.alone = alone == "yes"
+    while i < end && is_blank(m.d[i]) { i += 1 }
+    if i != end { fail m.wrong(XML_SPOILT, i) }
+    m.letters_in(code, code_at, stop)?
+}
+
+/// Takes what follows `from` as letters of the encoding `code`.
+fn Markup.letters_in(mut m: Markup, code: str, at: u64, from: u64) fails { Broken } {
+    let low = code.lower()
+    if low.is_empty() || (low == "utf-8" && !m.wide) || (low == "utf-16" && m.wide) { return }
+    if ["utf-8", "utf-16", "utf-16le", "utf-16be", "iso-8859-1", "us-ascii"].any({ k => k == low }) {
+        if m.wide || low.starts_with("utf-16") { fail m.wrong("encoding specified in XML declaration is incorrect", at) }
+        if low == "us-ascii" {
+            // Nothing beyond ASCII is a letter then.
+            for i in from..m.d.len() { if m.d[i] > 0x7f { m.d[i] = 0xff } }
+            return
+        }
+    } else if low != "windows-1252" { fail unread("The file is written in the encoding $code.") }
+    let out = std.bytes.Bytes.new()
+    for i in 0..from { out.push_byte(m.d[i]) }
+    for i in from..m.d.len() {
+        let c = m.d[i]
+        if c < 0x80 { out.push_byte(c) } else if low == "iso-8859-1" || c >= 0xa0 { push_code(mut out, c.to_u64()) } else { out.push_str(ora_cp1252([c])) }
+    }
+    m.d = out.into_vec()
+    m.narrow = low == "iso-8859-1"
+}
+
+/// The number of `65` or `x41`, if a letter has it.
 fn code_point(s: str) -> Option<u64> {
     let (n, base, i): (u64, u64, u64) = (0, 10, 0)
     if s.starts_with("x") { base = 16; i = 1 }
-    if i >= s.len() || s.len() > 9 { return .None }
+    if i >= s.len() { return .None }
     while i < s.len() {
         let c = s.byte(i)
-        let d: u64 = 99
-        if c >= '0' && c <= '9' { d = (c - '0').to_u64() } else if c >= 'a' && c <= 'f' { d = (c - 'a').to_u64() + 10 } else if c >= 'A' && c <= 'F' { d = (c - 'A').to_u64() + 10 }
+        let d: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 } else if c >= 'A' && c <= 'F' { (c - 'A').to_u64() + 10 } else { 99 }
         if d >= base { return .None }
         n = n * base + d
+        if n > 0x10ffff { return .None }
         i += 1
     }
-    if n > 0x10ffff || (n >= 0xd800 && n < 0xe000) { return .None }
+    if (n >= 0xd800 && n < 0xe000) || n == 0xfffe || n == 0xffff || (n < 0x20 && n != 9 && n != 10 && n != 13) { return .None }
     .Some(n)
 }
 
@@ -189,136 +424,240 @@ fn push_code(mut out: std.bytes.Bytes, n: u64) {
     out.push_byte((0x80 | (n & 63)).to_u8())
 }
 
-fn Markup.element(mut m: Markup, deep: u64) -> Tag fails { Broken } {
-    if deep > 200 { fail broken("") }
-    if m.at >= m.text.len() { fail m.wrong("no element found", if m.at > 0 && m.text.ends_with("\r") { m.at - 1 } else { m.at }) }
-    if m.text.byte(m.at) != '<' { if !is_name_start(m.text.byte(m.at)) { fail broken("") }; m.word()?; fail m.wrong("syntax error", m.at) }
-    let start_line = m.cur_line()
-    let start = m.at
-    m.at += 1
-    if m.sees("!") {
-        // What begins like another kind of document, or like words kept as they are, is for KiCad to judge.
-        if deep == 0 || m.sees("![") { fail broken("") }
-        let at = m.at + if m.sees("!-") { 2 } else { 1 }
-        if at >= m.text.len() { fail m.wrong("unclosed token", start) }
-        fail m.wrong("not well-formed (invalid token)", at)
-    }
-    let out = Tag { name: m.name(start)?, attrs: [], text: "", kids: [], line: start_line }
-    while true {
-        m.blanks()
-        if m.at >= m.text.len() { fail m.wrong("unclosed token", start) }
-        let c = m.text.byte(m.at)
-        if c == '/' {
-            m.at += 1
-            if m.at >= m.text.len() { fail m.wrong("unclosed token", start) }
-            if m.text.byte(m.at) != '>' { fail m.wrong("not well-formed (invalid token)", m.at) }
-            m.at += 1
-            return out
-        }
-        if c == '>' { m.at += 1; break }
-        let key_at = m.at
-        let key = m.name(start)?
-        m.blanks()
-        if m.at >= m.text.len() { fail m.wrong("unclosed token", start) }
-        if m.text.byte(m.at) != '=' { fail m.wrong("not well-formed (invalid token)", m.at) }
-        m.at += 1
-        m.blanks()
-        if m.at >= m.text.len() { fail m.wrong("unclosed token", start) }
-        let q = m.text.byte(m.at)
-        if q != '"' && q != '\'' { fail m.wrong("not well-formed (invalid token)", m.at) }
-        m.at += 1
-        let from = m.at
-        while m.at < m.text.len() && m.text.byte(m.at) != q {
-            let ac = m.text.byte(m.at)
-            if ac == '<' || ac < 0x20 && ac != '\t' && ac != '\n' && ac != '\r' {
-                fail m.wrong("not well-formed (invalid token)", m.at)
-            }
-            m.at += 1
-        }
-        if m.at >= m.text.len() { fail m.wrong("unclosed token", start) }
-        let raw = m.text[from..m.at].clone()
-        for existing in out.attrs { if existing.0 == key { fail m.wrong("duplicate attribute", key_at) } }
-        out.attrs.push((move key, plain_text(raw, true)?))
-        m.at += 1
-        if m.at < m.text.len() && !is_blank(m.text.byte(m.at)) && m.text.byte(m.at) != '/' && m.text.byte(m.at) != '>' { fail m.wrong("not well-formed (invalid token)", m.at) }
-    }
-    while true {
-        let from = m.at
-        while m.at < m.text.len() && m.text.byte(m.at) != '<' {
-            let c = m.text.byte(m.at)
-            if c < 0x20 && !is_blank(c) || c == '>' && m.at >= from + 2 && m.text.byte(m.at - 1) == ']' && m.text.byte(m.at - 2) == ']' { fail m.wrong("not well-formed (invalid token)", m.at) }
-            m.at += 1
-        }
-        if m.at >= m.text.len() { fail m.wrong("no element found", if m.at > 0 && m.text.ends_with("\r") { m.at - 1 } else { m.at }) }
-        // Text that is only blanks does not count.
-        let real = false
-        for i in from..m.at { if !is_blank(m.text.byte(i)) { real = true; break } }
-        if real && out.text.is_empty() { let raw = m.text[from..m.at].clone(); out.text = plain_text(raw, false)? }
-        if m.sees("</") {
-            let close = m.at
-            m.at += 2
-            let cname = m.name(close)?
-            if m.at >= m.text.len() { fail m.wrong("unclosed token", close) }
-            m.blanks()
-            if m.at >= m.text.len() { fail m.wrong("unclosed token", close) }
-            if m.text.byte(m.at) != '>' { fail m.wrong("not well-formed (invalid token)", m.at) }
-            if cname != out.name { fail m.wrong("mismatched tag", close + 2) }
-            m.at += 1
-            return out
-        }
-        if m.sees("<![CDATA[") {
-            m.at += 9
-            let start = m.at
-            while !m.sees("]]>") {
-                if m.at >= m.text.len() {
-                    let end = m.at
-                    while end > start && end + 2 > m.at && m.text.byte(end - 1) == ']' { end -= 1 }
-                    fail m.wrong("unclosed CDATA section", end)
-                }
-                m.no_control()?
-                m.at += 1
-            }
-            m.at += 3
-            if out.text.is_empty() { out.text = m.text[start..m.at - 3].clone() }
+/// The text in the quotes at `from..to`, in the head of an element at `start`. Every blank in it is a space.
+fn Markup.quoted(mut m: Markup, from: u64, to: u64, start: u64) -> str fails { Broken } {
+    let plain = true
+    for i in from..to { let c = m.d[i]; if c == '&' || (c < 0x20) { plain = false; break } }
+    if plain { return m.said(from, to) }
+    let out = std.bytes.Bytes.new()
+    let i = from
+    while i < to {
+        let c = m.d[i]
+        if c == '&' {
+            let end = i
+            while m.d[end] != ';' { end += 1 }
+            out.push_str(m.meaning(i, end + 1, start)?)
+            i = end + 1
             continue
         }
-        if m.asides()? { continue }
-        out.kids.push(m.element(deep + 1)?)
+        if c == '\r' && i + 1 < to && m.d[i + 1] == '\n' { i += 1 }
+        out.push_byte(if c < 0x20 { ' ' } else { c })
+        i += 1
     }
-    out
+    out.into_str_lossy()
 }
 
-/// The element that a document is. A failure without words is something only KiCad reads.
-pub fn read_markup(text: str) -> Tag fails { Broken } {
-    let m = Markup.of(text)
+/// The head of an element, `<a b="c">`, and whether it is all of it.
+fn Markup.head(mut m: Markup) -> (Tag, bool) fails { Broken } {
+    let line = m.cur_line()
+    let start = m.at
+    m.at += 1
+    let out = Tag { name: m.name(start)?, attrs: [], text: "", kids: [], line }
+    let found: Vec<(u64, u64, u64, u64)> = []
+    let closed = false
+    while true {
+        let gap = is_blank(m.next(start)?)
+        m.blanks()
+        let c = m.next(start)?
+        if c == '>' { m.at += 1; break }
+        if c == '/' { m.at += 1; m.must('>', start)?; closed = true; break }
+        if !gap { fail m.wrong(XML_INVALID, m.at) }
+        let key = m.at
+        let _ = m.name(start)?
+        let key_end = m.at
+        m.blanks()
+        m.must('=', start)?
+        m.blanks()
+        let q = m.next(start)?
+        if q != '"' && q != '\'' { fail m.wrong(XML_INVALID, m.at) }
+        m.at += 1
+        let from = m.at
+        while true {
+            let c = m.next(start)?
+            if c == q { break }
+            if c == '<' { fail m.wrong(XML_INVALID, m.at) }
+            if c == '&' { m.reference(start)? } else { m.at += m.letter(m.at, start)? }
+        }
+        found.push((key, key_end, from, m.at))
+        m.at += 1
+    }
+    for f in found {
+        let key = m.said(f.0, f.1)
+        if out.attrs.any({ a => a.0 == key }) { fail m.wrong("duplicate attribute", f.0) }
+        out.attrs.push((move key, m.quoted(f.2, f.3, start)?))
+    }
+    (out, closed)
+}
+
+/// An element that is open. `says`: its first text is found. `goes_on`: what comes next belongs to that text, or to a later one.
+struct Open { tag: Tag, says: bool = false, goes_on: u64 = 0 }
+
+/// More text. Blanks that begin one do not count.
+fn Open.hear(mut o: Open, s: str) {
+    if o.goes_on == 0 {
+        let bare = true
+        for i in 0..s.len() { if !is_blank(s.byte(i)) { bare = false; break } }
+        if bare { return }
+        o.goes_on = if o.says { 2 } else { 1 }
+        o.says = true
+    }
+    if o.goes_on == 1 { o.tag.text.push(s) }
+}
+
+/// The element that begins here, with all that is in it.
+fn Markup.element(mut m: Markup) -> Tag fails { Broken } {
+    let (root, whole) = m.head()?
+    if whole { return root }
+    let open: Vec<Open> = [Open { tag: root }]
+    while true {
+        let top = open.len() - 1
+        if m.at >= m.d.len() { fail m.wrong(if m.half { "unclosed token" } else { "no element found" }, m.at) }
+        let start = m.at
+        let c = m.d[start]
+        if c == '<' {
+            m.at += 1
+            let n = m.next(start)?
+            if n == '/' {
+                m.at += 1
+                let name = m.name(start)?
+                m.blanks()
+                m.must('>', start)?
+                if name != open[top].tag.name { fail m.wrong("mismatched tag", start + 2) }
+                let done = open.pop() catch { _ => fail unread("it has no drawing") }
+                if open.is_empty() { return done.tag }
+                open[top - 1].goes_on = 0
+                open[top - 1].tag.kids.push(done.tag)
+                continue
+            }
+            if n == '?' { if m.instruction(start)? { fail m.misplaced(Aside.Declaration, start) }; open[top].goes_on = 0; continue }
+            if n != '!' {
+                m.at = start
+                let (tag, whole) = m.head()?
+                open[top].goes_on = 0
+                if whole { open[top].tag.kids.push(tag) } else { open.push(Open { tag }) }
+                continue
+            }
+            m.at += 1
+            let n = m.next(start)?
+            if n == '-' { m.at += 1; m.comment(start)?; open[top].goes_on = 0; continue }
+            if n != '[' { fail m.wrong(XML_INVALID, m.at) }
+            m.at += 1
+            if m.at + 6 > m.d.len() { fail m.wrong("unclosed token", start) }
+            for i in 0..6u64 { if m.d[m.at + i] != "CDATA[".byte(i) { fail m.wrong(XML_INVALID, m.at + i) } }
+            m.at += 6
+            open[top].goes_on = if open[top].says { 2 } else { 1 }
+            open[top].says = true
+            m.kept(mut open[top])?
+            continue
+        }
+        if c == '&' { m.reference(start)?; open[top].hear(m.meaning(start, m.at, start)?); continue }
+        if c == '\n' || c == '\r' {
+            m.at += 1
+            if c == '\r' { if m.at >= m.d.len() { fail m.wrong("no element found", start) }; if m.d[m.at] == '\n' { m.at += 1 } }
+            open[top].hear("\n")
+            continue
+        }
+        let piece = (start / XML_PIECE + 1) * XML_PIECE
+        while m.at < m.d.len() {
+            let c = m.d[m.at]
+            if c == '<' || c == '&' || c == '\n' || c == '\r' { break }
+            if c == ']' && m.sees("]]>") { fail m.wrong(XML_INVALID, m.at + 2) }
+            let n = m.letter(m.at, m.at)?
+            if m.at + n > piece && m.at > start { break }
+            m.at += n
+        }
+        open[top].hear(m.said(start, m.at))
+    }
+    fail unread("it has no drawing")
+}
+
+/// The text of `<![CDATA[`, as it is written.
+fn Markup.kept(mut m: Markup, mut o: Open) fails { Broken } {
+    while true {
+        let start = m.at
+        if start >= m.d.len() { fail m.wrong(XML_UNCLOSED, start) }
+        let c = m.d[start]
+        if c == ']' {
+            if m.sees("]]>") { m.at += 3; return }
+            if start + 1 >= m.d.len() || (m.d[start + 1] == ']' && start + 2 >= m.d.len()) { fail m.wrong(XML_UNCLOSED, start) }
+            m.at += 1
+            o.hear("]")
+            continue
+        }
+        if c == '\n' || c == '\r' {
+            m.at += 1
+            if c == '\r' { if m.at >= m.d.len() { fail m.wrong(XML_UNCLOSED, start) }; if m.d[m.at] == '\n' { m.at += 1 } }
+            o.hear("\n")
+            continue
+        }
+        while m.at < m.d.len() {
+            let c = m.d[m.at]
+            if c == ']' || c == '\n' || c == '\r' { break }
+            m.at += m.letter(m.at, m.at)?
+        }
+        o.hear(m.said(start, m.at))
+    }
+}
+
+/// The bytes of a text.
+pub fn bytes_in(text: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str(text)
+    out.into_vec()
+}
+
+/// The element that a document is. A failure names what is wrong as `XML:` with expat's words, `|` and the line.
+pub fn read_markup(text: str) -> Tag fails { Broken } { read_markup_bytes(bytes_in(text))? }
+
+/// The same of the bytes of a file.
+pub fn read_markup_bytes(move data: Vec<u8>) -> Tag fails { Broken } {
+    let m = Markup.of(move data)
     m.whole()?
 }
 
-/// Where the reading of `text` stops: the line from 1, the column from 0 and the byte.
-pub fn markup_fault(text: str) -> (i64, i64, u64) {
-    let m = Markup.of(text)
+/// Where the reading stops: the line from 1, the column from 0 and the byte.
+pub fn markup_fault(move data: Vec<u8>) -> (i64, i64, u64) {
+    let m = Markup.of(move data)
     if (try m.whole()).is_ok() { return (0, 0, 0) }
-    let (line, column) = line_and_column(m.text, m.fault)
+    let (line, column) = line_and_column(m.d, m.fault)
     (line, column, m.fault)
 }
 
-fn Markup.of(text: str) -> Markup { Markup { text: text.clone(), at: if text.starts_with("\u{feff}") { 3 } else { 0 } } }
+fn Markup.of(move data: Vec<u8>) -> Markup {
+    if data.len() > 1 && ((data[0] == 0xff && data[1] == 0xfe) || (data[0] == 0xfe && data[1] == 0xff)) { return Markup { d: narrowed(data), at: 3, first: 3, wide: true, half: data.len() % 2 == 1 } }
+    // Two bytes a letter without a mark show in the first, of which one is a zero.
+    if data.len() > 1 && (data[0] == 0 || data[1] == 0) { return Markup { d: narrowed(data), wide: true, half: data.len() % 2 == 1 } }
+    let first: u64 = if data.len() > 2 && data[0] == 0xef && data[1] == 0xbb && data[2] == 0xbf { 3 } else { 0 }
+    Markup { d: move data, at: first, first }
+}
+
+/// Text of two bytes a letter, in the order its first two tell, as UTF-8. Half a letter and one alone of a pair stay no letter.
+fn narrowed(data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let high: u64 = if data[0] == 0xfe || data[0] == 0 { 0 } else { 1 }
+    let i: u64 = 0
+    while i + 1 < data.len() {
+        let n = data[i + high].to_u64() << 8 | data[i + 1 - high].to_u64()
+        i += 2
+        if n >= 0xd800 && n < 0xdc00 && i + 1 < data.len() {
+            let low = data[i + high].to_u64() << 8 | data[i + 1 - high].to_u64()
+            if low >= 0xdc00 && low < 0xe000 { n = 0x10000 + ((n - 0xd800) << 10) + (low - 0xdc00); i += 2 }
+        }
+        // Half a pair at the very end.
+        if n >= 0xd800 && n < 0xdc00 && i + 1 >= data.len() { out.push_byte(0xf0) } else { push_code(mut out, n) }
+    }
+    out.into_vec()
+}
 
 fn Markup.whole(mut m: Markup) -> Tag fails { Broken } {
+    let n = m.d.len()
+    if (n == 1 && (m.d[0] == 0 || m.d[0] == 0xef || m.d[0] >= 0xfe)) || (n == 2 && m.d[0] == 0xef && m.d[1] == 0xbb) { fail m.wrong("unclosed token", 0) }
+    m.opening()?
+    let root = m.element()?
     while true {
-        m.blanks()
-        if !m.asides()? { break }
+        let start = m.at
+        match m.aside()? { .End => break, .Blank | .Comment | .Instruction => {}, _ => fail m.wrong("junk after document element", start) }
     }
-    let root = m.element(0)?
-    while true {
-        m.blanks()
-        if !m.asides()? { break }
-    }
-    if m.sees("<!") { fail broken("") }
-    if m.at + 1 < m.text.len() && m.text.byte(m.at) == '<' && !is_name_start(m.text.byte(m.at + 1)) { fail m.wrong("not well-formed (invalid token)", m.at + 1) }
-    if m.at < m.text.len() && m.text.byte(m.at) == '?' { fail m.wrong("not well-formed (invalid token)", m.at) }
-    if m.at < m.text.len() && m.text.byte(m.at) != '<' { m.word()? }
-    if m.at < m.text.len() { fail m.wrong("junk after document element", m.at) }
     root
 }
 
@@ -328,7 +667,7 @@ test "where a fault is, as expat counts" {
         ("<a></a", 1, 3, 3), ("<a/>\n<\n", 2, 1, 6), ("<a x=\"1\"y=\"2\"/>", 1, 8, 8), ("<a><![CDATA[x\ny]]", 2, 1, 15),
         ("<a><!-- b -- c --></a>", 1, 12, 12), ("<a>]]></a>", 1, 5, 5), ("<a/>", 0, 0, 0),
     ]
-    for c in cases { let f = markup_fault(c.0); assert "${c.0} ${f.0} ${f.1} ${f.2}" == "${c.0} ${c.1} ${c.2} ${c.3}" }
+    for c in cases { let f = markup_fault(bytes_in(c.0)); assert "${c.0} ${f.0} ${f.1} ${f.2}" == "${c.0} ${c.1} ${c.2} ${c.3}" }
 }
 
 test "elements, attributes, entities and what stands between them" {

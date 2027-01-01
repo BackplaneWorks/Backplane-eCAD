@@ -42,7 +42,7 @@ fn AltState.tell(mut a: AltState, text: str, weight: i64) {
 }
 
 /// The design in a `.SchDoc`: `d` is the file at `path`, and `stem` the name of the schematic to be made.
-/// A failure without words leaves the file to KiCad.
+/// What `unread` fails with is left to KiCad where there is one.
 pub fn read_altium_sch(d: Vec<u8>, path: str, stem: str) -> SchDesign needs { std.sys.Fs } fails { Broken } {
     read_altium_roots(d, path, stem, [])?
 }
@@ -168,7 +168,7 @@ fn AltState.read_file(mut a: AltState, path: str, d: Vec<u8>) needs { std.sys.Fs
     a.pages[a.now].company = ""
     if is_compound(d) {
         let c = open_compound(d.clone())?
-        a.read_binary(c) catch { Broken { what } => fail broken(if what.is_empty() { "" } else { "Error parsing Altium schematic: $what" }) }
+        a.read_binary(c) catch { Broken { what } => fail broken("Error parsing Altium schematic: $what") }
     } else { a.read_text(path, d)? }
     a.note()?
     a.titled = true
@@ -321,7 +321,7 @@ fn AltState.record(mut a: AltState, index: i64, p: Props, section: str) needs { 
         }
         7 => {
             let at = p.corners()
-            if at.is_empty() { fail broken("") }
+            if at.is_empty() { fail unread("a shape has no corners") }
             at.push(at[0])
             // One that is filled with the colour of its line has none.
             let one = AltShape { form: AltForm.Poly, at }
@@ -426,7 +426,7 @@ fn AltState.record(mut a: AltState, index: i64, p: Props, section: str) needs { 
             if a.place(p) is .Sheet {
                 let at = p.corners()
                 let line = AltLine { width: p.length("LINEWIDTH"), style: "solid", color: .Some(alt_color(p.int("COLOR", 0))) }
-                if at.is_empty() { fail broken("") }
+                if at.is_empty() { fail unread("a shape has no corners") }
                 for i in 1..at.len() { a.pages[now].lines.push(AltWire { a: plus(at[i - 1], a.offset), b: plus(at[i], a.offset), kind: 1, line: line.clone() }) }
             }
         }
@@ -474,7 +474,7 @@ fn AltState.sheet_name(a: AltState) -> str {
 
 fn AltState.component(mut a: AltState, index: i64, p: Props) fails { Broken } {
     // KiCad mixes up the parts of files that use a number twice.
-    if a.comps.contains(index) { fail broken("") }
+    if a.comps.contains(index) { fail unread("two parts have the same number") }
     let (from, name) = (p.text("SOURCELIBRARYNAME", ""), p.text("LIBREFERENCE", ""))
     let turn = p.int("ORIENTATION", 0)
     let mirrored = p.yes("ISMIRRORED", false)
@@ -482,7 +482,7 @@ fn AltState.component(mut a: AltState, index: i64, p: Props) fails { Broken } {
     let about = p.text("COMPONENTDESCRIPTION", "")
     let units = std.num.max(1, p.int("PARTCOUNT", 0) - 1)
     let styles = p.int("DISPLAYMODECOUNT", 0)
-    if units > 10000 || styles > 1000 { fail broken("") }
+    if units > 10000 || styles > 1000 { fail unread("a part has too many units") }
     let look = a.looks.len()
     a.looks.push(AltLook { id: id.clone(), about: about.clone(), units, styles: std.num.max(1, styles), value_at: pt(0, 0) })
     let part = alt_part(plus(p.spot("LOCATION"), a.offset), id, look)
@@ -809,15 +809,15 @@ fn AltState.image(mut a: AltState, p: Props) needs { std.sys.Fs } fails { Broken
             if a.stored[i].name.ends_with(name) { found = i }
         }
         if found == NO_ENTRY { a.tell("Embedded file '$name' not found in storage.", 2); return }
-        let _ = std.compress.deflate.inflate_zlib_prefix_into(a.stored[found].data.view_of(), std.compress.deflate.Options { max_out: 1 << 30 }, mut data) catch { _ => fail broken("") }
+        let _ = std.compress.deflate.inflate_zlib_prefix_into(a.stored[found].data.view_of(), std.compress.deflate.Options { max_out: 1 << 30 }, mut data) catch { _ => fail unread("packed data in it is damaged") }
     } else {
         let there = !name.is_empty() && (try std.sys.Fs.stat(name)).ok() is .Some(st) && st.kind != std.sys.FileKind.Dir
         if !there { a.tell("Could not find image file '$name'. The file path may be specific to a different operating system.", 2); return }
-        data = std.sys.Fs.read(name) catch { _ => fail broken("") }
+        data = std.sys.Fs.read(name) catch { _ => fail unread("a file that it needs cannot be read") }
     }
     // What this can't measure is KiCad's to judge.
-    let .Some((w, h, dots)) = alt_picture(data) else { fail broken("") }
-    if w <= 0 || h <= 0 || dots <= 0 { fail broken("") }
+    let .Some((w, h, dots)) = alt_picture(data) else { fail unread("a picture in it cannot be read") }
+    if w <= 0 || h <= 0 || dots <= 0 { fail unread("a picture in it cannot be read") }
     let (iw, ih) = (kicad_plot.near(w.to_f64() * 254000.0 / dots.to_f64()), kicad_plot.near(h.to_f64() * 254000.0 / dots.to_f64()))
     let scale = std.num.min(size_of(u.x - v.x).to_f64() / iw.to_f64(), size_of(u.y - v.y).to_f64() / ih.to_f64())
     let size = pt(kicad_plot.near(iw.to_f64() * scale), kicad_plot.near(ih.to_f64() * scale))
@@ -916,7 +916,7 @@ fn AltState.read_below(mut a: AltState, folder: str) needs { std.sys.Fs } fails 
         let below: Option<i64> = .None
         for f in files {
             let had = a.pages[to].counts()
-            let d = std.sys.Fs.read(f) catch { _ => fail broken("") }
+            let d = std.sys.Fs.read(f) catch { _ => fail unread("a file that it needs cannot be read") }
             a.read_file(f, d)?
             if files.len() == 1 { break }
             // Every page of a sheet of several goes below the one before.
@@ -964,7 +964,7 @@ fn AltState.empty_sheet(mut a: AltState, here: u64, i: u64, file: str) {
 }
 
 fn AltState.walk(a: AltState, s: u64, depth: u64, mut ways: Vec<u64>) fails { Broken } {
-    if depth > 64 { fail broken("") }
+    if depth > 64 { fail unread("its sheets contain each other, or are too many") }
     ways[s] += 1
     for b in a.pages[s].boxes { if !b.gone && b.to != NO_ENTRY { a.walk(b.to, depth + 1, mut ways)? } }
 }
@@ -1042,7 +1042,7 @@ fn AltState.number_channels(mut a: AltState, roots: [AltRoot]) fails { Broken } 
 
 /// Every place of a sheet, each after the one that it is on.
 fn AltState.find_spots(a: AltState, s: u64, way: str, above: u64, box: u64, page: str, mut out: Vec<AltSpot>) fails { Broken } {
-    if out.len() > 100000 || way.len() > 4000 { fail broken("") }
+    if out.len() > 100000 || way.len() > 4000 { fail unread("its sheets contain each other, or are too many") }
     let here = out.len()
     let first = way == a.pages[s].born
     out.push(AltSpot { sheet: s, way: way.clone(), above, box, page: page.clone(), first })

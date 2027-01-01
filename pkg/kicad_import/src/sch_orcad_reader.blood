@@ -360,9 +360,9 @@ fn ora_cp1252(raw: [u8]) -> str {
 
 /// The text at the cursor of the readers that go on past damage.
 fn Reader.ora_lzt(mut r: Reader) -> str fails { Broken } {
-    if r.left() < 2 { fail broken("") }
+    if r.left() < 2 { fail unread("the file is cut off") }
     let n = r.word()
-    if r.left() <= n { fail broken("") }
+    if r.left() <= n { fail unread("the file is cut off") }
     let value = ora_cp1252(r.d[r.pos..r.pos + n])
     r.skip(n + 1)
     move value

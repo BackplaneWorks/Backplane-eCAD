@@ -7,9 +7,9 @@ const PL_PAGES: [(str, i64); 16] = [
     ("GERBER", 32000), ("User", 11000), ("USLetter", 8500), ("USLegal", 8500), ("USLedger", 11000),
 ]
 
-/// Reads the schematic `source`, a name without its ending, for the design `stem`; `path` is the file's full path. A failure without words is something only KiCad reads.
+/// Reads the schematic `source`, a name without its ending, for the design `stem`; `path` is the file's full path. What `unread` fails with is left to KiCad where there is one.
 pub fn read_sch_pads(data: [u8], path: str, source: str, stem: str) -> SchDesign fails { Broken } {
-    if data.len() >= 2 && data[0] == 0 && data[1] == 0xfe { fail broken("") }
+    if data.len() >= 2 && data[0] == 0 && data[1] == 0xfe { fail unread("it is UTF-16") }
     let f = read_pl_file(data) ?? fail broken("Failed to parse PADS file: $path")
     let (page, high) = ("A", 8500i64)
     if !f.size.is_empty() {

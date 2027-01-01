@@ -10,7 +10,7 @@ pub struct EagleSheets {
     alone: bool = false,
 }
 
-/// `stem` is the name of the schematic to be made, `file` the full path of the one read and `source` its name. A failure without words is something only KiCad reads.
+/// `stem` is the name of the schematic to be made, `file` the full path of the one read and `source` its name. What `unread` fails with is left to KiCad where there is one.
 pub fn read_eagle_sheets(doc: Tag, stem: str, source: str, file: str) -> SchDesign fails { Broken } {
     let none = Tag { name: "", attrs: [], text: "", kids: [] }
     let drawing = doc.kid("drawing") ?? none.clone()
@@ -18,7 +18,7 @@ pub fn read_eagle_sheets(doc: Tag, stem: str, source: str, file: str) -> SchDesi
         user: Map.new(), shelves: Map.new(), files: Map.new(), ports: Map.new(), ruler: SchMeasure.new() }
     e.ruler.words.insert("PROJECTNAME", stem.clone())
     e.out.shelf = "${link_free(stem)}-eagle-import"
-    e.read(drawing) catch { b => fail if b.what.starts_with(MISREAD) { broken("") } else { broken(b.what) } }
+    e.read(drawing) catch { b => fail if b.what.starts_with(MISREAD) { unread(b.what[MISREAD.len()..b.what.len()].clone()) } else { broken(b.what) } }
     e.out.clone()
 }
 

@@ -165,9 +165,11 @@ pub fn run_symbols(args: [str], lossy: bool = false) -> u8 needs { std.sys.Fs, s
     let (input, output, force) = library_args(args)?
     if !(std.sys.Fs.exists(input) ?? false) { kicad_cli.paths.console_error("Symbol library does not exist or is not accessible"); return 3 }
     if !input.ends_with(".kicad_sym") { say_looking(kicad_cli.paths.from_root(input), true) }
-    if !input.ends_with(".kicad_sym") && output.is_empty() { return needs_output() }
+    let table = table_file(input)
+    if (table || !input.ends_with(".kicad_sym")) && output.is_empty() { return needs_output() }
     let out_is_dir = !output.is_empty() && (try std.sys.Fs.stat(output)) is .Ok(st) && st.kind == std.sys.FileKind.Dir
     if !output.is_empty() && !out_is_dir && (std.sys.Fs.exists(output) ?? false) { kicad_cli.paths.console_error("Output path must not conflict with existing path"); return 4 }
+    if table && !out_is_dir { no_library(); return 2 }
     if cadstar_parts(input) { return run_foreign_symbols(input, output)? }
     if input.lower().ends_with(".lib") { return run_legacy(input, output)? }
     if altium_library(input, [".schlib", ".intlib"]) { return run_foreign_symbols(input, output)? }
@@ -307,7 +309,7 @@ priv fn altium_ending(path: str) -> bool { [".schlib", ".intlib"].any({ e => pat
 priv fn eagle_library(path: str) -> bool needs { std.sys.Fs } {
     if !path.lower().ends_with(".lbr") { return false }
     let data = std.sys.Fs.read(path) catch { _ => return false }
-    kicad_import.is_binary_eagle(data) || kicad_import.is_eagle(std.text.from_utf8_slice(data[0..data.len()]) ?? return false)
+    kicad_import.is_binary_eagle(data) || kicad_import.is_eagle(std.text.from_utf8_lossy(data[0..data.len()]))
 }
 
 /// Whether `path` is a text of P-CAD with no board in it, by whatever name.
@@ -346,15 +348,14 @@ priv fn cadstar_drawings(path: str) -> str needs { std.sys.Fs } fails { kicad_im
     let others: Vec<str> = []
     for e in std.sys.Fs.list(if folder.is_empty() { "/" } else { folder }) catch { _ => [] } { if e.name.ends_with(".csa") && !is_folder("$folder/${e.name}") { others.push("$folder/${e.name}") } }
     // Of several KiCad takes the one that the system names first.
-    if others.len() > 1 { fail kicad_import.Broken { what: "" } }
+    if others.len() > 1 { fail kicad_import.Broken { what: "\0there are several archives beside it that could have its drawings" } }
     if others.is_empty() { fail kicad_import.Broken { what: "Cannot find the .csa file corresponding to library '$path'." } }
     others[0].clone()
 }
 
 /// The document of an Eagle library in XML. A failure without words is something only KiCad reads.
 priv fn eagle_document(data: [u8]) -> kicad_import.Tag fails { kicad_import.Broken } {
-    let text = std.text.from_utf8_slice(data[0..data.len()]) ?? fail kicad_import.Broken { what: "" }
-    kicad_import.read_markup(text)?
+    kicad_import.read_markup_bytes(data.to_vec())?
 }
 
 /// Says what is wrong with a file's markup, if that is what `what` is.
@@ -368,28 +369,30 @@ priv fn say_markup(what: str) -> bool needs { std.sys.Stdio, std.sys.Clock } {
 
 /// The document of an Eagle library for its symbols. KiCad passes over the first line, and tries again with lines of its own before the whole file.
 /// `quiet`: as KiCad for macOS and Windows does, with a newer library for XML, which says nothing by itself and tries again only where there is no element.
-priv fn eagle_symbol_document(data: [u8], path: str, quiet: bool) -> kicad_import.Tag needs { std.sys.Stdio, std.sys.Clock } fails { kicad_import.Broken } {
-    let text = std.text.from_utf8_slice(data[0..data.len()]) ?? fail kicad_import.Broken { what: "" }
+pub fn eagle_symbol_document(data: [u8], path: str, quiet: bool) -> kicad_import.Tag needs { std.sys.Stdio, std.sys.Clock } fails { kicad_import.Broken } {
+    let text = std.text.from_utf8_lossy(data[0..std.num.min(data.len(), 16)])
     if !["<?xml", "<!--", "<eagle "].any({ h => text.starts_with(h) }) {
-        if text.starts_with("\u{feff}") { fail kicad_import.Broken { what: "" } }
         fail kicad_import.Broken { what: "'$path' is an Eagle binary-format file; only Eagle XML-format files can be imported." }
     }
-    let end = text.find("\n") ?? text.len() - 1
-    let rest = text[end + 1..text.len()].clone()
-    let first = try kicad_import.read_markup(rest)
+    let end: u64 = 0
+    while end < data.len() && data[end] != '\n' { end += 1 }
+    let rest = data[std.num.min(end + 1, data.len())..data.len()].to_vec()
+    let first = try kicad_import.read_markup_bytes(rest.clone())
     if first is .Ok(t) { return t.clone() }
     if first is .Err(b) {
         if quiet && b.what.starts_with("XML:") {
             let told = b.what[4..b.what.len()].clone()
             let bits = told.split("|")
             let said = bits[0].clone()
-            let (line, column, offset) = kicad_import.markup_fault(rest)
+            let (line, column, offset) = kicad_import.markup_fault(rest.clone())
             if said != "no element found" { fail kicad_import.Broken { what: "Unable to read file '$path'.\n'$said' at line $line, column $column, offset $offset" } }
         }
-        else if !say_markup(b.what) { fail kicad_import.Broken { what: "" } }
+        else if !say_markup(b.what) { fail b }
     }
     let again = if text.starts_with("<?xml") { kicad_import.Broken { what: "XML:XML or text declaration not at start of entity|3" } } else {
-        let whole = try kicad_import.read_markup("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<!DOCTYPE eagle SYSTEM \"eagle.dtd\">\n$text")
+        let own = kicad_import.bytes_in("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<!DOCTYPE eagle SYSTEM \"eagle.dtd\">\n")
+        for c in data { own.push(c) }
+        let whole = try kicad_import.read_markup_bytes(move own)
         if whole is .Ok(t) { return t.clone() }
         if whole is .Err(b) { b } else { kicad_import.Broken { what: "" } }
     }
@@ -405,7 +408,8 @@ priv fn run_foreign_symbols(input: str, output: str) -> u8 needs { std.sys.Fs, s
     let talk = kicad_import.LibraryTalk {}
     say_looking(path, true)
     let made = foreign_symbols(move data, path, mut talk) catch { kicad_import.Broken { what } => {
-        if what.is_empty() { fail NoUpgrade { what: "a library with something only KiCad reads" } }
+        if kicad_cli.import_job.only_kicad(what) { fail NoUpgrade { what: "a library with something only KiCad reads" } }
+        let what = what.replace("\0", "")
         say_talk(path, talk)
         // A container that opens and then turns out to be damaged is told as it is.
         let parsing = if altium_ending(path) && (!talk.opened || what != "File corrupted") { "Error parsing Altium library: " } else { "" }
@@ -444,7 +448,7 @@ priv fn foreign_symbols(move data: Vec<u8>, path: str, mut talk: kicad_import.Li
     }
     if path.lower().ends_with(".lib") {
         let beside = cadstar_drawings(path)?
-        let archive = std.sys.Fs.read(beside) catch { _ => fail kicad_import.Broken { what: "" } }
+        let archive = std.sys.Fs.read(beside) catch { _ => fail kicad_import.Broken { what: "\0the archive of its drawings cannot be read" } }
         return one_library(kicad_import.read_cadstar_parts(data, archive, beside, mut talk)?)
     }
     if kicad_import.is_pcad_library(data) { return one_library(kicad_import.read_pcad_symbols(path, data)?) }
@@ -486,7 +490,8 @@ priv fn run_foreign_footprints(input: str, output: str) -> u8 needs { std.sys.Fs
     let zip = kicad_import.Zip.new(as_shown(input))
     say_looking(input, false)
     if !easyeda_capitals(input) { foreign_items(move data, input.lower(), mut pens, mut items, mut said, mut zip) catch { kicad_import.Broken { what } => {
-        if what.is_empty() { fail NoUpgrade { what: "a library with something only KiCad reads" } }
+        if kicad_cli.import_job.only_kicad(what) { fail NoUpgrade { what: "a library with something only KiCad reads" } }
+        let what = what.replace("\0", "")
         whole = false
     } } }
     let made: Vec<(str, str)> = []
@@ -531,6 +536,7 @@ pub fn run_footprints(args: [str], lossy: bool = false) -> u8 needs { std.sys.Fs
     let ours = holds_footprints(input)
     if !ours { say_looking(input, false) }
     if output.is_empty() && !ours { return needs_output() }
+    if !ours && !(std.sys.Fs.exists(output) ?? false) && table_file(input) { no_library(); return 2 }
     if altium_library(input, [".pcblib", ".intlib"]) || eagle_library(input) || easyeda_archive(input, "FOOTPRINT") || easyeda_capitals(input) || cadstar_library(input) { return run_foreign_footprints(input, output)? }
     let names: Vec<str> = []
     let drawing = input.lower().ends_with(".dra") && (std.sys.Fs.exists(input) ?? false)

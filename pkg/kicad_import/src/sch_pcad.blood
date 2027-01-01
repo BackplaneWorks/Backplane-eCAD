@@ -34,7 +34,7 @@ fn PcSch.length(o: PcSch, word: str) -> f64 fails { Broken } {
     if n >= 2 && called(word[n - 2..n], "mm") { metric = true } else if n >= 3 && called(word[n - 3..n], "mil") { metric = false }
     let v = pcad_real(word)
     if metric { v = v / 0.0254 }
-    if !(v > -8000000.0 && v < 8000000.0) { fail broken("") }
+    if !(v > -8000000.0 && v < 8000000.0) { fail unread("a number in it is too large") }
     v
 }
 
@@ -96,7 +96,7 @@ fn PcSch.at(o: PcSch, i: u64, lib: bool) -> kicad_plot.P fails { Broken } {
     o.spot(x,y,lib)
 }
 fn pc_tree(s: str) -> kicad_sexpr.Tree fails { Broken } {
-    kicad_sexpr.tree(s) catch { _ => fail broken("") }
+    kicad_sexpr.tree(s) catch { _ => fail unread("text in it cannot be written to a KiCad file") }
 }
 
 /// Where the letters stand about their point: across and up, each the low side, the middle or the high side.
@@ -351,14 +351,14 @@ fn PcSch.place(o: PcSch, i: u64, stem: str, mut gates: Map<u64,PcGate>, mut d: S
         d.warnings.push("Symbol definition '${o.said(i,"symbolRef")}' for '$reference' not found.")
         return ""
     }
-    let name = o.names.lookup(drawn) ?? fail broken("")
+    let name = o.names.lookup(drawn) ?? fail unread("a part has a symbol or gate that is not in the file")
     let id = "$stem-pcad-import:$name"
     if !gates.contains(drawn) {
         let gate = o.library_symbol(drawn,name)?
         d.looks.insert(id.clone(),gate.look.clone())
         gates.insert(drawn,move gate)
     }
-    let gate = gates.lookup(drawn) ?? fail broken("")
+    let gate = gates.lookup(drawn) ?? fail unread("a part has a symbol or gate that is not in the file")
     let (n,whole) = pc_count(o.said(i,"partNum"))
     let part = n ?? 1
     if !whole || part < 1 { part = 1 }
@@ -540,7 +540,7 @@ pub fn read_pcad_sch(data: [u8], file: str, stem: str, output_stem: str = "") ->
     if !is_accel(data) { fail broken("'$file' is not a P-CAD ASCII file.") }
     let (o,_) = read_pcad_parts(file,data)?
     let design = o.child(0,"schematicDesign")
-    if design == 0 { fail broken("") }
+    if design == 0 { fail unread("it has no schematic") }
     let header = o.child(design,"schDesignHeader")
     let title = o.title()
     let paper = "(paper \"B\")"

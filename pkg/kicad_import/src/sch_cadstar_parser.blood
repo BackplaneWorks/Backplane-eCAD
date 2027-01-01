@@ -528,7 +528,7 @@ fn parse_sch_symbol(c: Cadstar, k: u64) -> CadSchSymbol {
 }
 
 fn parse_sch_bus(c: Cadstar, k: u64) -> CadSchBus fails { Broken } {
-    let sh = c.shape_in(k) ?? fail broken("")
+    let sh = c.shape_in(k) ?? fail unread("a shape in it has no corners")
     let b = CadSchBus { id: c.s(k, 0), line_code: c.s(k, 1), layer: c.s(k, 2), shape: parse_sch_shape(c, sh)? }
     if c.last(k, "BUSNAME") is .Some(bn) {
         b.name = c.s(bn, 0)
@@ -590,7 +590,7 @@ fn parse_sch_net(c: Cadstar, k: u64) -> CadSchNet fails { Broken } {
             n.terminals.insert(move id, move t)
         } else if nm == "BUSTERM" {
             let pts = c.all(ch, "PT")
-            if pts.len() < 2 { fail broken("") }
+            if pts.len() < 2 { fail unread("a shape in it has no corners") }
             let bt = CadSchBusTerm { id: c.s(ch, 0), bus_id: c.s(ch, 1), p1: c.place(pts[0]), p2: c.place(pts[1]) }
             if c.last(ch, "SIGLOC") is .Some(sl) { bt.has_label = true; bt.label = parse_attr_loc(c, sl, 0) }
             let id = bt.id.clone()

@@ -8,13 +8,13 @@ pub fn read_eagle_footprints(doc: Tag) -> Vec<Item> fails { Broken } {
     let e = Eagle { board: Board.new(), rules: EagleRules {}, names: Map.new(), copper: Map.new(), to: Map.new(), classes: Map.new(), class_idx: Map.new(), pads: Map.new(), words: Map.new(), kinds: Map.new() }
     let out: Vec<Item> = []
     let drawing = doc.kid("drawing") ?? return out
-    if drawing.kid("layers") is .Some(layers) { e.read_layers(layers) catch { b => { if b.what.is_empty() { fail b }; return out } } }
+    if drawing.kid("layers") is .Some(layers) { e.read_layers(layers) catch { b => { if b.what.contains("\0") { fail b }; return out } } }
     let library = drawing.kid("library") ?? return out
     let packages = library.kid("packages") ?? return out
     let met: Set<str> = Set.new()
     for p in packages.kids {
         let name = file_name(p.word("name"))
-        let f = e.package(e.unwired(p), name) catch { b => { if b.what.is_empty() { fail b }; return out } }
+        let f = e.package(e.unwired(p), name) catch { b => { if b.what.contains("\0") { fail b }; return out } }
         if met.contains(name) { return out }
         met.insert(name.clone())
         out.push(e.board.library_item(f, name, pt(0, 0), [], true))
@@ -36,7 +36,7 @@ fn Eagle.unwired(e: Eagle, p: Tag) -> Tag {
 /// The symbols of a library, each as KiCad has it in one. `nick` is the name of the library, and of that with its footprints.
 pub fn read_eagle_symbols(doc: Tag, nick: str, mut said: LibraryTalk) -> Vec<(str, str)> fails { Broken } {
     let none = Tag { name: "", attrs: [], text: "", kids: [] }
-    let drawing = doc.kid("drawing") ?? fail broken("")
+    let drawing = doc.kid("drawing") ?? fail unread("it has no drawing")
     let e = EagleSheets { out: SchDesign.new(), stem: nick.clone(), source: nick.clone(), file: "", top: none, libraries: Map.new(), layers: Set.new(), counts: Map.new(), parts: Map.new(), whole: Map.new(),
         user: Map.new(), shelves: Map.new(), files: Map.new(), ports: Map.new(), ruler: SchMeasure.new(), alone: true }
     if drawing.kid("library") is .Some(t) {

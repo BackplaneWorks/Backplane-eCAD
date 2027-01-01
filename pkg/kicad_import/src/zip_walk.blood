@@ -394,7 +394,7 @@ fn Zip.rest(mut z: Zip, d: [u8]) -> Vec<u8> fails { Broken } {
         out = move z.left
         z.left = []
         let (from, end) = z.bytes(d, z.most - z.got)
-        if end - from > ZIP_LIMIT { fail broken("") }
+        if end - from > ZIP_LIMIT { fail unread("the archive has a file that is too large") }
         out.push_bytes(d[from..end])
         z.got += end - from
         z.told = z.got
@@ -411,7 +411,7 @@ fn Zip.rest(mut z: Zip, d: [u8]) -> Vec<u8> fails { Broken } {
             all.push_bytes(d[from..end])
             inflated(all)
         }
-        if p.out.len() > ZIP_LIMIT { fail broken("") }
+        if p.out.len() > ZIP_LIMIT { fail unread("the archive has a file that is too large") }
         let total = old + end - from
         let taken = (p.used + PIECE - 1) / PIECE * PIECE
         if taken == 0 { taken = PIECE }

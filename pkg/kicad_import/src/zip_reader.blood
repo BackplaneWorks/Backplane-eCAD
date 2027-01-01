@@ -30,19 +30,19 @@ struct Member { name: str, method: u64, at: u64, size: u64, whole: u64 }
 
 /// The files in the order of the archive's list.
 fn zip_members(d: [u8]) -> Vec<Member> fails { Broken } {
-    let (at, shift, count) = zip_list(d) ?? fail broken("")
+    let (at, shift, count) = zip_list(d) ?? fail unread("the archive has no list of its files")
     let out: Vec<Member> = []
     for i in 0..count {
-        if small_number(d, at, 4) != 0x02014b50 { fail broken("") }
+        if small_number(d, at, 4) != 0x02014b50 { fail unread("the archive has no list of its files") }
         let (flags, method, size, whole) = (small_number(d, at + 8, 2), small_number(d, at + 10, 2), small_number(d, at + 20, 4), small_number(d, at + 24, 4))
         let (name, extra, note, head) = (small_number(d, at + 28, 2), small_number(d, at + 30, 2), small_number(d, at + 32, 2), small_number(d, at + 42, 4) + shift)
-        if at + 46 + name > d.len() || flags & 1 == 1 { fail broken("") }
+        if at + 46 + name > d.len() || flags & 1 == 1 { fail unread("the archive is cut off or has a password") }
         // KiCad goes by what stands before a file where that is another thing than the list says.
-        if small_number(d, head + 8, 2) != method || [(18u64, size), (22u64, whole)].any({ p => small_number(d, head + p.0, 4) != 0 && small_number(d, head + p.0, 4) != p.1 }) { fail broken("") }
+        if small_number(d, head + 8, 2) != method || [(18u64, size), (22u64, whole)].any({ p => small_number(d, head + p.0, 4) != 0 && small_number(d, head + p.0, 4) != p.1 }) { fail unread("the archive says two different things about one of its files") }
         let from = head + 30 + small_number(d, head + 26, 2) + small_number(d, head + 28, 2)
-        if from + size > d.len() { fail broken("") }
+        if from + size > d.len() { fail unread("the archive is cut off or has a file name that is no UTF-8") }
         // Names that are no UTF-8 cannot be told from what KiCad makes of them.
-        let words = std.text.from_utf8_slice(d[at + 46..at + 46 + name]) ?? fail broken("")
+        let words = std.text.from_utf8_slice(d[at + 46..at + 46 + name]) ?? fail unread("the archive is cut off or has a file name that is no UTF-8")
         out.push(Member { name: words, method, at: from, size, whole })
         at += 46 + name + extra + note
     }
@@ -51,10 +51,10 @@ fn zip_members(d: [u8]) -> Vec<Member> fails { Broken } {
 
 fn Member.open(m: Member, d: [u8]) -> Vec<u8> fails { Broken } {
     if m.method == 0 { return d[m.at..m.at + m.size].to_vec() }
-    if m.method != 8 || m.whole > ZIP_LIMIT { fail broken("") }
+    if m.method != 8 || m.whole > ZIP_LIMIT { fail unread("the archive has a file packed in a way that is not known, or too large") }
     let out: Vec<u8> = Vec.with_capacity(m.whole)
-    let _ = std.compress.deflate.inflate_into(d[m.at..m.at + m.size], std.compress.deflate.Options { max_out: m.whole }, mut out) catch { _ => fail broken("") }
-    if out.len() != m.whole { fail broken("") }
+    let _ = std.compress.deflate.inflate_into(d[m.at..m.at + m.size], std.compress.deflate.Options { max_out: m.whole }, mut out) catch { _ => fail unread("a file in the archive is damaged") }
+    if out.len() != m.whole { fail unread("a file in the archive is damaged") }
     out
 }
 

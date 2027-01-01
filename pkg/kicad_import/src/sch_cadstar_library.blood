@@ -462,7 +462,7 @@ fn cad_halted(d: [u8], at: u64, what: str) -> str fails { Broken } {
     for i in 0..at { if d[i] == '\n' { line += 1; start = i + 1 } }
     let end = start
     while end < d.len() && d[end] != '\n' && !(d[end] == '\r' && end + 1 < d.len() && d[end + 1] == '\n') { end += 1 }
-    let shown = std.text.from_utf8_slice(d[start..end]) ?? fail broken("")
+    let shown = std.text.from_utf8_slice(d[start..end]) ?? fail unread("it is not UTF-8")
     let mark = ""
     for _ in start..at { mark.push(" ") }
     "Error at line $line, column ${at - start + 1}\n$shown\n$mark^\n$what"
@@ -597,13 +597,13 @@ fn cad_hide_pins(p: CadLibPart, mut s: CadLibSym) {
 }
 
 /// The symbols of a parts library by name, drawn with the schematic archive `archive` at `beside`.
-/// A failure without words is something only KiCad reads.
+/// What `unread` fails with is left to KiCad where there is one.
 pub fn read_cadstar_parts(d: [u8], archive: [u8], beside: str, mut talk: LibraryTalk) -> Vec<(str, str)> fails { Broken } {
     let a = parse_cadstar_scm(archive, beside)?
     if !is_cadstar_parts(d) { fail broken("File does not appear to be a CADSTAR parts Library file") }
     let o = CadPartsReader { d: d.to_vec() }
     if (try o.whole_file()) is .Err(b) {
-        let bar = b.what.find("|") ?? fail broken("")
+        let bar = b.what.find("|") ?? fail b
         talk.lines.push((cad_halted(d, lead_int(b.what[0..bar].clone()).to_u64(), b.what[bar + 1..b.what.len()])?, 2))
     }
     let ids = a.symdef_order.clone()

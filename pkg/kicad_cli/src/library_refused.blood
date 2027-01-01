@@ -7,9 +7,33 @@ fn library_ending(end: str) -> bool {
     ["schlib", "intlib", "pcblib", "lbr", "json", "zip", "elibz", "elibz2", "epro", "lib", "dcm", "olb", "asc", "txt", "sch", "lia", "cpa", "csa", "psl", "ssl", "cml", "prj", "mod", "emp", "pcb", "fp", "lmk", "kicad_dbl", "kicad_httplib", "kicad_sym"].any({ e => end == e })
 }
 
-/// How a library of some program starts, or words that are in every one of its kind.
-fn library_marked(low: str) -> bool {
-    ["pk", "<eagle", "accel_ascii", "*pads", "eeschema", "cadstar", "{", "|", "lib_table", "pcbnew", "element", "#"].any({ m => low.contains(m) })
+/// Endings that only the readers of the other side open: of symbols when footprints are asked for, of footprints when symbols are.
+fn other_side(end: str, symbols: bool) -> bool {
+    if symbols { ["pcblib", "mod", "emp", "fp", "lmk", "psl"].any({ e => end == e }) }
+    else { ["schlib", "lib", "dcm", "olb", "sch", "csa", "ssl", "cml", "prj", "kicad_dbl", "kicad_httplib"].any({ e => end == e }) }
+}
+
+/// Whether the file is a table of libraries, which is one to both sides, though neither converts it.
+fn library_table(data: [u8]) -> bool {
+    let text = std.text.from_utf8_slice(data[0..data.len()]) ?? return false
+    if !text.contains("lib_table") { return false }
+    let whole = kicad_sexpr.tree(text) catch { _ => return false }
+    whole.head().ends_with("_lib_table")
+}
+
+priv fn table_file(path: str) -> bool needs { std.sys.Fs } { library_table(std.sys.Fs.read(path) catch { _ => return false }) }
+
+/// Words of which a text with the ending `end` has one if it is a library: of the program whose ending it is, where one alone has it.
+fn library_marked(end: str, low: str) -> bool {
+    let words: [str] = match end {
+        "lbr" => ["<eagle"], "asc" | "txt" => ["*pads", "accel_ascii", "allegro"], "json" => ["{"], "lib" => ["cadstar", "#"], "cpa" | "csa" => ["cadstar"],
+        "lia" => ["accel_ascii"], "mod" | "emp" => ["pcbnew"], "fp" => ["element"], "zip" | "elibz" | "elibz2" | "epro" => ["pk"],
+        // What these hold is no text.
+        "schlib" | "pcblib" | "intlib" | "olb" | "psl" | "ssl" | "cml" | "lmk" | "dcm" => [],
+        "kicad_sym" => ["kicad_symbol_lib"], "pcb" => ["accel_ascii", "element", "pcbnew"],
+        _ => ["pk", "<eagle", "accel_ascii", "*pads", "eeschema", "cadstar", "{", "|", "lib_table", "pcbnew", "element", "#"],
+    }
+    words.any({ m => low.contains(m) })
 }
 
 priv fn ending(path: str) -> str {
@@ -30,7 +54,7 @@ fn no_reader(end: str, data: [u8]) -> bool {
     // KiCad's own files, by whatever name.
     if ["(kicad_pcb", "(kicad_sch", "(kicad_symbol_lib", "(footprint", "(module"].any({ h => plain.starts_with(h) }) { return !plain.contains("<eagle") && !plain.contains("*PADS") }
     let low = plain.lower()
-    !library_marked(low)
+    !library_marked(end, low)
 }
 
 priv fn is_folder(path: str) -> bool needs { std.sys.Fs } {
@@ -55,6 +79,7 @@ priv fn say_looking(path: str, symbols: bool) needs { std.sys.Fs, std.sys.Stdio,
     }
     if end != "elibz2" && (symbols || end != "zip") { return }
     let data = std.sys.Fs.read(path) catch { _ => return }
+    if library_table(data) { return }
     let zip = kicad_import.Zip.new(as_shown(path))
     if end == "zip" { let _ = kicad_import.look_for_easy_board(path, data, mut zip) }
     else { let _ = kicad_import.is_easyeda_pro3_library(data, if symbols { "SYMBOL" } else { "FOOTPRINT" }, mut zip) catch { _ => false } }
@@ -80,7 +105,7 @@ priv fn no_symbols_in(input: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std
     else {
         let data = std.sys.Fs.read(path) catch { _ => return false }
         // Only footprints are in CADSTAR's archives.
-        if end != "elibz2" && end != "cpa" && !no_reader(end, data) && !(kicad_import.is_accel(data) && (!library_ending(end) || end == "pcb" || end == "lia")) { return false }
+        if end != "elibz2" && end != "cpa" && !other_side(end, true) && !no_reader(end, data) && !(kicad_import.is_accel(data) && (!library_ending(end) || end == "pcb" || end == "lia")) { return false }
     }
     say_looking(path, true)
     kicad_cli.paths.console_error("Unrecognized library type")
@@ -100,7 +125,7 @@ priv fn no_footprints_in(path: str, output: str) -> bool needs { std.sys.Fs, std
     else {
         let data = std.sys.Fs.read(path) catch { _ => return false }
         // P-CAD's texts hold symbols only.
-        if end != "elibz2" && !no_reader(end, data) && (library_ending(end) && end != "lia" || !kicad_import.is_accel(data)) { return false }
+        if end != "elibz2" && !other_side(end, false) && !no_reader(end, data) && (library_ending(end) && end != "lia" || !kicad_import.is_accel(data)) { return false }
     }
     say_looking(path, false)
     // These endings are enough for KiCad to start converting, whatever is inside.

@@ -76,10 +76,10 @@ test "a bitmap in a symbol becomes one area for each color that touches" {
     let all = areas_of_file("image/png", data.clone(), pt(100, 200), 300, 50)?
     assert all.len() == 2
     assert all[0].pretty().contains("(color 224 0 0 0.8784313725)") && all[1].pretty().contains("(color 0 0 224 0.5019607843)")
-    let spots = (all[1].find("pts") ?? fail broken("")).items()
+    let spots = (all[1].find("pts") ?? fail unread("an area in it cannot be drawn")).items()
     assert spots.len() == 5
     for p in spots { if p.is("xy") { assert p.arg(0) is "0.03" | "0.04" } }
-    assert (all[0].find("stroke") ?? fail broken("")).value("width", 0) == "-0.0001"
+    assert (all[0].find("stroke") ?? fail unread("an area in it cannot be drawn")).value("width", 0) == "-0.0001"
 }
 
 test "a picture under a wrong name or of a kind that has none is not drawn" {
@@ -109,6 +109,6 @@ test "a mirrored picture is written anew, a turned one keeps its file" {
     let (same, turned) = es_posed(file.clone(), [.Turn(1, pt(0, 0))])?
     assert same == file && turned == 270
     let (other, _) = es_posed(file.clone(), [.Mirror(true, false)])?
-    let k = kicad_plot.read_loose(other) ?? fail broken("")
+    let k = kicad_plot.read_loose(other) ?? fail unread("an area in it cannot be drawn")
     assert k.k.rgb == [0, 0, 255, 255, 0, 0]
 }

@@ -6,7 +6,7 @@ namespace kicad_import
 fn ora_xy(x: i64, y: i64) -> str { "${ora_dbu_mm(x)} ${ora_dbu_mm(y)}" }
 
 fn SchSheet.ora_add(mut sh: SchSheet, s: str) fails { Broken } {
-    let t = kicad_sexpr.tree(s) catch { _ => fail broken("") }
+    let t = kicad_sexpr.tree(s) catch { _ => fail unread("text in it cannot be written to a KiCad file") }
     sh.items.push(move t)
 }
 
@@ -24,7 +24,7 @@ fn ora_axis(vertical: bool, a: i64, b: i64) -> str {
 }
 
 fn SchSheet.ora_grid(mut sh: SchSheet, vertical: bool, extent: i64, cross: i64, band: i64, count: u64, letters: bool, ascending: bool) fails { Broken } {
-    if count > 1024 { fail broken("") }
+    if count > 1024 { fail unread("a sheet has too many grid references") }
     for i in 0..count {
         let a = nearest(extent.to_f64() * i.to_f64() / count.to_f64())
         let b = nearest(extent.to_f64() * (i + 1).to_f64() / count.to_f64())
@@ -49,7 +49,7 @@ fn SchSheet.ora_frame_settings(mut sh: SchSheet, s: OraPageSettings) fails { Bro
     let factor = if s.is_metric { 1000i64 } else { 25400i64 }
     let width = s.width.to_i64() * factor
     let height = s.height.to_i64() * factor
-    if width <= 0 || height <= 0 || width > 2147483647 || height > 2147483647 { fail broken("") }
+    if width <= 0 || height <= 0 || width > 2147483647 || height > 2147483647 { fail unread("a picture in it cannot be read") }
     sh.ora_add("(paper \"User\" ${mm(width)} ${mm(height)})")?
     if !s.grid_ref_printed && !s.border_printed { return }
     let w = nearest(width.to_f64() / 254000.0)
@@ -491,7 +491,7 @@ fn ora_emit_page_prim(mut pens: OraPens, lib: OraLib, prim: OraPrim, color: i64,
         }
         let known = ora_lower(face)
         // KiCad moves these by where its own drawing of the letters begins.
-        if known == "elephant" { fail broken("") }
+        if known == "elephant" { fail unread("a text has a font that cannot be measured") }
         // Two fonts of signs: KiCad takes the sign itself, in Arial.
         if known == "greekc" || known == "commercialpi bt" {
             ptext = if known == "greekc" { ptext.replace("m", "µ") } else { ptext.replace("b", "®") }
@@ -536,7 +536,7 @@ fn ora_emit_page_prim(mut pens: OraPens, lib: OraLib, prim: OraPrim, color: i64,
 
 fn OraState.place_instance(mut st: OraState, mut pens: OraPens, page: str, inst: OraPlacedInst, scope: OraOccScope, implied: Set<u64>, at: u64, room: str, mut sh: SchSheet) fails { Broken } {
     let (libname, unit_no) = st.lib_for_instance(inst, scope, implied, true)?
-    let entry = st.entries.lookup(libname) ?? fail broken("")
+    let entry = st.entries.lookup(libname) ?? fail unread("a library that it needs cannot be read")
     let uinfo = entry.units[unit_no - 1]
     let (has_def, sdef) = ora_get_sym_def(st.syms, uinfo.sym_name, uinfo.sym_variant)
     let bb = if has_def && sdef.bbox.valid { sdef.bbox } else { OraBBox {} }
@@ -878,7 +878,7 @@ fn ora_fmt_dp_prop(lib: OraLib, inst_x: i64, inst_y: i64, ori: i64, flips_xy: bo
 }
 
 fn SchSheet.ora_frame(mut sh: SchSheet, settings: [u8]) fails { Broken } {
-    if settings.len() != 156 { fail broken("") }
+    if settings.len() != 156 { fail unread("the settings of a sheet have another size") }
     let r = ora_reader(settings.to_vec())
     let s = r.ora_page_settings()?
     sh.ora_frame_settings(s)?
@@ -1014,9 +1014,9 @@ fn ora_sheet_name(mut used: Set<str>, name: str) -> str {
 
 /// `told` gets what was said about a design that cannot be brought over in the end.
 pub fn read_orcad(move data: Vec<u8>, leaf: str, places: kicad_plot.FontPlaces, mut told: Vec<str>) -> SchDesign needs { std.sys.Fs } fails { Broken } {
-    let c = open_compound(move data) catch { _ => fail broken("") }
-    if !ora_library(c) { fail broken("") }
-    let lib_bytes = c.stream("Library") ?? fail broken("")
+    let c = open_compound(move data) catch { _ => fail unread("a library that it needs cannot be read") }
+    if !ora_library(c) { fail unread("a library that it needs cannot be read") }
+    let lib_bytes = c.stream("Library") ?? fail unread("a library that it needs cannot be read")
     let lib = ora_parse_library(move lib_bytes)?
     let syms: Map<str, OraSymDef> = Map.new()
     let pkgs: Map<str, OraPackage> = Map.new()

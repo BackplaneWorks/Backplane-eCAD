@@ -22,7 +22,7 @@ fn pro_json(text: str, place: str) -> std.json.Value fails { Broken } {
     // A byte order mark in front is fine.
     let raw = std.bytes.of_str(text)
     let from: u64 = if text.starts_with("\u{feff}") { 3 } else { 0 }
-    std.json.Value.parse(std.text.from_utf8_slice(raw[from..raw.len()]) ?? "") catch { _ => fail broken("") }
+    std.json.Value.parse(std.text.from_utf8_slice(raw[from..raw.len()]) ?? "") catch { _ => fail unread("data in it is no JSON") }
 }
 
 fn cell(r: std.json.Value, i: u64) -> std.json.Value fails { Broken } {
@@ -172,7 +172,7 @@ fn pro_project(whole: std.json.Value) -> Project fails { Broken } {
     if p.whole.get_view("devices") is .Some(all) {
         if !(all is .Object { .. }) { p.wrong = pro_bad_type("object", all.to_owned()).what; return p }
         for id in sorted_keys(all) {
-            let one = all.get_view(id) ?? fail broken("")
+            let one = all.get_view(id) ?? fail unread("it names an item that it does not have")
             for names in [["desc", "description"], ["display_title", "title"]] {
                 let v = one.get_view(names[0]) ?? one.get_view(names[1]) ?? continue
                 if p.wrong.is_empty() && v.as_str() is .None { p.wrong = pro_bad_type("string", v.to_owned()).what }
@@ -567,7 +567,7 @@ fn read_blobs(data: [u8], mut blobs: Map<str, str>) fails { Broken } {
     }
 }
 
-/// A board of the professional edition's second version. A failure without words is something only KiCad reads.
+/// A board of the professional edition's second version. What `unread` fails with is left to KiCad where there is one.
 pub fn read_easyeda_pro(name: str, data: [u8]) -> Board fails { Broken } {
     let reached = Board.new()
     let zip = Zip.new(name)

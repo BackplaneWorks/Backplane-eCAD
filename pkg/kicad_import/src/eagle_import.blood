@@ -15,7 +15,7 @@ pub fn is_eagle(text: str) -> bool {
     text[from..text.len()].contains("<eagle")
 }
 
-/// A board from Eagle's document. A failure without words is something only KiCad reads.
+/// A board from Eagle's document. What `unread` fails with is left to KiCad where there is one.
 pub fn read_eagle(doc: Tag, map: Vec<(str, str)> = []) -> Board fails { Broken } {
     let e = Eagle { board: Board.new(), rules: EagleRules {}, names: Map.new(), copper: Map.new(), to: Map.new(), classes: Map.new(), class_idx: Map.new(), pads: Map.new(), words: Map.new(), kinds: Map.new() }
     for m in map { e.board.given.insert(m.0.clone(), m.1.clone()) }

@@ -59,7 +59,7 @@ fn AltState.read_all(mut a: AltState) -> Vec<AltRoot> needs { std.sys.Fs } fails
     for o in order { board.steps.push(AltStep { sort: ALT_BOXES, what: o.1, gone: true }) }
     let out: Vec<AltRoot> = []
     for k in board.in_order(ALT_BOXES) { out.push(read[k].1.clone()) }
-    if out.is_empty() { fail broken("") }
+    if out.is_empty() { fail unread("each of its sheets is below another one") }
     a.now = 0
     a.sort_pages(mut out)?
     a.pages[0].file = "${a.stem}.kicad_sch"

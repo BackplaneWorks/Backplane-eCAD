@@ -38,7 +38,7 @@ struct GsLoadedSym {
 
 fn gs_xy(p: kicad_plot.P) -> str { "${sch_mm(p.x)} ${sch_mm(p.y)}" }
 fn gs_tree(s: str) -> kicad_sexpr.Tree fails { Broken } {
-    kicad_sexpr.tree(s) catch { _ => fail broken("") }
+    kicad_sexpr.tree(s) catch { _ => fail unread("text in it cannot be written to a KiCad file") }
 }
 
 fn gs_bars(s: str) -> str {
@@ -98,7 +98,7 @@ fn gs_long(w: str) -> (Option<i64>, bool) {
 /// The number in a word, or `other`. KiCad's lengths go round in a circle beyond some millions of mils: those are left to it.
 fn gs_num(w: str, other: i64) -> i64 fails { Broken } {
     let v = gs_long(w).0 ?? other
-    if v < -8000000 || v > 8000000 { fail broken("") }
+    if v < -8000000 || v > 8000000 { fail unread("a number in it is too large") }
     v
 }
 
@@ -126,7 +126,7 @@ fn gs_right(s: str) -> str {
 
 /// The letters of a file as wxTextFile takes them: UTF-8, or else a letter a byte.
 fn gs_text(data: [u8]) -> str fails { Broken } {
-    if data.any({ c => c == 0 }) || (data.len() > 1 && ((data[0] == 0xff && data[1] == 0xfe) || (data[0] == 0xfe && data[1] == 0xff))) { fail broken("") }
+    if data.any({ c => c == 0 }) || (data.len() > 1 && ((data[0] == 0xff && data[1] == 0xfe) || (data[0] == 0xfe && data[1] == 0xff))) { fail unread("it has zero bytes, or is UTF-16") }
     let from: u64 = if data.len() > 2 && data[0] == 0xef && data[1] == 0xbb && data[2] == 0xbf { 3 } else { 0 }
     if (try std.text.from_utf8_slice(data[from..data.len()])).ok() is .Some(t) { t.clone() } else { narrow(data) }
 }
@@ -180,7 +180,7 @@ fn gs_path(words: [str], corner: (i64, i64)) -> Vec<GsStep> fails { Broken } {
             let w = gs_whole(words[i])
             i += 1
             let .Some(n) = w else { break }
-            if n < -8000000 || n > 8000000 { fail broken("") }
+            if n < -8000000 || n > 8000000 { fail unread("a number in it is too large") }
             v.push(n)
         }
         if v.len() < need { continue }
@@ -301,7 +301,7 @@ fn gs_top(lines: [str]) -> i64 fails { Broken } {
                 for w in lines[i].replace(",", " ").replace("\t", " ").split(" ") {
                     if w.len() == 1 && ((w.byte(0) >= 'a' && w.byte(0) <= 'z') || (w.byte(0) >= 'A' && w.byte(0) <= 'Z')) { up = false; continue }
                     let .Some(v) = gs_whole(w) else { continue }
-                    if v > 8000000 { fail broken("") }
+                    if v > 8000000 { fail unread("a number in it is too large") }
                     if up { top = std.num.max(top, v) }
                     up = !up
                 }
@@ -320,7 +320,7 @@ fn gs_top(lines: [str]) -> i64 fails { Broken } {
             let count = gs_count(line, 9)?
             if count < 0 {
                 // KiCad goes back so far and reads the same for ever, or looks before the first line and stops there.
-                if i.to_i64() + count >= 0 { fail broken("") }
+                if i.to_i64() + count >= 0 { fail unread("a text has less than no lines") }
                 break
             }
             i += count.to_u64()
@@ -689,9 +689,9 @@ fn GsShelf.load(mut g: GsShelf, basename: str, mut d: SchDesign) -> GsLoadedSym 
             d.said.push("Error: can't open file '' (error 2: No such file or directory)")
         } else {
             let files = from.split("\n")
-            let raw = std.sys.Fs.read(files[0]) catch { _ => fail broken("") }
+            let raw = std.sys.Fs.read(files[0]) catch { _ => fail unread("a file that it needs cannot be read") }
             // Different symbols of one name, and nothing says which KiCad takes.
-            for other in files { if (std.sys.Fs.read(other) catch { _ => fail broken("") }) != raw { fail broken("") } }
+            for other in files { if (std.sys.Fs.read(other) catch { _ => fail unread("a file that it needs cannot be read") }) != raw { fail unread("a file that it needs cannot be read") } }
             if gs_load_sym_text(gs_strip_sym_ext(basename), gs_text(raw)?)? is .Some(loaded) {
                 if loaded.net_attr.is_empty() { loaded.net_attr = gs_builtin_net(basename) }
                 g.facts.insert(basename.clone(), (loaded.symversion.clone(), loaded.net_attr.clone()))
@@ -807,7 +807,7 @@ fn GsSheet.place(mut s: GsSheet, c: GsComp, path: str, stack: Set<str>, mut g: G
         g.read.insert(c.basename.clone(), own.clone())
         own
     } else {
-        if path.is_empty() { fail broken("") }
+        if path.is_empty() { fail unread("a symbol in it has no file") }
         g.load(c.basename, mut d)?
     }
     let (version, net) = g.facts.lookup(c.basename) ?? ("", "")
@@ -937,9 +937,9 @@ fn GsSheet.draw(mut s: GsSheet, row: GsRow) fails { Broken } {
     let b = pt(n[3] * 254, (top - n[4]) * 254)
     if k == "G" {
         let raw = row.data.clone()
-        let f = pb_facts(raw, row.alone) ?? fail broken("")
-        if f.0 <= 0 || f.1 <= 0 { fail broken("") }
-        if n[6] != 0 { raw = kicad_plot.picture_file(kicad_plot.turned_over(kicad_plot.read_loose(raw, row.alone) ?? fail broken(""), true, false)) }
+        let f = pb_facts(raw, row.alone) ?? fail unread("a picture in it cannot be read")
+        if f.0 <= 0 || f.1 <= 0 { fail unread("a picture in it cannot be read") }
+        if n[6] != 0 { raw = kicad_plot.picture_file(kicad_plot.turned_over(kicad_plot.read_loose(raw, row.alone) ?? fail unread("a picture in it cannot be read"), true, false)) }
         let wide = nearest(f.0.to_f64() * (254000.0 / f.2.to_f64()))
         let tall = nearest(f.1.to_f64() * (254000.0 / f.2.to_f64()))
         let by = (n[3] * 254).to_f64() / wide.to_f64()
@@ -1103,7 +1103,7 @@ fn gs_read_sheet(path: str, lines: [str], paths: Map<str, str>, stack: Set<str>,
     let up = stack.clone()
     up.insert(path.clone())
     for (name, full) in s.below {
-        let raw = std.sys.Fs.read(full) catch { _ => fail broken("") }
+        let raw = std.sys.Fs.read(full) catch { _ => fail unread("a file that it needs cannot be read") }
         let below = gs_lines(gs_text(raw)?)
         let why = ""
         if below.is_empty() { why = "File '$full' is empty." }

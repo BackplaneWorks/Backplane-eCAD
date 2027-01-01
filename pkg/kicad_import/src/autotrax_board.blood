@@ -182,7 +182,7 @@ fn TraxBoard.join(mut o: TraxBoard, pins: [(str, str)], first: u64) {
     }
 }
 
-/// The board in an Autotrax or Easytrax file. An empty reason leaves the file to KiCad.
+/// The board in an Autotrax or Easytrax file. What `unread` fails with is left to KiCad where there is one.
 pub fn read_autotrax(d: [u8]) -> Board fails { Broken } {
     let t = read_trax(d)?
     let o = TraxBoard { b: Board.new() }

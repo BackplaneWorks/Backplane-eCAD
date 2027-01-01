@@ -72,7 +72,7 @@ fn quoted_word(d: [u8], at: u64, line: u64 = 1, line_start: u64 = 0, source: str
         let col = (at - line_start) + out.len() + (if i < d.len() && d[i] == '\n' { 1 } else { 0 }) + 1
         fail broken("Unterminated delimited string in '$source', line $line, offset $col.")
     }
-    fail broken("")
+    fail unread("a text in it does not end")
 }
 
 /// The lists of a file.

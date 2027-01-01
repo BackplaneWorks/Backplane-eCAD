@@ -164,7 +164,7 @@ fn epc_map(ox: i64, oy: i64, x: i64, y: i64) -> kicad_plot.P fails { Broken } {
 fn EpcSheet.put(s: EpcSheet, x: i64, y: i64) -> kicad_plot.P fails { Broken } { epc_map(s.ox, s.oy, x, y)? }
 
 fn EpcSheet.add(mut s: EpcSheet, text: str) fails { Broken } {
-    let t = kicad_sexpr.tree(text) catch { _ => fail broken("") }
+    let t = kicad_sexpr.tree(text) catch { _ => fail unread("text in it cannot be written to a KiCad file") }
     s.items.push(move t)
 }
 
@@ -737,7 +737,7 @@ fn EpcJob.symbols(mut j: EpcJob, mut s: EpcSheet) fails { Broken } {
             // It is written into the sheet, where a word ends at its first zero.
             key = "${epc_said(id)}#${j.known.len()}"
             j.known.insert("$id\n$text", key.clone())
-            j.out.looks.insert(key.clone(), kicad_sexpr.tree(text) catch { _ => fail broken("") })
+            j.out.looks.insert(key.clone(), kicad_sexpr.tree(text) catch { _ => fail unread("text in it cannot be written to a KiCad file") })
         }
 
         let value = if power { net_name.clone() } else { "" }
@@ -1232,7 +1232,7 @@ fn epc_bus_name(name: str, far: Option<bool>) -> str fails { Broken } {
     for c in name.chars() {
         let u = c.to_u64()
         // What counts as a letter beyond ASCII is for the computer's language to say.
-        if u >= 0x80 && far is .None { fail broken("") }
+        if u >= 0x80 && far is .None { fail unread("it has a letter that is not known") }
         put_letter(mut out, if epc_letter(u, far ?? false) { u } else { 0x5f })
     }
     out.into_str_lossy()

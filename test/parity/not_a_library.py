@@ -18,6 +18,10 @@ TEXTS = {
     "empty": b"",
     "short": b"hi\n",
     "words": b"hello there\nthis is no library\n",
+    "table": b'(sym_lib_table\n  (version 7)\n  (lib (name "a")(type "KiCad")(uri "a.kicad_sym")(options "")(descr ""))\n)\n',
+    "old": b"EESchema-LIBRARY Version 2.4\n#encoding utf-8\n#\n#End Library\n",
+    "eagle": b'<?xml version="1.0" encoding="utf-8"?>\n<!DOCTYPE eagle SYSTEM "eagle.dtd">\n<eagle version="6.5.0">\n<drawing><layers/><library/></drawing>\n</eagle>\n',
+    "torn": b'<?xml version="1.0" encoding="utf-8"?>\n<!DOCTYPE eagle SYSTEM "eagle.dtd">\n<eagle version="6.5.0">\n<drawing><layers><library/></drawing>\n</eagle>\n',
     "board": b'(kicad_pcb (version 20241229) (generator "pcbnew") (generator_version "9.0") (layers (0 "F.Cu" signal) (2 "B.Cu" signal)))\n',
     "sheet": b'(kicad_sch (version 20250114) (generator "eeschema") (generator_version "9.0") (uuid "00000000-0000-4000-8000-000000000001") (paper "A4") (lib_symbols))\n',
 }

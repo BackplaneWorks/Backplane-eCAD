@@ -788,13 +788,12 @@ fn PcadBoard.make(mut o: PcadBoard, p: PcadThing) {
     }
 }
 
-/// The board in a P-CAD file, with what KiCad tells before it gives up in `told`. An empty reason leaves the file to KiCad.
+/// The board in a P-CAD file, with what KiCad tells before it gives up in `told`. What `unread` fails with is left to KiCad where there is one.
 pub fn read_pcad(data: [u8], file: str, mut told: Vec<Note>) -> Board fails { Broken } {
     let t = read_pcad_tree(data, file)?
     let o = PcadBoard { t: move t, b: Board.new(), layers: Map.new(), lost: Set.new(), nets: Set.new(), codes: Map.new(), pads: Map.new(), vias: Map.new(), looks: Map.new(), patterns: Map.new(), more_patterns: Map.new(), comps: Map.new(), placed: Map.new() }
     o.b.pro.omit_meta_filename = true
     o.read() catch { Broken { what } => {
-        if what.is_empty() { fail broken("") }
         for n in o.b.notes { told.push(n.clone()) }
         fail broken(what)
     } }
