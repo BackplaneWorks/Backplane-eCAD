@@ -7,10 +7,14 @@ struct ShapedLine { row: LetterRow, plan: ShapePlan, by_boxes: bool, pull_back: 
 
 fn Letter.is_mute(s: Letter) -> bool { s.mute && s.props & WAS_CHANGED == 0 }
 
+/// A width as HarfBuzz has it from FreeType: with 16 bits behind the point in 32 bits. From 32,768 pixels on it is what the processor
+/// makes of a number that is too large: ARM's the highest, the others' the lowest.
+fn width_told(wide: i64) -> i64 { if wide < 2097152 { wide } else if std.os.macos() { 2097151 } else { -2097152 } }
+
 /// The advance of a letter in 26.6 pixels.
 fn FontFile.step_of(f: FontFile, g: u64, asked: i64, loose: bool) -> i64 {
     if g >= f.glyphs { return 0 }
-    if f.moves_widths() && !loose { f.named_advance(g, asked) } else { single_of(single_of(mul_div(f.width_of(g).0, asked, 64)) + 512) >> 10 }
+    if f.moves_widths() && !loose { f.named_advance(g, asked) } else { width_told(single_of(single_of(mul_div(f.width_of(g).0, asked, 64)) + 512) >> 10) }
 }
 
 /// Marks what belongs to the letter before: accents, skin colours, the second of a flag, what a joiner adds.
@@ -268,4 +272,9 @@ fn ShapedLine.cells(mut s: ShapedLine, f: FontFile, boxes: Map<u64, LetterBox>, 
     let out: Vec<Cell> = []
     for c in s.row.at { out.push(Cell { g: c.g, wide: c.wide, tall: c.up, from: c.from, right: c.right }) }
     out
+}
+
+test "a letter wider than 32767 pixels has the width that the processor makes of it" {
+    let far: i64 = if std.os.macos() { 2097151 } else { -2097152 }
+    assert width_told(0) == 0 && width_told(2097151) == 2097151 && width_told(2097152) == far && width_told(4194304) == far
 }

@@ -4,10 +4,10 @@ namespace kicad_plot
 /// A font at some size, and the letters drawn with it so far.
 pub struct FreeFont { s: SizedFont, drawn: Map<u64, Outline> }
 
-/// A letter of a line: how far the pen goes on after it and how much higher it sits, in 64ths of a pixel, and the first
-/// character it stands for.
+/// A letter of a line: how far the pen goes on after it and how much further right and higher it sits, in 64ths of a pixel, and the
+/// first character it stands for.
 @derive(Copy)
-pub struct FreeLetter { pub g: u64, pub wide: i64, pub tall: i64, pub from: u64 }
+pub struct FreeLetter { pub g: u64, pub wide: i64, pub right: i64, pub tall: i64, pub from: u64 }
 
 /// Reads a font file. It has no useful size yet.
 pub fn FreeFont.read(move d: Vec<u8>) -> FreeFont fails { Unsupported } { FreeFont { s: size_font(move d, 768)?, drawn: Map.new() } }
@@ -47,32 +47,11 @@ pub fn FreeFont.size(mut f: FreeFont, tall: i64) {
     f.s.bare = false
 }
 
-/// A width as HarfBuzz has it from FreeType: with 16 bits behind the point in 32 bits. From 32,768 pixels on it is what the processor
-/// makes of a number that is too large: ARM's the highest, the others' the lowest.
-fn width_told(wide: i64) -> i64 { if wide < 2097152 { wide } else if std.os.macos() { 2097151 } else { -2097152 } }
-
-/// The letters for a line of characters. When `apart`, the usual ligatures are left out.
-pub fn FreeFont.line(f: FreeFont, text: [u64], apart: bool) -> Vec<FreeLetter> fails { Unsupported } {
-    // HarfBuzz joins letters across characters that only tell how to write, and leaves a blank without a width for each of those.
-    let (seen, places, mute): (Vec<u64>, Vec<u64>, Vec<u64>) = ([], [], [])
-    for i in 0..text.len() { if unseen(text[i]) { mute.push(i) } else { seen.push(text[i]); places.push(i) } }
-    let (out, next, blank): (Vec<FreeLetter>, u64, u64) = ([], 0, f.s.f.glyph_of(32))
-    if !seen.is_empty() {
-        for c in f.s.f.shape_chars(seen, f.s.asked, (f.s.asked * f.s.f.upem + 32768) >> 16, "", false, apart)? {
-            let from = places[c.from]
-            while next < mute.len() && mute[next] < from { if blank > 0 { out.push(FreeLetter { g: blank, wide: 0, tall: 0, from: mute[next] }) }; next += 1 }
-            let own = mul_fix(f.s.f.width_of(c.g).0, f.s.asked)
-            out.push(FreeLetter { g: c.g, wide: if c.wide == 0 { 0 } else { c.wide - own + width_told(own) }, tall: c.tall, from })
-        }
-    }
-    while next < mute.len() { if blank > 0 { out.push(FreeLetter { g: blank, wide: 0, tall: 0, from: mute[next] }) }; next += 1 }
+/// The letters for a line of characters, from left to right. When `apart`, the usual ligatures are left out.
+pub fn FreeFont.line(mut f: FreeFont, text: [u64], apart: bool) -> Vec<FreeLetter> fails { Unsupported } {
+    let out: Vec<FreeLetter> = []
+    for c in f.s.shape_placed(text, apart)? { out.push(FreeLetter { g: c.g, wide: c.wide, right: c.right, tall: c.tall, from: c.from }) }
     out
-}
-
-/// Characters that HarfBuzz never shows.
-fn unseen(c: u64) -> bool {
-    c == 0xAD || c == 0x34F || c == 0x61C || c == 0x17B4 || c == 0x17B5 || c >= 0x180B && c <= 0x180E || c >= 0x200B && c <= 0x200F || c >= 0x202A && c <= 0x202E || c >= 0x2060 && c <= 0x206F
-        || c >= 0xFE00 && c <= 0xFE0F || c == 0xFEFF || c >= 0xFFF0 && c <= 0xFFF8 || c >= 0x1D173 && c <= 0x1D17A || c >= 0xE0000 && c <= 0xE0FFF
 }
 
 /// The outline of a letter in 64ths of a pixel.
@@ -105,9 +84,4 @@ pub fn FreeFont.first_chars(f: FreeFont) -> Vec<u64> {
         }
     }
     out
-}
-
-test "a letter wider than 32767 pixels has the width that the processor makes of it" {
-    let far: i64 = if std.os.macos() { 2097151 } else { -2097152 }
-    assert width_told(0) == 0 && width_told(2097151) == 2097151 && width_told(2097152) == far && width_told(4194304) == far
 }

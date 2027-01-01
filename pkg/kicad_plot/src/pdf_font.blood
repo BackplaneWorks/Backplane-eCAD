@@ -94,7 +94,9 @@ fn Pdf.file_word(mut p: Pdf, mut font: Font, word: str, at: P, w: i64, h: i64, t
     let codes = std.bytes.Bytes.new()
     for j in 0..cells.len() {
         let end = if j + 1 < cells.len() { cells[j + 1].from } else { all.len() }
-        let means: Vec<u64> = if end > cells[j].from { all.slice(cells[j].from, end) } else { [0] }
+        // In lines that run to the left, KiCad gives each letter the characters of the one after it.
+        let (first, last) = (std.num.min(cells[j].from, end), std.num.max(cells[j].from, end))
+        let means: Vec<u64> = if last > first { all.slice(first, last) } else { [0] }
         let key = "${cells[j].g}"
         for c in means { key = "$key $c" }
         let code: u64 = 0
