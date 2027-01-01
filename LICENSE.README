@@ -20,6 +20,11 @@ Clipper2 (Copyright Angus Johnson, Boost Software License 1.0)
 FreeType (The FreeType Project, FreeType License or GPL-2.0)
     pkg/kicad_plot/src/font_*.blood fit letters to the pixel grid as FreeType does.
 
+HarfBuzz 12.3.2 (Copyright Google, Inc., Behdad Esfahbod, Red Hat, Inc. and others, Old MIT licence)
+    pkg/kicad_plot/src/shape_*.blood, font_shape.blood and font_chars.blood choose and place the letters of
+    a text as HarfBuzz does, and carry its tables of characters, scripts and languages, which come from the
+    Unicode Character Database (Copyright Unicode, Inc., Unicode License). The notices are in LICENSE.HarfBuzz.
+
 Picture readers in pkg/kicad_plot/src that draw a picture as these libraries do, or carry their tables:
     libjpeg-turbo (Independent JPEG Group License and BSD 3-Clause). This software is based in part on
     the work of the Independent JPEG Group. jpeg.blood, jpeg_arith.blood
