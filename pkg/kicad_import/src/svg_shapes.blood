@@ -181,6 +181,11 @@ fn svg_then(t: [f32; 6], s: [f32; 6]) -> [f32; 6] {
 }
 
 fn svg_xform_pt(t: [f32; 6], x: f32, y: f32) -> (f32, f32) {
+    // KiCad on arm64 macOS fuses the first product with the sum.
+    // Rounding it separately can move a transformed curve by one schematic unit.
+    if std.os.macos() {
+        return (std.f32.fma(x, t[0], y * t[2]) + t[4], std.f32.fma(x, t[1], y * t[3]) + t[5])
+    }
     (x * t[0] + y * t[2] + t[4], x * t[1] + y * t[3] + t[5])
 }
 

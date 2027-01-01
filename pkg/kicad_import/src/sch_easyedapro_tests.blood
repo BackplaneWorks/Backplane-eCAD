@@ -202,6 +202,14 @@ test "easyedapro rejects non-zip and empty archives cleanly" {
     assert what == "'empty.epro2' does not appear to be a valid EasyEDA (JLCEDA) Pro v3 project. Cannot find project2.json and .epru documents."
 }
 
+test "a rotated SVG ellipse rounds the same way as the platform's KiCad" {
+    let svg = r#"<svg viewBox="0 0 1692.9 341.5"><ellipse transform="matrix(0.01063674 -0.9999 0.9999 0.01063674 1334.6039 1665.1678)" cx="1508.8" cy="158.1" rx="13.3" ry="13.3"/></svg>"#
+    let fonts = SvgFonts {}
+    let (_, pts) = svg_to_lib_symbol_shapes(svg_drawing(svg, mut fonts)?, 0.0, 0.0, 26.416, 5.08, false)?
+    let y = if std.os.macos() { 2371500i64 } else { 2371400i64 }
+    assert pts.any({ p => p.0 == 23335700 && p.1 == y })
+}
+
 test "svg_shapes parses CSS, compound path holes, ellipse transforms, and xMidYMid meet" {
     let svg = r#"<svg viewBox="0 0 200 100" width="100" height="40">
         <style>.st0{fill:#5588FF;}</style>
