@@ -7,7 +7,7 @@ namespace kicad_import
 pub struct CadNode { name: str, words: Vec<str>, kids: Vec<u64> }
 
 /// `texts` are the lists of texts that are read, in the order KiCad reads them.
-pub struct Cadstar { nodes: Vec<CadNode>, texts: Vec<u64> = [] }
+pub struct Cadstar { nodes: Vec<CadNode>, texts: Vec<u64> = [], library: bool = false }
 
 /// Whether a file is one of CADSTAR's boards, by its first words.
 pub fn is_cadstar(d: [u8]) -> bool {
@@ -301,6 +301,7 @@ fn Cadstar.take(mut c: Cadstar, g: CadGrammar, k: u64) fails { Broken } {
                 // What another header does not say stays as it was.
                 let kind = ""
                 for h in kept { if c.nodes[h].name == "HEADER" { if c.last(h, "FORMAT") is .Some(f) { kind = c.s(f, 0) } } }
+                if c.library { if kind != "LIBRARY" { fail broken("The selected file is not a valid CADSTAR library file.") }; continue }
                 if kind == "LIBRARY" { fail broken("The selected file is a CADSTAR library file (as opposed to a layout file). You can import this library by adding it to the library table.") }
                 if kind != "LAYOUT" { fail broken("The selected file is an unknown CADSTAR format so cannot be imported into KiCad.") }
             }
@@ -429,9 +430,10 @@ fn Cadstar.table(c: Cadstar, parts: [u64], name: str) -> Map<str, u64> {
     out
 }
 
-/// A board's file as lists that KiCad would read as well.
-pub fn read_cadstar_lists(d: [u8], source: str = "") -> Cadstar fails { Broken } {
+/// The file of a board, or of a `library`, as lists that KiCad would read as well.
+pub fn read_cadstar_lists(d: [u8], source: str = "", library: bool = false) -> Cadstar fails { Broken } {
     let c = read_lists(d, source)?
+    c.library = library
     c.take(cad_grammar(), 0)?
     c
 }

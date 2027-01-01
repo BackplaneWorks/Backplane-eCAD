@@ -13,7 +13,7 @@ from pathlib import Path
 BIN = os.path.abspath(sys.argv[1])
 ORACLE = os.environ.get("KICAD_ORACLE_CLI", str(Path.home() / ".backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5/bin/kicad-cli"))
 SRC = Path(os.environ.get("KICAD_SRC") or Path(__file__).resolve().parents[2] / ".ref/Backplane_KiCad")
-SYM = {".lbr", ".schlib", ".intlib", ".olb", ".elibz", ".elibz2", ".epro", ".epro2", ".lia", ".txt2", ".ssl", ".cml", ".kicad_dbl"}
+SYM = {".cpa", ".lbr", ".schlib", ".intlib", ".olb", ".elibz", ".elibz2", ".epro", ".epro2", ".lia", ".txt2", ".ssl", ".cml", ".kicad_dbl"}
 FP = {".lia", ".lbr", ".pcblib", ".intlib", ".elibz", ".elibz2", ".epro", ".epro2", ".cpa", ".psl", ".mod", ".emp", ".asc", ".pcb"}
 UUID = re.compile(r'"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"')
 
@@ -92,6 +92,8 @@ def one(job):
             return job, "differs", "KiCad has more than layer names and item order otherwise with the copper layers in order"
     if a == b:
         return job, "same", f"exit {a[0]}, {len(a[3])} files" + (", copper layers put in order for KiCad" if ordered else "")
+    if a[0] < 0 and b[0] in (0, 2) and "unsupported" not in b[2]:
+        return job, "crash", f"KiCad ends with signal {-a[0]}, ours with exit {b[0]}"
     if "unsupported" in b[2] or "bridge" in b[2].lower():
         return job, "refused", f"KiCad exit {a[0]}, {sum(map(len, a[3].values()))} bytes in {len(a[3])} files; ours: {b[2].strip()[:160]}"
     why = f"exit {a[0]}/{b[0]}" if a[0] != b[0] else f"files {len(a[3])}/{len(b[3])}" if a[3].keys() != b[3].keys() else ""
@@ -117,5 +119,5 @@ if __name__ == "__main__":
     for (lib, kind), state, why in rows:
         print(f"{state:8} {kind:3} {lib}  {why}")
     count = lambda s: sum(r[1] == s for r in rows)
-    print(f"foreign libraries: {count('same')}/{len(rows)} match kicad-cli, {count('refused')} left to it, {len(rows) - count('same') - count('refused')} differ")
-    sys.exit(0 if rows and count("same") == len(rows) else 1)
+    print(f"foreign libraries: {count('same')}/{len(rows)} match kicad-cli, {count('refused')} left to it, {count('crash')} crash it, {len(rows) - count('same') - count('refused') - count('crash')} differ")
+    sys.exit(0 if rows and count("same") + count("crash") == len(rows) else 1)

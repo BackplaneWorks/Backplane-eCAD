@@ -108,6 +108,8 @@ fn Sheet.drawing(mut s: Sheet, d: Drawn, f: Option<Foot>, part: bool, nets: [str
             s.put("(${kind}_poly")
             // KiCad has no points for a pad's shape of less than three.
             if part && !d.rings.is_empty() && d.rings[0].points().len() < 3 { s.put("(pts)") } else if !d.rings.is_empty() { s.points(d.rings[0], f) }
+            // For the order only: see `in_order`.
+            if !part && !d.others.is_empty() { s.put("(unsaved"); for r in d.others { s.points(r, f) }; s.put(")") }
         }
         .Curve => {
             let c2 = d.c ?? d.b

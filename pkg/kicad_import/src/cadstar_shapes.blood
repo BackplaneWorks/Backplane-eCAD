@@ -144,8 +144,9 @@ fn CadBoard.draw_shape(mut o: CadBoard, shape: u64, layer: i64, width: i64, pen:
         if !place.part { d.rings.push(Ring.new()); o.keep(d, place) }
         return
     }
-    // Of an outline that crosses itself KiCad writes one part only.
+    // Of an outline that crosses itself KiCad writes one part only, and sorts by the corners of all.
     d.rings.push(ring_of(whole.polys[0][0]))
+    for i in 1..whole.polys.len() { d.others.push(ring_of(whole.polys[i][0])) }
     o.keep(d, place)
 }
 

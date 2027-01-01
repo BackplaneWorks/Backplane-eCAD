@@ -321,6 +321,11 @@ priv fn easyeda_archive(path: str, wanted: str) -> bool needs { std.sys.Fs } {
     !path.lower().ends_with(".elibz2") || (kicad_import.is_easyeda_pro3_library(data, wanted) ?? true)
 }
 
+/// Whether `path` is an archive of CADSTAR's by its ending and its first words. One of a board fails later, with the folder made.
+priv fn cadstar_library(path: str) -> bool needs { std.sys.Fs } {
+    path.lower().ends_with(".cpa") && kicad_import.is_cadstar(std.sys.Fs.read(path) catch { _ => return false })
+}
+
 /// The document of an Eagle library in XML. A failure without words is something only KiCad reads.
 priv fn eagle_document(data: [u8]) -> kicad_import.Tag fails { kicad_import.Broken } {
     let text = std.text.from_utf8_slice(data[0..data.len()]) ?? fail kicad_import.Broken { what: "" }
@@ -476,6 +481,7 @@ priv fn foreign_items(move data: Vec<u8>, path: str, mut pens: kicad_import.Pens
     if [".elibz", ".epro", ".zip"].any({ e => path.ends_with(e) }) {
         for x in kicad_import.read_easyeda_pro_footprints(path, move data)? { items.push(x.clone()) }; return
     }
+    if path.ends_with(".cpa") { for x in kicad_import.read_cadstar_footprints(data, path, pens.places)? { items.push(x.clone()) }; return }
     let file = kicad_import.open_compound(move data)?
     if !path.ends_with(".intlib") { for x in kicad_import.read_altium_footprints(file, mut pens)? { items.push(x.clone()) }; return }
     for part in kicad_import.altium_parts(file, "PCBLib")? { for x in kicad_import.read_altium_footprints(part, mut pens)? { items.push(x.clone()) } }
@@ -488,7 +494,7 @@ pub fn run_footprints(args: [str], lossy: bool = false) -> u8 needs { std.sys.Fs
     let ours = holds_footprints(input)
     if !ours { say_looking(input, false) }
     if output.is_empty() && !ours { return needs_output() }
-    if altium_library(input, [".pcblib", ".intlib"]) || eagle_library(input) || easyeda_archive(input, "FOOTPRINT") { return run_foreign_footprints(input, output)? }
+    if altium_library(input, [".pcblib", ".intlib"]) || eagle_library(input) || easyeda_archive(input, "FOOTPRINT") || cadstar_library(input) { return run_foreign_footprints(input, output)? }
     let names: Vec<str> = []
     let drawing = input.lower().ends_with(".dra") && (std.sys.Fs.exists(input) ?? false)
     if !ours && !drawing && !(std.sys.Fs.exists(output) ?? false) && no_footprints_in(input, output) { return 2 }

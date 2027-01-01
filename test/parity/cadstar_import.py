@@ -3,6 +3,7 @@
 
 KiCad's own test boards, made ones for the things they do not have, and copies of all of them with a number or a word changed, a list lost or a list twice.
 KICAD_REF is KiCad's source, N the number of random and of changed files (60 each), SEED where to begin, ONLY a pattern of names, P how many run at once; SWEEP=1 adds a file for each single change to each kind of list.
+LIBRARY=1 calls every file a library and compares `fp upgrade` of it instead, by foreign_library_diff.py.
 """
 import glob, math, os, random, re, shutil, subprocess, sys
 
@@ -165,6 +166,10 @@ own = {
     'trunks': file('(TRUNK TR0 "t")(REUSEBLOCK RB0 "block" "file")(DRILLTABLE DT0 "x")'), 'boards2': file('(BOARD BD1 LC1 ' + round_shape('SOLID', 30000, 30000, 5000, box(29000, 29000, 1000, 1000)) + ')'),
     'library': file(symbols=SMALL).replace('FORMAT LAYOUT', 'FORMAT LIBRARY'), 'cut': file(TWO, SMALL)[:-40], 'extra_end': file() + ')', 'no_header': file().replace('(HEADER', '(HEADED'), 'inches': file(TWO, SMALL, units='INCH'), 'other_resolution': file().replace('HUNDREDTH MICRON', 'TENTH MICRON'),
 }
+# Outlines that cross themselves fall into parts. KiCad saves the first, and sorts by the corners of all.
+def crossed(x, y, layer, at): return ''.join(figure(at + i, outline(['SOLID', 'HATCHED HC0'][i % 2] if layer == 'TSilk' else 'SOLID', [(x + a, y + b) for a, b in ps]), 'LC0', layer) for i, ps in enumerate([[(0, 0), (4000, 3000), (4000, 0), (0, 3000)], box(5000, 0, 1000, 1000), [(7000, 0), (8000, 0), (8000, 1000)], [(0, 4000), (1000, 4000), (1000, 90000), (0, 5000)], [(5000, 4000), (9000, 6000), (5000, 6000), (9000, 4000), (7000, 7000)], box(0, 4000, 500, 500)]))
+CROSSED = symbol('S0', 'X', '', crossed(-4000, -3000, 'TSilk', 0) + crossed(-4000, -3000, 'TAssy', 10) + spot(1, 0, 0, 'rnd') + spot(2, 3000, 0, 'rnd'))
+own['crossed_parts'] = file(TWO + crossed(30000, 20000, 'TSilk', 20) + comp(3, 'R4', 'S0', 25000, 35000, 33000), CROSSED)
 own['version_7'] = file(TWO.replace('90000', '900'), SMALL, version=7)
 
 # What no CADSTAR writes: things named that are not there, two where one belongs, and lists that are no lists.
@@ -282,6 +287,15 @@ if os.environ.get('SWEEP'):
     from list_sweep import changes
     for k, s in changes({k: v for k, v in {**own, **boards}.items() if k[:4] != 'odd_'}, skip=('DISPLAY', 'DEFAULTS')): put('sweep-' + k, s)
 if not files: sys.exit('nothing to compare')
+if os.environ.get('LIBRARY'):
+    # Names with signs that a library cannot have, and one name for two parts.
+    for i, (name, sort) in enumerate([('a:b/c<d>', 'x y'), ('same', ''), ('Ж|"*?', '\\\\'), ('', ''), (' lead', 'tail '), ('.', '..')]):
+        put(f'names_{i}', re.sub(r'(\(SYMDEF \S+) "[^"]*" "[^"]*"', lambda m: m[1] + ' "' + name.replace('"', '\\"').replace('Ж', '\xe6') + f'" "{sort}"', file(TWO, SMALL)))
+    for f in files:
+        d = open(f, 'rb').read(); open(f, 'wb').write(d.replace(b'FORMAT LAYOUT', b'FORMAT LIBRARY', 1) if 'library' not in f else d)
+    bad = subprocess.run([sys.executable, HERE + '/foreign_library_diff.py', sys.argv[1], T], env=dict(os.environ, KICAD_ORACLE_CLI=sys.argv[2])).returncode
+    if not bad: shutil.rmtree(T)
+    sys.exit(bad)
 bad = subprocess.run([sys.executable, HERE + '/pads_import.py', *sys.argv[1:3], *files], env=dict(os.environ, ONLY='')).returncode
 if not bad: shutil.rmtree(T)
 sys.exit(bad)

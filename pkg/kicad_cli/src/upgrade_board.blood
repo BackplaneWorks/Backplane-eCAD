@@ -1320,6 +1320,8 @@ priv fn shape_place(t: kicad_sexpr.Tree, rank: u64, in_footprint: bool) -> str {
         corners = all.len()
         if rank == 5 && corners > 0 { start = all[0].clone(); end = all[corners - 1].clone() }
         for c in all { path.push(c) }
+        // The parts of an outline that KiCad has but does not save.
+        if t.find("unsaved") is .Some(rest) { for p in rest.parts() { if is_list(p, "pts") { for c in corner_places(p, true) { corners += 1; path.push(c) } } } }
     }
     if rank == 2 { corners = 1; path = point(t, "mid") }
     if rank > 5 && rank < 8 {
@@ -1679,7 +1681,10 @@ pub fn in_order(move items: Vec<kicad_sexpr.Tree>, in_footprint: bool) -> Vec<ki
         } else { keys.sort() }
         points.sort()
         for k in points { keys.push(k.clone()) }
-        for k in keys { out.push(taken(mut items, whole_number(k[k.len() - 9..k.len()]))) }
+        for k in keys {
+            let x = taken(mut items, whole_number(k[k.len() - 9..k.len()]))
+            out.push(if x.find("unsaved").is_some() { x.without(["unsaved"]) } else { move x })
+        }
     }
     out
 }

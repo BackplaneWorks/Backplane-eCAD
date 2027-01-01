@@ -1,0 +1,35 @@
+namespace kicad_import
+
+// The footprints of a CADSTAR library (.cpa), as `fp upgrade` has them.
+
+/// The footprints of a library. What KiCad cannot read at all fails with its words, and words of none are something only KiCad reads.
+pub fn read_cadstar_footprints(d: [u8], source: str, places: kicad_plot.FontPlaces = kicad_plot.FontPlaces {}) -> Vec<Item> fails { Broken } {
+    let c = read_cadstar_lists(d, source, true)?
+    let defs = c.assigned("LAYERDEFS")
+    // A library has no board around it, so its corner is that of the sheet.
+    let o = cad_board(move c, pt(0, 0), places)
+    o.swap_layers(defs)
+    let order = o.layer_order(defs)
+    let source = o.set_stack(order)?
+    o.set_layers(order, source, false)?
+    o.read_library()?
+    let out: Vec<Item> = []
+    let met: Set<str> = Set.new()
+    for p in o.library { if met.insert(p.foot.name.clone()) { out.push(o.b.library_item(p.foot, p.foot.name, pt(0, 0), [], true)) } }
+    out
+}
+
+test "a CADSTAR library gives its parts, and a board is none" {
+    let text = r#"(CADSTARPCB(HEADER(FORMAT LIBRARY 2 21)(RESOLUTION(METRIC HUNDREDTH MICRON)))
+(ASSIGNMENTS(LAYERDEFS(LAYERSTACK S C1 X C2)(MATERIAL M0 "Copper" ELECTRICAL(RELPERMIT(E 1 0))(LOSSTANGENT(E 0 0))(RESISTIVITY(E 175 -2)))(MATERIAL M1 "FR4" CONSTRUCTION(RELPERMIT(E 45 -1))(LOSSTANGENT(E 2 -2))(RESISTIVITY(E 0 0)))(LAYER L0 "All"(ALLLAYER))(LAYER N "None"(NOLAYER))(LAYER S "Silk"(NONELEC 1)(LASUBTYP LAYERSUBTYPE_SILKSCREEN))(LAYER C1 "Top"(ELEC 1(MAKE M0 1850)))(LAYER X "Core"(CONSTRUCTION(MAKE M1 160000)))(LAYER C2 "Bottom"(ELEC 2(MAKE M0 1850))))
+(CODEDEFS(LINECODE LC0 "l" 10000(STYLE SOLID))(PADCODE P0 "square"(SQUARE 130000)(DRILL 60000))))
+(LIBRARY(SYMDEF S0 "TWO" "wide"(PT 100000 0)(VERSION 1)(FIGURE F0 LC0 S (OPENSHAPE(PT 0 0)(PT 500000 0)))(PAD 1 (PT 0 0) P0 THRU)(PAD 2 (PT 250000 0) P0 THRU))
+ (SYMDEF S1 "NOTE" ""(PT 0 0)(VERSION 1)(FIGURE F0 LC0 N (OPENSHAPE(PT 0 0)(PT 500000 0))))))"#
+    let all = read_cadstar_footprints(std.bytes.of_str(text), "a.cpa")?
+    // What is on no layer is a drawing for documents.
+    assert all.len() == 1 && all[0].name.starts_with("TWO")
+    assert all[0].text.contains("(property \"Reference\" \"REF**\"") && all[0].text.contains("(drill 0.6)") && all[0].text.contains("(at -1 0") && all[0].text.contains("\"F.SilkS\"")
+    let why = ""
+    if (try read_cadstar_footprints(std.bytes.of_str(text.replace("FORMAT LIBRARY", "FORMAT LAYOUT")), "a.cpa")) is .Err(b) { why = b.what.clone() }
+    assert why == "The selected file is not a valid CADSTAR library file."
+}

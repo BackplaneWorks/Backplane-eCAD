@@ -316,14 +316,36 @@ fn CadBoard.lock_groups(mut o: CadBoard) {
 
 /// A board of CADSTAR's. `map` says where layers are to go; `told` gets what KiCad says before it gives up.
 /// `told` and `said` are the notes and what KiCad says of fonts, for a board that cannot be read.
-pub fn read_cadstar(d: [u8], map: Vec<(str, str)>, mut told: Vec<str>, mut said: Vec<str>, source: str = "", places: kicad_plot.FontPlaces = kicad_plot.FontPlaces {}, name_layers: bool = false) -> Board needs { std.sys.Fs } fails { Broken } {
-    let c = read_cadstar_lists(d, source)?
-    let assigned = c.all(0, "ASSIGNMENTS")
-    let (defs, codes, tech): (Vec<u64>, Vec<u64>, Vec<u64>) = ([], [], [])
-    for a in assigned { for k in c.all(a, "LAYERDEFS") { defs.push(k) }; for k in c.all(a, "CODEDEFS") { codes.push(k) }; for k in c.all(a, "TECHNOLOGY") { tech.push(k) } }
+/// The lists of one kind among the assignments of a file.
+fn Cadstar.assigned(c: Cadstar, name: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for a in c.all(0, "ASSIGNMENTS") { for k in c.all(a, name) { out.push(k) } }
+    out
+}
+
+/// The lists of a file in place, with nothing made of them yet. `center` is what KiCad's board has at its corner.
+fn cad_board(move c: Cadstar, center: kicad_plot.P, places: kicad_plot.FontPlaces) -> CadBoard {
+    let (defs, codes, tech) = (c.assigned("LAYERDEFS"), c.assigned("CODEDEFS"), c.assigned("TECHNOLOGY"))
     let (layout, library, parts) = (c.all(0, "LAYOUT"), c.all(0, "LIBRARY"), c.all(0, "PARTS"))
     let version: i64 = 0
     for h in c.all(0, "HEADER") { if c.last(h, "FORMAT") is .Some(f) { version = c.n(f, 2) } }
+    let (none, bare) = (c.nodes.len(), c.nodes.len() + 1)
+    c.nodes.push(CadNode { name: "", words: [], kids: [] })
+    c.nodes.push(CadNode { name: "OPENSHAPE", words: [], kids: [] })
+    let symbols = c.by_id(library, "SYMDEF")
+    let net_list = c.by_id(layout, "NET")
+    CadBoard {
+        b: Board.new(), center, fine: version > 8
+        layers: c.table(defs, "LAYER"), lines: c.table(codes, "LINECODE"), hatches: c.table(codes, "HATCHCODE"), looks: c.table(codes, "TEXTCODE"), routes: c.table(codes, "ROUTECODE"), coppers: c.table(codes, "COPPERCODE")
+        pads: c.table(codes, "PADCODE"), vias: c.table(codes, "VIACODE"), pairs: c.table(codes, "LAYERPAIR"), spaces: c.table(codes, "SPACINGCODE"), titles: c.table(codes, "ATTRNAME"), materials: c.table(defs, "MATERIAL")
+        symbols, symbol: c.table(library, "SYMDEF"), parts: c.table(parts, "PART"), layout, tech, to: Map.new(), planes: []
+        kind_of: Map.new(), placed: Map.new(), groups: Map.new(), nets: Map.new(), net_node: c.table(layout, "NET"), net_list, told: Set.new(), areas: [], none, bare, font: kicad_plot.Font.new(), places: places.clone(), read: Map.new(), files: Map.new(), c: move c
+    }
+}
+
+pub fn read_cadstar(d: [u8], map: Vec<(str, str)>, mut told: Vec<str>, mut said: Vec<str>, source: str = "", places: kicad_plot.FontPlaces = kicad_plot.FontPlaces {}, name_layers: bool = false) -> Board needs { std.sys.Fs } fails { Broken } {
+    let c = read_cadstar_lists(d, source)?
+    let (defs, tech) = (c.assigned("LAYERDEFS"), c.assigned("TECHNOLOGY"))
     let center = pt(-1, -1)
     for t in tech { if c.last(t, "DESIGNAREA") is .Some(k) { let p = c.all(k, "PT"); center = mid_of(c.place(p[0]), c.place(p[1])) } }
     for t in tech {
@@ -335,28 +357,28 @@ pub fn read_cadstar(d: [u8], map: Vec<(str, str)>, mut told: Vec<str>, mut said:
             fail broken("The design is too large and cannot be imported into KiCad. \nPlease reduce the maximum design size in CADSTAR by navigating to: \nDesign Tab -> Properties -> Design Options -> Maximum Design Size. \nCurrent Design size: $x x $y. \nMaximum permitted design size: $most x $most.\n")
         }
     }
-    let (none, bare) = (c.nodes.len(), c.nodes.len() + 1)
-    c.nodes.push(CadNode { name: "", words: [], kids: [] })
-    c.nodes.push(CadNode { name: "OPENSHAPE", words: [], kids: [] })
-    let symbols = c.by_id(library, "SYMDEF")
-    let net_list = c.by_id(layout, "NET")
-    let o = CadBoard {
-        b: Board.new(), center, fine: version > 8
-        layers: c.table(defs, "LAYER"), lines: c.table(codes, "LINECODE"), hatches: c.table(codes, "HATCHCODE"), looks: c.table(codes, "TEXTCODE"), routes: c.table(codes, "ROUTECODE"), coppers: c.table(codes, "COPPERCODE")
-        pads: c.table(codes, "PADCODE"), vias: c.table(codes, "VIACODE"), pairs: c.table(codes, "LAYERPAIR"), spaces: c.table(codes, "SPACINGCODE"), titles: c.table(codes, "ATTRNAME"), materials: c.table(defs, "MATERIAL")
-        symbols, symbol: c.table(library, "SYMDEF"), parts: c.table(parts, "PART"), layout, tech, to: Map.new(), planes: []
-        kind_of: Map.new(), placed: Map.new(), groups: Map.new(), nets: Map.new(), net_node: c.table(layout, "NET"), net_list, told: Set.new(), areas: [], none, bare, font: kicad_plot.Font.new(), places: places.clone(), read: Map.new(), files: Map.new(), c: move c
-    }
+    let o = cad_board(move c, center, places)
     o.load(defs, map, name_layers) catch { Broken { what } => { for n in o.b.notes { told.push(n.text.clone()) }; for n in o.b.said { said.push(n.clone()) }; fail Broken { what } } }
     o.b.clone()
 }
 
-fn CadBoard.load(mut o: CadBoard, defs: [u64], map: [(str, str)], name_layers: bool) needs { std.sys.Fs } fails { Broken } {
+/// A layer that only a pair of swapped ones names is one without anything.
+fn CadBoard.swap_layers(mut o: CadBoard, defs: [u64]) {
     for k in defs { let met: Set<str> = Set.new(); for i in o.c.nodes[k].kids { let id = o.c.s(i, 0); if o.c.nodes[i].name == "LAYER" { met.insert(id) } else if o.c.nodes[i].name == "SWAPPAIR" && met.insert(id.clone()) { o.layers.insert(id, o.none) } } }
+}
+
+/// The layers from top to bottom as the file has them.
+fn CadBoard.layer_order(o: CadBoard, defs: [u64]) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in defs { for i in o.c.all(k, "LAYERSTACK") { for w in o.c.nodes[i].words { out.push(w.clone()) } } }
+    out
+}
+
+fn CadBoard.load(mut o: CadBoard, defs: [u64], map: [(str, str)], name_layers: bool) needs { std.sys.Fs } fails { Broken } {
+    o.swap_layers(defs)
     for m in map { o.b.given.insert(m.0.clone(), m.1.clone()) }
     for l in o.layout { if o.c.first(l, "NETSYNCH") is .Some(k) { if o.c.s(k, 0) != "FULL" { o.once(1, "The selected file indicates that nets might be out of synchronisation with the schematic. It is recommended that you carry out an 'Align Nets' procedure in CADSTAR and re-import, to avoid inconsistencies between the PCB and the schematic.") } } }
-    let order: Vec<str> = []
-    for k in defs { for i in o.c.all(k, "LAYERSTACK") { for w in o.c.nodes[i].words { order.push(w.clone()) } } }
+    let order = o.layer_order(defs)
     let source = o.set_stack(order)?
     o.set_layers(order, source, name_layers)?
     let t_t = o.spacing_opt("T_T")

@@ -92,7 +92,8 @@ priv fn no_symbols_in(input: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std
             return true
         }
         if end == "elibz2" && what.is_empty() { if kicad_import.is_easyeda_pro3_library(data, "SYMBOL") catch { _ => true } { return false } }
-        else if what.is_empty() && !no_reader(end, data) && !(kicad_import.is_accel(data) && (!library_ending(end) || end == "pcb" || end == "lia")) { return false }
+        // Only footprints are in CADSTAR's archives.
+        else if what.is_empty() && end != "cpa" && !no_reader(end, data) && !(kicad_import.is_accel(data) && (!library_ending(end) || end == "pcb" || end == "lia")) { return false }
     }
     say_looking(path, true)
     kicad_cli.paths.console_error("Unrecognized library type")

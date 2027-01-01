@@ -81,6 +81,7 @@ fn Drawn.laid(d: Drawn, f: Foot, copper: i64) -> Drawn {
         if d.form == Form.Arc { let first = out.a; out.a = out.b; out.b = first }
     }
     for i in 0..d.rings.len() { out.rings[i] = d.rings[i].laid(f) }
+    for i in 0..d.others.len() { out.others[i] = d.others[i].laid(f) }
     out
 }
 
