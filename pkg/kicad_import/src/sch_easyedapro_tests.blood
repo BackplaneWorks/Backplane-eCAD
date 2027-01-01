@@ -202,6 +202,15 @@ test "easyedapro rejects non-zip and empty archives cleanly" {
     assert what == "'empty.epro2' does not appear to be a valid EasyEDA (JLCEDA) Pro v3 project. Cannot find project2.json and .epru documents."
 }
 
+test "EasyEDA Pro symbol field errors keep the platform prefix" {
+    let why = "[json.exception.type_error.302] type must be string, but is null"
+    let r = pro_json("[null]", "")?
+    let msg = (try epro_symbol_text(r, 0, "a.esym")).err() ?? fail broken("expected a type error")
+    let expected = if std.os.macos() { "Error reading 'a.esym': $why" } else { why }
+    assert msg.what == expected
+    assert epro_said("a.esym", why).what == "JSON error reading 'a.esym': $why"
+}
+
 test "a rotated SVG ellipse rounds the same way as the platform's KiCad" {
     let svg = r#"<svg viewBox="0 0 1692.9 341.5"><ellipse transform="matrix(0.01063674 -0.9999 0.9999 0.01063674 1334.6039 1665.1678)" cx="1508.8" cy="158.1" rx="13.3" ry="13.3"/></svg>"#
     let fonts = SvgFonts {}

@@ -140,6 +140,17 @@ fn epro_said(name: str, what: str) -> Broken {
     broken(if what.starts_with("[json.") { "JSON error reading '$name': $what" } else { "Error reading '$name': $what" })
 }
 
+/// On Mac, KiCad reports a failed direct string conversion as a file read error.
+/// Structured records such as HEAD and ATTR retain the JSON diagnostic.
+fn epro_symbol_text(r: std.json.Value, i: u64, file: str) -> str fails { Broken } {
+    row_text(r, i) catch { err => {
+        if std.os.macos() && !file.is_empty() && err.what.starts_with("[json.exception.type_error.302]") {
+            fail broken("Error reading '$file': ${err.what}")
+        }
+        fail err
+    } }
+}
+
 /// How often KiCad turns a part by a quarter for an angle.
 fn epro_quarters(angle: f64) -> i64 { if angle <= 0.0 || angle > 1.0e15 { 0 } else { std.f64.ceil(angle / 90.0).to_i64() % 4 } }
 
@@ -417,17 +428,18 @@ fn epro_parse_symbol(
     keywords: str,
     dev_attrs: Map<str, str>,
     mut heard: EsHeard,
+    file: str = "",
 ) -> EproSymInfo fails { Broken } {
     let line_styles: Map<str, std.json.Value> = Map.new()
     let font_styles: Map<str, std.json.Value> = Map.new()
     let part_units: Map<str, i64> = Map.new()
     let total_units: i64 = 0
     for r in lines {
-        let kind = row_text(r, 0)?
-        if kind == "LINESTYLE" { line_styles.insert(row_text(r, 1)?, r.clone()) }
-        else if kind == "FONTSTYLE" { font_styles.insert(row_text(r, 1)?, r.clone()) }
+        let kind = epro_symbol_text(r, 0, file)?
+        if kind == "LINESTYLE" { line_styles.insert(epro_symbol_text(r, 1, file)?, r.clone()) }
+        else if kind == "FONTSTYLE" { font_styles.insert(epro_symbol_text(r, 1, file)?, r.clone()) }
         else if kind == "PART" {
-            let pname = row_text(r, 1)?
+            let pname = epro_symbol_text(r, 1, file)?
             total_units += 1
             part_units.insert(pname, total_units)
         }
@@ -442,7 +454,7 @@ fn epro_parse_symbol(
     let (has_bb, bx0, by0, bx1, by1) = (false, 0i64, 0i64, 0i64, 0i64)
 
     for r in lines {
-        let kind = row_text(r, 0)?
+        let kind = epro_symbol_text(r, 0, file)?
         if kind == "HEAD" {
             let cfg = row_cell(r, 1)?
             sym_type = 2
@@ -457,12 +469,12 @@ fn epro_parse_symbol(
                 }
             }
         } else if kind == "PART" {
-            let pname = row_text(r, 1)?
+            let pname = epro_symbol_text(r, 1, file)?
             cur_unit = part_units.lookup(pname) ?? 1
         } else if kind == "RECT" {
             let (sx, sy) = (epro_place(r, 2)?, epro_kept(epro_place(r, 3)?))
             let (ex, ey) = (epro_place(r, 4)?, epro_kept(epro_place(r, 5)?))
-            let style = row_text(r, 9)?
+            let style = epro_symbol_text(r, 9, file)?
             epro_grow(mut has_bb, mut bx0, mut by0, mut bx1, mut by1, sx, -sy)
             epro_grow(mut has_bb, mut bx0, mut by0, mut bx1, mut by1, ex, -ey)
             let sh = kicad_sexpr.Tree.List([
@@ -477,7 +489,7 @@ fn epro_parse_symbol(
             unit_shapes.insert(cur_unit, move list)
         } else if kind == "CIRCLE" {
             let (cx, cy, rad) = (epro_place(r, 2)?, epro_kept(epro_place(r, 3)?), epro_radius(epro_place(r, 4)?))
-            let style = row_text(r, 5)?
+            let style = epro_symbol_text(r, 5, file)?
             epro_grow(mut has_bb, mut bx0, mut by0, mut bx1, mut by1, cx - rad, -cy - rad)
             epro_grow(mut has_bb, mut bx0, mut by0, mut bx1, mut by1, cx + rad, -cy + rad)
             let sh = kicad_sexpr.Tree.List([
@@ -494,7 +506,7 @@ fn epro_parse_symbol(
             let (sx, sy) = (epro_place(r, 2)?, epro_kept(epro_place(r, 3)?))
             let (mx, my) = (epro_place(r, 4)?, epro_kept(epro_place(r, 5)?))
             let (ex, ey) = (epro_place(r, 6)?, epro_kept(epro_place(r, 7)?))
-            let style = row_text(r, 8)?
+            let style = epro_symbol_text(r, 8, file)?
             epro_grow(mut has_bb, mut bx0, mut by0, mut bx1, mut by1, sx, -sy)
             epro_grow(mut has_bb, mut bx0, mut by0, mut bx1, mut by1, mx, -my)
             epro_grow(mut has_bb, mut bx0, mut by0, mut bx1, mut by1, ex, -ey)
@@ -505,7 +517,7 @@ fn epro_parse_symbol(
         } else if kind == "BEZIER" || kind == "POLY" {
             let bezier = kind == "BEZIER"
             let points = row_points(row_cell(r, 2)?)?
-            let style = row_text(r, if bezier { 3 } else { 4 })?
+            let style = epro_symbol_text(r, if bezier { 3 } else { 4 }, file)?
             for p in points { epro_grow(mut has_bb, mut bx0, mut by0, mut bx1, mut by1, p.0, -p.1) }
             let sh = epro_strand(points, bezier, epro_stroke_tree(line_styles, style)?)?
             let list = unit_shapes.remove(cur_unit) ?? []
@@ -515,8 +527,8 @@ fn epro_parse_symbol(
             if row_is_number(r, 2)? {
                 if row_is_number(r, 3)? {
                     let deg = if row_is_number(r, 4)? { row_real(r, 4)? } else { 0.0 }
-                    let raw = epro_unescape_html(row_text(r, 5)?)
-                    let style = row_text(r, 6)?
+                    let raw = epro_unescape_html(epro_symbol_text(r, 5, file)?)
+                    let style = epro_symbol_text(r, 6, file)?
                     let f = epro_font_style(font_styles, style, raw, -1, -1, mut heard)?
                     let (px, py) = (epro_place(r, 2)?, epro_kept(epro_place(r, 3)?))
                     epro_grow(mut has_bb, mut bx0, mut by0, mut bx1, mut by1, px, -py)
@@ -1674,7 +1686,10 @@ pub fn read_sch_easyeda_pro(name: str, data: [u8], mut heard: EsHeard) -> SchDes
                 }
             }
         }
-        let info = epro_parse_symbol(rows, title.clone(), lib_name.clone(), fp_title, desc, "", dev_attrs, mut heard) catch { Broken { what } => fail epro_said(one, what) }
+        let info = epro_parse_symbol(rows, title.clone(), lib_name.clone(), fp_title, desc, "", dev_attrs, mut heard, one) catch { Broken { what } => {
+            if what.starts_with("Error reading '") { fail broken(what) }
+            fail epro_said(one, what)
+        } }
         // Of two files of one name KiCad keeps the first.
         if !sym_map.contains(sym_uuid) { sym_map.insert(sym_uuid.clone(), move info) }
     }
