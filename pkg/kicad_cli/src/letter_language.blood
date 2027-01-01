@@ -96,8 +96,8 @@ fn archive_names() -> str needs { std.sys.Fs } {
 
 test "names of locales as the C library of Linux keeps them" {
     assert plain_code("UTF-8") == "utf8" && plain_code("8859-2") == "iso88592"
-    assert kept_names("ro_RO.UTF-8").map({ n => n.0 }) == ["ro_RO.UTF-8", "ro_RO.utf8", "ro_RO", "ro.UTF-8", "ro.utf8", "ro"]
-    assert kept_names("sr_RS@latin").map({ n => n.0 }) == ["sr_RS@latin", "sr@latin", "sr_RS", "sr"]
+    assert kept_names("ro_RO.UTF-8").map({ n => n.0.clone() }) == ["ro_RO.UTF-8", "ro_RO.utf8", "ro_RO", "ro.UTF-8", "ro.utf8", "ro"]
+    assert kept_names("sr_RS@latin").map({ n => n.0.clone() }) == ["sr_RS@latin", "sr@latin", "sr_RS", "sr"]
 }
 
 /// An environment with one setting, for tests.
