@@ -621,21 +621,21 @@ priv fn run_legacy(input: str, output: str) -> u8 needs { std.sys.Fs, std.sys.St
     let raw = std.sys.Fs.read(input) catch { _ => fail NoUpgrade { what: "a file that cannot be read" } }
     let src = legacy_text(raw)
     if !src.lower().starts_with("eeschema") {
-        std.sys.Stdio.eprintln("Unrecognized library type")
-        std.sys.Stdio.write_out(std.bytes.of_str("Unable to convert library\n")) catch { _ => () }
+        kicad_cli.paths.console_error("Unrecognized library type")
+        kicad_cli.paths.console("Unable to convert library\n")
         return 2
     }
     let path = kicad_cli.paths.from_root(input)
     let beside = "${path[0..path.len() - 4]}.dcm"
     let docs = legacy_text(std.sys.Fs.read(beside) ?? [])
-    std.sys.Stdio.write_out(std.bytes.of_str("Loading symbol library '$path'\n")) catch { _ => () }
+    kicad_cli.paths.console("Loading symbol library '${as_shown(path)}'\n")
     let plain = legacy_library(src, docs) catch { BadLine { what, line, at, docs } => {
-        std.sys.Stdio.eprintln("Library '$path' Convert err: \"$what in '${if docs { beside } else { path }}', line $line, offset $at.\"")
-        std.sys.Stdio.write_out(std.bytes.of_str("Unable to convert library\n")) catch { _ => () }
+        kicad_cli.paths.console_error("Library '${as_shown(path)}' Convert err: \"$what in '${as_shown(if docs { beside } else { path })}', line $line, offset $at.\"")
+        kicad_cli.paths.console("Unable to convert library\n")
         return 2
     } }
     let text = symbols_made(plain, true)?
-    kicad_cli.paths.save_bytes(output, std.bytes.of_str(text)) catch { _ => { std.sys.Stdio.write_out(std.bytes.of_str("Unable to convert library\n")) catch { _ => () }; return 2 } }
+    kicad_cli.paths.save_bytes(output, std.bytes.of_str(kicad_cli.paths.text_mode(text))) catch { _ => { kicad_cli.paths.console("Unable to convert library\n"); return 2 } }
     0
 }
 

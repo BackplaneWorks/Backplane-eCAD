@@ -4,7 +4,7 @@ namespace kicad_cli.upgrade;
 
 /// Endings that at least one of KiCad's library readers opens a file for. Without one of these only P-CAD's reader looks, and a table of libraries.
 fn library_ending(end: str) -> bool {
-    ["schlib", "intlib", "pcblib", "lbr", "json", "zip", "elibz", "elibz2", "efoo", "epro", "epro2", "lib", "dcm", "olb", "asc", "txt", "sch", "lia", "cpa", "csa", "psl", "ssl", "cml", "prj", "mod", "emp", "pcb", "fp", "lmk", "kicad_dbl", "kicad_httplib", "kicad_sym"].any({ e => end == e })
+    ["schlib", "intlib", "pcblib", "lbr", "json", "zip", "elibz", "elibz2", "epro", "lib", "dcm", "olb", "asc", "txt", "sch", "lia", "cpa", "csa", "psl", "ssl", "cml", "prj", "mod", "emp", "pcb", "fp", "lmk", "kicad_dbl", "kicad_httplib", "kicad_sym"].any({ e => end == e })
 }
 
 /// How a library of some program starts, or words that are in every one of its kind.
@@ -36,7 +36,8 @@ fn no_reader(end: str, data: [u8]) -> bool {
 /// What KiCad's unpacker says of a file that is not packed, or nothing for one that may be.
 fn not_packed(data: [u8]) -> str {
     for i in 1..data.len() { if data[i - 1] == 80 && data[i] == 75 { return "" } }
-    if data.len() < 4 { "error reading zip local header" } else { "invalid zip file" }
+    // Shorter than the end of any archive: then it reads from the front.
+    if data.len() < 22 { "error reading zip local header" } else { "invalid zip file" }
 }
 
 priv fn is_folder(path: str) -> bool needs { std.sys.Fs } {
@@ -44,7 +45,7 @@ priv fn is_folder(path: str) -> bool needs { std.sys.Fs } {
 }
 
 priv fn say_error(what: str) needs { std.sys.Stdio, std.sys.Clock } {
-    std.sys.Stdio.eprintln("${kicad_cli.date_words.iso_now()[11..19]}: Error: $what")
+    kicad_cli.paths.console_error("${kicad_cli.date_words.iso_now()[11..19]}: Error: $what")
 }
 
 /// What KiCad's readers say while it looks for the one that takes `path`, which it does once before anything else and
@@ -64,6 +65,11 @@ priv fn say_looking(path: str, symbols: bool) needs { std.sys.Fs, std.sys.Stdio,
     if !what.is_empty() { say_error(what) }
 }
 
+/// KiCad makes the folder for footprints before it reads the first, but only one whose name has an ending.
+priv fn folder_first(output: str) needs { std.sys.Fs } {
+    if kicad_cli.paths.leaf(output).contains(".") { std.sys.Fs.create_dir(output) catch { _ => () } }
+}
+
 /// Refuses `path` if it is no library of symbols that KiCad would convert, with its words.
 priv fn no_symbols_in(input: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
     let path = kicad_cli.paths.from_root(input)
@@ -79,22 +85,23 @@ priv fn no_symbols_in(input: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std
         let data = std.sys.Fs.read(path) catch { _ => return false }
         let what = if ["elibz", "elibz2", "epro", "zip"].any({ e => end == e }) { not_packed(data) } else { "" }
         if end != "elibz2" && !what.is_empty() {
-            std.sys.Stdio.write_out(std.bytes.of_str("Loading symbol library '$path'\n")) catch { _ => () }
+            kicad_cli.paths.console("Loading symbol library '${as_shown(path)}'\n")
             say_error(what)
-            std.sys.Stdio.eprintln("Library '$path' Convert err: \"'$path' does not appear to be a valid EasyEDA (JLCEDA) Pro project or library file. Cannot find project.json or device.json.\"")
+            kicad_cli.paths.console_error("Library '${as_shown(path)}' Convert err: \"'${as_shown(path)}' does not appear to be a valid EasyEDA (JLCEDA) Pro project or library file. Cannot find project.json or device.json.\"")
             no_library()
             return true
         }
-        if what.is_empty() && !no_reader(end, data) { return false }
+        if end == "elibz2" && what.is_empty() { if kicad_import.is_easyeda_pro3_library(data, "SYMBOL") catch { _ => true } { return false } }
+        else if what.is_empty() && !no_reader(end, data) { return false }
     }
     say_looking(path, true)
-    std.sys.Stdio.eprintln("Unrecognized library type")
+    kicad_cli.paths.console_error("Unrecognized library type")
     no_library()
     true
 }
 
 /// Refuses `path` if it is no library of footprints that KiCad would convert, with its words.
-priv fn no_footprints_in(path: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+priv fn no_footprints_in(path: str, output: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let end = ending(path)
     if !(std.sys.Fs.exists(path) ?? false) {}
     else if is_folder(path) {
@@ -105,10 +112,13 @@ priv fn no_footprints_in(path: str) -> bool needs { std.sys.Fs, std.sys.Stdio, s
     else {
         let data = std.sys.Fs.read(path) catch { _ => return false }
         let what = if ["elibz", "elibz2", "epro", "zip"].any({ e => end == e }) { not_packed(data) } else { "" }
-        if what.is_empty() && !no_reader(end, data) { return false }
-        if !what.is_empty() && end != "elibz2" { say_looking(path, false); say_error(what); no_library(); return true }
+        if end == "elibz2" && what.is_empty() { if kicad_import.is_easyeda_pro3_library(data, "FOOTPRINT") catch { _ => true } { return false } }
+        else if what.is_empty() && !no_reader(end, data) { return false }
+        if !what.is_empty() && end != "elibz2" { say_looking(path, false); folder_first(output); say_error(what); no_library(); return true }
     }
     say_looking(path, false)
+    // These endings are enough for KiCad to start converting, whatever is inside.
+    if !is_folder(path) && ["asc", "emp", "mod"].any({ e => end == e }) { folder_first(output) }
     no_library()
     true
 }
@@ -125,6 +135,7 @@ test "only what no reader could take is refused" {
 
 test "a file that is not packed is told from one that may be" {
     assert not_packed(std.bytes.of_str("")) == "error reading zip local header"
-    assert not_packed(std.bytes.of_str("hello there")) == "invalid zip file"
+    assert not_packed(std.bytes.of_str("hello there")) == "error reading zip local header"
+    assert not_packed(std.bytes.of_str("this is no library at all")) == "invalid zip file"
     assert not_packed(std.bytes.of_str("junk PK junk")) == ""
 }

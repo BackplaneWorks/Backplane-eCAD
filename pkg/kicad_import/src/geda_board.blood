@@ -194,10 +194,13 @@ fn Pad.room(p: Pad) -> (kicad_plot.P, kicad_plot.P) {
     (pt(std.num.min(low.x - round, p.at.x - hole), std.num.min(low.y - round, p.at.y - hole)), pt(std.num.max(high.x + round, p.at.x + hole), std.num.max(high.y + round, p.at.y + hole)))
 }
 
+/// Whether what is on a layer is on one side of a board, or inside it.
+fn one_side(l: i64) -> bool { l < DWGS || l % 2 == 0 || l > 28 && l < USER_1 }
+
 /// FOOTPRINT::AutoPositionFields for a part at the board's zero, whose texts KiCad takes for ones without a place.
 fn Foot.place_fields(mut f: Foot) fails { Broken } {
     let all: Vec<kicad_plot.P> = [pt(-250000, -250000), pt(250000, 250000)]
-    if f.drawn.is_empty() && f.pads.is_empty() {
+    if f.drawn.is_empty() && f.pads.is_empty() && f.texts.is_empty() && f.images.is_empty() && f.zones.is_empty() {
         let font = kicad_plot.Font.new()
         for w in [f.reference.clone(), f.value.clone()] {
             if w.hidden || w.text.is_empty() { continue }
@@ -207,13 +210,16 @@ fn Foot.place_fields(mut f: Foot) fails { Broken } {
             all.push(pt(box.x + box.w, box.y + box.h))
         }
     } else {
-        for d in f.drawn { let r = d.box(); all.push(r.0); all.push(r.1) }
+        // Notes do not count in a part that has anything on one side of the board.
+        let on_side = !f.pads.is_empty() || f.drawn.any({ d => one_side(d.layer) }) || f.texts.any({ w => one_side(w.layer) }) || f.zones.any({ z => z.layers.list().any({ l => one_side(l) }) })
+        for d in f.drawn { if on_side && [DWGS, CMTS, ECO1, ECO1 + 2].any({ l => l == d.layer }) { continue }; let r = d.box(); all.push(r.0); all.push(r.1) }
+        for z in f.zones { for ring in z.rings { for p in ring.points() { all.push(p) } } }
         for p in f.pads { let r = p.room(); all.push(r.0); all.push(r.1) }
     }
     let (low, high) = bounds(all)
     let x = low.x - 200000 + (high.x - low.x + 400000) / 2
-    f.reference.at = pt(x, low.y - 200000 - 635000)
-    f.value.at = pt(x, high.y + 200000 + 635000)
+    f.reference.at = pt(x, low.y - 200000 - f.reference.high / 2)
+    f.value.at = pt(x, high.y + 200000 + f.value.high / 2)
     f.reference.angle = 0.0
     f.value.angle = 0.0
 }
@@ -362,4 +368,19 @@ test "a small board" {
     assert b.vias.len() == 1 && b.tracks.len() == 1 && b.tracks[0].layer == IN1_CU && b.copper == 3 && b.foots.len() == 1
     let f = b.foots[0].clone()
     assert f.back && f.value.text == "VAL**" && f.at.x == 25400 && f.pads[0].at.y == -127000 && f.pads[0].layers.has(B_CU) && b.nets[f.pads[0].net] == "A"
+}
+
+/// A part with one line up to 6 mm above its zero on `layer`, and with copper or without: how high its reference goes.
+fn test_reference_height(layer: i64, copper: bool) -> i64 fails { Broken } {
+    let f = part_foot("", "x")
+    f.drawn.push(Drawn { layer, form: Form.Line, a: pt(0, -6000000), m: pt(0, 0), b: pt(0, 0), width: 0, pen: 0, rings: [] })
+    if copper { f.drawn.push(Drawn { layer: F_CU, form: Form.Line, a: pt(0, 0), m: pt(0, 0), b: pt(0, 0), width: 0, pen: 0, rings: [] }) }
+    f.place_fields()?
+    f.reference.at.y
+}
+
+test "notes do not move the texts of a part with copper, and do in one without" {
+    assert test_reference_height(F_SILK, true)? == -6700000
+    assert test_reference_height(CMTS, true)? == -950000
+    assert test_reference_height(CMTS, false)? == -6700000
 }

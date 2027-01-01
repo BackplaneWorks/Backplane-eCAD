@@ -1,0 +1,247 @@
+namespace kicad_import
+
+// Libraries of the third version of EasyEDA's professional edition, `.elibz2`: an index, and documents with the symbols and footprints.
+
+fn is_index3(name: str) -> bool { ["symbol2.json", "footprint2.json", "device2.json"].any({ n => n == name }) }
+
+/// The name of a file in an archive without its folders, in small letters.
+fn bare_lower(name: str) -> str {
+    let low = lower(name).replace("\\", "/")
+    let bits = low.split("/")
+    bits[bits.len() - 1].clone()
+}
+
+/// Whether KiCad takes the archive for a library with documents of the kind `wanted`: it looks no further than it must.
+/// A failure is something only KiCad reads.
+pub fn is_easyeda_pro3_library(data: [u8], wanted: str) -> bool fails { Broken } {
+    let (index, papers, met) = (false, false, false)
+    for m in zip_members(data)? {
+        let name = bare_lower(m.name)
+        if is_index3(name) { index = true }
+        else if name.ends_with(".elibu") {
+            papers = true
+            let text = (std.text.from_utf8_slice(m.open(data)?) ?? fail broken("")).replace("\r", "\n")
+            for l in text.split("\n") {
+                let trimmed = if l.ends_with("|") { l[0..l.len() - 1] } else { l }
+                let cut = (try trimmed.find("||")).ok() ?? continue
+                if !pro_json_error(trimmed[0..cut]).is_empty() { return false }
+                let head = pro_json(trimmed[0..cut], "")?
+                if word3(head, "type") != "DOCHEAD" || cut + 2 == trimmed.len() { continue }
+                let inner = trimmed[cut + 2..trimmed.len()].clone()
+                if !pro_json_error(inner).is_empty() { return false }
+                if word3(pro_json(inner, "")?, "docType") == wanted { met = true }
+            }
+        }
+        if index && papers && met { return true }
+    }
+    false
+}
+
+/// What is in a library: by kind and id the place of every document, of two with one name the later.
+struct Shelf3 { papers: Vec<Paper>, places: Map<str, u64>, index: Map<str, Map<str, std.json.Value>>, blobs: Map<str, str> }
+
+fn open_shelf3(data: [u8]) -> Shelf3 fails { Broken } {
+    let s = Shelf3 { papers: [], places: Map.new(), index: Map.new(), blobs: Map.new() }
+    for m in zip_members(data)? {
+        let name = bare_lower(m.name)
+        if name.ends_with(".elibu") {
+            read_papers(m.name, std.text.from_utf8_slice(m.open(data)?) ?? fail broken(""), mut s.papers, ["SYMBOL", "FOOTPRINT", "BLOB"])?
+            continue
+        }
+        if !is_index3(name) { continue }
+        let all = pro_json(std.text.from_utf8_slice(m.open(data)?) ?? fail broken(""), "JSON error reading '${m.name}'")?
+        for kind in ["devices", "symbols", "footprints"] {
+            let Some(v) = all.get_view(kind) else { continue }
+            let of = v.to_owned()
+            // What stands for a list and is none takes its place in KiCad.
+            if !(of is .Object { .. }) { fail broken("") }
+            let known: Map<str, std.json.Value> = s.index.lookup(kind) ?? Map.new()
+            for k in sorted_keys(of) { if of.get_view(k) is .Some(x) { known.insert(k.clone(), x.to_owned()) } }
+            s.index.insert(kind.clone(), move known)
+        }
+    }
+    for i in 0..s.papers.len() { s.places.insert("${s.papers[i].kind} ${s.papers[i].id}", i) }
+    for id in s.ids("BLOB") {
+        for r in s.papers[s.places.lookup("BLOB $id") ?? continue].rows { if r.kind == "BLOB" { s.blobs.insert(r.id.clone(), word3(r.body, "content")) } }
+    }
+    s
+}
+
+/// The ids of all documents of one kind, each once, in order.
+fn Shelf3.ids(s: Shelf3, kind: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let met: Set<str> = Set.new()
+    for p in s.papers { if p.kind == kind && !met.contains(p.id) { met.insert(p.id.clone()); out.push(p.id.clone()) } }
+    out.sort()
+    out
+}
+
+/// What the index has of one kind, in the order of its keys.
+fn Shelf3.listed(s: Shelf3, kind: str) -> Vec<(str, std.json.Value)> {
+    let all = s.index.lookup(kind) ?? return []
+    let keys: Vec<str> = []
+    for k in all.keys() { keys.push(k.clone()) }
+    keys.sort()
+    let out: Vec<(str, std.json.Value)> = []
+    for k in keys { if all.lookup(k) is .Some(v) { out.push((k.clone(), v)) } }
+    out
+}
+
+fn shelf3_title(v: std.json.Value, id: str) -> str {
+    let t = word3(v, "display_title")
+    if t.is_empty() { t = word3(v, "title") }
+    if t.is_empty() { id.clone() } else { t }
+}
+
+/// The names of the documents of one kind, in order, with their ids.
+fn Shelf3.names(s: Shelf3, list: str, kind: str) -> Vec<(str, str)> {
+    let titles: Map<str, str> = Map.new()
+    for (k, v) in s.listed(list) { let id = word3(v, "uuid", k); titles.insert(id.clone(), shelf3_title(v, id)) }
+    let used: Set<str> = Set.new()
+    let out: Vec<(str, str)> = []
+    for id in s.ids(kind) { out.push((epro3_unique_name(mut used, titles.lookup(id) ?? id.clone(), id), id.clone())) }
+    out.sort_by({ a, b => a.0.cmp(b.0) })
+    out
+}
+
+/// What a device says in one of its words, which KiCad needs to be a text.
+fn device_word(v: std.json.Value, names: [str]) -> Option<str> fails { Broken } {
+    for n in names {
+        match v.get_view(n) { .Some(.Str { value }) => return .Some(value.clone()), .Some(_) => fail broken("not a text"), .None => {} }
+    }
+    .None
+}
+
+/// A symbol to make: its name, the id of its document, and the device that it is for.
+struct Wanted3 { name: str, id: str, device: Option<std.json.Value> = .None, attrs: Map<str, str> = Map.new(), about: str = "", tags: str = "" }
+
+/// One symbol for every device that has one, or one for every document where there are no devices.
+fn Shelf3.symbols(s: Shelf3) -> Vec<Wanted3> {
+    let out: Vec<Wanted3> = []
+    let devices = s.listed("devices")
+    if devices.is_empty() { for (name, id) in s.names("symbols", "SYMBOL") { out.push(Wanted3 { name: name.clone(), id: id.clone() }) }; return out }
+    let used: Set<str> = Set.new()
+    for (k, v) in devices {
+        if !(v is .Object { .. }) { continue }
+        // One device KiCad cannot read, and it has none of them.
+        let about = device_word(v, ["desc", "description"]) catch { _ => return [] }
+        let title = device_word(v, ["display_title", "title"]) catch { _ => return [] }
+        let attrs: Map<str, str> = Map.new()
+        if v.get_view("attributes") is .Some(a) { attrs = epro_string_map(a.to_owned()) }
+        let id = attrs.lookup("Symbol") ?? ""
+        if id.is_empty() || !s.places.contains("SYMBOL $id") { continue }
+        let uuid = word3(v, "uuid", k)
+        let name = title ?? ""
+        if name.is_empty() { name = shelf3_title(v, uuid) }
+        let tags = ""
+        if v.get_view("tags") is .Some(t) { for w in ["parent_tag", "child_tag"] { if t.get_view(w) is .Some(of) {
+            let word = if of is .Object { .. } { word3(of.to_owned(), "name") } else { "" }
+            if !word.is_empty() { tags = if tags.is_empty() { word } else { "$tags $word" } }
+        } } }
+        out.push(Wanted3 { name: epro3_unique_name(mut used, name, uuid), id, device: .Some(v.clone()), attrs: move attrs, about: about ?? "", tags: move tags })
+    }
+    out.sort_by({ a, b => a.name.cmp(b.name) })
+    out
+}
+
+/// Changes a field that the symbol has.
+fn with_field(t: kicad_sexpr.Tree, name: str, value: str) -> kicad_sexpr.Tree {
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in t.items() {
+        if !x.is("property") || x.arg(0) != name { out.push(x.clone()); continue }
+        let bits = x.items()
+        bits[2] = kicad_sexpr.quoted(value)
+        out.push(.List(move bits))
+    }
+    .List(move out)
+}
+
+/// A symbol with its keywords behind its other fields, where KiCad writes them.
+fn tags_last(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    let out: Vec<kicad_sexpr.Tree> = []
+    let tags: Vec<kicad_sexpr.Tree> = []
+    let last: u64 = 0
+    let all = t.items()
+    for i in 0..all.len() { if all[i].is("property") { last = i } }
+    for i in 0..all.len() {
+        let x = all[i].clone()
+        if x.is("property") && x.arg(0) == "ki_keywords" { tags.push(x.clone()) } else { out.push(x.clone()) }
+        if i == last { for w in tags { out.push(w.clone()) } }
+    }
+    .List(move out)
+}
+
+/// The symbols of a library, by name. A failure without words is something only KiCad reads.
+pub fn read_easyeda_pro3_symbols(path: str, data: [u8], mut heard: EsHeard) -> Vec<(str, str)> fails { Broken } {
+    let s = open_shelf3(data)?
+    let lib = archive_library(path)
+    let out: Vec<(str, str)> = []
+    for w in s.symbols() {
+        let at = s.places.lookup("SYMBOL ${w.id}") ?? continue
+        let print = ""
+        if w.attrs.lookup("Footprint") is .Some(id) {
+            print = id.clone()
+            if s.index.lookup("footprints") is .Some(prints) { if prints.lookup(id) is .Some(v) { print = shelf3_title(v, id) } }
+            print = "$lib:$print"
+        }
+        let info = epro3_parse_symbol(s.papers[at], w.name, lib, print, w.about, w.tags, w.attrs, s.blobs, mut heard)?
+        let tree = info.tree
+        // What the device says goes before what is said of a power symbol.
+        if w.device.is_some() && (info.sym_type == 18 || info.sym_type == 19) {
+            tree = with_field(tree, "Description", tidy(w.about))
+            if !w.tags.is_empty() { tree = with_field(tree, "ki_keywords", w.tags) }
+        }
+        out.push((easy_name(w.name), es_tenths(tags_last(tree)).pretty()))
+    }
+    out
+}
+
+/// Adds the footprints of a library to `out`, by name, and to `said` what KiCad says of their pictures. What was made before
+/// something goes wrong stays. A failure without words is something only KiCad reads.
+pub fn read_easyeda_pro3_footprints(data: [u8], mut out: Vec<Item>, mut said: Vec<str>) fails { Broken } {
+    let s = open_shelf3(data)?
+    let devices = s.listed("devices")
+    let board = Board.new()
+    for (name, id) in s.names("footprints", "FOOTPRINT") {
+        let f = read_part3(s.papers[s.places.lookup("FOOTPRINT $id") ?? continue], "", name, s.blobs)?
+        for t in f.refused { said.push(t.clone()) }
+        for (_, v) in devices {
+            let a = v.get_view("attributes") ?? continue
+            if !(a is .Object { .. }) || a.get_view("Footprint").is_none() { continue }
+            let attrs = a.to_owned()
+            if word3(attrs, "Footprint") != id { continue }
+            let body = word3(attrs, "3D Model")
+            f.body(body, if attrs.get_view("3D Model Title") is .Some(_) { cut_end(word3(attrs, "3D Model Title")) } else { body }, word3(attrs, "3D Model Transform"))?
+            break
+        }
+        f.value.text = name.clone()
+        if f.reference.at.x == 0 && f.reference.at.y == 0 { f.place_fields()? }
+        out.push(board.library_item(f, easy_name(name), pt(0, 0), [], true))
+    }
+}
+
+fn test_shelf3(index: str, docs: str) -> Shelf3 fails { Broken } {
+    let s = Shelf3 { papers: [], places: Map.new(), index: Map.new(), blobs: Map.new() }
+    read_papers("a.elibu", docs, mut s.papers, ["SYMBOL", "FOOTPRINT"])?
+    for i in 0..s.papers.len() { s.places.insert("${s.papers[i].kind} ${s.papers[i].id}", i) }
+    let all = pro_json(index, "")?
+    for kind in sorted_keys(all) {
+        let of = (all.get_view(kind) ?? fail broken("")).to_owned()
+        let known: Map<str, std.json.Value> = Map.new()
+        for k in sorted_keys(of) { if of.get_view(k) is .Some(x) { known.insert(k.clone(), x.to_owned()) } }
+        s.index.insert(kind.clone(), move known)
+    }
+    s
+}
+
+test "a symbol is named by its devices, or by its own title where there are none" {
+    let head = r#"{"type":"DOCHEAD"}||{"docType":"SYMBOL","uuid":"ID"}|"#
+    let docs = "${head.replace("ID", "s1")}\n${head.replace("ID", "s2")}"
+    let bare = test_shelf3(r#"{"symbols":{"s1":{"title":"R"},"k":{"uuid":"s2","display_title":"R"}}}"#, docs)?
+    let names = bare.symbols()
+    assert names.len() == 2 && names[0].name == "R" && names[0].id == "s1" && names[1].name == "R_2" && names[1].id == "s2"
+    let index = r#"{"devices":{"d1":{"title":"10k","desc":"a part","tags":{"child_tag":{"name":"x"}},"attributes":{"Symbol":"s2"}},"d2":{"title":"lost","attributes":{"Symbol":"s9"}}}}"#
+    let one = test_shelf3(index, docs)?.symbols()
+    assert one.len() == 1 && one[0].name == "10k" && one[0].id == "s2" && one[0].about == "a part" && one[0].tags == "x"
+    assert test_shelf3(index.replace("\"lost\"", "5"), docs)?.symbols().is_empty()
+}

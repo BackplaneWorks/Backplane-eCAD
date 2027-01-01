@@ -83,7 +83,11 @@ fn Project.item(p: Project, kind: str, id: str) -> std.json.Value fails { Broken
 
 fn read_project(data: [u8]) -> Project fails { Broken } {
     let text = std.text.from_utf8_slice(data) ?? fail broken("")
-    let p = Project { whole: pro_json(text, "JSON error reading 'project.json'")?, bodies: Map.new() }
+    pro_project(pro_json(text, "JSON error reading 'project.json'")?)?
+}
+
+fn pro_project(whole: std.json.Value) -> Project fails { Broken } {
+    let p = Project { whole: whole.clone(), bodies: Map.new() }
     // Of the devices with one footprint the first has its body.
     if p.whole.get_view("devices") is .Some(all) {
         for id in sorted_keys(all) {

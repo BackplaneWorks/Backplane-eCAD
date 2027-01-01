@@ -1,0 +1,119 @@
+namespace kicad_import
+
+// The libraries in archives of EasyEDA's professional edition, `.elibz`, `.epro` and `.zip`: what `sym upgrade` and `fp upgrade` make of them.
+
+/// What KiCad says when a word is not there, outside of any one file.
+pub const JSON_LOST: str = "[json.exception"
+
+/// An archive with its index, which goes by one of four names.
+struct ProShelf { data: Vec<u8>, members: Vec<Member>, index: std.json.Value }
+
+fn open_shelf(name: str, move data: Vec<u8>) -> ProShelf fails { Broken } {
+    if !is_zip(data) { fail broken("") }
+    let members = zip_members(data)?
+    for m in members {
+        if !["project.json", "device.json", "footprint.json", "symbol.json"].any({ k => k == m.name }) { continue }
+        let text = std.text.from_utf8_slice(m.open(data)?) ?? fail broken("")
+        let index = pro_json(text, "JSON error reading '${m.name}'")?
+        return ProShelf { data, members, index }
+    }
+    // Of an archive with nothing in it KiCad says more.
+    fail broken(if members.is_empty() { "" } else { "'$name' does not appear to be a valid EasyEDA (JLCEDA) Pro project or library file. Cannot find project.json or device.json." })
+}
+
+/// The name shown for a thing in the index. KiCad needs it to be a text.
+fn shelf_title(v: std.json.Value) -> str fails { Broken } {
+    let t = v.get_view("display_title") ?? v.get_view("title") ?? fail lost_key("title")
+    match t { .Str { value } => value.clone(), _ => fail pro_bad_type("string", t.to_owned()) }
+}
+
+/// The names of all things of one kind, each once, with the number of the first that has it.
+fn ProShelf.names(s: ProShelf, kind: str) -> Vec<(str, str)> fails { Broken } {
+    let all = s.index.get_view(kind) ?? fail lost_key(kind)
+    if !(all.to_owned() is .Object { .. }) { fail broken("") }
+    let out: Vec<(str, str)> = []
+    let met: Set<str> = Set.new()
+    for id in sorted_keys(all.to_owned()) {
+        let title = shelf_title((all.get_view(id) ?? fail broken("")).to_owned())?
+        if met.contains(title) { continue }
+        met.insert(title.clone())
+        out.push((title, id.clone()))
+    }
+    out
+}
+
+/// The first file in the archive for the thing `id`.
+fn ProShelf.file(s: ProShelf, id: str, end: str) -> Option<Member> {
+    for m in s.members { if m.name.ends_with(end) && bare_stem(m.name) == id { return .Some(m.clone()) } }
+    .None
+}
+
+/// What the index says of the symbol `id` by the devices that use it: the last of them, or the first with a footprint.
+struct Wearer { about: str = "", tags: str = "", attrs: Map<str, str> = Map.new(), print: str = "" }
+
+fn ProShelf.wearer(s: ProShelf, id: str) -> Wearer fails { Broken } {
+    let w = Wearer {}
+    let devices = s.index.get_view("devices") ?? return w
+    for k in sorted_keys(devices.to_owned()) {
+        let d = devices.get_view(k) ?? continue
+        let a = d.get_view("attributes") ?? continue
+        if a.get_view("Symbol") is .Some(.Str { value }) { if value != id { continue } } else { continue }
+        w.about = ""
+        for word in ["description", "desc"] { if d.get_view(word) is .Some(.Str { value }) { w.about = value.clone() } }
+        w.attrs = epro_string_map(a.to_owned())
+        if d.get_view("custom_tags") is .Some(.Str { value }) { w.tags = value.clone() }
+        if a.get_view("Footprint") is .Some(.Str { value }) {
+            if s.index.get_view("footprints") is .Some(prints) {
+                if prints.get_view(value) is .Some(p) { w.print = shelf_title(p.to_owned()) catch { _ => "" }; break }
+            }
+        }
+    }
+    w
+}
+
+/// The name of a library by its file, as one of KiCad's.
+fn archive_library(path: str) -> str {
+    let bits = path.split("/")
+    let leaf = bits[bits.len() - 1].clone()
+    if (try leaf.rfind(".")).ok() is .Some(at) { leaf = leaf[0..at].clone() }
+    for c in [":", "\t", "\n", "\r"] { leaf = leaf.replace(c, "_") }
+    leaf
+}
+
+/// The symbols of an archive, by name. A failure without words is something only KiCad reads.
+pub fn read_easyeda_pro_symbols(path: str, move data: Vec<u8>, mut heard: EsHeard) -> Vec<(str, str)> fails { Broken } {
+    let s = open_shelf(path, move data)?
+    let lib = archive_library(path)
+    let out: Vec<(str, str)> = []
+    for (title, id) in s.names("symbols")? {
+        let Some(m) = s.file(id, ".esym") else { continue }
+        let w = s.wearer(id)?
+        let text = std.text.from_utf8_slice(m.open(s.data)?) ?? fail broken("")
+        let rows: Vec<std.json.Value> = []
+        // Here KiCad takes no line that is not JSON, other than for a sheet.
+        for l in text.replace("\r\n", "\n").replace("\r", "\n").split("\n") { rows.push(pro_json(l, "JSON error reading '${m.name}'")?) }
+        let info = epro_parse_symbol(rows, title, lib, w.print, w.about, w.tags, w.attrs, mut heard) catch { Broken { what } => fail epro_said(m.name, what) }
+        out.push((easy_name(title), es_tenths(info.tree).pretty()))
+    }
+    out
+}
+
+/// The footprints of an archive, by name. A failure without words is something only KiCad reads.
+pub fn read_easyeda_pro_footprints(path: str, move data: Vec<u8>) -> Vec<Item> fails { Broken } {
+    let s = open_shelf(path, move data)?
+    let names = s.names("footprints")?
+    let project = pro_project(s.index.clone())?
+    let out: Vec<Item> = []
+    let board = Board.new()
+    for (title, id) in names {
+        // What was made before something goes wrong stays, which is for KiCad to do.
+        let m = s.file(id, ".efoo") ?? fail broken("")
+        let rows: Vec<std.json.Value> = []
+        for block in (try json_blocks(m.open(s.data)?)).ok() ?? fail broken("") { for r in block { rows.push(r.clone()) } }
+        let f = read_part(project, "", id, title, rows) catch { _ => fail broken("") }
+        f.value.text = title.clone()
+        if f.reference.at.x == 0 && f.reference.at.y == 0 { f.place_fields()? }
+        out.push(board.library_item(f, easy_name(title), pt(0, 0), [], true))
+    }
+    out
+}

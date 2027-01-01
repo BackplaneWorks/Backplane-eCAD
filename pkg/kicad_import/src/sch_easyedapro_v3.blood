@@ -396,8 +396,6 @@ fn epro3_parse_symbol(
             let plen = epro_scale(real3(pb, "length"))
             let turn = real3(pb, "rotation")
             let prot = if turn == 90.0 { 90i64 } else if turn == 180.0 { 180 } else if turn == 270.0 { 270 } else { 0 }
-            let pshape = word3(pb, "pinShape")
-            let style = if pshape == "INVERTED" || pshape == "INVERTED_CLOCK" { "inverted" } else { "line" }
 
             epro_grow(mut has_bb, mut bx0, mut by0, mut bx1, mut by1, px, py)
             let (dx, dy) = match prot { 0 => (plen, 0i64), 90 => (0i64, -plen), 180 => (-plen, 0i64), 270 => (0i64, plen), _ => (plen, 0i64) }
@@ -441,7 +439,8 @@ fn epro3_parse_symbol(
             u_pins.push(.List([
                 kicad_sexpr.atom("pin"),
                 kicad_sexpr.atom(ptype),
-                kicad_sexpr.atom(style),
+                // KiCad reads that a pin is inverted and makes nothing of it.
+                kicad_sexpr.atom("line"),
                 epro_at(px, -py, prot),
                 kicad_sexpr.atoms("length", [epro_mm(plen)]),
                 .List([kicad_sexpr.atom("name"), kicad_sexpr.quoted(pname), epro_effects_tree(EproFont { size_nm: pname_sz }, false)]),

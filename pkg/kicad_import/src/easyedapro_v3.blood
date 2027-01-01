@@ -53,7 +53,9 @@ fn id_parts(id: str) -> Vec<str> {
     out
 }
 
+/// Adds the documents of the kinds `wanted`. A thing whose newest line has nothing in it was deleted, and is left out.
 fn read_papers(name: str, text: str, mut out: Vec<Paper>, wanted: [str]) fails { Broken } {
+    let first = out.len()
     let places: Map<str, u64> = Map.new()
     let (skip, begun) = (true, false)
     let at_line: u64 = 0
@@ -86,6 +88,12 @@ fn read_papers(name: str, text: str, mut out: Vec<Paper>, wanted: [str]) fails {
         } }
         if !one.id.is_empty() { places.insert(one.id.clone(), out[at].rows.len()) }
         out[at].rows.push(one)
+    }
+    for i in first..out.len() {
+        if !out[i].rows.any({ r => r.body is .Null }) { continue }
+        let kept: Vec<Item3> = []
+        for r in out[i].rows { if !(r.body is .Null) { kept.push(r.clone()) } }
+        out[i].rows = move kept
     }
 }
 
@@ -487,6 +495,13 @@ test "of several rows with one name the newest counts, and rows of other documen
     let mut_out3: Vec<Paper> = []
     read_papers("x.epru", r#"{"type":"DOCHEAD"}||"#, mut mut_out3, ["PCB"])?
     assert mut_out3.is_empty()
+}
+
+test "a thing whose newest line has nothing in it was deleted" {
+    let head = r#"{"type":"DOCHEAD"}||{"docType":"PCB","uuid":"u1"}|"#
+    let out: Vec<Paper> = []
+    read_papers("x.epru", "$head\n${r#"{"type":"LINE","id":"a","ticket":1}||{"width":1}|"#}\n${r#"{"type":"LINE","id":"b","ticket":1}||{"width":2}|"#}\n${r#"{"type":"LINE","id":"a","ticket":2}|||"#}", mut out, ["PCB"])?
+    assert out[0].rows.len() == 1 && out[0].rows[0].id == "b"
 }
 
 test "a pad says its shape and hole in words" {

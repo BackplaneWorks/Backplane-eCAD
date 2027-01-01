@@ -18,7 +18,7 @@ FP = {".lbr", ".pcblib", ".intlib", ".elibz", ".elibz2", ".epro", ".epro2", ".cp
 UUID = re.compile(r'"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"')
 
 
-CLOCK = re.compile(r"^\d\d:\d\d:\d\d( [AP]M)?: ", re.M)
+CLOCK = re.compile(r"^\d{1,2}:\d\d:\d\d(?:[ \u202f][AP]M)?: ", re.M)
 PACKED = re.compile(r"\(data\s*\|([^|]*)\|\s*\)")
 
 
@@ -36,6 +36,12 @@ def texts(path):
 
 COPPER = re.compile(rb'<layer number="(\d|1[0-6])" [^>]*>')
 ON = re.compile(r'\(layers? [^()]*\)')
+
+
+def pictures(text):
+    """KiCad writes the pictures of a footprint that are on one layer in the order of their random ids."""
+    one = r"\n\t\t\(image\n(?:\t\t\t.*\n)+?\t\t\)"
+    return re.sub(f"(?:{one})+", lambda m: "".join(sorted(re.findall(one, m[0]))), text)
 
 
 def bare(result):
@@ -79,7 +85,7 @@ def one(job):
             except subprocess.TimeoutExpired:
                 return job, "timeout " + name, ""
             clean = lambda t: CLOCK.sub("", UUID.sub('"id"', t.replace(str(home), "~")))
-            got.append((r.returncode, clean(r.stdout), clean(r.stderr), {k: PACKED.sub(unpacked, clean(v)) for k, v in texts(out).items()}))
+            got.append((r.returncode, clean(r.stdout), clean(r.stderr), {k: pictures(PACKED.sub(unpacked, clean(v))) for k, v in texts(out).items()}))
     a, b = got[:2]
     if ordered:
         if bare(got[2]) != bare(a):
