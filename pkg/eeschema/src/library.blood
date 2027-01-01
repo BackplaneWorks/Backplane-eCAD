@@ -212,7 +212,9 @@ fn make_library(kind: str, path: str, disabled: bool) needs { std.sys.Fs } fails
 /// One item as its library stores it. A footprint has no parent and keeps its own text.
 priv struct Item { name: str, symbol: Option<eeschema.symbol_format.Entry>, text: str,
     /// The symbol as its file has it, and that file's format. None for one that derives from another.
-    written: Option<kicad_sexpr.Tree> = .None, version: i64 = 0 }
+    written: Option<kicad_sexpr.Tree> = .None, version: i64 = 0,
+    /// Why it cannot be copied, or empty.
+    refused: str = "" }
 
 fn symbols_of(text: str, what: str) -> Vec<eeschema.symbol_format.Entry> fails { Trouble } {
     eeschema.symbol_format.read(text) catch {
@@ -244,7 +246,9 @@ fn is_folder_library(path: str) -> bool needs { std.sys.Fs } { path.ends_with(".
 // ---- The files of a symbol library ----
 
 /// A `.kicad_sym` file: where each symbol is in its text, and what becomes of them. All else keeps its bytes, the format too.
-priv struct Sheet { file: str, text: str, version: i64, end: u64, symbols: Vec<Place>, new: Vec<(str, str)> = [], gone: Vec<str> = [] }
+priv struct Sheet { file: str, text: str, version: i64, end: u64, symbols: Vec<Place>, new: Vec<(str, str)> = [], gone: Vec<str> = [],
+    /// Not read from the disk.
+    fresh: bool = false }
 priv struct Place { name: str, from: u64, to: u64 }
 
 fn sheet(move file: str, move text: str) -> Sheet fails { Trouble } {
@@ -267,8 +271,12 @@ fn sheet(move file: str, move text: str) -> Sheet fails { Trouble } {
 /// A library file without symbols.
 fn bare_sheet(move file: str, version: i64) -> Sheet fails { Trouble } {
     let by = if version < 20231120 { "(generator kicad_symbol_editor)" } else { "(generator \"kicad_symbol_editor\")\n\t(generator_version \"10.99\")" }
-    sheet(file, "(kicad_symbol_lib\n\t(version $version)\n\t$by\n)\n")?
+    let out = sheet(file, "(kicad_symbol_lib\n\t(version $version)\n\t$by\n)\n")?
+    out.fresh = true
+    out
 }
+
+fn blank(path: str) -> bool needs { std.sys.Fs } fails { Trouble } { read_file(path)?.trim().is_empty() }
 
 /// The files of the library at `path`, in the order `load_symbols` reads them.
 fn sheets(path: str) -> Vec<Sheet> needs { std.sys.Fs } fails { Trouble } {
@@ -287,7 +295,7 @@ fn sheets(path: str) -> Vec<Sheet> needs { std.sys.Fs } fails { Trouble } {
 /// whatever reads the folder reads already.
 fn sheet_for(mut all: Vec<Sheet>, path: str, name: str) -> u64 needs { std.sys.Fs } fails { Trouble } {
     for i in 0..all.len() { if all[i].symbols.any({ p => p.name == name }) || all[i].new.any({ n => n.0 == name }) { return i } }
-    let file = if is_folder_library(path) { kicad_sexpr.join_file(path, "${kicad_sexpr.item_file_name(name)}.kicad_sym") } else { path.clone() }
+    let file = if is_folder_library(path) { kicad_sexpr.join_file(path, file_of("symbol", name)) } else { path.clone() }
     for i in 0..all.len() { if all[i].file == file { return i } }
     let version: i64 = 0
     for s in all { if s.version > version { version = s.version } }
@@ -295,14 +303,42 @@ fn sheet_for(mut all: Vec<Sheet>, path: str, name: str) -> u64 needs { std.sys.F
     all.len() - 1
 }
 
-/// The symbol `x` under `name` in the words of format `version`.
-fn fitted(x: Item, name: str, version: i64) -> str fails { Trouble } {
-    if x.symbol is .Some(e) {
-        let what = eeschema.symbol_older.unreadable(e.body)
-        if !what.is_empty() { fail because("$what, and then not the whole library either; nothing of this symbol was written") }
+fn file_of(kind: str, name: str) -> str { "${kicad_sexpr.item_file_name(name)}${if kind == "symbol" { ".kicad_sym" } else { ".kicad_mod" }}" }
+
+/// Whether some system takes the two for one file name: they differ in case only, or perhaps in how they spell the same letters,
+/// with combining marks or as one character. Which letter a mark makes is not looked up: "o\u{308}" and "\u{e9}" count as one, which
+/// refuses too much, and never too little in Latin, Greek, Cyrillic, kana and Hangul. For the marks of other scripts, and for two
+/// characters that Unicode calls one without any mark, there is only the look at the disk before each new file.
+/// Such two have the same stars in `plain_letters`.
+fn one_file(x: (str, str, u64), y: (str, str, u64)) -> bool { x.0 == y.0 || x.1 == y.1 && x.2 + y.2 > 0 }
+
+// In small letters; the same with a star for each letter outside ASCII or with marks; and the number of marks.
+fn plain_letters(name: str) -> (str, str, u64) {
+    let small = name.lower().replace("\u{b5}", "\u{3bc}")
+    let letters: Vec<str> = []
+    let marks: u64 = 0
+    for c in small.chars() {
+        let n = c.to_u64()
+        // Accents, the later parts of a Hangul syllable, and the two sound marks of kana.
+        if n >= 0x300 && n < 0x370 || n >= 0x1160 && n < 0x1200 || n == 0x3099 || n == 0x309a {
+            marks += 1
+            if !letters.is_empty() { letters[letters.len() - 1] = "*" }
+        } else { letters.push(if n > 127 { "*" } else { std.text.from_scalar(c) }) }
     }
-    if x.written is .Some(t) { if x.version == version { return eeschema.symbol_format.renamed(t, name).pretty_at(1).trim() } }
+    let all = ""
+    for l in letters { all.push(l) }
+    (small, all, marks)
+}
+
+/// The symbol `x` under `name` in the words of format `version`. In the format it has already it keeps its own, if they all belong there.
+fn fitted(x: Item, name: str, version: i64) -> str fails { Trouble } {
+    if !x.refused.is_empty() { fail because(x.refused) }
     let .Some(e) = x.symbol else { fail because("there is no symbol '$name'") }
+    let what = eeschema.symbol_older.unreadable(e.body)
+    if !what.is_empty() { fail because("$what, and then not the whole library either; nothing of this symbol was written") }
+    if x.written is .Some(t) {
+        if x.version == version && eeschema.symbol_older.belongs(t, version) { return eeschema.symbol_format.renamed(t, name).pretty_at(1).trim() }
+    }
     let t = eeschema.symbol_older.fitted(eeschema.symbol_format.renamed(e.body, name), version) catch { eeschema.symbol_older.Unfit.Newer { what } => {
         fail because("the symbol does not fit into this library, which has format $version: $what; nothing of this symbol was written") } }
     t.pretty_at(1).trim()
@@ -343,7 +379,7 @@ fn Sheet.written(s: Sheet) -> str {
 
 /// Writes the files with changes. All are made and read back before the first is written.
 fn store_sheets(path: str, all: [Sheet]) needs { std.sys.Fs } fails { Trouble } {
-    let made: Vec<(str, str)> = []
+    let made: Vec<(str, str, bool)> = []
     for s in all {
         if s.new.is_empty() && s.gone.is_empty() { continue }
         let text = s.written()
@@ -352,12 +388,15 @@ fn store_sheets(path: str, all: [Sheet]) needs { std.sys.Fs } fails { Trouble } 
         for p in s.symbols {
             if eeschema.symbol_format.find(there, p.name).is_some() == (has(s.gone, p.name) && !s.new.any({ n => n.0 == p.name })) { fail because("'${p.name}' cannot be read back; nothing was written") }
         }
-        made.push((s.file.clone(), if there.is_empty() && is_folder_library(path) { "" } else { text }))
+        made.push((s.file.clone(), if there.is_empty() && is_folder_library(path) { "" } else { text }, s.fresh))
     }
+    if made.is_empty() { return }
     if is_folder_library(path) && !exists(path) { std.sys.Fs.make_dir_all(path) catch { std.sys.IoError { .. } => { fail because("cannot create '$path'") } } }
     let done: Vec<str> = []
     for m in made {
         try {
+            // Another name may be this file, too, and have been written just before.
+            if m.2 && exists(m.0) && !blank(m.0)? { fail because("'${m.0}' is another file's name on this system") }
             if m.1.is_empty() { std.sys.Fs.remove(m.0) catch { std.sys.IoError { .. } => { fail because("cannot delete '${m.0}'") } } } else { write_file(m.0, m.1)? }
         } catch { Trouble.Because { why } => {
             fail because(if done.is_empty() { "$why; the library is as it was" } else { "$why; already changed: ${joined(done)}" })
@@ -365,6 +404,8 @@ fn store_sheets(path: str, all: [Sheet]) needs { std.sys.Fs } fails { Trouble } 
         done.push(m.0.clone())
     }
 }
+
+fn other_file(file: str, kind: str) -> str { "'$file' is another file's name on this system; nothing of this $kind was written" }
 
 fn has(names: [str], name: str) -> bool {
     for n in names { if n == name { return true } }
@@ -517,7 +558,7 @@ fn source(r: ItemsRequest, from: Option<Row>) -> Vec<Item> needs { std.sys.Fs } 
         let item = Item { name: name.clone(), text: "", symbol: match body {
             .Some(b) => .Some(eeschema.symbol_format.Entry { name, parent: "", body: b }),
             .None => .None,
-        } }
+        }, refused: eeschema.symbol_format.not_flat(entries, i) }
         if entries[i].parent.is_empty() && i < written.len() {
             let file = files[written[i].0]
             let own = file.symbols[written[i].1]
@@ -532,8 +573,8 @@ fn source(r: ItemsRequest, from: Option<Row>) -> Vec<Item> needs { std.sys.Fs } 
 /// Copies symbols or footprints from a file, a folder, text or another library into a KiCad library.
 /// A symbol library keeps its format and every byte of the symbols that are not named; each file of a folder library its own.
 /// Each item has its own answer: the library ends with the bytes of a request for only the accepted ones, in whatever order they
-/// were asked for, and a refused one always says why. `dry_run` tells what would be refused now, so the answers of the real
-/// request still count. A disk that fails halfway through a folder library leaves the files written before it.
+/// were asked for, and a refused one always says why. Two that would get one name, or one file on some system, are both refused.
+/// `dry_run` tells what would be refused now, so the answers of the real request still count. A disk that fails halfway through a folder library leaves the files written before it.
 pub fn import_items(r: ItemsRequest) -> ItemsReply needs { std.sys.Fs } {
     try {
         if r.kind != "symbol" && r.kind != "footprint" { fail because("ImportLibraryItems needs type LT_SYMBOL or LT_FOOTPRINT") }
@@ -591,17 +632,25 @@ fn store(r: ItemsRequest, to: Row, move from: Vec<Item>, importing: bool) -> Ite
         for i in 0..from.len() { if from[i].name == n { at = .Some(i) } }
         order.push((n.clone(), at))
     }
+    // Under which name each comes, before anything is written.
+    let names: Vec<str> = []
     for o in order {
+        let wanted = r.rename.lookup(o.0) ?? o.0.clone()
+        names.push(if r.kind == "symbol" { eeschema.symbol_format.stored_name(wanted) } else { move wanted })
+    }
+    let held: Vec<str> = []
+    if r.kind == "footprint" { for p in present { held.push("$p.kicad_mod") } }
+    else { for f in files { if !f.symbols.is_empty() { held.push(std.path.file_name(f.file) ?? "") } } }
+    let barred = clashes(r.kind, to.path, order, names, present, held)
+    for k in 0..order.len() {
+        let o = order[k]
+        let name = names[k].clone()
         let .Some(at) = o.1 else {
-            let wanted = r.rename.lookup(o.0) ?? o.0.clone()
-            let name = if r.kind == "symbol" { eeschema.symbol_format.stored_name(wanted) } else { move wanted }
             out.items.push(ItemResult { library: r.library.clone(), name, status: "LIS_NOT_FOUND", source_name: o.0.clone(),
                 message: "no ${r.kind} '${o.0}' in the source (${from.len()} ${r.kind}s)" })
             continue
         }
         let x = from[at]
-        let wanted = r.rename.lookup(x.name) ?? x.name.clone()
-        let name = if r.kind == "symbol" { eeschema.symbol_format.stored_name(wanted) } else { wanted.clone() }
         let row = ItemResult { library: r.library.clone(), name: name.clone(), status: "LIS_SAVED",
             source_name: if importing && name != x.name { x.name.clone() } else { "" } }
         // A footprint goes by its file's name.
@@ -610,40 +659,116 @@ fn store(r: ItemsRequest, to: Row, move from: Vec<Item>, importing: bool) -> Ite
         if name.is_empty() {
             row.status = "LIS_FAILED"
             row.message = "the item has no name"
+        } else if !barred[k].is_empty() {
+            row.status = "LIS_FAILED"
+            row.message = barred[k].clone()
         } else if there && !r.overwrite {
             row.status = "LIS_EXISTS"
             row.message = "already in the library; set overwrite to replace it"
-        } else if r.kind == "symbol" && x.symbol.is_none() {
-            row.status = "LIS_FAILED"
-            row.message = "the symbol it derives from is not in the source"
         } else if r.kind == "symbol" {
             let i = sheet_for(mut files, to.path, name)?
             let fits: Result<str, str> = try { .Ok(fitted(x, name, files[i].version)?) } catch { Trouble.Because { why } => .Err(why.clone()) }
             match fits {
                 .Ok(text) => {
                     row.replaced = there
-                    if r.dry_run { row.status = "LIS_WOULD_SAVE" } else {
-                        files[i].put(name, text)
-                        if !there { present.push(move key) }
-                    }
+                    if r.dry_run { row.status = "LIS_WOULD_SAVE" } else { files[i].put(name, text) }
+                    if !there { present.push(move key) }
                 }
                 .Err(why) => { row.status = "LIS_FAILED"; row.message = why }
             }
         } else if r.dry_run {
             row.status = "LIS_WOULD_SAVE"
             row.replaced = there
+            if !there { present.push(move key) }
         } else {
             row.replaced = there
             if !exists(to.path) {
                 std.sys.Fs.make_dir_all(to.path) catch { std.sys.IoError { .. } => { fail because("cannot create '${to.path}'") } }
             }
-            write_file(kicad_sexpr.join_file(to.path, "$key.kicad_mod"), footprint_named(x.text, name)?)?
-            if !there { present.push(move key) }
+            let file = kicad_sexpr.join_file(to.path, "$key.kicad_mod")
+            if !there && exists(file) {
+                row.status = "LIS_FAILED"
+                row.message = other_file("$key.kicad_mod", r.kind)
+            } else {
+                write_file(file, footprint_named(x.text, name)?)?
+                if !there { present.push(move key) }
+            }
         }
         out.items.push(move row)
     }
     store_sheets(to.path, files)?
     out
+}
+
+/// For each of the request why it cannot go under its name, whatever is in it, or empty. `held` are the library's files with
+/// something in them.
+fn clashes(kind: str, path: str, order: [(str, Option<u64>)], names: [str], present: [str], held: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let folder = kind == "footprint" || is_folder_library(path)
+    let there = Map.new<str, bool>()
+    for p in present { there.insert(p.clone(), true) }
+    let out: Vec<str> = []
+    // Who goes under a name, and which new files look alike.
+    let same = Map.new<str, Vec<u64>>()
+    let alike = Map.new<str, Vec<u64>>()
+    let letters: Vec<(str, str, u64)> = []
+    let fresh: Vec<bool> = []
+    // A footprint goes by its file's name.
+    let keys: Vec<str> = []
+    for n in names { keys.push(if kind == "symbol" { n.clone() } else { kicad_sexpr.item_file_name(n) }) }
+    for k in 0..order.len() {
+        out.push("")
+        letters.push(plain_letters(file_of(kind, names[k])))
+        let asked = order[k].1.is_some()
+        fresh.push(asked && !there.contains(keys[k]))
+        if !asked { continue }
+        let who = same.lookup(keys[k]) ?? []
+        who.push(k)
+        same.insert(keys[k].clone(), move who)
+        if !folder || !fresh[k] { continue }
+        let near = alike.lookup(letters[k].1) ?? []
+        near.push(k)
+        alike.insert(letters[k].1.clone(), move near)
+    }
+    let files = Map.new<str, Vec<u64>>()
+    let spelled: Vec<(str, str, u64)> = []
+    for i in 0..held.len() {
+        spelled.push(plain_letters(held[i]))
+        let near = files.lookup(spelled[i].1) ?? []
+        near.push(i)
+        files.insert(spelled[i].1.clone(), move near)
+    }
+    for k in 0..order.len() {
+        let .Some(own) = order[k].1 else { continue }
+        if (same.lookup(keys[k]) ?? []).find_index({ i => (order[i].1 ?? own) != own }) is .Some(at) {
+            let i = (same.lookup(keys[k]) ?? [])[at]
+            out[k] = "'${order[i].0}' of the same request goes under the name '${keys[k]}' too; neither was written"
+            continue
+        }
+        if !folder || !fresh[k] { continue }
+        let file = file_of(kind, names[k])
+        let near = alike.lookup(letters[k].1) ?? []
+        for i in near {
+            if (order[i].1 ?? own) != own && one_file(letters[k], letters[i]) {
+                out[k] = "'${names[k]}' and '${names[i]}' of the same request are one file name on some systems; neither was written"
+                break
+            }
+        }
+        if !out[k].is_empty() { continue }
+        let near_held = files.lookup(letters[k].1) ?? []
+        for i in near_held {
+            if one_file(letters[k], spelled[i]) { out[k] = "the library has a file '${held[i]}', which is the same file name as '$file' on some systems; nothing of this $kind was written"; break }
+        }
+        if out[k].is_empty() && exists(kicad_sexpr.join_file(path, file)) && !is_listed(path, file) {
+            out[k] = other_file(file, kind)
+        }
+    }
+    out
+}
+
+// Whether the folder has the file under exactly this name.
+fn is_listed(path: str, file: str) -> bool needs { std.sys.Fs } {
+    let all = try { files_in(path, file)? } catch { Trouble.Because { .. } => { return false } }
+    has(all, file)
 }
 
 /// Deletes items. Symbols that derive from a deleted one go with it, and are named in its
