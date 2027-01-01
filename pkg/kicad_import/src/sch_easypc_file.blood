@@ -1,0 +1,171 @@
+namespace kicad_import
+
+// The compound file around an Easy-PC or DesignSpark design, opened in KiCad's order: what is wrong in it is told by what KiCad comes to first.
+
+const EPC_FILE_KINDS: [str; 5] = ["PCB Design", "Schematic Design", "PCB Symbol Library", "Schematic Symbol Library", "Component Library"]
+const EPC_NO_FILE: str = "Not an Easy-PC / DesignSpark file: no compound file signature."
+
+/// The file, with the number, kind and name of what stands in its root.
+struct EpcBox { c: Compound, top: Vec<(u64, u64, Vec<u8>)> = [] }
+
+fn epc_torn(what: str) -> Broken { broken("Easy-PC compound file is malformed: $what.") }
+
+fn epc_open(move data: Vec<u8>) -> EpcBox fails { Broken } {
+    if !is_compound(data) { fail broken(EPC_NO_FILE) }
+    let sector: u64 = if little(data, 26, 2) == 3 { 512 } else { 4096 }
+    if data.len() < sector * 3 { fail epc_torn("File corrupted") }
+    let box = EpcBox { c: Compound { data, fat: [], small_fat: [], small: [], sector, small_sector: 64, mini_start: NO_ENTRY, limit: 0, places: Map.new() } }
+    box.c.limit = little(box.c.data, 56, 4)
+    let root = box.entry(0)?
+    box.c.mini_start = little(box.c.data, root + 116, 4)
+    box.named(0)?
+    let seen: Set<u64> = Set.new()
+    seen.insert(0)
+    let folders: Vec<u64> = [0]
+    while !folders.is_empty() {
+        let folder = folders[folders.len() - 1]
+        let _ = (try folders.pop()).ok()
+        // The names of a folder are a tree, gone through from left to right.
+        let above: Vec<u64> = []
+        let at = little(box.c.data, box.named(folder)? + 76, 4)
+        while at != NO_ENTRY || !above.is_empty() {
+            while at != NO_ENTRY {
+                above.push(at)
+                if seen.contains(at) { fail epc_torn("directory entry $at is reached twice") }
+                seen.insert(at)
+                at = little(box.c.data, box.named(at)? + 68, 4)
+            }
+            let id = above[above.len() - 1]
+            let _ = (try above.pop()).ok()
+            let place = box.named(id)?
+            let kind = little(box.c.data, place + 66, 1)
+            if folder == 0 { box.top.push((id, kind, box.c.data[place..place + little(box.c.data, place + 64, 2) - 2].to_vec())) }
+            if kind == 1 || kind == 5 { folders.push(id) }
+            at = little(box.c.data, place + 72, 4)
+        }
+    }
+    box
+}
+
+/// Where entry `id` of the directory stands in the file.
+fn EpcBox.entry(b: EpcBox, id: u64) -> u64 fails { Broken } {
+    if b.c.data.len() / 128 <= id { fail epc_torn("") }
+    let (s, off) = b.c.locate_final_sector(little(b.c.data, 48, 4), id * 128) catch { e => fail epc_torn(e.what) }
+    b.c.sector_addr(s, off, 128) catch { e => fail epc_torn(e.what) }
+}
+
+fn EpcBox.named(b: EpcBox, id: u64) -> u64 fails { Broken } {
+    let at = b.entry(id)?
+    let n = little(b.c.data, at + 64, 2)
+    if n < 2 || n > 64 || n % 2 != 0 { fail epc_torn("directory entry $id") }
+    at
+}
+
+/// The first of that name in the root, by its place among them.
+fn EpcBox.find(b: EpcBox, name: str) -> Option<u64> {
+    for k in 0..b.top.len() {
+        let wide = b.top[k].2
+        let same = wide.len() == 2 * name.len()
+        for i in 0..name.len() { if same && little(wide, 2 * i, 2) != name.byte(i).to_u64() { same = false } }
+        if same { return .Some(k) }
+    }
+    .None
+}
+
+fn EpcBox.read(b: EpcBox, k: u64) -> Vec<u8> fails { Broken } {
+    let id = b.top[k].0
+    if b.top[k].1 != 2 { fail epc_torn("directory entry $id is not a stream") }
+    let at = b.entry(id)?
+    let size = little(b.c.data, at + 120, if little(b.c.data, 26, 2) == 3 { 4 } else { 8 })
+    if size > b.c.data.len() { fail epc_torn("stream $id is larger than the file") }
+    b.c.chain(little(b.c.data, at + 116, 4), size) catch { e => fail epc_torn(e.what) }
+}
+
+/// Which of Easy-PC's files it is, counted in `EPC_FILE_KINDS`.
+fn EpcBox.kind(b: EpcBox) -> u64 fails { Broken } {
+    let k = b.find("\u{5}FileType") ?? fail broken("Easy-PC / DesignSpark file has no FileType stream.")
+    let raw = b.read(k)?
+    let n: u64 = 0
+    while n < raw.len() && raw[n] != '\n' { n += 1 }
+    for i in 0..EPC_FILE_KINDS.len() {
+        let same = n == EPC_FILE_KINDS[i].len()
+        for at in 0..n { if same && raw[at] != EPC_FILE_KINDS[i].byte(at) { same = false } }
+        if same { return i }
+    }
+    fail broken("Easy-PC / DesignSpark file type '${narrow(raw[0..n])}' is not supported.")
+}
+
+/// Whether Easy-PC's file type is that of a schematic.
+pub fn is_easypc_sch(data: [u8]) -> bool { epc_kind_of(data) == 1 }
+
+/// Whether Easy-PC's file type is that of a board.
+pub fn is_easypc_pcb(data: [u8]) -> bool { epc_kind_of(data) == 0 }
+
+fn epc_kind_of(data: [u8]) -> u64 {
+    if !is_compound(data) { return NO_ENTRY }
+    let b = epc_open(data.to_vec()) catch { _ => return NO_ENTRY }
+    b.kind() catch { _ => NO_ENTRY }
+}
+
+/// The design of a file called `path`, whether it is of a board, and what Windows keeps with the file.
+fn epc_design(move data: Vec<u8>, path: str) -> (Epc, bool, Vec<u8>) fails { Broken } {
+    let b = epc_open(move data)?
+    let kind = b.kind()?
+    if kind > 1 { fail broken("'$path' is a ${EPC_FILE_KINDS[kind]}, not a design.") }
+    let .Some(k) = b.find("Contents") else { fail broken("'$path' has no Contents stream.") }
+    if b.top[k].1 != 2 { fail broken("'$path' has no Contents stream.") }
+    let about: Vec<u8> = []
+    if b.find("\u{5}SummaryInformation") is .Some(s) { about = b.read(s)? }
+    let e = read_epc(b.read(k)?, kind == 0)?
+    (e, kind == 0, about)
+}
+
+/// What Windows keeps with a document: the title and four remarks, and when it was saved, in seconds since 1970.
+struct EpcAbout { words: Vec<str> = ["", "", "", "", ""], saved: Option<i64> = .None }
+
+fn epc_about_word(d: [u8], at: u64) -> u64 fails { Broken } { epc_about_has(d, at, 4)?; little(d, at, 4) }
+fn epc_about_has(d: [u8], at: u64, n: u64) fails { Broken } { if at > d.len() || d.len() - at < n { fail broken("Easy-PC SummaryInformation is cut short at $at.") } }
+
+fn epc_about(d: [u8]) -> EpcAbout fails { Broken } {
+    let out = EpcAbout {}
+    if d.is_empty() { return out }
+    if epc_about_word(d, 0)? & 0xffff != 0xfffe { fail broken("Easy-PC SummaryInformation has no byte order mark.") }
+    let want: [u8; 16] = [0xe0, 0x85, 0x9f, 0xf2, 0xf9, 0x4f, 0x68, 0x10, 0xab, 0x91, 0x08, 0, 0x2b, 0x27, 0xb3, 0xd9]
+    let section: u64 = 0
+    for i in 0..epc_about_word(d, 24)? {
+        let at = 28 + i * 20
+        epc_about_has(d, at, 16)?
+        let same = true
+        for k in 0..16u64 { if d[at + k] != want[k] { same = false } }
+        if same { section = epc_about_word(d, at + 16)? }
+        if section != 0 { break }
+    }
+    if section == 0 { return out }
+    for i in 0..epc_about_word(d, section + 4)? {
+        let at = section + 8 + i * 8
+        let id = epc_about_word(d, at)?
+        let to = section + epc_about_word(d, at + 4)?
+        let kind = epc_about_word(d, to)? & 0xffff
+        if kind == 30 {
+            let n = epc_about_word(d, to + 4)?
+            epc_about_has(d, to + 8, n)?
+            let end = to + 8
+            while end < to + 8 + n && d[end] != 0 { end += 1 }
+            if id >= 2 && id <= 6 { out.words[id - 2] = epc_ansi(d[to + 8..end]) }
+        } else if kind == 64 && id == 13 {
+            let low = epc_about_word(d, to + 4)?
+            let ticks = low | (epc_about_word(d, to + 8)? << 32)
+            if ticks != 0 { out.saved = .Some((ticks / 10000000).to_i64() - 11644473600) }
+        }
+    }
+    out
+}
+
+/// The day a document was saved, where the computer is. Before 1970 and after 2038 KiCad knows no summer time.
+fn epc_saved_day(saved: Option<i64>) -> str needs { std.sys.Clock } {
+    let t = saved ?? return ""
+    let u = t + (if t >= 0 && t < 2147483647 { epc_ahead(t) } else { std.num.min(epc_ahead(1735689600), epc_ahead(1751328000)) })
+    epc_day((u - ((u % 86400) + 86400) % 86400) / 86400)
+}
+
+fn epc_ahead(t: i64) -> i64 needs { std.sys.Clock } { std.sys.Clock.zone_offset(std.time.Timestamp { ns: t * 1000000000 }) catch { _ => 0 } }

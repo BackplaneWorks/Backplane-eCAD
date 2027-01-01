@@ -28,7 +28,7 @@ fn read_design(kind: str, move s: Source, mut told: Vec<str>) -> kicad_import.Sc
         "PADS Logic" if s.data.len() > 1 && s.data[0] == 0 && s.data[1] == 0xfe => kicad_import.read_sch_pads_binary(s.data, s.path, s.stem, s.fonts)?,
         "PADS Logic" => kicad_import.read_sch_pads(s.data, s.path, kicad_cli.import_job.stem_of(s.path), s.stem)?,
         "TARGET 3001!" => kicad_import.read_sch_target3001_with_fonts(s.path, s.data, s.stem, kicad_cli.plot.places_here())?,
-        "Easy-PC" => kicad_import.read_easypc_sch(move s.data, s.path)?,
+        "Easy-PC" => kicad_import.read_easypc_sch(move s.data, s.path, mut told)?,
         _ => fail kicad_import.Broken { what: "" },
     }
 }
@@ -159,7 +159,6 @@ fn find_kind(name: str, data: [u8]) -> Found {
     }
     if ending == "sch" && boxed && kicad_import.is_easypc_sch(data) { return .Kind("Easy-PC") }
     if ending == "prj" && kicad_import.is_easypc_project(data) { return .Kind("Easy-PC") }
-    if ending == "prj" || (ending == "sch" && boxed) { return .Unsure }
     if ending == "t3001" && data.len() >= 8 {
         if (data[0] != 0 || data[1] != 0) && data[2] == 0 && data[3] == 0 && data[5] == 0 && data[6] == 0 && data[7] == 0 { return .Kind("TARGET 3001!") }
     }
@@ -479,6 +478,11 @@ fn run_inner(args: [str], for_project: bool, others: [str]) -> (u8, Vec<ProjectS
         kicad_cli.paths.console(start)
         for t in told { kicad_cli.paths.console("$t\n") }
         kicad_cli.paths.console_error("Error during import: $what")
+        // A sheet that a project names and that is not there: wxWidgets says so as well.
+        if kind == "Easy-PC" && what.starts_with("Cannot read file '") && what.ends_with("'.") {
+            let gone = what[18..what.len() - 2].clone()
+            if (try std.sys.Fs.stat(gone)).ok() is .None { kicad_cli.paths.console_error("${kicad_cli.drill.creation_date()[11..19]}: Error: can't open file '$gone' (error 2: No such file or directory)") }
+        }
         return (3, empty, kicad_import.SchProject {})
     } }
     if d.sheets.is_empty() { kicad_cli.paths.console(start); kicad_cli.paths.console_error("Failed to load schematic"); return (3, empty, kicad_import.SchProject {}) }

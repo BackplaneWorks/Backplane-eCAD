@@ -3,7 +3,7 @@
 
 KiCad has no such board among its test files, so these are written at random the way its reader takes them, see sch_easypc_cases.py.
 N is the number of boards (60), SEED which, ONLY a pattern of names, P how many run at once; KEEP leaves the files.
-CHANGED is how many boards with some bytes changed or cut off come after them (0).
+CHANGED is how many with some bytes changed or cut off come after them (0), and ODD how many with names and pads that are hard to read (0).
 """
 import json, os, random, re, shutil, subprocess, sys
 
@@ -345,26 +345,30 @@ class Draw(cases.Draw):
         return nets
 
 
-def damaged(r, data):
-    data = bytearray(data)
-    if r.random() < .1: return bytes(data[:r.randrange(len(data))])
-    for _ in range(r.choice([1, 1, 1, 2, 4])):
-        at, n = r.randrange(len(data)), r.choice([1, 1, 2, 4])
-        data[at:at + n] = r.choice([bytes(n), b"\xff" * n, r.randbytes(n), bytes([data[at] ^ 1 << r.randrange(8)]) + data[at + 1:at + n]])
-    return bytes(data)
+def odd_board(r, d, design):
+    """Names KiCad reads in its own way, and pads and holes without a size or with one below nothing."""
+    if r.random() < .6: cases.odd_words(r, design)
+    if r.random() < .6:
+        for p in d.pads:
+            if r.random() < .5: p.size = r.choice([0, 0, -5000, 15000])
+            if r.random() < .5: p.nums[0] = r.choice([0, 1, 2, 3, 4, 7, 9])
+            if r.random() < .3: p.nums[2] = r.choice([0, -7000, 20000])
+            if r.random() < .3: p.nums[4] = r.choice([0, -3, 1000, 90000])
 
 
-def board(r, tag, hurt=False):
+def board(r, tag, hurt=False, odd=False):
     v = r.choice(cases.VERSIONS)
     own = v if r.random() < .8 else r.choice([x for x in cases.VERSIONS if (x > 7999) == (v > 7999)])
     d = Draw(r, v, own, r.choice([1, 1, 0x943e3, 0xcf153, 0xe002e, 0x311f3]))
-    streams = {"\x05FileType": b"PCB Design\nmore", "Contents": Archive(r, d.product).design(d.design(tag), v)}
+    streams = {"\x05FileType": b"PCB Design\nmore", "Contents": None}
+    design = d.design(tag)
+    if odd: odd_board(r, d, design)
+    streams["Contents"] = Archive(r, d.product).design(design, v)
     if r.random() < .5: streams["\x05SummaryInformation"] = cases.summary(r)
-    names = [l.name for l in d.layers]
+    names = [l.name for l in d.layers if isinstance(l.name, str)]
     chosen = {n: r.choice(["F.Cu", "B.Cu", "In1.Cu", "In3.Cu", "F.SilkS", "B.Mask", "User.3", "Cmts.User", "Nowhere"]) for n in r.sample(names, min(len(names), r.randint(0, 5)))}
     if r.random() < .3: chosen["Not there"] = "F.Cu"
-    if hurt: streams["Contents"] = damaged(r, streams["Contents"])
-    return cases.compound(streams), chosen if r.random() < .3 else None
+    return cases.damaged_file(r, streams) if hurt else cases.compound(streams), chosen if r.random() < .3 else None
 
 
 def main():
@@ -373,10 +377,11 @@ def main():
     os.makedirs(folder)
     seed, files = int(os.environ.get("SEED", "1")), []
     sound = int(os.environ.get("N", "60"))
-    for k in range(sound + int(os.environ.get("CHANGED", "0"))):
-        name = f"{'b' if k < sound else 'c'}{seed}_{k}"
+    changed = int(os.environ.get("CHANGED", "0"))
+    for k in range(sound + changed + int(os.environ.get("ODD", "0"))):
+        name = f"{'b' if k < sound else 'c' if k < sound + changed else 'o'}{seed}_{k}"
         if not re.search(os.environ.get("ONLY", ""), name): continue
-        data, chosen = board(random.Random(f"{seed}/{k}"), k, k >= sound)
+        data, chosen = board(random.Random(f"{seed}/{k}"), k, sound <= k < sound + changed, k >= sound + changed)
         files.append(folder + name + ".pcb")
         open(files[-1], "wb").write(data)
         if chosen is not None: json.dump(chosen, open(files[-1] + ".map", "w"))

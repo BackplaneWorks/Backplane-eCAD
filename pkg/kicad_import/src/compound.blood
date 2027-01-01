@@ -195,6 +195,11 @@ pub fn Compound.stream_strict(c: Compound, path: str) -> Option<Vec<u8>> fails {
     let .Some(place) = c.places.lookup(path) else { return .None }
     let (first, size) = place
     if size > 128 * 1024 * 1024 { fail Broken { what: "" } }
+    .Some(c.chain(first, size)?)
+}
+
+/// The `size` bytes that begin in sector `first`.
+fn Compound.chain(c: Compound, first: u64, size: u64) -> Vec<u8> fails { Broken } {
     let out = std.bytes.Bytes.with_capacity(size)
     let rem = size
     let s = first
@@ -217,7 +222,7 @@ pub fn Compound.stream_strict(c: Compound, path: str) -> Option<Vec<u8>> fails {
             s = c.next_mini_sector(s)?
         }
     }
-    .Some(out.into_vec())
+    out.into_vec()
 }
 
 /// Text in two bytes a letter, up to the first zero.

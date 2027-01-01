@@ -32,7 +32,8 @@ test "an Easy-PC board comes out as KiCad has it" {
         let data = epc_board_file()
         assert is_easypc_pcb(data) && !is_easypc_sch(data)
         let map: [(str, str); 4] = [("Bottom Copper", "In3.Cu"), ("Power Plane 0", "F.Cu"), ("Notes", "Cmts.User"), ("[Top]", "F.SilkS")]
-        let b = read_easypc_pcb(move data, map, true) catch { _ => { assert false; Board.new() } }
+        let said: Vec<Note> = []
+        let b = read_easypc_pcb(move data, "a.pcb", map, true, mut said) catch { _ => { assert false; Board.new() } }
         assert b.copper == 8 && b.names.lookup(8) == .Some("Bottom Copper") && b.names.lookup(19) == .Some("Notes")
         assert b.foots.len() == 4 && b.vias.len() == 2 && b.tracks.len() == 5 && b.clusters.len() == 3
         let backs: u64 = 0
@@ -48,7 +49,8 @@ test "an Easy-PC board cut short is refused" {
         let data = epc_board_file()
         data.truncate(data.len() / 2)
         let read = true
-        let _ = read_easypc_pcb(move data, [], false) catch { _ => { read = false; Board.new() } }
+        let said: Vec<Note> = []
+        let _ = read_easypc_pcb(move data, "a.pcb", [], false, mut said) catch { _ => { read = false; Board.new() } }
         assert !read
     }
 }
@@ -65,4 +67,24 @@ test "copper past the board's own turns over with an Easy-PC part" {
     // Of four layers the second inner one takes the place of the first, and a third goes there too.
     assert on.over(4).same(layers_of([B_CU, IN1_CU + 2, IN1_CU]))
     assert epc_mm(123456) == "12.3456mm" && epc_mm(5) == "0.0005mm"
+}
+
+/// The outline of a pad that is square at one end and round at the other.
+fn epc_bullet(size: i64, long: i64) -> Vec<Node> {
+    let l = Land { layer: F_CU, look: Look.Circle, size: pt(0, 0), offset: pt(0, 0) }
+    l.shape_up(4, size, long, 0) catch { _ => {} }
+    if l.parts.is_empty() { [] } else { l.parts[0].rings[0].nodes.clone() }
+}
+
+test "a pad with a round end and a size below nothing" {
+    // Inside out, but whole.
+    let long = epc_bullet(-5000, 20000)
+    assert long.len() == 3 && alike(long[0].p, pt(249900, 1000000)) && alike(long[1].p, pt(-249900, 1000000))
+    assert alike(long[2].p, pt(-249900, -1249900)) && alike(long[2].m, pt(0, -1000000)) && alike(long[2].e, pt(249900, -1249900))
+    // The sides cross: only the round end is left, and which way it goes depends on which part is larger.
+    let wide = epc_bullet(-5000, -1000)
+    assert wide.len() == 1 && alike(wide[0].p, pt(249900, -200000)) && alike(wide[0].e, pt(-249900, -200000))
+    let flat = epc_bullet(-5000, -250)
+    assert flat.len() == 1 && alike(flat[0].p, pt(-249900, -237500)) && alike(flat[0].e, pt(249900, -237500))
+    assert epc_bullet(-1, 20000).is_empty() && epc_bullet(0, 0).is_empty() && epc_bullet(5000, 20000).len() == 3
 }
