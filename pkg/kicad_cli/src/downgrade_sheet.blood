@@ -802,16 +802,16 @@ priv fn same_aliases(a: Map<str, Vec<str>>, b: Map<str, Vec<str>>) -> bool {
 /// The schematic `input` and all sheets below it, written into the folder `output`.
 priv fn lower_schematic(a: Ask, input: str, output: str, target: Target, mut losses: Vec<Loss>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { kicad_cli.upgrade.NoUpgrade } {
     let beside = LibraryCopy.of(plain_path(a.libraries), if a.dry { "" } else { from_root(output) })
-    if !beside.wrong.is_empty() { std.sys.Stdio.eprintln(beside.wrong); return BAD_ARGS }
+    if !beside.wrong.is_empty() { kicad_cli.paths.console_error(beside.wrong); return BAD_ARGS }
     let done = lower_sheets(a, input, target, mut losses)?
     if !done.closed.is_empty() { fail refuse("a sheet file that cannot be read") }
     kicad_cli.missing_fonts.say_in(input, false, mut Set.new())
     if done.counted { beside.lower(true, target, a, mut losses, a.at)? }
     if done.counted { say_losses(losses) }
-    for s in done.said { std.sys.Stdio.eprintln(s) }
+    for s in done.said { kicad_cli.paths.console_error(s) }
     if done.code != 0 || a.dry { return done.code }
-    if fated(losses, "block") { std.sys.Stdio.eprintln("Cannot export: the schematic uses features the target cannot represent."); return REFUSED }
-    if lossy(losses) && !a.force { std.sys.Stdio.eprintln("Export would lose data. Re-run with --force to export anyway."); return REFUSED }
+    if fated(losses, "block") { kicad_cli.paths.console_error("Cannot export: the schematic uses features the target cannot represent."); return REFUSED }
+    if lossy(losses) && !a.force { kicad_cli.paths.console_error("Export would lose data. Re-run with --force to export anyway."); return REFUSED }
     let files = done.files.clone()
     if !done.project.is_empty() {
         let leaf = kicad_cli.paths.leaf(input)
@@ -824,19 +824,20 @@ priv fn lower_schematic(a: Ask, input: str, output: str, target: Target, mut los
             let path = real_path(kicad_cli.paths.join(from_root(output), name))
             let copy = real_path(beside.to)
             if path == copy || path.starts_with("$copy/") || copy.starts_with("$path/") {
-                std.sys.Stdio.eprintln("The copied library folder overlaps a schematic or project output path. Choose a different library folder.")
+                kicad_cli.paths.console_error("The copied library folder overlaps a schematic or project output path. Choose a different library folder.")
                 return BAD_ARGS
             }
         }
     }
     let made = Made {}
-    if !made.create(from_root(output), true) { made.undo(); std.sys.Stdio.eprintln("The output path already exists or is inaccessible. Choose a new destination."); return BAD_ARGS }
+    if !made.create(from_root(output), true) { made.undo(); kicad_cli.paths.console_error("The output path already exists or is inaccessible. Choose a new destination."); return BAD_ARGS }
     let wrong = beside.save(mut made)
-    if !wrong.is_empty() { made.undo(); std.sys.Stdio.eprintln(wrong); return REFUSED }
+    if !wrong.is_empty() { made.undo(); kicad_cli.paths.console_error(wrong); return REFUSED }
     for f in files {
         let to = kicad_cli.paths.join(output, f.0)
-        if !kicad_cli.paths.ensure_parent(to) { made.undo(); std.sys.Stdio.eprintln("Could not create the schematic output folder."); return REFUSED }
-        kicad_cli.paths.save_bytes(to, std.bytes.of_str(f.1)) catch { _ => { made.undo(); std.sys.Stdio.eprintln("Could not save '$to'."); return REFUSED } }
+        if !kicad_cli.paths.ensure_parent(to) { made.undo(); kicad_cli.paths.console_error("Could not create the schematic output folder."); return REFUSED }
+        let data = if f.0.ends_with(".kicad_sch") { kicad_cli.paths.text_mode(f.1) } else { f.1.clone() }
+        kicad_cli.paths.save_bytes(to, std.bytes.of_str(data)) catch { _ => { made.undo(); kicad_cli.paths.console_error("Could not save '$to'."); return REFUSED } }
     }
     say("Saved downgraded schematic\n")
     0

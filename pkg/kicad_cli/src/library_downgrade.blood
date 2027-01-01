@@ -175,7 +175,10 @@ fn LibraryCopy.lower(mut c: LibraryCopy, sym: bool, target: Target, a: Ask, mut 
             if a.dry && (try kicad_sexpr.tree(src)).is_err() { continue }
             let done = if sym { downgrade_symbols(src, target, a.omit, true, at)? } else { downgrade_footprint(src, target, a.omit, at)? }
             merge_losses(mut losses, done.losses)
-            if kept { c.files.push((name.clone(), std.bytes.of_str(done.text))) }
+            if kept {
+                let bytes = std.bytes.of_str(kicad_cli.paths.text_mode(done.text))
+                c.files.push((name.clone(), move bytes))
+            }
         } else if kept && !c.to.is_empty() { c.files.push((name.clone(), std.sys.Fs.read(whole) catch { _ => fail refuse("a file that cannot be read") })) }
     }
 }
@@ -225,13 +228,13 @@ pub fn run_library(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std.sy
     let kind = if sym { "symbol" } else { "footprint" }
     let input = plain_path(a.input)
     let output = plain_path(a.output)
-    if !(std.sys.Fs.exists(input) ?? false) { std.sys.Stdio.eprintln("The $kind library does not exist or is not accessible"); return BAD_INPUT }
+    if !(std.sys.Fs.exists(input) ?? false) { kicad_cli.paths.console_error("The $kind library does not exist or is not accessible"); return BAD_INPUT }
     if !a.dry {
-        if output.is_empty() { std.sys.Stdio.eprintln("An output library is required. Use --output."); return BAD_ARGS }
-        if from_root(output) == from_root(input) { std.sys.Stdio.eprintln("The output must differ from the $kind library."); return BAD_ARGS }
+        if output.is_empty() { kicad_cli.paths.console_error("An output library is required. Use --output."); return BAD_ARGS }
+        if from_root(output) == from_root(input) { kicad_cli.paths.console_error("The output must differ from the $kind library."); return BAD_ARGS }
     }
-    if design_file(a.report) { std.sys.Stdio.eprintln("The report file must not be a design or library file."); return BAD_ARGS }
-    let .Some(target) = find_target(a.target) else { std.sys.Stdio.eprintln("Unknown target version '${a.target}'. Valid targets: ${target_names()}"); return BAD_ARGS }
+    if design_file(a.report) { kicad_cli.paths.console_error("The report file must not be a design or library file."); return BAD_ARGS }
+    let .Some(target) = find_target(a.target) else { kicad_cli.paths.console_error("Unknown target version '${a.target}'. Valid targets: ${target_names()}"); return BAD_ARGS }
     let losses: Vec<Loss> = []
     let symbol_text = ""
     let copy = LibraryCopy {}
@@ -245,9 +248,9 @@ pub fn run_library(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std.sy
         } else { read_file(input)? }
         let done = downgrade_symbols(src, target, a.omit, false, reading_here("", ""))?
         losses = done.losses.clone()
-        symbol_text = done.text.clone()
+        symbol_text = kicad_cli.paths.text_mode(done.text)
     } else {
-        if led_kind(input) != .Some(.Dir) { std.sys.Stdio.eprintln("The library folder '$input' does not exist."); return BAD_ARGS }
+        if led_kind(input) != .Some(.Dir) { kicad_cli.paths.console_error("The library folder '$input' does not exist."); return BAD_ARGS }
         copy = LibraryCopy.of(input, if a.dry { "" } else { from_root(output) }, true)
         // Even a taken output gets the compatibility report.
         copy.lower(false, target, a, mut losses, reading_here("", ""))?
@@ -257,12 +260,12 @@ pub fn run_library(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std.sy
         say("  [${label(l.fate)}] ${l.what} (${l.count}): ${l.note}\n")
     }
     let code = if a.dry { 0 }
-        else if blocked { std.sys.Stdio.eprintln("Cannot export: the library uses features the target cannot represent."); REFUSED }
-        else if !losses.is_empty() && !a.force { std.sys.Stdio.eprintln("Export would lose data. Re-run with --force to export anyway."); REFUSED }
+        else if blocked { kicad_cli.paths.console_error("Cannot export: the library uses features the target cannot represent."); REFUSED }
+        else if !losses.is_empty() && !a.force { kicad_cli.paths.console_error("Export would lose data. Re-run with --force to export anyway."); REFUSED }
         else { save_library(sym, output, symbol_text, copy) }
     if !a.report.is_empty() {
         kicad_cli.paths.put_bytes(kicad_cli.paths.portable(a.report), std.bytes.of_str(report_text(target.name, losses))) catch { _ => {
-            std.sys.Stdio.eprintln("Could not write the report to '${a.report}'.")
+            kicad_cli.paths.console_error("Could not write the report to '${a.report}'.")
             return BAD_ARGS
         } }
     }
@@ -271,13 +274,13 @@ pub fn run_library(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std.sy
 
 priv fn save_library(sym: bool, output: str, text: str, copy: LibraryCopy) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     if sym {
-        if (try std.sys.Fs.lstat(output)).is_ok() || !kicad_cli.paths.ensure_parent(output) { std.sys.Stdio.eprintln(TAKEN); return BAD_ARGS }
-        kicad_cli.paths.save_bytes(output, std.bytes.of_str(text)) catch { _ => { std.sys.Stdio.eprintln("Could not export the downgraded library."); return REFUSED } }
+        if (try std.sys.Fs.lstat(output)).is_ok() || !kicad_cli.paths.ensure_parent(output) { kicad_cli.paths.console_error(TAKEN); return BAD_ARGS }
+        kicad_cli.paths.save_bytes(output, std.bytes.of_str(text)) catch { _ => { kicad_cli.paths.console_error("Could not export the downgraded library."); return REFUSED } }
     } else {
-        if !copy.wrong.is_empty() { std.sys.Stdio.eprintln(copy.wrong); return BAD_ARGS }
+        if !copy.wrong.is_empty() { kicad_cli.paths.console_error(copy.wrong); return BAD_ARGS }
         let made = Made {}
         let wrong = copy.save(mut made)
-        if !wrong.is_empty() { made.undo(); std.sys.Stdio.eprintln(wrong); return BAD_ARGS }
+        if !wrong.is_empty() { made.undo(); kicad_cli.paths.console_error(wrong); return BAD_ARGS }
     }
     say("Downgraded ${if sym { "symbol" } else { "footprint" }} library\n")
     0

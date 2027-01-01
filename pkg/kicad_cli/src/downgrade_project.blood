@@ -351,7 +351,7 @@ priv fn plan_project(a: Ask, dir: str, stem: str, to: str, target: Target) -> Pl
         // KiCad only tells of a file of its own that it could not remove; this tells why.
         if !done.why.is_empty() { out.late = "Error: ${done.why}" } else if done.lost { out.late = "Export failed: the board could not be converted. Nothing was written.\n\nCould not export the downgraded board." }
         merge_losses(mut out.losses, done.losses)
-        made.insert(pcb.clone(), done.text.clone())
+        made.insert(pcb.clone(), kicad_cli.paths.text_mode(done.text))
     }
     if hidden && has_board { out.late = "${NO_BOARD}Error exporting '$to/$pcb'.\nUnable to open $to/$pcb for reading." }
     for f in at_end(files, ".kicad_mod") {
@@ -363,7 +363,7 @@ priv fn plan_project(a: Ask, dir: str, stem: str, to: str, target: Target) -> Pl
         }
         let done = downgrade_footprint(opened.text, target, a.omit, here)?
         merge_losses(mut out.losses, done.losses)
-        made.insert(f.clone(), done.text.clone())
+        made.insert(f.clone(), kicad_cli.paths.text_mode(done.text))
     }
     if has_sheets {
         let losses: Vec<Loss> = []
@@ -381,7 +381,7 @@ priv fn plan_project(a: Ask, dir: str, stem: str, to: str, target: Target) -> Pl
             for s in done.said { out.said.push("\n$s") }
             return out
         }
-        for f in done.files { made.insert(f.0.clone(), f.1.clone()) }
+        for f in done.files { made.insert(f.0.clone(), kicad_cli.paths.text_mode(f.1)) }
         if done.realiased { doc = std.json.Value.parse(done.project) catch { _ => fail refuse("a project file that cannot be read") } }
         if hidden && out.late.is_empty() { out.late = "${NO_SHEETS}Error loading schematic: Unable to open $to/$sch for reading." }
         // Where the copy finds its sheets: a name that leads out of the project, or from the root on, still does.
@@ -432,7 +432,7 @@ priv fn plan_project(a: Ask, dir: str, stem: str, to: str, target: Target) -> Pl
         }
         let done = downgrade_symbols(opened.text, target, a.omit, true, here)?
         merge_losses(mut out.losses, done.losses)
-        made.insert(f.clone(), done.text.clone())
+        made.insert(f.clone(), kicad_cli.paths.text_mode(done.text))
     }
     if out.late.is_empty() && unmoved { out.late = "Export failed: could not migrate the project file." }
     let bad = ""
@@ -500,14 +500,14 @@ pub fn run_project(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std.sy
     let a = ask(args[2..args.len()])?
     if !a.variant.is_empty() { a.home = .Some(kicad_cli.erc.packaged_home()) }
     let input = from_root(kicad_cli.paths.portable(a.input))
-    if !(led_kind(input) is .Some(.File)) { std.sys.Stdio.eprintln("Project file does not exist or is not accessible"); return BAD_INPUT }
-    let .Some(target) = find_target(a.target) else { std.sys.Stdio.eprintln("Unknown target version '${a.target}'. Valid targets: ${target_names()}"); return BAD_ARGS }
-    if !a.dry && a.output.is_empty() { std.sys.Stdio.eprintln("An output folder is required. Use --output."); return BAD_ARGS }
-    if design_file(a.report) { std.sys.Stdio.eprintln("The report file must not be a design or library file."); return BAD_ARGS }
+    if !(led_kind(input) is .Some(.File)) { kicad_cli.paths.console_error("Project file does not exist or is not accessible"); return BAD_INPUT }
+    let .Some(target) = find_target(a.target) else { kicad_cli.paths.console_error("Unknown target version '${a.target}'. Valid targets: ${target_names()}"); return BAD_ARGS }
+    if !a.dry && a.output.is_empty() { kicad_cli.paths.console_error("An output folder is required. Use --output."); return BAD_ARGS }
+    if design_file(a.report) { kicad_cli.paths.console_error("The report file must not be a design or library file."); return BAD_ARGS }
     let dir = kicad_cli.paths.parent(input)
     let json = if a.json.is_empty() { "" } else { from_root(kicad_cli.paths.portable(a.json)) }
     if json.starts_with("$dir/") && (std.sys.Fs.exists(json) ?? false) && (design_file(json) || companion_of(json) is .Some(_)) {
-        std.sys.Stdio.eprintln("The report file must differ from the source project files.")
+        kicad_cli.paths.console_error("The report file must differ from the source project files.")
         return BAD_ARGS
     }
     let leaf = kicad_cli.paths.leaf(input)
@@ -523,21 +523,21 @@ pub fn run_project(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std.sy
         let design = "$dir/$stem.${if one { "kicad_pcb" } else { "kicad_sch" }}"
         if !mute && (std.sys.Fs.exists(design) ?? false) { kicad_cli.missing_fonts.say_in(design, one, mut fonts) }
     }
-    if !plan.said.is_empty() { if !mute { std.sys.Stdio.eprintln(plan.said) }; return REFUSED }
+    if !plan.said.is_empty() { if !mute { kicad_cli.paths.console_error(plan.said) }; return REFUSED }
     kicad_cli.upgrade.say_fills(plan.fills.clone(), 1)
     say_losses(plan.losses)
     if !a.report.is_empty() {
-        kicad_cli.paths.save_bytes(kicad_cli.paths.portable(a.report), std.bytes.of_str(report_text(target.name, plan.losses))) catch { _ => { std.sys.Stdio.eprintln("Could not write the report to '${a.report}'."); return BAD_ARGS } }
+        kicad_cli.paths.save_bytes(kicad_cli.paths.portable(a.report), std.bytes.of_str(report_text(target.name, plan.losses))) catch { _ => { kicad_cli.paths.console_error("Could not write the report to '${a.report}'."); return BAD_ARGS } }
     }
     if !json.is_empty() {
-        kicad_cli.paths.save_bytes(json, std.bytes.of_str(report_json(target.name, plan.losses, a.omit))) catch { _ => { std.sys.Stdio.eprintln("Could not write the JSON report to '$json'"); return REFUSED } }
+        kicad_cli.paths.save_bytes(json, std.bytes.of_str(report_json(target.name, plan.losses, a.omit))) catch { _ => { kicad_cli.paths.console_error("Could not write the JSON report to '$json'"); return REFUSED } }
     }
     if a.dry { return 0 }
-    if fated(plan.losses, "block") { if !mute { std.sys.Stdio.eprintln("Cannot export: the project uses features the target cannot represent.") }; return REFUSED }
-    if lossy(plan.losses) && !a.force { if !mute { std.sys.Stdio.eprintln("Export would lose data. Re-run with --force to export anyway.") }; return REFUSED }
+    if fated(plan.losses, "block") { if !mute { kicad_cli.paths.console_error("Cannot export: the project uses features the target cannot represent.") }; return REFUSED }
+    if lossy(plan.losses) && !a.force { if !mute { kicad_cli.paths.console_error("Export would lose data. Re-run with --force to export anyway.") }; return REFUSED }
     let wrong = save_project(dir, to, plan.files, plan.late)
     if wrong.starts_with("Error: ") { kicad_cli.upgrade.say_fills(.Some(wrong), 1); return REFUSED }
-    if !wrong.is_empty() { if !mute { std.sys.Stdio.eprintln(wrong) }; return REFUSED }
+    if !wrong.is_empty() { if !mute { kicad_cli.paths.console_error(wrong) }; return REFUSED }
     // KiCad converts the copy in place: it reads that, and once more what it saved.
     if plan.fills is .Some(said) { kicad_cli.upgrade.say_fills(.Some(said.replace("\nfile: $dir/", "\nfile: $to/")), 2) }
     say("Exported to '$to'\n")

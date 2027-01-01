@@ -523,7 +523,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
         // KiCad would write over what someone else saved in the meantime.
         let now = std.sys.Fs.read(path) catch { _ => { std.sys.Stdio.eprintln("Failed to save board."); return 4 } }
         if now != original { std.sys.Stdio.eprintln("Failed to save board: it was changed while DRC ran."); return 4 }
-        kicad_cli.paths.save_bytes(path, std.bytes.of_str(text)) catch { _ => { std.sys.Stdio.eprintln("Failed to save board."); return 4 } }
+        kicad_cli.paths.save_bytes(path, std.bytes.of_str(kicad_cli.paths.text_mode(text))) catch { _ => { std.sys.Stdio.eprintln("Failed to save board."); return 4 } }
         std.sys.Stdio.write_out("Saved board\n") catch { _ => return 4 }
     }
     if exit_code && total != 0 { 5 } else { 0 }
