@@ -1,0 +1,66 @@
+namespace kicad_ipc;
+
+priv const PART_COMP: str = "(comp (ref \"R9\") (value \"2k\") (fields (field (name \"Footprint\") \"L:A\") (field (name \"Datasheet\") \"d\") (field (name \"Tol\") \"5%\"))
+ (property (name \"Sheetname\") (value \"Root\")) (property (name \"Sheetfile\") (value \"a.kicad_sch\")) (property (name \"ki_fp_filters\") (value \"R_*\"))
+ (property (name \"dnp\")) (property (name \"exclude_from_sim\")) (component_classes (class \"zz\") (class \"aa\")) (duplicate_pin_numbers_are_jumpers \"1\")
+ (jumper_pin_groups (group (pin \"2\") (pin \"1\"))) (sheetpath (names \"/\") (tstamps \"/\")) (units (unit (name \"A\") (pins (pin (num \"1\")) (pin (num \"2\"))))))"
+priv const PART_FP: str = "(footprint \"L:A\" (layer \"F.Cu\") (uuid \"u\") (at 1 2 90) (property \"Reference\" \"R1\" (at 0 0 90) (layer \"F.SilkS\")) (property \"Value\" \"1k\" (at 0 1 90) (layer \"F.Fab\"))
+ (property \"Old\" \"x\" (at 0 0 90) (layer \"F.Fab\")) (path \"/a\") (attr smd) (pad \"1\" smd rect (at 0 0 90) (size 1 1) (layers \"F.Cu\")))"
+
+priv fn part_try(version: i64, dry: bool, fields: bool, drop_others: bool) -> (str, str) {
+    let (comp, fp) = (kicad_sexpr.tree(PART_COMP) ?? kicad_sexpr.atom("bad"), kicad_sexpr.tree(PART_FP) ?? kicad_sexpr.atom("bad"))
+    let rules = part_rules(std.json.Value.Null, dry, fields, drop_others, version)
+    let one = part_passed_on(comp, fp, "/b", rules)
+    let two = part_grouped(comp, one.fp, rules)
+    let said = ""
+    for l in one.lines { said.push("$l\n") }
+    for l in two.lines { said.push("$l\n") }
+    (two.fp.pretty(), said)
+}
+
+test "a part gets its fields, sheet, filters, classes, marks and jumpers from the netlist, and nothing the second time" {
+    let (made, said) = part_try(20261031, false, true, false)
+    for want in ["(property \"Reference\" \"R9\"", "(property \"Value\" \"2k\"", "(property \"Tol\" \"5%\"", "(property \"Datasheet\" \"d\"", "(property \"Old\" \"x\"", "(property ki_fp_filters \"R_*\")",
+                 "(path \"/b\")", "(sheetname \"/\")", "(sheetfile \"a.kicad_sch\")", "(attr smd exclude_from_sim dnp)", "(duplicate_pad_numbers_are_jumpers yes)"] { assert made.contains(want) }
+    for want in ["Changed R1 reference designator to R9.\n", "Updated R9 fields.\n", "Added R9 'Do not place' fabrication attribute.\n", "Changed R9 component class to 'aa,zz'.\n", "Updated R9 unit metadata.\n"] { assert said.contains(want) }
+    assert !said.contains("Not stored")
+    let comp = kicad_sexpr.tree(PART_COMP) ?? kicad_sexpr.atom("bad")
+    let fp = kicad_sexpr.tree(made) ?? kicad_sexpr.atom("bad")
+    let rules = part_rules(std.json.Value.Null, false, true, false, 20261031)
+    let again = part_passed_on(comp, fp, "/b", rules)
+    assert !again.changed && again.lines.is_empty()
+    assert !part_grouped(comp, fp, rules).changed
+}
+
+test "what the board's format cannot hold is said and not written" {
+    let (made, said) = part_try(20241229, false, true, false)
+    for no in ["(units", "jumper", "exclude_from_sim"] { assert !made.contains(no) }
+    for want in ["'exclude from simulation' attribute", "'duplicate pad numbers are jumpers' attribute", "jumper pad groups", "unit metadata"] {
+        assert said.contains("Not stored for R9: $want. The board has format 20241229, which cannot hold it.\n")
+    }
+    assert made.contains("dnp") && made.contains("component_classes")
+}
+
+test "fields and marks stay when they are not asked for, and others go when that is" {
+    let (made, said) = part_try(20261031, false, false, false)
+    assert !made.contains("Tol") && made.contains("(attr smd)") && made.contains("(sheetname \"/\")") && !said.contains("fields")
+    let (most, told) = part_try(20261031, false, true, true)
+    assert most.contains("Tol") && !most.contains("Old") && told.contains("Removed R9 footprint fields not in symbol.\n")
+}
+
+test "a part whose footprint has another name than in the netlist is not marked as not to be placed" {
+    let comp = kicad_sexpr.tree(PART_COMP.replace("(property (name \"dnp\"))", "").replace("L:A", "L:B")) ?? kicad_sexpr.atom("bad")
+    let fp = kicad_sexpr.tree(PART_FP) ?? kicad_sexpr.atom("bad")
+    let told = part_passed_on(comp, fp, "/b", part_rules(std.json.Value.Null, false, true, false, 20261031))
+    assert !part_is_marked(told.fp, "dnp")
+}
+
+test "units that a board's format does not know are taken out on opening" {
+    let units = "\n\t\t(units\n\t\t\t(unit (name \"A\") (pins \"1\"))\n\t\t)"
+    let bad = "(kicad_pcb (version 20241229)\n\t(footprint \"L:A\" (layer \"F.Cu\") (at 1 2)$units\n\t\t(attr smd))\n\t(footprint \"L:B\" (at 3 4)$units)\n)"
+    let good = bad.replace(units, "")
+    assert (without_late_units(bad, kicad_sexpr.parse(bad) ?? []) ?? "") == good
+    assert without_late_units(good, kicad_sexpr.parse(good) ?? []).is_none()
+    let new = bad.replace("20241229", "20250909")
+    assert without_late_units(new, kicad_sexpr.parse(new) ?? []).is_none()
+}

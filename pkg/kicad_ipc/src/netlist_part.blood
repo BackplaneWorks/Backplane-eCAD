@@ -1,0 +1,366 @@
+namespace kicad_ipc;
+
+// What a netlist says about one part, passed on to its footprint as KiCad's BOARD_NETLIST_UPDATER does, with the same words.
+
+/// How fields are passed on, and what the board can hold. The sizes are those of the board's setup for texts on Fab.
+priv struct PartRules {
+    dry: bool,
+    fields: bool,
+    drop_others: bool,
+    version: i64,
+    high: str = "1",
+    wide: str = "1",
+    thick: str = "0.15",
+    italic: bool = false,
+    upright: bool = false,
+}
+
+priv struct PartTold { fp: kicad_sexpr.Tree, lines: Vec<str>, changed: bool = false }
+
+// Formats in which a footprint got these.
+priv const FIELDS_SINCE: i64 = 20230620
+priv const DNP_SINCE: i64 = 20230410
+priv const CLASSES_SINCE: i64 = 20240928
+priv const JUMPERS_SINCE: i64 = 20250324
+priv const UNITS_SINCE: i64 = 20250909
+priv const SIM_SINCE: i64 = 20260828
+
+priv fn part_html(s: str) -> str {
+    s.replace("&", "&amp;").replace("\"", "&quot;").replace("'", "&apos;").replace("<", "&lt;").replace(">", "&gt;")
+}
+
+priv fn part_rules(pro: std.json.Value, dry: bool, fields: bool, drop_others: bool, version: i64) -> PartRules {
+    let r = PartRules { dry, fields, drop_others, version }
+    let style = ((pro.get("board") ?? std.json.Value.Null).get("design_settings") ?? std.json.Value.Null).get("defaults") ?? std.json.Value.Null
+    r.high = part_size(style, "fab_text_size_v", r.high)
+    r.wide = part_size(style, "fab_text_size_h", r.wide)
+    r.thick = part_size(style, "fab_text_thickness", r.thick)
+    r.italic = (style.get("fab_text_italic") ?? std.json.Value.Null).as_bool() ?? false
+    r.upright = (style.get("fab_text_upright") ?? std.json.Value.Null).as_bool() ?? false
+    r
+}
+
+priv fn part_size(style: std.json.Value, name: str, old: str) -> str {
+    let .Some(v) = (style.get(name) ?? std.json.Value.Null).as_f64() else { return old.clone() }
+    kicad_scene.millimetres(fp_round_i64(v * 1000000.0))
+}
+
+priv fn part_insert(t: kicad_sexpr.Tree, at: u64, move value: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    let out: Vec<kicad_sexpr.Tree> = []
+    let items = t.items()
+    for i in 0..items.len() {
+        if i == at { out.push(value.clone()) }
+        out.push(items[i].clone())
+    }
+    if at >= items.len() { out.push(move value) }
+    .List(move out)
+}
+
+priv fn part_join(words: [str]) -> str {
+    let out = ""
+    for w in words {
+        if !out.is_empty() { out.push(",") }
+        out.push(w)
+    }
+    out
+}
+
+// Where the parts of a footprint stand in a file, as KiCad writes them.
+priv fn part_rank(x: kicad_sexpr.Tree) -> u64 {
+    match x.head() {
+        "property" => if x.items().len() > 3 { 1 } else { 3 },
+        "component_classes" => 2, "path" => 4, "sheetname" => 5, "sheetfile" => 6, "units" => 7,
+        "solder_mask_margin" | "solder_paste_margin" | "solder_paste_margin_ratio" | "solder_paste_ratio" | "clearance" | "zone_connect" | "thermal_width" | "thermal_gap" => 8,
+        "attr" => 9, "stackup" => 10, "private_layers" => 11, "net_tie_pad_groups" => 12, "duplicate_pad_numbers_are_jumpers" => 13, "jumper_pad_groups" => 14,
+        "" | "version" | "generator" | "generator_version" | "locked" | "placed" | "layer" | "uuid" | "tstamp" | "tedit" | "at" | "transform" | "descr" | "tags" | "height" => 0,
+        _ => 20,
+    }
+}
+
+priv fn part_put(t: kicad_sexpr.Tree, move value: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    let rank = part_rank(value)
+    let items = t.items()
+    let at = items.len()
+    for i in 1..items.len() { if items[i] is .List(_) && part_rank(items[i]) > rank { at = i; break } }
+    part_insert(t, at, move value)
+}
+
+// A list of the footprint set to `value`, or taken away with none.
+priv fn part_set(t: kicad_sexpr.Tree, name: str, move value: Option<kicad_sexpr.Tree>) -> kicad_sexpr.Tree {
+    let .Some(new) = value else { return t.without([name.clone()]) }
+    if t.find(name).is_some() { return t.with(name, move new) }
+    part_put(t, move new)
+}
+
+// Fields are properties with a place; older files have the reference and the value as texts.
+priv fn part_field(items: [kicad_sexpr.Tree], name: str) -> Option<u64> {
+    for i in 1..items.len() {
+        let h = items[i].head()
+        if h == "property" && items[i].arg(0) == name && items[i].raw_arg_is_word() == false { return .Some(i) }
+        if h == "fp_text" && items[i].arg(0) == name.lower() && (name == "Reference" || name == "Value") { return .Some(i) }
+    }
+    .None
+}
+
+// The name of the library's filters is a bare word, and they are no field.
+priv fn kicad_sexpr.Tree.raw_arg_is_word(t: kicad_sexpr.Tree) -> bool { t.items().len() > 1 && t.items()[1].raw() == "ki_fp_filters" || t.arg(0) == "ki_fp_filters" }
+
+priv fn part_field_text(t: kicad_sexpr.Tree, name: str) -> str {
+    let items = t.items()
+    if part_field(items, name) is .Some(i) { items[i].arg(1) } else { "" }
+}
+
+priv fn part_with_field(t: kicad_sexpr.Tree, name: str, value: str, r: PartRules) -> kicad_sexpr.Tree {
+    let items = t.items()
+    if part_field(items, name) is .Some(i) {
+        let parts = items[i].items()
+        if parts.len() < 3 { return t.clone() }
+        parts[2] = kicad_sexpr.quoted(value)
+        items[i] = .List(move parts)
+        return .List(move items)
+    }
+    if r.version < FIELDS_SINCE { return part_put_last_field(t, kicad_sexpr.strings("property", [name.clone(), value.clone()])) }
+    let back = t.value("layer", 0) == "B.Cu"
+    let spot = pcbnew.footprint_library.spot_of(t)
+    // KiCad turns the new text with the footprint once more than it has to.
+    let deg = ((spot.angle * 2) % 360000000 + 360000000) % 360000000
+    let font: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("font"), kicad_sexpr.atoms("size", [r.high.clone(), r.wide.clone()]), kicad_sexpr.atoms("thickness", [r.thick.clone()])]
+    if r.italic { font.push(kicad_sexpr.atoms("italic", ["yes"])) }
+    let effects: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("effects"), .List(move font)]
+    if back { effects.push(kicad_sexpr.atoms("justify", ["mirror"])) }
+    let made: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("property"), kicad_sexpr.quoted(name), kicad_sexpr.quoted(value),
+        kicad_sexpr.atoms("at", ["0", "0", kicad_scene.millimetres(deg)])]
+    if !r.upright { made.push(kicad_sexpr.atoms("unlocked", ["yes"])) }
+    made.push(kicad_sexpr.strings("layer", [if back { "B.Fab" } else { "F.Fab" }]))
+    made.push(kicad_sexpr.atoms("hide", ["yes"]))
+    made.push(.List(move effects))
+    part_put_last_field(t, .List(move made))
+}
+
+priv fn part_put_last_field(t: kicad_sexpr.Tree, move value: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    let items = t.items()
+    let at: u64 = 0
+    for i in 1..items.len() { if items[i].head() == "property" && !items[i].raw_arg_is_word() { at = i + 1 } }
+    if at == 0 { return part_put(t, move value) }
+    part_insert(t, at, move value)
+}
+
+priv fn part_says(comp: kicad_sexpr.Tree, name: str) -> Option<str> {
+    let out: Option<str> = .None
+    for p in comp.items() { if p.head() == "property" && p.value("name", 0) == name { out = .Some(p.value("value", 0)) } }
+    out
+}
+
+// The fields of the symbol that are not passed on in another way, each once, with its last value.
+priv fn part_fields(comp: kicad_sexpr.Tree) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let .Some(all) = comp.find("fields") else { return out }
+    for f in all.items() {
+        if f.head() != "field" { continue }
+        let name = f.value("name", 0)
+        if name.is_empty() || name is "Reference" | "Value" | "Footprint" | "Component Class" { continue }
+        let value = ""
+        for x in f.items() { if x is .Atom(_) && x.raw() != "field" { value = x.text() } }
+        let known = false
+        for i in 0..out.len() { if out[i].0 == name { out[i] = (name.clone(), value.clone()); known = true } }
+        if !known { out.push((name, value)) }
+    }
+    out
+}
+
+priv const PART_MARKS: [str; 9] = ["smd", "through_hole", "board_only", "exclude_from_pos_files", "exclude_from_bom", "exclude_from_sim",
+    "allow_missing_courtyard", "dnp", "allow_soldermask_bridges"]
+
+priv fn part_known_mark(name: str) -> bool {
+    for m in PART_MARKS { if m == name { return true } }
+    false
+}
+
+priv fn part_mark(t: kicad_sexpr.Tree, name: str, on: bool) -> kicad_sexpr.Tree {
+    let has: Vec<str> = []
+    if t.find("attr") is .Some(a) { for x in a.items() { if x.raw() != "attr" && x.raw() != name { has.push(x.raw()) } } }
+    if on { has.push(name.clone()) }
+    if has.is_empty() { return t.without(["attr"]) }
+    let out: Vec<str> = []
+    for h in has { if !part_known_mark(h) { out.push(h.clone()) } }
+    for m in PART_MARKS { if has.contains(m) { out.push(m.clone()) } }
+    part_set(t, "attr", .Some(kicad_sexpr.atoms("attr", out)))
+}
+
+priv fn part_is_marked(t: kicad_sexpr.Tree, name: str) -> bool {
+    let .Some(a) = t.find("attr") else { return false }
+    for x in a.items() { if x.raw() == name { return true } }
+    false
+}
+
+// Jumper groups: the pads of each in order, and the groups too.
+priv fn part_jumpers(groups: Option<kicad_sexpr.Tree>, netlist: bool) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    let .Some(all) = groups else { return out }
+    for g in all.items() {
+        let .List(items) = g else { continue }
+        let pads: Vec<str> = []
+        for x in items {
+            let pad = if netlist { if x.head() == "pin" { x.arg(0) } else { continue } } else { x.text() }
+            if !pads.contains(pad) { pads.push(pad) }
+        }
+        if pads.len() < 2 { continue }
+        pads.sort()
+        out.push(move pads)
+    }
+    out
+}
+
+/// Everything but nets, classes and units. The lines name the footprint as KiCad does: by its new name once it has it.
+priv fn part_passed_on(comp: kicad_sexpr.Tree, start: kicad_sexpr.Tree, link: str, r: PartRules) -> PartTold {
+    let o = PartTold { fp: start.clone(), lines: [] }
+    let reference = comp.value("ref", 0)
+    let who = part_field_text(o.fp, "Reference")
+    let (change, update, add, remove) = if r.dry { ("Change", "Update", "Add", "Remove") } else { ("Changed", "Updated", "Added", "Removed") }
+    if who != reference {
+        o.lines.push("$change $who reference designator to $reference.")
+        o.fp = part_with_field(o.fp, "Reference", reference, r)
+        o.changed = true
+        if !r.dry { who = reference.clone() }
+    }
+    let (had, value) = (part_field_text(o.fp, "Value"), comp.value("value", 0))
+    if had != value {
+        o.lines.push("$change $who value from ${part_html(had)} to ${part_html(value)}.")
+        o.fp = part_with_field(o.fp, "Value", value, r)
+        o.changed = true
+    }
+    let path = o.fp.value("path", 0)
+    if !link.is_empty() && path != link {
+        o.lines.push("$update $who symbol association from ${part_html(path)} to ${part_html(link)}.")
+        o.fp = part_set(o.fp, "path", .Some(kicad_sexpr.strings("path", [link.clone()])))
+        o.changed = true
+    }
+
+    let wanted = part_fields(comp)
+    let other = false
+    for w in wanted {
+        let items = o.fp.items()
+        // A footprint always has these two, if only with nothing in them.
+        let missing = part_field(items, w.0).is_none() && !(w.0 is "Datasheet" | "Description")
+        if missing || part_field_text(o.fp, w.0) != w.1 { other = true }
+    }
+    let extra: Vec<str> = []
+    let only_extra = false
+    let has = o.fp.items()
+    for name in ["Datasheet", "Description"] { if !wanted.any(|w: (str, str)| w.0 == name) { only_extra = true } }
+    for x in has {
+        if x.head() != "property" || x.raw_arg_is_word() { continue }
+        let name = x.arg(0)
+        if name is "Reference" | "Value" | "Datasheet" | "Description" | "Component Class" { continue }
+        if !wanted.any(|w: (str, str)| w.0 == name) { extra.push(name.clone()) }
+    }
+    if r.fields && (other || r.drop_others && (only_extra || !extra.is_empty())) {
+        o.lines.push("$update $who fields.")
+        for w in wanted { if part_field_text(o.fp, w.0) != w.1 || part_field(o.fp.items(), w.0).is_none() && !(w.0 is "Datasheet" | "Description") { o.fp = part_with_field(o.fp, w.0, w.1, r) } }
+        o.changed = true
+    }
+    if r.drop_others && !extra.is_empty() {
+        o.lines.push("$remove $who footprint fields not in symbol.")
+        let left: Vec<kicad_sexpr.Tree> = []
+        for x in o.fp.items() { if x.head() != "property" || x.raw_arg_is_word() || !extra.contains(x.arg(0)) { left.push(x.clone()) } }
+        o.fp = .List(move left)
+        o.changed = true
+    }
+
+    let sheet = if comp.find("sheetpath") is .Some(s) { s.value("names", 0) } else { "" }
+    if sheet.is_empty() { sheet = part_says(comp, "Sheetname") ?? "" }
+    let file = part_says(comp, "Sheetfile") ?? ""
+    for x in [("sheetname", sheet), ("sheetfile", file)] {
+        if o.fp.value(x.0, 0) == x.1 { continue }
+        o.lines.push("$update $who ${x.0} to '${part_html(x.1)}'.")
+        o.fp = part_set(o.fp, x.0, if x.1.is_empty() { .None } else { .Some(kicad_sexpr.strings(x.0, [x.1.clone()])) })
+        o.changed = true
+    }
+    let filters = part_says(comp, "ki_fp_filters") ?? ""
+    let had_filters = ""
+    let rest: Vec<kicad_sexpr.Tree> = []
+    for x in o.fp.items() { if x.head() == "property" && x.raw_arg_is_word() { had_filters = x.arg(1) } else { rest.push(x.clone()) } }
+    if had_filters != filters {
+        o.lines.push("$update $who footprint filters to '${part_html(filters)}'.")
+        o.fp = .List(move rest)
+        if !filters.is_empty() { o.fp = part_put(o.fp, .List([kicad_sexpr.atom("property"), kicad_sexpr.atom("ki_fp_filters"), kicad_sexpr.quoted(filters)])) }
+        o.changed = true
+    }
+
+    if r.fields {
+        for m in [("exclude_from_bom", "'exclude from BOM' fabrication"), ("exclude_from_sim", "'exclude from simulation'"),
+                  ("dnp", "'Do not place' fabrication"), ("exclude_from_pos_files", "'exclude from position files' fabrication")] {
+            let on = part_says(comp, m.0).is_some()
+            if on == part_is_marked(o.fp, m.0) { continue }
+            if m.0 == "exclude_from_sim" && r.version < SIM_SINCE || m.0 == "dnp" && r.version < DNP_SINCE {
+                o.lines.push(part_too_new(who, "${m.1} attribute", r))
+                continue
+            }
+            o.lines.push("${if on { add } else { remove }} $who ${m.1} attribute.")
+            o.fp = part_mark(o.fp, m.0, on)
+            o.changed = true
+        }
+        let same = comp.value("duplicate_pin_numbers_are_jumpers", 0) == "1"
+        if same != (o.fp.value("duplicate_pad_numbers_are_jumpers", 0) == "yes") {
+            if r.version < JUMPERS_SINCE { o.lines.push(part_too_new(who, "'duplicate pad numbers are jumpers' attribute", r)) } else {
+                o.lines.push("${if same { add } else { remove }} $who 'duplicate pad numbers are jumpers' attribute.")
+                o.fp = part_set(o.fp, "duplicate_pad_numbers_are_jumpers", .Some(kicad_sexpr.atoms("duplicate_pad_numbers_are_jumpers", [if same { "yes" } else { "no" }])))
+                o.changed = true
+            }
+        }
+        let groups = part_jumpers(comp.find("jumper_pin_groups"), true)
+        if groups != part_jumpers(o.fp.find("jumper_pad_groups"), false) {
+            if r.version < JUMPERS_SINCE { o.lines.push(part_too_new(who, "jumper pad groups", r)) } else {
+                o.lines.push("$update $who jumper pad groups")
+                let made: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("jumper_pad_groups")]
+                for g in groups {
+                    let pads: Vec<kicad_sexpr.Tree> = []
+                    for p in g { pads.push(kicad_sexpr.quoted(p)) }
+                    made.push(.List(move pads))
+                }
+                o.fp = part_set(o.fp, "jumper_pad_groups", if groups.is_empty() { .None } else { .Some(.List(move made)) })
+                o.changed = true
+            }
+        }
+    }
+    o
+}
+
+// Our boards keep their format, where KiCad would write its own.
+priv fn part_too_new(who: str, what: str, r: PartRules) -> str { "Not stored for $who: $what. The board has format ${r.version}, which cannot hold it." }
+
+priv fn part_classes(t: Option<kicad_sexpr.Tree>) -> Vec<str> {
+    let out: Vec<str> = []
+    if t is .Some(all) { for c in all.items() { if c.head() == "class" && !c.arg(0).is_empty() && !out.contains(c.arg(0)) { out.push(c.arg(0)) } } }
+    out.sort()
+    out
+}
+
+/// Component classes and units, which come after the nets.
+priv fn part_grouped(comp: kicad_sexpr.Tree, start: kicad_sexpr.Tree, r: PartRules) -> PartTold {
+    let o = PartTold { fp: start.clone(), lines: [] }
+    let who = part_field_text(o.fp, "Reference")
+    let (change, update, remove, was) = if r.dry { ("Change", "Update", "Remove", "currently") } else { ("Changed", "Updated", "Removed", "was") }
+    let (had, want) = (part_classes(o.fp.find("component_classes")), part_classes(comp.find("component_classes")))
+    if had != want {
+        let (a, b) = (part_html(part_join(had)), part_html(part_join(want)))
+        if r.version < CLASSES_SINCE { o.lines.push(part_too_new(who, "component class", r)) } else {
+            o.lines.push(if had.is_empty() { "$change $who component class to '$b'." } else if want.is_empty() { "$remove $who component class ($was '$a')." }
+                else { "$change $who component class from '$a' to '$b'." })
+            let made: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("component_classes")]
+            for c in want { made.push(kicad_sexpr.strings("class", [c.clone()])) }
+            o.fp = part_set(o.fp, "component_classes", if want.is_empty() { .None } else { .Some(.List(move made)) })
+            o.changed = true
+        }
+    }
+    let units = if comp.find("units") is .Some(u) { import_units(u) } else { kicad_sexpr.atoms("units", []) }
+    let prior = if o.fp.find("units") is .Some(u) { u.pretty() } else { kicad_sexpr.atoms("units", []).pretty() }
+    if units.pretty() != prior {
+        if r.version < UNITS_SINCE { o.lines.push(part_too_new(who, "unit metadata", r)) } else {
+            o.lines.push("$update $who unit metadata.")
+            o.fp = part_set(o.fp, "units", if units.items().len() < 2 { .None } else { .Some(move units) })
+            o.changed = true
+        }
+    }
+    o
+}

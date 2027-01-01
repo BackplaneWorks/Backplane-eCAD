@@ -75,6 +75,9 @@ def run(server, board, existing_only=False):
                         return Counter({k: v for k, v in report.items() if k.startswith(
                             (b"Add net ", b"Reconnect", b"Connect", b"Removed unused net "))})
                     x, y = net_lines(x), net_lines(y)
+                # KiCad writes its newest format; ours keeps the board's, and says what that cannot hold.
+                if int(re.search(rb"\(version (\d+)", original)[1]) < 20260828:
+                    x, y = (Counter({k: v for k, v in r.items() if b"'exclude from simulation' attribute" not in k}) for r in (x, y))
                 assert a == b and x == y, (a, b, (x-y).most_common(3), (y-x).most_common(3))
                 if dry:
                     assert snapshot() == before

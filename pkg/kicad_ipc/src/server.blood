@@ -553,6 +553,28 @@ priv fn with_places_first(text: str, nodes: [kicad_sexpr.Node]) -> Option<str> {
     (try o.to_str()).ok()
 }
 
+/// A board of an older format without the lists of units that our versions up to 18.7 wrote into it on importing a netlist: the
+/// KiCad it belongs to cannot open it with them. None when there are none.
+priv fn without_late_units(text: str, nodes: [kicad_sexpr.Node]) -> Option<str> {
+    let o = std.bytes.Bytes.new()
+    let done: u64 = 0
+    let i: u64 = 2
+    while i < nodes.len() {
+        let at = i
+        i = nodes[at].after
+        if !nodes[at].list { continue }
+        let kind = head(text, nodes, at)
+        if kind == "version" && at + 2 < nodes[at].after && (std.num.parse_i64(atom(text, nodes, at + 2)) ?? 0) >= UNITS_SINCE { return .None }
+        if kind != "footprint" { continue }
+        let .Some(k) = kicad_sexpr.child(text, nodes, at, "units") else { continue }
+        o.push_str(text[done..nodes[k].start].trim_end())
+        done = nodes[k].end
+    }
+    if done == 0 { return .None }
+    o.push_str(text[done..text.len()])
+    (try o.to_str()).ok()
+}
+
 priv fn open_text(kind: u64, path: str, mark: (u64, i64), move body: str) -> Open needs { std.sys.Random } fails { Failed } {
     let may_have_drops = kind == DOC_PCB && has_drop_hint(body)
     let (dir, file) = cut(path)
@@ -564,6 +586,10 @@ priv fn open_text(kind: u64, path: str, mark: (u64, i64), move body: str) -> Ope
         nodes = kicad_sexpr.parse(body) catch { kicad_sexpr.Bad { at } => fail Failed { why: "could not read $path: malformed at byte $at" } }
     }
     if kind == DOC_PCB && with_places_first(body, nodes) is .Some(whole) {
+        body = move whole
+        nodes = kicad_sexpr.parse(body) catch { kicad_sexpr.Bad { at } => fail Failed { why: "could not read $path: malformed at byte $at" } }
+    }
+    if kind == DOC_PCB && without_late_units(body, nodes) is .Some(whole) {
         body = move whole
         nodes = kicad_sexpr.parse(body) catch { kicad_sexpr.Bad { at } => fail Failed { why: "could not read $path: malformed at byte $at" } }
     }
