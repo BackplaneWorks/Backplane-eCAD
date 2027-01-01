@@ -121,7 +121,6 @@ priv fn import_netlist_text(mut d: Open, c: Call, body: [u8], home: eeschema.erc
     }
     let declarations = ""
     let next: u64 = 1
-    let rewired = false
     let kept: Set<str> = Set.new()
     let renames: Map<str,str> = Map.new()
     let announced: Set<str> = Set.new()
@@ -244,7 +243,6 @@ priv fn import_netlist_text(mut d: Open, c: Call, body: [u8], home: eeschema.erc
             if prev == name { continue }
             let field = kicad_sexpr.strings("net", [name.clone()])
             if !codes.is_empty() {
-                rewired = true
                 let code = net_code(codes, name) ?? ""
                 if code.is_empty() {
                     while codes.contains("$next") { next += 1 }
@@ -340,11 +338,10 @@ priv fn import_netlist_text(mut d: Open, c: Call, body: [u8], home: eeschema.erc
     }
     report.push(missing)
     if !dry {
-        if rewired {
-            let prefix = "(eco_nets named_save"
-            if group.starts_with(prefix) { prefix = group[0..group.len()-1].clone() }
-            else if !group.is_empty() { prefix.push(group["(eco_nets".len()..group.len()-1]) }
-            let updated = "$prefix$declarations)"
+        if !declarations.is_empty() {
+            // New nets take the next free numbers, and the board keeps its format, so that its KiCad can open it.
+            let prefix = if group.is_empty() { "(eco_nets " } else { "${group[0..group.len()-1]}\n\t" }
+            let updated = "$prefix${declarations.trim()})"
             if updated != group { edits.push(kicad_doc.raw(eco, updated)) }
         }
         if apply_edits(mut d, c, "ImportNetlist", move edits) is .Some(err) { return err }
