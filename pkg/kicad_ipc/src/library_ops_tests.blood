@@ -218,3 +218,38 @@ test "SaveLibraryItems writes a new footprint in the format the library has alre
         }
     }
 }
+
+test "the format of a footprint file is that of its version, not of a text that looks like one" {
+    for c in [("(footprint \"Part (version 20261031)\" (version 20240108) (x))", 20240108i64), ("(footprint \"a\\\"(version 1)\"\n\t(version\t20241229)", 20241229), ("(footprint x ( version\n 20260206 ))", 20260206),
+        ("(module old (layer F.Cu) (tedit 5A02FF57))", 0), ("(footprint \"x\" (versions 5) (version", 0), ("", 0)] { assert format_of(c.0) == c.1 }
+}
+
+test "ImportLibraryItems copies a newer footprint in the format the library has already" {
+    for c in [("20240108", "", "20240108"), ("20241229", "", "20241229"), ("20261031", "", "20261031"), ("", "", "20261031"), ("20240108", "(layer \"User.12\")", "")] {
+        provide { std.sys.MemFs(), std.sys.Env.Empty, std.sys.Random.Fixed, std.tasks.Tasks.Deterministic } {
+            let s = server("human")
+            std.sys.Fs.make_dir_all("/proj/my.pretty")?
+            std.sys.write_text("/proj/demo.kicad_pcb", "(kicad_pcb (version 20261031) (layers (0 \"F.Cu\" signal)))")?
+            std.sys.write_text("/proj/fp-lib-table", r#"(fp_lib_table (version 7) (lib (name "L")(type "KiCad")(uri "${KIPRJMOD}/my.pretty")(options "")(descr "")))"#)?
+            // Its name looks like a newer format, and it is too long for the first look.
+            if !c.0.is_empty() { std.sys.write_text("/proj/my.pretty/old.kicad_mod", "(footprint \"(version 20261031) ${"x".repeat(5000)}\" (version ${c.0}) (generator \"pcbnew\") (layer \"F.Cu\"))")? }
+            let open_req = std.bytes.Bytes.new()
+            put_uint(mut open_req, 1, DOC_PCB)
+            put_text(mut open_req, 2, "/proj/demo.kicad_pcb")
+            let _ = open_document(mut s, open_req.view_of())
+            let on = if c.1.is_empty() { "(layer \"F.SilkS\")" } else { c.1 }
+            let words = "(footprint \"New\" (version 20261031) (generator \"pcbnew\") (layer \"F.Cu\") (fp_line (start 0 0) (end 1 1) (stroke (width 0.1) (type solid)) $on (uuid \"00000000-0000-4000-8000-000000000001\")))"
+            for dry in [true, false] {
+                let q = libops_import_request(2, words, "L")
+                if dry { put_bool(mut q, 10, true) }
+                let r = handle_import_library_items(s, q.view_of())
+                let row = part(r.body.view_of(), 1)
+                if c.2.is_empty() {
+                    assert uint(row, 2) == LIS_FAILED && text(row, 5).contains("layer User.12")
+                } else { assert uint(row, 2) == if dry { LIS_WOULD_SAVE } else { LIS_SAVED } }
+                assert std.sys.Fs.exists("/proj/my.pretty/New.kicad_mod")? == (!dry && !c.2.is_empty())
+            }
+            if !c.2.is_empty() { assert format_of(std.sys.Fs.read_text("/proj/my.pretty/New.kicad_mod")?) == (std.num.parse_i64(c.2) ?? 0) }
+        }
+    }
+}

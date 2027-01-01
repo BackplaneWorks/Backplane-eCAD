@@ -687,13 +687,14 @@ pub fn import_items(r: ItemsRequest) -> ItemsReply needs { std.sys.Fs, std.tasks
         let all = rows(r.kind, r.project, r.global_table, r.env)
         let to = writable(all, r.kind, r.library)?
         let from: Option<Row> = if r.source_path.is_empty() && r.source_text.is_empty() && !r.source_library.is_empty() { .Some(library(all, r.kind, r.source_library)?) } else { .None }
-        import_into(r, to, from)
+        import_into(r, to, from, { text, _ => .Ok(text.clone()) })
     } catch { Trouble.Because { why } => ItemsReply { error: why } }
 }
 
-/// The same for a host that has looked the libraries up itself: `from` is that of `source_library`.
-pub fn import_into(r: ItemsRequest, to: Row, from: Option<Row>) -> ItemsReply needs { std.sys.Fs, std.tasks.Tasks } {
-    try { store(r, to, source(r, from)?, true)? } catch { Trouble.Because { why } => ItemsReply { error: why } }
+/// The same for a host that has looked the libraries up itself: `from` is that of `source_library`. `fit` gives the text of the footprint
+/// it is told, by its name, as the library is to have it, or why it cannot go in.
+pub fn import_into(r: ItemsRequest, to: Row, from: Option<Row>, fit: (str, str) -> Result<str, str>) -> ItemsReply needs { std.sys.Fs, std.tasks.Tasks } {
+    try { store(r, to, source(r, from)?, true, fit)? } catch { Trouble.Because { why } => ItemsReply { error: why } }
 }
 
 /// Writes given items into a KiCad library, each under its own name.
@@ -719,11 +720,11 @@ pub fn save_into(r: ItemsRequest, to: Row) -> ItemsReply needs { std.sys.Fs, std
             if t.head() != "symbol" { fail because("${x.name}: expected (symbol ...)") }
             from.push(Item { name: x.name.clone(), text: "", symbol: .Some(eeschema.symbol_format.entry(t)) })
         }
-        store(r, to, move from, false)?
+        store(r, to, move from, false, { text, _ => .Ok(text.clone()) })?
     } catch { Trouble.Because { why } => ItemsReply { error: why } }
 }
 
-fn store(r: ItemsRequest, to: Row, move from: Vec<Item>, importing: bool) -> ItemsReply needs { std.sys.Fs, std.tasks.Tasks } fails { Trouble } {
+fn store(r: ItemsRequest, to: Row, move from: Vec<Item>, importing: bool, fit: (str, str) -> Result<str, str>) -> ItemsReply needs { std.sys.Fs, std.tasks.Tasks } fails { Trouble } {
     let out = ItemsReply { library_path: to.path.clone(), source_plugin_type: if importing { "KiCad" } else { "" } }
     if importing { from.sort_by { a, b => a.name.cmp(b.name) } }
     let files: Vec<Sheet> = []
@@ -797,6 +798,9 @@ fn store(r: ItemsRequest, to: Row, move from: Vec<Item>, importing: bool) -> Ite
                 }
                 .Err(why) => { row.status = "LIS_FAILED"; row.message = why }
             }
+        } else if fit(x.text, name) is .Err(why) {
+            row.status = "LIS_FAILED"
+            row.message = why.clone()
         } else if r.dry_run {
             row.status = "LIS_WOULD_SAVE"
             row.replaced = there
@@ -808,7 +812,8 @@ fn store(r: ItemsRequest, to: Row, move from: Vec<Item>, importing: bool) -> Ite
                 row.status = "LIS_FAILED"
                 row.message = other_file("$key.kicad_mod", r.kind)
             } else {
-                let text = try { footprint_named(x.text, name)? } catch { Trouble.Because { why } => { fail because(stopped(why, [])) } }
+                let ready = match fit(x.text, name) { .Ok(t) => t, .Err(_) => x.text.clone() }
+                let text = try { footprint_named(ready, name)? } catch { Trouble.Because { why } => { fail because(stopped(why, [])) } }
                 // One asked for twice is written once.
                 if !made.any({ m => m.file == file }) { made.push(Change { file, text, fresh: !there }) }
                 if !there { present.push(move key) }

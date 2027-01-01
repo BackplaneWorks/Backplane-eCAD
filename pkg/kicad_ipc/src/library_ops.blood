@@ -179,7 +179,8 @@ priv fn handle_import_library_items(s: Server, body: [u8]) -> Reply needs { std.
     if r.source_path.is_empty() && r.source_text.is_empty() {
         match libops_resolve_nickname(s, ltype, r.source_library, false) { .Ok(x) => { from = .Some(x) }, .Err(e) => return e }
     }
-    libops_reply(eeschema.library.import_into(r, to, from))
+    let newest = if ltype == 2 { newest_format(to.path) } else { 0 }
+    libops_reply(eeschema.library.import_into(r, to, from, { text, name => in_format_of(newest, text, name, format_of(text)) }))
 }
 
 priv fn handle_save_library_items(s: Server, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
@@ -250,8 +251,11 @@ priv fn library_text(ltype: u64, any: [u8], nickname: str, name: str, path: str,
             version = std.num.parse_i64(t.value("version", 0)) ?? 0
         }
         let made = footprint_to_store(part(any, 2), name, old, version, kicad_doc.definition_id("$nickname:$name"))?
-        // The one it replaces has its format already.
-        if old.is_empty() { in_format_of(newest, made, name, BOARD_NOW) } else { .Ok(made) }
+        if old.is_empty() { return in_format_of(newest, made, name, BOARD_NOW) }
+        // The one it replaces has a format already, and new words do not make it another.
+        try { .Ok(kicad_cli.downgrade.footprint_still_like(made, old, version, BOARD_NOW)?) } catch {
+            kicad_cli.upgrade.NoUpgrade { what } => .Err("footprint '$name' has format $version, which cannot have $what")
+        }
     } catch { Unsupported { what } => .Err("this server cannot store $what") }
 }
 
