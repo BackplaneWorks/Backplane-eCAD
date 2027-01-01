@@ -1,0 +1,346 @@
+namespace kicad_import
+
+// Symbol libraries of Altium (.SchLib), and those packed in an integrated library (.IntLib).
+// A symbol has the records of a schematic, and is read here as the only part of a sheet, at its middle and not turned.
+
+/// What KiCad says while it reads a library, in order; the second is 2 for an error.
+/// `opened`: whether the file itself could be opened.
+pub struct LibraryTalk { pub lines: Vec<(str, i64)> = [], pub opened: bool = false }
+
+struct LibField { name: str, text: str = "", at: kicad_plot.P, lie: AltLie = AltLie {}, shown: bool = false, size: i64 = 12700 }
+
+/// `up`: as a file has it, with y up.
+fn LibField.text_of(f: LibField, up: bool) -> str {
+    "(property ${kicad_sexpr.quote(f.name)} ${kicad_sexpr.quote(f.text)} (at ${alt_spot(alt_side(up, f.at))} ${if f.lie.upright { "90" } else { "0" }})${if f.shown { "" } else { "(hide yes)" }}(show_name no)(do_not_autoplace no)${alt_effects(AltFont { size: f.size }, f.lie)})"
+}
+
+/// Whether KiCad can open a container before it looks for anything in it. What is wrong later is told in other words.
+pub fn opens_compound(d: [u8]) -> bool {
+    if d.len() < 512 { return false }
+    let sector: u64 = if little(d, 26, 2) == 3 { 512 } else { 4096 }
+    let first = little(d, 48, 4)
+    d.len() >= sector * 3 && first < LAST && (first + 1) * sector + 128 <= d.len()
+}
+
+const ALT_LIBRARY: str = "Protel for Windows - Schematic Library Editor Binary File Version 5.0"
+const SHORT_RECORD: str = "ALTIUM_BINARY_READER: out of range"
+const ALT_LIBRARY_WORDS: [(str, str); 1] = [("COMMENT", "VALUE")]
+/// Records a library may have that KiCad does nothing with.
+const ALT_LIBRARY_SKIPS: [i64; 6] = [3, 30, 44, 46, 47, 48]
+const ALT_LIBRARY_DRAWS: [i64; 12] = [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 28]
+
+/// The sizes of the library's fonts. KiCad reads them in whole mils.
+fn library_fonts(p: Props) -> Vec<AltFont> {
+    let keys: Vec<str> = []
+    for k in p.all.keys() { if k.len() > 4 && k.starts_with("SIZE") { keys.push(k.clone()) } }
+    keys.sort()
+    let out: Vec<AltFont> = []
+    for k in keys {
+        let n = lead_int(k[4..k.len()])
+        if n < 1 || n > 100000 { continue }
+        while out.len().to_i64() < n { out.push(AltFont { size: 0 }) }
+        out[(n - 1).to_u64()].size = (lead_int(p.text(k, "")) * 72 / 10) * MIL
+    }
+    out
+}
+
+/// What the whole units of a pin's place and length leave out, by the pin's number in its symbol.
+fn library_fractions(move d: Vec<u8>) -> Map<i64, (i64, i64, i64)> fails { Broken } {
+    let out: Map<i64, (i64, i64, i64)> = Map.new()
+    let r = Reader { d }
+    while r.left() > 0 {
+        let .Some(row) = library_row(mut r)? else { continue }
+        let b = Reader { d: row }
+        if b.byte() != 0xd0 { fail broken("ALTIUM_COMPRESSED_READER: invalid compressed string") }
+        let id = lead_int(b.text())
+        let n = b.uint(4)
+        if b.bad || b.left() < n { fail broken(SHORT_RECORD) }
+        let raw = std.compress.deflate.inflate_zlib(b.d[b.pos..b.pos + n], std.compress.deflate.Options { max_out: 1 << 20 }) catch { _ => fail broken("") }
+        let q = Reader { d: move raw }
+        let x = q.long()
+        let y = q.long()
+        let size = q.long()
+        if q.bad { fail broken(SHORT_RECORD) }
+        if !out.contains(id) { out.insert(id, (x, y, size)) }
+    }
+    out
+}
+
+/// The next record if it is a binary one, else nothing. Either way it is passed over.
+fn library_row(mut r: Reader) -> Option<Vec<u8>> fails { Broken } {
+    let n = r.uint(4)
+    let size = n & 0x00ffffff
+    if r.bad || size > r.left() { fail broken("stream was not parsed correctly!") }
+    let row = r.d[r.pos..r.pos + size].to_vec()
+    r.pos += size
+    if (n & 0xff000000) != 0 && size > 0 { .Some(row) } else { .None }
+}
+
+fn short(mut r: Reader) -> i64 { let v = r.word().to_i64(); if v >= 0x8000 { v - 0x10000 } else { v } }
+
+/// A binary pin as the words a schematic has for it.
+fn library_pin(move row: Vec<u8>, more: Option<(i64, i64, i64)>) -> Props fails { Broken } {
+    let r = Reader { d: row }
+    let record = r.long()
+    if r.bad { fail broken(SHORT_RECORD) }
+    if record != 2 { fail broken("Binary record missing PIN record") }
+    let all: Map<str, str> = Map.new()
+    all.insert("RECORD", "2")
+    r.skip(1)
+    all.insert("OWNERPARTID", "${short(mut r)}")
+    for k in ["OWNERPARTDISPLAYMODE", "SYMBOL_INNEREDGE", "SYMBOL_OUTEREDGE", "SYMBOL_INNER", "SYMBOL_OUTER"] { all.insert(k.clone(), "${r.byte()}") }
+    all.insert("TEXT", r.text())
+    r.skip(1)
+    for k in ["ELECTRICAL", "PINCONGLOMERATE"] { all.insert(k.clone(), "${r.byte()}") }
+    for k in ["PINLENGTH", "LOCATION.X", "LOCATION.Y"] { all.insert(k.clone(), "${short(mut r)}") }
+    r.skip(4)
+    all.insert("NAME", r.text())
+    all.insert("DESIGNATOR", r.text())
+    // Its group of pins to swap, and its part.
+    let _ = r.text()
+    let _ = r.text()
+    if r.bad { fail broken(SHORT_RECORD) }
+    if more is .Some(m) {
+        all.insert("LOCATION.X_FRAC", "${m.0}")
+        all.insert("LOCATION.Y_FRAC", "${m.1}")
+        all.insert("PINLENGTH_FRAC", "${m.2}")
+    }
+    Props { all }
+}
+
+/// A part of an ellipse as curves, between two angles in degrees.
+fn alt_oval(c: kicad_plot.P, wide: i64, high: i64, from: f64, to: f64) -> Vec<Vec<kicad_plot.P>> {
+    let whole = -(to - from)
+    if whole >= 0.0 { whole -= 360.0 }
+    let turn = whole * 3.141592653589793 / 180.0
+    let n = std.f64.ceil(std.f64.abs(turn / (2.0 * 3.141592653589793 / 4.0))).to_i64()
+    let step = turn / n.to_f64()
+    let k = 4.0 / 3.0 * std.f64.tan(step / 4.0)
+    let (sin, cos) = (std.f64.sin(step), std.f64.cos(step))
+    let first: [(f64, f64); 4] = [(1.0, 0.0), (1.0, k), (cos + k * sin, sin - k * cos), (cos, sin)]
+    let out: Vec<Vec<kicad_plot.P>> = []
+    let i: i64 = 0
+    while i < n {
+        let one: Vec<kicad_plot.P> = []
+        for q in first {
+            let p = kicad_plot.spin(kicad_plot.PF { x: q.0, y: q.1 }, from - whole / n.to_f64() * i.to_f64())
+            one.push(pt((p.x * wide.to_f64() + c.x.to_f64()).to_i64(), (p.y * high.to_f64() + c.y.to_f64()).to_i64()))
+        }
+        out.push(one)
+        i += 1
+    }
+    out
+}
+
+/// Shapes with a colour of their own that stand behind something else take the colour of a symbol's body.
+fn AltLook.behind(mut k: AltLook, fields: [LibField]) fails { Broken } {
+    if !k.shapes.any({ s => s.fill == "color" }) { return }
+    let m = SchMeasure.new()
+    let own = "(symbol"
+    for f in fields { own.push(f.text_of(false)) }
+    let whole = alt_tree("$own)")?
+    let boxes: Vec<SchBox> = []
+    for f in fields { boxes.push(m.field(alt_tree(f.text_of(false))?, whole, FLAT_POSE)) }
+    for p in k.pins { boxes.push(m.pin(alt_tree(p.text())?, whole, true)) }
+    for t in k.texts {
+        let x = alt_tree(t.text_of(true))?
+        if t.room.is_some() { boxes.push(drawing_box(x, true)); continue }
+        boxes.push(m.text_box(m.shown(t.text, whole), letters_of(x), t.at, if t.lie.upright { 90 } else { 0 }, true))
+    }
+    for s in k.shapes { if s.fill != "color" { boxes.push(drawing_box(alt_tree(s.text(true))?, true)) } }
+    for i in 0..k.shapes.len() {
+        if k.shapes[i].fill != "color" { continue }
+        let b = drawing_box(alt_tree(k.shapes[i].text(true))?, true)
+        if boxes.any({ x => x.set && x.x0 >= b.x0 && x.y0 >= b.y0 && x.x1 <= b.x1 && x.y1 <= b.y1 }) { k.shapes[i].fill = "background" }
+    }
+}
+
+/// The symbol as a library of KiCad's has it, with fields of its own.
+fn AltLook.in_library(k: AltLook, fields: [LibField]) -> str {
+    let plain = k.clone()
+    plain.filters = ""
+    let text = plain.text()
+    for d in k.shapes {
+        if d.form != AltForm.Arc { continue }
+        // The ends of an arc are rounded, so its centre is told as well.
+        let own = d.text(true)
+        let line = own.find("(stroke") ?? continue
+        text = text.replace(own, "${own[0..line]}(center ${alt_spot(alt_side(true, d.at[0]))})${own[line..own.len()]}")
+    }
+    // The fields that a schematic's symbol has end where its first unit begins.
+    let from = text.find("(property ") ?? return text
+    let to = text[from..text.len()].find("(symbol ") ?? return text
+    let out = text[0..from].clone()
+    for f in fields { out.push(f.text_of(true)) }
+    if !k.filters.is_empty() { out.push(LibField { name: "ki_fp_filters", text: k.filters.replace(" ", "{space}"), at: pt(0, 0) }.text_of(true)) }
+    out.push(text[from + to..text.len()])
+    out
+}
+
+struct LibSymbol { look: AltLook, fields: Vec<LibField> }
+
+fn LibSymbol.parameter(mut s: LibSymbol, p: Props, fonts: [AltFont]) {
+    if p.int("OWNERPARTDISPLAYMODE", 0) != 0 || p.int("OWNERINDEX", -1) != -1 { return }
+    let unit = p.int("OWNERPARTID", -1)
+    if unit != 1 && unit != -1 { return }
+    let none: Vec<str> = []
+    let name = p.text("NAME", "")
+    let f = LibField { name: "Value", text: alt_words(p.text("TEXT", ""), ALT_LIBRARY_WORDS, mut none), at: p.spot("LOCATION"), lie: alt_lie(p), shown: !p.yes("ISHIDDEN", false) }
+    f.size = library_size(p, fonts, 50 * MIL)
+    if upper(name) == "COMMENT" { s.fields[1] = f; return }
+    let (stem, next) = (name.clone(), 1i64)
+    if name.is_empty() { stem = "ALTIUM_UNNAMED"; name = "ALTIUM_UNNAMED_1"; next = 2 }
+    else if upper(name) == "VALUE" { stem = "ALTIUM_VALUE"; name = "ALTIUM_VALUE" }
+    while s.fields.any({ x => x.name == name }) { name = "${stem}_$next"; next += 1 }
+    f.name = name
+    s.fields.push(f)
+}
+
+fn library_size(p: Props, fonts: [AltFont], other: i64) -> i64 {
+    let i = p.int("FONTID", 0)
+    if i > 0 && i <= fonts.len().to_i64() { fonts[(i - 1).to_u64()].size } else { other }
+}
+
+/// One symbol of a library. `name` is that of its folder, `nick` the library its footprints are in, if it is the same for all.
+fn library_symbol(file: Compound, name: str, nick: str, fonts: [AltFont], mut notes: Map<str, i64>) -> LibSymbol needs { std.sys.Fs } fails { Broken } {
+    let more: Map<i64, (i64, i64, i64)> = Map.new()
+    if file.stream_strict("$name\\PinFrac")? is .Some(d) { more = library_fractions(move d)? }
+    let .Some(d) = file.stream_strict("$name\\Data")? else { fail broken("LibSymbol does not contain any data") }
+    let r = Reader { d }
+    if r.left() == 0 { fail broken("LibSymbol does not contain any data") }
+    let first = r.props()
+    if r.bad { fail broken("stream was not parsed correctly!") }
+    if first.int("RECORD", 0) != 1 { fail broken("LibSymbol does not start with COMPONENT record") }
+    let units = std.num.max(1, first.int("PARTCOUNT", 0) - 1)
+    let styles = first.int("DISPLAYMODECOUNT", 0)
+    if units > 10000 || styles > 1000 { fail broken("") }
+    let zero = pt(0, 0)
+    let about = first.text("COMPONENTDESCRIPTION", "")
+    let a = AltState { stem: "", folder: "", notes: Map.new(), offset: zero, powers: Map.new(), known: Set.new(), comps: Map.new(), models: Map.new(), templates: Set.new(), boxes: Map.new(), taken: Set.new(), loaded: Map.new(), missing: Map.new(), ruler: SchMeasure.new(), shown_below: Set.new(), told: Map.new() }
+    a.fonts = fonts.to_vec()
+    a.pages.push(AltPage { file: "" })
+    a.looks.push(AltLook { id: alt_id("", name), about: about.clone(), units, styles: std.num.max(1, styles), value_at: zero })
+    a.pages[0].parts.push(alt_part(zero, "", 0))
+    a.comps.insert(0, AltComp { part: 0, look: 0, styles, current: -1 })
+    let s = LibSymbol { look: a.looks[0].clone(), fields: [
+        LibField { name: "Reference", at: zero, shown: true }, LibField { name: "Value", at: zero, shown: true }, LibField { name: "Footprint", at: zero },
+        LibField { name: "Datasheet", at: zero }, LibField { name: "Description", text: about, at: zero },
+    ] }
+    let filters = ""
+    let pins: i64 = 0
+    while r.left() > 0 {
+        let at = r.pos
+        let p = Props { all: Map.new() }
+        if library_row(mut r)? is .Some(row) { p = library_pin(move row, more.lookup(pins))? }
+        else { r.pos = at; p = r.props() }
+        if p.none() { continue }
+        let kind = p.int("RECORD", 0)
+        if kind == 2 {
+            p.all.insert("OWNERINDEX", "0")
+            pins += 1
+            a.pin(p)
+            // In a schematic the way a pin goes follows from its ends, which may be in one place.
+            a.looks[0].pins[a.looks[0].pins.len() - 1].way = match p.int("PINCONGLOMERATE", 0) & 3 { 1 => 270, 2 => 0, 3 => 90, _ => 180 }
+        } else if ALT_LIBRARY_DRAWS.any({ k => k == kind }) {
+            p.all.insert("OWNERINDEX", "0")
+            let end = p.real("ENDANGLE", 0.0)
+            if kind == 11 && p.length("RADIUS") == p.length("SECONDARYRADIUS") && p.real("STARTANGLE", 0.0) == 0.0 && (end == 0.0 || end == 360.0) { a.ellipse(p) }
+            else if kind == 11 {
+                for q in alt_oval(p.spot("LOCATION"), p.length("RADIUS"), p.length("SECONDARYRADIUS"), p.real("STARTANGLE", 0.0), end) {
+                    a.shape_in(p, a.comps.lookup(0) ?? fail broken(""), AltShape { form: AltForm.Curve, at: q.clone(), line: alt_part_line(p, ALT_BLUE) })
+                }
+            } else { a.record(0, p, "")? }
+            if kind == 28 { let n = a.looks[0].texts.len() - 1; a.looks[0].texts[n].font.size = library_size(p, fonts, 50 * MIL) }
+        } else if kind == 34 {
+            if p.int("OWNERPARTDISPLAYMODE", 0) != 0 { continue }
+            let text = alt_plain(p.text("TEXT", ""))
+            let f = LibField { name: "Reference", text: "X", at: p.spot("LOCATION"), lie: alt_lie(p), shown: true, size: library_size(p, fonts, s.fields[0].size) }
+            if !text.is_empty() {
+                let end = text.len()
+                while end > 0 && text.byte(end - 1) != '?' { end -= 1 }
+                f.text = if end == 0 { "" } else { text[0..end - 1].clone() }
+            }
+            s.fields[0] = f
+        } else if kind == 41 { s.parameter(p, fonts) }
+        else if kind == 45 {
+            if p.text("MODELTYPE", "") != "PCBLIB" { continue }
+            let model = p.text("MODELNAME", "")
+            filters = "*$model*"
+            s.fields[2].text = alt_id(if nick.is_empty() { alt_stem(p.text("MODELDATAFILE0", "")) } else { nick.clone() }, model)
+        } else if !ALT_LIBRARY_SKIPS.any({ k => k == kind }) { a.tell("Unknown or unexpected record id $kind found in ${first.text("LIBREFERENCE", "")}.", 2) }
+    }
+    if r.bad { fail broken("stream was not parsed correctly!") }
+    for n in a.note_order { if !notes.contains(n) { notes.insert(n.clone(), a.notes.lookup(n) ?? 1) } }
+    s.look = a.looks[0].clone()
+    s.look.filters = filters
+    s.look.behind(s.fields)?
+    s.look.settle()
+    if s.fields[1].text.is_empty() { s.fields[1].text = name.clone() }
+    s
+}
+
+/// The symbols of a library by their names, each as a library of KiCad's has it.
+/// `nick` is the name of an integrated library, which the symbols' footprints are in as well.
+pub fn read_altium_symbols(file: Compound, nick: str, mut said: LibraryTalk) -> Vec<(str, str)> needs { std.sys.Fs } fails { Broken } {
+    let .Some(d) = file.stream_strict("FileHeader")? else { fail broken("FileHeader not found") }
+    let r = Reader { d }
+    if r.left() == 0 { fail broken("FileHeader does not contain any data") }
+    let head = r.props()
+    if !same_word(head.text("HEADER", ""), ALT_LIBRARY) { fail broken("Expected Altium Schematic Library file version 5.0") }
+    let fonts = library_fonts(head)
+    let names: Vec<str> = []
+    for f in file.folders { if !f.contains("\\") && (file.has("$f\\Data") || file.has("$f\\PinFrac") || file.has("$f\\PinWideText") || file.has("$f\\PinTextData")) { names.push(f.clone()) } }
+    names.sort()
+    let notes: Map<str, i64> = Map.new()
+    let out: Vec<(str, str)> = []
+    for name in names {
+        said.lines.push(("Converting symbol '$name'", 0))
+        let s = library_symbol(file, name, nick, fonts, mut notes)?
+        let text = s.look.in_library(s.fields)
+        let place: Option<u64> = .None
+        for i in 0..out.len() { if lower(out[i].0) == lower(name) { place = .Some(i) } }
+        if place is .Some(i) { out[i] = (name.clone(), text) } else { out.push((name.clone(), text)) }
+    }
+    let told: Vec<str> = []
+    for k in notes.keys() { told.push(k.clone()) }
+    told.sort()
+    for k in told { said.lines.push((k.clone(), notes.lookup(k) ?? 1)) }
+    out
+}
+
+test "a library symbol tells the centre of its arcs" {
+    let zero = pt(0, 0)
+    let k = AltLook { id: "lib:A", about: "", units: 1, styles: 1, value_at: zero }
+    k.shapes.push(AltShape { form: AltForm.Arc, at: [pt(10000, 20000), pt(30000, 20000), pt(10000, 40000)], unit: 1, style: 1 })
+    let fields: Vec<LibField> = [LibField { name: "Reference", text: "U", at: zero, shown: true }]
+    let text = k.in_library(fields)
+    assert text.contains("(center 1 -2)(stroke")
+    assert text.contains("(property \"Reference\" \"U\"") && !text.contains("\"Datasheet\"")
+    assert alt_tree(text)?.head() == "symbol"
+}
+
+test "the sizes of a library's fonts are whole mils, and a number left out has none" {
+    let all: Map<str, str> = Map.new()
+    all.insert("SIZE1", "10")
+    all.insert("SIZE3", "8")
+    let f = library_fonts(Props { all })
+    assert f.len() == 3 && f[0].size == 72 * MIL && f[1].size == 0 && f[2].size == 57 * MIL
+}
+
+test "a binary pin has the words of a schematic's, with its fractions" {
+    let d: Vec<u8> = [2, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0x39, 30, 0, 0xf6, 0xff, 20, 0, 0, 0, 0, 0, 1, 0x41, 1, 0x37, 0, 0]
+    let p = library_pin(d.clone(), .Some((5, 6, 7)))?
+    assert p.text("RECORD", "") == "2" && p.int("OWNERPARTID", 0) == 1 && p.int("ELECTRICAL", 0) == 4 && p.int("PINCONGLOMERATE", 0) == 0x39
+    assert p.int("PINLENGTH", 0) == 30 && p.int("LOCATION.X", 0) == -10 && p.int("LOCATION.Y", 0) == 20
+    assert p.text("NAME", "") == "A" && p.text("DESIGNATOR", "") == "7" && p.int("PINLENGTH_FRAC", 0) == 7
+    let cut = d[0..d.len() - 1].to_vec()
+    assert (try library_pin(cut, .None)) is .Err(b) && b.what == "ALTIUM_BINARY_READER: out of range"
+    d[0] = 3
+    assert (try library_pin(d, .None)) is .Err(b) && b.what == "Binary record missing PIN record"
+}
+
+test "a whole ellipse is four curves that close" {
+    let c = alt_oval(pt(0, 0), 2000000, 1000000, 0.0, 360.0)
+    assert c.len() == 4 && alike(c[0][0], pt(2000000, 0))
+    for i in 0..4 { assert size_of(c[i][3].x - c[(i + 1) % 4][0].x) < 3 && size_of(c[i][3].y - c[(i + 1) % 4][0].y) < 3 }
+}

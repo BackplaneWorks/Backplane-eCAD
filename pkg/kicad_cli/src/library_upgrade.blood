@@ -159,6 +159,7 @@ pub fn run_symbols(args: [str], lossy: bool = false) -> u8 needs { std.sys.Fs, s
     let out_is_dir = !output.is_empty() && (try std.sys.Fs.stat(output)) is .Ok(st) && st.kind == std.sys.FileKind.Dir
     if !output.is_empty() && !out_is_dir && (std.sys.Fs.exists(output) ?? false) { std.sys.Stdio.eprintln("Output path must not conflict with existing path"); return 4 }
     if input.lower().ends_with(".lib") { return run_legacy(input, output)? }
+    if altium_library(input, [".schlib", ".intlib"]) { return run_altium_symbols(input, output)? }
     if !input.ends_with(".kicad_sym") { fail NoUpgrade { what: "library that is not a .kicad_sym file" } }
     // First of all, as whatever cannot be done here goes to KiCad, which cuts that off.
     let behind = behind_the_end(input)
@@ -261,19 +262,113 @@ pub fn upgrade_footprint(src: str, name: str) -> str fails { NoUpgrade } {
 /// Read one Allegro package drawing without writing a board or companion files.
 pub fn allegro_module(move data: Vec<u8>, name: str) -> str fails { NoUpgrade } {
     let item = kicad_import.read_allegro_footprint(move data, name) catch { kicad_import.Broken { what } => fail NoUpgrade { what } }
-    let raw = kicad_sexpr.tree(item.text) catch { _ => fail NoUpgrade { what: "invalid Allegro footprint" } }
-    let fp = saved_footprint(raw.without(["transform"]), "footprint $name")
+    library_module(item)?
+}
+
+/// A footprint that was read from another program's library, as a file of KiCad's.
+priv fn library_module(item: kicad_import.Item, nameless: bool = false) -> str fails { NoUpgrade } {
+    let raw = kicad_sexpr.tree(item.text) catch { _ => fail NoUpgrade { what: "a footprint that cannot be read" } }
+    let fp = saved_footprint(raw.without(["transform"]), "footprint ${item.name}")
+    if nameless { fp = fp.without(["uuid"]) }
     let lib: kicad_sexpr.Tree = .List([kicad_sexpr.atom("kicad_footprint_lib"), node("version", BOARD_FORMAT),
         kicad_sexpr.strings("generator", ["kicad_footprint_editor"]), kicad_sexpr.strings("generator_version", ["10.99"]), fp])
     lib.pretty()
 }
 
+/// Whether `path` is a library of Altium by its ending and its first bytes, which is all that KiCad asks.
+priv fn altium_library(path: str, ends: [str]) -> bool needs { std.sys.Fs } {
+    let low = path.lower()
+    if !ends.any({ e => low.ends_with(e) }) { return false }
+    let data = std.sys.Fs.read(path) catch { _ => return false }
+    kicad_import.is_compound_head(data)
+}
+
+/// The symbols of an Altium library, in one of KiCad's.
+priv fn run_altium_symbols(input: str, output: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { NoUpgrade } {
+    let data = std.sys.Fs.read(input) catch { _ => fail NoUpgrade { what: "a file that cannot be read" } }
+    let path = kicad_cli.paths.from_root(input)
+    let talk = kicad_import.LibraryTalk {}
+    let made = altium_symbols(move data, path, mut talk) catch { kicad_import.Broken { what } => {
+        if what.is_empty() { fail NoUpgrade { what: "an Altium library with something only KiCad reads" } }
+        say_talk(path, talk)
+        // A container that opens and then turns out to be damaged is told as it is.
+        let parsing = if !talk.opened || what != "File corrupted" { "Error parsing Altium library: " } else { "" }
+        std.sys.Stdio.eprintln("Library '$path' Convert err: \"$parsing$what\"")
+        no_library()
+        return 2
+    } }
+    let text = symbols_made(made, true)?
+    say_talk(path, talk)
+    kicad_cli.paths.save_bytes(output, std.bytes.of_str(text)) catch { _ => { no_library(); return 2 } }
+    0
+}
+
+priv fn no_library() needs { std.sys.Stdio } { std.sys.Stdio.write_out(std.bytes.of_str("Unable to convert library\n")) catch { _ => () } }
+
+priv fn say_talk(path: str, talk: kicad_import.LibraryTalk) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(std.bytes.of_str("Loading symbol library '$path'\n")) catch { _ => () }
+    for l in talk.lines {
+        if l.1 == 2 { std.sys.Stdio.eprintln(l.0) } else { std.sys.Stdio.write_out(std.bytes.of_str("${l.0}\n")) catch { _ => () } }
+    }
+}
+
+/// The library as text. Of symbols that several libraries in one have, the first counts.
+priv fn altium_symbols(move data: Vec<u8>, path: str, mut talk: kicad_import.LibraryTalk) -> str needs { std.sys.Fs } fails { kicad_import.Broken } {
+    talk.opened = kicad_import.opens_compound(data)
+    let file = kicad_import.open_compound(move data)?
+    let all: Vec<(str, str)> = []
+    if path.lower().ends_with(".intlib") {
+        let leaf = kicad_cli.paths.leaf(path)
+        for part in kicad_import.altium_parts(file, "SchLib")? {
+            for s in kicad_import.read_altium_symbols(part, leaf[0..leaf.len() - 7], mut talk)? {
+                if !all.any({ x => x.0.lower() == s.0.lower() }) { all.push(s.clone()) }
+            }
+        }
+    } else { all = kicad_import.read_altium_symbols(file, "", mut talk)? }
+    let out = "(kicad_symbol_lib (version $SCHEMATIC_FORMAT)"
+    for s in all { out.push(s.1) }
+    "$out)"
+}
+
+/// Every footprint of an Altium library. KiCad makes the folder before it reads the file, and leaves it when that fails.
+priv fn run_altium_footprints(input: str, output: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { NoUpgrade } {
+    if output.is_empty() { return needs_output() }
+    if std.sys.Fs.exists(output) ?? false { std.sys.Stdio.eprintln("Output path must not conflict with existing path"); return 4 }
+    let data = std.sys.Fs.read(input) catch { _ => fail NoUpgrade { what: "a file that cannot be read" } }
+    let pens = kicad_import.Pens { font: kicad_plot.Font.new(), places: kicad_cli.plot.places_here(), world: kicad_cli.plot.world_here(), file: "" }
+    let items = altium_items(move data, input.lower().ends_with(".intlib"), mut pens) catch { kicad_import.Broken { what } => {
+        if what.is_empty() { fail NoUpgrade { what: "an Altium library with something only KiCad reads" } }
+        std.sys.Fs.create_dir(output) catch { _ => () }
+        no_library()
+        return 2
+    } }
+    let made: Vec<(str, str)> = []
+    for x in items { made.push(("${kicad_sexpr.item_file_name(x.name)}.kicad_mod", altium_module(x, mut pens)?)) }
+    std.sys.Fs.create_dir(output) catch { _ => { no_library(); return 2 } }
+    for m in made { kicad_cli.paths.save_bytes("$output/${m.0}", std.bytes.of_str(m.1)) catch { _ => { no_library(); return 2 } } }
+    0
+}
+
+/// A footprint has no id of its own in a library.
+priv fn altium_module(item: kicad_import.Item, mut pens: kicad_import.Pens) -> str needs { std.sys.Fs } fails { NoUpgrade } {
+    library_module(kicad_import.Item { name: item.name.clone(), text: kicad_cli.import_job.lettered(item.text, mut pens) }, true)?
+}
+
+priv fn altium_items(move data: Vec<u8>, whole: bool, mut pens: kicad_import.Pens) -> Vec<kicad_import.Item> needs { std.sys.Fs } fails { kicad_import.Broken } {
+    let file = kicad_import.open_compound(move data)?
+    if !whole { return kicad_import.read_altium_footprints(file, mut pens)? }
+    let out: Vec<kicad_import.Item> = []
+    for part in kicad_import.altium_parts(file, "PCBLib")? { for x in kicad_import.read_altium_footprints(part, mut pens)? { out.push(x.clone()) } }
+    out
+}
+
 /// `fp upgrade [-o OUTPUT] [--force] [--allow-data-loss] LIBRARY.pretty`. Every footprint is converted before the first is written.
-pub fn run_footprints(args: [str], lossy: bool = false) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { NoUpgrade } {
+pub fn run_footprints(args: [str], lossy: bool = false) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { NoUpgrade } {
     let (input, output, force) = library_args(args)?
     while input.len() > 1 && input.ends_with("/") { input = input[0..input.len() - 1].clone() }
     if output.is_empty() && !holds_footprints(input) { return needs_output() }
     if !(std.sys.Fs.exists(input) ?? false) { std.sys.Stdio.eprintln("Footprint library path does not exist or is not accessible"); return 3 }
+    if altium_library(input, [".pcblib", ".intlib"]) { return run_altium_footprints(input, output)? }
     let names: Vec<str> = []
     let drawing = input.lower().ends_with(".dra")
     if drawing {
@@ -363,7 +458,7 @@ test "a hidden text of a footprint becomes a field" {
 }
 
 test "an upgrade of libraries in their place saves them, and names what stands behind their end" {
-    provide { std.sys.MemFs(), std.sys.Stdio.Capture(), std.sys.Env.Empty } {
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture(), std.sys.Env.Empty, std.sys.Clock.Fixed } {
         let sound = "(footprint \"A\" (version 20241229) (generator \"pcbnew\") (generator_version \"9.0\") (layer \"F.Cu\"))"
         let symbols = "(kicad_symbol_lib (version 20211014) (generator x) (symbol \"Only\" (property \"Reference\" \"U\" (at 0 0 0) (effects (font (size 1.27 1.27))))))"
         std.sys.Fs.make_dir_all("/L.pretty")?
@@ -404,7 +499,7 @@ test "an upgrade of libraries in their place saves them, and names what stands b
 }
 
 test "sym upgrade to a folder refuses source alias, existing targets, and duplicate normalized names without partial writes" {
-    provide { std.sys.MemFs(), std.sys.Stdio.Capture(), std.sys.Env.Empty } {
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture(), std.sys.Env.Empty, std.sys.Clock.Fixed } {
         std.sys.Fs.make_dir_all("/d")?
         let src_alias = "(kicad_symbol_lib (version 20211014) (generator x) (symbol \"Foo\" (property \"Reference\" \"U\" (at 0 0 0) (effects (font (size 1.27 1.27))))) (symbol \"Bar\" (property \"Reference\" \"U\" (at 0 0 0) (effects (font (size 1.27 1.27))))))"
         std.sys.write_text("/d/Foo.kicad_sym", src_alias)?

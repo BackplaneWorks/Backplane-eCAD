@@ -65,6 +65,14 @@ fn written(path: str, text: str) -> bool needs { std.sys.Fs } {
     (try std.sys.Fs.close(move fd)).is_ok() && whole
 }
 
+/// A library's footprint with the letters of its outline fonts, worked out on a board where it was found but unturned. It asks no board for words.
+fn lettered(text: str, mut pens: kicad_import.Pens) -> str needs { std.sys.Fs } {
+    if !text.contains("(face ") { return text.clone() }
+    let head = "(kicad_pcb (version 20261031) (generator \"pcbnew\") (generator_version \"10.99\") (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal) (5 \"F.SilkS\" user) (7 \"B.SilkS\" user)) "
+    let .Some(whole) = kicad_plot.letters_by(mut pens.font, "$head$text)", "", "", pens.places, "", .None, [], false, true) else { return text.clone() }
+    whole[head.len()..whole.len() - 1].clone()
+}
+
 /// Writes the library next to where it goes and puts it there when it is whole.
 fn published(home: str, items: [kicad_import.Item], replace: bool, mut pens: kicad_import.Pens) -> bool needs { std.sys.Fs, std.sys.Env } {
     let side = "$home.tmp"
@@ -72,12 +80,7 @@ fn published(home: str, items: [kicad_import.Item], replace: bool, mut pens: kic
     std.sys.Fs.make_dir_all(side) catch { _ => return false }
     let top = kicad_sexpr.tree("(kicad_footprint_lib (version 20261031) (generator \"kicad_footprint_editor\") (generator_version \"10.99\"))") catch { _ => return false }
     for i in items {
-        let text = i.text.clone()
-        if text.contains("(face ") {
-            // Letters are worked out on a board, with the footprint where it was found but unturned. It asks no board for words.
-            let head = "(kicad_pcb (version 20261031) (generator \"pcbnew\") (generator_version \"10.99\") (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal) (5 \"F.SilkS\" user) (7 \"B.SilkS\" user)) "
-            if kicad_plot.letters_by(mut pens.font, "$head$text)", "", "", pens.places, "", .None, [], false, true) is .Some(whole) { text = whole[head.len()..whole.len() - 1].clone() }
-        }
+        let text = lettered(i.text, mut pens)
         let t = (kicad_sexpr.tree(text) catch { _ => return false }).without(["transform"])
         let parts = top.items().clone()
         parts.push(kicad_cli.upgrade.saved_footprint(t, "footprint ${i.name}"))

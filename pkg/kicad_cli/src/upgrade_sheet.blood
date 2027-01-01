@@ -33,7 +33,7 @@ priv fn sheet_order(parent: str, head: str) -> Option<str> {
         "font" => "face size line_spacing thickness bold italic color",
         "stroke" => "width type color",
         "fill" => "type color",
-        "arc" => "start mid end radius stroke start_shape end_shape fill uuid",
+        "arc" => "start mid end radius center stroke start_shape end_shape fill uuid",
         "bezier" => "pts stroke fill uuid",
         "circle" => "center radius stroke fill uuid locked",
         "rectangle" => "start end radius stroke fill uuid locked",
@@ -258,6 +258,8 @@ priv fn sheet_item(t: kicad_sexpr.Tree, parent: str, on: Sheet) -> kicad_sexpr.T
     for d in sheet_defaults(parent, made) { if made.find(d.head()) is .None { children.push(d.clone()) } }
     let known = " $order "
     if parent == "part" && head == "symbol" { known = " unit_name arc circle polyline rectangle bezier text text_box pin " }
+    // Only an importer says where the centre of an arc is.
+    if head == "arc" && !on.fresh && made.find("center") is .Some(_) { fail NoUpgrade { what: "a center in an arc" } }
     for c in children { if !known.contains(" ${c.head()} ") { fail NoUpgrade { what: "a ${c.head()} in a $head" } } }
     let names: Vec<str> = []
     for w in order.split(" ") { names.push(w.clone()) }
@@ -394,7 +396,9 @@ priv fn drawings(items: [kicad_sexpr.Tree], mend: bool, fresh: bool, sorts: u64 
                 let a = if x.find("mid") is .None { radius_arc(x)? } else { library_arc(x, mend, fresh) }
                 let c = a.center ?? fail NoUpgrade { what: "an arc without a bend" }
                 place = step_key(c.x, c.y)
-                x = a.tree
+                // The centre that KiCad still has from the file, where one worked out from the ends is a step beside it.
+                if fresh { if a.tree.find("center") is .Some(own) { place = step_key(steps(own.arg(0)), -steps(own.arg(1))) } }
+                x = a.tree.without(["center"])
             }
             if is_list(x, "polyline") && !fresh { if x.find("fill") is .Some(f) { if f.value("type", 0) != "none" { x = ends_closed(x) } } }
             if place.is_empty() { place = drawing_key(x)? }
@@ -1231,4 +1235,12 @@ test "overbars, label directions and shapes at one place as KiCad reads old shee
 test "the scale of a picture keeps its digits" {
     let t = sheet_from("20250114", "(image (at 0 0) (scale 0.0634849) (uuid \"a0000000-0000-0000-0000-000000000000\") (data \"\"))")
     assert (t.find("image") ?? .List([])).value("scale", 0) == "0.0634849"
+}
+
+test "arcs of an import go by the centre it tells, which is not kept" {
+    let far = kicad_sexpr.tree("(arc (start 2 0) (mid 1 1) (end 0 0) (center 5 0) (stroke (width 0)) (fill (type none)))")?
+    let near = kicad_sexpr.tree("(arc (start 2 0) (mid 1 1) (end 0 0) (center -5 0) (stroke (width 1)) (fill (type none)))")?
+    let out = drawings([far, near], false, true)?
+    assert out.len() == 2 && out[0].pretty().contains("(width 1)")
+    for x in out { assert x.find("center") is .None }
 }
