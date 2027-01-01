@@ -808,6 +808,20 @@ impl LinearColorStop {
 }
 
 impl Background {
+    /// Backplane (PATCH.md): a solid colour as the path shaders give it out: red, green and blue times alpha, and alpha.
+    #[allow(dead_code)]
+    pub(crate) fn premultiplied_solid(&self) -> Option<[f32; 4]> {
+        self.is_solid().then(|| {
+            let color = Rgba::from(self.solid);
+            [color.r * color.a, color.g * color.a, color.b * color.a, color.a]
+        })
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn is_solid(&self) -> bool {
+        self.tag == BackgroundTag::Solid
+    }
+
     /// Use specified color space for color interpolation.
     ///
     /// <https://developer.mozilla.org/en-US/docs/Web/CSS/color-interpolation-method>

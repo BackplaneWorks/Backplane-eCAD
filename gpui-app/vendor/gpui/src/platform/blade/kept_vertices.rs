@@ -5,6 +5,7 @@
 //! someone besides the frame's scene holds them, which nobody does for a path made anew each frame, and they go when
 //! their owner has dropped them.
 
+use crate::platform::kept_pages::{Fill, PAGE, with_room};
 use crate::{Path, PathVertex, Pixels, ScaledPixels};
 use blade_graphics as gpu;
 use collections::FxHashMap;
@@ -14,8 +15,6 @@ use std::sync::{Arc, Weak};
 type Vertices = Vec<PathVertex<Pixels>>;
 
 const VERTEX: u64 = 16;
-/// Vertices in a page. A path with more has a page to itself.
-const PAGE: u32 = 1 << 20;
 /// A frame with fewer is sent whole, as it always was.
 const FEW: usize = 20_000;
 /// Vertices sent in one frame at most: 64 MB. The rest follow with the next frames.
@@ -24,6 +23,8 @@ const SENT: u64 = 1 << 22;
 const HELD: u64 = crate::Window::KEPT_VERTICES as u64;
 /// Buffers of a kind that wait to be used again, as each zoom replaces the whole picture: making one takes milliseconds.
 const SPARE: usize = 4;
+/// Frames that one waits at most. Up to 64 MB each, they were kept for good after one edit of a large board.
+const WAIT: u64 = 60;
 
 struct Kept {
     /// Never upgraded to be read, but while it lives nothing else can have the address that names it.
@@ -38,6 +39,12 @@ struct Page {
     size: u32,
     used: u32,
     live: u32,
+}
+
+impl Page {
+    fn fill(&self) -> Fill {
+        Fill { size: self.size as u64, used: self.used as u64, live: self.live as u64 }
+    }
 }
 
 struct Old {
@@ -176,33 +183,29 @@ impl KeptVertices {
             }
             false
         });
-        // Mostly holes: start again, the next frame sends what is still drawn. A page with nothing left goes in any
-        // case: the last picture's, when the next one has taken its place, say nothing of how the others are filled.
-        let size: u64 = pages.iter().flatten().filter(|page| page.live > 0).map(|page| page.used as u64).sum();
-        let live: u64 = pages.iter().flatten().map(|page| page.live as u64).sum();
-        let again = size > 2 * live && size > 4 * PAGE as u64;
-        if again {
-            self.kept.values_mut().for_each(|kept| kept.at = None);
+        // A page of nothing but holes goes, and one of mostly holes: what is still drawn of that is written again
+        // elsewhere, by this frame and the next.
+        let spent: Vec<bool> = pages.iter().map(|page| page.as_ref().is_some_and(|page| page.fill().spent())).collect();
+        if spent.contains(&true) {
+            self.kept.values_mut().filter(|kept| kept.at.is_some_and(|(page, _)| spent[page])).for_each(|kept| kept.at = None);
         }
-        for slot in pages {
-            if slot.as_ref().is_some_and(|page| again || page.live == 0) {
-                // The last frame may be drawing from it still, and is done when this one has been submitted.
-                self.old.extend(slot.take().map(|page| Old { buffer: page.buffer, size: page.size, staging: false, done: self.frame + 1 }));
-            }
+        for (slot, _) in pages.iter_mut().zip(&spent).filter(|(_, spent)| **spent) {
+            // The last frame may be drawing from it still, and is done when this one has been submitted.
+            self.old.extend(slot.take().map(|page| Old { buffer: page.buffer, size: page.size, staging: false, done: self.frame + 1 }));
         }
         while self.pages.last().is_some_and(Option::is_none) {
             self.pages.pop();
         }
     }
 
-    /// Destroys what nobody reads any more but for a few of the newest.
+    /// Destroys what nobody reads any more but for a few of the newest, and those too when they are not used again soon.
     fn trim(&mut self, gpu: &gpu::Context) {
         let mut spares = [0; 2];
         for i in (0..self.old.len()).rev() {
             let old = &self.old[i];
             let spares = &mut spares[old.staging as usize];
             *spares += 1;
-            if old.done <= self.frame && (*spares > SPARE || old.size as u64 > SENT) {
+            if old.done <= self.frame && (*spares > SPARE || old.size as u64 > SENT || old.done + WAIT < self.frame) {
                 gpu.destroy_buffer(self.old.remove(i).buffer);
             }
         }
@@ -239,15 +242,14 @@ fn put(pages: &mut Vec<Option<Page>>, page: Page) -> usize {
 }
 
 fn room(pages: &mut Vec<Option<Page>>, last: &mut usize, old: &mut Vec<Old>, frame: u64, gpu: &gpu::Context, count: u32) -> Option<(usize, u32)> {
-    // The last page made has the room if any has: looking through them all costs more than the holes it would fill.
-    if let Some(Some(page)) = pages.get_mut(*last) {
-        if page.size - page.used >= count {
-            page.used += count;
-            page.live += count;
-            return Some((*last, page.used - count));
-        }
+    if let Some(i) = with_room(*last, count as u64, pages.iter().map(|page| page.as_ref().map(Page::fill)))
+        && let Some(page) = &mut pages[i]
+    {
+        page.used += count;
+        page.live += count;
+        return Some((i, page.used - count));
     }
-    let size = count.max(PAGE);
+    let size = count.max(PAGE as u32);
     let held: u64 = pages.iter().flatten().map(|page| page.size as u64).sum();
     if held + size as u64 > HELD {
         return None;

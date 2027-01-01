@@ -2756,12 +2756,14 @@ impl Pixels {
 impl Eq for Pixels {}
 
 impl PartialOrd for Pixels {
+    #[inline(always)]
     fn partial_cmp(&self, other: &Self) -> Option<cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
 
 impl Ord for Pixels {
+    #[inline(always)]
     fn cmp(&self, other: &Self) -> cmp::Ordering {
         self.0.total_cmp(&other.0)
     }
@@ -2984,13 +2986,33 @@ impl ScaledPixels {
 
 impl Eq for ScaledPixels {}
 
+// Backplane (PATCH.md): every primitive painted is clipped and ordered by these. Plain `f32` comparisons, and always inlined: a
+// build for size (the `fast` profile) otherwise calls `partial_cmp` for each.
 impl PartialOrd for ScaledPixels {
+    #[inline(always)]
     fn partial_cmp(&self, other: &Self) -> Option<cmp::Ordering> {
         Some(self.cmp(other))
+    }
+    #[inline(always)]
+    fn lt(&self, other: &Self) -> bool {
+        self.0 < other.0
+    }
+    #[inline(always)]
+    fn le(&self, other: &Self) -> bool {
+        self.0 <= other.0
+    }
+    #[inline(always)]
+    fn gt(&self, other: &Self) -> bool {
+        self.0 > other.0
+    }
+    #[inline(always)]
+    fn ge(&self, other: &Self) -> bool {
+        self.0 >= other.0
     }
 }
 
 impl Ord for ScaledPixels {
+    #[inline(always)]
     fn cmp(&self, other: &Self) -> cmp::Ordering {
         self.0.total_cmp(&other.0)
     }

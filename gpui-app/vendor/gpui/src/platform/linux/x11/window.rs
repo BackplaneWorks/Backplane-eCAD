@@ -238,8 +238,10 @@ struct RawWindow {
 pub struct Callbacks {
     request_frame: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     input: Option<Box<dyn FnMut(PlatformInput) -> crate::DispatchEventResult>>,
+    shortcut_query: Option<Box<dyn FnMut(&crate::Keystroke) -> bool>>,
     active_status_change: Option<Box<dyn FnMut(bool)>>,
     hovered_status_change: Option<Box<dyn FnMut(bool)>>,
+    hidden_status_change: Option<Box<dyn FnMut()>>,
     resize: Option<Box<dyn FnMut(Size<Pixels>, f32)>>,
     moved: Option<Box<dyn FnMut()>>,
     should_close: Option<Box<dyn FnMut() -> bool>>,
@@ -266,6 +268,8 @@ pub struct X11WindowState {
     maximized_vertical: bool,
     maximized_horizontal: bool,
     hidden: bool,
+    /// Backplane patch (PATCH.md): no pixel of the window is on a screen (`X11Sight::seen`): its frames are built, not presented
+    unseen: bool,
     active: bool,
     hovered: bool,
     fullscreen: bool,
@@ -699,6 +703,7 @@ impl X11WindowState {
                 maximized_vertical: false,
                 maximized_horizontal: false,
                 hidden: false,
+                unseen: false,
                 appearance,
                 handle,
                 background_appearance: WindowBackgroundAppearance::Opaque,
@@ -1010,6 +1015,15 @@ impl X11WindowStatePtr {
         }
     }
 
+    /// Backplane patch (PATCH.md): whether the chord is bound where the keyboard is.
+    pub fn is_shortcut(&self, keystroke: &crate::Keystroke) -> bool {
+        self.callbacks
+            .borrow_mut()
+            .shortcut_query
+            .as_mut()
+            .is_some_and(|query| query(keystroke))
+    }
+
     pub fn handle_input(&self, input: PlatformInput) {
         if let Some(ref mut fun) = self.callbacks.borrow_mut().input
             && !fun(input.clone()).propagate
@@ -1200,6 +1214,16 @@ impl X11WindowStatePtr {
     pub fn set_active(&self, focus: bool) {
         if let Some(ref mut fun) = self.callbacks.borrow_mut().active_status_change {
             fun(focus);
+        }
+    }
+
+    /// Backplane patch (PATCH.md): what `X11Sight::seen` says, told on when it changed.
+    pub(crate) fn set_unseen(&self, unseen: bool) {
+        let was = std::mem::replace(&mut self.state.borrow_mut().unseen, unseen);
+        if was != unseen
+            && let Some(ref mut fun) = self.callbacks.borrow_mut().hidden_status_change
+        {
+            fun();
         }
     }
 
@@ -1516,8 +1540,20 @@ impl PlatformWindow for X11Window {
         self.0.callbacks.borrow_mut().input = Some(callback);
     }
 
+    fn on_shortcut_query(&self, callback: Box<dyn FnMut(&crate::Keystroke) -> bool>) {
+        self.0.callbacks.borrow_mut().shortcut_query = Some(callback);
+    }
+
     fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>) {
         self.0.callbacks.borrow_mut().active_status_change = Some(callback);
+    }
+
+    fn is_hidden(&self) -> bool {
+        self.0.state.borrow().unseen
+    }
+
+    fn on_hidden_status_change(&self, callback: Box<dyn FnMut()>) {
+        self.0.callbacks.borrow_mut().hidden_status_change = Some(callback);
     }
 
     fn on_hover_status_change(&self, callback: Box<dyn FnMut(bool)>) {
@@ -1549,7 +1585,24 @@ impl PlatformWindow for X11Window {
 
     fn draw(&self, scene: &Scene) {
         let mut inner = self.0.state.borrow_mut();
-        inner.renderer.draw(scene);
+        if inner.unseen {
+            inner.renderer.draw_unseen();
+        } else {
+            // Backplane: a swapchain that lost a picture loses every later one too. The window's size may be as it was.
+            if inner.renderer.is_out_of_date()
+                && let Some(extent) = query_render_extent(&self.0.xcb, self.0.x_window).log_err()
+            {
+                inner.renderer.update_drawable_size_even_if_unchanged(size(
+                    DevicePixels(extent.width as i32),
+                    DevicePixels(extent.height as i32),
+                ));
+            }
+            inner.renderer.draw(scene);
+        }
+    }
+
+    fn take_lost_picture(&self) -> bool {
+        self.0.state.borrow_mut().renderer.take_lost_picture()
     }
 
     fn flush_present(&self) {
@@ -1749,6 +1802,10 @@ impl PlatformWindow for X11Window {
 
     fn gpu_specs(&self) -> Option<GpuSpecs> {
         self.0.state.borrow().renderer.gpu_specs().into()
+    }
+
+    fn draws_in_software(&self) -> bool {
+        self.0.state.borrow().renderer.draws_in_software()
     }
 }
 

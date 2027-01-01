@@ -6,8 +6,8 @@
 
 extern crate self as gpui;
 
-#[macro_use]
 pub mod audit;
+#[macro_use]
 mod action;
 mod app;
 
@@ -22,6 +22,7 @@ mod element;
 mod elements;
 mod executor;
 mod geometry;
+mod gpu_timing;
 mod global;
 mod input;
 mod inspector;
@@ -31,6 +32,7 @@ mod keymap;
 mod path_builder;
 mod platform;
 pub mod prelude;
+mod present;
 mod scene;
 mod shared_string;
 mod shared_uri;
@@ -79,6 +81,7 @@ pub use elements::*;
 pub use executor::*;
 pub use geometry::*;
 pub use global::*;
+pub use gpu_timing::{GpuStep, set_gpu_timing};
 pub use gpui_macros::{AppContext, IntoElement, Render, VisualContext, register_action, test};
 pub use http_client;
 pub use input::*;
@@ -88,6 +91,7 @@ use key_dispatch::*;
 pub use keymap::*;
 pub use path_builder::*;
 pub use platform::*;
+pub use present::{InputRate, Repeats, screen_rate_is_fixed, screen_repeats};
 pub use refineable::*;
 pub use scene::*;
 pub use shared_string::*;

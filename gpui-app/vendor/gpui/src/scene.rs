@@ -25,6 +25,10 @@ pub(crate) struct Scene {
     pub(crate) paint_operations: Vec<PaintOperation>,
     primitive_bounds: BoundsTree<ScaledPixels>,
     layer_stack: Vec<DrawOrder>,
+    /// Backplane (PATCH.md): where the path of each id is in `paths` once the scene is finished.
+    path_places: Vec<u32>,
+    /// Backplane (PATCH.md): paths up to here were replayed with the orders they had, and a new one shares none of them.
+    paths_replayed: usize,
     pub(crate) shadows: Vec<Shadow>,
     pub(crate) quads: Vec<Quad>,
     pub(crate) paths: Vec<Path<ScaledPixels>>,
@@ -35,6 +39,9 @@ pub(crate) struct Scene {
     pub(crate) monochrome_sprites: Vec<MonochromeSprite>,
     pub(crate) polychrome_sprites: Vec<PolychromeSprite>,
     pub(crate) surfaces: Vec<PaintSurface>,
+    /// Backplane (PATCH.md): rectangles made transparent again (`Window::paint_clear`), Metal only.
+    #[cfg(all(target_os = "macos", not(feature = "macos-blade")))]
+    pub(crate) clears: Vec<Quad>,
 }
 
 impl Scene {
@@ -42,6 +49,8 @@ impl Scene {
         self.paint_operations.clear();
         self.primitive_bounds.clear();
         self.layer_stack.clear();
+        self.path_places.clear();
+        self.paths_replayed = 0;
         self.paths.clear();
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
         self.ahead.clear();
@@ -51,6 +60,8 @@ impl Scene {
         self.monochrome_sprites.clear();
         self.polychrome_sprites.clear();
         self.surfaces.clear();
+        #[cfg(all(target_os = "macos", not(feature = "macos-blade")))]
+        self.clears.clear();
     }
 
     pub fn len(&self) -> usize {
@@ -70,7 +81,7 @@ impl Scene {
     }
 
     pub fn insert_primitive(&mut self, primitive: impl Into<Primitive>) {
-        let mut primitive = primitive.into();
+        let primitive = primitive.into();
         let clipped_bounds = primitive
             .bounds()
             .intersect(&primitive.content_mask().bounds);
@@ -84,6 +95,10 @@ impl Scene {
             .last()
             .copied()
             .unwrap_or_else(|| self.primitive_bounds.insert(clipped_bounds));
+        self.push_primitive(primitive, order);
+    }
+
+    fn push_primitive(&mut self, mut primitive: Primitive, order: DrawOrder) {
         match &mut primitive {
             Primitive::Shadow(shadow) => {
                 shadow.order = order;
@@ -113,6 +128,11 @@ impl Scene {
             Primitive::Surface(surface) => {
                 surface.order = order;
                 self.surfaces.push(surface.clone());
+            }
+            #[cfg(all(target_os = "macos", not(feature = "macos-blade")))]
+            Primitive::Clear(quad) => {
+                quad.order = order;
+                self.clears.push(quad.clone());
             }
         }
         self.paint_operations
@@ -145,6 +165,7 @@ impl Scene {
                 layer
             } else if let Some(previous) = self.paths.last().filter(|previous| {
                 matches!(self.paint_operations.last(), Some(PaintOperation::Path(_)))
+                    && self.paths.len() > self.paths_replayed
                     && previous.content_mask.bounds == path.content_mask.bounds
             }) {
                 path.shared_order = true;
@@ -163,12 +184,16 @@ impl Scene {
     }
 
     pub fn replay(&mut self, range: Range<usize>, prev_scene: &Scene) {
-        for operation in &prev_scene.paint_operations[range] {
+        let operations = &prev_scene.paint_operations[range];
+        // (in a layer all have the layer's order)
+        if self.layer_stack.is_empty() {
+            return self.replay_ordered(operations, prev_scene);
+        }
+        for operation in operations {
             match operation {
                 PaintOperation::Primitive(primitive) => self.insert_primitive(primitive.clone()),
-                // (the scene replayed from is finished: its paths are sorted by order, so the id is looked for)
                 PaintOperation::Path(id) => {
-                    if let Some(path) = prev_scene.paths.iter().find(|path| path.id == *id) {
+                    if let Some(path) = prev_scene.path(*id) {
                         self.insert_path(path.clone())
                     }
                 }
@@ -178,16 +203,83 @@ impl Scene {
         }
     }
 
+    /// Backplane (PATCH.md): a path of this finished scene. Its paths are sorted by order, so an id is no index.
+    fn path(&self, id: PathId) -> Option<&Path<ScaledPixels>> {
+        self.paths.get(*self.path_places.get(id.0)? as usize)
+    }
+
+    /// Backplane (PATCH.md): a view drawn again as it was. Its primitives are in the right order among themselves already,
+    /// so they all go up by the same number, above what they cover here, and the tree takes their whole area once. Each
+    /// was looked up in the tree again on every frame, in a window where only a canvas changed most of all there is.
+    fn replay_ordered(&mut self, operations: &[PaintOperation], prev_scene: &Scene) {
+        let mut area: Option<Bounds<ScaledPixels>> = None;
+        let mut cover = |bounds: Bounds<ScaledPixels>| {
+            area = Some(area.as_ref().map_or(bounds, |area| area.union(&bounds)));
+        };
+        let (mut lowest, mut highest) = (DrawOrder::MAX, 0);
+        for operation in operations {
+            let order = match operation {
+                PaintOperation::Primitive(primitive) => {
+                    cover(primitive.bounds().intersect(&primitive.content_mask().bounds));
+                    primitive.order()
+                }
+                PaintOperation::Path(id) => {
+                    let Some(path) = prev_scene.path(*id) else { continue };
+                    cover(path.clipped_bounds());
+                    path.order
+                }
+                PaintOperation::StartLayer(bounds) => {
+                    cover(*bounds);
+                    continue;
+                }
+                PaintOperation::EndLayer => continue,
+            };
+            lowest = lowest.min(order);
+            highest = highest.max(order);
+        }
+        let Some(area) = area.filter(|_| lowest <= highest) else {
+            return;
+        };
+        let below = self.primitive_bounds.insert_run(area, highest - lowest + 1);
+        for operation in operations {
+            match operation {
+                PaintOperation::Primitive(primitive) => {
+                    let order = primitive.order() - lowest + below + 1;
+                    self.push_primitive(primitive.clone(), order);
+                }
+                PaintOperation::Path(id) => {
+                    let Some(path) = prev_scene.path(*id) else { continue };
+                    let mut path = path.clone();
+                    path.order = path.order - lowest + below + 1;
+                    path.id = PathId(self.paths.len());
+                    self.paint_operations.push(PaintOperation::Path(path.id));
+                    self.paths.push(path);
+                }
+                PaintOperation::StartLayer(bounds) => {
+                    self.paint_operations.push(PaintOperation::StartLayer(*bounds));
+                }
+                PaintOperation::EndLayer => self.paint_operations.push(PaintOperation::EndLayer),
+            }
+        }
+        self.paths_replayed = self.paths.len();
+    }
+
     pub fn finish(&mut self) {
         self.shadows.sort_by_key(|shadow| shadow.order);
         self.quads.sort_by_key(|quad| quad.order);
         self.paths.sort_by_key(|path| path.order);
+        self.path_places.resize(self.paths.len(), 0);
+        for (place, path) in self.paths.iter().enumerate() {
+            self.path_places[path.id.0] = place as u32;
+        }
         self.underlines.sort_by_key(|underline| underline.order);
         self.monochrome_sprites
             .sort_by_key(|sprite| (sprite.order, sprite.tile.tile_id));
         self.polychrome_sprites
             .sort_by_key(|sprite| (sprite.order, sprite.tile.tile_id));
         self.surfaces.sort_by_key(|surface| surface.order);
+        #[cfg(all(target_os = "macos", not(feature = "macos-blade")))]
+        self.clears.sort_by_key(|quad| quad.order);
     }
 
     #[cfg_attr(
@@ -220,6 +312,12 @@ impl Scene {
             surfaces: &self.surfaces,
             surfaces_start: 0,
             surfaces_iter: self.surfaces.iter().peekable(),
+            #[cfg(all(target_os = "macos", not(feature = "macos-blade")))]
+            clears: &self.clears,
+            #[cfg(all(target_os = "macos", not(feature = "macos-blade")))]
+            clears_start: 0,
+            #[cfg(all(target_os = "macos", not(feature = "macos-blade")))]
+            clears_iter: self.clears.iter().peekable(),
         }
     }
 }
@@ -241,6 +339,8 @@ pub(crate) enum PrimitiveKind {
     MonochromeSprite,
     PolychromeSprite,
     Surface,
+    #[cfg(all(target_os = "macos", not(feature = "macos-blade")))]
+    Clear,
 }
 
 pub(crate) enum PaintOperation {
@@ -260,6 +360,9 @@ pub(crate) enum Primitive {
     MonochromeSprite(MonochromeSprite),
     PolychromeSprite(PolychromeSprite),
     Surface(PaintSurface),
+    /// Backplane (PATCH.md): only its bounds and content mask count.
+    #[cfg(all(target_os = "macos", not(feature = "macos-blade")))]
+    Clear(Quad),
 }
 
 impl Primitive {
@@ -272,6 +375,22 @@ impl Primitive {
             Primitive::MonochromeSprite(sprite) => &sprite.bounds,
             Primitive::PolychromeSprite(sprite) => &sprite.bounds,
             Primitive::Surface(surface) => &surface.bounds,
+            #[cfg(all(target_os = "macos", not(feature = "macos-blade")))]
+            Primitive::Clear(quad) => &quad.bounds,
+        }
+    }
+
+    fn order(&self) -> DrawOrder {
+        match self {
+            Primitive::Shadow(shadow) => shadow.order,
+            Primitive::Quad(quad) => quad.order,
+            Primitive::Path(path) => path.order,
+            Primitive::Underline(underline) => underline.order,
+            Primitive::MonochromeSprite(sprite) => sprite.order,
+            Primitive::PolychromeSprite(sprite) => sprite.order,
+            Primitive::Surface(surface) => surface.order,
+            #[cfg(all(target_os = "macos", not(feature = "macos-blade")))]
+            Primitive::Clear(quad) => quad.order,
         }
     }
 
@@ -284,6 +403,8 @@ impl Primitive {
             Primitive::MonochromeSprite(sprite) => &sprite.content_mask,
             Primitive::PolychromeSprite(sprite) => &sprite.content_mask,
             Primitive::Surface(surface) => &surface.content_mask,
+            #[cfg(all(target_os = "macos", not(feature = "macos-blade")))]
+            Primitive::Clear(quad) => &quad.content_mask,
         }
     }
 }
@@ -317,6 +438,12 @@ struct BatchIterator<'a> {
     surfaces: &'a [PaintSurface],
     surfaces_start: usize,
     surfaces_iter: Peekable<slice::Iter<'a, PaintSurface>>,
+    #[cfg(all(target_os = "macos", not(feature = "macos-blade")))]
+    clears: &'a [Quad],
+    #[cfg(all(target_os = "macos", not(feature = "macos-blade")))]
+    clears_start: usize,
+    #[cfg(all(target_os = "macos", not(feature = "macos-blade")))]
+    clears_iter: Peekable<slice::Iter<'a, Quad>>,
 }
 
 impl<'a> Iterator for BatchIterator<'a> {
@@ -345,6 +472,11 @@ impl<'a> Iterator for BatchIterator<'a> {
             (
                 self.surfaces_iter.peek().map(|s| s.order),
                 PrimitiveKind::Surface,
+            ),
+            #[cfg(all(target_os = "macos", not(feature = "macos-blade")))]
+            (
+                self.clears_iter.peek().map(|q| q.order),
+                PrimitiveKind::Clear,
             ),
         ];
         orders_and_kinds.sort_by_key(|(order, kind)| (order.unwrap_or(u32::MAX), *kind));
@@ -476,6 +608,23 @@ impl<'a> Iterator for BatchIterator<'a> {
                     &self.surfaces[surfaces_start..surfaces_end],
                 ))
             }
+            #[cfg(all(target_os = "macos", not(feature = "macos-blade")))]
+            PrimitiveKind::Clear => {
+                let clears_start = self.clears_start;
+                let mut clears_end = clears_start + 1;
+                self.clears_iter.next();
+                while self
+                    .clears_iter
+                    .next_if(|quad| (quad.order, batch_kind) < max_order_and_kind)
+                    .is_some()
+                {
+                    clears_end += 1;
+                }
+                self.clears_start = clears_end;
+                Some(PrimitiveBatch::Clears(
+                    &self.clears[clears_start..clears_end],
+                ))
+            }
         }
     }
 }
@@ -502,6 +651,9 @@ pub(crate) enum PrimitiveBatch<'a> {
         sprites: &'a [PolychromeSprite],
     },
     Surfaces(&'a [PaintSurface]),
+    /// Backplane (PATCH.md): made transparent, at this place in the order.
+    #[cfg(all(target_os = "macos", not(feature = "macos-blade")))]
+    Clears(&'a [Quad]),
 }
 
 #[derive(Default, Debug, Clone)]
@@ -727,6 +879,35 @@ impl From<PaintSurface> for Primitive {
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct PathId(pub(crate) usize);
 
+/// Backplane (PATCH.md): where the vertex shader puts a path's logical vertices, and how much of its colour shows.
+/// A vertex `v` lands at `(rotate(v - pivot) + pivot + offset) * scale`, in device pixels, where
+/// `rotate(d) = (d.x * cos - d.y * sin, d.x * sin + d.y * cos)` and `rotation` is `[cos, sin]`.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PathProjection {
+    pub(crate) offset: Point<Pixels>,
+    pub(crate) scale: f32,
+    /// Always `[1, 0]` on Windows, whose vertices are turned before they are sent (`Path::scale_transformed`).
+    pub(crate) rotation: [f32; 2],
+    /// Zero for a path that is not turned, so its vertices keep every bit.
+    pub(crate) pivot: Point<Pixels>,
+    /// Always 1 on Windows, where it is in the path's colour.
+    pub(crate) alpha_scale: f32,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+impl PathProjection {
+    fn moved(offset: Point<Pixels>, scale: f32) -> Self {
+        Self { offset, scale, rotation: [1., 0.], pivot: Point::default(), alpha_scale: 1. }
+    }
+}
+
+/// Backplane (PATCH.md): `at` turned about `pivot` by `[cos, sin]`, as the path shaders do it.
+fn turned(at: Point<Pixels>, [cos, sin]: [f32; 2], pivot: Point<Pixels>) -> Point<Pixels> {
+    let d = at - pivot;
+    point(d.x * cos - d.y * sin, d.x * sin + d.y * cos) + pivot
+}
+
 /// A line made up of a series of vertices and control points.
 #[derive(Clone, Debug)]
 pub struct Path<P: Clone + Debug + Default + PartialEq> {
@@ -738,12 +919,14 @@ pub struct Path<P: Clone + Debug + Default + PartialEq> {
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     pub(crate) vertices: std::sync::Arc<Vec<PathVertex<Pixels>>>,
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-    pub(crate) projection: (Point<Pixels>, f32),
+    pub(crate) projection: PathProjection,
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     pub(crate) shared_order: bool,
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     pub(crate) vertices: Vec<PathVertex<P>>,
     pub(crate) color: Background,
+    /// Backplane (PATCH.md): has a triangle whose edge the shader works out (`curve_to`), not only filled ones.
+    pub(crate) curved: bool,
     start: Point<P>,
     current: Point<P>,
     contour_count: usize,
@@ -759,7 +942,7 @@ impl Path<Pixels> {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
             shared_order: false,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-            projection: (Point::default(), 1.),
+            projection: PathProjection::moved(Point::default(), 1.),
             start,
             current: start,
             bounds: Bounds {
@@ -768,6 +951,7 @@ impl Path<Pixels> {
             },
             content_mask: Default::default(),
             color: Default::default(),
+            curved: false,
             contour_count: 0,
         }
     }
@@ -784,7 +968,7 @@ impl Path<Pixels> {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
             shared_order: false,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-            projection: (Point::default(), factor),
+            projection: PathProjection::moved(Point::default(), factor),
             #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
             vertices: self
                 .vertices
@@ -795,6 +979,7 @@ impl Path<Pixels> {
             current: self.current.scale(factor),
             contour_count: self.contour_count,
             color: self.color,
+            curved: self.curved,
         }
     }
 
@@ -815,7 +1000,7 @@ impl Path<Pixels> {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
             shared_order: false,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-            projection: (offset, factor),
+            projection: PathProjection::moved(offset, factor),
             #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
             vertices: self
                 .vertices
@@ -830,7 +1015,56 @@ impl Path<Pixels> {
             current: (self.current + offset).scale(factor),
             contour_count: self.contour_count,
             color: self.color,
+            curved: self.curved,
         }
+    }
+
+    /// Backplane (PATCH.md): `scale_moved` of this path turned about `pivot` by `rotation`, `[cos, sin]`. Linux and macOS
+    /// share the vertices and turn them in the shader. Elsewhere this makes turned vertices, so each call costs a copy.
+    pub(crate) fn scale_transformed(
+        &self,
+        offset: Point<Pixels>,
+        factor: f32,
+        rotation: [f32; 2],
+        pivot: Point<Pixels>,
+    ) -> Path<ScaledPixels> {
+        if rotation == [1., 0.] {
+            return self.scale_moved(offset, factor);
+        }
+        let turn = |at| turned(at, rotation, pivot);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let mut path = self.scale_moved(offset, factor);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            path.projection.rotation = rotation;
+            path.projection.pivot = pivot;
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let mut path = {
+            let mut path = self.clone();
+            #[cfg(target_os = "windows")]
+            let vertices = std::sync::Arc::make_mut(&mut path.vertices);
+            #[cfg(not(target_os = "windows"))]
+            let vertices = &mut path.vertices;
+            for vertex in vertices {
+                vertex.xy_position = turn(vertex.xy_position);
+            }
+            path.scale_moved(offset, factor)
+        };
+        // the box of the turned box: it holds the path at any angle
+        let corners = [
+            self.bounds.origin,
+            self.bounds.top_right(),
+            self.bounds.bottom_left(),
+            self.bounds.bottom_right(),
+        ]
+        .map(turn);
+        let low = corners.iter().fold(corners[0], |low, at| low.min(at));
+        let high = corners.iter().fold(corners[0], |high, at| high.max(at));
+        path.bounds = Bounds::from_corners(low + offset, high + offset).scale(factor);
+        path.start = (turn(self.start) + offset).scale(factor);
+        path.current = (turn(self.current) + offset).scale(factor);
+        path
     }
 
     /// Move the start, current point to the given point.
@@ -875,6 +1109,7 @@ impl Path<Pixels> {
             return;
         }
         self.bounds = self.bounds.union(&other.bounds);
+        self.curved |= other.curved;
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
         let vertices = std::sync::Arc::make_mut(&mut self.vertices);
         #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
@@ -904,6 +1139,7 @@ impl Path<Pixels> {
         xy: (Point<Pixels>, Point<Pixels>, Point<Pixels>),
         st: (Point<f32>, Point<f32>, Point<f32>),
     ) {
+        self.curved |= st.0 != st.1 || st.1 != st.2;
         self.bounds = self
             .bounds
             .union(&Bounds {
@@ -952,6 +1188,19 @@ where
     pub(crate) fn clipped_bounds(&self) -> Bounds<T> {
         self.bounds.intersect(&self.content_mask.bounds)
     }
+
+    /// Backplane (PATCH.md): whether `flat_color` has one.
+    #[allow(unused)]
+    pub(crate) fn is_flat(&self) -> bool {
+        !self.curved && self.color.is_solid()
+    }
+
+    /// Backplane (PATCH.md): the one colour that every fragment of this path has, its alpha multiplied in. None for a
+    /// gradient, a pattern or a curved edge: those take the shader that works each fragment out.
+    #[allow(unused)]
+    pub(crate) fn flat_color(&self) -> Option<[f32; 4]> {
+        (!self.curved).then(|| self.color.premultiplied_solid()).flatten()
+    }
 }
 
 impl From<Path<ScaledPixels>> for Primitive {
@@ -977,5 +1226,219 @@ impl PathVertex<Pixels> {
             st_position: self.st_position,
             content_mask: self.content_mask.scale(factor),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{px, size};
+    use rand::{Rng, SeedableRng, rngs::StdRng};
+
+    fn area(x: f32, y: f32, width: f32, height: f32) -> Bounds<ScaledPixels> {
+        Bounds {
+            origin: point(ScaledPixels(x), ScaledPixels(y)),
+            size: size(ScaledPixels(width), ScaledPixels(height)),
+        }
+    }
+    fn any(rng: &mut StdRng) -> Bounds<ScaledPixels> {
+        area(
+            rng.random_range(0.0..300.),
+            rng.random_range(0.0..300.),
+            rng.random_range(1.0..90.),
+            rng.random_range(1.0..90.),
+        )
+    }
+    fn window() -> ContentMask<ScaledPixels> {
+        ContentMask { bounds: area(0., 0., 400., 400.) }
+    }
+    fn path(bounds: Bounds<ScaledPixels>) -> Path<ScaledPixels> {
+        let at = |p: Point<ScaledPixels>| p.map(|v| px(v.0));
+        let mut path = Path::new(at(bounds.origin));
+        path.line_to(at(bounds.origin));
+        path.line_to(at(bounds.bottom_right()));
+        let mut path = path.scale(1.);
+        path.content_mask = window();
+        path
+    }
+    fn paint(scene: &mut Scene, rng: &mut StdRng, count: usize) {
+        for _ in 0..count {
+            let bounds = any(rng);
+            match rng.random_range(0..8) {
+                0 => {
+                    scene.push_layer(bounds);
+                    for _ in 0..3 {
+                        scene.insert_primitive(Quad { bounds, content_mask: window(), ..Default::default() });
+                    }
+                    scene.pop_layer();
+                }
+                1 | 2 => scene.insert_path(path(bounds)),
+                _ => scene.insert_primitive(Quad { bounds, content_mask: window(), ..Default::default() }),
+            }
+        }
+    }
+
+    /// Each picture painted, in the order it was: where it is, its order, and which layer or run of paths it shares that with.
+    fn painted(scene: &Scene) -> Vec<(Bounds<ScaledPixels>, DrawOrder, usize, bool)> {
+        let (mut all, mut layer, mut inside) = (Vec::new(), 0, false);
+        for operation in &scene.paint_operations {
+            match operation {
+                PaintOperation::Primitive(p) => {
+                    all.push((p.bounds().intersect(&p.content_mask().bounds), p.order(), if inside { layer } else { 0 }, false))
+                }
+                PaintOperation::Path(id) => {
+                    let path = scene.path(*id).unwrap();
+                    assert_eq!(path.id, *id);
+                    all.push((path.clipped_bounds(), path.order, 0, true));
+                }
+                PaintOperation::StartLayer(_) => (layer, inside) = (layer + 1, true),
+                PaintOperation::EndLayer => inside = false,
+            }
+        }
+        all
+    }
+    fn check(scene: &Scene) {
+        let all = painted(scene);
+        for (i, (over, order, layer, path)) in all.iter().enumerate() {
+            for (under, below, other, was_path) in &all[..i] {
+                if under.intersects(over) && !(*layer > 0 && layer == other) {
+                    // (paths one after the other under one clip may share an order: the sort keeps them as they came)
+                    assert!(below < order || (*path && *was_path && below == order), "{under:?} at {below} is under {over:?} at {order}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_path_has_one_colour_unless_it_is_curved_or_no_solid() {
+        let at = |x: f32, y: f32| point(px(x), px(y));
+        let mut flat = Path::new(at(0., 0.));
+        flat.line_to(at(0., 10.));
+        flat.line_to(at(10., 10.));
+        flat.color = crate::hsla(0., 1., 0.5, 0.5).into();
+        assert_eq!(flat.scale(2.).flat_color(), Some([0.5, 0., 0., 0.5]));
+        let mut curved = Path::new(at(0., 0.));
+        curved.curve_to(at(10., 10.), at(0., 10.));
+        curved.color = flat.color;
+        assert_eq!(curved.scale_moved(at(1., 1.), 2.).flat_color(), None);
+        flat.append(&curved);
+        assert_eq!(flat.flat_color(), None);
+        let mut striped = Path::new(at(0., 0.));
+        striped.color = crate::pattern_slash(crate::red(), 1., 1.);
+        assert_eq!(striped.flat_color(), None);
+    }
+
+    /// Where the shaders put each vertex of `path`, worked out as they do it.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    fn placed(path: &Path<ScaledPixels>) -> Vec<Point<f32>> {
+        let PathProjection { offset, scale, rotation: [cos, sin], pivot, .. } = path.projection;
+        let place = |v: Point<Pixels>| {
+            let d = v - pivot;
+            let r = point(d.x * cos - d.y * sin, d.x * sin + d.y * cos);
+            (r + pivot + offset).map(|p| p.0 * scale)
+        };
+        path.vertices.iter().map(|v| place(v.xy_position)).collect()
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    fn a_path_that_is_not_turned_is_placed_as_a_moved_one_bit_for_bit() {
+        let mut rng = StdRng::seed_from_u64(7);
+        for _ in 0..200 {
+            let mut at = || point(px(rng.random_range(-9e4..9e4)), px(rng.random_range(-9e4..9e4)));
+            let mut path = Path::new(at());
+            path.line_to(at());
+            path.line_to(at());
+            let (offset, pivot) = (at(), at());
+            let (moved, same) = (path.scale_moved(offset, 1.7), path.scale_transformed(offset, 1.7, [1., 0.], pivot));
+            assert_eq!(moved.projection, same.projection);
+            assert_eq!(moved.bounds, same.bounds);
+            let plain: Vec<_> = path.vertices.iter().map(|v| (v.xy_position + offset).map(|p| p.0 * 1.7)).collect();
+            assert_eq!(placed(&same), plain);
+        }
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    fn a_path_turns_about_its_pivot_before_it_is_moved_and_scaled() {
+        let at = |x: f32, y: f32| point(px(x), px(y));
+        let mut path = Path::new(at(10., 20.));
+        path.line_to(at(30., 20.));
+        path.line_to(at(30., 25.));
+        // a quarter turn, clockwise on the screen: (x, y) -> (10 - (y - 20), 20 + (x - 10)), then + (1, 2), then * 2
+        let turned = path.scale_transformed(at(1., 2.), 2., [0., 1.], at(10., 20.));
+        assert_eq!(placed(&turned), [point(22., 44.), point(22., 84.), point(12., 84.)]);
+        assert_eq!(turned.bounds, area(12., 44., 10., 40.));
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        assert!(std::sync::Arc::ptr_eq(&path.vertices, &turned.vertices), "the vertices on the GPU are the same");
+
+        for step in 0..64 {
+            let (sin, cos) = (step as f32 * 0.1).sin_cos();
+            let turned = path.scale_transformed(at(3., -4.), 1.5, [cos, sin], at(-50., 70.));
+            let holds = turned.bounds.dilate(ScaledPixels(0.01));
+            for p in placed(&turned) {
+                assert!(holds.contains(&p.map(ScaledPixels)), "{p:?} is outside {holds:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_is_replayed_stays_over_what_it_covers_and_under_what_covers_it() {
+        for seed in 0..300 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let mut last = Scene::default();
+            let mut parts = Vec::new();
+            for _ in 0..4 {
+                let from = last.len();
+                paint(&mut last, &mut rng, 12);
+                parts.push(from..last.len());
+            }
+            last.finish();
+            check(&last);
+            // some parts again, others anew, for a few frames
+            for _ in 0..4 {
+                let mut next = Scene::default();
+                let mut places = Vec::new();
+                for part in &parts {
+                    let from = next.len();
+                    if rng.random_range(0..3) > 0 {
+                        next.replay(part.clone(), &last);
+                    } else {
+                        let count = rng.random_range(0..12);
+                        paint(&mut next, &mut rng, count);
+                    }
+                    places.push(from..next.len());
+                }
+                next.finish();
+                check(&next);
+                (last, parts) = (next, places);
+            }
+        }
+    }
+
+    #[test]
+    fn a_window_replayed_part_by_part_keeps_its_orders() {
+        let quad = |bounds| Quad { bounds, content_mask: window(), ..Default::default() };
+        let mut first = Scene::default();
+        first.insert_primitive(quad(area(0., 0., 400., 400.)));
+        let mut parts = vec![0..1];
+        for x in [0., 200.] {
+            let from = first.len();
+            first.insert_primitive(quad(area(x, 0., 200., 400.)));
+            for row in 0..10 {
+                first.insert_primitive(quad(area(x + 5., row as f32 * 40., 190., 38.)));
+                first.insert_path(path(area(x + 10., row as f32 * 40. + 5., 20., 20.)));
+            }
+            parts.push(from..first.len());
+        }
+        first.finish();
+        let mut last = Scene::default();
+        for part in parts {
+            last.replay(part, &first);
+        }
+        last.finish();
+        let orders = |scene: &Scene| painted(scene).iter().map(|p| p.1).collect::<Vec<_>>();
+        assert_eq!(orders(&first), orders(&last));
+        assert_eq!(orders(&last).iter().max(), Some(&4));
     }
 }

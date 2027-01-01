@@ -3,6 +3,7 @@
 //! Metal retains the buffers a command buffer draws from until it has run, and a place in a page is written once, so
 //! neither a wait nor a copy pass is needed here.
 
+use crate::platform::kept_pages::{Fill, PAGE, with_room};
 use crate::{Path, PathVertex, Pixels, ScaledPixels};
 use collections::FxHashMap;
 use metal::MTLResourceOptions;
@@ -11,8 +12,6 @@ use std::sync::{Arc, Weak};
 type Vertices = Vec<PathVertex<Pixels>>;
 
 const VERTEX: u64 = 16;
-/// Vertices in a page. A path with more has a page to itself.
-const PAGE: u64 = 1 << 20;
 /// A frame with fewer keeps none.
 const FEW: usize = 20_000;
 /// Vertices held at most: 512 MB. What does not fit is sent every frame.
@@ -33,6 +32,12 @@ struct Page {
     size: u64,
     used: u64,
     live: u64,
+}
+
+impl Page {
+    fn fill(&self) -> Fill {
+        Fill { size: self.size, used: self.used, live: self.live }
+    }
 }
 
 #[derive(Default)]
@@ -154,18 +159,14 @@ impl KeptVertices {
             }
             false
         });
-        // Mostly holes: start again, this frame writes what is still drawn. Pages with nothing left go in any case, and
-        // say nothing of how the others are filled.
-        let used: u64 = pages.iter().flatten().filter(|page| page.live > 0).map(|page| page.used).sum();
-        let live: u64 = pages.iter().flatten().map(|page| page.live).sum();
-        let again = used > 2 * live && used > 4 * PAGE;
-        if again {
-            self.kept.values_mut().for_each(|kept| kept.at = None);
+        // A page of nothing but holes goes, and one of mostly holes: what is still drawn of that is written again
+        // elsewhere, by this frame.
+        let spent: Vec<bool> = pages.iter().map(|page| page.as_ref().is_some_and(|page| page.fill().spent())).collect();
+        if spent.contains(&true) {
+            self.kept.values_mut().filter(|kept| kept.at.is_some_and(|(page, _)| spent[page])).for_each(|kept| kept.at = None);
         }
-        for slot in pages.iter_mut() {
-            if slot.as_ref().is_some_and(|page| again || page.live == 0) {
-                *slot = None;
-            }
+        for (slot, _) in pages.iter_mut().zip(&spent).filter(|(_, spent)| **spent) {
+            *slot = None;
         }
         while pages.last().is_some_and(Option::is_none) {
             pages.pop();
@@ -198,13 +199,12 @@ fn put(pages: &mut Vec<Option<Page>>, page: Page) -> usize {
 }
 
 fn room(pages: &mut Vec<Option<Page>>, last: &mut usize, device: &metal::Device, count: u64) -> Option<(usize, u64)> {
-    // The last page made has the room if any has.
-    if let Some(Some(page)) = pages.get_mut(*last)
-        && page.size - page.used >= count
+    if let Some(i) = with_room(*last, count, pages.iter().map(|page| page.as_ref().map(Page::fill)))
+        && let Some(page) = &mut pages[i]
     {
         page.used += count;
         page.live += count;
-        return Some((*last, page.used - count));
+        return Some((i, page.used - count));
     }
     let size = count.max(PAGE);
     let held: u64 = pages.iter().flatten().map(|page| page.size).sum();

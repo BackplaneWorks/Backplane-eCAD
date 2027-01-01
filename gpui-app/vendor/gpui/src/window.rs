@@ -55,6 +55,7 @@ use uuid::Uuid;
 
 mod prompts;
 
+use crate::present::{InputRate, PresentRetry};
 use crate::util::atomic_incr_if_not_zero;
 pub use prompts::*;
 
@@ -866,11 +867,15 @@ pub struct Window {
     active: Rc<Cell<bool>>,
     hovered: Rc<Cell<bool>>,
     pub(crate) needs_present: Rc<Cell<bool>>,
+    present_retry: Rc<RefCell<PresentRetry>>,
+    input_rate: Rc<RefCell<InputRate>>,
     pub(crate) last_input_timestamp: Rc<Cell<Instant>>,
     pub(crate) refreshing: bool,
     pub(crate) activation_observers: SubscriberSet<(), AnyObserver>,
+    pub(crate) hidden_observers: SubscriberSet<(), AnyObserver>,
     pub(crate) focus: Option<FocusId>,
     focus_enabled: bool,
+    passive_focus: Vec<WeakFocusHandle>,
     pending_input: Option<PendingInput>,
     pending_modifier: ModifierState,
     pub(crate) pending_input_observers: SubscriberSet<(), AnyObserver>,
@@ -994,6 +999,8 @@ impl Window {
         let active = Rc::new(Cell::new(platform_window.is_active()));
         let hovered = Rc::new(Cell::new(platform_window.is_hovered()));
         let needs_present = Rc::new(Cell::new(false));
+        let present_retry = Rc::new(RefCell::new(PresentRetry::default()));
+        let input_rate = Rc::new(RefCell::new(InputRate::default()));
         let next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>> = Default::default();
         let last_input_timestamp = Rc::new(Cell::new(Instant::now()));
 
@@ -1024,6 +1031,7 @@ impl Window {
             let invalidator = invalidator.clone();
             let active = active.clone();
             let needs_present = needs_present.clone();
+            let present_retry = present_retry.clone();
             let next_frame_callbacks = next_frame_callbacks.clone();
             let last_input_timestamp = last_input_timestamp.clone();
             move |request_frame_options| {
@@ -1038,14 +1046,15 @@ impl Window {
                         .log_err();
                 }
 
-                // On Linux each extra present can block the event loop for a full
-                // frame even if nothing changed. Honour expose and draw requests,
-                // but leave the display refresh-rate workaround to other platforms.
-                let needs_present = request_frame_options.require_presentation
-                    || needs_present.get()
-                    || (!cfg!(target_os = "linux")
-                        && active.get()
-                        && last_input_timestamp.get().elapsed() < Duration::from_secs(1));
+                // Keep presenting the current scene for 1 extra second since the
+                // last input to prevent the display from underclocking the refresh rate.
+                // Backplane: not where that is no use (`PlatformWindow::repeats_presents`), and not on Linux,
+                // where each extra present can block the event loop for a full frame.
+                let must_present = request_frame_options.require_presentation
+                    || (needs_present.get() && present_retry.borrow_mut().due());
+                let keep_refresh_rate = !cfg!(target_os = "linux")
+                    && active.get()
+                    && last_input_timestamp.get().elapsed() < Duration::from_secs(1);
 
                 if invalidator.is_dirty() || request_frame_options.force_render {
                     measure("frame duration", || {
@@ -1059,19 +1068,27 @@ impl Window {
                             })
                             .log_err();
                     })
-                } else if needs_present {
+                } else if must_present || keep_refresh_rate {
                     handle
                         .update(&mut cx, |_, window, cx| {
-                            // The initial draw during open_window may already be
-                            // current, with callbacks waiting for its first present.
-                            window.present();
-                            window.run_after_present(cx);
+                            let fast = || window.input_rate.borrow().is_fast(Instant::now());
+                            if must_present || window.platform_window.repeats_presents().now(fast) {
+                                // The initial draw during open_window may already be
+                                // current, with callbacks waiting for its first present.
+                                window.present();
+                                window.run_after_present(cx);
+                            }
                         })
                         .log_err();
                 }
 
                 handle
                     .update(&mut cx, |_, window, _| {
+                        // Backplane: a lost picture is presented again, also when nothing changes any more.
+                        if window.platform_window.take_lost_picture() {
+                            window.needs_present.set(true);
+                            window.present_retry.borrow_mut().lost();
+                        }
                         window.complete_frame();
                     })
                     .log_err();
@@ -1133,6 +1150,26 @@ impl Window {
                     .log_err();
             }
         }));
+        // Backplane patch: told in a turn of its own, as the platform may be in the middle of something
+        platform_window.on_hidden_status_change(Box::new({
+            let cx = cx.to_async();
+            move || {
+                let mut cx = cx.clone();
+                cx.foreground_executor()
+                    .clone()
+                    .spawn(async move {
+                        handle
+                            .update(&mut cx, |_, window, cx| {
+                                window
+                                    .hidden_observers
+                                    .clone()
+                                    .retain(&(), |callback| callback(window, cx));
+                            })
+                            .ok();
+                    })
+                    .detach();
+            }
+        }));
         platform_window.on_input({
             let mut cx = cx.to_async();
             Box::new(move |event| {
@@ -1140,6 +1177,15 @@ impl Window {
                     .update(&mut cx, |_, window, cx| window.dispatch_event(event, cx))
                     .log_err()
                     .unwrap_or(DispatchEventResult::default())
+            })
+        });
+        platform_window.on_shortcut_query({
+            let mut cx = cx.to_async();
+            Box::new(move |keystroke| {
+                handle
+                    .update(&mut cx, |_, window, cx| window.is_bound(keystroke, cx))
+                    .log_err()
+                    .unwrap_or(false)
             })
         });
         platform_window.on_hit_test_window_control({
@@ -1259,11 +1305,15 @@ impl Window {
             active,
             hovered,
             needs_present,
+            present_retry,
+            input_rate,
             last_input_timestamp,
             refreshing: false,
             activation_observers: SubscriberSet::new(),
+            hidden_observers: SubscriberSet::new(),
             focus: None,
             focus_enabled: true,
+            passive_focus: Vec::new(),
             pending_input: None,
             pending_modifier: ModifierState::default(),
             pending_input_observers: SubscriberSet::new(),
@@ -1402,12 +1452,26 @@ impl Window {
             .and_then(|id| FocusHandle::for_id(id, &cx.focus_handles))
     }
 
+    /// An embedded editor may finish opening during layout. Ignore its
+    /// automatic focus requests during drawing, while keeping all input
+    /// handlers and deliberate host focus requests functional.
+    pub fn passive_during_draw(&mut self, handle: &FocusHandle, passive: bool) {
+        self.passive_focus.retain(|h| h.id != handle.id && h.upgrade().is_some());
+        if passive {
+            self.passive_focus.push(handle.downgrade());
+        }
+    }
+
     /// Move focus to the element associated with the given [`FocusHandle`].
     pub fn focus(&mut self, handle: &FocusHandle) {
         if !self.focus_enabled || self.focus == Some(handle.id) {
             return;
         }
 
+        if !self.passive_focus.is_empty() && !self.invalidator.not_drawing()
+            && self.passive_focus.iter().any(|h| h.id == handle.id) {
+            return;
+        }
         self.focus = Some(handle.id);
         self.clear_pending_keystrokes();
         self.refresh();
@@ -1691,6 +1755,35 @@ impl Window {
         Some((mine, over))
     }
 
+    /// Backplane patch: the part of the hitbox `id` that the tooltip on show is painted over. A tooltip has no hitbox, so
+    /// `hitbox_drawn_after` never has it; apart from that list because some of its users hide a whole page for what is in it.
+    pub fn tooltip_drawn_over(&self, id: HitboxId) -> Option<Bounds<Pixels>> {
+        let h = self.rendered_frame.hitboxes.iter().find(|h| h.id == id)?;
+        let b = self.tooltip_bounds.as_ref()?.bounds.intersect(&h.bounds.intersect(&h.content_mask.bounds));
+        (b.size.width > px(0.) && b.size.height > px(0.)).then_some(b)
+    }
+
+    /// Backplane patch: whether one hitbox drawn after `id` keeps the mouse from all of it (a screen or a dialog's backdrop, `occlude`). False
+    /// with a plain hitbox over it all: what a menu catches the next press with, which shows what is under it.
+    pub fn occluded_after(&self, id: HitboxId) -> bool {
+        let hb = &self.rendered_frame.hitboxes;
+        let Some(i) = hb.iter().position(|h| h.id == id) else { return false };
+        let mine = hb[i].bounds.intersect(&hb[i].content_mask.bounds);
+        hb[i + 1..].iter().any(|h| h.behavior != HitboxBehavior::Normal && h.bounds.intersect(&h.content_mask.bounds).intersect(&mine) == mine)
+    }
+
+    /// Bounds in logical window pixels of rendered hitboxes requesting this cursor.
+    /// Used by Backplane's script runner to locate a canvas without moving the mouse.
+    pub fn cursor_hitboxes(&self, style: CursorStyle) -> Vec<Bounds<Pixels>> {
+        let frame = &self.rendered_frame;
+        frame.cursor_styles.iter()
+            .filter(|request| request.style == style)
+            .filter_map(|request| request.hitbox_id)
+            .filter_map(|id| frame.hitboxes.iter().find(|hit| hit.id == id))
+            .map(|hit| hit.bounds)
+            .collect()
+    }
+
     /// Schedule a frame to be drawn on the next animation frame.
     ///
     /// This is useful for elements that need to animate continuously, such as a video player or an animated GIF.
@@ -1721,7 +1814,8 @@ impl Window {
         })
     }
 
-    fn bounds_changed(&mut self, cx: &mut App) {
+    /// The platform window has another size or scale (Backplane: `pub` for the client's tests, whose windows no platform moves).
+    pub fn bounds_changed(&mut self, cx: &mut App) {
         self.scale_factor = self.platform_window.scale_factor();
         self.viewport_size = self.platform_window.content_size();
         self.display_id = self.platform_window.display().map(|display| display.id());
@@ -1769,6 +1863,12 @@ impl Window {
     /// Returns whether this window is focused by the operating system (receiving key events).
     pub fn is_window_active(&self) -> bool {
         self.active.get()
+    }
+
+    /// Whether the system says that no pixel of this window is on a screen (Backplane patch, PATCH.md): X11, macOS, and on Windows only
+    /// when it is minimised. False where the system does not say so.
+    pub fn is_hidden(&self) -> bool {
+        self.platform_window.is_hidden()
     }
 
     /// Returns whether this window is considered to be the window
@@ -2033,6 +2133,7 @@ impl Window {
         self.refreshing = false;
         self.invalidator.set_phase(DrawPhase::None);
         self.needs_present.set(true);
+        self.present_retry.take();
 
         // Backplane patch: the frame-drawn listeners (a listener answering false is dropped; one added meanwhile is kept)
         let mut listeners = mem::take(&mut *self.frame_drawn_listeners.borrow_mut());
@@ -2936,6 +3037,30 @@ impl Window {
         });
     }
 
+    /// Backplane (PATCH.md): make `bounds` of the window transparent again at the current z-index: what was painted there before is gone, what is
+    /// painted after blends over whatever lies behind the window's own layer (on macOS a layer of another view, below ours in the same
+    /// window). It has no opacity and no rounding, only the content mask cuts it. Outside a `paint_layer`, where everything has one order.
+    /// Only the Metal renderer draws it; with every other one this does nothing and what was painted before stays.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn paint_clear(&mut self, bounds: Bounds<Pixels>) {
+        self.invalidator.debug_assert_paint();
+        #[cfg(all(target_os = "macos", not(feature = "macos-blade")))]
+        {
+            let scale_factor = self.scale_factor();
+            let content_mask = self.content_mask();
+            self.next_frame
+                .scene
+                .insert_primitive(crate::Primitive::Clear(Quad {
+                    bounds: bounds.scale(scale_factor),
+                    content_mask: content_mask.scale(scale_factor),
+                    ..Default::default()
+                }));
+        }
+        #[cfg(not(all(target_os = "macos", not(feature = "macos-blade"))))]
+        let _ = bounds;
+    }
+
     /// Paint the given `Path` into the scene for the next frame at the current z-index.
     ///
     /// This method should only be called as part of the paint phase of element drawing.
@@ -2974,7 +3099,42 @@ impl Window {
         zoom: f32,
         color: impl Into<Background>,
     ) {
-        if !zoom.is_finite() || zoom <= 0.0 {
+        self.paint_path_transformed(path, color, offset, zoom, [1., 0.], Point::default(), 1.);
+    }
+
+    /// Backplane (PATCH.md): `paint_path_zoomed` of a path turned about `pivot`, with its alpha times `alpha_scale`.
+    /// The path's kept vertices are used as they are, so only the few numbers given here change between frames (on
+    /// Windows a turned path has its vertices made anew each time).
+    ///
+    /// A vertex `v` of the path is painted, in logical window pixels, at
+    /// `(rotate(v - pivot) + pivot) * scale + offset`, where `rotate(d) = (d.x * cos - d.y * sin, d.x * sin + d.y * cos)`.
+    ///
+    /// - `pivot` is in the path's own coordinates, as its vertices are: before `scale` and `offset`.
+    /// - `offset` is in logical window pixels and is not scaled, as in `paint_path_zoomed`.
+    /// - `rotation_cos_sin` is `[cos, sin]` of the angle and must have length 1. y points down, so a positive angle turns
+    ///   clockwise on the screen. `[1., 0.]` paints exactly what `paint_path_zoomed` does, whatever the pivot.
+    /// - `alpha_scale` is held to 0..=1 and multiplies the alpha of `color`, on top of the element's opacity.
+    ///
+    /// The display's scale factor is applied here and is in none of these. A gradient or pattern is not turned.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn paint_path_transformed(
+        &mut self,
+        path: &Path<Pixels>,
+        color: impl Into<Background>,
+        offset: Point<Pixels>,
+        scale: f32,
+        rotation_cos_sin: [f32; 2],
+        pivot: Point<Pixels>,
+        alpha_scale: f32,
+    ) {
+        let [cos, sin] = rotation_cos_sin;
+        if !scale.is_finite()
+            || scale <= 0.0
+            || ![cos, sin, pivot.x.0, pivot.y.0].iter().all(|v| v.is_finite())
+            || alpha_scale.is_nan()
+            || alpha_scale <= 0.0
+        {
             return;
         }
         self.invalidator.debug_assert_paint();
@@ -2982,10 +3142,24 @@ impl Window {
         let scale_factor = self.scale_factor();
         let content_mask = self.content_mask();
         let opacity = self.element_opacity();
+        let alpha_scale = alpha_scale.min(1.);
         let color: Background = color.into();
-        let mut scaled = path.scale_moved(offset.map(|v| v * zoom.recip()), scale_factor * zoom);
+        let mut scaled = path.scale_transformed(
+            offset.map(|v| v * scale.recip()),
+            scale_factor * scale,
+            rotation_cos_sin,
+            pivot,
+        );
         scaled.content_mask = content_mask.scale(scale_factor);
         scaled.color = color.opacity(opacity);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            scaled.projection.alpha_scale = alpha_scale;
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            scaled.color = scaled.color.opacity(alpha_scale);
+        }
         self.next_frame.scene.insert_path(scaled);
     }
 
@@ -3430,6 +3604,13 @@ impl Window {
         bounds
     }
 
+    /// Backplane: the height of a laid out node in device pixels, before the layout rounds it (`layout_bounds` answers the rounded one, which
+    /// is a pixel more or less by where the node stands). Only during `prepaint`.
+    pub fn unrounded_height(&self, layout_id: LayoutId) -> f32 {
+        self.invalidator.debug_assert_prepaint();
+        self.layout_engine.as_ref().unwrap().unrounded_height(layout_id)
+    }
+
     /// This method should be called during `prepaint`. You can use
     /// the returned [Hitbox] during `paint` or in an event handler
     /// to determine whether the inserted hitbox was the topmost.
@@ -3809,6 +3990,11 @@ impl Window {
             self.dispatch_mouse_event(any_mouse_event, cx);
         } else if let Some(any_key_event) = event.keyboard_event() {
             self.dispatch_key_event(any_key_event, cx);
+        }
+
+        // Backplane: only an input that changed the window counts towards a fast input
+        if self.invalidator.is_dirty() {
+            self.input_rate.borrow_mut().input(Instant::now());
         }
 
         DispatchEventResult {
@@ -4344,6 +4530,15 @@ impl Window {
             .iter()
             .filter_map(move |&node_id| dispatch_tree.node(node_id).context.clone())
             .collect()
+    }
+
+    /// Backplane patch: whether `keystroke` alone runs or begins a key binding where the keyboard is.
+    pub fn is_bound(&self, keystroke: &Keystroke, cx: &App) -> bool {
+        let (bindings, pending) = cx.keymap.borrow().bindings_for_input(
+            std::slice::from_ref(keystroke),
+            &self.context_stack(),
+        );
+        pending || !bindings.is_empty()
     }
 
     /// Returns all available actions for the focused element.

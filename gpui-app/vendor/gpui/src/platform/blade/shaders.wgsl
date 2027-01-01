@@ -992,10 +992,24 @@ struct PathRasterizationPath {
     bounds: Bounds,
     offset: vec2<f32>,
     scale: vec2<f32>,
+    // what each fragment is, for a path drawn by fs_path_flat
+    flat_color: array<f32, 4>,
+    // cosine and sine
+    rotation: vec2<f32>,
+    pivot: vec2<f32>,
+    alpha_scale: f32,
+    pad: u32,
 }
 
 var<storage, read> b_path_vertices: array<PathRasterizationVertex>;
 var<storage, read> b_path_data: array<PathRasterizationPath>;
+
+// Where a path's vertex is, in device pixels. A path that is not turned has rotation (1, 0) and pivot 0: nothing is rounded.
+fn path_position(at: vec2<f32>, path: PathRasterizationPath) -> vec2<f32> {
+    let d = at - path.pivot;
+    let r = vec2<f32>(d.x * path.rotation.x - d.y * path.rotation.y, d.x * path.rotation.y + d.y * path.rotation.x);
+    return (r + path.pivot + path.offset) * path.scale;
+}
 
 struct PathRasterizationVarying {
     @builtin(position) position: vec4<f32>,
@@ -1009,7 +1023,7 @@ struct PathRasterizationVarying {
 fn vs_path_rasterization(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) path_id: u32) -> PathRasterizationVarying {
     let v = b_path_vertices[vertex_id];
     let path = b_path_data[path_id];
-    let xy_position = (v.xy_position + path.offset) * path.scale;
+    let xy_position = path_position(v.xy_position, path);
 
     var out = PathRasterizationVarying();
     out.position = to_device_position_impl(xy_position);
@@ -1049,7 +1063,37 @@ fn fs_path_rasterization(input: PathRasterizationVarying) -> @location(0) vec4<f
     );
     let color = gradient_color(background, input.position.xy, bounds,
         gradient_color.solid, gradient_color.color0, gradient_color.color1);
-    return vec4<f32>(color.rgb * color.a * alpha, color.a * alpha);
+    return vec4<f32>(color.rgb * color.a * alpha, color.a * alpha) * path.alpha_scale;
+}
+
+// Backplane (PATCH.md): a path that is one colour all over (`Path::flat_color`), as every filled shape and every line of
+// a board is: no curve, no derivatives, and no colour worked out again for each fragment.
+struct PathFlatVarying {
+    @builtin(position) position: vec4<f32>,
+    @location(0) @interpolate(flat) color: vec4<f32>,
+    //TODO: use `clip_distance` once Naga supports it
+    @location(3) clip_distances: vec4<f32>,
+}
+
+@vertex
+fn vs_path_flat(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) path_id: u32) -> PathFlatVarying {
+    let v = b_path_vertices[vertex_id];
+    let path = b_path_data[path_id];
+    let xy_position = path_position(v.xy_position, path);
+
+    var out = PathFlatVarying();
+    out.position = to_device_position_impl(xy_position);
+    out.color = vec4<f32>(path.flat_color[0], path.flat_color[1], path.flat_color[2], path.flat_color[3]) * path.alpha_scale;
+    out.clip_distances = distance_from_clip_rect_impl(xy_position, path.bounds);
+    return out;
+}
+
+@fragment
+fn fs_path_flat(input: PathFlatVarying) -> @location(0) vec4<f32> {
+    if (any(input.clip_distances < vec4<f32>(0.0))) {
+        return vec4<f32>(0.0);
+    }
+    return input.color;
 }
 
 // --- paths --- //

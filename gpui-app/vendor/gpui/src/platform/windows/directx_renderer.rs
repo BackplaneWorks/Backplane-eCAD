@@ -57,6 +57,7 @@ pub(crate) struct DirectXRendererDevices {
     pub(crate) device: ID3D11Device,
     pub(crate) device_context: ID3D11DeviceContext,
     dxgi_device: Option<IDXGIDevice>,
+    software: bool,
 }
 
 struct DirectXResources {
@@ -115,12 +116,16 @@ impl DirectXRendererDevices {
             Some(device.cast().context("Creating DXGI device")?)
         };
 
+        let software = unsafe { adapter.GetDesc1() }
+            .is_ok_and(|desc| (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0);
+
         Ok(ManuallyDrop::new(Self {
             adapter: adapter.clone(),
             dxgi_factory: dxgi_factory.clone(),
             device: device.clone(),
             device_context: device_context.clone(),
             dxgi_device,
+            software,
         }))
     }
 }
@@ -439,8 +444,9 @@ impl DirectXRenderer {
             .map(|path| PathRasterizationPath {
                 color: path.color,
                 bounds: path.clipped_bounds(),
-                offset: path.projection.0.map(|p| p.0),
-                scale: path.projection.1,
+                // (never turned or faded here: `Path::scale_transformed`, `Window::paint_path_transformed`)
+                offset: path.projection.offset.map(|p| p.0),
+                scale: path.projection.scale,
             })
             .collect();
 
@@ -604,6 +610,10 @@ impl DirectXRenderer {
             return Ok(());
         }
         Ok(())
+    }
+
+    pub(crate) fn draws_in_software(&self) -> bool {
+        self.devices.software
     }
 
     pub(crate) fn gpu_specs(&self) -> Result<GpuSpecs> {

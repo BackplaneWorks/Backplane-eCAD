@@ -718,6 +718,17 @@ fragment float4 polychrome_sprite_fragment(
   return color;
 }
 
+// Backplane (PATCH.md): where a path's vertex is, in device pixels. A path that is not turned has rotation (1, 0) and
+// pivot 0: nothing is rounded.
+float2 path_position(PathRasterizationVertex v, const device PathRasterizationPath &path) {
+  float2 pivot = float2(path.pivot.x, path.pivot.y);
+  float2 d = float2(v.xy_position.x, v.xy_position.y) - pivot;
+  float c = path.rotation[0];
+  float s = path.rotation[1];
+  float2 r = float2(d.x * c - d.y * s, d.x * s + d.y * c);
+  return (r + pivot + float2(path.offset.x, path.offset.y)) * path.scale;
+}
+
 struct PathRasterizationVertexOutput {
   float4 position [[position]];
   float2 st_position;
@@ -740,9 +751,7 @@ vertex PathRasterizationVertexOutput path_rasterization_vertex(
 ) {
   PathRasterizationVertex v = vertices[vertex_id];
   Bounds_ScaledPixels bounds = paths[path_id].bounds;
-  float2 vertex_position =
-      (float2(v.xy_position.x, v.xy_position.y) +
-       float2(paths[path_id].offset.x, paths[path_id].offset.y)) * paths[path_id].scale;
+  float2 vertex_position = path_position(v, paths[path_id]);
   float4 position = float4(
     vertex_position * float2(2. / atlas_size->width, -2. / atlas_size->height) + float2(-1., 1.),
     0.,
@@ -799,7 +808,56 @@ fragment float4 path_rasterization_fragment(
     gradient_color.color0,
     gradient_color.color1
   );
-  return float4(color.rgb * color.a * alpha, alpha * color.a);
+  // (premultiplied, so the whole of it is scaled)
+  return float4(color.rgb * color.a * alpha, alpha * color.a) * paths[input.path_id].alpha_scale;
+}
+
+// Backplane (PATCH.md): a path that is one colour all over (`Path::flat_color`), as every filled shape and every line of
+// a board is. Its vertices carry no curve, and its fragments need neither derivatives nor a colour worked out again.
+struct PathFlatVertexOutput {
+  float4 position [[position]];
+  uint path_id [[flat]];
+  float clip_rect_distance [[clip_distance]][4];
+};
+
+struct PathFlatFragmentInput {
+  float4 position [[position]];
+  uint path_id [[flat]];
+};
+
+vertex PathFlatVertexOutput path_flat_vertex(
+  uint vertex_id [[vertex_id]],
+  uint path_id [[instance_id]],
+  const device PathRasterizationVertex *vertices [[buffer(PathRasterizationInputIndex_Vertices)]],
+  constant Size_DevicePixels *atlas_size [[buffer(PathRasterizationInputIndex_ViewportSize)]],
+  const device PathRasterizationPath *paths [[buffer(PathRasterizationInputIndex_Paths)]]
+) {
+  PathRasterizationVertex v = vertices[vertex_id];
+  Bounds_ScaledPixels bounds = paths[path_id].bounds;
+  float2 vertex_position = path_position(v, paths[path_id]);
+  float4 position = float4(
+    vertex_position * float2(2. / atlas_size->width, -2. / atlas_size->height) + float2(-1., 1.),
+    0.,
+    1.
+  );
+  return PathFlatVertexOutput{
+      position,
+      path_id,
+      {
+        vertex_position.x - bounds.origin.x,
+        bounds.origin.x + bounds.size.width - vertex_position.x,
+        vertex_position.y - bounds.origin.y,
+        bounds.origin.y + bounds.size.height - vertex_position.y
+      }
+  };
+}
+
+fragment float4 path_flat_fragment(
+  PathFlatFragmentInput input [[stage_in]],
+  const device PathRasterizationPath *paths [[buffer(PathRasterizationInputIndex_Paths)]]
+) {
+  const device float *color = paths[input.path_id].flat_color;
+  return float4(color[0], color[1], color[2], color[3]) * paths[input.path_id].alpha_scale;
 }
 
 struct PathSpriteVertexOutput {
