@@ -529,7 +529,7 @@ fn run_easyeda(mut a: Asked, path: str, map: Vec<(str, str)>) -> u8 needs { std.
     let kind = match version { 2 => "EasyEDA / JLCEDA Pro", 3 => "EasyEDA / JLCEDA Pro v3", _ => "EasyEDA / JLCEDA Std" }
     let start = "Importing '${a.file}' using $kind format...\n"
     say_zip(zip, 0)
-    if version == 0 && !lower(a.file).ends_with(".json") {
+    if version == 0 && (!lower(a.file).ends_with(".json") || !kicad_import.may_be_easy_board(a.file, data)) {
         // P-CAD's boards are known by what they hold, whatever their name.
         if kicad_import.is_pcad(data) { return run_plain(mut a, move data, map, Plain.Pcad) }
         kicad_cli.paths.console("No PCB importer recognizes the file format of '${a.file}'\n")

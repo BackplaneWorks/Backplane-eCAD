@@ -104,8 +104,8 @@ priv fn no_symbols_in(input: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std
     else if end == "kicad_dbl" || end == "kicad_httplib" { no_library(); return true }
     else {
         let data = std.sys.Fs.read(path) catch { _ => return false }
-        // Only footprints are in CADSTAR's archives.
-        if end != "elibz2" && end != "cpa" && !other_side(end, true) && !no_reader(end, data) && !(kicad_import.is_accel(data) && (!library_ending(end) || end == "pcb" || end == "lia")) { return false }
+        // Only footprints are in CADSTAR's archives, and what EasyEDA's readers make of a text was asked before.
+        if end != "elibz2" && end != "json" && end != "cpa" && !other_side(end, true) && !no_reader(end, data) && !(kicad_import.is_accel(data) && (!library_ending(end) || end == "pcb" || end == "lia")) { return false }
     }
     say_looking(path, true)
     kicad_cli.paths.console_error("Unrecognized library type")
@@ -125,7 +125,7 @@ priv fn no_footprints_in(path: str, output: str) -> bool needs { std.sys.Fs, std
     else {
         let data = std.sys.Fs.read(path) catch { _ => return false }
         // P-CAD's texts hold symbols only.
-        if end != "elibz2" && !other_side(end, false) && !no_reader(end, data) && (library_ending(end) && end != "lia" || !kicad_import.is_accel(data)) { return false }
+        if end != "elibz2" && end != "json" && !other_side(end, false) && !no_reader(end, data) && (library_ending(end) && end != "lia" || !kicad_import.is_accel(data)) { return false }
     }
     say_looking(path, false)
     // These endings are enough for KiCad to start converting, whatever is inside.

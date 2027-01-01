@@ -175,7 +175,7 @@ pub fn run_symbols(args: [str], lossy: bool = false) -> u8 needs { std.sys.Fs, s
     if altium_library(input, [".schlib", ".intlib"]) { return run_foreign_symbols(input, output)? }
     if eagle_library(input) { return run_foreign_symbols(input, output)? }
     if pcad_library(input) { return run_foreign_symbols(input, output)? }
-    if easyeda_archive(input, "SYMBOL") || easyeda_capitals(input) { return run_foreign_symbols(input, output)? }
+    if easyeda_symbols(input) || easyeda_archive(input, "SYMBOL") || easyeda_capitals(input) { return run_foreign_symbols(input, output)? }
     if !input.ends_with(".kicad_sym") {
         if !out_is_dir && no_symbols_in(input) { return 2 }
         fail NoUpgrade { what: "library that is not a .kicad_sym file" }
@@ -330,6 +330,17 @@ priv fn easyeda_archive(path: str, wanted: str) -> bool needs { std.sys.Fs } {
     !path.lower().ends_with(".elibz2") || (kicad_import.is_easyeda_pro3_library(data, wanted, mut zip) ?? true)
 }
 
+/// Whether `path` has a board or a footprint of EasyEDA's standard edition.
+priv fn easyeda_footprints(path: str) -> bool needs { std.sys.Fs } {
+    if ![".json", ".zip"].any({ e => path.lower().ends_with(e) }) || is_folder(path) { return false }
+    kicad_import.is_easy_board(path, std.sys.Fs.read(path) catch { _ => return false })
+}
+
+/// Whether `path` has sheets or a symbol of EasyEDA's standard edition.
+priv fn easyeda_symbols(path: str) -> bool needs { std.sys.Fs } {
+    path.lower().ends_with(".json") && !is_folder(path) && kicad_import.is_easyeda_symbols(std.sys.Fs.read(path) catch { _ => return false })
+}
+
 /// Whether the ending of `path` is one of these archives' with a capital letter: KiCad takes it and finds nothing in it.
 priv fn easyeda_capitals(path: str) -> bool needs { std.sys.Fs } {
     [".elibz", ".epro", ".zip"].any({ e => path.lower().ends_with(e) && !path.ends_with(e) }) && !is_folder(path)
@@ -444,7 +455,7 @@ priv fn say_talk(path: str, talk: kicad_import.LibraryTalk) needs { std.sys.Stdi
 }
 
 /// The library as text. Of symbols that several libraries in one have, the first counts.
-priv fn foreign_symbols(move data: Vec<u8>, path: str, mut talk: kicad_import.LibraryTalk) -> str needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { kicad_import.Broken } {
+priv fn foreign_symbols(move data: Vec<u8>, path: str, mut talk: kicad_import.LibraryTalk) -> str needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { kicad_import.Broken } {
     let all: Vec<(str, str)> = []
     if path.lower().ends_with(".lbr") {
         let doc = if kicad_import.is_binary_eagle(data) { kicad_import.read_binary_eagle_sheets(move data)? } else { eagle_symbol_document(data, path, std.os.windows() || std.os.macos())? }
@@ -460,6 +471,13 @@ priv fn foreign_symbols(move data: Vec<u8>, path: str, mut talk: kicad_import.Li
     if !altium_ending(path) {
         if easyeda_capitals(path) { return one_library([]) }
         let heard = kicad_import.EsHeard { zip: kicad_import.Zip.new(as_shown(path)) }
+        if path.lower().ends_with(".json") {
+            let read = try kicad_import.read_easyeda_symbols(path, data, mut heard)
+            if heard.letters.open(mut heard.open, kicad_cli.plot.places_here()) { heard.warned = []; heard.refused = []; read = try kicad_import.read_easyeda_symbols(path, data, mut heard) }
+            for t in heard.warned { talk.lines.push((t.clone(), 1)) }
+            for t in heard.refused { talk.lines.push(("${kicad_cli.date_words.iso_now()[11..19]}: $t", 2)) }
+            return one_library(read?)
+        }
         let read = if path.lower().ends_with(".elibz2") { try kicad_import.read_easyeda_pro3_symbols(path, data, mut heard) } else { try kicad_import.read_easyeda_pro_symbols(path, move data, mut heard) }
         for t in heard.zip.said { talk.lines.push(("${kicad_cli.date_words.iso_now()[11..19]}: $t", 2)) }
         return one_library(read?)
@@ -496,7 +514,7 @@ priv fn run_foreign_footprints(input: str, output: str) -> u8 needs { std.sys.Fs
     let zip = kicad_import.Zip.new(as_shown(input))
     say_looking(input, false)
     let folder = foreign_folder(input)
-    if !easyeda_capitals(input) { all_items(move data, input, folder, mut pens, mut items, mut said, mut zip) catch { kicad_import.Broken { what } => {
+    if easyeda_footprints(input) || !easyeda_capitals(input) { all_items(move data, input, folder, mut pens, mut items, mut said, mut zip) catch { kicad_import.Broken { what } => {
         if kicad_cli.import_job.only_kicad(what) { fail NoUpgrade { what: "a library with something only KiCad reads" } }
         let what = what.replace("\0", "")
         whole = false
@@ -585,6 +603,10 @@ priv fn foreign_items(move data: Vec<u8>, path: str, mut pens: kicad_import.Pens
         for x in kicad_import.read_eagle_footprints(doc)? { items.push(x.clone()) }; return
     }
     if path.ends_with(".elibz2") { kicad_import.read_easyeda_pro3_footprints(data, mut items, mut said, mut pens, mut zip)?; return }
+    if [".json", ".zip"].any({ e => path.ends_with(e) }) && kicad_import.is_easy_board(path, data) {
+        zip.again()
+        kicad_import.read_easyeda_footprints(path, data, mut items, mut pens, mut zip)?; return
+    }
     if [".elibz", ".epro", ".zip"].any({ e => path.ends_with(e) }) {
         kicad_import.read_easyeda_pro_footprints(path, move data, mut items, mut zip)?; return
     }
@@ -603,7 +625,7 @@ pub fn run_footprints(args: [str], lossy: bool = false) -> u8 needs { std.sys.Fs
     if !ours { say_looking(input, false) }
     if output.is_empty() && !ours { return needs_output() }
     if !ours && !(std.sys.Fs.exists(output) ?? false) && table_file(input) { no_library(); return 2 }
-    if altium_library(input, [".pcblib", ".intlib"]) || eagle_library(input) || easyeda_archive(input, "FOOTPRINT") || easyeda_capitals(input) || cadstar_library(input) || legacy_footprints(input) || !foreign_folder(input).is_empty() { return run_foreign_footprints(input, output)? }
+    if altium_library(input, [".pcblib", ".intlib"]) || eagle_library(input) || easyeda_footprints(input) || easyeda_archive(input, "FOOTPRINT") || easyeda_capitals(input) || cadstar_library(input) || legacy_footprints(input) || !foreign_folder(input).is_empty() { return run_foreign_footprints(input, output)? }
     let names: Vec<str> = []
     let drawing = input.lower().ends_with(".dra") && (std.sys.Fs.exists(input) ?? false)
     if !ours && !drawing && !(std.sys.Fs.exists(output) ?? false) && no_footprints_in(input, output) { return 2 }
@@ -802,4 +824,15 @@ test "sym upgrade to a folder refuses source alias, existing targets, and duplic
         assert !(std.sys.Fs.exists("/d5/Same.kicad_sym") ?? true)
         assert std.sys.Fs.read_text("/d5/Edited.kicad_sym")? == "concurrent-edit"
     }
+}
+
+test "zones in a footprint go by their corners, whether they are for copper or keep it away" {
+    let zones = ""
+    for (x, rule) in [(3i64, false), (2i64, true), (1i64, false), (0i64, true)] {
+        let keep = if rule { "(keepout (tracks allowed) (vias allowed) (pads allowed) (copperpour not_allowed) (footprints allowed)) (placement (enabled no) (sheetname \"\"))" } else { "" }
+        zones.push("(zone (layer \"F.Cu\") (uuid \"24649000-0000-0000-0000-00000000001$x\") (hatch edge 0.5) (connect_pads (clearance 0)) (min_thickness 0.25) $keep (fill (thermal_gap 0.5) (thermal_bridge_width 0.5)) (polygon (pts (xy $x 0) (xy 9 0) (xy 9 9))))")
+    }
+    let text = upgrade_footprint("(footprint \"A\" (version 20241229) (generator \"x\") (layer \"F.Cu\") $zones)", "A")?
+    let last: u64 = 0
+    for x in 0..4i64 { let at = text.find("(xy $x 0)") ?? 0; assert at > last; last = at }
 }

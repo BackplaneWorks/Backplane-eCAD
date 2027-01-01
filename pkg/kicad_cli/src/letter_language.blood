@@ -3,7 +3,8 @@ namespace kicad_cli.letter_language
 
 /// The name of the locale for letters, empty where it is none that is installed: then the C library keeps to its plain one.
 pub fn letter_locale() -> str needs { std.sys.Env, std.sys.Fs } {
-    if std.os.windows() { return "" }
+    // KiCad for macOS looks at none of these settings.
+    if std.os.windows() || std.os.macos() { return "" }
     let all = std.sys.Env.var("LC_ALL") ?? ""
     let usual = std.sys.Env.var("LANG") ?? ""
     let (told, seen): (str, Vec<str>) = ("", [])
@@ -57,7 +58,6 @@ fn kept_names(name: str) -> Vec<(str, bool)> {
 
 fn is_installed(name: str) -> bool needs { std.sys.Env, std.sys.Fs } {
     if name.contains("/") { return false }
-    if std.os.macos() { return std.sys.Fs.exists("/usr/share/locale/$name/LC_CTYPE") ?? false }
     let folders: Vec<str> = []
     let own = std.sys.Env.var("LOCPATH") ?? ""
     for f in own.split(":") { if !f.is_empty() { folders.push(f.clone()) } }
@@ -110,10 +110,10 @@ test "the language of letters is the locale's when that is installed" {
     if !std.os.windows() { provide { std.sys.Env.Empty } {
         provide { std.sys.MemFs(), OneSetting("LANG", "ro_RO.UTF-8") } {
             assert letter_locale() == ""
-            let folder = if std.os.macos() { "/usr/share/locale/ro_RO.UTF-8" } else { "/usr/lib/locale/ro_RO.utf8" }
+            let folder = "/usr/lib/locale/ro_RO.utf8"
             std.sys.Fs.make_dir_all(folder) ?? ()
             std.sys.Fs.write("$folder/LC_CTYPE", []) ?? ()
-            assert letter_locale() == "ro_RO.UTF-8"
+            assert letter_locale() == if std.os.macos() { "" } else { "ro_RO.UTF-8" }
         }
         provide { std.sys.MemFs(), OneSetting("LC_ALL", "C") } { assert letter_locale() == "" }
     } }

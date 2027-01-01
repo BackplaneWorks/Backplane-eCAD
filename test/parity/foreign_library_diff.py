@@ -13,8 +13,8 @@ from pathlib import Path
 BIN = os.path.abspath(sys.argv[1])
 ORACLE = os.environ.get("KICAD_ORACLE_CLI", str(Path.home() / ".backplane-gpui-fresh/home/kicad/10.99.0-bp.17.5/bin/kicad-cli"))
 SRC = Path(os.environ.get("KICAD_SRC") or Path(__file__).resolve().parents[2] / ".ref/Backplane_KiCad")
-SYM = {".cpa", ".lbr", ".schlib", ".intlib", ".olb", ".elibz", ".elibz2", ".epro", ".epro2", ".lia", ".txt2", ".ssl", ".cml", ".kicad_dbl"}
-FP = {".lia", ".lbr", ".pcblib", ".intlib", ".elibz", ".elibz2", ".epro", ".epro2", ".cpa", ".psl", ".mod", ".emp", ".asc", ".pcb"}
+SYM = {".json", ".zip", ".cpa", ".lbr", ".schlib", ".intlib", ".olb", ".elibz", ".elibz2", ".epro", ".epro2", ".lia", ".txt2", ".ssl", ".cml", ".kicad_dbl"}
+FP = {".json", ".zip", ".lia", ".lbr", ".pcblib", ".intlib", ".elibz", ".elibz2", ".epro", ".epro2", ".cpa", ".psl", ".mod", ".emp", ".asc", ".pcb"}
 UUID = re.compile(r'"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"')
 
 

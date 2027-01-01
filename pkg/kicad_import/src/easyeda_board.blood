@@ -381,11 +381,21 @@ fn Easy.easy_part_body(mut e: Easy, text: str) -> Option<(Foot, kicad_plot.P)> f
     let own = Zero { x: easy_real(head[1])?, y: easy_real(head[2])? }
     let turn = if at_field(head, 4).is_empty() { 0.0 } else { easy_real(head[4])? }
     let back = !at_field(head, 7).is_empty() && in_32_bits(easy_real(head[7])?) == 2
-    let package = ""
-    let words = head[3].split("`")
-    let i: u64 = 1
-    while i < words.len() { if words[i - 1] == "package" { package = words[i].clone() }; i += 2 }
     let place = e.zero.at(own.x, own.y)
+    .Some((e.easy_part_of(easy_param(head[3], "package") ?? "", own, turn, back, rows, 1)?, place))
+}
+
+/// The last value of a name in a list with a grave accent between each name and value.
+fn easy_param(list: str, name: str) -> Option<str> {
+    let words = list.split("`")
+    let out: Option<str> = .None
+    let i: u64 = 1
+    while i < words.len() { if words[i - 1] == name { out = .Some(words[i].clone()) }; i += 2 }
+    out
+}
+
+/// A part with the things in `rows` behind the first `skip`, each where it is when the part stands at zero.
+fn Easy.easy_part_of(mut e: Easy, package: str, own: Zero, turn: f64, back: bool, rows: [str], skip: u64) -> Foot fails { Broken } {
     let board_zero = e.zero
     let f = blank_foot(easy_name(package), pt(0, 0), F_FAB)
     f.value.text = package.clone()
@@ -396,21 +406,25 @@ fn Easy.easy_part_body(mut e: Easy, text: str) -> Option<(Foot, kicad_plot.P)> f
     for n in ["Datasheet", "Description"] { let w = plain_words("", F_FAB, pt(0, 0), FIELD_SIZE, 0); w.hidden = true; w.angle = f.angle; f.more.push((n.clone(), w)) }
     e.zero = own
     f.own_frame = false
-    for k in 1..rows.len() {
+    for k in skip..rows.len() {
         // KiCad reads a part within a part, and then has no place for it.
         if rows[k].split("~")[0] == "LIB" { let inside = e.zero; let _ = e.easy_part_body(rows[k])?; e.zero = inside } else { e.record(mut f, rows[k], false)? }
     }
     e.zero = board_zero
     join_shapes(mut f.drawn, EDGE, 1500000)
-    .Some((f, place))
+    f
 }
 
-fn Easy.easy_part_finish(mut e: Easy, move f: Foot, place: kicad_plot.P) {
+fn Foot.name_on_fab(mut f: Foot) {
     if !f.texts.any({ t => t.layer == F_FAB && t.text == "$${REFERENCE}" }) {
         let w = plain_words("$${REFERENCE}", F_FAB, pt(0, 0), 500000, 100000)
         w.angle = f.angle
         f.texts.push(w)
     }
+}
+
+fn Easy.easy_part_finish(mut e: Easy, move f: Foot, place: kicad_plot.P) {
+    f.name_on_fab()
     f.to_own_frame()
     f.at = place
     e.board.foots.push(move f)

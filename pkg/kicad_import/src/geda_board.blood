@@ -204,8 +204,10 @@ fn Pad.room(p: Pad) -> (kicad_plot.P, kicad_plot.P) {
         _ => { for c in [pt(-half.x, -half.y), pt(half.x, -half.y), half, pt(-half.x, half.y)] { all.push(plus(p.at, kicad_plot.spin_about(c, pt(0, 0), p.angle))) } }
     }
     let (low, high) = bounds(all)
-    let hole = p.drill.x / 2
-    (pt(std.num.min(low.x - round, p.at.x - hole), std.num.min(low.y - round, p.at.y - hole)), pt(std.num.max(high.x + round, p.at.x + hole), std.num.max(high.y + round, p.at.y + hole)))
+    let hole = if p.slot { std.num.min(p.drill.x, p.drill.y) / 2 } else { p.drill.x / 2 }
+    let way = if p.slot { kicad_plot.spin_about(pt(p.drill.x / 2 - hole, p.drill.y / 2 - hole), pt(0, 0), p.angle) } else { pt(0, 0) }
+    let (a, b) = bounds([minus(p.at, way), plus(p.at, way)])
+    (pt(std.num.min(low.x - round, a.x - hole), std.num.min(low.y - round, a.y - hole)), pt(std.num.max(high.x + round, b.x + hole), std.num.max(high.y + round, b.y + hole)))
 }
 
 /// Whether what is on a layer is on one side of a board, or inside it.

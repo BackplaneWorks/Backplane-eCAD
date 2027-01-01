@@ -1491,6 +1491,12 @@ priv fn place_of(t: kicad_sexpr.Tree, in_footprint: bool) -> str {
 /// Where KiCad puts something among what else is in the footprint that `stands` there.
 priv fn place_inside(t: kicad_sexpr.Tree, stands: kicad_cli.downgrade.Frame) -> str {
     let head = t.head()
+    if head == "zone" {
+        // In a footprint nothing but priority, layers and corners counts.
+        let (count, corners): (u64, str) = (0, "")
+        for p in t.parts() { if is_list(p, "polygon") { if p.find("pts") is .Some(c) { for x in corner_places(c, true) { count += 1; corners.push(x) } } } }
+        return "${wide(whole_number(t.value("priority", 0)), 12)}${layers_place(t)}\n${wide(count, 9)}$corners${t.value("uuid", 0)}"
+    }
     if head.starts_with("fp_ellipse") { return oval_place(t, stands) }
     if head == "point" {
         let (x, y) = stands.out(nanometres(t.value("at", 0)), nanometres(t.value("at", 1)))

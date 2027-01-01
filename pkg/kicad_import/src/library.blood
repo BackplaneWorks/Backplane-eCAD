@@ -232,7 +232,8 @@ fn Reach4.pad(mut r: Reach4, p: Pad) {
             if d.form != Form.Poly { let q = d.clone(); q.turn(pt(0, 0), p.angle); q.shift(at); r.drawing(q) }
         }
     }
-    if p.drill.x > 0 {
+    // A hole of no size is there all the same, and a slot can have length alone.
+    if p.drill.x >= 0 && p.drill.y >= 0 {
         let half = pt(p.drill.x / 2, p.drill.y / 2)
         let w = if p.slot { std.num.min(half.x, half.y) } else { half.x }
         let way = if p.slot { turned_by(pt(half.x - w, half.y - w), p.angle) } else { pt(0, 0) }

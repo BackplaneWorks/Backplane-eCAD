@@ -6,7 +6,7 @@ fn es_tree(text: str) -> kicad_sexpr.Tree fails { Broken } {
     kicad_sexpr.tree(text) catch { _ => fail unread("text in it cannot be written to a KiCad file") }
 }
 
-fn es_iu(v: i64) -> str { mm(v * 100) }
+fn es_iu(v: i64) -> str { mm(kept_32(v) * 100) }
 fn es_xy(p: kicad_plot.P) -> str { "${es_iu(p.x)} ${es_iu(p.y)}" }
 fn es_q(s: str) -> str { kicad_sexpr.quote(s) }
 
@@ -18,25 +18,43 @@ fn es_split(s: str, by: str) -> Vec<str> {
     out
 }
 
-/// A field KiCad reads without looking whether it is there. What it does without it is left to it.
-fn es_at(a: [str], i: u64) -> str fails { Broken } { if i >= a.len() { fail unread("an item in it is not complete") }; a[i].clone() }
-
-fn es_number(s: str) -> f64 fails { Broken } {
-    let v = easy_number(s)?
-    // KiCad's units do not reach further.
-    if std.f64.abs(v) > 400000.0 { fail unread("a number in it is too large") }
-    v
+/// A field KiCad reads without looking whether it is there. A list has room for more than is in it, which is empty. What KiCad does
+/// behind that room is left to it.
+fn es_at(a: [str], i: u64) -> str fails { Broken } {
+    if i < a.len() { return a[i].clone() }
+    let room: u64 = if a.is_empty() { 0 } else { 16 }
+    while room < a.len() { room += std.num.min(room / 2, 4096) }
+    if i >= room { fail unread("an item in it is not complete") }
+    ""
 }
+
+fn es_number(s: str) -> f64 fails { Broken } { easy_real(s)? }
 fn es_num(a: [str], i: u64) -> f64 fails { Broken } { es_number(es_at(a, i)?)? }
-fn es_pair(a: [str], i: u64) -> kicad_plot.PF fails { Broken } { kicad_plot.PF { x: es_num(a, i)?, y: es_num(a, i + 1)? } }
+/// Two numbers. KiCad for macOS reads the first one first, and the others the second, which shows when neither is a number.
+fn es_pair(a: [str], i: u64) -> kicad_plot.PF fails { Broken } {
+    if std.os.macos() { return kicad_plot.PF { x: es_num(a, i)?, y: es_num(a, i + 1)? } }
+    let y = es_num(a, i + 1)?
+    kicad_plot.PF { x: es_num(a, i)?, y }
+}
 fn es_place(a: [str], i: u64, zero: Zero) -> kicad_plot.P fails { Broken } { let p = es_pair(a, i)?; zero.at(p.x, p.y) }
 fn es_sheet() -> Zero { Zero { x: 0.0, y: 0.0, mils: true } }
 
 /// A number without what is behind its point.
-fn es_whole(v: f64) -> f64 { v.to_i64().to_f64() }
+fn es_whole(v: f64) -> f64 { cut_32(v).to_f64() }
+
+/// A radius as KiCad has it: never nothing, and up to half of what 32 bits hold.
+fn es_radius(v: i64) -> i64 { std.num.clamp(v, 1, 1073741824) }
+
+/// The quarter turns in `v`, one more for what is left. KiCad counts them one by one, and does not get to the end of very many.
+fn es_quarters(v: f64) -> i64 fails { Broken } {
+    if v > 1e12 { fail unread("an angle in it is too large") }
+    if v > 0.0 { std.f64.ceil(v / 90.0).to_i64() } else { 0 }
+}
 
 /// An angle from 0 to 360 degrees.
 fn es_turned(v: f64) -> f64 {
+    // Without an end, or none at all, it is none to KiCad.
+    if !(std.f64.abs(v) <= 1e308) { return 0.0 }
     let a = v % 360.0
     if a < 0.0 { a += 360.0 }
     if a >= 360.0 { 0.0 } else { a }
@@ -78,7 +96,8 @@ fn es_unmarked(s: str) -> str {
 
 /// What KiCad says while it reads: the fonts it looks for, and its warnings.
 /// `open` has the outline fonts by which texts are measured, and `letters` those that vector pictures draw their texts with.
-pub struct EsHeard { pub fonts: Vec<str> = [], pub warned: Vec<str> = [], pub refused: Vec<str> = [], pub open: kicad_plot.Font = kicad_plot.Font.new(), pub letters: SvgFonts = SvgFonts {}, pub zip: Zip = Zip {} }
+/// `measured`: the sheets need the fonts of their texts open, as the room of a text decides.
+pub struct EsHeard { pub measured: bool = false, pub fonts: Vec<str> = [], pub warned: Vec<str> = [], pub refused: Vec<str> = [], pub open: kicad_plot.Font = kicad_plot.Font.new(), pub letters: SvgFonts = SvgFonts {}, pub zip: Zip = Zip {} }
 
 fn EsHeard.font(mut h: EsHeard, name: str) -> str {
     if name.is_empty() { return "KiCad Font" }
@@ -102,13 +121,14 @@ fn es_size(font: str, text: str, plain: bool = false) -> i64 fails { Broken } {
     let digits = font.len() > 0
     for i in 0..font.len() { if !digit(font.byte(i)) && !(i == 0 && font.len() > 1 && (font.byte(i) == '-' || font.byte(i) == '+')) { digits = false } }
     let points = if font.ends_with("pt") { es_number(font.split("p")[0])? } else if plain && digits { es_number(font)? } else { 7.0 }
-    (mils_of(points).to_f64() * (if text.contains("\n") { 0.8 } else { 0.95 })).to_i64()
+    // KiCad keeps the size of a text between 0.001 and 250 mm.
+    std.num.clamp(cut_32(mils_of(points).to_f64() * (if text.contains("\n") { 0.8 } else { 0.95 })), 10, 2500000)
 }
 
 /// The text of a record, on the sheet or, with `within`, in a symbol.
 fn es_text(a: [str], zero: Zero, within: bool, mut heard: EsHeard) -> EsText fails { Broken } {
     let at = es_place(a, 2, zero)?
-    let turn = es_num(a, 4)?.to_i64()
+    let turn = cut_32(es_num(a, 4)?)
     let value = es_unmarked(a[12].replace("\\n", "\n"))
     let font = heard.font(a[6])
     let size = es_size(a[7], value, within)?
@@ -116,7 +136,7 @@ fn es_text(a: [str], zero: Zero, within: bool, mut heard: EsHeard) -> EsText fai
         "" | "auto" | "use-script" | "no-change" | "reset-size" | "alphabetic" | "inherit" => 1.0,
         "ideographic" | "text-after-edge" => 1.2, "central" => 0.5, "middle" => 0.6, "mathematical" => 0.1, _ => 0.0,
     }
-    let angle = es_turned(((360 - turn) % 360).to_f64())
+    let angle = es_turned((kept_32(360 - turn) % 360).to_f64())
     let shift = kicad_plot.spin_about(pt(0, -(size.to_f64() * up).to_i64()), pt(0, 0), angle)
     let h = match if a.len() > 14 { a[14].clone() } else { "" } { "middle" => "", "end" => "right ", _ => "left " }
     EsText { value, p: plus(at, shift), angle, size, align: "${h}top", font, hidden: within && a.len() > 13 && a[13] == "0" }
@@ -188,7 +208,7 @@ fn es_pin(line: str, zero: Zero) -> (str, str) fails { Broken } {
                 let mid = es_pair(round, 1)?
                 let reach = resized_real(kicad_plot.PF { x: mid.x - pin.x, y: mid.y - pin.y }, std.f64.abs(len))
                 let (c, e) = (zero.at(mid.x, mid.y), zero.at(pin.x + reach.x, pin.y + reach.y))
-                out.push("(circle (center ${es_xy(c)}) (radius ${es_iu(nearest(length(minus(e, c))))}) $pen)")
+                out.push("(circle (center ${es_xy(c)}) (radius ${es_iu(es_radius(nearest(length(minus(e, c)))))}) $pen)")
             }
             if wedge[0] == "1" { for r in zero.outlines(wedge[1], false, 2540)? { out.push(es_poly(es_points(r), pen)) } }
         }
@@ -277,7 +297,7 @@ fn es_graphic(a: [str], zero: Zero, mut heard: EsHeard) -> str fails { Broken } 
             let r = es_num(a, 3)?
             let _ = es_num(a, 4)?
             let (at, to) = (zero.at(c.x, c.y), zero.at(c.x + es_whole(r), c.y))
-            "(circle (center ${es_xy(at)}) (radius ${es_iu(size_of(to.x - at.x))}) ${es_pens(a, 5)?.1})"
+            "(circle (center ${es_xy(at)}) (radius ${es_iu(es_radius(size_of(to.x - at.x)))}) ${es_pens(a, 5)?.1})"
         }
         "PL" | "PG" => {
             let pen = es_pens(a, 2)?.1
@@ -324,6 +344,59 @@ struct EsPage {
     path: str
     items: Vec<kicad_sexpr.Tree> = []
     serial: Map<str,u64> = Map.new()
+    /// How large the pictures among the items are, and the order KiCad comes to the symbols in, when that matters.
+    rooms: Map<u64, kicad_plot.P> = Map.new()
+    /// The sheet that is read last. KiCad takes its symbols off and puts them back once it is there.
+    last: bool = true
+    order: Vec<u64> = []
+}
+
+/// A part of the library as it is drawn: its fields, what it is made of, and the numbers of its pins.
+struct EsPart { fields: Vec<(str, EsText)>, body: str, pins: Vec<str>, flags: str, excluded: bool }
+
+/// The symbol of a part with the things in `parts` behind the first `skip`.
+fn es_part(params: Map<str, str>, id: str, zero: Zero, parts: [str], skip: u64, mut heard: EsHeard) -> EsPart fails { Broken } {
+    let title = params.lookup("name") ?? id.clone()
+    let excluded = (params.lookup("package") ?? "") == "NONE"
+    let flags = if excluded { "(in_bom no) (on_board no)" } else { "(in_bom yes) (on_board yes)" }
+    let fields: Vec<(str,EsText)> = [
+        ("Reference", EsText { value: params.lookup("pre") ?? params.lookup("spicePre") ?? "" }),
+        ("Value", EsText { value: title }),
+        ("Footprint", EsText { value: "", hidden: true }),
+        ("Datasheet", EsText { value: params.lookup("link") ?? "", hidden: true }),
+        ("Description", EsText { value: "", hidden: true })]
+    for key in ["Manufacturer Part", "Manufacturer", "BOM_Manufacturer Part", "BOM_Manufacturer", "Supplier Part", "Supplier", "BOM_Supplier Part", "BOM_Supplier", "LCSC Part Name"] {
+        let v = params.lookup(key) ?? ""
+        if !v.is_empty() { fields.push((key.clone(), EsText { value: v, hidden: true })) }
+    }
+    let body = ""
+    let pins: Vec<str> = []
+    for j in skip..parts.len() {
+        let line = parts[j]
+        let f = es_split(line, "~")
+        // KiCad reads past the end of an empty one.
+        if f.is_empty() { fail unread("an item in it is not complete") }
+        if f[0] == "P" {
+            let (pin, number) = es_pin(line, zero)?
+            pins.push("(pin ${es_q(number)})")
+            body.push(pin)
+        } else if f[0] == "T" {
+            if !heard.whole_text(f) { continue }
+            let txt = es_text(f, zero, true, mut heard)?
+            if f[1] == "P" { fields[0].1 = txt }
+            else if f[1] == "N" { fields[1].1 = txt }
+            else { body.push("(text ${es_q(txt.value)} ${txt.layout(pt(0, 0), true)})") }
+        } else { body.push(es_graphic(f, zero, mut heard)?) }
+    }
+    EsPart { fields, body, pins, flags: flags.clone(), excluded }
+}
+
+fn EsPart.look(p: EsPart, id: str, stem: str) -> kicad_sexpr.Tree fails { Broken } {
+    let lib = "(symbol ${es_q(id)} ${p.flags}"
+    for pair in p.fields { lib.push("(property ${es_q(pair.0)} ${es_q(pair.1.value)} ${pair.1.layout(pt(0, 0))})") }
+    if !p.body.is_empty() { lib.push("(symbol ${es_q("${stem}_0_0")} ${p.body})") }
+    lib.push("(symbol ${es_q("${stem}_1_1")}))")
+    es_lib_axes(es_tree(lib)?)
 }
 
 fn EsPage.component(mut page: EsPage, mut d: SchDesign, parts: [str], a: [str], mut heard: EsHeard) fails { Broken } {
@@ -343,53 +416,21 @@ fn EsPage.component(mut page: EsPage, mut d: SchDesign, parts: [str], a: [str], 
     let count = page.serial.lookup(id) ?? 0
     page.serial.insert(id.clone(), count + 1)
     if count > 0 { id.push("_$count") }
-    let title = params.lookup("name") ?? id.clone()
+    let p = es_part(params, id, zero, parts, 1, mut heard)?
     id = easy_name(id)
-    let excluded = (params.lookup("package") ?? "") == "NONE"
-    let flags = if excluded { "(in_bom no) (on_board no)" } else { "(in_bom yes) (on_board yes)" }
-    let fields: Vec<(str,EsText)> = [
-        ("Reference", EsText { value: params.lookup("pre") ?? params.lookup("spicePre") ?? "" }),
-        ("Value", EsText { value: title }),
-        ("Footprint", EsText { value: "", hidden: true }),
-        ("Datasheet", EsText { value: params.lookup("link") ?? "", hidden: true }),
-        ("Description", EsText { value: "", hidden: true })]
-    for key in ["Manufacturer Part", "Manufacturer", "BOM_Manufacturer Part", "BOM_Manufacturer", "Supplier Part", "Supplier", "BOM_Supplier Part", "BOM_Supplier", "LCSC Part Name"] {
-        let v = params.lookup(key) ?? ""
-        if !v.is_empty() { fields.push((key.clone(), EsText { value: v, hidden: true })) }
-    }
-    let body = ""
-    let pins: Vec<str> = []
-    for j in 1..parts.len() {
-        let line = parts[j]
-        let f = es_split(line, "~")
-        // KiCad reads past the end of an empty one.
-        if f.is_empty() { fail unread("an item in it is not complete") }
-        if f[0] == "P" {
-            let (pin, number) = es_pin(line, zero)?
-            pins.push("(pin ${es_q(number)})")
-            body.push(pin)
-        } else if f[0] == "T" {
-            if !heard.whole_text(f) { continue }
-            let txt = es_text(f, zero, true, mut heard)?
-            if f[1] == "P" { fields[0].1 = txt }
-            else if f[1] == "N" { fields[1].1 = txt }
-            else { body.push("(text ${es_q(txt.value)} ${txt.layout(pt(0, 0), true)})") }
-        } else { body.push(es_graphic(f, zero, mut heard)?) }
-    }
-    let lib = "(symbol ${es_q(id)} $flags"
+    let (flags, excluded) = (p.flags.clone(), p.excluded)
     let key = "${page.path}/$id"
     let placed = "(symbol (lib_id ${es_q(id)}) (lib_name ${es_q(key)}) (at ${es_xy(base)} 0) (unit 1) (body_style 0) $flags"
-    let reference = if excluded { "#${fields[0].1.value}" } else { fields[0].1.value.clone() }
+    let reference = if excluded { "#${p.fields[0].1.value}" } else { p.fields[0].1.value.clone() }
     let n = reference.len()
     while n > 0 && (digit(reference.byte(n - 1)) || reference.byte(n - 1) == '?') { n -= 1 }
-    for pair in fields {
+    for pair in p.fields {
         let f = pair.1
         let value = if pair.0 == "Reference" { if n == 0 { "U" } else { reference[0..n].clone() } } else { f.value.clone() }
-        lib.push("(property ${es_q(pair.0)} ${es_q(f.value)} ${f.layout(pt(0, 0))})")
         placed.push("(property ${es_q(pair.0)} ${es_q(value)} ${f.layout(base)})")
     }
-    lib.push("(symbol \"X_0_0\" $body)(symbol \"X_1_1\"))")
-    d.looks.insert(key, es_lib_axes(es_tree(lib)?))
+    d.looks.insert(key, p.look(id, "X")?)
+    let pins = p.pins.clone()
     pins.sort_by() { a, b => eeschema.erc.natural_cmp(a, b) }
     for pin in pins { placed.push(pin) }
     page.items.push(es_tree("$placed${es_instance(page.path, reference)})")?)
@@ -437,7 +478,7 @@ fn EsPage.flag(mut page: EsPage, mut d: SchDesign, line: str, a: [str], mut hear
     let text_at = es_place(val, 2, zero)?
     let text_turn = es_num(val, 4)?
     if kind == "part_netLabel_netPort" {
-        let direction = (180 + std.f64.ceil(std.num.max(rot, 0.0) / 90.0).to_i64() * 90) % 360
+        let direction = (180 + es_quarters(rot)? * 90) % 360
         if sections.len() > 3 {
             let shape = es_split(sections[3], "~")
             if shape.len() >= 2 && shape[0] == "PL" {
@@ -499,7 +540,7 @@ fn es_steps(text: str) -> Vec<EsStep> fails { Broken } {
         for x in es_split(low[from..end].clone(), ",") { v.push(es_number(trimmed(x)) catch { _ => fail unread("an item in it is not complete") }) }
         i = end + 1
         if word == "rotate" && v.len() == 3 {
-            let quarters = std.f64.ceil((360.0 - v[0]) / 90.0).to_i64()
+            let quarters = es_quarters(360.0 - v[0])?
             if quarters > 0 { out.push(.Turn(quarters % 4, es_sheet().at(v[1], v[2]))) }
         } else if word == "translate" && v.len() == 2 { out.push(.Move(es_sheet().at(v[0], v[1]))) }
         else if word == "scale" && v.len() == 2 && v[0] != 0.0 && v[1] != 0.0 { out.push(.Mirror(v[0] < 0.0, v[1] < 0.0)) }
@@ -577,9 +618,13 @@ fn EsPage.picture(mut page: EsPage, a: [str], mut heard: EsHeard) fails { Broken
     let wide = nearest(f.0.to_f64() * (254000.0 / f.2.to_f64()))
     let center = pt(at.x + mils_of(size.x) / 2, at.y + mils_of(size.y) / 2)
     let (drawn, turn) = es_posed(file.d, steps, !file.whole)?
+    page.rooms.insert(page.items.len(), if turn % 180 == 90 { pt(mils_of(size.y), mils_of(size.x)) } else { pt(mils_of(size.x), mils_of(size.y)) })
     page.items.push(es_tree(image_item(es_stepped(center, steps), mils_of(size.x).to_f64() / wide.to_f64(), drawn, turn))?)
 }
 
+
+/// A length in nm, past the ends of KiCad's 32 bits what they keep of it.
+fn es_kept(v: i64) -> str { mm(if v > 214748364700 || v < -214748364800 { kept_32(v / 100) * 100 } else { v }) }
 
 // Library items have Y upwards in the file. Sheet items keep the source axes.
 // Translate absolute coordinates only, never lengths, sizes or pin directions.
@@ -590,8 +635,8 @@ fn es_transform(t: kicad_sexpr.Tree, shift: kicad_plot.P, flip: bool) -> kicad_s
         if xs.len()>=3 {
             let x = kicad_sexpr.fixed(t.arg(0),6) ?? 0
             let y = kicad_sexpr.fixed(t.arg(1),6) ?? 0
-            xs[1] = kicad_sexpr.atom(mm(x-shift.x))
-            xs[2] = kicad_sexpr.atom(mm((if flip { -y } else { y })-shift.y))
+            xs[1] = kicad_sexpr.atom(es_kept(x-shift.x))
+            xs[2] = kicad_sexpr.atom(es_kept((if flip { -y } else { y })-shift.y))
         }
     } else {
         for i in 1..xs.len() { if xs[i] is .List(_) { xs[i] = es_transform(xs[i],shift,flip) } }
@@ -607,8 +652,8 @@ fn es_shapes(doc: std.json.Value) -> Vec<str> fails { Broken } {
     easy_texts(easy_at(doc, "shape")?) catch { _ => fail unread("a sheet in it is not as EasyEDA writes it") }
 }
 
-fn es_page(mut d: SchDesign, shapes: [str], file: str, path: str, mut heard: EsHeard) fails { Broken } {
-    let page = EsPage { path: path.clone() }
+fn es_page(mut d: SchDesign, shapes: [str], file: str, path: str, last: bool, mut heard: EsHeard) fails { Broken } {
+    let page = EsPage { path: path.clone(), last }
     let ids = path.split("/")
     let zero = es_sheet()
     page.items.push(kicad_sexpr.strings("uuid", [ids[ids.len() - 1].clone()]))
@@ -633,7 +678,7 @@ fn es_page(mut d: SchDesign, shapes: [str], file: str, path: str, mut heard: EsH
             }
             "N" => {
                 let at = es_place(a, 1, zero)?
-                let left = es_num(a, 3)?.to_i64()
+                let left = cut_32(es_num(a, 3)?)
                 let name = es_at(a, 5)?
                 let align = match es_at(a, 7)? { "middle" => "", "end" => "right", _ => "left" }
                 let _ = es_pair(a, 8)?
@@ -653,12 +698,15 @@ fn es_page(mut d: SchDesign, shapes: [str], file: str, path: str, mut heard: EsH
             _ => {}
         }
     }
-    es_frame(mut page, d)?
-    d.sheets.push(SchSheet { file: file.clone(), items: page.items })
+    es_frame(mut page, d, mut heard)?
+    d.sheets.push(SchSheet { file: file.clone(), items: page.items, library_order: page.order })
 }
 
 fn es_kind(v: std.json.Value) -> i64 {
-    let tag = v.get_view("docType") ?? (v.get_view("head") ?? return 0).get_view("docType") ?? return 0
+    // KiCad passes over one that is null.
+    let tag: std.json.Value = .Null
+    if v.get_view("docType") is .Some(x) { tag = x.to_owned() }
+    if tag.is_null() { tag = ((v.get_view("head") ?? return 0).get_view("docType") ?? return 0).to_owned() }
     match tag { .Str { value } => lead_number(value), _ => tag.as_i64() ?? 0 }
 }
 
@@ -713,7 +761,7 @@ fn es_design(name: str, data: [u8], stem: str, mut heard: EsHeard) -> SchDesign 
     // KiCad makes an empty schematic of a file with a symbol.
     if es_kind(doc) == 2 { d.sheets.push(empty); return d }
     let .Some(list) = doc.get_view("schematics") else {
-        es_page(mut d, es_shapes(doc)?, "", "/root", mut heard)?
+        es_page(mut d, es_shapes(doc)?, "", "/root", true, mut heard)?
         return d
     }
     let .List { items } = list else { fail unread("a sheet in it is not as EasyEDA writes it") }
@@ -722,6 +770,8 @@ fn es_design(name: str, data: [u8], stem: str, mut heard: EsHeard) -> SchDesign 
     let names: Set<str> = Set.new()
     names.insert(lower(stem))
     let num: i64 = 0
+    let last: u64 = 0
+    for i in 0..items.len() { let item = items[i]; if es_kind(item) == 1 { last = i } }
     for i in 0..items.len() {
         let item = items[i]
         if es_kind(item) != 1 { continue }
@@ -730,7 +780,7 @@ fn es_design(name: str, data: [u8], stem: str, mut heard: EsHeard) -> SchDesign 
         if child is .Str { value } { child = std.json.Value.parse(value) catch { _ => fail unread("a sheet in it is not as EasyEDA writes it") } }
         if !child.is_object() { fail unread("a sheet in it is not as EasyEDA writes it") }
         let shapes = es_shapes(child)?
-        if !several { es_page(mut d, shapes, "", "/root", mut heard)?; continue }
+        if !several { es_page(mut d, shapes, "", "/root", true, mut heard)?; continue }
         let title = match item.get_view("title") { .Some(.Str { value }) => value.clone(), .None => "", _ => fail unread("a sheet in it is not as EasyEDA writes it") }
         if title.is_empty() { title = "$num" }
         // KiCad writes sheets of one name over each other, and one named like the project over the first sheet. Here each has a file.
@@ -743,7 +793,7 @@ fn es_design(name: str, data: [u8], stem: str, mut heard: EsHeard) -> SchDesign 
         sub.push("(property \"Sheetname\" ${es_q(title)} (at 5.08 ${mm(y - 711600)} 0) (effects (font (size 1.27 1.27)) (justify left bottom)))")
         sub.push("(property \"Sheetfile\" ${es_q(file)} (at 5.08 ${mm(y + 4394600)} 0) (effects (font (size 1.27 1.27)) (justify left top))))")
         d.sheets[0].items.push(es_tree(sub)?)
-        es_page(mut d, shapes, file, "/root/sheet$num", mut heard)?
+        es_page(mut d, shapes, file, "/root/sheet$num", i == last, mut heard)?
         // KiCad gives no unit to the symbols of a sheet below the first, and names the project in them.
         let at = d.sheets.len() - 1
         for k in 0..d.sheets[at].items.len() { let t = d.sheets[at].items[k]; if t.is("symbol") { d.sheets[at].items[k] = t.without(["instances"]).with("unit", kicad_sexpr.atoms("unit", ["0"])) } }
@@ -753,8 +803,50 @@ fn es_design(name: str, data: [u8], stem: str, mut heard: EsHeard) -> SchDesign 
 }
 
 
+/// The order in which KiCad comes to the symbols of a sheet, when it matters: where two of one name look different, the first is for the library.
+fn EsPage.symbol_order(page: EsPage, mut m: SchMeasure, d: SchDesign, mut heard: EsHeard) -> Vec<u64> {
+    let looks: Map<str, str> = Map.new()
+    let differ = false
+    for t in page.items {
+        if !t.is("symbol") { continue }
+        let (id, key) = (t.value("lib_id", 0), t.value("lib_name", 0))
+        if looks.lookup(id) is .Some(had) { if had != key { differ = true } } else { looks.insert(id, key) }
+    }
+    if !differ { return [] }
+    heard.measured = true
+    m.font = heard.open.clone()
+    let o = kicad_plot.ItemOrder.new()
+    let symbols: Map<u64, u64> = Map.new()
+    let boxes: Map<u64, SchBox> = Map.new()
+    for i in 0..page.items.len() {
+        let t = page.items[i]
+        let (kind, e) = (12i64, SchBox {})
+        if t.is("symbol") { symbols.insert(i, symbols.len()) }
+        if page.rooms.lookup(i) is .Some(size) {
+            let at = spot_of(t, "at")
+            e.add(at.x - size.x / 2, at.y - size.y / 2)
+            e.add(at.x - size.x / 2 + size.x, at.y - size.y / 2 + size.y)
+        } else if t.is("polyline") && (t.find("pts") ?? .List([])).items().len() != 3 {
+            kind = 1
+            e = m.item(t).grown(sch_units((t.find("stroke") ?? .List([])).value("width", 0)))
+        } else if sch_drawn(t) || t.is("no_connect") {
+            let key = t.value("lib_name", 0)
+            if key.is_empty() { key = t.value("lib_id", 0) }
+            let got = m.leaf(t, if t.is("symbol") { d.looks.lookup(key) ?? .List([]) } else { .List([]) }, key)
+            kind = got.0
+            e = got.1
+        }
+        if t.is("symbol") { boxes.insert(i, e) }
+        if e.set { o.add(kind, pt(e.x0, e.y0), pt(e.x1, e.y1), i) }
+    }
+    if page.last { for i in o.items() { if boxes.lookup(i) is .Some(e) { if o.remove(i) { o.add(20, pt(e.x0, e.y0), pt(e.x1, e.y1), i) } } } }
+    let out: Vec<u64> = []
+    for i in o.items() { if symbols.lookup(i) is .Some(n) { out.push(n) } }
+    if out.len() == symbols.len() { out } else { [] }
+}
+
 // KiCad derives paper size and the 50 mil alignment from symbol bodies only.
-fn es_frame(mut page: EsPage,d: SchDesign) fails { Broken } {
+fn es_frame(mut page: EsPage, d: SchDesign, mut heard: EsHeard) fails { Broken } {
     let measure = SchMeasure.new()
     measure.fresh = true
     let bounds = SchBox {}
@@ -765,10 +857,11 @@ fn es_frame(mut page: EsPage,d: SchDesign) fails { Broken } {
         let look = d.looks.lookup(key) ?? fail unread("a part has no symbol")
         bounds.merge(measure.placed(item,look,key,false))
     }
-    let shift = pt(-nearest(-bounds.x0.to_f64()/12700.0)*1270000,-nearest(-bounds.y0.to_f64()/12700.0)*1270000)
+    let shift = pt(-most32(nearest(-bounds.x0.to_f64()/12700.0)*12700)*100,-most32(nearest(-bounds.y0.to_f64()/12700.0)*12700)*100)
     for i in 0..page.items.len() { page.items[i] = es_transform(page.items[i],shift,false) }
+    page.order = page.symbol_order(mut measure, d, mut heard)
     // KiCad's smallest page is 10 mils wide.
-    let w = mm(std.num.max(nearest(bounds.wide().to_f64()/254.0), 10)*25400)
-    let h = mm(std.num.max(nearest(bounds.tall().to_f64()/254.0), 10)*25400)
+    let w = mm(std.num.max(nearest(kept_32(bounds.wide()).to_f64()/254.0), 10)*25400)
+    let h = mm(std.num.max(nearest(kept_32(bounds.tall()).to_f64()/254.0), 10)*25400)
     page.items.push(es_tree("(paper \"User\" $w $h)")?)
 }

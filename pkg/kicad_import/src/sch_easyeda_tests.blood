@@ -103,3 +103,37 @@ test "a picture's lines come before the area they go with" {
     assert sizes[0] > 3 && sizes[1..4].all({ n => n == 3 })
     assert sizes.len() == 6 && sizes[4] > 3 && sizes[5] > 3
 }
+
+test "EasyEDA numbers that do not fit in KiCad's are cut as its processor does" {
+    if !std.os.macos() { assert mils_of(easy_real("nan")?) == -2147483648 && mils_of(1e9) == -2147483648 && mils_of(-1e300) == -2147483648 }
+    assert mils_of(845000.0) == 2146300000 && mils_of(-0.19) == -254 && mils_of(0.05) == 0
+    assert kept_32(2147483648) == -2147483648 && kept_32(-2147483649) == 2147483647 && kept_32(-5) == -5
+    assert es_lib_axes(es_tree("(a (xy 1 -214748.3648) (xy 2 3.5))")?).items()[1].arg(1) == "-214748.3648"
+    // A text is between 0.001 and 250 mm high.
+    assert es_size("0pt", "x")? == 10 && es_size("-3pt", "x")? == 10 && es_size("100000pt", "x")? == 2500000
+    assert es_radius(0) == 1 && es_radius(2147407448) == 1073741824
+    assert es_turned(easy_real("nan")?) == 0.0 && es_turned(easy_real("-inf")?) == 0.0
+    assert es_quarters(-5.0)? == 0 && es_quarters(91.0)? == 2 && es_quarters(easy_real("nan")?)? == 0
+    let why = ""
+    let _ = es_quarters(1e300) catch { Broken { what } => { why = what; 0i64 } }
+    assert why.contains("an angle in it is too large")
+}
+
+test "EasyEDA's power symbols of one name are for the library in the order KiCad comes to them" {
+    let heard = EsHeard {}
+    let d = es_try(r#""F~part_netLabel_GnD~300~10~0~a~~0^^300~10^^GND~#0~300~10~0~start~1~Arial~9pt","F~part_netLabel_GNd~10~10~0~b~~0^^10~10^^GND~#0~10~10~0~start~1~Arial~9pt""#, mut heard)?
+    assert heard.measured && d.sheets[0].library_order.len() == 2
+    let heard = EsHeard {}
+    let d = es_try(r#""F~part_netLabel_GnD~300~10~0~a~~0^^300~10^^GND~#0~300~10~0~start~1~Arial~9pt","F~part_netLabel_GnD~10~10~0~b~~0^^10~10^^GND~#0~10~10~0~start~1~Arial~9pt""#, mut heard)?
+    assert !heard.measured && d.sheets[0].library_order.is_empty()
+}
+
+test "EasyEDA goes by the kind in the head where the document's own is null" {
+    assert es_kind(std.json.Value.parse("{\"docType\":null,\"head\":{\"docType\":\"2\"}}")?) == 2
+    assert es_kind(std.json.Value.parse("{\"docType\":5,\"head\":{\"docType\":\"2\"}}")?) == 5 && es_kind(std.json.Value.parse("{\"head\":null}")?) == 0
+}
+
+test "an arc of EasyEDA at the end of KiCad's numbers is a line" {
+    let far = Zero { x: easy_real("nan")?, y: 0.0, mils: true }
+    for r in far.outlines("M 564.999 -270 A 3.9 4 0 1 1 565.004 -277.965", false, 2540)? { for n in r.nodes { assert !n.round && n.p.x == if std.os.macos() { 0 } else { -2147483648 } } }
+}

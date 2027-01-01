@@ -201,10 +201,25 @@ test "EasyEDA's boards may have numbers without end and ones that are none" {
 }
 
 /// A length as KiCad has it in a schematic, in units of 100 nm. It drops what is less than a mil.
-fn mils_of(v: f64) -> i64 { (v * 10.0).to_i64() * 254 }
+/// A number as the processors KiCad runs on put it in 32 bits. One that does not fit, or is none, is the lowest there is, but on
+/// Apple's the nearest that fits, or nothing.
+fn cut_32(v: f64) -> i64 {
+    if v > -2147483649.0 && v < 2147483648.0 { return v.to_i64() }
+    if !std.os.macos() { return -2147483648 }
+    if v > 0.0 { 2147483647 } else if v < 0.0 { -2147483648 } else { 0 }
+}
+/// What 32 bits keep of a sum.
+fn kept_32(v: i64) -> i64 { let n = v & 0xffffffff; if n > 2147483647 { n - 4294967296 } else { n } }
+fn kept_p(p: kicad_plot.P) -> kicad_plot.P { pt(kept_32(p.x), kept_32(p.y)) }
+fn mils_of(v: f64) -> i64 { cut_32((cut_32(v * 10.0) * 254).to_f64()) }
 
 fn Zero.at(z: Zero, x: f64, y: f64) -> kicad_plot.P { if z.mils { return pt(mils_of(x - z.x), mils_of(y - z.y)) }; pt(easy_size(x - z.x).to_i64(), easy_size(y - z.y).to_i64()) }
-fn Zero.place(z: Zero, x: str, y: str) -> kicad_plot.P fails { Broken } { z.at(easy_real(x)?, easy_real(y)?) }
+/// A place in two words. Of two that are no numbers KiCad names the first on macOS and the second elsewhere.
+fn Zero.place(z: Zero, x: str, y: str) -> kicad_plot.P fails { Broken } {
+    if std.os.macos() { let _ = easy_real(x)? }
+    let v = easy_real(y)?
+    z.at(easy_real(x)?, v)
+}
 
 /// The letters of a path's text, read one after the other.
 struct Path { text: str, at: u64 }
@@ -270,9 +285,11 @@ fn resized_real(v: kicad_plot.PF, long: f64) -> kicad_plot.PF {
 /// The arc as KiCad makes it of its ends and its centre.
 fn Zero.arc(z: Zero, b: Bend) -> Node {
     let (from, to, center) = (z.at(b.from.x, b.from.y), z.at(b.to.x, b.to.y), z.at(b.center.x, b.center.y))
-    let angle = turned(turned(bearing_of(minus(to, center))) - turned(bearing_of(minus(from, center))))
+    // What is between two places goes round at the ends of 32 bits, as far out as a sheet's numbers can be.
+    let (first, second) = (kept_p(minus(from, center)), kept_p(minus(to, center)))
+    let angle = turned(turned(bearing_of(second)) - turned(bearing_of(first)))
     if !b.clockwise { angle -= 360.0 }
-    Node { p: from, m: kicad_plot.spin_about(from, center, -angle / 2.0), e: to, round: true }
+    Node { p: from, m: kept_p(plus(kept_p(kicad_plot.spin_about(first, pt(0, 0), -angle / 2.0)), center)), e: to, round: true }
 }
 
 /// How many points KiCad counts in an open outline.
