@@ -6,7 +6,7 @@ priv fn libops_call(kind: str) -> Call {
 }
 
 test "library_ops GetLibraryPluginTypes matches KiCad 17.4 counts and error" {
-    provide { std.sys.MemFs(), std.sys.Env.Empty, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs(), std.sys.Env.Empty, std.sys.Random.Fixed, std.tasks.Tasks.Deterministic } {
         let s = server("human")
         let .Some(r0) = dispatch_library_ops(s, libops_call("kiapi.backplane.GetLibraryPluginTypes"), []) else { assert false; return }
         assert r0.code == BAD && r0.words.contains("LT_SYMBOL or LT_FOOTPRINT")
@@ -24,7 +24,7 @@ test "library_ops GetLibraryPluginTypes matches KiCad 17.4 counts and error" {
 }
 
 test "library_ops ImportLibraryItems and DeleteLibraryItems for footprints and symbols" {
-    provide { std.sys.MemFs(), std.sys.Env.Empty, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs(), std.sys.Env.Empty, std.sys.Random.Fixed, std.tasks.Tasks.Deterministic } {
         let s = server("human")
         std.sys.Fs.make_dir_all("/proj/my.pretty")?
         std.sys.Fs.write("/proj/demo.kicad_pcb", std.bytes.of_str(r#"(kicad_pcb (version 20261031) (layers (0 "F.Cu" signal)))"#))?
@@ -87,7 +87,7 @@ test "library_ops ImportLibraryItems and DeleteLibraryItems for footprints and s
 }
 
 test "a library that cannot be read is never written over, and no name leads out of one" {
-    provide { std.sys.MemFs(), std.sys.Env.Empty, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs(), std.sys.Env.Empty, std.sys.Random.Fixed, std.tasks.Tasks.Deterministic } {
         let s = server("human")
         for d in ["/proj/my.pretty", "/proj/dir.kicad_symdir"] { std.sys.Fs.make_dir_all(d)? }
         std.sys.Fs.write("/proj/demo.kicad_pcb", std.bytes.of_str(r#"(kicad_pcb (version 20261031) (layers (0 "F.Cu" signal)))"#))?
@@ -129,7 +129,7 @@ test "a library that cannot be read is never written over, and no name leads out
 }
 
 test "a copied symbol has its units renamed and stands alone, and its neighbours stay" {
-    provide { std.sys.MemFs(), std.sys.Env.Empty, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs(), std.sys.Env.Empty, std.sys.Random.Fixed, std.tasks.Tasks.Deterministic } {
         let s = server("human")
         std.sys.Fs.make_dir_all("/proj/dir.kicad_symdir")?
         std.sys.Fs.write("/proj/demo.kicad_pcb", std.bytes.of_str(r#"(kicad_pcb (version 20261031) (layers (0 "F.Cu" signal)))"#))?

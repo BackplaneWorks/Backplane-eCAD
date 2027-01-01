@@ -168,7 +168,7 @@ test "GetItemsFromLibrary loads footprints and symbols and matches KiCad 17.4 er
 }
 
 test "kicad_symdir folder libraries work across list, search, get, import, save, delete and stock write guard" {
-    provide { std.sys.MemFs(), std.sys.Random.Fixed, std.sys.Env.Empty } {
+    provide { std.sys.MemFs(), std.sys.Random.Fixed, std.sys.Env.Empty, std.tasks.Tasks.Deterministic } {
         let home = eeschema.erc.LibraryHome.new("/cfg", "/stock")
         std.sys.Fs.make_dir_all("/cfg") ?? ()
         std.sys.Fs.make_dir_all("/stock/symbols/Device.kicad_symdir") ?? ()

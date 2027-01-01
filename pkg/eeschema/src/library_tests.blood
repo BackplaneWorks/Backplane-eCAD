@@ -24,7 +24,7 @@ fn states(r: ItemsReply) -> str {
 }
 
 test "symbols are imported, renamed, replaced and deleted" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs(), std.tasks.Tasks.Deterministic } {
         std.sys.Fs.make_dir_all("/p")?
         assert add("symbol", "D", "sub/D.kicad_sym").code == "LCS_OK"
         assert add("symbol", "D", "x.kicad_sym").code == "LCS_ALREADY_EXISTS"
@@ -54,7 +54,7 @@ test "symbols are imported, renamed, replaced and deleted" {
 }
 
 test "a folder library changes only the files it must" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs(), std.tasks.Tasks.Deterministic } {
         std.sys.Fs.make_dir_all("/p/F.kicad_symdir")?
         assert add("symbol", "F", "F.kicad_symdir").code == "LCS_OK"
         std.sys.write_text("/p/F.kicad_symdir/Base.kicad_sym", "(kicad_symbol_lib (version 20241209) (generator \"x\") ${sym("Base", "", true)})")?
@@ -73,7 +73,7 @@ test "a folder library changes only the files it must" {
 }
 
 test "footprints go by their file names" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs(), std.tasks.Tasks.Deterministic } {
         std.sys.Fs.make_dir_all("/p/v.pretty")?
         std.sys.write_text("/p/v.pretty/A.kicad_mod", "(footprint \"Inner\" (version 20241229) (layer \"F.Cu\"))")?
         assert add("footprint", "FD", "fd.pretty").code == "LCS_OK"
@@ -93,7 +93,7 @@ test "footprints go by their file names" {
 }
 
 test "a request that cannot be served changes nothing" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs(), std.tasks.Tasks.Deterministic } {
         std.sys.Fs.make_dir_all("/p")?
         assert add("symbol", "D", "D.kicad_sym").code == "LCS_OK"
         std.sys.write_text("/p/sym-lib-table", "${std.sys.Fs.read_text("/p/sym-lib-table")?.strip_suffix(")\n") ?? ""}\t(lib (name \"E\") (type \"EAGLE\") (uri \"/e.lbr\") (options \"\") (descr \"\"))\n)\n")?
@@ -116,7 +116,7 @@ test "a request that cannot be served changes nothing" {
 }
 
 test "a library keeps its format and the bytes of what is not touched" {
-    provide { std.sys.MemFs() } {
+    provide { std.sys.MemFs(), std.tasks.Tasks.Deterministic } {
         std.sys.Fs.make_dir_all("/p")?
         assert add("symbol", "D", "D.kicad_sym").code == "LCS_OK"
         let was = "(kicad_symbol_lib (version 20231120)\r\n  (generator some_tool)\r\n  (symbol \"Gone\" (in_bom yes) (on_board yes))\r\n  (symbol \"Keep\"   (in_bom yes)\r\n (on_board yes))\r\n)\r\n"
@@ -146,7 +146,7 @@ test "a library keeps its format and the bytes of what is not touched" {
 }
 
 test "each file of a folder keeps its own format" {
-    provide { std.sys.MemFs() } {
+    provide { std.sys.MemFs(), std.tasks.Tasks.Deterministic } {
         std.sys.Fs.make_dir_all("/p")?
         let two = "(kicad_symbol_lib (version 20241209) (generator \"x\")\n\t(symbol \"M1\" (in_bom yes))\n\t(symbol \"M2\" (in_bom yes))\n)\n"
         let one = "(kicad_symbol_lib (version 20231120) (generator \"x\")\n\t(symbol \"A\" (in_bom yes))\n)\n"
@@ -174,7 +174,7 @@ test "a refused symbol leaves the others of its request alone" {
     let single: Vec<str> = []
     for names in ["Fits", "Fits Round", "Round Fits"] {
         for folder in [false, true] {
-            provide { std.sys.MemFs } {
+            provide { std.sys.MemFs(), std.tasks.Tasks.Deterministic } {
                 std.sys.Fs.make_dir_all("/p")?
                 if folder { std.sys.Fs.make_dir_all("/p/D.kicad_symdir")? }
                 let file = if folder { "/p/D.kicad_symdir/A.kicad_sym" } else { "/p/D.kicad_sym" }
@@ -199,46 +199,74 @@ test "a refused symbol leaves the others of its request alone" {
     }
 }
 
-test "a write that fails names the files written before it" {
-    provide { std.sys.MemFs } {
-        std.sys.Fs.make_dir_all("/p/D.kicad_symdir")?
-        assert add("symbol", "D", "D.kicad_symdir").code == "LCS_OK"
-        let first = "(kicad_symbol_lib (version 20241209) (generator \"x\")\n\t(symbol \"A\" (in_bom yes))\n\t(symbol \"B\" (in_bom yes))\n)\n"
-        let second = first.replace("\"A\"", "\"Kid\" (extends \"A\")").replace("\"B\"", "\"C\"")
-        std.sys.write_text("/p/D.kicad_symdir/one.kicad_sym", first)?
-        std.sys.write_text("/p/D.kicad_symdir/two.kicad_sym", second)?
-        // A folder where the new text goes first.
-        std.sys.Fs.make_dir_all("/p/D.kicad_symdir/two.kicad_sym.part")?
-        let r = ask("symbol", "D")
-        r.names = ["A"]
-        let out = delete_items(r)
-        assert out.items.is_empty() && out.error == "cannot write '/p/D.kicad_symdir/two.kicad_sym'; already changed: /p/D.kicad_symdir/one.kicad_sym"
-        assert std.sys.Fs.read_text("/p/D.kicad_symdir/two.kicad_sym")? == second
-        assert !std.sys.Fs.read_text("/p/D.kicad_symdir/one.kicad_sym")?.contains("\"A\"")
-    }
+// What a folder holds, each file with its text.
+fn held_in(folder: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out = ""
+    for e in std.sys.Fs.list(folder)? { if e.kind == std.sys.FileKind.File { out.push("${e.name}=${std.sys.Fs.read_text("$folder/${e.name}")?}\n") } }
+    out
 }
 
-test "a footprint that cannot be written names the files written before it" {
-    for first in [true, false] {
-        provide { std.sys.MemFs } {
-            std.sys.Fs.make_dir_all("/p/v.pretty")?
-            for n in ["A", "B", "C"] { std.sys.write_text("/p/v.pretty/$n.kicad_mod", "(footprint \"$n\" (version 20241229) (layer \"F.Cu\"))")? }
-            assert add("footprint", "FD", "fd.pretty").code == "LCS_OK"
-            // A folder where the new text goes first.
-            std.sys.Fs.make_dir_all("/p/fd.pretty/${if first { "A" } else { "C" }}.kicad_mod.part")?
-            let r = ask("footprint", "FD")
-            r.source_path = "v.pretty"
-            let out = import_items(r)
-            assert out.items.is_empty()
-            assert out.error == (if first { "cannot write '/p/fd.pretty/A.kicad_mod'; the library is as it was" }
-                else { "cannot write '/p/fd.pretty/C.kicad_mod'; already changed: /p/fd.pretty/A.kicad_mod, /p/fd.pretty/B.kicad_mod" })
-            assert files_in("/p/fd.pretty", ".kicad_mod")?.len() == (if first { 0u64 } else { 2u64 })
+test "a write that fails at any file leaves the whole symbol library as it was" {
+    for where in ["one.kicad_sym.0-0.part", "two.kicad_sym.0-0.part", "one.kicad_sym.0-0.old", "two.kicad_sym.0-0.old"] {
+        provide { std.sys.MemFs(), std.tasks.Tasks.Deterministic } {
+            std.sys.Fs.make_dir_all("/p/D.kicad_symdir")?
+            assert add("symbol", "D", "D.kicad_symdir").code == "LCS_OK"
+            let first = "(kicad_symbol_lib (version 20241209) (generator \"x\")\n\t(symbol \"A\" (in_bom yes))\n\t(symbol \"B\" (in_bom yes))\n)\n"
+            let second = first.replace("\"A\"", "\"Kid\" (extends \"A\")").replace("\"B\"", "\"C\"")
+            std.sys.write_text("/p/D.kicad_symdir/one.kicad_sym", first)?
+            std.sys.write_text("/p/D.kicad_symdir/two.kicad_sym", second)?
+            let was = held_in("/p/D.kicad_symdir")?
+            // A folder where the new text goes first, or the spare of the old one.
+            std.sys.Fs.make_dir_all("/p/D.kicad_symdir/$where")?
+            let r = ask("symbol", "D")
+            r.names = ["A"]
+            let out = delete_items(r)
+            assert out.items.is_empty() && out.error.contains("the library is as it was") && out.error.contains(where[0..13])
+            assert held_in("/p/D.kicad_symdir")? == was
+            std.sys.Fs.remove("/p/D.kicad_symdir/$where")?
+            let again = delete_items(r)
+            assert again.error == "" && held_in("/p/D.kicad_symdir")? == was.replace("\n\t(symbol \"A\" (in_bom yes))", "").replace("\n\t(symbol \"Kid\" (extends \"A\") (in_bom yes))", "")
         }
     }
 }
 
+test "a footprint that cannot be written leaves the library as it was" {
+    for where in ["A.kicad_mod.0-0.part", "C.kicad_mod.0-0.part", "C.kicad_mod.0-0.old"] {
+        for old in [false, true] {
+            provide { std.sys.MemFs(), std.tasks.Tasks.Deterministic } {
+                std.sys.Fs.make_dir_all("/p/v.pretty")?
+                for n in ["A", "B", "C"] { std.sys.write_text("/p/v.pretty/$n.kicad_mod", "(footprint \"$n\" (version 20241229) (layer \"F.Cu\"))")? }
+                assert add("footprint", "FD", "fd.pretty").code == "LCS_OK"
+                if old { for n in ["B", "C"] { std.sys.write_text("/p/fd.pretty/$n.kicad_mod", "(footprint \"$n\" (version 20221018) (layer \"B.Cu\"))")? } }
+                let was = held_in("/p/fd.pretty")?
+                std.sys.Fs.make_dir_all("/p/fd.pretty/$where")?
+                let r = ask("footprint", "FD")
+                r.source_path = "v.pretty"
+                r.overwrite = true
+                let out = import_items(r)
+                // Without an old file there is no spare to write.
+                if !old && where.ends_with(".old") { assert out.error == "" && out.items.len() == 3; continue }
+                assert out.items.is_empty() && out.error.contains("the library is as it was")
+                assert held_in("/p/fd.pretty")? == was
+            }
+        }
+    }
+}
+
+test "a library of one file for each symbol is made as a folder" {
+    provide { std.sys.MemFs(), std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/p")?
+        assert add("symbol", "D", "New.kicad_symdir").code == "LCS_OK"
+        assert std.sys.Fs.stat("/p/New.kicad_symdir")?.kind == std.sys.FileKind.Dir
+        let r = ask("symbol", "D")
+        r.source_text = "(kicad_symbol_lib (version 20241209) (generator \"x\") (symbol \"A\" (in_bom yes)))"
+        assert import_items(r).items[0].status == "LIS_SAVED"
+        assert std.sys.Fs.exists("/p/New.kicad_symdir/A.kicad_sym")?
+    }
+}
+
 test "a symbol that KiCad writes and cannot read is refused in every format" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs(), std.tasks.Tasks.Deterministic } {
         std.sys.Fs.make_dir_all("/p")?
         assert add("symbol", "D", "D.kicad_sym").code == "LCS_OK"
         let line = "(stroke (width 0) (type default)) (fill (type none)) (custom_property \"a\" \"b\")"
@@ -276,7 +304,7 @@ test "names that are one file on some systems are refused everywhere" {
     ]
     for folder in [true, false] {
         for c in cases {
-            provide { std.sys.MemFs } {
+            provide { std.sys.MemFs(), std.tasks.Tasks.Deterministic } {
                 let base = if folder { "/p/D.kicad_symdir" } else { "/p" }
                 std.sys.Fs.make_dir_all(base)?
                 let was = plain_symbols(["R", "Beside"], 20241209)
@@ -313,7 +341,7 @@ test "names that are one file on some systems are refused everywhere" {
 }
 
 test "footprints that are one file on some systems are refused" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs(), std.tasks.Tasks.Deterministic } {
         std.sys.Fs.make_dir_all("/p/v.pretty")?
         std.sys.Fs.make_dir_all("/p/fd.pretty")?
         for n in ["r", "S", "s", "T"] { std.sys.write_text("/p/v.pretty/$n.kicad_mod", "(footprint \"$n\" (version 20241229) (layer \"F.Cu\"))")? }
@@ -342,7 +370,7 @@ test "two symbols that would get one name are both refused" {
         for overwrite in [false, true] {
             for there in [false, true] {
                 for turned in [false, true] {
-                    provide { std.sys.MemFs } {
+                    provide { std.sys.MemFs(), std.tasks.Tasks.Deterministic } {
                         let base = if folder { "/p/D.kicad_symdir" } else { "/p" }
                         std.sys.Fs.make_dir_all(base)?
                         let file = if folder { "$base/X:1.kicad_sym".replace(":", "{colon}") } else { "/p/D.kicad_sym" }
@@ -377,7 +405,7 @@ test "two symbols that would get one name are both refused" {
 }
 
 test "a library folder is not made for nothing" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs(), std.tasks.Tasks.Deterministic } {
         std.sys.Fs.make_dir_all("/p")?
         std.sys.write_text("/p/sym-lib-table", "(sym_lib_table\n\t(version 7)\n\t(lib (name \"D\") (type \"KiCad\") (uri \"/p/D.kicad_symdir\") (options \"\") (descr \"\"))\n)\n")?
         let r = ask("symbol", "D")
@@ -393,7 +421,7 @@ test "a library folder is not made for nothing" {
 }
 
 test "a symbol with words its own library's format lacks is not copied on as it is" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs(), std.tasks.Tasks.Deterministic } {
         std.sys.Fs.make_dir_all("/p")?
         assert add("symbol", "D", "D.kicad_sym").code == "LCS_OK"
         let was = plain_symbols(["A"], 20251024)
@@ -410,7 +438,7 @@ test "a symbol with words its own library's format lacks is not copied on as it 
 }
 
 test "a derived symbol's pin maps come into a current library and not into an older one" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs(), std.tasks.Tasks.Deterministic } {
         std.sys.Fs.make_dir_all("/p")?
         assert add("symbol", "D", "D.kicad_sym").code == "LCS_OK"
         let maps = "(associated_footprints (footprint \"L:F\" (map \"m\"))) (pin_maps (pin_map \"m\" (entry \"1\" \"2\")))"

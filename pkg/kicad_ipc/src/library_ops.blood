@@ -149,7 +149,7 @@ priv fn libops_names(body: [u8], num: u64) -> Vec<str> {
     out
 }
 
-priv fn handle_delete_library_items(s: Server, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Env } {
+priv fn handle_delete_library_items(s: Server, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
     let ltype = uint(body, 1)
     if ltype != 1 && ltype != 2 { return refuse(BAD, "type must be LT_SYMBOL or LT_FOOTPRINT") }
     let nick = text(body, 2)
@@ -160,7 +160,7 @@ priv fn handle_delete_library_items(s: Server, body: [u8]) -> Reply needs { std.
     libops_reply(eeschema.library.delete_from(eeschema.library.ItemsRequest { kind: library_kind(ltype), library: nick, names, env: Map.new() }, to))
 }
 
-priv fn handle_import_library_items(s: Server, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Env } {
+priv fn handle_import_library_items(s: Server, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
     let ltype = uint(body, 1)
     if ltype != 1 && ltype != 2 { return refuse(BAD, "type must be LT_SYMBOL or LT_FOOTPRINT") }
     let r = eeschema.library.ItemsRequest { kind: library_kind(ltype), library: text(body, 7), source_path: text(body, 2), source_text: text(body, 3),
@@ -182,7 +182,7 @@ priv fn handle_import_library_items(s: Server, body: [u8]) -> Reply needs { std.
     libops_reply(eeschema.library.import_into(r, to, from))
 }
 
-priv fn handle_save_library_items(s: Server, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Env } {
+priv fn handle_save_library_items(s: Server, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
     let ltype = uint(body, 1)
     if ltype != 1 && ltype != 2 { return refuse(BAD, "type must be LT_SYMBOL or LT_FOOTPRINT") }
     let target_nick = text(body, 2)
@@ -253,7 +253,7 @@ priv fn library_text(ltype: u64, any: [u8], nickname: str, name: str, path: str,
 }
 
 /// Unified dispatcher for Backplane library authoring & import RPCs.
-pub fn dispatch_library_ops(s: Server, c: Call, body: [u8]) -> Option<Reply> needs { std.sys.Fs, std.sys.Env } {
+pub fn dispatch_library_ops(s: Server, c: Call, body: [u8]) -> Option<Reply> needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
     match c.kind {
         "kiapi.backplane.GetLibraryPluginTypes" => .Some(handle_get_library_plugin_types(body)),
         "kiapi.backplane.SaveLibraryItems" => .Some(handle_save_library_items(s, body)),
