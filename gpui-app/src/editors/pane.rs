@@ -99,6 +99,8 @@ mod rule_matches_window_tests;
 #[cfg(test)]
 #[path = "pane/carry_window_tests.rs"]
 mod carry_window_tests;
+#[cfg(test)]
+mod ops_profile_tests;
 #[path = "pane/bulk.rs"]
 mod bulk;
 #[path = "pane/schematic_setup.rs"]

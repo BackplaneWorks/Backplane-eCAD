@@ -1780,6 +1780,20 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
     });
 }
 
+/// The view's triangles made to fit the scene as a paint does, but all of it before it returns. How long that took,
+/// the shapes that were made again, and whether a window does it on other threads.
+#[cfg(test)]
+pub(crate) fn profile_mesh(scene: &Scene, view: &Viewport, frame: Rect) -> (std::time::Duration, usize, bool) {
+    let made = || view.cache.borrow().as_ref().map(|c| c.mesh.chunks.clone()).unwrap_or_default();
+    let was: std::collections::HashSet<_> = made().iter().map(Arc::as_ptr).collect();
+    let kept = made();
+    let began = std::time::Instant::now();
+    ensure_mesh(None, view, &view.cache, scene, frame);
+    let took = began.elapsed();
+    drop(kept);
+    let shapes = scene.revisions.iter().zip(made()).filter(|(_, c)| !was.contains(&Arc::as_ptr(c))).map(|(run, _)| run.range.len()).sum();
+    (took, shapes, shapes > CHUNK)
+}
 #[cfg(test)]
 pub(crate) fn profile_overlays(scene: &Scene, view: &Viewport, frame: Rect) -> (usize, usize) {
     let t = view.transform();

@@ -13,7 +13,7 @@ mod text;
 pub use paint::{LivePerfStats, Prepared, capture_png, capture_png_transparent, live_perf_stats, prepare};
 pub(crate) use paint::BULK;
 #[cfg(test)]
-pub(crate) use paint::profile_overlays;
+pub(crate) use paint::{profile_mesh, profile_overlays};
 pub use presence::Presence;
 pub(crate) use review::REVIEW_LAYER;
 pub use review::{Review, ReviewCallout, ReviewNet};
