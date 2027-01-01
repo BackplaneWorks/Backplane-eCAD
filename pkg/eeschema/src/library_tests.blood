@@ -277,6 +277,30 @@ test "a new library gets the format of the library its symbols come from" {
     }
 }
 
+test "a new library of symbols that come from no library is for KiCad 10 if they fit it" {
+    let ring = "(symbol \"R_1_1\" (ellipse (center 0 0) (major_radius 2) (minor_radius 1) (rotation_angle 0) (stroke (width 0) (type default)) (fill (type none))))"
+    for file in ["D.kicad_sym", "D.kicad_symdir"] {
+        // The format an empty library has; whether a symbol needs more than KiCad 10; the format it gets.
+        for c in [("", false, "20251024"), ("", true, "20261130"), ("20261130", false, "20251024"), ("20261130", true, "20261130"), ("20231120", false, "20231120")] {
+            if file.ends_with("dir") && !c.0.is_empty() { continue }
+            provide { std.sys.MemFs(), std.tasks.Tasks.Deterministic } {
+                std.sys.Fs.make_dir_all("/p")?
+                std.sys.write_text("/p/sym-lib-table", "(sym_lib_table (version 7) (lib (name \"D\")(type \"KiCad\")(uri \"/p/$file\")(options \"\")(descr \"\")))\n")?
+                if !c.0.is_empty() { std.sys.write_text("/p/$file", "(kicad_symbol_lib (version ${c.0}) (generator \"y\"))\n")? }
+                let r = ask("symbol", "D")
+                r.items = [NamedText { name: "A", text: sym("A", "", true) }]
+                if c.1 { r.items.push(NamedText { name: "R", text: "(symbol \"R\" (property \"Reference\" \"U\" (at 0 0 0)) (property \"Value\" \"R\" (at 0 0 0)) $ring)" }) }
+                let out = save_items(r)
+                assert out.error == "" && out.items.all({ i => i.status == "LIS_SAVED" })
+                assert out.items[0].message == ""
+                if c.1 { assert out.items[1].message.contains("KiCad 10 cannot open") }
+                let now = std.sys.Fs.read_text(if file.ends_with("dir") { "/p/$file/A.kicad_sym" } else { "/p/$file" })?
+                assert now.contains("(version ${c.2})") && now.contains("\"A\"")
+            }
+        }
+    }
+}
+
 test "a library of one file for each symbol is made as a folder" {
     provide { std.sys.MemFs(), std.tasks.Tasks.Deterministic } {
         std.sys.Fs.make_dir_all("/p")?

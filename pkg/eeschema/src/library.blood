@@ -444,6 +444,19 @@ fn plain_letters(name: str) -> (str, str, u64) {
     (small, all, marks)
 }
 
+/// The format of KiCad 10's symbol libraries.
+const TEN: i64 = 20251024
+
+/// What KiCad 10 has no word for in the symbol `x`, or "" if it fits there or nowhere.
+fn too_new(x: Item) -> str {
+    let why = try { let _ = fitted(x, x.name, TEN)?; "" } catch { Trouble.Because { why } => why.clone() }
+    if why.is_empty() { return why }
+    let now = try { let _ = fitted(x, x.name, eeschema.symbol_format.VERSION)?; true } catch { Trouble.Because { .. } => false }
+    if !now { return "" }
+    let .Some(e) = x.symbol else { return "" }
+    try { let _ = eeschema.symbol_older.fitted(e.body, TEN)?; "" } catch { eeschema.symbol_older.Unfit.Newer { what } => what.clone() }
+}
+
 /// The symbol `x` under `name` in the words of format `version`. In the format it has already it keeps its own, if they all belong there.
 fn fitted(x: Item, name: str, version: i64) -> str fails { Trouble } {
     if !x.refused.is_empty() { fail because(x.refused) }
@@ -757,7 +770,17 @@ fn store(r: ItemsRequest, to: Row, move from: Vec<Item>, importing: bool, fit: (
     // A new library is for whatever reads the library the symbols come from.
     let source: i64 = 0
     for o in order { if o.1 is .Some(i) { source = std.num.max(source, from[i].version) } }
-    if source == 0 { source = eeschema.symbol_format.VERSION }
+    // Ones that come from no library say nothing about it. Then it is for KiCad 10, so that not only the newest one opens it, unless one
+    // of them does not fit that.
+    let beyond = Map.new<str, str>()
+    if source == 0 {
+        source = TEN
+        for o in order {
+            let .Some(i) = o.1 else { continue }
+            let why = too_new(from[i])
+            if !why.is_empty() { source = eeschema.symbol_format.VERSION; beyond.insert(o.0.clone(), why) }
+        }
+    }
     // So is one without symbols yet, unless it is for an older one.
     for i in 0..files.len() {
         if !is_folder_library(to.path) && files[i].symbols.is_empty() && files[i].version > source { files[i] = bare_sheet(files[i].file.clone(), source)?; files[i].fresh = false }
@@ -803,6 +826,7 @@ fn store(r: ItemsRequest, to: Row, move from: Vec<Item>, importing: bool, fit: (
             match fits {
                 .Ok(text) => {
                     row.replaced = there
+                    if beyond.lookup(o.0) is .Some(why) && files[i].symbols.is_empty() { row.message = "KiCad 10 cannot open this new library: $why" }
                     if r.dry_run { row.status = "LIS_WOULD_SAVE" } else { files[i].put(name, text) }
                     if !there { present.push(move key) }
                 }

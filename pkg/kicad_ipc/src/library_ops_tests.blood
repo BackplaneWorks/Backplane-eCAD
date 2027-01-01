@@ -186,7 +186,7 @@ fn libops_delete_request(typ: u64, from: str, name: str) -> std.bytes.Bytes {
 }
 
 test "SaveLibraryItems writes a new footprint in the format the library has already" {
-    for c in [("20240108", "20240108", ""), ("20241229", "20241229", ""), ("20261031", "20261031", ""), ("", "20261031", ""), ("20240108", "", "(layer \"User.12\")"), ("20241229", "20241229", "(layer \"User.12\")")] {
+    for c in [("20240108", "20240108", ""), ("20241229", "20241229", ""), ("20261031", "20261031", ""), ("", "20260206", ""), ("20240108", "", "(layer \"User.12\")"), ("20241229", "20241229", "(layer \"User.12\")"), ("", "20260206", "(layer \"User.12\")"), ("", "20261031", "(layer \"F.SilkS\") (custom_property \"a\" \"b\")")] {
         provide { std.sys.MemFs(), std.sys.Env.Empty, std.sys.Random.Fixed, std.tasks.Tasks.Deterministic } {
             let s = server("human")
             std.sys.Fs.make_dir_all("/proj/my.pretty")?
@@ -214,6 +214,7 @@ test "SaveLibraryItems writes a new footprint in the format the library has alre
                 assert uint(row, 2) == LIS_SAVED
                 let t = kicad_sexpr.tree(std.sys.Fs.read_text("/proj/my.pretty/New.kicad_mod")?)?
                 assert t.value("version", 0) == c.1 && t.find("pad").is_some() && t.find("fp_line").is_some()
+                assert text(row, 5).contains("KiCad 10 cannot open") == (c.0.is_empty() && c.1 == "20261031")
             }
         }
     }
