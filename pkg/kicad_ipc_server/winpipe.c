@@ -17,6 +17,7 @@ typedef struct {
     HANDLE pending;
     OVERLAPPED ov;
     int connecting;
+    int connected; /* the client was there first: no overlapped result will come */
 } WinPipeListener;
 
 static int format_pipe_name(const char *raw, size_t len, char *out, size_t out_cap) {
@@ -66,6 +67,7 @@ static HANDLE create_pipe_instance(const char *name) {
 static int arm_listener(WinPipeListener *l) {
     l->pending = create_pipe_instance(l->pipe_name);
     if (l->pending == INVALID_HANDLE_VALUE) return 0;
+    l->connected = 0;
     memset(&l->ov, 0, sizeof(l->ov));
     l->ov.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
     if (!l->ov.hEvent) {
@@ -85,7 +87,9 @@ static int arm_listener(WinPipeListener *l) {
         return 1;
     }
     if (err == ERROR_PIPE_CONNECTED) {
+        /* Windows leaves ov as pending here, so GetOverlappedResult would never end. */
         SetEvent(l->ov.hEvent);
+        l->connected = 1;
         l->connecting = 1;
         return 1;
     }
@@ -116,7 +120,7 @@ int64_t kb_winpipe_accept(int64_t listener_raw) {
     WinPipeListener *l = (WinPipeListener *)(uintptr_t)listener_raw;
     if (!l || l->pending == INVALID_HANDLE_VALUE) return -1;
     DWORD dummy = 0;
-    if (!GetOverlappedResult(l->pending, &l->ov, &dummy, FALSE)) {
+    if (!l->connected && !GetOverlappedResult(l->pending, &l->ov, &dummy, FALSE)) {
         DWORD err = GetLastError();
         if (err == ERROR_IO_INCOMPLETE || err == ERROR_IO_PENDING) return 0;
         /* Reset broken pending instance */
