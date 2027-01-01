@@ -45,7 +45,10 @@ priv fn ending(path: str) -> str {
 /// Whether no reader of KiCad takes `data`, the whole of a file with the ending `end`, for a library. In doubt it is one.
 fn no_reader(end: str, data: [u8]) -> bool {
     let text = (try std.text.from_utf8_slice(data[0..data.len()])).ok()
-    if !library_ending(end) {
+    // For these KiCad looks at the kind that the file says it is.
+    let easypc = end == "psl" || end == "ssl" || end == "cml"
+    if easypc && kicad_import.is_easypc_library(data, end == "psl") { return false }
+    if easypc || !library_ending(end) {
         let first = std.text.from_utf8_slice(data[0..if data.len() < 11 { data.len() } else { 11 }]) ?? ""
         return first != "ACCEL_ASCII" && !(text ?? "").contains("lib_table")
     }

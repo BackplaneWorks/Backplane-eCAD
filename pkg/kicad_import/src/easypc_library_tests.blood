@@ -1,0 +1,73 @@
+namespace kicad_import
+
+/// Made by `test/parity/easypc_libraries.py`: components, the library with their symbols, and footprints. What the tests expect of them is what KiCad 17.5 makes.
+const EPC_PARTS: [str; 3] = [
+    "KLUv/WQADT0TADYeYTowkbMGwxWGKpAG1AeGrhoBLjkiqNFpHLgWlpbtFml36/B6P7x3mnuQFQe1rIdqSp2kelV1v5uIEJkCTwBZAFgA3r/M82uy7r8xkLSNL1NMR/Jkef9jKW6IXgNxa6yYpuG4irhg6bqGpQV+NUfzRMuz5Hp1lA59279r2zaH+4G1/97Za3PeprjmoEWFZiQzE8/9Wje7Lt9sK1+rSRV1UNdURL0FGwWY2EtEuf/ze2Sjjftf+2iomBpXMUOigWPFze4nWDwEGAF+K5PqM4qQ4ohKcqag0EmyeukYE1MdQ6tF4lYTlqLreZ4Cc/ePy9+zl9ttMHv6urnp7/Xzc9XtNroZxKZi6oJpfJuwJxJf2PnBBSNDpA5N1W0mB34pEwvV",
+    "0dp2FJaQlZKKEmqbwAAI7+GVdaSqOoBqyarexQ2vR6u1HS3OdgN+gB+U8/lFBuvi5ennp10aBH/o9xSMo7OzHieHfbqL+b3u74gG/05tmjUq5e8ggIybn6OXn5cuf736w6TNrX1joBE5o5hDIqMgKUwra5BqhCZYdUpKHPU3Y65xD1+v7EnFE2By7mYAOV5p7NdSZ+PnrGYDGFjQl+D2HLeMO2Dqzjhot0sczQU/IW+Z4vfGX2DOyAs96C2EtmzZMgwMEACS2s8K4DXhxmST6lN4gVBmzq9FRDbTFkIbbz0dRY+z2cy3aNfnuYTHNgDN/hHY4SA1g0ATMPIqx4MvuUwTMyeOQ0retoWyI+dUzsFvWJxhnHXMtlH/cRbbjuu2cbpS44Zxuxbe+xUZ",
+    "NfslRLHBfR07GI6Kt9KV6qw7XNBBwqcrfJHbTHQ="
+]
+const EPC_GATES: [str; 6] = [
+    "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"
+]
+const EPC_LANDS: [str; 4] = [
+    "KLUv/WQADYUcABaznkWw3qg1MPayfN8MaBjQljcPTtYu+UfGJfu6PmS1QOUd2LbfJV7eSYz8ns4GUZcMNvINiR9IhqtO9RPQ8PakBszINru3TAGKAJ0AlgA+3GrxNHGr/0etb6zJPjlpGS35wQbDmhs10Jz4Z0T4ILobDzZDaIT/fwMv/49Awf9DPl8Awx9+7JQgov7flr70JluVm3DvFN3/YEo32lg/6BtRNANqz9OUWYvSZOdc730gepjhOJzejaUptPPdZKMG72+69yaVPufwr59W3aTDLfwlwJEgXl5UqgSq9/Ex+ENd3+Z4I2pLE6eqi0/myYUcQGo+0GiSusCi5frjSFB0QIWRAkC8oR1JOi9clSFdbEAowQATY3INj+pfYrH+mvbInhUh",
+    "olZXmjdxZ6ap+QP73QwuEe/1IeVPtVI8k0zJnmmzQ+VIQvZOGpSkXl+XpUcRkbNCCRgSkZgzPDE2uH5KTPjB+oMgHHR48f/1h13LMUeiac6WM3sGX+uCEAqMiqBAVm5K2hTVGwEBKV7gGJPiloHd654ONVuIdmf2Vs/C9PtlmJDIjIKE4ND+v/YwAKT3g7d+0O7GW+neLUdXIlWZX4CUR6Jnapq0+oBBV9C9KKQXAAKIESZV/yTRXM9quKm1KAw+1NKw/9dDOV/Hlfpv+8OjtJQSWdxrnp+rVhQnUj/CzKon9diKH/U5Cj6/tw34151f53/9Ob/rb/2sH+e/+Ve/CvWfftNf+sMf/Gvq5+lJH9+Nbk5bqHbsh4Wwc9+47eXktE0lpL+Ct36wuIdn",
+    "4+bwpt/1VtM9+0ZP5z1bPN3cXMQ3fKXZouZu5UNHVIisieKPzLYQWYanMbGFywF5oJEwaCAzIjIByUhSmKQDkGhkRsrmUHTS1Py1HVEPlCpTAWRBmX/n7GVJOS5rJqYBBGLAMNjVmBbAfZC4vLWQrNjHW1cNchkjmKh5qhOwMiUAiYHlBpUjIE6PAPAorxMUsfyyITBxDLfPFhVlOIsI7IefkPkZkWheTVkiWIaQOVgsU8QxMCWLGySrcZMjbAgBUXtdB4iW4pbrawlB9vFchaH2KvAkKJ0Z2ofBd5C2MARzVtzuIYOMFERQNzzBbGvTd7uME2xChS/j/GH2Jqci9nHGEEDncRLIvkNDvtDrvQ0wKiSTAFEvHoouS54XWx7axvTB56O+114BTh+L",
+    "Akqwag5mSxsosnC1UtdPR3EYWO8AGSD5K10="
+]
+
+fn epc_sample(parts: [str]) -> Vec<u8> {
+    let text = ""
+    for p in parts { text.push(p) }
+    let packed = std.enc.base64_decode_vec(text, std.enc.Base64.Standard) catch { _ => return [] }
+    std.compress.zstd.decompress(packed, 100000) catch { _ => [] }
+}
+
+test "components of Easy-PC get their symbols from the library beside them" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.create_dir("/lib")?
+        let data = epc_sample(EPC_PARTS)
+        assert is_easypc_library(data, false) && !is_easypc_library(data, true)
+        let talk = LibraryTalk {}
+        // Without that library there is none.
+        let why = ""
+        let none: Vec<(str, str)> = read_easypc_symbols(data.clone(), "/lib/20.cml", mut talk) catch { Broken { what } => { why = what.clone(); let no: Vec<(str, str)> = []; no } }
+        assert none.is_empty()
+        assert why == "Component 'é µ': gate 1 symbol library 'syms0.ssl' not found beside '20.cml'." && talk.lines == [(why, 1)]
+        // Its name may have other capitals.
+        std.sys.Fs.write("/lib/SYMS0.ssl", epc_sample(EPC_GATES))?
+        talk.lines = []
+        let all = read_easypc_symbols(move data, "/lib/20.cml", mut talk)?
+        assert talk.lines.len() == 1 && talk.lines[0].0.ends_with("lists duplicate item 'R0603' as 'R0603 (2)'.")
+        assert all[0].0 == "é µ" && all.any({ x => x.0 == "ITEM 0" })
+        let found = false
+        for s in all {
+            if s.0 != "é µ" { continue }
+            found = true
+            let t = kicad_sexpr.tree(s.1)?
+            assert t.head() == "symbol" && s.1.contains("(property \"Footprint\" \"parts:SO-8\"") && s.1.contains("(property \"ki_fp_filters\" \"parts:SO-8\"")
+            assert s.1.contains("(property \"Reference\" \"IC?\"") && s.1.contains("(property \"Tolerance\" \"10k\"") && s.1.contains("(name \"~{Q}\"")
+        }
+        assert found
+    }
+}
+
+test "footprints of an Easy-PC library" {
+    let data = epc_sample(EPC_LANDS)
+    assert is_easypc_library(data, true) && !is_easypc_library(data, false)
+    let out: Vec<Item> = []
+    read_easypc_footprints(data.clone(), "a.psl", mut out, plain_pens())?
+    assert out.len() == 1 && out[0].name == "ITEM 0"
+    let t = out[0].text.clone()
+    assert t.contains("(pad \"1\" np_thru_hole oval") && t.contains("(at -5.08 2.54 33.333)") && t.contains("(size 0.6 3.0001)")
+    assert t.contains("(pad \"2\" thru_hole roundrect") && t.contains("(roundrect_rratio 0.098421322)") && t.contains("(layers \"B.Mask\")")
+    let talk = LibraryTalk {}
+    let why = ""
+    provide { std.sys.MemFs() } { let none: Vec<(str, str)> = read_easypc_symbols(move data, "a.psl", mut talk) catch { Broken { what } => { why = what.clone(); let no: Vec<(str, str)> = []; no } }; assert none.is_empty() }
+    assert why == "'a.psl' is not an Easy-PC symbol or component library"
+}

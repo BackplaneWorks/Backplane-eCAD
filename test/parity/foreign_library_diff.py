@@ -93,6 +93,9 @@ def one(job):
             home.mkdir()
             src = home / lib.name
             (shutil.copytree if lib.is_dir() else shutil.copy)(lib, src)
+            # A component of Easy-PC's has its symbols in libraries beside it.
+            for p in lib.parent.iterdir() if lib.suffix.lower() == ".cml" else ():
+                if p.is_file() and p != lib: shutil.copy(p, home)
             if ordered and name == "a":
                 src.write_bytes(ordered)
             out = home / ("out.kicad_sym" if kind == "sym" else "out.pretty")
@@ -113,6 +116,13 @@ def one(job):
         return job, "same", f"exit {a[0]}, {len(a[3])} files" + (", copper layers put in order for KiCad" if ordered else "")
     if crashed(a[0]) and b[0] in (0, 2) and "unsupported" not in b[2] and "bridge" not in b[2].lower():
         reason = f"signal {-a[0]}" if a[0] < 0 else "access violation (0xC0000005)"
+        if lib.suffix.lower() == ".psl":
+            # KiCad frees every footprint of Easy-PC's twice, the second time when all are written: those must be equal.
+            bad = [k for k in a[3] if a[3][k] != b[3].get(k)]
+            if not bad: return job, "crash", f"KiCad ends with {reason}, its {len(a[3])} files are like ours, of {len(b[3])}"
+            why = f"{len(bad)} of {len(a[3])} files, KiCad ends with {reason}"
+            if os.environ.get("SHOW"): why += "\n" + "\n".join(itertools_head(difflib.unified_diff(a[3][bad[0]].splitlines(), b[3].get(bad[0], "").splitlines(), "KiCad", "ours", lineterm="", n=2)))
+            return job, "differs", why
         return job, "crash", f"KiCad ends with {reason}, ours with exit {b[0]}"
     if "unsupported" in b[2] or "bridge" in b[2].lower():
         return job, "refused", f"KiCad exit {a[0]}, {sum(map(len, a[3].values()))} bytes in {len(a[3])} files; ours: {b[2].strip()[:160]}"

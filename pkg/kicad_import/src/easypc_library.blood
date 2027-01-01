@@ -1,0 +1,356 @@
+namespace kicad_import
+
+// Libraries of Easy-PC and DesignSpark: footprints (.psl), symbols (.ssl), and components (.cml) that name both. Each item is
+// a stream of its own in a compound file, and a component a folder with its schematic half and a stream for each package.
+
+/// What stands for letters that the names in such a file cannot have, from 6 on.
+const EPC_HIDDEN: str = "#!\\/:*?\"<>|"
+
+struct EpcItems {
+    box: EpcBox
+    path: str
+    /// Counted in `EPC_FILE_KINDS`.
+    kind: u64
+    product: i64
+    /// Number and kind in the file, by the names that KiCad gives them.
+    entries: Vec<(u64, u64)> = []
+    names: Vec<str> = []
+    told: Vec<str> = []
+}
+
+/// One stream of an item: what it holds, its first object, and its name.
+struct EpcLoaded { e: Epc, first: u64, name: str }
+
+fn epc_item_name(wide: [u8]) -> str fails { Broken } {
+    let plain = true
+    for k in 0..wide.len() / 2 { let u = little(wide, 2 * k, 2); if u >= 0xd800 && u < 0xe000 { plain = false } }
+    if !plain { fail unread("an item in it has a name with letters beyond the first 65536") }
+    let out = std.bytes.Bytes.with_capacity(wide.len())
+    for k in 0..wide.len() / 2 {
+        let u = little(wide, 2 * k, 2)
+        if u >= 6 && u <= 0x10 { out.push_byte(EPC_HIDDEN.byte(u - 6)) } else { put_letter(mut out, u) }
+    }
+    out.into_str_lossy()
+}
+
+/// Whether the file is a library of Easy-PC's that holds footprints, or else one that holds symbols or components.
+pub fn is_easypc_library(data: [u8], footprints: bool) -> bool {
+    let kind = epc_kind_of(data)
+    if footprints { kind == 2 } else { kind == 3 || kind == 4 }
+}
+
+/// KiCad reads a whole number and then another over it, of which there may be less.
+fn EpcBox.product(b: EpcBox) -> i64 fails { Broken } {
+    let k = b.find("\u{5}LibFormat") ?? return 1
+    let raw = b.read(k)?
+    if raw.len() < 4 { return 1 }
+    let bytes: Vec<u8> = raw[0..4].to_vec()
+    for i in 0..std.num.min(raw.len() - 4, 4) { bytes[i] = raw[4 + i] }
+    let n = little(bytes, 0, 4).to_i64()
+    if n == 0 { 1 } else if n >= 0x80000000 { n - 0x100000000 } else { n }
+}
+
+fn epc_items(move data: Vec<u8>, path: str) -> EpcItems fails { Broken } {
+    let box = epc_open(move data)?
+    let kind = box.kind()?
+    if kind < 2 { fail broken("'$path' is a ${EPC_FILE_KINDS[kind]}, not a library.") }
+    let product = box.product()?
+    let l = EpcItems { box, path: path.clone(), kind, product }
+    let own: Vec<str> = []
+    for x in l.box.top {
+        if x.2.len() >= 2 && little(x.2, 0, 2) == 5 { continue }
+        let name = epc_item_name(x.2)?
+        if if kind == 4 { x.1 != 1 && x.1 != 5 } else { x.1 != 2 } { fail broken("Library '$path' holds '${epc_said(name)}', which is not an item.") }
+        l.entries.push((x.0, x.1))
+        own.push(name)
+    }
+    let taken: Set<str> = Set.new()
+    let first: Set<str> = Set.new()
+    for name in own { first.insert(name.clone()) }
+    for name in own {
+        let as = name.clone()
+        let n: u64 = 2
+        while taken.contains(as) || (n > 2 && first.contains(as)) { as = "${epc_said(name)} ($n)"; n += 1 }
+        if n > 2 { l.told.push("Library '$path' lists duplicate item '${epc_said(name)}' as '$as'.") }
+        taken.insert(as.clone())
+        l.names.push(as)
+    }
+    l
+}
+
+fn EpcItems.at(l: EpcItems, name: str) -> Option<u64> {
+    for k in 0..l.names.len() { if l.names[k] == name { return .Some(k) } }
+    .None
+}
+
+fn EpcItems.load(l: EpcItems, k: u64) -> Vec<EpcLoaded> fails { Broken } {
+    let out: Vec<EpcLoaded> = []
+    if l.kind != 4 {
+        let (e, first) = read_epc_item(l.box.stream(l.entries[k].0, l.entries[k].1)?, l.product)?
+        out.push(EpcLoaded { e, first, name: l.names[k].clone() })
+        return out
+    }
+    let streams: Vec<(u64, u64, Vec<u8>)> = []
+    let all = l.box.inner.lookup(l.entries[k].0) ?? []
+    let half = NO_ENTRY
+    for i in 0..all.len() { if half == NO_ENTRY && narrow_wide(all[i].2) == "[ScmComponent]" { half = i } }
+    if half == NO_ENTRY { fail broken("Component '${epc_said(l.names[k])}' has no [ScmComponent] stream.") }
+    streams.push(all[half].clone())
+    for i in 0..all.len() { if i != half { streams.push(all[i].clone()) } }
+    for s in streams {
+        let (e, first) = read_epc_item(l.box.stream(s.0, s.1)?, l.product)?
+        out.push(EpcLoaded { e, first, name: epc_item_name(s.2)? })
+    }
+    out
+}
+
+/// A name of plain letters, or nothing.
+fn narrow_wide(wide: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(wide.len())
+    for k in 0..wide.len() / 2 { let u = little(wide, 2 * k, 2); if u == 0 || u > 126 { return "" }; put_letter(mut out, u) }
+    out.into_str_lossy()
+}
+
+/// The items as KiCad asks for them: by a name in which some letters are written out, and then read back.
+fn EpcItems.asked(l: EpcItems) -> Vec<(str, Option<u64>)> {
+    let out: Vec<(str, Option<u64>)> = []
+    for name in l.names { let as = epc_library_name(name); out.push((as.clone(), l.at(eeschema.erc.unescape(as)))) }
+    out
+}
+
+// ---- footprints
+
+/// Adds the footprints of a library to `out`. Those before one that cannot be read stay.
+pub fn read_easypc_footprints(move data: Vec<u8>, path: str, mut out: Vec<Item>, pens: Pens) fails { Broken } {
+    let l = epc_items(move data, path)?
+    if l.kind != 2 { fail broken("'$path' is not an Easy-PC PCB symbol library") }
+    for (as, at) in l.asked() {
+        let k = at ?? fail unread("an item in it has a name that KiCad does not find again")
+        let all = l.load(k)?
+        if all.is_empty() || !all[0].e.is(all[0].first, "CSymbol") { fail broken("Easy-PC library item '${epc_said(l.names[k])}' in '$path' is not a symbol") }
+        let e = all[0].e.clone()
+        // The layers it uses, in the order the file comes to them, stand for the stack.
+        let layers: Vec<u64> = []
+        for i in 1..e.all.len() { if e.is_layer(i) { layers.push(i) } }
+        e.top.layers = e.made("CDesignList", 0)
+        e.all[e.top.layers].list = layers
+        let o = EpcBoard { e, b: Board.new(), font: pens.font.clone(), frame: EpcFrame { x: 0, y: 0 }, to: Map.new(), nets: Map.new(), made: Map.new() }
+        o.set_layers(false)
+        o.b = library_board()
+        let known = EpcPads { at: Map.new() }
+        let f = o.footprint(all[0].first, 0, mut known)?
+        let item = o.b.library_item(f, epc_said(as), pt(0, 0), [], true)
+        out.push(Item { name: item.name.clone(), text: epc_to_zero(item.text) })
+    }
+}
+
+// ---- symbols
+
+/// The symbols of a library by name, in the order of the file.
+pub fn read_easypc_symbols(move data: Vec<u8>, path: str, mut talk: LibraryTalk) -> Vec<(str, str)> needs { std.sys.Fs } fails { Broken } {
+    let l = epc_items(move data, path)?
+    for t in l.told { talk.lines.push((t.clone(), 1)) }
+    let out: Vec<(str, str)> = []
+    let gates = EpcGates { files: Map.new(), all: [] }
+    for (as, at) in l.asked() {
+        // KiCad leaves out one that it does not find again by its name.
+        let k = at ?? continue
+        let name = epc_said(as)
+        if l.kind == 4 { out.push((name.clone(), l.component(k, name, mut gates, mut talk)?)); continue }
+        if l.kind != 3 { fail broken("'$path' is not an Easy-PC symbol or component library") }
+        let all = l.load(k)?
+        if all.is_empty() || !all[0].e.is(all[0].first, "CSymbol") { fail broken("Easy-PC library item '${epc_said(l.names[k])}' in '$path' is not a symbol") }
+        out.push((name.clone(), all[0].e.lone_symbol(all[0].first, name)?))
+    }
+    for i in 0..out.len() { out[i].1 = epc_to_zero(out[i].1) }
+    out
+}
+
+/// In a file of KiCad's a word ends at its first zero.
+fn epc_to_zero(text: str) -> str {
+    if !text.contains("\0") { return text.clone() }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let (within, lost): (bool, bool) = (false, false)
+    let k: u64 = 0
+    while k < text.len() {
+        let c = text.byte(k)
+        k += 1
+        if within && c == '\\' && k < text.len() {
+            if !lost { out.push_byte(c); out.push_byte(text.byte(k)) }
+            k += 1
+            continue
+        }
+        if c == '"' { within = !within; lost = false }
+        if c == 0 { lost = within; continue }
+        if !lost { out.push_byte(c) }
+    }
+    out.into_str_lossy()
+}
+
+fn epc_fields(reference: str, value: str, footprint: str, about: str) -> Vec<EpcField> {
+    let out: Vec<EpcField> = []
+    for (name, text, shown) in [("Reference", reference.clone(), true), ("Value", value.clone(), true), ("Footprint", footprint.clone(), false), ("Datasheet", "", false), ("Description", about.clone(), false)] {
+        out.push(EpcField { name: name.clone(), text: text.clone(), shown })
+    }
+    out
+}
+
+/// A symbol without a component: its pins have the numbers of its pads.
+fn Epc.lone_symbol(e: Epc, sym: u64, name: str) -> str fails { Broken } {
+    let l = EpcPart { fields: epc_fields("", epc_marked(e.all[sym].name), "", "") }
+    e.library_fields(sym, mut l.fields, [], [])?
+    let pins: Vec<(EpcTerminal, str)> = []
+    for p in e.of(e.all[sym].pads, "CFreePad") { let n = "${e.all[p].n}"; pins.push((EpcTerminal { number: n.clone(), display: n }, "")) }
+    e.gate(sym, 1, mut l, pins)?
+    e.pin_texts(sym, 1, mut l, pins)?
+    l.text(name, false, 1)
+}
+
+/// The names and numbers of pins, which stand where the symbol has them.
+fn Epc.pin_texts(e: Epc, sym: u64, unit: u64, mut to: EpcPart, pins: [(EpcTerminal, str)]) fails { Broken } {
+    let (ox, oy) = (e.all[sym].x, e.all[sym].y)
+    let k: u64 = 0
+    for p in e.of(e.all[sym].pads, "CFreePad") {
+        let (number, name) = (pins[k].0.display.clone(), pins[k].1.clone())
+        k += 1
+        let all: Vec<(u64, str)> = []
+        for v in e.of(e.all[p].places, "CValuePosition") {
+            if !e.all[v].shown { continue }
+            if e.all[v].types & EPC_SHOWS_PIN != 0 { all.push((v, name.clone())) } else if e.all[v].types & EPC_SHOWS_NUMBER != 0 { all.push((v, number.clone())) }
+        }
+        for (v, text) in [(e.all[p].label, name), (e.all[p].texts, number)] {
+            if (e.is(v, "CPinName") || e.is(v, "CPinNumber")) && e.all[v].shown { all.push((v, text.clone())) }
+        }
+        for (v, text) in all { if !text.is_empty() { to.drawn.push((unit, e.words_at(text, e.place(v), ox, oy, false, true)?)) } }
+    }
+}
+
+// ---- components
+
+/// Libraries with the symbols of gates, by path.
+struct EpcGates { files: Map<str, u64>, all: Vec<EpcItems> }
+
+/// The last name of a path as Windows writes it.
+fn epc_windows_leaf(s: str) -> str {
+    let from: u64 = 0
+    for k in 0..s.len() { if s.byte(k) == '\\' || s.byte(k) == '/' || (s.byte(k) == ':' && from == 0) { from = k + 1 } }
+    s[from..s.len()].clone()
+}
+
+/// The symbol of gate `n`, or why there is none.
+fn EpcItems.gate_symbol(l: EpcItems, name: str, n: u64, gate: EpcItem, mut gates: EpcGates, mut talk: LibraryTalk) -> EpcLoaded needs { std.sys.Fs } fails { Broken } {
+    let leaf = leaf_of(l.path)
+    let folder = l.path[0..l.path.len() - leaf.len()].clone()
+    let file = epc_windows_leaf(gate.more)
+    let said = epc_said(file)
+    let (part, wanted) = (epc_said(name), epc_said(gate.name))
+    let f = epc_file(if folder.len() > 1 { folder[0..folder.len() - 1].clone() } else { folder }, file)
+    let data = f.data ?? fail broken("Component '$part': gate $n symbol library '$said' not found beside '$leaf'.")
+    let at: u64 = 0
+    if gates.files.lookup(f.path) is .Some(k) { at = k } else {
+        let read = epc_items(data, f.path) catch { Broken { what } => fail epc_unloaded(part, n, wanted, said, what) }
+        for t in read.told { talk.lines.push((t.clone(), 1)) }
+        at = gates.all.len()
+        gates.files.insert(f.path.clone(), at)
+        gates.all.push(read)
+    }
+    let k = gates.all[at].at(gate.name) ?? fail epc_unloaded(part, n, wanted, said, "Library '${f.path}' has no item '$wanted'.")
+    let all = gates.all[at].load(k) catch { Broken { what } => fail epc_unloaded(part, n, wanted, said, what) }
+    if all.is_empty() || !all[0].e.is(all[0].first, "CSymbol") { fail broken("Component '$part': gate $n item '$wanted' in '$said' is not a symbol.") }
+    all[0].clone()
+}
+
+fn epc_unloaded(part: str, n: u64, wanted: str, file: str, what: str) -> Broken {
+    if what.contains("\0") { return Broken { what: what.clone() } }
+    broken("Component '$part': gate $n symbol '$wanted' could not be loaded from '$file' ($what).")
+}
+
+/// Whether every package gives every pin of every gate the same number.
+fn epc_agree(half: EpcLoaded, packages: [EpcLoaded]) -> bool {
+    let gates = half.e.of(half.e.all[half.first].pads, "CGate")
+    for g in 0..gates.len() {
+        for t in 0..half.e.all[gates[g]].words.len() {
+            let first = packages[0].e.terminal(packages[0].first, g.to_i64(), t.to_i64())
+            for p in packages { let x = p.e.terminal(p.first, g.to_i64(), t.to_i64()); if x.mapped != first.mapped || x.number != first.number { return false } }
+        }
+    }
+    true
+}
+
+fn EpcItems.component(l: EpcItems, k: u64, name: str, mut gates: EpcGates, mut talk: LibraryTalk) -> str needs { std.sys.Fs } fails { Broken } {
+    let called = epc_said(l.names[k])
+    let all = l.load(k)?
+    let found = NO_ENTRY
+    for i in 0..all.len() { if all[i].e.is(all[i].first, "CScmComponent") { found = i } }
+    if found == NO_ENTRY { fail broken("Easy-PC component '$called' in '${l.path}' has no schematic part") }
+    let half = all[found].clone()
+    let scm = half.e.all[half.first].clone()
+    let packages: Vec<EpcLoaded> = []
+    let filters: Vec<str> = []
+    let chosen = NO_ENTRY
+    let footprint = ""
+    for p in all {
+        if !p.e.is(p.first, "CPcbComponent") { continue }
+        let own = p.e.all[p.first].clone()
+        let library = epc_stem(epc_windows_leaf(own.more))
+        let whole = if library.is_empty() { own.value.clone() } else { "$library:${own.value}" }
+        if p.name == scm.words[0] { chosen = packages.len(); footprint = whole.clone() }
+        filters.push(whole)
+        packages.push(p.clone())
+    }
+    if chosen == NO_ENTRY && !packages.is_empty() {
+        if epc_agree(half, packages) { chosen = 0 }
+        else { talk.lines.push(("Easy-PC component '$called' in '${l.path}' has no default package and its packages number the pins differently; its pins are left unnumbered.", 1)) }
+    }
+    let list = half.e.items(scm.pads)
+    let drawn: Vec<EpcLoaded> = []
+    for g in 0..list.len() {
+        if !half.e.is(list[g], "CGate") { fail broken("Easy-PC component '$called' in '${l.path}' has an empty gate slot") }
+        let one = l.gate_symbol(l.names[k], g + 1, half.e.all[list[g]], mut gates, mut talk) catch { Broken { what } => {
+            if !what.contains("\0") { talk.lines.push((what.clone(), 1)) }
+            fail Broken { what }
+        } }
+        drawn.push(one)
+    }
+    if !list.is_empty() && half.e.all[scm.pads].kin != EPC_ARRAY { fail broken("Easy-PC component '${epc_said(scm.name)}' has 0 gates but ${list.len()} gate symbols") }
+
+    let part = EpcPart { fields: epc_fields(scm.value, epc_marked(scm.name), footprint, epc_marked(scm.more)) }
+    let extra: Vec<EpcField> = []
+    let seen: Vec<bool> = []
+    if chosen != NO_ENTRY {
+        let b = packages[chosen].clone()
+        for a in b.e.of(b.e.all[b.first].attrs, "CAttribute") {
+            let label = b.e.all[a].label
+            if label == 0 || b.e.all[label].name.is_empty() { continue }
+            extra.push(EpcField { name: b.e.all[label].name.clone(), text: epc_marked(b.e.all[a].value), own: true })
+            seen.push(b.e.all[a].shown)
+        }
+    }
+    for g in 0..drawn.len() {
+        let (e, sym) = (drawn[g].e.clone(), drawn[g].first)
+        if g == 0 { e.library_fields(sym, mut part.fields, extra, seen)? }
+        let titles = half.e.all[list[g]].words.clone()
+        let pins: Vec<(EpcTerminal, str)> = []
+        for p in e.of(e.all[sym].pads, "CFreePad") {
+            let t = e.all[p].n - 1
+            let terminal = if chosen == NO_ENTRY { EpcTerminal {} } else { packages[chosen].e.terminal(packages[chosen].first, g.to_i64(), t) }
+            pins.push((terminal, if t >= 0 && t.to_u64() < titles.len() { titles[t.to_u64()].clone() } else { "" }))
+        }
+        e.gate(sym, g + 1, mut part, pins)?
+        e.pin_texts(sym, g + 1, mut part, pins)?
+    }
+    part.join_common()
+    part.filters = filters
+    part.text(name, false, std.num.max(drawn.len(), 1))
+}
+
+test "a word of an Easy-PC library ends at its first zero" {
+    assert epc_to_zero("(a \"x\0y\\\"z\" \"b\\\\\" \"\0\" 1)") == "(a \"x\" \"b\\\\\" \"\" 1)"
+    assert epc_to_zero("(a \"b\")") == "(a \"b\")"
+}
+
+test "names of Easy-PC items" {
+    let wide: [u8; 8] = [65, 0, 9, 0, 66, 0, 16, 0]
+    assert epc_item_name(wide)? == "A/B|"
+    assert epc_windows_leaf("C:\\lib\\a.ssl") == "a.ssl" && epc_windows_leaf("D:x") == "x" && epc_windows_leaf("lib/") == ""
+}
