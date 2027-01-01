@@ -3631,12 +3631,36 @@ impl Tools {
         Some((*id, grip, at))
     }
 
+    /// Non-None when `Phase::Carry` is a pure rigid translation of `self.selection` that the GPU
+    /// can render via a 2-float uniform offset on the cached selection geometry instead of
+    /// cloning and shifting hundreds of thousands of `Item`s on the CPU every `mouse_move`.
+    pub fn gpu_carry_offset(&self) -> Option<XY> {
+        let Phase::Carry { from, to, drag, .. } = self.phase else {
+            return None;
+        };
+        if self.selection.is_empty()
+            || self.has_hold().is_some()
+            || self.twist.is_some()
+            || self.laid.is_some()
+            || self.is_spread()
+            || (drag && self.pulled.is_some())
+            || self.pulled.as_ref().is_some_and(|p| p.pins.is_some())
+        {
+            return None;
+        }
+        Some(sub(to, from))
+    }
     /// Preview for `Scene::overlay`. `scene` is for ghosts of what is being moved;
     /// `color` gives a layer's RRGGBBAA.
     pub fn preview(&self, scene: &Scene, px_per_mm: f64, color: &dyn Fn(&str) -> u32) -> Vec<Item> {
+        self.preview_scene(scene, px_per_mm, color, false)
+    }
+    /// Like `preview`, but when `gpu_carry` is true, omits the per-item CPU-shifted `Phase::Carry`
+    /// ghost because `canvas::paint` renders it via a zero-copy GPU translation offset instead.
+    pub fn preview_scene(&self, scene: &Scene, px_per_mm: f64, color: &dyn Fn(&str) -> u32, gpu_carry: bool) -> Vec<Item> {
         let mut out = self.tethers(scene, px_per_mm);
         out.extend(self.lit());
-        out.extend(self.sketch(scene, px_per_mm, color));
+        out.extend(self.sketch_scene(scene, px_per_mm, color, gpu_carry));
         out
     }
     /// A line from each selected text of a footprint to where the footprint stands, as in KiCad also from all those of a
@@ -3659,18 +3683,28 @@ impl Tools {
             Phase::Turning(turn) => super::library::spin(p, turn.pivot, turn.delta()),
             _ => p,
         };
-        let held = scene.held(&self.selection.iter().copied().collect());
+        let has_piece = self.selection.iter().any(|id| crate::engine::is_piece(*id));
+        let places: std::collections::HashSet<u32> = if has_piece {
+            scene.pieces.iter().filter(|p| self.selection.contains(&p.1)).map(|p| p.0).collect()
+        } else {
+            Default::default()
+        };
         let items = scene.items();
         scene.tethers.iter().filter_map(|t| {
             let (i, item) = (t.shape as usize, items.get(t.shape as usize)?);
-            if !held.has(i, item) || !scene.shows(i) {
+            let is_held = self.selection.contains(&item.id) || places.contains(&t.shape);
+            if !is_held || !scene.shows(i) {
                 return None;
             }
             let ends = [goes(item.id, t.text), if self.selection.contains(&item.id) { goes(item.id, t.home) } else { t.home }];
             (ends[0] != ends[1]).then(|| Item { id: 0, layer: i32::MAX, color: TETHER, shape: Shape::Line(ends[0], ends[1], 1. / px_per_mm.max(1e-6)) })
         }).collect()
     }
+    #[cfg(test)]
     fn sketch(&self, scene: &Scene, px_per_mm: f64, color: &dyn Fn(&str) -> u32) -> Vec<Item> {
+        self.sketch_scene(scene, px_per_mm, color, false)
+    }
+    fn sketch_scene(&self, scene: &Scene, px_per_mm: f64, color: &dyn Fn(&str) -> u32, gpu_carry: bool) -> Vec<Item> {
         let items = scene.items();
         let chosen = || scene.among(&self.selection.iter().copied().collect()).map(|(_, i)| i).collect::<Vec<_>>();
         const HINT: u32 = 0x8ab4f8ff;
@@ -3837,6 +3871,7 @@ impl Tools {
                             out.extend(own.map(|i| Item { id: 0, shape: shifted(&upright(&i.shape, pin.at, turn, pin.side.flat()), sub(at, pin.at)), color: (i.color & !0xff) | 0xb0, ..*i }));
                         }
                     }
+                    None if gpu_carry => {}
                     None => out.extend(self.held_shapes(chosen().into_iter(), d)),
                 }
                 // What comes along on the wires turns too, but does not change places.

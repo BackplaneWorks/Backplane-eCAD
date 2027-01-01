@@ -16,6 +16,7 @@ pub mod ui;
 pub mod viewer3d;
 
 // What a program that embeds the editor needs.
+pub use canvas::{LivePerfStats, live_perf_stats};
 pub use editors::keymap::Command;
 pub use editors::pane::{CanvasInputPrefs, KicadBloodPane, Options, PageWanted, ScrollAction};
 pub use editors::schematic_hierarchy::HierarchyAction;

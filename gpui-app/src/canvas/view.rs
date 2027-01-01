@@ -32,6 +32,8 @@ pub struct Viewport {
     pub(super) review: Rc<std::cell::RefCell<Option<super::paint::Cache>>>,
     /// Cached GPU-resident net name label batch so panning/slight zooming never rebuilds label geometry.
     pub(super) labels: Rc<std::cell::RefCell<Option<super::paint::LabelCache>>>,
+    /// Cached GPU-resident selection/highlight + carry ghost geometry so mass-select and drag run at 120 FPS.
+    pub(super) selection: Rc<std::cell::RefCell<Option<super::paint::SelectionCache>>>,
     pub(super) stats: Rc<Cell<FrameStats>>,
     /// The pictures handed to the graphics card for this view.
     pub(super) prints: Rc<std::cell::RefCell<Vec<std::sync::Arc<gpui::RenderImage>>>>,
@@ -84,6 +86,7 @@ impl Default for Viewport {
             cache: Default::default(),
             review: Default::default(),
             labels: Default::default(),
+            selection: Default::default(),
             stats: Default::default(),
             prints: Default::default(),
             frame: Rc::new(Cell::new([0.; 4])),

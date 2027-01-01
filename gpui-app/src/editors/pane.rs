@@ -1034,13 +1034,14 @@ fn within(scene: &Scene, area: Rect, touching: bool, pins: bool, allowed: &mut d
     let lines = pins && !touching;
     let mut parts: HashMap<u64, (u64, [Option<Rect>; 2])> = HashMap::new();
     let mut next = scene.pieces.iter().peekable();
+    let scene_boxes = scene.boxes();
     for (i, item) in scene.items().iter().enumerate() {
         while next.next_if(|p| (p.0 as usize) < i).is_some() {}
         let piece = next.peek().filter(|p| p.0 as usize == i).map(|p| p.1);
         if !scene.shows(i) {
             continue;
         }
-        let b = item.bounds();
+        let b = scene_boxes.get(i).copied().unwrap_or_else(|| item.bounds());
         let all = boxes.entry(item.id).or_default();
         grow(&mut all[1], b);
         match piece {
@@ -1060,8 +1061,9 @@ fn within(scene: &Scene, area: Rect, touching: bool, pins: bool, allowed: &mut d
     let [x, y, r, b] = area;
     let holds = |i: Option<Rect>| i.is_some_and(|i| if touching { i[0] <= r && i[2] >= x && i[1] <= b && i[3] >= y } else { i[0] >= x && i[1] >= y && i[2] <= r && i[3] <= b });
     let mut ids: Vec<u64> = boxes.into_iter().filter(|(id, [own, all])| holds(own.or(*all)) && allowed(*id)).map(|(id, _)| id).collect();
+    let id_set: HashSet<u64> = ids.iter().copied().collect();
     let (pads, parts): (Vec<_>, Vec<_>) = parts.into_iter().partition(|p| is_pad(p.0));
-    let texts: Vec<u64> = parts.into_iter().filter(|(id, (owner, [own, all]))| holds(own.or(*all)) && !ids.contains(owner) && allowed(*id)).map(|(id, _)| id).collect();
+    let texts: Vec<u64> = parts.into_iter().filter(|(id, (owner, [own, all]))| holds(own.or(*all)) && !id_set.contains(owner) && allowed(*id)).map(|(id, _)| id).collect();
     let (fields, texts): (Vec<u64>, Vec<u64>) = texts.into_iter().partition(|id| is_sheet_field(*id));
     ids.extend(fields);
     if !pins || ids.is_empty() {
@@ -1391,11 +1393,18 @@ impl Sheet {
     /// Where these items are, for keeping out of each other's way. A pour can span the board while
     /// others work inside it, so zones are guarded by id and add no area.
     fn bounds_of(&mut self, ids: &[u64]) -> Option<Rect> {
+        if ids.is_empty() {
+            return None;
+        }
+        if ids.len() > 512 {
+            return self.scene.bounds_of(ids);
+        }
         let ids: std::collections::HashSet<u64> = ids.iter().copied().filter(|&id| !self.zone(id)).collect();
         if ids.is_empty() {
             return None;
         }
-        self.scene.among(&ids).map(|(_, i)| i.bounds()).reduce(shared::union)
+        let scene_boxes = self.scene.boxes();
+        self.scene.among(&ids).map(|(idx, i)| scene_boxes.get(idx).copied().unwrap_or_else(|| i.bounds())).reduce(shared::union)
     }
     /// The items an edit changes and the area it covers.
     fn reach(&mut self, edit: &Edit) -> (Vec<u64>, Option<Rect>) {
@@ -1406,17 +1415,43 @@ impl Sheet {
     /// Tell the others what the person holds or is drawing.
     fn publish(&mut self) -> Option<String> {
         let editing = self.tools.busy() && !self.tools.selecting();
-        let ids: Vec<u64> = self.tools.selection.iter().copied().collect();
-        if (editing, &ids) != (self.held.0, &self.held.1) || self.stale {
+        let same_held = !self.stale
+            && self.held.0 == editing
+            && self.held.1.len() == self.tools.selection.len()
+            && self.held.1.iter().eq(self.tools.selection.iter());
+        if !same_held {
+            let ids: Vec<u64> = self.tools.selection.iter().copied().collect();
             self.held = (editing, ids.clone(), self.bounds_of(&ids));
         }
         let mut area = self.held.2;
         // What is being drawn, or where a carried part would land.
-        if editing && (area.is_some() || ids.is_empty()) {
-            area = self.scene.overlay.iter().map(|i| i.bounds()).reduce(shared::union).or(area);
+        if editing && (area.is_some() || self.held.1.is_empty()) {
+            if let Some(d) = self.scene.carry_offset {
+                if let Some([x0, y0, x1, y1]) = area {
+                    area = Some([x0 + d[0], y0 + d[1], x1 + d[0], y1 + d[1]]);
+                }
+            } else {
+                area = self.scene.overlay.iter().map(|i| i.bounds()).reduce(shared::union).or(area);
+            }
         }
-        let held = area.is_some() || !ids.is_empty();
-        let taken = self.shared.person(held.then(|| (area.unwrap_or(shared::NOWHERE), ids)), editing);
+        let held = area.is_some() || !self.held.1.is_empty();
+        // Fast path during active bulk drag when no remote actor holds a lease: update the
+        // human lease bbox in place without cloning tens of thousands of item IDs every frame.
+        let taken = if same_held
+            && editing
+            && held
+            && self.held.1.len() > 256
+            && self.shared.coedit.leases.len() <= 1
+            && let Some(hid) = self.shared.coedit.human_lease_id
+            && let Some(lease) = self.shared.coedit.leases.get_mut(&hid)
+        {
+            lease.bbox_mm = area.unwrap_or(shared::NOWHERE);
+            lease.updated_at = Instant::now();
+            vec![]
+        } else {
+            let ids = if held { self.held.1.clone() } else { Vec::new() };
+            self.shared.person(held.then(|| (area.unwrap_or(shared::NOWHERE), ids)), editing)
+        };
         let (also, refused) = self.mirror();
         if let Err(e) = refused {
             eprintln!("A region could not be claimed: {e}");
@@ -1429,6 +1464,11 @@ impl Sheet {
     /// Has what is dragged on a board follow the cursor.
     fn drag_along(&mut self) -> Result<(), String> {
         if let Some((ids, at, free)) = self.tools.to_hold() {
+            // Left-dragging a large marquee selection is a bulk move, never a parallel-track drag.
+            if !self.tools.drags() && ids.len() > 64 {
+                self.tools.take_hold(None);
+                return Ok(());
+            }
             let at = self.doc.grab_point(&ids, at, self.tools.began()).unwrap_or(at);
             self.tools.grab_at(at);
             let held = self.doc.hold_track(&ids, at, free, self.tools.alone);
@@ -1594,20 +1634,51 @@ impl Sheet {
         self.scene.guides.clear();
         self.light_drawn_nets()?;
         let (revision, far) = (self.doc.revision(), |a: XY, b: XY| (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2));
+        const MAX_DYNAMIC_RATSNEST_ITEMS: usize = 256;
         let carried_now = self.tools.carried();
-        let suppressed = dynamic_ratsnest_suppressed(&mut self.dynamic_ratsnest_hidden, carried_now);
+        let suppressed = dynamic_ratsnest_suppressed(&mut self.dynamic_ratsnest_hidden, carried_now)
+            || self.tools.selection.len() > MAX_DYNAMIC_RATSNEST_ITEMS;
         if carried_now.is_some() && !suppressed {
             if !self.carried.as_ref().is_some_and(|c| c.0 == revision && c.1.iter().eq(&self.tools.selection)) {
                 let ids: Vec<u64> = self.tools.selection.iter().copied().collect();
-                let loose = self.doc.loose(&ids)?;
+                let mut loose = self.doc.loose(&ids)?;
+                // Sort stationary endpoints by X once so per-mouse-move nearest lookup prunes via dx^2 >= best.
+                for l in &mut loose {
+                    l.there.sort_by(|a, b| a[0].total_cmp(&b[0]));
+                }
                 self.show_unrouted(loose.iter().flat_map(|l| &l.here).map(|p| p.map(f64::to_bits)).collect());
                 self.carried = Some((revision, ids, loose));
             }
             for l in self.carried.iter().flat_map(|c| &c.2).filter(|l| !self.hidden_nets.contains(&l.net)) {
-                // Which part a point belongs to is not known here, so there is no line while parts lie differently.
-                let here = l.here.iter().filter(|_| !self.tools.is_spread()).map(|p| self.tools.lands(*p));
-                let nearest = here.flat_map(|a| l.there.iter().map(move |&b| (far(a, b), [a, b]))).min_by(|a, b| a.0.total_cmp(&b.0));
-                self.scene.guides.extend(nearest.map(|n| n.1));
+                if self.tools.is_spread() || l.there.is_empty() {
+                    continue;
+                }
+                let mut best: Option<(f64, [XY; 2])> = None;
+                for &raw_a in &l.here {
+                    let a = self.tools.lands(raw_a);
+                    let mid = l.there.partition_point(|b| b[0] < a[0]);
+                    for &b in &l.there[mid..] {
+                        let dx = b[0] - a[0];
+                        if best.is_some_and(|(d2, _)| dx * dx >= d2) {
+                            break;
+                        }
+                        let d2 = far(a, b);
+                        if best.is_none_or(|(cur, _)| d2 < cur) {
+                            best = Some((d2, [a, b]));
+                        }
+                    }
+                    for &b in l.there[..mid].iter().rev() {
+                        let dx = a[0] - b[0];
+                        if best.is_some_and(|(d2, _)| dx * dx >= d2) {
+                            break;
+                        }
+                        let d2 = far(a, b);
+                        if best.is_none_or(|(cur, _)| d2 < cur) {
+                            best = Some((d2, [a, b]));
+                        }
+                    }
+                }
+                self.scene.guides.extend(best.map(|n| n.1));
             }
         } else if self.carried.take().is_some() {
             self.show_unrouted(Default::default());
@@ -1702,9 +1773,15 @@ impl Sheet {
         self.show_figure()?;
         self.show_ghost();
         let layers = &self.layers;
-        self.scene.selected = self.tools.selection.iter().chain(&self.bright).copied().collect();
+        let carry = self.tools.gpu_carry_offset();
+        self.scene.carry_offset = carry;
+        let same_sel = self.scene.selected.len() == self.tools.selection.len() + self.bright.len()
+            && self.tools.selection.iter().chain(&self.bright).all(|id| self.scene.selected.contains(id));
+        if !same_sel {
+            self.scene.selected = self.tools.selection.iter().chain(&self.bright).copied().collect();
+        }
         self.scene.overlay =
-            self.tools.preview(&self.scene, self.view.px_per_mm(), &|name| Self::color(layers, name));
+            self.tools.preview_scene(&self.scene, self.view.px_per_mm(), &|name| Self::color(layers, name), carry.is_some());
         self.scene.overlay.extend(self.sim_exclusions.items().iter().cloned());
         board_structure::overlay(self);
         let gap = 2. / self.view.px_per_mm();
@@ -4245,6 +4322,27 @@ impl KicadBloodPane {
                 }
             }
             if done {
+                let pure_geom = edits.iter().all(|e| {
+                    matches!(
+                        e,
+                        Edit::Move { .. }
+                            | Edit::MovePad { .. }
+                            | Edit::Drag { .. }
+                            | Edit::DragFree { .. }
+                            | Edit::DragTrack { .. }
+                            | Edit::Rotate { .. }
+                            | Edit::Flip { .. }
+                            | Edit::Mirrored { .. }
+                            | Edit::MirroredAbout { .. }
+                            | Edit::Delete { .. }
+                    )
+                });
+                if pure_geom && let Ok(sheet) = pane.sheet() {
+                    let p = sheet.doc.path().to_owned();
+                    let r = sheet.doc.revision();
+                    pane.sub_grid_cache.keep_empty(&p, r);
+                    pane.constraint_cache.keep_empty(&p, r);
+                }
                 if may_auto_constrain && !made.is_empty() {
                     pane.apply_auto_constraints_for_ids(&made);
                 } else if may_solve_constraints {
@@ -20905,5 +21003,206 @@ mod editor_for_tests {
         std::fs::create_dir(&blocking_dir).unwrap();
         let err_target = saved.write(&blocking_dir).unwrap_err();
         assert!(crate::editors::editing::said("Grid changed", Err(err_target)).contains("for now only:"));
+    }
+
+    #[test]
+    #[ignore = "real Blood library and KB_TEST_BOARD: marquee select, move, commit, and via drag timing"]
+    fn profile_mass_select_and_move() {
+        let src = std::path::PathBuf::from(std::env::var_os("KB_TEST_BOARD").unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let copy = dir.path().join(src.file_name().unwrap());
+        std::fs::copy(&src, &copy).unwrap();
+        if let Some(stem) = src.file_stem() {
+            for ext in ["kicad_pro", "kicad_dru"] {
+                let p = src.with_file_name(format!("{}.{ext}", stem.to_string_lossy()));
+                if p.exists() {
+                    let _ = std::fs::copy(&p, copy.with_extension(ext));
+                }
+            }
+        }
+
+        let t0 = std::time::Instant::now();
+        let mut sheet = Sheet::new(Sheet::load(&copy, Some([0., 0., 1400., 900.])).unwrap());
+        let frame = [0., 0., 1400., 900.];
+        sheet.view.measure(frame);
+        let bounds = sheet.scene.bounds();
+        eprintln!(
+            "LOAD: {:.1}ms | items={} bounds={bounds:?}",
+            t0.elapsed().as_secs_f64() * 1000.0,
+            sheet.scene.items().len()
+        );
+
+        let filter = ui::SelectionFilterState::default();
+        // 1. Marquee select entire board
+        let t_marquee = std::time::Instant::now();
+        let all_ids = {
+            let (_tools, mut pick) = sheet.picking(&filter);
+            pick.within(bounds, true)
+        };
+        let d_marquee = t_marquee.elapsed();
+        eprintln!("1. MARQUEE within(all): {:.1}ms -> {} ids", d_marquee.as_secs_f64() * 1000.0, all_ids.len());
+
+        // 2. Apply selection & measure show_tools + overlays
+        sheet.tools.choose(&all_ids);
+        let t_show_sel = std::time::Instant::now();
+        sheet.show_tools().unwrap();
+        let d_show_sel = t_show_sel.elapsed();
+        let t_over_sel = std::time::Instant::now();
+        let (sel_paths, sel_verts) = crate::canvas::profile_overlays(&sheet.scene, &sheet.view, frame);
+        let d_over_sel = t_over_sel.elapsed();
+        let t_pub_sel = std::time::Instant::now();
+        let _ = sheet.publish();
+        let d_pub_sel = t_pub_sel.elapsed();
+        eprintln!(
+            "2. SELECTED FRAME: show_tools={:.1}ms overlays={:.1}ms ({sel_paths}p, {sel_verts}v) publish={:.1}ms",
+            d_show_sel.as_secs_f64() * 1000.0,
+            d_over_sel.as_secs_f64() * 1000.0,
+            d_pub_sel.as_secs_f64() * 1000.0,
+        );
+
+        // 3. Start Move (M) on entire selection and move mouse by (5.0, 2.0) mm
+        let center = [(bounds[0] + bounds[2]) * 0.5, (bounds[1] + bounds[3]) * 0.5];
+        let t_pickup = std::time::Instant::now();
+        {
+            let (tools, mut pick) = sheet.picking(&filter);
+            tools.point(center);
+            tools.pick_up(false, false, &mut pick);
+        }
+        let d_pickup = t_pickup.elapsed();
+        let to = [center[0] + 5.0, center[1] + 2.0];
+        let t_move1 = std::time::Instant::now();
+        sheet.tools.moved_to(to, to, 0.1);
+        let d_moved_to = t_move1.elapsed();
+        let t_show_move1 = std::time::Instant::now();
+        sheet.show_tools().unwrap();
+        let d_show_move1 = t_show_move1.elapsed();
+        let t_pub_move1 = std::time::Instant::now();
+        let _ = sheet.publish();
+        let d_pub_move1 = t_pub_move1.elapsed();
+        let t_over_move1 = std::time::Instant::now();
+        let (mv_paths, mv_verts) = crate::canvas::profile_overlays(&sheet.scene, &sheet.view, frame);
+        let d_over_move1 = t_over_move1.elapsed();
+        eprintln!(
+            "3. MOVE ALL (1st mouse_move): pickup={:.1}ms moved_to={:.2}ms show_tools={:.1}ms (overlay_items={}) publish={:.1}ms overlays={:.1}ms ({mv_paths}p, {mv_verts}v)",
+            d_pickup.as_secs_f64() * 1000.0,
+            d_moved_to.as_secs_f64() * 1000.0,
+            d_show_move1.as_secs_f64() * 1000.0,
+            sheet.scene.overlay.len(),
+            d_pub_move1.as_secs_f64() * 1000.0,
+            d_over_move1.as_secs_f64() * 1000.0,
+        );
+        let to_next = [center[0] + 6.5, center[1] + 2.5];
+        let t_m2 = std::time::Instant::now();
+        sheet.tools.moved_to(to_next, to_next, 0.1);
+        sheet.show_tools().unwrap();
+        let d_show_m2 = t_m2.elapsed();
+        let t_p2 = std::time::Instant::now();
+        let _ = sheet.publish();
+        let d_pub_m2 = t_p2.elapsed();
+        let t_o2 = std::time::Instant::now();
+        let (mv2_paths, mv2_verts) = crate::canvas::profile_overlays(&sheet.scene, &sheet.view, frame);
+        let d_over_m2 = t_o2.elapsed();
+        eprintln!(
+            "3a. MOVE ALL (2nd mouse_move / steady 120Hz): show_tools={:.2}ms publish={:.2}ms overlays={:.2}ms ({mv2_paths}p, {mv2_verts}v)",
+            d_show_m2.as_secs_f64() * 1000.0,
+            d_pub_m2.as_secs_f64() * 1000.0,
+            d_over_m2.as_secs_f64() * 1000.0,
+        );
+
+        // 3b. Second mouse move with HALF the board selected (exercises loose() + show_guides!)
+        let half_ids: Vec<u64> = all_ids.iter().step_by(2).copied().collect();
+        sheet.tools.cancel();
+        sheet.tools.choose(&half_ids);
+        {
+            let (tools, mut pick) = sheet.picking(&filter);
+            tools.point(center);
+            tools.pick_up(false, false, &mut pick);
+        }
+        sheet.tools.moved_to(to, to, 0.1);
+        let t_half1 = std::time::Instant::now();
+        sheet.show_tools().unwrap();
+        let d_half1 = t_half1.elapsed();
+        let to2 = [center[0] + 6.0, center[1] + 2.5];
+        sheet.tools.moved_to(to2, to2, 0.1);
+        let t_half2 = std::time::Instant::now();
+        sheet.show_tools().unwrap();
+        let d_half2 = t_half2.elapsed();
+        eprintln!(
+            "3b. MOVE HALF ({} ids): 1st show_tools={:.1}ms 2nd show_tools={:.1}ms (guides={})",
+            half_ids.len(),
+            d_half1.as_secs_f64() * 1000.0,
+            d_half2.as_secs_f64() * 1000.0,
+            sheet.scene.guides.len(),
+        );
+
+        // 4. Single via drag (D) — find a signal via and a GND via
+        sheet.tools.cancel();
+        let mut sig_via = None;
+        let mut gnd_via = None;
+        for &id in &all_ids {
+            if let Ok((kind, locked)) = sheet.doc.kind(id) && kind == "via" && !locked {
+                if let Ok(props) = sheet.doc.properties_now(id, false) {
+                    let net = props.iter().find(|p| p.0 == "Net").map(|p| p.1.as_str()).unwrap_or("");
+                    let x = props.iter().find(|p| p.0 == "X").and_then(|p| p.1.parse::<f64>().ok());
+                    let y = props.iter().find(|p| p.0 == "Y").and_then(|p| p.1.parse::<f64>().ok());
+                    if let (Some(x), Some(y)) = (x, y) {
+                        if net == "GND" && gnd_via.is_none() {
+                            gnd_via = Some((id, [x, y], net.to_string()));
+                        } else if !net.is_empty() && net != "GND" && sig_via.is_none() {
+                            sig_via = Some((id, [x, y], net.to_string()));
+                        }
+                    }
+                }
+                if sig_via.is_some() && gnd_via.is_some() {
+                    break;
+                }
+            }
+        }
+        for (label, via) in [("SIG_VIA", sig_via), ("GND_VIA", gnd_via)] {
+            if let Some((id, at, net)) = via {
+                let t_hold = std::time::Instant::now();
+                let held = sheet.doc.hold_track(&[id], at, false, false).unwrap();
+                let d_hold = t_hold.elapsed();
+                if let Some(mut held) = held {
+                    let to_v = [at[0] + 0.15, at[1] + 0.15];
+                    held.went(to_v);
+                    let t_lead1 = std::time::Instant::now();
+                    let lead1 = sheet.doc.drag_lead(&held, to_v, crate::editors::tools::Way::Shove);
+                    let d_lead1 = t_lead1.elapsed();
+                    let to_v2 = [at[0] + 0.25, at[1] + 0.25];
+                    held.went(to_v2);
+                    let t_lead2 = std::time::Instant::now();
+                    let lead2 = sheet.doc.drag_lead(&held, to_v2, crate::editors::tools::Way::Shove);
+                    let d_lead2 = t_lead2.elapsed();
+                    eprintln!(
+                        "4. {label} ({net}): hold_track={:.1}ms lead1={:.1}ms (ok={} clear={}) lead2={:.1}ms (ok={} clear={})",
+                        d_hold.as_secs_f64() * 1000.0,
+                        d_lead1.as_secs_f64() * 1000.0,
+                        lead1.is_ok(),
+                        lead1.as_ref().is_ok_and(|l| l.clear),
+                        d_lead2.as_secs_f64() * 1000.0,
+                        lead2.is_ok(),
+                        lead2.as_ref().is_ok_and(|l| l.clear),
+                    );
+                } else {
+                    eprintln!("4. {label} ({net}): hold_track={:.1}ms -> None", d_hold.as_secs_f64() * 1000.0);
+                }
+            }
+        }
+
+        // 5. Commit Edit::Move of ALL selected items by (5.0, 2.0) mm
+        let t_apply = std::time::Instant::now();
+        let res = sheet.doc.apply(&Edit::Move { ids: all_ids.clone(), delta: [5.0, 2.0] });
+        let d_apply = t_apply.elapsed();
+        let t_refresh = std::time::Instant::now();
+        sheet.refresh().unwrap();
+        let d_refresh = t_refresh.elapsed();
+        eprintln!(
+            "5. COMMIT Edit::Move(all {} ids): doc.apply={:.1}ms (ok={}) sheet.refresh={:.1}ms",
+            all_ids.len(),
+            d_apply.as_secs_f64() * 1000.0,
+            res.is_ok(),
+            d_refresh.as_secs_f64() * 1000.0,
+        );
     }
 }

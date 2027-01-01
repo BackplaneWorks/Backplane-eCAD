@@ -2435,10 +2435,11 @@ impl super::KicadBloodPane {
             *sheet.tools.mode(),
             super::super::tools::Mode::Select | super::super::tools::Mode::ZoomArea
         );
+        const MAX_SNAP_SELECTION: usize = 256;
         let moving =
             (sheet.tools.carried().is_some() || sheet.tools.drags()) && !sheet.tools.selection.is_empty();
-        if !drawing_or_placing && !moving {
-            // Still honour GridSnapMode::Never when not drawing/moving.
+        if !drawing_or_placing && (!moving || sheet.tools.selection.len() > MAX_SNAP_SELECTION) {
+            // Still honour GridSnapMode::Never when not drawing/moving or during bulk board moves.
             if !ctrl_held && self.snapping_prefs.grid_snap == GridSnapMode::Never {
                 *at = raw;
             }
@@ -2452,7 +2453,7 @@ impl super::KicadBloodPane {
         let routing = sheet.tools.routing();
         let active_layer = is_pcb.then(|| sheet.tools.layer.clone());
 
-        let mut skip_uuids = HashSet::new();
+        let skip_uuids = HashSet::new();
         let mut skip_ids = HashSet::new();
         let mut ctx = SnapSourceContext {
             profile: if moving {
@@ -2467,11 +2468,6 @@ impl super::KicadBloodPane {
             let sel: Vec<u64> = sheet.tools.selection.iter().copied().collect();
             for &id in &sel {
                 skip_ids.insert(id);
-                if let Ok(u) = sheet.doc.uuid(id) {
-                    if !u.is_empty() {
-                        skip_uuids.insert(u);
-                    }
-                }
             }
             if let Some(b) = sheet.scene.bounds_of(&sel) {
                 ctx.moving_bounds = Some(Box2I::new(

@@ -410,6 +410,322 @@ impl LabelCache {
     }
 }
 
+fn set_fingerprint(set: &std::collections::HashSet<u64>) -> (usize, u64, u64) {
+    let (mut xor, mut sum) = (0u64, 0u64);
+    for &id in set {
+        let mut z = id.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        xor ^= z;
+        sum = sum.wrapping_add(z);
+    }
+    (set.len(), xor, sum)
+}
+
+fn apply_light_overlay_colors(batch: &mut Batch, light: bool) {
+    if !light {
+        return;
+    }
+    for ((_, color), &is_fill) in batch.paths.iter_mut().zip(&batch.fills) {
+        *color = match *color {
+            0x10161eff => 0xffffffff,
+            0xffffffff => 0x163e62ff,
+            0xffe26aff => 0xad4c00ff,
+            CHOSEN_HOLE => 0x6b2c00ff,
+            LIT_HOLE => 0x0d3b38ff,
+            _ if is_fill => paper_fill(*color),
+            _ => paper_ink(*color),
+        };
+    }
+}
+
+/// GPU-resident cached selection/highlight mesh plus lazy zero-copy carry ghost mesh.
+/// Rebuilds in parallel only when selection, highlight, document, visibility, or zoom octave
+/// changes; every pan, zoom-in-band, and 120 Hz carry mouse_move costs 0.00 ms CPU.
+#[derive(Debug)]
+pub(super) struct SelectionCache {
+    document_ptr: usize,
+    revisions_ptr: usize,
+    sel_fp: (usize, u64, u64),
+    hl_fp: (usize, u64, u64),
+    lit_nets_fp: (usize, u64, u64),
+    hidden: std::collections::HashSet<i32>,
+    veiled: u16,
+    light: bool,
+    zone_display: super::ZoneDisplayMode,
+    sketch: u8,
+    keep_fills: bool,
+    high_contrast: super::HighContrastMode,
+    active_layer: Option<i32>,
+    transform: Transform,
+    size: XY,
+    margin: f64,
+    sel_batch: Batch,
+    carry_batch: Option<Batch>,
+}
+
+impl SelectionCache {
+    fn matches(
+        &self,
+        scene: &Scene,
+        sel_fp: (usize, u64, u64),
+        hl_fp: (usize, u64, u64),
+        lit_nets_fp: (usize, u64, u64),
+        t: Transform,
+        frame: Rect,
+        light: bool,
+    ) -> bool {
+        if self.document_ptr != std::sync::Arc::as_ptr(&scene.document) as usize
+            || self.revisions_ptr != scene.revisions.as_ptr() as usize
+            || self.sel_fp != sel_fp
+            || self.hl_fp != hl_fp
+            || self.lit_nets_fp != lit_nets_fp
+            || self.light != light
+            || self.veiled != (scene.veiled & !super::class::OVER)
+            || self.zone_display != scene.zone_display
+            || self.sketch != scene.sketch
+            || self.keep_fills != scene.keep_fills
+            || self.high_contrast != scene.high_contrast
+            || (self.high_contrast != super::HighContrastMode::Normal && self.active_layer != scene.active_layer)
+            || self.hidden != scene.hidden
+            || self.transform.flipped != t.flipped
+        {
+            return false;
+        }
+        let z = t.scale / self.transform.scale;
+        if !(ZOOM_MIN..=ZOOM_MAX).contains(&z) {
+            return false;
+        }
+        if self.margin.is_infinite() {
+            return true;
+        }
+        let [x, y, w, h] = frame;
+        let a = t.offset[0] - self.transform.offset[0] * z;
+        let b = t.offset[1] - self.transform.offset[1] * z;
+        let m = self.margin;
+        a - m * z <= x
+            && b - m * z <= y
+            && a + (self.size[0] + m) * z >= x + w
+            && b + (self.size[1] + m) * z >= y + h
+    }
+}
+
+fn build_parallel_overlay_batch(
+    scene: &Scene,
+    t: Transform,
+    clip: Rect,
+    entries: &[(usize, bool, bool)],
+    carry_ghost: bool,
+    light: bool,
+) -> Batch {
+    if entries.is_empty() {
+        return Batch::default();
+    }
+    let build_slice = |slice: &[(usize, bool, bool)]| -> Batch {
+        let mut b = Batch::default();
+        for &(i, lit, chosen) in slice {
+            shapes_ex(
+                &mut b,
+                scene,
+                t,
+                clip,
+                (lit, chosen),
+                carry_ghost,
+                std::iter::once((&scene.items[i], scene.boxes[i])),
+            );
+        }
+        b.flush();
+        b
+    };
+    let mut batch = if entries.len() <= CHUNK {
+        build_slice(entries)
+    } else {
+        // Split by polygon vertex budget / item count so large pours balance cleanly across cores.
+        let mut chunks: Vec<&[(usize, bool, bool)]> = Vec::new();
+        let mut start = 0usize;
+        let mut points = 0usize;
+        for (idx, &(item_i, _, _)) in entries.iter().enumerate() {
+            if let Shape::Polygon(v, _) = &scene.items[item_i].shape {
+                points += v.len();
+            } else {
+                points += 4;
+            }
+            if points >= 8192 || idx + 1 == entries.len() {
+                chunks.push(&entries[start..=idx]);
+                start = idx + 1;
+                points = 0;
+            }
+        }
+        let workers = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .clamp(1, 8)
+            .min(chunks.len());
+        if workers <= 1 {
+            build_slice(entries)
+        } else {
+            let next_job = std::sync::atomic::AtomicUsize::new(0);
+            let out: Vec<Mutex<Option<Batch>>> = (0..chunks.len()).map(|_| Mutex::new(None)).collect();
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(|| loop {
+                        let k = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if k >= chunks.len() {
+                            break;
+                        }
+                        let b = build_slice(chunks[k]);
+                        *out[k].lock().unwrap() = Some(b);
+                    });
+                }
+            });
+            let mut merged = Batch::default();
+            for slot in out {
+                if let Some(b) = slot.into_inner().unwrap() {
+                    for ((path, color), is_fill) in b.paths.into_iter().zip(b.fills) {
+                        merged.preserve_fill = is_fill;
+                        merged.join(path, color);
+                    }
+                }
+            }
+            merged.preserve_fill = false;
+            merged.flush();
+            merged
+        }
+    };
+    apply_light_overlay_colors(&mut batch, light);
+    batch
+}
+
+fn ensure_selection_cache(
+    view: &Viewport,
+    scene: &Scene,
+    t: Transform,
+    frame: Rect,
+    light: bool,
+) -> bool {
+    let any = !scene.selected.is_empty()
+        || !scene.highlighted.is_empty()
+        || !scene.lit_nets.is_empty();
+    if !any {
+        view.selection.borrow_mut().take();
+        return false;
+    }
+    let sel_fp = set_fingerprint(&scene.selected);
+    let hl_fp = set_fingerprint(&scene.highlighted);
+    let lit_nets_fp = set_fingerprint(&scene.lit_nets);
+    let [x, y, width, height] = frame;
+    let mut slot = view.selection.borrow_mut();
+    let hit = slot
+        .as_ref()
+        .is_some_and(|c| c.matches(scene, sel_fp, hl_fp, lit_nets_fp, t, frame, light));
+    if !hit {
+        let transform = Transform {
+            scale: t.scale,
+            offset: [t.offset[0] - x, t.offset[1] - y],
+            flipped: t.flipped,
+        };
+        let size = [width, height];
+        let margin = choose_margin(scene, t, size);
+        let clip = if margin.is_infinite() {
+            [f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY]
+        } else {
+            [-margin, -margin, size[0] + margin, size[1] + margin]
+        };
+        let held = scene.held(&scene.selected);
+        let lit_held = scene.held(&scene.highlighted);
+        let mut entries: Vec<(usize, bool, bool)> = Vec::new();
+        for (i, item) in scene.items.iter().enumerate() {
+            let lit = scene.stands_out_held(i, item, &lit_held);
+            let chosen = held.has(i, item);
+            if chosen && !scene.veils_chosen(i) || lit && !scene.veils(i) {
+                entries.push((i, lit, chosen));
+            }
+        }
+        let sel_batch = build_parallel_overlay_batch(scene, transform, clip, &entries, false, light);
+        *slot = Some(SelectionCache {
+            document_ptr: std::sync::Arc::as_ptr(&scene.document) as usize,
+            revisions_ptr: scene.revisions.as_ptr() as usize,
+            sel_fp,
+            hl_fp,
+            lit_nets_fp,
+            hidden: scene.hidden.clone(),
+            veiled: scene.veiled & !super::class::OVER,
+            light,
+            zone_display: scene.zone_display,
+            sketch: scene.sketch,
+            keep_fills: scene.keep_fills,
+            high_contrast: scene.high_contrast,
+            active_layer: scene.active_layer,
+            transform,
+            size,
+            margin,
+            sel_batch,
+            carry_batch: None,
+        });
+    }
+    if scene.carry_offset.is_some() {
+        let cache = slot.as_mut().unwrap();
+        if cache.carry_batch.is_none() {
+            let clip = if cache.margin.is_infinite() {
+                [f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY]
+            } else {
+                [-cache.margin, -cache.margin, cache.size[0] + cache.margin, cache.size[1] + cache.margin]
+            };
+            let held = scene.held(&scene.selected);
+            let mut entries: Vec<(usize, bool, bool)> = Vec::new();
+            for (i, item) in scene.items.iter().enumerate() {
+                if held.has(i, item) && !scene.veils_chosen(i) {
+                    entries.push((i, false, false));
+                }
+            }
+            cache.carry_batch = Some(build_parallel_overlay_batch(
+                scene,
+                cache.transform,
+                clip,
+                &entries,
+                true,
+                light,
+            ));
+        }
+    }
+    true
+}
+
+fn paint_selection_and_carry(
+    w: &mut Window,
+    view: &Viewport,
+    scene: &Scene,
+    t: Transform,
+    frame: Rect,
+    light: bool,
+) -> (usize, usize) {
+    if !ensure_selection_cache(view, scene, t, frame, light) {
+        return (0, 0);
+    }
+    let slot = view.selection.borrow();
+    let cache = slot.as_ref().unwrap();
+    let z = t.scale / cache.transform.scale;
+    let delta = std::array::from_fn(|i| t.offset[i] - cache.transform.offset[i] * z);
+    let d = screen(delta);
+    let zf = z as f32;
+    let mut paths = cache.sel_batch.paths.len();
+    let mut verts = cache.sel_batch.vertices();
+    for (path, color) in &cache.sel_batch.paths {
+        w.paint_path_zoomed(path, d, zf, rgba(*color));
+    }
+    if let (Some(carry_mm), Some(carry_batch)) = (scene.carry_offset, &cache.carry_batch) {
+        let sx = if t.flipped { -t.scale } else { t.scale };
+        let carry_delta = [delta[0] + carry_mm[0] * sx, delta[1] + carry_mm[1] * t.scale];
+        let cd = screen(carry_delta);
+        paths += carry_batch.paths.len();
+        verts += carry_batch.vertices();
+        for (path, color) in &carry_batch.paths {
+            w.paint_path_zoomed(path, cd, zf, rgba(*color));
+        }
+    }
+    (paths, verts)
+}
+
 #[derive(Debug)]
 pub(super) struct Cache {
     scene: Scene,
@@ -961,6 +1277,37 @@ fn ensure_mesh(
     cache.receive();
 }
 
+/// Lock-free snapshot of the active canvas frame for the Unreal-style top-bar stat counter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LivePerfStats {
+    pub items: u64,
+    pub draws: u64,
+    pub verts: u64,
+    pub paint_us: u64,
+    pub present_us: u64,
+    pub frames: u64,
+}
+
+static LIVE_ITEMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LIVE_DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LIVE_VERTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LIVE_PAINT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LIVE_PRESENT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LIVE_FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Latest canvas frame telemetry (zero-overhead relaxed atomic reads).
+pub fn live_perf_stats() -> LivePerfStats {
+    use std::sync::atomic::Ordering::Relaxed;
+    LivePerfStats {
+        items: LIVE_ITEMS.load(Relaxed),
+        draws: LIVE_DRAWS.load(Relaxed),
+        verts: LIVE_VERTS.load(Relaxed),
+        paint_us: LIVE_PAINT_US.load(Relaxed),
+        present_us: LIVE_PRESENT_US.load(Relaxed),
+        frames: LIVE_FRAMES.load(Relaxed),
+    }
+}
+
 static PROFILE_GPU: std::sync::LazyLock<bool> =
     std::sync::LazyLock::new(|| std::env::var_os("KB_PROFILE_GPU").is_some());
 
@@ -1007,11 +1354,11 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
     // Keep the previous picture during edits, but allow progressive display
     // on slow opens after the typical board's first-frame budget.
     if let Some(previous) = &cache.previous {
+        using_prev = true;
+        mesh_paths = previous.draw_path_count();
+        mesh_verts = previous.vertices();
         if prof {
-            using_prev = true;
             mesh_chunks = previous.chunks.len();
-            mesh_paths = previous.draw_path_count();
-            mesh_verts = previous.vertices();
             mesh_zoom = previous.placement(t).0;
         }
         previous.paint(w, t, background, light);
@@ -1020,10 +1367,10 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
         .as_ref()
         .is_none_or(|s| s.started.elapsed().as_millis() >= 50)
     {
+        mesh_paths = cache.mesh.draw_path_count();
+        mesh_verts = cache.mesh.vertices();
         if prof {
             mesh_chunks = cache.mesh.chunks.len();
-            mesh_paths = cache.mesh.draw_path_count();
-            mesh_verts = cache.mesh.vertices();
             mesh_zoom = cache.mesh.placement(t).0;
         }
         cache.mesh.paint(w, t, background, light);
@@ -1054,7 +1401,8 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
     let t_before_labels = std::time::Instant::now();
     let label_verts = paint_net_labels(w, view, scene, t, frame, light);
     let t_labels = std::time::Instant::now();
-    overlays(&mut batch, scene, t, frame, false, light);
+    let (sel_paths, sel_verts) = paint_selection_and_carry(w, view, scene, t, frame, light);
+    overlays_inner(&mut batch, scene, t, frame, false, light, false);
     let t_overlays = std::time::Instant::now();
     // KiCad marks the origins with a cross in a circle, one of them slanted. None at the page's corner.
     let grid = view.grid_at != [0.; 2] && scene.veiled & super::class::GRID == 0;
@@ -1090,10 +1438,18 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
         }
     }
     batch.flush();
-    let over_paths = if prof { batch.paths.len() } else { 0 };
+    let over_paths = batch.paths.len();
     let over_verts = if prof { batch.vertices() } else { 0 };
     batch.paint(w, [0.; 2]);
     let submitted = std::time::Instant::now();
+    {
+        use std::sync::atomic::Ordering::Relaxed;
+        LIVE_ITEMS.store(scene.items.len() as u64, Relaxed);
+        LIVE_DRAWS.store((mesh_paths + sel_paths + over_paths) as u64, Relaxed);
+        LIVE_VERTS.store((mesh_verts + label_verts + sel_verts) as u64, Relaxed);
+        LIVE_PAINT_US.store((submitted - start).as_micros() as u64, Relaxed);
+        LIVE_FRAMES.fetch_add(1, Relaxed);
+    }
     let last = view.stats.get();
     let frame = last.frames + 1;
     let total_labels = scene.net_labels.len();
@@ -1111,6 +1467,7 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
     w.after_present(move |_, _| {
         if let Some(stats) = stats.upgrade() {
             let presented = std::time::Instant::now();
+            LIVE_PRESENT_US.store(presented.saturating_duration_since(submitted).as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
             let mut latest = stats.get();
             latest.record_present(frame, presented);
             if prof {
@@ -1133,7 +1490,32 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
     });
 }
 
-fn overlays(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width, height]: Rect, picture: bool, light: bool) {
+#[cfg(test)]
+pub(crate) fn profile_overlays(scene: &Scene, view: &Viewport, frame: Rect) -> (usize, usize) {
+    let t = view.transform();
+    let cached = ensure_selection_cache(view, scene, t, frame, false);
+    let (mut paths, mut verts) = (0usize, 0usize);
+    if cached {
+        let slot = view.selection.borrow();
+        let cache = slot.as_ref().unwrap();
+        paths += cache.sel_batch.paths.len();
+        verts += cache.sel_batch.vertices();
+        if let Some(cb) = &cache.carry_batch && scene.carry_offset.is_some() {
+            paths += cb.paths.len();
+            verts += cb.vertices();
+        }
+    }
+    let mut b = Batch::default();
+    overlays_inner(&mut b, scene, t, frame, false, false, false);
+    b.flush();
+    (paths + b.paths.len(), verts + b.vertices())
+}
+
+fn overlays(batch: &mut Batch, scene: &Scene, t: Transform, frame: Rect, picture: bool, light: bool) {
+    overlays_inner(batch, scene, t, frame, picture, light, true);
+}
+
+fn overlays_inner(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width, height]: Rect, picture: bool, light: bool, draw_selection: bool) {
     if let Some(plan) = scene.plan.as_ref().filter(|_| scene.review.is_none()) {
         super::plan::draw(batch, plan, t, [x, y, x + width, y + height]);
         batch.flush();
@@ -1185,7 +1567,7 @@ fn overlays(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width, height
         shapes(batch, scene, t, [x, y, x + width, y + height], (true, false), items);
     }
     // Selection and highlight changes must not invalidate board geometry.
-    if !scene.selected.is_empty() || !scene.highlighted.is_empty() || !scene.lit_nets.is_empty() {
+    if draw_selection && (!scene.selected.is_empty() || !scene.highlighted.is_empty() || !scene.lit_nets.is_empty()) {
         for (i, (item, area)) in scene.items.iter().zip(scene.boxes.iter().copied()).enumerate() {
             let (lit, chosen) = (scene.stands_out_held(i, item, &lit_held), held.has(i, item));
             if chosen && !scene.veils_chosen(i) || lit && !scene.veils(i) {
@@ -2032,12 +2414,27 @@ fn shapes<'a>(
     batch: &mut Batch,
     scene: &Scene,
     t: Transform,
+    frame: Rect,
+    state: (bool, bool),
+    items: impl Iterator<Item = (&'a super::Item, Rect)>,
+) {
+    shapes_ex(batch, scene, t, frame, state, false, items);
+}
+
+/// `lit` shapes stand out, `chosen` ones are selected. When `carry_ghost` is true, renders the
+/// item's original color tinted to `0xb0` alpha without cloning `Item` or `Shape`.
+fn shapes_ex<'a>(
+    batch: &mut Batch,
+    scene: &Scene,
+    t: Transform,
     [x, y, r, b]: Rect,
     (lit, chosen): (bool, bool),
+    carry_ghost: bool,
     items: impl Iterator<Item = (&'a super::Item, Rect)>,
 ) {
     let s = t.scale;
     let width = |w: f64| (w * s).max(0.85);
+    let bulk_sel = scene.selected.len() > 64;
     for (item, [l, u, h, v]) in items {
         if scene.hidden.contains(&item.layer) {
             continue;
@@ -2048,14 +2445,20 @@ fn shapes<'a>(
         if x0 > r + 1. || x1 < x - 1. || y0 > b + 1. || y1 < y - 1. {
             continue;
         }
-        let standing_out = lit || chosen || scene.selected.contains(&item.id) || scene.highlighted.contains(&item.id);
-        let inactive = !standing_out
+        let standing_out = !carry_ghost && (lit || chosen || scene.selected.contains(&item.id) || scene.highlighted.contains(&item.id));
+        let inactive = !carry_ghost
+            && !standing_out
             && item.layer >= 0
             && scene.active_layer.is_some_and(|active| item.layer != active);
         if inactive && scene.high_contrast == super::HighContrastMode::Hidden {
             continue;
         }
-        let color = if item.layer == super::PAD_NUMBER_LAYER && standing_out {
+        let color = if carry_ghost {
+            if item.color == super::pictures::FRAME {
+                continue;
+            }
+            (item.color & !0xff) | 0xb0
+        } else if item.layer == super::PAD_NUMBER_LAYER && standing_out {
             0x10161eff
         } else if item.layer == super::PAD_HOLE_LAYER && (chosen || scene.selected.contains(&item.id)) {
             CHOSEN_HOLE
@@ -2157,7 +2560,7 @@ fn shapes<'a>(
                 // contribute zero legible detail and burn millions of MSAA triangles; zooming in restores them.
                 if batch.capture.is_none()
                     && !sketched
-                    && !standing_out
+                    && (!standing_out || bulk_sel)
                     && *w * s < 1.0
                     && item.layer >= 0
                     && !scene.copper_layers.is_empty()

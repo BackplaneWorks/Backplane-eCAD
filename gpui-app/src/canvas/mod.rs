@@ -8,7 +8,9 @@ mod presence;
 pub(crate) mod plan;
 mod review;
 mod text;
-pub use paint::{Prepared, capture_png, capture_png_transparent, prepare};
+pub use paint::{LivePerfStats, Prepared, capture_png, capture_png_transparent, live_perf_stats, prepare};
+#[cfg(test)]
+pub(crate) use paint::profile_overlays;
 pub use presence::Presence;
 pub(crate) use review::REVIEW_LAYER;
 pub use review::{Review, ReviewCallout, ReviewNet};
@@ -442,6 +444,9 @@ pub struct Scene {
     pub host_markers: Vec<Marker>,
     pub presence: Vec<Presence>,
     pub overlay: Vec<Item>,
+    /// Rigid world-space mm translation for GPU-accelerated carry preview of `selected` items,
+    /// avoiding per-mouse-move CPU cloning and Lyon re-tessellation of huge selections.
+    pub carry_offset: Option<XY>,
     /// The hidden pins and fields of a sheet and the marks of its pins with alternates, while they are to be shown.
     pub unseen: Arc<[Item]>,
     /// What someone is asked to look at. Everything else is dimmed.

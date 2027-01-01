@@ -3073,19 +3073,7 @@ impl Session for Doc {
             return Ok(("group".into(), locked || self.inherited_lock(id).is_some()));
         }
         let t = self.get(id)?;
-        let locked = if t.flags & KB_FLAG_LOCKED != 0 || self.inherited_lock(id).is_some() {
-            true
-        } else if t.uuid_hi == 0 && t.uuid_lo == 0 {
-            false
-        } else if let Some(&value) = self.locked.get(&id) {
-            value
-        } else {
-            // Hundreds of filled contours can share a single large zone.
-            // Read its source once per revision, including for marquee picks.
-            let value = self.expression(t)?.flag("locked");
-            self.locked.insert(id, value);
-            value
-        };
+        let locked = t.flags & KB_FLAG_LOCKED != 0 || self.inherited_lock(id).is_some();
         Ok((kind_name(t).into(), locked))
     }
     fn nets(&mut self) -> R<Vec<(String, usize)>> {
@@ -3295,21 +3283,119 @@ impl Session for Doc {
             status("rollback", unsafe { a.kb_tx_rollback(self.h, tx) })?;
             return Err(e);
         }
-        for &id in ids {
-            if let Err(e) = self.get(id).and_then(|item| {
-                self.stage(tx, item, edit)?;
-                if matches!(edit, Edit::Rotate { .. }) { self.settle(tx, item, &mut symbols) } else { Ok(()) }
-            }) {
-                status("rollback", unsafe { a.kb_tx_rollback(self.h, tx) })?;
-                return Err(e);
+        let prof_move = std::env::var_os("KB_PROFILE_GPU").is_some();
+        let t_apply0 = std::time::Instant::now();
+        // For bulk PCB moves (> 256 items), avoid the O(N^2) linear scan inside `kb_tx_move`'s
+        // `staged()` lookup: stage complex items (footprints/zones/graphics) first while the tx
+        // list is small, then shift tracks & vias in parallel and push them via O(1) `kb_tx_put`.
+        let stage_res: R<()> = if let Edit::Move { delta, .. } = edit
+            && self.kind == KB_DOC_BOARD
+            && ids.len() > 256
+        {
+            let mut complex: Vec<Raw> = Vec::new();
+            let mut simple: Vec<Raw> = Vec::new();
+            let mut seen_keys: std::collections::HashSet<(u64, u64)> =
+                std::collections::HashSet::with_capacity(ids.len());
+            let mut ok = Ok(());
+            for &id in ids {
+                match self.get(id) {
+                    Ok(item) => {
+                        if !seen_keys.insert((item.uuid_hi, item.uuid_lo)) {
+                            continue;
+                        }
+                        if matches!(item.kind, KB_ITEM_TRACK | KB_ITEM_VIA) {
+                            simple.push(item);
+                        } else {
+                            complex.push(item);
+                        }
+                    }
+                    Err(e) => {
+                        ok = Err(e);
+                        break;
+                    }
+                }
             }
+            ok.and_then(|()| {
+                for item in complex {
+                    self.stage(tx, item, edit)?;
+                }
+                if !simple.is_empty() {
+                    let mut sources: Vec<(u64, u64, String)> = Vec::with_capacity(simple.len());
+                    for item in simple {
+                        sources.push((item.uuid_hi, item.uuid_lo, self.source(item)?));
+                    }
+                    let delta = *delta;
+                    let workers = std::thread::available_parallelism()
+                        .map_or(1, usize::from)
+                        .clamp(1, 8)
+                        .min(sources.len().div_ceil(128).max(1));
+                    let shifted: R<Vec<(u64, u64, String)>> = if workers <= 1 {
+                        sources
+                            .into_iter()
+                            .map(|(hi, lo, src)| {
+                                let mut n = sexpr::parse(&src).map_err(|e| format!("Item parse: {e:?}"))?;
+                                board_edits::shift(&mut n, delta);
+                                Ok((hi, lo, n.compact()))
+                            })
+                            .collect()
+                    } else {
+                        let chunk_len = sources.len().div_ceil(workers);
+                        let chunks: Vec<&[(u64, u64, String)]> = sources.chunks(chunk_len).collect();
+                        let results: Vec<std::sync::Mutex<Option<R<Vec<(u64, u64, String)>>>>> =
+                            (0..chunks.len()).map(|_| std::sync::Mutex::new(None)).collect();
+                        std::thread::scope(|scope| {
+                            for (chunk, slot) in chunks.iter().zip(&results) {
+                                scope.spawn(move || {
+                                    let res: R<Vec<(u64, u64, String)>> = chunk
+                                        .iter()
+                                        .map(|(hi, lo, src)| {
+                                            let mut n = sexpr::parse(src)
+                                                .map_err(|e| format!("Item parse: {e:?}"))?;
+                                            board_edits::shift(&mut n, delta);
+                                            Ok((*hi, *lo, n.compact()))
+                                        })
+                                        .collect();
+                                    *slot.lock().unwrap() = Some(res);
+                                });
+                            }
+                        });
+                        let mut out = Vec::with_capacity(sources.len());
+                        for slot in results {
+                            out.extend(slot.into_inner().unwrap().unwrap()?);
+                        }
+                        Ok(out)
+                    };
+                    for (hi, lo, text) in shifted? {
+                        status("move", unsafe { a.kb_tx_put(self.h, tx, hi, lo, text.as_ptr(), text.len()) })?;
+                    }
+                }
+                Ok(())
+            })
+        } else {
+            let mut ok = Ok(());
+            for &id in ids {
+                if let Err(e) = self.get(id).and_then(|item| {
+                    self.stage(tx, item, edit)?;
+                    if matches!(edit, Edit::Rotate { .. }) { self.settle(tx, item, &mut symbols) } else { Ok(()) }
+                }) {
+                    ok = Err(e);
+                    break;
+                }
+            }
+            ok
+        };
+        if let Err(e) = stage_res {
+            status("rollback", unsafe { a.kb_tx_rollback(self.h, tx) })?;
+            return Err(e);
         }
+        let t_staged = t_apply0.elapsed();
         // What holds a microvia stack together says where its vias are.
         let held = match edit {
             Edit::Move { delta, .. } => self.stacks_moved(ids, &|p| [p[0] + delta[0], p[1] + delta[1]]),
             Edit::Rotate { center, degrees, .. } => self.stacks_moved(ids, &board_edits::rotate_ccw(*center, *degrees)),
             _ => Ok(vec![]),
         };
+        let t_stacks = t_apply0.elapsed();
         let held = held.and_then(|mut all| {
             let mut extra_gone = Vec::new();
             if matches!(self.kind, KB_DOC_BOARD | KB_DOC_SCHEMATIC)
@@ -3362,8 +3448,22 @@ impl Session for Doc {
             status("rollback", unsafe { a.kb_tx_rollback(self.h, tx) })?;
             return Err(e);
         }
+        let t_drops = t_apply0.elapsed();
         status("commit", waited(|| unsafe { a.kb_tx_commit(self.h, tx, &mut self.rev) }))?;
+        let t_commit = t_apply0.elapsed();
         self.refresh()?;
+        let t_ref = t_apply0.elapsed();
+        if prof_move {
+            eprintln!(
+                "  APPLY BREAKDOWN ({} ids): stage={:.1}ms stacks={:.1}ms drops={:.1}ms commit={:.1}ms doc.refresh={:.1}ms",
+                ids.len(),
+                t_staged.as_secs_f64() * 1000.0,
+                (t_stacks - t_staged).as_secs_f64() * 1000.0,
+                (t_drops - t_stacks).as_secs_f64() * 1000.0,
+                (t_commit - t_drops).as_secs_f64() * 1000.0,
+                (t_ref - t_commit).as_secs_f64() * 1000.0,
+            );
+        }
         Ok(ids.iter().copied().chain(asked.into_iter().filter(|id| pieces::is_piece(*id))).collect())
     }
     fn undo(&mut self, actor: &str) -> R<()> {

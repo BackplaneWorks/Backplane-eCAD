@@ -1034,14 +1034,16 @@ impl KicadBloodPane {
     ) {
         self.active_smart_guides.clear();
         self.active_smart_guide_refs.clear();
-        if self.mode() != super::EditorMode::Pcb {
+        if !self.smart_guide_settings.enabled || self.mode() != super::EditorMode::Pcb {
             self.smart_guides_state.set_allowed(false);
             return;
         }
-        let moving = self
-            .sheets
-            .get(&super::EditorMode::Pcb)
-            .is_some_and(|s| (s.tools.carried().is_some() || s.tools.drags()) && !s.tools.selection.is_empty());
+        const MAX_SMART_GUIDE_SELECTION: usize = 256;
+        let moving = self.sheets.get(&super::EditorMode::Pcb).is_some_and(|s| {
+            (s.tools.carried().is_some() || s.tools.drags())
+                && !s.tools.selection.is_empty()
+                && s.tools.selection.len() <= MAX_SMART_GUIDE_SELECTION
+        });
         if !moving {
             self.smart_guides_state.set_allowed(false);
             return;
@@ -1063,24 +1065,20 @@ impl KicadBloodPane {
         let cx = 0.5 * (base_box[0] + base_box[2]) + delta[0];
         let cy = 0.5 * (base_box[1] + base_box[3]) + delta[1];
         let moving_points = [raw, [cx, cy]];
+        let moving_targets: HashSet<u64> = sel.iter().copied().collect();
 
-        let mut skip_uuids = HashSet::new();
-        let mut moving_targets = HashSet::new();
-        for &id in &sel {
-            if let Ok(u) = sheet.doc.uuid(id) {
-                if !u.is_empty() {
-                    moving_targets.insert(hash_uuid(&u));
-                    skip_uuids.insert(u);
-                }
+        let path = sheet.doc.path().to_owned();
+        let rev = sheet.doc.revision();
+        let radius_mm = (f64::from(self.smart_guide_settings.clamped_tolerance_px())
+            / px_per_mm.max(1e-6))
+            .max(1.0);
+        let nearby = SCENE_SMART_GUIDE_CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            if cache.as_ref().is_none_or(|c| c.path != path || c.rev != rev) {
+                *cache = Some(SceneSmartGuideIndex::build(&path, rev, &sheet.scene));
             }
-        }
-        let Ok(text) = sheet.doc.text() else {
-            return;
-        };
-        let Ok(board) = crate::editors::sexpr::parse(&text) else {
-            return;
-        };
-        let nearby = extract_board_references(&board, &skip_uuids, false);
+            cache.as_ref().unwrap().query(raw, radius_mm, &moving_targets)
+        });
 
         if let Some(snap) = self.smart_guides_state.resolve(
             &self.smart_guide_settings,
@@ -1102,6 +1100,119 @@ impl KicadBloodPane {
             self.active_smart_guides = snap.guides;
             self.active_smart_guide_refs = snap.references;
         }
+    }
+}
+
+/// Per-revision spatial hash index of stationary smart-guide references built directly from
+/// `canvas::Scene` (zero `doc.text()`, zero `sexpr::parse()`, O(1) cursor neighborhood lookup).
+struct SceneSmartGuideIndex {
+    path: PathBuf,
+    rev: u64,
+    cell_mm: f64,
+    cells: std::collections::HashMap<(i32, i32), Vec<(u64, SmartGuideReference)>>,
+}
+
+thread_local! {
+    static SCENE_SMART_GUIDE_CACHE: std::cell::RefCell<Option<SceneSmartGuideIndex>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+impl SceneSmartGuideIndex {
+    fn build(path: &std::path::Path, rev: u64, scene: &canvas::Scene) -> Self {
+        let cell_mm = 4.0;
+        let mut cells: std::collections::HashMap<(i32, i32), Vec<(u64, SmartGuideReference)>> =
+            std::collections::HashMap::new();
+        let mut fp_bounds: std::collections::HashMap<u64, [f64; 4]> =
+            std::collections::HashMap::new();
+        let mut seen_vias: HashSet<(u64, i64, i64)> = HashSet::new();
+        let mut push = |item_id: u64, feature: RefFeature, pos: XY| {
+            let cx = (pos[0] / cell_mm).floor() as i32;
+            let cy = (pos[1] / cell_mm).floor() as i32;
+            cells.entry((cx, cy)).or_default().push((
+                item_id,
+                SmartGuideReference {
+                    id: ReferenceId { target: item_id, feature },
+                    position: pos,
+                },
+            ));
+        };
+        let classes = &scene.classes;
+        for (i, item) in scene.items().iter().enumerate() {
+            if item.id == 0 || item.layer < 0 {
+                continue;
+            }
+            let cls = classes.get(i).copied().unwrap_or(0);
+            if cls & canvas::class::ZONES != 0 || cls & canvas::class::TRACKS != 0 {
+                continue;
+            }
+            if cls & canvas::class::VIAS != 0 {
+                if let Shape::Circle(at, _, _) = item.shape {
+                    let k = (item.id, (at[0] * 1e4).round() as i64, (at[1] * 1e4).round() as i64);
+                    if seen_vias.insert(k) {
+                        push(item.id, RefFeature::Position, at);
+                    }
+                }
+                continue;
+            }
+            if cls & canvas::class::PADS != 0 {
+                let pos = match item.shape {
+                    Shape::Circle(c, _, _) | Shape::Rect(c, _, _, _) => Some(c),
+                    _ => None,
+                };
+                if let Some(pos) = pos {
+                    push(item.id, RefFeature::Position, pos);
+                }
+            }
+            if cls & (canvas::class::FRONT | canvas::class::BACK) != 0 {
+                let b = scene.boxes().get(i).copied().unwrap_or_else(|| item.bounds());
+                fp_bounds
+                    .entry(item.id)
+                    .and_modify(|a| {
+                        a[0] = a[0].min(b[0]);
+                        a[1] = a[1].min(b[1]);
+                        a[2] = a[2].max(b[2]);
+                        a[3] = a[3].max(b[3]);
+                    })
+                    .or_insert(b);
+                continue;
+            }
+            if cls == 0 {
+                match item.shape {
+                    Shape::Line(a, b, _) => {
+                        push(item.id, RefFeature::SegmentStart, a);
+                        push(item.id, RefFeature::SegmentEnd, b);
+                        push(item.id, RefFeature::BoundsCenter, [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])]);
+                    }
+                    Shape::Circle(c, _, _) => push(item.id, RefFeature::Position, c),
+                    Shape::Arc(c, _, _, _, _) => push(item.id, RefFeature::ArcCenter, c),
+                    Shape::Rect(c, _, _, _) => push(item.id, RefFeature::BoundsCenter, c),
+                    _ => {}
+                }
+            }
+        }
+        for (id, [x0, y0, x1, y1]) in fp_bounds {
+            push(id, RefFeature::BoundsCenter, [0.5 * (x0 + x1), 0.5 * (y0 + y1)]);
+        }
+        Self { path: path.to_path_buf(), rev, cell_mm, cells }
+    }
+
+    fn query(&self, raw: XY, radius_mm: f64, skip_ids: &HashSet<u64>) -> Vec<SmartGuideReference> {
+        let span = ((radius_mm / self.cell_mm).ceil() as i32).clamp(1, 3);
+        let cx = (raw[0] / self.cell_mm).floor() as i32;
+        let cy = (raw[1] / self.cell_mm).floor() as i32;
+        let mut out = Vec::new();
+        for dx in -span..=span {
+            for dy in -span..=span {
+                if let Some(bucket) = self.cells.get(&(cx + dx, cy + dy)) {
+                    for &(id, r) in bucket {
+                        if !skip_ids.contains(&id) {
+                            out.push(r);
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
 }
 

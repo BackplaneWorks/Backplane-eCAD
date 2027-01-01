@@ -44,13 +44,14 @@ mod mac {
     /// The program's start, with the runner's own on a second thread.
     #[unsafe(no_mangle)]
     extern "C" fn kb_window_test_main(argc: c_int, argv: *const *const c_char) -> c_int {
-        unsafe extern "C" {
-            fn main(argc: c_int, argv: *const *const c_char) -> c_int;
-        }
+        let sym = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"main".as_ptr()) };
+        assert!(!sym.is_null(), "missing main symbol");
+        let c_main: unsafe extern "C" fn(c_int, *const *const c_char) -> c_int =
+            unsafe { std::mem::transmute(sym) };
         let (send, jobs) = mpsc::channel::<Job>();
         let _ = FIRST.set(Mutex::new(send));
         let argv = argv as usize;
-        std::thread::spawn(move || std::process::exit(unsafe { main(argc, argv as *const *const c_char) }));
+        std::thread::spawn(move || std::process::exit(unsafe { c_main(argc, argv as *const *const c_char) }));
         while let Ok(job) = jobs.recv() {
             job();
         }

@@ -26,6 +26,14 @@ pub(in crate::editors::pane) struct ConstraintBoardCache {
 }
 
 impl ConstraintBoardCache {
+    /// Advance the cached revision without re-serializing the board when it already had no
+    /// constraints and the committed edit cannot create one (e.g. Move/Drag/Rotate/Flip/Delete).
+    pub(in crate::editors::pane) fn keep_empty(&mut self, path: &Path, rev: u64) {
+        if !self.has_constraints && self.key.as_ref().is_some_and(|(p, _)| p == path) {
+            self.key = Some((path.to_path_buf(), rev));
+        }
+    }
+
     pub(in crate::editors::pane) fn board_if_constrained(
         &mut self,
         path: &Path,

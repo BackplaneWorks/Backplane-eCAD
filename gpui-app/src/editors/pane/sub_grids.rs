@@ -254,6 +254,14 @@ pub(crate) struct SubGridCache {
 }
 
 impl SubGridCache {
+    /// Advance the cached revision without re-serializing the board when it already had no
+    /// sub-grids and the committed edit cannot create one (e.g. Move/Drag/Rotate/Flip/Delete).
+    pub(crate) fn keep_empty(&mut self, path: &Path, revision: u64) {
+        if self.path == path && self.grids.is_empty() {
+            self.revision = revision;
+        }
+    }
+
     pub(crate) fn grids_for<F>(&mut self, path: &Path, revision: u64, load_text: F) -> &[SubGrid]
     where
         F: FnOnce() -> Result<String, String>,
